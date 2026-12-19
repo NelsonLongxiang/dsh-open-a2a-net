@@ -84,6 +84,10 @@ export interface MemberExecutorDeps {
   readonly hasA2aRoot?: (member: string) => boolean
   /** #1438: whether a member session is currently loaded (never wakes a dormant session). */
   readonly sessionLoaded?: (member: string) => boolean
+  /** #1488: a member the host unloaded for being idle: the card it is offered wakes it, so a loaded member is offered the work first. */
+  readonly cold?: (member: string) => boolean
+  /** #1488: whether the member's runtime is being loaded right now. */
+  readonly waking?: (member: string) => boolean
 }
 
 /** Runs a prepare command: whether it exited 0, and the end of what it printed. */
@@ -1117,7 +1121,10 @@ export class MemberExecutor implements Executor {
       }
     }
     const repo = ticketId !== undefined ? this.ticketRepos[ticketId] : undefined
-    const candidates = members.filter(m => (ticketId === undefined || this.d.accepting?.(m, ticketId) !== false) && this.available(m, skip) && !out.includes(m) && (repo === undefined || this.d.repoOf(m) === repo))
+    const open = members.filter(m => (ticketId === undefined || this.d.accepting?.(m, ticketId) !== false) && this.available(m, skip) && !out.includes(m) && (repo === undefined || this.d.repoOf(m) === repo))
+    // #1488: a member the host unloaded for being idle comes after the loaded ones: offering it the card wakes it.
+    const cold = this.d.cold
+    const candidates = cold === undefined ? open : [...open.filter(m => !cold(m)), ...open.filter(m => cold(m))]
     if (candidates.length <= 1) return candidates
     const reserved = this.preferredWaitingMembers(ticketId, members)
     if (reserved.size === 0) return candidates
@@ -2303,6 +2310,9 @@ export class MemberExecutor implements Executor {
             this.bindings = this.bindings.filter(b => b !== binding)
             this.background.delete(candidate)
             this.save()
+            // #1488: the card started the wake of a member the host unloaded for being idle. The work waits for that
+            // member (the wake retries it at once) instead of waking the next one too.
+            if (this.d.cold?.(candidate) === true && this.d.waking?.(candidate) === true) break
             continue
           }
           member = candidate

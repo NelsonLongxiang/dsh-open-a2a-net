@@ -88,6 +88,13 @@ export interface Config {
   /** #990 Slice 1: session age threshold (hours) for member session reset eligibility; 0 disables age trigger. */
   readonly superagentMemberSessionResetMaxAgeHours: number
   /**
+   * #990 rollback switch for idle-member unload. `false` keeps every loaded member resident.
+   * `DSH_SUPERAGENT_IDLE_UNLOAD=0` forces the same switch off without editing config.
+   */
+  readonly superagentIdleUnload: boolean
+  /** #990: hours a local member must be idle, with no in-flight work, before its runtime is unloaded. Default 4. */
+  readonly superagentIdleUnloadHours: number
+  /**
    * #1408: when a team handover (an assignment, an input, a candidate card for a cold router, a remote team's work
    * for a served member) finds the session joined but not loaded, wake it and let the team's retry deliver once it is
    * up, instead of failing until something else loads it. For hosts that run with `wakeJoinedOnBoot` and
@@ -268,7 +275,7 @@ export interface Config {
   readonly wakeMaxConcurrent: number
   /**
    * #990 P1: host memory ceiling in MiB for launching wakes (default `min(40% of host RAM, 75% of V8 heap_size_limit)`, 0 disables).
-   * Admission checks both `process.memoryUsage().rss` against `wakeMemoryBudgetMiB` and `heapUsed + estimated wake expansion`
+   * Admission checks both RSS plus process swap (when available on Linux) against `wakeMemoryBudgetMiB` and `heapUsed + estimated wake expansion`
    * against `min(wakeMemoryBudgetMiB, 85% of V8 heap_size_limit)`.
    */
   readonly wakeMemoryBudgetMiB: number
@@ -403,6 +410,9 @@ export const Config: s<Config> = s.intersect([s.transform<s<ParsedConfig>, Confi
   superagentMemberSessionResetExecute: s.boolean().default(false),
   superagentMemberSessionResetLogMiB: s.union([s.const(0), s.number().min(5)]).default(0),
   superagentMemberSessionResetMaxAgeHours: s.union([s.const(0), s.number().min(1)]).default(0),
+  // #990: unload an idle local member runtime. false is the rollback switch. Hours default to 4 (1..168).
+  superagentIdleUnload: s.boolean().default(true),
+  superagentIdleUnloadHours: s.number().min(1).max(168).default(4),
   // #1408: wake a joined-but-cold seat a team handover finds (opt-in; default off keeps the handover failing as before).
   superagentWakeColdMembers: s.boolean().default(false),
   // #967 S1: on by default; an explicit false keeps the old timestamp gate for one more version.

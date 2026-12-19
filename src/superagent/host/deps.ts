@@ -30,8 +30,12 @@ import { DEFAULT_SETTINGS, WORKBENCH_CLI, WORKBENCH_OWNER, OBSERVER_OPEN_MAX, PR
 export interface SuperagentHostDeps {
   /** The a2a home directory; state lives under `<home>/superagent/`. */
   readonly home: string
-  /** Whether a local session is loaded and on the network, so the host can put a card into it (reliability R6). */
+  /** Whether a local session is loaded and on the network, so the host can put a card into it (reliability R6). A member the host unloaded for being idle counts: a card wakes it (#1488). */
   readonly sessionLoaded?: (sessionId: string) => boolean
+  /** #1488: whether the host unloaded this local member for being idle and nothing has loaded it since; a card for it wakes it. */
+  readonly idleReleased?: (sessionId: string) => boolean
+  /** #1488: whether the session's runtime is being loaded right now. */
+  readonly waking?: (sessionId: string) => boolean
   /** #1410: whether a local session is excluded from automatic wake (`wakeExcludeSessions`); intentionally cold seats do not raise not-loaded health cards. */
   readonly sessionWakeExcluded?: (sessionId: string) => boolean
   /** Whether the host has finished waking its sessions after starting: before that, one not loaded yet is no problem. */

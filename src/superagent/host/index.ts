@@ -448,6 +448,8 @@ export class SuperagentHost {
       resolveSuccessor: member => this.named?.successorOf(member),
       hasA2aRoot: member => this.d.hasTool?.(member, A2A_ROOT_TOOL_NAME) === true,
       sessionLoaded: member => this.isMemberSessionLoaded(member),
+      cold: member => this.d.idleReleased?.(member) === true,
+      waking: member => this.d.waking?.(member) === true,
       ...(d.runPrepare !== undefined ? { runPrepare: d.runPrepare } : {}),
     })
     const outbox: Outbox = this.outbox = {
