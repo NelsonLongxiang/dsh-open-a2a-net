@@ -632,13 +632,19 @@ export class CliDepositStore {
   }
 
   /**
-   * #1492: the newest row in `handle`'s own mailbox that answers task `taskId` (its `receipt_for`) from `from` in
-   * conversation `contextId` — null when the mailbox holds no row for that task, 'scope' when it holds one only from
-   * another sender or conversation. Reads only: no cursor moves and no other row is returned.
+   * #1492: the row in `handle`'s own mailbox that answers task `taskId` (its `receipt_for`) from `from` in conversation
+   * `contextId` — the newest result among them (a row that is no acknowledgement or progress step), else the newest
+   * interim one, so a late acknowledgement never hides the result. Null when none matches; 'scope' when none matches
+   * but the ledger accepted (settled or held) a receipt for the task from another sender or conversation — a row the
+   * ledger turned away (anyone may mail one) never makes a refusal. Reads only: no cursor moves, no other row returns.
    */
   receiptRow(handle: string, taskId: string, from: string, contextId: string): CliMail | null | 'scope' {
     const rows = (this.mailbox.get(handle) ?? []).filter(m => m.receipt_for === taskId)
-    return rows.find(m => m.from === from && m.context_id === contextId) ?? (rows.length === 0 ? null : 'scope')
+    const exact = rows.filter(m => m.from === from && m.context_id === contextId)
+    const interim = (m: CliMail): boolean => m.disposition === 'acknowledged' || m.disposition === 'progress'
+    const row = exact.find(m => !interim(m)) ?? exact[0]
+    if (row !== undefined) return row
+    return rows.some(m => m.settlement === 'settled' || m.settlement === 'held') ? 'scope' : null
   }
 
   /** gh#113: the mailbox with its seq bounds and loss counter; `afterSeq` keeps only newer rows. */

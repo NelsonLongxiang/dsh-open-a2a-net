@@ -852,7 +852,8 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
   }), 'a2a: cli-deposit route')
   // #1492: one receipt, read by the identity it was mailed to: signed with that identity's deposit key and matched on
   // the task it answers, its sender and its conversation. Read-only, so the inbox cursor and every other row stay as
-  // they were; a row for that task from another sender or conversation is refused (403), none at all answers null.
+  // they were; when only a receipt the ledger accepted from another sender or conversation exists it is refused (403),
+  // otherwise no match answers null.
   ctx.effect(() => registerFace(webServer, {
     kind: 'exact',
     path: '/__dsh_a2a/cli-receipt-read',
@@ -873,7 +874,7 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
           const row = cliDeposits.receiptRow(handle, taskId, from, contextId)
           if (row === 'scope') status = 403
           payload = JSON.stringify(row === 'scope'
-            ? { ok: false, code: 'cli-receipt-scope', error: 'the receipt for this task in this mailbox names another sender or conversation', next: adminRefusalNext('cli-receipt-scope') }
+            ? { ok: false, code: 'cli-receipt-scope', error: 'the receipt the ledger accepted for this task names another sender or conversation', next: adminRefusalNext('cli-receipt-scope') }
             : { ok: true, receipt: row })
         }
         res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
@@ -1302,7 +1303,7 @@ export function adminRefusalNext(code: string): string {
     case 'cli-signature-invalid': return 'sign the request with this handle\'s deposited key and a current timestamp (within 5 minutes), or publish this handle first with `a2a-net publish`'
     case 'cli-receipt-read-input': return 'send it as `a2a receipt-read <task_id> <context_id> <from>` does: handle, from, taskId and contextId as non-empty strings, ts in milliseconds and sig'
     case 'cli-receipt-read-signature': return 'sign with this handle\'s deposited key and a current timestamp (within 5 minutes) over the same task, context and sender, or publish this handle first with `a2a-net publish`'
-    case 'cli-receipt-scope': return 'see which sender and conversation the row names with `a2a inbox --task <task_id>`, then ask with those'
+    case 'cli-receipt-scope': return 'read the row with `a2a inbox --task <task_id>`, check that its settlement is settled or held, then ask with its sender and conversation'
     case 'canvas-cli-member': return 'send name and the id of a CLI handle that is already a member of that team, as GET /__dsh_a2a/state lists it under canvas.teams'
     case 'canvas-home-lookup': return 'nothing was changed: check that the tracked peers are up, then ask for the home options again'
     case 'canvas-exists': return 'send a name that no team under canvas.teams in GET /__dsh_a2a/state uses, or send create without requireNew to take the existing team'

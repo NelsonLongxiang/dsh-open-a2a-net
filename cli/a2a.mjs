@@ -104,8 +104,9 @@ thread:   thread <context_id> [--limit N] [--before C]   one conversation, newes
           read-only: never moves ~/.a2a/inbox.cursor; unscoped counts mailbox rows with no context_id
 
 receipt-read: receipt-read <task_id> <context_id> <from> [--json]   the receipt for one task this identity sent, signed and
-          read-only (#1492): the newest row of this identity's mailbox answering <task_id> from <from> in <context_id>;
-          prints "no receipt yet" (--json: {ok:true, receipt:null}) when there is none; never moves ~/.a2a/inbox.cursor
+          read-only (#1492): the row of this identity's mailbox answering <task_id> from <from> in <context_id> — the
+          result when there is one, else the newest acknowledgement or progress step; prints "no receipt yet" (--json:
+          {ok:true, receipt:null}) when there is none; check the row's settlement; never moves ~/.a2a/inbox.cursor
 
 receipt:  receipt <task_id> [--attention | --acknowledged | --outcome O] [--to TEAM] <one line…>   the formal receipt for a task this identity got:
           settles the caller's debt; the envelope carries disposition "result" (default) or "attention" (a question
@@ -1118,7 +1119,8 @@ function receiptExtras(attention, text) {
 
 /**
  * #1492: the receipt for one task this identity sent, read without the inbox: signed with this identity's key, the
- * host answers only the newest row of this identity's own mailbox that answers <task_id> from <from> in <context_id>.
+ * host answers only a row of this identity's own mailbox that answers <task_id> from <from> in <context_id> (the result
+ * first, else the newest interim step).
  * Read-only — ~/.a2a/inbox.cursor and the host's mailbox stay as they were.
  */
 async function cmdReceiptRead() {
@@ -1137,7 +1139,7 @@ async function cmdReceiptRead() {
     if (out.ok !== true) process.exitCode = 1
     return
   }
-  if ((res.status === 401 || res.status === 403) && out.code === undefined) die(keyHint(res.status))
+  if ((res.status === 401 || res.status === 403) && !hasStructuredRefusal(out)) die(keyHint(res.status))
   if (out.ok !== true) die(`[receipt-read] ${String(out.error ?? `HTTP ${String(res.status)}`)}${res.status === 404 ? ' (a host before receipt-read, #1492: upgrade it)' : ''}${nextLine('receipt-read', out)}`)
   if (out.receipt === null || out.receipt === undefined) { console.log(`[receipt-read] no receipt yet for ${taskId} from ${from} in ${contextId}`); return }
   printMail([out.receipt])
