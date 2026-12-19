@@ -20,13 +20,21 @@ async function fixture(ttl=60000){
  const queued:any[]=[];b.agents.agent!.followup=m=>queued.push(m)
  const timeouts:Array<{delay:number;dispose:ReturnType<typeof vi.fn>;fire:()=>void}>=[],timeout=b.ctx.timer.timeout.bind(b.ctx.timer)
  vi.spyOn(b.ctx.timer,'timeout').mockImplementation(((fn:()=>void,delay:number)=>{const dispose=vi.fn(timeout(fn,delay));timeouts.push({delay,dispose,fire:fn});return dispose})as any)
- const send=(task:string)=>{const url=au+'/a2a/direct',body=JSON.stringify({team:target,caller_session:cli,task_id:task,message:'sync work',wait:true});return nativeFetch(url,{method:'POST',headers:{'Content-Type':'application/json',Connection:'close',...signOriginClaim({url,method:'POST',body},{caller:'sync-cli',callerUrl:au+'/a2a/cli/'+encodeURIComponent(cli),privateKey:key,unbound:false,now:Date.now()})},body}).then(r=>r.json())}
+ const requests=new Set<Promise<any>>()
+ const send=(task:string)=>{
+  const url=au+'/a2a/direct',body=JSON.stringify({team:target,caller_session:cli,task_id:task,message:'sync work',wait:true})
+  const request=nativeFetch(url,{method:'POST',headers:{'Content-Type':'application/json',Connection:'close',...signOriginClaim({url,method:'POST',body},{caller:'sync-cli',callerUrl:au+'/a2a/cli/'+encodeURIComponent(cli),privateKey:key,unbound:false,now:Date.now()})},body}).then(r=>r.json())
+  requests.add(request)
+  // Own pending requests even when an assertion fails before the test awaits them.
+  void request.then(()=>requests.delete(request),()=>requests.delete(request))
+  return request
+ }
  const finish=(task:string,text='own final',kind='completed')=>{const m=queued.find(x=>x.source.taskId===task);(b.agents.agent!.session as any).events.push({type:'turn/start'},{type:'user/message',data:{content:m.content}},...(text?[{type:'assistant/message',data:{message:{content:[{type:'text',text}]}}}]:[]),{type:'turn/end',data:{reason:{kind}}});b.ctx.emit('agent/status',{agent:b.agents.agent!,status:'idle'})}
- return{a,b,queued,send,finish,timeouts,dispose:async()=>{await a.dispose();await b.dispose()}}
+ return{a,b,queued,send,finish,timeouts,dispose:async()=>{await a.dispose();await b.dispose();await Promise.allSettled([...requests])}}
 }
 it.each(['flush','dead','aborted','textless'] as const)('synchronous forwarded %s placeholder is delivered and both sides retain receipt debt',async mode=>{
  const f=await fixture();try{
-  const pending=f.send('sync-'+mode);await vi.waitFor(()=>expect(f.queued).toHaveLength(1))
+  const pending=f.send('sync-'+mode);await vi.waitFor(()=>expect(f.queued).toHaveLength(1),{timeout:10_000})
   if(mode==='dead'){f.b.agents.agent=undefined;f.b.ctx.emit('agent/status',{agent:{id}as any,status:'idle'})}
   if(mode==='aborted')f.finish('sync-'+mode,'not completed','aborted')
   if(mode==='textless')f.finish('sync-'+mode,'')
@@ -118,7 +126,12 @@ it('forwarded synchronous replay after HTTP timeout does not redeliver or duplic
 })
 it.each(['aborted','textless'] as const)('a closed %s reading immediately disposes its receipt waiter without sending or adopting another turn',async mode=>{
  const f=await fixture();try{
-  const task='sync-closed-'+mode,pending=f.send(task);await vi.waitFor(()=>expect(f.queued).toHaveLength(1));await vi.waitFor(()=>expect(f.timeouts.some(x=>x.delay>50000)).toBe(true))
+  const task='sync-closed-'+mode,pending=f.send(task)
+  // The forwarded HTTP request and its durable ledger commits precede both observations.
+  await vi.waitFor(()=>{
+   expect(f.queued).toHaveLength(1)
+   expect(f.timeouts.some(x=>x.delay>50000)).toBe(true)
+  },{timeout:10_000})
   const timer=f.timeouts.find(x=>x.delay>50000)!;expect(timer.dispose).not.toHaveBeenCalled()
   f.finish(task,mode==='textless'?'':'unfinished',mode==='textless'?'completed':'aborted')
   const reply=await pending;expect(reply).toMatchObject({task_status:'TASK_STATE_DELIVERED',receipt:'routed'});expect(reply.reply_final).toBeUndefined();expect(timer.dispose).toHaveBeenCalledTimes(1)
