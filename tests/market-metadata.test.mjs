@@ -72,6 +72,7 @@ test('the shipped skill installs from the GitHub Release tgz, not from an npm ta
     const text = readFileSync(resolve(root,file),'utf8')
     assert.ok(!text.includes(`${pkgName}@preview`), file)
     assert.ok(!text.includes(`add ${pkgName}\``), file)
+    assert.ok(!/(?:npm i(?:nstall)?|pnpm add)(?: -g)? @nelsonlongxiang\/dsh-open-a2a-net(?![\w-])/.test(text), file)
   }
 })
 test('package payload includes metadata without changing its manifest or dependency contract', () => {
