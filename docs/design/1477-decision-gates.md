@@ -1,11 +1,11 @@
 # #1477 Slice 3a-2：协议裁定记录与实现准入门
 
-- 状态：**已裁定**。O1–O6 由统筹于 2026-12-18 按属主授权裁定（[出处](https://github.com/NelsonLongxiang/dsh-open-a2a-net/issues/1477#issuecomment-7856696953)），L1–L8 由接管本仓开发的 a2a 开发会话于 2026-12-19 选定（[出处](https://github.com/NelsonLongxiang/dsh-open-a2a-net/issues/1477#issuecomment-7872545050)），均选推荐的 A；「裁定」列已回填。
+- 状态：**已裁定**。O1–O6 由统筹于 2026-12-18（UTC）按属主授权裁定（[出处](https://github.com/NelsonLongxiang/dsh-open-a2a-net/issues/1477#issuecomment-7856696953)），L1–L8 由 a2a 开发会话于 2026-12-19 选定，依据是属主当日把本仓的开发、评审、合入与发版整体移交给它（[出处](https://github.com/NelsonLongxiang/dsh-open-a2a-net/issues/1477#issuecomment-7872545050)），均选推荐的 A；「裁定」列已回填。
 - 基线 `next/0.8@c7c845e0a7553c5cc538b4be4e0fbd629d7bcac1`。
 - 依据：[C-min 补充稿](../protocol/delivery-origin-auth-c-min.md) §6 的 O1–O6，以及 [#1478 协议评审稿](1477-pairing-relay-protocol.md)（已合入；node-a 安全复评 PASS，判词见 [PR #1478 评论](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1478#issuecomment-7854305928)）。
 - 归属：O1–O5 与本稿新列的协议裁定项记录于 #1477；O6-a、O6-b 的结论沿 #838 原归属记录，本文只登记其出处。
 
-## 1. 待属主裁定的决策
+## 1. 裁定的决策
 
 ### 1.1 C-min 补充稿 O1–O6
 
@@ -74,7 +74,7 @@
 
 ## 5. 签署方式
 
-属主按编号逐项回复选项字母（例如「O1 A、O2 A……」）；L1–L8 若需补充约束，在选项外写明即可。收到后由本切片的后续提交把「裁定」列改为具体选项、填上裁定出处的评论链接，并把状态改为「已裁定」。未列明选项的 L 项在签署前不得由实现者代为选定。
+属主按编号逐项回复选项字母（例如「O1 A、O2 A……」）；L1–L8 若需补充约束，在选项外写明即可。收到后由本切片的后续提交把「裁定」列改为具体选项、填上裁定出处的评论链接，并把状态改为「已裁定」。未列明选项的 L 项在签署前不得由实现者代为选定；2026-12-19 起本仓开发整体移交 a2a 开发会话，L1–L8 由它依此选定（见状态行）。
 
 O6-a、O6-b 的结论按评审稿 §8 的归属记回 #838，本文只补出处链接，不复制结论正文。
 

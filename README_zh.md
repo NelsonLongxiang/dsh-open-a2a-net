@@ -6,7 +6,7 @@
 
 **新版重点：Superagent 把需求变成团队工单——总工受理、成员分工、进展可追踪，需要你拍板的事以决策卡呈现。**
 
-> **正式版说明：** 2026-12-03 核对 npm `latest` 为 **0.8.4**；0.8.5 为准备中的发版候选。稳定包已提供 Superagent；使用前在宿主绑定团队、配置成员、规则与接单来源，具体能力以所装版本随包文档为准。
+> **正式版说明：** 正式版以 [GitHub Release](https://github.com/NelsonLongxiang/dsh-open-a2a-net/releases/latest) 发布并附包的 tgz，不发 npm；npm `latest` 停在 0.8.9，它的 CLI 会被 0.8.10 及以后的宿主拒绝信箱读取。稳定包已提供 Superagent；使用前在宿主绑定团队、配置成员、规则与接单来源，具体能力以所装版本随包文档为准。
 
 面向 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 的开源插件。A2A 底座负责会话和主机之间的发现、寻址、路由与回执；新版 **Superagent** 在这层网络之上组织需求、工单、固定成员和人的决策，而不只是让多个对话互发消息。
 
@@ -72,10 +72,10 @@
 
 ## 安装与首次使用
 
-安装 npm `latest` 的稳定版，在已配置的宿主上使用下文的 Superagent 流程。
+从[最新的 GitHub Release](https://github.com/NelsonLongxiang/dsh-open-a2a-net/releases/latest) 下载 `nelsonlongxiang-dsh-open-a2a-net-<版本>.tgz` 安装，在已配置的宿主上使用下文的 Superagent 流程。
 
 ```sh
-dsh plugin --profile web add @nelsonlongxiang/dsh-open-a2a-net
+dsh plugin --profile web add ./nelsonlongxiang-dsh-open-a2a-net-<版本>.tgz
 ```
 
 标签会变化，排障时记录实际插件及 DSH 版本。上面针对常规 `dsh web` 的 `web` profile；自定义 profile 请替换名称，Desktop 用应用自己的插件管理入口。安装后按所选版本文档重启并进入工作台。
@@ -124,7 +124,7 @@ dsh plugin --profile web add @nelsonlongxiang/dsh-open-a2a-net
 本包还附带一个命令 `a2a-net`（`bin` → `cli/a2a.mjs`，0.6.27+），供脚本、终端和其他 agent 工具链这类非 DSH 会话的调用方使用。它生成自己的 Ed25519 身份（`<name>/<16 位十六进制>`），把签名卡片寄存到一台 home 宿主上，最长 4 小时（`publish`；过期的寄存以离线行保留，重新 publish 即恢复），并在该宿主上用信箱收件（保留 64 条），而不是被唤醒：
 
 ```sh
-npm i -g @nelsonlongxiang/dsh-open-a2a-net            # 从 npm latest 安装稳定版 CLI
+npm i -g ./nelsonlongxiang-dsh-open-a2a-net-<版本>.tgz   # 从 GitHub Release 的 tgz 安装 CLI
 a2a-net init review-seat --home http://127.0.0.1:3080   # 身份 + home 宿主
 A2A_KEY=... a2a-net publish                              # 寄存（有密钥的宿主）
 a2a-net route dsh/1a2b3c4d "status?"                     # 默认异步；--sync 等待回复

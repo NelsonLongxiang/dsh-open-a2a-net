@@ -54,10 +54,12 @@ test('both locale readmes use only the curated original artwork and state the st
     // Stable positioning is explicit; dated release facts must not imply a preview-only installation.
     assert.ok(intro.includes('Superagent'))
     assert.ok(intro.includes(file === 'README.md' ? 'Stable release' : '正式版说明'))
-    assert.ok(intro.includes('0.8.4') && intro.includes('0.8.5') && !intro.includes('0.7.0'))
+    // Releases are GitHub Releases with the tgz attached (owner 2026-12-19); npm `latest` stays at 0.8.9.
+    assert.ok(intro.includes('GitHub Release') && intro.includes('0.8.9') && !intro.includes('0.7.0'))
     assert.ok(!intro.includes('opt-in') && !intro.includes('预览版'))
     const pkgName = JSON.parse(readFileSync(resolve(root,'package.json'),'utf8')).name
-    assert.ok(text.split('\n').includes(`dsh plugin --profile web add ${pkgName}`))
+    const tgz = `./${pkgName.replace(/^@/, '').replace('/', '-')}-<`
+    assert.ok(text.split('\n').some(line => line.startsWith(`dsh plugin --profile web add ${tgz}`) && line.endsWith('>.tgz')))
     assert.ok(!text.includes(`${pkgName}@preview`))
     assert.ok(!text.includes('workbench-demo.png') && !text.includes('ledger-demo.png'))
   }

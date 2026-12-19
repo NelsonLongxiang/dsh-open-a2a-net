@@ -70,11 +70,14 @@ A team session must not initialize/borrow that identity, read its key, impersona
   team's Source sets it while the team is a root. Like `--owes`, every publish states it afresh.
 - A handle stays pinned to the key it was published with, live or offline
   (gh#137): publishing it with a different key (e.g. after `init --force
-  --uuid <same>`) is refused with "held by another key". Run `a2a-net revoke`
-  first (it acts on the current identity's handle, so with the same `--uuid`
-  it removes the old deposit, live or offline); the next publish then takes
-  the new key. A key swap is therefore
-  always an explicit act, never a silent overwrite.
+  --uuid <same>`) is refused with "held by another key". To swap keys, run
+  `a2a-net revoke` with the old key first (a revoke is signed and checked
+  against the key on file, live or offline), then `init --force --uuid
+  <same>`; the next publish takes the new key. In the other order the new key
+  cannot sign the revoke (`cli-signature-invalid`) and the publish stays
+  refused: find the old key, or use a new `--uuid`. A successful revoke also
+  drops the handle's retained mailbox. A key swap is therefore always an
+  explicit act, never a silent overwrite.
 - While deposited, the host serves the card at
   `<home>/a2a/cli/<handle>/.well-known/agent-card.json` and lists the handle
   in its directory as "cli — deposited identity (no wake; mailbox)".
