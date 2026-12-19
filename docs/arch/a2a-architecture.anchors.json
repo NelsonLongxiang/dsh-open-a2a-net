@@ -4,10 +4,10 @@
   "scope": "Committed source only; no deployment inference",
   "sources": {
     "src/index.ts": "5482cb20fc24b35ce444a56c6bd104fab70eeec303796284067fd70f25cc0faf",
-    "src/faces/admin.ts": "722b454bc37696df567ec7d447e5a4f6a7415b52672308dc0dacca007720bb6a",
+    "src/faces/admin.ts": "900956c35dad6d36ee2c9e0c34d6df1ef41966f4482075e7f5e575fdd73c0b53",
     "src/canvas-store.ts": "9dad5ac587712dd19d909e0950482cfa0248aae84ba037d78f9043d3183a77c0",
     "src/peer-store.ts": "71c914eaf00d18c37e694d3546cdc2a867a102af9eabfcf8e58340ea998ab62a",
-    "src/cli-deposit.ts": "5e8515d1c74aed127e34d84cc706cb53c6ce6abf6aa096e9094944b2f0cff382",
+    "src/cli-deposit.ts": "1375a489e1c8fd65114e0de07065e10ca0a38c9e0e2d2474e0d86f70f7d09fc9",
     "nexus-stage/src/workbench.ts": "853c61ad78222b6e18dc112dfa61753c7fb3029861928fcfadf1b3d6d6703a48",
     "nexus-stage/src/federation.ts": "077c68417f38ea157d405a80322e4c08e94d97ce7ce7d76856cb32c63b96dae7",
     "nexus-stage/src/planning-relayout.ts": "7ce77ba2bc95fcbee62af752f22969b726511d8988133e74123a5e04a7a6a571",
