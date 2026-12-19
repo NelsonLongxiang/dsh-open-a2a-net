@@ -1953,23 +1953,27 @@ export function programLiterals(args: unknown): string[] {
 
 /** #1474: how many of the calls counted with a program's card the card lists, the newest. */
 export const PROGRAM_CALLS_SHOWN = 5
-const PROGRAM_CALLS_HEAD = `\n程序内的调用（各自的命令预览，已遮蔽；列出最近 ${String(PROGRAM_CALLS_SHOWN)} 条）：`
+const PROGRAM_CALLS_HEAD = `\n程序内的调用（各自的命令预览，已遮蔽；相同的只列一次，列满 ${String(PROGRAM_CALLS_SHOWN)} 条后，新的调用各自出卡）：`
 /** The repeat tally a decided credential card carries as its last line (see the 24-hour repeat). */
 const REPEAT_TALLY = /\n已重复 \d+ 次；[^\n]*$/
 
 /**
  * #1474: a program card's words with one more call the program dispatched, in that call's own preview, so the card shows
- * what each call counted with it ran or opened, whatever the program's own preview reaches. The newest
- * {@link PROGRAM_CALLS_SHOWN} are listed; a repeat tally stays the last line.
+ * what each call counted with it ran or opened, whatever the program's own preview reaches. A call already listed is not
+ * listed again. Once {@link PROGRAM_CALLS_SHOWN} calls are listed there is no room for another, and the answer is
+ * undefined: that call is not counted with the program but judged on its own, so nothing counted ever leaves the card.
+ * A repeat tally stays the last line.
  */
-export function withProgramCall(reason: string | undefined, call: string): string {
+export function withProgramCall(reason: string | undefined, call: string): string | undefined {
   const whole = reason ?? ''
   const tally = REPEAT_TALLY.exec(whole)?.[0] ?? ''
   const text = whole.slice(0, whole.length - tally.length)
   const at = text.indexOf(PROGRAM_CALLS_HEAD)
   const listed = at < 0 ? [] : text.slice(at + PROGRAM_CALLS_HEAD.length).split('\n').filter(line => line.startsWith('· '))
-  const lines = [...listed, `· ${call.replace(/\s+/g, ' ').trim()}`].slice(-PROGRAM_CALLS_SHOWN)
-  return `${at < 0 ? text : text.slice(0, at)}${PROGRAM_CALLS_HEAD}${lines.map(line => `\n${line}`).join('')}${tally}`
+  const line = `· ${call.replace(/\s+/g, ' ').trim()}`
+  if (listed.includes(line)) return whole
+  if (listed.length >= PROGRAM_CALLS_SHOWN) return undefined
+  return `${at < 0 ? text : text.slice(0, at)}${PROGRAM_CALLS_HEAD}${[...listed, line].map(row => `\n${row}`).join('')}${tally}`
 }
 
 /**

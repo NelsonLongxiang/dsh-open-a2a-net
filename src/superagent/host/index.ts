@@ -7321,15 +7321,18 @@ export class SuperagentHost {
     const cooldownKey = outKey ?? repeatKey
     // #1474: a call a program dispatches is that program's own access when the program spells out the command or file it
     // names (see programLiterals) and the program's call raised or joined a card for the same kinds (the same paths where
-    // that card named any). A call that sends goes only onto a card that sent and is still undecided: what a decision covers
-    // is the reading of a place, as above. Such a call is put on that card in its own preview (withProgramCall), so the card
-    // shows what it ran or opened, and counts once with it: no card, no tally, no dedup entry of its own. A「停掉」on that
-    // card or on this call's own key raises as before, and so does a card that is gone.
+    // that card named any). A call that sends goes only onto a card that sent and is still open: what a decision covers,
+    // the owner's or the timeout's, is the reading of a place, as above. Such a call is put on that card in its own preview
+    // (withProgramCall), so the card shows what it ran or opened, and counts once with it: no card, no tally, no dedup entry
+    // of its own. A「停掉」on that card or on this call's own key raises as before, and so does a card that is gone, a card
+    // whose list is full and does not have this call, or the card a session's accesses go to at the card limit (that card
+    // counts every access as its own; see credentialFullCard).
     const root = opts?.rootRef !== undefined ? this.credentialRootCard.get(`${session}|${opts.rootRef}`) : undefined
     const named = root !== undefined ? callTarget(auditedTool, auditedArgs) : undefined
     if (root !== undefined && named !== undefined && nowMs - root.at < CREDENTIAL_ROOT_KEPT_MS && root.literals.includes(named) && !overCap && cardKinds.length > 0
-      && (!outbound || (root.outbound && this.credentialChoice(root.card) === undefined)) && cardKinds.every(kind => rootCovers(root, kind, paths?.[kind]))
+      && (!outbound || (root.outbound && this.decisions.get(root.card)?.decided === undefined)) && cardKinds.every(kind => rootCovers(root, kind, paths?.[kind]))
       && this.credentialChoice(root.card) !== CREDENTIAL_STOP && this.credentialChoice(this.credentialRepeat.get(repeatKey)?.card) !== CREDENTIAL_STOP
+      && !this.isCredentialFullCard(root.card)
       && this.decisions.noteInside(root.card, { at, tool: auditedTool, kinds: [...cardKinds], preview, root: opts!.rootRef! }, reason => withProgramCall(reason, `${auditedTool} ${preview}`))) {
       this.credentialHits.push({ at, session, role, tool: auditedTool, kinds, preview, dedupedCard: root.card, root: opts!.rootRef! })
       if (this.credentialHits.length > CREDENTIAL_HITS_KEPT) this.credentialHits.splice(0, this.credentialHits.length - CREDENTIAL_HITS_KEPT)
