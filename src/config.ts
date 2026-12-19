@@ -268,7 +268,7 @@ export interface Config {
   readonly wakeMaxConcurrent: number
   /**
    * #990 P1: host memory ceiling in MiB for launching wakes (default `min(40% of host RAM, 75% of V8 heap_size_limit)`, 0 disables).
-   * Admission checks both `process.memoryUsage().rss` against `wakeMemoryBudgetMiB` and `heapUsed + estimated wake expansion`
+   * Admission checks both RSS plus process swap (when available on Linux) against `wakeMemoryBudgetMiB` and `heapUsed + estimated wake expansion`
    * against `min(wakeMemoryBudgetMiB, 85% of V8 heap_size_limit)`.
    */
   readonly wakeMemoryBudgetMiB: number

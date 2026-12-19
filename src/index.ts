@@ -50,7 +50,7 @@ import { ExposureStore } from './exposure-store.ts'
 import { applyOwnerSettings, loadSeatNames, onHomeA2aWritten, writeHomeA2a, type OwnerSettings } from './owner-settings.ts'
 import { createLiveNetConfig, forgetPeerEntries } from './live-net-config.ts'
 import { CLI_HANDLE_RE, CliDepositStore, markReturnedReceipt, remoteCliTarget, type ReceiptSettlement } from './cli-deposit.ts'
-import { WakeBlockedError, WakeCoordinator, canQueueBlockedWake, isGlobalWakeBudgetBlock, wakeRefusalText, type WakeBlockReason, type WakePath, type WakePriority } from './wake-guard.ts'
+import { WakeBlockedError, WakeCoordinator, canQueueBlockedWake, heapPressureWarning, isGlobalWakeBudgetBlock, readProcessSwapBytes, wakeRefusalText, type WakeBlockReason, type WakePath, type WakePriority } from './wake-guard.ts'
 import { archivedBySameReceipt } from './task-ledger-rows.ts'
 import { cliHomeChoices, cliHomeOrigin, decideCliHome } from './cli-home.ts'
 import { forwardScope, outboundScope, type OutboundScopeRecords } from './outbound-scope.ts'
@@ -1429,7 +1429,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     } catch { /* unreadable dir: treat size as unknown so wake admission falls back safely */ }
     return undefined
   }
-  const readWakeMemorySample = (): { readonly rss: number; readonly heapUsed: number; readonly heapSizeLimit: number } => {
+  const readWakeMemorySample = (): { readonly rss: number; readonly heapUsed: number; readonly heapSizeLimit: number; readonly swapBytes?: number } => {
     const defaultHeapLimit = getHeapStatistics().heap_size_limit
     const custom = (ctx as unknown as { get(name: string): unknown }).get('a2aWakeMemoryReader')
     if (typeof custom === 'function') {
@@ -1442,7 +1442,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
         }
       }
       if (value !== null && typeof value === 'object') {
-        const rec = value as { rss?: unknown; heapUsed?: unknown; heapSizeLimit?: unknown }
+        const rec = value as { rss?: unknown; heapUsed?: unknown; heapSizeLimit?: unknown; swapBytes?: unknown }
         const mem = process.memoryUsage()
         const rss = typeof rec.rss === 'number' && Number.isFinite(rec.rss) && rec.rss >= 0 ? rec.rss : mem.rss
         const heapUsed = typeof rec.heapUsed === 'number' && Number.isFinite(rec.heapUsed) && rec.heapUsed >= 0
@@ -1451,11 +1451,13 @@ export function apply(ctx: Context, bootConfig: Config): void {
         const heapSizeLimit = typeof rec.heapSizeLimit === 'number' && Number.isFinite(rec.heapSizeLimit) && rec.heapSizeLimit > 0
           ? rec.heapSizeLimit
           : defaultHeapLimit
-        return { rss, heapUsed, heapSizeLimit }
+        const swapBytes = typeof rec.swapBytes === 'number' && Number.isSafeInteger(rec.swapBytes) && rec.swapBytes >= 0 ? rec.swapBytes : undefined
+        return { rss, heapUsed, heapSizeLimit, ...(swapBytes !== undefined ? { swapBytes } : {}) }
       }
     }
     const mem = process.memoryUsage()
-    return { rss: mem.rss, heapUsed: mem.heapUsed, heapSizeLimit: defaultHeapLimit }
+    const swapBytes = readProcessSwapBytes()
+    return { rss: mem.rss, heapUsed: mem.heapUsed, heapSizeLimit: defaultHeapLimit, ...(swapBytes !== undefined ? { swapBytes } : {}) }
   }
   const readWakeRssBytes = (): number => readWakeMemorySample().rss
   const readWakeHeapStats = () => {
@@ -1473,6 +1475,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
   const wakeCoordinator = new WakeCoordinator<Agent>({
     config: wakeGuardConfig,
     readRssBytes: readWakeRssBytes,
+    readSwapBytes: () => readWakeMemorySample().swapBytes,
     readHeapStats: readWakeHeapStats,
     readLogSizeBytes: sessionLogSizeBytes,
     startMaterialize: id => {
@@ -1483,6 +1486,17 @@ export function apply(ctx: Context, bootConfig: Config): void {
       && (path === 'route' || (joinedSessions.has(id) && !liveRoots.has(id))),
   })
   ctx.effect(() => () => { wakeCoordinator.dispose() }, 'a2a: wake coordinator')
+  ctx.effect(() => {
+    const sample = () => {
+      try {
+        const warning = heapPressureWarning(readWakeMemorySample())
+        if (warning !== undefined) logger.warn(warning)
+      } catch { /* diagnostics must not affect host operation */ }
+    }
+    const timer = setInterval(sample, 5 * 60_000)
+    timer.unref?.()
+    return () => clearInterval(timer)
+  }, 'a2a: periodic V8 heap pressure warning')
   const materializeOnce = (id: string, path: WakePath = 'route', priority: WakePriority = 'foreground'): Promise<Agent> | undefined =>
     wakeCoordinator.enqueue(id, path, priority)
   // #990: 30s-cached read-only session log size & RSS health snapshot (`statSync` metadata only, never reads log bodies).
