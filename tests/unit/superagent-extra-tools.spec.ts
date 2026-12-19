@@ -145,7 +145,10 @@ describe('#920 settings write, state memberTools, and health warnings', () => {
     const loaded = new Set(['session-r', 'session-m2'])
     const { h, preset } = makeHost({ registered: () => [name], sessionTools: id => id === 'session-m1' ? scope : [name], loaded })
     try {
-      expect(h.saveSettings({ extraTools: { member: [name] } }, () => true, preset)).toMatchObject({ ok: true })
+      // The receipt of the write keeps the row: only health leaves it out.
+      expect(h.saveSettings({ extraTools: { member: [name] } }, () => true, preset)).toMatchObject({
+        ok: true, unresolved: [expect.objectContaining({ name, reason: 'session-scope-unknown', session: 'session-m1' })],
+      })
       const row = () => h.memberTools().find(r => r.session === 'session-m1')!
       const problems = () => h.health().filter(p => p.code === 'extra-tool-unresolved')
       // Not loaded: the row says the scope is unknown; health says nothing.
