@@ -137,7 +137,11 @@ export type CardWithdrawal = (CardWithdrawer | { readonly by: 'host' }) & { read
 export const withdrawerOf = (delegate: string | undefined): CardWithdrawer => delegate === undefined ? { by: 'owner' } : { by: 'delegate', delegate }
 
 /** One access a summary card stands for. */
-export interface CardAccess { readonly at: string; readonly tool: string; readonly kinds: readonly string[]; readonly preview: string }
+export interface CardAccess {
+  readonly at: string; readonly tool: string; readonly kinds: readonly string[]; readonly preview: string
+  /** #1474: the call id of the `run_code` program this access was made inside, when it was counted with that program's card. */
+  readonly root?: string
+}
 /** How long an access kept on a summary card may wait to be written, so a burst of them is one write. */
 export const ACCESS_WRITE_MS = 1_000
 /** How many of the accesses it stands for a summary card keeps, the newest. */
@@ -446,6 +450,18 @@ export class DecisionBook {
       : c)
     this.save()
     return count
+  }
+
+  /**
+   * #1474: keep a call a program dispatched on the program's card, decided or not: the access is kept with the others (the
+   * newest {@link ACCESSES_KEPT}) and `words` rewrites the card's words to show it. The card's tally of repeats is left as
+   * it is. False when the card is gone.
+   */
+  noteInside(id: string, access: CardAccess, words: (reason: string | undefined) => string): boolean {
+    if (!this.cards.some(c => c.id === id)) return false
+    this.cards = this.cards.map(c => c.id === id ? { ...c, accesses: [...(c.accesses ?? []), access].slice(-ACCESSES_KEPT), reason: words(c.reason) } : c)
+    this.save()
+    return true
   }
 
   /** The newest decided card of one proposer, if any (a declined tool request is not raised again for a while). */

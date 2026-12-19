@@ -1936,24 +1936,40 @@ const PROGRAM_LITERAL = new RegExp(`${QUOTED}|${TEMPLATE_LITERAL.source}`, 'g')
 
 /**
  * #1474: the string literals of a `run_code` program that name a protected place or carry a credential header, as the
- * program would pass them on, and that the program's card shows: the program up to the end of the literal fits in the
- * card's preview ({@link redactedPreview} of `cap` characters). A command or a file a dispatched call names is in the
- * program's card only when it is one of these; one the program builds at run time, or spells out past the preview, is
- * not, and its call is judged on its own. A literal with an escape that cannot be read back is left out.
+ * program would pass them on. A command or a file a dispatched call names is in the program's card only when it is one
+ * of these; one the program builds at run time is not, and its call is judged on its own. A literal with an escape that
+ * cannot be read back is left out.
  */
-export function programLiterals(args: unknown, cap = 200): string[] {
+export function programLiterals(args: unknown): string[] {
   const code = field(args, ['code'])
   if (code === undefined) return []
-  // The preview is made from the call's text, where fields named before the program come first.
-  const text = callText(args)
-  const start = callText({ ...(args as Record<string, unknown>), code: '\u0002' }).indexOf('\u0002')
-  const shownTo = (end: number): boolean => redacted(headOf(compact(text.slice(0, start + end)), Math.max(PREVIEW_WINDOW, cap * 4)), true).length <= cap
   const out = new Set<string>()
   for (const m of code.matchAll(PROGRAM_LITERAL)) {
     const literal = unquoteLiteral(m[0])
-    if (literal !== undefined && literal !== '' && credentialAccess({ command: literal }).length > 0 && shownTo(m.index + m[0].length)) out.add(literal)
+    if (literal !== undefined && literal !== '' && credentialAccess({ command: literal }).length > 0) out.add(literal)
   }
   return [...out]
+}
+
+/** #1474: how many of the calls counted with a program's card the card lists, the newest. */
+export const PROGRAM_CALLS_SHOWN = 5
+const PROGRAM_CALLS_HEAD = `\n程序内的调用（各自的命令预览，已遮蔽；列出最近 ${String(PROGRAM_CALLS_SHOWN)} 条）：`
+/** The repeat tally a decided credential card carries as its last line (see the 24-hour repeat). */
+const REPEAT_TALLY = /\n已重复 \d+ 次；[^\n]*$/
+
+/**
+ * #1474: a program card's words with one more call the program dispatched, in that call's own preview, so the card shows
+ * what each call counted with it ran or opened, whatever the program's own preview reaches. The newest
+ * {@link PROGRAM_CALLS_SHOWN} are listed; a repeat tally stays the last line.
+ */
+export function withProgramCall(reason: string | undefined, call: string): string {
+  const whole = reason ?? ''
+  const tally = REPEAT_TALLY.exec(whole)?.[0] ?? ''
+  const text = whole.slice(0, whole.length - tally.length)
+  const at = text.indexOf(PROGRAM_CALLS_HEAD)
+  const listed = at < 0 ? [] : text.slice(at + PROGRAM_CALLS_HEAD.length).split('\n').filter(line => line.startsWith('· '))
+  const lines = [...listed, `· ${call.replace(/\s+/g, ' ').trim()}`].slice(-PROGRAM_CALLS_SHOWN)
+  return `${at < 0 ? text : text.slice(0, at)}${PROGRAM_CALLS_HEAD}${lines.map(line => `\n${line}`).join('')}${tally}`
 }
 
 /**

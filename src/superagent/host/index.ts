@@ -29,7 +29,7 @@ import { ProgressReceipts } from './progress.ts'
 import { SplitBook } from './split.ts'
 import { progressState } from './progress.ts'
 import { TeamMcp } from './team-mcp.ts'
-import { ANALYSIS_CAP, callTarget, credentialCallDigest, credentialTargetDigest, credentialVerdict, overCapPreview, programLiterals, redactedPreview, sendsProtected, type CredentialKind } from './credential-audit.ts'
+import { ANALYSIS_CAP, callTarget, credentialCallDigest, credentialTargetDigest, credentialVerdict, overCapPreview, withProgramCall, programLiterals, redactedPreview, sendsProtected, type CredentialKind } from './credential-audit.ts'
 import { RosterReports } from './roster.ts'
 import { MemberExecutor, runOf, transientError, type DeliveryEvidence, type MemberTurn, type PrepareRunner, type QueuedAssignment, type SlotReleaseRecord, type StaleEndedReason, type TicketPriority } from './executor.ts'
 import { PiEvents } from './pi-events.ts'
@@ -7319,17 +7319,18 @@ export class SuperagentHost {
     const outbound = !overCap && cardKinds.some(kind => kind !== 'authorization-header') && sendsProtected(auditedTool, auditedArgs)
     const outKey = outbound ? `${session}|out|${credentialCallDigest(auditedArgs)}` : undefined
     const cooldownKey = outKey ?? repeatKey
-    // #1474: a call a program dispatches is that program's own access, already in front of the owner when the program's
-    // card shows the command or file it names (see programLiterals), and the program's call raised or joined a card for
-    // the same kinds (the same paths where that card named any). A call that sends goes only onto a card that sent and is
-    // still undecided: what a decision covers is the reading of a place, as above. Such a call is recorded against that card
-    // and counts once with it: no card, no tally, no dedup entry of its own. A「停掉」on that card or on this call's own key
-    // raises as before.
+    // #1474: a call a program dispatches is that program's own access when the program spells out the command or file it
+    // names (see programLiterals) and the program's call raised or joined a card for the same kinds (the same paths where
+    // that card named any). A call that sends goes only onto a card that sent and is still undecided: what a decision covers
+    // is the reading of a place, as above. Such a call is put on that card in its own preview (withProgramCall), so the card
+    // shows what it ran or opened, and counts once with it: no card, no tally, no dedup entry of its own. A「停掉」on that
+    // card or on this call's own key raises as before, and so does a card that is gone.
     const root = opts?.rootRef !== undefined ? this.credentialRootCard.get(`${session}|${opts.rootRef}`) : undefined
     const named = root !== undefined ? callTarget(auditedTool, auditedArgs) : undefined
     if (root !== undefined && named !== undefined && nowMs - root.at < CREDENTIAL_ROOT_KEPT_MS && root.literals.includes(named) && !overCap && cardKinds.length > 0
       && (!outbound || (root.outbound && this.credentialChoice(root.card) === undefined)) && cardKinds.every(kind => rootCovers(root, kind, paths?.[kind]))
-      && this.credentialChoice(root.card) !== CREDENTIAL_STOP && this.credentialChoice(this.credentialRepeat.get(repeatKey)?.card) !== CREDENTIAL_STOP) {
+      && this.credentialChoice(root.card) !== CREDENTIAL_STOP && this.credentialChoice(this.credentialRepeat.get(repeatKey)?.card) !== CREDENTIAL_STOP
+      && this.decisions.noteInside(root.card, { at, tool: auditedTool, kinds: [...cardKinds], preview, root: opts!.rootRef! }, reason => withProgramCall(reason, `${auditedTool} ${preview}`))) {
       this.credentialHits.push({ at, session, role, tool: auditedTool, kinds, preview, dedupedCard: root.card, root: opts!.rootRef! })
       if (this.credentialHits.length > CREDENTIAL_HITS_KEPT) this.credentialHits.splice(0, this.credentialHits.length - CREDENTIAL_HITS_KEPT)
       this.d.logger.info('superagent: credential-access audit (inside %s, card %s): %s (%s) %s touched %s', opts!.rootRef!, root.card, session, role, auditedTool, cardKinds.join(','))
@@ -7624,12 +7625,12 @@ export class SuperagentHost {
     if (card?.credentialBinding !== undefined) {
       reportedTool = card.credentialBinding.targetId
       resolution = resolveCredentialBlockTarget({ expectedTeamRef: teamRef, binding: card.credentialBinding, role: 'member' })
-      // #1474: a program's card also stands for the calls it dispatched that were counted with it (their root is the
-      // program's own call, the card's traceRef). A program is never blocked; when one tool made all of those calls, that
-      // tool is the one to block.
+      // #1474: a program's card also stands for the calls it dispatched that were counted with it, kept on the card with
+      // the program's own call (the card's traceRef) as their root. A program is never blocked; when one tool made all of
+      // those calls, that tool is the one to block.
       const programRef = card.credentialBinding.traceRef
       if (!resolution.ok && resolution.code === 'ambiguous-target' && card.credentialBinding.teamRef === teamRef) {
-        const folded = [...new Set(this.credentialHits.filter(hit => hit.dedupedCard === cardId && hit.root !== undefined && hit.root === programRef).map(hit => hit.tool))]
+        const folded = [...new Set((card.accesses ?? []).filter(access => access.root !== undefined && access.root === programRef).map(access => access.tool))]
         if (folded.length === 1) {
           reportedTool = folded[0]
           resolution = resolveCredentialBlockTarget({ expectedTeamRef: teamRef, legacyToolName: folded[0], role: 'member' })
