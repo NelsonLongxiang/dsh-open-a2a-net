@@ -1,37 +1,37 @@
 /**
- * #1477 Slice 3b-1a — local pairing trust record: TYPES AND SIGNATURES ONLY.
+ * #1477 Slice 3b-1a — local pairing trust record: the read path the pinned-key verifier (3b-1b)
+ * consumes, and the O3 A address list the owner's pairing confirmation writes.
  *
- * This module is a skeleton. It declares the record shape and the read interface that the
- * pinned-key verifier (3b-1b) will consume, and nothing else. No function here has a body
- * that decides anything: each one returns the "not implemented" answer of its result type.
+ * The book itself stays `PairedPeers` (src/paired-peers.ts). This module only reads it, and the
+ * optional trust field added to a row is:
+ * - O3 A — `verifiedCallerUrls` holds canonical root origins only, at most `PAIRED_AUDIENCES_MAX`,
+ *   written only when the owner confirms a pairing (the W2/W3 sources in
+ *   docs/design/1477-paired-record-inventory.md §3). Never appended at run time from what a request
+ *   says about itself (no TOFU). Absent on rows written before this field: absence means "not
+ *   confirmed for the pinned-key path", never "any address goes".
+ * - O2 A — `X-A2A-Caller-KeyFp` is a locator: it selects one row among several that share a team.
+ *   It never stands in for signature verification, and several active rows that it cannot separate
+ *   refuse as ambiguous. No key is ever tried in turn.
  *
- * Why a separate module, and why every new field is optional:
- * - `PairedPeer` (src/paired-peers.ts) is validated row by row. One required field added to it
- *   would turn every existing `paired-peers.json` on every host into `unreadable`, which the
- *   book rightly treats as refusal. Whether, and how, rows written before this slice may serve
- *   the pinned-key path is decision L7, still unruled. So nothing here is required, and the
- *   existing read and write paths are not touched.
- * - Decisions already ruled (统筹, #1477 comment 7856696953): O2 A and O3 A. They fix the
- *   meaning of the two optional fields below:
- *     · O3 A — `verifiedCallerUrls` holds canonical root origins only, at most
- *       `PAIRED_AUDIENCES_MAX`, written only when the owner confirms a pairing. Never appended
- *       at run time from what a request says about itself (no TOFU).
- *     · O2 A — `X-A2A-Caller-KeyFp` is a locator: it selects one row among several that share a
- *       team. It never stands in for signature verification, and several active rows that it
- *       cannot separate refuse as ambiguous. No key is ever tried in turn.
+ * Nothing here writes: the lookup reads `PairedPeers.list()` and returns the row or a refusal. In
+ * particular a request naming an address that is not on the row changes nothing on disk.
  *
- * What is deliberately absent until L7 is ruled: any rule that reads a row without
- * `verifiedCallerUrls` as if it had one. `PairedTrust.unreviewed` is the place holder for
- * that decision; its meaning ("this row may not serve the pinned-key path yet") is fixed by
- * the protocol review (docs/design/1477-pairing-relay-protocol.md §4 item 2), the entry and
- * the refusal code are not.
+ * Decision L7 (whether, and how, rows written before the trust fields may serve the pinned-key
+ * path) is still unruled. The protocol review (docs/design/1477-pairing-relay-protocol.md §4 item 2)
+ * fixes the direction: suitability must be shown by the original confirmation; missing information
+ * goes to an explicit review, and a confirmation is never made up from a cache or from what a
+ * request says. So this slice refuses such a row as `unreviewed` rather than deriving a list from
+ * `baseUrl`: a refusal grants nothing, while the derive rule would answer L7 without a ruling.
  *
- * Tests: tests/unit/paired-trust.spec.ts — the O2 and O3 cases are written and skipped; the
- * L7 cases are left as named placeholders.
+ * Tests: tests/unit/paired-trust.spec.ts — the O2 and O3 cases are live; the L7 cases are still
+ * named placeholders because the ruling is open.
  * @module @nelsonlongxiang/dsh-open-a2a-net/paired-trust
  */
 
-import { PAIRED_AUDIENCES_MAX, type PairedPeer } from './paired-peers.ts'
+import { sameHostUrl } from './live-net-config.ts'
+import { isRootOriginUrl, originOf } from './origin-claim.ts'
+import { hostKeyFingerprint } from './pair-intake.ts'
+import { PAIRED_AUDIENCES_MAX, PairedPeers, type PairedPeer } from './paired-peers.ts'
 
 /** Upper bound on a `verifiedCallerUrls` list; the same bound pairing audiences already have (O3 A). */
 export const PAIRED_VERIFIED_CALLER_URLS_MAX = PAIRED_AUDIENCES_MAX
@@ -61,7 +61,7 @@ export type PairedTrustRefusal =
   | 'url-not-allowed'
   /** The stated locator does not name the key pinned on the row (O2 A). */
   | 'key-fp-mismatch'
-  /** Placeholder for L7: the row predates the trust fields and may not serve the pinned-key path yet. */
+  /** L7 placeholder: the row predates the trust fields and may not serve the pinned-key path yet. */
   | 'unreviewed'
 
 export type PairedTrustLookup =
@@ -90,10 +90,45 @@ export interface PairedTrustReader {
   lookupForPinnedKey(caller: PairedTrustCaller): PairedTrustLookup
 }
 
+/** The full 64-hex fingerprint of a row's pinned key, or undefined when it does not parse as one. */
+const pinnedKeyFp = (row: PairedTrustRow): string | undefined => hostKeyFingerprint(row.publicKey)
+
 /**
- * The skeleton reader. Constructed with the path of `paired-peers.json` and answering every
- * lookup with `unreviewed`: no row may serve the pinned-key path until L7 is ruled and the
- * body is implemented.
+ * Whether a tombstone is held for what the caller states: the same address (record `baseUrl`, an
+ * O3 A confirmed root, or — for rows written before the trust field — the stored audiences), or the
+ * same pinned key when the caller sends its fingerprint. A team is not needed here: a tombstone
+ * for an address or a key wins whatever team the request claims.
+ */
+const tombstoneMatches = (row: PairedTrustRow, caller: PairedTrustCaller): boolean => {
+  if (row.revokedAt === null) return false
+  const declaredRoot = isRootOriginUrl(caller.callerUrl) ? originOf(caller.callerUrl) : ''
+  if (sameHostUrl(row.baseUrl, caller.callerUrl)) return true
+  if (declaredRoot !== '') {
+    if ((row.verifiedCallerUrls ?? []).some(root => originOf(root) === declaredRoot)) return true
+    if (row.verifiedCallerUrls === undefined && row.audiences.some(url => originOf(url) === declaredRoot)) return true
+  }
+  return caller.keyFp !== undefined && caller.keyFp === pinnedKeyFp(row)
+}
+
+/** Whether the caller's stated address is one of the row's confirmed canonical root origins (O3 A). */
+const addressAllowed = (row: PairedTrustRow, callerUrl: string): boolean => {
+  if (!isRootOriginUrl(callerUrl)) return false
+  const origin = originOf(callerUrl)
+  return (row.verifiedCallerUrls ?? []).some(root => originOf(root) === origin)
+}
+
+/**
+ * The reader 3b-1b consumes. It reads the same book `PairedPeers` keeps, row by row through the
+ * same validation, and answers one of:
+ *
+ * - `unreadable`: the book cannot be trusted (fail closed, never treated as empty);
+ * - `revoked`: a tombstone names this address or this pinned key;
+ * - `ambiguous`: several active rows share the team and no multi-row locator separates them;
+ * - `key-fp-mismatch`: the locator names no pinned key among the team's active rows;
+ * - `unreviewed`: the selected row predates the trust fields (L7 unruled — refused, not guessed);
+ * - `url-not-allowed`: the stated address is not one of the row's confirmed root origins;
+ * - `none`: nothing is held for this caller's team (an unpaired source, to the online-card path);
+ * - `active`: the one row the caller may be verified against.
  */
 export class PairedTrust implements PairedTrustReader {
   constructor(
@@ -101,7 +136,27 @@ export class PairedTrust implements PairedTrustReader {
     private readonly path: string,
   ) {}
 
-  lookupForPinnedKey(_caller: PairedTrustCaller): PairedTrustLookup {
-    return { state: 'unreviewed' }
+  lookupForPinnedKey(caller: PairedTrustCaller): PairedTrustLookup {
+    const rows = new PairedPeers(this.path).list() as readonly PairedTrustRow[] | undefined
+    if (rows === undefined) return { state: 'unreadable' }
+
+    if (rows.some(row => tombstoneMatches(row, caller))) return { state: 'revoked' }
+
+    const active = rows.filter(row => row.revokedAt === null && row.team === caller.team)
+    if (active.length === 0) return { state: 'none' }
+
+    let selected: PairedTrustRow
+    if (caller.keyFp !== undefined) {
+      const named = active.filter(row => pinnedKeyFp(row) === caller.keyFp)
+      if (named.length !== 1) return { state: 'key-fp-mismatch' }
+      selected = named[0]!
+    } else {
+      if (active.length > 1) return { state: 'ambiguous' }
+      selected = active[0]!
+    }
+
+    if (selected.verifiedCallerUrls === undefined) return { state: 'unreviewed' }
+    if (!addressAllowed(selected, caller.callerUrl)) return { state: 'url-not-allowed' }
+    return { state: 'active', row: selected }
   }
 }

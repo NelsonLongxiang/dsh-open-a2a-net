@@ -20,6 +20,7 @@ import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node
 import { dirname } from 'node:path'
 import { canvasOwnerFingerprint } from './canvas-id.ts'
 import { sameHostUrl } from './live-net-config.ts'
+import { isRootOriginUrl } from './origin-claim.ts'
 import { hostKeyFingerprint } from './pair-intake.ts'
 import { blueprintHttpUrl, type NetworkSettings } from './superagent/host/staffing.ts'
 
@@ -79,9 +80,16 @@ export interface PairedPeer {
   readonly revokedAt: string | null
   /** #838 S2d: optional net network-config delta applied by this pairing, for opt-in rollback on unpair/revoke. */
   readonly appliedNetwork?: PairedNetworkDelta
+  /**
+   * #1477 C-min (O3 A): the canonical root origins of this peer that the owner confirmed while pairing.
+   * Optional and absent on rows written before the trust field existed; absence means "not confirmed for
+   * the pinned-key path", never "any address goes". Written only by a pairing confirmation, never at
+   * run time from a request (no TOFU).
+   */
+  readonly verifiedCallerUrls?: readonly string[]
 }
 
-export type PairedInput = Pick<PairedPeer, 'id' | 'name' | 'baseUrl' | 'team' | 'publicKey' | 'audiences' | 'appliedNetwork'>
+export type PairedInput = Pick<PairedPeer, 'id' | 'name' | 'baseUrl' | 'team' | 'publicKey' | 'audiences' | 'appliedNetwork' | 'verifiedCallerUrls'>
 
 /** What this host holds about a caller's address. `unreadable` must be treated as refusal, not as `none`. */
 export type PairedLookup =
@@ -103,6 +111,25 @@ const uniqueHostUrls = (items: unknown, max: number): items is readonly string[]
     const item = items[i]
     if (!blueprintHttpUrl(item)) return false
     for (let j = 0; j < i; j++) if (sameHostUrl(items[j] as string, item)) return false
+  }
+  return true
+}
+
+const sameRootOrigin = (a: string, b: string): boolean => {
+  try { return new URL(a).origin === new URL(b).origin } catch { return false }
+}
+
+/**
+ * #1477 C-min (O3 A): a `verifiedCallerUrls` list holds canonical root origins only, at most
+ * `PAIRED_AUDIENCES_MAX`, with no duplicate origin. Absent is valid (rows written before the field).
+ */
+const validVerifiedCallerUrls = (value: unknown): boolean => {
+  if (value === undefined) return true
+  if (!Array.isArray(value) || value.length > PAIRED_AUDIENCES_MAX) return false
+  for (let i = 0; i < value.length; i++) {
+    const item = value[i]
+    if (typeof item !== 'string' || !isRootOriginUrl(item)) return false
+    for (let j = 0; j < i; j++) if (sameRootOrigin(item, value[j] as string)) return false
   }
   return true
 }
@@ -259,7 +286,7 @@ const validInput = (r: Partial<PairedInput>): boolean =>
   typeof r.id === 'string' && /^pair_[0-9a-f]{16}$/.test(r.id) && text(r.name) && text(r.team)
   && blueprintHttpUrl(r.baseUrl) && typeof r.publicKey === 'string' && hostKeyFingerprint(r.publicKey) !== undefined
   && Array.isArray(r.audiences) && r.audiences.length <= PAIRED_AUDIENCES_MAX && r.audiences.every(a => blueprintHttpUrl(a))
-  && validNetworkDelta(r.appliedNetwork)
+  && validNetworkDelta(r.appliedNetwork) && validVerifiedCallerUrls(r.verifiedCallerUrls)
 
 const validRow = (row: unknown): row is PairedPeer => {
   const r = row as Partial<PairedPeer> | null
@@ -331,6 +358,7 @@ export class PairedPeers {
       fingerprint: canvasOwnerFingerprint(input.publicKey), audiences: [...input.audiences],
       pairedAt: new Date(this.now()).toISOString(), revokedAt: null,
       ...(appliedNetwork !== undefined ? { appliedNetwork } : {}),
+      ...(input.verifiedCallerUrls !== undefined ? { verifiedCallerUrls: [...input.verifiedCallerUrls] } : {}),
     }
     this.save([...kept, peer])
     return { ok: true, peer }

@@ -32,6 +32,7 @@ import type WebServer from '@deepseek-ai/dsh-host-webserver'
 import { canvasOwnerFingerprint } from '../canvas-id.ts'
 import { encodePublicKey } from '../card.ts'
 import { sameHostUrl } from '../live-net-config.ts'
+import { isRootOriginUrl, originOf } from '../origin-claim.ts'
 import {
   halfFor, PAIR_TTL_MAX_MS, PAIR_VERSION, PAIR_WIRE_MAX, signPairBlueprint, verifyPairBlueprint,
   type PairBlueprint, type PairOpInput, type SignedPairBlueprint,
@@ -476,6 +477,23 @@ export function registerPairFaces(webServer: WebServer, d: PairFaceDeps): void {
   }
 
   /**
+   * #1477 C-min (O3 A): the canonical root origins a pairing confirmation is allowed to record as
+   * `verifiedCallerUrls`. Order is preserved, duplicates collapse by origin, and a non-root address
+   * (a path, a query, a bare host prefix) is dropped rather than stored in a non-canonical form.
+   */
+  const confirmedRootOrigins = (urls: readonly string[]): string[] => {
+    const out: string[] = []
+    for (const url of urls) {
+      if (!isRootOriginUrl(url)) continue
+      const origin = originOf(url)
+      if (origin === '' || out.includes(origin)) continue
+      out.push(origin)
+      if (out.length >= PAIRED_AUDIENCES_MAX) break
+    }
+    return out
+  }
+
+  /**
    * Confirmed local pairing addresses belonging to this host (`ownCardUrl` and configured `originClaimUrl`).
    * Deliberately excludes global `originClaimAudiences` (which may hold audiences for existing third-party peers)
    * and never accepts unverified request-supplied URLs.
@@ -733,6 +751,7 @@ export function registerPairFaces(webServer: WebServer, d: PairFaceDeps): void {
             team: cleanText(card.team, 'peer'),
             publicKey: card.publicKey,
             audiences: [targetUrl].slice(0, PAIRED_AUDIENCES_MAX),
+            verifiedCallerUrls: confirmedRootOrigins([targetUrl]),
           }
           const committed = commitHalfAndPair(ownHalf.ops, peerInput, replaceRevoked)
           if (!committed.ok) {
@@ -865,6 +884,7 @@ export function registerPairFaces(webServer: WebServer, d: PairFaceDeps): void {
             team: cleanText(waiting.proposal.peerTeam, 'peer'),
             publicKey: half.other.publicKey,
             audiences: waiting.proposal.peerAudiences.filter(a => blueprintHttpUrl(a)).slice(0, PAIRED_AUDIENCES_MAX),
+            verifiedCallerUrls: confirmedRootOrigins([waiting.proposal.fromUrl, ...waiting.proposal.peerAudiences]),
           }
 
           let grantedByPair = false

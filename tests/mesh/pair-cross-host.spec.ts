@@ -112,6 +112,9 @@ describe('#838 S2a-4 cross-host pairing on two real hosts', () => {
       const bookB = JSON.parse(readFileSync(pathB, 'utf8')) as { version: number; peers: Array<{ id: string; baseUrl: string; revokedAt: string | null }> }
       expect(bookA).toMatchObject({ version: 1, peers: [expect.objectContaining({ id: pairId, baseUrl: b.baseUrl, revokedAt: null })] })
       expect(bookB).toMatchObject({ version: 1, peers: [expect.objectContaining({ id: pairId, baseUrl: a.baseUrl, revokedAt: null })] })
+      // #1477 C-min (O3 A): the confirmation writes the peer's confirmed root origin; nothing else.
+      expect((bookA as { peers: Array<{ verifiedCallerUrls?: string[] }> }).peers[0]!.verifiedCallerUrls).toEqual([b.baseUrl])
+      expect((bookB as { peers: Array<{ verifiedCallerUrls?: string[] }> }).peers[0]!.verifiedCallerUrls).toEqual([a.baseUrl])
 
       // 6. Revoke leaves a tombstone that unpair refuses; corrupt file surfaces unreadable and fails closed.
       const revA = await postPair(a.baseUrl, { action: 'revoke', id: pairId })

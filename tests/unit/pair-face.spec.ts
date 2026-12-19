@@ -256,7 +256,37 @@ describe('#838 S2a-4 pair faces — bilateral flow, wire gates, and rollback', (
     expect(hostB.network.peers).toEqual([hostA.baseUrl])
     expect(new PairedPeers(hostA.pairedPath, () => clock).lookup(hostB.baseUrl)).toMatchObject({ state: 'active', peer: { id: pairId, publicKey: hostB.publicKey } })
     expect(new PairedPeers(hostB.pairedPath, () => clock).lookup(hostA.baseUrl)).toMatchObject({ state: 'active', peer: { id: pairId, publicKey: hostA.publicKey } })
+    // #1477 C-min (O3 A): each confirmation records the peer's confirmed root origin only.
+    expect((new PairedPeers(hostA.pairedPath, () => clock).list()![0] as { verifiedCallerUrls?: string[] }).verifiedCallerUrls).toEqual([hostB.baseUrl])
+    expect((new PairedPeers(hostB.pairedPath, () => clock).list()![0] as { verifiedCallerUrls?: string[] }).verifiedCallerUrls).toEqual([hostA.baseUrl])
     expect((await hostB.call('/__dsh_a2a/pair', 'GET', undefined, { headers: ownerHeaders })).body.pending).toEqual([])
+  })
+
+  it('#1477 O3 A: a confirmation keeps only canonical root origins — a mounted address adds no verifiedCallerUrls entry', async () => {
+    let clock = 1_700_000_000_000
+    const cards = new Map<string, A2aPeerCard>()
+    let hostB!: FakeHost
+    const hostA = makeHost({
+      team: 'alpha', baseUrl: 'http://alpha.test:1/mount', now: () => clock, cards,
+      peerRouter: async (_url, init) => {
+        const res = await hostB.call('/a2a/pair/propose', 'POST', undefined, { rawBody: String(init?.body ?? ''), remoteAddress: '10.8.0.1' })
+        return new Response(JSON.stringify(res.body), { status: res.status, headers: { 'Content-Type': 'application/json' } })
+      },
+    })
+    hostB = makeHost({ team: 'beta', baseUrl: 'http://beta.test:2/mount', now: () => clock, cards })
+    cards.set(hostA.baseUrl, hostA.card)
+    cards.set(hostB.baseUrl, hostB.card)
+    const invite = (await hostB.call('/__dsh_a2a/pair', 'POST', { action: 'invite' }, { headers: ownerHeaders })).body.invite as PairInvite
+    const propRes = await hostA.call('/__dsh_a2a/pair', 'POST', { action: 'propose', invite, targetUrl: hostB.baseUrl }, { headers: ownerHeaders })
+    expect(propRes.status).toBe(200)
+    const pairId = propRes.body.pairId as string
+    expect((await hostB.call('/__dsh_a2a/pair', 'POST', { action: 'accept', pairId }, { headers: ownerHeaders })).status).toBe(200)
+    // baseUrl keeps the mounted address the invite carried, but the confirmed root origin list is empty: a path is not a root origin.
+    for (const host of [hostA, hostB]) {
+      const row = new PairedPeers(host.pairedPath, () => clock).list()![0] as { baseUrl: string; verifiedCallerUrls?: string[] }
+      expect(row.baseUrl).toContain('/mount')
+      expect(row.verifiedCallerUrls).toEqual([])
+    }
   })
 
   it('wire intake: rate-limits BEFORE body/card fetch, refuses bad/replayed/expired invites with opaque 404 and zero SSRF', async () => {
