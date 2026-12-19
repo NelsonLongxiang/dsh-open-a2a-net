@@ -9,9 +9,9 @@
  * #895 (owner ruling 2026-11-26): every hit is still recorded, but only three things raise the owner's P1 card — a call
  * whose actual target is a protected credential file and that reads, sends or copies it; an actual request that carries an
  * Authorization or x-api-key header; and reading another session's token or credential files. A name that only appears in
- * a search term, a description or a note is recorded and nothing more, and the body of a write or an edit is not looked at
- * (#1474). `credentialVerdict`
- * says which kinds are which; a shape it cannot read with confidence falls back to the old behaviour (a card).
+ * a search term, a description or a note is recorded and nothing more, and a write or an edit with a target is judged by
+ * that target alone, not its body (#1474). `credentialVerdict` says which kinds are which; a shape it cannot read with
+ * confidence falls back to the old behaviour (a card).
  *
  * A command or a program longer than {@link ANALYSIS_CAP} is not analyzed: it counts as every kind and raises a card,
  * one for each text.
