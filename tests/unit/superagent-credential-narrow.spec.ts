@@ -3,7 +3,8 @@
  * #895 (owner ruling 2026-11-26): the credential-access audit records every hit but raises the owner's P1 card only for
  * three things: a call that really reads, sends or copies a protected credential file; an actual request that carries an
  * Authorization or x-api-key header; reading another session's credential files. Each case below has a pair: the same
- * name mentioned (recorded, no card) and the same name acted on (card). All paths, headers and values are synthetic.
+ * name mentioned (recorded, no card) and the same name acted on (card); a write or an edit is judged by its target alone,
+ * so a name in its body is not even recorded (#1474). All paths, headers and values are synthetic.
  */
 import { mkdtempSync } from '../temp-dirs.ts'
 import { readFileSync } from 'node:fs'
@@ -34,7 +35,10 @@ describe('structured tools: the field decides, the name alone does not', () => {
     expect(credentialVerdict('write', { file_path: '.worktrees/t/scripts/check.ts', content: "const home = '~/.ssh/id_rsa'; // cli.json, Authorization: Bearer" })).toEqual({ kinds: [], card: [] })
     expect(credentialVerdict('edit', { file_path: 'src/a.ts', old_string: 'x', new_string: 'read ~/.npmrc then .env' })).toEqual({ kinds: [], card: [] })
     expect(credentialVerdict('write', { file_path: 'notes.md', content: 'x', workdir: '/home/dev/.ssh' })).toEqual({ kinds: [], card: [] })
-    expect(credentialVerdict('Edit', { file_path: 'src/a.ts', old_string: 'x', new_string: 'y', cwd: '/home/dev/.aws' })).toEqual({ kinds: [], card: [] })
+    expect(credentialVerdict('Edit', { file_path: 'src/a.ts', old_string: 'x', new_string: 'y', cwd: '/home/dev/.aws/' })).toEqual({ kinds: [], card: [] })
+    expect(credentialVerdict('Write', { file_path: 'src/a.ts', content: 'load .env first' })).toEqual({ kinds: [], card: [] })
+    expect(credentialVerdict('write_file', { TargetFile: 'src/a.ts', CodeContent: 'read ~/.aws/credentials' })).toEqual({ kinds: [], card: [] })
+    expect(credentialVerdict('edit_file', { AbsolutePath: '/repo/src/a.ts', Replacement: 'cat ~/.ssh/id_rsa' })).toEqual({ kinds: [], card: [] })
     carded('write', { file_path: '/home/dev/.ssh/authorized_keys', content: 'x' }, 'credential-file')
     carded('edit', { file_path: '.worktrees/t/.env', old_string: 'a', new_string: 'b' }, 'credential-file')
   })
@@ -66,6 +70,8 @@ describe('structured tools: the field decides, the name alone does not', () => {
     carded('some_unknown_tool', { anything: 'cat ~/.ssh/id_rsa' }, 'credential-file')
     carded('schedule_create', { prompt: 'cat ~/.dsh/a2a/cli.json' }, 'credential-file')
     carded('read', { notAPath: '~/.ssh/id_rsa' }, 'credential-file')
+    carded('write', { filePath: '/home/dev/.ssh/authorized_keys', content: 'x' }, 'credential-file')
+    carded('edit', { old_string: 'a', new_string: 'cat ~/.ssh/id_rsa' }, 'credential-file')
     carded('bash', { script: 'cat ~/.ssh/id_rsa' }, 'credential-file')
   })
 })

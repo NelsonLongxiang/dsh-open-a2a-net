@@ -7249,8 +7249,8 @@ export class SuperagentHost {
    * files, an Authorization header or another session's files is recorded — the kinds, the tool, a redacted preview,
    * never what was read. #895 (owner ruling 2026-11-26): only a call that really reads, sends or copies a protected file,
    * makes a request with an Authorization or x-api-key header, or reads another session's credential files also gives the
-   * owner a P1 card, at most one per session and kind every 10 minutes; a name that only appears in a search term, a
-   * description or a body is recorded and nothing more. It does not block: a team session's sandbox limits writes, not
+   * owner a P1 card, at most one per session and kind every 10 minutes; a name that only appears in a search term or a
+   * description is recorded and nothing more, and a write or an edit is judged by its target alone (#1474). It does not block: a team session's sandbox limits writes, not
    * reads, and the boundary is the owner's to set.
    * @returns the kinds recorded, whether or not a card was raised.
    */
