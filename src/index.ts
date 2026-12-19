@@ -166,6 +166,8 @@ import { hostDiffWiring } from './superagent/host/builder-diff-state.ts'
 import { BuilderRegistry } from './superagent/host/builder-registry.ts'; import { BLUEPRINT_REVIEW_TTL_MS, BuilderRequestStore, buildBlueprintView, delegateRequestIdFrom } from './superagent/host/builder-requests.ts'; import { BlueprintCardLedger, BlueprintCards } from './superagent/host/blueprint-card.ts'
 import { formatBlueprintCardState } from './superagent/host/blueprint-audit.ts'; import { readSeatStatus, lastTurnReason, seatQueuesOf } from './user-sessions.ts'
 import { collectMemberSessionResetReading, createCachedMemberSessionResetReader, INPLACE_RESET_PACKAGE, INPLACE_RESET_SERVICE, MEMBER_SESSION_RESET_SWEEP_INTERVAL_MS, MemberSessionResetRunner } from './superagent/host/member-session-reset.ts'
+import { collectIdleUnloadMembers, IDLE_UNLOAD_SWEEP_INTERVAL_MS, idleUnloadEnabled, idleUnloadThresholdMs, releaseIdleRuntime, runIdleUnloadSweep } from './superagent/host/member-idle-unload.ts'
+import { symbols as cordisSymbols } from '@deepseek-ai/cordis'
 import { registerBuilderFace } from './faces/builder.ts'
 import { registerConsentFace } from './faces/consent.ts'
 import { consentWaiting } from './superagent/host/consent-waiting.ts'
@@ -2664,6 +2666,55 @@ export function apply(ctx: Context, bootConfig: Config): void {
         timer.unref()
         return () => { clearInterval(timer) }
       }, 'a2a: member session reset runner')
+    }
+    // #990: unload an idle member runtime. superagentIdleUnload: false is the rollback switch.
+    ctx.effect(() => {
+      let running = false
+      const timer = setInterval(() => {
+        if (running || !idleUnloadEnabled(config.superagentIdleUnload)) return
+        running = true
+        void runIdleUnloadOnce().finally(() => { running = false })
+      }, IDLE_UNLOAD_SWEEP_INTERVAL_MS)
+      timer.unref()
+      return () => { clearInterval(timer) }
+    }, 'a2a: member idle unload')
+    const runIdleUnloadOnce = async (): Promise<void> => {
+      const thresholdMs = idleUnloadThresholdMs(config.superagentIdleUnloadHours)
+      if (thresholdMs === undefined) return
+      await runIdleUnloadSweep({
+        enabled: () => idleUnloadEnabled(config.superagentIdleUnload),
+        thresholdMs: () => thresholdMs,
+        members: () => collectIdleUnloadMembers({
+          workloads: () => superagentTeams?.localMemberResetWorkloads() ?? [],
+          sessionOf: memberResetLiveSessionOf,
+          archived: id => archivedSessionFilter()?.(id) === true,
+          materializing: id => wakeCoordinator.hasInFlight(id),
+          seatQueues: id => { const agent = memberResetLiveSessionOf(id) as Agent | undefined; return agent === undefined ? undefined : seatQueuesOf(agent) },
+          jobsService: ctx.get('jobs' as never),
+          castQueueService: ctx.get('promptTemplates' as never),
+          goalsService: ctx.get('goals' as never),
+          eventsOf: agent => agent === undefined ? undefined : sessionEventsOf(agent as Agent),
+          unsettled: id => {
+            try {
+              return taskLedger.list().some(row => row.status === 'pending' && (row.receiverSessionId === id || row.deliveredTo === id || row.peer === 'local:' + id))
+            } catch { return undefined }
+          },
+        }),
+        release: async id => {
+          const before = memberResetLiveSessionOf(id) as Agent | undefined
+          if (before === undefined || before.status !== 'idle') return { ok: false, reason: 'changed' }
+          const events = sessionEventsOf(before).length
+          const queues = seatQueuesOf(before)
+          if (queues === undefined || queues.queued > 0 || queues.steered > 0) return { ok: false, reason: 'queue-non-empty' }
+          const released = await releaseIdleRuntime(ctx, cordisSymbols, String(SessionId(id)))
+          if (!released.ok) return released
+          sessionNodes.delete(id)
+          liveRoots.delete(id)
+          if (events < 1 || memberResetLiveSessionOf(id) !== undefined) return { ok: false, reason: memberResetLiveSessionOf(id) !== undefined ? 'still-loaded' : 'events-unknown' }
+          return { ok: true }
+        },
+        log: message => logger.info('a2a: %s', message),
+      })
     }
     const cachedMemberSessionResetRead = createCachedMemberSessionResetReader(() => collectMemberSessionResetReading({
       enabled: config.superagentMemberSessionResetEnabled === true, logMiB: config.superagentMemberSessionResetLogMiB ?? 0, maxAgeHours: config.superagentMemberSessionResetMaxAgeHours ?? 0,
