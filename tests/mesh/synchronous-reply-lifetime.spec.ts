@@ -20,13 +20,21 @@ async function fixture(ttl=60000){
  const queued:any[]=[];b.agents.agent!.followup=m=>queued.push(m)
  const timeouts:Array<{delay:number;dispose:ReturnType<typeof vi.fn>;fire:()=>void}>=[],timeout=b.ctx.timer.timeout.bind(b.ctx.timer)
  vi.spyOn(b.ctx.timer,'timeout').mockImplementation(((fn:()=>void,delay:number)=>{const dispose=vi.fn(timeout(fn,delay));timeouts.push({delay,dispose,fire:fn});return dispose})as any)
- const send=(task:string)=>{const url=au+'/a2a/direct',body=JSON.stringify({team:target,caller_session:cli,task_id:task,message:'sync work',wait:true});return nativeFetch(url,{method:'POST',headers:{'Content-Type':'application/json',Connection:'close',...signOriginClaim({url,method:'POST',body},{caller:'sync-cli',callerUrl:au+'/a2a/cli/'+encodeURIComponent(cli),privateKey:key,unbound:false,now:Date.now()})},body}).then(r=>r.json())}
+ const requests=new Set<Promise<any>>()
+ const send=(task:string)=>{
+  const url=au+'/a2a/direct',body=JSON.stringify({team:target,caller_session:cli,task_id:task,message:'sync work',wait:true})
+  const request=nativeFetch(url,{method:'POST',headers:{'Content-Type':'application/json',Connection:'close',...signOriginClaim({url,method:'POST',body},{caller:'sync-cli',callerUrl:au+'/a2a/cli/'+encodeURIComponent(cli),privateKey:key,unbound:false,now:Date.now()})},body}).then(r=>r.json())
+  requests.add(request)
+  // Own pending requests even when an assertion fails before the test awaits them.
+  void request.then(()=>requests.delete(request),()=>requests.delete(request))
+  return request
+ }
  const finish=(task:string,text='own final',kind='completed')=>{const m=queued.find(x=>x.source.taskId===task);(b.agents.agent!.session as any).events.push({type:'turn/start'},{type:'user/message',data:{content:m.content}},...(text?[{type:'assistant/message',data:{message:{content:[{type:'text',text}]}}}]:[]),{type:'turn/end',data:{reason:{kind}}});b.ctx.emit('agent/status',{agent:b.agents.agent!,status:'idle'})}
- return{a,b,queued,send,finish,timeouts,dispose:async()=>{await a.dispose();await b.dispose()}}
+ return{a,b,queued,send,finish,timeouts,dispose:async()=>{await a.dispose();await b.dispose();await Promise.allSettled([...requests])}}
 }
 it.each(['flush','dead','aborted','textless'] as const)('synchronous forwarded %s placeholder is delivered and both sides retain receipt debt',async mode=>{
  const f=await fixture();try{
-  const pending=f.send('sync-'+mode);await vi.waitFor(()=>expect(f.queued).toHaveLength(1))
+  const pending=f.send('sync-'+mode);await vi.waitFor(()=>expect(f.queued).toHaveLength(1),{timeout:10_000})
   if(mode==='dead'){f.b.agents.agent=undefined;f.b.ctx.emit('agent/status',{agent:{id}as any,status:'idle'})}
   if(mode==='aborted')f.finish('sync-'+mode,'not completed','aborted')
   if(mode==='textless')f.finish('sync-'+mode,'')
@@ -60,8 +68,8 @@ it('cancellation and original task TTL prevent a late final from sending any rec
   const before=(await state(f.a)).archived.length
   f.finish('sync-cancel');await Promise.resolve();expect((await state(f.a)).archived.length).toBe(before)
   await f.send('sync-ttl')
-  const receiptTimer=f.timeouts.filter(x=>x.delay>50000).at(-1)!
-  expect(receiptTimer).toBeDefined();expect(receiptTimer.dispose).not.toHaveBeenCalled()
+  const receiptTimer=await vi.waitFor(()=>{const armed=f.timeouts.filter(x=>x.delay>50000).at(-1);expect(armed).toBeDefined();return armed!})
+  expect(receiptTimer.dispose).not.toHaveBeenCalled()
   const row=(await state(f.b)).tasks.find((r:any)=>r.taskId==='sync-ttl')
   clock=vi.spyOn(Date,'now').mockReturnValue(row.startedAt+60001)
   receiptTimer.fire();expect(receiptTimer.dispose).toHaveBeenCalledTimes(1)
@@ -92,15 +100,27 @@ it('late final with unknown insertion retains one receipt and never blindly repo
  }finally{await f.dispose()}
 })
 it('receipt TTL timer is disposed on cancellation and all resources disappear on unload',async()=>{
- const f=await fixture();try{await f.send('sync-cleanup');const timer=f.timeouts.find(x=>x.delay>50000)!;expect(timer).toBeDefined();expect(timer.dispose).not.toHaveBeenCalled();await post(f.b,'/__dsh_a2a/tasks/cancel',{task_id:'sync-cleanup'});expect(timer.dispose).toHaveBeenCalled()}finally{await f.dispose()}
+  const f=await fixture();try{await f.send('sync-cleanup');const timer=await vi.waitFor(()=>{const armed=f.timeouts.find(x=>x.delay>50000);expect(armed).toBeDefined();return armed!});expect(timer.dispose).not.toHaveBeenCalled();await post(f.b,'/__dsh_a2a/tasks/cancel',{task_id:'sync-cleanup'});expect(timer.dispose).toHaveBeenCalled()}finally{await f.dispose()}
  expect(f.b.ctx.fiber.getEffects()).toHaveLength(0);expect(f.a.ctx.fiber.getEffects()).toHaveLength(0)
 })
 it('plain a2a_route sync caller receives reconcile instruction with visible receiptless bookkeeping',async()=>{
  const f=await fixture();try{const out=await f.a.ctx.tools.get('a2a_route')!.execute({team:target,message:'sync tool work'},runContext(f.a.agents.agent)) as any;expect(out).toMatchObject({ok:true,task_status:'TASK_STATE_DELIVERED',receipt:'none',reply:expect.stringContaining('已送达、未得到最终答复，请按 task id 对账')});expect(out.replyFinal).toBeUndefined();expect((await state(f.a)).tasks.find((r:any)=>r.taskId===out.task_id)).toMatchObject({status:'pending',receiptExpected:false,settleable:false});expect((await state(f.b)).tasks).toEqual([]);expect(f.queued.filter(m=>m.source.taskId===out.task_id)).toHaveLength(1);expect(f.timeouts.filter(x=>x.delay>50000)).toHaveLength(0);f.finish(out.task_id);expect((await state(f.a)).archived).toEqual([])}finally{await f.dispose()}
 })
 it('original receipt expiry and unload dispose timers without borrowing later output',async()=>{
- const f=await fixture(250);try{await f.send('sync-expiry');const timer=f.timeouts.find(x=>x.delay>80&&x.delay<=250)!;expect(timer).toBeDefined();await vi.waitFor(()=>expect(timer.dispose).toHaveBeenCalled());f.finish('sync-expiry');expect((await state(f.a)).archived).toEqual([])}finally{await f.dispose()}
- const g=await fixture();await g.send('sync-unload');const timer=g.timeouts.find(x=>x.delay>50000)!;expect(timer.dispose).not.toHaveBeenCalled();await g.dispose();expect(timer.dispose).toHaveBeenCalled();expect(g.b.ctx.fiber.getEffects()).toHaveLength(0)
+  const f=await fixture(250);try{
+   // The short TTL keeps running while the HTTP reply is delayed by durable I/O.
+   // Observe the timer being armed and later disposed instead of sampling once.
+   await f.send('sync-expiry')
+   const timer=await vi.waitFor(()=>{const armed=f.timeouts.find(x=>x.delay>80&&x.delay<=250);expect(armed).toBeDefined();return armed!})
+   await vi.waitFor(()=>expect(timer.dispose).toHaveBeenCalled())
+   f.finish('sync-expiry');expect((await state(f.a)).archived).toEqual([])
+  }finally{await f.dispose()}
+  const g=await fixture();try{
+   await g.send('sync-unload')
+   const timer=await vi.waitFor(()=>{const armed=g.timeouts.find(x=>x.delay>50000);expect(armed).toBeDefined();return armed!})
+   expect(timer.dispose).not.toHaveBeenCalled()
+  }finally{await g.dispose()}
+  expect((g.timeouts.find(x=>x.delay>50000)!).dispose).toHaveBeenCalled();expect(g.b.ctx.fiber.getEffects()).toHaveLength(0)
 })
 it('same-host plain synchronous placeholder is visible receiptless and never creates an automatic receipt',async()=>{
  const f=await fixture();try{
@@ -118,7 +138,12 @@ it('forwarded synchronous replay after HTTP timeout does not redeliver or duplic
 })
 it.each(['aborted','textless'] as const)('a closed %s reading immediately disposes its receipt waiter without sending or adopting another turn',async mode=>{
  const f=await fixture();try{
-  const task='sync-closed-'+mode,pending=f.send(task);await vi.waitFor(()=>expect(f.queued).toHaveLength(1));await vi.waitFor(()=>expect(f.timeouts.some(x=>x.delay>50000)).toBe(true))
+  const task='sync-closed-'+mode,pending=f.send(task)
+  // The forwarded HTTP request and its durable ledger commits precede both observations.
+  await vi.waitFor(()=>{
+   expect(f.queued).toHaveLength(1)
+   expect(f.timeouts.some(x=>x.delay>50000)).toBe(true)
+  },{timeout:10_000})
   const timer=f.timeouts.find(x=>x.delay>50000)!;expect(timer.dispose).not.toHaveBeenCalled()
   f.finish(task,mode==='textless'?'':'unfinished',mode==='textless'?'completed':'aborted')
   const reply=await pending;expect(reply).toMatchObject({task_status:'TASK_STATE_DELIVERED',receipt:'routed'});expect(reply.reply_final).toBeUndefined();expect(timer.dispose).toHaveBeenCalledTimes(1)

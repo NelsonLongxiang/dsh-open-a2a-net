@@ -62,7 +62,8 @@ for(const close of[false,true])it(`a pending cold receipt retains recovery capac
    return out
   })
   a.agents.agent=originalAgent;a.ctx.emit('agent/created',{agent:originalAgent});releaseWake!({agent:originalAgent});releaseWake=undefined
-  await vi.waitFor(()=>{expect(checkpoints).toHaveLength(1);expect(a.steered.filter(m=>JSON.stringify(m).includes(text))).toHaveLength(1)})
+  // The insertion is produced by the wake continuation after durable ledger commits. A 1-second default window can expire before that work finishes.
+  await vi.waitFor(()=>{expect(checkpoints).toHaveLength(1);expect(a.steered.filter(m=>JSON.stringify(m).includes(text))).toHaveLength(1)},{timeout:10_000})
   const diagnostic={...checkpoints[0],insertions:a.steered.filter(m=>JSON.stringify(m).includes(text)).length}
   console.log('closed-response-journal-observation',JSON.stringify(diagnostic))
   expect(diagnostic.insertions===0||diagnostic.intent||diagnostic.archived,JSON.stringify(diagnostic)).toBe(true)
@@ -72,4 +73,3 @@ for(const close of[false,true])it(`a pending cold receipt retains recovery capac
   expect(a.steered.filter(m=>JSON.stringify(m).includes(text))).toHaveLength(1)
  }finally{captured.fail=false;req?.destroy();releaseWake?.({error:{message:'fixture disposed'}});await b.dispose();await a.dispose()}
 })
-
