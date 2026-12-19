@@ -2625,10 +2625,15 @@ async function postDirect(body) {
 
 /** Ask the host how an earlier attempt of this task id settled. */
 async function queryOutcome(body) {
+  const url = `${home()}/a2a/query`
+  // Signed like every other CLI call (#64 cleanup 3a): this lookup used to go out with the host key only, so it
+  // carried no OriginClaim at all. The digest signs the exact bytes sent; the host ignores the envelope until the
+  // server side of /a2a/query verifies it (#64 item 3b), so nothing is refused that was accepted before.
+  const payload = JSON.stringify({ task_id: body.task_id, fingerprint: payloadFingerprint(body) })
   try {
-    const res = await homeFetch(`${home()}/a2a/query`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json', ...keyHeaders() },
-      body: JSON.stringify({ task_id: body.task_id, fingerprint: payloadFingerprint(body) }),
+    const res = await homeFetch(url, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', ...originClaimFor(home())(url, 'POST', payload), ...keyHeaders() },
+      body: payload,
     })
     return await replyOf(res)
   } catch (error) {
