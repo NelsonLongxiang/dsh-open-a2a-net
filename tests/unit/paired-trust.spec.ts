@@ -145,6 +145,20 @@ describe('#1477 3b-1a paired trust record — O2 A: one row, or ambiguous', () =
     expect(trust.lookupForPinnedKey(caller('shared', host(1), hostKeyFingerprint(publicKey)!))).toEqual({ state: 'ambiguous' })
   })
 
+  it('refuses a locator of any other shape, and the 8-hex value is the first 8 hex of the 64-hex one', () => {
+    // C-min §2.1: the locator is the 8-hex or the 64-hex fingerprint, lower case. Anything else
+    // names no row. The prefix relation is what lets one comparison serve both shapes.
+    const { peers, trust } = book()
+    const held = input(1, { verifiedCallerUrls: [host(1)] })
+    peers.add(held)
+    const fp64 = hostKeyFingerprint(held.publicKey)!
+    expect(fp64.startsWith(canvasOwnerFingerprint(held.publicKey))).toBe(true)
+    for (const bad of [fp64.slice(0, 16), fp64.toUpperCase(), fp64 + '0', 'zz'.repeat(4)]) {
+      expect(trust.lookupForPinnedKey(caller('zone-1', host(1), bad)), bad).toEqual({ state: 'key-fp-mismatch' })
+    }
+    expect(trust.lookupForPinnedKey(caller('zone-1', host(1), fp64.slice(0, 8)))).toMatchObject({ state: 'active', row: { id: id(1) } })
+  })
+
   it('refuses as key-fp-mismatch when the locator names no key pinned on the selected row', () => {
     // O2 A: the locator selects; it never stands in for the signature. A fingerprint that is not the
     // one pinned on the row refuses by name.

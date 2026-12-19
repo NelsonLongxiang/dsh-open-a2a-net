@@ -28,7 +28,6 @@
  * @module @nelsonlongxiang/dsh-open-a2a-net/paired-trust
  */
 
-import { canvasOwnerFingerprint } from './canvas-id.ts'
 import { sameHostUrl } from './live-net-config.ts'
 import { isRootOriginUrl, originOf } from './origin-claim.ts'
 import { hostKeyFingerprint } from './pair-intake.ts'
@@ -99,14 +98,19 @@ export interface PairedTrustReader {
 const pinnedKeyFp = (row: PairedTrustRow): string | undefined => hostKeyFingerprint(row.publicKey)
 
 /**
- * Whether a row's pinned key matches the locator the caller sent. C-min §2.1 carries either the
- * 8-hex canvas owner fingerprint or the 64-hex host key fingerprint; a locator of any other shape
- * matches nothing. It only narrows the candidate set — the verifier still checks the signature.
+ * The two shapes `X-A2A-Caller-KeyFp` may take (C-min §2.1): the 8-hex canvas owner fingerprint
+ * or the 64-hex host key fingerprint, lower case.
+ */
+const LOCATOR_FP = /^(?:[0-9a-f]{8}|[0-9a-f]{64})$/
+
+/**
+ * Whether a row's pinned key matches the locator the caller sent. The 8-hex value is the first
+ * 8 hex of the 64-hex one (both are SHA-256 over the same key bytes), so either is a prefix of
+ * the row's pinned fingerprint. A locator of any other shape matches nothing. It only narrows the
+ * candidate set — the verifier still checks the signature.
  */
 const locatorMatches = (row: PairedTrustRow, keyFp: string): boolean =>
-  keyFp.length === 64 ? pinnedKeyFp(row) === keyFp
-    : keyFp.length === 8 ? canvasOwnerFingerprint(row.publicKey) === keyFp
-      : false
+  LOCATOR_FP.test(keyFp) && (pinnedKeyFp(row)?.startsWith(keyFp) ?? false)
 
 /**
  * Whether a tombstone is held for what the caller states: the same address (record `baseUrl`, an
