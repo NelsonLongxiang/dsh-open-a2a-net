@@ -637,7 +637,9 @@ export class CliDepositStore {
    * question, as the ledger's holdsRow counts them), so a late interim row never hides the result. Null when none
    * matches; 'scope' when none matches but the ledger accepted (settled or held) a receipt for the task from another
    * sender or conversation — a row the ledger turned away (anyone may mail one) never makes a refusal, and with
-   * `trustVerdicts` false (a host whose settlementAuth is off judges nothing) no row does. Reads only: no cursor moves.
+   * `trustVerdicts` false (settlementAuth off, which stores most rows settled without judging them) no row does.
+   * A question is told by its canonical transport id `attention-<task>-<qid>`; one sent on another id reads as a
+   * result. Reads only: no cursor moves.
    */
   receiptRow(handle: string, taskId: string, from: string, contextId: string, trustVerdicts = true): CliMail | null | 'scope' {
     const rows = (this.mailbox.get(handle) ?? []).filter(m => m.receipt_for === taskId)

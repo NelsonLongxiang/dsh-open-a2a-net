@@ -178,6 +178,21 @@ describe('#1492 receipt-read: signed, read-only, one task', () => {
     expect(await heldCall({ handle: HANDLE_A, from: SENDER, taskId: TASK, contextId: 'ctx-other', ts: now, sig: signRead(heldA.key, HANDLE_A, SENDER, TASK, 'ctx-other', now) })).toMatchObject({ status: 403, body: { code: 'cli-receipt-scope' } })
   })
 
+  it('a final attention is a result, and of two interim rows the newest answers', async () => {
+    const now = Date.now()
+    const ask = (store: CliDepositStore, key: Parameters<typeof signRead>[0]) => mountAdmin(store)({ handle: HANDLE_A, from: SENDER, taskId: TASK, contextId: CTX, ts: now, sig: signRead(key, HANDLE_A, SENDER, TASK, CTX, now) })
+    // `a2a receipt T --attention` without a question id rides receipt-T and settles: a later progress step is interim.
+    const { store: fin, a: finA } = storeWith(now)
+    mailReceipt(fin, HANDLE_A, SENDER, CTX, 'needs a human', { transport: `receipt-${TASK}`, disposition: 'attention' })
+    mailReceipt(fin, HANDLE_A, SENDER, CTX, 'step 2', { transport: `progress-${TASK}-2`, disposition: 'progress', settlement: 'none', reason: 'already-settled' })
+    expect(await ask(fin, finA.key)).toMatchObject({ status: 200, body: { ok: true, receipt: { text: 'needs a human' } } })
+    // No result yet: an acknowledgement, then a progress step — the newer one answers.
+    const { store: mid, a: midA } = storeWith(now)
+    mailReceipt(mid, HANDLE_A, SENDER, CTX, 'taken up', { transport: `ack-${TASK}`, disposition: 'acknowledged', settlement: 'held' })
+    mailReceipt(mid, HANDLE_A, SENDER, CTX, 'step 1', { transport: `progress-${TASK}-1`, disposition: 'progress', settlement: 'held' })
+    expect(await ask(mid, midA.key)).toMatchObject({ status: 200, body: { ok: true, receipt: { text: 'step 1' } } })
+  })
+
   it('on a host with settlementAuth off no verdict refuses the read', async () => {
     const now = Date.now()
     const { store, a } = storeWith(now)
@@ -186,6 +201,7 @@ describe('#1492 receipt-read: signed, read-only, one task', () => {
     const ask = (call: ReturnType<typeof mountAdmin>) => call({ handle: HANDLE_A, from: SENDER, taskId: TASK, contextId: CTX, ts: now, sig: signRead(a.key, HANDLE_A, SENDER, TASK, CTX, now) })
     expect(await ask(mountAdmin(store, undefined, { team: 'zone', settlementAuth: 'off' }))).toEqual({ status: 200, body: { ok: true, receipt: null } })
     expect(await ask(mountAdmin(store, undefined, { team: 'zone', settlementAuth: 'observe' }))).toMatchObject({ status: 403, body: { code: 'cli-receipt-scope' } })
+    expect(await ask(mountAdmin(store, undefined, { team: 'zone', settlementAuth: 'enforce' }))).toMatchObject({ status: 403, body: { code: 'cli-receipt-scope' } })
   })
 
   it('cli/a2a.mjs signs the same bytes the host verifies', () => {
@@ -232,6 +248,7 @@ describe('#1492 receipt-read: signed, read-only, one task', () => {
       const none = await run(['receipt-read', TASK, CTX, SENDER])
       expect(none.code).toBe(0)
       expect(none.stdout).toContain(`no receipt yet for ${TASK}`)
+      expect(none.stdout).toContain(`a2a inbox --task ${TASK} --json`)
 
       reply = { ok: true, receipt: { at: Date.now(), from: SENDER, text: 'all done', seq: 3, task_id: `receipt-${TASK}`, receipt_for: TASK, context_id: CTX } }
       const hit = await run(['receipt-read', TASK, CTX, SENDER])

@@ -1141,7 +1141,7 @@ async function cmdReceiptRead() {
   }
   if ((res.status === 401 || res.status === 403) && !hasStructuredRefusal(out)) die(keyHint(res.status))
   if (out.ok !== true) die(`[receipt-read] ${String(out.error ?? `HTTP ${String(res.status)}`)}${res.status === 404 ? ' (a host before receipt-read, #1492: upgrade it)' : ''}${nextLine('receipt-read', out)}`)
-  if (out.receipt === null || out.receipt === undefined) { console.log(`[receipt-read] no receipt yet for ${taskId} from ${from} in ${contextId} (every row for this task: a2a inbox --task ${taskId})`); return }
+  if (out.receipt === null || out.receipt === undefined) { console.log(`[receipt-read] no receipt yet for ${taskId} from ${from} in ${contextId} (every row for this task: a2a inbox --task ${taskId} --json)`); return }
   printMail([out.receipt])
 }
 

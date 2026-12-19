@@ -306,13 +306,15 @@ Files do not go through session messages: use the file channel below, never JPFI
   newest acknowledgement, progress step or question (`{ok:true, receipt:null}`
   when there is none) — and refuses (403 `cli-receipt-scope`) when the only
   receipt the ledger accepted (`settlement` settled or held) for that task names
-  another sender or conversation: check with `a2a-net inbox --task <task_id>`
-  that its sender is the team you routed to or one of its members before asking
-  again with it. A row the ledger turned away never refuses the read, and on a
-  host with `settlementAuth: off` (the ledger judges nothing, so `settled`
-  vouches for nobody) no row does. Read a returned row's `settlement` before
-  acting on it. Signed by the identity; read-only, so `inbox.cursor` and the
-  mailbox stay as they were.
+  another sender or conversation: find that row with `a2a-net inbox --task
+  <task_id> --json` (its sender may be the team, one of its members, or the host
+  answering for the team) and ask again with its `from` and `context_id`. A row
+  the ledger turned away never refuses the read, and on a host with
+  `settlementAuth: off` (which stores most rows settled without judging them) no
+  row does: there a read naming the wrong sender or conversation answers
+  `receipt: null`, so a read that stays null is checked the same way. Read a
+  returned row's `settlement` before acting on it. Signed by the identity;
+  read-only, so `inbox.cursor` and the mailbox stay as they were.
 - A `--sync` route whose reply reached the CLI still gets the target's receipt later. The home keeps it in full but marks it `dup: "sync-answered"`; `inbox` and the hook fold it to one line, and `--json` shows the whole row. Only a reply the target host itself declares final (`reply_final`, sent from 0.6.40) counts — the text of the turn that read the request: a host placeholder such as a flush timeout never does, nor a busy target's other turn, and a target on an older version never sets it, so its receipts arrive unmarked. The mark lives in the home's memory for an hour; after a home restart the receipt arrives unmarked (#298).
 - `inbox --new [--peek]` shows unread mail, oldest first. "Unread" is a local
   cursor (`$A2A_CLI_HOME/inbox.cursor`, tied to the handle) that advances
