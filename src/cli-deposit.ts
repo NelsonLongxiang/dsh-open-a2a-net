@@ -321,6 +321,31 @@ export function verifyForwardCheckQuery(
   }
 }
 
+/**
+ * #1492: the bytes a CLI identity signs to read the receipt for one task it sent — one row, read-only, the inbox
+ * cursor untouched. Domain-separated from the other CLI forms; the CLI builds the identical array (`cli/a2a.mjs`).
+ */
+export const receiptReadPayload = (handle: string, from: string, taskId: string, contextId: string, ts: number): string =>
+  JSON.stringify(['a2a-receipt-read-v1', handle, from, taskId, contextId, ts])
+
+/**
+ * #1492: whether a receipt read is signed by `handle`'s deposited key (live or offline tombstone), fresh within
+ * `ADMISSION_QUERY_WINDOW_MS`, over exactly the sender, task and conversation it names.
+ */
+export function verifyReceiptRead(
+  publicKeySpkiBase64: string | undefined,
+  q: { handle: string; from: string; taskId: string; contextId: string; ts: number; sig: string },
+  now: number,
+): boolean {
+  if (publicKeySpkiBase64 === undefined || publicKeySpkiBase64 === '' || q.handle === '' || q.from === '' || q.taskId === '' || q.contextId === '' || !Number.isFinite(q.ts) || Math.abs(now - q.ts) > ADMISSION_QUERY_WINDOW_MS || q.sig === '') return false
+  try {
+    const publicKey = createPublicKey({ key: Buffer.from(publicKeySpkiBase64, 'base64'), format: 'der', type: 'spki' })
+    return verify(null, Buffer.from(receiptReadPayload(q.handle, q.from, q.taskId, q.contextId, q.ts)), publicKey, Buffer.from(q.sig, 'base64'))
+  } catch {
+    return false
+  }
+}
+
 export const MAILBOX_CAP = 64
 export const MAILBOX_TEXT_CAP = 4000
 /** #990: cap on orphaned `nextSeq` cursors kept after their deposit and mailbox are gone. */
@@ -604,6 +629,16 @@ export class CliDepositStore {
 
   readMail(handle: string): readonly CliMail[] {
     return [...(this.mailbox.get(handle) ?? [])]
+  }
+
+  /**
+   * #1492: the newest row in `handle`'s own mailbox that answers task `taskId` (its `receipt_for`) from `from` in
+   * conversation `contextId` — null when the mailbox holds no row for that task, 'scope' when it holds one only from
+   * another sender or conversation. Reads only: no cursor moves and no other row is returned.
+   */
+  receiptRow(handle: string, taskId: string, from: string, contextId: string): CliMail | null | 'scope' {
+    const rows = (this.mailbox.get(handle) ?? []).filter(m => m.receipt_for === taskId)
+    return rows.find(m => m.from === from && m.context_id === contextId) ?? (rows.length === 0 ? null : 'scope')
   }
 
   /** gh#113: the mailbox with its seq bounds and loss counter; `afterSeq` keeps only newer rows. */

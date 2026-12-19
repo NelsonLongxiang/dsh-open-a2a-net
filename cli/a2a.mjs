@@ -53,7 +53,7 @@ const USAGE = `a2a-net CLI — aligned with the plugin's model tools ('a2a tools
 
 usage: a2a <command> [args] [--home URL] [--key <apiKey>] [--json]
 
-户口制:   init <name> [--uuid 16hex] [--force] · publish [--owes] [--declare progressReceipts,directedSeats,reworkReturns,teamRoster] · inbox [--new|--wait|--hook] · thread <context_id> · receipt <task_id> <result…> · admission <caller> [--local] · revoke
+户口制:   init <name> [--uuid 16hex] [--force] · publish [--owes] [--declare progressReceipts,directedSeats,reworkReturns,teamRoster] · inbox [--new|--wait|--hook] · thread <context_id> · receipt <task_id> <result…> · receipt-read <task_id> <context_id> <from> · admission <caller> [--local] · revoke
 对齐面:   whoami [--standby [DIR[,DIR…]] [--warn-minutes N] [--require-standby] [--check-team TEAM]] · teams [query] · route <team> (<msg…> [--sync] [--context ID] [--task ID] | --check) · status · tasks [--readiness | --task ID] · probe · tell-host <msg…> [--task ID]
 CLI 专有: skills [name] [--json] [--root DIR] · tools (this alignment table) · doctor [--peer URL] · help · version (also --version)
 独立节点: serve [--config node.json] [--host 127.0.0.1|0.0.0.0] [--port N] [--home DIR]   (the network layer without a DSH instance)
@@ -102,6 +102,10 @@ thread:   thread <context_id> [--limit N] [--before C]   one conversation, newes
           took in it (dir "out", from ~/.a2a/sent.jsonl, with the sync reply when there was one);
           --limit 1-200 (default 20), --before takes the next_before a previous page returned;
           read-only: never moves ~/.a2a/inbox.cursor; unscoped counts mailbox rows with no context_id
+
+receipt-read: receipt-read <task_id> <context_id> <from> [--json]   the receipt for one task this identity sent, signed and
+          read-only (#1492): the newest row of this identity's mailbox answering <task_id> from <from> in <context_id>;
+          prints "no receipt yet" (--json: {ok:true, receipt:null}) when there is none; never moves ~/.a2a/inbox.cursor
 
 receipt:  receipt <task_id> [--attention | --acknowledged | --outcome O] [--to TEAM] <one line…>   the formal receipt for a task this identity got:
           settles the caller's debt; the envelope carries disposition "result" (default) or "attention" (a question
@@ -1110,6 +1114,33 @@ function receiptExtras(attention, text) {
     out.tickets = list.map(t => ({ id: t.id, ...(ok(t.title) ? { title: t.title } : {}), ...(ok(t.seat) ? { seat: t.seat } : {}), state: t.state, ...(ok(t.outcome) ? { outcome: t.outcome } : {}) }))
   }
   return out
+}
+
+/**
+ * #1492: the receipt for one task this identity sent, read without the inbox: signed with this identity's key, the
+ * host answers only the newest row of this identity's own mailbox that answers <task_id> from <from> in <context_id>.
+ * Read-only — ~/.a2a/inbox.cursor and the host's mailbox stay as they were.
+ */
+async function cmdReceiptRead() {
+  const [taskId, contextId, from, ...rest] = positionals()
+  if (!taskId || !contextId || !from || rest.length !== 0) usage('usage: a2a receipt-read <task_id> <context_id> <from> [--json]')
+  const id = identity()
+  const ts = Date.now()
+  const sig = edSign(null, Buffer.from(JSON.stringify(['a2a-receipt-read-v1', id.handle, from, taskId, contextId, ts])), createPrivateKey(id.privateKeyPem)).toString('base64')
+  const res = await homeFetch(`${home()}/__dsh_a2a/cli-receipt-read`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', ...keyHeaders() },
+    body: JSON.stringify({ handle: id.handle, from, taskId, contextId, ts, sig }),
+  })
+  const out = await replyOf(res)
+  if (has('--json')) {
+    console.log(JSON.stringify(out))
+    if (out.ok !== true) process.exitCode = 1
+    return
+  }
+  if ((res.status === 401 || res.status === 403) && out.code === undefined) die(keyHint(res.status))
+  if (out.ok !== true) die(`[receipt-read] ${String(out.error ?? `HTTP ${String(res.status)}`)}${res.status === 404 ? ' (a host before receipt-read, #1492: upgrade it)' : ''}${nextLine('receipt-read', out)}`)
+  if (out.receipt === null || out.receipt === undefined) { console.log(`[receipt-read] no receipt yet for ${taskId} from ${from} in ${contextId}`); return }
+  printMail([out.receipt])
 }
 
 async function cmdReceipt() {
@@ -3138,6 +3169,7 @@ async function main() {
     return
   }
   if (cmd === 'receipt') { await cmdReceipt(); return }
+  if (cmd === 'receipt-read') { await cmdReceiptRead(); return }
   if (cmd === 'admission') { await cmdAdmission(); return }
   if (cmd === 'superagent') { await cmdSuperagent(); return }
   if (cmd === 'user') { await cmdUser(); return }

@@ -37,7 +37,7 @@ import { reminderView } from '../reconciliation-state.ts'
 import { CanvasStore, canvasNameReserved as reservedCanvasName, isRemoteMemberRef, validRemoteMemberRef, legacyBareMember } from '../canvas-store.ts'
 import { qualifiedCanvasId } from '../canvas-id.ts'
 import { refreshPeerCard, registerCanvasNotify, type CanvasNotifyDeps } from './canvas-notify.ts'
-import { CLI_HANDLE_RE, cliDepositPublicKey, verifyAdmissionQuery, verifyCliDepositAction, verifyForwardCheckQuery, type CliDepositStore } from '../cli-deposit.ts'
+import { CLI_HANDLE_RE, cliDepositPublicKey, verifyAdmissionQuery, verifyCliDepositAction, verifyForwardCheckQuery, verifyReceiptRead, type CliDepositStore } from '../cli-deposit.ts'
 import type { ForwardPreflightResult } from '../direct-forward.ts'
 import type { Admission } from '../task-auth.ts'
 import type { ExposureStore } from '../exposure-store.ts'
@@ -850,6 +850,37 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
       })
     }),
   }), 'a2a: cli-deposit route')
+  // #1492: one receipt, read by the identity it was mailed to: signed with that identity's deposit key and matched on
+  // the task it answers, its sender and its conversation. Read-only, so the inbox cursor and every other row stay as
+  // they were; a row for that task from another sender or conversation is refused (403), none at all answers null.
+  ctx.effect(() => registerFace(webServer, {
+    kind: 'exact',
+    path: '/__dsh_a2a/cli-receipt-read',
+    handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
+      readJsonBody(req, res, (body) => {
+        const q = body as { handle?: unknown; from?: unknown; taskId?: unknown; contextId?: unknown; ts?: unknown; sig?: unknown }
+        const text = (value: unknown): string => typeof value === 'string' ? value : ''
+        const handle = text(q.handle), from = text(q.from), taskId = text(q.taskId), contextId = text(q.contextId), sig = text(q.sig)
+        let status = 200
+        let payload: string
+        if (handle === '' || from === '' || taskId === '' || contextId === '' || sig === '' || typeof q.ts !== 'number') {
+          status = 400
+          payload = JSON.stringify({ ok: false, code: 'cli-receipt-read-input', error: 'cli-receipt-read takes a non-empty handle, from, taskId, contextId and sig, and a numeric ts', next: adminRefusalNext('cli-receipt-read-input') })
+        } else if (!verifyReceiptRead(cliDepositPublicKey(cliDeposits, handle), { handle, from, taskId, contextId, ts: q.ts, sig }, Date.now())) {
+          status = 403
+          payload = JSON.stringify({ ok: false, code: 'cli-receipt-read-signature', error: 'cli-receipt-read handle signature verification failed', next: adminRefusalNext('cli-receipt-read-signature') })
+        } else {
+          const row = cliDeposits.receiptRow(handle, taskId, from, contextId)
+          if (row === 'scope') status = 403
+          payload = JSON.stringify(row === 'scope'
+            ? { ok: false, code: 'cli-receipt-scope', error: 'the receipt for this task in this mailbox names another sender or conversation', next: adminRefusalNext('cli-receipt-scope') }
+            : { ok: true, receipt: row })
+        }
+        res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
+        res.end(payload)
+      })
+    }),
+  }), 'a2a: cli-receipt-read route')
   // gh#41 fleet planning relay: the GUI asks THIS host to regulate a
   // REMOTE peer's canvas team. The node key never leaves the server —
   // the relay stamps the OriginClaim envelope and forwards to the
@@ -1269,6 +1300,9 @@ export function adminRefusalNext(code: string): string {
     case 'cli-publish': return 'clear what the error names (agent name, card signature or handle; a handle held by another key must be revoked first), then publish a freshly signed card'
     case 'cli-signature-required': return 'upgrade a2a-net CLI to a version that signs cli-deposit inbox and revoke requests with the handle key'
     case 'cli-signature-invalid': return 'sign the request with this handle\'s deposited key and a current timestamp (within 5 minutes), or publish this handle first with `a2a-net publish`'
+    case 'cli-receipt-read-input': return 'send it as `a2a receipt-read <task_id> <context_id> <from>` does: handle, from, taskId and contextId as non-empty strings, ts in milliseconds and sig'
+    case 'cli-receipt-read-signature': return 'sign with this handle\'s deposited key and a current timestamp (within 5 minutes) over the same task, context and sender, or publish this handle first with `a2a-net publish`'
+    case 'cli-receipt-scope': return 'see which sender and conversation the row names with `a2a inbox --task <task_id>`, then ask with those'
     case 'canvas-cli-member': return 'send name and the id of a CLI handle that is already a member of that team, as GET /__dsh_a2a/state lists it under canvas.teams'
     case 'canvas-home-lookup': return 'nothing was changed: check that the tracked peers are up, then ask for the home options again'
     case 'canvas-exists': return 'send a name that no team under canvas.teams in GET /__dsh_a2a/state uses, or send create without requireNew to take the existing team'
