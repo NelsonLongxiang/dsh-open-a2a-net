@@ -871,7 +871,9 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
           status = 403
           payload = JSON.stringify({ ok: false, code: 'cli-receipt-read-signature', error: 'cli-receipt-read handle signature verification failed', next: adminRefusalNext('cli-receipt-read-signature') })
         } else {
-          const row = cliDeposits.receiptRow(handle, taskId, from, contextId)
+          // settlementAuth off stores most receipt rows settled without judging them, so there no verdict on another
+          // sender's row stands behind a refusal (the mode is read per request, as the rows are read).
+          const row = cliDeposits.receiptRow(handle, taskId, from, contextId, config.settlementAuth !== 'off')
           if (row === 'scope') status = 403
           payload = JSON.stringify(row === 'scope'
             ? { ok: false, code: 'cli-receipt-scope', error: 'the receipt the ledger accepted for this task names another sender or conversation', next: adminRefusalNext('cli-receipt-scope') }
@@ -1303,7 +1305,7 @@ export function adminRefusalNext(code: string): string {
     case 'cli-signature-invalid': return 'sign the request with this handle\'s deposited key and a current timestamp (within 5 minutes), or publish this handle first with `a2a-net publish`'
     case 'cli-receipt-read-input': return 'send it as `a2a receipt-read <task_id> <context_id> <from>` does: handle, from, taskId and contextId as non-empty strings, ts in milliseconds and sig'
     case 'cli-receipt-read-signature': return 'sign with this handle\'s deposited key and a current timestamp (within 5 minutes) over the same task, context and sender, or publish this handle first with `a2a-net publish`'
-    case 'cli-receipt-scope': return 'read the row with `a2a inbox --task <task_id>`, check that its settlement is settled or held, then ask with its sender and conversation'
+    case 'cli-receipt-scope': return 'read the rows with `a2a inbox --task <task_id> --json`: the one whose settlement is settled or held is the receipt the ledger accepted (its sender may be the team, one of its members, or the host answering for the team); ask again with its from and context_id'
     case 'canvas-cli-member': return 'send name and the id of a CLI handle that is already a member of that team, as GET /__dsh_a2a/state lists it under canvas.teams'
     case 'canvas-home-lookup': return 'nothing was changed: check that the tracked peers are up, then ask for the home options again'
     case 'canvas-exists': return 'send a name that no team under canvas.teams in GET /__dsh_a2a/state uses, or send create without requireNew to take the existing team'

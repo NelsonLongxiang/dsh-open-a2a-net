@@ -633,18 +633,22 @@ export class CliDepositStore {
 
   /**
    * #1492: the row in `handle`'s own mailbox that answers task `taskId` (its `receipt_for`) from `from` in conversation
-   * `contextId` — the newest result among them (a row that is no acknowledgement or progress step), else the newest
-   * interim one, so a late acknowledgement never hides the result. Null when none matches; 'scope' when none matches
-   * but the ledger accepted (settled or held) a receipt for the task from another sender or conversation — a row the
-   * ledger turned away (anyone may mail one) never makes a refusal. Reads only: no cursor moves, no other row returns.
+   * `contextId` — the newest result among them, else the newest interim one (an acknowledgement, a progress step or a
+   * question, as the ledger's holdsRow counts them), so a late interim row never hides the result. Null when none
+   * matches; 'scope' when none matches but the ledger accepted (settled or held) a receipt for the task from another
+   * sender or conversation — a row the ledger turned away (anyone may mail one) never makes a refusal, and with
+   * `trustVerdicts` false (settlementAuth off, which stores most rows settled without judging them) no row does.
+   * A question is told by its canonical transport id `attention-<task>-<qid>`; one sent on another id reads as a
+   * result. Reads only: no cursor moves.
    */
-  receiptRow(handle: string, taskId: string, from: string, contextId: string): CliMail | null | 'scope' {
+  receiptRow(handle: string, taskId: string, from: string, contextId: string, trustVerdicts = true): CliMail | null | 'scope' {
     const rows = (this.mailbox.get(handle) ?? []).filter(m => m.receipt_for === taskId)
     const exact = rows.filter(m => m.from === from && m.context_id === contextId)
     const interim = (m: CliMail): boolean => m.disposition === 'acknowledged' || m.disposition === 'progress'
+      || (m.disposition === 'attention' && m.task_id?.startsWith(`attention-${taskId}-`) === true)
     const row = exact.find(m => !interim(m)) ?? exact[0]
     if (row !== undefined) return row
-    return rows.some(m => m.settlement === 'settled' || m.settlement === 'held') ? 'scope' : null
+    return trustVerdicts && rows.some(m => m.settlement === 'settled' || m.settlement === 'held') ? 'scope' : null
   }
 
   /** gh#113: the mailbox with its seq bounds and loss counter; `afterSeq` keeps only newer rows. */
