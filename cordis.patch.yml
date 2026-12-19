@@ -6,8 +6,9 @@
 # server and tool runtime — it owns no listener of its own, so compose it
 # beside a webserver row (the stock web profile already has one).
 #
-# Install: `dsh plugin --profile <name> add @nelsonlongxiang/dsh-open-a2a-net`
-# (npm, a local path, or Git). The `dsh plugin` command pnpm-installs the
+# Install: `dsh plugin --profile <name> add <path to the GitHub Release tgz>`
+# (from 0.8.10 releases are GitHub Releases and npm stops at 0.8.9; a local
+# path or Git also work). The `dsh plugin` command pnpm-installs the
 # package into the profile and reconciles it into the profile's
 # `dsh.profile.bundles` layer list.
 #

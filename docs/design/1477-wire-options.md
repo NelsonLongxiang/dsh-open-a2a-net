@@ -1,9 +1,9 @@
 # #1477 Slice 3a-3：L1–L8 线上细节方案
 
-- 状态：**待统筹逐项选定**。每项给出具体方案、推荐与备选；「选定」列在统筹明文结论前保持「待选定」，实现不得按推荐先行。
+- 状态：**已选定**。2026-12-19 属主把本仓的开发、评审、合入与发版整体移交给 a2a 开发会话（统筹改做运维协调），L1–L8 由它依此选定，八项都选推荐的 A（[出处](https://github.com/NelsonLongxiang/dsh-open-a2a-net/issues/1477#issuecomment-7872545050)），§9「选定」列已回填。
 - 基线 `next/0.8@698d98f9022e70d436104a3c90d74042b48820a3`。
 - 依据：3a-2 [裁定记录](1477-decision-gates.md)（#1483，合入提交 `698d98f9`）的 L1–L8 与各片准入门；[C-min 补充稿](../protocol/delivery-origin-auth-c-min.md)；[#1478 协议评审稿](1477-pairing-relay-protocol.md)；统筹对 O1–O6 的裁定见 [#1477 评论](https://github.com/NelsonLongxiang/dsh-open-a2a-net/issues/1477#issuecomment-7856696953)（全部为 A）。
-- 本片只写编码与承载方式，不改变评审稿已定的安全性质。O 列的裁定结果按统筹安排另提小提交回填到裁定记录，本文不复制。
+- 本片只写编码与承载方式，不改变评审稿已定的安全性质。O 列的裁定结果已回填到裁定记录，本文不复制。
 
 ## 0. 现行实现中已核实的事实
 
@@ -221,13 +221,13 @@
 
 | 编号 | 推荐 | 备选 | 选定 |
 |---|---|---|---|
-| L1 | A 数组式签名域，请求摘要同为数组 | B 定长二进制编码 | 待选定 |
-| L2 | A 接收端核对本机确认的授权，代次只拒回退 | B 短期凭证 | 待选定 |
-| L3 | A 单跳由签名域结构保证，不设跳数头 | B 复用委派链跳数 | 待选定 |
-| L4 | A 名片声明能力 | B 请求头协商 | 待选定 |
-| L5 | A 独立签名回调入口 | B 扩展回执信封 | 待选定 |
-| L6 | A 复用幂等存储三种判定 | B 独立工件账本 | 待选定 |
-| L7 | A 显式复核后方可进入 | B 推定已核对 | 待选定 |
-| L8 | A 在途按进入时判定完成 | B 立即中止在途 | 待选定 |
+| L1 | A 数组式签名域，请求摘要同为数组 | B 定长二进制编码 | A（12-19，[出处](https://github.com/NelsonLongxiang/dsh-open-a2a-net/issues/1477#issuecomment-7872545050)） |
+| L2 | A 接收端核对本机确认的授权，代次只拒回退 | B 短期凭证 | A（12-19，[出处](https://github.com/NelsonLongxiang/dsh-open-a2a-net/issues/1477#issuecomment-7872545050)） |
+| L3 | A 单跳由签名域结构保证，不设跳数头 | B 复用委派链跳数 | A（12-19，[出处](https://github.com/NelsonLongxiang/dsh-open-a2a-net/issues/1477#issuecomment-7872545050)） |
+| L4 | A 名片声明能力 | B 请求头协商 | A（12-19，[出处](https://github.com/NelsonLongxiang/dsh-open-a2a-net/issues/1477#issuecomment-7872545050)） |
+| L5 | A 独立签名回调入口 | B 扩展回执信封 | A（12-19，[出处](https://github.com/NelsonLongxiang/dsh-open-a2a-net/issues/1477#issuecomment-7872545050)） |
+| L6 | A 复用幂等存储三种判定 | B 独立工件账本 | A（12-19，[出处](https://github.com/NelsonLongxiang/dsh-open-a2a-net/issues/1477#issuecomment-7872545050)） |
+| L7 | A 显式复核后方可进入 | B 推定已核对 | A（12-19，[出处](https://github.com/NelsonLongxiang/dsh-open-a2a-net/issues/1477#issuecomment-7872545050)） |
+| L8 | A 在途按进入时判定完成 | B 立即中止在途 | A（12-19，[出处](https://github.com/NelsonLongxiang/dsh-open-a2a-net/issues/1477#issuecomment-7872545050)） |
 
-统筹按编号逐项回复方案字母即可；需附加约束时在字母后写明。选定后由后续提交回填「选定」列与出处，各片才可按[裁定记录 §4](1477-decision-gates.md) 的准入门开始运行代码。
+选定结果与出处已回填到「选定」列；各片按[裁定记录 §4](1477-decision-gates.md) 的准入门开始运行代码。

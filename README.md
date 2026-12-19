@@ -6,7 +6,7 @@ English | [中文](README_zh.md)
 
 **Superagent turns requests into team tickets. A router accepts work, fixed members execute it, progress stays visible, and owner decisions arrive as option-based cards.**
 
-> **Stable release:** npm `latest` is **0.8.4** as checked on 2026-12-03; 0.8.5 is the release candidate in preparation. Superagent is available in the stable package; bind the team and configure its members, rules and sources on your host. Use the documentation shipped with your installed version.
+> **Stable release:** releases are published as [GitHub Releases](https://github.com/NelsonLongxiang/dsh-open-a2a-net/releases/latest) with the package tgz attached, not on npm; npm `latest` stays at 0.8.9, whose CLI a 0.8.10 or later host refuses for mailbox reads and revokes. Superagent is available in the stable package; bind the team and configure its members, rules and sources on your host. Use the documentation shipped with your installed version.
 
 An open-source plugin for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness). The A2A foundation handles discovery, addressing, routing and receipts between sessions and hosts. **Superagent** adds requests, scoped tickets, fixed members and human decisions on top—not just messages between multiple chats.
 
@@ -72,10 +72,10 @@ The following artwork is **original hand-drawn-style functional illustration wit
 
 ## Install and try one request
 
-Install the stable release (npm `latest`) to use the Superagent workflow on a configured host:
+Download `nelsonlongxiang-dsh-open-a2a-net-<version>.tgz` from the [latest GitHub Release](https://github.com/NelsonLongxiang/dsh-open-a2a-net/releases/latest) and install it to use the Superagent workflow on a configured host:
 
 ```sh
-dsh plugin --profile web add @nelsonlongxiang/dsh-open-a2a-net
+dsh plugin --profile web add ./nelsonlongxiang-dsh-open-a2a-net-<version>.tgz
 ```
 
 Tags move. Record the actual plugin and DSH versions when reporting issues. These commands target the `web` profile of regular `dsh web`; replace it for a custom profile and use the application’s plugin manager on Desktop. Restart and open the workbench as documented for your chosen release.
@@ -90,7 +90,7 @@ Tags move. Record the actual plugin and DSH versions when reporting issues. Thes
 script is `pnpm build`, but only a Git URL install triggers it, and pnpm 11 blocks a Git package's build script:
 `dsh plugin` reports an error that prints the exact key — add it under `allowBuilds` in the profile's
 `pnpm-workspace.yaml` and run it again. A package installed from the registry already ships its build output and
-does not build; a local-path install does not build either, so run `pnpm build` in that directory first. Building
+does not build, and so does a GitHub Release tgz; a local source directory does not build either, so run `pnpm build` in that directory first. Building
 needs pnpm >=11.24 and <12 (`engines` in `package.json`). A standalone Git install outside a DSH profile can now
 build (the `@deepseek-ai/*` peers come from npm; verified on 0.7.0), so it no longer has to be limited to a registry
 or profile install.) The plugin composes beside the stock webserver row: it registers the state and control routes
@@ -180,7 +180,7 @@ stays listed as an offline row until re-published), and receives into a mailbox 
 entries kept) instead of being woken:
 
 ```sh
-npm i -g @nelsonlongxiang/dsh-open-a2a-net            # install the stable CLI from npm latest
+npm i -g ./nelsonlongxiang-dsh-open-a2a-net-<version>.tgz   # install the CLI from the GitHub Release tgz
 a2a-net init review-seat --home http://127.0.0.1:3080   # identity + home host
 A2A_KEY=... a2a-net publish                              # deposit (key-gated host)
 a2a-net route dsh/1a2b3c4d "status?"                     # async by default; --sync waits for the reply
@@ -494,7 +494,7 @@ the envelope details.
 **Which artifact to build against.** npm direct install already includes the
 four subpaths: every npm release from 0.6.24 on carries them (there is no
 release between 0.5.15 and 0.6.24), so
-`npm install @nelsonlongxiang/dsh-open-a2a-net` works out of the box —
+`npm install @nelsonlongxiang/dsh-open-a2a-net` works out of the box (npm carries up to 0.8.9; for 0.8.10 and later install the GitHub Release tgz) —
 see `examples/external-node/` for a runnable external-node example that
 exercises all four subpaths against an embedded mock peer. The subpath
 exports landed in commit `9cb3852` (0.6.24 has them; the full-card link
