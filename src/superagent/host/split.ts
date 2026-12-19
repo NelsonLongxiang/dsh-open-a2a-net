@@ -81,4 +81,40 @@ export class SplitBook {
   children(parent: string): readonly string[] { return this.parents[parent]?.children ?? [] }
   failed(parent: string): boolean { return this.parents[parent]?.failed === true }
   parentIds(): string[] { return Object.keys(this.parents) }
+
+  /** #990 P4: diagnostic sizes of in-memory split journal structures. */
+  sizes(): { readonly parents: number; readonly cleanups: number; readonly childOf: number } {
+    return {
+      parents: Object.keys(this.parents).length,
+      cleanups: Object.keys(this.cleanups).length,
+      childOf: this.childOf.size,
+    }
+  }
+
+  /**
+   * #990 P4: prune split records whose parent and children have all left the live store
+   * (e.g. archived by state retention), and prune released cleanup journals whose parent and
+   * children are likewise gone. Fail-closed: unreleased cleanups and any split with at least
+   * one live ticket are never dropped.
+   */
+  prune(keepTicketIds: ReadonlySet<string>): { readonly parentsRemoved: number; readonly cleanupsRemoved: number } {
+    let parentsRemoved = 0
+    let cleanupsRemoved = 0
+    for (const [parent, record] of Object.entries(this.parents)) {
+      if (keepTicketIds.has(parent) || record.children.some(child => keepTicketIds.has(child))) continue
+      delete this.parents[parent]
+      parentsRemoved += 1
+    }
+    for (const [triggerId, entry] of Object.entries(this.cleanups)) {
+      if (!entry.released) continue
+      if (keepTicketIds.has(entry.parent) || entry.children.some(child => keepTicketIds.has(child))) continue
+      delete this.cleanups[triggerId]
+      cleanupsRemoved += 1
+    }
+    if (parentsRemoved > 0 || cleanupsRemoved > 0) {
+      this.index()
+      this.save()
+    }
+    return { parentsRemoved, cleanupsRemoved }
+  }
 }

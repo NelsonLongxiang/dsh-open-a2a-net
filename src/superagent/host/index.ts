@@ -788,6 +788,10 @@ export class SuperagentHost {
    * once active count falls below `BOUNDED_SET_CAP`, sizes converge immediately without waiting for new writes.
    */
   private static readonly BOUNDED_SET_CAP = 2_048
+  /** #990 P5: upper bound on per-session/per-ref host metadata maps (`modelResults`, `servedPeerGrants`, `piPins`). */
+  private static readonly METADATA_MAP_CAP = 1_024
+  /** #990 P5: upper bound on distinct rule keys kept in `refusalCounts`. */
+  private static readonly REFUSAL_COUNTS_CAP = 512
 
   private static trimBoundedSet(set: Set<string>, isLive: (entry: string) => boolean): void {
     if (set.size <= SuperagentHost.BOUNDED_SET_CAP) return
@@ -795,6 +799,21 @@ export class SuperagentHost {
       if (set.size <= SuperagentHost.BOUNDED_SET_CAP) break
       if (!isLive(candidate)) set.delete(candidate)
     }
+  }
+
+  private static trimBoundedMap<V>(map: Map<string, V>, cap: number, isLive?: (key: string) => boolean): void {
+    if (map.size <= cap) return
+    for (const key of [...map.keys()]) {
+      if (map.size <= cap) break
+      if (isLive?.(key) === true) continue
+      map.delete(key)
+    }
+  }
+
+  private static setBoundedMap<V>(map: Map<string, V>, key: string, value: V, cap: number, isLive?: (key: string) => boolean): void {
+    map.delete(key)
+    map.set(key, value)
+    SuperagentHost.trimBoundedMap(map, cap, isLive)
   }
 
   private static addBoundedProtectingLive(set: Set<string>, key: string, isLive: (entry: string) => boolean): void {
@@ -874,11 +893,29 @@ export class SuperagentHost {
     if (this.acknowledgedCardNotices.size > SuperagentHost.BOUNDED_SET_CAP) this.trimAcknowledgedCardNotices()
   }
 
-  /** #990: converge all bounded sets to `<= max(BOUNDED_SET_CAP, activeEntries)` without requiring a new write. */
+  /** #990: converge all bounded sets and per-session/per-key metadata maps without requiring a new write. */
   private trimBoundedSets(): void {
     if (this.yglReminded.size > SuperagentHost.BOUNDED_SET_CAP) this.trimYglReminded()
     if (this.acknowledgedCardNotices.size > SuperagentHost.BOUNDED_SET_CAP) this.trimAcknowledgedCardNotices()
     if (this.handedOver.size > SuperagentHost.BOUNDED_SET_CAP) this.trimHandedOver()
+    if (this.modelResults.size > SuperagentHost.METADATA_MAP_CAP) {
+      SuperagentHost.trimBoundedMap(this.modelResults, SuperagentHost.METADATA_MAP_CAP, id => this.isActiveTeamSession(id))
+    }
+    if (this.servedPeerGrants.size > SuperagentHost.METADATA_MAP_CAP) {
+      SuperagentHost.trimBoundedMap(this.servedPeerGrants, SuperagentHost.METADATA_MAP_CAP, id => this.settingsValue.serves?.members.includes(id) === true)
+    }
+    if (this.piPins.size > SuperagentHost.METADATA_MAP_CAP) {
+      const liveRemoteRefs = new Set(this.settings.remoteMembers.map(r => r.ref))
+      SuperagentHost.trimBoundedMap(this.piPins, SuperagentHost.METADATA_MAP_CAP, ref => liveRemoteRefs.has(ref))
+    }
+    if (this.refusalCounts.size > SuperagentHost.REFUSAL_COUNTS_CAP) {
+      SuperagentHost.trimBoundedMap(this.refusalCounts, SuperagentHost.REFUSAL_COUNTS_CAP)
+    }
+  }
+
+  private isActiveTeamSession(session: string): boolean {
+    const s = this.settings
+    return s.router === session || s.members.includes(session) || s.observers.includes(session)
   }
 
   /** #990: read-only sizes of bounded in-memory tracking sets/maps (diagnostics and memory-bound regression tests). */
@@ -888,6 +925,11 @@ export class SuperagentHost {
     readonly handedOver: number
     readonly deliveredMessageRuns: number
     readonly progressGone: number
+    readonly modelResults: number
+    readonly servedPeerGrants: number
+    readonly piPins: number
+    readonly refusalCounts: number
+    readonly splits: ReturnType<SplitBook['sizes']>
     readonly executor: ReturnType<MemberExecutor['inMemoryCacheSizes']>
   } {
     return {
@@ -896,6 +938,11 @@ export class SuperagentHost {
       handedOver: this.handedOver.size,
       deliveredMessageRuns: this.deliveredMessageRuns.size,
       progressGone: this.progress.goneSize(),
+      modelResults: this.modelResults.size,
+      servedPeerGrants: this.servedPeerGrants.size,
+      piPins: this.piPins.size,
+      refusalCounts: this.refusalCounts.size,
+      splits: this.splits.sizes(),
       executor: this.executor.inMemoryCacheSizes(),
     }
   }
@@ -908,12 +955,24 @@ export class SuperagentHost {
   private stateRetentionTick(): void {
     this.trimBoundedSets()
     const keepDays = this.d.stateKeepDays
-    if (keepDays === undefined || keepDays <= 0) return
-    try {
-      const out = applyStateRetention(this.store, { root: this.stateDir, now: Date.parse(this.now()), keepDays })
-      if (out.pruned) this.d.logger.info('superagent: state retention: archived and removed %d ticket(s), %d trigger(s), %d decision(s), %d outbox row(s), %d thread(s) older than %d day(s) into %s', out.tickets, out.triggers, out.decisions, out.outbox, out.threads, keepDays, out.archives.join(', '))
-      else if (out.reason === 'archive-write-failed' || out.reason === 'store-unreadable') this.d.logger.warn('superagent: state retention skipped (%s): the document keeps every row', out.reason)
-    } catch (error) { this.d.logger.warn('superagent: state retention skipped: %s', String(error)) }
+    if (keepDays !== undefined && keepDays > 0) {
+      try {
+        const out = applyStateRetention(this.store, { root: this.stateDir, now: Date.parse(this.now()), keepDays })
+        if (out.pruned) this.d.logger.info('superagent: state retention: archived and removed %d ticket(s), %d trigger(s), %d decision(s), %d outbox row(s), %d thread(s) older than %d day(s) into %s', out.tickets, out.triggers, out.decisions, out.outbox, out.threads, keepDays, out.archives.join(', '))
+        else if (out.reason === 'archive-write-failed' || out.reason === 'store-unreadable') this.d.logger.warn('superagent: state retention skipped (%s): the document keeps every row', out.reason)
+      } catch (error) { this.d.logger.warn('superagent: state retention skipped: %s', String(error)) }
+    }
+    // #990 P4: prune split parent/cleanup entries whose parent & children are no longer in the live store (fail-closed when store unreadable).
+    if (this.store.loadError === undefined) {
+      try {
+        const liveTicketIds = new Set<string>()
+        this.store.tickets.forEach(ticket => { liveTicketIds.add(ticket.id) })
+        const splitPruned = this.splits.prune(liveTicketIds)
+        if (splitPruned.parentsRemoved > 0 || splitPruned.cleanupsRemoved > 0) {
+          this.d.logger.info('superagent: split journal retention: pruned %d parent(s), %d released cleanup(s)', splitPruned.parentsRemoved, splitPruned.cleanupsRemoved)
+        }
+      } catch (error) { this.d.logger.warn('superagent: split journal retention skipped: %s', String(error)) }
+    }
   }
 
   /** #931 R3a-2b: one beat of the assistant events (what the timer runs; a test may call it). Never throws. */
@@ -1830,7 +1889,7 @@ export class SuperagentHost {
     if (remote.platform === PI_PLATFORM) {
       const delivered = this.d.piDeliver?.(remote.ref, remote.key, piCardText(text, kind, ticketId), ticketId, context) ?? false
       // #685 review F2: the key its work went out under, so a stop after the seat leaves the canvas still finds it (and only it).
-      if (delivered) this.piPins.set(remote.ref, remote.key)
+      if (delivered) SuperagentHost.setBoundedMap(this.piPins, remote.ref, remote.key, SuperagentHost.METADATA_MAP_CAP, ref => this.settings.remoteMembers.some(r => r.ref === ref))
       return delivered
     }
     if (this.d.signedPost === undefined || remote.url === '') return false
@@ -4939,7 +4998,13 @@ export class SuperagentHost {
     const answer = await this.forwardPeerChannel(sender, 'peer-channel-list')
     this.syncPeerBindings()
     if (binding !== this.peerChannels.binding('served:' + sender)) return []
-    this.servedPeerGrants.set(sender, { binding, grants: answer.ok === true && Array.isArray(answer.grants) ? answer.grants.filter(validPeerGrantView).map(({ id, ticketId, recipient, expiresAt }) => ({ id, ticketId, recipient, expiresAt })) : [] })
+    SuperagentHost.setBoundedMap(
+      this.servedPeerGrants,
+      sender,
+      { binding, grants: answer.ok === true && Array.isArray(answer.grants) ? answer.grants.filter(validPeerGrantView).map(({ id, ticketId, recipient, expiresAt }) => ({ id, ticketId, recipient, expiresAt })) : [] },
+      SuperagentHost.METADATA_MAP_CAP,
+      id => this.settingsValue.serves?.members.includes(id) === true,
+    )
     this.d.onRolesChanged?.()
     return this.peerGrantViews(sender)
   }
@@ -6278,8 +6343,8 @@ export class SuperagentHost {
       // The outcome is kept for the team page (review of #566: the host log does not reach the operator, so a silent miss looked like success).
       const at = this.now(), model = `${pick.provider}/${pick.model}${pick.reasoningEffort !== undefined ? ` (${pick.reasoningEffort})` : ''}`
       void select(session, pick).then(
-        ok => { this.modelResults.set(session, { model, at, ok: ok === true, ...(ok === true ? {} : { error: 'session not loaded, or the model service refused it' }) }); if (ok !== true) this.d.logger.warn('superagent: the team model was not selected for %s', session) },
-        error => { this.modelResults.set(session, { model, at, ok: false, error: String(error).slice(0, 300) }); this.d.logger.warn('superagent: the team model was not selected for %s: %s', session, String(error)) })
+        ok => { SuperagentHost.setBoundedMap(this.modelResults, session, { model, at, ok: ok === true, ...(ok === true ? {} : { error: 'session not loaded, or the model service refused it' }) }, SuperagentHost.METADATA_MAP_CAP, id => this.isActiveTeamSession(id)); if (ok !== true) this.d.logger.warn('superagent: the team model was not selected for %s', session) },
+        error => { SuperagentHost.setBoundedMap(this.modelResults, session, { model, at, ok: false, error: String(error).slice(0, 300) }, SuperagentHost.METADATA_MAP_CAP, id => this.isActiveTeamSession(id)); this.d.logger.warn('superagent: the team model was not selected for %s: %s', session, String(error)) })
     } catch (error) { this.d.logger.warn('superagent: applying the team model failed: %s', String(error)) }
   }
 
@@ -7702,7 +7767,7 @@ export class SuperagentHost {
   }
 
   noteRefusal(rule: string, detail: { caller?: string; target?: string } = {}): void {
-    this.refusalCounts.set(rule, (this.refusalCounts.get(rule) ?? 0) + 1)
+    SuperagentHost.setBoundedMap(this.refusalCounts, rule, (this.refusalCounts.get(rule) ?? 0) + 1, SuperagentHost.REFUSAL_COUNTS_CAP)
     this.refusalRecent.push({ at: (this.d.now ?? (() => new Date().toISOString()))(), rule, ...(detail.caller !== undefined ? { caller: detail.caller } : {}), ...(detail.target !== undefined ? { target: detail.target } : {}) })
     if (this.refusalRecent.length > REFUSALS_KEPT) this.refusalRecent.splice(0, this.refusalRecent.length - REFUSALS_KEPT)
   }
