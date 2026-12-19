@@ -1147,7 +1147,6 @@ describe('#1488 idle unload holds the wake slot', () => {
       // Released and still released: nothing put it back.
       expect(runtime.live).toBe('released')
       expect(coordinator.hasInFlight('seat')).toBe(false)
-      expect(coordinator.inFlightOf('seat')).toBeUndefined()
     } finally {
       coordinator.dispose()
     }

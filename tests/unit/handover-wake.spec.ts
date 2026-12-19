@@ -44,6 +44,15 @@ describe('#1408 handover wake', () => {
     expect(harness({ materialize: () => undefined }).wake('s')).toBe('no-face')
   })
 
+  it('#1488: is decided per seat, so a seat the host unloaded for being idle wakes even with the host not opted in', () => {
+    const asked: string[] = []
+    const h = harness({ enabled: id => { asked.push(id); return id === 'idle-released' } })
+    expect(h.wake('cold')).toBe('off')
+    expect(h.wake('idle-released')).toBe('started')
+    expect(asked).toEqual(['cold', 'idle-released'])
+    expect(h.calls.materialize).toEqual(['idle-released'])
+  })
+
   it('starts one wake per seat while it runs and retries the team once the seat is up', async () => {
     const h = harness()
     expect(h.wake('seat-1')).toBe('started')

@@ -1947,6 +1947,13 @@ export function apply(ctx: Context, bootConfig: Config): void {
    * for them: the host still answers with the disposing agent and drops its inbox.
    */
   const unloading = new Set<string>()
+  /**
+   * #1488: members this host unloaded for being idle and nothing has loaded since. The reconciler
+   * leaves them cold (waking them would undo the unload and restart their idle clock); the work that
+   * comes for one wakes it through the handover wake, whatever `superagentWakeColdMembers` says; and
+   * the team counts it as loaded, since a card for it wakes it. Loading it again clears the mark.
+   */
+  const idleReleased = new Set<string>()
 
   /**
    * #1291: a session's node when it may be handed something. An archived session's node can stay mounted until the next
@@ -2216,6 +2223,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
       // #291: hosts without roots() (0.2.2-rc) resolve top-level via list()+delegation depth; never throws.
       if (agents === undefined || !liveRootAgents(agents).some(root => root.id === agent.id)) return undefined
       liveRoots.set(String(agent.id), agent)
+      idleReleased.delete(String(agent.id))
       if (joinedSessions.has(String(agent.id))) mountSessionNode(agent)
       nodeBinder.mount(agent)
       return undefined
@@ -2327,8 +2335,10 @@ export function apply(ctx: Context, bootConfig: Config): void {
       for (const id of reconcileDeferredUntil.keys()) {
         if (liveRoots.has(id) || !joinedSessions.has(id)) reconcileDeferredUntil.delete(id)
       }
+      for (const id of idleReleased) if (!joinedSessions.has(id)) idleReleased.delete(id)
       const rawDue = joinedSessions.list().filter(id =>
         !liveRoots.has(id)
+        && !idleReleased.has(id)
         && joinedSessions.has(id)
         && archivedSessionFilter()?.(id) !== true
         && !wakeCoordinator.hasInFlight(id)
@@ -2715,16 +2725,16 @@ export function apply(ctx: Context, bootConfig: Config): void {
           },
         }),
         // #1488: the wake slot is held for the whole release, and the resume is owed only to a wake
-        // or delivery that actually waited — with nobody waiting the member stays released. The
-        // real-host probe runs this same function.
+        // that actually waited — with nobody waiting the member stays released (and marked, so the
+        // reconciler leaves it cold). The real-host probe runs this same function.
         release: id => releaseMemberRuntime({
           coordinator: wakeCoordinator,
           nodeOf: id => memberResetLiveSessionOf(id) as Agent | undefined,
           isIdle: agent => agent.status === 'idle',
           eventsOf: agent => sessionEventCountOf(agent),
-          seatQueues: seatQueuesOf,
+          seatQueues: id => { const agent = memberResetLiveSessionOf(id) as Agent | undefined; return agent === undefined ? undefined : seatQueuesOf(agent) },
           unloading,
-          forget: memberId => { sessionNodes.delete(memberId); liveRoots.delete(memberId) },
+          forget: memberId => { sessionNodes.delete(memberId); liveRoots.delete(memberId); idleReleased.add(memberId) },
           releaseIdleRuntime: memberId => releaseIdleRuntime(ctx, cordisSymbols, memberId),
           resume: memberId => resumeReleasedMember(wakeFace(), SessionId(memberId), IDLE_UNLOAD_RESUME_TIMEOUT_MS),
           log: message => logger.info('a2a: %s', message),
@@ -3086,7 +3096,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
   // #1408: a team handover that finds its seat joined but cold wakes it when the host opted in (superagentWakeColdMembers);
   // the handover still reports refused and the team's retry delivers once the seat is up (woken retries at once).
   const wakeForHandover = createHandoverWake({
-    enabled: () => config.superagentWakeColdMembers === true,
+    enabled: id => config.superagentWakeColdMembers === true || idleReleased.has(id),
     joined: id => { syncJoinedFromDisk(); return joinedSessions.has(id) },
     archived: id => archivedSessionFilter()?.(id) === true,
     live: id => liveRoots.has(id),
@@ -3102,18 +3112,16 @@ export function apply(ctx: Context, bootConfig: Config): void {
     onTeamRoleFallback: () => { teamRoleResolver?.recordFallback() },
     structuredConsent, consentGate,
     // #1488: the host keeps answering with the disposing agent while a member's runtime is being
-    // unloaded, and drops its inbox — a turn taken now would be accepted and never run. The shared
-    // path keeps such a turn and puts it on the resumed runtime; the real-host probe runs that same
-    // function.
+    // unloaded, and drops its inbox — a turn taken now would be accepted and never run. No node is
+    // handed out then: the turn is refused, the team sends it again, and it runs once on the woken
+    // runtime. The real-host probe runs that same function.
     deliverToSession: (id, text, _meta, options) => deliverToMember({
-      coordinator: wakeCoordinator,
       deliver: agent => {
         let messageId: string | undefined
         followupDelivery.deliver(agent, text, config.team, undefined, undefined, undefined, true, mid => { messageId = mid }, options?.oncePending === true)
         return messageId !== undefined ? { ok: true, messageId } : true
       },
       nodeOf: deliverableNode,
-      wake: materializeOnce,
       wakeForHandover,
     }, id, text),
     peerTeamAddress: canvas => canvasTeamOf(canvas) + '@' + ownCanvasFingerprint,
@@ -3222,7 +3230,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     // the host on arrival; a nudge the plugin itself sends through the same RPC is marked by its rpcId.
     personMessage: id => { const agent = sessionNodes.get(id); return agent === undefined ? undefined : personMessageFrom(sessionEventsOf(agent)) },
     sessionName: sessionLabel,
-    sessionLoaded: id => sessionNodes.has(id),
+    sessionLoaded: id => sessionNodes.has(id) || idleReleased.has(id),
     sessionWakeExcluded: id => isWakeExcludedSession(id, config.wakeExcludeSessions),
     // The team's model choices (owner 2026-11-10): in-process sessionController.selectModel, not HTTP - the host's
     // /api/session/* answers 401 without a browser cookie, so the loopback call could never work (review of #566).

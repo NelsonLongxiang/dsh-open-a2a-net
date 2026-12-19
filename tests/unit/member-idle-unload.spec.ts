@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, it } from 'vitest'
 import {
   DEFAULT_IDLE_UNLOAD_HOURS, IDLE_UNLOAD_SWITCH, findLifecycleDispose, idleUnloadEnabled, idleUnloadThresholdMs,
   lastActivityMs, releaseIdleRuntime, releaseMemberRuntime, deliverToMember, resumeReleasedMember, runIdleUnloadSweep,
@@ -119,10 +119,11 @@ describe('member idle unload', () => {
   })
 })
 
-// #1488 review round 2. The real coordinator, not a startMaterialize stub: the blocker was that the
-// member delivery path (deliverToSession and friends) resolved a live node itself and never went
-// through the held slot, so the round-1 tests — which only exercised enqueue — could not see it.
-describe('#1488 idle unload: the member delivery path waits on the held slot', () => {
+// #1488. The real coordinator, not a startMaterialize stub. A delivery never takes the node of a member being unloaded
+// (the host still answers with the disposing agent and drops its inbox); it is refused, and a refused turn is the team's
+// to send again — only an explicit false lets it. So nothing may also be put on the resumed runtime: that turn would run
+// twice.
+describe('#1488 idle unload: the member delivery path during and after a release', () => {
   interface Node { readonly name: string }
 
   function harness() {
@@ -149,19 +150,19 @@ describe('#1488 idle unload: the member delivery path waits on the held slot', (
     }
     const deliver = (node: Node, text: string) => { delivered.push({ node: node.name, text, at: clock }); return true }
     const deliverDeps = {
-      coordinator,
       deliver,
       // What deliverableNode does: a member being unloaded is handed out to nobody.
       nodeOf: (id: string) => (unloading.has(id) ? undefined : nodes.get(id)),
-      wake: () => coordinator.enqueue('m', 'route', 'foreground'),
       wakeForHandover: () => { log.push('wakeForHandover'); return 'started' },
     }
     return { nodes, unloading, delivered, log, coordinator, releaseDeps, deliverDeps, tick: () => { clock += 1 } }
   }
 
-  it('a delivery that lands during the release is not taken; it is put on the resumed runtime afterwards', async () => {
+  it('a delivery that lands during the release is refused, and the team\'s resend runs once on the woken runtime', async () => {
     const h = harness()
     h.nodes.set('m', { name: 'before' })
+    let resumes = 0
+    h.releaseDeps.resume = async () => { resumes += 1; return { name: 'resumed' } }
     let finishTeardown: (ok: boolean) => void = () => {}
     const realRelease = h.releaseDeps.releaseIdleRuntime
     h.releaseDeps.releaseIdleRuntime = async id => { await new Promise<void>(r => { finishTeardown = () => r() }); return realRelease(id) }
@@ -171,15 +172,25 @@ describe('#1488 idle unload: the member delivery path waits on the held slot', (
     expect(h.nodes.get('m')).toBeDefined()
     expect(h.coordinator.hasInFlight('m')).toBe(true)
     h.tick()
-    const taken = deliverToMember(h.deliverDeps, 'm', 'turn during unload')
-    expect(taken).toBe(false)
+    expect(deliverToMember(h.deliverDeps, 'm', 'turn during unload')).toBe(false)
     expect(h.delivered).toEqual([])
+    expect(h.log).toEqual(['wakeForHandover'])
     finishTeardown(true)
     await expect(turning).resolves.toMatchObject({ ok: true })
     await new Promise<void>(r => setImmediate(r))
-    // The waiter owed the resume: exactly the resumed node took the turn, once.
-    expect(h.delivered).toEqual([{ node: 'resumed', text: 'turn during unload', at: 1 }])
+    // Nothing was put on a runtime behind the team's back, and nobody waited on the slot: it stays released.
+    expect(h.delivered).toEqual([])
+    expect(resumes).toBe(0)
     expect(h.nodes.has('m')).toBe(false)
+    // The team sends the refused turn again: refused while the member is cold (the wake is nudged again) ...
+    h.tick()
+    expect(deliverToMember(h.deliverDeps, 'm', 'turn during unload')).toBe(false)
+    expect(h.log).toEqual(['wakeForHandover', 'wakeForHandover'])
+    // ... and taken once the wake has loaded it: the turn runs exactly once, on the woken runtime.
+    h.nodes.set('m', { name: 'woken' })
+    h.tick()
+    expect(deliverToMember(h.deliverDeps, 'm', 'turn during unload')).toBe(true)
+    expect(h.delivered).toEqual([{ node: 'woken', text: 'turn during unload', at: 3 }])
     h.coordinator.dispose()
   })
 
@@ -210,22 +221,7 @@ describe('#1488 idle unload: the member delivery path waits on the held slot', (
     h.coordinator.dispose()
   })
 
-  it('a delivery that joins in the instant between the release settling and the slot clearing is woken, not dropped', async () => {
-    // The joiner is counted after the release has already read "nobody waited", so it is handed
-    // `undefined`. That turn must still reach a runtime: the ordinary wake takes it.
-    const h = harness()
-    let joined: Promise<Node | undefined> | undefined
-    h.deliverDeps.coordinator = {
-      holdDuring: () => { throw new Error('unused') },
-      inFlightOf: () => { joined ??= Promise.resolve(undefined); return joined },
-    }
-    expect(deliverToMember(h.deliverDeps, 'm', 'turn in the gap')).toBe(false)
-    await vi.waitFor(() => expect(h.delivered).toEqual([{ node: 'woken', text: 'turn in the gap', at: 0 }]))
-    expect(h.log).toEqual(['materialize'])
-    h.coordinator.dispose()
-  })
-
-  it('an ordinary wake already in flight is waited on too: the turn lands on the woken node', async () => {
+  it('a delivery while an ordinary wake is in flight is refused and nudges the wake; nothing is queued behind it', async () => {
     const h = harness()
     let finishWake: (node: Node) => void = () => {}
     const slow = new WakeCoordinator<Node>({
@@ -235,13 +231,15 @@ describe('#1488 idle unload: the member delivery path waits on the held slot', (
     // Someone else's wake is genuinely in flight when the delivery arrives.
     const other = slow.enqueue('m', 'route', 'background')!
     expect(slow.hasInFlight('m')).toBe(true)
-    h.deliverDeps.coordinator = slow
     expect(deliverToMember(h.deliverDeps, 'm', 'turn during wake')).toBe(false)
-    expect(h.delivered).toEqual([])
+    expect(h.log).toEqual(['wakeForHandover'])
     finishWake({ name: 'woken' })
     await other
-    await vi.waitFor(() => expect(h.delivered).toEqual([{ node: 'woken', text: 'turn during wake', at: 0 }]))
+    await new Promise<void>(r => setImmediate(r))
+    // The refused turn is the team's to resend; nothing else delivers it.
+    expect(h.delivered).toEqual([])
     slow.dispose()
+    h.coordinator.dispose()
   })
   it('the resume is bounded and reports the host failure instead of hanging a waiter', async () => {
     await expect(resumeReleasedMember(undefined, 'm', 10)).rejects.toThrow('sessionController unavailable')

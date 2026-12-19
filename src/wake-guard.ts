@@ -386,21 +386,6 @@ export class WakeCoordinator<T> {
   }
 
   /**
-   * #1488: the promise a caller waits on when session `id` has a wake in flight — the shared
-   * single-flight wake, or the slot held across an idle unload (`holdDuring`). `undefined` when
-   * nothing is in flight. A delivery path that resolves a live node itself must wait on this before
-   * it takes the node: the host keeps answering `agents.get(id)` with the disposing agent until
-   * teardown ends and drops its inbox.
-   */
-  inFlightOf(id: string): Promise<T> | undefined {
-    const existing = this.inFlight.get(id)
-    if (existing === undefined) return undefined
-    const hold = this.held.get(id)
-    if (hold !== undefined) hold.waiters += 1
-    return existing
-  }
-
-  /**
    * #1488: run `release` while every wake for `id` waits on it. The host keeps answering
    * `agents.get(id)` with the disposing agent until teardown ends and drops its inbox, so a wake
    * that resolved meanwhile would take the turn down with it. Same-id wakes share this flight

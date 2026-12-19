@@ -8,7 +8,8 @@
  *      drops and stays down, and the session's event seq does not move (no resume event, so the
  *      idle clock is not restarted).
  *   B. a delivery that arrives while the release is running is not taken by the disposing agent:
- *      the turn runs on the resumed runtime with >= 1 model request.
+ *      it is refused and nothing runs behind the team's back (the member stays released); the
+ *      team's resend wakes the member and the turn runs exactly once (one model request).
  */
 import { createRequire } from 'node:module'
 import { resolve, join } from 'node:path'
@@ -152,8 +153,10 @@ try {
     const coordinator = new WakeCoordinator({ config: () => ({}), readRssBytes: () => 0, readLogSizeBytes: () => 0, startMaterialize: () => undefined })
     const unloading = new Set()
     const deps = mkDeps(coordinator, unloading)
+    let resumes = 0
+    const realResume = deps.resume
+    deps.resume = async sid => { resumes += 1; return realResume(sid) }
     const requestsBefore = adapter.requests.length
-    const acceptedDuring = { value: undefined }
     let teardownStarted
     const started = new Promise(r => { teardownStarted = r })
     let finishTeardown
@@ -161,31 +164,48 @@ try {
     // The real release, paused in the middle of its teardown so the delivery lands while the host
     // still answers with the disposing agent.
     const realRelease = deps.releaseIdleRuntime
-    deps.releaseIdleRuntime = async sid => { unloading.add(sid); teardownStarted(); await gate; return realRelease(sid) }
+    deps.releaseIdleRuntime = async sid => { teardownStarted(); await gate; return realRelease(sid) }
     const turning = releaseMemberRuntime(deps, id)
     await started
     const during = { resident: resident(id), inFlight: coordinator.hasInFlight(id), nodeHandedOut: deps.nodeOf(id) !== undefined && !unloading.has(id) }
-    // What deliverableNode does for a member in `unloading`: it hands out nothing.
-    const deliver = node => { let messageId; followups.deliver(node, 'turn during unload', 'team', undefined, undefined, undefined, true, mid => { messageId = mid }, false); acceptedDuring.value = messageId !== undefined; return messageId !== undefined ? { ok: true, messageId } : true }
-    const taken = deliverToMember({
-      coordinator,
+    // The plugin's deliverToSession: deliverableNode hands out nothing for a member in `unloading`,
+    // and the cold path nudges the handover wake. As on the host, that wake starts only once the
+    // member is released (mid-release it is still live), and it is the plugin's own resume over
+    // the host's session controller.
+    let wakes = 0
+    let waking
+    const deliver = node => { let messageId; followups.deliver(node, 'turn during unload', 'team', undefined, undefined, undefined, true, mid => { messageId = mid }, false); return messageId !== undefined ? { ok: true, messageId } : true }
+    const send = () => deliverToMember({
       deliver,
       nodeOf: sid => (unloading.has(sid) ? undefined : deps.nodeOf(sid)),
-      wake: () => undefined,
-      wakeForHandover: () => 'unused',
+      wakeForHandover: sid => {
+        if (unloading.has(sid) || resident(sid) || waking !== undefined) return 'live'
+        wakes += 1
+        waking = resumeReleasedMember(ctx.get('sessionController'), session.SessionId(sid), 30 * 1000)
+        return 'started'
+      },
     }, id, 'turn during unload')
-    const requestsAtTake = adapter.requests.length
-    unloading.delete(id)
+    const takenDuring = send()
     finishTeardown()
     const outcome = await turning
-    // The held turn was put on the resumed runtime: it runs.
+    await new Promise(r => setTimeout(r, 300))
+    // Nothing ran behind the team's back, and nobody waited on the slot: the member stays released.
+    const afterRelease = { resident: resident(id), resumes, modelRequests: adapter.requests.length - requestsBefore }
+    // The team sends the refused turn again: refused while the member is cold (that starts the wake),
+    // then taken by the woken runtime.
+    const resendCold = send()
+    const woken = await waking
+    const resendWoken = send()
     for (let i = 0; i < 200 && adapter.requests.length < requestsBefore + 1; i += 1) await new Promise(r => setTimeout(r, 25))
-    const resumedAgent = ctx.get('agents')?.get(session.SessionId(id))
+    await woken?.whenIdle?.()
+    // A second copy of the turn would show up here.
+    await new Promise(r => setTimeout(r, 300))
+    const wokenAgent = agentOf(id)
     out.b = {
-      during, takenSync: taken, outcome: outcome.ok ? 'ok' : outcome.reason, outcomeCause: outcome.ok ? undefined : outcome.cause,
-      modelRequestsAtTake: adapter.requests.length - requestsBefore,
-      modelRequestsAfter: adapter.requests.length - requestsBefore,
-      runsOnResumedRuntime: adapter.requests.length - requestsBefore >= 1 && resumedAgent !== undefined && resumedAgent.status === 'idle',
+      during, takenDuring, outcome: outcome.ok ? 'ok' : outcome.reason, outcomeCause: outcome.ok ? undefined : outcome.cause,
+      afterRelease, resendCold, wakes, resendWokenOk: resendWoken === true || resendWoken?.ok === true,
+      modelRequestsTotal: adapter.requests.length - requestsBefore,
+      runsOnWokenRuntime: wokenAgent !== undefined && wokenAgent === woken && wokenAgent.status === 'idle',
       followupWarnings: [...followupWarnings],
     }
     coordinator.dispose()
@@ -195,8 +215,10 @@ try {
     && out.a.unloadingCleared === true && out.a.seqAfter === undefined && out.a.markerKept === true
     && out.a.rssDrop > 16 * 1024 * 1024 && out.a.rssHeld < out.a.rssBefore
     && out.b.during.resident === true && out.b.during.inFlight === true && out.b.during.nodeHandedOut === false
-    && out.b.takenSync === false && out.b.outcome === 'ok' && out.b.modelRequestsAfter >= 1 && out.b.runsOnResumedRuntime === true
-    && out.b.followupWarnings.length === 0
+    && out.b.takenDuring === false && out.b.outcome === 'ok'
+    && out.b.afterRelease.resident === false && out.b.afterRelease.resumes === 0 && out.b.afterRelease.modelRequests === 0
+    && out.b.resendCold === false && out.b.wakes === 1 && out.b.resendWokenOk === true
+    && out.b.modelRequestsTotal === 1 && out.b.runsOnWokenRuntime === true && out.b.followupWarnings.length === 0
   console.log(JSON.stringify(out))
 } finally {
   await ctx.fiber.dispose()

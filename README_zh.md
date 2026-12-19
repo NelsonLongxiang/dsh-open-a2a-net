@@ -205,7 +205,7 @@ a2a-net pi install                            # 把 a2a-seat 扩展复制到 ~/.
 | `superagentWakeColdMembers` | `false` | #1408。超级团队交接（给成员的派单或补充输入、给冷总工的候选卡、远端团队派给本机所服务成员的活）遇到已入网但未加载的席位时，按需唤醒它（与路由到冷席走同一条单飞物化），加载好后立即让团队重投搁置的活；本次交接仍按拒收返回，唤醒失败后 10 分钟内不再由交接重试唤醒。适用于关闭了 `wakeJoinedOnBoot` 和 `wakeReconcile` 的宿主（此时没有别的机制会加载冷席）。默认关闭：交接照旧失败，由健康检查报出该席。 |
 | `superagentMemberSessionResetLogMiB` | `0` | #990 第一片。按物理会话日志大小触发的阈值（单位 MiB；`0` 关闭，开启最小为 `5`），用于只读候选判定。 |
 | `superagentMemberSessionResetMaxAgeHours` | `0` | #990 第一片。按会话运行时长触发的阈值（单位小时；`0` 关闭，开启最小为 `1`），用于只读候选判定。 |
-| `superagentIdleUnload` | `true` | #990 回退开关。为 `true`（默认）时，本机 `member` 空闲达到 `superagentIdleUnloadHours`、且没有在途工单、排队回合、未结算任务或活跃目标，就卸载其运行时。历史、工单和团队目标仍在磁盘上；下一次派单按原来的唤醒路径恢复。宿主没有公开的释放接口：只释放能唯一确认的 `agentLoop.lifecycle(<id>)`，任何不确定都拒绝卸载。卸载进行中到达的回合会等到释放完成，再投给恢复后的运行时，不会被静默丢弃。设为 `false`，或进程环境 `DSH_SUPERAGENT_IDLE_UNLOAD=0`，则所有已加载成员保持驻留。**两者都要重启宿主才生效**：开关只在插件加载时读取一次，运行中改配置文件或进程环境不会生效，直到宿主重启。 |
+| `superagentIdleUnload` | `true` | #990 回退开关。为 `true`（默认）时，本机 `member` 空闲达到 `superagentIdleUnloadHours`、且没有在途工单、排队回合、未结算任务或活跃目标，就卸载其运行时。历史、工单和团队目标仍在磁盘上。卸载后成员一直保持未加载，直到有活来找它：对账器不会把它唤回，团队仍把它算作可以派活的席位。下一次交到它手上的活经 #1408 的交接唤醒把它唤醒，不看 `superagentWakeColdMembers` 的取值；加载好后由团队重投送达。宿主没有公开的释放接口：只释放能唯一确认的 `agentLoop.lifecycle(<id>)`，任何不确定都拒绝卸载。卸载进行中到达的回合与交给冷席的活一样按拒收返回，团队重投后在唤醒的运行时上只跑一次。设为 `false`，或进程环境 `DSH_SUPERAGENT_IDLE_UNLOAD=0`，则所有已加载成员保持驻留。**两者都要重启宿主才生效**：开关只在插件加载时读取一次，运行中改配置文件或进程环境不会生效，直到宿主重启。 |
 | `superagentIdleUnloadHours` | `4` | #990。空闲满多少整小时才卸载，范围 1 到 168。非整数或越界时不卸载任何人。 |
 | `peers` | `[]` | 种子 base URL；被引荐的 peers 从其卡片学习。 |
 | `delegates` | `[]` | 区域委托：`{ name, url, publicKey }` 发布在卡片上。 |
