@@ -63,6 +63,7 @@ import { TaskLedger, TASK_STALE_TTL_MS, SUMMARY_CAP, ARCHIVE_CAP, archivedEndedB
 import { formatReceipt, holdsRow, parseReceipt, receiptExtras, receiptTaskId, taskIdRefusal } from './receipt.ts'
 import { holdsOpenTicket, readSelfChecks, readSeatNotes } from './superagent/host/self-check-read.ts'
 import { SuperagentHost, workerRemotes } from './superagent/host/index.ts'
+import { auditCallRefs } from './superagent/host/credential-audit.ts'
 import { registerSuperagentTools } from './superagent/host/tools.ts'
 import { ActionJournal } from './superagent/host/action-identity.ts'
 import { createProgressiveDisclosure, effectiveToolName } from './superagent/host/progressive-wiring.ts'
@@ -3501,9 +3502,8 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       const held = superagentRoleTools.heldBy(exec.agent as unknown as RoleAgent | undefined)
       if (held !== undefined) {
         const executorSession = exec.agent !== undefined ? String((exec.agent as { id: unknown }).id) : held.session
-        const rawCallId = (exec as { callId?: unknown }).callId
-        const traceRef = typeof rawCallId === 'string' && rawCallId !== '' ? rawCallId : undefined
-        try { superagentTeams!.ofSession(held.session)?.auditCall(held.session, held.role, exec.name, exec.arguments, { executorSession, ...(traceRef !== undefined ? { traceRef } : {}) }) } catch (error) { logger.warn('superagent: credential-access audit failed: %s', String(error)) }
+        // #1474: the call's own id, and for a call a run_code program dispatches, the program's (its root).
+        try { superagentTeams!.ofSession(held.session)?.auditCall(held.session, held.role, exec.name, exec.arguments, { executorSession, ...auditCallRefs(exec as { callId?: unknown; rootCallId?: unknown }) }) } catch (error) { logger.warn('superagent: credential-access audit failed: %s', String(error)) }
       }
       const refusal = superagentRoleTools.guard(exec.name, exec.agent as unknown as RoleAgent | undefined, exec.arguments)
       if (refusal !== undefined) (exec.agent !== undefined ? superagentTeams!.ofSession(String(exec.agent.id)) ?? superagentHost! : superagentHost!).noteRefusal('superagent-role-tools', { ...(exec.agent !== undefined ? { caller: String(exec.agent.id) } : {}), target: exec.name })

@@ -263,6 +263,23 @@ export const CREDENTIAL_STOP = '停掉这个会话的工单', CREDENTIAL_BLOCK =
 /** How long a credential card the host closed on a timeout stays on the panel, open to the owner's decision. */
 export const AUTO_ACK_SHOWN_MS = 24 * 60 * 60_000
 const CREDENTIAL_HITS_KEPT = 100
+/** #1474: what the card of a `run_code` call covers, for the calls the program dispatches. */
+interface CredentialRootCover {
+  readonly card: string
+  readonly kinds: readonly CredentialKind[]
+  readonly paths?: Readonly<Partial<Record<CredentialKind, readonly string[]>>>
+  readonly outbound: boolean
+}
+/**
+ * #1474: whether a program's card covers what one of its calls touches of `kind`: the program touched that kind too, and
+ * where its card named the paths, the call touched only those.
+ */
+function rootCovers(root: CredentialRootCover, kind: CredentialKind, innerPaths: readonly string[] | undefined): boolean {
+  if (!root.kinds.includes(kind)) return false
+  const rootPaths = root.paths?.[kind]
+  if (rootPaths === undefined || rootPaths.length === 0) return true
+  return innerPaths !== undefined && innerPaths.length > 0 && innerPaths.every(path => rootPaths.includes(path))
+}
 const CREDENTIAL_KIND_TEXT: Record<CredentialKind, string> = { 'credential-file': '凭据类文件或目录', 'authorization-header': '带 Authorization 的请求', 'other-session': '别的会话的文件' }
 
 /** Staffing changes (S1a): a team's confirmation card answers one of these. */
@@ -386,7 +403,7 @@ export class SuperagentHost {
   /** #825 review: the request a credential card filed back, by trigger id, and the session its ticket must not go to. */
   private readonly credentialExclusions = new Map<string, string>()
   private readonly exclusionsPath: string
-  private readonly credentialHits: Array<{ at: string; session: string; role: string; tool: string; kinds: readonly CredentialKind[]; preview: string; card?: string; dedupedCard?: string; count?: number; lastAt?: string; recordOnly?: true }> = []
+  private readonly credentialHits: Array<{ at: string; session: string; role: string; tool: string; kinds: readonly CredentialKind[]; preview: string; card?: string; dedupedCard?: string; count?: number; lastAt?: string; recordOnly?: true; root?: string }> = []
   private readonly credentialCardAt = new Map<string, number>()
   // In-memory only: host restart resets 24h path dedup (biases toward raising a fresh card rather than silently suppressing).
   private readonly credentialPathCard = new Map<string, { at: number; card: string }>()
@@ -399,6 +416,12 @@ export class SuperagentHost {
   private readonly credentialStop = new Set<string>()
   /** A call that sends outward raises a card of its own whatever a window holds: only the same call again within 10 minutes shares one. In memory only. */
   private readonly credentialOutCard = new Map<string, { at: number; card: string }>()
+  /**
+   * #1474: what the audit made of a `run_code` call, by session and call id: the card that covers it and what that card
+   * covers. The calls the program dispatches carry this id as their root and count once with it. In memory only, like the
+   * other audit dedup maps.
+   */
+  private readonly credentialRootCard = new Map<string, CredentialRootCover>()
   /** #990: separate per-key reminder cooldown so repeated eviction from the dedup maps cannot cause unbounded re-reminders inside {@link CREDENTIAL_REMIND_COOLDOWN_MS}. */
   private readonly credentialRemindCooldown = new Map<string, { at: number; card: string }>()
   /** docs/design/superagent-team-mcp.md M1–M3: the team's MCP servers, their tokens in this process's memory only. */
@@ -7252,9 +7275,11 @@ export class SuperagentHost {
    * owner a P1 card, at most one per session and kind every 10 minutes; a name that only appears in a search term or a
    * description is recorded and nothing more, and a write or an edit with a target is judged by that target alone (#1474).
    * It does not block: a team session's sandbox limits writes, not reads, and the boundary is the owner's to set.
+   * A call a `run_code` program dispatches (`rootRef`, the program's call id) counts once with the program's own call:
+   * when that call's card already covers what it touches, it is recorded against that card and raises nothing (#1474).
    * @returns the kinds recorded, whether or not a card was raised.
    */
-  auditCall(session: string, role: string, tool: string, args: unknown, opts?: { readonly executorSession?: string; readonly traceRef?: string }): CredentialKind[] {
+  auditCall(session: string, role: string, tool: string, args: unknown, opts?: { readonly executorSession?: string; readonly traceRef?: string; readonly rootRef?: string }): CredentialKind[] {
     // #909 §2.3 B2: resolve canonical action identity for root `a2a` calls so verdict, dedup, audit log, and persisted card binding target the exact capability (never root `a2a`).
     const resolvedRoot = tool === A2A_ROOT_TOOL_NAME ? resolveActionIdentity({ transportName: A2A_ROOT_TOOL_NAME, rawInput: args }) : undefined
     const auditedTool = resolvedRoot !== undefined
@@ -7283,6 +7308,16 @@ export class SuperagentHost {
     const outbound = !overCap && cardKinds.some(kind => kind !== 'authorization-header') && sendsProtected(auditedTool, auditedArgs)
     const outKey = outbound ? `${session}|out|${credentialCallDigest(auditedArgs)}` : undefined
     const cooldownKey = outKey ?? repeatKey
+    // #1474: a call a program dispatches is that program's own access, already in front of the owner when the program's call
+    // raised or joined a card for the same kinds (the same paths where that card named any, and sending only if it sent).
+    // It is recorded against that card and counts once with it: no card, no tally, no dedup entry of its own.
+    const root = opts?.rootRef !== undefined ? this.credentialRootCard.get(`${session}|${opts.rootRef}`) : undefined
+    if (root !== undefined && !overCap && cardKinds.length > 0 && (!outbound || root.outbound) && cardKinds.every(kind => rootCovers(root, kind, paths?.[kind]))) {
+      this.credentialHits.push({ at, session, role, tool: auditedTool, kinds, preview, dedupedCard: root.card, root: opts!.rootRef! })
+      if (this.credentialHits.length > CREDENTIAL_HITS_KEPT) this.credentialHits.splice(0, this.credentialHits.length - CREDENTIAL_HITS_KEPT)
+      this.d.logger.info('superagent: credential-access audit (inside %s, card %s): %s (%s) %s touched %s', opts!.rootRef!, root.card, session, role, auditedTool, cardKinds.join(','))
+      return kinds
+    }
     if (outKey !== undefined) {
       const prev = this.credentialOutCard.get(outKey)
       if (prev === undefined || nowMs - prev.at >= CREDENTIAL_CARD_GAP_MS) raiseKinds.push(...cardKinds)
@@ -7408,6 +7443,11 @@ export class SuperagentHost {
     else if (deduped) this.d.logger.info('superagent: credential-access audit (deduped 24h, card %s): %s (%s) %s touched %s', dedupedCard, session, role, auditedTool, cardKinds.join(','))
     else if (cardKinds.length > 0) this.d.logger.warn('superagent: credential-access audit: %s (%s) %s touched %s', session, role, auditedTool, cardKinds.join(','))
     else this.d.logger.info('superagent: credential-access audit (record only): %s (%s) %s mentioned %s', session, role, auditedTool, kinds.join(','))
+    // #1474: what this program's card covers, for the calls the program dispatches (they carry this call's id as their root).
+    const covering = card ?? dedupedCard
+    if (tool === 'run_code' && opts?.rootRef === undefined && opts?.traceRef !== undefined && !overCap && cardKinds.length > 0 && covering !== undefined) {
+      this.setBoundedMap(this.credentialRootCard, `${session}|${opts.traceRef}`, { card: covering, kinds: [...cardKinds], ...(paths !== undefined ? { paths } : {}), outbound }, CREDENTIAL_DEDUP_MAX)
+    }
     return kinds
   }
 

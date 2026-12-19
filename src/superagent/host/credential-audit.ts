@@ -1912,6 +1912,16 @@ function sendsBy(program: string, known: boolean, rest: readonly string[], opera
  * program is not known until the shell has expanded it, or that runs a script that cannot be seen, counts, since what it does
  * is not known. It says nothing of what is sent; see {@link sendsProtected}.
  */
+/**
+ * #1474: the ids the audit keeps for one tool call: `traceRef`, the call's own id, and for a call a `run_code` program
+ * dispatches, `rootRef`, the program's call id. A root call's root is the call itself, so it has no `rootRef`.
+ */
+export function auditCallRefs(exec: { readonly callId?: unknown; readonly rootCallId?: unknown }): { traceRef?: string; rootRef?: string } {
+  const traceRef = typeof exec.callId === 'string' && exec.callId !== '' ? exec.callId : undefined
+  const rootRef = typeof exec.rootCallId === 'string' && exec.rootCallId !== '' && exec.rootCallId !== traceRef ? exec.rootCallId : undefined
+  return { ...(traceRef !== undefined ? { traceRef } : {}), ...(rootRef !== undefined ? { rootRef } : {}) }
+}
+
 export function sendsOutward(tool: string, args: unknown): boolean {
   // #1474: a write or an edit with a target writes that file and puts nothing on another machine; its body is not run.
   if (WRITE_TOOLS.has(tool) && field(args, FILE_TARGET_FIELDS) !== undefined) return false
