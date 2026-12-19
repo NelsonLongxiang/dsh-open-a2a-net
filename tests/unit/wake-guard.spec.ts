@@ -646,12 +646,14 @@ describe('#990 wake-guard integration across boot prewarm, reconcile, and on-dem
     let peakWakes = 0
     const gates = new Map<string, () => void>()
     const started: string[] = []
+    let disposing = false
+    const routes: Promise<unknown>[] = []
     host.ctx.provide('sessionController', {
       resolveAgent: async (id: string) => {
         started.push(id)
         activeWakes += 1
         peakWakes = Math.max(peakWakes, activeWakes)
-        await new Promise<void>(resolve => { gates.set(id, resolve) })
+        if (!disposing) await new Promise<void>(resolve => { gates.set(id, resolve) })
         activeWakes -= 1
         const ag = fakeAgent(id)
         host.agents.map.set(id, ag)
@@ -677,12 +679,19 @@ describe('#990 wake-guard integration across boot prewarm, reconcile, and on-dem
 
       // Two concurrent on-demand route wakes for targetA and targetB serialize strictly 1 at a time!
       const pA = postDirect('dsh/11111111')
+      routes.push(pA)
+      void pA.catch(() => {}) // A failed assertion can close the listener before a pending request settles.
+      await vi.waitFor(() => { expect(started).toEqual([targetA]) }, { timeout: 10_000 })
       const pB = postDirect('dsh/22222222')
-      await vi.waitFor(() => { expect(started).toEqual([targetA]) })
+      routes.push(pB)
+      void pB.catch(() => {})
+      await vi.waitFor(async () => {
+        expect(await (await fetch(`${host.url}/__dsh_a2a/state`)).json()).toMatchObject({ wakeGuard: { activeIds: [targetA], queuedIds: [targetB] } })
+      }, { timeout: 10_000 })
       expect(peakWakes).toBe(1)
 
       gates.get(targetA)!()
-      await vi.waitFor(() => { expect(started).toEqual([targetA, targetB]) })
+      await vi.waitFor(() => { expect(started).toEqual([targetA, targetB]) }, { timeout: 10_000 })
       expect(peakWakes).toBe(1)
 
       gates.get(targetB)!()
@@ -691,7 +700,10 @@ describe('#990 wake-guard integration across boot prewarm, reconcile, and on-dem
       expect(outB.error).toBeUndefined()
       expect(peakWakes).toBe(1)
     } finally {
+      disposing = true
+      for (const release of gates.values()) release()
       await host.dispose()
+      await Promise.allSettled(routes)
     }
   })
 
