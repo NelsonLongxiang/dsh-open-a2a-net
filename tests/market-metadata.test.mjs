@@ -68,10 +68,12 @@ test('both locale readmes use only the curated original artwork and state the st
 })
 test('the shipped skill installs from the GitHub Release tgz, not from an npm tag (owner 2026-12-19)', () => {
   const pkgName = JSON.parse(readFileSync(resolve(root,'package.json'),'utf8')).name
+  const esc = pkgName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
   for (const file of ['src/skill/references/cli.md','src/skill/references/setup.md']) {
     const text = readFileSync(resolve(root,file),'utf8')
     assert.ok(!text.includes(`${pkgName}@preview`), file)
     assert.ok(!text.includes(`add ${pkgName}\``), file)
+    assert.ok(!new RegExp(String.raw`(?:npm (?:i|install|add)|pnpm add|yarn (?:global )?add|npx)(?: --?[\w-]+)* ${esc}(?![\w-])`).test(text), file)
   }
 })
 test('package payload includes metadata without changing its manifest or dependency contract', () => {

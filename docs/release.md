@@ -9,8 +9,10 @@
 
 本节在发版前由发版 PR 补全；有不能漏的升级注意时先记在这里。
 
-## 0.8.10（发版候选，尚未发布）
+## 0.8.10（正式版，已发布为 GitHub Release）
 
+- 状态（2026-12-19 按标签与 GitHub Release 读回核正）：标签 `v0.8.10` 指向发版 PR #1495 的合并提交 `29607b0118cac03a5c4d16227268aac305a4231b`。[GitHub Release](https://github.com/NelsonLongxiang/dsh-open-a2a-net/releases/tag/v0.8.10) 发布于 `2026-12-19T20:27:40Z`；附件 `nelsonlongxiang-dsh-open-a2a-net-0.8.10.tgz` 3,318,477 字节，SHA-256 `9c85e64a9249dd15d44bb0d53ad0b23f44fe2093e93782de6688e1fa3d8c6010`（与 GitHub 记录的附件 `digest` 一致），SHA-1 `01b41293ffdeb22bbe49bcce2b4296b550d09d5c`。包内 667 个文件；在新目录离线安装该附件后 `a2a-net --version` 输出 `0.8.10`。npm 未发布：`latest` 仍是 0.8.9，`preview` 仍是 0.8.10-hotfix.8。
+- 以下四条写于发版候选时，保留原文；「升级注意」及以下各节是本版的发布说明。
 - 发布方式：属主 2026-12-19 定，本仓发版只做 GitHub Release（附注标签、说明、`npm pack` 的 tgz 附件），不发 npm；[发布闸门](release-gate.md) 中的 npm 发布流程留作历史。npm 的 `latest` 仍是 0.8.9，`preview` 仍是 0.8.10-hotfix.8。
 - 截点与发布：发版 PR 以分支名 `next/0.8` 为基线；合入后以合并提交打附注标签 `v0.8.10`，在该提交的干净检出上 `npm pack`，tgz 作为 Release 附件；Release 发成正式版并标为 Latest（不加 `--prerelease`），README 里的 `releases/latest` 链接才指得到它，发布后用 `gh api repos/NelsonLongxiang/dsh-open-a2a-net/releases/latest --jq .tag_name` 读回应为 `v0.8.10`。发布后单独提交「记录已发布」，写明标签指向的提交、Release 地址、tgz 字节数、SHA-256 与 SHA-1。
 - 范围：相对 `v0.8.9`（`1fa1ed41`）之后合入 `next/0.8` 的 240 个 PR，用 `git log --first-parent v0.8.9..<截点>` 逐个核对；另有一个直接提交 `ac6bdbdf`（记录 0.8.9 已发布）。0.8.10-hotfix.7 的发布源 `db968824` 在本版之内。
