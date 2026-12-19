@@ -9,7 +9,8 @@
  * #895 (owner ruling 2026-11-26): every hit is still recorded, but only three things raise the owner's P1 card — a call
  * whose actual target is a protected credential file and that reads, sends or copies it; an actual request that carries an
  * Authorization or x-api-key header; and reading another session's token or credential files. A name that only appears in
- * a search term, a description, a note or the body of something written is recorded and nothing more. `credentialVerdict`
+ * a search term, a description or a note is recorded and nothing more, and the body of a write or an edit is not looked at
+ * (#1474). `credentialVerdict`
  * says which kinds are which; a shape it cannot read with confidence falls back to the old behaviour (a card).
  *
  * A command or a program longer than {@link ANALYSIS_CAP} is not analyzed: it counts as every kind and raises a card,
@@ -1685,10 +1686,16 @@ function fileTargets(args: unknown): string[] {
   return Array.isArray(files) ? files.filter((item): item is string => typeof item === 'string') : []
 }
 
+/** The fields a file tool names its file in. */
+const FILE_TARGET_FIELDS = ['file_path', 'path', 'Path', 'TargetFile', 'AbsolutePath']
+/** #1474: a write or an edit is judged by the file it names, never by what it writes or the directory it runs in. */
+const WRITE_TOOLS: ReadonlySet<string> = new Set(['write', 'edit', 'Write', 'Edit', 'write_file', 'edit_file'])
+
 /**
  * Which of the hits make the owner's card (#895). Structured tools are read by field: the file a read or write names is
  * the target, a search term and the body of a write are not; a shell command is read word by word. A tool or shape that is
- * not known keeps the old rule (every hit is a card).
+ * not known keeps the old rule (every hit is a card). A write or an edit with a target records only what its target names
+ * (#1474).
  */
 export function credentialVerdict(tool: string, args: unknown, opts?: CredentialVerdictOptions): CredentialVerdict {
   const text = analyzedText(tool, args)
@@ -1701,7 +1708,8 @@ export function credentialVerdict(tool: string, args: unknown, opts?: Credential
     const same = [`over-cap:${createHash('sha256').update(`${tool}\0${directory}\0`).update(text, 'utf16le').digest('hex')}`]
     return { kinds: [...EVERY_KIND], card: [...EVERY_KIND], paths: { 'credential-file': same, 'authorization-header': same, 'other-session': same }, overCap: true, ...(nested ? { nested: true as const } : {}) }
   }
-  const kinds = credentialAccess(args)
+  const writeTarget = WRITE_TOOLS.has(tool) ? field(args, FILE_TARGET_FIELDS) : undefined
+  const kinds = credentialAccess(writeTarget === undefined ? args : { file_path: writeTarget })
   if (kinds.length === 0) return { kinds, card: [] }
   const homeDir = opts?.homeDir ?? homedir()
   const ownYglHome = opts?.ownYglHome
@@ -1730,7 +1738,7 @@ export function credentialVerdict(tool: string, args: unknown, opts?: Credential
     case 'read': case 'read_image': case 'write': case 'edit':
     case 'Read': case 'Write': case 'Edit':
     case 'read_file': case 'write_file': case 'edit_file': case 'view_file': {
-      const target = field(args, ['file_path', 'path', 'Path', 'TargetFile', 'AbsolutePath'])
+      const target = field(args, FILE_TARGET_FIELDS)
       if (target === undefined) return card(() => true, resolvedPathsIn(callText(args)))
       const key = dedupPathOf(target, homeDir)
       return card(place(target), k => k === 'authorization-header' || key === undefined ? [] : [key])
@@ -1905,6 +1913,8 @@ function sendsBy(program: string, known: boolean, rest: readonly string[], opera
  * is not known. It says nothing of what is sent; see {@link sendsProtected}.
  */
 export function sendsOutward(tool: string, args: unknown): boolean {
+  // #1474: a write or an edit with a target writes that file and puts nothing on another machine; its body is not run.
+  if (WRITE_TOOLS.has(tool) && field(args, FILE_TARGET_FIELDS) !== undefined) return false
   const command = SHELL_TOOLS.has(tool) ? field(args, ['command', 'CommandLine']) : undefined
   if (command === undefined) { const text = callText(args); return NETWORK_API.test(text) || SENDING_NAMES.test(text) }
   try {

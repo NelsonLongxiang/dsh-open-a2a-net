@@ -53,6 +53,15 @@ describe('a program that is not a shell command', () => {
     for (const code of ['await fetch("https://example.org")', 'await tools.web_fetch({ url: "https://example.org" })', 'await tools.web_search({ q: "x" })', 'import requests; requests.post("u")', 'import httpx; httpx.get("u")', 'import smtplib', 'require("https").request(u)', 'const n = require("net"); n.connect(1)', 'new net.Socket()', 'client = paramiko.SSHClient()', 'file_get_contents("http://example.org")', 'use LWP::UserAgent;', 'require "net/http"', 'BEGIN { "curl" | getline }', 'tools.bash({ command: "curl x" })']) expect(sendsOutward('run_code', { code }), code).toBe(true)
     for (const code of ['const a = 1', 'console.log("done")']) expect(sendsOutward('run_code', { code }), code).toBe(false)
   })
+  it('a write or an edit with a target sends nothing, whatever its body says (#1474)', () => {
+    expect(sendsOutward('edit', { file_path: 'src/fetch.ts', old_string: 'a', new_string: 'b' })).toBe(false)
+    expect(sendsOutward('edit', { file_path: '.env', old_string: 'API_URL=a', new_string: 'API_URL=b # test with curl first' })).toBe(false)
+    expect(sendsProtected('edit', { file_path: '.env', old_string: 'a', new_string: 'curl x' })).toBe(false)
+    expect(sendsOutward('write', { file_path: '/home/dev/.ssh/config', content: 'ProxyCommand socat - TCP:%h:%p' })).toBe(false)
+    expect(sendsOutward('write_file', { TargetFile: 'scripts/probe.ts', CodeContent: 'await fetch("https://example.org")' })).toBe(false)
+    // Without a target field the old reading stays: the whole call is looked at.
+    expect(sendsOutward('write', { filePath: 'scripts/probe.ts', content: 'await fetch("https://example.org")' })).toBe(true)
+  })
 })
 
 describe('a call that sends a protected file', () => {
