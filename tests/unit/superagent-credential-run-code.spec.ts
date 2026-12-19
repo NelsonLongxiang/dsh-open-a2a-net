@@ -11,16 +11,16 @@ import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { PROGRAM_CALLS_SHOWN, auditCallRefs, withProgramCall } from '../../src/superagent/host/credential-audit.ts'
-import { ACCESS_WRITE_MS, DecisionBook, OPEN_CARDS_MAX } from '../../src/superagent/host/decisions.ts'
+import { ACCESS_WRITE_MS, ACCESSES_KEPT, DecisionBook, OPEN_CARDS_MAX } from '../../src/superagent/host/decisions.ts'
 
 const START = Date.parse('2026-12-19T00:00:00.000Z')
 let clock = START
 const advance = (ms: number): void => { clock += ms }
-async function host(): Promise<any> {
+async function host(home = mkdtempSync(join(tmpdir(), 'sa-cred-run-code-')), logger: unknown = { info: () => {}, warn: () => {} }): Promise<any> {
   const { SuperagentHost } = await import('../../src/superagent/host/index.ts')
   clock = START
   const h = new SuperagentHost({ canvasTeam: (name: string) => name === 'team' ? { local: ['session-m'], remote: [] } : undefined,
-    home: mkdtempSync(join(tmpdir(), 'sa-cred-run-code-')), logger: { info: () => {}, warn: () => {} }, deliverToSession: () => true, interval: () => () => {},
+    home, logger, deliverToSession: () => true, interval: () => () => {},
     now: () => new Date(clock).toISOString(), sessionName: (id: string) => id } as never)
   h.saveSettings({ canvas: 'team', router: 'session-m' }, () => true)
   return h
@@ -92,6 +92,18 @@ describe('DecisionBook.noteInside', () => {
     expect(m.b.noteInside(m.id, access, () => undefined)).toBe(false)
     expect(m.b.get(m.id)?.accesses).toBeUndefined()
     expect(m.b.get(m.id)?.reason).toBeUndefined()
+  })
+  it('keeps the newest accesses no program dispatched, and every one a program did (review of e4e70887, S1′)', () => {
+    const m = book()
+    const plain = (i: number): never => ({ at: '2026-12-19T00:00:02.000Z', tool: 'run_code', kinds: ['credential-file'], preview: `run ${String(i)}` }) as never
+    const read = { at: '2026-12-19T00:00:01.000Z', tool: 'read', kinds: ['credential-file'], preview: 'r', root: 'call-1' } as never
+    expect(m.b.noteInside(m.id, read, () => 'read')).toBe(true)
+    for (let i = 1; i <= ACCESSES_KEPT + 5; i++) m.b.noteRepeat(m.id, plain(i), old => old.reason ?? '')
+    expect(m.b.noteInside(m.id, access, reason => `${reason ?? ''} bash`)).toBe(true)
+    for (let i = ACCESSES_KEPT + 6; i <= ACCESSES_KEPT + 10; i++) m.b.noteRepeat(m.id, plain(i), old => old.reason ?? '')
+    const kept = m.b.get(m.id)?.accesses ?? []
+    expect(kept.filter(a => a.root !== undefined).map(a => a.tool)).toEqual(['read', 'bash'])
+    expect(kept.filter(a => a.root === undefined).map(a => a.preview)).toEqual(Array.from({ length: ACCESSES_KEPT }, (_, i) => `run ${String(i + 11)}`))
   })
   it('adds no access for a call the words already show (review of 89cb8561, S1)', () => {
     const m = book()
@@ -433,6 +445,45 @@ describe('a call a run_code program dispatches (#1474)', () => {
       expect(h.settings.blockedTools).toEqual(['bash'])
       await h.stop()
     })
+    it('still blocks it after the program ran again more times than the card keeps accesses (review of e4e70887, S1′)', async () => {
+      const { CREDENTIAL_BLOCK } = await import('../../src/superagent/host/index.ts')
+      const h = await host()
+      program(h, 'call-1', CODE)
+      inner(h, 'call-1', 1, 'bash', { command: CMD })
+      for (let i = 2; i <= ACCESSES_KEPT + 10; i++) program(h, `call-${String(i)}`, CODE)
+      expect(cards(h)).toHaveLength(1)
+      expect(h.decide(cards(h)[0].id, 'choose', CREDENTIAL_BLOCK)).toMatchObject({ action: 'block-tool', tool: 'bash', blocked: true })
+      await h.stop()
+    })
+    // Review of e4e70887 (S1′): the option reads every call listed on the card, whichever program made it, and runs of
+    // repeats push none of them out.
+    it('refuses when the program ran again and a call of another tool joined the card (X13b)', async () => {
+      const { CREDENTIAL_BLOCK } = await import('../../src/superagent/host/index.ts')
+      const h = await host()
+      const code = `${NETRC}\nawait tools.bash({ command: 'cat /home/dev/.netrc' })`
+      program(h, 'call-1', code)
+      inner(h, 'call-1', 1, 'read', { file_path: '/home/dev/.netrc' })
+      advance(60_000)
+      program(h, 'call-2', code)
+      inner(h, 'call-2', 1, 'bash', { command: 'cat /home/dev/.netrc' })
+      expect(cards(h)).toHaveLength(1)
+      expect(audit(h).at(-1)).toMatchObject({ root: 'call-2', dedupedCard: cards(h)[0].id })
+      expect(h.decide(cards(h)[0].id, 'choose', CREDENTIAL_BLOCK)).toMatchObject({ action: 'block-tool', blocked: false, code: 'ambiguous-target' })
+      expect(h.settings.blockedTools ?? []).toEqual([])
+      await h.stop()
+    })
+    it('refuses when calls of two tools were and the program then ran again just short of what the card keeps (X14c)', async () => {
+      const { CREDENTIAL_BLOCK } = await import('../../src/superagent/host/index.ts')
+      const h = await host()
+      const code = `${NETRC}\nawait tools.bash({ command: 'cat /home/dev/.netrc' })`
+      program(h, 'call-1', code)
+      inner(h, 'call-1', 1, 'read', { file_path: '/home/dev/.netrc' })
+      inner(h, 'call-1', 2, 'bash', { command: 'cat /home/dev/.netrc' })
+      for (let i = 2; i <= ACCESSES_KEPT; i++) program(h, `call-${String(i)}`, code)
+      expect(cards(h)).toHaveLength(1)
+      expect(h.decide(cards(h)[0].id, 'choose', CREDENTIAL_BLOCK)).toMatchObject({ action: 'block-tool', blocked: false, code: 'ambiguous-target' })
+      await h.stop()
+    })
     it.each([
       ['no call was counted with it', NETRC, []],
       ['calls of two tools were', `${NETRC}\nawait tools.bash({ command: 'cat /home/dev/.netrc' })`, [['read', { file_path: '/home/dev/.netrc' }], ['bash', { command: 'cat /home/dev/.netrc' }]]],
@@ -461,6 +512,27 @@ describe('a call a run_code program dispatches (#1474)', () => {
       expect(h.decide(cards(h)[0].id, 'choose', CREDENTIAL_BLOCK)).toMatchObject({ action: 'block-tool', blocked: false, code: 'ambiguous-target' })
       await h.stop()
     })
+  })
+
+  it('logs a call it could not keep on the program card under that card (review of e4e70887, N3)', async () => {
+    vi.useFakeTimers()
+    try {
+      const home = mkdtempSync(join(tmpdir(), 'sa-cred-run-code-'))
+      const warn = vi.fn()
+      const h = await host(home, { info: () => {}, warn })
+      program(h, 'call-1', CODE)
+      vi.advanceTimersByTime(ACCESS_WRITE_MS)
+      const path = join(home, 'superagent', 'decisions.json')
+      renameSync(path, `${path}.aside`)
+      mkdirSync(path)
+      writeFileSync(join(path, 'in-the-way'), '')
+      inner(h, 'call-1', 1, 'bash', { command: CMD })
+      vi.advanceTimersByTime(ACCESS_WRITE_MS)
+      expect(warn).toHaveBeenCalledWith('superagent: credential card %s: a call of program %s not kept: %s', cards(h)[0].id, 'call-1', expect.any(String))
+      rmSync(path, { recursive: true })
+      renameSync(`${path}.aside`, path)
+      await h.stop()
+    } finally { vi.useRealTimers() }
   })
 
   describe('a「停掉」raises as before (superagent-credential-dedup: 「停掉」suppresses nothing)', () => {

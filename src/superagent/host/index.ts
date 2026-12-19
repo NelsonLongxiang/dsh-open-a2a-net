@@ -7629,15 +7629,17 @@ export class SuperagentHost {
     if (card?.credentialBinding !== undefined) {
       reportedTool = card.credentialBinding.targetId
       resolution = resolveCredentialBlockTarget({ expectedTeamRef: teamRef, binding: card.credentialBinding, role: 'member' })
-      // #1474: a program's card also stands for the calls it dispatched that were counted with it, kept on the card with
-      // the program's own call (the card's traceRef) as their root. A program is never blocked; when one tool made all of
-      // those calls, that tool is the one to block.
+      // #1474: a program's card also stands for the calls programs dispatched that were counted with it (the calls it
+      // lists), kept on the card with their program's call as their root; another program can join the card. A program is
+      // never blocked; when one tool made every one of those calls, some of them in the program that raised the card (the
+      // card's traceRef), that tool is the one to block.
       const programRef = card.credentialBinding.traceRef
       if (!resolution.ok && resolution.code === 'ambiguous-target' && card.credentialBinding.teamRef === teamRef) {
-        const folded = [...new Set((card.accesses ?? []).filter(access => access.root !== undefined && access.root === programRef).map(access => access.tool))]
-        if (folded.length === 1) {
-          reportedTool = folded[0]
-          resolution = resolveCredentialBlockTarget({ expectedTeamRef: teamRef, legacyToolName: folded[0], role: 'member' })
+        const folded = (card.accesses ?? []).filter(access => access.root !== undefined)
+        const tools = [...new Set(folded.map(access => access.tool))]
+        if (tools.length === 1 && folded.some(access => access.root === programRef)) {
+          reportedTool = tools[0]
+          resolution = resolveCredentialBlockTarget({ expectedTeamRef: teamRef, legacyToolName: tools[0], role: 'member' })
         }
       }
     } else if (card !== undefined && isCredentialSummary(card)) {

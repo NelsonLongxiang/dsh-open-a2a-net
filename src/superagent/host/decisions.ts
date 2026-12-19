@@ -113,7 +113,7 @@ export interface StoredCard extends DecisionSpec {
   readonly observerBinding?: ObserverCardBinding
   /** #909 §2.3 B2: immutable host-owned canonical capability/tool binding persisted on credential-audit cards (never inside DecisionSpec). */
   readonly credentialBinding?: CredentialCardBinding
-  /** A credential summary card's record: the newest {@link ACCESSES_KEPT} accesses and how many there were. */
+  /** A credential card's record of accesses (see {@link withAccess}), and how many there were. */
   readonly accesses?: readonly CardAccess[]
   readonly accessCount?: number
   readonly observerDecision?: ObserverDecision
@@ -146,6 +146,18 @@ export interface CardAccess {
 export const ACCESS_WRITE_MS = 1_000
 /** How many of the accesses it stands for a summary card keeps, the newest. */
 export const ACCESSES_KEPT = 50
+
+/**
+ * #1474: a card's accesses with one more: the newest {@link ACCESSES_KEPT} of those no program dispatched, and every one a
+ * program did. Those are the calls a program's card lists, one access each and at most a handful; the block option reads
+ * them, so a run of repeats on the card never pushes them out.
+ */
+const withAccess = (accesses: readonly CardAccess[] | undefined, access: CardAccess): CardAccess[] => {
+  const all = [...(accesses ?? []), access]
+  const plain = all.filter(a => a.root === undefined)
+  const dropped = new Set(plain.slice(0, Math.max(0, plain.length - ACCESSES_KEPT)))
+  return all.filter(a => !dropped.has(a))
+}
 /** The proposer name of the card that stands for a session's accesses while its credential cards are at the limit. */
 export const CREDENTIAL_FULL_BY = 'credential-full:'
 export const isCredentialSummary = (card: Pick<StoredCard, 'source' | 'by'>): boolean => card.source === 'health' && card.by.startsWith(CREDENTIAL_FULL_BY)
@@ -446,17 +458,17 @@ export class DecisionBook {
     // The raise itself was the first access: a card that never carried a tally is already at 1, not 0.
     const count = (card.accessCount ?? 1) + 1
     this.cards = this.cards.map(c => c.id === id
-      ? { ...c, accesses: [...(c.accesses ?? []), access].slice(-ACCESSES_KEPT), accessCount: count, reason: words({ reason: c.reason, count, lastAt: access.at }) }
+      ? { ...c, accesses: withAccess(c.accesses, access), accessCount: count, reason: words({ reason: c.reason, count, lastAt: access.at }) }
       : c)
     this.save()
     return count
   }
 
   /**
-   * #1474: keep a call a program dispatched on the program's card, decided or not: the access is kept with the others (the
-   * newest {@link ACCESSES_KEPT}) and `words` rewrites the card's words to show it. The card's tally of repeats is left as
-   * it is. False, with nothing kept, when the card is gone or `words` has no room for the call. A call the words already
-   * show (they come back unchanged) adds no access, so the card's accesses are the calls it lists. The write waits like
+   * #1474: keep a call a program dispatched on the program's card, decided or not: the access is kept with the others (see
+   * {@link withAccess}) and `words` rewrites the card's words to show it. The card's tally of repeats is left as it is.
+   * False, with nothing kept, when the card is gone or `words` has no room for the call. A call the words already show
+   * (they come back unchanged) adds no access, so the card's accesses that carry a root are the calls it lists. The write waits like
    * {@link recordAccess}'s, so a program's burst of calls is one write; `failed` hears a write that did not happen.
    */
   noteInside(id: string, access: CardAccess, words: (reason: string | undefined) => string | undefined, failed?: (error: unknown) => void): boolean {
@@ -465,7 +477,7 @@ export class DecisionBook {
     const reason = words(card.reason)
     if (reason === undefined) return false
     if (reason === card.reason) return true
-    this.cards = this.cards.map(c => c.id === id ? { ...c, accesses: [...(c.accesses ?? []), access].slice(-ACCESSES_KEPT), reason } : c)
+    this.cards = this.cards.map(c => c.id === id ? { ...c, accesses: withAccess(c.accesses, access), reason } : c)
     this.unwritten = true
     this.writeFailed = failed
     this.saveSoon()
