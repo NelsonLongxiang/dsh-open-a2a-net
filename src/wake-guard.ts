@@ -6,10 +6,34 @@
  * @module @nelsonlongxiang/dsh-open-a2a-net/wake-guard
  */
 
+import { readFileSync } from 'node:fs'
+
 const MIB = 1024 * 1024
 const SHORT_HEX_RE = /^[0-9a-f]{8}$/i
 const BLOCKED_HISTORY_CAP = 64
 const DEFAULT_MEMORY_RETRY_MS = 5_000
+
+/** Linux process swap is outside RSS. Unknown or unsupported readings stay undefined. */
+export function readProcessSwapBytes(platform: NodeJS.Platform = process.platform, readStatus: () => string = () => readFileSync('/proc/self/status', 'utf8')): number | undefined {
+  if (platform !== 'linux') return undefined
+  try {
+    const match = /^VmSwap:[ \t]*(\d+)[ \t]+kB[ \t]*$/m.exec(readStatus())
+    if (match === null) return undefined
+    const bytes = Number(match[1]) * 1024
+    return Number.isSafeInteger(bytes) ? bytes : undefined
+  } catch { return undefined }
+}
+
+function validSwapBytes(bytes: number | undefined): number | undefined {
+  return typeof bytes === 'number' && Number.isSafeInteger(bytes) && bytes >= 0 ? bytes : undefined
+}
+
+/** A periodic diagnostic independent of whether any cold wake is requested. */
+export function heapPressureWarning(sample: { rss: number; heapUsed: number; heapSizeLimit: number; swapBytes?: number }): string | undefined {
+  if (!(sample.heapSizeLimit > 0 && sample.heapUsed >= 0.6 * sample.heapSizeLimit)) return undefined
+  const swap = validSwapBytes(sample.swapBytes)
+  return `V8 heap pressure: heapUsed=${formatMiB(sample.heapUsed)}, heapLimit=${formatMiB(sample.heapSizeLimit)}, rss=${formatMiB(sample.rss)}, swap=${swap === undefined ? 'unknown' : formatMiB(swap)}`
+}
 
 /** #990 P1: default wake memory budget never exceeds 75% of V8's heap_size_limit. */
 export const WAKE_HEAP_BUDGET_RATIO = 0.75
@@ -75,6 +99,7 @@ export interface WakeSkippedRecord {
   readonly at: number
   readonly logSizeBytes?: number
   readonly rssBytes?: number
+  readonly swapBytes?: number
   readonly heapUsedBytes?: number
   readonly heapSizeLimitBytes?: number
   readonly estimatedExpansionBytes?: number
@@ -89,6 +114,7 @@ export type WakeAdmission =
     readonly detail: string
     readonly logSizeBytes?: number
     readonly rssBytes?: number
+    readonly swapBytes?: number
     readonly heapUsedBytes?: number
     readonly heapSizeLimitBytes?: number
     readonly estimatedExpansionBytes?: number
@@ -110,6 +136,7 @@ export interface WakeGuardSnapshot {
   readonly overLimitPolicy: WakeOverLimitPolicy
   readonly excludedCount: number
   readonly rssMiB: number
+  readonly swapMiB?: number
   readonly heapUsedMiB?: number
   readonly heapSizeLimitMiB?: number
   readonly queuedBlocked: readonly WakeSkippedRecord[]
@@ -132,7 +159,7 @@ export class WakeBlockedError extends Error {
 /** Recovery guidance shared by all route entrypoints. */
 export function wakeRefusalText(reason: WakeBlockReason, detail: string): string {
   const retry = 'Then retry the route once the session is live.'
-  if (reason === 'memory-budget') return `${detail}. Let host RSS fall below the budget before asking the owner to open the target from DSH Sessions. ${retry}`
+  if (reason === 'memory-budget') return `${detail}. Let host RSS fall below the budget (including process swap where available) before asking the owner to open the target from DSH Sessions. ${retry}`
   if (reason === 'heap-budget') return `${detail}. Wait for V8 heap usage to fall below the ceiling, or ask the owner to restart the host in a maintenance window to release heap memory. ${retry}`
   if (reason === 'log-too-large' || reason === 'heap-expansion') return `${detail}. Ask the owner to rotate the log or, if the host has enough memory for full replay, open the target from DSH Sessions. ${retry}`
   return `${detail}. Ask the owner to open the target from DSH Sessions. ${retry}`
@@ -168,6 +195,7 @@ export function checkWakeAdmission(input: {
   readonly config: WakeGuardConfig
   readonly logSizeBytes?: number
   readonly rssBytes: number
+  readonly swapBytes?: number
   readonly heapUsedBytes?: number
   readonly heapSizeLimitBytes?: number
   readonly expansionFactor?: number
@@ -184,14 +212,17 @@ export function checkWakeAdmission(input: {
   const budgetMiB = typeof config.memoryBudgetMiB === 'number' && Number.isFinite(config.memoryBudgetMiB) && config.memoryBudgetMiB > 0
     ? config.memoryBudgetMiB
     : 0
-  if (budgetMiB > 0 && rssBytes >= budgetMiB * MIB) {
+  const swapBytes = validSwapBytes(input.swapBytes)
+  const footprint = rssBytes + (swapBytes ?? 0)
+  if (budgetMiB > 0 && footprint >= budgetMiB * MIB) {
     return {
       allow: false,
       reason: 'memory-budget',
       action: 'defer',
       rssBytes,
+      ...(swapBytes !== undefined ? { swapBytes } : {}),
       ...(logSizeBytes !== undefined ? { logSizeBytes } : {}),
-      detail: `wake deferred: host RSS (${formatMiB(rssBytes)}) reached wakeMemoryBudgetMiB (${String(budgetMiB)} MiB)`,
+      detail: `wake deferred: host ${swapBytes === undefined ? 'RSS' : 'RSS + swap'} (${formatMiB(footprint)}) reached wakeMemoryBudgetMiB (${String(budgetMiB)} MiB)`,
     }
   }
   let deferredOversized = false
@@ -291,6 +322,7 @@ export class WakeCoordinator<T> {
   constructor(private readonly deps: {
     readonly config: () => WakeGuardConfig
     readonly readRssBytes: () => number
+    readonly readSwapBytes?: () => number | undefined
     readonly readHeapStats?: () => WakeHeapStats
     readonly readLogSizeBytes: (id: string) => number | undefined
     readonly startMaterialize: (id: string) => Promise<T> | undefined
@@ -351,6 +383,7 @@ export class WakeCoordinator<T> {
       at: this.now(),
       ...(admission.logSizeBytes !== undefined ? { logSizeBytes: admission.logSizeBytes } : {}),
       ...(admission.rssBytes !== undefined ? { rssBytes: admission.rssBytes } : {}),
+      ...(admission.swapBytes !== undefined ? { swapBytes: admission.swapBytes } : {}),
       ...(admission.heapUsedBytes !== undefined ? { heapUsedBytes: admission.heapUsedBytes } : {}),
       ...(admission.heapSizeLimitBytes !== undefined ? { heapSizeLimitBytes: admission.heapSizeLimitBytes } : {}),
       ...(admission.estimatedExpansionBytes !== undefined ? { estimatedExpansionBytes: admission.estimatedExpansionBytes } : {}),
@@ -371,8 +404,9 @@ export class WakeCoordinator<T> {
       ? config.memoryBudgetMiB
       : 0
     const rssBytes = budgetMiB > 0 ? this.deps.readRssBytes() : 0
-    if (budgetMiB > 0 && rssBytes >= budgetMiB * MIB) {
-      return checkWakeAdmission({ sessionId: id, path, config, rssBytes })
+    const swapBytes = budgetMiB > 0 ? validSwapBytes(this.deps.readSwapBytes?.()) : undefined
+    if (budgetMiB > 0 && rssBytes + (swapBytes ?? 0) >= budgetMiB * MIB) {
+      return checkWakeAdmission({ sessionId: id, path, config, rssBytes, ...(swapBytes !== undefined ? { swapBytes } : {}) })
     }
     const heapStats = budgetMiB > 0 ? this.deps.readHeapStats?.() : undefined
     const maxLogMiB = typeof config.maxLogMiB === 'number' && Number.isFinite(config.maxLogMiB) && config.maxLogMiB > 0
@@ -385,6 +419,7 @@ export class WakeCoordinator<T> {
       config,
       ...(needLogSize ? { logSizeBytes: this.deps.readLogSizeBytes(id) } : {}),
       rssBytes,
+      ...(swapBytes !== undefined ? { swapBytes } : {}),
       ...(heapStats !== undefined ? { heapUsedBytes: heapStats.heapUsed, heapSizeLimitBytes: heapStats.heapSizeLimit } : {}),
     })
   }
@@ -515,6 +550,7 @@ export class WakeCoordinator<T> {
   snapshot(): WakeGuardSnapshot {
     const cfg = this.deps.config()
     const rssBytes = this.deps.readRssBytes()
+    const swapBytes = validSwapBytes(this.deps.readSwapBytes?.())
     const heapStats = this.deps.readHeapStats?.()
     return {
       maxConcurrent: this.configuredMaxConcurrent(),
@@ -527,6 +563,7 @@ export class WakeCoordinator<T> {
       overLimitPolicy: cfg.overLimitPolicy ?? 'skip',
       excludedCount: Array.isArray(cfg.excludeSessions) ? cfg.excludeSessions.filter(s => typeof s === 'string' && s.trim() !== '').length : 0,
       rssMiB: Math.round((rssBytes / MIB) * 10) / 10,
+      ...(swapBytes !== undefined ? { swapMiB: Math.round((swapBytes / MIB) * 10) / 10 } : {}),
       ...(heapStats !== undefined ? {
         heapUsedMiB: Math.round((heapStats.heapUsed / MIB) * 10) / 10,
         heapSizeLimitMiB: Math.round((heapStats.heapSizeLimit / MIB) * 10) / 10,

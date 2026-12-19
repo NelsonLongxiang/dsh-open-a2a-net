@@ -26,11 +26,49 @@ import {
   checkWakeAdmission,
   computeDefaultWakeMemoryBudgetMiB,
   estimateWakeHeapExpansionBytes,
+  heapPressureWarning,
+  readProcessSwapBytes,
   isSessionWakeExcluded,
   wakeRefusalText,
 } from '../../src/wake-guard.ts'
 
 const MIB = 1024 * 1024
+
+describe('#990 process swap and heap pressure', () => {
+  it('reads only a valid Linux VmSwap value and tolerates missing or unsupported readings', () => {
+    expect(readProcessSwapBytes('linux', () => 'VmRSS: 42 kB\nVmSwap: 781160 kB\n')).toBe(781160 * 1024)
+    expect(readProcessSwapBytes('linux', () => 'VmSwap: 0 kB')).toBe(0)
+    expect(readProcessSwapBytes('linux', () => 'VmSwap: -1 kB')).toBeUndefined()
+    expect(readProcessSwapBytes('linux', () => { throw new Error('unavailable') })).toBeUndefined()
+    const read = vi.fn(() => 'VmSwap: 7 kB')
+    expect(readProcessSwapBytes('darwin', read)).toBeUndefined()
+    expect(read).not.toHaveBeenCalled()
+  })
+
+  it('defers wake at RSS plus swap budget and admits after swap falls, preserving RSS measurements', () => {
+    let swap = 800 * MIB
+    const coordinator = new WakeCoordinator({
+      config: () => ({ memoryBudgetMiB: 2800 }),
+      readRssBytes: () => 2000 * MIB,
+      readSwapBytes: () => swap,
+      readLogSizeBytes: () => 0,
+      startMaterialize: () => Promise.resolve('live'),
+    })
+    try {
+      expect(coordinator.check('seat', 'route')).toMatchObject({ allow: false, reason: 'memory-budget', action: 'defer', rssBytes: 2000 * MIB, swapBytes: 800 * MIB })
+      expect(coordinator.snapshot()).toMatchObject({ rssMiB: 2000, swapMiB: 800 })
+      swap = 799 * MIB
+      expect(coordinator.check('seat', 'route')).toMatchObject({ allow: true })
+    } finally { coordinator.dispose() }
+  })
+
+  it('warns at 60% heap use and reports swap availability accurately', () => {
+    const sample = { rss: 2000 * MIB, heapUsed: 2399 * MIB, heapSizeLimit: 4000 * MIB }
+    expect(heapPressureWarning(sample)).toBeUndefined()
+    expect(heapPressureWarning({ ...sample, heapUsed: 2400 * MIB, swapBytes: 763 * MIB })).toContain('swap=763.0 MiB')
+    expect(heapPressureWarning({ ...sample, heapUsed: 2400 * MIB })).toContain('swap=unknown')
+  })
+})
 
 class FakeAgentsService extends Service {
   readonly map = new Map<string, Agent>()
@@ -925,8 +963,10 @@ describe('#990 wake-guard integration across boot prewarm, reconcile, and on-dem
       originClaimWindow: true,
     })
     const woken: string[] = []
+    let swapBytes = 200 * MIB
     host.ctx.provide('a2aWakeMemoryReader' as never, (() => ({
       rss: 3_050 * MIB,
+      swapBytes,
       heapUsed: 2_950 * MIB, // + 48*8 (384 MiB) = 3334 MiB >= 3216 MiB; + 1*8 (8 MiB) = 2958 MiB < 3216 MiB
       heapSizeLimit: 4_288 * MIB,
     })) as never)
@@ -948,6 +988,11 @@ describe('#990 wake-guard integration across boot prewarm, reconcile, and on-dem
         body: JSON.stringify({ team: `dsh/${id.slice(0, 8)}`, message: 'ping', wait: false, caller: 'ext/12345678' }),
       }).then(r => r.json() as Promise<{ error?: string }>)
 
+      const swapBlocked = await postDirect(tinyId)
+      expect(swapBlocked.error).toContain('RSS + swap')
+      expect(woken).toEqual([])
+      swapBytes = 0
+
       const blocked = await postDirect(bigId)
       expect(blocked.error).toContain('wakeMemoryBudgetMiB')
       expect(blocked.error).toContain('est. wake expansion')
@@ -960,8 +1005,11 @@ describe('#990 wake-guard integration across boot prewarm, reconcile, and on-dem
       expect(woken).toEqual([tinyId])
 
       const state = await (await fetch(`${host.url}/__dsh_a2a/state`)).json() as {
-        wakeGuard: { heapUsedMiB?: number; heapSizeLimitMiB?: number; recentBlocked: Array<{ id: string; reason: string; estimatedExpansionBytes?: number }> }
+        wakeGuard: { rssMiB: number; swapMiB?: number; heapUsedMiB?: number; heapSizeLimitMiB?: number; recentBlocked: Array<{ id: string; reason: string; estimatedExpansionBytes?: number; swapBytes?: number }> }
       }
+      expect(state.wakeGuard.rssMiB).toBe(3050)
+      expect(state.wakeGuard.swapMiB).toBe(0)
+      expect(state.wakeGuard.recentBlocked.some(b => b.id === tinyId && b.reason === 'memory-budget' && b.swapBytes === 200 * MIB)).toBe(true)
       expect(state.wakeGuard.heapUsedMiB).toBe(2950)
       expect(state.wakeGuard.heapSizeLimitMiB).toBe(4288)
       expect(state.wakeGuard.recentBlocked.some(b => b.id === bigId && b.reason === 'heap-expansion' && b.estimatedExpansionBytes === 384 * MIB)).toBe(true)

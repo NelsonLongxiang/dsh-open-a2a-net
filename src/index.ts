@@ -50,7 +50,7 @@ import { ExposureStore } from './exposure-store.ts'
 import { applyOwnerSettings, loadSeatNames, onHomeA2aWritten, writeHomeA2a, type OwnerSettings } from './owner-settings.ts'
 import { createLiveNetConfig, forgetPeerEntries } from './live-net-config.ts'
 import { CLI_HANDLE_RE, CliDepositStore, markReturnedReceipt, remoteCliTarget, type ReceiptSettlement } from './cli-deposit.ts'
-import { WakeBlockedError, WakeCoordinator, canQueueBlockedWake, isGlobalWakeBudgetBlock, wakeRefusalText, type WakeBlockReason, type WakePath, type WakePriority } from './wake-guard.ts'
+import { WakeBlockedError, WakeCoordinator, canQueueBlockedWake, heapPressureWarning, isGlobalWakeBudgetBlock, readProcessSwapBytes, wakeRefusalText, type WakeBlockReason, type WakePath, type WakePriority } from './wake-guard.ts'
 import { archivedBySameReceipt } from './task-ledger-rows.ts'
 import { cliHomeChoices, cliHomeOrigin, decideCliHome } from './cli-home.ts'
 import { forwardScope, outboundScope, type OutboundScopeRecords } from './outbound-scope.ts'
@@ -166,6 +166,8 @@ import { hostDiffWiring } from './superagent/host/builder-diff-state.ts'
 import { BuilderRegistry } from './superagent/host/builder-registry.ts'; import { BLUEPRINT_REVIEW_TTL_MS, BuilderRequestStore, buildBlueprintView, delegateRequestIdFrom } from './superagent/host/builder-requests.ts'; import { BlueprintCardLedger, BlueprintCards } from './superagent/host/blueprint-card.ts'
 import { formatBlueprintCardState } from './superagent/host/blueprint-audit.ts'; import { readSeatStatus, lastTurnReason, seatQueuesOf } from './user-sessions.ts'
 import { collectMemberSessionResetReading, createCachedMemberSessionResetReader, INPLACE_RESET_PACKAGE, INPLACE_RESET_SERVICE, MEMBER_SESSION_RESET_SWEEP_INTERVAL_MS, MemberSessionResetRunner } from './superagent/host/member-session-reset.ts'
+import { collectIdleUnloadMembers, IDLE_UNLOAD_SWEEP_INTERVAL_MS, idleUnloadEnabled, idleUnloadThresholdMs, releaseIdleRuntime, runIdleUnloadSweep } from './superagent/host/member-idle-unload.ts'
+import { symbols as cordisSymbols } from '@deepseek-ai/cordis'
 import { registerBuilderFace } from './faces/builder.ts'
 import { registerConsentFace } from './faces/consent.ts'
 import { consentWaiting } from './superagent/host/consent-waiting.ts'
@@ -1429,7 +1431,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     } catch { /* unreadable dir: treat size as unknown so wake admission falls back safely */ }
     return undefined
   }
-  const readWakeMemorySample = (): { readonly rss: number; readonly heapUsed: number; readonly heapSizeLimit: number } => {
+  const readWakeMemorySample = (): { readonly rss: number; readonly heapUsed: number; readonly heapSizeLimit: number; readonly swapBytes?: number } => {
     const defaultHeapLimit = getHeapStatistics().heap_size_limit
     const custom = (ctx as unknown as { get(name: string): unknown }).get('a2aWakeMemoryReader')
     if (typeof custom === 'function') {
@@ -1442,7 +1444,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
         }
       }
       if (value !== null && typeof value === 'object') {
-        const rec = value as { rss?: unknown; heapUsed?: unknown; heapSizeLimit?: unknown }
+        const rec = value as { rss?: unknown; heapUsed?: unknown; heapSizeLimit?: unknown; swapBytes?: unknown }
         const mem = process.memoryUsage()
         const rss = typeof rec.rss === 'number' && Number.isFinite(rec.rss) && rec.rss >= 0 ? rec.rss : mem.rss
         const heapUsed = typeof rec.heapUsed === 'number' && Number.isFinite(rec.heapUsed) && rec.heapUsed >= 0
@@ -1451,11 +1453,13 @@ export function apply(ctx: Context, bootConfig: Config): void {
         const heapSizeLimit = typeof rec.heapSizeLimit === 'number' && Number.isFinite(rec.heapSizeLimit) && rec.heapSizeLimit > 0
           ? rec.heapSizeLimit
           : defaultHeapLimit
-        return { rss, heapUsed, heapSizeLimit }
+        const swapBytes = typeof rec.swapBytes === 'number' && Number.isSafeInteger(rec.swapBytes) && rec.swapBytes >= 0 ? rec.swapBytes : undefined
+        return { rss, heapUsed, heapSizeLimit, ...(swapBytes !== undefined ? { swapBytes } : {}) }
       }
     }
     const mem = process.memoryUsage()
-    return { rss: mem.rss, heapUsed: mem.heapUsed, heapSizeLimit: defaultHeapLimit }
+    const swapBytes = readProcessSwapBytes()
+    return { rss: mem.rss, heapUsed: mem.heapUsed, heapSizeLimit: defaultHeapLimit, ...(swapBytes !== undefined ? { swapBytes } : {}) }
   }
   const readWakeRssBytes = (): number => readWakeMemorySample().rss
   const readWakeHeapStats = () => {
@@ -1473,6 +1477,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
   const wakeCoordinator = new WakeCoordinator<Agent>({
     config: wakeGuardConfig,
     readRssBytes: readWakeRssBytes,
+    readSwapBytes: () => readWakeMemorySample().swapBytes,
     readHeapStats: readWakeHeapStats,
     readLogSizeBytes: sessionLogSizeBytes,
     startMaterialize: id => {
@@ -1483,6 +1488,17 @@ export function apply(ctx: Context, bootConfig: Config): void {
       && (path === 'route' || (joinedSessions.has(id) && !liveRoots.has(id))),
   })
   ctx.effect(() => () => { wakeCoordinator.dispose() }, 'a2a: wake coordinator')
+  ctx.effect(() => {
+    const sample = () => {
+      try {
+        const warning = heapPressureWarning(readWakeMemorySample())
+        if (warning !== undefined) logger.warn(warning)
+      } catch { /* diagnostics must not affect host operation */ }
+    }
+    const timer = setInterval(sample, 5 * 60_000)
+    timer.unref?.()
+    return () => clearInterval(timer)
+  }, 'a2a: periodic V8 heap pressure warning')
   const materializeOnce = (id: string, path: WakePath = 'route', priority: WakePriority = 'foreground'): Promise<Agent> | undefined =>
     wakeCoordinator.enqueue(id, path, priority)
   // #990: 30s-cached read-only session log size & RSS health snapshot (`statSync` metadata only, never reads log bodies).
@@ -2650,6 +2666,55 @@ export function apply(ctx: Context, bootConfig: Config): void {
         timer.unref()
         return () => { clearInterval(timer) }
       }, 'a2a: member session reset runner')
+    }
+    // #990: unload an idle member runtime. superagentIdleUnload: false is the rollback switch.
+    ctx.effect(() => {
+      let running = false
+      const timer = setInterval(() => {
+        if (running || !idleUnloadEnabled(config.superagentIdleUnload)) return
+        running = true
+        void runIdleUnloadOnce().finally(() => { running = false })
+      }, IDLE_UNLOAD_SWEEP_INTERVAL_MS)
+      timer.unref()
+      return () => { clearInterval(timer) }
+    }, 'a2a: member idle unload')
+    const runIdleUnloadOnce = async (): Promise<void> => {
+      const thresholdMs = idleUnloadThresholdMs(config.superagentIdleUnloadHours)
+      if (thresholdMs === undefined) return
+      await runIdleUnloadSweep({
+        enabled: () => idleUnloadEnabled(config.superagentIdleUnload),
+        thresholdMs: () => thresholdMs,
+        members: () => collectIdleUnloadMembers({
+          workloads: () => superagentTeams?.localMemberResetWorkloads() ?? [],
+          sessionOf: memberResetLiveSessionOf,
+          archived: id => archivedSessionFilter()?.(id) === true,
+          materializing: id => wakeCoordinator.hasInFlight(id),
+          seatQueues: id => { const agent = memberResetLiveSessionOf(id) as Agent | undefined; return agent === undefined ? undefined : seatQueuesOf(agent) },
+          jobsService: ctx.get('jobs' as never),
+          castQueueService: ctx.get('promptTemplates' as never),
+          goalsService: ctx.get('goals' as never),
+          eventsOf: agent => agent === undefined ? undefined : sessionEventsOf(agent as Agent),
+          unsettled: id => {
+            try {
+              return taskLedger.list().some(row => row.status === 'pending' && (row.receiverSessionId === id || row.deliveredTo === id || row.peer === 'local:' + id))
+            } catch { return undefined }
+          },
+        }),
+        release: async id => {
+          const before = memberResetLiveSessionOf(id) as Agent | undefined
+          if (before === undefined || before.status !== 'idle') return { ok: false, reason: 'changed' }
+          const events = sessionEventsOf(before).length
+          const queues = seatQueuesOf(before)
+          if (queues === undefined || queues.queued > 0 || queues.steered > 0) return { ok: false, reason: 'queue-non-empty' }
+          const released = await releaseIdleRuntime(ctx, cordisSymbols, String(SessionId(id)))
+          if (!released.ok) return released
+          sessionNodes.delete(id)
+          liveRoots.delete(id)
+          if (events < 1 || memberResetLiveSessionOf(id) !== undefined) return { ok: false, reason: memberResetLiveSessionOf(id) !== undefined ? 'still-loaded' : 'events-unknown' }
+          return { ok: true }
+        },
+        log: message => logger.info('a2a: %s', message),
+      })
     }
     const cachedMemberSessionResetRead = createCachedMemberSessionResetReader(() => collectMemberSessionResetReading({
       enabled: config.superagentMemberSessionResetEnabled === true, logMiB: config.superagentMemberSessionResetLogMiB ?? 0, maxAgeHours: config.superagentMemberSessionResetMaxAgeHours ?? 0,
