@@ -1919,9 +1919,13 @@ export function auditCallRefs(exec: { readonly callId?: unknown; readonly rootCa
 /** The tools whose whole access is the one file they name. */
 const FILE_TOOLS: ReadonlySet<string> = new Set(['read', 'read_image', 'write', 'edit', 'Read', 'Write', 'Edit', 'read_file', 'write_file', 'edit_file', 'view_file'])
 
-/** #1474: what a call runs or opens, as the program that dispatches it would spell it: a shell command, or a file tool's file. */
+/**
+ * #1474: what a call runs or opens, as the program that dispatches it would spell it: a shell command, or a file tool's
+ * file. A command run in a directory the call names has none: the directory is part of what it opens, and the program
+ * may choose it at run time.
+ */
 export function callTarget(tool: string, args: unknown): string | undefined {
-  if (SHELL_TOOLS.has(tool)) return field(args, ['command', 'CommandLine'])
+  if (SHELL_TOOLS.has(tool)) return field(args, ['workdir', 'cwd', 'Cwd']) !== undefined ? undefined : field(args, ['command', 'CommandLine'])
   return FILE_TOOLS.has(tool) ? field(args, FILE_TARGET_FIELDS) : undefined
 }
 
@@ -1932,17 +1936,22 @@ const PROGRAM_LITERAL = new RegExp(`${QUOTED}|${TEMPLATE_LITERAL.source}`, 'g')
 
 /**
  * #1474: the string literals of a `run_code` program that name a protected place or carry a credential header, as the
- * program would pass them on. A command or a file a dispatched call names is in the program's card only when it is one
- * of these; one the program builds at run time is not, and its call is judged on its own. A literal with an escape that
- * cannot be read back is left out.
+ * program would pass them on, and that the program's card shows: the program up to the end of the literal fits in the
+ * card's preview ({@link redactedPreview} of `cap` characters). A command or a file a dispatched call names is in the
+ * program's card only when it is one of these; one the program builds at run time, or spells out past the preview, is
+ * not, and its call is judged on its own. A literal with an escape that cannot be read back is left out.
  */
-export function programLiterals(args: unknown): string[] {
+export function programLiterals(args: unknown, cap = 200): string[] {
   const code = field(args, ['code'])
   if (code === undefined) return []
+  // The preview is made from the call's text, where fields named before the program come first.
+  const text = callText(args)
+  const start = callText({ ...(args as Record<string, unknown>), code: '\u0002' }).indexOf('\u0002')
+  const shownTo = (end: number): boolean => redacted(headOf(compact(text.slice(0, start + end)), Math.max(PREVIEW_WINDOW, cap * 4)), true).length <= cap
   const out = new Set<string>()
   for (const m of code.matchAll(PROGRAM_LITERAL)) {
-    const text = unquoteLiteral(m[0])
-    if (text !== undefined && text !== '' && credentialAccess({ command: text }).length > 0) out.add(text)
+    const literal = unquoteLiteral(m[0])
+    if (literal !== undefined && literal !== '' && credentialAccess({ command: literal }).length > 0 && shownTo(m.index + m[0].length)) out.add(literal)
   }
   return [...out]
 }
