@@ -29,7 +29,7 @@ import { ProgressReceipts } from './progress.ts'
 import { SplitBook } from './split.ts'
 import { progressState } from './progress.ts'
 import { TeamMcp } from './team-mcp.ts'
-import { ANALYSIS_CAP, credentialCallDigest, credentialTargetDigest, credentialVerdict, overCapPreview, redactedPreview, sendsProtected, type CredentialKind } from './credential-audit.ts'
+import { ANALYSIS_CAP, callTarget, credentialCallDigest, credentialTargetDigest, credentialVerdict, overCapPreview, programLiterals, redactedPreview, sendsProtected, type CredentialKind } from './credential-audit.ts'
 import { RosterReports } from './roster.ts'
 import { MemberExecutor, runOf, transientError, type DeliveryEvidence, type MemberTurn, type PrepareRunner, type QueuedAssignment, type SlotReleaseRecord, type StaleEndedReason, type TicketPriority } from './executor.ts'
 import { PiEvents } from './pi-events.ts'
@@ -263,12 +263,20 @@ export const CREDENTIAL_STOP = '停掉这个会话的工单', CREDENTIAL_BLOCK =
 /** How long a credential card the host closed on a timeout stays on the panel, open to the owner's decision. */
 export const AUTO_ACK_SHOWN_MS = 24 * 60 * 60_000
 const CREDENTIAL_HITS_KEPT = 100
+/**
+ * #1474: how long a program's card covers the calls the program dispatches: the PTC runtime's default cap on a program's
+ * run (600 s). A call that comes later is judged on its own, as before.
+ */
+export const CREDENTIAL_ROOT_KEPT_MS = 10 * 60_000
 /** #1474: what the card of a `run_code` call covers, for the calls the program dispatches. */
 interface CredentialRootCover {
   readonly card: string
   readonly kinds: readonly CredentialKind[]
   readonly paths?: Readonly<Partial<Record<CredentialKind, readonly string[]>>>
   readonly outbound: boolean
+  /** The commands and files the program spells out (see {@link programLiterals}): only a call that names one of them is covered. */
+  readonly literals: readonly string[]
+  readonly at: number
 }
 /**
  * #1474: whether a program's card covers what one of its calls touches of `kind`: the program touched that kind too, and
@@ -7275,8 +7283,9 @@ export class SuperagentHost {
    * owner a P1 card, at most one per session and kind every 10 minutes; a name that only appears in a search term or a
    * description is recorded and nothing more, and a write or an edit with a target is judged by that target alone (#1474).
    * It does not block: a team session's sandbox limits writes, not reads, and the boundary is the owner's to set.
-   * A call a `run_code` program dispatches (`rootRef`, the program's call id) counts once with the program's own call:
-   * when that call's card already covers what it touches, it is recorded against that card and raises nothing (#1474).
+   * A call a `run_code` program dispatches (`rootRef`, the program's call id) counts once with the program's own call
+   * (#1474): when the command or file it names is spelled out in the program and that call's card already covers what it
+   * touches, it is recorded against that card and raises nothing, unless the owner chose「停掉」on either card.
    * @returns the kinds recorded, whether or not a card was raised.
    */
   auditCall(session: string, role: string, tool: string, args: unknown, opts?: { readonly executorSession?: string; readonly traceRef?: string; readonly rootRef?: string }): CredentialKind[] {
@@ -7287,6 +7296,8 @@ export class SuperagentHost {
       : tool
     const auditedArgs = resolvedRoot !== undefined && resolvedRoot.parsed !== undefined && resolvedRoot.parsed.ok && resolvedRoot.parsed.kind === 'action' ? resolvedRoot.parsed.params : args
     const { kinds, card: cardKinds, paths, overCap, nested } = credentialVerdict(auditedTool, auditedArgs, { ownYglHome: this.d.yglHome ?? teamYglHome() })
+    // #1474: a call id is the model provider's and can come again; a new program under it starts with no cover.
+    if (tool === 'run_code' && opts?.rootRef === undefined && opts?.traceRef !== undefined) this.credentialRootCard.delete(`${session}|${opts.traceRef}`)
     if (kinds.length === 0) return kinds
     const at = this.now(), nowMs = Date.parse(at)
     const teamRef = this.d.decisionTeamId || 'primary'
@@ -7308,11 +7319,15 @@ export class SuperagentHost {
     const outbound = !overCap && cardKinds.some(kind => kind !== 'authorization-header') && sendsProtected(auditedTool, auditedArgs)
     const outKey = outbound ? `${session}|out|${credentialCallDigest(auditedArgs)}` : undefined
     const cooldownKey = outKey ?? repeatKey
-    // #1474: a call a program dispatches is that program's own access, already in front of the owner when the program's call
-    // raised or joined a card for the same kinds (the same paths where that card named any, and sending only if it sent).
-    // It is recorded against that card and counts once with it: no card, no tally, no dedup entry of its own.
+    // #1474: a call a program dispatches is that program's own access, already in front of the owner when the program
+    // spells out the command or file it names, and the program's call raised or joined a card for the same kinds (the same
+    // paths where that card named any, and sending only if it sent). It is recorded against that card and counts once with
+    // it: no card, no tally, no dedup entry of its own. A「停掉」on that card or on this call's own key raises as before.
     const root = opts?.rootRef !== undefined ? this.credentialRootCard.get(`${session}|${opts.rootRef}`) : undefined
-    if (root !== undefined && !overCap && cardKinds.length > 0 && (!outbound || root.outbound) && cardKinds.every(kind => rootCovers(root, kind, paths?.[kind]))) {
+    const named = root !== undefined ? callTarget(auditedTool, auditedArgs) : undefined
+    if (root !== undefined && named !== undefined && nowMs - root.at < CREDENTIAL_ROOT_KEPT_MS && root.literals.includes(named) && !overCap && cardKinds.length > 0
+      && (!outbound || root.outbound) && cardKinds.every(kind => rootCovers(root, kind, paths?.[kind]))
+      && this.credentialChoice(root.card) !== CREDENTIAL_STOP && this.credentialChoice(this.credentialRepeat.get(repeatKey)?.card) !== CREDENTIAL_STOP) {
       this.credentialHits.push({ at, session, role, tool: auditedTool, kinds, preview, dedupedCard: root.card, root: opts!.rootRef! })
       if (this.credentialHits.length > CREDENTIAL_HITS_KEPT) this.credentialHits.splice(0, this.credentialHits.length - CREDENTIAL_HITS_KEPT)
       this.d.logger.info('superagent: credential-access audit (inside %s, card %s): %s (%s) %s touched %s', opts!.rootRef!, root.card, session, role, auditedTool, cardKinds.join(','))
@@ -7445,10 +7460,17 @@ export class SuperagentHost {
     else this.d.logger.info('superagent: credential-access audit (record only): %s (%s) %s mentioned %s', session, role, auditedTool, kinds.join(','))
     // #1474: what this program's card covers, for the calls the program dispatches (they carry this call's id as their root).
     const covering = card ?? dedupedCard
-    if (tool === 'run_code' && opts?.rootRef === undefined && opts?.traceRef !== undefined && !overCap && cardKinds.length > 0 && covering !== undefined) {
-      this.setBoundedMap(this.credentialRootCard, `${session}|${opts.traceRef}`, { card: covering, kinds: [...cardKinds], ...(paths !== undefined ? { paths } : {}), outbound }, CREDENTIAL_DEDUP_MAX)
+    const literals = tool === 'run_code' && opts?.rootRef === undefined && opts?.traceRef !== undefined && !overCap && cardKinds.length > 0 && covering !== undefined ? programLiterals(auditedArgs) : []
+    if (literals.length > 0) {
+      this.setBoundedMap(this.credentialRootCard, `${session}|${opts!.traceRef!}`, { card: covering!, kinds: [...cardKinds], ...(paths !== undefined ? { paths } : {}), outbound, literals, at: nowMs }, CREDENTIAL_DEDUP_MAX)
     }
     return kinds
+  }
+
+  /** The option the owner chose on a card, once it is decided. */
+  private credentialChoice(id: string | undefined): string | undefined {
+    const decided = id !== undefined ? this.decisions.get(id) : undefined
+    return decided?.decided?.option !== undefined ? decided.options[decided.decided.option] : undefined
   }
 
   /** Refresh insertion order on write so eviction drops the least-recently-written entry first (按最近写入淘汰). */
@@ -7507,6 +7529,10 @@ export class SuperagentHost {
     }
     while (this.credentialRepeat.size > CREDENTIAL_DEDUP_MAX) this.credentialRepeat.delete(this.credentialRepeat.keys().next().value!)
     while (this.credentialStop.size > CREDENTIAL_DEDUP_MAX) this.credentialStop.delete(this.credentialStop.keys().next().value!)
+
+    for (const [k, entry] of this.credentialRootCard) {
+      if (nowMs - entry.at >= CREDENTIAL_ROOT_KEPT_MS) this.credentialRootCard.delete(k)
+    }
   }
 
   /**

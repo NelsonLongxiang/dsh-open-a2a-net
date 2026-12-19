@@ -1907,12 +1907,6 @@ function sendsBy(program: string, known: boolean, rest: readonly string[], opera
 }
 
 /**
- * Whether a call puts anything on another machine: a shell command that runs a program that sends (a request, a copy to
- * another machine, a connection, a push), or a program that reaches the network. A command that cannot be walked, or whose
- * program is not known until the shell has expanded it, or that runs a script that cannot be seen, counts, since what it does
- * is not known. It says nothing of what is sent; see {@link sendsProtected}.
- */
-/**
  * #1474: the ids the audit keeps for one tool call: `traceRef`, the call's own id, and for a call a `run_code` program
  * dispatches, `rootRef`, the program's call id. A root call's root is the call itself, so it has no `rootRef`.
  */
@@ -1921,6 +1915,44 @@ export function auditCallRefs(exec: { readonly callId?: unknown; readonly rootCa
   const rootRef = typeof exec.rootCallId === 'string' && exec.rootCallId !== '' && exec.rootCallId !== traceRef ? exec.rootCallId : undefined
   return { ...(traceRef !== undefined ? { traceRef } : {}), ...(rootRef !== undefined ? { rootRef } : {}) }
 }
+
+/** The tools whose whole access is the one file they name. */
+const FILE_TOOLS: ReadonlySet<string> = new Set(['read', 'read_image', 'write', 'edit', 'Read', 'Write', 'Edit', 'read_file', 'write_file', 'edit_file', 'view_file'])
+
+/** #1474: what a call runs or opens, as the program that dispatches it would spell it: a shell command, or a file tool's file. */
+export function callTarget(tool: string, args: unknown): string | undefined {
+  if (SHELL_TOOLS.has(tool)) return field(args, ['command', 'CommandLine'])
+  return FILE_TOOLS.has(tool) ? field(args, FILE_TARGET_FIELDS) : undefined
+}
+
+/** A template literal with no substitution. */
+const TEMPLATE_LITERAL = /`(?:[^`\\$]|\\[^]|\$(?!\{))*`/
+/** A string literal in program text: '…' or "…" on one line, or a template literal with no substitution. */
+const PROGRAM_LITERAL = new RegExp(`${QUOTED}|${TEMPLATE_LITERAL.source}`, 'g')
+
+/**
+ * #1474: the string literals of a `run_code` program that name a protected place or carry a credential header, as the
+ * program would pass them on. A command or a file a dispatched call names is in the program's card only when it is one
+ * of these; one the program builds at run time is not, and its call is judged on its own. A literal with an escape that
+ * cannot be read back is left out.
+ */
+export function programLiterals(args: unknown): string[] {
+  const code = field(args, ['code'])
+  if (code === undefined) return []
+  const out = new Set<string>()
+  for (const m of code.matchAll(PROGRAM_LITERAL)) {
+    const text = unquoteLiteral(m[0])
+    if (text !== undefined && text !== '' && credentialAccess({ command: text }).length > 0) out.add(text)
+  }
+  return [...out]
+}
+
+/**
+ * Whether a call puts anything on another machine: a shell command that runs a program that sends (a request, a copy to
+ * another machine, a connection, a push), or a program that reaches the network. A command that cannot be walked, or whose
+ * program is not known until the shell has expanded it, or that runs a script that cannot be seen, counts, since what it does
+ * is not known. It says nothing of what is sent; see {@link sendsProtected}.
+ */
 
 export function sendsOutward(tool: string, args: unknown): boolean {
   // #1474: a write or an edit with a target writes that file and puts nothing on another machine; its body is not run.
