@@ -1936,7 +1936,10 @@ export function apply(ctx: Context, bootConfig: Config): void {
       if (id8(id) === suffix && !sessionNodes.has(id)) syncJoinedLiveRoots(id)
     }
     const isArchived = archivedSessionFilter()
-    return [...sessionNodes.values()].find(agent => agentId8(agent) === suffix && isArchived?.(String(agent.id)) !== true)
+    const found = [...sessionNodes.values()].find(agent => agentId8(agent) === suffix && isArchived?.(String(agent.id)) !== true)
+    // #1488: a member whose runtime is being unloaded is handed to nobody. Returning `undefined`
+    // sends the caller to its cold path, which waits on the held slot.
+    return found !== undefined && unloading.has(String(found.id)) ? undefined : found
   }
 
   /**
@@ -3359,7 +3362,8 @@ export function apply(ctx: Context, bootConfig: Config): void {
     externalMarkOf: id => nodeTaint.of(id) !== '',
     // #931 5d: the assistant's `session prompt`: the line goes into a loaded, joined session as the owner's does, under its own source kind.
     markExternal: id => { markLineage(sessionNodes.get(id), 'relay') },
-    seatPrompt: (id, message, mode) => !memberAccepting(id) ? { ok: false, code: 'member-accept', error: MEMBER_ACCEPT_REFUSAL } : deliverToSeat({ live: s => sessionNodes.has(s), joined: s => joinedSessions.has(s), archived: s => archivedSessionFilter()?.(s) === true, agent: s => sessionNodes.get(s) as PromptAgent | undefined }, id, message, mode),
+    // #1488: `agent` is the shared guard, so a seat being unloaded takes no line into its disposing runtime.
+    seatPrompt: (id, message, mode) => !memberAccepting(id) ? { ok: false, code: 'member-accept', error: MEMBER_ACCEPT_REFUSAL } : deliverToSeat({ live: s => sessionNodes.has(s), joined: s => joinedSessions.has(s), archived: s => archivedSessionFilter()?.(s) === true, agent: s => deliverableNode(s) as PromptAgent | undefined }, id, message, mode),
     narrowRecovery:{identity:caller=>requestRecovery.identity(caller),proposal:binding=>requestRecovery.proposal(binding),transport:(permit,mode,current)=>requestRecovery.transport(permit,mode,current),receipt:(binding,caller,message)=>requestRecovery.receipt(binding,caller,message)},
     outboundOutcome: ({ sender, task, address, message }) => {
       const verdict = idempotencyStore.query(task, peerPayloadFingerprint({ caller: sender, team: homeCanvasTeam(address, ownCanvasFingerprint), message, noWait: true }))
