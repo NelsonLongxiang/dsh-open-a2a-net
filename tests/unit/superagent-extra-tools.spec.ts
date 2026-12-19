@@ -139,6 +139,30 @@ describe('#920 settings write, state memberTools, and health warnings', () => {
     } finally { await h.stop() }
   })
 
+  it('#1499: a scope that cannot be read raises nothing, loaded or not; a scope that can be read and lacks the tool does', async () => {
+    const name = 'mcp__ok__run'
+    let scope: readonly string[] | undefined
+    const loaded = new Set(['session-r', 'session-m2'])
+    const { h, preset } = makeHost({ registered: () => [name], sessionTools: id => id === 'session-m1' ? scope : [name], loaded })
+    try {
+      expect(h.saveSettings({ extraTools: { member: [name] } }, () => true, preset)).toMatchObject({ ok: true })
+      const row = () => h.memberTools().find(r => r.session === 'session-m1')!
+      const problems = () => h.health().filter(p => p.code === 'extra-tool-unresolved')
+      // Not loaded: the row says the scope is unknown; health says nothing.
+      expect(row()).toMatchObject({ sessionLoaded: false, unresolved: [expect.objectContaining({ name, reason: 'session-scope-unknown' })] })
+      expect(problems()).toEqual([])
+      // Counted as loaded with the scope still unreadable, like a member the host unloaded for being idle (#1488): the same.
+      loaded.add('session-m1')
+      expect(row()).toMatchObject({ sessionLoaded: true, unresolved: [expect.objectContaining({ name, reason: 'session-scope-unknown' })] })
+      expect(problems()).toEqual([])
+      // Readable and without the tool: raised. With the tool: cleared.
+      scope = []
+      expect(problems()).toEqual([expect.objectContaining({ title: name, reason: 'not-in-session-scope' })])
+      scope = [name]
+      expect(problems()).toEqual([])
+    } finally { await h.stop() }
+  })
+
   it('never calls unknown session scope effective or overrides canonical role refusal for unloaded members', async () => {
     const { h, preset } = makeHost({ registered: () => ['a2a_route', 'mcp__ok__run'], loaded: new Set(['session-r']) })
     try {
