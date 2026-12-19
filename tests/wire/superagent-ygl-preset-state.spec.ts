@@ -315,13 +315,23 @@ describe('wm#474: GET /__dsh_a2a/state superagentYgl read-only inspection', () =
     const serializedField = JSON.stringify(json.superagentYgl)
     for (const forbidden of [
       secretToken,
-      hostHost, hostPort, hostPath,
-      mountHost, mountPort, mountPath,
-      pilotHost, pilotPort, pilotPath,
+      hostHost, hostPath,
+      mountHost, mountPath,
+      pilotHost, pilotPath,
       'https://',
     ]) {
       expect(serializedField).not.toContain(forbidden)
       expect(raw).not.toContain(forbidden)
+    }
+    // #1481: full state includes millisecond timestamps. Check each port as a
+    // complete digit sequence so a timestamp ending in that port is harmless.
+    for (const port of [hostPort, mountPort, pilotPort]) {
+      const portValue = new RegExp(`(?<!\\d)${port}(?!\\d)`)
+      expect(serializedField).not.toMatch(portValue)
+      expect(raw).not.toMatch(portValue)
+      expect(JSON.stringify({ at: Number(`179763484${port}`) })).not.toMatch(portValue)
+      expect(JSON.stringify({ port: Number(port) })).toMatch(portValue)
+      expect(JSON.stringify({ url: `https://example.invalid:${port}/mcp` })).toMatch(portValue)
     }
     expect(json.superagentYgl?.teams[0]?.teamMarketYglPilot).not.toHaveProperty('problem')
     expect(json.superagentYgl?.teams[0]?.teamMarketYglPilot).not.toHaveProperty('url')

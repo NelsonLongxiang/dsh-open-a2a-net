@@ -79,7 +79,10 @@ describe('#918 pending reply retries', () => {
     expect(f.sends()).toHaveLength(1)
     for (let n = 1; n < 6; n++) { f.setClock(T0 + n * 5000); await f.flush() }
     expect(f.sends()).toHaveLength(1)
-    expect(f.warnings).toHaveLength(1)
+    // The host also reports actual slow passes (#1164), independently of reply retry logging.
+    expect(f.warnings.filter(w => w[0] === 'superagent: reply %s remains pending; retry is delayed')).toEqual([
+      ['superagent: reply %s remains pending; retry is delayed', 'reply-one'],
+    ])
     expect(JSON.stringify(f.warnings)).not.toContain('synthetic private reply body')
     expect(f.host.store.messages.get('reply-one')?.status).toBe('pending')
     f.setClock(T0 + 30000); await f.flush(); expect(f.sends()).toHaveLength(2)

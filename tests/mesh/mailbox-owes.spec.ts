@@ -193,14 +193,20 @@ describe('superagent p1-mailbox-owes: a deposit that owes receipts', () => {
 
   it('(c) an owed row expires with the stale sweep and its slot comes back', async () => {
     const a = await bootNode({ settlementAuth: 'observe', name: 'A', session: 'mesh-owes-ttl', team: 'dsh', sessionNodes: true, taskStaleTtlMs: 1500 })
+    const startedAt = Date.now()
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(startedAt)
     try {
       for (const id of [OWER, ...WRITERS]) await deposit(a, id, id === OWER)
       for (const n of [1, 2, 3]) expect((await send(a, WRITERS[0]!, handleOf(OWER), `t-${String(n)}`)).body).toMatchObject({ task_status: 'TASK_STATE_DELIVERED' })
       expect((await send(a, WRITERS[0]!, handleOf(OWER), 't-4')).body).toMatchObject({ code: -32009 })
-      await vi.waitFor(async () => { expect((await send(a, WRITERS[1]!, handleOf(OWER), `t-late-${String(Date.now())}`)).body).toMatchObject({ task_status: 'TASK_STATE_DELIVERED' }) }, { timeout: 8000, interval: 500 })
+      // Advance the ledger's clock only after admission has reached capacity. Real I/O can take longer than the TTL.
+      clock.mockReturnValue(startedAt + 1501)
+      expect(await owedIn(a, handleOf(OWER))).toEqual([])
+      expect((await send(a, WRITERS[1]!, handleOf(OWER), 't-late')).body).toMatchObject({ task_status: 'TASK_STATE_DELIVERED' })
       // An expired row is owed no more: its resend is the ordinary replay, not a fresh 'delivered'.
       expect(await send(a, WRITERS[0]!, handleOf(OWER), 't-1')).toMatchObject({ status: 409, body: { replay: true } })
     } finally {
+      clock.mockRestore()
       await a.dispose()
     }
   }, 60_000)
