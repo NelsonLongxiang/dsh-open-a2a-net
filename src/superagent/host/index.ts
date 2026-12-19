@@ -7249,8 +7249,8 @@ export class SuperagentHost {
    * files, an Authorization header or another session's files is recorded — the kinds, the tool, a redacted preview,
    * never what was read. #895 (owner ruling 2026-11-26): only a call that really reads, sends or copies a protected file,
    * makes a request with an Authorization or x-api-key header, or reads another session's credential files also gives the
-   * owner a P1 card, at most one per session and kind every 10 minutes; a name that only appears in a search term, a
-   * description or a body is recorded and nothing more. It does not block: a team session's sandbox limits writes, not
+   * owner a P1 card, at most one per session and kind every 10 minutes; a name that only appears in a search term or a
+   * description is recorded and nothing more, and a write or an edit is judged by its target alone (#1474). It does not block: a team session's sandbox limits writes, not
    * reads, and the boundary is the owner's to set.
    * @returns the kinds recorded, whether or not a card was raised.
    */
@@ -7377,6 +7377,27 @@ export class SuperagentHost {
         // No dedup key is set: once there is room again, the same access gets a card of its own.
         full = this.credentialFullCard(session, who, { at, tool: auditedTool, kinds: cardKinds, preview })
         if (full !== undefined) dedupedCard = full
+      }
+    }
+    // Supply a tally for an already-suppressed, exact-key repeat of an open card.
+    // This runs after the complete decision to raise a card, including overflow handling.
+    // Require the existing audit correlation to agree with the exact key. A stale or conflicting card reference
+    // must never cause an access to be attributed to a different card.
+    if (raiseKinds.length === 0 && !outbound && !overCap && repeatCount === undefined && repeat !== undefined && (dedupedCard === undefined || dedupedCard === repeat.card)) {
+      const existing = this.decisions.get(repeat.card)
+      // noteRepeat does not check the card's state or provenance.
+      if (existing !== undefined && existing.source === 'health' && existing.by === `credential:${session}` && existing.decided === undefined && existing.withdrawn === undefined && existing.supersededBy === undefined) {
+        try {
+          const count = this.decisions.noteRepeat(existing.id, { at, tool: auditedTool, kinds: [...cardKinds], preview }, c =>
+            `${(c.reason ?? '').replace(/\n已重复 \d+ 次；[^\n]*$/, '')}\n已重复 ${c.count - 1} 次；最近一次 ${c.lastAt}（按既有去重规则关联本卡）`)
+          if (count > 0) {
+            dedupedCard = existing.id
+            repeatCount = count
+            repeatLastAt = at
+          }
+        } catch (error) {
+          this.d.logger.warn('superagent: credential card %s: repeat tally not kept: %s', existing.id, String(error))
+        }
       }
     }
     const deduped = card === undefined && cardKinds.length > 0 && dedupedCard !== undefined

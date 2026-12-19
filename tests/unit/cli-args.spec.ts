@@ -14,7 +14,7 @@ import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { CliDepositStore } from '../../src/cli-deposit.ts'
-import { boundCanonical, unboundCanonical } from '../../src/origin-claim.ts'
+import { bodyBoundCanonical, boundCanonical, originBodySha256, unboundCanonical } from '../../src/origin-claim.ts'
 import { peerPayloadFingerprint } from '../../src/idempotency-store.ts'
 
 const CLI = join(process.cwd(), 'cli', 'a2a.mjs')
@@ -37,7 +37,13 @@ function tmpHomeDir(): string {
   return mkdtempSync(join(tmpdir(), 'a2a-cli-home-'))
 }
 
-interface Seen { path: string; headers: IncomingHttpHeaders; body: Record<string, unknown> }
+interface Seen {
+  path: string
+  headers: IncomingHttpHeaders
+  body: Record<string, unknown>
+  /** The request body exactly as received (only some stubs keep it): what a body-bound signature must cover. */
+  raw?: string
+}
 
 /** A stub host: records each request and answers with `reply(path)`. */
 async function stubHost(reply: (path: string) => { status: number; body: unknown }): Promise<{ url: string; seen: Seen[]; server: Server }> {
@@ -908,7 +914,7 @@ describe('a2a-net CLI: route carries its own task id and resends it safely (gh#1
       req.on('data', (c) => { text += String(c) })
       req.on('end', () => {
         const path = req.url ?? '/'
-        seen.push({ path, headers: req.headers, body: text === '' ? {} : JSON.parse(text) as Record<string, unknown> })
+        seen.push({ path, headers: req.headers, body: text === '' ? {} : JSON.parse(text) as Record<string, unknown>, raw: text })
         const next = path === '/a2a/query' ? { status: 200, body: query } : (script.shift() ?? delivered)
         if (next === 'drop') { req.socket.destroy(); return }
         const payload = JSON.stringify(next.body)
@@ -967,6 +973,36 @@ describe('a2a-net CLI: route carries its own task id and resends it safely (gh#1
     // The fingerprint is the host's own function, not a copy of the CLI's formula.
     const fingerprint = peerPayloadFingerprint({ caller: String(sent.caller_session), message: 'hi', noWait: true, team: 'ops' })
     expect(query?.body).toEqual({ task_id: 'direct-aaaabbbbcccc', fingerprint })
+  })
+
+  it('#64 cleanup 3a: the /a2a/query outcome lookup carries a signed, body-bound OriginClaim', async () => {
+    const replay = { status: 409, body: { error: 'duplicate task id within the idempotency window', code: -32003, task_id: 'direct-aaaabbbbcccc', replay: true } }
+    const host = await scriptedHost([replay], { found: true, status: 'pending', task_id: 'direct-aaaabbbbcccc' })
+    const HOME = await scoutHome()
+    const out = await runCli(['route', 'ops', 'hi', '--task', 'direct-aaaabbbbcccc'], fast(HOME, host.url))
+    expect(out.code).toBe(0)
+    const query = host.seen.find(s => s.path === '/a2a/query')
+    expect(query).toBeDefined()
+    const h = query!.headers
+    // Bound to the lookup: audience, method and path in Sig2; the exact bytes in the digest and Sig3.
+    const digest = h['x-a2a-body-sha256']
+    expect(digest).toBeDefined()
+    expect(h['x-a2a-caller-sig2']).toBeDefined()
+    expect(h['x-a2a-caller-sig3']).toBeDefined()
+    expect(query!.raw).toBeDefined()
+    expect(digest).toBe(originBodySha256(query!.raw!))
+    const id = JSON.parse(readFileSync(join(HOME, 'cli.json'), 'utf8')) as { privateKeyPem: string }
+    const publicKey = createPublicKey(createPrivateKey(id.privateKeyPem))
+    const ok = (canonical: string, sig: unknown) => edVerify(undefined, Buffer.from(canonical, 'utf8'), publicKey, Buffer.from(String(sig), 'base64'))
+    const origin = new URL(host.url).origin
+    const callerUrl = `${host.url}/a2a/cli/${encodeURIComponent('scout/0123456789abcdef')}`
+    const ts = Number(h['x-a2a-caller-ts'])
+    expect(ok(bodyBoundCanonical('scout', callerUrl, ts, origin, 'POST', '/a2a/query', String(digest)), h['x-a2a-caller-sig3'])).toBe(true)
+    expect(ok(boundCanonical('scout', callerUrl, ts, origin, 'POST', '/a2a/query'), h['x-a2a-caller-sig2'])).toBe(true)
+    // The digest names the query bytes, not the /a2a/direct envelope sent just before it.
+    const sent = host.direct()[0]!.raw ?? ''
+    expect(digest).not.toBe(originBodySha256(sent))
+    expect(ok(bodyBoundCanonical('scout', callerUrl, ts, origin, 'POST', '/a2a/query', originBodySha256(sent)), h['x-a2a-caller-sig3'])).toBe(false)
   })
 
   it('a replay whose earlier attempt failed exits 1 with the reason and is not sent again', async () => {

@@ -29,7 +29,8 @@ The owner can open the workbench header ⚙, select a local session under “会
 
 **Owner:**
 1. Install, then restart `dsh web`:
-   `dsh plugin --profile web add @nelsonlongxiang/dsh-open-a2a-net`
+   `dsh plugin --profile web add ./nelsonlongxiang-dsh-open-a2a-net-<version>.tgz` (the package tgz from the GitHub
+   Release; from 0.8.10 releases are not on npm)
 2. Leave the config at its defaults. `sessionNodes: true` exposes main
    sessions as joinable nodes; no `apiKey` is needed while the listener is
    bound to loopback.

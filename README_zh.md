@@ -2,11 +2,11 @@
 
 [English](README.md) | 中文
 
-[![npm](https://img.shields.io/npm/v/@nelsonlongxiang/dsh-open-a2a-net?label=npm)](https://www.npmjs.com/package/@nelsonlongxiang/dsh-open-a2a-net)
+[![release](https://img.shields.io/github/v/release/NelsonLongxiang/dsh-open-a2a-net?label=release)](https://github.com/NelsonLongxiang/dsh-open-a2a-net/releases/latest)
 
 **新版重点：Superagent 把需求变成团队工单——总工受理、成员分工、进展可追踪，需要你拍板的事以决策卡呈现。**
 
-> **正式版说明：** 2026-12-03 核对 npm `latest` 为 **0.8.4**；0.8.5 为准备中的发版候选。稳定包已提供 Superagent；使用前在宿主绑定团队、配置成员、规则与接单来源，具体能力以所装版本随包文档为准。
+> **正式版说明：** 正式版以 [GitHub Release](https://github.com/NelsonLongxiang/dsh-open-a2a-net/releases/latest) 发布并附包的 tgz，不发 npm；npm `latest` 停在 0.8.9，它的 CLI 会被 0.8.10 及以后的宿主拒绝信箱读取与撤销。稳定包已提供 Superagent；使用前在宿主绑定团队、配置成员、规则与接单来源，具体能力以所装版本随包文档为准。
 
 面向 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 的开源插件。A2A 底座负责会话和主机之间的发现、寻址、路由与回执；新版 **Superagent** 在这层网络之上组织需求、工单、固定成员和人的决策，而不只是让多个对话互发消息。
 
@@ -72,10 +72,10 @@
 
 ## 安装与首次使用
 
-安装 npm `latest` 的稳定版，在已配置的宿主上使用下文的 Superagent 流程。
+从[最新的 GitHub Release](https://github.com/NelsonLongxiang/dsh-open-a2a-net/releases/latest) 下载 `nelsonlongxiang-dsh-open-a2a-net-<版本>.tgz` 安装，在已配置的宿主上使用下文的 Superagent 流程。
 
 ```sh
-dsh plugin --profile web add @nelsonlongxiang/dsh-open-a2a-net
+dsh plugin --profile web add ./nelsonlongxiang-dsh-open-a2a-net-<版本>.tgz
 ```
 
 标签会变化，排障时记录实际插件及 DSH 版本。上面针对常规 `dsh web` 的 `web` profile；自定义 profile 请替换名称，Desktop 用应用自己的插件管理入口。安装后按所选版本文档重启并进入工作台。
@@ -86,7 +86,7 @@ dsh plugin --profile web add @nelsonlongxiang/dsh-open-a2a-net
 
 **信任边界：**跨主机不是零配置；`announce` 默认关闭；开放监听器到 loopback 之外前配置鉴权。收录不等于安全审计，也不保证任意第三方 A2A 互通。
 
-（支持包名、本地路径或 Git URL，参数原样交给 pnpm。包的 `prepare` 脚本是 `pnpm build`，但只有 Git URL 安装会在安装时触发它，而且 pnpm 11 会拦住 Git 包的构建脚本：`dsh plugin` 会报错并打印确切的键，须把它加到 profile 的 `pnpm-workspace.yaml` 的 `allowBuilds` 下再重跑。registry 安装的包已带构建产物，不再构建；本地路径安装不会构建，须先在该目录执行 `pnpm build`。构建需要 pnpm ≥11.24 且 <12（见 `package.json` 的 `engines`）。脱离 DSH profile 的独立 Git 安装现在可以构建（`@deepseek-ai/*` peers 取自 npm；0.7.0 实测通过），不再需要限定 registry 或 profile 安装。）插件组合在标准 webserver 行旁边：在共享监听器上注册状态与控制路由（`/__dsh_a2a/*`，`sessionNodes` 开启时，默认开启），在共享工具运行时上注册模型工具；卡片路由 `/.well-known/agent-card.json` 只在 `announce: true` 时注册（默认关闭）。
+（支持包名、本地路径或 Git URL，参数原样交给 pnpm。包的 `prepare` 脚本是 `pnpm build`，但只有 Git URL 安装会在安装时触发它，而且 pnpm 11 会拦住 Git 包的构建脚本：`dsh plugin` 会报错并打印确切的键，须把它加到 profile 的 `pnpm-workspace.yaml` 的 `allowBuilds` 下再重跑。registry 安装的包与 GitHub Release 的 tgz 都已带构建产物，不再构建；本地源码目录安装不会构建，须先在该目录执行 `pnpm build`。构建需要 pnpm ≥11.24 且 <12（见 `package.json` 的 `engines`）。脱离 DSH profile 的独立 Git 安装现在可以构建（`@deepseek-ai/*` peers 取自 npm；0.7.0 实测通过），不再需要限定 registry 或 profile 安装。）插件组合在标准 webserver 行旁边：在共享监听器上注册状态与控制路由（`/__dsh_a2a/*`，`sessionNodes` 开启时，默认开启），在共享工具运行时上注册模型工具；卡片路由 `/.well-known/agent-card.json` 只在 `announce: true` 时注册（默认关闭）。
 
 ## 你能得到什么
 
@@ -124,7 +124,7 @@ dsh plugin --profile web add @nelsonlongxiang/dsh-open-a2a-net
 本包还附带一个命令 `a2a-net`（`bin` → `cli/a2a.mjs`，0.6.27+），供脚本、终端和其他 agent 工具链这类非 DSH 会话的调用方使用。它生成自己的 Ed25519 身份（`<name>/<16 位十六进制>`），把签名卡片寄存到一台 home 宿主上，最长 4 小时（`publish`；过期的寄存以离线行保留，重新 publish 即恢复），并在该宿主上用信箱收件（保留 64 条），而不是被唤醒：
 
 ```sh
-npm i -g @nelsonlongxiang/dsh-open-a2a-net            # 从 npm latest 安装稳定版 CLI
+npm i -g ./nelsonlongxiang-dsh-open-a2a-net-<版本>.tgz   # 从 GitHub Release 的 tgz 安装 CLI
 a2a-net init review-seat --home http://127.0.0.1:3080   # 身份 + home 宿主
 A2A_KEY=... a2a-net publish                              # 寄存（有密钥的宿主）
 a2a-net route dsh/1a2b3c4d "status?"                     # 默认异步；--sync 等待回复
@@ -310,6 +310,7 @@ a2a-net pi install                            # 把 a2a-seat 扩展复制到 ~/.
 | `/__dsh_a2a/owner-settings` | 属主面板：读取（GET）或写入（POST）`teamScope`、`seatNames` 与 `announce` 到 home patch 层（`announce` 需重启生效，GET 的 `announceRestartPending` 标出；其余即时生效）。home 层的 a2a `config` 块会整段替换 profile 层：键要加进那一个完整的 a2a 块，不要另起只含几行的第二个；生效与否看 `/__dsh_a2a/state` 的 `host.*`，不看文件（[network-operations §六](docs/guides/network-operations.md)，#814）。`seatNames` 为完整映射，删去会话 id 即清除。复用属主鉴权，不提供模型命名工具；本机 shell/配置写入者仍处于既有运营者信任边界内。 |
 | `/__dsh_a2a/fleet-canvas-op` | 把画布操作中继到某 peer 的 `/a2a/canvas-op`，盖上本节点的 OriginClaim；由对端的链接门裁决。 |
 | `/__dsh_a2a/cli-deposit` | `a2a-net` CLI 身份的寄存、列表、撤销、信箱读取与准入查询（`admission`，须由该身份自己签名）。 |
+| `/__dsh_a2a/cli-receipt-read` | 只读地取 CLI 身份发出的某一个任务的回执（`a2a-net receipt-read`）：须由该身份签名，按任务、会话和发送方匹配，不动收件游标。 |
 | `GET /__dsh_a2a/nodes` · `POST` | 节点身份（docs/design/node-identity.md）：GET 读名册或单个节点（`?name=`）；POST 是身份写入，即使在 loopback 也要 `X-API-Key`；未配置 `apiKey` 的主机直接拒绝一切身份写入。 |
 | `GET /__dsh_a2a/net-doctor` | 网络体检（#838）：四个热键（`peers`、`originClaimUrl`、`originClaimAudiences`、`originClaimByPeer`）各自的生效值、来源层、home 文件值与运行值是否一致，加上不联网的检查；`?peer=<本机 peers 里已有的 URL>` 还会问该对端的 `POST /a2a/link-check`「你怎么看我」。本机自己核实的问题若只有一种修法（已验签调用方签给了本机没列的受众、同一对端写了两种拼法），`suggestion` 给出绑定本机 `targetHost` 的蓝图片段 `{ targetHost, ops, basis }`，供属主提议；不在此执行，也绝不由对端的拒绝记录派生（#838 T1）。只读。 |
 | `GET`/`POST /__dsh_a2a/pair` | 宿主对宿主配对（#838 S2a-4）：仅限已登录的 DSH 浏览器属主（拒绝 API 凭据与属主代理令牌）。GET 列出本机标识、待确认的入站成对提议（经 `POST /a2a/pair/propose` 接入，先限速再读正文、全局 20 / 同来源 3 / 24 小时）以及 `<dsh-home>/a2a/paired-peers.json`（文件损坏时返回 `unreadable` 而不读成空）。POST 按 `action` 分派：`invite` 签发 15 分钟一次性邀请码并绑定完整 64 位 SHA-256 公钥指纹（`Cache-Control: no-store`）；`propose` 拉取对端实时名片并核对邀请码指纹、签名成对蓝图并投递对端 `/a2a/pair/propose`，随后仅对本机半边执行热生效 `writeHomeA2a` 并落盘 `paired-peers.json`（`0600`）；`accept` / `reject` 在本机确认或拒绝待处理提议（确认前零配置写入，确认时仅执行本机半边）；`revoke` 写吊销墓碑；`unpair` 解除活跃记录并拒绝墓碑。不改入站 `verifyOriginClaim`。 |
@@ -375,7 +376,7 @@ import { A2aClient } from '@nelsonlongxiang/dsh-open-a2a-net/a2a-client'
 
 外部节点需要自己实现三样东西：签名卡片、`GET /.well-known/agent-card.json` 和 `POST /a2a/direct`，这些模块编码的线上格式就是契约。匿名取卡只能拿到最小发现面，**不带 `peers`**（#312）。引荐列表要求 OriginClaim 验签通过，且调用方是本机 config.peers 显式种下的对端（根地址按 origin，挂载地址精确匹配），或原 operator link 已成立。无关系的自签名陌生人拿不到拓扑；显式 seed 可在双边完整名片链接形成前读取引荐。会话、组织字段仍须原完整名片链接门。带签名的 `?discovery=1` 只请求核心与引荐，用于有限次自举，避免递归获取完整卡片。仅匿名取卡的旧爬取者须显式配置 seed 或升级签名请求；缺少 peers 仍是合法签名卡片，委派记录不变。要拿完整卡片，必须带上通过验证的 OriginClaim 信封（即用你自己的卡片密钥签名的 `X-A2A-Caller` / `-Url` / `-Ts` / `-Sig`；这是不带受众的旧信封，宿主只在 `originClaimUnboundWindow` 打开期间接受，默认仍打开，窗口关闭后必须改用绑定受众的形式——另带 `X-A2A-Caller-Aud` 与 `X-A2A-Caller-Sig2`；带请求体的 POST 还应带 `X-A2A-Caller-Sig3`（链路 key、转发回执结算、superagent 的签名面都要求它），见 `docs/protocol/delivery-origin-auth.md` §2.1），**并且**与提供卡片的宿主有链接：你的卡片 URL 与它同源、你的句柄是它的已加入会话句柄之一、它的操作者把你的精确句柄加成了画布远端成员，或双方操作者互相种了对方（它的 `peers` 列有你的源，你卡片的 `peers` 也列有它的源）。验签通过但没有链接的调用方仍只拿到最小卡片。细节见 `docs/protocol/delivery-origin-auth.md` 及 `docs/protocol/` 下其余文档。
 
-**按哪个产物实现。** npm 直装已含四个子路径：npm 上自 0.6.24 起的发布版都带齐这批导出（0.5.15 与 0.6.24 之间没有发布版），`npm install @nelsonlongxiang/dsh-open-a2a-net` 开箱即用——`examples/external-node/` 有一个可对内嵌 mock peer 跑通全部四个子路径的外部节点参考实现。子路径导出随提交 `9cb3852` 落地（0.6.24 已含），完整卡片的链接门自 0.6.25 起；0.5.15 及更早的发布版没有这批导出，也早于 OriginClaim 信封和上述准入规则，从它们引入会报 `ERR_PACKAGE_PATH_NOT_EXPORTED`——历史上的做法（钉提交、`pnpm build`、`npm pack`、依赖 tarball）仅留作需要从源码构建时的历史注（脱离 DSH profile 的 Git 构建受「安装」一节所述限制，本节的做法未在当前主干上重跑）：
+**按哪个产物实现。** npm 直装已含四个子路径：npm 上自 0.6.24 起的发布版都带齐这批导出（0.5.15 与 0.6.24 之间没有发布版），`npm install @nelsonlongxiang/dsh-open-a2a-net` 开箱即用（npm 上最高为 0.8.9；要 0.8.10 及以后装 GitHub Release 的 tgz）——`examples/external-node/` 有一个可对内嵌 mock peer 跑通全部四个子路径的外部节点参考实现。子路径导出随提交 `9cb3852` 落地（0.6.24 已含），完整卡片的链接门自 0.6.25 起；0.5.15 及更早的发布版没有这批导出，也早于 OriginClaim 信封和上述准入规则，从它们引入会报 `ERR_PACKAGE_PATH_NOT_EXPORTED`——历史上的做法（钉提交、`pnpm build`、`npm pack`、依赖 tarball）仅留作需要从源码构建时的历史注（脱离 DSH profile 的 Git 构建受「安装」一节所述限制，本节的做法未在当前主干上重跑）：
 
 ```bash
 # 历史做法（没有带导出的发布版时）：从钉住的提交自行构建
