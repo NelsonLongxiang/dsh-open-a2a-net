@@ -1018,3 +1018,99 @@ describe('#990 wake-guard integration across boot prewarm, reconcile, and on-dem
     }
   })
 })
+
+// #1488 review: a turn delivered while the runtime is being unloaded must not be accepted into a
+// loop that is about to drop its inbox. The coordinator holds the per-id slot for the release.
+describe('#1488 idle unload holds the wake slot', () => {
+  function unloadCoordinator(runtime: { live: string }) {
+    // startMaterialize stands for resolveAgent: it answers with whatever the host registry holds.
+    const startMaterialize = vi.fn(async (_id: string) => runtime.live)
+    const coordinator = new WakeCoordinator<string>({
+      config: () => ({}),
+      readRssBytes: () => 0,
+      readLogSizeBytes: () => 0,
+      startMaterialize,
+    })
+    return { coordinator, startMaterialize }
+  }
+
+  it('a wake delivered during the unload waits and receives the resumed runtime, not the disposing one', async () => {
+    const runtime = { live: 'disposing-agent' }
+    let finishUnload!: () => void
+    let unloadStarted!: () => void
+    const started = new Promise<void>(resolve => { unloadStarted = resolve })
+    const unloading = new Promise<void>(resolve => { finishUnload = resolve })
+    const { coordinator, startMaterialize } = unloadCoordinator(runtime)
+    try {
+      const hold = coordinator.holdDuring('seat', async () => {
+        unloadStarted()
+        await unloading
+        // The host has dropped the old runtime; the next resolve resumes a fresh one.
+        runtime.live = 'resumed-agent'
+        return true
+      }, async () => {
+        // after(): the resume the release performs once the registry is clear.
+        return startMaterialize('seat')
+      })
+      await started
+      expect(coordinator.hasInFlight('seat')).toBe(true)
+      // The turn arrives now: the registry still answers with the disposing agent.
+      expect(runtime.live).toBe('disposing-agent')
+
+      const delivered = coordinator.enqueue('seat', 'route', 'foreground')!
+      let settled = false
+      void delivered.then(() => { settled = true })
+      await Promise.resolve()
+      await Promise.resolve()
+      // It is held for the release: not settled while the unload is in progress…
+      expect(settled).toBe(false)
+      // …and it did not start its own resolve against the disposing runtime.
+      expect(startMaterialize).toHaveBeenCalledTimes(0)
+
+      finishUnload()
+      await hold
+      // It resolves to the resumed runtime and never to the disposing one.
+      await expect(delivered).resolves.toBe('resumed-agent')
+      expect(coordinator.hasInFlight('seat')).toBe(false)
+    } finally {
+      coordinator.dispose()
+    }
+  })
+
+  it('a refused or failed unload hands the waiter the runtime that is still live', async () => {
+    const runtime = { live: 'still-live-agent' }
+    for (const outcome of ['refused', 'threw'] as const) {
+      const { coordinator, startMaterialize } = unloadCoordinator(runtime)
+      try {
+        const hold = coordinator.holdDuring('seat', async () => {
+          if (outcome === 'threw') throw new Error('teardown failed')
+          return false
+        }, async () => startMaterialize('seat'))
+        const delivered = coordinator.enqueue('seat', 'route', 'foreground')!
+        if (outcome === 'threw') await expect(hold).rejects.toThrow('teardown failed')
+        else await hold
+        await expect(delivered).resolves.toBe('still-live-agent')
+        expect(coordinator.hasInFlight('seat')).toBe(false)
+      } finally {
+        coordinator.dispose()
+      }
+    }
+  })
+
+  it('refuses to hold a slot that already has a wake in flight', async () => {
+    let release!: (id: string) => void
+    const coordinator = new WakeCoordinator<string>({
+      config: () => ({}),
+      readRssBytes: () => 0,
+      readLogSizeBytes: () => 0,
+      startMaterialize: () => new Promise<string>(resolve => { release = resolve }),
+    })
+    try {
+      void coordinator.enqueue('seat', 'route', 'foreground')
+      await expect(coordinator.holdDuring('seat', async () => true, async () => 'x')).rejects.toThrow('already in flight')
+      release('first')
+    } finally {
+      coordinator.dispose()
+    }
+  })
+})

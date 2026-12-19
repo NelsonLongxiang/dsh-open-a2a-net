@@ -19,6 +19,8 @@ export const IDLE_UNLOAD_ENV = 'DSH_SUPERAGENT_IDLE_UNLOAD'
 export const DEFAULT_IDLE_UNLOAD_HOURS = 4
 export const IDLE_UNLOAD_MAX_HOURS = 168
 export const IDLE_UNLOAD_SWEEP_INTERVAL_MS = 5 * 60 * 1000
+/** Upper bound on the warm-up resume after a release; a slower resume is left to the next assignment. */
+export const IDLE_UNLOAD_PREWARM_TIMEOUT_MS = 30 * 1000
 
 export type IdleGoalPhase = 'none' | 'active' | 'paused' | 'blocked' | 'complete' | 'unknown'
 

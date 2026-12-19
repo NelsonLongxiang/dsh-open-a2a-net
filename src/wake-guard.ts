@@ -373,6 +373,39 @@ export class WakeCoordinator<T> {
     return this.inFlight.has(id)
   }
 
+  /**
+   * #1488: run `release` while every wake for `id` waits on it, then hand the waiters the resumed
+   * runtime. The host keeps answering `agents.get(id)` with the disposing agent until teardown ends
+   * and drops its inbox, so a wake that resolved meanwhile would take the turn down with it.
+   * Same-id wakes share this flight instead of starting their own `startMaterialize`; when the
+   * release settles they resolve to what `after` returns, exactly as a fresh materialization would.
+   * A waiter therefore never receives a half-dead agent or an empty value. Same-id work already in
+   * flight is refused: the caller must have checked `hasInFlight(id)` first.
+   */
+  async holdDuring(id: string, release: () => Promise<boolean>, after: (released: boolean) => Promise<T>): Promise<void> {
+    if (this.inFlight.has(id)) throw new Error(`wake for ${id} already in flight`)
+    if (this.disposed) throw new Error('wake coordinator disposed')
+    let settle!: (released: boolean) => void
+    // Waiters see the gate, then a live runtime. They never see the release's own failure: the
+    // caller reports that, and a waiter only needed to wait.
+    const gate = new Promise<boolean>((resolve) => { settle = resolve })
+    const flight = gate.then(released => after(released))
+    const tracked = flight.finally(() => {
+      if (this.inFlight.get(id) === tracked) this.inFlight.delete(id)
+      this.pump()
+    })
+    this.inFlight.set(id, tracked)
+    try {
+      settle(await release())
+    } catch (error) {
+      // Nothing was released: the runtime is as it was, so waiters take it as it is.
+      settle(false)
+      await tracked.catch(() => {})
+      throw error
+    }
+    await tracked
+  }
+
   recordBlocked(id: string, path: WakePath, admission: Extract<WakeAdmission, { allow: false }>): WakeSkippedRecord {
     const record: WakeSkippedRecord = {
       id,
