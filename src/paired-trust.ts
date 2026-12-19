@@ -28,6 +28,7 @@
  * @module @nelsonlongxiang/dsh-open-a2a-net/paired-trust
  */
 
+import { canvasOwnerFingerprint } from './canvas-id.ts'
 import { sameHostUrl } from './live-net-config.ts'
 import { isRootOriginUrl, originOf } from './origin-claim.ts'
 import { hostKeyFingerprint } from './pair-intake.ts'
@@ -74,7 +75,11 @@ export interface PairedTrustCaller {
   readonly team: string
   /** The `X-A2A-Caller-Url` address. */
   readonly callerUrl: string
-  /** `X-A2A-Caller-KeyFp`: the full 64-hex fingerprint of the key the caller holds, when it sends one. */
+  /**
+   * `X-A2A-Caller-KeyFp`: the fingerprint of the key the caller holds, when it sends one — the
+   * 64-hex host key fingerprint or the 8-hex canvas owner fingerprint (C-min §2.1). Only a
+   * locator: it never decides that the signature is valid.
+   */
   readonly keyFp?: string
 }
 
@@ -94,6 +99,16 @@ export interface PairedTrustReader {
 const pinnedKeyFp = (row: PairedTrustRow): string | undefined => hostKeyFingerprint(row.publicKey)
 
 /**
+ * Whether a row's pinned key matches the locator the caller sent. C-min §2.1 carries either the
+ * 8-hex canvas owner fingerprint or the 64-hex host key fingerprint; a locator of any other shape
+ * matches nothing. It only narrows the candidate set — the verifier still checks the signature.
+ */
+const locatorMatches = (row: PairedTrustRow, keyFp: string): boolean =>
+  keyFp.length === 64 ? pinnedKeyFp(row) === keyFp
+    : keyFp.length === 8 ? canvasOwnerFingerprint(row.publicKey) === keyFp
+      : false
+
+/**
  * Whether a tombstone is held for what the caller states: the same address (record `baseUrl`, an
  * O3 A confirmed root, or — for rows written before the trust field — the stored audiences), or the
  * same pinned key when the caller sends its fingerprint. A team is not needed here: a tombstone
@@ -107,7 +122,7 @@ const tombstoneMatches = (row: PairedTrustRow, caller: PairedTrustCaller): boole
     if ((row.verifiedCallerUrls ?? []).some(root => originOf(root) === declaredRoot)) return true
     if (row.verifiedCallerUrls === undefined && row.audiences.some(url => originOf(url) === declaredRoot)) return true
   }
-  return caller.keyFp !== undefined && caller.keyFp === pinnedKeyFp(row)
+  return caller.keyFp !== undefined && locatorMatches(row, caller.keyFp)
 }
 
 /** Whether the caller's stated address is one of the row's confirmed canonical root origins (O3 A). */
@@ -131,10 +146,14 @@ const addressAllowed = (row: PairedTrustRow, callerUrl: string): boolean => {
  * - `active`: the one row the caller may be verified against.
  */
 export class PairedTrust implements PairedTrustReader {
-  constructor(
-    /** `<dsh-home>/a2a/paired-peers.json`, the book `PairedPeers` already keeps. */
-    private readonly path: string,
-  ) {}
+  private readonly path: string
+
+  /**
+   * @param path `<dsh-home>/a2a/paired-peers.json`, the book `PairedPeers` already keeps.
+   */
+  constructor(path: string) {
+    this.path = path
+  }
 
   lookupForPinnedKey(caller: PairedTrustCaller): PairedTrustLookup {
     const rows = new PairedPeers(this.path).list() as readonly PairedTrustRow[] | undefined
@@ -147,8 +166,9 @@ export class PairedTrust implements PairedTrustReader {
 
     let selected: PairedTrustRow
     if (caller.keyFp !== undefined) {
-      const named = active.filter(row => pinnedKeyFp(row) === caller.keyFp)
-      if (named.length !== 1) return { state: 'key-fp-mismatch' }
+      const named = active.filter(row => locatorMatches(row, caller.keyFp as string))
+      if (named.length === 0) return { state: 'key-fp-mismatch' }
+      if (named.length > 1) return { state: 'ambiguous' }
       selected = named[0]!
     } else {
       if (active.length > 1) return { state: 'ambiguous' }

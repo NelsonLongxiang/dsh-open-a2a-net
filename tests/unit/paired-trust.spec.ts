@@ -121,6 +121,30 @@ describe('#1477 3b-1a paired trust record — O2 A: one row, or ambiguous', () =
     expect(trust.lookupForPinnedKey(caller('shared', host(1)))).toEqual({ state: 'ambiguous' })
   })
 
+  it('accepts the 8-hex canvas owner fingerprint as the locator too (C-min §2.1)', () => {
+    // C-min §2.1: X-A2A-Caller-KeyFp carries either the 64-hex host key fingerprint or the 8-hex
+    // canvas owner fingerprint. Either one narrows the candidates; neither verifies a signature.
+    const { peers, trust } = book()
+    const held = input(1, { verifiedCallerUrls: [host(1)] })
+    peers.add(held)
+    expect(trust.lookupForPinnedKey(caller('zone-1', host(1), canvasOwnerFingerprint(held.publicKey)))).toMatchObject({ state: 'active', row: { id: id(1) } })
+    expect(trust.lookupForPinnedKey(caller('zone-1', host(1), 'zz')).state).toBe('key-fp-mismatch')
+  })
+
+  it('refuses as ambiguous when the locator names more than one pinned key', () => {
+    // O2 A: several rows that the locator cannot separate refuse as ambiguous; a key is never tried in turn.
+    // add() refuses a second active row with the same key, so the book is written directly.
+    const { path, trust } = book()
+    const publicKey = key()
+    const row = (n: number) => ({
+      id: id(n), name: 'peer-' + String(n), baseUrl: host(n), team: 'shared', publicKey,
+      fingerprint: canvasOwnerFingerprint(publicKey), audiences: [host(n)], pairedAt: '2026-12-19T00:00:00.000Z', revokedAt: null,
+      verifiedCallerUrls: [host(n)],
+    })
+    writeFileSync(path, JSON.stringify({ version: 1, peers: [row(1), row(2)] }))
+    expect(trust.lookupForPinnedKey(caller('shared', host(1), hostKeyFingerprint(publicKey)!))).toEqual({ state: 'ambiguous' })
+  })
+
   it('refuses as key-fp-mismatch when the locator names no key pinned on the selected row', () => {
     // O2 A: the locator selects; it never stands in for the signature. A fingerprint that is not the
     // one pinned on the row refuses by name.
