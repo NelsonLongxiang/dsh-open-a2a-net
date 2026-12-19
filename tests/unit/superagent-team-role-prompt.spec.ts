@@ -18,6 +18,9 @@ import {
   TEAM_ROLE_SECTION_ORDER,
   createTeamRolePromptResolver,
   registerTeamRolePrompt,
+  summarizeProviderCacheUsage,
+  teamRoleResidentProbe,
+  type TeamRolePromptFault,
   type TeamRolePromptSource,
 } from '../../src/superagent/host/team-role-prompt.ts'
 
@@ -250,7 +253,7 @@ describe('#1041 review rework: the router sees every candidate its card lists, a
     const run = async (teamRoleInPrompt: boolean) => {
       const delivered: Array<{ to: string; text: string }> = []
       const host = new SuperagentHost({
-        home: mkdtempSync(join(tmpdir(), 'sa-role-remote-')), logger: { info: () => {}, warn: () => {} }, teamRoleInPrompt,
+        home: mkdtempSync(join(tmpdir(), 'sa-role-remote-')), logger: { info: () => {}, warn: () => {} }, teamRoleInPrompt, teamRoleResident: () => true,
         deliverToSession: (sessionId, text) => { delivered.push({ to: sessionId, text }); return true },
         canvasTeam: name => (name === 'team' ? { local: [R, M], remote: [{ ref: REMOTE, slots: 1 }] } : undefined),
         sessionName: id => (id === R ? 'Router' : id === M ? 'Alice' : id), interval: () => () => {},
@@ -281,13 +284,14 @@ describe('#1041 review rework: the router sees every candidate its card lists, a
 })
 
 describe('#961 S1 (R3): SuperagentHost ticket-card simplification only when teamRoleInPrompt is true', () => {
-  async function runDelivery(teamRoleInPrompt: boolean): Promise<{ routerMessages: string[]; memberMessages: string[] }> {
+  async function runDelivery(teamRoleInPrompt: boolean, resident: ((id: string) => boolean) | null = () => true, warns: string[] = [], beforeStop?: (host: SuperagentHost) => void): Promise<{ routerMessages: string[]; memberMessages: string[] }> {
     const home = mkdtempSync(join(tmpdir(), 'sa-role-prompt-'))
     const delivered: Array<{ to: string; text: string }> = []
     const host = new SuperagentHost({
       home,
-      logger: { info: () => {}, warn: () => {} },
+      logger: { info: () => {}, warn: (format: string, ...args: unknown[]) => { warns.push([format, ...args.map(String)].join(' ')) } },
       teamRoleInPrompt,
+      ...(resident !== null ? { teamRoleResident: resident } : {}),
       deliverToSession: (sessionId, text) => { delivered.push({ to: sessionId, text }); return true },
       canvasTeam: name => (name === 'team' ? { local: [R, M], remote: [] } : undefined),
       sessionName: id => (id === R ? 'Router' : id === M ? 'Alice' : id),
@@ -328,6 +332,7 @@ describe('#961 S1 (R3): SuperagentHost ticket-card simplification only when team
       await vi.waitFor(() => {
         expect(delivered.some(d => d.to === M && d.text.startsWith('[superagent assignment]'))).toBe(true)
       })
+      beforeStop?.(host)
       return {
         routerMessages: delivered.filter(d => d.to === R).map(d => d.text),
         memberMessages: delivered.filter(d => d.to === M).map(d => d.text),
@@ -365,5 +370,306 @@ describe('#961 S1 (R3): SuperagentHost ticket-card simplification only when team
     expect(memberMsg).toContain('accepted on team rule take-docs: Accept docs work')
     expect(memberMsg).toContain('Keep replies brief')
     expect(memberMsg).toContain('Include test output')
+  })
+
+  const KEPT = (routerMsg: string, memberMsg: string): void => {
+    expect(routerMsg).toContain('Alice · free · repository acme/docs · role: Docs engineer')
+    expect(routerMsg).toContain('takes (docs-only): Only docs repo')
+    expect(routerMsg).toContain('Dispatch rules:')
+    expect(memberMsg).toContain('your role: Docs engineer')
+    expect(memberMsg).toContain('your rule docs-only: Only docs repo')
+  }
+
+  it('#961 S2: with the flag on but the section not reliable for any session, both cards keep their definitions (same as off), and the host says so once per session', async () => {
+    const warns: string[] = []
+    const out = await runDelivery(true, () => false, warns)
+    KEPT(out.routerMessages.join('\n'), out.memberMessages.join('\n'))
+    const lines = warns.filter(w => w.includes('cannot be relied on'))
+    expect(lines.filter(w => w.includes(R))).toHaveLength(1)
+    expect(lines.filter(w => w.includes(M))).toHaveLength(1)
+    // still retains the ticket-specific notes, so nothing else changed
+    expect(out.memberMessages.join('\n')).toContain('accepted on team rule take-docs: Accept docs work')
+  })
+
+  it('#961 S2: the fallback is said once per session however many cards are built', async () => {
+    const warns: string[] = []
+    await runDelivery(true, () => false, warns, host => {
+      const cards = host as unknown as { teamCardLines: () => string[] }
+      for (let i = 0; i < 3; i += 1) expect(cards.teamCardLines().join('\n')).toContain('role: Docs engineer')
+    })
+    expect(warns.filter(w => w.includes('cannot be relied on') && w.includes(R))).toHaveLength(1)
+  })
+
+  it('#961 S2: a host with no probe at all fails closed — the flag alone never drops a definition', async () => {
+    const warns: string[] = []
+    const out = await runDelivery(true, null, warns)
+    KEPT(out.routerMessages.join('\n'), out.memberMessages.join('\n'))
+    expect(warns.some(w => w.includes('cannot be relied on'))).toBe(true)
+  })
+
+  it('#961 S2: the decision is per session — a router whose section is fine is trimmed while a member whose section is not keeps its lines', async () => {
+    const out = await runDelivery(true, id => id === R)
+    const routerMsg = out.routerMessages.join('\n'), memberMsg = out.memberMessages.join('\n')
+    expect(routerMsg).not.toContain('role: Docs engineer')
+    expect(routerMsg).not.toContain('Dispatch rules:')
+    expect(memberMsg).toContain('your role: Docs engineer')
+    expect(memberMsg).toContain('your rule docs-only: Only docs repo')
+    const flipped = await runDelivery(true, id => id === M)
+    expect(flipped.routerMessages.join('\n')).toContain('role: Docs engineer')
+    expect(flipped.memberMessages.join('\n')).not.toContain('your role: Docs engineer')
+  })
+
+  it('#961 S2: with the flag off the probe is never asked and nothing is said', async () => {
+    const asked: string[] = []
+    const warns: string[] = []
+    const out = await runDelivery(false, id => { asked.push(id); return true }, warns)
+    KEPT(out.routerMessages.join('\n'), out.memberMessages.join('\n'))
+    expect(asked).toEqual([])
+    expect(warns.filter(w => w.includes('cannot be relied on'))).toEqual([])
+  })
+})
+
+describe('#961 S2: teamRoleResidentProbe', () => {
+  it('is false with no resolver or an unavailable section, true for resident and empty', () => {
+    expect(teamRoleResidentProbe(() => undefined)('m')).toBe(false)
+    expect(teamRoleResidentProbe(() => ({ status: () => 'unavailable' }))('m')).toBe(false)
+    expect(teamRoleResidentProbe(() => ({ status: () => 'resident' }))('m')).toBe(true)
+    expect(teamRoleResidentProbe(() => ({ status: () => 'empty' }))('m')).toBe(true)
+    let later: { status: () => 'resident' } | undefined
+    const probe = teamRoleResidentProbe(() => later)
+    expect(probe('m')).toBe(false)
+    later = { status: () => 'resident' }
+    expect(probe('m')).toBe(true)
+  })
+})
+
+describe('#961 S2: resolver.status', () => {
+  const team = (over: Record<string, unknown> = {}) => ({
+    teamKey: 'primary', roleOf: (id: string) => (id === 'r' ? 'router' : id === 'm' ? 'member' : id === 'o' ? 'observer' : undefined), displayName: (id: string) => id,
+    settings: { canvas: 'c', members: ['m'], observers: ['o'], rules: [], dispatch: '', profiles: { m: { role: 'Docs engineer' } }, repos: {} }, revisions: { team: 1 }, ...over,
+  }) as never
+
+  it('reads resident, empty and unavailable apart, and never counts as a hit or a miss', () => {
+    const resolver = createTeamRolePromptResolver({ enabled: () => true, teamOfSession: id => (id === 'nobody' ? undefined : team()) })
+    expect(resolver.status('m')).toBe('resident')
+    expect(resolver.status('o')).toBe('empty')
+    expect(resolver.status('r')).toBe('resident')
+    expect(resolver.status('nobody')).toBe('unavailable')
+    expect(resolver.status('someone-without-a-role')).toBe('unavailable')
+    expect(resolver.status(undefined)).toBe('unavailable')
+    expect(resolver.status('')).toBe('unavailable')
+    expect(resolver.stats()).toEqual({ hits: 0, misses: 0 })
+    // a probe stores nothing: the first real assembly is still a miss, the second a hit
+    resolver.resolve('m')
+    expect(resolver.stats()).toEqual({ hits: 0, misses: 1 })
+    expect(resolver.status('m')).toBe('resident')
+    expect(resolver.stats()).toEqual({ hits: 0, misses: 1 })
+    resolver.resolve('m')
+    expect(resolver.stats()).toEqual({ hits: 1, misses: 1 })
+  })
+
+  it('is unavailable when the section is off or a render throws, and the throw is reported, not raised', () => {
+    expect(createTeamRolePromptResolver({ enabled: () => false, teamOfSession: () => team() }).status('m')).toBe('unavailable')
+    const warns: string[] = []
+    const broken = createTeamRolePromptResolver({ enabled: () => true, teamOfSession: () => { throw new Error('team read failed') }, warn: m => warns.push(m) })
+    expect(broken.status('m')).toBe('unavailable')
+    expect(warns.join(' ')).toContain('team read failed')
+    expect(broken.resolve('m')).toBe('')
+  })
+
+  it('follows an edit: a role removed turns resident into empty', () => {
+    let current = team()
+    const resolver = createTeamRolePromptResolver({ enabled: () => true, teamOfSession: () => current })
+    expect(resolver.status('m')).toBe('resident')
+    current = team({ settings: { canvas: 'c', members: ['m'], observers: ['o'], rules: [], dispatch: '', profiles: {}, repos: {} }, revisions: { team: 2 } })
+    expect(resolver.status('m')).toBe('empty')
+  })
+})
+
+describe('#961 S2a: measurement metrics, fault injection, cache eviction, and provider cache rollup', () => {
+  it('exposes Arm A (disabled) and Arm B (enabled) metrics without changing resolver.stats()', () => {
+    let tick = 1_700_000_000_000
+    const off = createTeamRolePromptResolver({ enabled: () => false, teamOfSession: () => makeSource(), now: () => tick })
+    expect(off.resolve(M)).toBe('')
+    expect(off.status(M)).toBe('unavailable')
+    expect(off.stats()).toEqual({ hits: 0, misses: 0 })
+    expect(off.metrics()).toEqual({
+      enabled: false,
+      hits: 0,
+      misses: 0,
+      errors: 0,
+      notAssembled: 0,
+      fallbacks: 0,
+      cacheSize: 0,
+      lastAssembledAt: null,
+    })
+
+    const on = createTeamRolePromptResolver({ enabled: () => true, teamOfSession: () => makeSource(), now: () => (tick += 100) })
+    expect(on.resolve(M)).toContain('your role: Docs engineer')
+    expect(on.stats()).toEqual({ hits: 0, misses: 1 })
+    expect(on.metrics()).toEqual({
+      enabled: true,
+      hits: 0,
+      misses: 1,
+      errors: 0,
+      notAssembled: 0,
+      fallbacks: 0,
+      cacheSize: 1,
+      lastAssembledAt: 1_700_000_000_100,
+    })
+    expect(on.resolve(M)).toContain('your role: Docs engineer')
+    expect(on.stats()).toEqual({ hits: 1, misses: 1 })
+    expect(on.metrics().lastAssembledAt).toBe(1_700_000_000_200)
+    on.clearCache()
+    expect(on.metrics().cacheSize).toBe(0)
+  })
+
+  it('evicts stale cache and increments errors/notAssembled on injected faults and real exceptions, driving SuperagentHost fallback', async () => {
+    let faultMode: TeamRolePromptFault | undefined
+    let shouldThrow = false
+    const warns: string[] = []
+    const resolver = createTeamRolePromptResolver({
+      enabled: () => true,
+      teamOfSession: id => {
+        if (shouldThrow) throw new Error('boom read')
+        return id === R || id === M ? makeSource() : undefined
+      },
+      fault: () => faultMode,
+      warn: m => warns.push(m),
+    })
+
+    // Populate cache first so we can verify neither fault mode nor a real throw ever backfills stale cached text.
+    expect(resolver.resolve(M)).toContain('your role: Docs engineer')
+    expect(resolver.metrics().cacheSize).toBe(1)
+
+    faultMode = 'read-error'
+    expect(resolver.status(M)).toBe('unavailable')
+    expect(resolver.metrics().errors).toBe(0)
+    expect(resolver.metrics().cacheSize).toBe(0)
+    expect(resolver.resolve(M)).toBe('')
+    expect(resolver.metrics().errors).toBe(1)
+    expect(resolver.metrics().notAssembled).toBe(0)
+
+    faultMode = undefined
+    expect(resolver.resolve(M)).toContain('your role: Docs engineer')
+    expect(resolver.metrics().cacheSize).toBe(1)
+
+    faultMode = 'not-assembled'
+    expect(resolver.status(M)).toBe('unavailable')
+    expect(resolver.metrics().notAssembled).toBe(0)
+    expect(resolver.metrics().cacheSize).toBe(0)
+    expect(resolver.resolve(M)).toBe('')
+    expect(resolver.metrics().notAssembled).toBe(1)
+
+    // Real thrown error also evicts stale cache and counts as error.
+    faultMode = undefined
+    expect(resolver.resolve(M)).toContain('your role: Docs engineer')
+    expect(resolver.metrics().cacheSize).toBe(1)
+    shouldThrow = true
+    expect(resolver.resolve(M)).toBe('')
+    expect(resolver.metrics().cacheSize).toBe(0)
+    expect(resolver.metrics().errors).toBe(2)
+
+    // Wire resolver + onTeamRoleFallback into SuperagentHost under an injected `not-assembled` fault:
+    // ticket cards must keep role/rule lines and increment resolver.metrics().fallbacks.
+    shouldThrow = false
+    faultMode = 'not-assembled'
+    const delivered: Array<{ to: string; text: string }> = []
+    const host = new SuperagentHost({
+      home: mkdtempSync(join(tmpdir(), 'sa-role-fallback-')),
+      logger: { info: () => {}, warn: (format: string, ...args: unknown[]) => warns.push([format, ...args.map(String)].join(' ')) },
+      teamRoleInPrompt: true,
+      teamRoleResident: teamRoleResidentProbe(() => resolver),
+      onTeamRoleFallback: () => resolver.recordFallback(),
+      deliverToSession: (id, text) => { delivered.push({ to: id, text }); return true },
+      sessionLoaded: () => true,
+      sessionName: id => (id === M ? 'Alice' : id === R ? 'Router' : undefined),
+      canvasTeam: name => (name === 'ops' ? { local: [R, M], remote: [] } : undefined),
+      canvasNames: () => ['ops'],
+      interval: () => () => {},
+    })
+    const saved = host.saveSettings(
+      {
+        canvas: 'ops',
+        router: R,
+        acceptMode: 'auto',
+        dispatch: 'Route docs work to Alice.',
+        rules: [{ name: 'take-docs', text: 'Accept docs work', enabled: true }],
+        profiles: { [M]: { role: 'Docs engineer', rules: [{ name: 'docs-only', text: 'Only docs repo', enabled: true }] } },
+        repos: { [M]: 'acme/docs' },
+      },
+      () => true,
+      id => (id === R ? 'superagent-router' : 'superagent-member'),
+    )
+    expect(saved).toMatchObject({ ok: true })
+    host.start()
+    try {
+      const req = host.request('update README') as { ok: true; triggerId: string }
+      expect(req.ok).toBe(true)
+      const routed = routeItem(host, {
+        trigger_id: req.triggerId,
+        kind: 'accept',
+        title: 'Update README',
+        scope: 'update README',
+        reason: 'Matches team rule',
+        acknowledgement: 'Accepted',
+        member: M,
+        rules: ['take-docs'],
+      })
+      expect(routed).toMatchObject({ ok: true })
+      await vi.waitFor(() => {
+        expect(delivered.some(d => d.to === M && d.text.startsWith('[superagent assignment]'))).toBe(true)
+      })
+      const routerMessages = delivered.filter(d => d.to === R).map(d => d.text)
+      const memberMessages = delivered.filter(d => d.to === M).map(d => d.text)
+      expect(routerMessages.join('\n')).toContain('Alice · free · repository acme/docs · role: Docs engineer')
+      expect(routerMessages.join('\n')).toContain('Dispatch rules:')
+      expect(memberMessages.join('\n')).toContain('your role: Docs engineer')
+      expect(memberMessages.join('\n')).toContain('your rule docs-only: Only docs repo')
+      expect(resolver.metrics().fallbacks).toBeGreaterThanOrEqual(2)
+      expect(warns.some(w => w.includes('injected not-assembled'))).toBe(true)
+    } finally {
+      await host.stop()
+    }
+  })
+
+  it('summarizes provider cache usage strictly from assistant/message data.usage without substituting local hits', () => {
+    const withCache = summarizeProviderCacheUsage([
+      [
+        { type: 'user/message', data: { content: [{ type: 'text', text: 'secret prompt text' }] } },
+        { type: 'assistant/message', data: { usage: { inputTokens: 1200, outputTokens: 80, cacheReadTokens: 0, cacheWriteTokens: 1000 } } },
+        { type: 'assistant/message', data: { usage: { inputTokens: 1250, outputTokens: 90, cacheReadTokens: 1000, cacheWriteTokens: 200 } } },
+      ],
+      [
+        { type: 'assistant/message', data: { usage: { inputTokens: 500, outputTokens: 40 } } },
+        { type: 'assistant/message', data: { usage: { inputTokens: -1, outputTokens: Number.NaN, cacheReadTokens: 'bad' } } },
+        null,
+      ],
+    ])
+    expect(withCache).toEqual({
+      sessionsScanned: 2,
+      assistantSteps: 4,
+      usageReportedSteps: 3,
+      cacheReportedSteps: 2,
+      inputTokens: 2950,
+      outputTokens: 210,
+      cacheReadTokens: 1000,
+      cacheWriteTokens: 1200,
+    })
+
+    // Provider omits cacheReadTokens -> cacheReportedSteps stays 0 (unverified).
+    const noCacheField = summarizeProviderCacheUsage([
+      [{ type: 'assistant/message', data: { usage: { inputTokens: 400, outputTokens: 50 } } }],
+    ])
+    expect(noCacheField).toEqual({
+      sessionsScanned: 1,
+      assistantSteps: 1,
+      usageReportedSteps: 1,
+      cacheReportedSteps: 0,
+      inputTokens: 400,
+      outputTokens: 50,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+    })
   })
 })

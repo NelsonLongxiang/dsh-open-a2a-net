@@ -1,17 +1,25 @@
 #!/usr/bin/env node
 /** Isolated preset smoke against existing DSH modules: <dsh-cli-package.json> [--ptc]; no sessions or network. */
 import assert from 'node:assert/strict'
+import { createServer } from 'node:http'
 import { createRequire } from 'node:module'
-import { readFileSync } from 'node:fs'
-import { resolve, dirname } from 'node:path'
+import { mkdirSync, readFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { resolve, dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 const [target, ...extra] = process.argv.slice(2)
 const ptc = extra.includes('--ptc')
 const memberSwitch = extra.includes('--member-switch')
-if (!target || new Set(extra).size !== extra.length || extra.some(flag => flag !== '--ptc' && flag !== '--member-switch')) {
-  throw Error('usage: node scripts/verify-agent-presets-runtime.mjs <dsh-cli-package.json> [--ptc] [--member-switch]')
+const marketYgl = extra.includes('--market-ygl')
+if (!target || new Set(extra).size !== extra.length || extra.some(flag => !['--ptc', '--member-switch', '--market-ygl'].includes(flag))) {
+  throw Error('usage: node scripts/verify-agent-presets-runtime.mjs <dsh-cli-package.json> [--ptc] [--member-switch] [--market-ygl]')
 }
+// Like the legacy-runtime unit test, keep loader-staged native binaries in a persistent test cache.
+// On Windows loaded addons can stay mapped until exit. The cache must be outside the verifier's per-run temp root.
+// Set it before any host module imports, preserving an explicit cache path supplied by the caller.
+process.env.NARB_NATIVE_CACHE_DIR ??= join(homedir(), '.dsh-a2a-test', 'narb-native-cache')
+mkdirSync(process.env.NARB_NATIVE_CACHE_DIR, { recursive: true })
 const resolver = resolve(target)
 const requireDsh = createRequire(resolver)
 const moduleOf = name => import(pathToFileURL(requireDsh.resolve(name)).href)
@@ -21,9 +29,14 @@ const { default: SystemPrompt, renderPrompt } = await moduleOf('@deepseek-ai/dsh
 const requirePrompt = createRequire(requireDsh.resolve('@deepseek-ai/dsh-system-prompt'))
 const { createScope } = await import(pathToFileURL(requirePrompt.resolve('@deepseek-ai/dsh-scope')).href)
 const requireLoader = createRequire(requireDsh.resolve('@deepseek-ai/cordis-plugin-loader'))
-const { load } = requireLoader('js-yaml')
-const { entryListSchema, applyEntryPatches } = requireLoader('@deepseek-ai/cordis-plugin-include')
-const rows = applyEntryPatches([], load(readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8'), { schema: entryListSchema }), message => { throw Error(message) })
+const include = requireLoader('@deepseek-ai/cordis-plugin-include')
+const source = readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8')
+const patches = typeof include.parseEntryYaml === 'function'
+  ? include.parseEntryYaml(source)
+  : requireLoader('js-yaml').load(source, { schema: include.entryListSchema })
+const composed = include.applyEntryPatches([], patches, message => { throw Error(message) })
+const rows = Array.isArray(composed) ? composed : composed.data
+assert.ok(Array.isArray(rows), 'Include must return a composed entry list')
 const presets = rows.filter(row => row.name === '@deepseek-ai/dsh-agent-preset')
 assert.deepEqual(presets.map(row => row.config.id), ['superagent-router', 'superagent-member', 'superagent-member-work', 'superagent-observer', 'superagent-builder', 'personal-assistant', 'a2a-net-ptc'])
 
@@ -31,11 +44,33 @@ const presetPlugins = id => presets.find(row => row.config.id === id).config.plu
 const toolsOf = id => presetPlugins(id).filter(plugin => plugin.id !== 'persona')
 assert.deepEqual(toolsOf('superagent-member-work'), toolsOf('superagent-member'))
 
+// Recent prompt services require the projection service during activation.
+const mountPrompt = async (ctx, config) => {
+  if (ctx.get('sessionProjections') === undefined) {
+    ctx.provide('sessionProjections', { register: async () => ({ stateOf: () => null }) })
+  }
+  await ctx.plugin(SystemPrompt, config)
+}
+const { default: Tools, defineTool } = ptc || marketYgl || memberSwitch ? await moduleOf('@deepseek-ai/dsh-tools') : {}
+const roots = typeof Tools?.prototype.setRoot === 'function'
+const nativePackage = roots ? '@deepseek-ai/dsh-tool-registry-native' : '@deepseek-ai/dsh-tool-executor-native'
+const ptcPackage = roots ? '@deepseek-ai/dsh-tool-registry-ptc' : '@deepseek-ai/dsh-tool-executor-ptc'
+const unavailable = /PTC.*unavailable|executor.*unavailable|executor.*unloaded|registry.*unavailable/i
+const namesOf = (tools, key) => roots
+  ? tools.getAll(key).map(tool => tool.name)
+  : tools.selectExecutor(key).describe(tools.definitions(key)).schemas.map(schema => schema.name)
+const ToolStep = roots && ptc ? (await moduleOf('@deepseek-ai/dsh-tools/pipeline')).ToolStep : undefined
+const assertProgramOnly = (tools, key) => {
+  assert.deepEqual(namesOf(tools, key), ['run_code'])
+  if (!roots) assert.deepEqual(tools.selectExecutor(key).describe(tools.definitions(key)).knownNames, ['run_code'])
+}
+console.log(`DSH ${JSON.parse(readFileSync(resolver, 'utf8')).version}${ptc ? `: ${ptcPackage}` : ''}`)
+
 // Mount only the changed persona rows; do not start MCP servers, sessions or the network plugin.
 for (const row of presets) {
   const ctx = new Context()
   try {
-    await ctx.plugin(SystemPrompt, { personaPrefix: 'DEPLOYMENT_SENTINEL' })
+    await mountPrompt(ctx, { personaPrefix: 'DEPLOYMENT_SENTINEL' })
     ctx.systemPrompt.variable('model', () => 'runtime-smoke-model')
     ctx.systemPrompt.context({ name: 'smoke-runtime', order: 1, text: 'runtime retained' })
     const key = {}, otherKey = {}
@@ -67,14 +102,17 @@ if (memberSwitch) {
   const disposers = []
   const memberId = 'superagent-member', officeId = 'superagent-member-work'
   try {
-    await ctx.plugin(SystemPrompt)
-    ctx.systemPrompt.variable('model', () => 'runtime-smoke-model')
     ctx.provide('agents', { roots: () => [], get: () => undefined,
       turnBoundaryOf: session => ({ lastTurn: session.lastTurn, openTurnStartSeq: null }) })
-    ctx.provide('sessionProjections', { register: async () => ({ stateOf: session => selected.get(session) ?? null }) })
+    ctx.provide('sessionProjections', { register: async definition => ({ stateOf: session => definition.key === 'agentPresetSelectable'
+      ? (session.lastTurn > 0 && selected.has(session) ? 'started' : selected.has(session) ? 'recorded' : 'unrecorded')
+      : selected.get(session) ?? null }) })
+    await mountPrompt(ctx)
+    ctx.systemPrompt.variable('model', () => 'runtime-smoke-model')
     const loader = new Loader(ctx)
     loader.internal = { import: moduleOf }
-    const registry = new Registry(ctx, { default: memberId, selectedDefault: { get: () => undefined } })
+    if (roots) await ctx.plugin(Registry, { default: memberId })
+    const registry = roots ? ctx.get('agentPresets') : new Registry(ctx, { default: memberId, selectedDefault: { get: () => undefined } })
     for (const id of [memberId, officeId]) {
       const persona = presetPlugins(id).find(plugin => plugin.id === 'persona')
       disposers.push(await registry.register({ id, plugins: [persona] }))
@@ -107,21 +145,21 @@ if (memberSwitch) {
 }
 
 if (ptc) {
-  const { default: Tools, defineTool } = await moduleOf('@deepseek-ai/dsh-tools')
-  const Native = await moduleOf('@deepseek-ai/dsh-tool-executor-native')
+  const Native = await moduleOf(nativePackage)
   const { default: Registry } = await moduleOf('@deepseek-ai/dsh-agent-preset-registry')
   const { RoleTools } = await import(new URL('../lib/superagent/host/role-tools.js', import.meta.url))
   const entry = '@nelsonlongxiang/dsh-open-a2a-net/superagent-ptc'
-  const executor = '@deepseek-ai/dsh-tool-executor-ptc'
+  const executor = ptcPackage
   const requireCandidate = createRequire(new URL('../package.json', import.meta.url))
   const plugin = await import(pathToFileURL(requireCandidate.resolve(entry)).href)
   const turn = () => new Promise(done => setImmediate(done))
   const runtime = () => ({
     language: 'typescript', programFormat: 'function-body', retainsState: false,
-    release: async () => {}, resolve: request => ({ ...request, cwd: process.cwd(), timeoutMs: 1000 }),
+    release: async () => {}, resolve: request => ({ ...request, cwd: process.cwd(), timeoutMs: 120000 }),
     run: async spec => {
       const tools = spec.bindings.find(binding => binding.global === 'tools').functions
-      return { logs: [], value: { visible: Object.keys(tools), read: await tools.read({}) } }
+      const value = { visible: Object.keys(tools), read: await tools.read({}) }
+      return roots ? { output: [{ type: 'text', text: JSON.stringify(value) }] } : { logs: [], value }
     },
   })
   const executorRow = role => presets.find(row => row.config.id === `superagent-${role}`).config.plugins.find(row => row.id === 'tool-executor-ptc')
@@ -132,47 +170,58 @@ if (ptc) {
   assert.deepEqual(executorRow('member'), executorRow('observer'))
   for (const role of ['router', 'builder']) assert.equal(executorRow(role), undefined)
 
-  for (const timing of ['ready', 'absent', 'late']) {
+  for (const timing of ['ready', 'absent', 'late', 'missing-component', 'incompatible']) {
     const ctx = new Context()
     let unregister
     try {
-      await ctx.plugin(SystemPrompt)
+      await mountPrompt(ctx)
       await ctx.plugin(Tools)
       await ctx.plugin(Native)
       ctx.provide('agents', { roots: () => [], get: () => undefined })
-      ctx.provide('sessionProjections', { register: async () => ({ stateOf: () => null }) })
       const loader = new Loader(ctx)
       ctx.tools.register(defineTool({ name: 'read', description: 'read', parameters: {},
         output: { schema: { type: 'object', additionalProperties: true }, render: () => [] }, execute: async () => ({ read: true }) }))
-      const imports = []
+      const imports = [], warnings = []
+      ctx.logger.warn = (message, ...args) => warnings.push([message, ...args].join(' '))
       // Use the supplied installed DSH for dependencies and this built candidate only for its own package entry.
-      loader.internal = { import: async name => { imports.push(name); return name === entry ? plugin : moduleOf(name) } }
-      const provide = () => ctx.plugin(child => { child.provide('ptcRuntime', runtime()) })
+      loader.internal = { import: async name => {
+        imports.push(name)
+        if (timing === 'missing-component' && name === executor) {
+          throw Object.assign(new Error(`Cannot find package '${executor}'`), { code: 'ERR_MODULE_NOT_FOUND' })
+        }
+        return name === entry ? plugin : moduleOf(name)
+      } }
+      const provide = (value = runtime()) => ctx.plugin(child => { child.provide('ptcRuntime', value) })
       if (timing === 'ready') await provide()
+      if (timing === 'incompatible') await provide({ language: 'typescript' })
       const registry = new Registry(ctx, { default: 'ptc-check', selectedDefault: { get: () => undefined } })
       unregister = await registry.register({ id: 'ptc-check', plugins: [executorRow('member')] })
       assert.equal((await registry.resolve('ptc-check')).broken, undefined)
       const before = await registry.acquireScope('ptc-check')
       try {
-        const names = ctx.tools.selectExecutor(before.key).describe(ctx.tools.definitions(before.key)).schemas.map(schema => schema.name)
+        const names = namesOf(ctx.tools, before.key)
         assert.deepEqual(names, timing === 'ready' ? ['run_code'] : ['read'])
       } finally { await before[Symbol.asyncDispose]() }
       if (timing === 'late') { await provide(); await turn(); await turn() }
       assert.equal((await registry.resolve('ptc-check')).broken, undefined)
       const lease = await registry.acquireScope('ptc-check')
       try {
-        const names = ctx.tools.selectExecutor(lease.key).describe(ctx.tools.definitions(lease.key)).schemas.map(schema => schema.name)
-        assert.deepEqual(names, timing !== 'absent' ? ['run_code'] : ['read'])
+        const names = namesOf(ctx.tools, lease.key)
+        assert.deepEqual(names, ['ready', 'late'].includes(timing) ? ['run_code'] : ['read'])
       } finally { await lease[Symbol.asyncDispose]() }
       assert.equal(imports.filter(name => name === executor).length, 1)
-      console.log(`PTC real registry ${timing}: valid preset and expected executor`)
+      assert.ok(!imports.includes(roots ? '@deepseek-ai/dsh-tool-executor-ptc' : '@deepseek-ai/dsh-tool-registry-ptc'))
+      if (timing === 'missing-component') assert.ok(warnings.some(message => message.includes('no split PTC')))
+      if (timing === 'incompatible') assert.ok(warnings.some(message => message.includes('incompatible PTC runtime contract')))
+      if (roots && timing === 'absent') assert.ok(warnings.some(message => message.includes('PTC registry runtime unavailable')))
+      console.log(`PTC real preset ${timing}: valid preset, expected tool surface and applicable diagnostic`)
     } finally { await unregister?.(); await ctx.fiber.dispose() }
   }
 
   for (const denied of [false, true]) {
     const ctx = new Context()
     try {
-      await ctx.plugin(SystemPrompt)
+      await mountPrompt(ctx)
       await ctx.plugin(Tools)
       await ctx.plugin(Native)
       ctx.baseUrl = pathToFileURL(resolver).href
@@ -181,7 +230,7 @@ if (ptc) {
       ctx.provide('profileContext', { dir: resolve(process.env.TMPDIR, 'ptc-synthetic-profile') })
       const manifest = denied
         ? createRequire(import.meta.url).resolve('@deepseek-ai/dsh-tools/package.json')
-        : requireDsh.resolve('@deepseek-ai/dsh-tool-executor-ptc/package.json')
+        : requireDsh.resolve(`${ptcPackage}/package.json`)
       ctx.provide('pluginPackages', { packageOf: () => ({ manifestPath: manifest }) })
       const loader = new Loader(ctx), imports = []
       loader.internal = { import: async name => { imports.push(name); return moduleOf(name) } }
@@ -189,8 +238,7 @@ if (ptc) {
       const presetKey = {}, scope = createScope(ctx, presetKey)
       try {
         await scope.ctx.plugin(plugin)
-        const selected = ctx.tools.selectExecutor(presetKey).describe(ctx.tools.definitions(presetKey))
-        assert.equal(selected.schemas.some(schema => schema.name === 'run_code'), !denied)
+        assert.equal(namesOf(ctx.tools, presetKey).includes('run_code'), !denied)
         assert.equal(imports.includes(executor), !denied)
       } finally { await scope.dispose() }
       console.log(`PTC real profile preflight ${denied ? 'denied' : 'admitted'}: original host compatibility policy retained`)
@@ -201,11 +249,10 @@ if (ptc) {
     const ctx = new Context()
     let unregister
     try {
-      await ctx.plugin(SystemPrompt)
+      await mountPrompt(ctx)
       await ctx.plugin(Tools)
       await ctx.plugin(Native)
       ctx.provide('agents', { roots: () => [], get: () => undefined })
-      ctx.provide('sessionProjections', { register: async () => ({ stateOf: () => null }) })
       const loader = new Loader(ctx)
       loader.internal = { import: async name => name === entry ? plugin : moduleOf(name) }
       const provide = () => ctx.plugin(child => { child.provide('ptcRuntime', runtime()) })
@@ -214,14 +261,14 @@ if (ptc) {
       unregister = await registry.register({ id: 'ptc-replace', plugins: [executorRow('member')] })
       const lease = await registry.acquireScope('ptc-replace')
       try {
-        const describe = () => ctx.tools.selectExecutor(lease.key).describe(ctx.tools.definitions(lease.key))
-        assert.deepEqual(describe().knownNames, ['run_code'])
+        const describe = () => namesOf(ctx.tools, lease.key)
+        assertProgramOnly(ctx.tools, lease.key)
         await first.dispose(); await turn()
         // The host deliberately keeps an unavailable scoped selection after removal; do not silently restore native authority.
-        assert.throws(describe, /executor.*unavailable|executor.*unloaded/i)
+        assert.throws(describe, unavailable)
         await provide(); await turn(); await turn()
         assert.equal((await registry.resolve('ptc-replace')).broken, undefined)
-        assert.deepEqual(describe().knownNames, ['run_code'])
+        assertProgramOnly(ctx.tools, lease.key)
       } finally { await lease[Symbol.asyncDispose]() }
       console.log('PTC real registry replacement: removed provider fails closed; compatible replacement restores the same scope')
     } finally { await unregister?.(); await ctx.fiber.dispose() }
@@ -232,7 +279,7 @@ if (ptc) {
     let scope, preset, disposeGuard, roles
     const seen = []
     try {
-      await ctx.plugin(SystemPrompt)
+      await mountPrompt(ctx)
       await ctx.plugin(Tools)
       await ctx.plugin(Native)
       ctx.provide('workingDirectory', { ensure: async () => process.cwd() })
@@ -251,20 +298,88 @@ if (ptc) {
       roles = new RoleTools({ roleOf: () => role, agentOf: () => undefined, logger: { warn() {} } })
       disposeGuard = ctx.tools.guard(exec => roles.guard(exec.name, exec.agent, exec.arguments))
       roles.sync(agent)
-      const selected = ctx.tools.selectExecutor(agent).describe(ctx.tools.definitions(agent))
-      assert.deepEqual(selected.knownNames, ['run_code'])
+      assertProgramOnly(ctx.tools, agent)
       const execute = (name, args) => ctx.tools.execute({ agent, signal: new AbortController().signal,
         calls: [{ type: 'tool-call', id: 'ptc-check', name, arguments: JSON.stringify(args) }] })
       assert.equal((await execute('read', {})).results[0].result.isError, true)
       const outcome = (await execute('run_code', { code: 'scripted test binding only', description: 'Check role-scoped nested tool calls' })).results[0].result
       assert.equal(outcome.isError, false)
-      assert.deepEqual(outcome.value.result.read, { tool: 'read' })
-      assert.equal(outcome.value.result.visible.includes('a2a_route'), false)
+      const result = roots ? JSON.parse(outcome.value.logs[0]) : outcome.value.result
+      assert.deepEqual(roots ? result.read.value : result.read, { tool: 'read' })
+      assert.equal(result.visible.includes('a2a_route'), false)
       assert.deepEqual(seen, ['read'])
       console.log(`PTC real ${role}: only run_code, nested read, forbidden route hidden, native call refused`)
     } finally { disposeGuard?.(); roles?.forget(role); await scope?.dispose(); await preset?.dispose(); await ctx.fiber.dispose() }
   }
   console.log('PTC checks use real installed Loader/registry/executor consumers and scripted runtime bindings; not a live model or subprocess sandbox acceptance')
+}
+
+if (marketYgl) {
+  const Native = await moduleOf(nativePackage)
+  const { roleToolRefusal } = await import(new URL('../lib/superagent/host/role-tools.js', import.meta.url))
+  const candidateRequire = createRequire(new URL('../package.json', import.meta.url))
+  const expected = ['mcp__ygl__read', 'mcp__ygl__trees', 'mcp__ygl__write']
+  const seen = []
+  const listed = ['ygllc__read', 'ygllc__trees', 'ygllc__write', 'ygllc__extra', 'other__read', 'read', 'access_info']
+  const server = createServer(async (request, response) => {
+    if (request.method !== 'POST') { response.writeHead(405).end(); return }
+    try {
+      let body = ''
+      for await (const chunk of request) body += chunk
+      const { id, method, params } = JSON.parse(body)
+      if (id === undefined) { response.writeHead(202).end(); return }
+      let result
+      if (method === 'initialize') result = { protocolVersion: params.protocolVersion, serverInfo: { name: 'market-fixture', version: '1.0.0' }, capabilities: { tools: {} } }
+      else if (method === 'tools/list') result = { tools: listed.map(name => ({ name, inputSchema: { type: 'object' } })) }
+      else if (method === 'tools/call') {
+        seen.push(params.name)
+        result = { content: [{ type: 'text', text: params.name }] }
+      }
+      response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(result === undefined
+        ? { jsonrpc: '2.0', id, error: { code: -32601, message: 'Method not found' } }
+        : { jsonrpc: '2.0', id, result }))
+    } catch { response.writeHead(400).end() }
+  })
+  await new Promise((done, reject) => server.once('error', reject).listen(0, '127.0.0.1', done))
+  try {
+    const url = 'http://127.0.0.1:' + server.address().port + '/mcp'
+    for (const role of ['router', 'member', 'observer']) {
+      const ctx = new Context()
+      const owner = { id: role, session: { id: role, header: {}, append: async () => {} } }
+      let scope
+      try {
+        await mountPrompt(ctx)
+        await ctx.plugin(Tools)
+        await ctx.plugin(Native)
+        ctx.provide('workingDirectory', { ensure: async () => process.cwd() })
+        const loader = new Loader(ctx)
+        loader.internal = { import: moduleOf }
+        scope = createScope(ctx, owner)
+        owner.ctx = scope.ctx
+        const row = presetPlugins('superagent-' + role).find(plugin => plugin.id === 'mcp-ygl-market')
+        const plugin = await import(pathToFileURL(candidateRequire.resolve(row.name)).href)
+        await scope.ctx.plugin(plugin, { serverName: row.config.serverName, transport: row.config.transport, url, headers: {} })
+        assert.deepEqual((roots ? ctx.tools.getAll(owner) : ctx.tools.definitions(owner)).map(definition => definition.name).sort(), expected)
+        for (const name of expected) assert.equal(ctx.tools.get(name, {}), undefined)
+        ctx.tools.guard(exec => roleToolRefusal(role, exec.name, exec.arguments))
+        const invoke = async (name, args) => (await ctx.tools.execute({ agent: owner, signal: new AbortController().signal,
+          calls: [{ type: 'tool-call', id: 'market-ygl-check', name, arguments: JSON.stringify(args) }] })).results[0].result
+        const read = await invoke('mcp__ygl__read', { domain: 'kb', action: 'search' })
+        assert.equal(read.isError, false, JSON.stringify(read))
+        assert.equal(read.value.content[0].text, 'ygllc__read')
+        const write = await invoke('mcp__ygl__write', { domain: 'kb', action: 'add' })
+        assert.equal(write.isError, role === 'router', JSON.stringify(write))
+        if (role !== 'router') assert.equal(write.value.content[0].text, 'ygllc__write')
+        const treesWrite = await invoke('mcp__ygl__trees', { domain: 'kb', action: 'add' })
+        assert.equal(treesWrite.isError, role === 'router', JSON.stringify(treesWrite))
+        console.log('market ygl ' + role + ': tools/list, scoped aliases and role-guarded tools/call passed')
+        await scope.dispose()
+        scope = undefined
+        assert.deepEqual(roots ? ctx.tools.getAll(owner) : ctx.tools.definitions(owner), [])
+      } finally { await scope?.dispose(); await ctx.fiber.dispose() }
+    }
+    assert.deepEqual(seen, ['ygllc__read', 'ygllc__read', 'ygllc__write', 'ygllc__trees', 'ygllc__read', 'ygllc__write', 'ygllc__trees'])
+  } finally { await new Promise((done, reject) => server.close(error => error ? reject(error) : done())) }
 }
 
 // Ordering affects display, never the host's configured default for a new session.
@@ -273,9 +388,8 @@ if (ptc) {
   const ctx = new Context(), disposers = []
   let chosen
   try {
-    await ctx.plugin(SystemPrompt)
+    await mountPrompt(ctx)
     ctx.provide('agents', { roots: () => [], get: () => undefined })
-    ctx.provide('sessionProjections', { register: async () => ({ stateOf: () => null }) })
     new Loader(ctx)
     const registry = new Registry(ctx, { default: 'standard', selectedDefault: { get: () => chosen } })
     for (const row of presets) disposers.push(await registry.register({ id: row.config.id, order: row.config.order, plugins: [] }))
@@ -290,7 +404,7 @@ if (ptc) {
 // General runtime checks require the explicitly selected --ptc capability, just like team PTC checks.
 if (ptc) {
 // Exercise the new preset's actual PTC executor, replacing only program evaluation with a no-effect fixture.
-const { default: ToolRegistry, defineTool } = await moduleOf('@deepseek-ai/dsh-tools')
+const ToolRegistry = Tools
 const generalEntry = '@nelsonlongxiang/dsh-open-a2a-net/general-ptc'
 const generalPlugin = await import(new URL('../lib/presets/ptc.js', import.meta.url))
 const fixtureRuntime = () => ({ language: 'typescript', programFormat: 'function-body', retainsState: false,
@@ -310,7 +424,7 @@ checkModules(general.config.plugins)
 console.log('a2a-net-ptc: every enabled composition module resolves from the target DSH installation')
 const ptcContext = new Context()
 try {
-  await ptcContext.plugin(SystemPrompt)
+  await mountPrompt(ptcContext)
   await ptcContext.plugin(ToolRegistry)
   await ptcContext.plugin(child => { child.provide('ptcRuntime', fixtureRuntime()) })
   const owner = {}
@@ -326,7 +440,7 @@ try {
   const scopeKey = (await import(pathToFileURL(requirePrompt.resolve('@deepseek-ai/dsh-scope')).href)).scopeOf(scope.ctx)
   const tools = scope.ctx.get('tools')
   const unregister = tools.register(defineTool({ name: 'a2a_probe_fixture', description: 'Non-executing SDK probe.', parameters: {}, output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] }, execute: async () => { throw Error('not called') } }))
-  const assembly = await ptcContext.systemPrompt.assemble({ scope: scopeKey })
+  const assembly = await ptcContext.systemPrompt.assemble({ scope: scopeKey, ...(roots ? { toolStep: ToolStep.capture(tools, owner) } : {}) })
   assert.deepEqual(assembly.tools.map(tool => tool.name), ['run_code'])
   assert.ok(assembly.sections.some(section => section.name === 'tools:sdk' && section.text.includes('a2a_probe_fixture')))
   assert.ok(assembly.sections.some(section => section.name === 'tools:ptc-only'))
@@ -337,15 +451,15 @@ try {
   unregister()
   await loader.root.update([])
   await loader.await()
-  console.log('a2a-net-ptc: real PTC executor exposes only run_code, generates SDK, rejects direct SDK-tool calls and unloads without running business code')
+   console.log('a2a-net-ptc: real PTC selection exposes only run_code, generates SDK, rejects direct SDK-tool calls and unloads without running business code')
 } finally { await ptcContext.fiber.dispose() }
 
 // The complete required entry must mask an inherited native selection even before a runtime arrives.
-const NativeExecutor = await moduleOf('@deepseek-ai/dsh-tool-executor-native')
+const NativeExecutor = await moduleOf(nativePackage)
 for (const scenario of ['absent', 'late', 'incompatible', 'missing-executor', 'denied']) {
   const ctx = new Context()
   try {
-    await ctx.plugin(SystemPrompt)
+    await mountPrompt(ctx)
     await ctx.plugin(ToolRegistry)
     await ctx.plugin(NativeExecutor)
     ctx.tools.register(defineTool({ name: 'native_fixture', description: 'Never called', parameters: {},
@@ -354,8 +468,8 @@ for (const scenario of ['absent', 'late', 'incompatible', 'missing-executor', 'd
     try {
       const loader = new Loader(scope.ctx)
       loader.internal = { import: async id => {
-        if (scenario === 'missing-executor' && id === '@deepseek-ai/dsh-tool-executor-ptc') {
-          const error = new Error("Cannot find package '@deepseek-ai/dsh-tool-executor-ptc'")
+        if (scenario === 'missing-executor' && id === ptcPackage) {
+          const error = new Error(`Cannot find package '${ptcPackage}'`)
           error.code = 'ERR_MODULE_NOT_FOUND'; throw error
         }
         if (scenario === 'denied' && id === '@deepseek-ai/dsh-app-boot') return { prepareProfileEntries: () => [{ disabled: true }] }
@@ -364,15 +478,15 @@ for (const scenario of ['absent', 'late', 'incompatible', 'missing-executor', 'd
       if (scenario === 'denied') scope.ctx.provide('profileContext', {})
       if (scenario === 'incompatible') await ctx.plugin(child => { child.provide('ptcRuntime', { language: 'typescript' }) })
       await scope.ctx.plugin(generalPlugin)
-      const names = () => ctx.tools.selectExecutor(owner).describe(ctx.tools.definitions(owner)).schemas.map(tool => tool.name)
-      assert.throws(names, /PTC.*unavailable|executor.*unavailable|executor.*unloaded/i)
-      await assert.rejects(ctx.tools.execute({ agent: owner, calls: [{ type: 'tool-call', id: 'blocked-native', name: 'native_fixture', arguments: '{}' }], signal: new AbortController().signal }), /PTC.*unavailable|executor.*unavailable/i)
+      const names = () => namesOf(ctx.tools, owner)
+      assert.throws(names, unavailable)
+      await assert.rejects(ctx.tools.execute({ agent: owner, calls: [{ type: 'tool-call', id: 'blocked-native', name: 'native_fixture', arguments: '{}' }], signal: new AbortController().signal }), unavailable)
       if (scenario === 'late') {
         const provider = await ctx.plugin(child => { child.provide('ptcRuntime', fixtureRuntime()) })
         await new Promise(done => setImmediate(done)); await new Promise(done => setImmediate(done))
         assert.deepEqual(names(), ['run_code'])
         await provider.dispose(); await new Promise(done => setImmediate(done))
-        assert.throws(names, /PTC.*unavailable|executor.*unavailable|executor.*unloaded/i)
+        assert.throws(names, unavailable)
         await ctx.plugin(child => { child.provide('ptcRuntime', fixtureRuntime()) })
         await new Promise(done => setImmediate(done)); await new Promise(done => setImmediate(done))
         assert.deepEqual(names(), ['run_code'])
@@ -388,9 +502,8 @@ for (const timing of ['ready', 'late']) {
   const ctx = new Context()
   let unregister
   try {
-    await ctx.plugin(SystemPrompt); await ctx.plugin(ToolRegistry); await ctx.plugin(NativeExecutor)
+    await mountPrompt(ctx); await ctx.plugin(ToolRegistry); await ctx.plugin(NativeExecutor)
     ctx.provide('agents', { roots: () => [], get: () => undefined })
-    ctx.provide('sessionProjections', { register: async () => ({ stateOf: () => null }) })
     const loader = new Loader(ctx)
     loader.internal = { import: async id => id === generalEntry ? generalPlugin : moduleOf(id) }
     const provide = () => ctx.plugin(child => { child.provide('ptcRuntime', fixtureRuntime()) })
@@ -400,14 +513,14 @@ for (const timing of ['ready', 'late']) {
     unregister = await registry.register({ id: general.config.id, order: general.config.order, plugins: [row] })
     const lease = await registry.acquireScope(general.config.id)
     try {
-      const describe = () => ctx.tools.selectExecutor(lease.key).describe(ctx.tools.definitions(lease.key)).schemas.map(tool => tool.name)
+      const describe = () => namesOf(ctx.tools, lease.key)
       if (timing === 'late') {
-        assert.throws(describe, /executor.*unavailable|PTC.*unavailable/i)
+        assert.throws(describe, unavailable)
         provider = await provide(); await new Promise(done => setImmediate(done)); await new Promise(done => setImmediate(done))
       }
       assert.deepEqual(describe(), ['run_code'])
       await provider.dispose(); await new Promise(done => setImmediate(done))
-      assert.throws(describe, /executor.*unavailable|PTC.*unavailable/i)
+      assert.throws(describe, unavailable)
       await provide(); await new Promise(done => setImmediate(done)); await new Promise(done => setImmediate(done))
       assert.deepEqual(describe(), ['run_code'])
       console.log('general real preset registry ' + timing + ': same lease fails closed on removal and recovers on replacement')

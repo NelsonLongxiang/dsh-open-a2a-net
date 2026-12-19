@@ -98,7 +98,7 @@ describe('S5 alignment: a peer canvas shared with a joined local session', () =>
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
     await ctx.plugin(TimerService)
-    apply(ctx, makeConfig({ peers, teamScopeInfo: true, dshHome: home }))
+    apply(ctx, makeConfig({ peers, teamScope: true, dshHome: home }))
     return ctx
   }
   type Row = TeamRow & { sharedVia?: string }

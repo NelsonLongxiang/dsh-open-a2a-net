@@ -51,11 +51,16 @@ async function seeded(over: Record<string, unknown> = {}) {
 const receive = (host: unknown, trigger: never) => (host as { outbound: { received(t: never): void } }).outbound.received(trigger)
 
 describe('#881 v2: recording a verified outbound result', () => {
-  it('a settled final receipt on the current attempt records a result in 0o600 files; the router reads ready', async () => {
+  it('a settled final receipt on the current attempt stores files and withholds the body without disclosure policy', async () => {
     const t = await seeded()
     expect(t.host.outboundResult('session-r', t.ticketId, T)).toEqual({ ok: true, status: 'pending' })
     receive(t.host, receipt())
-    for (const f of ['outbound-results.json', 'outbound-bodies.json']) expect(statSync(join(t.home, 'superagent', f)).mode & 0o777).toBe(0o600)
+    for (const path of ['outbound-results.json', 'outbound-bodies.json'].map(f => join(t.home, 'superagent', f))) {
+      const stat = statSync(path)
+      expect(stat.isFile()).toBe(true)
+      // Node's Windows mode projection is not an ACL check; Windows ACLs are not verified here.
+      if (process.platform !== 'win32') expect(stat.mode & 0o777).toBe(0o600)
+    }
     const out = t.host.outboundResult('session-r', t.ticketId, T)
     // Slice 2: the body is stored, but with no disclosure policy installed it is withheld.
     expect(out).toMatchObject({ ok: true, status: 'unavailable', reason: 'policy', hasBody: true, outcome: 'completed', sourceCompleteness: 'complete' })

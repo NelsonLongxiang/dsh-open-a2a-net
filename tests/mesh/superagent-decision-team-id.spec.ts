@@ -282,7 +282,7 @@ describe('multi-team decision card teamId diagnostic (#934 follow-up)', () => {
 
       // Retrying an already-decided card returns stale (preserving #938 now.decided with right teamId, and stale without teamId)
       const staleWithTeam = await f.ownerPost('/__dsh_a2a/superagent/decisions', { teamId: f.secondTeamId, id: f.secondaryCardId, how: 'choose', option: '继续' })
-      expect(staleWithTeam).toMatchObject({ ok: false, code: 'stale', now: { decided: { by: 'owner' } } })
+      expect(staleWithTeam).toMatchObject({ ok: false, code: 'stale', now: { decided: { by: 'delegate', delegate: 'Orchestrator' } } })
 
       const staleWithoutTeam = await f.ownerPost('/__dsh_a2a/superagent/decisions', { id: f.secondaryCardId, how: 'choose', option: '继续' })
       expect(staleWithoutTeam).toMatchObject({ ok: false, code: 'stale' })

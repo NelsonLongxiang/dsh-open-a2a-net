@@ -11,9 +11,10 @@
  * It is not a person's message either (personMessageFrom looks at kind user), so the latest-person-message read ends at it.
  * @module @nelsonlongxiang/dsh-open-a2a-net/user-sessions
  */
-import { createHash, randomUUID } from 'node:crypto'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { MessageId, type UserMessage } from '@deepseek-ai/dsh-llm'
 import { SESSION_ID_SHAPE } from './session-log-page.ts'
+import type { IndexedEvents } from './session-events.ts'
 import type { OnBehalfOf } from './superagent/host/owner-delegate-scope.ts'
 
 declare module '@deepseek-ai/dsh-llm' {
@@ -32,6 +33,12 @@ export const OWNER_PROMPT_IDEM_TTL_MS = 10 * 60_000
 export const OWNER_PROMPT_IDEM_MAX = 256
 
 export const OWNER_REQUEST_ID = /^[A-Za-z0-9._:-]{1,64}$/
+/** Optional request-correlation header (#951 S3) for user-session read/prompt/stop routes. */
+export const OWNER_REQUEST_ID_HEADER = 'x-dsh-request-id'
+/** Generate a host-side audit correlation id when a caller omits request_id (#951 S3). */
+export function newOwnerAuditRequestId(): string {
+  return `req_${randomBytes(8).toString('hex')}`
+}
 
 export type OwnerPromptMode = 'steer' | 'queue' | 'trigger'
 
@@ -80,6 +87,10 @@ export interface UserSessionsDeps {
   role(id: string): SeatRole
   /** Mark a live session as holding text from beyond this host (the relay lineage mark). */
   taint(id: string): void
+  /** #1281: what the seat must know about the work it holds when a prompt reaches it from outside that work. */
+  ticketNotice?(id: string, text: string): string | undefined
+  /** #1281: such a prompt was delivered. */
+  prompted?(id: string, text: string): void
   readonly idem: PromptIdempotency
 }
 
@@ -132,9 +143,36 @@ export function ownerSeatState(agent: unknown) {
   }
 }
 
-/** The marker line: who put this in, in what mode. Delegate names are the owner's own words; control characters and brackets are replaced. */
-export function ownerPromptMarker(name: string, mode: OwnerPromptMode, onBehalfOf?: OnBehalfOf): string {
-  return `[属主代输入 · ${name.replace(/[\u0000-\u001f\u007f\]\[]/g, ' ').trim().slice(0, 64)} · ${onBehalfOf === undefined ? '' : onBehalfOf.name + ' · '}${mode}]`
+/** Waiting messages of a seat: queued for its next turn, steered into this one. Undefined unless both queues are readable. */
+export function seatQueuesOf(agent: unknown): { queued: number; steered: number } | undefined {
+  const nextTurn = inboxQueue(agent, 'nextTurn')
+  const nextStep = inboxQueue(agent, 'nextStep')
+  return nextTurn === undefined || nextStep === undefined ? undefined : { queued: nextTurn.length, steered: nextStep.length }
+}
+
+/** The reason kind of the newest finished turn in a session's events. */
+export function lastTurnReason(events: IndexedEvents): string | undefined {
+  for (let i = events.length - 1; i >= 0; i--) {
+    const event = events.at(i) as { type?: unknown; data?: { reason?: { kind?: unknown } } } | null | undefined
+    if (event?.type === 'turn/end') return typeof event.data?.reason?.kind === 'string' ? event.data.reason.kind : undefined
+  }
+  return undefined
+}
+
+export type OwnerPromptChannel = 'delegate' | 'browser'
+
+const sanitizeMarkerPart = (text: string): string => text.replace(/[\u0000-\u001f\u007f\]\[]/g, ' ').trim().slice(0, 64)
+
+/**
+ * The neutral provenance line (#1341): states the verified authorization channel (browser owner login vs owner-authorized
+ * ops CLI delegate), the verified identity (and optional onBehalfOf), and the delivery mode. Delegate names are the
+ * owner's own words; control characters and brackets are replaced.
+ */
+export function ownerPromptMarker(name: string, mode: OwnerPromptMode, onBehalfOf?: OnBehalfOf, channel: OwnerPromptChannel = 'delegate'): string {
+  const origin = channel === 'browser' ? '属主浏览器登录' : '属主授权的运维 CLI'
+  const who = sanitizeMarkerPart(name)
+  const behalf = onBehalfOf === undefined ? '' : `${sanitizeMarkerPart(onBehalfOf.name)} · `
+  return `[来源：${origin} · ${who} · ${behalf}${mode}]`
 }
 
 export interface OwnerPromptInput {
@@ -169,7 +207,7 @@ export function ownerLiveSeat(deps: Pick<UserSessionsDeps, 'live' | 'joined' | '
   const live = deps.live(id)
   const joined = deps.joined(id)
   if (!live && !joined) return refuse(404, 'unknown-session', 'no such session on this host')
-  if (deps.archived(id)) return refuse(409, 'archived', 'the session is archived')
+  if (deps.archived(id)) return refuse(409, 'archived', 'the session is archived: it takes no turns until it is restored from the workspace archive')
   if (live && !joined) return refuse(409, 'not-joined', 'the session is running but has not joined the network; a prompt goes only to joined sessions')
   if (!live) return refuse(409, 'not-live', 'the session is joined but not running; wake it first (a prompt does not start one)')
   return { ok: true, id }
@@ -215,17 +253,23 @@ export function prepareOwnerPrompt(deps: UserSessionsDeps, input: OwnerPromptInp
     if (seat.status === 'running') return refuse(409, 'busy', 'trigger requires an idle session')
     if (seat.status !== 'idle') return refuse(409, 'no-idle-signal', 'this host cannot confirm that the session is idle')
   }
+  const delivered = mode === 'queue' ? 'queued' : 'steered'
+  const auditRequestId = typeof requestId === 'string' ? requestId : newOwnerAuditRequestId()
   const response: Record<string, unknown> = {
-    ok: true, id, mode, delivered: mode === 'queue' ? 'queued' : 'steered', role: deps.role(id),
+    ok: true, id, mode, delivered, role: deps.role(id),
     ...seat, ...(typeof requestId === 'string' ? { request_id: requestId } : {}),
   }
-  const audit = { action: `prompt-${mode}`, target: id, phase: 'accepted', chars, bytes: Buffer.byteLength(text, 'utf8'), sha256: digest, ...(typeof requestId === 'string' ? { request_id: requestId } : {}) }
+  const audit = { action: `prompt-${mode}`, target: id, phase: 'accepted', outcome: delivered, chars, bytes: Buffer.byteLength(text, 'utf8'), sha256: digest, request_id: auditRequestId }
   const deliver = (): { ok: true; response: Record<string, unknown> } | UserRefusal => {
     const agent = deps.agent(id)
     if (agent === undefined) return refuse(409, 'not-live', 'the session stopped before the line was delivered')
+    // A notice that cannot be made never stops the owner's line.
+    let notice: string | undefined
+    try { notice = deps.ticketNotice?.(id, text) } catch { /* delivered without it */ }
+    const channel: OwnerPromptChannel = input.delegate.id === null ? 'browser' : 'delegate'
     const message: UserMessage = {
       id: MessageId(`a2a-owner-proxy-${randomUUID()}`), role: 'user',
-      content: [{ type: 'text', text: `${ownerPromptMarker(input.delegate.name, mode, input.onBehalfOf)}\n${text}` }],
+      content: [{ type: 'text', text: `${ownerPromptMarker(input.delegate.name, mode, input.onBehalfOf, channel)}\n${notice === undefined ? '' : `${notice}\n`}${text}` }],
       source: { kind: 'a2a-owner-proxy', delegateName: input.delegate.name, ...(input.delegate.id !== null ? { delegateId: input.delegate.id } : {}), mode, ...(input.onBehalfOf === undefined ? {} : { onBehalfOf: input.onBehalfOf }) },
     }
     // Registered after the audit line and before the delivery, in one synchronous stretch: a concurrent retry sees it, a throw below undoes it.
@@ -234,6 +278,7 @@ export function prepareOwnerPrompt(deps: UserSessionsDeps, input: OwnerPromptInp
       if (typeof input.callerTaint !== 'string' || input.callerTaint !== '') deps.taint(id)
       if (mode === 'queue') agent.followup(message); else agent.steer(message)
       if (mode === 'trigger') response.woken = readSeatStatus(deps.agent(id)) === 'running'
+      try { deps.prompted?.(id, text) } catch { /* the line is delivered; only the later question is lost */ }
     } catch (error) {
       if (typeof requestId === 'string') deps.idem.revoke(requestId)
       return refuse(500, 'deliver-failed', `delivery failed: ${error instanceof Error ? error.message : String(error)}`)
@@ -252,6 +297,7 @@ export interface UserSessionRow {
   readonly live: boolean
   readonly archived: boolean
   readonly role: SeatRole
+  readonly accepting?: boolean
   readonly status?: string
   readonly queued?: number
   readonly mtimeMs?: number
@@ -261,6 +307,7 @@ export interface UserSessionRow {
 export interface UserSessionListDeps extends UserSessionsDeps {
   /** Every session the host knows as live or joined. */
   ids(): readonly string[]
+  accepting?(id: string): boolean | undefined
   name(id: string): string
   team(id: string): string | null
   /** Last write of the session's log, when it has one. */
@@ -285,9 +332,10 @@ export function listUserSessions(deps: UserSessionListDeps, filter: { team?: str
     const mtimeMs = deps.mtimeMs(id)
     rows.push({
       id, name: deps.name(id), team, joined: deps.joined(id), live, archived: deps.archived(id), role: deps.role(id),
+      ...(deps.accepting?.(id) !== undefined ? { accepting: deps.accepting(id) } : {}),
       ...(live ? seatState(deps.agent(id)) : {}), ...(mtimeMs !== undefined ? { mtimeMs } : {}),
     })
   }
-  rows.sort((a, b) => (b.mtimeMs ?? 0) - (a.mtimeMs ?? 0) || a.id.localeCompare(b.id))
+  rows.sort((a, b) => (b.mtimeMs ?? 0) - (a.mtimeMs ?? 0) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
   return { sessions: rows.slice(0, USER_SESSIONS_MAX), truncated: rows.length > USER_SESSIONS_MAX }
 }

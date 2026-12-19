@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { outboundScope, type OutboundScopeRecords } from '../../src/outbound-scope.ts'
 function world(over: Partial<OutboundScopeRecords> = {}): OutboundScopeRecords {
-  return { zone: 'alpha', teamsOf: () => [], membersOf: () => [], id8: id => id.slice(0, 8), canvasNames: () => [], canvasMembers: () => [], canvasTeam: name => 'alpha/canvas/' + name, peerOrgs: () => [], warmPeers: async () => {}, ...over }
+  return { zone: 'alpha', id8: id => id.slice(0, 8), canvasNames: () => [], canvasMembers: () => [], canvasTeam: name => 'alpha/canvas/' + name, peerOrgs: () => [], warmPeers: async () => {}, ...over }
 }
 const caller = 'ops-cli/0123456789abcdef'
 const target = 'beta/abcdef01'
@@ -11,11 +11,10 @@ describe('shared outbound sender scope behavior', () => {
     const r = world({ peerOrgs: () => [[team]] })
     // Teamless: still refused (S3), bare or qualified.
     expect((await outboundScope(r, caller, caller, 'beta/canvas/team')).ok).toBe(false)
-    // A seat on any canvas of its own host, or a roster team: the team canvas takes it, bare or with the owner's fingerprint.
+    // A seat on any canvas of its own host: the team canvas takes it, bare or with the owner's fingerprint.
     const seated = { ...r, canvasNames: () => ['mine'], canvasMembers: () => [caller] }
     expect((await outboundScope(seated, caller, caller, 'beta/canvas/team')).ok).toBe(true)
     expect((await outboundScope(seated, caller, caller, 'beta/canvas/team@0123abcd')).ok).toBe(true)
-    expect((await outboundScope({ ...r, teamsOf: () => ['alpha/roster'] }, caller, caller, 'beta/canvas/team')).ok).toBe(true)
     // An ordinary peer canvas is unchanged: the caller must sit in it.
     expect((await outboundScope({ ...seated, peerOrgs: () => [[{ ...team, superagentTeam: undefined }]] }, caller, caller, 'beta/canvas/team')).ok).toBe(false)
   })

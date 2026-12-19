@@ -3,7 +3,7 @@
  * DSH client, and its slots are not in this package's type map, so it is reached by name; a client without it shows nothing.
  */
 import { createElement } from 'react'
-import type { ClientContext } from '@deepseek-ai/dsh-client-runtime/client'
+import type { Context } from '@deepseek-ai/cordis'
 import { TeamRequestTab } from './TeamRequestTab.tsx'
 import type { A2aNetKey } from './locales.ts'
 
@@ -30,7 +30,7 @@ interface RightBarScope {
  * @param ctx - the client plugin's context.
  * @param namespace - this plugin's dictionary namespace.
  */
-export function registerTeamRequest(ctx: ClientContext, namespace: string): void {
+export function registerTeamRequest(ctx: Context, namespace: string): void {
   const late = ctx as unknown as { inject?(services: string[], run: (scope: RightBarScope) => void): void }
   void fetch('/__dsh_a2a/superagent/members', { cache: 'no-store' })
     .then((response) => {

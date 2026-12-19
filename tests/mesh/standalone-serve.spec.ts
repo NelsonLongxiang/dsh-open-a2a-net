@@ -16,7 +16,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { spawn } from 'node:child_process'
 import { signCard } from '../../src/card.ts'
-import { bootNode, reservePort, type MeshNode, cliEnv } from './harness.ts'
+import { bootNode, bootWithRetry, reservePorts, type MeshNode, cliEnv } from './harness.ts'
 // @ts-expect-error -- plain ESM module without types
 import { nodeConfig, startNode, installLine, SERVE_DEPS } from '../../cli/serve.mjs'
 
@@ -53,13 +53,23 @@ describe('a2a-net serve: a standalone network node', () => {
   })
 
   it('a CLI on the standalone node reaches a DSH session one hop away, gets its receipt, and keeps deposit and mail across a node restart', async () => {
-    const pa = await reservePort(), pb = await reservePort()
-    const aUrl = 'http://127.0.0.1:' + pa
     const nodeHome = mkdtempSync(join(tmpdir(), 'serve-node-'))
-    const opts = nodeConfig({ team: 'alpha', agentName: 'standalone', session: 'standalone-a', peers: ['http://127.0.0.1:' + pb], settlementAuth: 'enforce', teamScopeRouting: true, teamScopeInfo: true, cardCacheTtlMs: 0, forwardDirect: true }, { port: String(pa), home: nodeHome })
-    let a = await startNode(opts)
+    const booted = await bootWithRetry(async () => {
+      const [pa, pb] = await reservePorts(2)
+      const urlA = 'http://127.0.0.1:' + pa
+      const cfg = nodeConfig({ team: 'alpha', agentName: 'standalone', session: 'standalone-a', peers: ['http://127.0.0.1:' + pb], settlementAuth: 'enforce', teamScope: true, cardCacheTtlMs: 0, forwardDirect: true }, { port: String(pa), home: nodeHome })
+      const nodeA = await startNode(cfg)
+      try {
+        const nodeB: MeshNode = await bootNode({ name: 'B', session: 'serve-target', team: 'beta', agentId: targetId, port: pb, peers: [urlA], sessionNodes: true, teamScope: true, settlementAuth: 'enforce', forwardDirect: true, cardCacheTtlMs: 0 } as never)
+        return { aUrl: urlA, opts: cfg, a: nodeA, b: nodeB }
+      } catch (error) {
+        await nodeA.close().catch(() => {})
+        throw error
+      }
+    })
+    const { aUrl, opts, b } = booted
+    let a = booted.a
     cleanupBeforeTempDirs(() => a.close())
-    const b: MeshNode = await bootNode({ name: 'B', session: 'serve-target', team: 'beta', agentId: targetId, port: pb, peers: [aUrl], sessionNodes: true, teamScopeRouting: true, teamScopeInfo: true, settlementAuth: 'enforce', forwardDirect: true, cardCacheTtlMs: 0 } as never)
     const cliHome = mkdtempSync(join(tmpdir(), 'serve-cli-'))
     try {
       writeFileSync(join(cliHome, 'cli.json'), JSON.stringify({ name: 'serve-cli', uuid: 'a1b2c3d4e5f60718', handle, home: aUrl, privateKeyPem: privateKey.export({ type: 'pkcs8', format: 'pem' }) }), { mode: 0o600 })
@@ -94,10 +104,11 @@ describe('a2a-net serve: a standalone network node', () => {
       expect((await cli(cliHome, ['inbox'])).stdout).toContain(task)
       // Restart the standalone node on the same home: the deposit and the mailbox survive.
       await a.close()
-      a = await startNode(opts)
-      const after = await cli(cliHome, ['status'])
-      expect(after.stdout).toContain('ONLINE')
-      expect((await cli(cliHome, ['inbox'])).stdout).toContain(task)
+      a = await startNode({ ...opts, port: 0 })
+      const after = await cli(cliHome, ['status', '--home', a.url])
+      expect(after.stdout, after.stderr).toContain('ONLINE')
+      const afterInbox = await cli(cliHome, ['inbox', '--home', a.url])
+      expect(afterInbox.stdout, afterInbox.stderr).toContain(task)
     } finally { await a.close(); await b.dispose() }
   }, 40000)
 })

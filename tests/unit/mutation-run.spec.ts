@@ -202,7 +202,8 @@ describe('mutation-run: restore and accounting', () => {
     expect(lib(repo)).toBe(LIB)
   }, T)
 
-  it.each(['SIGTERM', 'SIGHUP'] as const)('on %s mid-run stops the test and what it started, restores the file and exits 130', async (signal) => {
+  // Windows child.kill does not deliver these POSIX signals to the handler. Native Windows coverage is separate.
+  it.skipIf(process.platform === 'win32').each(['SIGTERM', 'SIGHUP'] as const)('on %s mid-run stops the test and what it started, restores the file and exits 130', async (signal) => {
     const pidDir = mkdtempSync('mutation-run-pid-'), pidFile = join(pidDir, 'pid')
     // The test process ignores SIGTERM, so only the runner's SIGKILL of the group, sent as it finishes, can stop it.
     const repo = fixture({ 'tests/slow.t': `ignoretermif src/lib.js SLOW\npidfileif src/lib.js SLOW ${pidFile}\nsleepif src/lib.js SLOW 20000\ncontains src/lib.js NAME\n` })

@@ -14,11 +14,13 @@ export interface FollowupDeps {
 }
 export class FollowupDelivery {
   constructor(private readonly d: FollowupDeps) {}
-  deliver(agent: Agent, text: string, sender?: string, localFrom?: string, taskId?: string, callerKey?: string, taskExpected=false, onMessageId?: (messageId: string) => void): 'inserted'|void {
+  deliver(agent: Agent, text: string, sender?: string, localFrom?: string, taskId?: string, callerKey?: string, taskExpected=false, onMessageId?: (messageId: string) => void, oncePending=false): 'inserted'|void {
     // Missing capability is a refusal, never a reason to call steer.
     if(typeof agent.followup!=='function')throw Error('A2A requires Agent.followup; target runtime lacks sourced next-turn delivery')
     const sessionId=String(agent.id),fingerprint=deliveryFingerprint(sessionId,text,sender,localFrom)
-    const messageId=MessageId('a2a-followup-'+createHash('sha256').update(taskId===undefined?fingerprint+':'+Date.now()+':'+Math.random():sessionId+':'+taskId).digest('hex'))
+    // #1252: a text that may be handed over again (a retried reply) keeps one id, so the queue holds it at most once.
+    const identity=taskId!==undefined?sessionId+':'+taskId:oncePending?'once:'+fingerprint:fingerprint+':'+Date.now()+':'+Math.random()
+    const messageId=MessageId('a2a-followup-'+createHash('sha256').update(identity).digest('hex'))
     if(typeof text!=='string'||[sender,localFrom,taskId,callerKey].some(value=>value!==undefined&&typeof value!=='string'))throw Error('A2A followup input must contain string fields')
     if(taskId) {
       const existing=this.d.ledger.deliveryFor(taskId)
@@ -32,6 +34,8 @@ export class FollowupDelivery {
       if(pendingMessage(agent,String(messageId)))throw Error('message is already pending')
       this.d.ledger.reserveDelivery({version:1,taskId,messageId,sessionId,fingerprint,...(taskExpected?{taskExpected:true as const}:{}),...(callerKey?{callerKey}:{}),createdAt:Date.now(),state:'reserved'})
     }
+    // The host refuses a second pending copy of an id rather than replacing it: what is already waiting there is delivered.
+    if(oncePending&&!taskId&&pendingMessage(agent,String(messageId))){onMessageId?.(String(messageId));return 'inserted'}
     const source: UserMessage['source']={kind:'a2a-relay',form:'relay',...(sender===undefined?{}:{senderSessionId:sender}),...(localFrom===undefined?{}:{localSender:localFrom}),...(taskId===undefined?{}:{taskId})}
     const message: UserMessage={id:messageId,role:'user',content:[{type:'text',text}],source}
     this.d.taint(agent,localFrom)

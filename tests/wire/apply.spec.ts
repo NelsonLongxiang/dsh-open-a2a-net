@@ -9,6 +9,8 @@ import { mkdtempSync, cleanupBeforeTempDirs } from '../temp-dirs.ts'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { generateKeyPairSync, createHash } from 'node:crypto'
 import { mkdirSync, readFileSync, writeFileSync, readdirSync } from 'node:fs'
+import { totalmem } from 'node:os'
+import { getHeapStatistics } from 'node:v8'
 import { join } from 'node:path'
 import { Context, Service } from '@deepseek-ai/cordis'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
@@ -19,11 +21,13 @@ import WebServer from '@deepseek-ai/dsh-host-webserver'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { signCard } from '../../src/card.ts'
+import { computeDefaultWakeMemoryBudgetMiB } from '../../src/wake-guard.ts'
 import { WIRE_ERROR_PAYLOAD_TOO_LARGE } from '../../src/transport-caps.ts'
 import { apply, CARD_TTL_MAX_MS, CARD_TTL_MIN_MS, TIMER_MAX_DELAY_MS, Config as ConfigSchema, type A2aSchedule, type Config } from '../../src/index.ts'
 import { envelopeFor } from './envelope.ts'
 import { resolveDshHome } from '@deepseek-ai/dsh-home-paths'
 import { NodeStore } from '../../src/node-store.ts'
+import { TicketDirRetirer } from '../../src/superagent/host/ticket-dir-retire.ts'
 import { MockGuiConnection, mockGuiLogin } from '../mesh/harness.ts'
 
 /** Fake agents registry: one recoverable root agent or none. */
@@ -558,7 +562,7 @@ describe('a2a plugin decentralized routing (peers)', () => {
     await ctx.plugin(WebServer, { host: '127.0.0.1', port: 0 })
     await ctx.plugin(FakeAgentsService)
     const port = (ctx as unknown as { webServer: WebServer }).webServer.port
-    apply(ctx, makeConfig({ teamScopeRouting: true }))
+    apply(ctx, makeConfig({ teamScope: true }))
     // The anonymous-injection hole (2026-09-02, probed live four times by the
     // test seat — S3 phase-3b): a delivery whose caller_session is absent
     // used to skip the whole admission gate and land in the live session.
@@ -1838,6 +1842,12 @@ describe('a2a session nodes (opt-in join)', () => {
       return woken
     })
     ctx.provide('sessionController', { resolveAgent: async (id: string) => ({ agent: await materialize(id) }) } as never)
+    // A route that reaches the wake reads the archived set once (the registry is an optional neighbour, read structurally) just
+    // before it joins or starts the materialization, so the count of those reads says how many requests got that far.
+    let wakeReads = 0
+    const archivedIds: string[] = []
+    Object.defineProperty(archivedIds, 'map', { value: (...args: Parameters<string[]['map']>) => { wakeReads += 1; return Array.prototype.map.apply(archivedIds, args) } })
+    ctx.provide('workspaceRegistry', { archivedSessionIds: archivedIds })
     apply(ctx, makeConfig({ sessionNodes: true, dshHome: home }))
     const port = (ctx as unknown as { webServer: WebServer }).webServer.port
     const route = (team: string): Promise<Response> => globalThis.fetch(`http://127.0.0.1:${String(port)}/a2a/direct`, {
@@ -1848,7 +1858,15 @@ describe('a2a session nodes (opt-in join)', () => {
     // response can settle before the shared wake releases.
     const a = route('dsh/agent-1')
     const b = route('dsh/agent-1')
-    await new Promise(resolve => setTimeout(resolve, 30))
+    // Wait until both requests have reached the wake and the wake has started, not for a fixed 30 ms: under load that is too short for the first request to
+    // get there (the count then reads 0), and too short a window for the second to show up at all. The wake is gated, so a second
+    // materialization (no single-flight) is counted here, before the release; after the release the second request would find
+    // the woken agent live and never wake, so the closing count alone could not tell.
+    const baseline = wakeReads
+    await vi.waitFor(() => {
+      expect(wakeReads - baseline).toBeGreaterThanOrEqual(2)
+      expect(materialize).toHaveBeenCalled()
+    }, { timeout: 15_000, interval: 10 })
     expect(materialize).toHaveBeenCalledTimes(1)
     release?.()
     await expect(a.then(response => response.json())).resolves.toMatchObject({ delivered: true })
@@ -2478,6 +2496,30 @@ describe('a2a control-route authorization', () => {
       await ctx.fiber.dispose()
     })
 
+    it('#1450: Pocket-shaped control requests need a key or authenticated browser owner', async () => {
+      const headers = { host: '127.0.0.1:3080', origin: 'http://127.0.0.1:3080', 'sec-fetch-site': 'same-origin' }
+      for (const config of [{}, { rejectProxiedLoopbackControl: false }]) {
+        const legacy = await mountWithConnection(config, 'none')
+        try {
+          expect(legacy.state(request(headers, '127.0.0.1')).state.status).toBe(200)
+        } finally { await legacy.ctx.fiber.dispose() }
+      }
+      const local = await mountWithConnection({ rejectProxiedLoopbackControl: true }, 'none')
+      try {
+        expect(local.state(request(headers, '127.0.0.1')).state.status).toBe(403)
+        expect(local.route('/__dsh_a2a/join', { ...request(headers, '127.0.0.1'), method: 'POST' }).state.status).toBe(403)
+        expect(local.state(request({ host: headers.host }, '127.0.0.1')).state.status).toBe(200)
+      } finally { await local.ctx.fiber.dispose() }
+      const keyed = await mountWithConnection({ apiKey: 'fixture-key', rejectProxiedLoopbackControl: true }, 'none')
+      try {
+        expect(keyed.state(request({ ...headers, 'x-api-key': 'fixture-key' }, '127.0.0.1')).state.status).toBe(200)
+      } finally { await keyed.ctx.fiber.dispose() }
+      const owner = await mountWithConnection({ rejectProxiedLoopbackControl: true })
+      try {
+        expect(owner.state(request({ ...proxied().headers, 'x-forwarded-for': undefined } as never, '127.0.0.1')).state.status).toBe(200)
+      } finally { await owner.ctx.fiber.dispose() }
+    })
+
     it('2. a proxied request the host admits as its browser owner passes', async () => {
       const { ctx, state, admitted } = await mountWithConnection()
       expect(state(proxied()).state.status).toBe(200)
@@ -2610,6 +2652,7 @@ describe('a2a plugin module surface', () => {
   it('materializes every default', () => {
     const resolved = ConfigSchema({} as never)
     expect(resolved).toEqual({
+      rejectProxiedLoopbackControl: false,
       apiKey: '',
       session: '',
       asyncNudgeDelayMs: 120_000,
@@ -2619,6 +2662,7 @@ describe('a2a plugin module surface', () => {
       announce: false,
       isolated: false,
       forwardDirect: true,
+      forwardDirectScopeHint: false,
       receiptBypassProgressMax: 20,
       receiptBypassProgressIntervalMs: 60_000,
       receiptBypassAttentionMax: 20,
@@ -2634,14 +2678,21 @@ describe('a2a plugin module surface', () => {
       wakeReconcileIntervalMs: 60_000,
       wakeReconcileBackoffBaseMs: 5_000,
       wakeReconcileMaxBackoffMs: 600_000,
+      wakeExcludeSessions: [],
+      sessionLogWarnMiB: 50,
+      sessionLogTotalWarnMiB: 100,
+      wakeMaxLogMiB: 50,
+      wakeOverLimitPolicy: 'queue',
+      wakeMaxConcurrent: 1,
+      wakeMemoryBudgetMiB: computeDefaultWakeMemoryBudgetMiB(totalmem(), getHeapStatistics().heap_size_limit),
+      parkedFollowupGraceMs: 60_000,
       gateAgentLessCalls: 'audit',
       settlementAuth: 'observe',
-      teamJoinAllowlist: [],
       seatNames: {},
-      teamScopeRouting: true,
+      teamScope: true,
       // S5 (owner directive 2026-10-20): info-plane tools disclose
       // joined-team info only; default-on like phase-2 teamScopeRouting.
-      teamScopeInfo: true,
+      teamScope: true,
       peerAllowlist: [],
       referralLearning: true,
       // gh#9+gh#10 OriginClaim window: closed by default since #64 step 1 (2026-11-17).
@@ -2658,8 +2709,10 @@ describe('a2a plugin module surface', () => {
       exposureExcerpt: 'full',
       stateColdRowsTtlMs: 5_000,
       superagent: true,
-      // #967 G2/G3: content-hash-bound structured owner consent gate is opt-in.
-      superagentStructuredConsent: false,
+      // #967 G2/G3, default on since #967 S1: content-hash-bound structured owner consent gate.
+      superagentProgressiveDisclosure: false,
+      pairReceiverAutoAdmit: false,
+      superagentStructuredConsent: true,
       cardCacheTtlMs: 60_000,
       cardCacheNegativeTtlMs: 30_000,
       remoteRowsTtlMs: 15_000,
@@ -2669,6 +2722,16 @@ describe('a2a plugin module surface', () => {
       routeTimeoutMs: 1_800_000,
       // #961 S1: the resident team-role system-prompt section is opt-in.
       superagentTeamRoleInPrompt: false,
+      // #1308: the team state document's keep window.
+      superagentStateKeepDays: 2,
+      superagentTicketDirRetire: 'report',
+      superagentTicketDirPurge: 'report',
+      superagentMemberSessionResetEnabled: false,
+      superagentMemberSessionResetExecute: false,
+      superagentMemberSessionResetLogMiB: 0,
+      superagentMemberSessionResetMaxAgeHours: 0,
+      // #1408: a team handover does not wake a cold joined seat unless the host opts in.
+      superagentWakeColdMembers: false,
     })
   })
 })
@@ -2866,6 +2929,125 @@ describe('a2a persisted join intent', () => {
   })
 })
 
+describe('#1420 host retirement scheduling', () => {
+  it('runs after ten minutes, at hourly ticks, and stops on unload', async () => {
+    const ctx = new Context()
+    cleanupBeforeTempDirs(() => ctx.fiber.dispose())
+    await ctx.plugin(SystemPrompt)
+    await ctx.plugin(ToolRuntime)
+    await ctx.plugin(TimerService)
+    const pass = vi.spyOn(TicketDirRetirer.prototype, 'pass').mockResolvedValue(undefined)
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] })
+    try {
+      apply(ctx, makeConfig({ superagent: true, superagentTicketDirRetire: 'report', superagentTicketDirPurge: 'report' }))
+      expect(pass).not.toHaveBeenCalled()
+      await vi.advanceTimersByTimeAsync(10 * 60_000 - 1)
+      expect(pass).not.toHaveBeenCalled()
+      await vi.advanceTimersByTimeAsync(1)
+      expect(pass).toHaveBeenCalledTimes(1)
+      await vi.advanceTimersByTimeAsync(50 * 60_000 - 1)
+      expect(pass).toHaveBeenCalledTimes(1)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(pass).toHaveBeenCalledTimes(2)
+      await vi.advanceTimersByTimeAsync(60 * 60_000)
+      expect(pass).toHaveBeenCalledTimes(3)
+      await ctx.fiber.dispose()
+      await vi.advanceTimersByTimeAsync(60 * 60_000)
+      expect(pass).toHaveBeenCalledTimes(3)
+    } finally {
+      await ctx.fiber.dispose()
+      vi.useRealTimers()
+      pass.mockRestore()
+    }
+  }, 60_000)
+
+  it('suppresses overlapping scheduled passes in the real host and starts a fresh pass on the next hourly tick', async () => {
+    const ctx = new Context()
+    cleanupBeforeTempDirs(() => ctx.fiber.dispose())
+    await ctx.plugin(SystemPrompt)
+    await ctx.plugin(ToolRuntime)
+    await ctx.plugin(TimerService)
+    const gate = Promise.withResolvers<unknown[]>()
+    let catalogCalls = 0
+    ctx.provide('schedule' as never)
+    ctx.set('schedule' as never, {
+      catalog: () => {
+        catalogCalls += 1
+        return catalogCalls === 1 ? gate.promise : Promise.resolve([])
+      },
+    } as never)
+    const spy = vi.spyOn(TicketDirRetirer.prototype, 'pass')
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] })
+    try {
+      apply(ctx, makeConfig({ superagent: true, superagentTicketDirRetire: 'report', superagentTicketDirPurge: 'report' }))
+      await vi.advanceTimersByTimeAsync(10 * 60_000)
+      expect(spy).toHaveBeenCalledTimes(1)
+      // Wait for real pass() to reach schedule.catalog() and suspend on the gate.
+      await vi.waitFor(() => { expect(catalogCalls).toBe(1) })
+      // Two hourly ticks fire while pass 1 is still in-flight: both coalesce onto the running pass.
+      await vi.advanceTimersByTimeAsync(50 * 60_000)
+      await vi.advanceTimersByTimeAsync(60 * 60_000)
+      expect(spy).toHaveBeenCalledTimes(3)
+      expect(catalogCalls).toBe(1)
+      // Let pass 1 finish; the next hourly tick starts a fresh pass 2.
+      gate.resolve([])
+      await spy.mock.results[0]!.value
+      await vi.advanceTimersByTimeAsync(60 * 60_000)
+      expect(spy).toHaveBeenCalledTimes(4)
+      await vi.waitFor(() => { expect(catalogCalls).toBe(2) })
+      await spy.mock.results[3]!.value
+      await ctx.fiber.dispose()
+      await vi.advanceTimersByTimeAsync(60 * 60_000)
+      expect(catalogCalls).toBe(2)
+    } finally {
+      gate.resolve([])
+      await ctx.fiber.dispose()
+      vi.useRealTimers()
+      spy.mockRestore()
+    }
+  }, 60_000)
+
+  it('schedules no pass and omits admin ticketDirs when superagentTicketDirRetire is off, and exposes ticketDirs when enabled', async () => {
+    const offCtx = new Context()
+    cleanupBeforeTempDirs(() => offCtx.fiber.dispose())
+    await offCtx.plugin(SystemPrompt)
+    await offCtx.plugin(ToolRuntime)
+    await offCtx.plugin(TimerService)
+    await offCtx.plugin(WebServer, { host: '127.0.0.1', port: 0 })
+    const pass = vi.spyOn(TicketDirRetirer.prototype, 'pass').mockResolvedValue(undefined)
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] })
+    try {
+      apply(offCtx, makeConfig({ sessionNodes: true, superagent: true, superagentTicketDirRetire: 'off', superagentTicketDirPurge: 'act' }))
+      await vi.advanceTimersByTimeAsync(70 * 60_000)
+      expect(pass).not.toHaveBeenCalled()
+    } finally {
+      vi.useRealTimers()
+      pass.mockRestore()
+    }
+    const offPort = (offCtx as unknown as { webServer: WebServer }).webServer.port
+    const offState = await (await globalThis.fetch(`http://127.0.0.1:${String(offPort)}/__dsh_a2a/state`)).json() as Record<string, unknown>
+    expect('ticketDirs' in offState).toBe(false)
+    await offCtx.fiber.dispose()
+
+    const onCtx = new Context()
+    cleanupBeforeTempDirs(() => onCtx.fiber.dispose())
+    await onCtx.plugin(SystemPrompt)
+    await onCtx.plugin(ToolRuntime)
+    await onCtx.plugin(TimerService)
+    await onCtx.plugin(WebServer, { host: '127.0.0.1', port: 0 })
+    apply(onCtx, makeConfig({ sessionNodes: true, superagent: true, superagentTicketDirRetire: 'report', superagentTicketDirPurge: 'report' }))
+    const onPort = (onCtx as unknown as { webServer: WebServer }).webServer.port
+    const onState = await (await globalThis.fetch(`http://127.0.0.1:${String(onPort)}/__dsh_a2a/state`)).json() as {
+      ticketDirs?: { mode: string; retiredToday: number; purge?: { mode: string; purgedToday: number; freedBytesToday: number } }
+    }
+    expect(onState.ticketDirs).toEqual({
+      mode: 'report', retiredToday: 0,
+      purge: { mode: 'report', purgedToday: 0, freedBytesToday: 0 },
+    })
+    await onCtx.fiber.dispose()
+  }, 60_000)
+})
+
 describe('a2a schedule seam', () => {
   it('fails closed when the timer service is gone during teardown', async () => {
     const ctx = new Context()
@@ -3011,17 +3193,19 @@ describe('a2a removal-regression edges', () => {
 
   it('reports unproved followup rejection as acceptance unknown without asserting insertion', async () => {
     const { ctx, agents, port } = await mountJoinHarness()
-    const session = makeAgent()
-    session.steer = vi.fn(() => { throw new Error('inbox closed') })
-    agents.agent = session
-    ctx.emit('agent/created', { agent: session })
-    const response = await globalThis.fetch(`http://127.0.0.1:${String(port)}/a2a/direct`, {
-      method: 'POST',
-      body: JSON.stringify({ team: 'dsh', message: 'q' }),
-    })
-    await expect(response.json()).resolves.toMatchObject({ error:'接纳状态未知，请用原 task id 对账，不要换 id 重派',acceptance:'unknown' })
-    await ctx.fiber.dispose()
-  })
+    try {
+      const session = makeAgent()
+      session.steer = vi.fn(() => { throw new Error('inbox closed') })
+      agents.agent = session
+      ctx.emit('agent/created', { agent: session })
+      const response = await globalThis.fetch(`http://127.0.0.1:${String(port)}/a2a/direct`, {
+        method: 'POST',
+        headers: { Connection: 'close' },
+        body: JSON.stringify({ team: 'dsh', message: 'q' }),
+      })
+      await expect(response.json()).resolves.toMatchObject({ error:'接纳状态未知，请用原 task id 对账，不要换 id 重派',acceptance:'unknown' })
+    } finally { await ctx.fiber.dispose() }
+  }, 15_000)
 })
 
 describe('a2a node facts title source', () => {

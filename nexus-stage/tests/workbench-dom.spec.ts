@@ -87,7 +87,7 @@ function text(node: Element | null | undefined): string {
 describe('workbench rail sections', () => {
   it('owner seat editor requires explicit save and keeps draft input across state polls', async () => {
     const write = vi.fn(async () => ({ ok: true }))
-    const { v } = bench({ ownerSettingsRead: async () => ({ ok: true, seatNames: {}, teamJoinAllowlist: [], teamScopeInfo: true, announce: true }), ownerSettingsWrite: write })
+    const { v } = bench({ ownerSettingsRead: async () => ({ ok: true, seatNames: {}, teamJoinAllowlist: [], teamScope: true, announce: true }), ownerSettingsWrite: write })
     v.update(state)
     ;(v.root.querySelector('.wb-owner-btn') as HTMLButtonElement).click()
     await vi.waitFor(() => expect(v.root.querySelector('[aria-label="人工席位名"]')).not.toBeNull())

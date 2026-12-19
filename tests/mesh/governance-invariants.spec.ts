@@ -7,7 +7,6 @@
  * N3 rewrite); V5's policy question (allowlist patterns) is an owner
  * ruling, not code.
  */
-import { TeamMembershipStore } from '../../src/team-store.ts'
 import { mkdtempSync } from '../temp-dirs.ts'
 import { describe, expect, it, vi } from 'vitest'
 import { request } from 'node:http'
@@ -29,10 +28,12 @@ describe('mesh harness follows the shipped scope defaults', () => {
   it('without overrides both routing and information scope are on', async () => {
     const node = await bootNode({ name: 'defaults', session: 'mesh-defaults', team: 'dsh', sessionNodes: true })
     try {
-      const self = await node.ctx.tools.get('a2a_whoami')!.execute({}, runContext(node.agents.agent)) as { teamScopeRouting?: boolean }
-      expect(self.teamScopeRouting).toBe(true)
-      const owner = await globalThis.fetch(`${node.baseUrl}/__dsh_a2a/owner-settings`).then(async r => await r.json() as { teamScopeInfo: boolean })
-      expect(owner.teamScopeInfo).toBe(true)
+      const self = await node.ctx.tools.get('a2a_whoami')!.execute({}, runContext(node.agents.agent)) as { teamScope?: boolean }
+      expect(self.teamScope).toBe(true)
+      expect(self).not.toHaveProperty('teamScopeRouting')
+      const owner = await globalThis.fetch(`${node.baseUrl}/__dsh_a2a/owner-settings`).then(async r => await r.json() as { teamScope: boolean })
+      expect(owner.teamScope).toBe(true)
+      expect(owner).not.toHaveProperty('teamScopeInfo')
     } finally { await node.dispose() }
   })
 })
@@ -78,7 +79,7 @@ describe('V1 inverted (N1): headers are not authentication — non-loopback need
 
 describe('V2 inverted (S1): apiKey guards the delivery face too', () => {
   it('with apiKey set, /a2a/direct demands X-API-Key; the key unlocks delivery', async () => {
-    const node = await bootNode({ name: 'cargo', session: 'mesh-cargo', team: 'cargo', apiKey: 'secret-123', teamScopeRouting: false, sessionNodes: true })
+    const node = await bootNode({ name: 'cargo', session: 'mesh-cargo', team: 'cargo', apiKey: 'secret-123', teamScope: false, sessionNodes: true })
     try {
       const refused = await raw('127.0.0.1', node.port, '/a2a/direct', { team: 'cargo', message: 'no key', caller_session: 'cargo' })
       expect(refused.status).toBe(401)
@@ -95,7 +96,7 @@ describe('V2 inverted (S1): apiKey guards the delivery face too', () => {
 
 describe('V3 inverted (N3): admission reads this host\'s records, never the caller\'s spelling', () => {
   it('free-form and unlinked foreign-zone callers are refused; nothing is steered', async () => {
-    const node = await bootNode({ name: 'cargo', session: 'mesh-cargo', team: 'cargo', teamScopeRouting: true, sessionNodes: true })
+    const node = await bootNode({ name: 'cargo', session: 'mesh-cargo', team: 'cargo', teamScope: true, sessionNodes: true })
     try {
       const freeForm = await raw('127.0.0.1', node.port, '/a2a/direct', { team: 'cargo', message: 'free-form', caller_session: 'anyone-at-all' })
       expect(freeForm.status).toBe(200)
@@ -122,11 +123,11 @@ class FakeAgentsService extends Service {
 }
 
 describe('V4 inverted (N2): no model tool declares team membership (roster self-join retired 2026-11-18)', () => {
-  it('no join tool exists; a roster declared before still reaches the card for one version', async () => {
+  it('no join tool exists; an old roster file and allowlist put nothing on the card (#282)', async () => {
     const home = mkdtempSync(join(tmpdir(), 'a2a-gov-v4-'))
     mkdirSync(join(home, 'a2a'), { recursive: true })
     writeFileSync(join(home, 'a2a', 'joined.json'), JSON.stringify({ sessions: ['agent-1', 'agent-2'] }))
-    new TeamMembershipStore(join(home, 'a2a', 'teams.json')).add('agent-1', 'dsh/review-gate')
+    writeFileSync(join(home, 'a2a', 'teams.json'), JSON.stringify({ memberships: [{ session: 'agent-1', teams: ['dsh/review-gate'] }] }))
     const ctx = new Context()
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
@@ -139,7 +140,7 @@ describe('V4 inverted (N2): no model tool declares team membership (roster self-
       peers: [], delegates: [], sessionNodes: true, wakeJoinedOnBoot: false, wakePrewarmDelayMs: 0, wakePrewarmQuietMs: 0,
       wakeBootStaggerMs: 3_000, teamJoinAllowlist: ['dsh/review-gate'], stateColdRowsTtlMs: 5_000,
       cardCacheTtlMs: 60_000, cardCacheNegativeTtlMs: 30_000, remoteRowsTtlMs: 15_000, dshHome: home, cardTtlMs: 172_800_000,
-    } as Config)
+    } as unknown as Config)
     const agents = ctx.get('agents') as unknown as FakeAgentsService
     const live = { id: SessionId('agent-1'), session: { events: [] }, steer: vi.fn() } as unknown as Agent
     agents.agent = live
@@ -148,7 +149,7 @@ describe('V4 inverted (N2): no model tool declares team membership (roster self-
     try {
       expect(ctx.tools.get('a2a_team_join')).toBeUndefined()
       const card = JSON.parse(await (await globalThis.fetch(`http://127.0.0.1:${String(port)}/.well-known/agent-card.json`, { headers: envelopeFor(home, port, 'dsh') })).text()) as { teamMemberships?: Array<{ node: string; team: string }> }
-      expect(card.teamMemberships).toEqual([{ node: 'dsh/agent-1', team: 'dsh/review-gate' }])
+      expect(card).not.toHaveProperty('teamMemberships')
     } finally {
       await ctx.fiber.dispose()
     }

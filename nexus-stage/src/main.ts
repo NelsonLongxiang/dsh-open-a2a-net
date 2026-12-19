@@ -14,10 +14,9 @@ import { decisionLink } from './wb-decisions'
 import { recoveryOwnerResponse } from './request-recovery-panel'
 import { createTeamRoleDecorator, type SaMembersView } from './planning-team-roles'
 import { createPlanningView } from './planning-view'
-import { rosterFrames, rosterNameOf } from './planning-roster'
 import { createSaveLoop, type LampState } from './layout-wire'
 import { createCanvasWire } from './canvas-wire'
-import { actionTeam, type CanvasAction } from './canvas-ops'
+import { type CanvasAction } from './canvas-ops'
 import './workbench.css'
 
 const app = document.getElementById('app')!
@@ -189,24 +188,6 @@ async function fleetOp(peer: string, op: 'add-member' | 'remove-member' | 'remov
   return false
 }
 
-async function rosterAction(a: CanvasAction, name: string): Promise<boolean> {
-  const post = async (body: Record<string, unknown>): Promise<boolean> => {
-    const reply = await controlFetch('/__dsh_a2a/roster-op', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name, ...body }) }).catch(() => undefined)
-    const result = reply !== undefined ? await reply.json().catch(() => undefined) as { ok?: boolean; error?: string } | undefined : undefined
-    if (reply?.ok && result?.ok === true) return true
-    planning.notice('error', `roster 操作失败：${String(result?.error ?? (reply ? `HTTP ${reply.status}` : '无响应'))}`)
-    return false
-  }
-  if (a.type === 'create-team') return post({ op: 'create', ids: a.ids })
-  if (a.type === 'remove-team') return post({ op: 'dissolve' })
-  if (a.type === 'add-member' || a.type === 'remove-member') {
-    for (const id of a.ids) if (!(await post({ op: a.type, id }))) return false
-    return true
-  }
-  planning.notice('error', 'roster 不支持该操作')
-  return false
-}
-
 function runCanvasAction(a: CanvasAction): Promise<boolean> {
   // gh#41: a remote-frame drop forks to the fleet relay; so does dissolving
   // a mirror frame (single owner + mirror: the owner's store is the truth).
@@ -218,12 +199,6 @@ function runCanvasAction(a: CanvasAction): Promise<boolean> {
     })()
   }
   if (a.type === 'remove-team' && a.fleetPeer !== undefined) return fleetOp(a.fleetPeer, 'remove', a.name)
-  // Only a trusted registry roster frame or an explicit create choice may trigger a local roster write.
-  if (a.roster === true) {
-    const roster = rosterNameOf(actionTeam(a))
-    if (roster !== undefined) return rosterAction(a, roster)
-    planning.notice('error', '无效的 roster 框名'); return Promise.resolve(false)
-  }
   switch (a.type) {
     case 'create-team': return canvasWire.createTeam(a.name, a.ids, a.created)
     case 'add-member': return canvasWire.addMembers(a.team, a.ids)
@@ -293,6 +268,14 @@ function rememberTeam(id: string): void {
 
 // ─── The workbench ───
 const bench = createWorkbench({
+  memberAccept: async (id, accepting) => {
+    const res = await controlFetch('/__dsh_a2a/user/member/accept', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id, action: accepting ? 'on' : 'off' }),
+    })
+    const result = await res.json() as { ok?: boolean; error?: string }
+    return { ok: res.ok && result.ok === true, error: result.error }
+  },
   now: () => Date.now(),
   // superagent v4 PR-E: the 团队 tab writes through the owner control face.
   superagent: {
@@ -309,6 +292,20 @@ const bench = createWorkbench({
     async search(query) {
       const res = await controlFetch(`/__dsh_a2a/superagent?search=${encodeURIComponent(query)}${selectedTeam !== '' ? `&teamId=${encodeURIComponent(selectedTeam)}` : ''}`, { cache: 'no-store' })
       try { return await res.json() as Record<string, unknown> } catch { return { ok: false, error: `HTTP ${res.status}` } }
+    },
+    // #931 5f: the owner's assistant scope; the host answers the owner's browser only.
+    assistantScope: {
+      async read() {
+        const res = await controlFetch(`/__dsh_a2a/superagent/assistant-scope${selectedTeam !== '' ? `?teamId=${encodeURIComponent(selectedTeam)}` : ''}`, { cache: 'no-store' })
+        try { return { status: res.status, body: await res.json() as Record<string, unknown> } } catch { return { status: res.status, body: {} } }
+      },
+    },
+    // #931 R2c: this team's a2a_user calls; the host lists only the team asked for.
+    assistantCalls: {
+      async read() {
+        const res = await controlFetch(`/__dsh_a2a/superagent/assistant-calls${selectedTeam !== '' ? `?teamId=${encodeURIComponent(selectedTeam)}` : ''}`, { cache: 'no-store' })
+        try { return await res.json() as Record<string, unknown> } catch { return { ok: false } }
+      },
     },
     async models() {
       const res = await controlFetch('/__dsh_a2a/superagent/models', { cache: 'no-store' })
@@ -357,6 +354,30 @@ const bench = createWorkbench({
     async addTeam(canvas, router) {
       const res = await controlFetch('/__dsh_a2a/superagent/teams', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ canvas, router }) })
       try { return await res.json() as Record<string, unknown> } catch { return { ok: false, error: `HTTP ${res.status}` } }
+    },
+  },
+  // #838 S2e: browser-owner host-pairing panel (GET/POST /__dsh_a2a/pair; host enforces browser-owner-only).
+  hostPairings: {
+    async read() {
+      try {
+        const res = await controlFetch('/__dsh_a2a/pair', { cache: 'no-store' })
+        try { return { status: res.status, body: await res.json() as Record<string, unknown> } } catch { return { status: res.status, body: {} } }
+      } catch {
+        return { status: 0, body: { ok: false, error: '主机不可达，请确认本机服务已启动' } }
+      }
+    },
+    async act(body) {
+      try {
+        const res = await controlFetch('/__dsh_a2a/pair', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+        let parsed: Record<string, unknown>
+        try { parsed = await res.json() as Record<string, unknown> } catch { parsed = { ok: false, error: `HTTP ${res.status}` } }
+        if (res.ok && parsed.ok === true && (body.action === 'accept' || body.action === 'revoke' || body.action === 'unpair')) {
+          void poll()
+        }
+        return { status: res.status, body: parsed }
+      } catch {
+        return { status: 0, body: { ok: false, error: '主机不可达，操作未确认，请刷新核对' } }
+      }
     },
   },
   async requestRecovery(body) {
@@ -524,6 +545,7 @@ const bench = createWorkbench({
   },
 })
 app.appendChild(bench.root)
+void bench.refreshHostPairings()
 // 0.6.13: board node picks now resolve against the live bench state.
 openNodeChat = (id) => { bench.openNodeChat(id) }
 
@@ -648,7 +670,7 @@ async function poll(): Promise<void> {
     // SessionLite needs `joined: boolean` (workbench rows carry `joined?`):
     // tri-state → boolean without losing the unjoined node-list population.
     const allSessions = (body.sessions ?? []).map(s => ({ ...s, joined: s.joined === true }))
-    const teams = [...(body.canvas?.teams ?? []), ...rosterFrames(body.registry?.teams ?? [], body.zone ?? '')]
+    const teams = [...(body.canvas?.teams ?? [])]
     const peers = (body.peers ?? []).filter(p => p !== null && typeof p === 'object' && typeof (p as { url?: unknown }).url === 'string')
     const inFlight = (body.inFlight ?? []).filter(r => r !== null && typeof r === 'object' && typeof (r as { team?: unknown }).team === 'string' && typeof (r as { peer?: unknown }).peer === 'string' && Number.isFinite((r as { startedAt?: unknown }).startedAt))
     const remoteTeams = (body.remote ?? [])
@@ -661,7 +683,6 @@ async function poll(): Promise<void> {
         workspace: r.workspace,
         ...(r.unreachable === true ? { unreachable: true } : {}),
         ...(typeof r.origin === 'string' && r.origin !== '' ? { origin: r.origin } : {}),
-        ...(Array.isArray(r.teams) && r.teams.length > 0 ? { teams: r.teams.filter((t): t is string => typeof t === 'string' && t !== '') } : {}),
       }))
     // gh#41: the peers' published canvas org rides the board (remote frames).
     const peerOrg = (body.peerOrg as unknown[] ?? [])

@@ -13,7 +13,7 @@ import { readFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { bootNode, reservePort, tmpHome } from './harness.ts'
+import { bootNode, tmpHome } from './harness.ts'
 import { signCard } from '../../src/card.ts'
 
 const CLI = join(process.cwd(), 'cli', 'a2a.mjs')
@@ -47,7 +47,7 @@ const sign = (key: Parameters<typeof edSign>[2], caller: string, url: string): R
 
 describe('gh#133 CLI OriginClaim (real host)', () => {
   it('the real CLI\'s route is recorded as origin-claim and does not count as legacy', async () => {
-    const a = await bootNode({ name: 'A', session: 'mesh-gh133', team: 'dsh', sessionNodes: true, teamScopeRouting: true, port: await reservePort(), home: tmpHome() })
+    const a = await bootNode({ name: 'A', session: 'mesh-gh133', team: 'dsh', sessionNodes: true, teamScope: true, home: tmpHome() })
     try {
       expect((await post(`${a.baseUrl}/__dsh_a2a/join`, { id: 'session-0123456789abcdef' })).status).toBe(200)
       const HOME = mkdtempSync(join(tmpdir(), 'a2a-gh133-'))
@@ -65,13 +65,16 @@ describe('gh#133 CLI OriginClaim (real host)', () => {
       // The claim names the full handle, so it covers exactly this identity (review of PR #135 P1).
       expect(row?.auth).toMatchObject({ caller: HANDLE, proof: 'cli-identity', claim: { caller: HANDLE, origin: new URL(a.baseUrl).origin }, via: 'cli-deposit' })
       expect(state.legacyInbound).toBe(legacyBefore)
+      // #64: a CLI identity is its own source, by handle, not the home it signs through.
+      const { originClaimSources } = state as unknown as { originClaimSources: { sources: Array<Record<string, unknown>> } }
+      expect(originClaimSources.sources).toContainEqual(expect.objectContaining({ source: HANDLE, team: HANDLE.split('/')[0], verified: true, cli: true, bound: 1, unbound: 0 }))
     } finally {
       await a.dispose()
     }
   }, 60_000)
 
   it('the derivation stays narrow: wrong key, a wrong name, a look-alike card under another key, and the canvas and log faces all refuse', async () => {
-    const a = await bootNode({ name: 'A', session: 'mesh-gh133-b', team: 'dsh', sessionNodes: true, teamScopeRouting: true, port: await reservePort(), home: tmpHome() })
+    const a = await bootNode({ name: 'A', session: 'mesh-gh133-b', team: 'dsh', sessionNodes: true, teamScope: true, home: tmpHome() })
     try {
       expect((await post(`${a.baseUrl}/__dsh_a2a/join`, { id: 'session-0123456789abcdef' })).status).toBe(200)
       const { privateKey } = generateKeyPairSync('ed25519')
@@ -108,7 +111,7 @@ describe('gh#133 CLI OriginClaim (real host)', () => {
   }, 60_000)
 
   it('review of PR #135: a namesake CLI cannot claim another handle, no CLI may take the zone\'s name, and an unreachable home address still verifies', async () => {
-    const a = await bootNode({ name: 'A', session: 'mesh-gh133-c', team: 'dsh', sessionNodes: true, teamScopeRouting: true, port: await reservePort(), home: tmpHome() })
+    const a = await bootNode({ name: 'A', session: 'mesh-gh133-c', team: 'dsh', sessionNodes: true, teamScope: true, home: tmpHome() })
     try {
       expect((await post(`${a.baseUrl}/__dsh_a2a/join`, { id: 'session-0123456789abcdef' })).status).toBe(200)
       const keyA = generateKeyPairSync('ed25519').privateKey

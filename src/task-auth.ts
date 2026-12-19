@@ -15,6 +15,7 @@
 import { createHash } from 'node:crypto'
 import { CLI_HANDLE_RE } from './cli-deposit.ts'
 import { cliHomeOrigin } from './cli-home.ts'
+import { activeDelegationHolder, type TaskDelegation } from './task-delegation.ts'
 
 /** The admission basis (closed set, design §2.2). */
 export type Via = 'host-face' | 'joined-session' | 'canvas-member' | 'peer-org' | 'cli-deposit' | 'open'
@@ -24,6 +25,7 @@ export type AdmissionRule =
   | 'scope-off'
   | 'host-face'
   | 'local-exempt'
+  /** Roster teams are removed (#282): no decision produces it; records born before still carry it and must stay readable. */
   | 'roster-shared'
   | 'canvas-shared'
   | 'remote-ref-samezone'
@@ -88,14 +90,12 @@ export interface PeerOrgEntry { readonly team?: unknown; readonly members?: unkn
  */
 export interface AdmissionRecords {
   readonly zone: string
-  readonly teamScopeRouting: boolean
+  readonly teamScope: boolean
   id8(id: string): string
   canvasTeamOf(name: string): string
-  memberships(): readonly { readonly session: string; readonly teams: readonly string[] }[]
   joined(): readonly string[]
   /** Caller-only proof projection; targets still use the complete local registry. */
   callerJoined?(): readonly string[]
-  callerMemberships?(): readonly { readonly session: string; readonly teams: readonly string[] }[]
   canvasNames(): readonly string[]
   /** Canvas names the session sits in. */
   canvasTeamsOf(sessionId: string): readonly string[]
@@ -116,7 +116,7 @@ export interface AdmissionRecords {
 }
 
 /** The canvas teams whose operator linked this remote CLI handle: as a remote member or as a requester (S5). */
-function remoteCliBasis(r: AdmissionRecords, caller: string): string[] {
+export function remoteCliBasis(r: AdmissionRecords, caller: string): string[] {
   return r.canvasNames().filter(name => r.canvasRemoteMembersOf(name).includes(caller) || (r.canvasRequestersOf?.(name) ?? []).includes(caller)).map(name => r.canvasTeamOf(name))
 }
 
@@ -126,12 +126,12 @@ export interface RemoteCliProof { readonly origin: string; readonly viaUrl: stri
 const ZONE_ID8 = /^[a-z0-9-]+\/[0-9a-f]{8}$/i
 
 const teamlessText = (caller: string): string =>
-  `caller "${caller}" declares no team membership on this host's roster — a teamless node has no network (S3 phase-3 admission). Declare a shared team on both ends, or route through a teamed member.`
+  `caller "${caller}" declares no team membership on this host — a teamless node has no network (S3 phase-3 admission). Put both ends in one canvas team, or route through a teamed member.`
 
 /**
  * W1/W2 shared-team admission core: a same-zone zone/id8 caller passes when
  * it holds a team this host's records also hold. The caller's basis is its
- * roster declarations UNION its canvas memberships (W2②); a handle that
+ * canvas memberships (W2②); a handle that
  * resolves to no local session is a cross-host member whose basis is this
  * host's remote member refs (#43) and the warm cache's two-way canvasOrg
  * (gh#71 ②). F5: with a target, the intersection is at target level.
@@ -141,16 +141,8 @@ export function sameZoneAdmission(r: AdmissionRecords, caller: string, targetTea
   const declared = new Map<string, AdmissionRule>()
   const declare = (team: string, rule: AdmissionRule): void => { if (!declared.has(team)) declared.set(team, rule) }
   let callerSessionId: string | undefined
-  for (const entry of r.callerMemberships?.() ?? r.memberships()) {
-    if (`${r.zone}/${r.id8(entry.session)}` === caller) {
-      callerSessionId = entry.session
-      for (const t of entry.teams) declare(t, 'roster-shared')
-    }
-  }
-  if (callerSessionId === undefined) {
-    for (const id of r.callerJoined?.() ?? r.joined()) {
-      if (`${r.zone}/${r.id8(id)}` === caller) { callerSessionId = id; break }
-    }
+  for (const id of r.callerJoined?.() ?? r.joined()) {
+    if (`${r.zone}/${r.id8(id)}` === caller) { callerSessionId = id; break }
   }
   // Canvas members mix two shapes: a local session sits by session id, but a
   // member added across hosts (gh#41 fleet editing) is stored by its
@@ -193,11 +185,6 @@ export function sameZoneAdmission(r: AdmissionRecords, caller: string, targetTea
   const routable = new Set<string>([r.zone])
   for (const id of r.joined()) routable.add(`${r.zone}/${r.id8(id)}`)
   for (const name of r.canvasNames()) routable.add(r.canvasTeamOf(name))
-  const otherLocalDeclarations = new Set<string>()
-  for (const entry of r.memberships()) {
-    if (`${r.zone}/${r.id8(entry.session)}` === caller) continue
-    for (const t of entry.teams) otherLocalDeclarations.add(t)
-  }
   if (targetTeam !== undefined && targetTeam !== r.zone) {
     let targetLinks: Set<string> | undefined
     // gh#128: a canvas team (`<zone>/canvas/<name>`) also starts with
@@ -209,12 +196,8 @@ export function sameZoneAdmission(r: AdmissionRecords, caller: string, targetTea
     const targetId8 = targetCanvas === undefined && targetTeam.startsWith(`${r.zone}/`) ? targetTeam.slice(r.zone.length + 1) : undefined
     if (targetId8 !== undefined) {
       const targetSession = r.joined().find(sessionId => r.id8(sessionId) === targetId8)
-        ?? r.memberships().find(entry => r.id8(entry.session) === targetId8)?.session
       if (targetSession !== undefined) {
         targetLinks = new Set<string>()
-        for (const entry of r.memberships()) {
-          if (entry.session === targetSession) for (const t of entry.teams) targetLinks.add(t)
-        }
         for (const name of r.canvasTeamsOf(targetSession)) targetLinks.add(r.canvasTeamOf(name))
         for (const name of r.canvasNames()) {
           if (r.canvasMembersOf(name).includes(targetTeam)) targetLinks.add(r.canvasTeamOf(name))
@@ -233,11 +216,6 @@ export function sameZoneAdmission(r: AdmissionRecords, caller: string, targetTea
       const canvasName = targetCanvas
       if (canvasName !== undefined) {
         targetLinks = new Set<string>([targetTeam])
-        for (const memberId of r.canvasMembersOf(canvasName)) {
-          for (const entry of r.memberships()) {
-            if (entry.session === memberId || `${r.zone}/${r.id8(entry.session)}` === memberId) for (const t of entry.teams) targetLinks.add(t)
-          }
-        }
       }
     }
     if (targetLinks !== undefined) {
@@ -249,11 +227,11 @@ export function sameZoneAdmission(r: AdmissionRecords, caller: string, targetTea
         : `caller "${caller}" shares no team with target "${targetTeam}" — declared [${[...declared.keys()].join(', ')}], target links [${[...links].join(', ')}] (F5 target-level admission: a host-level link alone does not open every session team).`, linkNext(caller, targetTeam))
     }
   }
-  const hit = pass(t => routable.has(t) || otherLocalDeclarations.has(t))
+  const hit = pass(t => routable.has(t))
   if (hit !== undefined) return hit
   return refused(declared.size === 0
     ? teamlessText(caller)
-    : `caller "${caller}" declares teams [${[...declared.keys()].join(', ')}] — none is routable on this node (shared-team admission). Declare a shared team on both ends, or route through a teamed member.`, linkNext(caller, targetTeam))
+    : `caller "${caller}" declares teams [${[...declared.keys()].join(', ')}] — none is routable on this node (shared-team admission). Put both ends in one canvas team, or route through a teamed member.`, linkNext(caller, targetTeam))
 }
 
 /**
@@ -280,7 +258,7 @@ export function localCandidateAdmission(r: AdmissionRecords, callerSession: stri
 
 /** Inbound admission for the peer faces (/a2a/direct, /a2a/log): caller_session is the contract. */
 export function callerAdmission(r: AdmissionRecords, caller: string, targetTeam?: string, cliProof?: RemoteCliProof): Admission {
-  if (!r.teamScopeRouting) return admitted('scope-off')
+  if (!r.teamScope) return admitted('scope-off')
   if (caller === '') {
     return refused('caller_session is required — anonymous deliveries are refused (S3 phase-3b). Pass caller_session as <zone>/<id8>.', 'send caller_session as your <zone>/<id8> handle (a2a-net does this for you)')
   }
@@ -323,7 +301,7 @@ export function callerAdmission(r: AdmissionRecords, caller: string, targetTeam?
  */
 export function recheckCallerAdmission(r: AdmissionRecords, caller: string, targetTeam: string, local: boolean): Admission {
   if (local) return localCandidateAdmission(r, caller, targetTeam)
-  if (r.teamScopeRouting && CLI_HANDLE_RE.test(caller) && !r.cliDeposited(caller)) {
+  if (r.teamScope && CLI_HANDLE_RE.test(caller) && !r.cliDeposited(caller)) {
     const basis = remoteCliBasis(r, caller)
     if (basis.length === 0) return refused(`remote CLI ${caller} has no operator-established canvas link`)
     if (r.cliHomeOf?.(caller) === undefined) return refused(`remote CLI ${caller} home is not pinned`)
@@ -334,7 +312,7 @@ export function recheckCallerAdmission(r: AdmissionRecords, caller: string, targ
 
 /** Revalidate only mutable operator authority, not already-verified birth-time identity or liveness. */
 export function recheckRemoteCliAuthorization(r: AdmissionRecords, auth: TaskAuthorization): Admission {
-  if (!r.teamScopeRouting) return admitted('scope-off')
+  if (!r.teamScope) return admitted('scope-off')
   const basis = remoteCliBasis(r, auth.caller)
   if (basis.length === 0) return refused(`remote CLI ${auth.caller} has no operator-established canvas link`)
   const home = r.cliHomeOf?.(auth.caller)
@@ -350,9 +328,8 @@ export function recheckRemoteCliAuthorization(r: AdmissionRecords, auth: TaskAut
  */
 export interface AllowlistInputs {
   readonly zone: string
-  readonly scope: readonly [teamScopeRouting: boolean, originClaimWindow: boolean]
+  readonly scope: readonly [teamScope: boolean, originClaimWindow: boolean]
   readonly joined: readonly string[]
-  readonly roster: readonly (readonly [handle: string, team: string])[]
   readonly canvas: readonly (readonly [team: string, members: readonly string[]])[]
   readonly cli: readonly string[]
   readonly cliHome?: readonly (readonly [handle: string, origin: string])[]
@@ -369,8 +346,6 @@ const pairKey = (pair: readonly [string, string]): string => JSON.stringify(pair
  * do the same to reproduce a version.
  */
 export function canonicalAllowlist(inputs: AllowlistInputs): string {
-  const roster = [...new Map(inputs.roster.map(p => [pairKey(p), [p[0], p[1]] as const])).values()]
-    .sort((a, b) => (pairKey(a) < pairKey(b) ? -1 : pairKey(a) > pairKey(b) ? 1 : 0))
   // A canvas team listed twice is one team: union its members, so input order never matters.
   const members = new Map<string, string[]>()
   for (const [team, list] of inputs.canvas) members.set(team, [...(members.get(team) ?? []), ...list])
@@ -380,7 +355,8 @@ export function canonicalAllowlist(inputs: AllowlistInputs): string {
     zone: inputs.zone,
     scope: [inputs.scope[0], inputs.scope[1]],
     joined: sortedUnique(inputs.joined),
-    roster,
+    // Roster teams are removed (#282); the empty key stays so a host that never had one keeps its version.
+    roster: [],
     canvas,
     cli: sortedUnique(inputs.cli),
     ...(inputs.cliHome !== undefined && inputs.cliHome.length > 0 ? { cliHome: [...new Map(inputs.cliHome.map(p => [JSON.stringify(p), p])).values()].sort((a, b) => pairKey(a) < pairKey(b) ? -1 : pairKey(a) > pairKey(b) ? 1 : 0) } : {}),
@@ -599,7 +575,7 @@ export function parseAuthorization(raw: unknown, now: number = Date.now()): Task
 export type SettlementMode = 'off' | 'observe' | 'enforce'
 
 /** How a settler stands on the task's authorization chain. */
-export type ChainRole = 'target' | 'target-member' | 'host-face' | 'compat' | 'legacy'
+export type ChainRole = 'target' | 'target-member' | 'delegated-member' | 'host-face' | 'compat' | 'legacy'
 
 /** Why a settlement is (or would be) refused — closed set (design §4.4). */
 export type SettlementReason = 'settler-off-chain' | 'settler-unverified' | 'on-behalf-mismatch' | 'echo-off-chain'
@@ -630,6 +606,8 @@ export interface SettlementRow {
   readonly deliveredTo?: string
   readonly forwarded?: true
   readonly receiverMembers?: readonly string[]
+  /** #125 P2a: bounded explicit canvas handoff chain rooted at `deliveredTo`. */
+  readonly delegations?: readonly TaskDelegation[]
 }
 
 /** Facts from outside the row. */
@@ -689,10 +667,19 @@ export function judgeSettlement(row: SettlementRow, settler: Settler, facts: Set
   const inbound = row.direction === 'inbound'
   if (inbound && row.auth === undefined) return { ok: true, role: 'legacy' }
   const target = inbound ? row.auth!.target : row.team
-  // #139: once the member that received the task is known, it alone answers for the team.
-  const members = row.deliveredTo !== undefined ? [row.deliveredTo] : row.forwarded === true ? row.receiverMembers ?? [] : facts.membersOf(target) ?? []
-  const local = inbound || row.peer === 'local' || row.peer.startsWith('local:')
-  const peerOrigin = local ? undefined : originOfUrl(row.peer)
+  // #125 P2a: when a valid explicit handoff chain exists, its tail alone is the active delegated holder
+  // (single-active-holder enforcement); un-delegated rows keep #139's strict `[deliveredTo]` boundary.
+  const delegation = activeDelegationHolder({ team: target, deliveredTo: row.deliveredTo, delegations: row.delegations })
+  const delegatedTail = delegation.delegated ? delegation.last : undefined
+  const members = delegatedTail !== undefined
+    ? [delegatedTail.to]
+    : row.deliveredTo !== undefined ? [row.deliveredTo] : row.forwarded === true ? row.receiverMembers ?? [] : facts.membersOf(target) ?? []
+  const localBirth = inbound || row.peer === 'local' || row.peer.startsWith('local:')
+  // #125 P2b: on a creditor row (`!inbound`), a cross-host delegation pinned to `toPeerKey` moves active
+  // settlement authority to that remote host even when the task was originally delivered locally.
+  const remoteDelegated = !inbound && delegatedTail?.toPeerKey !== undefined
+  const local = localBirth && !remoteDelegated
+  const peerOrigin = localBirth ? undefined : originOfUrl(row.peer)
   // #139: the peer is its signing key, not one spelling of its address — a host
   // bound to 0.0.0.0 signs with its LAN URL while it was dialed over Tailscale.
   const fromPeerOrigin = settler.ingress === 'wire' && peerOrigin !== undefined &&
@@ -704,22 +691,32 @@ export function judgeSettlement(row: SettlementRow, settler: Settler, facts: Set
   const offChain = (): SettlementVerdict => ({ ok: false, reason: facts.echo === true ? 'echo-off-chain' : 'settler-off-chain' })
   if (facts.onBehalfOf !== undefined) {
     // A bare zone team (the process face) is answered by one of that zone's session faces.
-    const forTarget = facts.onBehalfOf === target || members.includes(facts.onBehalfOf) ||
-      (row.deliveredTo === undefined && !target.includes('/') && facts.onBehalfOf.startsWith(`${target}/`))
+    const forTarget = remoteDelegated
+      ? members.includes(facts.onBehalfOf)
+      : facts.onBehalfOf === target || members.includes(facts.onBehalfOf) ||
+        (row.deliveredTo === undefined && !target.includes('/') && facts.onBehalfOf.startsWith(`${target}/`))
     // Across hosts the peer signs for ALL its sessions with one zone claim, so the
     // origin alone cannot tell its host from another session on it: the host face
     // is a process label, never a session face (review of PR #140 round 2, N1).
-    const asHost = local ? settler.ingress === 'local' && settler.caller === facts.hostLabel : fromPeerOrigin && peerHostLabel(settler.caller)
+    const delegatedHost = remoteDelegated
+      ? settler.ingress === 'wire' && settler.proof === 'origin-claim' && settler.claimKey === delegatedTail.toPeerKey && !settler.caller.includes('/') && (delegatedTail.toPeerHost === undefined || settler.caller === delegatedTail.toPeerHost)
+      : fromPeerOrigin && peerHostLabel(settler.caller)
+    const asHost = local ? settler.ingress === 'local' && settler.caller === facts.hostLabel : delegatedHost
     if (forTarget && asHost) return { ok: true, role: 'host-face' }
     if (!forTarget && asHost) return { ok: false, reason: 'on-behalf-mismatch' }
   }
   const isTarget = settler.caller === target
   const isMember = !isTarget && members.includes(settler.caller)
   if (isTarget || isMember) {
-    const role: ChainRole = isTarget ? 'target' : 'target-member'
-    if (local) return settler.ingress === 'local' ? { ok: true, role } : offChain()
+    // Weak content echoes never settle via a delegated handoff chain (#125 P2a).
+    if (!isTarget && delegatedTail !== undefined && facts.echo === true) return offChain()
+    const role: ChainRole = isTarget ? 'target' : delegatedTail !== undefined ? 'delegated-member' : 'target-member'
+    if (isTarget ? localBirth : local) return settler.ingress === 'local' ? { ok: true, role } : offChain()
     if (settler.ingress !== 'wire') return offChain()
     if (settler.proof !== 'origin-claim') return { ok: false, reason: 'settler-unverified' }
+    if (!isTarget && remoteDelegated) {
+      return settler.claimKey === delegatedTail.toPeerKey ? { ok: true, role } : offChain()
+    }
     return fromPeerOrigin ? { ok: true, role } : offChain()
   }
   // compat is an older HOST's own auto-receipt: its process label, never a

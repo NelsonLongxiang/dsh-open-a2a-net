@@ -6,8 +6,9 @@
 # server and tool runtime — it owns no listener of its own, so compose it
 # beside a webserver row (the stock web profile already has one).
 #
-# Install: `dsh plugin --profile <name> add @nelsonlongxiang/dsh-open-a2a-net`
-# (npm, a local path, or Git). The `dsh plugin` command pnpm-installs the
+# Install: `dsh plugin --profile <name> add <path to the GitHub Release tgz>`
+# (from 0.8.10 releases are GitHub Releases and npm stops at 0.8.9; a local
+# path or Git also work). The `dsh plugin` command pnpm-installs the
 # package into the profile and reconciles it into the profile's
 # `dsh.profile.bundles` layer list.
 #
@@ -92,7 +93,7 @@
           # every team session would share ygl-trees' default session and its project selection.
           - id: mcp-ygl
             name: '@deepseek-ai/dsh-mcp-client'
-            disabled: !!js process.platform === 'win32'
+            disabled: !!js (process.env.SUPERAGENT_YGL_MCP_URL ?? '').trim() !== '' || process.platform === 'win32'
             config:
               serverName: ygl
               transport: stdio
@@ -101,10 +102,10 @@
               # The team's own workspace, apart from the owner's personal one (owner 2026-11-10). Create it once with
               # `YGL_HOME=<dir> ygl-trees db init`; the host runs it at start when the workspace has no database (ygl-home.ts).
               env:
-                YGL_HOME: !!js process.env.SUPERAGENT_YGL_HOME ?? `${process.env.HOME ?? process.env.USERPROFILE}/.ygl-trees-superagent`
+                YGL_HOME: !!js process.env.SUPERAGENT_YGL_HOME ?? (process.env.HOME ?? process.env.USERPROFILE ?? process.getBuiltinModule('node:os').homedir()).replace(/[\\/]+$/, "") + "/.ygl-trees-superagent"
           - id: mcp-ygl-win
             name: '@deepseek-ai/dsh-mcp-client'
-            disabled: !!js process.platform !== 'win32'
+            disabled: !!js (process.env.SUPERAGENT_YGL_MCP_URL ?? '').trim() !== '' || process.platform !== 'win32'
             config:
               serverName: ygl
               transport: stdio
@@ -115,9 +116,19 @@
               command: !!js '(process.env.SUPERAGENT_YGL_BIN || ((e, fs, p) => [...(e.PATH || e.Path || "").split(p.delimiter).filter(d => d && fs.existsSync(p.join(d, "ygl-trees.cmd"))), p.dirname(process.execPath), ...(e.APPDATA ? [p.join(e.APPDATA, "npm")] : [])].map(d => p.join(d, "node_modules", "ygl-trees")).map(d => { try { const b = JSON.parse(fs.readFileSync(p.join(d, "package.json"), "utf8")).bin; const r = typeof b === "string" ? b : b && b["ygl-trees"]; return typeof r === "string" && fs.existsSync(p.join(d, r)) ? p.resolve(d, r) : "" } catch { return "" } }).find(Boolean))(process.env, process.getBuiltinModule("node:fs"), process.getBuiltinModule("node:path"))) ? process.execPath : "cmd"'
               args: !!js '(b => b ? [b, "mcp"] : ["/d", "/s", "/c", `set "YGL_SESSION=superagent-%RANDOM%%RANDOM%" && ygl-trees mcp`])((process.env.SUPERAGENT_YGL_BIN || ((e, fs, p) => [...(e.PATH || e.Path || "").split(p.delimiter).filter(d => d && fs.existsSync(p.join(d, "ygl-trees.cmd"))), p.dirname(process.execPath), ...(e.APPDATA ? [p.join(e.APPDATA, "npm")] : [])].map(d => p.join(d, "node_modules", "ygl-trees")).map(d => { try { const b = JSON.parse(fs.readFileSync(p.join(d, "package.json"), "utf8")).bin; const r = typeof b === "string" ? b : b && b["ygl-trees"]; return typeof r === "string" && fs.existsSync(p.join(d, r)) ? p.resolve(d, r) : "" } catch { return "" } }).find(Boolean))(process.env, process.getBuiltinModule("node:fs"), process.getBuiltinModule("node:path"))))'
               env:
-                YGL_HOME: !!js process.env.SUPERAGENT_YGL_HOME ?? `${process.env.HOME ?? process.env.USERPROFILE}/.ygl-trees-superagent`
+                YGL_HOME: !!js process.env.SUPERAGENT_YGL_HOME ?? (process.env.HOME ?? process.env.USERPROFILE ?? process.getBuiltinModule('node:os').homedir()).replace(/[\\/]+$/, "") + "/.ygl-trees-superagent"
                 YGL_SESSION: !!js '`superagent-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`'
                 ELECTRON_RUN_AS_NODE: '1'
+          # wm#474: the market row maps only the selected upstream's ygl tools to the team's existing names.
+          - id: mcp-ygl-market
+            name: '@nelsonlongxiang/dsh-open-a2a-net/superagent-ygl-market'
+            disabled: !!js (process.env.SUPERAGENT_YGL_MCP_URL ?? '').trim() === ''
+            config:
+              serverName: ygl
+              transport: streamable-http
+              url: !!js (process.env.SUPERAGENT_YGL_MCP_URL ?? '').trim()
+              upstreamPrefix: !!js (process.env.SUPERAGENT_YGL_MCP_PREFIX ?? '').trim() || 'ygllc'
+              headers: !!js '((process.env.SUPERAGENT_YGL_MCP_TOKEN ?? '''').trim() !== '''' ? { Authorization: ''Bearer '' + (process.env.SUPERAGENT_YGL_MCP_TOKEN ?? '''').trim() } : {})'
           - id: compaction
             name: cordis:group
             group: true
@@ -220,7 +231,7 @@
           # every team session would share ygl-trees' default session and its project selection.
           - id: mcp-ygl
             name: '@deepseek-ai/dsh-mcp-client'
-            disabled: !!js process.platform === 'win32'
+            disabled: !!js (process.env.SUPERAGENT_YGL_MCP_URL ?? '').trim() !== '' || process.platform === 'win32'
             config:
               serverName: ygl
               transport: stdio
@@ -229,10 +240,10 @@
               # The team's own workspace, apart from the owner's personal one (owner 2026-11-10). Create it once with
               # `YGL_HOME=<dir> ygl-trees db init`; the host runs it at start when the workspace has no database (ygl-home.ts).
               env:
-                YGL_HOME: !!js process.env.SUPERAGENT_YGL_HOME ?? `${process.env.HOME ?? process.env.USERPROFILE}/.ygl-trees-superagent`
+                YGL_HOME: !!js process.env.SUPERAGENT_YGL_HOME ?? (process.env.HOME ?? process.env.USERPROFILE ?? process.getBuiltinModule('node:os').homedir()).replace(/[\\/]+$/, "") + "/.ygl-trees-superagent"
           - id: mcp-ygl-win
             name: '@deepseek-ai/dsh-mcp-client'
-            disabled: !!js process.platform !== 'win32'
+            disabled: !!js (process.env.SUPERAGENT_YGL_MCP_URL ?? '').trim() !== '' || process.platform !== 'win32'
             config:
               serverName: ygl
               transport: stdio
@@ -243,9 +254,19 @@
               command: !!js '(process.env.SUPERAGENT_YGL_BIN || ((e, fs, p) => [...(e.PATH || e.Path || "").split(p.delimiter).filter(d => d && fs.existsSync(p.join(d, "ygl-trees.cmd"))), p.dirname(process.execPath), ...(e.APPDATA ? [p.join(e.APPDATA, "npm")] : [])].map(d => p.join(d, "node_modules", "ygl-trees")).map(d => { try { const b = JSON.parse(fs.readFileSync(p.join(d, "package.json"), "utf8")).bin; const r = typeof b === "string" ? b : b && b["ygl-trees"]; return typeof r === "string" && fs.existsSync(p.join(d, r)) ? p.resolve(d, r) : "" } catch { return "" } }).find(Boolean))(process.env, process.getBuiltinModule("node:fs"), process.getBuiltinModule("node:path"))) ? process.execPath : "cmd"'
               args: !!js '(b => b ? [b, "mcp"] : ["/d", "/s", "/c", `set "YGL_SESSION=superagent-%RANDOM%%RANDOM%" && ygl-trees mcp`])((process.env.SUPERAGENT_YGL_BIN || ((e, fs, p) => [...(e.PATH || e.Path || "").split(p.delimiter).filter(d => d && fs.existsSync(p.join(d, "ygl-trees.cmd"))), p.dirname(process.execPath), ...(e.APPDATA ? [p.join(e.APPDATA, "npm")] : [])].map(d => p.join(d, "node_modules", "ygl-trees")).map(d => { try { const b = JSON.parse(fs.readFileSync(p.join(d, "package.json"), "utf8")).bin; const r = typeof b === "string" ? b : b && b["ygl-trees"]; return typeof r === "string" && fs.existsSync(p.join(d, r)) ? p.resolve(d, r) : "" } catch { return "" } }).find(Boolean))(process.env, process.getBuiltinModule("node:fs"), process.getBuiltinModule("node:path"))))'
               env:
-                YGL_HOME: !!js process.env.SUPERAGENT_YGL_HOME ?? `${process.env.HOME ?? process.env.USERPROFILE}/.ygl-trees-superagent`
+                YGL_HOME: !!js process.env.SUPERAGENT_YGL_HOME ?? (process.env.HOME ?? process.env.USERPROFILE ?? process.getBuiltinModule('node:os').homedir()).replace(/[\\/]+$/, "") + "/.ygl-trees-superagent"
                 YGL_SESSION: !!js '`superagent-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`'
                 ELECTRON_RUN_AS_NODE: '1'
+          # wm#474: the market row maps only the selected upstream's ygl tools to the team's existing names.
+          - id: mcp-ygl-market
+            name: '@nelsonlongxiang/dsh-open-a2a-net/superagent-ygl-market'
+            disabled: !!js (process.env.SUPERAGENT_YGL_MCP_URL ?? '').trim() === ''
+            config:
+              serverName: ygl
+              transport: streamable-http
+              url: !!js (process.env.SUPERAGENT_YGL_MCP_URL ?? '').trim()
+              upstreamPrefix: !!js (process.env.SUPERAGENT_YGL_MCP_PREFIX ?? '').trim() || 'ygllc'
+              headers: !!js '((process.env.SUPERAGENT_YGL_MCP_TOKEN ?? '''').trim() !== '''' ? { Authorization: ''Bearer '' + (process.env.SUPERAGENT_YGL_MCP_TOKEN ?? '''').trim() } : {})'
           - id: compaction
             name: cordis:group
             group: true
@@ -390,7 +411,7 @@
           # every team session would share ygl-trees' default session and its project selection.
           - id: mcp-ygl
             name: '@deepseek-ai/dsh-mcp-client'
-            disabled: !!js process.platform === 'win32'
+            disabled: !!js (process.env.SUPERAGENT_YGL_MCP_URL ?? '').trim() !== '' || process.platform === 'win32'
             config:
               serverName: ygl
               transport: stdio
@@ -399,10 +420,10 @@
               # The team's own workspace, apart from the owner's personal one (owner 2026-11-10). Create it once with
               # `YGL_HOME=<dir> ygl-trees db init`; the host runs it at start when the workspace has no database (ygl-home.ts).
               env:
-                YGL_HOME: !!js process.env.SUPERAGENT_YGL_HOME ?? `${process.env.HOME ?? process.env.USERPROFILE}/.ygl-trees-superagent`
+                YGL_HOME: !!js process.env.SUPERAGENT_YGL_HOME ?? (process.env.HOME ?? process.env.USERPROFILE ?? process.getBuiltinModule('node:os').homedir()).replace(/[\\/]+$/, "") + "/.ygl-trees-superagent"
           - id: mcp-ygl-win
             name: '@deepseek-ai/dsh-mcp-client'
-            disabled: !!js process.platform !== 'win32'
+            disabled: !!js (process.env.SUPERAGENT_YGL_MCP_URL ?? '').trim() !== '' || process.platform !== 'win32'
             config:
               serverName: ygl
               transport: stdio
@@ -413,9 +434,19 @@
               command: !!js '(process.env.SUPERAGENT_YGL_BIN || ((e, fs, p) => [...(e.PATH || e.Path || "").split(p.delimiter).filter(d => d && fs.existsSync(p.join(d, "ygl-trees.cmd"))), p.dirname(process.execPath), ...(e.APPDATA ? [p.join(e.APPDATA, "npm")] : [])].map(d => p.join(d, "node_modules", "ygl-trees")).map(d => { try { const b = JSON.parse(fs.readFileSync(p.join(d, "package.json"), "utf8")).bin; const r = typeof b === "string" ? b : b && b["ygl-trees"]; return typeof r === "string" && fs.existsSync(p.join(d, r)) ? p.resolve(d, r) : "" } catch { return "" } }).find(Boolean))(process.env, process.getBuiltinModule("node:fs"), process.getBuiltinModule("node:path"))) ? process.execPath : "cmd"'
               args: !!js '(b => b ? [b, "mcp"] : ["/d", "/s", "/c", `set "YGL_SESSION=superagent-%RANDOM%%RANDOM%" && ygl-trees mcp`])((process.env.SUPERAGENT_YGL_BIN || ((e, fs, p) => [...(e.PATH || e.Path || "").split(p.delimiter).filter(d => d && fs.existsSync(p.join(d, "ygl-trees.cmd"))), p.dirname(process.execPath), ...(e.APPDATA ? [p.join(e.APPDATA, "npm")] : [])].map(d => p.join(d, "node_modules", "ygl-trees")).map(d => { try { const b = JSON.parse(fs.readFileSync(p.join(d, "package.json"), "utf8")).bin; const r = typeof b === "string" ? b : b && b["ygl-trees"]; return typeof r === "string" && fs.existsSync(p.join(d, r)) ? p.resolve(d, r) : "" } catch { return "" } }).find(Boolean))(process.env, process.getBuiltinModule("node:fs"), process.getBuiltinModule("node:path"))))'
               env:
-                YGL_HOME: !!js process.env.SUPERAGENT_YGL_HOME ?? `${process.env.HOME ?? process.env.USERPROFILE}/.ygl-trees-superagent`
+                YGL_HOME: !!js process.env.SUPERAGENT_YGL_HOME ?? (process.env.HOME ?? process.env.USERPROFILE ?? process.getBuiltinModule('node:os').homedir()).replace(/[\\/]+$/, "") + "/.ygl-trees-superagent"
                 YGL_SESSION: !!js '`superagent-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`'
                 ELECTRON_RUN_AS_NODE: '1'
+          # wm#474: the market row maps only the selected upstream's ygl tools to the team's existing names.
+          - id: mcp-ygl-market
+            name: '@nelsonlongxiang/dsh-open-a2a-net/superagent-ygl-market'
+            disabled: !!js (process.env.SUPERAGENT_YGL_MCP_URL ?? '').trim() === ''
+            config:
+              serverName: ygl
+              transport: streamable-http
+              url: !!js (process.env.SUPERAGENT_YGL_MCP_URL ?? '').trim()
+              upstreamPrefix: !!js (process.env.SUPERAGENT_YGL_MCP_PREFIX ?? '').trim() || 'ygllc'
+              headers: !!js '((process.env.SUPERAGENT_YGL_MCP_TOKEN ?? '''').trim() !== '''' ? { Authorization: ''Bearer '' + (process.env.SUPERAGENT_YGL_MCP_TOKEN ?? '''').trim() } : {})'
           - id: compaction
             name: cordis:group
             group: true
@@ -551,7 +582,7 @@
           # every team session would share ygl-trees' default session and its project selection.
           - id: mcp-ygl
             name: '@deepseek-ai/dsh-mcp-client'
-            disabled: !!js process.platform === 'win32'
+            disabled: !!js (process.env.SUPERAGENT_YGL_MCP_URL ?? '').trim() !== '' || process.platform === 'win32'
             config:
               serverName: ygl
               transport: stdio
@@ -560,10 +591,10 @@
               # The team's own workspace, apart from the owner's personal one (owner 2026-11-10). Create it once with
               # `YGL_HOME=<dir> ygl-trees db init`; the host runs it at start when the workspace has no database (ygl-home.ts).
               env:
-                YGL_HOME: !!js process.env.SUPERAGENT_YGL_HOME ?? `${process.env.HOME ?? process.env.USERPROFILE}/.ygl-trees-superagent`
+                YGL_HOME: !!js process.env.SUPERAGENT_YGL_HOME ?? (process.env.HOME ?? process.env.USERPROFILE ?? process.getBuiltinModule('node:os').homedir()).replace(/[\\/]+$/, "") + "/.ygl-trees-superagent"
           - id: mcp-ygl-win
             name: '@deepseek-ai/dsh-mcp-client'
-            disabled: !!js process.platform !== 'win32'
+            disabled: !!js (process.env.SUPERAGENT_YGL_MCP_URL ?? '').trim() !== '' || process.platform !== 'win32'
             config:
               serverName: ygl
               transport: stdio
@@ -574,9 +605,19 @@
               command: !!js '(process.env.SUPERAGENT_YGL_BIN || ((e, fs, p) => [...(e.PATH || e.Path || "").split(p.delimiter).filter(d => d && fs.existsSync(p.join(d, "ygl-trees.cmd"))), p.dirname(process.execPath), ...(e.APPDATA ? [p.join(e.APPDATA, "npm")] : [])].map(d => p.join(d, "node_modules", "ygl-trees")).map(d => { try { const b = JSON.parse(fs.readFileSync(p.join(d, "package.json"), "utf8")).bin; const r = typeof b === "string" ? b : b && b["ygl-trees"]; return typeof r === "string" && fs.existsSync(p.join(d, r)) ? p.resolve(d, r) : "" } catch { return "" } }).find(Boolean))(process.env, process.getBuiltinModule("node:fs"), process.getBuiltinModule("node:path"))) ? process.execPath : "cmd"'
               args: !!js '(b => b ? [b, "mcp"] : ["/d", "/s", "/c", `set "YGL_SESSION=superagent-%RANDOM%%RANDOM%" && ygl-trees mcp`])((process.env.SUPERAGENT_YGL_BIN || ((e, fs, p) => [...(e.PATH || e.Path || "").split(p.delimiter).filter(d => d && fs.existsSync(p.join(d, "ygl-trees.cmd"))), p.dirname(process.execPath), ...(e.APPDATA ? [p.join(e.APPDATA, "npm")] : [])].map(d => p.join(d, "node_modules", "ygl-trees")).map(d => { try { const b = JSON.parse(fs.readFileSync(p.join(d, "package.json"), "utf8")).bin; const r = typeof b === "string" ? b : b && b["ygl-trees"]; return typeof r === "string" && fs.existsSync(p.join(d, r)) ? p.resolve(d, r) : "" } catch { return "" } }).find(Boolean))(process.env, process.getBuiltinModule("node:fs"), process.getBuiltinModule("node:path"))))'
               env:
-                YGL_HOME: !!js process.env.SUPERAGENT_YGL_HOME ?? `${process.env.HOME ?? process.env.USERPROFILE}/.ygl-trees-superagent`
+                YGL_HOME: !!js process.env.SUPERAGENT_YGL_HOME ?? (process.env.HOME ?? process.env.USERPROFILE ?? process.getBuiltinModule('node:os').homedir()).replace(/[\\/]+$/, "") + "/.ygl-trees-superagent"
                 YGL_SESSION: !!js '`superagent-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`'
                 ELECTRON_RUN_AS_NODE: '1'
+          # wm#474: the market row maps only the selected upstream's ygl tools to the team's existing names.
+          - id: mcp-ygl-market
+            name: '@nelsonlongxiang/dsh-open-a2a-net/superagent-ygl-market'
+            disabled: !!js (process.env.SUPERAGENT_YGL_MCP_URL ?? '').trim() === ''
+            config:
+              serverName: ygl
+              transport: streamable-http
+              url: !!js (process.env.SUPERAGENT_YGL_MCP_URL ?? '').trim()
+              upstreamPrefix: !!js (process.env.SUPERAGENT_YGL_MCP_PREFIX ?? '').trim() || 'ygllc'
+              headers: !!js '((process.env.SUPERAGENT_YGL_MCP_TOKEN ?? '''').trim() !== '''' ? { Authorization: ''Bearer '' + (process.env.SUPERAGENT_YGL_MCP_TOKEN ?? '''').trim() } : {})'
           - id: compaction
             name: cordis:group
             group: true

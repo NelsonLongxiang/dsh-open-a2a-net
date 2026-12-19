@@ -2,7 +2,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { networkInterfaces } from 'node:os'
 import { selectLanIPv4 } from '../../src/lan-ip.ts'
-import { bootNode, ghostNode, craftCard, reservePort, runContext } from './harness.ts'
+import { bootNode, ghostNode, craftCard, runContext } from './harness.ts'
 
 // #1044: multi-node mesh boot + probe can exceed default 5s test / 1s waitFor budgets under parallel load.
 const LAN_TEST_TIMEOUT_MS = 25_000
@@ -33,12 +33,22 @@ describe('#311 state projection on real adapters and origin aliases', () => {
     } finally { await node.dispose() }
   }, LAN_TEST_TIMEOUT_MS)
   it('state peers[].link recognizes the configured audience origin', async () => {
-    const pa = await reservePort()
-    const alias = 'http://localhost:' + pa
+    let alias = ''
     // Signed fixture isolates badge alias projection from the newer peers relationship-disclosure gate.
     const core = craftCard({ name: 'b311', session: 'b311', team: 'beta', expiresAt: Date.now() + 60_000 }).card
-    const b = await ghostNode({ ...core, peers: [alias] })
-    const a = await bootNode({ name: 'a311', session: 'a311', team: 'alpha', sessionNodes: true, port: pa, peers: [b.baseUrl], originClaimAudiences: [alias], teamScopeInfo: false })
+    const b = await ghostNode(() => ({ ...core, peers: alias ? [alias] : [] }))
+    const a = await bootNode({
+      name: 'a311',
+      session: 'a311',
+      team: 'alpha',
+      sessionNodes: true,
+      peers: [b.baseUrl],
+      teamScope: false,
+      resolveConfig: (port) => {
+        alias = 'http://localhost:' + port
+        return { originClaimAudiences: [alias] }
+      },
+    })
     try {
       await a.ctx.tools.get('a2a_probe')!.execute({ url: b.baseUrl }, runContext())
       await vi.waitFor(async () => {

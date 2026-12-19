@@ -21,6 +21,9 @@ import { createHash, randomUUID } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import { appendFileSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { declarationStatus, integrityOf, planDeclaration, profileDirOf, type DeclareAs } from './node-declaration.ts'
+import { captureRunningHost, checkHostPackageDrift, type HostPackageDriftReading } from './host-package-drift.ts'
+import type { SessionLogHealthReading } from './session-log-health.ts'
+import { checkOrphanSubprocessScopes, type OrphanSubprocessReading } from './orphan-subprocess.ts'
 import { forEachJsonlTailLine } from './jsonl-tail.ts'
 import { dirname, join, resolve, sep } from 'node:path'
 
@@ -46,6 +49,12 @@ export interface NodeOpsPaths {
   readonly dir: string
   /** #936: the profile whose package.json and lockfile declare the package; by default the directory above node_modules. */
   readonly profile?: string
+  /** #1442: read-only check comparing the running `@deepseek-ai/dsh` host against the global package on disk. */
+  readonly hostPackageDrift?: () => HostPackageDriftReading
+  /** #990: read-only session log size & RSS summary (`statSync` only) reported by `NodeOps.status()`. */
+  readonly sessionLogHealth?: () => SessionLogHealthReading
+  /** #1447: read-only check for `dsh-subprocess-<pid>-*` scopes whose parent host is gone. */
+  readonly orphanSubprocess?: () => OrphanSubprocessReading
 }
 
 /**
@@ -119,12 +128,22 @@ export function unpackedTreeRefusal(root: string): string | undefined {
 /** The host's node operations: one at a time, each logged. */
 export class NodeOps {
   private busy = false
+  private readonly readHostPackageDrift: () => HostPackageDriftReading
+  private readonly readOrphanSubprocess: () => OrphanSubprocessReading
 
   /**
    * @param paths - the running package root and the node-ops directory.
    * @param now - the clock.
    */
-  constructor(private readonly paths: NodeOpsPaths, private readonly now: () => Date = () => new Date()) {}
+  constructor(private readonly paths: NodeOpsPaths, private readonly now: () => Date = () => new Date()) {
+    if (paths.hostPackageDrift !== undefined) {
+      this.readHostPackageDrift = paths.hostPackageDrift
+    } else {
+      const running = captureRunningHost()
+      this.readHostPackageDrift = () => checkHostPackageDrift(running)
+    }
+    this.readOrphanSubprocess = paths.orphanSubprocess ?? (() => checkOrphanSubprocessScopes())
+  }
 
   private get backups(): string { return join(this.paths.dir, 'backups') }
   /** #936: the profile declaration saved with each backup, by backup id. */
@@ -213,6 +232,9 @@ export class NodeOps {
       ok: true, package: OWN_PACKAGE, version, installed: this.refusal() === undefined, pid: process.pid,
       startedAt: new Date(Date.now() - process.uptime() * 1000).toISOString(), node: process.version, platform: process.platform,
       busy: this.busy, backups: this.listBackups(), last, declaration: this.declarationWithMarker(version),
+      hostPackage: this.readHostPackageDrift(),
+      ...(this.paths.sessionLogHealth !== undefined ? { sessionLogs: (() => { try { return this.paths.sessionLogHealth!() } catch { return undefined } })() } : {}),
+      orphanSubprocess: this.readOrphanSubprocess(),
     }
   }
 

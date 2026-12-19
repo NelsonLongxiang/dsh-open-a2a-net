@@ -20,13 +20,30 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Context } from '@deepseek-ai/cordis'
 import type WebServer from '@deepseek-ai/dsh-host-webserver'
-import type { DoctorMissRow } from '../net-doctor.ts'
+import { parseCheckCliHandles, type DoctorMissRow, type TargetCliCheckRow } from '../net-doctor.ts'
+import type { A2aPeerCard } from '../types.ts'
 import type { OriginClaimResult } from './wire.ts'
+import { registerFace } from './route-policy.ts'
 
 /** Checks per source address in a sliding minute, and how many addresses the limiter remembers. */
 export const LINK_CHECKS_PER_MINUTE = 30
 const SOURCES_MAX = 1024
 const BODY_MAX = 4096
+
+/**
+ * #282 S1: one next step for each refusal of the two doctor faces that names its cause. The link-check 404 is not among
+ * them: it stays one bare answer, so that no refusal there says why, or that the face is there at all.
+ * @param code - the refusal's code.
+ * @returns the step to take.
+ */
+export function netDoctorRefusalNext(code: string): string {
+  switch (code) {
+    case 'method': return 'read this face with GET; add ?peer=<one of this host\'s configured peer URLs> to also ask that peer how it sees this host'
+    case 'peer-unknown': return 'pass peer exactly as it is written in this host\'s configured peers, or leave it out to read this host\'s own report'
+    case 'rate-limited': return 'wait a minute before asking again from this address; resending at once will be refused again'
+    default: return 'read the error in this reply, correct it and resend'
+  }
+}
 
 export interface NetDoctorFaceDeps {
   readonly ctx: Context
@@ -34,7 +51,15 @@ export interface NetDoctorFaceDeps {
   /** This host's own report (built from live config, the home file and the recent-refusal rings). */
   readonly report: () => Record<string, unknown>
   /** The double-sided half this host initiates: ask one configured peer how it sees us (src/index.ts linkCheckPeer). */
-  readonly linkCheck?: (peer: string) => Promise<Record<string, unknown>>
+  readonly linkCheck?: (peer: string, options?: { readonly checkCli?: boolean }) => Promise<Record<string, unknown>>
+  /** #57 S3: read-only target-host evaluation of CLI handles owned by the verified caller peer (never mutates state). */
+  readonly checkCli?: (args: {
+    readonly handles: readonly string[]
+    readonly caller: string
+    readonly callerUrl: string
+    readonly signerKey: string
+    readonly card?: A2aPeerCard
+  }) => Promise<readonly TargetCliCheckRow[]>
   /** Step 2: the key check that makes no request (apiKey, or the link key matching the declared caller origin). */
   readonly keyPrecheck: (req: IncomingMessage) => boolean
   /** Step 3: whether the declared caller URL is already one of this host's peers (no request). */
@@ -63,28 +88,29 @@ export function registerNetDoctorFaces(webServer: WebServer, d: NetDoctorFaceDep
     hits.set(source, [...recent, at])
     return true
   }
+  const refuse = (res: ServerResponse, status: number, code: string, error: string): void => json(res, status, { ok: false, code, error, next: netDoctorRefusalNext(code) })
   // One answer for every refusal that is not a rate limit: a probe learns neither that the face exists for it nor which gate failed.
   const notFound = (res: ServerResponse): void => json(res, 404, { ok: false, error: 'not found' })
 
-  ctx_effect(d.ctx, () => webServer.register({
+  ctx_effect(d.ctx, () => registerFace(webServer, {
     kind: 'exact',
     path: '/__dsh_a2a/net-doctor',
     handler: d.controlRoute((req: IncomingMessage, res: ServerResponse) => {
-      if (req.method !== 'GET') { json(res, 405, { ok: false, error: 'GET is the only method on this face' }); return }
+      if (req.method !== 'GET') { refuse(res, 405, 'method', 'GET is the only method on this face'); return }
       const peer = new URL(req.url ?? '/', 'http://x').searchParams.get('peer') ?? ''
       if (peer === '') { json(res, 200, { ok: true, ...d.report() }); return }
       // Only a peer this host already has: the doctor is not a way to make this host call an arbitrary URL.
-      if (d.linkCheck === undefined || !d.peerConfigured(peer)) { json(res, 400, { ok: false, error: 'peer must be one of this host peers' }); return }
-      d.linkCheck(peer).then(peerCheck => json(res, 200, { ok: true, ...d.report(), peerCheck }), (error: unknown) => json(res, 200, { ok: true, ...d.report(), peerCheck: { status: 'error', error: error instanceof Error ? error.message : String(error) } }))
+      if (d.linkCheck === undefined || !d.peerConfigured(peer)) { refuse(res, 400, 'peer-unknown', 'peer must be one of this host peers'); return }
+      d.linkCheck(peer, { checkCli: true }).then(peerCheck => json(res, 200, { ok: true, ...d.report(), peerCheck }), (error: unknown) => json(res, 200, { ok: true, ...d.report(), peerCheck: { status: 'error', error: error instanceof Error ? error.message : String(error) } }))
     }),
   }), 'a2a: net doctor face')
 
-  ctx_effect(d.ctx, () => webServer.register({
+  ctx_effect(d.ctx, () => registerFace(webServer, {
     kind: 'exact',
     path: '/a2a/link-check',
     handler: async (req: IncomingMessage, res: ServerResponse) => {
       if (req.method !== 'POST') { notFound(res); return }
-      if (!takeCheck(req.socket.remoteAddress ?? 'unknown')) { json(res, 429, { ok: false, error: 'rate-limited' }); return }
+      if (!takeCheck(req.socket.remoteAddress ?? 'unknown')) { refuse(res, 429, 'rate-limited', 'rate-limited'); return }
       if (!d.keyPrecheck(req)) { notFound(res); return }
       const declared = String(req.headers['x-a2a-caller-url'] ?? '')
       if (declared === '' || !d.peerConfigured(declared)) { notFound(res); return }
@@ -100,6 +126,36 @@ export function registerNetDoctorFaces(webServer: WebServer, d: NetDoctorFaceDep
       if (!claim.ok || claim.cli === true || claim.bound !== true || claim.bodyBound !== true) { notFound(res); return }
       if (!await d.peerKeyAdmits(req, rawBody)) { notFound(res); return }
       const mine = (name: string): boolean => name === claim.caller || name.startsWith(claim.caller + '/')
+      // #838 S2d & #57 S3: parse optional body-bound signed fields (`bilateral`, `checkCli`) only after all peer gates pass.
+      let bilateral = false
+      let requestedCli: readonly string[] = []
+      if (rawBody.length > 0) {
+        try {
+          const parsedBody = JSON.parse(Buffer.from(rawBody).toString('utf8')) as { bilateral?: unknown; checkCli?: unknown } | null
+          if (parsedBody !== null && typeof parsedBody === 'object') {
+            bilateral = parsedBody.bilateral === true
+            requestedCli = parseCheckCliHandles(parsedBody.checkCli)
+          }
+        } catch { /* non-JSON body stays single-direction */ }
+      }
+      let reverse: Record<string, unknown> | undefined
+      if (bilateral && d.linkCheck !== undefined) {
+        try {
+          reverse = await d.linkCheck(claim.callerUrl, { checkCli: false })
+        } catch (error) {
+          reverse = { status: 'error', peer: claim.callerUrl, error: error instanceof Error ? error.message : String(error) }
+        }
+      }
+      let cliChecks: readonly TargetCliCheckRow[] | undefined
+      if (requestedCli.length > 0 && d.checkCli !== undefined) {
+        cliChecks = await d.checkCli({
+          handles: requestedCli,
+          caller: claim.caller,
+          callerUrl: claim.callerUrl,
+          signerKey: typeof claim.card?.publicKey === 'string' ? claim.card.publicKey : '',
+          ...(claim.card !== undefined ? { card: claim.card } : {}),
+        })
+      }
       json(res, 200, {
         ok: true,
         you: {
@@ -111,6 +167,8 @@ export function registerNetDoctorFaces(webServer: WebServer, d: NetDoctorFaceDep
           audienceMisses: d.boundMisses().filter(row => row.caller === claim.caller).map(row => ({ audience: row.audience, count: row.count, lastAt: row.lastAt })),
           pinnedCliHomes: d.pinnedCliHomes().filter(([handle]) => mine(handle)).map(([handle, home]) => ({ handle, home })),
         },
+        ...(reverse !== undefined ? { reverse } : {}),
+        ...(cliChecks !== undefined ? { cliChecks } : {}),
       })
     },
   }), 'a2a: link-check face')

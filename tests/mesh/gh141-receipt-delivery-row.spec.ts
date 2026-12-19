@@ -49,7 +49,7 @@ const owed = async (n: MeshNode): Promise<unknown[]> => (await state(n)).tasks.m
 async function pair(modeA: 'off' | 'observe' | 'enforce' = 'enforce', modeB = modeA, extra: Record<string, unknown> = {}): Promise<{ A: MeshNode; B: MeshNode }> {
   const pA = await reservePort(); const pB = await reservePort()
   // Settlement-chain tests isolate debt/receipt roles; their hand-built pair has no operator team link.
-  const base = { team: 'dsh', sessionNodes: true, teamScopeRouting: false, teamScopeInfo: false, ...extra }
+  const base = { team: 'dsh', sessionNodes: true, teamScope: false, ...extra }
   const A = await bootNode({ ...base, settlementAuth: modeA, name: 'A', session: 'hostA', agentId: A_ID, port: pA, peers: [`http://127.0.0.1:${pB}`], home: tmpHome() } as any)
   const B = await bootNode({ ...base, settlementAuth: modeB, name: 'B', session: 'hostB', agentId: B_ID, port: pB, peers: [`http://127.0.0.1:${pA}`], home: tmpHome() } as any)
   expect((await postJson(A.baseUrl, '/__dsh_a2a/join', { id: A_ID })).status).toBe(200)

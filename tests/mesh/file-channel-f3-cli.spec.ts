@@ -14,7 +14,7 @@ import { createHash, createPrivateKey } from 'node:crypto'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { bootNode, reservePort, steerText, tmpHome } from './harness.ts'
+import { bootNode, steerText, tmpHome } from './harness.ts'
 import { signCard } from '../../src/card.ts'
 
 const CLI = join(process.cwd(), 'cli', 'a2a.mjs')
@@ -108,8 +108,87 @@ describe('#91 F3 — a2a file send / file fetch (real CLI, real host)', () => {
     } finally { await a.dispose(); sink.closeAllConnections(); await new Promise<void>(resolve => sink.close(() => resolve())) }
   }, 30_000)
 
+  type Stage = { status: number; body: Record<string, unknown> }
+  async function stageOnce(stage: Stage, key?: string): Promise<{ result: Awaited<ReturnType<typeof runCli>>; requests: string[]; dir: string }> {
+    const requests: string[] = []
+    const server = createServer((req, res) => {
+      requests.push(req.url ?? '')
+      req.resume()
+      req.on('end', () => { res.writeHead(stage.status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(stage.body)) })
+    })
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    const dir = mkdtempSync(join(tmpdir(), 'a2a-stage-refusal-'))
+    const path = join(dir, 'example.txt')
+    writeFileSync(path, 'sample')
+    const env = { HOME: dir, A2A_CLI_HOME: dir, A2A_HOME: 'http://127.0.0.1:' + String((server.address() as AddressInfo).port), ...(key !== undefined ? { A2A_KEY: key } : {}) }
+    try {
+      expect((await runCli(['init', 'ops-cli', '--uuid', 'a1b2c3d4e5f60718'], env)).code).toBe(0)
+      const result = await runCli(['file', 'send', path, 'dsh/01234567'], env)
+      return { result, requests, dir }
+    } finally {
+      server.closeAllConnections()
+      await new Promise<void>(resolve => server.close(() => resolve()))
+    }
+  }
+
+  const keyed = { ok: false, error: 'unauthorized: X-API-Key required (apiKey is configured)', next: 'configure this CLI with the home host apiKey (A2A_KEY or --key) and retry' }
+  it.each([
+    { name: 'the real 401 text', stage: { status: 401, body: keyed }, key: undefined, reason: 'X-API-Key required', next: keyed.next, hint: 'set $A2A_KEY (or pass --key)' },
+    { name: 'a 401 with a refused key', stage: { status: 401, body: keyed }, key: 'wrong-key', reason: 'X-API-Key required', next: keyed.next, hint: 'the key was refused: check $A2A_KEY / --key' },
+    { name: 'the real 507 capacity text', stage: { status: 507, body: { ok: false, code: 'full', error: 'blob store is full', next: 'run `a2a-net file grants --json` with this same identity, revoke unused grants with `a2a-net file revoke <sha256> <to>`; operator grants from the control face must be revoked by that operator, or wait for expiry' } }, key: undefined, reason: 'blob store is full', next: 'run `a2a-net file grants --json`', hint: '' },
+    { name: 'a 403', stage: { status: 403, body: { ok: false, reason: 'staging refused', next: 'Choose a different recipient.' } }, key: undefined, reason: 'staging refused', next: 'Choose a different recipient.', hint: '' },
+    { name: 'a 409', stage: { status: 409, body: { ok: false, reason: 'staging refused', next: 'Choose a different recipient.' } }, key: undefined, reason: 'staging refused', next: 'Choose a different recipient.', hint: '' },
+  ])('#282 file send keeps the host reason and one next on $name', async ({ stage, key, reason, next, hint }) => {
+    const { result, requests } = await stageOnce(stage, key)
+    expect(result.code).toBe(1)
+    expect(result.stderr).toContain(reason)
+    expect(result.stderr).toContain('[file send] next: ' + next)
+    expect(result.stderr.match(/next:/g)).toHaveLength(1)
+    if (hint !== '') expect(result.stderr).toContain(hint)
+    expect(result.stderr).not.toContain('upgrade')
+    expect(requests).toEqual(['/a2a/blob-stage'])
+  })
+
+  it.each([
+    { name: 'a 401 without next', status: 401, body: {} },
+    { name: 'a 403 without next', status: 403, body: { ok: false } },
+  ])('#282 file send falls back to the key hint on $name', async ({ status, body }) => {
+    const { result, requests } = await stageOnce({ status, body })
+    expect(result.code).toBe(1)
+    expect(result.stderr).toContain('host http://127.0.0.1:')
+    expect(result.stderr).toContain(String(status))
+    expect(result.stderr).toContain('set $A2A_KEY (or pass --key)')
+    expect(result.stderr).not.toContain('next:')
+    expect(requests).toEqual(['/a2a/blob-stage'])
+  })
+
+  it('#282 file send reports an upgrade only when the signed and the control stage faces are both missing', async () => {
+    const requests: string[] = []
+    const server = createServer((req, res) => {
+      requests.push(req.url ?? '')
+      req.resume()
+      req.on('end', () => { res.writeHead(404, { 'Content-Type': 'application/json' }); res.end('{}') })
+    })
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    const dir = mkdtempSync(join(tmpdir(), 'a2a-stage-missing-'))
+    const path = join(dir, 'example.txt')
+    writeFileSync(path, 'sample')
+    const env = { HOME: dir, A2A_CLI_HOME: dir, A2A_HOME: 'http://127.0.0.1:' + String((server.address() as AddressInfo).port) }
+    try {
+      expect((await runCli(['init', 'ops-cli', '--uuid', 'a1b2c3d4e5f60718'], env)).code).toBe(0)
+      const missing = await runCli(['file', 'send', path, 'dsh/01234567'], env)
+      expect(missing.code).toBe(1)
+      expect(missing.stderr).toContain('upgrade the home host')
+      expect(missing.stderr).not.toContain('next:')
+      expect(requests.map(u => u.split('?')[0])).toEqual(['/a2a/blob-stage', '/__dsh_a2a/blob'])
+    } finally {
+      server.closeAllConnections()
+      await new Promise<void>(resolve => server.close(() => resolve()))
+    }
+  })
+
   it('send stages and routes one message of references; fetch pulls it back from the home host, checked and saved', async () => {
-    const a = await bootNode({ name: 'A', session: 'mesh-f3', team: 'dsh', sessionNodes: true, port: await reservePort(), home: tmpHome() })
+    const a = await bootNode({ name: 'A', session: 'mesh-f3', team: 'dsh', sessionNodes: true, home: tmpHome() })
     try {
       expect((await post(`${a.baseUrl}/__dsh_a2a/join`, { id: 'session-0123456789abcdef' })).ok).not.toBe(false)
       const HOME = mkdtempSync(join(tmpdir(), 'a2a-f3-'))
@@ -159,7 +238,7 @@ describe('#91 F3 — a2a file send / file fetch (real CLI, real host)', () => {
   }, 120_000)
 
   it('file grants / file revoke: each CLI identity sees and revokes only its own grants on its home host', async () => {
-    const a = await bootNode({ name: 'A', session: 'mesh-grants', team: 'dsh', sessionNodes: true, port: await reservePort(), home: tmpHome() })
+    const a = await bootNode({ name: 'A', session: 'mesh-grants', team: 'dsh', sessionNodes: true, home: tmpHome() })
     try {
       expect((await post(`${a.baseUrl}/__dsh_a2a/join`, { id: 'session-0123456789abcdef' })).ok).not.toBe(false)
       const identity = async (name: string, uuid: string) => {

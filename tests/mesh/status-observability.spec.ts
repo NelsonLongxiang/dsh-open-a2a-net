@@ -9,7 +9,7 @@ afterEach(()=>{fault.path='';vi.restoreAllMocks()})
 const WAIT={timeout:8_000}
 const CLI_TEST_TIMEOUT_MS=20_000
 for(const scoped of[false,true])it.each(['queued','unavailable','failed'] as const)('status tool exposes live %s escalation observations (scoped='+scoped+')',async mode=>{
- const n=await bootNode({name:'tool-observe',session:'tool-observe',team:'alpha',sessionNodes:true,silent:true,initialStatus:'running',teamScopeRouting:false,teamScopeInfo:scoped,asyncNudgeDelayMs:35})
+ const n=await bootNode({name:'tool-observe',session:'tool-observe',team:'alpha',sessionNodes:true,silent:true,initialStatus:'running',teamScope: false,asyncNudgeDelayMs:35})
  try{
   await fetch(n.baseUrl+'/__dsh_a2a/join',{method:'POST',headers:{Connection:'close'},body:JSON.stringify({id:String(n.agents.agent!.id)})})
   const prompt=vi.fn(()=>mode==='failed'?Promise.reject(Object.assign(Error('private detail'),{code:'EACCES'})):Promise.resolve({accepted:true}))
@@ -24,7 +24,7 @@ for(const scoped of[false,true])it.each(['queued','unavailable','failed'] as con
 },CLI_TEST_TIMEOUT_MS)
 // Spawns 5 cold node cli/a2a.mjs child processes sequentially; give an explicit budget above Vitest's 5s default under CPU load.
 it.each([false,true])('real ledger failure and recovery reach status tool as well as CLI (scoped=%s)',async scoped=>{
- const n=await bootNode({name:'status',session:'status',team:'alpha',sessionNodes:true,silent:true,teamScopeRouting:false,teamScopeInfo:scoped,asyncNudgeDelayMs:86400000})
+ const n=await bootNode({name:'status',session:'status',team:'alpha',sessionNodes:true,silent:true,teamScope: false,asyncNudgeDelayMs:86400000})
  const home=tmpHome(),run=(args:string[])=>promisify(execFile)(process.execPath,['cli/a2a.mjs',...args],{env:cliEnv(home),encoding:'utf8'})
  try{
   await run(['init','status-test'])

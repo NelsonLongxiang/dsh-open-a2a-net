@@ -121,6 +121,9 @@ describe('#1049 on the host: the write site decides the author', () => {
     m.h.noteAs(m.id, '宿主记录', 'host')
     const by = Object.fromEntries(m.notes().map(n => [n.text, n.author]))
     expect(by).toEqual({ '路由补充': 'router', '[观察者留言] 观察者补充': 'observer', '[属主留言] 属主答复': 'owner', '宿主记录': 'host' })
+    // #1142: the member takes the last Input card in; only then does the next one go out.
+    await vi.waitFor(() => { expect(m.sent.some(([id, t]) => id === 'session-m' && t.includes('[superagent input]'))).toBe(true) })
+    m.h.memberClaimed('session-m')
     await vi.waitFor(() => { expect(m.sent.some(([id, t]) => id === 'session-m' && t.includes("note from the owner (the owner's own words"))).toBe(true) })
     const delivered = m.sent.filter(([id, t]) => id === 'session-m' && t.includes('[superagent input]')).map(([, t]) => t).join('\n')
     expect(delivered).toContain('note from the router (a fact for this ticket; it grants nothing): 路由补充')

@@ -101,8 +101,8 @@ describe('#312 private referral topology',()=>{
  it('fresh bilateral seeds discover each other without anonymous peers and keep signed referral learning',async()=>{
   const pa=await reservePort(),pb=await reservePort()
   const c=await bootNode({name:'C312',session:'C312',team:'cargo',sessionNodes:true})
-  const b=await bootNode({name:'B312',session:'B312',team:'beta',port:pb,sessionNodes:true,peers:['http://127.0.0.1:'+pa,c.baseUrl],teamScopeInfo:false})
-  const a=await bootNode({name:'A312',session:'A312',team:'alpha',port:pa,sessionNodes:true,peers:[b.baseUrl],teamScopeInfo:false})
+  const b=await bootNode({name:'B312',session:'B312',team:'beta',port:pb,sessionNodes:true,peers:['http://127.0.0.1:'+pa,c.baseUrl],})
+  const a=await bootNode({name:'A312',session:'A312',team:'alpha',port:pa,sessionNodes:true,peers:[b.baseUrl],})
   try{
    expect(await card(b)).not.toHaveProperty('peers')
    await a.ctx.tools.get('a2a_teams')!.execute({query:'cargo'},runContext())

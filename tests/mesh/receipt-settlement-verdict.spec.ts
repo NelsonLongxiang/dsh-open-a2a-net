@@ -7,7 +7,7 @@
  */
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
 import { generateKeyPairSync, sign as edSign, type KeyObject } from 'node:crypto'
-import { bootNode, postJson, reservePort, runContext, type MeshNode } from './harness.ts'
+import { bootNode, postJson, runContext, signedCliDepositAction, type MeshNode } from './harness.ts'
 import { signCard } from '../../src/card.ts'
 import { formatReceipt } from '../../src/receipt.ts'
 
@@ -33,11 +33,11 @@ const send = async (node: MeshNode, from: Id, team: string, taskId: string, mess
 }
 type Row = { task_id?: string; receipt_for?: string; settlement?: string; settlement_reason?: string }
 const rowFor = async (node: MeshNode, id: Id, transport: string): Promise<Row | undefined> =>
-  ((await (await postJson(node.baseUrl, '/__dsh_a2a/cli-deposit', { action: 'inbox', handle: handleOf(id) })).json()) as { mail: Row[] }).mail.find(m => m.task_id === transport)
+  ((await (await postJson(node.baseUrl, '/__dsh_a2a/cli-deposit', signedCliDepositAction(id.key, 'inbox', handleOf(id)))).json()) as { mail: Row[] }).mail.find(m => m.task_id === transport)
 
 describe('#881 v2 B2: the ledger verdict on each receipt row (real host)', () => {
   it('wire: the owed identity settles; a stranger, an unknown task and a second settler are none; the owner\'s replay stays settled', async () => {
-    const a = await bootNode({ name: 'A', session: 'mesh-verdict-wire', team: 'dsh', sessionNodes: true, port: await reservePort() })
+    const a = await bootNode({ settlementAuth: 'observe', name: 'A', session: 'mesh-verdict-wire', team: 'dsh', sessionNodes: true })
     try {
       for (const id of [CALLER, OWER, STRANGER]) await deposit(a, id, id === OWER)
       expect((await send(a, CALLER, handleOf(OWER), 'v-1')).body).toMatchObject({ task_status: 'TASK_STATE_DELIVERED' })
@@ -63,18 +63,18 @@ describe('#881 v2 B2: the ledger verdict on each receipt row (real host)', () =>
   }, 90_000)
 
   it('local: a receipt routed in-process into a CLI mailbox carries the verdict; one for a task not owed here is none', async () => {
-    const a = await bootNode({ name: 'A', session: 'mesh-verdict-local', team: 'dsh', sessionNodes: true, teamScopeRouting: false, port: await reservePort(), reply: () => '' })
+    const a = await bootNode({ settlementAuth: 'observe', name: 'A', session: 'mesh-verdict-local', team: 'dsh', sessionNodes: true, teamScope: false, reply: () => '' })
     try {
       await deposit(a, CALLER, false)
       const route = a.ctx.tools.get('a2a_route')!
       const unknown = await route.execute({ team: handleOf(CALLER), message: '[A2A receipt] task l-404 done' }, runContext()) as { ok?: boolean; task_id?: string }
       expect(unknown.ok, JSON.stringify(unknown)).toBe(true)
-      const box = ((await (await postJson(a.baseUrl, '/__dsh_a2a/cli-deposit', { action: 'inbox', handle: handleOf(CALLER) })).json()) as { mail: Row[] }).mail
+      const box = ((await (await postJson(a.baseUrl, '/__dsh_a2a/cli-deposit', signedCliDepositAction(CALLER.key, 'inbox', handleOf(CALLER)))).json()) as { mail: Row[] }).mail
       const row = box.find(m => m.receipt_for === 'l-404')
       expect(row).toMatchObject({ settlement: 'none', settlement_reason: 'not-owed' })
       // A plain local delivery is not a receipt: no verdict.
       await route.execute({ team: handleOf(CALLER), message: 'plain local note' }, runContext())
-      const plain = ((await (await postJson(a.baseUrl, '/__dsh_a2a/cli-deposit', { action: 'inbox', handle: handleOf(CALLER) })).json()) as { mail: Array<Row & { text: string }> }).mail.find(m => m.text.includes('plain local note'))
+      const plain = ((await (await postJson(a.baseUrl, '/__dsh_a2a/cli-deposit', signedCliDepositAction(CALLER.key, 'inbox', handleOf(CALLER)))).json()) as { mail: Array<Row & { text: string }> }).mail.find(m => m.text.includes('plain local note'))
       expect(plain).toBeDefined()
       expect(plain).not.toHaveProperty('settlement')
     } finally {
@@ -86,7 +86,7 @@ describe('#881 v2 B2: the ledger verdict on each receipt row (real host)', () =>
 describe('#884 review: interim receipts are judged too, and a late answer to an ended task is never settled (real host)', () => {
   const TARGET = 'dsh/01234567'
   async function forgery(settlementAuth: 'observe' | 'enforce') {
-    const a = await bootNode({ name: 'A', session: `mesh-verdict-forge-${settlementAuth}`, team: 'dsh', sessionNodes: true, teamScopeRouting: true, settlementAuth, port: await reservePort(), reply: () => '' })
+    const a = await bootNode({ name: 'A', session: `mesh-verdict-forge-${settlementAuth}`, team: 'dsh', sessionNodes: true, teamScope: true, settlementAuth, reply: () => '' })
     expect((await postJson(a.baseUrl, '/__dsh_a2a/join', { id: 'session-0123456789abcdef' })).status).toBe(200)
     const ops = ident('ops-cli', 'aaaaaaaaaaaaaaaa'), evil = ident('evil-cli', 'bbbbbbbbbbbbbbbb')
     for (const id of [ops, evil]) await deposit(a, id, false)
@@ -117,7 +117,7 @@ describe('#884 review: interim receipts are judged too, and a late answer to an 
   }, 90_000)
 
   it('local: a late final receipt for an abandoned task is refused (task-ended), never settled', async () => {
-    const a = await bootNode({ name: 'A', session: 'mesh-verdict-late', team: 'dsh', sessionNodes: true, teamScopeRouting: false, port: await reservePort(), reply: () => '' })
+    const a = await bootNode({ settlementAuth: 'observe', name: 'A', session: 'mesh-verdict-late', team: 'dsh', sessionNodes: true, teamScope: false, reply: () => '' })
     try {
       expect((await postJson(a.baseUrl, '/__dsh_a2a/join', { id: 'session-0123456789abcdef' })).status).toBe(200)
       await deposit(a, CALLER, false)
@@ -125,7 +125,7 @@ describe('#884 review: interim receipts are judged too, and a late answer to an 
       expect((await postJson(a.baseUrl, '/__dsh_a2a/tasks/abandon', { task_id: 'direct-b2000001' })).status).toBe(200)
       const routed = await a.ctx.tools.get('a2a_route')!.execute({ team: handleOf(CALLER), message: formatReceipt('direct-b2000001', 'late result', { outcome: 'completed' }) }, runContext()) as { ok?: boolean }
       expect(routed.ok, JSON.stringify(routed)).toBe(true)
-      const box = ((await (await postJson(a.baseUrl, '/__dsh_a2a/cli-deposit', { action: 'inbox', handle: handleOf(CALLER) })).json()) as { mail: Row[] }).mail
+      const box = ((await (await postJson(a.baseUrl, '/__dsh_a2a/cli-deposit', signedCliDepositAction(CALLER.key, 'inbox', handleOf(CALLER)))).json()) as { mail: Row[] }).mail
       expect(box.find(m => m.receipt_for === 'direct-b2000001')).toMatchObject({ settlement: 'refused', settlement_reason: 'task-ended' })
     } finally { await a.dispose() }
   }, 90_000)
@@ -133,7 +133,7 @@ describe('#884 review: interim receipts are judged too, and a late answer to an 
 
 describe('#884 review B3: a revival of a dead-lettered row by its owing identity is settled (real host)', () => {
   it('the owed row goes dead with the stale sweep; the owing identity\'s final receipt revives and settles it', async () => {
-    const a = await bootNode({ name: 'A', session: 'mesh-verdict-dead', team: 'dsh', sessionNodes: true, taskStaleTtlMs: 1500, port: await reservePort() })
+    const a = await bootNode({ settlementAuth: 'observe', name: 'A', session: 'mesh-verdict-dead', team: 'dsh', sessionNodes: true, taskStaleTtlMs: 1500 })
     try {
       for (const id of [CALLER, OWER]) await deposit(a, id, id === OWER)
       expect((await send(a, CALLER, handleOf(OWER), 'v-dead-1')).body).toMatchObject({ task_status: 'TASK_STATE_DELIVERED' })

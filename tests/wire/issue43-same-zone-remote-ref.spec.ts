@@ -57,7 +57,7 @@ async function mount(canvas: Array<{ name: string; members: string[] }>, joined:
     flushTimeoutMs: 300_000,
     announce: false,
     agentName: 'i43 node',
-    teamScopeRouting: true,
+    teamScope: true,
     peers: [],
     delegates: [],
     sessionNodes: true,

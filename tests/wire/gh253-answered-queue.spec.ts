@@ -13,7 +13,7 @@ const post = async (n: MeshNode, path: string, body: unknown): Promise<any> => a
 const state = async (n: MeshNode): Promise<any> => await fetch(n.baseUrl + '/__dsh_a2a/state').then(r => r.json())
 async function setup(extra: Record<string, unknown> = {}) {
   vi.stubGlobal('WebSocket', function () { throw Error('no socket') })
-  const n = await bootNode({ name: 'target', session: 'answered-queue', team: 'dsh', sessionNodes: true, settlementAuth: 'enforce', teamScopeRouting: true, ...extra } as never)
+  const n = await bootNode({ name: 'target', session: 'answered-queue', team: 'dsh', sessionNodes: true, settlementAuth: 'enforce', teamScope: true, ...extra } as never)
   nodes.push(n)
   const agent = n.agents.agent! as any
   agent.steer = (payload: any) => { n.steered.push(payload); agent.session.events.push({ type: 'user/message', data: { content: typeof payload === 'string' ? [{ type: 'text', text: payload }] : payload.content } }) }
@@ -34,7 +34,7 @@ async function setup(extra: Record<string, unknown> = {}) {
 describe('#253 answered work is not queued, but remains owed', () => {
   it('#282 S1: a model a2a_route into a full queue returns -32009 with one next step', async () => {
     // Scope routing off: this case targets the queue gate on the model-tool path, not the scope gate.
-    const { n, agent, dispatch } = await setup({ teamScopeRouting: false })
+    const { n, agent, dispatch } = await setup({ teamScope: false })
     for (let i = 0; i < 3; i++) expect((await dispatch('next-' + i)).delivered).toBe(true)
     const other = { id: SessionId('session-8888888811112222'), session: { events: [] }, steer() {} } as unknown as Agent
     n.agents.roots = () => [agent, other]

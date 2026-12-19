@@ -34,6 +34,98 @@ export interface ActionOpHelp {
   readonly example?: Record<string, unknown>
 }
 
+const MAX_PARAM_SCHEMA_DEPTH = 16
+
+function isSchemaRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function matchesSchemaType(value: unknown, expected: string): boolean {
+  switch (expected) {
+    case 'string': return typeof value === 'string'
+    case 'boolean': return typeof value === 'boolean'
+    case 'number': return typeof value === 'number' && Number.isFinite(value)
+    case 'integer': return typeof value === 'number' && Number.isInteger(value)
+    case 'array': return Array.isArray(value)
+    case 'object': return value !== null && typeof value === 'object' && !Array.isArray(value)
+    case 'null': return value === null
+    default: return true
+  }
+}
+
+function validateSchemaNode(value: unknown, schema: Record<string, unknown>, path: string, depth: number): string | undefined {
+  if (depth > MAX_PARAM_SCHEMA_DEPTH) {
+    return `parameter "${path || 'params'}" exceeds maximum nesting depth`
+  }
+  const typeSpec = schema.type
+  if (typeof typeSpec === 'string') {
+    if (!matchesSchemaType(value, typeSpec)) {
+      return `parameter "${path || 'params'}" must be ${typeSpec}`
+    }
+  } else if (Array.isArray(typeSpec)) {
+    const allowed = typeSpec.filter((t): t is string => typeof t === 'string')
+    if (allowed.length > 0 && !allowed.some(t => matchesSchemaType(value, t))) {
+      return `parameter "${path || 'params'}" must be ${allowed.join(' | ')}`
+    }
+  }
+  if (Array.isArray(schema.enum) && !schema.enum.includes(value)) {
+    return `parameter "${path || 'params'}" must be one of: ${schema.enum.map(String).join(', ')}`
+  }
+  if (Array.isArray(value) && isSchemaRecord(schema.items)) {
+    for (let i = 0; i < value.length; i += 1) {
+      const err = validateSchemaNode(value[i], schema.items, `${path}[${i}]`, depth + 1)
+      if (err !== undefined) return err
+    }
+    return undefined
+  }
+  if (isSchemaRecord(value)) {
+    const props = isSchemaRecord(schema.properties) ? schema.properties : undefined
+    if (Array.isArray(schema.required)) {
+      for (const req of schema.required) {
+        if (typeof req !== 'string') continue
+        if (!Object.prototype.hasOwnProperty.call(value, req) || value[req] === undefined) {
+          return `missing required parameter "${path ? `${path}.${req}` : req}"`
+        }
+      }
+    }
+    if (props !== undefined && schema.additionalProperties !== true) {
+      for (const key of Object.keys(value)) {
+        if (!Object.prototype.hasOwnProperty.call(props, key)) {
+          return `unexpected parameter "${path ? `${path}.${key}` : key}"`
+        }
+      }
+    }
+    if (props !== undefined) {
+      for (const key of Object.keys(value)) {
+        const child = value[key]
+        if (child === undefined) continue
+        if (!Object.prototype.hasOwnProperty.call(props, key)) continue
+        const propSchema = props[key]
+        if (isSchemaRecord(propSchema)) {
+          const err = validateSchemaNode(child, propSchema, path ? `${path}.${key}` : key, depth + 1)
+          if (err !== undefined) return err
+        }
+      }
+    }
+  }
+  return undefined
+}
+
+/**
+ * Validate `a2a` action `params` against the enrolled action's declared `requiredParams` and `paramsSchema` (#909 L3).
+ * Runs after authorization (never leaks parameter shapes to unauthorized callers) and before `ActionJournal.recordStart`
+ * (never taints the journal or crashes a legacy handler on missing/mistyped arguments).
+ */
+export function validateActionParams(params: Record<string, unknown>, help: ActionHelpSpec): string | undefined {
+  for (const req of help.requiredParams) {
+    if (!Object.prototype.hasOwnProperty.call(params, req) || params[req] === undefined) {
+      return `missing required parameter "${req}"`
+    }
+  }
+  if (!isSchemaRecord(help.paramsSchema)) return undefined
+  return validateSchemaNode(params, help.paramsSchema, '', 0)
+}
+
 export interface ActionHelpSpec {
   readonly summary: string
   readonly requiredParams: readonly string[]
@@ -56,8 +148,12 @@ export interface DispatchCallerContext {
   readonly granted?: readonly string[]
   readonly blocked?: readonly string[]
   readonly allowedMcpServers?: readonly string[]
+  /** #909 S3g: whether this exact session holds an active peer-channel grant (`peerMessageOf`; default false). */
+  readonly peerMessage?: boolean
   /** Real agent object forwarded untouched to the canonical handler (never replaced by parent session). */
   readonly agent?: unknown
+  /** Optional abort signal from the tool runtime, forwarded untouched to handlers that honor cancellation (e.g. `builder/issue-file`, `file/fetch`). */
+  readonly signal?: AbortSignal
   readonly transportName?: string
   readonly callId?: string
   readonly rootCallId?: string
@@ -89,6 +185,7 @@ export type DispatchOutcome =
     readonly kind: 'help'
     readonly identity: ActionIdentity
     readonly value: Record<string, unknown>
+    readonly presentationMeta?: Record<string, unknown>
   }
   | {
     readonly ok: true
@@ -102,6 +199,9 @@ export type DispatchOutcome =
     readonly kind: 'denied' | 'error'
     readonly code: string
     readonly error: string
+    /** Structured failure payload returned by an executed legacy action (preserved verbatim by the root tool). */
+    readonly value?: Record<string, unknown>
+    readonly presentationMeta?: Record<string, unknown>
     readonly identity: ActionIdentity
   }
 
@@ -110,6 +210,8 @@ export interface A2aToolDispatcherDeps {
   readonly identityRegistry?: ActionIdentityRegistry
   /** Optional custom authorization override; defaults to `canonicalCapabilityRefusal`. */
   readonly authorize?: (ctx: DispatchCallerContext, entry: CanonicalActionEntry, params?: unknown) => string | undefined
+  /** Optional host provenance resolver (`peerContentOf` / `outboundBodyMeta`) so journal & meta match legacy tools exactly. */
+  readonly resolveProvenance?: (legacyName: string, params: unknown, value: unknown, ok: boolean) => { readonly peerContent: boolean; readonly outboundBody: boolean }
 }
 
 /**
@@ -121,10 +223,12 @@ export class A2aToolDispatcher {
   readonly identityRegistry: ActionIdentityRegistry
   private readonly journal?: ActionJournal
   private readonly authorizeFn: (ctx: DispatchCallerContext, entry: CanonicalActionEntry, params?: unknown) => string | undefined
+  private readonly resolveProvenance?: A2aToolDispatcherDeps['resolveProvenance']
 
   constructor(deps: A2aToolDispatcherDeps = {}) {
     this.identityRegistry = deps.identityRegistry ?? new ActionIdentityRegistry()
     this.journal = deps.journal
+    this.resolveProvenance = deps.resolveProvenance
     this.authorizeFn = deps.authorize ?? ((ctx, entry, params) => canonicalCapabilityRefusal({
       role: ctx.role,
       entry,
@@ -133,6 +237,8 @@ export class A2aToolDispatcher {
       blocked: ctx.blocked,
       allowedMcpServers: ctx.allowedMcpServers,
       authenticatedSession: ctx.authenticated,
+      peerMessage: ctx.peerMessage === true,
+      ownSession: ctx.executorSession === undefined || ctx.authoritySession === undefined || ctx.executorSession === ctx.authoritySession,
     }))
   }
 
@@ -156,7 +262,11 @@ export class A2aToolDispatcher {
       if (this.authorizeFn(ctx, item.entry) !== undefined) continue
       out.push(item)
     }
-    return out.sort((a, b) => `${a.entry.domain}/${a.entry.action}`.localeCompare(`${b.entry.domain}/${b.entry.action}`))
+    return out.sort((a, b) => {
+      const left = `${a.entry.domain}/${a.entry.action}`
+      const right = `${b.entry.domain}/${b.entry.action}`
+      return left < right ? -1 : left > right ? 1 : 0
+    })
   }
 
   /**
@@ -165,6 +275,11 @@ export class A2aToolDispatcher {
    */
   shouldExposeRoot(ctx: DispatchCallerContext): boolean {
     return this.visibleEnrolledFor(ctx).length > 0
+  }
+
+  /** How many enrolled, available, authorized actions this caller may use now (S4w: the root is registered for it only above a floor). */
+  visibleActionCount(ctx: DispatchCallerContext): number {
+    return this.visibleEnrolledFor(ctx).length
   }
 
   private buildHelpResponse(
@@ -184,7 +299,7 @@ export class A2aToolDispatcher {
       const domainCounts = new Map<string, number>()
       for (const { entry } of visible) domainCounts.set(entry.domain, (domainCounts.get(entry.domain) ?? 0) + 1)
       const domains = [...domainCounts.entries()]
-        .sort(([a], [b]) => a.localeCompare(b))
+        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
         .map(([domain, actions]) => ({ domain, actions }))
       const payload = {
         ...header,
@@ -308,7 +423,31 @@ export class A2aToolDispatcher {
       if (!help.ok) {
         return { ok: false, kind: 'denied', code: help.code, error: help.error, identity }
       }
-      return { ok: true, kind: 'help', identity, value: help.value }
+      const journalSession = ctx.executorSession ?? ctx.authoritySession
+      if (this.journal !== undefined && journalSession !== undefined && journalSession !== '') {
+        try {
+          this.journal.recordStart(journalSession, identity)
+          this.journal.recordOutcome(journalSession, identity, { phase: 'settled', ok: true, peerContent: false })
+        } catch (error) {
+          return { ok: false, kind: 'error', code: 'journal-start-failed', error: `ActionJournal help barrier failed: ${String(error)}`, identity }
+        }
+      }
+      return {
+        ok: true,
+        kind: 'help',
+        identity,
+        value: help.value,
+        presentationMeta: {
+          a2aActionRef: {
+            formatVersion: ACTION_IDENTITY_FORMAT_VERSION,
+            dispatchContract: identity.dispatchContract,
+            executionId: identity.executionId,
+            kind: 'help',
+          },
+          a2aPeerContent: false,
+          a2aOutboundBody: false,
+        },
+      }
     }
 
     if (identity.kind !== 'action' || entry === undefined || parsed === undefined || !parsed.ok || parsed.kind !== 'action') {
@@ -326,6 +465,17 @@ export class A2aToolDispatcher {
     const refusal = this.authorizeFn(ctx, entry, parsed.params)
     if (refusal !== undefined) {
       return { ok: false, kind: 'denied', code: 'unauthorized', error: refusal, identity }
+    }
+
+    const paramError = validateActionParams(parsed.params, slot.handler.help)
+    if (paramError !== undefined) {
+      return {
+        ok: false,
+        kind: 'denied',
+        code: 'invalid-params',
+        error: `${paramError}; call a2a with domain="${entry.domain}", action="help", params={"action":"${entry.action}"}`,
+        identity,
+      }
     }
 
     const journalSession = ctx.executorSession ?? ctx.authoritySession
@@ -352,8 +502,11 @@ export class A2aToolDispatcher {
       return { ok: false, kind: 'error', code: 'handler-error', error: error instanceof Error ? error.message : String(error), identity }
     }
 
-    const peerContent = result.peerContent ?? (entry.peerContent === 'remote-capable' ? true : entry.peerContent === 'outbound-body' ? true : false)
-    const outboundBody = result.outboundBody ?? (entry.peerContent === 'outbound-body' && result.presentationMeta?.a2aOutboundBody === true)
+    const resolvedProv = this.resolveProvenance !== undefined
+      ? this.resolveProvenance(entry.legacyName, parsed.params, result.value, result.ok)
+      : undefined
+    const peerContent = result.peerContent ?? resolvedProv?.peerContent ?? (entry.peerContent === 'remote-capable' ? true : entry.peerContent === 'outbound-body' ? true : false)
+    const outboundBody = result.outboundBody ?? (result.presentationMeta?.a2aOutboundBody === true || resolvedProv?.outboundBody === true)
 
     if (this.journal !== undefined && journalSession !== undefined) {
       const outcomeFacts: ActionOutcomeFacts = {
@@ -392,11 +545,16 @@ export class A2aToolDispatcher {
     }
 
     if (!result.ok) {
+      const value = result.value !== null && typeof result.value === 'object' && !Array.isArray(result.value)
+        ? result.value as Record<string, unknown>
+        : undefined
       return {
         ok: false,
         kind: 'error',
         code: result.errorCode ?? 'action-failed',
         error: typeof result.value === 'string' ? result.value : JSON.stringify(result.value),
+        ...(value !== undefined ? { value } : {}),
+        presentationMeta,
         identity,
       }
     }

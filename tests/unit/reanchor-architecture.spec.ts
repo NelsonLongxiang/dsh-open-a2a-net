@@ -5,7 +5,7 @@
  */
 import { describe, expect, it } from 'vitest'
 import { createHash } from 'node:crypto'
-import { mapLine, parseHunks, reanchor } from '../../scripts/reanchor-architecture.mjs'
+import { lineCountOf, mapLine, parseHunks, reanchor } from '../../scripts/reanchor-architecture.mjs'
 
 const sha = (t: string): string => createHash('sha256').update(t).digest('hex')
 const F = 'src/demo.ts'
@@ -71,5 +71,70 @@ describe('reanchor', () => {
     const newText = ['// added', 'a', 'b', '  const target = 1', 'd', '  return target', 'f'].join('\n')
     const out = reanchor({ ...manifest, anchors: [manifest.anchors[0]] }, `${xml}${lookalike}`, new Map([[F, { hunks: [{ oldStart: 0, oldLen: 0, newLen: 1 }], text: newText }]]))
     expect(out.xml.endsWith(`<v value="x/${F}:4"/>`)).toBe(false)
+  })
+})
+describe('line-count labels in the diagram', () => {
+  const W = 'src/faces/wire.ts'
+  const cell = (text: string): string => `<v value="${text}"/>`
+  const noAnchors = { sourceCommit: 'x', anchors: [], sources: { [W]: 'stale' } }
+
+  it('lineCountOf counts the last line without a trailing newline and normalises CRLF', () => {
+    expect(lineCountOf('a\nb\n')).toBe(2)
+    expect(lineCountOf('a\nb')).toBe(2)
+    expect(lineCountOf('a\r\nb\r\n')).toBe(2)
+    expect(lineCountOf('')).toBe(0)
+  })
+
+  it('refreshes `basename N 行` of a changed file to its current length and reports the move', () => {
+    const xml = cell(`wire.ts 792 行：五面&#xa;${W}:283`)
+    const text = Array.from({ length: 1443 }, (_, i) => `line ${i}`).join('\n') + '\n' // 1443 lines
+    const out = reanchor(noAnchors, xml, new Map([[W, { hunks: [], text }]]))
+    expect(out.xml).toBe(cell(`wire.ts 1443 行：五面&#xa;${W}:283`))
+    expect(out.counts).toEqual([{ label: 'wire.ts 792 行', file: W, from: 792, to: 1443 }])
+    expect(out.manifest.sources[W]).toBe(sha(text))
+  })
+
+  it('leaves a label alone when its file is not among the changed ones', () => {
+    const other = 'src/faces/admin.ts'
+    const xml = cell(`admin.ts 969 行&#xa;wire.ts 792 行`)
+    const out = reanchor(noAnchors, xml, new Map([[W, { hunks: [], text: 'a\nb\nc\n' }]]))
+    expect(out.xml).toBe(cell(`admin.ts 969 行&#xa;wire.ts 3 行`))
+    expect(out.counts.map((c: { file: string }) => c.file)).toEqual([W])
+    void other
+  })
+
+  it('reports an ambiguous basename instead of guessing between two changed files', () => {
+    const A = 'src/a/wire.ts', B = 'src/b/wire.ts'
+    const xml = cell('wire.ts 100 行')
+    const out = reanchor({ ...noAnchors, sources: { [A]: '1', [B]: '2' } }, xml, new Map([[A, { hunks: [], text: 'a\nb\n' }], [B, { hunks: [], text: 'a\n' }]]))
+    expect(out.xml).toBe(xml)
+    expect(out.counts).toEqual([{ label: 'wire.ts 100 行', status: 'ambiguous', candidates: [A, B] }])
+  })
+
+  it('a label that is already right is neither rewritten nor reported', () => {
+    const xml = cell('wire.ts 3 行')
+    const out = reanchor(noAnchors, xml, new Map([[W, { hunks: [], text: 'a\nb\nc\n' }]]))
+    expect(out.xml).toBe(xml)
+    expect(out.counts).toEqual([])
+  })
+
+  it('a number in prose that is not a `basename N 行` label is never touched', () => {
+    const xml = cell('B2 已并：五 wire 面全迁 wire.ts（792 行）&#xa;限额 500 条')
+    const out = reanchor(noAnchors, xml, new Map([[W, { hunks: [], text: 'a\nb\n' }]]))
+    expect(out.xml).toBe(xml)
+    expect(out.counts).toEqual([])
+  })
+
+  it('a path:line anchor and the line-count label of the same file in one cell are both updated', () => {
+    const witness = 'export function register(): void {'
+    // old: the witness sat on line 3 of a 4-line file; new: four lines were prepended, so it sits on line 7 of an 8-line file
+    const manifest = { sourceCommit: 'x', sources: { [W]: 'stale' }, anchors: [{ page: 'p', cell: 'c6', ref: `${W}:3`, expect: witness }] }
+    const xml = cell(`wire.ts 4 行：五面&#xa;${W}:3`)
+    const moved = ['// a', '// b', '// c', '// d', '// e', '// f', witness, '}'].join('\n') + '\n'
+    const out = reanchor(manifest, xml, new Map([[W, { hunks: [{ oldStart: 0, oldLen: 0, newLen: 4 }], text: moved }]]))
+    expect(out.xml).toBe(cell(`wire.ts 8 行：五面&#xa;${W}:7`))
+    expect(out.moved.map((m: { to: string }) => m.to)).toEqual([`${W}:7`])
+    expect(out.misses).toEqual([])
+    expect(out.counts).toEqual([{ label: 'wire.ts 4 行', file: W, from: 4, to: 8 }])
   })
 })

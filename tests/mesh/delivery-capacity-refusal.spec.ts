@@ -27,7 +27,7 @@ function fullHome(): string {
 
 async function pair(fullB: boolean) {
   const pa = await reservePort(), pb = await reservePort(), au = 'http://127.0.0.1:' + String(pa), bu = 'http://127.0.0.1:' + String(pb)
-  const opts = (name: string, team: string, port: number, peers: string[]) => ({ name, session: name, team, port, peers, sessionNodes: true, teamScopeRouting: false, silent: true, asyncNudgeDelayMs: 86_400_000 })
+  const opts = (name: string, team: string, port: number, peers: string[]) => ({ name, session: name, team, port, peers, sessionNodes: true, teamScope: false, silent: true, asyncNudgeDelayMs: 86_400_000 })
   const a = await bootNode(opts('capA', 'alpha', pa, [bu]))
   const b = await bootNode({ ...opts('capB', 'beta', pb, [au]), ...(fullB ? { home: fullHome() } : {}) })
   for (const n of [a, b]) await post(n, '/__dsh_a2a/join', { id: String(n.agents.agent!.id) })

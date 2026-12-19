@@ -9,11 +9,13 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createServer, type Server } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { generateKeyPairSync, sign } from 'node:crypto'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { signCard } from '../../src/card.ts'
-import { bootNode, reservePort, type MeshNode } from './harness.ts'
+import { canvasPingRefusalNext } from '../../src/faces/canvas-notify.ts'
+import { bootNode, bootWithRetry, reservePorts, type MeshNode } from './harness.ts'
 
 beforeEach(() => {
   vi.stubGlobal('WebSocket', function throwOnSocket() { throw new Error('no socket') })
@@ -46,9 +48,8 @@ async function sweep(node: MeshNode): Promise<void> {
 
 
 /** A signed stand-in peer that records which paths it was POSTed. */
-async function fakePeer(port: number, peers: string[]): Promise<{ server: Server; posts: string[]; envelope: (as?: string) => Record<string, string>; cardReads: () => number }> {
+async function fakePeer(peers: string[]): Promise<{ server: Server; baseUrl: string; posts: string[]; envelope: (as?: string) => Record<string, string>; cardReads: () => number }> {
   const { privateKey } = generateKeyPairSync('ed25519')
-  const base = url(port)
   const card = signCard({ name: 'M', session: 'm-session', team: 'dsh', capabilities: {}, expiresAt: Date.now() + 3_600_000 } as never, privateKey)
   const posts: string[] = []
   let reads = 0
@@ -66,7 +67,8 @@ async function fakePeer(port: number, peers: string[]): Promise<{ server: Server
       res.end(JSON.stringify({ ok: true }))
     })
   })
-  await new Promise<void>(r => server.listen(port, '127.0.0.1', () => r()))
+  await new Promise<void>(r => server.listen(0, '127.0.0.1', () => r()))
+  const base = url((server.address() as AddressInfo).port)
   const envelope = (as = base): Record<string, string> => {
     const ts = Date.now()
     return {
@@ -76,14 +78,22 @@ async function fakePeer(port: number, peers: string[]): Promise<{ server: Server
       'X-A2A-Caller-Sig': sign(undefined, Buffer.from(JSON.stringify(['dsh', as, ts]), 'utf8'), privateKey).toString('base64'),
     }
   }
-  return { server, posts, envelope, cardReads: () => reads }
+  return { server, baseUrl: base, posts, envelope, cardReads: () => reads }
 }
 
 describe('canvas single owner + mirror: change notification', () => {
   it('an owner-side change and a relayed edit both reach the mirror without waiting for the card TTL', async () => {
-    const [pa, pb] = [await reservePort(), await reservePort()]
-    const a = await bootNode({ name: 'A', session: 'mesh-mirror-a', team: 'dsh', sessionNodes: true, port: pa, peers: [url(pb)] })
-    const b = await bootNode({ name: 'B', session: 'mesh-mirror-b', team: 'dsh', sessionNodes: true, port: pb, peers: [url(pa)], cardCacheTtlMs: 600_000 })
+    const [a, b] = await bootWithRetry(async () => {
+      const [pa, pb] = await reservePorts(2)
+      const nodeA = await bootNode({ name: 'A', session: 'mesh-mirror-a', team: 'dsh', sessionNodes: true, port: pa, peers: [url(pb)] })
+      try {
+        const nodeB = await bootNode({ name: 'B', session: 'mesh-mirror-b', team: 'dsh', sessionNodes: true, port: pb, peers: [url(pa)], cardCacheTtlMs: 600_000 })
+        return [nodeA, nodeB] as const
+      } catch (error) {
+        await nodeA.dispose()
+        throw error
+      }
+    })
     const ids = { a: 'session-aaaaaaaa11112222', b: 'session-bbbbbbbb33334444' }
     ownSession(a, ids.a)
     ownSession(b, ids.b)
@@ -122,12 +132,11 @@ describe('canvas single owner + mirror: change notification', () => {
   }, 60_000)
 
   it('a tracked peer that is NOT linked is never pinged; unsigned and untracked pings are refused', async () => {
-    const [pa, pm, px] = [await reservePort(), await reservePort(), await reservePort()]
     // M is seeded by A, but M's card does not seed A back: tracked, not linked.
-    const m = await fakePeer(pm, [])
+    const m = await fakePeer([])
     // X seeds nobody and nobody seeds X: a signed stranger.
-    const x = await fakePeer(px, [])
-    const a = await bootNode({ name: 'A', session: 'mesh-mirror-c', team: 'dsh', sessionNodes: true, port: pa, peers: [url(pm)] })
+    const x = await fakePeer([])
+    const a = await bootNode({ name: 'A', session: 'mesh-mirror-c', team: 'dsh', sessionNodes: true, peers: [m.baseUrl] })
     try {
       await post(`${a.baseUrl}/__dsh_a2a/state`)
       expect((await post(`${a.baseUrl}/__dsh_a2a/canvas`, { action: 'create', name: '私有队' })).ok).toBe(true)
@@ -135,11 +144,12 @@ describe('canvas single owner + mirror: change notification', () => {
       expect(m.posts).not.toContain('/a2a/canvas-changed')
 
       // No envelope at all: no caller URL, so not a tracked peer.
-      expect((await post(`${a.baseUrl}/a2a/canvas-changed`, {})).ok).toBe(false)
+      expect(await post(`${a.baseUrl}/a2a/canvas-changed`, {})).toEqual({ ok: false, code: 'canvas-ping-peer', error: 'caller is not a tracked peer of this host', next: canvasPingRefusalNext('canvas-ping-peer') })
       // M's URL with a bad signature: tracked, so the claim is checked — and fails.
       const forged = await post(`${a.baseUrl}/a2a/canvas-changed`, {}, { ...m.envelope(), 'X-A2A-Caller-Sig': Buffer.alloc(64).toString('base64') })
       expect(forged.ok).toBe(false)
       expect(String(forged.error)).toMatch(/untrusted-origin/)
+      expect(forged).toMatchObject({ code: 'untrusted-origin', next: canvasPingRefusalNext('untrusted-origin') })
 
       // A signed stranger is refused before A fetches anything from it.
       const before = x.cardReads()
@@ -150,7 +160,7 @@ describe('canvas single owner + mirror: change notification', () => {
 
       // A path under a tracked peer's origin is not that peer: refused, and nothing is fetched there.
       const readsM = m.cardReads()
-      const pathed = await post(`${a.baseUrl}/a2a/canvas-changed`, {}, m.envelope(`${url(pm)}/probe1`))
+      const pathed = await post(`${a.baseUrl}/a2a/canvas-changed`, {}, m.envelope(`${m.baseUrl}/probe1`))
       expect(pathed.ok).toBe(false)
       expect(m.cardReads()).toBe(readsM)
 

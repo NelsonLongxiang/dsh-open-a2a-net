@@ -1,4 +1,4 @@
-import { OWNER_REQUEST_ID, ownerLiveSeat, type UserRefusal, type UserSessionsDeps } from './user-sessions.ts'
+import { newOwnerAuditRequestId, OWNER_REQUEST_ID, ownerLiveSeat, type UserRefusal, type UserSessionsDeps } from './user-sessions.ts'
 import type { OnBehalfOf } from './superagent/host/owner-delegate-scope.ts'
 
 function refusal(status: number, code: string, error: string): UserRefusal { return { ok: false, status, code, error } }
@@ -37,8 +37,10 @@ export function stopOwnerSession(
   try { status = (deps.agent(id) as { status?: string } | undefined)?.status } catch { /* An unavailable status is never treated as idle. */ }
   if (status !== 'idle' && status !== 'running') return reject(503, 'state-unavailable', 'the host cannot report the live session status')
   if (status === 'running' && cancel === undefined) return reject(501, 'no-cancel-api', 'the host does not expose per-session cancellation')
-  const audit = { action: 'stop', target: id, ...(requestId === undefined ? {} : { request_id: requestId }) }
-  if (!commit({ ...audit, phase: 'accepted' })) return reject(503, 'audit', 'the stop was not requested because its audit could not be written')
+  const auditRequestId = typeof requestId === 'string' ? requestId : newOwnerAuditRequestId()
+  const outcome = status === 'running' ? 'stopped' : 'already-idle'
+  const audit = { action: 'stop', target: id, request_id: auditRequestId }
+  if (!commit({ ...audit, phase: 'accepted', outcome })) return reject(503, 'audit', 'the stop was not requested because its audit could not be written')
   const result = status === 'running' ? { ok: true, id, stopped: true } : { ok: true, id, stopped: false }
   const uncertain = reject(503, 'stop-unconfirmed', 'the host did not confirm the cancellation request')
   const remember = (status: number, body: Record<string, unknown>): void => {
@@ -51,7 +53,7 @@ export function stopOwnerSession(
       const receipt = cancel?.(id) as { accepted?: unknown } | null | undefined
       if (receipt?.accepted !== true) throw new Error('missing cancellation receipt')
     } catch {
-      commit({ ...audit, phase: 'stop-unconfirmed' })
+      commit({ ...audit, phase: 'stop-unconfirmed', outcome: 'stop-unconfirmed' })
       return uncertain
     }
   }

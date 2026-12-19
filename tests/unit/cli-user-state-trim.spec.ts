@@ -48,14 +48,28 @@ describe('#1088 user state parameters', () => {
     expect(Object.fromEntries(r.params)).toEqual({ teamId: 'ops' })
   })
 
-  it('--only, --open-only and --summary-max are sent as asked', async () => {
-    const r = await ask(['--team', 'ops', '--only', 'health,executor,tickets', '--open-only', '--summary-max', '200', '--json'])
-    expect(Object.fromEntries(r.params)).toEqual({ teamId: 'ops', only: 'health,executor,tickets', open: '1', summaryMax: '200' })
+  it('--only, --open-only, --summary and --summary-max are sent as asked', async () => {
+    const r = await ask(['--team', 'ops', '--only', 'health,executor,tickets', '--open-only', '--summary', '--summary-max', '200', '--json'])
+    expect(Object.fromEntries(r.params)).toEqual({ teamId: 'ops', only: 'health,executor,tickets', open: '1', summary: '1', summaryMax: '200' })
   })
 
   it('a flag given alone is not widened by the plain-listing defaults', async () => {
     expect(Object.fromEntries((await ask(['--team', 'ops', '--only', 'health'])).params)).toEqual({ teamId: 'ops', only: 'health' })
     expect(Object.fromEntries((await ask(['--team', 'ops', '--open-only', '--json'])).params)).toEqual({ teamId: 'ops', open: '1' })
+    expect(Object.fromEntries((await ask(['--team', 'ops', '--summary', '--json'])).params)).toEqual({ teamId: 'ops', summary: '1' })
+  })
+
+  it('prints the originClaim section line by line, names quoted (#64)', async () => {
+    const originClaim = { since: '2026-12-07T00:00:00.000Z', dropped: 2, sources: [{ source: 'http://a.example.invalid', team: 'alpha', verified: true, bound: 3, unbound: 1, noEnvelope: 0 }, { source: 'beta', team: 'beta', verified: false, bound: 0, unbound: 0, noEnvelope: 4 }], uncountable: [{ source: 'this host', team: '示例队' }, { source: 'bad\u001b[2J', team: 'bad\u001b[2J', noEnvelope: 1 }] }
+    const r = await ask(['--team', 'ops', '--only', 'originClaim'], { originClaim })
+    expect(Object.fromEntries(r.params)).toEqual({ teamId: 'ops', only: 'originClaim' })
+    expect(r.stdout.trimEnd().split('\n')).toEqual([
+      'origin-claim  since 2026-12-07T00:00:00.000Z  not attributed 2',
+      '  "http://a.example.invalid"  team "alpha"  bound 3  unbound 1  no-envelope 0',
+      '  "beta"  team "beta" (claimed)  bound 0  unbound 0  no-envelope 4',
+      '  uncountable  "this host"  team "示例队"',
+      '  uncountable  "bad\\u001b[2J"  team "bad\\u001b[2J"  no-envelope 1',
+    ])
   })
 
   it('an unreadable team history reported by the host makes the plain listing fail, not print an empty list', async () => {

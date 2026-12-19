@@ -1,8 +1,13 @@
 /** The plugin row's configuration: the `Config` interface and its Schemastery schema (moved out of index.ts, #77). */
+import { totalmem } from 'node:os'
+import { getHeapStatistics } from 'node:v8'
 import s from '@deepseek-ai/schemastery'
 import { TASK_STALE_TTL_MS } from './task-ledger.ts'
 import { DEFAULT_TARGET_QUEUE_CAP } from './queue-guard.ts'
 import type { SettlementMode } from './task-auth.ts'
+import { computeDefaultWakeMemoryBudgetMiB, type WakeOverLimitPolicy } from './wake-guard.ts'
+
+const defaultWakeMemoryBudgetMiB = computeDefaultWakeMemoryBudgetMiB(totalmem(), getHeapStatistics().heap_size_limit)
 
 /** One signed zone delegation published on this node's agent card. */
 export interface DelegateConfig {
@@ -18,6 +23,8 @@ export interface DelegateConfig {
 export interface Config {
   /** `X-API-Key` value sent on peer requests and required by the control routes; empty disables the header. */
   readonly apiKey: string
+  /** Exclude proxy-shaped requests from socket-only control trust. */
+  readonly rejectProxiedLoopbackControl?: boolean
   /**
    * This node's caller label. `''` (the default) derives `dsh-host-<8 hex>`
    * from a per-home node id created on first use, so two deployments mounting
@@ -48,6 +55,8 @@ export interface Config {
   readonly isolated: boolean
   /** Forward online local CLI deliveries one hop after a local miss. Default on from 0.6.38; explicit false opts out. */
   readonly forwardDirect: boolean
+  /** Explain which canvas relationship the sender should check after a scope refusal. Default false. */
+  readonly forwardDirectScopeHint: boolean
   /** Observer ruling 2026-11-23: at most this many progress receipts per owed task skip team-scope as receipts of an admitted task. */
   readonly receiptBypassProgressMax: number
   /** Observer ruling 2026-11-23: the shortest gap between two such progress receipts. */
@@ -64,12 +73,37 @@ export interface Config {
    * and omit those repeated definition lines from ticket cards. Default false (opt-in).
    */
   readonly superagentTeamRoleInPrompt: boolean
+  /** #1308: days ended work stays in a team's superagent state document before it is moved to the per-day archive; 0 keeps all. */
+  readonly superagentStateKeepDays: number
+  /** #1420 slice 2b: what the hourly pass over ticket work directories does: off, report (lists what it would do), act. */
+  readonly superagentTicketDirRetire: 'off' | 'report' | 'act'
+  /** #1420 slice 2c: what that pass does with rebuildable middleware and the tmp/ of ended tickets: off, report, act. */
+  readonly superagentTicketDirPurge: 'off' | 'report' | 'act'
+  /** #990 Slice 1: opt-in periodic in-place reset policy for long-running local member sessions; default off (read-only candidate evaluation in Slice 1). */
+  readonly superagentMemberSessionResetEnabled: boolean
+  /** #990 Slice 2: opt-in execution switch for eligible member session resets via `@local/dsh-session-inplace-reset >= 0.13.8`; requires `superagentMemberSessionResetEnabled: true`; default off. */
+  readonly superagentMemberSessionResetExecute: boolean
+  /** #990 Slice 1: log-size threshold (MiB) for member session reset eligibility; 0 disables size trigger. */
+  readonly superagentMemberSessionResetLogMiB: number
+  /** #990 Slice 1: session age threshold (hours) for member session reset eligibility; 0 disables age trigger. */
+  readonly superagentMemberSessionResetMaxAgeHours: number
+  /**
+   * #1408: when a team handover (an assignment, an input, a candidate card for a cold router, a remote team's work
+   * for a served member) finds the session joined but not loaded, wake it and let the team's retry deliver once it is
+   * up, instead of failing until something else loads it. For hosts that run with `wakeJoinedOnBoot` and
+   * `wakeReconcile` off. Default false: the handover fails as before and the health check reports the seat.
+   */
+  readonly superagentWakeColdMembers?: boolean
   /**
    * #967 G2/G3: require explicit browser owner UI confirmation bound to the proposal content hash before
    * `superagent_blueprint_apply`, `superagent_issue_file`, `superagent_rules_apply`, or `a2a_member_rules_apply` runs.
    * Off by default (`false`) so existing timestamp-gate deployments keep their current behavior.
    */
   readonly superagentStructuredConsent?: boolean
+  /** #909 S4w: register the single `a2a` entry (help + domain/action) next to the legacy tools; default off. */
+  readonly superagentProgressiveDisclosure?: boolean
+  /** #838 S2b: allow the receiving host's browser owner to auto-admit the paired blueprint's named host member on `accept`; default off. */
+  readonly pairReceiverAutoAdmit?: boolean
   /** Human-facing name published on the agent card. */
   readonly agentName: string
   /**
@@ -205,15 +239,44 @@ export interface Config {
   /** Backoff ceiling; corrupt-log rows park as needs-repair and never retry. */
   readonly wakeReconcileMaxBackoffMs: number
   /**
-   * S4 (gh#11 N7, operator directive: team creation is a human act): the
-   * roster curation list (roster self-join is retired, 2026-11-18: kept one
-   * version so an existing roster can be shrunk or dissolved). ONLY an EXACT entry
-   * authorizes a join; trailing-`*` pattern entries stay readable here
-   * (whoami shows them) but carry no mint rights — a pattern that
-   * pre-authorized every future name under it would let a model mint teams
-   * nobody created. Empty list denies every join (default).
+   * #990 / #1410: per-session wake exclude list (exact session IDs or 8-hex short IDs).
+   * Listed sessions are never woken by `wakeJoinedOnBoot`, `wakeReconcile`, or on-demand route wake,
+   * and do not raise `router-not-loaded` / `member-not-loaded` Superagent health alerts.
+   * Empty by default (preserves existing behavior).
    */
-  readonly teamJoinAllowlist: string[]
+  readonly wakeExcludeSessions: string[]
+  /**
+   * #990: on-disk compressed session log size warning threshold in MiB (`0` = disabled; default `50`).
+   * Team router/member sessions at or above this threshold raise `session-log-oversized` in Superagent health
+   * and appear in `NodeOps.status()` / `/__dsh_a2a/state` `sessionLogs` without reading log contents.
+   */
+  readonly sessionLogWarnMiB: number
+  /**
+   * #990: aggregate compressed log warning threshold across all loaded sessions in MiB (`0` = disabled; default `100`).
+   * Catches multi-session accumulation (e.g., 4×35 MiB loaded sessions = ~140 MiB compressed → ~800–1120 MiB V8 heap)
+   * even when no single session crosses `sessionLogWarnMiB`.
+   */
+  readonly sessionLogTotalWarnMiB: number
+  /**
+   * #990: maximum on-disk session log size in MiB for automatic/route wake (default 50, 0 disables).
+   * Larger logs are handled per wakeOverLimitPolicy.
+   */
+  readonly wakeMaxLogMiB: number
+  /** #990: oversized log policy. Queue holds background wakes until admission recovers and refuses immediate routing. */
+  readonly wakeOverLimitPolicy: WakeOverLimitPolicy
+  /** #990: simultaneous session materializations across all wake paths (default 1, 0 means unlimited). */
+  readonly wakeMaxConcurrent: number
+  /**
+   * #990 P1: host memory ceiling in MiB for launching wakes (default `min(40% of host RAM, 75% of V8 heap_size_limit)`, 0 disables).
+   * Admission checks both `process.memoryUsage().rss` against `wakeMemoryBudgetMiB` and `heapUsed + estimated wake expansion`
+   * against `min(wakeMemoryBudgetMiB, 85% of V8 heap_size_limit)`.
+   */
+  readonly wakeMemoryBudgetMiB: number
+  /**
+   * #1416: how long an A2A follow-up must stay queued on an idle session before the state face lists it under
+   * `parkedFollowups` (a host exit or Agent disposal leaves such an entry with no turn to take it).
+   */
+  readonly parkedFollowupGraceMs: number
   /** Human-owned stable display labels keyed by full local session id; never a routing identity. */
   readonly seatNames: Record<string, unknown>
   /**
@@ -221,19 +284,12 @@ export interface Config {
    * halves — route dispatch checks caller↔target shared team membership
    * (S3), and the information tools disclose only joined teams (S5). Set
    * false for the open plane on both. Hot-applied by the owner panel.
-   * Absent: the deprecated per-half keys below decide (one version only).
+   * The deprecated per-half keys (`teamScopeRouting` / `teamScopeInfo`) were
+   * removed in #282 T1; if still present in config, they are ignored with a
+   * boot warning while the host starts normally and only `teamScope` takes
+   * effect.
    */
-  readonly teamScope?: boolean
-  /**
-   * @deprecated 2026-11-18 — use `teamScope`. Read only while `teamScope` is
-   * absent. S3: route dispatch checks shared team membership.
-   */
-  readonly teamScopeRouting: boolean
-  /**
-   * @deprecated 2026-11-18 — use `teamScope`. Read only while `teamScope` is
-   * absent. S5: the information tools disclose only joined teams.
-   */
-  readonly teamScopeInfo: boolean
+  readonly teamScope: boolean
   /**
    * Peer boundary model (docs/design/peer-boundary-model.md) — connection
    * layer: an empty list keeps the historical open-referral posture; a
@@ -296,9 +352,14 @@ export interface Config {
   readonly taskStaleTtlMs: number
 }
 
+type ParsedConfig = Omit<Config, 'wakeMaxLogMiB' | 'wakeOverLimitPolicy'>
+  & Partial<Pick<Config, 'wakeMaxLogMiB' | 'wakeOverLimitPolicy'>>
+
 /** Schemastery configuration for the A2A client plugin row. */
-export const Config: s<Config> = s.object({
+// The outer intersection retains undeclared legacy keys as the original object schema did.
+export const Config: s<Config> = s.intersect([s.transform<s<ParsedConfig>, Config>(s.object({
   apiKey: s.string().default(''),
+  rejectProxiedLoopbackControl: s.boolean().default(false),
   session: s.string().default(''),
   team: s.string().default('dsh'),
   /** S4 fix ③: host-side (agent-less) routing calls — audit them (default) or refuse outright. */
@@ -307,12 +368,47 @@ export const Config: s<Config> = s.object({
   announce: s.boolean().default(false),
   isolated: s.boolean().default(false),
   forwardDirect: s.boolean().default(true),
+  forwardDirectScopeHint: s.boolean().default(false),
   receiptBypassProgressMax: s.number().default(20),
   receiptBypassProgressIntervalMs: s.number().default(60_000),
   receiptBypassAttentionMax: s.number().default(20),
   superagent: s.boolean().default(true),
   superagentTeamRoleInPrompt: s.boolean().default(false),
-  superagentStructuredConsent: s.boolean().default(false),
+  /**
+   * #1308: days an ended entry stays in a team's superagent state document before it is moved to the per-day archive
+   * (`<team>/archive/state-<day>.jsonl`). The document only grew before (18.6 MB in a day on one node; the host ran
+   * out of heap parsing it at boot). Ended, closed and expired work older than this leaves the document at boot and once
+   * an hour; anything open, undelivered, running or pending stays whatever its age. `0` keeps everything.
+   */
+  // A keep window under one day is refused by the planner (RETENTION_MIN_MS), which would leave a host warning hourly and
+  // doing nothing; 0 is the only way to switch the cut off, and it means off.
+  superagentStateKeepDays: s.union([s.const(0), s.number().min(1)]).default(2),
+  /**
+   * #1420 slice 2b: retire each ticket's work directory 24 hours after its ticket ended (docs/design/superagent-ticket-dirs.md).
+   * `report` (default) lists what a pass would do in the ticket-dirs view and admin state and changes nothing; `act` does
+   * it: a clean, pushed worktree is removed, an empty directory deleted, content outside a2a-tickets moved into it, and the
+   * end written into ticket.json. Only on a host that can see its processes (Linux /proc) is anything removed or moved.
+   */
+  superagentTicketDirRetire: s.union([s.const('off'), s.const('report'), s.const('act')]).default('report'),
+  /**
+   * #1420 slice 2c: in that pass, empty what an ended ticket's work directory no longer needs (docs/design/superagent-ticket-dirs.md):
+   * its rebuildable middleware (node_modules, virtual environments, caches) and the scratch in its own tmp/, where documents,
+   * data, images, archives and directories named like evidence or reports stay. `report` (default) lists the targets in the
+   * ticket-dirs view and admin state; `act` removes them. On the same conditions as a removal there, and nothing when the
+   * retirement pass is off.
+   */
+  superagentTicketDirPurge: s.union([s.const('off'), s.const('report'), s.const('act')]).default('report'),
+  // #990 Slice 1/2: opt-in member session in-place reset thresholds and execution switch (both default off).
+  superagentMemberSessionResetEnabled: s.boolean().default(false),
+  superagentMemberSessionResetExecute: s.boolean().default(false),
+  superagentMemberSessionResetLogMiB: s.union([s.const(0), s.number().min(5)]).default(0),
+  superagentMemberSessionResetMaxAgeHours: s.union([s.const(0), s.number().min(1)]).default(0),
+  // #1408: wake a joined-but-cold seat a team handover finds (opt-in; default off keeps the handover failing as before).
+  superagentWakeColdMembers: s.boolean().default(false),
+  // #967 S1: on by default; an explicit false keeps the old timestamp gate for one more version.
+  superagentStructuredConsent: s.boolean().default(true),
+  superagentProgressiveDisclosure: s.boolean().default(false),
+  pairReceiverAutoAdmit: s.boolean().default(false),
   agentName: s.string().default('DeepSeek Harness A2A node'),
   peers: s.array(s.string()).default([]),
   delegates: s.array(s.object({ name: s.string(), url: s.string(), publicKey: s.string().default('') })).default([]),
@@ -326,16 +422,14 @@ export const Config: s<Config> = s.object({
   wakeReconcileIntervalMs: s.number().default(60_000),
   wakeReconcileBackoffBaseMs: s.number().default(5_000),
   wakeReconcileMaxBackoffMs: s.number().default(600_000),
-  /**
-   * S4 (gh#11 N7): the roster curation list (roster self-join retired
-   * 2026-11-18). A roster could only declare membership in a team with an EXACT
-   * entry here — trailing-`*` patterns are readable but authorize nothing
-   * (no mint rights: a pattern pre-authorizing every future name under it
-   * would let a model mint teams nobody created). Default empty: the
-   * owner's no-self-join ruling, institutionalized as default-deny; a
-   * refused join carries guidance instead of failing silently.
-   */
-  teamJoinAllowlist: s.array(s.string()).default([]),
+  wakeExcludeSessions: s.array(s.string()).default([]),
+  sessionLogWarnMiB: s.union([s.const(0), s.number().min(1)]).default(50),
+  sessionLogTotalWarnMiB: s.union([s.const(0), s.number().min(1)]).default(100),
+  wakeMaxLogMiB: s.union([s.const(0), s.number().min(1)]),
+  wakeOverLimitPolicy: s.union([s.const('queue'), s.const('skip'), s.const('defer')]),
+  wakeMaxConcurrent: s.number().min(0).default(1),
+  wakeMemoryBudgetMiB: s.union([s.const(0), s.number().min(1)]).default(defaultWakeMemoryBudgetMiB),
+  parkedFollowupGraceMs: s.number().min(0).default(60_000),
   seatNames: s.dict(s.any()).default({}),
   /**
    * S3 (phase-2 default, owner ruling 2026-09-01): route dispatch checks
@@ -345,10 +439,8 @@ export const Config: s<Config> = s.object({
    * roster capability flag (0.5.44 cards advertise roster:true; older
    * peers read as legacy). Set false to restore the open outbound seam.
    */
-  /** One team-scope switch for routing and information (owner ruling 2026-11-18); absent: the two deprecated keys. */
-  teamScope: s.boolean(),
-  /** @deprecated 2026-11-18: use teamScope. */
-  teamScopeRouting: s.boolean().default(true),
+  /** One team-scope switch for routing and information (owner ruling 2026-11-18); default on. #282 T1: the deprecated per-half keys are gone. */
+  teamScope: s.boolean().default(true),
   /**
    * S5 (default-on, owner directive 2026-10-20): the information-plane
    * tools answer from the joined-team scope only — a2a_teams lists
@@ -360,8 +452,6 @@ export const Config: s<Config> = s.object({
    * teams keeps host-internal facts only. Set false to restore
    * fleet-wide disclosure.
    */
-  /** @deprecated 2026-11-18: use teamScope. */
-  teamScopeInfo: s.boolean().default(true),
 
   /**
    * Peer boundary model — connection layer: an empty list keeps the
@@ -429,4 +519,54 @@ export const Config: s<Config> = s.object({
   flushTimeoutMs: s.number().default(300_000),
   routeTimeoutMs: s.number().default(1_800_000),
   taskStaleTtlMs: s.number().default(TASK_STALE_TTL_MS),
-})
+}), config => ({
+  ...config,
+  wakeMaxLogMiB: config.wakeMaxLogMiB ?? 50,
+  // A configured log cap with no policy historically meant skip.
+  wakeOverLimitPolicy: config.wakeOverLimitPolicy ?? (config.wakeMaxLogMiB == null ? 'queue' : 'skip'),
+}), true)]).default({})
+
+/**
+ * #282 T1: names the deprecated per-half scope keys still present in a raw
+ * configuration object (before schema stripping). The boot resolver ignores
+ * them — `teamScope` alone decides — and warns with exactly this list, so a
+ * config that still carries them is told so instead of silently changing.
+ */
+export function legacyTeamScopeKeys(raw: unknown): string[] {
+  const o = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {}
+  return (['teamScopeRouting', 'teamScopeInfo'] as const).filter((k) => o[k] !== undefined)
+}
+
+const WAKE_EXCLUDE_SHORT_HEX_RE = /^[0-9a-f]{8}$/i
+const WAKE_EXCLUDE_IMPORT_HEX_RE = /^import-[0-9a-f]{8}$/i
+
+function wakeExcludeShortIds(sessionId: string): readonly string[] {
+  const bare = sessionId.replace(/^session-/, '')
+  const imported = bare.match(/^import-([0-9a-fA-F]+)/)
+  const out: string[] = []
+  if (imported !== null) {
+    const short = imported[1]!.slice(0, 8).toLowerCase()
+    out.push(short, `import-${short}`)
+  }
+  const bareHex = bare.replace(/[^a-zA-Z0-9]/g, '').slice(0, 8).toLowerCase()
+  if (bareHex !== '') out.push(bareHex)
+  const rawHex = sessionId.replace(/[^a-zA-Z0-9]/g, '').slice(0, 8).toLowerCase()
+  if (rawHex !== '' && rawHex !== bareHex) out.push(rawHex)
+  return out
+}
+
+/**
+ * #1410: whether `sessionId` matches `wakeExcludeSessions` (exact full session ID, 8-hex short ID, or `import-<8hex>`).
+ */
+export function isWakeExcludedSession(sessionId: string, excludeSessions: readonly string[] | undefined): boolean {
+  if (excludeSessions === undefined || excludeSessions.length === 0) return false
+  const shorts = wakeExcludeShortIds(sessionId)
+  for (const raw of excludeSessions) {
+    if (typeof raw !== 'string') continue
+    const entry = raw.trim()
+    if (entry === '') continue
+    if (entry === sessionId) return true
+    if ((WAKE_EXCLUDE_SHORT_HEX_RE.test(entry) || WAKE_EXCLUDE_IMPORT_HEX_RE.test(entry)) && shorts.includes(entry.toLowerCase())) return true
+  }
+  return false
+}

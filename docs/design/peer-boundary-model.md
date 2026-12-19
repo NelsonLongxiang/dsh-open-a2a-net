@@ -5,8 +5,8 @@
 > (2026-09-02) and still hold. Layer 3's remote-zone card-cache basis and
 > its fail-open-once window were removed by gh#7 (14bcce1, 0.6.20). The
 > caller-signature follow-up shipped as OriginClaim (0.6.23) in a narrower
-> form than this doc anticipated. Both are marked inline as
-> *[2026-10-27 note]*.
+> form than this doc anticipated. See the note under Non-goals.
+> The Layer 3 section below reflects subsequent scope changes.
 >
 > Status: design ratified 2026-09-02 (owner directive). Implementation: this PR (2c46a20).
 > Scope: the three layers of the peer plane (connection / identity / delivery),
@@ -40,8 +40,8 @@ the anonymous-injection hole (2026-09-02, probed four times live) happened.
 
 ## Layer 2 — Identity (who may address anything)
 
-- When `teamScopeRouting: true` (the default), EVERY inbound direct delivery
-  MUST carry a non-empty `caller_session`. Anonymous deliveries — missing or
+- When `teamScope: true` (the default), inbound direct deliveries must carry
+  a non-empty `caller_session`. Anonymous deliveries — missing or
   empty field, session-node target or bare process team — are refused up front
   (`caller_session is required — anonymous deliveries are refused`, -32000,
   S3 phase-3b). This closes the anonymous-injection hole where a missing field
@@ -50,26 +50,18 @@ the anonymous-injection hole (2026-09-02, probed four times live) happened.
 
 ## Layer 3 — Delivery admission (S3, pre-existing)
 
-- `teamScopeRouting: true` (default): the caller and the target must share a
-  team. Local-zone callers are judged from this host's roster synchronously;
-  remote-zone callers from the card cache, with a fail-open-once miss-learning
-  window (pinned by tests).
-- Teamless callers are refused with the phase-3 admission text.
+With `teamScope: true` (default), admission depends on the caller’s form.
 
-*[2026-10-27 note — Layer 3 as implemented (`a2aCallerRefusal`,
-`sameZoneSharedTeamRefusal` in `src/index.ts`):*
-- *Same-zone handle (`<zone>/<id8>`): declared teams are the union of
-  roster declarations and canvas memberships. Admission requires an
-  intersection with the routed **target** team, not just any shared team
-  (F5).*
-- *Foreign-zone handle: admitted **only** through a canvas remote member
-  ref that this host's operator added by hand. The card cache is no longer
-  a basis, since a card is the caller's own claim. First-contact
-  learn-and-admit and its fail-open window were removed in gh#7
-  (14bcce1).*
-- *Free-form label: admitted only as this host's own node fact: a joined
-  session, a live node label, or a deposited CLI handle (gh#45). It skips
-  the team intersection.]*
+- **Same-zone session handle (`<zone>/<id8>`)**: the shared-team check uses
+  canvas membership records; a cross-host member of this zone also needs
+  a remote member reference or a bidirectional `canvasOrg` on the peer card.
+  When the target is a known session or canvas, the caller must share a team
+  with that target (F5).
+- **Foreign-zone session handle**: the receiving host checks the canvas remote
+  member reference added by its operator. First-contact admission based on the
+  caller’s card and its fail-open window were retired in gh#7 (14bcce1).
+- **Free-form label**: the host accepts its own node facts, such as a joined
+  session, a live node label, or a locally deposited CLI handle (gh#45).
 
 ## Non-goals / follow-ups
 

@@ -15,7 +15,8 @@ describe('superagent_net_doctor', () => {
   it('is a builder tool and nobody else\'s', () => {
     expect(BUILDER_TOOLS).toContain('superagent_net_doctor')
     expect(MEMBER_TOOLS).not.toContain('superagent_net_doctor')
-    expect(TEAM_TOOLS).not.toContain('superagent_net_doctor')
+    // #838 Slice 1: it is a team-tool name, so a session with no role (an ordinary session) is not offered it; the builder's own list still has it.
+    expect(TEAM_TOOLS).toContain('superagent_net_doctor')
   })
   it('runs for the builder, passes the named peer through, and refuses any other session', async () => {
     const doctor = vi.fn(async (peer?: string) => ({ rows: [], peerCheck: peer }))

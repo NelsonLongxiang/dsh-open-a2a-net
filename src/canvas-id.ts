@@ -34,3 +34,15 @@ export function qualifiedCanvasId(team: string, publicKey: string | undefined): 
   const fp = canvasOwnerFingerprint(publicKey)
   return fp === '' ? team : `${team}@${fp}`
 }
+
+/**
+ * #282 S2: the one step for a canvas refused as ambiguous. A bare name is settled by choosing its owner; an id that
+ * already names one cannot be narrowed by the sender.
+ * @param team - the target as the sender addressed it.
+ * @returns the step to take.
+ */
+export function ambiguousCanvasNext(team: string): string {
+  return splitCanvasOwner(team).owner === undefined
+    ? 'send again to the owner-qualified id (<zone>/canvas/<name>@<fp8>) of the team you mean, copied from this error or from the teams listing; do not guess a host'
+    : 'this id already names an owner: ask the operator of this host to clear the colliding identity among its linked hosts, then send again'
+}

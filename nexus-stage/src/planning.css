@@ -91,8 +91,6 @@
 #dsh-plan .p-frame-head .cnt{color:var(--ink-muted); font-weight:400}
 #dsh-plan .p-frame-head .route{font-size:10.5px; color:var(--ink-muted)}
 #dsh-plan .p-frame.is-mirror{border-style:dashed}
-#dsh-plan .p-frame.is-roster{border-style:double;border-width:3px}
-#dsh-plan .p-frame.is-roster .p-frame-head{border-style:dashed}
 #dsh-plan .p-frame.is-syncing .p-frame-head .route{color:var(--accent)}
 /* Design v5 (D6): the superagent team's canvas and its roles. */
 #dsh-plan .p-frame-head .sa-team{font-size:10.5px; padding:0 6px; border-radius:8px; border:1px solid var(--accent); color:var(--accent); white-space:nowrap}

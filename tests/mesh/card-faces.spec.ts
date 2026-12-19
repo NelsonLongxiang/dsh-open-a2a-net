@@ -2,7 +2,7 @@
 /**
  * gh#7 G1 (review-seat R2 ruling): the card serves two faces — anonymous
  * fetchers get the MINIMAL discovery card (no sessionTeams /
- * teamMemberships / lanIp); a NAMED caller (?caller_session= or
+ * lanIp); a NAMED caller (?caller_session= or
  * X-A2A-Caller in zone or zone/id8 shape) gets the FULL card. The signed
  * core is identical either way. The wake-on-route regression: a cold
  * session stays reachable for NAMED callers while anonymous fetchers
@@ -22,7 +22,7 @@ import { apply, type Config } from '../../src/index.ts'
 import { envelopeFor } from '../wire/envelope.ts'
 import { bootNode, reservePort } from './harness.ts'
 // These legacy wire/discovery/fault cases test their named seam, not team admission; production-scope tests stay on the harness default.
-const LEGACY_OPEN_SCOPE = { teamScopeRouting: false, teamScopeInfo: false } as const
+const LEGACY_OPEN_SCOPE = { teamScope: false } as const
 
 async function getCard(port: number, headers: Record<string, string> = {}, query = ''): Promise<Record<string, unknown>> {
   return JSON.parse(await (await globalThis.fetch(`http://127.0.0.1:${String(port)}/.well-known/agent-card.json${query}`, { headers })).text()) as Record<string, unknown>
@@ -43,8 +43,8 @@ describe('G1 card faces: minimal for anonymous, full for named', () => {
   beforeEach(async () => {
     home = mkdtempSync(join(tmpdir(), 'a2a-g1-card-'))
     mkdirSync(join(home, 'a2a'), { recursive: true })
-    // Seed one joined session + a roster declaration so the FULL face has
-    // sessionTeams and teamMemberships to carry.
+    // Seed one joined session so the FULL face has sessionTeams to carry,
+    // plus a roster file from before #282 that no face publishes.
     const { writeFileSync } = await import('node:fs')
     writeFileSync(join(home, 'a2a', 'joined.json'), JSON.stringify({ sessions: ['agent-1'] }))
     writeFileSync(join(home, 'a2a', 'teams.json'), JSON.stringify({ memberships: [{ session: 'agent-1', teams: ['g1-zone/ops'] }] }))
@@ -60,7 +60,7 @@ describe('G1 card faces: minimal for anonymous, full for named', () => {
     await ctx.fiber.dispose()
   })
 
-  it('anonymous fetch omits sessionTeams/teamMemberships/lanIp, keeps discovery base and signature', async () => {
+  it('anonymous fetch omits sessionTeams/lanIp, keeps discovery base and signature', async () => {
     const card = await getCard(port)
     expect(card.sessionTeams).toBeUndefined()
     expect(card.teamMemberships).toBeUndefined()
@@ -88,7 +88,7 @@ describe('G1 card faces: minimal for anonymous, full for named', () => {
     // derivable from card.team).
     const enveloped = await getCard(port, envelopeFor(home, port, 'g1-zone'))
     expect(Array.isArray(enveloped.sessionTeams)).toBe(true)
-    expect(enveloped.teamMemberships).toBeDefined()
+    expect(enveloped.teamMemberships).toBeUndefined()
     // A well-formed envelope with a BAD signature fails closed to minimal.
     const forged: Record<string, string> = { ...envelopeFor(home, port, 'g1-zone') }
     forged['X-A2A-Caller-Sig'] = Buffer.from('forged').toString('base64')

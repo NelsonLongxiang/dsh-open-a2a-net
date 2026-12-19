@@ -9,11 +9,12 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createServer, type Server } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { generateKeyPairSync, sign } from 'node:crypto'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { signCard } from '../../src/card.ts'
-import { bootNode, reservePort, type MeshNode } from './harness.ts'
+import { bootNode, bootWithRetry, reservePorts, type MeshNode } from './harness.ts'
 
 beforeEach(() => {
   vi.stubGlobal('WebSocket', function throwOnSocket() { throw new Error('no socket') })
@@ -44,9 +45,8 @@ const mirrored = async (node: MeshNode, peer: string): Promise<string[]> =>
 /** A signed peer whose card does not seed A back: tracked by A, NOT linked.
  *  It keeps the envelope A stamps on its card reads (every outbound request
  *  carries one). */
-async function unlinkedPeer(port: number): Promise<{ server: Server; envelope: () => Record<string, string>; seen: () => Record<string, string> | undefined }> {
+async function unlinkedPeer(): Promise<{ server: Server; baseUrl: string; envelope: () => Record<string, string>; seen: () => Record<string, string> | undefined }> {
   const { privateKey } = generateKeyPairSync('ed25519')
-  const base = url(port)
   const card = signCard({ name: 'M', session: 'm-session', team: 'dsh', capabilities: {}, expiresAt: Date.now() + 3_600_000 } as never, privateKey)
   let seen: Record<string, string> | undefined
   const server = createServer((req, res) => {
@@ -56,7 +56,8 @@ async function unlinkedPeer(port: number): Promise<{ server: Server; envelope: (
     res.writeHead(200, { 'Content-Type': 'application/json' })
     res.end(req.url === '/.well-known/agent-card.json' ? JSON.stringify({ ...card, peers: [] }) : '{"ok":true}')
   })
-  await new Promise<void>(r => server.listen(port, '127.0.0.1', () => r()))
+  await new Promise<void>(r => server.listen(0, '127.0.0.1', () => r()))
+  const base = url((server.address() as AddressInfo).port)
   const envelope = (): Record<string, string> => {
     const ts = Date.now()
     return {
@@ -66,14 +67,22 @@ async function unlinkedPeer(port: number): Promise<{ server: Server; envelope: (
       'X-A2A-Caller-Sig': sign(undefined, Buffer.from(JSON.stringify(['dsh', base, ts]), 'utf8'), privateKey).toString('base64'),
     }
   }
-  return { server, envelope, seen: () => seen }
+  return { server, baseUrl: base, envelope, seen: () => seen }
 }
 
 describe('fleet dissolve: a linked peer dissolves a team it does not own', () => {
   it('B dissolves A\'s team through its relay; A\'s store and B\'s mirror both drop it; a repeat is a no-op success', async () => {
-    const [pa, pb] = [await reservePort(), await reservePort()]
-    const a = await bootNode({ name: 'A', session: 'mesh-dissolve-a', team: 'dsh', sessionNodes: true, port: pa, peers: [url(pb)] })
-    const b = await bootNode({ name: 'B', session: 'mesh-dissolve-b', team: 'dsh', sessionNodes: true, port: pb, peers: [url(pa)], cardCacheTtlMs: 600_000 })
+    const [a, b] = await bootWithRetry(async () => {
+      const [pa, pb] = await reservePorts(2)
+      const nodeA = await bootNode({ name: 'A', session: 'mesh-dissolve-a', team: 'dsh', sessionNodes: true, port: pa, peers: [url(pb)] })
+      try {
+        const nodeB = await bootNode({ name: 'B', session: 'mesh-dissolve-b', team: 'dsh', sessionNodes: true, port: pb, peers: [url(pa)], cardCacheTtlMs: 600_000 })
+        return [nodeA, nodeB] as const
+      } catch (error) {
+        await nodeA.dispose()
+        throw error
+      }
+    })
     const ids = { a: 'session-aaaaaaaa11112222', b: 'session-bbbbbbbb33334444' }
     ownSession(a, ids.a)
     ownSession(b, ids.b)
@@ -109,9 +118,8 @@ describe('fleet dissolve: a linked peer dissolves a team it does not own', () =>
   }, 60_000)
 
   it('an unsigned or unlinked caller cannot dissolve, not even by replaying A\'s own envelope; the team stays', async () => {
-    const [pa, pm] = [await reservePort(), await reservePort()]
-    const m = await unlinkedPeer(pm)
-    const a = await bootNode({ name: 'A', session: 'mesh-dissolve-c', team: 'dsh', sessionNodes: true, port: pa, peers: [url(pm)] })
+    const m = await unlinkedPeer()
+    const a = await bootNode({ name: 'A', session: 'mesh-dissolve-c', team: 'dsh', sessionNodes: true, peers: [m.baseUrl] })
     try {
       expect((await post(`${a.baseUrl}/__dsh_a2a/canvas`, { action: 'create', name: '私有队' })).ok).toBe(true)
       const bare = await post(`${a.baseUrl}/a2a/canvas-op`, { op: 'remove', name: '私有队' })

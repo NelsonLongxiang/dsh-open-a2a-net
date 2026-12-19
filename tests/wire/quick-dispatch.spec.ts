@@ -21,6 +21,7 @@ import WebServer from '@deepseek-ai/dsh-host-webserver'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { apply, type Config } from '../../src/index.ts'
+import { hostControlRouteRefusalNext } from '../../src/control-refusal.ts'
 
 class FakeMultiAgents extends Service {
   readonly agents: Agent[] = []
@@ -118,8 +119,10 @@ describe('quick dispatch control route (0.6.9)', () => {
 
     const res = await postJson(m.port, '/__dsh_a2a/dispatch', { team: 'dsh/canvas/ops', message: 'quick hello' })
     expect(res.status).toBe(200)
-    const body = await res.json() as { ok: boolean; team?: string; task_id?: string; task_status?: string; reply?: string }
+    const body = await res.json() as { ok: boolean; team?: string; task_id?: string; task_status?: string; reply?: string; code?: unknown; next?: unknown }
     expect(body.ok).toBe(true)
+    expect(body.code).toBeUndefined()
+    expect(body.next).toBeUndefined()
     expect(body.team).toBe('dsh/canvas/ops')
     expect(body.task_id).toMatch(/^direct-/)
     // Async local delivery: the steer fired, the shape is the delivered one.
@@ -185,37 +188,58 @@ describe('quick dispatch control route (0.6.9)', () => {
     const wrong = await postJson(m.port, '/__dsh_a2a/dispatch', { team: 'dsh', message: 'bad key' }, { 'x-api-key': 'nope' })
     expect(wrong.status).toBe(401)
     // Right key passes the gate (the trunk then answers honestly — unknown
-    // team, ok:false — but that is routing, not authorization).
+    // team, ok:false — with a concrete next step from routing).
     const allowed = await postJson(m.port, '/__dsh_a2a/dispatch', { team: 'dsh/no-such-team', message: 'with key' }, { 'x-api-key': 'secret-123' })
     expect(allowed.status).toBe(200)
-    const body = await allowed.json() as { ok?: boolean }
+    const body = await allowed.json() as { ok?: boolean; code?: unknown; next?: string }
     expect(body.ok).toBe(false)
+    expect(body.code).toBeDefined()
+    expect(typeof body.next).toBe('string')
+    expect(body.next!.length).toBeGreaterThan(0)
   })
 
-  it('enforces the message cap, required fields, and the per-client rate window', async () => {
+  it('enforces the message cap, required fields, and the per-client rate window, each with code and next (#282 S1)', async () => {
     const m = await mount([])
     mounted.push(m.dispose)
     const missing = await postJson(m.port, '/__dsh_a2a/dispatch', { team: '', message: '' })
-    expect(((await missing.json()) as { error?: string }).error).toContain('required')
+    expect(await missing.json()).toEqual({
+      ok: false,
+      code: 'dispatch-input',
+      error: 'team and message are required',
+      next: hostControlRouteRefusalNext('dispatch-input'),
+    })
     const over = await postJson(m.port, '/__dsh_a2a/dispatch', { team: 'dsh', message: 'x'.repeat(4001) })
-    expect(((await over.json()) as { error?: string }).error).toContain('4000-char cap')
+    expect(await over.json()).toEqual({
+      ok: false,
+      code: 'dispatch-message-too-long',
+      error: 'message exceeds the 4000-char cap',
+      next: hostControlRouteRefusalNext('dispatch-message-too-long'),
+    })
     // Rate window: two full-shape posts back to back from the same client —
-    // the first reaches the routing trunk (unknown team, honest failure), the
-    // second is refused by the window before the trunk.
+    // the first reaches the routing trunk (unknown team, honest failure + next), the
+    // second is refused by the window before the trunk with code + next.
     const first = await postJson(m.port, '/__dsh_a2a/dispatch', { team: 'dsh/no-such-team', message: 'first' })
-    expect(((await first.json()) as { ok?: boolean }).ok).toBe(false)
+    const firstBody = await first.json() as { ok?: boolean; next?: string }
+    expect(firstBody.ok).toBe(false)
+    expect(firstBody.next).toContain('a2a_teams')
     const second = await postJson(m.port, '/__dsh_a2a/dispatch', { team: 'dsh/no-such-team', message: 'second' })
-    const body = await second.json() as { ok?: boolean; error?: string }
-    expect(body.ok).toBe(false)
-    expect(body.error).toContain('rate limited')
+    expect(await second.json()).toEqual({
+      ok: false,
+      code: 'dispatch-rate-limited',
+      error: 'rate limited: one quick dispatch per 5s per client',
+      next: hostControlRouteRefusalNext('dispatch-rate-limited'),
+    })
   })
 
-  it('honors gateAgentLessCalls=refuse — the host face is a routing principal the owner can switch off', async () => {
+  it('honors gateAgentLessCalls=refuse with code and next — the host face is a routing principal the owner can switch off', async () => {
     const m = await mount([{ name: 'ops', members: [] }], { gateAgentLessCalls: 'refuse' })
     mounted.push(m.dispose)
     const res = await postJson(m.port, '/__dsh_a2a/dispatch', { team: 'dsh/canvas/ops', message: 'refused' })
-    const body = await res.json() as { ok?: boolean; error?: string }
-    expect(body.ok).toBe(false)
-    expect(body.error).toContain('gateAgentLessCalls=refuse')
+    expect(await res.json()).toEqual({
+      ok: false,
+      code: 'agent-less-refused',
+      error: 'gateAgentLessCalls=refuse: host-side (agent-less) routing is disabled by configuration — route from a joined session instead',
+      next: hostControlRouteRefusalNext('agent-less-refused'),
+    })
   })
 })

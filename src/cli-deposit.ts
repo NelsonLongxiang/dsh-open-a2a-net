@@ -251,8 +251,105 @@ export function verifyAdmissionQuery(cardJson: string | undefined, q: { handle: 
   }
 }
 
+/**
+ * The bytes a CLI identity signs for `cli-deposit` `inbox` and `revoke` actions.
+ * The CLI builds the same JSON array (`cli/a2a.mjs`); a unit test pins the two together.
+ */
+export const cliDepositActionPayload = (action: 'inbox' | 'revoke', handle: string, ts: number, afterSeq?: number): string =>
+  action === 'inbox' && afterSeq !== undefined
+    ? JSON.stringify(['a2a-cli-inbox/2', handle, ts, afterSeq])
+    : JSON.stringify([`a2a-cli-${action}`, handle, ts])
+
+/**
+ * Extract the SPKI public key (base64) for a deposited handle (live or offline tombstone),
+ * also supporting partial test doubles that expose only `get()`.
+ */
+export function cliDepositPublicKey(
+  store: Pick<CliDepositStore, 'get'> & { readonly heldKey?: (handle: string) => string | undefined },
+  handle: string,
+): string | undefined {
+  if (typeof store.heldKey === 'function') return store.heldKey(handle)
+  const cardJson = store.get(handle)?.cardJson
+  if (cardJson === undefined) return undefined
+  const key = publicKeyOf(cardJson)
+  return key === '' ? undefined : key
+}
+
+/**
+ * Whether a `cli-deposit` `inbox` or `revoke` request is signed by `handle`'s deposited key,
+ * within `ADMISSION_QUERY_WINDOW_MS`, over the exact action fields.
+ */
+export function verifyCliDepositAction(
+  publicKeySpkiBase64: string | undefined,
+  q: { action: 'inbox' | 'revoke'; handle: string; ts: number; sig: string; afterSeq?: number },
+  now: number,
+): boolean {
+  if (publicKeySpkiBase64 === undefined || publicKeySpkiBase64 === '' || q.handle === '' || !Number.isFinite(q.ts) || Math.abs(now - q.ts) > ADMISSION_QUERY_WINDOW_MS || q.sig === '') return false
+  try {
+    const publicKey = createPublicKey({ key: Buffer.from(publicKeySpkiBase64, 'base64'), format: 'der', type: 'spki' })
+    return verify(null, Buffer.from(cliDepositActionPayload(q.action, q.handle, q.ts, q.afterSeq)), publicKey, Buffer.from(q.sig, 'base64'))
+  } catch {
+    return false
+  }
+}
+
+/**
+ * #57 S1: the bytes a CLI identity signs to run a read-only forward preflight on its home host.
+ * Domain-separated from admission/inbox/revoke; the CLI builds the identical array (`cli/a2a.mjs`).
+ */
+export const forwardCheckQueryPayload = (handle: string, team: string, ts: number, audience?: string): string =>
+  audience === undefined
+    ? JSON.stringify(['a2a-forward-check', handle, team, ts])
+    : JSON.stringify(['a2a-forward-check/2', handle, team, ts, audience])
+
+/**
+ * Whether a `cli-deposit` `forward-check` query is signed by `handle`'s deposited key (live or offline tombstone),
+ * fresh within `ADMISSION_QUERY_WINDOW_MS`, over the exact query fields.
+ */
+export function verifyForwardCheckQuery(
+  publicKeySpkiBase64: string | undefined,
+  q: { handle: string; team: string; ts: number; sig: string; audience?: string },
+  now: number,
+): boolean {
+  if (publicKeySpkiBase64 === undefined || publicKeySpkiBase64 === '' || q.handle === '' || q.team === '' || !Number.isFinite(q.ts) || Math.abs(now - q.ts) > ADMISSION_QUERY_WINDOW_MS || q.sig === '') return false
+  if (q.audience !== undefined && q.audience === '') return false
+  try {
+    const publicKey = createPublicKey({ key: Buffer.from(publicKeySpkiBase64, 'base64'), format: 'der', type: 'spki' })
+    return verify(null, Buffer.from(forwardCheckQueryPayload(q.handle, q.team, q.ts, q.audience)), publicKey, Buffer.from(q.sig, 'base64'))
+  } catch {
+    return false
+  }
+}
+
+/**
+ * #1492: the bytes a CLI identity signs to read the receipt for one task it sent — one row, read-only, the inbox
+ * cursor untouched. Domain-separated from the other CLI forms; the CLI builds the identical array (`cli/a2a.mjs`).
+ */
+export const receiptReadPayload = (handle: string, from: string, taskId: string, contextId: string, ts: number): string =>
+  JSON.stringify(['a2a-receipt-read-v1', handle, from, taskId, contextId, ts])
+
+/**
+ * #1492: whether a receipt read is signed by `handle`'s deposited key (live or offline tombstone), fresh within
+ * `ADMISSION_QUERY_WINDOW_MS`, over exactly the sender, task and conversation it names.
+ */
+export function verifyReceiptRead(
+  publicKeySpkiBase64: string | undefined,
+  q: { handle: string; from: string; taskId: string; contextId: string; ts: number; sig: string },
+  now: number,
+): boolean {
+  if (publicKeySpkiBase64 === undefined || publicKeySpkiBase64 === '' || q.handle === '' || q.from === '' || q.taskId === '' || q.contextId === '' || !Number.isFinite(q.ts) || Math.abs(now - q.ts) > ADMISSION_QUERY_WINDOW_MS || q.sig === '') return false
+  try {
+    const publicKey = createPublicKey({ key: Buffer.from(publicKeySpkiBase64, 'base64'), format: 'der', type: 'spki' })
+    return verify(null, Buffer.from(receiptReadPayload(q.handle, q.from, q.taskId, q.contextId, q.ts)), publicKey, Buffer.from(q.sig, 'base64'))
+  } catch {
+    return false
+  }
+}
+
 export const MAILBOX_CAP = 64
 export const MAILBOX_TEXT_CAP = 4000
+/** #990: cap on orphaned `nextSeq` cursors kept after their deposit and mailbox are gone. */
+export const CLI_NEXT_SEQ_CAP = 256
 
 export class CliDepositStore {
   private deposits = new Map<string, CliDeposit>()
@@ -266,10 +363,35 @@ export class CliDepositStore {
   private receiptCommits:ReceiptMailboxCommit[]=[]
   private receiptCommitsCorrupt=false
   private now: () => number
+  /** >0 while inside batch(): mutations coalesce into one synchronous commit at batch exit. */
+  private batchDepth = 0
+  private batchDirty = false
 
   constructor(private readonly path: string, options?: { now?: () => number }) {
     this.now = options?.now ?? (() => Date.now())
     this.restore()
+  }
+
+  /**
+   * Run a synchronous sequence of deposit/mail/revoke/sweep mutations with one atomic commit on exit.
+   * Single calls outside batch() keep their immediate synchronous commit contract; receipt-journal writes stay immediate.
+   */
+  batch<T>(fn: () => T): T {
+    this.batchDepth += 1
+    try {
+      return fn()
+    } finally {
+      this.batchDepth -= 1
+      if (this.batchDepth === 0 && this.batchDirty) {
+        this.batchDirty = false
+        this.persist()
+      }
+    }
+  }
+
+  private requestPersist(): void {
+    if (this.batchDepth > 0) this.batchDirty = true
+    else this.persist()
   }
 
   /** Deposit (or refresh) one CLI card. TTL is clamped to the 4h ruling. */
@@ -303,13 +425,17 @@ export class CliDepositStore {
     const row: CliDeposit = { handle, name, cardJson, depositedAt: at, expiresAt: at + ttl }
     this.deposits.set(handle, row)
     this.pruneTombstones()
-    this.persist()
+    this.requestPersist()
     return { ok: true, handle, expiresAt: row.expiresAt }
   }
 
   revoke(handle: string): boolean {
     const had = this.deposits.delete(handle)
-    if (had) this.persist()
+    if (had) {
+      this.dropOrphanedHandle(handle)
+      this.pruneOrphanedNextSeq()
+      this.requestPersist()
+    }
     return had
   }
 
@@ -398,7 +524,7 @@ export class CliDepositStore {
     // gh#113: the cap still holds, but what it pushes out is counted, not lost silently.
     if (list.length > MAILBOX_CAP) this.dropped.set(handle, (this.dropped.get(handle) ?? 0) + list.length - MAILBOX_CAP)
     this.mailbox.set(handle, list.slice(0, MAILBOX_CAP))
-    this.persist()
+    this.requestPersist()
     return list.slice(MAILBOX_CAP)
   }
 
@@ -505,6 +631,26 @@ export class CliDepositStore {
     return [...(this.mailbox.get(handle) ?? [])]
   }
 
+  /**
+   * #1492: the row in `handle`'s own mailbox that answers task `taskId` (its `receipt_for`) from `from` in conversation
+   * `contextId` — the newest result among them, else the newest interim one (an acknowledgement, a progress step or a
+   * question, as the ledger's holdsRow counts them), so a late interim row never hides the result. Null when none
+   * matches; 'scope' when none matches but the ledger accepted (settled or held) a receipt for the task from another
+   * sender or conversation — a row the ledger turned away (anyone may mail one) never makes a refusal, and with
+   * `trustVerdicts` false (settlementAuth off, which stores most rows settled without judging them) no row does.
+   * A question is told by its canonical transport id `attention-<task>-<qid>`; one sent on another id reads as a
+   * result. Reads only: no cursor moves.
+   */
+  receiptRow(handle: string, taskId: string, from: string, contextId: string, trustVerdicts = true): CliMail | null | 'scope' {
+    const rows = (this.mailbox.get(handle) ?? []).filter(m => m.receipt_for === taskId)
+    const exact = rows.filter(m => m.from === from && m.context_id === contextId)
+    const interim = (m: CliMail): boolean => m.disposition === 'acknowledged' || m.disposition === 'progress'
+      || (m.disposition === 'attention' && m.task_id?.startsWith(`attention-${taskId}-`) === true)
+    const row = exact.find(m => !interim(m)) ?? exact[0]
+    if (row !== undefined) return row
+    return trustVerdicts && rows.some(m => m.settlement === 'settled' || m.settlement === 'held') ? 'scope' : null
+  }
+
   /** gh#113: the mailbox with its seq bounds and loss counter; `afterSeq` keeps only newer rows. */
   readMailbox(handle: string, afterSeq?: number): CliMailbox {
     const all = this.mailbox.get(handle) ?? []
@@ -529,18 +675,56 @@ export class CliDepositStore {
 
   private sweep(): void {
     const now = this.now()
+    let dirty = false
     for (const [handle, row] of this.deposits) {
-      if (row.expiresAt <= now && row.expiredAt === undefined) this.markExpired(row)
+      if (row.expiresAt <= now && row.expiredAt === undefined) {
+        this.markExpired(row, false)
+        dirty = true
+      }
     }
+    if (dirty) this.pruneAndPersist()
   }
 
-  /** Mark one row expired (tombstone) and persist. */
-  private markExpired(row: CliDeposit): CliDeposit {
+  /** Mark one row expired (tombstone) and persist unless the caller batches the sweep. */
+  private markExpired(row: CliDeposit, persist = true): CliDeposit {
     const tomb: CliDeposit = { ...row, expiredAt: this.now() }
     this.deposits.set(tomb.handle, tomb)
-    this.pruneTombstones()
-    this.persist()
+    if (persist) this.pruneAndPersist()
     return tomb
+  }
+
+  private pruneAndPersist(): void {
+    this.pruneTombstones()
+    this.requestPersist()
+  }
+
+  /** #990: whether an unfinished receipt commit still references `handle`'s mailbox. */
+  private hasPendingReceiptCommit(handle: string): boolean {
+    return this.receiptCommits.some(r => r.phase === 'pending' && r.handle === handle)
+  }
+
+  /** #990: reclaim mailbox and loss counters once a handle leaves `deposits` and has no pending receipt commit. */
+  private dropOrphanedHandle(handle: string): void {
+    if (this.deposits.has(handle) || this.hasPendingReceiptCommit(handle)) return
+    this.mailbox.delete(handle)
+    this.dropped.delete(handle)
+    this.truncated.delete(handle)
+  }
+
+  /**
+   * #990: bound orphaned `nextSeq` entries for handles no longer in `deposits`, `mailbox`, or pending receipt commits.
+   * Rotating `epoch` when any orphaned cursor is dropped guarantees a re-deposited handle never reuses seq=1 under the old epoch.
+   */
+  private pruneOrphanedNextSeq(): void {
+    if (this.nextSeq.size <= CLI_NEXT_SEQ_CAP) return
+    let pruned = false
+    for (const handle of this.nextSeq.keys()) {
+      if (this.nextSeq.size <= CLI_NEXT_SEQ_CAP) break
+      if (this.deposits.has(handle) || this.mailbox.has(handle) || this.hasPendingReceiptCommit(handle)) continue
+      this.nextSeq.delete(handle)
+      pruned = true
+    }
+    if (pruned) this.epoch = newEpoch()
   }
 
   /** Keep at most TOMBSTONE_CAP offline rows — oldest evictions fall off. */
@@ -548,7 +732,12 @@ export class CliDepositStore {
     const tombstones = [...this.deposits.values()].filter(row => row.expiredAt !== undefined)
     if (tombstones.length <= CLI_TOMBSTONE_CAP) return
     tombstones.sort((a, b) => (a.expiredAt ?? 0) - (b.expiredAt ?? 0))
-    for (let i = 0; i < tombstones.length - CLI_TOMBSTONE_CAP; i += 1) this.deposits.delete(tombstones[i]!.handle)
+    for (let i = 0; i < tombstones.length - CLI_TOMBSTONE_CAP; i += 1) {
+      const handle = tombstones[i]!.handle
+      this.deposits.delete(handle)
+      this.dropOrphanedHandle(handle)
+    }
+    this.pruneOrphanedNextSeq()
   }
 
   private persist(): void {

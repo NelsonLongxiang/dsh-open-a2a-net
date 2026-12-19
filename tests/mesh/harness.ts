@@ -9,7 +9,7 @@
  */
 import { mkdtempSync, cleanupBeforeTempDirs } from '../temp-dirs.ts'
 import { createServer, type IncomingMessage, type Server } from 'node:http'
-import { generateKeyPairSync, createPrivateKey, createPublicKey } from 'node:crypto'
+import { generateKeyPairSync, createPrivateKey, createPublicKey, sign, type KeyObject } from 'node:crypto'
 import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -23,6 +23,7 @@ import WebServer from '@deepseek-ai/dsh-host-webserver'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { signCard, encodePublicKey } from '../../src/card.ts'
+import { cliDepositActionPayload } from '../../src/cli-deposit.ts'
 import type { A2aPeerCard } from '../../src/types.ts'
 import { apply, type Config } from '../../src/index.ts'
 
@@ -62,6 +63,8 @@ export interface MeshNodeOptions extends Partial<Config> {
   host?: string
   /** Fixed listen port (pair with {@link reservePort} for mutual seeds). */
   port?: number
+  /** Compute config fields (or wire peer fixtures) once WebServer binds its actual port, before `apply()` runs. */
+  resolveConfig?: (port: number) => Partial<Config> | void
   /** Reuse a home directory (key + peers.json survive restarts). */
   home?: string
   /** This node's agent reply behavior; defaults to `ok from <name>: <message>`. */
@@ -130,16 +133,104 @@ export function runContext(agent?: Agent): ToolRunContext {
   return { signal: new AbortController().signal, ...(agent !== undefined ? { agent } : {}) } as unknown as ToolRunContext
 }
 
-/** Reserve one ephemeral port by binding and releasing it (tiny race, retried by listen failures). */
-export async function reservePort(): Promise<number> {
-  return await new Promise((resolve, reject) => {
+const RECENT_PORT_COOLDOWN_MS = 15_000
+const RECENT_PORT_RETRY_LIMIT = 64
+const BOOT_ADDRINUSE_DELAYS_MS = [25, 50, 100, 200, 400] as const
+const recentReservedPorts = new Map<number, number>()
+
+function pruneRecentPorts(now: number): void {
+  for (const [port, until] of recentReservedPorts) {
+    if (until <= now) recentReservedPorts.delete(port)
+  }
+}
+
+/** True when an error (or its cause chain) is a TCP bind EADDRINUSE failure. */
+export function isAddrInUseError(error: unknown): boolean {
+  let cur: unknown = error
+  for (let depth = 0; depth < 6 && cur !== null && cur !== undefined; depth += 1) {
+    if (typeof cur === 'object') {
+      const code = (cur as { code?: unknown }).code
+      if (code === 'EADDRINUSE') return true
+      const message = (cur as { message?: unknown }).message
+      if (typeof message === 'string' && message.includes('EADDRINUSE')) return true
+      cur = (cur as { cause?: unknown }).cause
+      continue
+    }
+    if (typeof cur === 'string' && cur.includes('EADDRINUSE')) return true
+    break
+  }
+  return false
+}
+
+function bindProbeServer(): Promise<{ server: net.Server; port: number }> {
+  return new Promise((resolve, reject) => {
     const probe = net.createServer()
     probe.once('error', reject)
     probe.listen(0, '127.0.0.1', () => {
       const address = probe.address() as net.AddressInfo
-      probe.close(() => resolve(address.port))
+      resolve({ server: probe, port: address.port })
     })
   })
+}
+
+function closeProbeServer(server: net.Server): Promise<void> {
+  return new Promise(resolve => {
+    server.close(() => resolve())
+  })
+}
+
+/**
+ * Reserve `count` distinct ephemeral ports simultaneously: all probe sockets stay bound until every
+ * port is picked (preventing the OS from recycling a just-closed port within the same batch or
+ * cooldown window), then every probe closes before returning.
+ */
+export async function reservePorts(count: number): Promise<number[]> {
+  if (!Number.isInteger(count) || count < 0) throw new RangeError(`reservePorts: invalid count ${String(count)}`)
+  if (count === 0) return []
+  const now = Date.now()
+  pruneRecentPorts(now)
+  const held: net.Server[] = []
+  const picked: number[] = []
+  const batchSet = new Set<number>()
+  try {
+    let attempts = 0
+    while (picked.length < count) {
+      const { server, port } = await bindProbeServer()
+      held.push(server)
+      attempts += 1
+      if (batchSet.has(port)) continue
+      if (recentReservedPorts.has(port) && attempts < count + RECENT_PORT_RETRY_LIMIT) continue
+      batchSet.add(port)
+      picked.push(port)
+    }
+    const until = Date.now() + RECENT_PORT_COOLDOWN_MS
+    for (const port of picked) recentReservedPorts.set(port, until)
+    return picked
+  } finally {
+    await Promise.all(held.map(closeProbeServer))
+  }
+}
+
+/** Reserve one ephemeral port, deduplicated across the short cooldown window so sequential calls cannot collide. */
+export async function reservePort(): Promise<number> {
+  return (await reservePorts(1))[0]!
+}
+
+/**
+ * Retry a multi-node fixture setup when an external process steals a pre-reserved port (`EADDRINUSE`).
+ * Callers must dispose any partially booted nodes before letting `EADDRINUSE` escape.
+ */
+export async function bootWithRetry<T>(fn: () => Promise<T>, maxAttempts = 4): Promise<T> {
+  let lastError: unknown
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      return await fn()
+    } catch (error) {
+      if (!isAddrInUseError(error) || attempt === maxAttempts) throw error
+      lastError = error
+    }
+  }
+  throw lastError
 }
 
 /** Extract comparable text from a steer payload (string or structured object). */
@@ -160,7 +251,7 @@ const MESH_TIMING: Partial<Config> = {
  * Full parsed-config defaults (apply receives post-schema config; a plain
  * object must carry every defaulted field, mirroring wire/apply.spec.ts's
  * makeConfig) plus the mesh timing knobs. Scope defaults match production;
- * scope-off scenarios must set teamScopeRouting/teamScopeInfo: false explicitly.
+ * scope-off scenarios must set teamScope: false explicitly.
  */
 function meshConfig(options: MeshNodeOptions): Config {
   return {
@@ -177,8 +268,7 @@ function meshConfig(options: MeshNodeOptions): Config {
     peerAllowlist: options.peerAllowlist ?? [],
     referralLearning: options.referralLearning ?? true,
     sessionNodes: options.sessionNodes ?? false,
-    teamScopeRouting: options.teamScopeRouting ?? true,
-    teamScopeInfo: options.teamScopeInfo ?? true,
+    teamScope: options.teamScope ?? true,
     // #64 step 1: production closes the OriginClaim window by default; mesh fixtures post unsigned deliveries straight at
     // a node to play a caller, so they keep it open unless a test closes it (origin-claim-window.spec.ts pins closed).
     originClaimWindow: options.originClaimWindow ?? true,
@@ -197,18 +287,43 @@ function meshConfig(options: MeshNodeOptions): Config {
   } as Config
 }
 
+/**
+ * Start a Cordis `Context` with `SystemPrompt`, `ToolRuntime`, `TimerService`, and `WebServer`,
+ * retrying transient `EADDRINUSE` with backoff when binding a fixed (`port !== 0`) listener.
+ * Shared by `bootNode` and custom mesh fixtures (`mount` / `bootHost`), including same-port restarts.
+ */
+export async function bootWebServerContext(
+  listen: { host?: string; port?: number } = {},
+  extraPlugins?: (ctx: Context) => Promise<void>,
+): Promise<Context> {
+  const fixedPort = listen.port !== undefined && listen.port !== 0
+  const maxAttempts = fixedPort ? BOOT_ADDRINUSE_DELAYS_MS.length + 1 : 1
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    const candidate = new Context()
+    try {
+      await candidate.plugin(SystemPrompt)
+      await candidate.plugin(ToolRuntime)
+      await candidate.plugin(TimerService)
+      await candidate.plugin(WebServer, { host: listen.host ?? '127.0.0.1', port: listen.port ?? 0 })
+      if (extraPlugins !== undefined) await extraPlugins(candidate)
+      return candidate
+    } catch (error) {
+      await candidate.fiber.dispose().catch(() => {})
+      if (!fixedPort || !isAddrInUseError(error) || attempt === maxAttempts) throw error
+      await new Promise(resolve => setTimeout(resolve, BOOT_ADDRINUSE_DELAYS_MS[attempt - 1]))
+    }
+  }
+  throw new Error('bootWebServerContext: unreachable')
+}
+
 /** Boot ONE real plugin node: full fiber, real web server, real announce key. */
 export async function bootNode(options: MeshNodeOptions): Promise<MeshNode> {
   const home = options.home ?? tmpHome()
   const reply: ReplyFn = options.reply ?? ((message) => `ok from ${options.name}: ${message}`)
-  const ctx = new Context()
-  cleanupBeforeTempDirs(() => ctx.fiber.dispose())
-  await ctx.plugin(SystemPrompt)
-  await ctx.plugin(ToolRuntime)
-  await ctx.plugin(TimerService)
-  await ctx.plugin(WebServer, { host: options.host ?? '127.0.0.1', port: options.port ?? 0 })
-  await ctx.plugin(FakeAgentsService)
-  const agents = ctx.get('agents') as unknown as FakeAgentsService
+  const activeCtx = await bootWebServerContext({ host: options.host ?? '127.0.0.1', port: options.port ?? 0 })
+  cleanupBeforeTempDirs(() => activeCtx.fiber.dispose())
+  await activeCtx.plugin(FakeAgentsService)
+  const agents = activeCtx.get('agents') as unknown as FakeAgentsService
   const agent = {
     // A real-shaped session id: id8() strips the `session-` prefix and
     // slices 8 hex chars, so the published session team is `<team>/01234567`
@@ -226,13 +341,13 @@ export async function bootNode(options: MeshNodeOptions): Promise<MeshNode> {
       agent.session.events.push({ type: 'user/message', data: { content: blocks } })
       const out = reply(steerText(payload), options.name)
       agent.session.events.push({ type: 'assistant/message', data: { message: { content: [{ type: 'text', text: out }] } } })
-      ctx.emit('agent/status', { agent: agent as unknown as Agent, status: 'idle' })
+      activeCtx.emit('agent/status', { agent: agent as unknown as Agent, status: 'idle' })
     },
   } as unknown as Agent & { session: { events: unknown[] } }
   agents.agent = agent
   // The agent is live from boot (the session-node face tracks live roots via
   // this event); unjoined sessions stay network-invisible by design.
-  ctx.emit('agent/created', { agent: agent as unknown as Agent })
+  activeCtx.emit('agent/created', { agent: agent as unknown as Agent })
   const steerCalls: unknown[] = []
   const originalSteer = agent.steer.bind(agent)
   // #306-era fixture honesty: with the default reply the target answers every steer, and its
@@ -253,11 +368,12 @@ export async function bootNode(options: MeshNodeOptions): Promise<MeshNode> {
   // Readable durable-queue facade for reminder backpressure; ordinary scripted turns still consume at the next microtask.
   const pending: import('@deepseek-ai/dsh-llm').UserMessage[] = []
   ;(agent as any).inbox = {nextTurn:pending,nextStep:[],remove:(id:unknown)=>{const i=pending.findIndex(m=>m.id===id);if(i<0)return false;pending.splice(i,1);return true}}
-  agent.followup = payload => {pending.push(payload);queueMicrotask(()=>{const i=pending.indexOf(payload);if(i<0)return;pending.splice(i,1);ctx.emit('agent/inbox/claimed',{agent,message:payload,turn:1});agent.steer(payload)})}
-  const { agentId: _agentId, silent: _silent, ...configOptions } = options
+  agent.followup = payload => {pending.push(payload);queueMicrotask(()=>{const i=pending.indexOf(payload);if(i<0)return;pending.splice(i,1);activeCtx.emit('agent/inbox/claimed',{agent,message:payload,turn:1});agent.steer(payload)})}
+  const port = (activeCtx as unknown as { webServer: WebServer }).webServer.port
+  const { agentId: _agentId, silent: _silent, resolveConfig, ...configOptions } = options
   void _agentId
-  apply(ctx, meshConfig({ ...configOptions, home }))
-  const port = (ctx as unknown as { webServer: WebServer }).webServer.port
+  const dynamicConfig = resolveConfig?.(port) ?? {}
+  apply(activeCtx, meshConfig({ ...configOptions, ...dynamicConfig, home }))
   return {
     name: options.name,
     session: options.session,
@@ -265,7 +381,7 @@ export async function bootNode(options: MeshNodeOptions): Promise<MeshNode> {
     baseUrl: `http://127.0.0.1:${String(port)}`,
     port,
     home,
-    ctx,
+    ctx: activeCtx,
     agents,
     setReply(next: ReplyFn) {
       ;(agent as unknown as { steer: (payload: unknown) => void }).steer = (payload: unknown) => {
@@ -278,12 +394,12 @@ export async function bootNode(options: MeshNodeOptions): Promise<MeshNode> {
         agent.session.events.push({ type: 'user/message', data: { content: blocks } })
         const out = next(steerText(payload), options.name)
         agent.session.events.push({ type: 'assistant/message', data: { message: { content: [{ type: 'text', text: out }] } } })
-        ctx.emit('agent/status', { agent: agent as unknown as Agent, status: 'idle' })
+        activeCtx.emit('agent/status', { agent: agent as unknown as Agent, status: 'idle' })
       }
     },
     steered: steerCalls,
     dispose: async () => {
-      await ctx.fiber.dispose()
+      await activeCtx.fiber.dispose()
     },
   }
 }
@@ -291,6 +407,19 @@ export async function bootNode(options: MeshNodeOptions): Promise<MeshNode> {
 /** POST one JSON body to a node's route. */
 export const postJson = (url: string, path: string, body: unknown): Promise<Response> =>
   globalThis.fetch(`${url}${path}`, { method: 'POST', body: JSON.stringify(body) })
+
+/** Sign a `cli-deposit` `inbox` or `revoke` request body with the handle's Ed25519 private key. */
+export function signedCliDepositAction(
+  key: KeyObject,
+  action: 'inbox' | 'revoke',
+  handle: string,
+  extra: { readonly after_seq?: number; readonly ts?: number } = {},
+): Record<string, unknown> {
+  const ts = extra.ts ?? Date.now()
+  const afterSeq = action === 'inbox' ? extra.after_seq : undefined
+  const sig = sign(null, Buffer.from(cliDepositActionPayload(action, handle, ts, afterSeq)), key).toString('base64')
+  return { action, handle, ...(afterSeq !== undefined ? { after_seq: afterSeq } : {}), ts, sig }
+}
 
 /**
  * Ghost node: a raw HTTP server publishing one hand-crafted card at the
@@ -304,11 +433,11 @@ export interface GhostNode {
   close(): Promise<void>
 }
 
-export async function ghostNode(card: A2aPeerCard, delayMs = 0): Promise<GhostNode> {
+export async function ghostNode(card: A2aPeerCard | (() => A2aPeerCard), delayMs = 0): Promise<GhostNode> {
   const server: Server = createServer(async (req, res) => {
     if (req.url === '/.well-known/agent-card.json') {
       if (delayMs > 0) await new Promise(resolve => setTimeout(resolve, delayMs)) // a slow peer (#61 probe verdict)
-      const body = JSON.stringify(card)
+      const body = JSON.stringify(typeof card === 'function' ? card() : card)
       res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) })
       res.end(body)
       return

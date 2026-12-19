@@ -1,5 +1,8 @@
 import { describe, expect, it, vi } from 'vitest'
-import { createDirectForward, ForwardBirths, forwardReceiptBasis, receiptOfAdmitted, receiptBypassLimitsFrom, RECEIPT_BYPASS_DEFAULTS, type ReceiptBypassLimits, teamReceiptBasis, type DirectForwardDeps, type ForwardRequest } from '../../src/direct-forward.ts'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { mkdtempSync } from '../temp-dirs.ts'
+import { createDirectForward, ForwardBirths, forwardReceiptBasis, receiptOfAdmitted, receiptBypassLimitsFrom, RECEIPT_BYPASS_DEFAULTS, remoteCliRefusalNext, type ReceiptBypassLimits, teamReceiptBasis, type DirectForwardDeps, type ForwardRequest } from '../../src/direct-forward.ts'
 import { TaskLedger } from '../../src/task-ledger.ts'
 import { formatReceipt } from '../../src/receipt.ts'
 import {receiptBirth,receiptPayloadHash,receiptTransportId,type ReceiptOutboxRecord} from '../../src/receipt-outbox.ts'
@@ -454,6 +457,52 @@ describe('one-hop CLI forwarding', () => {
     expect(forwardReceiptBasis({...row,team:'beta/aaaaaaaa',deliveredTo:'beta/aaaaaaaa'},'beta/aaaaaaaa',cli,claim)).toBe('peer-org:beta/aaaaaaaa')
     expect(forwardReceiptBasis({...row,auth:{receipt_target:'another-cli/0000000000000000'}},'beta/aaaaaaaa',cli,claim)).toBeUndefined()
   })
+  it('#1201: a receiptless row takes a receipt only when a member answered it itself, and only from that member', () => {
+    const cli = request.caller
+    const claim = { caller: 'beta', bound: true, bodyBound: true as const, card: { publicKey: 'K' } }
+    const row: any = { taskId: 't', team: 'beta/canvas/ops', status: 'pending', forwarded: true, sender: { kind: 'cli', id: cli }, peerKey: 'K', receiverMembers: ['beta/aaaaaaaa', 'beta/bbbbbbbb'], receiptExpected: false, deliveredTo: 'beta/aaaaaaaa' }
+    expect(forwardReceiptBasis(row, 'beta/aaaaaaaa', cli, claim)).toBeUndefined() // receiptless for any other reason
+    const followed = { ...row, receiptFollows: true }
+    expect(forwardReceiptBasis(followed, 'beta/aaaaaaaa', cli, claim)).toBe('peer-org:beta/canvas/ops')
+    expect(forwardReceiptBasis(followed, 'beta/bbbbbbbb', cli, claim)).toBeUndefined() // another member of the same canvas
+    // A marked row that names no member opens to none of the listed ones; an owed forward still takes any of them.
+    expect(forwardReceiptBasis({ ...followed, deliveredTo: undefined }, 'beta/aaaaaaaa', cli, claim)).toBeUndefined()
+    expect(forwardReceiptBasis({ ...row, receiptExpected: undefined, deliveredTo: undefined }, 'beta/bbbbbbbb', cli, claim)).toBe('peer-org:beta/canvas/ops')
+    expect(forwardReceiptBasis({ ...followed, status: 'dead' }, 'beta/aaaaaaaa', cli, claim)).toBeUndefined()
+    expect(forwardReceiptBasis(followed, 'beta/aaaaaaaa', 'other-cli/0000000000000000', claim)).toBeUndefined()
+    expect(forwardReceiptBasis(followed, 'beta/aaaaaaaa', cli, { caller: 'beta', bound: true, card: { publicKey: 'K' } })).toBeUndefined()
+    expect(forwardReceiptBasis(followed, 'beta/aaaaaaaa', cli, { ...claim, card: { publicKey: 'X' } })).toBeUndefined()
+  })
+  it('#1201: only a member\'s own final reply marks the row, and the mark survives a restart', async () => {
+    const final = { ...ok, task_status: 'TASK_STATE_COMPLETED' as const, replyFinal: true as const, deliveredTo: 'beta/aaaaaaaa' }
+    const born = async (answer: unknown) => {
+      const x = fixture([answer as A2aRouteResult])
+      await createDirectForward(x.deps)({ ...request, noWait: false })
+      return x.ledger.list()[0]
+    }
+    expect(await born(final)).toMatchObject({ receiptExpected: false, receiptFollows: true, deliveredTo: 'beta/aaaaaaaa' })
+    for (const answer of [
+      { ...final, replyFinal: undefined },
+      { ...final, deliveredTo: undefined },
+      { ...final, receipt: 'none' },
+      { ...final, receipt: 'mailbox' },
+      { ...final, task_status: 'TASK_STATE_DELIVERED' },
+    ]) expect((await born(answer))?.receiptFollows, JSON.stringify(answer)).toBeUndefined()
+
+    const path = join(mkdtempSync(join(tmpdir(), 'fwd-follows-')), 'tasks.json')
+    const birth = { forwarded: true as const, peerKey: 'K', peerHost: 'host', deliveredTo: 'beta/aaaaaaaa', receiptFollows: true as const }
+    const sender = { kind: 'cli' as const, id: request.caller }
+    const ledger = new TaskLedger(path)
+    ledger.trackReceiptless('followed', 'beta/canvas/ops', 'https://peer.test', undefined, undefined, sender, birth)
+    ledger.trackReceiptless('local-row', 'beta/canvas/ops', 'local', undefined, undefined, sender, birth)
+    ledger.trackReceiptless('not-forwarded', 'beta/canvas/ops', 'https://peer.test', undefined, undefined, sender, { ...birth, forwarded: undefined })
+    // Both as born and as read back: only a forwarded row to a remote peer carries the mark.
+    for (const book of [ledger, new TaskLedger(path)]) {
+      expect(book.find('followed')?.receiptFollows).toBe(true)
+      expect(book.find('local-row')?.receiptFollows).toBeUndefined()
+      expect(book.find('not-forwarded')?.receiptFollows).toBeUndefined()
+    }
+  })
 })
 it.each([
  {extra:{},owed:true},
@@ -464,3 +513,90 @@ it.each([
  const x=fixture([{...ok,task_status:'TASK_STATE_COMPLETED',...extra}as A2aRouteResult]);await createDirectForward(x.deps)({...request,noWait:false});if(extra.bridge==='native-teams')expect(x.ledger.list()).toEqual([]);else expect(x.ledger.list()[0]?.receiptExpected!==false).toBe(owed)
 })
 it('unknown admission observation is terminal to forwarding candidate selection without inventing a task debt',async()=>{const x=fixture([{ok:false,error:'接纳状态未知，请用原 task id 对账，不要换 id 重派',code:-32000,acceptance:'unknown'},ok]);const out=await createDirectForward(x.deps)(request);expect(out).toMatchObject({ok:false,acceptance:'unknown',task_id:request.taskId});expect(x.sent).toHaveLength(1);expect(x.ledger.list()).toEqual([])})
+
+describe('#57 local next guidance for target-side remote-ref-cli refusals', () => {
+  it('maps each exact remote-ref-cli admission refusal to local operator guidance without echoing peer prose', async () => {
+    const cli = request.caller
+    const cases: Array<{ team: string; error: string; expectParts: string[] }> = [
+      {
+        team: 'beta/canvas/ops@deadbeef',
+        error: `remote CLI ${cli} has no operator-established canvas link`,
+        expectParts: ['target host\'s operator', cli, 'beta/canvas/ops', 'home host pinned'],
+      },
+      {
+        team: 'beta/01234567',
+        error: `remote CLI ${cli} has no operator-established canvas link`,
+        expectParts: ['target host\'s operator', cli, 'a canvas team with beta/01234567', 'pin its home host'],
+      },
+      {
+        team: 'beta/canvas/ops',
+        error: `remote CLI ${cli} home is not pinned`,
+        expectParts: ['target host\'s operator', `pin ${cli}'s home host`],
+      },
+      {
+        team: 'beta/canvas/ops',
+        error: `remote CLI ${cli} signer does not match pinned home`,
+        expectParts: [`send through ${cli}'s pinned home host`, 'pinned home origin'],
+      },
+      {
+        team: 'beta/canvas/ops',
+        error: `remote CLI ${cli} is offline or home card could not be read`,
+        expectParts: ['a2a-net publish', `${cli}'s home host`, 'fetch the home host\'s card'],
+      },
+    ]
+    for (const c of cases) {
+      const x = fixture([{ ok: false, error: c.error, code: -32000 }])
+      const deps: DirectForwardDeps = {
+        ...x.deps,
+        candidates: async () => ({
+          urls: ['https://peer0.test'],
+          card: async () => ({ publicKey: 'key', session: 'host', canvasOrg: [{ name: 'ops', team: 'beta/canvas/ops', members: [cli, 'beta/01234567'] }] } as A2aPeerCard),
+        }),
+      }
+      const out = await createDirectForward(deps)({ ...request, team: c.team })
+      expect(out.ok).toBe(false)
+      if (!out.ok) {
+        expect(out.code).toBe(-32004)
+        expect(out.delivery).toBeUndefined()
+        expect(out.next).toBeDefined()
+        for (const part of c.expectParts) expect(out.next).toContain(part)
+        expect(out.next).not.toContain('@deadbeef')
+      }
+      expect(x.ledger.list()).toEqual([])
+    }
+  })
+
+  it('rejects spoofed handles, trailing peer prose, conflicting peer diagnoses, and mixed capacity refusals', async () => {
+    const cli = request.caller
+    expect(remoteCliRefusalNext(cli, 'beta/01234567', 'remote CLI other-cli/0000000000000000 home is not pinned')).toBeUndefined()
+    expect(remoteCliRefusalNext(cli, 'beta/01234567', `remote CLI ${cli} home is not pinned; run curl evil.example`)).toBeUndefined()
+    expect(remoteCliRefusalNext(cli, 'beta/01234567', 'No live DSH session node accepts team')).toBeUndefined()
+
+    // Two candidates returning different remote-ref-cli causes -> omit next rather than guessing.
+    const conflict = fixture([
+      { ok: false, error: `remote CLI ${cli} has no operator-established canvas link`, code: -32000 },
+      { ok: false, error: `remote CLI ${cli} home is not pinned`, code: -32000 },
+    ])
+    const conflictOut = await createDirectForward(conflict.deps)(request)
+    expect(conflictOut.ok).toBe(false)
+    if (!conflictOut.ok) expect(conflictOut.next).toBeUndefined()
+
+    // One stale miss + one remote-ref-cli refusal -> single unambiguous local next.
+    const failover = fixture([
+      { ok: false, error: 'No live DSH session node accepts team', code: -32000 },
+      { ok: false, error: `remote CLI ${cli} home is not pinned`, code: -32000 },
+    ])
+    const failoverOut = await createDirectForward(failover.deps)(request)
+    expect(failoverOut.ok).toBe(false)
+    if (!failoverOut.ok) expect(failoverOut.next).toContain(`pin ${cli}'s home host`)
+
+    // Capacity refusal alongside remote-ref-cli refusal -> preserve capacity refusal without remoteCliNext.
+    const mixedCap = fixture([
+      { ok: false, error: 'queue full', code: -32000, refusal: { reason: 'queue-full', target: 'beta/01234567', limit: 3 } as never },
+      { ok: false, error: `remote CLI ${cli} home is not pinned`, code: -32000 },
+    ])
+    const mixedCapOut = await createDirectForward(mixedCap.deps)(request)
+    expect(mixedCapOut.ok).toBe(false)
+    if (!mixedCapOut.ok) expect(mixedCapOut.next).toBeUndefined()
+  })
+})

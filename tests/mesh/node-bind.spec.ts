@@ -1209,7 +1209,7 @@ describe('N4 — node_update_self under the session taint (owner ruling 2026-11-
   it('signal 1 — an in-process A2A delivery from a TAINTED session taints the target: its later writes queue though its log looks clean', async () => {
     // Admission is not what this pins: both sessions sit in one canvas team (team-x). The
     // tracked peer (scoping off) is what taints the sender first (gh#198: a clean sender's delivery is local).
-    const m = await mount(undefined, undefined, { teamJoinAllowlist: ['core'], peers: ['http://peer-x.test:3080'], teamScopeInfo: false })
+    const m = await mount(undefined, undefined, { teamJoinAllowlist: ['core'], peers: ['http://peer-x.test:3080'], teamScope: false })
     try {
       await nodeWithLayers(m, 'chief', { 当前状态: '第一版' })
       const a = await bindSession(m, A)
@@ -1312,7 +1312,7 @@ describe('N4 — node_update_self under the session taint (owner ruling 2026-11-
 
   it('gh#198: a synchronous local reply takes the replying session\'s taint — clean target, clean caller; tainted target, tainted caller', async () => {
     // Use a real attributed final; a host timeout is not the replying session's content.
-    const m = await mount(undefined, undefined, { teamJoinAllowlist: ['core'], flushTimeoutMs: 50, peers: ['http://peer-x.test:3080'], teamScopeInfo: false })
+    const m = await mount(undefined, undefined, { teamJoinAllowlist: ['core'], flushTimeoutMs: 50, peers: ['http://peer-x.test:3080'], teamScope: false })
     try {
       await nodeWithLayers(m, 'chief', { 当前状态: '第一版' })
       const b = await bindSession(m, B)
@@ -1338,7 +1338,7 @@ describe('N4 — node_update_self under the session taint (owner ruling 2026-11-
   it('signal 3 (gh#198) — an A2A result that names a peer taints the calling session: a status listing a peer, a route that reached for one', async () => {
     // Scoping off: the status lists the tracked peer and the route walks the peer directory (scoped on, a
     // teamless caller sees no peer and is refused by this host — both stay clean, pinned above and in the unit spec).
-    const m = await mount(undefined, undefined, { peers: ['http://peer-x.test:3080'], teamScopeInfo: false, teamScopeRouting: false })
+    const m = await mount(undefined, undefined, { peers: ['http://peer-x.test:3080'], teamScope: false, })
     try {
       await nodeWithLayers(m, 'chief', { 当前状态: '第一版' })
       const a = await bindSession(m, A)

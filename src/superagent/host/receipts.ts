@@ -161,10 +161,23 @@ export class A2aReceipts {
    * first reply is its formal receipt, so this is the transport's own acknowledgement. One at a time; a failure is tried
    * again on a later pass; a request that can never be acknowledged is not tried again in this process.
    */
+  /** Zero-clone pre-check for whether an open ticket still has any target needing an acknowledgement (#1164). */
+  private openTicketNeedsAck(ticket: Readonly<Ticket>): boolean {
+    if (ticket.ended !== undefined || this.d.parentOf?.(ticket.id) !== undefined) return false
+    const originTask = this.d.store.triggers.a2aTaskOf(ticket.origin.triggerId)
+    if (originTask !== undefined && !this.ackSettled.has(originTask) && !this.acknowledgedInLedger(originTask)) return true
+    for (const input of ticket.inputs) {
+      if (input.kind !== 'trigger' || input.deliveredTo === undefined || ticket.origin.triggerIds.includes(input.triggerId)) continue
+      const followTask = this.d.store.triggers.a2aTaskOf(input.triggerId)
+      if (followTask !== undefined && !this.ackSettled.has(followTask) && !this.acknowledgedInLedger(followTask) && !this.outcomeReceipted.has(input.triggerId) && !this.d.a2a.answered(followTask)) return true
+    }
+    return false
+  }
+
   acknowledgeRequests(): void {
     if (this.acknowledging || !this.d.a2aOn()) return
     const due: Array<{ task: string; ticketId: string; address: Record<string, string>; text: string }> = []
-    for (const ticket of this.d.store.tickets.open()) {
+    for (const ticket of this.d.store.tickets.where(row => this.openTicketNeedsAck(row))) {
       if (this.d.parentOf?.(ticket.id) !== undefined) continue
       const trigger = this.d.store.triggers.get(ticket.origin.triggerId)
       const address = trigger?.source === 'a2a' && trigger.human !== true ? trigger.channel?.address : undefined

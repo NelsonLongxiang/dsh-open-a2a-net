@@ -9,6 +9,7 @@
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, timingSafeEqual, sign as edSign } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { networkInterfaces } from 'node:os'
+import { getHeapStatistics } from 'node:v8'
 import { selectLanIPv4 } from './lan-ip.ts'
 import { isLinkKey, normalizeLinkKeys, originOf, outboundKeyFor } from './link-keys.ts'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
@@ -43,26 +44,30 @@ import { LayoutStore } from './layout-store.ts'
 import { peerLinkDisplay } from './peer-link-display.ts'
 import { canvasOwners, canvasFailure } from './canvas-discovery.ts'
 import { fileURLToPath } from 'node:url'
-import { JoinedSessions } from './joined-store.ts'
+import { JoinedSessions, type JoinedReloadResult } from './joined-store.ts'
+import { createHandoverWake } from './handover-wake.ts'
 import { ExposureStore } from './exposure-store.ts'
 import { applyOwnerSettings, loadSeatNames, onHomeA2aWritten, writeHomeA2a, type OwnerSettings } from './owner-settings.ts'
 import { createLiveNetConfig, forgetPeerEntries } from './live-net-config.ts'
 import { CLI_HANDLE_RE, CliDepositStore, markReturnedReceipt, remoteCliTarget, type ReceiptSettlement } from './cli-deposit.ts'
+import { WakeBlockedError, WakeCoordinator, canQueueBlockedWake, isGlobalWakeBudgetBlock, wakeRefusalText, type WakeBlockReason, type WakePath, type WakePriority } from './wake-guard.ts'
 import { archivedBySameReceipt } from './task-ledger-rows.ts'
-import { cliHomeChoices, decideCliHome } from './cli-home.ts'
+import { cliHomeChoices, cliHomeOrigin, decideCliHome } from './cli-home.ts'
 import { forwardScope, outboundScope, type OutboundScopeRecords } from './outbound-scope.ts'
-import { createDirectForward, ForwardBirths, receiptBypassLimitsFrom } from './direct-forward.ts'
-import { TeamMembershipStore } from './team-store.ts'
+import { createDirectForward, ForwardBirths, preflightDirectForward, receiptBypassLimitsFrom } from './direct-forward.ts'
+import { retiredRosterWarnings } from './retired-roster.ts'
 import { PeerStore } from './peer-store.ts'
 import { SelfReferralFilter } from './self-suppress.ts'
 import { resolveStageMount } from './stage-mount.ts'
 import { TaskLedger, TASK_STALE_TTL_MS, SUMMARY_CAP, ARCHIVE_CAP, archivedEndedBy, briefOf, type OutboundBirth, type ReceiptResolvedInfo, type Sender, type SettlementJudge, type TaskRecord } from './task-ledger.ts'
 import { formatReceipt, holdsRow, parseReceipt, receiptExtras, receiptTaskId, taskIdRefusal } from './receipt.ts'
-import { holdsOpenTicket, readSelfChecks } from './superagent/host/self-check-read.ts'
+import { holdsOpenTicket, readSelfChecks, readSeatNotes } from './superagent/host/self-check-read.ts'
 import { SuperagentHost, workerRemotes } from './superagent/host/index.ts'
 import { registerSuperagentTools } from './superagent/host/tools.ts'
+import { ActionJournal } from './superagent/host/action-identity.ts'
+import { createProgressiveDisclosure, effectiveToolName } from './superagent/host/progressive-wiring.ts'
 import { peerDeliveryId, peerMessageText, signPeerStatus, type PeerMessage } from './superagent/host/peer-channel.ts'
-import { ASSISTANT_PRESET, BUILDER_PRESET, RoleTools, scopeKeyOf, type RoleAgent } from './superagent/host/role-tools.ts'
+import { ASSISTANT_PRESET, BUILDER_PRESET, RoleTools, YGL_WORK_TOOLS, scopeKeyOf, type RoleAgent } from './superagent/host/role-tools.ts'
 import { assistantMcpServersOf } from './superagent/host/assistant-mcp.ts'
 import { ReconciliationReminders, type ReminderAgent } from './reconciliation-reminders.ts'
 import { ReconciliationInbox } from './reconciliation-inbox.ts'
@@ -78,10 +83,11 @@ import { createFloodGuard, fileChannelAdvice } from './flood-guard.ts'
 import { createQueueGuard, queueFullRefusal, QUEUE_FULL_NEXT, WIRE_ERROR_QUEUE_FULL } from './queue-guard.ts'
 import { resolveZone, type ZoneCardFetch } from './zone.ts'
 import { registerA2aNetworkSkill } from './skill-registration.ts'
-import { isRootOriginUrl, sameMountedUrl, originClaimTeamWarning, signOriginClaim, verifyOriginClaim as verifyOriginClaimOf, type CliDepositCard, type OriginClaimTarget, type OriginClaimVerdict } from './origin-claim.ts'
+import { isRootOriginUrl, sameMountedUrl, originClaimTeamWarning, originClaimForeignCard, requestAudiences, signOriginClaim, verifyOriginClaim as verifyOriginClaimOf, type CliDepositCard, type OriginClaimTarget, type OriginClaimVerdict } from './origin-claim.ts'
 import { allOwnClaimUrls, cardListsOwnClaim, claimUrlForTarget, isOwnClaimCaller, normalizeOriginClaimByPeer, originClaimByPeerWarning, ownClaimUrlsForPeer } from './origin-claim-by-peer.ts'
 import { AuthObserver, type AffectedEntry } from './auth-observer.ts'
 import { claimCovers, allowlistVersion, authorizationRef, buildAuthorization, type SettlementRefusal, callerAdmission, localCandidateAdmission, canonicalAllowlist, judgeSettlement, type Settler, joinedFaceAdmission, refusalOf, sameZoneAdmission, type Admission, type AdmissionRecords, type AllowlistInputs, type PeerOrgEntry, type RemoteCliProof, recheckRemoteCliAuthorization, recheckCallerAdmission } from './task-auth.ts'
+import { activeDelegationHolder, validateLocalDelegation, type WireHandoffPayload } from './task-delegation.ts'
 import type { Context } from '@deepseek-ai/cordis'
 // Type-only: the vendored timer plugin's declaration merging is what puts
 // `ctx.timer` on Context; the runtime service is mounted by app compositions.
@@ -117,6 +123,7 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue }
 import { MessageId } from '@deepseek-ai/dsh-llm'
 import { FollowupDelivery } from './followup-delivery.ts'
+import { ParkedFollowups, resumeParkedFollowups } from './parked-followups.ts'
 
 // The a2a relay producer's own message-source kind: upstream 0.1.7 removed the
 // shared catch-all 'plugin' kind, so producers declare their own. Historical
@@ -142,10 +149,12 @@ import { SessionId } from '@deepseek-ai/dsh-session'
 import { liveRootAgents } from './live-roots.ts'
 import { A2aClient, type A2aFetch, type A2aSchedule, type CardFetchOutcome } from './a2a-client.ts'
 import { MAX_LAYOUT_BODY_BYTES, WIRE_ERROR_PAYLOAD_TOO_LARGE, withinRouteBodyCap } from './transport-caps.ts'
-import type { CardCacheEntry, InFlightRoute, RouteActivityEntry } from './runtime.ts'
+import { BoundedCardCache, CARD_CACHE_CAP, type CardCacheEntry, type InFlightRoute, type RouteActivityEntry } from './runtime.ts'
 import { registerAdminFaces } from './faces/admin.ts'
 import { scopeHints } from './scope-hints.ts'
-import { WindowMeasure } from './window-measure.ts'
+import { originClaimUnboundWindowReading, WindowMeasure } from './window-measure.ts'
+import { ToolCallCounts } from './tool-call-counts.ts'
+import { OriginClaimMeter } from './origin-claim-meter.ts'
 import { registerNodeFaces } from './faces/nodes.ts'
 import { NodeStore } from './node-store.ts'
 import { createNodeBinder, NodeBindings } from './node-bind.ts'
@@ -154,19 +163,32 @@ import { githubProbe } from './node-github.ts'
 import { NEUTRAL_SOURCES, NodeReviewQueue, SessionTaint, localRoute, toolTaint } from './node-self.ts'
 import { registerBuilderIssueTools, registerBuilderTools, type InventoryInput } from './superagent/host/builder-tools.ts'
 import { hostDiffWiring } from './superagent/host/builder-diff-state.ts'
-import { BuilderRegistry } from './superagent/host/builder-registry.ts'; import { BuilderRequestStore, delegateRequestIdFrom } from './superagent/host/builder-requests.ts'; import { readSeatStatus } from './user-sessions.ts'
+import { BuilderRegistry } from './superagent/host/builder-registry.ts'; import { BLUEPRINT_REVIEW_TTL_MS, BuilderRequestStore, buildBlueprintView, delegateRequestIdFrom } from './superagent/host/builder-requests.ts'; import { BlueprintCardLedger, BlueprintCards } from './superagent/host/blueprint-card.ts'
+import { formatBlueprintCardState } from './superagent/host/blueprint-audit.ts'; import { readSeatStatus, lastTurnReason, seatQueuesOf } from './user-sessions.ts'
+import { collectMemberSessionResetReading, createCachedMemberSessionResetReader, INPLACE_RESET_PACKAGE, INPLACE_RESET_SERVICE, MEMBER_SESSION_RESET_SWEEP_INTERVAL_MS, MemberSessionResetRunner } from './superagent/host/member-session-reset.ts'
 import { registerBuilderFace } from './faces/builder.ts'
 import { registerConsentFace } from './faces/consent.ts'
-import { StructuredConsentGate } from './superagent/host/consent-gate.ts'
+import { consentWaiting } from './superagent/host/consent-waiting.ts'
+import { deadProposal } from './superagent/host/consent-liveness.ts'
+import { StructuredConsentGate, type ConsentRecord } from './superagent/host/consent-gate.ts'
+import { deliverConsentNotice } from './superagent/host/consent-notice.ts'
+import { OBSERVER_VISIBLE_INPUT_KINDS } from './superagent/host/observer-context.ts'
 import { defaultGh } from './superagent/host/pr-follow.ts'
 import { createStaffing, staffingTeamRef } from './superagent/host/staffing-wiring.ts'
 import type { StaffingExecutor } from './superagent/host/staffing.ts'
 import { TeamMcpTools } from './superagent/host/team-mcp-tools.ts'
-import { registerTeamRolePrompt } from './superagent/host/team-role-prompt.ts'
-import { browserOwnerProof, configureOwnerDelegates, scopedOwnerControl, touchesRules } from './superagent/host/owner-proof.ts'
+import { missingReceiptReturn, sameReceiptReturn } from './receipt-return-guard.ts'
+import { createProviderCacheUsageTracker, registerTeamRolePrompt, teamRoleResidentProbe, type TeamRolePromptResolver } from './superagent/host/team-role-prompt.ts'
+import { sessionEventAt, sessionEventCount, sessionEventsView, type IndexedEvents, type SessionEventSource } from './session-events.ts'
+import { browserOwnerProof, configureOwnerDelegates, configureOwnerRefusalAudit, keepControlRefusal, scopedOwnerControl, touchesRules } from './superagent/host/owner-proof.ts'
+import { OwnerRefusalAudit } from './superagent/host/owner-refusal-audit.ts'
 import { createOwnerDelegateVerifier } from './superagent/host/owner-delegate-verifier.ts'
-import { OwnerDelegates } from './superagent/host/owner-delegate.ts'
-import { SuperagentTeams, ensureTeamYglHome, ensureTeamYglProject, exportYglBin, startWhenYglKnown, yglCapabilities, yglSettled } from './superagent/host/teams.ts'
+import { OwnerDelegates, readOwnerDelegateAudit } from './superagent/host/owner-delegate.ts'
+import { ASSISTANT_AUDIT_NAME, ASSISTANT_AUDIT_PATH } from './superagent/host/assistant-user.ts'
+import { deliverToSeat } from './superagent/host/assistant-session.ts'
+import type { PromptAgent } from './user-sessions.ts'
+import { SuperagentTeams, ensureMarketYglRoute, ensureTeamYglHome, ensureTeamYglProject, exportYglBin, startWhenYglKnown, yglCapabilities, yglSettled } from './superagent/host/teams.ts'
+import { buildSuperagentYglState } from './superagent/host/ygl-preset-state.ts'
 import { registerWireFaces } from './faces/wire.ts'
 import { IntakeOrigins } from './intake-origins.ts'
 import { redeliverLost, TaskBodies } from './task-bodies.ts'
@@ -175,17 +197,33 @@ import { registerHostQuiet } from './tools/host-quiet.ts'
 import { createInfoTools, type DirectoryTeamRow } from './tools/info.ts'
 import { registerSessionLogFaces } from './faces/session-log.ts'
 import { registerUserSessionFaces } from './faces/user-sessions.ts'
+import { MemberAcceptBook, MEMBER_ACCEPT_REFUSAL } from './member-accept.ts'
 import { readSessionLogTailBounded, TranscriptCache } from './session-log-page.ts'
+import { projectRecentTranscriptEvents, projectTranscriptEvents } from './session-transcript.ts'
 import { scopeRefusal } from './superagent/host/owner-delegate-scope.ts'
+import { controlRefusalNext, hostControlRouteRefusalNext } from './control-refusal.ts'
 import { registerFileFaces } from './faces/files.ts'
 import { registerNetDoctorFaces } from './faces/net-doctor.ts'
-import { effectiveNetView, localFindings, NET_KEY_DEFAULTS, readHomeBlock } from './net-doctor.ts'
-import { registerSuperagentFaces } from './faces/superagent.ts'
+import { registerPairFaces } from './faces/pair.ts'
+import { PairedPeers } from './paired-peers.ts'
+import { networkDeps } from './superagent/host/staffing-wiring.ts'
+import { effectiveNetView, evaluateTargetCliChecks, LINK_CHECK_CLI_MAX, localFindings, pairedHostsSummary, sanitizeTargetCliChecksFromPeer, suggestFixes, NET_KEY_DEFAULTS, readHomeBlock } from './net-doctor.ts'
+import { VerifiedUnadmittedRing } from './verified-unadmitted.ts'
+import { pairingInventory } from './pairing-inventory.ts'
+import { NET_CAPABILITY_BITS } from './peer-net-capability.ts'
+import { locateTeam } from './team-locator.ts'
+import { liveSeatCwds, registerSuperagentFaces, ticketDirTeams } from './faces/superagent.ts'
+import { TICKET_DIR_RETIRE_EVERY_MS, TICKET_DIR_RETIRE_FIRST_MS, scheduleTicketIds, TicketDirRetirer, timerTicketIds } from './superagent/host/ticket-dir-retire.ts'
+import { ticketDirPurger } from './superagent/host/ticket-dir-purge.ts'
+import { ticketDirSources, ticketDirsView } from './superagent/host/ticket-dirs.ts'
 import {RequestRecoveryStore} from './request-recovery.ts'
 import { restrictDirToCurrentUser } from './windows-private-dir.ts'
 import {RequestRecoveryRuntime} from './request-recovery-runtime.ts'
 import {registerRequestRecoveryFace} from './faces/request-recovery.ts'
 import { registerNodeOpsFace } from './faces/node-ops.ts'
+import { captureRunningHost, checkHostPackageDrift } from './superagent/host/host-package-drift.ts'
+import { createCachedSessionLogHealthReader, DEFAULT_SESSION_LOG_TOTAL_WARN_MIB, DEFAULT_SESSION_LOG_WARN_MIB, evaluateSessionLogHealth } from './superagent/host/session-log-health.ts'
+import { createOrphanSubprocessReader } from './superagent/host/orphan-subprocess.ts'
 import { NodeOps, ownPackageRoot } from './superagent/host/node-ops.ts'
 import {registerReceiptCapacityFace} from './faces/receipt-capacity.ts'
 import { SidebarSends } from './sidebar-sends.ts'
@@ -219,10 +257,11 @@ export const name = 'a2a'
 
 export const inject = ['tools', 'timer', 'systemPrompt']
 
-import { Config } from './config.ts'
-import { canvasOwnerFingerprint, splitCanvasOwner, homeCanvasTeam } from './canvas-id.ts'
+import { Config, isWakeExcludedSession, legacyTeamScopeKeys } from './config.ts'
+import { ambiguousCanvasNext, canvasOwnerFingerprint, splitCanvasOwner, homeCanvasTeam } from './canvas-id.ts'
 import { forwardReceiptBasis, teamReceiptBasis } from './direct-forward.ts'
 import { NudgeObservability } from './nudge-observability.ts'
+import { registerFace } from './faces/route-policy.ts'
 export { Config }
 export type { DelegateConfig } from './config.ts'
 
@@ -337,7 +376,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
       '- **Joining**: call `a2a_teams` to discover reachable teams and nodes. Outbound routing NEVER requires join — the session that originates a task is always exempt (initiator face); join buys presence, discovery, and being routed to. Joining itself is a host-side human control (the GUI sidebar A2A panel); check your state anytime with `a2a_whoami`.',
       '- **Teaming**: prefer joining an existing team that fits the task (visible via `a2a_teams`); create a new team (canvas team) only as a fallback when no existing team fits. A node may participate in multiple teams; collaboration happens inside teams.',
       '- **Hygiene**: when your task is complete and no work is pending, leave your teams and the network — stale joined nodes and abandoned teams are network debt. Rejoining later is cheap.',
-      '- **Boundaries**: an unjoined session can still route out (initiator face) and report (`a2a_report`), but has no presence — it is invisible to peer discovery and cannot be routed to. Membership is visible; leaving removes you from peer discovery too. Team-scoped admission (`teamScopeRouting`) applies to joined session callers, never to the originating face.',
+      '- **Boundaries**: an unjoined session can still route out (initiator face) and report (`a2a_report`), but has no presence — it is invisible to peer discovery and cannot be routed to. Membership is visible; leaving removes you from peer discovery too. Team-scoped admission (`teamScope`) applies to joined session callers, never to the originating face.',
     ].join('\n'),
   })
   // F4 slice: say the quiet part at boot instead of leaving the exposure to
@@ -410,16 +449,61 @@ export function apply(ctx: Context, bootConfig: Config): void {
     const patchPath = join(home, 'cordis.patch.yml')
     const running = { peers: config.peers, originClaimUrl: config.originClaimUrl ?? '', originClaimAudiences: config.originClaimAudiences ?? [], originClaimByPeer: config.originClaimByPeer ?? {} }
     const view = effectiveNetView({ running, defaults: NET_KEY_DEFAULTS, home: readHomeBlock(existsSync(patchPath) ? readFileSync(patchPath, 'utf8') : '') })
-    return { ...view, findings: localFindings({ running, announce: config.announce === true, boundHost: webBoundHost, claimRejects: claimRejectsRecent, boundMisses: boundMissRecent }) }
+    const unadmitted = verifiedUnadmitted.list()
+    return { ...view, pairing: pairingInventory({ peers: config.peers, originClaimByPeer: config.originClaimByPeer ?? {}, originClaimAudiences: config.originClaimAudiences ?? [], cards: [...cardCache.entries()].map(([url, entry]) => ({ url, card: entry.card, ...(entry.missAt !== undefined ? { miss: true } : {}) })), ownPublicKey: encodePublicKey(createPublicKey(nodePrivateKey)) }), pairedHosts: pairedHostsSummary(pairedPeersBook.list()), verifiedUnadmitted: unadmitted, findings: localFindings({ running, announce: config.announce === true, boundHost: webBoundHost, claimRejects: claimRejectsRecent, boundMisses: boundMissRecent, verifiedUnadmitted: unadmitted }),
+      // #838 T1: a read-only fragment for what this host found about itself; never run here, never fed the peers' reject rows.
+      ...((fix => fix === undefined ? {} : { suggestion: fix })(suggestFixes({ running, boundMisses: boundMissRecent, hostId: `${config.team}@${ownCanvasFingerprint}` }))) }
   }
-  /** #838 A: ask one configured peer how it sees this host (POST /a2a/link-check, signed and body-bound). A 404 is uninformative on purpose. */
-  async function linkCheckPeer(peer: string): Promise<Record<string, unknown>> {
+  /** #838 A / S2d / #57 S3: ask one configured peer how it sees this host (POST /a2a/link-check, signed and body-bound). A 404 is uninformative on purpose; non-empty `you.audienceMisses` degrades a 200 to `status: 'degraded'`. */
+  async function linkCheckPeer(peer: string, options?: { readonly bilateral?: boolean; readonly checkCli?: boolean }): Promise<Record<string, unknown>> {
+    // #1214: this is the door the operator uses to ask "am I reachable and accepted?" — and, after
+    // fixing the address, to CONFIRM the fix. A cached verdict here would keep refusing, so this
+    // door reads fresh every time (the signer's separate staleness rule still applies).
+    await readOwnCardNow()
     const target = peer.replace(/\/+$/, '') + '/a2a/link-check'
-    const body = '{}'
+    const onlineCli = options?.checkCli === true
+      ? cliDeposits.directoryRows()
+          .filter(row => row.offline !== true && CLI_HANDLE_RE.test(row.team))
+          .map(row => row.team)
+          .sort()
+      : []
+    const cliBatch = onlineCli.slice(0, LINK_CHECK_CLI_MAX)
+    const cliTruncated = onlineCli.length > cliBatch.length
+    const body = JSON.stringify({
+      ...(options?.bilateral === true ? { bilateral: true } : {}),
+      ...(cliBatch.length > 0 ? { checkCli: cliBatch } : {}),
+    })
     const key = outboundKeyFor(target, linkKeyMap, config.apiKey)
     try {
       const response = await peerFetch(target, { method: 'POST', headers: { 'Content-Type': 'application/json', ...originClaimHeaders({ url: target, method: 'POST', body }), ...(key !== '' ? { 'X-API-Key': key } : {}) }, body, redirect: 'manual', signal: AbortSignal.timeout(5_000) })
-      if (response.status === 200) return { status: 'ok', peer, answer: JSON.parse(await response.text()) as unknown }
+      if (response.status === 200) {
+        const answer = JSON.parse(await response.text()) as { ok?: unknown; you?: { audienceMisses?: unknown }; cliChecks?: unknown } | null
+        if (answer === null || typeof answer !== 'object' || answer.ok !== true) {
+          return { status: 'error', peer, error: 'unexpected link-check answer', answer }
+        }
+        const sanitizedCliChecks = cliBatch.length > 0 && Array.isArray(answer.cliChecks)
+          ? sanitizeTargetCliChecksFromPeer(answer.cliChecks, cliBatch)
+          : undefined
+        const cleanAnswer = sanitizedCliChecks !== undefined ? { ...answer, cliChecks: sanitizedCliChecks } : answer
+        const cliSummary = cliBatch.length === 0
+          ? {}
+          : sanitizedCliChecks !== undefined
+            ? {
+                cliChecksStatus: sanitizedCliChecks.every(row => row.status === 'ready') ? 'ready' : 'attention',
+                cliChecks: sanitizedCliChecks,
+                ...(cliTruncated ? { cliChecksTruncated: true } : {}),
+              }
+            : {
+                cliChecksStatus: 'unsupported',
+                cliChecksNote: 'Peer host predates #57 S3 target-side CLI admission checks (cliChecks); upgrade the peer host or inspect its canvas membership and home pins directly.',
+                ...(cliTruncated ? { cliChecksTruncated: true } : {}),
+              }
+        const misses = Array.isArray(answer.you?.audienceMisses) ? answer.you.audienceMisses : []
+        if (misses.length > 0) {
+          return { status: 'degraded', peer, reason: 'audience-miss', audienceMisses: misses, ...cliSummary, answer: cleanAnswer }
+        }
+        return { status: 'ok', peer, ...cliSummary, answer: cleanAnswer }
+      }
       if (response.status === 429) return { status: 'rate-limited', peer }
       return { status: 'refused', peer, httpStatus: response.status, note: 'A refusal never says why. It means the peer does not accept us as a verified peer on this face: our key, our declared URL, our entry in its peers, or our signature. Read the peer host\'s own doctor for the reason.' }
     } catch (error) { return { status: 'unreachable', peer, error: error instanceof Error ? error.message : String(error) } }
@@ -469,6 +553,15 @@ export function apply(ctx: Context, bootConfig: Config): void {
     // remote client: a forwarding header says the real caller is elsewhere, so loopback trust does not apply —
     // otherwise the workbench shell would hand the apiKey to anyone on the internet. Forging one only denies trust.
     if (req.headers['x-forwarded-for'] !== undefined || req.headers.forwarded !== undefined || req.headers['x-real-ip'] !== undefined) return false
+    // Pocket rewrites Host to the upstream loopback authority and always adds
+    // Origin and Sec-Fetch-Site: same-origin, even for CLI requests. Treat
+    // that shape as ineligible for socket-only trust. Browser owner proof
+    // and the configured key are evaluated separately.
+    if (config.rejectProxiedLoopbackControl === true) {
+      if (req.headers.origin !== undefined && req.headers['sec-fetch-site'] === 'same-origin') return false
+      const host = req.headers.host
+      if (host !== undefined && !/^(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]+)?$/i.test(host)) return false
+    }
     const remote = req.socket.remoteAddress
     return remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1'
   }
@@ -488,7 +581,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     let connection: unknown
     try { connection = ctx.get('connection') } catch { return false }
     // A delegate token never stands in for the control key: only a real browser login opens the route without it.
-    return browserOwnerProof(connection, req, { delegate: false }).ok
+    return browserOwnerProof(connection, req, { delegate: false, probe: true }).ok
   }
 
   /**
@@ -523,7 +616,9 @@ export function apply(ctx: Context, bootConfig: Config): void {
   function rejectControl(req: IncomingMessage, res: ServerResponse): void {
     const missingKey = config.apiKey !== '' && !isCrossSite(req)
     const code = missingKey ? 401 : 403
-    const payload = JSON.stringify({ error: missingKey ? 'unauthorized: X-API-Key required' : 'forbidden: untrusted origin' })
+    keepControlRefusal(req, code, missingKey ? 'control-key-missing' : 'untrusted-origin')
+    const refusal = missingKey ? 'unauthorized' : 'untrusted-origin'
+    const payload = JSON.stringify({ code: refusal, error: missingKey ? 'unauthorized: X-API-Key required' : 'forbidden: untrusted origin', next: controlRefusalNext(refusal) })
     res.writeHead(code, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
     res.end(payload)
   }
@@ -537,8 +632,9 @@ export function apply(ctx: Context, bootConfig: Config): void {
     return (req: IncomingMessage, res: ServerResponse): void => {
       const scoped = scopedOwnerControl(req)
       if (scoped === false) {
+        keepControlRefusal(req, 403, 'owner-delegate-scope')
         res.writeHead(403, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify(scopeRefusal))
+        res.end(JSON.stringify({ ...scopeRefusal, next: controlRefusalNext('owner-delegate-scope') }))
         return
       }
       if (scoped !== true && !controlAuthorized(req)) {
@@ -604,7 +700,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     req.on('end', () => {
       if (overflowed) {
         if (!res.writableEnded && !res.headersSent) {
-          const payload = JSON.stringify({ error: 'payload too large', code: WIRE_ERROR_PAYLOAD_TOO_LARGE })
+          const payload = JSON.stringify({ error: 'payload too large', code: WIRE_ERROR_PAYLOAD_TOO_LARGE, next: controlRefusalNext('too-large', maxBytes) })
           res.writeHead(413, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
           res.end(payload)
         }
@@ -614,7 +710,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
       try {
         body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as typeof body; if (body === null || typeof body !== 'object' || Array.isArray(body)) throw new TypeError('control body must be a JSON object') // `null` crashed every route reading body.id
       } catch {
-        const payload = JSON.stringify({ error: 'malformed body' })
+        const payload = JSON.stringify({ code: 'malformed-body', error: 'malformed body', next: controlRefusalNext('malformed-body') })
         res.writeHead(400, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
         res.end(payload)
         return
@@ -627,12 +723,13 @@ export function apply(ctx: Context, bootConfig: Config): void {
         const payload = JSON.stringify({
           error: 'text contains undecodable characters (U+FFFD) — fix the sender encoding and retry',
           code: WIRE_ERROR_TEXT_CORRUPTED,
+          next: controlRefusalNext('text-corrupted'),
         })
         res.writeHead(422, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
         res.end(payload)
         return
       }
-      try { use(body) } catch (error) { logger.warn('control route failed: %s', String(error)); if (!res.headersSent) { res.writeHead(500, { 'Content-Type': 'application/json' }); res.end('{"error":"internal error"}') } else if (!res.writableEnded) res.end() } // runs in the reader's 'end' callback, outside the web server's guard: a throw here would exit the host
+      try { use(body) } catch (error) { logger.warn('control route failed: %s', String(error)); if (!res.headersSent) { res.writeHead(500, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ code: 'internal-error', error: 'internal error', next: controlRefusalNext('internal-error') })) } else if (!res.writableEnded) res.end() } // runs in the reader's 'end' callback, outside the web server's guard: a throw here would exit the host
     })
   }
 
@@ -670,18 +767,51 @@ export function apply(ctx: Context, bootConfig: Config): void {
   // from fetched cards join a bounded, quality-scored store persisted under
   // the same home as the node key.
   const home = config.dshHome === '' ? resolveDshHome() : resolveDshHome(config.dshHome)
+  const memberAccept = new MemberAcceptBook(join(home, 'a2a', 'member-accept.json'))
+  const memberAccepting = (id: string): boolean => !id.startsWith('session-') || memberAccept.accepting(id)
+  const memberAcceptState = (id: string): boolean | undefined => {
+    if (superagentTeams?.ofSession(id)?.roleOf(id) !== 'member') return undefined
+    return memberAccepting(id)
+  }
+  // Schedule activation is a host-owned delivery boundary. A rejected activation admits no new reminder.
+  const onScheduleResolve = ctx.on.bind(ctx) as (name: 'schedule/resolve-agent', handler: (id: string, next: () => Promise<Agent>) => Promise<Agent>) => unknown
+  onScheduleResolve('schedule/resolve-agent', async (id, next) => {
+    if (memberAcceptState(String(id)) === false) throw Error(MEMBER_ACCEPT_REFUSAL)
+    return await next()
+  })
+  // #1442: freeze the running `@deepseek-ai/dsh` host version once at boot; every status/health read compares it read-only against disk.
+  const runningHostSnapshot = captureRunningHost()
+  const readHostPackageDrift = () => checkHostPackageDrift(runningHostSnapshot)
+  // #1447: read-only check for `dsh-subprocess-<pid>-*` scopes whose parent host is gone; reported, never cleaned.
+  const readOrphanSubprocess = createOrphanSubprocessReader()
   // #731: Windows ignores the 0600 every journal here is created with; give the a2a directory an owner-only ACL.
   const a2aDirPrivacy = restrictDirToCurrentUser(join(home, 'a2a'))
   if (a2aDirPrivacy.mode === 'windows-acl' && !a2aDirPrivacy.ok) logger.warn('a2a: could not restrict the a2a directory to the current user (%s); its journals keep the inherited ACL', a2aDirPrivacy.error)
   // The control API's user scope: tokens the owner issued with `a2a-net user issue` stand in for the browser owner.
   const ownerDelegates = new OwnerDelegates(join(home, 'a2a', 'owner-delegates.json'), join(home, 'a2a', 'owner-delegates-audit.jsonl'))
   configureOwnerDelegates(ownerDelegates)
+  // #1213: the owner surface's 401/403 refusals, kept apart from the accepted-use audit above.
+  configureOwnerRefusalAudit(new OwnerRefusalAudit(join(home, 'a2a', 'owner-refusals-audit.jsonl')))
+  const toolCallCounts = new ToolCallCounts(join(home, 'a2a', 'tool-call-counts.json'), Date.now, message => logger.warn(message))
+  ctx.on('tools/pre-execute', (exec, next) => {
+    toolCallCounts.note(exec.name)
+    return next()
+  })
+  ctx.effect(() => {
+    const timer = setInterval(() => toolCallCounts.touch(), 3_600_000)
+    timer.unref?.()
+    return () => { clearInterval(timer); toolCallCounts.touch() }
+  }, 'a2a: daily tool call counts')
   const peerStore = new PeerStore(config.peers, join(home, 'a2a', 'peers.json'))
   // Node identity (docs/design/node-identity.md, N1): human-named nodes and their prompt versions.
   const nodeStore = new NodeStore(join(home, 'a2a'))
   // Restored live sessions synchronize role tools during apply. Their canvas lookup reads this cache through both
   // localHandleResolver (seeded peers) and remote-member resolution, before the later discovery faces are registered.
-  const cardCache = new Map<string, CardCacheEntry>()
+  const cardCache: Map<string, CardCacheEntry> = new BoundedCardCache({
+    cap: CARD_CACHE_CAP,
+    ttlMs: () => config.cardCacheTtlMs,
+    protectedUrls: () => [...peerStore.list(), ...config.delegates.map(delegate => delegate.url)],
+  })
   // Peer boundary model (docs/design/peer-boundary-model.md) — connection
   // layer. referralLearning off freezes the seed set: referrals are neither
   // learned nor offered. A non-empty peerAllowlist admits a referral only
@@ -737,7 +867,86 @@ export function apply(ctx: Context, bootConfig: Config): void {
     // #787: a mapped peer gets the operator-selected local claim URL; everyone else keeps ownCardUrl.
     const callerUrl = claimUrlForTarget(target.url, originClaimByPeer.rules, ownCardUrl)
     if (callerUrl === '') return {}
+    // #1214: the receiver fetches the card at callerUrl and verifies this envelope with THAT card's
+    // public key. When another node answers at the callerUrl (the live finding: two nodes on one IP,
+    // both on the default team), every push is refused as bad-sig and nothing here can tell — the team
+    // rule is blind to it because both cards carry the same team. If the last self-read of our own
+    // callerUrl found a card that is not ours, refuse here with the actual cause instead of signing
+    // into a guaranteed 401.
+    const foreign = foreignCardAtOwnUrl()
+    // A verdict older than cardTtl/4 counts as UNKNOWN, not foreign (#1214 review round 3): the
+    // refusal must not outlive the fix it reported. The next net-doctor check re-reads regardless,
+    // and an unknown verdict signs as before.
+    const stale = ownCardReadAt !== 0 && Date.now() - ownCardReadAt >= Math.max(1, Math.floor(config.cardTtlMs / 4))
+    if (foreign !== undefined && stale !== true && callerUrl === ownCardUrl) throw new Error(foreign)
     return signOriginClaim(target, { caller: config.team, callerUrl, privateKey: nodePrivateKey, unbound: config.originClaimUnboundWindow !== false, now: Date.now() })
+  }
+  /**
+   * The self-read verdict for our own callerUrl (#1214): a message once a fetch found some OTHER
+   * node's card there, undefined while unknown or when the card is ours. Set by readOwnPublishedCard().
+   */
+  let foreignCardMessage: string | undefined
+  /** When the last completed read finished; 0 means none yet. A verdict is re-read after cardTtl/4 (see readOwnCardIfStale). */
+  let ownCardReadAt = 0
+  let ownCardReadInFlight: Promise<void> | undefined
+  function foreignCardAtOwnUrl(): string | undefined {
+    return foreignCardMessage
+  }
+  /**
+   * Read our own published card if the verdict is missing or older than cardTtl/4 (#1214).
+   *
+   * On demand, not on a timer: the verdict only matters when this host is about to sign an
+   * origin claim, and a background read fires even on hosts that never push — an un-awaited global
+   * fetch per refresh, invisible to config.isolated and counted by anything that stubs global fetch
+   * (tests/wire/apply.spec.ts counts every fetch a directory sweep makes). Callers await this.
+   */
+  async function readOwnCardIfStale(signal?: AbortSignal): Promise<void> {
+    const interval = Math.max(1, Math.floor(config.cardTtlMs / 4))
+    if (ownCardReadAt !== 0 && Date.now() - ownCardReadAt < interval) return
+    if (ownCardReadInFlight !== undefined) return ownCardReadInFlight
+    ownCardReadInFlight = readOwnPublishedCard(signal).finally(() => { ownCardReadInFlight = undefined })
+    return ownCardReadInFlight
+  }
+  /**
+   * #1214 review round 3: the door the operator uses to CONFIRM a fix must not answer with a
+   * cached verdict, or the refusal outlives the fix indefinitely (the cardTtl/4 cache can keep a
+   * stale foreign verdict alive for up to 12h, and nothing else ever refreshes it). The doctor
+   * read therefore ignores freshness; a refused verdict still de-duplicates through the in-flight
+   * promise, so concurrent doctor calls share one read.
+   */
+  async function readOwnCardNow(signal?: AbortSignal): Promise<void> {
+    if (ownCardReadInFlight !== undefined) return ownCardReadInFlight
+    ownCardReadInFlight = readOwnPublishedCard(signal).finally(() => { ownCardReadInFlight = undefined })
+    return ownCardReadInFlight
+  }
+  /**
+   * Read the card the outside world gets at ownCardUrl and compare its public key with the key this
+   * host signs with. A mismatch means every origin-claim we send is refused as bad-sig (the receiver
+   * verifies with the fetched card's key), reported together with not-derivable under one error code.
+   * Never throws: a failed read leaves the verdict unknown and signing continues as before.
+   */
+  async function readOwnPublishedCard(signal?: AbortSignal): Promise<void> {
+    if (ownCardUrl === '') return
+    if (signal?.aborted === true) return
+    const base = new URL(ownCardUrl)
+    base.pathname = `${base.pathname.replace(/\/+$/, '')}/.well-known/agent-card.json`
+    base.search = ''; base.hash = ''
+    try {
+      // #1214 review: through the host's own door (fetchImpl), never the global fetch. A global call
+      // here is invisible to config.isolated, outlives disposal, and is counted by anything that
+      // stubs global fetch — tests/wire/apply.spec.ts counts every fetch a directory sweep makes.
+      const timeout = AbortSignal.timeout(5_000)
+      const response = await fetchImpl(base.toString(), { method: 'GET', headers: {}, signal: signal === undefined ? timeout : AbortSignal.any([signal, timeout]) })
+      if (!response.ok) { foreignCardMessage = undefined; return }
+      const served = verifyCard(JSON.parse(await response.text()), Date.now())
+      if (!served.ok) { foreignCardMessage = undefined; return }
+      const ours = encodePublicKey(createPublicKey(nodePrivateKey))
+      foreignCardMessage = served.card.publicKey === ours ? undefined : originClaimForeignCard(ownCardUrl, served.card.session)
+    } catch {
+      foreignCardMessage = undefined
+    } finally {
+      ownCardReadAt = Date.now()
+    }
   }
   /** Local card URLs this host recognizes when judging a specific peer (default + that peer's mapping only). */
   function ownClaimUrlsFor(peerUrl: string): string[] {
@@ -762,30 +971,28 @@ export function apply(ctx: Context, bootConfig: Config): void {
   // host restarts silently dropped every join. The store remounts the node
   // whenever the Agent comes back, until the user leaves.
   const joinedSessions = new JoinedSessions(join(home, 'a2a', 'joined.json'))
+  // #1408: a corrupt store reads as no joins at all (its contract); say so once at boot instead of dropping every seat
+  // from the network in silence, and hold the canvas member prune for this process (see pruneCanvasMemberships).
+  let joinedCorruptHold = joinedSessions.isCorrupt()
+  if (joinedCorruptHold) logger.warn('a2a: joined.json could not be read as a join document; every join intent reads as empty until seats re-join (the unreadable bytes are kept beside it as joined.json.corrupt-*). Canvas member pruning is held for this run.')
   // #19 D3/D4: per-session exposure tiers — 'linked' floor (the absence
   // default, so existing members transfer automatically) with a voluntary
   // 'fleet' opt-up. D4 (成文): group visibility = strictest member tier;
   // v1 ships no group-level knob by design.
   const exposureStore = new ExposureStore(join(home, 'a2a', 'exposure.json'))
-  // gh#34 owner three-key panel hot-apply state: allowlist and teamScopeInfo
-  // are read at call time, so the panel's write applies WITHOUT a restart;
+  // gh#34 owner panel hot-apply state: ownerTeamScope is read at call time, so the panel's write applies WITHOUT a restart;
   // announce is boot-time publishing (restart pending flag for the UI).
-  let ownerAllowlist: string[] = [...(config.teamJoinAllowlist ?? [])]
   let ownerSeatNames = loadSeatNames(config.seatNames ?? {}, reason => logger.warn(reason))
   ctx.tools.guard(exec => exec.name.startsWith('a2a_') && exec.arguments !== null && typeof exec.arguments === 'object' && (Object.hasOwn(exec.arguments, 'seatName') || Object.hasOwn(exec.arguments, 'seatNames')) ? 'seatName is human-owned; use the workbench owner settings, not model tools' : undefined)
-  // Truthiness matches the ORIGINAL read site (`if (config.teamScopeInfo)`):
-  // literal compositions without the schema default carry undefined, which
-  // reads as the OPEN plane — `!== false` would silently scope them.
-  // Owner ruling 2026-11-18 (simplify D3): one `teamScope` switch for both halves, hot-applied; while it is absent the two
-  // deprecated per-half keys decide, each for its own half, so an existing configuration keeps its meaning for one version.
-  let ownerTeamScopeInfo = (config.teamScope ?? config.teamScopeInfo) === true
-  let ownerTeamScopeRouting = (config.teamScope ?? config.teamScopeRouting) === true
-  if (config.teamScope === undefined && (config.teamScopeInfo === false || config.teamScopeRouting === false)) logger.warn('a2a: teamScopeInfo / teamScopeRouting are deprecated; set teamScope (one switch for routing and information)')
+  // Truthiness matches the original read site: literal compositions without the schema default carry undefined,
+  // which reads as the OPEN plane — `!== false` would silently scope them.
+  // Owner ruling 2026-11-18 (simplify D3) & #282 T1/T4: one `teamScope` switch and one runtime boolean (`ownerTeamScope`).
+  // #282 T1: the deprecated per-half keys are gone — a config that still carries them is told so, and they are ignored.
+  const legacyScopeKeys = legacyTeamScopeKeys(config)
+  if (legacyScopeKeys.length > 0) logger.warn(`a2a: ${legacyScopeKeys.join(' / ')} are no longer supported (removed #282 T1); they are ignored — set teamScope (one switch for routing and information)`)
+  let ownerTeamScope = config.teamScope === true
   let ownerAnnounceRestartPending = false
-  // S2: node-declared team memberships — the roster half of the
-  // team-roster iteration. Joins ride the allowlist-gated tools; the store
-  // is the durable declaration the card publishes and the state face reads.
-  const teamMemberships = new TeamMembershipStore(join(home, 'a2a', 'teams.json'))
+  for (const line of retiredRosterWarnings(config as unknown as Record<string, unknown>, join(home, 'a2a', 'teams.json'))) logger.warn(line)
   // gh#45 CLI 户口: deposited CLI identities (one key, multiple registrations,
   // ≤4h online by owner ruling — expiry auto-deregisters).
   const cliDeposits = new CliDepositStore(join(home, 'a2a', 'cli-deposits.json'))
@@ -833,7 +1040,14 @@ export function apply(ctx: Context, bootConfig: Config): void {
   // Canvas teams: user-composed multi-member routing groups. A session node
   // may sit in many teams; routing to <team>/canvas/<name> resolves the
   // first live member or wakes the first cold one (member order = priority).
-  const canvasStore = new CanvasStore(join(home, 'a2a', 'canvas.json'), { legacyBareMembers: config.canvasLegacyBareMembers !== false, ownPublicKey: encodePublicKey(createPublicKey(nodePrivateKey)) })
+  const pairedPeersPath = join(home, 'a2a', 'paired-peers.json')
+  const pairedPeersBook = new PairedPeers(pairedPeersPath)
+  const verifiedUnadmitted = new VerifiedUnadmittedRing()
+  const canvasStore = new CanvasStore(join(home, 'a2a', 'canvas.json'), {
+    legacyBareMembers: config.canvasLegacyBareMembers !== false,
+    ownPublicKey: encodePublicKey(createPublicKey(nodePrivateKey)),
+    isPairActive: pairId => pairedPeersBook.isActive(pairId),
+  })
   // #91 file channel: the sender host's blob store (docs/design/file-channel.md).
   const blobStore = new BlobStore(join(home, 'a2a'))
   // #697 review: the origin and key each superagent-intake caller was admitted under, for the rechecks.
@@ -1110,10 +1324,41 @@ export function apply(ctx: Context, bootConfig: Config): void {
       a = next
     }
   }
-  ctx.on('tools/post-execute', (exec, result, next) => { const via = result.isError ? (/^a2a_(route|tasks|teams|status|probe|file_send|file_fetch)$/.test(exec.name) ? `${exec.name}:error` : '') : toolTaint(exec.name, result.value); if (via !== '') markLineage(exec.agent, via); return next() })
+  const actionJournal = new ActionJournal({ dir: join(home, 'a2a', 'action-journal') })
+  const sessionJournalChainOf = (agent: unknown, fallbackSession?: string): readonly string[] => {
+    const chain: string[] = []
+    const seen = new Set<string>()
+    let cur = agent as { id?: unknown; session?: { header?: { parentSession?: unknown; forkedFrom?: unknown } } } | undefined
+    for (let depth = 0; cur !== undefined && depth < 8; depth++) {
+      const id = typeof cur.id === 'string' && cur.id !== '' ? cur.id : undefined
+      if (id !== undefined && !seen.has(id)) { seen.add(id); chain.push(id) }
+      const header = cur.session?.header
+      const parent = typeof header?.parentSession === 'string' && header.parentSession !== ''
+        ? header.parentSession
+        : typeof header?.forkedFrom === 'string' && header.forkedFrom !== ''
+          ? header.forkedFrom
+          : undefined
+      if (parent === undefined || seen.has(parent)) break
+      seen.add(parent)
+      chain.push(parent)
+      cur = ctx.get('agents')?.get(parent as never) as typeof cur
+    }
+    if (chain.length === 0 && fallbackSession !== undefined && fallbackSession !== '') chain.push(fallbackSession)
+    return chain
+  }
+  ctx.on('tools/post-execute', (exec, result, next) => {
+    const named = effectiveToolName(exec.name, exec.arguments)
+    const errCode = !result.isError && result.value !== null && typeof result.value === 'object' ? (result.value as { code?: unknown }).code : undefined
+    const barrierUncertain = exec.name === 'a2a' && (errCode === 'journal-outcome-failed' || errCode === 'handler-error')
+    const via = result.isError || barrierUncertain
+      ? (/^a2a_(route|tasks|teams|status|probe|file_send|file_fetch|task_read)$/.test(named) ? `${named}:error` : barrierUncertain ? 'a2a:error' : '')
+      : toolTaint(named, result.value)
+    if (via !== '') markLineage(exec.agent, via)
+    return next()
+  })
   const nodeTasks = new NodeTasks(join(home, 'a2a'), { probe: githubProbe(), logger, onSettled: (node, p) => nodeBinder.remind(node, settledReminder(p)) })
   nodeTasks.schedule(ctx)
-  const nodeBinder = createNodeBinder({ store: nodeStore, bindings: nodeBindings, logger, joined: id => joinedSessions.has(id), joinedList: () => joinedSessions.list(), archived: id => archivedSessionFilter()?.(id) === true, live: id => liveRoots.get(id), tasksText: node => nodeTasks.render(node), pendingReminders: node => nodeTasks.takePending(node).map(settledReminder), selfUpdate: { store: nodeStore, queue: nodeReviews, taint: nodeTaint, events: agent => sessionEventsOf(agent as Agent), localSession: id => liveRoots.has(id) || joinedSessions.has(id) } })
+  const nodeBinder = createNodeBinder({ store: nodeStore, bindings: nodeBindings, logger, joined: id => joinedSessions.has(id), joinedList: () => joinedSessions.list(), archived: id => archivedSessionFilter()?.(id) === true, live: id => liveRoots.get(id), tasksText: node => nodeTasks.render(node), pendingReminders: node => nodeTasks.takePending(node).map(settledReminder), selfUpdate: { store: nodeStore, queue: nodeReviews, taint: nodeTaint, events: agent => sessionEventsOf(agent as Agent), localSession: id => liveRoots.has(id) || joinedSessions.has(id), journal: actionJournal, sessionChain: (agent, session) => sessionJournalChainOf(agent, session) } })
   // No boot reconcile: a joined.json that failed to parse reads as empty, and ending every binding on that
   // reading would destroy them (the 3081 lesson). A stale row is harmless — mount checks joined itself.
   ctx.effect(() => joinedSessions.onChange(() => { nodeBinder.reconcile() }), 'a2a: node bindings follow join')
@@ -1154,29 +1399,110 @@ export function apply(ctx: Context, bootConfig: Config): void {
       return Promise.reject(error instanceof Error ? error : new Error(String(error)))
     }
     return resolving.then(result => {
-      if (result.agent !== undefined) return result.agent
+      if (result.agent !== undefined) {
+        // #1408: a face that hands back a session already running fires no agent/created; a joined one still gets its node.
+        syncJoinedLiveRoots(id)
+        return result.agent
+      }
       throw new Error(`materialize refused: ${result.error?.message ?? 'unknown session resolution failure'}`)
     })
   }
 
-  // Per-id single-flight: a materialization is a full log replay (seconds of
-  // main-thread decode for a large session), so two wake paths converging on
-  // one cold id — a route arriving while boot prewarm is already replaying it —
-  // must join the in-flight replay, not stack a second one. Rejections
-  // propagate to every waiter (each caller keeps its own error policy); the
-  // map entry clears in `finally` so a later wake can retry after a failure.
-  const materializeInFlight = new Map<string, Promise<Agent>>()
-  const materializeOnce = (id: string): Promise<Agent> | undefined => {
-    const inFlight = materializeInFlight.get(id)
-    if (inFlight !== undefined) return inFlight
-    const started = materialize(id)
-    if (started === undefined) return undefined
-    const flight = started.finally(() => {
-      if (materializeInFlight.get(id) === flight) materializeInFlight.delete(id)
-    })
-    materializeInFlight.set(id, flight)
-    return flight
+  // #990: single-session on-disk log size lookup (mirrors scanSessionLogList's newest session.*.jsonl[.zstd] stat)
+  // without scanning unrelated sessions on every wake admission check.
+  const sessionLogSizeBytes = (id: string): number | undefined => {
+    try {
+      for (const sessionsRoot of sessionLogRoots()) {
+        for (const bucket of readdirSync(sessionsRoot, { withFileTypes: true })) {
+          if (!bucket.isDirectory()) continue
+          const dir = join(sessionsRoot, bucket.name, id)
+          if (!existsSync(dir)) continue
+          const files = readdirSync(dir).filter(name => name.startsWith('session.') && (name.endsWith('.jsonl.zstd') || name.endsWith('.jsonl')))
+          let newest: { mtimeMs: number; sizeBytes: number } | undefined
+          for (const name of files) {
+            const st = statSync(join(dir, name))
+            if (newest === undefined || st.mtimeMs > newest.mtimeMs) newest = { mtimeMs: st.mtimeMs, sizeBytes: st.size }
+          }
+          if (newest !== undefined) return newest.sizeBytes
+        }
+      }
+    } catch { /* unreadable dir: treat size as unknown so wake admission falls back safely */ }
+    return undefined
   }
+  const readWakeMemorySample = (): { readonly rss: number; readonly heapUsed: number; readonly heapSizeLimit: number } => {
+    const defaultHeapLimit = getHeapStatistics().heap_size_limit
+    const custom = (ctx as unknown as { get(name: string): unknown }).get('a2aWakeMemoryReader')
+    if (typeof custom === 'function') {
+      const value = (custom as () => unknown)()
+      if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
+        return {
+          rss: value,
+          heapUsed: Math.min(process.memoryUsage().heapUsed, value),
+          heapSizeLimit: defaultHeapLimit,
+        }
+      }
+      if (value !== null && typeof value === 'object') {
+        const rec = value as { rss?: unknown; heapUsed?: unknown; heapSizeLimit?: unknown }
+        const mem = process.memoryUsage()
+        const rss = typeof rec.rss === 'number' && Number.isFinite(rec.rss) && rec.rss >= 0 ? rec.rss : mem.rss
+        const heapUsed = typeof rec.heapUsed === 'number' && Number.isFinite(rec.heapUsed) && rec.heapUsed >= 0
+          ? rec.heapUsed
+          : Math.min(mem.heapUsed, rss)
+        const heapSizeLimit = typeof rec.heapSizeLimit === 'number' && Number.isFinite(rec.heapSizeLimit) && rec.heapSizeLimit > 0
+          ? rec.heapSizeLimit
+          : defaultHeapLimit
+        return { rss, heapUsed, heapSizeLimit }
+      }
+    }
+    const mem = process.memoryUsage()
+    return { rss: mem.rss, heapUsed: mem.heapUsed, heapSizeLimit: defaultHeapLimit }
+  }
+  const readWakeRssBytes = (): number => readWakeMemorySample().rss
+  const readWakeHeapStats = () => {
+    const sample = readWakeMemorySample()
+    return { heapUsed: sample.heapUsed, heapSizeLimit: sample.heapSizeLimit }
+  }
+  const wakeGuardConfig = () => ({
+    excludeSessions: config.wakeExcludeSessions ?? [],
+    maxLogMiB: config.wakeMaxLogMiB ?? 0,
+    overLimitPolicy: config.wakeOverLimitPolicy ?? 'skip',
+    maxConcurrent: config.wakeMaxConcurrent ?? 0,
+    memoryBudgetMiB: config.wakeMemoryBudgetMiB ?? 0,
+  })
+  // Global wake coordinator (#990): per-id single-flight, a shared concurrency cap, and foreground priority.
+  const wakeCoordinator = new WakeCoordinator<Agent>({
+    config: wakeGuardConfig,
+    readRssBytes: readWakeRssBytes,
+    readHeapStats: readWakeHeapStats,
+    readLogSizeBytes: sessionLogSizeBytes,
+    startMaterialize: id => {
+      const live = liveRoots.get(id)
+      return live === undefined ? materialize(id) : Promise.resolve(live)
+    },
+    canStartQueued: (id, path) => archivedSessionFilter()?.(id) !== true
+      && (path === 'route' || (joinedSessions.has(id) && !liveRoots.has(id))),
+  })
+  ctx.effect(() => () => { wakeCoordinator.dispose() }, 'a2a: wake coordinator')
+  const materializeOnce = (id: string, path: WakePath = 'route', priority: WakePriority = 'foreground'): Promise<Agent> | undefined =>
+    wakeCoordinator.enqueue(id, path, priority)
+  // #990: 30s-cached read-only session log size & RSS health snapshot (`statSync` metadata only, never reads log bodies).
+  const readSessionLogHealth = createCachedSessionLogHealthReader(() => {
+    const mem = process.memoryUsage()
+    return evaluateSessionLogHealth({
+      entries: scanSessionLogList(),
+      isLoaded: id => sessionNodes.has(id) || liveRoots.has(id),
+      isExcluded: id => isWakeExcludedSession(id, config.wakeExcludeSessions),
+      isArchived: id => archivedSessionFilter()?.(id) === true,
+      warnMiB: config.sessionLogWarnMiB ?? DEFAULT_SESSION_LOG_WARN_MIB,
+      totalWarnMiB: config.sessionLogTotalWarnMiB ?? DEFAULT_SESSION_LOG_TOTAL_WARN_MIB,
+      wakeMaxLogMiB: config.wakeMaxLogMiB ?? 0,
+      wakeOverLimitPolicy: config.wakeOverLimitPolicy ?? 'skip',
+      memoryUsage: { rss: readWakeRssBytes(), heapUsed: mem.heapUsed },
+    })
+  })
+  const readSessionLogHealthReading = () => readSessionLogHealth().reading
+  // #1416: follow-ups a host exit left queued on an idle session, with no turn to take them.
+  const parkedFollowups = new ParkedFollowups(() => config.parkedFollowupGraceMs)
 
   /**
    * Why a cold-team wake produced no flight — the failure shapes the
@@ -1186,12 +1512,15 @@ export function apply(ctx: Context, bootConfig: Config): void {
    * means the team names no cold joined session; `no-face` means one
    * matched but this host composes no wake face, so the wake could never
    * have succeeded; `archived` means one matched but archive is closure —
-   * the session restores from the workspace archive, the route does not.
+   * the session restores from the workspace archive, the route does not;
+   * `blocked` means wake admission refused it (excluded, oversized log,
+   * or RSS memory budget reached).
    */
   type ColdWake =
     | { readonly kind: 'flight'; readonly flight: Promise<Agent> }
     | { readonly kind: 'no-face' }
     | { readonly kind: 'archived' }
+    | { readonly kind: 'blocked'; readonly reason: WakeBlockReason; readonly detail: string }
     | { readonly kind: 'no-match' }
 
   /**
@@ -1205,34 +1534,91 @@ export function apply(ctx: Context, bootConfig: Config): void {
    * is the addressed target by definition).
    * @returns the wake outcome: a flight, or the reason none was started.
    */
-  const wakeColdTeam = (team: string, skipId?: string): ColdWake => {
-    // F7 (wake-intent self-heal): a boot-time transient can prune the
-    // in-memory intent while joined.json still holds it (memory/file
-    // divergence — the live repro on 0.5.40). The persisted file is the
-    // durable source of the user's gesture: if the in-memory match fails,
-    // reload once and retry before giving up.
-    const matchJoined = (): string | undefined =>
-      joinedSessions.list().find(entry => !liveRoots.has(entry) && `${config.team}/${id8(entry)}` === team)
-    let aliasId = matchJoined()
-    if (aliasId === undefined) {
-      joinedSessions.reload()
-      aliasId = matchJoined()
+  /**
+   * #1408: deterministically reconcile in-memory join intents and mounted session nodes
+   * against `joined.json`.
+   * - Valid disk snapshot: updates in-memory intents to the snapshot and unmounts any
+   *   mounted `sessionNodes` no longer named on disk (reconciling reverse divergence at
+   *   every join-reading seam, independent of request order).
+   * - Absent or corrupt/unreadable file: preserves in-memory intents and mounted
+   *   `sessionNodes` unchanged (for corrupt files, `joinedSessions.isCorrupt()` stays true
+   *   and `pruneCanvasMemberships()` holds).
+   */
+  const syncJoinedFromDisk = (): JoinedReloadResult => {
+    const status = joinedSessions.reload()
+    if (status === 'valid') {
+      for (const mountedId of [...sessionNodes.keys()]) {
+        if (!joinedSessions.has(mountedId)) {
+          sessionNodes.delete(mountedId)
+          nodeBinder.suspend(mountedId)
+          logger.info(`a2a: joined.json no longer names ${id8(mountedId)}; unmounted its session node`)
+        }
+      }
     }
-    // Canvas teams wake their first cold joined member (member order is
-    // the routing priority; an archived member never wakes; the initiator
-    // itself is skipped — issue #41, the self-route rule on canvas tiers).
-    const id = aliasId ?? canvasColdMemberId(parseCanvasTeamName(team), skipId)
-    // An archived session never wakes: archive is closure, not sleep — to
-    // the caller the team simply has no wakeable match.
-    if (id === undefined) return { kind: 'no-match' }
-    // An archived match is its own honest signal: the intent and the session
-    // both exist — archive closure is why the wake refuses (the archived
-    // shape reading as "no cold match" cost a double-host diagnosis on
-    // 2026-09-01). Restoring the session, not retrying the route, is the fix.
-    if (archivedSessionFilter()?.(id) === true) return { kind: 'archived' }
+    return status
+  }
+
+  /** Whether the team names a joined session of this host that is running but archived, its node still mounted or not. */
+  const runsArchived = (team: string, skipId?: string): boolean => {
+    const isArchived = archivedSessionFilter()
+    if (isArchived === undefined) return false
+    const canvas = parseCanvasTeamName(team)
+    const members = canvas === undefined ? [] : canvasLocalMembersOf(canvas, true)
+    return [...new Set([...joinedSessions.list(), ...sessionNodes.keys()])].some(id => id !== skipId && isArchived(id)
+      && (liveRoots.has(id) || sessionNodes.has(id)) && (`${config.team}/${id8(id)}` === team || members.includes(id)))
+  }
+
+  const wakeColdTeam = (team: string, skipId?: string): ColdWake => {
+    // F7 / #1408: reconcile with joined.json up front so forward and reverse divergence
+    // converge deterministically regardless of request order.
+    syncJoinedFromDisk()
+    const aliasId = joinedSessions.list().find(entry => !liveRoots.has(entry) && `${config.team}/${id8(entry)}` === team)
+    const isArchived = archivedSessionFilter()
+    let id: string | undefined = aliasId
+    if (id !== undefined) {
+      if (isArchived?.(id) === true) return { kind: 'archived' }
+      const admission = wakeCoordinator.check(id, 'route')
+      if (!admission.allow) {
+        wakeCoordinator.recordBlocked(id, 'route', admission)
+        logger.warn(`a2a: route wake blocked for ${id8(id)} (${admission.reason}): ${admission.detail}`)
+        return { kind: 'blocked', reason: admission.reason, detail: wakeRefusalText(admission.reason, admission.detail) }
+      }
+    } else {
+      // Canvas teams wake their first admissible cold joined member (preferring normal-sized members over
+      // deferred-oversized ones; skipping archived, initiator, and wake-blocked members).
+      const canvas = parseCanvasTeamName(team)
+      const candidates = canvas === undefined
+        ? []
+        : canvasLocalMembersOf(canvas, true).filter(memberId =>
+          memberId !== skipId && joinedSessions.has(memberId) && !liveRoots.has(memberId) && isArchived?.(memberId) !== true)
+      if (candidates.length === 0) return runsArchived(team, skipId) ? { kind: 'archived' } : { kind: 'no-match' }
+      let deferredCandidate: string | undefined
+      let firstBlocked: { readonly id: string; readonly admission: Extract<ReturnType<typeof wakeCoordinator.check>, { allow: false }> } | undefined
+      for (const candidate of candidates) {
+        const admission = wakeCoordinator.check(candidate, 'route')
+        if (admission.allow) {
+          if (admission.deferredOversized === true) {
+            deferredCandidate ??= candidate
+            continue
+          }
+          id = candidate
+          break
+        }
+        firstBlocked ??= { id: candidate, admission }
+      }
+      id ??= deferredCandidate
+      if (id === undefined) {
+        if (firstBlocked !== undefined) {
+          wakeCoordinator.recordBlocked(firstBlocked.id, 'route', firstBlocked.admission)
+          logger.warn(`a2a: route wake blocked for ${id8(firstBlocked.id)} (${firstBlocked.admission.reason}): ${firstBlocked.admission.detail}`)
+          return { kind: 'blocked', reason: firstBlocked.admission.reason, detail: wakeRefusalText(firstBlocked.admission.reason, firstBlocked.admission.detail) }
+        }
+        return runsArchived(team, skipId) ? { kind: 'archived' } : { kind: 'no-match' }
+      }
+    }
     // Route demand is foreground: boot prewarm yields to it for a quiet window.
     lastWakeDemandAt = Date.now()
-    const flight = materializeOnce(id)
+    const flight = materializeOnce(id, 'route', 'foreground')
     return flight === undefined ? { kind: 'no-face' } : { kind: 'flight', flight }
   }
 
@@ -1243,7 +1629,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
    *  closure, so the honest answer names the restore remedy instead of
    *  claiming "no cold match". */
   const archivedColdMatchText = (team: string): string =>
-    `A cold joined session matches team "${team}" but it is archived — archive is closure, so archived sessions never wake. Restore the session from the workspace archive to make it routable.`
+    `A joined session matches team "${team}" but it is archived — archive is closure, so archived sessions never wake and nothing is delivered to them. Restore the session from the workspace archive to make it routable, then send again.`
   /** Route-error text for the matched-but-unwakeable shape: names the missing
    *  face and the manual remedy instead of claiming "no cold match". */
   const noWakeFaceText = (team: string): string =>
@@ -1269,13 +1655,53 @@ export function apply(ctx: Context, bootConfig: Config): void {
    * state read — the panel's poll makes a mid-session archive disappear
    * within one poll interval.
    */
+  /** #1291: running sessions whose node the archive took down. */
+  const archivePruned = new Set<string>()
+  /** #1291: put those nodes back once the session is restored; a running session is not created again, so nothing else would. */
+  const remountRestored = (): void => {
+    if (archivePruned.size === 0) return
+    const isArchived = archivedSessionFilter()
+    for (const id of [...archivePruned]) {
+      if (isArchived?.(id) === true) continue
+      archivePruned.delete(id)
+      const agent = liveRoots.get(id)
+      if (agent === undefined || !joinedSessions.has(id) || sessionNodes.has(id)) continue
+      mountSessionNode(agent)
+      nodeBinder.mount(agent)
+      logger.info(`a2a: restored session ${id8(id)} is back on the node network`)
+    }
+  }
+  /**
+   * #1408: a live root that holds a join intent but has no node — the intent arrived after its Agent did (a reload
+   * that restored it from joined.json, a join written by another path) and agent/created does not fire again for a
+   * running session. Such a seat answered neither as live (no node) nor as cold (it has a live root), so routes,
+   * team deliveries and the card all missed it. Mount it; archived sessions stay off the network.
+   * @param only - check just this session; every live root when omitted.
+   */
+  const syncJoinedLiveRoots = (only?: string): void => {
+    const ids = only === undefined ? [...liveRoots.keys()] : [only]
+    let isArchived: ((id: string) => boolean) | undefined
+    let archivedRead = false
+    for (const id of ids) {
+      if (sessionNodes.has(id) || !joinedSessions.has(id)) continue
+      const agent = liveRoots.get(id)
+      if (agent === undefined) continue
+      if (!archivedRead) { isArchived = archivedSessionFilter(); archivedRead = true }
+      if (isArchived?.(id) === true) continue
+      mountSessionNode(agent)
+      logger.info(`a2a: joined session ${id8(id)} was running without its node; mounted it on the network`)
+    }
+  }
   const pruneArchivedJoins = (): void => {
+    remountRestored()
+    syncJoinedFromDisk()
+    syncJoinedLiveRoots()
     const isArchived = archivedSessionFilter()
     if (isArchived === undefined) return
     for (const id of joinedSessions.list()) {
       if (!isArchived(id)) continue
       try { revokeCanvasMember(id, 'archive') } catch (error) { logger.error('canvas archive suspension failed: %s', String(error)); continue }
-      sessionNodes.delete(id)
+      if (sessionNodes.delete(id)) archivePruned.add(id)
       // Sections come back at the next mount (re-publish) if this archived reading was transient; the row stays.
       nodeBinder.suspend(id)
       // The archived session's JOIN INTENT is retained: deleting it was the
@@ -1284,9 +1710,6 @@ export function apply(ctx: Context, bootConfig: Config): void {
       // joined session matches"). Safety without the deletion: wake refuses
       // archived intents (:804), card assembly and the state cold rows filter
       // them, the reconciler skips them, and JOIN_CAP bounds the file.
-      // S2 consistency: an archived node's roster declarations die with it
-      // — a left node keeps no team membership.
-      teamMemberships.dropSession(id)
       // S4 audit face: record the prune-visible event (silent intent
       // deletion is exactly what made this incident hard to evidence).
       recordTeamAudit('archive-prune', `archived node pruned from join surface: ${id8(id)}`, id, true)
@@ -1306,6 +1729,14 @@ export function apply(ctx: Context, bootConfig: Config): void {
    * the archive prune runs (boot settlement and the state poll).
    */
   const pruneCanvasMemberships = (): void => {
+    // #1408: with joined.json unreadable every local member looks intent-less, and this sweep used to delete them all
+    // from canvas.json for good. An empty reading is not the user leaving: hold the sweep until a run starts from a
+    // readable store (a later reload that reads the file again does not lift the hold; a restart does).
+    if (joinedCorruptHold || joinedSessions.isCorrupt()) {
+      if (!joinedCorruptHold) logger.warn('a2a: joined.json could not be read as a join document; canvas member pruning is held for this run')
+      joinedCorruptHold = true
+      return
+    }
     for (const name of canvasStore.list()) {
       for (const id of canvasStore.membersOf(name)) {
         // Remote member refs (zone-qualified team handles) have no local
@@ -1481,7 +1912,26 @@ export function apply(ctx: Context, bootConfig: Config): void {
     const prefix = `${config.team}/`
     if (!team.startsWith(prefix)) return undefined
     const suffix = team.slice(prefix.length)
-    return [...sessionNodes.values()].find(agent => agentId8(agent) === suffix)
+    remountRestored()
+    syncJoinedFromDisk()
+    // #1408: a running seat whose join intent never got its node is live, not missing.
+    for (const id of liveRoots.keys()) {
+      if (id8(id) === suffix && !sessionNodes.has(id)) syncJoinedLiveRoots(id)
+    }
+    const isArchived = archivedSessionFilter()
+    return [...sessionNodes.values()].find(agent => agentId8(agent) === suffix && isArchived?.(String(agent.id)) !== true)
+  }
+
+  /**
+   * #1291: a session's node when it may be handed something. An archived session's node can stay mounted until the next
+   * state read; the host accepts a message for it and then refuses the turn, so nothing is handed to it.
+   */
+  function deliverableNode(id: string): Agent | undefined {
+    remountRestored()
+    syncJoinedFromDisk()
+    // #1408: a joined seat that is running without its node takes the handover too.
+    if (!sessionNodes.has(id) && liveRoots.has(id)) syncJoinedLiveRoots(id)
+    return archivedSessionFilter()?.(id) === true ? undefined : sessionNodes.get(id)
   }
 
   /**
@@ -1510,7 +1960,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     if (name === undefined) return undefined
     for (const id of canvasLocalMembersOf(name, true)) {
       if (id === skipId) continue
-      const agent = sessionNodes.get(id)
+      const agent = deliverableNode(id)
       if (agent !== undefined) return agent
     }
     return undefined
@@ -1564,27 +2014,54 @@ export function apply(ctx: Context, bootConfig: Config): void {
     }
   }
 
-  function sessionEventsOf(agent: Agent): readonly (SessionEventLike | undefined)[] {
-    // The cast widens to BOTH faces of the accessor: alpha.4 hosts expose
-    // `snapshotEvents()`, legacy hosts the `.events` array — the ambient
-    // `Session` type names whichever face its own package rev shipped, so
-    // the legacy read below needs the widened member to stay type-honest
-    // without a behavioural change.
-    const session = agent.session as (typeof agent.session & { snapshotEvents?: () => readonly unknown[]; events?: readonly (SessionEventLike | undefined)[] }) | undefined
-    if (session === undefined) return []
-    if (typeof session.snapshotEvents === 'function') {
-      try {
-        const snapshot = session.snapshotEvents()
-        if (Array.isArray(snapshot)) return snapshot as readonly (SessionEventLike | undefined)[]
-      } catch { /* fall through to the legacy accessor */ }
+  function sessionEventsOf(agent: Agent): IndexedEvents<SessionEventLike | undefined> {
+    // #990: prefer zero-copy O(1) `seq` + `eventAt` view over full-array `snapshotEvents()`.
+    // Legacy hosts and test mocks without `seq` + `eventAt` fall back to `snapshotEvents()` -> `.events` -> empty.
+    return sessionEventsView<SessionEventLike | undefined>(agent.session as unknown as SessionEventSource | undefined)
+  }
+
+  /** #990: O(1) zero-copy event count when the host Session exposes `seq`, falling back to `sessionEventsOf`. */
+  function sessionEventCountOf(agent: Agent): number {
+    return sessionEventCount(agent.session as unknown as SessionEventSource | undefined)
+  }
+
+  /** #990: O(1) zero-copy single-event read when the host Session exposes `eventAt`, falling back to `sessionEventsOf`. */
+  function sessionEventAtOf(agent: Agent, index: number): SessionEventLike | undefined {
+    return sessionEventAt<SessionEventLike>(agent.session as unknown as SessionEventSource | undefined, index)
+  }
+
+  /** #990: zero-copy suffix check without allocating `snapshotEvents()` or `.slice(floor)`. */
+  function hasEventTypeSince(agent: Agent, floor: number, type: string): boolean {
+    const events = sessionEventsOf(agent)
+    const start = Math.max(0, Math.floor(floor))
+    for (let i = start; i < events.length; i += 1) {
+      if (events.at(i)?.type === type) return true
     }
-    return Array.isArray(session.events) ? (session.events as readonly (SessionEventLike | undefined)[]) : []
+    return false
+  }
+
+  /** #990: collapse whitespace into at most `cap` chars without allocating a full-string regex copy on multi-MB text. */
+  function collapseSummary(raw: string, cap: number): string {
+    let out = ''
+    let inSpace = true
+    for (let i = 0; i < raw.length && out.length < cap; i += 1) {
+      const ch = raw[i]!
+      if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f' || ch === '\v' || /\s/.test(ch)) {
+        if (!inSpace) {
+          out += ' '
+          inSpace = true
+        }
+      } else {
+        out += ch
+        inSpace = false
+      }
+    }
+    return out.endsWith(' ') ? out.slice(0, -1) : out
   }
 
   function sessionTitleOf(agent: Agent): string | undefined {
-    const events = sessionEventsOf(agent)
-    const length = events.length
-    const tail = length > 0 ? events[length - 1] : undefined
+    const length = sessionEventCountOf(agent)
+    const tail = length > 0 ? sessionEventAtOf(agent, length - 1) : undefined
     const cached = titleCache.get(agent)
     if (cached !== undefined && cached.length === length && cached.tail === tail) return cached.title
     const title = ctx.get('sessionTitle')?.get(agent.session)?.title
@@ -1641,35 +2118,34 @@ export function apply(ctx: Context, bootConfig: Config): void {
   const RECENT_ACTIVITY_SCAN_LIMIT = 500
 
   function recentActivityOf(agent: Agent): string {
-    const events = sessionEventsOf(agent)
-    const length = events.length
-    const tail = length > 0 ? events[length - 1] : undefined
+    const length = sessionEventCountOf(agent)
+    const tail = length > 0 ? sessionEventAtOf(agent, length - 1) : undefined
     const cached = recentActivityCache.get(agent)
     if (cached !== undefined && cached.length === length && cached.tail === tail) return cached.value
-    const value = scanRecentActivity(events.filter((event): event is { type?: string } => event !== undefined))
-    recentActivityCache.set(agent, { length, tail, value })
-    return value
-  }
-
-  function scanRecentActivity(events: readonly ({ type?: string } | undefined)[]): string {
+    const events = sessionEventsOf(agent)
     const floor = Math.max(0, events.length - RECENT_ACTIVITY_SCAN_LIMIT)
+    let value = 'no activity yet'
     for (let index = events.length - 1; index >= floor; index -= 1) {
-      const event = events[index]
+      const event = events.at(index)
       if (event === undefined) continue
       const blocks = event.type === 'user/message'
-        ? (event as { data: { content: Array<{ type: string; text?: string }> } }).data.content
+        ? (event as { data?: { content?: ReadonlyArray<{ type?: string; text?: string }> } }).data?.content
         : event.type === 'assistant/message'
-          ? (event as { data: { message: { content: Array<{ type: string; text?: string }> } } }).data.message.content
+          ? (event as { data?: { message?: { content?: ReadonlyArray<{ type?: string; text?: string }> } } }).data?.message?.content
           : undefined
-      const text = blocks
-        ?.filter((block): block is { type: 'text'; text: string } => block.type === 'text')
-        .map(block => block.text)
-        .join(' ')
-        .replace(/\s+/g, ' ')
-        .trim()
-      if (text !== undefined && text !== '') return text.slice(0, 160)
+      if (blocks === undefined) continue
+      let snippet = ''
+      for (const block of blocks) {
+        if (block?.type !== 'text' || typeof block.text !== 'string' || block.text === '') continue
+        const part = collapseSummary(block.text, 160 - snippet.length)
+        if (part === '') continue
+        snippet = snippet === '' ? part : `${snippet} ${part}`.slice(0, 160)
+        if (snippet.length >= 160) break
+      }
+      if (snippet !== '') { value = snippet; break }
     }
-    return 'no activity yet'
+    recentActivityCache.set(agent, { length, tail, value })
+    return value
   }
 
   /**
@@ -1729,11 +2205,12 @@ export function apply(ctx: Context, bootConfig: Config): void {
 
     /** F-observability: the boot prewarm's lifecycle, surfaced on the state route (F: prewarm not running was invisible). */
     const prewarmStatus: {
-      state: 'off' | 'skipped:no-wake-face' | 'draining' | 'done' | 'cancelled'
+      state: 'off' | 'skipped:no-wake-face' | 'draining' | 'done' | 'cancelled' | 'paused:memory-budget'
       attempted: number
       woken: number
       failed: Array<{ id: string; error: string }>
-    } = { state: 'off', attempted: 0, woken: 0, failed: [] }
+      skipped: Array<{ id: string; reason: string; action: 'skip' | 'defer'; detail: string }>
+    } = { state: 'off', attempted: 0, woken: 0, failed: [], skipped: [] }
     // A prewarm that has not begun yet reads 'off' for a moment at boot; the first two minutes count as waking too.
     bootPrewarm.settled = () => prewarmStatus.state !== 'draining' && (prewarmStatus.state !== 'off' || Date.now() - bootStartedAt >= 120_000)
 
@@ -1747,13 +2224,15 @@ export function apply(ctx: Context, bootConfig: Config): void {
     // needs-repair state for corrupt logs. Scoped beside prewarmStatus:
     // the state route reads both, and its cancel flag is its own.
     const reconcileStatus: {
-      state: 'off' | 'idle' | 'draining'
+      state: 'off' | 'idle' | 'draining' | 'paused:memory-budget'
       lastTickAt: number
       lastChecked: number
       woken: number
       rows: Array<{ id: string; error: string; attempts: number; nextRetryAt: number; needsRepair: boolean }>
-    } = { state: 'off', lastTickAt: 0, lastChecked: 0, woken: 0, rows: [] }
+      skipped: Array<{ id: string; reason: string; action: 'skip' | 'defer'; detail: string }>
+    } = { state: 'off', lastTickAt: 0, lastChecked: 0, woken: 0, rows: [], skipped: [] }
     const reconcileFailures = new Map<string, { attempts: number; nextRetryAt: number; error: string; needsRepair: boolean }>()
+    const reconcileDeferredUntil = new Map<string, number>()
     const CORRUPT_LOG_SIGNATURE = /corrupt/i
     const RECONCILE_YIELD_MS = 1_000
     const recordWakeFailure = (id: string, error: string): void => {
@@ -1771,6 +2250,19 @@ export function apply(ctx: Context, bootConfig: Config): void {
           Math.max(config.wakeReconcileMaxBackoffMs, config.wakeReconcileBackoffBaseMs),
         )
       reconcileFailures.set(id, { attempts, nextRetryAt: Date.now() + backoff, error, needsRepair })
+    }
+    const parkBackgroundWake = (id: string, path: 'boot' | 'reconcile'): void => {
+      // The pass can continue to inspect the other seats while the coordinator holds this one.
+      if (wakeCoordinator.hasInFlight(id)) return
+      void materializeOnce(id, path, 'background')?.then(() => {
+        reconcileFailures.delete(id)
+        if (path === 'boot') prewarmStatus.woken += 1
+        else reconcileStatus.woken += 1
+      }).catch(error => {
+        if (ctx.fiber.uid === null || liveRoots.has(id) || !joinedSessions.has(id) || archivedSessionFilter()?.(id) === true) return
+        if (!(error instanceof WakeBlockedError)) recordWakeFailure(id, String(error).slice(0, 200))
+        logger.warn(`a2a: queued ${path} wake of ${id8(id)} failed: ${String(error)}`)
+      })
     }
     let reconcileCancelled = false
     ctx.effect(() => () => {
@@ -1798,19 +2290,64 @@ export function apply(ctx: Context, bootConfig: Config): void {
         return
       }
       const now = Date.now()
+      wakeCoordinator.poke()
       for (const id of reconcileFailures.keys()) {
         if (liveRoots.has(id) || !joinedSessions.has(id)) reconcileFailures.delete(id)
       }
-      const due = joinedSessions.list().filter(id =>
+      for (const id of reconcileDeferredUntil.keys()) {
+        if (liveRoots.has(id) || !joinedSessions.has(id)) reconcileDeferredUntil.delete(id)
+      }
+      const rawDue = joinedSessions.list().filter(id =>
         !liveRoots.has(id)
         && joinedSessions.has(id)
         && archivedSessionFilter()?.(id) !== true
-        && !materializeInFlight.has(id)
+        && !wakeCoordinator.hasInFlight(id)
         && (reconcileFailures.get(id)?.nextRetryAt ?? 0) <= now)
+      const normalDue: string[] = []
+      const deferredDue: string[] = []
+      const skippedNow: Array<{ id: string; reason: string; action: 'skip' | 'defer'; detail: string }> = []
+      let memoryBudgetBlocked: { id: string; admission: Extract<ReturnType<typeof wakeCoordinator.check>, { allow: false }> } | undefined
+      for (const candidate of rawDue) {
+        const admission = wakeCoordinator.check(candidate, 'reconcile')
+        if (!admission.allow) {
+          skippedNow.push({ id: candidate, reason: admission.reason, action: admission.action, detail: admission.detail })
+          if (canQueueBlockedWake(admission) && config.wakeOverLimitPolicy === 'queue') parkBackgroundWake(candidate, 'reconcile')
+          else if (admission.reason === 'heap-expansion') wakeCoordinator.recordBlocked(candidate, 'reconcile', admission)
+          if (isGlobalWakeBudgetBlock(admission.reason)) {
+            memoryBudgetBlocked ??= { id: candidate, admission }
+          }
+          continue
+        }
+        if (admission.deferredOversized === true) {
+          const until = reconcileDeferredUntil.get(candidate)
+          if (until === undefined) {
+            // First observation under `defer`: park for slow cooldown so normal sessions drain first.
+            const cooldown = Math.max(config.wakeReconcileMaxBackoffMs, config.wakeReconcileBackoffBaseMs, interval)
+            reconcileDeferredUntil.set(candidate, now + cooldown)
+            skippedNow.push({ id: candidate, reason: 'log-too-large', action: 'defer', detail: `deferred oversized session "${candidate}" until ${new Date(now + cooldown).toISOString()}` })
+          } else if (until > now) {
+            skippedNow.push({ id: candidate, reason: 'log-too-large', action: 'defer', detail: `deferred oversized session "${candidate}" until ${new Date(until).toISOString()}` })
+          } else {
+            deferredDue.push(candidate)
+          }
+        } else {
+          reconcileDeferredUntil.delete(candidate)
+          normalDue.push(candidate)
+        }
+      }
+      const due = [...normalDue, ...deferredDue]
       reconcileStatus.lastTickAt = now
       reconcileStatus.lastChecked = due.length
       reconcileStatus.rows = [...reconcileFailures.entries()]
         .map(([rowId, row]) => ({ id: rowId, error: row.error, attempts: row.attempts, nextRetryAt: row.nextRetryAt, needsRepair: row.needsRepair }))
+      reconcileStatus.skipped = skippedNow
+      if (memoryBudgetBlocked !== undefined && due.length === 0) {
+        if (config.wakeOverLimitPolicy !== 'queue') wakeCoordinator.recordBlocked(memoryBudgetBlocked.id, 'reconcile', memoryBudgetBlocked.admission)
+        reconcileStatus.state = 'paused:memory-budget'
+        logger.warn(`reconcile wake paused: ${memoryBudgetBlocked.admission.detail}`)
+        schedule(reconcileTick, interval)
+        return
+      }
       if (due.length === 0) {
         reconcileStatus.state = 'idle'
         schedule(reconcileTick, interval)
@@ -1828,7 +2365,8 @@ export function apply(ctx: Context, bootConfig: Config): void {
       reconcilePostponed = 0
       reconcileStatus.state = 'draining'
       const id = due[0]!
-      const flight = materializeOnce(id)
+      const wasDeferred = normalDue.length === 0
+      const flight = materializeOnce(id, 'reconcile', 'background')
       if (flight === undefined) {
         // The shape that silently killed the boot prewarm mid-queue: here
         // it records a reason and the next pass re-derives the set.
@@ -1836,12 +2374,27 @@ export function apply(ctx: Context, bootConfig: Config): void {
         schedule(reconcileTick, Math.min(RECONCILE_YIELD_MS, interval))
         return
       }
+      let nextDelay = Math.min(RECONCILE_YIELD_MS, interval)
       void flight
         .then(() => {
           reconcileFailures.delete(id)
+          reconcileDeferredUntil.delete(id)
           reconcileStatus.woken += 1
         })
         .catch(error => {
+          if (error instanceof WakeBlockedError) {
+            reconcileStatus.skipped.push({ id, reason: error.reason, action: error.action, detail: error.message })
+            if (isGlobalWakeBudgetBlock(error.reason)) {
+              reconcileStatus.state = 'paused:memory-budget'
+              nextDelay = interval
+            }
+            logger.warn(`reconcile wake of ${id} skipped (${error.reason}): ${error.message}`)
+            return
+          }
+          if (wasDeferred) {
+            const cooldown = Math.max(config.wakeReconcileMaxBackoffMs, config.wakeReconcileBackoffBaseMs, interval)
+            reconcileDeferredUntil.set(id, Date.now() + cooldown)
+          }
           recordWakeFailure(id, String(error).slice(0, 200))
           logger.warn(`reconcile wake of ${id} failed: ${String(error).slice(0, 200)}`)
         })
@@ -1849,7 +2402,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
           // A quick re-check after each attempt keeps a multi-id drain
           // moving at the yield cadence; the interval cadence resumes as
           // soon as a pass finds nothing due.
-          if (!reconcileCancelled && ctx.fiber.uid !== null) schedule(reconcileTick, Math.min(RECONCILE_YIELD_MS, interval))
+          if (!reconcileCancelled && ctx.fiber.uid !== null) schedule(reconcileTick, nextDelay)
         })
     }
 
@@ -1897,7 +2450,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
         // Per-tick rechecks skip ids another path already woke, archived,
         // or left since queuing; the remount listener joins each node the
         // moment its woken agent publishes, and a failed wake keeps the cold
-        // row and its intent. Wake-on-route and manual opens never queue.
+        // row and its intent. Manual opens use the host's Sessions page.
         prewarmCancelled = false
         const ids = joinedSessions.list()
         prewarmStatus.state = 'draining'
@@ -1919,9 +2472,23 @@ export function apply(ctx: Context, bootConfig: Config): void {
             return
           }
           const id = ids[index++]!
+          const admission = wakeCoordinator.check(id, 'boot')
+          if (!admission.allow) {
+            const queued = canQueueBlockedWake(admission) && config.wakeOverLimitPolicy === 'queue'
+            if (queued) parkBackgroundWake(id, 'boot')
+            else wakeCoordinator.recordBlocked(id, 'boot', admission)
+            prewarmStatus.skipped.push({ id, reason: admission.reason, action: admission.action, detail: admission.detail })
+            logger.warn(`boot wake of ${id} ${queued ? 'queued' : 'skipped'} (${admission.reason}): ${admission.detail}`)
+            if (!queued && isGlobalWakeBudgetBlock(admission.reason)) {
+              prewarmStatus.state = 'paused:memory-budget'
+              return
+            }
+            if (!prewarmCancelled && ctx.fiber.uid !== null) schedule(step, 0)
+            return
+          }
           prewarmStatus.attempted += 1
           const startedAt = Date.now()
-          const flight = materializeOnce(id)
+          const flight = materializeOnce(id, 'boot', 'background')
           if (flight === undefined) {
             prewarmStatus.failed.push({ id, error: 'materializer-unavailable' })
             // F8 fix: a bare return here used to kill the drain mid-queue —
@@ -1932,8 +2499,21 @@ export function apply(ctx: Context, bootConfig: Config): void {
             schedule(step, config.wakeBootStaggerMs)
             return
           }
+          let pausedByBudget = false
           void flight
+            .then(() => {
+              prewarmStatus.woken += 1
+            })
             .catch(error => {
+              if (error instanceof WakeBlockedError) {
+                prewarmStatus.skipped.push({ id, reason: error.reason, action: error.action, detail: error.message })
+                logger.warn(`boot wake of ${id} skipped (${error.reason}): ${error.message}`)
+                if (isGlobalWakeBudgetBlock(error.reason)) {
+                  prewarmStatus.state = 'paused:memory-budget'
+                  pausedByBudget = true
+                }
+                return
+              }
               prewarmStatus.failed.push({ id, error: String(error).slice(0, 200) })
               // Feed the reconciler's backoff bookkeeping so a boot-time
               // failure does not get hammered again without a pause.
@@ -1941,7 +2521,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
               logger.warn(`boot wake of ${id} failed: ${String(error)}`)
             })
             .then(() => {
-              prewarmStatus.woken += 1
+              if (pausedByBudget) return
               logger.info(`a2a: boot prewarm ${id8(id)} settled in ${String(Date.now() - startedAt)}ms (${String(ids.length - index)} left)`)
               if (!prewarmCancelled && ctx.fiber.uid !== null) schedule(step, config.wakeBootStaggerMs)
             })
@@ -2023,7 +2603,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
             at: now,
             rows: all
               .filter(row => row.local !== true)
-              .map(row => ({ team: row.team, name: row.name, ...(row.memberRef !== undefined ? {memberRef:row.memberRef} : {}), ...(row.origin !== undefined ? { origin: row.origin } : {}), ...(row.via !== undefined ? { via: row.via } : {}), ...(row.workspace !== undefined ? { workspace: row.workspace } : {}), ...(row.legacy === true ? { legacy: true } : {}), ...(row.unreachable === true ? { unreachable: true } : {}), ...(row.teams !== undefined && row.teams.length > 0 ? { teams: [...row.teams] } : {}) })),
+              .map(row => ({ team: row.team, name: row.name, ...(row.memberRef !== undefined ? {memberRef:row.memberRef} : {}), ...(row.origin !== undefined ? { origin: row.origin } : {}), ...(row.via !== undefined ? { via: row.via } : {}), ...(row.workspace !== undefined ? { workspace: row.workspace } : {}), ...(row.legacy === true ? { legacy: true } : {}), ...(row.unreachable === true ? { unreachable: true } : {}) })),
           }
         })
         .catch(() => {})
@@ -2031,15 +2611,72 @@ export function apply(ctx: Context, bootConfig: Config): void {
           remoteRowsInFlight = undefined
         })
     }
+    // #990 Slice 1/2: opt-in member session reset candidate reader (30s cache) + Slice 2 execution runner (both default off).
+    const memberResetPackagePaths = (): readonly string[] => {
+      const rawProfile = (() => { try { return (ctx.get('profileContext' as never) as { name?: unknown } | undefined)?.name } catch { return undefined } })()
+      const profileName = typeof rawProfile === 'string' && /^[A-Za-z0-9._-]+$/.test(rawProfile) ? rawProfile : 'default'
+      return [join(resolveDshHome(), 'profiles', profileName, 'node_modules', ...INPLACE_RESET_PACKAGE.split('/'), 'package.json')]
+    }
+    const memberResetLiveSessionOf = (id: string): unknown => sessionNodes.get(id) ?? (() => { try { return ctx.get('agents')?.get(SessionId(id)) } catch { return undefined } })()
+    let memberResetCacheVersion = 0
+    const memberSessionResetRunner = new MemberSessionResetRunner({
+      enabled: () => config.superagentMemberSessionResetEnabled === true,
+      execute: () => config.superagentMemberSessionResetExecute === true,
+      logMiB: () => config.superagentMemberSessionResetLogMiB ?? 0,
+      maxAgeHours: () => config.superagentMemberSessionResetMaxAgeHours ?? 0,
+      statePath: join(home, 'a2a', 'member-session-reset.json'),
+      service: () => ctx.get(INPLACE_RESET_SERVICE as never),
+      packageVersionPaths: memberResetPackagePaths,
+      workloads: () => superagentTeams?.localMemberResetWorkloads() ?? [],
+      logSizes: () => new Map(scanSessionLogList().map(row => [row.id, row.sizeBytes])),
+      sessionOf: memberResetLiveSessionOf,
+      archived: id => archivedSessionFilter()?.(id) === true,
+      materializing: id => wakeCoordinator.hasInFlight(id),
+      seatQueues: id => { const agent = memberResetLiveSessionOf(id) as Agent | undefined; return agent === undefined ? undefined : seatQueuesOf(agent) },
+      jobsService: () => ctx.get('jobs' as never),
+      castQueueService: () => ctx.get('promptTemplates' as never),
+      goalsService: () => ctx.get('goals' as never),
+      resolveAgent: async id => {
+        const face = wakeFace()
+        if (face === undefined) return { error: { message: 'sessionController unavailable' } }
+        return face.resolveAgent(SessionId(id))
+      },
+      logger,
+      onAttempt: () => { memberResetCacheVersion += 1 },
+    })
+    if (config.superagentMemberSessionResetEnabled === true && config.superagentMemberSessionResetExecute === true) {
+      ctx.effect(() => {
+        const timer = setInterval(() => { void memberSessionResetRunner.runOnce() }, MEMBER_SESSION_RESET_SWEEP_INTERVAL_MS)
+        timer.unref()
+        return () => { clearInterval(timer) }
+      }, 'a2a: member session reset runner')
+    }
+    const cachedMemberSessionResetRead = createCachedMemberSessionResetReader(() => collectMemberSessionResetReading({
+      enabled: config.superagentMemberSessionResetEnabled === true, logMiB: config.superagentMemberSessionResetLogMiB ?? 0, maxAgeHours: config.superagentMemberSessionResetMaxAgeHours ?? 0,
+      service: ctx.get(INPLACE_RESET_SERVICE as never), packageVersionPaths: memberResetPackagePaths(),
+      workloads: () => superagentTeams?.localMemberResetWorkloads() ?? [], logSizes: () => new Map(scanSessionLogList().map(row => [row.id, row.sizeBytes])),
+      sessionOf: memberResetLiveSessionOf, archived: id => archivedSessionFilter()?.(id) === true, materializing: id => wakeCoordinator.hasInFlight(id),
+      seatQueues: id => { const agent = memberResetLiveSessionOf(id) as Agent | undefined; return agent === undefined ? undefined : seatQueuesOf(agent) },
+      jobsService: ctx.get('jobs' as never), castQueueService: ctx.get('promptTemplates' as never), goalsService: ctx.get('goals' as never),
+      lastResetAt: id => memberSessionResetRunner.lastResetAtOf(id),
+      degradedSession: id => memberSessionResetRunner.isSessionDegraded(id),
+    }), { version: () => memberResetCacheVersion })
+    const readMemberSessionReset = () => {
+      const base = cachedMemberSessionResetRead()
+      return config.superagentMemberSessionResetEnabled === true && config.superagentMemberSessionResetExecute === true
+        ? { ...base, mode: 'execute' as const, execution: memberSessionResetRunner.status() }
+        : base
+    }
     whenWebServerSettled((webServer) => {
       // gh#77 B1: the admin faces live in src/faces/admin.ts.
       registerAdminFaces(webServer, {
         reminderDiagnostics:()=>({...idleReminders.diagnostics}),
         nudgeEscalations:()=>nudgeObservations.snapshot(),
-        a2aDirPrivacy, ctx, config, logger, home, session, lanIp, PLUGIN_VERSION, controlRoute, controlTrustedWithoutKey, readJsonBody, peerFetch, peerStore, peerLinkState, originClaimHeaders, refreshRemoteRows, joinedSessions, exposureStore, teamMemberships, cliDeposits, canvasStore, revokeCanvasMember, canvasMigrationState, canvasMemberForWrite, cliHomeForAdd, cliHomeOptions, layoutStore, taskLedger, idempotencyStore, inFlightRoutes, recentActivity, teamAuditRing, reportRing, sessionNodes, liveRoots, mountSessionNode, coldJoinedIds, prewarmStatus, reconcileStatus, id8, sessionLabelOf, sessionTeamOf, ownCanvasHandleOf, localSessionOfHandle, canvasTeamsOfSession, nodeMetadataOf, canvasTeamOf, archivedSessionFilter, pruneArchivedJoins, pruneCanvasMemberships, verifyOriginClaim, callerLinkedToThisHost, cachedCardFetch, authorizationView,
+        ownerConsentWaiting: () => structuredConsent ? consentWaiting(consentGate.list().filter(record => deadConsent(record) === undefined), Date.now(), consentGate.loadError !== undefined) : undefined,
+        a2aDirPrivacy, ctx, config, logger, home, session, lanIp, PLUGIN_VERSION, controlRoute, controlTrustedWithoutKey, readJsonBody, peerFetch, peerStore, peerLinkState, originClaimHeaders, refreshRemoteRows, joinedSessions, exposureStore, cliDeposits, canvasStore, revokeCanvasMember, canvasMigrationState, canvasMemberForWrite, cliHomeForAdd, cliHomeOptions, layoutStore, taskLedger, idempotencyStore, inFlightRoutes, recentActivity, teamAuditRing, reportRing, sessionNodes, liveRoots, mountSessionNode, coldJoinedIds, prewarmStatus, reconcileStatus, wakeGuard: () => wakeCoordinator.snapshot(), parkedFollowups: () => parkedFollowups.observe(liveRoots), ticketDirs: () => ticketDirRetirer?.state(), teamRolePrompt: () => { const metrics = teamRoleResolver?.metrics(); if (metrics === undefined) return undefined; const teamSessions: Array<{ readonly key: object; readonly events: IndexedEvents }> = []; for (const [id, agent] of liveRoots) if (superagentTeams?.ofSession(id) !== undefined) teamSessions.push({ key: agent, events: sessionEventsOf(agent) }); return { ...metrics, providerCache: providerCacheTracker.summarize(teamSessions) } }, superagentYgl: () => { if (superagentTeams === undefined) return undefined; const hasToolOn = (id: string, name: string): boolean => { try { const agent = ctx.get('agents')?.get(SessionId(id)) as RoleAgent | undefined; return agent?.ctx?.tools?.get(name, scopeKeyOf(agent.ctx)) !== undefined } catch { return false } }; return buildSuperagentYglState({ teams: superagentTeams.rows().flatMap(row => { const team = superagentTeams!.get(row.id); if (team === undefined) return []; const routerId = team.settings.router !== undefined && team.settings.router !== '' ? team.settings.router : null; const routerLoaded = routerId !== null && (liveRoots.has(routerId) || sessionNodes.has(routerId)); return [{ teamId: row.id === '' ? 'primary' : row.id, canvas: team.settings.canvas ?? null, routerSessionId: routerId, routerLoaded, routerPreset: routerId !== null ? (sessionPresetOf(routerId) ?? null) : null, routerRegisteredYglTools: routerId !== null ? YGL_WORK_TOOLS.filter(name => hasToolOn(routerId, name)) : [], routerExtraTools: team.settings.extraTools?.router ?? [], teamMcpServers: team.settings.mcp ?? [], teamMcpStatuses: team.mcp.status() }] }) }) }, id8, sessionLabelOf, sessionTeamOf, ownCanvasHandleOf, localSessionOfHandle, canvasTeamsOfSession, nodeMetadataOf, canvasTeamOf, archivedSessionFilter, syncJoinedFromDisk, pruneArchivedJoins, pruneCanvasMemberships, verifyOriginClaim, callerLinkedToThisHost, cachedCardFetch, authorizationView,
         indexUrl: import.meta.url, enforceRefused,
         teamCanvasRefusal: (canvas: string, member: string) => superagentTeams?.canvasMemberRefusal(canvas, member, sessionPresetOf),
-        sessionPresetOf,
+        sessionPresetOf, memberAccepting: memberAcceptState,
         rootChildrenOpen: canvas => { const open = new Map<string, number>(); for (const row of superagentTeams?.all().find(team => team.settings.canvas === canvas)?.root.open() ?? []) open.set(row.child, (open.get(row.child) ?? 0) + 1); return open },
         rootIdentityOf: canvas => superagentTeams?.all().find(team => team.settings.canvas === canvas)?.a2a.address,
         rootChildRegistration: (canvas, childRef, rootHandle) => childRegistration({ keyOf: ref => canvasStore.ownerKeyOf(ref), ownKey: encodePublicKey(createPublicKey(nodePrivateKey)), cards: [...cardCache.values()].map(entry => ({ card: entry.card ?? {} })) }, childRef, rootHandle),
@@ -2050,6 +2687,46 @@ export function apply(ctx: Context, bootConfig: Config): void {
           const verdict = recheckCallerAdmission(linkRecheckRecords, caller, handle, local)
           // Owner ruling 2026-11-14 (option B): a linked host's session that asked a superagent team still counts as linked.
           return verdict.ok || local ? verdict : superagentIntakeRecheck(caller, handle, task) ?? verdict
+        },
+        forwardPreflight: async (req, handle, team, audience) => {
+          const audOrigin = audience === undefined ? undefined : originOf(audience)
+          const localCliProof = audOrigin === undefined
+            ? true
+            : audOrigin !== '' && requestAudiences(req, [ownCardUrl, ...config.originClaimAudiences ?? []], (config.originClaimUrl ?? '') === '').has(audOrigin)
+          const localTargetAvailable = (target: string): boolean => {
+            const qualified = splitQualifiedMember(target)
+            const split = qualified === undefined ? splitCanvasOwner(target) : undefined
+            const ownerFp = qualified?.fingerprint ?? split?.owner
+            if (ownerFp !== undefined && ownerFp !== ownCanvasFingerprint) return false
+            const plain = qualified?.handle ?? split!.team
+            if (cliDeposits.get(plain) !== undefined) return true
+            if (resolveAgentForTeam(plain) !== undefined) return true
+            const isArchived = archivedSessionFilter()
+            if (joinedSessions.list().some(id => `${config.team}/${id8(id)}` === plain && isArchived?.(id) !== true)) return true
+            if (plain === config.team && ([...sessionNodes.values()].some(a => isArchived?.(String(a.id)) !== true) || joinedSessions.list().some(id => isArchived?.(id) !== true))) return true
+            const canvasName = parseCanvasTeamName(plain)
+            if (canvasName !== undefined && canvasStore.hasTeam(canvasName)) {
+              if (canvasLiveAgent(canvasName) !== undefined) return true
+              const resolve = localHandleResolver()
+              return canvasStore.membersOf(canvasName).some(ref => {
+                const id = resolve(ref)
+                return id !== undefined && joinedSessions.has(id) && isArchived?.(id) !== true
+              })
+            }
+            return false
+          }
+          return await preflightDirectForward({
+            enabled: () => config.forwardDirect === true,
+            isolated: () => config.isolated,
+            deposited: h => cliDeposits.get(h) !== undefined,
+            localMatch: localTargetAvailable,
+            scope: (h, t) => ownerTeamScope ? forwardScope(cardAuthorizedSend, () => outboundScope(senderScopeRecords, h, h, t), h, t) : Promise.resolve({ ok: true as const }),
+            scopeHint: config.forwardDirectScopeHint,
+            candidates: async (t, failures, c) => {
+              const fetch = memoizedCardFetch()
+              return { urls: await directoryPeerCandidates(fetch, t, failures, { id: c, handle: c }), card: fetch }
+            },
+          }, { team, caller: handle, localCliProof })
         },
         // Production feedback 2026-11-14: the owner board's one-click suggestions for peer sessions that share a peer canvas
         // with local sessions but are declared nowhere here (kept cards that missed their last read give no hint).
@@ -2069,6 +2746,13 @@ export function apply(ctx: Context, bootConfig: Config): void {
         get remoteRowsCache() { return remoteRowsCache },
         get legacyInboundCount() { return legacyInboundCount },
         originClaimWindowMeasure: () => windowMeasure.view(),
+        toolCallCounts: () => ({ ...toolCallCounts.view(), progressiveDisclosureEnabled: config.superagentProgressiveDisclosure === true }),
+        originClaimUnboundWindow: () => originClaimUnboundWindowStatus(),
+        hostPackageDrift: readHostPackageDrift,
+        sessionLogHealth: readSessionLogHealthReading,
+    orphanSubprocess: readOrphanSubprocess,
+        originClaimSources: () => originClaimSources(),
+        memberSessionReset: readMemberSessionReset,
         get unboundInboundCount() { return unboundInboundCount },
         get boundMissInboundCount() { return boundMissInboundCount },
         get boundMissRecent() { return boundMissRecent },
@@ -2077,12 +2761,8 @@ export function apply(ctx: Context, bootConfig: Config): void {
         get ownCardUrl() { return ownCardUrl }, ownCanvasFingerprint,
         get ownerSeatNames() { return ownerSeatNames },
         set ownerSeatNames(v) { ownerSeatNames = v },
-        get ownerAllowlist() { return ownerAllowlist },
-        set ownerAllowlist(v) { ownerAllowlist = v },
-        get ownerTeamScopeInfo() { return ownerTeamScopeInfo },
-        set ownerTeamScopeInfo(v) { ownerTeamScopeInfo = v },
-        get ownerTeamScopeRouting() { return ownerTeamScopeRouting },
-        set ownerTeamScopeRouting(v) { ownerTeamScopeRouting = v },
+        get ownerTeamScope() { return ownerTeamScope },
+        set ownerTeamScope(v) { ownerTeamScope = v },
         get ownerAnnounceRestartPending() { return ownerAnnounceRestartPending },
         set ownerAnnounceRestartPending(v) { ownerAnnounceRestartPending = v },
       })
@@ -2108,12 +2788,11 @@ export function apply(ctx: Context, bootConfig: Config): void {
         // async: wait:false is honored (steer + delivered, no final hold);
         // the signed capability turns async dialing into a deterministic
         // check instead of a timeout race against pre-0.5.2 peers.
-        // roster: the team-roster face (card
-        // teamMemberships, team-scope routing admission) ships — peers read
-        // its absence as a pre-roster legacy node (0.5.43 and older).
+        // roster: kept although roster teams are removed (#282) — it says team-scope routing admission ships, and peers
+        // read its absence as a legacy node (0.5.43 and older).
         // superagent named dispatch: a host running superagent teams reads a request's [A2A dispatch] line (for, rework), so a
         // requester (the workbench market) writes one only to a host that declares it — the same names a requester declares.
-        capabilities: { route: true, async: true, roster: true, canvasMemberProvenance: true, sourcedFollowup: true, queuedTaskCancellation: true, ...(config.superagent === true ? { directedSeats: true, reworkReturns: true } : {}) },
+        capabilities: { route: true, async: true, roster: true, canvasMemberProvenance: true, sourcedFollowup: true, queuedTaskCancellation: true, taskHandoff: true, ...NET_CAPABILITY_BITS, ...(config.superagent === true ? { directedSeats: true, reworkReturns: true } : {}) },
         expiresAt: Date.now() + config.cardTtlMs,
         ...(records.length > 0 ? { records: [...records] } : {}),
       })
@@ -2123,7 +2802,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
       const refresh = ctx.timer.interval(() => {
         currentCard = signCard(cardCore(), privateKey)
       }, Math.max(1, Math.floor(config.cardTtlMs / 4)))
-      ctx.effect(() => webServer.register({
+      ctx.effect(() => registerFace(webServer, {
         kind: 'exact',
         path: '/.well-known/agent-card.json',
         // gh#9+gh#10: the FULL card now requires a VERIFIED OriginClaim
@@ -2162,11 +2841,10 @@ export function apply(ctx: Context, bootConfig: Config): void {
           // card: name/team/session/capabilities/records/signature stay.
           // #312/#324 F1: peers requires a verified caller that we explicitly seed
           // or already link; unrelated self-signed strangers get no topology.
-          // Meanwhile sessionTeams/teamMemberships/lanIp are
-          // omitted — session membership and rosters are collaboration
-          // facts, not discovery facts. Named determination does NOT
-          // require a shared team: demanding roster symmetry before the
-          // roster exchange would self-lock (ruling text). The signature
+          // Meanwhile sessionTeams/lanIp are
+          // omitted — session membership is a collaboration
+          // fact, not a discovery fact. Named determination does NOT
+          // require a shared team (ruling text). The signature
           // covers the same signed core either way; only the unsigned
           // served-fresh fields differ.
           const cardUrl = new URL(req.url ?? '/', 'http://x')
@@ -2180,6 +2858,9 @@ export function apply(ctx: Context, bootConfig: Config): void {
           // advertised too: their routes are wake-on-route's to honor, and
           // without the listing a cross-node caller has no candidate and
           // the wake never fires.
+          // #1408: a joined seat running without its node is published as live, not left out of both kinds of row.
+          syncJoinedFromDisk()
+          syncJoinedLiveRoots()
           const isArchived = archivedSessionFilter()
           // Discovery invisibility for unjoined sessions (owner ruling B,
           // 2026-09-02): an unjoined session node is not advertised at all —
@@ -2214,14 +2895,11 @@ export function apply(ctx: Context, bootConfig: Config): void {
             // dangle silently; re-publish (same handle) un-tombstones.
             ...cliDeposits.directoryRows().map(row => exposureRow(row.team, { name: row.name, description: row.description, offline: row.offline })),
           ]
-          const memberships = teamMemberships.list().flatMap(entry =>
-            entry.teams.map(team => ({ node: `${config.team}/${id8(entry.session)}`, team })))
           const body = JSON.stringify({
             ...currentCard,
             // #324 F1: possession of an arbitrary self-signed identity is not a local relationship.
             ...(showPeers ? { peers: peerStore.list() } : {}),
             ...(named && sessionTeams.length > 0 ? { sessionTeams } : {}),
-            ...(named && memberships.length > 0 ? { teamMemberships: memberships } : {}),
             // gh#41 fleet planning (owner ruling: any peer composes and
             // regulates): the host's own canvas org rides the FULL card as a
             // served-fresh unsigned field — linked peers render each other's
@@ -2300,20 +2978,56 @@ export function apply(ctx: Context, bootConfig: Config): void {
   // superagent design v4, PR-B: superagent's domain engine in this host (on by default, idle until a team is bound). The router gets
   // candidate cards in its own session (host relay, not A2A) and decides only through the superagent_* tools.
   let staffing: StaffingExecutor | undefined
+    // #903 P0 card: the node's blueprint cards, built with the builder face below (the teams' deps reach them lazily).
+    let blueprintCards: BlueprintCards | undefined
+  let builderRequestsRef: BuilderRequestStore | undefined
   let teamMcpTools: TeamMcpTools | undefined
   const transcriptCache = new TranscriptCache()
-  const structuredConsent = config.superagentStructuredConsent === true
-  const consentGate = new StructuredConsentGate()
+  // #967 S1: on unless the owner wrote false, also when the config reaches apply() without the schema's default filled in.
+  const structuredConsent = config.superagentStructuredConsent !== false
+  // #967 S1 review: consent records survive a restart, so an upgrade or a restart does not strand a pending proposal.
+  const consentGate = new StructuredConsentGate(undefined, join(home, 'a2a', 'superagent', 'consent.json'))
+  if (consentGate.loadError !== undefined) logger.warn('a2a: %s', consentGate.loadError)
+  // #967: a proposal that is over leaves nothing to decide. Its record is closed when it is withdrawn and before the owner's
+  // consent face lists or decides; the state face only leaves it out. A keeper that fails leaves the records as they were.
+  let issueDraftOpen: ((id: string) => boolean) | undefined
+  const deadConsent = (record: ConsentRecord): string | undefined => {
+    try { return deadProposal(record, { staffing: () => staffing, ruleChanges: () => superagentTeams?.all().map(team => team.ruleChanges), issueDraftOpen: id => issueDraftOpen?.(id) }) }
+    catch (error) { logger.warn('a2a: could not tell whether a consent record is still open: %s', String(error)); return undefined }
+  }
+  const closeDeadConsents = (): void => {
+    try { consentGate.closeDead(deadConsent) } catch (error) { logger.warn('a2a: structured consent records were not closed: %s', String(error)) }
+  }
+  // #961 S2: the resident section's resolver, once registered; a card drops its definitions only while this can render them.
+  let teamRoleResolver: TeamRolePromptResolver | undefined
+  // #990: incremental per-session provider-cache counter so /__dsh_a2a/state polls never re-scan old history.
+  const providerCacheTracker = createProviderCacheUsageTracker()
+  // #1408: a team handover that finds its seat joined but cold wakes it when the host opted in (superagentWakeColdMembers);
+  // the handover still reports refused and the team's retry delivers once the seat is up (woken retries at once).
+  const wakeForHandover = createHandoverWake({
+    enabled: () => config.superagentWakeColdMembers === true,
+    joined: id => { syncJoinedFromDisk(); return joinedSessions.has(id) },
+    archived: id => archivedSessionFilter()?.(id) === true,
+    live: id => liveRoots.has(id),
+    materialize: id => { lastWakeDemandAt = Date.now(); return materializeOnce(id) },
+    woken: id => { logger.info(`a2a: seat ${id8(id)} woke for a team handover; retrying the team's held work`); for (const team of superagentTeams?.all() ?? []) team.resumeHeld() },
+    warn: message => { logger.warn(message) },
+  })
   const superagentTeams: SuperagentTeams | undefined = config.superagent === true ? new SuperagentTeams({
-    home: join(home, 'a2a'), logger, teamRoleInPrompt: config.superagentTeamRoleInPrompt === true,
+    home: join(home, 'a2a'), logger, memberAccepting, teamRoleInPrompt: config.superagentTeamRoleInPrompt === true,
+    // #1308: the state document's keep window; 0 leaves the document growing as before.
+    stateKeepDays: config.superagentStateKeepDays,
+    teamRoleResident: teamRoleResidentProbe(() => teamRoleResolver),
+    onTeamRoleFallback: () => { teamRoleResolver?.recordFallback() },
     structuredConsent, consentGate,
-    deliverToSession: (id, text) => { const agent = sessionNodes.get(id); if (agent === undefined) return false; let messageId: string | undefined; followupDelivery.deliver(agent, text, config.team, undefined, undefined, undefined, true, mid => { messageId = mid }); return messageId !== undefined ? { ok: true, messageId } : true },
+    deliverToSession: (id, text, _meta, options) => { const agent = deliverableNode(id); if (agent === undefined) { wakeForHandover(id); return false } let messageId: string | undefined; followupDelivery.deliver(agent, text, config.team, undefined, undefined, undefined, true, mid => { messageId = mid }, options?.oncePending === true); return messageId !== undefined ? { ok: true, messageId } : true },
     peerTeamAddress: canvas => canvasTeamOf(canvas) + '@' + ownCanvasFingerprint,
     peerHostMatches: async (url, key) => (await fetchPeerCard(url))?.publicKey === key,
     // Both roots use this host's filesystem. Remote members have no shared-files authority.
     peerSharedFiles: (sender, recipient) => sessionNodes.has(sender) && sessionNodes.has(recipient),
     deliverPeerMessage: (id, message, binding) => {
-      const agent = sessionNodes.get(id)
+      if (!memberAccepting(id)) return 'refused'
+      const agent = deliverableNode(id)
       if (agent === undefined || typeof agent.followup !== 'function') return 'refused'
       const task = peerDeliveryId(message, binding)
       try { followupRelay(agent, peerMessageText(message), message.sender, undefined, task, binding, false) }
@@ -2326,6 +3040,10 @@ export function apply(ctx: Context, bootConfig: Config): void {
     homeUrl: () => superagentHomeUrl,
     // T5-B: the idle sweep reads the same host's prompt-template self-check log, and only while that check is on.
     selfChecksOf: sessionId => readSelfChecks(ctx.get('promptTemplates' as never), sessionId),
+    // #931 R2b: an `a2a_user` call is written to the owner-delegate audit before it runs, as the assistant's own (no delegate token is involved).
+    assistantUserAudit: row => ownerDelegates.audit({ id: null, name: ASSISTANT_AUDIT_NAME }, { method: 'TOOL', url: ASSISTANT_AUDIT_PATH }, { caller: row.caller, action: row.action, target: row.target, argsDigest: row.argsDigest }),
+    // #931 R2c: the team panel lists this team's `a2a_user` calls from the same audit file.
+    assistantAuditRead: (match, limit) => readOwnerDelegateAudit(join(home, 'a2a', 'owner-delegates-audit.jsonl'), { match, limit }),
     // #902 S3: whether a local session is in a turn now, for trigger and idle releases.
     sessionBusy: id => { const agent = sessionNodes.get(id); if (agent === undefined) return undefined; try { return agent.status === 'running' } catch { return undefined } },
     // T5-A: dsh-prompt-templates' cast, reached through this plugin's own context so the plugin recognizes the caller.
@@ -2363,6 +3081,11 @@ export function apply(ctx: Context, bootConfig: Config): void {
     onRolesChanged: () => { syncRoleTools() },
     ensureYglProject: name => { void ensureTeamYglProject(name, { logger }) },
     yglCapabilities,
+    originClaimSources: () => originClaimSources(),
+    originClaimUnboundWindow: () => originClaimUnboundWindowStatus(),
+    hostPackageDrift: readHostPackageDrift,
+    sessionLogHealth: readSessionLogHealth,
+    orphanSubprocess: readOrphanSubprocess,
     yglReady: yglSettled,
     // Owner ruling 2026-11-18: what the team still owes a requester is read from this one ledger (the team identity publishes
     // with --owes, so each request it receives has an inbound row here); its own memory is only the fallback without a row.
@@ -2405,11 +3128,18 @@ export function apply(ctx: Context, bootConfig: Config): void {
     personMessage: id => { const agent = sessionNodes.get(id); return agent === undefined ? undefined : personMessageFrom(sessionEventsOf(agent)) },
     sessionName: sessionLabel,
     sessionLoaded: id => sessionNodes.has(id),
+    sessionWakeExcluded: id => isWakeExcludedSession(id, config.wakeExcludeSessions),
     // The team's model choices (owner 2026-11-10): in-process sessionController.selectModel, not HTTP - the host's
     // /api/session/* answers 401 without a browser cookie, so the loopback call could never work (review of #566).
     // A session not loaded yet is skipped; the next start or pool change applies it.
     selectModel: (sessionId, pick) => selectSessionModel(sessionNodes.has(sessionId), ctx.get('sessionController' as never), sessionId, pick),
     staffingDecided: (changeId, team, confirmed) => { const ref = staffingTeamRef(superagentTeams!, team); if (ref !== undefined) void staffing?.cardDecided(changeId, ref, confirmed) },
+    blueprintCards: {
+      claim: (blueprint, card) => blueprintCards?.claim(blueprint, card) ?? { ok: false, code: 'unavailable', error: 'blueprint cards are not ready on this host' },
+      release: (blueprint, card) => { blueprintCards?.release(blueprint, card) },
+      run: async (blueprint, card, via) => { await blueprintCards?.run(blueprint, card, via) },
+      declined: (blueprint, card) => { blueprintCards?.declined(blueprint, card) },
+    },
     mcpToolsChanged: () => teamMcpTools?.refresh(),
     registeredTools: () => {
       const registry = ctx.get('tools') as { schemas?(scope?: object): ReadonlyArray<{ name: string }> } | undefined
@@ -2461,6 +3191,18 @@ export function apply(ctx: Context, bootConfig: Config): void {
       return { ok: true }
     },
     revokeFiles: (id, files, canvas, to) => { for (const file of files) { blobStore.revoke(file.sha256, `${config.team}/canvas/${canvas}`, id); if (to !== '') blobStore.revoke(file.sha256, to, id) } },
+    // #931 R1d: a loaded session's own events as turns, for the observer's context read; one not loaded here answers no-log.
+    sessionTurns: id => { const agent = sessionNodes.get(id); return agent === undefined ? undefined : projectTranscriptEvents(sessionEventsOf(agent)) },
+    sessionRecentTurns: (id, opts) => { const agent = sessionNodes.get(id); return agent === undefined ? undefined : projectRecentTranscriptEvents(sessionEventsOf(agent), opts) },
+    // #1259: of the input lines, only those whose author the host proves are shown; the rest stay redacted.
+    observerContextAgentKinds: OBSERVER_VISIBLE_INPUT_KINDS,
+    // #931 R1e: the summary view's facts about a loaded seat: counts and a reason kind, never a message.
+    seatQueues: id => { const agent = sessionNodes.get(id); return agent === undefined ? undefined : seatQueuesOf(agent) },
+    sessionStopReason: id => {
+      const agent = sessionNodes.get(id)
+      return agent === undefined ? undefined : lastTurnReason(sessionEventsOf(agent))
+    },
+    seatNotes: id => readSeatNotes(ctx.get('promptTemplates' as never), id),
     memberTurn: id => { const agent = sessionNodes.get(id); return agent === undefined ? undefined : memberTurnFrom(id, sessionEventsOf(agent), ctx.get('jobs' as never), message => logger.warn(message)) },
     teamSend: teamCanvasSend,
     // #888 D3: a file input must still be on the file channel when the owner decides.
@@ -2522,6 +3264,10 @@ export function apply(ctx: Context, bootConfig: Config): void {
     // #881 v2: a body reaches a session only after it is durably marked restricted (and tainted).
     restrict: id => nodeTaint.markRestricted(id),
     restricted: id => nodeTaint.isRestricted(id),
+    externalMarkOf: id => nodeTaint.of(id) !== '',
+    // #931 5d: the assistant's `session prompt`: the line goes into a loaded, joined session as the owner's does, under its own source kind.
+    markExternal: id => { markLineage(sessionNodes.get(id), 'relay') },
+    seatPrompt: (id, message, mode) => !memberAccepting(id) ? { ok: false, code: 'member-accept', error: MEMBER_ACCEPT_REFUSAL } : deliverToSeat({ live: s => sessionNodes.has(s), joined: s => joinedSessions.has(s), archived: s => archivedSessionFilter()?.(s) === true, agent: s => sessionNodes.get(s) as PromptAgent | undefined }, id, message, mode),
     narrowRecovery:{identity:caller=>requestRecovery.identity(caller),proposal:binding=>requestRecovery.proposal(binding),transport:(permit,mode,current)=>requestRecovery.transport(permit,mode,current),receipt:(binding,caller,message)=>requestRecovery.receipt(binding,caller,message)},
     outboundOutcome: ({ sender, task, address, message }) => {
       const verdict = idempotencyStore.query(task, peerPayloadFingerprint({ caller: sender, team: homeCanvasTeam(address, ownCanvasFingerprint), message, noWait: true }))
@@ -2540,6 +3286,42 @@ export function apply(ctx: Context, bootConfig: Config): void {
     warmPeerCards: () => { for (const url of peerStore.list()) void cachedCardFetch(url).catch(() => undefined) },
   }) : undefined
   teamsHandle = superagentTeams
+  // #1420 slice 2b: a pass over the ticket work directories 10 minutes after start, then hourly. `report` lists what it would
+  // do in the ticket-dirs view and admin state; `act` retires them (ticket-dir-retire.ts).
+  const ticketDirRetirer = superagentTeams === undefined || config.superagentTicketDirRetire === 'off' ? undefined : new TicketDirRetirer({
+    mode: () => config.superagentTicketDirRetire,
+    rows: () => {
+      const { roots, ledger } = ticketDirSources(ticketDirTeams(superagentTeams), liveSeatCwds(sessionNodes))
+      return ticketDirsView({ roots, ledger, now: new Date().toISOString(), limit: Number.MAX_SAFE_INTEGER }).rows
+    },
+    seatCwds: () => liveSeatCwds(sessionNodes),
+    // A DSH schedule (any status) that names a ticket holds its directory, as a system timer does. A schedule service that
+    // is there but cannot be read leaves the pass unable to tell, so nothing is removed or moved.
+    scheduledIds: async () => {
+      const timers = await timerTicketIds()
+      let schedule: { catalog?: () => Promise<unknown> } | undefined
+      try { schedule = ctx.get('schedule' as never) as typeof schedule } catch { return undefined }
+      if (typeof schedule?.catalog !== 'function') return timers
+      try { const items = await schedule.catalog(); return Array.isArray(items) ? new Set([...timers, ...scheduleTicketIds(items)]) : undefined } catch { return undefined }
+    },
+    log: line => logger.info(line),
+    // #1420 slice 2c: in the same pass, rebuildable middleware and the tmp/ scratch of ended tickets (ticket-dir-purge.ts).
+    ...(config.superagentTicketDirPurge !== 'off' ? { purge: ticketDirPurger(() => config.superagentTicketDirPurge) } : {}),
+  })
+  ctx.effect(() => {
+    if (ticketDirRetirer === undefined) return () => {}
+    const first = ctx.timer.timeout(() => { void ticketDirRetirer.pass() }, TICKET_DIR_RETIRE_FIRST_MS)
+    const every = ctx.timer.interval(() => { void ticketDirRetirer.pass() }, TICKET_DIR_RETIRE_EVERY_MS)
+    return () => { first(); every() }
+  }, 'a2a: ticket directory retirement')
+  // #1408: what the join cap keeps longest. An archived session is closure; a seat that is running, sits on a canvas
+  // team or holds a superagent team role is the network the owner built, and it stays. Dead ids go first.
+  joinedSessions.setProtected(id => {
+    if (archivedSessionFilter()?.(id) === true) return false
+    if (liveRoots.has(id) || sessionNodes.has(id)) return true
+    if (canvasStore.list().some(name => canvasStore.membersOf(name).includes(id))) return true
+    return superagentTeams !== undefined && (superagentTeams.ofSession(id) !== undefined || superagentTeams.all().some(team => team.isObserver(id)))
+  })
   // Staffing changes (S1a): the host's executor, through the canvas and team routes' own checks.
   // T5-B (dispatcher's PT-4 addition 1): whether a session holds an open a2a ticket, for dsh-prompt-templates' wrap-up
   // self-check. Read-only; undefined (unknown) when this host runs no superagent team.
@@ -2547,6 +3329,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     list: (teamId?: string) => teamId === undefined ? superagentTeams?.all().flatMap(t => t.deliverableRows()) ?? [] : superagentTeams?.get(teamId)?.deliverableRows() ?? [],
     forSession: (sessionId: string) => superagentTeams?.all().flatMap(t => t.deliverableRows().filter(r => r.memberSession === sessionId)) ?? [],
     score: (proof: unknown, teamId: string, id: string, score: number, reason = '', feedback = '') => superagentTeams?.get(teamId)?.scoreDeliverable(proof, id, score, reason, feedback) ?? { ok: false, code: 'team' },
+    skip: (proof: unknown, teamId: string, id: string, reason: string, feedback = '') => superagentTeams?.get(teamId)?.skipDeliverable(proof, id, reason, feedback) ?? { ok: false, code: 'team' },
   } as never)
   // #951 S6: lets a plugin's own read-only route (dsh-prompt-templates /lessons/summary, #95) verify an owner delegate for
   // one action and seat against the same book and audit the control API uses.
@@ -2554,18 +3337,43 @@ export function apply(ctx: Context, bootConfig: Config): void {
   ctx.provide('a2aTickets' as never, {
     hasOpenTicket: (sessionId: string): boolean | undefined => holdsOpenTicket(superagentTeams?.all(), sessionId),
   } as never)
-  if (superagentTeams !== undefined) staffing = createStaffing({ path: join(home, 'a2a', 'superagent', 'staffing.json'), teams: superagentTeams, canvasStore, canvasNameReserved: name => canvasNameReserved(name, config.team, ownerAllowlist, teamMemberships),
-    sessionValid: id => joinedSessions.has(id) && archivedSessionFilter()?.(id) !== true, presetOf: sessionPresetOf, memberForWrite: (id, peer) => canvasMemberForWrite(id, peer), cliHomeForAdd, cliDeposited: h => cliDeposits.directoryRows().some(row => row.team === h), a2aHome: home, a2aConfig: config as unknown as Record<string, unknown>, sessionOps: { join: id => { const agent = liveRoots.get(id); if (agent === undefined) return { ok: false, error: `no live local session ${id}` }; mountSessionNode(agent); joinedSessions.add(id); return { ok: true } }, leave: id => { try { revokeCanvasMember(id, 'leave') } catch { return false } sessionNodes.delete(id); joinedSessions.remove(id); teamMemberships.dropSession(id); return true }, joined: id => joinedSessions.has(id) }, seatNames: { read: () => ownerSeatNames, write: names => { const out = writeHomeA2a(home, { seatNames: names }, config as unknown as Record<string, unknown>, Config({} as never) as unknown as Record<string, unknown>, { exists: existsSync, read: p => readFileSync(p, 'utf8'), write: (p, s) => writeFileSync(p, s, 'utf8'), mkdir: p => { mkdirSync(p, { recursive: true }) } }); if (!out.ok) return { ok: false, error: out.error }; ownerSeatNames = names; return { ok: true } } },
+  if (superagentTeams !== undefined) staffing = createStaffing({ hostId: () => `${config.team}@${ownCanvasFingerprint}`, path: join(home, 'a2a', 'superagent', 'staffing.json'), teams: superagentTeams, canvasStore, canvasNameReserved,
+    sessionValid: id => joinedSessions.has(id) && archivedSessionFilter()?.(id) !== true, presetOf: sessionPresetOf, memberForWrite: (id, peer) => canvasMemberForWrite(id, peer), cliHomeForAdd, cliDeposited: h => cliDeposits.directoryRows().some(row => row.team === h), a2aHome: home, a2aConfig: config as unknown as Record<string, unknown>, sessionOps: { join: id => { const agent = liveRoots.get(id); if (agent === undefined) return { ok: false, error: `no live local session ${id}` }; try { joinedSessions.add(id) } catch (error) { return { ok: false, error: String(error) } } mountSessionNode(agent); return { ok: true } }, leave: id => { let staged: ReturnType<JoinedSessions['prepareRemove']> | undefined; let canvasRollback: ReturnType<CanvasStore['captureRevokeRollback']> | undefined; let canvasRevoked = false; try { syncJoinedFromDisk(); staged = joinedSessions.prepareRemove(id); canvasRollback = canvasStore.captureRevokeRollback(); canvasRevoked = revokeCanvasMember(id, 'leave'); staged.commit(); sessionNodes.delete(id); return true } catch { staged?.abort(); if (canvasRevoked && canvasRollback !== undefined) { try { canvasStore.restoreRevokeRollback(canvasRollback) } catch (rollbackError) { logger.warn(`a2a: sessionOps leave rollback of canvas store failed for ${id}: ${String(rollbackError)}`) } } return false } }, joined: id => joinedSessions.has(id) }, seatNames: { read: () => ownerSeatNames, write: names => { const out = writeHomeA2a(home, { seatNames: names }, config as unknown as Record<string, unknown>, Config({} as never) as unknown as Record<string, unknown>, { exists: existsSync, read: p => readFileSync(p, 'utf8'), write: (p, s) => writeFileSync(p, s, 'utf8'), mkdir: p => { mkdirSync(p, { recursive: true }) } }); if (!out.ok) return { ok: false, error: out.error }; ownerSeatNames = names; return { ok: true } } },
     sessionTitles: { read: id => { const agent = liveRoots.get(id); if (agent === undefined) return { live: false }; const title = ctx.get('sessionTitle')?.get(agent.session)?.title; return title !== undefined ? { live: true, title } : { live: true } }, rename: (id, title) => { const agent = liveRoots.get(id), titles = ctx.get('sessionTitle'); if (agent === undefined || titles === undefined) return { ok: false, error: `no live local session ${id} or no session-title service` }; try { return { ok: true, title: titles.rename(agent.session, title).title } } catch (error) { return { ok: false, error: error instanceof Error ? error.message : String(error) } } }, reset: async id => { const agent = liveRoots.get(id), titles = ctx.get('sessionTitle'); if (agent === undefined || titles === undefined) return false; try { await titles.refresh(agent.session) } catch { return false } return titles.get(agent.session)?.source.kind !== 'user' }, available: () => ctx.get('sessionTitle') !== undefined },
-    teamCanvasRefusal: (canvas, member) => superagentTeams.canvasMemberRefusal(canvas, member, sessionPresetOf), revokeCanvasMember: (id, reason, name) => revokeCanvasMember(id, reason, name), logger })
+    teamCanvasRefusal: (canvas, member) => superagentTeams.canvasMemberRefusal(canvas, member, sessionPresetOf), revokeCanvasMember: (id, reason, name) => revokeCanvasMember(id, reason, name),
+    logger,
+    // #903 P1: the withdraw linkage hangs on the state owner, so every way a blueprint is withdrawn (its own session
+    // through the builder tool, the owner route, the automatic withdrawal after a refused consent) takes the card off
+    // the owner's desk and voids the ledger row. Resolved when it fires: the cards are built after
+    // the executor.
+    onWithdrawn: (id, reason) => {
+      superagentTeams?.all().forEach(team => team.voidBlueprintCard(id))
+      blueprintCards?.withdrawn(id, reason)
+      closeDeadConsents()
+    },
+    onEnded: (id, state) => { superagentTeams?.all().forEach(team => team.voidBlueprintCard(id)); blueprintCards?.ended(id, `the blueprint is ${state}`) },
+    blueprintAttribution: entry => {
+      const thread = builderRequestsRef?.boundThreadForBlueprint(entry.id, entry.by.session)
+      if (thread === undefined) return undefined
+      const review = builderRequestsRef?.reviewOf(entry.id)
+      const reviewer = review !== undefined && review.verdict === 'pass' && review.sha256 === entry.hash ? review.reviewer.name : undefined
+      return { threadId: thread.id, ...(reviewer !== undefined ? { reviewer } : {}) }
+    }, })
   const superagentHost: SuperagentHost | undefined = superagentTeams?.primary
   // PR-D: the router and the members call only their role's tools — a host guard, whatever preset the session runs.
+  // #909 S4w: the single `a2a` entry exists only while this switch is on; off, nothing below changes.
+  const progressive = config.superagentProgressiveDisclosure === true ? createProgressiveDisclosure({ journal: actionJournal }) : undefined
   const superagentRoleTools = new RoleTools({
+    ...(progressive !== undefined ? { progressive: progressive.roleHooks } : {}),
     // superagent-builder TB1: a session under the builder preset that holds no team role is the team builder.
     roleOf: id => superagentTeams?.ofSession(id)?.toolRoleOf(id) ?? (superagentTeams !== undefined ? (sessionPresetOf(id) === BUILDER_PRESET ? 'builder' : sessionPresetOf(id) === ASSISTANT_PRESET ? 'assistant' : undefined) : undefined), grantedOf: id => superagentTeams?.ofSession(id)?.grantedTools(id) ?? [], blockedOf: id => superagentTeams?.ofSession(id)?.settings.blockedTools ?? [], assistantMcpServersOf: id => assistantMcpServersOf(superagentTeams, id), onRefused: (id, role, name) => superagentTeams?.ofSession(id)?.requestTool(id, role, name),
     agentOf: id => ctx.get('agents')?.get(SessionId(id)) as RoleAgent | undefined,
     haltedOf: id => superagentTeams?.ofSession(id)?.haltedOf(id),
+    isLocalReceiptNote: (agent, args) => localSessionReceiptNote(args, agent as unknown as Agent) !== undefined,
+    cardNoticeOf: id => superagentTeams?.ofSession(id)?.pendingCardNoticeOf(id),
     peerMessageOf: id => (superagentTeams?.ofSession(id)?.peerGrantViews(id).length ?? 0) > 0,
+    assistantUserOf: id => superagentTeams?.ofSession(id)?.assistantUserOffered(id) === true,
+    assistantCardProposeOf: id => superagentTeams?.ofSession(id)?.assistantCardProposeOffered(id) === true,
     logger,
   })
   function syncRoleTools(): void { for (const agent of liveRootAgents(ctx.get('agents'))) superagentRoleTools.sync(agent as unknown as RoleAgent) }
@@ -2573,6 +3381,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
   if (superagentHost !== undefined) {
     whenWebServerSettled(webServer => { superagentHomeUrl = `http://127.0.0.1:${String((webServer as { port: number }).port)}` })
     exportYglBin() // #900: the host's own ygl-trees runs (db init, --version) use this node directly on Windows
+    ensureMarketYglRoute() // wm#474: a malformed market route fails the host's start; it never degrades to a silently missing ygl
     ctx.effect(() => {
       void ensureTeamYglHome({ logger })
       // Design Y1d (#739 review R1): the engines start at boot, as before #739 (a late start's recovery restarted assignments
@@ -2582,28 +3391,29 @@ export function apply(ctx: Context, bootConfig: Config): void {
       const cancel = startWhenYglKnown(() => { superagentTeams!.resumeHeld() }, { logger })
       return () => { cancel(); void superagentTeams!.stop() }
     }, 'a2a: superagent engine passes')
-    registerSuperagentTools(ctx, id => superagentTeams!.ofSession(id))
-    // #961 S1 (R2/R4): opt-in resident system-prompt section for team role & rule definitions (default off).
-    if (config.superagentTeamRoleInPrompt === true) {
-      registerTeamRolePrompt(ctx.systemPrompt, {
-        enabled: () => config.superagentTeamRoleInPrompt === true,
-        teamOfSession: id => {
-          const team = superagentTeams!.ofSession(id)
-          if (team === undefined) return undefined
-          const teamKey = superagentTeams!.idOf(team) ?? ''
-          return {
-            teamKey: teamKey === '' ? 'primary' : teamKey,
-            roleOf: sessionId => team.roleOf(sessionId),
-            displayName: sessionId => sessionLabel(sessionId) ?? sessionId,
-            settings: team.settings,
-            revisions: team.ruleChanges.view().revisions,
-            remoteWorkers: workerRemotes(team.settings),
-            children: team.settings.canvas !== undefined ? canvasStore.childrenOf(team.settings.canvas) : [],
-          }
-        },
-        warn: message => logger.warn(message),
-      })
-    }
+    registerSuperagentTools(ctx, id => superagentTeams!.ofSession(id), progressive?.alias)
+    // #961 S1/S2a: always instantiate the resolver so Arm A (`false`) and Arm B (`true`) share the same read-only telemetry;
+    // `registerTeamRolePrompt` skips systemPrompt variable/section registration whenever `enabled()` is false.
+    const registeredTeamRolePrompt = registerTeamRolePrompt(ctx.systemPrompt, {
+      enabled: () => config.superagentTeamRoleInPrompt === true,
+      teamOfSession: id => {
+        const team = superagentTeams!.ofSession(id)
+        if (team === undefined) return undefined
+        const teamKey = superagentTeams!.idOf(team) ?? ''
+        return {
+          teamKey: teamKey === '' ? 'primary' : teamKey,
+          roleOf: sessionId => team.roleOf(sessionId),
+          displayName: sessionId => sessionLabel(sessionId) ?? sessionId,
+          settings: team.settings,
+          revisions: team.ruleChanges.view().revisions,
+          remoteWorkers: workerRemotes(team.settings),
+          children: team.settings.canvas !== undefined ? canvasStore.childrenOf(team.settings.canvas) : [],
+        }
+      },
+      warn: message => logger.warn(message),
+    })
+    teamRoleResolver = registeredTeamRolePrompt.resolver
+    ctx.effect(() => () => { registeredTeamRolePrompt.dispose() }, 'a2a: team-role prompt')
     // superagent-builder BS1 / #968 I1–I3: the team builder's inventory and rule templates (read-only).
     const isBuilderSession = (id: string): boolean => superagentTeams!.ofSession(id) === undefined && sessionPresetOf(id) === BUILDER_PRESET
     const builderSessionNameOf = (id: string): string => { const agent = sessionNodes.get(id) ?? liveRoots.get(id); return agent === undefined ? id : nodeMetadataOf(agent).name }
@@ -2627,7 +3437,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     }
     // #903 S1: the owner's user scope reads the same inventory and lists the builder sessions (read-only).
     // #906 review B2: builders that are not loaded right now come from the host's own notes of what it saw loaded.
-    const builderRegistry = new BuilderRegistry(join(home, 'a2a', 'builder-sessions.json'), logger); const builderRequests = new BuilderRequestStore(join(home, 'a2a', 'builder-requests.json'))
+    const builderRegistry = new BuilderRegistry(join(home, 'a2a', 'builder-sessions.json'), logger); const builderRequests = new BuilderRequestStore(join(home, 'a2a', 'builder-requests.json')); builderRequestsRef = builderRequests
     // #968 I2 (#1040 review): one reader of the host's real current state for the builder's tools and the owner's blueprint page.
     const builderDiff = hostDiffWiring({
       teams: superagentTeams!,
@@ -2640,26 +3450,40 @@ export function apply(ctx: Context, bootConfig: Config): void {
     })
     const builderDiffContext = () => ({ hostId: `${config.team}@${ownCanvasFingerprint}`, teamOfCanvas: (canvas: string) => { const team = superagentTeams!.ofCanvas(canvas); const id = team === undefined ? undefined : superagentTeams!.idOf(team); return id === undefined ? undefined : id === '' ? 'primary' : id }, canvasRequesters: (canvas: string) => canvasStore.requestersOf(canvas), canvasesOfHandle: (handle: string) => canvasStore.list().filter(name => canvasStore.requestersOf(name).includes(handle) || canvasStore.membersOf(name).includes(handle)), cliHomeOf: (handle: string) => canvasStore.cliHomeOf(handle) })
     const combinedBuilderDiff = { ...builderDiff, diffContext: () => ({ ...builderDiff.diffContext(), ...builderDiffContext() }) }
-    whenWebServerSettled(webServer => registerBuilderFace(webServer, { ctx, controlRoute, readJsonBody: readJsonBody as never, inventory: builderInventory, roster: () => builderRegistry.roster({ loaded: [...liveRoots.keys()].map(id => ({ id, preset: sessionPresetOf(id) })), builderPreset: BUILDER_PRESET, onTeam: id => superagentTeams!.ofSession(id) !== undefined, now: new Date().toISOString() }).map(row => ({ ...row, joined: joinedSessions.has(row.id) })), requests: { store: builderRequests, isBuilder: id => liveRoots.has(id) && isBuilderSession(id), deliver: (id, message) => { const agent = liveRoots.get(id); if (agent === undefined) return { ok: false, status: 409, code: 'not-live', error: 'builder session is not loaded' }; try { agent.followup(message); return { ok: true } } catch (error) { return { ok: false, status: 500, code: 'deliver-failed', error: error instanceof Error ? error.message : String(error) } } }, eventsOf: id => { const agent = liveRoots.get(id); return agent === undefined ? [] : sessionEventsOf(agent) }, statusOf: id => { const agent = liveRoots.get(id); if (agent === undefined) return 'offline'; return readSeatStatus(agent) === 'running' ? 'running' : 'idle' } }, blueprints: { getEntry: id => staffing?.get(id), ...combinedBuilderDiff, ruleRevision: (teamId, scope) => superagentTeams!.get(teamId === 'primary' ? '' : teamId)?.ruleChanges.revision(scope as never), withdraw: (id, reason) => staffing === undefined ? { ok: false, code: 'unavailable', error: 'staffing executor is not ready' } : staffing.withdrawByOwner(id, reason) } }))
-    whenWebServerSettled(webServer => registerConsentFace(webServer, { ctx, controlRoute, readJsonBody: readJsonBody as never, enabled: () => structuredConsent, gate: consentGate }))
-    registerBuilderTools(ctx, isBuilderSession, builderInventory, { netDoctor: async peer => { const own = netDoctorReport(); return peer === undefined || peer === '' ? own : config.peers.includes(peer) ? { ...own, peerCheck: await linkCheckPeer(peer) } : { ...own, peerCheck: { status: 'not-a-peer', peer } } }, staffing: () => staffing, personMessage: id => { const agent = ctx.get('agents')?.get(SessionId(id)) as Agent | undefined; return agent === undefined ? undefined : personMessageFrom(sessionEventsOf(agent)) },
+    const blueprintRuleRevision = (teamId: string, scope: string): number | undefined => superagentTeams!.get(teamId === 'primary' ? '' : teamId)?.ruleChanges.revision(scope as never)
+    blueprintCards = new BlueprintCards({
+      staffing: () => staffing,
+      reviewOf: id => builderRequests.reviewOf(id),
+      threadOf: entry => builderRequests.boundThreadForBlueprint(entry.id, entry.by.session),
+      ruleRevision: blueprintRuleRevision,
+      diff: entry => buildBlueprintView(entry, { teamRules: combinedBuilderDiff.teamRules, diffContext: combinedBuilderDiff.diffContext(), ruleRevision: blueprintRuleRevision, review: undefined, thread: undefined, nowMs: Date.now() }).diff,
+      now: () => Date.now(),
+      ttlHours: BLUEPRINT_REVIEW_TTL_MS / 3_600_000,
+      propose: (blueprint, question, reason) => superagentTeams!.get(undefined)?.proposeBlueprintCard(blueprint, question, reason),
+      withdraw: card => { superagentTeams!.get(undefined)?.withdrawBlueprintCard(card) },
+      log: message => { logger.warn('a2a: blueprint card: %s', message) },
+    }, new BlueprintCardLedger(join(home, 'a2a', 'blueprint-cards.json')))
+    whenWebServerSettled(webServer => registerBuilderFace(webServer, { ctx, controlRoute, readJsonBody: readJsonBody as never, inventory: builderInventory, roster: () => builderRegistry.roster({ loaded: [...liveRoots.keys()].map(id => ({ id, preset: sessionPresetOf(id) })), builderPreset: BUILDER_PRESET, onTeam: id => superagentTeams!.ofSession(id) !== undefined, now: new Date().toISOString() }).map(row => ({ ...row, joined: joinedSessions.has(row.id) })), requests: { store: builderRequests, isBuilder: id => liveRoots.has(id) && isBuilderSession(id), deliver: (id, message) => { const agent = liveRoots.get(id); if (agent === undefined) return { ok: false, status: 409, code: 'not-live', error: 'builder session is not loaded' }; try { agent.followup(message); return { ok: true } } catch (error) { return { ok: false, status: 500, code: 'deliver-failed', error: error instanceof Error ? error.message : String(error) } } }, eventsOf: id => { const agent = liveRoots.get(id); return agent === undefined ? [] : sessionEventsOf(agent) }, statusOf: id => { const agent = liveRoots.get(id); if (agent === undefined) return 'offline'; return readSeatStatus(agent) === 'running' ? 'running' : 'idle' } }, blueprints: { getEntry: id => staffing?.get(id), listEntries: () => staffing?.list() ?? [], hostIdentity: () => ({ id: `${config.team}@${ownCanvasFingerprint}` }), ...combinedBuilderDiff, ruleRevision: (teamId, scope) => superagentTeams!.get(teamId === 'primary' ? '' : teamId)?.ruleChanges.revision(scope as never), 
+withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: 'unavailable', error: 'staffing executor is not ready' } : staffing.withdrawByOwner(id, reason), raiseCard: id => blueprintCards?.raise(id) ?? { ok: false as const, code: 'unavailable', error: 'blueprint cards are not ready on this host' }, cardOf: id => { const row = blueprintCards?.ledger.get(id); return row === undefined ? undefined : formatBlueprintCardState(row) } } }))
+    whenWebServerSettled(webServer => registerConsentFace(webServer, { ctx, controlRoute, readJsonBody: readJsonBody as never, enabled: () => structuredConsent, gate: consentGate, closeDead: closeDeadConsents, onDecided: (record, decision) => { deliverConsentNotice(id => ctx.get('agents')?.get(SessionId(id)) as Agent | undefined, record, decision, message => { logger.warn('a2a: %s', message) }) } }))
+    registerBuilderTools(ctx, isBuilderSession, builderInventory, { netDoctor: async peer => { const own = netDoctorReport(); return peer === undefined || peer === '' ? own : config.peers.includes(peer) ? { ...own, peerCheck: await linkCheckPeer(peer, { checkCli: true }) } : { ...own, peerCheck: { status: 'not-a-peer', peer } } }, staffing: () => staffing, personMessage: id => { const agent = ctx.get('agents')?.get(SessionId(id)) as Agent | undefined; return agent === undefined ? undefined : personMessageFrom(sessionEventsOf(agent)) },
       structuredConsent, consentGate,
       ...combinedBuilderDiff,
-      onProposed: (blueprintId, session) => { const agent = ctx.get('agents')?.get(SessionId(session)) as Agent | undefined; const reqId = agent === undefined ? undefined : delegateRequestIdFrom(sessionEventsOf(agent)); if (reqId !== undefined) builderRequests.bindBlueprint(blueprintId, reqId, session) } })
+      onProposed: (blueprintId, session) => { const agent = ctx.get('agents')?.get(SessionId(session)) as Agent | undefined; const reqId = agent === undefined ? undefined : delegateRequestIdFrom(sessionEventsOf(agent)); if (reqId !== undefined) builderRequests.bindBlueprint(blueprintId, reqId, session) } }, progressive?.builderOptions)
     // #791: the builder drafts an issue; the host files it with the operator's gh after the owner's own typed message.
-    registerBuilderIssueTools(ctx, id => superagentTeams!.ofSession(id) === undefined && sessionPresetOf(id) === BUILDER_PRESET, {
+    issueDraftOpen = registerBuilderIssueTools(ctx, id => superagentTeams!.ofSession(id) === undefined && sessionPresetOf(id) === BUILDER_PRESET, {
       gh: defaultGh,
       repos: () => [...new Set(superagentTeams!.all().flatMap(team => Object.values(team.settings.repos ?? {})).filter((repo): repo is string => typeof repo === 'string' && repo !== ''))],
       personMessage: id => { const agent = ctx.get('agents')?.get(SessionId(id)) as Agent | undefined; return agent === undefined ? undefined : personMessageFrom(sessionEventsOf(agent)) },
       structuredConsent, consentGate,
-    })
+    }, progressive?.alias).draftOpen
     // superagent-team-mcp M2: each allowed tool of a team's MCP server is a tool of its own; the host holds the token.
     teamMcpTools = new TeamMcpTools(ctx, id => superagentTeams!.ofSession(id), () => superagentTeams!.all(), logger)
     // A member's turn ending is the executor's turn-end fact (PR-C1), attributed strictly by runtime turn identity (#965 T08).
     const endedTurnOf = (agent: Agent): number | undefined => {
       const events = sessionEventsOf(agent)
       for (let i = events.length - 1; i >= 0; i -= 1) {
-        const e = events[i] as { type?: unknown; data?: { turn?: unknown } } | undefined
+        const e = events.at(i) as { type?: unknown; data?: { turn?: unknown } } | undefined
         if (e?.type === 'turn/end' && typeof e.data?.turn === 'number') return e.data.turn
         if (e?.type === 'turn/start') return undefined
       }
@@ -2675,13 +3499,22 @@ export function apply(ctx: Context, bootConfig: Config): void {
       // The credential-access audit: a team session's call that touches credentials or another session's files is recorded
       // and told to the owner; it is not refused here (the boundary is the owner's to set).
       const held = superagentRoleTools.heldBy(exec.agent as unknown as RoleAgent | undefined)
-      if (held !== undefined) { try { superagentTeams!.ofSession(held.session)?.auditCall(held.session, held.role, exec.name, exec.arguments) } catch (error) { logger.warn('superagent: credential-access audit failed: %s', String(error)) } }
+      if (held !== undefined) {
+        const executorSession = exec.agent !== undefined ? String((exec.agent as { id: unknown }).id) : held.session
+        const rawCallId = (exec as { callId?: unknown }).callId
+        const traceRef = typeof rawCallId === 'string' && rawCallId !== '' ? rawCallId : undefined
+        try { superagentTeams!.ofSession(held.session)?.auditCall(held.session, held.role, exec.name, exec.arguments, { executorSession, ...(traceRef !== undefined ? { traceRef } : {}) }) } catch (error) { logger.warn('superagent: credential-access audit failed: %s', String(error)) }
+      }
       const refusal = superagentRoleTools.guard(exec.name, exec.agent as unknown as RoleAgent | undefined, exec.arguments)
       if (refusal !== undefined) (exec.agent !== undefined ? superagentTeams!.ofSession(String(exec.agent.id)) ?? superagentHost! : superagentHost!).noteRefusal('superagent-role-tools', { ...(exec.agent !== undefined ? { caller: String(exec.agent.id) } : {}), target: exec.name })
       return refusal
     })
     ctx.on('agent/created', ({ agent }) => { superagentRoleTools.sync(agent as unknown as RoleAgent); return undefined })
-    ctx.on('agent/disposed', ({ agent }) => { superagentRoleTools.forget(String(agent.id)) })
+    ctx.on('agent/disposed', ({ agent }) => {
+      const id = String(agent.id)
+      superagentRoleTools.forget(id)
+      for (const team of superagentTeams!.all()) team.forgetSession(id)
+    })
     syncRoleTools()
   }
   /**
@@ -2702,6 +3535,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     if (callerRole === 'member') return '[superagent-member-outbound] a team member does not route A2A; it works on its assigned ticket and reports with a2a_ticket_report'
     const bare = target.replace(/@[0-9a-f]{8}$/, '')
     const named = (id: string): boolean => { const handle = `${config.team}/${id8(id)}`; return target === id || (bare === handle && (target === bare || target.endsWith('@' + ownCanvasFingerprint))) }
+    if (superagentTeams!.all().some(team => [...team.settings.members, ...(team.settings.serves?.members ?? [])].some(id => named(id) && !memberAccepting(id)))) return '[member-accept-off] ' + MEMBER_ACCEPT_REFUSAL
     if (superagentTeams!.all().some(team => team.routerSession !== undefined && named(team.routerSession))) return '[superagent-router-inbound] the team router takes no A2A work; send requests to the team\'s Sources (the workbench or its A2A address), where the gate admits them'
     if (superagentTeams!.all().some(team => team.settings.members.some(named))) return '[superagent-member-inbound] a team member takes work only as assignments from the team\'s executor; send requests to the team\'s Sources'
     return undefined
@@ -2759,9 +3593,20 @@ export function apply(ctx: Context, bootConfig: Config): void {
     if (verb === 'receipt') {
       const task = args[1] ?? '', to = flagOf('--to') ?? ''
       const pending = taskLedger.find(task)
-      const row = pending ?? taskLedger.archive().find(entry => entry.taskId === task && entry.direction === 'inbound' && entry.endedBy === 'receipt' && entry.auth?.carrier_key !== undefined)
+      const findReturn = () => taskLedger.find(task) ?? taskLedger.archive().find(entry => entry.taskId === task && entry.direction === 'inbound' && (entry.endedBy === 'receipt' || entry.endedBy === 'evicted') && teamMailboxOf(entry.team) !== undefined) ?? taskLedger.receiptReturn(task)
+      const row = pending ?? findReturn()
       const teamMailbox = row === undefined ? undefined : teamMailboxOf(row.team)
-      if (row === undefined || teamMailbox === undefined || to === '') return undefined
+      if (to === '') return undefined
+      if (row === undefined || teamMailbox === undefined) {
+        // #125: a bound team's internal mailbox handle (`superagent-team/<hex>`) is never an on-chain settler for a canvas
+        // request; fail closed as gone instead of falling through to the uncorrelated CLI transport and emitting `settler-off-chain`.
+        const boundTeam = mailbox !== undefined && superagentTeams?.all().some(host => host.a2aAddress === mailbox && host.settings.canvas !== undefined) === true
+        if (boundTeam) {
+          throw missingReceiptReturn()
+        }
+        return undefined
+      }
+      if (mailbox !== undefined && mailbox !== teamMailbox) return fail(4, 'original canvas receipt return does not belong to this team mailbox')
       const remoteReturn = row.auth?.carrier_key !== undefined || remoteCliTarget(to, handle => cliDeposits.get(handle) !== undefined)
       const auth = row.auth
       let remoteHome: string | undefined
@@ -2779,7 +3624,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
         if (!allowed() || home === undefined) return fail(1, 'original canvas receipt return is not authorized')
         const [card, recipient] = await Promise.all([fetchPeerCard(home), client.fetchCard(home + '/a2a/cli/' + encodeURIComponent(to))])
         if (card === undefined || card.publicKey !== auth?.carrier_key || recipient?.team !== to || recipient.publicKey !== auth.caller_key ||
-          !allowed() || taskLedger.find(task) !== pending) return fail(1, 'original canvas receipt return could not be verified')
+          !allowed() || !sameReceiptReturn(row, findReturn())) return fail(1, 'original canvas receipt return could not be verified')
         cardCache.set(home, { at: Date.now(), card })
         if (peerAdmissionLinkState(home).link !== 'linked') return fail(1, 'original canvas receipt return is no longer linked')
         remoteHome = home
@@ -3015,7 +3860,6 @@ export function apply(ctx: Context, bootConfig: Config): void {
    * isPending (settled/archived/superseded tasks never double-send), and
    * receipts themselves are never tracked as new debts.
    */
-  const receiptWarnAt = new Map<string, number>()
   const reminderAgents = (): Agent[] => {
     const service=ctx.get('agents');return service ? liveRootAgents(service).filter(a=>archivedSessionFilter()?.(String(a.id))!==true) : []
   }
@@ -3108,7 +3952,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
       if(record.payer!==session) {
         let initiator=false;try{initiator=ctx.get('agents')?.requireInitiator()===author}catch{/* no initiator */}
         const frozenReturn=row.direction==='inbound'&&row.auth?.proof==='origin-claim'&&row.auth.receipt_target===record.target
-        if(config.teamScopeRouting&&!initiator&&!frozenReturn) {
+        if(ownerTeamScope&&!initiator&&!frozenReturn) {
           const scope=await outboundScope(senderScopeRecords,record.authorId,record.authorTeam,record.target)
           if(!scope.ok)return refuse('RECEIPT_AUTHORITY_CHANGED')
         }
@@ -3147,7 +3991,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
         if(online.publicKey!==lane.cliKey)return refuse('RECEIPT_IDENTITY_CHANGED')
       }
       // The original authenticated return home is a receipt-only lane, not a discovery membership grant.
-      return frozenReturn||peerAdmissionLinkState(lane.url).link==='linked'||!config.teamScopeRouting?allow():refuse('RECEIPT_AUTHORITY_CHANGED')
+      return frozenReturn||peerAdmissionLinkState(lane.url).link==='linked'||!ownerTeamScope?allow():refuse('RECEIPT_AUTHORITY_CHANGED')
     },
     deliver:async(record,reconcile):Promise<ReceiptAttemptResult>=>{
       const fail=(code:string,retry:boolean,unknown=false):ReceiptAttemptResult=>({confirmed:false,code,retry,...(unknown?{unknown:true as const}:{})})
@@ -3280,8 +4124,8 @@ export function apply(ctx: Context, bootConfig: Config): void {
       // route the caller tracks on ITS node) has no local row — the final
       // waiter itself fires at most once per armed task, which is the dedup.
       const row = taskLedger.list().find(entry => entry.taskId === taskId)
-      if (row !== undefined && row.status !== 'pending') return
-      const summary = `${finalText.trim().replace(/\s+/g, ' ').slice(0, SUMMARY_CAP) || 'done'} (auto)`
+      if (row !== undefined && (row.status !== 'pending' || activeDelegationHolder(row).holder !== sessionTeamOf(target))) return
+      const summary = `${collapseSummary(finalText, SUMMARY_CAP) || 'done'} (auto)`
       // v2 envelope projection: header stays byte-compatible for every
       // legacy correlator; the machine JSON rides exactly one following line.
       // #114 S5 binding: onBehalfOf names the session that did the work (the
@@ -3315,7 +4159,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     const key = String(agent.id)
     const waiter: FinalWaiter = {
       answer,purpose,
-      sinceEvents: sessionEventsOf(agent).length,
+      sinceEvents: sessionEventCountOf(agent),
       ...(attribution !== undefined && attribution.taskId !== '' ? { taskId: attribution.taskId, scannedTo: attribution.steerFloor } : {}),
     }
     if(purpose==='receipt'){
@@ -3353,7 +4197,9 @@ export function apply(ctx: Context, bootConfig: Config): void {
     if (wake.kind === 'flight') {
       return wake.flight.then(
         agent => routeIntoAgentFor(agent, team, message, caller, taskId, proofClause, buildHeader, localFrom, onSteered, callerKey),
-        (error: unknown) => ({ ok: false, error: `waking the session for team "${team}" failed: ${String(error)}` }) as const,
+        (error: unknown) => ({ ok: false, error: error instanceof WakeBlockedError
+          ? wakeRefusalText(error.reason, error.message)
+          : `waking the session for team "${team}" failed: ${String(error)}` }) as const,
       )
     }
     // Only the bare process team falls back to the live (initiator) agent.
@@ -3370,7 +4216,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
       }
       return { ok: false, error: 'No live DSH agent is available to accept this message.' }
     }
-    return { ok: false, ...(wake.kind === 'no-match' ? { localMiss: true as const } : {}), error: wake.kind === 'no-face' ? noWakeFaceText(team) : wake.kind === 'archived' ? archivedColdMatchText(team) : noColdMatchText(team) }
+    return { ok: false, ...(wake.kind === 'no-match' ? { localMiss: true as const } : {}), error: wake.kind === 'blocked' ? wake.detail : wake.kind === 'no-face' ? noWakeFaceText(team) : wake.kind === 'archived' ? archivedColdMatchText(team) : noColdMatchText(team) }
   }
 
   /**
@@ -3392,7 +4238,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     return new Promise((resolve) => {
       // #306: synchronous replies use the same reading-turn attribution as automatic receipts.
       // Registering and steering are synchronous, so this is the exact pre-steer floor.
-      const floorAtRegistration = sessionEventsOf(agent).length
+      const floorAtRegistration = sessionEventCountOf(agent)
       let admissionFinished=false
       let earlyReply:{ok:true;reply:string;placeholder?:boolean;ownTurn?:true}|undefined
       const waiter = registerFinalWaiter(agent, (text, placeholder) => {
@@ -3419,7 +4265,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
         : `[A2A direct] ${taskId === undefined ? '' : `(task ${taskId}) `}未验证（in-process） ${sanitizeFromClause(from)} (routed to ${team}) sent:`
       const text = `${headerLine}\n\n${message}`
       try {
-        const floor = sessionEventsOf(agent).length
+        const floor = sessionEventCountOf(agent)
         // #693 review F3: the one seam every admitted session delivery passes (wire async and sync, same-host sync).
         keepTaskBody(taskId, agent, caller, message)
         const acceptance=followupRelay(agent, text, caller === '' ? undefined : caller, localFrom, taskId, callerKey, onSteered!==undefined)
@@ -3427,7 +4273,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
         if(acceptance==='inserted'){removeFinalWaiter(String(agent.id),waiter);resolve({ok:true,reply:ACCEPTANCE_INSERTED_NOTE,acceptance,placeholder:true});return}
         admissionFinished=true
         if(earlyReply)resolve(earlyReply)
-        if (onSteered !== undefined && sessionEventsOf(agent).slice(floor).some(event => event?.type === 'assistant/message')) queueMicrotask(() => flushFinals(String(agent.id))) // synchronous final may already have emitted idle
+        if (onSteered !== undefined && hasEventTypeSince(agent, floor, 'assistant/message')) queueMicrotask(() => flushFinals(String(agent.id))) // synchronous final may already have emitted idle
       } catch (error) {
         // The waiter was registered above, so the key always holds it; the
         // map-of-arrays stays a plain read.
@@ -3466,6 +4312,16 @@ export function apply(ctx: Context, bootConfig: Config): void {
     // close() writes anything left and marks the run clean; an unclean run's days are invalid on the next boot.
     ctx.effect(() => () => { clearInterval(timer); windowMeasure.close() }, 'a2a: OriginClaim window measure day tick')
   }
+  /** #64: the same traffic by source, since this process started; and the hosts no count can see. Measurement only. */
+  const originClaimMeter = new OriginClaimMeter()
+  const originClaimSources = () => originClaimMeter.reading(config.team, [...cardCache].flatMap(([url, entry]) => entry.card === undefined ? [] : [{ url, team: entry.card.team }]))
+  const originClaimUnboundWindowStatus = () => originClaimUnboundWindowReading({
+    open: config.originClaimUnboundWindow !== false,
+    hits: unboundInboundCount,
+    boundMissHits: boundMissInboundCount,
+    window: windowMeasure.view(),
+    lastHitAt: windowMeasure.lastUnboundHitAt(),
+  })
   /** Which verified callers missed, and the origin they dialled: what to add to originClaimAudiences (#64). */
   const boundMissRecent: Array<{ caller: string; audience: string; count: number; lastAt: number }> = []
   const noteBoundMiss = (miss: { caller: string; audience: string }): void => {
@@ -3505,7 +4361,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
   // peer, audience or per-peer claim URL loses the caches and derived state that would keep it alive; loosening needs none.
   const stopHotNet = onHomeA2aWritten(home, overlay => {
     const diff = liveNet.reload(overlay, message => logger.warn(message))
-    if (typeof overlay.teamScope === 'boolean') { ownerTeamScopeInfo = overlay.teamScope; ownerTeamScopeRouting = overlay.teamScope }
+    if (typeof overlay.teamScope === 'boolean') ownerTeamScope = overlay.teamScope
     if (diff.changed.length === 0) return
     if (diff.changed.includes('originClaimByPeer')) {
       originClaimByPeer = normalizeOriginClaimByPeer(config.originClaimByPeer)
@@ -3535,6 +4391,10 @@ export function apply(ctx: Context, bootConfig: Config): void {
       ...(options?.rawBody !== undefined ? { rawBody: options.rawBody } : {}),
     })
     if (!claim.ok && claim.reason !== 'absent') noteClaimReject(req, claim.reason)
+    // A CLI identity is its own source (claim.caller is then its full handle), not the home it signs through.
+    if (claim.ok) originClaimMeter.note(req, claim.bound ? 'bound' : 'unbound', claim.cli === true
+      ? { source: claim.caller, team: claim.caller.split('/')[0]!, verified: true, cli: true }
+      : { source: originOf(claim.callerUrl), team: claim.caller, verified: true })
     // superagent-root-team S5: what a verified remote CLI identity declares, for callerCapability (bounded, newest kept).
     if (claim.ok && claim.cli === true && claim.bound && typeof claim.caller === 'string') {
       const card = claim.card as { capabilities?: unknown; expiresAt?: unknown }
@@ -3679,11 +4539,9 @@ export function apply(ctx: Context, bootConfig: Config): void {
   /**
    * W1/W2 shared-team admission core (pure over the host's stores): a
    * same-zone zone/id8 caller passes when it holds a team this host's
-   * records also hold. The caller's basis is its roster declarations UNION
-   * its canvas memberships (W2②: canvas teammates share a team by being in
-   * the team — the roster is not the only link record); the host's basis is
-   * the routable set (bare zone, joined handles, canvas names) union other
-   * sessions' declarations. Used by both the inbound faces and the local
+   * records also hold. The caller's basis is its canvas memberships (W2②:
+   * canvas teammates share a team by being in the team); the host's basis is
+   * the routable set (bare zone, joined handles, canvas names). Used by both the inbound faces and the local
    * dispatch candidate so the two paths can never diverge.
    */
   // gh#114 S1: the admission rules live in src/task-auth.ts as one pure
@@ -3692,10 +4550,9 @@ export function apply(ctx: Context, bootConfig: Config): void {
   // disagree. Records are read at decision time, never copied.
   const admissionRecords: AdmissionRecords = {
     zone: config.team,
-    get teamScopeRouting() { return ownerTeamScopeRouting },
+    get teamScope() { return ownerTeamScope },
     id8,
     canvasTeamOf,
-    memberships: () => teamMemberships.list(),
     joined: () => joinedSessions.list(),
     canvasNames: () => canvasStore.list(),
     canvasTeamsOf: sessionId => canvasTeamsOfSession(sessionId),
@@ -3833,7 +4690,6 @@ export function apply(ctx: Context, bootConfig: Config): void {
     const foreignSigner = signerKey !== undefined && signerKey !== ownKey
     const records = { ...admissionRecords,
       callerJoined: () => admissionRecords.joined().filter(id => !foreignSigner || config.team + '/' + id8(id) !== caller),
-      callerMemberships: () => admissionRecords.memberships().filter(row => !foreignSigner || config.team + '/' + id8(row.session) !== caller),
       callerCanvasMembersOf: (name: string) => {
         const effective = new Set(members(name))
         return canvasStore.membersOf(name).flatMap(ref => {
@@ -3871,9 +4727,8 @@ export function apply(ctx: Context, bootConfig: Config): void {
     const handle = (session: string): string => `${config.team}/${id8(session)}`
     return {
       zone: config.team,
-      scope: [ownerTeamScopeRouting, config.originClaimWindow === true],
+      scope: [ownerTeamScope, config.originClaimWindow === true],
       joined: joinedSessions.list().map(handle),
-      roster: teamMemberships.list().flatMap(entry => entry.teams.map(team => [handle(entry.session), team] as const)),
       // Local members by their handle (design §2.3), remote refs as they are stored.
       canvas: canvasStore.list().map(name => [canvasTeamOf(name), canvasStore.membersOf(name).map(m => (m.includes('/') ? m : handle(m)))] as const),
       cli: cliDeposits.list().map(row => row.handle),
@@ -3898,7 +4753,8 @@ export function apply(ctx: Context, bootConfig: Config): void {
       version: allowlistVersion(inputs),
       inputs: () => JSON.parse(canonicalAllowlist(inputs)) as unknown,
       cause,
-      rows: () => taskLedger.list(),
+      // peek(): judging reads the rows as list() shows them but never sweeps the ledger (a read face must not write task state, #1162).
+      rows: () => taskLedger.peek(),
       // A local-candidate record (#139) is judged as the local candidate admits; every other one by the wire face.
       judge: (caller, target, ingress, auth, taskId) => auth.admission_rule === 'request-recovery' ? (requestRecovery.authority(auth.basis[0]??'',caller,target,taskId)?{ok:true,via:'peer-org',rule:'request-recovery',basis:auth.basis}:{ok:false,refusal:'original one-request authority revoked or corrupt'}) : auth.admission_rule === 'remote-ref-cli' ? recheckRemoteCliAuthorization(admissionRecords, auth) : auth.admission_rule === 'superagent-intake' ? recheckSuperagentIntake(target, caller, auth, taskId) : (ingress === 'local' ? localCandidateAdmission(admissionRecords, caller, target) : callerAdmission(admissionRecords, caller, target)),
     })
@@ -3964,7 +4820,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
 
   whenWebServerSettled((webServer) => {
     registerWireFaces(webServer, {
-      teamScopeRouting: () => ownerTeamScopeRouting,
+      teamScope: () => ownerTeamScope,
       ctx,
       logger,
       config,
@@ -3975,12 +4831,13 @@ export function apply(ctx: Context, bootConfig: Config): void {
       teamCanvasRefusal: (canvas: string, member: string) => superagentTeams?.canvasMemberRefusal(canvas, member, sessionPresetOf),
       teamCanvasBound: (canvas: string) => superagentTeams?.ofCanvas(canvas) !== undefined,
       superagentInbound: team => superagentRouterRefusal(undefined, team),
+      memberAcceptRefusal: id => memberAcceptState(id) === false ? MEMBER_ACCEPT_REFUSAL : undefined,
       superagentIntake: team => superagentTeams?.all().some(host => host.a2aAddress === team) === true,
       sidebarReceipt: (team, message, caller, settled) => sidebarSends.take(team, message, caller, settled),
       sidebarClaims: (team, message) => sidebarSends.claims(team, message),
       teamMailboxOf: team => teamMailboxOf(team),
       teamAddressRefusal: (team, message) => teamAddressRefusal(team, message),
-      canvasNameReserved: name => canvasNameReserved(name, config.team, ownerAllowlist, teamMemberships),
+      canvasNameReserved,
       sessionNodes,
       joinedSessions,
       idempotencyStore,
@@ -3991,12 +4848,38 @@ export function apply(ctx: Context, bootConfig: Config): void {
       superagentIntakeBasis,
       teamReceiptBasis: (taskId, caller, target, onBehalfOf, claim) => teamReceiptBasis(taskLedger.find(taskId), caller, target, onBehalfOf, claim),
       forwardDirect: request => forwardDirect(request), ownCanvasFingerprint,
+      ownPublicKey: encodePublicKey(createPublicKey(nodePrivateKey)),
+      peerCanvasMembersOf: async (signerKey, originUrl, canvas) => {
+        const readFromCard = (card: A2aPeerCard | undefined): readonly string[] | undefined => {
+          if (card === undefined || card.publicKey !== signerKey || !Array.isArray(card.canvasOrg)) return undefined
+          const hit = card.canvasOrg.find(entry => entry.team === canvas && Array.isArray(entry.members))
+          if (hit === undefined) return undefined
+          return (hit.members as unknown[])
+            .filter((m): m is string => typeof m === 'string')
+            .map((ref: string) => splitQualifiedMember(ref)?.handle ?? ref)
+        }
+        const now = Date.now()
+        for (const cached of cardCache.values()) {
+          if (now - cached.at >= config.cardCacheTtlMs) continue
+          const found = readFromCard(cached.card)
+          if (found !== undefined) return found
+        }
+        const fresh = await fetchPeerCard(originUrl)
+        if (fresh !== undefined) cardCache.set(originUrl, { at: Date.now(), card: fresh })
+        return readFromCard(fresh)
+      },
+      id8,
       diagnoseCanvas: (team, reason, caller) => diagnoseCanvas(team, reason, caller),
       callerLinkedToThisHost, get ownCardUrl() { return ownCardUrl },
       recordActivity,
-      bumpLegacyInbound: () => { legacyInboundCount += 1; windowMeasure.note('legacy') },
+      bumpLegacyInbound: (req, caller) => {
+        legacyInboundCount += 1; windowMeasure.note('legacy')
+        const zone = caller.split('/')[0]!.split('@')[0]! || 'anonymous'
+        originClaimMeter.note(req, 'noEnvelope', { source: zone, team: zone, verified: false })
+      },
       a2aCallerRefusal,
       a2aCallerAdmission,
+      recordVerifiedUnadmitted: event => { verifiedUnadmitted.record(event) },
       allowlistVersionNow,
       observeAuthorization,
       scanSessionLogList,
@@ -4008,7 +4891,8 @@ export function apply(ctx: Context, bootConfig: Config): void {
         const parsed = parseReceipt(message)
         if (!parsed || !claim.bound || claim.bodyBound !== true || !isRootOriginUrl(claim.callerUrl)) return false
         const row = taskLedger.archive().find(entry => entry.taskId === parsed.taskId)
-        if (!row || row.endedBy !== 'receipt' || row.peerKey !== claim.card.publicKey) return false
+        const expectedKey = row ? (activeDelegationHolder(row).last?.toPeerKey ?? row.peerKey) : undefined
+        if (!row || row.endedBy !== 'receipt' || expectedKey !== claim.card.publicKey) return false
         const creditor = row.auth?.receipt_target ?? row.sender?.id
         if (creditor !== team) return false
         const onBehalfOf = parsed.envelope?.onBehalfOf
@@ -4035,7 +4919,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
       fromClause,
       sanitizeFromClause,
       armReceiptAutosend,
-      eventCountOf: (agent: Agent) => sessionEventsOf(agent).length,
+      eventCountOf: (agent: Agent) => sessionEventCountOf(agent),
       receiptExpectationOf,
       armAsyncNudge,
       liveAgent,
@@ -4058,7 +4942,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     // its task whether or not this node exposes joinable sessions. Rides the
     // standard control guard; structured outcome vocabulary
     // {cleared|already-terminal|unknown}; idempotent; never throws.
-    ctx.effect(() => webServer.register({
+    ctx.effect(() => registerFace(webServer, {
       kind: 'exact',
       path: '/__dsh_a2a/tasks/abandon',
       handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
@@ -4081,7 +4965,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     // it pointed at a live local target, steer a stop notice so a running
     // turn wraps up instead of burning budget on an orphaned task. Standard
     // control guard; total outcome vocabulary like the abandon sibling.
-    ctx.effect(() => webServer.register({
+    ctx.effect(() => registerFace(webServer, {
       kind: 'exact',
       path: '/__dsh_a2a/tasks/cancel',
       handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
@@ -4108,10 +4992,67 @@ export function apply(ctx: Context, bootConfig: Config): void {
           const payload = JSON.stringify({ ...result, steered, removed })
           res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
           res.end(payload)
-          })().catch(()=>{if(!res.headersSent){res.writeHead(503,{'Content-Type':'application/json'});res.end(JSON.stringify({error:'queued task cancellation could not be committed'}))}else if(!res.writableEnded)res.end()})
+          })().catch(()=>{if(!res.headersSent){res.writeHead(503,{'Content-Type':'application/json'});res.end(JSON.stringify({ok:false,code:'cancel-failed',error:'queued task cancellation could not be committed',next:hostControlRouteRefusalNext('cancel-failed')}))}else if(!res.writableEnded)res.end()})
         })
       }),
     }), 'a2a: task cancel route')
+
+    // #1416: wake a session whose next-turn queue holds parked A2A follow-ups, so its driver takes
+    // them in order. Loads a cold session first through the wake coordinator (its guards apply).
+    // Delivery is the operator's call: nothing wakes such a session on its own.
+    ctx.effect(() => registerFace(webServer, {
+      kind: 'exact',
+      path: '/__dsh_a2a/followups/resume',
+      handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
+        readJsonBody(req, res, (body) => {
+          const answer = (status: number, payload: Record<string, JsonValue>): void => {
+            const text = JSON.stringify(payload)
+            res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(text) })
+            res.end(text)
+          }
+          const fields = body as Record<string, unknown>
+          const id = typeof fields.session === 'string' ? fields.session.trim() : ''
+          if (id === '') {
+            answer(400, { ok: false, code: 'followups-resume-input', error: 'session is required: a full local session id', next: hostControlRouteRefusalNext('followups-resume-input') })
+            return
+          }
+          if (archivedSessionFilter()?.(id) === true) {
+            answer(409, { ok: false, code: 'followups-resume-archived', error: 'the session is archived', next: hostControlRouteRefusalNext('followups-resume-archived') })
+            return
+          }
+          void (async () => {
+            let agent = liveRoots.get(id)
+            if (agent === undefined) {
+              const flight = materializeOnce(id)
+              if (flight === undefined) {
+                answer(409, { ok: false, code: 'followups-resume-not-loaded', error: 'the host has no wake face to load the session', next: hostControlRouteRefusalNext('followups-resume-not-loaded') })
+                return
+              }
+              try {
+                agent = await flight
+              } catch (error) {
+                answer(409, { ok: false, code: 'followups-resume-not-loaded', error: error instanceof Error ? error.message : String(error), next: hostControlRouteRefusalNext('followups-resume-not-loaded') })
+                return
+              }
+            }
+            const outcome = resumeParkedFollowups(agent, () => { markLineage(agent, 'relay') })
+            if (!outcome.ok && outcome.code === 'running') {
+              answer(409, { ok: false, code: 'followups-resume-running', error: outcome.error, next: hostControlRouteRefusalNext('followups-resume-running') })
+              return
+            }
+            if (!outcome.ok) {
+              answer(500, { ok: false, code: 'followups-resume-failed', error: outcome.error, next: hostControlRouteRefusalNext('followups-resume-failed') })
+              return
+            }
+            if (outcome.woken) logger.info('a2a: woke %s for %d parked follow-up(s)', id8(id), outcome.parked.length)
+            answer(200, { ok: true, session: id, woken: outcome.woken, parked: [...outcome.parked] })
+          })().catch((error: unknown) => {
+            if (!res.headersSent) answer(500, { ok: false, code: 'followups-resume-failed', error: error instanceof Error ? error.message : String(error), next: hostControlRouteRefusalNext('followups-resume-failed') })
+            else if (!res.writableEnded) res.end()
+          })
+        })
+      }),
+    }), 'a2a: parked follow-up resume route')
 
     // Quick dispatch (0.6.9, design docs/design/quick-dispatch-l3.md): a
     // human at the workbench sends one message to a team without opening a
@@ -4124,7 +5065,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     // this face returns. Guards: the standard control-plane trust (same
     // origin / loopback / apiKey), a 4000-char message cap, and a 5s
     // per-client window — a human cannot click faster than that.
-    ctx.effect(() => webServer.register({
+    ctx.effect(() => registerFace(webServer, {
       kind: 'exact',
       path: '/__dsh_a2a/dispatch',
       handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
@@ -4136,13 +5077,20 @@ export function apply(ctx: Context, bootConfig: Config): void {
           const now = Date.now()
           let result: Record<string, JsonValue>
           if (target === '' || message === '') {
-            result = { ok: false, error: 'team and message are required' }
+            result = { ok: false, code: 'dispatch-input', error: 'team and message are required', next: hostControlRouteRefusalNext('dispatch-input') }
           } else if (message.length > 4000) {
-            result = { ok: false, error: 'message exceeds the 4000-char cap' }
+            result = { ok: false, code: 'dispatch-message-too-long', error: 'message exceeds the 4000-char cap', next: hostControlRouteRefusalNext('dispatch-message-too-long') }
           } else if (now - (dispatchLastAt.get(client) ?? 0) < 5_000) {
-            result = { ok: false, error: 'rate limited: one quick dispatch per 5s per client' }
+            result = { ok: false, code: 'dispatch-rate-limited', error: 'rate limited: one quick dispatch per 5s per client', next: hostControlRouteRefusalNext('dispatch-rate-limited') }
           } else {
+            dispatchLastAt.delete(client)
             dispatchLastAt.set(client, now)
+            if (dispatchLastAt.size > 1_024) {
+              for (const [k, at] of dispatchLastAt) {
+                if (now - at >= 60_000) dispatchLastAt.delete(k)
+              }
+              while (dispatchLastAt.size > 1_024) dispatchLastAt.delete(dispatchLastAt.keys().next().value!)
+            }
             try {
               // gh#36: a quick dispatch rides a LIVE joined session's node
               // team as its caller face when one exists — receipts then
@@ -4154,8 +5102,16 @@ export function apply(ctx: Context, bootConfig: Config): void {
               const liveJoined = joinedSessions.list().find(id => liveRoots.has(id))
               const hostFace = liveJoined !== undefined ? `${config.team}/${id8(liveJoined)}` : config.team
               result = await routeTrunk({ team: target, message, async: true }, undefined, AbortSignal.timeout(20_000), hostFace)
+              if (result.ok === false && (typeof result.next !== 'string' || result.next.trim() === '')) {
+                const embeddedNext = typeof result.error === 'string' ? /(?:^|\n| — )next:\s*([^\n]+)/.exec(result.error)?.[1]?.trim() : undefined
+                result = {
+                  ...result,
+                  ...(result.code === undefined ? { code: 'dispatch-failed' } : {}),
+                  next: embeddedNext && embeddedNext.length > 0 ? embeddedNext : hostControlRouteRefusalNext('dispatch-failed'),
+                }
+              }
             } catch (error) {
-              result = { ok: false, error: `dispatch failed: ${error instanceof Error ? error.message : String(error)}` }
+              result = { ok: false, code: 'dispatch-failed', error: `dispatch failed: ${error instanceof Error ? error.message : String(error)}`, next: hostControlRouteRefusalNext('dispatch-failed') }
             }
           }
           const payload = JSON.stringify(result)
@@ -4167,13 +5123,90 @@ export function apply(ctx: Context, bootConfig: Config): void {
 
     // gh#77: the session-log faces (local transcript reader + remote-log proxy) live in src/faces/session-log.ts.
     registerSessionLogFaces(webServer, { ctx, config, controlRoute, scanSessionLogList, readSessionLogTail, peerStore, peerFetch, peerRequestHeaders, directoryPeerCandidates, memoizedCardFetch })
-    // #951 S1: owner operations on local sessions.
-    registerUserSessionFaces(webServer, { ctx, transcriptCache, releasePath: join(home, 'a2a', 'user-releases.json'), ownerDelegates, warn: message => logger.warn(message), controlRoute, readJsonBody, liveSessions: sessionNodes, joinedSessions, archived: id => archivedSessionFilter()?.(id) === true, sessionLogRoots, scanSessionLogList, nameOf: agent => nodeMetadataOf(agent as Agent).name, teamOf: agent => sessionTeamOf(agent as Agent), taint: id => markLineage(sessionNodes.get(id), 'relay'), roleOf: id => superagentTeams?.ofSession(id)?.roleOf(id) ?? (superagentTeams?.all().some(team => team.isObserver(id)) === true ? 'observer' : null) })
+    // #951 S1: owner operations on local sessions. #1408: they see the network's seats as before (mounted nodes and
+    // cold joined seats, never an unjoined session); a joined seat that runs without its node gets the node on first
+    // touch instead of reading as not live.
+    const ownerFaceSeat = (id: string): Agent | undefined => {
+      syncJoinedFromDisk()
+      if (!sessionNodes.has(id) && liveRoots.has(id)) syncJoinedLiveRoots(id)
+      return sessionNodes.get(id)
+    }
+    const ownerFaceSeats = {
+      has: (id: string): boolean => ownerFaceSeat(id) !== undefined,
+      get: (id: string): Agent | undefined => ownerFaceSeat(id),
+      keys: (): Iterable<string> => { syncJoinedFromDisk(); return sessionNodes.keys() },
+    }
+    const ownerFaceJoined = {
+      has: (id: string): boolean => { syncJoinedFromDisk(); return joinedSessions.has(id) },
+      list: (): readonly string[] => { syncJoinedFromDisk(); return joinedSessions.list() },
+    }
+    registerUserSessionFaces(webServer, { ctx, transcriptCache, memberAccept: { get: memberAcceptState, set: (id, accepting) => { memberAccept.set(id, accepting); for (const team of superagentTeams?.all() ?? []) team.pass() } }, releasePath: join(home, 'a2a', 'user-releases.json'), ownerDelegates, warn: message => logger.warn(message), controlRoute, readJsonBody, liveSessions: ownerFaceSeats, joinedSessions: ownerFaceJoined, archived: id => archivedSessionFilter()?.(id) === true, sessionLogRoots, scanSessionLogList, nameOf: agent => nodeMetadataOf(agent as Agent).name, teamOf: agent => sessionTeamOf(agent as Agent), taint: id => markLineage(sessionNodes.get(id), 'relay'), ticketNotice: (id, text) => superagentTeams?.ofSession(id)?.proxyPromptNotice(id, text), prompted: (id, text) => { superagentTeams?.ofSession(id)?.notedProxyPrompt(id, text) }, roleOf: id => superagentTeams?.ofSession(id)?.roleOf(id) ?? (superagentTeams?.all().some(team => team.isObserver(id)) === true ? 'observer' : null) })
     webBoundHost = (webServer as { host?: '127.0.0.1' | '0.0.0.0' }).host
     registerNetDoctorFaces(webServer, {
       ctx, controlRoute, verifyOriginClaim, peerKeyAdmits, keyPrecheck: peerKeyPrecheck, peerConfigured: configuredSeedCaller,
       boundMisses: () => boundMissRecent, pinnedCliHomes: () => canvasStore.pinnedCliHomes(),
-      report: netDoctorReport, linkCheck: linkCheckPeer,
+      report: netDoctorReport,
+      linkCheck: (peer, opts) => linkCheckPeer(peer, opts),
+      checkCli: async ({ handles, callerUrl, signerKey, card }) => {
+        const callerOrigin = cliHomeOrigin(callerUrl)
+        let verifiedCard: A2aPeerCard | undefined
+        if (callerOrigin !== undefined) {
+          for (const peerUrl of peerStore.list()) {
+            if (originOf(peerUrl) !== callerOrigin) continue
+            const detail = await client.fetchCardDetail(peerUrl).catch(() => undefined)
+            if (detail?.ok === true && detail.card.publicKey === signerKey) {
+              verifiedCard = detail.card
+              break
+            }
+          }
+          if (verifiedCard === undefined && card !== undefined && card.publicKey === signerKey && Array.isArray(card.sessionTeams)) {
+            verifiedCard = card
+          }
+        }
+        const probes = await mapBounded(handles, 4, async handle => {
+          if (callerOrigin === undefined || verifiedCard === undefined) return { handle, online: 'unknown' as const }
+          const row = verifiedCard.sessionTeams?.find(item => item.team === handle)
+          if (row === undefined || row.offline !== false) return { handle, online: 'unknown' as const }
+          const cliDetail = await client.fetchCardDetail(`${callerOrigin}/a2a/cli/${encodeURIComponent(handle)}`).catch(() => undefined)
+          return {
+            handle,
+            online: cliDetail?.ok === true && cliDetail.card.team === handle ? ('online' as const) : ('unknown' as const),
+          }
+        })
+        return evaluateTargetCliChecks({ probes, callerUrl, records: admissionRecords })
+      },
+    })
+    const pairNet = networkDeps(home, config as unknown as Record<string, unknown>)
+    registerPairFaces(webServer, {
+      ctx, controlRoute, nodePrivateKey,
+      ownTeam: () => config.team,
+      ownCardUrl: () => ownCardUrl,
+      currentNetwork: pairNet.networkRead,
+      writeNetwork: pairNet.networkWrite,
+      pairedPeersPath,
+      fetchCard: async url => { const out = await client.fetchCardDetail(url); return out.ok ? out.card : undefined },
+      peerFetch,
+      linkCheck: linkCheckPeer,
+      autoAdmitEnabled: () => config.pairReceiverAutoAdmit === true,
+      canvasAdmit: {
+        hasCanvas: name => canvasStore.hasTeam(name),
+        hasMember: (name, member) => canvasStore.membersOf(name).includes(member),
+        admitMember: (name, member, ownerKey, pairId) => canvasStore.addMember(name, member, undefined, { ownerKey, pairId }),
+        isSuperagentCanvas: name => superagentTeams?.ofCanvas(name) !== undefined,
+        isLocalCliDeposited: handle => cliDeposits.directoryRows().some(row => row.team === handle),
+        fetchCliCard: async (homeOrigin, handle) => {
+          const out = await client.fetchCardDetail(`${homeOrigin}/a2a/cli/${encodeURIComponent(handle)}`)
+          return out.ok ? out.card : undefined
+        },
+        hasRequester: (name, handle) => canvasStore.requestersOf(name).includes(handle),
+        admitRequester: (name, handle, homeOrigin, pairId) => canvasStore.addRequester(name, handle, homeOrigin, { pairId }),
+        revokePairGrants: pairId => canvasStore.revokePairGrants(pairId),
+        onPairChanged: () => {
+          observeAuthorization('pair')
+          if (superagentTeams !== undefined) for (const team of superagentTeams.all()) team.poolChanged()
+        },
+      },
+      logger,
     })
     registerFileFaces(webServer, { ctx, config, blobStore, ownOrigin: () => originOf(ownCardUrl), canvasStore, verifyOriginClaim, peerKeyAdmits, controlRoute, recordActivity })
   })
@@ -4261,6 +5294,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
   if (superagentHost !== undefined && superagentTeams !== undefined) whenWebServerSettled((webServer) => {
     registerSuperagentFaces(webServer, {
       transcriptCache,
+      ...(ticketDirRetirer !== undefined ? { ticketDirRetire: () => ticketDirRetirer.report() } : {}),
       signPeerStatus: (team, member, query, status) => signPeerStatus(team, member, query, status, nodePrivateKey),
       canvasLabel: name => canvasStore.labelOf(name),
       ownerDelegatesPath: join(home, 'a2a', 'owner-delegates.json'),
@@ -4272,7 +5306,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     })
   })
   whenWebServerSettled(webServer=>registerRequestRecoveryFace(webServer,{ctx,controlRoute,readJsonBody,recovery:requestRecovery}))
-  { const root = ownPackageRoot(fileURLToPath(import.meta.url)); if (root !== undefined) { const ops = new NodeOps({ root, dir: join(home, 'a2a', 'node-ops') }); whenWebServerSettled(webServer => registerNodeOpsFace(webServer, { ctx, controlRoute, readJsonBody, ops })) } }
+  { const root = ownPackageRoot(fileURLToPath(import.meta.url)); if (root !== undefined) { const ops = new NodeOps({ root, dir: join(home, 'a2a', 'node-ops'), hostPackageDrift: readHostPackageDrift, sessionLogHealth: readSessionLogHealthReading, orphanSubprocess: readOrphanSubprocess }); whenWebServerSettled(webServer => registerNodeOpsFace(webServer, { ctx, controlRoute, readJsonBody, ops })) } }
   whenWebServerSettled(webServer=>registerReceiptCapacityFace(webServer,{ctx,controlRoute,readJsonBody:readJsonBody as never,ledger:taskLedger,logger}))
   const cardCacheInFlight = new Map<string, Promise<A2aPeerCard | undefined>>()
   // #114 S6: the change hooks and the boot observation start only once every
@@ -4283,7 +5317,6 @@ export function apply(ctx: Context, bootConfig: Config): void {
   // Design v5: the team's pool is its canvas team's; a canvas change is a pool change.
   if (superagentHost !== undefined) ctx.effect(() => canvasStore.onChange(() => { for (const team of superagentTeams!.all()) team.poolChanged() }), 'a2a: superagent team canvas')
   ctx.effect(() => joinedSessions.onChange(() => observeAuthorization('joined')), 'a2a: S6 joined observer')
-  ctx.effect(() => teamMemberships.onChange(() => observeAuthorization('roster')), 'a2a: S6 roster observer')
   observeAuthorization('boot')
 
   /** Security headers omit all unsigned peer display metadata. */
@@ -4543,20 +5576,19 @@ export function apply(ctx: Context, bootConfig: Config): void {
 
 
   const infoTools = createInfoTools({
+    ...(progressive !== undefined ? { alias: progressive.alias } : {}),
     approvalOf: id => { const h = superagentTeams?.ofSession(id); return h === undefined ? undefined : { approver: h.isDecisionApprover(id), observer: h.isObserver(id), delegationEnabled: h.settings.observerDecides?.armedAt !== undefined && !h.settings.paused } },
     nudgeEscalations:()=>nudgeObservations.snapshot(),
     peerChannelsOf: id => superagentTeams?.ofSession(id)?.refreshPeerGrants(id) ?? Promise.resolve([]),
-    ctx, config, logger, session, lanIp, get ownCardUrl() { return ownCardUrl }, peerStore, taskLedger,
+    ctx, config, logger, session, lanIp, get ownCardUrl() { return ownCardUrl }, ownPublicKey: encodePublicKey(createPublicKey(nodePrivateKey)), peerStore, taskLedger,
     inFlightRoutes, recentActivity, joinedSessions, sessionNodes, canvasStore,
-    teamMemberships, exposureStore, idempotencyStore, cardCache,
+    exposureStore, idempotencyStore, cardCache,
     id8, sessionTeamOf,
     nodeMetadataOf, canvasTeamOf, memoizedCardFetch, mapBounded,
     // Hot-applied owner settings: getters keep the tools' call-time read live.
     // Passing these by value snapshots the apply-scope lets and silently
-    // disables owner-settings hot-apply (whoami allowlist / teams scoping).
-    get ownerAllowlist() { return ownerAllowlist },
-    get ownerTeamScopeInfo() { return ownerTeamScopeInfo },
-    get ownerTeamScopeRouting() { return ownerTeamScopeRouting },
+    // disables owner-settings hot-apply (teams scoping).
+    get ownerTeamScope() { return ownerTeamScope },
     teamAuditRing, reportRing, a2aJoinGateRefusal, observeAuthorization,
     settlePeerCard, client, listDirectoryTeams, canvasTeamsOfSession, localHandleResolver, canvasMigrationState,
     SWEEP_CONCURRENCY,
@@ -4565,11 +5597,9 @@ export function apply(ctx: Context, bootConfig: Config): void {
 
   const actTools = createActTools({
     ctx, config, logger, sessionNodes, joinedSessions,
-    teamMemberships, exposureStore, reportRing, recordTeamAudit,
+    exposureStore, reportRing, recordTeamAudit,
     a2aJoinGateRefusal, id8, routeTrunk,
-    // Owner-settings hot-apply REBINDS this let: the getter keeps the tool
-    // module's call-time read live instead of snapshotting at construction.
-    get ownerAllowlist() { return ownerAllowlist },
+    ...(progressive !== undefined ? { alias: progressive.alias } : {}),
   })
   actTools.registerExposure()
 
@@ -4736,7 +5766,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
  */
 const routeVerdict = (team: string, failures: readonly string[], candidateCount: number): { ok: false; error: string; code: number; next?: string } => {
     const ambiguous = failures.find(failure => failure.startsWith('ambiguous: '))
-    if (candidateCount === 0 && ambiguous !== undefined) return { ok: false, error: ambiguous, code: -32004 }
+    if (candidateCount === 0 && ambiguous !== undefined) return { ok: false, error: ambiguous, code: -32004, next: ambiguousCanvasNext(team) }
     if (candidateCount > 0) {
       return {
         ok: false,
@@ -4769,13 +5799,13 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
 
   actTools.registerRoute()
   // #91 file channel F2 + #922 same-host local ref: a2a_file_send / a2a_file_fetch (src/tools/files.ts).
-  const fileTools = createFileTools({ ctx, config, blobStore, localTicketGrantAdmits: (grant, agent) => superagentTeams?.all().some(host => host.ticketFileHost.admits(String(agent.id), grant)) === true, canvasMembersOf: name => canvasStore.membersOf(name).map(member => member.startsWith('session-') ? `${config.team}/${id8(member)}` : member), ownCardUrl: () => ownCardUrl, sessionTeamOf, a2aJoinGateRefusal, routeTrunk, peerFetch, originClaimHeaders, isSameHostTarget: team => isSameHostFileTarget(team, { resolveLocalHandle: localHandleResolver(), ownFingerprint: ownCanvasFingerprint, parseLocalCanvas: parseCanvasTeamName, canvasMembersOf: name => canvasStore.membersOf(name), isRemoteMember: isRemoteMemberRef, isLocalSessionKnown: m => sessionNodes.has(m) || joinedSessions.has(m) }) })
+  const fileTools = createFileTools({ ctx, config, blobStore, localTicketGrantAdmits: (grant, agent) => superagentTeams?.all().some(host => host.ticketFileHost.admits(String(agent.id), grant)) === true, canvasMembersOf: name => canvasStore.membersOf(name).map(member => member.startsWith('session-') ? `${config.team}/${id8(member)}` : member), ownCardUrl: () => ownCardUrl, sessionTeamOf, a2aJoinGateRefusal, routeTrunk, peerFetch, originClaimHeaders, isSameHostTarget: team => isSameHostFileTarget(team, { resolveLocalHandle: localHandleResolver(), ownFingerprint: ownCanvasFingerprint, parseLocalCanvas: parseCanvasTeamName, canvasMembersOf: name => canvasStore.membersOf(name), isRemoteMember: isRemoteMemberRef, isLocalSessionKnown: m => sessionNodes.has(m) || joinedSessions.has(m) }), ...(progressive !== undefined ? { alias: progressive.alias } : {}) })
   fileTools.registerFileSend()
   fileTools.registerFileFetch()
   fileTools.registerFileGrants()
   fileTools.registerFileRevoke()
   // Market request 2026-11-14: the receiving session reads an inbound task's original text (src/tools/task-read.ts).
-  registerTaskRead({ ctx, taskBodies, markConsumed: taskId => taskLedger.markConsumed(taskId, true) })
+  registerTaskRead({ ctx, taskBodies, markConsumed: taskId => taskLedger.markConsumed(taskId, true), ...(progressive !== undefined ? { alias: progressive.alias } : {}) })
 
   /**
    * The routing trunk (0.6.9): the one failover sequence behind both the
@@ -4788,20 +5818,21 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
    * caller label — the "能发即能收" invariant: whatever it addresses can
    * answer it with one route.
    */
-  const knownCanvasOwners = () => canvasOwners(canvasStore.list().map(name => ({ name, team: canvasTeamOf(name), members: canvasStore.membersOf(name) })), ownCardUrl, [...cardCache.entries()].flatMap(([url, entry]) => entry.card === undefined ? [] : [{ url, card: entry.card }]))
+  const knownCanvasOwners = () => canvasOwners(canvasStore.list().map(name => ({ name, team: canvasTeamOf(name), members: canvasStore.membersOf(name) })), ownCardUrl, [...cardCache.entries()].flatMap(([url, entry]) => entry.card === undefined ? [] : [{ url, card: entry.card }]), encodePublicKey(createPublicKey(nodePrivateKey)))
   const diagnoseCanvas = async (team: string, reason: string, caller?: string): Promise<string> => {
-    if (!new RegExp('^.+/canvas/[^/]+$').test(team)) return reason
+    const split = splitCanvasOwner(team)
+    if (!/^.+\/canvas\/[^/]+$/.test(split.team)) return reason
     try { await listDirectoryTeams(false, true) } catch (error) { return reason + ' — canvas discovery unavailable: ' + String(error) }
     const resolve = localHandleResolver()
     const localId = caller === undefined ? undefined : resolve(caller)
-    const owners = knownCanvasOwners().filter(row => !ownerTeamScopeInfo || (caller !== undefined && cliDeposits.get(caller) !== undefined) || (row.local ? localId !== undefined && row.members.some(ref => ref === localId || resolve(ref) === localId) : (row.scopeMembers ?? row.members).some(ref => { const id = resolve(ref); return id !== undefined && joinedSessions.has(id) })))
+    const owners = knownCanvasOwners().filter(row => !ownerTeamScope || (caller !== undefined && cliDeposits.get(caller) !== undefined) || (row.local ? localId !== undefined && row.members.some(ref => ref === localId || resolve(ref) === localId) : (row.scopeMembers ?? row.members).some(ref => { const id = resolve(ref); return id !== undefined && joinedSessions.has(id) })))
     const missing: string[] = []
     if (caller !== undefined && cliDeposits.get(caller) !== undefined) {
       if (!config.forwardDirect) missing.push('home forwardDirect is off')
       if (config.isolated) missing.push('home is isolated')
-      const scope = ownerTeamScopeRouting ? await outboundScope(senderScopeRecords, caller, caller, team) : { ok: true as const }
+      const scope = ownerTeamScope ? await outboundScope(senderScopeRecords, caller, caller, split.team) : { ok: true as const }
       if (!scope.ok) missing.push('sender scope: ' + scope.error)
-      for (const owner of owners.filter(row => row.team === team && !row.local)) {
+      for (const owner of owners.filter(row => row.team === split.team && !row.local && (split.owner === undefined || splitCanvasOwner(row.id ?? '').owner === split.owner))) {
         if (!owner.members.includes(caller)) missing.push(owner.owner + ': caller is not an advertised canvas member')
         // #282 S3: no per-member link here; the owner's signed canvas is the return path.
         if (owner.members.every(member => member === caller)) missing.push(owner.owner + ': the canvas lists no receiving member besides the caller')
@@ -4812,8 +5843,10 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
   const forwardDirect = createDirectForward({
     births: forwardingBirths,
     enabled: () => config.forwardDirect === true, isolated: () => config.isolated, deposited: handle => cliDeposits.get(handle) !== undefined,
-    scope: (handle, team) => ownerTeamScopeRouting ? forwardScope(cardAuthorizedSend, () => outboundScope(senderScopeRecords, handle, handle, team), handle, team) : Promise.resolve({ ok: true as const }),
+    scope: (handle, team) => ownerTeamScope ? forwardScope(cardAuthorizedSend, () => outboundScope(senderScopeRecords, handle, handle, team), handle, team) : Promise.resolve({ ok: true as const }),
+    scopeHint: config.forwardDirectScopeHint,
     candidates: async (team, failures, caller) => { const fetch = memoizedCardFetch(); return { urls: await directoryPeerCandidates(fetch, team, failures, { id: caller, handle: caller }), card: fetch } },
+    locate: team => locateTeam(team, resolutionPeers(), [...cardCache.entries()].map(([url, entry]) => ({ url, card: entry.card }))),
     dispatch: (url, request, guard) => dispatchPeerCandidate(url, request.team, request.message, request.contextId, new AbortController().signal, request.caller, request.noWait, request.taskId, request.caller, guard),
     ledger: taskLedger, activity: (team, peer, ok) => recordActivity('fwd', team, peer, ok),
     audit: (via, taskId, team, kind) => { logger.info(`a2a: allowed the ${kind} receipt of admitted task ${taskId.slice(0, 80)} to ${team} to skip team-scope (via=${via})`); recordActivity('fwd', team, `via=${via}:${kind}`, true) },
@@ -4832,17 +5865,38 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
     return superagentTeams?.all().some(host => host.a2aAddress === handle && (host.outboundAuthorizes(team) || host.childAuthorizes(team) || host.admittedRoots().includes(team))) === true
   }
   const senderScopeRecords: OutboundScopeRecords = {
-    zone: config.team, id8, teamsOf: id => teamMemberships.teamsOf(id), membersOf: team => teamMemberships.membersOf(team),
+    zone: config.team, id8,
     canvasNames: () => canvasStore.list(), canvasMembers: name => canvasStore.membersOf(name), canvasTeam: canvasTeamOf,
     // A local member sits by its session id: map it to its handle too, as inbound admission does (sameZoneAdmission matches
-    // either shape), so two canvas teammates on this host can route to each other's handle — what a shared roster used to
-    // cover before roster self-join was retired (owner ruling 2026-11-18).
+    // either shape), so two canvas teammates on this host can route to each other's handle.
     memberHandle: ref => splitQualifiedMember(ref)?.handle ?? (ref.includes('/') ? ref : `${config.team}/${id8(ref)}`),
     peerOrgs: function* () { for (const hit of cardCache.values()) if (hit.card?.canvasOrg) yield hit.card.canvasOrg.map(row=>({...row,members:row.members.map(ref=>splitQualifiedMember(ref)&&localHandleResolver()(ref)!==undefined?splitQualifiedMember(ref)!.handle:ref)})) },
     warmPeers: () => mapBounded(resolutionPeers(), SWEEP_CONCURRENCY, cachedCardFetch),
   }
 
-  async function routeTrunk(args: { team: string; message: string; context_id?: string; async?: boolean }, agent: Agent | undefined, signal: AbortSignal, hostCaller?: string): Promise<Record<string, JsonValue>> {
+  function localSessionReceiptNote(args: unknown, agent: Agent | undefined): { team: string; target: Agent; originalReturn: boolean } | undefined {
+    if (agent === undefined || args === null || typeof args !== 'object') return undefined
+    const { team, message, handoff_task_id } = args as { team?: unknown; message?: unknown; handoff_task_id?: unknown }
+    if (typeof team !== 'string' || typeof message !== 'string' || (typeof handoff_task_id === 'string' && handoff_task_id.trim() !== '')) return undefined
+    const receipt = parseReceipt(message)
+    const row = receipt === null ? undefined : taskLedger.find(receipt.taskId)
+    if (row?.direction !== 'outbound' || row.sender?.kind !== 'session') return undefined
+    const targetId = localHandleResolver(false, false, true)(team.trim())
+    const target = targetId === undefined ? undefined : deliverableNode(targetId)
+    if (target === undefined || target.id === agent.id || row.sender.id !== sessionTeamOf(target)) return undefined
+    const callerId = String(agent.id)
+    const host = superagentTeams?.ofSession(callerId)
+    if (host?.toolRoleOf(callerId) !== 'member') return undefined
+    const holder = activeDelegationHolder(row)
+    const isHolder = holder.holder === sessionTeamOf(agent) && (holder.sessionId === undefined || holder.sessionId === callerId)
+    // The task that the requester sent to this holder or team already establishes the reply direction.
+    // This proof is only for a note. It never grants settlement authority or opens a new route.
+    const canvas = host.settings.canvas
+    const originalReturn = row.peer === 'local' && (isHolder || (canvas !== undefined && row.team === canvasTeamOf(canvas)))
+    return { team: sessionTeamOf(target), target, originalReturn }
+  }
+
+  async function routeTrunk(args: { team: string; message: string; context_id?: string; async?: boolean; handoff_task_id?: string }, agent: Agent | undefined, signal: AbortSignal, hostCaller?: string): Promise<Record<string, JsonValue>> {
       // Fix ③ (S4 audit): host-side calls carry no agent identity — every one
       // lands in the team audit ring, and the owner can flip the gate from
       // 'audit' to 'refuse' (config gateAgentLessCalls) when the operator
@@ -4853,7 +5907,9 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
         if (config.gateAgentLessCalls === 'refuse') {
           return {
             ok: false,
+            code: 'agent-less-refused',
             error: 'gateAgentLessCalls=refuse: host-side (agent-less) routing is disabled by configuration — route from a joined session instead',
+            next: hostControlRouteRefusalNext('agent-less-refused'),
           }
         }
       }
@@ -4867,29 +5923,253 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
       const requestedMember=splitQualifiedMember(requestedReceiptTarget)
       if(requestedMember && localHandleResolver()(String(args.team).trim())!==undefined) args={...args,team:requestedMember.handle}
       const ownerQualified = splitCanvasOwner(String(args.team ?? '').trim())
+      const diagnosticTeam = ownerQualified.owner !== undefined ? `${ownerQualified.team}@${ownerQualified.owner}` : String(args.team ?? '').trim()
       const foreignOwner = ownerQualified.owner !== undefined && ownerQualified.owner !== ownCanvasFingerprint ? ownerQualified.owner : undefined
       if (ownerQualified.owner !== undefined) args = { ...args, team: ownerQualified.team }
-      {
-        const refusal = superagentRouterRefusal(agent === undefined ? undefined : String(agent.id), String(args.team ?? '').trim())
-        if (refusal !== undefined) { recordActivity('out', String(args.team ?? ''), agent !== undefined ? sessionTeamOf(agent) : 'local', false); return { ok: false, error: refusal, code: -32000 } }
-      }
       // A receipt may use only its own frozen return lane; local answer state is not delivery proof.
       const answer = parseReceipt(args.message)
-      if(answer!==null&&taskLedger.archive().some(row=>row.taskId===answer.taskId&&row.endedBy==='receipt'))return {ok:false,error:'original task already settled; no duplicate receipt sent',code:-32000,receipt:'none',peer_content:false}
+      // #125 S7: carry an off-chain local receipt as a note without touching the settlement ledger.
+      const note = localSessionReceiptNote(args, agent)
+      if (note !== undefined && agent !== undefined) {
+        const callerId = String(agent.id)
+        const callerTeam = sessionTeamOf(agent)
+        if (signal.aborted) return localRoute({ ok: false, code: -32000, error: 'receipt note delivery aborted', next: 'Retry sending the receipt note once the turn is active, or record the outcome in the original conversation.' })
+        const text = args.message.split(/\r?\n/).map(line => '> ' + line).join('\n')
+        const relay = superagentTeams?.ofSession(callerId)?.relaySessionReceipt(callerId, note.team, text)
+        if (relay?.ok === true) {
+          recordActivity('out', note.team, callerTeam, true)
+          return localRoute({ ok: true, receipt: 'router-note', settled: false, team: note.team, reply: 'Receipt handed to the team router. The original task stays owed until its authorized receipt channel answers.' })
+        }
+        if (relay?.code === 'router-acceptance-unknown') {
+          return localRoute({
+            ok: false, code: -32000, acceptance: 'unknown', settled: false, team: note.team, error: relay.error, note: text,
+            next: 'Keep this outcome and check with the team router using the original task id. Do not resend until acceptance is resolved.',
+          })
+        }
+        const reason = relay?.error ?? 'the sending session has no team router'
+        const refusal = superagentRefusalText(undefined, note.team) ?? (note.originalReturn ? undefined : joinedFaceAdmissionRefusal(callerTeam, note.team))
+        if (refusal !== undefined) return localRoute({ ok: false, code: -32000, settled: false, error: reason + '; note delivery refused: ' + refusal, note: text, next: 'Keep the outcome as a non-settling note in the original conversation.' })
+        try {
+          followupRelay(note.target, '[A2A note] From ' + callerTeam + '. Formal receipt not settled because ' + reason + '.\n' + text, callerTeam, callerId, undefined, undefined, false)
+        } catch {
+          return localRoute({ ok: false, code: -32000, settled: false, error: reason + '; note delivery was not confirmed', note: text, next: 'Keep the outcome as a non-settling note in the original conversation.' })
+        }
+        recordActivity('out', note.team, callerTeam, true)
+        return localRoute({ ok: true, receipt: 'note', settled: false, team: note.team, reply: 'Delivered as a non-settling note because ' + reason + '. The original task stays owed.' })
+      }
+      {
+        const refusal = superagentRouterRefusal(agent === undefined ? undefined : String(agent.id), String(args.team ?? '').trim())
+        if (refusal !== undefined) { recordActivity('out', String(args.team ?? ''), agent !== undefined ? sessionTeamOf(agent) : 'local', false); return { ok: false, error: refusal, code: -32000, next: 'Use the team\'s superagent tools (e.g. a2a_ticket_report / superagent_route / a2a_outbound_request) or address the team\'s A2A mailbox instead of routing directly to an internal seat.' } }
+      }
+      if(answer!==null&&taskLedger.archive().some(row=>row.taskId===answer.taskId&&row.endedBy==='receipt'))return {ok:false,error:'original task already settled; no duplicate receipt sent',code:-32000,receipt:'none',peer_content:false,next:'Do not resend the receipt; check `a2a_tasks` to confirm the settled task record.'}
       const receiptRow=answer===null?undefined:taskLedger.find(answer.taskId)
+      const receiptActive=receiptRow===undefined?undefined:activeDelegationHolder(receiptRow)
       const retainedTarget=receiptRow?.auth?.receipt_target??receiptRow?.sender?.id??(receiptRow?.peer.startsWith('local:')?receiptRow.peer.slice(6):undefined)
-      const originalReceiver=agent!==undefined&&receiptRow?.status==='pending'&&(receiptRow.direction==='inbound'||receiptRow.peer==='local')&&(receiptRow.deliveredTo??receiptRow.team)===sessionTeamOf(agent)&&(receiptRow.receiverSessionId===undefined||receiptRow.receiverSessionId===String(agent.id))
+      const originalReceiver=agent!==undefined&&receiptRow?.status==='pending'&&(receiptRow.direction==='inbound'||receiptRow.peer==='local')&&receiptActive!==undefined&&receiptActive.holder===sessionTeamOf(agent)&&(receiptActive.sessionId===undefined||receiptActive.sessionId===String(agent.id))
       if(originalReceiver&&answer!==null&&!holdsRow(answer.envelope)&&retainedTarget===requestedReceiptTarget) {
         return sendAuthoredReceipt(agent!,receiptRow!,requestedReceiptTarget,args.message)
       }
-      const ownReceipt=agent!==undefined&&receiptRow?.status==='pending'&&receiptRow.direction==='inbound'&&receiptRow.receiptExpected!==false&&receiptRow.auth?.receipt_target===args.team&&(receiptRow.deliveredTo??receiptRow.team)===sessionTeamOf(agent)&&(receiptRow.receiverSessionId===undefined||receiptRow.receiverSessionId===String(agent.id))
+      const ownReceipt=agent!==undefined&&receiptRow?.status==='pending'&&receiptRow.direction==='inbound'&&receiptRow.receiptExpected!==false&&receiptRow.auth?.receipt_target===args.team&&receiptActive!==undefined&&receiptActive.holder===sessionTeamOf(agent)&&(receiptActive.sessionId===undefined||receiptActive.sessionId===String(agent.id))
       if(ownReceipt&&receiptRow.auth?.proof==='origin-claim'&&receiptRow.auth.claim!==undefined) {
         const birthHome=receiptRow.auth.carrier_url??receiptRow.auth.claim.origin
         const home=CLI_HANDLE_RE.test(args.team)?canvasStore.cliHomeOf(args.team)??birthHome:birthHome
-        if(originOf(home)!==originOf(birthHome))return {ok:false,error:'receipt return home no longer matches the task birth',code:-32000,receipt:'none'}
+        if(originOf(home)!==originOf(birthHome))return {ok:false,error:'receipt return home no longer matches the task birth',code:-32000,receipt:'none',next:'Confirm the requester\'s registered home URL (`a2a_teams` / `a2a_tasks`) and have the owner reconcile the moved CLI deposit before resending.'}
         const result=await dispatchPeerCandidate(home,args.team,args.message,args.context_id,signal,sessionTeamOf(agent!),true)
-        if(result.ok&&result.settlementRefused!==true&&!settleOwnInbound(args.message,args.team,{caller:sessionTeamOf(agent!),proof:'in-process',ingress:'local'}))return {ok:false,error:'receipt reached the peer but local settlement commit failed; task remains owed',code:-32000,receipt:'none'}
+        if(result.ok&&result.settlementRefused!==true&&!settleOwnInbound(args.message,args.team,{caller:sessionTeamOf(agent!),proof:'in-process',ingress:'local'}))return {ok:false,error:'receipt reached the peer but local settlement commit failed; task remains owed',code:-32000,receipt:'none',next:'Check local ledger / disk health (`a2a_tasks` and host logs) and reconcile this task before retrying.'}
         return result as unknown as Record<string,JsonValue>
+      }
+      // #125 P2a: explicit same-host canvas task handoff from the current active holder to a current member of the same canvas.
+      const handoffTaskId = typeof args.handoff_task_id === 'string' ? args.handoff_task_id.trim() : ''
+      if (handoffTaskId !== '') {
+        if (agent === undefined) {
+          return localRoute({ ok: false, code: 'not-current-holder', error: 'explicit task handoff requires a joined session context', next: 'Invoke `a2a_route` with `handoff_task_id` from the joined session that currently holds the task.' })
+        }
+        if (answer !== null) {
+          return localRoute({ ok: false, code: 'invalid-delegation', error: 'handoff_task_id cannot be combined with a [A2A receipt] message', next: 'Either omit `handoff_task_id` to send a receipt to the original requester, or send a non-receipt handoff message to a canvas teammate.' })
+        }
+        const handoffRow = taskLedger.find(handoffTaskId)
+        const handoffTarget = String(args.team ?? '').trim()
+        const handoffCanvas = handoffRow === undefined ? undefined : parseCanvasTeamName(handoffRow.team)
+        const resolveLocal = localHandleResolver()
+        const isArchived = archivedSessionFilter()
+        const localCanvasMembers: string[] = []
+        const remoteCanvasMembers: string[] = []
+        if (handoffCanvas !== undefined && canvasStore.hasTeam(handoffCanvas)) {
+          for (const ref of canvasStore.membersOf(handoffCanvas)) {
+            if (!ref.includes('/')) {
+              if (isArchived?.(ref) !== true) localCanvasMembers.push(`${config.team}/${id8(ref)}`)
+            } else {
+              const localId = resolveLocal(ref)
+              if (localId !== undefined) {
+                localCanvasMembers.push(splitQualifiedMember(ref)?.handle ?? ref)
+              } else if (cliDeposits.get(ref) !== undefined) {
+                localCanvasMembers.push(ref)
+              } else {
+                remoteCanvasMembers.push(splitQualifiedMember(ref)?.handle ?? ref)
+              }
+            }
+          }
+        }
+        const fromHandle = sessionTeamOf(agent)
+        const fromSessionId = String(agent.id)
+        const targetAgent = resolveAgentForTeam(handoffTarget)
+        const targetSessionId = targetAgent !== undefined ? String(targetAgent.id) : resolveLocal(handoffTarget)
+        const isForeignQualifiedMember = requestedMember !== undefined && resolveLocal(requestedReceiptTarget) === undefined
+        const isRemoteTarget = foreignOwner !== undefined || isForeignQualifiedMember || (remoteCanvasMembers.includes(handoffTarget) && !localCanvasMembers.includes(handoffTarget))
+        const delegationInput = {
+          from: fromHandle,
+          fromSessionId,
+          to: isForeignQualifiedMember ? requestedMember.handle : handoffTarget,
+          ...(targetSessionId !== undefined ? { toSessionId: targetSessionId } : {}),
+        }
+        if (isRemoteTarget) {
+          const allCanvasMembers = [...new Set([...localCanvasMembers, ...remoteCanvasMembers])]
+          const precheck = validateLocalDelegation(handoffRow, delegationInput, allCanvasMembers, Date.now())
+          if (!precheck.ok) return localRoute({ ok: false, code: precheck.code, error: precheck.error, next: 'Inspect `a2a_tasks` and `a2a_teams` to verify you hold this pending canvas task and the target is a current member of the same canvas.' })
+          if (handoffRow?.direction === 'inbound') {
+            return localRoute({ ok: false, code: 'cross-host-handoff-unsupported', error: 'cross-host handoff from an inbound remote task is not supported in 2-host P2b', next: 'Hand off only to a local member of this host\'s canvas, or complete/report the task back to the original requester.' })
+          }
+          const targetHandle = delegationInput.to
+          const targetForWalk = isForeignQualifiedMember ? requestedReceiptTarget : targetHandle
+          const fetchCard = memoizedCardFetch()
+          const failures: string[] = []
+          const candidateUrls = await directoryPeerCandidates(fetchCard, targetForWalk, failures, { id: fromSessionId, handle: fromHandle })
+          const matchingCanvasRef = handoffCanvas !== undefined && canvasStore.hasTeam(handoffCanvas)
+            ? canvasStore.membersOf(handoffCanvas).find(ref => (splitQualifiedMember(ref)?.handle ?? ref) === targetHandle)
+            : undefined
+          const pinnedOwnerKey = matchingCanvasRef !== undefined ? canvasStore.ownerKeyOf(matchingCanvasRef) : undefined
+          let selected: { url: string; card: A2aPeerCard } | undefined
+          for (const candidateUrl of candidateUrls) {
+            const card = await fetchCard(candidateUrl)
+            if (card === undefined || typeof card.publicKey !== 'string' || card.publicKey === '' || typeof card.session !== 'string' || card.session === '') continue
+            if (pinnedOwnerKey !== undefined && card.publicKey !== pinnedOwnerKey) continue
+            const caps = card.capabilities as { taskHandoff?: unknown } | undefined
+            if (caps?.taskHandoff !== true) continue
+            selected = { url: candidateUrl, card }
+            break
+          }
+          if (selected === undefined) {
+            return localRoute({
+              ok: false,
+              code: 'cross-host-handoff-unsupported',
+              error: `cross-host handoff to "${handoffTarget}" refused: no verified peer advertising taskHandoff capability matches this target${failures.length > 0 ? ` (${failures.join('; ')})` : ''}`,
+              next: 'Run `a2a_probe` / `a2a_teams` to pick a reachable teammate whose host advertises `taskHandoff`, or hand off to a local canvas member instead.',
+            })
+          }
+          const previousHops = handoffRow?.delegations?.length ?? 0
+          const delegated = taskLedger.delegateTaskCrossHost(
+            handoffTaskId,
+            {
+              from: fromHandle,
+              fromSessionId,
+              to: targetHandle,
+              toPeerKey: selected.card.publicKey,
+              toPeerHost: selected.card.session,
+            },
+            allCanvasMembers,
+          )
+          if (!delegated.ok) {
+            return localRoute({ ok: false, code: delegated.code, error: delegated.error, next: 'Check `a2a_tasks` to confirm the task is still pending in your hold and retry only with a valid canvas member.' })
+          }
+          if (signal?.aborted) {
+            taskLedger.rollbackDelegation(handoffTaskId, previousHops + 1)
+            return localRoute({ ok: false, error: 'route aborted before cross-host handoff delivery', code: -32000, next: 'The delegation was rolled back; retry `a2a_route` with `handoff_task_id` once the turn is active.' })
+          }
+          const handoffCallback = handoffRow?.auth?.receipt_target
+            ?? handoffRow?.sender?.id
+            ?? fromHandle
+          const wireHandoff: WireHandoffPayload = {
+            task_id: handoffTaskId,
+            canvas: handoffRow!.team,
+            delivered_to: handoffRow!.deliveredTo!,
+            receipt_target: handoffCallback,
+            ...(ownCardUrl !== '' ? { receipt_origin: originOf(ownCardUrl) } : {}),
+            delegations: delegated.delegations,
+          }
+          const result = await dispatchPeerCandidate(
+            selected.url,
+            targetHandle,
+            args.message,
+            args.context_id ?? handoffRow?.contextId,
+            signal,
+            fromHandle,
+            true,
+            handoffTaskId,
+            handoffCallback,
+            undefined,
+            wireHandoff,
+          )
+          if (!result.ok) {
+            if (result.acceptance !== 'unknown' && result.code !== -32005) {
+              taskLedger.rollbackDelegation(handoffTaskId, previousHops + 1)
+            }
+            return {
+              ...result,
+              ...(result.handoffCode !== undefined ? { code: result.handoffCode } : {}),
+            } as unknown as Record<string, JsonValue>
+          }
+          if (result.handoffAccepted !== true) {
+            taskLedger.rollbackDelegation(handoffTaskId, previousHops + 1)
+            return localRoute({
+              ok: false,
+              code: 'cross-host-handoff-unsupported',
+              error: `cross-host handoff to "${targetHandle}" was not confirmed with handoff_accepted by peer`,
+              next: 'The delegation was rolled back; keep handling the task locally or pick a peer running a handoff-capable version.',
+            })
+          }
+          return {
+            ...result,
+            task_id: handoffTaskId,
+            delegated: true,
+            cross_host: true,
+            delegation: delegated.delegation,
+            delegations: delegated.delegations,
+          } as unknown as Record<string, JsonValue>
+        }
+        const previousHops = handoffRow?.delegations?.length ?? 0
+        const delegated = taskLedger.delegateTask(handoffTaskId, delegationInput, localCanvasMembers)
+        if (!delegated.ok) {
+          return localRoute({ ok: false, code: delegated.code, error: delegated.error, next: 'Check `a2a_tasks` and `a2a_teams` to verify you hold this pending canvas task and target a current local member.' })
+        }
+        if (signal?.aborted) {
+          taskLedger.rollbackDelegation(handoffTaskId, previousHops + 1)
+          return localRoute({ ok: false, error: 'route aborted before handoff delivery', code: -32000, next: 'The delegation was rolled back; retry `a2a_route` with `handoff_task_id` once the turn is active.' })
+        }
+        const handoffCallback = handoffRow?.auth?.receipt_target
+          ?? handoffRow?.sender?.id
+          ?? (handoffRow?.peer.startsWith('local:') ? handoffRow.peer.slice(6) : undefined)
+          ?? fromHandle
+        const handoffDeliveryId = `handoff-${handoffTaskId}-${String(delegated.delegations.length)}-${Math.random().toString(16).slice(2, 8)}`
+        // #1374 review: explicit handoff ALWAYS delivers via the async path so the delegated receiver
+        // gets the original caller's receiptHint + armReceiptAutosend and settles directly back to the caller.
+        const outcome = await dispatchLocalCandidate(
+          handoffTarget,
+          args.message,
+          fromHandle,
+          args.context_id ?? handoffRow?.contextId,
+          signal,
+          true,
+          handoffTaskId,
+          handoffCallback,
+          fromSessionId,
+          handoffDeliveryId,
+        )
+        localBirths.delete(handoffTaskId)
+        if (outcome === undefined) {
+          taskLedger.rollbackDelegation(handoffTaskId, previousHops + 1)
+          return localRoute({ ok: false, code: 'cross-host-handoff-unsupported', error: `handoff target "${handoffTarget}" is not reachable locally on this host`, next: 'Check `a2a_teams` for a live local member of this canvas (or pass a remote member handle for cross-host handoff).' })
+        }
+        if (!outcome.ok) {
+          if (outcome.acceptance !== 'unknown') taskLedger.rollbackDelegation(handoffTaskId, previousHops + 1)
+          return localRoute(outcome) as unknown as Record<string, JsonValue>
+        }
+        return localRoute({
+          ...outcome,
+          task_id: handoffTaskId,
+          delegated: true,
+          delegation: delegated.delegation,
+          delegations: delegated.delegations,
+        }) as unknown as Record<string, JsonValue>
       }
       // S3 (team-scoped routing, phase-2 default ON per the 2026-09-01 owner
       // ruling; set false to restore the open outbound seam): a session
@@ -4900,7 +6180,7 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
       // and the initiator face stay exempt, like the join gate; discovery
       // (a2a_teams) stays open so a teamless node can still see what to join.
       let scopedCanvasCaller: { id: string; handle: string } | undefined
-      if (ownerTeamScopeRouting && agent !== undefined) {
+      if (ownerTeamScope && agent !== undefined) {
         const scopeCaller = String(agent.id)
         let initiator = false
         try {
@@ -4912,7 +6192,7 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
           const callerHandle = `${config.team}/${id8(scopeCaller)}`
           scopedCanvasCaller = { id: scopeCaller, handle: callerHandle }
           const scope = await outboundScope(senderScopeRecords, scopeCaller, callerHandle, String(args.team ?? '').trim())
-          if (!scope.ok) return localRoute({ ...scope, error: await diagnoseCanvas(args.team, scope.error, callerHandle) })
+          if (!scope.ok) return localRoute({ ...scope, error: await diagnoseCanvas(diagnosticTeam, scope.error, callerHandle) })
         }
       }
       let callerSession = resolveCallerLabel({
@@ -4952,9 +6232,9 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
       // the target correlates with the route's own result verbatim.
       const taskId = `direct-${Math.random().toString(16).slice(2, 10)}`
       const routedReceipt = parseReceipt(args.message) !== null
-      if(!routedReceipt&&!taskLedger.receiptCapacityAvailable())return localRoute({ok:false,error:taskLedger.receiptCapacityRefusal('nothing delivered'),code:WIRE_ERROR_QUEUE_FULL})
+      if(!routedReceipt&&!taskLedger.receiptCapacityAvailable())return localRoute({ok:false,error:taskLedger.receiptCapacityRefusal('nothing delivered'),code:WIRE_ERROR_QUEUE_FULL,next:QUEUE_FULL_NEXT})
       let retainDispatch=false
-      if(!routedReceipt)try{taskLedger.reserveDispatch(taskId,peerPayloadFingerprint({caller:callerSession??session,message:JSON.stringify([args.message,args.context_id??'',callbackAddress??'']),noWait:args.async===true,team:args.team}))}catch{return localRoute({ok:false,error:'original dispatch could not reserve durable ledger capacity; nothing delivered',code:WIRE_ERROR_QUEUE_FULL})}
+      if(!routedReceipt)try{taskLedger.reserveDispatch(taskId,peerPayloadFingerprint({caller:callerSession??session,message:JSON.stringify([args.message,args.context_id??'',callbackAddress??'']),noWait:args.async===true,team:args.team}))}catch{return localRoute({ok:false,error:'original dispatch could not reserve durable ledger capacity; nothing delivered',code:WIRE_ERROR_QUEUE_FULL,next:'Check host disk / ledger health and `a2a_status` delivery capacity before retrying.'})}
       try {
       // Candidate order: this host's own teams first (an in-process steer —
       // cheapest possible and immune to nested-signal aborts), then direct
@@ -4963,7 +6243,7 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
       // #713 A2: candidates refused for their host's full correspondence window (a fact about each such host, not the network).
       const capacityRefusals: CapacityRefusal[] = []
       let capacityCounted = 0
-      if (signal?.aborted) return localRoute({ ok: false, error: 'route aborted before dispatch', code: -32000 })
+      if (signal?.aborted) return localRoute({ ok: false, error: 'route aborted before dispatch', code: -32000, next: 'Nothing was delivered; retry `a2a_route` once the turn is active.' })
       const outcome = foreignOwner !== undefined ? undefined : await dispatchLocalCandidate(args.team, args.message, callerSession, args.context_id, signal, args.async === true, taskId, callbackAddress, agent === undefined ? undefined : String(agent.id))
       const localBirth = localBirths.get(taskId)
       localBirths.delete(taskId)
@@ -5025,7 +6305,7 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
         if (result.ok || signal.aborted) {
           // A receipt the creditor refused (its enforce verdict) pays nothing here either (review of PR #149 P2-2).
           if (result.ok && routedReceipt) {
-            if (result.settlementRefused !== true && !settleOwnInbound(args.message, args.team, { caller: callerSession ?? '', proof: 'in-process', ingress: 'local' })) return { ok: false, error: 'receipt reached the peer but local settlement commit failed; task remains owed', code: -32000, receipt: 'none' }
+            if (result.settlementRefused !== true && !settleOwnInbound(args.message, args.team, { caller: callerSession ?? '', proof: 'in-process', ingress: 'local' })) return { ok: false, error: 'receipt reached the peer but local settlement commit failed; task remains owed', code: -32000, receipt: 'none', next: 'Check local ledger / disk health (`a2a_tasks` and host logs) and reconcile this task before retrying.' }
           }
           else if (result.ok) trackOwedTask(taskId, args.team, candidate, result, callbackAddress, briefOf(args.message), sender, await peerBirth(fetch, candidate, target === args.team ? undefined : target))
           const notes: string[] = []
@@ -5046,8 +6326,8 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
       }
       if (failures.length > 0) logger.warn(`route to team "${args.team}" exhausted its candidates: ${failures.join('; ')}`)
       const verdict = routeVerdict(args.team, failures, candidatePool.length)
-      return { ...verdict, error: await diagnoseCanvas(args.team, verdict.error, callerSession), ...capacityRefusalFields(capacityRefusals, failures.length, capacityCounted) } as unknown as Record<string, JsonValue>
-      }catch{retainDispatch=true;return {ok:false,acceptance:'unknown',task_id:taskId,error:'original dispatch or its final ledger commit is unresolved; reconcile this task id and retained reservation, do not resend the work',code:-32000,receipt:'none',peer_content:false}}finally{if(!routedReceipt&&!retainDispatch)try{taskLedger.releaseDispatch(taskId)}catch{logger.warn('a2a: dispatch reservation release remains blocked')}}
+      return { ...verdict, error: await diagnoseCanvas(diagnosticTeam, verdict.error, callerSession), ...capacityRefusalFields(capacityRefusals, failures.length, capacityCounted) } as unknown as Record<string, JsonValue>
+      }catch{retainDispatch=true;return {ok:false,acceptance:'unknown',task_id:taskId,error:'original dispatch or its final ledger commit is unresolved; reconcile this task id and retained reservation, do not resend the work',code:-32000,receipt:'none',peer_content:false,next:`Check \`a2a_tasks\` (and the target peer) for task ${taskId} before taking further action; do not resend the work.`}}finally{if(!routedReceipt&&!retainDispatch)try{taskLedger.releaseDispatch(taskId)}catch{logger.warn('a2a: dispatch reservation release remains blocked')}}
   }
 
   /**
@@ -5063,7 +6343,7 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
    * and the caller gets the delivered shape with the receipt contract.
    * @returns the canonical result, or undefined when the team is not local.
    */
-  async function dispatchLocalCandidate(team: string, message: string, callerSession: string | undefined, contextId: string | undefined, signal: AbortSignal, asyncMode = false, taskIdFromCaller?: string, callbackAddress?: string, originAgentId?: string): Promise<A2aRouteResult | undefined> {
+  async function dispatchLocalCandidate(team: string, message: string, callerSession: string | undefined, contextId: string | undefined, signal: AbortSignal, asyncMode = false, taskIdFromCaller?: string, callbackAddress?: string, originAgentId?: string, handoffDeliveryId?: string): Promise<A2aRouteResult | undefined> {
     const webServer = ctx.get('webServer')
     // W1 (boundary hardening): the local in-process candidate is an
     // admission seam like any other — a JOINED session (zone/id8 caller
@@ -5077,23 +6357,23 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
     const joinedRefusal = joinedFaceAdmissionRefusal(callerSession, mailTeam)
     if (joinedRefusal !== undefined) {
       recordActivity('out', team, callerSession ?? 'local', false)
-      return { ok: false, error: joinedRefusal, code: -32000 }
+      return { ok: false, error: joinedRefusal, code: -32000, next: 'Check `a2a_teams` for teammates sharing a canvas with you, or ask the owner to place both sessions in one canvas team.' }
     }
     const routerRefusal = superagentRouterRefusal(undefined, team) ?? teamAddressRefusal(team, message)
     if (routerRefusal !== undefined) {
       recordActivity('out', team, callerSession ?? 'local', false)
-      return { ok: false, error: routerRefusal, code: -32000 }
+      return { ok: false, error: routerRefusal, code: -32000, next: 'Route to the team\'s A2A mailbox or use the superagent team tools instead of addressing an internal team seat directly.' }
     }
     // #114 S5: the same header-safe id rule the wire face enforces.
     const idRefusal = taskIdFromCaller === undefined ? undefined : taskIdRefusal(taskIdFromCaller)
     if (idRefusal !== undefined) {
       recordActivity('out', team, callerSession ?? 'local', false)
-      return { ok: false, error: idRefusal, code: -32000 }
+      return { ok: false, error: idRefusal, code: -32000, next: 'Use a header-safe ASCII task id (letters, digits, `.`, `_`, `-`) and retry.' }
     }
     // gh#224: a full target queue refuses a same-host delivery as the wire face does (receipts, CLI mailboxes pass).
     // p1-mailbox-owes (S33): a deposit that declares it owes receipts is under the cap like a session.
     // superagent v4: a request to the team's A2A address is a Trigger; the engine's worker slots govern it, not this cap.
-    const queueRefusal = parseReceipt(message)===null&&!taskLedger.receiptCapacityAvailable(taskIdFromCaller)?taskLedger.receiptCapacityRefusal('nothing delivered'):queueFullRefusal(taskLedger.list(), team, message, config.targetQueueCap, (cliDeposits.get(mailTeam) !== undefined && !cliDeposits.owes(mailTeam)) || superagentHost?.a2aAddress === mailTeam, ownTask)
+    const queueRefusal = handoffDeliveryId===undefined&&parseReceipt(message)===null&&!taskLedger.receiptCapacityAvailable(taskIdFromCaller)?taskLedger.receiptCapacityRefusal('nothing delivered'):queueFullRefusal(taskLedger.list(), team, message, config.targetQueueCap, (cliDeposits.get(mailTeam) !== undefined && !cliDeposits.owes(mailTeam)) || superagentHost?.a2aAddress === mailTeam, ownTask)
     if (queueRefusal !== undefined) {
       recordActivity('out', team, callerSession ?? 'local', false)
       return { ok: false, error: queueRefusal, code: WIRE_ERROR_QUEUE_FULL, next: QUEUE_FULL_NEXT }
@@ -5106,13 +6386,18 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
     // (same shape as a member slot) passed down by routeTrunk; the host face
     // passes none and never exempts.
     const callerNodeId = originAgentId
-    let teamIsLocal = team === config.team
+    // #1408: reconcile with joined.json before deciding locality so forward and reverse divergence
+    // converge deterministically (parity with /a2a/direct and owner faces).
+    syncJoinedFromDisk()
+    const teamIsLocal = team === config.team
       || resolveAgentForTeam(team) !== undefined
       || joinedSessions.list().some(id => `${config.team}/${id8(id)}` === team)
       // Issue #41 (self-route rule on canvas tiers): the initiator's own
       // member slot never makes the team local — an exempt local tier must
       // fall through to the remote members instead of echoing home.
       || (canvasName !== undefined && (canvasLiveAgent(canvasName, callerNodeId) !== undefined || canvasColdMemberId(canvasName, callerNodeId) !== undefined))
+      // #1291: a canvas whose only local member is archived is still this host's to answer, with the archive remedy.
+      || (canvasName !== undefined && runsArchived(team, callerNodeId))
     // gh#45 CLI mailbox: a delivery targeting a DEPOSITED CLI handle is
     // local by definition — it lands in the deposit's mailbox (the CLI
     // polls while alive; receipts and messages never wake anything).
@@ -5179,7 +6464,7 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
         }
         if (live === undefined) {
           endRoute(flight)
-          return { ok: false, error: wake?.kind === 'no-face' ? noWakeFaceText(team) : wake?.kind === 'archived' ? archivedColdMatchText(team) : noColdMatchText(team), code: -32000 }
+          return { ok: false, error: wake?.kind === 'blocked' ? wake.detail : wake?.kind === 'no-face' ? noWakeFaceText(team) : wake?.kind === 'archived' ? archivedColdMatchText(team) : noColdMatchText(team), code: -32000 }
         }
         woken = Promise.resolve(live)
       }
@@ -5201,12 +6486,17 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
           : routable ? callerSession : undefined
         const receiptHint = callerTeam === undefined ? '' : `\n\n(When done, route your outcome back with one call — a2a_route { team: "${callerTeam}", message: "[A2A receipt] task ${taskId} <one-line outcome>" }.)`
         // #114 S5: the consumption search starts at the pre-steer log length.
-        const steerFloor = sessionEventsOf(target).length
+        const steerFloor = sessionEventCountOf(target)
         keepTaskBody(taskId, target, callerSession ?? session, message)
-        const acceptance=followupRelay(target, `[A2A direct] (task ${taskId}) 未验证（in-process） ${sanitizeFromClause(callerSession ?? session)} (routed to ${team}) sent:\n\n${message}${receiptHint}`, callerTeam, originAgentId, taskId, undefined, parseReceipt(message)===null)
+        const deliveryKey = handoffDeliveryId ?? taskId
+        const acceptance=followupRelay(target, `[A2A direct] (task ${taskId}) 未验证（in-process） ${sanitizeFromClause(callerSession ?? session)} (routed to ${team}) sent:\n\n${message}${receiptHint}`, callerTeam, originAgentId, deliveryKey, undefined, handoffDeliveryId === undefined && parseReceipt(message)===null)
         if(acceptance!=='inserted')armReceiptAutosend(target, taskId, callerTeam, message, steerFloor)
         // #139: the caller's outbound row is born with this admission and the member that received it.
-        if (taskIdFromCaller !== undefined) localBirths.set(taskIdFromCaller, localBirthOf(team, callerSession, callerTeam, sessionTeamOf(target), String(target.id)))
+        if (taskIdFromCaller !== undefined && handoffDeliveryId === undefined) {
+          localBirths.delete(taskIdFromCaller)
+          localBirths.set(taskIdFromCaller, localBirthOf(team, callerSession, callerTeam, sessionTeamOf(target), String(target.id)))
+          while (localBirths.size > 1_024) localBirths.delete(localBirths.keys().next().value!)
+        }
         endRoute(flight)
         recordActivity('out', team, 'local', true)
         return {
@@ -5217,14 +6507,16 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
           task_id: taskId,
           context_id: contextId ?? `ctx-${Math.random().toString(16).slice(2, 10)}`,
           task_status: 'TASK_STATE_DELIVERED',
-          consumed:acceptance==='inserted'?false:taskLedger.deliveryFor(taskId)?.state==='claimed',
+          consumed:acceptance==='inserted'?false:taskLedger.deliveryFor(deliveryKey)?.state==='claimed',
         }
       } catch (error) {
         endRoute(flight)
         recordActivity('out', team, 'local', false)
         if(error instanceof FollowupAcceptanceUnknown)return{ok:false,error:ACCEPTANCE_UNKNOWN_NOTE,acceptance:'unknown',task_id:taskId,code:-32000}
         const refusal=capacityRefusalOf(error);if(refusal)return{ok:false,error:capacityRefusalNote(refusal),refusal,task_id:taskId,code:-32000}
-        return { ok: false, error: `waking or steering the session for team "${team}" failed: ${String(error)}`, code: -32000 }
+        return { ok: false, error: error instanceof WakeBlockedError
+          ? wakeRefusalText(error.reason, error.message)
+          : `waking or steering the session for team "${team}" failed: ${String(error)}`, code: -32000 }
       }
     }
     const wait = routeIntoAgent(team, message, callerSession ?? session, taskId, undefined, undefined, originAgentId)
@@ -5298,9 +6590,9 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
    * exactly like same-host ones; older peers that ignore the flag simply
    * keep the blocking wait (graceful degradation).
    */
-  async function dispatchPeerCandidate(url: string, team: string, message: string, contextId: string | undefined, signal: AbortSignal, callerSession: string | undefined, asyncMode = false, taskIdFromCaller?: string, callbackAddress?: string, guard?: string): Promise<A2aRouteResult> {
+  async function dispatchPeerCandidate(url: string, team: string, message: string, contextId: string | undefined, signal: AbortSignal, callerSession: string | undefined, asyncMode = false, taskIdFromCaller?: string, callbackAddress?: string, guard?: string, handoff?: WireHandoffPayload): Promise<A2aRouteResult> {
     const flight = beginRoute(team, url)
-    const result = await client.routeDirect(url, team, message, contextId, signal, callerSession, asyncMode, taskIdFromCaller, callbackAddress, guard)
+    const result = await client.routeDirect(url, team, message, contextId, signal, callerSession, asyncMode, taskIdFromCaller, callbackAddress, guard, undefined, handoff)
     endRoute(flight)
     recordActivity('out', team, url, result.ok)
     // F1 half-transaction compensation (t-mth5gmxy): the client's 15s budget
@@ -5468,6 +6760,8 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
   infoTools.registerStatus()
   infoTools.registerTasks()
   infoTools.registerProbe()
+  // #909 S4w: every legacy tool the root serves is registered now; enroll them and show the root to the roles that see enough of it.
+  progressive?.finish(ctx, superagentRoleTools, syncRoleTools)
   // #1048: member-readable, strictly allowlisted host quietness check (running / queued / inFlight).
   // `liveRoots` is already a superset of `sessionNodes` (every mountSessionNode adds a live root and disposal removes both).
   registerHostQuiet({
@@ -5559,7 +6853,7 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
     const answered: Array<{ entry: FinalWaiter; reply: string; placeholder?: true }> = []
     // Logs that record turn boundaries bound each waiter to its consuming
     // turn; a log without any marker falls back to "this idle ends it".
-    const turnMarked = events.some(event => event?.type === 'turn/start' || event?.type === 'turn/end')
+    const turnMarked = hasTurnMarker(events)
     for (const entry of entries) {
       if (entry.taskId !== undefined) {
         entry.consumedAt ??= consumptionIndex(events, entry.taskId, entry.scannedTo ?? entry.sinceEvents)
@@ -5603,23 +6897,32 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
     }
   }
 
+  /** #990: reverse scan finds turn/end at the tail in O(1) on real sessions without allocating a snapshot. */
+  function hasTurnMarker(events: IndexedEvents<SessionEventLike | undefined>): boolean {
+    for (let index = events.length - 1; index >= 0; index -= 1) {
+      const type = events.at(index)?.type
+      if (type === 'turn/start' || type === 'turn/end') return true
+    }
+    return false
+  }
+
   /**
    * #114 S5: the consuming turn's window — from the read at `read` up to its own `turn/end`, never into a
    * following turn (back-to-back turns can run with no idle between); without turn markers, up to now (the
    * idle is the turn's end). Undefined while a marked turn is still open. The receipt waiter and the sync
    * answer's `ownTurn` (#298) both read this one window.
    */
-  function readingTurnReply(events: readonly (SessionEventLike | undefined)[], read: number, turnMarked = events.some(event => event?.type === 'turn/start' || event?.type === 'turn/end')): { reply: string; completed: boolean } | undefined {
+  function readingTurnReply(events: IndexedEvents<SessionEventLike | undefined>, read: number, turnMarked = hasTurnMarker(events)): { reply: string; completed: boolean } | undefined {
     if (!turnMarked) return { reply: latestAssistantText(events, read + 1), completed: true }
     const close = turnEndIndex(events, read + 1)
     if (close === undefined) return undefined
-    return { reply: latestAssistantText(events, read + 1, close), completed: events[close]?.data?.reason?.kind === 'completed' }
+    return { reply: latestAssistantText(events, read + 1, close), completed: events.at(close)?.data?.reason?.kind === 'completed' }
   }
 
   /** #114 S5: the index of the first `turn/end` at or after `from`, or undefined while the turn is open. */
-  function turnEndIndex(events: readonly (SessionEventLike | undefined)[], from: number): number | undefined {
+  function turnEndIndex(events: IndexedEvents<SessionEventLike | undefined>, from: number): number | undefined {
     for (let index = from; index < events.length; index++) {
-      if (events[index]?.type === 'turn/end') return index
+      if (events.at(index)?.type === 'turn/end') return index
     }
     return undefined
   }
@@ -5634,9 +6937,9 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
    * @param from - first index not yet searched (starts at the pre-steer log length).
    * @returns the index, or undefined while the steer is still unconsumed.
    */
-  function consumptionIndex(events: readonly (SessionEventLike | undefined)[], taskId: string, from: number): number | undefined {
+  function consumptionIndex(events: IndexedEvents<SessionEventLike | undefined>, taskId: string, from: number): number | undefined {
     for (let index = from; index < events.length; index++) {
-      const event = events[index]
+      const event = events.at(index)
       if (event?.type !== 'user/message') continue
       const first = event.data?.content?.find(block => block.type === 'text' && typeof block.text === 'string')
       if (STEER_HEADER.exec(first?.text ?? '')?.[1] === taskId) return index
@@ -5651,9 +6954,9 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
    * answers with the last thing it said. '' when no message has text.
    * @param end - exclusive upper bound (default: the whole log).
    */
-  function latestAssistantText(events: readonly (SessionEventLike | undefined)[], floor: number, end: number = events.length): string {
+  function latestAssistantText(events: IndexedEvents<SessionEventLike | undefined>, floor: number, end: number = events.length): string {
     for (let index = end - 1; index >= floor; index--) {
-      const event = events[index]
+      const event = events.at(index)
       if (event === undefined || event.type !== 'assistant/message') continue
       const content = event.data?.message?.content
       if (content === undefined) continue

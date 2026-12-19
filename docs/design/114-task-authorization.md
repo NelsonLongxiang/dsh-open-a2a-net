@@ -325,8 +325,8 @@ interface Settler {
 - **归属锚点 = steer 被消费的事件**，而不是"投递时目标忙不忙"。DSH 把 steer 投给正在运行的 turn 时，
   会在该 turn 的**下一步**消费它，未必排到下一个 turn；所以"目标忙 → 跳过当前 final"会吞掉真正的答复。
   如果之后再没有 final，就会走 flush 超时的占位路径（`index.ts:2178`），**不产出回执**。（评审 @8a961dc P2）
-  - 消费点：steer 落成目标 Session 的一条 `user/message` 事件（`src/invariant.ts:15-17`：relay 消息即普通
-    `user/message`），正文以 wire 面写入的头部 `[A2A direct] (task <id>)` 开头（`wire.ts:621`）。waiter 记下自己的
+  - 消费点：steer 落成目标 Session 的一条 `user/message` 事件（relay 消息即普通 `user/message`，源为
+    `plugin/a2a`、`form: relay`；原 `src/invariant.ts` 空伴生插件已随 #1451 删除），正文以 wire 面写入的头部 `[A2A direct] (task <id>)` 开头（`wire.ts:621`）。waiter 记下自己的
     `taskId`，在 `sessionEventsOf(agent)` 中定位**带该头部的那条 `user/message`**，其下标即该 waiter 的
     `consumedAt`。注意：今天的 `probeConsumption`（`index.ts:2041-2048`）只读 `agent.status`，**不看事件**，
     S5 需要新增这一定位，而不是复用探针。

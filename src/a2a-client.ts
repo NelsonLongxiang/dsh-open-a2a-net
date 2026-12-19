@@ -13,6 +13,7 @@ import { RECEIPT_RETRYABLE, RECEIPT_NOT_INSERTED, RECEIPT_CONFIRMED, RECEIPT_PRE
 import { verifyCard, type CardRejection } from './card.ts'
 import { MAX_ROUTE_BODY_BYTES, WIRE_ERROR_PAYLOAD_TOO_LARGE, withinRouteBodyCap } from './transport-caps.ts'
 import type { A2aPeerCard, A2aRouteResult } from './types.ts'
+import type { WireHandoffPayload } from './task-delegation.ts'
 
 /** One-shot delayed callback returning its disposer. */
 export type A2aSchedule = (callback: () => void, delayMs: number) => () => void
@@ -38,7 +39,7 @@ export interface A2aClientOptions {
   /**
    * Zone handle stamped as `X-A2A-Caller` on card GETs (gh#7 G1): peers
    * serve the FULL card only to named callers — anonymous fetchers get the
-   * minimal discovery card without sessionTeams/teamMemberships/lanIp.
+   * minimal discovery card without sessionTeams/lanIp.
    * Empty omits the header (anonymous posture).
    */
   readonly cardCaller: string
@@ -105,6 +106,8 @@ type WireRoute = {
   readonly consumed?: unknown
   readonly error?: unknown
   readonly code?: unknown
+  readonly handoff_code?: unknown
+  readonly handoff_accepted?: unknown
   readonly task_id?: unknown
   readonly context_id?: unknown
   readonly task_status?: unknown
@@ -292,10 +295,12 @@ export class A2aClient {
     callbackAddress?: string,
     guard?: string,
     cancelTaskId?: string,
+    handoff?: WireHandoffPayload,
   ): Promise<A2aRouteResult> {
     const args: Record<string, unknown> = { team, message, caller_session: callerSession ?? this.options.sessionId }
     if (contextId !== undefined) args.context_id = contextId
     if (cancelTaskId !== undefined) args.cancel_task_id = cancelTaskId
+    if (handoff !== undefined) args.handoff = handoff
     // wait:false asks the peer to steer and answer delivered immediately —
     // the async half of the receipt contract for cross-host long tasks.
     if (asyncMode) args.wait = false
@@ -399,7 +404,7 @@ export class A2aClient {
       return failure
     }
     if (raw.error !== undefined && raw.error !== null) {
-      const failure: { ok: false; error: string; code?: number; acceptance?:'unknown';task_id?:string;refusal?:CapacityRefusal;capacityRefusals?:number } = {
+      const failure: { ok: false; error: string; code?: number; handoffCode?: string; acceptance?:'unknown';task_id?:string;refusal?:CapacityRefusal;capacityRefusals?:number } = {
         ok: false,
         error: typeof raw.error === 'string' ? raw.error : JSON.stringify(raw.error),
       }
@@ -408,6 +413,7 @@ export class A2aClient {
       // #713 A2: the refusal is rebuilt from a strict decode, its text local; a count-only result keeps its count (#747 R1).
       else{const refusal=parseCapacityRefusal(raw.refusal);if(refusal){failure.refusal=refusal;failure.error=capacityRefusalNote(refusal)}else{const counted=parseCapacityCount(raw.capacityRefusals);if(counted!==undefined)failure.capacityRefusals=counted}}
       if (typeof raw.code === 'number') failure.code = raw.code
+      if (typeof raw.handoff_code === 'string' && raw.handoff_code !== '') failure.handoffCode = raw.handoff_code
       return failure
     }
     // The delivered shape (wait:false): no result member — the reply rides
@@ -442,6 +448,7 @@ export class A2aClient {
         ...(wireText(raw.delivered_to) !== '' ? { deliveredTo: wireText(raw.delivered_to) } : {}),
         ...(bridge !== undefined ? { bridge } : {}),
         ...(raw.receipt === 'none' || raw.receipt === 'routed' || raw.receipt === 'mailbox' ? { receipt: raw.receipt } : {}),
+        ...(raw.handoff_accepted === true ? { handoffAccepted: true as const } : {}),
         ...(settlementRefused ? { settlementRefused: true as const } : {}),
       }
     }

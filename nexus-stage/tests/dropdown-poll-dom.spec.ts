@@ -23,7 +23,7 @@ function removals(root: Element, fn: () => void): Node[] {
 
 describe('#802: a poll does not close a dropdown the person has open', () => {
   it('the owner panel seat select keeps focus and stays mounted across polls; closing the panel still rebuilds', async () => {
-    const v = bench({ ownerSettingsRead: async () => ({ ok: true, seatNames: {}, teamJoinAllowlist: [], teamScopeInfo: true, announce: true }), ownerSettingsWrite: async () => ({ ok: true }) })
+    const v = bench({ ownerSettingsRead: async () => ({ ok: true, seatNames: {}, teamJoinAllowlist: [], teamScope: true, announce: true }), ownerSettingsWrite: async () => ({ ok: true }) })
     ;(v.root.querySelector('.wb-owner-btn') as HTMLButtonElement).click()
     await vi.waitFor(() => expect(v.root.querySelector('[aria-label="选择命名的本机会话"]')).not.toBeNull())
     const select = v.root.querySelector<HTMLSelectElement>('[aria-label="选择命名的本机会话"]')!
@@ -37,7 +37,7 @@ describe('#802: a poll does not close a dropdown the person has open', () => {
   })
 
   it('a typed seat name keeps its input focused across a poll', async () => {
-    const v = bench({ ownerSettingsRead: async () => ({ ok: true, seatNames: {}, teamJoinAllowlist: [], teamScopeInfo: true, announce: true }), ownerSettingsWrite: async () => ({ ok: true }) })
+    const v = bench({ ownerSettingsRead: async () => ({ ok: true, seatNames: {}, teamJoinAllowlist: [], teamScope: true, announce: true }), ownerSettingsWrite: async () => ({ ok: true }) })
     ;(v.root.querySelector('.wb-owner-btn') as HTMLButtonElement).click()
     await vi.waitFor(() => expect(v.root.querySelector('[aria-label="人工席位名"]')).not.toBeNull())
     const input = v.root.querySelector<HTMLInputElement>('[aria-label="人工席位名"]')!

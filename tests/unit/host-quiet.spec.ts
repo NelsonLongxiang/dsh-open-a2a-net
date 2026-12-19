@@ -3,7 +3,7 @@
  * Covers non-observer member access, strict field allowlist, zero leakage of tokens/config/other-team session content,
  * three-zero counting semantics, and end-to-end plugin wiring.
  */
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -25,6 +25,25 @@ import {
   type HostQuietAgent,
   type HostQuietSnapshot,
 } from '../../src/tools/host-quiet.ts'
+
+// A plugin booted with `superagent: true` otherwise starts this machine's `ygl-trees db init` and does not wait for it: when
+// this file runs alone it outlives the run and creates the run's ygl home again after the global teardown removed it.
+vi.mock('../../src/superagent/host/ygl-home.ts', async importOriginal => {
+  const actual = await importOriginal<typeof import('../../src/superagent/host/ygl-home.ts')>()
+  return { ...actual, ensureTeamYglHome: async () => 'present', ensureTeamYglProject: async () => 'present',
+    startWhenYglKnown: (start: () => void, d: Parameters<typeof actual.startWhenYglKnown>[1]) => actual.startWhenYglKnown(start, { ...d, read: async () => '0.126.0' }) }
+})
+const yglSpawns = vi.hoisted(() => [] as string[])
+vi.mock('node:child_process', async importOriginal => {
+  const actual = await importOriginal<typeof import('node:child_process')>()
+  const execFile = (...args: Parameters<typeof actual.execFile>) => {
+    const command = [args[0], ...(Array.isArray(args[1]) ? args[1] : [])].join(' ')
+    if (command.includes('ygl-trees')) yglSpawns.push(command)
+    return actual.execFile(...args)
+  }
+  return { ...actual, default: { ...actual, execFile }, execFile }
+})
+afterEach(() => { expect(yglSpawns.splice(0), 'this file must start no ygl-trees process').toEqual([]) })
 
 const id8 = (id: string): string => {
   const bare = id.replace(/^session-/, '')
@@ -194,6 +213,41 @@ describe('a2a_host_quiet (#1048)', () => {
     })
   })
 
+  it('excludes answered and acknowledged ledger rows from queued even when the target session inbox is empty (#1048 / #1050 r4 Q2-Q3)', () => {
+    const s1 = 'session-5555eeee00000001'
+    const emptyRoots = new Map<string, HostQuietAgent>([
+      [s1, { id: s1, status: 'idle', inbox: { nextTurn: [], nextStep: [] } }],
+    ])
+    const team = `host/${id8(s1)}`
+    const snapshot = (ledgerRows: readonly QueueRow[]) => buildHostQuietSnapshot({
+      liveRoots: emptyRoots,
+      id8,
+      sessionTeamOf: () => team,
+      ledgerRows: () => ledgerRows,
+      inFlightCount: () => 0,
+      now: () => new Date('2026-12-06T00:00:00.000Z'),
+    })
+
+    // Answered-only row on an empty-inbox session must report queued: 0 (pins Q2 without inbox max() masking)
+    expect(snapshot([
+      { taskId: 'ans-1', team, peer: 'http://p', status: 'pending', direction: 'inbound', receiptExpected: true, answeredAt: 1 },
+    ]).queued).toBe(0)
+
+    // Acknowledged-only row on an empty-inbox session must report queued: 0 (pins Q3 without inbox max() masking)
+    expect(snapshot([
+      { taskId: 'ack-1', team, peer: 'http://p', status: 'pending', direction: 'inbound', receiptExpected: true, acknowledgedAt: 1 },
+    ]).queued).toBe(0)
+
+    // Both answered and acknowledged together still report queued: 0, while a live pending control row reports queued: 1
+    expect(snapshot([
+      { taskId: 'ans-2', team, peer: 'http://p', status: 'pending', direction: 'inbound', receiptExpected: true, answeredAt: 1 },
+      { taskId: 'ack-2', team, peer: 'http://p', status: 'pending', direction: 'inbound', receiptExpected: true, acknowledgedAt: 1 },
+    ]).queued).toBe(0)
+    expect(snapshot([
+      { taskId: 'live-1', team, peer: 'http://p', status: 'pending', direction: 'inbound', receiptExpected: true },
+    ]).queued).toBe(1)
+  })
+
   it('allows non-observer members (and observers) at RoleTools and tool execution, while refusing unjoined non-members', async () => {
     // RoleTools policy: non-observer member and observer may call and see a2a_host_quiet; router/builder keep their allowlists
     expect(roleToolRefusal('member', 'a2a_host_quiet')).toBeUndefined()
@@ -325,6 +379,53 @@ describe('a2a_host_quiet (#1048)', () => {
     expect(text).not.toContain(otherId)
 
     await expect(tool!.execute({}, execAs(unjoinedId))).rejects.toThrow('你被禁止使用 a2a 网络')
+  })
+
+  it('counts one pending ledger row once with two same-team sessions through plugin apply() (gh#1048 gap 2)', async () => {
+    const firstId = 'session-1a1a1a1a00000001'
+    const secondId = 'session-2b2b2b2b00000002'
+    const agents = [firstId, secondId].map(id => ({ id, status: 'idle', inbox: { nextTurn: [], nextStep: [] } }) as unknown as Agent)
+
+    class FakeAgentsService extends Service {
+      readonly list: Agent[] = agents
+      constructor(ctx: Context) { super(ctx, 'agents') }
+      requireInitiator(): Agent { throw new Error('no initiator in this fiber') }
+      roots(): Agent[] { return this.list }
+      get(id: Agent['id']): Agent | undefined { return this.list.find(a => a.id === id) }
+    }
+
+    // Both sessions are on one team, and each answers to its own `<team>/<id8>` face: a row names at most one of them.
+    const row = (taskId: string, addressed: string, deliveredTo?: string) => ({
+      taskId, team: addressed, ...(deliveredTo !== undefined ? { deliveredTo } : {}), peer: 'http://peer.invalid',
+      startedAt: Date.now(), status: 'pending', direction: 'inbound', receiptExpected: true,
+    })
+    const first = `pair/${id8(firstId)}`
+    // The three shapes a delivery books: to the session's own face; to the bare team or a canvas team, delivered to one
+    // member; and to a canvas team no live session has taken.
+    const cases = [
+      [row('direct', first)],
+      [row('bare', 'pair', first)],
+      [row('canvas', 'pair/canvas/Ops@abcd1234', first)],
+      [row('waiting', 'pair/canvas/Ops@abcd1234')],
+    ]
+    for (const rows of cases) {
+      const ctx = new Context()
+      await ctx.plugin(SystemPrompt)
+      await ctx.plugin(ToolRuntime)
+      await ctx.plugin(TimerService)
+      await ctx.plugin(FakeAgentsService)
+      const home = mkdtempSync(join(tmpdir(), 'a2a-host-quiet-pair-'))
+      mkdirSync(join(home, 'a2a'), { recursive: true })
+      writeFileSync(join(home, 'a2a', 'joined.json'), JSON.stringify({ sessions: [firstId, secondId] }), 'utf8')
+      writeFileSync(join(home, 'a2a', 'tasks.json'), JSON.stringify({ version: 1, tasks: rows, archived: [] }), 'utf8')
+      apply(ctx, { dshHome: home, session: 'pair', team: 'pair', sessionNodes: true, apiKey: 'secret-control-api-key', peers: [], delegates: [], cardTtlMs: 172_800_000 })
+      for (const agent of agents) ctx.emit('agent/created', { agent })
+
+      const exec = { signal: new AbortController().signal, agent: { id: firstId } } as unknown as ToolRunContext
+      const out = await ctx.tools.get('a2a_host_quiet')!.execute({}, exec) as HostQuietSnapshot
+      expect(out.sessions).toBe(2)
+      expect(out.queued, rows[0]!.taskId).toBe(1)
+    }
   })
 
   it('keeps TaskLedger strictly read-only on overdue pending rows without mutating memory or rewriting tasks.json', () => {

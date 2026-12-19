@@ -25,6 +25,7 @@ import { createCliHomePicker, type CliHomeOptions } from './cli-home-picker'
 import { createMemberProvenancePicker, type ProvenanceChoice } from './member-provenance-picker'
 import { createRailTabs } from './wb-rail'
 import { createSuperagentPane, type SaState, type SuperagentPaneDeps } from './wb-superagent'
+import { createHostPairingsPanel, type HostPairingsDeps, type HostPairingsPanel } from './wb-host-pairings'
 import { createReceiverRecovery, type RecoveryJson } from './request-recovery-panel'
 import { DIRECTORY_FILTERS, learnLogTitle, loadLogTitles, renderDirectory, type DirFilter } from './wb-directory'
 import { ledgerFacts, renderLedger as paintLedger } from './wb-ledger'
@@ -97,6 +98,7 @@ export interface PeerOrgRow {
 
 /** One session row from /state `sessions` (live or cold joined). */
 export interface SessionRow {
+  readonly accepting?: boolean
   readonly memberRef?: string
   /** #650: the agent preset a live local session runs (absent when unknown). */
   readonly preset?: string
@@ -111,8 +113,7 @@ export interface SessionRow {
   readonly live?: boolean
   /** Final scoped assembly lacks at least one registered node section (#174). */
   readonly nodePromptMissing?: boolean
-  readonly teams?: readonly string[]
-  /** Canvas teams this session is a member of (0.6.6 roster annotation). */
+  /** Canvas teams this session is a member of (0.6.6). */
   readonly canvasTeams?: readonly string[]
 }
 
@@ -126,7 +127,6 @@ export interface RemoteRow {
   readonly via?: string
   readonly workspace?: string
   readonly legacy?: boolean
-  readonly teams?: readonly string[]
   /** Canvas teams on this host that carry this remote handle as a member. */
   readonly canvasTeams?: readonly string[]
 }
@@ -197,7 +197,6 @@ export interface StateBody {
   readonly peerOrg?: readonly PeerOrgRow[]
   /** Production feedback 2026-11-14: the board's 协作提示 (parsed tolerantly by scope-hints-chip.ts). */
   readonly scopeHints?: unknown
-  readonly registry?: { teams?: ReadonlyArray<{ team: string; members: readonly string[]; live?: number }> }
   readonly archivedCount?: number
   /** Settled-archive split by verdict (the receipt outcome vocabulary — 'completed' | 'rejected' | 'failed' | … | 'abandoned' — or 'unclassified'). */
   readonly archivedSplit?: Readonly<Record<string, number>>
@@ -222,9 +221,10 @@ export interface WorkbenchDeps {
   /** gh#41 fleet planning: each tracked peer's published canvas org. */
   peerOrg?: readonly PeerOrgRow[]
   /** gh#34: read the owner three-key panel state (GET /__dsh_a2a/owner-settings). */
-  ownerSettingsRead?(): Promise<{ ok: boolean; seatNames?: Record<string, string>; teamJoinAllowlist?: string[]; teamScope?: boolean; teamScopeInfo?: boolean; announce?: boolean; announceRestartPending?: boolean; error?: string }>
+  ownerSettingsRead?(): Promise<{ ok: boolean; seatNames?: Record<string, string>; teamScope?: boolean; announce?: boolean; announceRestartPending?: boolean; error?: string }>
   /** gh#34: write owner panel changes; true on success (POST the same face). */
-  ownerSettingsWrite?(changes: { seatNames?: Record<string, string>; teamJoinAllowlist?: string[]; teamScope?: boolean; announce?: boolean }): Promise<{ ok: boolean; restartNeeded?: boolean; error?: string }>
+  memberAccept?(id: string, accepting: boolean): Promise<{ ok: boolean; error?: string }>
+  ownerSettingsWrite?(changes: { seatNames?: Record<string, string>; teamScope?: boolean; announce?: boolean }): Promise<{ ok: boolean; restartNeeded?: boolean; error?: string }>
   /** Same-origin browser-owner request-recovery grant/revoke, never a peer proxy. */
   requestRecovery?(body: RecoveryJson): Promise<RecoveryJson>
   /** gh#41 fleet planning: regulate a REMOTE peer's canvas team (this host
@@ -271,6 +271,8 @@ export interface WorkbenchDeps {
   }
   /** superagent v4 PR-E: the 团队 tab's writes (POST /__dsh_a2a/superagent). Optional — without it the tab never shows. */
   superagent?: SuperagentPaneDeps
+  /** #838 S2e: browser-owner host-pairing panel (GET/POST /__dsh_a2a/pair). Optional — omitted when absent. */
+  hostPairings?: HostPairingsDeps
 }
 
 /** Display name for one node: session title, then team, then label. */
@@ -323,6 +325,8 @@ export interface Workbench {
   update(state: StateBody | null): void
   /** Feed one GET /__dsh_a2a/superagent poll: null when the host runs no superagent team (the 团队 tab hides). */
   updateSuperagent(state: SaState | null): void
+  /** #838 S2e: refresh the browser-owner host-pairing panel (GET /__dsh_a2a/pair) and sync the 主机 tab badge. */
+  refreshHostPairings(): Promise<void>
   /** Current stage mode: the board while the canvas face is up, else data. */
   readonly mode: () => WorkbenchMode
   /** Focus a target: 'board' converges on canvas mode (no-op while the
@@ -403,12 +407,12 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
   title.appendChild(versionBadge)
   header.appendChild(title)
   // gh#34 owner three-key panel: the header gear opens the inspector panel
-  // (teamJoinAllowlist / teamScope / announce) — 远程建联三件不再翻配置文件。
+  // (teamScope / announce) — 远程建联三件不再翻配置文件。
   const ownerBtn = el('button', 'wb-icon-btn wb-owner-btn')
   ownerBtn.type = 'button'
   ownerBtn.dataset.testid = 'wb-owner-btn'
   ownerBtn.setAttribute('aria-label', '主人设置')
-  ownerBtn.title = '主人设置：席位名 / 入网白名单 / 可见性 / 发布'
+  ownerBtn.title = '主人设置：席位名 / 可见性 / 发布'
   ownerBtn.textContent = '⚙'
   ownerBtn.addEventListener('click', () => { ownerPanelOpen = !ownerPanelOpen; if (!ownerPanelOpen) recoveryOwner?.invalidate(); renderOwnerPanel() })
   header.appendChild(ownerBtn)
@@ -432,7 +436,12 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
   // Rail tabs (2026-10-23, wb-rail): one panel per pane, each with its own
   // scroll. Panes are created once and re-parented between tab panels
   // (canvas mode) and the stage stack (data mode).
-  const railTabs = createRailTabs(SECTION_DEFS, { onChange: () => syncRecoveryView() })
+  const railTabs = createRailTabs(SECTION_DEFS, {
+    onChange: key => {
+      syncRecoveryView()
+      if (key === 'hosts') void refreshHostPairings()
+    },
+  })
   const rail = railTabs.root
 
   const directoryBody = el('div', 'wb-directory')
@@ -478,8 +487,23 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
   const ledgerPane = el('section', 'wb-pane')
   const activityPane = el('section', 'wb-pane')
   const planPane = el('section', 'wb-pane')
-  // gh#20 W-C: the host rail pane (one row per tracked peer).
+  // gh#20 W-C: the host rail pane (one row per tracked peer), plus #838 S2e browser-owner host-pairings panel below it.
   const hostsPane = el('section', 'wb-pane')
+  const hostsList = el('div', 'wb-hosts-list')
+  hostsPane.appendChild(hostsList)
+  let hostPairingsPanel: HostPairingsPanel | undefined
+  if (deps.hostPairings !== undefined) {
+    const rawHostPairings = deps.hostPairings
+    hostPairingsPanel = createHostPairingsPanel({
+      ...rawHostPairings,
+      now: rawHostPairings.now ?? deps.now,
+      onChange: () => {
+        rawHostPairings.onChange?.()
+        updateHostsBadge()
+      },
+    })
+    hostsPane.appendChild(hostPairingsPanel.root)
+  }
   // superagent v4 PR-E: the 团队 pane, shown only while the host answers a superagent state.
   const superagentPane = deps.superagent === undefined ? undefined : createSuperagentPane(deps.superagent)
   let teamOn = false
@@ -635,10 +659,37 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
    * peer's published version chip. Clicking drills down: the peer chat
    * drawer (remote log entry) rides the existing face.
    */
-  function renderHosts(): void {
-    const pane = clear(hostsPane)
+  function updateHostsBadge(): void {
+    const waiting = hostPairingsPanel?.waiting() ?? 0
     if (last === null) {
-      railTabs.setBadge('hosts', '')
+      railTabs.setBadge('hosts', waiting > 0 ? `待确认 ${String(waiting)}` : '', waiting > 0 ? 'warn' : undefined)
+      return
+    }
+    const peers = last.peers ?? []
+    const peerPart = peers.length > 0 ? `${String(peers.filter(row => row.link === 'linked').length)}/${String(peers.length)}` : ''
+    if (waiting > 0) {
+      railTabs.setBadge('hosts', peerPart !== '' ? `${peerPart} · 待确认 ${String(waiting)}` : `待确认 ${String(waiting)}`, 'warn')
+    } else {
+      railTabs.setBadge('hosts', peerPart)
+    }
+  }
+
+  let hostPairingsBusy = false
+  async function refreshHostPairings(): Promise<void> {
+    if (hostPairingsPanel === undefined || hostPairingsBusy) return
+    hostPairingsBusy = true
+    try {
+      await hostPairingsPanel.refresh()
+    } finally {
+      hostPairingsBusy = false
+      updateHostsBadge()
+    }
+  }
+
+  function renderHosts(): void {
+    const pane = clear(hostsList)
+    if (last === null) {
+      updateHostsBadge()
       return
     }
     const now = deps.now()
@@ -646,7 +697,7 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
       const rank = (row: { link?: string }): number => row.link === 'linked' ? 0 : 1
       return rank(a) - rank(b) || (b.score ?? 0) - (a.score ?? 0)
     })
-    railTabs.setBadge('hosts', peers.length > 0 ? `${peers.filter(row => row.link === 'linked').length}/${peers.length}` : '')
+    updateHostsBadge()
     if (peers.length === 0) {
       pane.appendChild(el('div', 'wb-nodelist-empty')).textContent = '暂无 tracked peer——配 peers 种子或等 referral 到达'
       return
@@ -897,7 +948,7 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
   let seatEditor: HTMLElement | undefined
   let ownerPanelOpen = false
   const recoveryOwner = deps.requestRecovery ? createReceiverRecovery(deps.requestRecovery, () => ownerPanelOpen) : undefined
-  let ownerState: { seatNames: Record<string, string>; teamJoinAllowlist: string[]; teamScope: boolean; announce: boolean; announceRestartPending: boolean } | null = null
+  let ownerState: { seatNames: Record<string, string>; teamScope: boolean; announce: boolean; announceRestartPending: boolean } | null = null
   function renderOwnerPanel(): void {
     renderInspector()
     if (!ownerPanelOpen) return
@@ -907,8 +958,7 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
       seatEditor = undefined
       ownerState = {
         seatNames: result.seatNames ?? {},
-        teamJoinAllowlist: result.teamJoinAllowlist ?? [],
-        teamScope: (result.teamScope ?? result.teamScopeInfo) !== false,
+        teamScope: result.teamScope !== false,
         announce: result.announce === true,
         announceRestartPending: result.announceRestartPending === true,
       }
@@ -948,40 +998,7 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
       return { ok: false, error: result?.error ?? '保存失败' }
     })
     card.appendChild(seatEditor)
-    // ① 入网白名单（精确团队名增删）
-    const alHead = el('div', 'wb-side-head')
-    alHead.textContent = '入网白名单（精确团队名）'
-    card.appendChild(alHead)
-    for (const name of st.teamJoinAllowlist) {
-      const row = el('div', 'wb-member-row')
-      row.appendChild(el('span', 'wb-member-label')).textContent = name
-      const del = el('button', 'wb-member-remove')
-      del.type = 'button'
-      del.textContent = '移除'
-      del.addEventListener('click', () => {
-        void deps.ownerSettingsWrite?.({ teamJoinAllowlist: st.teamJoinAllowlist.filter(n => n !== name) }).then(() => renderOwnerPanel())
-      })
-      row.appendChild(del)
-      card.appendChild(row)
-    }
-    const addForm = el('div', 'wb-member-add')
-    const input = el('input', 'wb-member-manual')
-    input.type = 'text'
-    input.placeholder = 'dsh/团队名（精确，无通配）'
-    input.setAttribute('aria-label', '新增白名单团队名')
-    const addBtn = el('button', 'wb-member-submit')
-    addBtn.type = 'button'
-    addBtn.textContent = '加入'
-    const doAdd = (): void => {
-      const v = input.value.trim()
-      if (v === '' || st.teamJoinAllowlist.includes(v)) return
-      void deps.ownerSettingsWrite?.({ teamJoinAllowlist: [...st.teamJoinAllowlist, v] }).then(() => renderOwnerPanel())
-    }
-    addBtn.addEventListener('click', doAdd)
-    input.addEventListener('keydown', ev => { if (ev.key === 'Enter') doAdd() })
-    addForm.append(input, addBtn)
-    card.appendChild(addForm)
-    // ② 可见性开关 + 精度固化文案
+    // ① 可见性开关 + 精度固化文案
     const tsHead = el('div', 'wb-side-head')
     tsHead.textContent = '团队范围（teamScope）'
     card.appendChild(tsHead)
@@ -997,7 +1014,7 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
     const tsNote = el('div', 'wb-hint')
     tsNote.textContent = '一个开关管两件事（属主 2026-11-18）：目录只显示同队，路由也只允许发给同队。关上它，两件一起放开；入网（S3）与签名校验不受影响。'
     card.appendChild(tsNote)
-    // ③ 发布开关（重启生效）
+    // ② 发布开关（重启生效）
     const anHead = el('div', 'wb-side-head')
     anHead.textContent = '节点发布（announce）'
     card.appendChild(anHead)
@@ -1090,6 +1107,24 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
         label.textContent = member.remote === true ? member.id : (session !== undefined ? displayName(session) : member.id)
         label.title = member.cliHeld === true ? '本机持有，无需指定' : member.cliHome !== undefined ? (member.cliHome ?? 'home 未确定') : (member.team ?? member.id)
         row.appendChild(label)
+        if (member.remote !== true && session?.accepting !== undefined && deps.memberAccept !== undefined) {
+          const toggle = el('button', 'wb-member-submit')
+          toggle.type = 'button'
+          let accepting = session.accepting
+          const paint = () => { toggle.textContent = accepting ? '接单开启' : '接单关闭'; toggle.setAttribute('aria-pressed', String(accepting)) }
+          paint()
+          toggle.title = '关闭后仅允许属主发来新工作'
+          toggle.addEventListener('click', async () => {
+            toggle.disabled = true
+            try {
+              const result = await deps.memberAccept!(session.id, !accepting)
+              if (result.ok) { accepting = !accepting; paint() }
+              else toggle.title = result.error ?? '保存失败'
+            } catch { toggle.title = '保存失败' }
+            finally { toggle.disabled = false }
+          })
+          row.appendChild(toggle)
+        }
         const remove = el('button', 'wb-member-remove')
         remove.type = 'button'
         remove.textContent = '移除'
@@ -1444,7 +1479,9 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
       syncMode()
       return
     }
+    const wasSelected = railTabs.selected() === key
     railTabs.select(key)
+    if (key === 'hosts' && wasSelected) void refreshHostPairings()
   }
 
   function updateSuperagent(state: SaState | null): void {
@@ -1463,5 +1500,6 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
     recoveryOwner?.invalidate()
   }
   update(null)
-  return { root, update, updateSuperagent, mode: () => mode, selectTab, openNodeChat, dispose, openDecision: (cardId: string) => { if (superagentPane === undefined) return; selectTab('team'); superagentPane.focusDecision(cardId) } }
+  if (railTabs.selected() === 'hosts') void refreshHostPairings()
+  return { root, update, updateSuperagent, refreshHostPairings, mode: () => mode, selectTab, openNodeChat, dispose, openDecision: (cardId: string) => { if (superagentPane === undefined) return; selectTab('team'); superagentPane.focusDecision(cardId) } }
 }

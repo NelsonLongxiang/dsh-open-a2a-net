@@ -8,10 +8,15 @@
  * the deposit card face.
  */
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
+import { spawn } from 'node:child_process'
 import { generateKeyPairSync } from 'node:crypto'
-import { bootNode, reservePort } from './harness.ts'
+import { writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { mkdtempSync } from '../temp-dirs.ts'
+import { bootNode, cliEnv, reservePort, signedCliDepositAction } from './harness.ts'
 // These legacy wire/discovery/fault cases test their named seam, not team admission; production-scope tests stay on the harness default.
-const LEGACY_OPEN_SCOPE = { teamScopeRouting: false, teamScopeInfo: false } as const
+const LEGACY_OPEN_SCOPE = { teamScope: false } as const
 import { signCard } from '../../src/card.ts'
 
 const { privateKey } = generateKeyPairSync('ed25519')
@@ -78,12 +83,12 @@ describe('gh#45 CLI household registration (end-to-end)', () => {
       // (The mailbox proof is the inbox content below — the async wrapper
       // text varies by delivery tier.)
       // ⑥ the inbox readout carries the mail.
-      const inbox = await post(`${a.baseUrl}/__dsh_a2a/cli-deposit`, { action: 'inbox', handle: HANDLE })
+      const inbox = await post(`${a.baseUrl}/__dsh_a2a/cli-deposit`, signedCliDepositAction(privateKey, 'inbox', HANDLE))
       expect(inbox.body.ok).toBe(true)
       expect(JSON.stringify(inbox.body.mail)).toContain('all green')
       expect(JSON.stringify(inbox.body.mail)).toContain('未验证（claim-mismatch）')
       // ⑦ revoke: the card face 404s and the sessionTeams row is gone.
-      expect((await post(`${a.baseUrl}/__dsh_a2a/cli-deposit`, { action: 'revoke', handle: HANDLE })).body.ok).toBe(true)
+      expect((await post(`${a.baseUrl}/__dsh_a2a/cli-deposit`, signedCliDepositAction(privateKey, 'revoke', HANDLE))).body.ok).toBe(true)
       expect((await globalThis.fetch(`${a.baseUrl}/a2a/cli/${encodeURIComponent(HANDLE)}/.well-known/agent-card.json`)).status).toBe(404)
     } finally {
       await a.dispose()
@@ -104,6 +109,47 @@ describe('gh#45 CLI household registration (end-to-end)', () => {
       const window = row.expiresAt - row.depositedAt
       expect(window).toBe(4 * 60 * 60 * 1000)
       expect(row.expiresAt - Date.now()).toBeLessThanOrEqual(4 * 60 * 60 * 1000)
+    } finally {
+      await a.dispose()
+    }
+  }, 30_000)
+
+  it('shipped CLI signs inbox and revoke against a real host, while unsigned requests return an upgrade hint', async () => {
+    const a = await bootNode({ name: 'A', session: 'mesh-gh45-cli-sig', team: 'dsh', sessionNodes: true })
+    try {
+      const dep = await post(`${a.baseUrl}/__dsh_a2a/cli-deposit`, { action: 'publish', card: cliCard() })
+      expect(dep.body.ok).toBe(true)
+
+      const unsignedInbox = await post(`${a.baseUrl}/__dsh_a2a/cli-deposit`, { action: 'inbox', handle: HANDLE })
+      expect(unsignedInbox.body).toMatchObject({ ok: false, code: 'cli-signature-required' })
+      expect(String(unsignedInbox.body.error)).toContain('upgrade')
+
+      const cliHome = mkdtempSync(join(tmpdir(), 'gh45-cli-sig-'))
+      writeFileSync(join(cliHome, 'cli.json'), JSON.stringify({
+        name: 'ops-cli',
+        uuid: 'a1b2c3d4e5f60718',
+        handle: HANDLE,
+        home: a.baseUrl,
+        privateKeyPem: privateKey.export({ format: 'pem', type: 'pkcs8' }),
+      }), { mode: 0o600 })
+
+      const runCli = (args: string[]) => new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve, reject) => {
+        const child = spawn(process.execPath, [join(process.cwd(), 'cli/a2a.mjs'), ...args], { env: cliEnv(cliHome) })
+        let stdout = '', stderr = ''
+        child.stdout.on('data', c => { stdout += String(c) })
+        child.stderr.on('data', c => { stderr += String(c) })
+        child.on('error', reject)
+        child.on('close', code => resolve({ code, stdout, stderr }))
+      })
+
+      const inbox = await runCli(['inbox', '--json'])
+      expect(inbox.code, inbox.stderr).toBe(0)
+      expect(JSON.parse(inbox.stdout)).toEqual([])
+
+      const revoke = await runCli(['revoke'])
+      expect(revoke.code, revoke.stderr).toBe(0)
+      expect(revoke.stdout).toContain('[revoke] deregistered')
+      expect((await globalThis.fetch(`${a.baseUrl}/a2a/cli/${encodeURIComponent(HANDLE)}/.well-known/agent-card.json`)).status).toBe(404)
     } finally {
       await a.dispose()
     }

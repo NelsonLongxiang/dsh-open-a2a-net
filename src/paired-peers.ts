@@ -1,0 +1,385 @@
+/**
+ * #838 Slice 2a, third piece, and the record #952 P1 describes (docs/design/952-host-pairing-and-origin-claim-convergence.md
+ * §2.1): the hosts this one is paired with, in `<dsh-home>/a2a/paired-peers.json`, mode 0600, replaced by temp file and
+ * rename. A record's `id` is the `pairId` of the proposal it came from, so a pending proposal needs no new field.
+ *
+ * Storage only. Nothing calls this module yet: no route, no configuration, no inbound verification reads it. It does NOT
+ * establish trust — it keeps what a caller says the owner confirmed, so the confirmation has to happen before `add`.
+ *
+ * What it does hold to:
+ * - a revoked record is a tombstone: it is not removed by `unpair`, and only a pairing the owner confirmed again replaces it;
+ * - a pinned key is never updated in place: another key for a known host is refused until that record is unpaired or revoked;
+ * - a file that cannot be read or parsed, has another version, or holds a row that does not check out reads as `unreadable`,
+ *   never as empty — an empty answer would forget the tombstones — and is not overwritten.
+ *
+ * One writer process: each change reads the file and replaces it in one synchronous step.
+ * @module @nelsonlongxiang/dsh-open-a2a-net/paired-peers
+ */
+import { randomBytes } from 'node:crypto'
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { dirname } from 'node:path'
+import { canvasOwnerFingerprint } from './canvas-id.ts'
+import { sameHostUrl } from './live-net-config.ts'
+import { hostKeyFingerprint } from './pair-intake.ts'
+import { blueprintHttpUrl, type NetworkSettings } from './superagent/host/staffing.ts'
+
+export const PAIRED_PEERS_VERSION = 1
+/** A full book refuses a newcomer; dropping an old row could drop a tombstone. */
+export const PAIRED_PEERS_MAX = 256
+export const PAIRED_AUDIENCES_MAX = 8
+export const PAIRED_CLAIM_CHANGES_MAX = 8
+export const PAIRED_TEXT_MAX = 128
+
+export interface PairedClaimChange {
+  readonly peerUrl: string
+  /** Previous `originClaimByPeer[peerUrl]` value before pairing (`null` when absent). */
+  readonly from: string | null
+  /** Value written by this pairing; rollback only reverts when live config still equals `to`. */
+  readonly to: string
+}
+
+export interface PairedNetworkDelta {
+  /** Peer URLs newly added to `peers` by this pairing (not pre-existing). */
+  readonly addedPeers?: readonly string[]
+  /** Audience URLs newly added to `originClaimAudiences` by this pairing (not pre-existing). */
+  readonly addedAudiences?: readonly string[]
+  /** `originClaimByPeer` entries written by this pairing, with before/after values. */
+  readonly claimByPeerChanges?: readonly PairedClaimChange[]
+}
+
+export interface PairedNetworkRollbackSkip {
+  readonly kind: 'peer' | 'audience' | 'claimByPeer'
+  readonly value: string
+  readonly reason: 'absent' | 'changed' | 'in-use-by-active-pair' | 'referenced-by-claim-map'
+}
+
+export type PairNetworkPatch = Partial<Pick<NetworkSettings, 'peers' | 'originClaimAudiences' | 'originClaimByPeer'>>
+
+export interface PairedNetworkRollbackPlan {
+  readonly patch: PairNetworkPatch
+  readonly restorePatch: PairNetworkPatch
+  readonly removedPeers: readonly string[]
+  readonly removedAudiences: readonly string[]
+  readonly restoredClaimByPeer: readonly { readonly peerUrl: string; readonly restoredTo: string | null }[]
+  readonly skipped: readonly PairedNetworkRollbackSkip[]
+}
+
+export interface PairedPeer {
+  /** `pair_<16 hex>`: the proposal this record came from. */
+  readonly id: string
+  readonly name: string
+  readonly baseUrl: string
+  readonly team: string
+  /** Pinned base64 SPKI ed25519 public key. */
+  readonly publicKey: string
+  /** The 8-hex canvas owner fingerprint of that key, for display; the pin is the key itself. */
+  readonly fingerprint: string
+  readonly audiences: readonly string[]
+  readonly pairedAt: string
+  readonly revokedAt: string | null
+  /** #838 S2d: optional net network-config delta applied by this pairing, for opt-in rollback on unpair/revoke. */
+  readonly appliedNetwork?: PairedNetworkDelta
+}
+
+export type PairedInput = Pick<PairedPeer, 'id' | 'name' | 'baseUrl' | 'team' | 'publicKey' | 'audiences' | 'appliedNetwork'>
+
+/** What this host holds about a caller's address. `unreadable` must be treated as refusal, not as `none`. */
+export type PairedLookup =
+  | { readonly state: 'active' | 'revoked'; readonly peer: PairedPeer }
+  | { readonly state: 'none' | 'unreadable' }
+
+export type PairedRefusal = 'input' | 'exists' | 'revoked' | 'full' | 'unknown' | 'unreadable'
+export type PairedResult = { readonly ok: true; readonly peer: PairedPeer } | { readonly ok: false; readonly reason: PairedRefusal }
+
+const refuse = (reason: PairedRefusal): PairedResult => ({ ok: false, reason })
+const text = (value: unknown): value is string => typeof value === 'string' && value.trim() !== '' && value.length <= PAIRED_TEXT_MAX
+const time = (value: unknown): value is string => typeof value === 'string' && !Number.isNaN(Date.parse(value))
+const ALLOWED_DELTA_KEYS = new Set(['addedPeers', 'addedAudiences', 'claimByPeerChanges'])
+const ALLOWED_CLAIM_CHANGE_KEYS = new Set(['peerUrl', 'from', 'to'])
+
+const uniqueHostUrls = (items: unknown, max: number): items is readonly string[] => {
+  if (!Array.isArray(items) || items.length > max) return false
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i]
+    if (!blueprintHttpUrl(item)) return false
+    for (let j = 0; j < i; j++) if (sameHostUrl(items[j] as string, item)) return false
+  }
+  return true
+}
+
+const validNetworkDelta = (value: unknown): value is PairedNetworkDelta | undefined => {
+  if (value === undefined) return true
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false
+  const keys = Object.keys(value)
+  if (keys.some(k => !ALLOWED_DELTA_KEYS.has(k))) return false
+  const d = value as Partial<PairedNetworkDelta>
+  if (d.addedPeers !== undefined && !uniqueHostUrls(d.addedPeers, PAIRED_AUDIENCES_MAX)) return false
+  if (d.addedAudiences !== undefined && !uniqueHostUrls(d.addedAudiences, PAIRED_AUDIENCES_MAX)) return false
+  if (d.claimByPeerChanges !== undefined) {
+    if (!Array.isArray(d.claimByPeerChanges) || d.claimByPeerChanges.length > PAIRED_CLAIM_CHANGES_MAX) return false
+    for (let i = 0; i < d.claimByPeerChanges.length; i++) {
+      const c = d.claimByPeerChanges[i] as Partial<PairedClaimChange> | null
+      if (c === null || typeof c !== 'object' || Array.isArray(c)) return false
+      if (Object.keys(c).some(k => !ALLOWED_CLAIM_CHANGE_KEYS.has(k))) return false
+      if (!blueprintHttpUrl(c.peerUrl) || !blueprintHttpUrl(c.to)) return false
+      if (c.from !== null && !blueprintHttpUrl(c.from)) return false
+      for (let j = 0; j < i; j++) {
+        if (sameHostUrl((d.claimByPeerChanges[j] as PairedClaimChange).peerUrl, c.peerUrl)) return false
+      }
+    }
+  }
+  return true
+}
+
+const cloneNetworkDelta = (delta: PairedNetworkDelta | undefined): PairedNetworkDelta | undefined => {
+  if (delta === undefined) return undefined
+  const addedPeers = delta.addedPeers !== undefined && delta.addedPeers.length > 0 ? [...delta.addedPeers] : undefined
+  const addedAudiences = delta.addedAudiences !== undefined && delta.addedAudiences.length > 0 ? [...delta.addedAudiences] : undefined
+  const claimByPeerChanges = delta.claimByPeerChanges !== undefined && delta.claimByPeerChanges.length > 0
+    ? delta.claimByPeerChanges.map(c => ({ peerUrl: c.peerUrl, from: c.from, to: c.to }))
+    : undefined
+  if (addedPeers === undefined && addedAudiences === undefined && claimByPeerChanges === undefined) return undefined
+  return {
+    ...(addedPeers !== undefined ? { addedPeers } : {}),
+    ...(addedAudiences !== undefined ? { addedAudiences } : {}),
+    ...(claimByPeerChanges !== undefined ? { claimByPeerChanges } : {}),
+  }
+}
+
+/** #838 S2d: compute the net network-config delta introduced by one pairing write (omitting pre-existing entries). */
+export function computePairedNetworkDelta(
+  before: Pick<NetworkSettings, 'peers' | 'originClaimAudiences' | 'originClaimByPeer'>,
+  after: Pick<NetworkSettings, 'peers' | 'originClaimAudiences' | 'originClaimByPeer'>,
+): PairedNetworkDelta | undefined {
+  const addedPeers = after.peers.filter(url => !before.peers.some(prev => sameHostUrl(prev, url)))
+  const addedAudiences = after.originClaimAudiences.filter(aud => !before.originClaimAudiences.some(prev => sameHostUrl(prev, aud)))
+  const claimByPeerChanges: PairedClaimChange[] = []
+  for (const [peerUrl, to] of Object.entries(after.originClaimByPeer)) {
+    const prev = before.originClaimByPeer[peerUrl]
+    if (prev === undefined || !sameHostUrl(prev, to)) {
+      claimByPeerChanges.push({ peerUrl, from: prev ?? null, to })
+    }
+  }
+  return cloneNetworkDelta({
+    ...(addedPeers.length > 0 ? { addedPeers } : {}),
+    ...(addedAudiences.length > 0 ? { addedAudiences } : {}),
+    ...(claimByPeerChanges.length > 0 ? { claimByPeerChanges } : {}),
+  })
+}
+
+/**
+ * #838 S2d: plan a safe, fail-closed inverse network patch for rolling back one pairing's `appliedNetwork`.
+ * Never removes pre-existing config, never clobbers entries manually edited after pairing, and never removes
+ * peers/audiences still referenced by remaining `originClaimByPeer` entries or other active pairings.
+ */
+export function planPairedNetworkRollback(
+  delta: PairedNetworkDelta | undefined,
+  current: Pick<NetworkSettings, 'peers' | 'originClaimAudiences' | 'originClaimByPeer'>,
+  otherActivePeers: readonly PairedPeer[],
+): PairedNetworkRollbackPlan {
+  if (delta === undefined) {
+    return { patch: {}, restorePatch: {}, removedPeers: [], removedAudiences: [], restoredClaimByPeer: [], skipped: [] }
+  }
+  const skipped: PairedNetworkRollbackSkip[] = []
+  const restoredClaimByPeer: { readonly peerUrl: string; readonly restoredTo: string | null }[] = []
+  const removedAudiences: string[] = []
+  const removedPeers: string[] = []
+
+  // Step 1: revert originClaimByPeer entries ONLY when the live value still matches what this pairing wrote.
+  const nextClaimByPeer: Record<string, string> = { ...current.originClaimByPeer }
+  let claimChanged = false
+  for (const change of delta.claimByPeerChanges ?? []) {
+    const liveKey = Object.keys(nextClaimByPeer).find(k => sameHostUrl(k, change.peerUrl))
+    const liveValue = liveKey === undefined ? undefined : nextClaimByPeer[liveKey]
+    if (liveKey === undefined || liveValue === undefined) {
+      skipped.push({ kind: 'claimByPeer', value: change.peerUrl, reason: 'absent' })
+      continue
+    }
+    if (!sameHostUrl(liveValue, change.to)) {
+      skipped.push({ kind: 'claimByPeer', value: change.peerUrl, reason: 'changed' })
+      continue
+    }
+    if (change.from === null) delete nextClaimByPeer[liveKey]
+    else nextClaimByPeer[liveKey] = change.from
+    claimChanged = true
+    restoredClaimByPeer.push({ peerUrl: change.peerUrl, restoredTo: change.from })
+  }
+
+  // Step 2: remove added audiences not owned by any other active pairing.
+  const otherAudiences = otherActivePeers.flatMap(peer => peer.appliedNetwork?.addedAudiences ?? [])
+  let nextAudiences = [...current.originClaimAudiences]
+  for (const aud of delta.addedAudiences ?? []) {
+    if (!nextAudiences.some(existing => sameHostUrl(existing, aud))) {
+      skipped.push({ kind: 'audience', value: aud, reason: 'absent' })
+      continue
+    }
+    if (otherAudiences.some(other => sameHostUrl(other, aud))) {
+      skipped.push({ kind: 'audience', value: aud, reason: 'in-use-by-active-pair' })
+      continue
+    }
+    nextAudiences = nextAudiences.filter(existing => !sameHostUrl(existing, aud))
+    removedAudiences.push(aud)
+  }
+
+  // Step 3: remove added peers not referenced by remaining originClaimByPeer entries or other active pairings.
+  const remainingClaimKeys = Object.keys(nextClaimByPeer)
+  const otherPeerUrls = otherActivePeers.flatMap(peer => [peer.baseUrl, ...(peer.appliedNetwork?.addedPeers ?? [])])
+  let nextPeers = [...current.peers]
+  for (const url of delta.addedPeers ?? []) {
+    if (!nextPeers.some(existing => sameHostUrl(existing, url))) {
+      skipped.push({ kind: 'peer', value: url, reason: 'absent' })
+      continue
+    }
+    if (remainingClaimKeys.some(claimKey => sameHostUrl(claimKey, url))) {
+      skipped.push({ kind: 'peer', value: url, reason: 'referenced-by-claim-map' })
+      continue
+    }
+    if (otherPeerUrls.some(other => sameHostUrl(other, url))) {
+      skipped.push({ kind: 'peer', value: url, reason: 'in-use-by-active-pair' })
+      continue
+    }
+    nextPeers = nextPeers.filter(existing => !sameHostUrl(existing, url))
+    removedPeers.push(url)
+  }
+
+  const patch: PairNetworkPatch = {
+    ...(removedPeers.length > 0 ? { peers: nextPeers } : {}),
+    ...(removedAudiences.length > 0 ? { originClaimAudiences: nextAudiences } : {}),
+    ...(claimChanged ? { originClaimByPeer: nextClaimByPeer } : {}),
+  }
+  const restorePatch: PairNetworkPatch = {
+    ...(removedPeers.length > 0 ? { peers: [...current.peers] } : {}),
+    ...(removedAudiences.length > 0 ? { originClaimAudiences: [...current.originClaimAudiences] } : {}),
+    ...(claimChanged ? { originClaimByPeer: { ...current.originClaimByPeer } } : {}),
+  }
+  return { patch, restorePatch, removedPeers, removedAudiences, restoredClaimByPeer, skipped }
+}
+
+const validInput = (r: Partial<PairedInput>): boolean =>
+  typeof r.id === 'string' && /^pair_[0-9a-f]{16}$/.test(r.id) && text(r.name) && text(r.team)
+  && blueprintHttpUrl(r.baseUrl) && typeof r.publicKey === 'string' && hostKeyFingerprint(r.publicKey) !== undefined
+  && Array.isArray(r.audiences) && r.audiences.length <= PAIRED_AUDIENCES_MAX && r.audiences.every(a => blueprintHttpUrl(a))
+  && validNetworkDelta(r.appliedNetwork)
+
+const validRow = (row: unknown): row is PairedPeer => {
+  const r = row as Partial<PairedPeer> | null
+  return r !== null && typeof r === 'object' && validInput(r) && r.fingerprint === canvasOwnerFingerprint(r.publicKey)
+    && time(r.pairedAt) && (r.revokedAt === null || time(r.revokedAt))
+}
+
+/** Same ed25519 key, however its base64 is written. */
+const sameKey = (a: string, b: string): boolean => hostKeyFingerprint(a) === hostKeyFingerprint(b)
+
+export class PairedPeers {
+  /**
+   * @param path `<dsh-home>/a2a/paired-peers.json`
+   * @param now this host's clock, epoch milliseconds
+   */
+  constructor(private readonly path: string, private readonly now: () => number = () => Date.now()) {}
+
+  /** Every record, tombstones included; undefined when the file cannot be trusted. A missing file is an empty book. */
+  list(): readonly PairedPeer[] | undefined {
+    let raw: string
+    try { raw = readFileSync(this.path, 'utf8') } catch (error) {
+      return (error as NodeJS.ErrnoException).code === 'ENOENT' ? [] : undefined
+    }
+    try {
+      const book = JSON.parse(raw) as { version?: unknown; peers?: unknown } | null
+      if (book?.version !== PAIRED_PEERS_VERSION || !Array.isArray(book.peers) || !book.peers.every(validRow)) return undefined
+      return book.peers as PairedPeer[]
+    } catch { return undefined }
+  }
+
+  /**
+   * What is held for a caller's address (same origin and mount path). A tombstone wins over any other row for it.
+   * @param url the address the caller states
+   */
+  lookup(url: string): PairedLookup {
+    const rows = this.list()
+    if (rows === undefined) return { state: 'unreadable' }
+    const held = rows.filter(row => sameHostUrl(row.baseUrl, url))
+    const dead = held.find(row => row.revokedAt !== null)
+    if (dead !== undefined) return { state: 'revoked', peer: dead }
+    return held[0] === undefined ? { state: 'none' } : { state: 'active', peer: held[0] }
+  }
+
+  /** Whether `id` is currently held as an active (non-revoked) pairing; unreadable files fail closed (false). */
+  isActive(id: string): boolean {
+    const rows = this.list()
+    if (rows === undefined) return false
+    return rows.some(row => row.id === id && row.revokedAt === null)
+  }
+
+  /**
+   * Keep one pairing the owner confirmed. A host is known by its address or by its key: either one already held refuses.
+   * A disk failure throws and changes nothing.
+   * @param input what was confirmed
+   * @param options `replaceRevoked`: the owner has confirmed this pairing anew, so the tombstones it matches are cleared
+   */
+  add(input: PairedInput, options: { readonly replaceRevoked?: boolean } = {}): PairedResult {
+    if (!validInput(input)) return refuse('input')
+    const rows = this.list()
+    if (rows === undefined) return refuse('unreadable')
+    const matches = (row: PairedPeer): boolean => sameHostUrl(row.baseUrl, input.baseUrl) || sameKey(row.publicKey, input.publicKey)
+    if (rows.some(row => row.id === input.id || (row.revokedAt === null && matches(row)))) return refuse('exists')
+    if (options.replaceRevoked !== true && rows.some(matches)) return refuse('revoked')
+    const kept = rows.filter(row => !matches(row))
+    if (kept.length >= PAIRED_PEERS_MAX) return refuse('full')
+    const appliedNetwork = cloneNetworkDelta(input.appliedNetwork)
+    const peer: PairedPeer = {
+      id: input.id, name: input.name, baseUrl: input.baseUrl, team: input.team, publicKey: input.publicKey,
+      fingerprint: canvasOwnerFingerprint(input.publicKey), audiences: [...input.audiences],
+      pairedAt: new Date(this.now()).toISOString(), revokedAt: null,
+      ...(appliedNetwork !== undefined ? { appliedNetwork } : {}),
+    }
+    this.save([...kept, peer])
+    return { ok: true, peer }
+  }
+
+  /**
+   * Break the link for safety: the record stays as a tombstone. Revoking again keeps the first time.
+   * @param id the record
+   * @param options `clearAppliedNetwork`: strip the stored network undo delta once rolled back so later retries never double-revert
+   */
+  revoke(id: string, options: { readonly clearAppliedNetwork?: boolean } = {}): PairedResult {
+    const rows = this.list()
+    if (rows === undefined) return refuse('unreadable')
+    const found = rows.find(row => row.id === id)
+    if (found === undefined) return refuse('unknown')
+    const clearDelta = options.clearAppliedNetwork === true
+    if (found.revokedAt !== null) {
+      if (!clearDelta || found.appliedNetwork === undefined) return { ok: true, peer: found }
+      const { appliedNetwork: _dropped, ...rest } = found
+      this.save(rows.map(row => row === found ? rest : row))
+      return { ok: true, peer: rest }
+    }
+    const { appliedNetwork, ...base } = found
+    const peer: PairedPeer = {
+      ...base,
+      revokedAt: new Date(this.now()).toISOString(),
+      ...(!clearDelta && appliedNetwork !== undefined ? { appliedNetwork } : {}),
+    }
+    this.save(rows.map(row => row === found ? peer : row))
+    return { ok: true, peer }
+  }
+
+  /**
+   * Take an active record away (a migration rollback): the host reads as never paired. A tombstone is refused.
+   * @param id the record
+   */
+  unpair(id: string): PairedResult {
+    const rows = this.list()
+    if (rows === undefined) return refuse('unreadable')
+    const found = rows.find(row => row.id === id)
+    if (found === undefined) return refuse('unknown')
+    if (found.revokedAt !== null) return refuse('revoked')
+    this.save(rows.filter(row => row !== found))
+    return { ok: true, peer: found }
+  }
+
+  private save(peers: readonly PairedPeer[]): void {
+    mkdirSync(dirname(this.path), { recursive: true })
+    const tmp = `${this.path}.${String(process.pid)}.${randomBytes(6).toString('hex')}.tmp`
+    try { writeFileSync(tmp, JSON.stringify({ version: PAIRED_PEERS_VERSION, peers }), { mode: 0o600, flag: 'wx' }); renameSync(tmp, this.path) } finally { rmSync(tmp, { force: true }) }
+  }
+}

@@ -479,6 +479,33 @@ describe('PR-C1: executor restart recovery', () => {
 })
 
 describe('PR-C2: remote members and served teams are judged by pinned keys', () => {
+  it('#1472 refuses new assignment and input at the member host while honoring lifecycle notices', async () => {
+    const { SuperagentHost } = await import('../../src/superagent/host/index.ts')
+    const sent: string[] = []
+    const key = 'MCowBQYDK2VwAyEA' + 'A'.repeat(44)
+    let accepting = true
+    const h = new SuperagentHost({
+      home: mkdtempSync(join(tmpdir(), 'member-accept-remote-')),
+      logger: { info: () => {}, warn: () => {} },
+      deliverToSession: (_id, text) => { sent.push(text); return true },
+      interval: () => () => {},
+      localSessionOf: id => id === 'dsh/cccccccc' ? 'session-c' : undefined,
+      memberAccepting: () => accepting,
+    })
+    try {
+      expect(h.serveTeam({ url: 'http://127.0.0.1:8', key }, ['session-c'], () => true)).toEqual({ ok: true })
+      expect(h.assignedWork('assign', 'dsh/cccccccc', key, 'initial')).toEqual({ ok: true })
+      accepting = false
+      expect(h.assignedWork('assign', 'dsh/cccccccc', key, 'new work')).toMatchObject({ ok: false, code: 'member-accept' })
+      expect(h.assignedWork('input', 'dsh/cccccccc', key, 'new input')).toMatchObject({ ok: false, code: 'member-accept' })
+      expect(h.assignedWork('stop', 'dsh/cccccccc', key, 'stop notice')).toEqual({ ok: true })
+      expect(h.assignedWork('reply', 'dsh/cccccccc', key, 'reply notice')).toEqual({ ok: true })
+      expect(sent).toEqual(['initial', 'stop notice', 'reply notice'])
+      accepting = true
+      expect(h.assignedWork('input', 'dsh/cccccccc', key, 'again')).toEqual({ ok: true })
+    } finally { await h.stop() }
+  })
+
   const KEY_B = 'MCowBQYDK2VwAyEA' + 'B'.repeat(44), KEY_A = 'MCowBQYDK2VwAyEA' + 'A'.repeat(44), KEY_E = 'MCowBQYDK2VwAyEA' + 'E'.repeat(44)
   it('remote members are the canvas team\'s remote slots (keys pinned there); the served team is pinned by its action; both survive a reload', async () => {
     const { SuperagentHost } = await import('../../src/superagent/host/index.ts')
@@ -543,9 +570,12 @@ describe('acceptance item 9: an agent\'s message cannot end a ticket through its
 
       // A person says to drop it after the agent: the member may end it.
       const agentAgain = { id: 'agent-stop-2', source: 'workbench', threads: [{ source: 'workbench', id: asked.thread }], actor: { source: 'workbench', id: 'a-bot' }, human: false, at: new Date().toISOString(), text: '停', meta: {} }
+      // #1142: the member takes the last Input card in; only then does the next one go out.
+      h.memberClaimed('session-m')
       h.engine.receive(agentAgain as never)
       await vi.waitFor(async () => { expect(await reached(ticketId, 'agent-stop-2')()).toBe(true) }, { timeout: 5000 })
       expect(h.report('session-m', { state: 'dropped', summary: 'x' })).toMatchObject({ ok: false, code: 'agent-cannot-end' })
+      h.memberClaimed('session-m')
       const person = h.request('确实不用做了', asked.thread) as { triggerId: string }
       await vi.waitFor(async () => { expect(await reached(ticketId, person.triggerId)()).toBe(true) }, { timeout: 5000 })
       expect(h.report('session-m', { state: 'dropped', summary: '属主确认不用做' })).toMatchObject({ ok: true })
@@ -651,7 +681,7 @@ describe('a member\'s turn: silent ends, failures, handoffs and stale reports', 
     try {
       const one = m.accept('第一', '一')
       await vi.waitFor(() => { expect(m.cards('[superagent assignment]')).toHaveLength(1) })
-      const tools = new RoleTools({ roleOf: id => id === 'session-a' ? 'member' : undefined, haltedOf: id => m.h.haltedOf(id), agentOf: () => undefined, logger: { warn: () => {} } })
+      const tools = new RoleTools({ roleOf: id => id === 'session-a' ? 'member' : undefined, haltedOf: id => m.h.haltedOf(id), agentOf: id => id === 'session-a' ? { id } : undefined, logger: { warn: () => {} } })
       const member = { id: 'session-a' } as never
       expect(tools.guard('write', member)).toBeUndefined()
       m.h.engine.stopTicket(one.ticket, 'owner stop')
@@ -661,6 +691,11 @@ describe('a member\'s turn: silent ends, failures, handoffs and stale reports', 
       // Only report and acknowledgement run: every other tool, other a2a_* ones included, is refused with the ticket named.
       expect(tools.guard('a2a_ticket_ack', member)).toBeUndefined()
       for (const name of ['a2a_route', 'a2a_file_fetch', 'a2a_outbound_request', 'a2a_ticket_request', 'a2a_ticket_handback']) expect(tools.guard(name, member), name).toContain(one.ticket)
+      // #1274: the run_code transport passes, its own session and a subagent's, so a code-mode seat can still report; every
+      // call it makes comes back through this guard and is judged as above.
+      expect(tools.guard('run_code', member)).toBeUndefined()
+      expect(tools.guard('run_code', { id: 'sub-1', session: { header: { parentSession: 'session-a' } } } as never)).toBeUndefined()
+      expect(tools.guard('write', { id: 'sub-1', session: { header: { parentSession: 'session-a' } } } as never)).toContain(one.ticket)
       running = false
       m.h.memberIdle('session-a')
       expect(tools.guard('write', member)).toBeUndefined()
@@ -791,11 +826,13 @@ describe('a member\'s turn: silent ends, failures, handoffs and stale reports', 
     } finally { await m.h.stop() }
   })
 
-  it('a failed turn fails the ticket for a person; a passing failure goes on after a backoff', async () => {
-    const m = await team()
+  it.each([true, false])('a failed turn fails the ticket for a person; a passing failure goes on after a backoff (accepting=%s)', async accepting => {
+    let on = true
+    const m = await team({ memberAccepting: () => on })
     try {
       const one = m.accept('第一', '一')
       await vi.waitFor(() => { expect(m.cards('[superagent assignment]')).toHaveLength(1) })
+      on = accepting
       vi.useFakeTimers({ toFake: ['setTimeout'] })
       m.h.memberFailed('session-a', new Error('429 rate limit'))
       m.h.memberIdle('session-a') // the idle that follows a failure ends nothing while the retry waits
@@ -844,7 +881,40 @@ describe('ops loop: members work in repositories; a ticket accepted for one runs
     } finally { await h.stop() }
   })
 
-  it('an Input that arrives during a delivery goes out right after it', async () => {
+  it('paused: an Input held on a running ticket goes out once the team resumes (redeliver)', async () => {
+    const { SuperagentHost } = await import('../../src/superagent/host/index.ts')
+    const { routeItem } = await import('../../src/superagent/host/tools.ts')
+    const home = mkdtempSync(join(tmpdir(), 'sa-redeliver-'))
+    const sent: Array<[string, string]> = []
+    const h = new SuperagentHost({ canvasTeam: canvasOf(['session-r', 'session-a']), home, logger: { info: () => {}, warn: () => {} }, deliverToSession: (id, text) => { sent.push([id, text]); return true }, interval: () => () => {} })
+    expect(h.saveSettings({ canvas: 'team', router: 'session-r' }, () => true)).toMatchObject({ ok: true })
+    h.start()
+    const inputs = (): string[] => sent.filter(([id, t]) => id === 'session-a' && t.startsWith('[superagent input]')).map(([, t]) => t)
+    const settle = (): Promise<void> => new Promise(resolve => setTimeout(resolve, 30))
+    try {
+      const first = h.request('第一张') as { triggerId: string; thread: string }
+      h.pass()
+      const one = routeItem(h, { trigger_id: first.triggerId, kind: 'accept', title: '一', scope: 's', reason: 'r' }) as { ticket_id: string }
+      await vi.waitFor(() => { expect(h.executor.bindingOf('session-a')?.ticketId).toBe(one.ticket_id) })
+      expect(h.saveSettings({ paused: true }, () => true)).toMatchObject({ ok: true })
+      const extra = h.request('暂停时的补充', first.thread) as { ok: boolean; triggerId: string }
+      expect(extra).toMatchObject({ ok: true })
+      await settle()
+      // Held: nothing reaches the member while the team is paused, and the Input stays undelivered on the running ticket.
+      expect(inputs()).toHaveLength(0)
+      expect(h.store.tickets.get(one.ticket_id)!.undelivered).toHaveLength(1)
+      expect(h.store.tickets.get(one.ticket_id)!.assignments.at(-1)!.state).toBe('running')
+      // Resuming relaunches, and the relaunch sends what the running ticket held (redeliver), once.
+      expect(h.saveSettings({ paused: false }, () => true)).toMatchObject({ ok: true })
+      await vi.waitFor(() => { expect(inputs()).toHaveLength(1) })
+      expect(inputs()[0]).toContain(extra.triggerId)
+      expect(h.store.tickets.get(one.ticket_id)!.undelivered).toEqual([])
+      await settle()
+      expect(inputs()).toHaveLength(1)
+    } finally { await h.stop() }
+  })
+
+  it('an Input that arrives during a delivery goes out once the member takes the first card in (#1142)', async () => {
     const { SuperagentHost } = await import('../../src/superagent/host/index.ts')
     const { routeItem } = await import('../../src/superagent/host/tools.ts')
     const home = mkdtempSync(join(tmpdir(), 'sa-again-'))
@@ -868,6 +938,9 @@ describe('ops loop: members work in repositories; a ticket accepted for one runs
       const two = h.request('补充乙', first.thread) as { triggerId: string }
       await new Promise(resolve => setTimeout(resolve, 20))
       release!(true)
+      await new Promise(resolve => setTimeout(resolve, 20))
+      expect(sent.some(t => t.startsWith('[superagent input]') && t.includes(two.triggerId))).toBe(false)
+      h.memberClaimed('session-a')
       await vi.waitFor(() => { expect(sent.some(t => t.startsWith('[superagent input]') && t.includes(two.triggerId))).toBe(true) })
       expect(sent.filter(t => t.includes(one.triggerId))).toHaveLength(1)
     } finally { await h.stop() }

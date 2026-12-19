@@ -6,7 +6,7 @@
  */
 import { it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { generateKeyPairSync } from 'node:crypto'
-import { bootNode, ghostNode, mockGuiLogin, postJson, reservePort, tmpHome, type MeshNode } from './harness.ts'
+import { bootNode, ghostNode, mockGuiLogin, postJson, tmpHome, type MeshNode } from './harness.ts'
 import { seedCanvasHistory } from '../fixtures/canvas-history.ts'
 import { signCard } from '../../src/card.ts'
 import { signOriginClaim } from '../../src/origin-claim.ts'
@@ -35,7 +35,7 @@ it('F1: an unrelated bare legacy reference does not link a stranger host for int
   for (const legacy of [false, true]) {
     const { privateKey, card } = fixtureCard(); const d = await ghostNode(card)
     const home = legacy ? seedCanvasHistory(tmpHome(), [{ name: 'unrelated-old-link', members: ['dsh/bbbbbbbb'] }]) : tmpHome()
-    const a = await bootNode({ name: 'A', session: 'A', team: 'dsh', agentId: owner, port: await reservePort(), home, peers: [d.baseUrl], sessionNodes: true, superagent: true, cardCacheTtlMs: 3600000, remoteRowsTtlMs: 3600000 } as never)
+    const a = await bootNode({ name: 'A', session: 'A', team: 'dsh', agentId: owner, home, peers: [d.baseUrl], sessionNodes: true, superagent: true, cardCacheTtlMs: 3600000, remoteRowsTtlMs: 3600000 } as never)
     try {
       await readyTeam(a)
       await vi.waitFor(async () => { const rows = (await get(a, '/__dsh_a2a/state')).peers; expect(rows.find((p: any) => p.url === d.baseUrl)).toMatchObject({ verified: true }) }, { timeout: 10000 })
@@ -49,9 +49,7 @@ it('F1: an unrelated bare legacy reference does not link a stranger host for int
 
 it('F2: a bilaterally linked host whose current card no longer lists the caller is refused; listing it again lets it through', async () => {
   const { privateKey, card } = fixtureCard(); const d = await ghostNode(card)
-  const port = await reservePort(); const aUrl = 'http://127.0.0.1:' + port
-  card.peers = [aUrl]
-  const a = await bootNode({ name: 'A', session: 'A', team: 'dsh', agentId: owner, port, home: tmpHome(), peers: [d.baseUrl], sessionNodes: true, superagent: true, cardCacheTtlMs: 3600000, remoteRowsTtlMs: 3600000 } as never)
+  const a = await bootNode({ name: 'A', session: 'A', team: 'dsh', agentId: owner, home: tmpHome(), peers: [d.baseUrl], sessionNodes: true, superagent: true, cardCacheTtlMs: 3600000, remoteRowsTtlMs: 3600000, resolveConfig: (port: number) => { card.peers = ['http://127.0.0.1:' + port] } } as never)
   try {
     await readyTeam(a)
     await vi.waitFor(async () => { const rows = (await get(a, '/__dsh_a2a/state')).peers; expect(rows.find((p: any) => p.url === d.baseUrl)).toMatchObject({ verified: true, link: 'linked' }) }, { timeout: 10000 })

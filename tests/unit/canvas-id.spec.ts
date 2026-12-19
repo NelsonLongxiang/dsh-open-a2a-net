@@ -2,7 +2,7 @@
 import { mkdtempSync } from '../temp-dirs.ts'
 import { describe, expect, it } from 'vitest'
 import { createHash, generateKeyPairSync } from 'node:crypto'
-import { canvasOwnerFingerprint, qualifiedCanvasId, splitCanvasOwner, homeCanvasTeam } from '../../src/canvas-id.ts'
+import { ambiguousCanvasNext, canvasOwnerFingerprint, qualifiedCanvasId, splitCanvasOwner, homeCanvasTeam } from '../../src/canvas-id.ts'
 import { encodePublicKey } from '../../src/card.ts'
 
 describe('canvas owner ids', () => {
@@ -54,5 +54,14 @@ describe('canvas owner ids', () => {
     expect(store.list()).toContain('x@abcdef12')
     expect(splitCanvasOwner('dsh/canvas/x@abcdef12@0011aabb')).toEqual({ team: 'dsh/canvas/x@abcdef12', owner: '0011aabb' })
     expect(store.create('y@abcdef12')).toBeUndefined()
+  })
+})
+
+describe('#282 S2 ambiguousCanvasNext', () => {
+  it('asks a bare name to pick an owner, and does not ask an already qualified id to pick again', () => {
+    const bare = ambiguousCanvasNext('dsh/canvas/team'), qualified = ambiguousCanvasNext('dsh/canvas/team@0123abcd')
+    expect(bare).toContain('@<fp8>')
+    expect(qualified).not.toContain('@<fp8>')
+    expect(qualified).toContain('operator')
   })
 })

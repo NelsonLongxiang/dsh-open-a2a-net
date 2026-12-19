@@ -74,6 +74,41 @@ describe('T5-B: the idle sweep', () => {
     await m.h.stop(); await off.h.stop()
   })
 
+  it('#924: the executor state says whether the sweep can read self-check records, only while the sweep is on', async () => {
+    const bit = (m: { h: { state: (q: { only: string[] }) => Record<string, unknown> } }) => (m.h.state({ only: ['executor'] }).executor as { idleSweepReader?: boolean }).idleSweepReader
+    const off = await team({ rows: () => undefined })
+    expect(bit(off)).toBeUndefined()
+    const on = await team({ idleSweep: true, rows: () => [] })
+    expect(bit(on)).toBe(true)
+    const noReader = await team({ idleSweep: true, noReader: true })
+    expect(bit(noReader)).toBe(false)
+    let rows: Row[] | undefined
+    const checkOff = await team({ idleSweep: true, rows: () => rows })
+    expect(bit(checkOff)).toBe(false)
+    rows = []
+    expect(bit(checkOff)).toBe(true)
+    const throwing = await team({ idleSweep: true, rows: () => { throw new Error('boom') } })
+    expect(bit(throwing)).toBe(false)
+    await off.h.stop(); await on.h.stop(); await noReader.h.stop(); await checkOff.h.stop(); await throwing.h.stop()
+  })
+  it('#924: with no ticket held the router stands for the reader, and one failing member does not hide the others', async () => {
+    const m = await team({ idleSweep: true })
+    const d = (m.h as unknown as { d: { selfChecksOf: (id: string) => unknown } }).d
+    const asked: string[] = []
+    const bindings = (list: Array<{ member: string }>) => { vi.spyOn(m.h.executor, 'list').mockReturnValue(list as never) }
+    const bit = () => (m.h.state({ only: ['executor'] }).executor as { idleSweepReader?: boolean }).idleSweepReader
+    d.selfChecksOf = id => { asked.push(id); if (id === 'session-broken') throw new Error('boom'); return [] }
+    bindings([])
+    expect(bit()).toBe(true)
+    expect(asked).toEqual(['session-r'])
+    asked.length = 0
+    bindings([{ member: 'far@node' }, { member: 'session-broken' }, { member: 'session-m' }])
+    expect(bit()).toBe(true)
+    expect(asked).toEqual(['session-broken', 'session-m'])
+    vi.restoreAllMocks()
+    await m.h.stop()
+  })
+
   // #765 review X1–X4: only this Assignment's rows count, and only orphan / concluded rows are the latest word.
   it('X1: an orphan stop from before this Assignment is not this ticket\'s problem', async () => {
     const m = await team({ idleSweep: true, rows: () => [{ kind: 'orphan', conclusion: 'orphan', deadline: null, at: BEFORE }] })

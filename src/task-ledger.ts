@@ -20,6 +20,7 @@
  */
 
 import type { TaskAuthorization, SettlementReason } from './task-auth.ts'
+import { activeDelegationHolder, parseDelegations, validateCrossHostDelegation, validateLocalDelegation, type CrossHostDelegationInput, type DelegationResult, type LocalDelegationInput, type TaskDelegation } from './task-delegation.ts'
 import { existsSync, readFileSync } from 'node:fs'
 import { writeTaskLedger } from './task-ledger-persistence.ts'
 import { safeObservationCode } from './nudge-observability.ts'
@@ -30,7 +31,7 @@ import { parseReceiptOutbox, receiptBirth, receiptPayloadHash, receiptLaneMatche
 import { holdsRow, parseReceipt, RECEIPT_DISPOSITIONS, RECEIPT_OUTCOMES, type ReceiptDisposition, type ReceiptOutcomeV2 } from './receipt.ts'
 import { classifyConservationBlock, ConservationCounters, type ConservationVerdict } from './ledger-conservation.ts'
 import { CALLER_ENDED_PREFIX, TASK_CAP, ARCHIVE_CAP, SUMMARY_CAP, TASK_STALE_TTL_MS, TASK_ACKNOWLEDGED_TTL_MS, ARCHIVE_ENDS, ECHO_SUMMARY, ROUTING_FACT_CAP, SETTLEMENT_ID_CAP, SETTLEMENT_REFUSAL_CAP, withSender, withAuth, routingOf, birthFacts, withRouting, withSettledBy, parseRefusal, archivedEndedBy, WITHDRAWAL_RESULTS, isWithdrawalResult } from './task-ledger-rows.ts'
-import type { TaskRecord, ArchivedRecord, Sender, OutboundBirth, TaskLedgerOptions, ReceiptResolvedInfo, TaskLedgerSnapshot, SettlementRefusalRecord, SettlementJudge, AbandonResult, CancelledResult, ArchiveEnd } from './task-ledger-rows.ts'
+import type { TaskRecord, ArchivedRecord, Sender, OutboundBirth, TaskLedgerOptions, ReceiptResolvedInfo, TaskLedgerSnapshot, SettlementRefusalRecord, SettlementJudge, AbandonResult, CancelledResult, ArchiveEnd, DeliveryVoid, VoidActor, ReceiptReturnRow } from './task-ledger-rows.ts'
 export * from './task-ledger-rows.ts'
 
 
@@ -49,10 +50,13 @@ export class TaskLedger {
   private refusals: SettlementRefusalRecord[] = []
   /** #114 S4: every refusal ever noted (monotonic; survives the ring's bound). */
   private refusalsTotal = 0
+  /** #57 probe: lifetime counts of forwarded (CLI direct-forward) rows, persisted; never cut by the archive cap. */
+  private forwardCounts: ForwardCounts = { ...EMPTY_FORWARD_COUNTS }
   /** gh#154: lifetime conservation counters (persisted; never reset by cap trims or restarts) and the durable damage marker — the machinery lives in src/ledger-conservation.ts (R-mod); the ledger's seams delegate. */
   private readonly counters = new ConservationCounters()
   private readonly staleTtlMs: number
   private readonly acknowledgedTtlMs: number
+  private receiptReturns: ReceiptReturnRow[] = []
   private readonly archiveCap: number
   /** Injectable clock (option `now`). */
   private readonly now: () => number
@@ -63,7 +67,7 @@ export class TaskLedger {
   private deliveryRestoreError = false
   private dispatchReservations:Array<{taskId:string;fingerprint:string;createdAt:number}>=[]
   /** #eb6d20df: the owner's voids of orphan deliveries, the audit record (bounded). */
-  private deliveryVoids:Array<{taskId:string;sessionId:string;at:number;reason:string;by:'owner-browser'}>=[]
+  private deliveryVoids:DeliveryVoid[]=[]
   /** Reserve the caller's eventual owed slot before an asynchronous local or remote effect. Never replays a request. */
   reserveDispatch(taskId:string,fingerprint:string):void {
     if(this.deliveryRestoreError||this.counters.damaged)throw Error('damaged delivery ledger cannot reserve dispatch')
@@ -145,7 +149,8 @@ export class TaskLedger {
     const record=parseReceiptOutbox(input),row=this.tasks.find(r=>r.taskId===input.taskId)
     if(!record||!row||row.status!=='pending'||row.receiptExpected===false||!(row.direction==='inbound'||row.peer==='local')||receiptBirth(row,this.deliveryFor(row.taskId)?.callerKey)!==record.birth||record.sourceKey!==this.deliveryFor(row.taskId)?.callerKey)throw Error('receipt does not match pending task birth')
     if(!receiptLaneMatchesBirth(record,row))throw Error('receipt lane differs from original authenticated birth')
-    if((row.deliveredTo??row.team)!==record.authorTeam||(row.receiverSessionId!==undefined&&row.receiverSessionId!==record.authorId))throw Error('receipt author is not the original receiver')
+    const active=activeDelegationHolder(row)
+    if(active.holder!==record.authorTeam||(active.sessionId!==undefined&&active.sessionId!==record.authorId))throw Error('receipt author is not the current task holder')
     const target=row.auth?.receipt_target??row.sender?.id??(row.peer.startsWith('local:')?row.peer.slice(6):undefined)
     if(!target||target!==record.target||(record.contextId??'')!==(row.contextId??''))throw Error('receipt return target or conversation differs from original task')
     const old=this.receiptFor(record.taskId)
@@ -299,7 +304,7 @@ export class TaskLedger {
    * deliveries and reservations must stay under TASK_CAP. What holds each slot is listed (ids, target session, state,
    * times; never content), oldest first, at most `limit` rows; a delivery with no ledger row is marked orphaned.
    */
-  receiptCapacityState(limit=200):{cap:number;owed:number;retained:number;available:boolean;holders:Array<{taskId:string;kind:'owed'|'delivery'|'dispatch';sessionId?:string;state?:string;createdAt:number;releasesAt?:number;orphaned?:true}>;truncated:number;voids:{taskId:string;sessionId:string;at:number;reason:string;by:'owner-browser'}[]} {
+  receiptCapacityState(limit=200):{cap:number;owed:number;retained:number;available:boolean;holders:Array<{taskId:string;kind:'owed'|'delivery'|'dispatch';sessionId?:string;state?:string;createdAt:number;releasesAt?:number;orphaned?:true}>;truncated:number;voids:DeliveryVoid[]} {
     const now=this.now(),reserved=this.pendingDeliveryBirths()
     const owedRows=this.tasks.filter(t=>this.receiptRecords.some(r=>r.taskId===t.taskId))
     const holders:Array<{taskId:string;kind:'owed'|'delivery'|'dispatch';sessionId?:string;state?:string;createdAt:number;releasesAt?:number;orphaned?:true}>=[
@@ -319,11 +324,11 @@ export class TaskLedger {
     this.deliveries=this.deliveries.map(d=>{if(d.taskExpected!==true||!taskIds.has(d.taskId))return d;const {taskExpected:_settled,...rest}=d;return rest})
   }
   /**
-   * #eb6d20df: the owner voids orphan task deliveries from the browser (a mapping claimed or enqueued with no ledger or
+   * #eb6d20df: the owner voids orphan task deliveries (a mapping claimed or enqueued with no ledger or
    * archive row). Only ids that are orphans now are voided (state failed, so they stop holding the receipt-protected
    * gate); anything else is refused and left as it is. Each void is kept as an audit record.
    */
-  voidOrphanDeliveries(taskIds:readonly string[],reason:string):{voided:string[];refused:Array<{taskId:string;why:string}>} {
+  voidOrphanDeliveries(taskIds:readonly string[],reason:string,actor:VoidActor):{voided:string[];refused:Array<{taskId:string;why:string}>} {
     const voided:string[]=[],refused:Array<{taskId:string;why:string}>=[]
     const at=this.now()
     for(const taskId of new Set(taskIds)){
@@ -331,7 +336,7 @@ export class TaskLedger {
       if(row===undefined){refused.push({taskId,why:'no such delivery'});continue}
       if(!this.orphanDelivery(taskId)){refused.push({taskId,why:'not an orphan (it has a ledger or archive row, or is not a claimed/enqueued task delivery)'});continue}
       this.deliveries=this.deliveries.map(d=>d.taskId===taskId?{...d,state:'failed'}:d)
-      this.deliveryVoids=[...this.deliveryVoids,{taskId,sessionId:row.sessionId,at,reason,by:'owner-browser' as const}].slice(-200)
+      this.deliveryVoids=[...this.deliveryVoids,{taskId,sessionId:row.sessionId,at,reason,...actor}].slice(-200)
       voided.push(taskId)
     }
     if(voided.length>0)this.persist()
@@ -384,8 +389,13 @@ export class TaskLedger {
       ...birthFacts(peer, birth, team, sender, this.now(), this.warn),
       status: 'pending' as const,
     }, ...this.tasks]
+    if (this.noteForwardBirth(birth)) this.forwardCounts = { ...this.forwardCounts, dispatched: this.forwardCounts.dispatched + 1 }
     this.trimOwed()
     this.persist()
+  }
+
+  private noteForwardBirth(birth?: OutboundBirth): boolean {
+    return birth?.forwarded === true
   }
 
   track(taskId: string, team: string, peer: string, contextId?: string, brief?: string, sender?: Sender, birth?: OutboundBirth): void {
@@ -408,6 +418,7 @@ export class TaskLedger {
       ...birthFacts(peer, birth, team, sender, this.now(), this.warn),
       status: 'pending' as const,
     }, ...this.tasks]
+    if (this.noteForwardBirth(birth)) this.forwardCounts = { ...this.forwardCounts, dispatched: this.forwardCounts.dispatched + 1 }
     this.trimOwed()
     this.persist()
   }
@@ -425,7 +436,7 @@ export class TaskLedger {
    * @param from - the caller's receipt target (label or callback address).
    * @param contextId - the delivery's conversation id, kept for follow-up routes (empty omits it).
    */
-  trackInbound(taskId: string, team: string, from: string, contextId?: string, receiptExpected?: boolean, brief?: string, auth?: TaskAuthorization, deliveredTo?: string, receiverSessionId?: string, consumed?: boolean): void {
+  trackInbound(taskId: string, team: string, from: string, contextId?: string, receiptExpected?: boolean, brief?: string, auth?: TaskAuthorization, deliveredTo?: string, receiverSessionId?: string, consumed?: boolean, delegations?: readonly TaskDelegation[]): void {
     if (taskId === '') return
     this.sweep(this.now())
     if (this.tasks.some(entry => entry.taskId === taskId)) return
@@ -433,6 +444,8 @@ export class TaskLedger {
     if (this.deliveries.some(row => row.taskId === taskId && row.terminalRecorded === true)) return
     this.protectReceiptCapacity(taskId)
     this.counters.trackedTotal += 1
+    const boundedDeliveredTo = deliveredTo !== undefined && deliveredTo !== '' ? deliveredTo.slice(0, ROUTING_FACT_CAP) : undefined
+    const parsedDelegations = delegations !== undefined ? parseDelegations(delegations, boundedDeliveredTo, team, this.warn) : undefined
     this.tasks = [{
       taskId,
       team,
@@ -446,7 +459,8 @@ export class TaskLedger {
       ...(brief !== undefined && brief !== '' ? { brief } : {}),
       // #114 S2: frozen at birth; a replayed id never reaches here (first record wins above).
       ...(auth !== undefined ? { auth } : {}),
-      ...(deliveredTo !== undefined && deliveredTo !== '' ? { deliveredTo: deliveredTo.slice(0, ROUTING_FACT_CAP) } : {}),
+      ...(boundedDeliveredTo !== undefined ? { deliveredTo: boundedDeliveredTo } : {}),
+      ...(parsedDelegations !== undefined ? { delegations: parsedDelegations } : {}),
       status: 'pending' as const,
     }, ...this.tasks]
     this.trimOwed()
@@ -464,7 +478,7 @@ export class TaskLedger {
     if (taskId === ''||this.receiptRecords.some(r=>r.taskId===taskId)) return false
     this.sweep(this.now())
     const row = this.tasks.find(entry => entry.taskId === taskId)
-    if (row === undefined || !(row.direction === 'inbound' || row.peer === 'local') || row.status !== 'pending' || (row.deliveredTo ?? row.team) !== team) return false
+    if (row === undefined || !(row.direction === 'inbound' || row.peer === 'local') || row.status !== 'pending' || activeDelegationHolder(row).holder !== team) return false
     this.tasks = this.tasks.filter(entry => entry !== row)
     this.archiveSettled({
       taskId: row.taskId,
@@ -485,12 +499,62 @@ export class TaskLedger {
     return true
   }
 
-  /** Record an answer only from the local member that actually received this row; never settle or change counters. */
+  /** Record an answer only from the current local holder of this row; never settle or change counters. */
   markAnswered(taskId: string, target: string): boolean {
     const row = this.tasks.find(entry => entry.taskId === taskId)
-    if (row === undefined || !(row.direction === 'inbound' || row.peer === 'local') || (row.deliveredTo ?? row.team) !== target || row.answeredAt !== undefined) return false
+    if (row === undefined || !(row.direction === 'inbound' || row.peer === 'local') || activeDelegationHolder(row).holder !== target || row.answeredAt !== undefined) return false
     row.answeredAt = this.now()
     row.receiptDelivery='receipt-undelivered'
+    this.persist()
+    return true
+  }
+
+  /**
+   * #125 P2a: Explicitly hand off a pending local/inbound canvas task from its current active holder
+   * to a current member of the same canvas team. Appends one immutable hop to `row.delegations` and
+   * persists atomically; refuses with an explicit code without mutating on any violation.
+   */
+  delegateTask(taskId: string, input: LocalDelegationInput, canvasMembers: readonly string[]): DelegationResult {
+    this.sweep(this.now())
+    const row = this.tasks.find(entry => entry.taskId === taskId)
+    if (row !== undefined && this.receiptRecords.some(r => r.taskId === taskId)) {
+      return { ok: false, code: 'already-answered', error: 'task already has a reserved terminal receipt and cannot be handed off' }
+    }
+    const verdict = validateLocalDelegation(row, input, canvasMembers, this.now())
+    if (!verdict.ok || row === undefined) return verdict
+    row.delegations = verdict.delegations
+    this.persist()
+    return verdict
+  }
+
+  /**
+   * #125 P2b: Explicitly hand off a pending local/inbound canvas task from its current active holder
+   * on this host to a current remote member of the same canvas team, pinning the verified receiving
+   * host's public key (`toPeerKey`) and process label (`toPeerHost`).
+   */
+  delegateTaskCrossHost(taskId: string, input: CrossHostDelegationInput, canvasMembers: readonly string[]): DelegationResult {
+    this.sweep(this.now())
+    const row = this.tasks.find(entry => entry.taskId === taskId)
+    if (row !== undefined && this.receiptRecords.some(r => r.taskId === taskId)) {
+      return { ok: false, code: 'already-answered', error: 'task already has a reserved terminal receipt and cannot be handed off' }
+    }
+    const verdict = validateCrossHostDelegation(row, input, canvasMembers, this.now())
+    if (!verdict.ok || row === undefined) return verdict
+    row.delegations = verdict.delegations
+    this.persist()
+    return verdict
+  }
+
+  /**
+   * Revert the most recent delegation hop when the subsequent local or cross-host delivery fails
+   * synchronously (never called when delivery acceptance is unknown).
+   */
+  rollbackDelegation(taskId: string, expectedLength: number): boolean {
+    const row = this.tasks.find(entry => entry.taskId === taskId)
+    if (row === undefined || row.delegations === undefined || row.delegations.length !== expectedLength || expectedLength <= 0) return false
+    const next = row.delegations.slice(0, expectedLength - 1)
+    if (next.length === 0) delete row.delegations
+    else row.delegations = Object.freeze(next)
     this.persist()
     return true
   }
@@ -832,6 +896,11 @@ export class TaskLedger {
     return [...this.refusals]
   }
 
+  /** #57 probe: how many forwarded rows were booked, settled (on/off the settlement chain) or were cancelled/abandoned, ever. */
+  forwardTotals(): ForwardCounts {
+    return { ...this.forwardCounts }
+  }
+
   /** #114 S4: every refusal ever noted, including those folded or pushed out of the ring. */
   settlementRefusalsTotal(): number {
     return this.refusalsTotal
@@ -865,13 +934,40 @@ export class TaskLedger {
     if (delivery) delivery.terminalRecorded = true
   }
 
+  /** Retain return routing facts beyond the audit archive's count limit. */
+  private keepReceiptReturns(rows: readonly ReceiptReturnRow[]): void {
+    const now = this.now()
+    const byId = new Map<string, ReceiptReturnRow>()
+    for (const row of rows) {
+      if (row.direction !== 'inbound' || row.receiptExpected === false ||
+          (row.endedBy !== 'receipt' && row.endedBy !== 'evicted') ||
+          typeof row.taskId !== 'string' || row.taskId.length === 0 || row.taskId.length > 80 ||
+          typeof row.team !== 'string' || typeof row.peer !== 'string' ||
+          !Number.isFinite(row.resolvedAt) || row.resolvedAt > now || now - row.resolvedAt >= TASK_ACKNOWLEDGED_TTL_MS) continue
+      const { taskId, team, peer, resolvedAt, endedBy, contextId } = row
+      if ((byId.get(taskId)?.resolvedAt ?? -Infinity) >= resolvedAt) continue
+      byId.set(taskId, { taskId, team, peer, resolvedAt, endedBy, direction: 'inbound',
+        ...(typeof contextId === 'string' ? { contextId } : {}),
+        ...withAuth(row.auth, row, now),
+      })
+    }
+    this.receiptReturns = [...byId.values()].sort((a, b) => b.resolvedAt - a.resolvedAt).slice(0, 512)
+  }
+
+  receiptReturn(taskId: string): ReceiptReturnRow | undefined {
+    const now = this.now()
+    return this.receiptReturns.find(row => row.taskId === taskId && now - row.resolvedAt < TASK_ACKNOWLEDGED_TTL_MS)
+  }
+
   private archiveSettled(record: ArchivedRecord): void {
     this.recordTerminalDelivery(record)
+    this.forwardCounts = countForwarded(this.forwardCounts, record)
     const next = [record, ...this.archived]
     const kept = next.slice(0, this.archiveCap)
     this.counters.archiveTrimmed += next.length - kept.length
     this.releaseSettledDeliveries(new Set(next.slice(this.archiveCap).map(row=>row.taskId)))
     if (record.endedBy !== undefined) this.counters.archivedByEnd[record.endedBy] += 1
+    this.keepReceiptReturns([...next.slice(this.archiveCap), ...this.receiptReturns])
     this.archived = kept
   }
 
@@ -984,7 +1080,7 @@ export class TaskLedger {
         if(!Array.isArray(snapshot.dispatchReservations)||snapshot.dispatchReservations.length>TASK_CAP)this.deliveryRestoreError=true
         else for(const raw of snapshot.dispatchReservations){if(!raw||typeof raw.taskId!=='string'||raw.taskId.length===0||raw.taskId.length>80||typeof raw.fingerprint!=='string'||!/^[0-9a-f]{64}$/.test(raw.fingerprint)||!Number.isSafeInteger(raw.createdAt)||raw.createdAt<0||this.dispatchReservations.some(r=>r.taskId===raw.taskId)){this.deliveryRestoreError=true;break}this.dispatchReservations.push({taskId:raw.taskId,fingerprint:raw.fingerprint,createdAt:raw.createdAt})}
       }
-      if(Array.isArray(snapshot.deliveryVoids))this.deliveryVoids=snapshot.deliveryVoids.filter(v=>v&&typeof v.taskId==='string'&&v.taskId.length>0&&v.taskId.length<=80&&typeof v.sessionId==='string'&&v.sessionId.length<=256&&Number.isSafeInteger(v.at)&&typeof v.reason==='string'&&v.reason.length<=200&&v.by==='owner-browser').slice(-200).map(v=>({...v}))
+      if(Array.isArray(snapshot.deliveryVoids))this.deliveryVoids=snapshot.deliveryVoids.filter(v=>v&&typeof v.taskId==='string'&&v.taskId.length>0&&v.taskId.length<=80&&typeof v.sessionId==='string'&&v.sessionId.length<=256&&Number.isSafeInteger(v.at)&&typeof v.reason==='string'&&v.reason.length<=200&&(v.by==='owner-browser'||v.by==='owner-delegate'&&typeof v.delegateId==='string'&&v.delegateId.length>0&&v.delegateId.length<=80)).slice(-200).map(v=>({...v}))
       if(snapshot.taskDeliveries!==undefined) {
         if(!Array.isArray(snapshot.taskDeliveries)||snapshot.taskDeliveries.length>TASK_DELIVERY_CAP)this.deliveryRestoreError=true
         else {
@@ -1101,7 +1197,8 @@ export class TaskLedger {
           const seen=new Set<string>()
           for(const raw of snapshot.receiptOutbox) {
             const parsed=parseReceiptOutbox(raw),row=parsed?this.tasks.find(r=>r.taskId===parsed.taskId):undefined
-            if(!parsed||seen.has(parsed.taskId)||!row||!receiptLaneMatchesBirth(parsed,row)||row.answeredAt===undefined||row.receiptDelivery!=='receipt-undelivered'||receiptBirth(row,this.deliveryFor(row.taskId)?.callerKey)!==parsed.birth||parsed.sourceKey!==this.deliveryFor(row.taskId)?.callerKey||(row.deliveredTo??row.team)!==parsed.authorTeam||(row.receiverSessionId!==undefined&&row.receiverSessionId!==parsed.authorId)||(row.auth?.receipt_target??row.sender?.id??(row.peer.startsWith('local:')?row.peer.slice(6):undefined))!==parsed.target) {this.receiptRestoreError=true;break}
+            const active=row?activeDelegationHolder(row):undefined
+            if(!parsed||seen.has(parsed.taskId)||!row||!active||!receiptLaneMatchesBirth(parsed,row)||row.answeredAt===undefined||row.receiptDelivery!=='receipt-undelivered'||receiptBirth(row,this.deliveryFor(row.taskId)?.callerKey)!==parsed.birth||parsed.sourceKey!==this.deliveryFor(row.taskId)?.callerKey||active.holder!==parsed.authorTeam||(active.sessionId!==undefined&&active.sessionId!==parsed.authorId)||(row.auth?.receipt_target??row.sender?.id??(row.peer.startsWith('local:')?row.peer.slice(6):undefined))!==parsed.target) {this.receiptRestoreError=true;break}
             seen.add(parsed.taskId);this.receiptRecords.push(parsed)
           }
         }
@@ -1119,6 +1216,7 @@ export class TaskLedger {
       // release below, which drops taskExpected from rows past the cap (recordTerminalDelivery needs it).
       for (const row of this.archived) this.recordTerminalDelivery(row)
       this.releaseSettledDeliveries(new Set(this.archived.slice(this.archiveCap).map(row=>row.taskId)))
+      this.keepReceiptReturns([...this.archived.slice(this.archiveCap), ...(Array.isArray(snapshot.receiptReturns) ? snapshot.receiptReturns.filter(row => row != null && typeof row === 'object') : [])])
       this.archived = this.archived.slice(0, this.archiveCap)
       // gh#154: restore the lifetime counters through the conservation
       // module's classifier - absent block = pre-#154 legacy bootstrap
@@ -1138,6 +1236,7 @@ export class TaskLedger {
       const refusals = (snapshot as { settlementRefusals?: unknown } | null)?.settlementRefusals
       if (Array.isArray(refusals)) this.refusals = refusals.map(parseRefusal).filter((r): r is SettlementRefusalRecord => r !== undefined).slice(0, SETTLEMENT_REFUSAL_CAP)
       const total = (snapshot as { settlementRefusalsTotal?: unknown } | null)?.settlementRefusalsTotal
+      this.forwardCounts = parseForwardCounts((snapshot as { forwardCounts?: unknown } | null)?.forwardCounts)
       this.refusalsTotal = Math.max(typeof total === 'number' && Number.isInteger(total) && total >= 0 ? total : 0, this.refusals.reduce((n, r) => n + r.count, 0))
     } catch {
       // A corrupt ledger is not fatal: routing never depends on it; the
@@ -1169,8 +1268,10 @@ export class TaskLedger {
       this.deliveries = previous.taskDeliveries ? previous.taskDeliveries.map(r=>({...r})) : []
       this.tasks = [...previous.tasks]
       this.archived = [...previous.archived ?? []]
+      this.receiptReturns = [...previous.receiptReturns ?? []]
       this.refusals = [...previous.settlementRefusals ?? []]
       this.refusalsTotal = previous.settlementRefusalsTotal ?? 0
+      this.forwardCounts = parseForwardCounts(previous.forwardCounts)
       Object.assign(this.counters, new ConservationCounters(), previous.conservation ?? {})
       if(becameUnavailable)try{this.warn('a2a: ledgerPersistence FAILED at='+this.writeFailure.at+' code='+this.writeFailure.code)}catch{/* diagnostic only */}
       throw error
@@ -1180,6 +1281,7 @@ export class TaskLedger {
   private snapshot(): TaskLedgerSnapshot {
     return {
         tasks: this.tasks.map(task => ({ ...task })),
+        ...(this.receiptReturns.length ? { receiptReturns: this.receiptReturns } : {}),
         ...(this.receiptRestoreError?{receiptOutboxRestoreError:true as const}:{}),
         ...(this.receiptRecords.length?{receiptOutbox:this.receiptRecords.filter(r=>this.tasks.some(t=>t.taskId===r.taskId)).map(r=>structuredClone(r))}:{}),
         ...(this.deliveryRestoreError?{taskDeliveryRestoreError:true as const}:{}),
@@ -1191,10 +1293,37 @@ export class TaskLedger {
         ...(this.archived.length > 0 ? { archived: this.archived.map(entry => ({ ...entry })) } : {}),
         ...(this.refusals.length > 0 ? { settlementRefusals: this.refusals.map(entry => ({ ...entry, settler: { ...entry.settler } })) } : {}),
         ...(this.refusalsTotal > 0 ? { settlementRefusalsTotal: this.refusalsTotal } : {}),
+        // #57 probe: rides only once a forwarded row has ended (other ledgers stay byte-identical).
+        ...(Object.values(this.forwardCounts).some(n => n > 0) ? { forwardCounts: { ...this.forwardCounts } } : {}),
         // gh#154: the conservation counters ride every snapshot once any work
         // has been tracked (zero-work ledgers stay byte-identical to before).
         // A damage marker rides too — review r2: it must survive restarts.
         ...(this.counters.trackedTotal > 0 || this.counters.damaged !== undefined ? { conservation: this.counters.toSnapshot() } : {}),
     }
   }
+}
+
+/** #57 probe: lifetime counts of forwarded rows (see TaskLedger.forwardTotals). */
+export interface ForwardCounts { dispatched: number; settled: number; settledOnChain: number; settledOffChain: number; refused: number }
+export const EMPTY_FORWARD_COUNTS: Readonly<ForwardCounts> = Object.freeze({ dispatched: 0, settled: 0, settledOnChain: 0, settledOffChain: 0, refused: 0 })
+/**
+ * Count one archived row: only a forwarded row counts. A receipt settles it, on the chain unless its settler was
+ * off-chain (a row with no settledBy predates settlement judgement and counts off-chain); a cancel or abandon is
+ * "refused". Echo and eviction are neither.
+ */
+export function countForwarded(counts: ForwardCounts, record: Pick<ArchivedRecord, 'forwarded' | 'endedBy' | 'settledBy'>): ForwardCounts {
+  if (record.forwarded !== true) return counts
+  if (record.endedBy === 'receipt') {
+    const onChain = record.settledBy !== undefined && record.settledBy.chain_role !== 'off-chain'
+    return { ...counts, settled: counts.settled + 1, ...(onChain ? { settledOnChain: counts.settledOnChain + 1 } : { settledOffChain: counts.settledOffChain + 1 }) }
+  }
+  if (record.endedBy === 'cancelled' || record.endedBy === 'abandoned') return { ...counts, refused: counts.refused + 1 }
+  return counts
+}
+/** A persisted block, or zeros when it is absent or malformed (an older tasks.json has none). */
+export function parseForwardCounts(raw: unknown): ForwardCounts {
+  if (raw === null || typeof raw !== 'object') return { ...EMPTY_FORWARD_COUNTS }
+  const r = raw as Record<string, unknown>
+  const n = (v: unknown): number => typeof v === 'number' && Number.isInteger(v) && v >= 0 ? v : 0
+  return { dispatched: n(r.dispatched), settled: n(r.settled), settledOnChain: n(r.settledOnChain), settledOffChain: n(r.settledOffChain), refused: n(r.refused) }
 }

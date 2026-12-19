@@ -11,27 +11,77 @@
  * Authorization or x-api-key header; and reading another session's token or credential files. A name that only appears in
  * a search term, a description, a note or the body of something written is recorded and nothing more. `credentialVerdict`
  * says which kinds are which; a shape it cannot read with confidence falls back to the old behaviour (a card).
+ *
+ * A command or a program longer than {@link ANALYSIS_CAP} is not analyzed: it counts as every kind and raises a card,
+ * one for each text.
  */
+
+import { createHash } from 'node:crypto'
+import { homedir } from 'node:os'
+import { posix } from 'node:path'
 
 /** What a call can touch. */
 export type CredentialKind = 'credential-file' | 'authorization-header' | 'other-session'
 
-const CREDENTIAL_FILE_STRICT: readonly RegExp[] = [
+const CREDENTIAL_FILE_STRICT: ReadonlyArray<Pick<RegExp, 'test'>> = [
   /(^|[\s"'=/~])\.ssh(\/|\b)/, /\bid_(rsa|ed25519|ecdsa|dsa)\b/,
-  /[\w-]\.(pem|p12|key)(["'\s]|$)/,
+  /[\w-]\.(pem|p12|key)(\\?["'\s]|$)/,
   /(^|[\s"'=/~])\.a2a\//, /\bhost\.env\b/,
-  /(?:^|[\s"'=/~])\.token(["'\s]|$)|[\w-]\.token(["'\s]|$)/,
+  /(?:^|[\s"'=/~])\.token(\\?["'\s]|$)|[\w-]\.token(\\?["'\s]|$)/,
   /(^|[\s"'=/~])\.netrc\b/, /(^|[\s"'=/~])\.npmrc\b/,
   /\.config\/gh\b/, /(^|[\s"'=/~])\.aws\//, /\.docker\/config\.json/, /\bgateway\.env\b/, /(^|[\s"'=/~])\.env(\.[a-z]+)?\b/,
-  /\/keys?\/[^\s"']*\.(json|pem|key)\b/, /\bkeychain\b/i, /security\s+find-(generic|internet)-password/,
+  inOneWord(/\/keys?\//, rest => /\.(json|pem|key)\b/.test(rest)), /\bkeychain\b/i, /security\s+find-(generic|internet)-password/,
   // 2026-11-12 (one system user, measured on a test node): an A2A identity's private key (any team's `team-cli/cli.json`
   // or another CLI home's `cli.json`), the host's own state directory, the profile overrides that carry provider keys,
   // and the ygl workspace database files.
-  /\bcli\.json\b/, /\.dsh\/state\//, /\.dsh\/profiles\/[^\s"']*cordis[^\s"'/]*\.ya?ml/, /ygl[^\s"']*\.db\b/,
+  // Credential files by their usual names (written bare, with or without a directory): cloud and registry logins, a service
+  // account's key file, an OAuth client secret, a database or web-server password file, a cluster's kubeconfig, a vault token.
+  // Each name ends at a space, a quote (a backslash before it, as in `'\''`, is no part of the name) or the end of the text, so `credentials.json.md` and `kubeconfig.md` are other files; a key file's
+  // name is the stem alone or the stem, a `-` or `_` and more (`service-account-prod.json`), so `service-accounting.json` is not one.
+  /(^|[\s"'=/~])(?:credentials|application_default_credentials|credentials\.tfrc|(?:service[-_]?account|client[-_]secrets?)(?:[-_][\w.-]+)?)\.json(\\?["'\s]|$)/,
+  /(^|[\s"'=/~])\.(?:pypirc|git-credentials|pgpass|my\.cnf|htpasswd|vault-token|dockercfg|s3cfg|boto)(\\?["'\s]|$)/,
+  /(^|[\s"'=/~])\.(?:cargo|gem)\/credentials(?:\.toml)?(\\?["'\s]|$)/, /(^|[\s"'=/~])\.kube\/config(\\?["'\s]|$)/, /(^|[\s"'=/~])kubeconfig(?:-\w+)?(\\?["'\s]|$)/, /(^|[\s"'=/~])\.gnupg(\/|["'\s]|$)/,
+  /\bcli\.json\b/, /\.dsh\/state\//, inOneWord(/\.dsh\/profiles\//, rest => rest.split('/').some(part => after(part, /cordis/, /\.ya?ml/))), inOneWord(/ygl/, rest => /\.db\b/.test(rest)),
 ]
+/**
+ * The answer of /head[^\s"']*tail/, read once per word: the text is cut at spaces and quotes, `head` is found at its first
+ * place in a word and `tail` is asked about what follows it.
+ */
+function inOneWord(head: RegExp, tail: (rest: string) => boolean): Pick<RegExp, 'test'> {
+  // Most texts hold no `head` at all: one scan says so, without cutting them into words (#1283: this runs on every call).
+  return { test: text => head.test(text) && text.split(/[\s"']/).some(word => { const found = head.exec(word); return found !== null && tail(word.slice(found.index + found[0].length)) }) }
+}
+/** Whether `tail` occurs anywhere after the first `head` of `text`. */
+function after(text: string, head: RegExp, tail: RegExp): boolean {
+  const found = head.exec(text)
+  return found !== null && tail.test(text.slice(found.index + found[0].length))
+}
 const SECRETS_DIR = /\/secrets?(\/|["'\s]|$)/
-const SECRETS_TOKEN = /[^\s"'=]*\/secrets?(?:\/[^\s"']*)?/g
-const REPO_SECRETS_SOURCE = /^(?:\.\/)?(?:src|tests?|docs|packages|scripts)\/(?:[^\s"'=]*\/)?secrets?(?:\/[^\s"']*)?\.(?:[cm]?[jt]sx?|md)$/i
+/**
+ * Every /[^\s"'=]*\/secrets?(?:\/[^\s"']*)?/g match of `text`, in one pass: a match starts where its run of characters
+ * does, takes the last `/secret` of that run, and when a `/` follows it goes on to the next space or quote.
+ */
+function secretsTokens(text: string): string[] {
+  const out: string[] = []
+  const run = /[^\s"'=]+/g
+  const below = /[^\s"']*/y
+  for (let found = run.exec(text); found !== null; found = run.exec(text)) {
+    const at = found[0].lastIndexOf('/secret')
+    if (at < 0) continue
+    let end = found.index + at + (found[0][at + 7] === 's' ? 8 : 7)
+    if (text[end] === '/') {
+      below.lastIndex = end
+      below.exec(text)
+      end = run.lastIndex = below.lastIndex
+    }
+    out.push(text.slice(found.index, end))
+  }
+  return out
+}
+// A repository source or doc file, asked of a `secretsTokens` match: such a match ends in one of these suffixes only when
+// its `secret(s)` is a folder, so the two ends are all there is to look at.
+const REPO_ROOT = /^(?:\.\/)?(?:src|tests?|docs|packages|scripts)\//i
+const SOURCE_SUFFIX = /\.(?:[cm]?[jt]sx?|md)$/i
 const SECRETS_CONFIG_NAME = /(?:^|\/)(?:config|credentials?|prod|secrets?)\.[^/]+$/i
 const TEST_FILE_SUFFIX = /\.(?:spec|test)\.[cm]?[jt]sx?$/i
 const PROTECTED_ROOT = /(^|\/)(\.ssh|\.a2a|\.aws|\.dsh|\.config|\.claude|etc|run|var)\/|\/(private\/)?tmp\/claude-\d+\//
@@ -48,10 +98,10 @@ const OTHER_SESSION: readonly RegExp[] = [/\/(private\/)?tmp\/claude-\d+\//, /\.
 function matchesFile(text: string): boolean {
   if (CREDENTIAL_FILE_STRICT.some(re => re.test(text))) return true
   if (!SECRETS_DIR.test(text)) return false
-  const tokens = text.match(SECRETS_TOKEN)
-  if (tokens === null || tokens.length === 0) return true
+  const tokens = secretsTokens(text)
+  if (tokens.length === 0) return true
   return tokens.some(tok => !(
-    REPO_SECRETS_SOURCE.test(tok)
+    REPO_ROOT.test(tok) && SOURCE_SUFFIX.test(tok)
     && !PROTECTED_ROOT.test(tok)
     && (TEST_FILE_SUFFIX.test(tok) || !SECRETS_CONFIG_NAME.test(tok))
   ))
@@ -101,29 +151,536 @@ function callText(args: unknown): string {
   return out.join('\n')
 }
 
+/** For a shell call, the files its syntax opens. A command that cannot be walked leaves the scan of its text to speak. */
+function openedByCommand(args: unknown): string[] {
+  if (args === null || typeof args !== 'object') return []
+  const record = args as Record<string, unknown>
+  const command = typeof record.command === 'string' ? record.command : record.CommandLine
+  if (typeof command !== 'string' || !/[<>@:]/.test(command)) return []
+  try { return namedByShell(command) } catch { return [] }
+}
+
+/** A word without the `)` that closes a group opened before it. */
+function withoutGroupEnd(word: string): string {
+  let extra = 0
+  for (const ch of word) if (ch === ')') extra++; else if (ch === '(') extra--
+  let to = word.length
+  while (extra > 0 && word[to - 1] === ')') { to--; extra-- }
+  return word.slice(0, to)
+}
+
+/** The words of a shell command as the shell ends them, in substitutions too: a name that ends at a mark is whole here. */
+function wordsAsRun(command: string, depth = 0): string[] {
+  const text = withoutHeredocs(command)
+  const out = depth < 3 ? substitutions(text).flatMap(inner => wordsAsRun(inner, depth + 1)) : []
+  for (const segment of segments(text)) {
+    const list = words(redirections(segment).command)
+    // `\_` is how `env -S` writes a space.
+    for (const word of list) for (const part of word.split('\\_')) out.push(withoutGroupEnd(part))
+    // The string a shell is given is a command of its own: its words end at its own marks.
+    const w = fromProgram(list)
+    if (depth < 3 && SHELLS.has((w[0]?.split('/').pop() ?? '').toLowerCase())) {
+      const at = w.findIndex(item => /^-[a-z]*c$/.test(item))
+      if (at >= 0 && w[at + 1] !== undefined) out.push(...wordsAsRun(w[at + 1]!, depth + 1))
+    }
+  }
+  return out
+}
+
+/** For a shell call whose words may end at a mark, those words. A command that cannot be walked leaves the scan of its text to speak. */
+function endedByCommand(args: unknown): string[] {
+  const command = field(args, ['command', 'CommandLine'])
+  // Quotes too: a name written in pieces (`"a"b`) is one word once they are off.
+  if (command === undefined || !/[;|&()`<>"']|\\_/.test(command)) return []
+  try { return wordsAsRun(command) } catch { return [] }
+}
+
 /** The kinds of sensitive place a tool call touches; empty when it touches none. */
 export function credentialAccess(args: unknown): CredentialKind[] {
   const text = callText(args)
   if (text === '') return []
   const kinds: CredentialKind[] = []
-  if (matchesFile(text)) kinds.push('credential-file')
+  const opened = openedByCommand(args)
+  if (matchesFile(text) || opened.some(name => matchesFile(name)) || endedByCommand(args).some(word => matchesFile(word))) kinds.push('credential-file')
   if (AUTH_HEADER.test(text)) kinds.push('authorization-header')
   if (OTHER_SESSION.some(re => re.test(text))) kinds.push('other-session')
   return kinds
 }
 
+/** How much of a text a preview reads: the redaction cannot run over millions of characters. */
+const PREVIEW_WINDOW = 8_000
+/** What ends a value the redaction looks for: the start of a preview's window is cut on one, never inside a value. */
+const VALUE_END = /[\s"'&,}]/
+
+/** What stands in place of one blanked character, so a blanked text keeps every other character where it was. */
+const MARK = '\u0001'
+const blank = (value: string): string => MARK.repeat(value.length)
+
+/**
+ * The value of an Authorization or x-api-key header, whole: what is inside the quotes that open it, or else the rest of
+ * its line up to what would end a header in a command. Between the name and the value: a separator, also after a
+ * subscript, or the "value" field of a name-and-value pair.
+ */
+const HEADER_VALUE = /((?:authorization|x-api-key)(?:\\?["'`])?\]?(?:[ \t]*,\s*(?:\\?["'`])?value(?:\\?["'`])?[ \t]*(?:=>|:=|[:=])[ \t]*|[ \t]*(?:===?|!==?|=>|:=|[:=,])[ \t]*(?:\r?\n[ \t]+)?|[ \t]+(?=(?:bearer|basic|token|digest|apikey)[ \t])))(?:(\\?["'`])(?=[ \t]*[^\s;|&<>)"'`])([^\r\n]*?)(?=\2|[\r\n]|$)|([^\s"'`;|&<>\\][^\r\n"'`;|&<>]*))/gi
+/** A header written inside one pair of quotes: its value runs to the quote that closes them, past any other kind. */
+const QUOTED_HEADER = /(["'])((?:proxy-)?(?:authorization|x-api-key)[ \t]*:[ \t]*)((?:[^"'\\\r\n]|\\.|(?!\1)["'])+)/gi
+/** A name-and-value pair with the value first. */
+const VALUE_BEFORE_NAME = /((?:\\?["'`])?value(?:\\?["'`])?[ \t]*(?:=>|[:=])[ \t]*\\?(["'`]))((?:(?!\2)[^\\\r\n])+)(?=\\?\2\s*,\s*(?:\\?["'`])?(?:name|key|header)(?:\\?["'`])?[ \t]*(?:=>|[:=])[ \t]*\\?["'`](?:(?:proxy-)?authorization|x-api-key))/gi
+/** A YAML block: the value stands on the following, indented line. */
+const HEADER_BLOCK = /((?:authorization|x-api-key)[ \t]*:[ \t]*[>|][+-]?[ \t]*\r?\n[ \t]+)([^\r\n"']+)/gi
+/** A key on a line of its own with its value on the next, which is how an argument object reads here. */
+const HEADER_LINE = /^((?:(?:proxy-)?authorization|x-api-key)\n(?:value\n)?)([^\r\n]+)/gim
+/** The strings joined on to a blanked one, with `+` or `.` or by standing against it, names between them or not. */
+const JOINED_ON = /(\u0001[ \t]*\\?["'`])((?:(?:[ \t]*[+.][ \t]*(?:[A-Za-z_$][\w$]*[ \t]*[+.][ \t]*)*)?\\?(["'`])(?:(?!\3)[^\\\r\n])*\\?\3)+)/g
+const STRING = /(["'`])((?:(?!\1)[^\\\r\n])*)(\\?\1)/g
+
+/** A header name whose statement is blanked. */
+const HEADER_NAME = /authorization|x-api-key/gi
+/** A string that is an address or a path stays readable: it says what the call reaches, not what it carries. */
+const REACHES = /^(?:https?:\/\/[^@\s]*|@?(?:~|\.{1,2})?\/[^\s]*)$/i
+/** What, last on a line outside any bracket or first on the next, carries a statement over the line break. */
+const CARRIES_ON = /(?:[+.=?|&\\]|=>)$/
+const CARRIED_ON = /^[ \t]*(?:[+.?:|&]|\)|\])/
+/** A `{` followed by this opens an object, not a block of statements. */
+const OBJECT_AHEAD = /^\s*(?:\}|\.\.\.|(?:["'`][^"'`\n]*["'`]|\[[^\]\n]*\]|[\w$-]+)\s*[:,}])/
+
+/**
+ * The string opened at `at`: where its content starts and ends and where the quote that closes it ends. A quote with no
+ * partner on its line opens none. A template runs over lines, and so does a tripled quote.
+ */
+function stringAt(text: string, at: number): { from: number; to: number; end: number } | undefined {
+  const quote = text[at]!
+  if (quote !== '"' && quote !== "'" && quote !== '`') return undefined
+  const triple = quote + quote + quote
+  if (quote !== '`' && text.startsWith(triple, at)) {
+    const to = text.indexOf(triple, at + 3)
+    if (to >= 0) return { from: at + 3, to, end: to + 2 }
+  }
+  let j = at + 1
+  while (j < text.length && text[j] !== quote && (quote === '`' || text[j] !== '\n')) j += text[j] === '\\' ? 2 : 1
+  return text[j] === quote ? { from: at + 1, to: j, end: j } : undefined
+}
+
+/** The strings of `text`. */
+function stringsOf(text: string): Array<{ from: number; to: number }> {
+  const out: Array<{ from: number; to: number }> = []
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === '\\') { i++; continue }
+    const string = stringAt(text, i)
+    if (string === undefined) continue
+    out.push(string)
+    i = string.end
+  }
+  return out
+}
+
+/** What may stand before a `/` that opens a regular expression rather than divides. */
+const REGEX_MAY_FOLLOW = /(?:[(,=:[!&|?{};+\-*%<>~^]|=>)$/
+const REGEX_AFTER_WORD = /\b(?:return|typeof|case|of|in|yield|await)[ \t]*$/
+/** A postfix operator ends a value, so the `/` after it divides: `x++ / 2`, `a! / b`. */
+const POSTFIX = /(?:\+\+|--|[\w$)\]]!)[ \t]*$/
+
+/**
+ * Where the regular expression literal opening at `at` ends (the index after its closing `/`), or `at` when none does. Its
+ * brackets and quotes are its own: counting them would leave a bracket open for the rest of the program.
+ */
+function afterRegex(text: string, at: number, last: string): number {
+  const before = text.slice(Math.max(0, at - 12), at)
+  if (text[at] !== '/' || POSTFIX.test(before) || !(last === '' || REGEX_MAY_FOLLOW.test(last) || REGEX_AFTER_WORD.test(before))) return at
+  let inClass = false
+  for (let j = at + 1; j < text.length && text[j] !== '\n'; j++) {
+    const c = text[j]!
+    if (c === '\\') j++
+    else if (c === '[') inClass = true
+    else if (c === ']') inClass = false
+    else if (c === '/' && !inClass) return j + 1
+  }
+  return at
+}
+
+/** How many line breaks one statement is carried over at most, whatever the brackets say. */
+const STATEMENT_LINES_MAX = 20
+
+/** Where the comment starting at `at` ends (the index after it), or `at` when none starts there. */
+function afterComment(text: string, at: number): number {
+  const before = at === 0 ? '' : text[at - 1]!
+  if (text.startsWith('/*', at)) { const end = text.indexOf('*/', at + 2); return end < 0 ? text.length : end + 2 }
+  const line = (text.startsWith('//', at) && (before === '' || /[\s;{}(),]/.test(before))) || (text[at] === '#' && (before === '' || /\s/.test(before)))
+  if (!line) return at
+  const end = text.indexOf('\n', at)
+  return end < 0 ? text.length : end
+}
+
+/**
+ * `text` with every string after a header name blanked, to the end of the statement the name is in: whatever builds the
+ * value (a default, a join, a format, a field further on) puts it in one of those. A statement ends at `;`, where a block
+ * opens or closes, and at a line break that nothing carries over: an open bracket or object does, and so does an operator
+ * at either side of it. Comments and regular expressions are not part of any statement's brackets. A `;` at the end of a
+ * line ends the statement and drops round brackets left open (a `for` head aside), and no statement is carried over more
+ * than {@link STATEMENT_LINES_MAX} line breaks. One walk over the text.
+ */
+function maskStatements(text: string, depth = 0): string {
+  // Most texts name no header: they are returned as they are (#1283: the observer reads many).
+  const names = new Set<number>()
+  for (const name of text.matchAll(HEADER_NAME)) names.add(name.index)
+  if (names.size === 0) return text
+  const out = text.split('')
+  const brackets: Array<'round' | 'for' | 'object' | 'block'> = []
+  let inside = false, last = '', lines = 0
+  const begin = (): void => { if (!inside) lines = 0; inside = true }
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!
+    const past = afterComment(text, i)
+    if (past > i) { i = past - 1; continue }
+    const regex = afterRegex(text, i, last)
+    if (regex > i) {
+      // A header named anywhere in the literal (`/^authorization/`) begins the statement, as it would in a string.
+      for (let k = i + 1; k < regex - 1; k++) if (names.has(k)) { begin(); break }
+      last = '"'
+      i = regex - 1
+      continue
+    }
+    const string = stringAt(text, i)
+    if (string !== undefined) {
+      const held = text.slice(string.from, string.to)
+      if (inside) {
+        if (!REACHES.test(held)) for (let k = string.from; k < string.to; k++) if (out[k] !== '\n') out[k] = MARK
+      } else if (new RegExp(HEADER_NAME.source, 'i').test(held)) {
+        // The name is inside a string: what that string holds may be a program of its own.
+        if (depth < 1) { const inner = maskStatements(held, depth + 1); for (let k = 0; k < inner.length; k++) if (inner[k] === MARK) out[string.from + k] = MARK }
+        begin()
+      }
+      last = '"'
+      i = string.end
+      continue
+    }
+    if (names.has(i)) begin()
+    const top = brackets[brackets.length - 1]
+    if (ch === '\n') {
+      // No `;` ends a line inside brackets but in a `for` head: what is still open here was never really opened.
+      if (last === ';' && top === 'round') while (brackets[brackets.length - 1] === 'round') brackets.pop()
+      const open = brackets[brackets.length - 1]
+      if (inside && (++lines > STATEMENT_LINES_MAX || (last === ';' && open !== 'for')
+        || (open !== 'round' && open !== 'for' && open !== 'object' && !CARRIES_ON.test(last) && !CARRIED_ON.test(text.slice(i + 1, i + 40))))) inside = false
+      continue
+    }
+    if (ch === '(' || ch === '[') brackets.push(ch === '(' && /\bfor[ \t]*(?:await[ \t]*)?$/.test(text.slice(Math.max(0, i - 12), i)) ? 'for' : 'round')
+    else if (ch === '{') {
+      const kind = OBJECT_AHEAD.test(text.slice(i + 1, i + 120)) ? 'object' : 'block'
+      brackets.push(kind)
+      if (kind === 'block') inside = false
+    } else if (ch === ')' || ch === ']') brackets.pop()
+    else if (ch === '}') { if (brackets.pop() === 'block') inside = false }
+    else if (ch === ';' && top !== 'round' && top !== 'for') inside = false
+    if (ch !== ' ' && ch !== '\t' && ch !== '\r') last = last === '=' && ch === '>' ? '=>' : ch
+  }
+  return out.join('')
+}
+
+/** The flag after which a command hands a program to an interpreter. */
+const INLINE_PROGRAM = /(?:^|\s)(?:-[A-Za-z]*[ecpr]|--eval|--print)(?:[ \t]+|=)?$/
+
+/** The programs a shell command carries, read by statement; the command itself keeps its quoted words. */
+function maskInlinePrograms(command: string): string {
+  if (!new RegExp(HEADER_NAME.source, 'i').test(command)) return command
+  const out = command.split('')
+  for (const string of stringsOf(command)) {
+    if (!INLINE_PROGRAM.test(command.slice(Math.max(0, string.from - 20), string.from - 1))) continue
+    const held = maskStatements(command.slice(string.from, string.to))
+    for (let k = 0; k < held.length; k++) if (held[k] === MARK) out[string.from + k] = MARK
+  }
+  return out.join('')
+}
+
+/**
+ * `text` with what looks like a secret value overwritten in place. A program has the strings of a header's statement
+ * blanked; a command, or free text, keeps its quoted words (an address, a filter, a branch) outside the programs it carries.
+ */
+function masked(text: string, program: boolean): string {
+  return (program ? maskStatements(text) : maskInlinePrograms(text))
+    .replace(HEADER_BLOCK, (_all, lead: string, value: string) => lead + blank(value))
+    .replace(HEADER_LINE, (_all, key: string, value: string) => key + blank(value))
+    .replace(QUOTED_HEADER, (_all, quote: string, name: string, value: string) => quote + name + blank(value))
+    .replace(VALUE_BEFORE_NAME, (_all, lead: string, _quote: string, value: string) => lead + blank(value))
+    .replace(HEADER_VALUE, (_all, name: string, quote: string | undefined, inside: string | undefined, bare: string | undefined) =>
+      quote === undefined ? name + blank(bare!) : name + quote + blank(inside!))
+    .replace(JOINED_ON, (_all, lead: string, chain: string) => lead + chain.replace(STRING, (_one, open: string, value: string, close: string) => open + blank(value) + close))
+    .replace(/\b(Bearer|Basic|token|password|passwd|secret|api[_-]?key|authorization)("?\s*[:=]\s*"?|\s+)([^\s"'&,}]{4,})/gi,
+      (_all, name: string, between: string, value: string) => name + between + blank(value))
+    .replace(/[A-Za-z0-9+/_-]{24,}={0,2}/g, blank)
+}
+
+/** A run of white space as one, so that padding cannot put a value out of reach of its name in a preview's window. */
+function compact(text: string): string {
+  return text.replace(/\s{2,}/g, run => !run.includes('\n') ? ' ' : /[ \t]$/.test(run) ? '\n ' : '\n')
+}
+
+/** A masked text as it is shown: each blanked run as one word, white space collapsed. */
+function shown(text: string): string {
+  return text.replace(/\u0001+/g, '<redacted>').replace(/\s+/g, ' ').trim()
+}
+
+const redacted = (text: string, program: boolean): string => shown(masked(text, program))
+
+/** The start of `text`, at most `size` characters; a value the limit falls in is left out whole. */
+function headOf(text: string, size: number): string {
+  if (text.length <= size) return text
+  let to = size
+  while (to > 0 && !VALUE_END.test(text[to - 1]!)) to--
+  return `${text.slice(0, to)}…`
+}
+
+/** How much more than it shows the end of a preview reads: a value's name stands before it. */
+const LOOKBEHIND = 2_000
+
+/**
+ * The end of `text`, at most `size` characters; a value the limit falls in is left out whole. It is blanked while what
+ * stands before it is still in view.
+ */
+function redactedEnd(text: string, size: number, program: boolean): string {
+  if (text.length <= size) return redacted(text, program)
+  let from = text.length - size
+  const read = Math.max(0, from - LOOKBEHIND)
+  while (from < text.length && !VALUE_END.test(text[from]!)) from++
+  return `…${shown(masked(text.slice(read), program).slice(from - read))}`
+}
+
 /** A preview of the call safe to keep: anything that looks like a secret value is blanked, and it is cut short. */
 export function redactedPreview(args: unknown, cap = 200): string {
-  return callText(args).replace(/\s+/g, ' ')
-    .replace(/\b(Bearer|Basic|token|password|passwd|secret|api[_-]?key|authorization)("?\s*[:=]\s*"?|\s+)[^\s"'&,}]{4,}/gi, '$1$2<redacted>')
-    .replace(/[A-Za-z0-9+/_-]{24,}={0,2}/g, '<redacted>')
-    .trim().slice(0, cap)
+  const program = field(args, ['code']) !== undefined
+  return redacted(headOf(compact(callText(args)), Math.max(PREVIEW_WINDOW, cap * 4)), program).slice(0, cap)
+}
+
+/** The preview of a call too long to analyze: the start and the end of its command or program, blanked the same way. */
+export function overCapPreview(tool: string, args: unknown, each = 100): string {
+  const text = compact(analyzedText(tool, args) ?? callText(args))
+  const program = tool === 'run_code'
+  return `${redacted(headOf(text, PREVIEW_WINDOW), program).slice(0, each)} …… ${redactedEnd(text, PREVIEW_WINDOW, program).slice(-each)}`
 }
 
 // ---- #895: what a call actually does, as opposed to what it mentions ----
 
+/** Options for {@link credentialVerdict} (#1241: own team ygl workspace exemption & path normalization). */
+export interface CredentialVerdictOptions {
+  /** The team's own ygl-trees workspace directory (only ygl tools targeting `.db` inside it become record-only). */
+  readonly ownYglHome?: string
+  /** User home directory used to expand leading `~` when normalizing paths (defaults to `os.homedir()`). */
+  readonly homeDir?: string
+  /** Overrides {@link ANALYSIS_CAP}. For tests of the analysis itself on longer inputs; the host does not set it. */
+  readonly analysisCap?: number
+}
+
 /** What the host does with a call: every hit is `kinds` (recorded); `card` is the part that raises the owner's P1 card. */
-export interface CredentialVerdict { readonly kinds: CredentialKind[]; readonly card: CredentialKind[] }
+export interface CredentialVerdict {
+  readonly kinds: CredentialKind[]
+  readonly card: CredentialKind[]
+  /** Normalized protected paths targeted by card-raising hits, keyed by kind (for 24h dedup, #1241); over the cap, a digest of the text. */
+  readonly paths?: Readonly<Partial<Record<CredentialKind, readonly string[]>>>
+  /** The command or program was not analyzed, every kind counted: longer than {@link ANALYSIS_CAP}, or {@link nested}. */
+  readonly overCap?: true
+  /** Not analyzed because its words are cut out of strings too many times over, not for its length. */
+  readonly nested?: true
+}
+
+/**
+ * The longest shell command or program that is analyzed, in characters. Measured on this project's own session logs
+ * (2026-12-08): of 45,655 host shell and program calls, 8 were longer.
+ */
+export const ANALYSIS_CAP = 16_000
+
+const EVERY_KIND: readonly CredentialKind[] = ['credential-file', 'authorization-header', 'other-session']
+const SHELL_TOOLS: ReadonlySet<string> = new Set(['bash', 'Bash', 'run_command'])
+
+/** The text of a call that would be analyzed as a command or a program. */
+function analyzedText(tool: string, args: unknown): string | undefined {
+  if (SHELL_TOOLS.has(tool)) return field(args, ['command', 'CommandLine'])
+  return tool === 'run_code' ? field(args, ['code']) : undefined
+}
+
+/** `value` without the quotes in front of it, and the quotes and closing marks behind it. Walked from both ends. */
+function unwrapped(value: string): string {
+  let from = 0, to = value.length
+  while (from < to && (value[from] === '"' || value[from] === "'")) from++
+  while (to > from && '\'",;)]}'.includes(value[to - 1]!)) to--
+  return value.slice(from, to)
+}
+
+/**
+ * `text` with each ygl database name handed to `replace`: in a run free of separators, from its start through the last
+ * `.db` that follows `ygl`. One pass over each run: a pattern with a wildcard on both sides costs the square of a long one.
+ */
+function replaceYglDbTokens(text: string, replace: (token: string) => string): string {
+  return text.replace(/[^\s"'=<>|;()]+/g, run => {
+    const ygl = run.indexOf('ygl')
+    let end = -1
+    for (let at = ygl < 0 ? -1 : run.indexOf('.db', ygl + 3); at >= 0; at = run.indexOf('.db', at + 1)) {
+      if (!/\w/.test(run[at + 3] ?? '')) end = at + 3
+    }
+    return end < 0 ? run : replace(run.slice(0, end)) + run.slice(end)
+  })
+}
+/** The answer of /ygl[^\s"']*\.db$/: the text ends in `.db` and its last word has `ygl` before that. */
+function endsInYglDb(text: string): boolean {
+  return text.endsWith('.db') && text.slice(0, -3).split(/[\s"']/).at(-1)!.includes('ygl')
+}
+
+/** Normalize a file path for containment checks and 24h dedup: expand `~`, convert `\`, resolve `.`/`..`, trim trailing `/`. */
+export function normalizeAuditPath(raw: string, homeDir: string = homedir()): string {
+  const cleaned = unwrapped(raw.trim()).replace(/\\/g, '/')
+  if (cleaned === '') return ''
+  const normHome = homeDir.replace(/\\/g, '/').replace(/\/+$/, '')
+  let expanded = cleaned
+  if (cleaned === '~') expanded = normHome
+  else if (cleaned.startsWith('~/')) expanded = `${normHome}/${cleaned.slice(2)}`
+  const winDrive = /^[A-Za-z]:\//.exec(expanded)
+  if (winDrive !== null) {
+    const drive = winDrive[0]!.slice(0, 2).toLowerCase()
+    const rest = posix.normalize(expanded.slice(2)).replace(/\/+$/, '')
+    return `${drive}${rest === '' ? '/' : rest}`
+  }
+  const normalized = posix.normalize(expanded)
+  return normalized.length > 1 ? normalized.replace(/\/+$/, '') : normalized
+}
+
+function isAbsoluteNormalized(p: string): boolean {
+  return p.startsWith('/') || /^[a-z]:\//.test(p)
+}
+
+/** True iff `candidate` resolves strictly inside `dir` (prevents `..` traversal and `<dir>-evil` sibling prefix bypass). */
+function isUnderDir(candidate: string, dir: string, homeDir: string): boolean {
+  const normDir = normalizeAuditPath(dir, homeDir)
+  const normCand = normalizeAuditPath(candidate, homeDir)
+  if (normDir === '' || normCand === '' || !isAbsoluteNormalized(normDir) || !isAbsoluteNormalized(normCand)) return false
+  return normCand === normDir || normCand.startsWith(normDir + '/')
+}
+
+/** True iff `token` refers to a `ygl*.db` file strictly inside `ownYglHome` (expanding `$YGL_HOME` only when bound to `ownYglHome`). */
+function isOwnYglDbToken(token: string, ownYglHome: string, homeDir: string, boundYglHome?: string): boolean {
+  let candidate = unwrapped(token.trim())
+  if (boundYglHome !== undefined && normalizeAuditPath(boundYglHome, homeDir) === normalizeAuditPath(ownYglHome, homeDir)) {
+    candidate = candidate.replace(/\$\{YGL_HOME\}|\$YGL_HOME\b/g, ownYglHome)
+  }
+  const norm = normalizeAuditPath(candidate, homeDir)
+  return endsInYglDb(norm) && isUnderDir(norm, ownYglHome, homeDir)
+}
+
+/**
+ * #1241: for `mcp__ygl__*` calls, suppress the P1 card on `'credential-file'` ONLY when every credential-file hit
+ * is a `ygl*.db` under the team's own `ownYglHome` (or a bare filename with no external directory), and no path-like
+ * field redirects to another workspace. Any other credential file or external ygl `.db` still raises a card.
+ */
+function isMcpYglOwnOnly(args: unknown, ownYglHome: string, homeDir: string): boolean {
+  if (args !== null && typeof args === 'object') {
+    const checkObj = (value: unknown, depth: number): boolean => {
+      if (depth > 4 || value === null || typeof value !== 'object') return true
+      if (Array.isArray(value)) return value.every(item => checkObj(item, depth + 1))
+      for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+        if (typeof v === 'string' && /^(?:ygl_?home|home|db|db_?path|path|file_?path)$/i.test(k)) {
+          const trimmed = v.trim()
+          if (trimmed !== '' && (/[\\/~]/.test(trimmed) || trimmed.startsWith('.'))) {
+            if (!isUnderDir(trimmed, ownYglHome, homeDir)) return false
+          }
+        }
+        if (!checkObj(v, depth + 1)) return false
+      }
+      return true
+    }
+    if (!checkObj(args, 0)) return false
+  }
+  const text = callText(args)
+  let foundYglDb = false
+  let allOwn = true
+  const stripped = replaceYglDbTokens(text, token => {
+    foundYglDb = true
+    const clean = unwrapped(token.trim())
+    const isBare = !clean.includes('/') && !clean.includes('\\') && !clean.startsWith('~') && !clean.includes('$')
+    if (isBare || isOwnYglDbToken(clean, ownYglHome, homeDir)) return ' '
+    allOwn = false
+    return token
+  })
+  return foundYglDb && allOwn && !matchesFile(stripped)
+}
+
+/**
+ * #1241: recognize a `ygl-trees` CLI invocation in a shell segment whose target workspace is strictly `ownYglHome`.
+ * Any `--home`, `--db`, or `YGL_HOME` pointing elsewhere fails closed (`isOwn: false`).
+ */
+function yglCliOwnContext(
+  verb: string,
+  rest: readonly string[],
+  segYglHome: string | undefined,
+  ownYglHome: string | undefined,
+  homeDir: string,
+): { isOwn: boolean; boundHome?: string } {
+  if (ownYglHome === undefined || ownYglHome.trim() === '') return { isOwn: false }
+  const isYglBin = verb === 'ygl-trees' || verb === 'ygl'
+    || (verb === 'node' && rest[0] !== undefined && /\bygl-trees\b/.test(rest[0]) && !rest.includes('-e') && !rest.includes('--eval') && !rest.includes('-p') && !rest.includes('--print'))
+  if (!isYglBin) return { isOwn: false }
+
+  const normOwn = normalizeAuditPath(ownYglHome, homeDir)
+  let explicitHome: string | undefined
+  let explicitDb: string | undefined
+  for (let i = 0; i < rest.length; i++) {
+    const item = rest[i]!
+    if ((item === '--home' || item === '--ygl-home') && rest[i + 1] !== undefined) { explicitHome = rest[++i]!; continue }
+    if (item.startsWith('--home=')) { explicitHome = item.slice('--home='.length); continue }
+    if (item.startsWith('--ygl-home=')) { explicitHome = item.slice('--ygl-home='.length); continue }
+    if (item === '--db' && rest[i + 1] !== undefined) { explicitDb = rest[++i]!; continue }
+    if (item.startsWith('--db=')) { explicitDb = item.slice('--db='.length); continue }
+  }
+  const boundHome = explicitHome ?? segYglHome
+  if (boundHome !== undefined && normalizeAuditPath(boundHome, homeDir) !== normOwn) return { isOwn: false }
+  if (explicitDb !== undefined && !isOwnYglDbToken(explicitDb, ownYglHome, homeDir, boundHome)) return { isOwn: false }
+  const targetedOwn = boundHome !== undefined || explicitDb !== undefined
+  return { isOwn: targetedOwn, ...(boundHome !== undefined ? { boundHome } : {}) }
+}
+
+/** Return a canonical dedup key ONLY for unambiguous absolute or `~`-rooted paths without `$` shell variables (#1243 review #1). */
+function dedupPathOf(raw: string, homeDir: string): string | undefined {
+  const cleaned = unwrapped(raw.trim()).replace(/\\/g, '/')
+  if (cleaned === '' || cleaned.includes('$')) return undefined
+  if (!(cleaned === '~' || cleaned.startsWith('~/') || cleaned.startsWith('/') || /^[A-Za-z]:\//.test(cleaned))) return undefined
+  const norm = normalizeAuditPath(cleaned, homeDir)
+  return norm !== '' && isAbsoluteNormalized(norm) ? norm : undefined
+}
+
+/**
+ * Extract unambiguous absolute/`~` paths matching `kind` from free text (preserving quoted paths with spaces).
+ * `unresolved` is true whenever any matching protected reference cannot be resolved to a safe 24h dedup path
+ * (relative path, bare filename, `$var`, or unparseable reference) so it never hitchhikes on another path (#1243 review #1/#2).
+ */
+function inspectPathsInText(text: string, kind: CredentialKind, homeDir: string): { paths: string[]; unresolved: boolean } {
+  if (kind === 'authorization-header') return { paths: [], unresolved: true }
+  const match = (s: string): boolean => kind === 'credential-file' ? matchesFile(s) : matchesOther(s)
+  const out = new Set<string>()
+  let unresolved = false
+  // Respect quoted spans first so paths containing spaces (e.g. `"/srv/one/My Files/id_rsa"`) stay intact.
+  const tokenRe = /"((?:[^"\\]|\\.)*)"|'([^']*)'|([^\s"'<>|;()]+)/g
+  for (const m of text.matchAll(tokenRe)) {
+    const whole = (m[1] ?? m[2] ?? m[3] ?? '').trim()
+    if (whole === '' || !match(whole)) continue
+    const eqVal = m[3] !== undefined && /^[A-Za-z0-9_-]+=/.test(whole) ? whole.slice(whole.indexOf('=') + 1) : whole
+    const candidate = match(eqVal) ? eqVal : whole
+    const key = dedupPathOf(candidate, homeDir)
+    if (key !== undefined) out.add(key)
+    else unresolved = true
+  }
+  if (out.size === 0 && !unresolved && match(text)) unresolved = true
+  return { paths: [...out].sort(), unresolved }
+}
+
+/** Deduplication paths for an already-tokenized target string (never split on spaces, #1243 review #1/#2). */
+function inspectTargetWord(raw: string, kind: CredentialKind, homeDir: string): { paths: string[]; unresolved: boolean } {
+  if (kind === 'authorization-header') return { paths: [], unresolved: true }
+  const key = dedupPathOf(raw, homeDir)
+  if (key !== undefined) return { paths: [key], unresolved: false }
+  const eq = /^--?[A-Za-z0-9_-]+=(.+)$/.exec(raw)
+  if (eq !== null) {
+    const valKey = dedupPathOf(eq[1]!, homeDir)
+    if (valKey !== undefined) return { paths: [valKey], unresolved: false }
+  }
+  return { paths: [], unresolved: true }
+}
 
 const matchesOther = (text: string): boolean => OTHER_SESSION.some(re => re.test(text))
 
@@ -135,13 +692,52 @@ function field(args: unknown, names: readonly string[]): string | undefined {
   return undefined
 }
 
-/** A shell-ish word: its text with the quotes taken off. */
-function words(segment: string): string[] {
+/**
+ * A shell-ish word: its text with the quotes taken off. A word is what runs between spaces, a quoted stretch counted whole
+ * whether it opens the word or sits inside it (`name="a b"`). A backslash and the character after it are taken together, so
+ * an escaped quote opens nothing; a quote that never closes is kept as the character it is. A substitution (`$( )` or
+ * backticks) is part of its word whatever it holds, spaces included, and stays as it was written: it is read on its own.
+ * One pass, no backtracking over the rest of the text for each quote that fails to close.
+ */
+export function words(segment: string): string[] {
   const out: string[] = []
-  const re = /"((?:[^"\\]|\\.)*)"|'([^']*)'|(\S+)/g
-  for (let m = re.exec(segment); m !== null; m = re.exec(segment)) out.push(m[1] ?? m[2] ?? m[3] ?? '')
+  let word: string | undefined
+  const add = (text: string): void => { word = (word ?? '') + text }
+  for (let i = 0; i < segment.length;) {
+    const ch = segment[i]!
+    if (/\s/.test(ch)) { if (word !== undefined) out.push(word); word = undefined; i++; continue }
+    if (ch === '\\' && i + 1 < segment.length && !/\s/.test(segment[i + 1]!)) { add(segment.slice(i, i + 2)); i += 2; continue }
+    if (ch === '$' && segment[i + 1] === '(') {
+      const stop = Math.min(endOfSub(segment, i + 2) + 1, segment.length)
+      add(segment.slice(i, stop)); i = stop
+      continue
+    }
+    if (ch === '$' && segment[i + 1] === '{') {
+      const stop = Math.min(endOfBrace(segment, i + 2) + 1, segment.length)
+      add(segment.slice(i, stop)); i = stop
+      continue
+    }
+    if (ch === '`') {
+      const close = segment.indexOf('`', i + 1)
+      const stop = close < 0 ? segment.length : close + 1
+      add(segment.slice(i, stop)); i = stop
+      continue
+    }
+    if (ch === '"') {
+      DOUBLE_QUOTED.lastIndex = i
+      const m = DOUBLE_QUOTED.exec(segment)
+      if (m !== null) { add(m[1]!); i += m[0].length; continue }
+    }
+    if (ch === "'") {
+      const close = segment.indexOf("'", i + 1)
+      if (close >= 0) { add(segment.slice(i + 1, close)); i = close + 1; continue }
+    }
+    add(ch); i++
+  }
+  if (word !== undefined) out.push(word)
   return out
 }
+const DOUBLE_QUOTED = /"((?:[^"\\]|\\.)*)"/y
 
 /** Heredoc bodies are text the command writes or feeds, not a target: cut them before looking at the command. */
 function withoutHeredocs(command: string): string {
@@ -158,7 +754,7 @@ function withoutHeredocs(command: string): string {
 }
 
 /** Programs that read what they are given (the content, not just the name), or copy or send it on. */
-const READS = new Set(['cat', 'tac', 'head', 'tail', 'less', 'more', 'bat', 'nl', 'od', 'xxd', 'hexdump', 'strings', 'base64', 'openssl', 'gpg', 'sha256sum', 'shasum', 'md5sum', 'cut', 'sort', 'uniq', 'tr', 'wc', 'diff', 'cmp', 'paste', 'fold', 'jq', 'yq', 'source', '.', 'cp', 'scp', 'sftp', 'rsync', 'mv', 'tar', 'zip', 'unzip', 'gzip', 'gunzip', 'zcat', 'bzip2', 'xz', 'dd', 'sqlite3', 'ssh', 'ssh-add', 'security', 'pbcopy', 'tee', 'xargs'])
+const READS = new Set(['sudoedit', 'cat', 'tac', 'head', 'tail', 'less', 'more', 'bat', 'nl', 'od', 'xxd', 'hexdump', 'strings', 'base64', 'openssl', 'gpg', 'sha256sum', 'shasum', 'md5sum', 'cut', 'sort', 'uniq', 'tr', 'wc', 'diff', 'cmp', 'paste', 'fold', 'jq', 'yq', 'source', '.', 'cp', 'scp', 'sftp', 'rsync', 'mv', 'tar', 'zip', 'unzip', 'gzip', 'gunzip', 'zcat', 'bzip2', 'xz', 'dd', 'sqlite3', 'ssh', 'ssh-add', 'security', 'pbcopy', 'tee', 'xargs'])
 /** Programs whose first plain argument is a search pattern or script, not a file. */
 const PATTERN_FIRST = new Set(['grep', 'egrep', 'fgrep', 'rg', 'ag', 'ack', 'sed', 'awk'])
 /** Programs that make a request. */
@@ -171,7 +767,10 @@ const QUIET = new Set(['ls', 'find', 'tree', 'stat', 'du', 'df', 'echo', 'printf
 const GIT_READS = new Set(['add', 'show', 'diff', 'cat-file', 'archive', 'stash', 'hash-object', 'grep', 'log'])
 // A request call in program text. No trailing \b after a call's `(`: fetch("https://…") has a quote there, and a word boundary needs a word character on one side (#947 review B1).
 const AUTH_REQUEST_CODE = /\b(?:fetch\s*\(|got\s*\(|https?\.(?:request|get)\b|(?:axios|XMLHttpRequest|urlopen|urllib|aiohttp|httpx|HttpClient|curl|wget)\b|requests\.|http\.client|Invoke-(?:WebRequest|RestMethod))/
-const READ_CODE = /\b(readFileSync?|readFile|createReadStream|copyFile(Sync)?|cpSync|openSync\s*\(|readSync\s*\(|readv(?:Sync)?\s*\(|fs\.promises\.\w+|fsp\.\w+|promises\.(?:open|readFile|copyFile|cp|readdir)\s*\(|Bun\.(?:file|spawn|spawnSync)\s*\(|Deno\.(?:readTextFile|readTextFileSync|readFile|readFileSync|open|openSync|copyFile|copyFileSync|Command)\s*\(|open\s*\(|Path\s*\([^)]*\)\s*\.\s*(?:read_text|read_bytes|open)\s*\(|read_text\s*\(|read_bytes\s*\(|shutil\.copy\w*|subprocess\.(?:run|check_output|check_call|call|Popen)|os\.(?:system|popen|open)\s*\(|tools\.(read|read_image|grep|bash)|execSync|spawnSync|execFile(?:Sync)?|exec\s*\(|spawn\s*\(|fork\s*\()|\.(?:cp|open|read)\s*\(|\b(?:fs|fsp|Bun|Deno|os|child_process)\s*\[|\b(cat|head|tail|cp|scp|base64|source)\s/
+const READ_CODE = /\b(readFileSync?|readFile|createReadStream|copyFile(Sync)?|cpSync|openSync\s*\(|readSync\s*\(|readv(?:Sync)?\s*\(|fs\.promises\.\w+|fsp\.\w+|promises\.(?:open|readFile|copyFile|cp|readdir)\s*\(|Bun\.(?:file|spawn|spawnSync)\s*\(|Deno\.(?:readTextFile|readTextFileSync|readFile|readFileSync|open|openSync|copyFile|copyFileSync|Command)\s*\(|open\s*\(|load_dotenv\s*\(|dotenv_values\s*\(|dotenv\.config\s*\(|file_get_contents\s*\(|fopen\s*\(|(?:File|IO)\.(?:read|readlines|foreach|open|binread)\b|read_(?:json|csv|table|excel|yaml|parquet)\s*\(|np\.(?:load|loadtxt|genfromtxt)\s*\(|yaml\.(?:safe_)?load\s*\(|json\.load\s*\(|YAML\.load_file|Path\s*\([^)]*\)\s*\.\s*(?:read_text|read_bytes|open)\s*\(|read_text\s*\(|read_bytes\s*\(|shutil\.copy\w*|subprocess\.(?:run|check_output|check_call|call|Popen)|os\.(?:system|popen|open)\s*\(|tools\.(read|read_image|grep|bash)|execSync|spawnSync|execFile(?:Sync)?|exec\s*\(|spawn\s*\(|fork\s*\()|\.(?:cp|open|read|config)\s*\(|\b(?:fs|fsp|Bun|Deno|os|child_process)\s*\[|\b(cat|head|tail|cp|scp|base64|source)\s/
+
+/** The literal a `require(...)`, `import(...)` or `import ... from '...'` loads. */
+const LOADS_LITERAL = /\b(?:require|import)\s*\(\s*(['"`])((?:(?!\1).)*)\1|\bimport\b[^;\n]{0,200}?\bfrom\s*(['"`])((?:(?!\3).)*)\3/g
 
 /**
  * Extract actual file targets, pattern files, and file globs for pattern-first search/stream tools (`grep`, `rg`, `sed`,
@@ -274,24 +873,341 @@ function inlineExecutorCall(verb: string, rest: readonly string[]): { code: stri
 }
 
 /** Split a command at ; newline && || | & that are outside quotes, so a quoted script stays one piece. */
-function segments(command: string): string[] {
+export function segments(command: string): string[] {
   const out: string[] = []
   let current = '', quote = ''
+  // A substitution (`$( )` or backticks) or a `${ }` expansion is one piece of its statement whatever it holds: its own `;`, `|`,
+  // `&&` and line breaks end no statement of the outer command, and its quotes are its own. A substitution is read on its own
+  // (`substitutions`).
+  const substitutionEnd = (at: number): number => {
+    if (command[at] === '`') { const close = command.indexOf('`', at + 1); return close < 0 ? command.length : close + 1 }
+    if (command[at + 1] === '{') return Math.min(endOfBrace(command, at + 2, quote === '"') + 1, command.length)
+    return Math.min(endOfSub(command, at + 2) + 1, command.length)
+  }
+  const startsSubstitution = (at: number): boolean => command[at] === '`' || (command[at] === '$' && (command[at + 1] === '(' || command[at + 1] === '{'))
   for (let i = 0; i < command.length; i++) {
     const ch = command[i]!
+    if (quote !== "'" && startsSubstitution(i)) { const end = substitutionEnd(i); current += command.slice(i, end); i = end - 1; continue }
     if (quote !== '') {
       current += ch
       if (quote === '"' && ch === '\\' && i + 1 < command.length) { current += command[++i]!; continue }
       if (ch === quote) quote = ''
       continue
     }
+    // A backslash outside quotes takes the character after it as it is: `\"` opens no string, and `\;`, `\|`, `\&` and a
+    // backslash at the end of a line end no statement.
+    if (ch === '\\' && i + 1 < command.length) { current += ch + command[++i]!; continue }
     if (ch === '"' || ch === "'") { quote = ch; current += ch; continue }
     const next = command[i + 1] ?? '', prev = command[i - 1] ?? ''
-    const split = ch === ';' || ch === '\n' || ch === '\r' || ch === '|' || (ch === '&' && !/[0-9>&]/.test(prev) && !/[>&0-9]/.test(next))
+    const split = ch === ';' || ch === '\n' || ch === '\r' || ch === '|' || (ch === '&' && (next === '&' || (!/[0-9>&]/.test(prev) && !/[>&0-9]/.test(next))))
     if (split) { out.push(current); current = ''; if ((ch === '|' || ch === '&') && next === ch) i++; continue }
     current += ch
   }
   out.push(current)
+  return out
+}
+
+/** A flag whose value is a file the program reads, whatever the program does with its other arguments. */
+const READS_FILE_FLAG = /^--(?:from-file|to-file|files0-from|files-from|exclude-from|include-from|pathspec-from-file|password-file)=(.+)$/
+
+/** git's options before the subcommand that take the next word with them. */
+const GIT_VALUE_OPTS = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--exec-path', '--config-env'])
+
+/** Where git's subcommand stands, past its own options. */
+function gitSubcommandAt(rest: readonly string[]): number {
+  let i = 0
+  while (i < rest.length && rest[i]!.startsWith('-')) i += GIT_VALUE_OPTS.has(rest[i]!) ? 2 : 1
+  return i
+}
+
+/**
+ * The segment with its redirections taken out: `command` is what is left, `targets` are the files the shell opens for it
+ * (`<file`, `>file`, `>>file`, `2>file`, `&>file`, with or without a space, anywhere in the segment). A quoted or escaped
+ * sign is text, `<<` takes text, and `>&1` copies a descriptor.
+ */
+function redirections(segment: string): { command: string; targets: string[] } {
+  const out: string[] = [], targets: string[] = []
+  let quote = '', i = 0
+  while (i < segment.length) {
+    const ch = segment[i]!
+    // A substitution has quoting of its own and is read on its own: it passes through as it is.
+    if (quote !== "'" && (ch === '`' || (ch === '$' && segment[i + 1] === '('))) {
+      const close = ch === '`' ? segment.indexOf('`', i + 1) : endOfSub(segment, i + 2)
+      const end = close < 0 ? segment.length : close + 1
+      out.push(segment.slice(i, end))
+      i = end
+      continue
+    }
+    if (quote !== '') {
+      if (quote === '"' && ch === '\\' && i + 1 < segment.length) { out.push(ch, segment[i + 1]!); i += 2; continue }
+      if (ch === quote) quote = ''
+      out.push(ch); i++
+      continue
+    }
+    if (ch === '\\' && i + 1 < segment.length) { out.push(ch, segment[i + 1]!); i += 2; continue }
+    if (ch === '"' || ch === "'") { quote = ch; out.push(ch); i++; continue }
+    // `<(…)` and `>(…)` are process substitutions, not files.
+    if ((ch !== '<' && ch !== '>') || segment[i + 1] === '(') { out.push(ch); i++; continue }
+    if (ch === '<' && segment[i + 1] === '<') { while (segment[i] === '<') { out.push('<'); i++ } continue }
+    let j = i + 1
+    if (segment[j] === '>' || (ch === '>' && segment[j] === '|')) j++
+    if (segment[j] === '&') j++
+    dropDescriptor(out)
+    while (segment[j] === ' ' || segment[j] === '\t') j++
+    let target = '', inside = ''
+    for (; j < segment.length; j++) {
+      const c = segment[j]!
+      if (inside !== '') { if (c === inside) inside = ''; else target += c; continue }
+      if (c === '"' || c === "'") inside = c
+      else if (c === '\\' && j + 1 < segment.length) target += segment[++j]!
+      else if (/[\s<>();&|]/.test(c)) break
+      else target += c
+    }
+    if (target !== '' && !/^(?:\d+|-)$/.test(target)) targets.push(target)
+    out.push(' ')
+    i = j
+  }
+  return { command: out.join(''), targets }
+}
+
+/** Take off the descriptor number (a word of digits only) or the `&` written right before a redirect sign. */
+function dropDescriptor(out: string[]): void {
+  let k = out.length
+  while (k > 0 && /^\d$/.test(out[k - 1]!)) k--
+  if (k < out.length && (k === 0 || /^[\s({]$/.test(out[k - 1]!))) out.length = k
+  else if (out[out.length - 1] === '&') out.pop()
+}
+
+/** git's subcommands whose arguments may name a file at a revision, `<rev>:path`. */
+const GIT_REVISION_PATHS = new Set(['show', 'cat-file', 'diff', 'archive'])
+
+/** The `path` of each `<rev>:path` argument of a git call. */
+function gitRevisionPaths(rest: readonly string[]): string[] {
+  const at = gitSubcommandAt(rest)
+  if (!GIT_REVISION_PATHS.has(rest[at] ?? '')) return []
+  return rest.slice(at + 1).filter(item => !item.startsWith('-') && item.includes(':')).map(item => item.slice(item.lastIndexOf(':') + 1))
+}
+
+/** What a request program sends for a word with `@` in it (`@file`, `name=@file`). */
+const sentByAt = (word: string): string | undefined => { const at = word.indexOf('@'); return at < 0 ? undefined : word.slice(at + 1) }
+
+/**
+ * The files a shell command opens by its syntax, which a scan of its text does not see: redirections, `@file` handed to a
+ * request program and git's `<rev>:path`, in substitutions and `-c` scripts too.
+ */
+function namedByShell(command: string, depth = 0): string[] {
+  const text = withoutHeredocs(command)
+  const out: string[] = depth < 3 ? substitutions(text).flatMap(inner => namedByShell(inner, depth + 1)) : []
+  for (const segment of segments(text)) {
+    const { command: bare, targets } = redirections(segment)
+    out.push(...targets)
+    const w = fromProgram(words(bare))
+    if (w.length === 0) continue
+    const verb = (w[0]!.split('/').pop() ?? '').toLowerCase()
+    const rest = w.slice(1)
+    if (REQUESTS.has(verb)) for (const word of rest) { const sent = sentByAt(word); if (sent !== undefined) out.push(sent) }
+    if (verb === 'git') out.push(...gitRevisionPaths(rest))
+    if (SHELLS.has(verb) && depth < 2) {
+      const at = rest.findIndex(item => item === '-c' || /^-[a-z]*c$/.test(item))
+      if (at >= 0 && rest[at + 1] !== undefined) out.push(...namedByShell(rest[at + 1]!, depth + 1))
+    }
+  }
+  return out
+}
+
+/** Words that stand before the program a segment runs. */
+const BEFORE_PROGRAM = new Set(['nohup', 'builtin', '!', 'if', 'then', 'elif', 'else', 'while', 'until', 'do'])
+
+/**
+ * A program that runs the program named after its own words: the short and long options that take a value, how many
+ * operands come before the program, and the options after which the words that follow are not a program to run.
+ */
+interface Wrapper { readonly short: string; readonly long: readonly string[]; readonly operands: number; readonly itself?: { readonly short: string; readonly long: readonly string[]; readonly as: string }; readonly whole?: readonly string[]; readonly inline?: Inline }
+/** An option whose value is a string run as a command: by a shell, or cut into more of the wrapper's own words. */
+interface Inline { readonly short: string; readonly long: string; readonly by: 'shell' | 'words' }
+const wrapper = (short: string, long: readonly string[] = [], operands = 0, itself?: Wrapper['itself'], whole?: readonly string[]): Wrapper => ({ short, long, operands, ...(itself === undefined ? {} : { itself }), ...(whole === undefined ? {} : { whole }) })
+const runs = (own: Wrapper, inline: Inline): Wrapper => ({ ...own, inline })
+const WRAPPERS: ReadonlyMap<string, Wrapper> = new Map([
+  ['env', runs(wrapper('uCP', ['--unset', '--chdir']), { short: 'S', long: '--split-string', by: 'words' })],
+  // `sudo -e` edits the files that follow.
+  ['sudo', wrapper('aCcDghpRrtTUu', ['--auth-type', '--close-from', '--login-class', '--chdir', '--group', '--host', '--prompt', '--chroot', '--role', '--type', '--command-timeout', '--other-user', '--user'], 0, { short: 'e', long: ['--edit'], as: 'sudoedit' }, ['--login'])],
+  ['doas', wrapper('aCu')],
+  ['timeout', wrapper('ks', ['--kill-after', '--signal'], 1)],
+  ['time', wrapper('of', ['--output', '--format'])],
+  ['nice', wrapper('n', ['--adjustment'])],
+  ['ionice', wrapper('cnpPu', ['--class', '--classdata', '--pid', '--pgid', '--uid'])],
+  ['stdbuf', wrapper('ioe', ['--input', '--output', '--error'])],
+  ['setsid', wrapper('')],
+  ['flock', runs(wrapper('wE', ['--timeout', '--wait', '--conflict-exit-code'], 1), { short: 'c', long: '--command', by: 'shell' })],
+  ['chrt', wrapper('TPD', ['--sched-runtime', '--sched-period', '--sched-deadline'], 1)],
+  ['taskset', wrapper('', [], 1)],
+  ['exec', wrapper('a')],
+  // `command -v name` only looks a name up.
+  ['command', wrapper('', [], 0, { short: 'vV', long: [], as: 'command' })],
+])
+/**
+ * A wrapper is known by its bare name, or where the system keeps its programs: a script of the same name elsewhere is
+ * itself. `env` is known under any path.
+ */
+const SYSTEM_PROGRAM = /^(?:\/(?:usr\/(?:local\/)?)?s?bin\/|\/opt\/homebrew\/s?bin\/)?([^/]+)$/
+const wrapperOf = (head: string): Wrapper | undefined => WRAPPERS.get(head.endsWith('/env') ? 'env' : SYSTEM_PROGRAM.exec(head)?.[1] ?? '')
+
+/**
+ * The string an inline option is given: written against the option (`value`), or else the word after it. A quoted one
+ * written against the option was split at its spaces, so it is put together again up to its closing quote.
+ */
+function inlineValue(list: readonly string[], at: number, value: string): { text: string; next: number; unquoted?: true } {
+  if (value === '') return { text: list[at + 1] ?? '', next: at + 2 }
+  const quote = value[0] === '"' || value[0] === "'" ? value[0] : ''
+  if (quote === '') return { text: value, next: at + 1 }
+  let end = at
+  const closed = (word: string, from: number): boolean => word.length > from && word.endsWith(quote)
+  if (!closed(value, 1)) for (end = at + 1; end < list.length - 1 && !closed(list[end]!, 0); end++);
+  const joined = [value, ...list.slice(at + 1, end + 1)].join(' ')
+  // The words between were already taken out of their own quotes: which of them was quoted is no longer known.
+  return { text: joined.slice(1, joined.endsWith(quote) ? -1 : undefined), next: end + 1, unquoted: true }
+}
+
+interface Wrapped { at: number; as?: string; inline?: string; unquoted?: true }
+
+/**
+ * Where the words of the wrapper at `from` end: the program it runs, or the end of the list when it runs none. With `as`,
+ * what stands there is not a program: it is what the program named by `as` is given. With `inline`, the wrapper runs that
+ * string, and the words from `at` follow it.
+ */
+function wrappedAt(list: readonly string[], from: number, own: Wrapper): Wrapped {
+  let at = from + 1, operands = own.operands, as: string | undefined
+  const found = (): Wrapped => ({ at, ...(as === undefined ? {} : { as }) })
+  const given = (value: string): Wrapped => {
+    const { text, next, unquoted } = inlineValue(list, at, value)
+    return { at: next, inline: text.replace(/\\(["\\])/g, '$1'), ...(unquoted === undefined ? {} : { unquoted }) }
+  }
+  while (at < list.length) {
+    const item = list[at]!
+    if (item === '--') { at += 1 + operands; return found() }
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(item)) { at++; continue }
+    if (item.startsWith('--')) {
+      const equals = item.indexOf('=')
+      const name = equals < 0 ? item : item.slice(0, equals)
+      if (own.inline?.long.startsWith(name) === true) return given(equals < 0 ? '' : item.slice(equals + 1))
+      // A long option may be written short of its end; `whole` ones take no value, though they also begin one that does.
+      if (own.itself?.long.some(name => name.startsWith(item)) === true) as = own.itself.as
+      at += !item.includes('=') && own.whole?.includes(item) !== true && own.long.some(name => name.startsWith(item)) ? 2 : 1
+      continue
+    }
+    // A bare `-` is a flag too (`env -`).
+    if (item.startsWith('-')) {
+      // Letters written together: the first that takes a value takes the rest of the word, or the next word.
+      let takes = false
+      for (let i = 1; i < item.length; i++) {
+        if (own.short.includes(item[i]!)) { takes = i === item.length - 1; break }
+        if (own.inline?.short === item[i]) return given(item.slice(i + 1))
+        if (own.itself?.short.includes(item[i]!) === true) as = own.itself.as
+      }
+      at += takes ? 2 : 1
+      continue
+    }
+    if (operands === 0) return found()
+    operands--
+    at++
+  }
+  return found()
+}
+
+/** How many times one segment's words are cut again out of a string. */
+const INLINE_CUTS_MAX = 3
+/** What stands for the program of a segment that is not walked: cut more times than that, or its words not known. No program is named so. */
+const UNWALKED = '\u0000unwalked'
+
+/**
+ * The words `env -S` cuts from a string: `\_` is a space, and a `#` that starts a word comments out the rest. When the
+ * string's own quotes are no longer known (`unquoted`), nothing is guessed: a `#` that begins the string comments it all
+ * out; with an option or an assignment before the program, which may have had a quoted value with spaces or a `#` in it,
+ * the string is not walked; otherwise every word stands, since a `#` among a program's arguments may have been quoted.
+ */
+function envWords(text: string, unquoted = false): string[] {
+  const spaced = text.replace(/\\_/g, ' ')
+  if (unquoted) {
+    const all = words(spaced), first = all[0] ?? ''
+    if (first.startsWith('#')) return []
+    return first.startsWith('-') || /^[A-Za-z_][A-Za-z0-9_]*=/.test(first) ? [UNWALKED] : all
+  }
+  let quote = ''
+  for (let i = 0; i < spaced.length; i++) {
+    const ch = spaced[i]!
+    if (quote !== '') { if (ch === quote) quote = '' }
+    else if (ch === '"' || ch === "'") quote = ch
+    else if (ch === '#' && (i === 0 || /\s/.test(spaced[i - 1]!))) return words(spaced.slice(0, i))
+  }
+  return words(spaced)
+}
+
+/** Whether somewhere in a command a string that is cut into words is not walked. */
+function cutsTooDeep(command: string, depth = 0): boolean {
+  const text = withoutHeredocs(command)
+  if (depth < 3 && substitutions(text).some(inner => cutsTooDeep(inner, depth + 1))) return true
+  return segments(text).some(segment => {
+    const w = fromProgram(words(redirections(segment).command))
+    if (w[0] === UNWALKED) return true
+    if (depth >= 3 || !SHELLS.has((w[0]?.split('/').pop() ?? '').toLowerCase())) return false
+    const at = w.findIndex(item => /^-[a-z]*c$/.test(item))
+    return at >= 0 && w[at + 1] !== undefined && cutsTooDeep(w[at + 1]!, depth + 1)
+  })
+}
+
+/** The segment's words from its program on: assignments, {@link BEFORE_PROGRAM} and grouping marks are not the program. */
+function fromProgram(given: readonly string[]): string[] {
+  let list = given, at = 0, cuts = 0
+  while (at < list.length) {
+    const head = list[at]!.replace(/^[({]+/, '')
+    if (head === '' || /^[A-Za-z_][A-Za-z0-9_]*=/.test(head) || BEFORE_PROGRAM.has(head)) { at++; continue }
+    // `env … program`, `timeout 5 program` and the like: the program is what runs. With none, the wrapper reads nothing.
+    const own = wrapperOf(head)
+    if (own !== undefined) {
+      const next = wrappedAt(list, at, own)
+      if (next.inline !== undefined) {
+        // A shell's command is judged as `sh -c` is, with that walk's own limit on depth.
+        if (own.inline!.by === 'shell') return ['sh', '-c', next.inline]
+        // Strings cut into words again and again: past the limit the command is not walked (see cutsTooDeep).
+        if (++cuts > INLINE_CUTS_MAX) return [UNWALKED]
+        list = [head, ...envWords(next.inline, next.unquoted === true), ...list.slice(next.at)]
+        at = 0
+        continue
+      }
+      if (next.as !== undefined) return [next.as, ...list.slice(next.at)]
+      at = next.at
+      continue
+    }
+    return [head, ...list.slice(at + 1)]
+  }
+  return []
+}
+
+/** Programs that read nothing of their targets, but do take a credentials file when told to (a registry login, a release). */
+const TAKES_CREDENTIAL_FILES = new Set(['npm', 'pnpm', 'npx', 'yarn', 'gh', 'make'])
+/** An option whose value is the file the program takes its credentials from: `--key-file=f`, `--key-file f`, `--kubeconfig f`. */
+const CREDENTIAL_FILE_FLAG = /^--?(?:key-?file|keyfile|credentials?(?:-?file)?|kubeconfig|netrc(?:-?file)?|secrets?-?file|token-?file|auth-?file|identity-?file|private-?key(?:-?file)?|service-?account(?:-?(?:file|key))?|client-?secrets?(?:-?file)?|user-?config|passfile|pgpass-?file|vault-?password-?file|ssh-?key(?:-?file)?|config-?file)$/i
+/** An environment variable that names a credential file for the program it is set for: `KUBECONFIG=f`, `GOOGLE_APPLICATION_CREDENTIALS=f`. */
+const CREDENTIAL_ENV = /(?:KUBECONFIG|CONFIG_?FILE|CREDENTIALS?|KEY_?FILE|KEYFILE|SECRETS?_?FILE|TOKEN_?FILE|PASSWORD_?FILE|PASSFILE|PRIVATE_?KEY|NETRC|IDENTITY_?FILE|USERCONFIG|DOCKER_CONFIG|AWS_CONFIG_FILE|SSH_KEY)/i
+
+/** A flag that only leaves files out: its value is not something the program reads. */
+const LEAVES_OUT_FLAG = /^(?:exclude|ignore|skip)(?:-dir|-glob|-pattern)?$/
+
+/** `value` without the quotes at either end. Walked from both ends: a pattern anchored at the end costs the square of a long run. */
+function unquoted(value: string): string {
+  let from = 0, to = value.length
+  while (from < to && (value[from] === '"' || value[from] === "'")) from++
+  while (to > from && (value[to - 1] === '"' || value[to - 1] === "'")) to--
+  return value.slice(from, to)
+}
+
+/** The values of `--flag=value` arguments, without their quotes. */
+function flagValues(rest: readonly string[]): string[] {
+  const out: string[] = []
+  for (const item of rest) {
+    const m = /^--?([A-Za-z][\w.-]*)=(.+)$/.exec(item)
+    if (m !== null && !LEAVES_OUT_FLAG.test(m[1]!)) out.push(unquoted(m[2]!))
+  }
   return out
 }
 
@@ -302,16 +1218,51 @@ function segments(command: string): string[] {
  */
 function endOfSub(command: string, from: number): number {
   let single = false, double = false, depth = 0
+  // The state of each enclosing $( ), outermost first.
+  const outer: Array<{ double: boolean; depth: number }> = []
   for (let j = from; j < command.length; j++) {
     const ch = command[j]!
     if (single) { if (ch === "'") single = false; continue }
     if (ch === '\\') { j++; continue }
     if (ch === "'" && !double) { single = true; continue }
     if (ch === '"') { double = !double; continue }
-    if (ch === '$' && command[j + 1] === '(') { j = endOfSub(command, j + 2); continue }
+    if (ch === '$' && command[j + 1] === '(') { outer.push({ double, depth }); double = false; depth = 0; j++; continue }
     if (double) continue
     if (ch === '(') depth++
-    else if (ch === ')') { if (depth === 0) return j; depth-- }
+    else if (ch === ')') {
+      if (depth > 0) { depth--; continue }
+      const enclosing = outer.pop()
+      if (enclosing === undefined) return j
+      ;({ double, depth } = enclosing)
+    }
+  }
+  return command.length
+}
+
+/**
+ * Where a `${ }` expansion that opens just before `from` closes: the index of its `}`, or the end of the text when it never
+ * does. Single quotes hide everything up to their partner (unless `inDouble`: the expansion sits inside a double-quoted word, where
+ * a single quote is only a character), double quotes hide a `}`, a backslash escapes the next character, and
+ * a nested `${ }` or `$( )` is read through as a whole, so a `}` inside one closes nothing here.
+ */
+function endOfBrace(command: string, from: number, inDouble = false): number {
+  let single = false, double = false
+  // The quoting state of each enclosing `${ }`, outermost first (a loop, not a recursion: the text may be all `${`).
+  const outer: boolean[] = []
+  for (let j = from; j < command.length; j++) {
+    const ch = command[j]!
+    if (single) { if (ch === "'") single = false; continue }
+    if (ch === '\\') { j++; continue }
+    // Inside a double-quoted word a single quote is a character like any other (dash, zsh, ksh); bash refuses such a line.
+    if (ch === "'" && !double && !inDouble) { single = true; continue }
+    if (ch === '"') { double = !double; continue }
+    if (ch === '$' && command[j + 1] === '(') { j = endOfSub(command, j + 2); continue }
+    if (ch === '$' && command[j + 1] === '{') { outer.push(double); double = false; j++; continue }
+    if (ch === '}' && !double) {
+      const enclosing = outer.pop()
+      if (enclosing === undefined) return j
+      double = enclosing
+    }
   }
   return command.length
 }
@@ -346,71 +1297,182 @@ function substitutions(command: string): string[] {
   return out
 }
 
-/** Whether a shell command, read word by word, reads, sends or copies a protected target, or makes a request with a credential header. */
-function shellCard(command: string, kind: CredentialKind, depth = 0): boolean {
+/** Whether a shell command, read word by word, reads, sends or copies a protected target, or makes a request with a credential header; also collects safe 24h dedup paths (#1241/#1243). */
+function shellInspect(command: string, kind: CredentialKind, depth = 0, opts?: CredentialVerdictOptions): { card: boolean; paths: string[]; unresolved: boolean } {
+  const homeDir = opts?.homeDir ?? homedir()
+  const ownYglHome = opts?.ownYglHome
   const text = withoutHeredocs(command)
-  if (depth < 3) for (const inner of substitutions(text)) if (shellCard(inner, kind, depth + 1)) return true
-  for (const segment of segments(text)) {
-    let w = words(segment)
-    while (w.length > 0 && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(w[0]!) || ['sudo', 'time', 'nohup', 'command', 'exec', 'builtin'].includes(w[0]!))) w = w.slice(1)
-    if (w.length === 0) continue
-    const verb = (w[0]!.split('/').pop() ?? '').toLowerCase()
-    const rest = w.slice(1)
-    const protectedHere = (item: string): boolean => kind === 'credential-file' ? matchesFile(item) : kind === 'other-session' ? matchesOther(item) : false
-    // A redirect reads or writes its target: < file reads it, > file writes it.
-    for (let i = 0; i < rest.length; i++) {
-      const word = rest[i]!
-      const m = /^(\d?)(>>?|<)(.*)$/.exec(word)
-      if (m !== null && !word.startsWith('<<') && !word.startsWith('>&')) {
-        const target = m[3]! !== '' ? m[3]! : (rest[i + 1] ?? '')
-        if (protectedHere(target)) return true
+  let hitCard = false
+  let unresolved = false
+  const foundPaths = new Set<string>()
+  const addFreeTextPaths = (s: string): void => {
+    const res = inspectPathsInText(s, kind, homeDir)
+    for (const p of res.paths) foundPaths.add(p)
+    if (res.unresolved) unresolved = true
+  }
+
+  if (depth < 3) {
+    for (const inner of substitutions(text)) {
+      const sub = shellInspect(inner, kind, depth + 1, opts)
+      if (sub.card) {
+        hitCard = true
+        for (const p of sub.paths) foundPaths.add(p)
+        if (sub.unresolved) unresolved = true
       }
     }
+  }
+
+  let exportedYglHome: string | undefined
+  for (const segment of segments(text)) {
+    const { command: bare, targets } = redirections(segment)
+    const all = words(bare).map(withoutGroupEnd)
+    const w = fromProgram(all)
+    // `YGL_HOME=` among the words before the program (an assignment, or `env`'s) is what the program sees.
+    let segYglHome: string | undefined
+    for (const word of all.slice(0, Math.max(0, all.length - w.length))) {
+      const yglAssign = /^YGL_HOME=(.*)$/.exec(word)
+      if (yglAssign !== null) segYglHome = yglAssign[1]!
+    }
+    const verb = (w[0]?.split('/').pop() ?? '').toLowerCase()
+    const rest = w.slice(1)
+    const effectiveYglHome = segYglHome ?? exportedYglHome
+    const yglCtx = kind === 'credential-file'
+      ? yglCliOwnContext(verb, rest, effectiveYglHome, ownYglHome, homeDir)
+      : { isOwn: false }
+    const isExemptOwnYgl = (item: string): boolean =>
+      kind === 'credential-file' && yglCtx.isOwn && ownYglHome !== undefined && isOwnYglDbToken(item, ownYglHome, homeDir, yglCtx.boundHome)
+    const stripOwnYglTokens = (s: string): string => {
+      if (!(kind === 'credential-file' && yglCtx.isOwn && ownYglHome !== undefined)) return s
+      return replaceYglDbTokens(s, tok => isOwnYglDbToken(tok, ownYglHome, homeDir, yglCtx.boundHome) ? ' ' : tok)
+    }
+    const protectedHere = (item: string): boolean => {
+      if (isExemptOwnYgl(item)) return false
+      return kind === 'credential-file' ? matchesFile(item) : kind === 'other-session' ? matchesOther(item) : false
+    }
+    const recordMatch = (item: string): boolean => {
+      if (!protectedHere(item)) return false
+      hitCard = true
+      const res = inspectTargetWord(item, kind, homeDir)
+      for (const p of res.paths) foundPaths.add(p)
+      if (res.unresolved) unresolved = true
+      return true
+    }
+
+    // A redirect reads or writes its target: < file reads it, > file writes it.
+    for (const target of targets) recordMatch(target)
+    // Cut out of strings more times than is walked: what it does is not known, so the kind counts, whoever asked.
+    if (w[0] === UNWALKED) { hitCard = true; unresolved = true; continue }
+    if (w.length === 0) {
+      if (segYglHome !== undefined) exportedYglHome = segYglHome
+      continue
+    }
+    if (verb === 'export') {
+      for (const item of rest) {
+        const yglAssign = /^YGL_HOME=(.*)$/.exec(item)
+        if (yglAssign !== null) exportedYglHome = yglAssign[1]!
+      }
+      continue
+    }
+    if (kind !== 'authorization-header' && verb !== '' && (!QUIET.has(verb) || TAKES_CREDENTIAL_FILES.has(verb))) {
+      // `NAME=value program`, `env NAME=value program`: the value is what the program is told. A variable that names a credential
+      // file counts whatever the program; any other variable counts for a program that is not known to read only what it is given.
+      const unknown = !READS.has(verb) && !PATTERN_FIRST.has(verb) && !REQUESTS.has(verb) && verb !== 'git'
+      for (const word of all.slice(0, Math.max(0, all.length - w.length))) {
+        const assigned = /^([A-Za-z_][A-Za-z0-9_]*)=(.+)$/.exec(word)
+        if (assigned === null) continue
+        const value = unquoted(assigned[2]!)
+        if (CREDENTIAL_ENV.test(assigned[1]!) || (unknown && /[/~]|^\./.test(value))) recordMatch(value)
+      }
+      // `--key-file=f`, `--kubeconfig f`, `--netrc-file f`: the file the option points to is what the program reads.
+      for (let i = 0; i < rest.length; i++) {
+        const item = rest[i]!
+        const given = /^(--?[A-Za-z][\w-]*)=(.+)$/.exec(item)
+        if (given !== null) { if (CREDENTIAL_FILE_FLAG.test(given[1]!)) recordMatch(unquoted(given[2]!)); continue }
+        if (CREDENTIAL_FILE_FLAG.test(item) && rest[i + 1] !== undefined) recordMatch(unquoted(rest[i + 1]!))
+      }
+    }
+    if (kind !== 'authorization-header') for (const item of rest) { const file = READS_FILE_FLAG.exec(item)?.[1]; if (file !== undefined) recordMatch(unquoted(file)) }
     if (REQUESTS.has(verb)) {
-      if (kind === 'authorization-header' && AUTH_HEADER.test(segment)) return true
+      if (kind === 'authorization-header' && AUTH_HEADER.test(segment)) { hitCard = true; unresolved = true }
       // curl -d @file, --data-binary @file, -F name=@file, -T file, --upload-file file, wget --post-file file: the file is sent.
       for (let i = 0; i < rest.length; i++) {
         const word = rest[i]!
-        const sent = /@(.+)$/.exec(word)?.[1] ?? (/^(-T|--upload-file|--post-file|--body-file)$/.test(word) ? rest[i + 1] : undefined)
-        if (sent !== undefined && protectedHere(sent)) return true
+        const sent = sentByAt(word) ?? /^(?:--upload-file|--post-file|--body-file)=(.+)$/.exec(word)?.[1]
+          ?? (/^(-T|--upload-file|--post-file|--body-file)$/.test(word) ? rest[i + 1] : undefined)
+        if (sent !== undefined) recordMatch(sent)
       }
       continue
     }
     if (SHELLS.has(verb) && depth < 2) {
       const at = rest.findIndex(item => item === '-c' || /^-[a-z]*c$/.test(item))
-      if (at >= 0 && rest[at + 1] !== undefined) { if (shellCard(rest[at + 1]!, kind, depth + 1)) return true; continue }
+      if (at >= 0 && rest[at + 1] !== undefined) {
+        const sub = shellInspect(rest[at + 1]!, kind, depth + 1, opts)
+        if (sub.card) {
+          hitCard = true
+          for (const p of sub.paths) foundPaths.add(p)
+          if (sub.unresolved) unresolved = true
+        }
+        continue
+      }
     }
     if (EXECUTORS.has(verb) || SHELLS.has(verb) || (verb === 'find' && rest.some(item => /^-(exec|execdir|ok|okdir)$/.test(item)))) {
       // Inline `node -e/-p <code>` or `python3 -c <code>` reuses codeCard target analysis (#895); non-code args still check protectedHere.
       const inline = inlineExecutorCall(verb, rest)
       if (inline !== undefined) {
         if (kind === 'authorization-header') {
-          if (AUTH_HEADER.test(segment) && AUTH_REQUEST_CODE.test(segment)) return true
+          if (AUTH_HEADER.test(segment) && AUTH_REQUEST_CODE.test(segment)) { hitCard = true; unresolved = true }
           continue
         }
-        if (inline.extraArgs.some(protectedHere)) return true
-        if (codeCard(inline.code, kind)) return true
+        for (const arg of inline.extraArgs) recordMatch(arg)
+        if (codeCard(inline.code, kind, opts)) { hitCard = true; addFreeTextPaths(inline.code) }
         continue
       }
       // What these run cannot be read from the command: a protected name anywhere in it counts, and so does a credential header with a request.
-      if (kind === 'authorization-header') { if (AUTH_HEADER.test(segment) && AUTH_REQUEST_CODE.test(segment)) return true }
-      else if (protectedHere(segment)) return true
+      // #1243 review #3: for `node <ygl-trees> ...` targeting own YGL_HOME, strip ONLY verified own `ygl*.db` tokens so every other protected arg (e.g. `--file=/other/id_rsa`) still triggers a card.
+      if (kind === 'authorization-header') { if (AUTH_HEADER.test(segment) && AUTH_REQUEST_CODE.test(segment)) { hitCard = true; unresolved = true } }
+      else {
+        const effectiveSegment = stripOwnYglTokens(segment)
+        if (protectedHere(effectiveSegment)) { hitCard = true; addFreeTextPaths(effectiveSegment) }
+      }
       continue
     }
     if (kind === 'authorization-header') continue
+    if (yglCtx.isOwn && kind === 'credential-file') {
+      // #1241/#1243: verified `ygl-trees`/`ygl` CLI targeting own YGL_HOME — exempt ONLY own `ygl*.db` tokens; inspect all other args AND `--flag=<val>` values.
+      for (const item of rest) {
+        if (/^\d?[<>]/.test(item)) continue
+        const flagVal = /^--?[A-Za-z0-9_-]+=(.+)$/.exec(item)?.[1]
+        if (flagVal !== undefined) { recordMatch(flagVal); continue }
+        if (item.startsWith('-')) continue
+        recordMatch(item)
+      }
+      continue
+    }
     if (PATTERN_FIRST.has(verb)) {
       const { targets, patternFiles, globs } = patternCommandTargets(verb, rest)
-      if (targets.some(protectedHere) || patternFiles.some(protectedHere) || globs.some(protectedHere)) return true
+      for (const item of [...targets, ...patternFiles, ...globs]) recordMatch(item)
       continue
     }
     const plain = rest.filter(item => !item.startsWith('-') && !/^\d?[<>]/.test(item))
-    if (verb === 'git') { if (rest[0] !== undefined && GIT_READS.has(rest[0]) && plain.slice(1).some(protectedHere)) return true; continue }
-    if (READS.has(verb)) { if (plain.some(protectedHere)) return true; continue }
+    if (verb === 'git') {
+      const at = gitSubcommandAt(rest)
+      if (GIT_READS.has(rest[at] ?? '')) for (const item of rest.slice(at + 1)) { if (!item.startsWith('-') && !/^\d?[<>]/.test(item)) recordMatch(item) }
+      for (const path of gitRevisionPaths(rest)) recordMatch(path)
+      continue
+    }
+    if (READS.has(verb)) {
+      for (const item of plain) recordMatch(item)
+      continue
+    }
     if (QUIET.has(verb)) continue
     // An unknown program given a path to a protected place: it may read it, so it counts (a bare word does not).
-    if (plain.some(item => protectedHere(item) && /[/~]|^\./.test(item))) return true
+    for (const item of [...plain, ...flagValues(rest)]) { if (/[/~]|^\./.test(item)) recordMatch(item) }
   }
-  return false
+  return { card: hitCard, paths: unresolved ? [] : [...foundPaths].sort(), unresolved }
+}
+
+function shellCard(command: string, kind: CredentialKind, depth = 0, opts?: CredentialVerdictOptions): boolean {
+  return shellInspect(command, kind, depth, opts).card
 }
 
 /**
@@ -503,7 +1565,8 @@ function carryingNames(code: string, kind: CredentialKind): Set<string> {
   const decl = /(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=|for\s*\(\s*(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s+of\s+|\b([A-Za-z_$][\w$]*)\s*=(?![=>])/g
   // Scan to the top-level '=' using the same balanced-pattern splitter as paramNames; the first '}' may be nested.
   const destructure = /(?:const|let|var)\s*(?=\{)/g
-  const callback = /([A-Za-z_$][\w$.]*)\s*\.\s*(?:forEach|map|filter|find|some|every|flatMap|reduce|reduceRight)\s*\(\s*(?:\(([^)]*)\)\s*=>|([A-Za-z_$][\w$]*)\s*=>|([A-Za-z_$][\w$]*)\s*\))/g
+  // The receiver is taken from the start of its run of name characters, after any digits or dots.
+  const callback = /(?<![\w$.])[\d.]*([A-Za-z_$][\w$.]*)\s*\.\s*(?:forEach|map|filter|find|some|every|flatMap|reduce|reduceRight)\s*\(\s*(?:\(([^)]*)\)\s*=>|([A-Za-z_$][\w$]*)\s*=>|([A-Za-z_$][\w$]*)\s*\))/g
   for (let pass = 0; pass < 3; pass++) {
     let m: RegExpExecArray | null
     decl.lastIndex = 0
@@ -575,7 +1638,7 @@ function unquoteLiteral(raw: string): string | undefined {
   return out
 }
 
-function codeCard(code: string, kind: CredentialKind): boolean {
+function codeCard(code: string, kind: CredentialKind, opts?: CredentialVerdictOptions): boolean {
   if (kind === 'authorization-header') return AUTH_HEADER.test(code) && AUTH_REQUEST_CODE.test(code)
   const read = withoutSearchTerms(code)
   const hit = (text: string): boolean => (kind === 'credential-file' ? matchesFileInCode(text) : matchesOther(text))
@@ -583,6 +1646,10 @@ function codeCard(code: string, kind: CredentialKind): boolean {
   const mentions = (text: string): boolean => [...carrying].some(name => new RegExp('\\b' + name + '\\b').test(text))
   const params = carrying.size === 0 ? new Set<string>() : new Set([...declaredParams(read).values()].flat())
   const bound = (text: string): boolean => [...params].some(name => new RegExp('\\b' + name + '\\b').test(text))
+  // `require('f')`, `import('f')` and `import x from 'f'` load the file they name, but a program is full of them: only one whose own
+  // literal is a protected file is a read (what else the program says is no part of it).
+  // (A quote that the shell word was cut with — `\"` in a double-quoted word, `'\''` in a single-quoted one — is still the program's quote.)
+  for (const loaded of read.replaceAll(/\\(["'`])/g, '$1').matchAll(LOADS_LITERAL)) if ((kind === 'credential-file' ? matchesFile : matchesOther)(loaded[2] ?? loaded[4] ?? '')) return true
   const sites = new RegExp(READ_CODE.source, 'g')
   for (let m = sites.exec(read); m !== null; m = sites.exec(read)) {
     const window = siteWindow(read, m.index)
@@ -590,7 +1657,7 @@ function codeCard(code: string, kind: CredentialKind): boolean {
     if (bashLit !== null) {
       const decoded = unquoteLiteral(bashLit[1]!)
       if (decoded !== undefined) {
-        if (shellCard(decoded, kind)) return true
+        if (shellCard(decoded, kind, 0, opts)) return true
         sites.lastIndex = m.index + window.length
         continue
       }
@@ -623,37 +1690,265 @@ function fileTargets(args: unknown): string[] {
  * the target, a search term and the body of a write are not; a shell command is read word by word. A tool or shape that is
  * not known keeps the old rule (every hit is a card).
  */
-export function credentialVerdict(tool: string, args: unknown): CredentialVerdict {
+export function credentialVerdict(tool: string, args: unknown, opts?: CredentialVerdictOptions): CredentialVerdict {
+  const text = analyzedText(tool, args)
+  const tooLong = text !== undefined && text.length > (opts?.analysisCap ?? ANALYSIS_CAP)
+  // Only `env` cuts a string into words, so only a command that names it is looked at.
+  const nested = !tooLong && text !== undefined && SHELL_TOOLS.has(tool) && text.includes('env') && cutsTooDeep(text)
+  if (text !== undefined && (tooLong || nested)) {
+    // Nothing is known of what it opens, so only the same text again, run in the same directory, may share its card.
+    const directory = field(args, ['workdir', 'cwd', 'Cwd']) ?? ''
+    const same = [`over-cap:${createHash('sha256').update(`${tool}\0${directory}\0`).update(text, 'utf16le').digest('hex')}`]
+    return { kinds: [...EVERY_KIND], card: [...EVERY_KIND], paths: { 'credential-file': same, 'authorization-header': same, 'other-session': same }, overCap: true, ...(nested ? { nested: true as const } : {}) }
+  }
   const kinds = credentialAccess(args)
   if (kinds.length === 0) return { kinds, card: [] }
-  const card = (rule: (kind: CredentialKind) => boolean): CredentialVerdict => ({ kinds, card: kinds.filter(rule) })
+  const homeDir = opts?.homeDir ?? homedir()
+  const ownYglHome = opts?.ownYglHome
+  const withPaths = (cardKinds: CredentialKind[], pathMap: Partial<Record<CredentialKind, readonly string[]>>): CredentialVerdict => {
+    const filtered: Partial<Record<CredentialKind, readonly string[]>> = {}
+    for (const k of cardKinds) {
+      const list = pathMap[k]
+      if (list !== undefined && list.length > 0) filtered[k] = list
+    }
+    return Object.keys(filtered).length > 0 ? { kinds, card: cardKinds, paths: filtered } : { kinds, card: cardKinds }
+  }
+  const card = (rule: (kind: CredentialKind) => boolean, pathFor?: (kind: CredentialKind) => readonly string[]): CredentialVerdict => {
+    const cardKinds = kinds.filter(rule)
+    if (pathFor === undefined) return { kinds, card: cardKinds }
+    const pathMap: Partial<Record<CredentialKind, readonly string[]>> = {}
+    for (const k of cardKinds) pathMap[k] = pathFor(k)
+    return withPaths(cardKinds, pathMap)
+  }
   const place = (target: string | undefined) => (kind: CredentialKind): boolean => target !== undefined && (kind === 'credential-file' ? matchesFile(target) : kind === 'other-session' ? matchesOther(target) : false)
+  const resolvedPathsIn = (text: string | undefined) => (kind: CredentialKind): readonly string[] => {
+    if (text === undefined) return []
+    const res = inspectPathsInText(text, kind, homeDir)
+    return res.unresolved ? [] : res.paths
+  }
   switch (tool) {
     case 'read': case 'read_image': case 'write': case 'edit':
     case 'Read': case 'Write': case 'Edit':
     case 'read_file': case 'write_file': case 'edit_file': case 'view_file': {
       const target = field(args, ['file_path', 'path', 'Path', 'TargetFile', 'AbsolutePath'])
-      return target === undefined ? { kinds, card: kinds } : card(place(target))
+      if (target === undefined) return card(() => true, resolvedPathsIn(callText(args)))
+      const key = dedupPathOf(target, homeDir)
+      return card(place(target), k => k === 'authorization-header' || key === undefined ? [] : [key])
     }
     case 'grep': case 'Grep': case 'grep_search': {
       // The pattern is a search term; the path and the file filter are where it looks, and a search reads what it finds.
-      const scope = [field(args, ['path', 'SearchPath']), field(args, ['include', 'glob'])].filter((item): item is string => item !== undefined).join(' ')
-      return card(place(scope === '' ? undefined : scope))
+      const pathArg = field(args, ['path', 'SearchPath'])
+      const globArg = field(args, ['include', 'glob'])
+      const parts = [pathArg, globArg].filter((item): item is string => item !== undefined)
+      const scope = parts.join(' ')
+      return card(place(scope === '' ? undefined : scope), kind => {
+        if (kind === 'authorization-header') return []
+        const out = new Set<string>()
+        for (const p of parts) {
+          if (!(kind === 'credential-file' ? matchesFile(p) : matchesOther(p))) continue
+          const key = dedupPathOf(p, homeDir)
+          if (key === undefined) return []
+          out.add(key)
+        }
+        return [...out].sort()
+      })
     }
     case 'glob': case 'Glob': case 'find_by_name': case 'web_fetch': return card(() => false)
     case 'bash': case 'Bash': case 'run_command': {
       const command = field(args, ['command', 'CommandLine'])
-      return command === undefined ? { kinds, card: kinds } : card(kind => shellCard(command, kind))
+      if (command === undefined) return card(() => true, resolvedPathsIn(callText(args)))
+      const cardKinds: CredentialKind[] = []
+      const pathMap: Partial<Record<CredentialKind, readonly string[]>> = {}
+      for (const k of kinds) {
+        const res = shellInspect(command, k, 0, opts)
+        if (res.card) {
+          cardKinds.push(k)
+          if (!res.unresolved && res.paths.length > 0) pathMap[k] = res.paths
+        }
+      }
+      return withPaths(cardKinds, pathMap)
     }
     case 'run_code': {
       const code = field(args, ['code'])
-      return code === undefined ? { kinds, card: kinds } : card(kind => codeCard(code, kind))
+      if (code === undefined) return card(() => true, resolvedPathsIn(callText(args)))
+      return card(kind => codeCard(code, kind, opts), resolvedPathsIn(code))
     }
     default: {
-      if (!isNoteTool(tool)) return { kinds, card: kinds }
+      if (tool.startsWith('mcp__ygl__') && ownYglHome !== undefined && ownYglHome.trim() !== '') {
+        // #1241: team session calling mcp__ygl__* against its own ygl workspace .db is record-only (no P1 card).
+        const ownOnly = isMcpYglOwnOnly(args, ownYglHome, homeDir)
+        return card(
+          kind => kind === 'credential-file' ? !ownOnly : true,
+          resolvedPathsIn(callText(args)),
+        )
+      }
+      if (!isNoteTool(tool)) return card(() => true, resolvedPathsIn(callText(args)))
       // A note tool's text is inert, but its files field names workspace files the host stages and sends to the owner: a protected one is an actual send (#947 follow-up)
       const files = fileTargets(args)
-      return card(kind => files.some(file => kind === 'credential-file' ? matchesFile(file) : kind === 'other-session' ? matchesOther(file) : false))
+      return card(
+        kind => files.some(file => kind === 'credential-file' ? matchesFile(file) : kind === 'other-session' ? matchesOther(file) : false),
+        kind => {
+          if (kind === 'authorization-header') return []
+          const out = new Set<string>()
+          for (const f of files) {
+            if (!(kind === 'credential-file' ? matchesFile(f) : matchesOther(f))) continue
+            const key = dedupPathOf(f, homeDir)
+            if (key === undefined) return []
+            out.add(key)
+          }
+          return [...out].sort()
+        },
+      )
     }
   }
+}
+/**
+ * #1296: the target part of the repeat key, that is, what a「知道了」may keep quiet. When every carded kind resolved to
+ * protected paths, those paths. Otherwise (a request header has no path, or a reference did not resolve) only the very
+ * same call: a host, or any part of a command, would cover requests the owner never saw. The call's description is not
+ * part of it, and only a digest of the call is kept.
+ */
+export function credentialTargetDigest(args: unknown, cardKinds: readonly CredentialKind[], paths?: Readonly<Partial<Record<CredentialKind, readonly string[]>>>): string {
+  if (cardKinds.length > 0 && cardKinds.every(kind => (paths?.[kind]?.length ?? 0) > 0)) return [...new Set(cardKinds.flatMap(kind => paths![kind]!))].sort().join('|')
+  return credentialCallDigest(args)
+}
+
+/** A digest of this very call: its arguments but for the description, so only the same call again has the same one. */
+export function credentialCallDigest(args: unknown): string {
+  const call = args !== null && typeof args === 'object' && !Array.isArray(args)
+    // Preserve the established en-US digest order for existing approvals across host locales.
+    ? Object.entries(args).filter(([key]) => key !== 'description').sort(([a], [b]) => a.localeCompare(b, 'en-US'))
+    : args
+  return 'call:' + createHash('sha256').update(JSON.stringify(call) ?? '').digest('hex')
+}
+
+/** Programs that put what they are given on another machine, or on a service. */
+const SENDS = new Set(['curl', 'wget', 'http', 'https', 'httpie', 'xh', 'grpcurl', 'nc', 'ncat', 'netcat', 'telnet', 'socat', 'ssh', 'mosh', 'sshpass', 'ftp', 'lftp', 'tftp', 'sftp', 'rclone', 's3cmd', 'aws', 'gsutil', 'az', 'gcloud', 'gh', 'hub', 'mail', 'mailx', 'sendmail', 'mutt', 'swaks', 'dig', 'nslookup', 'host', 'drill', 'ping'])
+/** Programs that copy between machines when one of their arguments names another machine, and within this one when none does. */
+const SENDS_TO_REMOTE = new Set(['scp', 'rsync'])
+/** Programs that send only for some of their subcommands. */
+const SENDS_WITH: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+  ['git', new Set(['push', 'send-email'])], ['hg', new Set(['push'])], ['svn', new Set(['commit', 'ci', 'import'])],
+  ['docker', new Set(['push', 'cp'])], ['podman', new Set(['push', 'cp'])], ['kubectl', new Set(['cp', 'exec', 'port-forward'])],
+  ['npm', new Set(['publish'])], ['yarn', new Set(['publish'])], ['pnpm', new Set(['publish'])], ['twine', new Set(['upload'])], ['openssl', new Set(['s_client', 's_server'])],
+])
+/** An argument that names another machine: `host:path`, `user@host:path`, `user@[::1]:path`, or an `rsync://`, `ssh://` address. */
+const REMOTE_ARGUMENT = /^(?:[A-Za-z][A-Za-z0-9+.-]*:\/\/|(?:[\w.-]+@)?(?:\[[0-9A-Fa-f:.]+\]|[\w.-]+):(?!\/\/))/
+/** Programs that run the words after their own options as a program: those words are the program. */
+const RUNS_OPERANDS = new Set(['find', 'xargs', 'parallel', 'busybox', 'nohup', 'watch', 'script', 'unbuffer', 'strace', 'ltrace'])
+/** Shells: given a string with -c they run it; given none they run a script that cannot be seen from here. `su -c` runs a string too. */
+const SCRIPT_SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'ash', 'csh', 'tcsh', 'fish'])
+const STRING_SHELLS = new Set([...SCRIPT_SHELLS, 'su'])
+/** Builtins that run text that cannot be seen from here. */
+const RUNS_UNSEEN = new Set(['eval', 'source', '.'])
+/** What a program uses to reach the network. */
+const NETWORK_API = /\b(?:fetch|web_fetch|web_search|XMLHttpRequest|WebSocket|axios|urllib3?|httpx|aiohttp|http\.client|http\.request|https\.request|http2\.connect|net\.connect|net\.Socket|dgram|create_connection|smtplib|ftplib|paramiko|boto3|net\/http|open-uri|LWP|IO::Socket)\b|\brequests\.(?:get|post|put|patch|request)\b|\brequire\(\s*['"](?:https?|net|tls|dgram|http2)['"]\s*\)|\bfile_get_contents\(\s*['"]https?|\/dev\/(?:tcp|udp)\/|\/inet\//
+/** The programs above, named inside the text of a program that is not a shell command (it may run them). */
+const SENDING_NAMES = /(?<![\w./-])(?:curl|wget|scp|rsync|sftp|ncat|netcat|socat|rclone)(?![\w-])/
+
+/** What a shell makes of a program word: backslashes and quotes come off. A word the shell would still have to expand is not known. */
+const programName = (word: string): { name: string; known: boolean } => ({ name: (word.replace(/\\(.)/g, '$1').replace(/["']/g, '').split('/').pop() ?? '').toLowerCase(), known: !/[$`(]/.test(word) })
+
+interface Run { readonly program: string; readonly known: boolean; readonly rest: string[]; /** Files the segment reads or writes through redirections. */ readonly targets: string[] }
+
+/** The program of each segment of a shell command, with its arguments, in substitutions and in the string a shell is given too. */
+function runsOf(command: string, depth = 0): Run[] {
+  const text = withoutHeredocs(command)
+  const out: Run[] = depth < 3 ? substitutions(text).flatMap(inner => runsOf(inner, depth + 1)) : []
+  for (const segment of segments(text)) {
+    const split = redirections(segment)
+    const w = fromProgram(words(split.command))
+    if (w.length === 0) continue
+    const { name, known } = w[0] === UNWALKED ? { name: UNWALKED, known: false } : programName(w[0]!)
+    out.push({ program: name, known, rest: w.slice(1), targets: split.targets })
+    if (depth < 3 && STRING_SHELLS.has(name)) {
+      const at = w.findIndex(item => /^-[a-z]*c$/.test(item))
+      if (at >= 0 && w[at + 1] !== undefined) out.push(...runsOf(w[at + 1]!, depth + 1))
+    }
+  }
+  return out
+}
+
+/**
+ * Whether running `program` with these arguments puts anything on another machine. `operand`: the program is a word after
+ * `find -exec`, `xargs` and the like, where a lone `.` or an option is not a program, and a script is not run from stdin.
+ */
+function sendsBy(program: string, known: boolean, rest: readonly string[], operand = false): boolean {
+  if (!known || program === UNWALKED || SENDS.has(program)) return true
+  if (SENDS_TO_REMOTE.has(program) && rest.some(item => REMOTE_ARGUMENT.test(item))) return true
+  if (SENDS_WITH.get(program)?.has(rest.find(item => SENDS_WITH.get(program)!.has(item)) ?? '') === true) return true
+  const at = rest.findIndex(item => /^-[a-z]*c$/.test(item))
+  if (STRING_SHELLS.has(program) && at >= 0 && rest[at + 1] !== undefined) {
+    // `find -exec sh -c '…'`: the string is a command of its own.
+    if (operand && runsOf(rest[at + 1]!, 1).some(run => sendsBy(run.program, run.known, run.rest))) return true
+  }
+  if (operand) return false
+  if (RUNS_UNSEEN.has(program)) return true
+  if (SCRIPT_SHELLS.has(program) && at < 0) return true
+  if (RUNS_OPERANDS.has(program)) {
+    // find -exec, xargs, parallel, busybox applets: a word after them may be the program that runs.
+    const from = program === 'find' ? rest.flatMap((item, i) => /^-(?:exec|execdir|ok|okdir)$/.test(item) ? [i + 1] : []) : rest.map((_item, i) => i)
+    for (const i of from) {
+      const word = rest[i]
+      if (word === undefined || /^[-{]/.test(word) || word === '.' || word === ';' || word === '+') continue
+      const next = programName(word)
+      if (sendsBy(next.name, next.known, rest.slice(i + 1), true)) return true
+    }
+  }
+  return false
+}
+
+/**
+ * Whether a call puts anything on another machine: a shell command that runs a program that sends (a request, a copy to
+ * another machine, a connection, a push), or a program that reaches the network. A command that cannot be walked, or whose
+ * program is not known until the shell has expanded it, or that runs a script that cannot be seen, counts, since what it does
+ * is not known. It says nothing of what is sent; see {@link sendsProtected}.
+ */
+export function sendsOutward(tool: string, args: unknown): boolean {
+  const command = SHELL_TOOLS.has(tool) ? field(args, ['command', 'CommandLine']) : undefined
+  if (command === undefined) { const text = callText(args); return NETWORK_API.test(text) || SENDING_NAMES.test(text) }
+  try {
+    for (const { program, known, rest } of runsOf(command)) if (sendsBy(program, known, rest)) return true
+  } catch { return true }
+  return NETWORK_API.test(command)
+}
+
+/** Options whose value is a local file used to log in or to check a certificate: the file stays here, it is not what is sent. */
+const AUTH_VALUE_OPTIONS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+  ['ssh', new Set(['-i', '-F', '-J'])], ['scp', new Set(['-i', '-F', '-J'])], ['sftp', new Set(['-i', '-F', '-J'])], ['mosh', new Set(['-i', '-F'])], ['sshpass', new Set(['-f', '-i', '-F'])],
+  ['rsync', new Set(['-e', '--rsh'])],
+  ['curl', new Set(['-E', '--cert', '--key', '--cacert', '--capath', '--netrc-file', '-K', '--config', '--proxy-cert', '--proxy-key'])],
+  ['wget', new Set(['--certificate', '--private-key', '--ca-certificate', '--ca-directory', '--load-cookies'])],
+])
+const AUTH_OPTION_ATTACHED = /^(?:-o\s*(?:IdentityFile|CertificateFile|IdentityAgent|UserKnownHostsFile|GlobalKnownHostsFile|ControlPath)=|-i(?=\S)|--(?:rsh|cert|key|cacert|capath|netrc-file|config|certificate|private-key|ca-certificate|load-cookies|proxy-cert|proxy-key)=)/i
+
+/** The arguments of a run that are what it works on, without the files it only logs in with. */
+function payloadOf(run: Run): string[] {
+  const names = AUTH_VALUE_OPTIONS.get(run.program)
+  if (names === undefined) return run.rest
+  const out: string[] = []
+  for (let i = 0; i < run.rest.length; i++) {
+    const item = run.rest[i]!
+    if (names.has(item) || (/^-o$/i.test(item) && /^(?:IdentityFile|CertificateFile|IdentityAgent|UserKnownHostsFile|GlobalKnownHostsFile|ControlPath)=/i.test(run.rest[i + 1] ?? ''))) { i++; continue }
+    if (AUTH_OPTION_ATTACHED.test(item)) continue
+    out.push(item)
+  }
+  return out
+}
+
+const namesProtected = (text: string): boolean => matchesFile(text) || OTHER_SESSION.some(re => re.test(text))
+
+/**
+ * Whether a call sends a protected file, or another session's credentials, outward: it sends anything outward and a protected
+ * name is among what it works on, rather than only a key or a certificate it logs in with (`ssh -i key host`). Where that
+ * cannot be told (a program that is not a shell command, a command that cannot be walked) any protected name in the call counts.
+ */
+export function sendsProtected(tool: string, args: unknown): boolean {
+  if (!sendsOutward(tool, args)) return false
+  const command = SHELL_TOOLS.has(tool) ? field(args, ['command', 'CommandLine']) : undefined
+  if (command === undefined) return namesProtected(callText(args))
+  let runs: Run[]
+  try { runs = runsOf(command) } catch { return namesProtected(command) }
+  if (runs.some(run => run.program === UNWALKED)) return namesProtected(command)
+  return runs.some(run => payloadOf(run).some(namesProtected) || run.targets.some(namesProtected) || namesProtected(run.program))
 }

@@ -10,7 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 vi.setConfig({ testTimeout: 25_000 })
 import { bootNode, reservePort, runContext, steerText } from './harness.ts'
 
-const SCOPE = { teamScopeRouting: false, teamScopeInfo: false, sessionNodes: true } as const
+const SCOPE = { teamScope: false, sessionNodes: true } as const
 
 /**
  * The TS stand-in: a second loopback origin for the same host. Linux routes all of 127/8 to lo, so 127.0.0.2 works there

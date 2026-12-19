@@ -28,11 +28,12 @@ describe('S3 batch 2: menu and chips wiring (source-level pins)', () => {
     expect(view).toContain('upEl.disabled = child.slots >= 16')
   })
 
-  it('the drop dispatch moved out unchanged in behaviour (same 入队/reorder/leave emits)', () => {
+  it('the drop dispatch moved out unchanged in behaviour (入队/reorder emits; no drop leaves a team)', () => {
     const drop = readFileSync(join(root, 'src/planning-drop.ts'), 'utf8')
     expect(drop).toContain("type: 'add-member'")
     expect(drop).toContain("type: 'reorder'")
-    expect(drop).toContain("type: 'remove-member'")
+    // #282: the only drop that ever left a team was out of a roster frame.
+    expect(drop).not.toContain("type: 'remove-member'")
     expect(drop).toContain('dragging out to blank is a position move')
   })
 })

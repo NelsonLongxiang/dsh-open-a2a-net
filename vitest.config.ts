@@ -2,12 +2,19 @@ import { configDefaults, defineConfig } from 'vitest/config'
 
 export default defineConfig({
   test: {
-    // Vitest 4 uses this top-level option; keep I/O-heavy suites bounded at the original deadlines.
+    // Vitest 4 uses this top-level option; serialize I/O-heavy suites.
     maxWorkers: 1,
+    // #1481: real ledger/receipt fixtures synchronously persist to disk. On a pressured WSL disk,
+    // a single fsync took 1.7 s and full-suite cases exceeded 9 s despite passing in isolation.
+    // Allow headroom for cumulative I/O latency while retaining a finite wall-clock deadline.
+    // Explicit per-test timeouts and protocol-level deadlines still apply.
+    testTimeout: 30_000,
     // A plugin instance in a test makes the superagent team's ygl-trees workspace and projects (ygl-home.ts); without this it
     // would write them into the developer's real ~/.ygl-trees-superagent. The global setup owns that home for the run and
     // removes it at the end (a config-time mkdtemp outlived every run).
     globalSetup: ['tests/global-ygl-home.ts'],
+    // No test starts the machine's ygl-trees unless it opts out in its own file (see that setup).
+    setupFiles: ['tests/setup-no-ygl-process.ts'],
     // jsdom is requested per-file through @vitest-environment docblocks.
     server: {
       deps: {

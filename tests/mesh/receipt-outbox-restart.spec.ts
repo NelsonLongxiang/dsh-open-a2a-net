@@ -18,8 +18,8 @@ const waitJoinedPeers=(a:MeshNode,b:MeshNode)=>vi.waitFor(async()=>{const [sa,sb
 const finish=(n:MeshNode,task:string)=>{n.agents.agent!.session.events.push({type:'turn/start'},{type:'user/message',data:{content:[{type:'text',text:'[A2A direct] (task '+task+') from caller sent:'}]}},{type:'assistant/message',data:{message:{content:[{type:'text',text:'single original answer'}]}}},{type:'turn/end',data:{reason:{kind:'completed'}}});n.ctx.emit('agent/status',{agent:n.agents.agent!,status:'idle'})}
 it('durable original receipt survives restart and route recovery without executing the work or creating another transport',async()=>{
  const pa=await reservePort(),pb=await reservePort(),au='http://127.0.0.1:'+pa,bu='http://127.0.0.1:'+pb
- const a=await bootNode({name:'outboxA',session:'outboxA',team:'alpha',port:pa,peers:[bu],silent:true,sessionNodes:true,teamScopeRouting:false,asyncNudgeDelayMs:86400000})
- let b=await bootNode({name:'outboxB',session:'outboxB',team:'beta',port:pb,peers:[au],silent:true,sessionNodes:true,teamScopeRouting:false,asyncNudgeDelayMs:86400000})
+ const a=await bootNode({name:'outboxA',session:'outboxA',team:'alpha',port:pa,peers:[bu],silent:true,sessionNodes:true,teamScope: false, asyncNudgeDelayMs:86400000})
+ let b=await bootNode({name:'outboxB',session:'outboxB',team:'beta',port:pb,peers:[au],silent:true,sessionNodes:true,teamScope: false, asyncNudgeDelayMs:86400000})
  let time=Date.now(),clock:ReturnType<typeof vi.spyOn>|undefined,unreachable=true;const posts:string[]=[]
  try{
   await joinNode(a);await joinNode(b);await waitJoinedPeers(a,b)
@@ -31,7 +31,7 @@ it('durable original receipt survives restart and route recovery without executi
   const file=join(b.home,'a2a/tasks.json'),saved=JSON.parse(readFileSync(file,'utf8')),receipt=saved.receiptOutbox[0],home=b.home
   expect(receipt.text).toContain('single original answer');expect(receipt.attempts).toBe(0);expect(posts).toHaveLength(0)
   await b.dispose();unreachable=false;time=receipt.nextAt+1;clock=vi.spyOn(Date,'now').mockImplementation(()=>time)
-  b=await bootNode({home,name:'outboxB',session:'outboxB',team:'beta',port:pb,peers:[au],silent:true,sessionNodes:true,teamScopeRouting:false,asyncNudgeDelayMs:86400000})
+  b=await bootNode({home,name:'outboxB',session:'outboxB',team:'beta',port:pb,peers:[au],silent:true,sessionNodes:true,teamScope: false, asyncNudgeDelayMs:86400000})
   await vi.waitFor(async()=>expect((await state(b)).archived.some((row:any)=>row.taskId===sent.task_id)).toBe(true),{timeout:15_000})
   expect(posts).toHaveLength(1);const body=JSON.parse(posts[0]!);expect(body.task_id).toBe(receipt.transportId);expect(body.message).toBe(receipt.text);expect(body.caller_session).toBe(receipt.caller)
   expect(b.steered.some(p=>JSON.stringify(p).includes('execute this work once'))).toBe(false)
@@ -41,8 +41,8 @@ it('durable original receipt survives restart and route recovery without executi
 })
 it('terminal receipt reservation write failure causes zero return traffic and keeps original debt unconsumed',async()=>{
  const pa=await reservePort(),pb=await reservePort(),au='http://127.0.0.1:'+pa,bu='http://127.0.0.1:'+pb
- const a=await bootNode({name:'diskA',session:'diskA',team:'alpha',port:pa,peers:[bu],silent:true,sessionNodes:true,teamScopeRouting:false,asyncNudgeDelayMs:86400000})
- const b=await bootNode({name:'diskB',session:'diskB',team:'beta',port:pb,peers:[au],silent:true,sessionNodes:true,teamScopeRouting:false,asyncNudgeDelayMs:86400000})
+ const a=await bootNode({name:'diskA',session:'diskA',team:'alpha',port:pa,peers:[bu],silent:true,sessionNodes:true,teamScope: false, asyncNudgeDelayMs:86400000})
+ const b=await bootNode({name:'diskB',session:'diskB',team:'beta',port:pb,peers:[au],silent:true,sessionNodes:true,teamScope: false, asyncNudgeDelayMs:86400000})
  try{
   await joinNode(a);await joinNode(b);await waitJoinedPeers(a,b)
   const sent=await a.ctx.tools.get('a2a_route')!.execute({team:'beta/01234567',message:'one work',async:true},runContext(a.agents.agent)) as any;expect(sent.ok).toBe(true)

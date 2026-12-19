@@ -54,8 +54,8 @@ it('known full journal declines before insertion or retains an inserted receipt 
  expect(deposits.reserveSessionReceiptSlot()).toBeUndefined()
  expect(deposits.pendingReceiptCommits()).toHaveLength(RECEIPT_MAILBOX_CAP)
  const pa=await reservePort(),pb=await reservePort(),au='http://127.0.0.1:'+pa,bu='http://127.0.0.1:'+pb
- const a=await bootNode({home,name:'full-journal-A',session:'full-journal-A',team:'alpha',port:pa,peers:[bu],sessionNodes:true,teamScopeRouting:false,silent:true,settlementAuth:'enforce',asyncNudgeDelayMs:86400000})
- const b=await bootNode({name:'full-journal-B',session:'full-journal-B',team:'beta',port:pb,peers:[au],sessionNodes:true,teamScopeRouting:false,silent:true,settlementAuth:'enforce',asyncNudgeDelayMs:86400000})
+ const a=await bootNode({home,name:'full-journal-A',session:'full-journal-A',team:'alpha',port:pa,peers:[bu],sessionNodes:true,teamScope: false, silent:true,settlementAuth:'enforce',asyncNudgeDelayMs:86400000})
+ const b=await bootNode({name:'full-journal-B',session:'full-journal-B',team:'beta',port:pb,peers:[au],sessionNodes:true,teamScope: false, silent:true,settlementAuth:'enforce',asyncNudgeDelayMs:86400000})
  let clock:ReturnType<typeof vi.spyOn>|undefined
  try{
   for(const n of[a,b])await fetch(n.baseUrl+'/__dsh_a2a/join',{method:'POST',body:JSON.stringify({id:String(n.agents.agent!.id)})})

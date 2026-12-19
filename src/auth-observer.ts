@@ -1,8 +1,8 @@
 /**
  * Allowlist change observer (gh#114 S6, design docs/design/114-task-authorization.md §5).
  *
- * When the records admission reads change — joins, canvas membership, roster
- * declarations, CLI deposits, peer seeds — the allowlist version (§2.3)
+ * When the records admission reads change — joins, canvas membership,
+ * CLI deposits, peer seeds — the allowlist version (§2.3)
  * moves. This module keeps the version history and, on every move, re-judges
  * the unsettled tasks that carry an authorization record against the CURRENT
  * records, producing an "affected tasks" list.
@@ -33,7 +33,7 @@ export const AFFECTED_REASON_CAP = 400
 export interface AuthVersionEntry {
   readonly version: string
   readonly at: number
-  /** Why it was observed: `boot`, `joined`, `canvas`, `roster`, or `lazy` (a read noticed a change no hook reported — CLI expiry, config). */
+  /** Why it was observed: `boot`, `joined`, `canvas`, or `lazy` (a read noticed a change no hook reported — CLI expiry, config). */
   readonly cause: string
   /** The canonical inputs (task-auth.ts canonicalAllowlist), parsed. */
   readonly inputs: unknown

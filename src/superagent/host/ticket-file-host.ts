@@ -4,6 +4,12 @@ import type { BlobGrant } from '../../blob-store.ts'
 import { PeerChannelBook, PEER_CHANNEL_LIFETIME } from './peer-channel.ts'
 import { NO_TICKET_FILE_REFERENCE, TicketFiles, ticketFileReportHash, type TicketFileChannel, type TicketFileContext, type TicketDelivery } from './ticket-files.ts'
 
+export const FILE_DELIVERY_RECIPIENT_REFUSAL = {
+  ok: false,
+  code: 'file-delivery-recipient',
+  error: 'Use an existing complete delivery for its approved local receiver. To proceed without attachments, omit delivery_from and retry.',
+} as const
+
 export interface TicketFileHostPorts {
   readonly path: string; readonly channel?: TicketFileChannel; readonly peers: PeerChannelBook
   readonly sync: () => void; readonly on: () => boolean; readonly team: () => string | undefined; readonly now: () => number
@@ -80,7 +86,7 @@ export class TicketFileHost {
   /** Link the identical recorded artifact only to its approved receiver, after a successful Root assignment. */
   assign(ticketId: string, memberName: string, deliveryId: string): Record<string, unknown> {
     const target = this.dispatchRecord(memberName, deliveryId)
-    if (!target) return { ok: false, code: 'file-delivery-recipient' }
+    if (!target) return { ...FILE_DELIVERY_RECIPIENT_REFUSAL }
     const { recipient, record } = target
     const assigned = this.p.assign(ticketId, memberName)
     if (assigned.ok !== true) return assigned

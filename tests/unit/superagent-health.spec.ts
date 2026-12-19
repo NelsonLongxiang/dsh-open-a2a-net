@@ -5,20 +5,24 @@ import { describe, expect, it, vi } from 'vitest'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { QUIET_MINUTES } from '../../src/superagent/host/index.ts'
+import { HEALTH_TICK_MS } from '../../src/superagent/host/health-reminders.ts'
+import { DecisionBook } from '../../src/superagent/host/decisions.ts'
 
 async function team(loaded: Set<string>, settled = () => true, deliver: (id: string, text: string) => boolean = () => true, sessionName: (id: string) => string = id => id) {
   const { SuperagentHost } = await import('../../src/superagent/host/index.ts')
   const { routeItem } = await import('../../src/superagent/host/tools.ts')
   const clock = { ms: Date.parse('2026-11-10T00:00:00Z') }
+  const home = mkdtempSync(join(tmpdir(), 'sa-health-'))
+  let tick = () => {}
   const h = new SuperagentHost({
-    canvasTeam: (name: string) => name === 'team' ? { local: ['session-r', 'session-a'], remote: [] } : undefined, home: mkdtempSync(join(tmpdir(), 'sa-health-')), logger: { info: () => {}, warn: () => {} },
-    deliverToSession: deliver, interval: () => () => {}, memberTurn: () => ({ quiet: true, text: '' }), sessionName,
+    canvasTeam: (name: string) => name === 'team' ? { local: ['session-r', 'session-a'], remote: [] } : undefined, home, logger: { info: () => {}, warn: () => {} },
+    deliverToSession: deliver, interval: (fn: () => void, ms: number) => { if (ms === HEALTH_TICK_MS) tick = fn; return () => {} }, memberTurn: () => ({ quiet: true, text: '' }), sessionName,
     sessionLoaded: (id: string) => loaded.has(id), bootSettled: settled, now: () => new Date(clock.ms).toISOString(),
   } as never)
   expect(h.saveSettings({ canvas: 'team', router: 'session-r' }, () => true)).toMatchObject({ ok: true })
   h.start()
   const open = (): string => { const a = h.request('做事') as { triggerId: string }; h.pass(); return (routeItem(h, { trigger_id: a.triggerId, kind: 'accept', title: '做事', scope: 's', reason: 'r' } as never) as { ticket_id: string }).ticket_id }
-  return { h, clock, open }
+  return { h, clock, open, home, tick: () => tick() }
 }
 
 describe('the health check', () => {
@@ -122,6 +126,69 @@ describe('the health check', () => {
     m.clock.ms += (QUIET_MINUTES + 5) * 60_000
     expect(m.h.health()).toEqual([expect.objectContaining({ code: 'ticket-quiet', ticketId: ticket, minutes: QUIET_MINUTES + 5 })])
     await m.h.stop()
+  })
+})
+
+describe('#1330 orphaned running ticket', () => {
+  async function orphan() {
+    const m = await team(new Set(['session-r', 'session-a']))
+    const ticketId = m.open()
+    await vi.waitFor(() => expect(m.h.executor.bindingOf('session-a')?.ticketId).toBe(ticketId))
+    const assignment = m.h.store.tickets.get(ticketId)!.assignments.at(-1)!
+    expect(assignment.state).toBe('running')
+    m.tick()
+    expect(m.h.decisionCards().some(card => card.orphanStop?.ticketId === ticketId)).toBe(false)
+    m.h.executor.dropBinding(assignment.id)
+    return { ...m, ticketId, assignment }
+  }
+
+  it('raises one owner decision and records the exact reason through the stop path', async () => {
+    const m = await orphan()
+    try {
+      expect(m.h.health()).toContainEqual(expect.objectContaining({ code: 'ticket-orphaned', ticketId: m.ticketId }))
+      m.tick()
+      const card = m.h.decisionCards().find(c => c.orphanStop?.ticketId === m.ticketId)!
+      expect(card).toMatchObject({ level: 'P0', options: ['结掉', '保留'], orphanStop: { assignmentId: m.assignment.id } })
+      expect(m.h.decide(card.id, 'approve')).toMatchObject({ ok: false, code: 'needs-choice' })
+      m.clock.ms += 2 * 3_600_000
+      m.tick()
+      expect(m.h.decisionCards().filter(c => c.orphanStop?.ticketId === m.ticketId).map(c => c.id)).toEqual([card.id])
+      const reason = '  属主确认已无需继续\n保留原文  '
+      const proxy = { name: 'owner delegate' }
+      expect(m.h.decide(card.id, 'choose', '结掉', reason, undefined, false, undefined, proxy)).toMatchObject({ ok: true, stopped: true })
+      expect(m.h.store.tickets.get(m.ticketId)).toMatchObject({ ended: { by: 'human', outcome: 'stopped', reason }, assignments: [{ state: 'ended' }] })
+      expect(m.h.decide(card.id, 'choose', '结掉')).toMatchObject({ ok: true, stopped: true, replayed: true })
+      m.tick()
+      expect(m.h.health().some(p => p.ticketId === m.ticketId)).toBe(false)
+      const reopened = new DecisionBook(join(m.home, 'superagent', 'decisions.json'))
+      expect(reopened.orphanStopCards()).toContainEqual(expect.objectContaining({ id: card.id, decided: expect.objectContaining({ by: 'delegate', delegate: 'owner delegate', orphanStopReason: reason }) }))
+    } finally { await m.h.stop() }
+  })
+
+  it('keeps the ticket and never renews its card after choosing 保留', async () => {
+    const m = await orphan()
+    try {
+      m.tick()
+      const card = m.h.decisionCards().find(c => c.orphanStop?.ticketId === m.ticketId)!
+      expect(m.h.decide(card.id, 'choose', '保留')).toMatchObject({ ok: true, stopped: false })
+      m.clock.ms += 31 * 24 * 3_600_000
+      m.tick()
+      expect(m.h.decisionCards().some(c => c.orphanStop?.ticketId === m.ticketId)).toBe(false)
+      expect(m.h.store.tickets.get(m.ticketId)?.ended).toBeUndefined()
+    } finally { await m.h.stop() }
+  })
+
+  it('refuses an old card after its assignment gets a holder', async () => {
+    const m = await orphan()
+    try {
+      m.tick()
+      const card = m.h.decisionCards().find(c => c.orphanStop?.ticketId === m.ticketId)!
+      m.h.executor.rebindRunning(m.h.store.tickets.get(m.ticketId)!, m.assignment, 'session-a', 'parked')
+      expect(m.h.decide(card.id, 'choose', '结掉')).toMatchObject({ ok: false })
+      m.tick()
+      expect(m.h.decisionCards().some(c => c.id === card.id)).toBe(false)
+      expect(m.h.store.tickets.get(m.ticketId)?.ended).toBeUndefined()
+    } finally { await m.h.stop() }
   })
 })
 

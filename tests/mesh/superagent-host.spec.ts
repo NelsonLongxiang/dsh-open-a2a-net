@@ -17,10 +17,6 @@ vi.mock('../../src/superagent/host/ygl-home.ts', async importOriginal => {
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { Context, Service } from '@deepseek-ai/cordis'
-import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import ToolRuntime from '@deepseek-ai/dsh-tools'
-import TimerService from '@deepseek-ai/cordis-plugin-timer'
-import WebServer from '@deepseek-ai/dsh-host-webserver'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { apply, type Config } from '../../src/index.ts'
@@ -29,7 +25,7 @@ import { spawn } from 'node:child_process'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { readdirSync, statSync } from 'node:fs'
-import { cliEnv, MockGuiConnection, mockGuiLogin, bootNode, postJson, reservePort, runContext, tmpHome } from './harness.ts'
+import { cliEnv, MockGuiConnection, mockGuiLogin, bootNode, bootWebServerContext, bootWithRetry, postJson, reservePorts, runContext, tmpHome } from './harness.ts'
 import {A2aSource} from '../../src/superagent/host/a2a-source.ts'
 import { SuperagentHost } from '../../src/superagent/host/index.ts'
 import {pollMailbox} from '../../src/superagent/a2a-watch.ts'
@@ -79,18 +75,18 @@ async function retryOnStaleSocket<T>(fn: () => Promise<T>, attempts = 3): Promis
   }
 }
 
-async function mount(home: string, extra: Partial<Config> = {}, listenPort = 0) {
-  const ctx = new Context()
-  await ctx.plugin(SystemPrompt); await ctx.plugin(ToolRuntime); await ctx.plugin(TimerService)
-  await ctx.plugin(WebServer, { host: '127.0.0.1', port: listenPort })
-  await ctx.plugin(ManyAgents)
-  await ctx.plugin(MockGuiConnection)
+async function mount(home: string, extra: Partial<Config> | ((port: number) => Partial<Config>) = {}, listenPort = 0) {
+  const ctx = await bootWebServerContext({ host: '127.0.0.1', port: listenPort }, async c => {
+    await c.plugin(ManyAgents)
+    await c.plugin(MockGuiConnection)
+  })
+  const port = (ctx as unknown as { webServer: { port: number } }).webServer.port
   const agents = ctx.get('agents') as unknown as ManyAgents
   const [R, M, O, X] = [[R_ID, 'router'], [M_ID, 'member'], [O_ID, 'outsider'], [X_ID, 'member-x']].map(([id, name]) => makeAgent(id!, name!))
   for (const a of [R!, M!, O!, X!]) { agents.map.set(String(a.id), a); a.host = ctx }
-  apply(ctx, { apiKey: '', session: 'host-sess', team: 'dsh', routeTimeoutMs: 5_000, flushTimeoutMs: 300_000, announce: true, cardTtlMs: 172_800_000, agentName: 'sa-host', peers: [], delegates: [], sessionNodes: true, wakeJoinedOnBoot: false, dshHome: home, superagent: true, ...extra } as unknown as Config)
+  const resolvedExtra = typeof extra === 'function' ? extra(port) : extra
+  apply(ctx, { apiKey: '', session: 'host-sess', team: 'dsh', routeTimeoutMs: 5_000, flushTimeoutMs: 300_000, announce: true, cardTtlMs: 172_800_000, agentName: 'sa-host', peers: [], delegates: [], sessionNodes: true, wakeJoinedOnBoot: false, dshHome: home, superagent: true, ...resolvedExtra } as unknown as Config)
   for (const a of [R!, M!, O!, X!]) ctx.emit('agent/created', { agent: a as unknown as Agent })
-  const port = (ctx as unknown as { webServer: { port: number } }).webServer.port
   const login = mockGuiLogin()
   // Restart fixtures reuse this listener; never let a prior generation's pooled control socket cross the remount.
   const post = async (path: string, body: unknown): Promise<Record<string, any>> => await (await globalThis.fetch(`http://127.0.0.1:${port}${path}`, { method: 'POST', headers: { 'Content-Type': 'application/json', Connection: 'close', ...login }, body: JSON.stringify(body) })).json() as Record<string, any>
@@ -144,6 +140,15 @@ describe('superagent engine in the a2a host', () => {
       expect(wrong.body).toMatchObject({ ok: false, error: 'only: unknown section tickts' })
       expect(wrong.body.sections).toContain('tickets')
       expect((await get('?summaryMax=3')).status).toBe(400)
+      expect((await get('?summary=maybe')).status).toBe(400)
+      const compact = await get('?only=tickets&open=1&summary=1&summaryMax=50')
+      expect(compact.status).toBe(200)
+      expect(Object.keys(compact.body)).toEqual(['tickets'])
+      for (const t of compact.body.tickets as Array<Record<string, unknown>>) {
+        expect(t.summaryView).toBe(true)
+        expect(t).not.toHaveProperty('mandate')
+        expect(t).not.toHaveProperty('inputs')
+      }
     } finally { await m.dispose() }
   })
   it('#821 whoami reports only the caller approval status and follows live owner settings', async () => {
@@ -156,13 +161,40 @@ describe('superagent engine in the a2a host', () => {
       expect(await m.tool('a2a_whoami', m.M, {})).toMatchObject({ approval: { approver: false } })
     } finally { await m.dispose() }
   })
+  it('#1291 an archived router is handed no card; the card goes once the session is restored', async () => {
+    const m = await mount(mkdtempSync(join(tmpdir(), 'sa-archived-')))
+    try {
+      expect(await m.team(R_ID, [M_ID])).toMatchObject({ ok: true })
+      const registry = { archivedSessionIds: [R_ID] }
+      m.ctx.provide('workspaceRegistry', registry as never)
+      const request = await m.sa({ action: 'request', text: 'Asked while the router is archived' })
+      await new Promise(resolve => setTimeout(resolve, 500))
+      expect(m.R.steered.some(text => text.includes(request.triggerId))).toBe(false)
+      registry.archivedSessionIds = []
+      await vi.waitFor(() => expect(m.R.steered.some(text => text.includes(request.triggerId))).toBe(true), { timeout: 20_000 })
+    } finally { await m.dispose() }
+  }, 40_000)
+
   it.each([false, true])('authorizes one-way team messaging through a real Owner card (remote recipient=%s)', async remote => {
-    const [pa, pb] = await Promise.all([reservePort(), reservePort()])
-    const au = 'http://127.0.0.1:' + pa, bu = 'http://127.0.0.1:' + pb
     const home = mkdtempSync(join(tmpdir(), 'team-peer-origin-'))
-    const a = await mount(home, { team: 'alpha', originClaimUrl: au, teamScopeInfo: false, teamScopeRouting: false, peers: remote ? [bu] : [] }, pa)
-    const b = remote ? await bootNode({ name: 'peer-target', session: 'peer-target', team: 'beta', agentId: X_ID,
-      port: pb, peers: [au], originClaimUrl: bu, home: tmpHome(), sessionNodes: true, superagent: true, teamScopeInfo: false, teamScopeRouting: false, silent: true }) : undefined
+    const { a, b, au, bu } = remote
+      ? await bootWithRetry(async () => {
+        const [pa, pb] = await reservePorts(2)
+        const aUrl = 'http://127.0.0.1:' + pa, bUrl = 'http://127.0.0.1:' + pb
+        const nodeA = await mount(home, { team: 'alpha', originClaimUrl: aUrl, teamScope: false, peers: [bUrl] }, pa)
+        try {
+          const nodeB = await bootNode({ name: 'peer-target', session: 'peer-target', team: 'beta', agentId: X_ID,
+            port: pb, peers: [aUrl], originClaimUrl: bUrl, home: tmpHome(), sessionNodes: true, superagent: true, teamScope: false, silent: true })
+          return { a: nodeA, b: nodeB, au: aUrl, bu: bUrl }
+        } catch (error) {
+          await nodeA.dispose().catch(() => {})
+          throw error
+        }
+      })
+      : await (async () => {
+        const nodeA = await mount(home, p => ({ team: 'alpha', originClaimUrl: 'http://127.0.0.1:' + p, teamScope: false, peers: [] }))
+        return { a: nodeA, b: undefined, au: 'http://127.0.0.1:' + nodeA.port, bu: '' }
+      })()
     try {
       const handle = 'beta/d3333333'
       if (b !== undefined) {
@@ -213,6 +245,15 @@ describe('superagent engine in the a2a host', () => {
       const reverse = b ? await b.ctx.tools.get('a2a_team_message')!.execute({ ...args, to: M_ID }, runContext(b.agents.agent))
         : await a.tool('a2a_team_message', a.X, { ...args, to: M_ID })
       expect(reverse).toMatchObject({ ok: false, code: 'not-granted' })
+      if (!remote) {
+        // #1291: nothing is handed to an archived teammate.
+        const registry = { archivedSessionIds: [X_ID] }
+        a.ctx.provide('workspaceRegistry', registry as never)
+        const late = await a.tool('a2a_team_message', a.M, { ...args, message_id: 'peer-archived', text: 'Into the archive' })
+        expect(late.status, JSON.stringify(late)).not.toBe('queued')
+        expect(a.X.steered.some(line => line.includes('Into the archive'))).toBe(false)
+        registry.archivedSessionIds = []
+      }
       if (b !== undefined) {
         const unsigned = await postJson(b.baseUrl, '/a2a/superagent-member', { op: 'peer-channel-message', member: handle, team: 'alpha/canvas/team', message: args })
         expect(await unsigned.json()).toMatchObject({ ok: false, code: 'untrusted-origin' })
@@ -241,11 +282,19 @@ describe('superagent engine in the a2a host', () => {
   it.each([false,true])('single-request legacy owner recovery completes original ticket; lost response=%s',async lost=>{
     let source:A2aSource|undefined
     const start=A2aSource.prototype.start,sourceSpy=vi.spyOn(A2aSource.prototype,'start').mockImplementation(function(this:A2aSource){source=this;return start.call(this)})
-    const home=mkdtempSync(join(tmpdir(),'sa-legacy-narrow-')),pa=await reservePort(),pb=await reservePort(),au='http://127.0.0.1:'+pa,bu='http://127.0.0.1:'+pb
+    const home=mkdtempSync(join(tmpdir(),'sa-legacy-narrow-'))
     const receiverId='session-bbbbbbbb11112222',receiver='beta/bbbbbbbb'
-    const b=await bootNode({name:'legacy-receiver',session:'legacy-receiver',team:'beta',agentId:receiverId,port:pb,peers:[au],originClaimUrl:bu,sessionNodes:true,teamScopeRouting:true,silent:true,asyncNudgeDelayMs:86400000})
-    await b.ctx.plugin(MockGuiConnection)
-    let m=await mount(home,{teamScopeRouting:true,forwardDirect:false,peers:[bu],originClaimUrl:au,asyncNudgeDelayMs:86400000},pa)
+    const booted=await bootWithRetry(async()=>{
+      const [pA,pB]=await reservePorts(2),aUrl='http://127.0.0.1:'+pA,bUrl='http://127.0.0.1:'+pB
+      const nodeB=await bootNode({name:'legacy-receiver',session:'legacy-receiver',team:'beta',agentId:receiverId,port:pB,peers:[aUrl],originClaimUrl:bUrl,sessionNodes:true,teamScope: true, silent:true,asyncNudgeDelayMs:86400000})
+      try{
+        await nodeB.ctx.plugin(MockGuiConnection)
+        const nodeM=await mount(home,{teamScope: true, forwardDirect:false,peers:[bUrl],originClaimUrl:aUrl,asyncNudgeDelayMs:86400000},pA)
+        return {pa:pA,au:aUrl,bu:bUrl,b:nodeB,m:nodeM}
+      }catch(error){await nodeB.dispose().catch(()=>{});throw error}
+    })
+    const {pa,au,bu,b}=booted
+    let m=booted.m
     let spy:ReturnType<typeof vi.spyOn>|undefined
     try{
       expect(await postJson(b.baseUrl,'/__dsh_a2a/join',{id:receiverId}).then(r=>r.json())).toMatchObject({id:receiverId,team:receiver})
@@ -267,7 +316,7 @@ describe('superagent engine in the a2a host', () => {
       writeFileSync(outFile,JSON.stringify({[original.card]:original,[second.card]:second}))
       const decisions=JSON.parse(readFileSync(decisionFile,'utf8')),first=decisions.find((r:any)=>r.id===raised.card_id);delete first.outbound;decisions.push({...first,id:second.card})
       writeFileSync(decisionFile,JSON.stringify(decisions))
-      m=await mount(home,{teamScopeRouting:true,forwardDirect:false,peers:[bu],originClaimUrl:au,asyncNudgeDelayMs:86400000},pa)
+      m=await mount(home,{teamScope: true, forwardDirect:false,peers:[bu],originClaimUrl:au,asyncNudgeDelayMs:86400000},pa)
       await vi.waitFor(async()=>{const s=await m.state();expect(s.a2a.address).toBeTruthy();const card=await retryOnStaleSocket(()=>fetch(au+'/a2a/cli/'+encodeURIComponent(s.a2a.address)+'/.well-known/agent-card.json',{headers:{Connection:'close'}}));expect(card.status).toBe(200)},{timeout:15_000})
       const key=await retryOnStaleSocket(()=>fetch(bu+'/.well-known/agent-card.json',{headers:{Connection:'close'}}).then(r=>r.json())) as any
       const prepare={action:'outbound-narrow-prepare',card_id:original.card,task_id:original.task,reconciliation:'sender owner verified original failures, unchanged identity and no other active dispatch',checked_original_chain:true,receiver:{home:bu,key:key.publicKey,session:receiverId}}
@@ -297,8 +346,8 @@ describe('superagent engine in the a2a host', () => {
 
   it.each(['source-off', 'paused'] as const)('R1: %s refuses before consuming the outbound decision; the same card survives restart and sends once', async blocked => {
     const home = mkdtempSync(join(tmpdir(), 'sa-approval-guard-'))
-    let port = await reservePort()
-    let m = await mount(home, { teamScopeRouting: true, forwardDirect: true }, port)
+    let m = await mount(home, { teamScope: true, forwardDirect: true })
+    let port = m.port
     try {
       expect(await m.team(R_ID, [M_ID], { sources: { a2a: true } })).toMatchObject({ ok: true })
       let sender = ''
@@ -323,8 +372,8 @@ describe('superagent engine in the a2a host', () => {
       expect(pending).not.toHaveProperty('approval')
       expect(m.O.steered).toHaveLength(0)
       await m.dispose()
-      port = await reservePort() // A fresh listener avoids reusing the disposed server's pooled HTTP connection.
-      m = await mount(home, { teamScopeRouting: true, forwardDirect: true }, port)
+      m = await mount(home, { teamScope: true, forwardDirect: true }) // A fresh port-0 listener avoids reusing the disposed server's pooled HTTP connection.
+      port = m.port
       expect(await m.post('/__dsh_a2a/superagent/decisions', choose)).toMatchObject({ ok: false, code: 'a2a-off' })
       expect(await m.sa({ action: 'settings', settings: { paused: false, sources: { a2a: true } } })).toMatchObject({ ok: true })
       await vi.waitFor(async () => {
@@ -345,11 +394,19 @@ describe('superagent engine in the a2a host', () => {
   }, 45_000)
 
   it.each(['observe', 'enforce'] as const)('returns approved canvas outbound receipts through the original host in %s mode (#984)', async settlementAuth => {
-    const [aPort, bPort] = await Promise.all([reservePort(), reservePort()])
     const url = (port: number) => 'http://127.0.0.1:' + port
-    const options = { teamScopeRouting: true, teamScopeInfo: true, forwardDirect: true, cardCacheTtlMs: 0, settlementAuth }
-    const a = await mount(mkdtempSync(join(tmpdir(), 'sa-984-origin-')), { ...options, team: 'alpha', session: 'sa-984-a', originClaimUrl: url(aPort), peers: [url(bPort)] }, aPort)
-    const b = await mount(mkdtempSync(join(tmpdir(), 'sa-984-target-')), { ...options, team: 'beta', session: 'sa-984-b', originClaimUrl: url(bPort), peers: [url(aPort)] }, bPort)
+    const options = { teamScope: true, forwardDirect: true, cardCacheTtlMs: 0, settlementAuth }
+    const { a, b, aPort, bPort } = await bootWithRetry(async () => {
+      const [pA, pB] = await reservePorts(2)
+      const nodeA = await mount(mkdtempSync(join(tmpdir(), 'sa-984-origin-')), { ...options, team: 'alpha', session: 'sa-984-a', originClaimUrl: url(pA), peers: [url(pB)] }, pA)
+      try {
+        const nodeB = await mount(mkdtempSync(join(tmpdir(), 'sa-984-target-')), { ...options, team: 'beta', session: 'sa-984-b', originClaimUrl: url(pB), peers: [url(pA)] }, pB)
+        return { a: nodeA, b: nodeB, aPort: pA, bPort: pB }
+      } catch (error) {
+        await nodeA.dispose().catch(() => {})
+        throw error
+      }
+    })
     const network = async () => await (await fetch(url(aPort) + '/__dsh_a2a/state')).json() as Record<string, any>
     try {
       expect(await a.team(R_ID, [M_ID], { sources: { a2a: true } })).toMatchObject({ ok: true })
@@ -388,7 +445,7 @@ describe('superagent engine in the a2a host', () => {
       }, { timeout: 30_000 })
       expect((await network()).settlement.refusals.filter((row: any) => row.taskId === task)).toEqual([])
 
-      expect(await b.sa({ action: 'stop', ticket_id: accepted.results[0].ticket_id, reason: 'End the remote fixture ticket' })).toMatchObject({ ok: true })
+      expect(await b.sa({ action: 'stop', teamId: '', ticket_id: accepted.results[0].ticket_id, reason: 'End the remote fixture ticket' })).toMatchObject({ ok: true })
       await vi.waitFor(async () => {
         expect((await network()).archived.filter((row: any) => row.taskId === task)).toMatchObject([{ disposition: 'result', outcome: 'abandoned', settledBy: { chain_role: 'host-face' } }])
         expect(await outbound()).toMatchObject({ state: 'answered', task, noted: true })
@@ -402,11 +459,19 @@ describe('superagent engine in the a2a host', () => {
   }, 90_000)
 
   it('#952: an outbound card carries files, grants them only on approval, and the other team pulls them by sha256', async () => {
-    const [aPort, bPort] = await Promise.all([reservePort(), reservePort()])
     const url = (port: number) => 'http://127.0.0.1:' + port
-    const options = { teamScopeRouting: true, teamScopeInfo: true, forwardDirect: true, cardCacheTtlMs: 0 }
-    const a = await mount(mkdtempSync(join(tmpdir(), 'sa-952-origin-')), { ...options, team: 'alpha', session: 'sa-952-a', originClaimUrl: url(aPort), peers: [url(bPort)] }, aPort)
-    const b = await mount(mkdtempSync(join(tmpdir(), 'sa-952-target-')), { ...options, team: 'beta', session: 'sa-952-b', originClaimUrl: url(bPort), peers: [url(aPort)] }, bPort)
+    const options = { teamScope: true, forwardDirect: true, cardCacheTtlMs: 0 }
+    const { a, b, aPort, bPort } = await bootWithRetry(async () => {
+      const [pA, pB] = await reservePorts(2)
+      const nodeA = await mount(mkdtempSync(join(tmpdir(), 'sa-952-origin-')), { ...options, team: 'alpha', session: 'sa-952-a', originClaimUrl: url(pA), peers: [url(pB)] }, pA)
+      try {
+        const nodeB = await mount(mkdtempSync(join(tmpdir(), 'sa-952-target-')), { ...options, team: 'beta', session: 'sa-952-b', originClaimUrl: url(pB), peers: [url(pA)] }, pB)
+        return { a: nodeA, b: nodeB, aPort: pA, bPort: pB }
+      } catch (error) {
+        await nodeA.dispose().catch(() => {})
+        throw error
+      }
+    })
     const work = mkdtempSync(join(tmpdir(), 'sa-952-work-'))
     const content = Buffer.from('attachment for the other team\n中文也要完整')
     const digest = createHash('sha256').update(content).digest('hex')
@@ -451,7 +516,7 @@ describe('superagent engine in the a2a host', () => {
   }, 120_000)
 
   it('#952: declining an outbound card with files revokes its grants and sends nothing', async () => {
-    const m = await mount(mkdtempSync(join(tmpdir(), 'sa-952-decline-')), { teamScopeRouting: true, forwardDirect: false })
+    const m = await mount(mkdtempSync(join(tmpdir(), 'sa-952-decline-')), { teamScope: true, forwardDirect: false })
     const work = mkdtempSync(join(tmpdir(), 'sa-952-work-'))
     writeFileSync(join(work, 'draft.txt'), 'not to be sent')
     ;(m.M as unknown as { session: { header?: unknown } }).session.header = { cwd: work }
@@ -478,7 +543,7 @@ describe('superagent engine in the a2a host', () => {
     const home = mkdtempSync(join(tmpdir(), 'sa-952-tamper-'))
     const work = mkdtempSync(join(tmpdir(), 'sa-952-work-'))
     writeFileSync(join(work, 'a.txt'), 'approved bytes')
-    let m = await mount(home, { teamScopeRouting: true, forwardDirect: false })
+    let m = await mount(home, { teamScope: true, forwardDirect: false })
     ;(m.M as unknown as { session: { header?: unknown } }).session.header = { cwd: work }
     try {
       expect(await m.team(R_ID, [M_ID], { sources: { a2a: true } })).toMatchObject({ ok: true })
@@ -505,7 +570,7 @@ describe('superagent engine in the a2a host', () => {
       expect(row?.files?.length).toBe(1)
       row.files[0].sha256 = 'f'.repeat(64)
       writeFileSync(path, JSON.stringify(store))
-      m = await mount(home, { teamScopeRouting: true, forwardDirect: true })
+      m = await mount(home, { teamScope: true, forwardDirect: true })
       await vi.waitFor(async () => expect((await m.state()).a2a.address ?? '').not.toBe(''), { timeout: 8000 })
       const retry = await m.sa({ action: 'outbound-retry', card_id: raised.card_id, task_id: task })
       expect(retry, JSON.stringify(retry)).toMatchObject({ ok: false, code: 'outbound-approval' })
@@ -515,7 +580,7 @@ describe('superagent engine in the a2a host', () => {
 
   it.each(['home', 'foreign'] as const)('R2: %s-owned canvas binds the exact wire fingerprint without redirecting a foreign owner to home', async owner => {
     const home = mkdtempSync(join(tmpdir(), 'sa-owned-recovery-'))
-    const m = await mount(home, { teamScopeRouting: true, forwardDirect: false })
+    const m = await mount(home, { teamScope: true, forwardDirect: false })
     try {
       expect(await m.team(R_ID, [M_ID], { sources: { a2a: true } })).toMatchObject({ ok: true })
       let sender = ''
@@ -561,9 +626,19 @@ describe('superagent engine in the a2a host', () => {
 
   it('owner recovers one original approved outbound after restart: durable not-sent proof, no reapproval, one real peer delivery', async () => {
     const home = mkdtempSync(join(tmpdir(), 'sa-recover-mesh-'))
-    const port = await reservePort(), peerPort = await reservePort()
-    let m = await mount(home, { teamScopeRouting: true, teamScopeInfo: true, forwardDirect: false, peers: ['http://127.0.0.1:' + peerPort] }, port)
-    const target = await bootNode({ name: 'recovery-target', session: 'recovery-peer', team: 'beta', port: peerPort, peers: ['http://127.0.0.1:' + port], agentId: 'session-e4444444eeee5555', sessionNodes: true, silent: true, teamScopeRouting: true, teamScopeInfo: true })
+    const booted = await bootWithRetry(async () => {
+      const [pA, pB] = await reservePorts(2)
+      const nodeM = await mount(home, { teamScope: true, forwardDirect: false, peers: ['http://127.0.0.1:' + pB] }, pA)
+      try {
+        const nodeTarget = await bootNode({ name: 'recovery-target', session: 'recovery-peer', team: 'beta', port: pB, peers: ['http://127.0.0.1:' + pA], agentId: 'session-e4444444eeee5555', sessionNodes: true, silent: true, teamScope: true })
+        return { port: pA, m: nodeM, target: nodeTarget }
+      } catch (error) {
+        await nodeM.dispose().catch(() => {})
+        throw error
+      }
+    })
+    const { port, target } = booted
+    let m = booted.m
     try {
       expect(await (await postJson(target.baseUrl, '/__dsh_a2a/join', { id: 'session-e4444444eeee5555' })).json()).toMatchObject({ id: 'session-e4444444eeee5555', team: 'beta/e4444444' })
       expect(await m.team(R_ID, [M_ID], { sources: { a2a: true } })).toMatchObject({ ok: true })
@@ -586,7 +661,7 @@ describe('superagent engine in the a2a host', () => {
       expect(target.steered).toHaveLength(0)
       const originalApproval = JSON.parse(JSON.stringify(failed.approval)), originalAttempt = failed.task
       await m.dispose()
-      m = await mount(home, { teamScopeRouting: true, teamScopeInfo: true, forwardDirect: true, peers: [target.baseUrl] }, port)
+      m = await mount(home, { teamScope: true, forwardDirect: true, peers: [target.baseUrl] }, port)
       await vi.waitFor(async () => {
         expect((await m.state()).a2a).toMatchObject({ enabled: true, address: sender })
         const deposited = await globalThis.fetch('http://127.0.0.1:' + port + '/a2a/cli/' + encodeURIComponent(sender) + '/.well-known/agent-card.json')
@@ -663,6 +738,11 @@ describe('superagent engine in the a2a host', () => {
       await new Promise(r => setTimeout(r, 100))
       expect(m.R.steered.length).toBe(before)
       expect(await m.sa({ action: 'request-status', trigger_id: follow.triggerId })).toMatchObject({ ok: true, status: 'ticketed', tickets: [{ id: ticketId }] })
+      // #929 gap 2 leftover: the same endpoint reads one input by ticket and input id (the way a plain note, which has no trigger id, is read)
+      const followInput = s.tickets[0].inputs.find((i: any) => i.kind === 'trigger' && i.triggerId === follow.triggerId)
+      expect(await m.sa({ action: 'request-status', ticket_id: ticketId, input_id: followInput.id })).toMatchObject({ ok: true, ticketId, inputId: followInput.id, delivery: { state: expect.stringMatching(/^(queued|delivered|read|unknown)$/) } })
+      expect(await m.sa({ action: 'request-status', ticket_id: ticketId, input_id: 'no-such-input' })).toMatchObject({ ok: false, code: 'unknown' })
+      expect(await m.sa({ action: 'request-status', ticket_id: ticketId })).toMatchObject({ ok: false, code: 'input' })
 
       // 5) A second request: the router ignores it, with a reason; no ticket.
       const chat = await m.sa({ action: 'request', text: '今天天气怎么样' })
@@ -776,7 +856,7 @@ describe('superagent engine in the a2a host', () => {
   it('PR-B2b / v5-B: a request to the team\'s canvas address is an agent\'s Trigger, takes no queue slot, reaches the router only through the bot list, and is answered on the canvas\'s behalf', async () => {
     const home = mkdtempSync(join(tmpdir(), 'sa-a2a-src-'))
     // Routing scope on, as shipped: a CLI deposited on this host is then admitted as `cli-deposit`, an operator link.
-    const m = await mount(home, { teamScopeRouting: true })
+    const m = await mount(home, { teamScope: true })
     const run = (cliHome: string, ...args: string[]) => new Promise<{ status: number | null; stdout: string; stderr: string }>(resolve => {
       const child = spawn(process.execPath, [join(process.cwd(), 'cli/a2a.mjs'), ...args, '--home', `http://127.0.0.1:${m.port}`], { env: cliEnv(cliHome) })
       let stdout = '', stderr = ''
@@ -867,7 +947,7 @@ describe('superagent engine in the a2a host', () => {
       expect(String(ackMail.text)).toContain(`"onBehalfOf":"${canvasAddress}"`)
       // The owner stops the ticket (no member here). Upstream sends no result for a stopped ticket; the host sends the
       // request its ending receipt, which settles the row (acceptance run 3: it stayed owed).
-      expect(await m.sa({ action: 'stop', ticket_id: ticketId, reason: '验收：结束' })).toMatchObject({ ok: true })
+      expect(await m.sa({ action: 'stop', teamId: '', ticket_id: ticketId, reason: '验收：结束' })).toMatchObject({ ok: true })
       await vi.waitFor(async () => { expect((await owed()).some((t: any) => t.taskId === ackRow.taskId)).toBe(false) }, { timeout: 30_000 })
       // The archived row says it was acknowledged first, and how the ticket ended for the requester.
       const st = (await (await globalThis.fetch(`http://127.0.0.1:${m.port}/__dsh_a2a/state`)).json()) as { archived: any[] }
@@ -890,7 +970,7 @@ describe('superagent engine in the a2a host', () => {
       const oAccepted = await m.tool('superagent_route', m.R, { items: [{ trigger_id: oTrigger, kind: 'accept', title: 'bump lib-9', scope: 'one dep', reason: 'matches deps', rules: ['deps'] }] })
       expect(oAccepted.results[0], JSON.stringify(oAccepted)).toMatchObject({ ok: true })
       await vi.waitFor(async () => { expect((await owed()).find((t: any) => t.taskId === asked.task_id)).toMatchObject({ team: canvasAddress, status: 'pending', acknowledgedAt: expect.any(Number) }) }, { timeout: 30_000 })
-      expect(await m.sa({ action: 'stop', ticket_id: oAccepted.results[0].ticket_id, reason: '验收：结束' })).toMatchObject({ ok: true })
+      expect(await m.sa({ action: 'stop', teamId: '', ticket_id: oAccepted.results[0].ticket_id, reason: '验收：结束' })).toMatchObject({ ok: true })
       await vi.waitFor(async () => { expect((await owed()).some((t: any) => t.taskId === asked.task_id)).toBe(false) }, { timeout: 30_000 })
       const st2 = (await (await globalThis.fetch(`http://127.0.0.1:${m.port}/__dsh_a2a/state`)).json()) as { archived: any[] }
       expect(st2.archived.find((r: any) => r.taskId === asked.task_id)).toMatchObject({ outcome: 'abandoned', settledBy: { chain_role: 'host-face' } })
@@ -900,7 +980,7 @@ describe('superagent engine in the a2a host', () => {
   it('owner ruling 2026-11-12: with no approved card being sent, the team identity still has no sender scope of its own', async () => {
     const home = mkdtempSync(join(tmpdir(), 'sa-out-scope-'))
     // As shipped: scope on, forwardDirect on (the default since 0.6.38).
-    const m = await mount(home, { teamScopeRouting: true, forwardDirect: true })
+    const m = await mount(home, { teamScope: true, forwardDirect: true })
     try {
       expect(await m.team(R_ID, [], { sources: { a2a: true } })).toMatchObject({ ok: true })
       let address = ''
@@ -997,6 +1077,13 @@ describe('superagent engine in the a2a host', () => {
       const refusals = (await m.state()).refusals
       expect(refusals.counts).toMatchObject({ 'superagent-member-inbound': 1, 'superagent-member-outbound': 1 })
       expect(refusals.recent.slice(-2)).toMatchObject([{ rule: 'superagent-member-inbound', target: 'dsh/b1111111' }, { rule: 'superagent-member-outbound', caller: M_ID }])
+
+      // #1472: closing a local member gives the more specific refusal at the ordinary route entry.
+      expect(await m.post('/__dsh_a2a/user/member/accept', { id: M_ID, action: 'off' })).toMatchObject({ ok: true, accepting: false })
+      const beforeClosedRoute = m.M.steered.slice()
+      const closed = await m.tool('a2a_route', m.O, { team: 'dsh/b1111111', message: 'new ordinary route while closed', async: true })
+      expect(String(closed.error)).toContain('member-accept-off')
+      expect(m.M.steered).toEqual(beforeClosedRoute)
 
       // No session was opened for any ticket.
       expect(m.agents.roots().length).toBe(sessionsBefore)
@@ -1120,7 +1207,7 @@ describe('superagent engine in the a2a host', () => {
         expect(await m.sa({ action: 'retry', ticket_id: ticketId })).toMatchObject({ ok: true })
         await vi.waitFor(async () => { expect((await m.state()).tickets.find((t: any) => t.id === ticketId).assignments.length).toBe(before.assignments.length + 1) }, { timeout: 8000 })
         await vi.waitFor(() => { expect(m.M.steered.filter(t => t.includes('[superagent assignment]') && t.includes(ticketId)).length).toBe(cards + 1) }, { timeout: 8000 })
-        expect(await m.sa({ action: 'stop', ticket_id: ticketId, reason: '测试结束' })).toMatchObject({ ok: true })
+        expect(await m.sa({ action: 'stop', teamId: '', ticket_id: ticketId, reason: '测试结束' })).toMatchObject({ ok: true })
       }
     } finally { await m.dispose() }
   }, 40_000)
@@ -1164,7 +1251,7 @@ describe('superagent engine in the a2a host', () => {
       expect(await m.tool('superagent_note', m.R, { ticket_id: ticketId, text: '属主补充：导出 CSV 即可' })).toMatchObject({ ok: true, ticket_id: ticketId })
       await vi.waitFor(() => { expect(m.M.steered.some(t => t.includes('[superagent input]') && t.includes('note from the router') && t.includes('属主补充：导出 CSV 即可'))).toBe(true) }, { timeout: 8000 })
       expect(await m.tool('superagent_note', m.M, { ticket_id: ticketId, text: 'x' })).toMatchObject({ ok: false, code: 'not-router' })
-      expect(await m.sa({ action: 'stop', ticket_id: ticketId, reason: '测试结束' })).toMatchObject({ ok: true })
+      expect(await m.sa({ action: 'stop', teamId: '', ticket_id: ticketId, reason: '测试结束' })).toMatchObject({ ok: true })
       expect(await m.tool('superagent_note', m.R, { ticket_id: ticketId, text: '晚了' })).toMatchObject({ ok: false })
     } finally { await m.dispose() }
   }, 30_000)

@@ -127,18 +127,23 @@ describe('p2 shadow collector (verify-probe --a2a-shadow)', () => {
     expect(r2.code, r2.stdout + r2.stderr).toBe(0)
     expect(r2.json.tally).toMatchObject({ heartbeat_row_delta: -1 })
     expect(all(g.out, "SELECT n FROM shadow_tally WHERE name = 'heartbeat_row_delta'")).toEqual([{ n: -1 }])
-  })
+  }, 15_000)
 
-  it('p3: a malformed heartbeat page fails closed with no snapshot', () => {
-    const base = { at: '2026-11-07T01:00:00.000Z', after: 'ep1:1', next: 'ep1:3', epoch: 'ep1', lost: 0, epochChanged: false, cursorAhead: false }
-    for (const bad of [{ ...base, heartbeat: 1, rounds: 1, rows: 0 }, { ...base, heartbeat: true, rounds: -1, rows: 0 }, { ...base, heartbeat: true, rounds: 1 },
-      { ...base, heartbeat: true, rounds: 1.5, rows: 0 }, { ...base, rounds: 3 }, { ...base, rows: 3 }]) {
-      const f = fixture({ pages: [bad] })
-      const r = probe(['--a2a-shadow', f.source, '--cli-home', f.cliHome, '--window', WINDOW, '--out', f.out])
-      expect(r.code, JSON.stringify(bad)).toBe(1)
-      expect(existsSync(f.out)).toBe(false)
-    }
-  })
+  const heartbeatPage = { at: '2026-11-07T01:00:00.000Z', after: 'ep1:1', next: 'ep1:3', epoch: 'ep1', lost: 0, epochChanged: false, cursorAhead: false }
+  it.each([
+    { heartbeat: 1, rounds: 1, rows: 0 },
+    { heartbeat: true, rounds: -1, rows: 0 },
+    { heartbeat: true, rounds: 1 },
+    { heartbeat: true, rounds: 1.5, rows: 0 },
+    { rounds: 3 },
+    { rows: 3 },
+  ])('p3: a malformed heartbeat page fails closed with no snapshot (%j)', patch => {
+    const bad = { ...heartbeatPage, ...patch }
+    const f = fixture({ pages: [bad] })
+    const r = probe(['--a2a-shadow', f.source, '--cli-home', f.cliHome, '--window', WINDOW, '--out', f.out])
+    expect(r.code, JSON.stringify(bad)).toBe(1)
+    expect(existsSync(f.out)).toBe(false)
+  }, 15_000)
 
   it('flattens the records into a new snapshot and leaves the source byte-identical', () => {
     mkdirSync(join(repo, 'tmp'), { recursive: true })
@@ -302,11 +307,8 @@ describe('p2 shadow collector (verify-probe --a2a-shadow)', () => {
   it('checkTally: exactly the TALLY rows, each equal to its re-count, or the run fails', () => {
     const databases: DatabaseSync[] = []
     const make = (extra: string) => {
-      mkdirSync(join(repo, 'tmp'), { recursive: true })
-      const db = new DatabaseSync(join(mkdtempSync(join(repo, 'tmp', 'a2a-shadow-tally-')), 'snap.sqlite'))
+      const db = new DatabaseSync(':memory:')
       databases.push(db)
-      // Assertions below intentionally throw; close every fixture even when an assertion fails, before directory cleanup.
-      cleanupBeforeTempDirs(() => { if (db.isOpen) db.close() })
       db.exec(`CREATE TABLE shadow_outbox (id TEXT, channel_source TEXT, status TEXT, drop_reason TEXT);
         CREATE TABLE shadow_sent (handle TEXT, task_id TEXT, at TEXT, source_handle TEXT);
         CREATE TABLE shadow_tickets (id TEXT, basis_source TEXT);

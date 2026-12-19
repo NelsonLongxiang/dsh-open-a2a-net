@@ -21,9 +21,9 @@ describe('cardText', () => {
     expect(cardText(node({ name: undefined }), [], undefined)).toEqual({ title: 'dsh/11111111', sub: '', tip: 'dsh/11111111' })
   })
 
-  it('cross-team and roster suffixes still ride the second line', () => {
-    const t = cardText(node({ description: '选品复核', memberships: [{ team: 'a', index: 0 }, { team: 'b', index: 1 }], teams: ['x'] }), [], undefined)
-    expect(t.sub).toBe('选品复核 · 跨队×2 · 网络队×1')
+  it('the cross-team suffix rides the second line', () => {
+    const t = cardText(node({ description: '选品复核', memberships: [{ team: 'a', index: 0 }, { team: 'b', index: 1 }]}), [], undefined)
+    expect(t.sub).toBe('选品复核 · 跨队×2')
   })
 
   it('a peer publishing one named team is titled by that name; the address moves to the second line', () => {

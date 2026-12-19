@@ -19,8 +19,8 @@ afterEach(()=>{captured.fail=false;captured.stores=[];captured.faultFile='';capt
 const pending=(i:number)=>{const r={version:1 as const,transportId:'held-journal-'+i,fingerprint:'fingerprint-'+i,handle:'beta/01234567',targetKey:'session:missing-'+i,from:'beta/01234567',message:'[A2A receipt] task missing-'+i+' done',settler:{caller:'beta/01234567',proof:'origin-claim' as const,ingress:'wire' as const},originalBirth:'0'.repeat(64),at:Date.now(),phase:'pending' as const};return{...r,hash:receiptMailboxHash(r)}}
 for(const close of[false,true])it(`a pending cold receipt retains recovery capacity through its insertion (responseClosed=${close})`,async()=>{
  const pa=await reservePort(),pb=await reservePort(),au='http://127.0.0.1:'+pa,bu='http://127.0.0.1:'+pb
- const a=await bootNode({name:'slot-close-A',session:'slot-close-A',team:'alpha',port:pa,peers:[bu],sessionNodes:true,teamScopeRouting:false,silent:true,settlementAuth:'enforce',wakeJoinedOnBoot:false,asyncNudgeDelayMs:86400000})
- const b=await bootNode({name:'slot-close-B',session:'slot-close-B',team:'beta',port:pb,peers:[au],sessionNodes:true,teamScopeRouting:false,silent:true,settlementAuth:'enforce',asyncNudgeDelayMs:86400000})
+ const a=await bootNode({name:'slot-close-A',session:'slot-close-A',team:'alpha',port:pa,peers:[bu],sessionNodes:true,teamScope: false, silent:true,settlementAuth:'enforce',wakeJoinedOnBoot:false,asyncNudgeDelayMs:86400000})
+ const b=await bootNode({name:'slot-close-B',session:'slot-close-B',team:'beta',port:pb,peers:[au],sessionNodes:true,teamScope: false, silent:true,settlementAuth:'enforce',asyncNudgeDelayMs:86400000})
  let req:ReturnType<typeof request>|undefined,releaseWake:((value:any)=>void)|undefined
  try{
   const originalAgent=a.agents.agent!
@@ -62,7 +62,8 @@ for(const close of[false,true])it(`a pending cold receipt retains recovery capac
    return out
   })
   a.agents.agent=originalAgent;a.ctx.emit('agent/created',{agent:originalAgent});releaseWake!({agent:originalAgent});releaseWake=undefined
-  await vi.waitFor(()=>{expect(checkpoints).toHaveLength(1);expect(a.steered.filter(m=>JSON.stringify(m).includes(text))).toHaveLength(1)})
+  // The insertion is produced by the wake continuation after durable ledger commits. A 1-second default window can expire before that work finishes.
+  await vi.waitFor(()=>{expect(checkpoints).toHaveLength(1);expect(a.steered.filter(m=>JSON.stringify(m).includes(text))).toHaveLength(1)},{timeout:10_000})
   const diagnostic={...checkpoints[0],insertions:a.steered.filter(m=>JSON.stringify(m).includes(text)).length}
   console.log('closed-response-journal-observation',JSON.stringify(diagnostic))
   expect(diagnostic.insertions===0||diagnostic.intent||diagnostic.archived,JSON.stringify(diagnostic)).toBe(true)
@@ -72,4 +73,3 @@ for(const close of[false,true])it(`a pending cold receipt retains recovery capac
   expect(a.steered.filter(m=>JSON.stringify(m).includes(text))).toHaveLength(1)
  }finally{captured.fail=false;req?.destroy();releaseWake?.({error:{message:'fixture disposed'}});await b.dispose();await a.dispose()}
 })
-

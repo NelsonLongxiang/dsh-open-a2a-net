@@ -10,8 +10,16 @@
  * @module @nelsonlongxiang/dsh-open-a2a-net/net-doctor
  */
 
+import { splitCanvasOwner } from './canvas-id.ts'
+import { splitQualifiedMember } from './canvas-member.ts'
+import { CLI_HANDLE_RE } from './cli-deposit.ts'
+import { cliHomeOrigin } from './cli-home.ts'
 import { normalizeOriginClaimByPeer, originClaimByPeerWarning } from './origin-claim-by-peer.ts'
 import { createsConfigBlock, NETWORK_KEYS, type NetworkKey } from './owner-settings.ts'
+import type { PairedPeer } from './paired-peers.ts'
+import { BLUEPRINT_OPS_MAX, blueprintHttpUrl } from './superagent/host/staffing.ts'
+import { remoteCliBasis, type AdmissionRecords } from './task-auth.ts'
+import type { VerifiedUnadmittedRow } from './verified-unadmitted.ts'
 
 export type NetLayer = 'default' | 'profile' | 'home'
 
@@ -133,6 +141,8 @@ export function localFindings(args: {
   readonly boundHost?: '127.0.0.1' | '0.0.0.0' | undefined
   readonly claimRejects: readonly DoctorRejectRow[]
   readonly boundMisses: readonly DoctorMissRow[]
+  /** #838 S2f: cryptographically verified callers refused for missing canvas/team admission on this host. */
+  readonly verifiedUnadmitted?: readonly VerifiedUnadmittedRow[]
 }): DoctorFinding[] {
   const out: DoctorFinding[] = []
   const peers = Array.isArray(args.running.peers) ? args.running.peers as string[] : []
@@ -157,8 +167,433 @@ export function localFindings(args: {
   for (const row of args.boundMisses) {
     out.push({ code: 'audience-miss', severity: 'warn', about: 'this-host', message: `A verified caller (${row.caller}) signed for ${row.audience}, which this host does not list as an audience (${String(row.count)}x). If that is the address it should dial, add it to originClaimAudiences on THIS host.` })
   }
+  for (const row of args.verifiedUnadmitted ?? []) {
+    out.push({ code: 'verified-caller-unadmitted', severity: 'info', about: 'this-host', message: `A verified ${row.isCli ? 'CLI ' : ''}caller (${row.caller}@${row.signerFp8} from ${row.callerOrigin}) reached ${row.targetTeam} but lacks canvas/team admission on THIS host (${String(row.count)}x). Draft an owner-confirmed admission blueprint if this caller should be admitted.` })
+  }
   for (const row of args.claimRejects) {
     out.push({ code: `peer-rejected:${row.reason}`, severity: 'info', about: 'peer-declared-unverified', message: `A request that declared itself ${row.caller === '' ? 'anonymous' : row.caller} (${row.callerUrl === '' ? 'no URL' : row.callerUrl}) was refused ${String(row.count)}x as ${row.reason}. UNVERIFIED: the caller is self-reported. Hint for the host that sent it: ${REJECT_HINTS[row.reason] ?? 'see docs/protocol/delivery-origin-auth.md'}` })
   }
   return out
+}
+
+/** The most audiences a host lists (the staffing executor refuses a 17th; a test pins the two together). */
+export const SUGGEST_AUDIENCE_MAX = 16
+
+/** One step of a suggested blueprint fragment: the same `{ op, params }` shape a team builder's blueprint carries. */
+export interface SuggestedOp { readonly op: 'network.audience.add' | 'network.peer.remove'; readonly params: { readonly url: string } }
+
+/**
+ * #838 Slice 1 T1: a read-only blueprint fragment that would fix what this host found about ITSELF.
+ *
+ * Only findings whose fix is one unambiguous step become an op: an audience a verified caller signed for and this host does
+ * not list (`audience-miss` → `network.audience.add`), and one peer written two ways (`peer-duplicate-spelling` → remove the
+ * later spelling, unless an originClaimByPeer entry is keyed by it, which the remove would refuse). An empty originClaimUrl on
+ * loopback, or a mapping for a host not in peers, has more than one right fix, so it stays a finding only.
+ *
+ * The peers' rejected-request rows are not an input here at all (`claimRejectsRecent` is the caller's own, unverified
+ * declaration): no argument can carry them, so nothing a peer reports can turn into a change for this host.
+ * The fragment is returned, never run: it names this host as its `targetHost` and goes through the owner's blueprint
+ * confirmation like any other. Without a known host id there is no fragment (a fragment that cannot name its host could run
+ * on the wrong one).
+ */
+export function suggestFixes(args: {
+  readonly running: Readonly<Record<NetworkKey, unknown>>
+  readonly boundMisses: readonly DoctorMissRow[]
+  /** This host's id as a blueprint's `targetHost` names it (`<team>@<fp8>`). */
+  readonly hostId: string | undefined
+}): { readonly targetHost: string; readonly ops: readonly SuggestedOp[]; readonly basis: readonly string[] } | undefined {
+  if (typeof args.hostId !== 'string' || args.hostId === '') return undefined
+  const ops: SuggestedOp[] = []
+  const basis: string[] = []
+  const audiences = Array.isArray(args.running.originClaimAudiences) ? (args.running.originClaimAudiences as unknown[]).filter((a): a is string => typeof a === 'string') : []
+  const listed = new Set(audiences)
+  for (const row of args.boundMisses) {
+    const audience = row.audience
+    // #1133 gap 1: the executor's own URL rule, so a URL carrying a user name or password never reaches the suggestion.
+    if (!blueprintHttpUrl(audience) || listed.has(audience)) continue
+    // Audiences come first and stop at 16, below the 32-op blueprint limit, so they never reach it on their own.
+    if (listed.size >= SUGGEST_AUDIENCE_MAX) break
+    listed.add(audience)
+    ops.push({ op: 'network.audience.add', params: { url: audience } })
+    basis.push(`audience-miss:${audience}`)
+  }
+  const peers = Array.isArray(args.running.peers) ? (args.running.peers as unknown[]).filter((u): u is string => typeof u === 'string') : []
+  const byPeer = (args.running.originClaimByPeer ?? {}) as Record<string, unknown>
+  const seen = new Map<string, string>()
+  // #1133 gap 2: a spelling repeated more than once is removed once (the remove deletes every copy; a second would be refused).
+  const removed = new Set<string>()
+  for (const peer of peers) {
+    const c = canonical(peer)
+    const prior = seen.get(c)
+    if (prior === undefined) { seen.set(c, peer); continue }
+    if (prior === peer || removed.has(peer) || Object.hasOwn(byPeer, peer) || !blueprintHttpUrl(peer)) continue
+    // #1133 gap 3: one blueprint carries at most the executor's op limit; what is left over is suggested by the next check.
+    if (ops.length >= BLUEPRINT_OPS_MAX) break
+    removed.add(peer)
+    ops.push({ op: 'network.peer.remove', params: { url: peer } })
+    basis.push(`peer-duplicate-spelling:${peer}`)
+  }
+  return ops.length === 0 ? undefined : { targetHost: args.hostId, ops, basis }
+}
+
+/** #838 S2f: read-only summary of persisted `paired-peers.json` for `net-doctor` and `superagent_net_doctor` (no raw keys). */
+export interface PairedHostDoctorRow {
+  readonly id: string
+  readonly name: string
+  readonly team: string
+  readonly baseUrl: string
+  readonly fingerprint: string
+  readonly pairedAt: string
+  readonly revokedAt: string | null
+}
+
+export type PairedHostsSummary =
+  | { readonly ok: false; readonly code: 'unreadable' }
+  | { readonly ok: true; readonly activeCount: number; readonly revokedCount: number; readonly peers: readonly PairedHostDoctorRow[] }
+
+function originOnly(raw: string): string {
+  try {
+    const u = new URL(raw)
+    if ((u.protocol !== 'http:' && u.protocol !== 'https:') || u.username !== '' || u.password !== '') return ''
+    return u.origin
+  } catch {
+    return ''
+  }
+}
+
+export function pairedHostsSummary(rows: readonly PairedPeer[] | undefined): PairedHostsSummary {
+  if (rows === undefined) return { ok: false, code: 'unreadable' }
+  const peers = rows.map(row => ({
+    id: row.id,
+    name: row.name,
+    team: row.team,
+    baseUrl: originOnly(row.baseUrl),
+    fingerprint: row.fingerprint,
+    pairedAt: row.pairedAt,
+    revokedAt: row.revokedAt,
+  }))
+  const activeCount = peers.filter(row => row.revokedAt === null).length
+  return { ok: true, activeCount, revokedCount: peers.length - activeCount, peers }
+}
+
+/** #838 S2g: one read-only admission step derived strictly from cryptographically verified unadmitted attempts. */
+export type SuggestedAdmissionOp =
+  | { readonly op: 'canvas.requester.add'; readonly params: { readonly canvas: string; readonly handle: string; readonly home: string } }
+  | { readonly op: 'canvas.member.add'; readonly params: { readonly canvas: string; readonly member: string; readonly home?: string } }
+
+export interface AdmissionSuggestion {
+  readonly targetHost: string
+  readonly ops: readonly SuggestedAdmissionOp[]
+  readonly basis: readonly string[]
+}
+
+const CANVAS_NAME_RE = /^[^\s/]{1,64}$/
+const FP8_RE = /^[0-9a-f]{8}$/
+const REMOTE_SESSION_BARE_RE = /^[A-Za-z0-9._-]{1,64}\/[0-9a-f]{8}$/
+const REMOTE_MEMBER_RE = /^[A-Za-z0-9._-]{1,64}\/[A-Za-z0-9._@-]{1,96}$/
+
+function parseHostId(hostId: string | undefined): { readonly ownTeam: string; readonly ownFp8: string } | undefined {
+  if (typeof hostId !== 'string' || hostId === '' || hostId.length > 120) return undefined
+  const sep = hostId.lastIndexOf('@')
+  if (sep <= 0) return undefined
+  const ownTeam = hostId.slice(0, sep)
+  const ownFp8 = hostId.slice(sep + 1)
+  if (ownTeam.includes('/') || ownTeam.includes('@') || /\s/.test(ownTeam) || !FP8_RE.test(ownFp8)) return undefined
+  return { ownTeam, ownFp8 }
+}
+
+/**
+ * #838 S2g (§2.4): derive a read-only admission blueprint fragment for the team builder from cryptographically
+ * VERIFIED inbound callers that lacked canvas admission (`verifiedUnadmitted`).
+ *
+ * Security boundary:
+ * - Takes ONLY `verifiedUnadmitted` (already Ed25519-verified on wire). No parameter accepts `claimRejectsRecent`.
+ * - Returned as a read-only fragment bound to `targetHost` (`<team>@<fp8>`); NEVER executed here.
+ * - Superagent team canvases receive `canvas.requester.add` only for verified remote CLI handles (`CLI_HANDLE_RE`)
+ *   with a credential-free http(s) `home` origin. Plain canvases receive `canvas.member.add` for verified remote CLI
+ *   handles (with `home`) or verified remote sessions owner-qualified with `@<signerFp8>` (without `home`).
+ */
+export function suggestAdmissionFixes(args: {
+  readonly verifiedUnadmitted: readonly VerifiedUnadmittedRow[]
+  /** This host's id as a blueprint's `targetHost` names it (`<team>@<fp8>`). */
+  readonly hostId: string | undefined
+  /** Superagent team canvas names currently on this host. */
+  readonly teamCanvases: ReadonlySet<string>
+  /** Plain (non-team) canvas names currently on this host. */
+  readonly plainCanvases: ReadonlySet<string>
+  /** Already-admitted external CLI requesters per superagent team canvas, to suppress stale suggestions. */
+  readonly existingRequesters?: ReadonlyMap<string, ReadonlySet<string>>
+  /** Already-admitted members per plain canvas, to suppress stale suggestions. */
+  readonly existingMembers?: ReadonlyMap<string, ReadonlySet<string>>
+}): AdmissionSuggestion | undefined {
+  const host = parseHostId(args.hostId)
+  if (host === undefined) return undefined
+  const prefix = `${host.ownTeam}/canvas/`
+  const ops: SuggestedAdmissionOp[] = []
+  const basis: string[] = []
+  const seen = new Set<string>()
+
+  for (const row of args.verifiedUnadmitted) {
+    if (ops.length >= BLUEPRINT_OPS_MAX) break
+    if (!FP8_RE.test(row.signerFp8)) continue
+    const origin = originOnly(row.callerOrigin)
+    if (origin === '' || !blueprintHttpUrl(origin)) continue
+    const qualifiedTarget = splitCanvasOwner(row.targetTeam)
+    if (qualifiedTarget.owner !== undefined && qualifiedTarget.owner !== host.ownFp8) continue
+    if (!qualifiedTarget.team.startsWith(prefix)) continue
+    const canvas = qualifiedTarget.team.slice(prefix.length)
+    if (!CANVAS_NAME_RE.test(canvas)) continue
+    const isTeamCanvas = args.teamCanvases.has(canvas)
+    const isPlainCanvas = !isTeamCanvas && args.plainCanvases.has(canvas)
+    if (!isTeamCanvas && !isPlainCanvas) continue
+
+    if (isTeamCanvas) {
+      if (row.isCli !== true || !CLI_HANDLE_RE.test(row.caller)) continue
+      if (args.existingRequesters?.get(canvas)?.has(row.caller) === true) continue
+      const key = `canvas.requester.add:${canvas}:${row.caller}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      ops.push({ op: 'canvas.requester.add', params: { canvas, handle: row.caller, home: origin } })
+      basis.push(`verified-unadmitted:${canvas}:${row.caller}`)
+      continue
+    }
+
+    if (row.isCli === true) {
+      if (!CLI_HANDLE_RE.test(row.caller)) continue
+      if (args.existingMembers?.get(canvas)?.has(row.caller) === true) continue
+      const key = `canvas.member.add:${canvas}:${row.caller}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      ops.push({ op: 'canvas.member.add', params: { canvas, member: row.caller, home: origin } })
+      basis.push(`verified-unadmitted:${canvas}:${row.caller}`)
+      continue
+    }
+
+    let member: string | undefined
+    const alreadyQualified = splitQualifiedMember(row.caller)
+    if (alreadyQualified !== undefined) {
+      if (alreadyQualified.fingerprint !== row.signerFp8 || !REMOTE_MEMBER_RE.test(row.caller)) continue
+      member = row.caller
+    } else if (REMOTE_SESSION_BARE_RE.test(row.caller)) {
+      const candidate = `${row.caller}@${row.signerFp8}`
+      if (!REMOTE_MEMBER_RE.test(candidate)) continue
+      member = candidate
+    } else {
+      continue
+    }
+    const admitted = args.existingMembers?.get(canvas)
+    const bareHandle = alreadyQualified?.handle ?? row.caller
+    if (admitted?.has(member) === true || admitted?.has(bareHandle) === true) continue
+    const key = `canvas.member.add:${canvas}:${member}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    ops.push({ op: 'canvas.member.add', params: { canvas, member } })
+    basis.push(`verified-unadmitted:${canvas}:${member}`)
+  }
+
+  return ops.length === 0 ? undefined : { targetHost: args.hostId!, ops, basis }
+}
+
+/** #57 S3: maximum CLI handles checked in one signed `POST /a2a/link-check` request (bounded read amplification). */
+export const LINK_CHECK_CLI_MAX = 16
+
+export type TargetCliCheckStatus =
+  | 'ready'
+  | 'missing-admission'
+  | 'missing-pin'
+  | 'pin-mismatch'
+  | 'local-conflict'
+  | 'unknown'
+
+export type TargetCliPinState = 'matched' | 'missing' | 'mismatch' | 'unknown'
+
+/** One read-only target-host CLI admission & home-pin configuration verdict (`#57` S3). Never leaks another peer's pinned URL. */
+export interface TargetCliCheckRow {
+  readonly handle: string
+  readonly status: TargetCliCheckStatus
+  readonly online: 'online' | 'unknown'
+  readonly admitted: boolean | 'unknown'
+  readonly pin: TargetCliPinState
+  readonly rule?: 'remote-ref-cli' | 'scope-off'
+  readonly basis?: readonly string[]
+  readonly next?: string
+}
+
+export interface TargetCliProbe {
+  readonly handle: string
+  /** Confirmed online on the verified caller host's fresh card + CLI card, or `'unknown'` when unconfirmed/unowned. */
+  readonly online: 'online' | 'unknown'
+}
+
+/** Parse, validate, deduplicate, and bound `checkCli` handles from a signed `POST /a2a/link-check` payload. */
+export function parseCheckCliHandles(raw: unknown): readonly string[] {
+  if (!Array.isArray(raw)) return []
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const item of raw) {
+    if (out.length >= LINK_CHECK_CLI_MAX) break
+    if (typeof item !== 'string') continue
+    const handle = item.trim()
+    if (!CLI_HANDLE_RE.test(handle) || seen.has(handle)) continue
+    seen.add(handle)
+    out.push(handle)
+  }
+  return out
+}
+
+/**
+ * #57 S3: pure read-only target-host CLI admission and home-pin evaluation.
+ *
+ * Security & honesty invariants:
+ * - Reuses `remoteCliBasis` (src/task-auth.ts) and `cliHomeOrigin` (src/cli-home.ts) so configuration verdicts stay
+ *   aligned with live `remote-ref-cli` admission.
+ * - When `online !== 'online'` or `callerUrl` has no valid origin, refuses to guess and never discloses this host's
+ *   admission or pin records for an unverified/unowned handle (returns `status: 'unknown'`, `admitted: 'unknown'`, `pin: 'unknown'`).
+ * - When a handle is pinned to another host (`pin: 'mismatch'`), NEVER reveals the other host's pinned URL.
+ */
+export function evaluateTargetCliChecks(args: {
+  readonly probes: readonly TargetCliProbe[]
+  readonly callerUrl: string
+  readonly records: AdmissionRecords
+}): readonly TargetCliCheckRow[] {
+  const callerOrigin = cliHomeOrigin(args.callerUrl)
+  const results: TargetCliCheckRow[] = []
+  const seen = new Set<string>()
+  for (const probe of args.probes) {
+    if (results.length >= LINK_CHECK_CLI_MAX) break
+    if (!CLI_HANDLE_RE.test(probe.handle) || seen.has(probe.handle)) continue
+    seen.add(probe.handle)
+    const { handle } = probe
+    if (probe.online !== 'online' || callerOrigin === undefined) {
+      results.push({
+        handle,
+        status: 'unknown',
+        online: 'unknown',
+        admitted: 'unknown',
+        pin: 'unknown',
+        next: `Confirm ${handle} is published online on ${callerOrigin ?? 'its home host'} ('a2a-net publish') and its agent card is readable from this target host, then rerun 'a2a-net doctor --peer'.`,
+      })
+      continue
+    }
+    if (args.records.cliDeposited(handle)) {
+      results.push({
+        handle,
+        status: 'local-conflict',
+        online: 'online',
+        admitted: false,
+        pin: 'mismatch',
+        next: `Target host holds ${handle} as a local CLI deposit; revoke the local deposit on the target host ('a2a-net revoke') or use a distinct CLI handle on ${callerOrigin}.`,
+      })
+      continue
+    }
+    const pinnedHome = args.records.cliHomeOf?.(handle)
+    const pin: TargetCliPinState = pinnedHome === undefined ? 'missing' : pinnedHome === callerOrigin ? 'matched' : 'mismatch'
+    if (!args.records.teamScope) {
+      results.push({
+        handle,
+        status: 'ready',
+        online: 'online',
+        admitted: true,
+        pin,
+        rule: 'scope-off',
+      })
+      continue
+    }
+    const basis = remoteCliBasis(args.records, handle)
+    if (basis.length === 0) {
+      results.push({
+        handle,
+        status: 'missing-admission',
+        online: 'online',
+        admitted: false,
+        pin,
+        next: `On the target host, add ${handle} to the target canvas team (or as a superagent requester) and pin its home to ${callerOrigin}.`,
+      })
+      continue
+    }
+    if (pinnedHome === undefined) {
+      results.push({
+        handle,
+        status: 'missing-pin',
+        online: 'online',
+        admitted: true,
+        pin: 'missing',
+        basis,
+        next: `On the target host, pin ${handle}'s home to ${callerOrigin} on its canvas admission record.`,
+      })
+      continue
+    }
+    if (pinnedHome !== callerOrigin) {
+      results.push({
+        handle,
+        status: 'pin-mismatch',
+        online: 'online',
+        admitted: true,
+        pin: 'mismatch',
+        basis,
+        next: `Target host pins ${handle} to a different home origin than ${callerOrigin}; ask the target host's operator to re-pin ${handle} to ${callerOrigin}, or send from the currently pinned home.`,
+      })
+      continue
+    }
+    results.push({
+      handle,
+      status: 'ready',
+      online: 'online',
+      admitted: true,
+      pin: 'matched',
+      rule: 'remote-ref-cli',
+      basis,
+    })
+  }
+  return results
+}
+
+const VALID_CLI_STATUS = new Set<TargetCliCheckStatus>(['ready', 'missing-admission', 'missing-pin', 'pin-mismatch', 'local-conflict', 'unknown'])
+const VALID_CLI_PIN = new Set<TargetCliPinState>(['matched', 'missing', 'mismatch', 'unknown'])
+
+/**
+ * Validate and allowlist peer-returned `cliChecks` against the exact handles this host asked about.
+ * Any missing requested handle becomes `unknown` so an empty or partial peer reply never reports false `ready`.
+ */
+export function sanitizeTargetCliChecksFromPeer(raw: unknown, requestedHandles: readonly string[]): readonly TargetCliCheckRow[] {
+  const byHandle = new Map<string, TargetCliCheckRow>()
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (item === null || typeof item !== 'object' || Array.isArray(item)) continue
+      const row = item as Record<string, unknown>
+      if (typeof row.handle !== 'string' || !CLI_HANDLE_RE.test(row.handle)) continue
+      if (byHandle.has(row.handle)) continue
+      const status: TargetCliCheckStatus = typeof row.status === 'string' && VALID_CLI_STATUS.has(row.status as TargetCliCheckStatus)
+        ? (row.status as TargetCliCheckStatus)
+        : 'unknown'
+      const online: 'online' | 'unknown' = row.online === 'online' ? 'online' : 'unknown'
+      const admitted: boolean | 'unknown' = typeof row.admitted === 'boolean' ? row.admitted : 'unknown'
+      const pin: TargetCliPinState = typeof row.pin === 'string' && VALID_CLI_PIN.has(row.pin as TargetCliPinState)
+        ? (row.pin as TargetCliPinState)
+        : 'unknown'
+      const rule = row.rule === 'remote-ref-cli' || row.rule === 'scope-off' ? row.rule : undefined
+      const basis = Array.isArray(row.basis)
+        ? row.basis.filter((b): b is string => typeof b === 'string' && b.trim() !== '').slice(0, 16)
+        : undefined
+      const next = typeof row.next === 'string' && row.next.trim() !== '' ? row.next.trim().slice(0, 400) : undefined
+      byHandle.set(row.handle, {
+        handle: row.handle,
+        status,
+        online,
+        admitted,
+        pin,
+        ...(rule !== undefined ? { rule } : {}),
+        ...(basis !== undefined && basis.length > 0 ? { basis } : {}),
+        ...(next !== undefined ? { next } : {}),
+      })
+    }
+  }
+  return requestedHandles.slice(0, LINK_CHECK_CLI_MAX).map(handle => byHandle.get(handle) ?? {
+    handle,
+    status: 'unknown',
+    online: 'unknown',
+    admitted: 'unknown',
+    pin: 'unknown',
+    next: `Peer host omitted ${handle} from cliChecks; rerun 'a2a-net doctor --peer' or inspect target host admission directly.`,
+  })
 }

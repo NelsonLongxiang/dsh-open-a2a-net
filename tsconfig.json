@@ -38,8 +38,6 @@
       "@deepseek-ai/dsh-host-webserver/*": ["../deepseek-harness/packages/host/webserver/lib/types/*.d.ts"],
       "@deepseek-ai/dsh-host-apiproxy": ["../deepseek-harness/packages/host/apiproxy/lib/types/index.d.ts"],
       "@deepseek-ai/dsh-host-apiproxy/*": ["../deepseek-harness/packages/host/apiproxy/lib/types/*.d.ts"],
-      "@deepseek-ai/dsh-invariants": ["../deepseek-harness/packages/runtime-diagnostics/invariants/lib/types/index.d.ts"],
-      "@deepseek-ai/dsh-invariants/*": ["../deepseek-harness/packages/runtime-diagnostics/invariants/lib/types/*.d.ts"],
       "@deepseek-ai/dsh-home-paths": ["../deepseek-harness/packages/util/home-paths/lib/types/index.d.ts"],
       "@deepseek-ai/dsh-home-paths/*": ["../deepseek-harness/packages/util/home-paths/lib/types/*.d.ts"],
       "@deepseek-ai/dsh-session-persistence": ["../deepseek-harness/packages/session/session-persistence/lib/types/index.d.ts"],

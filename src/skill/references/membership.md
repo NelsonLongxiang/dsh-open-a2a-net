@@ -10,14 +10,37 @@
   session in the GUI once (a queued prompt is then consumed) or create the
   session through the GUI.
 
+## Three session lists
+
+They answer different questions; none stands in for another.
+
+- `a2a/joined.json` (node home) — the **join intents** kept across restarts. Only leave removes one. It says nothing of
+  whether a session is running or archived, and an archived session's intent stays.
+- `GET /__dsh_a2a/state`, field `sessions` — the **board's join surface**: every running top-level session (`joined` says
+  whether its node is mounted), and the joined sessions that are not running. Archived sessions are left out, and reading
+  the state takes their nodes down. Canvas teams and their members are in `canvas`, not here.
+- `GET /__dsh_a2a/user/sessions` (`a2a-net user sessions`) — the **owner's list**: every running or joined session with
+  `joined`, `live` and `archived`. Archived sessions are listed, so this is where to look when a session seems to be gone.
+
+## Archived sessions
+
+An archived session takes no turns, so nothing is handed to it (#1291). A route to it is refused with the remedy, a team
+card or teammate message to it is not delivered, and `user session prompt` answers `409 archived`. Restore the session
+from the workspace archive and send again: a running session is back on the network at the next delivery or state read.
+A canvas membership the archive suspended stays suspended until the owner restores it on the planning board.
+
+The host's own `session/prompt` is not this plugin's. For an archived session it answers `accepted`, writes the message
+to the log, and the host then refuses the turn. Check `archived` in `user/sessions` first, or send with
+`user session prompt`.
+
 ## Teaming
 
 - A team is a canvas team (owner ruling 2026-11-18). There is no tool that
   joins or leaves one: the owner composes it on the workbench board, or the
   team builder (组队顾问) drafts a blueprint the owner agrees to.
-- Roster teams (`a2a/teams.json`) are retired: no session can declare one
-  any more. A roster declared before still counts for one version, and the
-  owner can still remove a member from it or dissolve it on the board.
+- Roster teams are removed. `a2a/teams.json` and the `teamJoinAllowlist`
+  config key are ignored; a host that still carries one gets a warning at
+  boot. Put those sessions in one canvas team instead.
 - Canvas teams (`<zone>/canvas/<name>`) are user-composed groups created in
   the planning view (建队) — any joined node can be a member; a node may sit
   in multiple teams.
@@ -28,8 +51,8 @@
   (`teamScope`, default true; explicit false opens routing and information together).
 - Inbound, same-zone caller (`<this zone>/<id8>`): `/a2a/direct` requires a
   SHARED team, judged at the TARGET level (F5, gh#26) — the caller's declared
-  set (roster ∪ canvas memberships) must intersect the target session's own
-  link set (its roster ∪ its canvas teams); a host-level link alone does not
+  set (canvas memberships) must intersect the target session's own
+  link set (its canvas teams); a host-level link alone does not
   open every session team. The process face (target = the bare zone) keeps
   the host-level exemption. Refusal text names declared vs target links.
 - Inbound, foreign-zone caller: admitted only through a canvas remote member
@@ -43,10 +66,9 @@
 ## Information-plane scoping (S5, default on)
 
 - The read-only fleet tools answer from the joined-team scope only
-  (`teamScope`, default true; the union of this host's roster
-  declarations): `a2a_teams` lists `[this host]` rows plus peer rows
-  serving a joined team (own name or roster declaration — the `note`
-  field explains the scope), `a2a_status` narrows peers/routes/activity
+  (`teamScope`, default true; what this host's canvas teams name):
+  `a2a_teams` lists `[this host]` rows plus peer rows in that scope (the
+  `note` field explains it), `a2a_status` narrows peers/routes/activity
   to that scope (local traffic stays), `a2a_probe` sweeps serving peers
   and refuses a single URL whose card cannot prove service.
 - `a2a_tasks` (this host's own dispatch ledger) stays unscoped — it is

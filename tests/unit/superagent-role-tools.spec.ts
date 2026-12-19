@@ -11,7 +11,7 @@ const REFLECT = ['lesson_write', 'lesson_none', 'lesson_keep', 'lesson_timeline'
 
 describe('role tool lists', () => {
   it('the team\'s own tools are the router\'s, the member\'s ticket tools and the builder\'s inventory', () => {
-    expect(TEAM_TOOLS).toEqual([...ROUTER_TOOLS.filter(name => !name.startsWith('schedule_') && name !== 'a2a_whoami' && !REFLECT.includes(name) && !name.startsWith('mcp__ygl__') && !['read', 'glob', 'grep', 'skill'].includes(name)), 'a2a_ticket_read', 'a2a_ticket_report', 'a2a_team_message', 'a2a_ticket_ack', 'a2a_ticket_handback', 'a2a_member_rules_propose', 'a2a_member_rules_apply', 'a2a_ticket_request', 'a2a_decision_propose', 'a2a_ticket_note', 'a2a_card_cast', 'a2a_card_queue', 'a2a_card_draft', 'a2a_decision_decide', 'superagent_org_read', 'superagent_rule_templates', 'superagent_blueprint_propose', 'superagent_blueprint_apply', 'superagent_blueprint_withdraw', 'superagent_issue_propose', 'superagent_issue_file'])
+    expect(TEAM_TOOLS).toEqual([...ROUTER_TOOLS.filter(name => !name.startsWith('schedule_') && name !== 'a2a_whoami' && !REFLECT.includes(name) && !name.startsWith('mcp__ygl__') && !['read', 'glob', 'grep', 'skill'].includes(name)), 'a2a_ticket_read', 'a2a_ticket_report', 'a2a_team_message', 'a2a_ticket_ack', 'a2a_ticket_handback', 'a2a_member_rules_propose', 'a2a_member_rules_apply', 'a2a_ticket_request', 'a2a_decision_propose', 'a2a_ticket_note', 'a2a_card_cast', 'a2a_card_queue', 'a2a_card_draft', 'a2a_decision_decide', 'superagent_net_doctor', 'superagent_org_read', 'superagent_rule_templates', 'superagent_blueprint_propose', 'superagent_blueprint_apply', 'superagent_blueprint_withdraw', 'superagent_issue_propose', 'superagent_issue_file', 'a2a_user', 'a2a_assistant_decision_propose'])
     for (const name of ['a2a_ticket_report', 'a2a_ticket_ack', 'a2a_ticket_handback']) expect(MEMBER_TOOLS).toContain(name)
   })
 
@@ -133,6 +133,20 @@ describe('RoleTools', () => {
     // The fake registry has no schedule tools, no a2a_whoami and no MCP tools, and a restriction names only the tools the scope has.
     expect(log.slice(1)).toEqual(['p lift', `p restrict ${ROUTER_TOOLS.filter(name => !name.startsWith('schedule_') && name !== 'a2a_whoami' && !REFLECT.includes(name) && !name.startsWith('mcp__') && !['read', 'glob', 'grep', 'skill'].includes(name)).join(',')}`])
     expect(tools.list()).toEqual({ p: 'router' })
+  })
+
+  it.each(['member', 'observer'] as const)('retains %s deny masks on a host whose PTC root only lists run_code', role => {
+    const { tools } = setup({ m: role })
+    const masks: { deny?: readonly string[] }[] = []
+    const agent = { id: 'm', ctx: { [Symbol('dsh.scope')]: {}, tools: {
+      setRoot() {}, get: (name: string) => name === 'run_code' ? {} : undefined,
+      restrict: (mask: { deny?: readonly string[] }) => { masks.push(mask); return () => {} },
+    } } } as RoleAgent
+    tools.sync(agent)
+    expect(masks).toHaveLength(1)
+    expect(masks[0]?.deny).toContain('a2a_route')
+    expect(masks[0]?.deny).not.toContain('read')
+    expect(masks[0]?.deny).not.toContain('run_code')
   })
 
   it('a restriction made before the plugin\'s own tools were visible is made again on the next sync (router after a restart, 2026-11-11)', () => {

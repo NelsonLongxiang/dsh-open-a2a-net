@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os'
 import { join, parse } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { KEEP_BACKUPS, NodeOps, OWN_PACKAGE, ownPackageRoot, tarballListingRefusal } from '../../src/superagent/host/node-ops.ts'
-import { registerNodeOpsFace } from '../../src/faces/node-ops.ts'
+import { nodeOpsRefusalNext, registerNodeOpsFace } from '../../src/faces/node-ops.ts'
 import { OWNER_DELEGATE_HEADER, OwnerDelegates, issueOwnerDelegate } from '../../src/superagent/host/owner-delegate.ts'
 import { configureOwnerDelegates } from '../../src/superagent/host/owner-proof.ts'
 
@@ -236,6 +236,69 @@ describe('node operations face', () => {
       now: () => at,
     }).token
   }
+
+  describe('#282 S1: every refusal carries one next step', () => {
+    const KNOWN = ['method', 'input-install', 'input-declare', 'input-rollback', 'input-action', 'owner-proof', 'owner-delegate', 'owner-delegate-scope',
+      'owner-auth-unavailable', 'on-behalf-of', 'not-installed', 'busy', 'tarball', 'deps-changed', 'no-backup', 'restart-unavailable', 'restart-unreachable', 'failed']
+    const safe = (next: unknown) => { expect(typeof next).toBe('string'); expect(String(next).length).toBeGreaterThan(10); expect(String(next)).not.toMatch(/dshod_|\/Users\/|C:\\|SECRET/i) }
+    it('the mapper gives a distinct step for every code it names, and a safe fallback', () => {
+      const fallback = nodeOpsRefusalNext('some-future-code')
+      const seen = new Set<string>()
+      for (const code of KNOWN) { const next = nodeOpsRefusalNext(code); safe(next); expect(next, code).not.toBe(fallback); seen.add(next) }
+      expect(seen.size).toBe(KNOWN.length)
+    })
+    it('a method other than GET or POST is refused with a code and a next step', async () => {
+      const { call } = mount()
+      expect(await call('PUT')).toMatchObject({ status: 405, body: { ok: false, code: 'method', next: nodeOpsRefusalNext('method') } })
+    })
+    it('a POST without the browser owner or a delegate carries the owner-proof step', async () => {
+      const { call } = mount()
+      const out = await call('POST', { action: 'restart' })
+      expect(out.status).toBe(401)
+      expect(out.body).toMatchObject({ ok: false, code: 'owner-proof', next: nodeOpsRefusalNext('owner-proof') })
+    })
+    it('each malformed input says what to send instead', async () => {
+      const { call } = mount()
+      const h = { [OWNER_DELEGATE_HEADER]: delegate() }
+      const tgz = tarball(pkg('1.1.0'))
+      for (const [body, key] of [
+        [{ action: 'install', tgz: tgz.toString('base64'), sha256: 'nothex' }, 'input-install'],
+        [{ action: 'install', tgz: tgz.toString('base64'), sha256: sha(tgz), declare: 'git' }, 'input-declare'],
+        [{ action: 'rollback', id: 7 }, 'input-rollback'],
+        [{ action: 'reboot' }, 'input-action'],
+      ] as const) {
+        const out = await call('POST', body as never, h)
+        expect(out, key).toMatchObject({ status: 400, body: { ok: false, code: 'input', next: nodeOpsRefusalNext(key) } })
+      }
+      expect(version()).toBe('1.0.0')
+    })
+    it('an operation the node refuses, and a restart that cannot run, carry their next steps; a success carries none', async () => {
+      const { call } = mount(vi.fn(async () => ({ ok: false, status: 404, code: 'restart-unavailable', error: 'no plugin' })))
+      const h = { [OWNER_DELEGATE_HEADER]: delegate() }
+      expect(await call('POST', { action: 'rollback', id: 'no-such' }, h)).toMatchObject({ status: 200, body: { ok: false, code: 'no-backup', next: nodeOpsRefusalNext('no-backup') } })
+      const tgz = tarball(pkg('1.1.0'))
+      const installed = await call('POST', { action: 'install', tgz: tgz.toString('base64'), sha256: sha(tgz), restart: true }, h)
+      expect(installed.body).toMatchObject({ ok: true, restart: { ok: false, code: 'restart-unavailable', next: nodeOpsRefusalNext('restart-unavailable') } })
+      expect(installed.body.next).toBeUndefined()
+      expect(await call('POST', { action: 'restart' }, h)).toMatchObject({ status: 200, body: { ok: false, code: 'restart-unavailable', next: nodeOpsRefusalNext('restart-unavailable') } })
+    })
+    it('a successful install without restart, and a successful restart, carry no next step', async () => {
+      const { call } = mount()
+      const h = { [OWNER_DELEGATE_HEADER]: delegate() }
+      const tgz = tarball(pkg('1.1.0'))
+      const installed = await call('POST', { action: 'install', tgz: tgz.toString('base64'), sha256: sha(tgz) }, h)
+      expect(installed.body).toMatchObject({ ok: true, to: '1.1.0' })
+      expect(installed.body.next).toBeUndefined()
+      const restarted = await call('POST', { action: 'restart' }, h)
+      expect(restarted.body).toMatchObject({ ok: true })
+      expect(restarted.body.next).toBeUndefined()
+    })
+    it('an unexpected failure answers 500 with the failed step', async () => {
+      const { call } = mount(vi.fn(async () => { throw new Error('boom') }))
+      const out = await call('POST', { action: 'restart' }, { [OWNER_DELEGATE_HEADER]: delegate() })
+      expect(out).toMatchObject({ status: 500, body: { ok: false, code: 'failed', next: nodeOpsRefusalNext('failed') } })
+    })
+  })
 
   it('GET answers the status with the control key alone', async () => {
     const { call } = mount()

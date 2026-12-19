@@ -10,7 +10,7 @@ import {TaskLedger}from'../../src/task-ledger.ts'
 import {join}from'node:path'
 import {signCard}from'../../src/card.ts'
 import {signOriginClaim}from'../../src/origin-claim.ts'
-import {bootNode,reservePort,runContext,cliEnv,type MeshNode}from'./harness.ts'
+import {bootNode,reservePort,runContext,cliEnv,signedCliDepositAction,type MeshNode}from'./harness.ts'
 const receiptFault=vi.hoisted(()=>({path:'',fail:false}))
 vi.mock('../../src/task-ledger-persistence.ts',async original=>{const actual=await original<typeof import('../../src/task-ledger-persistence.ts')>();return {...actual,writeTaskLedger:(path:string,bytes:string)=>{if(receiptFault.fail&&path===receiptFault.path)throw Object.assign(Error('receipt fault'),{code:'EACCES'});actual.writeTaskLedger(path,bytes)}}})
 afterEach(()=>{receiptFault.fail=false;receiptFault.path='';vi.restoreAllMocks()})
@@ -19,8 +19,8 @@ const post=(n:MeshNode,path:string,body:unknown)=>fetch(n.baseUrl+path,{method:'
 const state=(n:MeshNode)=>fetch(n.baseUrl+'/__dsh_a2a/state',{headers:{Connection:'close'}}).then(r=>r.json())
 async function fixture(canvas=false){
  const pa=await reservePort(),pb=await reservePort(),au='http://127.0.0.1:'+pa,bu='http://127.0.0.1:'+pb
- let a=await bootNode({name:'returnA',session:'returnA',team:'alpha',port:pa,peers:[bu],sessionNodes:true,teamScopeRouting:true,forwardDirect:true,settlementAuth:'enforce',asyncNudgeDelayMs:86400000})
- let b=await bootNode({name:'returnB',session:'returnB',team:'beta',agentId:id,port:pb,peers:[au],sessionNodes:true,teamScopeRouting:true,silent:true,settlementAuth:'enforce',asyncNudgeDelayMs:86400000})
+ let a=await bootNode({name:'returnA',session:'returnA',team:'alpha',port:pa,peers:[bu],sessionNodes:true,teamScope: true, forwardDirect:true,settlementAuth:'enforce',asyncNudgeDelayMs:86400000})
+ let b=await bootNode({name:'returnB',session:'returnB',team:'beta',agentId:id,port:pb,peers:[au],sessionNodes:true,teamScope: true, silent:true,settlementAuth:'enforce',asyncNudgeDelayMs:86400000})
  await post(b,'/__dsh_a2a/join',{id});let agent=b.agents.agent!;agent.followup=m=>b.steered.push(m)
  const key=generateKeyPairSync('ed25519').privateKey
  await post(a,'/__dsh_a2a/cli-deposit',{action:'publish',card:JSON.stringify(signCard({name:'return-cli',session:'return-cli',team:cli,capabilities:{route:true,async:true},expiresAt:Date.now()+3600000},key))})
@@ -35,13 +35,13 @@ async function fixture(canvas=false){
  const restartReceiver=async(changePin?:string)=>{
   const home=b.home;await b.dispose()
   if(changePin!==undefined){const file=join(home,'a2a/canvas.json'),snapshot=JSON.parse(readFileSync(file,'utf8'));snapshot.cliHome[cli]=changePin;writeFileSync(file,JSON.stringify(snapshot))}
-  b=await bootNode({home,name:'returnB',session:'returnB',team:'beta',agentId:id,port:pb,peers:[au],sessionNodes:true,teamScopeRouting:true,silent:true,settlementAuth:'enforce',asyncNudgeDelayMs:86400000});agent=b.agents.agent!;agent.followup=m=>b.steered.push(m);(b.agents as any).requireInitiator=()=>undefined
+  b=await bootNode({home,name:'returnB',session:'returnB',team:'beta',agentId:id,port:pb,peers:[au],sessionNodes:true,teamScope: true, silent:true,settlementAuth:'enforce',asyncNudgeDelayMs:86400000});agent=b.agents.agent!;agent.followup=m=>b.steered.push(m);(b.agents as any).requireInitiator=()=>undefined
  }
  const restartCaller=async(replacement?:typeof key,beforeBoot?:()=>void)=>{
   const home=a.home;await a.dispose()
   if(replacement){const file=join(home,'a2a/cli-deposits.json'),snapshot=JSON.parse(readFileSync(file,'utf8'));snapshot.deposits.find((r:any)=>r.handle===cli).cardJson=JSON.stringify(signCard({name:'return-cli',session:'return-cli',team:cli,capabilities:{route:true,async:true},expiresAt:Date.now()+3600000},replacement));writeFileSync(file,JSON.stringify(snapshot))}
   beforeBoot?.()
-  a=await bootNode({home,name:'returnA',session:'returnA',team:'alpha',port:pa,peers:[bu],sessionNodes:true,teamScopeRouting:true,forwardDirect:true,settlementAuth:'enforce',asyncNudgeDelayMs:86400000})
+  a=await bootNode({home,name:'returnA',session:'returnA',team:'alpha',port:pa,peers:[bu],sessionNodes:true,teamScope: true, forwardDirect:true,settlementAuth:'enforce',asyncNudgeDelayMs:86400000})
  }
  return{get a(){return a},key,get b(){return b},get agent(){return agent},submit,send,raw,restartReceiver,restartCaller,dispose:async()=>{await a.dispose();await b.dispose()}}
 }
@@ -103,7 +103,7 @@ it('receipt target and completed signer identity remain bound to the frozen task
   expect((await f.raw('return-bound',cli,f.b,true)).routed).not.toBe(true)
   const original=globalThis.fetch,failed=vi.spyOn(globalThis,'fetch').mockImplementation((url,init)=>String(url)===f.b.baseUrl+'/.well-known/agent-card.json'?Promise.reject(Error('validation unavailable')):original(url,init))
   try{expect(await f.raw('return-bound')).toMatchObject({code:-32011,delivered:false})}finally{failed.mockRestore()}
-  other=await bootNode({name:'returnC',session:'returnC',team:'beta',sessionNodes:true,teamScopeRouting:true})
+  other=await bootNode({name:'returnC',session:'returnC',team:'beta',sessionNodes:true,teamScope: true})
   expect((await f.raw('return-bound',cli,other)).routed).not.toBe(true)
   expect((await state(f.a)).tasks.some((r:any)=>r.taskId==='return-bound')).toBe(true)
   const originalRow=(await state(f.b)).tasks.find((r:any)=>r.taskId==='return-bound');expect(originalRow.answeredAt).toBeUndefined();expect(originalRow.receiptDelivery).toBeUndefined()
@@ -130,10 +130,10 @@ it('F1 mailbox write refusal keeps original debt and same-id retry inserts exact
   await f.submit('mail-before-settle');receiptFault.path=join(f.a.home,'a2a/cli-deposits.json');receiptFault.fail=true
   const text='[A2A receipt] task mail-before-settle original full result',first=await f.send(text)
   expect(first.ok).toBe(false);expect((await state(f.a)).tasks.some((r:any)=>r.taskId==='mail-before-settle')).toBe(true);expect((await state(f.a)).archived.some((r:any)=>r.taskId==='mail-before-settle')).toBe(false)
-  expect((await post(f.a,'/__dsh_a2a/cli-deposit',{action:'inbox',handle:cli})).mail.some((r:any)=>r.receipt_for==='mail-before-settle')).toBe(false)
+  expect((await post(f.a,'/__dsh_a2a/cli-deposit',signedCliDepositAction(f.key,'inbox',cli))).mail.some((r:any)=>r.receipt_for==='mail-before-settle')).toBe(false)
   receiptFault.fail=false;const out=JSON.parse(readFileSync(join(f.b.home,'a2a/tasks.json'),'utf8')).receiptOutbox.find((r:any)=>r.taskId==='mail-before-settle');clock=vi.spyOn(Date,'now').mockReturnValue(out.nextAt+1)
   const second=await f.send(text);expect(second.ok,JSON.stringify(second)).toBe(true);expect(second.task_id).toBe(first.task_id)
-  const mailbox=(await post(f.a,'/__dsh_a2a/cli-deposit',{action:'inbox',handle:cli})).mail.filter((r:any)=>r.receipt_for==='mail-before-settle');expect(mailbox).toHaveLength(1)
+  const mailbox=(await post(f.a,'/__dsh_a2a/cli-deposit',signedCliDepositAction(f.key,'inbox',cli))).mail.filter((r:any)=>r.receipt_for==='mail-before-settle');expect(mailbox).toHaveLength(1)
   expect((await state(f.a)).archived.filter((r:any)=>r.taskId==='mail-before-settle')).toHaveLength(1)
  }finally{clock?.mockRestore();receiptFault.fail=false;await f.dispose()}
 })
@@ -142,14 +142,14 @@ it('F1 durable mailbox plus failed settlement recovers after receiver restart wi
   await f.submit('mail-commit-restart');receiptFault.path=join(f.a.home,'a2a/tasks.json');receiptFault.fail=true
   const first=await f.send('[A2A receipt] task mail-commit-restart original full result');expect(first.ok).toBe(false)
   expect((await state(f.a)).tasks.some((r:any)=>r.taskId==='mail-commit-restart')).toBe(true);expect((await state(f.a)).archived.some((r:any)=>r.taskId==='mail-commit-restart')).toBe(false)
-  const mailbox=(await post(f.a,'/__dsh_a2a/cli-deposit',{action:'inbox',handle:cli})).mail.filter((r:any)=>r.receipt_for==='mail-commit-restart');expect(mailbox).toHaveLength(1)
+  const mailbox=(await post(f.a,'/__dsh_a2a/cli-deposit',signedCliDepositAction(f.key,'inbox',cli))).mail.filter((r:any)=>r.receipt_for==='mail-commit-restart');expect(mailbox).toHaveLength(1)
   const snapshot=JSON.parse(readFileSync(join(f.a.home,'a2a/cli-deposits.json'),'utf8')),pending=snapshot.receiptCommits.find((r:any)=>r.transportId===first.task_id);expect(pending.phase).toBe('pending')
   let posts=0;const original=globalThis.fetch,spy=vi.spyOn(globalThis,'fetch').mockImplementation((url,init)=>{if(String(url)===f.a.baseUrl+'/a2a/direct'&&init?.method==='POST')posts++;return original(url,init)})
   try{
    await f.restartCaller(undefined,()=>{receiptFault.fail=false})
    await vi.waitFor(async()=>expect((await state(f.a)).archived.filter((r:any)=>r.taskId==='mail-commit-restart')).toHaveLength(1),{timeout:3000})
    const readback=await post(f.a,'/a2a/query',{task_id:first.task_id,fingerprint:pending.fingerprint});expect(readback).toMatchObject({found:true,status:'completed',receipt_delivery:'delivered'})
-   expect(posts).toBe(0);expect((await post(f.a,'/__dsh_a2a/cli-deposit',{action:'inbox',handle:cli})).mail.filter((r:any)=>r.receipt_for==='mail-commit-restart')).toHaveLength(1)
+   expect(posts).toBe(0);expect((await post(f.a,'/__dsh_a2a/cli-deposit',signedCliDepositAction(f.key,'inbox',cli))).mail.filter((r:any)=>r.receipt_for==='mail-commit-restart')).toHaveLength(1)
   }finally{spy.mockRestore()}
  }finally{receiptFault.fail=false;await f.dispose()}
 })

@@ -69,7 +69,7 @@ describe('superagent v5-B2: a requester on another host', () => {
       const owedOnC = async (): Promise<any[]> => (await get(C, '/__dsh_a2a/state')).tasks as any[]
       await vi.waitFor(async () => { expect((await owedOnC()).find(t => t.taskId === taskId)).toMatchObject({ status: 'pending', acknowledgedAt: expect.any(Number) }) }, { timeout: 30_000 })
       // … and settled as host-face once the owner stops the ticket and A sends the ending receipt.
-      expect(await post(A, '/__dsh_a2a/superagent', { action: 'stop', ticket_id: accepted.results[0].ticket_id, reason: '验收：结束' })).toMatchObject({ ok: true })
+      expect(await post(A, '/__dsh_a2a/superagent', { action: 'stop', teamId: '', ticket_id: accepted.results[0].ticket_id, reason: '验收：结束' })).toMatchObject({ ok: true })
       await vi.waitFor(async () => { expect((await owedOnC()).some(t => t.taskId === taskId)).toBe(false) }, { timeout: 30_000 })
       const archived = (await get(C, '/__dsh_a2a/state')).archived as any[]
       expect(archived.find(r => r.taskId === taskId)).toMatchObject({ outcome: 'abandoned', settledBy: { chain_role: 'host-face' } })

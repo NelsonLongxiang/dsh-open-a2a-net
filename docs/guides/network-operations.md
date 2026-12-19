@@ -12,7 +12,7 @@
 - **peer 集合**：`peers: [<种子 URL>]` 配置出发，卡片 referral 扩散学习（上限 30、质量评分、持久化 `<home>/a2a/peers.json`；种子永不驱逐）。评分驱逐的地址进入 **24h 冷却**（gh#46）：冷却期内再被引荐一律拒收，防止死地址经他人卡片反复回流。
 - **发布**：`announce: true` 发布本节点卡片（`/.well-known/agent-card.json`）。
 - **zone 委派**：`delegates` 发布签名命名记录，名字可穿 zone 解析（≤5 跳，成环失败关闭）。
-- **卡片双面**（0.6.21+ G1）：匿名取卡得**最小发现面**（name/team/session/capabilities/records/签名，不含 peers）；peers 引荐只向通过 OriginClaim 验签且被本机显式 seed 或已链接的调用方提供（#312/#324 F1，单纯持有自签名私钥不够）；全量面（sessionTeams/teamMemberships/lanIp）需 **OriginClaim 信封**（`X-A2A-Caller/-Url/-Ts/-Sig`，卡钥签名）且**验签 ∧ 链接**双过（0.6.23-25：链接=同宿成员/canvas 句柄 ref/双边互种——单边自申报不成链接）。
+- **卡片双面**（0.6.21+ G1）：匿名取卡得**最小发现面**（name/team/session/capabilities/records/签名，不含 peers）；peers 引荐只向通过 OriginClaim 验签且被本机显式 seed 或已链接的调用方提供（#312/#324 F1，单纯持有自签名私钥不够）；全量面（sessionTeams/canvasOrg/lanIp）需 **OriginClaim 信封**（`X-A2A-Caller/-Url/-Ts/-Sig`，卡钥签名）且**验签 ∧ 链接**双过（0.6.23-25：链接=同宿成员/canvas 句柄 ref/双边互种——单边自申报不成链接）。
 
 ### 应用方法
 配置面：a2a 行 `peers`（种子）+ `announce: true`（发布）+ `apiKey`（出回环必设）。发现面：`a2a_teams`（模型工具）或 state 面（Web）读目录。
@@ -51,10 +51,10 @@
 |---|---|---|
 | 连接 | peerAllowlist / referralLearning | 谁能被学到 |
 | 身份 | OriginClaim 信封验签 | 谁在说话（卡钥=身份锚） |
-| 链接 | canvas refs（句柄精确）/ roster / 双边互种 | 谁与我有运营者建立的链接 |
+| 链接 | canvas refs（句柄精确）/ 双边互种 | 谁与我有运营者建立的链接 |
 | 内容 | 暴露档（#19：linked 下限/fleet 自愿上调） | 链接者看多少 |
 
-准入要点：投递面（/a2a/direct）要求共享队（roster ∪ canvas 同队，W1 环路同规）；未验签信封在窗口关闭后按 `untrusted-origin` 拒（与验签败同码）；匿名投递直接拒。已寄存的 `a2a-net` CLI 句柄是本宿主已发布的节点事实，可通过调用方门（f879f0d），其收件进信箱。跨宿画布操作（`/a2a/canvas-op`：create / add-member / remove-member / remove 解散，由本机 `/__dsh_a2a/fleet-canvas-op` 中继并盖信封）同样要求验签 ∧ 链接。
+准入要点：投递面（/a2a/direct）要求共享队（同一 canvas 团队，W1 环路同规）；未验签信封在窗口关闭后按 `untrusted-origin` 拒（与验签败同码）；匿名投递直接拒。已寄存的 `a2a-net` CLI 句柄是本宿主已发布的节点事实，可通过调用方门（f879f0d），其收件进信箱。跨宿画布操作（`/a2a/canvas-op`：create / add-member / remove-member / remove 解散，由本机 `/__dsh_a2a/fleet-canvas-op` 中继并盖信封）同样要求验签 ∧ 链接。
 
 ### 应用方法
 组链接=在 A2A 工作台建 canvas team 加远端句柄（操作者手势），或双边 peers 互种；成员暴露档经 `a2a_exposure` 工具调（缺席=linked 下限）。
@@ -65,7 +65,7 @@
 
 ## 四、路由与协作（功能）
 
-模型工具十枚：`a2a_whoami`（自内省）、`a2a_report`（未入网会话的单向上报通道：免加入门、记录发送会话、每会话 30s 一次、≤4000 字、同文 10 分钟 3 次熔断）、`a2a_teams`（目录，teamScopeInfo 作用域内）、`a2a_route`（同步时本机目标最多等 180s 回复，超时以「已投递」形态释放并转回执契约；`async: true` 不等；`context_id` 续聊；模型工具不能直接路由裸进程队）、`a2a_status`（舰队/在途/活动环，作用域内）、`a2a_tasks`（三层账本）、`a2a_probe`（可达性探测，作用域内）、`a2a_exposure`（暴露档调档，#19）。status/probe 的 joined-team 范围含本机显式加入的 canvas 成员关系；fresh peer card 的 `canvasOrg.members` 只有与本机已加入的 session handle 可解析匹配时才证明该 peer 对这一 joined team 有服务面。该信息面筛选只是可见/探测范围，不代替接收端的 OriginClaim 验签与目标队成员准入。
+模型工具十枚：`a2a_whoami`（自内省）、`a2a_report`（未入网会话的单向上报通道：免加入门、记录发送会话、每会话 30s 一次、≤4000 字、同文 10 分钟 3 次熔断）、`a2a_teams`（目录，`teamScope` 开启时只在已加入团队范围内作答）、`a2a_route`（同步时本机目标最多等 180s 回复，超时以「已投递」形态释放并转回执契约；`async: true` 不等；`context_id` 续聊；模型工具不能直接路由裸进程队）、`a2a_status`（舰队/在途/活动环，作用域内）、`a2a_tasks`（三层账本）、`a2a_probe`（可达性探测，作用域内）、`a2a_exposure`（暴露档调档，#19）。status/probe 的 joined-team 范围含本机显式加入的 canvas 成员关系；fresh peer card 的 `canvasOrg.members` 只有与本机已加入的 session handle 可解析匹配时才证明该 peer 对这一 joined team 有服务面。该信息面筛选只是可见/探测范围，不代替接收端的 OriginClaim 验签与目标队成员准入。
 
 收件方看到 `[A2A direct] (task <id>) from "<caller>"` 前缀的用户消息；回执契约 `[A2A receipt] task <id> <一行结局>` 经账本对账。
 
@@ -114,11 +114,18 @@
   3. 重启宿主（按本页「禁重启宿主铁律」用分离拉起）。
   4. 按上一条核验 `host.*` 与 `peers` 的 `link`；两端 `peers` 的 `link` 都是 `linked`、`claimRejectsRecent` 不再出现新行、`boundMissRecent` 不再增长，才算恢复（`boundMissInbound` 是进程内计数，重启后本来就是 0，不能说明恢复）。
 
+### 工具名调用量（#909）
+
+受保护的 GET `/__dsh_a2a/state` 返回 `toolCallCounts`。`days` 按 UTC 日期倒序，最多保留 14 个日期（含当天），每行 `counts` 按调用入口原名累计，旧名和统一工具 `a2a` 各计一次。计数在工具进入宿主执行前的策略阶段发生，覆盖常规和程序内调用，包含进入该阶段后被拒的调用。存储只有日期、工具名、次数和覆盖标记。
+
+部署后开始取数。缺日或 `complete=false` 的日期覆盖不完整，`persisted=false` 时有尚未落盘的更改。`progressiveDisclosureEnabled` 是本进程的开关值。跨日观察需要定期采样，因为当天占一个保留位置。
+
 ### 热加载与体检（#838 第一批）
 
 - **热加载**：`peers`、`originClaimUrl`、`originClaimAudiences`、`originClaimByPeer` 经 home 层写入器（属主面板或团队顾问的网络蓝图）写成功后**不重启立即生效**：`/__dsh_a2a/state` 与之后的每个请求读到新值，进行中的请求用它开始时的快照。写入值形状不对时与启动一样被忽略并告警，原值继续运行。删掉一个 peer 时，该 peer 的名片缓存与签名发现缓存同步清掉（收紧立即生效）；新增则等下次读取自然生效。`teamScope` 本就即时生效；`announce` 控制发现通告的启停，仍按「重启后生效」。
 - **本机体检**：控制面 `GET /__dsh_a2a/net-doctor`（需控制面鉴权）给出四个键各自的**生效值、来源层（默认 / profile / home）、home 文件值与运行值是否一致**，以及不联网的检查：`originClaimUrl` 为空且绑 loopback（#814）、`originClaimByPeer` 键不在 `peers`、同一 peer 两种写法、受众未命中。被拒请求（`claimRejectsRecent`）只当作**对端自报、未验证**的提示列出，不据此起草任何一台主机的改动。
 - **双侧检查**：`GET /__dsh_a2a/net-doctor?peer=<本机 peers 里已有的 URL>` 让本机向该对端的 `POST /a2a/link-check` 问「你怎么看我」。link-check 的门顺序：按来源地址限速 → 静态密钥检查 → 声明的调用方 URL 必须已在对端 `peers` → 才验签（此前不出站）。任何一道不过都是**同一个 404**，不说原因；它只能诊断验签**之后**的故障（受众未命中、准入或钉住的 home 不对），验签失败类读对端自己的体检。答复只含与调用方有关的事实，不含本机 socket 地址、对端配置或凭据。团队顾问用只读工具 `superagent_net_doctor` 调同一份数据。
+- **迁移前盘点（#952 Stage 0）**：同一份 `GET /__dsh_a2a/net-doctor` 的 `pairing` 段，只读、不联网：列出本机 `peers` 里每条手写互联——基址、本机已缓存名片里的团队与**公钥指纹（8 位十六进制）**、`originClaimByPeer` 里只为这一条链路服务的回拨地址、同一对端的多种写法——并给出本机自己的指纹，供与对端主机的盘点对照。没有缓存名片的对端指纹显示 `unknown`，不猜；不输出公钥或任何凭据。宿主对宿主配对（#952 P1）尚未实现，这里不配对、不解除、不改 `peers`；哪些链路迁移由属主对照两端盘点后决定。
 
 ## 七、a2a-net CLI（会话外调用方，0.6.27+）
 

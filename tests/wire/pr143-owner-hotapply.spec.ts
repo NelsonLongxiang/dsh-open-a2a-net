@@ -38,7 +38,7 @@ async function mounted(extra: Partial<Config> = {}): Promise<{ ctx: Context; age
     apiKey: '', session: 'host-pr143', team: 'dsh', routeTimeoutMs: 5_000,
     flushTimeoutMs: 300_000, announce: false, agentName: 'pr143-host', peers: [],
     delegates: [], sessionNodes: true, wakeJoinedOnBoot: false, dshHome: home,
-    cardTtlMs: 172_800_000, teamJoinAllowlist: ['dsh/initial'], ...extra,
+    cardTtlMs: 172_800_000, ...extra,
   } as Config)
   ctx.emit('agent/created', { agent })
   const port = (ctx as unknown as { webServer: { port: number } }).webServer.port
@@ -47,24 +47,13 @@ async function mounted(extra: Partial<Config> = {}): Promise<{ ctx: Context; age
   })).text()
   const write = await (await globalThis.fetch(`http://127.0.0.1:${String(port)}/__dsh_a2a/owner-settings`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ teamJoinAllowlist: ['dsh/initial', 'dsh/review-gate'], teamScopeInfo: true }),
+    body: JSON.stringify({ teamScope: true }),
   })).json() as { ok: boolean }
   expect(write.ok).toBe(true)
   return { ctx, agent, port }
 }
 
 describe('PR143 review: owner-settings hot apply', () => {
-  it('whoami reads the updated allowlist without a restart', async () => {
-    const { ctx, agent } = await mounted()
-    try {
-      const answer = await ctx.tools.get('a2a_whoami')?.execute({}, { signal: new AbortController().signal, agent }) as {
-        ok: boolean; allowlist: { patterns: string[] }
-      }
-      expect(answer?.ok).toBe(true)
-      expect(answer?.allowlist.patterns).toEqual(['dsh/initial', 'dsh/review-gate'])
-    } finally { await ctx.fiber.dispose() }
-  }, 30_000)
-
   it('a2a_teams applies the scoped listing without a restart', async () => {
     const { ctx, agent } = await mounted()
     try {
@@ -76,15 +65,15 @@ describe('PR143 review: owner-settings hot apply', () => {
     } finally { await ctx.fiber.dispose() }
   }, 30_000)
 
-  // #454: a2a_status and a2a_probe read the owner panel's live teamScopeInfo too, not the boot value.
+  // #454: a2a_status and a2a_probe read the owner panel's live teamScope too, not the boot value.
   const PEER = 'http://127.0.0.1:9'
   const ownerScope = async (port: number, on: boolean): Promise<void> => {
     const write = await (await globalThis.fetch(`http://127.0.0.1:${String(port)}/__dsh_a2a/owner-settings`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ teamScopeInfo: on }),
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ teamScope: on }),
     })).json() as { ok: boolean }
     expect(write.ok).toBe(true)
   }
-  it('#454: a2a_status follows a hot teamScopeInfo change both ways', async () => {
+  it('#454: a2a_status follows a hot teamScope change both ways', async () => {
     const { ctx, agent, port } = await mounted({ peers: [PEER] })
     const status = async () => await ctx.tools.get('a2a_status')?.execute({}, { signal: new AbortController().signal, agent }) as { ok: boolean; peers: Array<{ url: string }> }
     try {
@@ -97,7 +86,7 @@ describe('PR143 review: owner-settings hot apply', () => {
     } finally { await ctx.fiber.dispose() }
   }, 30_000)
 
-  it('#454: a2a_probe follows a hot teamScopeInfo change both ways', async () => {
+  it('#454: a2a_probe follows a hot teamScope change both ways', async () => {
     const { ctx, agent, port } = await mounted({ peers: [PEER] })
     const probe = async () => await ctx.tools.get('a2a_probe')?.execute({ url: PEER }, { signal: new AbortController().signal, agent }) as { ok: boolean; results: Array<{ error?: string }> }
     try {
@@ -120,7 +109,7 @@ describe('one teamScope switch (owner ruling 2026-11-18, simplify D3)', () => {
     } finally { await ctx.fiber.dispose() }
   }
   it('the panel write turns both halves on, whatever the deprecated keys said at boot', async () => {
-    expect(await who({ teamScopeRouting: false, teamScopeInfo: false })).toMatchObject({ teamScope: true, teamScopeRouting: true })
+    expect(await who({ teamScope: false })).toMatchObject({ teamScope: true, })
   })
   it('teamScope in the config wins over the deprecated per-half keys', async () => {
     const home = mkdtempSync(joinPath(tmpdir(), 'pr143-scope-'))
@@ -129,13 +118,13 @@ describe('one teamScope switch (owner ruling 2026-11-18, simplify D3)', () => {
     await ctx.plugin(WebServer, { host: '127.0.0.1', port: 0 }); await ctx.plugin(FakeAgentsService)
     const agent = { id: SessionId('session-0123456789abcdef'), session: { events: [] }, steer(): void {} } as unknown as Agent
     ;(ctx.get('agents') as unknown as FakeAgentsService).map.set(String(agent.id), agent)
-    apply(ctx, { apiKey: '', session: 'host-scope', team: 'dsh', routeTimeoutMs: 5_000, flushTimeoutMs: 300_000, announce: false, agentName: 'scope-host', peers: [], delegates: [], sessionNodes: true, wakeJoinedOnBoot: false, dshHome: home, cardTtlMs: 172_800_000, teamScope: false, teamScopeRouting: true, teamScopeInfo: true } as Config)
+    apply(ctx, { apiKey: '', session: 'host-scope', team: 'dsh', routeTimeoutMs: 5_000, flushTimeoutMs: 300_000, announce: false, agentName: 'scope-host', peers: [], delegates: [], sessionNodes: true, wakeJoinedOnBoot: false, dshHome: home, cardTtlMs: 172_800_000, teamScope: false, } as Config)
     ctx.emit('agent/created', { agent })
     try {
       const port = (ctx as unknown as { webServer: { port: number } }).webServer.port
       await (await globalThis.fetch(`http://127.0.0.1:${String(port)}/__dsh_a2a/join`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: String(agent.id) }) })).text()
       const answer = await ctx.tools.get('a2a_whoami')?.execute({}, { signal: new AbortController().signal, agent }) as { teamScope?: boolean; teamScopeRouting?: boolean }
-      expect(answer).toMatchObject({ teamScope: false, teamScopeRouting: false })
+      expect(answer).toMatchObject({ teamScope: false, })
       const read = await (await globalThis.fetch(`http://127.0.0.1:${String(port)}/__dsh_a2a/owner-settings`)).json() as { teamScope: boolean }
       expect(read.teamScope).toBe(false)
     } finally { await ctx.fiber.dispose() }

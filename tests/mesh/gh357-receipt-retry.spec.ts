@@ -15,8 +15,8 @@ const failureModes=['ledger','lost-response','ledger-lost-response','permanent',
 type FailureMode=typeof failureModes[number]
 async function exercise(mode:FailureMode,delayedObservation=false):Promise<void>{
  const pa=await reservePort(),pb=await reservePort(),au='http://127.0.0.1:'+pa,bu='http://127.0.0.1:'+pb
- const a=await bootNode({name:'retryA',session:'retryA',team:'alpha',port:pa,peers:[bu],sessionNodes:true,teamScopeRouting:false,silent:true,asyncNudgeDelayMs:86400000})
- const b=await bootNode({name:'retryB',session:'retryB',team:'beta',port:pb,peers:[au],sessionNodes:true,teamScopeRouting:false,silent:true,asyncNudgeDelayMs:86400000})
+ const a=await bootNode({name:'retryA',session:'retryA',team:'alpha',port:pa,peers:[bu],sessionNodes:true,teamScope: false, silent:true,asyncNudgeDelayMs:86400000})
+ const b=await bootNode({name:'retryB',session:'retryB',team:'beta',port:pb,peers:[au],sessionNodes:true,teamScope: false, silent:true,asyncNudgeDelayMs:86400000})
  const bodies:string[]=[],statuses:number[]=[];let lost=false
  // The recoverable disk fault belongs to the first attempt, not to test-observer latency.
  let releaseRecovery!:()=>void

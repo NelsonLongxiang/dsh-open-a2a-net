@@ -17,6 +17,7 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { dirname } from 'node:path'
+import { createUserServeEventPool } from './user-serve-events.mjs'
 
 export const USER_SERVE_USAGE = 'usage: a2a-net user serve [--port 0..65535] [--token-file PATH]'
 export const USER_SERVE_BODY_LIMIT = 65_536
@@ -60,7 +61,7 @@ export function listRegisteredNodes(book) {
     if (typeof row.name !== 'string' || row.name.trim() === '') continue
     out.push({ name: row.name, expiresAt: row.expiresAt ?? null })
   }
-  out.sort((a, b) => a.name.localeCompare(b.name))
+  out.sort((a, b) => a.name.localeCompare(b.name, 'en-US'))
   return out
 }
 
@@ -163,6 +164,12 @@ export function mapUserServeRoute(method, pathname, searchParams, body) {
     return { kind: 'nodes-list' }
   }
 
+  // /events (#951 S5): multi-node aggregated seat status stream (SSE or long-poll)
+  if (segments.length === 1 && segments[0] === 'events') {
+    if (method !== 'GET') return { kind: 'error', status: 405, code: 'method-not-allowed', error: `${method} /events is not allowed` }
+    return { kind: 'events', nodeName: null, pathname, searchParams }
+  }
+
   if (segments[0] !== 'nodes' || segments.length < 3) {
     return { kind: 'error', status: 404, code: 'not-found', error: 'unknown user-serve route' }
   }
@@ -180,7 +187,7 @@ export function mapUserServeRoute(method, pathname, searchParams, body) {
   if (rest.length === 2 && rest[0] === 'sessions' && rest[1] !== '') {
     if (method !== 'GET') return { kind: 'error', status: 405, code: 'method-not-allowed', error: `${method} /sessions/<id> is not allowed` }
     const q = new URLSearchParams({ id: rest[1] })
-    for (const k of ['before', 'limit', 'chars']) {
+    for (const k of ['before', 'limit', 'chars', 'request_id']) {
       const v = searchParams.get(k)
       if (v !== null) q.set(k, v)
     }
@@ -203,6 +210,12 @@ export function mapUserServeRoute(method, pathname, searchParams, body) {
   if (rest.length === 3 && rest[0] === 'sessions' && rest[1] !== '' && rest[2] === 'stop') {
     if (method !== 'POST') return { kind: 'error', status: 405, code: 'method-not-allowed', error: `${method} /sessions/<id>/stop is not allowed` }
     return { kind: 'upstream', nodeName, method: 'POST', path: '/__dsh_a2a/user/session/stop', body: { ...(body ?? {}), id: rest[1] } }
+  }
+
+  // /nodes/<name>/session-releases
+  if (rest.length === 1 && rest[0] === 'session-releases') {
+    if (method !== 'GET') return { kind: 'error', status: 405, code: 'method-not-allowed', error: `${method} /session-releases is not allowed` }
+    return { kind: 'upstream', nodeName, method: 'GET', path: `/__dsh_a2a/user/session/releases${copyParams(searchParams, ['id'])}` }
   }
 
   // /nodes/<name>/decisions
@@ -228,7 +241,14 @@ export function mapUserServeRoute(method, pathname, searchParams, body) {
   if (rest.length === 3 && rest[0] === 'teams' && rest[1] !== '' && rest[2] === 'state') {
     if (method !== 'GET') return { kind: 'error', status: 405, code: 'method-not-allowed', error: `${method} /teams/<id>/state is not allowed` }
     const effective = rest[1] === 'primary' ? '' : rest[1]
-    const qs = effective === '' ? '' : `?teamId=${encodeURIComponent(effective)}`
+    const q = new URLSearchParams()
+    if (effective !== '') q.set('teamId', effective)
+    for (const v of searchParams.getAll('only')) q.append('only', v)
+    for (const k of ['open', 'summaryMax', 'summary']) {
+      const v = searchParams.get(k)
+      if (v !== null) q.set(k, v)
+    }
+    const qs = q.toString() === '' ? '' : `?${q.toString()}`
     return { kind: 'upstream', nodeName, method: 'GET', path: `/__dsh_a2a/superagent${qs}` }
   }
 
@@ -236,12 +256,14 @@ export function mapUserServeRoute(method, pathname, searchParams, body) {
   if (rest.length === 3 && rest[0] === 'teams' && rest[1] !== '' && rest[2] === 'settings') {
     const effective = rest[1] === 'primary' ? '' : rest[1]
     if (method === 'GET') {
-      const qs = effective === '' ? '' : `?teamId=${encodeURIComponent(effective)}`
+      const q = new URLSearchParams()
+      if (effective !== '') q.set('teamId', effective)
+      q.set('only', 'settings')
       return {
         kind: 'upstream',
         nodeName,
         method: 'GET',
-        path: `/__dsh_a2a/superagent${qs}`,
+        path: `/__dsh_a2a/superagent?${q.toString()}`,
         projectResponse: (out) => (out !== null && typeof out === 'object' && out.ok === false
           ? out
           : { ok: true, teamId: rest[1], settings: out?.settings ?? null }),
@@ -272,10 +294,30 @@ export function mapUserServeRoute(method, pathname, searchParams, body) {
     return { kind: 'upstream', nodeName, method: 'GET', path: `/plugins/dsh-prompt-templates/lessons/summary?${q.toString()}` }
   }
 
-  // /nodes/<name>/delegates/audit (#951 S3)
+  // /nodes/<name>/delegates/audit (#951 S3): the host serves the audit on its delegate listing; only the rows are answered.
   if (rest.length === 2 && rest[0] === 'delegates' && rest[1] === 'audit') {
     if (method !== 'GET') return { kind: 'error', status: 405, code: 'method-not-allowed', error: `${method} /delegates/audit is not allowed` }
-    return { kind: 'upstream', nodeName, method: 'GET', path: `/__dsh_a2a/owner-delegates/audit${copyParams(searchParams, ['delegate_id', 'limit'])}` }
+    const q = new URLSearchParams({ audit: '1' })
+    // `delegate_id` was this route's earlier spelling; the host's is `delegate`.
+    const delegate = searchParams.get('delegate') ?? searchParams.get('delegate_id')
+    if (delegate !== null) q.set('delegate', delegate)
+    const limit = searchParams.get('limit')
+    if (limit !== null) q.set('limit', limit)
+    return {
+      kind: 'upstream',
+      nodeName,
+      method: 'GET',
+      path: `/__dsh_a2a/owner-delegates?${q.toString()}`,
+      projectResponse: (out) => (out !== null && typeof out === 'object' && out.ok === false ? out
+        : Array.isArray(out?.audit) ? { ok: true, audit: out.audit }
+          : { ok: false, code: 'audit-unsupported', error: 'the node answered without audit rows' }),
+    }
+  }
+
+  // /nodes/<name>/events (#951 S5): single-node seat status stream (SSE or long-poll)
+  if (rest.length === 1 && rest[0] === 'events') {
+    if (method !== 'GET') return { kind: 'error', status: 405, code: 'method-not-allowed', error: `${method} /events is not allowed` }
+    return { kind: 'events', nodeName, pathname, searchParams }
   }
 
   return { kind: 'error', status: 404, code: 'not-found', error: 'unknown user-serve route' }
@@ -321,8 +363,48 @@ function writeTokenFileAtomic(tokenFile, token) {
   renameSync(tmp, tokenFile)
 }
 
+function userServeRefusalNext(code) {
+  switch (code) {
+    case 'unauthorized':
+      return 'Read the 0600 bearer token from --token-file (default <A2A_CLI_HOME>/user-serve.token) and pass `Authorization: Bearer <token>`.'
+    case 'bad-url':
+    case 'bad-path':
+      return 'Use a valid percent-encoded local path such as `GET /nodes`, `GET /events`, or `GET /nodes/<name>/sessions`.'
+    case 'method-not-allowed':
+      return 'Check the allowed HTTP method for this route (GET for read/events routes; POST for prompt/stop/decisions/settings writes) and retry.'
+    case 'not-found':
+      return 'Call `GET /nodes` to list registered nodes, or use an allowlisted `/nodes/<name>/...` or `/events` route.'
+    case 'bad-node-name':
+      return 'Pass a registered node name from `GET /nodes` (never a raw URL or path segment).'
+    case 'unknown-node':
+      return 'Call `GET /nodes` to list registered names, or save this node first with `a2a-net user pair --home <url> --name <name>`.'
+    case 'ambiguous-node':
+      return 'Give each saved node in `owner-delegates.json` a unique name (check `a2a-net user nodes`) and retry.'
+    case 'payload-too-large':
+      return `Reduce the JSON request body to at most ${String(USER_SERVE_BODY_LIMIT)} bytes and retry.`
+    case 'bad-json':
+    case 'bad-body':
+      return 'Send a valid JSON object body with `Content-Type: application/json` and retry.'
+    case 'audit-unsupported':
+      return 'Upgrade the target node to a host version supporting delegate audit (`#951 S3`) before querying `/delegates/audit`.'
+    case 'upstream-unreachable':
+      return 'Verify the upstream node is running and reachable from this machine (`a2a-net user nodes` / `a2a-net status`), then retry.'
+    case 'upstream-redirect':
+      return 'Update the saved node URL in `owner-delegates.json` to its direct final URL (redirects are refused to protect credentials).'
+    case 'upstream-read-failed':
+    case 'upstream-bad-reply':
+      return 'Check the upstream node health/logs (`a2a-net status --home <url>`) and retry once it serves valid JSON.'
+    default:
+      return 'Fix the error above (call `GET /nodes` to check registered nodes) and retry.'
+  }
+}
+
 function writeJson(res, status, payload, extraHeaders = {}) {
-  const text = JSON.stringify(payload)
+  const enriched = payload !== null && typeof payload === 'object' && !Array.isArray(payload) && payload.ok === false
+    && (typeof payload.next !== 'string' || payload.next.trim() === '')
+    ? { ...payload, next: userServeRefusalNext(typeof payload.code === 'string' ? payload.code : '') }
+    : payload
+  const text = JSON.stringify(enriched)
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
@@ -355,6 +437,22 @@ export async function startUserServe(options) {
   const expectedDigest = sha256Buf(bearer)
   const fetchImpl = options.fetchImpl ?? globalThis.fetch
   const log = typeof options.log === 'function' ? options.log : () => {}
+  const eventPool = createUserServeEventPool({
+    instance,
+    bearer,
+    readBook: options.readBook,
+    resolveRegisteredNode,
+    listRegisteredNodes,
+    redactSecrets,
+    fetchImpl,
+    log,
+    timeoutMs: USER_SERVE_TIMEOUT_MS,
+    ...(typeof options.now === 'function' ? { now: options.now } : {}),
+    ...(typeof options.eventsMinIntervalMs === 'number' ? { minIntervalMs: options.eventsMinIntervalMs } : {}),
+    ...(typeof options.eventsMinHeartbeatMs === 'number' ? { minHeartbeatMs: options.eventsMinHeartbeatMs } : {}),
+    ...(typeof options.eventsHubIdleTtlMs === 'number' ? { hubIdleTtlMs: options.eventsHubIdleTtlMs } : {}),
+    ...(typeof options.eventsMaxSubscribers === 'number' ? { maxSubscribers: options.eventsMaxSubscribers } : {}),
+  })
 
   writeTokenFileAtomic(options.tokenFile, bearer)
 
@@ -398,6 +496,11 @@ export async function startUserServe(options) {
       return
     }
 
+    if (mapped.kind === 'events') {
+      await eventPool.handle(req, res, mapped)
+      return
+    }
+
     const resolved = resolveRegisteredNode(book, mapped.nodeName)
     if (!resolved.ok) {
       log(`[user-serve:${instance}] ${String(resolved.status)} ${method} ${parsedUrl.pathname} (${resolved.code})`)
@@ -413,6 +516,7 @@ export async function startUserServe(options) {
       ...(node.key !== undefined ? { 'X-API-Key': node.key } : {}),
       ...(mapped.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
       ...(typeof req.headers[ON_BEHALF_OF_HEADER] === 'string' ? { [ON_BEHALF_OF_HEADER]: req.headers[ON_BEHALF_OF_HEADER] } : {}),
+      ...(typeof req.headers['x-dsh-request-id'] === 'string' ? { 'X-DSH-Request-Id': req.headers['x-dsh-request-id'] } : {}),
     }
 
     const upstreamUrl = `${node.baseUrl}${mapped.path}`
@@ -466,6 +570,33 @@ export async function startUserServe(options) {
     writeJson(res, upstreamRes.status, safePayload)
   })
 
+  const openSockets = new Set()
+  const activeRequestsPerSocket = new WeakMap()
+  let serverClosing = false
+  server.on('connection', (socket) => {
+    if (serverClosing) {
+      socket.destroy()
+      return
+    }
+    openSockets.add(socket)
+    activeRequestsPerSocket.set(socket, 0)
+    socket.on('close', () => { openSockets.delete(socket) })
+  })
+  server.prependListener('request', (req, res) => {
+    const socket = req.socket
+    activeRequestsPerSocket.set(socket, (activeRequestsPerSocket.get(socket) ?? 0) + 1)
+    let settled = false
+    const onSettled = () => {
+      if (settled) return
+      settled = true
+      const remaining = Math.max(0, (activeRequestsPerSocket.get(socket) ?? 1) - 1)
+      activeRequestsPerSocket.set(socket, remaining)
+      if (serverClosing && remaining === 0 && !socket.destroyed) socket.end()
+    }
+    res.once('finish', onSettled)
+    res.once('close', onSettled)
+  })
+
   await new Promise((resolve, reject) => {
     const onError = (err) => { server.off('listening', onListening); reject(err) }
     const onListening = () => { server.off('error', onError); resolve() }
@@ -479,11 +610,27 @@ export async function startUserServe(options) {
   const boundHost = typeof addr === 'object' && addr !== null ? addr.address : '127.0.0.1'
   const url = `http://${boundHost}:${String(boundPort)}`
 
-  const close = async () => {
-    await new Promise((resolve) => server.close(() => resolve()))
-    try {
-      if (readFileSync(options.tokenFile, 'utf8').trim() === bearer) rmSync(options.tokenFile, { force: true })
-    } catch { /* already gone */ }
+  let closePromise = null
+  const close = () => {
+    if (closePromise !== null) return closePromise
+    closePromise = (async () => {
+      serverClosing = true
+      eventPool.close()
+      const closing = new Promise((resolve) => server.close(() => resolve()))
+      server.closeIdleConnections?.()
+      // Node's closeIdleConnections() skips freshly accepted pre-request sockets (e.g. undici
+      // keep-alive replacement sockets opened after an SSE abort), which otherwise stall
+      // server.close() for the client's 4 s keep-alive timeout. Destroy zero-request sockets
+      // immediately while letting in-flight responses finish and end cleanly via onSettled.
+      for (const socket of openSockets) {
+        if ((activeRequestsPerSocket.get(socket) ?? 0) === 0 && !socket.destroyed) socket.destroy()
+      }
+      await closing
+      try {
+        if (readFileSync(options.tokenFile, 'utf8').trim() === bearer) rmSync(options.tokenFile, { force: true })
+      } catch { /* already gone */ }
+    })()
+    return closePromise
   }
 
   return { url, port: boundPort, host: boundHost, instance, tokenFile: options.tokenFile, server, close }

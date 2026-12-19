@@ -7,7 +7,7 @@
  * - stable bindings (stores, helpers, config) are destructured once below, so
  *   the route bodies read as they did in index.ts;
  * - the six `let` bindings the routes read or write go through accessors on
- *   `d` (`d.ownerAllowlist = …` writes back into index.ts), keeping the live
+ *   `d` (`d.ownerSeatNames = …` writes back into index.ts), keeping the live
  *   binding semantics of the closure; so does `cardCache`, which apply()
  *   declares after this registration (a destructure would hit its TDZ);
  * - `indexUrl` is index.ts's `import.meta.url`: the asset roots
@@ -16,7 +16,11 @@
  * @module src/faces/admin
  */
 import type { ScopeHint } from '../scope-hints.ts'
-import type { WindowMeasureView } from '../window-measure.ts'
+import type { OriginClaimUnboundWindowReading, WindowMeasureView } from '../window-measure.ts'
+import type { HostPackageDriftReading } from '../superagent/host/host-package-drift.ts'
+import type { MemberSessionResetReading } from '../superagent/host/member-session-reset.ts'
+import type { SessionLogHealthReading } from '../superagent/host/session-log-health.ts'
+import type { OriginClaimReading } from '../origin-claim-meter.ts'
 import { isRootAction, rootAction, type CanvasRootDeps } from '../canvas-root.ts'
 import { childLabel } from '../superagent/host/root-dispatch.ts'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
@@ -33,25 +37,26 @@ import { reminderView } from '../reconciliation-state.ts'
 import { CanvasStore, canvasNameReserved as reservedCanvasName, isRemoteMemberRef, validRemoteMemberRef, legacyBareMember } from '../canvas-store.ts'
 import { qualifiedCanvasId } from '../canvas-id.ts'
 import { refreshPeerCard, registerCanvasNotify, type CanvasNotifyDeps } from './canvas-notify.ts'
-import { CLI_HANDLE_RE, verifyAdmissionQuery, type CliDepositStore } from '../cli-deposit.ts'
+import { CLI_HANDLE_RE, cliDepositPublicKey, verifyAdmissionQuery, verifyCliDepositAction, verifyForwardCheckQuery, verifyReceiptRead, type CliDepositStore } from '../cli-deposit.ts'
+import type { ForwardPreflightResult } from '../direct-forward.ts'
 import type { Admission } from '../task-auth.ts'
 import type { ExposureStore } from '../exposure-store.ts'
 import type { IdempotencyStore } from '../idempotency-store.ts'
-import type { JoinedSessions } from '../joined-store.ts'
+import { JOIN_CAP, type JoinedSessions } from '../joined-store.ts'
 import type { LayoutStore } from '../layout-store.ts'
-import { parseSeatNames, writeHomeA2a, type OwnerSettings } from '../owner-settings.ts'
+import { homeA2aWrittenSinceBoot, ownerSettingsRefusalNext, parseOwnerNetworkPeersOp, parseSeatNames, writeHomeA2a, type OwnerNetworkPeersOp, type OwnerSettings } from '../owner-settings.ts'
 import { Config as ConfigSchema } from '../config.ts'
-import { browserOwnerProof } from '../superagent/host/owner-proof.ts'
-import { rosterOp } from '../roster-op.ts'
+import { OWNER_DELEGATE_AUDIT_LIMIT_MAX, OWNER_DELEGATE_HEADER, readOwnerDelegateAudit, type OwnerDelegateAuditEntry } from '../superagent/host/owner-delegate.ts'
+import { browserOwnerProof, type DeferredOwnerProof } from '../superagent/host/owner-proof.ts'
 import type { CliHomeDecision } from '../cli-home.ts'
 import { addCanvasMember } from '../canvas-member-write.ts'
 import type { PeerStore } from '../peer-store.ts'
 import { resolveStageMount } from '../stage-mount.ts'
 import { ARCHIVE_CAP, archivedEndedBy, type TaskLedger } from '../task-ledger.ts'
-import type { TeamMembershipStore } from '../team-store.ts'
 import { MAX_LAYOUT_BODY_BYTES } from '../transport-caps.ts'
 import type { OriginClaimTarget } from '../origin-claim.ts'
 import { queuedFor } from '../queue-guard.ts'
+import { registerFace } from './route-policy.ts'
 
 /** Remote-team rows cached for the state face (see refreshRemoteRows). */
 export type RemoteRowsCache = { at: number; rows: { memberRef?: string; team: string; name: string; origin?: string; via?: string; workspace?: string; legacy?: boolean; unreachable?: boolean; teams?: readonly string[] }[] } | undefined
@@ -76,10 +81,11 @@ export interface AdminFaceDeps extends Pick<CanvasNotifyDeps, 'verifyOriginClaim
   readonly refreshRemoteRows: () => void
   readonly joinedSessions: JoinedSessions
   readonly exposureStore: ExposureStore
-  readonly teamMemberships: TeamMembershipStore
   readonly cliDeposits: CliDepositStore
   /** superagent p1-mail-admission (M-2): the admission `caller` would get delivering to a deposited handle now. */
   readonly admissionRecheck: (caller: string, handle: string, local: boolean, task?: string) => Admission
+  /** #57 S1: read-only H-side forward preflight for one verified CLI identity and one target team. */
+  readonly forwardPreflight?: (req: IncomingMessage, handle: string, team: string, audience?: string) => Promise<ForwardPreflightResult>
   readonly canvasStore: CanvasStore
   readonly canvasMemberForWrite: (ref: string, peer?: unknown) => Promise<{ ok: true; member: string; ownerKey?: string } | { ok: false; error: string }>
   /** Design v5 R3/R4: why the superagent team refuses this member on this canvas, if it does (absent: no team). */
@@ -101,6 +107,8 @@ export interface AdminFaceDeps extends Pick<CanvasNotifyDeps, 'verifyOriginClaim
   /** #731: how this host keeps its a2a journals private (per-file 0600, or the Windows directory ACL result). */
   readonly a2aDirPrivacy?: import('../windows-private-dir.ts').DirPrivacy
   readonly reminderDiagnostics?: () => unknown
+  /** #967: confirmations waiting for the owner's click; absent when structured consent is off. */
+  readonly ownerConsentWaiting?: () => import('../superagent/host/consent-waiting.ts').ConsentWaitingReport | undefined
   readonly nudgeEscalations?:()=>import('../nudge-observability.ts').NudgeEscalations
   readonly enforceRefused?: { reason: string; blockers: readonly string[] }
   /** #114 S6: observe (lazily) and return the /state `authorization` block. */
@@ -112,10 +120,19 @@ export interface AdminFaceDeps extends Pick<CanvasNotifyDeps, 'verifyOriginClaim
   readonly reportRing: { at: number; level: 'info' | 'warning' | 'error'; message: string; session: string; task?: string }[]
   readonly sessionNodes: Map<string, Agent>
   readonly liveRoots: Map<string, Agent>
+  readonly memberAccepting?: (id: string) => boolean | undefined
   readonly mountSessionNode: (agent: Agent) => void
   readonly coldJoinedIds: () => Promise<Set<string>>
-  readonly prewarmStatus: { state: 'off' | 'skipped:no-wake-face' | 'draining' | 'done' | 'cancelled'; attempted: number; woken: number; failed: Array<{ id: string; error: string }> }
-  readonly reconcileStatus: { state: 'off' | 'idle' | 'draining'; lastTickAt: number; lastChecked: number; woken: number; rows: Array<{ id: string; error: string; attempts: number; nextRetryAt: number; needsRepair: boolean }> }
+  readonly prewarmStatus: { state: 'off' | 'skipped:no-wake-face' | 'draining' | 'done' | 'cancelled' | 'paused:memory-budget'; attempted: number; woken: number; failed: Array<{ id: string; error: string }>; skipped?: Array<{ id: string; reason: string; action: 'skip' | 'defer'; detail: string }> }
+  readonly reconcileStatus: { state: 'off' | 'idle' | 'draining' | 'paused:memory-budget'; lastTickAt: number; lastChecked: number; woken: number; rows: Array<{ id: string; error: string; attempts: number; nextRetryAt: number; needsRepair: boolean }>; skipped?: Array<{ id: string; reason: string; action: 'skip' | 'defer'; detail: string }> }
+  readonly wakeGuard?: () => import('../wake-guard.ts').WakeGuardSnapshot
+  /** #1416: A2A follow-ups queued on an idle session past the grace period. */
+  readonly parkedFollowups?: () => readonly import('../parked-followups.ts').ParkedFollowupRow[]
+  readonly teamRolePrompt?: () => import('../superagent/host/team-role-prompt.ts').TeamRolePromptStateView | undefined
+  /** #1420 slice 2b: the ticket work directories: how many, retired today, blocked (absent when the pass is off). */
+  readonly ticketDirs?: () => import('../superagent/host/ticket-dir-retire.ts').TicketDirRetireState | undefined
+  /** wm#474: read-only inspection of host preset ygl mode (local vs market) and per-team router preset/tool state. */
+  readonly superagentYgl?: () => import('../superagent/host/ygl-preset-state.ts').SuperagentYglStateView | undefined
   readonly id8: (id: string) => string
   readonly sessionLabelOf: (agent: Agent) => string
   readonly sessionTeamOf: (agent: Agent) => string
@@ -130,6 +147,7 @@ export interface AdminFaceDeps extends Pick<CanvasNotifyDeps, 'verifyOriginClaim
   readonly nodeMetadataOf: (agent: Agent) => { name: string; description: string; workspace?: string }
   readonly canvasTeamOf: (name: string) => string
   readonly archivedSessionFilter: () => ((id: string) => boolean) | undefined
+  readonly syncJoinedFromDisk?: () => void
   readonly pruneArchivedJoins: () => void
   readonly pruneCanvasMemberships: () => void
   // Read at use time through `d` (accessors onto index.ts's bindings).
@@ -140,6 +158,19 @@ export interface AdminFaceDeps extends Pick<CanvasNotifyDeps, 'verifyOriginClaim
   readonly legacyInboundCount: number
   /** #64 step 2: the window counters by UTC day, kept across restarts (window-measure.ts). */
   readonly originClaimWindowMeasure?: () => WindowMeasureView
+  readonly toolCallCounts?: () => import('../tool-call-counts.ts').ToolCallCountsView & { readonly progressiveDisclosureEnabled: boolean }
+  /** #64 step 2 pre-close: unified hit counter & health reading for `originClaimUnboundWindow`. */
+  readonly originClaimUnboundWindow?: () => OriginClaimUnboundWindowReading
+  /** #1442: read-only check comparing the running `@deepseek-ai/dsh` host against the global package on disk. */
+  readonly hostPackageDrift?: () => HostPackageDriftReading
+  /** #990: read-only session log size & RSS health summary (`statSync` metadata only). */
+  readonly sessionLogHealth?: () => SessionLogHealthReading
+  /** #1447: read-only check for `dsh-subprocess-<pid>-*` scopes whose parent host is gone. */
+  readonly orphanSubprocess?: () => import('../superagent/host/orphan-subprocess.ts').OrphanSubprocessReading
+  /** #64: inbound OriginClaim forms by source since this process started (origin-claim-meter.ts). */
+  readonly originClaimSources?: () => OriginClaimReading
+  /** #990 Slice 1: read-only member session in-place reset candidate evaluation & capability probe. */
+  readonly memberSessionReset?: () => MemberSessionResetReading
   readonly unboundInboundCount: number
   readonly boundMissInboundCount: number
   readonly boundMissRecent: ReadonlyArray<{ caller: string; audience: string; count: number; lastAt: number }>
@@ -149,9 +180,7 @@ export interface AdminFaceDeps extends Pick<CanvasNotifyDeps, 'verifyOriginClaim
   /** #282 S2: this host's canvas owner fingerprint. */
   readonly ownCanvasFingerprint: string
   ownerSeatNames: Record<string, string>
-  ownerAllowlist: string[]
-  ownerTeamScopeInfo: boolean
-  ownerTeamScopeRouting: boolean
+  ownerTeamScope: boolean
   ownerAnnounceRestartPending: boolean
 }
 
@@ -179,7 +208,6 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
     refreshRemoteRows,
     joinedSessions,
     exposureStore,
-    teamMemberships,
     cliDeposits,
     canvasStore,
     layoutStore,
@@ -208,10 +236,34 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
     pruneArchivedJoins,
     pruneCanvasMemberships,
   } = d
-  ctx.effect(() => webServer.register({
+  ctx.effect(() => registerFace(webServer, {
     kind: 'exact',
     path: '/__dsh_a2a/state',
-    handler: controlRoute((_req: IncomingMessage, res: ServerResponse) => {
+    handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
+      let delegateAudit: OwnerDelegateAuditEntry[] | undefined
+      if (req.method === 'GET') {
+        const params = new URL(req.url ?? '/', 'http://local').searchParams
+        if (params.get('audit') === '1') {
+          const delegateId = params.get('delegate')?.trim()
+          const rawLimit = params.get('limit')
+          const error = delegateId === undefined || delegateId === ''
+            ? { code: 'delegate', error: 'delegate must be a non-empty ID' }
+            : rawLimit !== null && (!/^\d+$/.test(rawLimit) || Number(rawLimit) < 1 || Number(rawLimit) > OWNER_DELEGATE_AUDIT_LIMIT_MAX)
+              ? { code: 'limit', error: 'limit must be an integer 1..' + String(OWNER_DELEGATE_AUDIT_LIMIT_MAX) }
+              : undefined
+          if (error !== undefined) {
+            res.writeHead(400, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
+            res.end(JSON.stringify({ ok: false, ...error }))
+            return
+          }
+          // Whitelist the audit metadata exposed by this projection.
+          delegateAudit = readOwnerDelegateAudit(join(d.home, 'a2a', 'owner-delegates-audit.jsonl'), {
+            delegateId: delegateId!,
+            ...(rawLimit === null ? {} : { limit: Number(rawLimit) }),
+          }).map(({ at, id, name, method, path, action, target, caller, request_id, outcome }) =>
+            ({ at, id, name, method, path, action, target, caller, request_id, outcome }))
+        }
+      }
       void (async () => {
         const t0 = Date.now()
         // The panel polls this route: pruning here makes a mid-session
@@ -243,11 +295,11 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
               ...nodeMetadataOf(agent),
               joined: sessionNodes.has(String(agent.id)),
               live: true,
+              ...(d.memberAccepting?.(String(agent.id)) !== undefined ? { accepting: d.memberAccepting(String(agent.id)) } : {}),
               // Owner 2026-11-03: whether the session is mid-turn right now, and how many
               // receipt-owing tasks wait on it (the gh#224 queue count) — the board's 工作中/空闲.
               status: liveStatusOf(agent),
               queued: queuedFor(taskLedger.list(), sessionTeamOf(agent)),
-              teams: [...teamMemberships.teamsOf(String(agent.id))],
               // #19 D3: the session's exposure tier (linked floor /
               // fleet opt-up) — readable on the state face.
               exposure: exposureStore.tierOf(String(agent.id)),
@@ -282,7 +334,7 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
             memberRef: `${config.team}/${id8(id)}@${d.ownCanvasFingerprint}`,
             joined: true,
             live: false,
-            teams: [...teamMemberships.teamsOf(id)],
+            ...(d.memberAccepting?.(id) !== undefined ? { accepting: d.memberAccepting(id) } : {}),
             // gh#152: same local lens as the live rows (handle-stored counts).
             ...(canvasTeamsOfSession(id).length > 0 ? { canvasTeams: canvasTeamsOfSession(id) } : {}),
           })
@@ -379,6 +431,8 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
             return canvasTeams.length > 0 ? { ...row, canvasTeams: [...canvasTeams] } : row
           })),
           activity: recentActivity.slice(),
+          ...(delegateAudit !== undefined ? { ownerDelegateAudit: delegateAudit } : {}),
+          toolCallCounts: d.toolCallCounts?.(),
           inFlight: [...inFlightRoutes.values()].map(route => ({
             team: route.team,
             peer: route.peer,
@@ -396,6 +450,8 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
           receiptCapacity:taskLedger.receiptCapacityState(),
           nudgeEscalations:d.nudgeEscalations?.()??{queued:0,unavailable:0,failed:0},
           reconciliationReminders: d.reminderDiagnostics?.(),
+          // #967: for an operator without the web page — which proposal waits for the owner's click, since when, and where.
+          ownerConsentWaiting: d.ownerConsentWaiting?.(),
           tasks: taskLedger.list()
             .filter(task => task.status === 'pending')
             .map(task => ({
@@ -426,6 +482,9 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
           // C face: the stale/conversational tail as a count, so the
           // panel can render only truly settleable debt.
           tasksStaleCount: taskLedger.list().filter(task => task.status === 'pending' && (task.receiptExpected === false || Date.now() - task.startedAt >= 60 * 60_000)).length,
+          // #1408: the join-intent store itself — how full it is (the old 64 cap silently pushed long-standing seats out)
+          // and whether the file read back corrupt (every intent then reads as empty, and the canvas prune holds).
+          joinedStore: { count: joinedSessions.list().length, cap: JOIN_CAP, corrupt: joinedSessions.isCorrupt() },
           tasksDead: taskLedger.list()
             .filter(task => task.status === 'dead')
             .map(task => ({ taskId: task.taskId, team: task.team, peer: task.peer, startedAt: task.startedAt, deadAt: task.deadAt ?? task.startedAt, reason: task.reason ?? 'unspecified', ...(task.answeredAt !== undefined ? { answeredAt: task.answeredAt } : {}),
@@ -495,6 +554,8 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
               refusalsTotal: taskLedger.settlementRefusalsTotal(),
             }
           })(),
+          // #57 probe: is CLI direct-forward on here, how many forwarded rows were booked and how many ended, ever (numbers only; no task ids, no peers).
+          forward: { enabled: config.forwardDirect !== false, ...taskLedger.forwardTotals() },
           // #114 S6: allowlist version history and the affected-task entries
           // (observe mode: a record of what an allowlist change put on another
           // footing — nothing was cancelled).
@@ -544,6 +605,18 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
           legacyInbound: d.legacyInboundCount,
           // #64 step 2: the same counts by UTC day across restarts, and the streak of whole days at zero.
           ...(d.originClaimWindowMeasure !== undefined ? { originClaimWindow: d.originClaimWindowMeasure() } : {}),
+          // #64 step 2 pre-close: unified hit counter and health reading for closing originClaimUnboundWindow.
+          ...(d.originClaimUnboundWindow !== undefined ? { originClaimUnboundWindow: d.originClaimUnboundWindow() } : {}),
+          // #1442: read-only check comparing the running `@deepseek-ai/dsh` host against the global package on disk.
+          ...(d.hostPackageDrift !== undefined ? { hostPackage: d.hostPackageDrift() } : {}),
+          // #990: read-only session log size & RSS health summary (never breaks /state).
+          ...(d.sessionLogHealth !== undefined ? { sessionLogs: (() => { try { return d.sessionLogHealth!() } catch { return undefined } })() } : {}),
+          // #1447: read-only check for `dsh-subprocess-<pid>-*` scopes whose parent host is gone.
+          ...(d.orphanSubprocess !== undefined ? { orphanSubprocess: d.orphanSubprocess() } : {}),
+          // #64: who sends which form, and the hosts whose names keep them out of every count.
+          ...(d.originClaimSources !== undefined ? { originClaimSources: d.originClaimSources() } : {}),
+          // #990 Slice 1: read-only candidate evaluation & capability probe for member session in-place reset (never breaks /state).
+          ...(d.memberSessionReset !== undefined ? { memberSessionReset: (() => { try { return d.memberSessionReset!() } catch { return { mode: 'read-only' as const, error: 'unreadable' as const } } })() } : {}),
           // Accepted unbound (no-audience) OriginClaim envelopes — the
           // drain gauge for closing originClaimUnboundWindow.
           unboundInbound: d.unboundInboundCount,
@@ -562,11 +635,17 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
           // F-observability: the boot prewarm's lifecycle — a dead or
           // skipped prewarm is the root shape behind "cold rows pile up
           // after restart" and must be readable, not a console rumor.
-          prewarm: { ...prewarmStatus, failed: [...prewarmStatus.failed] },
+          prewarm: { ...prewarmStatus, failed: [...prewarmStatus.failed], ...(prewarmStatus.skipped !== undefined ? { skipped: [...prewarmStatus.skipped] } : {}) },
           // F8 observability: reconciliation cadence, wake outcomes,
           // and per-row failure reasons with backoff and the parked
           // needs-repair state — the cold row's "why am I still cold".
-          reconcile: { ...reconcileStatus, rows: [...reconcileStatus.rows] },
+          reconcile: { ...reconcileStatus, rows: [...reconcileStatus.rows], ...(reconcileStatus.skipped !== undefined ? { skipped: [...reconcileStatus.skipped] } : {}) },
+          ...(d.wakeGuard !== undefined ? { wakeGuard: d.wakeGuard() } : {}),
+          // #1416: follow-ups a host exit left queued with no turn to take them; POST /__dsh_a2a/followups/resume wakes one session.
+          ...(d.parkedFollowups !== undefined ? { parkedFollowups: d.parkedFollowups().map(row => ({ ...row })) } : {}),
+          ...((v => v !== undefined ? { teamRolePrompt: v } : {})(d.teamRolePrompt?.())),
+          ...((v => v !== undefined ? { ticketDirs: v } : {})(d.ticketDirs?.())),
+          ...((v => v !== undefined ? { superagentYgl: v } : {})(d.superagentYgl?.())),
           // S1: flat node registry — local sessions and remote card
           // nodes in one table, zone-qualified team handles as the
           // stable cross-host addresses. Local ids are the session
@@ -583,7 +662,6 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
                 live: row.live === true,
                 joined: row.joined === true,
                 ...(typeof row.workspace === 'string' && row.workspace !== '' ? { workspace: row.workspace } : {}),
-                teams: [...teamMemberships.teamsOf(String(row.id))],
               })),
               ...(d.remoteRowsCache?.rows ?? []).map(row => ({
                 id: String(row.team),
@@ -594,26 +672,9 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
                 ...(row.workspace !== undefined && row.workspace !== '' ? { workspace: row.workspace } : {}),
                 ...(row.legacy === true ? { legacy: true } : {}),
                 ...(row.unreachable === true ? { unreachable: true } : {}),
-                teams: [...(row.teams ?? [])],
                 remote: true,
               })),
             ],
-            // S2: local team rosters rebuilt from member declarations.
-            teams: (() => {
-              const roster = new Map<string, string[]>()
-              for (const entry of teamMemberships.list()) {
-                for (const team of entry.teams) {
-                  const members = roster.get(team) ?? []
-                  members.push(entry.session)
-                  roster.set(team, members)
-                }
-              }
-              return [...roster.entries()].map(([team, members]) => ({
-                team,
-                members,
-                live: members.filter(member => liveRoots.has(member)).length,
-              }))
-            })(),
             // S4 audit face: join/leave attempts with outcomes — the
             // queryable half that rotating log lines cannot be.
             teamAudit: [...teamAuditRing],
@@ -625,6 +686,7 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
         res.writeHead(200, {
           'Content-Type': 'application/json',
           'Content-Length': Buffer.byteLength(body),
+          ...(delegateAudit !== undefined ? { 'Cache-Control': 'no-store' } : {}),
           // Phase timing (ms since request start): prune / live-row facts /
           // cold-rows enumeration. Diagnostic for the poll-latency question.
           'X-A2A-Timing': `prune=${tPrune - t0};facts=${tFacts1 - tFacts0};cold=${tCold - tFacts1};total=${Date.now() - t0}`,
@@ -633,44 +695,71 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
       })()
     }),
   }), 'a2a: session-node state route')
-  ctx.effect(() => webServer.register({
+  ctx.effect(() => registerFace(webServer, {
     kind: 'exact',
     path: '/__dsh_a2a/join',
     handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
       readJsonBody(req, res, (body) => {
         const agent = typeof body.id === 'string' ? liveRoots.get(body.id) : undefined
         if (agent === undefined) {
-          const payload = JSON.stringify({ error: 'no live session with that id' })
+          const payload = JSON.stringify({ code: 'join-session', error: 'no live session with that id', next: adminRefusalNext('join-session') })
           res.writeHead(404, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
           res.end(payload)
           return
         }
+        try {
+          joinedSessions.add(String(agent.id))
+        } catch (error) {
+          const payload = JSON.stringify({ ok: false, code: 'join-failed', error: String(error), next: adminRefusalNext('join-failed') })
+          res.writeHead(503, { 'Content-Type': 'application/json' }); res.end(payload); return
+        }
         mountSessionNode(agent)
-        joinedSessions.add(String(agent.id))
         const payload = JSON.stringify({ id: body.id, label: sessionLabelOf(agent), team: sessionTeamOf(agent) })
         res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
         res.end(payload)
       })
     }),
   }), 'a2a: session-node join route')
-  ctx.effect(() => webServer.register({
+  ctx.effect(() => registerFace(webServer, {
     kind: 'exact',
     path: '/__dsh_a2a/leave',
     handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
       readJsonBody(req, res, (body) => {
         const id = typeof body.id === 'string' ? body.id : ''
         // gh#131: read while the session is still joined — its own handle reads as it only then.
-        try { if (id !== '') d.revokeCanvasMember(id, 'leave') } catch (error) {
-          const payload = JSON.stringify({ ok: false, error: String(error) })
+        // #1408: stage joined.json removal BEFORE revoking canvas membership, capture a canvas rollback
+        // snapshot in case the final rename/commit fails, and keep canvas, joined.json, memory, and
+        // sessionNodes mutually consistent on every failure path (503 leave-failed).
+        let staged: { commit: () => void; abort: () => void } | undefined
+        let canvasRollback: ReturnType<CanvasStore['captureRevokeRollback']> | undefined
+        let canvasRevoked = false
+        try {
+          if (id !== '') {
+            d.syncJoinedFromDisk?.()
+            staged = typeof joinedSessions.prepareRemove === 'function' ? joinedSessions.prepareRemove(id) : undefined
+            canvasRollback = typeof canvasStore.captureRevokeRollback === 'function' ? canvasStore.captureRevokeRollback() : undefined
+            canvasRevoked = d.revokeCanvasMember(id, 'leave')
+            if (staged !== undefined) staged.commit()
+            else joinedSessions.remove(id)
+            sessionNodes.delete(id)
+          }
+        } catch (error) {
+          staged?.abort()
+          let responseError = String(error)
+          if (canvasRevoked && canvasRollback !== undefined && typeof canvasStore.restoreRevokeRollback === 'function') {
+            try {
+              canvasStore.restoreRevokeRollback(canvasRollback)
+            } catch (rollbackError) {
+              logger.warn(`a2a: leave rollback of canvas store failed for ${id}: ${String(rollbackError)}`)
+              responseError = `${responseError}; canvas rollback failed: ${String(rollbackError)}`
+            }
+          }
+          const payload = JSON.stringify({ ok: false, code: 'leave-failed', error: responseError, next: adminRefusalNext('leave-failed') })
           res.writeHead(503, { 'Content-Type': 'application/json' }); res.end(payload); return
         }
-        if (id !== '') sessionNodes.delete(id)
-        joinedSessions.remove(id)
         // Leaving the network leaves every canvas team too: membership
-        // without join consent would be a routing backdoor. Team
-        // roster declarations die the same way (S2 consistency) — and so
-        // does a membership a fleet edit stored by the session's handle.
-        teamMemberships.dropSession(id)
+        // without join consent would be a routing backdoor — and so does
+        // a membership a fleet edit stored by the session's handle.
         const payload = JSON.stringify({ id })
         res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
         res.end(payload)
@@ -680,12 +769,13 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
   // gh#45 CLI 户口 control face (loopback/key gated like every write):
   // publish (deposit a signed CLI card, ≤4h by ruling), revoke, list,
   // and mailbox readout — the CLI polls this while alive.
-  ctx.effect(() => webServer.register({
+  ctx.effect(() => registerFace(webServer, {
     kind: 'exact',
     path: '/__dsh_a2a/cli-deposit',
     handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
-      readJsonBody(req, res, (body) => {
+      readJsonBody(req, res, async (body) => {
         const action = (body as { action?: unknown }).action
+        let status = 200
         let payload: string
         if (action === 'publish') {
           const card = typeof (body as { card?: unknown }).card === 'string' ? (body as { card: string }).card : ''
@@ -696,7 +786,7 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
           const homeCleared = out.ok && canvasStore.clearCliHomeForLocal(out.handle)
           payload = JSON.stringify(out.ok
             ? { ok: true, handle: out.handle, expiresAt: out.expiresAt, ...(homeCleared ? { homeCleared: true } : {}), cardUrl: `${d.ownCardUrl}/a2a/cli/${encodeURIComponent(out.handle)}` }
-            : { ok: false, error: out.error })
+            : { ok: false, code: 'cli-publish', error: out.error, next: adminRefusalNext('cli-publish') })
         } else if (action === 'admission') {
           // superagent p1-mail-admission (M-2): how `caller` would be admitted to this identity NOW. Answered only to the
           // identity itself — the query is signed with its deposit's key (the control key alone is not enough) — and only
@@ -712,27 +802,93 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
             const verdict = d.admissionRecheck(caller, handle, ingress === 'local', task)
             payload = JSON.stringify({ ok: true, admitted: verdict.ok, ...(verdict.ok ? { rule: verdict.rule } : {}) })
           }
-        } else if (action === 'revoke') {
-          payload = JSON.stringify({ ok: cliDeposits.revoke(typeof (body as { handle?: unknown }).handle === 'string' ? (body as { handle: string }).handle : '') })
-        } else if (action === 'inbox') {
-          const handle = typeof (body as { handle?: unknown }).handle === 'string' ? (body as { handle: string }).handle : ''
-          // gh#113: seq bounds and the loss counter ride beside the rows; after_seq trims to newer rows.
-          const after = (body as { after_seq?: unknown }).after_seq
-          const box = cliDeposits.readMailbox(handle, typeof after === 'number' && Number.isInteger(after) && after >= 0 ? after : undefined)
-          payload = JSON.stringify({ ok: true, ...box })
+        } else if (action === 'revoke' || action === 'inbox' || action === 'forward-check') {
+          const q = body as { handle?: unknown; after_seq?: unknown; team?: unknown; audience?: unknown; ts?: unknown; sig?: unknown }
+          const handle = typeof q.handle === 'string' ? q.handle : ''
+          const after = action === 'inbox' ? q.after_seq : undefined
+          const afterSeq = typeof after === 'number' && Number.isInteger(after) && after >= 0 ? after : undefined
+          const team = action === 'forward-check' && typeof q.team === 'string' ? q.team.trim() : ''
+          const audience = action === 'forward-check' && typeof q.audience === 'string' ? q.audience : undefined
+          const badAudience = action === 'forward-check' && q.audience !== undefined && (typeof q.audience !== 'string' || q.audience === '')
+          if (typeof q.ts !== 'number' || !Number.isFinite(q.ts) || typeof q.sig !== 'string' || q.sig === '') {
+            if (action === 'forward-check') status = 403
+            payload = JSON.stringify({ ok: false, code: 'cli-signature-required', error: `cli-deposit ${action} requires a handle signature — upgrade your a2a-net CLI`, next: adminRefusalNext('cli-signature-required') })
+          } else if (action === 'forward-check' && (team === '' || team.length > 256 || badAudience)) {
+            status = 400
+            payload = JSON.stringify({ ok: false, code: 'cli-forward-check-input', error: 'cli-deposit forward-check requires a non-empty team (at most 256 chars)' })
+          } else {
+            const badAfter = after !== undefined && afterSeq === undefined
+            const key = cliDepositPublicKey(cliDeposits, handle)
+            const signed = handle !== '' && (action === 'forward-check'
+              ? verifyForwardCheckQuery(key, { handle, team, ts: q.ts, sig: q.sig, ...(audience !== undefined ? { audience } : {}) }, Date.now())
+              : !badAfter && verifyCliDepositAction(key, { action, handle, ts: q.ts, sig: q.sig, ...(afterSeq !== undefined ? { afterSeq } : {}) }, Date.now()))
+            if (!signed) {
+              if (action === 'forward-check') status = 403
+              payload = JSON.stringify({ ok: false, code: 'cli-signature-invalid', error: `cli-deposit ${action} handle signature verification failed`, next: adminRefusalNext('cli-signature-invalid') })
+            } else if (action === 'forward-check') {
+              if (d.forwardPreflight === undefined) {
+                status = 501
+                payload = JSON.stringify({ ok: false, code: 'cli-forward-check-unavailable', error: 'forward preflight is unavailable on this host' })
+              } else {
+                try {
+                  const report = await d.forwardPreflight(req, handle, team, audience)
+                  payload = JSON.stringify({ checked: true, ...report })
+                } catch {
+                  status = 500
+                  payload = JSON.stringify({ ok: false, code: 'cli-forward-check-failed', error: 'forward preflight failed' })
+                }
+              }
+            } else {
+              payload = JSON.stringify(action === 'revoke' ? { ok: cliDeposits.revoke(handle) } : { ok: true, ...cliDeposits.readMailbox(handle, afterSeq) })
+            }
+          }
         } else {
           payload = JSON.stringify({ ok: true, deposits: cliDeposits.list().map(row => ({ handle: row.handle, name: row.name, depositedAt: row.depositedAt, expiresAt: row.expiresAt })) })
         }
-        res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
+        res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
         res.end(payload)
       })
     }),
   }), 'a2a: cli-deposit route')
+  // #1492: one receipt, read by the identity it was mailed to: signed with that identity's deposit key and matched on
+  // the task it answers, its sender and its conversation. Read-only, so the inbox cursor and every other row stay as
+  // they were; when only a receipt the ledger accepted from another sender or conversation exists it is refused (403),
+  // otherwise no match answers null.
+  ctx.effect(() => registerFace(webServer, {
+    kind: 'exact',
+    path: '/__dsh_a2a/cli-receipt-read',
+    handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
+      readJsonBody(req, res, (body) => {
+        const q = body as { handle?: unknown; from?: unknown; taskId?: unknown; contextId?: unknown; ts?: unknown; sig?: unknown }
+        const text = (value: unknown): string => typeof value === 'string' ? value : ''
+        const handle = text(q.handle), from = text(q.from), taskId = text(q.taskId), contextId = text(q.contextId), sig = text(q.sig)
+        let status = 200
+        let payload: string
+        if (handle === '' || from === '' || taskId === '' || contextId === '' || sig === '' || typeof q.ts !== 'number') {
+          status = 400
+          payload = JSON.stringify({ ok: false, code: 'cli-receipt-read-input', error: 'cli-receipt-read takes a non-empty handle, from, taskId, contextId and sig, and a numeric ts', next: adminRefusalNext('cli-receipt-read-input') })
+        } else if (!verifyReceiptRead(cliDepositPublicKey(cliDeposits, handle), { handle, from, taskId, contextId, ts: q.ts, sig }, Date.now())) {
+          status = 403
+          payload = JSON.stringify({ ok: false, code: 'cli-receipt-read-signature', error: 'cli-receipt-read handle signature verification failed', next: adminRefusalNext('cli-receipt-read-signature') })
+        } else {
+          // settlementAuth off stores most receipt rows settled without judging them, so there no verdict on another
+          // sender's row stands behind a refusal (the mode is read per request, as the rows are read).
+          const row = cliDeposits.receiptRow(handle, taskId, from, contextId, config.settlementAuth !== 'off')
+          if (row === 'scope') status = 403
+          payload = JSON.stringify(row === 'scope'
+            ? { ok: false, code: 'cli-receipt-scope', error: 'the receipt the ledger accepted for this task names another sender or conversation', next: adminRefusalNext('cli-receipt-scope') }
+            : { ok: true, receipt: row })
+        }
+        res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
+        res.end(payload)
+      })
+    }),
+  }), 'a2a: cli-receipt-read route')
   // gh#41 fleet planning relay: the GUI asks THIS host to regulate a
   // REMOTE peer's canvas team. The node key never leaves the server —
   // the relay stamps the OriginClaim envelope and forwards to the
   // peer's /a2a/canvas-op face; the peer's link gate authorizes.
-  ctx.effect(() => webServer.register({
+  ctx.effect(() => registerFace(webServer, {
     kind: 'exact',
     path: '/__dsh_a2a/fleet-canvas-op',
     handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
@@ -747,17 +903,17 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
           res.end(payload)
         }
         if (peerUrl === '' || !/^https?:\/\//.test(peerUrl) || !['create', 'add-member', 'remove-member', 'remove'].includes(opV) || (opV !== 'create' && nameV === '')) {
-          send(JSON.stringify({ ok: false, error: 'peer (http url), op (create | add-member | remove-member | remove), and name are required' }))
+          send(JSON.stringify({ ok: false, code: 'fleet-input', error: 'peer (http url), op (create | add-member | remove-member | remove), and name are required', next: adminRefusalNext('fleet-input') }))
           return
         }
         if (!peerStore.list().includes(peerUrl)) {
-          send(JSON.stringify({ ok: false, error: `peer ${peerUrl} is not tracked — regulate tracked peers only` }))
+          send(JSON.stringify({ ok: false, code: 'fleet-peer-untracked', error: `peer ${peerUrl} is not tracked — regulate tracked peers only`, next: adminRefusalNext('fleet-peer-untracked') }))
           return
         }
         try {
           const target = peerUrl.replace(/\/$/, '') + '/a2a/canvas-op'
           const proof = opV === 'add-member' ? await d.canvasMemberForWrite(idV, memberPeer) : undefined
-          if (proof && !proof.ok) { send(JSON.stringify(proof)); return }
+          if (proof && !proof.ok) { send(JSON.stringify({ ...proof, code: 'fleet-member', next: adminRefusalNext('fleet-member') })); return }
           const selectedId = proof?.ok ? (proof.member.includes('/') ? proof.member : `${config.team}/${id8(proof.member)}@${d.ownCanvasFingerprint}`) : idV !== '' && !isRemoteMemberRef(idV) && (sessionNodes.has(idV) || joinedSessions.has(idV)) ? `${config.team}/${id8(idV)}@${d.ownCanvasFingerprint}` : idV
           const body = JSON.stringify({ op: opV, name: nameV, ...(opV === 'add-member' || opV === 'remove-member' ? { id: selectedId } : {}) })
           const reply = await d.peerFetch(target, {
@@ -771,7 +927,7 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
           // #320: a JSON body cannot turn a failed/redirected HTTP operation into success.
           if (!reply.ok || reply.status < 200 || reply.status >= 300) {
             void reply.body?.cancel().catch(() => {})
-            send(JSON.stringify({ ok: false, status: reply.status, error: `peer ${peerUrl} answered HTTP ${String(reply.status)} — fleet canvas operation failed` }))
+            send(JSON.stringify({ ok: false, status: reply.status, code: 'fleet-peer-http', error: `peer ${peerUrl} answered HTTP ${String(reply.status)} — fleet canvas operation failed`, next: adminRefusalNext('fleet-peer-http') }))
             return
           }
           const raw = await reply.text()
@@ -786,116 +942,140 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
           } catch {
             // A non-JSON reply is a peer WITHOUT the canvas-op face (a
             // pre-gh41 build) or a proxy page — name the shape honestly.
-            send(JSON.stringify({ ok: false, error: `peer ${peerUrl} answered HTTP ${String(reply.status)} without JSON — it likely runs a build without the fleet canvas-op face (pre gh#41); upgrade it, or regulate its teams on that host directly` }))
+            send(JSON.stringify({ ok: false, code: 'fleet-peer-not-json', error: `peer ${peerUrl} answered HTTP ${String(reply.status)} without JSON — it likely runs a build without the fleet canvas-op face (pre gh#41); upgrade it, or regulate its teams on that host directly`, next: adminRefusalNext('fleet-peer-not-json') }))
           }
         } catch (error) {
-          send(JSON.stringify({ ok: false, error: `fleet op failed: ${error instanceof Error ? error.message : String(error)}` }))
+          send(JSON.stringify({ ok: false, code: 'fleet-failed', error: `fleet op failed: ${error instanceof Error ? error.message : String(error)}`, next: adminRefusalNext('fleet-failed') }))
         }
       })
     }),
   }), 'a2a: fleet-canvas-op relay route')
-  // A roster owner gesture on the board (roster teams retired 2026-11-18: only remove-member and dissolve still apply).
-  ctx.effect(() => webServer.register({
-    kind: 'exact', path: '/__dsh_a2a/roster-op',
-    handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
-      const send = (payload: Record<string, unknown>): void => {
-        const text = JSON.stringify(payload)
-        res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(text) }); res.end(text)
-      }
-      if (req.method !== 'POST') { send({ ok: false, error: 'POST required' }); return }
-      readJsonBody(req, res, body => {
-        try {
-          send(rosterOp({
-            zone: config.team, home, store: teamMemberships, joined: id => joinedSessions.has(id),
-            canvasExists: name => canvasStore.hasTeam(name) || canvasStore.hasTeam('roster:' + name),
-            allowlist: () => d.ownerAllowlist, setAllowlist: list => { d.ownerAllowlist = list },
-            audit: (action, team, id, ok, reason) => {
-              teamAuditRing.push({ at: Date.now(), action, team, id, ok, reason, actor: 'human:owner' })
-              if (teamAuditRing.length > 32) teamAuditRing.splice(0, teamAuditRing.length - 32)
-            },
-          }, body))
-        } catch (error) { d.logger.warn('roster-op failed: %s', String(error)); send({ ok: false, error: 'roster operation unavailable' }) }
-      })
-    }),
-  }), 'a2a: owner roster route')
   // Owner ruling 2026-10-29 (single owner + mirror): tell linked peers to re-read this host's card on any canvas change.
   registerCanvasNotify(webServer, d)
   // gh#34 owner three-key panel: the remote build-out unlock knobs,
   // surfaced as a control face instead of "翻配置文件". GET reads the
   // effective values; POST writes the HOME patch layer (the
   // authoritative surface) AND hot-applies the two call-time keys
-  // (teamJoinAllowlist / teamScope, which covers routing and information);
+  // (teamScope, which covers routing and information);
   // announce is boot-time
   // publishing, so its change lands on the next host restart and the
   // reply says so. Same key gate as every write face.
-  ctx.effect(() => webServer.register({
+  const sendOwnerJson = (res: ServerResponse, status: number, body: unknown): void => {
+    const payload = JSON.stringify(body)
+    res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
+    res.end(payload)
+  }
+  const currentNetworkState = (): { peers: string[]; originClaimByPeer: Record<string, unknown> } => {
+    const at = { ...(config as unknown as Record<string, unknown>), ...homeA2aWrittenSinceBoot(home) }
+    const peers = Array.isArray(at.peers) ? at.peers.filter((x): x is string => typeof x === 'string') : []
+    const rawByPeer = at.originClaimByPeer
+    const originClaimByPeer = rawByPeer !== null && typeof rawByPeer === 'object' && !Array.isArray(rawByPeer)
+      ? rawByPeer as Record<string, unknown>
+      : {}
+    return { peers, originClaimByPeer }
+  }
+  const proveOwnerSettings = (req: IncomingMessage, res: ServerResponse): DeferredOwnerProof | undefined => {
+    let connection: unknown
+    try { connection = ctx.get('connection') } catch { /* inactive provider: browserOwnerProof fails closed */ }
+    const proof = browserOwnerProof(connection, req, { deferAudit: true })
+    if (!proof.ok) { sendOwnerJson(res, proof.status, { ...proof, next: ownerSettingsRefusalNext(proof.code) }); return undefined }
+    return proof
+  }
+  ctx.effect(() => registerFace(webServer, {
     kind: 'exact',
     path: '/__dsh_a2a/owner-settings',
     handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
       if (req.method === 'GET') {
-        const payload = JSON.stringify({
+        if (req.headers[OWNER_DELEGATE_HEADER] !== undefined) {
+          const proof = proveOwnerSettings(req, res)
+          if (proof === undefined) return
+          if (!proof.commit({ action: 'network.peers.read', target: 'network.peers' })) {
+            sendOwnerJson(res, 503, { ok: false, code: 'audit', error: '审计记录写不进去，未执行操作。', next: ownerSettingsRefusalNext('audit') })
+            return
+          }
+        }
+        sendOwnerJson(res, 200, {
           ok: true,
           seatNames: { ...d.ownerSeatNames },
-          teamJoinAllowlist: [...d.ownerAllowlist],
-          teamScope: d.ownerTeamScopeRouting && d.ownerTeamScopeInfo,
-          // A panel from before 2026-11-18 reads this name; it is the same one switch now.
-          teamScopeInfo: d.ownerTeamScopeRouting && d.ownerTeamScopeInfo,
+          teamScope: d.ownerTeamScope,
           announce: config.announce === true,
           announceRestartPending: d.ownerAnnounceRestartPending,
+          network: { peers: currentNetworkState().peers },
         })
-        res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
-        res.end(payload)
+        return
+      }
+      if (req.method !== 'POST') {
+        sendOwnerJson(res, 405, { ok: false, code: 'method', error: 'GET or POST only', next: ownerSettingsRefusalNext('method') })
         return
       }
       readJsonBody(req, res, (rawBody) => {
         const body = rawBody as Record<string, unknown>
+        const touchesNetwork = Object.hasOwn(body, 'network')
+        const hasDelegate = req.headers[OWNER_DELEGATE_HEADER] !== undefined
+        let proof: DeferredOwnerProof | undefined
+        if (touchesNetwork || hasDelegate) {
+          proof = proveOwnerSettings(req, res)
+          if (proof === undefined) return
+        }
         const changes: OwnerSettings = {}
+        let peerOp: OwnerNetworkPeersOp | undefined
         if (Object.hasOwn(body, 'seatName') || Object.hasOwn(body, 'seatNames')) {
           const names = body.seatNames
           const parsedNames = parseSeatNames(names)
           if (Object.hasOwn(body, 'seatName') || parsedNames === undefined) {
-            const payload = JSON.stringify({ ok: false, error: 'seatNames must map full local session ids to nonempty display names (max 64 characters, no controls); clear by omitting the id' })
-            res.writeHead(400, { 'Content-Type': 'application/json' }); res.end(payload); return
+            sendOwnerJson(res, 400, { ok: false, code: 'seat-names', error: 'seatNames must map full local session ids to nonempty display names (max 64 characters, no controls); clear by omitting the id', next: ownerSettingsRefusalNext('seat-names') })
+            return
           }
           changes.seatNames = parsedNames
         }
-        if (Array.isArray(body.teamJoinAllowlist)) {
-          const list = (body.teamJoinAllowlist as unknown[]).filter((name): name is string => typeof name === 'string' && name !== '' && name.length <= 128)
-          changes.teamJoinAllowlist = [...new Set(list)]
-        }
-        // One switch (owner ruling 2026-11-18); a panel from before writes the old name, which now means the same switch.
         if (typeof body.teamScope === 'boolean') changes.teamScope = body.teamScope
-        else if (typeof body.teamScopeInfo === 'boolean') changes.teamScope = body.teamScopeInfo
         if (typeof body.announce === 'boolean') changes.announce = body.announce
+        if (touchesNetwork) {
+          const netState = currentNetworkState()
+          const parsed = parseOwnerNetworkPeersOp(body.network, netState.peers, netState.originClaimByPeer)
+          if (!parsed.ok) {
+            sendOwnerJson(res, parsed.status, { ok: false, code: parsed.code, error: parsed.error, next: ownerSettingsRefusalNext(parsed.code) })
+            return
+          }
+          peerOp = parsed.op
+          changes.network = { peers: peerOp.nextPeers }
+        }
         if (Object.keys(changes).length === 0) {
-          const payload = JSON.stringify({ ok: false, error: 'no recognized keys: teamJoinAllowlist (string[]), teamScope (bool), announce (bool)' })
-          res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
-          res.end(payload)
+          sendOwnerJson(res, 200, { ok: false, code: 'no-recognized-keys', error: 'no recognized keys: teamScope (bool), announce (bool), seatNames (Record<string, string>), network.peers ({ add | remove })', next: ownerSettingsRefusalNext('no-recognized-keys') })
           return
         }
         try {
-          // #812/#808: one shared home-layer write (src/owner-settings.ts writeHomeA2a), tested with a real file.
+          // #812/#808/#951 S4: one shared home-layer write (src/owner-settings.ts writeHomeA2a), audited before disk write when owner proof applies.
           const written = writeHomeA2a(home, changes, config as unknown as Record<string, unknown>, ConfigSchema({} as never) as unknown as Record<string, unknown>,
-            { exists: existsSync, read: p => readFileSync(p, 'utf8'), write: (p, s) => writeFileSync(p, s, 'utf8'), mkdir: p => { mkdirSync(p, { recursive: true }) } })
+            { exists: existsSync, read: p => readFileSync(p, 'utf8'), write: (p, s) => writeFileSync(p, s, 'utf8'), mkdir: p => { mkdirSync(p, { recursive: true }) } },
+            proof === undefined
+              ? undefined
+              : {
+                  beforeWrite: () => proof.commit(
+                    peerOp !== undefined
+                      ? { action: peerOp.action, target: peerOp.url, keys: Object.keys(changes) }
+                      : { action: 'owner-settings.write', keys: Object.keys(changes) },
+                  ),
+                })
           if (!written.ok) {
-            const payload = JSON.stringify({ ok: false, error: written.error })
-            res.writeHead(409, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) }); res.end(payload); return
+            sendOwnerJson(res, written.code === 'audit' ? 503 : 409, { ok: false, code: written.code, error: written.error, next: ownerSettingsRefusalNext(written.code) })
+            return
           }
           const { restartNeeded } = written
           // Hot-apply the call-time owner keys.
           if (changes.seatNames !== undefined) d.ownerSeatNames = changes.seatNames
-          if (changes.teamJoinAllowlist !== undefined) d.ownerAllowlist = [...changes.teamJoinAllowlist]
-          if (changes.teamScope !== undefined) { d.ownerTeamScopeInfo = changes.teamScope; d.ownerTeamScopeRouting = changes.teamScope }
+          if (changes.teamScope !== undefined) d.ownerTeamScope = changes.teamScope
           if (changes.announce !== undefined && changes.announce !== (config.announce === true)) d.ownerAnnounceRestartPending = true
           if (changes.announce !== undefined && changes.announce === (config.announce === true)) d.ownerAnnounceRestartPending = false
-          logger.info(`a2a: owner settings updated (${Object.keys(changes).join(', ')}${restartNeeded ? ' — restart pending for announce' : ''})`)
-          const payload = JSON.stringify({ ok: true, restartNeeded, keys: Object.keys(changes) })
-          res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
-          res.end(payload)
+          logger.info(`a2a: owner settings updated (${Object.keys(changes).join(', ')}${restartNeeded ? ' — restart pending' : ''})`)
+          sendOwnerJson(res, 200, {
+            ok: true,
+            restartNeeded,
+            keys: Object.keys(changes),
+            ...(peerOp !== undefined ? { network: { peers: peerOp.nextPeers } } : {}),
+          })
         } catch (error) {
-          const payload = JSON.stringify({ ok: false, error: `patch-layer write failed: ${error instanceof Error ? error.message : String(error)}` })
-          res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
-          res.end(payload)
+          sendOwnerJson(res, 200, { ok: false, code: 'write-failed', error: `patch-layer write failed: ${error instanceof Error ? error.message : String(error)}`, next: ownerSettingsRefusalNext('write-failed') })
         }
       })
     }),
@@ -906,8 +1086,8 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
   // remembered intent): canvas routing only reaches sessions the user
   // put on the network by gesture — no routing backdoor over unjoined
   // sessions.
-  const canvasNameReserved = (name: string): boolean => reservedCanvasName(name, config.team, d.ownerAllowlist, teamMemberships)
-  ctx.effect(() => webServer.register({
+  const canvasNameReserved = reservedCanvasName
+  ctx.effect(() => registerFace(webServer, {
     kind: 'exact',
     path: '/__dsh_a2a/canvas',
     handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
@@ -924,23 +1104,23 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
             const proof = localChoice && originalHandle !== `${config.team}/${id8(replacement)}` ? { ok: false as const, error: 'local confirmation must match this host zone and the original handle' } : await d.canvasMemberForWrite(replacement, request.peer)
             const out = proof.ok ? canvasStore.confirmMember(name, id, proof.member, proof.ownerKey, request.revision, request.expectedOwner) : proof
             logger.info('canvas provenance owner confirmation actor=owner-control at=%s team=%s old=%s new=%s ownerKey=%s ok=%s', new Date().toISOString(), name, id, proof.ok ? proof.member : replacement, proof.ok ? proof.ownerKey ?? 'local-id' : 'unconfirmed', out.ok)
-            payload = JSON.stringify({ ...out, ...canvasStore.state() })
+            payload = JSON.stringify({ ...handedBack(out, 'canvas-confirm'), ...canvasStore.state() })
           } else if (action === 'restore-suspended' || action === 'delete-suspended') {
             const request = body as { name?: unknown; id?: unknown; revision?: unknown; expected?: unknown }
             const name = typeof request.name === 'string' ? request.name : '', id = typeof request.id === 'string' ? request.id : ''
             const out = canvasStore.regulateSuspended(action === 'restore-suspended' ? 'restore' : 'delete', name, id, request.revision, request.expected)
             logger.info('canvas suspended owner operation %s %s %s: %s', action, name, id, out.ok)
-            payload = JSON.stringify({ ...out, ...canvasStore.state() })
+            payload = JSON.stringify({ ...handedBack(out, 'canvas-suspended'), ...canvasStore.state() })
           } else if (action === 'cli-home-options') {
             const name = typeof body.name === 'string' ? body.name : ''
             const id = typeof body.id === 'string' ? body.id : ''
-            if (!CLI_HANDLE_RE.test(id) || !canvasStore.membersOf(name).includes(id)) payload = JSON.stringify({ ok: false, error: 'an existing canvas CLI member is required' })
+            if (!CLI_HANDLE_RE.test(id) || !canvasStore.membersOf(name).includes(id)) payload = JSON.stringify({ ok: false, code: 'canvas-cli-member', error: 'an existing canvas CLI member is required', next: adminRefusalNext('canvas-cli-member') })
             else {
               try { payload = JSON.stringify({ ok: true, ...await d.cliHomeOptions(id) }) }
-              catch { payload = JSON.stringify({ ok: false, error: 'fresh home card lookup failed' }) }
+              catch { payload = JSON.stringify({ ok: false, code: 'canvas-home-lookup', error: 'fresh home card lookup failed', next: adminRefusalNext('canvas-home-lookup') }) }
             }
           } else if (isRootAction(action) && d.canvasRoot !== undefined) {
-            payload = JSON.stringify({ ...await rootAction(action, body as Record<string, unknown>, d.canvasRoot), ...canvasStore.state() })
+            payload = JSON.stringify({ ...handedBack(await rootAction(action, body as Record<string, unknown>, d.canvasRoot), 'canvas-root'), ...canvasStore.state() })
           } else if (action === 'create') {
             const name = typeof body.name === 'string' ? body.name : ''
             // #650: requireNew refuses a team that is already here; `created` says whether this call made the team.
@@ -948,8 +1128,8 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
             const before = new Set(canvasStore.list())
             const stored = canvasNameReserved(name) ? undefined : canvasStore.create(name, { requireNew })
             payload = JSON.stringify(stored !== undefined ? { ok: true, name: stored, created: !before.has(stored), teams: canvasStore.list() }
-              : requireNew && before.has(name.trim()) ? { ok: false, created: false, error: `a canvas team named ${name.trim()} already exists: pick another name`, teams: canvasStore.list() }
-              : { ok: false, created: false, error: 'invalid, roster-reserved name or team cap reached' })
+              : requireNew && before.has(name.trim()) ? { ok: false, created: false, code: 'canvas-exists', error: `a canvas team named ${name.trim()} already exists: pick another name`, next: adminRefusalNext('canvas-exists'), teams: canvasStore.list() }
+              : { ok: false, created: false, code: 'canvas-name', error: 'invalid, roster-reserved name or team cap reached', next: adminRefusalNext('canvas-name') })
           } else if (action === 'set-label') {
             // #953: a team's display label is the owner's to set (an owner delegate or the browser login on top of the control key);
             // the name, which is the routable address, never changes.
@@ -963,33 +1143,33 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
             // A missing label is a mistake, not a clear: clearing is asked for with clear: true.
             const out = !clear && (raw === undefined || raw === null || raw === '') ? { ok: false as const, code: 'label' as const, error: 'label is required (or clear: true to remove it)' } : canvasStore.setLabel(name, clear ? undefined : raw)
             logger.info('canvas label owner operation set-label team=%s clear=%s ok=%s', name, clear, out.ok)
-            payload = JSON.stringify(out.ok ? { ok: true, name, label: canvasStore.labelOf(name) ?? null, teams: canvasStore.list() } : out)
+            payload = JSON.stringify(out.ok ? { ok: true, name, label: canvasStore.labelOf(name) ?? null, teams: canvasStore.list() } : handedBack(out, 'label'))
           } else if (action === 'remove') {
             const name = typeof body.name === 'string' ? body.name : ''
-            payload = JSON.stringify({ ok: canvasStore.remove(name), teams: canvasStore.list() })
+            payload = JSON.stringify(handedBack({ ok: canvasStore.remove(name), teams: canvasStore.list() }, 'canvas-remove'))
           } else if (action === 'add-member') {
             // #808: one shared write, so the team builder's blueprint passes exactly this gate (src/canvas-member-write.ts).
             const out = await addCanvasMember({ canvasStore, canvasNameReserved, localMember: id => sessionNodes.has(id) || joinedSessions.has(id),
               memberForWrite: d.canvasMemberForWrite, ...(d.teamCanvasRefusal !== undefined ? { teamCanvasRefusal: d.teamCanvasRefusal } : {}), cliHomeForAdd: d.cliHomeForAdd },
             typeof body.name === 'string' ? body.name : '', typeof body.id === 'string' ? body.id : '', { peer: (body as { peer?: unknown }).peer, home: (body as { home?: unknown }).home })
             const name = typeof body.name === 'string' ? body.name : ''
-            payload = JSON.stringify(!out.ok ? (out.stored === false ? { ok: false, teams: canvasStore.list(), members: canvasStore.membersOf(name) } : out) : out.provenance === 'unknown' ? { ok: true, members: canvasStore.membersOf(name), provenance: 'unknown' } : { ok: true, teams: canvasStore.list(), members: canvasStore.membersOf(name) })
+            payload = JSON.stringify(!out.ok ? (out.stored === false ? handedBack({ ok: false, teams: canvasStore.list(), members: canvasStore.membersOf(name) }, 'canvas-add-unsaved') : handedBack(out, 'canvas-add-member')) : out.provenance === 'unknown' ? { ok: true, members: canvasStore.membersOf(name), provenance: 'unknown' } : { ok: true, teams: canvasStore.list(), members: canvasStore.membersOf(name) })
           } else if (action === 'remove-member') {
             const name = typeof body.name === 'string' ? body.name : ''
             const id = typeof body.id === 'string' ? body.id : ''
             if (name === '' || id === '') {
-              payload = JSON.stringify({ ok: false, error: 'name and id are required' })
+              payload = JSON.stringify({ ok: false, code: 'canvas-member-input', error: 'name and id are required', next: adminRefusalNext('canvas-member-input') })
             } else {
               // gh#131: removing a local session removes its handle-stored slot too.
               let removed = false
-              try { removed = isRemoteMemberRef(id) ? (!canvasStore.isSuspended(name, id) && canvasStore.removeMember(name, id)) : d.revokeCanvasMember(id, 'remove', name) } catch (error) { payload = JSON.stringify({ ok: false, error: String(error) }); res.writeHead(503, { 'Content-Type': 'application/json' }); res.end(payload); return }
-              payload = JSON.stringify({ ok: removed, teams: canvasStore.list(), members: canvasStore.membersOf(name) })
+              try { removed = isRemoteMemberRef(id) ? (!canvasStore.isSuspended(name, id) && canvasStore.removeMember(name, id)) : d.revokeCanvasMember(id, 'remove', name) } catch (error) { payload = JSON.stringify({ ok: false, code: 'canvas-remove-failed', error: String(error), next: adminRefusalNext('canvas-remove-failed') }); res.writeHead(503, { 'Content-Type': 'application/json' }); res.end(payload); return }
+              payload = JSON.stringify(handedBack({ ok: removed, teams: canvasStore.list(), members: canvasStore.membersOf(name) }, 'canvas-remove-member'))
             }
           } else {
-            payload = JSON.stringify({ ok: false, error: 'unknown action' })
+            payload = JSON.stringify({ ok: false, code: 'canvas-action', error: 'unknown action', next: adminRefusalNext('canvas-action') })
           }
         } catch (error) {
-          const failure = JSON.stringify({ ok: false, error: String(error) })
+          const failure = JSON.stringify({ ok: false, code: 'canvas-failed', error: String(error), next: adminRefusalNext('canvas-failed') })
           res.writeHead(503, { 'Content-Type': 'application/json' }); res.end(failure); return
         }
         res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
@@ -1000,7 +1180,7 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
   // Layout face (contract v2): whole-document GET + save/reset for the
   // stage's spatial presentation state. Validated/clamped server-side by
   // LayoutStore so a buggy client cannot poison persisted geometry.
-  ctx.effect(() => webServer.register({
+  ctx.effect(() => registerFace(webServer, {
     kind: 'exact',
     path: '/__dsh_a2a/canvas-layout',
     handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
@@ -1021,12 +1201,12 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
         }
         if (action === 'save') {
           const accepted = layoutStore.save((body as { layout?: unknown }).layout)
-          const payload = JSON.stringify(accepted ? { ok: true, layout: layoutStore.get() } : { ok: false, error: 'payload is not a version-1 layout document' })
+          const payload = JSON.stringify(accepted ? { ok: true, layout: layoutStore.get() } : { ok: false, code: 'layout-document', error: 'payload is not a version-1 layout document', next: adminRefusalNext('layout-document') })
           res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
           res.end(payload)
           return
         }
-        const payload = JSON.stringify({ ok: false, error: 'unknown action' })
+        const payload = JSON.stringify({ ok: false, code: 'layout-action', error: 'unknown action', next: adminRefusalNext('layout-action') })
         res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
         res.end(payload)
       }, MAX_LAYOUT_BODY_BYTES)
@@ -1035,7 +1215,7 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
   // The dsh-a2a-nexus stage: Three.js infinite-canvas topology viewer.
   // Serves the built Vite tree from assets/nexusDist with a traversal-
   // guarded file map (same discipline as canvas-stage).
-  ctx.effect(() => webServer.register({
+  ctx.effect(() => registerFace(webServer, {
     kind: 'prefix',
     path: '/__dsh_a2a_nexus',
     handler: (req: IncomingMessage, res: ServerResponse) => {
@@ -1090,4 +1270,60 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
       }
     },
   }), 'a2a: nexus-stage page')
+}
+
+/** A refusal a helper hands back to the canvas route: it keeps its own code when it has one and gains the next step; a success is untouched. */
+function handedBack<T extends object>(out: T, code: string): T & { code?: string; next?: string } {
+  const row = out as { ok?: unknown; code?: unknown }
+  if (row.ok !== false) return out
+  const own = typeof row.code === 'string' ? row.code : code
+  return { ...out, code: own, next: adminRefusalNext(own) }
+}
+
+/**
+ * #282 S1: one next step for each admin refusal that carries a `code` from this mapper. Covered so far: join, leave,
+ * canvas-layout, fleet-canvas-op and a cli-deposit publish; the other admin routes follow in later slices.
+ * The cli-deposit `admission` query stays a bare `{ok:false}` on purpose: it never says why. Names no token or host.
+ * @param code - the refusal's code.
+ * @returns the step to take.
+ */
+export function adminRefusalNext(code: string): string {
+  switch (code) {
+    case 'join-session': return 'send the id of a session that is live on this host, as GET /__dsh_a2a/state lists it under sessions'
+    case 'join-failed': return 'the session has not joined the network: clear what the error names, then send the same join again'
+    case 'leave-failed': return 'the session has not left the network: clear what the error names, then send the same leave again'
+    case 'layout-document': return 'send action save with a version-1 layout document, shaped as GET returns it; the stored layout is unchanged'
+    case 'layout-action': return 'use action save (with layout) or reset; read the layout with GET'
+    case 'fleet-input': return 'send peer (an http URL this host tracks), op (create | add-member | remove-member | remove) and name; only create may omit name'
+    case 'fleet-peer-untracked': return 'send peer exactly as GET /__dsh_a2a/state lists it under peers, or add it to the tracked peers of this host first'
+    case 'fleet-member': return 'clear what the error says about the member, then send the same add-member again; nothing was sent to the peer'
+    case 'fleet-peer-http': return 'check that the peer is up and accepts this host (its link and keys), re-read its canvas to see what landed, then retry'
+    case 'fleet-peer-not-json': return 'check that the URL reaches the peer itself; upgrade that peer, or change its teams on that host directly'
+    case 'fleet-failed': return 'the operation may or may not have reached the peer: re-read that peer\'s canvas before sending it again'
+    case 'cli-publish': return 'clear what the error names (agent name, card signature or handle; a handle held by another key must be revoked first), then publish a freshly signed card'
+    case 'cli-signature-required': return 'upgrade a2a-net CLI to a version that signs cli-deposit inbox and revoke requests with the handle key'
+    case 'cli-signature-invalid': return 'sign the request with this handle\'s deposited key and a current timestamp (within 5 minutes), or publish this handle first with `a2a-net publish`'
+    case 'cli-receipt-read-input': return 'send it as `a2a receipt-read <task_id> <context_id> <from>` does: handle, from, taskId and contextId as non-empty strings, ts in milliseconds and sig'
+    case 'cli-receipt-read-signature': return 'sign with this handle\'s deposited key and a current timestamp (within 5 minutes) over the same task, context and sender, or publish this handle first with `a2a-net publish`'
+    case 'cli-receipt-scope': return 'read the rows with `a2a inbox --task <task_id> --json`: the one whose settlement is settled or held is the receipt the ledger accepted (its sender may be the team, one of its members, or the host answering for the team); ask again with its from and context_id'
+    case 'canvas-cli-member': return 'send name and the id of a CLI handle that is already a member of that team, as GET /__dsh_a2a/state lists it under canvas.teams'
+    case 'canvas-home-lookup': return 'nothing was changed: check that the tracked peers are up, then ask for the home options again'
+    case 'canvas-exists': return 'send a name that no team under canvas.teams in GET /__dsh_a2a/state uses, or send create without requireNew to take the existing team'
+    case 'canvas-name': return 'send a name of 1 to 40 characters without "/", not all digits, not ending in @ and 8 hex digits and not a roster team\'s; at 64 canvas teams, remove one first'
+    case 'canvas-member-input': return 'send both name (the canvas team) and id (the member), as GET /__dsh_a2a/state lists them under canvas.teams'
+    case 'canvas-remove-failed': return 'the member may or may not have been removed: clear what the error names, re-read canvas.teams from GET /__dsh_a2a/state, then retry'
+    case 'canvas-action': return 'use create, remove, add-member, remove-member, set-label, confirm-member, restore-suspended, delete-suspended or cli-home-options (set-root, add-team, remove-team and set-team-slots need the root-team face)'
+    case 'canvas-failed': return 'the change may be partly applied: re-read canvas from GET /__dsh_a2a/state, clear what the error names, then retry'
+    case 'canvas-confirm': return 're-read canvas from GET /__dsh_a2a/state and clear what the error names, then send confirm-member again with its revision and, as expectedOwner, that slot\'s ownerKey under canvas.memberSlots (null when it has none)'
+    case 'canvas-suspended': return 're-read canvas from GET /__dsh_a2a/state and clear what the error names, then send again with its revision and, as expected, that slot\'s records under canvas.retainedMembers'
+    case 'label': return 'send label as plain text of 1 to 64 characters, without control characters and not shaped like an address (a/b), or send clear: true to remove it'
+    case 'no-team': return 'send name as a team GET /__dsh_a2a/state lists under canvas.teams'
+    case 'read-only': return 'the canvas store takes no writes: repair what canvas.error in GET /__dsh_a2a/state names, restart this host, then send the request again'
+    case 'canvas-add-member': return 'nothing was added: clear what the error names (a member is a joined session here, a handle a linked host lists, or a CLI handle with its home), then send add-member again'
+    case 'canvas-add-unsaved': return 'the store did not take the member: a team holds at most 32, a slot of unknown owner needs confirm-member, and a conflicting owner key is refused; check this team under canvas.teams, then retry'
+    case 'canvas-remove': return 'if teams in this reply no longer lists it there is nothing to remove; otherwise restore or delete its suspended members first (restore-suspended, delete-suspended), then remove it again'
+    case 'canvas-remove-member': return 'if members in this reply no longer lists it there is nothing to remove; otherwise send the id as canvas.teams lists it; a suspended slot takes delete-suspended, a local session is removed only while joined'
+    case 'canvas-root': return 'clear what the error names if there is one (remove-team without one: that team was not a child), check the root and its children under canvas.teams in GET /__dsh_a2a/state, then send again'
+    default: return 'read the error in this reply, correct it and resend'
+  }
 }

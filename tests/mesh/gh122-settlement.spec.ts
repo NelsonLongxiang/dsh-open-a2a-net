@@ -7,7 +7,7 @@
  */
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
 import { generateKeyPairSync, sign as edSign } from 'node:crypto'
-import { bootNode, reservePort, tmpHome } from './harness.ts'
+import { bootNode, signedCliDepositAction, tmpHome } from './harness.ts'
 import { signCard } from '../../src/card.ts'
 import { peerPayloadFingerprint } from '../../src/idempotency-store.ts'
 
@@ -24,7 +24,7 @@ const post = async (url: string, body: unknown, headers: Record<string, string> 
 
 async function forgedReceiptHost(settlementAuth: 'observe' | 'enforce') {
   // The harness agent replies only to its steer; it never routes a receipt, so the row stays owed until the forgery.
-  const a = await bootNode({ name: 'A', session: `mesh-gh122-${settlementAuth}`, team: 'dsh', sessionNodes: true, teamScopeRouting: true, settlementAuth, port: await reservePort(), home: tmpHome(), reply: () => '' })
+  const a = await bootNode({ name: 'A', session: `mesh-gh122-${settlementAuth}`, team: 'dsh', sessionNodes: true, teamScope: true, settlementAuth, home: tmpHome(), reply: () => '' })
   expect((await post(`${a.baseUrl}/__dsh_a2a/join`, { id: 'session-0123456789abcdef' })).status).toBe(200)
   const ids = ['ops-cli/aaaaaaaaaaaaaaaa', 'evil-cli/bbbbbbbbbbbbbbbb'] as const
   const keys = [generateKeyPairSync('ed25519').privateKey, generateKeyPairSync('ed25519').privateKey]
@@ -48,7 +48,7 @@ async function forgedReceiptHost(settlementAuth: 'observe' | 'enforce') {
   const state = await globalThis.fetch(`${a.baseUrl}/__dsh_a2a/state`).then(async r => await r.json()) as { tasks: Array<Record<string, any>>; archived: Array<Record<string, any>>; settlement: Record<string, any> }
   const query = await post(`${a.baseUrl}/a2a/query`, { task_id: task.task_id, fingerprint: peerPayloadFingerprint({ caller: task.caller_session, message: task.message, noWait: true, team: task.team }) })
   // #881 v2 B2: the forged receipt's own mailbox row carries the ledger's verdict, read back from the inbox.
-  const inbox = await post(`${a.baseUrl}/__dsh_a2a/cli-deposit`, { action: 'inbox', handle: ids[1] })
+  const inbox = await post(`${a.baseUrl}/__dsh_a2a/cli-deposit`, signedCliDepositAction(keys[1]!, 'inbox', ids[1]))
   const forgedRow = (inbox.body.mail as Array<Record<string, unknown>>).find(m => m.task_id === 'direct-gh122000002')
   return { a, state, query: query.body, evil: ids[1], forged: forged.body, forgedRow }
 }

@@ -13,8 +13,8 @@ const nativeFetch=globalThis.fetch.bind(globalThis)
 afterEach(()=>vi.restoreAllMocks())
 for(const acceptance of ['unknown','inserted'] as const)it(`accepted receipt evidence cannot grant blind repost via the not-inserted marker (acceptance=${acceptance})`,async()=>{
  const pa=await reservePort(),pb=await reservePort(),au='http://127.0.0.1:'+pa,bu='http://127.0.0.1:'+pb
- const a=await bootNode({name:'proof-priority-A',session:'proof-priority-A',team:'alpha',port:pa,peers:[bu],sessionNodes:true,teamScopeRouting:false,silent:true,settlementAuth:'enforce',asyncNudgeDelayMs:86400000})
- const b=await bootNode({name:'proof-priority-B',session:'proof-priority-B',team:'beta',port:pb,peers:[au],sessionNodes:true,teamScopeRouting:false,silent:true,settlementAuth:'enforce',asyncNudgeDelayMs:86400000})
+ const a=await bootNode({name:'proof-priority-A',session:'proof-priority-A',team:'alpha',port:pa,peers:[bu],sessionNodes:true,teamScope: false, silent:true,settlementAuth:'enforce',asyncNudgeDelayMs:86400000})
+ const b=await bootNode({name:'proof-priority-B',session:'proof-priority-B',team:'beta',port:pb,peers:[au],sessionNodes:true,teamScope: false, silent:true,settlementAuth:'enforce',asyncNudgeDelayMs:86400000})
  let clock:ReturnType<typeof vi.spyOn>|undefined
  try{
   for(const n of[a,b])await nativeFetch(n.baseUrl+'/__dsh_a2a/join',{method:'POST',body:JSON.stringify({id:String(n.agents.agent!.id)})})

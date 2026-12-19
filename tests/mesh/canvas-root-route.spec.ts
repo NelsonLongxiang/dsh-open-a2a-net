@@ -5,7 +5,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { canvasOwnerFingerprint } from '../../src/canvas-id.ts'
-import { bootNode, reservePort } from './harness.ts'
+import { bootNode } from './harness.ts'
 
 beforeEach(() => { vi.stubGlobal('WebSocket', function throwOnSocket() { throw new Error('no socket') }) })
 afterEach(() => { vi.unstubAllGlobals() })
@@ -18,8 +18,7 @@ const post = async (target: string, body: unknown): Promise<Record<string, any>>
 
 describe('the canvas route\'s root actions on a live node', () => {
   it('marks a root, and refuses a child that is no superagent team or a parent that is no root, with the reason', async () => {
-    const port = await reservePort()
-    const node = await bootNode({ name: 'R', session: 'r-session', team: 'dsh', port, peers: [], sessionNodes: true } as never)
+    const node = await bootNode({ name: 'R', session: 'r-session', team: 'dsh', peers: [], sessionNodes: true } as never)
     try {
       const canvas = `${node.baseUrl}/__dsh_a2a/canvas`
       expect((await post(canvas, { action: 'create', name: 'root' })).ok).toBe(true)

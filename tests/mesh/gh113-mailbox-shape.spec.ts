@@ -6,7 +6,7 @@
  */
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
 import { generateKeyPairSync, sign as edSign } from 'node:crypto'
-import { bootNode, reservePort } from './harness.ts'
+import { bootNode, signedCliDepositAction } from './harness.ts'
 import { signCard } from '../../src/card.ts'
 
 const { privateKey } = generateKeyPairSync('ed25519')
@@ -26,8 +26,7 @@ const json = async (url: string, body?: unknown): Promise<Record<string, any>> =
 
 describe('gh#113 CLI mailbox shape (real host)', () => {
   it('seq, bounds, truncation and the state-face totals', async () => {
-    const port = await reservePort()
-    const a = await bootNode({ name: 'A', session: 'mesh-gh113', team: 'dsh', sessionNodes: true, port })
+    const a = await bootNode({ name: 'A', session: 'mesh-gh113', team: 'dsh', sessionNodes: true })
     try {
       const card = signCard({ name: 'ops-cli', session: 'cli-ops-cli', team: HANDLE, capabilities: { route: true, async: true }, expiresAt: Date.now() + 172_800_000 }, privateKey)
       expect((await json(`${a.baseUrl}/__dsh_a2a/cli-deposit`, { action: 'publish', card: JSON.stringify(card) })).ok).toBe(true)
@@ -45,7 +44,7 @@ describe('gh#113 CLI mailbox shape (real host)', () => {
       expect((await send('y'.repeat(4500))).delivered).toBe(true)
       expect((await send('three')).delivered).toBe(true)
 
-      const box = await json(`${a.baseUrl}/__dsh_a2a/cli-deposit`, { action: 'inbox', handle: HANDLE })
+      const box = await json(`${a.baseUrl}/__dsh_a2a/cli-deposit`, signedCliDepositAction(privateKey, 'inbox', HANDLE))
       expect(box).toMatchObject({ ok: true, next_seq: 4, oldest_seq: 1, dropped: 0 })
       expect(typeof box.epoch).toBe('string')
       expect(box.mail.map((m: { seq: number }) => m.seq)).toEqual([3, 2, 1])
@@ -53,7 +52,7 @@ describe('gh#113 CLI mailbox shape (real host)', () => {
       expect(box.mail[1].chars).toBeGreaterThan(4500)
       expect(box.mail[1].text.length).toBeLessThanOrEqual(4000)
       expect(box.mail[1].text).toContain('未验证（cli-identity）')
-      const newer = await json(`${a.baseUrl}/__dsh_a2a/cli-deposit`, { action: 'inbox', handle: HANDLE, after_seq: 2 })
+      const newer = await json(`${a.baseUrl}/__dsh_a2a/cli-deposit`, signedCliDepositAction(privateKey, 'inbox', HANDLE, { after_seq: 2 }))
       expect(newer.mail).toHaveLength(1)
       expect(newer.mail[0].text).toContain('three')
       expect(newer.mail[0].text).toContain('未验证（cli-identity）')

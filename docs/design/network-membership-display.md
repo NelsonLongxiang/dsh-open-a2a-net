@@ -2,6 +2,8 @@
 
 > **实现状态（2026-10-27，按 ae7e24d / 0.6.28 核对）：已实现。** PR-A（数据面 + 展示：只画组队节点、节点列表抽屉、roster 读取半边）随 37ef7b7（2026-09-01）落地。PR-B 的阶段二（`teamScopeRouting` 默认翻 ON）和入站共享队准入随 655eb83（同日）落地。阶段三的传输层身份（OriginClaim）随 0.6.23 落地（docs/protocol/delivery-origin-auth.md）。§2 里的 `src/index.ts` 行号是 2026-08-31 的取证快照，已全部失效（例如 `collectPeer` 已不存在，`a2aJoinGateRefusal` 现在约在 4716 行）。下文与现状矛盾处以 *[2026-10-27 注]* 标出。
 >
+> **#282 之后**：名册队（`a2a/teams.json`、`teamJoinAllowlist`、`teamMemberships`、`/__dsh_a2a/roster-op`）已整套删除，下文关于名册的部分只作历史；团队只有画布团队。见 [发布记录](../release.md)。
+>
 > 原状态：设计稿（待龙翔批准后进 worktree+PR 实现）
 > 日期：2026-08-31 · 基于 master 2e11b6f（!73–!80 全部合并后）
 > 关联：docs/design/team-roster-model.md（S1–S4）、docs/design/panel-activity-feed.md（面板瘦身）

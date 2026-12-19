@@ -11,9 +11,10 @@ import { spawn } from 'node:child_process'
 import { createPrivateKey } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { createServer, type Server } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { bootNode, reservePort } from './harness.ts'
+import { bootNode, signedCliDepositAction } from './harness.ts'
 import { signCard } from '../../src/card.ts'
 
 const CLI = join(process.cwd(), 'cli', 'a2a.mjs')
@@ -55,15 +56,14 @@ async function lossyProxy(upstream: string): Promise<{ url: string; server: Serv
       }, () => { req.socket.destroy() })
     })
   })
-  const port = await reservePort()
-  await new Promise<void>(resolve => server.listen(port, '127.0.0.1', resolve))
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  const { port } = server.address() as AddressInfo
   return { url: `http://127.0.0.1:${String(port)}`, server, directs: () => directs }
 }
 
 describe('gh#112 CLI resend through a lost reply (end-to-end)', () => {
   it('the delivery lands once although the CLI sent it twice', async () => {
-    const port = await reservePort()
-    const a = await bootNode({ name: 'A', session: 'mesh-gh112', team: 'dsh', sessionNodes: true, port })
+    const a = await bootNode({ name: 'A', session: 'mesh-gh112', team: 'dsh', sessionNodes: true })
     const proxy = await lossyProxy(a.baseUrl)
     try {
       const HOME = mkdtempSync(join(tmpdir(), 'a2a-gh112-'))
@@ -93,7 +93,7 @@ describe('gh#112 CLI resend through a lost reply (end-to-end)', () => {
       expect(sync2.stdout).toContain('· completed — not sent a second time')
 
       const inbox = await globalThis.fetch(`${a.baseUrl}/__dsh_a2a/cli-deposit`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'inbox', handle: HANDLE }),
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(signedCliDepositAction(createPrivateKey(id.privateKeyPem), 'inbox', HANDLE)),
       }).then(async r => await r.json() as { mail: Array<{ text: string }> })
       expect(inbox.mail.filter(m => m.text.includes('resend probe gh112'))).toHaveLength(1)
     } finally {
@@ -104,8 +104,7 @@ describe('gh#112 CLI resend through a lost reply (end-to-end)', () => {
 
   // #144: Node 24.12 Windows aborts at src/win/async.c:76 after fetch + exit(1); restoring SystemRoot or file stdio does not fix it.
   it.skipIf(process.platform === 'win32' && process.versions.node === '24.12.0')('review P1: a refused async round whose reply was lost is reported as failed, never as delivered', async () => {
-    const port = await reservePort()
-    const a = await bootNode({ name: 'A', session: 'mesh-gh112-p1', team: 'dsh', sessionNodes: true, port })
+    const a = await bootNode({ name: 'A', session: 'mesh-gh112-p1', team: 'dsh', sessionNodes: true })
     const proxy = await lossyProxy(a.baseUrl)
     try {
       const HOME = mkdtempSync(join(tmpdir(), 'a2a-gh112-p1-'))

@@ -17,8 +17,8 @@ const post=(n:MeshNode,path:string,body:unknown)=>fetch(n.baseUrl+path,{method:'
 const state=(n:MeshNode)=>fetch(n.baseUrl+'/__dsh_a2a/state').then(r=>r.json())
 async function pair(sameZone=false){
  const pa=await reservePort(),pb=await reservePort(),au='http://127.0.0.1:'+pa,bu='http://127.0.0.1:'+pb
- const a=await bootNode({name:'validationA',session:'validationA',team:'alpha',agentId:'session-aaaaaaaa11112222',port:pa,peers:[bu],sessionNodes:true,teamScopeRouting:true,silent:true,asyncNudgeDelayMs:86400000})
- const b=await bootNode({name:'validationB',session:'validationB',team:sameZone?'alpha':'beta',agentId:'session-bbbbbbbb11112222',port:pb,peers:[au],sessionNodes:true,teamScopeRouting:true,silent:true,asyncNudgeDelayMs:86400000})
+ const a=await bootNode({name:'validationA',session:'validationA',team:'alpha',agentId:'session-aaaaaaaa11112222',port:pa,peers:[bu],sessionNodes:true,teamScope: true, silent:true,asyncNudgeDelayMs:86400000})
+ const b=await bootNode({name:'validationB',session:'validationB',team:sameZone?'alpha':'beta',agentId:'session-bbbbbbbb11112222',port:pb,peers:[au],sessionNodes:true,teamScope: true, silent:true,asyncNudgeDelayMs:86400000})
  for(const n of[a,b])await post(n,'/__dsh_a2a/join',{id:String(n.agents.agent!.id)})
  expect((await post(a,'/__dsh_a2a/canvas',{action:'add-member',name:'validation',id:String(a.agents.agent!.id)})).ok).toBe(true)
  expect((await post(a,'/__dsh_a2a/canvas',{action:'add-member',name:'validation',id:(sameZone?'alpha':'beta')+'/bbbbbbbb',peer:bu})).ok).toBe(true)

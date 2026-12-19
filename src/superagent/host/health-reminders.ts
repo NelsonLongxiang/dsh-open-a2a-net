@@ -36,6 +36,20 @@ export interface HealthDedupOptions {
   readonly onDuplicate?: (row: ReceiptUnsettledDedupRow) => void
 }
 
+/** One persisted decided/observer-acted health reminder hold-off window (#1410). */
+export interface HealthHoldRow {
+  readonly key: string
+  readonly until: number
+}
+
+/** Optional persistence hook so health reminder holds (e.g. 先忽略 24 小时) survive restarts (#1410). */
+export interface HealthHoldOptions {
+  readonly persist?: {
+    readonly load: () => ReadonlyArray<HealthHoldRow>
+    readonly save: (rows: ReadonlyArray<HealthHoldRow>) => void
+  }
+}
+
 /** How often the host looks (reliability R7: 对照上游的每小时,这里 15 分钟). */
 export const HEALTH_TICK_MS = 15 * 60_000
 /** How long a decided hold-off lasts: a day for 先忽略, an hour otherwise. */
@@ -88,6 +102,14 @@ export const problemKey = (problem: HealthProblem): string => problem.code === '
   ? `${problem.code}:${problem.reason ?? ''}:${problem.session ?? problem.repo ?? ''}`
   : problem.code === 'receipt-unsettled' && receiptUnsettledTask(problem) !== ''
   ? `${problem.code}:${problem.ticketId ?? ''}:${receiptUnsettledTask(problem)}`
+  : problem.code === 'origin-claim-unbound-window-hit'
+  ? problem.code
+  : problem.code === 'host-package-version-mismatch'
+  ? `${problem.code}:${problem.reason ?? ''}`
+  : problem.code === 'session-log-total-oversized'
+  ? problem.code
+  : problem.code === 'orphan-subprocess-scopes'
+  ? `${problem.code}:${problem.title ?? ''}`
   : `${problem.code}:${problem.session ?? problem.ticketId ?? problem.title ?? ''}`
 
 /** Why queued tickets wait, as a person reads it (field report 2026-11-19). */
@@ -133,6 +155,11 @@ export const problemText = (problem: HealthProblem): string =>
   : problem.code === 'outbound-note-ticket-ended' ? `工单「${problem.title ?? ''}」已结束后才收到对外请求（${problem.detail ?? ''}）的回执：没有重开工单，也不会重发原请求，回执已保存，请人工查看`
   : problem.code === 'reply-undelivered' ? `给 ${whoOf(problem)} 的 ${String(problem.count ?? 1)} 条请求回复尚未送达${problem.title !== undefined ? `（含「${problem.title}」）` : ''}，会话未加载或远端未接收，系统会继续重试`
   : problem.code === 'decision-push-refused' ? `决策卡 ${problem.title ?? ''} 没有推到市场：${problem.detail ?? ''}；市场上这张卡会停在原来的状态，请在本机工作台上处理`
+  : problem.code === 'origin-claim-unbound-window-hit' ? `OriginClaim 未绑定过渡窗（originClaimUnboundWindow）已命中 ${String(problem.count ?? 1)} 次${problem.detail !== undefined ? `（${problem.detail}）` : ''}；关窗前请定位并清理仍走 v1 未绑定签名的调用方`
+  : problem.code === 'host-package-version-mismatch' ? `全局宿主包 ${problem.title ?? '@deepseek-ai/dsh'} 磁盘版本与运行中宿主不一致（${problem.detail ?? ''}），可能导致 run_code 报 bootstrap protocol mismatch；只读检测不会自动回装，请按回装命令对齐版本`
+  : problem.code === 'session-log-oversized' ? `会话 ${whoOf(problem)} 日志过大（${problem.detail ?? `${String(problem.count ?? 0)} MiB`}），长期加载会推高宿主 V8 堆内存并引发 OOM`
+  : problem.code === 'session-log-total-oversized' ? `宿主已加载会话日志总量过高（${problem.detail ?? `${String(problem.count ?? 0)} MiB`}），多个中型长活会话叠加会推高宿主 V8 堆内存并引发 OOM`
+  : problem.code === 'orphan-subprocess-scopes' ? `已退出的宿主 ${problem.title ?? ''} 遗留了 ${String(problem.count ?? 0)} 个 run_code 子进程 scope（${problem.detail ?? ''}）；只读检测不会自动清理，请确认无会话在用后人工处理`
   : problem.code === 'router-turn-failed' ? `总工会话 ${whoOf(problem)} 上一回合失败（${problem.detail ?? '未知原因'}），需求在等它判断；常见原因是模型额度用完或服务中断`
   : problem.code === 'mcp-no-seat' ? `团队 MCP 服务器 ${problem.title ?? ''} 还用不了：团队里还没有带席位 id 的成员，市场只给名册里的席位发令牌`
   : problem.code === 'mcp-token-unavailable' ? `团队 MCP 服务器 ${problem.title ?? ''} 换不到席位令牌，成员对它的调用会失败：${problem.detail ?? ''}`
@@ -172,10 +199,16 @@ export class HealthReminders {
     private readonly at: () => string,
     private readonly observer?: HealthObserver,
     private readonly dedup?: HealthDedupOptions,
+    private readonly holdStore?: HealthHoldOptions,
   ) {}
 
+  /** Eagerly load persisted observer/dedup/hold state on host start so upgrade-bootstrapped holds are persisted immediately (#1410). */
+  hydrate(): void {
+    this.load()
+  }
+
   /** One look: rebuild the pairing from the open cards, take back what went away, raise cards for what is new. */
-  /** Read the kept observer hours once; a broken store starts empty rather than failing the look. */
+  /** Read the kept observer hours, dedup rows, and hold-off windows once; a broken store starts empty rather than failing the look. */
   private load(): void {
     if (this.loaded) return
     this.loaded = true
@@ -200,6 +233,14 @@ export class HealthReminders {
         }
       }
     } catch { /* start empty */ }
+    try {
+      for (const row of this.holdStore?.persist?.load() ?? []) {
+        if (typeof row.key === 'string' && row.key !== '' && Number.isFinite(row.until)) {
+          const prev = this.held.get(row.key)
+          if (prev === undefined || row.until > prev.until) this.held.set(row.key, { until: row.until })
+        }
+      }
+    } catch { /* start empty */ }
   }
 
   /** Keep the observer hours; a failed write leaves them in memory for this run. */
@@ -212,10 +253,17 @@ export class HealthReminders {
     try { this.dedup?.persist?.save(this.dedupRecords()) } catch { /* memory still holds them */ }
   }
 
+  /** Keep decided/observer-acted hold-off windows across restarts (#1410); a failed write leaves them in memory for this run. */
+  private saveHolds(): void {
+    try { this.holdStore?.persist?.save(this.activeHolds()) } catch { /* memory still holds them */ }
+  }
+
   tick(problems: readonly HealthProblem[], now: number): void {
     this.load()
     const before = JSON.stringify(this.observerHolds())
     const beforeDedup = JSON.stringify(this.dedupRecords())
+    const beforeHolds = JSON.stringify(this.activeHolds())
+    for (const [key, hold] of [...this.held]) if (now >= hold.until) this.held.delete(key)
     // A restart empties the map: the open cards say which problems still have a card (the key rides in reason).
     if (this.open.size === 0) for (const card of this.openCards()) if (card.reason !== undefined) this.open.set(card.reason, card.id)
     const keys = new Set(problems.map(problemKey))
@@ -315,10 +363,14 @@ export class HealthReminders {
     }
     if (JSON.stringify(this.observerHolds()) !== before) this.save()
     if (JSON.stringify(this.dedupRecords()) !== beforeDedup) this.saveDedup()
+    if (JSON.stringify(this.activeHolds()) !== beforeHolds) this.saveHolds()
   }
 
   /** Deduplicated `receipt-unsettled` alert records, for state inspection and tests (#1022). */
   dedupRecords(): ReadonlyArray<ReceiptUnsettledDedupRow> { return [...this.deliveredDedup.values()] }
+
+  /** Active decided/observer-acted hold-off windows, for persistence and tests (#1410). */
+  activeHolds(): ReadonlyArray<HealthHoldRow> { return [...this.held].map(([key, hold]) => ({ key, until: hold.until })) }
 
   /**
    * The observer filed a request or raised a card (R7a): each problem it was told about whose token the text carries is
@@ -333,19 +385,30 @@ export class HealthReminders {
       this.held.set(key, { until: at + HOLD_OTHER_MS })
       changed = true
     }
-    if (changed) this.save()
+    if (changed) {
+      this.save()
+      this.saveHolds()
+    }
   }
 
   /** The problems the observer holds now, for the state and tests. */
   observerHolds(): ReadonlyArray<{ key: string; observer: string; since: number }> { return [...this.pending].map(([key, told]) => ({ key, ...told })) }
 
-  /** The owner decided a reminder: hold its problem off, a day for 忽略, an hour otherwise. */
-  decided(cardId: string, chosen: string, at: number): void {
+  /** The owner decided a reminder: hold its problem off, a day for 忽略, an hour otherwise; persists across restarts (#1410). */
+  decided(cardId: string, chosen: string, at: number, fallbackKey?: string): void {
+    this.load()
+    if (this.open.size === 0) for (const card of this.openCards()) if (card.reason !== undefined) this.open.set(card.reason, card.id)
+    let matchedKey: string | undefined
     for (const [key, id] of [...this.open]) {
       if (id !== cardId) continue
       this.open.delete(key)
-      this.held.set(key, { until: at + (chosen.includes('忽略') ? HOLD_IGNORE_MS : HOLD_OTHER_MS) })
-      return
+      matchedKey = key
+      break
     }
+    const key = matchedKey ?? (fallbackKey !== undefined && fallbackKey !== '' ? fallbackKey : undefined)
+    if (key === undefined) return
+    if (this.pending.delete(key)) this.save()
+    this.held.set(key, { until: at + (chosen.includes('忽略') ? HOLD_IGNORE_MS : HOLD_OTHER_MS) })
+    this.saveHolds()
   }
 }

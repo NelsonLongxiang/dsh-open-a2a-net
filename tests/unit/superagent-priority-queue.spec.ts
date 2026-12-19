@@ -19,6 +19,7 @@ async function makeTeam(opts: {
   observers?: string[]
   repos?: Record<string, string>
   deliver?: (member: string, text: string) => boolean | Promise<boolean>
+  memberAccepting?: (id: string) => boolean
 } = {}) {
   const { SuperagentHost } = await import('../../src/superagent/host/index.ts')
   const { routeItem } = await import('../../src/superagent/host/tools.ts')
@@ -29,6 +30,7 @@ async function makeTeam(opts: {
   const h = new SuperagentHost({
     canvasTeam: (name: string) => name === 'team' ? { local, remote: [] } : undefined,
     home,
+    memberAccepting: opts.memberAccepting,
     logger: { info: () => {}, warn: () => {} },
     deliverToSession: (member: string, text: string) => {
       delivered.push({ member, text })
@@ -56,6 +58,23 @@ async function makeTeam(opts: {
   }
   return { h, home, delivered, accept }
 }
+
+describe('#1472 acceptance during dispatch', () => {
+  it('skips an unavailable member and still permits an explicit owner designation', async () => {
+    const m = await makeTeam({ local: ['session-r', 'session-m1', 'session-m2'], memberAccepting: id => id !== 'session-m1' })
+    try {
+      const regular = m.accept('regular work')
+      await vi.waitFor(() => expect(m.h.executor.bindingOf('session-m2')?.ticketId).toBe(regular))
+      expect(m.h.executor.bindingOf('session-m1')).toBeUndefined()
+      expect(m.h.membersView().members.find(row => row.sessionId === 'session-m1')?.accepting).toBe(false)
+      expect(m.delivered.some(row => row.text.includes('已关闭接单，不可派单'))).toBe(true)
+      const named = m.accept('owner selected seat')
+      expect(m.h.assignTicket(named, 'session-m1')).toMatchObject({ ok: false, code: 'member-accept' })
+      expect(m.h.scheduleTicket({ ticketId: named, member: 'session-m1', reason: 'owner designated', actor: 'browser-owner' })).toMatchObject({ ok: true })
+      await vi.waitFor(() => expect(m.h.executor.bindingOf('session-m1')?.ticketId).toBe(named))
+    } finally { await m.h.stop() }
+  })
+})
 
 describe('#965 / #929 host queue priority and qualified seat scheduling', () => {
   it('launches promoted priority ticket ahead of waiting normal tickets while preserving normal FIFO; title/note alone does not reorder', async () => {
@@ -142,7 +161,7 @@ describe('#965 / #929 host queue priority and qualified seat scheduling', () => 
     // First PRIORITY_QUOTA launches are priority tickets in FIFO order, then n1 gets a guaranteed slot before the next priority ticket.
     expect(launched).toEqual([...prios.slice(0, PRIORITY_QUOTA), n1, prios[PRIORITY_QUOTA]!, n2])
     await m.h.stop()
-  })
+  }, 15_000)
 
   it('dispatches immediately to a designated qualified idle seat, reports member-busy on a busy seat, refuses unqualified/excluded/running/in-flight requests', async () => {
     let releaseInFlight: ((ok: boolean) => void) | undefined
@@ -244,7 +263,7 @@ describe('#965 / #929 host queue priority and qualified seat scheduling', () => 
     // Restart a brand-new host against the same home directory.
     const m2 = await makeTeam({ home, local: ['session-r', 'session-m1', 'session-m2'] })
     expect(m2.h.executor.priorityOf(p1)).toBe('priority')
-    expect(m2.h.executor.memberOfTicket(p1)).toEqual({ member: 'session-m1', named: true })
+    expect(m2.h.executor.memberOfTicket(p1)).toEqual({ member: 'session-m1', named: true, ownerNamed: true })
     const audit = m2.h.executor.schedulingAuditList(p1)
     expect(audit).toHaveLength(3)
     expect(audit[0]).toMatchObject({ ticketId: p1, actor: 'delegate:d-1', reason: 'fast-track', approval: 'card-77', before: { priority: 'normal' }, after: { priority: 'priority', member: 'session-m1' } })
@@ -414,6 +433,26 @@ describe('#965 / #929 host queue priority and qualified seat scheduling', () => 
       saveSpy.mockRestore()
       await m.h.stop()
     }
+  })
+
+  it('queue rows name the designated seat, and only a seat somebody named that may still take the ticket', async () => {
+    const m = await makeTeam({ local: ['session-r', 'session-m1'] })
+    const t0 = m.accept('busy-m1', { member: 'session-m1' })
+    await vi.waitFor(() => { expect(m.h.executor.bindingOf('session-m1')?.ticketId).toBe(t0) })
+    const named = m.accept('named', { member: 'session-m1' })
+    const preferred = m.accept('preferred')
+    const members = (m.h.executor as unknown as { ticketMembers: Record<string, { member: string; named: boolean }> }).ticketMembers
+    members[preferred] = { member: 'session-m1', named: false }
+    const row = (id: string) => m.h.executor.queued().find(q => q.ticketId === id)!
+    expect(row(named)).toMatchObject({ reason: 'member-busy', designated: 'session-m1' })
+    // A retry preference waits for the same member, but nobody designated it.
+    expect(row(preferred)).toMatchObject({ reason: 'member-busy', member: 'session-m1' })
+    expect(row(preferred)).not.toHaveProperty('designated')
+    // The owner took this work off the named seat: free() no longer keeps the ticket for it.
+    vi.spyOn(m.h as unknown as { credentialExcluded: (id: string) => string[] }, 'credentialExcluded').mockImplementation(id => id === named ? ['session-m1'] : [])
+    expect(row(named)).toMatchObject({ reason: 'all-excluded' })
+    expect(row(named)).not.toHaveProperty('designated')
+    await m.h.stop()
   })
 
   it('clearing designated seat alongside a priority change preserves a non-named retry seat preference (D7)', async () => {

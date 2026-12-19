@@ -68,6 +68,5 @@ export function cardText(n: WorldNode, remoteRows: ReadonlyArray<RemoteTeamRow>,
   // verbatim; then only the suffixes remain.
   const base = desc !== '' ? desc : handle === title ? '' : n.team
   const suffix = (n.memberships.length > 1 ? ` · 跨队×${n.memberships.length}` : '')
-    + (n.teams !== undefined && n.teams.length > 0 ? ` · 网络队×${n.teams.length}` : '')
   return { title, sub: base + suffix, tip: desc !== '' ? `${handle}\n${desc}` : handle }
 }

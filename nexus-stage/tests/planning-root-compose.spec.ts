@@ -21,14 +21,13 @@ const sessions = [
 const facts = (teams: PlanningTeam[], peerOrg?: PlanningInput['peerOrg']) => ({ teams, sessions, ...(peerOrg !== undefined ? { peerOrg } : {}) })
 
 describe('canCompose: every reason comes before any write', () => {
-  const teams = [team('A'), team('B'), team('Plain', { superagentTeam: undefined }), team('R', { root: true, children: [{ ref: ref('C'), label: 'C', slots: 2, open: 0, state: 'ready' }] }), team('C'), team('Ros', { kind: 'roster' }), team('NoRef', { id: undefined })]
+  const teams = [team('A'), team('B'), team('Plain', { superagentTeam: undefined }), team('R', { root: true, children: [{ ref: ref('C'), label: 'C', slots: 2, open: 0, state: 'ready' }] }), team('C'), team('NoRef', { id: undefined })]
   const reason = (selected: string[], peerOrg?: PlanningInput['peerOrg']) => { const out = canCompose(selected, facts(teams, peerOrg)); return out.ok ? 'ok' : `${out.frame ?? ''}|${out.reason}` }
   it('names the concrete problem and the frame', () => {
     expect(reason(['A'])).toContain('至少 2 个团队框')
     expect(reason(['A', 'Gone'])).toMatch(/^Gone\|.*已不在画布上/)
     expect(reason(['A', 'R'])).toMatch(/^R\|.*已是 root 团队/)
     expect(reason(['A', 'Plain'])).toMatch(/^Plain\|.*不是接单的 superagent 团队/)
-    expect(reason(['A', 'Ros'])).toMatch(/^Ros\|.*不是接单的 superagent 团队/)
     expect(reason(['A', 'NoRef'])).toMatch(/^NoRef\|.*没有画布地址/)
     expect(reason(['A', 'C'])).toMatch(/^C\|.*已是 root「R」的子团队/)
     expect(reason(['A', 'B'])).toBe('ok')

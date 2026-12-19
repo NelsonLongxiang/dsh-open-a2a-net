@@ -49,10 +49,15 @@ describe('receiptSource and projectResultBody', () => {
 })
 
 describe('OutboundResults', () => {
-  it('stores a complete body in 0o600 files and reads it back as ready after a restart', () => {
+  it('stores a complete body in regular files and reads it back as ready after a restart', () => {
     const t = store()
     expect(t.s.register(cred(wire(formatReceipt(TASK, 'ok', { outcome: 'completed' }))))).toBe('stored')
-    for (const p of [t.paths.indexPath, t.paths.bodyPath]) expect(statSync(p).mode & 0o777).toBe(0o600)
+    for (const path of [t.paths.indexPath, t.paths.bodyPath]) {
+      const stat = statSync(path)
+      expect(stat.isFile()).toBe(true)
+      // Node's Windows mode projection is not an ACL check; Windows ACLs are not verified here.
+      if (process.platform !== 'win32') expect(stat.mode & 0o777).toBe(0o600)
+    }
     expect(t.reopen().view('t1', TASK)).toMatchObject({ status: 'ready', hasBody: true, outcome: 'completed', sourceCompleteness: 'complete' })
     expect(t.s.view('t1', 'other')).toBeUndefined()
     expect(t.s.view('t2', TASK)).toBeUndefined()

@@ -6,14 +6,16 @@
 import { describe, expect, it, vi } from 'vitest'
 import { createPlanningView, workLabel, type PlanningInput } from '../src/planning-view.ts'
 
+// A card needs a canvas team.
+const teams = [{ name: 'ops', team: 't/canvas/ops', members: ['a', 'b', 'c'].map(id => ({ id })) }]
 function board(sessions: PlanningInput['sessions']) {
   const v = createPlanningView({ onDirty: vi.fn(), onLampClick: vi.fn(), onCanvasAction: async () => true })
   document.body.appendChild(v.root)
-  v.reconcile({ sessions, teams: [], peerCount: 0 })
+  v.reconcile({ sessions, teams, peerCount: 0 })
   const card = (id: string): HTMLElement => v.root.querySelector<HTMLElement>(`.p-node[data-id="${id}"]`)!
   return { v, card }
 }
-const row = (id: string, extra: Record<string, unknown>) => ({ id, label: id.toUpperCase(), team: `t/${id}`, joined: true, live: true, teams: ['t/ops'], ...extra })
+const row = (id: string, extra: Record<string, unknown>) => ({ id, label: id.toUpperCase(), team: `t/${id}`, joined: true, live: true, ...extra })
 
 describe('node work status chip', () => {
   it('workLabel: working / idle, the queue when non-zero, nothing without a reported status', () => {
@@ -35,9 +37,9 @@ describe('node work status chip', () => {
 
   it('updates on the next poll and never shows a status on a cold node', () => {
     const { v, card } = board([row('a', { status: 'running', queued: 1 })])
-    v.reconcile({ sessions: [row('a', { status: 'idle', queued: 0 })], teams: [], peerCount: 0 })
+    v.reconcile({ sessions: [row('a', { status: 'idle', queued: 0 })], teams, peerCount: 0 })
     expect(card('a').querySelector('.work')?.textContent).toBe('空闲')
-    v.reconcile({ sessions: [row('a', { live: false, status: 'running', queued: 4 })], teams: [], peerCount: 0 })
+    v.reconcile({ sessions: [row('a', { live: false, status: 'running', queued: 4 })], teams, peerCount: 0 })
     expect(card('a').querySelector('.work')?.textContent).toBe('')
     expect(card('a').classList.contains('is-working')).toBe(false)
   })

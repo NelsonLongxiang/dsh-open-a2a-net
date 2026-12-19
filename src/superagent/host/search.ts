@@ -25,12 +25,13 @@ import { agentLedEnd, clip, TEXT_CAP, presetRefusal, notTakenText, OTHER_TICKETS
 import type { SuperagentHostDeps, PersonMessage, WorkbenchVia } from './deps.ts'
 
 /**
- * The team page's 搜索 (upstream's search): a person looks for a request, a thread or a ticket by words, an id, a link
- * or a #number. This team's records only (the page names the team it is showing).
+ * The team page's 搜索 (upstream's search): a person looks for a request, a thread, a ticket, or a decision card by
+ * words, an id, a link or a #number. This team's records only (the page names the team it is showing).
  * @param query - what the person typed, already trimmed.
+ * @param decisions - optional decision book so team search also finds decision cards and supersede lineage (#1125).
  * @returns the matching items, newest activity first, at most 30.
  */
-export function searchTeam(store: JsonRepositories, query: string): Record<string, unknown> {
+export function searchTeam(store: JsonRepositories, query: string, decisions?: DecisionBook): Record<string, unknown> {
   const q = query.trim()
   if (q === '') return { ok: true, results: [] }
   if (q.length > 200) return { ok: false, code: 'query', error: 'the search text is at most 200 characters' }
@@ -39,7 +40,7 @@ export function searchTeam(store: JsonRepositories, query: string): Record<strin
   const hash = /^#([0-9a-fA-F]{1,8})$/.exec(q)?.[1]?.toLowerCase()
   const has = (...texts: ReadonlyArray<string | undefined>): boolean => texts.some(text => text !== undefined && text.toLowerCase().includes(needle))
   const results: Array<Record<string, unknown>> = []
-  const push = (kind: 'request' | 'thread' | 'ticket', id: string, title: string, at: string | undefined, extra: Record<string, unknown>): void => {
+  const push = (kind: 'request' | 'thread' | 'ticket' | 'card', id: string, title: string, at: string | undefined, extra: Record<string, unknown>): void => {
     if (results.length >= 30 || results.some(row => row.kind === kind && row.id === id)) return
     results.push({ kind, id, title, ...(at !== undefined ? { at } : {}), ...extra })
   }
@@ -51,6 +52,28 @@ export function searchTeam(store: JsonRepositories, query: string): Record<strin
   for (const ticket of matchedTickets) {
     const thread = ticket.channels[0]?.thread
     push('ticket', ticket.id, ticket.title, ticket.updatedAt, { stage: ticket.ended !== undefined ? 'ended' : ticketStage(ticket).stage, thread })
+  }
+  if (decisions !== undefined && results.length < 30) {
+    const cards = decisions.list()
+    for (let i = cards.length - 1; i >= 0 && results.length < 30; i -= 1) {
+      const card = cards[i]!
+      const numbered = hash !== undefined && card.id.toLowerCase().endsWith(hash)
+      if (!numbered && !has(card.id, card.supersedes, card.supersededBy?.cardId, card.supersededBy?.reason, card.question, card.reason, card.decided?.text, card.withdrawn?.reason, card.relatedTicketId, card.ticketId)) continue
+      const state = card.supersededBy !== undefined ? 'superseded'
+        : card.withdrawn !== undefined ? 'withdrawn'
+        : card.decided !== undefined ? 'decided'
+        : 'open'
+      const at = card.supersededBy?.at ?? card.withdrawn?.at ?? card.decided?.at ?? card.at
+      const ticket = card.relatedTicketId ?? card.ticketId
+      push('card', card.id, clip(card.question, 120), at, {
+        state,
+        source: card.source,
+        ...(card.supersededBy !== undefined ? { supersededBy: card.supersededBy.cardId } : {}),
+        ...(card.supersedes !== undefined ? { supersedes: card.supersedes } : {}),
+        ...(card.decided !== undefined ? { decided: card.decided.text.split('\n')[0] } : {}),
+        ...(ticket !== undefined ? { ticket } : {}),
+      })
+    }
   }
   const ticketIdForThread = (threadId: string): string | undefined => store.tickets.findNewestId(t => t.channels.some(c => c.thread === threadId))
   const threads = results.length < 30 ? store.threads.list() : []

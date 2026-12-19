@@ -13,7 +13,7 @@ import type { FrameDragSnapshot, FrameGeom, SessionLite, TeamLite } from './worl
 /** Internal board gesture state; event handling stays in planning-view. */
 export type Gesture =
   | { readonly kind: 'none' }
-  | { readonly kind: 'node'; ids: readonly string[]; clicked: string; rosterOrigin?: string; last: { x: number; y: number }; moved: boolean; el: Element | null }
+  | { readonly kind: 'node'; ids: readonly string[]; clicked: string; last: { x: number; y: number }; moved: boolean; el: Element | null }
   | { readonly kind: 'frame'; name: string; snap: FrameDragSnapshot; origin: { x: number; y: number }; moved: boolean }
   | { readonly kind: 'frame-resize'; name: string; dir: string; startRect: FrameGeom; origin: { x: number; y: number }; moved: boolean }
   | { readonly kind: 'pan'; last: { x: number; y: number }; moved: boolean }
@@ -25,7 +25,7 @@ export interface PlanningSession extends SessionLite {
   preset?: string
 }
 export interface PlanningTeam extends TeamLite {
-  kind?: 'roster'; root?: boolean; children?: ReadonlyArray<import('./world.ts').RootChildRow>
+  root?: boolean; children?: ReadonlyArray<import('./world.ts').RootChildRow>
   /** #650: the team's canvas address `<zone>/canvas/<name>@<fp8>` (the form add-team takes); never derived from the frame name. */
   id?: string
   /** #650: a superagent team taking requests on this host (the card's canvasOrg marker of the same name). */

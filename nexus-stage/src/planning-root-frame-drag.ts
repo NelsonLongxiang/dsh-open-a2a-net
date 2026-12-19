@@ -16,7 +16,7 @@ export function createRootFrameDrag(d: RootFrameDragDeps) {
   let previewTarget: { name: string; rect: FrameGeom } | undefined
   const dragged = (name: string): DraggedFrameFacts | undefined => {
     const frame = d.compose.frame(name)
-    return frame === undefined ? undefined : { name, ref: frame.ref ?? '', root: frame.root, superagent: frame.superagentTeam === true && frame.roster !== true }
+    return frame === undefined ? undefined : { name, ref: frame.ref ?? '', root: frame.root, superagent: frame.superagentTeam === true }
   }
   const clear = (): void => { previewed?.leave(); previewed = undefined; previewTarget = undefined }
   const contains = (r: FrameGeom, point: { x: number; y: number }): boolean => point.x >= r.x && point.x <= r.x + r.w && point.y >= r.y && point.y <= r.y + r.h

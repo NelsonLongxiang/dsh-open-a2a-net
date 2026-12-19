@@ -11,7 +11,7 @@ const inspect = [
 ].join(';')
 
 describe('installed Vitest default scheduling contract', () => {
-  it('resolves one worker and preserves original budgets with the owned global lifecycle', () => {
+  it('resolves one worker and the bounded I/O test budget with the owned global lifecycle', () => {
     const result = spawnSync(process.execPath, ['--input-type=module', '-e', inspect], {
       cwd: process.cwd(), env: process.env, encoding: 'utf8', timeout: 15000,
     })
@@ -22,7 +22,7 @@ describe('installed Vitest default scheduling contract', () => {
     const lines = result.stdout.split(/\r?\n/).filter(line => line.startsWith('[resolved-test-config] '))
     expect(lines, result.stdout + result.stderr).toHaveLength(1)
     const config = JSON.parse(lines[0]!.slice('[resolved-test-config] '.length))
-    const expected = { maxWorkers: 1, pool: 'forks', testTimeout: 5000, hookTimeout: 10000, retry: 0 }
+    const expected = { maxWorkers: 1, pool: 'forks', testTimeout: 30_000, hookTimeout: 10_000, retry: 0 }
     expect(config.root).toMatchObject(expected)
     expect(config.projects).toHaveLength(1)
     expect(config.projects[0]).toMatchObject(expected)

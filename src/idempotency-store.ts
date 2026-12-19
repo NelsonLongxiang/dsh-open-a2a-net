@@ -240,19 +240,30 @@ export class IdempotencyStore {
   /**
    * Read-only aggregate for the observability surfaces (state route /
    * a2a_status, 0.5.36): window occupancy, outcome split, and the
-   * cumulative claim-verdict counters. Never throws; the only write it may
-   * perform is the shared lazy TTL prune.
+   * cumulative claim-verdict counters. Never throws.
+   *
+   * #1162: this reports as-of-now numbers WITHOUT pruning. It used to call the
+   * shared lazy TTL prune, which deletes expired rows and — when anything was
+   * removed — rewrites the whole file. That made `network/status` a write: one
+   * call after any record aged past the TTL rewrote the store, which the
+   * read-only action ruling (7478635431) forbids. The prune still runs on every
+   * real entry point (claim / settle lookups), so expired rows are reclaimed
+   * exactly as before; a reader simply stops counting them one pass earlier.
    */
   stats(): IdempotencyStats {
-    this.prune(this.now())
+    const now = this.now()
     let pending = 0
     let settled = 0
+    let live = 0
     for (const row of this.rows.values()) {
+      // Expired rows are excluded from the window the same way prune() would drop them.
+      if (now - row.at > this.ttlMs) continue
+      live += 1
       if (row.outcome === undefined) pending += 1
       else settled += 1
     }
     return {
-      window: this.rows.size,
+      window: live,
       cap: this.cap,
       pending,
       settled,

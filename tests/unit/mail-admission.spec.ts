@@ -54,7 +54,7 @@ describe('p1-mail-admission', () => {
   it('the recheck judges a remote CLI on its operator link and pinned home only (no online/signer proof needed)', () => {
     const REMOTE = 'ops-cli/a1b2c3d4e5f60799'
     const records = (over: Partial<AdmissionRecords> = {}): AdmissionRecords => ({
-      zone: 'dsh', teamScopeRouting: true, id8: (id: string) => id.slice(-8), canvasTeamOf: (n: string) => `dsh/canvas/${n}`,
+      zone: 'dsh', teamScope: true, id8: (id: string) => id.slice(-8), canvasTeamOf: (n: string) => `dsh/canvas/${n}`,
       memberships: () => [], joined: () => [], canvasNames: () => ['ops'], canvasTeamsOf: () => [], canvasMembersOf: () => [],
       canvasRemoteMembersOf: () => [REMOTE], peerOrgs: () => [], liveNodeIds: () => [], cliDeposited: () => false, cliHomeOf: () => 'http://home.test',
       ...over,
@@ -64,7 +64,7 @@ describe('p1-mail-admission', () => {
     expect(recheckCallerAdmission(records({ cliHomeOf: () => undefined }), REMOTE, HANDLE, false)).toMatchObject({ ok: false })
     // A locally deposited CLI is the host's own fact (cli-deposit), not a remote ref; scope off admits everything as scope-off.
     expect(recheckCallerAdmission(records({ cliDeposited: () => true }), REMOTE, HANDLE, false)).toMatchObject({ ok: true, rule: 'cli-deposit' })
-    expect(recheckCallerAdmission(records({ teamScopeRouting: false }), REMOTE, HANDLE, false)).toMatchObject({ ok: true, rule: 'scope-off' })
+    expect(recheckCallerAdmission(records({ teamScope: false }), REMOTE, HANDLE, false)).toMatchObject({ ok: true, rule: 'scope-off' })
   })
 
   it('the CLI signs the same bytes the host verifies', () => {

@@ -32,10 +32,21 @@ export interface SuperagentHostDeps {
   readonly home: string
   /** Whether a local session is loaded and on the network, so the host can put a card into it (reliability R6). */
   readonly sessionLoaded?: (sessionId: string) => boolean
+  /** #1410: whether a local session is excluded from automatic wake (`wakeExcludeSessions`); intentionally cold seats do not raise not-loaded health cards. */
+  readonly sessionWakeExcluded?: (sessionId: string) => boolean
   /** Whether the host has finished waking its sessions after starting: before that, one not loaded yet is no problem. */
   readonly bootSettled?: () => boolean
   /** #961 S1: when true, role & rule definitions live in the resident system-prompt section, so ticket cards omit repeated role/rule lines. Default false. */
   readonly teamRoleInPrompt?: boolean
+  /**
+   * #961 S2: whether the resident section can be relied on for this session right now (the resolver's status is not `unavailable`).
+   * A ticket card drops its role/rule lines only when `teamRoleInPrompt` is true AND this says true; absent, or false (the section
+   * failed to render, the session has no team role there), the card keeps its own lines. It proves the host can render the section,
+   * not that a given model step received it: that is the S2a measurement.
+   */
+  readonly teamRoleResident?: (sessionId: string) => boolean
+  /** #961 S2a: notified whenever `teamRoleInPrompt` is on and a card falls back to keeping its role/rule lines. */
+  readonly onTeamRoleFallback?: (sessionId: string) => void
   /** A local session's workspace directory, where a ticket's prepare command runs (reliability R1). */
   readonly workspaceOf?: (sessionId: string) => string | undefined
   /** Runs a prepare command; tests replace it. */
@@ -50,6 +61,13 @@ export interface SuperagentHostDeps {
   readonly hasTool?: (sessionId: string, name: string) => boolean
   /** Staffing changes (S1a): a team's confirmation card for a change was decided. */
   readonly staffingDecided?: (changeId: string, team: import('./index.ts').SuperagentHost, confirmed: boolean) => void
+  /** #903 P0 card: what the host asks of the node's blueprint cards when the browser owner decides one. */
+  readonly blueprintCards?: {
+    claim(blueprint: string, card: string): { readonly ok: true; readonly entry: { readonly hash: string } } | { readonly ok: false; readonly code: string; readonly error: string }
+    release(blueprint: string, card: string): void
+    run(blueprint: string, card: string, via: string): Promise<void>
+    declined(blueprint: string, card: string): void
+  }
   /** superagent-team-mcp: the HTTP exchange with a team's MCP server (fetch by default; a stub in tests). */
   readonly mcpTransport?: import('./team-mcp.ts').McpTransport
   /** The node's identity at the market, for seat-token exchanges signed with the node key (owner 2026-11-13). */
@@ -64,6 +82,14 @@ export interface SuperagentHostDeps {
   readonly sessionTools?: (sessionId: string) => readonly string[] | undefined
   /** Make the team's ygl-trees project in the team workspace (design Y1c); idempotent. */
   readonly ensureYglProject?: (name: string) => void
+  /** The team's own ygl-trees workspace directory (default `teamYglHome()`, #1241). */
+  readonly yglHome?: string
+  /**
+   * #1308: how many days an ended ticket, decision, trigger or outbox row stays in the team's state document before it is
+   * moved to the per-day archive. `0` switches the cut off (the document then only grows, as before). Absent leaves the
+   * document alone too; the plugin passes the configured value.
+   */
+  readonly stateKeepDays?: number
   /** What the installed ygl-trees can do (design Y1d/Y1e); unknown when absent. */
   readonly yglCapabilities?: () => import('./ygl-home.ts').YglCapabilities
   /**
@@ -71,6 +97,16 @@ export interface SuperagentHostDeps {
    * no card goes out with steps the version would change. Absent: ready.
    */
   readonly yglReady?: () => boolean
+  /** #64: inbound OriginClaim forms by source on this host; returned by `state()` only when `originClaim` is named. */
+  readonly originClaimSources?: () => import('../../origin-claim-meter.ts').OriginClaimReading
+  /** #64 step 2 pre-close: unified `originClaimUnboundWindow` hit counter & health reading written into state and health(). */
+  readonly originClaimUnboundWindow?: () => import('../../window-measure.ts').OriginClaimUnboundWindowReading
+  /** #1442: read-only check comparing the running `@deepseek-ai/dsh` host against the global package on disk. */
+  readonly hostPackageDrift?: () => import('./host-package-drift.ts').HostPackageDriftReading
+  /** #990: read-only session log size health snapshot (`statSync` only) for oversized-log alerts and wake-block visibility. */
+  readonly sessionLogHealth?: () => import('./session-log-health.ts').SessionLogHealthSnapshot
+  /** #1447: read-only check for `dsh-subprocess-<pid>-*` scopes whose parent host is gone. Report only. */
+  readonly orphanSubprocess?: () => import('./orphan-subprocess.ts').OrphanSubprocessReading
   /** The task ledger's state of a request the team identity received (owner ruling 2026-11-18: one book for receipts owed). */
   readonly receiptLedger?: (task: string) => import('./receipts.ts').LedgerOwed
   /** Where a request this team sent stands in the same book: still owed, dead-lettered, archived, or unknown. Archived and dead ones raise no `receipt-unsettled` health problem. */
@@ -89,7 +125,8 @@ export interface SuperagentHostDeps {
   readonly canvasTaken?: (canvas: string, self: SuperagentHost) => boolean
   readonly logger: { info(format: string, ...args: unknown[]): void; warn(format: string, ...args: unknown[]): void }
   /** Put text into a live local session as a follow-up; false when the session is not live here. Returning `{ ok, messageId }` binds the host-issued message id to the run at claim time (#965 T08). */
-  readonly deliverToSession: (sessionId: string, text: string, meta?: { readonly ticketId: string; readonly run?: string; readonly kind: 'assign' | 'input' | 'stop' }) => boolean | { readonly ok: boolean; readonly messageId?: string }
+  readonly memberAccepting?: (id: string) => boolean
+  readonly deliverToSession: (sessionId: string, text: string, meta?: { readonly ticketId: string; readonly run?: string; readonly kind: 'assign' | 'input' | 'stop' }, options?: { /** #1252: the same text may be handed over again; keep at most one waiting copy. */ readonly oncePending?: boolean }) => boolean | { readonly ok: boolean; readonly messageId?: string }
   /** #965 T08 Rule A: optional host-side cleanup verifier (overrides default local worktree inspection; fail-closed when false or absent with no captured local workspace). */
   readonly verifyCleanup?: (input: { readonly ticketId: string; readonly assignmentId: string; readonly run: string; readonly member: string; readonly workspace?: string; readonly worktreeName: string }) => { readonly verified: boolean; readonly reason?: string; readonly checkedAt?: string }
   readonly peerTeamAddress?: (canvas: string) => string
@@ -99,8 +136,45 @@ export interface SuperagentHostDeps {
   readonly peerDeliveryStatus?: (sessionId: string, message: import('./peer-channel.ts').PeerMessage, binding: string) => import('./peer-channel.ts').PeerMessageStatus
   /** Stop a session's running turn; true when one was running. */
   readonly cancelTurn?: (sessionId: string) => boolean
+  /**
+   * #931 R1c: a local session's host log, projected into turns (#931 R1a), for the observer's `kind: 'context'` read;
+   * undefined when this host cannot read that session's log. Absent here, every context read answers `no-log`.
+   */
+  readonly sessionTurns?: (sessionId: string) => readonly import('../../session-transcript.ts').TranscriptTurn[] | undefined
+  /** #990: bounded tail turn projection so observer context reads never duplicate multi-hundred-MiB full session history. */
+  readonly sessionRecentTurns?: (sessionId: string, options: { readonly maxTurns: number; readonly includeText: boolean }) => import('../../session-transcript.ts').RecentTranscriptProjection | undefined
+  /** #931: whether the host has marked a local session as holding content from outside this host. */
+  readonly externalMarkOf?: (sessionId: string) => boolean
+  /** #931 5d: marks a local session as holding content from outside this host (a line from an assistant that holds some). */
+  readonly markExternal?: (sessionId: string) => void
+  /** #931 5d: puts a message into a loaded session, into its running turn or queued for the next. Absent: `session prompt` is not available. */
+  readonly seatPrompt?: (sessionId: string, message: import('@deepseek-ai/dsh-llm').UserMessage, mode: 'steer' | 'queue') => import('./assistant-session.ts').SeatDelivery
+  /** #931 R1c: raw source kinds that are an agent's, never the owner's; absent, every user line reads as the owner's (redacted). */
+  readonly observerContextAgentKinds?: ReadonlySet<string>
   /** What a session's ended turn left: whether its shell jobs have ended, and its last words. */
   readonly memberTurn?: (sessionId: string) => MemberTurn | undefined
+  /** #931 R2b: writes the owner-delegate audit row of an `a2a_user` call; false or absent refuses the call. */
+  readonly assistantUserAudit?: (row: import('./assistant-user.ts').AssistantUserAudit) => boolean
+  /** #931 R2c: reads the node's audit for the rows `match` keeps, newest first (the `a2a_user` calls one team's panel lists). */
+  readonly assistantAuditRead?: (match: (row: import('./owner-delegate.ts').OwnerDelegateAuditEntry) => boolean, limit: number) => readonly import('./owner-delegate.ts').OwnerDelegateAuditEntry[]
+  /** #931 R3c: optional ygl evidence probe for `FOCUS` when `TeamSettings.goal.node` is set. Absent or failing degrades to `ygl-skipped`. */
+  readonly yglEvidenceProbe?: import('./assistant-events-runner.ts').YglEvidenceProbe
+  /** #931 R3c: optional timeout (ms) for async `yglEvidenceProbe`. */
+  readonly yglProbeTimeoutMs?: number
+  /** #931 R3e: optional post-hoc verification/review signals for the assistant self-scorecard; absent layers stay explicitly `unavailable`. */
+  readonly scorecardSignals?: () => {
+    readonly reviewedCount?: number
+    readonly adoptedCount?: number
+    readonly interruptedGoodDirectionCount?: number
+    readonly checkedCount?: number
+    readonly falseCompletionCount?: number
+  } | undefined
+  /** #931 R1e: a loaded session's waiting messages, queued for its next turn and steered into this one; undefined when unread. */
+  readonly seatQueues?: (sessionId: string) => { readonly queued: number; readonly steered: number } | undefined
+  /** #931 R1e: the reason kind of a loaded session's newest finished turn. */
+  readonly sessionStopReason?: (sessionId: string) => string | undefined
+  /** #931 R1e: the prompt-templates plugin's metadata about one seat (lesson counts, active cards, interventions). */
+  readonly seatNotes?: (sessionId: string) => import('./self-check-read.ts').SeatNotes
   /** The person's own message a session's turn answers, if that is what it answers (design D11). */
   readonly personMessage?: (sessionId: string) => PersonMessage | undefined
   /** #967 G2/G3: opt-in content-hash-bound structured owner consent gate (default false). */

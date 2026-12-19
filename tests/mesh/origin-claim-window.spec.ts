@@ -23,6 +23,13 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { apply, Config as ConfigSchema, type Config } from '../../src/index.ts'
 
+// The superagent case boots a team host: keep it off this machine's ygl-trees, as the other host specs do.
+vi.mock('../../src/superagent/host/ygl-home.ts', async importOriginal => {
+  const actual = await importOriginal<typeof import('../../src/superagent/host/ygl-home.ts')>()
+  return { ...actual, ensureTeamYglHome: async () => 'present', ensureTeamYglProject: async () => 'present',
+    startWhenYglKnown: (start: () => void, d: Parameters<typeof actual.startWhenYglKnown>[1]) => actual.startWhenYglKnown(start, { ...d, read: async () => '0.126.0' }) }
+})
+
 interface Mounted { ctx: Context; port: number; home: string; dispose: () => Promise<void> }
 
 class FakeAgentsService extends Service {
@@ -137,6 +144,26 @@ describe('M1 originClaimWindow pins', () => {
       const second = await postDirect(m.port)
       expect(second.routed).toBe(true)
       expect(await stateLegacy(m.port)).toBe(2)
+    } finally {
+      await m.dispose()
+    }
+  }, 20_000)
+
+  it('#64: envelope-less traffic is counted under the name it claims, and the team state returns it only when named', async () => {
+    const m = await mount({ originClaimWindow: true, superagent: true })
+    try {
+      const get = async (path: string): Promise<Record<string, any>> => await (await globalThis.fetch(`http://127.0.0.1:${String(m.port)}${path}`)).json() as Record<string, any>
+      const before = (await get('/__dsh_a2a/state')).originClaimSources
+      expect(before).toMatchObject({ sources: [], uncountable: [], dropped: 0 })
+      expect((await postDirect(m.port)).routed).toBe(true)
+      expect((await postDirect(m.port)).routed).toBe(true)
+      const reading = (await get('/__dsh_a2a/state')).originClaimSources
+      expect(reading.since).toBe(before.since)
+      expect(reading.sources).toEqual([expect.objectContaining({ source: 'session-0123456789abcdef', team: 'session-0123456789abcdef', verified: false, bound: 0, unbound: 0, noEnvelope: 2 })])
+      expect((await get('/__dsh_a2a/superagent?only=originClaim')).originClaim).toEqual(reading)
+      const whole = await get('/__dsh_a2a/superagent')
+      expect(whole).toHaveProperty('health')
+      expect(whole).not.toHaveProperty('originClaim')
     } finally {
       await m.dispose()
     }

@@ -46,13 +46,116 @@ export interface WindowMeasureView {
   readonly days: readonly WindowDay[]
 }
 
+export interface OriginClaimUnboundWindowHealth {
+  readonly code: 'origin-claim-unbound-window-hit' | 'origin-claim-unbound-window-ok' | 'origin-claim-unbound-window-closed'
+  readonly ok: boolean
+  readonly count: number
+  readonly zeroStreakDays: number
+  readonly persisted: boolean
+  readonly detail: string
+}
+
+/**
+ * #64 step 2 pre-close reading: unified hit counter + persisted UTC zero-streak evidence + health reading
+ * for `originClaimUnboundWindow` (exposed on both `/__dsh_a2a/state` and superagent state/health).
+ */
+export interface OriginClaimUnboundWindowReading {
+  readonly open: boolean
+  /** Accepted unbound-window hits in this host process (includes boundMiss fallbacks; never double-counted). */
+  readonly hits: number
+  /** Subset of in-process hits whose audience-bound form missed and fell back to unbound v1. */
+  readonly boundMissHits: number
+  /** Lower-bound sum of recorded unbound hits across buckets in the visible persisted UTC window (up to WINDOW_VIEW_DAYS), including hits recorded on invalid (restart/unclean) days. */
+  readonly windowHits: number
+  /** Lower-bound sum of recorded boundMiss hits across buckets in the visible persisted UTC window (up to WINDOW_VIEW_DAYS), including hits recorded on invalid (restart/unclean) days. */
+  readonly windowBoundMissHits: number
+  /** Consecutive whole UTC days before today with valid persisted zero counts across legacy/unbound/boundMiss. */
+  readonly zeroStreakDays: number
+  /** Whether the persisted UTC daily buckets are cleanly written to disk. */
+  readonly persisted: boolean
+  /** First UTC day measured. */
+  readonly since: string
+  /** ISO timestamp of the latest unbound-window hit (persisted across restarts), or null if none recorded. */
+  readonly lastHitAt: string | null
+  /** Health reading aligned with #1279 decision-push style: ok when 0 hits or closed, degraded when hits > 0 while open. */
+  readonly health: OriginClaimUnboundWindowHealth
+}
+
+/**
+ * Pure summary builder for `originClaimUnboundWindow`: never adds `boundMiss` on top of `unbound` (since
+ * `boundMiss` is a subset of `unbound`), never hides live in-process hits behind an `invalid` boot-day bucket,
+ * and never invents a zero streak when persisted evidence is missing or unpersisted.
+ */
+export function originClaimUnboundWindowReading(input: {
+  readonly open: boolean
+  readonly hits: number
+  readonly boundMissHits: number
+  readonly window: WindowMeasureView
+  readonly lastHitAt?: string | null
+}): OriginClaimUnboundWindowReading {
+  const hits = Number.isInteger(input.hits) && input.hits >= 0 ? input.hits : 0
+  const boundMissHits = Number.isInteger(input.boundMissHits) && input.boundMissHits >= 0 ? input.boundMissHits : 0
+  let windowHits = 0
+  let windowBoundMissHits = 0
+  for (const bucket of input.window.days) {
+    // Recorded counts on an `invalid` (restart/unclean) day are a lower bound — never hide observed hits as zero.
+    if (Number.isInteger(bucket.unbound) && bucket.unbound > 0) windowHits += bucket.unbound
+    if (Number.isInteger(bucket.boundMiss) && bucket.boundMiss > 0) windowBoundMissHits += bucket.boundMiss
+  }
+  const lastHitAt = typeof input.lastHitAt === 'string' && input.lastHitAt !== '' ? input.lastHitAt : null
+  const activeHits = Math.max(hits, windowHits)
+  const activeBoundMiss = Math.max(boundMissHits, windowBoundMissHits)
+  const health: OriginClaimUnboundWindowHealth = !input.open
+    ? {
+        code: 'origin-claim-unbound-window-closed',
+        ok: true,
+        count: 0,
+        zeroStreakDays: input.window.zeroStreakDays,
+        persisted: input.window.persisted,
+        detail: 'originClaimUnboundWindow is closed',
+      }
+    : activeHits > 0
+      ? {
+          code: 'origin-claim-unbound-window-hit',
+          ok: false,
+          count: activeHits,
+          zeroStreakDays: input.window.zeroStreakDays,
+          persisted: input.window.persisted,
+          detail: `processHits=${String(hits)}, windowHits=${String(windowHits)}, boundMiss=${String(activeBoundMiss)}, zeroStreakDays=${String(input.window.zeroStreakDays)}${lastHitAt !== null ? `, lastHitAt=${lastHitAt}` : ''}`,
+        }
+      : {
+          code: 'origin-claim-unbound-window-ok',
+          ok: true,
+          count: 0,
+          zeroStreakDays: input.window.zeroStreakDays,
+          persisted: input.window.persisted,
+          detail: `zero hits (zeroStreakDays=${String(input.window.zeroStreakDays)}, persisted=${String(input.window.persisted)})`,
+        }
+  return {
+    open: input.open,
+    hits,
+    boundMissHits,
+    windowHits,
+    windowBoundMissHits,
+    zeroStreakDays: input.window.zeroStreakDays,
+    persisted: input.window.persisted,
+    since: input.window.since,
+    lastHitAt,
+    health,
+  }
+}
+
 /** Buckets kept on disk and shown on the state face. */
 export const WINDOW_KEEP_DAYS = 30
 export const WINDOW_VIEW_DAYS = 14
 
 type Bucket = { legacy: number; unbound: number; boundMiss: number; invalid?: true }
 const DAY = /^\d{4}-\d{2}-\d{2}$/
+/** Maximum epoch milliseconds representable by JavaScript `Date` (`±8.64e15`). */
+const MAX_DATE_MS = 8_640_000_000_000_000
 const valid = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 0
+const validTimestamp = (v: unknown): v is number =>
+  typeof v === 'number' && Number.isFinite(v) && v > 0 && v <= MAX_DATE_MS && Number.isFinite(new Date(v).getTime())
 const dayOf = (ms: number): string => new Date(ms).toISOString().slice(0, 10)
 
 export class WindowMeasure {
@@ -61,6 +164,7 @@ export class WindowMeasure {
   private readonly runSince: string
   private dirty = false
   private clean = false
+  private lastUnboundAt: number | undefined
 
   /**
    * @param path - the JSON file (under the a2a home); a missing or unreadable file starts empty, never throws.
@@ -72,8 +176,15 @@ export class WindowMeasure {
     let previous: { since?: unknown; clean?: unknown; lastSeenAt?: unknown } | undefined
     try {
       if (existsSync(path)) {
-        const raw = JSON.parse(readFileSync(path, 'utf8')) as { days?: unknown; run?: unknown }
+        const raw = JSON.parse(readFileSync(path, 'utf8')) as { days?: unknown; run?: unknown; lastUnboundHitAt?: unknown }
         let damaged = 0
+        if (raw.lastUnboundHitAt !== undefined) {
+          if (validTimestamp(raw.lastUnboundHitAt)) {
+            this.lastUnboundAt = raw.lastUnboundHitAt
+          } else {
+            damaged++
+          }
+        }
         for (const row of Array.isArray(raw.days) ? raw.days as Array<Record<string, unknown>> : []) {
           if (row === null || typeof row !== 'object' || typeof row.day !== 'string' || !DAY.test(row.day)) { damaged++; continue }
           if (row.invalid === true || !valid(row.legacy) || !valid(row.unbound) || !valid(row.boundMiss)) {
@@ -119,11 +230,18 @@ export class WindowMeasure {
   }
 
   note(counter: WindowCounter): void {
-    const today = dayOf(this.now())
+    const nowMs = this.now()
+    const today = dayOf(nowMs)
     const bucket = this.days.get(today) ?? { legacy: 0, unbound: 0, boundMiss: 0 }
     bucket[counter] += 1
+    if (counter === 'unbound' && validTimestamp(nowMs)) this.lastUnboundAt = nowMs
     this.days.set(today, bucket)
     this.save()
+  }
+
+  /** ISO timestamp of the latest recorded `unbound` hit (persisted across restarts), or null when none has been recorded. */
+  lastUnboundHitAt(): string | null {
+    return validTimestamp(this.lastUnboundAt) ? new Date(this.lastUnboundAt).toISOString() : null
   }
 
   /** End of run: write anything left, then mark the run clean only if nothing is unwritten. */
@@ -154,7 +272,11 @@ export class WindowMeasure {
     try {
       mkdirSync(dirname(this.path), { recursive: true })
       const tmp = `${this.path}.${String(process.pid)}.tmp`
-      const body = { run: { since: this.runSince, clean: this.clean, lastSeenAt: this.now() }, days: keep.map(day => ({ day, ...this.days.get(day)! })) }
+      const body = {
+        run: { since: this.runSince, clean: this.clean, lastSeenAt: this.now() },
+        ...(this.lastUnboundAt !== undefined ? { lastUnboundHitAt: this.lastUnboundAt } : {}),
+        days: keep.map(day => ({ day, ...this.days.get(day)! })),
+      }
       writeFileSync(tmp, JSON.stringify(body), { mode: 0o600 })
       renameSync(tmp, this.path)
       this.dirty = false

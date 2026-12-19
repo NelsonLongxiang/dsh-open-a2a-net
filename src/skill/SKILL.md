@@ -134,8 +134,7 @@ renders the same data for humans.
   authenticated online CLI deposited on that home (`forwardDirect`, links on
   both sides; setup.md §3) — `a2a_route` from a session routes to peers itself.
 - No tool joins a team: a team is a canvas team that the owner composes on
-  the workbench board or through the team builder's blueprint (roster
-  self-join retired 2026-11-18).
+  the workbench board or through the team builder's blueprint.
 
 ## Details
 

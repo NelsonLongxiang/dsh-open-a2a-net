@@ -1,17 +1,12 @@
 // @vitest-environment node
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, it } from 'vitest'
 import { issueOwnerDelegate, revokeOwnerDelegate } from '../../src/superagent/host/owner-delegate.ts'
 import type { OwnerAction } from '../../src/superagent/host/owner-delegate-scope.ts'
 import { bootNode, tmpHome } from './harness.ts'
 
 // This fixture exercises the HTTP authorization path. An asynchronous workspace bootstrap can outlive the node.
-vi.mock('../../src/superagent/host/ygl-home.ts', async importOriginal => ({
-  ...await importOriginal<typeof import('../../src/superagent/host/ygl-home.ts')>(),
-  ensureTeamYglHome: async () => 'present',
-  ensureTeamYglProject: async () => 'present',
-}))
 
 const agentId = 'session-0123456789abcdef'
 const controlKey = 'test-control-key'
@@ -103,7 +98,7 @@ describe('scoped owner delegate', () => {
       expect(ok.status).toBe(200)
       expect(f.n.steered).toEqual([expect.objectContaining({
         source: expect.objectContaining({ kind: 'a2a-owner-proxy', onBehalfOf }),
-        content: [{ type: 'text', text: '[属主代输入 · Market · Morgan · steer]\nfixture prompt' }],
+        content: [{ type: 'text', text: '[来源：属主授权的运维 CLI · Market · Morgan · steer]\nfixture prompt' }],
       })])
       expect(JSON.parse(f.audit())).toMatchObject({ onBehalfOf, action: 'prompt-steer' })
       expect(f.audit()).not.toContain(body.text)

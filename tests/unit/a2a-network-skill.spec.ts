@@ -109,5 +109,5 @@ it('documents the narrowed credential audit (#895)', () => {
 })
 
 it('documents user request status (#929 gap 2)', () => {
-  for (const name of ['user request status --team ID <trigger id>', '`ticketed`', '`pending`', '`filtered`', '`no-ticket`']) expect(cli).toContain(name)
+  for (const name of ['user request status --team ID <trigger id>', 'user request status --team ID --ticket ID <input id>', '`ticketed`', '`pending`', '`filtered`', '`no-ticket`']) expect(cli).toContain(name)
 })

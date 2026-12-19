@@ -13,20 +13,25 @@
  * @module @nelsonlongxiang/dsh-open-a2a-net/superagent/host
  */
 import { PI_PLATFORM, piCardText } from '../platforms/pi.ts'
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { readObserverContext, type ObserverContextAudit, type SeatFacts } from './observer-context.ts'
 import { createHash, randomUUID } from 'node:crypto'
 import { dirname, join } from 'node:path'
-import { Engine, UserError, key, reasonText, ticketStage, waitsForPerson, type Assessor, type Candidate, type OutboundMessage, type Outbox, type Reason, type Ticket, type Trigger, type ReceiveResult } from '../upstream/dsh-superagent/src/core/index.ts'
+import { UserError, key, reasonText, ticketStage, waitsForPerson, type Assessor, type Assignment, type Candidate, type OutboundMessage, type Outbox, type Reason, type Ticket, type TicketInput, type Trigger, type ReceiveResult } from '../upstream/dsh-superagent/src/core/index.ts'
 import { JsonRepositories, type StoredMessage } from './store.ts'
+import { applyStateRetention } from './state-retention-runner.ts'
+import { archivedTickets, type ArchiveCache, type ArchivedTicket } from './ticket-dirs.ts'
+import type { MemberSessionResetWorkload } from './member-session-reset.ts'
+import { reopenedNote, ThreadRoutedEngine } from './thread-routing.ts'
 import { A2aSource } from './a2a-source.ts'
 import { extendReplyRetry, failedReplyRetry, monotonicRetryTime, validReplyRetry, REPLY_RETRY_MAX_AGE_MS } from './reply-backoff.ts'
 import { ProgressReceipts } from './progress.ts'
 import { SplitBook } from './split.ts'
 import { progressState } from './progress.ts'
 import { TeamMcp } from './team-mcp.ts'
-import { credentialVerdict, redactedPreview, type CredentialKind } from './credential-audit.ts'
+import { ANALYSIS_CAP, credentialCallDigest, credentialTargetDigest, credentialVerdict, overCapPreview, redactedPreview, sendsProtected, type CredentialKind } from './credential-audit.ts'
 import { RosterReports } from './roster.ts'
-import { MemberExecutor, runOf, transientError, type DeliveryEvidence, type MemberTurn, type PrepareRunner, type QueuedAssignment, type SlotReleaseRecord, type TicketPriority } from './executor.ts'
+import { MemberExecutor, runOf, transientError, type DeliveryEvidence, type MemberTurn, type PrepareRunner, type QueuedAssignment, type SlotReleaseRecord, type StaleEndedReason, type TicketPriority } from './executor.ts'
 import { PiEvents } from './pi-events.ts'
 import { ReviewRequests, reviewRoute } from './review-requests.ts'
 import { unsettledText } from './receipt-settlement.ts'
@@ -38,22 +43,42 @@ import {NarrowOutboundRecovery} from './narrow-outbound.ts'
 import { RuleChanges, memberScope, type RuleScope } from './rule-changes.ts'
 import { consentPayloadHash, type ConsentKind } from './consent-gate.ts'
 import { SettingsHistory } from './settings-history.ts'
+import { hostPackageDriftDetail } from './host-package-drift.ts'
+import { sessionLogHealthProblems } from './session-log-health.ts'
+import { orphanSubprocessDetail } from './orphan-subprocess.ts'
+import { recentScoreNotes } from './recent-scores.ts'
 import { DeliverableBook, parseDeliverable, type ReadyDelivery, type DeliverableInput, type DeliverableRow, type DeliveryIntegration, type PendingDelivery } from './deliverables.ts'
-import { HealthReminders, HEALTH_TICK_MS, cleanName, type HealthProblem, type ReceiptUnsettledDedupRow } from './health-reminders.ts'
+import { HealthReminders, HEALTH_TICK_MS, HOLD_IGNORE_MS, HOLD_OTHER_MS, cleanName, type HealthHoldRow, type HealthProblem, type ReceiptUnsettledDedupRow } from './health-reminders.ts'
 import { selfCheckIdle } from '../idle-watch.ts'
 import { buildMemberToolsView, resolveExtraTools, unresolvedExtraToolHealth, type MemberToolsView, type UnresolvedExtraTool } from './extra-tools.ts'
 import { DecisionPush, PUSH_TICK_MS } from './decision-push.ts'
+import { namesOtherNumbers, namesTicket, speaksOfTicket, type TicketFace } from './report-subject.ts'
 import { QuestionGate, questionToken } from './question-gate.ts'
-import { AUTO_ACK_TEXT, DECISION_FILES_MAX, DECISION_WITHDRAW_REASON_MAX, DecisionBook, decisionFiles, DECISION_NOTE_MAX, inputFor, needsInput, recommendedNeedsInput, oneClick, parseDecision, resolveOption, ticketCardId, type DecisionFile, type DecisionSpec, type StoredCard } from './decisions.ts'
+import { ACCESSES_KEPT, AUTO_ACK_TEXT, CREDENTIAL_FULL_BY, DECISION_FILES_MAX, isCredentialSummary, DECISION_WITHDRAW_REASON_MAX, DecisionBook, decisionFiles, DECISION_NOTE_MAX, inputFor, needsInput, offersUnbind, OPEN_CARDS_MAX, UNBIND_OPTION, recommendedNeedsInput, oneClick, parseDecision, resolveOption, ticketCardId, type CardAccess, type DecisionFile, type DecisionSpec, type StoredCard, withdrawerOf } from './decisions.ts'
+import { BLUEPRINT_APPROVE, BLUEPRINT_DECLINE } from './blueprint-card.ts'
 import { GITHUB_SOURCE, PrFollower, defaultGh, parsePullRequest, type GhRun } from './pr-follow.ts'
 import { IssueSource } from './github-issues.ts'
 import type { ReportState } from '../upstream/dsh-superagent/src/core/index.ts'
 import type { StateQuery } from './state-query.ts'
-import { ASSISTANT_PRESET, MEMBER_PRESET, OBSERVER_PRESET, ROUTER_PRESET, YGL_TREES, blockableTool, grantClass, type Role } from './role-tools.ts'
+import { ASSISTANT_PRESET, MEMBER_PRESET, OBSERVER_PRESET, ROUTER_PRESET, YGL_TREES, blockableTool, grantClass, grantableTool, type Role } from './role-tools.ts'
+import { resolveActionIdentity } from './action-identity.ts'
+import { credentialBindingFromIdentity, resolveCredentialBlockTarget, type CredentialCardBinding } from './tool-dispatch.ts'
+import { A2A_ROOT_TOOL_NAME, isRootGrantRefusedName } from './tool-manifest.ts'
 import { CLI_HANDLE_RE } from '../../cli-deposit.ts'
+import { FollowupAcceptanceUnknown } from '../../followup-admission.ts'
+import { MEMBER_ACCEPT_REFUSAL } from '../../member-accept.ts'
 import { armAutoApprove, CREDENTIAL_ACK_MINUTES_DEFAULT, DEFAULT_SETTINGS, WORKBENCH_CLI, WORKBENCH_OWNER, OBSERVER_OPEN_MAX, PROMPT_MAX, memberActor, memberOfActor, observerActor, observerOfActor, parseSettings, parseStoredSettings, policyEffects, policyVersion, teamPolicy, teamScope, type RemoteMember, type TeamSettings } from './policy.ts'
 import { hostAutoDecisionNote } from './auto-decision.ts'
-import { authoredNote, stampNewNote, type NoteAuthor } from './note-author.ts'
+import { authoredNote, noteAuthorOf, proxyName, proxyNotePrefix, proxyOfTrigger, proxySignature, stampNewNote, type NoteAuthor, type OwnerProxy } from './note-author.ts'
+import { armAssistantScope } from './assistant-scope.ts'
+import { ASSISTANT_EVENTS_BEAT_MS, AssistantEventRunner } from './assistant-events-runner.ts'
+import { stampTeamGoal, type BalanceSeatSnapshot, type GoalSnapshot, type SeatSnapshot, type SelfSnapshot, type TeamSnapshot } from './assistant-events.ts'
+import { evaluateTeamBalance, type BalanceOptions, type SeatBalanceInput, type TeamBalanceView } from './assistant-balance.ts'
+import { evaluateScorecard, type ScorecardReport, type ScorecardThresholds } from './assistant-scorecard.ts'
+import { assistantAuditMatch, assistantScopeCommands, projectAssistantCall, runAssistantUser, scopeActive } from './assistant-user.ts'
+import type { OwnerDelegateAuditEntry } from './owner-delegate.ts'
+import { promptSeat } from './assistant-session.ts'
+import { PromptIdempotency } from '../../user-sessions.ts'
 import { armObserverDecisionRule, isObserverAnswerReceipt, observerAnswerNote, observerCardView, observerOptions, observerRefusal, OBSERVER_DECISION_WINDOW_MS, OBSERVER_QUOTA_WINDOW_MS, type ObserverDecision } from './observer-decisions.ts'
 import { TicketFileHost } from './ticket-file-host.ts'
 import { PEER_CHANNEL_APPROVE, PEER_CHANNEL_DECLINE, PEER_CHANNEL_LIFETIME, PeerChannelBook, peerGrantView, peerMessageId, peerObject, peerPayload, readPeerMessage, readPeerStatusQuery, verifyPeerStatus, validPeerGrantView, type PeerStatusQuery, type PeerChannelTarget, type PeerGrant, type PeerGrantView, type PeerMessage, type PeerMessageStatus } from './peer-channel.ts'
@@ -75,6 +100,7 @@ export interface SuperagentMemberRow {
   readonly role: 'router' | 'observer' | 'member'
   /** Whether the session is currently loaded in this host (remote members are reported as true). */
   readonly loaded: boolean
+  readonly accepting?: boolean
   /** True when the member lives on another host. */
   readonly remote?: boolean
   /** Repository assigned to this member (`owner/name`), when configured. */
@@ -100,6 +126,45 @@ function shortSummaries<T extends { assignments: readonly { report?: { summary: 
   }
 }
 
+/**
+ * Compact operational ticket summary (`summary=1`, #1088 Slice 2): omits bulky `mandate`, `inputs`, and historical
+ * `assignments`, keeping counts and `latestAssignment` without mutating the stored ticket.
+ */
+function compactTicket(
+  ticket: Ticket & { priority: unknown; stage: unknown },
+  summaryMax: number | undefined,
+): Record<string, unknown> {
+  const last = ticket.assignments.at(-1)
+  const latestAssignment = last === undefined ? null : {
+    id: last.id,
+    state: last.state,
+    createdAt: last.createdAt,
+    ...(last.startedAt !== undefined ? { startedAt: last.startedAt } : {}),
+    ...(last.endedAt !== undefined ? { endedAt: last.endedAt } : {}),
+    ...(last.endedReason !== undefined ? { endedReason: last.endedReason } : {}),
+    ...(last.report !== undefined ? {
+      report: summaryMax !== undefined && last.report.summary.length > summaryMax
+        ? { ...last.report, summary: cutText(last.report.summary, summaryMax), summaryTruncated: true }
+        : last.report,
+    } : {}),
+  }
+  return {
+    id: ticket.id,
+    title: ticket.title,
+    createdAt: ticket.createdAt,
+    updatedAt: ticket.updatedAt,
+    ...(ticket.ended !== undefined ? { ended: ticket.ended } : {}),
+    ...(ticket.attention !== undefined ? { attention: ticket.attention } : {}),
+    priority: ticket.priority,
+    stage: ticket.stage,
+    assignmentCount: ticket.assignments.length,
+    inputCount: ticket.inputs.length,
+    undeliveredCount: ticket.undelivered.length,
+    latestAssignment,
+    summaryView: true,
+  }
+}
+
 /** Lightweight team member snapshot returned by `GET /__dsh_a2a/superagent/members` (#1031). */
 export interface SuperagentMembersView {
   readonly teamId: string
@@ -108,7 +173,7 @@ export interface SuperagentMembersView {
   readonly members: readonly SuperagentMemberRow[]
 }
 import { agentLedEnd, clip, TEXT_CAP, presetRefusal, notTakenText, OTHER_TICKETS_SHOWN, ORIGIN_LINE_NOTE, OBSERVER_LINE, candidateCard, senderListEffect, YGL_WRITE, yglCardLines, yglRouterLine } from './cards.ts'
-import { teamYglProject, teamYglScope, YGL_UNKNOWN } from './ygl-home.ts'
+import { teamYglHome, teamYglProject, teamYglScope, YGL_UNKNOWN } from './ygl-home.ts'
 import { NamedDispatch, WAIT, SWAP } from './named-dispatch.ts'
 import { RootDispatch, childLabel, isChildTeam } from './root-dispatch.ts'
 import { splitTeamRef } from '../../canvas-member.ts'
@@ -131,10 +196,14 @@ export type * from './deps.ts'
 
 /** How often due Evals are checked and undelivered candidates retried. */
 export const PASS_MS = 5_000
+/** #1308: how often ended work older than the keep window is moved to the archive; boot runs it once first. */
+export const STATE_RETENTION_TICK_MS = 60 * 60_000
 /** How many refusals the state keeps with their detail (the counts keep all). */
 const REFUSALS_KEPT = 50
 /** How long a working ticket may go without any change before the health check names it (reliability R6). */
 export const QUIET_MINUTES = 60
+/** #1438: minimum silence duration (minutes) before a loaded, idle member's running assignment may be ended as stale. */
+export const STALE_ASSIGNMENT_SILENT_MINUTES = QUIET_MINUTES
 
 /** One group of tickets queued past QUIET_MINUTES for the same reason: the member or repository it names, how many, the oldest. */
 /** A queue reason as reads and health report it: a `launching` entry waiting past the quiet time is `launch-stalled` (#744 R1). */
@@ -179,8 +248,16 @@ export function workerRemotes(settings: Pick<TeamSettings, 'remoteMembers' | 'bo
   return settings.remoteMembers.map(r => r.ref).filter(ref => !bots.has(ref.split('@')[0]))
 }
 
-/** The credential-access audit: at most one owner card per session and kind in this long, and how many hits are kept. */
+/** The credential-access audit: at most one owner card per session and kind in this long (pathless hits), and 24h per (session, kind, path) (#1241). */
 export const CREDENTIAL_CARD_GAP_MS = 10 * 60_000
+/** #1296: how long a「知道了」on a credential card keeps the same key from raising a new one. */
+export const CREDENTIAL_DEDUP_WINDOW_MS = 24 * 60 * 60_000
+export const CREDENTIAL_PATH_CARD_GAP_MS = 24 * 60 * 60_000
+/** #990: hard entry cap on each in-memory credential-audit dedup map/set after expired entries are swept (eviction by least-recently-written / 按最近写入淘汰). */
+export const CREDENTIAL_DEDUP_MAX = 512
+/** #990: independent reminder cooldown (separate from the dedup maps) so a repeatedly evicted key reminds at most once per window. */
+export const CREDENTIAL_REMIND_COOLDOWN_MS = CREDENTIAL_CARD_GAP_MS
+export const CREDENTIAL_REMIND_GUARD_MAX = 2048
 /** The credential-access card's two options that act (ticket 4351d67f), only on the owner's own choice. */
 export const CREDENTIAL_STOP = '停掉这个会话的工单', CREDENTIAL_BLOCK = '在团队设置里禁用这个工具'
 /** How long a credential card the host closed on a timeout stays on the panel, open to the owner's decision. */
@@ -227,9 +304,18 @@ export interface CardRelease {
 /** #902 S2: one card of the observer's own, as kept in the team's observer-cards.json. */
 interface ObserverCard { readonly name: string; readonly for: readonly string[] | 'team'; readonly scene: string; readonly from?: string; readonly at: string; readonly sha256: string; /** #908 review: the observer session that wrote it (absent on cards written before). */ readonly author?: string; /** #913 review: an edit is under way or did not finish; the card is not cast until a save completes it. */ readonly pending?: true }
 
+/** Every string in a value, to look for a token in what an observer sent (a few levels deep, a bounded number of them). */
+function stringsOf(value: unknown, depth = 0, out: string[] = []): string[] {
+  if (out.length > 200 || depth > 4) return out
+  if (typeof value === 'string') out.push(value)
+  else if (Array.isArray(value)) for (const item of value) stringsOf(item, depth + 1, out)
+  else if (value !== null && typeof value === 'object') for (const item of Object.values(value)) stringsOf(item, depth + 1, out)
+  return out
+}
+
 export class SuperagentHost {
   readonly store: JsonRepositories
-  readonly engine: Engine
+  readonly engine: ThreadRoutedEngine
   private readonly outbox: Outbox
   private settingsValue: TeamSettings
   private readonly settingsPath: string
@@ -237,6 +323,8 @@ export class SuperagentHost {
   private readonly candidates = new Map<string, { candidate: Candidate; delivered: boolean }>()
   /** Tickets whose member was already reminded once to record in ygl-trees before ready. */
   private readonly yglReminded = new Set<string>()
+  /** #1125 S2: in-memory fallback for acknowledged `card-notice:*` input IDs (primary ack is persisted on the notice input). */
+  private readonly acknowledgedCardNotices = new Set<string>()
   private readonly prs: PrFollower
   /** GitHub issues as a source of requests (design github-issues). */
   private readonly issues: IssueSource
@@ -251,6 +339,10 @@ export class SuperagentHost {
   readonly ruleChanges: RuleChanges
   private disposeTimer: (() => void) | undefined
   private healthTimer: (() => void) | undefined
+  private retentionTimer: (() => void) | undefined
+  /** #931 R3a-2b: the assistant events beat. */
+  private eventsTimer: (() => void) | undefined
+  private eventRunner: AssistantEventRunner | undefined
   /** #902 S3: the release look (once a minute). */
   private releaseTimer: (() => void) | undefined
   /** The router's latest failed turn (its model refused: a quota, an outage), until it decides again. In memory only. */
@@ -284,6 +376,8 @@ export class SuperagentHost {
   private pushTimer: (() => void) | undefined
   /** Outbox messages being sent right now, so a pass never sends one twice at once. */
   private readonly sending = new Set<string>()
+  /** #1252: workbench replies a session or serving host already took: only recording `sent` may be retried, never the hand-over. */
+  private readonly handedOver = new Set<string>()
   private started = false
   /** Refusals at the team's edge by rule, and the latest ones (noteRefusal). */
   private readonly refusalCounts = new Map<string, number>()
@@ -292,8 +386,21 @@ export class SuperagentHost {
   /** #825 review: the request a credential card filed back, by trigger id, and the session its ticket must not go to. */
   private readonly credentialExclusions = new Map<string, string>()
   private readonly exclusionsPath: string
-  private readonly credentialHits: Array<{ at: string; session: string; role: string; tool: string; kinds: readonly CredentialKind[]; preview: string; card?: string; recordOnly?: true }> = []
+  private readonly credentialHits: Array<{ at: string; session: string; role: string; tool: string; kinds: readonly CredentialKind[]; preview: string; card?: string; dedupedCard?: string; count?: number; lastAt?: string; recordOnly?: true }> = []
   private readonly credentialCardAt = new Map<string, number>()
+  // In-memory only: host restart resets 24h path dedup (biases toward raising a fresh card rather than silently suppressing).
+  private readonly credentialPathCard = new Map<string, { at: number; card: string }>()
+  /**
+   * #1296: the newest「知道了」per repeat key, and what it suppresses. The key is session + tool + kinds + target digest;
+   * a hit with the same key inside {@link CREDENTIAL_DEDUP_WINDOW_MS} tallies on the card it names instead of raising a
+   * new one, and a「停掉」decision drops the entry. In-memory only, like the other audit dedup maps.
+   */
+  private readonly credentialRepeat = new Map<string, { card: string; at: number }>()
+  private readonly credentialStop = new Set<string>()
+  /** A call that sends outward raises a card of its own whatever a window holds: only the same call again within 10 minutes shares one. In memory only. */
+  private readonly credentialOutCard = new Map<string, { at: number; card: string }>()
+  /** #990: separate per-key reminder cooldown so repeated eviction from the dedup maps cannot cause unbounded re-reminders inside {@link CREDENTIAL_REMIND_COOLDOWN_MS}. */
+  private readonly credentialRemindCooldown = new Map<string, { at: number; card: string }>()
   /** docs/design/superagent-team-mcp.md M1–M3: the team's MCP servers, their tokens in this process's memory only. */
   readonly mcp: TeamMcp
 
@@ -327,14 +434,20 @@ export class SuperagentHost {
       held: ticketId => this.splitHeld(ticketId) || this.named.held(ticketId),
       repoOf: member => this.settingsValue.repos[member],
       excluded: ticketId => this.credentialExcluded(ticketId),
+      accepting: (member, ticketId) => this.memberAccepting(member) || this.executor.ownerDesignated(ticketId, member) || this.executor.continuingAfterRestart(ticketId, member),
+      acceptingInput: (member, input) => this.memberAccepting(member) || this.allowedClosedInput(input),
       memberNotes: (member, ticket) => [...this.memberNotes(member, ticket), ...this.ticketFileHost.files.assignmentLines(ticket.id, member)],
       deliver: (member, text, kind, ticketId, run) => this.deliverToMember(member, text, kind, ticketId, run), engine: () => this.engine, noteAs: (ticketId, text, author) => { this.noteAs(ticketId, text, author) },
+      redispatch: (ticketId, assignmentId) => { this.redispatchUnbound(ticketId, assignmentId) },
       paused: () => this.settingsValue.paused,
       ready: () => this.yglReady(),
       cancelTurn: member => this.d.cancelTurn?.(member) === true,
       reportFor: (ticketId, member, state, summary) => { this.engine.report(ticketId, { state, summary: clip(summary, 2_000) }); this.relayReport(ticketId, state, summary); this.pass(); void member },
       ticket: id => this.store.tickets.get(id), trigger: id => this.store.triggers.get(id), logger: d.logger,
-      prepare: () => this.settingsValue.prepare, workspaceOf: member => this.d.workspaceOf?.(member), maxConcurrent: () => this.settingsValue.maxConcurrent ?? 0, capacity: member => this.childSlots(member) ?? 1, outlivesRestart: isChildTeam,
+      prepare: () => this.settingsValue.prepare, workspaceOf: member => this.d.workspaceOf?.(member), team: d.decisionTeamId ?? '', maxConcurrent: () => this.settingsValue.maxConcurrent ?? 0, capacity: member => this.childSlots(member) ?? 1, outlivesRestart: isChildTeam,
+      resolveSuccessor: member => this.named?.successorOf(member),
+      hasA2aRoot: member => this.d.hasTool?.(member, A2A_ROOT_TOOL_NAME) === true,
+      sessionLoaded: member => this.isMemberSessionLoaded(member),
       ...(d.runPrepare !== undefined ? { runPrepare: d.runPrepare } : {}),
     })
     const outbox: Outbox = this.outbox = {
@@ -393,11 +506,14 @@ export class SuperagentHost {
     this.decisionPush = new DecisionPush({
       on: () => this.settingsValue.decisionPush === true,
       holds: cardId => this.decisions?.get(cardId) !== undefined,
+      cardOf: cardId => this.decisions?.get(cardId),
       team: () => { const s = this.settings; if (s.canvas === undefined) return undefined; const router = s.router ?? s.members[0]; const zone = router === undefined ? undefined : (d.handleOf?.(router) ?? router).split('/')[0]; return zone === undefined || zone === '' ? undefined : { canvas: s.canvas, address: `${zone}/canvas/${s.canvas}` } },
       remotes: canvas => (d.canvasTeam?.(canvas)?.remote ?? []).map(r => r.ref),
       declares: (ref, capability) => d.memberDeclares?.(ref, capability) === true,
       send: async (ref, text, taskId) => { if (d.rosterSend === undefined) throw new Error('no roster send on this host'); await d.rosterSend(ref, text, taskId) },
       hostFingerprint: () => d.hostFingerprint?.(),
+      // #1147: a card raised by a personal-assistant seat carries that seat's stable id; syncSeats mints one for a seat that has none yet.
+      assistantSeatId: by => { if (!this.isAssistant(by)) return undefined; this.named.syncSeats(); return this.named.seatIdOf(by) },
       load: () => { try { return existsSync(pushPath) ? JSON.parse(readFileSync(pushPath, 'utf8')) as unknown : undefined } catch { return undefined } },
       save: kept => { mkdirSync(dir, { recursive: true }); const tmp = `${pushPath}.tmp-${randomUUID()}`; writeFileSync(tmp, JSON.stringify(kept), { mode: 0o600 }); renameSync(tmp, pushPath) },
       nowMs: () => Date.parse(this.now()), logger: d.logger,
@@ -414,7 +530,7 @@ export class SuperagentHost {
     this.receipts = new A2aReceipts({ store: this.store, a2a: this.a2a, a2aOn: () => this.settingsValue.sources.a2a, now: () => this.now(), seatOf: ticketId => this.seatOf(ticketId),
       parentOf: ticketId => this.splits.parentOf(ticketId), splitView: ticketId => this.splitView(ticketId), senderHold: triggerId => this.senderHold(triggerId), ...(d.receiptLedger !== undefined ? { ledger: d.receiptLedger } : {}), logger: d.logger })
     this.prs = new PrFollower({
-      path: join(dir, 'pr-follow.json'), tickets: () => this.store.tickets.list(), engine: () => this.engine, gh: d.gh ?? defaultGh,
+      path: join(dir, 'pr-follow.json'), tickets: () => this.store.tickets.where(t => !t.ended && (t.follows ?? []).some(f => !f.closed)), engine: () => this.engine, gh: d.gh ?? defaultGh,
       allowed: () => this.settingsValue.allowed.github, paused: () => this.settingsValue.paused, logger: d.logger,
       onOpen: (thread, head, url, ticketId) => this.reviews.opened(thread, head, url, ticketId),
       onPullObserved: obs => this.executor.recordHostPrObservation({ ...obs, observedAt: obs.at }),
@@ -434,7 +550,7 @@ export class SuperagentHost {
     this.healthReminders = new HealthReminders(
       (question, key, at) => { const out = this.decisions.propose({ source: 'health', by: 'health', question, reason: key, at, spec: { level: 'P2', options: ['去处理', '先忽略 24 小时'], recommended: '去处理' } }); return out.ok ? out.id : undefined },
       cardId => this.decisions.withdraw(cardId),
-      () => this.decisions.open().filter(card => card.source === 'health').map(card => ({ id: card.id, ...(card.reason !== undefined ? { reason: card.reason } : {}) })),
+      () => this.decisions.open().filter(card => card.source === 'health' && card.orphanStop === undefined).map(card => ({ id: card.id, ...(card.reason !== undefined ? { reason: card.reason } : {}) })),
       () => this.now(),
       // R7a (workbench-market 18 §八): a loaded observer the problem is not about sees it first.
       { pick: problem => this.settings.observers.find(id => id !== problem.session && (d.sessionLoaded?.(id) ?? true)),
@@ -446,6 +562,39 @@ export class SuperagentHost {
       { persist: { load: () => { const path = join(dir, 'health-dedup.json'); return existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) as ReceiptUnsettledDedupRow[] : [] },
           save: rows => { const path = join(dir, 'health-dedup.json'), temporary = `${path}.tmp-${String(process.pid)}`; mkdirSync(dir, { recursive: true }); writeFileSync(temporary, JSON.stringify(rows), { mode: 0o600 }); renameSync(temporary, path) } },
         onDuplicate: row => { d.logger.info('superagent: duplicate health alert suppressed (%s, duplicates=%d)', row.dedupKey, row.duplicates) } },
+      // #1410: persist decided/observer-acted health holds (e.g. 先忽略 24 小时) across host restarts; bootstrap once from recent decided health cards on upgrade and write atomically right away.
+      { persist: (() => {
+          const saveHolds = (rows: ReadonlyArray<HealthHoldRow>): void => {
+            const path = join(dir, 'health-holds.json'), temporary = `${path}.tmp-${String(process.pid)}`
+            mkdirSync(dir, { recursive: true })
+            writeFileSync(temporary, JSON.stringify(rows), { mode: 0o600 })
+            renameSync(temporary, path)
+          }
+          return {
+            load: (): HealthHoldRow[] => {
+              const path = join(dir, 'health-holds.json')
+              if (existsSync(path)) return JSON.parse(readFileSync(path, 'utf8')) as HealthHoldRow[]
+              const nowMs = Date.parse(this.now())
+              const byKey = new Map<string, number>()
+              for (const card of this.decisions.list()) {
+                if (card.source !== 'health' || card.by !== 'health' || card.reason === undefined || card.decided === undefined) continue
+                const atMs = Date.parse(card.decided.at)
+                if (!Number.isFinite(atMs)) continue
+                const picked = card.decided.option !== undefined && card.options[card.decided.option] !== undefined ? card.options[card.decided.option]! : card.decided.text
+                const until = atMs + (picked.includes('忽略') ? HOLD_IGNORE_MS : HOLD_OTHER_MS)
+                if (Number.isFinite(nowMs) && until <= nowMs) continue
+                const prev = byKey.get(card.reason)
+                if (prev === undefined || until > prev) byKey.set(card.reason, until)
+              }
+              const rows = [...byKey].map(([key, until]) => ({ key, until }))
+              if (rows.length > 0) {
+                try { saveHolds(rows) } catch { /* memory still holds them */ }
+              }
+              return rows
+            },
+            save: saveHolds,
+          }
+        })() },
     )
     // R7b (workbench-market 18, #880): a member's question goes to the team's loaded observer first.
     this.questionGate = new QuestionGate({
@@ -479,15 +628,33 @@ export class SuperagentHost {
       ...reviewRoute(this.a2a),
       note: (ticketId, text) => { try { this.noteAs(ticketId, text, 'host'); this.pass() } catch (error) { this.d.logger.warn('superagent: review verdict of %s not noted: %s', ticketId, String(error)) } },
     })
-    this.engine = new Engine({
+    this.engine = new ThreadRoutedEngine({
       repo: this.store,
       policy: () => teamPolicy(this.settings, { taken: triggerId => this.senderChoice(triggerId) === 'taken' }),
       scope: teamScope(() => this.settingsValue),
       assessor, executor, outbox,
       // P2 light path: decided inside the intake's unit of work, before any pass can hand the message to the router.
-      emit: event => { if (event.type !== 'trigger.received') return; const id = (event.data as { triggerId: string }).triggerId; if (!this.named.rework(id)) this.lightPath(id) },
+      emit: event => {
+        if (event.type === 'ticket.ended') {
+          if (event.data.ticketId === this.explicitStoppedReasonFor && event.data.by === 'human' && event.data.outcome === 'stopped') {
+            // The pinned core omits reasons equal to the outcome. Restore the explicit reason inside its unit of work.
+            const ticket = this.store.tickets.get(event.data.ticketId)
+            if (ticket?.ended !== undefined) {
+              ticket.ended = { ...ticket.ended, reason: 'stopped' }
+              this.store.tickets.save(ticket)
+              event.data.reason = 'stopped'
+            }
+          }
+          // #990: reclaim per-ticket bounded-set entries immediately when a ticket ends so excess above BOUNDED_SET_CAP
+          // converges without waiting for another write.
+          this.reclaimTicketBoundedSets(event.data.ticketId)
+          return
+        }
+        if (event.type === 'ticket.resumed') { this.noteReopened(event.data as { ticketId: string; triggerId: string }); return }
+        if (event.type !== 'trigger.received') return; const id = (event.data as { triggerId: string }).triggerId; if (!this.named.rework(id)) this.lightPath(id)
+      },
       ...(d.now !== undefined ? { now: d.now } : {}),
-    })
+    }, this.store)
     this.root = new RootDispatch({
       path: join(dir, 'root.json'), now: () => this.now(), logger: d.logger,
       route: (address, text, context) => this.a2a.routeAs(address, text, context),
@@ -515,6 +682,7 @@ export class SuperagentHost {
       resolveMember: value => this.resolveMember(value), memberName: member => this.displayName(member),
       declares: (caller, capability) => d.callerDeclares?.(caller, capability) === true,
       setMember: (ticketId, member) => this.executor.setMember(ticketId, member), clearMember: ticketId => this.executor.clearMember(ticketId),
+      onSeatMoved: (previousMember, nextMember) => this.executor.remapMember(previousMember, nextMember),
       lastMemberOf: ticketId => this.executor.lastMemberOf(ticketId),
       fileQuestion: (ticketId, question) => this.decisions.forTicket({ ticketId, by: 'host', question, spec: { level: 'P1', options: [WAIT, SWAP], recommended: WAIT }, at: this.now() }),
       profiled: () => this.membersProfiled(), tellRouter: text => { const router = this.settingsValue.router; if (router !== undefined && router !== '') this.d.deliverToSession(router, `${text}\n${this.memberListLine()}`) },
@@ -538,6 +706,7 @@ export class SuperagentHost {
 
   /** Start the evaluation pass and re-request every candidate a restart left undelivered. */
   start(): void {
+    this.decisions.resume()
     if (this.store.loadError !== undefined) { this.d.logger.warn('superagent: %s', this.store.loadError); return }
     for (const thread of this.store.threads.active()) {
       const evaluation = thread.evaluating
@@ -548,25 +717,43 @@ export class SuperagentHost {
     }
     // Upstream's restart rule: Assignments that were running restart with a recovery note; pending ones launch again.
     this.executor.recover()
-    // #965 T08 Rule B recovery: align any committed supersede records before orphaned-running reconciliation or ticket scheduling.
+    // #965 T08 Rule B / #1438 recovery: align any committed supersede or stale-assignment records before orphaned-running reconciliation or ticket scheduling.
     const supersedeRecovery = this.reconcilePendingSupersedes({ launchPending: false })
+    const staleRecovery = this.reconcilePendingStaleAssignments({ launchPending: false })
     if (!this.executor.hasPendingReconcile()) {
       // #1051: reconcile persisted open `running` assignments that lost their executor binding across restart
       // (either rebind to the known eligible member, or mark deliveryFailed + note so retry can immediately recover).
       this.reconcileOrphanedRunningAssignments()
       for (const ticket of this.store.tickets.open()) {
         const latest = ticket.assignments.at(-1)
-        if (latest !== undefined && latest.state === 'pending' && this.executor.list().every(b => b.assignmentId !== latest.id)) this.executor.start(ticket, latest)
+        if (latest !== undefined && latest.state === 'pending' && this.executor.list().every(b => b.assignmentId !== latest.id)) {
+          if (staleRecovery.unloadedMembers.length > 0) this.executor.enqueueWaiting(ticket, latest)
+          else this.executor.start(ticket, latest)
+        }
       }
-      if (supersedeRecovery.reconciled > 0) this.executor.launch()
+      if (supersedeRecovery.reconciled > 0 || staleRecovery.reconciled > 0) {
+        const skip = new Set<string>(staleRecovery.unloadedMembers)
+        this.executor.launch(skip.size > 0 ? { skipMembers: skip } : undefined)
+      }
     }
     this.ensureYglProject()
     this.disposeTimer = this.d.interval(() => this.pass(), PASS_MS)
+    // #1308: the state document has a ceiling. What ended before the keep window was archived and removed at boot (above);
+    // this keeps it bounded while the host runs. A failed run logs and leaves the document as it is.
+    this.stateRetentionTick()
+    this.retentionTimer = this.d.interval(() => this.stateRetentionTick(), STATE_RETENTION_TICK_MS)
+    // #931 R3a-2b: a beat a minute; it does nothing unless the owner has turned assistantEvents on.
+    this.eventsTimer = this.d.interval(() => this.assistantEventsTick(), ASSISTANT_EVENTS_BEAT_MS)
     // Reliability R7: look at the team's health every 15 minutes; a new problem raises one card (the boot grace period
     // keeps health() quiet, so nothing is raised from it either).
     // #761 review: each look stands alone, so a fault in the health look never skips the question look (or the other way round).
+    this.healthReminders.hydrate()
     this.healthTimer = this.d.interval(() => {
-      try { this.healthReminders.tick(this.health() as readonly HealthProblem[], Date.parse(this.now())) } catch (error) { this.d.logger.warn('superagent: health look skipped: %s', String(error)) }
+      try {
+        const problems = this.health()
+        this.healthReminders.tick(problems.filter(problem => problem.code !== 'ticket-orphaned'), Date.parse(this.now()))
+        this.orphanStopTick(problems)
+      } catch (error) { this.d.logger.warn('superagent: health look skipped: %s', String(error)) }
       this.questionTick()
     }, HEALTH_TICK_MS)
     this.roster.start(this.d.interval)
@@ -585,7 +772,407 @@ export class SuperagentHost {
     this.pass()
   }
 
-  stop(): Promise<void> { this.executor.close(); this.roster.close(); this.disposeTimer?.(); this.disposeTimer = undefined; this.healthTimer?.(); this.healthTimer = undefined; this.pushTimer?.(); this.pushTimer = undefined; this.releaseTimer?.(); this.releaseTimer = undefined; this.started = false; return this.a2a.stop() }
+  /**
+   * #990: soft cap for in-memory dedup/reminder sets.
+   *
+   * Bound contract: each bounded set (`yglReminded`, `acknowledgedCardNotices`, `handedOver`) is bounded by
+   * `max(BOUNDED_SET_CAP, activeEntries)`:
+   * - `yglReminded`: active = open tickets (`ticket !== undefined && ticket.ended === undefined`);
+   * - `acknowledgedCardNotices`: active = `card-notice:*` inputs still referenced by at least one open ticket;
+   * - `handedOver`: active = outbox rows still in `status === 'pending'`.
+   *
+   * Live entries are never evicted while active. Settled entries are reclaimed immediately on `ticket.ended` /
+   * `recordReplySent` and on `trimBoundedSets()` (called from `runPass()` and `stateRetentionTick()`), so
+   * once active count falls below `BOUNDED_SET_CAP`, sizes converge immediately without waiting for new writes.
+   */
+  private static readonly BOUNDED_SET_CAP = 2_048
+
+  private static trimBoundedSet(set: Set<string>, isLive: (entry: string) => boolean): void {
+    if (set.size <= SuperagentHost.BOUNDED_SET_CAP) return
+    for (const candidate of set) {
+      if (set.size <= SuperagentHost.BOUNDED_SET_CAP) break
+      if (!isLive(candidate)) set.delete(candidate)
+    }
+  }
+
+  private static addBoundedProtectingLive(set: Set<string>, key: string, isLive: (entry: string) => boolean): void {
+    set.delete(key)
+    set.add(key)
+    SuperagentHost.trimBoundedSet(set, isLive)
+  }
+
+  private isTicketOpen(ticketId: string): boolean {
+    const ticket = this.store.tickets.get(ticketId)
+    return ticket !== undefined && ticket.ended === undefined
+  }
+
+  private trimYglReminded(): void {
+    SuperagentHost.trimBoundedSet(this.yglReminded, id => this.isTicketOpen(id))
+  }
+
+  private recordYglReminded(ticketId: string): void {
+    SuperagentHost.addBoundedProtectingLive(this.yglReminded, ticketId, id => this.isTicketOpen(id))
+  }
+
+  private trimAcknowledgedCardNotices(): void {
+    if (this.acknowledgedCardNotices.size <= SuperagentHost.BOUNDED_SET_CAP) return
+    const openNoticeIds = new Set<string>()
+    this.store.tickets.forEach(ticket => {
+      if (ticket.ended !== undefined) return
+      for (const input of ticket.inputs) if (input.kind === 'note' && input.id.startsWith('card-notice:')) openNoticeIds.add(input.id)
+    })
+    SuperagentHost.trimBoundedSet(this.acknowledgedCardNotices, entry => {
+      const sep = entry.indexOf('\0')
+      const noticeId = sep >= 0 ? entry.slice(sep + 1) : entry
+      return openNoticeIds.has(noticeId)
+    })
+  }
+
+  private recordAcknowledgedCardNotice(key: string): void {
+    this.acknowledgedCardNotices.delete(key)
+    this.acknowledgedCardNotices.add(key)
+    this.trimAcknowledgedCardNotices()
+  }
+
+  private trimHandedOver(): void {
+    SuperagentHost.trimBoundedSet(this.handedOver, id => this.store.messages.get(id)?.status === 'pending')
+  }
+
+  private recordHandedOver(messageId: string): void {
+    SuperagentHost.addBoundedProtectingLive(this.handedOver, messageId, id => this.store.messages.get(id)?.status === 'pending')
+  }
+
+  /** #990: reclaim ended-ticket entries in place without waiting for any subsequent write. */
+  private reclaimTicketBoundedSets(ticketId: string): void {
+    this.yglReminded.delete(ticketId)
+    if (this.yglReminded.size > SuperagentHost.BOUNDED_SET_CAP) this.trimYglReminded()
+    if (this.acknowledgedCardNotices.size === 0) return
+    const ticket = this.store.tickets.get(ticketId)
+    const closedNoticeIds = new Set<string>()
+    if (ticket !== undefined) {
+      for (const input of ticket.inputs) {
+        if (input.kind === 'note' && input.id.startsWith('card-notice:')) closedNoticeIds.add(input.id)
+      }
+    }
+    if (closedNoticeIds.size > 0) {
+      this.store.tickets.forEach(other => {
+        if (other.ended !== undefined || other.id === ticketId) return
+        for (const input of other.inputs) {
+          if (input.kind === 'note' && closedNoticeIds.has(input.id)) closedNoticeIds.delete(input.id)
+        }
+      })
+      if (closedNoticeIds.size > 0) {
+        for (const entry of this.acknowledgedCardNotices) {
+          const sep = entry.indexOf('\0')
+          const noticeId = sep >= 0 ? entry.slice(sep + 1) : entry
+          if (closedNoticeIds.has(noticeId)) this.acknowledgedCardNotices.delete(entry)
+        }
+      }
+    }
+    if (this.acknowledgedCardNotices.size > SuperagentHost.BOUNDED_SET_CAP) this.trimAcknowledgedCardNotices()
+  }
+
+  /** #990: converge all bounded sets to `<= max(BOUNDED_SET_CAP, activeEntries)` without requiring a new write. */
+  private trimBoundedSets(): void {
+    if (this.yglReminded.size > SuperagentHost.BOUNDED_SET_CAP) this.trimYglReminded()
+    if (this.acknowledgedCardNotices.size > SuperagentHost.BOUNDED_SET_CAP) this.trimAcknowledgedCardNotices()
+    if (this.handedOver.size > SuperagentHost.BOUNDED_SET_CAP) this.trimHandedOver()
+  }
+
+  /** #990: read-only sizes of bounded in-memory tracking sets/maps (diagnostics and memory-bound regression tests). */
+  inMemoryCacheSizes(): {
+    readonly yglReminded: number
+    readonly acknowledgedCardNotices: number
+    readonly handedOver: number
+    readonly deliveredMessageRuns: number
+    readonly progressGone: number
+    readonly executor: ReturnType<MemberExecutor['inMemoryCacheSizes']>
+  } {
+    return {
+      yglReminded: this.yglReminded.size,
+      acknowledgedCardNotices: this.acknowledgedCardNotices.size,
+      handedOver: this.handedOver.size,
+      deliveredMessageRuns: this.deliveredMessageRuns.size,
+      progressGone: this.progress.goneSize(),
+      executor: this.executor.inMemoryCacheSizes(),
+    }
+  }
+
+  /**
+   * #1308: move ended work older than `stateKeepDays` out of the state document into the per-day archive. Nothing runs
+   * when the window is 0 or unset; a run that fails (the archive cannot be written, the document is unreadable) removes
+   * nothing and says why in the log. Never throws into the host's timers.
+   */
+  private stateRetentionTick(): void {
+    this.trimBoundedSets()
+    const keepDays = this.d.stateKeepDays
+    if (keepDays === undefined || keepDays <= 0) return
+    try {
+      const out = applyStateRetention(this.store, { root: this.stateDir, now: Date.parse(this.now()), keepDays })
+      if (out.pruned) this.d.logger.info('superagent: state retention: archived and removed %d ticket(s), %d trigger(s), %d decision(s), %d outbox row(s), %d thread(s) older than %d day(s) into %s', out.tickets, out.triggers, out.decisions, out.outbox, out.threads, keepDays, out.archives.join(', '))
+      else if (out.reason === 'archive-write-failed' || out.reason === 'store-unreadable') this.d.logger.warn('superagent: state retention skipped (%s): the document keeps every row', out.reason)
+    } catch (error) { this.d.logger.warn('superagent: state retention skipped: %s', String(error)) }
+  }
+
+  /** #931 R3a-2b: one beat of the assistant events (what the timer runs; a test may call it). Never throws. */
+  assistantEventsTick(): void { this.events().tick() }
+
+  /** #931 R3c: one beat awaiting an optional async ygl evidence probe for `FOCUS`. Never throws. */
+  assistantEventsTickAsync(): Promise<void> { return this.events().tickAsync() }
+
+  /**
+   * #931 R3b: the observer did something with this text (a request, a note, a card, a decision, an a2a_user call): the events it
+   * was told whose token the text carries are settled. Never throws, and does nothing while the events are off.
+   */
+  assistantEventsSettle(session: string, text: string): void {
+    if (this.settingsValue.assistantEvents?.enabled !== true || !text.includes('[助理事件 ')) return
+    this.events().settle(session, text)
+  }
+
+  private events(): AssistantEventRunner {
+    return this.eventRunner ??= new AssistantEventRunner({
+      rule: () => this.settingsValue.assistantEvents,
+      observers: () => [...this.settings.observers],
+      snapshot: () => this.assistantEventsSnapshot(),
+      deliver: (session, text) => Boolean(this.d.deliverToSession(session, text)),
+      kept: {
+        read: () => { try { return JSON.parse(readFileSync(this.assistantEventsPath(), 'utf8')) as unknown } catch { return undefined } },
+        write: state => {
+          const path = this.assistantEventsPath(), temporary = `${path}.tmp-${String(process.pid)}`
+          try { mkdirSync(dirname(path), { recursive: true }); writeFileSync(temporary, JSON.stringify(state), { mode: 0o600, flush: true }); renameSync(temporary, path) } catch (error) { this.d.logger.warn('superagent: assistant events state not written: %s', String(error)) }
+        },
+        clear: () => { try { rmSync(this.assistantEventsPath(), { force: true }) } catch { /* nothing kept */ } },
+      },
+      // An event the observer did not settle in an hour, or that nobody could be told for an hour: the owner gets one card.
+      escalate: ({ token, text, why }) => {
+        const out = this.decisions.propose({ source: 'tool', by: 'assistant-events', at: this.now(), question: `团队助理没有处理事件 ${token}：${text}${why === 'undelivered' ? '（一小时里没有观察者收到它）' : '（观察者一小时内没有处理）'}`,
+          reason: `${token} · 去看团队现状；知道了 就关掉这张卡。`, spec: { level: 'P2', options: ['知道了', '先忽略 24 小时'], recommended: '知道了' } })
+        if (!out.ok) this.d.logger.warn('superagent: assistant event %s could not be raised for the owner (%s)', token, out.code)
+        return out.ok
+      },
+      now: () => this.now(),
+      logger: this.d.logger,
+      ...(this.d.yglEvidenceProbe !== undefined ? { yglEvidenceProbe: this.d.yglEvidenceProbe } : {}),
+      ...(this.d.yglProbeTimeoutMs !== undefined ? { yglProbeTimeoutMs: this.d.yglProbeTimeoutMs } : {}),
+    })
+  }
+
+  private assistantEventsPath(): string { return join(this.stateDir, 'assistant-events.json') }
+
+  /**
+   * #931 R3a-2b: the team as the event core wants it. Undefined while it cannot be read as one: the host has no seat source,
+   * is not bound to a team, has just started, or the team is paused. Remote members are left out (the host cannot see them
+   * work) and so are observers and personal assistants; a source that fails leaves its seat's idleness unknown.
+   */
+  private assistantEventsSnapshot(): TeamSnapshot | undefined {
+    if (this.d.sessionLoaded === undefined || !this.teamBound() || this.d.bootSettled?.() === false || this.settingsValue.paused === true) return undefined
+    const part = <T>(read: () => T | undefined): T | undefined => { try { return read() } catch { return undefined } }
+    const nowMs = Date.parse(this.now())
+    let lastActivityMs: number | undefined
+    let lastReadyAtMs: number | null = null
+    const reports = new Map<string, { state: string; at: string }>()
+    this.store.tickets.forEach(ticket => {
+      const touched = Date.parse(ticket.updatedAt)
+      if (Number.isFinite(touched) && (lastActivityMs === undefined || touched > lastActivityMs)) lastActivityMs = touched
+      for (const assignment of ticket.assignments) {
+        if (assignment.report?.state === 'ready') {
+          const readyAt = Date.parse(assignment.report.at)
+          if (Number.isFinite(readyAt) && (lastReadyAtMs === null || readyAt > lastReadyAtMs)) lastReadyAtMs = readyAt
+        }
+      }
+      const report = ticket.assignments.at(-1)?.report
+      const member = report === undefined ? undefined : this.executor.memberOfTicket(ticket.id)?.member ?? this.executor.lastMemberOf(ticket.id)
+      if (report !== undefined && member !== undefined) { const kept = reports.get(member); if (kept === undefined || report.at > kept.at) reports.set(member, { state: report.state, at: report.at }) }
+    })
+    const seats: SeatSnapshot[] = this.membersView().members
+      .filter(row => row.role !== 'observer' && row.remote !== true && !this.isAssistant(row.sessionId))
+      .map(row => {
+        const busy = part(() => this.d.sessionBusy?.(row.sessionId))
+        const queues = part(() => this.d.seatQueues?.(row.sessionId))
+        const report = reports.get(row.sessionId)
+        return { session: row.sessionId, role: row.role === 'router' ? 'router' as const : 'member' as const, loaded: row.loaded, idle: busy === undefined ? undefined : !busy,
+          openTickets: this.executor.ticketsOf(row.sessionId).length, ...(report !== undefined ? { lastReport: report.state } : {}), queued: queues === undefined ? 0 : queues.queued + queues.steered }
+      })
+    // A card that was superseded, decided or withdrawn is no longer open, so it is not here: the cards below are all current.
+    const cards = this.decisions.open().filter(card => card.observerBinding !== undefined).map(card => ({ id: card.id, atMs: Date.parse(card.at), stale: false }))
+      .filter(card => Number.isFinite(card.atMs))
+    const balance: BalanceSeatSnapshot[] = this.teamBalance().seats.map(row => ({
+      session: row.session,
+      lessonsStatus: row.lessons.status,
+      lessonsImbalanced: row.lessons.status === 'ok' && row.lessons.imbalanced,
+      ...(row.lessons.status === 'ok' ? { right: row.lessons.right, wrong: row.lessons.wrong } : {}),
+      negationSufficient: row.negationPer100.sufficient,
+      negationExceeded: row.negationPer100.exceeded,
+      negationPer100: row.negationPer100.density,
+      sampleChars: row.negationPer100.sampleChars,
+    }))
+    const goalRule = this.settingsValue.goal
+    const goalUpdatedMs = goalRule?.updatedAt !== undefined ? Date.parse(goalRule.updatedAt) : NaN
+    const goal: GoalSnapshot | undefined = goalRule === undefined ? undefined : {
+      text: goalRule.text,
+      ...(goalRule.node !== undefined ? { node: goalRule.node } : {}),
+      everyMin: goalRule.everyMin,
+      ...(Number.isFinite(goalUpdatedMs) ? { updatedAtMs: goalUpdatedMs } : {}),
+      lastReadyAtMs,
+      yglStatus: 'ygl-skipped',
+      ...(goalRule.node !== undefined && this.d.yglEvidenceProbe === undefined ? { yglSkipReason: 'no-ygl-probe' } : {}),
+    }
+    const sc = this.teamScorecard()
+    const self: SelfSnapshot = {
+      breaches: sc.selfCheck.breaches.map(b => b.metric),
+      summary: sc.selfCheck.breaches.map(b => b.summary).join('; '),
+    }
+    return { nowMs, seats, lastActivityMs, cards, balance, ...(goal !== undefined ? { goal } : {}), self }
+  }
+
+  /**
+   * #931 R3d (G8): per-seat feedback balance across all local seats of this team (router, members, and observer itself;
+   * excludes remote seats and `personal-assistant`). When `dsh-prompt-templates` is absent or exposes no lesson summary,
+   * each seat explicitly reports `lessons: { status: 'unavailable', reason }` without fabricating `0/0`.
+   */
+  teamBalance(options?: BalanceOptions): TeamBalanceView {
+    const part = <T>(read: () => T | undefined): T | undefined => { try { return read() } catch { return undefined } }
+    const reportsBySeat = new Map<string, Array<{ at: string; summary: string }>>()
+    this.store.tickets.forEach(ticket => {
+      const report = ticket.assignments.at(-1)?.report
+      if (report === undefined || typeof report.summary !== 'string' || report.summary.trim() === '') return
+      const member = this.executor.memberOfTicket(ticket.id)?.member ?? this.executor.lastMemberOf(ticket.id)
+      if (member === undefined) return
+      let list = reportsBySeat.get(member)
+      if (list === undefined) { list = []; reportsBySeat.set(member, list) }
+      list.push({ at: report.at, summary: report.summary })
+    })
+    const inputs: SeatBalanceInput[] = this.membersView().members
+      .filter(row => row.remote !== true && !this.isAssistant(row.sessionId))
+      .map(row => {
+        const recent = [...(reportsBySeat.get(row.sessionId) ?? [])]
+          .sort((a, b) => b.at.localeCompare(a.at))
+          .map(entry => entry.summary)
+        const notes = part(() => this.d.seatNotes?.(row.sessionId))
+        return {
+          session: row.sessionId,
+          ...(row.name !== undefined ? { name: row.name } : {}),
+          role: row.role === 'router' ? 'router' as const : row.role === 'observer' ? 'observer' as const : 'member' as const,
+          ...(notes?.lessons !== undefined ? { lessons: notes.lessons } : {}),
+          recentReports: recent,
+        }
+      })
+    return evaluateTeamBalance(inputs, options)
+  }
+
+  /**
+   * #931 R3e (J): 7-layer assistant self-scorecard derived from this team's existing ledgers (tickets, decisions, assistant
+   * events, assistant call audit, and optional prompt-templates / verification signals). Readable by this team's observer
+   * (`a2a_ticket_read { kind: "scorecard" }`) and the owner. Never exposes raw report/note text or credentials.
+   */
+  teamScorecard(options?: Partial<ScorecardThresholds>): ScorecardReport {
+    const part = <T>(read: () => T | undefined): T | undefined => { try { return read() } catch { return undefined } }
+    const nowMs = Date.parse(this.now())
+
+    // Layer 1: Results (ready outcomes & recency)
+    let readyCount = 0
+    let lastReadyAtMs: number | null = null
+    const observerSession = this.settings.observers[0] ?? null
+    const observerTexts: Array<{ at: string; text: string }> = []
+    this.store.tickets.forEach(ticket => {
+      for (const assignment of ticket.assignments) {
+        if (assignment.report?.state === 'ready') {
+          readyCount++
+          const atMs = Date.parse(assignment.report.at)
+          if (Number.isFinite(atMs) && (lastReadyAtMs === null || atMs > lastReadyAtMs)) lastReadyAtMs = atMs
+        }
+      }
+      if (observerSession !== null) {
+        const prefix = `${observerSession}:`
+        for (const input of ticket.inputs) {
+          if (input.kind === 'note' && typeof input.text === 'string' && input.text.includes(prefix)) {
+            observerTexts.push({ at: input.at ?? ticket.updatedAt, text: input.text })
+          }
+        }
+      }
+    })
+
+    // Layer 2 & 5: Owner Burden + Observer Decisions (including 24h owner overrides)
+    let ownerDecisionsCount = 0
+    const ownerHandleDurationsMs: number[] = []
+    for (const card of this.decisions.list()) {
+      if (card.decided !== undefined && (card.decided.by === undefined || card.decided.by === 'delegate')) {
+        ownerDecisionsCount++
+        const start = Date.parse(card.at), end = Date.parse(card.decided.at)
+        if (Number.isFinite(start) && Number.isFinite(end) && end >= start) ownerHandleDurationsMs.push(end - start)
+      }
+    }
+    const waitingCardsCount = this.decisions.open().length
+
+    const obsHistory = this.decisions.observerHistory()
+    let overriddenWithin24h = 0
+    const byTargetKind: Record<string, number> = {}
+    for (const card of obsHistory) {
+      const dec = card.observerDecision!
+      const kind = dec.target?.kind ?? card.source
+      byTargetKind[kind] = (byTargetKind[kind] ?? 0) + 1
+      if (typeof dec.reason === 'string' && dec.reason.trim() !== '') {
+        observerTexts.push({ at: dec.at, text: dec.reason })
+      }
+      if (dec.correction !== undefined) {
+        const decMs = Date.parse(dec.at), corrMs = Date.parse(dec.correction.at)
+        if (Number.isFinite(decMs) && Number.isFinite(corrMs) && corrMs - decMs <= OBSERVER_DECISION_WINDOW_MS) {
+          overriddenWithin24h++
+        }
+      }
+    }
+
+    // Layer 3: Team Flow
+    const teamFlow = this.eventRunner !== undefined
+      ? this.eventRunner.flowMetrics()
+      : { available: false, freeMinutes: 0, haltMinutes: 0, pileCount: 0, jamCount: 0, openEventsCount: 0, responseDelaysMs: [] }
+
+    // Layer 4: Interventions (by method from assistant call audit + observer decisions)
+    const byMethod: Record<string, number> = {}
+    const auditOut = this.assistantCalls(200)
+    if (auditOut.ok === true && Array.isArray(auditOut.calls)) {
+      for (const row of auditOut.calls as Array<{ command?: unknown }>) {
+        if (typeof row.command === 'string' && row.command !== 'help') {
+          byMethod[row.command] = (byMethod[row.command] ?? 0) + 1
+        }
+      }
+    }
+    if (obsHistory.length > 0 && byMethod.decide === undefined) {
+      byMethod.decide = obsHistory.length
+    }
+    const signals = part(() => this.d.scorecardSignals?.())
+
+    // Layer 7: Self Balance (observer's own lessons & recent notes)
+    const observerNotes = observerSession !== null ? part(() => this.d.seatNotes?.(observerSession)) : undefined
+    const recentTexts = [...observerTexts].sort((a, b) => b.at.localeCompare(a.at)).slice(0, 5).map(r => r.text)
+
+    return evaluateScorecard({
+      nowMs,
+      results: { readyCount, lastReadyAtMs },
+      ownerBurden: { ownerDecisionsCount, waitingCardsCount, ownerHandleDurationsMs },
+      teamFlow,
+      interventions: {
+        byMethod,
+        ...(signals?.reviewedCount !== undefined ? { reviewedCount: signals.reviewedCount } : {}),
+        ...(signals?.adoptedCount !== undefined ? { adoptedCount: signals.adoptedCount } : {}),
+        ...(signals?.interruptedGoodDirectionCount !== undefined ? { interruptedGoodDirectionCount: signals.interruptedGoodDirectionCount } : {}),
+      },
+      decisions: { total: obsHistory.length, overriddenWithin24h, byTargetKind },
+      claimAccuracy: signals !== undefined && (signals.checkedCount !== undefined || signals.falseCompletionCount !== undefined)
+        ? {
+          ...(signals.checkedCount !== undefined ? { checkedCount: signals.checkedCount } : {}),
+          ...(signals.falseCompletionCount !== undefined ? { falseCompletionCount: signals.falseCompletionCount } : {}),
+        }
+        : undefined,
+      selfBalance: {
+        observerSession,
+        ...(observerNotes?.lessons !== undefined ? { lessons: observerNotes.lessons } : {}),
+        recentTexts,
+      },
+    }, options)
+  }
+
+  stop(): Promise<void> { try { this.decisions.close() } catch (error) { this.d.logger.warn('superagent: decision book not written on stop: %s', String(error)) } this.executor.close(); this.roster.close(); this.disposeTimer?.(); this.disposeTimer = undefined; this.retentionTimer?.(); this.retentionTimer = undefined; this.eventsTimer?.(); this.eventsTimer = undefined; this.healthTimer?.(); this.healthTimer = undefined; this.pushTimer?.(); this.pushTimer = undefined; this.releaseTimer?.(); this.releaseTimer = undefined; this.started = false; return this.a2a.stop() }
 
   /** Run the A2A Source's mailbox loop exactly while its Source is on. */
   private syncA2a(): void {
@@ -647,6 +1234,184 @@ export class SuperagentHost {
   /** Local team seats running personal-assistant: addressable as seats on the market, excluded from ticket dispatch. */
   private assistants(): string[] { return this.settings.members.filter(id => this.isAssistant(id)) }
 
+  /**
+   * #931: whether a ticket or context read hands `reader` text from a seat that holds outside content: a seat on another host,
+   * or a local session the host has marked. The seats are those behind the session, tickets or decisions the answer names.
+   * A refused read, an empty decision list, and a ticket row of ids and states alone hand over nobody's words.
+   */
+  readCarriesExternal(reader: string, answer: { ok?: unknown; session?: unknown; ticket?: unknown; tickets?: unknown; decisions?: unknown }): boolean {
+    if (answer.ok !== true) return false
+    const rows = [answer.ticket, ...(Array.isArray(answer.tickets) ? answer.tickets : [])]
+    const said = (text: unknown): boolean => typeof text === 'string' && text.trim() !== ''
+    const tickets = rows.flatMap(value => {
+      const row = value as { id?: unknown; report?: { summary?: unknown } | null; latestAssignment?: { report?: { summary?: unknown } | null } | null; question?: unknown; attention?: { question?: unknown } | null; cardNotices?: unknown } | null | undefined
+      const words = said(row?.report?.summary) || said(row?.latestAssignment?.report?.summary) || said(row?.question) || said(row?.attention?.question) || (Array.isArray(row?.cardNotices) && row.cardNotices.length > 0)
+      return typeof row?.id === 'string' && words ? [row.id] : []
+    })
+    const seats = [
+      typeof answer.session === 'string' ? answer.session : undefined,
+      ...tickets.flatMap(id => [this.executor.memberOfTicket(id)?.member, this.executor.lastMemberOf(id)]),
+      Array.isArray(answer.decisions) && answer.decisions.length > 0 ? this.settingsValue.router : undefined,
+    ]
+    return seats.some(seat => seat !== undefined && seat !== '' && seat !== reader && (this.peerRemote(seat) !== undefined || this.d.externalMarkOf?.(seat) === true))
+  }
+
+  /**
+   * #931 R1c: the observer's read of one teammate's recent turns or failures (`a2a_ticket_read { kind: 'context' }`),
+   * over the R1b core. This host serves one team, so "the observer's team" is this one; the seat is the session's tool role
+   * here (only router or member can be read). The audit row (metadata and byte count, never text) is appended to
+   * observer-context-audit.jsonl before anything is returned; a failed write refuses the read.
+   */
+  observerContext(actor: string, args: { session_id?: unknown; view?: unknown; turns?: unknown }): Record<string, unknown> {
+    const team = 'this-team'
+    return readObserverContext({
+      observerTeam: id => this.isObserver(id) ? team : undefined,
+      seat: id => { const role = this.toolRoleOf(id); return role === undefined || this.peerRemote(id) ? undefined : { team, role } },
+      turnsOf: id => { try { return this.d.sessionTurns?.(id) } catch { return undefined } },
+      ...(this.d.sessionRecentTurns !== undefined ? { recentTurnsOf: (id: string, opts: { readonly maxTurns: number; readonly includeText: boolean }) => { try { return this.d.sessionRecentTurns?.(id, opts) } catch { return undefined } } } : {}),
+      factsOf: id => this.seatFacts(id),
+      restricted: id => this.d.restricted?.(id) === true,
+      now: () => Date.parse(this.now()),
+      agentKinds: this.d.observerContextAgentKinds ?? new Set<string>(),
+      audit: (row: ObserverContextAudit) => {
+        appendFileSync(join(this.stateDir, 'observer-context-audit.jsonl'), JSON.stringify({ at: this.now(), ...row }) + '\n')
+        return true
+      },
+    }, actor, args) as unknown as Record<string, unknown>
+  }
+
+  /** #931 R1e: what the host knows of one seat of this team now, for the observer's summary. */
+  private seatFacts(session: string): SeatFacts {
+    // A source that fails reads as absent, never as empty.
+    const part = <T>(read: () => T | undefined): T | undefined => { try { return read() } catch { return undefined } }
+    let lastReport: SeatFacts['lastReport']
+    this.store.tickets.forEach(ticket => {
+      if ((this.executor.memberOfTicket(ticket.id)?.member ?? this.executor.lastMemberOf(ticket.id)) !== session) return
+      const report = ticket.assignments.at(-1)?.report
+      if (report !== undefined && (lastReport === undefined || report.at > lastReport.at)) lastReport = { ticketId: ticket.id, state: report.state, summary: report.summary, at: report.at }
+    })
+    const busy = part(() => this.d.sessionBusy?.(session))
+    const queues = part(() => this.d.seatQueues?.(session))
+    const lastStopReason = part(() => this.d.sessionStopReason?.(session))
+    const selfChecks = part(() => this.d.selfChecksOf?.(session))
+    return {
+      openTickets: this.executor.ticketsOf(session).map(id => ({ id, title: this.store.tickets.get(id)?.title ?? '', stage: this.ticket(id)?.stage ?? null })),
+      ...(this.settingsValue.goal !== undefined ? { goal: this.settingsValue.goal.text } : {}),
+      ...(busy !== undefined ? { busy } : {}),
+      ...(lastReport !== undefined ? { lastReport } : {}),
+      ...(queues !== undefined ? { queues } : {}),
+      ...(lastStopReason !== undefined ? { lastStopReason } : {}),
+      ...(selfChecks !== undefined ? { selfChecks } : {}),
+      ...part(() => this.d.seatNotes?.(session)),
+    }
+  }
+
+  /** #931 5f: the assistant scope as it stands, and the commands an owner can turn on, for the owner's settings page. */
+  assistantScopeView(): Record<string, unknown> {
+    const scope = this.settingsValue.assistantScope
+    return { ok: true, scope: scope ?? null, active: scopeActive(scope), commands: assistantScopeCommands() }
+  }
+
+  /** #931 R2b: whether `a2a_user` is offered to this session: an observer of this team, with the owner's assistant scope on. */
+  assistantUserOffered(session: string): boolean { return this.isObserver(session) && scopeActive(this.settingsValue.assistantScope) }
+
+  /** The name this team's `a2a_user` calls carry in the audit (`a2a_user:<team>:<session>`): its id, else its canvas, else 'team'. */
+  assistantAuditTeam(): string { return this.d.decisionTeamId ?? this.settingsValue.canvas ?? 'team' }
+
+  /**
+   * #931 R2c: the `a2a_user` calls of this team's assistant, newest first, for the team panel: when, which seat, which command, what it
+   * named and the digest of its arguments. Only this team's rows, and never the arguments (they are not kept).
+   */
+  assistantCalls(limit = 50): Record<string, unknown> {
+    const read = this.d.assistantAuditRead
+    if (read === undefined) return { ok: false, code: 'not-available', error: 'this host keeps no audit to read' }
+    const team = this.assistantAuditTeam()
+    let rows: readonly OwnerDelegateAuditEntry[]
+    try { rows = read(assistantAuditMatch(team), limit) } catch { return { ok: false, code: 'unreadable', error: 'the audit could not be read' } }
+    const calls = rows.flatMap(row => { const call = projectAssistantCall(row, team); return call === undefined ? [] : [call] })
+    return { ok: true, team, calls }
+  }
+
+  /** A decision for `a2a_user`: the observer's decide door. A team message grant is another design's to decide, so it is refused here. */
+  private assistantDecide(who: string, a: { card_id: string; generation: string; option: string; reason: string }): Record<string, unknown> {
+    if (this.isPeerChannelCard(a.card_id)) return { ok: false, code: 'not-granted', error: 'a team message grant is decided with a2a_decision_decide' }
+    return this.observerOrApproverDecide(who, a.card_id, a.generation, a.option, a.reason)
+  }
+
+  /** #931 5d: the request ids `session prompt` has seen lately (in memory, as the owner's prompt keeps them). */
+  private readonly assistantPromptIds = new PromptIdempotency(() => Date.parse(this.now()))
+
+  /** The router or a member of this team on this host: what an assistant reads and talks to. Never an assistant, an observer, a remote seat or a session of no team. */
+  private assistantSeat(session: string): boolean {
+    const role = this.toolRoleOf(session)
+    return (role === 'router' || role === 'member') && !this.peerRemote(session)
+  }
+
+  /** #931 5d `session read`: a teammate's newest turns, through the context read's own rules. A session that holds another team's result is not served. */
+  private assistantSessionRead(actor: string, args: { session_id?: unknown; turns?: unknown }): Record<string, unknown> {
+    const session = typeof args.session_id === 'string' ? args.session_id : ''
+    if (this.isObserver(actor) && this.assistantSeat(session) && this.d.restricted?.(session) === true) return { ok: false, code: 'restricted', error: 'that session holds another team\'s result, which is not read out' }
+    return this.observerContext(actor, { session_id: session, view: 'turns', turns: args.turns })
+  }
+
+  /** #931 5d `session prompt`. */
+  private assistantSessionPrompt(actor: string, prompt: Parameters<typeof promptSeat>[2]): Record<string, unknown> {
+    const deliver = this.d.seatPrompt
+    if (deliver === undefined) return { ok: false, code: 'not-available', error: 'this host cannot put a line into a session' }
+    return promptSeat({
+      isSeat: id => this.assistantSeat(id),
+      idempotency: this.assistantPromptIds,
+      deliver,
+      // Clean only when the host says so: a host that cannot tell, treats the line as carrying outside content.
+      actorClean: id => this.d.externalMarkOf?.(id) === false,
+      mark: id => { this.d.markExternal?.(id) },
+    }, actor, prompt)
+  }
+
+  /** #931 R2b: one `a2a_user` call by the observer, through the gates, the audit that comes first, and the sweep. */
+  assistantUser(actor: string, args: unknown): Record<string, unknown> {
+    const out = this.assistantUserCall(actor, args)
+    // #931 R3b: a call that quotes an event's token settles that event, whatever the call was.
+    if (out.ok === true) this.assistantEventsSettle(actor, stringsOf(args).join('\n'))
+    return out
+  }
+
+  private assistantUserCall(actor: string, args: unknown): Record<string, unknown> {
+    return runAssistantUser({
+      observerTeam: id => this.isObserver(id) ? this.assistantAuditTeam() : undefined,
+      scope: () => this.settingsValue.assistantScope,
+      audit: row => this.d.assistantUserAudit?.(row) === true,
+      context: (who, query) => this.observerContext(who, query),
+      teamView: () => {
+        const view = this.membersView(), seats = view.members.filter(row => !this.isAssistant(row.sessionId))
+        return { id: view.teamId, canvas: view.canvas, router: view.router, paused: this.settingsValue.paused === true,
+          ...(this.settingsValue.goal !== undefined ? { goal: this.settingsValue.goal } : {}),
+          seats: { router: seats.filter(row => row.role === 'router').length, observers: seats.filter(row => row.role === 'observer').length, members: seats.filter(row => row.role === 'member').length },
+          openTickets: this.store.tickets.where(ticket => ticket.ended === undefined).length, waitingCards: this.decisionCards().length }
+      },
+      // Only the open work, compact: no mandate, inputs or channel addresses, and none of the host's own settings.
+      stateView: query => this.state({ only: query.only, openOnly: true, summary: true, ...(query.summaryMax !== undefined ? { summaryMax: query.summaryMax } : {}) }, { readOnlyHealth: true }),
+      decisionView: () => this.decisionCards().map(card => ({ id: card.id, source: card.source, level: card.level, question: card.question, ...(card.reason !== undefined ? { reason: clip(card.reason, 600) } : {}),
+        options: card.options, recommended: card.recommended, at: card.at, ...(card.title !== undefined ? { title: card.title } : {}),
+        ...(card.ticketId !== undefined ? { ticketId: card.ticketId } : {}), ...(card.relatedTicketId !== undefined ? { relatedTicketId: card.relatedTicketId } : {}) })),
+      sessionRead: (who, query) => this.assistantSessionRead(who, query),
+      sessionPrompt: (who, prompt) => this.assistantSessionPrompt(who, prompt),
+      membersView: () => { const view = this.membersView(); return { teamId: view.teamId, canvas: view.canvas, router: view.router, members: view.members.filter(row => !this.isAssistant(row.sessionId)).map(row => ({ sessionId: row.sessionId, name: row.name, ...(row.seatId !== undefined ? { seatId: row.seatId } : {}), role: row.role, loaded: row.loaded, ...(row.remote === true ? { remote: true } : {}), ...(row.repo !== undefined ? { repo: row.repo } : {}) })) } },
+      requestStatus: triggerId => this.requestStatus(triggerId),
+      // The writes are the observer's own tools' doors: the same gates, the same audit, in the assistant's own name.
+      decide: (who, a) => this.assistantDecide(who, a),
+      answerWithOption: (who, a) => {
+        const target = this.decisions.get(a.card_id)?.observerBinding?.target
+        if (target?.kind !== 'ticket-answer' || target.ticketId !== a.ticket_id) return { ok: false, code: 'not-this-ticket', error: 'that card is not the open question of this ticket' }
+        return this.assistantDecide(who, { card_id: a.card_id, generation: a.generation, option: a.option, reason: a.reason })
+      },
+      note: (who, ticketId, text) => this.observerNote(who, ticketId, text),
+      request: (who, text) => this.requestForMember(who, text),
+      teamIds: () => [this.assistantAuditTeam(), this.d.decisionTeamId, this.settingsValue.canvas].filter((id): id is string => typeof id === 'string' && id !== ''),
+      assistantCalls: limit => this.assistantCalls(limit),
+    }, actor, args)
+  }
+
   /** A session's tool list: its role, an observer or personal assistant taking its own preset role. */
   toolRoleOf(sessionId: string): Exclude<Role, 'builder'> | undefined {
     const role = this.roleOf(sessionId)
@@ -676,9 +1441,95 @@ export class SuperagentHost {
   /** Legacy unnumbered fallback ONLY when a caller never supplies runtime turn numbers. */
   private readonly unnumberedTurnRuns = new Map<string, { readonly ticketId: string; readonly run: string }>()
 
+  /** #990: upper bound on per-session turn-run tracking and role-fallback warnings across session churn. */
+  private static readonly TURN_RUN_SESSION_CAP = 512
+  private static readonly ROLE_FALLBACK_WARN_CAP = 512
+  /** #990: tracks which session tables have logged an active-session overflow warning while above cap. */
+  private readonly sessionTableOverflowWarned = new Set<string>()
+
+  private warnSessionTableOverflow(table: string, size: number): void {
+    if (this.sessionTableOverflowWarned.has(table)) return
+    this.sessionTableOverflowWarned.add(table)
+    this.d.logger.warn('superagent: %s has %d active sessions (above cap %d); keeping all active entries', table, size, SuperagentHost.TURN_RUN_SESSION_CAP)
+  }
+
+  private clearSessionTableOverflowWarning(table: string, size: number): void {
+    if (size <= SuperagentHost.TURN_RUN_SESSION_CAP) this.sessionTableOverflowWarned.delete(table)
+  }
+
+  /** #990: whether `sessionId` currently has an open/stopping/unconsumed turn or active executor binding. */
+  private isActiveTurnSession(sessionId: string): boolean {
+    if (this.openTurns.has(sessionId)) return true
+    if ((this.stoppingTurns.get(sessionId)?.length ?? 0) > 0) return true
+    if ((this.turnRuns.get(sessionId)?.size ?? 0) > 0) return true
+    if (this.unnumberedTurnRuns.has(sessionId)) return true
+    return this.executor.hasActiveWork(sessionId)
+  }
+
+  /**
+   * #990: evict only ended/idle `turnRuns` sentinels above `TURN_RUN_SESSION_CAP`.
+   * Active/in-use sessions are never deleted; if active sessions alone exceed the cap, emit a warning instead.
+   */
+  private pruneInactiveTurnSessions(protectSessionId?: string): void {
+    if (this.turnRuns.size <= SuperagentHost.TURN_RUN_SESSION_CAP) {
+      this.clearSessionTableOverflowWarning('turnRuns', this.turnRuns.size)
+      return
+    }
+    for (const sid of this.turnRuns.keys()) {
+      if (this.turnRuns.size <= SuperagentHost.TURN_RUN_SESSION_CAP) break
+      if (sid === protectSessionId || this.isActiveTurnSession(sid)) continue
+      this.turnRuns.delete(sid)
+    }
+    if (this.turnRuns.size > SuperagentHost.TURN_RUN_SESSION_CAP) {
+      this.warnSessionTableOverflow('turnRuns', this.turnRuns.size)
+    } else {
+      this.clearSessionTableOverflowWarning('turnRuns', this.turnRuns.size)
+    }
+  }
+
+  /** #990: reclaim per-session in-memory turn/warning caches when a session agent is disposed. */
+  forgetSession(sessionId: string): void {
+    this.turnRuns.delete(sessionId)
+    this.openTurns.delete(sessionId)
+    this.stoppingTurns.delete(sessionId)
+    this.unnumberedTurnRuns.delete(sessionId)
+    this.roleFallbackWarned.delete(sessionId)
+    this.executor.forgetMember(sessionId)
+    this.clearSessionTableOverflowWarning('turnRuns', this.turnRuns.size)
+    this.clearSessionTableOverflowWarning('openTurns', this.openTurns.size)
+    this.clearSessionTableOverflowWarning('stoppingTurns', this.stoppingTurns.size)
+    this.clearSessionTableOverflowWarning('unnumberedTurnRuns', this.unnumberedTurnRuns.size)
+  }
+
+  /** #990: read-only sizes of per-session turn-run and warning caches (diagnostics and memory-bound regressions). */
+  sessionTrackingCacheSizes(): {
+    readonly turnRuns: number
+    readonly openTurns: number
+    readonly stoppingTurns: number
+    readonly unnumberedTurnRuns: number
+    readonly roleFallbackWarned: number
+    readonly executorMember: ReturnType<MemberExecutor['memberCacheSizes']>
+  } {
+    return {
+      turnRuns: this.turnRuns.size,
+      openTurns: this.openTurns.size,
+      stoppingTurns: this.stoppingTurns.size,
+      unnumberedTurnRuns: this.unnumberedTurnRuns.size,
+      roleFallbackWarned: this.roleFallbackWarned.size,
+      executorMember: this.executor.memberCacheSizes(),
+    }
+  }
+
   private turnMapOf(sessionId: string): Map<number, { readonly ticketId: string; readonly run: string }> {
     let map = this.turnRuns.get(sessionId)
-    if (map === undefined) { map = new Map(); this.turnRuns.set(sessionId, map) }
+    if (map === undefined) {
+      map = new Map()
+      this.turnRuns.set(sessionId, map)
+      this.pruneInactiveTurnSessions(sessionId)
+    } else {
+      this.turnRuns.delete(sessionId)
+      this.turnRuns.set(sessionId, map)
+    }
     return map
   }
 
@@ -696,7 +1547,18 @@ export class SuperagentHost {
     const q = this.stoppingTurns.get(sessionId) ?? []
     q.push(turn)
     if (q.length > 64) q.shift()
+    this.stoppingTurns.delete(sessionId)
     this.stoppingTurns.set(sessionId, q)
+    if (this.stoppingTurns.size > SuperagentHost.TURN_RUN_SESSION_CAP) {
+      for (const [sid, pending] of this.stoppingTurns) {
+        if (pending.length === 0) this.stoppingTurns.delete(sid)
+      }
+      if (this.stoppingTurns.size > SuperagentHost.TURN_RUN_SESSION_CAP) {
+        this.warnSessionTableOverflow('stoppingTurns', this.stoppingTurns.size)
+      } else {
+        this.clearSessionTableOverflowWarning('stoppingTurns', this.stoppingTurns.size)
+      }
+    }
   }
 
   /** #965 T08: read the host-recognized execution run bound to `sessionId`'s turn (never guesses from session history or crosses turns). */
@@ -728,15 +1590,25 @@ export class SuperagentHost {
     if (turn !== undefined && stoppingQueue !== undefined) {
       const idx = stoppingQueue.indexOf(turn)
       if (idx !== -1) stoppingQueue.splice(idx, 1)
-      if (stoppingQueue.length === 0) this.stoppingTurns.delete(sessionId)
+      if (stoppingQueue.length === 0) {
+        this.stoppingTurns.delete(sessionId)
+        this.clearSessionTableOverflowWarning('stoppingTurns', this.stoppingTurns.size)
+      }
     } else if (turn === undefined && stoppingQueue !== undefined && stoppingQueue.length > 0) {
       turn = stoppingQueue.shift()
-      if (stoppingQueue.length === 0) this.stoppingTurns.delete(sessionId)
+      if (stoppingQueue.length === 0) {
+        this.stoppingTurns.delete(sessionId)
+        this.clearSessionTableOverflowWarning('stoppingTurns', this.stoppingTurns.size)
+      }
     }
     if (explicitRun !== undefined) {
       if (turn !== undefined) {
         this.turnRuns.get(sessionId)?.delete(turn)
-        if (this.openTurns.get(sessionId) === turn) this.openTurns.delete(sessionId)
+        if (this.openTurns.get(sessionId) === turn) {
+          this.openTurns.delete(sessionId)
+          this.clearSessionTableOverflowWarning('openTurns', this.openTurns.size)
+        }
+        this.pruneInactiveTurnSessions()
       }
       return { kind: 'run', run: explicitRun }
     }
@@ -744,7 +1616,11 @@ export class SuperagentHost {
       const map = this.turnRuns.get(sessionId)
       const entry = map?.get(turn)
       map?.delete(turn)
-      if (this.openTurns.get(sessionId) === turn) this.openTurns.delete(sessionId)
+      if (this.openTurns.get(sessionId) === turn) {
+        this.openTurns.delete(sessionId)
+        this.clearSessionTableOverflowWarning('openTurns', this.openTurns.size)
+      }
+      this.pruneInactiveTurnSessions()
       return entry !== undefined ? { kind: 'run', run: entry.run } : { kind: 'unattributed' }
     }
     // No explicit turn or stopping turn: after any slot release/supersede (`requiresRunAttribution`) an unattributed
@@ -758,6 +1634,8 @@ export class SuperagentHost {
       const entry = map?.get(open)
       map?.delete(open)
       this.openTurns.delete(sessionId)
+      this.clearSessionTableOverflowWarning('openTurns', this.openTurns.size)
+      this.pruneInactiveTurnSessions()
       return entry !== undefined ? { kind: 'run', run: entry.run } : { kind: 'legacy' }
     }
     if (this.turnRuns.has(sessionId)) {
@@ -765,6 +1643,7 @@ export class SuperagentHost {
     }
     const legacy = this.unnumberedTurnRuns.get(sessionId)
     this.unnumberedTurnRuns.delete(sessionId)
+    this.clearSessionTableOverflowWarning('unnumberedTurnRuns', this.unnumberedTurnRuns.size)
     return legacy !== undefined ? { kind: 'run', run: legacy.run } : { kind: 'legacy' }
   }
 
@@ -774,6 +1653,43 @@ export class SuperagentHost {
     if (resolved.kind === 'unattributed') return
     this.memberEvent(sessionId, 'idle', resolved.kind === 'run' ? resolved.run : undefined)
   }
+  /** #1281: what a ticket was asked as, for matching a prompt or a summary against it. */
+  private faceOf(ticket: Ticket): TicketFace {
+    const asked = ticket.inputs.flatMap(input => input.kind === 'trigger' ? [this.store.triggers.get(input.triggerId)?.text ?? ''] : input.kind === 'note' ? [input.text] : [])
+    return { named: [ticket.title, ticket.mandate.scope, this.store.triggers.get(ticket.origin.triggerId)?.text ?? ''], referred: [...asked, ...(ticket.follows ?? []).map(f => f.thread)] }
+  }
+  private openHeld(member: string): Ticket[] {
+    return this.executor.list().filter(b => b.member === member).map(b => this.store.tickets.get(b.ticketId))
+      .filter((t): t is Ticket => t !== undefined && t.ended === undefined)
+  }
+  /** #1281: the open tickets a member holds that an owner-side prompt does not name: what the prompt asks is not theirs. */
+  private unnamedHeld(member: string, text: string): Ticket[] {
+    return this.openHeld(member).filter(t => !namesTicket(text, t.id, this.faceOf(t)))
+  }
+  /** #1281: the line an owner-side prompt carries to a member holding a ticket it is not about. */
+  proxyPromptNotice(member: string, text: string): string | undefined {
+    const held = this.unnamedHeld(member, text)
+    if (held.length === 0) return undefined
+    const named = held.map(t => `${t.id}「${clip(t.title.replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu, ' '), 60)}」`).join('、')
+    return `[superagent] 这条代输入没有经工单，不是工单 ${named} 的输入。它的结果不要用 a2a_ticket_report 报进该单：直接在会话里回复；需要成单就用 a2a_ticket_request 提出。`
+  }
+  /** #1281: a prompt was delivered. One that names a held ticket beside other numbers is remembered too, without the line. */
+  notedProxyPrompt(member: string, text: string): void {
+    const outside = this.openHeld(member).filter(t => { const face = this.faceOf(t); return !namesTicket(text, t.id, face) || namesOtherNumbers(text, face) })
+    this.executor.markProxied(member, outside.map(t => t.id))
+  }
+  /**
+   * #1281: a ready to ask about once: the seat took such a prompt while holding the ticket, and the summary says nothing
+   * of the ticket. The member repeats it with `confirm` when it is the ticket's own result.
+   */
+  readyNeedsConfirm(member: string, ticketId: string, summary: string): { readonly ok: false; readonly code: 'confirm-ticket'; readonly ticketId: string; readonly error: string } | undefined {
+    const held = this.executor.list().find(b => b.member === member && b.ticketId === ticketId)
+    const ticket = this.store.tickets.get(ticketId)
+    if (held?.proxied !== true || ticket === undefined || ticket.ended !== undefined) return undefined
+    if (speaksOfTicket(summary, ticket.id, this.faceOf(ticket))) return undefined
+    return { ok: false, code: 'confirm-ticket', ticketId, error: `这张单在你手上时收到过不属于它的代输入，而这份摘要看不出和工单 ${ticketId}「${clip(ticket.title, 60)}」有关。确实是本单的结果，就带 confirm: true 再报一次；是代输入那件事的结果，就不要报进本单：直接在会话里回复，或用 a2a_ticket_request 另开。` }
+  }
+
   /** The ticket a person stopped under this member's running turn, until that turn ends (the tool guard refuses its calls meanwhile). */
   haltedOf(sessionId: string): string | undefined { return this.executor.haltedBy(sessionId) }
   /** A member's turn failed (agent error): retried or reported as failed — by the team host when it is theirs. */
@@ -808,7 +1724,11 @@ export class SuperagentHost {
     if (numbered !== undefined) {
       this.unnumberedTurnRuns.delete(sessionId)
       const map = this.turnMapOf(sessionId)
+      this.openTurns.delete(sessionId)
       this.openTurns.set(sessionId, numbered)
+      if (this.openTurns.size > SuperagentHost.TURN_RUN_SESSION_CAP) {
+        this.warnSessionTableOverflow('openTurns', this.openTurns.size)
+      }
       if (key !== undefined && delivered !== undefined) {
         this.deliveredMessageRuns.delete(key)
         map.set(numbered, delivered)
@@ -831,7 +1751,11 @@ export class SuperagentHost {
     }
     if (key !== undefined && delivered !== undefined) {
       this.deliveredMessageRuns.delete(key)
+      this.unnumberedTurnRuns.delete(sessionId)
       this.unnumberedTurnRuns.set(sessionId, delivered)
+      if (this.unnumberedTurnRuns.size > SuperagentHost.TURN_RUN_SESSION_CAP) {
+        this.warnSessionTableOverflow('unnumberedTurnRuns', this.unnumberedTurnRuns.size)
+      }
       this.memberEvent(sessionId, 'read', delivered.run)
       return
     }
@@ -866,6 +1790,8 @@ export class SuperagentHost {
   private piEventLog: PiEvents | undefined
   /** The team's state directory (executor.json, pi-events.json, …). */
   private readonly stateDir: string
+  /** #1420: parsed retention archive files, by path, reused while a file keeps its identity and change stamps. */
+  private readonly archivedTicketCache: ArchiveCache = new Map()
   private piEvents(): PiEvents { return this.piEventLog ??= new PiEvents(join(this.stateDir, 'pi-events.json')) }
   /** Pi facts whose effect ran in this process (seat, run, event): never run again here, whatever the journal managed to write. */
   private readonly piApplied = new Set<string>()
@@ -874,6 +1800,10 @@ export class SuperagentHost {
 
   /** PR-C2: put a card into a member's session — local by host relay, remote by a signed request to its host. */
   private async deliverToMember(member: string, text: string, kind: 'assign' | 'input' | 'stop', ticketId: string, run?: string): Promise<boolean> {
+    // The executor filters each stored input before rendering a card. Its other input sends are
+    // lifecycle notices for a proven binding (owner chat return and transient error recovery).
+    // Remote intake still enforces its own admission decision; no exception is sent over the wire.
+    if (kind === 'assign' && !this.memberAccepting(member) && !this.executor.ownerDesignated(ticketId, member) && !this.executor.continuingAfterRestart(ticketId, member)) return false
     if (isChildTeam(member)) return await this.root.send(member, text, kind, ticketId)
     const remote = this.settings.remoteMembers.find(r => r.ref === member)
     // A CLI handle is never a session (#685 review F2): a Pi seat removed while its ticket runs still gets the stop in its
@@ -1017,7 +1947,9 @@ export class SuperagentHost {
       const out = this.d.deliverToSession(local, text, { ticketId: tid, ...(runId !== undefined ? { run: runId } : {}), kind: 'stop' })
       return { ok: typeof out === 'boolean' ? out : out.ok }
     }
-    const out = this.d.deliverToSession(local, text, { ticketId: tid, ...(runId !== undefined ? { run: runId } : {}), kind: op === 'input' ? 'input' : 'assign' })
+    if ((op === 'assign' || op === 'input') && !this.memberAccepting(local)) return { ok: false, code: 'member-accept', error: MEMBER_ACCEPT_REFUSAL }
+    // #1252: the team host sends a reply again until it hears an answer.
+    const out = this.d.deliverToSession(local, text, { ticketId: tid, ...(runId !== undefined ? { run: runId } : {}), kind: op === 'input' ? 'input' : 'assign' }, ...(op === 'reply' ? [{ oncePending: true }] : []))
     const ok = typeof out === 'boolean' ? out : out.ok
     if (ok && typeof out === 'object' && typeof out.messageId === 'string' && out.messageId !== '' && runId !== undefined && (op === 'assign' || op === 'input')) {
       this.recordDeliveredSessionMessage(local, out.messageId, tid, runId)
@@ -1197,7 +2129,7 @@ export class SuperagentHost {
    * start fans into nothing), accepted at once with the part's title and scope under the parent's rules: the router's
    * split is the decision. A part may name its member. The parent is held from members from now on.
    */
-  splitParent(parentId: string, asked: string, parts: ReadonlyArray<{ title: string; scope: string; member?: string }>, reason: string): { ok: true; children: string[]; refused: Array<{ part: number; member: string }> } | { ok: false; code: string; error: string } {
+  splitParent(parentId: string, asked: string, parts: ReadonlyArray<{ title: string; scope: string; member?: string; decisionCards?: readonly string[] }>, reason: string): { ok: true; children: string[]; refused: Array<{ part: number; member: string }> } | { ok: false; code: string; error: string } {
     const parent = this.store.tickets.get(parentId)
     const origin = parent === undefined ? undefined : this.store.triggers.get(parent.origin.triggerId)
     if (parent === undefined || origin === undefined || parent.ended) return { ok: false, code: 'ticket', error: 'no open ticket with that id' }
@@ -1218,6 +2150,7 @@ export class SuperagentHost {
         const decision = this.engine.decide(child.id, { kind: 'accept', title: part.title, scope: part.scope, reason, ...(rules.length > 0 ? { rules: [...rules] } : {}) } as never)
         if (decision.ticketId === undefined) return failed(`part ${String(index + 1)} opened no ticket`)
         children.push(decision.ticketId)
+        if (part.decisionCards !== undefined && part.decisionCards.length > 0) this.executor.setDecisionCards(decision.ticketId, part.decisionCards)
         const named = this.named.namedOf(parentId)
         // Ticket eabe1586 (#865 review): a part named to a member the owner took this work off is not recorded as that
         // member's, nor handed to the parent's named seat: like accept, it goes to another member and the result says so. It asks
@@ -1416,12 +2349,42 @@ export class SuperagentHost {
     return [yglRouterLine(project, this.yglScope())]
   }
 
+  private readonly roleFallbackWarned = new Set<string>()
+  /** #961 S2: a card drops its definitions only when the resident section is on AND can be relied on for this session; else it keeps them and says so once. */
+  private roleResident(session: string | undefined): boolean {
+    if (this.d.teamRoleInPrompt !== true) return false
+    if (session !== undefined && this.d.teamRoleResident?.(session) === true) return true
+    const key = session ?? ''
+    this.d.onTeamRoleFallback?.(key)
+    if (!this.roleFallbackWarned.has(key)) {
+      this.roleFallbackWarned.add(key)
+      while (this.roleFallbackWarned.size > SuperagentHost.ROLE_FALLBACK_WARN_CAP) {
+        this.roleFallbackWarned.delete(this.roleFallbackWarned.keys().next().value!)
+      }
+      this.d.logger.warn('superagent: team-role prompt is on but its section cannot be relied on for %s: the ticket card keeps its role and rule lines', key === '' ? '(no session)' : key)
+    }
+    return false
+  }
+
+  /** Remote acceptance is enforced by its receiving host. */
+  memberAccepting(member: string): boolean { return this.d.memberAccepting?.(member) !== false }
+
+  /** Admission uses host-recorded provenance, never a label supplied in message text. */
+  private allowedClosedInput(input: TicketInput): boolean {
+    if (input.kind === 'note') return ['owner', 'delegate', 'host'].includes(noteAuthorOf(input))
+    // These variants are generated by the engine as lifecycle or policy records.
+    if (input.kind === 'policy-changed' || input.kind === 'reopen' || input.kind === 'text') return true
+    if (input.kind === 'trigger' && input.deliveredTo !== undefined) return true // requeued after an accepted delivery
+    const trigger = this.store.triggers.get(input.triggerId)
+    return trigger?.actor.source === 'workbench' && trigger.actor.id === WORKBENCH_OWNER && trigger.human === true
+  }
+
   private teamCardLines(): string[] {
     const pool = this.pool()
     const dispatch = this.settingsValue.dispatch
     const children = this.childTeams()
-    const inPrompt = this.d.teamRoleInPrompt === true
-    if (dispatch === '' && !this.membersProfiled() && children.length === 0) return []
+    const inPrompt = this.roleResident(this.settingsValue.router)
+    if (dispatch === '' && !this.membersProfiled() && children.length === 0 && pool.every(id => this.memberAccepting(id))) return []
     const lines = ['The team\'s members. When you accept, name the one the work fits as member, by the dispatch rules and each member\'s role and rules:']
     // superagent-root-team R1: a root's members are teams; the host sends each ticket to the team named, and the team's own router decides inside it.
     if (children.length > 0) lines.unshift(`This team is a root: its members include other teams (${children.map(c => `${childLabel(c.ref)}, up to ${String(c.slots)} at once`).join('; ')}). Name the team the work fits as member; the host sends it there and the team's own router decides who does it. To have several teams work on one request that asks for parts, split it with superagent_split.`)
@@ -1429,10 +2392,11 @@ export class SuperagentHost {
       const profile = this.settingsValue.profiles[id]
       const held = this.executor.bindingOf(id)
       const repo = this.settingsValue.repos[id]
+      const acceptance = this.memberAccepting(id) ? '' : ' · 已关闭接单，不可派单 (not accepting new work)'
       if (inPrompt) {
-        lines.push(`- ${this.displayName(id)} · ${held === undefined ? 'free' : `working on ${held.ticketId}`}${repo !== undefined ? ` · repository ${repo}` : ''}`)
+        lines.push(`- ${this.displayName(id)}${acceptance} · ${held === undefined ? 'free' : `working on ${held.ticketId}`}${repo !== undefined ? ` · repository ${repo}` : ''}`)
       } else {
-        lines.push(`- ${this.displayName(id)} · ${held === undefined ? 'free' : `working on ${held.ticketId}`}${repo !== undefined ? ` · repository ${repo}` : ''}${profile?.role !== undefined ? ` · role: ${clip(profile.role, 200)}` : ''}`)
+        lines.push(`- ${this.displayName(id)}${acceptance} · ${held === undefined ? 'free' : `working on ${held.ticketId}`}${repo !== undefined ? ` · repository ${repo}` : ''}${profile?.role !== undefined ? ` · role: ${clip(profile.role, 200)}` : ''}`)
         for (const rule of (profile?.rules ?? []).filter(r => r.enabled)) lines.push(`  - takes (${rule.name}): ${clip(rule.text, 400)}`)
       }
     }
@@ -1443,7 +2407,7 @@ export class SuperagentHost {
   /** What a member is told along with a ticket (design D6). */
   private memberNotes(member: string, ticket: Ticket): string[] {
     const profile = this.settingsValue.profiles[member]
-    const inPrompt = this.d.teamRoleInPrompt === true
+    const inPrompt = this.roleResident(member)
     const lines: string[] = []
     if (!inPrompt) {
       if (profile?.role !== undefined) lines.push(`your role: ${profile.role}`)
@@ -1461,7 +2425,18 @@ export class SuperagentHost {
     if (servers.length > 0) lines.push(`This team's MCP servers: ${servers.map(s => s.name).join(', ')}. Their tools are your tools named team__<server>__<tool>; call them for this ticket and the host calls the server with the token it holds. Never look for or use a token file yourself.`)
     lines.push(...this.promptCardLines('communication'))
     lines.push(...this.promptCardLines('delivery'))
+    lines.push(...this.recentScoreLines(member))
     return lines
+  }
+  /** dsh-prompt-templates#140: this member's own recent scores; a ledger that cannot be read only drops this section. */
+  private recentScoreLines(member: string): string[] {
+    try {
+      const label = this.deliveryLabel().replace(/\s/g, '')
+      return recentScoreNotes(this.deliverables.forSession(member), member, row => label + '-' + row.deliverableId.slice(0, 8))
+    } catch (error) {
+      this.d.logger.warn('superagent: recent scores for %s not added: %s', member, String(error))
+      return []
+    }
   }
 
   /** The owner's prompt supplements as card lines (owner 2026-11-10, 对照上游): presets stand; on a clash these lose. */
@@ -1490,7 +2465,10 @@ export class SuperagentHost {
       const latest = ticket.assignments.at(-1)
       if (latest === undefined || latest.state !== 'running') continue
       if (this.executor.list().some(b => b.assignmentId === latest.id)) continue
-      const candidate = this.executor.memberOfTicket(ticket.id)?.member ?? this.executor.lastMemberOf(ticket.id)
+      // #1265: a ticket unbound on purpose is neither lost nor to be handed back to its old seat.
+      if (this.executor.isUnbound(latest.id)) continue
+      const rawCandidate = this.executor.memberOfTicket(ticket.id)?.member ?? this.executor.lastMemberOf(ticket.id)
+      const candidate = rawCandidate !== undefined ? (pool.includes(rawCandidate) ? rawCandidate : (this.named.successorOf(rawCandidate) ?? rawCandidate)) : undefined
       const eligible = candidate !== undefined && pool.includes(candidate) && !this.credentialExcluded(ticket.id).includes(candidate)
       if (eligible) {
         const report = latest.report
@@ -1509,6 +2487,9 @@ export class SuperagentHost {
           const after = this.store.tickets.get(ticket.id)
           const current = after?.assignments.find(a => a.id === latest.id)
           if (after === undefined || after.ended !== undefined || current === undefined || current.state === 'ended') {
+            if (after !== undefined && after.ended === undefined && current?.state === 'ended' && current.endedReason === 'hostRestarted') {
+              this.executor.noteRestartInterrupted(ticket.id, candidate, latest.id, runOf(binding))
+            }
             this.executor.dropBinding(binding.assignmentId)
           }
         }
@@ -1536,6 +2517,85 @@ export class SuperagentHost {
    * state with a host note so `retry` never deadlocks on an unbound running assignment. A healthy `running` assignment
    * still bound to a seat keeps upstream's `notRetryable` refusal.
    */
+  private explicitStoppedReasonFor: string | undefined
+
+  private orphanStopTarget(ticket: Ticket): StoredCard['orphanStop'] {
+    const assignment = ticket.assignments.at(-1)
+    if (ticket.ended !== undefined || assignment?.state !== 'running' || this.executor.isUnbound(assignment.id)
+      || this.executor.holdsOrLaunches(ticket.id) || this.root.open().some(row => row.ticketId === ticket.id)) return undefined
+    return { ticketId: ticket.id, assignmentId: assignment.id, reason: '健康自检：running 工单没有持票席' }
+  }
+
+  private orphanStopReady(): boolean {
+    return this.teamBound() && this.store.loadError === undefined && this.d.bootSettled?.() !== false && !this.executor.hasPendingReconcile()
+  }
+
+  private orphanStopCurrent(target: NonNullable<StoredCard['orphanStop']>): boolean {
+    if (!this.orphanStopReady()) return false
+    const ticket = this.store.tickets.get(target.ticketId)
+    return ticket !== undefined && this.orphanStopTarget(ticket)?.assignmentId === target.assignmentId
+  }
+
+  private orphanStopTick(problems: readonly HealthProblem[]): void {
+    if (!this.orphanStopReady()) return
+    const seen = new Map(this.decisions.orphanStopCards().map(card => [card.orphanStop!.ticketId, card]))
+    for (const card of seen.values()) {
+      if (!card.decided && !card.withdrawn && !this.orphanStopCurrent(card.orphanStop!)) {
+        this.decisions.ownerWithdraw(card.id, { by: 'host', at: this.now(), reason: '工单已结束或原分派已恢复持票席或发生变化' })
+      }
+    }
+    for (const problem of problems) {
+      if (problem.code !== 'ticket-orphaned' || problem.ticketId === undefined || seen.has(problem.ticketId)) continue
+      const ticket = this.store.tickets.get(problem.ticketId)
+      if (ticket === undefined) continue
+      const target = this.orphanStopTarget(ticket)
+      if (target === undefined) continue
+      const out = this.decisions.propose({
+        source: 'health', by: 'health:orphan-stop', at: this.now(), orphanStop: target,
+        question: `工单 ${target.ticketId}「${clip(ticket.title, 100)}」没有持票席。结掉还是保留？`,
+        reason: target.reason,
+        spec: { level: 'P0', options: ['结掉', '保留'], recommended: '保留' },
+      })
+      if (!out.ok) this.d.logger.warn('superagent: orphan stop card for %s not raised: %s', target.ticketId, out.code)
+    }
+  }
+
+  /** #1330: the ticket a decision on this card would stop through the control action, for the face's stop authority check. */
+  orphanStopTargetOf(id: string, how: unknown, option: unknown): string | undefined {
+    const card = this.decisions.get(id)
+    if (card === undefined || card.source !== 'health' || card.orphanStop === undefined || how !== 'choose') return undefined
+    if (card.decided !== undefined && card.decided.orphanStopReason === undefined) return undefined
+    return resolveOption(card.options, option) === '结掉' ? card.orphanStop.ticketId : undefined
+  }
+
+  private applyOrphanStop(card: StoredCard): Record<string, unknown> {
+    const target = card.orphanStop!
+    const reason = card.decided?.orphanStopReason
+    if (reason === undefined) return this.staleDecision(card.id)
+    const ticket = this.store.tickets.get(target.ticketId)
+    if (ticket?.assignments.at(-1)?.id === target.assignmentId && ticket.ended?.outcome === 'stopped' && ticket.ended.reason === reason) {
+      return { ok: true, ticket_id: target.ticketId, stopped: true, replayed: true }
+    }
+    if (!this.orphanStopCurrent(target)) return { ok: false, code: 'stale', error: 'the original assignment is no longer an orphan' }
+    try {
+      this.stopTicket(target.ticketId, reason)
+      this.pass()
+      return { ok: true, ticket_id: target.ticketId, stopped: true }
+    } catch {
+      return { ok: false, code: 'storage', retryable: true, error: 'decision saved; retry the same choice to finish stopping the ticket' }
+    }
+  }
+
+  stopTicket(ticketId: string, reason: string): Ticket {
+    const previous = this.explicitStoppedReasonFor
+    this.explicitStoppedReasonFor = reason === 'stopped' ? ticketId : undefined
+    try {
+      return this.engine.stopTicket(ticketId, reason)
+    } finally {
+      this.explicitStoppedReasonFor = previous
+    }
+  }
+
   retryTicket(ticketId: string): Ticket {
     const ticket = this.store.tickets.get(ticketId)
     const latest = ticket?.assignments.at(-1)
@@ -1545,6 +2605,7 @@ export class SuperagentHost {
       && latest !== undefined
       && latest.state === 'running'
       && !this.executor.list().some(b => b.assignmentId === latest.id)
+      && !this.executor.isUnbound(latest.id)
       && ticket.delivery === undefined
     ) {
       const reason = 'Running assignment has no active or parked seat binding; marked retryable.'
@@ -1554,12 +2615,66 @@ export class SuperagentHost {
     return this.engine.retryTicket(ticketId)
   }
 
+  /**
+   * #1265: take a person/blocked ticket off its seat and leave it blocked. The seat takes other work at once; the ticket is
+   * dispatched anew, to whichever seat is free then, once a person answers it.
+   */
+  unbindBlocked(input: { readonly ticketId: unknown; readonly reason: unknown; readonly actor: string; readonly approval?: unknown }): Record<string, unknown> {
+    const ticketId = typeof input.ticketId === 'string' ? input.ticketId.trim() : ''
+    if (ticketId === '') return { ok: false, code: 'ticket', error: 'ticket_id is required' }
+    const reason = typeof input.reason === 'string' ? input.reason.trim() : ''
+    if (reason === '') return { ok: false, code: 'reason', error: 'a non-empty reason is required to unbind a blocked ticket' }
+    const approval = typeof input.approval === 'string' && input.approval.trim() !== '' ? clip(input.approval.trim(), 200) : undefined
+    const refused = this.unbindRefusal(ticketId)
+    if (refused !== undefined) return refused
+    const result = this.executor.unbindBlocked({ ticketId, actor: input.actor, reason: clip(reason, 1_000), ...(approval !== undefined ? { approval } : {}), at: this.now() })
+    if (!result.ok) return result
+    if (result.unbound) {
+      this.noteAs(ticketId, `[superagent] ${input.actor} 于 ${this.now()} 摘掉了本单与 ${this.displayName(result.member)} 的执行绑定（原因：${clip(reason, 300)}）。本单保持 blocked，等人回应后重新派单。`, 'host')
+    }
+    return { ok: true, ticket_id: ticketId, unbound: result.unbound, member: this.displayName(result.member), ...(result.record !== undefined ? { record: result.record } : {}), slot: this.executor.slotStateOf(result.member) }
+  }
+
+  /** #1265: why this ticket cannot be unbound now, or undefined when it can (or already is). */
+  private unbindRefusal(ticketId: string): { readonly ok: false; readonly code: string; readonly error: string } | undefined {
+    const latest = this.store.tickets.get(ticketId)?.assignments.at(-1)
+    if (latest !== undefined && this.executor.isUnbound(latest.id)) return undefined
+    const found = this.executor.unbindable(ticketId)
+    if (!found.ok) return found
+    // Same fail-closed quietness as supersede: a seat still running a turn keeps its ticket.
+    if (this.executor.bindingOf(found.binding.member) === found.binding) {
+      const turn = this.turnOf(found.binding.member)
+      if (turn === undefined) return { ok: false, code: 'turn-state-unknown', error: `member ${this.displayName(found.binding.member)} turn state is unknown; the ticket stays bound` }
+      if (!turn.quiet) return { ok: false, code: 'background-jobs-active', error: `member ${this.displayName(found.binding.member)} still has background jobs running; the ticket stays bound` }
+    }
+    if (this.deliverables.hasPendingTicket(ticketId)) return { ok: false, code: 'delivery-unconfirmed', error: 'unconfirmed deliverable intent exists for this ticket' }
+    return undefined
+  }
+
+  /** #1265: the person answered an unbound ticket: end the Assignment no seat holds and queue the next one. */
+  private redispatchUnbound(ticketId: string, assignmentId: string): void {
+    try {
+      // Upstream retries a stalled or undelivered Assignment; the answer has already lifted the stall.
+      this.engine.deliveryFailed(ticketId, assignmentId, 'unbound while blocked; the person has answered')
+      this.engine.retryTicket(ticketId)
+    } catch (error) { this.d.logger.warn('superagent: unbound ticket %s not dispatched again: %s', ticketId, String(error)) }
+  }
+
+  /** #1265: the ticket a decision would unbind: a team card about a ticket, answered with the unbind option. */
+  unbindTarget(id: string, how: unknown, option: unknown): string | undefined {
+    const card = this.decisions.get(id)
+    if (card === undefined || !offersUnbind(card)) return undefined
+    const chosen = how === 'approve' ? card.recommended : how === 'choose' ? resolveOption(card.options, option) : undefined
+    return chosen === UNBIND_OPTION ? card.relatedTicketId : undefined
+  }
+
   /** Give a ticket to another member: one still waiting for its first, or one whose member reported it cannot go on (design D6, D7a). */
   assignTicket(ticketId: string, value: string): Record<string, unknown> {
     const ticket = this.store.tickets.get(ticketId)
     if (ticket === undefined || ticket.ended !== undefined) return { ok: false, code: 'unknownTicket', error: this.wrongId('ticket', ticketId) }
     const member = this.resolveMember(value)
     if (member === undefined) return { ok: false, code: 'member', error: `no such member: ${value}. ${this.memberListLine()}` }
+    if (!this.memberAccepting(member)) return { ok: false, code: 'member-accept', error: MEMBER_ACCEPT_REFUSAL }
     // Ticket 877ca64f: say so instead of ok:true for a member this ticket will never run on.
     if (this.credentialExcluded(ticketId).includes(member)) return { ok: false, code: 'excluded', error: `${this.displayName(member)} is excluded from this ticket: the owner took this work off it on a credential-access card; give it to another member` }
     const latest = ticket.assignments.at(-1)
@@ -2120,6 +3235,269 @@ export class SuperagentHost {
     }
   }
 
+  /** #1438: whether a member session is currently loaded (never wakes or loads a dormant session; remote members count as loaded). */
+  private isMemberSessionLoaded(member: string): boolean {
+    if (member.includes('@')) return true
+    if (this.d.sessionLoaded !== undefined) return this.d.sessionLoaded(member)
+    if (this.d.sessionBusy !== undefined) return this.d.sessionBusy(member) !== undefined
+    if (this.d.memberTurn !== undefined) return this.d.memberTurn(member) !== undefined
+    return true
+  }
+
+  /**
+   * #1438: idempotently align every committed stale-assignment record (`committed-pending-reconcile`) with the ticket
+   * store without ending the ticket or waking the member session.
+   */
+  reconcilePendingStaleAssignments(options: { readonly launchPending?: boolean } = {}): { readonly reconciled: number; readonly pending: number; readonly unloadedMembers: readonly string[] } {
+    let reconciled = 0
+    const unloadedMembers = new Set<string>()
+    for (const rec of this.executor.pendingStaleAssignments()) {
+      const endedReason: StaleEndedReason = rec.endedReason === 'superseded' ? 'superseded' : 'stale'
+      const noticeId = `stale-assignment-notice:${rec.operationId}`
+      const noticeText = `[superagent] ${rec.actor} 于 ${rec.at} 结束了停滞/静默指派 ${rec.assignmentId}（成员 ${this.displayName(rec.member)}，run ${rec.run}，endedReason=${endedReason}，原因：${clip(rec.reason, 300)}）。仅结束本次指派并释放执行位，未唤醒成员会话，工单状态另行决定。`
+      try {
+        const liveTicket = this.store.tickets.get(rec.ticketId)
+        if (liveTicket !== undefined && liveTicket.ended === undefined) {
+          this.store.atomic(() => {
+            const live = this.store.tickets.get(rec.ticketId)
+            if (live === undefined || live.ended !== undefined) return
+            let changed = false
+            const assignment = live.assignments.find(a => a.id === rec.assignmentId)
+            if (assignment !== undefined && assignment.state !== 'ended') {
+              assignment.state = 'ended'
+              assignment.endedAt = rec.at
+              assignment.endedReason = endedReason
+              live.updatedAt = rec.at
+              changed = true
+            }
+            if (!live.inputs.some(i => i.id === noticeId)) {
+              live.inputs.push(authoredNote({ id: noticeId, kind: 'note', text: noticeText, at: rec.at }, 'host'))
+              changed = true
+            }
+            if (changed) this.store.tickets.save(live)
+          })
+        }
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error)
+        this.executor.recordStaleAssignmentReconcileError(rec.operationId, msg)
+        this.d.logger.warn('superagent: stale-assignment alignment for %s pending: %s', rec.operationId, msg)
+        continue
+      }
+      const done = this.executor.markStaleAssignmentCompleted(rec.operationId, this.now())
+      if (!done.ok) {
+        this.d.logger.warn('superagent: stale-assignment completion mark for %s failed: %s', rec.operationId, done.error)
+        continue
+      }
+      if (!this.isMemberSessionLoaded(rec.member)) {
+        unloadedMembers.add(rec.member)
+        this.executor.markDormantUnloaded(rec.member)
+      }
+      reconciled += 1
+    }
+    if (reconciled > 0) {
+      for (const member of this.settings.members) {
+        if (!this.isMemberSessionLoaded(member)) unloadedMembers.add(member)
+      }
+    }
+    const pending = this.executor.pendingStaleAssignments().length
+    if (options.launchPending !== false && pending === 0 && reconciled > 0 && !this.executor.hasPendingReconcile()) {
+      for (const ticket of this.store.tickets.open()) {
+        const latest = ticket.assignments.at(-1)
+        if (latest !== undefined && latest.state === 'pending' && this.executor.list().every(b => b.assignmentId !== latest.id)) this.executor.enqueueWaiting(ticket, latest)
+      }
+      this.executor.launch(unloadedMembers.size > 0 ? { skipMembers: unloadedMembers } : undefined)
+    }
+    return { reconciled, pending, unloadedMembers: [...unloadedMembers] }
+  }
+
+  /**
+   * #1438: owner-only action to end a running assignment whose bound member session is not loaded (dormant) or has been
+   * silent past `STALE_ASSIGNMENT_SILENT_MINUTES` with no active turn. Never wakes or loads the member session, leaves the
+   * ticket's own open/closed fate untouched, frees the execution slot, consumes the run, and writes an auditable record.
+   */
+  endStaleAssignment(input: {
+    readonly operationId: unknown
+    readonly ticketId: unknown
+    readonly run: unknown
+    readonly reason: unknown
+    readonly endedReason?: unknown
+    readonly actor: string
+    readonly approval?: unknown
+    readonly force?: unknown
+  }): Record<string, unknown> {
+    const operationId = typeof input.operationId === 'string' ? input.operationId.trim() : ''
+    if (operationId === '') return { ok: false, code: 'operation-id', error: 'operation_id is required for idempotent end-stale-assignment' }
+    const ticketId = typeof input.ticketId === 'string' ? input.ticketId.trim() : ''
+    if (ticketId === '') return { ok: false, code: 'ticket', error: 'ticket_id is required' }
+    const run = typeof input.run === 'string' ? input.run.trim() : ''
+    if (run === '') return { ok: false, code: 'run-required', error: 'run is required to bind end-stale-assignment to the exact execution generation' }
+    const reason = typeof input.reason === 'string' ? input.reason.trim() : ''
+    if (reason === '') return { ok: false, code: 'reason', error: 'a non-empty reason is required for auditable end-stale-assignment' }
+    let endedReason: StaleEndedReason = 'stale'
+    if (input.endedReason !== undefined) {
+      if (input.endedReason !== 'stale' && input.endedReason !== 'superseded') {
+        return { ok: false, code: 'ended-reason', error: 'ended_reason must be "stale" or "superseded"' }
+      }
+      endedReason = input.endedReason
+    }
+    const approval = typeof input.approval === 'string' && input.approval.trim() !== '' ? clip(input.approval.trim(), 200) : undefined
+    const force = input.force === true
+    const existing = this.executor.slotReleaseByOperation(operationId)
+    if (existing !== undefined) {
+      if (
+        existing.kind === 'stale-assignment'
+        && existing.ticketId === ticketId
+        && existing.run === run
+        && (existing.endedReason ?? 'stale') === endedReason
+        && (existing.force === true) === force
+      ) {
+        if (existing.status === 'committed-pending-reconcile') {
+          this.reconcilePendingStaleAssignments()
+        }
+        const refreshed = this.executor.slotReleaseByOperation(operationId) ?? existing
+        return {
+          ok: true,
+          idempotent: true,
+          committed: true,
+          status: refreshed.status,
+          reconciled: refreshed.status === 'completed',
+          ended: false,
+          released_slot: false,
+          ticket_id: ticketId,
+          assignment_id: refreshed.assignmentId,
+          run: refreshed.run,
+          ended_reason: refreshed.endedReason ?? 'stale',
+          member: this.displayName(refreshed.member),
+          member_loaded: this.isMemberSessionLoaded(refreshed.member),
+          record: refreshed,
+          slot: this.executor.slotStateOf(refreshed.member),
+        }
+      }
+      return { ok: false, code: 'operation-conflict', error: `operation_id ${operationId} was already committed for ${existing.kind} on ticket ${existing.ticketId}` }
+    }
+    if (this.executor.hasPendingReconcile()) {
+      return { ok: false, code: 'reconcile-blocked', error: 'an earlier committed slot reconciliation is still pending; align it before starting another' }
+    }
+    const ticket = this.store.tickets.get(ticketId)
+    if (ticket === undefined || ticket.ended !== undefined) {
+      return { ok: false, code: 'ticket-not-open', error: `ticket ${ticketId} is unknown or already ended` }
+    }
+    const found = this.executor.findBindingForTicket(ticketId)
+    if (found === undefined) {
+      const consumed = this.executor.isRunConsumed(run)
+      if (consumed !== undefined) {
+        return { ok: false, code: 'run-already-consumed', error: `run ${run} was already consumed (${consumed.kind})` }
+      }
+      return { ok: false, code: 'not-bound', error: `ticket ${ticketId} has no running assignment binding to end` }
+    }
+    const liveRun = runOf(found.binding)
+    if (run !== liveRun) {
+      return { ok: false, code: 'stale-run', error: `expected run ${run} does not match live run ${liveRun} of ticket ${ticketId}` }
+    }
+    const liveConsumed = this.executor.isRunConsumed(liveRun)
+    if (liveConsumed !== undefined) {
+      return { ok: false, code: 'run-already-consumed', error: `run ${liveRun} of ticket ${ticketId} was already consumed (${liveConsumed.kind})` }
+    }
+    const assignment = ticket.assignments.find(a => a.id === found.binding.assignmentId)
+    if (assignment === undefined || assignment.state === 'ended') {
+      return { ok: false, code: 'assignment-not-running', error: `assignment ${found.binding.assignmentId} of ticket ${ticketId} is already ended` }
+    }
+    if (found.binding.card !== undefined || found.binding.deferredAssign === true) {
+      return { ok: false, code: 'assignment-in-flight', error: 'assignment card is still in flight, deferred, or awaiting reconciliation' }
+    }
+    if (this.deliverables.hasPendingTicket(ticketId)) {
+      return { ok: false, code: 'delivery-unconfirmed', error: 'ticket has an unconfirmed deliverable intent; reconcile before ending the assignment' }
+    }
+    const member = found.binding.member
+    const memberLoaded = this.isMemberSessionLoaded(member)
+    let activeTurnToCancel = false
+    let hasActiveTurn = false
+    if (memberLoaded) {
+      const busy = this.d.sessionBusy?.(member)
+      if (busy === true || this.openTurns.has(member) || (this.stoppingTurns.get(member)?.length ?? 0) > 0) {
+        hasActiveTurn = true
+        if (!force) {
+          return { ok: false, code: 'active-turn', error: `member ${this.displayName(member)} is loaded with an active turn; pass force=true to end the assignment and cancel the active turn` }
+        }
+        // #1438 review: only cancel when the host itself attributes the current turn to this ticket and run.
+        // A loaded member can be busy with a personal (non-superagent) turn; `activeTurnRunOf` is undefined then
+        // and cancelling would interrupt work that is not this assignment's. Unknown attribution never cancels.
+        const attributedRun = this.activeTurnRunOf(member, ticketId)
+        activeTurnToCancel = attributedRun !== undefined && attributedRun === run
+      }
+      const turn = this.d.memberTurn !== undefined ? this.turnOf(member) : undefined
+      if ((this.d.memberTurn !== undefined && turn === undefined) || (busy === undefined && turn === undefined)) {
+        return { ok: false, code: 'turn-state-unknown', error: `member ${this.displayName(member)} turn state is unknown; stale assignment cannot be ended` }
+      }
+      if ((turn !== undefined && !turn.quiet) || this.executor.hasBackground(member)) {
+        return { ok: false, code: 'background-jobs-active', error: `member ${this.displayName(member)} still has background jobs running; stale assignment cannot be ended` }
+      }
+      const hostActivityTimes = [
+        assignment.startedAt,
+        assignment.deliveredAt,
+        assignment.idleAt,
+        assignment.report?.at,
+        ticket.updatedAt,
+      ].map(v => (typeof v === 'string' ? Date.parse(v) : Number.NaN)).filter(ms => Number.isFinite(ms))
+      const activityTimes = hostActivityTimes.length > 0
+        ? hostActivityTimes
+        : [Date.parse(found.binding.at)].filter(ms => Number.isFinite(ms))
+      const lastActivityMs = activityTimes.length > 0 ? Math.max(...activityTimes) : Number.NaN
+      const nowMs = Date.parse(this.now())
+      const silentMs = Number.isFinite(lastActivityMs) && Number.isFinite(nowMs) ? nowMs - lastActivityMs : -1
+      if (!force && silentMs < STALE_ASSIGNMENT_SILENT_MINUTES * 60_000) {
+        const silentMin = Math.max(0, Math.floor(silentMs / 60_000))
+        return { ok: false, code: 'not-stale', error: `member ${this.displayName(member)} is loaded and has been silent for ${silentMin}m (threshold ${STALE_ASSIGNMENT_SILENT_MINUTES}m)` }
+      }
+    }
+    const applied = this.executor.applyEndStaleAssignment({
+      operationId,
+      ticketId,
+      run,
+      reason: clip(reason, 1_000),
+      endedReason,
+      actor: input.actor,
+      ...(approval !== undefined ? { approval } : {}),
+      memberLoaded,
+      ...(force ? { force: true } : {}),
+      at: this.now(),
+    })
+    if (!applied.ok) return applied
+    if (activeTurnToCancel && this.d.cancelTurn?.(member) === true) {
+      this.executor.markStaleAssignmentStopping(member, ticketId, run)
+      this.executor.recordStaleAssignmentCancel(operationId, true)
+    } else if (hasActiveTurn) {
+      this.executor.recordStaleAssignmentCancel(operationId, false)
+    }
+    if (!memberLoaded) {
+      this.openTurns.delete(member)
+      this.stoppingTurns.delete(member)
+      this.unnumberedTurnRuns.delete(member)
+      this.turnRuns.delete(member)
+    }
+    this.reconcilePendingStaleAssignments()
+    const finalRecord = this.executor.slotReleaseByOperation(operationId) ?? applied.record
+    const aligned = finalRecord.status === 'completed'
+    return {
+      ok: true,
+      committed: true,
+      status: finalRecord.status,
+      reconciled: aligned,
+      ...(aligned ? {} : { retry_reconcile: true }),
+      ended: true,
+      idempotent: false,
+      released_slot: applied.releasedSlot,
+      ticket_id: ticketId,
+      assignment_id: finalRecord.assignmentId,
+      run: finalRecord.run,
+      ended_reason: finalRecord.endedReason ?? endedReason,
+      member: this.displayName(finalRecord.member),
+      member_loaded: memberLoaded,
+      record: finalRecord,
+      slot: this.executor.slotStateOf(finalRecord.member),
+    }
+  }
+
   /** What a rule set holds now, in the shape a proposal for it takes. */
   private rulePatch(scope: RuleScope, value: unknown): Record<string, unknown> {
     if (scope === 'team') return { rules: value }
@@ -2179,6 +3557,8 @@ export class SuperagentHost {
     const consentKind: ConsentKind = scope.startsWith('member:') ? 'member-rules' : 'router-rules'
     if (useStructured) {
       const currentHash = consentPayloadHash(consentKind, proposal.id, { scope, by, base: proposal.base, value: proposal.value, reason: proposal.reason })
+      // #967 S1 review: a proposal from before the gate was on (or whose record was lost) gets a pending record to confirm.
+      this.d.consentGate!.ensurePending({ kind: consentKind, proposalId: proposal.id, contentHash: currentHash, session: by, summary: `${scope}: ${proposal.reason || 'rule change'}`, preview: JSON.stringify(proposal.value, null, 2) })
       const claimed = this.d.consentGate!.claim(consentKind, proposal.id, currentHash)
       if (!claimed.ok) return { ok: false, code: claimed.code, error: claimed.error }
       auditMessage = `owner UI confirmation (${claimed.record.decidedBy ?? 'browser-owner'}) hash ${currentHash.slice(0, 12)}`
@@ -2223,7 +3603,7 @@ export class SuperagentHost {
   requestForObserver(session: string, text: string): Record<string, unknown> {
     if (!this.isObserver(session)) return { ok: false, code: 'not-observer', error: 'a2a_ticket_request serves only the sessions on this team created under the observer preset' }
     const filed = this.fileProposal(observerActor(session), text, { observer: session })
-    if (filed.ok === true) { const at = Date.parse(this.now()); this.healthReminders.observerActed(session, text, at); this.questionGate.acted(session, text, at) }
+    if (filed.ok === true) { const at = Date.parse(this.now()); this.healthReminders.observerActed(session, text, at); this.questionGate.acted(session, text, at); this.assistantEventsSettle(session, text) }
     return filed
   }
 
@@ -2277,24 +3657,406 @@ export class SuperagentHost {
     return this.d.stageFiles(session, list, canvas)
   }
 
-  /** Raise a card of the router's or an observer's own (decision cards C2, C8). */
-  proposeDecision(source: 'router' | 'observer', by: string, question: string, spec: DecisionSpec, reason?: string, files?: readonly DecisionFile[]): Record<string, unknown> {
+  /** #971: whether `a2a_assistant_decision_propose` is offered to this session (personal-assistant seat + owner switch on). */
+  assistantCardProposeOffered(session: string): boolean { return this.isAssistant(session) && this.settingsValue.assistantCardPropose === true }
+
+  /**
+   * #971: raise a personal-assistant confirmation card (`source: 'assistant'`). Pushed to the market with
+   * `proposer_kind: 'assistant'` and the seat's stable `seat_id` so the market routes it exclusively to the assigned
+   * person and verifies `live.source === card.proposer_kind`. Stays outside team tickets and observer/auto-approve rules.
+   */
+  proposeAssistantDecision(by: string, question: string, spec: DecisionSpec, reason: string): Record<string, unknown> {
+    if (!this.isAssistant(by)) return { ok: false, code: 'not-assistant', error: 'only a personal-assistant seat may raise an assistant confirmation card' }
+    if (!this.assistantCardProposeOffered(by)) return { ok: false, code: 'not-granted', error: 'assistantCardPropose is off in this team settings' }
+    if (needsInput(spec)) return { ok: false, code: 'inputs', error: 'assistant confirmation cards take no inputs' }
+    if (reason.trim() === '') return { ok: false, code: 'reason', error: 'a confirmation card needs reason' }
+    this.named.syncSeats()
+    const out = this.decisions.propose({ source: 'assistant', by, question, reason: reason.trim(), spec, at: this.now() })
+    if (!out.ok) return out
+    const seatId = this.named.seatIdOf(by)
+    return { ...out, source: 'assistant', ...(seatId !== undefined ? { seat_id: seatId } : {}) }
+  }
+
+  /** Raise a card of the router's or an observer's own (decision cards C2, C8; #1125 supersede + ticket linkage). */
+  proposeDecision(source: 'router' | 'observer', by: string, question: string, spec: DecisionSpec, reason?: string, files?: readonly DecisionFile[], options?: { readonly supersedes?: string; readonly relatedTicketId?: string }): Record<string, unknown> {
     if (source === 'observer') this.named.syncSeats()
+    const relatedTicketId = typeof options?.relatedTicketId === 'string' && options.relatedTicketId.trim() !== '' ? options.relatedTicketId.trim() : undefined
+    if (relatedTicketId === undefined && spec.options.includes(UNBIND_OPTION) && (options?.supersedes === undefined || this.decisions.get(options.supersedes)?.relatedTicketId === undefined)) {
+      return { ok: false, code: 'ticket', error: `the option ${UNBIND_OPTION} acts on a ticket: give ticket_id` }
+    }
+    if (relatedTicketId !== undefined) {
+      const ticket = this.store.tickets.get(relatedTicketId)
+      if (ticket === undefined || ticket.ended !== undefined) return { ok: false, code: 'ticket', error: 'ticket_id must name an open ticket of this team' }
+    }
     const seatId = this.named.seatIdOf(by)
     const observerTarget = source === 'observer' && this.isObserver(by) && seatId !== undefined
       ? { kind: 'observer-receipt' as const, session: by, seatId }
       : source === 'router' && by === this.settingsValue.router ? { kind: 'router-receipt' as const, session: by } : undefined
-    const out = this.decisions.propose({ source, by, question, spec, at: this.now(), ...(observerTarget !== undefined ? { observerTarget } : {}), ...(reason !== undefined && reason.trim() !== '' ? { reason: reason.trim() } : {}), ...(files !== undefined ? { files } : {}) })
+    const at = this.now()
+    const out = this.decisions.propose({
+      source, by, question, spec, at,
+      ...(observerTarget !== undefined ? { observerTarget } : {}),
+      ...(reason !== undefined && reason.trim() !== '' ? { reason: reason.trim() } : {}),
+      ...(files !== undefined ? { files } : {}),
+      ...(options?.supersedes !== undefined ? { supersedes: options.supersedes } : {}),
+      ...(relatedTicketId !== undefined ? { relatedTicketId } : {}),
+    })
     // R7a: an observer's card that names a health problem it was told about counts as acting on it.
-    if (out.ok && source === 'observer') { const at = Date.parse(this.now()); this.healthReminders.observerActed(by, `${question}\n${reason ?? ''}`, at); this.questionGate.acted(by, `${question}\n${reason ?? ''}`, at) }
+    if (out.ok && source === 'observer') { const atMs = Date.parse(at); this.healthReminders.observerActed(by, `${question}\n${reason ?? ''}`, atMs); this.questionGate.acted(by, `${question}\n${reason ?? ''}`, atMs); this.assistantEventsSettle(by, `${question}\n${reason ?? ''}`) }
+    // #1125: when a new card supersedes an earlier card, push a stop-hand note to every open ticket referencing the old card.
+    if (out.ok && out.superseded !== undefined) {
+      const oldCard = this.decisions.get(out.superseded)
+      if (oldCard !== undefined) {
+        const why = reason !== undefined && reason.trim() !== '' ? `（${reason.trim().slice(0, 200)}）` : ''
+        const notified = this.notifyCardHolders(
+          oldCard,
+          `card-notice:superseded:${oldCard.id}:${out.id}`,
+          `[决策卡停手注] 卡 ${oldCard.id} 已被 ${out.id} 取代${why}，停止按 ${oldCard.id} 执行，请先用 a2a_ticket_read kind=card card_id=${out.id} 核对新卡状态。`,
+          at,
+        )
+        if (notified.length > 0) return { ...out, notifiedTickets: notified }
+      }
+    }
     return out
+  }
+
+  /**
+   * #1125 S3: validate structured `decision_cards` passed on accept / attach / split.
+   * Each entry must reference an existing team (`router` or `observer`) decision card in this team's DecisionBook.
+   */
+  validateDecisionCards(raw: unknown): { readonly ok: true; readonly ids: string[] } | { readonly ok: false; readonly code: 'decision_cards'; readonly error: string } {
+    if (raw === undefined) return { ok: true, ids: [] }
+    if (!Array.isArray(raw) || raw.length === 0 || raw.length > 16) {
+      return { ok: false, code: 'decision_cards', error: 'decision_cards must be a non-empty array of 1–16 team decision card IDs' }
+    }
+    if (!this.decisions.observerStorageReady) {
+      return { ok: false, code: 'decision_cards', error: 'decision book unavailable; cannot verify decision_cards' }
+    }
+    const ids: string[] = []
+    const seen = new Set<string>()
+    for (const entry of raw) {
+      if (typeof entry !== 'string' || entry.trim() === '') {
+        return { ok: false, code: 'decision_cards', error: 'every entry in decision_cards must be a non-empty card ID string' }
+      }
+      const id = entry.trim()
+      if (seen.has(id)) continue
+      const card = this.decisions.get(id)
+      if (card === undefined) {
+        return { ok: false, code: 'decision_cards', error: `unknown decision card in decision_cards: ${id}` }
+      }
+      if (card.source !== 'router' && card.source !== 'observer') {
+        return { ok: false, code: 'decision_cards', error: `decision_cards accepts only team (router/observer) decision cards, not ${card.source} card ${id}` }
+      }
+      seen.add(id)
+      ids.push(id)
+    }
+    return { ok: true, ids }
+  }
+
+  /** #1125: match exact card ID token boundaries so short/unrelated substrings never trigger false notices. */
+  private static cardIdMentioned(haystack: string, cardId: string): boolean {
+    if (cardId === '' || !haystack.includes(cardId)) return false
+    const escaped = cardId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    return new RegExp(`(?:^|[^A-Za-z0-9_-])${escaped}(?:$|[^A-Za-z0-9_-])`).test(haystack)
+  }
+
+  /**
+   * #1125: push an idempotent, host-authored stop-hand/status note to every open ticket linked to `card`
+   * (by explicit `relatedTicketId` or by citing `card.id` / an ancestor in its `supersedes` chain), and deliver
+   * immediately to any actively running assignment so the holding executor seat sees it before its next action.
+   */
+  private notifyCardHolders(card: StoredCard, noticeId: string, noticeText: string, at: string): string[] {
+    if (card.source !== 'router' && card.source !== 'observer') return []
+    const lineageIds = new Set<string>()
+    const relatedIds = new Set<string>()
+    let cursor: StoredCard | undefined = card
+    while (cursor !== undefined && !lineageIds.has(cursor.id)) {
+      lineageIds.add(cursor.id)
+      if (cursor.relatedTicketId !== undefined) relatedIds.add(cursor.relatedTicketId)
+      cursor = cursor.supersedes !== undefined ? this.decisions.get(cursor.supersedes) : undefined
+    }
+    const ticketReferencesCard = (ticket: Ticket): boolean => {
+      if (relatedIds.has(ticket.id)) return true
+      // #1125 S3: explicit structured decision_cards bindings take precedence over prose scanning, including supersedes ancestors.
+      const boundCards = this.executor.decisionCardsOfTicket(ticket.id)
+      for (const cid of lineageIds) {
+        if (boundCards.includes(cid)) return true
+      }
+      const texts: string[] = [ticket.title]
+      if (ticket.mandate !== undefined) texts.push(JSON.stringify(ticket.mandate))
+      const triggerIds = new Set<string>([ticket.origin.triggerId, ...ticket.origin.triggerIds])
+      for (const inp of ticket.inputs) {
+        if (inp.kind === 'note') texts.push(inp.text)
+        else if (inp.kind === 'trigger') triggerIds.add(inp.triggerId)
+      }
+      for (const tid of triggerIds) {
+        const trig = this.store.triggers.get(tid)
+        if (trig !== undefined) texts.push(trig.text)
+      }
+      for (const cid of lineageIds) {
+        if (texts.some(t => SuperagentHost.cardIdMentioned(t, cid))) return true
+      }
+      return false
+    }
+    const notified: string[] = []
+    const deliverTargets: Array<{ readonly ticketId: string; readonly assignmentId: string }> = []
+    for (const ticket of this.store.tickets.open()) {
+      if (ticket.ended !== undefined || !ticketReferencesCard(ticket)) continue
+      try {
+        this.store.atomic(() => {
+          const live = this.store.tickets.get(ticket.id)
+          if (live === undefined || live.ended !== undefined) return
+          if (live.inputs.some(input => input.id === noticeId)) return
+          live.inputs.push(authoredNote({ id: noticeId, kind: 'note', text: noticeText, at }, 'host'))
+          live.undelivered.push(noticeId)
+          live.updatedAt = at > live.updatedAt ? at : live.updatedAt
+          this.store.tickets.save(live)
+          notified.push(live.id)
+          const running = live.assignments.find(a => a.state === 'running')
+          if (running !== undefined) deliverTargets.push({ ticketId: live.id, assignmentId: running.id })
+        })
+      } catch (error) {
+        this.d.logger.warn('superagent: failed to record card notice %s on ticket %s: %s', noticeId, ticket.id, String(error))
+      }
+    }
+    for (const target of deliverTargets) {
+      try {
+        const fresh = this.store.tickets.get(target.ticketId)
+        const assignment = fresh?.assignments.find(a => a.id === target.assignmentId && a.state === 'running')
+        if (fresh !== undefined && fresh.ended === undefined && assignment !== undefined) this.executor.deliver(fresh, assignment)
+      } catch (error) {
+        this.d.logger.warn('superagent: failed to deliver card notice %s to ticket %s: %s', noticeId, target.ticketId, String(error))
+      }
+    }
+    return notified
+  }
+
+  /** #1125 S2: parse the card IDs embedded in a host-authored `card-notice:*` input ID. */
+  private static cardNoticeMeta(noticeId: string): { readonly ackCardIds: readonly string[]; readonly primaryCardId: string } | undefined {
+    if (!noticeId.startsWith('card-notice:')) return undefined
+    const parts = noticeId.split(':')
+    const kind = parts[1]
+    const first = parts[2] ?? ''
+    if (first === '') return undefined
+    if (kind === 'superseded') {
+      const replacement = parts[3] ?? ''
+      return replacement !== ''
+        ? { ackCardIds: [first, replacement], primaryCardId: replacement }
+        : { ackCardIds: [first], primaryCardId: first }
+    }
+    return { ackCardIds: [first], primaryCardId: first }
+  }
+
+  /** #1125 S2: whether `session` has acknowledged a host-authored `card-notice:*` input (persisted on the note or in-memory fallback). */
+  private isCardNoticeAcked(input: TicketInput, session: string): boolean {
+    if (this.acknowledgedCardNotices.has(`${session}\0${input.id}`)) return true
+    const ackedBy = (input as unknown as { ackedBy?: unknown }).ackedBy
+    if (ackedBy === null || typeof ackedBy !== 'object' || Array.isArray(ackedBy)) return false
+    return Object.prototype.hasOwnProperty.call(ackedBy, session)
+      && typeof (ackedBy as Record<string, unknown>)[session] === 'string'
+  }
+
+  /** #1125 S2: newest unacknowledged & still-readable decision card stop-hand notice on one ticket for `session`. */
+  private pendingCardNoticeInTicket(session: string, ticket: Readonly<Ticket>): { readonly ticketId: string; readonly noticeId: string; readonly cardId: string; readonly notice: string } | undefined {
+    if (ticket.ended !== undefined || !this.decisions.observerStorageReady) return undefined
+    for (let i = ticket.inputs.length - 1; i >= 0; i -= 1) {
+      const input = ticket.inputs[i]!
+      if (input.kind !== 'note' || !input.id.startsWith('card-notice:')) continue
+      if (this.isCardNoticeAcked(input, session)) continue
+      const meta = SuperagentHost.cardNoticeMeta(input.id)
+      if (meta === undefined) continue
+      // #1125 S2 rework: if every card referenced by this stop-hand notice has been pruned from DecisionBook
+      // (DECIDED_KEEP_MS / DECIDED_KEEP_MAX / upgrade with historical notices), the notice is no longer inspectable
+      // and must be treated as expired rather than locking the member's session permanently.
+      const readableCardId = this.decisions.get(meta.primaryCardId) !== undefined
+        ? meta.primaryCardId
+        : meta.ackCardIds.find(cid => this.decisions.get(cid) !== undefined)
+      if (readableCardId === undefined) continue
+      return { ticketId: ticket.id, noticeId: input.id, cardId: readableCardId, notice: input.text }
+    }
+    return undefined
+  }
+
+  /** #1125 S2: newest unacknowledged decision card stop-hand notice on one open ticket for `session`. */
+  pendingCardNoticeForTicket(session: string, ticketId: string): { readonly ticketId: string; readonly noticeId: string; readonly cardId: string; readonly notice: string } | undefined {
+    const ticket = this.store.tickets.get(ticketId)
+    if (ticket === undefined) return undefined
+    return this.pendingCardNoticeInTicket(session, ticket)
+  }
+
+  /** #1125 S2: newest unacknowledged decision card stop-hand notice across open tickets currently held by `session` (zero-copy scan). */
+  pendingCardNoticeOf(session: string): { readonly ticketId: string; readonly noticeId: string; readonly cardId: string; readonly notice: string } | undefined {
+    let found: { readonly ticketId: string; readonly noticeId: string; readonly cardId: string; readonly notice: string } | undefined
+    this.store.tickets.forEach(ticket => {
+      if (found !== undefined || ticket.ended !== undefined) return
+      if (this.executor.memberOfTicket(ticket.id)?.member !== session) return
+      found = this.pendingCardNoticeInTicket(session, ticket)
+    })
+    return found
+  }
+
+  /** #1125 S2: mark matching `card-notice:*` inputs acknowledged once `session` reads `cardId` via `a2a_ticket_read kind=card`, persisting on the ticket so restarts do not re-lock. */
+  private acknowledgeCardNoticesForRead(session: string, cardId: string): void {
+    const pendingToPersist: Array<{ readonly ticketId: string; readonly noticeIds: readonly string[] }> = []
+    this.store.tickets.forEach(ticket => {
+      if (ticket.ended !== undefined || this.executor.memberOfTicket(ticket.id)?.member !== session) return
+      const matched: string[] = []
+      for (const input of ticket.inputs) {
+        if (input.kind !== 'note' || !input.id.startsWith('card-notice:')) continue
+        const meta = SuperagentHost.cardNoticeMeta(input.id)
+        if (meta === undefined || !meta.ackCardIds.includes(cardId)) continue
+        const alreadyPersisted = (() => {
+          const ackedBy = (input as unknown as { ackedBy?: unknown }).ackedBy
+          return ackedBy !== null && typeof ackedBy === 'object' && !Array.isArray(ackedBy)
+            && Object.prototype.hasOwnProperty.call(ackedBy, session)
+            && typeof (ackedBy as Record<string, unknown>)[session] === 'string'
+        })()
+        this.recordAcknowledgedCardNotice(`${session}\0${input.id}`)
+        if (!alreadyPersisted) matched.push(input.id)
+      }
+      if (matched.length > 0) pendingToPersist.push({ ticketId: ticket.id, noticeIds: matched })
+    })
+    if (pendingToPersist.length === 0) return
+    const at = this.now()
+    try {
+      this.store.atomic(() => {
+        for (const entry of pendingToPersist) {
+          const live = this.store.tickets.get(entry.ticketId)
+          if (live === undefined || live.ended !== undefined) continue
+          let dirty = false
+          for (let i = 0; i < live.inputs.length; i += 1) {
+            const input = live.inputs[i]!
+            if (!entry.noticeIds.includes(input.id)) continue
+            const existing = (input as unknown as { ackedBy?: unknown }).ackedBy
+            const base = existing !== null && typeof existing === 'object' && !Array.isArray(existing)
+              ? { ...(existing as Record<string, string>) }
+              : {}
+            if (typeof base[session] === 'string') continue
+            base[session] = at
+            live.inputs[i] = { ...input, ackedBy: base } as unknown as TicketInput
+            dirty = true
+          }
+          if (dirty) this.store.tickets.save(live)
+        }
+      })
+    } catch (error) {
+      this.d.logger.warn('superagent: failed to persist card-notice acknowledgement for %s/%s: %s', session, cardId, String(error))
+    }
+  }
+
+  /**
+   * #1125: read-only decision card status lookup by card ID (`decided` option, `supersededBy`, `withdrawn`).
+   * Router and observers may read any card in this team's book; regular members may read team (`router`/`observer`)
+   * decision cards and `ticket`/`outbound` cards bound to their own tickets (never another seat's ticket/outbound card
+   * or sensitive host-policy cards).
+   */
+  decisionCardStatus(session: string, rawCardId: unknown): Record<string, unknown> {
+    const isRouter = session === this.settings.router
+    const isMember = this.roleOf(session) === 'member' && this.settings.members.includes(session)
+    if (!isRouter && !isMember) return { ok: false, code: 'not-member', error: 'only this team\'s members, observer, or router may read decision card status' }
+    if (!this.decisions.observerStorageReady) return { ok: false, code: 'storage', error: 'decision book unavailable' }
+    const cardId = typeof rawCardId === 'string' ? rawCardId.trim() : ''
+    if (cardId === '') return { ok: false, code: 'card_id', error: 'card_id is required for kind card' }
+    const card = this.decisions.get(cardId)
+    if (card === undefined) return { ok: false, code: 'unknown-card', error: 'no decision card has that id' }
+    const isObserver = this.isObserver(session)
+    if (!isRouter && !isObserver) {
+      const teamDecision = card.source === 'router' || card.source === 'observer'
+      const ownedTicketId = card.source === 'ticket' ? card.ticketId : card.source === 'outbound' ? card.outbound?.ticketId : undefined
+      const ownsTicket = ownedTicketId !== undefined && (
+        this.executor.memberOfTicket(ownedTicketId)?.member === session
+        || card.by === session
+      )
+      const outboundApprover = card.source === 'outbound' && (this.settingsValue.approvers ?? []).includes(session)
+      if (!teamDecision && !ownsTicket && !outboundApprover) {
+        return { ok: false, code: 'not-yours', error: 'a member may read team decision cards and cards for its own tickets only' }
+      }
+    }
+    // Follow supersede chain (cycle-guarded) to surface the terminal replacement ID when >1 hop.
+    let latestCardId: string | undefined
+    if (card.supersededBy !== undefined) {
+      const seen = new Set<string>([card.id])
+      let nextId: string | undefined = card.supersededBy.cardId
+      while (nextId !== undefined && !seen.has(nextId)) {
+        seen.add(nextId)
+        latestCardId = nextId
+        nextId = this.decisions.get(nextId)?.supersededBy?.cardId
+      }
+    }
+    const state = card.supersededBy !== undefined ? 'superseded'
+      : card.withdrawn !== undefined ? 'withdrawn'
+      : card.decided !== undefined ? 'decided'
+      : 'open'
+    let decidedProjection: Record<string, unknown> | undefined
+    if (card.decided !== undefined) {
+      const hostAck = card.autoAck !== undefined && card.decided.at === card.autoAck.at && card.decided.text === AUTO_ACK_TEXT
+      const decidedBy = card.decided.by ?? (hostAck ? 'host' : 'owner')
+      const firstLine = card.decided.text.split('\n')[0] ?? ''
+      let optionIndex = typeof card.decided.option === 'number' && Number.isInteger(card.decided.option) && card.options[card.decided.option] !== undefined ? card.decided.option : undefined
+      if (optionIndex === undefined && firstLine.startsWith('决定：')) {
+        const candidate = firstLine.slice('决定：'.length).trim()
+        const idx = card.options.indexOf(candidate)
+        if (idx >= 0) optionIndex = idx
+      }
+      const chosenOption = optionIndex !== undefined ? card.options[optionIndex] : undefined
+      const correction = card.observerDecision?.correction
+      decidedProjection = {
+        at: card.decided.at,
+        by: decidedBy,
+        ...(card.decided.delegate !== undefined ? { delegate: card.decided.delegate } : {}),
+        ...(optionIndex !== undefined ? { optionIndex } : {}),
+        ...(chosenOption !== undefined ? { option: chosenOption } : {}),
+        text: firstLine,
+        ...(correction !== undefined ? {
+          correction: {
+            optionIndex: correction.option,
+            ...(card.options[correction.option] !== undefined ? { option: card.options[correction.option] } : {}),
+            at: correction.at,
+          },
+        } : {}),
+      }
+    }
+    this.acknowledgeCardNoticesForRead(session, card.id)
+    return {
+      ok: true,
+      card: {
+        id: card.id,
+        source: card.source,
+        level: card.level,
+        question: card.question,
+        options: card.options,
+        at: card.at,
+        state,
+        ...(card.ticketId !== undefined ? { ticketId: card.ticketId } : {}),
+        ...(card.relatedTicketId !== undefined ? { relatedTicketId: card.relatedTicketId } : {}),
+        ...(card.supersedes !== undefined ? { supersedes: card.supersedes } : {}),
+        ...(card.supersededBy !== undefined ? {
+          supersededBy: {
+            cardId: card.supersededBy.cardId,
+            at: card.supersededBy.at,
+            by: card.supersededBy.by,
+            ...(card.supersededBy.reason !== undefined ? { reason: card.supersededBy.reason } : {}),
+          },
+          ...(latestCardId !== undefined && latestCardId !== card.supersededBy.cardId ? { latestCardId } : {}),
+        } : {}),
+        ...(decidedProjection !== undefined ? { decided: decidedProjection } : {}),
+        ...(card.withdrawn !== undefined ? {
+          withdrawn: {
+            at: card.withdrawn.at,
+            by: card.withdrawn.by,
+            ...(card.withdrawn.by === 'delegate' ? { delegate: card.withdrawn.delegate } : {}),
+            reason: card.withdrawn.reason,
+          },
+        } : {}),
+      },
+    }
   }
 
   /**
    * #1049: write a ticket note through the engine and stamp its author in the same unit of work. Delivery to the member runs
    * in a microtask after this returns, so the member never reads the note unstamped. The author is the caller's role, set by
    * the host at the write site; nothing in the note's text can choose it.
-   * @param author - owner, observer, router or host.
+   * @param author - owner, delegate (#1248), observer, router or host.
    * @throws what the engine throws: an unknown or ended ticket.
    */
   noteAs(ticketId: string, text: string, author: NoteAuthor): Ticket {
@@ -2321,6 +4083,10 @@ export class SuperagentHost {
         }
         return updated
       }
+      // #1248: a delegate's note has the effect the owner delegated but is not a person's message. The engine lifts a wait only
+      // for a person's message, so the host records that the delegate released it, keeping what the holder had reported.
+      const parked = author === 'delegate' && current !== undefined && !current.ended && waitsForPerson(current) ? current.assignments.at(-1)?.report : undefined
+      if (parked !== undefined) this.engine.report(ticketId, { state: 'progress', summary: clip(`[宿主记录] 属主代理放行停等；此前报告 ${parked.state}：${parked.summary}`, 2_000) })
       const known = new Set((current?.inputs ?? []).map(input => input.id))
       const ticket = this.engine.note(ticketId, text)
       if (stampNewNote(ticket, known, text, author)) this.store.tickets.save(ticket)
@@ -2343,6 +4109,7 @@ export class SuperagentHost {
     const at = Date.parse(this.now())
     this.questionGate.notedOn(ticketId, at)
     this.questionGate.acted(session, body, at)
+    this.assistantEventsSettle(session, body)
     this.pass()
     return { ok: true, ticketId }
   }
@@ -2538,6 +4305,7 @@ export class SuperagentHost {
     const team = new Set([this.settings.router, ...this.settings.members].filter((id): id is string => typeof id === 'string'))
     if (target === '' || !team.has(target) || target === observer) return no('not-in-team', 'cast only into another session of this team')
     // #902 S4: the owner turned casting off for this member.
+    if (!this.memberAccepting(target)) return no('member-off', 'the owner turned acceptance off for that member')
     if (this.settingsValue.castOff?.includes(target) === true) return no('member-off', 'the owner turned casting off for that member')
     const templateId = String(input.template_id ?? '').trim()
     const reason = String(input.reason ?? '')
@@ -2925,12 +4693,12 @@ export class SuperagentHost {
    */
   yglReadyRefusal(member: string, ticketId: string, state: string, ids: readonly string[]): { ok: false; code: string; error: string } | undefined {
     if (state !== 'ready' || ids.length > 0 || (this.d.hasTool?.(member, YGL_WRITE) !== true && this.d.hasTool?.(member, YGL_TREES) !== true) || this.yglReminded.has(ticketId)) return undefined
-    this.yglReminded.add(ticketId)
+    this.recordYglReminded(ticketId)
     return { ok: false, code: 'ygl-record', error: 'Before ready, record what this ticket found in ygl-trees: evidence and claims with mcp__ygl__write (or mcp__ygl__trees), and kb add what the next session should reuse. Then report ready again with the ids in ygl. If nothing here is worth keeping, report ready again and say why in summary; this reminder comes only once.' }
   }
 
-  /** The team page's 搜索 (host/search.ts): this team's records only. */
-  search(query: string): Record<string, unknown> { return searchTeam(this.store, query) }
+  /** The team page's 搜索 (host/search.ts): this team's records only (including decision cards & supersede lineage, #1125). */
+  search(query: string): Record<string, unknown> { return searchTeam(this.store, query, this.decisions) }
 
   /**
    * The logins with push access to the team's GitHub repositories, for the owner to add to allowed.github (design
@@ -3012,7 +4780,8 @@ export class SuperagentHost {
     // #888 D3: an approver has no input fields and its reason is not an input; an option that needs input waits for the owner.
     if (card !== undefined && typeof option === 'string' && inputFor(card, option) !== undefined) return { ok: false, code: 'needs-input', error: 'that option needs the owner to fill something in; only the owner can choose it on the decision page' }
     const checked = approverCheck({ approvers: this.settingsValue.approvers ?? [], role: this.toolRoleOf(session), card, session, reason })
-    return checked.ok ? this.decide(id, 'choose', option, `审批人 ${this.displayName(session)}：${checked.reason}`) : checked
+    // #1248: an approver's decision has the same effect and is recorded under the approver's name, not as the owner's.
+    return checked.ok ? this.decide(id, 'choose', option, `审批人 ${this.displayName(session)}：${checked.reason}`, undefined, false, undefined, { name: this.displayName(session) }) : checked
   }
 
   private readonly peerChannels: PeerChannelBook
@@ -3229,6 +4998,7 @@ export class SuperagentHost {
     const grant = matching.sort((a, b) => b.approvedAt - a.approvedAt)[0]
     if (!grant) return { ok: false, code: 'not-granted' }
     const remote = this.peerRemote(grant.recipient)
+    if (remote === undefined && !this.memberAccepting(grant.recipient)) return { ok: false, code: 'member-accept', error: MEMBER_ACCEPT_REFUSAL }
     if (remote !== undefined) {
       if (await this.d.peerHostMatches?.(remote.url, remote.key) !== true) return { ok: false, code: 'unavailable' }
       now = Date.parse(this.now())
@@ -3250,7 +5020,7 @@ export class SuperagentHost {
         const answer = await this.postPeerMember(remote, 'peer-channel-message', grant.team, message)
         status = answer.ok === true && answer.status === 'queued' ? 'queued'
           : answer.ok === true && answer.status === 'refused' || answer.ok === false &&
-            ['not-team', 'not-member', 'not-granted', 'untrusted-origin', 'op', 'unavailable', 'storage'].includes(String(answer.code)) ? 'refused' : 'unknown'
+            ['not-team', 'not-member', 'not-granted', 'untrusted-origin', 'op', 'unavailable', 'storage', 'member-accept'].includes(String(answer.code)) ? 'refused' : 'unknown'
       }
       if (status !== 'unknown') this.peerChannels.finish(owner, id, status)
     } catch { /* The persisted unknown is reconciled by message id, never resent. */ }
@@ -3313,6 +5083,7 @@ export class SuperagentHost {
     if (prior && JSON.stringify(prior.payload) !== JSON.stringify(message)) return { ok: false, code: 'conflict' }
     if (op !== 'peer-channel-message') return { ok: false, code: 'op' }
     if (prior) return { ok: true, status: prior.status, replayed: true }
+    if (!this.memberAccepting(local)) return { ok: false, code: 'member-accept', error: MEMBER_ACCEPT_REFUSAL }
     try { this.peerChannels.reserve(owner, message) } catch { return { ok: false, code: 'storage' } }
     try {
       const status = this.d.deliverPeerMessage?.(local, message, binding) ?? 'refused'
@@ -3395,7 +5166,17 @@ export class SuperagentHost {
     try {
       if (!this.decisions.commitObserverDecision(card, decision)) return refuse('stale')
     } catch { return refuse('storage') }
-    this.advanceObserverDecision(this.decisions.get(id)!)
+    const committed = this.decisions.get(id)!
+    this.advanceObserverDecision(committed)
+    if (committed.source === 'router' || committed.source === 'observer') {
+      const chosenLabel = committed.options[decision.option] ?? ''
+      this.notifyCardHolders(
+        committed,
+        `card-notice:decided:${committed.id}:observer:${decision.generation}`,
+        `[决策卡停手注] 卡 ${committed.id} 已由观察者/审批人决为「${chosenLabel}」，请按最新裁定核对当前工单，若与原预期不符或已决为不做请停止按 ${committed.id} 执行，并用 a2a_ticket_read kind=card card_id=${committed.id} 确认。`,
+        at,
+      )
+    }
     return { ok: true, decisionId: decision.id, state: this.decisions.get(id)?.observerDecision?.state ?? 'unknown' }
   }
 
@@ -3457,6 +5238,44 @@ export class SuperagentHost {
     catch { this.d.logger.warn('superagent: observer receipt %s is stored, wake unconfirmed', decision.id) }
   }
 
+  /**
+   * #931 A (design §5): whoever received the observer's decision learns that the owner corrected it. A member's question
+   * whose ticket is still open gets one host note on that ticket, delivered as any later input is; a router or an observer
+   * is woken to read its receipt. A decision that never reached anyone has nobody to tell.
+   */
+  private tellObserverCorrection(card: StoredCard, decision: ObserverDecision, corrected: number, at: string): void {
+    const target = decision.target
+    if (target.kind === 'credential-ack' || target.kind === 'peer-channel') return
+    if (decision.state !== 'applied' && !this.ticketObserverReceipt(decision)) return
+    if (target.kind === 'ticket-answer') {
+      // An option is cut at 200 characters and says so; its place in the card's list tells two long ones apart.
+      const words = (index: number): string => { const text = card.options[index] ?? ''; return `选项 ${String(index + 1)}「${text.length > 200 ? `${text.slice(0, 200)}…` : text}」` }
+      const text = `[决策卡改判] 卡 ${card.id}：属主把观察者代决的${words(decision.option)}更正为${words(corrected)}。这是记录：不撤回已做的动作，也没有替你执行新选项；请按更正后的说法核对本单接下来的做法。`
+      const noteId = `${decision.id}:correction`
+      const noted = this.store.atomic(() => {
+        const ticket = this.store.tickets.get(target.ticketId)
+        if (ticket === undefined || ticket.ended !== undefined || !this.ticketObserverReceipt(decision)) return false
+        ticket.inputs.push(authoredNote({ id: noteId, kind: 'note', text, at }, 'host'))
+        // Undelivered until it has reached the holder, as any later input on a ticket is.
+        ticket.undelivered.push(noteId)
+        ticket.updatedAt = at > ticket.updatedAt ? at : ticket.updatedAt
+        this.store.tickets.save(ticket)
+        return true
+      })
+      if (!noted) return
+      const fresh = this.store.tickets.get(target.ticketId)
+      const running = fresh?.assignments.find(item => item.state === 'running')
+      if (fresh !== undefined && running !== undefined) this.executor.deliver(fresh, running)
+      else this.pass()
+      return
+    }
+    const locator = target.kind === 'router-receipt' ? 'superagent_read kind=decision-receipts' : 'a2a_ticket_read kind=decision-receipts'
+    // A session that is not loaded answers false: the correction is stored, and only the wake is missing.
+    if (this.d.deliverToSession(target.session, `[决策卡改判] ${decision.id} · the owner corrected this observer decision; read ${locator}. It records the correction, undoes nothing and grants no authority.`) === false) {
+      this.d.logger.warn('superagent: correction of %s is stored, waking %s is unconfirmed', decision.id, target.session)
+    }
+  }
+
   observerDecisionReceipts(session: string, ticketId?: string): Record<string, unknown> {
     if (!this.decisions.observerStorageReady) return { ok: false, code: 'storage' }
     if (ticketId === undefined && session !== this.settingsValue.router && !this.isObserver(session)) return { ok: false, code: 'not-router' }
@@ -3474,6 +5293,7 @@ export class SuperagentHost {
 
   /** Retire ticket-bound cards from owner views, while keeping their durable decisions for audit and receipts. */
   private decisionTicketOpen(card: StoredCard): boolean {
+    if (card.orphanStop !== undefined && !this.orphanStopCurrent(card.orphanStop)) return false
     const target = card.observerDecision?.target ?? card.observerBinding?.target
     const id = card.ticketId ?? (target?.kind === 'ticket-answer' ? target.ticketId : undefined)
     if (id === undefined) return true
@@ -3524,12 +5344,23 @@ export class SuperagentHost {
       const words = typeof reason === 'string' ? reason.trim().slice(0, 500) : ''
       const corrected = { ...decision, state: decision.state === 'pending' ? 'failed' as const : decision.state, correction: { at, option: index, reason: words } }
       if (!this.decisions.updateObserverDecision(card, corrected)) return { ok: false, code: 'stale' }
-      // A matching recorded answer can display its correction. No new instruction or ticket is created.
+      if (card.source === 'router' || card.source === 'observer') {
+        this.notifyCardHolders(
+          card,
+          `card-notice:corrected:${card.id}:${String(index)}`,
+          `[决策卡停手注] 卡 ${card.id} 已被属主更正为「${choice}」，停止按原裁定执行，请用 a2a_ticket_read kind=card card_id=${card.id} 确认。`,
+          at,
+        )
+      }
+      // The correction is a record: nothing is undone or carried out, and no request or ticket is created.
+      try { this.tellObserverCorrection(card, decision, index, at) }
+      catch { this.d.logger.warn('superagent: correction of %s is stored, telling its holder is unconfirmed', decision.id) }
       return { ok: true, corrected: true }
     } catch { return { ok: false, code: 'storage', error: '处理结果未确认，请核对原记录。' } }
   }
 
   requestTool(session: string, role: Role, name: string, why?: string): string {
+    if (isRootGrantRefusedName(name) || !grantableTool(role, name)) return `${name} is not something a team session may be granted.`
     const cls = grantClass(role)
     if (cls === undefined) return `${role} sessions do not accept team extra tool grants.`
     const by = `${cls}:${name}`
@@ -3544,18 +5375,60 @@ export class SuperagentHost {
   }
 
   /** Apply an approved tool request: the tool joins the team's grants for that role, and the sessions' lists update now. */
-  private grantTool(by: string): void {
-    const [cls, name] = [by.slice(0, by.indexOf(':')), by.slice(by.indexOf(':') + 1)] as ['router' | 'member', string]
+  private grantTool(by: string): boolean {
+    const colon = by.indexOf(':')
+    if (colon <= 0) return false
+    const cls = by.slice(0, colon) as 'router' | 'member'
+    const name = by.slice(colon + 1)
+    const targetRole: Role = cls === 'router' ? 'router' : 'member'
+    // #909 §2.3 B2 / B2-4: re-check grantability at replay time so stale or whole-bundle (`a2a`/`run_code`) cards cannot escalate.
+    if ((cls !== 'router' && cls !== 'member') || isRootGrantRefusedName(name) || !grantableTool(targetRole, name)) {
+      this.d.logger.warn('superagent: refused stale or ungrantable tool card %s', by)
+      return false
+    }
     const current = this.settingsValue.extraTools?.[cls] ?? []
-    if (current.includes(name)) return
+    if (current.includes(name)) return true
     const previous = this.settings
     this.writeSettings({ ...this.settingsValue, extraTools: { ...(this.settingsValue.extraTools ?? {}), [cls]: [...current, name] } })
     this.settingsHistory.record(this.now(), 'owner', previous as unknown as Record<string, unknown>, this.settings as unknown as Record<string, unknown>)
     try { this.d.onRolesChanged?.() } catch (error) { this.d.logger.warn('superagent: granted tool not applied: %s', String(error)) }
+    return true
   }
 
   /** A file on one of the cards, for the owner to download (C8). */
   isPeerChannelCard(id: string): boolean { return this.decisions.get(id)?.source === 'peer-channel' }
+
+  /** #903 P0 card: whether this is a blueprint card (the decision face then takes the browser owner's proof alone, no delegate). */
+  isBlueprintCard(id: string): boolean { return this.decisions.get(id)?.source === 'blueprint' }
+
+  /** #903 P0 card: raise the card of one reviewed blueprint on this team, P0 and with no recommendation; its id. */
+  proposeBlueprintCard(blueprint: string, question: string, reason: string): string | undefined {
+    const out = this.decisions.propose({ source: 'blueprint', by: blueprint, question: clip(question, 400), reason: clip(reason, 3_000), at: this.now(), spec: { level: 'P0', options: [BLUEPRINT_APPROVE, BLUEPRINT_DECLINE], recommended: '' } })
+    return out.ok ? out.id : undefined
+  }
+
+  /**
+   * #903 P0 card: a new review superseded this card, so take that one card (and no other) off the owner's desk. Only an
+   * undecided blueprint card is taken back; a decided, already taken back or other-source card is left alone.
+   * @returns whether a card was taken back.
+   */
+  withdrawBlueprintCard(card: string): boolean {
+    const open = this.decisions.open().find(c => c.id === card && c.source === 'blueprint')
+    if (open === undefined) return false
+    this.decisions.withdraw(card)
+    return true
+  }
+
+  /**
+   * #903 P1: the blueprint was withdrawn, so take its undecided cards off the owner's desk. Every open blueprint card of
+   * that blueprint is taken back, not the first one found; a card that was already decided, or already taken back, is
+   * left alone. Returns how many cards were taken back.
+   */
+  voidBlueprintCard(blueprint: string): number {
+    const open = this.decisions.open().filter(c => c.source === 'blueprint' && c.by === blueprint)
+    for (const card of open) this.decisions.withdraw(card.id)
+    return open.length
+  }
 
   decisionFile(cardId: string, sha256: string): DecisionFile | undefined { return this.decisions.fileOf(cardId, sha256) }
 
@@ -3620,7 +5493,7 @@ export class SuperagentHost {
     return `withdraw-notice:${cardId}:${questionVersion ?? 'card'}`
   }
 
-  private findPersistedWithdrawal(ticket: Ticket, cardId: string, questionVersion?: string): { readonly at: string; readonly reason: string; readonly questionVersion?: string } | undefined {
+  private findPersistedWithdrawal(ticket: Ticket, cardId: string, questionVersion?: string): { readonly at: string; readonly reason: string; readonly delegate?: string; readonly questionVersion?: string } | undefined {
     const exactId = this.withdrawNoticeId(cardId, questionVersion)
     const note = ticket.inputs.find(input => input.kind === 'note' && input.id === exactId)
     if (note === undefined || note.kind !== 'note') return undefined
@@ -3628,7 +5501,9 @@ export class SuperagentHost {
     if (match === null) return undefined
     const reason = match[1]!.trim()
     if (reason === '') return undefined
-    return { at: note.at, reason, ...(questionVersion !== undefined ? { questionVersion } : {}) }
+    // #1248: the note keeps who withdrew, so finishing an interrupted withdrawal does not move it to whoever retried.
+    const { delegate } = note as { delegate?: unknown }
+    return { at: note.at, reason, ...(typeof delegate === 'string' ? { delegate } : {}), ...(questionVersion !== undefined ? { questionVersion } : {}) }
   }
 
   /** #929 / #951 S1b: committed ticket answers whose attachment grant reconciliation is blocked pending target verification. */
@@ -3723,7 +5598,9 @@ export class SuperagentHost {
         return { ok: false, code: 'storage', retryable: true, error: 'decision book unavailable' }
       }
       try {
+        const signer = proxyOfTrigger(committed.trigger)
         this.decisions.decide(knownCard.id, {
+          ...(signer !== undefined ? { by: 'delegate' as const, delegate: signer } : {}),
           at: committed.at,
           text: committed.trigger.text,
           ...(committed.option !== undefined ? { option: committed.option } : {}),
@@ -3774,12 +5651,16 @@ export class SuperagentHost {
    * @param note - the owner's words, added to the decision or standing as it.
    * @returns what was filed, or why not.
    */
-  decide(id: string, how: unknown, option?: unknown, note?: unknown, files?: unknown, peerOwner = false, expectedQuestionVersion?: string): Record<string, unknown> {
-    return this.decideCard(id, this.decisionCards().find(row => row.id === id), how, option, note, files, peerOwner, expectedQuestionVersion)
+  decide(id: string, how: unknown, option?: unknown, note?: unknown, files?: unknown, peerOwner = false, expectedQuestionVersion?: string, proxy?: OwnerProxy): Record<string, unknown> {
+    return this.decideCard(id, this.decisionCards().find(row => row.id === id), how, option, note, files, peerOwner, expectedQuestionVersion, proxy)
   }
 
   /** Shared owner-choice validation; an explicit ticket answer can name its still-open, observer-held card. */
-  private decideCard(id: string, card: (StoredCard & { readonly title?: string }) | undefined, how: unknown, option?: unknown, note?: unknown, files?: unknown, peerOwner = false, expectedQuestionVersion?: string): Record<string, unknown> {
+  private decideCard(id: string, card: (StoredCard & { readonly title?: string }) | undefined, how: unknown, option?: unknown, note?: unknown, files?: unknown, peerOwner = false, expectedQuestionVersion?: string, proxy?: OwnerProxy): Record<string, unknown> {
+    // A credential summary card is the browser owner's alone: no delegate, and no choice without that proof.
+    if (card !== undefined && isCredentialSummary(card) && (proxy !== undefined || how !== 'withdraw' && !peerOwner)) {
+      return { ok: false, code: 'not-owner', error: 'this card is decided only by the browser owner' }
+    }
     if (card === undefined && peerOwner && how === 'choose') {
       const known = this.decisions.get(id), target = known?.observerBinding?.target
       if (known?.source === 'peer-channel' && target?.kind === 'peer-channel' && known.decided?.option === 0 && known.decided.by === undefined &&
@@ -3813,7 +5694,7 @@ export class SuperagentHost {
           if (archived !== undefined && archived.withdrawn === undefined && archived.decided === undefined) {
             if (!this.decisions.observerStorageReady) return { ok: false, code: 'storage', error: 'decision book unavailable' }
             try {
-              this.decisions.ownerWithdraw(archivedId, { at: fact.at, reason: fact.reason, by: 'owner', questionVersion: expectedQuestionVersion }, archived)
+              this.decisions.ownerWithdraw(archivedId, { at: fact.at, reason: fact.reason, ...withdrawerOf(fact.delegate), questionVersion: expectedQuestionVersion }, archived)
             } catch {
               return { ok: false, code: 'storage', error: 'decision withdrawal could not be saved; retry to complete' }
             }
@@ -3840,7 +5721,7 @@ export class SuperagentHost {
           if (fact !== undefined) {
             if (!this.decisions.observerStorageReady) return { ok: false, code: 'storage', error: 'decision book unavailable' }
             try {
-              this.decisions.ownerWithdraw(known.id, { at: fact.at, reason: fact.reason, by: 'owner', ...(targetVersion !== undefined ? { questionVersion: targetVersion } : {}) }, known)
+              this.decisions.ownerWithdraw(known.id, { at: fact.at, reason: fact.reason, ...withdrawerOf(fact.delegate), ...(targetVersion !== undefined ? { questionVersion: targetVersion } : {}) }, known)
             } catch {
               return { ok: false, code: 'storage', error: 'decision withdrawal could not be saved; retry to complete' }
             }
@@ -3848,14 +5729,22 @@ export class SuperagentHost {
           }
           if (known.ownerDecisionAttempt?.kind === 'withdraw') {
             if (ticket !== undefined && ticket.ended === undefined && ticket.attention !== undefined && (targetVersion === undefined || ticket.attention.id === targetVersion)) {
-              return this.withdrawCard(known, note ?? known.ownerDecisionAttempt.reason, expectedQuestionVersion, true)
+              return this.withdrawCard(known, note ?? known.ownerDecisionAttempt.reason, expectedQuestionVersion, true, proxy)
             }
             try { this.decisions.releaseOwnerWithdrawReservation(known.id, known.ownerDecisionAttempt.generation) } catch { /* best-effort cleanup */ }
             return this.staleDecision(id)
           }
         } else if (known.ownerDecisionAttempt?.kind === 'withdraw') {
-          return this.withdrawCard(known, note ?? known.ownerDecisionAttempt.reason, expectedQuestionVersion, true)
+          return this.withdrawCard(known, note ?? known.ownerDecisionAttempt.reason, expectedQuestionVersion, true, proxy)
         }
+      }
+    }
+    // The choice is durable before stopping. A caller can retry the same choice after interruption.
+    if (card === undefined && how === 'choose') {
+      const known = this.decisions.get(id)
+      if (known?.source === 'health' && known.orphanStop !== undefined && known.decided?.orphanStopReason !== undefined
+        && resolveOption(known.options, option) === '结掉' && (typeof note !== 'string' || note.trim() === '' || note === known.decided.orphanStopReason)) {
+        return this.applyOrphanStop(known)
       }
     }
     // #934: say where a card that is no longer waiting went, instead of a bare refusal.
@@ -3867,7 +5756,7 @@ export class SuperagentHost {
       this.discardPendingFiles(card.id, files, expectedQuestionVersion)
       return { ok: false, code: 'storage', error: 'decision book unavailable' }
     }
-    if (how === 'withdraw') return this.withdrawCard(card, note, expectedQuestionVersion)
+    if (how === 'withdraw') return this.withdrawCard(card, note, expectedQuestionVersion, false, proxy)
     const liveVersion = this.questionVersionOfCard(card)
     if (expectedQuestionVersion !== undefined && expectedQuestionVersion !== liveVersion) {
       this.discardPendingFiles(card.id, files, expectedQuestionVersion)
@@ -3948,30 +5837,61 @@ export class SuperagentHost {
     const choice = optionAt >= 0 ? { option: optionAt } : {}
     const at = this.now()
     const { title: _title, ...stored } = card
+    // #1248: an owner delegate's decision has the owner's effect and is recorded as the delegate's.
+    const signer = proxy === undefined ? undefined : proxyName(proxy)
+    const decider = signer === undefined ? {} : { by: 'delegate' as const, delegate: signer }
     if (card.source === 'peer-channel') {
       if (!peerOwner) return reject({ ok: false, code: 'not-owner' })
       const target = card.observerBinding?.target
       if (target?.kind !== 'peer-channel' || optionAt === 0 && !this.observerTargetAvailable(card)) return reject({ ok: false, code: 'not-granted' })
       if (optionAt < 0 || attached.length > 0) return reject({ ok: false, code: 'choice' })
       try {
-        this.decisions.decide(card.id, { at, text: answer, ...choice }, stored)
+        this.decisions.decide(card.id, { ...decider, at, text: answer, ...choice }, stored)
         return { ok: true, granted: optionAt === 0 && this.issuePeerGrant(target, card, 'owner', at) }
       } catch { return { ok: false, code: 'storage' } }
     }
+    // #903 P0 card: a blueprint a delegate asked for, reviewed pass. Only the browser owner decides it (the face proves that and
+    // says so with peerOwner); everything it rests on is looked at again before the one execution is taken.
+    if (card.source === 'blueprint') {
+      if (!peerOwner) return reject({ ok: false, code: 'not-owner', error: 'a blueprint card is decided only by the browser owner' })
+      if (optionAt < 0 || attached.length > 0) return reject({ ok: false, code: 'choice', error: `choose ${BLUEPRINT_APPROVE} or ${BLUEPRINT_DECLINE}; this card takes no words or files in place of a choice` })
+      const cards = this.d.blueprintCards
+      if (cards === undefined) return reject({ ok: false, code: 'unavailable', error: 'this host cannot run blueprint cards' })
+      if (chosen === BLUEPRINT_DECLINE) {
+        try { this.decisions.decide(card.id, { ...decider, at, text: answer, ...choice }, stored) } catch { return { ok: false, code: 'storage' } }
+        cards.declined(card.by, card.id)
+        return { ok: true, approved: false }
+      }
+      const claimed = cards.claim(card.by, card.id)
+      if (!claimed.ok) return reject({ ok: false, code: claimed.code, error: claimed.error })
+      try { this.decisions.decide(card.id, { ...decider, at, text: answer, ...choice }, stored) } catch { cards.release(card.by, card.id); return { ok: false, code: 'storage', error: 'the decision could not be saved; nothing ran' } }
+      void cards.run(card.by, card.id, `owner browser P0 card ${card.id} hash ${claimed.entry.hash.slice(0, 12)}`)
+      return { ok: true, approved: true, claimed: true }
+    }
+    if (card.source === 'health' && card.orphanStop !== undefined) {
+      if (optionAt < 0 || attached.length > 0) return reject({ ok: false, code: 'choice', error: 'choose 结掉 or 保留; this card takes no files' })
+      if (!this.orphanStopCurrent(card.orphanStop)) return reject({ ok: false, code: 'stale', error: 'the original assignment is no longer an orphan' })
+      const reason = chosen === '结掉' ? (typeof note === 'string' && words !== '' ? note : card.orphanStop.reason) : undefined
+      try {
+        this.decisions.decide(card.id, { ...decider, at, text: answer, ...choice, ...(reason === undefined ? {} : { orphanStopReason: reason }) }, stored)
+      } catch { return { ok: false, code: 'storage', retryable: true, error: 'the decision could not be saved' } }
+      return reason === undefined ? { ok: true, stopped: false } : this.applyOrphanStop(this.decisions.get(card.id)!)
+    }
     // A health reminder's decision is a dismissal: it opens no ticket and answers no question (reliability R7).
     if (card.source === 'health') {
-      this.decisions.decide(card.id, { at, text: answer, ...choice, ...withFiles }, stored)
+      this.decisions.decide(card.id, { ...decider, at, text: answer, ...choice, ...withFiles }, stored)
       const granted = grantAfterCommit()
       if (!granted.ok) return { ok: false, code: 'storage', retryable: true, error: `decision saved but attachment grant failed: ${granted.error}` }
-      this.healthReminders.decided(card.id, chosen, Date.parse(at))
+      this.healthReminders.decided(card.id, chosen, Date.parse(at), card.by === 'health' ? card.reason : undefined)
       // Owner ruling 2026-11-23 (ticket 4351d67f): on a credential-access card the owner's own choice acts. Only this
       // owner route reaches here; the timeout writes 「知道了」 without it, and an approver may decide outbound cards only.
-      if (card.by.startsWith('credential:') && (chosen === CREDENTIAL_STOP || chosen === CREDENTIAL_BLOCK)) return { ok: true, ...this.credentialAction(card.id, card.by.slice('credential:'.length), card.question, chosen) }
+      const audited = /^credential(?:-full)?:(.+)$/s.exec(card.by)?.[1]
+      if (audited !== undefined && (chosen === CREDENTIAL_STOP || chosen === CREDENTIAL_BLOCK)) return { ok: true, ...this.credentialAction(card.id, audited, card.question, chosen) }
       return { ok: true }
     }
     // Staffing changes (S1a): the team's confirmation of a change; the host's executor carries it out once all agree.
     if (card.source === 'staffing') {
-      this.decisions.decide(card.id, { at, text: answer, ...choice, ...withFiles }, stored)
+      this.decisions.decide(card.id, { ...decider, at, text: answer, ...choice, ...withFiles }, stored)
       const granted = grantAfterCommit()
       if (!granted.ok) return { ok: false, code: 'storage', retryable: true, error: `decision saved but attachment grant failed: ${granted.error}` }
       this.d.staffingDecided?.(card.by, this, chosen === STAFFING_CONFIRM)
@@ -3980,7 +5900,7 @@ export class SuperagentHost {
     // Design M12: the owner takes, or not, one request from a sender the bot list does not hold.
     if (card.source === 'sender') {
       if (chosen === '') return reject({ ok: false, code: 'choice', error: 'choose whether to take this request' })
-      this.decisions.decide(card.id, { at, text: answer, ...choice, ...withFiles }, stored)
+      this.decisions.decide(card.id, { ...decider, at, text: answer, ...choice, ...withFiles }, stored)
       const granted = grantAfterCommit()
       if (!granted.ok) return { ok: false, code: 'storage', retryable: true, error: `decision saved but attachment grant failed: ${granted.error}` }
       if (chosen === SENDER_DECLINE) { this.pass(); return { ok: true, taken: false } }
@@ -3994,26 +5914,52 @@ export class SuperagentHost {
     }
     // Design tool-requests T4: a tool request is applied to the team's grants, not ticketed.
     if (card.source === 'tool') {
-      this.decisions.decide(card.id, { at, text: answer, ...choice, ...withFiles }, stored)
+      this.decisions.decide(card.id, { ...decider, at, text: answer, ...choice, ...withFiles }, stored)
       const granted = grantAfterCommit()
       if (!granted.ok) return { ok: false, code: 'storage', retryable: true, error: `decision saved but attachment grant failed: ${granted.error}` }
-      if (chosen.startsWith('批准')) this.grantTool(card.by)
-      return { ok: true, granted: chosen.startsWith('批准') }
+      const applied = chosen.startsWith('批准') ? this.grantTool(card.by) : false
+      return { ok: true, granted: applied }
     }
     // Design outbound-requests O4: the decision sends, or not; the result reaches the ticket as a note.
     if (card.source === 'outbound') {
       // Refuse before consuming the decision: re-enabling the Source can then approve this same card.
       if (chosen === OUTBOUND_APPROVE && (!this.settingsValue.sources.a2a || this.settingsValue.paused)) return reject({ ok: false, code: 'a2a-off', error: '团队来源已停用或暂停；原卡仍待批准，没有发出。' })
-      this.decisions.decide(card.id, { at, text: answer, ...choice, ...withFiles }, stored)
+      this.decisions.decide(card.id, { ...decider, at, text: answer, ...choice, ...withFiles }, stored)
       const granted = grantAfterCommit()
       if (!granted.ok) return { ok: false, code: 'storage', retryable: true, error: `decision saved but attachment grant failed: ${granted.error}` }
       void this.outbound.decided(card.id, chosen === OUTBOUND_APPROVE, this.settingsValue.canvas ?? '', ticketId => this.store.tickets.get(ticketId)?.title).catch(error => this.d.logger.warn('superagent: approved outbound %s needs reconciliation: %s', card.id, String(error)))
       return { ok: true, approved: chosen === OUTBOUND_APPROVE }
     }
+    // #971: a personal-assistant confirmation card stays strictly outside the team's ticket dispatch flow:
+    // record the person's decision (pushing `decided` with `proposer_kind: 'assistant'` and `seat_id`) and
+    // deliver the receipt directly back to the assistant session, never filing a router ticket request.
+    if (card.source === 'assistant') {
+      if (attached.length > 0) return reject({ ok: false, code: 'choice', error: 'assistant confirmation cards take no canvas files' })
+      try {
+        this.decisions.decide(card.id, { ...decider, at, text: answer, ...choice }, stored)
+      } catch {
+        return { ok: false, code: 'storage', error: 'decision could not be saved; retry to complete' }
+      }
+      const who = signer === undefined ? '本人/属主' : proxySignature(signer)
+      const receiptText = `[确认卡回执] 卡 ${card.id} 已由${who}确认：\n问题：${card.question}\n${answer}`
+      let notified = false
+      try {
+        const res = this.d.deliverToSession(card.by, receiptText)
+        notified = typeof res === 'boolean' ? res : res.ok
+      } catch { notified = false }
+      const seatId = this.named.seatIdOf(card.by)
+      return { ok: true, id: card.id, source: 'assistant', ...(seatId !== undefined ? { seat_id: seatId } : {}), notified }
+    }
     const requestText = `[决策卡]（${card.source === 'router' ? '总工' : '观察者'}提出）${card.question}\n${answer}`
     if (card.ticketId === undefined) {
       const error = workbenchRequestError(requestText.trim())
       if (error !== undefined) return reject({ ok: false, code: 'refused', error })
+    }
+    // #1265: refuse before consuming the decision, so the card stays open when the ticket cannot be unbound now.
+    const unbindId = chosen === UNBIND_OPTION && offersUnbind(card) ? card.relatedTicketId : undefined
+    if (unbindId !== undefined) {
+      const refused = this.unbindRefusal(unbindId)
+      if (refused !== undefined) return reject(refused)
     }
     // Owner and Observer both claim the same generation before doing anything outside the book.
     if (card.observerBinding !== undefined && card.autoApproved === undefined && this.settingsValue.observerDecides?.armedAt !== undefined) {
@@ -4035,6 +5981,7 @@ export class SuperagentHost {
           },
         },
         deferPass: true,
+        ...(proxy !== undefined ? { proxy } : {}),
       })
       if (!out.ok) return reject(out)
       // Ticket answer is now durably committed: promote pending attachments to canvas (never roll back on later errors).
@@ -4043,7 +5990,7 @@ export class SuperagentHost {
         return { ok: false, code: 'storage', retryable: true, error: `answer committed on ticket but attachment grant could not be persisted; retry to complete: ${granted.error}` }
       }
       try {
-        this.decisions.decide(card.id, { at, text: answer, ...choice, triggerId: out.triggerId, ...withFiles }, stored)
+        this.decisions.decide(card.id, { ...decider, at, text: answer, ...choice, triggerId: out.triggerId, ...withFiles }, stored)
       } catch {
         // Answer + canvas grants are already committed: keep attachments readable and let retry finalize the decision book.
         if (out.answered) this.questionTick()
@@ -4054,16 +6001,27 @@ export class SuperagentHost {
       this.pass()
       return { ok: true, ticket_id: card.ticketId, trigger_id: out.triggerId }
     }
-    const filed = this.request(requestText)
+    const filed = this.request(unbindId === undefined ? requestText : `${requestText}\n（宿主已按此项摘掉工单 ${unbindId} 的执行绑定；本条只作知会，不要挂到该单上。）`, undefined, undefined, signer === undefined ? undefined : { ownerProxy: { name: signer } })
     if (!filed.ok) return reject({ ok: false, code: 'refused', error: filed.error })
     const granted = grantAfterCommit()
     if (!granted.ok) return { ok: false, code: 'storage', retryable: true, error: `request filed but attachment grant could not be persisted: ${granted.error}` }
     try {
-      this.decisions.decide(card.id, { at, text: answer, ...choice, triggerId: filed.triggerId, ...withFiles }, stored)
+      this.decisions.decide(card.id, { ...decider, at, text: answer, ...choice, triggerId: filed.triggerId, ...withFiles }, stored)
     } catch {
       return { ok: false, code: 'storage', retryable: true, error: 'request filed but decision book could not be saved; retry to complete' }
     }
-    return { ok: true, trigger_id: filed.triggerId, thread: filed.thread }
+    // #1265: unbind before the card notice goes out, so the notice does not call the old seat back to the ticket.
+    const unbound = unbindId === undefined ? undefined : this.unbindBlocked({ ticketId: unbindId, reason: `决策卡 ${card.id} 选定「${UNBIND_OPTION}」`, actor: signer === undefined ? 'owner-decision' : `delegate:${signer}` })
+    if (card.source === 'router' || card.source === 'observer') {
+      const chosenLabel = chosen !== '' ? chosen : (answer.split('\n')[0] ?? answer).replace(/^决定：/, '').trim()
+      this.notifyCardHolders(
+        card,
+        `card-notice:decided:${card.id}:${choice.option !== undefined ? String(choice.option) : 'text'}:${at}`,
+        `[决策卡停手注] 卡 ${card.id} 已由${signer === undefined ? '属主决' : `${proxySignature(signer)}，决`}为「${chosenLabel}」，请按最新裁定核对当前工单，若与原预期不符或已决为不做请停止按 ${card.id} 执行，并用 a2a_ticket_read kind=card card_id=${card.id} 确认。`,
+        at,
+      )
+    }
+    return { ok: true, trigger_id: filed.triggerId, thread: filed.thread, ...(unbound !== undefined ? { unbind: unbound } : {}) }
   }
 
   /**
@@ -4073,7 +6031,7 @@ export class SuperagentHost {
    * releases withdraw reservations when ticket persistence fails before commit, never reports success when either ticket
    * or decision persistence fails, and supports idempotent retry recovery bound to the exact `(cardId, questionVersion)`.
    */
-  private withdrawCard(card: StoredCard & { readonly title?: string }, reason: unknown, expectedQuestionVersion?: string, resumedReservation = false): Record<string, unknown> {
+  private withdrawCard(card: StoredCard & { readonly title?: string }, reason: unknown, expectedQuestionVersion?: string, resumedReservation = false, proxy?: OwnerProxy): Record<string, unknown> {
     const why = typeof reason === 'string' ? reason.trim() : ''
     if (why === '' || why.length > DECISION_WITHDRAW_REASON_MAX) {
       return { ok: false, code: 'reason', error: `reason is required, at most ${String(DECISION_WITHDRAW_REASON_MAX)} characters` }
@@ -4084,6 +6042,9 @@ export class SuperagentHost {
     }
     const at = this.now()
     const { title: _title, ...stored } = card
+    // #1248: a delegate's withdrawal has the owner's effect and is recorded, and read, as the delegate's.
+    const signer = proxy === undefined ? undefined : proxyName(proxy)
+    const withdrawer = withdrawerOf(signer)
     let reservedGeneration: string | undefined = resumedReservation ? card.ownerDecisionAttempt?.generation : undefined
     if (!resumedReservation && card.observerBinding !== undefined && card.autoApproved === undefined && this.settingsValue.observerDecides?.armedAt !== undefined) {
       try {
@@ -4101,7 +6062,7 @@ export class SuperagentHost {
     }
     if (card.source === 'outbound') {
       try {
-        this.decisions.ownerWithdraw(card.id, { at, reason: why, by: 'owner' }, stored)
+        this.decisions.ownerWithdraw(card.id, { at, reason: why, ...withdrawer }, stored)
       } catch {
         releaseReservation()
         return { ok: false, code: 'storage', error: 'decision withdrawal could not be saved; retry to complete' }
@@ -4111,9 +6072,9 @@ export class SuperagentHost {
     }
     if (card.ticketId !== undefined) {
       const ticket = this.store.tickets.get(card.ticketId)
-      const noticeTag = `[属主撤卡 ${card.id}${version !== undefined ? `@${version}` : ''}]`
+      const noticeTag = `[${signer === undefined ? '属主撤卡' : `代理撤卡·${signer}`} ${card.id}${version !== undefined ? `@${version}` : ''}]`
       const noticeId = this.withdrawNoticeId(card.id, version)
-      const noticeText = `${noticeTag} 已撤回问题卡 ${card.id}（原因：${why}）`
+      const noticeText = `${noticeTag} ${signer === undefined ? '' : `代理（${signer}）代属主`}已撤回问题卡 ${card.id}（原因：${why}）`
       let cleared = false
       let deliverTarget: { readonly ticketId: string; readonly assignmentId: string } | undefined
       if (ticket !== undefined && ticket.ended === undefined) {
@@ -4125,9 +6086,10 @@ export class SuperagentHost {
             const alreadyNoted = live.inputs.some(input => input.id === noticeId)
             if (sameQuestion) cleared = this.consumeAnsweredQuestion(live, version!)
             if (!alreadyNoted && (sameQuestion || (version === undefined && live.attention === undefined))) {
-              // Add owner-authored withdrawal note directly to inputs AND undelivered so blocked/parked holders actually
+              // Add the withdrawal note, authored by whoever withdrew, directly to inputs AND undelivered so blocked/parked holders actually
               // receive it via executor.deliver (upstream engine.note holds automatic notes while waitsForPerson is true).
-              live.inputs.push(authoredNote({ id: noticeId, kind: 'note', text: noticeText, at }, 'owner'))
+              const stamped = authoredNote({ id: noticeId, kind: 'note', text: noticeText, at }, withdrawer.by)
+              live.inputs.push(signer === undefined ? stamped : Object.assign(stamped, { delegate: signer }))
               live.undelivered.push(noticeId)
               live.updatedAt = at
               this.store.tickets.save(live)
@@ -4148,7 +6110,7 @@ export class SuperagentHost {
         if (fresh !== undefined && fresh.ended === undefined && assignment !== undefined) this.executor.deliver(fresh, assignment)
       }
       try {
-        this.decisions.ownerWithdraw(card.id, { at, reason: why, by: 'owner', ...(version !== undefined ? { questionVersion: version } : {}) }, stored)
+        this.decisions.ownerWithdraw(card.id, { at, reason: why, ...withdrawer, ...(version !== undefined ? { questionVersion: version } : {}) }, stored)
       } catch (error) {
         this.d.logger.warn('superagent: withdrawn ticket card %s decision save failed: %s', card.id, String(error))
         deliverNotice()
@@ -4162,10 +6124,23 @@ export class SuperagentHost {
       return { ok: true, id: card.id, state: 'withdrawn', ticket_id: card.ticketId, ...(version !== undefined ? { questionVersion: version } : {}), reason: why, at }
     }
     try {
-      this.decisions.ownerWithdraw(card.id, { at, reason: why, by: 'owner', ...(version !== undefined ? { questionVersion: version } : {}) }, stored)
+      this.decisions.ownerWithdraw(card.id, { at, reason: why, ...withdrawer, ...(version !== undefined ? { questionVersion: version } : {}) }, stored)
     } catch {
       releaseReservation()
       return { ok: false, code: 'storage', error: 'decision withdrawal could not be saved; retry to complete' }
+    }
+    if (card.source === 'router' || card.source === 'observer') {
+      this.notifyCardHolders(
+        card,
+        `card-notice:withdrawn:${card.id}`,
+        `[决策卡停手注] 卡 ${card.id} ${signer === undefined ? '已被属主撤回' : `已由代理（${signer}）代属主撤回`}（原因：${why}），停止按 ${card.id} 执行。`,
+        at,
+      )
+    } else if (card.source === 'assistant') {
+      const who = signer === undefined ? '本人/属主' : `代理（${signer}）`
+      try {
+        void this.d.deliverToSession(card.by, `[确认卡已撤回] 卡 ${card.id} 已由${who}撤回（原因：${why}）。原确认请求已取消，不要继续执行。`)
+      } catch { /* best-effort notice */ }
     }
     return { ok: true, id: card.id, state: 'withdrawn', reason: why, at }
   }
@@ -4176,12 +6151,17 @@ export class SuperagentHost {
    */
   private staleDecision(id: string): Record<string, unknown> {
     const known = this.decisions.get(id)
-    const ticketId = known?.ticketId ?? known?.outbound?.ticketId
+    const ticketId = known?.ticketId ?? known?.outbound?.ticketId ?? known?.orphanStop?.ticketId
     let now: Record<string, unknown> | undefined
     let where = 'this host has no record of it'
-    if (known?.withdrawn !== undefined) {
-      now = { state: 'withdrawn', withdrawn: { at: known.withdrawn.at, by: known.withdrawn.by, reason: known.withdrawn.reason } }
-      where = `it was withdrawn at ${known.withdrawn.at} by ${known.withdrawn.by}: ${known.withdrawn.reason}`
+    if (known?.supersededBy !== undefined) {
+      now = { state: 'superseded', supersededBy: { cardId: known.supersededBy.cardId, at: known.supersededBy.at, by: known.supersededBy.by, ...(known.supersededBy.reason !== undefined ? { reason: known.supersededBy.reason } : {}) } }
+      where = `it was superseded at ${known.supersededBy.at} by ${known.supersededBy.cardId}`
+    } else if (known?.withdrawn !== undefined) {
+      const withdrawn = known.withdrawn
+      const who = withdrawn.by === 'delegate' ? `the owner's delegate ${withdrawn.delegate}` : withdrawn.by
+      now = { state: 'withdrawn', withdrawn }
+      where = `it was withdrawn at ${withdrawn.at} by ${who}: ${withdrawn.reason}`
     } else if (known?.decided !== undefined) {
       // #938 review B1: a credential card the host closed on its timeout carries autoAck and no decided.by. The autoAck record
       // stays when the owner decides again, so the host is named only while the decision is still that auto-ack itself (same
@@ -4189,8 +6169,8 @@ export class SuperagentHost {
       const hostAck = known.autoAck !== undefined && known.decided.at === known.autoAck.at && known.decided.text === AUTO_ACK_TEXT
       const by = known.decided.by ?? (hostAck ? 'host' : 'owner')
       const first = known.decided.text.split('\n')[0] ?? ''
-      now = { decided: { at: known.decided.at, by, text: first } }
-      where = `it was decided at ${known.decided.at}${by === 'owner' ? '' : ` by the ${by}`}: ${first}`
+      now = { decided: { at: known.decided.at, by, ...(known.decided.delegate !== undefined ? { delegate: known.decided.delegate } : {}), text: first } }
+      where = `it was decided at ${known.decided.at}${by === 'owner' ? '' : known.decided.delegate !== undefined ? ` by the owner's delegate ${known.decided.delegate}` : ` by the ${by}`}: ${first}`
     } else if (known?.ownerDecisionAttempt !== undefined) {
       where = 'the Owner decision is in progress or needs reconciliation'
     } else if (ticketId !== undefined) {
@@ -4377,7 +6357,7 @@ export class SuperagentHost {
    * A member's report (upstream orchestrator_report) on the ticket bound to it. The router hears it in its own session,
    * so it can hand a ready result or a question to the person (superagent_reply).
    */
-  report(member: string, { decision, deliverable, deliveryEvidence, ...report }: { state: ReportState; summary: string; question?: string | null; answers?: string; deliverable?: unknown; deliveryEvidence?: { readonly head?: string; readonly base?: string; readonly tree?: string; readonly verdict?: string }; decision?: DecisionSpec & { files?: readonly DecisionFile[] } }, ticketId?: string, pullRequest?: string, run?: string): { ok: true; ticketId: string; stage: unknown; deliverable?: DeliverableRow; deliveryUnconfirmed?: true; deliveryPending?: true; stale?: true; reconciled?: true } | { ok: false; code: string; error: string } {
+  report(member: string, { decision, deliverable, deliveryEvidence, ...report }: { state: ReportState; summary: string; question?: string | null; answers?: string; deliverable?: unknown; deliveryEvidence?: { readonly head?: string; readonly base?: string; readonly tree?: string; readonly verdict?: string }; decision?: DecisionSpec & { files?: readonly DecisionFile[] } }, ticketId?: string, pullRequest?: string, run?: string): { ok: true; ticketId: string; stage: unknown; deliverable?: DeliverableRow; deliveryUnconfirmed?: true; deliveryPending?: true; stale?: true; reconciled?: true } | { ok: false; code: string; error: string; ticketId?: string; cardId?: string; notice?: string } {
     const input = deliverable === undefined ? undefined : parseDeliverable(deliverable)
     if (deliverable !== undefined && (report.state !== 'ready' || input === undefined)) return { ok: false, code: 'deliverable', error: 'deliverable requires ready and {result,to} for a usable final result' }
     if (deliveryEvidence !== undefined) {
@@ -4390,17 +6370,31 @@ export class SuperagentHost {
         return { ok: false, code: 'delivery-evidence', error: 'delivery_evidence requires valid head SHA, base, tree SHA, and verdict' }
       }
     }
-    let binding
+    let binding: ReturnType<MemberExecutor['bindingFor']>
+    let restartClaim: { readonly ticket: Ticket; readonly assignment: Assignment } | undefined
     if (run !== undefined) {
       const checked = this.executor.checkRun(member, ticketId, run)
       if (!checked.ok) {
-        return { ok: true, stale: true, reconciled: true, ticketId: ticketId ?? checked.consumed?.ticketId ?? '', stage: undefined }
+        if (!checked.stale && checked.reason === 'restart-pending') {
+          restartClaim = this.executor.restartPendingFor(member, checked.ticketId)
+          if (restartClaim === undefined) {
+            return { ok: true, stale: true, reconciled: true, ticketId: checked.ticketId, stage: undefined }
+          }
+        } else {
+          return { ok: true, stale: true, reconciled: true, ticketId: ticketId ?? checked.consumed?.ticketId ?? '', stage: undefined }
+        }
+      } else {
+        binding = checked.binding
       }
-      binding = checked.binding
     } else if (ticketId !== undefined) {
       binding = this.executor.bindingFor(member, ticketId)
-      if (binding === undefined) return this.notYours(member, ticketId)
-      if (this.executor.isRunConsumed(runOf(binding)) !== undefined || this.executor.requiresRunAttribution(member, binding.ticketId)) {
+      if (binding === undefined) {
+        restartClaim = this.executor.restartPendingFor(member, ticketId)
+        if (restartClaim === undefined) return this.notYours(member, ticketId)
+        if (this.executor.requiresRunAttribution(member, restartClaim.ticket.id)) {
+          return { ok: true, stale: true, reconciled: true, ticketId: restartClaim.ticket.id, stage: undefined }
+        }
+      } else if (this.executor.isRunConsumed(runOf(binding)) !== undefined || this.executor.requiresRunAttribution(member, binding.ticketId)) {
         return { ok: true, stale: true, reconciled: true, ticketId: binding.ticketId, stage: undefined }
       }
     } else {
@@ -4417,32 +6411,76 @@ export class SuperagentHost {
       } else {
         // #1051: no run context and attribution not required — allow sole parked fallback after restart.
         binding = this.executor.soleParkedOf(member)
-        if (binding === undefined) return { ok: false, code: 'not-assigned', error: 'no ticket is assigned to this session' }
-        if (this.executor.isRunConsumed(runOf(binding)) !== undefined || this.executor.requiresRunAttribution(member, binding.ticketId)) {
+        if (binding === undefined) {
+          restartClaim = this.executor.restartPendingFor(member)
+          if (restartClaim === undefined) return { ok: false, code: 'not-assigned', error: 'no ticket is assigned to this session' }
+        } else if (this.executor.isRunConsumed(runOf(binding)) !== undefined || this.executor.requiresRunAttribution(member, binding.ticketId)) {
           return { ok: true, stale: true, reconciled: true, ticketId: binding.ticketId, stage: undefined }
         }
       }
     }
-    const current = this.store.tickets.get(binding.ticketId)
-    if (report.state === 'dropped' && current !== undefined && agentLedEnd(current, binding.assignmentId)) {
+    if (restartClaim !== undefined) {
+      if (this.executor.hasPendingReconcile() || this.settingsValue.paused || this.named.held(restartClaim.ticket.id) || this.splitHeld(restartClaim.ticket.id)) {
+        return {
+          ok: false,
+          code: 'restart-pending',
+          ticketId: restartClaim.ticket.id,
+          error: `ticket ${restartClaim.ticket.id} is held for post-restart reconciliation or pause and cannot accept a report yet. Read its current state via a2a_ticket_read (ticket_id=${restartClaim.ticket.id}) and report again once it resumes.`,
+        }
+      }
+    }
+    const targetTicketId = binding !== undefined ? binding.ticketId : restartClaim!.ticket.id
+    const targetAssignmentId = binding !== undefined ? binding.assignmentId : restartClaim!.assignment.id
+    const current = this.store.tickets.get(targetTicketId)
+    if (report.state === 'dropped' && current !== undefined && agentLedEnd(current, targetAssignmentId)) {
       return { ok: false, code: 'agent-cannot-end', error: 'an agent\'s message cannot end this ticket: only a person (or the owner\'s stop) can. Keep working within the scope, or report blocked with a question for the person.' }
+    }
+    // #1125 S2: do not let a member report ready on a ticket with an unread decision card stop-hand notice
+    // (superseded, decided, withdrawn, or corrected) until it reads the card via a2a_ticket_read kind=card.
+    if (report.state === 'ready') {
+      const pendingNotice = this.pendingCardNoticeForTicket(member, targetTicketId)
+      if (pendingNotice !== undefined) {
+        return {
+          ok: false,
+          code: 'card-notice-unread',
+          ticketId: targetTicketId,
+          cardId: pendingNotice.cardId,
+          notice: pendingNotice.notice,
+          error: `ticket ${targetTicketId} has an unacknowledged decision card stop-hand notice (${pendingNotice.cardId}): ${pendingNotice.notice} Inspect it via a2a_ticket_read kind=card card_id=${pendingNotice.cardId} first, or report dropped/blocked/failed.`,
+        }
+      }
     }
     const parsedPull = pullRequest !== undefined ? parsePullRequest(pullRequest) : undefined
     if (pullRequest !== undefined) {
-      const refused = this.followPullRequest(binding.ticketId, pullRequest)
+      const refused = this.followPullRequest(targetTicketId, pullRequest)
       if (refused !== undefined) return refused
     }
+    let rollbackRestartClaim: (() => void) | undefined
+    if (binding === undefined) {
+      try {
+        const claimed = this.executor.claimPendingForRestart(restartClaim!.ticket, restartClaim!.assignment, member)
+        binding = claimed.binding
+        rollbackRestartClaim = claimed.rollback
+      } catch (error) {
+        return { ok: false, code: 'refused', error: error instanceof Error ? error.message : String(error) }
+      }
+    }
+    const resolvedBinding = binding
     let intent: string | undefined
     if (input !== undefined) {
       try {
         this.recoverDeliveries()
-        intent = this.deliverables.prepare(this.deliveryMetadata(binding.ticketId, binding.assignmentId, member, input))
-      } catch { return { ok: false, code: 'deliverable-storage', error: 'delivery ledger unavailable; report not accepted' } }
+        intent = this.deliverables.prepare(this.deliveryMetadata(resolvedBinding.ticketId, resolvedBinding.assignmentId, member, input))
+      } catch {
+        rollbackRestartClaim?.()
+        return { ok: false, code: 'deliverable-storage', error: 'delivery ledger unavailable; report not accepted' }
+      }
     }
     let ticket: Ticket
     try {
       ticket = this.store.atomic(() => {
-        const accepted = this.engine.report(binding.ticketId, report)
+        if (restartClaim !== undefined) this.engine.assignmentStarted(resolvedBinding.ticketId, resolvedBinding.assignmentId)
+        const accepted = this.engine.report(resolvedBinding.ticketId, report)
         if (intent !== undefined) {
           // Existing TicketInput kind, no upstream/schema change. This witness commits with the accepted report.
           accepted.inputs.push(authoredNote({ id: 'deliverable-intent:' + intent, kind: 'note', text: 'Accepted final-delivery declaration', at: this.now() }, 'host'))
@@ -4451,6 +6489,7 @@ export class SuperagentHost {
         return accepted
       })
     } catch (error) {
+      rollbackRestartClaim?.()
       if (intent !== undefined) { try { this.deliverables.discard(intent) } catch { /* unmatched intent is never a row */ } }
       return { ok: false, code: 'refused', error: error instanceof Error ? error.message : String(error) }
     }
@@ -4506,7 +6545,7 @@ export class SuperagentHost {
         question: report.question,
         questionVersion: ticket.attention?.id,
         newQuestion: current?.attention?.id !== ticket.attention?.id,
-        ...(prevWithdrawn !== undefined ? { archivePreviousWithdrawn: { at: prevWithdrawn.at, reason: prevWithdrawn.reason, by: 'owner' as const, questionVersion: prevVersion! } } : {}),
+        ...(prevWithdrawn !== undefined ? { archivePreviousWithdrawn: { at: prevWithdrawn.at, reason: prevWithdrawn.reason, ...withdrawerOf(prevWithdrawn.delegate), questionVersion: prevVersion! } } : {}),
         spec: { level: decision.level, options: decision.options, recommended: decision.recommended, ...(decision.inputs !== undefined ? { inputs: decision.inputs } : {}) },
         at: this.now(),
         ...(decision.files !== undefined ? { files: decision.files } : {}),
@@ -4670,6 +6709,10 @@ export class SuperagentHost {
     try { this.recoverDeliveries() } catch { return { ok: false, code: 'storage', error: 'integration delivery is unconfirmed' } }
     return this.deliverables.score(proof, this.d.decisionTeamId || 'primary', id, score, reason ?? '', feedback ?? '', this.deliveryLabel())
   }
+  skipDeliverable(proof: unknown, id: string, reason: unknown, feedback: unknown = ''): Record<string, unknown> {
+    try { this.recoverDeliveries() } catch { return { ok: false, code: 'storage', error: 'integration delivery is unconfirmed' } }
+    return this.deliverables.skip(proof, this.d.decisionTeamId || 'primary', id, reason, feedback ?? '', this.deliveryLabel())
+  }
   private deliveryRoot(id: string): string {
     const path = new Set<string>()
     for (let depth = 0; depth < 16; depth++) {
@@ -4729,6 +6772,40 @@ export class SuperagentHost {
     this.noteRefusal('superagent-wrong-id', { caller: member, target: ticketId })
     const held = this.executor.list().filter(b => b.member === member).map(b => b.ticketId)
     return { ok: false, code: 'not-yours', error: `ticket ${ticketId} is not assigned to this session (any more), and nothing was changed. ${held.length > 0 ? `Your tickets: ${held.join(', ')}. Copy the id exactly; if that was an old ticket, stop working on it.` : 'You hold no ticket now: stop working on it and do not report on it again.'}` }
+  }
+
+  /**
+   * #125 S7 (owner ruling 2026-12-14): a session's formal `[A2A receipt]` to another session never settles off-chain.
+   * The team router carries it instead, as a note that settles nothing: the router hands a result or a question to the
+   * person from its own session, and the dispatcher's owed row stays owed until the router's receipt channel answers it.
+   * A member session may relay only its own text; a session outside the team gets the same refusal as the route it
+   * replaced. Nothing is written when the router cannot be reached — the caller is told why.
+   */
+  relaySessionReceipt(session: string, requester: string, text: string): { ok: true; delivered: true } | { ok: false; code: 'router-unavailable' | 'router-acceptance-unknown' | 'not-team-session'; error: string } {
+    if (this.toolRoleOf(session) !== 'member') {
+      this.noteRefusal('superagent-receipt-relay', { caller: session })
+      return { ok: false, code: 'not-team-session', error: 'this session belongs to no team on this host, so there is no router to carry its formal receipt' }
+    }
+    const router = this.settingsValue.router
+    if (router === undefined || router === '') {
+      this.noteRefusal('superagent-receipt-relay', { caller: session })
+      return { ok: false, code: 'router-unavailable', error: 'the team has no router session, so there is no receipt channel to carry this formal receipt' }
+    }
+    let out: ReturnType<SuperagentHostDeps['deliverToSession']>
+    try {
+      out = this.d.deliverToSession(router, `[superagent receipt note] from ${session} for ${requester} · the original task stays owed. Review the quoted outcome and use the team's existing receipt channel if it belongs to your team.\n${clip(text, 4_000)}`)
+    } catch (error) {
+      const acceptanceUnknown = error instanceof FollowupAcceptanceUnknown
+      this.noteRefusal('superagent-receipt-relay', { caller: session, target: router })
+      return acceptanceUnknown
+        ? { ok: false, code: 'router-acceptance-unknown', error: 'the team router acceptance is unknown and the receipt note may already be in its inbox' }
+        : { ok: false, code: 'router-unavailable', error: 'the team router could not accept the receipt note through its session delivery channel' }
+    }
+    if (typeof out === 'boolean' ? !out : !out.ok) {
+      this.noteRefusal('superagent-receipt-relay', { caller: session, target: router })
+      return { ok: false, code: 'router-unavailable', error: `the team router ${router} is not reachable, so the formal receipt was not carried` }
+    }
+    return { ok: true, delivered: true }
   }
 
   /** The router hears a report in its own session, so it can hand a result or a question to the person. */
@@ -4797,6 +6874,7 @@ export class SuperagentHost {
    * Leaves status `pending` when unloaded or delivery fails, and marks `sent` only after real delivery succeeds.
    */
   private deliverWorkbenchProposerReply(row: StoredMessage): void {
+    if (this.handedOver.has(row.message.id)) { this.recordReplySent(row.message.id); return }
     const proposer = this.workbenchProposerOf(row.message)
     if (proposer === undefined) {
       this.store.atomic(() => {
@@ -4827,31 +6905,40 @@ export class SuperagentHost {
         text,
       }).then(out => {
         if (out?.ok === true) {
-          this.store.atomic(() => {
-            const now = this.store.messages.get(row.message.id)
-            if (now?.status === 'pending') this.store.messages.save({ ...now, retry: undefined, status: 'sent', sentAt: this.now() })
-          })
+          this.recordHandedOver(row.message.id)
+          this.recordReplySent(row.message.id)
           return
         }
         this.d.logger.warn('superagent: workbench reply %s to remote member %s remains pending', row.message.id, proposer.target)
       }, () => {
         this.d.logger.warn('superagent: workbench reply %s to remote member %s failed; remains pending', row.message.id, proposer.target)
-      }).catch(() => {
-        this.d.logger.warn('superagent: workbench reply %s status could not be persisted; remains pending', row.message.id)
       }).finally(() => { this.sending.delete(row.message.id) })
       return
     }
     if (this.d.sessionLoaded !== undefined && !this.d.sessionLoaded(proposer.target)) return
     this.sending.add(row.message.id)
     try {
-      if (this.d.deliverToSession(proposer.target, text) !== true) return
-      this.store.atomic(() => {
-        const now = this.store.messages.get(row.message.id)
-        if (now?.status === 'pending') this.store.messages.save({ ...now, retry: undefined, status: 'sent', sentAt: this.now() })
-      })
+      // #1252: the real host answers `{ ok, messageId }` for a session that took the text, not `true`.
+      const out = this.d.deliverToSession(proposer.target, text, undefined, { oncePending: true })
+      if (!(typeof out === 'boolean' ? out : out.ok)) return
+      this.recordHandedOver(row.message.id)
+      this.recordReplySent(row.message.id)
     } catch (error) {
       this.d.logger.warn('superagent: workbench reply %s to %s failed; remains pending: %s', row.message.id, proposer.target, String(error))
     } finally { this.sending.delete(row.message.id) }
+  }
+
+  /** #1252: record a handed-over reply as sent; a failed write is retried on a later pass without handing it over again. */
+  private recordReplySent(id: string): void {
+    try {
+      this.store.atomic(() => {
+        const now = this.store.messages.get(id)
+        if (now?.status === 'pending') this.store.messages.save({ ...now, retry: undefined, status: 'sent', sentAt: this.now() })
+      })
+      this.handedOver.delete(id)
+    } catch {
+      this.d.logger.warn('superagent: workbench reply %s was delivered but its status could not be persisted', id)
+    }
   }
 
   /**
@@ -4864,8 +6951,13 @@ export class SuperagentHost {
     let queued = false
     const recentEnded = this.store.tickets.where((ticket) => {
       if (ticket.ended === undefined || this.splits.parentOf(ticket.id) !== undefined) return false
+      if (this.store.triggers.sourceOf(ticket.origin.triggerId) !== 'workbench') return false
+      if (this.store.messages.has(`wb-end:${ticket.id}`)) return false
       const endedMs = Date.parse(ticket.ended.at)
-      return Number.isFinite(endedMs) && (now - endedMs) <= END_RECEIPT_HORIZON_MS
+      if (!Number.isFinite(endedMs)) return false
+      const since = now - endedMs
+      const grace = ticket.ended.outcome === 'stopped' || ticket.ended.outcome === 'closed' ? 0 : END_RECEIPT_GRACE_MS
+      return since >= grace && since <= END_RECEIPT_HORIZON_MS
     })
     for (const ticket of recentEnded) {
       const trigger = this.store.triggers.get(ticket.origin.triggerId)
@@ -5006,6 +7098,9 @@ export class SuperagentHost {
     return out.ok ? out.id : undefined
   }
 
+  /** Take back one undecided confirmation card of a change: it is covered, or the change is over. */
+  withdrawStaffingCard(cardId: string): void { if (this.decisions.get(cardId)?.source === 'staffing') this.decisions.withdraw(cardId) }
+
   /** The router decided (a routing call): its turns work again, and a failure it had is over. */
   routerDecided(): void { this.routerFailure = undefined }
 
@@ -5042,7 +7137,8 @@ export class SuperagentHost {
       if (ticket.ended !== undefined || ticket.attention === undefined) return false
       const card = this.decisions.get(ticketCardId(ticket.id, ticket.attention.question))
       const decision = card?.decided, target = card?.observerBinding?.target
-      if (decision?.triggerId === undefined || decision.by !== undefined) return false
+      // A delegate's answer (#1248) is a person-level answer like the owner's; the host's and the observer's are not.
+      if (decision?.triggerId === undefined || (decision.by !== undefined && decision.by !== 'delegate')) return false
       if (this.store.triggers.get(decision.triggerId)?.human !== true) return false
       if (!ticket.inputs.some(input => input.kind === 'trigger' && input.triggerId === decision.triggerId)) return false
       if (target?.kind === 'ticket-answer') return target.ticketId === ticket.id && target.questionVersion === ticket.attention.id
@@ -5051,8 +7147,8 @@ export class SuperagentHost {
       const latestReportAt = ticket.assignments.findLast(a => a.report !== undefined)?.report?.at
       return target === undefined && (latestReportAt === undefined || Date.parse(decision.at) >= Date.parse(latestReportAt))
     }
-    // atomic() persists the whole state even without writes: keep idle passes outside it.
-    const ids = this.store.tickets.list().filter(answered).map(ticket => ticket.id)
+    // Zero-clone id scan (#1164): keep idle passes free of full-store structuredClone and persist.
+    const ids = this.store.tickets.idsWhere(answered)
     if (ids.length === 0) return
     this.store.atomic(() => {
       for (const id of ids) {
@@ -5064,7 +7160,12 @@ export class SuperagentHost {
     this.questionTick()
   }
 
+  /** One pass, timed (#1164): a slow one is logged. What the pass does is {@link runPass}. */
   pass(): void {
+    this.store.meter.timePass(() => { this.runPass() }, line => { this.d.logger.warn('superagent: %s', line) })
+  }
+
+  private runPass(): void {
     if (this.store.loadError !== undefined) return
     try { this.reconcileAnsweredQuestions() } catch (error) { this.d.logger.warn('superagent: answered questions not reconciled: %s', String(error)) }
     for (const card of this.decisions.observerHistory()) this.advanceObserverDecision(card)
@@ -5089,6 +7190,7 @@ export class SuperagentHost {
     this.receipts.tick()
     if (this.receiptEndedWorkbenchRequests()) this.flushOutbox()
     this.progress.tick()
+    this.trimBoundedSets()
   }
 
   /**
@@ -5114,7 +7216,7 @@ export class SuperagentHost {
       if (entry.delivered || entry.candidate.triggers.some(t => this.splits.cleanupTrigger(t.id))) continue
       const open = this.store.tickets.open()
       const requeued = new Set(entry.candidate.triggers.filter(t => this.store.triggers.disposition(t.id)?.requeued === true).map(t => t.id))
-      if (!this.d.deliverToSession(router, candidateCard(entry.candidate, this.settingsValue, open, requeued, [...this.teamCardLines(), ...this.named.cardLines(entry.candidate.triggers.map(t => t.id)), ...this.yglRouterLines(router), ...this.promptCardLines('communication')]))) return
+      if (!this.d.deliverToSession(router, candidateCard(entry.candidate, this.settingsValue, open, requeued, [...this.teamCardLines(), ...this.named.cardLines(entry.candidate.triggers.map(t => t.id)), ...this.yglRouterLines(router), ...this.promptCardLines('communication')], { a2aRoot: this.d.hasTool?.(router, A2A_ROOT_TOOL_NAME) === true }))) return
       entry.delivered = true
       try { this.engine.candidateDelivered(evalId) } catch (error) { this.d.logger.warn('superagent: candidate %s delivered but not recorded: %s', evalId, String(error)) }
     }
@@ -5152,29 +7254,243 @@ export class SuperagentHost {
    * reads, and the boundary is the owner's to set.
    * @returns the kinds recorded, whether or not a card was raised.
    */
-  auditCall(session: string, role: string, tool: string, args: unknown): CredentialKind[] {
-    const { kinds, card: cardKinds } = credentialVerdict(tool, args)
+  auditCall(session: string, role: string, tool: string, args: unknown, opts?: { readonly executorSession?: string; readonly traceRef?: string }): CredentialKind[] {
+    // #909 §2.3 B2: resolve canonical action identity for root `a2a` calls so verdict, dedup, audit log, and persisted card binding target the exact capability (never root `a2a`).
+    const resolvedRoot = tool === A2A_ROOT_TOOL_NAME ? resolveActionIdentity({ transportName: A2A_ROOT_TOOL_NAME, rawInput: args }) : undefined
+    const auditedTool = resolvedRoot !== undefined
+      ? (resolvedRoot.identity.kind === 'action' && resolvedRoot.entry !== undefined ? resolvedRoot.entry.capabilityId : A2A_ROOT_TOOL_NAME)
+      : tool
+    const auditedArgs = resolvedRoot !== undefined && resolvedRoot.parsed !== undefined && resolvedRoot.parsed.ok && resolvedRoot.parsed.kind === 'action' ? resolvedRoot.parsed.params : args
+    const { kinds, card: cardKinds, paths, overCap, nested } = credentialVerdict(auditedTool, auditedArgs, { ownYglHome: this.d.yglHome ?? teamYglHome() })
     if (kinds.length === 0) return kinds
     const at = this.now(), nowMs = Date.parse(at)
-    const preview = redactedPreview(args)
-    const key = `${session}|${cardKinds.join(',')}`
-    const last = this.credentialCardAt.get(key)
-    let card: string | undefined
-    if (cardKinds.length > 0 && (last === undefined || nowMs - last >= CREDENTIAL_CARD_GAP_MS)) {
-      this.credentialCardAt.set(key, nowMs)
-      const who = this.displayName(session)
-      const what = cardKinds.map(kind => CREDENTIAL_KIND_TEXT[kind]).join('、')
-      const out = this.decisions.propose({ source: 'health', by: `credential:${session}`, question: `${who} 的 ${tool} 调用触及${what}（${at}）`, reason: `宿主只记录不拦截；命令预览（已遮蔽）：${preview}`, at,
-        observerTarget: { kind: 'credential-ack', supervised: session, optionIndex: 0, preview },
-        spec: { level: 'P1', options: ['知道了', CREDENTIAL_STOP, CREDENTIAL_BLOCK], recommended: '知道了' } })
-      if (out.ok) card = out.id
+    const teamRef = this.d.decisionTeamId || 'primary'
+    const credentialBinding: CredentialCardBinding = resolvedRoot !== undefined
+      ? credentialBindingFromIdentity({ identity: resolvedRoot.identity, teamRef, authoritySession: session, executorSession: opts?.executorSession ?? session, traceRef: opts?.traceRef ?? `cred:${session}:${at}` })
+      : credentialBindingFromIdentity({ nativeToolName: auditedTool, teamRef, authoritySession: session, executorSession: opts?.executorSession ?? session, traceRef: opts?.traceRef ?? `cred:${session}:${at}` })
+    // #1296: the repeat key names the protected paths, or else this very call by digest; never a token value.
+    const target = credentialTargetDigest(auditedArgs, cardKinds, paths)
+    const repeatKey = `${session}|${auditedTool}|${[...cardKinds].sort().join(',')}|${target}`
+    const preview = overCap ? overCapPreview(auditedTool, auditedArgs) : redactedPreview(auditedArgs)
+    const raiseKinds: CredentialKind[] = []
+    const pathlessKinds: CredentialKind[] = []
+    let dedupedCard: string | undefined
+    let repeatCount: number | undefined
+    let repeatLastAt: string | undefined
+    // What an earlier「知道了」covers is the reading of a place, not sending it somewhere: a call that reads a protected file or
+    // another session's credentials and also sends outward is not held back by a window or a gap, and not merged onto a decided
+    // card. A request that only carries a header is not that: the header is what it uses, and the same call is merged as before.
+    const outbound = !overCap && cardKinds.some(kind => kind !== 'authorization-header') && sendsProtected(auditedTool, auditedArgs)
+    const outKey = outbound ? `${session}|out|${credentialCallDigest(auditedArgs)}` : undefined
+    const cooldownKey = outKey ?? repeatKey
+    if (outKey !== undefined) {
+      const prev = this.credentialOutCard.get(outKey)
+      if (prev === undefined || nowMs - prev.at >= CREDENTIAL_CARD_GAP_MS) raiseKinds.push(...cardKinds)
+      else dedupedCard = prev.card
     }
-    this.credentialHits.push({ at, session, role, tool, kinds, preview, ...(card !== undefined ? { card } : {}), ...(cardKinds.length === 0 ? { recordOnly: true as const } : {}) })
+    for (const kind of outbound ? [] : cardKinds) {
+      const kindPaths = paths?.[kind]
+      if (kindPaths === undefined || kindPaths.length === 0) {
+        pathlessKinds.push(kind)
+        continue
+      }
+      let fresh = false
+      for (const path of kindPaths) {
+        const prev = this.credentialPathCard.get(`${session}|${kind}|${path}`)
+        if (prev === undefined || nowMs - prev.at >= CREDENTIAL_PATH_CARD_GAP_MS) fresh = true
+        else if (dedupedCard === undefined && prev.card !== undefined) dedupedCard = prev.card
+      }
+      if (fresh) raiseKinds.push(kind)
+    }
+    if (!outbound && pathlessKinds.length > 0) {
+      const pathlessKey = `${session}|${pathlessKinds.join(',')}`
+      const last = this.credentialCardAt.get(pathlessKey)
+      if (last === undefined || nowMs - last >= CREDENTIAL_CARD_GAP_MS) raiseKinds.push(...pathlessKinds)
+    }
+    // #1296: a「知道了」on this very key merges the repeat into that card for a day. It wins over the gaps above — the
+    // same access decided「知道了」should tally, not raise again — and a「停掉」drops the entry so nothing is suppressed.
+    // Only a card the owner actually decided「知道了」merges repeats; a card still waiting leaves the 10-minute gaps alone.
+    const repeat = outbound ? undefined : this.credentialRepeat.get(repeatKey)
+    const prior = repeat !== undefined ? this.decisions.get(repeat.card) : undefined
+    const priorChoice = prior?.decided !== undefined && prior.decided.option !== undefined ? prior.options[prior.decided.option] : undefined
+    if (priorChoice === CREDENTIAL_STOP) {
+      this.credentialRepeat.delete(repeatKey)
+      this.credentialRemindCooldown.delete(cooldownKey)
+      this.credentialStop.delete(repeatKey)
+      this.credentialStop.add(repeatKey)
+      while (this.credentialStop.size > CREDENTIAL_DEDUP_MAX) this.credentialStop.delete(this.credentialStop.keys().next().value!)
+      // A stopped session is not suppressed: the same key raises a new card at once, gaps notwithstanding.
+      for (const k of cardKinds) if (!raiseKinds.includes(k)) raiseKinds.push(k)
+    } else if (priorChoice === '知道了' && nowMs - Date.parse(prior!.decided!.at) < CREDENTIAL_DEDUP_WINDOW_MS) {
+      const count = this.decisions.noteRepeat(repeat!.card, { at, tool: auditedTool, kinds: [...cardKinds], preview }, c =>
+        `${(c.reason ?? '').replace(/\n已重复 \d+ 次；[^\n]*$/, '')}\n已重复 ${c.count - 1} 次；最近一次 ${c.lastAt}（同会话、同工具、同类别、同目标，24 小时内合并在本卡下）`)
+      if (count > 0) {
+        this.pruneCredentialDedup(nowMs)
+        this.setBoundedMap(this.credentialRepeat, repeatKey, { card: repeat!.card, at: nowMs }, CREDENTIAL_DEDUP_MAX)
+        dedupedCard = repeat!.card
+        repeatCount = count
+        repeatLastAt = at
+        // The key is covered by the decided card: nothing here raises, whatever the 10-minute gaps said.
+        raiseKinds.length = 0
+      }
+    }
+    // #990: independent reminder cooldown — even when the key has been evicted from credentialOutCard / credentialPathCard /
+    // credentialRepeat / credentialCardAt, the same event reminds at most once per CREDENTIAL_REMIND_COOLDOWN_MS
+    // (unless explicitly bypassed by a 「停掉」 decision above).
+    if (raiseKinds.length > 0 && priorChoice !== CREDENTIAL_STOP) {
+      const cooled = this.credentialRemindCooldown.get(cooldownKey)
+      if (cooled !== undefined && nowMs - cooled.at < CREDENTIAL_REMIND_COOLDOWN_MS) {
+        // Keep original window start `cooled.at` so the cooldown never slides forever; refresh position so churn cannot evict it.
+        this.setBoundedMap(this.credentialRemindCooldown, cooldownKey, cooled, CREDENTIAL_REMIND_GUARD_MAX)
+        if (dedupedCard === undefined) dedupedCard = cooled.card
+        raiseKinds.length = 0
+      }
+    }
+    let card: string | undefined
+    let full: string | undefined
+    if (raiseKinds.length > 0) {
+      const who = this.displayName(session)
+      const what = raiseKinds.map(kind => CREDENTIAL_KIND_TEXT[kind]).join('、')
+      const out = this.decisions.propose({ source: 'health', by: `credential:${session}`, question: `${who} 的 ${auditedTool} 调用${overCap ? '过长未分析' : `触及${what}${outbound ? '，并带有向外发送的动作' : ''}`}（${at}）`, reason: `${nested ? '包装程序从字符串里切出的命令无法逐段分析（层数超过分析上限，或引号已无法还原），按全部命中记录。' : overCap ? `超过分析长度上限（${ANALYSIS_CAP} 字符），未逐段分析，按全部命中记录。` : ''}宿主只记录不拦截；命令预览（已遮蔽）：${preview}`, at,
+        observerTarget: { kind: 'credential-ack', supervised: session, optionIndex: 0, preview },
+        credentialBinding,
+        spec: { level: 'P1', options: ['知道了', CREDENTIAL_STOP, CREDENTIAL_BLOCK], recommended: '知道了' } })
+      // #990: sweep expired/dead dedup entries before inserting new keys so active entries are never evicted ahead of stale ones.
+      this.pruneCredentialDedup(nowMs)
+      if (out.ok) {
+        card = out.id
+        this.setBoundedMap(this.credentialRemindCooldown, cooldownKey, { at: nowMs, card }, CREDENTIAL_REMIND_GUARD_MAX)
+        if (outKey !== undefined) {
+          this.setBoundedMap(this.credentialOutCard, outKey, { at: nowMs, card }, CREDENTIAL_DEDUP_MAX)
+        }
+        if (this.credentialStop.has(repeatKey)) this.credentialStop.delete(repeatKey)
+        this.setBoundedMap(this.credentialRepeat, repeatKey, { card, at: nowMs }, CREDENTIAL_DEDUP_MAX)
+        if (pathlessKinds.length > 0 && pathlessKinds.some(k => raiseKinds.includes(k))) {
+          this.setBoundedMap(this.credentialCardAt, `${session}|${pathlessKinds.join(',')}`, nowMs, CREDENTIAL_DEDUP_MAX)
+        }
+        for (const kind of raiseKinds) {
+          const kindPaths = paths?.[kind]
+          if (kindPaths === undefined) continue
+          for (const path of kindPaths) this.setBoundedMap(this.credentialPathCard, `${session}|${kind}|${path}`, { at: nowMs, card }, CREDENTIAL_DEDUP_MAX)
+        }
+      } else if (out.code === 'too-many-open') {
+        // No dedup key is set: once there is room again, the same access gets a card of its own.
+        full = this.credentialFullCard(session, who, { at, tool: auditedTool, kinds: cardKinds, preview })
+        if (full !== undefined) dedupedCard = full
+      }
+    }
+    // Supply a tally for an already-suppressed, exact-key repeat of an open card.
+    // This runs after the complete decision to raise a card, including overflow handling.
+    // Require the existing audit correlation to agree with the exact key. A stale or conflicting card reference
+    // must never cause an access to be attributed to a different card.
+    if (raiseKinds.length === 0 && !outbound && !overCap && repeatCount === undefined && repeat !== undefined && (dedupedCard === undefined || dedupedCard === repeat.card)) {
+      const existing = this.decisions.get(repeat.card)
+      // noteRepeat does not check the card's state or provenance.
+      if (existing !== undefined && existing.source === 'health' && existing.by === `credential:${session}` && existing.decided === undefined && existing.withdrawn === undefined && existing.supersededBy === undefined) {
+        try {
+          const count = this.decisions.noteRepeat(existing.id, { at, tool: auditedTool, kinds: [...cardKinds], preview }, c =>
+            `${(c.reason ?? '').replace(/\n已重复 \d+ 次；[^\n]*$/, '')}\n已重复 ${c.count - 1} 次；最近一次 ${c.lastAt}（按既有去重规则关联本卡）`)
+          if (count > 0) {
+            dedupedCard = existing.id
+            repeatCount = count
+            repeatLastAt = at
+          }
+        } catch (error) {
+          this.d.logger.warn('superagent: credential card %s: repeat tally not kept: %s', existing.id, String(error))
+        }
+      }
+    }
+    const deduped = card === undefined && cardKinds.length > 0 && dedupedCard !== undefined
+    this.credentialHits.push({ at, session, role, tool: auditedTool, kinds, preview, ...(card !== undefined ? { card } : {}), ...(deduped ? { dedupedCard, ...(repeatCount !== undefined ? { count: repeatCount, lastAt: repeatLastAt! } : {}) } : {}), ...(cardKinds.length === 0 ? { recordOnly: true as const } : {}) })
     if (this.credentialHits.length > CREDENTIAL_HITS_KEPT) this.credentialHits.splice(0, this.credentialHits.length - CREDENTIAL_HITS_KEPT)
-    if (cardKinds.length > 0) this.d.logger.warn('superagent: credential-access audit: %s (%s) %s touched %s', session, role, tool, cardKinds.join(','))
-    else this.d.logger.info('superagent: credential-access audit (record only): %s (%s) %s mentioned %s', session, role, tool, kinds.join(','))
+    if (card !== undefined) this.d.logger.warn('superagent: credential-access audit: %s (%s) %s touched %s', session, role, auditedTool, raiseKinds.join(','))
+    else if (full !== undefined) this.d.logger.warn('superagent: credential-access audit (open cards full, card %s): %s (%s) %s touched %s', full, session, role, auditedTool, cardKinds.join(','))
+    else if (deduped) this.d.logger.info('superagent: credential-access audit (deduped 24h, card %s): %s (%s) %s touched %s', dedupedCard, session, role, auditedTool, cardKinds.join(','))
+    else if (cardKinds.length > 0) this.d.logger.warn('superagent: credential-access audit: %s (%s) %s touched %s', session, role, auditedTool, cardKinds.join(','))
+    else this.d.logger.info('superagent: credential-access audit (record only): %s (%s) %s mentioned %s', session, role, auditedTool, kinds.join(','))
     return kinds
   }
+
+  /** Refresh insertion order on write so eviction drops the least-recently-written entry first (按最近写入淘汰). */
+  private setBoundedMap<V>(map: Map<string, V>, key: string, value: V, max: number): void {
+    map.delete(key)
+    map.set(key, value)
+    while (map.size > max) map.delete(map.keys().next().value!)
+  }
+
+  /**
+   * #990: sweep provably-dead entries from the in-memory credential-audit dedup collections and enforce
+   * {@link CREDENTIAL_DEDUP_MAX} (and {@link CREDENTIAL_REMIND_GUARD_MAX} on the separate cooldown map) by
+   * least-recently-written order (按最近写入淘汰) so long-running member sessions stay bounded without losing active
+   * dedup windows or user-visible history.
+   */
+  private pruneCredentialDedup(nowMs: number): void {
+    for (const [k, entry] of this.credentialOutCard) {
+      if (nowMs - entry.at >= CREDENTIAL_CARD_GAP_MS) this.credentialOutCard.delete(k)
+    }
+    while (this.credentialOutCard.size > CREDENTIAL_DEDUP_MAX) this.credentialOutCard.delete(this.credentialOutCard.keys().next().value!)
+
+    for (const [k, entry] of this.credentialRemindCooldown) {
+      if (nowMs - entry.at >= CREDENTIAL_REMIND_COOLDOWN_MS) this.credentialRemindCooldown.delete(k)
+    }
+    while (this.credentialRemindCooldown.size > CREDENTIAL_REMIND_GUARD_MAX) this.credentialRemindCooldown.delete(this.credentialRemindCooldown.keys().next().value!)
+
+    for (const [k, t] of this.credentialCardAt) {
+      if (nowMs - t >= CREDENTIAL_CARD_GAP_MS) this.credentialCardAt.delete(k)
+    }
+    while (this.credentialCardAt.size > CREDENTIAL_DEDUP_MAX) this.credentialCardAt.delete(this.credentialCardAt.keys().next().value!)
+
+    for (const [k, entry] of this.credentialPathCard) {
+      if (nowMs - entry.at >= CREDENTIAL_PATH_CARD_GAP_MS) this.credentialPathCard.delete(k)
+    }
+    while (this.credentialPathCard.size > CREDENTIAL_DEDUP_MAX) this.credentialPathCard.delete(this.credentialPathCard.keys().next().value!)
+
+    for (const [k, entry] of this.credentialRepeat) {
+      const prior = this.decisions.get(entry.card)
+      if (prior === undefined) {
+        this.credentialRepeat.delete(k)
+        continue
+      }
+      if (prior.decided === undefined) {
+        if (prior.withdrawn !== undefined || prior.supersededBy !== undefined) this.credentialRepeat.delete(k)
+        continue
+      }
+      const choice = prior.decided.option !== undefined ? prior.options[prior.decided.option] : undefined
+      if (choice === '知道了') {
+        const decidedAt = Date.parse(prior.decided.at)
+        if (!Number.isFinite(decidedAt) || nowMs - decidedAt >= CREDENTIAL_DEDUP_WINDOW_MS) this.credentialRepeat.delete(k)
+      } else if (choice === CREDENTIAL_STOP) {
+        if (nowMs - entry.at >= CREDENTIAL_PATH_CARD_GAP_MS) this.credentialRepeat.delete(k)
+      } else {
+        this.credentialRepeat.delete(k)
+      }
+    }
+    while (this.credentialRepeat.size > CREDENTIAL_DEDUP_MAX) this.credentialRepeat.delete(this.credentialRepeat.keys().next().value!)
+    while (this.credentialStop.size > CREDENTIAL_DEDUP_MAX) this.credentialStop.delete(this.credentialStop.keys().next().value!)
+  }
+
+  /**
+   * The one card that stands for a session's accesses while its open credential cards are at the limit, found by the
+   * session and not by its words, and keeping those accesses. A level above the others, the browser owner's alone to
+   * decide: it is neither closed on the timeout nor answered by an observer or a delegate.
+   */
+  private credentialFullCard(session: string, who: string, access: CardAccess): string | undefined {
+    const by = `${CREDENTIAL_FULL_BY}${session}`
+    const words = (count: number): string => `这个会话的未决凭据访问卡已到上限（${OPEN_CARDS_MAX} 张），之后本该出卡的访问不再逐条出卡，记在这一张下：已记 ${count} 条，随卡保存最近 ${ACCESSES_KEPT} 条。宿主只记录不拦截；最近一条的命令预览（已遮蔽）：${access.preview}`
+    let id = this.decisions.open().find(card => card.source === 'health' && card.by === by)?.id
+    if (id === undefined) {
+      const out = this.decisions.propose({ source: 'health', by, question: `${who} 的未决凭据访问卡已满，期间仍有凭据访问`, reason: words(1), at: access.at,
+        spec: { level: 'P0', options: ['知道了', CREDENTIAL_STOP], recommended: '知道了' } })
+      if (!out.ok) return undefined
+      id = out.id
+    }
+    const lost = (error: unknown): void => { this.d.logger.warn('superagent: credential card %s: access not kept: %s', id, String(error)) }
+    try { this.decisions.recordAccess(id, access, words, lost) } catch (error) { lost(error) }
+    return id
+  }
+
+  /** Whether this is a credential summary card: the decision face then takes the browser owner's proof alone. */
+  isCredentialFullCard(id: string): boolean { const card = this.decisions.get(id); return card !== undefined && isCredentialSummary(card) }
 
   /**
    * Ticket 4351d67f: what the owner's own choice on a credential-access card does. 「停掉这个会话的工单」 stops each open
@@ -5231,9 +7547,34 @@ export class SuperagentHost {
       this.d.logger.info('superagent: credential card %s: owner stopped %d ticket(s) of %s', cardId, stopped.length, session)
       return { action: 'stop-tickets', session, stopped, refiled, ...(failed.length > 0 ? { failed } : {}) }
     }
-    const tool = this.credentialHits.find(hit => hit.card === cardId)?.tool ?? /的 (\S+) 调用触及/.exec(question)?.[1]
-    if (tool === undefined || !/^[A-Za-z][A-Za-z0-9_.:-]{0,63}$/.test(tool)) return { action: 'block-tool', blocked: false, note: 'the tool behind this card is not known any more (the host restarted); block it in the team settings' }
-    if (!blockableTool('member', tool)) return { action: 'block-tool', tool, blocked: false, note: `${tool} is a team tool a member needs to report and be stopped (or the run_code transport); it cannot be blocked` }
+    // #909 §2.3 B2: resolve block target strictly from persisted host-owned credentialBinding (or exact unambiguous legacy card),
+    // never trusting forged display text and never blocking root `a2a` or `run_code`.
+    const card = this.decisions.get(cardId)
+    const teamRef = this.d.decisionTeamId || 'primary'
+    let resolution: ReturnType<typeof resolveCredentialBlockTarget>
+    let reportedTool: string | undefined
+    if (card?.credentialBinding !== undefined) {
+      reportedTool = card.credentialBinding.targetId
+      resolution = resolveCredentialBlockTarget({ expectedTeamRef: teamRef, binding: card.credentialBinding, role: 'member' })
+    } else if (card !== undefined && isCredentialSummary(card)) {
+      return { action: 'block-tool', blocked: false, code: 'ambiguous-target', note: 'summary card aggregates multiple accesses with no single blockable tool; block a specific tool in the team settings' }
+    } else {
+      const hitTool = this.credentialHits.find(hit => hit.card === cardId)?.tool
+      const legacyFromQuestion = hitTool === undefined && (card === undefined || (card.source === 'health' && card.by === `credential:${session}`))
+        ? /^[^\n]+ 的 ([A-Za-z][A-Za-z0-9_.:/-]{0,63}) 调用(?:触及|过长未分析)/.exec(question)?.[1]
+        : undefined
+      const legacyToolName = hitTool ?? legacyFromQuestion
+      reportedTool = legacyToolName
+      resolution = resolveCredentialBlockTarget({ expectedTeamRef: teamRef, legacyToolName, role: 'member' })
+    }
+    if (!resolution.ok) {
+      this.d.logger.warn('superagent: credential card %s: block refused (%s): %s', cardId, resolution.code, resolution.error)
+      return { action: 'block-tool', ...(reportedTool !== undefined ? { tool: reportedTool } : {}), blocked: false, code: resolution.code, note: resolution.error }
+    }
+    const tool = resolution.capabilityId
+    if (!/^[A-Za-z][A-Za-z0-9_.:-]{0,63}$/.test(tool) || !blockableTool('member', tool)) {
+      return { action: 'block-tool', tool, blocked: false, code: 'unblockable', note: `${tool} is a team tool a member needs to report and be stopped (or a root/transport bundle); it cannot be blocked` }
+    }
     const current = this.settingsValue.blockedTools ?? []
     if (current.includes(tool)) return { action: 'block-tool', tool, blocked: true, already: true }
     const saved = this.saveSettings({ blockedTools: [...current, tool] }, () => true, this.d.presetOf ?? (() => undefined))
@@ -5284,6 +7625,8 @@ export class SuperagentHost {
       // Levels are only ever P2 or P3 (parseSettings), so P0 and P1 never pass; a card already recorded is refused by the record.
       if (!(rule.sources as readonly string[]).includes(card.source) || !(rule.levels as readonly string[]).includes(card.level)) continue
       if (card.recommended === '' || !card.options.includes(card.recommended) || needsInput(card)) continue
+      // #1265: only the owner takes a seat off a ticket.
+      if (offersUnbind(card)) continue
       // A ticket card waits from the moment its question reached the person (the gate's clock) or when it was raised, whichever
       // is later, and only while the ticket still waits on exactly this question and not on a person (blocked or failed).
       let since = Date.parse(card.at)
@@ -5342,6 +7685,14 @@ export class SuperagentHost {
     if (card.source === 'ticket') { this.applyAutoTicket(card); return }
     const auto = card.autoApproved
     if (auto === undefined || auto.deliveredAt !== undefined) return
+    if ((card.source === 'router' || card.source === 'observer') && card.decided !== undefined) {
+      this.notifyCardHolders(
+        card,
+        `card-notice:decided:${card.id}:auto:${card.decided.at}`,
+        `[决策卡停手注] 卡 ${card.id} 已按属主自动采纳规则决为「${card.recommended}」，请按最新裁定核对当前工单，并用 a2a_ticket_read kind=card card_id=${card.id} 确认。`,
+        card.decided.at,
+      )
+    }
     const text = `[superagent decision] ${auto.deliveryId} 宿主按属主设置自动采纳了你提的决策卡的推荐项（非属主本人，等了 ${String(auto.minutes)} 分钟无人处理）：${card.question}\n决定：${card.recommended}\n这不是属主的指令：不开新工单，不放宽你的权限或接单规则；属主仍可改判。`
     let delivered = false
     try { const out = this.d.deliverToSession(card.by, text); delivered = typeof out === 'boolean' ? out : out.ok } catch (error) { this.d.logger.warn('superagent: automatic decision %s not told yet: %s', card.id, String(error)) }
@@ -5444,8 +7795,10 @@ export class SuperagentHost {
     if (observerDecides !== undefined && this.settingsValue.observerDecides?.armedAt === undefined) {
       try { this.decisions.initializeObserverHistory() } catch { return { ok: false, error: 'observer decision history is unavailable' } }
     }
-    const { autoApprove: _requested, observerDecides: _observer, ...withoutRules } = parsed.settings
-    parsed.settings = { ...withoutRules, ...(armed !== undefined ? { autoApprove: armed } : {}), ...(observerDecides !== undefined ? { observerDecides } : {}) }
+    const assistantScope = armAssistantScope(this.settingsValue.assistantScope, parsed.settings.assistantScope, this.now())
+    const goal = stampTeamGoal(this.settingsValue.goal, parsed.settings.goal, this.now())
+    const { autoApprove: _requested, observerDecides: _observer, assistantScope: _scope, goal: _goal, ...withoutRules } = parsed.settings
+    parsed.settings = { ...withoutRules, ...(armed !== undefined ? { autoApprove: armed } : {}), ...(observerDecides !== undefined ? { observerDecides } : {}), ...(assistantScope !== undefined ? { assistantScope } : {}), ...(goal !== undefined ? { goal } : {}) }
     this.writeSettings(parsed.settings)
     // #671: the staffing executor writes its own history line for each rule set it changes, so a write it makes is not also
     // recorded as the owner's edit (that moved the revision twice and left a line for an edit nobody made).
@@ -5483,8 +7836,9 @@ export class SuperagentHost {
    * answers it by the option's text, id (o2) or number (2) with the text as its words, exactly as deciding the card does; a
    * ticket with no open question takes the owner's note for its holder instead of a refusal.
    * @param option - an option of the ticket's question card, when the answer picks one.
+   * @param proxy - #1248: the owner delegate the request was proven with; absent when the browser owner sent it.
    */
-  answer(ticketId: string, text: string, option?: string, files?: unknown, expectedQuestionVersion?: string): Record<string, unknown> {
+  answer(ticketId: string, text: string, option?: string, files?: unknown, expectedQuestionVersion?: string, proxy?: OwnerProxy): Record<string, unknown> {
     const body = text.trim()
     const hasFiles = Array.isArray(files) ? files.length > 0 : typeof files === 'string' && files.trim() !== ''
     if (body.length > 20_000) return { ok: false, code: 'text', error: 'text is at most 20000 characters' }
@@ -5510,9 +7864,16 @@ export class SuperagentHost {
       if (hasFiles) return { ok: false, code: 'no-question', error: 'that ticket has no open question to attach files to; attachments are not accepted on a plain note' }
       if (body === '') return { ok: false, code: 'text', error: 'text is required, at most 20000 characters' }
       // #929: no question to answer, but the owner may still leave the holder a note (a new delivery, as an observer's note is).
-      try { this.noteAs(ticketId, `[属主留言] ${body}`, 'owner') } catch (error) { return { ok: false, code: 'refused', error: error instanceof Error ? error.message : String(error) } }
+      const known = new Set(ticket.inputs.map(input => input.id))
+      const author = proxy === undefined ? 'owner' : 'delegate'
+      const prefix = proxy === undefined ? '[属主留言]' : proxyNotePrefix(proxy)
+      try { this.noteAs(ticketId, `${prefix} ${body}`, author) } catch (error) { return { ok: false, code: 'refused', error: error instanceof Error ? error.message : String(error) } }
       this.pass()
-      return { ok: true, noted: true, ticketId }
+      // #929 gap 2: say where the note stands now, from the fields the host already keeps (nothing new is stored). Delivery runs
+      // right after this returns, so it usually reads `queued` here; `user request status <triggerId>` reads it again later.
+      const after = this.store.tickets.get(ticketId)
+      const written = after?.inputs.findLast(input => !known.has(input.id) && (input.kind === 'note' || input.kind === 'trigger'))
+      return { ok: true, noted: true, ticketId, author, ...(after !== undefined && written !== undefined ? { note: { inputId: written.id, ...(written.kind === 'trigger' ? { triggerId: written.triggerId } : {}), delivery: this.inputDelivery(after, written) } } : {}) }
     }
     const cardId = ticketCardId(ticket.id, ticket.attention.question)
     if (hasFiles && (typeof expectedQuestionVersion !== 'string' || expectedQuestionVersion.trim() === '')) {
@@ -5534,7 +7895,7 @@ export class SuperagentHost {
         this.discardPendingFiles(cardId, files, expectedQuestionVersion ?? ticket.attention.id)
         return { ok: false, code: 'no-card', error: "that ticket's question is not a card with options; answer it with text alone" }
       }
-      return { ...this.decideCard(open.id, open, 'choose', option, body === '' ? undefined : body, files, false, expectedQuestionVersion), card: open.id }
+      return { ...this.decideCard(open.id, open, 'choose', option, body === '' ? undefined : body, files, false, expectedQuestionVersion, proxy), card: open.id }
     }
     // #888 D3 / #1013: a question with an option that needs input is answered with --option (while observer-held it is not
     // in `user decisions`, so point directly to `user answer <ticket> --option`).
@@ -5549,9 +7910,9 @@ export class SuperagentHost {
           : `这个问题有需要填写的选项：用 user decide ${open.id} --option <选项文字|o2|2> [--note <说明>] [--file <路径>]（或 user answer … --option）作答，也可到决策页作答`,
       }
     }
-    if (open !== undefined) return this.decideCard(open.id, open, 'choose', undefined, body, files, false, expectedQuestionVersion)
+    if (open !== undefined) return this.decideCard(open.id, open, 'choose', undefined, body, files, false, expectedQuestionVersion, proxy)
     // Open plain question without a structured card: never silently drop attachments — verify read-only, commit answer, then grant.
-    if (!hasFiles) return this.attachAnswer(ticketId, body, ticket.attention.id)
+    if (!hasFiles) return this.attachAnswer(ticketId, body, ticket.attention.id, proxy !== undefined ? { proxy } : undefined)
     const parsed = decisionFiles(files)
     if (!parsed.ok) return parsed
     if (this.d.verifyDecisionFiles !== undefined) {
@@ -5574,6 +7935,7 @@ export class SuperagentHost {
     const out = this.attachAnswer(ticketId, fullBody, ticket.attention.id, {
       meta: { decisionAnswer: { cardId, questionVersion: ticket.attention.id, at, files: parsed.files, canvas: committedCanvas, teamId: committedTeamId } },
       deferPass: true,
+      ...(proxy !== undefined ? { proxy } : {}),
     })
     if (!out.ok) {
       this.discardPendingFiles(cardId, files, ticket.attention.id)
@@ -5603,8 +7965,10 @@ export class SuperagentHost {
    * The owner's words as a message on a new workbench Thread, attached to the ticket in one step so the router never gets it
    * as a candidate. #929: deciding the ticket's question card calls this, not `answer`, which refuses an unfilled card.
    */
-  private attachAnswer(ticketId: string, body: string, questionVersion?: string, opts?: { readonly meta?: Record<string, unknown>; readonly deferPass?: boolean }): { ok: true; triggerId: string; thread: string; answered: boolean } | { ok: false; code: string; error: string } {
-    const trigger = this.workbenchTrigger(body, undefined, undefined, opts?.meta)
+  private attachAnswer(ticketId: string, body: string, questionVersion?: string, opts?: { readonly meta?: Record<string, unknown>; readonly deferPass?: boolean; readonly proxy?: OwnerProxy }): { ok: true; triggerId: string; thread: string; answered: boolean } | { ok: false; code: string; error: string } {
+    // #1248: `human` stays what gives an answer its effect; the host's mark says a delegate gave it.
+    const meta = opts?.proxy === undefined ? opts?.meta : { ...opts.meta, ownerProxy: { name: proxyName(opts.proxy) } }
+    const trigger = this.workbenchTrigger(body, undefined, undefined, meta)
     let answered = false
     try {
       this.store.atomic(() => {
@@ -5621,17 +7985,60 @@ export class SuperagentHost {
     return { ok: true, triggerId: trigger.id, thread: trigger.threads[0]!.id, answered }
   }
 
+  /** #1270: an ended ticket that resumed says why on itself, so a shared Thread's doing is visible. */
+  private noteReopened(resumed: { readonly ticketId: string; readonly triggerId: string }): void {
+    const trigger = this.store.triggers.get(resumed.triggerId)
+    if (trigger === undefined) return
+    const note = reopenedNote(resumed.ticketId, trigger, this.store)
+    this.d.logger.info('superagent: ticket %s reopened: %s', resumed.ticketId, note)
+    try { this.noteAs(resumed.ticketId, note, 'host') } catch (error) { this.d.logger.warn('superagent: reopening of %s not noted: %s', resumed.ticketId, String(error)) }
+  }
+
   /** The workbench Source: the owner's message, as one Trigger on a new Thread or on the Thread it continues. */
-  request(text: string, thread?: string, via?: WorkbenchVia): { ok: true; result: ReceiveResult; triggerId: string; thread: string } | { ok: false; error: string } {
+  request(text: string, thread?: string, via?: WorkbenchVia, meta?: Record<string, unknown>): { ok: true; result: ReceiveResult; triggerId: string; thread: string } | { ok: false; error: string } {
     const body = text.trim()
     const error = workbenchRequestError(body, thread)
     if (error !== undefined) return { ok: false, error }
-    const trigger = this.workbenchTrigger(body, thread, via)
+    const trigger = this.workbenchTrigger(body, thread, via, meta)
     try {
       const result = this.engine.receive(trigger)
       this.pass()
       return { ok: true, result, triggerId: trigger.id, thread: trigger.threads[0]!.id }
     } catch (error) { return { ok: false, error: String(error) } }
+  }
+
+  /**
+   * #929 gap 2: where one input of a ticket stands with its holder, from fields the host already keeps. `read` once the holder's
+   * session took it into a step (a trigger's `readAt`, a note's record in the executor); `queued` while it waits in the ticket's
+   * undelivered list; `delivered` once it was handed to the holder and not yet read; `unknown` when none of these says (held back,
+   * or written before the records existed). Read only.
+   * @returns the standing, with the times the records hold.
+   */
+  inputDelivery(ticket: Ticket, input: TicketInput): { state: 'queued' | 'delivered' | 'read' | 'unknown'; deliveredAt?: string; readAt?: string } {
+    const record = input.kind === 'note' ? this.executor.noteTimes(ticket.id)[input.id] : undefined
+    const readAt = input.kind === 'trigger' ? (typeof input.readAt === 'string' ? input.readAt : undefined) : record?.readAt
+    if (readAt !== undefined) return { state: 'read', readAt, ...(record?.deliveredAt !== undefined ? { deliveredAt: record.deliveredAt } : {}) }
+    if (ticket.undelivered.includes(input.id)) return { state: 'queued' }
+    if (record !== undefined) return { state: 'delivered', deliveredAt: record.deliveredAt }
+    if (input.kind === 'trigger' && input.deliveredTo !== undefined) return { state: 'delivered', ...(input.deliveredAt !== undefined ? { deliveredAt: input.deliveredAt } : {}) }
+    return { state: 'unknown' }
+  }
+
+  /**
+   * #929 gap 2 leftover: where one input of a ticket stands, by ticket and input id. A plain note has no trigger id, so
+   * `requestStatus` cannot name it; the id `answer` returned (`note.inputId`) does. Reads what `inputDelivery` reads; stores nothing.
+   * @param ticketId - the ticket the note or trigger was left on.
+   * @param inputId - `note.inputId` from `answer`, or the id of a trigger input on that ticket.
+   * @returns the input's standing, or a refusal naming what is missing (`ticket`, `input`, `unknown`).
+   */
+  inputStatus(ticketId: string, inputId: string): Record<string, unknown> {
+    if (typeof ticketId !== 'string' || ticketId.trim() === '') return { ok: false, code: 'ticket', error: 'ticket_id is required' }
+    if (typeof inputId !== 'string' || inputId.trim() === '') return { ok: false, code: 'input', error: 'input_id is required (the note.inputId an answer returned)' }
+    const ticket = this.store.tickets.get(ticketId)
+    const input = ticket?.inputs.find(candidate => candidate.id === inputId)
+    if (ticket === undefined || input === undefined) return { ok: false, code: 'unknown', error: 'no input with that id on that ticket' }
+    if (input.kind !== 'note' && input.kind !== 'trigger') return { ok: false, code: 'input', error: 'only a note or a trigger input has a delivery to read' }
+    return { ok: true, ticketId, inputId, delivery: this.inputDelivery(ticket, input) }
   }
 
   /**
@@ -5650,8 +8057,10 @@ export class SuperagentHost {
       .filter(ticket => ticket.origin.triggerId === triggerId || ticket.origin.triggerIds.includes(triggerId) || ticket.inputs.some(input => input.kind === 'trigger' && input.triggerId === triggerId))
       .map(ticket => {
         const report = ticket.assignments.findLast(assignment => assignment.report)?.report
+        // #929 gap 2: where this request's own message stands with the holder, when it reached the ticket as an input
+        const sent = ticket.inputs.find(input => input.kind === 'trigger' && input.triggerId === triggerId)
         const stage = ticket.ended ? { stage: 'ended', outcome: ticket.ended.outcome } : ticketStage(ticket)
-        return { id: ticket.id, title: ticket.title, stage, ...(report !== undefined ? { report: { state: report.state, summary: clip(report.summary, 500), at: report.at } } : {}), ...(ticket.attention !== undefined && ticket.ended === undefined ? { asking: true } : {}) }
+        return { id: ticket.id, title: ticket.title, stage, ...(report !== undefined ? { report: { state: report.state, summary: clip(report.summary, 500), at: report.at } } : {}), ...(ticket.attention !== undefined && ticket.ended === undefined ? { asking: true } : {}), ...(sent !== undefined ? { delivery: this.inputDelivery(ticket, sent) } : {}) }
       })
     // ticketed: it started or reached a ticket; filtered: the Source's scope filter turned it away; no-ticket: the router decided and no ticket came of it; pending: nobody has decided yet
     const status = tickets.length > 0 ? 'ticketed' : disposition?.filtered !== undefined ? 'filtered' : disposition?.decisionId !== undefined ? 'no-ticket' : 'pending'
@@ -5668,7 +8077,37 @@ export class SuperagentHost {
     }
   }
 
+  /** #990 Slice 1: read-only per-member workload summary for local `member` seats (excludes router, observers, assistants, and remote members). */
+  localMemberResetWorkloads(teamId: string): MemberSessionResetWorkload[] {
+    if (!this.teamBound()) return []
+    const { canvas, router, members } = this.settings
+    const teamCanvas = canvas ?? ''
+    const localMembers = members.filter(id => !id.includes('/') && id !== router && !this.isObserver(id) && !this.isAssistant(id))
+    if (localMembers.length === 0) return []
+    const openTickets = this.store.tickets.where(ticket => ticket.ended === undefined)
+    const pendingOutbox = this.store.messages.pending()
+    const waitingCards = this.decisionCards()
+    return localMembers.map(sessionId => {
+      const ticketIds = new Set(this.executor.ticketsOf(sessionId))
+      for (const ticket of openTickets) {
+        if (this.executor.memberOfTicket(ticket.id)?.member === sessionId) ticketIds.add(ticket.id)
+      }
+      const outboxCount = pendingOutbox.filter(row => row.message.ticketId !== undefined && ticketIds.has(row.message.ticketId)).length
+      const decisionCount = waitingCards.filter(card => card.by === sessionId || (card.ticketId !== undefined && ticketIds.has(card.ticketId)) || (card.relatedTicketId !== undefined && ticketIds.has(card.relatedTicketId))).length
+      return {
+        sessionId,
+        teamId,
+        teamCanvas,
+        openTickets: ticketIds.size,
+        pendingOutbox: outboxCount,
+        pendingDecisions: decisionCount,
+        executorBackgroundJobs: this.executor.hasBackgroundJobs(sessionId),
+      }
+    })
+  }
+
   /** The workbench's read: threads with their triggers, decisions and replies; tickets with their stage. */
+
   /**
    * Design reliability R6: what keeps this team from working, beyond what its settings already show. Codes, not words: each
    * page says them in its own language.
@@ -5677,22 +8116,35 @@ export class SuperagentHost {
    */
   // #722: default to the host's clock, the one routerFailure.at and the engine's updatedAt are stamped with (as #721 did for the
   // decision book); the real clock here misreported a ticket quiet for days whenever the host's clock was injected.
-  health(now = Date.parse(this.now())): Array<{ code: string; session?: string; name?: string; ticketId?: string; title?: string; minutes?: number; detail?: string; reason?: string; repo?: string; count?: number }> {
-    const out: Array<{ code: string; session?: string; ticketId?: string; task?: string; title?: string; minutes?: number; detail?: string; reason?: string; repo?: string; count?: number }> = []
+  health(now = Date.parse(this.now()), readOnly = false): HealthProblem[] {
+    const out: HealthProblem[] = []
     const loaded = this.d.sessionLoaded
     if (loaded === undefined || !this.teamBound()) return out
     const { router, members } = this.settings
+    const excluded = (id: string): boolean => this.d.sessionWakeExcluded?.(id) === true
+    // #990: evaluate oversized session logs before raising `not-loaded` alerts so sessions intentionally blocked
+    // by `wakeMaxLogMiB` report `session-log-oversized` instead of advising operators to open an OOM-sized session.
+    const sessionLogSnapshot = (() => { try { return this.d.sessionLogHealth?.() } catch { return undefined } })()
+    const sessionLogEval = sessionLogHealthProblems({ router, members, loaded, excluded, snapshot: sessionLogSnapshot })
     if (this.d.bootSettled?.() !== false) {
-      if (router !== undefined && !loaded(router)) out.push({ code: 'router-not-loaded', session: router })
-      for (const member of members) if (!loaded(member)) out.push({ code: 'member-not-loaded', session: member })
+      if (router !== undefined && !loaded(router) && !excluded(router) && !sessionLogEval.suppressNotLoaded.has(router)) out.push({ code: 'router-not-loaded', session: router })
+      for (const member of members) if (!loaded(member) && !excluded(member) && !sessionLogEval.suppressNotLoaded.has(member)) out.push({ code: 'member-not-loaded', session: member })
     }
+    out.push(...sessionLogEval.problems)
     for (const server of this.mcp.status()) if (server.state !== 'ready') out.push({ code: server.state === 'no-seat' ? 'mcp-no-seat' : 'mcp-token-unavailable', title: server.name, ...(server.problem !== undefined ? { detail: server.problem } : {}) })
     const registered = this.d.registeredTools?.()
     out.push(...unresolvedExtraToolHealth(this.unresolvedExtraTools(registered)))
     if (this.routerFailure !== undefined && router !== undefined) out.push({ code: 'router-turn-failed', session: router, minutes: Math.max(0, Math.floor((now - Date.parse(this.routerFailure.at)) / 60_000)), detail: this.routerFailure.error })
+    const orphaned = new Set<string>()
+    if (this.orphanStopReady()) for (const ticket of this.store.tickets.open()) {
+      const target = this.orphanStopTarget(ticket)
+      if (target === undefined) continue
+      orphaned.add(ticket.id)
+      out.push({ code: 'ticket-orphaned', ticketId: ticket.id, title: ticket.title, detail: target.reason })
+    }
     for (const binding of this.executor.list()) {
       const ticket = this.store.tickets.get(binding.ticketId)
-      if (ticket === undefined || ticket.ended !== undefined || ticketStage(ticket).stage !== 'working') continue
+      if (ticket === undefined || ticket.ended !== undefined || orphaned.has(ticket.id) || ticketStage(ticket).stage !== 'working') continue
       const minutes = Math.floor((now - Date.parse(ticket.updatedAt)) / 60_000)
       if (minutes >= QUIET_MINUTES) out.push({ code: 'ticket-quiet', ticketId: ticket.id, title: ticket.title, minutes })
     }
@@ -5702,8 +8154,8 @@ export class SuperagentHost {
     // An old request the network ledger has already archived (an answer, a refusal, an abandon) or dead-lettered is history, not
     // news: it raises no `receipt-unsettled` problem. Once seen closed, the host remembers that on the request record so
     // TaskLedger's archive cap (64) and restarts do not bring the alert back; returning to owed or an unreadable ledger reports again.
-    for (const p of this.outbound.unsettledProblems()) if (!this.settledInLedger(p.task, p.ledgerClosed, closed => this.outbound.setLedgerClosed(p.card, closed))) out.push({ code: 'receipt-unsettled', ticketId: p.ticketId, task: p.task, title: this.store.tickets.get(p.ticketId)?.title ?? p.ticketId, detail: `对外请求 task ${p.task}：${unsettledText(p.last)}` })
-    for (const p of this.reviews.unsettledProblems()) if (!this.settledInLedger(p.task, p.ledgerClosed, closed => this.reviews.setLedgerClosed(p.thread, closed))) out.push({ code: 'receipt-unsettled', ticketId: p.ticketId, task: p.task, title: this.store.tickets.get(p.ticketId)?.title ?? p.ticketId, detail: `评审 task ${p.task}：${unsettledText(p.last)}` })
+    for (const p of this.outbound.unsettledProblems()) if (!this.settledInLedger(p.task, p.ledgerClosed, readOnly ? () => undefined : closed => this.outbound.setLedgerClosed(p.card, closed))) out.push({ code: 'receipt-unsettled', ticketId: p.ticketId, task: p.task, title: this.store.tickets.get(p.ticketId)?.title ?? p.ticketId, detail: `对外请求 task ${p.task}：${unsettledText(p.last)}` })
+    for (const p of this.reviews.unsettledProblems()) if (!this.settledInLedger(p.task, p.ledgerClosed, readOnly ? () => undefined : closed => this.reviews.setLedgerClosed(p.thread, closed))) out.push({ code: 'receipt-unsettled', ticketId: p.ticketId, task: p.task, title: this.store.tickets.get(p.ticketId)?.title ?? p.ticketId, detail: `评审 task ${p.task}：${unsettledText(p.last)}` })
     for (const p of this.outbound.noteProblems()) out.push({ code: p.kind === 'pending' ? 'outbound-note-pending' : 'outbound-note-ticket-ended', ticketId: p.ticketId, title: this.store.tickets.get(p.ticketId)?.title ?? p.ticketId, detail: `task ${p.task}` })
     // #1019: pending workbench replies to member/observer proposers stay visible until delivered to the requesting session.
     const undeliveredReplies = new Map<string, { count: number; oldestMs: number; ticketId?: string; thread: string }>()
@@ -5735,6 +8187,29 @@ export class SuperagentHost {
       })
     }
     for (const refused of this.decisionPush.problems()) out.push({ code: 'decision-push-refused', title: `${this.settings.canvas ?? ''}/${refused.cardId}`, detail: refused.why })
+    const unboundWindow = this.d.originClaimUnboundWindow?.()
+    if (unboundWindow !== undefined && !unboundWindow.health.ok) {
+      out.push({ code: 'origin-claim-unbound-window-hit', count: unboundWindow.health.count, detail: unboundWindow.health.detail })
+    }
+    const hostPkg = this.d.hostPackageDrift?.()
+    if (hostPkg !== undefined && hostPkg.drift && hostPkg.runningVersion !== null && hostPkg.diskVersion !== null) {
+      out.push({
+        code: 'host-package-version-mismatch',
+        title: hostPkg.package,
+        reason: `${hostPkg.runningVersion}->${hostPkg.diskVersion}`,
+        detail: hostPackageDriftDetail(hostPkg),
+      })
+    }
+    // #1447: read-only check for `dsh-subprocess-<pid>-*` scopes whose parent host is gone. Report only; never clean.
+    const orphans = this.d.orphanSubprocess?.()
+    if (orphans !== undefined && orphans.orphaned) {
+      out.push({
+        code: 'orphan-subprocess-scopes',
+        title: orphans.hostPids.join(','),
+        count: orphans.count,
+        detail: orphanSubprocessDetail(orphans),
+      })
+    }
     if (this.settingsValue.idleSweep === true) out.push(...this.idleSweep(now))
     // A short id says nothing to the owner: a problem about a session carries its seat name or title when there is one
     // (owner decision card 2026-11-23). The key stays the session id, so a rename never raises a problem anew.
@@ -5799,6 +8274,20 @@ export class SuperagentHost {
     return out
   }
 
+  /**
+   * #924: whether the sweep can read self-check records now, asking the same reader it uses: the members it would sweep,
+   * or the router when none holds a ticket. A read that throws says nothing about the others.
+   */
+  private idleSweepReadable(): boolean {
+    const read = this.d.selfChecksOf
+    if (read === undefined) return false
+    const held = this.executor.list().map(binding => binding.member).filter(member => !member.includes('@'))
+    for (const member of held.length > 0 ? held : [this.settingsValue.router ?? '']) {
+      try { return read(member) !== undefined } catch { continue }
+    }
+    return false
+  }
+
   /** A shared diagnostic for settings writes and health; state uses the same per-member resolver. */
   private unresolvedExtraTools(registered: readonly string[] | undefined): readonly UnresolvedExtraTool[] {
     const host = resolveExtraTools(this.settingsValue.extraTools, registered, (this.settingsValue.mcp ?? []).map(s => s.name)).unresolved
@@ -5842,10 +8331,11 @@ export class SuperagentHost {
    * asked for (#1088): the thread and ticket histories dominate its size and only ever grow, so a section nobody named is
    * not built. No `query`: every section, as before.
    */
-  state(query: StateQuery = {}): Record<string, unknown> {
+  state(query: StateQuery = {}, options: { readonly readOnlyHealth?: boolean } = {}): Record<string, unknown> {
     const wanted = query.only === undefined ? undefined : new Set(query.only)
     const openOnly = query.openOnly === true
     const summaryMax = query.summaryMax
+    const ticketSummary = query.summary === true
     const out: Record<string, unknown> = {}
     // `always`: a section that is returned whatever `only` names.
     const put = (key: string, make: () => unknown, always = false): void => {
@@ -5855,7 +8345,7 @@ export class SuperagentHost {
     }
     let loaded: StoredMessage[] | undefined
     const messages = (): StoredMessage[] => { loaded ??= this.store.messages.list(); return loaded }
-    put('health', () => this.health())
+    put('health', () => this.health(undefined, options.readOnlyHealth === true))
       // Design Y1d/Y1e: what the installed ygl-trees can do, and this team's project and kb scope.
     put('ygl', () => ({ ...this.yglCaps(), ...(this.yglProject() !== undefined ? { project: this.yglProject() } : {}), ...(this.yglScope() !== undefined ? { scope: this.yglScope() } : {}) }))
     put('settings', () => this.settings)
@@ -5882,10 +8372,23 @@ export class SuperagentHost {
     put('deliverableConflicts', () => [...this.deliverables.conflicts(), ...this.deliverables.integrations().filter(i => this.integrationProblem(i.root) !== undefined).map(i => ({ deliverableId: i.root, code: 'integration-result-pending', detail: this.integrationProblem(i.root) }))])
     put('reviews', () => this.reviews.list())
     put('outbound', () => this.outbound.list())
-    put('executor', () => ({ canvas: this.settingsValue.canvas ?? null, members: this.settings.members, remoteMembers: this.settings.remoteMembers, bindings: this.executor.list(), slots: this.executor.slotProjections(), reconcileBlocked: this.executor.hasPendingReconcile(), pendingSupersedes: this.executor.pendingSupersedes(), slotReleases: this.executor.slotReleaseRecords(), priorities: this.executor.priorities(), schedulingAudit: this.executor.schedulingAuditList(), queued: this.executor.queued().map(q => { const since = this.queuedSince(q); return { ...q, reason: queueReason(q.reason, since === undefined ? undefined : Math.floor((Date.parse(this.now()) - Date.parse(since)) / 60_000)), since: since ?? null } }) }))
+    put('executor', () => ({ canvas: this.settingsValue.canvas ?? null, members: this.settings.members, remoteMembers: this.settings.remoteMembers, bindings: this.executor.list(), ...(this.settingsValue.idleSweep === true ? { idleSweepReader: this.idleSweepReadable() } : {}), slots: this.executor.slotProjections(), reconcileBlocked: this.executor.hasPendingReconcile(), pendingSupersedes: this.executor.pendingSupersedes(), slotReleases: this.executor.slotReleaseRecords(), priorities: this.executor.priorities(), schedulingAudit: this.executor.schedulingAuditList(), queued: this.executor.queued().map(q => { const since = this.queuedSince(q); return { ...q, reason: queueReason(q.reason, since === undefined ? undefined : Math.floor((Date.parse(this.now()) - Date.parse(since)) / 60_000)), since: since ?? null } }) }))
     put('serves', () => this.settingsValue.serves)
     // The read side's only way to tell that the team history cannot be read: a few dozen bytes, so it is never trimmed away (#1088).
     put('error', () => this.store.loadError, true)
+    // #1164: what the store and pass() have cost since this process started. Only when named: its counters move with every
+    // read, so the full state stays the same twice running. Not part of `health`: it raises no card.
+    if (wanted?.has('storeMeter') === true) put('storeMeter', () => this.store.meter.reading())
+    // #64: the host's inbound OriginClaim forms by source. Only when named, for the same reason, and not part of `health` either.
+    if (wanted?.has('originClaim') === true && this.d.originClaimSources !== undefined) put('originClaim', () => this.d.originClaimSources!())
+    // #64 step 2 pre-close: unified `originClaimUnboundWindow` hit counter, persisted zero-streak, and health reading.
+    if (this.d.originClaimUnboundWindow !== undefined) put('originClaimUnboundWindow', () => this.d.originClaimUnboundWindow!())
+    // #1442: read-only check comparing the running `@deepseek-ai/dsh` host against the global package on disk.
+    if (this.d.hostPackageDrift !== undefined) put('hostPackage', () => this.d.hostPackageDrift!())
+    // #990: read-only session log size health reading (`statSync` metadata only).
+    if (this.d.sessionLogHealth !== undefined) put('sessionLogs', () => this.d.sessionLogHealth!().reading)
+    // #1447: read-only check for `dsh-subprocess-<pid>-*` scopes whose parent host is gone.
+    if (this.d.orphanSubprocess !== undefined) put('orphanSubprocess', () => this.d.orphanSubprocess!())
     put('threads', () => {
       // Workbench replies grouped by thread once, instead of a pass over every message for each thread.
       const repliesByThread = new Map<string, StoredMessage[]>()
@@ -5900,21 +8403,24 @@ export class SuperagentHost {
       const openIds = openOnly ? new Set(this.store.tickets.list().filter(ticket => ticket.ended === undefined).map(ticket => ticket.id)) : undefined
       return this.store.threads.list()
         .filter(thread => openIds === undefined || thread.pending.length > 0 || Boolean(thread.evaluating) || thread.subscriptions.some(id => openIds.has(id)))
-        .map(thread => ({
-          key: thread.key, ref: thread.ref, createdAt: thread.createdAt, lastAt: thread.lastAt ?? null, subscriptions: thread.subscriptions,
-          evaluating: thread.evaluating ? { id: thread.evaluating.id, triggerIds: thread.evaluating.triggerIds, delivered: thread.evaluating.delivered ?? null, deadline: thread.evaluating.deadline } : null,
-          pending: thread.pending,
-          triggers: [...new Set([...thread.pending, ...(thread.evaluating?.triggerIds ?? []), ...this.store.decisions.byThread(thread.key).flatMap(d => d.triggerIds)])]
-            .map(id => this.store.triggers.get(id)).filter((t): t is Trigger => t !== undefined)
-            .map(t => ({ id: t.id, actor: t.actor, at: t.at, text: t.text, disposition: this.store.triggers.disposition(t.id) ?? null })),
-          decisions: this.store.decisions.byThread(thread.key),
-          replies: thread.ref.source === 'workbench' ? repliesByThread.get(thread.ref.id) ?? [] : [],
-        }))
+        .map(thread => {
+          const decisions = this.store.decisions.byThread(thread.key)
+          return {
+            key: thread.key, ref: thread.ref, createdAt: thread.createdAt, lastAt: thread.lastAt ?? null, subscriptions: thread.subscriptions,
+            evaluating: thread.evaluating ? { id: thread.evaluating.id, triggerIds: thread.evaluating.triggerIds, delivered: thread.evaluating.delivered ?? null, deadline: thread.evaluating.deadline } : null,
+            pending: thread.pending,
+            triggers: [...new Set([...thread.pending, ...(thread.evaluating?.triggerIds ?? []), ...decisions.flatMap(d => d.triggerIds)])]
+              .map(id => this.store.triggers.get(id)).filter((t): t is Trigger => t !== undefined)
+              .map(t => ({ id: t.id, actor: t.actor, at: t.at, text: t.text, disposition: this.store.triggers.disposition(t.id) ?? null })),
+            decisions,
+            replies: thread.ref.source === 'workbench' ? repliesByThread.get(thread.ref.id) ?? [] : [],
+          }
+        })
     })
     // #888 D4: an open question whose card has an option that needs input says so, for the workbench's ticket page.
     put('tickets', () => this.store.tickets.list().filter(ticket => !openOnly || ticket.ended === undefined)
       .map(ticket => ({ ...ticket, ...(ticket.attention !== undefined && this.questionNeedsInput(ticket) ? { attention: { ...ticket.attention, needsInput: true } } : {}), priority: this.executor.priorityOf(ticket.id), stage: ticket.ended ? null : ticketStage(ticket) }))
-      .map(ticket => summaryMax === undefined ? ticket : shortSummaries(ticket, summaryMax)))
+      .map(ticket => ticketSummary ? compactTicket(ticket, summaryMax) : summaryMax === undefined ? ticket : shortSummaries(ticket, summaryMax)))
     return out
   }
 
@@ -5951,6 +8457,7 @@ export class SuperagentHost {
         name: this.displayName(id),
         ...(seatId !== undefined ? { seatId } : {}),
         role,
+        ...(role === 'member' && this.d.memberAccepting !== undefined ? { accepting: this.memberAccepting(id) } : {}),
         loaded: this.d.sessionLoaded ? this.d.sessionLoaded(id) : true,
         ...(repo !== undefined ? { repo } : {}),
         ...(tip !== undefined ? { tip } : {}),
@@ -5991,9 +8498,23 @@ export class SuperagentHost {
     return this.store.tickets.countWhere(ticket => ticket.ended === undefined && ticketStage(ticket).stage === 'person')
   }
 
+  /**
+   * #1420: the tickets that state retention (#1308) moved out of this team's document, read from `archive/state-<day>.jsonl`.
+   * Every one of them ended. Read-only. A file is parsed again whenever its identity or change stamps differ (ticket-dirs.ts).
+   */
+  archivedTickets(): ReadonlyMap<string, ArchivedTicket> {
+    return archivedTickets(join(this.stateDir, 'archive'), this.archivedTicketCache)
+  }
+
   /** A ticket as the router reads it. */
   ticket(id: string): (Ticket & { stage: unknown }) | undefined {
     const ticket = this.store.tickets.get(id)
-    return ticket === undefined ? undefined : { ...ticket, stage: ticket.ended ? null : ticketStage(ticket) }
+    if (ticket === undefined) return undefined
+    // #1248: a reader of the ticket sees which messages a delegate sent, however they were attached to it.
+    const inputs = ticket.inputs.map(input => {
+      const delegate = input.kind === 'trigger' ? proxyOfTrigger(this.store.triggers.get(input.triggerId)) : undefined
+      return delegate === undefined ? input : { ...input, author: 'delegate' as const, delegate }
+    })
+    return { ...ticket, inputs, stage: ticket.ended ? null : ticketStage(ticket) }
   }
 }

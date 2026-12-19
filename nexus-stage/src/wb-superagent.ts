@@ -20,6 +20,8 @@ import { buildTeamFields, type TeamRule } from './wb-superagent-settings'
 import { createSenderRecovery, type RecoveryOutbound } from './request-recovery-panel'
 import { createDecisionsGroup, type DecisionsDeps } from './wb-decisions'
 import { createPairingsBanner, type PairingsDeps } from './wb-pairings'
+import { createAssistantCallsGroup, type AssistantCallsDeps } from './wb-assistant-calls'
+import { createAssistantScopeSection, type AssistantScopeDeps } from './wb-assistant-scope'
 
 type Json = Record<string, unknown>
 
@@ -43,6 +45,8 @@ export interface SaTicket {
   readonly assignments: readonly SaAssignment[]
   readonly inputs: readonly unknown[]
   readonly stage: { stage: string; action?: string } | null
+  /** #965: the scheduling priority, as the host orders its queue. */
+  readonly priority?: 'normal' | 'priority'
 }
 export interface SaSettings {
   /** Design v5: the canvas team that is the team (absent until the owner binds one). */
@@ -95,7 +99,7 @@ export function healthText(problem: SaHealth, sessionName: (id: string) => strin
 export interface SaDeliverable {
   readonly deliverableId: string; readonly displayId: string; readonly ticketIds: readonly string[]
   readonly result: string; readonly to: string; readonly rework: number; readonly window: { start: string; end: string }
-  readonly ownerScore?: number; readonly ownerReason?: string; readonly scoredAt?: string
+  readonly ownerScore?: number; readonly disposition?: 'skip'; readonly ownerReason?: string; readonly scoredAt?: string; readonly skippedAt?: string; readonly skippedBy?: string
 }
 export interface SaState {
   readonly deliverables?: readonly SaDeliverable[]
@@ -123,7 +127,7 @@ export interface SaState {
   readonly casts?: SaCasts
   readonly canvases?: readonly string[]
   readonly a2a: { enabled: boolean; address: string | null; health: Record<string, { state: string; detail?: string }> }
-  readonly executor: { bindings: ReadonlyArray<{ member: string; ticketId: string; at: string }> }
+  readonly executor: { bindings: ReadonlyArray<{ member: string; ticketId: string; at: string }>; queued?: ReadonlyArray<{ ticketId: string; designated?: string }> }
   readonly error?: string
   readonly threads: readonly SaThread[]; readonly tickets: readonly SaTicket[]
   /** The team's recent settings saves (the 设置 view shows them): who, when, which fields changed. */
@@ -183,6 +187,10 @@ export interface SuperagentPaneDeps {
   addTeam?(canvas: string, router: string): Promise<Json>
   /** T8: the decision cards (GET / POST /__dsh_a2a/superagent/decisions); absent, the 等你拍板 group is not shown. */
   decisions?: DecisionsDeps
+  /** #931 R2c: the team's `a2a_user` calls (the 团队 view's 助理调用); absent: the group is left out. */
+  assistantCalls?: AssistantCallsDeps
+  /** #931 5f: the owner's assistant scope (the 设置 view; shown to the owner's browser only); absent: the section is left out. */
+  assistantScope?: Pick<AssistantScopeDeps, 'read' | 'confirm'>
   /** #933: terminal pairings the owner allows or refuses. */
   pairings?: PairingsDeps
 }
@@ -383,6 +391,13 @@ export function createSuperagentPane(deps: SuperagentPaneDeps): SuperagentPane {
   // T8: built once, re-parented into 待你处理 on each render, so a pick or words being written survive the poll.
   const decisionsGroup = deps.decisions === undefined ? undefined : createDecisionsGroup(deps.decisions)
   const pairingsBanner = deps.pairings === undefined ? undefined : createPairingsBanner(deps.pairings)
+  const callsGroup = deps.assistantCalls === undefined ? undefined : createAssistantCallsGroup(deps.assistantCalls, { ago: iso => ago(iso, now), seat: id => sessionName(id) })
+  const scopeSection = deps.assistantScope === undefined ? undefined : createAssistantScopeSection({
+    read: () => deps.assistantScope!.read(),
+    ...(deps.assistantScope.confirm !== undefined ? { confirm: text => deps.assistantScope!.confirm!(text) } : {}),
+    // The state is read again too, so the settings history on this view shows the change.
+    save: async scope => { const out = await deps.act({ action: 'settings', settings: { assistantScope: scope } }); deps.refresh(); return out },
+  })
 
   // The sub-tab is a per-viewer convenience kept across reloads (every access guarded).
   let view: SaView = (() => {
@@ -527,13 +542,23 @@ export function createSuperagentPane(deps: SuperagentPaneDeps): SuperagentPane {
     if (visible) render()
   }
 
+  /** #965: 优先 and 指定席位, read-only; the same on a ticket card and in the team's queue. */
+  function scheduling(ticket: SaTicket, card: HTMLElement, head: HTMLElement, before: Node | null = null): void {
+    if (ticket.ended !== undefined) return
+    if (ticket.priority === 'priority') head.insertBefore(el('span', 'wb-sa-badge is-priority', '优先'), before)
+    const seat = last?.executor.queued?.find(q => q.ticketId === ticket.id)?.designated
+    if (seat !== undefined) kv(card, '指定席位', sessionName(seat))
+  }
+
   function ticketCard(ticket: SaTicket, opts: { answer?: boolean } = {}): HTMLElement {
     const person = ticket.stage?.stage === 'person'
     const card = el('div', `wb-led-card wb-sa-ticket${person ? ' is-warn' : ''}${ticket.ended !== undefined ? ' is-muted' : ''}`)
     card.dataset.ticket = ticket.id
     const head = el('div', 'wb-sa-ticket-head')
-    head.append(el('strong', 'wb-sa-title', ticket.title), el('span', 'wb-sa-stage', stageLabel(ticket)))
+    const stage = el('span', 'wb-sa-stage', stageLabel(ticket))
+    head.append(el('strong', 'wb-sa-title', ticket.title), stage)
     card.appendChild(head)
+    scheduling(ticket, card, head, stage)
     kv(card, '范围', ticket.mandate.scope)
     const { source, id: actorId } = ticket.mandate.actor
     // #717: a plain member's proposal (`member:<session or ref>`) is shown as such, never as the owner's request.
@@ -550,14 +575,19 @@ export function createSuperagentPane(deps: SuperagentPaneDeps): SuperagentPane {
     if (report !== undefined) kv(card, '报告', `${REPORT[report.state] ?? report.state} · ${report.summary}`)
     for (const conflict of last?.deliverableConflicts ?? []) if (conflict.deliverableId === ticket.id) kv(card, '交付冲突', '多份声明不一致，等待最终整合声明；未公开交付或评分')
     for (const row of last?.deliverables ?? []) if (row.ticketIds.includes(ticket.id)) {
+      const skipped = row.disposition === 'skip'
       kv(card, '交付', row.displayId + ' · ' + row.result + ' → ' + row.to)
-      kv(card, '属主评分', row.ownerScore === undefined ? '未评分' : String(row.ownerScore) + '/5' + (row.scoredAt && row.scoredAt < row.window.end ? ' · 退改后待重评' : ''))
+      kv(card, '属主评分', skipped
+        ? '不评' + (row.ownerReason ? ' · ' + row.ownerReason : '')
+        : row.ownerScore === undefined
+          ? '未评分'
+          : String(row.ownerScore) + '/5' + (row.scoredAt && row.scoredAt < row.window.end ? ' · 退改后待重评' : ''))
       if (deps.scoreDeliverable && last?.deliverablesReady !== false) {
         const controls = el('div', 'wb-sa-actions'), reason = el('input', 'wb-input'), note = el('span', 'wb-sa-hint')
         const teamId = last?.selectedTeam ?? '', key = scoreKey(teamId, row.deliverableId), generation = scoreRenderGeneration, teamGeneration = scoreTeamGeneration
         controls.dataset.scoreKey = key
         reason.disabled = scorePending.has(key)
-        reason.placeholder = '评分理由（可选）'; reason.maxLength = 2000; reason.value = row.ownerReason ?? ''
+        reason.placeholder = '评分理由（可选）'; reason.maxLength = 2000; reason.value = skipped ? '' : (row.ownerReason ?? '')
         reason.setAttribute('aria-label', '交付评分理由 ' + row.displayId)
         for (let score = 1; score <= 5; score++) {
           const button = el('button', 'wb-btn' + (row.ownerScore === score ? ' is-active' : ''), String(score))
@@ -587,7 +617,7 @@ export function createSuperagentPane(deps: SuperagentPaneDeps): SuperagentPane {
     for (const outbound of last?.outbound?.filter(row => row.ticketId === ticket.id) ?? []) {
       const detail = el('div', 'wb-sa-hint')
       detail.dataset.outbound = outbound.card
-      const states: Record<string, string> = { waiting: '等待批准', sending: '发送中／待对账', unknown: '接纳未知', failed: '确认未发出或旧失败', sent: '已发送，等回执', answered: '已回执', declined: '未批准' }
+      const states: Record<string, string> = { waiting: '等待批准', sending: '发送中／待对账', unknown: '接纳未知', failed: '确认未发出或旧失败', refused: '对端拒收', sent: '已发送，等回执', answered: '已回执', declined: '未批准' }
       detail.append(el('strong', undefined, '对外请求：' + outbound.address), el('div', undefined, states[outbound.state] ?? outbound.state))
       if (outbound.task !== undefined) detail.append(el('div', undefined, 'task ' + outbound.task))
       if (outbound.error !== undefined) detail.append(el('div', undefined, outbound.error))
@@ -770,6 +800,7 @@ export function createSuperagentPane(deps: SuperagentPaneDeps): SuperagentPane {
     const remote = s.remoteMembers.map(r => { const c = el('div', 'wb-led-card'); kv(c, '远端成员', r.ref); profile(r.ref, c); repo(r.ref, c); kv(c, '主机', r.url); kv(c, '钉住公钥', fingerprint(r.key)); kv(c, '槽位', slot(r.ref)); return c })
     body.appendChild(group('成员池', '', [...members, ...remote], '没有成员'))
     if (state.casts !== undefined) body.appendChild(castsGroup(state, state.casts))
+    if (callsGroup !== undefined) body.appendChild(callsGroup.root)
     const teamRules = el('div', 'wb-led-card')
     for (const rule of s.rules ?? []) kv(teamRules, `规则 ${rule.name}${rule.enabled ? '' : '（停用）'}`, rule.text)
     change('team', teamRules)
@@ -779,7 +810,13 @@ export function createSuperagentPane(deps: SuperagentPaneDeps): SuperagentPane {
     const ruleCards = [teamRules, dispatchRules].filter(card => card.childElementCount > 0)
     body.appendChild(group('团队规则', '', ruleCards, '还没有团队规则'))
     const queued = state.tickets.filter(t => t.ended === undefined && t.stage?.stage === 'working' && t.stage.action === 'queued')
-    if (queued.length > 0) body.appendChild(group('排队', 'is-warn', queued.map(t => el('div', 'wb-led-card', `${t.title} · ${ago(t.createdAt, now)}`))))
+    if (queued.length > 0) body.appendChild(group('排队', 'is-warn', queued.map(t => {
+      const c = el('div', 'wb-led-card')
+      const line = el('div', 'wb-sa-queued', `${t.title} · ${ago(t.createdAt, now)}`)
+      c.appendChild(line)
+      scheduling(t, c, line)
+      return c
+    })))
     if (s.serves !== undefined) {
       const c = el('div', 'wb-led-card')
       if (s.serves.team !== undefined) kv(c, '画布团队', s.serves.team)
@@ -873,6 +910,7 @@ export function createSuperagentPane(deps: SuperagentPaneDeps): SuperagentPane {
   function renderSettings(state: SaState): void {
     if (settingsForm === undefined || !settingsDirty) settingsForm = buildSettings(state.settings, state.canvases ?? [])
     body.appendChild(settingsForm)
+    if (scopeSection !== undefined) body.appendChild(scopeSection.root)
     // The team's recent settings saves: who, when, and what moved (rules keep their own 最近修改; this is the rest).
     const history = state.settingsHistory ?? []
     if (history.length > 0) {
@@ -1093,7 +1131,7 @@ export function createSuperagentPane(deps: SuperagentPaneDeps): SuperagentPane {
       if (state !== null && state.selectedTeam !== pendingTeam) return { badge: '' }
       pendingTeam = undefined
     }
-    if (last && (!state || (last.selectedTeam ?? '') !== (state.selectedTeam ?? ''))) { scoreTeamGeneration++; for (const form of recoveryForms.values()) form.invalidate(); recoveryForms.clear() }
+    if (last && (!state || (last.selectedTeam ?? '') !== (state.selectedTeam ?? ''))) { callsGroup?.reset(); scopeSection?.reset(); scoreTeamGeneration++; for (const form of recoveryForms.values()) form.invalidate(); recoveryForms.clear() }
     last = state
     sessions = rows
     now = at
@@ -1111,6 +1149,9 @@ export function createSuperagentPane(deps: SuperagentPaneDeps): SuperagentPane {
     if (state === null) return { badge: '' }
     void decisionsGroup?.refresh()
     void pairingsBanner?.refresh()
+    // Read only while the 团队 view is on: the other views never show it. A read that lands redraws just this group.
+    if (view === 'team') void callsGroup?.refresh()
+    if (view === 'settings') void scopeSection?.refresh()
     // The rail badge counts every team's waiting tickets: the picker names the other teams' counts, and a badge that
     // showed only this team's would hide them (an owner on one team never learned another needed them).
     const waiting = personTickets(state).length + (decisionsGroup?.waiting() ?? 0) + (pairingsBanner?.waiting() ?? 0) + (state.teams ?? []).reduce((n, team) => n + (team.id !== state.selectedTeam ? team.waiting ?? 0 : 0), 0)

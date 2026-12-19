@@ -13,7 +13,9 @@ import type { Context } from '@deepseek-ai/cordis'
 import type WebServer from '@deepseek-ai/dsh-host-webserver'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { browserOwnerProof } from '../superagent/host/owner-proof.ts'
+import type { IndexedEvents } from '../session-events.ts'
+import { browserOwnerProof, keepControlRefusal } from '../superagent/host/owner-proof.ts'
+import { builderBodyAction, scopeRefusal } from '../superagent/host/owner-delegate-scope.ts'
 import { builderSessions, orgInventory, type DiffContext, type DiffTeamState, type InventoryInput } from '../superagent/host/builder-tools.ts'
 import {
   buildBlueprintView,
@@ -27,6 +29,10 @@ import {
   type BuilderRequestStore,
 } from '../superagent/host/builder-requests.ts'
 import type { StaffingEntry } from '../superagent/host/staffing.ts'
+import type { BuilderBlueprintCardState } from '../superagent/host/blueprint-audit.ts'
+import { buildPlanView, isValidBuilderPlanId } from '../superagent/host/builder-plan.ts'
+import { parseHypotheticalAuthorization, previewStandingAuthorization } from '../superagent/host/standing-preview.ts'
+import { registerFace } from './route-policy.ts'
 
 const BUILDER_BODY_MAX_BYTES = 100_000
 
@@ -37,7 +43,7 @@ const BUILDER_BODY_MAX_BYTES = 100_000
 export function builderRefusalNext(code: string): string {
   switch (code) {
     case 'method':
-      return 'send GET /__dsh_a2a/superagent/builder?view=inventory|builders|thread|blueprint or POST with action request|answer|review|withdraw'
+      return 'send GET /__dsh_a2a/superagent/builder?view=inventory|builders|thread|blueprint|plan or POST with action request|answer|review|withdraw'
     case 'read-only':
       return 'use GET /__dsh_a2a/superagent/builder?view=inventory or ?view=builders (or enable builder request handling on this host)'
     case 'owner-auth-unavailable':
@@ -51,7 +57,7 @@ export function builderRefusalNext(code: string): string {
     case 'owner-proof':
       return 'retry from a logged-in DSH browser owner session (or configure an authorized owner delegate token)'
     case 'view':
-      return 'pass view=inventory, view=builders, view=thread, or view=blueprint'
+      return 'pass view=inventory, view=builders, view=thread, view=blueprint, or view=plan'
     case 'id':
       return 'pass a non-empty id parameter and retry'
     case 'unavailable':
@@ -109,18 +115,26 @@ export interface BuilderRequestFaceDeps {
   readonly store: BuilderRequestStore
   readonly isBuilder: (sessionId: string) => boolean
   readonly deliver: (sessionId: string, message: UserMessage) => { ok: true } | { ok: false; status: number; code: string; error: string }
-  readonly eventsOf: (sessionId: string) => readonly unknown[]
+  readonly eventsOf: (sessionId: string) => IndexedEvents
   readonly statusOf: (sessionId: string) => 'running' | 'idle' | 'offline'
 }
 
 export interface BuilderBlueprintFaceDeps {
   readonly getEntry: (id: string) => StaffingEntry | undefined
+  /** #903 Slice (5): every blueprint held by this node, so `view=plan` never truncates at the 20-item inventory cap. */
+  readonly listEntries?: () => readonly StaffingEntry[]
   readonly teamRules: (team: string) => DiffTeamState | undefined
   /** #968 I2: the host's current canvases and session state, so the page shows the same "现在" lines as the builder's tool. */
   readonly diffContext?: () => DiffContext
   readonly ruleRevision: (teamId: string, scope: string) => number | undefined
   readonly withdraw: (id: string, reason?: string) => { ok: true; entry: StaffingEntry } | { ok: false; code: string; error: string }
+  /** #903 P0 card: raise (or find) the node-local card of a blueprint that now holds a pass review. */
+  readonly raiseCard?: (id: string) => { ok: true; card: string; reused?: true; superseded?: string } | { ok: false; code: string; error: string }
+  /** #903 P0 card / Slice 4: the card a blueprint has, with terminal & reconciliation state. */
+  readonly cardOf?: (id: string) => BuilderBlueprintCardState | { readonly card: string; readonly state: string } | undefined
   readonly now?: () => number
+  /** #852 B0: this host's id (`<team>@<fingerprint>`) and, when it has one, a generation, for the read-only standing-authorization preview. Absent: the host binding is unprovable. */
+  readonly hostIdentity?: () => { readonly id: string; readonly generation?: string }
 }
 
 interface BuilderFaceDeps {
@@ -143,7 +157,7 @@ interface BuilderFaceDeps {
  * @param d - what the face needs.
  */
 export function registerBuilderFace(server: WebServer, d: BuilderFaceDeps): void {
-  d.ctx.effect(() => server.register({
+  d.ctx.effect(() => registerFace(server, {
     kind: 'exact',
     path: '/__dsh_a2a/superagent/builder',
     handler: d.controlRoute((req, res) => {
@@ -193,6 +207,7 @@ export function registerBuilderFace(server: WebServer, d: BuilderFaceDeps): void
           const entry = d.blueprints.getEntry(id)
           if (entry === undefined) { refuse(404, 'no-blueprint', `no blueprint ${id}`); return }
           const nowMs = d.blueprints.now?.() ?? Date.now()
+          const p0Card = d.blueprints.cardOf?.(entry.id)
           send(200, {
             ok: true,
             blueprint: buildBlueprintView(entry, {
@@ -203,10 +218,56 @@ export function registerBuilderFace(server: WebServer, d: BuilderFaceDeps): void
               thread: d.requests?.store.boundThreadForBlueprint(entry.id, entry.by.session),
               nowMs,
             }),
+            ...(p0Card !== undefined ? { p0Card } : {}),
           })
           return
         }
-        refuse(400, 'view', 'view must be inventory, builders, thread, or blueprint')
+        if (view === 'plan') {
+          if (d.requests === undefined || d.blueprints?.listEntries === undefined) {
+            refuse(404, 'unavailable', 'builder plan view is not enabled on this host')
+            return
+          }
+          const id = (params.get('id') ?? '').trim()
+          if (id === '') { refuse(400, 'id', 'id is required'); return }
+          if (!isValidBuilderPlanId(id)) { refuse(400, 'plan', 'plan must match /^[A-Za-z0-9._:-]{1,64}$/'); return }
+          const store = d.requests.store
+          const nowMs = d.blueprints.now?.() ?? Date.now()
+          send(200, {
+            ok: true,
+            plan: buildPlanView({
+              planId: id,
+              threads: store.list(),
+              entries: d.blueprints.listEntries(),
+              boundThreadForBlueprint: (bpId, session) => store.boundThreadForBlueprint(bpId, session),
+              reviewOf: bpId => store.reviewOf(bpId),
+              ruleRevision: d.blueprints.ruleRevision,
+              cardOf: d.blueprints.cardOf,
+              nowMs,
+            }),
+          })
+          return
+        }
+        if (view === 'standing-preview') {
+          // #852 B0: same visibility as the blueprint view; reads only, so it writes no record, takes no quota and runs nothing.
+          if (d.blueprints === undefined) { refuse(404, 'unavailable', 'blueprint review view is not enabled on this host'); return }
+          const id = (params.get('id') ?? '').trim()
+          if (id === '') { refuse(400, 'id', 'id is required'); return }
+          const entry = d.blueprints.getEntry(id)
+          if (entry === undefined) { refuse(404, 'no-blueprint', `no blueprint ${id}`); return }
+          const authorization = parseHypotheticalAuthorization(params.get('authorization'))
+          const identity = d.blueprints.hostIdentity?.()
+          send(200, {
+            ok: true,
+            preview: previewStandingAuthorization({
+              authorization,
+              blueprint: { id: entry.id, hash: entry.hash, state: entry.state, by: entry.by, ops: entry.ops },
+              host: identity !== undefined ? { id: identity.id, ...(identity.generation !== undefined ? { generation: identity.generation } : {}) } : {},
+              nowMs: d.blueprints.now?.() ?? Date.now(),
+            }),
+          })
+          return
+        }
+        refuse(400, 'view', 'view must be inventory, builders, thread, blueprint, plan, or standing-preview')
         return
       }
 
@@ -220,6 +281,15 @@ export function registerBuilderFace(server: WebServer, d: BuilderFaceDeps): void
       const requests = d.requests
       d.readJsonBody(req, res, (body) => {
         const fields = (body ?? {}) as Record<string, unknown>
+        // #903 (903-1a): the door admits a scoped delegate holding any builder write; the body says which write this is, and the
+        // scope must carry exactly that one. An action the face does not serve ends at the 400 below. An unscoped legacy delegate
+        // and the browser owner carry no scope and are unchanged.
+        const needed = builderBodyAction(fields.action)
+        if (proof.scope !== undefined && needed !== undefined && !proof.scope.includes(needed)) {
+          keepControlRefusal(req, 403, scopeRefusal.code) // #1213: this is the refusal the control route could not make (builder.request passed it)
+          send(403, { ...scopeRefusal, next: builderRefusalNext(scopeRefusal.code) })
+          return
+        }
         if (fields.action === 'request') {
           const checked = validateBuilderRequestInput({ builder: fields.builder, scene: fields.scene, text: fields.text, plan: fields.plan })
           if (!checked.ok) { send(400, { ...checked, next: builderRefusalNext(checked.code) }); return }
@@ -304,7 +374,10 @@ export function registerBuilderFace(server: WebServer, d: BuilderFaceDeps): void
             notes: checked.notes,
             reviewer: requester,
           })
-          send(200, { ok: true, review, blueprint: { id: entry.id, state: entry.state, sha256: entry.hash } })
+          // #903 P0 card: a pass review is what lets the node raise the card for the browser owner; any other verdict raises none.
+          const raised = checked.verdict === 'pass' ? d.blueprints.raiseCard?.(entry.id) : undefined
+          send(200, { ok: true, review, blueprint: { id: entry.id, state: entry.state, sha256: entry.hash },
+            ...(raised !== undefined ? { p0Card: raised.ok ? { ok: true, card: raised.card, ...(raised.reused === true ? { reused: true } : {}), ...(raised.superseded !== undefined ? { superseded: raised.superseded } : {}) } : { ok: false, code: raised.code, error: raised.error } } : {}) })
           return
         }
         if (fields.action === 'withdraw') {
@@ -317,6 +390,7 @@ export function registerBuilderFace(server: WebServer, d: BuilderFaceDeps): void
           if (proof.delegate !== undefined) {
             const thread = requests.store.boundThreadForBlueprint(entry.id, entry.by.session)
             if (thread === undefined || thread.requester.id === null || thread.requester.id !== proof.delegate.id) {
+              keepControlRefusal(req, 403, 'not-requester')
               refuse(403, 'not-requester', `delegate ${proof.delegate.name} did not request blueprint ${entry.id}`)
               return
             }

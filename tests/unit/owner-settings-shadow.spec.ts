@@ -46,7 +46,7 @@ describe('#812 owner settings keep the lower layers\' a2a config', () => {
 
   it('leaves out keys equal to the schema default, and an existing config block is edited in place without a seed', () => {
     const lower = lowerLayerSeed(effective, defaults)
-    expect(lower.ok && Object.keys(lower.seed).sort()).toEqual(['announce', 'originClaimAudiences', 'originClaimUrl', 'peers', 'teamScope'])
+    expect(lower.ok && Object.keys(lower.seed).sort()).toEqual(['announce', 'originClaimAudiences', 'originClaimUrl', 'peers'])
     const existing = '- id: a2a\n  config:\n    teamScope: true\n'
     expect(createsConfigBlock(existing)).toBe(false)
   })

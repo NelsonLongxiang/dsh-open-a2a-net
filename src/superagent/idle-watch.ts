@@ -32,7 +32,15 @@ export interface WatchEvent {
   reason?: IdleCode
   report?: { state: string; summary: string }
 }
-export interface WatchMember { kind: 'idle' | 'free' | 'busy'; name?: string; alerts: readonly WatchEvent[] }
+export type WatchNoteReason = 'idle-sweep-off' | 'idle-sweep-on' | 'idle-sweep-unreadable'
+export interface WatchNoteEvent {
+  type: 'NOTE'
+  reason: WatchNoteReason
+  detail: string
+}
+export type WatchOutputEvent = WatchEvent | WatchNoteEvent
+interface WatchAlert { assignmentId: string; event: WatchEvent }
+export interface WatchMember { kind: 'idle' | 'free' | 'busy'; name?: string; alerts: readonly WatchAlert[] }
 export type WatchState = ReadonlyMap<string, WatchMember>
 type Row = Record<string, unknown>
 const object = (v: unknown): v is Row => v !== null && typeof v === 'object' && !Array.isArray(v)
@@ -57,7 +65,7 @@ export function watchState(snapshot: unknown, focus?: RegExp): WatchState {
   const bindings = executor.bindings.map(value => {
     if (!object(value) || typeof value.member !== 'string' || typeof value.ticketId !== 'string' || typeof value.assignmentId !== 'string') return bad()
     if (!tickets.has(value.ticketId)) return bad()
-    return value
+    return { member: value.member, ticketId: value.ticketId, assignmentId: value.assignmentId }
   })
   const health: Row[] = []
   for (const value of snapshot.health) {
@@ -70,8 +78,8 @@ export function watchState(snapshot: unknown, focus?: RegExp): WatchState {
   }
   const out = new Map<string, WatchMember>()
   for (const member of members) {
-    const held = bindings.filter(b => b.member === member && !tickets.get(b.ticketId as string)!.ended)
-    const name = names.get(member), alerts: WatchEvent[] = []
+    const held = bindings.filter(b => b.member === member && !tickets.get(b.ticketId)!.ended)
+    const name = names.get(member), alerts: WatchAlert[] = []
     // If idleSweep is off or its reader is absent, the host emits no findings: do not invent IDLE from idleAt/report.
     for (const problem of health) {
       if (!idleCodes.has(problem.code) || problem.session !== member || typeof problem.ticketId !== 'string') continue
@@ -81,18 +89,21 @@ export function watchState(snapshot: unknown, focus?: RegExp): WatchState {
       if (focus) { focus.lastIndex = 0; if (!focus.test(String(ticket.title ?? ''))) continue }
       const assignment = (ticket.assignments as unknown[]).find(v => object(v) && v.id === binding.assignmentId)
       const report = object(assignment) && object(assignment.report) ? assignment.report : undefined
-      alerts.push({ type: 'IDLE', member, ...(name ? { name } : {}), ticket: problem.ticketId, title,
+      const event: WatchEvent = { type: 'IDLE', member, ...(name ? { name } : {}), ticket: problem.ticketId, title,
         reason: problem.code as IdleCode,
         ...(typeof problem.minutes === 'number' && Number.isFinite(problem.minutes) ? { minutes: problem.minutes } : {}),
         ...(report && typeof report.state === 'string' && typeof report.summary === 'string'
-          ? { report: { state: safe(report.state) ?? '', summary: safe(report.summary) ?? '' } } : {}) })
+          ? { report: { state: safe(report.state) ?? '', summary: safe(report.summary) ?? '' } } : {}) }
+      alerts.push({ assignmentId: binding.assignmentId, event })
     }
-    alerts.sort((a, b) => (a.ticket ?? '').localeCompare(b.ticket ?? '') || (a.reason ?? '').localeCompare(b.reason ?? ''))
+    const compare = (left: string, right: string): number => left < right ? -1 : left > right ? 1 : 0
+    alerts.sort(({ event: a }, { event: b }) => compare(a.ticket ?? '', b.ticket ?? '') || compare(a.reason ?? '', b.reason ?? ''))
     out.set(member, { kind: alerts.length > 0 ? 'idle' : held.length === 0 ? 'free' : 'busy', ...(name ? { name } : {}), alerts })
   }
   return out
 }
-const fingerprint = (event: WatchEvent): string => JSON.stringify([event.ticket, event.title, event.reason, event.report])
+const fingerprint = ({ assignmentId, event }: WatchAlert): string =>
+  JSON.stringify([assignmentId, event.ticket, event.title, event.reason, event.report])
 /** Minutes passing alone is not a new incident. Removed members disappear; missing data never implies BACK/FREE. */
 export function watchChanges(previous: WatchState, current: WatchState): WatchEvent[] {
   const out: WatchEvent[] = []
@@ -100,14 +111,46 @@ export function watchChanges(previous: WatchState, current: WatchState): WatchEv
     const before = previous.get(member), base = { member, ...(row.name ? { name: row.name } : {}) }
     if (row.kind === 'idle') {
       const known = new Set(before?.kind === 'idle' ? before.alerts.map(fingerprint) : [])
-      out.push(...row.alerts.filter(event => !known.has(fingerprint(event))))
+      for (const alert of row.alerts) {
+        if (!known.has(fingerprint(alert))) out.push(alert.event)
+      }
     } else if (row.kind === 'free') {
       if (before?.kind !== 'free') out.push({ type: 'FREE', ...base })
     } else if (before && before.kind !== 'busy') out.push({ type: 'BACK', ...base })
   }
   return out
 }
-export function watchLine(event: WatchEvent): string {
+/** The one way the owner turns the sweep on from a terminal: the existing settings action, which needs owner proof. */
+const ENABLE_HOW = `a2a-net user api POST /__dsh_a2a/superagent --data '{"action":"settings","teamId":"<team-id>","settings":{"idleSweep":true}}'`
+/**
+ * #924 S2-a: surface settings.idleSweep off/on transitions once without changing its default (off), and say apart when
+ * it is on but the host cannot read self-check records (`executor.idleSweepReader`; a host that does not send it says nothing).
+ */
+export function watchIdleSweepNote(
+  snapshot: unknown,
+  previousEnabled: boolean | undefined,
+  previousUnreadable = false,
+): { enabled: boolean; unreadable?: true; event?: WatchNoteEvent } {
+  if (!object(snapshot) || !object(snapshot.settings)) return bad()
+  const enabled = snapshot.settings.idleSweep === true
+  const note = (reason: WatchNoteReason, detail: string): WatchNoteEvent => ({ type: 'NOTE', reason, detail })
+  if (enabled) {
+    if (object(snapshot.executor) && snapshot.executor.idleSweepReader === false) {
+      return previousUnreadable ? { enabled: true, unreadable: true }
+        : { enabled: true, unreadable: true, event: note('idle-sweep-unreadable', 'settings.idleSweep is on but the host cannot read self-check records (no prompt-templates service, or its self-check is off); no IDLE findings') }
+    }
+    return previousEnabled === false || previousUnreadable
+      ? { enabled: true, event: note('idle-sweep-on', 'settings.idleSweep is on; host IDLE findings are active') }
+      : { enabled: true }
+  }
+  return previousEnabled !== false
+    ? { enabled: false, event: note('idle-sweep-off', `settings.idleSweep is off; host publishes no IDLE findings. To turn it on (owner): ${ENABLE_HOW}`) }
+    : { enabled: false }
+}
+
+export function watchLine(event: WatchOutputEvent): string {
+  // A NOTE's detail is one of this module's own fixed sentences, so the display-name cap would only cut the command off.
+  if (event.type === 'NOTE') return 'NOTE ' + event.reason + ' ' + event.detail
   const member = safe(event.member) ?? '?', who = event.name ? (safe(event.name) ?? member) + ' (' + member + ')' : member
   if (event.type !== 'IDLE') return event.type + ' ' + who
   const report = event.report ? event.report.state + ': ' + event.report.summary : '-'

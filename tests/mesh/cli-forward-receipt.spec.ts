@@ -10,7 +10,7 @@ import { signCard } from '../../src/card.ts'
 import { signOriginClaim } from '../../src/origin-claim.ts'
 import { CliDepositStore } from '../../src/cli-deposit.ts'
 import { canvasOwnerFingerprint } from '../../src/canvas-id.ts'
-import { bootNode, reservePort, tmpHome, type MeshNode, cliEnv, runContext } from './harness.ts'
+import { bootNode, reservePort, signedCliDepositAction, tmpHome, type MeshNode, cliEnv, runContext } from './harness.ts'
 import { seedCanvasHistory } from '../fixtures/canvas-history.ts'
 beforeEach(() => vi.stubGlobal('WebSocket', function noSocket() { throw Error('no socket') }))
 afterEach(() => vi.unstubAllGlobals())
@@ -31,7 +31,7 @@ async function cli(home: string, args: string[]) {
 async function setup(directLink = true, extraHome = false, replayAtHome = false, latePublish = false, waitMs?: number, settlementAuth: 'observe' | 'enforce' = 'enforce', historicalGamma = false) {
   const pa = await reservePort(), pb = await reservePort()
   const pc = extraHome ? await reservePort() : undefined
-  const scoped = { sessionNodes: true, teamScopeRouting: true, teamScopeInfo: true, settlementAuth, forwardDirect: true, cardCacheTtlMs: 0, ...(waitMs !== undefined ? { flushTimeoutMs: waitMs } : {}) }
+  const scoped = { sessionNodes: true, teamScope: true, settlementAuth, forwardDirect: true, cardCacheTtlMs: 0, ...(waitMs !== undefined ? { flushTimeoutMs: waitMs } : {}) }
   const a = await bootNode({ name: 'A', session: 'receipt-home', team: 'alpha', port: pa, peers: ['http://127.0.0.1:' + pb, ...(replayAtHome && pc !== undefined ? ['http://127.0.0.1:' + pc] : [])], ...scoped })
   const c = pc === undefined ? undefined : await bootNode({ name: 'C', session: 'receipt-namesake', team: 'gamma', port: pc, peers: ['http://127.0.0.1:' + pb, ...(replayAtHome ? [a.baseUrl] : [])], ...scoped })
   const b = await bootNode({ ...(historicalGamma?{home:seedCanvasHistory(tmpHome(),[{name:'ops',members:['gamma/cccccccc']}])}:{}), name: 'B', session: 'receipt-target', team: 'beta', agentId: targetId, port: pb, peers: [...(c === undefined ? [] : [c.baseUrl]), a.baseUrl], ...scoped })
@@ -104,7 +104,7 @@ describe('#234 CLI forwarded receipt roundtrip with enforce and scope on both ho
       expect((await signedPost(a, b.home, 'beta', b.baseUrl, { team: handle, caller_session: targetHandle, task_id: 's3-free', message: 'free text, not a receipt' })).routed).not.toBe(true)
       // A captured B envelope with Sig3 stripped and another body swapped in (P3-1).
       expect((await signedPost(a, b.home, 'beta', b.baseUrl, receipt('s3-orig', ' ok'), { strip: true, swap: receipt('s3-swapped', ' FORGED') })).routed).not.toBe(true)
-      const mail = (await post(a, '/__dsh_a2a/cli-deposit', { action: 'inbox', handle })).mail as Array<{ text: string }>
+      const mail = (await post(a, '/__dsh_a2a/cli-deposit', signedCliDepositAction(privateKey, 'inbox', handle))).mail as Array<{ text: string }>
       expect(mail.some(m => m.text.includes('FORGED') || m.text.includes('free text'))).toBe(false)
       expect((await state(a)).tasks.find((r: any) => r.taskId === task)).toBeDefined()
       // The genuine body-bound receipt from the frozen receiver settles it.
@@ -148,7 +148,7 @@ describe('#234 CLI forwarded receipt roundtrip with enforce and scope on both ho
       const result = await cli(home, ['route', 'alpha/01234567', 'local canvas CLI request', '--task', task])
       expect(result.code, result.stderr).toBe(0)
       await vi.waitFor(async () => {
-        const inbox = await post(a, '/__dsh_a2a/cli-deposit', { action: 'inbox', handle })
+        const inbox = await post(a, '/__dsh_a2a/cli-deposit', signedCliDepositAction(privateKey, 'inbox', handle))
         expect(inbox.mail.some((row: any) => row.text.includes(task) && row.text.includes('local work completed at A'))).toBe(true)
       }, { timeout: 5000, interval: 80 })
       const inbox = await cli(home, ['inbox'])
@@ -174,8 +174,8 @@ describe('#234 CLI forwarded receipt roundtrip with enforce and scope on both ho
       }
       const first = 'direct-local-no-auto-home'
       expect((await cli(home, ['route', 'alpha/01234567', 'local before explicit home', '--task', first])).code).toBe(0)
-      await vi.waitFor(async () => { expect((await post(a, '/__dsh_a2a/cli-deposit', { action: 'inbox', handle })).mail.some((row: any) => row.text.includes(first))).toBe(true) }, { timeout: 5000, interval: 80 })
-      expect((await post(c!, '/__dsh_a2a/cli-deposit', { action: 'inbox', handle })).mail.some((row: any) => row.text.includes(first))).toBe(false)
+      await vi.waitFor(async () => { expect((await post(a, '/__dsh_a2a/cli-deposit', signedCliDepositAction(privateKey, 'inbox', handle))).mail.some((row: any) => row.text.includes(first))).toBe(true) }, { timeout: 5000, interval: 80 })
+      expect((await post(c!, '/__dsh_a2a/cli-deposit', signedCliDepositAction(privateKey, 'inbox', handle))).mail.some((row: any) => row.text.includes(first))).toBe(false)
       const choices = await post(a, '/__dsh_a2a/canvas', { action: 'cli-home-options', name: 'ops', id: handle })
       expect(choices).toMatchObject({ ok: true, held: true, homes: [] })
       const member = (await state(a)).canvas.teams.flatMap((team: any) => team.members).find((row: any) => row.id === handle)
@@ -185,8 +185,8 @@ describe('#234 CLI forwarded receipt roundtrip with enforce and scope on both ho
       expect(snapshot().cliHome?.[handle]).toBeUndefined()
       const second = 'direct-local-explicit-home'
       expect((await cli(home, ['route', 'alpha/01234567', 'local after explicit home', '--task', second])).code).toBe(0)
-      await vi.waitFor(async () => { expect((await post(a, '/__dsh_a2a/cli-deposit', { action: 'inbox', handle })).mail.some((row: any) => row.text.includes(second))).toBe(true) }, { timeout: 5000, interval: 80 })
-      expect((await post(c!, '/__dsh_a2a/cli-deposit', { action: 'inbox', handle })).mail.some((row: any) => row.text.includes(second))).toBe(false)
+      await vi.waitFor(async () => { expect((await post(a, '/__dsh_a2a/cli-deposit', signedCliDepositAction(privateKey, 'inbox', handle))).mail.some((row: any) => row.text.includes(second))).toBe(true) }, { timeout: 5000, interval: 80 })
+      expect((await post(c!, '/__dsh_a2a/cli-deposit', signedCliDepositAction(privateKey, 'inbox', handle))).mail.some((row: any) => row.text.includes(second))).toBe(false)
     } finally { await a.dispose(); await b.dispose(); if (c !== undefined) await c.dispose() }
   }, 30000)
   it('an old auto-pin loses to a CLI household published locally afterwards', async () => {
@@ -209,8 +209,8 @@ describe('#234 CLI forwarded receipt roundtrip with enforce and scope on both ho
       }
       const task = 'direct-cli-publish-after-pin'
       expect((await cli(home, ['route', 'alpha/01234567', 'publish after pin', '--task', task])).code).toBe(0)
-      await vi.waitFor(async () => { expect((await post(a, '/__dsh_a2a/cli-deposit', { action: 'inbox', handle })).mail.some((row: any) => row.text.includes(task))).toBe(true) }, { timeout: 5000, interval: 80 })
-      expect((await post(c!, '/__dsh_a2a/cli-deposit', { action: 'inbox', handle })).mail.some((row: any) => row.text.includes(task))).toBe(false)
+      await vi.waitFor(async () => { expect((await post(a, '/__dsh_a2a/cli-deposit', signedCliDepositAction(privateKey, 'inbox', handle))).mail.some((row: any) => row.text.includes(task))).toBe(true) }, { timeout: 5000, interval: 80 })
+      expect((await post(c!, '/__dsh_a2a/cli-deposit', signedCliDepositAction(privateKey, 'inbox', handle))).mail.some((row: any) => row.text.includes(task))).toBe(false)
       expect(await post(a, '/__dsh_a2a/canvas', { action: 'cli-home-options', name: 'ops', id: handle })).toMatchObject({ ok: true, held: true, homes: [] })
     } finally { await a.dispose(); await b.dispose(); if (c !== undefined) await c.dispose() }
   }, 30000)
@@ -223,7 +223,7 @@ describe('#234 CLI forwarded receipt roundtrip with enforce and scope on both ho
       const snapshot = JSON.parse(readFileSync(path, 'utf8'))
       for (const row of snapshot.deposits) if (row.handle === handle) { row.expiresAt = Date.now() - 1000; row.expiredAt = Date.now() - 1000 }
       writeFileSync(path, JSON.stringify(snapshot))
-      cold = await bootNode({ name: 'A', session: 'receipt-home', team: 'alpha', port: a.port, home: a.home, peers: [b.baseUrl, c!.baseUrl], sessionNodes: true, teamScopeRouting: true, teamScopeInfo: true, settlementAuth: 'enforce', forwardDirect: true })
+      cold = await bootNode({ name: 'A', session: 'receipt-home', team: 'alpha', port: a.port, home: a.home, peers: [b.baseUrl, c!.baseUrl], sessionNodes: true, teamScope: true, settlementAuth: 'enforce', forwardDirect: true })
       const canvas = JSON.parse(readFileSync(join(a.home, 'a2a', 'canvas.json'), 'utf8'))
       expect(canvas.cliHome?.[handle]).toBeUndefined()
       expect(canvas.cliHomeCleared).toContain(handle)
@@ -259,7 +259,7 @@ describe('#234 CLI forwarded receipt roundtrip with enforce and scope on both ho
       }
       expect((await cli(home, ['route', 'alpha/01234567', 'receipt expiry race', '--task', task])).code).toBe(0)
       await vi.waitFor(() => { expect(secondRead, JSON.stringify({armed,reads,steered:a.steered})).toBe(true); expect(a.steered.slice(1).some(payload => JSON.stringify(payload).includes('[A2A receipt delivery blocked]') && JSON.stringify(payload).includes(task)), JSON.stringify(a.steered)).toBe(true) }, { timeout: 5000, interval: 80 })
-      expect((await post(c!, '/__dsh_a2a/cli-deposit', { action: 'inbox', handle })).mail.some((row: any) => row.text.includes(task))).toBe(false)
+      expect((await post(c!, '/__dsh_a2a/cli-deposit', signedCliDepositAction(privateKey, 'inbox', handle))).mail.some((row: any) => row.text.includes(task))).toBe(false)
     } finally { spy.mockRestore(); await a.dispose(); await b.dispose(); if (c !== undefined) await c.dispose() }
   }, 20000)
   it('an expired local CLI tombstone also blocks automatic foreign home pins after restart', async () => {
@@ -268,8 +268,8 @@ describe('#234 CLI forwarded receipt roundtrip with enforce and scope on both ho
     const card = JSON.stringify(signCard({ name: 'receipt-cli', session: 'cli-receipt', team: handle, capabilities: { route: true, async: true }, expiresAt: Date.now() + 172800000 }, privateKey))
     mkdirSync(join(home, 'a2a'), { recursive: true })
     writeFileSync(join(home, 'a2a', 'cli-deposits.json'), JSON.stringify({ deposits: [{ handle, name: 'receipt-cli', cardJson: card, depositedAt: Date.now() - 18000000, expiresAt: Date.now() - 1000, expiredAt: Date.now() - 1000 }], mailbox: {} }))
-    const c = await bootNode({ name: 'C', session: 'offline-replay', team: 'gamma', port: pc, peers: ['http://127.0.0.1:' + pa], sessionNodes: true, teamScopeRouting: true })
-    const a = await bootNode({ name: 'A', session: 'offline-home', team: 'alpha', port: pa, home, peers: [c.baseUrl], sessionNodes: true, teamScopeRouting: true })
+    const c = await bootNode({ name: 'C', session: 'offline-replay', team: 'gamma', port: pc, peers: ['http://127.0.0.1:' + pa], sessionNodes: true, teamScope: true })
+    const a = await bootNode({ name: 'A', session: 'offline-home', team: 'alpha', port: pa, home, peers: [c.baseUrl], sessionNodes: true, teamScope: true })
     try {
       expect((await post(c, '/__dsh_a2a/cli-deposit', { action: 'publish', card })).ok).toBe(true)
       expect((await post(a, '/__dsh_a2a/canvas', { action: 'add-member', name: 'ops', id: handle })).ok).toBe(true)
@@ -287,10 +287,10 @@ describe('#234 CLI forwarded receipt roundtrip with enforce and scope on both ho
     const card = JSON.stringify(signCard({ name: 'receipt-cli', session: 'cli-receipt', team: handle, capabilities: { route: true, async: true }, expiresAt: Date.now() + 172800000 }, privateKey))
     mkdirSync(join(home, 'a2a'), { recursive: true })
     writeFileSync(join(home, 'a2a', 'cli-deposits.json'), JSON.stringify({ deposits: [{ handle, name: 'receipt-cli', cardJson: card, depositedAt: Date.now() - 18000000, expiresAt: Date.now() - 1000, expiredAt: Date.now() - 1000 }], mailbox: {} }))
-    const c = await bootNode({ name: 'C', session: 'offline-pin-home', team: 'gamma', port: pc, peers: ['http://127.0.0.1:' + pa], sessionNodes: true, teamScopeRouting: true, settlementAuth: 'enforce', forwardDirect: true })
+    const c = await bootNode({ name: 'C', session: 'offline-pin-home', team: 'gamma', port: pc, peers: ['http://127.0.0.1:' + pa], sessionNodes: true, teamScope: true, settlementAuth: 'enforce', forwardDirect: true })
     const localId = 'session-0123456789abcdef'
     writeFileSync(join(home, 'a2a', 'canvas.json'), JSON.stringify({ teams: [{ name: 'ops', members: [handle, localId] }], cliHome: { [handle]: c.baseUrl } }))
-    const a = await bootNode({ name: 'A', session: 'offline-pinned-target', team: 'alpha', port: pa, home, peers: [c.baseUrl], sessionNodes: true, teamScopeRouting: true, settlementAuth: 'enforce', forwardDirect: true })
+    const a = await bootNode({ name: 'A', session: 'offline-pinned-target', team: 'alpha', port: pa, home, peers: [c.baseUrl], sessionNodes: true, teamScope: true, settlementAuth: 'enforce', forwardDirect: true })
     try {
       await post(c, '/__dsh_a2a/cli-deposit', { action: 'publish', card })
       await post(a, '/__dsh_a2a/join', { id: localId })
@@ -307,8 +307,8 @@ describe('#234 CLI forwarded receipt roundtrip with enforce and scope on both ho
       const task = 'direct-offline-pinned-receipt'
       const accepted = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify({ team: 'alpha/01234567', caller_session: handle, task_id: task, message: 'offline household receipt', wait: false }) }).then(async r => await r.json() as any)
       expect(accepted.routed, JSON.stringify(accepted)).toBe(true)
-      await vi.waitFor(async () => { expect((await post(c, '/__dsh_a2a/cli-deposit', { action: 'inbox', handle })).mail.some((row: any) => row.text.includes(task))).toBe(true) }, { timeout: 5000, interval: 80 })
-      expect((await post(a, '/__dsh_a2a/cli-deposit', { action: 'inbox', handle })).mail.some((row: any) => row.text.includes(task))).toBe(false)
+      await vi.waitFor(async () => { expect((await post(c, '/__dsh_a2a/cli-deposit', signedCliDepositAction(privateKey, 'inbox', handle))).mail.some((row: any) => row.text.includes(task))).toBe(true) }, { timeout: 5000, interval: 80 })
+      expect((await post(a, '/__dsh_a2a/cli-deposit', signedCliDepositAction(privateKey, 'inbox', handle))).mail.some((row: any) => row.text.includes(task))).toBe(false)
       expect(await post(a, '/__dsh_a2a/canvas', { action: 'cli-home-options', name: 'ops', id: handle })).toMatchObject({ ok: true, held: true, homes: [] })
     } finally { await a.dispose(); await c.dispose() }
   }, 20000)
@@ -319,12 +319,14 @@ describe('#234 CLI forwarded receipt roundtrip with enforce and scope on both ho
       expect(synced.code, synced.stderr).toBe(0)
       expect(synced.stdout).toContain('roundtrip completed at B')
       expect((await cli(home, ['route', targetHandle, 'async request', '--task', 'dup-async'])).code).toBe(0)
-      const mailOf = async (task: string): Promise<any[]> => ((await post(a, '/__dsh_a2a/cli-deposit', { action: 'inbox', handle })).mail as any[]).filter(m => String(m.text).includes('[A2A receipt] task ' + task))
+      const mailOf = async (task: string): Promise<any[]> => ((await post(a, '/__dsh_a2a/cli-deposit', signedCliDepositAction(privateKey, 'inbox', handle))).mail as any[]).filter(m => String(m.text).includes('[A2A receipt] task ' + task))
       await vi.waitFor(async () => { expect(await mailOf('dup-sync')).toHaveLength(1); expect(await mailOf('dup-async')).toHaveLength(1) }, { timeout: 9000, interval: 80 })
       const [dup] = await mailOf('dup-sync'), [fresh] = await mailOf('dup-async')
       expect(dup).toMatchObject({ dup: 'sync-answered' })
       expect(dup.text).toContain('roundtrip completed at B') // kept in full
       expect(fresh.dup).toBeUndefined()
+      // #57 probe P2: with the member linked, the sync-answered forward's receipt settles its receiptless row, so both count.
+      await vi.waitFor(async () => expect((await state(a)).forward).toEqual({ enabled: true, dispatched: 2, settled: 2, settledOnChain: 2, settledOffChain: 0, refused: 0 }), { timeout: 5000 })
       const inbox = await cli(home, ['inbox'])
       expect(inbox.code, inbox.stderr).toBe(0)
       const line = (task: string): string => inbox.stdout.split('\n').find(l => l.includes('task ' + task)) ?? ''
@@ -345,7 +347,7 @@ describe('#234 CLI forwarded receipt roundtrip with enforce and scope on both ho
       expect(routed.code, routed.stderr).toBe(0)
       await signedPost(a, b.home, 'beta', b.baseUrl, { team: handle, caller_session: peerHandle, task_id: 'rcpt-' + task, message: `[A2A receipt] task ${task} completed\nTHE REAL ANSWER IS 4` })
       await signedPost(a, b.home, 'beta', b.baseUrl, { team: handle, caller_session: targetHandle, task_id: 'rcpt2-' + task, message: `[A2A receipt] task ${task} completed\nfrom another sender` })
-      const mail = ((await post(a, '/__dsh_a2a/cli-deposit', { action: 'inbox', handle })).mail as any[]).filter(m => String(m.text).includes('task ' + task))
+      const mail = ((await post(a, '/__dsh_a2a/cli-deposit', signedCliDepositAction(privateKey, 'inbox', handle))).mail as any[]).filter(m => String(m.text).includes('task ' + task))
       expect(mail.length).toBeGreaterThan(0)
       for (const row of mail) expect(row.dup).toBeUndefined()
       expect((await cli(home, ['inbox'])).stdout).not.toContain('duplicate receipt')
@@ -364,7 +366,7 @@ describe('#234 CLI forwarded receipt roundtrip with enforce and scope on both ho
       expect(routed.code, routed.stderr).toBe(0)
       expect(routed.stdout).toContain('no final reply')
       await signedPost(a, b.home, 'beta', b.baseUrl, { team: handle, caller_session: targetHandle, task_id: 'ph-1-r', message: '[A2A receipt] task ph-1 completed: THE REAL ANSWER' })
-      const mail = ((await post(a, '/__dsh_a2a/cli-deposit', { action: 'inbox', handle })).mail as any[]).filter(m => String(m.text).includes('THE REAL ANSWER'))
+      const mail = ((await post(a, '/__dsh_a2a/cli-deposit', signedCliDepositAction(privateKey, 'inbox', handle))).mail as any[]).filter(m => String(m.text).includes('THE REAL ANSWER'))
       expect(mail).toHaveLength(1)
       expect(mail[0].dup).toBeUndefined()
     } finally { await a.dispose(); await b.dispose() }
@@ -387,7 +389,7 @@ describe('#234 CLI forwarded receipt roundtrip with enforce and scope on both ho
       expect(routed.code, routed.stderr).toBe(0)
       expect(routed.stdout).toContain('THE REAL ANSWER for busy-1')
       expect(routed.stdout).not.toContain('unrelated other work finished')
-      const receipts = async (): Promise<any[]> => ((await post(a, '/__dsh_a2a/cli-deposit', { action: 'inbox', handle })).mail as any[]).filter(m => String(m.text).includes('[A2A receipt] task busy-1'))
+      const receipts = async (): Promise<any[]> => ((await post(a, '/__dsh_a2a/cli-deposit', signedCliDepositAction(privateKey, 'inbox', handle))).mail as any[]).filter(m => String(m.text).includes('[A2A receipt] task busy-1'))
       await vi.waitFor(async () => expect(await receipts()).toHaveLength(1), { timeout: 9000, interval: 100 })
       const [receipt] = await receipts()
       expect(receipt.text).toContain('THE REAL ANSWER for busy-1')
@@ -420,7 +422,7 @@ describe('#234 CLI forwarded receipt roundtrip with enforce and scope on both ho
       expect(routed.code, routed.stderr).toBe(0)
       expect(routed.stdout).toContain('THE REAL ANSWER for ' + task)
       expect(routed.stdout).not.toContain('next turn other text')
-      const receipts = async (): Promise<any[]> => ((await post(a, '/__dsh_a2a/cli-deposit', { action: 'inbox', handle })).mail as any[]).filter(m => String(m.text).includes('[A2A receipt] task ' + task))
+      const receipts = async (): Promise<any[]> => ((await post(a, '/__dsh_a2a/cli-deposit', signedCliDepositAction(privateKey, 'inbox', handle))).mail as any[]).filter(m => String(m.text).includes('[A2A receipt] task ' + task))
       await vi.waitFor(async () => expect(await receipts()).toHaveLength(1), { timeout: 9000, interval: 100 })
       const [receipt] = await receipts()
       expect(receipt.text).toContain('THE REAL ANSWER for ' + task)
@@ -462,13 +464,14 @@ describe('#234 CLI forwarded receipt roundtrip with enforce and scope on both ho
       const sent = await cli(home, ['route', targetHandle, 'pinned-home receipt', '--task', task])
       expect(sent.code, sent.stderr).toBe(0)
       if (localDeposit) {
-        await vi.waitFor(async () => { expect((await post(b, '/__dsh_a2a/cli-deposit', { action: 'inbox', handle })).mail.some((row: any) => row.text.includes(task))).toBe(true) }, { timeout: 5000, interval: 80 })
-        expect((await post(a, '/__dsh_a2a/cli-deposit', { action: 'inbox', handle })).mail.some((row: any) => row.text.includes(task))).toBe(false)
+        await vi.waitFor(async () => { expect((await post(b, '/__dsh_a2a/cli-deposit', signedCliDepositAction(privateKey, 'inbox', handle))).mail.some((row: any) => row.text.includes(task))).toBe(true) }, { timeout: 5000, interval: 80 })
+        expect((await post(a, '/__dsh_a2a/cli-deposit', signedCliDepositAction(privateKey, 'inbox', handle))).mail.some((row: any) => row.text.includes(task))).toBe(false)
       } else await vi.waitFor(async () => { expect((await state(a)).archived.some((row: any) => row.taskId === task && row.settledBy?.caller === targetHandle)).toBe(true) }, { timeout: 8000, interval: 80 })
-      const namesake = await post(c!, '/__dsh_a2a/cli-deposit', { action: 'inbox', handle })
+      const namesake = await post(c!, '/__dsh_a2a/cli-deposit', signedCliDepositAction(privateKey, 'inbox', handle))
       expect(namesake.mail.some((row: any) => row.text.includes(task))).toBe(false)
       if (!localDeposit) {
-        expect((await post(b, '/__dsh_a2a/cli-deposit', { action: 'inbox', handle })).mail.some((row: any) => row.text.includes(task))).toBe(false)
+        expect((await post(b, '/__dsh_a2a/cli-deposit', signedCliDepositAction(privateKey, 'inbox', handle))).ok).toBe(false)
+        expect(new CliDepositStore(join(b.home, 'a2a', 'cli-deposits.json')).readMail(handle).some((row: any) => row.text.includes(task))).toBe(false)
         expect((await cli(home, ['inbox'])).stdout).toContain(task)
       }
     } finally { await a.dispose(); await b.dispose(); if (c !== undefined) await c.dispose() }
@@ -512,7 +515,7 @@ describe('#234 CLI forwarded receipt roundtrip with enforce and scope on both ho
       await vi.waitFor(async () => {
         const s = await state(a)
         expect(s.archived.find((row: any) => row.taskId === task)).toMatchObject({ endedBy: 'receipt' })
-        const box = await post(a, '/__dsh_a2a/cli-deposit', { action: 'inbox', handle })
+        const box = await post(a, '/__dsh_a2a/cli-deposit', signedCliDepositAction(privateKey, 'inbox', handle))
         expect(box.mail.some((row: any) => row.text.includes('[A2A receipt] task ' + task) && row.text.includes('late forwarded sync result'))).toBe(true)
       }, { timeout: 7000, interval: 100 })
     } finally { await a.dispose(); await b.dispose() }
@@ -573,7 +576,7 @@ describe('#234 CLI forwarded receipt roundtrip with enforce and scope on both ho
       const headers = signOriginClaim({ url, method: 'POST' }, { caller: b.team, callerUrl: b.baseUrl, privateKey: hostKey, unbound: false, now: Date.now() })
       const refused = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify({ team: handle, caller_session: outsider, task_id: 'direct-outsider-mail', message: 'not a member' }) }).then(r => r.json()) as any
       expect(refused.routed).not.toBe(true)
-      expect((await post(a, '/__dsh_a2a/cli-deposit', { action: 'inbox', handle })).mail.some((row: any) => row.text.includes('not a member'))).toBe(false)
+      expect((await post(a, '/__dsh_a2a/cli-deposit', signedCliDepositAction(privateKey, 'inbox', handle))).mail.some((row: any) => row.text.includes('not a member'))).toBe(false)
     } finally { await a.dispose(); await b.dispose() }
   }, 30000)
   it('superagent v4 requester acknowledgement: an acknowledged receipt from the other host marks the CLI\'s row, which stays owed until the result settles it', async () => {
@@ -593,7 +596,7 @@ describe('#234 CLI forwarded receipt roundtrip with enforce and scope on both ho
       await vi.waitFor(async () => { expect(await owedOnA()).toMatchObject({ status: 'pending', acknowledgedAt: expect.any(Number) }) }, { timeout: 8000, interval: 100 })
       expect((await state(a)).archived.some((r: any) => r.taskId === task)).toBe(false)
       // The CLI's mailbox shows the acknowledgement as such.
-      expect((await post(a, '/__dsh_a2a/cli-deposit', { action: 'inbox', handle })).mail.some((row: any) => row.disposition === 'acknowledged')).toBe(true)
+      expect((await post(a, '/__dsh_a2a/cli-deposit', signedCliDepositAction(privateKey, 'inbox', handle))).mail.some((row: any) => row.disposition === 'acknowledged')).toBe(true)
       // The result settles it.
       const result = `[A2A receipt] task ${task} 完成\n${JSON.stringify({ outcome: 'completed', idempotencyKey: task, disposition: 'result' })}`
       expect(await route(result)).toMatchObject({ ok: true })

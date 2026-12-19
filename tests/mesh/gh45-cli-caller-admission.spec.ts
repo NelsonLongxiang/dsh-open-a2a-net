@@ -7,7 +7,7 @@
  */
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
 import { generateKeyPairSync, sign as edSign } from 'node:crypto'
-import { bootNode, reservePort } from './harness.ts'
+import { bootNode, signedCliDepositAction } from './harness.ts'
 import { signCard } from '../../src/card.ts'
 
 const { privateKey } = generateKeyPairSync('ed25519')
@@ -20,8 +20,7 @@ afterEach(() => { vi.unstubAllGlobals() })
 
 describe('gh#45 CLI caller admission (N3)', () => {
   it('a deposited handle passes the wire caller gate with a hand-stamped envelope', async () => {
-    const port = await reservePort()
-    const a = await bootNode({ name: 'A', session: 'mesh-gh45-n3', team: 'dsh', sessionNodes: true, port })
+    const a = await bootNode({ name: 'A', session: 'mesh-gh45-n3', team: 'dsh', sessionNodes: true })
     try {
       const card = signCard({ name: 'ops-cli', session: 'cli-ops-cli', team: HANDLE, capabilities: { route: true, async: true }, expiresAt: Date.now() + 172_800_000 }, privateKey)
       const dep = await globalThis.fetch(`${a.baseUrl}/__dsh_a2a/cli-deposit`, {
@@ -43,7 +42,7 @@ describe('gh#45 CLI caller admission (N3)', () => {
       expect(res.error).toBeUndefined()
       expect(res.delivered).toBe(true)
       const inbox = await globalThis.fetch(`${a.baseUrl}/__dsh_a2a/cli-deposit`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'inbox', handle: HANDLE }),
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(signedCliDepositAction(privateKey, 'inbox', HANDLE)),
       }).then(async r => await r.json() as { mail: Array<{ text: string }> })
       expect(inbox.mail.some(m => m.text.includes('self-probe'))).toBe(true)
     } finally {

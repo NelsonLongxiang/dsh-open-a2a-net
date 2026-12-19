@@ -19,7 +19,7 @@ import type { LayoutDoc } from './layout-doc'
 export type RosterOp = { op: 'remove' | 'add'; id: string }
 
 /** The five user-facing write actions (one per design.md §3.3 row), plus the two network join/leave actions the panel-slim migration moved into the planning view. */
-export type CanvasAction = (
+export type CanvasAction =
   | { type: 'create-team'; name: string; ids: readonly string[]; /** true when the model had no such team before this action; NOT server creation provenance and never authority to delete on failure. */ created?: boolean }
   | { type: 'add-member'; team: string; ids: readonly string[]; /** gh#41: set when the target frame is a REMOTE peer's team — the wire routes the op through the host fleet relay. */ fleetPeer?: string }
   | { type: 'remove-member'; team: string; ids: readonly string[]; /** gh#41: see add-member. */ fleetPeer?: string }
@@ -32,7 +32,6 @@ export type CanvasAction = (
   /** superagent-root-team S3: the owner's root actions on a canvas team (the wire posts them to the canvas route). */
   | { type: 'set-root'; name: string; root: boolean }
   | { type: 'set-team-slots'; name: string; team: string; slots: number }
-) & { roster?: boolean }
 
 /** Reverts exactly what one applyAction did (team-scoped). */
 export type Undo = () => void

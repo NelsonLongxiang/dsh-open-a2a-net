@@ -11,7 +11,7 @@ import { spawn } from 'node:child_process'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { mkdtempSync } from '../temp-dirs.ts'
-import { bootNode, cliEnv, postJson, reservePort, runContext, type MeshNode } from './harness.ts'
+import { bootNode, cliEnv, postJson, runContext, signedCliDepositAction, type MeshNode } from './harness.ts'
 import { signCard } from '../../src/card.ts'
 import { admissionQueryPayload } from '../../src/cli-deposit.ts'
 
@@ -37,7 +37,7 @@ const send = async (node: MeshNode, from: Id, team: string, taskId: string) => {
   const sig = edSign(undefined, Buffer.from(JSON.stringify([from.name, callerUrl, ts])), from.key).toString('base64')
   return await fetch(`${node.baseUrl}/a2a/direct`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-A2A-Caller': from.name, 'X-A2A-Caller-Url': callerUrl, 'X-A2A-Caller-Ts': String(ts), 'X-A2A-Caller-Sig': sig }, body: JSON.stringify({ team, message: `work ${taskId}`, caller_session: handleOf(from), task_id: taskId, context_id: `ctx-${taskId}`, wait: false }) }).then(r => r.json() as Promise<Record<string, unknown>>)
 }
-const mail = async (node: MeshNode, id: Id) => (await control(node, { action: 'inbox', handle: handleOf(id) }) as { mail: Array<{ task_id?: string; admission?: string; from: string }> }).mail
+const mail = async (node: MeshNode, id: Id) => (await control(node, signedCliDepositAction(id.key, 'inbox', handleOf(id))) as { mail: Array<{ task_id?: string; admission?: string; from: string }> }).mail
 function cliHome(node: MeshNode, id: Id): string {
   mkdirSync(join(process.cwd(), 'tmp'), { recursive: true })
   const home = mkdtempSync(join(process.cwd(), 'tmp', 'mail-admission-'))
@@ -53,7 +53,7 @@ const cli = (home: string, args: string[]) => new Promise<{ code: number | null;
 
 describe('superagent p1-mail-admission', () => {
   it('rows carry the matched rule; the recheck follows the current links; only the identity itself is answered', async () => {
-    const a = await bootNode({ name: 'A', session: 'mesh-admission', team: 'dsh', agentId: SID, sessionNodes: true, port: await reservePort() })
+    const a = await bootNode({ name: 'A', session: 'mesh-admission', team: 'dsh', agentId: SID, sessionNodes: true })
     try {
       for (const id of [SRC, WRITER]) await deposit(a, id)
       // A deposited CLI caller on this host.

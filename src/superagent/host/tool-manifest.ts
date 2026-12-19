@@ -49,6 +49,9 @@ export function legacyAliasDescription(domain: string, action: string): string {
   return `Legacy alias: a2a ${domain}/${action}; help for params.`
 }
 
+/** Rewrites a legacy tool's full description to its alias when progressive disclosure is on (identity when off). */
+export type DescriptionAlias = (capabilityId: string, full: string) => string
+
 /** Root/transport names that `tool/request` must refuse BEFORE `already-yours` (#909 §2.3 B2). */
 export const ROOT_GRANT_REFUSED_NAMES: ReadonlySet<string> = new Set([A2A_ROOT_TOOL_NAME, 'run_code'])
 
@@ -234,10 +237,21 @@ export function canonicalCapabilityRefusal(opts: {
   readonly blocked?: readonly string[]
   readonly allowedMcpServers?: readonly string[]
   readonly authenticatedSession?: boolean
+  /** #909 S3g: per-session peer-channel grant (`RoleTools.peerMessageOf`), never inherited by subagents. */
+  readonly peerMessage?: boolean
+  /** #909 S3g: false when a subagent calls under a parent session's authority (`executorSession !== authoritySession`). */
+  readonly ownSession?: boolean
 }): string | undefined {
   // Missing session identity must never masquerade as an ordinary unroled session (#909 §2.3).
   if (opts.authenticatedSession === false) {
     return '[a2a-dispatch] missing authenticated session identity'
+  }
+  // #909 S3g: mirror RoleTools.guard's per-session peer-channel gate identically across help and dispatch.
+  if (opts.entry.capabilityId === 'a2a_team_message') {
+    const ownSession = opts.ownSession !== false
+    return ownSession && (opts.role === 'member' || opts.role === 'observer') && opts.peerMessage === true
+      ? undefined
+      : '[superagent] not-granted'
   }
   const normalizedBlocked = normalizeBlockedCapabilities(opts.blocked ?? [])
   if (opts.role === undefined) {

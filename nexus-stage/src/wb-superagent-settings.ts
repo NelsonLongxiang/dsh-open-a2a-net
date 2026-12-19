@@ -233,7 +233,7 @@ export function buildTeamFields(s: TeamFieldValues, memberName: (id: string) => 
       if (text === '' && memberRules.length === 0) continue
       nextProfiles[id] = { ...(text !== '' ? { role: text } : {}), rules: memberRules }
     }
-    const sorted = (value: Readonly<Record<string, unknown>>): unknown => Object.fromEntries(Object.entries(value).sort(([x], [y]) => x.localeCompare(y)))
+    const sorted = (value: Readonly<Record<string, unknown>>): unknown => Object.fromEntries(Object.entries(value).sort(([x], [y]) => x.localeCompare(y, 'en-US')))
     if (!same(sorted(nextProfiles), sorted(s.profiles ?? {}))) out.profiles = nextProfiles
 
     const command = prepareBox.value.trim()
@@ -255,8 +255,8 @@ export function buildTeamFields(s: TeamFieldValues, memberName: (id: string) => 
       if (!REPO.test(repo)) return { error: `「${memberName(id)}」的仓库要写成 owner/name` }
       repos[id] = repo
     }
-    const before = Object.fromEntries(Object.entries(s.repos ?? {}).sort(([a], [b]) => a.localeCompare(b)))
-    const after = Object.fromEntries(Object.entries(repos).sort(([a], [b]) => a.localeCompare(b)))
+    const before = Object.fromEntries(Object.entries(s.repos ?? {}).sort(([a], [b]) => a.localeCompare(b, 'en-US')))
+    const after = Object.fromEntries(Object.entries(repos).sort(([a], [b]) => a.localeCompare(b, 'en-US')))
     if (!same(after, before)) out.repos = repos
 
     const githubList = linesOf(github.value)

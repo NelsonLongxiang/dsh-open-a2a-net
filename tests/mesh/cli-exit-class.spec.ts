@@ -10,7 +10,7 @@ import { spawn } from 'node:child_process'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { mkdtempSync } from '../temp-dirs.ts'
-import { bootNode, cliEnv, postJson, reservePort, type MeshNode } from './harness.ts'
+import { bootNode, cliEnv, postJson, type MeshNode } from './harness.ts'
 import { signCard } from '../../src/card.ts'
 
 beforeEach(() => { vi.stubGlobal('WebSocket', function throwOnSocket() { throw new Error('no socket') }) })
@@ -39,7 +39,7 @@ async function deposit(node: MeshNode, id: Id): Promise<string> {
 
 describe('superagent p3 G3: --exit-class', () => {
   it('route and receipt exit with the class only when asked to', async () => {
-    const a = await bootNode({ name: 'A', session: 'mesh-exit-class', team: 'dsh', sessionNodes: true, port: await reservePort() })
+    const a = await bootNode({ name: 'A', session: 'mesh-exit-class', team: 'dsh', sessionNodes: true })
     try {
       const src = await deposit(a, SRC)
       const writer = await deposit(a, WRITER)

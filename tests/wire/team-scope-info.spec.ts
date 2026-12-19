@@ -1,14 +1,14 @@
 /**
- * S5 (teamScopeInfo, owner directive 2026-10-20): information-plane scoping.
+ * S5 information-plane scoping (now the unified teamScope switch; per-half keys removed #282 T1, owner directive 2026-10-20).
  * The read-only fleet tools (a2a_teams / a2a_status / a2a_probe) disclose
- * remote facts only inside the host's joined-team scope — roster declarations
- * plus explicit local canvas join intent. [this host] rows, local
+ * remote facts only inside the host's joined-team scope — what this host's
+ * canvas teams name, plus explicit local join intent. [this host] rows, local
  * traffic, and a2a_tasks (own ledger, unscoped by ruling) stay. The open
- * plane remains supported at teamScopeInfo: false.
+ * plane remains supported at teamScope: false.
  *
  * Unit configs are literals (apply takes them as-is); the schema default
  * is injected by the loader in production, so scoped behavior tests pass
- * teamScopeInfo: true explicitly — the default itself is pinned by the
+ * teamScope: true explicitly — the default itself is pinned by the
  * source assertion in the first test.
  */
 import { mkdtempSync } from '../temp-dirs.ts'
@@ -55,10 +55,9 @@ function tmpHome(): string {
   return mkdtempSync(join(tmpdir(), 'dsh-a2a-scope-'))
 }
 
-/** Seed `<home>/a2a/teams.json` before the mount — the store restores it. */
-function declareTeams(home: string, session: string, teams: string[]): void {
-  mkdirSync(join(home, 'a2a'), { recursive: true })
-  writeFileSync(join(home, 'a2a', 'teams.json'), JSON.stringify({ memberships: [{ session, teams }] }))
+/** This host's board names one seat on peer-a and one on peer-b. */
+function declareScope(home: string): void {
+  declareCanvas(home, 'ops', ['zone-a/dock', 'zone-b/hub'])
 }
 
 /** Seed the explicit local network-join intent used by local handle resolution. */
@@ -77,9 +76,9 @@ function runContext(): { signal: AbortSignal } {
   return { signal: new AbortController().signal } as { signal: AbortSignal }
 }
 
-interface TeamRow { team: string; local?: boolean; teams?: string[] }
+interface TeamRow { team: string; local?: boolean }
 
-describe('S5 information-plane scoping (teamScopeInfo)', () => {
+describe('S5 information-plane scoping (teamScope)', () => {
   beforeEach(() => {
     vi.stubGlobal('WebSocket', function throwOnSocket() { throw new Error('no socket') })
   })
@@ -88,12 +87,11 @@ describe('S5 information-plane scoping (teamScopeInfo)', () => {
   })
 
   // The fleet used by the behavior tests: peer-a publishes two session
-  // teams (cargo, dock) with a roster declaration hanging cargo off the
-  // dock team; peer-b's hub node declared membership in the joined dock
-  // team; peer-c is a legacy pre-roster zone. With the local node joined
-  // to 'zone-a/dock': dock survives directly (row.team), cargo and hub
-  // survive via their roster declarations (row.teams), and everything
-  // else (process rows, the legacy zone) is out of scope.
+  // teams (cargo, dock) and peer-b one (hub); peer-c advertises no roster
+  // capability bit. With dock and hub on this host's board, those two rows
+  // survive; cargo does not, although its card still claims a roster team
+  // with dock (#282: nobody reads that), and neither do the process rows
+  // or the legacy zone.
   const key = generateKeyPairSync('ed25519')
   const wireCards: Record<string, A2aPeerCard> = {
     'http://peer-a': {
@@ -135,19 +133,20 @@ describe('S5 information-plane scoping (teamScopeInfo)', () => {
     return ctx
   }
 
-  it('pins the schema default: teamScopeInfo ships default(true)', () => {
+  it('pins the schema default: teamScope ships default(true) (#282 T1: the per-half keys are gone)', () => {
     const source = readFileSync(new URL('../../src/config.ts', import.meta.url), 'utf8')
-    expect(source).toContain('teamScopeInfo: s.boolean().default(true)')
+    expect(source).toContain('teamScope: s.boolean().default(true)')
+    expect(source).not.toMatch(/teamScope(Routing|Info)\s*:\s*s\.boolean\(\)/)
   })
 
   it('a2a_teams scoped: only rows serving a joined team; [this host] rows and the note stay', async () => {
     stubFleet()
     const home = tmpHome()
-    declareTeams(home, 'agent-1', ['zone-a/dock'])
-    const ctx = await mount({ teamScopeInfo: true, dshHome: home })
+    declareScope(home)
+    const ctx = await mount({ teamScope: true, dshHome: home })
     const listed = await ctx.tools.get('a2a_teams')?.execute({}, runContext()) as { ok: boolean; teams: TeamRow[]; note?: string }
     const remote = listed.teams.filter(row => row.local !== true)
-    expect(remote.map(row => row.team).sort()).toEqual(['zone-a/cargo', 'zone-a/dock', 'zone-b/hub'])
+    expect(remote.map(row => row.team).sort()).toEqual(['zone-a/dock', 'zone-b/hub'])
     expect(listed.teams.some(row => row.local === true)).toBe(true)
     expect(listed.note).toContain('teamScope on')
     await ctx.fiber.dispose()
@@ -155,7 +154,7 @@ describe('S5 information-plane scoping (teamScopeInfo)', () => {
 
   it('a2a_teams scoped with no joined teams keeps host-internal rows only, and says so', async () => {
     stubFleet()
-    const ctx = await mount({ teamScopeInfo: true, dshHome: tmpHome() })
+    const ctx = await mount({ teamScope: true, dshHome: tmpHome() })
     const listed = await ctx.tools.get('a2a_teams')?.execute({}, runContext()) as { teams: TeamRow[]; note?: string }
     expect(listed.teams.every(row => row.local === true)).toBe(true)
     expect(listed.teams.some(row => row.team === 'home-zone')).toBe(true)
@@ -163,13 +162,13 @@ describe('S5 information-plane scoping (teamScopeInfo)', () => {
     await ctx.fiber.dispose()
   })
 
-  it('a2a_teams open plane (teamScopeInfo: false) still lists the whole fleet', async () => {
+  it('a2a_teams open plane () still lists the whole fleet', async () => {
     stubFleet()
     const home = tmpHome()
-    declareTeams(home, 'agent-1', ['zone-a/dock'])
-    const ctx = await mount({ teamScopeInfo: false, dshHome: home })
+    declareScope(home)
+    const ctx = await mount({ teamScope: false, dshHome: home })
     const listed = await ctx.tools.get('a2a_teams')?.execute({}, runContext()) as { teams: TeamRow[]; note?: string }
-    expect(listed.teams.map(row => row.team).sort()).toEqual(['home-zone', 'zone-a', 'zone-a/cargo', 'zone-a/dock', 'zone-b', 'zone-b/hub', 'zone-c'])
+    expect(listed.teams.map(row => row.team).sort()).toEqual(['home-zone', 'home-zone/canvas/ops', 'zone-a', 'zone-a/cargo', 'zone-a/dock', 'zone-b', 'zone-b/hub', 'zone-c'])
     expect(listed.note).toBeUndefined()
     await ctx.fiber.dispose()
   })
@@ -184,7 +183,7 @@ describe('S5 information-plane scoping (teamScopeInfo)', () => {
       canvasOrg: [{ name: 'shared', team: 'zone-b/canvas/shared', members: ['home-zone/agent-1'] }],
     }
     stubFleet({ 'http://peer-b': canvasOnlyPeer })
-    const ctx = await mount({ teamScopeInfo: true, dshHome: home })
+    const ctx = await mount({ teamScope: true, dshHome: home })
     await ctx.tools.get('a2a_teams')?.execute({}, runContext())
     const status = await ctx.tools.get('a2a_status')?.execute({}, runContext()) as { peers: { url: string }[] }
     expect(status.peers.map(peer => peer.url)).toEqual(['http://peer-b'])
@@ -202,7 +201,7 @@ describe('S5 information-plane scoping (teamScopeInfo)', () => {
       canvasOrg: [{ name: 'shared', team: 'dsh/canvas/shared', members: ['dsh/remoteonly'] }],
     }
     stubFleet({ 'http://peer-b': collidingPeer })
-    const ctx = await mount({ team: 'dsh', teamScopeInfo: true, dshHome: home })
+    const ctx = await mount({ team: 'dsh', teamScope: true, dshHome: home })
     const status = await ctx.tools.get('a2a_status')?.execute({}, runContext()) as { peers: { url: string }[] }
     expect(status.peers).toEqual([])
     const swept = await ctx.tools.get('a2a_probe')?.execute({}, runContext()) as { results: { url: string }[] }
@@ -216,13 +215,13 @@ describe('S5 information-plane scoping (teamScopeInfo)', () => {
   it('a2a_status scoped narrows peers to cards serving a joined team; the open plane keeps the fleet', async () => {
     stubFleet()
     const home = tmpHome()
-    declareTeams(home, 'agent-1', ['zone-a/dock'])
-    const scoped = await mount({ teamScopeInfo: true, dshHome: home })
+    declareScope(home)
+    const scoped = await mount({ teamScope: true, dshHome: home })
     const scopedStatus = await scoped.tools.get('a2a_status')?.execute({}, runContext()) as { peers: { url: string }[]; idempotency: unknown }
     expect(scopedStatus.peers.map(peer => peer.url).sort()).toEqual(['http://peer-a', 'http://peer-b'])
     expect(scopedStatus.idempotency).toBeDefined()
     await scoped.fiber.dispose()
-    const open = await mount({ teamScopeInfo: false, dshHome: tmpHome() })
+    const open = await mount({ teamScope: false, dshHome: tmpHome() })
     const openStatus = await open.tools.get('a2a_status')?.execute({}, runContext()) as { peers: { url: string }[] }
     expect(openStatus.peers.map(peer => peer.url).sort()).toEqual(['http://peer-a', 'http://peer-b', 'http://peer-c'])
     await open.fiber.dispose()
@@ -231,13 +230,13 @@ describe('S5 information-plane scoping (teamScopeInfo)', () => {
   it('a2a_probe scoped sweeps serving peers only; the open plane probes the fleet', async () => {
     stubFleet()
     const home = tmpHome()
-    declareTeams(home, 'agent-1', ['zone-a/dock'])
-    const scoped = await mount({ teamScopeInfo: true, dshHome: home })
+    declareScope(home)
+    const scoped = await mount({ teamScope: true, dshHome: home })
     const swept = await scoped.tools.get('a2a_probe')?.execute({}, runContext()) as { results: { url: string; reachable: boolean }[] }
     expect(swept.results.map(row => row.url).sort()).toEqual(['http://peer-a', 'http://peer-b'])
     expect(swept.results.every(row => row.reachable)).toBe(true)
     await scoped.fiber.dispose()
-    const open = await mount({ teamScopeInfo: false, dshHome: tmpHome() })
+    const open = await mount({ teamScope: false, dshHome: tmpHome() })
     const fleet = await open.tools.get('a2a_probe')?.execute({}, runContext()) as { results: { url: string }[] }
     expect(fleet.results.map(row => row.url).sort()).toEqual(['http://peer-a', 'http://peer-b', 'http://peer-c'])
     await open.fiber.dispose()
@@ -246,8 +245,8 @@ describe('S5 information-plane scoping (teamScopeInfo)', () => {
   it('a2a_probe scoped refuses a single URL that cannot prove service; a serving URL is probed', async () => {
     stubFleet()
     const home = tmpHome()
-    declareTeams(home, 'agent-1', ['zone-a/dock'])
-    const ctx = await mount({ teamScopeInfo: true, dshHome: home })
+    declareScope(home)
+    const ctx = await mount({ teamScope: true, dshHome: home })
     const refused = await ctx.tools.get('a2a_probe')?.execute({ url: 'http://peer-c' }, runContext()) as { results: { url: string; reachable: boolean; error?: string }[] }
     expect(refused.results).toHaveLength(1)
     expect(refused.results[0]?.reachable).toBe(false)
@@ -262,8 +261,8 @@ describe('S5 information-plane scoping (teamScopeInfo)', () => {
     // Round 1: peer-a up — its card lands in the cache and proves service.
     stubFleet()
     const home = tmpHome()
-    declareTeams(home, 'agent-1', ['zone-a/dock'])
-    const ctx = await mount({ teamScopeInfo: true, dshHome: home })
+    declareScope(home)
+    const ctx = await mount({ teamScope: true, dshHome: home })
     const warm = await ctx.tools.get('a2a_probe')?.execute({ url: 'http://peer-a' }, runContext()) as { results: { reachable: boolean }[] }
     expect(warm.results[0]?.reachable).toBe(true)
     // Round 2: peer-a down (card TTL still warm — negative fetch fails) —
@@ -283,7 +282,7 @@ describe('S5 information-plane scoping (teamScopeInfo)', () => {
 
   /**
    * R4 (review 66abc2cf on 5ff78ed): activity / inFlight narrowing
-   * assertions — and the M2 regression pin: a zero-roster host must still
+   * assertions — and the M2 regression pin: a teamless host must still
    * see traffic addressed to its own process-team face (pre-fix, the
    * `joined.size > 0` gate self-blinded exactly those rows).
    */
@@ -296,7 +295,7 @@ describe('S5 information-plane scoping (teamScopeInfo)', () => {
 
     /** Mount with the HTTP face plus one live session node, so inbound
      * /a2a/direct traffic steers and lands in the activity ring. */
-    async function mountHttp(teamScopeInfo: boolean, home: string): Promise<{ ctx: Context; port: number }> {
+    async function mountHttp(teamScope: boolean, home: string): Promise<{ ctx: Context; port: number }> {
       mkdirSync(join(home, 'a2a'), { recursive: true })
       writeFileSync(join(home, 'a2a', 'joined.json'), JSON.stringify({ sessions: ['agent-1'] }))
       const ctx = new Context()
@@ -306,7 +305,7 @@ describe('S5 information-plane scoping (teamScopeInfo)', () => {
       await ctx.plugin(WebServer, { host: '127.0.0.1', port: 0 })
       await ctx.plugin(FakeAgentsService)
       ctx.provide('sessionPersistence', { list: async () => [{ id: SessionId('agent-1') }] } as never)
-      apply(ctx, makeConfig({ announce: true, peers: ['http://peer-a'], dshHome: home, teamScopeInfo }))
+      apply(ctx, makeConfig({ announce: true, peers: ['http://peer-a'], dshHome: home, teamScope }))
       const agents = ctx.get('agents') as unknown as FakeAgentsService
       const live = { id: SessionId('agent-1'), session: { events: [] }, steer: vi.fn() }
       agents.agent = live
@@ -315,7 +314,7 @@ describe('S5 information-plane scoping (teamScopeInfo)', () => {
       return { ctx, port }
     }
 
-    it('zero-roster host keeps its own-face inbound activity while foreign outbound is withheld (M2 pin)', async () => {
+    it('teamless host keeps its own-face inbound activity while foreign outbound is withheld (M2 pin)', async () => {
       stubFleet()
       const { ctx, port } = await mountHttp(true, tmpHome())
       // Inbound delivery to this host's own process team (fails delivery —
@@ -326,7 +325,7 @@ describe('S5 information-plane scoping (teamScopeInfo)', () => {
         body: JSON.stringify({ team: 'home-zone', message: 'probe', caller_session: 'zone-x/deadbeef12', wait: false }),
       })
       // Outbound attempt to a foreign team — remote dial fails (stub rejects
-      // POST) but the activity row is out of scope on a zero-roster host.
+      // POST) but the activity row is out of scope on a teamless host.
       await ctx.tools.get('a2a_route')?.execute({ team: 'zone-a/dock', message: 'probe-out', async: true }, runContext()).catch(() => undefined)
       let status = await ctx.tools.get('a2a_status')?.execute({}, runContext()) as StatusShape
       const deadline = Date.now() + 3_000
@@ -393,7 +392,7 @@ describe('S5 information-plane scoping (teamScopeInfo)', () => {
     await ctx.plugin(ToolRuntime)
     await ctx.plugin(TimerService)
     await ctx.plugin(WebServer, { host: '127.0.0.1', port: 0 })
-    apply(ctx, makeConfig({ teamScopeInfo: true, dshHome: home }))
+    apply(ctx, makeConfig({ teamScope: true, dshHome: home }))
     const port = (ctx as unknown as { webServer: { port: number } }).webServer.port
     stubFleet()
     // Drive the /a2a/log face twice: an admitted caller (activity row
@@ -417,7 +416,7 @@ describe('S5 information-plane scoping (teamScopeInfo)', () => {
     // Local member agent-1 (no roster declaration at all) + the remote
     // handle peer-b publishes (zone-b/hub). Canvas is the ONLY join intent.
     writeFileSync(join(home, 'a2a', 'canvas.json'), JSON.stringify({ teams: [{ name: 'ops', members: ['agent-1', 'zone-b/hub'] }] }))
-    const ctx = await mount({ teamScopeInfo: true, dshHome: home })
+    const ctx = await mount({ teamScope: true, dshHome: home })
     stubFleet()
     // a2a_teams: peer-b's hub row serves a scope member handle — visible;
     // peer-a and the legacy peer-c stay withheld.
@@ -451,7 +450,7 @@ describe('S5 information-plane scoping (teamScopeInfo)', () => {
       await ctx.plugin(WebServer, { host: '127.0.0.1', port: 0 })
       await ctx.plugin(FakeAgentsService)
       ctx.provide('sessionPersistence', { list: async () => [{ id: SessionId('agent-1') }] } as never)
-      apply(ctx, makeConfig({ announce: true, dshHome: home, teamScopeInfo: true }))
+      apply(ctx, makeConfig({ announce: true, dshHome: home, teamScope: true }))
       const agents = ctx.get('agents') as unknown as FakeAgentsService
       const live = { id: SessionId('agent-1'), session: { events: [] }, steer: vi.fn() }
       agents.agent = live

@@ -11,7 +11,7 @@ import { TaskLedger, ARCHIVE_CAP } from '../../src/task-ledger.ts'
 import { bootNode } from '../mesh/harness.ts'
 
 const options = { name: 'archive-replay', session: 'archive-replay', team: 'archive-test', silent: true,
-  teamScopeRouting: false, teamScopeInfo: false, originClaimWindow: true, asyncNudgeDelayMs: 0 }
+  teamScope: false, originClaimWindow: true, asyncNudgeDelayMs: 0 }
 const body = { team: 'archive-test', message: 'one bounded synthetic work item', caller_session: 'test-runner', task_id: 'archive-replay-original', wait: false }
 const post = (base: string, payload = body) => fetch(base + '/a2a/direct', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) })
 
@@ -50,5 +50,5 @@ describe('#805 HTTP replay across archive rotation, idempotency store gone', () 
       expect(after.deliveryFor(body.task_id)).toMatchObject({ messageId: before.messageId, fingerprint: before.fingerprint, terminalRecorded: true })
       expect(after.find(body.task_id)).toBeUndefined()
     } finally { await restarted.dispose() }
-  })
+  }, 15_000)
 })

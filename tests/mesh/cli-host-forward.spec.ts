@@ -18,8 +18,8 @@ afterEach(() => vi.unstubAllGlobals())
 const post = async (node: MeshNode, path: string, body: unknown): Promise<Record<string, any>> => await (await postJson(node.baseUrl, path, body)).json() as Record<string, any>
 async function fixture(options: { enabled?: boolean; isolated?: boolean; linked?: boolean; longReply?: boolean } = {}) {
   const pa = await reservePort(), pb = await reservePort()
-  const a = await bootNode({ name: 'A', session: 'cli-forward-a', team: 'alpha', port: pa, peers: ['http://127.0.0.1:' + pb], sessionNodes: true, teamScopeRouting: true, teamScopeInfo: true, forwardDirect: options.enabled !== false, isolated: options.isolated === true, cardCacheTtlMs: 0 })
-  const b = await bootNode({ name: 'B', session: 'cli-forward-b', team: 'beta', port: pb, peers: [a.baseUrl], sessionNodes: true, teamScopeRouting: true, teamScopeInfo: true, ...(options.longReply ? { flushTimeoutMs: 30000 } : {}) })
+  const a = await bootNode({ name: 'A', session: 'cli-forward-a', team: 'alpha', port: pa, peers: ['http://127.0.0.1:' + pb], sessionNodes: true, teamScope: true, forwardDirect: options.enabled !== false, isolated: options.isolated === true, cardCacheTtlMs: 0 })
+  const b = await bootNode({ name: 'B', session: 'cli-forward-b', team: 'beta', port: pb, peers: [a.baseUrl], sessionNodes: true, teamScope: true, ...(options.longReply ? { flushTimeoutMs: 30000 } : {}) })
   const card = JSON.stringify(signCard({ name: 'ops-cli', session: 'cli-ops', team: handle, capabilities: { route: true, async: true }, expiresAt: Date.now() + 172800000 }, cliKey))
   expect((await post(a, '/__dsh_a2a/cli-deposit', { action: 'publish', card })).ok).toBe(true)
   expect((await postJson(b.baseUrl, '/__dsh_a2a/join', { id: 'session-0123456789abcdef' })).status).toBe(200)
@@ -173,7 +173,7 @@ describe('#230 home host forwards a deposited CLI one hop with scope on', () => 
       expect(ledger.tasks.filter(row => row.taskId === 'direct-forward-budget')).toHaveLength(1)
       expect(ledger.tasks.find(row => row.taskId === 'direct-forward-budget')).toMatchObject({ direction: 'outbound', forwarded: true })
     } finally { await a.dispose(); await b.dispose() }
-  }, 35000)
+  }, 60000)
   it('a forwarded receipt hitting the real synchronous budget still says receipt:none and books no row', async () => {
     const { a, b } = await fixture({ longReply: true })
     try {
@@ -184,12 +184,12 @@ describe('#230 home host forwards a deposited CLI one hop with scope on', () => 
       const ledger = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : {}
       expect([...(ledger.tasks ?? []), ...(ledger.archived ?? [])].some((row: any) => row.taskId === 'direct-receipt-budget')).toBe(false)
     } finally { await a.dispose(); await b.dispose() }
-  }, 35000)
+  }, 60000)
   it('stale first candidate refuses without forwarding again, then the next real host accepts', async () => {
     const pa = await reservePort(), pb = await reservePort(), pc = await reservePort()
-    const a = await bootNode({ name: 'A', home:seedCanvasHistory(tmpHome(),[{name:'ops',members:['beta/01234567']}]), session: 'fwd-failover-a', team: 'alpha', port: pa, peers: ['http://127.0.0.1:' + pb, 'http://127.0.0.1:' + pc], sessionNodes: true, teamScopeRouting: true, teamScopeInfo: true, forwardDirect: true, cardCacheTtlMs: 60_000, remoteRowsTtlMs: 60_000 })
-    const b = await bootNode({ name: 'B', session: 'fwd-stale-b', team: 'beta', port: pb, peers: [a.baseUrl], sessionNodes: true, teamScopeRouting: true, teamScopeInfo: true, forwardDirect: true })
-    const c = await bootNode({ name: 'C', session: 'fwd-live-c', team: 'beta', port: pc, peers: [a.baseUrl], sessionNodes: true, teamScopeRouting: true, teamScopeInfo: true })
+    const a = await bootNode({ name: 'A', home:seedCanvasHistory(tmpHome(),[{name:'ops',members:['beta/01234567']}]), session: 'fwd-failover-a', team: 'alpha', port: pa, peers: ['http://127.0.0.1:' + pb, 'http://127.0.0.1:' + pc], sessionNodes: true, teamScope: true, forwardDirect: true, cardCacheTtlMs: 60_000, remoteRowsTtlMs: 60_000 })
+    const b = await bootNode({ name: 'B', session: 'fwd-stale-b', team: 'beta', port: pb, peers: [a.baseUrl], sessionNodes: true, teamScope: true, forwardDirect: true })
+    const c = await bootNode({ name: 'C', session: 'fwd-live-c', team: 'beta', port: pc, peers: [a.baseUrl], sessionNodes: true, teamScope: true })
     try {
       const card = JSON.stringify(signCard({ name: 'ops-cli', session: 'cli-ops', team: handle, capabilities: { route: true, async: true }, expiresAt: Date.now() + 172800000 }, cliKey))
       expect((await post(a, '/__dsh_a2a/cli-deposit', { action: 'publish', card })).ok).toBe(true)

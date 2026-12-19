@@ -31,17 +31,46 @@ export interface ReminderDeps {
 const dueRow = reconciliationDue
 const deliveryBlocked = receiptDeliveryBlocked
 const safe = (value: string, cap: number): string => JSON.stringify(value.replace(/[\u0000-\u001f\u007f]/g,' ').slice(0,cap))
+/** #990: upper bound on per-session reminder cooldown maps after expired entries are swept. */
+export const REMINDER_TRACK_CAP = 512
 export class ReconciliationReminders {
   private stopped=false
   private active=new Set<string>()
   private failedUntil=new Map<string,number>()
   private nudgeAt=new Map<string,number>()
+  private trackOverflowWarned=false
   readonly diagnostics: { lastCheckedAt:number; unresolved:number; blockedSessions:number; inboxUnavailable:number; answeredReceiptDebt:number; lastError?:{at:number;code:string} }={lastCheckedAt:0,unresolved:0,blockedSessions:0,inboxUnavailable:0,answeredReceiptDebt:0}
   constructor(private readonly d: ReminderDeps) {}
   stop():void { this.stopped=true }
   /** Shared session gate with the existing unread nudge; no budget/consumption changes. */
   nudgeAllowed(id:string):boolean { const at=this.d.ledger.reminderSessionAt(id);return at===undefined||this.now()-at>=REMINDER_MIN_MS }
-  noteNudge(id:string):void {this.nudgeAt.set(id,this.now())}
+  noteNudge(id:string):void {const now=this.now();this.nudgeAt.delete(id);this.nudgeAt.set(id,now);this.pruneTrackers(now)}
+  /** #990: read-only sizes of per-session throttle maps (diagnostics and memory-bound regressions). */
+  inMemoryCacheSizes(): { readonly failedUntil: number; readonly nudgeAt: number } {
+    return { failedUntil: this.failedUntil.size, nudgeAt: this.nudgeAt.size }
+  }
+  private pruneTrackers(now:number):void {
+    for(const [id,until] of this.failedUntil) if(until<=now) this.failedUntil.delete(id)
+    for(const [id,at] of this.nudgeAt) if(now-at>=REMINDER_MIN_MS) this.nudgeAt.delete(id)
+    if(this.failedUntil.size<=REMINDER_TRACK_CAP && this.nudgeAt.size<=REMINDER_TRACK_CAP){
+      this.trackOverflowWarned=false
+      return
+    }
+    const liveIds=new Set(this.d.agents().map(a=>String(a.id)))
+    for(const id of this.failedUntil.keys()){
+      if(this.failedUntil.size<=REMINDER_TRACK_CAP)break
+      if(!liveIds.has(id))this.failedUntil.delete(id)
+    }
+    for(const id of this.nudgeAt.keys()){
+      if(this.nudgeAt.size<=REMINDER_TRACK_CAP)break
+      if(!liveIds.has(id))this.nudgeAt.delete(id)
+    }
+    if(this.failedUntil.size>REMINDER_TRACK_CAP || this.nudgeAt.size>REMINDER_TRACK_CAP){
+      if(!this.trackOverflowWarned){this.trackOverflowWarned=true;this.d.warn('REMINDER_TRACK_CAP')}
+    }else{
+      this.trackOverflowWarned=false
+    }
+  }
   private now():number {return this.d.now?.()??Date.now()}
   private idle(agent:ReminderAgent):boolean {return !this.stopped && agent.status==='idle' && this.d.agents().includes(agent)}
   private throttled(id:string,now:number):boolean {
@@ -51,7 +80,9 @@ export class ReconciliationReminders {
   scan():void {
     if(this.stopped)return
     try {
-      this.diagnostics.lastCheckedAt=this.now();this.diagnostics.unresolved=0
+      const now=this.now()
+      this.pruneTrackers(now)
+      this.diagnostics.lastCheckedAt=now;this.diagnostics.unresolved=0
       this.diagnostics.blockedSessions=0;this.diagnostics.inboxUnavailable=0
       const debt=this.d.ledger.list()
       this.diagnostics.answeredReceiptDebt=debt.filter(row=>row.status==='pending'&&row.receiptExpected!==false&&row.answeredAt!==undefined&&(row.direction==='inbound'||row.peer==='local')).length
@@ -68,7 +99,7 @@ export class ReconciliationReminders {
         const id=String(agent.id)
         if(this.active.has(id))continue
         this.active.add(id)
-        try {this.remind(agent,rows.filter(dueRow));this.notify(rows.filter(dueRow));this.deliveryNotice(agent,rows.filter(deliveryBlocked))}catch(error){this.failedUntil.set(id,this.now()+REMINDER_MIN_MS);this.report(error)}finally{this.active.delete(id)}
+        try {this.remind(agent,rows.filter(dueRow));this.notify(rows.filter(dueRow));this.deliveryNotice(agent,rows.filter(deliveryBlocked))}catch(error){const at=this.now();this.failedUntil.delete(id);this.failedUntil.set(id,at+REMINDER_MIN_MS);this.pruneTrackers(at);this.report(error)}finally{this.active.delete(id)}
       }
     }catch(error){this.report(error)}
   }

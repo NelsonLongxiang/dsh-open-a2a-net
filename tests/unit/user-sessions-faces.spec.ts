@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { registerUserSessionFaces } from '../../src/faces/user-sessions.ts'
 import { OWNER_DELEGATE_HEADER, OwnerDelegates, issueOwnerDelegate } from '../../src/superagent/host/owner-delegate.ts'
 import { configureOwnerDelegates } from '../../src/superagent/host/owner-proof.ts'
+import { MemberAcceptBook } from '../../src/member-accept.ts'
 import { OWNER_PROMPT_BODY_MAX_BYTES } from '../../src/user-sessions.ts'
 
 const LIVE = 'session-0123456789abcdef', COLD = 'session-aaaaaaaaaaaaaaaa', UNJOINED = 'session-bbbbbbbbbbbbbbbb', ARCHIVED = 'session-cccccccccccccccc', UNKNOWN = 'session-dddddddddddddddd'
@@ -19,6 +20,7 @@ let taint: ReturnType<typeof vi.fn>
 let catalog: unknown
 let controllerSelect: ReturnType<typeof vi.fn>
 let effects: Array<() => unknown>
+let acceptBook: MemberAcceptBook | undefined
 
 const event = (i: number): string => JSON.stringify(i % 2 === 0 ? { type: 'user/message', time: 1000 + i, data: { content: [{ type: 'text', text: `问 ${String(i)}` }] } } : { type: 'assistant/message', time: 1000 + i, data: { message: { content: [{ type: 'text', text: `答 ${String(i)} ${'长'.repeat(i === 3 ? 900 : 1)}` }] } } })
 
@@ -30,6 +32,7 @@ beforeEach(async () => {
   const delegates = new OwnerDelegates(store, auditPath)
   configureOwnerDelegates(delegates)
   effects = []
+  acceptBook = undefined
   mkdirSync(join(dir, 'sessions', 'b1', LIVE), { recursive: true })
   writeFileSync(join(dir, 'sessions', 'b1', LIVE, 'session.jsonl'), Array.from({ length: 45 }, (_, i) => event(i)).join('\n') + '\n')
   agent = { steer: vi.fn(), followup: vi.fn(), status: 'running', inbox: { nextTurn: [1], nextStep: [] } }
@@ -42,6 +45,7 @@ beforeEach(async () => {
   registerUserSessionFaces(webServer as never, {
     ctx: { effect: (fn: () => () => unknown) => effects.push(fn()), on: () => undefined, get: (key: string) => key === 'connection'
       ? connection : { modelCatalog: async () => catalog, selectModel: controllerSelect } } as never,
+    memberAccept: { get: id => id === LIVE ? acceptBook?.accepting(id) : undefined, set: (id, accepting) => acceptBook!.set(id, accepting) },
     ownerDelegates: delegates, releasePath: join(dir, 'releases.json'),
     controlRoute: handler => handler,
     readJsonBody: (req, res, use, maxBytes) => {
@@ -86,6 +90,27 @@ describe('who may call: the control key alone is not the owner', () => {
     expect(audit()).toEqual([])
     expect((await call('POST', '/__dsh_a2a/user/sessions', {}, {})).status).toBe(405)
     expect((await call('GET', '/__dsh_a2a/user/session/prompt', {})).status).toBe(405)
+  })
+})
+
+describe('#1472 owner acceptance switch', () => {
+  it('requires owner proof, lists the result, and preserves owner queue and steer', async () => {
+    acceptBook = new MemberAcceptBook(join(dir, 'member-accept.json'))
+    const path = '/__dsh_a2a/user/member/accept'
+    expect((await call('POST', path, {}, { id: LIVE, action: 'off' })).status).toBe(401)
+    expect(acceptBook.accepting(LIVE)).toBe(true)
+    const queuedBefore = [{ source: { kind: 'user' }, content: 'already queued work' }]
+    agent.inbox.nextTurn = queuedBefore.slice()
+    expect(await call('POST', path, owner(), { id: LIVE, action: 'off' })).toEqual({ status: 200, json: { ok: true, id: LIVE, accepting: false } })
+    expect(audit()).toContainEqual(expect.objectContaining({ action: 'member.accept', target: LIVE, accepting: false }))
+    expect((await call('GET', '/__dsh_a2a/user/sessions')).json.sessions).toContainEqual(expect.objectContaining({ id: LIVE, accepting: false }))
+    expect((await prompt({ mode: 'queue' })).status).toBe(200)
+    expect((await prompt({ mode: 'steer' }, { cookie: 'login=ok' })).status).toBe(200)
+    expect(agent.followup).toHaveBeenCalledTimes(1)
+    expect(agent.steer).toHaveBeenCalledTimes(1)
+    expect((await call('POST', path, { cookie: 'login=ok' }, { id: LIVE, action: 'on' })).status).toBe(200)
+    expect(acceptBook.accepting(LIVE)).toBe(true)
+    expect(agent.inbox.nextTurn).toEqual(queuedBefore)
   })
 })
 
@@ -150,7 +175,10 @@ describe('trigger and release', () => {
     expect(await prompt({ mode: 'trigger' })).toMatchObject({ status: 409, json: { code: 'busy' } })
     agent.status = 'unknown'
     expect(await prompt({ mode: 'trigger' })).toMatchObject({ status: 409, json: { code: 'no-idle-signal' } })
-    expect(audit()).toEqual([])
+    expect(audit()).toEqual([
+      expect.objectContaining({ action: 'prompt-trigger', target: LIVE, outcome: 'refused', code: 'busy' }),
+      expect.objectContaining({ action: 'prompt-trigger', target: LIVE, outcome: 'refused', code: 'no-idle-signal' }),
+    ])
     agent.status = 'idle'
     expect(await prompt({ mode: 'trigger' })).toMatchObject({ status: 200, json: { woken: false } })
     agent.steer.mockImplementationOnce(() => { agent.status = 'running' })
@@ -160,7 +188,7 @@ describe('trigger and release', () => {
     expect(agent.steer).toHaveBeenCalledTimes(2)
     expect(agent.steer).toHaveBeenLastCalledWith(expect.objectContaining({ source: expect.objectContaining({ kind: 'a2a-owner-proxy', mode: 'trigger' }) }))
     expect(agent.followup).not.toHaveBeenCalled()
-    expect(audit().map(row => row.action)).toEqual(['prompt-trigger', 'prompt-trigger'])
+    expect(audit().filter(row => row.phase === 'accepted').map(row => row.action)).toEqual(['prompt-trigger', 'prompt-trigger'])
   })
 
   it('guards release routes, accepts a full prompt and lists only metadata', async () => {
@@ -208,14 +236,17 @@ describe('sessions and read', () => {
     expect(wide.text.length).toBeGreaterThan(500)
     expect((await call('GET', `/__dsh_a2a/user/session?id=${LIVE}&limit=5&before=6`)).json.entries.find((e: { i: number }) => e.i === 3).text.length).toBe(501)
   })
-  it.each([['limit=0'], ['limit=101'], ['before=-1'], ['before=x'], ['chars=4001'], ['chars=0']])('read %s is a 400 and writes nothing', async query => {
+  it.each([['limit=0', 'limit'], ['limit=101', 'limit'], ['before=-1', 'before'], ['before=x', 'before'], ['chars=4001', 'chars'], ['chars=0', 'chars']])('read %s is a 400 and records a refused audit row', async (query, code) => {
     expect((await call('GET', `/__dsh_a2a/user/session?id=${LIVE}&${query}`)).status).toBe(400)
-    expect(audit()).toEqual([])
+    expect(audit()).toEqual([expect.objectContaining({ action: 'read', target: LIVE, outcome: 'refused', code })])
   })
-  it('read refuses a bad id 400 and an id with no log 404, without an audit line; a cold joined session with a log is readable', async () => {
+  it('read refuses a bad id 400 and an id with no log 404 with refused audit rows; a cold joined session with a log is readable', async () => {
     expect((await call('GET', '/__dsh_a2a/user/session?id=..%2Fsession-0123456789abcdef')).status).toBe(400)
     expect((await call('GET', `/__dsh_a2a/user/session?id=${UNKNOWN}`)).json).toMatchObject({ code: 'no-log' })
-    expect(audit()).toEqual([])
+    expect(audit()).toEqual([
+      expect.objectContaining({ action: 'read', outcome: 'refused', code: 'id' }),
+      expect.objectContaining({ action: 'read', target: UNKNOWN, outcome: 'refused', code: 'no-log' }),
+    ])
   })
 })
 
@@ -223,7 +254,7 @@ describe('prompt', () => {
   it('delivers a steer and a queue to the right agent method with the marker, and writes one accepted line with sizes and a digest but not the text', async () => {
     const steer = await prompt({ text: '请先看 #12 的评审' })
     expect(steer).toMatchObject({ status: 200, json: { ok: true, delivered: 'steered', role: 'member' } })
-    expect(agent.steer.mock.calls[0]![0].content[0].text).toBe('[属主代输入 · 带教 · steer]\n请先看 #12 的评审')
+    expect(agent.steer.mock.calls[0]![0].content[0].text).toBe('[来源：属主授权的运维 CLI · 带教 · steer]\n请先看 #12 的评审')
     const queued = await prompt({ mode: 'queue', text: '稍后' })
     expect(queued.json.delivered).toBe('queued'); expect(agent.followup).toHaveBeenCalledTimes(1); expect(agent.steer).toHaveBeenCalledTimes(1)
     const lines = audit()
@@ -236,13 +267,15 @@ describe('prompt', () => {
     expect((await prompt({}, { cookie: 'login=ok' })).status).toBe(200)
     expect(audit()[0]).toMatchObject({ id: null, name: 'browser-owner', action: 'prompt-steer' })
     expect(agent.steer.mock.calls[0]![0].source).toMatchObject({ delegateName: 'browser-owner' }); expect(agent.steer.mock.calls[0]![0].source).not.toHaveProperty('delegateId')
+    expect(agent.steer.mock.calls[0]![0].content[0].text).toBe('[来源：属主浏览器登录 · browser-owner · steer]\n看一下 #12')
   })
   it.each([
-    ['unknown', { id: UNKNOWN }, 404], ['archived', { id: ARCHIVED }, 409], ['live not joined', { id: UNJOINED }, 409], ['cold', { id: COLD }, 409],
-    ['bad id', { id: 'x' }, 400], ['bad mode', { mode: 'now' }, 400], ['empty text', { text: '' }, 400], ['too long', { text: 'a'.repeat(8001) }, 400],
-  ])('%s is %i with no audit line and nothing delivered', async (_name, over, status) => {
+    ['unknown', { id: UNKNOWN }, 404, 'unknown-session'], ['archived', { id: ARCHIVED }, 409, 'archived'], ['live not joined', { id: UNJOINED }, 409, 'not-joined'], ['cold', { id: COLD }, 409, 'not-live'],
+    ['bad id', { id: 'x' }, 400, 'id'], ['bad mode', { mode: 'now' }, 400, 'mode'], ['empty text', { text: '' }, 400, 'text'], ['too long', { text: 'a'.repeat(8001) }, 400, 'text-too-long'],
+  ])('%s is %j -> %i with a refused audit line and nothing delivered', async (_name, over, status, code) => {
     expect((await prompt(over)).status).toBe(status)
-    expect(audit()).toEqual([]); expect(agent.steer).not.toHaveBeenCalled(); expect(agent.followup).not.toHaveBeenCalled()
+    expect(audit()).toEqual([expect.objectContaining({ outcome: 'refused', code })])
+    expect(agent.steer).not.toHaveBeenCalled(); expect(agent.followup).not.toHaveBeenCalled()
   })
   it('an audit that cannot be written is 503 and nothing is delivered', async () => {
     const store = join(dir, 'delegates.json')
@@ -260,11 +293,16 @@ describe('prompt', () => {
     expect(audit().map(l => l.phase)).toEqual(['accepted', 'delivery-failed'])
     expect((await prompt({ request_id: 'r-1' })).status).toBe(200)
   })
-  it('a repeated request id is a replay with no second delivery or audit line; other content under it is 409 with none either', async () => {
+  it('a repeated request id is a replay with no second delivery or audit line; other content under it is 409 with a refused audit line', async () => {
     expect((await prompt({ request_id: 'r-2' })).json.replayed).toBeUndefined()
     expect(await prompt({ request_id: 'r-2' })).toMatchObject({ status: 200, json: { replayed: true } })
+    expect(audit()).toHaveLength(1)
     expect((await prompt({ request_id: 'r-2', text: '别的' })).status).toBe(409)
-    expect(agent.steer).toHaveBeenCalledTimes(1); expect(audit()).toHaveLength(1)
+    expect(agent.steer).toHaveBeenCalledTimes(1)
+    expect(audit()).toEqual([
+      expect.objectContaining({ action: 'prompt-steer', target: LIVE, request_id: 'r-2', phase: 'accepted', outcome: 'steered' }),
+      expect.objectContaining({ action: 'prompt-steer', target: LIVE, request_id: 'r-2', outcome: 'refused', code: 'request-id-conflict' }),
+    ])
   })
   it('the body limit lets a full 8000-character text through in any JSON spelling and refuses a larger body with 413', async () => {
     expect(maxBytesSeen).toEqual([]); await prompt()

@@ -4,6 +4,7 @@ import {it,expect,vi,afterEach,onTestFailed} from 'vitest'
 vi.setConfig({ testTimeout: 25_000 })
 import {createPrivateKey,generateKeyPairSync} from 'node:crypto'
 import {readFileSync} from 'node:fs'
+import {request as httpRequest} from 'node:http'
 import {join} from 'node:path'
 import {signCard} from '../../src/card.ts'
 import {signOriginClaim} from '../../src/origin-claim.ts'
@@ -13,6 +14,17 @@ import {A2aClient} from '../../src/a2a-client.ts'
 import {bootNode,reservePort,MockGuiConnection,mockGuiLogin,mockApiLogin,type MeshNode} from './harness.ts'
 const nativeFetch=globalThis.fetch.bind(globalThis),caller='superagent-team/0123456789abcdef',target='beta/bbbbbbbb',receiverId='session-bbbbbbbb11112222'
 afterEach(()=>vi.restoreAllMocks())
+// Same-port restarts can leave stale sockets in the shared fetch pool (including discovery traffic).
+// Each fixture request uses a fresh connection, as in admitted-bookkeeping.spec.ts.
+function freshJson(url:string, options:{method?:string;headers?:Record<string,string>;body?:string}={}) {
+ return new Promise<{status:number;data:any}>((resolve,reject)=>{
+  const req=httpRequest(url,{method:options.method??'GET',headers:options.headers,agent:false},res=>{
+   let body='';res.setEncoding('utf8');res.on('data',part=>{body+=part});res.on('error',reject)
+   res.on('end',()=>{try{resolve({status:res.statusCode??0,data:JSON.parse(body)})}catch(error){reject(error)}})
+  })
+  req.on('error',reject);req.end(options.body)
+ })
+}
 /** #782 diagnostics: what the receiver's recovery journal holds, without permit bodies or keys. */
 function journalView(home:string):unknown{
  const path=join(home,'a2a','request-recovery.json')
@@ -23,21 +35,21 @@ async function fixture(){
  const grantErrors:string[]=[],realGrant=RequestRecoveryRuntime.prototype.grant
  vi.spyOn(RequestRecoveryRuntime.prototype,'grant').mockImplementation(async function(this:RequestRecoveryRuntime,...args:Parameters<RequestRecoveryRuntime['grant']>){try{return await realGrant.apply(this,args)}catch(e){grantErrors.push(String(e));throw e}})
  const pa=await reservePort(),pb=await reservePort(),au='http://127.0.0.1:'+pa,bu='http://127.0.0.1:'+pb
- const a=await bootNode({name:'narrow-A',session:'narrow-A',team:'alpha',port:pa,peers:[bu],sessionNodes:true,teamScopeRouting:true,silent:true,asyncNudgeDelayMs:86400000})
- let b=await bootNode({name:'narrow-B',session:'narrow-B',team:'beta',agentId:receiverId,port:pb,peers:[au],sessionNodes:true,teamScopeRouting:true,silent:true,asyncNudgeDelayMs:86400000})
+ const a=await bootNode({name:'narrow-A',session:'narrow-A',team:'alpha',port:pa,peers:[bu],sessionNodes:true,teamScope: true, silent:true,asyncNudgeDelayMs:86400000})
+ let b=await bootNode({name:'narrow-B',session:'narrow-B',team:'beta',agentId:receiverId,port:pb,peers:[au],sessionNodes:true,teamScope: true, silent:true,asyncNudgeDelayMs:86400000})
  await b.ctx.plugin(MockGuiConnection)
- const post=async(n:MeshNode,path:string,body:unknown,owner=false)=>{const r=await nativeFetch(n.baseUrl+path,{method:'POST',headers:{'Content-Type':'application/json',Connection:'close',...(owner?mockGuiLogin():{})},body:JSON.stringify(body)});return{status:r.status,data:await r.json() as any}}
+ const post=(n:MeshNode,path:string,body:unknown,owner=false)=>freshJson(n.baseUrl+path,{method:'POST',headers:{'Content-Type':'application/json',Connection:'close',...(owner?mockGuiLogin():{})},body:JSON.stringify(body)})
  await post(b,'/__dsh_a2a/join',{id:receiverId})
  const cliKey=generateKeyPairSync('ed25519').privateKey,cliCard=signCard({name:'superagent-team',session:'cli-superagent-team',team:caller,capabilities:{route:true,async:true},expiresAt:Date.now()+3600000},cliKey)
  const deposit=await post(a,'/__dsh_a2a/cli-deposit',{action:'publish',card:JSON.stringify(cliCard)});expect(deposit.data.ok,JSON.stringify(deposit)).toBe(true)
- const ac=await nativeFetch(au+'/.well-known/agent-card.json').then(r=>r.json()) as any,bc=await nativeFetch(bu+'/.well-known/agent-card.json').then(r=>r.json()) as any
+ const ac=(await freshJson(au+'/.well-known/agent-card.json')).data,bc=(await freshJson(bu+'/.well-known/agent-card.json')).data
  const senderKey=createPrivateKey(readFileSync(join(a.home,'a2a/node-key.pem'),'utf8'))
  const binding:RecoveryBinding={version:1,requestId:'rr-fixture-original',ticketId:'original-ticket',originalCards:['first-card','second-card'],originalTasks:['direct-first','direct-second'],approvalDigest:'a'.repeat(64),approvalAt:new Date(Date.now()-1000).toISOString(),senderReconciliation:'sender owner checked both original attempts and original principal',caller,cliKey:cliCard.publicKey,senderHome:au,senderKey:ac.publicKey,receiverHome:bu,receiverKey:bc.publicKey,receiverSession:receiverId,target,message:'one exact previously approved business request',taskId:'recover-original',contextId:'recovery-original-context'}
  const proposal=signRecoveryProposal(binding,senderKey)
- const raw=async(patch:Record<string,unknown>={},permit?:unknown)=>{const url=bu+'/a2a/direct',body=JSON.stringify({team:target,message:binding.message,caller_session:caller,task_id:binding.taskId,context_id:binding.contextId,wait:false,...(permit?{request_recovery:permit}:{}),...patch});const r=await nativeFetch(url,{method:'POST',headers:{'Content-Type':'application/json',Connection:'close',...signOriginClaim({url,method:'POST',body},{caller:'alpha',callerUrl:au,privateKey:senderKey,unbound:false,now:Date.now()})},body});return{status:r.status,data:await r.json() as any}}
+ const raw=(patch:Record<string,unknown>={},permit?:unknown)=>{const url=bu+'/a2a/direct',body=JSON.stringify({team:target,message:binding.message,caller_session:caller,task_id:binding.taskId,context_id:binding.contextId,wait:false,...(permit?{request_recovery:permit}:{}),...patch});return freshJson(url,{method:'POST',headers:{'Content-Type':'application/json',Connection:'close',...signOriginClaim({url,method:'POST',body},{caller:'alpha',callerUrl:au,privateKey:senderKey,unbound:false,now:Date.now()})},body})}
  const grant=async()=>({...await post(b,'/__dsh_a2a/request-recovery',{action:'grant',proposal,reconciliation:'Receiver owner checked both original attempts and stopped old retry paths; neither was admitted.',checked_not_admitted:true},true),errors:grantErrors})
- const state=()=>nativeFetch(bu+'/__dsh_a2a/state',{headers:{Connection:'close'}}).then(r=>r.json()) as Promise<any>
- const restart=async()=>{const home=b.home;await b.dispose();b=await bootNode({home,name:'narrow-B',session:'narrow-B',team:'beta',agentId:receiverId,port:pb,peers:[au],sessionNodes:true,teamScopeRouting:true,silent:true,asyncNudgeDelayMs:86400000});await b.ctx.plugin(MockGuiConnection)}
+ const state=()=>freshJson(bu+'/__dsh_a2a/state').then(r=>r.data)
+ const restart=async()=>{const home=b.home;await b.dispose();b=await bootNode({home,name:'narrow-B',session:'narrow-B',team:'beta',agentId:receiverId,port:pb,peers:[au],sessionNodes:true,teamScope: true, silent:true,asyncNudgeDelayMs:86400000});await b.ctx.plugin(MockGuiConnection)}
  return{a,get b(){return b},binding,proposal,raw,grant,post,state,restart,dispose:async()=>{await a.dispose();await b.dispose()}}
 }
 it('real scoped receiver accepts exactly one permitted request and never creates standing membership',async()=>{

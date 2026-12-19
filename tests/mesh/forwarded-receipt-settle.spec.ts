@@ -39,7 +39,7 @@ async function fromB(a: MeshNode, b: MeshNode, body: unknown): Promise<any> {
 }
 async function setup(forwardDirect = true) {
   const pa = await reservePort(), pb = await reservePort()
-  const opts = { sessionNodes: true, teamScopeRouting: true, teamScopeInfo: true, forwardDirect: true, cardCacheTtlMs: 0 }
+  const opts = { sessionNodes: true, teamScope: true, forwardDirect: true, cardCacheTtlMs: 0 }
   const a = await bootNode({ name: 'A', session: 'owing-home', team: 'alpha', port: pa, peers: ['http://127.0.0.1:' + String(pb)], ...opts, forwardDirect })
   const b = await bootNode({ name: 'B', session: 'requester', team: 'beta', agentId: targetId, port: pb, peers: [a.baseUrl], ...opts })
   const home = mkdtempSync(join(tmpdir(), 'owing-cli-'))

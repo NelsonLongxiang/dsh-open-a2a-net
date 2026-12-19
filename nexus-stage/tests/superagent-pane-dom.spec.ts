@@ -100,14 +100,15 @@ describe('team tab', () => {
     expect(act.mock.calls.every(([body]) => !('address' in body) && !('text' in body))).toBe(true)
   })
 
-  it('never offers resend for unknown, legacy, accepted, ended or declined outbound records', async () => {
+  it('never offers resend for unknown, legacy, accepted, ended, refused or declined outbound records', async () => {
     const { pane } = mount()
     const base = { card: 'record', ticketId: 't-fail', address: 'other/aaaaaaaa', text: 'approved', state: 'unknown', task: 'out-current' }
-    for (const row of [base, { ...base, state: 'failed' }, { ...base, state: 'sent', approval: {}, attempts: [{ task: base.task, delivery: 'accepted' }] }, { ...base, state: 'declined' }]) {
+    for (const row of [base, { ...base, state: 'failed' }, { ...base, state: 'refused', approval: {}, attempts: [{ task: base.task, delivery: 'unknown' }] }, { ...base, state: 'sent', approval: {}, attempts: [{ task: base.task, delivery: 'accepted' }] }, { ...base, state: 'declined' }]) {
       pane.update(state({ outbound: [row] }), sessions, NOW)
       const detail = pane.root.querySelector<HTMLElement>('[data-outbound="record"]')!
       expect(detail).not.toBeNull()
       expect(Array.from(detail.querySelectorAll('button')).some(b => b.textContent === '恢复原批准外发')).toBe(false)
+      if (row.state === 'refused') expect(text(detail)).toContain('对端拒收')
     }
     pane.update(state({ tickets: [ticket('t-fail', { ended: { at: at(1), outcome: 'completed' } })], outbound: [{ ...base, state: 'failed', approval: {}, attempts: [{ task: base.task, delivery: 'not-sent' }] }] }), sessions, NOW)
     onTestFinished(() => pane.select('person'))
@@ -246,6 +247,27 @@ describe('team tab', () => {
     // Design v5 (D4): the team this host serves shows its canvas id.
     pane.update({ ...state(), settings: { ...state().settings, serves: { url: 'https://team.example.invalid', key: 'MCowBQYDK2VwAyEAabcdefghijklmnopqrstuvwxyz0123456789', members: [M], team: 'alpha/canvas/team@0123abcd' } } }, sessions, NOW + 61_000)
     expect(text(pane.root)).toContain('alpha/canvas/team@0123abcd')
+  })
+
+  it('marks priority and the designated seat on the queue and the ticket card, with nothing to press (#965)', () => {
+    const { pane } = mount()
+    const queued = (id: string, over: Partial<SaTicket> = {}): SaTicket => ticket(id, { stage: { stage: 'working', action: 'queued' }, ...over })
+    const tickets = [
+      queued('t-first', { priority: 'priority' }),
+      queued('t-plain', { priority: 'normal' }),
+      ticket('t-over', { priority: 'priority', stage: null, ended: { at: at(2), outcome: 'completed' } }),
+    ]
+    pane.update(state({ tickets, executor: { bindings: [], queued: [{ ticketId: 't-first', designated: N }, { ticketId: 't-plain' }, { ticketId: 't-over', designated: N }] } }), sessions, NOW)
+    const marks = (card: Element): Array<string | undefined> => [card.querySelector('.wb-sa-badge.is-priority')?.textContent, /指定席位.*?）/.exec(text(card))?.[0]]
+    pane.select('team')
+    const rows = Array.from(pane.root.querySelectorAll('.wb-led-card')).filter(c => c.querySelector('.wb-sa-queued') !== null)
+    expect(rows.map(marks)).toEqual([['优先', '指定席位会话三（c2222222）'], [undefined, undefined]])
+    expect(rows[0]!.querySelector('button')).toBeNull()
+    pane.select('tickets')
+    const card = (id: string): Element => pane.root.querySelector(`[data-ticket="${id}"]`)!
+    expect(marks(card('t-first'))).toEqual(['优先', '指定席位会话三（c2222222）'])
+    expect(marks(card('t-plain'))).toEqual([undefined, undefined])
+    expect(marks(card('t-over'))).toEqual([undefined, undefined])
   })
 
   it('remembers the sub-tab across a reload', () => {

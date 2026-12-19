@@ -3,7 +3,7 @@
  * one-time 0600 bearer auth, strict node/route allowlist, S3 `X-DSH-Owner-Caller` attribution,
  * redirect refusal, and zero credential leakage across URLs, responses, and logs.
  */
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { spawn } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
@@ -60,6 +60,34 @@ async function startMockUpstream(
 }
 
 describe('a2a-net user serve (#951 S2)', () => {
+  it.each(['en-US', 'zh-CN'])('GET /nodes keeps the en-US name order with a %s default', async (defaultLocale) => {
+    const tokenFile = join(mkdtempSync(join(tmpdir(), 'a2a-user-serve-order-')), 'user-serve.token')
+    const daemon = await startUserServe({
+      port: 0,
+      tokenFile,
+      readBook: () => ({ homes: {
+        'https://zulu.example.invalid': { name: 'Zulu', token: 'fixture' },
+        'https://alpha.example.invalid': { name: 'alpha', token: 'fixture' },
+        'https://example.invalid': { name: '示例队', token: 'fixture' },
+      } }),
+    })
+    const compare = String.prototype.localeCompare
+    // Windows Node can ignore LANG. Substitute the default collation in this test only.
+    const collation = vi.spyOn(String.prototype, 'localeCompare').mockImplementation(function (this: string, other, locales, options) {
+      return compare.call(this, other, locales ?? defaultLocale, options)
+    })
+    try {
+      const bearer = readFileSync(tokenFile, 'utf8').trim()
+      const res = await fetch(daemon.url + '/nodes', { headers: { Authorization: 'Bearer ' + bearer } })
+      expect(res.status).toBe(200)
+      const body = await res.json() as { nodes: Array<{ name: string }> }
+      expect(body.nodes.map(node => node.name)).toEqual(['alpha', 'Zulu', '示例队'])
+    } finally {
+      collation.mockRestore()
+      await daemon.close()
+    }
+  })
+
   it('enforces one-time 0600 bearer auth, rejects unknown/URL/ambiguous nodes, forwards allowlisted routes with S3 caller attribution, and scrubs secrets', async () => {
     const delegateToken = 'dshod_secret_delegate_token_0123456789abcdef'
     const controlKey = 'ctrl_key_secret_9876543210'
@@ -218,9 +246,13 @@ describe('a2a-net user serve (#951 S2)', () => {
       expect(hit0.headers['authorization']).toBeUndefined()
 
       // Session read, state (W13: encoded id keeps raw value as single query param), prompt, stop
-      const sessRead = await call('GET', '/nodes/coach/sessions/session-1?before=20&limit=5&chars=1000', auth)
+      const sessRead = await call('GET', '/nodes/coach/sessions/session-1?before=20&limit=5&chars=1000&request_id=req-s3-q', {
+        ...auth,
+        'X-DSH-Request-Id': 'req-s3-hdr',
+      })
       expect(sessRead.status).toBe(200)
-      expect(sessRead.json.echoedUrl).toBe('/__dsh_a2a/user/session?id=session-1&before=20&limit=5&chars=1000')
+      expect(sessRead.json.echoedUrl).toBe('/__dsh_a2a/user/session?id=session-1&before=20&limit=5&chars=1000&request_id=req-s3-q')
+      expect(upstream.hits.at(-1)!.headers['x-dsh-request-id']).toBe('req-s3-hdr')
 
       const sessState = await call('GET', '/nodes/coach/sessions/session-1/state', auth)
       expect(sessState.status).toBe(200)
@@ -245,6 +277,20 @@ describe('a2a-net user serve (#951 S2)', () => {
       expect(stop.status).toBe(200)
       expect(stop.json.echoedBody).toEqual({ id: 'session-1', request_id: 'req-1' })
 
+      const releaseList = '/nodes/coach/session-releases'
+      const beforeList = upstream.hits.length
+      expect((await call('GET', releaseList)).status).toBe(401)
+      expect((await call('POST', releaseList, auth, '{}')).status).toBe(405)
+      expect(upstream.hits).toHaveLength(beforeList)
+      const unfiltered = await call('GET', releaseList, auth)
+      expect(unfiltered.status).toBe(200)
+      expect(unfiltered.json.echoedUrl).toBe('/__dsh_a2a/user/session/releases')
+      const filtered = await call('GET', `${releaseList}?id=session-1&action=withdraw&id=session-2`, auth)
+      expect(filtered.status).toBe(200)
+      expect(filtered.json.echoedUrl).toBe('/__dsh_a2a/user/session/releases?id=session-1')
+      expect(upstream.hits.at(-1)?.headers['x-dsh-owner-delegate']).toBe(delegateToken)
+      expect(upstream.hits.at(-1)?.headers['x-dsh-owner-caller']).toBe(`user-serve:${daemon.instance}`)
+
       // Decisions GET + POST /decisions/<id>
       expect((await call('GET', '/nodes/coach/decisions', auth)).json.echoedUrl).toBe('/__dsh_a2a/superagent/decisions')
       const decide = await call('POST', '/nodes/coach/decisions/card-9', { ...auth, 'Content-Type': 'application/json' },
@@ -252,14 +298,23 @@ describe('a2a-net user serve (#951 S2)', () => {
       expect(decide.status).toBe(200)
       expect(decide.json.echoedBody).toEqual({ teamId: '', how: 'approve', id: 'card-9' })
 
-      // Teams list, team state (W24: primary -> no teamId), team settings GET (projected on 2xx, raw on error W27) and POST, delegates audit (W23 allowlist)
+      // Teams list, team state (W24: primary -> no teamId; #1088 Slice 2: allowlisted trim params forwarded, unknown dropped), team settings GET (only=settings, projected on 2xx, raw on error W27) and POST, delegates audit (W23 allowlist)
       expect((await call('GET', '/nodes/coach/teams', auth)).json.echoedUrl).toBe('/__dsh_a2a/superagent/teams')
       expect((await call('GET', '/nodes/coach/teams/primary/state', auth)).json.echoedUrl).toBe('/__dsh_a2a/superagent')
       expect((await call('GET', '/nodes/coach/teams/team-2/state', auth)).json.echoedUrl).toBe('/__dsh_a2a/superagent?teamId=team-2')
+      expect((await call('GET', '/nodes/coach/teams/primary/state?only=tickets&only=health&open=1&summary=1&summaryMax=200&evil=1', auth)).json.echoedUrl)
+        .toBe('/__dsh_a2a/superagent?only=tickets&only=health&open=1&summaryMax=200&summary=1')
+      expect((await call('GET', '/nodes/coach/teams/team-2/state?only=tickets,executor&open=1&summary=1&extra=drop', auth)).json.echoedUrl)
+        .toBe('/__dsh_a2a/superagent?teamId=team-2&only=tickets%2Cexecutor&open=1&summary=1')
 
       const settingsGet = await call('GET', '/nodes/coach/teams/primary/settings', auth)
       expect(settingsGet.status).toBe(200)
       expect(settingsGet.json).toEqual({ ok: true, teamId: 'primary', settings: { acceptMode: 'observe', paused: false } })
+      expect(upstream.hits.at(-1)!.url).toBe('/__dsh_a2a/superagent?only=settings')
+
+      const namedSettingsGet = await call('GET', '/nodes/coach/teams/team-2/settings', auth)
+      expect(namedSettingsGet.status).toBe(200)
+      expect(upstream.hits.at(-1)!.url).toBe('/__dsh_a2a/superagent?teamId=team-2&only=settings')
 
       mode = 'settings-error'
       const settingsErr = await call('GET', '/nodes/coach/teams/primary/settings', auth)
@@ -275,7 +330,14 @@ describe('a2a-net user serve (#951 S2)', () => {
 
       const audit = await call('GET', '/nodes/coach/delegates/audit?delegate_id=del-coach&limit=10&evil=1&extra=drop', auth)
       expect(audit.status).toBe(200)
-      expect(audit.json.echoedUrl).toBe('/__dsh_a2a/owner-delegates/audit?delegate_id=del-coach&limit=10')
+      // What the real route answers is covered by cli-user-serve-audit.spec.ts; here only what travels to the node.
+      expect(upstream.hits.at(-1)!.url).toBe('/__dsh_a2a/owner-delegates?audit=1&delegate=del-coach&limit=10')
+      expect(audit.json).toEqual({
+        ok: false,
+        code: 'audit-unsupported',
+        error: 'the node answered without audit rows',
+        next: expect.stringMatching(/upgrade|audit/i),
+      })
 
       // Lessons summary (#951 S6): forwarded to dsh-prompt-templates' read-only route; only session_id and limit travel
       const lessons = await call('GET', '/nodes/coach/lessons/session-1?limit=5&evil=1&team=x', auth)

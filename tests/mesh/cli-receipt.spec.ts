@@ -14,7 +14,7 @@ import { mkdirSync, writeFileSync } from 'node:fs'
 import { mkdtempSync } from '../temp-dirs.ts'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { bootNode, cliEnv, postJson, reservePort, runContext, tmpHome } from './harness.ts'
+import { bootNode, cliEnv, postJson, runContext, signedCliDepositAction, tmpHome } from './harness.ts'
 import { signCard } from '../../src/card.ts'
 import { TaskLedger } from '../../src/task-ledger.ts'
 
@@ -39,7 +39,7 @@ type Mail = { text: string; task_id?: string; context_id?: string; disposition?:
 
 describe('superagent p1: receipt <task_id> (real host)', () => {
   it('reaches the asker with disposition result or attention, one receipt per task', async () => {
-    const a = await bootNode({ name: 'A', session: 'mesh-receipt', team: 'dsh', sessionNodes: true, port: await reservePort() })
+    const a = await bootNode({ name: 'A', session: 'mesh-receipt', team: 'dsh', sessionNodes: true })
     try {
       const homes: Record<string, string> = {}
       for (const id of [WORKER, ASKER]) {
@@ -54,7 +54,7 @@ describe('superagent p1: receipt <task_id> (real host)', () => {
         const out = await cli(homes[ASKER.name], ['route', handleOf(WORKER), text, '--task', task, '--context', `ctx-${task}`])
         expect(out.code, out.stderr).toBe(0)
       }
-      const askerMail = async (): Promise<Mail[]> => ((await fetch(`${a.baseUrl}/__dsh_a2a/cli-deposit`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'inbox', handle: handleOf(ASKER) }) }).then(r => r.json())) as { mail: Mail[] }).mail
+      const askerMail = async (): Promise<Mail[]> => ((await fetch(`${a.baseUrl}/__dsh_a2a/cli-deposit`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(signedCliDepositAction(ASKER.key, 'inbox', handleOf(ASKER))) }).then(r => r.json())) as { mail: Mail[] }).mail
 
       await ask('job-1', 'please build it')
       await ask('job-2', 'which branch?')
@@ -131,7 +131,7 @@ describe('superagent p1: receipt <task_id> (real host)', () => {
       ledger.track(`owed-${outcome}`, 'dsh/bbbbbbbb', 'http://peer', `ctx-${outcome}`, 'do the work')
       ledger.resolveFromMessage(`[A2A receipt] task owed-${outcome} see log\n{"outcome":"${outcome}","idempotencyKey":"owed-${outcome}","disposition":"result"}`)
     }
-    const a = await bootNode({ name: 'A', session: 'mesh-receipt-ledger', team: 'dsh', agentId: SID, sessionNodes: true, home, port: await reservePort() })
+    const a = await bootNode({ name: 'A', session: 'mesh-receipt-ledger', team: 'dsh', agentId: SID, sessionNodes: true, home })
     try {
       expect((await postJson(a.baseUrl, '/__dsh_a2a/join', { id: SID })).status).toBe(200)
       const s = await fetch(`${a.baseUrl}/__dsh_a2a/state`).then(r => r.json()) as { archived: Archived[] }

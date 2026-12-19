@@ -32,6 +32,7 @@ import { isRootOriginUrl } from '../origin-claim.ts'
 import { claimCovers } from '../task-auth.ts'
 import { splitQualifiedMember } from '../canvas-member.ts'
 import type { OriginClaimResult } from './wire.ts'
+import { registerFace } from './route-policy.ts'
 
 /** Pulls per proven signer (host zone or CLI handle) in a sliding minute (design §8; the FloodGuard figure). */
 export const BLOB_PULLS_PER_MINUTE = 16
@@ -41,16 +42,30 @@ const PULL_CALLERS_MAX = 1024
 /**
  * #282 S1: map a file-channel refusal code to one concrete next step the caller can take.
  * Keeps `not-granted` non-oracle (never hints whether a blob exists or expired).
+ *
+ * This catalog is shared by the pull face (GET /a2a/blob), the session tools, the control face and the signed
+ * CLI stage face, so the default text must hold for every one of them. `caller: 'cli'` selects the two entries whose
+ * correct action depends on WHO is calling; only the signed stage face passes it.
  */
-export function fileRefusalNext(code: string): string {
+export function fileRefusalNext(code: string, caller?: 'cli'): string {
   switch (code) {
-    case 'unauthorized': return 'pass this host apiKey or a linked peer key in X-API-Key'
+    // The stage face refuses a linked peer key from a CLI identity, so a CLI caller must configure its home host key.
+    // A session pulling cross-host (a2a_file_pull) uses a link key, for which the generic text is the right one.
+    case 'unauthorized':
+      return caller === 'cli'
+        ? 'configure this CLI with the home host apiKey (A2A_KEY or --key) and retry'
+        : 'pass this host apiKey or a linked peer key in X-API-Key'
     case 'untrusted-origin': return 'retry with a signed, audience-bound OriginClaim (for CLI stage/grants, run `a2a-net publish` on your home host first)'
     case 'not-granted': return 'ask the sender to run a2a_file_send / `a2a-net file send` targeting your handle or canvas team'
     case 'rate-limited': return 'wait up to 60 seconds before retrying this file pull'
     case 'gone': return 'ask the sender to re-stage the file and send a fresh reference'
     case 'too-large': return `split or compress the file to at most ${String(BLOB_FILE_MAX)} bytes and retry`
-    case 'full': return 'free blob store space by revoking unused grants via a2a_file_grants / a2a_file_revoke (or wait for expired grants to clear)'
+    // A grant belongs to whoever staged it. The signed stage face stages as the CLI identity, whose grants only the
+    // CLI commands reach; the session tools stage as the agent and the control face as the operator.
+    case 'full':
+      return caller === 'cli'
+        ? 'run `a2a-net file grants --json` with this same identity, revoke unused grants with `a2a-net file revoke <sha256> <to>`; operator grants from the control face must be revoked by that operator, or wait for expiry'
+        : 'free blob store space by revoking unused grants via a2a_file_grants / a2a_file_revoke (or wait for expired grants to clear)'
     case 'not-found': return 'check the file path or run a2a_file_grants / `a2a-net file grants` to verify a live grant exists'
     case 'bad-ref': return 'copy the exact "[A2A file] v1 sha256=… size=… name=… from=<origin>" or "[A2A file] v1 local …" line from the sender\'s message'
     case 'no-workspace': return 'open or attach a session workspace (or pass an absolute path) and retry'
@@ -130,7 +145,7 @@ export function registerFileFaces(webServer: WebServer, d: FileFaceDeps): void {
     return true
   }
 
-  ctx.effect(() => webServer.register({
+  ctx.effect(() => registerFace(webServer, {
     kind: 'exact',
     path: '/a2a/blob',
     handler: async (req: IncomingMessage, res: ServerResponse) => {
@@ -168,7 +183,7 @@ export function registerFileFaces(webServer: WebServer, d: FileFaceDeps): void {
     },
   }), 'a2a: file-channel pull face')
 
-  ctx.effect(() => webServer.register({
+  ctx.effect(() => registerFace(webServer, {
     kind: 'exact',
     path: '/__dsh_a2a/blob',
     handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
@@ -194,12 +209,12 @@ export function registerFileFaces(webServer: WebServer, d: FileFaceDeps): void {
         const staged = blobStore.stage(Buffer.concat(chunks), { name, to, by, ...(taskId !== undefined ? { taskId } : {}) })
         // The reference names this host as its card does, which a page reached by another address cannot know.
         const from = d.ownOrigin?.() ?? ''
-        json(res, staged.ok ? 200 : staged.code === 'too-large' ? 413 : staged.code === 'full' ? 507 : 400, { ...staged, ...(!staged.ok ? { next: fileRefusalNext(staged.code) } : from !== '' ? { ref: formatFileRef({ sha256: staged.sha256, size: staged.size, name: staged.name, from }) } : {}) })
+        json(res, staged.ok ? 200 : staged.code === 'too-large' ? 413 : staged.code === 'full' ? 507 : 400, { ...staged, ...(!staged.ok ? { next: staged.code === 'full' ? 'ask the host operator to free blob store space, or wait for grants to expire before retrying' : fileRefusalNext(staged.code) } : from !== '' ? { ref: formatFileRef({ sha256: staged.sha256, size: staged.size, name: staged.name, from }) } : {}) })
       })
     }),
   }), 'a2a: file-channel stage face')
 
-  ctx.effect(() => webServer.register({
+  ctx.effect(() => registerFace(webServer, {
     kind: 'exact',
     path: '/a2a/blob-stage',
     handler: async (req: IncomingMessage, res: ServerResponse) => {
@@ -215,7 +230,7 @@ export function registerFileFaces(webServer: WebServer, d: FileFaceDeps): void {
         void (async () => {
           if (over) { json(res, 413, { ok: false, code: 'too-large', error: `the file channel takes at most ${String(BLOB_FILE_MAX)} bytes`, next: fileRefusalNext('too-large') }); return }
           const rawBody = Buffer.concat(chunks)
-          if (!await peerKeyAdmits(req, rawBody)) { json(res, 401, { ok: false, error: 'unauthorized: X-API-Key required (apiKey is configured)', next: fileRefusalNext('unauthorized') }); return }
+          if (!await peerKeyAdmits(req, rawBody)) { json(res, 401, { ok: false, error: 'unauthorized: X-API-Key required (apiKey is configured)', next: fileRefusalNext('unauthorized', 'cli') }); return }
           const claim = await verifyOriginClaim(req, { cli: true, rawBody })
           if (!claim.ok || claim.cli !== true || claim.bodyBound !== true) {
             recordActivity('in', 'blob-stage', String(req.headers['x-a2a-caller'] ?? 'unknown'), false)
@@ -232,13 +247,13 @@ export function registerFileFaces(webServer: WebServer, d: FileFaceDeps): void {
           const staged = blobStore.stage(rawBody.subarray(newline + 1), { name: meta.name ?? 'file', to: meta.to, by: claim.caller, ...(meta.task_id !== undefined ? { taskId: meta.task_id } : {}) })
           recordActivity('in', 'blob-stage', claim.caller, staged.ok)
           const from = d.ownOrigin?.() ?? ''
-          json(res, staged.ok ? 200 : staged.code === 'too-large' ? 413 : staged.code === 'full' ? 507 : 400, { ...staged, ...(!staged.ok ? { next: fileRefusalNext(staged.code) } : from !== '' ? { ref: formatFileRef({ sha256: staged.sha256, size: staged.size, name: staged.name, from }) } : {}) })
+          json(res, staged.ok ? 200 : staged.code === 'too-large' ? 413 : staged.code === 'full' ? 507 : 400, { ...staged, ...(!staged.ok ? { next: fileRefusalNext(staged.code, 'cli') } : from !== '' ? { ref: formatFileRef({ sha256: staged.sha256, size: staged.size, name: staged.name, from }) } : {}) })
         })().catch(error => { json(res, 500, { ok: false, error: String(error), next: 'retry staging or check host logs for storage errors' }) })
       })
     },
   }), 'a2a: file-channel signed stage face')
 
-  ctx.effect(() => webServer.register({
+  ctx.effect(() => registerFace(webServer, {
     kind: 'exact',
     path: '/a2a/blob-grants',
     handler: async (req: IncomingMessage, res: ServerResponse) => {

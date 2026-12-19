@@ -1,7 +1,18 @@
 // @vitest-environment node
 /** #838 A: the effective network view and the offline checks. */
 import { describe, expect, it } from 'vitest'
-import { effectiveNetView, localFindings, NET_KEY_DEFAULTS, readHomeBlock, REJECT_HINTS } from '../../src/net-doctor.ts'
+import {
+  effectiveNetView,
+  evaluateTargetCliChecks,
+  LINK_CHECK_CLI_MAX,
+  localFindings,
+  NET_KEY_DEFAULTS,
+  parseCheckCliHandles,
+  readHomeBlock,
+  REJECT_HINTS,
+  sanitizeTargetCliChecksFromPeer,
+} from '../../src/net-doctor.ts'
+import { callerAdmission, type AdmissionRecords } from '../../src/task-auth.ts'
 
 const running = (extra: Record<string, unknown> = {}) => ({ peers: [] as string[], originClaimUrl: '', originClaimAudiences: [] as string[], originClaimByPeer: {} as Record<string, string>, ...extra }) as never
 const base = { announce: true, claimRejects: [], boundMisses: [] }
@@ -82,5 +93,158 @@ describe('localFindings', () => {
   it('the output never names a credential field', () => {
     const rows = localFindings({ ...base, running: running({ peers: ['http://a'] }), boundHost: '127.0.0.1', claimRejects: [{ caller: 'c', callerUrl: 'u', reason: 'bad-sig', count: 1, lastAt: 1 }] })
     expect(JSON.stringify(rows)).not.toMatch(/apiKey|linkKeys/)
+  })
+})
+
+describe('#57 S3: target-side CLI admission & home-pin checks', () => {
+  const mkRecords = (over: Partial<AdmissionRecords> = {}): AdmissionRecords => ({
+    zone: 'beta',
+    teamScope: true,
+    id8: id => id.slice(-8),
+    canvasTeamOf: name => `beta/canvas/${name}`,
+    joined: () => [],
+    canvasNames: () => ['ops'],
+    canvasTeamsOf: () => [],
+    canvasMembersOf: () => [],
+    canvasRemoteMembersOf: () => [],
+    canvasRequestersOf: () => [],
+    peerOrgs: () => [],
+    liveNodeIds: () => [],
+    cliDeposited: () => false,
+    cliHomeOf: () => undefined,
+    ...over,
+  })
+
+  it('parseCheckCliHandles filters invalid strings, deduplicates, and caps at LINK_CHECK_CLI_MAX', () => {
+    expect(parseCheckCliHandles('not-an-array')).toEqual([])
+    const many = Array.from({ length: LINK_CHECK_CLI_MAX + 5 }, (_, i) => `cli-${String(i)}/${String(i).padStart(16, 'a')}`)
+    const parsed = parseCheckCliHandles(['not-a-cli', 'alpha/12345678', many[0], many[0], ...many])
+    expect(parsed).toHaveLength(LINK_CHECK_CLI_MAX)
+    expect(parsed[0]).toBe(many[0])
+    expect(new Set(parsed).size).toBe(LINK_CHECK_CLI_MAX)
+  })
+
+  it('evaluates ready, missing-admission, missing-pin, pin-mismatch, local-conflict, scope-off, and unknown without leaking other peer URLs', () => {
+    const callerUrl = 'http://home-a.example:3080/'
+    const callerOrigin = 'http://home-a.example:3080'
+    const otherOrigin = 'http://secret-peer-c.example:3999'
+
+    const hReadyMember = 'ops-member/0123456789abcdef'
+    const hReadyRequester = 'ops-req/1122334455667788'
+    const hMissingAdm = 'unadmitted/2233445566778899'
+    const hMissingPin = 'unpinned/33445566778899aa'
+    const hMismatch = 'wrong-pin/445566778899aabb'
+    const hLocal = 'local-dup/5566778899aabbcc'
+    const hUnknown = 'unconfirmed/66778899aabbccdd'
+
+    const pins = new Map<string, string>([
+      [hReadyMember, callerOrigin],
+      [hReadyRequester, callerOrigin],
+      [hMismatch, otherOrigin],
+      [hUnknown, otherOrigin],
+    ])
+    const records = mkRecords({
+      canvasRemoteMembersOf: name => (name === 'ops' ? [hReadyMember, hMissingPin, hMismatch, hUnknown] : []),
+      canvasRequestersOf: name => (name === 'ops' ? [hReadyRequester] : []),
+      cliDeposited: h => h === hLocal,
+      cliHomeOf: h => pins.get(h),
+    })
+
+    const rows = evaluateTargetCliChecks({
+      callerUrl,
+      records,
+      probes: [
+        { handle: hReadyMember, online: 'online' },
+        { handle: hReadyRequester, online: 'online' },
+        { handle: hMissingAdm, online: 'online' },
+        { handle: hMissingPin, online: 'online' },
+        { handle: hMismatch, online: 'online' },
+        { handle: hLocal, online: 'online' },
+        { handle: hUnknown, online: 'unknown' },
+      ],
+    })
+
+    expect(rows).toEqual([
+      { handle: hReadyMember, status: 'ready', online: 'online', admitted: true, pin: 'matched', rule: 'remote-ref-cli', basis: ['beta/canvas/ops'] },
+      { handle: hReadyRequester, status: 'ready', online: 'online', admitted: true, pin: 'matched', rule: 'remote-ref-cli', basis: ['beta/canvas/ops'] },
+      expect.objectContaining({ handle: hMissingAdm, status: 'missing-admission', online: 'online', admitted: false, pin: 'missing', next: expect.stringContaining(hMissingAdm) }),
+      expect.objectContaining({ handle: hMissingPin, status: 'missing-pin', online: 'online', admitted: true, pin: 'missing', basis: ['beta/canvas/ops'], next: expect.stringContaining(callerOrigin) }),
+      expect.objectContaining({ handle: hMismatch, status: 'pin-mismatch', online: 'online', admitted: true, pin: 'mismatch', basis: ['beta/canvas/ops'], next: expect.stringContaining(callerOrigin) }),
+      expect.objectContaining({ handle: hLocal, status: 'local-conflict', online: 'online', admitted: false, pin: 'mismatch', next: expect.stringContaining('revoke') }),
+      // Unconfirmed online / unowned handle must disclose neither admission nor pin state.
+      expect.objectContaining({ handle: hUnknown, status: 'unknown', online: 'unknown', admitted: 'unknown', pin: 'unknown', next: expect.stringContaining('a2a-net publish') }),
+    ])
+    // Minimal disclosure: another peer's pinned origin MUST NEVER appear anywhere in the output.
+    expect(JSON.stringify(rows)).not.toContain(otherOrigin)
+    expect(JSON.stringify(rows)).not.toContain('secret-peer-c')
+
+    // Scope-off host reports ready with rule='scope-off'.
+    const scopeOffRows = evaluateTargetCliChecks({
+      callerUrl,
+      records: mkRecords({ teamScope: false }),
+      probes: [{ handle: hMissingAdm, online: 'online' }],
+    })
+    expect(scopeOffRows).toEqual([
+      { handle: hMissingAdm, status: 'ready', online: 'online', admitted: true, pin: 'missing', rule: 'scope-off' },
+    ])
+  })
+
+  it('differential check: evaluateTargetCliChecks matches live callerAdmission across remote-ref-cli truth table', () => {
+    const callerOrigin = 'http://home-a.example:3080'
+    const handle = 'diff-cli/abcdef0123456789'
+    const cases: Array<{
+      readonly label: string
+      readonly teamScope: boolean
+      readonly admittedVia: 'none' | 'member' | 'requester'
+      readonly pinnedHome: string | undefined
+      readonly online: 'online' | 'unknown'
+    }> = [
+      { label: 'ready-member', teamScope: true, admittedVia: 'member', pinnedHome: callerOrigin, online: 'online' },
+      { label: 'ready-requester', teamScope: true, admittedVia: 'requester', pinnedHome: callerOrigin, online: 'online' },
+      { label: 'missing-admission', teamScope: true, admittedVia: 'none', pinnedHome: undefined, online: 'online' },
+      { label: 'missing-pin', teamScope: true, admittedVia: 'member', pinnedHome: undefined, online: 'online' },
+      { label: 'pin-mismatch', teamScope: true, admittedVia: 'member', pinnedHome: 'http://other.example:3099', online: 'online' },
+      { label: 'offline-unconfirmed', teamScope: true, admittedVia: 'member', pinnedHome: callerOrigin, online: 'unknown' },
+      { label: 'scope-off', teamScope: false, admittedVia: 'none', pinnedHome: undefined, online: 'online' },
+    ]
+    for (const tc of cases) {
+      const records = mkRecords({
+        teamScope: tc.teamScope,
+        canvasRemoteMembersOf: name => (name === 'ops' && tc.admittedVia === 'member' ? [handle] : []),
+        canvasRequestersOf: name => (name === 'ops' && tc.admittedVia === 'requester' ? [handle] : []),
+        cliHomeOf: h => (h === handle ? tc.pinnedHome : undefined),
+      })
+      const [row] = evaluateTargetCliChecks({ callerUrl: callerOrigin, records, probes: [{ handle, online: tc.online }] })
+      const live = callerAdmission(records, handle, undefined, {
+        origin: callerOrigin,
+        viaUrl: callerOrigin,
+        bound: true,
+        online: tc.online === 'online',
+      })
+      expect(row!.status === 'ready', tc.label).toBe(live.ok)
+      if (live.ok) {
+        expect(row!.rule, tc.label).toBe(live.rule)
+        if (live.basis.length > 0) expect(row!.basis, tc.label).toEqual(live.basis)
+      }
+    }
+  })
+
+  it('sanitizeTargetCliChecksFromPeer allowlists fields, drops unsolicited handles, and marks omitted handles unknown', () => {
+    const h1 = 'cli-one/0123456789abcdef'
+    const h2 = 'cli-two/fedcba9876543210'
+    const unsolicited = 'stranger/1111222233334444'
+    const sanitized = sanitizeTargetCliChecksFromPeer(
+      [
+        { handle: h1, status: 'ready', online: 'online', admitted: true, pin: 'matched', rule: 'remote-ref-cli', basis: ['beta/canvas/ops'], publicKey: 'SECRET_KEY', pinnedHome: 'http://leak.example' },
+        { handle: unsolicited, status: 'ready', online: 'online', admitted: true, pin: 'matched' },
+      ],
+      [h1, h2],
+    )
+    expect(sanitized).toHaveLength(2)
+    expect(sanitized[0]).toEqual({ handle: h1, status: 'ready', online: 'online', admitted: true, pin: 'matched', rule: 'remote-ref-cli', basis: ['beta/canvas/ops'] })
+    expect(sanitized[1]).toMatchObject({ handle: h2, status: 'unknown', online: 'unknown', admitted: 'unknown', pin: 'unknown' })
+    expect(JSON.stringify(sanitized)).not.toContain('SECRET_KEY')
+    expect(JSON.stringify(sanitized)).not.toContain('leak.example')
+    expect(JSON.stringify(sanitized)).not.toContain(unsolicited)
   })
 })

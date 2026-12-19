@@ -11,22 +11,21 @@ import { describe, expect, it, vi } from 'vitest'
 import { createPlanningView, type SeamKey, type SeamPointer, type PlanningInput } from '../src/planning-view.ts'
 import type { CanvasAction } from '../src/canvas-ops.ts'
 
-// Fixture sessions carry a roster team each: the teamed-only canvas ruling
-// (network-membership-display) keeps teamless joined sessions off the canvas,
-// so these three earn their cards by declaration, not by canvas membership.
+// The teamed-only canvas ruling (network-membership-display) keeps teamless
+// joined sessions off the canvas, so every fixture session sits in a canvas team.
 const sessions = [
-  { id: 'a', label: 'A', team: 't/a', name: 'alpha', joined: true, live: true, teams: ['t/ops'] },
-  { id: 'b', label: 'B', team: 't/b', name: 'beta', joined: true, live: true, teams: ['t/ops'] },
-  { id: 'c', label: 'C', team: 't/c', name: 'gamma', joined: true, live: true, teams: ['t/ops'] },
+  { id: 'a', label: 'A', team: 't/a', name: 'alpha', joined: true, live: true },
+  { id: 'b', label: 'B', team: 't/b', name: 'beta', joined: true, live: true },
+  { id: 'c', label: 'C', team: 't/c', name: 'gamma', joined: true, live: true },
 ]
 const baseInput: PlanningInput = {
   sessions,
-  teams: [],
+  teams: [{ name: '底', team: 't/canvas/di', members: [{ id: 'a' }, { id: 'b' }, { id: 'c' }] }],
   peerCount: 0,
 }
 const arrangedInput: PlanningInput = {
   sessions,
-  teams: [{ name: '甲', team: 't/canvas/jia', members: [{ id: 'a' }, { id: 'c' }] }],
+  teams: [{ name: '甲', team: 't/canvas/jia', members: [{ id: 'a' }, { id: 'c' }] }, { name: '乙', team: 't/canvas/yi', members: [{ id: 'b' }] }],
   peerCount: 0,
 }
 // a(0,0), c(0,80) inside 甲; b(600,0) outside.
@@ -34,7 +33,7 @@ const arrangedLayout = {
   version: 1,
   viewport: { x: 0, y: 0, scale: 1 },
   nodes: { a: { x: 0, y: 0 }, c: { x: 0, y: 80 }, b: { x: 600, y: 0 } },
-  frames: { 甲: { x: -200, y: -200, w: 500, h: 400 } },
+  frames: { 甲: { x: -200, y: -200, w: 500, h: 400 }, 乙: { x: 560, y: -40, w: 320, h: 200 } },
 }
 
 function view(arranged = false) {
@@ -116,7 +115,7 @@ describe('建队 flow', () => {
     expect(v.root.querySelector('.p-frame[data-name="先锋"]')).not.toBeNull()
   })
 
-  it('roster teams are retired (owner ruling 2026-11-18): the create dialog offers canvas teams only', () => {
+  it('the create dialog offers canvas teams only (roster teams are gone, #282)', () => {
     const { v, actions } = view()
     v.reconcile(baseInput)
     selectTwo(v)
@@ -129,22 +128,6 @@ describe('建队 flow', () => {
     input.value = '生产服务组'
     input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
     expect(actions[0]).toEqual({ type: 'create-team', name: '生产服务组', ids: ['a', 'b'], created: true })
-  })
-
-  it('#199: roster dissolution requires confirmation from the frame menu and Delete key', () => {
-    const { v, actions } = view()
-    v.reconcile({ ...baseInput, teams: [{ name: 'roster:生产服务组', team: 't/生产服务组', kind: 'roster' as const, members: [{ id: 'a' }, { id: 'b' }] }] })
-    const head = v.root.querySelector<HTMLElement>('.p-frame-head[data-frame="roster:生产服务组"]')!
-    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false)
-    try {
-      v.seam.contextMenu(ptr({ target: head, clientX: 10, clientY: 10 }))
-      v.root.querySelector<HTMLButtonElement>('[role=menuitem]')!.click()
-      expect(actions).toHaveLength(0)
-      confirm.mockReturnValue(true)
-      head.focus()
-      v.seam.key(key({ key: 'Delete', target: head }))
-      expect(actions).toEqual([{ type: 'remove-team', name: 'roster:生产服务组', roster: true }])
-    } finally { confirm.mockRestore() }
   })
 
   it('G with fewer than two selected only raises an info notice', () => {
@@ -385,9 +368,10 @@ describe('context menu', () => {
   })
 
   it('Delete on a team-less node raises info; Delete on a frame head removes the team', () => {
+    // The only team-less card left on the board is a peer's (#282: a teamless session has none).
     const { v, actions } = view()
-    v.reconcile(baseInput)
-    const a = v.root.querySelector<HTMLElement>('.p-node[data-id="a"]')!
+    v.reconcile({ ...baseInput, peers: [{ url: 'http://p1:80', score: 1 }] })
+    const a = v.root.querySelector<HTMLElement>('.p-node.remote')!
     a.focus()
     v.seam.key(key({ key: 'Delete', target: a, preventDefault: () => {} }))
     expect(actions).toHaveLength(0)
@@ -399,51 +383,6 @@ describe('context menu', () => {
     head.focus()
     v2.v.seam.key(key({ key: 'Delete', target: head, preventDefault: () => {} }))
     expect(v2.actions).toEqual([{ type: 'remove-team', name: '甲' }])
-  })
-})
-
-describe('#199 roster membership gestures', () => {
-  const rosterInput: PlanningInput = { ...baseInput, teams: [{ name: 'roster:甲', team: 't/甲', kind: 'roster' as const, members: [{ id: 'a' }, { id: 'c' }] }] }
-  const rosterLayout = { ...arrangedLayout, frames: { 'roster:甲': arrangedLayout.frames.甲 } }
-  it('a session in canvas and roster appears in both frames with cross-team counts; roster disappears when state drops it', () => {
-    const { v } = view()
-    const canvas = { name: '甲', team: 't/canvas/甲', members: [{ id: 'a' }, { id: 'b' }] }
-    const roster = { name: 'roster:甲', team: 't/甲', kind: 'roster' as const, members: [{ id: 'a' }, { id: 'c' }] }
-    v.reconcile({ ...baseInput, teams: [canvas, roster] })
-    const frames = [...v.root.querySelectorAll<HTMLElement>('.p-frame')]
-    expect(frames.map(f => f.dataset.name).sort()).toEqual(['roster:甲', '甲'])
-    expect(frames.every(f => f.querySelector('.cnt')?.textContent?.includes('+1 跨队'))).toBe(true)
-    expect(frames.find(f => f.dataset.name === 'roster:甲')?.classList.contains('is-roster')).toBe(true)
-    v.reconcile({ ...baseInput, teams: [canvas] })
-    expect(v.root.querySelector('.p-frame[data-name="roster:甲"]')).toBeNull()
-    expect(v.root.querySelector('.p-frame[data-name="甲"]')).not.toBeNull()
-  })
-
-  it('dragging a local joined session into a roster frame declares a member', () => {
-    const { v, actions } = view()
-    v.adoptExternalLayout(rosterLayout)
-    v.reconcile(rosterInput)
-    const b = v.root.querySelector<HTMLElement>('.p-node[data-id="b"]')!
-    drag(v, b, { x: 600, y: 0 }, { x: 10, y: 10 })
-    expect(actions).toEqual([{ type: 'add-member', team: 'roster:甲', ids: ['b'], roster: true }])
-  })
-  it('refuses a remote card dropped into a roster frame, with visible feedback and no roster write', () => {
-    const { v, actions } = view()
-    v.adoptExternalLayout(rosterLayout)
-    v.reconcile({ ...rosterInput, peers: [{ url: 'http://p1:80' }], remoteTeams: [{ team: 'foreign/abcd1234', via: 'http://p1:80' }] })
-    const peer = v.root.querySelector<HTMLElement>('.p-node.remote')!
-    drag(v, peer, { x: 0, y: 0 }, { x: 10, y: 10 })
-    expect(actions).toHaveLength(0)
-    expect(v.root.textContent).toContain('roster 只接受本机已入网会话')
-  })
-
-  it('dragging out of a roster frame retracts only that roster membership, unlike canvas blank drops', () => {
-    const { v, actions } = view()
-    v.adoptExternalLayout(rosterLayout)
-    v.reconcile(rosterInput)
-    const a = v.root.querySelector<HTMLElement>('.p-node[data-id="a"]')!
-    drag(v, a, { x: 0, y: 0 }, { x: 1500, y: 800 })
-    expect(actions).toEqual([{ type: 'remove-member', team: 'roster:甲', ids: ['a'], roster: true }])
   })
 })
 

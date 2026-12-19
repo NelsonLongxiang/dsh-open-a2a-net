@@ -63,7 +63,7 @@ interface TicketReadContextArgs {
 #### 强安全边界（fail-closed）
 
 1. **同队严格校验**：仅允许本队 `observer` 读取**同一团队的 `router` 或 `member`**；目标为跨队会话、未入队会话、`personal-assistant`、或不存在的会话时，一律返回 `{ ok: false, code: 'not-team' }`（不泄露跨队会话是否存在）。
-2. **凭据与隐私遮蔽**：复用 `src/superagent/host/credential-audit.ts` 的敏感路径/模式与授权头规则（`Authorization`、`x-dsh-owner-delegate`、`cookie`、`token`、`password`、私钥块等全部替换为 `[redacted]`）；任何命中凭据文件的读取结果正文直接替换为 `[credential-content-redacted]`；`turns` 中 `inputKind === 'owner'` 的用户输入替换为 `[owner-input-redacted]`，不回传属主私聊原文。
+2. **凭据与隐私遮蔽**：复用 `src/superagent/host/credential-audit.ts` 的敏感路径/模式与授权头规则（`Authorization`、`x-dsh-owner-delegate`、`cookie`、`token`、`password`、私钥块等全部替换为 `[redacted]`）；任何命中凭据文件的读取结果正文直接替换为 `[credential-content-redacted]`；`turns` 中的用户输入默认替换为 `[owner-input-redacted]`，不回传属主私聊原文；只放出宿主能证明作者的两种来源（团队助理自己投入的话 `a2a-team-assistant`、宿主的提案决定通知 `consent-notice`，#1259）。一轮里混有任何别的来源就整轮遮蔽；宿主自动加的环境行（运行时、时间、技能目录等）不展示，也不参与这个判断。`a2a-relay` 一种来源里混着派单、队友与别的节点，仍遮蔽。
 3. **审计先行（fail-closed）**：每次读取在返回数据前，向宿主审计流写入 `{ kind: 'observer.context.read', team, actor: me, target: session_id, view, turns, bytes }`（`bytes` 为**脱敏后实际返回给助理的 JSON 响应 UTF-8 字节数**，仅记元数据与字节数，绝不落正文或 `inputText`/`assistantText`）；审计写入失败时拒绝返回（`code: 'audit-unavailable'`）。
 
 ---
@@ -162,6 +162,8 @@ export interface AssistantScopeRule {
 | **1. 永久硬禁与默认拒绝（Hard Deny）** | 上表所有 `admin-forbidden` 命令——`issue`、`import`、`pair`、`nodes`、`list`、`revoke`、`node status\|install\|rollback\|restart`、`builder inventory\|list\|thread\|show\|request\|answer\|review\|withdraw`、`canvas label`、`score`、`ticket priority`、`ticket stop`、`session stop`、`saveSettings`——以及**任何未在 `USER_COMMAND_SPECS` 显式放行的新增 CLI 子命令**，永远不可通过 `a2a_user` 执行；即使写入 `assistantScope.allow` 也在保存与执行双侧拒绝。 | `{ ok: false, code: 'hard-forbidden' }` |
 | **2. 同队隔离、归属约束与 `observerDecides` 硬门叠加** | ① 所有可读/可写子命令强制绑定调用方所属 `teamId`，参数中 `team` 若非本队或目标 `session_id`/`ticket_id`/`card_id` 不属本队一律拒绝；② **`decide` 以及携带 `option` 或命中待决卡的 `answer` 均强制复用 `#970` `observerOrApproverDecide` 硬门**（受 `observerDecides` 级别、小时配额、P0/`inputs`/敏感/自提卡硬拒约束，绝不借 `a2a_user` 提权成真属主）；③ `request` 走成员 `a2a_ticket_request`、`answer` 文本走助理备注，绝不以属主身份落单/留注；④ `session read` / `session prompt` 对 `personal-assistant` 与非本队会话强制拒绝，`session prompt` 必填 `request_id`（复用 `PromptIdempotency`）与理由且不得标为 `inputKind: 'owner'`。 | `{ ok: false, code: 'not-in-scope' }` 或 `{ ok: false, code: 'not-team' }` |
 | **3. `api` 窄白名单** | `command: "api"` 仅允许调用本队作用域内的 `GET` 只读路径及 `apiWriteAllow` 显式列出的同队已注册 user 写路径；**永久拒绝** `/__dsh_a2a/owner-delegates*`、`/__dsh_a2a/node-ops*`、`/__dsh_a2a/admin*`、`/__dsh_a2a/canvas*`、`/__dsh_a2a/superagent/deliverables*`、`/__dsh_a2a/superagent/builder*`、以及带路径穿越（`..`、`%2e`）或未规范化的路径。 | `{ ok: false, code: 'api-not-allowed' }` |
+
+> **`api` 写路径用正向清单（5a 评审定）**：`apiWriteAllow` 只收代码里登记过的写路径（`src/superagent/host/assistant-scope.ts` 的 `ASSISTANT_API_WRITE_ROUTES`），不在清单里的一律拒；清单只在评审通过后逐条增加。当前一条都没有登记：经 `a2a_user api` 发出的写请求会以属主身份落到属主的路由上，没有哪条路径已被证明在助理的范围之内，所以 `apiWriteAllow` 暂时什么也收不到。上表的永久拒绝改按前缀匹配并补全（含 `owner-settings`、`fleet-canvas-op`、整个 `superagent*`、`user/session/stop|release`），作为清单之外的第二道防线：登记了也不能落在这些前缀下。
 
 > **与 G4（工作台属主操作 `workbench-market#1063`）的边界**：本切片不包含工作台侧写入能力；待 `workbench-market#1063` 属主令牌上线后，作为独立后续切片挂入，默认关闭且由属主单独开启。
 

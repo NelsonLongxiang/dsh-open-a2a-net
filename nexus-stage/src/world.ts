@@ -70,8 +70,7 @@ const FRAME_PAD_BOTTOM = 24
 /**
  * First-run seats grouped by team: each team's home members fill a small
  * grid (2–3 columns), clusters sit side by side with a 64px gutter and wrap
- * every four teams; members with no canvas team (declared roster teams
- * only) form a trailing cluster. Hash ring seats ignored teams, so the
+ * every four teams; members with no canvas team form a trailing cluster. Hash ring seats ignored teams, so the
  * frames derived from scattered members nested inside each other and their
  * centered titles printed on top of one another. A row also wraps before it
  * outgrows `maxRowW` (the board width), so a portrait phone stacks teams
@@ -155,7 +154,7 @@ export function planSeatClear(sid: string, occupied: ReadonlyArray<{ readonly x:
 /** Minimal session row shape the model needs (topology.SessionRow satisfies it). */
 export interface SessionLite {
   memberRef?: string
-  id: string; label: string; team: string; name?: string; description?: string; joined: boolean; live?: boolean; teams?: readonly string[]
+  id: string; label: string; team: string; name?: string; description?: string; joined: boolean; live?: boolean
   /** Live local sessions only: mid-turn ('running') or idle, and how many receipt-owing tasks wait on it. */
   status?: 'running' | 'idle'; queued?: number
 }
@@ -193,9 +192,6 @@ export interface WorldNode {
   remoteHandle?: string
   /** Reachability score from a2a_probe (peers only). */
   score?: number
-  /** Declared roster teams (a2a/teams.json) — the network-declaration half
-   *  of "teamed"; canvas memberships are the visual half. Peers: never. */
-  teams?: readonly string[]
   memberships: ReadonlyArray<Membership>
 }
 

@@ -35,12 +35,10 @@ describe('applyOwnerSettings', () => {
     expect(warn).toHaveBeenCalledOnce()
     expect(JSON.stringify(warn.mock.calls)).not.toContain('hidden')
   })
-  it('rewrites the three keys inside the existing a2a config block, foreign lines verbatim', () => {
+  it('rewrites its keys inside the existing a2a config block, foreign lines verbatim', () => {
     const { yaml, restartNeeded } = applyOwnerSettings(EXISTING, {
-      teamJoinAllowlist: ['dsh/review-gate', "dsh/owner's-team"],
       teamScope: false,
     })
-    expect(yaml).toContain("teamJoinAllowlist: ['dsh/review-gate', 'dsh/owner''s-team']")
     expect(yaml).toContain('teamScope: false')
     expect(yaml).toContain('wakeJoinedOnBoot: true')
     expect(yaml).toContain("peers: [ 'http://10.20.30.11:13080' ]")
@@ -74,9 +72,12 @@ describe('applyOwnerSettings', () => {
     expect(yaml).toContain('teamScope: true')
   })
 
-  it('empty allowlist writes the empty literal (deny-all, the S3 floor)', () => {
-    const { yaml } = applyOwnerSettings(EXISTING, { teamJoinAllowlist: [] })
-    expect(yaml).toContain('teamJoinAllowlist: []')
+  it('the retired teamJoinAllowlist is no settings key: a line an old host still has stays as it was (#282)', () => {
+    const old = "- id: a2a\n  config:\n    teamJoinAllowlist: ['dsh/old']\n    announce: false\n"
+    const { yaml } = applyOwnerSettings(old, { announce: true, teamJoinAllowlist: ['dsh/new'] } as never)
+    expect(yaml).toContain("teamJoinAllowlist: ['dsh/old']")
+    expect(yaml).not.toContain('dsh/new')
+    expect(yaml).toContain('announce: true')
   })
 
   it('a quoted-id entry form is found too', () => {

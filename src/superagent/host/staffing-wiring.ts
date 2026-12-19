@@ -3,7 +3,8 @@
  * (#570 line ratchet). A team is named by its id; the primary team (id '') is named `primary`.
  * @module @nelsonlongxiang/dsh-open-a2a-net/superagent/host/staffing-wiring
  */
-import { StaffingExecutor, type StaffingTeam } from './staffing.ts'
+import { StaffingExecutor, type StaffingEntry, type StaffingTeam } from './staffing.ts'
+import type { BlueprintHistoryAttribution } from './blueprint-audit.ts'
 import type { SuperagentHost } from './index.ts'
 import type { SuperagentTeams } from './teams.ts'
 import { isRemoteMemberRef, type CanvasStore } from '../../canvas-store.ts'
@@ -30,6 +31,8 @@ export interface StaffingWiring {
   /** #856: whether a CLI handle is deposited locally on this host (local deposits are never registered as external requesters). */
   readonly cliDeposited?: (handle: string) => boolean
   /** #808 P2: the DSH home whose cordis.patch.yml holds the home-layer a2a config, and the running a2a config. */
+  /** #838 E: this host's id (`<team>@<fingerprint>`) for a blueprint's `targetHost`. */
+  readonly hostId?: () => string
   readonly a2aHome?: string
   /** #808 P3: session joins and seat names, from the host (the join/leave routes' and the owner panel's own steps). */
   readonly sessionOps?: { join(id: string): { ok: true } | { ok: false; error: string }; leave(id: string): boolean; joined(id: string): boolean }
@@ -40,6 +43,12 @@ export interface StaffingWiring {
   readonly teamCanvasRefusal: (canvas: string, member: string) => string | undefined
   readonly revokeCanvasMember: (id: string, reason: 'remove', name: string) => boolean
   readonly logger: { info(format: string, ...args: unknown[]): void; warn(format: string, ...args: unknown[]): void }
+  /** #903 P1: passed straight to the executor; called once a blueprint is withdrawn and that is saved. */
+  readonly onWithdrawn?: (id: string, reason?: string) => void
+  /** #903 (3): passed straight to the executor; called once a change is refused or has run. */
+  readonly onEnded?: (id: string, state: string) => void
+  /** #903 B7: delegate request thread + pass-review attribution for ruleset history lines. */
+  readonly blueprintAttribution?: (entry: StaffingEntry) => BlueprintHistoryAttribution | undefined
 }
 
 const idOfRef = (ref: string): string => ref === 'primary' ? '' : ref
@@ -52,10 +61,14 @@ export function createStaffing(w: StaffingWiring): StaffingExecutor {
     memberOfSeat: seatId => team.named.memberOfSeat(seatId),
     ticketOf: session => team.executor.ticketsOf(session)[0],
     proposeStaffingCard: (changeId, question, reason, level) => team.proposeStaffingCard(changeId, question, reason, level),
+    withdrawStaffingCard: cardId => { team.withdrawStaffingCard(cardId) },
     ruleRevision: scope => team.ruleChanges.revision(scope as never),
     recordRuleChange: (scope, change) => { team.ruleChanges.applied(scope as never, { at: new Date().toISOString(), by: change.by, reason: change.reason }) },
   })
   return new StaffingExecutor({
+    onWithdrawn: w.onWithdrawn,
+    onEnded: w.onEnded,
+    blueprintAttribution: w.blueprintAttribution,
     path: w.path,
     now: () => new Date().toISOString(),
     logger: w.logger,
@@ -99,6 +112,7 @@ export function createStaffing(w: StaffingWiring): StaffingExecutor {
       return w.canvasStore.removeRequester(name, handle)
     },
     canvasRequesters: name => w.canvasStore.requestersOf(name),
+    ...(w.hostId !== undefined ? { hostId: w.hostId } : {}),
     ...(w.a2aHome !== undefined && w.a2aConfig !== undefined ? networkDeps(w.a2aHome, w.a2aConfig) : {}),
     ...(w.sessionOps !== undefined ? { sessionJoin: w.sessionOps.join, sessionLeave: w.sessionOps.leave, sessionJoined: w.sessionOps.joined } : {}),
     ...(w.seatNames !== undefined ? { seatNamesRead: w.seatNames.read, seatNamesWrite: w.seatNames.write } : {}),
@@ -142,7 +156,7 @@ export function networkDeps(home: string, running: Readonly<Record<string, unkno
   }
 }
 
-/** #817 R1: teamScope as the host reads it (src/index.ts): unset means the two halves, which default to on. */
+/** #817 R1: teamScope as the host reads it (src/index.ts): unset defaults to on (#282 T2: the legacy per-half keys are gone). */
 export function effectiveTeamScope(at: Readonly<Record<string, unknown>>): boolean {
-  return at.teamScope !== undefined ? at.teamScope === true : at.teamScopeRouting !== false && at.teamScopeInfo !== false
+  return at.teamScope !== undefined ? at.teamScope === true : true
 }

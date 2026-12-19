@@ -18,8 +18,11 @@ export function cliHomeChoices(handle: string, candidates: readonly CliHomeCandi
   if (locallyHeld) return { homes: [], unreadable: 0, held: true }
   const homes = new Set<string>()
   for (const row of candidates) {
-    if (!row.linked || !row.card?.sessionTeams?.some(t => t.team === handle)) continue
-    try { homes.add(new URL(row.url).origin) } catch { /* not a host card URL */ }
+    if (!row.linked || !row.card?.sessionTeams?.some(t => t.team === handle && t.offline !== true)) continue
+    try {
+      const url = new URL(row.url)
+      if ((url.protocol === 'http:' || url.protocol === 'https:') && !url.username && !url.password) homes.add(url.origin)
+    } catch { /* not a host card URL */ }
   }
   return { homes: [...homes], unreadable: candidates.filter(row => row.card === undefined).length }
 }

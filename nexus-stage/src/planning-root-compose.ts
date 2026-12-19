@@ -30,7 +30,6 @@ export interface ComposeFrame {
   readonly ref?: string
   readonly superagentTeam?: boolean
   readonly root?: boolean
-  readonly roster?: boolean
   /** The owning peer of a mirror frame, and whether its card was missed on the last read. */
   readonly peer?: string
   readonly unreachable?: boolean
@@ -45,7 +44,7 @@ export function rootJoinRefusal(rootName: string, frameName: string, facts: Fact
   const frame = frameFacts(frameName, facts)
   if (frame === undefined) return '团队已不在画布上，请刷新后重选'
   if (frameName === rootName) return '团队不能加入自己'
-  const verdict = dropRefusal(root, { name: frameName, root: frame.root, superagent: frame.superagentTeam === true && frame.roster !== true })
+  const verdict = dropRefusal(root, { name: frameName, root: frame.root, superagent: frame.superagentTeam === true })
   if (!verdict.ok) return verdict.reason
   if (frame.ref === undefined || frame.ref === '') return '团队没有画布地址，请刷新或升级对端后重选'
   if (frame.unreachable === true) return '团队所在主机暂不可达，等它恢复后再加入'
@@ -58,7 +57,7 @@ export function rootJoinRefusal(rootName: string, frameName: string, facts: Fact
 /** The frame facts for a frame name: this host's team wins over a peer's team of the same name (as the board draws it). */
 export function frameFacts(name: string, facts: Facts): ComposeFrame | undefined {
   const local = facts.teams.find(t => t.name === name)
-  if (local !== undefined) return { name, ...(local.id !== undefined ? { ref: local.id } : {}), ...(local.superagentTeam === true ? { superagentTeam: true } : {}), ...(local.root === true ? { root: true } : {}), ...(local.kind === 'roster' ? { roster: true } : {}) }
+  if (local !== undefined) return { name, ...(local.id !== undefined ? { ref: local.id } : {}), ...(local.superagentTeam === true ? { superagentTeam: true } : {}), ...(local.root === true ? { root: true } : {}) }
   for (const row of facts.peerOrg ?? []) {
     const org = row.org.find(t => t.name === name)
     if (org !== undefined) return { name, peer: row.url, ...(org.id !== undefined && org.id !== '' ? { ref: org.id } : {}), ...(org.superagentTeam === true ? { superagentTeam: true } : {}), ...(org.root === true ? { root: true } : {}), ...(row.unreachable === true ? { unreachable: true } : {}) }
@@ -72,7 +71,7 @@ export type ComposeCheck =
 
 /**
  * Whether the selected frames can become one root's children, before any write: at least two, each a superagent team
- * taking requests (not a roster, not a root, not already a child of a root here), on a reachable host, with its own
+ * taking requests (not a root, not already a child of a root here), on a reachable host, with its own
  * canvas address, and no two the same team. The first problem is the answer, with the frame it concerns.
  */
 export function canCompose(selected: readonly string[], facts: Facts): ComposeCheck {
@@ -83,7 +82,7 @@ export function canCompose(selected: readonly string[], facts: Facts): ComposeCh
     const frame = frameFacts(name, facts)
     if (frame === undefined) return { ok: false, frame: name, reason: `「${name}」已不在画布上：刷新后重选` }
     if (frame.root === true) return { ok: false, frame: name, reason: `「${name}」已是 root 团队（root 只有一层）：取消选中它` }
-    if (frame.roster === true || frame.superagentTeam !== true) return { ok: false, frame: name, reason: `「${name}」不是接单的 superagent 团队：先在团队页绑定它并打开 A2A 来源，或取消选中它` }
+    if (frame.superagentTeam !== true) return { ok: false, frame: name, reason: `「${name}」不是接单的 superagent 团队：先在团队页绑定它并打开 A2A 来源，或取消选中它` }
     if (frame.unreachable === true) return { ok: false, frame: name, reason: `「${name}」所在主机暂不可达：等它恢复后再组成` }
     if (frame.ref === undefined) return { ok: false, frame: name, reason: `「${name}」没有画布地址（对端版本较旧）：升级对端后再选` }
     const owner = roots.find(root => root.children?.some(child => child.ref === frame.ref) === true)
@@ -102,7 +101,7 @@ export function canCompose(selected: readonly string[], facts: Facts): ComposeCh
  */
 export function routerCandidates(sessions: ReadonlyArray<PlanningSession>, teams: ReadonlyArray<PlanningTeam>): PlanningSession[] {
   const seated = new Set(teams.flatMap(t => t.members.map(m => m.id)))
-  return sessions.filter(s => s.joined && s.live !== false && !s.id.startsWith('peer-') && !s.id.startsWith('member-') && (s.preset === undefined || s.preset === ROUTER_PRESET) && !seated.has(s.id) && (s.teams?.length ?? 0) === 0)
+  return sessions.filter(s => s.joined && s.live !== false && !s.id.startsWith('peer-') && !s.id.startsWith('member-') && (s.preset === undefined || s.preset === ROUTER_PRESET) && !seated.has(s.id))
 }
 
 export type StepName = 'create' | 'set-root' | 'add-router' | 'register' | 'add-team'
@@ -208,7 +207,7 @@ export interface RootCompose {
   /** Open the dialog for ≥2 selected frames; false (nothing opened) for fewer, so 建队 falls back to a session team. */
   open(selected: readonly string[]): boolean
   isOpen(): boolean
-  /** The frame menu's 「加入 root「R」」 items for a frame (none for a root, a roster or a frame with no address). */
+  /** The frame menu's 「加入 root「R」」 items for a frame (none for a root or a frame with no address). */
   menuItems(frame: string, item: (label: string, enabled: boolean, onPick: () => void) => HTMLButtonElement): HTMLButtonElement[]
   /** The pointer and native-drop paths use the same checked join as the frame menu. */
   join(root: string, frame: string): Promise<{ ok: boolean; error?: string }>
@@ -357,7 +356,7 @@ export function createRootCompose(d: RootComposeDeps): RootCompose {
 
   function menuItems(frame: string, item: (label: string, enabled: boolean, onPick: () => void) => HTMLButtonElement): HTMLButtonElement[] {
     const self = frameFacts(frame, facts)
-    if (d.io === undefined || self === undefined || self.root === true || self.roster === true || self.ref === undefined) return []
+    if (d.io === undefined || self === undefined || self.root === true || self.ref === undefined) return []
     const ref = self.ref
     return facts.teams.filter(t => t.root === true && t.name !== frame).map((root) => {
       const reason = refusal(root.name, frame)
