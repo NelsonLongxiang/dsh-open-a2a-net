@@ -166,7 +166,8 @@ import { hostDiffWiring } from './superagent/host/builder-diff-state.ts'
 import { BuilderRegistry } from './superagent/host/builder-registry.ts'; import { BLUEPRINT_REVIEW_TTL_MS, BuilderRequestStore, buildBlueprintView, delegateRequestIdFrom } from './superagent/host/builder-requests.ts'; import { BlueprintCardLedger, BlueprintCards } from './superagent/host/blueprint-card.ts'
 import { formatBlueprintCardState } from './superagent/host/blueprint-audit.ts'; import { readSeatStatus, lastTurnReason, seatQueuesOf } from './user-sessions.ts'
 import { collectMemberSessionResetReading, createCachedMemberSessionResetReader, INPLACE_RESET_PACKAGE, INPLACE_RESET_SERVICE, MEMBER_SESSION_RESET_SWEEP_INTERVAL_MS, MemberSessionResetRunner } from './superagent/host/member-session-reset.ts'
-import { collectIdleUnloadMembers, IDLE_UNLOAD_PREWARM_TIMEOUT_MS, IDLE_UNLOAD_SWEEP_INTERVAL_MS, idleUnloadEnabled, idleUnloadThresholdMs, releaseIdleRuntime, runIdleUnloadSweep } from './superagent/host/member-idle-unload.ts'
+import { collectIdleUnloadMembers, deliverToMember, IDLE_UNLOAD_RESUME_TIMEOUT_MS, IDLE_UNLOAD_SWEEP_INTERVAL_MS,
+  releaseMemberRuntime, resumeReleasedMember, idleUnloadEnabled, idleUnloadThresholdMs, releaseIdleRuntime, runIdleUnloadSweep } from './superagent/host/member-idle-unload.ts'
 import { symbols as cordisSymbols } from '@deepseek-ai/cordis'
 import { registerBuilderFace } from './faces/builder.ts'
 import { registerConsentFace } from './faces/consent.ts'
@@ -1939,12 +1940,22 @@ export function apply(ctx: Context, bootConfig: Config): void {
   }
 
   /**
+   * #1488: members whose runtime is being unloaded right now. `deliverableNode` hands out nothing
+   * for them: the host still answers with the disposing agent and drops its inbox.
+   */
+  const unloading = new Set<string>()
+
+  /**
    * #1291: a session's node when it may be handed something. An archived session's node can stay mounted until the next
    * state read; the host accepts a message for it and then refuses the turn, so nothing is handed to it.
    */
   function deliverableNode(id: string): Agent | undefined {
     remountRestored()
     syncJoinedFromDisk()
+    // #1488: while the runtime is being unloaded the registry still answers with the disposing
+    // agent, whose inbox is dropped — it may not be handed anything. `undefined` sends every caller
+    // down its own cold path, which waits on the held slot and takes the resumed runtime instead.
+    if (unloading.has(id)) return undefined
     // #1408: a joined seat that is running without its node takes the handover too.
     if (!sessionNodes.has(id) && liveRoots.has(id)) syncJoinedLiveRoots(id)
     return archivedSessionFilter()?.(id) === true ? undefined : sessionNodes.get(id)
@@ -2700,47 +2711,21 @@ export function apply(ctx: Context, bootConfig: Config): void {
             } catch { return undefined }
           },
         }),
-        release: async id => {
-          // #1488: the host keeps answering `agents.get(id)` with the disposing agent until teardown
-          // ends, and its inbox is dropped. Hold the wake slot for the whole release so any turn that
-          // arrives meanwhile waits, instead of being accepted into a loop that is going away.
-          let outcome: { ok: boolean; reason?: string } = { ok: false, reason: 'changed' }
-          try {
-            await wakeCoordinator.holdDuring(id, async () => {
-              const before = memberResetLiveSessionOf(id) as Agent | undefined
-              if (before === undefined || before.status !== 'idle') return false
-              const events = sessionEventsOf(before).length
-              const queues = seatQueuesOf(before)
-              if (queues === undefined || queues.queued > 0 || queues.steered > 0) { outcome = { ok: false, reason: 'queue-non-empty' }; return false }
-              const released = await releaseIdleRuntime(ctx, cordisSymbols, String(SessionId(id)))
-              if (!released.ok) { outcome = released; return false }
-              sessionNodes.delete(id)
-              liveRoots.delete(id)
-              if (events < 1 || memberResetLiveSessionOf(id) !== undefined) {
-                outcome = { ok: false, reason: memberResetLiveSessionOf(id) !== undefined ? 'still-loaded' : 'events-unknown' }
-                return false
-              }
-              outcome = { ok: true }
-              return true
-            }, async released => {
-              // resolve-or-resume answers with the live agent when nothing was released, and resumes
-              // the session when the runtime was just unloaded: a wake held during the release gets a
-              // live agent either way, and the member is warm for the assignment that follows.
-              const face = wakeFace()
-              if (face === undefined) throw new Error('sessionController unavailable')
-              const result = await Promise.race([
-                face.resolveAgent(SessionId(id)),
-                new Promise<undefined>(resolve => { const timer = setTimeout(() => resolve(undefined), IDLE_UNLOAD_PREWARM_TIMEOUT_MS); timer.unref?.() }),
-              ])
-              if (result?.agent === undefined) throw new Error(result?.error?.message ?? 'resume after idle unload did not return an agent')
-              return result.agent
-            })
-          } catch (error) {
-            logger.info('a2a: idle unload of %s did not complete: %s', id, String((error as Error)?.message ?? error))
-            return { ok: false, reason: 'hold-failed' }
-          }
-          return outcome
-        },
+        // #1488: the wake slot is held for the whole release, and the resume is owed only to a wake
+        // or delivery that actually waited — with nobody waiting the member stays released. The
+        // real-host probe runs this same function.
+        release: id => releaseMemberRuntime({
+          coordinator: wakeCoordinator,
+          nodeOf: id => memberResetLiveSessionOf(id) as Agent | undefined,
+          isIdle: agent => agent.status === 'idle',
+          eventsOf: agent => sessionEventCountOf(agent),
+          seatQueues: seatQueuesOf,
+          unloading,
+          forget: memberId => { sessionNodes.delete(memberId); liveRoots.delete(memberId) },
+          releaseIdleRuntime: memberId => releaseIdleRuntime(ctx, cordisSymbols, memberId),
+          resume: memberId => resumeReleasedMember(wakeFace(), SessionId(memberId), IDLE_UNLOAD_RESUME_TIMEOUT_MS),
+          log: message => logger.info('a2a: %s', message),
+        }, id),
         log: message => logger.info('a2a: %s', message),
       })
     }
@@ -3113,7 +3098,21 @@ export function apply(ctx: Context, bootConfig: Config): void {
     teamRoleResident: teamRoleResidentProbe(() => teamRoleResolver),
     onTeamRoleFallback: () => { teamRoleResolver?.recordFallback() },
     structuredConsent, consentGate,
-    deliverToSession: (id, text, _meta, options) => { const agent = deliverableNode(id); if (agent === undefined) { wakeForHandover(id); return false } let messageId: string | undefined; followupDelivery.deliver(agent, text, config.team, undefined, undefined, undefined, true, mid => { messageId = mid }, options?.oncePending === true); return messageId !== undefined ? { ok: true, messageId } : true },
+    // #1488: the host keeps answering with the disposing agent while a member's runtime is being
+    // unloaded, and drops its inbox — a turn taken now would be accepted and never run. The shared
+    // path keeps such a turn and puts it on the resumed runtime; the real-host probe runs that same
+    // function.
+    deliverToSession: (id, text, _meta, options) => deliverToMember({
+      coordinator: wakeCoordinator,
+      deliver: agent => {
+        let messageId: string | undefined
+        followupDelivery.deliver(agent, text, config.team, undefined, undefined, undefined, true, mid => { messageId = mid }, options?.oncePending === true)
+        return messageId !== undefined ? { ok: true, messageId } : true
+      },
+      nodeOf: deliverableNode,
+      wake: materializeOnce,
+      wakeForHandover,
+    }, id, text),
     peerTeamAddress: canvas => canvasTeamOf(canvas) + '@' + ownCanvasFingerprint,
     peerHostMatches: async (url, key) => (await fetchPeerCard(url))?.publicKey === key,
     // Both roots use this host's filesystem. Remote members have no shared-files authority.

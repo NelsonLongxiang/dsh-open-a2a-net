@@ -1,8 +1,10 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import {
   DEFAULT_IDLE_UNLOAD_HOURS, IDLE_UNLOAD_SWITCH, findLifecycleDispose, idleUnloadEnabled, idleUnloadThresholdMs,
-  lastActivityMs, releaseIdleRuntime, runIdleUnloadSweep, unloadBlockers, type IdleUnloadMember,
+  lastActivityMs, releaseIdleRuntime, releaseMemberRuntime, deliverToMember, resumeReleasedMember, runIdleUnloadSweep,
+  unloadBlockers, type IdleUnloadMember,
 } from '../../src/superagent/host/member-idle-unload.ts'
+import { WakeCoordinator } from '../../src/wake-guard.ts'
 
 const HOUR = 60 * 60 * 1000
 const now = 10_000 * HOUR
@@ -114,5 +116,137 @@ describe('member idle unload', () => {
       release: async () => { throw new Error('must not release') },
     })
     expect(off.unloaded).toEqual([])
+  })
+})
+
+// #1488 review round 2. The real coordinator, not a startMaterialize stub: the blocker was that the
+// member delivery path (deliverToSession and friends) resolved a live node itself and never went
+// through the held slot, so the round-1 tests — which only exercised enqueue — could not see it.
+describe('#1488 idle unload: the member delivery path waits on the held slot', () => {
+  interface Node { readonly name: string }
+
+  function harness() {
+    const nodes = new Map<string, Node>()
+    const unloading = new Set<string>()
+    const delivered: { node: string; text: string; at: number }[] = []
+    const log: string[] = []
+    let clock = 0
+    const coordinator = new WakeCoordinator<Node>({
+      config: () => ({}), readRssBytes: () => 0, readLogSizeBytes: () => 0,
+      startMaterialize: () => { log.push('materialize'); return Promise.resolve({ name: 'woken' }) },
+    })
+    const releaseDeps = {
+      coordinator,
+      nodeOf: id => nodes.get(id),
+      isIdle: () => true,
+      eventsOf: () => 3,
+      seatQueues: () => ({ queued: 0, steered: 0 }),
+      unloading,
+      forget: id => { nodes.delete(id) },
+      releaseIdleRuntime: async id => { nodes.delete(id); return { ok: true as const } },
+      resume: async () => ({ name: 'resumed' }),
+      log: message => { log.push(message) },
+    }
+    const deliver = (node: Node, text: string) => { delivered.push({ node: node.name, text, at: clock }); return true }
+    const deliverDeps = {
+      coordinator,
+      deliver,
+      // What deliverableNode does: a member being unloaded is handed out to nobody.
+      nodeOf: (id: string) => (unloading.has(id) ? undefined : nodes.get(id)),
+      wake: () => coordinator.enqueue('m', 'route', 'foreground'),
+      wakeForHandover: () => { log.push('wakeForHandover'); return 'started' },
+    }
+    return { nodes, unloading, delivered, log, coordinator, releaseDeps, deliverDeps, tick: () => { clock += 1 } }
+  }
+
+  it('a delivery that lands during the release is not taken; it is put on the resumed runtime afterwards', async () => {
+    const h = harness()
+    h.nodes.set('m', { name: 'before' })
+    let finishTeardown: (ok: boolean) => void = () => {}
+    const realRelease = h.releaseDeps.releaseIdleRuntime
+    h.releaseDeps.releaseIdleRuntime = async id => { await new Promise<void>(r => { finishTeardown = () => r() }); return realRelease(id) }
+    const turning = releaseMemberRuntime(h.releaseDeps, 'm')
+    while (h.unloading.size === 0) await new Promise<void>(r => setImmediate(r))
+    // Mid-release: the registry still answers with the disposing node, the slot is held.
+    expect(h.nodes.get('m')).toBeDefined()
+    expect(h.coordinator.hasInFlight('m')).toBe(true)
+    h.tick()
+    const taken = deliverToMember(h.deliverDeps, 'm', 'turn during unload')
+    expect(taken).toBe(false)
+    expect(h.delivered).toEqual([])
+    finishTeardown(true)
+    await expect(turning).resolves.toMatchObject({ ok: true })
+    await new Promise<void>(r => setImmediate(r))
+    // The waiter owed the resume: exactly the resumed node took the turn, once.
+    expect(h.delivered).toEqual([{ node: 'resumed', text: 'turn during unload', at: 1 }])
+    expect(h.nodes.has('m')).toBe(false)
+    h.coordinator.dispose()
+  })
+
+  it('with nobody waiting the member stays released and the resume is never called', async () => {
+    const h = harness()
+    h.nodes.set('m', { name: 'before' })
+    let resumes = 0
+    h.releaseDeps.resume = async () => { resumes += 1; return { name: 'resumed' } }
+    await expect(releaseMemberRuntime(h.releaseDeps, 'm')).resolves.toMatchObject({ ok: true })
+    await new Promise<void>(r => setImmediate(r))
+    expect(resumes).toBe(0)
+    expect(h.nodes.has('m')).toBe(false)
+    expect(h.coordinator.hasInFlight('m')).toBe(false)
+    expect(h.unloading.size).toBe(0)
+    h.coordinator.dispose()
+  })
+
+  it('after the slot is clear the turn takes the ordinary cold path: node absent, the member is woken for it', async () => {
+    const h = harness()
+    h.nodes.set('m', { name: 'before' })
+    await releaseMemberRuntime(h.releaseDeps, 'm')
+    // Released, slot clear. The node is gone, so this is no longer the held-slot case at all:
+    // the delivery is refused for now and the cold wake is started, exactly as for any absent member.
+    expect(h.coordinator.hasInFlight('m')).toBe(false)
+    expect(deliverToMember(h.deliverDeps, 'm', 'late turn')).toBe(false)
+    expect(h.log).toEqual(['wakeForHandover'])
+    expect(h.delivered).toEqual([])
+    h.coordinator.dispose()
+  })
+
+  it('a delivery that joins in the instant between the release settling and the slot clearing is woken, not dropped', async () => {
+    // The joiner is counted after the release has already read "nobody waited", so it is handed
+    // `undefined`. That turn must still reach a runtime: the ordinary wake takes it.
+    const h = harness()
+    let joined: Promise<Node | undefined> | undefined
+    h.deliverDeps.coordinator = {
+      holdDuring: () => { throw new Error('unused') },
+      inFlightOf: () => { joined ??= Promise.resolve(undefined); return joined },
+    }
+    expect(deliverToMember(h.deliverDeps, 'm', 'turn in the gap')).toBe(false)
+    await vi.waitFor(() => expect(h.delivered).toEqual([{ node: 'woken', text: 'turn in the gap', at: 0 }]))
+    expect(h.log).toEqual(['materialize'])
+    h.coordinator.dispose()
+  })
+
+  it('an ordinary wake already in flight is waited on too: the turn lands on the woken node', async () => {
+    const h = harness()
+    let finishWake: (node: Node) => void = () => {}
+    const slow = new WakeCoordinator<Node>({
+      config: () => ({}), readRssBytes: () => 0, readLogSizeBytes: () => 0,
+      startMaterialize: () => new Promise<Node>(r => { finishWake = r }),
+    })
+    // Someone else's wake is genuinely in flight when the delivery arrives.
+    const other = slow.enqueue('m', 'route', 'background')!
+    expect(slow.hasInFlight('m')).toBe(true)
+    h.deliverDeps.coordinator = slow
+    expect(deliverToMember(h.deliverDeps, 'm', 'turn during wake')).toBe(false)
+    expect(h.delivered).toEqual([])
+    finishWake({ name: 'woken' })
+    await other
+    await vi.waitFor(() => expect(h.delivered).toEqual([{ node: 'woken', text: 'turn during wake', at: 0 }]))
+    slow.dispose()
+  })
+  it('the resume is bounded and reports the host failure instead of hanging a waiter', async () => {
+    await expect(resumeReleasedMember(undefined, 'm', 10)).rejects.toThrow('sessionController unavailable')
+    await expect(resumeReleasedMember({ resolveAgent: async () => ({ error: { message: 'resume refused' } }) }, 'm', 1_000)).rejects.toThrow('resume refused')
+    await expect(resumeReleasedMember({ resolveAgent: () => new Promise(() => {}) }, 'm', 10)).rejects.toThrow('did not return an agent')
+    await expect(resumeReleasedMember({ resolveAgent: async () => ({ agent: { name: 'live' } }) }, 'm', 1_000)).resolves.toEqual({ name: 'live' })
   })
 })

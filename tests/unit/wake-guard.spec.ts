@@ -1113,4 +1113,55 @@ describe('#1488 idle unload holds the wake slot', () => {
       coordinator.dispose()
     }
   })
+
+  // #1488 review round 2, blocker 1: the resume belongs to a waiter. With nobody waiting the runtime
+  // stays released — an unconditional resume reloaded the history right after every unload, gave
+  // the memory back and restarted the idle clock, so the unload achieved nothing.
+  it('does not resume when nobody waited: the runtime stays released', async () => {
+    const runtime = { live: 'agent-before-unload' }
+    const resume = vi.fn(async () => 'resumed-agent')
+    const { coordinator, startMaterialize } = unloadCoordinator(runtime)
+    try {
+      let unloadFinished = false
+      const anyoneWaited = await coordinator.holdDuring('seat', async () => {
+        runtime.live = 'released'
+        unloadFinished = true
+        return true
+      }, resume)
+      expect(unloadFinished).toBe(true)
+      expect(anyoneWaited).toBe(false)
+      expect(resume).toHaveBeenCalledTimes(0)
+      expect(startMaterialize).toHaveBeenCalledTimes(0)
+      // Released and still released: nothing put it back.
+      expect(runtime.live).toBe('released')
+      expect(coordinator.hasInFlight('seat')).toBe(false)
+      expect(coordinator.inFlightOf('seat')).toBeUndefined()
+    } finally {
+      coordinator.dispose()
+    }
+  })
+
+  it('resumes exactly once when a wake waited, and only after the release', async () => {
+    const runtime = { live: 'agent-before-unload' }
+    let finishUnload!: () => void
+    const started = new Promise<void>(resolve => { finishUnload = resolve })
+    const resume = vi.fn(async () => { runtime.live = 'resumed-agent'; return runtime.live })
+    const coordinator = new WakeCoordinator<string>({
+      config: () => ({}),
+      readRssBytes: () => 0,
+      readLogSizeBytes: () => 0,
+      startMaterialize: () => Promise.resolve(runtime.live),
+    })
+    try {
+      const hold = coordinator.holdDuring('seat', async () => { await started; runtime.live = 'released'; return true }, resume)
+      const waiter = coordinator.enqueue('seat', 'route', 'foreground')!
+      expect(resume).toHaveBeenCalledTimes(0)
+      finishUnload()
+      expect(await hold).toBe(true)
+      await expect(waiter).resolves.toBe('resumed-agent')
+      expect(resume).toHaveBeenCalledTimes(1)
+    } finally {
+      coordinator.dispose()
+    }
+  })
 })

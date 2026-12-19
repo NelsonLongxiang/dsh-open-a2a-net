@@ -19,8 +19,8 @@ export const IDLE_UNLOAD_ENV = 'DSH_SUPERAGENT_IDLE_UNLOAD'
 export const DEFAULT_IDLE_UNLOAD_HOURS = 4
 export const IDLE_UNLOAD_MAX_HOURS = 168
 export const IDLE_UNLOAD_SWEEP_INTERVAL_MS = 5 * 60 * 1000
-/** Upper bound on the warm-up resume after a release; a slower resume is left to the next assignment. */
-export const IDLE_UNLOAD_PREWARM_TIMEOUT_MS = 30 * 1000
+/** Upper bound on the resume owed to a wake that waited through a release; a slower one is left to that waiter's own retry. */
+export const IDLE_UNLOAD_RESUME_TIMEOUT_MS = 30 * 1000
 
 export type IdleGoalPhase = 'none' | 'active' | 'paused' | 'blocked' | 'complete' | 'unknown'
 
@@ -158,6 +158,152 @@ export async function releaseIdleRuntime(ctx: IdleRuntimeHost, symbols: { readon
   await found.dispose()
   if (agents?.get?.(id) != null || sessions?.get?.(id) != null) return { ok: false, reason: 'still-resident' }
   return { ok: true }
+}
+
+/**
+ * #1488: what the release path needs from a host-side session holder. All of it is injected, so the
+ * real-host probe runs this very function instead of a copy of it.
+ */
+export interface HeldSlotLike<T> {
+  /** Runs `release` while every wake for `id` waits on it; resolves to whether anyone waited. */
+  holdDuring(id: string, release: () => Promise<boolean>, after: (released: boolean) => Promise<T>): Promise<boolean>
+  /** The slot in flight for `id`, counting the caller as a waiter; `undefined` when none. */
+  inFlightOf(id: string): Promise<T> | undefined
+}
+
+export type ReleaseOutcome = { ok: true } | { ok: false; reason: string; cause?: string }
+
+export interface ReleaseMemberRuntimeDeps<T> {
+  readonly coordinator: HeldSlotLike<T>
+  /** The member's loaded node as the plugin's own registry sees it. */
+  readonly nodeOf: (id: string) => T | undefined
+  /** Whether the node is idle: only an idle runtime may be unloaded. */
+  readonly isIdle: (node: T) => boolean
+  /** How many session events the node holds; `< 1` means unknown. */
+  readonly eventsOf: (node: T) => number
+  readonly seatQueues: (id: string) => { readonly queued: number; readonly steered: number } | undefined
+  /** Members being unloaded right now: nothing may be handed to them meanwhile. */
+  readonly unloading: { add(id: string): void; delete(id: string): void }
+  readonly forget: (id: string) => void
+  readonly releaseIdleRuntime: (id: string) => Promise<ReleaseOutcome>
+  /** The resume owed to a waiter: resolves to the live agent, or rejects. */
+  readonly resume: (id: string) => Promise<T>
+  readonly log?: (message: string) => void
+}
+
+/**
+ * #1488: unload one idle member. The wake slot is held for the whole release, so a wake or a
+ * delivery that arrives meanwhile waits instead of being taken by the disposing agent.
+ *
+ * The resume is owed to a waiter and to nobody else. `coordinator.holdDuring` runs `resume` only
+ * when something actually waited on the slot; with nobody waiting the member stays released. An
+ * unconditional resume here reloaded the whole history right after every unload, gave the memory
+ * back and appended a session event that restarted the idle clock, so the unload achieved nothing.
+ */
+export async function releaseMemberRuntime<T>(deps: ReleaseMemberRuntimeDeps<T>, id: string): Promise<ReleaseOutcome> {
+  let outcome: ReleaseOutcome = { ok: false, reason: 'changed' }
+  try {
+    await deps.coordinator.holdDuring(id, async () => {
+      const before = deps.nodeOf(id)
+      if (before === undefined || !deps.isIdle(before)) return false
+      const events = deps.eventsOf(before)
+      const queues = deps.seatQueues(id)
+      if (queues === undefined || queues.queued > 0 || queues.steered > 0) { outcome = { ok: false, reason: 'queue-non-empty' }; return false }
+      // From here until the teardown returns, the host still answers with the disposing agent and
+      // drops its inbox: nothing may be handed to it, whichever path asks.
+      deps.unloading.add(id)
+      let released: ReleaseOutcome
+      try {
+        released = await deps.releaseIdleRuntime(id)
+      } finally {
+        deps.unloading.delete(id)
+      }
+      if (!released.ok) { outcome = released; return false }
+      deps.forget(id)
+      if (events < 1 || deps.nodeOf(id) !== undefined) {
+        outcome = { ok: false, reason: deps.nodeOf(id) !== undefined ? 'still-loaded' : 'events-unknown' }
+        return false
+      }
+      outcome = { ok: true }
+      return true
+    }, async released => {
+      // Reached only when a wake or delivery waited on this hold. resolve-or-resume answers with the
+      // live agent when nothing was released and resumes the session when the runtime was just
+      // unloaded, so a waiter gets a live agent either way.
+      // The waiter receives exactly what the resume returned: a live agent, never a placeholder.
+      return deps.resume(id)
+    })
+  } catch (error) {
+    const cause = String((error as Error)?.message ?? error)
+    deps.log?.('idle unload of ' + id + ' did not complete: ' + cause)
+    // The cause rides along: a caller that only logs the reason still sees why.
+    return { ok: false, reason: 'hold-failed', cause }
+  }
+  return outcome
+}
+
+export type DeliveryResult = boolean | { ok: true; messageId: string }
+
+/** `deliver` puts the text on the node and is the only place that touches the node's own shape. */
+export interface DeliverToMemberDeps<T> {
+  readonly coordinator: HeldSlotLike<T>
+  /** Puts the text on a node; answers what the host accepted. */
+  readonly deliver: (node: T, text: string) => DeliveryResult
+  /** The member's node when it may be handed something; `undefined` while it is being unloaded. */
+  readonly nodeOf: (id: string) => T | undefined
+  /** Wakes a released member and resolves to its live node. */
+  readonly wake: (id: string) => Promise<T> | undefined
+  /** The cold-path nudge used when the node is simply absent. */
+  readonly wakeForHandover: (id: string) => unknown
+}
+
+/**
+ * #1488: deliver a turn to a local member. While its runtime is being unloaded the host still
+ * answers with the disposing agent and drops its inbox, so a delivery that took the node would be
+ * accepted and never run. Such a delivery is not taken; the turn is kept and put on the resumed
+ * runtime once the release settles, which is what the caller is told by `false`.
+ */
+export function deliverToMember<T>(deps: DeliverToMemberDeps<T>, id: string, text: string): DeliveryResult {
+  const held = deps.coordinator.inFlightOf(id)
+  if (held !== undefined) {
+    void held.then(
+      (node) => {
+        // The waiter's own runtime: it was resumed for this delivery.
+        if (node !== undefined) { deps.deliver(node, text); return }
+        // Joined after the release had decided nobody was waiting. The slot is clear and the runtime
+        // is released: wake it through the ordinary path and put this very turn on it.
+        const waking = deps.wake(id)
+        if (waking === undefined) return
+        void waking.then((woken) => { deps.deliver(woken, text) }, () => { /* the wake refused: this turn is not accepted, as before */ })
+      },
+      () => { /* the release failed: the runtime is as it was, and the next delivery takes it */ },
+    )
+    return false
+  }
+  const node = deps.nodeOf(id)
+  if (node === undefined) { deps.wakeForHandover(id); return false }
+  return deps.deliver(node, text)
+}
+
+/** The slice of the host's session controller the resume needs. */
+export interface ResumeFace<T> {
+  /** resolve-or-resume: answers the live agent, or a result carrying an error. */
+  resolveAgent(id: unknown): Promise<{ agent?: T; error?: { message?: string } } | undefined>
+}
+
+/**
+ * #1488: the resume owed to a wake or delivery that waited through an idle unload. It is bounded:
+ * a resume slower than `timeoutMs` rejects, and that waiter's own retry takes the next turn. It is
+ * never run to keep a member warm.
+ */
+export async function resumeReleasedMember<T>(face: ResumeFace<T> | undefined, id: unknown, timeoutMs: number): Promise<T> {
+  if (face === undefined) throw new Error('sessionController unavailable')
+  const result = await Promise.race([
+    face.resolveAgent(id),
+    new Promise<undefined>((resolve) => { const timer = setTimeout(() => resolve(undefined), timeoutMs); timer.unref?.() }),
+  ])
+  if (result?.agent === undefined) throw new Error(result?.error?.message ?? 'resume after idle unload did not return an agent')
+  return result.agent
 }
 
 export interface IdleUnloadSweepDeps {

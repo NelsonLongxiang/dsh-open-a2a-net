@@ -307,12 +307,24 @@ interface QueuedWake<T> {
 }
 
 /**
+ * #1488: the slot held across an idle unload. A wake that joins it counts itself in `waiters`;
+ * that count is the only thing that decides whether the held runtime is resumed after the release.
+ */
+interface HeldSlot<T> {
+  waiters: number
+  gate: Promise<boolean>
+  settle: (released: boolean) => void
+  tracked: Promise<T | undefined>
+}
+
+/**
  * Global single-flight wake coordinator enforcing an optional concurrency cap (`0` = unlimited;
  * `>= 1` caps concurrent materializations), foreground-over-background ordering, and pre-launch memory-budget
  * admission re-checks (holding queued requests until RSS recovers instead of dropping them).
  */
 export class WakeCoordinator<T> {
   private readonly inFlight = new Map<string, Promise<T>>()
+  private readonly held = new Map<string, HeldSlot<T>>()
   private readonly active = new Set<string>()
   private readonly queue: QueuedWake<T>[] = []
   private readonly recentBlocked: WakeSkippedRecord[] = []
@@ -374,36 +386,62 @@ export class WakeCoordinator<T> {
   }
 
   /**
-   * #1488: run `release` while every wake for `id` waits on it, then hand the waiters the resumed
-   * runtime. The host keeps answering `agents.get(id)` with the disposing agent until teardown ends
-   * and drops its inbox, so a wake that resolved meanwhile would take the turn down with it.
-   * Same-id wakes share this flight instead of starting their own `startMaterialize`; when the
-   * release settles they resolve to what `after` returns, exactly as a fresh materialization would.
-   * A waiter therefore never receives a half-dead agent or an empty value. Same-id work already in
-   * flight is refused: the caller must have checked `hasInFlight(id)` first.
+   * #1488: the promise a caller waits on when session `id` has a wake in flight — the shared
+   * single-flight wake, or the slot held across an idle unload (`holdDuring`). `undefined` when
+   * nothing is in flight. A delivery path that resolves a live node itself must wait on this before
+   * it takes the node: the host keeps answering `agents.get(id)` with the disposing agent until
+   * teardown ends and drops its inbox.
    */
-  async holdDuring(id: string, release: () => Promise<boolean>, after: (released: boolean) => Promise<T>): Promise<void> {
+  inFlightOf(id: string): Promise<T> | undefined {
+    const existing = this.inFlight.get(id)
+    if (existing === undefined) return undefined
+    const hold = this.held.get(id)
+    if (hold !== undefined) hold.waiters += 1
+    return existing
+  }
+
+  /**
+   * #1488: run `release` while every wake for `id` waits on it. The host keeps answering
+   * `agents.get(id)` with the disposing agent until teardown ends and drops its inbox, so a wake
+   * that resolved meanwhile would take the turn down with it. Same-id wakes share this flight
+   * instead of starting their own `startMaterialize`.
+   *
+   * `after` — the resume — runs **only when at least one wake actually waited** on this hold: a
+   * waiter needs a live runtime, so it is resumed for its sake. With nobody waiting the runtime stays
+   * released. Resuming unconditionally would reload the whole history right after the unload, give
+   * the memory back, and append a session event that restarts the idle clock — the unload would
+   * achieve nothing. Returns whether anyone waited. Same-id work already in flight is refused: the
+   * caller must have checked `hasInFlight(id)` first.
+   */
+  async holdDuring(id: string, release: () => Promise<boolean>, after: (released: boolean) => Promise<T>): Promise<boolean> {
     if (this.inFlight.has(id)) throw new Error(`wake for ${id} already in flight`)
     if (this.disposed) throw new Error('wake coordinator disposed')
-    let settle!: (released: boolean) => void
-    // Waiters see the gate, then a live runtime. They never see the release's own failure: the
-    // caller reports that, and a waiter only needed to wait.
-    const gate = new Promise<boolean>((resolve) => { settle = resolve })
-    const flight = gate.then(released => after(released))
-    const tracked = flight.finally(() => {
+    // The hold record: `enqueue` joining this id finds it and counts itself as a waiter, and that
+    // is the only thing that decides whether a resume happens — no promise-timing race.
+    const hold: HeldSlot<T> = { waiters: 0, settle: () => {}, gate: undefined!, tracked: undefined! }
+    hold.gate = new Promise<boolean>((resolve) => { hold.settle = resolve })
+    const flight = hold.gate.then((released) => {
+      if (hold.waiters === 0) return undefined
+      return after(released)
+    })
+    const tracked: Promise<T | undefined> = flight.finally(() => {
+      if (this.held.get(id) === hold) this.held.delete(id)
       if (this.inFlight.get(id) === tracked) this.inFlight.delete(id)
       this.pump()
     })
-    this.inFlight.set(id, tracked)
+    hold.tracked = tracked
+    this.held.set(id, hold)
+    this.inFlight.set(id, tracked as Promise<T>)
     try {
-      settle(await release())
+      hold.settle(await release())
     } catch (error) {
       // Nothing was released: the runtime is as it was, so waiters take it as it is.
-      settle(false)
+      hold.settle(false)
       await tracked.catch(() => {})
       throw error
     }
     await tracked
+    return hold.waiters > 0
   }
 
   recordBlocked(id: string, path: WakePath, admission: Extract<WakeAdmission, { allow: false }>): WakeSkippedRecord {
@@ -465,6 +503,10 @@ export class WakeCoordinator<T> {
   enqueue(id: string, path: WakePath, priority: WakePriority): Promise<T> | undefined {
     const existing = this.inFlight.get(id)
     if (existing !== undefined) {
+      // #1488: joining a slot held across an idle unload is what a waiter is. The runtime is
+      // resumed for it once the release settles.
+      const hold = this.held.get(id)
+      if (hold !== undefined) hold.waiters += 1
       if (priority === 'foreground') {
         const idx = this.queue.findIndex(item => item.id === id)
         if (idx >= 0 && this.queue[idx]!.priority !== 'foreground') {
