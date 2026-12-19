@@ -299,6 +299,16 @@ Files do not go through session messages: use the file channel below, never JPFI
   or `receipt_for` equals the given ID. The lookup leaves `inbox.cursor` alone.
   An empty array means the retained mailbox has no match. Use this one-shot
   read on its own or with `--json`.
+- `a2a-net receipt-read <task_id> <context_id> <from> [--json]` (#1492) asks the
+  home for the receipt to one task this identity sent, without reading the
+  whole mailbox: the host answers the row whose `receipt_for` is `<task_id>`,
+  from `<from>`, in `<context_id>` — the result when there is one, else the
+  newest acknowledgement or progress step (`{ok:true, receipt:null}` when there
+  is none) — and refuses (403 `cli-receipt-scope`) when the only receipt the
+  ledger accepted (`settlement` settled or held) for that task names another
+  sender or conversation. A row the ledger turned away never refuses the read;
+  read a returned row's `settlement` before acting on it. Signed by the
+  identity; read-only, so `inbox.cursor` and the mailbox stay as they were.
 - A `--sync` route whose reply reached the CLI still gets the target's receipt later. The home keeps it in full but marks it `dup: "sync-answered"`; `inbox` and the hook fold it to one line, and `--json` shows the whole row. Only a reply the target host itself declares final (`reply_final`, sent from 0.6.40) counts — the text of the turn that read the request: a host placeholder such as a flush timeout never does, nor a busy target's other turn, and a target on an older version never sets it, so its receipts arrive unmarked. The mark lives in the home's memory for an hour; after a home restart the receipt arrives unmarked (#298).
 - `inbox --new [--peek]` shows unread mail, oldest first. "Unread" is a local
   cursor (`$A2A_CLI_HOME/inbox.cursor`, tied to the handle) that advances
