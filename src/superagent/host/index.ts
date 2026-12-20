@@ -47,7 +47,7 @@ import { hostPackageDriftDetail } from './host-package-drift.ts'
 import { sessionLogHealthProblems } from './session-log-health.ts'
 import { orphanSubprocessDetail } from './orphan-subprocess.ts'
 import { recentScoreNotes } from './recent-scores.ts'
-import { DeliverableBook, parseDeliverable, type ReadyDelivery, type DeliverableInput, type DeliverableRow, type DeliveryIntegration, type PendingDelivery } from './deliverables.ts'
+import { DeliverableBook, DeliveryLedgerFull, parseDeliverable, type ReadyDelivery, type DeliverableInput, type DeliverableRow, type DeliveryIntegration, type PendingDelivery } from './deliverables.ts'
 import { HealthReminders, HEALTH_TICK_MS, HOLD_IGNORE_MS, HOLD_OTHER_MS, cleanName, type HealthHoldRow, type HealthProblem, type ReceiptUnsettledDedupRow } from './health-reminders.ts'
 import { selfCheckIdle } from '../idle-watch.ts'
 import { buildMemberToolsView, resolveExtraTools, unresolvedExtraToolHealth, type MemberToolsView, type UnresolvedExtraTool } from './extra-tools.ts'
@@ -6627,8 +6627,10 @@ export class SuperagentHost {
       try {
         this.recoverDeliveries()
         intent = this.deliverables.prepare(this.deliveryMetadata(resolvedBinding.ticketId, resolvedBinding.assignmentId, member, input))
-      } catch {
+      } catch (error) {
         rollbackRestartClaim?.()
+        // #1542: a full ledger is not a broken one: say what fills it and who settles each part of it.
+        if (error instanceof DeliveryLedgerFull) return { ok: false, code: 'deliverable-storage', error: this.fullLedgerText() }
         return { ok: false, code: 'deliverable-storage', error: 'delivery ledger unavailable; report not accepted' }
       }
     }
@@ -6828,6 +6830,40 @@ export class SuperagentHost {
         && (i.projected === true ? this.deliverables.pendingFor(i.root).length === 0 : JSON.stringify(this.acceptedDeliveryGroup(i.root)) === JSON.stringify(i.declarations))
     } catch { return false }
   }
+  /**
+   * #1510 item 3: a completed split whose parts' declarations differ, that the router can still integrate (what
+   * `integrateDeliveryResult` takes): no integration yet, its formal result not settled, its parts' declarations the accepted
+   * group. Team health lists each such split as `deliverable-conflict`, and a full ledger counts it as the router's (review
+   * of #1546, round two, S1). Throws when the split's ancestry cannot be read.
+   */
+  private integrableConflict(root: string): { parent: Ticket; group: PendingDelivery[] } | undefined {
+    const parent = this.successfulDeliverySplit(root)
+    const group = parent === undefined || this.deliverables.integration(root) !== undefined || this.deliveryResultSettled(parent) ? undefined : this.acceptedDeliveryGroup(root)
+    return parent === undefined || group === undefined ? undefined : { parent, group }
+  }
+  /** #1542: what fills a full delivery ledger, counted by who settles it (review of #1546, S1). */
+  private fullLedgerText(): string {
+    const roots = this.deliverables.pendingRoots()
+    const integrated = new Set(this.deliverables.integrations().map(i => i.root))
+    const conflicts = new Set(this.deliverables.conflicts().map(c => c.deliverableId))
+    // Only a split team health lists waits for the router; one whose result went out already, or whose ancestry cannot be
+    // read, has no row and nothing the router can do: it stays until retention, as an integrated one does (round two, S1).
+    const listed = (root: string): boolean => { try { return conflicts.has(root) && this.integrableConflict(root) !== undefined } catch { return false } }
+    let open = 0, router = 0, kept = 0
+    for (const root of roots) {
+      const parent = this.store.tickets.get(root)
+      if (integrated.has(root) || parent === undefined) kept++
+      else if (parent.ended === undefined) open++
+      else if (listed(root)) router++
+      else kept++
+    }
+    const causes = [
+      open > 0 ? `${String(open)} wait for their split's parent ticket to complete, as its members complete their parts` : '',
+      router > 0 ? `${String(router)} wait for the router to integrate their completed split (team health lists each such split as deliverable-conflict)` : '',
+      kept > 0 ? `${String(kept)} belong to splits whose result is settled or integrated already, or whose parent is archived, and stay until state retention archives the split` : '',
+    ].filter(cause => cause !== '')
+    return `the delivery ledger is full: ${String(roots.length)} final-delivery declarations wait (${causes.join('; ')}); report not accepted. Report again once some of them are settled`
+  }
   private recoverDeliveries(): void {
     this.deliverables.recover(p => {
       if (this.store.loadError !== undefined) return false
@@ -6836,7 +6872,7 @@ export class SuperagentHost {
       const final = this.store.tickets.get(p.deliverableId)
       if (p.deliverableId !== p.reportingTicket && final?.ended?.outcome !== 'completed' && final?.ended?.outcome !== 'merged') return final?.ended ? null : false
       return true
-    })
+    }, this.store.loadError === undefined)
     this.deliverables.recoverIntegrations(i => this.store.loadError !== undefined ? false : this.store.tickets.get(i.root)?.inputs.some(n => n.kind === 'note' && n.id === 'deliverable-integration:' + i.intentId) !== true ? null : this.acceptedIntegration(i), i => this.integrationDelivered(i))
   }
   private deliveryArtifacts(id: string, messageId: string): Array<{ kind: string; id: string; title?: string }> {
@@ -8430,9 +8466,9 @@ export class SuperagentHost {
     const keepDays = this.d.stateKeepDays
     for (const { deliverableId: root } of this.deliverables.conflicts()) {
       try {
-        const parent = this.successfulDeliverySplit(root)
-        const group = parent === undefined || this.deliverables.integration(root) !== undefined || this.deliveryResultSettled(parent) ? undefined : this.acceptedDeliveryGroup(root)
-        if (parent === undefined || group === undefined) continue
+        const integrable = this.integrableConflict(root)
+        if (integrable === undefined) continue
+        const { parent, group } = integrable
         // A part that follows a pull request declares again on each ready report (review of #1534, round two, B2). The row lists
         // each declaration once, keyed as `declarationConflict` keys them, each part's latest first, and six at most, the most
         // parts a split has, with how many more there are: each item clipped to 80, 40 and 30 characters and the title to 200

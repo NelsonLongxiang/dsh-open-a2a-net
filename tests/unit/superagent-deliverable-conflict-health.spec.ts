@@ -123,7 +123,8 @@ describe('#1510 item 3: a split conflict the router has not integrated is on tea
   it('lists a declaration once when a part declares it again on each ready report while it follows a pull request (review of #1534, round two, B2)', async () => {
     const pr41 = { result: 'PR #41', to: 'owner' }
     const s = await splitOf('sa-conflict-health-again-', [{ member: 'member', declared: [pr41, pr41, pr41] }, { member: 'member-two', declared: { result: 'PR #42', to: 'owner' } }])
-    expect(s.h.deliverables.pendingFor(s.parent)).toHaveLength(4)
+    // Recovery keeps one copy of a repeated declaration (#1542), so three reports of PR #41 hold one slot.
+    expect(s.h.deliverables.pendingFor(s.parent)).toHaveLength(2)
     expect(s.rows()[0]!.detail).toBe('PR #41 → owner（member）; PR #42 → owner（member-two）')
   })
 
