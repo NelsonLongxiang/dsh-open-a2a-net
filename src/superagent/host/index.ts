@@ -2203,7 +2203,10 @@ export class SuperagentHost {
       if (this.store.triggers.get(id) === undefined) continue
       if (accepted.some(d => d.triggerIds.includes(id))) continue
       const prior = this.store.decisions.list().find(d => d.kind === 'ignore' && d.triggerIds.includes(id))
-      if (prior === undefined) {
+      // #1519 item 2: a part request queued again after its ignore (an older host re-evaluated one, or queued it when the owner
+      // took its sender card) waits in an Eval this cleanup holds from the router, so the Eval never ends: decide it again, as
+      // long as that touches no message but this split's part requests.
+      if (prior === undefined || (this.waitingTrigger(id) && this.partsOnlyEval(id, triggers))) {
         const settled = this.engine.decide(id, { kind: 'ignore', reason })
         if (settled.kind !== 'ignore') throw Error('part trigger was not ignored')
       }
@@ -2212,6 +2215,11 @@ export class SuperagentHost {
   }
   /** Whether a trigger is queued on its thread or held by the thread's running evaluation. */
   private waitingTrigger(id: string): boolean { return this.store.threads.active().some(t => t.pending.includes(id) || t.evaluating?.triggerIds.includes(id)) }
+  /** #1519 item 2: whether deciding `id` decides only part requests in `triggers`: it is queued, or held by an Eval of them alone. */
+  private partsOnlyEval(id: string, triggers: readonly string[]): boolean {
+    const held = this.store.threads.active().find(t => t.evaluating?.triggerIds.includes(id) === true)
+    return held?.evaluating?.triggerIds.every(other => triggers.includes(other)) ?? true
+  }
 
   /** Explicit retry only; passes/restart never turn an unknown cleanup into permission to execute. */
   retrySplitCleanup(triggerId: string): Record<string, unknown> | undefined {
