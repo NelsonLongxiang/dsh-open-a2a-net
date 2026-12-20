@@ -188,7 +188,7 @@ describe('#1330 orphaned running ticket', () => {
     try {
       expect(m.h.health()).toContainEqual(expect.objectContaining({ code: 'ticket-orphaned', ticketId: m.ticketId }))
       // Review of #1575, B1: the team page says what the owner's card says, by the ticket's title.
-      expect(m.h.state().health).toContainEqual(expect.objectContaining({ code: 'ticket-orphaned', text: '工单「做事」没有持票席：最近一次派单还在进行，却没有成员在做；在决策卡上选结掉还是保留' }))
+      expect(m.h.state().health).toContainEqual(expect.objectContaining({ code: 'ticket-orphaned', text: '工单「做事」没有持票席：最近一次派单还在进行，却没有成员在做' }))
       m.tick()
       const card = m.h.decisionCards().find(c => c.orphanStop?.ticketId === m.ticketId)!
       expect(card).toMatchObject({ level: 'P0', options: ['结掉', '保留'], orphanStop: { assignmentId: m.assignment.id } })
@@ -224,6 +224,8 @@ describe('#1330 orphaned running ticket', () => {
       m.tick()
       expect(m.h.decisionCards().some(c => c.orphanStop?.ticketId === m.ticketId)).toBe(false)
       expect(m.h.store.tickets.get(m.ticketId)?.ended).toBeUndefined()
+      // Review of #1575, round two: with no card left to choose on, the row still says only what holds.
+      expect(m.h.state().health).toContainEqual(expect.objectContaining({ code: 'ticket-orphaned', text: '工单「做事」没有持票席：最近一次派单还在进行，却没有成员在做' }))
     } finally { await m.h.stop() }
   })
 
