@@ -20,6 +20,7 @@ import {
   executeMemberSessionReset,
   MEMBER_SESSION_RESET_MIN_COOLDOWN_MS,
   MemberSessionResetRunner,
+  RESET_SESSION_HISTORY_CAP,
   type GoalsServiceLike,
   type InplaceResetServiceLike,
   type MemberSessionResetRunnerDeps,
@@ -759,5 +760,32 @@ describe('#990 Slice 2: member session in-place reset execution', () => {
     expect(await queueFilled.runner.runOnce()).toEqual({ ran: false, outcome: 'skipped', reason: 'queue-became-non-empty' })
     expect(queueFilled.sessionResetExecute).not.toHaveBeenCalled()
     expect(queueFilled.runner.status().degraded).toBe(false)
+  })
+
+  it('#990 P5: every sweep caps the reset history, and keeps the reset it just made', async () => {
+    const dir = makeTempDir()
+    const seed = (path: string, count: number): void => writeFileSync(path, JSON.stringify({
+      version: 1, degraded: false, degradedStage: null, degradedReason: null, attemptsTotal: 0, succeededTotal: 0, failedTotal: 0, lastAttempt: null,
+      degradedSessions: [],
+      lastResetAtBySession: Object.fromEntries(Array.from({ length: count }, (_, i) => [`retired-${String(i)}`, NOW - 30 * 24 * HOUR_MS + i])),
+    }))
+
+    // A sweep that resets nothing (the log and the session are under both limits) still caps the history it loaded.
+    const idlePath = join(dir, 'idle-state.json')
+    seed(idlePath, RESET_SESSION_HISTORY_CAP + 10)
+    const idle = makeHarness({ statePath: idlePath, logBytes: 1 * MIB, maxAgeHours: 10_000 })
+    expect(await idle.runner.runOnce()).toEqual({ ran: false, outcome: 'idle', reason: 'no-eligible-candidates' })
+    expect(Object.keys(idle.runner.status().lastResetAtBySession)).toHaveLength(RESET_SESSION_HISTORY_CAP)
+
+    // A reset at the cap keeps its own entry and drops the oldest other one.
+    const fullPath = join(dir, 'full-state.json')
+    seed(fullPath, RESET_SESSION_HISTORY_CAP)
+    const full = makeHarness({ statePath: fullPath, initialGoal: { id: 'goal-old-1', objective: 'Keep backlog green', maxGoalRounds: 128, phase: 'active' } })
+    expect(await full.runner.runOnce()).toMatchObject({ ran: true, outcome: 'succeeded' })
+    const history = full.runner.status().lastResetAtBySession
+    expect(Object.keys(history)).toHaveLength(RESET_SESSION_HISTORY_CAP)
+    expect(history[SESSION_ID]).toBe(new Date(NOW).toISOString())
+    expect(history['retired-0']).toBeUndefined()
+    expect(history['retired-1']).toBeDefined()
   })
 })
