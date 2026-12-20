@@ -11,11 +11,11 @@ import { registerSuperagentTools, splitRequest } from '../../src/superagent/host
 import { configureOwnerDelegates, deliverableScoreProof } from '../../src/superagent/host/owner-proof.ts'
 const caller = 'fixture/0123456789abcdef', task = 'direct-integration-timing-0001', text = 'INTEGRATED delivery'
 afterEach(() => configureOwnerDelegates(undefined))
-async function fixture(alwaysFail = false) {
+async function fixture(alwaysFail = false, members: [string, string] = ['member', 'member']) {
   const home = mkdtempSync(join(tmpdir(), 'delivery-integration-send-'))
   let clock = Date.parse('2026-11-25T00:00:00Z'), attempts = 0, successes = 0
   const calls: string[][] = []
-  const deps = { home, canvasTeam: () => ({ local: ['router', 'member'], remote: [] }),
+  const deps = { home, canvasTeam: () => ({ local: ['router', ...new Set(members)], remote: [] }),
     canvasLabel: () => 'Team', peerTeamAddress: () => 'fixture/canvas/team@01234567',
     homeUrl: () => 'http://127.0.0.1:1', sessionLoaded: () => true, sessionName: (s: string) => s,
     logger: { info() {}, warn() {} }, interval: () => () => {}, deliverToSession: () => true,
@@ -42,18 +42,18 @@ async function fixture(alwaysFail = false) {
     channel: { source: 'a2a', thread: 'a2a:context', address: { caller, task, context: 'context' } }, meta: { proof: 'origin-claim', admission: 'cli-deposit', taskId: task } } as never)
   host.pass()
   const out = splitRequest(host, { trigger_id: 'original-trigger', title: 'two parts', scope: 'two parts', reason: 'explicit split', rules: ['work'], asked: '请分成两项',
-    parts: [{ title: 'A', scope: 'A', member: 'member' }, { title: 'B', scope: 'B', member: 'member' }] }) as { ok: boolean; ticket_id: string; parts: string[] }
+    parts: [{ title: 'A', scope: 'A', member: members[0] }, { title: 'B', scope: 'B', member: members[1] }] }) as { ok: boolean; ticket_id: string; parts: string[] }
   expect(out.ok).toBe(true)
   // One member executes the two parts sequentially; never invent two concurrent bindings for one member.
   for (const [index, child] of out.parts.entries()) {
-    await vi.waitFor(() => { host.pass(); expect(host.executor.bindingFor('member', child)).toBeDefined() })
-    expect(host.report('member', { state: 'ready', summary: 'part ' + index, deliverable: { result: 'part-' + index + '.md', to: 'owner' } }, child)).toMatchObject({ ok: true })
+    await vi.waitFor(() => { host.pass(); expect(host.executor.bindingFor(members[index]!, child)).toBeDefined() })
+    expect(host.report(members[index]!, { state: 'ready', summary: 'part ' + index, deliverable: { result: 'part-' + index + '.md', to: 'owner' } }, child)).toMatchObject({ ok: true })
   }
   host.pass()
   expect(host.store.tickets.get(out.ticket_id)?.ended?.outcome).toBe('completed')
   const tools = new Map<string, { execute(a: unknown, e: unknown): Promise<Record<string, unknown>> }>()
   registerSuperagentTools({ tools: { register: (t: { name: string }) => tools.set(t.name, t as never) } } as never, id => host.roleOf(id) ? host : undefined)
-  expect(await tools.get('superagent_reply')!.execute({ purpose: 'result', ticket_id: out.ticket_id, text, deliverable: { result: 'integrated.md', to: 'owner' } }, { agent: { id: 'router' } })).toMatchObject({ ok: true, integrationPending: true, code: 'integration-result-pending' })
+  expect(await tools.get('superagent_reply')!.execute({ purpose: 'result', ticket_id: out.ticket_id, text, deliverable: { result: 'integrated.md', to: 'owner' } }, { agent: { id: 'router' } })).toMatchObject({ ok: true, integrationPending: true, code: members[0] === members[1] ? 'integration-result-pending' : 'member-attribution-pending' })
   const reply = () => host.store.messages.list().find(r => r.message.ticketId === out.ticket_id && r.message.text === text)!
   const privateState = () => {
     expect(host.deliverableRows()).toEqual([])
@@ -68,6 +68,23 @@ async function fixture(alwaysFail = false) {
     advance: (ms: number) => { clock += ms }, attempts: () => attempts, successes: () => successes }
 }
 describe('integration publication follows its formal result', () => {
+  it('sends the integrated result of a split two members worked on, with no artifact, while its row waits for R5 (#1537)', async () => {
+    const f = await fixture(false, ['member', 'member-two'])
+    f.privateState()
+    await vi.waitFor(() => { f.host.pass(); expect(f.reply().status).toBe('sent') })
+    expect(f.host.a2a.answered(task)).toBe(true)
+    const receipts = f.calls.filter(a => a[0] === 'receipt' && a.at(-1)?.includes(text))
+    expect(receipts).toHaveLength(1)
+    expect(receipts[0]).not.toContain('--artifacts') // no row to point at until R5 approves a mixed-member attribution
+    expect(f.host.integrationProblem(f.root)).toBeUndefined()
+    f.privateState()
+    expect(f.host.deliverables.hasPendingTicket(f.root)).toBe(true)
+    await f.restart()
+    f.host.pass(); await Promise.resolve()
+    expect(f.host.store.messages.list().filter(r => r.message.ticketId === f.root && r.message.text === text)).toHaveLength(1)
+    f.privateState()
+  })
+
   it('stays private after a failed send and restart, retries one root artifact, then allows actual owner scoring', async () => {
     const f = await fixture()
     f.privateState()
