@@ -6894,6 +6894,10 @@ export class SuperagentHost {
       // This callback runs only after sendReply classified a first non-attention formal result.
       // An unrelated reply/fallback cannot borrow the unpublished integration's artifact.
       if (reply?.status === 'pending' && reply.message.id === messageId && row && this.acceptedIntegration(integration)) return [{ kind: 'deliverable', id: row.deliverableId, title: row.result }]
+      // #1537: declarations from several members wait for R5's attribution contract, so there is no row to point at. The
+      // result still goes to the requester, with no artifact; the row stays pending until R5 is approved.
+      if (reply?.status === 'pending' && reply.message.id === messageId && !row && integration.projected !== true
+        && new Set(integration.declarations.map(p => p.memberSession)).size > 1 && this.acceptedIntegration(integration)) return []
       throw Error(this.integrationProblem(id) ?? 'integration attribution is unconfirmed')
     }
     if (!this.deliverables.ready || this.deliverables.hasPendingTicket(id)) throw Error('delivery ledger unconfirmed; receipt retained for retry')
