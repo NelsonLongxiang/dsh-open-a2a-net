@@ -63,7 +63,7 @@ import { TaskLedger, TASK_STALE_TTL_MS, SUMMARY_CAP, ARCHIVE_CAP, archivedEndedB
 import { formatReceipt, holdsRow, parseReceipt, receiptExtras, receiptTaskId, taskIdRefusal } from './receipt.ts'
 import { holdsOpenTicket, readSelfChecks, readSeatNotes } from './superagent/host/self-check-read.ts'
 import { SuperagentHost, workerRemotes } from './superagent/host/index.ts'
-import { ptcGap } from './superagent/ptc.ts'
+import { presentsByMode, ptcGap, SeatRequests } from './superagent/ptc.ts'
 import { auditCallRefs } from './superagent/host/credential-audit.ts'
 import { registerSuperagentTools } from './superagent/host/tools.ts'
 import { ActionJournal } from './superagent/host/action-identity.ts'
@@ -3111,6 +3111,8 @@ export function apply(ctx: Context, bootConfig: Config): void {
     woken: id => { logger.info(`a2a: seat ${id8(id)} woke for a team handover; retrying the team's held work`); for (const team of superagentTeams?.all() ?? []) team.resumeHeld() },
     warn: message => { logger.warn(message) },
   })
+  /** #1529 (review of #1532, B1, S3): each seat's latest request this process built, kept while it is idle-released. */
+  const seatRequests = new SeatRequests()
   const superagentTeams: SuperagentTeams | undefined = config.superagent === true ? new SuperagentTeams({
     home: join(home, 'a2a'), logger, memberAccepting, teamRoleInPrompt: config.superagentTeamRoleInPrompt === true,
     // #1308: the state document's keep window; 0 leaves the document growing as before.
@@ -3197,6 +3199,8 @@ export function apply(ctx: Context, bootConfig: Config): void {
     sessionLogHealth: readSessionLogHealth,
     orphanSubprocess: readOrphanSubprocess,
     codeModeGap: () => ptcGap(ctx.get('tools')),
+    seatRequest: id => seatRequests.read(id, sessionNodes.get(id), idleReleased.has(id), sessionPresetOf(id)),
+    toolsRowMode: () => presentsByMode(ctx.get('tools')),
     yglReady: yglSettled,
     // Owner ruling 2026-11-18: what the team still owes a requester is read from this one ledger (the team identity publishes
     // with --owes, so each request it receives has an inbound row here); its own memory is only the fallback without a row.

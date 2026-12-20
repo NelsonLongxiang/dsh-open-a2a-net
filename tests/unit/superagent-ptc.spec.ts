@@ -9,7 +9,8 @@ import { pathToFileURL } from 'node:url'
 import { homedir } from 'node:os'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
-import { apply, compatiblePtcRuntime, inject, name, ptcGap } from '../../src/superagent/ptc.ts'
+import { apply, compatiblePtcRuntime, inject, name, presentsByMode, ptcGap, requestToolNames, SeatRequests } from '../../src/superagent/ptc.ts'
+import { Session, SessionId } from '@deepseek-ai/dsh-session'
 
 const runtime = () => ({ language: 'typescript', programFormat: 'function-body', retainsState: false, release() {}, resolve() {}, run() {} })
 const flush = () => new Promise<void>(resolve => setImmediate(resolve))
@@ -298,5 +299,88 @@ describe('tools with no code-mode API (#1529)', () => {
       await h.load()
       expect(h.warn).not.toHaveBeenCalled()
     } finally { await h.ctx.fiber.dispose() }
+  })
+})
+
+describe('the tools a session saw on its latest request (#1529)', () => {
+  const agent = (requestHeader?: () => unknown) => ({ session: requestHeader === undefined ? {} : { requestHeader } })
+  it('reads the names from the header, and nothing before a first request or without the fold', () => {
+    expect(requestToolNames(agent(() => ({ config: {}, tools: [{ name: 'bash' }, { name: 'read' }, { name: 7 }] })))).toEqual(['bash', 'read'])
+    expect(requestToolNames(agent(() => ({ config: {} })))).toEqual([])
+    expect(requestToolNames(agent(() => undefined))).toBeUndefined()
+    expect(requestToolNames(agent(() => { throw Error('fold failed') }))).toBeUndefined()
+    expect(requestToolNames(agent())).toBeUndefined()
+    expect(requestToolNames({})).toBeUndefined()
+    expect(requestToolNames(undefined)).toBeUndefined()
+  })
+
+  it("reads a real session's fold of its request/header events, the latest one winning", () => {
+    const session = Session.create(SessionId('session-code0000mode0001'), [], { version: 4, id: 'session-code0000mode0001', createdAt: Date.now(), isSeeded: false } as never)
+    expect(requestToolNames({ session })).toBeUndefined()
+    const schema = (name: string) => ({ name, description: name, parameters: { type: 'object', properties: {} } })
+    session.append('request/header', { header: { config: { provider: 'p', model: 'm' }, tools: [schema('bash'), schema('read')] }, reason: 'initial' } as never)
+    expect(requestToolNames({ session })).toEqual(['bash', 'read'])
+    session.append('request/header', { header: { config: { provider: 'p', model: 'm' }, tools: [schema('run_code')] }, reason: 'change' } as never)
+    expect(requestToolNames({ session })).toEqual(['run_code'])
+  })
+})
+
+describe("each seat's latest request this process built (#1529, review of #1532)", () => {
+  const PRESET = 'superagent-member'
+  const schema = (name: string) => ({ name, description: name, parameters: { type: 'object', properties: {} } })
+  const header = (...names: string[]) => ({ header: { config: { provider: 'p', model: 'm' }, tools: names.map(schema) }, reason: 'initial' }) as never
+  const sessionOf = (id: string, stored: readonly unknown[] = []) => Session.create(SessionId(id), stored as never, { version: 4, id, createdAt: Date.now(), isSeeded: false } as never)
+
+  it("counts a header only from the session's current lifecycle: a restored seat says nothing before its first request since the load", () => {
+    const id = 'session-restored0000000001'
+    const before = sessionOf(id)
+    before.append('request/header', header('bash', 'read'))
+    const loaded = sessionOf(id, before.snapshotEvents())
+    const requests = new SeatRequests()
+    expect(requestToolNames({ session: loaded })).toEqual(['bash', 'read'])
+    expect(requests.read(id, { session: loaded }, false, PRESET)).toBeUndefined()
+    loaded.append('request/header', header('run_code'))
+    expect(requests.read(id, { session: loaded }, false, PRESET)).toEqual({ preset: PRESET, tools: ['run_code'] })
+  })
+
+  it('reads a new session from its first request, and says nothing where the lifecycle offset is missing or unreadable', () => {
+    const requests = new SeatRequests()
+    const fresh = sessionOf('session-fresh000000000001')
+    expect(requests.read('a', { session: fresh }, false, PRESET)).toBeUndefined()
+    fresh.append('request/header', header('bash'))
+    expect(requests.read('a', { session: fresh }, false, PRESET)).toEqual({ preset: PRESET, tools: ['bash'] })
+    const requestHeader = () => ({ config: {}, tools: [{ name: 'bash' }] })
+    expect(requests.read('b', { session: { requestHeader, events: [{ type: 'request/header' }] } }, false, PRESET)).toBeUndefined()
+    const unreadable = { get firstLifecycleSeq(): number { throw Error('state error') }, requestHeader, events: [{ type: 'request/header' }] }
+    expect(requests.read('c', { session: unreadable }, false, PRESET)).toBeUndefined()
+    expect(requests.read('d', { session: { firstLifecycleSeq: 0, requestHeader, events: [{ type: 'request/header' }] } }, false, PRESET)).toEqual({ preset: PRESET, tools: ['bash'] })
+  })
+
+  it('keeps what a seat showed while it is idle-released and from a wake to its first request, and drops it once the seat is gone', () => {
+    const id = 'session-idle00000000000001'
+    const first = sessionOf(id)
+    first.append('request/header', header('bash'))
+    const requests = new SeatRequests()
+    const shown = { preset: PRESET, tools: ['bash'] }
+    expect(requests.read(id, { session: first }, false, PRESET)).toEqual(shown)
+    expect(requests.read(id, undefined, true, undefined)).toEqual(shown)
+    const woken = sessionOf(id, first.snapshotEvents())
+    expect(requests.read(id, { session: woken }, false, PRESET)).toEqual(shown)
+    woken.append('request/header', header('run_code'))
+    expect(requests.read(id, { session: woken }, false, PRESET)).toEqual({ preset: PRESET, tools: ['run_code'] })
+    expect(requests.read(id, undefined, false, undefined)).toBeUndefined()
+    expect(requests.read(id, undefined, true, undefined)).toBeUndefined()
+  })
+})
+
+describe('old tools present each scope by the tools row mode (#1529, review of #1532, S2)', () => {
+  it('holds for presentAs without a seam, and not once the tools have setExecutor or setRoot', () => {
+    const presentAs = () => undefined
+    expect(presentsByMode({ presentAs })).toBe(true)
+    expect(presentsByMode({ presentAs, setExecutor: () => undefined })).toBe(false)
+    expect(presentsByMode({ presentAs, setRoot: () => undefined })).toBe(false)
+    expect(presentsByMode({})).toBe(false)
+    expect(presentsByMode(undefined)).toBe(false)
+    expect(presentsByMode(null)).toBe(false)
   })
 })
