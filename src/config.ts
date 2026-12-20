@@ -5,7 +5,7 @@ import s from '@deepseek-ai/schemastery'
 import { TASK_STALE_TTL_MS } from './task-ledger.ts'
 import { DEFAULT_TARGET_QUEUE_CAP } from './queue-guard.ts'
 import type { SettlementMode } from './task-auth.ts'
-import { computeDefaultWakeMemoryBudgetMiB, type WakeOverLimitPolicy } from './wake-guard.ts'
+import { computeDefaultWakeMemoryBudgetMiB, isSessionWakeExcluded, type WakeOverLimitPolicy } from './wake-guard.ts'
 
 const defaultWakeMemoryBudgetMiB = computeDefaultWakeMemoryBudgetMiB(totalmem(), getHeapStatistics().heap_size_limit)
 
@@ -87,6 +87,13 @@ export interface Config {
   readonly superagentMemberSessionResetLogMiB: number
   /** #990 Slice 1: session age threshold (hours) for member session reset eligibility; 0 disables age trigger. */
   readonly superagentMemberSessionResetMaxAgeHours: number
+  /**
+   * #990 rollback switch for idle-member unload. `false` keeps every loaded member resident.
+   * `DSH_SUPERAGENT_IDLE_UNLOAD=0` forces the same switch off without editing config.
+   */
+  readonly superagentIdleUnload: boolean
+  /** #990: hours a local member must be idle, with no in-flight work, before its runtime is unloaded. Default 4. */
+  readonly superagentIdleUnloadHours: number
   /**
    * #1408: when a team handover (an assignment, an input, a candidate card for a cold router, a remote team's work
    * for a served member) finds the session joined but not loaded, wake it and let the team's retry deliver once it is
@@ -239,7 +246,9 @@ export interface Config {
   /** Backoff ceiling; corrupt-log rows park as needs-repair and never retry. */
   readonly wakeReconcileMaxBackoffMs: number
   /**
-   * #990 / #1410: per-session wake exclude list (exact session IDs or 8-hex short IDs).
+   * #990 / #1410: per-session wake exclude list: exact session IDs, or the short ID the plugin shows (8 hex, compared
+   * without case; for an imported session, `import-<8hex>` or those 8 hex alone), matched by `isSessionWakeExcluded` in
+   * wake-guard.ts. A session whose short ID is not 8 hex can be listed only by its full ID.
    * Listed sessions are never woken by `wakeJoinedOnBoot`, `wakeReconcile`, or on-demand route wake,
    * and do not raise `router-not-loaded` / `member-not-loaded` Superagent health alerts.
    * Empty by default (preserves existing behavior).
@@ -268,7 +277,7 @@ export interface Config {
   readonly wakeMaxConcurrent: number
   /**
    * #990 P1: host memory ceiling in MiB for launching wakes (default `min(40% of host RAM, 75% of V8 heap_size_limit)`, 0 disables).
-   * Admission checks both `process.memoryUsage().rss` against `wakeMemoryBudgetMiB` and `heapUsed + estimated wake expansion`
+   * Admission checks both RSS plus process swap (when available on Linux) against `wakeMemoryBudgetMiB` and `heapUsed + estimated wake expansion`
    * against `min(wakeMemoryBudgetMiB, 85% of V8 heap_size_limit)`.
    */
   readonly wakeMemoryBudgetMiB: number
@@ -403,6 +412,9 @@ export const Config: s<Config> = s.intersect([s.transform<s<ParsedConfig>, Confi
   superagentMemberSessionResetExecute: s.boolean().default(false),
   superagentMemberSessionResetLogMiB: s.union([s.const(0), s.number().min(5)]).default(0),
   superagentMemberSessionResetMaxAgeHours: s.union([s.const(0), s.number().min(1)]).default(0),
+  // #990: unload an idle local member runtime. false is the rollback switch. Hours default to 4 (1..168).
+  superagentIdleUnload: s.boolean().default(true),
+  superagentIdleUnloadHours: s.number().min(1).max(168).default(4),
   // #1408: wake a joined-but-cold seat a team handover finds (opt-in; default off keeps the handover failing as before).
   superagentWakeColdMembers: s.boolean().default(false),
   // #967 S1: on by default; an explicit false keeps the old timestamp gate for one more version.
@@ -537,36 +549,10 @@ export function legacyTeamScopeKeys(raw: unknown): string[] {
   return (['teamScopeRouting', 'teamScopeInfo'] as const).filter((k) => o[k] !== undefined)
 }
 
-const WAKE_EXCLUDE_SHORT_HEX_RE = /^[0-9a-f]{8}$/i
-const WAKE_EXCLUDE_IMPORT_HEX_RE = /^import-[0-9a-f]{8}$/i
-
-function wakeExcludeShortIds(sessionId: string): readonly string[] {
-  const bare = sessionId.replace(/^session-/, '')
-  const imported = bare.match(/^import-([0-9a-fA-F]+)/)
-  const out: string[] = []
-  if (imported !== null) {
-    const short = imported[1]!.slice(0, 8).toLowerCase()
-    out.push(short, `import-${short}`)
-  }
-  const bareHex = bare.replace(/[^a-zA-Z0-9]/g, '').slice(0, 8).toLowerCase()
-  if (bareHex !== '') out.push(bareHex)
-  const rawHex = sessionId.replace(/[^a-zA-Z0-9]/g, '').slice(0, 8).toLowerCase()
-  if (rawHex !== '' && rawHex !== bareHex) out.push(rawHex)
-  return out
-}
-
 /**
- * #1410: whether `sessionId` matches `wakeExcludeSessions` (exact full session ID, 8-hex short ID, or `import-<8hex>`).
+ * #1410: whether `sessionId` matches `wakeExcludeSessions` (exact full session ID, 8-hex short ID, or `import-<8hex>`), as
+ * the wake guard answers it (#1540).
  */
 export function isWakeExcludedSession(sessionId: string, excludeSessions: readonly string[] | undefined): boolean {
-  if (excludeSessions === undefined || excludeSessions.length === 0) return false
-  const shorts = wakeExcludeShortIds(sessionId)
-  for (const raw of excludeSessions) {
-    if (typeof raw !== 'string') continue
-    const entry = raw.trim()
-    if (entry === '') continue
-    if (entry === sessionId) return true
-    if ((WAKE_EXCLUDE_SHORT_HEX_RE.test(entry) || WAKE_EXCLUDE_IMPORT_HEX_RE.test(entry)) && shorts.includes(entry.toLowerCase())) return true
-  }
-  return false
+  return isSessionWakeExcluded(sessionId, excludeSessions)
 }

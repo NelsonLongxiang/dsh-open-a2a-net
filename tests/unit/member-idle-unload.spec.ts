@@ -1,0 +1,270 @@
+import { describe, expect, it } from 'vitest'
+import {
+  DEFAULT_IDLE_UNLOAD_HOURS, IDLE_UNLOAD_SWITCH, findLifecycleDispose, idleUnloadEnabled, idleUnloadThresholdMs,
+  lastActivityMs, releaseIdleRuntime, releaseMemberRuntime, deliverToMember, resumeReleasedMember, runIdleUnloadSweep,
+  unloadBlockers, type IdleUnloadMember,
+} from '../../src/superagent/host/member-idle-unload.ts'
+import { WakeCoordinator } from '../../src/wake-guard.ts'
+
+const HOUR = 60 * 60 * 1000
+const now = 10_000 * HOUR
+
+function member(over: Partial<IdleUnloadMember> = {}): IdleUnloadMember {
+  return {
+    sessionId: 'session-idle', role: 'member', loaded: true, archived: false, busy: false,
+    idleSinceMs: now - 5 * HOUR, queues: { queued: 0, steered: 0 }, castQueued: 0, shellJobsQuiet: true,
+    executorBackgroundJobs: false, materializing: false, openTickets: 0, pendingOutbox: 0, pendingDecisions: 0,
+    unsettledTasks: false, goalPhase: 'none', ...over,
+  }
+}
+
+describe('member idle unload', () => {
+  it('names the rollback switch and keeps the 4 hour default', () => {
+    expect(IDLE_UNLOAD_SWITCH).toBe('superagentIdleUnload')
+    expect(DEFAULT_IDLE_UNLOAD_HOURS).toBe(4)
+    expect(idleUnloadEnabled(undefined, undefined)).toBe(true)
+    expect(idleUnloadEnabled(true, undefined)).toBe(true)
+    expect(idleUnloadEnabled(false, undefined)).toBe(false)
+    expect(idleUnloadEnabled(true, '0')).toBe(false)
+    expect(idleUnloadEnabled(true, 'off')).toBe(false)
+    expect(idleUnloadThresholdMs(undefined)).toBe(4 * HOUR)
+    expect(idleUnloadThresholdMs(0)).toBeUndefined()
+    expect(idleUnloadThresholdMs(169)).toBeUndefined()
+  })
+
+  it('refuses unknown idle, open tickets, queued turns, and non-members', () => {
+    const threshold = 4 * HOUR
+    expect(unloadBlockers(member(), now, threshold)).toEqual([])
+    expect(unloadBlockers(member({ idleSinceMs: undefined }), now, threshold)).toContain('idle-unknown')
+    expect(unloadBlockers(member({ idleSinceMs: now - HOUR }), now, threshold)).toContain('below-threshold')
+    expect(unloadBlockers(member({ openTickets: 1 }), now, threshold)).toContain('open-tickets')
+    expect(unloadBlockers(member({ openTickets: undefined }), now, threshold)).toContain('tickets-unknown')
+    expect(unloadBlockers(member({ queues: { queued: 1, steered: 0 } }), now, threshold)).toContain('queue-non-empty')
+    expect(unloadBlockers(member({ queues: undefined }), now, threshold)).toContain('queue-unknown')
+    expect(unloadBlockers(member({ role: 'router' }), now, threshold)).toContain('not-member')
+    expect(unloadBlockers(member({ goalPhase: 'active' }), now, threshold)).toContain('goal-active')
+    expect(unloadBlockers(member({ unsettledTasks: true }), now, threshold)).toContain('unsettled-tasks')
+    // #1488: a member the wake guard would not load again stays loaded.
+    expect(unloadBlockers(member({ wakeRefusal: 'log-too-large' }), now, threshold)).toEqual(['wake-log-too-large'])
+    expect(unloadBlockers(member({ wakeRefusal: 'excluded' }), now, threshold)).toEqual(['wake-excluded'])
+    expect(lastActivityMs(undefined)).toBeUndefined()
+    expect(lastActivityMs({ length: 1, at: () => ({}) })).toBeUndefined()
+    expect(lastActivityMs({ length: 1, at: () => ({ time: now - 5 * HOUR }) })).toBe(now - 5 * HOUR)
+  })
+
+  it('disposes only a unique lifecycle owner and refuses an ambiguous group', async () => {
+    const effect = Symbol('effect')
+    const calls: string[] = []
+    const owner = () => { calls.push('owner') }
+    const scope = () => { calls.push('scope') }
+    ;(owner as unknown as Record<symbol, { label: string }>)[effect] = { label: 'agentLoop.lifecycle(s1)' }
+    ;(scope as unknown as Record<symbol, { label: string }>)[effect] = { label: 'agentLoop.scope(s1)' }
+    const fiber = { _disposables: [owner, scope], getEffects: () => [] }
+    const found = findLifecycleDispose([fiber], 's1', effect)
+    expect(found.ok).toBe(true)
+    if (found.ok) await found.dispose()
+    expect(calls).toEqual(['owner'])
+    const other = () => undefined
+    ;(other as unknown as Record<symbol, { label: string }>)[effect] = { label: 'agentLoop.lifecycle(s1)' }
+    const ambiguous = findLifecycleDispose([fiber, { _disposables: [other], getEffects: () => [] }], 's1', effect)
+    expect(ambiguous).toEqual({ ok: false, reason: 'lifecycle-not-unique' })
+    expect(findLifecycleDispose([{ _disposables: [], getEffects: () => [] }], 's1', effect).ok).toBe(false)
+  })
+
+  it('releases through the lifecycle effect and reports a session that stays resident', async () => {
+    const effect = Symbol('effect')
+    const original = Symbol('original')
+    let resident = true
+    const owner = () => { resident = false }
+    const scope = () => undefined
+    ;(owner as unknown as Record<symbol, { label: string }>)[effect] = { label: 'agentLoop.lifecycle(s1)' }
+    ;(scope as unknown as Record<symbol, { label: string }>)[effect] = { label: 'agentLoop.scope(s1)' }
+    const fiber = { _disposables: [owner, scope], getEffects: () => [] }
+    const agent = { status: 'idle' }
+    const agents = { get: () => resident ? agent : undefined }
+    const sessions = { get: () => resident ? {} : undefined }
+    const ctx = {
+      get(name: string) {
+        if (name === 'agents') return agents
+        if (name === 'sessions') return sessions
+        if (name === 'agentLoop') return { ctx: { fiber }, runtime: { ctx: { fiber } } }
+        if (name === 'sessionController') return { ctx: { fiber }, agents: { ctx: { fiber } }, commands: { ctx: { fiber } } }
+        return undefined
+      },
+    }
+    const released = await releaseIdleRuntime(ctx, { effect, original }, 's1')
+    expect(released).toEqual({ ok: true })
+    resident = true
+    const stuck = Object.assign(() => undefined, {})
+    ;(stuck as unknown as Record<symbol, { label: string }>)[effect] = { label: 'agentLoop.lifecycle(s1)' }
+    ;(scope as unknown as Record<symbol, { label: string }>)[effect] = { label: 'agentLoop.scope(s1)' }
+    fiber._disposables = [stuck, scope]
+    const refused = await releaseIdleRuntime(ctx, { effect, original }, 's1')
+    expect(refused).toEqual({ ok: false, reason: 'still-resident' })
+  })
+
+  it('unloads one eligible member and skips a busy one without calling release', async () => {
+    const released: string[] = []
+    const result = await runIdleUnloadSweep({
+      enabled: () => true,
+      thresholdMs: () => 4 * HOUR,
+      nowMs: () => now,
+      members: () => [member({ sessionId: 'busy', busy: true }), member({ sessionId: 'ready' })],
+      release: async id => { released.push(id); return { ok: true } },
+    })
+    expect(released).toEqual(['ready'])
+    expect(result.unloaded).toEqual(['ready'])
+    const off = await runIdleUnloadSweep({
+      enabled: () => false, thresholdMs: () => 4 * HOUR, members: () => [member()],
+      release: async () => { throw new Error('must not release') },
+    })
+    expect(off.unloaded).toEqual([])
+  })
+})
+
+// #1488. The real coordinator, not a startMaterialize stub. A delivery never takes the node of a member being unloaded
+// (the host still answers with the disposing agent and drops its inbox); it is refused, and a refused turn is the team's
+// to send again — only an explicit false lets it. So nothing may also be put on the resumed runtime: that turn would run
+// twice.
+describe('#1488 idle unload: the member delivery path during and after a release', () => {
+  interface Node { readonly name: string }
+
+  function harness() {
+    const nodes = new Map<string, Node>()
+    const unloading = new Set<string>()
+    const delivered: { node: string; text: string; at: number }[] = []
+    const log: string[] = []
+    let clock = 0
+    const coordinator = new WakeCoordinator<Node>({
+      config: () => ({}), readRssBytes: () => 0, readLogSizeBytes: () => 0,
+      startMaterialize: () => { log.push('materialize'); return Promise.resolve({ name: 'woken' }) },
+    })
+    const releaseDeps = {
+      coordinator,
+      nodeOf: id => nodes.get(id),
+      isIdle: () => true,
+      eventsOf: () => 3,
+      seatQueues: () => ({ queued: 0, steered: 0 }),
+      unloading,
+      forget: id => { nodes.delete(id) },
+      releaseIdleRuntime: async id => { nodes.delete(id); return { ok: true as const } },
+      resume: async () => ({ name: 'resumed' }),
+      log: message => { log.push(message) },
+    }
+    const deliver = (node: Node, text: string) => { delivered.push({ node: node.name, text, at: clock }); return true }
+    const deliverDeps = {
+      deliver,
+      // What deliverableNode does: a member being unloaded is handed out to nobody.
+      nodeOf: (id: string) => (unloading.has(id) ? undefined : nodes.get(id)),
+      wakeForHandover: () => { log.push('wakeForHandover'); return 'started' },
+    }
+    return { nodes, unloading, delivered, log, coordinator, releaseDeps, deliverDeps, tick: () => { clock += 1 } }
+  }
+
+  it('a delivery that lands during the release is refused, and the team\'s resend runs once on the woken runtime', async () => {
+    const h = harness()
+    h.nodes.set('m', { name: 'before' })
+    let resumes = 0
+    h.releaseDeps.resume = async () => { resumes += 1; return { name: 'resumed' } }
+    let finishTeardown: (ok: boolean) => void = () => {}
+    const realRelease = h.releaseDeps.releaseIdleRuntime
+    h.releaseDeps.releaseIdleRuntime = async id => { await new Promise<void>(r => { finishTeardown = () => r() }); return realRelease(id) }
+    const turning = releaseMemberRuntime(h.releaseDeps, 'm')
+    while (h.unloading.size === 0) await new Promise<void>(r => setImmediate(r))
+    // Mid-release: the registry still answers with the disposing node, the slot is held.
+    expect(h.nodes.get('m')).toBeDefined()
+    expect(h.coordinator.hasInFlight('m')).toBe(true)
+    h.tick()
+    expect(deliverToMember(h.deliverDeps, 'm', 'turn during unload')).toBe(false)
+    expect(h.delivered).toEqual([])
+    expect(h.log).toEqual(['wakeForHandover'])
+    finishTeardown(true)
+    await expect(turning).resolves.toMatchObject({ ok: true })
+    await new Promise<void>(r => setImmediate(r))
+    // Nothing was put on a runtime behind the team's back, and nobody waited on the slot: it stays released.
+    expect(h.delivered).toEqual([])
+    expect(resumes).toBe(0)
+    expect(h.nodes.has('m')).toBe(false)
+    // The team sends the refused turn again: refused while the member is cold (the wake is nudged again) ...
+    h.tick()
+    expect(deliverToMember(h.deliverDeps, 'm', 'turn during unload')).toBe(false)
+    expect(h.log).toEqual(['wakeForHandover', 'wakeForHandover'])
+    // ... and taken once the wake has loaded it: the turn runs exactly once, on the woken runtime.
+    h.nodes.set('m', { name: 'woken' })
+    h.tick()
+    expect(deliverToMember(h.deliverDeps, 'm', 'turn during unload')).toBe(true)
+    expect(h.delivered).toEqual([{ node: 'woken', text: 'turn during unload', at: 3 }])
+    h.coordinator.dispose()
+  })
+
+  it('a member whose session events cannot be counted is refused before anything is released', async () => {
+    const h = harness()
+    h.nodes.set('m', { name: 'before' })
+    const released: string[] = []
+    const forgotten: string[] = []
+    h.releaseDeps.eventsOf = () => 0
+    h.releaseDeps.releaseIdleRuntime = async id => { released.push(id); h.nodes.delete(id); return { ok: true as const } }
+    h.releaseDeps.forget = id => { forgotten.push(id); h.nodes.delete(id) }
+    await expect(releaseMemberRuntime(h.releaseDeps, 'm')).resolves.toEqual({ ok: false, reason: 'events-unknown' })
+    expect(released).toEqual([])
+    expect(forgotten).toEqual([])
+    expect(h.nodes.get('m')).toEqual({ name: 'before' })
+    expect(h.unloading.size).toBe(0)
+    expect(h.coordinator.hasInFlight('m')).toBe(false)
+    h.coordinator.dispose()
+  })
+
+  it('with nobody waiting the member stays released and the resume is never called', async () => {
+    const h = harness()
+    h.nodes.set('m', { name: 'before' })
+    let resumes = 0
+    h.releaseDeps.resume = async () => { resumes += 1; return { name: 'resumed' } }
+    await expect(releaseMemberRuntime(h.releaseDeps, 'm')).resolves.toMatchObject({ ok: true })
+    await new Promise<void>(r => setImmediate(r))
+    expect(resumes).toBe(0)
+    expect(h.nodes.has('m')).toBe(false)
+    expect(h.coordinator.hasInFlight('m')).toBe(false)
+    expect(h.unloading.size).toBe(0)
+    h.coordinator.dispose()
+  })
+
+  it('after the slot is clear the turn takes the ordinary cold path: node absent, the member is woken for it', async () => {
+    const h = harness()
+    h.nodes.set('m', { name: 'before' })
+    await releaseMemberRuntime(h.releaseDeps, 'm')
+    // Released, slot clear. The node is gone, so this is no longer the held-slot case at all:
+    // the delivery is refused for now and the cold wake is started, exactly as for any absent member.
+    expect(h.coordinator.hasInFlight('m')).toBe(false)
+    expect(deliverToMember(h.deliverDeps, 'm', 'late turn')).toBe(false)
+    expect(h.log).toEqual(['wakeForHandover'])
+    expect(h.delivered).toEqual([])
+    h.coordinator.dispose()
+  })
+
+  it('a delivery while an ordinary wake is in flight is refused and nudges the wake; nothing is queued behind it', async () => {
+    const h = harness()
+    let finishWake: (node: Node) => void = () => {}
+    const slow = new WakeCoordinator<Node>({
+      config: () => ({}), readRssBytes: () => 0, readLogSizeBytes: () => 0,
+      startMaterialize: () => new Promise<Node>(r => { finishWake = r }),
+    })
+    // Someone else's wake is genuinely in flight when the delivery arrives.
+    const other = slow.enqueue('m', 'route', 'background')!
+    expect(slow.hasInFlight('m')).toBe(true)
+    expect(deliverToMember(h.deliverDeps, 'm', 'turn during wake')).toBe(false)
+    expect(h.log).toEqual(['wakeForHandover'])
+    finishWake({ name: 'woken' })
+    await other
+    await new Promise<void>(r => setImmediate(r))
+    // The refused turn is the team's to resend; nothing else delivers it.
+    expect(h.delivered).toEqual([])
+    slow.dispose()
+    h.coordinator.dispose()
+  })
+  it('the resume is bounded and reports the host failure instead of hanging a waiter', async () => {
+    await expect(resumeReleasedMember(undefined, 'm', 10)).rejects.toThrow('sessionController unavailable')
+    await expect(resumeReleasedMember({ resolveAgent: async () => ({ error: { message: 'resume refused' } }) }, 'm', 1_000)).rejects.toThrow('resume refused')
+    await expect(resumeReleasedMember({ resolveAgent: () => new Promise(() => {}) }, 'm', 10)).rejects.toThrow('did not return an agent')
+    await expect(resumeReleasedMember({ resolveAgent: async () => ({ agent: { name: 'live' } }) }, 'm', 1_000)).resolves.toEqual({ name: 'live' })
+  })
+})

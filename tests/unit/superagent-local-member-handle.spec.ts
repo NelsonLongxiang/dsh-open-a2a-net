@@ -6,14 +6,15 @@ import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { SuperagentHost } from '../../src/superagent/host/index.ts'
 import { routeItem, splitRequest } from '../../src/superagent/host/tools.ts'
+import { shortSessionId as id8 } from '../../src/session-short-id.ts'
 
 const R = 'session-00000000-0000-4000-8000-000000000000'
 const A = 'session-aaaa1111-0000-4000-8000-000000000001'
 const B = 'session-bbbb2222-0000-4000-8000-000000000002'
 const TWIN = 'session-aaaa1111-0000-4000-8000-000000000003'
 const OUT = 'session-cccc3333-0000-4000-8000-000000000004'
+const IMP = 'import-5630a8ab-0000-4000-8000-000000000005'
 const ASKED = 'Please split this into two independent parts'
-const id8 = (id: string) => id.replace(/^session-/, '').slice(0, 8)
 async function team(options: { members?: string[]; names?: Record<string, string>; zone?: string; formatter?: boolean; remote?: boolean; observer?: boolean } = {}) {
   const members = options.members ?? [A, B], names = { [A]: 'Developer', [B]: 'Reviewer', ...options.names }
   const remote = options.remote ? [{ ref: 'dsh/cccc3333@12345678', key: 'MCowBQYDK2VwAyEA' + 'B'.repeat(44), url: 'http://127.0.0.1:9' }] : []
@@ -85,6 +86,17 @@ describe('#921 local member handle dispatch', () => {
     try {
       for (const input of ['', '   ', 'lab/', 'lab/zzzzzzzz', 'dsh/aaaa1111', '/aaaa1111']) expect(h.resolveMember(input), JSON.stringify(input)).toBeUndefined()
       expect(h.memberListLine()).toContain('[lab/aaaa1111]')
+    } finally { await h.stop() }
+  })
+
+  it('reaches an imported member by its import-<8hex> handle, and its seat name drops that suffix (#1554)', async () => {
+    const h = await team({ members: [A, IMP], names: { [IMP]: 'Importer (import-5630a8ab)' } })
+    try {
+      expect(h.memberListLine()).toContain('[lab/import-5630a8ab]')
+      expect(h.resolveMember('lab/import-5630a8ab')).toBe(IMP)
+      const ticket = accept(h, 'lab/import-5630a8ab').ticket_id as string
+      expect(h.executor.memberOfTicket(ticket)?.member).toBe(IMP)
+      expect(h.seatOf(ticket)).toMatchObject({ seat: 'lab/import-5630a8ab', name: 'Importer' })
     } finally { await h.stop() }
   })
 

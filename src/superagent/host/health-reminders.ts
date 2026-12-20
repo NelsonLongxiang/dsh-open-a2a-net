@@ -13,7 +13,7 @@
 import { createHash } from 'node:crypto'
 
 /** One health problem, as health() reports it. */
-export interface HealthProblem { readonly code: string; readonly session?: string; readonly name?: string; readonly ticketId?: string; readonly task?: string; readonly detail?: string; readonly title?: string; readonly reason?: string; readonly repo?: string; readonly count?: number; readonly minutes?: number }
+export interface HealthProblem { readonly code: string; readonly session?: string; readonly name?: string; readonly ticketId?: string; readonly task?: string; readonly detail?: string; readonly title?: string; readonly reason?: string; readonly repo?: string; readonly count?: number; readonly minutes?: number; readonly archiveAt?: string }
 
 /** One deduplicated `receipt-unsettled` delivery record (#1022). */
 export interface ReceiptUnsettledDedupRow {
@@ -110,6 +110,10 @@ export const problemKey = (problem: HealthProblem): string => problem.code === '
   ? problem.code
   : problem.code === 'orphan-subprocess-scopes'
   ? `${problem.code}:${problem.title ?? ''}`
+  // Old tools' one host row (#1538) and the row for tools with no code-mode API (`member-code-mode-off:`) differ in cause and
+  // remedy: a card or hold on one must not stand for the other (review of #1538, S1).
+  : problem.code === 'member-code-mode-off' && problem.reason === 'tools-row-mode'
+  ? `${problem.code}:${problem.reason}`
   : `${problem.code}:${problem.session ?? problem.ticketId ?? problem.title ?? ''}`
 
 /** Why queued tickets wait, as a person reads it (field report 2026-11-19). */
@@ -157,6 +161,9 @@ export const problemText = (problem: HealthProblem): string =>
   : problem.code === 'decision-push-refused' ? `决策卡 ${problem.title ?? ''} 没有推到市场：${problem.detail ?? ''}；市场上这张卡会停在原来的状态，请在本机工作台上处理`
   : problem.code === 'origin-claim-unbound-window-hit' ? `OriginClaim 未绑定过渡窗（originClaimUnboundWindow）已命中 ${String(problem.count ?? 1)} 次${problem.detail !== undefined ? `（${problem.detail}）` : ''}；关窗前请定位并清理仍走 v1 未绑定签名的调用方`
   : problem.code === 'host-package-version-mismatch' ? `全局宿主包 ${problem.title ?? '@deepseek-ai/dsh'} 磁盘版本与运行中宿主不一致（${problem.detail ?? ''}），可能导致 run_code 报 bootstrap protocol mismatch；只读检测不会自动回装，请按回装命令对齐版本`
+  : problem.code === 'member-code-mode-off' && problem.reason === 'native-tools' ? `成员会话 ${whoOf(problem)} 最近一次请求用的是原生工具（${problem.detail ?? ''}），而它的预设本该带 code mode。原因看宿主日志里以 superagent: 开头的警告（optional PTC activation skipped、waiting for a compatible provider 等），见 docs/design/superagent-ptc-activation.md；它下一次请求带上 run_code 后，这一行自动消失`
+  : problem.code === 'member-code-mode-off' && problem.reason === 'tools-row-mode' ? `本团队 ${String(problem.count ?? 1)} 个预设本该带 code mode 的席位，最近一次请求用的是原生工具（${problem.detail ?? ''}）。这一版宿主（DSH 0.2.1）的工具按宿主配置里 tools 行的 mode 给所有会话呈现工具，默认是 native。推荐换到 DSH 0.2.2 或 0.3.0：本插件在那里只给成员、办公模式成员和观察者开 code mode，宿主要有相容的 PTC runtime。tools 行设成 ptc 会让总工、组队顾问在内的所有会话都换成 code mode，没有 PTC runtime 时这些会话建不出请求。见 docs/design/superagent-ptc-activation.md；这些席位下一次请求都带上 run_code 后，这一行自动消失`
+  : problem.code === 'member-code-mode-off' ? `团队席位用的是原生工具，code mode 没开：宿主的工具服务没有本插件认得的 code mode 接口（${problem.detail ?? ''}）。换装支持这一版宿主的 a2a-net，或换回本插件支持的宿主（DSH 0.2.2 的 setExecutor、0.3.0 的 setRoot，见 docs/guides/a2a-ptc.md）`
   : problem.code === 'session-log-oversized' ? `会话 ${whoOf(problem)} 日志过大（${problem.detail ?? `${String(problem.count ?? 0)} MiB`}），长期加载会推高宿主 V8 堆内存并引发 OOM`
   : problem.code === 'session-log-total-oversized' ? `宿主已加载会话日志总量过高（${problem.detail ?? `${String(problem.count ?? 0)} MiB`}），多个中型长活会话叠加会推高宿主 V8 堆内存并引发 OOM`
   : problem.code === 'orphan-subprocess-scopes' ? `已退出的宿主 ${problem.title ?? ''} 遗留了 ${String(problem.count ?? 0)} 个 run_code 子进程 scope（${problem.detail ?? ''}）；只读检测不会自动清理，请确认无会话在用后人工处理`
@@ -173,11 +180,17 @@ export const problemText = (problem: HealthProblem): string =>
     : `extraTools 中的工具 ${problem.title ?? ''} 未在宿主注册（${problem.detail ?? ''}）；请核对已注册的工具公开名`
   )
   : problem.code === 'member-not-loaded' ? `成员会话 ${whoOf(problem)} 没有加载，工单派不给它，打开这个会话即可`
+  : problem.code === 'member-wake-refused' ? `成员会话 ${whoOf(problem)} 已空闲卸载，来活时唤醒失败（${problem.detail ?? ''}），它的活可能还在等。失败 10 分钟后的下一次交接会再试：内存类原因要等宿主内存回落，日志太大无法回放（heap-expansion、log-too-large）要先轮转它的日志；也可以请总工把活改派给已加载的成员`
+  : problem.code === 'member-wake-held' ? `成员会话 ${whoOf(problem)} 已空闲卸载，来活时的唤醒因宿主内存超出唤醒预算（${problem.detail ?? ''}）挂在唤醒队列里，它的活可能还在等这次唤醒。宿主内存回落后唤醒守卫会再查一次，日志太大无法回放（heap-expansion、log-too-large）时仍会被拒，要先轮转它的日志；也可以请总工把活改派给已加载的成员`
+  : problem.code === 'ticket-orphaned' ? `工单「${problem.title ?? problem.ticketId ?? ''}」没有持票席：最近一次派单还在进行，却没有成员在做`
+  : problem.code === 'ticket-quiet' ? `工单「${problem.title ?? problem.ticketId ?? ''}」已经 ${String(problem.minutes ?? 0)} 分钟没有动静`
   : problem.code === 'tickets-queued' ? queuedText(problem, session => cleanName(problem.name) ?? session)
   : problem.code === 'session-wait-overdue' ? `成员会话 ${whoOf(problem)} 登记的等待已过期限（${problem.detail ?? ''}，已过 ${String(problem.minutes ?? 0)} 分钟），还没有被叫醒；工单「${problem.title ?? problem.ticketId ?? ''}」`
   : problem.code === 'session-orphan-stop' ? `成员会话 ${whoOf(problem)} 上一次停下是孤儿停（没做完，也没登记任何会叫它回来的东西）；工单「${problem.title ?? problem.ticketId ?? ''}」`
   : problem.code === 'session-no-selfcheck' ? `成员会话 ${whoOf(problem)} 持单 ${String(problem.minutes ?? 0)} 分钟，一条收尾自查记录都没有（可能出错、中断或没加载）；工单「${problem.title ?? problem.ticketId ?? ''}」`
-  : problem.ticketId !== undefined ? `工单 ${problem.ticketId} 很久没有动静`
+  : problem.code === 'deliverable-conflict' ? `拆分工单「${problem.title ?? problem.ticketId ?? ''}」的各子单声明的交付在结果、收件方或成员上不一致（${problem.detail ?? ''}），要总工整合：总工用 superagent_reply 发最终结果（purpose 为 result，带这张工单的 ticket_id 和整合后的 deliverable）；各子单出自同一成员时，交付表记下整合后的交付`
+    + (problem.archiveAt === undefined ? '' : `。父单结束满保留期（superagentStateKeepDays，默认 2 天）后会归档，约 ${problem.archiveAt.slice(0, 16).replace('T', ' ')} UTC 起，整合要在这之前做`)
+  : problem.ticketId !== undefined ? `问题 ${problem.code}（工单「${problem.title ?? problem.ticketId}」）`
   : `问题 ${problem.code}`
 
 /**

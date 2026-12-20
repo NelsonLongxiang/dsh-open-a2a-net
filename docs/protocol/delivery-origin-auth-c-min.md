@@ -75,6 +75,7 @@ C-min **不改变**现行 `OriginClaim` 签名规范的算法与主体头格式�
       "fingerprint": "a1b2c3d4",
       "audiences": ["https://peer.example.invalid"],
       "verifiedCallerUrls": ["https://peer.example.invalid"],
+      "review": { "by": "browser-owner", "at": "2026-12-14T10:00:00.000Z", "basis": "pairing-confirmation" },
       "pairedAt": "2026-12-14T10:00:00.000Z",
       "revokedAt": null
     }
@@ -87,7 +88,12 @@ C-min **不改变**现行 `OriginClaim` 签名规范的算法与主体头格式�
 - **`verifiedCallerUrls`（可选数组，上限 `PAIRED_AUDIENCES_MAX = 8`）**：
   - 仅允许规范根 origin（`isRootOriginUrl`，去重）；
   - 写入来源严格限定为「配对确认时由属主核对的 `fromUrl` 与已确认地址集」，**严禁运行时根据入站请求自报自动追加（禁 TOFU）**；
-  - 兼容已有 `paired-peers.json`：旧记录未含该字段时，内存视图隐式推导为 `[originOf(baseUrl)]`（仅当 `isRootOriginUrl(originOf(baseUrl))` 成立）。
+  - 兼容已有 `paired-peers.json`：旧记录未含该字段时不推导任何地址（L7 A），见下一条 `review`。
+- **`review`（可选对象，L7 A，[裁定](https://github.com/NelsonLongxiang/dsh-open-a2a-net/issues/1477#issuecomment-7872545050)）**：属主对这条配对的复核，钉选路径只认带 `review` 且带 `verifiedCallerUrls` 的记录。
+  - 字段：`by`（固定 `browser-owner`，配对面只认本机浏览器属主）、`at`（ISO 时间）、`basis`（核对指纹与地址所走的渠道，须独立于对端与中继）。不存邀请码。
+  - 新配对：属主在配对面确认时与 `verifiedCallerUrls` 同时写入，`basis` 为 `pairing-confirmation`，无需二次复核。
+  - 旧记录（无 `review`）：视为未复核，钉选路径一律拒绝 `paired-unreviewed`；配对管理、撤销、回滚照旧。属主用 `POST /__dsh_a2a/pair { action: "review-pair", id, fingerprint, addresses, basis }` 复核：`fingerprint` 须为钉选公钥的完整 64 位十六进制指纹，`addresses` 为该行已有地址（`baseUrl` 或 `audiences`）的 1–8 个根 origin，`basis` 只收 `peer-host-ui`（在对端宿主本机界面上核对）或 `offline`（线下与对端属主核对）。入站请求自报、名片缓存、经中继传来的内容都不算依据。
+  - 字段可选，与 `verifiedCallerUrls` 同理：必填会让现存主机读不了账本、失去撤销能力（见 [`1477-paired-record-inventory.md`](../design/1477-paired-record-inventory.md) F2c）。
 - **损坏文件 fail-closed**：沿用 `src/paired-peers.ts` 既定规则——文件无法读取、JSON 损坏、版本不认识或任一行校验不通过时返回 `unreadable`；**绝不视为空表**（空表会遗忘吊销墓碑）。
 
 ---
@@ -113,6 +119,7 @@ C-min **不改变**现行 `OriginClaim` 签名规范的算法与主体头格式�
   │     └─ 状态 = none（未配对来源）  → 走现行在线取卡 verifyOriginClaim（完整服从 #64 关窗规则）
   │
   ├─ 2. 命中单条 active 配对记录（进入 C-min 本地钉选验签，不再放宽回在线取卡）
+  │     ├─ 记录无 review（未复核的旧记录，L7 A）→ 硬拒绝 paired-unreviewed（属主 review-pair 复核后放行）
   │     ├─ 校验 callerUrl ∈ record.verifiedCallerUrls（精确根 origin 集合）
   │     │    不命中 → 硬拒绝 paired-url-not-allowed
   │     ├─ 若携带 X-A2A-Caller-KeyFp 且不匹配 record.publicKey 指纹 → 硬拒绝 paired-bad-sig
@@ -134,6 +141,7 @@ C-min **不改变**现行 `OriginClaim` 签名规范的算法与主体头格式�
 | 已配对旧版宿主（仅发 v1，或带 body 仅发 `Sig2`） | 按 `#64` 现行窗口规则处理 | **拒绝**（`paired-sig-version`，见选项 O1 推荐：不给 C-min 留 v1/无体绑定降级口；升级对端或临时关闭 `originClaimPinnedKeys`） |
 | 已 `revoke` 的宿主 | 若仍在 `config.peers` 则在线取卡仅受现行门禁 | **一律硬拒绝 `paired-revoked`**（不受 `config.peers` 残留或 `cardCache` 影响） |
 | 已配对宿主但 `callerUrl` 不在 `verifiedCallerUrls` | 走在线取卡 | **一律硬拒绝 `paired-url-not-allowed`**（不自动加入白名单，禁 TOFU） |
+| 已配对但未复核的旧记录（无 `review`） | 走在线取卡 | **一律硬拒绝 `paired-unreviewed`**（属主经 `review-pair` 复核后放行；不从 `baseUrl` 推导地址，L7 A） |
 | 已配对宿主换钥（在线名片新钥 ≠ 钉选钥） | 在线取卡用新钥 | **一律硬拒绝 `paired-key-conflict`**（须属主手动 `revoke` + 重新配对核对新指纹） |
 
 ### 3.3 独立观测指标（绝不污染 `#64` 7 天关窗计数）

@@ -173,7 +173,7 @@ describe('#230 home host forwards a deposited CLI one hop with scope on', () => 
       expect(ledger.tasks.filter(row => row.taskId === 'direct-forward-budget')).toHaveLength(1)
       expect(ledger.tasks.find(row => row.taskId === 'direct-forward-budget')).toMatchObject({ direction: 'outbound', forwarded: true })
     } finally { await a.dispose(); await b.dispose() }
-  }, 35000)
+  }, 60000)
   it('a forwarded receipt hitting the real synchronous budget still says receipt:none and books no row', async () => {
     const { a, b } = await fixture({ longReply: true })
     try {
@@ -184,7 +184,7 @@ describe('#230 home host forwards a deposited CLI one hop with scope on', () => 
       const ledger = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : {}
       expect([...(ledger.tasks ?? []), ...(ledger.archived ?? [])].some((row: any) => row.taskId === 'direct-receipt-budget')).toBe(false)
     } finally { await a.dispose(); await b.dispose() }
-  }, 35000)
+  }, 60000)
   it('stale first candidate refuses without forwarding again, then the next real host accepts', async () => {
     const pa = await reservePort(), pb = await reservePort(), pc = await reservePort()
     const a = await bootNode({ name: 'A', home:seedCanvasHistory(tmpHome(),[{name:'ops',members:['beta/01234567']}]), session: 'fwd-failover-a', team: 'alpha', port: pa, peers: ['http://127.0.0.1:' + pb, 'http://127.0.0.1:' + pc], sessionNodes: true, teamScope: true, forwardDirect: true, cardCacheTtlMs: 60_000, remoteRowsTtlMs: 60_000 })

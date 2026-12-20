@@ -53,6 +53,9 @@ export type A2aNetKey =
   | 'team.healthRouter'
   | 'team.healthRouterFailed'
   | 'team.healthHostPackageMismatch'
+  | 'team.healthCodeModeOff'
+  | 'team.healthCodeModeOffSeat'
+  | 'team.healthCodeModeOffSeatMode'
   | 'team.healthSessionLogOversized'
   | 'team.healthSessionLogTotalOversized'
  | 'team.healthOrphanSubprocess'
@@ -66,8 +69,12 @@ export type A2aNetKey =
   | 'team.healthExtraToolRegistryUnavailable'
   | 'team.healthExtraToolPolicy'
   | 'team.healthMember'
+  | 'team.healthWakeRefused'
+  | 'team.healthWakeHeld'
   | 'team.healthReplyUndelivered'
   | 'team.healthQuiet'
+  | 'team.healthDeliverableConflict'
+  | 'team.healthDeliverableConflictArchive'
   | 'team.healthQueued'
   | 'team.healthQueuedBusy'
   | 'team.healthQueuedAbsent'
@@ -162,6 +169,9 @@ export const zh: Record<A2aNetKey, string> = {
   'team.healthRouter': '总工会话 {session} 没有加载，需求送不到它，打开这个会话即可',
   'team.healthRouterFailed': '总工会话 {session} 上一回合失败（{detail}），需求在等它判断；常见原因是模型额度用完或服务中断',
   'team.healthHostPackageMismatch': '全局宿主包 {pkg} 磁盘版本与运行中宿主不一致（{detail}），可能导致 run_code 报 bootstrap protocol mismatch；只读检测不会自动回装，请按回装命令对齐版本',
+  'team.healthCodeModeOffSeat': '成员会话 {session} 最近一次请求用的是原生工具（{detail}），而它的预设本该带 code mode。原因看宿主日志里以 superagent: 开头的警告（optional PTC activation skipped、waiting for a compatible provider 等），见 docs/design/superagent-ptc-activation.md；它下一次请求带上 run_code 后，这一行自动消失',
+  'team.healthCodeModeOffSeatMode': '本团队 {count} 个预设本该带 code mode 的席位，最近一次请求用的是原生工具（{detail}）。这一版宿主（DSH 0.2.1）的工具按宿主配置里 tools 行的 mode 给所有会话呈现工具，默认是 native。推荐换到 DSH 0.2.2 或 0.3.0：本插件在那里只给成员、办公模式成员和观察者开 code mode，宿主要有相容的 PTC runtime。tools 行设成 ptc 会让总工、组队顾问在内的所有会话都换成 code mode，没有 PTC runtime 时这些会话建不出请求。见 docs/design/superagent-ptc-activation.md；这些席位下一次请求都带上 run_code 后，这一行自动消失',
+  'team.healthCodeModeOff': '团队席位用的是原生工具，code mode 没开：宿主的工具服务没有本插件认得的 code mode 接口（{detail}）。换装支持这一版宿主的 a2a-net，或换回本插件支持的宿主（DSH 0.2.2 的 setExecutor、0.3.0 的 setRoot，见 docs/guides/a2a-ptc.md）',
   'team.healthSessionLogOversized': '会话 {session} 日志过大（{detail}），长期加载会推高宿主 V8 堆内存并引发 OOM',
   'team.healthSessionLogTotalOversized': '宿主已加载会话日志总量过高（{detail}），多个中型长活会话叠加会推高宿主 V8 堆内存并引发 OOM',
   'team.healthOrphanSubprocess': '已退出的宿主 {hosts} 遗留了 {count} 个 run_code 子进程 scope（{detail}）；只读检测不会自动清理，请确认无会话在用后人工处理',
@@ -175,8 +185,12 @@ export const zh: Record<A2aNetKey, string> = {
   'team.healthExtraToolMissingTeamServer': 'extraTools 引用了未配置的团队 MCP 服务器 {server}（{detail}）；请在团队设置的 mcp 列表添加该服务器或改用已注册的工具名',
   'team.healthExtraToolNotRegistered': 'extraTools 中的工具 {tool} 未在宿主注册（{detail}）；请核对已注册的工具公开名',
   'team.healthMember': '成员会话 {session} 没有加载，工单派不给它，打开这个会话即可',
+  'team.healthWakeRefused': '成员会话 {session} 已空闲卸载，来活时唤醒失败（{detail}），它的活可能还在等。失败 10 分钟后的下一次交接会再试：内存类原因要等宿主内存回落，日志太大无法回放（heap-expansion、log-too-large）要先轮转它的日志；也可以请总工把活改派给已加载的成员',
+  'team.healthWakeHeld': '成员会话 {session} 已空闲卸载，来活时的唤醒因宿主内存超出唤醒预算（{detail}）挂在唤醒队列里，它的活可能还在等这次唤醒。宿主内存回落后唤醒守卫会再查一次，日志太大无法回放（heap-expansion、log-too-large）时仍会被拒，要先轮转它的日志；也可以请总工把活改派给已加载的成员',
   'team.healthReplyUndelivered': '给 {session} 的 {count} 条请求回复尚未送达，会话未加载或远端未接收，系统会继续重试',
   'team.healthQuiet': '工单「{title}」已经 {minutes} 分钟没有动静',
+  'team.healthDeliverableConflict': '拆分工单「{title}」的各子单声明的交付在结果、收件方或成员上不一致（{detail}），要总工整合：总工用 superagent_reply 发最终结果（purpose 为 result，带这张工单的 ticket_id 和整合后的 deliverable）；各子单出自同一成员时，交付表记下整合后的交付{archive}',
+  'team.healthDeliverableConflictArchive': '。父单结束满保留期（superagentStateKeepDays，默认 2 天）后会归档，约 {at} 起，整合要在这之前做',
   'team.healthQueued': '{count} 张工单排队超过 {minutes} 分钟（最久的是「{title}」）：{why}',
   'team.healthQueuedBusy': '在等成员 {session}，它手上的工单没结束；可让总工改派给空闲成员',
   'team.healthQueuedAbsent': '在等成员 {session}，它已不在团队里；请总工改派',
@@ -284,6 +298,9 @@ export const en: Record<A2aNetKey, string> = {
   'team.healthRouter': 'Router session {session} is not loaded, so requests cannot reach it. Open that session',
   'team.healthRouterFailed': 'Router session {session}\'s last turn failed ({detail}); requests wait for its judgement. A used-up model quota or an outage is the usual cause',
   'team.healthHostPackageMismatch': 'Global host package {pkg} on disk disagrees with the running host ({detail}), which can make run_code fail with bootstrap protocol mismatch; read-only check never auto-reinstalls',
+  'team.healthCodeModeOffSeat': 'Member session {session} used native tools on its latest request ({detail}), though its preset carries code mode. For the cause, see the host log warnings that start with superagent: (optional PTC activation skipped, waiting for a compatible provider, and so on) and docs/design/superagent-ptc-activation.md. The row clears when that session next sends a request with run_code',
+  'team.healthCodeModeOffSeatMode': '{count} seat(s) of this team whose presets carry code mode used native tools on their latest request ({detail}). The tools of this host (DSH 0.2.1) present tools to every session by the mode field on the tools row of the host config, native by default. Move to DSH 0.2.2 or 0.3.0, where this plugin turns code mode on for members, member-work seats and observers only, given a compatible PTC runtime. Setting the tools row to ptc switches every session to code mode, the router and builder included, and without a PTC runtime those sessions cannot build a request. See docs/design/superagent-ptc-activation.md. The row clears when each of those seats next sends a request with run_code',
+  'team.healthCodeModeOff': 'Team members use native tools and code mode is off: the host\'s tools offer no code-mode API this plugin knows ({detail}). Install an a2a-net that supports this host, or go back to a DSH this plugin supports (0.2.2 with setExecutor, 0.3.0 with setRoot; see docs/guides/a2a-ptc.md)',
   'team.healthSessionLogOversized': 'Session {session} log is oversized ({detail}); keeping large logs loaded grows V8 heap toward OOM',
   'team.healthSessionLogTotalOversized': 'Combined loaded session logs are oversized ({detail}); multiple medium live sessions together grow V8 heap toward OOM',
   'team.healthOrphanSubprocess': 'Exited host {hosts} left {count} run_code subprocess scope(s) behind ({detail}); read-only check never cleans up, confirm no session uses them and handle by hand',
@@ -297,8 +314,12 @@ export const en: Record<A2aNetKey, string> = {
   'team.healthExtraToolMissingTeamServer': 'extraTools references unconfigured team MCP server {server} ({detail}); configure it in team settings -> mcp or use a registered public tool name',
   'team.healthExtraToolNotRegistered': 'extraTools entry {tool} is not registered on this host ({detail}); check the registered public tool name',
   'team.healthMember': 'Member session {session} is not loaded, so tickets cannot reach it. Open that session',
+  'team.healthWakeRefused': 'Member session {session} was unloaded while idle, and waking it for work failed ({detail}), so its work may still be waiting. The next handover at least 10 minutes after the failure tries again: for a memory reason it needs host memory to fall first, and for a log too large to replay (heap-expansion, log-too-large) the log must be rotated first. You can also ask the router to reassign the work to a loaded member',
+  'team.healthWakeHeld': 'Member session {session} was unloaded while idle, and waking it for work is held in the wake queue because host memory is over the wake budget ({detail}), so its work may still be waiting for it. Once host memory falls, the wake guard checks the wake again: if the member\'s log is too large to replay (heap-expansion, log-too-large), the wake is still refused, so rotate the log first. You can also ask the router to reassign the work to a loaded member',
   'team.healthReplyUndelivered': '{count} request reply(ies) to {session} have not been delivered yet; the session is not loaded or its host did not accept them, and the host will keep retrying',
   'team.healthQuiet': 'Ticket “{title}” has had no activity for {minutes} minutes',
+  'team.healthDeliverableConflict': 'The parts of split ticket “{title}” declared deliverables that differ in result, recipient or member ({detail}): the router integrates them by sending the final result with superagent_reply (purpose result, with this ticket\'s ticket_id and the integrated deliverable), and the deliverables table records it when every part came from one member{archive}',
+  'team.healthDeliverableConflictArchive': '. The router has to integrate them before state retention archives the parent, from about {at} (superagentStateKeepDays, 2 days by default, after the parent ended)',
   'team.healthQueued': '{count} ticket(s) queued for over {minutes} minutes (oldest: “{title}”): {why}',
   'team.healthQueuedBusy': 'waiting for member {session}, whose current ticket has not ended; the router can reassign to an idle member',
   'team.healthQueuedAbsent': 'waiting for member {session}, who is no longer on the team; ask the router to reassign',

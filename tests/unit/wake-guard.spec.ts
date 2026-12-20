@@ -8,6 +8,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { mkdirSync, truncateSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
+import { isWakeExcludedSession } from '../../src/config.ts'
 import { getHeapStatistics } from 'node:v8'
 import { Context, Service } from '@deepseek-ai/cordis'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
@@ -26,11 +27,49 @@ import {
   checkWakeAdmission,
   computeDefaultWakeMemoryBudgetMiB,
   estimateWakeHeapExpansionBytes,
+  heapPressureWarning,
+  readProcessSwapBytes,
   isSessionWakeExcluded,
   wakeRefusalText,
 } from '../../src/wake-guard.ts'
 
 const MIB = 1024 * 1024
+
+describe('#990 process swap and heap pressure', () => {
+  it('reads only a valid Linux VmSwap value and tolerates missing or unsupported readings', () => {
+    expect(readProcessSwapBytes('linux', () => 'VmRSS: 42 kB\nVmSwap: 781160 kB\n')).toBe(781160 * 1024)
+    expect(readProcessSwapBytes('linux', () => 'VmSwap: 0 kB')).toBe(0)
+    expect(readProcessSwapBytes('linux', () => 'VmSwap: -1 kB')).toBeUndefined()
+    expect(readProcessSwapBytes('linux', () => { throw new Error('unavailable') })).toBeUndefined()
+    const read = vi.fn(() => 'VmSwap: 7 kB')
+    expect(readProcessSwapBytes('darwin', read)).toBeUndefined()
+    expect(read).not.toHaveBeenCalled()
+  })
+
+  it('defers wake at RSS plus swap budget and admits after swap falls, preserving RSS measurements', () => {
+    let swap = 800 * MIB
+    const coordinator = new WakeCoordinator({
+      config: () => ({ memoryBudgetMiB: 2800 }),
+      readRssBytes: () => 2000 * MIB,
+      readSwapBytes: () => swap,
+      readLogSizeBytes: () => 0,
+      startMaterialize: () => Promise.resolve('live'),
+    })
+    try {
+      expect(coordinator.check('seat', 'route')).toMatchObject({ allow: false, reason: 'memory-budget', action: 'defer', rssBytes: 2000 * MIB, swapBytes: 800 * MIB })
+      expect(coordinator.snapshot()).toMatchObject({ rssMiB: 2000, swapMiB: 800 })
+      swap = 799 * MIB
+      expect(coordinator.check('seat', 'route')).toMatchObject({ allow: true })
+    } finally { coordinator.dispose() }
+  })
+
+  it('warns at 60% heap use and reports swap availability accurately', () => {
+    const sample = { rss: 2000 * MIB, heapUsed: 2399 * MIB, heapSizeLimit: 4000 * MIB }
+    expect(heapPressureWarning(sample)).toBeUndefined()
+    expect(heapPressureWarning({ ...sample, heapUsed: 2400 * MIB, swapBytes: 763 * MIB })).toContain('swap=763.0 MiB')
+    expect(heapPressureWarning({ ...sample, heapUsed: 2400 * MIB })).toContain('swap=unknown')
+  })
+})
 
 class FakeAgentsService extends Service {
   readonly map = new Map<string, Agent>()
@@ -123,6 +162,55 @@ async function createHost(home: string, overrides: Partial<Config> = {}) {
 }
 
 describe('#990 wake-guard pure admission & WakeCoordinator', () => {
+  it('matches an imported session whose id has no session- prefix by its import short id (review of #1541, should-fix 1)', () => {
+    const imported = 'import-0123abcd-4444-4555-8666-777777777777'
+    for (const entry of ['import-0123abcd', 'IMPORT-0123ABCD', '0123abcd']) {
+      expect(isSessionWakeExcluded(imported, [entry]), entry).toBe(true)
+      expect(isWakeExcludedSession(imported, [entry]), entry).toBe(true)
+    }
+    for (const entry of ['import-0123abce', '0123abce', 'import01']) {
+      expect(isSessionWakeExcluded(imported, [entry]), entry).toBe(false)
+      expect(isWakeExcludedSession(imported, [entry]), entry).toBe(false)
+    }
+  })
+
+  it('matches the short id the plugin shows for a session- or import- id, as the team health does (#1540)', () => {
+    const id = 'session-b1111111bbbb2222'
+    expect(isSessionWakeExcluded(id, ['b1111111'])).toBe(true)
+    expect(isSessionWakeExcluded(id, ['  B1111111 '])).toBe(true)
+    expect(isSessionWakeExcluded(id, ['bbbb2222', 'sessionb'])).toBe(false)
+    // Review of #1545, nit 3: a short id that is not 8 hex is no entry, so `schedule` names no `session-schedule-…`.
+    expect(isSessionWakeExcluded(`session-schedule-${'ab'.repeat(32)}`, ['schedule'])).toBe(false)
+    expect(isWakeExcludedSession(`session-schedule-${'ab'.repeat(32)}`, ['schedule'])).toBe(false)
+    // #1552: the short id is the first 8 characters, as `id8` shows them; a separator among them leaves none to name.
+    for (const [session, entry] of [['dead-beef-session-0123abcd-1111-4222-8333-444444444444', 'deadbeef'], ['session-0123-abcd-ef01-2345', '0123abcd']] as const) {
+      expect(isSessionWakeExcluded(session, [entry]), session).toBe(false)
+      expect(isWakeExcludedSession(session, [entry]), session).toBe(false)
+      expect(isSessionWakeExcluded(session, [session])).toBe(true)
+    }
+    const imported = 'session-import-0123abcdef99'
+    expect(isSessionWakeExcluded(imported, ['import-0123abcd'])).toBe(true)
+    expect(isSessionWakeExcluded(imported, ['0123abcd'])).toBe(true)
+    for (const [session, entry] of [[id, 'b1111111'], [imported, 'import-0123abcd'], ['2d98ac34-1111-4222-8333-444444444444', '2d98ac34'], [id, 'deadbeef']] as const) {
+      expect(isWakeExcludedSession(session, [entry])).toBe(isSessionWakeExcluded(session, [entry]))
+    }
+    // A member listed by its short id is not woken on any path.
+    for (const path of ['boot', 'reconcile', 'route'] as const) {
+      expect(checkWakeAdmission({ sessionId: id, path, config: { excludeSessions: ['b1111111'] }, logSizeBytes: 1 * MIB, rssBytes: 100 * MIB }))
+        .toMatchObject({ allow: false, reason: 'excluded', action: 'skip' })
+    }
+  })
+
+  it('matches an upper-case session id by its short id written in either case (review of #1553, N1)', () => {
+    for (const id of ['session-2D98AC34-1111-4222-8333-444444444444', '2D98AC34-1111-4222-8333-444444444444']) {
+      expect(isSessionWakeExcluded(id, ['2d98ac34']), id).toBe(true)
+      expect(isWakeExcludedSession(id, ['2D98AC34']), id).toBe(true)
+    }
+    const imported = 'import-0123ABCD-4444-4555-8666-777777777777'
+    expect(isSessionWakeExcluded(imported, ['0123abcd'])).toBe(true)
+    expect(isSessionWakeExcluded(imported, ['import-0123abcd'])).toBe(true)
+  })
+
   it('matches per-session exclude by exact full ID or 8-hex short prefix', () => {
     const id = '2d98ac34-1111-4222-8333-444444444444'
     expect(isSessionWakeExcluded(id, [])).toBe(false)
@@ -646,12 +734,14 @@ describe('#990 wake-guard integration across boot prewarm, reconcile, and on-dem
     let peakWakes = 0
     const gates = new Map<string, () => void>()
     const started: string[] = []
+    let disposing = false
+    const routes: Promise<unknown>[] = []
     host.ctx.provide('sessionController', {
       resolveAgent: async (id: string) => {
         started.push(id)
         activeWakes += 1
         peakWakes = Math.max(peakWakes, activeWakes)
-        await new Promise<void>(resolve => { gates.set(id, resolve) })
+        if (!disposing) await new Promise<void>(resolve => { gates.set(id, resolve) })
         activeWakes -= 1
         const ag = fakeAgent(id)
         host.agents.map.set(id, ag)
@@ -677,12 +767,19 @@ describe('#990 wake-guard integration across boot prewarm, reconcile, and on-dem
 
       // Two concurrent on-demand route wakes for targetA and targetB serialize strictly 1 at a time!
       const pA = postDirect('dsh/11111111')
+      routes.push(pA)
+      void pA.catch(() => {}) // A failed assertion can close the listener before a pending request settles.
+      await vi.waitFor(() => { expect(started).toEqual([targetA]) }, { timeout: 10_000 })
       const pB = postDirect('dsh/22222222')
-      await vi.waitFor(() => { expect(started).toEqual([targetA]) })
+      routes.push(pB)
+      void pB.catch(() => {})
+      await vi.waitFor(async () => {
+        expect(await (await fetch(`${host.url}/__dsh_a2a/state`)).json()).toMatchObject({ wakeGuard: { activeIds: [targetA], queuedIds: [targetB] } })
+      }, { timeout: 10_000 })
       expect(peakWakes).toBe(1)
 
       gates.get(targetA)!()
-      await vi.waitFor(() => { expect(started).toEqual([targetA, targetB]) })
+      await vi.waitFor(() => { expect(started).toEqual([targetA, targetB]) }, { timeout: 10_000 })
       expect(peakWakes).toBe(1)
 
       gates.get(targetB)!()
@@ -691,7 +788,10 @@ describe('#990 wake-guard integration across boot prewarm, reconcile, and on-dem
       expect(outB.error).toBeUndefined()
       expect(peakWakes).toBe(1)
     } finally {
+      disposing = true
+      for (const release of gates.values()) release()
       await host.dispose()
+      await Promise.allSettled(routes)
     }
   })
 
@@ -925,8 +1025,10 @@ describe('#990 wake-guard integration across boot prewarm, reconcile, and on-dem
       originClaimWindow: true,
     })
     const woken: string[] = []
+    let swapBytes = 200 * MIB
     host.ctx.provide('a2aWakeMemoryReader' as never, (() => ({
       rss: 3_050 * MIB,
+      swapBytes,
       heapUsed: 2_950 * MIB, // + 48*8 (384 MiB) = 3334 MiB >= 3216 MiB; + 1*8 (8 MiB) = 2958 MiB < 3216 MiB
       heapSizeLimit: 4_288 * MIB,
     })) as never)
@@ -948,6 +1050,11 @@ describe('#990 wake-guard integration across boot prewarm, reconcile, and on-dem
         body: JSON.stringify({ team: `dsh/${id.slice(0, 8)}`, message: 'ping', wait: false, caller: 'ext/12345678' }),
       }).then(r => r.json() as Promise<{ error?: string }>)
 
+      const swapBlocked = await postDirect(tinyId)
+      expect(swapBlocked.error).toContain('RSS + swap')
+      expect(woken).toEqual([])
+      swapBytes = 0
+
       const blocked = await postDirect(bigId)
       expect(blocked.error).toContain('wakeMemoryBudgetMiB')
       expect(blocked.error).toContain('est. wake expansion')
@@ -960,13 +1067,281 @@ describe('#990 wake-guard integration across boot prewarm, reconcile, and on-dem
       expect(woken).toEqual([tinyId])
 
       const state = await (await fetch(`${host.url}/__dsh_a2a/state`)).json() as {
-        wakeGuard: { heapUsedMiB?: number; heapSizeLimitMiB?: number; recentBlocked: Array<{ id: string; reason: string; estimatedExpansionBytes?: number }> }
+        wakeGuard: { rssMiB: number; swapMiB?: number; heapUsedMiB?: number; heapSizeLimitMiB?: number; recentBlocked: Array<{ id: string; reason: string; estimatedExpansionBytes?: number; swapBytes?: number }> }
       }
+      expect(state.wakeGuard.rssMiB).toBe(3050)
+      expect(state.wakeGuard.swapMiB).toBe(0)
+      expect(state.wakeGuard.recentBlocked.some(b => b.id === tinyId && b.reason === 'memory-budget' && b.swapBytes === 200 * MIB)).toBe(true)
       expect(state.wakeGuard.heapUsedMiB).toBe(2950)
       expect(state.wakeGuard.heapSizeLimitMiB).toBe(4288)
       expect(state.wakeGuard.recentBlocked.some(b => b.id === bigId && b.reason === 'heap-expansion' && b.estimatedExpansionBytes === 384 * MIB)).toBe(true)
     } finally {
       await host.dispose()
     }
+  })
+})
+
+// #1488 review: a turn delivered while the runtime is being unloaded must not be accepted into a
+// loop that is about to drop its inbox. The coordinator holds the per-id slot for the release.
+describe('#1488 idle unload holds the wake slot', () => {
+  function unloadCoordinator(runtime: { live: string }) {
+    // startMaterialize stands for resolveAgent: it answers with whatever the host registry holds.
+    const startMaterialize = vi.fn(async (_id: string) => runtime.live)
+    const coordinator = new WakeCoordinator<string>({
+      config: () => ({}),
+      readRssBytes: () => 0,
+      readLogSizeBytes: () => 0,
+      startMaterialize,
+    })
+    return { coordinator, startMaterialize }
+  }
+
+  it('a wake delivered during the unload waits and receives the resumed runtime, not the disposing one', async () => {
+    const runtime = { live: 'disposing-agent' }
+    let finishUnload!: () => void
+    let unloadStarted!: () => void
+    const started = new Promise<void>(resolve => { unloadStarted = resolve })
+    const unloading = new Promise<void>(resolve => { finishUnload = resolve })
+    const { coordinator, startMaterialize } = unloadCoordinator(runtime)
+    try {
+      const hold = coordinator.holdDuring('seat', async () => {
+        unloadStarted()
+        await unloading
+        // The host has dropped the old runtime; the next resolve resumes a fresh one.
+        runtime.live = 'resumed-agent'
+        return true
+      }, async () => {
+        // after(): the resume the release performs once the registry is clear.
+        return startMaterialize('seat')
+      })
+      await started
+      expect(coordinator.hasInFlight('seat')).toBe(true)
+      // The turn arrives now: the registry still answers with the disposing agent.
+      expect(runtime.live).toBe('disposing-agent')
+
+      const delivered = coordinator.enqueue('seat', 'route', 'foreground')!
+      let settled = false
+      void delivered.then(() => { settled = true })
+      await Promise.resolve()
+      await Promise.resolve()
+      // It is held for the release: not settled while the unload is in progress…
+      expect(settled).toBe(false)
+      // …and it did not start its own resolve against the disposing runtime.
+      expect(startMaterialize).toHaveBeenCalledTimes(0)
+
+      finishUnload()
+      await hold
+      // It resolves to the resumed runtime and never to the disposing one.
+      await expect(delivered).resolves.toBe('resumed-agent')
+      expect(coordinator.hasInFlight('seat')).toBe(false)
+    } finally {
+      coordinator.dispose()
+    }
+  })
+
+  it('a refused or failed unload hands the waiter the runtime that is still live', async () => {
+    const runtime = { live: 'still-live-agent' }
+    for (const outcome of ['refused', 'threw'] as const) {
+      const { coordinator, startMaterialize } = unloadCoordinator(runtime)
+      try {
+        const hold = coordinator.holdDuring('seat', async () => {
+          if (outcome === 'threw') throw new Error('teardown failed')
+          return false
+        }, async () => startMaterialize('seat'))
+        const delivered = coordinator.enqueue('seat', 'route', 'foreground')!
+        if (outcome === 'threw') await expect(hold).rejects.toThrow('teardown failed')
+        else await hold
+        await expect(delivered).resolves.toBe('still-live-agent')
+        expect(coordinator.hasInFlight('seat')).toBe(false)
+      } finally {
+        coordinator.dispose()
+      }
+    }
+  })
+
+  it('a wake that comes once the release has settled is never handed a missing runtime', async () => {
+    // Whatever the microtask the wake lands on: counted as a waiter (the resumed runtime) or after the slot is given up
+    // (a fresh wake of its own), never the flight of a hold that resumed nothing.
+    for (let depth = 0; depth <= 12; depth += 1) {
+      const startMaterialize = vi.fn(async (_id: string) => 'fresh-agent')
+      const coordinator = new WakeCoordinator<string>({ config: () => ({}), readRssBytes: () => 0, readLogSizeBytes: () => 0, startMaterialize })
+      try {
+        let joined: Promise<string> | undefined
+        const resumed = vi.fn(async () => 'resumed-agent')
+        const held = coordinator.holdDuring('seat', async () => {
+          let chain = Promise.resolve()
+          for (let i = 0; i < depth; i += 1) chain = chain.then(() => {})
+          void chain.then(() => { joined = coordinator.enqueue('seat', 'route', 'foreground') })
+          return true
+        }, resumed)
+        const waited = await held
+        await vi.waitFor(() => { expect(joined).toBeDefined() })
+        const agent = await joined
+        expect(agent, `depth ${String(depth)}`).toBe(waited ? 'resumed-agent' : 'fresh-agent')
+        expect(resumed).toHaveBeenCalledTimes(waited ? 1 : 0)
+        expect(startMaterialize).toHaveBeenCalledTimes(waited ? 0 : 1)
+      } finally {
+        coordinator.dispose()
+      }
+    }
+  })
+
+  it('refuses to hold a slot that already has a wake in flight', async () => {
+    let release!: (id: string) => void
+    const coordinator = new WakeCoordinator<string>({
+      config: () => ({}),
+      readRssBytes: () => 0,
+      readLogSizeBytes: () => 0,
+      startMaterialize: () => new Promise<string>(resolve => { release = resolve }),
+    })
+    try {
+      void coordinator.enqueue('seat', 'route', 'foreground')
+      await expect(coordinator.holdDuring('seat', async () => true, async () => 'x')).rejects.toThrow('already in flight')
+      release('first')
+    } finally {
+      coordinator.dispose()
+    }
+  })
+
+  // #1488 review round 2, blocker 1: the resume belongs to a waiter. With nobody waiting the runtime
+  // stays released — an unconditional resume reloaded the history right after every unload, gave
+  // the memory back and restarted the idle clock, so the unload achieved nothing.
+  it('does not resume when nobody waited: the runtime stays released', async () => {
+    const runtime = { live: 'agent-before-unload' }
+    const resume = vi.fn(async () => 'resumed-agent')
+    const { coordinator, startMaterialize } = unloadCoordinator(runtime)
+    try {
+      let unloadFinished = false
+      const anyoneWaited = await coordinator.holdDuring('seat', async () => {
+        runtime.live = 'released'
+        unloadFinished = true
+        return true
+      }, resume)
+      expect(unloadFinished).toBe(true)
+      expect(anyoneWaited).toBe(false)
+      expect(resume).toHaveBeenCalledTimes(0)
+      expect(startMaterialize).toHaveBeenCalledTimes(0)
+      // Released and still released: nothing put it back.
+      expect(runtime.live).toBe('released')
+      expect(coordinator.hasInFlight('seat')).toBe(false)
+    } finally {
+      coordinator.dispose()
+    }
+  })
+
+  it('resumes exactly once when a wake waited, and only after the release', async () => {
+    const runtime = { live: 'agent-before-unload' }
+    let finishUnload!: () => void
+    const started = new Promise<void>(resolve => { finishUnload = resolve })
+    const resume = vi.fn(async () => { runtime.live = 'resumed-agent'; return runtime.live })
+    const coordinator = new WakeCoordinator<string>({
+      config: () => ({}),
+      readRssBytes: () => 0,
+      readLogSizeBytes: () => 0,
+      startMaterialize: () => Promise.resolve(runtime.live),
+    })
+    try {
+      const hold = coordinator.holdDuring('seat', async () => { await started; runtime.live = 'released'; return true }, resume)
+      const waiter = coordinator.enqueue('seat', 'route', 'foreground')!
+      expect(resume).toHaveBeenCalledTimes(0)
+      finishUnload()
+      expect(await hold).toBe(true)
+      await expect(waiter).resolves.toBe('resumed-agent')
+      expect(resume).toHaveBeenCalledTimes(1)
+    } finally {
+      coordinator.dispose()
+    }
+  })
+})
+
+describe('#1488 a wake refusal that memory does not lift', () => {
+  const MiB = 1024 * 1024
+  const seat = 'session-seat0001'
+  const coordinatorWith = (config: Record<string, unknown>, logBytes: number) => new WakeCoordinator<string>({
+    config: () => config,
+    // Far over any budget: check() answers memory-budget first, lastingRefusal() looks past it.
+    readRssBytes: () => 64 * 1024 * MiB,
+    readLogSizeBytes: () => logBytes,
+    readHeapStats: () => ({ heapUsed: 64 * 1024 * MiB, heapSizeLimit: 64 * 1024 * MiB }),
+    startMaterialize: async () => 'agent',
+  })
+
+  it.each([
+    ['an excluded session', { excludeSessions: [seat] }, 0, 'excluded'],
+    ['a log over wakeMaxLogMiB under policy queue', { maxLogMiB: 50, overLimitPolicy: 'queue' }, 60 * MiB, 'log-too-large'],
+    ['a log over wakeMaxLogMiB under policy skip', { maxLogMiB: 50, overLimitPolicy: 'skip' }, 60 * MiB, 'log-too-large'],
+    ['a log over wakeMaxLogMiB under policy defer, which lets a route wake load it', { maxLogMiB: 50, overLimitPolicy: 'defer' }, 60 * MiB, undefined],
+    ['a log under wakeMaxLogMiB while memory is over budget', { maxLogMiB: 50, overLimitPolicy: 'queue', memoryBudgetMiB: 100 }, MiB, undefined],
+    ['a log over wakeMaxLogMiB while memory is over budget', { maxLogMiB: 50, overLimitPolicy: 'queue', memoryBudgetMiB: 100 }, 60 * MiB, 'log-too-large'],
+    ['#1525: a log within wakeMaxLogMiB whose own replay estimate reaches the budget', { maxLogMiB: 50, overLimitPolicy: 'queue', memoryBudgetMiB: 100 }, 20 * MiB, 'heap-expansion'],
+    ['#1525: the same log with no log size check (wakeMaxLogMiB 0)', { maxLogMiB: 0, overLimitPolicy: 'queue', memoryBudgetMiB: 100 }, 20 * MiB, 'heap-expansion'],
+  ])('%s', (_case, config, logBytes, reason) => {
+    const coordinator = coordinatorWith(config, logBytes)
+    try {
+      if (config.memoryBudgetMiB !== undefined) expect(coordinator.check(seat, 'route')).toMatchObject({ allow: false, reason: 'memory-budget' })
+      expect(coordinator.lastingRefusal(seat, 'route')?.reason).toBe(reason)
+    } finally {
+      coordinator.dispose()
+    }
+  })
+})
+
+describe('#1512 heldReason: why a queued wake waits', () => {
+  const flush = async (): Promise<void> => { for (let i = 0; i < 10; i++) await Promise.resolve() }
+  // One wake loads at a time, and the budget is 100 MiB.
+  function coordinatorFor(policy: 'queue' | 'skip' | 'defer') {
+    const memory = { rss: 50 * MIB, heap: 0 }
+    const finish: Array<() => void> = []
+    const c = new WakeCoordinator<string>({
+      config: () => ({ memoryBudgetMiB: 100, maxConcurrent: 1, overLimitPolicy: policy }), readRssBytes: () => memory.rss, readLogSizeBytes: () => 0,
+      readHeapStats: () => ({ heapUsed: memory.heap, heapSizeLimit: 4288 * MIB }),
+      startMaterialize: id => new Promise<string>(resolve => { finish.push(() => { resolve(id) }) }),
+    })
+    return { c, memory, finish }
+  }
+  it.each(['skip', 'defer'] as const)('under %s, is the host-wide hold of the wake the drain stopped at, and of every wake queued behind it', async policy => {
+    const { c, memory, finish } = coordinatorFor(policy)
+    try {
+      void c.enqueue('x', 'route', 'foreground')
+      memory.rss = 150 * MIB
+      void c.enqueue('m', 'route', 'foreground').catch(() => {})
+      void c.enqueue('n', 'route', 'foreground').catch(() => {})
+      // Waiting for the one slot is not being held.
+      expect([c.heldReason('m'), c.heldReason('n')]).toEqual([undefined, undefined])
+      finish.shift()!()
+      await flush()
+      expect([c.heldReason('x'), c.heldReason('m'), c.heldReason('n')]).toEqual([undefined, 'memory-budget', 'memory-budget'])
+      expect(c.snapshot().queuedBlocked.map(record => record.id)).toEqual(['m'])
+      memory.rss = 50 * MIB
+      c.poke()
+      expect([c.heldReason('m'), c.heldReason('n')]).toEqual([undefined, undefined])
+    } finally { c.dispose() }
+  })
+  it('#1524: is heap-budget when the V8 heap, not RSS, is over the budget', async () => {
+    const { c, memory, finish } = coordinatorFor('defer')
+    try {
+      void c.enqueue('x', 'route', 'foreground')
+      memory.heap = 150 * MIB
+      void c.enqueue('m', 'route', 'foreground').catch(() => {})
+      finish.shift()!()
+      await flush()
+      expect(c.heldReason('m')).toBe('heap-budget')
+      memory.heap = 0
+      c.poke()
+      expect(c.heldReason('m')).toBeUndefined()
+    } finally { c.dispose() }
+  })
+  it('under queue, is a wake\'s own hold only: one queued behind a held background wake waits for the slot', () => {
+    const { c, memory } = coordinatorFor('queue')
+    try {
+      memory.rss = 150 * MIB
+      void c.enqueue('b', 'reconcile', 'background').catch(() => {})
+      expect(c.heldReason('b')).toBe('memory-budget')
+      memory.rss = 50 * MIB
+      void c.enqueue('x', 'route', 'foreground')
+      memory.rss = 150 * MIB
+      void c.enqueue('m', 'reconcile', 'background').catch(() => {})
+      expect([c.heldReason('b'), c.heldReason('m')]).toEqual(['memory-budget', undefined])
+    } finally { c.dispose() }
   })
 })

@@ -9,16 +9,18 @@ import { pathToFileURL } from 'node:url'
 import { homedir } from 'node:os'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
-import { apply, compatiblePtcRuntime, inject, name } from '../../src/superagent/ptc.ts'
+import { apply, compatiblePtcRuntime, inject, name, presentsByMode, ptcGap, requestToolNames, SeatRequests } from '../../src/superagent/ptc.ts'
+import { Session, SessionId } from '@deepseek-ai/dsh-session'
 
 const runtime = () => ({ language: 'typescript', programFormat: 'function-body', retainsState: false, release() {}, resolve() {}, run() {} })
 const flush = () => new Promise<void>(resolve => setImmediate(resolve))
 
-function host(options: { oldTools?: boolean; registry?: boolean; imported?: () => Promise<unknown> } = {}) {
+function host(options: { oldTools?: boolean; noSeam?: boolean; registry?: boolean; imported?: () => Promise<unknown> } = {}) {
   const ctx = new Context()
   const mounted = vi.fn(), removed = vi.fn(), warn = vi.fn()
-  const setExecutor = options.oldTools || options.registry ? undefined : vi.fn()
-  ctx.provide('tools', { setExecutor, ...(options.registry ? { setRoot: vi.fn() } : {}) } as never)
+  const setExecutor = options.oldTools || options.noSeam || options.registry ? undefined : vi.fn()
+  // Old tools present each scope through `presentAs`; tools with no seam have none of the three (#1529).
+  ctx.provide('tools', { setExecutor, ...(options.registry ? { setRoot: vi.fn() } : {}), ...(options.oldTools ? { presentAs: vi.fn() } : {}) } as never)
   ctx.provide('systemPrompt', {} as never)
   const executor = { apply(child: Context) { mounted(); child.effect(() => () => { removed() }) } }
   const importer = vi.fn(options.imported ?? (async () => executor))
@@ -91,6 +93,8 @@ describe('optional team PTC entry', () => {
       const loader = new Loader(ctx)
       loader.internal = { import: async (id: string) => { imports.push(id); throw Error('new executor must not be resolved by this legacy host') } } as never
       expect(typeof (ctx.get('tools') as unknown as { setExecutor?: unknown }).setExecutor).toBe('undefined')
+      // Real old tools present each scope by their own mode, so they are no gap to report (#1529).
+      expect(ptcGap(ctx.get('tools'))).toBeUndefined()
       expect(compatiblePtcRuntime(ctx.get('ptcRuntime'))).toBe(false)
       await ctx.plugin({ name, inject, apply })
       expect(imports).toEqual([])
@@ -130,6 +134,21 @@ describe('optional team PTC entry', () => {
       if (timing === 'late') expect(h.warn).toHaveBeenCalledWith(expect.stringContaining('PTC registry runtime unavailable'))
     } finally { await h.ctx.fiber.dispose() }
     expect(h.removed).toHaveBeenCalledTimes(1)
+  })
+
+  it('waits for a runtime on the executor without a warning; each registry mount warns while it waits (review of #1559, N5)', async () => {
+    const executor = host(), registry = host({ registry: true })
+    try {
+      await executor.load(); await executor.load(); await flush()
+      expect(executor.mounted).not.toHaveBeenCalled()
+      await executor.provide()
+      await vi.waitFor(() => expect(executor.mounted).toHaveBeenCalledTimes(2))
+      expect(executor.warn).not.toHaveBeenCalled()
+      await registry.load(); await registry.load(); await flush()
+      expect(registry.warn.mock.calls.map(call => call[0])).toEqual(Array(2).fill('superagent: PTC registry runtime unavailable; waiting for a compatible provider'))
+      await registry.provide()
+      await vi.waitFor(() => expect(registry.mounted).toHaveBeenCalledTimes(2))
+    } finally { await executor.ctx.fiber.dispose(); await registry.ctx.fiber.dispose() }
   })
 
   it('reports a missing registry and refuses a broken registry dependency', async () => {
@@ -242,5 +261,141 @@ describe('optional team PTC entry', () => {
       await loading
       expect(h.mounted).not.toHaveBeenCalled()
     } finally { await h.ctx.fiber.dispose() }
+  })
+})
+
+describe('tools with no code-mode API (#1529)', () => {
+  it('names the gap only for tools with none of setRoot, setExecutor and presentAs', () => {
+    expect(ptcGap({})).toBe('no-scoped-api')
+    expect(ptcGap({ setExecutor: undefined, setRoot: 'not a function' })).toBe('no-scoped-api')
+    expect(ptcGap({ setRoot() {} })).toBeUndefined()
+    expect(ptcGap({ setExecutor() {} })).toBeUndefined()
+    expect(ptcGap({ presentAs() {} })).toBeUndefined()
+    expect(ptcGap(undefined)).toBeUndefined()
+    expect(ptcGap(null)).toBeUndefined()
+  })
+
+  it('warns once per app however many presets mount it, and imports nothing', async () => {
+    const h = host({ noSeam: true })
+    try {
+      await h.load()
+      await h.load()
+      await flush()
+      expect(h.importer).not.toHaveBeenCalled()
+      expect(h.mounted).not.toHaveBeenCalled()
+      expect(h.warn).toHaveBeenCalledOnce()
+      expect(h.warn).toHaveBeenCalledWith(expect.stringContaining('code mode is off'))
+    } finally { await h.ctx.fiber.dispose() }
+    const other = host({ noSeam: true })
+    try {
+      await other.load()
+      expect(other.warn).toHaveBeenCalledOnce()
+    } finally { await other.ctx.fiber.dispose() }
+  })
+
+  it('reads the app by Cordis 4.2\'s root symbol, where ctx.root throws: one warning, no rejection (review of #1531, B1)', async () => {
+    const app = {}
+    const warn = vi.fn()
+    const preset = (): Context => {
+      const ctx = { get: (key: string) => key === 'tools' ? {} : undefined, logger: { warn } } as Record<string | symbol, unknown>
+      Object.defineProperty(ctx, 'root', { get() { throw new Error('cannot get property "root" without inject') } })
+      ctx[Symbol.for('cordis.root')] = app
+      return ctx as unknown as Context
+    }
+    await expect(apply(preset())).resolves.toBeUndefined()
+    await expect(apply(preset())).resolves.toBeUndefined()
+    expect(warn).toHaveBeenCalledOnce()
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('code mode is off'))
+  })
+
+  it('stays quiet on old tools, which present each scope by their own mode', async () => {
+    const h = host({ oldTools: true })
+    try {
+      await h.load()
+      expect(h.warn).not.toHaveBeenCalled()
+    } finally { await h.ctx.fiber.dispose() }
+  })
+})
+
+describe('the tools a session saw on its latest request (#1529)', () => {
+  const agent = (requestHeader?: () => unknown) => ({ session: requestHeader === undefined ? {} : { requestHeader } })
+  it('reads the names from the header, and nothing before a first request or without the fold', () => {
+    expect(requestToolNames(agent(() => ({ config: {}, tools: [{ name: 'bash' }, { name: 'read' }, { name: 7 }] })))).toEqual(['bash', 'read'])
+    expect(requestToolNames(agent(() => ({ config: {} })))).toEqual([])
+    expect(requestToolNames(agent(() => undefined))).toBeUndefined()
+    expect(requestToolNames(agent(() => { throw Error('fold failed') }))).toBeUndefined()
+    expect(requestToolNames(agent())).toBeUndefined()
+    expect(requestToolNames({})).toBeUndefined()
+    expect(requestToolNames(undefined)).toBeUndefined()
+  })
+
+  it("reads a real session's fold of its request/header events, the latest one winning", () => {
+    const session = Session.create(SessionId('session-code0000mode0001'), [], { version: 4, id: 'session-code0000mode0001', createdAt: Date.now(), isSeeded: false } as never)
+    expect(requestToolNames({ session })).toBeUndefined()
+    const schema = (name: string) => ({ name, description: name, parameters: { type: 'object', properties: {} } })
+    session.append('request/header', { header: { config: { provider: 'p', model: 'm' }, tools: [schema('bash'), schema('read')] }, reason: 'initial' } as never)
+    expect(requestToolNames({ session })).toEqual(['bash', 'read'])
+    session.append('request/header', { header: { config: { provider: 'p', model: 'm' }, tools: [schema('run_code')] }, reason: 'change' } as never)
+    expect(requestToolNames({ session })).toEqual(['run_code'])
+  })
+})
+
+describe("each seat's latest request this process built (#1529, review of #1532)", () => {
+  const PRESET = 'superagent-member'
+  const schema = (name: string) => ({ name, description: name, parameters: { type: 'object', properties: {} } })
+  const header = (...names: string[]) => ({ header: { config: { provider: 'p', model: 'm' }, tools: names.map(schema) }, reason: 'initial' }) as never
+  const sessionOf = (id: string, stored: readonly unknown[] = []) => Session.create(SessionId(id), stored as never, { version: 4, id, createdAt: Date.now(), isSeeded: false } as never)
+
+  it("counts a header only from the session's current lifecycle: a restored seat says nothing before its first request since the load", () => {
+    const id = 'session-restored0000000001'
+    const before = sessionOf(id)
+    before.append('request/header', header('bash', 'read'))
+    const loaded = sessionOf(id, before.snapshotEvents())
+    const requests = new SeatRequests()
+    expect(requestToolNames({ session: loaded })).toEqual(['bash', 'read'])
+    expect(requests.read(id, { session: loaded }, false, PRESET)).toBeUndefined()
+    loaded.append('request/header', header('run_code'))
+    expect(requests.read(id, { session: loaded }, false, PRESET)).toEqual({ preset: PRESET, tools: ['run_code'] })
+  })
+
+  it('reads a new session from its first request, and says nothing where the lifecycle offset is missing or unreadable', () => {
+    const requests = new SeatRequests()
+    const fresh = sessionOf('session-fresh000000000001')
+    expect(requests.read('a', { session: fresh }, false, PRESET)).toBeUndefined()
+    fresh.append('request/header', header('bash'))
+    expect(requests.read('a', { session: fresh }, false, PRESET)).toEqual({ preset: PRESET, tools: ['bash'] })
+    const requestHeader = () => ({ config: {}, tools: [{ name: 'bash' }] })
+    expect(requests.read('b', { session: { requestHeader, events: [{ type: 'request/header' }] } }, false, PRESET)).toBeUndefined()
+    const unreadable = { get firstLifecycleSeq(): number { throw Error('state error') }, requestHeader, events: [{ type: 'request/header' }] }
+    expect(requests.read('c', { session: unreadable }, false, PRESET)).toBeUndefined()
+    expect(requests.read('d', { session: { firstLifecycleSeq: 0, requestHeader, events: [{ type: 'request/header' }] } }, false, PRESET)).toEqual({ preset: PRESET, tools: ['bash'] })
+  })
+
+  it('keeps what a seat showed while it is idle-released and from a wake to its first request, and drops it once the seat is gone', () => {
+    const id = 'session-idle00000000000001'
+    const first = sessionOf(id)
+    first.append('request/header', header('bash'))
+    const requests = new SeatRequests()
+    const shown = { preset: PRESET, tools: ['bash'] }
+    expect(requests.read(id, { session: first }, false, PRESET)).toEqual(shown)
+    expect(requests.read(id, undefined, true, undefined)).toEqual(shown)
+    const woken = sessionOf(id, first.snapshotEvents())
+    expect(requests.read(id, { session: woken }, false, PRESET)).toEqual(shown)
+    woken.append('request/header', header('run_code'))
+    expect(requests.read(id, { session: woken }, false, PRESET)).toEqual({ preset: PRESET, tools: ['run_code'] })
+    expect(requests.read(id, undefined, false, undefined)).toBeUndefined()
+    expect(requests.read(id, undefined, true, undefined)).toBeUndefined()
+  })
+})
+
+describe('old tools present each scope by the tools row mode (#1529, review of #1532, S2)', () => {
+  it('holds for presentAs without a seam, and not once the tools have setExecutor or setRoot', () => {
+    const presentAs = () => undefined
+    expect(presentsByMode({ presentAs })).toBe(true)
+    expect(presentsByMode({ presentAs, setExecutor: () => undefined })).toBe(false)
+    expect(presentsByMode({ presentAs, setRoot: () => undefined })).toBe(false)
+    expect(presentsByMode({})).toBe(false)
+    expect(presentsByMode(undefined)).toBe(false)
+    expect(presentsByMode(null)).toBe(false)
   })
 })

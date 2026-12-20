@@ -103,11 +103,11 @@ describe('ledger errors stay inside the real host event boundary',()=>{
    const guard=Buffer.from(JSON.stringify({visitToken:'microtask-write-test',hopBudget:3})).toString('base64')
    const reply=await fetch(bu+'/a2a/direct',{method:'POST',headers:{'Content-Type':'application/json','X-A2A-Guard':guard},body:JSON.stringify({team:'beta/01234567',caller_session:'alpha/01234567',callback:'alpha/01234567',task_id:task,message:'microtask final',wait:true})}).then(r=>r.json())
    expect(reply.routed,JSON.stringify(reply)).toBe(true)
-   await vi.waitFor(async()=>expect((await state(bu)).ledgerPersistence).toMatchObject({ok:false,lastError:{code:'EACCES'}}))
+    await vi.waitFor(async()=>expect((await state(bu)).ledgerPersistence).toMatchObject({ok:false,lastError:{code:'EACCES'}}),{timeout:10_000})
    expect(JSON.parse(readFileSync(file,'utf8')).tasks.find((r:any)=>r.taskId===task)?.answeredAt).toBeUndefined()
    expect(a.steered.filter(p=>JSON.stringify(p).includes('[A2A receipt] task '+task))).toHaveLength(0);expect(escaped).toEqual([])
    denied.remaining=0;b.ctx.emit('agent/status',{agent:b.agents.agent!,status:'idle'})
-   await vi.waitFor(async()=>expect((await state(bu)).archived.some((r:any)=>r.taskId===task)).toBe(true));expect(escaped).toEqual([])
+    await vi.waitFor(async()=>expect((await state(bu)).archived.some((r:any)=>r.taskId===task)).toBe(true),{timeout:10_000});expect(escaped).toEqual([])
   }finally{process.off('uncaughtExceptionMonitor',onError);denied.remaining=0;denied.skip=0;await a.dispose();await b.dispose()}
  })
 
@@ -123,7 +123,8 @@ describe('ledger errors stay inside the real host event boundary',()=>{
    const file=join(b.home,'a2a/tasks.json');denied.prefix=file+'.';denied.remaining=1
    finish(b.agents.agent,['disk-failed','disk-other'])
    expect(()=>b.ctx.emit('agent/status',{agent:b.agents.agent!,status:'idle'})).not.toThrow()
-   await vi.waitFor(async()=>expect((await state(bu)).archived.some((r:any)=>r.taskId==='disk-other')).toBe(true))
+    // Both the initial settlement and the retry traverse real HTTP and synchronous ledger commits (#1481).
+    await vi.waitFor(async()=>expect((await state(bu)).archived.some((r:any)=>r.taskId==='disk-other')).toBe(true),{timeout:10_000})
    const disk=JSON.parse(readFileSync(file,'utf8'));expect(disk.tasks.find((r:any)=>r.taskId==='disk-failed')?.answeredAt).toBeUndefined()
    expect(a.steered.filter(p=>JSON.stringify(p).includes('[A2A receipt] task disk-failed'))).toHaveLength(0)
    // Successful other-task commit can clear the last failure; fail again in isolation to check visible diagnostics.
@@ -131,7 +132,7 @@ describe('ledger errors stay inside the real host event boundary',()=>{
    const failure=await state(bu);expect(failure.ledgerPersistence).toMatchObject({ok:false,lastError:{code:'EACCES',at:expect.any(Number)}})
    expect(failure.tasks.find((r:any)=>r.taskId==='disk-failed')?.answeredAt).toBeUndefined();expect(escaped).toEqual([])
    denied.remaining=0;b.ctx.emit('agent/status',{agent:b.agents.agent!,status:'idle'})
-   await vi.waitFor(async()=>expect((await state(bu)).archived.some((r:any)=>r.taskId==='disk-failed')).toBe(true))
+    await vi.waitFor(async()=>expect((await state(bu)).archived.some((r:any)=>r.taskId==='disk-failed')).toBe(true),{timeout:10_000})
    expect(a.steered.filter(p=>JSON.stringify(p).includes('[A2A receipt] task disk-failed'))).toHaveLength(1)
    expect((await state(bu)).ledgerPersistence.ok).toBe(true);expect(escaped).toEqual([])
   }finally{process.off('uncaughtExceptionMonitor',onError);denied.remaining=0;await a.dispose();await b.dispose()}

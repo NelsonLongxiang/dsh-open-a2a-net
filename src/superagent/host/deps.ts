@@ -30,8 +30,24 @@ import { DEFAULT_SETTINGS, WORKBENCH_CLI, WORKBENCH_OWNER, OBSERVER_OPEN_MAX, PR
 export interface SuperagentHostDeps {
   /** The a2a home directory; state lives under `<home>/superagent/`. */
   readonly home: string
-  /** Whether a local session is loaded and on the network, so the host can put a card into it (reliability R6). */
+  /** Whether a local session is loaded and on the network, so the host can put a card into it (reliability R6). A member the host unloaded for being idle counts: a card wakes it (#1488). */
   readonly sessionLoaded?: (sessionId: string) => boolean
+  /** #1488: whether the host unloaded this local member for being idle and nothing has loaded it since; a card for it wakes it. */
+  readonly idleReleased?: (sessionId: string) => boolean
+  /** #1488: whether the session's runtime is being loaded right now. */
+  readonly waking?: (sessionId: string) => boolean
+  /**
+   * #1502: why the last wake of a member the host unloaded for being idle failed (the wake guard's reason, such as
+   * `memory-budget`, or `wake-failed`), while its work keeps asking for it; undefined otherwise. Such a member counts as
+   * loaded, so its health says this instead of `member-not-loaded`.
+   */
+  readonly wakeRefused?: (sessionId: string) => string | undefined
+  /**
+   * #1512: why the wake of a member the host unloaded for being idle waits in the host's wake queue (under `skip` and
+   * `defer` a routed wake is held there while the host is over its memory budget); undefined otherwise. Such a member
+   * counts as loaded and as waking, so its work waits for it: its health says this instead.
+   */
+  readonly wakeHeld?: (sessionId: string) => string | undefined
   /** #1410: whether a local session is excluded from automatic wake (`wakeExcludeSessions`); intentionally cold seats do not raise not-loaded health cards. */
   readonly sessionWakeExcluded?: (sessionId: string) => boolean
   /** Whether the host has finished waking its sessions after starting: before that, one not loaded yet is no problem. */
@@ -107,6 +123,15 @@ export interface SuperagentHostDeps {
   readonly sessionLogHealth?: () => import('./session-log-health.ts').SessionLogHealthSnapshot
   /** #1447: read-only check for `dsh-subprocess-<pid>-*` scopes whose parent host is gone. Report only. */
   readonly orphanSubprocess?: () => import('./orphan-subprocess.ts').OrphanSubprocessReading
+  /** #1529: why the host's tools give team presets no code mode (`ptcGap`), or undefined when they offer a seam. */
+  readonly codeModeGap?: () => string | undefined
+  /**
+   * #1529: the preset a seat ran and the tool names its model saw on its latest request this process built
+   * (`SeatRequests`), kept while the seat is idle-released; undefined before such a request.
+   */
+  readonly seatRequest?: (session: string) => { readonly preset: string | undefined; readonly tools: readonly string[] } | undefined
+  /** #1529: whether the host's tools present each scope by the tools row's `mode` (old tools; `presentsByMode`). */
+  readonly toolsRowMode?: () => boolean
   /** The task ledger's state of a request the team identity received (owner ruling 2026-11-18: one book for receipts owed). */
   readonly receiptLedger?: (task: string) => import('./receipts.ts').LedgerOwed
   /** Where a request this team sent stands in the same book: still owed, dead-lettered, archived, or unknown. Archived and dead ones raise no `receipt-unsettled` health problem. */

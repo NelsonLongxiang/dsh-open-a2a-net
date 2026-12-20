@@ -24,6 +24,7 @@ import { hostname } from 'node:os'
 import { dirname } from 'node:path'
 import { CLI_HANDLE_RE } from './cli-deposit.ts'
 import { splitQualifiedMember, validMemberOwner, memberProvenance, splitTeamRef, validTeamOwner } from './canvas-member.ts'
+import { shortSessionId } from './session-short-id.ts'
 
 /** On-disk shape: ordered team entries, each an ordered member id list. */
 export interface SuspendedCanvasMember {
@@ -572,10 +573,9 @@ export class CanvasStore {
     if (this.readOnlyReason || this.failedSuspension) return { ok: false, error: this.state().error }
     const entry = this.teams.find(t => t.name === team), index = entry?.members.indexOf(member) ?? -1
     if (!entry || index < 0 || revision !== this.revision || expectedOwner !== (this.memberOwners[member] ?? null)) return { ok: false, error: 'canvas version, member slot or owner changed; refresh first' }
-    const sameId8 = (value: string) => value.replace(/^session-/, '').slice(0,8)
     const originalHandle = splitQualifiedMember(member)?.handle ?? member
     const replacementHandle = splitQualifiedMember(replacement)?.handle ?? replacement
-    if (member.includes('/') && (replacement.includes('/') ? originalHandle !== replacementHandle : !originalHandle.endsWith('/' + sameId8(replacement)))) return { ok: false, error: 'confirmation must identify the same original session handle' }
+    if (member.includes('/') && (replacement.includes('/') ? originalHandle !== replacementHandle : !originalHandle.endsWith('/' + shortSessionId(replacement)))) return { ok: false, error: 'confirmation must identify the same original session handle' }
     if (!member.includes('/') || !replacement || CLI_HANDLE_RE.test(member) || CLI_HANDLE_RE.test(replacement)) return { ok: false, error: 'session provenance confirmation only; CLI homes use their own controls' }
     const qualified = splitQualifiedMember(replacement)
     if ((replacement.includes('/') && !qualified) || (qualified && (!ownerKey || !validMemberOwner(replacement, ownerKey) || this.ownerConflict(replacement, ownerKey)))) return { ok: false, error: 'owner key/fingerprint conflict or unproved member' }

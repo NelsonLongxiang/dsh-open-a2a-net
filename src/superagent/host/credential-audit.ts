@@ -9,8 +9,9 @@
  * #895 (owner ruling 2026-11-26): every hit is still recorded, but only three things raise the owner's P1 card — a call
  * whose actual target is a protected credential file and that reads, sends or copies it; an actual request that carries an
  * Authorization or x-api-key header; and reading another session's token or credential files. A name that only appears in
- * a search term, a description, a note or the body of something written is recorded and nothing more. `credentialVerdict`
- * says which kinds are which; a shape it cannot read with confidence falls back to the old behaviour (a card).
+ * a search term, a description or a note is recorded and nothing more, and a write or an edit with a target is judged by
+ * that target alone, not its body (#1474). `credentialVerdict` says which kinds are which; a shape it cannot read with
+ * confidence falls back to the old behaviour (a card).
  *
  * A command or a program longer than {@link ANALYSIS_CAP} is not analyzed: it counts as every kind and raises a card,
  * one for each text.
@@ -183,6 +184,8 @@ function wordsAsRun(command: string, depth = 0): string[] {
       const at = w.findIndex(item => /^-[a-z]*c$/.test(item))
       if (at >= 0 && w[at + 1] !== undefined) out.push(...wordsAsRun(w[at + 1]!, depth + 1))
     }
+    // So is the command an option hands the program to run (`git archive --exec='…'`, #1543).
+    if (depth < 3) for (const inner of optionCommands((w[0]?.split('/').pop() ?? '').toLowerCase(), w.slice(1))) out.push(...wordsAsRun(inner, depth + 1))
   }
   return out
 }
@@ -644,23 +647,52 @@ function dedupPathOf(raw: string, homeDir: string): string | undefined {
   return norm !== '' && isAbsoluteNormalized(norm) ? norm : undefined
 }
 
+/** Free-text tokens: a double- or single-quoted span, or a bare word. */
+const TEXT_TOKENS = /"(?<dq>(?:[^"\\]|\\.)*)"|'(?<sq>[^']*)'|(?<bare>[^\s"'<>|;()]+)/g
+/**
+ * In program text a template literal is a quoted span too (#1500), `${…}` and all; a path in one with `${…}` is named only
+ * at run time and stays unresolved (dedupPathOf; review of 06e5d7cb, M2). Its pattern is TEMPLATE_LITERAL's, so the match
+ * ends at the first backtick inside `${…}` here too (review of #1517 at 3cacc6eb, N3).
+ */
+const CODE_TOKENS = /"(?<dq>(?:[^"\\]|\\.)*)"|'(?<sq>[^']*)'|`(?<tl>(?:[^`\\]|\\[^])*)`|(?<bare>[^\s"'<>|;()]+)/g
+
 /**
  * Extract unambiguous absolute/`~` paths matching `kind` from free text (preserving quoted paths with spaces).
  * `unresolved` is true whenever any matching protected reference cannot be resolved to a safe 24h dedup path
  * (relative path, bare filename, `$var`, or unparseable reference) so it never hitchhikes on another path (#1243 review #1/#2).
  */
-function inspectPathsInText(text: string, kind: CredentialKind, homeDir: string): { paths: string[]; unresolved: boolean } {
+function inspectPathsInText(text: string, kind: CredentialKind, homeDir: string, code = false): { paths: string[]; unresolved: boolean } {
   if (kind === 'authorization-header') return { paths: [], unresolved: true }
   const match = (s: string): boolean => kind === 'credential-file' ? matchesFile(s) : matchesOther(s)
   const out = new Set<string>()
   let unresolved = false
-  // Respect quoted spans first so paths containing spaces (e.g. `"/srv/one/My Files/id_rsa"`) stay intact.
-  const tokenRe = /"((?:[^"\\]|\\.)*)"|'([^']*)'|([^\s"'<>|;()]+)/g
-  for (const m of text.matchAll(tokenRe)) {
-    const whole = (m[1] ?? m[2] ?? m[3] ?? '').trim()
-    if (whole === '' || !match(whole)) continue
-    const eqVal = m[3] !== undefined && /^[A-Za-z0-9_-]+=/.test(whole) ? whole.slice(whole.indexOf('=') + 1) : whole
+  // Respect quoted spans first so paths containing spaces (e.g. `"/srv/one/My Files/id_rsa"`) stay intact. In program text
+  // (`code`) a template literal is such a span too (#1500); in a shell command a backtick starts a command substitution,
+  // so there it is still read word by word.
+  for (const m of text.matchAll(code ? CODE_TOKENS : TEXT_TOKENS)) {
+    const bare = m.groups?.['bare']
+    const whole = (m.groups?.['dq'] ?? m.groups?.['sq'] ?? m.groups?.['tl'] ?? bare ?? '').trim()
+    if (whole === '') continue
+    // A quoted span or a template can hold a command (`cat /etc/app/server.key; echo done`) whose file name ends at a shell
+    // separator, where the file rules see no end: the span then names a file it cannot resolve (review of 06e5d7cb, M1, S2).
+    // `&&` and a backtick end one too (review of #1506 at eebc82fa, S5), and so does an escape written in the source, such
+    // as `\n` (review of #1517 at 3cacc6eb, P1).
+    if (!match(whole)) { if (bare === undefined && match(whole.replace(/[<>|;()&`\\]/g, ' '))) unresolved = true; continue }
+    const eqVal = bare !== undefined && /^[A-Za-z0-9_-]+=/.test(whole) ? whole.slice(whole.indexOf('=') + 1) : whole
     const candidate = match(eqVal) ? eqVal : whole
+    // A span that holds a space, a shell separator or an escape (`\t`, `\x20`) may be a command, where a `..` folds its
+    // file name out (`/bin/cat /etc/app/a.key /../x` would read as `/bin/cat /etc/app/x`, as would the same command with
+    // `b.key`): such a span with a `..` names no path it can be deduped on (review of #1506 at eebc82fa, S4). The guard reads
+    // a `..` that starts a segment, whatever follows it, as `dedupPathOf` strips a closing `;)]},'"` before it folds (review
+    // of #1523, B1). A bare word cannot hold a space or `<>|;()`, but `&` and a backtick end its file name too (S1). One
+    // path still folds its `..`: a tool's target, the search tool's path and file filter, and a note's files (review of
+    // #1517 at 3cacc6eb, S1, S2). Every word of a shell command is guarded in `inspectTargetWord`, whatever the program's
+    // name: the session decides what runs under a name (a script it calls as `./cat`, a function, an alias, `hash -p`,
+    // `PATH=`, a git alias in the repo's config, and the persistent bash tool keeps these from one call to the next), so an
+    // operand, an option's value or a variable may be run as a command (review of #1523, eighth round). So is a redirect
+    // target: what the audit reads as one is not always one (a `<` inside `${…}` is text the program is given), and the
+    // shell prints a target it cannot open, which a pipe may run (review of #1523, ninth round).
+    if ((bare === undefined ? /[\s<>|;()&`\\]/ : /[&`]/).test(candidate) && /(?:^|[/\\])\.\./.test(candidate)) { unresolved = true; continue }
     const key = dedupPathOf(candidate, homeDir)
     if (key !== undefined) out.add(key)
     else unresolved = true
@@ -669,9 +701,10 @@ function inspectPathsInText(text: string, kind: CredentialKind, homeDir: string)
   return { paths: [...out].sort(), unresolved }
 }
 
-/** Deduplication paths for an already-tokenized target string (never split on spaces, #1243 review #1/#2). */
+/** Deduplication paths for a shell word, already tokenized (never split on spaces, #1243 review #1/#2): a word with a separator and a `..` may be a command, and names no path (see inspectPathsInText). */
 function inspectTargetWord(raw: string, kind: CredentialKind, homeDir: string): { paths: string[]; unresolved: boolean } {
   if (kind === 'authorization-header') return { paths: [], unresolved: true }
+  if (/[\s<>|;()&`\\]/.test(raw) && /(?:^|[/\\])\.\./.test(raw)) return { paths: [], unresolved: true }
   const key = dedupPathOf(raw, homeDir)
   if (key !== undefined) return { paths: [key], unresolved: false }
   const eq = /^--?[A-Za-z0-9_-]+=(.+)$/.exec(raw)
@@ -814,7 +847,8 @@ function patternCommandTargets(verb: string, rest: readonly string[]): { targets
       if (/^\d?(?:>>?|<)$/.test(item)) i++
       continue
     }
-    if (!afterDoubleDash && item.startsWith('-') && item.length > 1) {
+    // awk takes no option after its first operand: a later `-v` or `--file=` is an operand its program reads through ARGV.
+    if (!afterDoubleDash && item.startsWith('-') && item.length > 1 && !(verb === 'awk' && positionals.length > 0)) {
       if (verb === 'sed') {
         if (item === '-e' || item === '--expression') { hasExplicitPattern = true; i++; continue }
         if (item.startsWith('--expression=')) { hasExplicitPattern = true; continue }
@@ -921,6 +955,37 @@ function gitSubcommandAt(rest: readonly string[]): number {
 }
 
 /**
+ * Options whose value is a command the program runs (#1543): `git archive --exec='…'`, `git fetch --upload-pack '…'`,
+ * `git grep -O'…'`, `sort --compress-program='…'`, `ag --pager '…'`. An entry written as a long option takes its value
+ * after `=` or as the next word; any other entry is the text its value is joined to (`-O…`, and `--open-files-in-pager=…`,
+ * whose value may be left out). git's hold in every subcommand that has them; `-O` names a command in git grep alone.
+ */
+const RUNS_OPTION_VALUE: ReadonlyMap<string, readonly string[]> = new Map([
+  ['git', ['--exec', '--upload-pack', '--receive-pack']], ['git grep', ['-O', '--open-files-in-pager=']],
+  ['sort', ['--compress-program']], ['ag', ['--pager']],
+])
+
+/**
+ * The commands `given`'s options hand the program to run. The words stay the program's too: a word that looks like one of
+ * these options may be another option's value, and the word after it an operand the program reads (review of #1574, B1).
+ */
+function optionCommands(verb: string, given: readonly string[]): string[] {
+  const at = verb === 'git' ? gitSubcommandAt(given) : -1
+  const options = [...(RUNS_OPTION_VALUE.get(verb) ?? []), ...(verb === 'git' ? RUNS_OPTION_VALUE.get(`git ${given[at] ?? ''}`) ?? [] : [])]
+  if (options.length === 0) return []
+  const joinedTo = (option: string): string => /^--[\w-]+$/.test(option) ? `${option}=` : option
+  const commands: string[] = []
+  for (let i = at + 1; i < given.length && given[i] !== '--'; i++) {
+    const item = given[i]!
+    const option = options.find(o => item === o || item.startsWith(joinedTo(o)))
+    if (option === undefined) continue
+    if (item === option && joinedTo(option) !== option) { if (given[i + 1] !== undefined) commands.push(given[++i]!) }
+    else if (item.length > joinedTo(option).length) commands.push(item.slice(joinedTo(option).length))
+  }
+  return commands
+}
+
+/**
  * The segment with its redirections taken out: `command` is what is left, `targets` are the files the shell opens for it
  * (`<file`, `>file`, `>>file`, `2>file`, `&>file`, with or without a space, anywhere in the segment). A quoted or escaped
  * sign is text, `<<` takes text, and `>&1` copies a descriptor.
@@ -1011,12 +1076,13 @@ function namedByShell(command: string, depth = 0): string[] {
       const at = rest.findIndex(item => item === '-c' || /^-[a-z]*c$/.test(item))
       if (at >= 0 && rest[at + 1] !== undefined) out.push(...namedByShell(rest[at + 1]!, depth + 1))
     }
+    if (depth < 2) for (const inner of optionCommands(verb, rest)) out.push(...namedByShell(inner, depth + 1))
   }
   return out
 }
 
-/** Words that stand before the program a segment runs. */
-const BEFORE_PROGRAM = new Set(['nohup', 'builtin', '!', 'if', 'then', 'elif', 'else', 'while', 'until', 'do'])
+/** Words that stand before the program a segment runs. `busybox sh` runs its applet as `nohup sh` runs sh (#1543). */
+const BEFORE_PROGRAM = new Set(['nohup', 'busybox', 'builtin', '!', 'if', 'then', 'elif', 'else', 'while', 'until', 'do'])
 
 /**
  * A program that runs the program named after its own words: the short and long options that take a value, how many
@@ -1268,7 +1334,7 @@ function endOfBrace(command: string, from: number, inDouble = false): number {
 }
 
 /**
- * The commands a shell would run inside $( ) or backticks. Quote-aware (#947 review B2): inside single quotes nothing is expanded,
+ * The commands a shell would run inside $( ), backticks, or a process substitution <( ) or >( ) outside quotes (#1543). Quote-aware (#947 review B2): inside single quotes nothing is expanded,
  * so a note that quotes $(cat …) is text; a double-quoted $( ) does run; a backslash-escaped one does not; $( ) nests, and a
  * quoted closing parenthesis does not end one.
  */
@@ -1281,7 +1347,7 @@ function substitutions(command: string): string[] {
     if (ch === '\\') { i++; continue }
     if (ch === "'" && !double) { single = true; continue }
     if (ch === '"') { double = !double; continue }
-    if (ch === '$' && command[i + 1] === '(') {
+    if ((ch === '$' || ((ch === '<' || ch === '>') && !double)) && command[i + 1] === '(') {
       const end = endOfSub(command, i + 2)
       out.push(command.slice(i + 2, end))
       i = end
@@ -1305,8 +1371,8 @@ function shellInspect(command: string, kind: CredentialKind, depth = 0, opts?: C
   let hitCard = false
   let unresolved = false
   const foundPaths = new Set<string>()
-  const addFreeTextPaths = (s: string): void => {
-    const res = inspectPathsInText(s, kind, homeDir)
+  const addFreeTextPaths = (s: string, code = false): void => {
+    const res = inspectPathsInText(s, kind, homeDir, code)
     for (const p of res.paths) foundPaths.add(p)
     if (res.unresolved) unresolved = true
   }
@@ -1335,6 +1401,8 @@ function shellInspect(command: string, kind: CredentialKind, depth = 0, opts?: C
     }
     const verb = (w[0]?.split('/').pop() ?? '').toLowerCase()
     const rest = w.slice(1)
+    // A command given in an option (`git archive --exec='…'`) is judged below as the command it is.
+    const commands = optionCommands(verb, rest)
     const effectiveYglHome = segYglHome ?? exportedYglHome
     const yglCtx = kind === 'credential-file'
       ? yglCliOwnContext(verb, rest, effectiveYglHome, ownYglHome, homeDir)
@@ -1349,6 +1417,7 @@ function shellInspect(command: string, kind: CredentialKind, depth = 0, opts?: C
       if (isExemptOwnYgl(item)) return false
       return kind === 'credential-file' ? matchesFile(item) : kind === 'other-session' ? matchesOther(item) : false
     }
+    // Every word is guarded, a redirect target too (see inspectPathsInText).
     const recordMatch = (item: string): boolean => {
       if (!protectedHere(item)) return false
       hitCard = true
@@ -1376,12 +1445,22 @@ function shellInspect(command: string, kind: CredentialKind, depth = 0, opts?: C
     if (kind !== 'authorization-header' && verb !== '' && (!QUIET.has(verb) || TAKES_CREDENTIAL_FILES.has(verb))) {
       // `NAME=value program`, `env NAME=value program`: the value is what the program is told. A variable that names a credential
       // file counts whatever the program; any other variable counts for a program that is not known to read only what it is given.
+      // Every program the command starts sees the variable, and any of them may run it (a shell's `-c` script, an inline
+      // program, awk's ENVIRON, `sed e`), so its value is guarded whatever its name.
       const unknown = !READS.has(verb) && !PATTERN_FIRST.has(verb) && !REQUESTS.has(verb) && verb !== 'git'
       for (const word of all.slice(0, Math.max(0, all.length - w.length))) {
         const assigned = /^([A-Za-z_][A-Za-z0-9_]*)=(.+)$/.exec(word)
         if (assigned === null) continue
         const value = unquoted(assigned[2]!)
-        if (CREDENTIAL_ENV.test(assigned[1]!) || (unknown && /[/~]|^\./.test(value))) recordMatch(value)
+        // A program may read the value as one path, and a colon may be part of a directory name, so the whole value is judged
+        // and keyed as before. #1543: a value such as KUBECONFIG's is a list of files joined by `:` too, so when it splits, each
+        // file is also judged and folded on its own, and a `..` after a colon folds no file into another. The colon after a
+        // leading drive letter (`C:/…`) joins nothing (review of #1572, B1).
+        if (CREDENTIAL_ENV.test(assigned[1]!) || (unknown && /[/~]|^\./.test(value))) {
+          recordMatch(value)
+          const files = value.split(/(?<!^[A-Za-z]):/).filter(file => file !== '')
+          if (files.length > 1) for (const file of files) recordMatch(file)
+        }
       }
       // `--key-file=f`, `--kubeconfig f`, `--netrc-file f`: the file the option points to is what the program reads.
       for (let i = 0; i < rest.length; i++) {
@@ -1392,6 +1471,13 @@ function shellInspect(command: string, kind: CredentialKind, depth = 0, opts?: C
       }
     }
     if (kind !== 'authorization-header') for (const item of rest) { const file = READS_FILE_FLAG.exec(item)?.[1]; if (file !== undefined) recordMatch(unquoted(file)) }
+    // What the program runs from an option is read as the command it is, as `sh -c`'s string is (#1543); past the depth
+    // walked, a protected name in it counts, as it does for the programs below whose code cannot be read.
+    for (const inner of commands) {
+      if (depth >= 2) { if (protectedHere(inner)) { hitCard = true; addFreeTextPaths(inner) } continue }
+      const sub = shellInspect(inner, kind, depth + 1, opts)
+      if (sub.card) { hitCard = true; for (const p of sub.paths) foundPaths.add(p); if (sub.unresolved) unresolved = true }
+    }
     if (REQUESTS.has(verb)) {
       if (kind === 'authorization-header' && AUTH_HEADER.test(segment)) { hitCard = true; unresolved = true }
       // curl -d @file, --data-binary @file, -F name=@file, -T file, --upload-file file, wget --post-file file: the file is sent.
@@ -1424,7 +1510,7 @@ function shellInspect(command: string, kind: CredentialKind, depth = 0, opts?: C
           continue
         }
         for (const arg of inline.extraArgs) recordMatch(arg)
-        if (codeCard(inline.code, kind, opts)) { hitCard = true; addFreeTextPaths(inline.code) }
+        if (codeCard(inline.code, kind, opts)) { hitCard = true; addFreeTextPaths(inline.code, true) }
         continue
       }
       // What these run cannot be read from the command: a protected name anywhere in it counts, and so does a credential header with a request.
@@ -1450,7 +1536,8 @@ function shellInspect(command: string, kind: CredentialKind, depth = 0, opts?: C
     }
     if (PATTERN_FIRST.has(verb)) {
       const { targets, patternFiles, globs } = patternCommandTargets(verb, rest)
-      for (const item of [...targets, ...patternFiles, ...globs]) recordMatch(item)
+      for (const item of targets) recordMatch(item)
+      for (const item of [...patternFiles, ...globs]) recordMatch(item)
       continue
     }
     const plain = rest.filter(item => !item.startsWith('-') && !/^\d?[<>]/.test(item))
@@ -1465,8 +1552,10 @@ function shellInspect(command: string, kind: CredentialKind, depth = 0, opts?: C
       continue
     }
     if (QUIET.has(verb)) continue
-    // An unknown program given a path to a protected place: it may read it, so it counts (a bare word does not).
-    for (const item of [...plain, ...flagValues(rest)]) { if (/[/~]|^\./.test(item)) recordMatch(item) }
+    // An unknown program given a path to a protected place: it may read it, so it counts (a bare word does not). The value
+    // of a credential option or of a file option (`--from-file=`) was recorded above.
+    const named = new Set(rest.flatMap((item, i) => CREDENTIAL_FILE_FLAG.test(item) && rest[i + 1] !== undefined ? [rest[i + 1]!] : []))
+    for (const item of [...plain.filter(item => !named.has(item)), ...flagValues(rest.filter(item => !CREDENTIAL_FILE_FLAG.test(item.split('=')[0]!) && !READS_FILE_FLAG.test(item)))]) { if (/[/~]|^\./.test(item)) recordMatch(item) }
   }
   return { card: hitCard, paths: unresolved ? [] : [...foundPaths].sort(), unresolved }
 }
@@ -1613,6 +1702,8 @@ const LITERAL_TOOLS_BASH = new RegExp(
   String.raw`^tools\.bash\s*\(\s*\{\s*(?:command|"command"|'command')\s*:\s*(${QUOTED})\s*,?\s*\}\s*\)$`,
 )
 function unquoteLiteral(raw: string): string | undefined {
+  // A template literal with `${…}` is put together at run time: there is no value to read from it.
+  if (raw.startsWith('`') && raw.includes('${')) return undefined
   const inner = raw.slice(1, -1)
   let out = ''
   for (let i = 0; i < inner.length; i++) {
@@ -1685,10 +1776,16 @@ function fileTargets(args: unknown): string[] {
   return Array.isArray(files) ? files.filter((item): item is string => typeof item === 'string') : []
 }
 
+/** The fields a file tool names its file in. */
+const FILE_TARGET_FIELDS = ['file_path', 'path', 'Path', 'TargetFile', 'AbsolutePath']
+/** #1474: a write or an edit is judged by the file it names, never by what it writes or the directory it runs in. */
+const WRITE_TOOLS: ReadonlySet<string> = new Set(['write', 'edit', 'Write', 'Edit', 'write_file', 'edit_file'])
+
 /**
  * Which of the hits make the owner's card (#895). Structured tools are read by field: the file a read or write names is
  * the target, a search term and the body of a write are not; a shell command is read word by word. A tool or shape that is
- * not known keeps the old rule (every hit is a card).
+ * not known keeps the old rule (every hit is a card). A write or an edit with a target records only what its target names
+ * (#1474).
  */
 export function credentialVerdict(tool: string, args: unknown, opts?: CredentialVerdictOptions): CredentialVerdict {
   const text = analyzedText(tool, args)
@@ -1701,7 +1798,8 @@ export function credentialVerdict(tool: string, args: unknown, opts?: Credential
     const same = [`over-cap:${createHash('sha256').update(`${tool}\0${directory}\0`).update(text, 'utf16le').digest('hex')}`]
     return { kinds: [...EVERY_KIND], card: [...EVERY_KIND], paths: { 'credential-file': same, 'authorization-header': same, 'other-session': same }, overCap: true, ...(nested ? { nested: true as const } : {}) }
   }
-  const kinds = credentialAccess(args)
+  const writeTarget = WRITE_TOOLS.has(tool) ? field(args, FILE_TARGET_FIELDS) : undefined
+  const kinds = credentialAccess(writeTarget === undefined ? args : { file_path: writeTarget })
   if (kinds.length === 0) return { kinds, card: [] }
   const homeDir = opts?.homeDir ?? homedir()
   const ownYglHome = opts?.ownYglHome
@@ -1721,16 +1819,16 @@ export function credentialVerdict(tool: string, args: unknown, opts?: Credential
     return withPaths(cardKinds, pathMap)
   }
   const place = (target: string | undefined) => (kind: CredentialKind): boolean => target !== undefined && (kind === 'credential-file' ? matchesFile(target) : kind === 'other-session' ? matchesOther(target) : false)
-  const resolvedPathsIn = (text: string | undefined) => (kind: CredentialKind): readonly string[] => {
+  const resolvedPathsIn = (text: string | undefined, code = false) => (kind: CredentialKind): readonly string[] => {
     if (text === undefined) return []
-    const res = inspectPathsInText(text, kind, homeDir)
+    const res = inspectPathsInText(text, kind, homeDir, code)
     return res.unresolved ? [] : res.paths
   }
   switch (tool) {
     case 'read': case 'read_image': case 'write': case 'edit':
     case 'Read': case 'Write': case 'Edit':
     case 'read_file': case 'write_file': case 'edit_file': case 'view_file': {
-      const target = field(args, ['file_path', 'path', 'Path', 'TargetFile', 'AbsolutePath'])
+      const target = field(args, FILE_TARGET_FIELDS)
       if (target === undefined) return card(() => true, resolvedPathsIn(callText(args)))
       const key = dedupPathOf(target, homeDir)
       return card(place(target), k => k === 'authorization-header' || key === undefined ? [] : [key])
@@ -1771,7 +1869,7 @@ export function credentialVerdict(tool: string, args: unknown, opts?: Credential
     case 'run_code': {
       const code = field(args, ['code'])
       if (code === undefined) return card(() => true, resolvedPathsIn(callText(args)))
-      return card(kind => codeCard(code, kind, opts), resolvedPathsIn(code))
+      return card(kind => codeCard(code, kind, opts), resolvedPathsIn(code, true))
     }
     default: {
       if (tool.startsWith('mcp__ygl__') && ownYglHome !== undefined && ownYglHome.trim() !== '') {
@@ -1834,13 +1932,20 @@ const SENDS_WITH: ReadonlyMap<string, ReadonlySet<string>> = new Map([
 ])
 /** An argument that names another machine: `host:path`, `user@host:path`, `user@[::1]:path`, or an `rsync://`, `ssh://` address. */
 const REMOTE_ARGUMENT = /^(?:[A-Za-z][A-Za-z0-9+.-]*:\/\/|(?:[\w.-]+@)?(?:\[[0-9A-Fa-f:.]+\]|[\w.-]+):(?!\/\/))/
-/** Programs that run the words after their own options as a program: those words are the program. */
-const RUNS_OPERANDS = new Set(['find', 'xargs', 'parallel', 'busybox', 'nohup', 'watch', 'script', 'unbuffer', 'strace', 'ltrace'])
+/**
+ * Programs that run the words after their own options as a program: those words are the program. Written bare, `nohup` and
+ * `busybox` stand before the program (BEFORE_PROGRAM); written by a path or escaped (`/usr/bin/nohup`, `\nohup`,
+ * `/bin/busybox`) they are the program, and are read here.
+ */
+const RUNS_OPERANDS = new Set(['find', 'xargs', 'nohup', 'busybox', 'watch', 'script', 'unbuffer', 'strace', 'ltrace'])
 /** Shells: given a string with -c they run it; given none they run a script that cannot be seen from here. `su -c` runs a string too. */
 const SCRIPT_SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'ash', 'csh', 'tcsh', 'fish'])
 const STRING_SHELLS = new Set([...SCRIPT_SHELLS, 'su'])
-/** Builtins that run text that cannot be seen from here. */
-const RUNS_UNSEEN = new Set(['eval', 'source', '.'])
+/**
+ * Programs that run text that cannot be seen from here: the shell's `eval`, `source` and `.`, and `parallel`, which runs
+ * through a shell the lines it reads, or the command it is given filled in from them (#1543).
+ */
+const RUNS_UNSEEN = new Set(['eval', 'source', '.', 'parallel'])
 /** What a program uses to reach the network. */
 const NETWORK_API = /\b(?:fetch|web_fetch|web_search|XMLHttpRequest|WebSocket|axios|urllib3?|httpx|aiohttp|http\.client|http\.request|https\.request|http2\.connect|net\.connect|net\.Socket|dgram|create_connection|smtplib|ftplib|paramiko|boto3|net\/http|open-uri|LWP|IO::Socket)\b|\brequests\.(?:get|post|put|patch|request)\b|\brequire\(\s*['"](?:https?|net|tls|dgram|http2)['"]\s*\)|\bfile_get_contents\(\s*['"]https?|\/dev\/(?:tcp|udp)\/|\/inet\//
 /** The programs above, named inside the text of a program that is not a shell command (it may run them). */
@@ -1865,6 +1970,7 @@ function runsOf(command: string, depth = 0): Run[] {
       const at = w.findIndex(item => /^-[a-z]*c$/.test(item))
       if (at >= 0 && w[at + 1] !== undefined) out.push(...runsOf(w[at + 1]!, depth + 1))
     }
+    if (depth < 3) for (const inner of optionCommands(name, w.slice(1))) out.push(...runsOf(inner, depth + 1))
   }
   return out
 }
@@ -1878,15 +1984,17 @@ function sendsBy(program: string, known: boolean, rest: readonly string[], opera
   if (SENDS_TO_REMOTE.has(program) && rest.some(item => REMOTE_ARGUMENT.test(item))) return true
   if (SENDS_WITH.get(program)?.has(rest.find(item => SENDS_WITH.get(program)!.has(item)) ?? '') === true) return true
   const at = rest.findIndex(item => /^-[a-z]*c$/.test(item))
-  if (STRING_SHELLS.has(program) && at >= 0 && rest[at + 1] !== undefined) {
-    // `find -exec sh -c '…'`: the string is a command of its own.
-    if (operand && runsOf(rest[at + 1]!, 1).some(run => sendsBy(run.program, run.known, run.rest))) return true
+  if (operand && STRING_SHELLS.has(program) && at >= 0) {
+    // `find -exec sh -c '…'`: the string is a command of its own. With no string, or `{}` in it, the program before fills
+    // the string in from what it reads (`xargs sh -c`, `xargs -I{} sh -c '{}'`): text that cannot be seen from here (#1543).
+    const string = rest[at + 1]
+    if (string === undefined || string.includes('{}') || runsOf(string, 1).some(run => sendsBy(run.program, run.known, run.rest))) return true
   }
   if (operand) return false
   if (RUNS_UNSEEN.has(program)) return true
   if (SCRIPT_SHELLS.has(program) && at < 0) return true
   if (RUNS_OPERANDS.has(program)) {
-    // find -exec, xargs, parallel, busybox applets: a word after them may be the program that runs.
+    // find -exec, xargs and the like: a word after them may be the program that runs.
     const from = program === 'find' ? rest.flatMap((item, i) => /^-(?:exec|execdir|ok|okdir)$/.test(item) ? [i + 1] : []) : rest.map((_item, i) => i)
     for (const i of from) {
       const word = rest[i]
@@ -1899,12 +2007,90 @@ function sendsBy(program: string, known: boolean, rest: readonly string[], opera
 }
 
 /**
+ * #1474: the ids the audit keeps for one tool call: `traceRef`, the call's own id, and for a call a `run_code` program
+ * dispatches, `rootRef`, the program's call id. A root call's root is the call itself, so it has no `rootRef`.
+ */
+export function auditCallRefs(exec: { readonly callId?: unknown; readonly rootCallId?: unknown }): { traceRef?: string; rootRef?: string } {
+  const traceRef = typeof exec.callId === 'string' && exec.callId !== '' ? exec.callId : undefined
+  const rootRef = typeof exec.rootCallId === 'string' && exec.rootCallId !== '' && exec.rootCallId !== traceRef ? exec.rootCallId : undefined
+  return { ...(traceRef !== undefined ? { traceRef } : {}), ...(rootRef !== undefined ? { rootRef } : {}) }
+}
+
+/** The tools whose whole access is the one file they name. */
+const FILE_TOOLS: ReadonlySet<string> = new Set(['read', 'read_image', 'write', 'edit', 'Read', 'Write', 'Edit', 'read_file', 'write_file', 'edit_file', 'view_file'])
+
+/**
+ * #1474: what a call runs or opens, as the program that dispatches it would spell it: a shell command, or a file tool's
+ * file. A command run in a directory the call names has none: the directory is part of what it opens, and the program
+ * may choose it at run time.
+ */
+export function callTarget(tool: string, args: unknown): string | undefined {
+  if (SHELL_TOOLS.has(tool)) return field(args, ['workdir', 'cwd', 'Cwd']) !== undefined ? undefined : field(args, ['command', 'CommandLine'])
+  return FILE_TOOLS.has(tool) ? field(args, FILE_TARGET_FIELDS) : undefined
+}
+
+/**
+ * A template literal, `${…}` and all, so the backticks after one with `${…}` still pair with each other (review of #1506 at
+ * 06e5d7cb, N5); unquoteLiteral reads no value from one with `${…}`. The match ends at the first backtick inside `${…}`:
+ * a nested template, or one in a string, a regex or a comment there. A string written inside `${…}` is not read on its own,
+ * so a call it spells is judged on its own (review of #1513 at f3540205, S1, S2, N1).
+ */
+const TEMPLATE_LITERAL = /`(?:[^`\\]|\\[^])*`/
+/** A string literal in program text: '…' or "…" on one line, or a template literal (one with `${…}` has no value). */
+const PROGRAM_LITERAL = new RegExp(`${QUOTED}|${TEMPLATE_LITERAL.source}`, 'g')
+
+/**
+ * #1474: the string literals of a `run_code` program that name a protected place or carry a credential header, as the
+ * program would pass them on. A command or a file a dispatched call names is in the program's card only when it is one
+ * of these; one the program builds at run time is not, and its call is judged on its own. A literal with an escape that
+ * cannot be read back is left out.
+ */
+export function programLiterals(args: unknown): string[] {
+  const code = field(args, ['code'])
+  if (code === undefined) return []
+  const out = new Set<string>()
+  for (const m of code.matchAll(PROGRAM_LITERAL)) {
+    const literal = unquoteLiteral(m[0])
+    if (literal !== undefined && literal !== '' && credentialAccess({ command: literal }).length > 0) out.add(literal)
+  }
+  return [...out]
+}
+
+/** #1474: how many different calls counted with a program its card lists; a further different call is judged on its own. */
+export const PROGRAM_CALLS_SHOWN = 5
+const PROGRAM_CALLS_HEAD = `\n程序内的调用（各自的命令预览，已遮蔽；相同的只列一次，列满 ${String(PROGRAM_CALLS_SHOWN)} 条后，新的调用各自出卡）：`
+/** The repeat tally a decided credential card carries as its last line (see the 24-hour repeat). */
+const REPEAT_TALLY = /\n已重复 \d+ 次；[^\n]*$/
+
+/**
+ * #1474: a program card's words with one more call the program dispatched, in that call's own preview, so the card shows
+ * what each call counted with it ran or opened, whatever the program's own preview reaches. A call already listed is not
+ * listed again. Once {@link PROGRAM_CALLS_SHOWN} calls are listed there is no room for another, and the answer is
+ * undefined: that call is not counted with the program but judged on its own, so nothing counted ever leaves the card.
+ * A repeat tally stays the last line.
+ */
+export function withProgramCall(reason: string | undefined, call: string): string | undefined {
+  const whole = reason ?? ''
+  const tally = REPEAT_TALLY.exec(whole)?.[0] ?? ''
+  const text = whole.slice(0, whole.length - tally.length)
+  const at = text.indexOf(PROGRAM_CALLS_HEAD)
+  const listed = at < 0 ? [] : text.slice(at + PROGRAM_CALLS_HEAD.length).split('\n').filter(line => line.startsWith('· '))
+  const line = `· ${call.replace(/\s+/g, ' ').trim()}`
+  if (listed.includes(line)) return whole
+  if (listed.length >= PROGRAM_CALLS_SHOWN) return undefined
+  return `${at < 0 ? text : text.slice(0, at)}${PROGRAM_CALLS_HEAD}${[...listed, line].map(row => `\n${row}`).join('')}${tally}`
+}
+
+/**
  * Whether a call puts anything on another machine: a shell command that runs a program that sends (a request, a copy to
  * another machine, a connection, a push), or a program that reaches the network. A command that cannot be walked, or whose
  * program is not known until the shell has expanded it, or that runs a script that cannot be seen, counts, since what it does
  * is not known. It says nothing of what is sent; see {@link sendsProtected}.
  */
+
 export function sendsOutward(tool: string, args: unknown): boolean {
+  // #1474: a write or an edit with a target writes that file and puts nothing on another machine; its body is not run.
+  if (WRITE_TOOLS.has(tool) && field(args, FILE_TARGET_FIELDS) !== undefined) return false
   const command = SHELL_TOOLS.has(tool) ? field(args, ['command', 'CommandLine']) : undefined
   if (command === undefined) { const text = callText(args); return NETWORK_API.test(text) || SENDING_NAMES.test(text) }
   try {
@@ -1951,4 +2137,337 @@ export function sendsProtected(tool: string, args: unknown): boolean {
   try { runs = runsOf(command) } catch { return namesProtected(command) }
   if (runs.some(run => run.program === UNWALKED)) return namesProtected(command)
   return runs.some(run => payloadOf(run).some(namesProtected) || run.targets.some(namesProtected) || namesProtected(run.program))
+}
+
+// ---- #1474 endpoint 1: one card per credential source ----
+
+/**
+ * #1474: a grep pattern that picks out lines by key name: `NAME`, `^NAME`, `NAME=` or `^NAME=`, or such names joined by `|`.
+ * A name has three characters or more, or two and its `=` (review of #1511, N3): two letters alone are in too many lines.
+ */
+const KEY_PATTERN = /^\^?(?:[A-Z][A-Z0-9_]+[A-Z0-9]=?|[A-Z][A-Z0-9]=)(?:\\?\|\^?(?:[A-Z][A-Z0-9_]+[A-Z0-9]=?|[A-Z][A-Z0-9]=))*$/
+/**
+ * #1474 (review of #1511 r5, B3): the characters a source's file word (past a leading `~/`) and the call's directory may have,
+ * so the key names the file bash opens: a path as written, trimmed or turned (`/srv/.env,`, `a\b`) is another file.
+ */
+const PLAIN_PATH = /^[A-Za-z0-9._/+@=-]+$/
+/** #1474 (review of #1511 r5, N4): the readers' options whose value is a count; the value goes on the card as it is. */
+const COUNTS: ReadonlySet<string> = new Set(['-m', '-n', '-c'])
+/** #1474: how a program that reads the credential into the variable may be written: its options, and what its other words are. */
+interface SourceReader { readonly flags: RegExp; readonly valued: ReadonlySet<string>; readonly rest: 'pattern' | 'files' | 'sets' }
+const GREP_READER: SourceReader = { flags: /^-(?:[EFwxhs]+|m\d+)$/, valued: new Set(['-m', '-e']), rest: 'pattern' }
+const HEAD_READER: SourceReader = { flags: /^-(?:\d+|[nc]\d+)$/, valued: new Set(['-n', '-c']), rest: 'files' }
+/**
+ * #1474: the programs that may read the credential into the variable: they read one credential file and filter its lines,
+ * and send nothing. A grep picks out lines by key name ({@link KEY_PATTERN}); the other words of cut, head, tail and cat are
+ * that file, and those of tr are character sets.
+ */
+const SOURCE_READERS: ReadonlyMap<string, SourceReader> = new Map<string, SourceReader>([
+  ['grep', GREP_READER], ['egrep', GREP_READER], ['fgrep', GREP_READER], ['head', HEAD_READER], ['tail', HEAD_READER],
+  ['cut', { flags: /^-(?:d.|f[\d,-]+)$/, valued: new Set(['-d', '-f']), rest: 'files' }],
+  ['cat', { flags: /(?!)/, valued: new Set(), rest: 'files' }],
+  ['tr', { flags: /^-[ds]+$/, valued: new Set(), rest: 'sets' }],
+])
+/**
+ * #1474: how a program that takes the response after the request may be written: it reads only what it is given and writes
+ * only to the pipe (review of #1511, B2). Its options are these, a valued one with its value as the next word; its other
+ * words are its pattern (one, unless given with -e), its character sets (tr) or one path of fields (jq, {@link JQ_PATH}),
+ * never a file: grep -r, sort -o, a uniq output file, jq's env, input_filename, --rawfile or -f would read or write one.
+ */
+interface ResponseFilter { readonly flags: RegExp; readonly valued?: ReadonlySet<string>; readonly rest: 'none' | 'pattern' | 'sets' | 'path' }
+const GREP_FILTER: ResponseFilter = { flags: /^-(?:[EFchiosvwx]+|m\d+)$/, valued: new Set(['-m', '-e']), rest: 'pattern' }
+const HEAD_FILTER: ResponseFilter = { flags: /^-(?:\d+|[nc]\d+)$/, valued: new Set(['-n', '-c']), rest: 'none' }
+const RESPONSE_FILTERS: ReadonlyMap<string, ResponseFilter> = new Map<string, ResponseFilter>([
+  ['head', HEAD_FILTER], ['tail', HEAD_FILTER], ['grep', GREP_FILTER], ['egrep', GREP_FILTER], ['fgrep', GREP_FILTER],
+  ['cut', { flags: /^-(?:d.|[bcf][\d,-]+|s)$/, valued: new Set(['-d', '-b', '-c', '-f']), rest: 'none' }],
+  ['tr', { flags: /^-[cds]+$/, rest: 'sets' }],
+  ['wc', { flags: /^-[clmw]+$/, rest: 'none' }],
+  ['sort', { flags: /^-(?:[bfnruV]+|k[\w.,]+|t.)$/, valued: new Set(['-k', '-t']), rest: 'none' }],
+  ['uniq', { flags: /^-[cdiu]+$/, rest: 'none' }],
+  ['jq', { flags: /^-r$/, rest: 'path' }],
+])
+/** #1474: the jq program a filter may give: a path of field names and array indexes (`.`, `.data[0].id`, `.items[]`). */
+const JQ_PATH = /^\.(?:[A-Za-z_][A-Za-z0-9_]*)?(?:\[\d*\]|\.[A-Za-z_][A-Za-z0-9_]*)*$/
+/** #1474: whether a filter's words after its name are written as {@link RESPONSE_FILTERS} has that filter. */
+function readsOnlyInput(filter: ResponseFilter, w: readonly string[]): boolean {
+  let given = false, operands = 0
+  for (let j = 1; j < w.length; j++) {
+    const item = w[j]!
+    if (filter.valued?.has(item) === true) {
+      if (w[++j] === undefined) return false
+      given ||= item === '-e'
+      continue
+    }
+    if (filter.flags.test(item)) continue
+    if (item.startsWith('-')) return false
+    operands += 1
+    const fits = filter.rest === 'pattern' ? !given && operands === 1 : filter.rest === 'sets' ? operands <= 2 : filter.rest === 'path' ? operands === 1 && JQ_PATH.test(item) : false
+    if (!fits) return false
+  }
+  return true
+}
+/**
+ * #1474 (review of #1511, B2): names the variable may not have. `NAME=` on a name the shell exports changes it for every
+ * program the command runs, so a name of the environment the host's shell tool gives the shell (the host's own, NO_COLOR,
+ * TERM, PAGER and GIT_PAGER, which the tool sets, and DSH_ names) is out, and so are names bash or these programs act on
+ * when set: a locale name makes bash print the value it cannot use, a proxy name turns curl to the proxy.
+ */
+const SHELL_NAMES = /^(?:HOME|PATH|USER|LOGNAME|SHELL|PWD|OLDPWD|TMPDIR|TZ|IFS|PS[0-4]|ENV|CDPATH|GLOBIGNORE|HIST\w*|HOSTFILE|MAIL\w*|OPTERR|OPTIND|TMOUT|FUNCNEST|COLUMNS|LINES|POSIXLY_CORRECT|TEXTDOMAIN(?:DIR)?|SHLVL|EXECIGNORE|LANG|LANGUAGE|LC_\w+|NO_COLOR|TERM|PAGER|GIT_PAGER|(?:BASH|DSH_|CURL|SSL|XDG_|JQ_|GREP_|LD_|DYLD_)\w*)$|proxy/i
+/**
+ * #1474 (review of #1511, B1): whether bash runs `text` as {@link words} reads it, with nothing to expand but the `$` uses,
+ * each in double quotes: no brace or pathname expansion (`{ } * ? [ ]` outside quotes), no backslash bash takes off (one
+ * outside quotes; in double quotes one before `$`, a backtick, `"`, `\` or a line break), and no `$` outside double quotes.
+ * Bash splits an unquoted use's value into words and expands them as paths: a value of two lines is two words, and curl
+ * requests the second as another place, with the headers (review of #1511 r3, B1). In single quotes `$` is the text `$`, and
+ * `$'…'` and `$"…"` are quoting of their own. Single-quoted text is as written. Bash also expands a `~` that opens a word, or
+ * follows the `=` or a `:` of a word shaped like an assignment: the reading checks its file words for one where it reads them.
+ */
+function shellLiteral(text: string): boolean {
+  let quote: string | undefined
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!
+    if (quote === "'") { if (ch === "'") quote = undefined; else if (ch === '$') return false; continue }
+    if (quote === '"') {
+      if (ch === '"') quote = undefined
+      else if (ch === '\\' && /[$`"\\\n]/.test(text[i + 1] ?? '')) return false
+      continue
+    }
+    if (ch === "'" || ch === '"') { quote = ch; continue }
+    if (/[${}*?[\]\\]/.test(ch)) return false
+  }
+  return quote === undefined
+}
+/**
+ * The words of a reading's stage as written, quotes kept: one for each word {@link words} reads, in order (review of #1511
+ * r3, B1). The stage is {@link shellLiteral} and has no `$`: no backslash outside quotes, no quote left open, so a word ends
+ * at a space outside quotes, as there.
+ */
+function writtenWords(text: string): string[] {
+  const out: string[] = []
+  let word: string | undefined, quote: string | undefined
+  for (const ch of text) {
+    if (quote === undefined && /\s/.test(ch)) { if (word !== undefined) out.push(word); word = undefined; continue }
+    word = (word ?? '') + ch
+    if (quote === undefined) { if (ch === "'" || ch === '"') quote = ch } else if (ch === quote) quote = undefined
+  }
+  if (word !== undefined) out.push(word)
+  return out
+}
+/**
+ * #1474 (review of #1511 r5, B1): the stages of a reading that is one pipeline, cut at each `|` outside quotes; undefined
+ * when the reading has any other separator or operator outside quotes (`;`, `&`, `&&`, `||`, `|&`, a line break, a group)
+ * or an empty stage. {@link segments} cuts at all of them alike, so a grep there may filter nothing the file gives.
+ * Outside quotes it also takes no whitespace but a space or a tab (review of #1511 r6, B1): bash splits words only at those
+ * and a line break, while `.trim()` and the `\s` word splits also drop `\v`, `\f`, U+00A0, U+3000 and the like, so a file
+ * word next to one would name another file than the one bash opens.
+ */
+function pipeline(body: string): string[] | undefined {
+  const stages: string[] = []
+  let quote: string | undefined, from = 0
+  for (let i = 0; i < body.length; i++) {
+    const ch = body[i]!
+    if (quote !== undefined) { if (ch === quote) quote = undefined; continue }
+    if (ch === "'" || ch === '"') { quote = ch; continue }
+    if (/[;&(){}]|[^\S \t]/.test(ch)) return undefined
+    if (ch !== '|') continue
+    if (body[i + 1] === '|' || body[i + 1] === '&') return undefined
+    stages.push(body.slice(from, i).trim())
+    from = i + 1
+  }
+  if (quote !== undefined) return undefined
+  stages.push(body.slice(from).trim())
+  return stages.some(stage => stage === '') ? undefined : stages
+}
+/**
+ * #1474: how the request may be written: `curl`, the variable only in header values, and besides the headers only options
+ * that keep the request to the place its URLs name and show none of it. Any other option (a proxy, `--connect-to`,
+ * `--resolve`, `-L`, `-v`, `-K`, a body, an upload, …) leaves the command without a source; so does wget, which follows
+ * redirects unless told not to.
+ */
+const CURL_HEADER: ReadonlySet<string> = new Set(['-H', '--header'])
+const CURL_FLAGS = /^(?:-[sSf]+|--silent|--show-error|--fail)$/
+const CURL_VALUED: ReadonlySet<string> = new Set(['-X', '--request', '-m', '--max-time', '-o', '--output', '-w', '--write-out'])
+
+/** A word as a shell reads it back: single-quoted, its own single quotes spelled out. */
+const shellQuoted = (word: string): string => `'${word.replace(/'/g, `'\\''`)}'`
+
+/** Where a credential comes from, where it goes, and how a card names the source; see {@link credentialSource}. */
+export interface CredentialSource { readonly source: string; readonly to: string; readonly label: string }
+
+/**
+ * #1474: where the credential a shell command uses comes from and where it goes, when the command is exactly this shape and
+ * nothing more (review of #1511, B1, B2):
+ * - first, one `NAME=$(…)` or `NAME="$(…)"`, not exported, on a name the shell does not have ({@link SHELL_NAMES}, the
+ *   environment), that holds no `$` and reads one credential file in one pipeline ({@link pipeline}) of the programs and
+ *   options {@link SOURCE_READERS} lists: the file in its first stage; before the first grep, which picks out lines by key
+ *   name, only cat, head and tail, which pass the file's lines on as they are; cut and tr after it (review of #1511 r5, B1);
+ * - then one or more requests, `curl` as written, each using the variable only in header values (the header's name, literal
+ *   text and the one `$NAME` or `${NAME}`, in double quotes), with only the options {@link CURL_FLAGS} and
+ *   {@link CURL_VALUED} list, no header or format from a file (`@…`), and URLs of one place;
+ * - then, optionally, filters of the response that read only what they are given ({@link RESPONSE_FILTERS}), with no `$`.
+ * Each reading, request and filter is as bash runs it ({@link shellLiteral}; review of #1511 r2, B1, and r3, B1): its words
+ * are the words bash gives the program, each use of the variable one word whose value bash puts in whole. The reading is cut
+ * from the command as written, so the quotes inside `"$(…)"` are the ones bash reads there (r5, B2).
+ * No whitespace but a space, a tab and a line break anywhere in the command (review of #1511 r7, S1): bash splits words only
+ * at those and keeps any other in the word, so one before `NAME=` makes the first statement a command, which prints the value.
+ * No backticks, process substitutions, heredocs, groups, functions, builtins or other statements, and no redirection but to
+ * /dev/null; the rest of the command, its header values aside, touches no credential. `source` names the file and the
+ * stages that pick out its lines: the file as an absolute path; one under ~ when bash takes the `~` for the home directory; a
+ * relative one joined to the call's directory when that is absolute, else `rel:` and the path as written (review of #1511
+ * r3, N6), which names one file while the host moves no member session's directory (r5, N5). The file word and the
+ * directory are {@link PLAIN_PATH} with no `..`, joined as they are (r5, B3). Each grep, head and tail is its words as bash
+ * gives them, the file aside (r5, S1): `grep API_TOKEN` also picks out `GITHUB_API_TOKEN` and `API_TOKEN_OLD`, which
+ * `grep ^API_TOKEN=` does not, so they are two sources (r4, S1). `to` is the requests' origin;
+ * `label` is how the card names the source. Anything else, a `run_code` program included, is undefined: the call is
+ * judged as before.
+ */
+export function credentialSource(tool: string, args: unknown, opts?: { readonly homeDir?: string; readonly env?: Readonly<Record<string, string | undefined>> }): CredentialSource | undefined {
+  // The host's shell tool: the shape is what bash does, and another tool's command may run in another shell (review of #1511
+  // r3, N3). Each call is a fresh `bash -c`, the one-shot `dsh-tool-bash` the team presets install
+  // (src/superagent/presets.patch.yml): no function, exported name or directory of an earlier call reaches it (r4, N3).
+  if (tool !== 'bash') return undefined
+  try {
+    const command = field(args, ['command', 'CommandLine'])
+    return command === undefined ? undefined : commandSource(command, field(args, ['workdir', 'cwd', 'Cwd']), opts?.homeDir ?? homedir(), opts?.env ?? process.env)
+  } catch {
+    // A command the walk cannot read is judged as before.
+    return undefined
+  }
+}
+
+function commandSource(command: string, directory: string | undefined, homeDir: string, env: Readonly<Record<string, string | undefined>>): CredentialSource | undefined {
+  // bash splits words only at a space, a tab and a line break (review of #1511 r7, S1). JS's trim, `\s` and `segments` also
+  // take U+00A0, U+FEFF, a form feed or a `\r` for one; bash keeps it in the word, so before the first statement it makes the
+  // word no assignment: bash runs the substitution, then the word as a command, and its error prints the value it read.
+  if (/[^\S \t\n]/.test(command)) return undefined
+  if (withoutHeredocs(command) !== command || /`|[<>]\(/.test(command)) return undefined
+  const parts = segments(command).map(part => part.trim()).filter(part => part !== '')
+  // The variable: the first statement, one word, cut from the command as written (review of #1511 r5, B2): in `NAME="$(…)"`
+  // the words lose the double quotes inside the substitution, which bash keeps there. After its `)` comes the `"` that opened
+  // it, or nothing.
+  const first = redirections(parts[0] ?? '')
+  const statement = first.command.trim()
+  const head = first.targets.length === 0 ? /^([A-Za-z_][A-Za-z0-9_]*)=("?)\$\(/.exec(statement) : null
+  if (head === null || SHELL_NAMES.test(head[1]!) || Object.prototype.hasOwnProperty.call(env, head[1]!)) return undefined
+  const close = endOfSub(statement, head[0].length)
+  if (close >= statement.length || statement.slice(close + 1) !== head[2]) return undefined
+  const name = head[1]!
+  const body = statement.slice(head[0].length, close)
+  if (body.includes('$')) return undefined
+  // The reading: one pipeline of readers as written, one file in all, in its first stage, and that a credential file of this
+  // session's; the key names its greps pick out; and the stages that pick out its lines, in order (review of #1511 r5, B1, S1).
+  const files: string[] = [], names = new Set<string>(), picks: string[] = []
+  const pick = (pattern: string): boolean => {
+    if (!KEY_PATTERN.test(pattern)) return false
+    for (const key of pattern.matchAll(/[A-Z][A-Z0-9_]*[A-Z0-9]/g)) names.add(key[0])
+    return true
+  }
+  const stages = pipeline(body)
+  if (stages === undefined) return undefined
+  for (const [k, stage] of stages.entries()) {
+    if (!shellLiteral(stage)) return undefined
+    const split = redirections(stage)
+    const w = words(split.command)
+    const written = writtenWords(split.command)
+    const reader = SOURCE_READERS.get(w[0] ?? '')
+    if (reader === undefined || split.targets.some(target => target !== '/dev/null')) return undefined
+    // cut and tr change the lines: before the first grep they can hand it the whole file as lines it picks (`tr '\n' ' '`).
+    if (names.size === 0 && (w[0] === 'cut' || w[0] === 'tr')) return undefined
+    let picked = false
+    const said = [w[0]!]
+    for (let j = 1; j < w.length; j++) {
+      const item = w[j]!
+      if (reader.valued.has(item)) {
+        const value = w[++j]
+        if (value === undefined || (item === '-e' && !pick(value)) || (COUNTS.has(item) && !/^\d+$/.test(value))) return undefined
+        picked ||= item === '-e'
+        said.push(item, value)
+        continue
+      }
+      if (reader.flags.test(item)) { said.push(item); continue }
+      if (reader.rest === 'sets') continue
+      if (reader.rest === 'pattern' && !picked) { if (!pick(item)) return undefined; picked = true; said.push(item); continue }
+      // An option is no file: grep reads `--file=.env` as its patterns' file (review of #1511 r3, N1). Bash takes a `~` that
+      // opens the word for the home directory only when it is unquoted, and so is the text up to the first `/`: `~/"a/.env"`
+      // is, while `"~/a/.env"` and `~"/a/.env"` name a directory `~` in the call's directory (r3, B1). Outside posix mode
+      // bash also takes one after the `=` of a word shaped like an assignment, and after a `:` in it (`X=~/.env`, `X=a:~/.env`),
+      // so a word with a `~` anywhere but at its start names no source (r4, B1).
+      if (item.startsWith('-') || (item.startsWith('~') && !/^~(?:\/|$)/.test(written[j]!)) || item.includes('~', 1) || !matchesFile(item) || OTHER_SESSION.some(re => re.test(item))) return undefined
+      // The file is in the first stage: a later stage that names one reads it past the lines the grep picks (r5, B1).
+      if (k > 0) return undefined
+      files.push(item)
+    }
+    // head and tail pick lines too, so they name the source with the greps (r5, S1).
+    if (reader.rest === 'pattern' || w[0] === 'head' || w[0] === 'tail') picks.push(said.join(' '))
+  }
+  if (files.length !== 1 || names.size === 0) return undefined
+  const file = files[0]!
+  // The key is the file bash opens (review of #1511 r5, B3): the file word past a leading `~/`, and the call's directory, are
+  // plain and have no `..`, which the kernel takes after following a link; they are joined as they are.
+  const own = file.startsWith('~/') ? file.slice(2) : file
+  if (![own, ...(directory !== undefined ? [directory] : [])].every(path => PLAIN_PATH.test(path) && !path.split('/').includes('..'))) return undefined
+  const place = file.startsWith('~/') ? posix.join(homeDir, own)
+    : file.startsWith('/') ? posix.normalize(file)
+    : directory !== undefined && directory.startsWith('/') ? posix.join(directory, file)
+    : `rel:${posix.normalize(directory !== undefined ? posix.join(directory, file) : file)}`
+  // The requests and the filters after them.
+  const use = new RegExp(String.raw`\$(?:${name}(?![A-Za-z0-9_])|\{${name}\})`, 'g')
+  const uses = (text: string): number => [...text.matchAll(use)].length
+  const dollars = (text: string): number => [...text.matchAll(/\$/g)].length
+  const recheck: string[] = []
+  const origins = new Set<string>()
+  let requests = 0
+  for (const part of parts.slice(1)) {
+    if (!shellLiteral(part)) return undefined
+    const split = redirections(part)
+    const w = words(split.command)
+    if (w.length === 0 || split.targets.some(target => target !== '/dev/null')) return undefined
+    if (w[0] !== 'curl') {
+      const filter = RESPONSE_FILTERS.get(w[0]!)
+      if (requests === 0 || filter === undefined || part.includes('$') || !readsOnlyInput(filter, w)) return undefined
+      recheck.push(part)
+      continue
+    }
+    requests += 1
+    const own: string[] = [w[0]!]
+    let inHeaders = 0
+    for (let j = 1; j < w.length; j++) {
+      const item = w[j]!
+      if (CURL_HEADER.has(item)) {
+        const value = w[++j]
+        // `@file` reads the headers from a file; `@$T` opens the credential as one and names it in the error (r2, B2).
+        if (value === undefined || value.startsWith('@')) return undefined
+        if (uses(value) === 0) { own.push(item, value); continue }
+        // `\$T` sends the text `$T`, not the credential: that is no use of it. The header's name is written before the use:
+        // curl reads a value that starts with `@` as a file of headers, so a credential that does would name a file (review
+        // of #1511 r3, N2).
+        if (value.includes('\\') || !/^[A-Za-z0-9_-]+:/.test(value)) return undefined
+        inHeaders += 1
+        continue
+      }
+      if (CURL_FLAGS.test(item)) { own.push(item); continue }
+      if (CURL_VALUED.has(item)) {
+        const value = w[++j]
+        // `-w @file` prints the file as the format (r2, B2).
+        if (value === undefined || ((item === '-w' || item === '--write-out') && value.startsWith('@'))) return undefined
+        own.push(item, value)
+        continue
+      }
+      // A backslash, quoted or not: Node's URL reads it as `/`, curl as part of a user name (r2, B1).
+      if (!/^https?:\/\/[^\s{}[\]\\]+$/i.test(item)) return undefined
+      let url: URL
+      try { url = new URL(item) } catch { return undefined }
+      // A user or password in the URL is a credential of the command's own.
+      if (url.username !== '' || url.password !== '') return undefined
+      origins.add(url.origin)
+      own.push(item)
+    }
+    // Every `$` of a request is one of the variable's uses in a header, one to a header: it goes there and nowhere else.
+    if (inHeaders === 0 || dollars(part) !== inHeaders) return undefined
+    recheck.push(own.map(shellQuoted).join(' '))
+  }
+  if (requests === 0 || origins.size !== 1) return undefined
+  // Nothing else touches a credential, carded or not: another header's literal secret, an output file in a protected place.
+  if (credentialVerdict('bash', { command: recheck.join(' ; ') }).kinds.length > 0) return undefined
+  return { source: `file:${place}#${picks.join(' | ')}`, to: [...origins][0]!, label: `${place.replace(/^rel:/, '')}（${picks.join(' | ')}）` }
 }

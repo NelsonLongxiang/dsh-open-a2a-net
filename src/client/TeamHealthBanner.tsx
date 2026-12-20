@@ -6,7 +6,7 @@ import { useEffect, useState } from 'react'
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
 import styles from './TeamRequestTab.module.css'
 
-export interface HealthRow { readonly code: string; readonly team: string; readonly session?: string; readonly name?: string; readonly title?: string; readonly ticketId?: string; readonly minutes?: number; readonly detail?: string; readonly reason?: string; readonly repo?: string; readonly count?: number }
+export interface HealthRow { readonly code: string; readonly team: string; readonly session?: string; readonly name?: string; readonly title?: string; readonly ticketId?: string; readonly minutes?: number; readonly detail?: string; readonly reason?: string; readonly repo?: string; readonly count?: number; readonly archiveAt?: string }
 
 const POLL_MS = 30_000
 
@@ -33,6 +33,12 @@ export function healthLine(row: HealthRow, t: PropsLocale<'a2aNet'>['t']): strin
   if (row.code === 'router-not-loaded') return team + t('team.healthRouter', { session: who })
   if (row.code === 'router-turn-failed') return team + t('team.healthRouterFailed', { session: who, detail: (row.detail ?? '').slice(0, 120) })
   if (row.code === 'host-package-version-mismatch') return team + t('team.healthHostPackageMismatch', { pkg: row.title ?? '@deepseek-ai/dsh', detail: (row.detail ?? '').slice(0, 240) })
+  if (row.code === 'member-code-mode-off') return team + (row.reason === 'native-tools'
+    ? t('team.healthCodeModeOffSeat', { session: who, detail: (row.detail ?? '').slice(0, 120) })
+    // Old tools: one row for the host, naming its seats (second review of #1532, S2).
+    : row.reason === 'tools-row-mode'
+    ? t('team.healthCodeModeOffSeatMode', { count: String(row.count ?? 1), detail: (row.detail ?? '').slice(0, 240) })
+    : t('team.healthCodeModeOff', { detail: (row.detail ?? '').slice(0, 120) }))
   if (row.code === 'session-log-oversized') return team + t('team.healthSessionLogOversized', { session: who, detail: (row.detail ?? `${String(row.count ?? 0)} MiB`).slice(0, 240) })
   if (row.code === 'session-log-total-oversized') return team + t('team.healthSessionLogTotalOversized', { detail: (row.detail ?? `${String(row.count ?? 0)} MiB`).slice(0, 240) })
   // #1447: read-only finding; the banner says it will not clean up by itself.
@@ -49,8 +55,21 @@ export function healthLine(row: HealthRow, t: PropsLocale<'a2aNet'>['t']): strin
     return team + t('team.healthExtraToolNotRegistered', { tool: row.title ?? '', detail: row.detail ?? '' })
   }
   if (row.code === 'member-not-loaded') return team + t('team.healthMember', { session: who })
+  if (row.code === 'member-wake-refused') return team + t('team.healthWakeRefused', { session: who, detail: (row.detail ?? '').slice(0, 120) })
+  if (row.code === 'member-wake-held') return team + t('team.healthWakeHeld', { session: who, detail: (row.detail ?? '').slice(0, 120) })
   if (row.code === 'reply-undelivered') return team + t('team.healthReplyUndelivered', { session: cleanName(row.name) ?? (row.session?.startsWith('session-') ? row.session.slice(8, 16) : row.session ?? ''), count: String(row.count ?? 1) })
   if (row.code === 'ticket-quiet') return team + t('team.healthQuiet', { title: row.title ?? row.ticketId ?? '', minutes: String(row.minutes ?? 0) })
+  if (row.code === 'deliverable-conflict') {
+    const archive = row.archiveAt === undefined ? '' : t('team.healthDeliverableConflictArchive', { at: `${row.archiveAt.slice(0, 16).replace('T', ' ')} UTC` })
+    // The banner shows whole items, up to 240 characters, and marks the rest; the card carries them all (review of #1534).
+    const items = (row.detail ?? '').split('; ')
+    let detail = items[0]!.slice(0, 240)
+    for (const item of items.slice(1)) {
+      if (detail.length + 2 + item.length > 240) { detail += '; …'; break }
+      detail += `; ${item}`
+    }
+    return team + t('team.healthDeliverableConflict', { title: row.title ?? row.ticketId ?? '', detail, archive })
+  }
   if (row.code === 'tickets-queued') {
     const session = who, repo = row.repo ?? ''
     const why = row.reason === 'member-busy' ? t('team.healthQueuedBusy', { session })

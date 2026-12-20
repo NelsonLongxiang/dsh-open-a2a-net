@@ -20,7 +20,7 @@ A team session may call only its role's tools (role-tools.ts). An observer on Wi
 
 ## Resolution diagnostics
 
-Saving `extraTools` keeps the requested names and returns unresolved entries with their evidence-based reason and next step. Team state and `a2a-net user state --team` expose per-member effective and unresolved entries; health uses the same diagnostics. A missing host registry is `tool-registry-unavailable`, not proof of an unconfigured MCP server. A known session binding can still establish an effective tool; absent registry and session evidence cannot. An available but empty registry instead reports missing registrations. Team MCP configuration, role refusals, blocked tools and session-scope checks keep their existing rules. No diagnostic installs, connects or grants a tool.
+Saving `extraTools` keeps the requested names and returns unresolved entries with their evidence-based reason and next step. Team state and `a2a-net user state --team` expose per-member effective and unresolved entries; health uses the same diagnostics, except `session-scope-unknown`: a session whose tool scope cannot be read (not loaded, or unloaded while idle) is the usual state and raises nothing, while its row stays in team state (#1499). A missing host registry is `tool-registry-unavailable`, not proof of an unconfigured MCP server. A known session binding can still establish an effective tool; absent registry and session evidence cannot. An available but empty registry instead reports missing registrations. Team MCP configuration, role refusals, blocked tools and session-scope checks keep their existing rules. No diagnostic installs, connects or grants a tool.
 
 ## Consequences
 

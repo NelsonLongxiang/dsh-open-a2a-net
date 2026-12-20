@@ -1,0 +1,375 @@
+// @vitest-environment node
+/**
+ * #1488 (#990): a member the host unloaded for being idle, on the real plugin wiring. The plugin's own idle sweep unloads
+ * it: a stand-in agent loop holds the lifecycle the sweep disposes, and a stand-in session controller is the host's wake
+ * face. Then the reconciler and a team handover decide whether the member is loaded again.
+ *
+ * The member stays unloaded until work comes for it, whether or not the host reconciles cold sessions, and the work that
+ * comes wakes it and runs once, whether or not the host wakes cold members for handovers.
+ *
+ * #1502: with a second member, the plugin's own wiring of `idleReleased` and `waking` into the team decides who is offered
+ * the work, and the team's health says a wake the work needed and did not get.
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+// Routing and executor lifecycles only: a fixed capability read instead of an installed external CLI, as in superagent-host.spec.ts.
+vi.mock('../../src/superagent/host/ygl-home.ts', async importOriginal => {
+  const actual = await importOriginal<typeof import('../../src/superagent/host/ygl-home.ts')>()
+  return { ...actual, ensureTeamYglHome: async () => 'present', ensureTeamYglProject: async () => 'present',
+    startWhenYglKnown: (start: () => void, d: Parameters<typeof actual.startWhenYglKnown>[1]) => actual.startWhenYglKnown(start, { ...d, read: async () => '0.126.0' }) }
+})
+vi.mock('../../src/superagent/host/member-idle-unload.ts', async importOriginal => ({
+  ...await importOriginal<typeof import('../../src/superagent/host/member-idle-unload.ts')>(),
+  // The sweep runs every 5 minutes; here every 50 ms, so a member past the threshold is unloaded at once.
+  IDLE_UNLOAD_SWEEP_INTERVAL_MS: 50,
+}))
+import { mkdirSync, truncateSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { Service, symbols, type Context } from '@deepseek-ai/cordis'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import { apply, type Config } from '../../src/index.ts'
+import { mkdtempSync } from '../temp-dirs.ts'
+import { MockGuiConnection, bootWebServerContext } from './harness.ts'
+
+class ManyAgents extends Service {
+  map = new Map<string, Agent>()
+  constructor(ctx: Context) { super(ctx, 'agents') }
+  requireInitiator(): never { throw new Error('no initiator in this fiber') }
+  roots(): Agent[] { return [...this.map.values()] }
+  get(id: Agent['id']): Agent | undefined { return this.map.get(String(id)) }
+}
+
+interface TestAgent extends Agent { steered: string[]; host?: Context; status: string; session: { id: unknown; events: unknown[]; title: string } }
+function makeAgent(id: string, name: string): TestAgent {
+  const agent = {
+    id: SessionId(id), status: 'idle', session: { id: SessionId(id), events: [] as unknown[], title: name }, steered: [] as string[],
+    inbox: { nextTurn: [], nextStep: [] },
+    followup(message: unknown): void { queueMicrotask(() => { agent.host?.emit('agent/inbox/claimed', { agent, message, turn: 1 }); agent.steer(message) }) },
+    steer(payload: unknown): void {
+      const text = typeof payload === 'object' && payload !== null && 'content' in (payload as Record<string, unknown>)
+        ? ((payload as { content: Array<{ text?: string }> }).content.map(b => b.text ?? '').join(''))
+        : String(payload)
+      agent.steered.push(text)
+      agent.session.events.push({ type: 'user/message', time: Date.now(), data: { content: [{ type: 'text', text }] } })
+      agent.session.events.push({ type: 'assistant/message', time: Date.now(), data: { message: { content: [{ type: 'text', text: `noted by ${name}` }] } } })
+      agent.host?.emit('agent/status', { agent: agent as unknown as Agent, status: 'idle' })
+    },
+  } as unknown as TestAgent
+  return agent
+}
+
+const R_ID = 'session-a0000000aaaa1111', M_ID = 'session-b1111111bbbb2222', N_ID = 'session-c2222222cccc3333'
+const ASSIGNMENT = '[superagent assignment]'
+
+async function mount(extra: Partial<Config>, opts: { logBytes?: number; holdTeardown?: boolean; second?: 'loaded' | 'unloadable'; holdWake?: boolean; nativeTools?: boolean } = {}) {
+  const home = mkdtempSync(join(tmpdir(), 'sa-idle-unload-'))
+  if (opts.logBytes !== undefined) {
+    // The member's session log as the host keeps it; only its size is read (a sparse file).
+    const dir = join(home, 'sessions', '2026-12', M_ID)
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'session.0001.jsonl.zstd'), '')
+    truncateSync(join(dir, 'session.0001.jsonl.zstd'), opts.logBytes)
+  }
+  const ctx = await bootWebServerContext({ host: '127.0.0.1', port: 0 }, async c => {
+    await c.plugin(ManyAgents)
+    await c.plugin(MockGuiConnection)
+  })
+  const port = (ctx as unknown as { webServer: { port: number } }).webServer.port
+  const agents = ctx.get('agents') as unknown as ManyAgents
+  const R = makeAgent(R_ID, 'router'), M = makeAgent(M_ID, 'member')
+  // #1502: a second member after M. Loaded: it holds no session events, so the sweep never finds it idle. Unloadable: like M.
+  const N = opts.second === undefined ? undefined : makeAgent(N_ID, 'second')
+  const all = N === undefined ? [R, M] : [R, M, N]
+  for (const a of all) { agents.map.set(String(a.id), a); a.host = ctx }
+  apply(ctx, {
+    apiKey: '', session: 'host-sess', team: 'dsh', routeTimeoutMs: 5_000, flushTimeoutMs: 300_000, announce: true, cardTtlMs: 172_800_000,
+    agentName: 'sa-host', peers: [], delegates: [], sessionNodes: true, wakeJoinedOnBoot: false, dshHome: home, superagent: true,
+    wakePrewarmDelayMs: 0, wakePrewarmQuietMs: 0, wakeBootStaggerMs: 3_000, wakeReconcileIntervalMs: 50, wakeReconcileBackoffBaseMs: 5_000,
+    wakeReconcileMaxBackoffMs: 600_000, superagentIdleUnload: true, superagentIdleUnloadHours: 1, ...extra,
+  } as unknown as Config)
+  for (const a of all) ctx.emit('agent/created', { agent: a as unknown as Agent })
+  const post = async (path: string, body: unknown): Promise<Record<string, any>> => await (await globalThis.fetch(`http://127.0.0.1:${port}${path}`, { method: 'POST', headers: { 'Content-Type': 'application/json', Connection: 'close' }, body: JSON.stringify(body) })).json() as Record<string, any>
+  for (const a of all) await post('/__dsh_a2a/join', { id: String(a.id) })
+  for (const id of all.map(a => String(a.id))) expect(await post('/__dsh_a2a/canvas', { action: 'add-member', name: 'team', id })).toMatchObject({ ok: true })
+  expect(await post('/__dsh_a2a/superagent', { action: 'settings', settings: { canvas: 'team', router: R_ID } })).toMatchObject({ ok: true })
+  if (opts.nativeTools === true) {
+    // #1529: from here the preset registry names a member preset for each session (the router is never checked as a seat;
+    // the team was set up before, which takes a router preset), and the member's latest request this process built had bash.
+    ctx.provide('agentPresets' as never, { inspectCompositions: () => [{ id: 'superagent-member' }] } as never)
+    const header = { config: {}, tools: [{ name: 'bash' }] }
+    Object.assign(M.session, { firstLifecycleSeq: 0, requestHeader: () => header })
+    M.session.events.push({ type: 'request/header', header, reason: 'initial' })
+  }
+  // The host's wake face: resolve-or-resume puts the member back in the registry, as the host's own does.
+  const resumed: string[] = []
+  // With holdWake a wake waits until the test lets it finish, as a long log replay does.
+  let openWake: () => void = () => {}
+  const wakeGate = new Promise<void>(resolve => { openWake = resolve })
+  ctx.provide('sessionController', {
+    resolveAgent: async (id: unknown) => {
+      resumed.push(String(id))
+      const agent = String(id) === M_ID ? M : N !== undefined && String(id) === N_ID ? N : undefined
+      if (agent === undefined) return { error: { message: 'not this session' } }
+      if (opts.holdWake === true) await wakeGate
+      agents.map.set(String(id), agent)
+      ctx.emit('agent/created', { agent: agent as unknown as Agent })
+      return { agent }
+    },
+  } as never)
+  // The agent loop's lifecycle for the member: disposing it takes the member out of the registry, as the host's does.
+  // With holdTeardown the teardown waits until the test lets it finish, as a slow one does.
+  let tearingDown = false
+  let finishTeardown: () => void = () => {}
+  const teardown = opts.holdTeardown === true ? new Promise<void>(resolve => { finishTeardown = resolve }) : Promise.resolve()
+  const lifecycle = Object.assign(async () => { tearingDown = true; await teardown; agents.map.delete(M_ID) }, { [symbols.effect]: { label: `agentLoop.lifecycle(${M_ID})` } })
+  const scope = Object.assign(() => {}, { [symbols.effect]: { label: `agentLoop.scope(${M_ID})` } })
+  const second = opts.second === 'unloadable' ? [
+    Object.assign(async () => { agents.map.delete(N_ID) }, { [symbols.effect]: { label: `agentLoop.lifecycle(${N_ID})` } }),
+    Object.assign(() => {}, { [symbols.effect]: { label: `agentLoop.scope(${N_ID})` } }),
+  ] : []
+  ctx.provide('agentLoop', { ctx: { fiber: { getEffects: () => [], _disposables: [lifecycle, scope, ...second] } } } as never)
+  const sa = async (body: unknown): Promise<Record<string, any>> => await post('/__dsh_a2a/superagent', body)
+  const state = async (): Promise<Record<string, any>> => await (await globalThis.fetch(`http://127.0.0.1:${port}/__dsh_a2a/superagent`, { headers: { Connection: 'close' } })).json() as Record<string, any>
+  /** The host's own state, with the wake guard's queue. */
+  const hostState = async (): Promise<Record<string, any>> => await (await globalThis.fetch(`http://127.0.0.1:${port}/__dsh_a2a/state`, { headers: { Connection: 'close' } })).json() as Record<string, any>
+  const tool = async (name: string, from: Agent, args: Record<string, unknown>): Promise<Record<string, any>> =>
+    await ctx.tools.get(name)!.execute(args, { signal: new AbortController().signal, agent: from } as never) as Record<string, any>
+  /** Past the one-hour threshold: the sweep unloads the member on its next pass. */
+  const idle = (): void => {
+    for (const a of opts.second === 'unloadable' && N !== undefined ? [M, N] : [M]) a.session.events.splice(0, a.session.events.length, { type: 'assistant/message', time: Date.now() - 2 * 3_600_000, data: {} })
+  }
+  /** Work comes for the member, or for the member named: the router accepts a request, and the team hands it the assignment. */
+  const work = async (member?: string): Promise<void> => {
+    const ask = await sa({ action: 'request', text: '核对一份清单' })
+    await vi.waitFor(() => { expect(R.steered.some(t => t.includes(ask.triggerId))).toBe(true) }, { timeout: 8_000 })
+    await tool('superagent_route', R, { items: [{ trigger_id: ask.triggerId, kind: 'accept', title: '核对一份清单', scope: '核对一份清单', reason: '属主', acknowledgement: '收到', ...(member !== undefined ? { member } : {}) }] })
+  }
+  const assignmentsOf = (a: TestAgent): number => a.steered.filter(t => t.includes(ASSIGNMENT)).length
+  const assignments = (): number => assignmentsOf(M)
+  return {
+    ctx, agents, R, M, N, resumed, sa, state, hostState, tool, idle, work, assignments, assignmentsOf,
+    tearingDown: () => tearingDown, finishTeardown: () => { finishTeardown() }, openWake: () => { openWake() },
+    dispose: async () => { finishTeardown(); openWake(); await ctx.fiber.dispose() },
+  }
+}
+
+const wait = async (ms: number): Promise<void> => { await new Promise(resolve => setTimeout(resolve, ms)) }
+
+beforeEach(() => { vi.stubGlobal('WebSocket', function throwOnSocket() { throw new Error('no socket') }) })
+afterEach(() => { vi.unstubAllGlobals() })
+
+describe('a member the host unloaded for being idle (#1488)', () => {
+  it("#1529: keeps the seat's code-mode row while the host has it unloaded (review of #1532, S3)", async () => {
+    const m = await mount({ superagentWakeColdMembers: false }, { nativeTools: true })
+    try {
+      const rows = async (): Promise<unknown[]> => ((await m.state()).health as Array<Record<string, unknown>>).filter(row => row.code === 'member-code-mode-off')
+      // The installed tools are the old ones (presentAs), so the reason is the tools row's mode.
+      // One row for the host, naming the seat (second review of #1532, S2).
+      const row = [expect.objectContaining({ reason: 'tools-row-mode', count: 1, detail: expect.stringMatching(/ \(bash\)$/) })]
+      await vi.waitFor(async () => { expect(await rows()).toEqual(row) }, { timeout: 5_000 })
+      m.idle()
+      await vi.waitFor(() => { expect(m.agents.map.has(M_ID)).toBe(false) }, { timeout: 5_000 })
+      expect(await rows()).toEqual(row)
+    } finally { await m.dispose() }
+  })
+
+  it.each([
+    ['the host reconciles cold sessions (the default)', { wakeReconcile: true }],
+    ['the host reconciles nothing (the #990 stop-gap)', { wakeReconcile: false }],
+  ])('stays unloaded until work comes for it, and the work wakes it and runs once: %s', async (_case, config) => {
+    const m = await mount({ superagentWakeColdMembers: false, ...config })
+    try {
+      m.idle()
+      await vi.waitFor(() => { expect(m.agents.map.has(M_ID)).toBe(false) }, { timeout: 5_000 })
+      // Nobody needs it: it is not loaded again (the reconciler does not undo the unload).
+      await wait(600)
+      expect(m.resumed).toEqual([])
+      expect(m.agents.map.has(M_ID)).toBe(false)
+      // The team still counts it as a seat it can hand work to (no "open this session" health card, no hold for a named
+      // dispatch): a card for it wakes it.
+      expect((await m.state()).memberTools?.find((row: { session: string }) => row.session === M_ID)?.sessionLoaded).toBe(true)
+      // Work comes for it: the router accepts a request for the member, and the assignment wakes it.
+      await m.work()
+      await vi.waitFor(() => { expect(m.assignments()).toBe(1) }, { timeout: 8_000 })
+      expect(m.resumed).toEqual([M_ID])
+      // Once: no second copy of the turn.
+      await wait(300)
+      expect(m.assignments()).toBe(1)
+    } finally { await m.dispose() }
+  }, 30_000)
+
+  const MiB = 1024 * 1024
+  it.each([
+    ['its log is over wakeMaxLogMiB under the default policy (queue)', { wakeMaxLogMiB: 50, wakeOverLimitPolicy: 'queue' }, 60 * MiB],
+    ['its log is over wakeMaxLogMiB under policy skip', { wakeMaxLogMiB: 50, wakeOverLimitPolicy: 'skip' }, 60 * MiB],
+    ['it is listed in wakeExcludeSessions', { wakeExcludeSessions: [M_ID] }, undefined],
+  ] as const)('stays loaded when the wake guard would not load it again: %s', async (_case, config, logBytes) => {
+    const m = await mount({ superagentWakeColdMembers: false, wakeReconcile: false, ...config } as Partial<Config>, logBytes === undefined ? {} : { logBytes })
+    try {
+      m.idle()
+      // Many sweeps go by: none unloads it, since nothing could load it again for the work that comes.
+      await wait(600)
+      expect(m.agents.map.has(M_ID)).toBe(true)
+      await m.work()
+      await vi.waitFor(() => { expect(m.assignments()).toBe(1) }, { timeout: 8_000 })
+      expect(m.resumed).toEqual([])
+    } finally { await m.dispose() }
+  }, 30_000)
+
+  it('is unloaded with a log over wakeMaxLogMiB under policy defer, which lets the work wake it', async () => {
+    const m = await mount({ superagentWakeColdMembers: false, wakeReconcile: false, wakeMaxLogMiB: 50, wakeOverLimitPolicy: 'defer' } as Partial<Config>, { logBytes: 60 * MiB })
+    try {
+      m.idle()
+      await vi.waitFor(() => { expect(m.agents.map.has(M_ID)).toBe(false) }, { timeout: 5_000 })
+      await m.work()
+      await vi.waitFor(() => { expect(m.assignments()).toBe(1) }, { timeout: 8_000 })
+      expect(m.resumed).toEqual([M_ID])
+    } finally { await m.dispose() }
+  }, 30_000)
+
+  it('is handed nothing while its runtime is being torn down: the card is refused, not put on the disposing agent', async () => {
+    const m = await mount({ superagentWakeColdMembers: false, wakeReconcile: false }, { holdTeardown: true })
+    try {
+      m.idle()
+      await vi.waitFor(() => { expect(m.tearingDown()).toBe(true) }, { timeout: 5_000 })
+      // The registry still answers with the disposing agent while the team offers it the card.
+      expect(m.agents.map.has(M_ID)).toBe(true)
+      await m.work()
+      await wait(500)
+      expect(m.assignments()).toBe(0)
+      m.finishTeardown()
+      await vi.waitFor(() => { expect(m.agents.map.has(M_ID)).toBe(false) }, { timeout: 5_000 })
+      // The refused card waits for the team's retry, which wakes the member; nothing reached the disposed agent.
+      await wait(200)
+      expect(m.assignments()).toBe(0)
+      expect(m.resumed).toEqual([])
+    } finally { await m.dispose() }
+  }, 30_000)
+
+  it('#1502: is offered the work only after a loaded member, and stays unloaded when that member takes it', async () => {
+    const m = await mount({ superagentWakeColdMembers: false, wakeReconcile: false }, { second: 'loaded' })
+    try {
+      m.idle()
+      await vi.waitFor(() => { expect(m.agents.map.has(M_ID)).toBe(false) }, { timeout: 5_000 })
+      // M comes first in the team, but it is cold: the loaded member takes the work and M is not woken.
+      await m.work()
+      await vi.waitFor(() => { expect(m.assignmentsOf(m.N!)).toBe(1) }, { timeout: 8_000 })
+      await wait(300)
+      expect(m.resumed).toEqual([])
+      expect(m.assignments()).toBe(0)
+    } finally { await m.dispose() }
+  }, 30_000)
+
+  it('#1502: has the work wait for the unloaded member its card is waking, rather than wake the next one too', async () => {
+    const m = await mount({ superagentWakeColdMembers: false, wakeReconcile: false }, { second: 'unloadable', holdWake: true })
+    try {
+      m.idle()
+      await vi.waitFor(() => { expect(m.agents.map.has(M_ID) || m.agents.map.has(N_ID)).toBe(false) }, { timeout: 5_000 })
+      await m.work()
+      await vi.waitFor(() => { expect(m.resumed).toEqual([M_ID]) }, { timeout: 8_000 })
+      // M's wake is still under way: the work waits for it, and the other unloaded member is left alone.
+      await wait(500)
+      expect(m.resumed).toEqual([M_ID])
+      m.openWake()
+      await vi.waitFor(() => { expect(m.assignments()).toBe(1) }, { timeout: 8_000 })
+      expect(m.assignmentsOf(m.N!)).toBe(0)
+      expect(m.resumed).toEqual([M_ID])
+    } finally { await m.dispose() }
+  }, 30_000)
+
+  it('#1502: has the team\'s health say a wake its work needed was refused, until it is loaded', async () => {
+    // A budget the test process is always over: every wake for the member's work is refused as memory-budget.
+    const m = await mount({ superagentWakeColdMembers: false, wakeReconcile: false, wakeMemoryBudgetMiB: 100 } as Partial<Config>)
+    try {
+      const refused = async (): Promise<unknown[]> => ((await m.state()).health as Array<Record<string, unknown>>).filter(row => row.code === 'member-wake-refused')
+      m.idle()
+      await vi.waitFor(() => { expect(m.agents.map.has(M_ID)).toBe(false) }, { timeout: 5_000 })
+      expect(await refused()).toEqual([])
+      await m.work()
+      await vi.waitFor(async () => { expect(await refused()).toEqual([expect.objectContaining({ session: M_ID, detail: 'memory-budget' })]) }, { timeout: 8_000 })
+      expect(m.assignments()).toBe(0)
+      expect(m.resumed).toEqual([])
+      // Loaded some other way (the owner opens it, and it is in use): the problem goes, though the failed wake is still
+      // recent, and stays gone. Without the new event the sweep, every 50 ms here, would find it idle and unload it again.
+      m.M.session.events.push({ type: 'assistant/message', time: Date.now(), data: {} })
+      m.agents.map.set(M_ID, m.M)
+      m.ctx.emit('agent/created', { agent: m.M as unknown as Agent })
+      await vi.waitFor(async () => { expect(await refused()).toEqual([]) }, { timeout: 5_000 })
+      await wait(600)
+      expect(m.agents.map.has(M_ID)).toBe(true)
+      expect(await refused()).toEqual([])
+    } finally { await m.dispose() }
+  }, 30_000)
+
+  it.each(['skip', 'defer'] as const)('#1512: under %s, has the team\'s health say a wake its work needed is held in the queue, until it starts', async policy => {
+    const m = await mount({ superagentWakeColdMembers: false, wakeReconcile: false, wakeMaxConcurrent: 1, wakeOverLimitPolicy: policy, wakeMemoryBudgetMiB: 100 } as Partial<Config>, { second: 'unloadable', holdWake: true })
+    try {
+      // The host's memory as the wake guard reads it: under the 100 MiB budget to begin with.
+      const memory = { rss: 0 }
+      m.ctx.provide('a2aWakeMemoryReader' as never, (() => memory.rss) as never)
+      const rows = async (code: string): Promise<unknown[]> => ((await m.state()).health as Array<Record<string, unknown>>).filter(row => row.code === code)
+      m.idle()
+      await vi.waitFor(() => { expect(m.agents.map.has(M_ID) || m.agents.map.has(N_ID)).toBe(false) }, { timeout: 5_000 })
+      // Work named to the second member wakes it first, and its wake holds the one slot.
+      await m.work(N_ID)
+      await vi.waitFor(() => { expect(m.resumed).toEqual([N_ID]) }, { timeout: 8_000 })
+      // Work comes for M: its wake waits for the slot.
+      await m.work()
+      await vi.waitFor(async () => { expect((await m.hostState()).wakeGuard?.queuedIds).toEqual([M_ID]) }, { timeout: 8_000 })
+      expect(await rows('member-wake-held')).toEqual([])
+      // The host goes over its budget, and the second member's wake ends and frees the slot.
+      memory.rss = 200 * 1024 * 1024
+      m.openWake()
+      await vi.waitFor(async () => { expect(await rows('member-wake-held')).toEqual([expect.objectContaining({ session: M_ID, detail: 'memory-budget' })]) }, { timeout: 8_000 })
+      expect(await rows('member-wake-refused')).toEqual([])
+      expect(m.resumed).toEqual([N_ID])
+      // Host memory is back under the budget: the held wake starts on the guard's next retry, and the row goes. (The
+      // work itself went to the second member once it was loaded, as the team prefers a loaded member.)
+      memory.rss = 0
+      await vi.waitFor(() => { expect(m.resumed).toEqual([N_ID, M_ID]) }, { timeout: 12_000 })
+      await vi.waitFor(async () => { expect(await rows('member-wake-held')).toEqual([]) }, { timeout: 5_000 })
+    } finally { await m.dispose() }
+  }, 40_000)
+
+  it('#1524: has the held row go once the member is loaded some other way, though its wake is still in the queue', async () => {
+    const m = await mount({ superagentWakeColdMembers: false, wakeReconcile: false, wakeMaxConcurrent: 1, wakeOverLimitPolicy: 'skip', wakeMemoryBudgetMiB: 100 } as Partial<Config>, { second: 'unloadable', holdWake: true })
+    try {
+      const memory = { rss: 0 }
+      m.ctx.provide('a2aWakeMemoryReader' as never, (() => memory.rss) as never)
+      const rows = async (code: string): Promise<unknown[]> => ((await m.state()).health as Array<Record<string, unknown>>).filter(row => row.code === code)
+      m.idle()
+      await vi.waitFor(() => { expect(m.agents.map.has(M_ID) || m.agents.map.has(N_ID)).toBe(false) }, { timeout: 5_000 })
+      await m.work(N_ID)
+      await vi.waitFor(() => { expect(m.resumed).toEqual([N_ID]) }, { timeout: 8_000 })
+      await m.work()
+      await vi.waitFor(async () => { expect((await m.hostState()).wakeGuard?.queuedIds).toEqual([M_ID]) }, { timeout: 8_000 })
+      memory.rss = 200 * 1024 * 1024
+      m.openWake()
+      await vi.waitFor(async () => { expect(await rows('member-wake-held')).toEqual([expect.objectContaining({ session: M_ID, detail: 'memory-budget' })]) }, { timeout: 8_000 })
+      // Loaded some other way, as in the #1502 case (the owner opens it, and it is in use): the row goes, though the
+      // wake stays in the queue until memory falls.
+      m.M.session.events.push({ type: 'assistant/message', time: Date.now(), data: {} })
+      m.agents.map.set(M_ID, m.M)
+      m.ctx.emit('agent/created', { agent: m.M as unknown as Agent })
+      await vi.waitFor(async () => { expect(await rows('member-wake-held')).toEqual([]) }, { timeout: 5_000 })
+      expect((await m.hostState()).wakeGuard?.queuedIds).toEqual([M_ID])
+      expect(await rows('member-wake-refused')).toEqual([])
+    } finally { await m.dispose() }
+  }, 40_000)
+
+  it('is the host\'s like any other once woken: unloaded later by something else, the reconciler loads it as usual', async () => {
+    const m = await mount({ superagentWakeColdMembers: false, wakeReconcile: true })
+    try {
+      m.idle()
+      await vi.waitFor(() => { expect(m.agents.map.has(M_ID)).toBe(false) }, { timeout: 5_000 })
+      await m.work()
+      await vi.waitFor(() => { expect(m.assignments()).toBe(1) }, { timeout: 8_000 })
+      expect(m.resumed).toEqual([M_ID])
+      // The host closes it some other way than the idle unload.
+      m.agents.map.delete(M_ID)
+      m.ctx.emit('agent/disposed', { agent: m.M as unknown as Agent })
+      await vi.waitFor(() => { expect(m.resumed).toEqual([M_ID, M_ID]) }, { timeout: 5_000 })
+    } finally { await m.dispose() }
+  }, 30_000)
+})
