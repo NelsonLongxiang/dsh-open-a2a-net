@@ -29,6 +29,7 @@ describe('#1474 credentialSource: a shell command of the one shape', () => {
     ['the allowed options, stderr to /dev/null inside, the response filtered', 'T=$(grep API_TOKEN .env 2>/dev/null | cut -d= -f2) && curl -sSf -X POST -m 10 -o out.json -w "%{http_code}" -H "Accept: application/json" -H "Authorization: Bearer $T" http://127.0.0.1:18080/x | head -c 300', {}, ENV],
     ['the response through filters that read only it (review of #1511 r2, B2)', FIELD + " | jq -r '.data[0].id' | grep -v null | cut -c1-40 | sort -u | uniq -c | tr -d '\\r' | head -n 5 | wc -l", {}, ENV],
     ['quoting that bash takes as written: \\n in double quotes, a format in double quotes, a jq path in single quotes', 'T=$(grep API_TOKEN .env | cut -d= -f2 | tr -d "\\n") && curl -s -w "%{http_code}" -H "Authorization: Bearer $T" http://127.0.0.1:18080/x | jq \'.items[]\'', {}, ENV],
+    ['~ unquoted up to its /, the rest of the path quoted (review of #1511 r3, B1)', 'T=$(grep API_TOKEN ~/"proj/.env" | cut -d= -f2) && curl -s -H "Authorization: Bearer $T" http://127.0.0.1:18080/x', {}, { source: 'file:/home/dev/proj/.env#API_TOKEN', to: LOCAL, label: '/home/dev/proj/.env（API_TOKEN）' }],
     ['a two-letter key with its = (review of #1511 r2, N3)', 'T=$(grep ^GH= .env | cut -d= -f2) && curl -s -H "Authorization: Bearer $T" http://127.0.0.1:18080/x', {}, { source: 'file:rel:.env#GH', to: LOCAL, label: '.env（GH）' }],
   ])('names the source and the place: %s', (_case, command, extra, expected) => {
     expect(bash(command, extra)).toEqual(expected)
@@ -147,6 +148,22 @@ describe('#1474 credentialSource: a shell command of the one shape', () => {
     ['an escaped quote in double quotes', `${READ} && curl -s -H "X-A: a\\"b" -H "Authorization: Bearer $T" http://127.0.0.1:18080/x`],
     ['ANSI-C quoting', `${READ} && curl -s -H $'X-A: a' -H "Authorization: Bearer $T" http://127.0.0.1:18080/x`],
     ['ANSI-C quoting that spells the use: bash sends the letter T', `${READ} && curl -s -H "Authorization: Bearer "$'T' http://127.0.0.1:18080/x`],
+    // Not as bash runs it (review of #1511 r3, B1): a use bash splits into words and expands as paths, one it sends as
+    // written, and a `~` it does not take for the home directory.
+    ['a use outside quotes, which bash splits into words', `${READ} && curl -s -H X-Api-Key:$T http://127.0.0.1:18080/x`],
+    ['a use outside quotes in a long option', `${READ} && curl -s --header PRIVATE-TOKEN:$T http://127.0.0.1:18080/x`],
+    ['a braced use outside quotes', `${READ} && curl -s -H X-A:\${T} http://127.0.0.1:18080/x`],
+    ['a use in single quotes, which bash sends as the text $T', `${READ} && curl -s -H 'X-Api-Key: $T' http://127.0.0.1:18080/x`],
+    ['a ~ in double quotes', 'T=$(grep API_TOKEN "~/proj/.env" | cut -d= -f2) && curl -s -H "Authorization: Bearer $T" http://127.0.0.1:18080/x'],
+    ['a ~ in single quotes', `T=$(grep API_TOKEN '~/proj/.env' | cut -d= -f2) && curl -s -H "Authorization: Bearer $T" http://127.0.0.1:18080/x`],
+    ['a ~ before a quoted /', 'T=$(grep API_TOKEN ~"/proj/.env" | cut -d= -f2) && curl -s -H "Authorization: Bearer $T" http://127.0.0.1:18080/x'],
+    // Each held by its one rule (review of #1511 r3, S1, N1, N2).
+    ['a bracket expression alone', `${READ} && curl -s -m 3 -H "Authorization: Bearer $T" -o [ab] http://127.0.0.1:18080/x`],
+    ['a filter option the list has not', FIELD + ' | grep -R -e API_TOKEN'],
+    ['a $ in a filter, which head names in its error', FIELD + ' | head -c "$T"'],
+    ['a filter of the call\'s input before any request', `${READ} && head -c 10 && curl -s -H "Authorization: Bearer $T" http://127.0.0.1:18080/x`],
+    ['an option of the reading, which grep reads as its patterns\' file', 'K=$(grep API_KEY --file=.env | cut -d= -f2) && curl -s -H "X-Api-Key: $K" https://api.local/x'],
+    ['a header that is all the variable, a header file when the credential starts with @', `${READ} && curl -s -H "$T" http://127.0.0.1:18080/x`],
     // Printed or written (review of #1511 r2, B2).
     ['into a name the shell exports, printed by jq', 'PAGER=$(grep API_TOKEN .env | cut -d= -f2) && curl -s -m 3 -H "Authorization: Bearer $PAGER" http://127.0.0.1:18080/C1 | jq -n env.PAGER'],
     ['into HOME', 'HOME=$(grep API_TOKEN .env | cut -d= -f2) && curl -s -H "Authorization: Bearer $HOME" http://127.0.0.1:18080/x | jq -r .id'],
@@ -184,10 +201,20 @@ describe('#1474 credentialSource: a shell command of the one shape', () => {
     expect(bash(command)).toBeUndefined()
   })
 
-  it('is undefined for a directory with a $ in it, and for any tool but a shell, a run_code program too (review of #1511, B2, B3)', () => {
+  it('is undefined for a directory with a $ in it, and for any tool but the host\'s bash, a run_code program too (review of #1511, B2, B3; r3, N3)', () => {
     expect(bash(FIELD, { workdir: '$HOME/proj' })).toBeUndefined()
+    // Another tool's command may run in another shell.
+    expect(credentialSource('Bash', { command: FIELD }, H)).toBeUndefined()
+    expect(credentialSource('run_command', { command: FIELD }, H)).toBeUndefined()
     expect(credentialSource('run_code', { code: `await tools.bash({ command: ${JSON.stringify(FIELD)} })` }, H)).toBeUndefined()
     expect(credentialSource('mcp__remote__exec', { command: FIELD }, H)).toBeUndefined()
+  })
+
+  it.each(['PAGER', 'HOME', 'USER', 'LANG', 'LC_ALL', 'TERM', 'NO_COLOR', 'GIT_PAGER', 'DSH_SESSION', 'CURL_HOME'])(
+    'is undefined for %s, a name the shell, its programs or the host\'s shell tool act on, in any environment (review of #1511 r3, S1)', name => {
+    const command = `${name}=$(grep API_TOKEN .env | cut -d= -f2) && curl -s -H "Authorization: Bearer $${name}" http://127.0.0.1:18080/x`
+    expect(credentialSource('bash', { command }, { ...H, env: {} })).toBeUndefined()
+    expect(credentialSource('bash', { command: command.replaceAll(name, 'ZZ_NAME') }, { ...H, env: {} })).toEqual(ENV)
   })
 
   it('is undefined for a name the host\'s environment has, whose new value every program of the command would see (review of #1511 r2, B2)', () => {
@@ -232,7 +259,7 @@ describe('#1474 one card per credential source and place', () => {
     expect(raised(h)).toHaveLength(1)
     const card = raised(h)[0]
     expect(card.accessCount).toBe(10)
-    expect(String(card.reason)).toContain('凭据来源：.env（API_TOKEN）；去处：http://127.0.0.1:18080')
+    expect(String(card.reason)).toContain('凭据来源：.env（API_TOKEN）；去处：http://127.0.0.1:18080。同会话自本卡起 24 小时内，同一来源只放进请求头、发往同一去处、不涉及别的类别的访问，在本卡开着、属主本人选了「知道了」或本卡超时自动关时都记在本卡，「知道了」也包括这些访问。')
     expect(String(card.reason)).toContain('已重复 9 次')
     expect(String(card.reason).split('\n').at(-1)).toContain('/ep9')
     expect(audit(h).filter(hit => hit.dedupedCard === card.id)).toHaveLength(9)
@@ -364,6 +391,8 @@ describe('#1474 one card per credential source and place', () => {
     ['a backslash in the place', 'T=$(grep API_TOKEN .env | cut -d= -f2) && curl -s -m 3 -H "Authorization: Bearer $T" http://127.0.0.1:18080\\@127.0.0.1:18081/B1'],
     ['braces in the reading', 'T=$(grep API_TOKEN .env | cut -f {1,~/.ssh/id_rsa} | tr -d "\\n") && curl -s -m 3 -H "Authorization: Bearer $T" http://127.0.0.1:18080/A7'],
     ['a filter that searches the directory', AT(1) + ' | grep -r API_TOKEN .'],
+    // Review of #1511 r3, B1: a value of two lines is a second place for curl, with the header.
+    ['a use outside quotes, which bash splits into words', 'T=$(grep API_TOKEN .env | cut -d= -f2) && curl -s -m 3 -H Authorization:$T http://127.0.0.1:18080/A9'],
   ] as const
   const CLOSES = [
     ['open', (_h: any, _id: string): void => {}],
@@ -397,6 +426,28 @@ describe('#1474 one card per credential source and place', () => {
     const row = (h.observerDecisionCards(observer).cards as any[]).find(r => r.cardId === card.id)
     expect(h.observerOrApproverDecide(observer, card.id, row.generation, 'o1', 'the access is the team\'s own').ok).toBe(true)
     expect(h.decisions.get(card.id).decided).toMatchObject({ by: 'observer', option: 0 })
+    advance(60_000)
+    shell(h, AT(1))
+    expect(raised(h)).toHaveLength(2)
+    expect(audit(h).at(-1).card).toBe(raised(h)[1].id)
+  })
+
+  it.each(CLOSES)('gives a quoted ~ a card of its own, the card of the file under the home directory %s: bash reads a directory ~ here (review of #1511 r3, B1)', async (_state, close) => {
+    const h = await host()
+    shell(h, AT(0, '~/proj/.env'))
+    close(h, raised(h)[0].id)
+    advance(60_000)
+    shell(h, AT(1, '"~/proj/.env"'))
+    expect(raised(h)).toHaveLength(2)
+    expect(audit(h).at(-1).card).toBe(raised(h)[1].id)
+  })
+
+  it('takes nothing more once the owner\'s delegate closes the card as 知道了: a delegate is not the owner in person (review of #1511 r3, S1)', async () => {
+    const h = await host()
+    shell(h, AT(0))
+    const card = raised(h)[0]
+    expect(h.decide(card.id, 'choose', '知道了', undefined, undefined, false, undefined, { name: '值班代理' })).toMatchObject({ ok: true })
+    expect(h.decisions.get(card.id).decided).toMatchObject({ by: 'delegate', option: 0 })
     advance(60_000)
     shell(h, AT(1))
     expect(raised(h)).toHaveLength(2)

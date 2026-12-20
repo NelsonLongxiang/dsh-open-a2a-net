@@ -2127,34 +2127,44 @@ function readsOnlyInput(filter: ResponseFilter, w: readonly string[]): boolean {
  */
 const SHELL_NAMES = /^(?:HOME|PATH|USER|LOGNAME|SHELL|PWD|OLDPWD|TMPDIR|TZ|IFS|PS[0-4]|ENV|CDPATH|GLOBIGNORE|HIST\w*|HOSTFILE|MAIL\w*|OPTERR|OPTIND|TMOUT|FUNCNEST|COLUMNS|LINES|POSIXLY_CORRECT|TEXTDOMAIN(?:DIR)?|LANG|LANGUAGE|LC_\w+|NO_COLOR|TERM|PAGER|GIT_PAGER|(?:BASH|DSH_|CURL|SSL|XDG_|JQ_|GREP_|LD_|DYLD_)\w*)$|proxy/i
 /**
- * #1474 (review of #1511, B1): whether bash runs `text` as {@link words} reads it, with nothing to expand but the `$` uses:
- * no brace or pathname expansion (`{ } * ? [ ]` outside quotes), no backslash bash takes off (one outside quotes; in double
- * quotes one before `$`, a backtick, `"`, `\` or a line break), no `$'…'` or `$"…"`. `${NAME}` is a use; single-quoted
- * text is as written.
+ * #1474 (review of #1511, B1): whether bash runs `text` as {@link words} reads it, with nothing to expand but the `$` uses,
+ * each in double quotes: no brace or pathname expansion (`{ } * ? [ ]` outside quotes), no backslash bash takes off (one
+ * outside quotes; in double quotes one before `$`, a backtick, `"`, `\` or a line break), and no `$` outside double quotes.
+ * Bash splits an unquoted use's value into words and expands them as paths: a value of two lines is two words, and curl
+ * requests the second as another place, with the headers (review of #1511 r3, B1). In single quotes `$` is the text `$`, and
+ * `$'…'` and `$"…"` are quoting of their own. Single-quoted text is as written.
  */
 function shellLiteral(text: string): boolean {
   let quote: string | undefined
   for (let i = 0; i < text.length; i++) {
     const ch = text[i]!
-    if (quote === "'") { if (ch === "'") quote = undefined; continue }
+    if (quote === "'") { if (ch === "'") quote = undefined; else if (ch === '$') return false; continue }
     if (quote === '"') {
       if (ch === '"') quote = undefined
       else if (ch === '\\' && /[$`"\\\n]/.test(text[i + 1] ?? '')) return false
       continue
     }
     if (ch === "'" || ch === '"') { quote = ch; continue }
-    if (ch === '$') {
-      NAME_USE.lastIndex = i
-      const use = NAME_USE.exec(text)
-      if (use !== null) { i += use[0].length - 1; continue }
-      if (text[i + 1] === "'" || text[i + 1] === '"') return false
-      continue
-    }
-    if (/[{}*?[\]\\]/.test(ch)) return false
+    if (/[${}*?[\]\\]/.test(ch)) return false
   }
   return quote === undefined
 }
-const NAME_USE = /\$\{[A-Za-z_][A-Za-z0-9_]*\}/y
+/**
+ * The words of a reading's stage as written, quotes kept: one for each word {@link words} reads, in order (review of #1511
+ * r3, B1). The stage is {@link shellLiteral} and has no `$`: no backslash outside quotes, no quote left open, so a word ends
+ * at a space outside quotes, as there.
+ */
+function writtenWords(text: string): string[] {
+  const out: string[] = []
+  let word: string | undefined, quote: string | undefined
+  for (const ch of text) {
+    if (quote === undefined && /\s/.test(ch)) { if (word !== undefined) out.push(word); word = undefined; continue }
+    word = (word ?? '') + ch
+    if (quote === undefined) { if (ch === "'" || ch === '"') quote = ch } else if (ch === quote) quote = undefined
+  }
+  if (word !== undefined) out.push(word)
+  return out
+}
 /**
  * #1474: how the request may be written: `curl`, the variable only in header values, and besides the headers only options
  * that keep the request to the place its URLs name and show none of it. Any other option (a proxy, `--connect-to`,
@@ -2177,19 +2187,23 @@ export interface CredentialSource { readonly source: string; readonly to: string
  * - first, one `NAME=$(…)` or `NAME="$(…)"`, not exported, on a name the shell does not have ({@link SHELL_NAMES}, the
  *   environment), that reads one credential file with the programs and options {@link SOURCE_READERS} lists, picks out
  *   lines by key name with grep, and holds no `$`;
- * - then one or more requests, `curl` as written, each using the variable only in header values (literal text and the one
- *   `$NAME` or `${NAME}`), with only the options {@link CURL_FLAGS} and {@link CURL_VALUED} list, no header or format from
- *   a file (`@…`), and URLs of one place;
+ * - then one or more requests, `curl` as written, each using the variable only in header values (the header's name, literal
+ *   text and the one `$NAME` or `${NAME}`, in double quotes), with only the options {@link CURL_FLAGS} and
+ *   {@link CURL_VALUED} list, no header or format from a file (`@…`), and URLs of one place;
  * - then, optionally, filters of the response that read only what they are given ({@link RESPONSE_FILTERS}), with no `$`.
- * Each reading, request and filter is as bash runs it ({@link shellLiteral}; review of #1511 r2, B1).
+ * Each reading, request and filter is as bash runs it ({@link shellLiteral}; review of #1511 r2, B1, and r3, B1): its words
+ * are the words bash gives the program, each use of the variable one word whose value bash puts in whole.
  * No backticks, process substitutions, heredocs, groups, functions, builtins or other statements, and no redirection but to
- * /dev/null; the rest of the command, its header values aside, touches no credential. `source` names the file (absolute or
- * under ~; a relative one with the call's directory as written, `rel:`) and the key names; `to` is the requests' origin;
+ * /dev/null; the rest of the command, its header values aside, touches no credential. `source` names the file and the key
+ * names: an absolute path; one under ~ when bash takes the `~` for the home directory; a relative one joined to the call's
+ * directory when that is absolute, else `rel:` and the path as written (review of #1511 r3, N6). `to` is the requests' origin;
  * `label` is how the card names the source. Anything else, a `run_code` program included, is undefined: the call is
  * judged as before.
  */
 export function credentialSource(tool: string, args: unknown, opts?: { readonly homeDir?: string; readonly env?: Readonly<Record<string, string | undefined>> }): CredentialSource | undefined {
-  if (!SHELL_TOOLS.has(tool)) return undefined
+  // The host's shell tool: the shape is what bash does, and another tool's command may run in another shell (review of #1511
+  // r3, N3).
+  if (tool !== 'bash') return undefined
   try {
     const command = field(args, ['command', 'CommandLine'])
     return command === undefined ? undefined : commandSource(command, field(args, ['workdir', 'cwd', 'Cwd']), opts?.homeDir ?? homedir(), opts?.env ?? process.env)
@@ -2222,6 +2236,7 @@ function commandSource(command: string, directory: string | undefined, homeDir: 
     if (!shellLiteral(stage)) return undefined
     const split = redirections(stage)
     const w = words(split.command)
+    const written = writtenWords(split.command)
     const reader = SOURCE_READERS.get(w[0] ?? '')
     if (reader === undefined || split.targets.some(target => target !== '/dev/null')) return undefined
     let picked = false
@@ -2236,7 +2251,10 @@ function commandSource(command: string, directory: string | undefined, homeDir: 
       if (reader.flags.test(item)) continue
       if (reader.rest === 'sets') continue
       if (reader.rest === 'pattern' && !picked) { if (!pick(item)) return undefined; picked = true; continue }
-      if (!matchesFile(item) || OTHER_SESSION.some(re => re.test(item))) return undefined
+      // An option is no file: grep reads `--file=.env` as its patterns' file (review of #1511 r3, N1). Bash takes a `~` that
+      // opens the word for the home directory only when it is unquoted, and so is the text up to the first `/`: `~/"a/.env"`
+      // is, while `"~/a/.env"` and `~"/a/.env"` name a directory `~` in the call's directory (r3, B1).
+      if (item.startsWith('-') || (item.startsWith('~') && !/^~(?:\/|$)/.test(written[j]!)) || !matchesFile(item) || OTHER_SESSION.some(re => re.test(item))) return undefined
       files.push(item)
     }
   }
@@ -2276,8 +2294,10 @@ function commandSource(command: string, directory: string | undefined, homeDir: 
         // `@file` reads the headers from a file; `@$T` opens the credential as one and names it in the error (r2, B2).
         if (value === undefined || value.startsWith('@')) return undefined
         if (uses(value) === 0) { own.push(item, value); continue }
-        // `\$T` sends the text `$T`, not the credential: that is no use of it.
-        if (value.includes('\\')) return undefined
+        // `\$T` sends the text `$T`, not the credential: that is no use of it. The header's name is written before the use:
+        // curl reads a value that starts with `@` as a file of headers, so a credential that does would name a file (review
+        // of #1511 r3, N2).
+        if (value.includes('\\') || !/^[A-Za-z0-9_-]+:/.test(value)) return undefined
         inHeaders += 1
         continue
       }
