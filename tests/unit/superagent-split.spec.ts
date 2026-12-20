@@ -106,6 +106,13 @@ describe('the router splits a request only when it asks for parts', () => {
     const receipt = formal[0]!
     const tickets = JSON.parse(receipt[receipt.indexOf('--tickets') + 1]!) as Array<{ title: string; state: string; outcome: string }>
     expect(tickets.map(x => [x.title, x.state, x.outcome])).toEqual([['甲：三种问候语', 'ended', 'completed'], ['乙：挑一种', 'ended', 'completed']])
+    // Past the horizon the whole split leaves the document: the parent on one run, its parts on the next, and the record then
+    // (review of 1d8de89c, S2: a real split, not tickets made by hand, so nothing it writes can keep it for good).
+    t.advance(3 * 24 * 3_600_000)
+    const retain = t.host as unknown as { stateRetentionTick: () => void; splits: { isParent: (id: string) => boolean } }
+    retain.stateRetentionTick(); retain.stateRetentionTick()
+    expect([parent, ...children].map(id => t.host.store.tickets.get(id))).toEqual([undefined, undefined, undefined])
+    expect(retain.splits.isParent(parent)).toBe(false)
     await t.host.stop()
   })
 
