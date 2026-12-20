@@ -179,15 +179,18 @@ describe('a seat whose latest request had native tools (#1529)', () => {
     expect(cards.map(c => c.question)).toEqual([expect.stringContaining('换装支持这一版宿主的 a2a-net')])
   })
 
-  it('ships every document a text in src/, cli/ or cordis.patch.yml cites (review of #1538, S2; #1558)', () => {
+  it('ships every document a shipped text cites: src/, cli/, cordis.patch.yml and the skill (review of #1538, S2; #1558)', () => {
     const root = new URL('../../', import.meta.url)
-    const sources = [...['src', 'cli'].flatMap(dir => readdirSync(new URL(dir, root), { recursive: true, encoding: 'utf8' })
-      .filter(file => /\.(?:ts|mjs)$/.test(file)).map(file => `${dir}/${file}`)), 'cordis.patch.yml']
+    const under = (dir: string, name: RegExp): string[] => readdirSync(new URL(dir, root), { recursive: true, encoding: 'utf8' }).filter(file => name.test(file)).map(file => `${dir}/${file}`)
+    // The skill's pages ship as lib/skill (scripts/copy-skill.mjs), every line of them a text.
+    const sources = [...under('src', /\.(?:tsx?|mjs)$/), ...under('cli', /\.(?:tsx?|mjs)$/), 'cordis.patch.yml', ...under('src/skill', /\.md$/)]
+    // The texts, not the comments: a comment may cite a design note that stays in the repository.
+    const comment = (path: string): RegExp | undefined => path.endsWith('.md') ? undefined : path.endsWith('.yml') ? /^\s*#/ : /^\s*(\*|\/\/|\/\*)/
     const cited = new Set(sources
-      // The texts, not the comments: a comment may cite a design note that stays in the repository.
-      .flatMap(path => readFileSync(new URL(path, root), 'utf8').split('\n').filter(line => !(path.endsWith('.yml') ? /^\s*#/ : /^\s*(\*|\/\/|\/\*)/).test(line))
-        .flatMap(line => [...line.matchAll(/docs\/[\w./-]+\.md/g)].map(m => m[0]))))
-    for (const doc of ['docs/design/superagent-ptc-activation.md', 'docs/design/superagent-pi-platform.md', 'docs/protocol/delivery-origin-auth.md']) expect(cited).toContain(doc)
+      .flatMap(path => readFileSync(new URL(path, root), 'utf8').split('\n').filter(line => comment(path)?.test(line) !== true)
+        // A link names where its document is, which need not be the package.
+        .flatMap(line => [...line.replace(/https?:\/\/\S+/g, '').matchAll(/docs\/[\w./-]+\.md/g)].map(m => m[0]))))
+    for (const doc of ['docs/design/superagent-ptc-activation.md', 'docs/design/superagent-pi-platform.md', 'docs/protocol/delivery-origin-auth.md', 'docs/sdk.md']) expect(cited).toContain(doc)
     // What npm packs: a document moved, renamed, ignored or excluded ships nothing (review of #1551, N1; of #1559, N1).
     const packed = packedFiles()
     for (const doc of cited) expect(packed.has(doc), doc).toBe(true)
