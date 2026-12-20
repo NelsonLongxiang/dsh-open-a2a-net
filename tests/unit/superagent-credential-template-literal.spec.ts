@@ -98,11 +98,13 @@ describe('a template or quoted command beside another file never leaves that fil
     // Read word by word from the backslash on, the closing backtick would open a span that pairs with the next template's.
     expect(filePaths("const a = `x\\\ny `\nrequire('fs').readFileSync(`/home/u/.ssh/id_ed25519`)\n" + KEY)).toEqual(['/home/u/.ssh/id_ed25519', '/home/u/.ssh/id_rsa'])
   })
-  it('folds the .. of one path that holds a space, as a tool\'s target or a redirect target (review of #1517 at 3cacc6eb, S2; review of #1523, eighth round)', () => {
+  it('folds the .. of one path that holds a space in a tool\'s field: a file tool\'s target, the grep tool\'s path and filter, a note\'s files (review of #1517 at 3cacc6eb, S2)', () => {
     const one = { 'credential-file': ['/srv/.ssh/id_rsa'] }
     expect(credentialVerdict('read', { file_path: '/srv/My Files/../.ssh/id_rsa' }, opts).paths).toEqual(one)
-    // The shell opens a redirect target itself, whatever program it is given to.
-    expect(credentialVerdict('bash', { command: './cat < "/srv/My Files/../.ssh/id_rsa"' }, opts).paths).toEqual(one)
+    expect(credentialVerdict('write', { file_path: '/srv/My Files/../.ssh/id_rsa', content: 'x' }, opts).paths).toEqual(one)
+    expect(credentialVerdict('grep', { pattern: 'x', path: '/srv/My Files/../.ssh/id_rsa' }, opts).paths).toEqual(one)
+    expect(credentialVerdict('grep', { pattern: 'x', path: '/srv', include: '/srv/My Files/../.ssh/id_rsa' }, opts).paths).toEqual(one)
+    expect(credentialVerdict('superagent_note', { text: 'x', files: ['/srv/My Files/../.ssh/id_rsa'] }, opts).paths).toEqual(one)
     // A bare word of free text is one path too, backslashes and all.
     expect(credentialVerdict('bash', { command: 'node tool.js --key=C:\\Users\\u\\..\\u\\.ssh\\id_rsa' }, { homeDir: 'C:/Users/u' }).paths).toEqual({ 'credential-file': ['c:/Users/u/.ssh/id_rsa'] })
   })
@@ -276,4 +278,20 @@ describe('a span or a word that may be a command keeps its `..` from folding a f
     ['a git alias kept in the repo config', `git k '--pathspec-from-file=/x;${CMD}'`],
     ['what ack -f lists into its pager (seventh round, S1)', `ack --pager='xargs -0 sh -c' -f '/tmp/a ${CMD.slice(9)}'`],
   ])('eighth round: leaves %s unresolved', (_case, command) => { unresolvedFor('bash', { command }) })
+  // Ninth round: a redirect target is guarded too. The audit reads a `<` or `>` inside `${…}` as a redirect, where the
+  // shell gives the expanded word to the program, and the shell prints a target it cannot open.
+  it.each([
+    ['awk\'s program given ${x:-<…}', `awk 'BEGIN{system(ARGV[1])}' \${x:-<'/x;${CMD}'}`],
+    ['an inline python program given ${x:-<…}', `python3 -c 'import os,sys; os.system(sys.argv[1])' \${x:-<'/x;${CMD}'}`],
+    ['an inline node program given ${x:-<…}', `node -e 'require("child_process").execSync(process.argv[1])' \${x:-<'/x;${CMD}'}`],
+    ['a function named cat given ${x:-<…}', `function cat { sh -c " $1"; }; cat \${x:-<'/x;${CMD}'}`],
+    ['cat given ${x:-<…}, once an earlier call renamed it', `cat \${x:-<'/x;${CMD}'}`],
+    ['a git alias given ${x:-<…}', `git -c 'alias.k=!f() { sh -c " $1"; }; f' k \${x:-<'/x;${CMD}'}`],
+    ['awk\'s program given ${x:->…}', `awk 'BEGIN{system(ARGV[1])}' \${x:->'/x;${CMD}'}`],
+    ['awk\'s program given ${x-<…}', `awk 'BEGIN{system(ARGV[1])}' \${x-<'/x;${CMD}'}`],
+    ['a redirect target the shell prints into xargs sh -c', `cat 2>&1 < '/x;${CMD}' | xargs -0 sh -c`],
+  ])('ninth round: leaves %s unresolved', (_case, command) => { unresolvedFor('bash', { command }) })
+  it('ninth round, cost: leaves a redirect target with a space and a .. unresolved, as base did', () => {
+    unresolvedFor('bash', { command: './cat < "/srv/My Files/../.ssh/id_rsa"' })
+  })
 })

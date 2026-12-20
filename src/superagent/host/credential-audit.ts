@@ -683,12 +683,13 @@ function inspectPathsInText(text: string, kind: CredentialKind, homeDir: string,
     // `b.key`): such a span with a `..` names no path it can be deduped on (review of #1506 at eebc82fa, S4). The guard reads
     // a `..` that starts a segment, whatever follows it, as `dedupPathOf` strips a closing `;)]},'"` before it folds (review
     // of #1523, B1). A bare word cannot hold a space or `<>|;()`, but `&` and a backtick end its file name too (S1). One
-    // path still folds its `..`: a tool's target, a search tool's path, a note's files, and a redirect target, which the
-    // shell opens itself (review of #1517 at 3cacc6eb, S1, S2). Every other word a shell command gives a program is guarded
-    // in `inspectTargetWord`, whatever the program's name: the session decides what runs under a name (a script it calls
-    // as `./cat`, a function, an alias, `hash -p`, `PATH=`, a git alias in the repo's config, and the persistent bash
-    // tool keeps these from one call to the next), so an operand, an option's value or a variable may be run as a command
-    // (review of #1523, eighth round).
+    // path still folds its `..`: a tool's target, the search tool's path and file filter, and a note's files (review of
+    // #1517 at 3cacc6eb, S1, S2). Every word of a shell command is guarded in `inspectTargetWord`, whatever the program's
+    // name: the session decides what runs under a name (a script it calls as `./cat`, a function, an alias, `hash -p`,
+    // `PATH=`, a git alias in the repo's config, and the persistent bash tool keeps these from one call to the next), so an
+    // operand, an option's value or a variable may be run as a command (review of #1523, eighth round). So is a redirect
+    // target: what the audit reads as one is not always one (a `<` inside `${…}` is text the program is given), and the
+    // shell prints a target it cannot open, which a pipe may run (review of #1523, ninth round).
     if ((bare === undefined ? /[\s<>|;()&`\\]/ : /[&`]/).test(candidate) && /(?:^|[/\\])\.\./.test(candidate)) { unresolved = true; continue }
     const key = dedupPathOf(candidate, homeDir)
     if (key !== undefined) out.add(key)
@@ -698,10 +699,10 @@ function inspectPathsInText(text: string, kind: CredentialKind, homeDir: string,
   return { paths: [...out].sort(), unresolved }
 }
 
-/** Deduplication paths for an already-tokenized target string (never split on spaces, #1243 review #1/#2). */
-function inspectTargetWord(raw: string, kind: CredentialKind, homeDir: string, onePath = true): { paths: string[]; unresolved: boolean } {
+/** Deduplication paths for a shell word, already tokenized (never split on spaces, #1243 review #1/#2): a word with a separator and a `..` may be a command, and names no path (see inspectPathsInText). */
+function inspectTargetWord(raw: string, kind: CredentialKind, homeDir: string): { paths: string[]; unresolved: boolean } {
   if (kind === 'authorization-header') return { paths: [], unresolved: true }
-  if (!onePath && /[\s<>|;()&`\\]/.test(raw) && /(?:^|[/\\])\.\./.test(raw)) return { paths: [], unresolved: true }
+  if (/[\s<>|;()&`\\]/.test(raw) && /(?:^|[/\\])\.\./.test(raw)) return { paths: [], unresolved: true }
   const key = dedupPathOf(raw, homeDir)
   if (key !== undefined) return { paths: [key], unresolved: false }
   const eq = /^--?[A-Za-z0-9_-]+=(.+)$/.exec(raw)
@@ -1380,19 +1381,18 @@ function shellInspect(command: string, kind: CredentialKind, depth = 0, opts?: C
       if (isExemptOwnYgl(item)) return false
       return kind === 'credential-file' ? matchesFile(item) : kind === 'other-session' ? matchesOther(item) : false
     }
-    // `opened`: the shell opens the file itself (a redirect target), so it is one path whatever the program is. Any other
-    // word is given to a program, which may run it (see inspectPathsInText).
-    const recordMatch = (item: string, opened = false): boolean => {
+    // Every word is guarded, a redirect target too (see inspectPathsInText).
+    const recordMatch = (item: string): boolean => {
       if (!protectedHere(item)) return false
       hitCard = true
-      const res = inspectTargetWord(item, kind, homeDir, opened)
+      const res = inspectTargetWord(item, kind, homeDir)
       for (const p of res.paths) foundPaths.add(p)
       if (res.unresolved) unresolved = true
       return true
     }
 
     // A redirect reads or writes its target: < file reads it, > file writes it.
-    for (const target of targets) recordMatch(target, true)
+    for (const target of targets) recordMatch(target)
     // Cut out of strings more times than is walked: what it does is not known, so the kind counts, whoever asked.
     if (w[0] === UNWALKED) { hitCard = true; unresolved = true; continue }
     if (w.length === 0) {
