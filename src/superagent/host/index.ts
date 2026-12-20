@@ -375,6 +375,8 @@ export class SuperagentHost {
   private releaseTimer: (() => void) | undefined
   /** The router's latest failed turn (its model refused: a quota, an outage), until it decides again. In memory only. */
   private routerFailure: { at: string; error: string } | undefined
+  /** A split left out of team health is logged once per root and error, not on every look (review of #1534, round two). */
+  private readonly conflictRowsLeftOut = new Set<string>()
   /** The A2A executor (PR-C1): the owner's fixed member pool, one worker slot each. */
   readonly executor: MemberExecutor
   /** #983 one exact-receiver delivery shared by report and subsequent dispatch. */
@@ -8389,6 +8391,38 @@ export class SuperagentHost {
     }
     // A queued ticket has no binding, so the quiet check above never sees it: say what it has waited for, and for how long.
     out.push(...queuedProblems(this.executor.queued(), q => this.queuedSince(q), id => this.store.tickets.get(id)?.title ?? id, now))
+    // #1510 item 3: the parts of a split whose declarations differ in result, recipient or member record none until the router
+    // integrates them, and retention, when it runs, archives the parent `stateKeepDays` after it ended, the conflict with it.
+    // Say so while the router can integrate it (what `integrateDeliveryResult` takes); the row goes once the router has, or once
+    // it no longer can. Its text fits a decision card (QUESTION_MAX), so an owner card can follow the observer's notice
+    // (review of #1534, B2); a split whose ancestry cannot be read is left out, not the team's health (S2).
+    const keepDays = this.d.stateKeepDays
+    for (const { deliverableId: root } of this.deliverables.conflicts()) {
+      try {
+        const parent = this.successfulDeliverySplit(root)
+        const group = parent === undefined || this.deliverables.integration(root) !== undefined || this.deliveryResultSettled(parent) ? undefined : this.acceptedDeliveryGroup(root)
+        if (parent === undefined || group === undefined) continue
+        // A part that follows a pull request declares again on each ready report (review of #1534, round two, B2). The row lists
+        // each declaration once, keyed as `declarationConflict` keys them, each part's latest first, and six at most, the most
+        // parts a split has, with how many more there are: each item clipped to 80, 40 and 30 characters and the title to 200
+        // keep the card under QUESTION_MAX.
+        const latest = new Map(group.map(p => [p.reportingTicket, p] as const))
+        const items = [...new Map([...latest.values(), ...group].map(p => [JSON.stringify([p.input.result, p.input.to, p.memberSession]), p] as const)).values()]
+        const detail = items.slice(0, 6).map(p => `${clip(p.input.result, 80)} → ${clip(p.input.to, 40)}（${clip(this.displayName(p.memberSession), 30)}）`).join('; ')
+          + (items.length > 6 ? `; … (+${String(items.length - 6)})` : '')
+        const ended = parent.ended === undefined ? Number.NaN : Date.parse(parent.ended.at)
+        const archive = keepDays !== undefined && keepDays > 0 ? new Date(ended + keepDays * 86_400_000) : undefined
+        // A keep time past what a date holds archives nothing in practice: the row says nothing of an archive, as with 0.
+        const archiveAt = archive !== undefined && Number.isFinite(archive.getTime()) ? archive.toISOString() : undefined
+        out.push({ code: 'deliverable-conflict', ticketId: root, title: clip(parent.title, 200), detail, ...(archiveAt !== undefined ? { archiveAt } : {}) })
+      } catch (error) {
+        const key = `${root}\n${String(error)}`
+        if (!this.conflictRowsLeftOut.has(key)) {
+          this.conflictRowsLeftOut.add(key)
+          this.d.logger.warn('superagent: split %s left out of team health: %s', root, String(error))
+        }
+      }
+    }
     // T8: a decision card the market refused (or this host could not shape for it) stays visible: one problem per team and card.
     // An old request the network ledger has already archived (an answer, a refusal, an abandon) or dead-lettered is history, not
     // news: it raises no `receipt-unsettled` problem. Once seen closed, the host remembers that on the request record so

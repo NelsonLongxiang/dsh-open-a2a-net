@@ -73,6 +73,8 @@ export type A2aNetKey =
   | 'team.healthWakeHeld'
   | 'team.healthReplyUndelivered'
   | 'team.healthQuiet'
+  | 'team.healthDeliverableConflict'
+  | 'team.healthDeliverableConflictArchive'
   | 'team.healthQueued'
   | 'team.healthQueuedBusy'
   | 'team.healthQueuedAbsent'
@@ -187,6 +189,8 @@ export const zh: Record<A2aNetKey, string> = {
   'team.healthWakeHeld': '成员会话 {session} 已空闲卸载，来活时的唤醒因宿主内存超出唤醒预算（{detail}）挂在唤醒队列里，它的活可能还在等这次唤醒。宿主内存回落后唤醒守卫会再查一次，日志太大无法回放（heap-expansion、log-too-large）时仍会被拒，要先轮转它的日志；也可以请总工把活改派给已加载的成员',
   'team.healthReplyUndelivered': '给 {session} 的 {count} 条请求回复尚未送达，会话未加载或远端未接收，系统会继续重试',
   'team.healthQuiet': '工单「{title}」已经 {minutes} 分钟没有动静',
+  'team.healthDeliverableConflict': '拆分工单「{title}」的各子单声明的交付在结果、收件方或成员上不一致（{detail}），要总工整合：总工用 superagent_reply 发最终结果（purpose 为 result，带这张工单的 ticket_id 和整合后的 deliverable）；各子单出自同一成员时，交付表记下整合后的交付{archive}',
+  'team.healthDeliverableConflictArchive': '。父单结束满保留期（superagentStateKeepDays，默认 2 天）后会归档，约 {at} 起，整合要在这之前做',
   'team.healthQueued': '{count} 张工单排队超过 {minutes} 分钟（最久的是「{title}」）：{why}',
   'team.healthQueuedBusy': '在等成员 {session}，它手上的工单没结束；可让总工改派给空闲成员',
   'team.healthQueuedAbsent': '在等成员 {session}，它已不在团队里；请总工改派',
@@ -314,6 +318,8 @@ export const en: Record<A2aNetKey, string> = {
   'team.healthWakeHeld': 'Member session {session} was unloaded while idle, and waking it for work is held in the wake queue because host memory is over the wake budget ({detail}), so its work may still be waiting for it. Once host memory falls, the wake guard checks the wake again: if the member\'s log is too large to replay (heap-expansion, log-too-large), the wake is still refused, so rotate the log first. You can also ask the router to reassign the work to a loaded member',
   'team.healthReplyUndelivered': '{count} request reply(ies) to {session} have not been delivered yet; the session is not loaded or its host did not accept them, and the host will keep retrying',
   'team.healthQuiet': 'Ticket “{title}” has had no activity for {minutes} minutes',
+  'team.healthDeliverableConflict': 'The parts of split ticket “{title}” declared deliverables that differ in result, recipient or member ({detail}): the router integrates them by sending the final result with superagent_reply (purpose result, with this ticket\'s ticket_id and the integrated deliverable), and the deliverables table records it when every part came from one member{archive}',
+  'team.healthDeliverableConflictArchive': '. The router has to integrate them before state retention archives the parent, from about {at} (superagentStateKeepDays, 2 days by default, after the parent ended)',
   'team.healthQueued': '{count} ticket(s) queued for over {minutes} minutes (oldest: “{title}”): {why}',
   'team.healthQueuedBusy': 'waiting for member {session}, whose current ticket has not ended; the router can reassign to an idle member',
   'team.healthQueuedAbsent': 'waiting for member {session}, who is no longer on the team; ask the router to reassign',
