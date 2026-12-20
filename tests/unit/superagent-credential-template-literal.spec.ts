@@ -123,3 +123,32 @@ describe('a template or quoted command beside another file never leaves that fil
     expect(cards()).toHaveLength(2)
   })
 })
+
+describe('a span or a word that may be a command keeps its `..` from folding a file away (review of #1523)', () => {
+  const unresolvedFor = (tool: string, args: Record<string, unknown>, homeDir = '/home/u'): void => {
+    const verdict = credentialVerdict(tool, args, { homeDir })
+    expect(verdict.card).toEqual(['credential-file'])
+    expect(verdict.paths?.['credential-file'] ?? []).toEqual([])
+  }
+  it.each([
+    ['a .. that ends a quoted command before a ;', "require('child_process').execSync('/bin/cat /home/u/.ssh/id_ed25519 /..;')", '/home/u'],
+    ['a .. that ends a template command before a )', "require('child_process').execSync(`/bin/cat /home/u/.ssh/id_ed25519 /..)`)", '/home/u'],
+    ['a Windows command with \\..\\ after the file', "require('child_process').execSync('C:\\\\Windows\\\\System32\\\\cmd.exe /c type C:\\\\Users\\\\u\\\\.ssh\\\\id_ed25519 \\\\..\\\\x')", 'C:/Users/u'],
+  ])('B1, S2: leaves %s unresolved', (_case, code, homeDir) => { unresolvedFor('run_code', { code }, homeDir) })
+  it.each([
+    ['su -c', "su -c '/bin/cat /home/u/.ssh/id_ed25519 /../../../x'"],
+    ['docker exec … sh -c', "docker exec app sh -c '/bin/cat /home/u/.ssh/id_ed25519 /../../../x'"],
+    ['xargs sh -c', "echo go | xargs sh -c '/bin/cat /home/u/.ssh/id_ed25519 /../../../x'"],
+    ['an unknown tool given a command', "tool --cmd='/bin/cat /home/u/.ssh/id_ed25519 /../../../x'"],
+    ['an env value given to an unknown tool', "CMD='/bin/cat /home/u/.ssh/id_ed25519 /../../../x' tool"],
+  ])('B2: leaves the command a shell word holds unresolved (%s)', (_case, command) => { unresolvedFor('bash', { command }) })
+  it('S1: leaves a bare word whose file name a backtick ends unresolved', () => {
+    unresolvedFor('bash', { command: 'python3 tool.py /home/u/.ssh/id_ed25519`/../../x`' })
+  })
+  it('keeps the fold of one shell path with a space: a reader, ssh -i and --key-file (S2 of #1517)', () => {
+    const one = { 'credential-file': ['/srv/.ssh/id_rsa'] }
+    expect(credentialVerdict('bash', { command: 'cat "/srv/My Files/../.ssh/id_rsa"' }, opts).paths).toEqual(one)
+    expect(credentialVerdict('bash', { command: 'ssh -i "/srv/My Files/../.ssh/id_rsa" host uptime' }, opts).paths).toEqual(one)
+    expect(credentialVerdict('bash', { command: 'tool --key-file="/srv/My Files/../.ssh/id_rsa"' }, opts).paths).toEqual(one)
+  })
+})

@@ -680,9 +680,12 @@ function inspectPathsInText(text: string, kind: CredentialKind, homeDir: string,
     const candidate = match(eqVal) ? eqVal : whole
     // A span that holds a space, a shell separator or an escape (`\t`, `\x20`) may be a command, where a `..` folds its
     // file name out (`/bin/cat /etc/app/a.key /../x` would read as `/bin/cat /etc/app/x`, as would the same command with
-    // `b.key`): such a span with a `..` names no path it can be deduped on (review of #1506 at eebc82fa, S4). One path, a
-    // tool's target or a shell word, still folds its `..` (review of #1517 at 3cacc6eb, S1, S2).
-    if (bare === undefined && /[\s<>|;()&`\\]/.test(candidate) && /(?:^|[/\\])\.\.(?:[/\\]|$)/.test(candidate)) { unresolved = true; continue }
+    // `b.key`): such a span with a `..` names no path it can be deduped on (review of #1506 at eebc82fa, S4). The guard reads
+    // a `..` that starts a segment, whatever follows it, as `dedupPathOf` strips a closing `;)]},'"` before it folds (review
+    // of #1523, B1). A bare word cannot hold a space or `<>|;()`, but `&` and a backtick end its file name too (S1). One
+    // path still folds its `..`: a tool's target, or a shell word a reader or a credential option names (review of #1517
+    // at 3cacc6eb, S1, S2); a shell word another program may run as a command is guarded in `inspectTargetWord` (#1523, B2).
+    if ((bare === undefined ? /[\s<>|;()&`\\]/ : /[&`]/).test(candidate) && /(?:^|[/\\])\.\./.test(candidate)) { unresolved = true; continue }
     const key = dedupPathOf(candidate, homeDir)
     if (key !== undefined) out.add(key)
     else unresolved = true
@@ -692,8 +695,9 @@ function inspectPathsInText(text: string, kind: CredentialKind, homeDir: string,
 }
 
 /** Deduplication paths for an already-tokenized target string (never split on spaces, #1243 review #1/#2). */
-function inspectTargetWord(raw: string, kind: CredentialKind, homeDir: string): { paths: string[]; unresolved: boolean } {
+function inspectTargetWord(raw: string, kind: CredentialKind, homeDir: string, onePath = true): { paths: string[]; unresolved: boolean } {
   if (kind === 'authorization-header') return { paths: [], unresolved: true }
+  if (!onePath && /[\s<>|;()&`\\]/.test(raw) && /(?:^|[/\\])\.\./.test(raw)) return { paths: [], unresolved: true }
   const key = dedupPathOf(raw, homeDir)
   if (key !== undefined) return { paths: [key], unresolved: false }
   const eq = /^--?[A-Za-z0-9_-]+=(.+)$/.exec(raw)
@@ -1371,10 +1375,10 @@ function shellInspect(command: string, kind: CredentialKind, depth = 0, opts?: C
       if (isExemptOwnYgl(item)) return false
       return kind === 'credential-file' ? matchesFile(item) : kind === 'other-session' ? matchesOther(item) : false
     }
-    const recordMatch = (item: string): boolean => {
+    const recordMatch = (item: string, onePath = true): boolean => {
       if (!protectedHere(item)) return false
       hitCard = true
-      const res = inspectTargetWord(item, kind, homeDir)
+      const res = inspectTargetWord(item, kind, homeDir, onePath)
       for (const p of res.paths) foundPaths.add(p)
       if (res.unresolved) unresolved = true
       return true
@@ -1403,7 +1407,7 @@ function shellInspect(command: string, kind: CredentialKind, depth = 0, opts?: C
         const assigned = /^([A-Za-z_][A-Za-z0-9_]*)=(.+)$/.exec(word)
         if (assigned === null) continue
         const value = unquoted(assigned[2]!)
-        if (CREDENTIAL_ENV.test(assigned[1]!) || (unknown && /[/~]|^\./.test(value))) recordMatch(value)
+        if (CREDENTIAL_ENV.test(assigned[1]!) || (unknown && /[/~]|^\./.test(value))) recordMatch(value, CREDENTIAL_ENV.test(assigned[1]!))
       }
       // `--key-file=f`, `--kubeconfig f`, `--netrc-file f`: the file the option points to is what the program reads.
       for (let i = 0; i < rest.length; i++) {
@@ -1483,12 +1487,13 @@ function shellInspect(command: string, kind: CredentialKind, depth = 0, opts?: C
       continue
     }
     if (READS.has(verb)) {
-      for (const item of plain) recordMatch(item)
+      for (const item of plain) recordMatch(item, verb !== 'xargs')
       continue
     }
     if (QUIET.has(verb)) continue
     // An unknown program given a path to a protected place: it may read it, so it counts (a bare word does not).
-    for (const item of [...plain, ...flagValues(rest)]) { if (/[/~]|^\./.test(item)) recordMatch(item) }
+    const named = new Set(rest.flatMap((item, i) => CREDENTIAL_FILE_FLAG.test(item) && rest[i + 1] !== undefined ? [rest[i + 1]!] : []))
+    for (const item of [...plain.filter(item => !named.has(item)), ...flagValues(rest.filter(item => !CREDENTIAL_FILE_FLAG.test(item.split('=')[0]!)))]) { if (/[/~]|^\./.test(item)) recordMatch(item, false) }
   }
   return { card: hitCard, paths: unresolved ? [] : [...foundPaths].sort(), unresolved }
 }
