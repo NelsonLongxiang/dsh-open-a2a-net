@@ -477,6 +477,7 @@ export class SuperagentHost {
       path: join(dir, 'executor.json'), members: () => this.pool(),
       held: ticketId => this.splitHeld(ticketId) || this.named.held(ticketId),
       repoOf: member => this.settingsValue.repos[member],
+      queuedFor: member => { const waiting = this.d.seatQueues?.(member); return waiting === undefined ? undefined : waiting.queued + waiting.steered },
       excluded: ticketId => this.credentialExcluded(ticketId),
       accepting: (member, ticketId) => this.memberAccepting(member) || this.executor.ownerDesignated(ticketId, member) || this.executor.continuingAfterRestart(ticketId, member),
       acceptingInput: (member, input) => this.memberAccepting(member) || this.allowedClosedInput(input),

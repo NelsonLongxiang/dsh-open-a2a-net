@@ -6,6 +6,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
+import { mkdirSync, writeFileSync } from 'node:fs'
 import { mkdtempSync, cleanupBeforeTempDirs } from '../temp-dirs.ts'
 import { SuperagentHost } from '../../src/superagent/host/index.ts'
 import { routeItem } from '../../src/superagent/host/tools.ts'
@@ -14,8 +15,14 @@ const R = 'session-a0000000aaaa3333', M = 'session-b1111111bbbb4444'
 const tick = (): Promise<void> => new Promise<void>(r => setImmediate(r))
 const settle = async (): Promise<void> => { for (let i = 0; i < 6; i++) await tick() }
 
-async function fixture(opts: { refuse?: () => boolean; quiet?: boolean; hold?: (release: (ok: boolean) => void) => void } = {}) {
+async function fixture(opts: { refuse?: () => boolean; quiet?: boolean; hold?: (release: (ok: boolean) => void) => void; seasoned?: boolean; queued?: () => number } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'input-coalesce-'))
+  if (opts.seasoned === true) {
+    // A seat that released a delivered slot before (#965): reads without a run no longer count as its claims.
+    mkdirSync(join(home, 'superagent'), { recursive: true })
+    writeFileSync(join(home, 'superagent', 'executor.json'), JSON.stringify({ bindings: [], parked: [], repos: {}, consumedRuns: {
+      'run-old': { kind: 'delivery-release', ticketId: 'ticket-old', assignmentId: 'assignment-old', member: M, operationId: 'op-old', at: '2026-12-01T00:00:00.000Z' } } }))
+  }
   const sent: string[] = []
   const h = new SuperagentHost({
     home, canvasTeam: () => ({ local: [R, M], remote: [] }), logger: { info() {}, warn() {} }, interval: () => () => {},
@@ -27,6 +34,7 @@ async function fixture(opts: { refuse?: () => boolean; quiet?: boolean; hold?: (
       if (text.startsWith('[superagent input]') && opts.hold !== undefined) return new Promise<boolean>(resolve => { opts.hold!(resolve) })
       return true
     }) as never,
+    ...(opts.queued !== undefined ? { seatQueues: (id: string) => id === M ? { queued: opts.queued!(), steered: 0 } : undefined } : {}),
   })
   cleanupBeforeTempDirs(() => h.stop())
   expect(h.saveSettings({ canvas: 'fixture', router: R, maxConcurrent: 1 }, () => true)).toMatchObject({ ok: true })
@@ -47,6 +55,30 @@ async function fixture(opts: { refuse?: () => boolean; quiet?: boolean; hold?: (
 }
 
 describe('#1142 one untaken Input card per ticket in a member\'s queue', () => {
+  it('a seat whose reads carry no run gets the held Inputs once its queue is empty (#1565)', async () => {
+    let queued = 1
+    const f = await fixture({ seasoned: true, queued: () => queued })
+    await f.followUp('first')
+    await f.followUp('second')
+    expect(f.inputCards()).toHaveLength(1)
+    // Its own schedule starts its turns: reads with no run, which are not its claims; while the card waits, nothing more goes.
+    f.h.memberClaimed(M)
+    await settle()
+    expect(f.inputCards()).toHaveLength(1)
+    queued = 0
+    f.h.memberClaimed(M)
+    await vi.waitFor(() => expect(f.inputCards()).toHaveLength(2))
+    expect(f.inputCards()[1]).toContain('second')
+    // A read under a run that is not its binding's re-checks the same way.
+    queued = 1
+    await f.followUp('third')
+    expect(f.inputCards()).toHaveLength(2)
+    queued = 0
+    f.h.memberClaimed(M, 'run-old')
+    await vi.waitFor(() => expect(f.inputCards()).toHaveLength(3))
+    expect(f.ticket().undelivered).toEqual([])
+  })
+
   it('five Inputs during one long turn: one card; once taken, the other four go out as a second card; all five recorded delivered', async () => {
     const f = await fixture()
     for (let i = 1; i <= 5; i++) await f.followUp(`follow-up ${String(i)}`)
