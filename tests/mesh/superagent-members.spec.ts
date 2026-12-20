@@ -77,7 +77,8 @@ const M1_ID = 'session-b1111111bbbb1111'
 const O1_ID = 'session-c1111111cccc1111'
 const U1_ID = 'session-d1111111dddd1111'
 const R2_ID = 'session-a2222222aaaa2222'
-const M2_ID = 'session-b2222222bbbb2222'
+// An imported session (#1552): the team labels it `import-<8hex>`, as `id8` shows it.
+const M2_ID = 'import-b2222222-bbbb-4222-8222-222222222222'
 const SERVED_ID = 'session-e1111111eeee1111'
 
 /**
@@ -386,6 +387,7 @@ describe('GET /__dsh_a2a/superagent/members (#1031)', () => {
         [R2_ID, 'router'],
         [M2_ID, 'member'],
       ])
+      expect((secBody.members as Array<{ sessionId: string; name: string }>).find(m => m.sessionId === M2_ID)?.name).toBe('Member Second (import-b2222222)')
 
       // Unknown team -> 404; non-GET -> 405
       const missing = await f.send('/__dsh_a2a/superagent/members?teamId=no-such-team', { key: true })

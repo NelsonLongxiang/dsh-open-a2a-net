@@ -179,6 +179,15 @@ describe('#990 wake-guard pure admission & WakeCoordinator', () => {
     expect(isSessionWakeExcluded(id, ['b1111111'])).toBe(true)
     expect(isSessionWakeExcluded(id, ['  B1111111 '])).toBe(true)
     expect(isSessionWakeExcluded(id, ['bbbb2222', 'sessionb'])).toBe(false)
+    // Review of #1545, nit 3: a short id that is not 8 hex is no entry, so `schedule` names no `session-schedule-…`.
+    expect(isSessionWakeExcluded(`session-schedule-${'ab'.repeat(32)}`, ['schedule'])).toBe(false)
+    expect(isWakeExcludedSession(`session-schedule-${'ab'.repeat(32)}`, ['schedule'])).toBe(false)
+    // #1552: the short id is the first 8 characters, as `id8` shows them; a separator among them leaves none to name.
+    for (const [session, entry] of [['dead-beef-session-0123abcd-1111-4222-8333-444444444444', 'deadbeef'], ['session-0123-abcd-ef01-2345', '0123abcd']] as const) {
+      expect(isSessionWakeExcluded(session, [entry]), session).toBe(false)
+      expect(isWakeExcludedSession(session, [entry]), session).toBe(false)
+      expect(isSessionWakeExcluded(session, [session])).toBe(true)
+    }
     const imported = 'session-import-0123abcdef99'
     expect(isSessionWakeExcluded(imported, ['import-0123abcd'])).toBe(true)
     expect(isSessionWakeExcluded(imported, ['0123abcd'])).toBe(true)
