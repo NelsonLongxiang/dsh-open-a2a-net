@@ -1047,8 +1047,8 @@ function namedByShell(command: string, depth = 0): string[] {
   return out
 }
 
-/** Words that stand before the program a segment runs. */
-const BEFORE_PROGRAM = new Set(['nohup', 'builtin', '!', 'if', 'then', 'elif', 'else', 'while', 'until', 'do'])
+/** Words that stand before the program a segment runs. `busybox sh` runs its applet as `nohup sh` runs sh (#1543). */
+const BEFORE_PROGRAM = new Set(['nohup', 'busybox', 'builtin', '!', 'if', 'then', 'elif', 'else', 'while', 'until', 'do'])
 
 /**
  * A program that runs the program named after its own words: the short and long options that take a value, how many
@@ -1300,7 +1300,7 @@ function endOfBrace(command: string, from: number, inDouble = false): number {
 }
 
 /**
- * The commands a shell would run inside $( ) or backticks. Quote-aware (#947 review B2): inside single quotes nothing is expanded,
+ * The commands a shell would run inside $( ), backticks, or a process substitution <( ) or >( ) outside quotes (#1543). Quote-aware (#947 review B2): inside single quotes nothing is expanded,
  * so a note that quotes $(cat …) is text; a double-quoted $( ) does run; a backslash-escaped one does not; $( ) nests, and a
  * quoted closing parenthesis does not end one.
  */
@@ -1313,7 +1313,7 @@ function substitutions(command: string): string[] {
     if (ch === '\\') { i++; continue }
     if (ch === "'" && !double) { single = true; continue }
     if (ch === '"') { double = !double; continue }
-    if (ch === '$' && command[i + 1] === '(') {
+    if ((ch === '$' || ((ch === '<' || ch === '>') && !double)) && command[i + 1] === '(') {
       const end = endOfSub(command, i + 2)
       out.push(command.slice(i + 2, end))
       i = end
@@ -1881,13 +1881,20 @@ const SENDS_WITH: ReadonlyMap<string, ReadonlySet<string>> = new Map([
 ])
 /** An argument that names another machine: `host:path`, `user@host:path`, `user@[::1]:path`, or an `rsync://`, `ssh://` address. */
 const REMOTE_ARGUMENT = /^(?:[A-Za-z][A-Za-z0-9+.-]*:\/\/|(?:[\w.-]+@)?(?:\[[0-9A-Fa-f:.]+\]|[\w.-]+):(?!\/\/))/
-/** Programs that run the words after their own options as a program: those words are the program. */
-const RUNS_OPERANDS = new Set(['find', 'xargs', 'parallel', 'busybox', 'nohup', 'watch', 'script', 'unbuffer', 'strace', 'ltrace'])
+/**
+ * Programs that run the words after their own options as a program: those words are the program. Written bare, `nohup` and
+ * `busybox` stand before the program (BEFORE_PROGRAM); written by a path or escaped (`/usr/bin/nohup`, `\nohup`,
+ * `/bin/busybox`) they are the program, and are read here.
+ */
+const RUNS_OPERANDS = new Set(['find', 'xargs', 'nohup', 'busybox', 'watch', 'script', 'unbuffer', 'strace', 'ltrace'])
 /** Shells: given a string with -c they run it; given none they run a script that cannot be seen from here. `su -c` runs a string too. */
 const SCRIPT_SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'ash', 'csh', 'tcsh', 'fish'])
 const STRING_SHELLS = new Set([...SCRIPT_SHELLS, 'su'])
-/** Builtins that run text that cannot be seen from here. */
-const RUNS_UNSEEN = new Set(['eval', 'source', '.'])
+/**
+ * Programs that run text that cannot be seen from here: the shell's `eval`, `source` and `.`, and `parallel`, which runs
+ * through a shell the lines it reads, or the command it is given filled in from them (#1543).
+ */
+const RUNS_UNSEEN = new Set(['eval', 'source', '.', 'parallel'])
 /** What a program uses to reach the network. */
 const NETWORK_API = /\b(?:fetch|web_fetch|web_search|XMLHttpRequest|WebSocket|axios|urllib3?|httpx|aiohttp|http\.client|http\.request|https\.request|http2\.connect|net\.connect|net\.Socket|dgram|create_connection|smtplib|ftplib|paramiko|boto3|net\/http|open-uri|LWP|IO::Socket)\b|\brequests\.(?:get|post|put|patch|request)\b|\brequire\(\s*['"](?:https?|net|tls|dgram|http2)['"]\s*\)|\bfile_get_contents\(\s*['"]https?|\/dev\/(?:tcp|udp)\/|\/inet\//
 /** The programs above, named inside the text of a program that is not a shell command (it may run them). */
@@ -1925,15 +1932,17 @@ function sendsBy(program: string, known: boolean, rest: readonly string[], opera
   if (SENDS_TO_REMOTE.has(program) && rest.some(item => REMOTE_ARGUMENT.test(item))) return true
   if (SENDS_WITH.get(program)?.has(rest.find(item => SENDS_WITH.get(program)!.has(item)) ?? '') === true) return true
   const at = rest.findIndex(item => /^-[a-z]*c$/.test(item))
-  if (STRING_SHELLS.has(program) && at >= 0 && rest[at + 1] !== undefined) {
-    // `find -exec sh -c '…'`: the string is a command of its own.
-    if (operand && runsOf(rest[at + 1]!, 1).some(run => sendsBy(run.program, run.known, run.rest))) return true
+  if (operand && STRING_SHELLS.has(program) && at >= 0) {
+    // `find -exec sh -c '…'`: the string is a command of its own. With no string, or `{}` in it, the program before fills
+    // the string in from what it reads (`xargs sh -c`, `xargs -I{} sh -c '{}'`): text that cannot be seen from here (#1543).
+    const string = rest[at + 1]
+    if (string === undefined || string.includes('{}') || runsOf(string, 1).some(run => sendsBy(run.program, run.known, run.rest))) return true
   }
   if (operand) return false
   if (RUNS_UNSEEN.has(program)) return true
   if (SCRIPT_SHELLS.has(program) && at < 0) return true
   if (RUNS_OPERANDS.has(program)) {
-    // find -exec, xargs, parallel, busybox applets: a word after them may be the program that runs.
+    // find -exec, xargs and the like: a word after them may be the program that runs.
     const from = program === 'find' ? rest.flatMap((item, i) => /^-(?:exec|execdir|ok|okdir)$/.test(item) ? [i + 1] : []) : rest.map((_item, i) => i)
     for (const i of from) {
       const word = rest[i]
