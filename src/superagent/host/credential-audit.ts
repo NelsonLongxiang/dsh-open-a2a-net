@@ -683,8 +683,11 @@ function inspectPathsInText(text: string, kind: CredentialKind, homeDir: string,
     // `b.key`): such a span with a `..` names no path it can be deduped on (review of #1506 at eebc82fa, S4). The guard reads
     // a `..` that starts a segment, whatever follows it, as `dedupPathOf` strips a closing `;)]},'"` before it folds (review
     // of #1523, B1). A bare word cannot hold a space or `<>|;()`, but `&` and a backtick end its file name too (S1). One
-    // path still folds its `..`: a tool's target, or a shell word a reader or a credential option names (review of #1517
-    // at 3cacc6eb, S1, S2); a shell word another program may run as a command is guarded in `inspectTargetWord` (#1523, B2).
+    // path still folds its `..`: a tool's target, a redirect target, the value of a credential option or variable, a
+    // reader's operand (review of #1517 at 3cacc6eb, S1, S2). A shell word another program may run is guarded in
+    // `inspectTargetWord` (#1523, B2 and its second round): an unknown program's operands and values, any other variable's
+    // value, an inline program's arguments, a `ygl-trees` word, and the operands of `xargs`, `tar`, `zip`, `bat`, `rsync`,
+    // `source` and `sqlite3`.
     if ((bare === undefined ? /[\s<>|;()&`\\]/ : /[&`]/).test(candidate) && /(?:^|[/\\])\.\./.test(candidate)) { unresolved = true; continue }
     const key = dedupPathOf(candidate, homeDir)
     if (key !== undefined) out.add(key)
@@ -781,6 +784,8 @@ function withoutHeredocs(command: string): string {
 
 /** Programs that read what they are given (the content, not just the name), or copy or send it on. */
 const READS = new Set(['sudoedit', 'cat', 'tac', 'head', 'tail', 'less', 'more', 'bat', 'nl', 'od', 'xxd', 'hexdump', 'strings', 'base64', 'openssl', 'gpg', 'sha256sum', 'shasum', 'md5sum', 'cut', 'sort', 'uniq', 'tr', 'wc', 'diff', 'cmp', 'paste', 'fold', 'jq', 'yq', 'source', '.', 'cp', 'scp', 'sftp', 'rsync', 'mv', 'tar', 'zip', 'unzip', 'gzip', 'gunzip', 'zcat', 'bzip2', 'xz', 'dd', 'sqlite3', 'ssh', 'ssh-add', 'security', 'pbcopy', 'tee', 'xargs'])
+/** Readers that may run a word they are given as a command (`xargs sh -c`, `tar -I`, `tar --to-command`, `zip -TT`, `bat --pager`, `rsync -e`, a sourced script's arguments, sqlite3's `.shell`). ssh and sftp send, so the host keys them by the call. */
+const RUNS_GIVEN = new Set(['xargs', 'tar', 'zip', 'bat', 'rsync', 'source', '.', 'sqlite3'])
 /** Programs whose first plain argument is a search pattern or script, not a file. */
 const PATTERN_FIRST = new Set(['grep', 'egrep', 'fgrep', 'rg', 'ag', 'ack', 'sed', 'awk'])
 /** Programs that make a request. */
@@ -1216,6 +1221,8 @@ const CREDENTIAL_FILE_FLAG = /^--?(?:key-?file|keyfile|credentials?(?:-?file)?|k
 /** An environment variable that names a credential file for the program it is set for: `KUBECONFIG=f`, `GOOGLE_APPLICATION_CREDENTIALS=f`. */
 const CREDENTIAL_ENV = /(?:KUBECONFIG|CONFIG_?FILE|CREDENTIALS?|KEY_?FILE|KEYFILE|SECRETS?_?FILE|TOKEN_?FILE|PASSWORD_?FILE|PASSFILE|PRIVATE_?KEY|NETRC|IDENTITY_?FILE|USERCONFIG|DOCKER_CONFIG|AWS_CONFIG_FILE|SSH_KEY)/i
 
+/** A variable whose whole name is one that names a credential file (`KUBECONFIG`, `GOOGLE_APPLICATION_CREDENTIALS`, `AWS_SHARED_CREDENTIALS_FILE`). */
+const CREDENTIAL_ENV_NAME = /^(?:[A-Za-z0-9]+_)*(?:KUBECONFIG|CONFIG_?FILE|CREDENTIALS?(?:_?FILE)?|KEY_?FILE|KEYFILE|SECRETS?_?FILE|TOKEN_?FILE|PASSWORD_?FILE|PASSFILE|PRIVATE_?KEY(?:_?FILE)?|NETRC|IDENTITY_?FILE|USERCONFIG|DOCKER_CONFIG|SSH_KEY(?:_?FILE)?)$/i
 /** A flag that only leaves files out: its value is not something the program reads. */
 const LEAVES_OUT_FLAG = /^(?:exclude|ignore|skip)(?:-dir|-glob|-pattern)?$/
 
@@ -1407,7 +1414,7 @@ function shellInspect(command: string, kind: CredentialKind, depth = 0, opts?: C
         const assigned = /^([A-Za-z_][A-Za-z0-9_]*)=(.+)$/.exec(word)
         if (assigned === null) continue
         const value = unquoted(assigned[2]!)
-        if (CREDENTIAL_ENV.test(assigned[1]!) || (unknown && /[/~]|^\./.test(value))) recordMatch(value, CREDENTIAL_ENV.test(assigned[1]!))
+        if (CREDENTIAL_ENV.test(assigned[1]!) || (unknown && /[/~]|^\./.test(value))) recordMatch(value, CREDENTIAL_ENV_NAME.test(assigned[1]!))
       }
       // `--key-file=f`, `--kubeconfig f`, `--netrc-file f`: the file the option points to is what the program reads.
       for (let i = 0; i < rest.length; i++) {
@@ -1449,7 +1456,7 @@ function shellInspect(command: string, kind: CredentialKind, depth = 0, opts?: C
           if (AUTH_HEADER.test(segment) && AUTH_REQUEST_CODE.test(segment)) { hitCard = true; unresolved = true }
           continue
         }
-        for (const arg of inline.extraArgs) recordMatch(arg)
+        for (const arg of inline.extraArgs) recordMatch(arg, false)
         if (codeCard(inline.code, kind, opts)) { hitCard = true; addFreeTextPaths(inline.code, true) }
         continue
       }
@@ -1468,9 +1475,9 @@ function shellInspect(command: string, kind: CredentialKind, depth = 0, opts?: C
       for (const item of rest) {
         if (/^\d?[<>]/.test(item)) continue
         const flagVal = /^--?[A-Za-z0-9_-]+=(.+)$/.exec(item)?.[1]
-        if (flagVal !== undefined) { recordMatch(flagVal); continue }
+        if (flagVal !== undefined) { recordMatch(flagVal, false); continue }
         if (item.startsWith('-')) continue
-        recordMatch(item)
+        recordMatch(item, false)
       }
       continue
     }
@@ -1487,13 +1494,14 @@ function shellInspect(command: string, kind: CredentialKind, depth = 0, opts?: C
       continue
     }
     if (READS.has(verb)) {
-      for (const item of plain) recordMatch(item, verb !== 'xargs')
+      for (const item of plain) recordMatch(item, !RUNS_GIVEN.has(verb))
       continue
     }
     if (QUIET.has(verb)) continue
-    // An unknown program given a path to a protected place: it may read it, so it counts (a bare word does not).
+    // An unknown program given a path to a protected place: it may read it, so it counts (a bare word does not). The value
+    // of a credential option or of a file option (`--from-file=`) was recorded above as one path.
     const named = new Set(rest.flatMap((item, i) => CREDENTIAL_FILE_FLAG.test(item) && rest[i + 1] !== undefined ? [rest[i + 1]!] : []))
-    for (const item of [...plain.filter(item => !named.has(item)), ...flagValues(rest.filter(item => !CREDENTIAL_FILE_FLAG.test(item.split('=')[0]!)))]) { if (/[/~]|^\./.test(item)) recordMatch(item, false) }
+    for (const item of [...plain.filter(item => !named.has(item)), ...flagValues(rest.filter(item => !CREDENTIAL_FILE_FLAG.test(item.split('=')[0]!) && !READS_FILE_FLAG.test(item)))]) { if (/[/~]|^\./.test(item)) recordMatch(item, false) }
   }
   return { card: hitCard, paths: unresolved ? [] : [...foundPaths].sort(), unresolved }
 }

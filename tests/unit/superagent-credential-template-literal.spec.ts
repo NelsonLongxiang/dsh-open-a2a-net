@@ -125,8 +125,8 @@ describe('a template or quoted command beside another file never leaves that fil
 })
 
 describe('a span or a word that may be a command keeps its `..` from folding a file away (review of #1523)', () => {
-  const unresolvedFor = (tool: string, args: Record<string, unknown>, homeDir = '/home/u'): void => {
-    const verdict = credentialVerdict(tool, args, { homeDir })
+  const unresolvedFor = (tool: string, args: Record<string, unknown>, homeDir = '/home/u', more: Record<string, unknown> = {}): void => {
+    const verdict = credentialVerdict(tool, args, { homeDir, ...more })
     expect(verdict.card).toEqual(['credential-file'])
     expect(verdict.paths?.['credential-file'] ?? []).toEqual([])
   }
@@ -145,10 +145,47 @@ describe('a span or a word that may be a command keeps its `..` from folding a f
   it('S1: leaves a bare word whose file name a backtick ends unresolved', () => {
     unresolvedFor('bash', { command: 'python3 tool.py /home/u/.ssh/id_ed25519`/../../x`' })
   })
-  it('keeps the fold of one shell path with a space: a reader, ssh -i and --key-file (S2 of #1517)', () => {
+  it('keeps the fold of one path with a space: a credential option in either form, a file option, a credential variable (S2 of #1517)', () => {
     const one = { 'credential-file': ['/srv/.ssh/id_rsa'] }
-    expect(credentialVerdict('bash', { command: 'cat "/srv/My Files/../.ssh/id_rsa"' }, opts).paths).toEqual(one)
-    expect(credentialVerdict('bash', { command: 'ssh -i "/srv/My Files/../.ssh/id_rsa" host uptime' }, opts).paths).toEqual(one)
     expect(credentialVerdict('bash', { command: 'tool --key-file="/srv/My Files/../.ssh/id_rsa"' }, opts).paths).toEqual(one)
+    expect(credentialVerdict('bash', { command: 'tool --key-file "/srv/My Files/../.ssh/id_rsa"' }, opts).paths).toEqual(one)
+    // Round two, N5: an unknown program's file option is one path, as a credential option's value is.
+    expect(credentialVerdict('bash', { command: 'tool --from-file="/srv/My Files/../.ssh/id_rsa"' }, opts).paths).toEqual(one)
+    expect(credentialVerdict('bash', { command: 'KUBECONFIG="/srv/My Files/../.kube/config" tool get pods' }, opts).paths).toEqual({ 'credential-file': ['/srv/.kube/config'] })
+  })
+  // Second round of the review of #1523.
+  const CMD = '/bin/cat /home/u/.ssh/id_ed25519 /../../../x'
+  it.each([
+    ['python3 -c given the command as an argument', `python3 -c 'import os,sys; os.system(sys.argv[1])' '${CMD}'`],
+    ['node -e given the command as an argument', `node -e 'require("child_process").execSync(process.argv[1])' '${CMD}'`],
+    ['tar --use-compress-program', `tar --use-compress-program '${CMD} --' -xf a.tar`],
+    ['tar -I (GNU)', `tar -I '${CMD} --' -xf a.tar`],
+    ['tar --to-command', `tar -xf a.tar --to-command '${CMD}'`],
+    ['tar -F (GNU)', `tar -M -F '${CMD}' -xf a.tar`],
+    ['zip -TT', `zip -T -TT '${CMD}; true' a.zip b`],
+    ['bat --pager', `bat --paging=always --pager '${CMD}' notes.txt`],
+    ['rsync -e', `rsync -e '${CMD}' a host:b`],
+    ['rsync --rsh', `rsync --rsh '${CMD}' a host:b`],
+  ])('B1 (second round): leaves the command a program is given unresolved (%s)', (_case, command) => { unresolvedFor('bash', { command }) })
+  it.each([
+    ['after --', `-- '${CMD}'`],
+    ['as a --flag=value', `--command='${CMD}'`],
+  ])('B1 (second round): leaves the command a ygl-trees job stores unresolved (%s)', (_case, given) => {
+    unresolvedFor('bash', { command: `YGL_HOME=/home/u/.ygl-trees ygl-trees job add t --every 60 ${given}` }, '/home/u', { ownYglHome: '/home/u/.ygl-trees' })
+  })
+  it.each([
+    ['a name that holds CREDENTIALS', `CREDENTIALS_CMD='${CMD}' tool`],
+    ['a name that holds SSH_KEY', `MY_SSH_KEY_CMD='${CMD}' tool`],
+  ])('S1 (second round): a variable is one path by its whole name, so %s keeps the command unresolved', (_case, command) => { unresolvedFor('bash', { command }) })
+  it.each([' ', '\t', '<', '>', '|', ';', '(', ')', '&', '`', '\\'])('S2 (second round): guards a word another program runs whatever separator it holds (%j)', sep => {
+    unresolvedFor('bash', { command: `su -c '/bin/cat${sep}/home/u/.ssh/id_ed25519${sep}/../../x'` })
+  })
+  it.each([
+    ['a backslash before the ..', String.raw`su -c '/bin/cat /home/u/.ssh/id_ed25519 \..\..\..\x'`],
+    ['no whitespace', "su -c '/bin/cat</home/u/.ssh/id_ed25519;/../../x'"],
+    ['a .. that ends it before a ;', "su -c '/bin/cat /home/u/.ssh/id_ed25519 /..;'"],
+  ])('S2 (second round): guards a word another program runs with %s', (_case, command) => { unresolvedFor('bash', { command }) })
+  it('S2 (second round): guards a bare word whose file name an & ends', () => {
+    unresolvedFor('mcp__files__fetch', { q: '/home/u/.ssh/id_ed25519&x=/../../y' })
   })
 })
