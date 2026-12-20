@@ -686,9 +686,10 @@ function inspectPathsInText(text: string, kind: CredentialKind, homeDir: string,
     // path still folds its `..`: a tool's target, a redirect target, the value of a credential option or variable, a
     // reader's operand, a search's files, a git path, a request's file, a file option's value (review of #1517 at
     // 3cacc6eb, S1, S2; review of #1523, third round, N2). A shell word another program may run is guarded in
-    // `inspectTargetWord` (#1523, B2 and its second and third rounds): an unknown program's operands and values, any other
-    // variable's value, an inline program's arguments, a `ygl-trees` word, awk's operands (its program can run them), and
-    // the operands of `xargs`, `tar`, `zip`, `bat`, `rsync`, `source`, `sqlite3`, `gpg`, `less` and `more`.
+    // `inspectTargetWord` instead (#1523, B2 and its second to fourth rounds): an unknown program's operands and values,
+    // any other variable's value, an inline program's arguments, a `ygl-trees` word, the files of awk (its program can run
+    // them) and ag (`--pager`), the paths of `git archive` (`--exec`), and the operands of `xargs`, `tar`, `zip`, `bat`,
+    // `rsync`, `source`, `sqlite3`, `gpg`, `less`, `more` and `sort` (BSD `--compress-program`).
     if ((bare === undefined ? /[\s<>|;()&`\\]/ : /[&`]/).test(candidate) && /(?:^|[/\\])\.\./.test(candidate)) { unresolved = true; continue }
     const key = dedupPathOf(candidate, homeDir)
     if (key !== undefined) out.add(key)
@@ -785,8 +786,10 @@ function withoutHeredocs(command: string): string {
 
 /** Programs that read what they are given (the content, not just the name), or copy or send it on. */
 const READS = new Set(['sudoedit', 'cat', 'tac', 'head', 'tail', 'less', 'more', 'bat', 'nl', 'od', 'xxd', 'hexdump', 'strings', 'base64', 'openssl', 'gpg', 'sha256sum', 'shasum', 'md5sum', 'cut', 'sort', 'uniq', 'tr', 'wc', 'diff', 'cmp', 'paste', 'fold', 'jq', 'yq', 'source', '.', 'cp', 'scp', 'sftp', 'rsync', 'mv', 'tar', 'zip', 'unzip', 'gzip', 'gunzip', 'zcat', 'bzip2', 'xz', 'dd', 'sqlite3', 'ssh', 'ssh-add', 'security', 'pbcopy', 'tee', 'xargs'])
-/** Readers that may run a word they are given as a command (`xargs sh -c`, `tar -I`, `tar --to-command`, `zip -TT`, `bat --pager`, `rsync -e`, a sourced script's arguments, sqlite3's `.shell`, `gpg --photo-viewer`, `less` and `more` through `LESSOPEN='|sh -c %s'`). ssh and sftp send, so the host keys them by the call. */
-const RUNS_GIVEN = new Set(['xargs', 'tar', 'zip', 'bat', 'rsync', 'source', '.', 'sqlite3', 'gpg', 'less', 'more'])
+/** Readers that may run a word they are given as a command (`xargs sh -c`, `tar -I`, `tar --to-command`, `zip -TT`, `bat --pager`, `rsync -e`, a sourced script's arguments, sqlite3's `.shell`, `gpg --photo-viewer`, `less` and `more` through `LESSOPEN='|sh -c %s'`, BSD `sort --compress-program`, which it runs with popen). ssh and sftp send, so the host keys them by the call. */
+const RUNS_GIVEN = new Set(['xargs', 'tar', 'zip', 'bat', 'rsync', 'source', '.', 'sqlite3', 'gpg', 'less', 'more', 'sort'])
+/** Searches that may run a word in their file targets: awk's program reaches them through ARGV, and ag runs `--pager`'s value with popen. */
+const RUNS_TARGET = new Set(['awk', 'ag'])
 /** Programs whose first plain argument is a search pattern or script, not a file. */
 const PATTERN_FIRST = new Set(['grep', 'egrep', 'fgrep', 'rg', 'ag', 'ack', 'sed', 'awk'])
 /** Programs that make a request. */
@@ -1484,15 +1487,16 @@ function shellInspect(command: string, kind: CredentialKind, depth = 0, opts?: C
     }
     if (PATTERN_FIRST.has(verb)) {
       const { targets, patternFiles, globs } = patternCommandTargets(verb, rest)
-      // awk's program may run any word it is given (system(ARGV[1]), `print | ARGV[1]`, `ARGV[1] | getline`).
-      for (const item of targets) recordMatch(item, verb !== 'awk')
+      // awk's program may run any word it is given (system(ARGV[1]), `print | ARGV[1]`, `ARGV[1] | getline`), and ag `--pager`'s value.
+      for (const item of targets) recordMatch(item, !RUNS_TARGET.has(verb))
       for (const item of [...patternFiles, ...globs]) recordMatch(item)
       continue
     }
     const plain = rest.filter(item => !item.startsWith('-') && !/^\d?[<>]/.test(item))
     if (verb === 'git') {
       const at = gitSubcommandAt(rest)
-      if (GIT_READS.has(rest[at] ?? '')) for (const item of rest.slice(at + 1)) { if (!item.startsWith('-') && !/^\d?[<>]/.test(item)) recordMatch(item) }
+      // `git archive --remote=<repo> --exec <command>` runs the command through the shell, even for a local repo.
+      if (GIT_READS.has(rest[at] ?? '')) for (const item of rest.slice(at + 1)) { if (!item.startsWith('-') && !/^\d?[<>]/.test(item)) recordMatch(item, rest[at] !== 'archive') }
       for (const path of gitRevisionPaths(rest)) recordMatch(path)
       continue
     }

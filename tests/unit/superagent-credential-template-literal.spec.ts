@@ -199,4 +199,16 @@ describe('a span or a word that may be a command keeps its `..` from folding a f
   it.each([' ', '\t', '<', '>', '|', ';', '(', ')', '&', '`'])('N1 (third round): guards a quoted program span whatever separator it holds (%j)', sep => {
     unresolvedFor('run_code', { code: `require('child_process').execSync('/bin/cat${sep}/home/u/.ssh/id_ed25519${sep}/../../x')` })
   })
+  // Fourth round of the review of #1523.
+  it.each([
+    ['git archive --exec', `git archive --remote=. --exec '${CMD}' HEAD`],
+    ['sort --compress-program (BSD sort)', `sort -S 1 --compress-program '${CMD}' notes.txt`],
+    ['ag --pager', `ag key --pager '${CMD}' notes.txt`],
+  ])('B1 (fourth round): leaves the command a program is given unresolved (%s)', (_case, command) => { unresolvedFor('bash', { command }) })
+  it('keeps the fold of one path with a space given to a search, to git and as a pattern file (third round, N2)', () => {
+    const one = { 'credential-file': ['/srv/.ssh/id_rsa'] }
+    expect(credentialVerdict('bash', { command: 'grep -n key "/srv/My Files/../.ssh/id_rsa"' }, opts).paths).toEqual(one)
+    expect(credentialVerdict('bash', { command: 'git show HEAD -- "/srv/My Files/../.ssh/id_rsa"' }, opts).paths).toEqual(one)
+    expect(credentialVerdict('bash', { command: 'awk -f "/srv/My Files/../.ssh/id_rsa" notes.txt' }, opts).paths).toEqual(one)
+  })
 })
