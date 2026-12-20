@@ -107,6 +107,14 @@ export class SplitBook {
       !keepTicketIds.has(entry.parent) && !entry.children.some(child => keepTicketIds.has(child)))
   }
 
+  /**
+   * Review of #1539 (S1): the cleanups already released. A host before #1526 could queue one of their part requests again
+   * (a person re-evaluated it, or the owner took its `sender` card); the host decides such a request again on each pass.
+   */
+  released(): Array<readonly [string, Readonly<SplitCleanup>]> {
+    return Object.entries(this.cleanups).filter(([, entry]) => entry.released === true)
+  }
+
   /** #990 P4: diagnostic sizes of in-memory split journal structures. */
   sizes(): { readonly parents: number; readonly cleanups: number; readonly childOf: number } {
     return {
@@ -123,7 +131,7 @@ export class SplitBook {
    * repeat of its split call (#1008). Fail-closed: unreleased cleanups and any split with at least
    * one live ticket are never dropped (the host first releases a cleanup nothing reaches, #1510).
    */
-  prune(keepTicketIds: ReadonlySet<string>, liveTrigger: (triggerId: string) => boolean): { readonly parentsRemoved: number; readonly cleanupsRemoved: number } {
+  prune(keepTicketIds: ReadonlySet<string>, liveTrigger: (triggerId: string) => boolean, waiting: (triggerId: string) => boolean = () => false): { readonly parentsRemoved: number; readonly cleanupsRemoved: number } {
     let parentsRemoved = 0
     let cleanupsRemoved = 0
     for (const [parent, record] of Object.entries(this.parents)) {
@@ -132,7 +140,9 @@ export class SplitBook {
       parentsRemoved += 1
     }
     for (const [triggerId, entry] of Object.entries(this.cleanups)) {
-      if (!entry.released || liveTrigger(triggerId)) continue
+      // Review of #1539 (S1): a part request that still waits keeps its journal, which keeps its Eval from the router until a
+      // pass decides it.
+      if (!entry.released || liveTrigger(triggerId) || entry.triggers.some(waiting)) continue
       if (keepTicketIds.has(entry.parent) || entry.children.some(child => keepTicketIds.has(child))) continue
       delete this.cleanups[triggerId]
       cleanupsRemoved += 1

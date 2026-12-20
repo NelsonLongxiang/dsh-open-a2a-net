@@ -58,8 +58,9 @@ export class ThreadRoutedEngine extends Engine {
   /**
    * #1519: ignore one Trigger by itself. A shared Eval that holds it keeps only it, and the other Triggers go back on the
    * Thread in order to wait for an Eval of their own, as {@link decideRequest} does for an accept. An ignore needs no
-   * strength or basis, so the gate is not asked, and an Eval under an older Policy is narrowed too: deciding it as it is
-   * would ignore the others with it.
+   * strength or basis, so the gate is not asked for an Eval that holds the Trigger; one only queued is decided through the
+   * gate, which may refuse it. An Eval under an older Policy is narrowed too, so the `unavailable` record `decide` makes for
+   * it names only this Trigger: it goes back on the Thread ahead of the others, and the next call, after a pass, ignores it.
    */
   ignoreRequest(triggerId: string, reason: string): Decision {
     return this.threadStore.atomic(() => {
