@@ -1262,6 +1262,7 @@ describe('#1488 a wake refusal that memory does not lift', () => {
     // Far over any budget: check() answers memory-budget first, lastingRefusal() looks past it.
     readRssBytes: () => 64 * 1024 * MiB,
     readLogSizeBytes: () => logBytes,
+    readHeapStats: () => ({ heapUsed: 64 * 1024 * MiB, heapSizeLimit: 64 * 1024 * MiB }),
     startMaterialize: async () => 'agent',
   })
 
@@ -1272,6 +1273,8 @@ describe('#1488 a wake refusal that memory does not lift', () => {
     ['a log over wakeMaxLogMiB under policy defer, which lets a route wake load it', { maxLogMiB: 50, overLimitPolicy: 'defer' }, 60 * MiB, undefined],
     ['a log under wakeMaxLogMiB while memory is over budget', { maxLogMiB: 50, overLimitPolicy: 'queue', memoryBudgetMiB: 100 }, MiB, undefined],
     ['a log over wakeMaxLogMiB while memory is over budget', { maxLogMiB: 50, overLimitPolicy: 'queue', memoryBudgetMiB: 100 }, 60 * MiB, 'log-too-large'],
+    ['#1525: a log within wakeMaxLogMiB whose own replay estimate reaches the budget', { maxLogMiB: 50, overLimitPolicy: 'queue', memoryBudgetMiB: 100 }, 20 * MiB, 'heap-expansion'],
+    ['#1525: the same log with no log size check (wakeMaxLogMiB 0)', { maxLogMiB: 0, overLimitPolicy: 'queue', memoryBudgetMiB: 100 }, 20 * MiB, 'heap-expansion'],
   ])('%s', (_case, config, logBytes, reason) => {
     const coordinator = coordinatorWith(config, logBytes)
     try {
