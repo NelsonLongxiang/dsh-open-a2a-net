@@ -165,6 +165,14 @@ export const isCredentialSummary = (card: Pick<StoredCard, 'source' | 'by'>): bo
 /** The decision text of a credential-access card the host closed on its timeout. */
 export const AUTO_ACK_TEXT = '决定：知道了（超时自动）'
 
+/**
+ * The host closed this card as「知道了」on the timeout and that is still its decision: the autoAck record stays when the
+ * owner decides again, so a later owner decision, even in the same millisecond, is the owner's (#938 review B1).
+ */
+export function hostAcknowledged(card: StoredCard): boolean {
+  return card.autoAck !== undefined && card.decided !== undefined && card.decided.at === card.autoAck.at && card.decided.text === AUTO_ACK_TEXT
+}
+
 /** #888 D5: the decided text of a card the host took on the owner's setting (its first line stays 决定：<option>). */
 export const autoApprovedText = (option: string): string => `决定：${option}\n说明：宿主按属主设置自动采纳推荐项（非属主本人）`
 /** #888 D5: whether a card's decision is still the host's automatic one (not the owner's own). */
@@ -450,9 +458,10 @@ export class DecisionBook {
   /**
    * #1296: fold one more access into an already-decided card (a credential card decided「知道了」keeps tallying the same
    * key). The words callback reads the old reason plus the tally, and the card carries the repeat count and the last time;
-   * the new count is returned, 0 when the card is gone (the caller then raises a fresh one).
+   * the new count is returned, 0 when the card is gone (the caller then raises a fresh one). With `failed`, the write waits
+   * like {@link recordAccess}'s, so a burst of repeats is one write, and `failed` hears a write that did not happen (#1474).
    */
-  noteRepeat(id: string, access: CardAccess, words: (old: { reason?: string; count: number; lastAt: string }) => string): number {
+  noteRepeat(id: string, access: CardAccess, words: (old: { reason?: string; count: number; lastAt: string }) => string, failed?: (error: unknown) => void): number {
     const card = this.cards.find(c => c.id === id)
     if (card === undefined) return 0
     // The raise itself was the first access: a card that never carried a tally is already at 1, not 0.
@@ -460,7 +469,8 @@ export class DecisionBook {
     this.cards = this.cards.map(c => c.id === id
       ? { ...c, accesses: withAccess(c.accesses, access), accessCount: count, reason: words({ reason: c.reason, count, lastAt: access.at }) }
       : c)
-    this.save()
+    if (failed === undefined) this.save()
+    else { this.unwritten = true; this.writeFailed = failed; this.saveSoon() }
     return count
   }
 
