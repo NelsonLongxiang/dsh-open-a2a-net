@@ -294,6 +294,19 @@ describe('queued tickets (field report 2026-11-19: eleven queued for days beside
 })
 
 describe('queued tickets beside a free member (#744 review R1)', () => {
+  it('#1525: a ticket the team keeps offering to a member counts as that member\'s work until the ticket ends', async () => {
+    const m = await team(new Set(['session-r', 'session-a']), () => true, (id, text) => !(id === 'session-a' && text.startsWith('[superagent assignment]')))
+    const ticket = m.open()
+    const workOf = (): number | undefined => m.h.localMemberResetWorkloads('').find(r => r.sessionId === 'session-a')?.openTickets
+    await vi.waitFor(() => {
+      expect(m.h.executor.list()).toEqual([])
+      expect(m.h.executor.queued()).toEqual([expect.objectContaining({ ticketId: ticket, reason: 'delivery-refused', member: 'session-a' })])
+    })
+    expect(workOf()).toBe(1)
+    m.h.stopTicket(ticket, 'test stop')
+    expect(workOf()).toBe(0)
+    await m.h.stop()
+  })
   it('names a ticket whose delivery to a free member keeps being refused, with the member', async () => {
     let attempts = 0
     const m = await team(new Set(['session-r', 'session-a']), () => true, (id, text) => { if (id === 'session-a' && text.startsWith('[superagent assignment]')) { attempts++; return false } return true })

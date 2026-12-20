@@ -8453,7 +8453,8 @@ export class SuperagentHost {
     const pendingOutbox = this.store.messages.pending()
     const waitingCards = this.decisionCards()
     return localMembers.map(sessionId => {
-      const ticketIds = new Set(this.executor.ticketsOf(sessionId))
+      // #1525: a ticket the team keeps offering to the member is its work too, so it is not unloaded before the next try.
+      const ticketIds = new Set([...this.executor.ticketsOf(sessionId), ...this.executor.offeredTo(sessionId)])
       for (const ticket of openTickets) {
         if (this.executor.memberOfTicket(ticket.id)?.member === sessionId) ticketIds.add(ticket.id)
       }
