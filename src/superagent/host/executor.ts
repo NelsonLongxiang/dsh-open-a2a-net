@@ -36,6 +36,8 @@ export interface MemberExecutorDeps {
   readonly acceptingInput?: (member: string, input: TicketInput) => boolean
   /** The repository a member works in (`owner/name`), if the owner named one. */
   readonly repoOf: (member: string) => string | undefined
+  /** #1565: how many messages wait in a loaded member's session, queued or steered; undefined when that cannot be read. */
+  readonly queuedFor?: (member: string) => number | undefined
   /** #825 review: sessions a ticket must not go to (a ticket the owner took off a session on a credential card), even if named. */
   readonly excluded?: (ticketId: string) => readonly string[]
   /** What a member is told of its own rules and the rules its ticket was accepted on (design D6). */
@@ -2478,8 +2480,9 @@ export class MemberExecutor implements Executor {
       }
       if (this.closed || binding.card !== undefined || binding.deferredAssign === true || this.beingPrepared.has(assignment.id)) return
       // #1142: the last Input card is still in the member's queue: hold, and close the delivery chain as an empty pass would.
+      // #1565: an empty queue says the card was taken in, also when no read could be counted as the member's claim.
       const lastSent = this.inputSentSeq.get(assignment.id)
-      if (lastSent !== undefined && (this.claimSeq.get(binding.member) ?? 0) < lastSent) {
+      if (lastSent !== undefined && (this.claimSeq.get(binding.member) ?? 0) < lastSent && this.d.queuedFor?.(binding.member) !== 0) {
         const chain = this.chainSent.get(assignment.id)
         this.chainSent.delete(assignment.id)
         this.replayIdle(assignment.id, chain)
@@ -2574,9 +2577,11 @@ export class MemberExecutor implements Executor {
   memberRead(member: string, expectedRun?: string): void {
     if (this.closed) return
     const active = this.bindingOf(member)
+    // #1565: a read that is no claim of this run still re-checks what waits behind the last Input card (`deliver` decides).
     if (expectedRun !== undefined) {
-      if (this.consumedRuns[expectedRun] !== undefined || active === undefined || runOf(active) !== expectedRun) return
+      if (this.consumedRuns[expectedRun] !== undefined || active === undefined || runOf(active) !== expectedRun) { this.sendHeldInput(member); return }
     } else if (this.requiresRunAttribution(member, active?.ticketId)) {
+      this.sendHeldInput(member)
       return
     }
     // A new claim means a new turn: an idle set aside before it no longer describes the member's state (#742).
@@ -2586,6 +2591,11 @@ export class MemberExecutor implements Executor {
     this.pruneMemberCaches()
     this.markRead(member)
     // #1142: the member took the last Input card in; what arrived meanwhile goes out now, as one card.
+    this.sendHeldInput(member)
+  }
+
+  /** What arrived behind a member's last Input card goes out as one card, once `deliver` no longer holds it (#1142, #1565). */
+  private sendHeldInput(member: string): void {
     const binding = this.bindingOf(member)
     if (binding === undefined || binding.card !== undefined || !this.inputSentSeq.has(binding.assignmentId)) return
     const ticket = this.d.ticket(binding.ticketId)
