@@ -1627,6 +1627,8 @@ const LITERAL_TOOLS_BASH = new RegExp(
   String.raw`^tools\.bash\s*\(\s*\{\s*(?:command|"command"|'command')\s*:\s*(${QUOTED})\s*,?\s*\}\s*\)$`,
 )
 function unquoteLiteral(raw: string): string | undefined {
+  // A template literal with `${…}` is put together at run time: there is no value to read from it.
+  if (raw.startsWith('`') && raw.includes('${')) return undefined
   const inner = raw.slice(1, -1)
   let out = ''
   for (let i = 0; i < inner.length; i++) {
@@ -1942,9 +1944,12 @@ export function callTarget(tool: string, args: unknown): string | undefined {
   return FILE_TOOLS.has(tool) ? field(args, FILE_TARGET_FIELDS) : undefined
 }
 
-/** A template literal with no substitution. */
-const TEMPLATE_LITERAL = /`(?:[^`\\$]|\\[^]|\$(?!\{))*`/
-/** A string literal in program text: '…' or "…" on one line, or a template literal with no substitution. */
+/**
+ * A template literal, `${…}` and all, so the backticks after one with `${…}` still pair with each other (review of #1506 at
+ * 06e5d7cb, N5); unquoteLiteral reads no value from one with `${…}`.
+ */
+const TEMPLATE_LITERAL = /`(?:[^`\\]|\\[^])*`/
+/** A string literal in program text: '…' or "…" on one line, or a template literal (one with `${…}` has no value). */
 const PROGRAM_LITERAL = new RegExp(`${QUOTED}|${TEMPLATE_LITERAL.source}`, 'g')
 
 /**
