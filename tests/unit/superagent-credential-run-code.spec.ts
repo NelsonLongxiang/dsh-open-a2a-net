@@ -624,3 +624,19 @@ describe('a call a run_code program dispatches (#1474)', () => {
     await h.stop()
   })
 })
+
+describe('the literals after a template literal with ${…} (review of #1506 at 06e5d7cb, N5)', () => {
+  it('reads them, and none from the template with ${…}; a call the program spells out after it counts on its card', async () => {
+    const { programLiterals } = await import('../../src/superagent/host/credential-audit.ts')
+    const SPELLED = `const s = \`ls \${d} \`\nconst r = await tools.bash({ command: \`${CMD}\` })\nconsole.log(r)`
+    expect(programLiterals({ code: SPELLED })).toEqual([CMD])
+    expect(programLiterals({ code: 'await tools.bash({ command: `cat ${home}/.ssh/id_rsa` })' })).toEqual([])
+    const h = await host()
+    program(h, 'call-1', SPELLED)
+    expect(cards(h)).toHaveLength(1)
+    inner(h, 'call-1', 1, 'bash', { command: CMD })
+    expect(cards(h)).toHaveLength(1)
+    expect(audit(h).at(-1).root).toBe('call-1')
+    await h.stop()
+  })
+})
