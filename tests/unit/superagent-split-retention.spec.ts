@@ -110,7 +110,9 @@ describe('#1505 a split cleanup that is held keeps its parts until the retry rel
     clock += 3 * 24 * 3_600_000
     internals.stateRetentionTick()
     expect(host.store.tickets.get(part!)).toBeDefined()
-    expect(splitRequest(host, input)).toMatchObject({ ok: false, code: 'part', ticket_id: out.ticket_id })
+    const retry = splitRequest(host, input)
+    expect(retry).toMatchObject({ ok: false, code: 'part', ticket_id: out.ticket_id })
+    expect(String(retry.error)).not.toContain('has ended and left the team state')
   })
 
   it('lets the parts of a held cleanup go on the run after its parent left the document (review of 1d8de89c, S1)', async () => {
@@ -195,12 +197,14 @@ describe('#1505 a split cleanup that is held keeps its parts until the retry rel
   const DAY = 24 * 3_600_000
   const waiting = (host: SuperagentHost, id: string): boolean => host.store.threads.active().some(t => t.pending.includes(id) || t.evaluating?.triggerIds.includes(id))
 
-  it.each(['a2a', 'workbench'] as const)('settles a held cleanup nothing reaches any more, for a request from %s: its part request still waiting is ignored, and the cleanup goes (#1510; review of #1514, B1)', async source => {
-    const s = await heldSplit(`sa-split-cleanup-settled-${source}-`, source)
+  it.each([['a2a', 'evaluated'], ['a2a', 'queued'], ['workbench', 'evaluated'], ['workbench', 'queued']] as const)('settles a held cleanup nothing reaches any more, for a request from %s with its part request %s: the request still waiting is ignored, and the cleanup goes (#1510; review of #1514, B1 and r2 S1)', async (source, state) => {
+    const s = await heldSplit(`sa-split-cleanup-settled-${source}-${state}-`, source)
     const second = s.cleanup.triggers[1]!
-    // A pass starts an evaluation of the second part's request; the router is never asked about it, so it waits.
-    s.host.pass()
-    expect(waiting(s.host, second)).toBe(true)
+    // A pass starts an evaluation of the second part's request; the router is never asked about it, so it waits. With no
+    // pass (a paused team starts none), it stays queued on its thread.
+    if (state === 'evaluated') s.host.pass()
+    const thread = s.host.store.threads.active().find(t => t.pending.includes(second) || t.evaluating?.triggerIds.includes(second))
+    expect(state === 'evaluated' ? thread?.evaluating?.triggerIds : thread?.pending).toContain(second)
     s.host.engine.stopTicket(s.parent, 'stopped by the owner')
     s.time.now += 3 * DAY
     s.internals.stateRetentionTick()
