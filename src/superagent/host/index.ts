@@ -975,7 +975,7 @@ export class SuperagentHost {
     try {
       const tickets = new Set<string>()
       this.store.tickets.forEach(ticket => { tickets.add(ticket.id) })
-      const out = this.splits.prune(tickets, id => this.store.triggers.get(id) !== undefined)
+      const out = this.splits.prune(tickets, id => this.store.triggers.atOf(id) !== undefined)
       if (out.parentsRemoved > 0 || out.cleanupsRemoved > 0) this.d.logger.info('superagent: split journal retention: pruned %d parent(s), %d released cleanup(s)', out.parentsRemoved, out.cleanupsRemoved)
     } catch (error) { this.d.logger.warn('superagent: split journal retention skipped: %s', String(error)) }
   }

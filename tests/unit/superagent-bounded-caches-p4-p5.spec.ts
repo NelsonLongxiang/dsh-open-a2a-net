@@ -175,7 +175,7 @@ describe('#990 P4: SplitBook.prune() and stateRetentionTick() integration', () =
   })
 })
 
-describe('#990 P5: bounded host metadata maps & MemberSessionResetRunner retired-session pruning', () => {
+describe('#990 P5: bounded host metadata maps & the MemberSessionResetRunner reset history cap', () => {
   it('trims refusalCounts, modelResults, servedPeerGrants, and piPins in the pass while protecting live sessions, refs and busy seats', () => {
     const home = mkdtempSync(join(tmpdir(), 'gh990-p5-host-'))
     const host = new SuperagentHost({

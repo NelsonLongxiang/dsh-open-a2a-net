@@ -1065,15 +1065,15 @@ export type MemberSessionResetSweepResult =
   | { readonly ran: false; readonly outcome: 'skipped' | 'idle' | 'degraded-stopped'; readonly reason: string }
   | { readonly ran: true; readonly outcome: 'succeeded' | 'degraded'; readonly record: MemberSessionResetRecord }
 
+/** #990 P5: upper bound on per-session reset history entries kept in memory and persisted state. */
+export const RESET_SESSION_HISTORY_CAP = 512
+
 /**
  * #990 Slice 2 runner: executes at most one eligible member-session reset per sweep with single-flight locking,
  * per-session cooldown tracking, and persistent state across process restarts.
  * On ANY failure (missing/old plugin, preflight, goal snapshot, reset, rematerialize, goal recreate, readback,
  * or corrupt/unwritable state file), latches degraded state immediately and NEVER retries automatically.
  */
-/** #990 P5: upper bound on per-session reset history entries kept in memory and persisted state. */
-export const RESET_SESSION_HISTORY_CAP = 512
-
 export class MemberSessionResetRunner {
   private inFlightSessionId: string | null = null
   private degraded = false
