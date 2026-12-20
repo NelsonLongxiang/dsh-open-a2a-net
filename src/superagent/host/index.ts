@@ -2470,7 +2470,10 @@ export class SuperagentHost {
     return `The team's members: ${rows.join('; ') || '(none)'}. Copy the intended full id into member (split: parts[].member), then retry and follow the returned reason.`
   }
 
-  /** A member by its session id, the first eight of it, or its name; undefined when none matches, or more than one. */
+  /**
+   * A member by its session id, the first eight of it, the short id its label shows (`import-<8hex>` for an imported session,
+   * as `id8` in src/index.ts), or its name; undefined when none matches, or more than one.
+   */
   resolveMember(value: string): string | undefined {
     const wanted = value.trim().toLowerCase(), parts = wanted.split('/')
     // #921 handles are dispatch aliases, not aliases for the peer channel's shared selector.
@@ -2485,10 +2488,15 @@ export class SuperagentHost {
     const wanted = value.trim().toLowerCase()
     const matches = members.filter(id => {
       const short = id.replace(/^session-/, '')
+      // Review of #1553 (B1): the short id the team label shows, so an imported member answers to `import-<8hex>` as well as
+      // to its first eight characters; two imported members whose first eight characters agree are told apart by it.
+      const imported = /^import-([0-9a-fA-F]+)/.exec(short)
+      const labelShort = imported !== null ? `import-${imported[1]!.slice(0, 8)}` : short.slice(0, 8)
       // The raw name still matches, and so does the name as shown (the router only ever sees that one); two members that
       // read the same either way match together, so neither is picked. A name cleaned to nothing is reached by its id.
       const raw = this.memberName(id), shown = cleanName(raw)
-      return id.toLowerCase() === wanted || short.toLowerCase() === wanted || short.slice(0, 8).toLowerCase() === wanted || raw.toLowerCase() === wanted || (shown !== undefined && shown.toLowerCase() === wanted)
+      return id.toLowerCase() === wanted || short.toLowerCase() === wanted || short.slice(0, 8).toLowerCase() === wanted || labelShort.toLowerCase() === wanted
+        || raw.toLowerCase() === wanted || (shown !== undefined && shown.toLowerCase() === wanted)
     })
     return matches.length === 1 ? matches[0] : undefined
   }

@@ -329,6 +329,17 @@ export interface SuperagentPane {
   focusDecision(cardId: string): void
 }
 
+/**
+ * The short id the host shows a session (`id8`): the first 8 characters after `session-`, and for an imported session
+ * `import-` and the first 8 hex of its id, so two imports are told apart and the label matches what the wake exclude
+ * list takes (#1552).
+ */
+export function shortSessionId(id: string): string {
+  const bare = id.replace(/^session-/, '')
+  const imported = /^import-([0-9a-fA-F]+)/.exec(bare)
+  return imported !== null ? `import-${imported[1]!.slice(0, 8)}` : bare.slice(0, 8)
+}
+
 export function createSuperagentPane(deps: SuperagentPaneDeps): SuperagentPane {
   const root = el('section', 'wb-pane wb-sa')
   const nav = el('div', 'wb-filters wb-sa-nav')
@@ -529,7 +540,7 @@ export function createSuperagentPane(deps: SuperagentPaneDeps): SuperagentPane {
 
   function sessionName(id: string): string {
     const row = sessions.find(s => s.id === id)
-    return row?.name !== undefined && row.name !== '' ? `${row.name}（${id.replace(/^session-/, '').slice(0, 8)}）` : id
+    return row?.name !== undefined && row.name !== '' ? `${row.name}（${shortSessionId(id)}）` : id
   }
 
   const recoveryForms = new Map<string, ReturnType<typeof createSenderRecovery>>()

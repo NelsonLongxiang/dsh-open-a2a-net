@@ -1,5 +1,6 @@
-import { mkdtempSync, mkdirSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { mkdtempSync } from '../temp-dirs.ts'
 import { Context, Service } from '@deepseek-ai/cordis'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
@@ -28,10 +29,9 @@ class FakeAgentsService extends Service {
   get(): Agent | undefined { return undefined }
 }
 
+/** A host home the temp-dir allocator owns and removes after the file (#1552). */
 function tmpHome(): string {
-  const parent = join(process.cwd(), 'tmp')
-  mkdirSync(parent, { recursive: true })
-  return mkdtempSync(join(parent, 'dsh-a2a-admission-'))
+  return mkdtempSync(join(tmpdir(), 'dsh-a2a-admission-'))
 }
 
 /** One config row with the owner key set: a keyed host is the deployment in #1450. */

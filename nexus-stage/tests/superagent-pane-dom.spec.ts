@@ -4,7 +4,7 @@
  * tickets, the team (pinned keys included) and the settings follow. Records are data: textContent only.
  */
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
-import { createSuperagentPane, personTickets, problemsOf, stageLabel, type SaState, type SaTicket } from '../src/wb-superagent.ts'
+import { createSuperagentPane, personTickets, problemsOf, shortSessionId, stageLabel, type SaState, type SaTicket } from '../src/wb-superagent.ts'
 import { createWorkbench } from '../src/workbench.ts'
 
 const NOW = Date.parse('2026-11-07T12:00:00Z')
@@ -247,6 +247,19 @@ describe('team tab', () => {
     // Design v5 (D4): the team this host serves shows its canvas id.
     pane.update({ ...state(), settings: { ...state().settings, serves: { url: 'https://team.example.invalid', key: 'MCowBQYDK2VwAyEAabcdefghijklmnopqrstuvwxyz0123456789', members: [M], team: 'alpha/canvas/team@0123abcd' } } }, sessions, NOW + 61_000)
     expect(text(pane.root)).toContain('alpha/canvas/team@0123abcd')
+  })
+
+  it('labels a seat by the short id the host shows, an imported session by import- and its 8 hex (#1552)', () => {
+    expect(shortSessionId('session-c2222222cccc3333')).toBe('c2222222')
+    expect(shortSessionId('2d98ac34-1111-4222-8333-444444444444')).toBe('2d98ac34')
+    expect(shortSessionId('import-0123abcd-4444-4555-8666-777777777777')).toBe('import-0123abcd')
+    expect(shortSessionId('session-import-0123abcdef99')).toBe('import-0123abcd')
+    const I = 'import-c3333333-cccc-4333-8333-333333333333'
+    const { pane } = mount()
+    const queued = ticket('t-imported', { priority: 'priority', stage: { stage: 'working', action: 'queued' } })
+    pane.update(state({ tickets: [queued], executor: { bindings: [], queued: [{ ticketId: 't-imported', designated: I }] } }), [...sessions, { id: I, name: '导入会话', joined: true }], NOW)
+    pane.select('tickets')
+    expect(text(pane.root.querySelector('[data-ticket="t-imported"]')!)).toContain('指定席位导入会话（import-c3333333）')
   })
 
   it('marks priority and the designated seat on the queue and the ticket card, with nothing to press (#965)', () => {

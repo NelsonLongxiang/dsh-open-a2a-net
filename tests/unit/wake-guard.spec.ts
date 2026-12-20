@@ -179,6 +179,15 @@ describe('#990 wake-guard pure admission & WakeCoordinator', () => {
     expect(isSessionWakeExcluded(id, ['b1111111'])).toBe(true)
     expect(isSessionWakeExcluded(id, ['  B1111111 '])).toBe(true)
     expect(isSessionWakeExcluded(id, ['bbbb2222', 'sessionb'])).toBe(false)
+    // Review of #1545, nit 3: a short id that is not 8 hex is no entry, so `schedule` names no `session-schedule-…`.
+    expect(isSessionWakeExcluded(`session-schedule-${'ab'.repeat(32)}`, ['schedule'])).toBe(false)
+    expect(isWakeExcludedSession(`session-schedule-${'ab'.repeat(32)}`, ['schedule'])).toBe(false)
+    // #1552: the short id is the first 8 characters, as `id8` shows them; a separator among them leaves none to name.
+    for (const [session, entry] of [['dead-beef-session-0123abcd-1111-4222-8333-444444444444', 'deadbeef'], ['session-0123-abcd-ef01-2345', '0123abcd']] as const) {
+      expect(isSessionWakeExcluded(session, [entry]), session).toBe(false)
+      expect(isWakeExcludedSession(session, [entry]), session).toBe(false)
+      expect(isSessionWakeExcluded(session, [session])).toBe(true)
+    }
     const imported = 'session-import-0123abcdef99'
     expect(isSessionWakeExcluded(imported, ['import-0123abcd'])).toBe(true)
     expect(isSessionWakeExcluded(imported, ['0123abcd'])).toBe(true)
@@ -190,6 +199,16 @@ describe('#990 wake-guard pure admission & WakeCoordinator', () => {
       expect(checkWakeAdmission({ sessionId: id, path, config: { excludeSessions: ['b1111111'] }, logSizeBytes: 1 * MIB, rssBytes: 100 * MIB }))
         .toMatchObject({ allow: false, reason: 'excluded', action: 'skip' })
     }
+  })
+
+  it('matches an upper-case session id by its short id written in either case (review of #1553, N1)', () => {
+    for (const id of ['session-2D98AC34-1111-4222-8333-444444444444', '2D98AC34-1111-4222-8333-444444444444']) {
+      expect(isSessionWakeExcluded(id, ['2d98ac34']), id).toBe(true)
+      expect(isWakeExcludedSession(id, ['2D98AC34']), id).toBe(true)
+    }
+    const imported = 'import-0123ABCD-4444-4555-8666-777777777777'
+    expect(isSessionWakeExcluded(imported, ['0123abcd'])).toBe(true)
+    expect(isSessionWakeExcluded(imported, ['import-0123abcd'])).toBe(true)
   })
 
   it('matches per-session exclude by exact full ID or 8-hex short prefix', () => {
