@@ -375,6 +375,8 @@ export class SuperagentHost {
   private releaseTimer: (() => void) | undefined
   /** The router's latest failed turn (its model refused: a quota, an outage), until it decides again. In memory only. */
   private routerFailure: { at: string; error: string } | undefined
+  /** A split left out of team health is logged once per root and error, not on every look (review of #1534, round two). */
+  private readonly conflictRowsLeftOut = new Set<string>()
   /** The A2A executor (PR-C1): the owner's fixed member pool, one worker slot each. */
   readonly executor: MemberExecutor
   /** #983 one exact-receiver delivery shared by report and subsequent dispatch. */
@@ -8357,14 +8359,25 @@ export class SuperagentHost {
         const parent = this.successfulDeliverySplit(root)
         const group = parent === undefined || this.deliverables.integration(root) !== undefined || this.deliveryResultSettled(parent) ? undefined : this.acceptedDeliveryGroup(root)
         if (parent === undefined || group === undefined) continue
-        // A split has six parts at most: an item clipped to 80, 40 and 30 characters keeps every member named, and with the
-        // title clipped to 200 the card stays under QUESTION_MAX.
-        const detail = group.map(p => `${clip(p.input.result, 80)} → ${clip(p.input.to, 40)}（${clip(this.displayName(p.memberSession), 30)}）`).join('; ')
+        // A part that follows a pull request declares again on each ready report (review of #1534, round two, B2). The row lists
+        // each declaration once, keyed as `declarationConflict` keys them, each part's latest first, and six at most, the most
+        // parts a split has, with how many more there are: each item clipped to 80, 40 and 30 characters and the title to 200
+        // keep the card under QUESTION_MAX.
+        const latest = new Map(group.map(p => [p.reportingTicket, p] as const))
+        const items = [...new Map([...latest.values(), ...group].map(p => [JSON.stringify([p.input.result, p.input.to, p.memberSession]), p] as const)).values()]
+        const detail = items.slice(0, 6).map(p => `${clip(p.input.result, 80)} → ${clip(p.input.to, 40)}（${clip(this.displayName(p.memberSession), 30)}）`).join('; ')
+          + (items.length > 6 ? `; … (+${String(items.length - 6)})` : '')
         const ended = parent.ended === undefined ? Number.NaN : Date.parse(parent.ended.at)
-        const archiveAt = keepDays !== undefined && keepDays > 0 && Number.isFinite(ended) ? new Date(ended + keepDays * 86_400_000).toISOString() : undefined
+        const archive = keepDays !== undefined && keepDays > 0 ? new Date(ended + keepDays * 86_400_000) : undefined
+        // A keep time past what a date holds archives nothing in practice: the row says nothing of an archive, as with 0.
+        const archiveAt = archive !== undefined && Number.isFinite(archive.getTime()) ? archive.toISOString() : undefined
         out.push({ code: 'deliverable-conflict', ticketId: root, title: clip(parent.title, 200), detail, ...(archiveAt !== undefined ? { archiveAt } : {}) })
       } catch (error) {
-        this.d.logger.warn('superagent: split %s left out of team health: %s', root, String(error))
+        const key = `${root}\n${String(error)}`
+        if (!this.conflictRowsLeftOut.has(key)) {
+          this.conflictRowsLeftOut.add(key)
+          this.d.logger.warn('superagent: split %s left out of team health: %s', root, String(error))
+        }
       }
     }
     // T8: a decision card the market refused (or this host could not shape for it) stays visible: one problem per team and card.

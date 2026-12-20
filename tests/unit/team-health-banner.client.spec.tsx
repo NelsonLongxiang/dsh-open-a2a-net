@@ -110,7 +110,23 @@ describe('the health banner', () => {
   it('#1510: says the parts of a split declared deliverables that differ, and the router integrates them', async () => {
     serve([{ code: 'deliverable-conflict', team: 'ops', ticketId: 'aedfbf365a61', title: '文档与审校', detail: 'manual.md → requester（member）; review.md → reviewer（member-two）', archiveAt: '2026-11-27T00:00:00.002Z' }])
     render(<TeamHealthBanner t={t} />)
-    expect(await screen.findByText(/ops：The parts of split ticket “文档与审校” declared deliverables that differ in result, recipient or member \(manual\.md → requester（member）; review\.md → reviewer（member-two）\): the router integrates them by sending the final result with superagent_reply, with this ticket's ticket_id and the integrated deliverable, and the deliverables table records it when every part came from one member\. Do it before state retention archives the parent with its parts, from about 2026-11-27 00:00 UTC \(superagentStateKeepDays, 2 days by default, after the parent ended\)/)).toBeTruthy()
+    expect(await screen.findByText('ops：The parts of split ticket “文档与审校” declared deliverables that differ in result, recipient or member (manual.md → requester（member）; review.md → reviewer（member-two）): '
+      + 'the router integrates them by sending the final result with superagent_reply (purpose result, with this ticket\'s ticket_id and the integrated deliverable), and the deliverables table records it when every part came from one member. '
+      + 'The router has to integrate them before state retention archives the parent, from about 2026-11-27 00:00 UTC (superagentStateKeepDays, 2 days by default, after the parent ended)')).toBeTruthy()
+  })
+  it('#1534: says it in Chinese with the archive time, says nothing of an archive when none comes, and shows whole items', async () => {
+    const translate = ((key: string, values?: Record<string, string>) => Object.entries(values ?? {}).reduce((text, [name, value]) => text.replace('{'+name+'}', value), (zh as Record<string, string>)[key] ?? key)) as never
+    const items = ['a', 'b', 'c'].map(c => `${c.repeat(100)} → owner（member）`)
+    serve([
+      { code: 'deliverable-conflict', team: 'ops', ticketId: 'aedfbf365a61', title: '文档与审校', detail: 'manual.md → requester（member）; review.md → reviewer（member-two）', archiveAt: '2026-11-27T00:00:00.002Z' },
+      { code: 'deliverable-conflict', team: 'docs', ticketId: 'bedfbf365a61', title: '附录', detail: items.join('; ') },
+    ])
+    render(<TeamHealthBanner t={translate} />)
+    const said = '要总工整合：总工用 superagent_reply 发最终结果（purpose 为 result，带这张工单的 ticket_id 和整合后的 deliverable）；各子单出自同一成员时，交付表记下整合后的交付'
+    expect(await screen.findByText('ops：拆分工单「文档与审校」的各子单声明的交付在结果、收件方或成员上不一致（manual.md → requester（member）; review.md → reviewer（member-two）），'
+      + `${said}。父单结束满保留期（superagentStateKeepDays，默认 2 天）后会归档，约 2026-11-27 00:00 UTC 起，整合要在这之前做`)).toBeTruthy()
+    // Two whole items fit in 240 characters; the third is marked, not cut in the middle. The card carries it.
+    expect(screen.getByText(`docs：拆分工单「附录」的各子单声明的交付在结果、收件方或成员上不一致（${items[0]}; ${items[1]}; …），${said}`)).toBeTruthy()
   })
   it('says how many tickets are queued and what they wait for', async () => {
     serve([{ code: 'tickets-queued', team: 'ops', reason: 'member-busy', session: 'session-a0000000aaaa', count: 3, minutes: 90, title: 'R1 整改' }, { code: 'tickets-queued', team: 'ops', reason: 'no-repo-member', repo: 'acme/widgets', count: 1, minutes: 70, title: '修文档' }])

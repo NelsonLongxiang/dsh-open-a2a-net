@@ -181,7 +181,7 @@ export const problemText = (problem: HealthProblem): string =>
   : problem.code === 'session-orphan-stop' ? `成员会话 ${whoOf(problem)} 上一次停下是孤儿停（没做完，也没登记任何会叫它回来的东西）；工单「${problem.title ?? problem.ticketId ?? ''}」`
   : problem.code === 'session-no-selfcheck' ? `成员会话 ${whoOf(problem)} 持单 ${String(problem.minutes ?? 0)} 分钟，一条收尾自查记录都没有（可能出错、中断或没加载）；工单「${problem.title ?? problem.ticketId ?? ''}」`
   : problem.code === 'deliverable-conflict' ? `拆分工单「${problem.title ?? problem.ticketId ?? ''}」的各子单声明的交付在结果、收件方或成员上不一致（${problem.detail ?? ''}），要总工整合：总工用 superagent_reply 发最终结果（purpose 为 result，带这张工单的 ticket_id 和整合后的 deliverable）；各子单出自同一成员时，交付表记下整合后的交付`
-    + (problem.archiveAt === undefined ? '' : `。父单结束满保留期（superagentStateKeepDays，默认 2 天）后会连同子单归档，约 ${problem.archiveAt.slice(0, 16).replace('T', ' ')} UTC 起，整合要在这之前做`)
+    + (problem.archiveAt === undefined ? '' : `。父单结束满保留期（superagentStateKeepDays，默认 2 天）后会归档，约 ${problem.archiveAt.slice(0, 16).replace('T', ' ')} UTC 起，整合要在这之前做`)
   : problem.ticketId !== undefined ? `工单 ${problem.ticketId} 很久没有动静`
   : `问题 ${problem.code}`
 

@@ -56,7 +56,14 @@ export function healthLine(row: HealthRow, t: PropsLocale<'a2aNet'>['t']): strin
   if (row.code === 'ticket-quiet') return team + t('team.healthQuiet', { title: row.title ?? row.ticketId ?? '', minutes: String(row.minutes ?? 0) })
   if (row.code === 'deliverable-conflict') {
     const archive = row.archiveAt === undefined ? '' : t('team.healthDeliverableConflictArchive', { at: `${row.archiveAt.slice(0, 16).replace('T', ' ')} UTC` })
-    return team + t('team.healthDeliverableConflict', { title: row.title ?? row.ticketId ?? '', detail: (row.detail ?? '').slice(0, 240), archive })
+    // The banner shows whole items, up to 240 characters, and marks the rest; the card carries them all (review of #1534).
+    const items = (row.detail ?? '').split('; ')
+    let detail = items[0]!.slice(0, 240)
+    for (const item of items.slice(1)) {
+      if (detail.length + 2 + item.length > 240) { detail += '; …'; break }
+      detail += `; ${item}`
+    }
+    return team + t('team.healthDeliverableConflict', { title: row.title ?? row.ticketId ?? '', detail, archive })
   }
   if (row.code === 'tickets-queued') {
     const session = who, repo = row.repo ?? ''

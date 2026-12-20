@@ -12,16 +12,23 @@ const REVIEW = { result: 'review.md', to: 'reviewer' }
 
 type Declared = { result: string; to: string }
 /**
- * A split whose parts have all reported ready: two parts, the first declaring `first`, the second `second` (none when
- * undefined), and a third part by `member-three` declaring `third` when given; state retention keeps `keepDays` days.
+ * One part of a split: its member, and what its ready reports declare (nothing when undefined). A list makes one ready
+ * report per entry while the part follows a pull request, as a part does until its pull request ends: each report declares
+ * again (review of #1534, round two, B2).
  */
-async function reportedSplit(prefix: string, second: Declared | undefined, opts: { first?: Declared; third?: Declared; keepDays?: number; title?: string; names?: Record<string, string> } = {}) {
+type Part = { member: string; declared?: Declared | readonly Declared[] }
+
+/**
+ * A split whose parts have all reported ready, on a host whose state retention keeps `keepDays` days. `again` splits another
+ * request on the same host the same way.
+ */
+async function splitOf(prefix: string, parts: readonly Part[], opts: { keepDays?: number; title?: string; names?: Record<string, string> } = {}) {
   const { splitRequest } = await import('../../src/superagent/host/tools.ts')
   const clock = { at: Date.parse('2026-11-25T00:00:00.000Z') }
   let tick = 0
   const told: Array<{ session: string; text: string }> = []
   const warned: string[] = []
-  const local = ['router', 'member', 'member-two', ...(opts.third !== undefined ? ['member-three'] : []), 'observer']
+  const local = ['router', ...new Set(parts.map(p => p.member)), 'observer']
   const h = new SuperagentHost({ home: mkdtempSync(join(tmpdir(), prefix)), canvasTeam: (name: string) => name === 'team' ? { local, remote: [] } : undefined,
     presetOf: (id: string) => id === 'observer' ? 'superagent-observer' : id === 'router' ? 'superagent-router' : 'superagent-member',
     canvasLabel: () => 'Team Label', peerTeamAddress: () => 'fixture/canvas/team@01234567', logger: { info() {}, warn(...args: unknown[]) { warned.push(args.map(String).join(' ')) } },
@@ -31,32 +38,44 @@ async function reportedSplit(prefix: string, second: Declared | undefined, opts:
   cleanupBeforeTempDirs(() => h.stop())
   expect(h.saveSettings({ canvas: 'team', router: 'router' }, () => true)).toMatchObject({ ok: true })
   h.start()
-  const asked = h.request('请分成两项：甲写文档；乙写审校说明') as { triggerId: string }
-  h.pass()
-  const split = splitRequest(h, { trigger_id: asked.triggerId, title: opts.title ?? '文档与审校', scope: '文档与审校', reason: 'r', rules: ['deps'], asked: '请分成两项',
-    parts: [{ title: '甲：文档', scope: '写文档', member: 'member' }, { title: '乙：审校', scope: '写审校说明', member: 'member-two' },
-      ...(opts.third !== undefined ? [{ title: '丙：附录', scope: '写附录', member: 'member-three' }] : [])] }) as { ok: boolean; ticket_id: string; parts: string[] }
-  expect(split.ok).toBe(true)
-  const parent = split.ticket_id, [first, next, last] = split.parts as [string, string, string | undefined]
-  await vi.waitFor(() => {
-    expect(h.executor.bindingFor('member', first)).toBeDefined()
-    expect(h.executor.bindingFor('member-two', next)).toBeDefined()
-    if (last !== undefined) expect(h.executor.bindingFor('member-three', last)).toBeDefined()
-  })
-  expect(h.report('member', { state: 'ready', summary: 'member final', deliverable: opts.first ?? MANUAL }, first)).toMatchObject({ ok: true, deliveryPending: true })
-  h.pass()
-  expect(h.report('member-two', { state: 'ready', summary: 'member-two final', ...(second !== undefined ? { deliverable: second } : {}) }, next)).toMatchObject({ ok: true })
-  h.pass()
-  if (last !== undefined) {
-    expect(h.report('member-three', { state: 'ready', summary: 'member-three final', deliverable: opts.third }, last)).toMatchObject({ ok: true })
+  const again = async (list: readonly Part[], title = opts.title ?? '文档与审校') => {
+    const asked = h.request('请分成几项：各写一部分') as { triggerId: string }
     h.pass()
+    const split = splitRequest(h, { trigger_id: asked.triggerId, title, scope: title, reason: 'r', rules: ['deps'], asked: '请分成几项',
+      parts: list.map((p, i) => ({ title: `part ${String(i + 1)}`, scope: `scope ${String(i + 1)}`, member: p.member })) }) as { ok: boolean; ticket_id: string; parts: string[] }
+    expect(split.ok).toBe(true)
+    for (const [i, p] of list.entries()) {
+      const id = split.parts[i]!
+      await vi.waitFor(() => { expect(h.executor.bindingFor(p.member, id)).toBeDefined() })
+      const declared = p.declared === undefined ? [undefined] : Array.isArray(p.declared) ? p.declared : [p.declared as Declared]
+      const pr = { source: 'github', id: `fixture/widgets/pull/${id}` }
+      if (declared.length > 1) h.engine.bindThread(id, pr as never, true)
+      for (const deliverable of declared) {
+        expect(h.report(p.member, { state: 'ready', summary: `${p.member} final`, ...(deliverable !== undefined ? { deliverable } : {}) }, id)).toMatchObject({ ok: true })
+        h.pass()
+      }
+      if (declared.length > 1) {
+        h.engine.threadClosed(pr as never, 'merged', new Date(clock.at + tick++).toISOString())
+        h.pass()
+      }
+    }
+    expect(h.store.tickets.get(split.ticket_id)?.ended?.outcome).toBe('completed')
+    return { parent: split.ticket_id, ids: split.parts }
   }
-  expect(h.store.tickets.get(parent)?.ended?.outcome).toBe('completed')
+  const { parent, ids } = await again(parts)
   const rows = (): HealthProblem[] => h.health().filter(p => p.code === 'deliverable-conflict')
   const look = (): void => { (h as unknown as { healthReminders: { tick(p: readonly HealthProblem[], at: number): void } }).healthReminders.tick(h.health().filter(p => p.code !== 'ticket-orphaned'), clock.at) }
   const retain = (): void => { (h as unknown as { stateRetentionTick: () => void }).stateRetentionTick() }
-  return { h, clock, told, warned, parent, first, next, rows, look, retain }
+  const ownerCards = () => h.decisionCards().filter(c => c.source === 'health' && String(c.question).includes('拆分工单'))
+  return { h, clock, told, warned, parent, ids, first: ids[0]!, next: ids[1]!, rows, look, retain, ownerCards, again }
 }
+
+/**
+ * Two parts, by `member` declaring `first` (manual.md by default) and by `member-two` declaring `second` (nothing when
+ * undefined), and a third by `member-three` declaring `third` when given.
+ */
+const reportedSplit = (prefix: string, second: Declared | undefined, opts: { first?: Declared; third?: Declared; keepDays?: number; title?: string; names?: Record<string, string> } = {}) =>
+  splitOf(prefix, [{ member: 'member', declared: opts.first ?? MANUAL }, { member: 'member-two', declared: second }, ...(opts.third !== undefined ? [{ member: 'member-three', declared: opts.third }] : [])], opts)
 
 describe('#1510 item 3: a split conflict the router has not integrated is on team health', () => {
   it('names the split, each declared deliverable with its member, and when retention archives the parent, in the words the observer and the owner read', async () => {
@@ -68,7 +87,7 @@ describe('#1510 item 3: a split conflict the router has not integrated is on tea
     expect(rows).toEqual([{ code: 'deliverable-conflict', ticketId: s.parent, title: parent.title, detail: 'manual.md → requester（member）; review.md → reviewer（member-two）', archiveAt }])
     expect(problemText(rows[0]!)).toBe(`拆分工单「${parent.title}」的各子单声明的交付在结果、收件方或成员上不一致（manual.md → requester（member）; review.md → reviewer（member-two）），要总工整合：`
       + '总工用 superagent_reply 发最终结果（purpose 为 result，带这张工单的 ticket_id 和整合后的 deliverable）；各子单出自同一成员时，交付表记下整合后的交付'
-      + `。父单结束满保留期（superagentStateKeepDays，默认 2 天）后会连同子单归档，约 ${archiveAt.slice(0, 16).replace('T', ' ')} UTC 起，整合要在这之前做`)
+      + `。父单结束满保留期（superagentStateKeepDays，默认 2 天）后会归档，约 ${archiveAt.slice(0, 16).replace('T', ' ')} UTC 起，整合要在这之前做`)
   })
 
   it('names the members when only they differ: the same result and recipient from two members is a conflict (review of #1534, B1)', async () => {
@@ -77,40 +96,58 @@ describe('#1510 item 3: a split conflict the router has not integrated is on tea
     expect(s.rows()[0]!.detail).toBe('manual.md → requester（member）; manual.md → requester（member-two）')
   })
 
-  it('keeps the text within a decision card, so long declarations still reach the owner after the observer\'s hour (review of #1534, B2)', async () => {
-    const long = (c: string): Declared => ({ result: c.repeat(480), to: c.toUpperCase().repeat(180) })
-    const s = await reportedSplit('sa-conflict-health-long-', long('b'), { first: long('a'), third: long('c'), title: '长'.repeat(1500), names: { 'member-three': '名'.repeat(900) } })
-    const [row] = s.rows()
-    // Every member stays named however long the others' declarations are.
-    for (const member of ['member', 'member-two']) expect(row!.detail).toContain(`（${member}）`)
-    expect(row!.detail).toContain(`（${'名'.repeat(30)}…`)
-    // Each item is clipped (clip adds how many characters it left out).
-    expect(row!.detail!.length).toBeLessThan(800)
+  it('keeps the text within a decision card, so long declarations still reach the owner after the observer\'s hour: six items at most, each part\'s latest first, and how many more (review of #1534, B2 and round two)', async () => {
+    // Six parts, every declaration and name at its limit; the first three parts declare again with another result while they
+    // follow a pull request, so there are nine declarations.
+    const long = (c: string): Declared => ({ result: c.repeat(500), to: c.toUpperCase().repeat(200) })
+    const members = ['member', 'member-two', 'member-three', 'member-four', 'member-five', 'member-six']
+    const parts = members.map((member, i): Part => ({ member, declared: i < 3 ? [long('abcdef'[2 * i]!), long('abcdef'[2 * i + 1]!)] : long('ghi'[i - 3]!) }))
+    const s = await splitOf('sa-conflict-health-long-', parts, { title: '长'.repeat(1500), names: Object.fromEntries(members.map(m => [m, '名'.repeat(900)])) })
+    const items = s.rows()[0]!.detail!.split('; ')
+    // Each part's latest declaration, each item clipped (clip adds how many characters it left out), then how many more.
+    expect(items.map(item => item[0])).toEqual(['b', 'd', 'f', 'g', 'h', 'i', '…'])
+    for (const item of items.slice(0, 6)) {
+      expect(item).toMatch(/^([a-i])\1{79}… \(420 more characters\) → ([A-I])\2{39}… \(160 more characters\)（/)
+      expect(item.endsWith(`（${'名'.repeat(30)}… (90 more characters)）`)).toBe(true)
+    }
+    expect(items[6]).toBe('… (+3)')
     s.look()
     expect(s.told.filter(m => m.session === 'observer' && m.text.includes('拆分工单'))).toHaveLength(1)
     s.clock.at += 61 * 60_000
     s.look()
-    const cards = s.h.decisionCards().filter(c => c.source === 'health' && String(c.question).includes('拆分工单'))
+    const cards = s.ownerCards()
     expect(cards).toHaveLength(1)
     expect(String(cards[0]!.question)).toContain('（观察者一小时内没有处理）')
   })
 
-  it('says nothing of an archive when state retention does not run (superagentStateKeepDays 0), since none comes (review of #1534, B3)', async () => {
-    const s = await reportedSplit('sa-conflict-health-keep-all-', REVIEW, { keepDays: 0 })
+  it('lists a declaration once when a part declares it again on each ready report while it follows a pull request (review of #1534, round two, B2)', async () => {
+    const pr41 = { result: 'PR #41', to: 'owner' }
+    const s = await splitOf('sa-conflict-health-again-', [{ member: 'member', declared: [pr41, pr41, pr41] }, { member: 'member-two', declared: { result: 'PR #42', to: 'owner' } }])
+    expect(s.h.deliverables.pendingFor(s.parent)).toHaveLength(4)
+    expect(s.rows()[0]!.detail).toBe('PR #41 → owner（member）; PR #42 → owner（member-two）')
+  })
+
+  it.each([0, 1e9])('says nothing of an archive when state retention does not run (superagentStateKeepDays 0) or its time is past what a date holds (%s), since none comes (review of #1534, B3)', async keepDays => {
+    const s = await reportedSplit('sa-conflict-health-keep-all-', REVIEW, { keepDays })
     const [row] = s.rows()
     expect(row).toBeDefined()
     expect(row!.archiveAt).toBeUndefined()
     expect(problemText(row!)).not.toContain('归档')
+    expect(s.warned.filter(w => w.includes('left out of team health'))).toEqual([])
   })
 
-  it('leaves out a split whose ancestry cannot be read, not the rest of the team\'s health, and says why in the log (review of #1534, S2)', async () => {
+  it('leaves out a split whose ancestry cannot be read, not the rest of the team\'s health nor another split\'s row, and says why in the log once (review of #1534, S2 and round two)', async () => {
     const s = await reportedSplit('sa-conflict-health-damaged-', REVIEW)
-    const root = vi.spyOn(s.h as unknown as { deliveryRoot: (id: string) => string }, 'deliveryRoot').mockImplementation(() => { throw new Error('split ancestry cycle') })
+    const other = await s.again([{ member: 'member', declared: { result: 'appendix.md', to: 'owner' } }, { member: 'member-two', declared: { result: 'index.md', to: 'owner' } }], '附录与索引')
+    expect(s.rows().map(r => r.ticketId)).toEqual([s.parent, other.parent])
+    const host = s.h as unknown as { deliveryRoot: (id: string) => string }
+    const original = host.deliveryRoot.bind(s.h)
+    const root = vi.spyOn(host, 'deliveryRoot').mockImplementation((id: string) => { if (s.ids.includes(id)) throw new Error('split ancestry cycle'); return original(id) })
     expect(() => s.h.health()).not.toThrow()
-    expect(s.rows()).toEqual([])
-    expect(s.warned.some(w => w.includes(s.parent) && w.includes('split ancestry cycle'))).toBe(true)
+    expect(s.rows().map(r => r.ticketId)).toEqual([other.parent])
+    expect(s.warned.filter(w => w.includes(s.parent) && w.includes('split ancestry cycle'))).toHaveLength(1)
     root.mockRestore()
-    expect(s.rows()).toHaveLength(1)
+    expect(s.rows()).toHaveLength(2)
   })
 
   it('goes once the router integrates the declarations', async () => {
@@ -119,8 +156,8 @@ describe('#1510 item 3: a split conflict the router has not integrated is on tea
     expect(s.h.integrateDeliveryResult('router', s.parent, { result: 'combined.md', to: 'owner' }, 'Integrated manual and review')).toMatchObject({ ok: true })
     expect(s.h.deliverables.integration(s.parent)).toBeDefined()
     expect(s.rows()).toEqual([])
-    // An A2A request's integrated result waits for the task to be answered; the declarations stay pending until then, but the
-    // router has integrated them and the row stays gone.
+    // The parts came from two members, so the table records no integrated deliverable and the declarations stay pending and in
+    // conflict (`member-attribution-pending`). Even before the formal result is settled, the router's integration keeps the row gone.
     const unsettled = vi.spyOn(s.h as unknown as { deliveryResultSettled: (parent: unknown) => boolean }, 'deliveryResultSettled').mockReturnValue(false)
     expect(s.h.deliverables.conflicts()).toEqual([{ deliverableId: s.parent, code: 'declaration-conflict' }])
     expect(s.rows()).toEqual([])
