@@ -129,9 +129,11 @@ export class SplitBook {
    * (e.g. archived by state retention), and prune released cleanup journals whose parent and
    * children are likewise gone, and whose trigger is too: a released journal is what answers a
    * repeat of its split call (#1008). Fail-closed: unreleased cleanups and any split with at least
-   * one live ticket are never dropped (the host first releases a cleanup nothing reaches, #1510).
+   * one live ticket are never dropped (the host first releases a cleanup nothing reaches, #1510), nor is
+   * a released journal one of whose part requests still waits (review of #1539, S1). `waiting` says
+   * which do; it has no default, so each caller states it (review of #1547, N2).
    */
-  prune(keepTicketIds: ReadonlySet<string>, liveTrigger: (triggerId: string) => boolean, waiting: (triggerId: string) => boolean = () => false): { readonly parentsRemoved: number; readonly cleanupsRemoved: number } {
+  prune(keepTicketIds: ReadonlySet<string>, liveTrigger: (triggerId: string) => boolean, waiting: (triggerId: string) => boolean): { readonly parentsRemoved: number; readonly cleanupsRemoved: number } {
     let parentsRemoved = 0
     let cleanupsRemoved = 0
     for (const [parent, record] of Object.entries(this.parents)) {
