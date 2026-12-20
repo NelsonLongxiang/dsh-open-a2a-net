@@ -6,7 +6,7 @@ import { useEffect, useState } from 'react'
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
 import styles from './TeamRequestTab.module.css'
 
-export interface HealthRow { readonly code: string; readonly team: string; readonly session?: string; readonly name?: string; readonly title?: string; readonly ticketId?: string; readonly minutes?: number; readonly detail?: string; readonly reason?: string; readonly repo?: string; readonly count?: number }
+export interface HealthRow { readonly code: string; readonly team: string; readonly session?: string; readonly name?: string; readonly title?: string; readonly ticketId?: string; readonly minutes?: number; readonly detail?: string; readonly reason?: string; readonly repo?: string; readonly count?: number; readonly archiveAt?: string }
 
 const POLL_MS = 30_000
 
@@ -54,6 +54,10 @@ export function healthLine(row: HealthRow, t: PropsLocale<'a2aNet'>['t']): strin
   if (row.code === 'member-wake-held') return team + t('team.healthWakeHeld', { session: who, detail: (row.detail ?? '').slice(0, 120) })
   if (row.code === 'reply-undelivered') return team + t('team.healthReplyUndelivered', { session: cleanName(row.name) ?? (row.session?.startsWith('session-') ? row.session.slice(8, 16) : row.session ?? ''), count: String(row.count ?? 1) })
   if (row.code === 'ticket-quiet') return team + t('team.healthQuiet', { title: row.title ?? row.ticketId ?? '', minutes: String(row.minutes ?? 0) })
+  if (row.code === 'deliverable-conflict') {
+    const archive = row.archiveAt === undefined ? '' : t('team.healthDeliverableConflictArchive', { at: `${row.archiveAt.slice(0, 16).replace('T', ' ')} UTC` })
+    return team + t('team.healthDeliverableConflict', { title: row.title ?? row.ticketId ?? '', detail: (row.detail ?? '').slice(0, 240), archive })
+  }
   if (row.code === 'tickets-queued') {
     const session = who, repo = row.repo ?? ''
     const why = row.reason === 'member-busy' ? t('team.healthQueuedBusy', { session })

@@ -107,6 +107,11 @@ describe('the health banner', () => {
     // #1524: it says the guard checks again, not that the member wakes.
     expect(screen.getByText(/Once host memory falls the wake guard checks it again; a log too large to replay \(heap-expansion, log-too-large\) is still refused/)).toBeTruthy()
   })
+  it('#1510: says the parts of a split declared deliverables that differ, and the router integrates them', async () => {
+    serve([{ code: 'deliverable-conflict', team: 'ops', ticketId: 'aedfbf365a61', title: '文档与审校', detail: 'manual.md → requester（member）; review.md → reviewer（member-two）', archiveAt: '2026-11-27T00:00:00.002Z' }])
+    render(<TeamHealthBanner t={t} />)
+    expect(await screen.findByText(/ops：The parts of split ticket “文档与审校” declared deliverables that differ in result, recipient or member \(manual\.md → requester（member）; review\.md → reviewer（member-two）\): the router integrates them by sending the final result with superagent_reply, with this ticket's ticket_id and the integrated deliverable, and the deliverables table records it when every part came from one member\. Do it before state retention archives the parent with its parts, from about 2026-11-27 00:00 UTC \(superagentStateKeepDays, 2 days by default, after the parent ended\)/)).toBeTruthy()
+  })
   it('says how many tickets are queued and what they wait for', async () => {
     serve([{ code: 'tickets-queued', team: 'ops', reason: 'member-busy', session: 'session-a0000000aaaa', count: 3, minutes: 90, title: 'R1 整改' }, { code: 'tickets-queued', team: 'ops', reason: 'no-repo-member', repo: 'acme/widgets', count: 1, minutes: 70, title: '修文档' }])
     render(<TeamHealthBanner t={t} />)
