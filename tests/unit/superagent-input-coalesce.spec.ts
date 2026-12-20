@@ -104,11 +104,16 @@ describe('#1142 one untaken Input card per ticket in a member\'s queue', () => {
     // A running seat: an Input card goes only to its next turn, so a message steered into this turn holds nothing back.
     await f.followUp('second')
     await vi.waitFor(() => expect(f.inputCards()).toHaveLength(2))
+    // A message waits in its next-turn queue: the next card waits until that is taken in (review of #1577, round two).
+    queued = 1; steered = 0
+    await f.followUp('held')
+    expect(f.inputCards()).toHaveLength(2)
     // An idle seat (its stop kept its queue, or a message was inserted without waking it) is woken by the card and takes
     // its queue in order: the next card goes, also while the last one still waits there.
     busy = false; queued = 2; steered = 0
     await f.followUp('third')
     await vi.waitFor(() => expect(f.inputCards()).toHaveLength(3))
+    expect(f.inputCards()[2]).toContain('held')
     expect(f.inputCards()[2]).toContain('third')
     expect(f.ticket().undelivered).toEqual([])
   })

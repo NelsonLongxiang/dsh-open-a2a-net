@@ -36,7 +36,7 @@ export interface MemberExecutorDeps {
   readonly acceptingInput?: (member: string, input: TicketInput) => boolean
   /** The repository a member works in (`owner/name`), if the owner named one. */
   readonly repoOf: (member: string) => string | undefined
-  /** #1565: how many messages a loaded member's seat takes in ahead of a new card (none while it is idle: the card wakes it); undefined when that cannot be read. */
+  /** #1565: how many messages a loaded member's seat takes in ahead of a new card (none while it reads idle: the card wakes it, at once or once its maintenance ends); undefined when that cannot be read. */
   readonly queuedFor?: (member: string) => number | undefined
   /** #825 review: sessions a ticket must not go to (a ticket the owner took off a session on a credential card), even if named. */
   readonly excluded?: (ticketId: string) => readonly string[]
@@ -479,8 +479,8 @@ export class MemberExecutor implements Executor {
    * #1142: the causal number of the last Input card sent to each Assignment. While that card may still wait in the member's
    * queue, new Inputs stay undelivered and go out as one card once it is taken in, so a member's queue holds at most one
    * untaken Input card per ticket. #1565: a queue the host can read decides alone (nothing ahead of a new card: taken in;
-   * an idle seat's counts as nothing, since the card wakes it); one it cannot read, the member's claim (its last claim is
-   * causally older: not taken). Memory only: after a restart the first Input goes out as before.
+   * an idle seat's counts as nothing, since the card wakes it, after any maintenance); one it cannot read, the member's
+   * claim (its last claim is causally older: not taken). Memory only: after a restart the first Input goes out as before.
    */
   private readonly inputSentSeq = new Map<string, number>()
   /**
@@ -2500,8 +2500,9 @@ export class MemberExecutor implements Executor {
       // #1142: the last Input card is still in the member's queue: hold, and close the delivery chain as an empty pass would.
       // #1565: a queue the host can read decides alone: empty, the card was taken in, also when no read could be counted as
       // the member's claim; still waiting in a running seat, a claim of something else (the seat's own plan message) sends
-      // nothing more. An idle seat's queue counts as empty: the card wakes it, and it takes its queue in order (review of
-      // #1577, B1). Only a queue it cannot read leaves it to the member's claim.
+      // nothing more. An idle seat's queue counts as empty: the card wakes it (after any maintenance: see queuedFor in
+      // the host), and it takes its queue in order (review of #1577, B1). Only a queue it cannot read leaves it to the
+      // member's claim.
       const lastSent = this.inputSentSeq.get(assignment.id)
       const queued = lastSent !== undefined ? this.d.queuedFor?.(binding.member) : undefined
       if (lastSent !== undefined && (queued !== undefined ? queued !== 0 : (this.claimSeq.get(binding.member) ?? 0) < lastSent)) {

@@ -479,7 +479,9 @@ export class SuperagentHost {
       repoOf: member => this.settingsValue.repos[member],
       // #1565: what a loaded member's seat takes in ahead of a new card. A running seat: its next-turn queue (an Input card
       // goes only there; a steered message is taken in this turn). An idle one: nothing, since the card wakes it and it takes
-      // its queue in order (review of #1577, B1).
+      // its queue in order (review of #1577, B1). A seat in maintenance (a /compact, or while it loads) reads idle
+      // too, but its wake waits until that ends: each Input that comes meanwhile goes out as its own card, all taken in
+      // after, none lost (review of #1577, round two).
       queuedFor: member => { const waiting = this.d.seatQueues?.(member); return waiting === undefined ? undefined : this.d.sessionBusy?.(member) === false ? 0 : waiting.queued },
       excluded: ticketId => this.credentialExcluded(ticketId),
       accepting: (member, ticketId) => this.memberAccepting(member) || this.executor.ownerDesignated(ticketId, member) || this.executor.continuingAfterRestart(ticketId, member),
