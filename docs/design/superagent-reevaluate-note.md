@@ -26,7 +26,9 @@ person's replay") and `Engine.note(ticketId, text)` ("a fact the main Session gi
   such a message had no outcome at all and its sender's row stayed owed for days). An `unavailable` decision whose message
   the engine queued again (a policy change, a requeue) is not an outcome and sends nothing. A split's part request is
   refused (`splitPart`, #1519): it is the host's copy of a request, and judged on its own it could be admitted as the
-  request was and reach the router after the request ended. The owner re-evaluates the request.
+  request was and reach the router after the request ended. Judging the request again does nothing either: it already started
+  its ticket, the split's parent, so the engine ignores it at once (`startedTicket`). The refusal names the request and that
+  ticket, where the part's work is.
 - **D2 The router is told it is a second look.** A candidate whose trigger a person requeued says so on its card ("a person
   asked for a fresh judgement of this message"), so the router does not treat it as new traffic.
 - **D3 Where the owner does it.** The 团队 page offers 「重新判断」 on a thread's `ignore` and `unavailable` decisions (the

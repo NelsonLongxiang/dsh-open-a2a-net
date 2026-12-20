@@ -73,11 +73,17 @@ describe('#1515 a failed split tells the requester only how the request ended', 
     expect(splitRequest(host, split)).toMatchObject({ ok: false, code: 'split-cleanup' })
     await settle()
     expect(senderCards()).toEqual([])
+    // The parent was handed to a member when the request was accepted, before the split, so it already runs: what the repeat
+    // changes is the cleanup, held until then (review of #1526, nit 3).
+    const parent = host.store.tickets.list().find(t => t.origin.triggerId === '1')!.id
+    expect(host.store.tickets.get(parent)?.assignments.at(-1)?.state).toBe('running')
+    expect(host.splits.cleanupHeld(parent, '1')).toBe(true)
     // The engine's ignore of the part settles the cleanup: the repeat the answer asks for runs the request as one ticket.
     const again = splitRequest(host, split)
-    expect(again).toMatchObject({ ok: false, code: 'part' })
+    expect(again).toMatchObject({ ok: false, code: 'part', ticket_id: parent })
+    expect(host.splits.cleanupHeld(parent, '1')).toBe(false)
     await settle()
-    expect(host.store.tickets.get(again.ticket_id as string)?.assignments.at(-1)?.state).toBe('running')
+    expect(host.store.tickets.get(parent)?.assignments.at(-1)?.state).toBe('running')
     expect(senderCards()).toEqual([])
     // The requester heard once that the request was taken, and nothing about its parts.
     expect(acknowledged()).toBe(1)

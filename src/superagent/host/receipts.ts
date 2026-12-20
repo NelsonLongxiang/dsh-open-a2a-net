@@ -335,9 +335,9 @@ export class A2aReceipts {
       for (const decision of decisions) {
         if (decision.kind !== 'ignore') continue
         decision.triggerIds.forEach((triggerId, i) => {
-          // #1518: nor does a part request reach the sender-card hold below. The owner's take of the request covers its
-          // trigger id only, so the gate refuses a part `botNotListed`; a card about the host's own part would ask the owner
-          // again about a request already taken, and taking it would hold the split's cleanup for good.
+          // #1518: nor does a part request reach the sender-card hold below. The owner's take of the request covers its parts
+          // (#1519), but a part can still be refused `botNotListed`: its sender may have left the list after the request was
+          // accepted. A card would then ask the owner about the host's own copy of a request already accepted.
           if (this.d.store.triggers.isSplitPart(triggerId)) { this.markOutcomeReceipted(triggerId); return }
           const reason = decision.reason.find(r => r.triggerId === triggerId)
             ?? decision.reason.find(r => r.triggerId === undefined && r.code === COMPLETED_WITHOUT_TICKET)
