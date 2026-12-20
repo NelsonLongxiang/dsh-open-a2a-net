@@ -187,6 +187,8 @@ describe('#1330 orphaned running ticket', () => {
     const m = await orphan()
     try {
       expect(m.h.health()).toContainEqual(expect.objectContaining({ code: 'ticket-orphaned', ticketId: m.ticketId }))
+      // Review of #1575, B1: the team page says what the owner's card says, by the ticket's title.
+      expect(m.h.state().health).toContainEqual(expect.objectContaining({ code: 'ticket-orphaned', text: '工单「做事」没有持票席：最近一次派单还在进行，却没有成员在做；在决策卡上选结掉还是保留' }))
       m.tick()
       const card = m.h.decisionCards().find(c => c.orphanStop?.ticketId === m.ticketId)!
       expect(card).toMatchObject({ level: 'P0', options: ['结掉', '保留'], orphanStop: { assignmentId: m.assignment.id } })
@@ -204,6 +206,12 @@ describe('#1330 orphaned running ticket', () => {
       const reopened = new DecisionBook(join(m.home, 'superagent', 'decisions.json'))
       expect(reopened.orphanStopCards()).toContainEqual(expect.objectContaining({ id: card.id, decided: expect.objectContaining({ by: 'delegate', delegate: 'owner delegate', orphanStopReason: reason }) }))
     } finally { await m.h.stop() }
+  })
+
+  it('a code with no words of its own names itself and its ticket, and judges nothing (review of #1575, B1)', async () => {
+    const { problemText } = await import('../../src/superagent/host/health-reminders.ts')
+    expect(problemText({ code: 'ticket-unnamed', ticketId: 't-0123abcd', title: '做事' })).toBe('问题 ticket-unnamed（工单「做事」）')
+    expect(problemText({ code: 'ticket-unnamed', ticketId: 't-0123abcd' })).toBe('问题 ticket-unnamed（工单「t-0123abcd」）')
   })
 
   it('keeps the ticket and never renews its card after choosing 保留', async () => {
