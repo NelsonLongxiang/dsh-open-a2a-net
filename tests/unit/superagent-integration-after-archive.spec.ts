@@ -22,10 +22,12 @@ async function split(prefix: string, parts: Part[], deliver: () => boolean = () 
   const home = mkdtempSync(join(tmpdir(), prefix))
   const members = [...new Set(parts.map(p => p.member))]
   const loaded = new Set(['router', ...members, 'observer'])
+  const warns: string[] = []
   const make = (): SuperagentHost => {
     const h = new SuperagentHost({ home, canvasTeam: (name: string) => name === 'team' ? { local: ['router', ...members, 'observer'], remote: [] } : undefined,
       presetOf: (id: string) => id === 'observer' ? 'superagent-observer' : id === 'router' ? 'superagent-router' : 'superagent-member',
-      canvasLabel: () => 'Team Label', peerTeamAddress: () => 'fixture/canvas/team@01234567', logger: { info() {}, warn() {} },
+      canvasLabel: () => 'Team Label', peerTeamAddress: () => 'fixture/canvas/team@01234567',
+      logger: { info() {}, warn(...args: unknown[]) { warns.push(args.map(String).join(' ')) } },
       deliverToSession: () => deliver(), interval: () => () => {}, sessionLoaded: (session: string) => loaded.has(session),
       now: () => new Date(clock.at + tick++).toISOString(), memberTurn: () => ({ quiet: true, text: '' }), stateKeepDays: 2 } as never)
     cleanupBeforeTempDirs(() => h.stop())
@@ -48,7 +50,7 @@ async function split(prefix: string, parts: Part[], deliver: () => boolean = () 
   expect(h.store.tickets.get(parent)?.ended?.outcome).toBe('completed')
   const retain = (host: SuperagentHost): void => { (host as unknown as { stateRetentionTick: () => void }).stateRetentionTick() }
   const reply = (host: SuperagentHost) => host.store.messages.list().find(r => r.message.ticketId === parent && r.message.kind === 'reply' && r.message.text === 'Integrated manual and review')
-  return { h, clock, parent, ids, retain, make, loaded, reply }
+  return { h, clock, parent, ids, retain, make, loaded, reply, warns }
 }
 
 const ONE_MEMBER: Part[] = [{ member: 'member', deliverable: { result: 'manual.md', to: 'requester' } }, { member: 'member', deliverable: { result: 'review.md', to: 'reviewer' } }]
@@ -100,6 +102,21 @@ describe('#1510 item 3: an integrated deliverable after its split is archived', 
     expect(s.h.deliverables.wasPublished(s.parent)).toBe(true)
     expect(s.h.deliverableRows().map(r => r.deliverableId)).toEqual([s.parent])
     expect((s.h.state() as { deliverableConflicts: Array<{ deliverableId: string }> }).deliverableConflicts.map(c => c.deliverableId)).not.toContain(s.parent)
+  })
+
+  it('archives as before when that check fails, and says so in the log (review of #1557, S1)', async () => {
+    const s = await split('int-archive-check-fails-', ONE_MEMBER, () => true, { observerAsks: true })
+    s.loaded.delete('observer')
+    expect(s.h.integrateDeliveryResult('router', s.parent, { result: 'combined.md', to: 'owner' }, 'Integrated manual and review')).toMatchObject({ ok: true, integrationPending: true })
+    s.h.pass()
+    s.clock.at += 3 * 24 * 3_600_000
+    for (const row of s.h.store.messages.list().filter(r => r.status === 'pending')) s.h.store.messages.save({ ...row, status: 'sent', sentAt: new Date(s.clock.at).toISOString() })
+    const recover = vi.spyOn(s.h.deliverables, 'recover').mockImplementationOnce(() => { throw Error('ledger write failed') })
+    expect(() => { s.retain(s.h) }).not.toThrow() // a timer's run, and start(), never see it
+    expect(recover).toHaveBeenCalled()
+    expect(s.h.store.tickets.get(s.parent)).toBeUndefined() // archived as before
+    expect(s.warns.filter(w => w.includes('delivery ledger not checked before state retention'))).toEqual([expect.stringContaining('ledger write failed')])
+    recover.mockRestore()
   })
 })
 
