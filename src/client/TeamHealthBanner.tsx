@@ -33,8 +33,11 @@ export function healthLine(row: HealthRow, t: PropsLocale<'a2aNet'>['t']): strin
   if (row.code === 'router-not-loaded') return team + t('team.healthRouter', { session: who })
   if (row.code === 'router-turn-failed') return team + t('team.healthRouterFailed', { session: who, detail: (row.detail ?? '').slice(0, 120) })
   if (row.code === 'host-package-version-mismatch') return team + t('team.healthHostPackageMismatch', { pkg: row.title ?? '@deepseek-ai/dsh', detail: (row.detail ?? '').slice(0, 240) })
-  if (row.code === 'member-code-mode-off') return team + (row.reason === 'native-tools' || row.reason === 'tools-row-mode'
-    ? t(row.reason === 'native-tools' ? 'team.healthCodeModeOffSeat' : 'team.healthCodeModeOffSeatMode', { session: who, detail: (row.detail ?? '').slice(0, 120) })
+  if (row.code === 'member-code-mode-off') return team + (row.reason === 'native-tools'
+    ? t('team.healthCodeModeOffSeat', { session: who, detail: (row.detail ?? '').slice(0, 120) })
+    // Old tools: one row for the host, naming its seats (second review of #1532, S2).
+    : row.reason === 'tools-row-mode'
+    ? t('team.healthCodeModeOffSeatMode', { count: String(row.count ?? 1), detail: (row.detail ?? '').slice(0, 240) })
     : t('team.healthCodeModeOff', { detail: (row.detail ?? '').slice(0, 120) }))
   if (row.code === 'session-log-oversized') return team + t('team.healthSessionLogOversized', { session: who, detail: (row.detail ?? `${String(row.count ?? 0)} MiB`).slice(0, 240) })
   if (row.code === 'session-log-total-oversized') return team + t('team.healthSessionLogTotalOversized', { detail: (row.detail ?? `${String(row.count ?? 0)} MiB`).slice(0, 240) })

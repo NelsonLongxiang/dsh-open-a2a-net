@@ -181,7 +181,7 @@ describe('#920 end-to-end wiring through src/index.ts and /__dsh_a2a/superagent'
       }
       request(R_ID, 'bash')
       request(M_ID, 'bash', 'read')
-      expect((await healthNow()).filter(p => p.code === 'member-code-mode-off')).toEqual([expect.objectContaining({ session: M_ID, reason: 'tools-row-mode', detail: 'bash, no run_code' })])
+      expect((await healthNow()).filter(p => p.code === 'member-code-mode-off')).toEqual([expect.objectContaining({ reason: 'tools-row-mode', count: 1, detail: 'host-sess-b1111111 (b1111111) (bash)' })])
       Object.defineProperty(tools, 'setExecutor', { value: () => undefined, configurable: true })
       try {
         expect((await healthNow()).filter(p => p.code === 'member-code-mode-off')).toEqual([expect.objectContaining({ session: M_ID, reason: 'native-tools', detail: 'bash, no run_code' })])

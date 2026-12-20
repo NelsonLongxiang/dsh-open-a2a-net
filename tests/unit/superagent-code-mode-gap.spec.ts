@@ -129,20 +129,32 @@ describe('a seat whose latest request had native tools (#1529)', () => {
     ])
     expect(problemKey(rows[0]!)).toBe(`member-code-mode-off:${M}`)
     const row = { ...rows[0]!, name: '成员甲', team: 'ops' }
-    const zhText = '成员会话 成员甲 最近一次请求用的是原生工具（bash, no run_code），而它的预设本该带 code mode。原因看宿主日志里以 superagent: 开头的警告（optional PTC activation skipped、waiting for a compatible provider 等），见 docs/guides/a2a-ptc.md；它下一次请求带上 run_code 后，这一行自动消失'
+    const zhText = '成员会话 成员甲 最近一次请求用的是原生工具（bash, no run_code），而它的预设本该带 code mode。原因看宿主日志里以 superagent: 开头的警告（optional PTC activation skipped、waiting for a compatible provider 等），见 docs/design/superagent-ptc-activation.md；它下一次请求带上 run_code 后，这一行自动消失'
     expect(problemText(row)).toBe(zhText)
     expect(healthLine(row, translator(zh) as never)).toBe(`ops：${zhText}`)
-    expect(healthLine(row, translator(en) as never)).toBe('ops：Member session 成员甲 used native tools on its latest request (bash, no run_code), though its preset carries code mode. For the cause, see the host log warnings that start with superagent: (optional PTC activation skipped, waiting for a compatible provider, and so on) and docs/guides/a2a-ptc.md. The row clears when that session next sends a request with run_code')
+    expect(healthLine(row, translator(en) as never)).toBe('ops：Member session 成员甲 used native tools on its latest request (bash, no run_code), though its preset carries code mode. For the cause, see the host log warnings that start with superagent: (optional PTC activation skipped, waiting for a compatible provider, and so on) and docs/design/superagent-ptc-activation.md. The row clears when that session next sends a request with run_code')
   })
 
-  it('gives old tools, which present each scope by the tools row mode, their own reason and remedy (review of #1532, S2)', () => {
+  it('gives old tools, which present each scope by the tools row mode, one host row that names the seats and leads with the upgrade (review of #1532, S2; second review, S1 and S2)', () => {
     const rows = seatRows(team(undefined, true))
-    expect(rows.map(row => [row.session, row.reason])).toEqual([[M, 'tools-row-mode'], [W, 'tools-row-mode'], [O, 'tools-row-mode'], [P, 'tools-row-mode']])
-    const row = { ...rows[0]!, name: '成员甲', team: 'ops' }
-    const zhText = '成员会话 成员甲 最近一次请求用的是原生工具（bash, no run_code），而它的预设本该带 code mode。这一版宿主的工具（DSH 0.2.1 及更早）按宿主配置里 tools 行的 mode 给成员呈现工具，默认是 native：把它设成 ptc，或换到 DSH 0.2.2／0.3.0，见 docs/guides/a2a-ptc.md；它下一次请求带上 run_code 后，这一行自动消失'
+    expect(rows).toEqual([expect.objectContaining({ reason: 'tools-row-mode', count: 4, detail: `${M} (bash), ${W} (bash), ${O} (bash), ${P} (pwsh)` })])
+    expect(rows[0]!.session).toBeUndefined()
+    expect(problemKey(rows[0]!)).toBe('member-code-mode-off:')
+    const row = { ...rows[0]!, detail: '成员甲 (bash), 观察者 (bash)', count: 2, team: 'ops' }
+    const zhText = '本团队 2 个预设本该带 code mode 的席位，最近一次请求用的是原生工具（成员甲 (bash), 观察者 (bash)）。这一版宿主（DSH 0.2.1）的工具按宿主配置里 tools 行的 mode 给所有会话呈现工具，默认是 native。推荐换到 DSH 0.2.2 或 0.3.0：本插件在那里只给成员、办公模式成员和观察者开 code mode，宿主要有相容的 PTC runtime。tools 行设成 ptc 会让总工、组建席在内的所有会话都换成 code mode，没有 PTC runtime 时这些会话建不出请求。见 docs/design/superagent-ptc-activation.md；这些席位下一次请求都带上 run_code 后，这一行自动消失'
     expect(problemText(row)).toBe(zhText)
     expect(healthLine(row, translator(zh) as never)).toBe(`ops：${zhText}`)
-    expect(healthLine(row, translator(en) as never)).toBe('ops：Member session 成员甲 used native tools on its latest request (bash, no run_code), though its preset carries code mode. The tools of this host (DSH 0.2.1 or earlier) present tools by the mode field on the tools row of the host config, native by default: set it to ptc, or move to DSH 0.2.2 or 0.3.0 (see docs/guides/a2a-ptc.md). The row clears when that session next sends a request with run_code')
+    expect(healthLine(row, translator(en) as never)).toBe('ops：2 seats of this team whose presets carry code mode used native tools on their latest request (成员甲 (bash), 观察者 (bash)). The tools of this host (DSH 0.2.1) present tools to every session by the mode field on the tools row of the host config, native by default. Move to DSH 0.2.2 or 0.3.0, where this plugin turns code mode on for members, member-work seats and observers only, given a compatible PTC runtime. Setting the tools row to ptc switches every session to code mode, the router and builder included, and without a PTC runtime those sessions cannot build a request. See docs/design/superagent-ptc-activation.md. The row clears when each of those seats next sends a request with run_code')
+  })
+
+  it('keeps the old-tools row to one card when seats come and go, and clips a long seat name (second review of #1532, S2)', () => {
+    const host = hostOf(Object.keys(presets), id => id === M || id === W ? { preset: presets[id], tools: ['bash'] } : undefined, undefined, true)
+    const [row] = seatRows(host)
+    expect(row).toMatchObject({ reason: 'tools-row-mode', count: 2 })
+    expect(problemKey(row!)).toBe(problemKey({ code: 'member-code-mode-off', reason: 'tools-row-mode', count: 1, detail: 'x' }))
+    const named = hostOf([R, M], id => id === M ? { preset: presets[id], tools: ['bash'] } : undefined, undefined, true)
+    ;(named as unknown as { d: { sessionName: (id: string) => string } }).d.sessionName = () => '名'.repeat(100)
+    expect(seatRows(named)[0]!.detail).toBe(`${'名'.repeat(40)}… (60 more characters) (bash)`)
   })
 
   it('reports only the host-wide gap when the tools have no code-mode API at all', () => {

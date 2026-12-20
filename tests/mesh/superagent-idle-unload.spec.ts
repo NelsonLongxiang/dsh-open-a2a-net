@@ -165,7 +165,8 @@ describe('a member the host unloaded for being idle (#1488)', () => {
     try {
       const rows = async (): Promise<unknown[]> => ((await m.state()).health as Array<Record<string, unknown>>).filter(row => row.code === 'member-code-mode-off')
       // The installed tools are the old ones (presentAs), so the reason is the tools row's mode.
-      const row = [expect.objectContaining({ session: M_ID, reason: 'tools-row-mode', detail: 'bash, no run_code' })]
+      // One row for the host, naming the seat (second review of #1532, S2).
+      const row = [expect.objectContaining({ reason: 'tools-row-mode', count: 1, detail: expect.stringMatching(/ \(bash\)$/) })]
       await vi.waitFor(async () => { expect(await rows()).toEqual(row) }, { timeout: 5_000 })
       m.idle()
       await vi.waitFor(() => { expect(m.agents.map.has(M_ID)).toBe(false) }, { timeout: 5_000 })

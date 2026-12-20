@@ -23,7 +23,8 @@ export function ptcProvider(tools: unknown): typeof EXECUTOR | typeof REGISTRY |
  * with none of the three seams leave members on native tools: 0.8.10-hotfix.7 did that without a word on DSH 0.3.0-rc.3,
  * which had moved from `setExecutor` to `setRoot`. On old tools (`presentAs`, DSH 0.1.7 to 0.2.1) this entry selects
  * nothing either: members get the tools row's own `mode`, `native` unless the operator set `ptc`, and this check does not
- * report it; the seat row reports such a seat as `tools-row-mode` (`presentsByMode`).
+ * report it. On DSH 0.2.1 the seat check reports such seats in one host row, `tools-row-mode` (`presentsByMode`); 0.1.7
+ * has no preset inspection (`inspectCompositions`), so no seat is checked there (second review of #1532, N1).
  */
 export function ptcGap(tools: unknown): 'no-scoped-api' | undefined {
   if (tools === null || typeof tools !== 'object') return undefined
