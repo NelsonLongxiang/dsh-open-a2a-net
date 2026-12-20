@@ -83,13 +83,14 @@ export class SplitBook {
   parentIds(): string[] { return Object.keys(this.parents) }
   /**
    * #1505: the tickets this book still needs from the team state, so retention keeps them whatever their age: the parts of
-   * a split whose parent is still open (the parent settles from them), and every ticket of a cleanup not released yet (a
-   * repeat of the split call stops and checks each one, #1008).
+   * a split whose parent is still there (`kept`: the parent settles from them, and what is sent and integrated for it after
+   * it ends reads them), and the parts of a cleanup not released yet (a repeat of the split call stops and checks each one,
+   * #1008; it does not read the parent, which stays as any ticket does).
    */
-  needed(open: (ticketId: string) => boolean): Set<string> {
+  needed(kept: (ticketId: string) => boolean): Set<string> {
     const out = new Set<string>()
-    for (const [parent, record] of Object.entries(this.parents)) if (open(parent)) for (const child of record.children) out.add(child)
-    for (const entry of Object.values(this.cleanups)) if (entry.released !== true) for (const id of [entry.parent, ...entry.children]) out.add(id)
+    for (const [parent, record] of Object.entries(this.parents)) if (kept(parent)) for (const child of record.children) out.add(child)
+    for (const entry of Object.values(this.cleanups)) if (entry.released !== true) for (const id of entry.children) out.add(id)
     return out
   }
 

@@ -95,10 +95,17 @@ describe('the router splits a request only when it asks for parts', () => {
     ;(t.host as unknown as { stateRetentionTick: () => void }).stateRetentionTick()
     expect(t.host.store.tickets.get(children[0]!)).toBeDefined()
     expect(t.host.report(second, { state: 'ready', summary: '选「您好」：正式又亲切' }, children[1])).toMatchObject({ ok: true })
-    await t.settle(); t.advance(t.END_RECEIPT_GRACE_MS + 1_000); await t.settle(); await t.settle()
+    await t.settle()
     expect(t.host.store.tickets.get(parent)?.ended?.outcome).toBe('completed')
+    // The parent has ended and its ending receipt waits out its grace: retention runs again, and the receipt still names both parts.
+    ;(t.host as unknown as { stateRetentionTick: () => void }).stateRetentionTick()
+    expect(t.host.store.tickets.get(children[0]!)).toBeDefined()
+    t.advance(t.END_RECEIPT_GRACE_MS + 1_000); await t.settle(); await t.settle()
     const formal = t.calls.filter(a => a[0] === 'receipt' && a[1] === task && !a.includes('--acknowledged') && !a.includes('--progress'))
     expect(formal).toHaveLength(1)
+    const receipt = formal[0]!
+    const tickets = JSON.parse(receipt[receipt.indexOf('--tickets') + 1]!) as Array<{ title: string; state: string; outcome: string }>
+    expect(tickets.map(x => [x.title, x.state, x.outcome])).toEqual([['甲：三种问候语', 'ended', 'completed'], ['乙：挑一种', 'ended', 'completed']])
     await t.host.stop()
   })
 
