@@ -989,7 +989,9 @@ export class SuperagentHost {
     const keepDays = this.d.stateKeepDays
     if (keepDays === undefined || keepDays <= 0) return
     try {
-      const out = applyStateRetention(this.store, { root: this.stateDir, now: Date.parse(this.now()), keepDays })
+      // #1505: the parts of an open split and the tickets of an unreleased split cleanup stay whatever their age.
+      const open = (id: string): boolean => { const ticket = this.store.tickets.get(id); return ticket !== undefined && ticket.ended === undefined }
+      const out = applyStateRetention(this.store, { root: this.stateDir, now: Date.parse(this.now()), keepDays, held: this.splits.needed(open) })
       if (out.pruned) {
         this.d.logger.info('superagent: state retention: archived and removed %d ticket(s), %d trigger(s), %d decision(s), %d outbox row(s), %d thread(s) older than %d day(s) into %s', out.tickets, out.triggers, out.decisions, out.outbox, out.threads, keepDays, out.archives.join(', '))
         this.pruneSplits()

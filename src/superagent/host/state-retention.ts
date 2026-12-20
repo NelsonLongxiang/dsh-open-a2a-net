@@ -12,6 +12,8 @@
  * Kept, whatever its age (fail closed — a row is dropped only when it is provably dead):
  *  - every open ticket, every ticket that ended at or after the horizon, any ended ticket that still has undelivered inputs,
  *    a pending or running assignment or an open question, and any ended ticket whose id a kept ticket names;
+ *  - every ticket the caller holds (`held`): the parts of a split whose parent is open, and the tickets of a split cleanup
+ *    not released yet (#1505);
  *  - every pending outbox row, every row of a kept ticket, and the ticket and trigger a pending row names (it is delivered
  *    through them);
  *  - every decision of a kept ticket, and any decision on a thread with triggers waiting or an eval running;
@@ -61,7 +63,7 @@ const older = (at: string | undefined, horizon: number): boolean => {
   return Number.isFinite(t) && t < horizon
 }
 
-export function planStateRetention(input: RetentionInput, options: { readonly now: number; readonly keepMs: number }): RetentionPlan {
+export function planStateRetention(input: RetentionInput, options: { readonly now: number; readonly keepMs: number; readonly held?: ReadonlySet<string> }): RetentionPlan {
   if (!Number.isFinite(options.keepMs) || options.keepMs < RETENTION_MIN_MS) throw new RangeError(`keepMs must be at least ${String(RETENTION_MIN_MS)} ms`)
   const horizon = options.now - options.keepMs
 
@@ -69,7 +71,8 @@ export function planStateRetention(input: RetentionInput, options: { readonly no
   // B2 (#1136 review): an ended ticket that still has undelivered inputs, a pending or running assignment, or an open
   // question is live work the engine wakes again; it is never a candidate.
   const idle = (t: Ticket): boolean => t.undelivered.length === 0 && t.attention === undefined && !['pending', 'running'].includes(latestAssignment(t)?.state ?? '')
-  const candidates = new Set(input.tickets.filter(t => t.ended !== undefined && older(t.ended.at, horizon) && idle(t)).map(t => t.id))
+  // #1505: a ticket the caller holds is never a candidate, so what it names stays too.
+  const candidates = new Set(input.tickets.filter(t => t.ended !== undefined && older(t.ended.at, horizon) && idle(t) && options.held?.has(t.id) !== true).map(t => t.id))
   // B5 (#1136 second review): a pending outbox row is delivered later through its ticket and its trigger (a workbench reply
   // finds its proposer by `channel.address.trigger`, then by `ticket.origin.triggerId`; without them the host marks the row
   // sent and the reply is lost). So everything a pending row names, on any channel, counts as kept, and naming stays
