@@ -67,11 +67,19 @@ async function requeuedAfterRelease(prefix: string, keepDays?: number, o: { read
 }
 
 describe('a released cleanup\'s part request queued again (review of #1539, S1)', () => {
+  // #1555 (review of #1560, S1): the host's own ignore of the part request, here while an Eval holds it, says the host made it.
+  const hostMadeIt = (s: Awaited<ReturnType<typeof requeuedAfterRelease>>): void => {
+    const ignored = s.host.store.decisions.list().filter(d => d.kind === 'ignore' && d.triggerIds.includes(s.part))
+    expect(ignored.filter(d => d.audit?.by === 'host')).toHaveLength(1)
+    expect(ignored.flatMap(d => d.reason.map(r => r.code))).not.toContain('ignoredFromCard')
+  }
+
   it('a pass decides it again, alone, and the message that shared its Eval reaches the router', async () => {
     const s = await requeuedAfterRelease('released-pass-')
     await s.settle()
     expect(s.waits(s.part)).toBe(false)
     expect(s.ignores(s.part)).toBe(2)
+    hostMadeIt(s)
     const later = s.routerTexts().slice(s.cards)
     expect(later.some(t => t.includes('另一件事'))).toBe(true)
     expect(later.some(t => t.includes('[part '))).toBe(false)
@@ -82,6 +90,7 @@ describe('a released cleanup\'s part request queued again (review of #1539, S1)'
     expect(s.splitRequest(s.host, s.split)).toMatchObject({ ok: false, code: 'part' })
     expect(s.waits(s.part)).toBe(false)
     expect(s.ignores(s.part)).toBe(2)
+    hostMadeIt(s)
   })
 
   it('retention keeps the journal while the part request waits, so its Eval never reaches the router, and drops it after', async () => {
