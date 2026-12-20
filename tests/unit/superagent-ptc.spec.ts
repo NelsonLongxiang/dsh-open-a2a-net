@@ -9,16 +9,17 @@ import { pathToFileURL } from 'node:url'
 import { homedir } from 'node:os'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
-import { apply, compatiblePtcRuntime, inject, name } from '../../src/superagent/ptc.ts'
+import { apply, compatiblePtcRuntime, inject, name, ptcGap } from '../../src/superagent/ptc.ts'
 
 const runtime = () => ({ language: 'typescript', programFormat: 'function-body', retainsState: false, release() {}, resolve() {}, run() {} })
 const flush = () => new Promise<void>(resolve => setImmediate(resolve))
 
-function host(options: { oldTools?: boolean; registry?: boolean; imported?: () => Promise<unknown> } = {}) {
+function host(options: { oldTools?: boolean; noSeam?: boolean; registry?: boolean; imported?: () => Promise<unknown> } = {}) {
   const ctx = new Context()
   const mounted = vi.fn(), removed = vi.fn(), warn = vi.fn()
-  const setExecutor = options.oldTools || options.registry ? undefined : vi.fn()
-  ctx.provide('tools', { setExecutor, ...(options.registry ? { setRoot: vi.fn() } : {}) } as never)
+  const setExecutor = options.oldTools || options.noSeam || options.registry ? undefined : vi.fn()
+  // Old tools present each scope through `presentAs`; tools with no seam have none of the three (#1529).
+  ctx.provide('tools', { setExecutor, ...(options.registry ? { setRoot: vi.fn() } : {}), ...(options.oldTools ? { presentAs: vi.fn() } : {}) } as never)
   ctx.provide('systemPrompt', {} as never)
   const executor = { apply(child: Context) { mounted(); child.effect(() => () => { removed() }) } }
   const importer = vi.fn(options.imported ?? (async () => executor))
@@ -91,6 +92,8 @@ describe('optional team PTC entry', () => {
       const loader = new Loader(ctx)
       loader.internal = { import: async (id: string) => { imports.push(id); throw Error('new executor must not be resolved by this legacy host') } } as never
       expect(typeof (ctx.get('tools') as unknown as { setExecutor?: unknown }).setExecutor).toBe('undefined')
+      // Real old tools present each scope by their own mode, so they are no gap to report (#1529).
+      expect(ptcGap(ctx.get('tools'))).toBeUndefined()
       expect(compatiblePtcRuntime(ctx.get('ptcRuntime'))).toBe(false)
       await ctx.plugin({ name, inject, apply })
       expect(imports).toEqual([])
@@ -241,6 +244,59 @@ describe('optional team PTC entry', () => {
       await disposed
       await loading
       expect(h.mounted).not.toHaveBeenCalled()
+    } finally { await h.ctx.fiber.dispose() }
+  })
+})
+
+describe('tools with no code-mode API (#1529)', () => {
+  it('names the gap only for tools with none of setRoot, setExecutor and presentAs', () => {
+    expect(ptcGap({})).toBe('no-scoped-api')
+    expect(ptcGap({ setExecutor: undefined, setRoot: 'not a function' })).toBe('no-scoped-api')
+    expect(ptcGap({ setRoot() {} })).toBeUndefined()
+    expect(ptcGap({ setExecutor() {} })).toBeUndefined()
+    expect(ptcGap({ presentAs() {} })).toBeUndefined()
+    expect(ptcGap(undefined)).toBeUndefined()
+    expect(ptcGap(null)).toBeUndefined()
+  })
+
+  it('warns once per app however many presets mount it, and imports nothing', async () => {
+    const h = host({ noSeam: true })
+    try {
+      await h.load()
+      await h.load()
+      await flush()
+      expect(h.importer).not.toHaveBeenCalled()
+      expect(h.mounted).not.toHaveBeenCalled()
+      expect(h.warn).toHaveBeenCalledOnce()
+      expect(h.warn).toHaveBeenCalledWith(expect.stringContaining('code mode is off'))
+    } finally { await h.ctx.fiber.dispose() }
+    const other = host({ noSeam: true })
+    try {
+      await other.load()
+      expect(other.warn).toHaveBeenCalledOnce()
+    } finally { await other.ctx.fiber.dispose() }
+  })
+
+  it('reads the app by Cordis 4.2\'s root symbol, where ctx.root throws: one warning, no rejection (review of #1531, B1)', async () => {
+    const app = {}
+    const warn = vi.fn()
+    const preset = (): Context => {
+      const ctx = { get: (key: string) => key === 'tools' ? {} : undefined, logger: { warn } } as Record<string | symbol, unknown>
+      Object.defineProperty(ctx, 'root', { get() { throw new Error('cannot get property "root" without inject') } })
+      ctx[Symbol.for('cordis.root')] = app
+      return ctx as unknown as Context
+    }
+    await expect(apply(preset())).resolves.toBeUndefined()
+    await expect(apply(preset())).resolves.toBeUndefined()
+    expect(warn).toHaveBeenCalledOnce()
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('code mode is off'))
+  })
+
+  it('stays quiet on old tools, which present each scope by their own mode', async () => {
+    const h = host({ oldTools: true })
+    try {
+      await h.load()
+      expect(h.warn).not.toHaveBeenCalled()
     } finally { await h.ctx.fiber.dispose() }
   })
 })

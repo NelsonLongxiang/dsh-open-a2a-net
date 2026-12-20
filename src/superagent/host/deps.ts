@@ -123,6 +123,8 @@ export interface SuperagentHostDeps {
   readonly sessionLogHealth?: () => import('./session-log-health.ts').SessionLogHealthSnapshot
   /** #1447: read-only check for `dsh-subprocess-<pid>-*` scopes whose parent host is gone. Report only. */
   readonly orphanSubprocess?: () => import('./orphan-subprocess.ts').OrphanSubprocessReading
+  /** #1529: why the host's tools give team presets no code mode (`ptcGap`), or undefined when they offer a seam. */
+  readonly codeModeGap?: () => string | undefined
   /** The task ledger's state of a request the team identity received (owner ruling 2026-11-18: one book for receipts owed). */
   readonly receiptLedger?: (task: string) => import('./receipts.ts').LedgerOwed
   /** Where a request this team sent stands in the same book: still owed, dead-lettered, archived, or unknown. Archived and dead ones raise no `receipt-unsettled` health problem. */
