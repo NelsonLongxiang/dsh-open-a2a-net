@@ -685,11 +685,14 @@ function inspectPathsInText(text: string, kind: CredentialKind, homeDir: string,
     // of #1523, B1). A bare word cannot hold a space or `<>|;()`, but `&` and a backtick end its file name too (S1). One
     // path still folds its `..`: a tool's target, a redirect target, the value of a credential option or variable, a
     // reader's operand, a search's files, a git path, a request's file, a file option's value (review of #1517 at
-    // 3cacc6eb, S1, S2; review of #1523, third round, N2). A shell word another program may run is guarded in
-    // `inspectTargetWord` instead (#1523, B2 and its second to fourth rounds): an unknown program's operands and values,
-    // any other variable's value, an inline program's arguments, a `ygl-trees` word, the files of awk (its program can run
-    // them) and ag (`--pager`), the paths of `git archive` (`--exec`), and the operands of `xargs`, `tar`, `zip`, `bat`,
-    // `rsync`, `source`, `sqlite3`, `gpg`, `less`, `more` and `sort` (BSD `--compress-program`).
+    // 3cacc6eb, S1, S2; review of #1523, third round, N2). A word the program given it may run is guarded in
+    // `inspectTargetWord` instead (#1523, B2 and its second to fifth rounds): an unknown program's operands and values,
+    // any other variable's value, an inline program's arguments, a `ygl-trees` word, a here-string's text, the files of
+    // awk (its program can run them) and ag (`--pager`), the paths of `git archive` (`--exec`), and the operands of
+    // `xargs`, `tar`, `zip`, `bat`, `rsync`, `source`, `sqlite3`, `gpg`, `less`, `more`, `sort` (BSD
+    // `--compress-program`), `security` (`execute-with-privileges`), `jq` and `yq` (they print their filter). A word
+    // another program prints, such as a name in an error message, can still reach a shell through a pipe or `>(…)` and
+    // fold: the host keys `| sh` by the call (sendsProtected), not `| xargs sh -c`.
     if ((bare === undefined ? /[\s<>|;()&`\\]/ : /[&`]/).test(candidate) && /(?:^|[/\\])\.\./.test(candidate)) { unresolved = true; continue }
     const key = dedupPathOf(candidate, homeDir)
     if (key !== undefined) out.add(key)
@@ -786,8 +789,8 @@ function withoutHeredocs(command: string): string {
 
 /** Programs that read what they are given (the content, not just the name), or copy or send it on. */
 const READS = new Set(['sudoedit', 'cat', 'tac', 'head', 'tail', 'less', 'more', 'bat', 'nl', 'od', 'xxd', 'hexdump', 'strings', 'base64', 'openssl', 'gpg', 'sha256sum', 'shasum', 'md5sum', 'cut', 'sort', 'uniq', 'tr', 'wc', 'diff', 'cmp', 'paste', 'fold', 'jq', 'yq', 'source', '.', 'cp', 'scp', 'sftp', 'rsync', 'mv', 'tar', 'zip', 'unzip', 'gzip', 'gunzip', 'zcat', 'bzip2', 'xz', 'dd', 'sqlite3', 'ssh', 'ssh-add', 'security', 'pbcopy', 'tee', 'xargs'])
-/** Readers that may run a word they are given as a command (`xargs sh -c`, `tar -I`, `tar --to-command`, `zip -TT`, `bat --pager`, `rsync -e`, a sourced script's arguments, sqlite3's `.shell`, `gpg --photo-viewer`, `less` and `more` through `LESSOPEN='|sh -c %s'`, BSD `sort --compress-program`, which it runs with popen). ssh and sftp send, so the host keys them by the call. */
-const RUNS_GIVEN = new Set(['xargs', 'tar', 'zip', 'bat', 'rsync', 'source', '.', 'sqlite3', 'gpg', 'less', 'more', 'sort'])
+/** Readers that may run a word they are given as a command (`xargs sh -c`, `tar -I`, `tar --to-command`, `zip -TT`, `bat --pager`, `rsync -e`, a sourced script's arguments, sqlite3's `.shell`, `gpg --photo-viewer`, `less` and `more` through `LESSOPEN='|sh -c %s'`, BSD `sort --compress-program`, which it runs with popen, `security execute-with-privileges`, which runs a tool after an admin prompt), and jq and yq, which print their filter and `--arg` values to whatever their output feeds. ssh and sftp send, so the host keys them by the call. */
+const RUNS_GIVEN = new Set(['xargs', 'tar', 'zip', 'bat', 'rsync', 'source', '.', 'sqlite3', 'gpg', 'less', 'more', 'sort', 'security', 'jq', 'yq'])
 /** Searches that may run a word in their file targets: awk's program reaches them through ARGV, and ag runs `--pager`'s value with popen. */
 const RUNS_TARGET = new Set(['awk', 'ag'])
 /** Programs whose first plain argument is a search pattern or script, not a file. */
@@ -1372,6 +1375,9 @@ function shellInspect(command: string, kind: CredentialKind, depth = 0, opts?: C
     }
     const verb = (w[0]?.split('/').pop() ?? '').toLowerCase()
     const rest = w.slice(1)
+    // A here-string's text (`<<< text`) is what the program reads, not a file it opens: the program (GNU `sed e`) or what its
+    // output feeds (`tee >(sh)`, `| xargs sh -c`) may run it, so it is guarded wherever it is recorded.
+    const fed = new Set(rest.flatMap((item, i) => /^\d*<<<$/.test(item) && rest[i + 1] !== undefined ? [rest[i + 1]!] : []))
     const effectiveYglHome = segYglHome ?? exportedYglHome
     const yglCtx = kind === 'credential-file'
       ? yglCliOwnContext(verb, rest, effectiveYglHome, ownYglHome, homeDir)
@@ -1389,7 +1395,7 @@ function shellInspect(command: string, kind: CredentialKind, depth = 0, opts?: C
     const recordMatch = (item: string, onePath = true): boolean => {
       if (!protectedHere(item)) return false
       hitCard = true
-      const res = inspectTargetWord(item, kind, homeDir, onePath)
+      const res = inspectTargetWord(item, kind, homeDir, onePath && !fed.has(item))
       for (const p of res.paths) foundPaths.add(p)
       if (res.unresolved) unresolved = true
       return true

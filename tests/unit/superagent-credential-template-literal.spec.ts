@@ -211,4 +211,25 @@ describe('a span or a word that may be a command keeps its `..` from folding a f
     expect(credentialVerdict('bash', { command: 'git show HEAD -- "/srv/My Files/../.ssh/id_rsa"' }, opts).paths).toEqual(one)
     expect(credentialVerdict('bash', { command: 'awk -f "/srv/My Files/../.ssh/id_rsa" notes.txt' }, opts).paths).toEqual(one)
   })
+  // Fifth round of the review of #1523.
+  it.each([
+    ['GNU sed e', `sed e <<< '${CMD}'`],
+    ['tee into a process substitution', `tee >(sh) <<< '${CMD}' >/dev/null`],
+    ['cat into xargs sh -c', `cat <<< '${CMD}' | xargs -0 sh -c`],
+  ])('B1 (fifth round): leaves the text of a here-string unresolved (%s)', (_case, command) => { unresolvedFor('bash', { command }) })
+  it('B1 (fifth round): keeps the key of a here-string that holds one path', () => {
+    expect(credentialVerdict('bash', { command: "cat <<< '/home/u/.ssh/id_rsa'" }, opts).paths).toEqual({ 'credential-file': ['/home/u/.ssh/id_rsa'] })
+  })
+  it('B2 (fifth round): leaves the operands of security unresolved (execute-with-privileges)', () => {
+    unresolvedFor('bash', { command: `security execute-with-privileges /bin/sh -c '${CMD}'` })
+  })
+  it.each([
+    ['its filter', `jq -rn '"${CMD}"' | xargs -0 sh -c`],
+    ['an --arg value', `jq -rn --arg c '${CMD}' '$c' | xargs -0 sh -c`],
+    ['yq\'s filter', `yq -n '"${CMD}"' | xargs -0 sh -c`],
+  ])('B3 (fifth round): leaves a word jq or yq prints unresolved, since they print their filter (%s)', (_case, command) => { unresolvedFor('bash', { command }) })
+  it.each([
+    ['source', `source run.sh '${CMD}'`],
+    ['.', `. run.sh '${CMD}'`],
+  ])('N2 (fifth round): guards the arguments of a sourced script (%s)', (_case, command) => { unresolvedFor('bash', { command }) })
 })
