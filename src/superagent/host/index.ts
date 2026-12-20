@@ -6762,7 +6762,7 @@ export class SuperagentHost {
       if (old) {
         if (old.input.result !== input.result || old.input.to !== input.to || old.text !== text) return refuse('integration-locked', 'first integration is locked; a different declaration cannot replace it')
         if (!this.acceptedIntegration(old)) return refuse('integration-stale', 'integration witness no longer matches the split')
-        return { ok: true, duplicate: true, integrationPending: !this.integrationDelivered(old) || old.projected !== true, ...(this.deliverables.forTicket(root)[0] ? { deliverable: this.deliverables.forTicket(root)[0] } : { code: old.projected ? 'integration-result-pending' : 'member-attribution-pending' }) }
+        return { ok: true, duplicate: true, ...this.integrationAnswer(old) }
       }
       if (this.deliveryResultSettled(parent)) return refuse('settled', 'the formal result is settled or its settlement cannot be read')
       const declarations = this.acceptedDeliveryGroup(root)
@@ -6785,8 +6785,15 @@ export class SuperagentHost {
       }
       try { this.recoverDeliveries() } catch { return { ok: true, integrationPending: true, code: 'storage', error: 'accepted integration witness retained; projection unconfirmed' } }
       const kept = this.deliverables.integration(root)!
-      return { ok: true, integrationPending: !this.integrationDelivered(kept) || kept.projected !== true, ...(this.deliverables.forTicket(root)[0] ? { deliverable: this.deliverables.forTicket(root)[0] } : { code: kept.projected ? 'integration-result-pending' : 'member-attribution-pending' }) }
+      return { ok: true, ...this.integrationAnswer(kept) }
     } catch (error) { return refuse('integration-unavailable', error instanceof Error ? error.message : String(error)) }
+  }
+  /** What the router is told of its integration: the root's row, or why there is none yet. */
+  private integrationAnswer(i: DeliveryIntegration): Record<string, unknown> {
+    const row = this.deliverables.forTicket(i.root)[0]
+    // Parts of several members have no row before R5, also once their record is projected after the result went out (#1550).
+    const attribution = new Set(i.declarations.map(p => p.memberSession)).size > 1 || i.projected !== true
+    return { integrationPending: attribution || !this.integrationDelivered(i), ...(row ? { deliverable: row } : { code: attribution ? 'member-attribution-pending' : 'integration-result-pending' }) }
   }
   private successfulDeliverySplit(root: string): Ticket | undefined {
     const parent = this.store.tickets.get(root), children = this.splits.children(root)
@@ -6881,7 +6888,8 @@ export class SuperagentHost {
     const integrated = new Set(this.deliverables.integrations().map(i => i.root))
     const conflicts = new Set(this.deliverables.conflicts().map(c => c.deliverableId))
     // Only a split team health lists waits for the router; one whose result went out already, or whose ancestry cannot be
-    // read, has no row and nothing the router can do: it stays until retention, as an integrated one does (round two, S1).
+    // read, has no row and nothing the router can do: it stays until retention (round two, S1). An integrated one of several
+    // members leaves once its result is delivered (#1550).
     const listed = (root: string): boolean => { try { return conflicts.has(root) && this.integrableConflict(root) !== undefined } catch { return false } }
     let open = 0, router = 0, kept = 0
     for (const root of roots) {
@@ -6894,7 +6902,7 @@ export class SuperagentHost {
     const causes = [
       open > 0 ? `${String(open)} wait for their split's parent ticket to complete, as its members complete their parts` : '',
       router > 0 ? `${String(router)} wait for the router to integrate their completed split (team health lists each such split as deliverable-conflict)` : '',
-      kept > 0 ? `${String(kept)} belong to splits whose result is settled or integrated already, whose parent is archived, or whose ancestry cannot be read, and stay until state retention archives the split` : '',
+      kept > 0 ? `${String(kept)} belong to splits whose result is settled or integrated already, whose parent is archived, or whose ancestry cannot be read: integrated ones of several members leave once their result is delivered, the others when state retention archives the split` : '',
     ].filter(cause => cause !== '')
     return `the delivery ledger is full: ${String(roots.length)} final-delivery declarations wait (${causes.join('; ')}); report not accepted. Report again once some of them are settled`
   }

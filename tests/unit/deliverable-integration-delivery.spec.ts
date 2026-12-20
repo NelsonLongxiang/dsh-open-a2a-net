@@ -78,7 +78,10 @@ describe('integration publication follows its formal result', () => {
     expect(receipts[0]).not.toContain('--artifacts') // no row to point at until R5 approves a mixed-member attribution
     expect(f.host.integrationProblem(f.root)).toBeUndefined()
     f.privateState()
-    expect(f.host.deliverables.hasPendingTicket(f.root)).toBe(true)
+    // #1550: the result is out, so the two members' declarations hold no pending slot; the integration keeps them for R5.
+    expect(f.host.deliverables.hasPendingTicket(f.root)).toBe(false)
+    expect(f.host.deliverables.integration(f.root)?.projected).toBe(true)
+    expect(new Set(f.host.deliverables.integration(f.root)?.declarations.map(p => p.memberSession))).toEqual(new Set(['member', 'member-two']))
     await f.restart()
     f.host.pass(); await Promise.resolve()
     expect(f.host.store.messages.list().filter(r => r.message.ticketId === f.root && r.message.text === text)).toHaveLength(1)

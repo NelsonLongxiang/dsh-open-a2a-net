@@ -225,7 +225,8 @@ describe('a split part that reports the same declaration again (#1542)', () => {
     }
     const waiting = await conflicting('waits for the router')
     const integrated = await conflicting('integrated')
-    // Two members' parts: the router integrates it, and its declarations wait for member attribution until retention archives it.
+    // Two members' parts: the router integrates it. Its result is out, so the record keeps the declarations for R5 and they hold
+    // no slot (#1550).
     expect(s.h.integrateDeliveryResult('router', integrated, { result: 'combined', to: 'owner' }, 'Integrated both parts')).toMatchObject({ ok: true })
     s.h.pass()
     expect(s.h.deliverables.integration(integrated)).toBeDefined()
@@ -244,7 +245,7 @@ describe('a split part that reports the same declaration again (#1542)', () => {
     const rows = (): Array<string | undefined> => (s.h.health() as Array<{ code: string; ticketId?: string }>).filter(p => p.code === 'deliverable-conflict').map(p => p.ticketId)
     expect(rows()).toEqual([waiting, unreadable])
     s.follow(0)
-    const open = PENDING_DELIVERY_LIMIT - 10
+    const open = PENDING_DELIVERY_LIMIT - 8
     for (let k = 0; k < open; k++) expect(s.ready(0, { result: `PR #41, version ${String(k)}`, to: 'owner' })).toMatchObject({ ok: true })
     expect(s.h.deliverables.pendingFor(s.parent)).toHaveLength(open)
     const host = s.h as unknown as { deliveryRoot: (id: string) => string }
@@ -257,8 +258,9 @@ describe('a split part that reports the same declaration again (#1542)', () => {
     expect(refused.error).toBe(`the delivery ledger is full: ${String(PENDING_DELIVERY_LIMIT)} final-delivery declarations wait (`
       + `${String(open)} wait for their split's parent ticket to complete, as its members complete their parts; `
       + '2 wait for the router to integrate their completed split (team health lists each such split as deliverable-conflict); '
-      + '8 belong to splits whose result is settled or integrated already, whose parent is archived, or whose ancestry cannot be read, and stay until state retention archives the split); '
+      + '6 belong to splits whose result is settled or integrated already, whose parent is archived, or whose ancestry cannot be read: integrated ones of several members leave once their result is delivered, the others when state retention archives the split); '
       + 'report not accepted. Report again once some of them are settled')
+    expect(s.h.deliverables.pendingFor(integrated)).toEqual([])
     // The same report without a deliverable is not held up by the ledger.
     expect(s.h.report('member-two', { state: 'working', summary: 'still on it' }, s.parts[1]!)).toMatchObject({ ok: true })
   })
