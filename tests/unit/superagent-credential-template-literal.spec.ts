@@ -7,7 +7,7 @@ import { describe, expect, it } from 'vitest'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { cleanupBeforeTempDirs, mkdtempSync } from '../temp-dirs.ts'
-import { auditCallRefs, credentialVerdict } from '../../src/superagent/host/credential-audit.ts'
+import { auditCallRefs, credentialTargetDigest, credentialVerdict } from '../../src/superagent/host/credential-audit.ts'
 
 const opts = { homeDir: '/home/u' }
 
@@ -298,13 +298,34 @@ describe('a span or a word that may be a command keeps its `..` from folding a f
 
 describe('a list of files in a credential variable is judged file by file (#1543)', () => {
   const pathsOf = (command: string, homeDir = '/home/u'): readonly string[] | undefined => credentialVerdict('bash', { command }, { homeDir }).paths?.['credential-file']
+  const keyOf = (command: string): string => { const verdict = credentialVerdict('bash', { command }, opts); return credentialTargetDigest({ command }, verdict.card, verdict.paths) }
+  const K1 = '/home/u/.ssh/id_rsa', K2 = '/home/u/.ssh/id_ed25519', KUBE = '/home/u/.kube/config'
   it('keys each file of the list by itself, so a `..` after a colon folds no file into another', () => {
-    expect(pathsOf('KUBECONFIG=/home/u/.ssh/id_rsa:/../x kubectl get pods')).toEqual(['/home/u/.ssh/id_rsa'])
-    expect(pathsOf('KUBECONFIG=/home/u/.ssh/id_ed25519:/../x kubectl get pods')).toEqual(['/home/u/.ssh/id_ed25519'])
+    expect(pathsOf(`KUBECONFIG=${K1}:/../x kubectl get pods`)).toContain(K1)
+    expect(pathsOf(`KUBECONFIG=${K2}:/../x kubectl get pods`)).toContain(K2)
+    expect(keyOf(`KUBECONFIG=${K1}:/../x kubectl get pods`)).not.toBe(keyOf(`KUBECONFIG=${K2}:/../x kubectl get pods`))
   })
   it('finds the file wherever it stands in the list, and a single file keeps its key', () => {
-    expect(pathsOf('KUBECONFIG=/tmp/a:/home/u/.kube/config kubectl get pods')).toEqual(['/home/u/.kube/config'])
-    expect(pathsOf('KUBECONFIG=/home/u/.kube/config kubectl get pods')).toEqual(['/home/u/.kube/config'])
+    expect(pathsOf(`KUBECONFIG=/tmp/a:${KUBE} kubectl get pods`)).toContain(KUBE)
+    expect(pathsOf(`KUBECONFIG=${KUBE} kubectl get pods`)).toEqual([KUBE])
     expect(pathsOf('KUBECONFIG=C:/Users/u/.kube/config kubectl get pods', 'C:/Users/u')).toEqual(['c:/Users/u/.kube/config'])
+  })
+  it('keys the whole value as one path as well, since a colon may be part of a directory name (review of #1572, B1)', () => {
+    const rel = K2.slice('/home/u/'.length)
+    // A workspace directory named `d:`: read as one path the value names the key, and one `..` fewer names a workspace file.
+    expect(pathsOf(`FOO=/home/u/work/d:/../../${rel} ./tool`)).toContain(K2)
+    expect(pathsOf(`FOO=/home/u/work/d:/../${rel} ./tool`)).not.toContain(K2)
+    // A credential under keys/ in a directory named by a timestamp: the rule needs the directory and the file in one word.
+    const stamped = '/a/keys/deep/x.json'.replace(/\/[^/]+(\/[^/]+)$/, '/2026-12-20T10:00:00$1')
+    expect(pathsOf(`GOOGLE_APPLICATION_CREDENTIALS=${stamped} ./deploy.sh`)).toEqual([stamped])
+    // A remote path is no list: it stays keyed by its call, so a later local read of the same name raises its own card.
+    expect(keyOf(`SRC=backup-host:${K2} ./restore.sh`)).toMatch(/^call:/)
+  })
+  it('splits what a script splits on `:`, and finds another team\'s ygl database in a list (review of #1572, N4)', () => {
+    const ifs = (key: string): readonly string[] | undefined => pathsOf(`C='/bin/cat:${key}:/../x' sh -c 'IFS=:; $C'`)
+    expect(ifs(K1)).toContain(K1)
+    expect(ifs(K2)).toContain(K2)
+    const ygl = 'YDB=/Users/team-owner/.ygl-trees-superagent/ygl-trees.db:/Users/other-session/.ygl-trees/ygl-trees.db ygl-trees --home /Users/team-owner/.ygl-trees-superagent node list'
+    expect(credentialVerdict('bash', { command: ygl }, { homeDir: '/Users/team-owner', ownYglHome: '/Users/team-owner/.ygl-trees-superagent' }).paths?.['credential-file']).toEqual(['/Users/other-session/.ygl-trees/ygl-trees.db'])
   })
 })
