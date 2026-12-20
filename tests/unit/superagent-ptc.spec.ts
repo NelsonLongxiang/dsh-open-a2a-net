@@ -136,6 +136,21 @@ describe('optional team PTC entry', () => {
     expect(h.removed).toHaveBeenCalledTimes(1)
   })
 
+  it('waits for a runtime on the executor without a warning; each registry mount warns while it waits (review of #1559, N5)', async () => {
+    const executor = host(), registry = host({ registry: true })
+    try {
+      await executor.load(); await executor.load(); await flush()
+      expect(executor.mounted).not.toHaveBeenCalled()
+      await executor.provide()
+      await vi.waitFor(() => expect(executor.mounted).toHaveBeenCalledTimes(2))
+      expect(executor.warn).not.toHaveBeenCalled()
+      await registry.load(); await registry.load(); await flush()
+      expect(registry.warn.mock.calls.map(call => call[0])).toEqual(Array(2).fill('superagent: PTC registry runtime unavailable; waiting for a compatible provider'))
+      await registry.provide()
+      await vi.waitFor(() => expect(registry.mounted).toHaveBeenCalledTimes(2))
+    } finally { await executor.ctx.fiber.dispose(); await registry.ctx.fiber.dispose() }
+  })
+
   it('reports a missing registry and refuses a broken registry dependency', async () => {
     const missing = Object.assign(new Error("Cannot find package '@deepseek-ai/dsh-tool-registry-ptc'"), { code: 'ERR_MODULE_NOT_FOUND' })
     const h = host({ registry: true, imported: async () => { throw missing } })
