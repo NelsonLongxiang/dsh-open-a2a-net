@@ -61,7 +61,8 @@ describe('the health check', () => {
     const { problemText } = await import('../../src/superagent/host/health-reminders.ts')
     expect(problemText({ code: 'member-wake-held', session: 'session-a', detail: 'memory-budget' })).toContain('成员会话 session-a 已空闲卸载，来活时的唤醒因宿主内存超出唤醒预算（memory-budget）挂在唤醒队列里')
     // #1524: when memory falls the guard checks the wake again, and a log too large to replay is still refused.
-    expect(problemText({ code: 'member-wake-held', session: 'session-a', detail: 'memory-budget' })).toContain('宿主内存回落后唤醒守卫会再查一次，日志太大无法回放（heap-expansion、log-too-large）时仍会被拒')
+    // Review of #1533 (nit 3): the whole card, which the zh banner equals (team-health-banner.client.spec.tsx).
+    expect(problemText({ code: 'member-wake-held', session: 'session-a', detail: 'memory-budget' })).toBe('成员会话 session-a 已空闲卸载，来活时的唤醒因宿主内存超出唤醒预算（memory-budget）挂在唤醒队列里，它的活可能还在等这次唤醒。宿主内存回落后唤醒守卫会再查一次，日志太大无法回放（heap-expansion、log-too-large）时仍会被拒，要先轮转它的日志；也可以请总工把活改派给已加载的成员')
   })
 
   it('owner decision card 2026-11-23: a problem about a session carries its seat name or title, the key stays the id', async () => {
