@@ -891,6 +891,10 @@ export class MemberExecutor implements Executor {
     const named = Object.entries(this.ticketMembers).filter(([, m]) => m.named && m.member === member).map(([id]) => id)
     return [...new Set([...held, ...named])].filter(open)
   }
+  /** #1525: waiting tickets whose last card this member refused, a cold member's included: the team offers them to it again. */
+  offeredTo(member: string): string[] {
+    return this.waiting.filter(w => this.refused.get(w.assignmentId)?.member === member).map(w => w.ticketId)
+  }
   /** #1268: follow `move-seat` replacements only when `member` is absent from the active pool so live members are never hijacked. */
   private resolvePreferred(member: string, members: readonly string[] = this.d.members()): string {
     if (members.includes(member)) return member
