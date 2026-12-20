@@ -117,6 +117,9 @@ describe('#990 P4: SplitBook.prune() and stateRetentionTick() integration', () =
 
     expect(host.inMemoryCacheSizes().splits.parents).toBe(2)
     internals.stateRetentionTick()
+    // #1505: a part goes on the run after its parent's (what is sent for the parent after it ends reads it), and the record then.
+    expect(internals.splits.isParent('old-parent')).toBe(true)
+    internals.stateRetentionTick()
     expect(host.inMemoryCacheSizes().splits.parents).toBe(1)
     expect(internals.splits.isParent('old-parent')).toBe(false)
     expect(internals.splits.isParent('live-parent')).toBe(true)

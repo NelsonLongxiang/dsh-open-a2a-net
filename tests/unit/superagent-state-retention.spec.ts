@@ -31,6 +31,11 @@ describe('#990 which tickets go', () => {
     const plan = planStateRetention(base({ tickets: [ticket('grand', 9), ticket('parent', 9, { answers: ['grand'] }), ticket('child', undefined, { follows: [{ parent: 'parent' }] }), ticket('lone', 9)] }), KEEP)
     expect(plan.tickets).toEqual(['lone'])
   })
+  it('a ticket the caller holds stays whatever its age, and so does what it names (#1505)', () => {
+    const tickets = [ticket('part', 9, { answers: ['named'] }), ticket('named', 9), ticket('loose', 9)]
+    expect(planStateRetention(base({ tickets }), KEEP).tickets).toEqual(['part', 'named', 'loose'])
+    expect(planStateRetention(base({ tickets }), { ...KEEP, held: new Set(['part']) }).tickets).toEqual(['loose'])
+  })
   it('an ended ticket whose end time does not parse stays', () => {
     const bad = { ...(ticket('bad', 9) as object), ended: { at: 'not a time', by: 'host', outcome: 'done' } } as never
     expect(planStateRetention(base({ tickets: [bad] }), KEEP).tickets).toEqual([])

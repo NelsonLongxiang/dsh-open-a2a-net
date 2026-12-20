@@ -11,14 +11,14 @@ import { describe, expect, it } from 'vitest'
 const bot = 'market/0123456789abcdef'
 const TEXT = '[ops] 写一段问候语。请分成两项、由总工拆单分给两个成员：甲 列出三种中文问候语；乙 从中挑一种并说明理由。'
 
-async function team() {
+async function team(options: { readonly stateKeepDays?: number } = {}) {
   const { SuperagentHost, END_RECEIPT_GRACE_MS } = await import('../../src/superagent/host/index.ts')
   let clock = Date.parse('2026-11-11T17:00:00.000Z')
   const calls: string[][] = []
   const host = new SuperagentHost({ canvasTeam: (name: string) => name === 'team' ? { local: ['session-r', 'session-a', 'session-b'], remote: [] } : undefined,
     home: mkdtempSync(join(tmpdir(), 'sa-split-')), logger: { info: () => {}, warn: () => {} }, deliverToSession: () => true, interval: () => () => {},
     homeUrl: () => 'http://127.0.0.1:1', now: () => new Date(clock).toISOString(), sessionName: (id: string) => id,
-    runCli: async (args: string[]) => { calls.push(args); return args[0] === 'admission' ? JSON.stringify({ admitted: true, rule: 'cli-deposit' }) : '{}' } } as never)
+    runCli: async (args: string[]) => { calls.push(args); return args[0] === 'admission' ? JSON.stringify({ admitted: true, rule: 'cli-deposit' }) : '{}' }, ...options } as never)
   expect(host.saveSettings({ canvas: 'team', router: 'session-r', sources: { a2a: true }, acceptMode: 'auto', bots: { a2a: [bot] }, rules: [{ name: 'deps', text: 'Do what the market dispatches.' }] }, () => true)).toMatchObject({ ok: true })
   const settle = async () => { for (let i = 0; i < 20; i++) { host.pass(); await new Promise(r => setTimeout(r, 5)) } }
   const receive = (n: string, text = TEXT) => {
@@ -74,6 +74,38 @@ describe('the router splits a request only when it asks for parts', () => {
     const tickets = JSON.parse(receipt[receipt.indexOf('--tickets') + 1]!) as Array<{ title: string; state: string; outcome: string }>
     expect(tickets.map(x => [x.title, x.state, x.outcome])).toEqual([['甲：三种问候语', 'ended', 'completed'], ['乙：挑一种', 'ended', 'completed']])
     expect(receipt.at(-1)).toContain('全部子项完成')
+    await t.host.stop()
+  })
+
+  it('a part that ended days before the last one still counts when the parent settles, with retention on (#1505)', async () => {
+    const { splitRequest } = await import('../../src/superagent/host/tools.ts')
+    const t = await team({ stateKeepDays: 2 })
+    const task = t.receive('2')
+    const out = splitRequest(t.host, { trigger_id: '2', title: '问候语（两项）', scope: '写一段问候语', reason: '需求要求分成两项', rules: ['deps'], asked: '请分成两项、由总工拆单分给两个成员', parts })
+    expect(out).toMatchObject({ ok: true })
+    const parent = out.ticket_id as string, children = out.parts as string[]
+    await t.settle()
+    const memberOf = (ticket: string) => t.host.executor.list().find(b => b.ticketId === ticket)!.member
+    const second = memberOf(children[1]!)
+    expect(t.host.report(memberOf(children[0]!), { state: 'ready', summary: '你好／您好／嗨' }, children[0])).toMatchObject({ ok: true })
+    await t.settle(); t.advance(t.END_RECEIPT_GRACE_MS + 1_000); await t.settle()
+    expect(t.host.store.tickets.get(children[0]!)?.ended).toBeDefined()
+    // Three days on, past the two-day horizon, retention runs while the second part is still open.
+    t.advance(3 * 24 * 3_600_000)
+    ;(t.host as unknown as { stateRetentionTick: () => void }).stateRetentionTick()
+    expect(t.host.store.tickets.get(children[0]!)).toBeDefined()
+    expect(t.host.report(second, { state: 'ready', summary: '选「您好」：正式又亲切' }, children[1])).toMatchObject({ ok: true })
+    await t.settle()
+    expect(t.host.store.tickets.get(parent)?.ended?.outcome).toBe('completed')
+    // The parent has ended and its ending receipt waits out its grace: retention runs again, and the receipt still names both parts.
+    ;(t.host as unknown as { stateRetentionTick: () => void }).stateRetentionTick()
+    expect(t.host.store.tickets.get(children[0]!)).toBeDefined()
+    t.advance(t.END_RECEIPT_GRACE_MS + 1_000); await t.settle(); await t.settle()
+    const formal = t.calls.filter(a => a[0] === 'receipt' && a[1] === task && !a.includes('--acknowledged') && !a.includes('--progress'))
+    expect(formal).toHaveLength(1)
+    const receipt = formal[0]!
+    const tickets = JSON.parse(receipt[receipt.indexOf('--tickets') + 1]!) as Array<{ title: string; state: string; outcome: string }>
+    expect(tickets.map(x => [x.title, x.state, x.outcome])).toEqual([['甲：三种问候语', 'ended', 'completed'], ['乙：挑一种', 'ended', 'completed']])
     await t.host.stop()
   })
 

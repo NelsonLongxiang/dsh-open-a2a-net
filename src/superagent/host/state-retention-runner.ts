@@ -73,14 +73,14 @@ const dayOf = (iso: string | undefined, fallback: number): string => {
  * @param store the team's store (its document is rewritten once by `prune`)
  * @param root the team's directory; the archive is `<root>/archive/`
  */
-export function applyStateRetention(store: JsonRepositories, options: { readonly root: string; readonly now: number; readonly keepDays: number }): RetentionRun {
+export function applyStateRetention(store: JsonRepositories, options: { readonly root: string; readonly now: number; readonly keepDays: number; readonly held?: ReadonlySet<string> }): RetentionRun {
   const none = (reason: RetentionRun['reason']): RetentionRun => ({ pruned: false, tickets: 0, triggers: 0, decisions: 0, outbox: 0, threads: 0, archives: [], reason })
   if (!Number.isFinite(options.keepDays) || options.keepDays < 0) throw new RangeError('keepDays must be 0 (off) or a positive number of days')
   if (options.keepDays === 0) return none('disabled')
   if (store.loadError !== undefined) return none('store-unreadable')
 
   const input = store.retentionInput()
-  const plan = planStateRetention(input, { now: options.now, keepMs: options.keepDays * DAY })
+  const plan = planStateRetention(input, { now: options.now, keepMs: options.keepDays * DAY, ...(options.held !== undefined ? { held: options.held } : {}) })
   const planThreads = plan.threads ?? []
   const total = plan.tickets.length + plan.triggers.length + plan.decisions.length + plan.outbox.length + planThreads.length
   if (total === 0) return none('nothing-to-prune')
