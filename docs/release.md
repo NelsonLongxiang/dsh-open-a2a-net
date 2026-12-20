@@ -21,9 +21,9 @@
 
 ### 升级注意
 
-- **DSH 0.3.0-rc.3 节点要装 v0.8.10 或本版（#1529）**：rc.3 把预设作用域里的工具选择接口从 `setExecutor` 换成了 `setRoot`。0.8.10-hotfix.7 及更早的版本只认 `setExecutor`，在 rc.3 上 `a2a-net-ptc` 预设会坏掉，团队席位会静默退回原生工具，code mode 关闭。v0.8.10 已经认得 `setRoot`（`3977d062`）；本版另外会在宿主没有任何 code mode 接口时打 warn，并在团队健康里报出（#1531）。换装后，可以按 #1450 清单第 3 步的验收核对：`agentPresets/list` 里没有 `broken`，团队席位新一轮请求带 `run_code`。
+- **DSH 0.3.0-rc.3 节点要装 v0.8.10 或本版（#1529）**：rc.3 把预设作用域里的工具选择接口从 `setExecutor` 换成了 `setRoot`。0.8.10-hotfix.8 及更早的版本只认 `setExecutor`，在 rc.3 上 `a2a-net-ptc` 预设会坏掉，团队席位会静默退回原生工具，code mode 关闭。v0.8.10 已经认得 `setRoot`（`3977d062`）；本版另外会在宿主没有任何 code mode 接口时打 warn，并在团队健康里报出（#1531）。换装后可以这样核对（#1450 第 3 步评论里建议补上的两项）：`agentPresets/list` 里没有 `broken`，团队席位新一轮请求带 `run_code`。
 - **空闲成员卸载默认开启（#990，#1488）**：本地 superagent 成员同时满足下面三条时，宿主把它卸载：
-  - 运行时空闲满 `superagentIdleUnloadHours`（默认 4 小时，取整小时，1–168）；
+  - 运行时空闲满 `superagentIdleUnloadHours`（默认 4 小时，填 1–168 的整数；填非整数或超出范围时谁都不卸载）；
   - 手上没有在办或排队的工作；
   - 唤醒守卫能把它重新加载回来。
 
@@ -31,14 +31,14 @@
 
   以下两类成员不卸载：
   - 列在 `wakeExcludeSessions` 里的成员；
-  - 日志超过 `wakeMaxLogMiB`、且 `wakeOverLimitPolicy` 为 `queue`（默认）或 `skip` 的成员。
+  - 日志超过 `wakeMaxLogMiB`、且 `wakeOverLimitPolicy` 为 `queue` 或 `skip` 的成员（不设策略时，没设 `wakeMaxLogMiB` 默认 `queue`，设了默认 `skip`）。
 
   回退：设 `superagentIdleUnload: false`，或设环境变量 `DSH_SUPERAGENT_IDLE_UNLOAD=0`，重启宿主后生效。
-- **run_code 程序里的调用并进程序那张卡（#1474，#1497）**：程序在代码里原样写出的命令或文件，被它派出的 `bash`、读写工具碰到凭据时，不再各出一张卡，只在程序的卡上列出这次调用的命令预览（已遮蔽，相同的只列一次，最多 5 条）。列满之后的新调用、运行时拼出来的命令或路径、外层卡已决定或超时关掉后的外发，照旧各自出卡。
+- **run_code 程序里的调用并进程序那张卡（#1474，#1497）**：程序在代码里原样写出的命令或文件，被它派出的 `bash`、读写工具碰到凭据时，不再各出一张卡，只在程序的卡上列出这次调用的命令预览（已遮蔽，相同的只列一次，最多 5 条）。列满之后的新调用、运行时拼出来的命令或路径、外层卡已决定或超时关掉后的外发、程序卡出卡 10 分钟之后的调用等，照旧各自出卡。
 
 ### 能力与行为变化
 
-- #1488：唤醒内存预算把 swap 也算进去；另外周期性检查 V8 堆，压力高时告警。
+- #1488：唤醒内存预算把 swap 也算进去（仅 Linux，其他平台只算 RSS）；另外周期性检查 V8 堆，压力高时告警。
 - #1497：程序那张卡上的「在团队设置里禁用这个工具」只在两个条件都满足时生效：卡上列出的调用都来自同一个工具，并且至少一条来自出卡的程序。生效时禁的就是那个工具，否则照旧拒绝。
 - #1532（#1529 第 2 项）：本团队的本机席位里，预设本该带 code mode 的（成员、办公模式成员、观察者），如果本进程为它建的最近一次请求有 `bash` 或 `pwsh`、没有 `run_code`，团队健康会报出这一席（`member-code-mode-off`）。读的是会话自己记下的 `request/header`，也就是 #1450 清单切换后要核的那一项，只是比它窄：同时带 `run_code` 和 `bash` 的请求不报。原因分两种：`native-tools` 每席一行，原因看宿主日志里以 `superagent:` 开头的警告；`tools-row-mode` 是旧版工具（DSH 0.2.1），整机只报一行、写明各席位，推荐换到 DSH 0.2.2 或 0.3.0。宿主配置里 tools 行的 `mode` 是本机所有会话的默认，总工也在内，设成 `ptc` 还要有 PTC runtime（#1538）。重启后，席位第一次请求之前不报；闲置释放期间沿用上一次的结果。宿主整体没有 code mode 接口时，只报 #1531 的那一行。旧版工具那一行和 #1531 那一行原因、建议都不同，各有各的健康键：一张没处理的卡、一次「先忽略 24 小时」只管自己那一行（#1551）。两段席位文案引的 `docs/design/superagent-ptc-activation.md` 随包发出。
 
@@ -96,6 +96,7 @@
 - `wakeOverLimitPolicy: 'defer'` 或 `wakeMaxLogMiB: 0` 时，日志估算回放大小（8 倍）单独就达到唤醒预算的成员也会被卸载，之后每次交接唤醒都以 `heap-expansion` 被拒。团队健康会报 `member-wake-refused`，轮转它的日志后能唤回（#1502 第 2 项）。`skip`、`defer` 策略下，这类成员的唤醒若又被挂起，挂起期间健康只报 `member-wake-held`；内存回落、守卫再查时才再报 `heap-expansion` 拒绝（#1524）。
 - 路由席到保留期满还没整合的拆分冲突，仍随父单归档离开，冲突记录不进归档；在这之前团队健康一直报着它（#1510 第 3 项，#1534）。拆分清理时子单停不下来、它的请求又已离开时，这条清理会一直留着；手动停掉那个子单，下一次归档就会收掉（#1514 评审）。
 - 卸载期间到达的路由找不到这名成员。助理的 `session prompt` 对已卸载成员回「未加载」，同伴消息被拒，都不会唤醒它（#1488 已知限制）。
+- `a2a-net serve` 缺运行时包时打印的安装行是 `npm i @nelsonlongxiang/dsh-open-a2a-net@0.8.11 …`，npm 上没有这个版本：把第一个包换成 Release 的 tgz 路径，其余照抄。
 
 
 ### 本版全部 PR（新到旧，共 37 个）
@@ -114,7 +115,7 @@
 - fix(wake-guard): answer wakeExcludeSessions short ids as the team health does (#1540) [#1541](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1541)
 - fix(superagent): a split ignores each part request alone, and takes back part sender cards (#1519) [#1539](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1539)
 - docs(superagent): say when a held wake's row goes; pin the held-wake texts (#1524) [#1533](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1533)
-- fix(superagent): say where a split part's work is when it cannot be judged alone (#1519) [#1535](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1535)
+- fix(superagent): say where a split part's work is when it cannot be judged again (#1519) [#1535](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1535)
 - fix(superagent): a split's retry takes back a part request queued again after its ignore (#1519) [#1536](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1536)
 - feat(superagent): show a seat whose latest request had native tools (#1529) [#1532](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1532)
 - fix(superagent): a split's parts inherit the owner's take of the request (#1519) [#1526](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1526)
@@ -129,7 +130,7 @@
 - fix(superagent): pair a program's template literals after one with ${…} [#1513](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1513)
 - fix: say in team health when an unloaded member's wake was refused (#1502) [#1509](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1509)
 - fix(superagent): read a template literal's path in program text like a quoted one's (#1500) [#1506](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1506)
-- fix(superagent): let a split's parts go once nothing can reach them (#1505) [#1508](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1508)
+- fix(superagent): let a split's parts go once nothing can reach them (#1505 follow-up) [#1508](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1508)
 - fix(superagent): keep what a split still needs out of state retention (#1505) [#1507](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1507)
 - fix(superagent): bound split records and per-session host maps (#990 P4, P5) [#1504](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1504)
 - fix(superagent): a call a run_code program dispatches counts once with the program (#1474) [#1497](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1497)
