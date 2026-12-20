@@ -1,6 +1,6 @@
 /** #1529: a host whose tools offer no code-mode API shows it in the team's health, the reminder and the banner. */
 import { describe, expect, it } from 'vitest'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { mkdtempSync } from '../temp-dirs.ts'
@@ -185,7 +185,13 @@ describe('a seat whose latest request had native tools (#1529)', () => {
       .flatMap(path => readFileSync(new URL(path, import.meta.url), 'utf8').split('\n').filter(line => !/^\s*(\*|\/\/|\/\*)/.test(line))
         .flatMap(line => [...line.matchAll(/docs\/[\w./-]+\.md/g)].map(m => m[0]))))
     expect(cited).toContain('docs/design/superagent-ptc-activation.md')
-    for (const doc of cited) expect(files.some(f => doc === f || doc.startsWith(f + '/')), doc).toBe(true)
+    // npm skips a `files` entry that names no file, so a moved or renamed document would ship nothing (review of #1551, N1).
+    const shipped = (doc: string): boolean => files.some(f => !f.startsWith('!') && (doc === f || doc.startsWith(f + '/')))
+      && !files.some(f => f.startsWith('!') && (doc === f.slice(1) || doc.startsWith(f.slice(1) + '/')))
+    for (const doc of cited) {
+      expect(shipped(doc), doc).toBe(true)
+      expect(existsSync(new URL('../../' + doc, import.meta.url)), doc).toBe(true)
+    }
   })
 
   it('reports only the host-wide gap when the tools have no code-mode API at all', () => {

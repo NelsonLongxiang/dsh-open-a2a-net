@@ -8520,7 +8520,8 @@ export class SuperagentHost {
     // Otherwise, each local seat whose preset carries code mode but whose model saw a shell tool and no run_code on its
     // latest request this process built: a seat restored from its log says nothing before its first request since the load
     // (review of #1532, B1). On old tools that is the tools row's own `mode`, not a missing seam (S2): one setting for the
-    // whole host, so the host gets one row that names its seats, keyed once like the gap above (second review, S2).
+    // whole host, so the host gets one row that names its seats, keyed once on its own (`member-code-mode-off:tools-row-mode`,
+    // #1551), apart from the gap above, whose cause and remedy differ (second review, S2).
     else {
       const oldTools = this.d.toolsRowMode?.() === true
       const seats: string[] = []
