@@ -267,8 +267,9 @@ export class A2aReceipts {
    * ledger: each dead letter was a message the team did not take, and nobody told its sender). A message delivered into
    * a ticket as a follow-up is acknowledged, and gets its outcome when the ticket ends; one the team decided not to take
    * (observe mode, a sender not on the list, a stop an agent may not give, the router's ignore) gets a `rejected` receipt
-   * with the reason. A ticket's own request keeps its acknowledgement and result receipts. One at a time per pass;
-   * a failure is tried again on a later pass.
+   * with the reason. A ticket's own request keeps its acknowledgement and result receipts. A split's part request is the
+   * host's copy of a request, not a message to the team address: it gets no outcome and raises no sender card (#1515,
+   * #1518). One at a time per pass; a failure is tried again on a later pass.
    */
   receiptOtherMessages(): void {
     if (this.outcomeReceipting || !this.d.a2aOn()) return
@@ -302,10 +303,10 @@ export class A2aReceipts {
     const due = new Map<string, { channel: NonNullable<Trigger['channel']>; text: string; outcome: 'completed' | 'rejected' | 'failed'; ticketId?: string }>()
     const consider = (triggerId: string, make: () => { text: string; outcome: 'completed' | 'rejected' | 'failed'; ticketId?: string }): void => {
       if (isTicketOrigin(triggerId) || due.has(triggerId) || this.outcomeReceipted.has(triggerId)) return
-      const trigger = this.d.store.triggers.get(triggerId)
       // #1515: a part request of a split is the host's copy of the request (`splitOf`), not a message of the requester's: the
       // request's one formal answer is its ticket's ending receipt, so a part's ignore or failure is not told to the requester.
-      if (trigger?.meta?.splitOf !== undefined) { this.markOutcomeReceipted(triggerId); return }
+      if (this.d.store.triggers.isSplitPart(triggerId)) { this.markOutcomeReceipted(triggerId); return }
+      const trigger = this.d.store.triggers.get(triggerId)
       const channel = trigger?.source === 'a2a' && trigger.human !== true ? trigger.channel : undefined
       const task = channel?.address.task
       const ledger = task === undefined ? undefined : this.ledgerOf(task)
@@ -334,6 +335,10 @@ export class A2aReceipts {
       for (const decision of decisions) {
         if (decision.kind !== 'ignore') continue
         decision.triggerIds.forEach((triggerId, i) => {
+          // #1518: nor does a part request reach the sender-card hold below. The owner's take of the request covers its
+          // trigger id only, so the gate refuses a part `botNotListed`; a card about the host's own part would ask the owner
+          // again about a request already taken, and taking it would hold the split's cleanup for good.
+          if (this.d.store.triggers.isSplitPart(triggerId)) { this.markOutcomeReceipted(triggerId); return }
           const reason = decision.reason.find(r => r.triggerId === triggerId)
             ?? decision.reason.find(r => r.triggerId === undefined && r.code === COMPLETED_WITHOUT_TICKET)
             ?? decision.reason[decision.reason.length === decision.triggerIds.length ? i : 0]

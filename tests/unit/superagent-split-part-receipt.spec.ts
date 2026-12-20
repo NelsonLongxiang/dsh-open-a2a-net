@@ -1,13 +1,18 @@
 // @vitest-environment node
 /**
- * #1515: a part request of a split is the host's copy of the request. When a split fails and its part request is ignored,
- * the requester hears nothing about that part: the request's one formal answer is its ticket's ending receipt.
+ * #1515, #1518: a part request of a split is the host's copy of the request. When a split fails and a part request is
+ * ignored or goes unjudged, the requester hears nothing about that part and the owner gets no sender card about it: the
+ * request's one formal answer is its ticket's ending receipt.
  */
 import { cleanupBeforeTempDirs, mkdtempSync } from '../temp-dirs.ts'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { describe, expect, it } from 'vitest'
-import { SuperagentHost } from '../../src/superagent/host/index.ts'
+import { describe, expect, it, vi } from 'vitest'
+import { SENDER_TAKE, SuperagentHost } from '../../src/superagent/host/index.ts'
+import { A2aReceipts, UNAVAILABLE_RECEIPT_GRACE_MS } from '../../src/superagent/host/receipts.ts'
+import { JsonRepositories } from '../../src/superagent/host/store.ts'
+import type { A2aSource } from '../../src/superagent/host/a2a-source.ts'
+import type { Trigger } from '../../src/superagent/upstream/dsh-superagent/src/core/index.ts'
 
 const ASKED = '请分成两项、由总工拆单分给两个成员'
 const TEXT = '[ops] 写一段问候语。请分成两项、由总工拆单分给两个成员：甲 列出三种中文问候语；乙 从中挑一种并说明理由。'
@@ -15,19 +20,28 @@ const bot = 'market/0123456789abcdef'
 const TASK = 'direct-000000000001'
 const parts = [{ title: '甲：三种问候语', scope: '列出三种中文问候语' }, { title: '乙：挑一种', scope: '从中挑一种并说明理由' }]
 
+/** A host with a stubbed CLI that has the request, from a sender on the team's list or not. */
+function mount(listed: boolean) {
+  const time = { now: Date.parse('2026-11-11T17:00:00.000Z') }
+  const calls: string[][] = []
+  const host = new SuperagentHost({ canvasTeam: (team: string) => team === 'team' ? { local: ['session-r', 'session-a', 'session-b'], remote: [] } : undefined,
+    home: mkdtempSync(join(tmpdir(), 'sa-split-part-receipt-')), logger: { info: () => {}, warn: () => {} },
+    deliverToSession: () => true, interval: () => () => {}, homeUrl: () => 'http://127.0.0.1:1', now: () => new Date(time.now).toISOString(), sessionName: (id: string) => id,
+    runCli: async (args: string[]) => { calls.push(args); return args[0] === 'admission' ? JSON.stringify({ admitted: true, rule: 'cli-deposit' }) : '{}' } } as never)
+  cleanupBeforeTempDirs(() => host.stop())
+  expect(host.saveSettings({ canvas: 'team', router: 'session-r', sources: { a2a: true }, acceptMode: 'auto', ...(listed ? { bots: { a2a: [bot] } } : {}), rules: [{ name: 'deps', text: 'Do what the market dispatches.' }] }, () => true)).toMatchObject({ ok: true })
+  host.engine.receive({ id: '1', source: 'a2a', threads: [{ source: 'a2a', id: 'ctx-1' }], actor: { source: 'a2a', id: bot }, human: false, addressed: 'direct', at: new Date(time.now).toISOString(), text: TEXT,
+    channel: { source: 'a2a', thread: 'a2a:ctx-1', address: { caller: bot, task: TASK, context: 'ctx-1' } }, meta: { proof: 'cli-identity', admission: 'cli-deposit', taskId: TASK } } as never)
+  const settle = async (): Promise<void> => { for (let i = 0; i < 8; i++) { host.pass(); await new Promise(resolve => setTimeout(resolve, 5)) } }
+  // The formal receipts the requester's task got, by outcome (an acknowledgement is not one).
+  const outcomes = (): string[] => calls.filter(a => a[0] === 'receipt' && a[1] === TASK && a.includes('--outcome')).map(a => a[a.indexOf('--outcome') + 1]!)
+  return { host, settle, outcomes }
+}
+
 describe('#1515 a failed split tells the requester only how the request ended', () => {
   it('sends no outcome receipt for an ignored part request, and the ending receipt when the request\'s ticket ends', async () => {
     const { splitRequest } = await import('../../src/superagent/host/tools.ts')
-    const time = { now: Date.parse('2026-11-11T17:00:00.000Z') }
-    const logs: string[] = []
-    const host = new SuperagentHost({ canvasTeam: (team: string) => team === 'team' ? { local: ['session-r', 'session-a', 'session-b'], remote: [] } : undefined,
-      home: mkdtempSync(join(tmpdir(), 'sa-split-part-receipt-')), logger: { info: (...args: unknown[]) => { logs.push(args.map(String).join(' | ')) }, warn: () => {} },
-      deliverToSession: () => true, interval: () => () => {}, homeUrl: () => 'http://127.0.0.1:1', now: () => new Date(time.now).toISOString(), sessionName: (id: string) => id,
-      runCli: async (args: string[]) => (args[0] === 'admission' ? JSON.stringify({ admitted: true, rule: 'cli-deposit' }) : '{}') } as never)
-    cleanupBeforeTempDirs(() => host.stop())
-    expect(host.saveSettings({ canvas: 'team', router: 'session-r', sources: { a2a: true }, acceptMode: 'auto', bots: { a2a: [bot] }, rules: [{ name: 'deps', text: 'Do what the market dispatches.' }] }, () => true)).toMatchObject({ ok: true })
-    host.engine.receive({ id: '1', source: 'a2a', threads: [{ source: 'a2a', id: 'ctx-1' }], actor: { source: 'a2a', id: bot }, human: false, addressed: 'direct', at: new Date(time.now).toISOString(), text: TEXT,
-      channel: { source: 'a2a', thread: 'a2a:ctx-1', address: { caller: bot, task: TASK, context: 'ctx-1' } }, meta: { proof: 'cli-identity', admission: 'cli-deposit', taskId: TASK } } as never)
+    const { host, settle, outcomes } = mount(true)
     host.pass()
     // The second part's accept fails; the cleanup stops the first part and ignores the second part's request, and the
     // request runs as one ticket.
@@ -38,13 +52,68 @@ describe('#1515 a failed split tells the requester only how the request ended', 
     expect(out).toMatchObject({ ok: false, code: 'part' })
     const ignored = host.store.decisions.list().filter(d => d.kind === 'ignore').flatMap(d => d.triggerIds)
     expect(ignored.some(id => id.startsWith('split-'))).toBe(true)
-    const settle = async (): Promise<void> => { for (let i = 0; i < 5; i++) { host.pass(); await new Promise(resolve => setTimeout(resolve, 5)) } }
     await settle()
-    expect(logs.filter(line => line.includes('got its outcome receipt'))).toEqual([])
-    expect((host as unknown as { a2a: { answered: (task: string) => boolean } }).a2a.answered(TASK)).toBe(false)
+    expect(outcomes()).toEqual([])
     host.engine.stopTicket(out.ticket_id as string, 'done by the owner')
-    time.now += 10 * 60_000
     await settle()
-    expect(logs.some(line => line.includes('got the ending receipt') && line.includes(String(out.ticket_id)) && line.includes(TASK))).toBe(true)
+    expect(outcomes()).toEqual(['abandoned'])
+  })
+
+  it('#1518: raises no sender card about a part of a request the owner took once, and a repeat of the split runs the request as one ticket', async () => {
+    const { splitRequest } = await import('../../src/superagent/host/tools.ts')
+    const { host, settle, outcomes } = mount(false)
+    await settle()
+    const senderCards = () => host.decisionCards().filter(card => card.source === 'sender')
+    const card = senderCards().find(c => c.by === '1')
+    expect(card).toBeDefined()
+    expect(host.decide(card!.id, 'choose', SENDER_TAKE)).toMatchObject({ ok: true, taken: true })
+    await settle()
+    // The take covers the request's own trigger, so the gate refuses the part requests `botNotListed` and the cleanup
+    // cannot confirm on this call.
+    const split = { trigger_id: '1', title: 'Both', scope: 'Both', reason: 'requested', asked: ASKED, parts }
+    expect(splitRequest(host, split)).toMatchObject({ ok: false, code: 'split-cleanup' })
+    await settle()
+    expect(senderCards()).toEqual([])
+    // The engine's ignore of the part settles the cleanup: the repeat the answer asks for runs the request as one ticket.
+    const again = splitRequest(host, split)
+    expect(again).toMatchObject({ ok: false, code: 'part' })
+    await settle()
+    expect(host.store.tickets.get(again.ticket_id as string)?.assignments.map(a => a.state)).toEqual(['running'])
+    expect(senderCards()).toEqual([])
+    expect(outcomes()).toEqual([])
+    host.engine.stopTicket(again.ticket_id as string, 'done by the owner')
+    await settle()
+    expect(outcomes()).toEqual(['abandoned'])
+  })
+
+  it('#1518: gives a part request\'s unavailable or botNotListed decision no receipt and no sender hold, and looks at it once', () => {
+    const store = new JsonRepositories('')
+    const at = '2026-12-04T00:00:00.000Z'
+    const now = new Date(Date.parse(at) + UNAVAILABLE_RECEIPT_GRACE_MS + 60_000).toISOString()
+    const trigger = (id: string, threadKey: string, task: string, meta: Record<string, unknown>): Trigger => ({
+      id, source: 'a2a', at, actor: { source: 'a2a', id: 'bot/1' }, text: `request ${id}`, meta,
+      channel: { source: 'a2a', thread: threadKey, address: { caller: 'bot/1', task } },
+    } as unknown as Trigger)
+    const rows: Array<[string, string, string, Record<string, unknown>, 'unavailable' | 'ignore', string]> = [
+      ['split-p-1', 'a2a:ctx-1#part1', 'task-1', { splitOf: 'parent-ticket' }, 'unavailable', 'timeout'],
+      ['split-p-2', 'a2a:ctx-1#part2', 'task-1', { splitOf: 'parent-ticket' }, 'ignore', 'botNotListed'],
+      // A message of a sender not on the list, which does reach the hold.
+      ['request-3', 'a2a:ctx-3', 'task-3', {}, 'ignore', 'botNotListed'],
+    ]
+    for (const [id, threadKey, task, meta, kind, code] of rows) {
+      store.triggers.save(trigger(id, threadKey, task, meta))
+      store.threads.save({ key: threadKey, ref: { source: 'a2a', id: threadKey }, createdAt: at, lastAt: at, subscriptions: [], pending: [] })
+      store.decisions.save({ id: `decision-${id}`, threadKey, kind, at, triggerIds: [id], reason: [{ code }] } as never)
+    }
+    const a2a = { answered: () => false, acknowledge: vi.fn(async () => 'sent' as const), send: vi.fn(async () => 'sent' as const) } as unknown as A2aSource
+    const senderHold = vi.fn((_triggerId: string) => 'hold' as const)
+    const receipts = new A2aReceipts({ store, a2a, a2aOn: () => true, now: () => now, ledger: () => 'owed', senderHold, logger: { info() {}, warn() {} } })
+    receipts.tick()
+    receipts.tick()
+    expect(a2a.send).not.toHaveBeenCalled()
+    expect(senderHold.mock.calls.map(([id]) => id)).toEqual(['request-3', 'request-3'])
+    expect((a2a.acknowledge as unknown as { mock: { calls: Array<[{ task?: string }]> } }).mock.calls.map(([address]) => address.task)).toEqual(['task-3'])
+    // Both part requests are marked on the first pass, so no later pass looks at them again.
+    expect(receipts.cacheSizes().outcomeReceipted).toBe(2)
   })
 })
