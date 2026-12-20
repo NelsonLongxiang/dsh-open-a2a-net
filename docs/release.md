@@ -9,6 +9,136 @@
 
 本节在发版前由发版 PR 补全；有不能漏的升级注意时先记在这里。
 
+## 0.8.11（正式版，发布为 GitHub Release）
+
+- 发布方式：同 0.8.10，只发 GitHub Release，包括附注标签、说明和 `npm pack` 的 tgz 附件，不发 npm。npm 的 `latest` 仍是 0.8.9，`preview` 仍是 0.8.10-hotfix.8。
+- 截点与发布：
+  - 发版 PR 以分支名 `next/0.8` 为基线。
+  - 合入后，在合并提交上打附注标签 `v0.8.11`，在该提交的干净检出上 `npm pack`，tgz 作为 Release 附件，Release 标为 Latest。
+  - tgz 的字节数、SHA-256 与 SHA-1 写在 Release 页面上。
+- 范围：`v0.8.10`（`29607b01`）之后合入 `next/0.8` 的 37 个 PR，用 `git log --first-parent v0.8.10..<截点>` 逐个核对。
+- 本次发布不含节点装版。
+
+### 升级注意
+
+- **DSH 0.3.0-rc.3 节点要装 v0.8.10 或本版（#1529）**：rc.3 把预设作用域里的工具选择接口从 `setExecutor` 换成了 `setRoot`。0.8.10-hotfix.8 及更早的版本只认 `setExecutor`，在 rc.3 上 `a2a-net-ptc` 预设会坏掉，团队席位会静默退回原生工具，code mode 关闭。v0.8.10 已经认得 `setRoot`（`3977d062`）；本版另外会在宿主没有任何 code mode 接口时打 warn，并在团队健康里报出（#1531）。换装后可以这样核对（#1450 第 3 步评论里建议补上的两项）：`agentPresets/list` 里没有 `broken`，团队席位新一轮请求带 `run_code`。
+- **空闲成员卸载默认开启（#990，#1488）**：本地 superagent 成员同时满足下面三条时，宿主把它卸载：
+  - 运行时空闲满 `superagentIdleUnloadHours`（默认 4 小时，填 1–168 的整数；填非整数时谁都不卸载，填 1–168 以外的数时配置校验不通过，宿主不加载本插件）；
+  - 手上没有在办或排队的工作；
+  - 唤醒守卫能把它重新加载回来。
+
+  宿主每 5 分钟巡一次，每次最多卸载一名。卸载后，有活来就经交接唤醒把它唤回，历史、工单和设置都保留；团队优先把活派给已加载的成员。
+
+  以下两类成员不卸载：
+  - 列在 `wakeExcludeSessions` 里的成员；
+  - 日志超过 `wakeMaxLogMiB`、且 `wakeOverLimitPolicy` 为 `queue` 或 `skip` 的成员（不设策略时，没设 `wakeMaxLogMiB` 默认 `queue`，设了默认 `skip`）。
+
+  回退：设 `superagentIdleUnload: false`，或设环境变量 `DSH_SUPERAGENT_IDLE_UNLOAD=0`，重启宿主后生效。
+- **run_code 程序里的调用并进程序那张卡（#1474，#1497）**：程序在代码里原样写出的命令或文件，被它派出的 `bash`、读写工具碰到凭据时，不再各出一张卡，只在程序的卡上列出这次调用的命令预览（已遮蔽，相同的只列一次，最多 5 条）。列满之后的新调用、运行时拼出来的命令或路径、外层卡已决定或超时关掉后的外发、程序调用 `run_code` 10 分钟之后才派出的调用等，照旧各自出卡。
+
+### 能力与行为变化
+
+- #1488：唤醒内存预算把 swap 也算进去（仅 Linux，其他平台只算 RSS）；另外周期性检查 V8 堆，压力高时告警。
+- #1497：程序那张卡上的「在团队设置里禁用这个工具」只在两个条件都满足时生效：卡上列出的调用都来自同一个工具，并且至少一条来自出卡的程序。生效时禁的就是那个工具，否则照旧拒绝。
+- #1532（#1529 第 2 项）：本团队的本机席位里，预设本该带 code mode 的（成员、办公模式成员、观察者），如果本进程为它建的最近一次请求有 `bash` 或 `pwsh`、没有 `run_code`，团队健康会报出这一席（`member-code-mode-off`）。读的是会话自己记下的 `request/header`，也就是 #1450 清单切换后要核的那一项，只是比它窄：同时带 `run_code` 和 `bash` 的请求不报。原因分两种：`native-tools` 每席一行，原因看宿主日志里以 `superagent:` 开头的警告；`tools-row-mode` 是旧版工具（DSH 0.2.1），整机只报一行、写明各席位，推荐换到 DSH 0.2.2 或 0.3.0。宿主配置里 tools 行的 `mode` 是本机所有会话的默认，总工也在内，设成 `ptc` 还要有 PTC runtime（#1538）。重启后，席位第一次请求之前不报；闲置释放期间沿用上一次的结果。宿主整体没有 code mode 接口时，只报 #1531 的那一行。旧版工具那一行和 #1531 那一行原因、建议都不同，各有各的健康键：一张没处理的卡、一次「先忽略 24 小时」只管自己那一行（#1551）。两段席位文案引的 `docs/design/superagent-ptc-activation.md` 随包发出。
+
+### 修复
+
+- #1496：写工具（`write`、`edit`、`Write`、`Edit`、`write_file`、`edit_file`）带目标路径时，凭据审计只按目标路径记类别。写入的内容、`new_string` 或工作目录里提到凭据文件名，不再被记成 `credential-file`。
+- #1503（#1499）：会话的工具作用域读不到时（未加载，或空闲卸载后仍算已加载），健康检查不再报 `extra-tool-unresolved`／`session-scope-unknown`，不再每小时出一张没人能处理的 P1 卡；`memberTools` 状态面仍留诊断行，设置写入的回执也仍列出这一行；作用域读得到且缺工具时照旧报 `not-in-session-scope`。
+- #1504（#990 P4、P5）：
+  - 分单记录：一次状态保留确实归档了行之后，父单和子单都已离开存量的分单记录会被清理；已释放的清理记录还要求它的触发也已不在存量里。没开 `stateKeepDays`，或者这次没有归档任何行（包括存量读出来是空的），都不清理。
+  - 宿主里按会话或引用记的表在每轮巡检末尾和每小时的保留节拍里按上限裁剪，先淘汰最久没用的：
+    - `modelResults` 1024 条，团队里的路由、成员、观察者不淘汰；
+    - `servedPeerGrants` 1024 条，仍在对外提供的成员不淘汰；
+    - `piPins` 1024 条，画布上的远端席位和手上还有工作的席位不淘汰；
+    - `refusalCounts` 512 条。
+  - 会话重置记录上限 512 条，最早重置的先淘汰，本轮候选（含刚重置的会话）不淘汰；一轮里没有候选时不裁剪；失败锁定不动。
+- #1507（#1505）：`superagentStateKeepDays` 默认 2，在用节点都受影响。分单的子单在父单还留在状态文件里时一律保留，父单归档后的下一轮再归档；拆分失败、清理还没完成时，清理涉及的子单也保留。此前某个子单比最后一个子单早结束 2 天以上就会被归档，父单从此不汇总、不结束，请求方收不到正式回执。
+- #1508（#1505 后续）：拆分失败、清理一直没完成时，清理涉及的子单只在父单还在状态文件里时保留，父单停掉并归档后的下一轮随之归档，不再一直留着。
+- #1506（#1500）：`run_code` 的代码、`node -e`／`python -c` 的内联代码里，模板字符串写出的绝对路径和单双引号写法一样读出去重路径，24 小时内同一路径不再每次出卡；含 `${…}` 的路径照旧未解析。
+  - 模板字符串里写的是一条带字面路径的命令时，比如 `` execSync(`ssh -i /srv/u/.ssh/deploy_key host uptime`) ``，和引号写法一样算未解析，只按无路径的 10 分钟间隔合并，不再按路径 24 小时去重。
+  - 引号串或模板字符串里的命令，文件名紧挨 `;`、`|`、`)` 这类分隔符时，记为未解析，不再漏掉这个文件、并到别的文件的卡上。
+  - shell 命令里的反引号是命令替换，仍按词读，判定不变。
+- #1513（#1506 评审 N5）：`run_code` 程序里出现含 `${…}` 的模板串后，后面的模板串不再两两配错。程序在这之后用模板串原样写出的命令，被它派出的调用碰到时记在程序那张卡上，不再各自出卡；含 `${…}` 的模板串本身照旧不算字面串，它的调用单独判定。
+- #1509（#1502）：空闲卸载的成员来活时唤醒被拒（比如内存超预算），团队健康报 `member-wake-refused`，写明原因，并说明失败 10 分钟后的下一次交接会再试。成员唤醒成功、在线、退网、归档，或 20 分钟内没有再失败时，这一行消失。
+- #1521、#1527（#1512、#1524）：`wakeOverLimitPolicy` 为 `skip` 或 `defer` 时，空闲卸载的成员来活，唤醒却因宿主内存超出唤醒预算挂在唤醒队列里：团队健康报 `member-wake-held`，写明原因。唤醒开始或被拒，或成员被加载后，这一行消失。提示写明内存回落后唤醒守卫会再查一次，日志太大无法回放的仍会被拒。派单行为不变：执行器仍先把活给空闲的已加载成员，没有的话等这名成员。
+- #1514（#1510 第 1、2 项）：拆分失败、清理一直没完成时，父单、子单和原请求都离开状态文件后，保留轮（包括重启后的启动轮）会把还在等的子单请求记为忽略，然后释放并删掉这条清理。此前它会一直留在 `split.json` 和状态文件里，挂着的子单请求也一直等着。迟到的重试把随父单离开的子单算作已停，照常答 `part`，回复写明那张单已经结束并离开团队状态。
+- #1534（#1510 第 3 项）：拆分的各子单声明的交付在结果、收件方或成员上不一致时，团队健康出一行 `deliverable-conflict`，写明各自的 result → recipient（成员），保留在运行时还写明父单约何时归档（`superagentStateKeepDays`，默认 2 天）。先告诉观察者，观察者一小时没处理再交属主卡；路由席整合后这一行消失。此前只有状态视图里的 `deliverableConflicts` 列着它，父单结束满保留期后连同子单归档，没整合的冲突跟着离开，哪里都没报过。
+- #1522（#1518）：属主经发送方卡接过一次请求后，路由席拆分这条请求：子单请求不再触发发送方卡。此前它在 `botNotListed` 忽略时进了发送方挡板，属主会收到一张关于宿主自己子单的卡，这张卡还占着发送方唯一的待定卡，同一发送方的下一条请求答 `busy`。
+- #1516（#1515）：拆分失败后，清理忽略或判不了的子单请求不再给原 A2A 请求方发 `rejected` 或 `failed`。子单请求是宿主克隆出来的请求，请求的正式回执只有一条，就是父单结束时的结束回执。此前请求方先收到一条 `rejected`，之后结束回执就发不出去了。
+- #1517（#1506 评审 S4、S5，#1513 评审 N1）：凭据审计从引号串、模板串里读路径时：
+  - 路径里有空白或分隔符（`<`、`>`、`|`、`;`、`(`、`)`、`&`、反引号），又带 `..` 时，记为未解析，按无路径的 10 分钟间隔合并。此前 `..` 会把读两个不同文件的命令折成同一个 24 小时去重键。文件工具的目标路径、shell 单词里这样的单一路径，本版也记为未解析（#1520）。
+  - 整段重扫时，`<`、`>`、`&`、反引号和 `|`、`;`、`(`、`)` 一样算分隔符：文件名紧挨 `&&`、`&` 或反引号时也记为未解析，不再漏掉这个文件。
+- #1531（#1529 第 1 项）：宿主的工具服务没有任何 code mode 接口（没有 `setRoot`、`setExecutor`，也不是有 `presentAs` 的旧版）时，团队预设的 code mode 入口会打一条 warn，团队健康报 `member-code-mode-off`。此前它直接返回，不留痕迹：0.8.10-hotfix.7 在 DSH 0.3.0-rc.3 上就是这样让三台节点的团队席位静默退回原生工具的。那三台换装本版（或 v0.8.10）后即恢复 code mode。
+- #1526（#1519 第 1、3 项）：属主在发送方卡上接下的请求能照常拆分了：拆出的子单请求沿父单继承这次接单，各子单都开成工单，不再出发送方卡。此前子单请求换了触发号，选「接这一单」时，闸门以 `botNotListed` 拒绝它，拆分先答 `split-cleanup`，最后请求只作为一张单执行；选「接这一单，并把发送方加进名单」时，子单以 `notExplicit` 被拒。只有拆分出的副本继承接单，同一发送方之后发来的消息，照旧各自等属主的卡。子单请求不能单独重新评估（`reevaluate` 回 `splitPart`），要重新评估原请求。
+- #1535、#1544（#1526 评审）：子单请求被拒绝重新判断（`splitPart`）时，报错写明它是哪个请求的副本、属于哪张父单的拆分，以及它的工作在哪张单里：拆分成功时是子单自己的单，拆分没成时是父单，清理确认后单票执行；此前它叫人改为重新评估原请求，可原请求已经开过单，引擎会直接略过，CLI 却报已排队。门面给它单独的下一步，不再说「改正后重发」。
+- #1536（#1519 第 2 项）：子单请求被拆分清理忽略之后又排进评估的（#1526 之前，有人重新评估它、或属主接下它的发送方卡时会这样），拆分重试时再记一次忽略，清理照常完成，请求作为一张单执行。此前评估被清理拦着、永远不结束，拆分怎么重试都答 `split-cleanup`；升级前已经卡住的宿主，升级后重试一次即可。
+- #1539、#1547（#1519 第 2 项的另一半、升级一案的另一半）：拆分清理忽略子单请求时只决定它自己：子单请求和别的消息在同一个评估里时，评估缩到只剩子单请求，别的消息回到排队、等自己的评估。此前这样的清理一直挂着，第一次忽略时还会把别的消息一起忽略，它的发送方收到带这次拆分原因的 `rejected` 回执；同一请求线程上两次拆分的清理也会互相挂住。升级前发出的子单发送方卡，升级后的第一轮就撤回，同一发送方的下一条消息照常出自己的卡。清理放开后，子单请求又被旧宿主排回评估的，每一轮和每次重试拆单都会再忽略它；拆分记录要等它决定完才删，它所在的评估也就不会作为子单候选送到总工手上。
+- #1541、#1545（#1540）：`wakeExcludeSessions` 里按 8 位短 ID 列的成员，唤醒守卫现在也认：`session-` 开头的会话按去掉前缀后的前 8 位对，没有这个前缀的（如裸 UUID）按开头 8 位对，导入的会话认 `import-<8 位>` 或这 8 位本身。此前守卫把 `session-b1111111…` 算成 `sessionb`，按短 ID 列进名单的成员照样被卸载、来活照样被唤醒，团队健康却当它已排除、不报未加载。两处现在用同一份读法。
+- #1548（#1510 第 3 项另一半）：拆分整合后、结果已送达的交付，父单和子单被状态保留期归档后仍留在交付表里，`resolve` 找得到，重启后也一样。此前归档后整合的见证跟着父单离开，这一行就看不到了，账本里却还留着。账本新记一张表，记下宿主在父单还在时核过、看到已送达的整合。
+- #1546（#1542）：同一张子单把同一份最终交付声明报很多次时，交付账本里只占一格。见证过的较新一份代替这张单之前留下的旧份，恢复时按最新一份结算；总工整合过、尚未投影的根，仍按整合列出的那几份保留。此前每报一次就多占一格，满 100 格后别的成员报 ready 也被拒，报错只说账本不可用。现在账本满了时，报错会写明有多少份声明在等父单完成或等总工整合，以及该请总工做什么。
+- #1511（#1474）：同一会话按同一来源（凭据文件和 grep 挑出的键名）读出令牌、发往同一个去处，在宿主 `bash` 工具里反复调用时，并进第一次那张卡，不再每条不同的命令各出一张；卡开着、属主本人选了「知道了」或超时自动关的这段时间都算。只认一种写法：先 `NAME=$(…)` 读一个文件，再用 `curl` 把这个变量只放在请求头里发出，后面可接只读响应的过滤。认不出的写法，比如打印、写文件、别的工具、运行时拼出的命令，照旧各自出卡。
+- #1557（#1510，#1548 评审跟进）：每轮状态保留在归档之前先核一次交付账本。A2A、远端成员、GitHub 的回复在回调里才记成已送达，保留轮赶在下一次巡检之前跑时，已送达的整合行在父单归档后照样留在交付表里。核对出错时写一条 warn，照常归档。
+- #1553（#1552）：唤醒排除名单的短 ID 只按插件显示的那一种取，即 `session-` 之后的前 8 个字符。前 8 个字符里有分隔符的会话只能写完整 ID，`deadbeef` 不再排除 `dead-beef-session-…`。导入会话在团队标签和工作台里显示成 `import-<8 位十六进制>`，原来是 `import-0`，现在和路由句柄、排除名单的写法一致，派单和 `move-seat` 也认这个短号。README 写明短 ID 不分大小写，短 ID 不是 8 位十六进制的会话只能写完整 ID。
+
+### 文档与测试
+
+- #1498：记录 v0.8.10 已发布，README 徽章改为指向 GitHub Release。
+- #1530（#1510，#1514 评审）：拆分清理的收尾补了「子单请求还在排队、没进评估」时的用例；设计文档 S2a 写明保留轮（每小时一次或启动时）会收掉没人再碰得到的清理，子单停不下来时停掉它即可。
+- #1533（#1527 评审的后续）：README 写全 `member-wake-held` 这一行什么时候消失，并写明单靠日志就达到唤醒预算的成员不论哪种策略都会被卸载（唤醒预算低于 `wakeMaxLogMiB` 的 8 倍时会碰到）。英文横幅说清被拒的是唤醒、要先轮转日志；中文横幅和提醒卡由测试钉成同一句话。
+
+### 已知限制
+
+- 升级前已经被归档掉子单的分单父单不会自动恢复，仍停在未结。被归档的子单可以在 `<team>/archive/state-<日>.jsonl` 里读回（#1505）。
+
+- `run_code` 程序里，`${…}` 中出现反引号（嵌套模板串，或那里的字符串、正则、注释里的反引号）时，后面的模板串仍会配错；`${…}` 里写的字符串不单独读出，它拼出的调用单独出卡。两者都是多出卡的方向（#1513）。
+- `wakeOverLimitPolicy: 'defer'` 或 `wakeMaxLogMiB: 0` 时，日志估算回放大小（8 倍）单独就达到唤醒预算的成员也会被卸载，之后每次交接唤醒都以 `heap-expansion` 被拒。团队健康会报 `member-wake-refused`，轮转它的日志后能唤回（#1502 第 2 项）。`skip`、`defer` 策略下，这类成员的唤醒若又被挂起，挂起期间健康只报 `member-wake-held`；内存回落、守卫再查时才再报 `heap-expansion` 拒绝（#1524）。
+- 路由席到保留期满还没整合的拆分冲突，仍随父单归档离开，冲突记录不进归档；在这之前团队健康一直报着它（#1510 第 3 项，#1534）。拆分清理时子单停不下来、它的请求又已离开时，这条清理会一直留着；手动停掉那个子单，下一次归档就会收掉（#1514 评审）。
+- 卸载期间到达的路由找不到这名成员。助理的 `session prompt` 对已卸载成员回「未加载」，同伴消息被拒，都不会唤醒它（#1488 已知限制）。
+- `a2a-net serve` 缺运行时包时打印的安装行是 `npm i @nelsonlongxiang/dsh-open-a2a-net@0.8.11 …`，npm 上没有这个版本：把第一个包换成 Release 的 tgz 路径，其余照抄。
+
+
+### 本版全部 PR（新到旧，共 37 个）
+
+- fix(wake-guard): one short session ID everywhere, as id8 shows it (#1552) [#1553](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1553)
+- fix(superagent): retention checks the delivery ledger once more before it archives (#1510) [#1557](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1557)
+- fix(superagent): one credential card per source and place (#1474) [#1511](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1511)
+- fix(superagent): a part's repeated declaration holds one ledger slot, and a full ledger says so (#1542) [#1546](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1546)
+- fix(superagent): key old tools' host row apart from the no-API row, and ship the note the seat texts cite (#1529) [#1551](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1551)
+- fix(superagent): an integrated deliverable keeps its row once its split is archived (#1510) [#1548](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1548)
+- fix(superagent): decide a released split cleanup's part request queued again (review of #1539) [#1547](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1547)
+- fix(superagent): a part's refusal names the part's own ticket, and the face test sees splitPart (#1519) [#1544](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1544)
+- fix(wake-guard): pin an import's short id without session-, and drop a candidate that never matches (#1540) [#1545](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1545)
+- fix(superagent): one host row for old tools' seats, and lead with the upgrade (#1529) [#1538](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1538)
+- fix(superagent): say on team health when a split's deliverables wait for the router (#1510) [#1534](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1534)
+- fix(wake-guard): answer wakeExcludeSessions short ids as the team health does (#1540) [#1541](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1541)
+- fix(superagent): a split ignores each part request alone, and takes back part sender cards (#1519) [#1539](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1539)
+- docs(superagent): say when a held wake's row goes; pin the held-wake texts (#1524) [#1533](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1533)
+- fix(superagent): say where a split part's work is when it cannot be judged again (#1519) [#1535](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1535)
+- fix(superagent): a split's retry takes back a part request queued again after its ignore (#1519) [#1536](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1536)
+- feat(superagent): show a seat whose latest request had native tools (#1529) [#1532](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1532)
+- fix(superagent): a split's parts inherit the owner's take of the request (#1519) [#1526](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1526)
+- fix(superagent): say when the host's tools offer no code-mode API (#1529) [#1531](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1531)
+- test(superagent): settle a held cleanup whose part request is still queued (#1510) [#1530](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1530)
+- fix: say what happens to a held wake once memory falls (#1524) [#1527](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1527)
+- fix(superagent): a split's part request raises no sender card (#1518) [#1522](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1522)
+- fix(superagent): settle a failed split's leftovers once nothing reaches them (#1510) [#1514](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1514)
+- fix: say in team health when an unloaded member's wake is held in the queue (#1512) [#1521](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1521)
+- fix(superagent): harden reading paths out of quoted and template spans (reviews of #1506, #1513) [#1517](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1517)
+- fix(superagent): tell a requester nothing about a failed split's part request (#1515) [#1516](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1516)
+- fix(superagent): pair a program's template literals after one with ${…} [#1513](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1513)
+- fix: say in team health when an unloaded member's wake was refused (#1502) [#1509](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1509)
+- fix(superagent): read a template literal's path in program text like a quoted one's (#1500) [#1506](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1506)
+- fix(superagent): let a split's parts go once nothing can reach them (#1505 follow-up) [#1508](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1508)
+- fix(superagent): keep what a split still needs out of state retention (#1505) [#1507](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1507)
+- fix(superagent): bound split records and per-session host maps (#990 P4, P5) [#1504](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1504)
+- fix(superagent): a call a run_code program dispatches counts once with the program (#1474) [#1497](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1497)
+- fix(superagent): an unreadable session tool scope raises no extraTools health problem (#1499) [#1503](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1503)
+- fix(superagent): unload idle members and account for swap/heap pressure (#990) [#1488](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1488)
+- docs(release): record v0.8.10 as published; README badge points at the GitHub Release [#1498](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1498)
+- fix(superagent): judge a write or an edit by its target alone (#1474) [#1496](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1496)
+
 ## 0.8.10（正式版，已发布为 GitHub Release）
 
 - 状态（2026-12-19 按标签与 GitHub Release 读回核正）：标签 `v0.8.10` 指向发版 PR #1495 的合并提交 `29607b0118cac03a5c4d16227268aac305a4231b`。[GitHub Release](https://github.com/NelsonLongxiang/dsh-open-a2a-net/releases/tag/v0.8.10) 发布于 `2026-12-19T20:27:40Z`；附件 `nelsonlongxiang-dsh-open-a2a-net-0.8.10.tgz` 3,318,477 字节，SHA-256 `9c85e64a9249dd15d44bb0d53ad0b23f44fe2093e93782de6688e1fa3d8c6010`（与 GitHub 记录的附件 `digest` 一致），SHA-1 `01b41293ffdeb22bbe49bcce2b4296b550d09d5c`。包内 667 个文件；在新目录离线安装该附件后 `a2a-net --version` 输出 `0.8.10`。npm 未发布：`latest` 仍是 0.8.9，`preview` 仍是 0.8.10-hotfix.8。
