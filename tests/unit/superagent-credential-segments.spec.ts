@@ -297,3 +297,27 @@ describe('a command that reads nothing, whatever stands before it', () => {
     timed(`${'a;'.repeat(40_000)}cat .env`)
   })
 })
+
+describe('a command given in an option is judged as the command it is (#1543)', () => {
+  const paths = (command: string) => credentialVerdict('bash', { command }, { ...UNCAPPED, homeDir: '/home/dev' }).paths?.['credential-file']
+  it('raises the card, keyed by the file the command reads', () => {
+    for (const command of [
+      `git archive --remote=. --exec='cat ${KEY}' HEAD`, `git archive --remote=. --exec 'cat ${KEY}' HEAD`,
+      `git grep -O'cat ${KEY}' key`, `git grep --open-files-in-pager='cat ${KEY}' key`, `git fetch --upload-pack 'cat ${KEY}' .`,
+      `sort -S 1 --compress-program='cat ${KEY}'`, `ag --pager='cat ${KEY}' key notes.txt`, `ag --pager 'cat ${KEY}' key notes.txt`,
+    ]) {
+      carded(command)
+      expect(paths(command), command).toEqual([KEY])
+    }
+  })
+  it('two substitutions deep, past the depth walked, a protected name in the command still counts', () => {
+    for (const command of [`echo $(echo $(git grep -O'cat ${KEY}' key))`, `echo $(echo $(git fetch --upload-pack 'cat ${KEY}' .))`]) {
+      carded(command)
+      expect(paths(command), command).toEqual([KEY])
+    }
+  })
+  it('a command that reads nothing, or a name that is the search pattern, stays recorded only', () => {
+    recordedOnly(`git archive --remote=. --exec='ls ${KEY}' HEAD`)
+    recordedOnly(`ag --pager less ${KEY} notes.txt`)
+  })
+})

@@ -953,6 +953,36 @@ function gitSubcommandAt(rest: readonly string[]): number {
 }
 
 /**
+ * Options whose value is a command the program runs (#1543): `git archive --exec='…'`, `git fetch --upload-pack '…'`,
+ * `git grep -O'…'`, `sort --compress-program='…'`, `ag --pager '…'`. An entry written as a long option takes its value
+ * after `=` or as the next word; any other entry is the text its value is joined to (`-O…`, and `--open-files-in-pager=…`,
+ * whose value may be left out). git's hold in every subcommand that has them; `-O` names a command in git grep alone.
+ */
+const RUNS_OPTION_VALUE: ReadonlyMap<string, readonly string[]> = new Map([
+  ['git', ['--exec', '--upload-pack', '--receive-pack']], ['git grep', ['-O', '--open-files-in-pager=']],
+  ['sort', ['--compress-program']], ['ag', ['--pager']],
+])
+
+/** The commands `given`'s options hand the program to run, and the words left once those options are taken out. */
+function optionCommands(verb: string, given: string[]): { commands: string[]; rest: string[] } {
+  const at = verb === 'git' ? gitSubcommandAt(given) : -1
+  const options = [...(RUNS_OPTION_VALUE.get(verb) ?? []), ...(verb === 'git' ? RUNS_OPTION_VALUE.get(`git ${given[at] ?? ''}`) ?? [] : [])]
+  if (options.length === 0) return { commands: [], rest: given }
+  const joinedTo = (option: string): string => /^--[\w-]+$/.test(option) ? `${option}=` : option
+  const commands: string[] = []
+  const rest = given.slice(0, at + 1)
+  for (let i = at + 1; i < given.length; i++) {
+    const item = given[i]!
+    if (item === '--') { rest.push(...given.slice(i)); break }
+    const option = options.find(o => item === o || item.startsWith(joinedTo(o)))
+    if (option === undefined) rest.push(item)
+    else if (item === option && joinedTo(option) !== option) { if (given[i + 1] !== undefined) commands.push(given[++i]!) }
+    else if (item.length > joinedTo(option).length) commands.push(item.slice(joinedTo(option).length))
+  }
+  return { commands, rest }
+}
+
+/**
  * The segment with its redirections taken out: `command` is what is left, `targets` are the files the shell opens for it
  * (`<file`, `>file`, `>>file`, `2>file`, `&>file`, with or without a space, anywhere in the segment). A quoted or escaped
  * sign is text, `<<` takes text, and `>&1` copies a descriptor.
@@ -1366,7 +1396,8 @@ function shellInspect(command: string, kind: CredentialKind, depth = 0, opts?: C
       if (yglAssign !== null) segYglHome = yglAssign[1]!
     }
     const verb = (w[0]?.split('/').pop() ?? '').toLowerCase()
-    const rest = w.slice(1)
+    // A command given in an option (`git archive --exec='…'`) is no operand of the program: it is judged below as a command.
+    const { commands, rest } = optionCommands(verb, w.slice(1))
     const effectiveYglHome = segYglHome ?? exportedYglHome
     const yglCtx = kind === 'credential-file'
       ? yglCliOwnContext(verb, rest, effectiveYglHome, ownYglHome, homeDir)
@@ -1427,6 +1458,13 @@ function shellInspect(command: string, kind: CredentialKind, depth = 0, opts?: C
       }
     }
     if (kind !== 'authorization-header') for (const item of rest) { const file = READS_FILE_FLAG.exec(item)?.[1]; if (file !== undefined) recordMatch(unquoted(file)) }
+    // What the program runs from an option is read as the command it is, as `sh -c`'s string is (#1543); past the depth
+    // walked, a protected name in it counts, as it does for the programs below whose code cannot be read.
+    for (const inner of commands) {
+      if (depth >= 2) { if (protectedHere(inner)) { hitCard = true; addFreeTextPaths(inner) } continue }
+      const sub = shellInspect(inner, kind, depth + 1, opts)
+      if (sub.card) { hitCard = true; for (const p of sub.paths) foundPaths.add(p); if (sub.unresolved) unresolved = true }
+    }
     if (REQUESTS.has(verb)) {
       if (kind === 'authorization-header' && AUTH_HEADER.test(segment)) { hitCard = true; unresolved = true }
       // curl -d @file, --data-binary @file, -F name=@file, -T file, --upload-file file, wget --post-file file: the file is sent.
