@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { SuperagentHost } from '../../src/superagent/host/index.ts'
 import { problemText, type HealthProblem } from '../../src/superagent/host/health-reminders.ts'
+import { routeItem } from '../../src/superagent/host/tools.ts'
 
 const MANUAL = { result: 'manual.md', to: 'requester' }
 const REVIEW = { result: 'review.md', to: 'reviewer' }
@@ -168,6 +169,47 @@ describe('#1510 item 3: a split conflict the router has not integrated is on tea
     unsettled.mockRestore()
   })
 
+  it('makes no row for the split when a part opened again after the integrated result went out declares again, and lets that declaration go (review of #1576, B1)', async () => {
+    const s = await reportedSplit('sa-conflict-health-reopened-integrated-', REVIEW)
+    expect(s.h.integrateDeliveryResult('router', s.parent, { result: 'combined.md', to: 'owner' }, 'Integrated manual and review')).toMatchObject({ ok: true })
+    expect(s.h.deliverables.integration(s.parent)?.projected).toBe(true)
+    // The owner asks for part 2 again: the router attaches the message to it, and a member takes it up and declares again.
+    const follow = s.h.request('第 2 项再改一下') as { triggerId: string }
+    s.h.pass()
+    expect(routeItem(s.h, { trigger_id: follow.triggerId, kind: 'attach', ticket_id: s.next } as never)).toMatchObject({ ok: true })
+    let who: string | undefined
+    await vi.waitFor(() => { who = ['member', 'member-two'].find(m => s.h.executor.bindingFor(m, s.next) !== undefined); expect(who).toBeDefined() })
+    expect(s.h.report(who!, { state: 'ready', summary: 'part 2 again', deliverable: { result: 'review-v2.md', to: 'reviewer' } }, s.next)).toMatchObject({ ok: true, deliveryUnconfirmed: true })
+    s.h.pass()
+    expect(s.h.deliverableRows().filter(r => r.deliverableId === s.parent)).toEqual([])
+    expect(s.h.deliverables.list().filter(r => r.deliverableId === s.parent)).toEqual([])
+    expect(s.h.deliverables.resolve(s.parent)).toBeUndefined()
+    // Parts of two members have no row before R5: the new declaration makes none either, and holds no slot.
+    expect(s.h.deliverables.pendingFor(s.parent)).toEqual([])
+    expect((s.h.integrateDeliveryResult('router', s.parent, { result: 'combined.md', to: 'owner' }, 'Integrated manual and review') as { deliverable?: unknown }).deliverable).toBeUndefined()
+  })
+
+  it('makes no row for a split whose result went out as a plain reply when a part opened again declares again (review of #1576, B1)', async () => {
+    const s = await reportedSplit('sa-conflict-health-reopened-settled-', REVIEW)
+    // The router sends the formal result as a plain reply, with no integration: the declarations stay, in conflict.
+    s.h.engine.reply({ purpose: 'result', ticketId: s.parent, text: 'Both parts are done' } as never)
+    s.h.pass()
+    expect(s.rows()).toEqual([])
+    expect(s.h.deliverables.pendingFor(s.parent)).toHaveLength(2)
+    // The owner asks for part 2 again: the router attaches the message to it, and a member takes it up and declares again.
+    const follow = s.h.request('第 2 项再改一下') as { triggerId: string }
+    s.h.pass()
+    expect(routeItem(s.h, { trigger_id: follow.triggerId, kind: 'attach', ticket_id: s.next } as never)).toMatchObject({ ok: true })
+    let who: string | undefined
+    await vi.waitFor(() => { who = ['member', 'member-two'].find(m => s.h.executor.bindingFor(m, s.next) !== undefined); expect(who).toBeDefined() })
+    expect(s.h.report(who!, { state: 'ready', summary: 'part 2 again', deliverable: { result: 'review-v2.md', to: 'reviewer' } }, s.next)).toMatchObject({ ok: true, deliveryUnconfirmed: true })
+    s.h.pass()
+    expect(s.h.deliverableRows().filter(r => r.deliverableId === s.parent)).toEqual([])
+    expect(s.h.deliverables.list().filter(r => r.deliverableId === s.parent)).toEqual([])
+    expect(s.h.deliverables.resolve(s.parent)).toBeUndefined()
+    expect(s.h.deliverables.conflicts()).toEqual([{ deliverableId: s.parent, code: 'declaration-conflict' }])
+  })
+
   it('tells the observer once, before retention archives the parent, and goes with the parent', async () => {
     const s = await reportedSplit('sa-conflict-health-archived-', REVIEW)
     s.look()
@@ -196,18 +238,6 @@ describe('#1510 item 3: a split conflict the router has not integrated is on tea
     expect(s.h.integrateDeliveryResult('router', s.parent, { result: 'combined.md', to: 'owner' }, 'x')).toMatchObject({ ok: false, code: 'settled' })
     expect(s.rows()).toEqual([])
     settled.mockRestore()
-    // A settled result is not taken back: that reconciliation let the split's declarations go, with nothing left to integrate (#1550).
-    expect(s.h.deliverables.pendingFor(s.parent)).toEqual([])
-    expect(s.rows()).toEqual([])
-  })
-  it('keeps the declarations while the settlement of the split\'s formal result cannot be read (#1550)', async () => {
-    const s = await reportedSplit('sa-conflict-health-unread-', REVIEW)
-    // An A2A settlement that cannot be read gives the answer its caller asks for: letting declarations go needs it read.
-    const unread = vi.spyOn(s.h as unknown as { deliveryResultSettled: (parent: unknown, own?: string, unreadable?: boolean) => boolean }, 'deliveryResultSettled')
-      .mockImplementation((_parent, _own, unreadable = true) => unreadable)
-    s.h.deliverableRows()
-    expect(s.h.deliverables.pendingFor(s.parent)).toHaveLength(2)
-    unread.mockRestore()
     expect(s.rows()).toHaveLength(1)
   })
   it('says nothing while a part is open again, since the router integrates only a completed split', async () => {

@@ -6800,14 +6800,13 @@ export class SuperagentHost {
       && children.length >= 2 && ['completed', 'merged'].includes(parent.ended?.outcome ?? '')
       && children.every(id => ['completed', 'merged'].includes(this.store.tickets.get(id)?.ended?.outcome ?? '')) ? parent : undefined
   }
-  /** `unreadable`: the answer when an A2A settlement cannot be read. */
-  private deliveryResultSettled(parent: Ticket, ownReplyId?: string, unreadable = true): boolean {
+  private deliveryResultSettled(parent: Ticket, ownReplyId?: string): boolean {
     const trigger = this.store.triggers.get(parent.origin.triggerId)
     const channel = trigger?.channel ?? parent.channels[0]
     if (!channel) return true
     const task = channel.address.task
     if (task !== undefined) {
-      try { return this.a2a.answered(task) || this.d.receiptLedger?.(task) === 'settled' } catch { return unreadable }
+      try { return this.a2a.answered(task) || this.d.receiptLedger?.(task) === 'settled' } catch { return true }
     }
     // Workbench result messages commit as sent in this store. An exact integration witness
     // may exclude its own reply, but not another reply or an unattributed A2A settlement.
@@ -6887,8 +6886,9 @@ export class SuperagentHost {
     const roots = this.deliverables.pendingRoots()
     const integrated = new Set(this.deliverables.integrations().map(i => i.root))
     const conflicts = new Set(this.deliverables.conflicts().map(c => c.deliverableId))
-    // Only a split team health lists waits for the router; one whose ancestry cannot be read has no row and nothing the router
-    // can do: it stays until retention (round two, S1). One whose result went out already leaves the ledger (#1550).
+    // Only a split team health lists waits for the router; one whose result went out already, or whose ancestry cannot be
+    // read, has no row and nothing the router can do: it stays until retention (round two, S1). An integrated one of several
+    // members leaves once its result is delivered (#1550).
     const listed = (root: string): boolean => { try { return conflicts.has(root) && this.integrableConflict(root) !== undefined } catch { return false } }
     let open = 0, router = 0, kept = 0
     for (const root of roots) {
@@ -6901,22 +6901,17 @@ export class SuperagentHost {
     const causes = [
       open > 0 ? `${String(open)} wait for their split's parent ticket to complete, as its members complete their parts` : '',
       router > 0 ? `${String(router)} wait for the router to integrate their completed split (team health lists each such split as deliverable-conflict)` : '',
-      kept > 0 ? `${String(kept)} belong to splits integrated already, whose parent is archived, or whose ancestry cannot be read: they leave once the integrated result is delivered or state retention archives the split` : '',
+      kept > 0 ? `${String(kept)} belong to splits whose result is settled or integrated already, whose parent is archived, or whose ancestry cannot be read: integrated ones of several members leave once their result is delivered, the others when state retention archives the split` : '',
     ].filter(cause => cause !== '')
     return `the delivery ledger is full: ${String(roots.length)} final-delivery declarations wait (${causes.join('; ')}); report not accepted. Report again once some of them are settled`
   }
   private recoverDeliveries(): void {
-    const conflicts = new Set(this.deliverables.conflicts().map(c => c.deliverableId))
     this.deliverables.recover(p => {
       if (this.store.loadError !== undefined) return false
       const source = this.store.tickets.get(p.reportingTicket)
       if (source?.inputs.some(input => input.id === 'deliverable-intent:' + p.intentId && input.kind === 'note') !== true) return null
       const final = this.store.tickets.get(p.deliverableId)
       if (p.deliverableId !== p.reportingTicket && final?.ended?.outcome !== 'completed' && final?.ended?.outcome !== 'merged') return final?.ended ? null : false
-      // #1550: a split whose parts' declarations differ and whose formal result went out with no integration can become no row,
-      // and the router can integrate it no more: its declarations leave now, not when state retention archives the split.
-      if (p.deliverableId !== p.reportingTicket && final !== undefined && conflicts.has(p.deliverableId) && this.deliverables.integration(p.deliverableId) === undefined
-        && this.deliveryResultSettled(final, undefined, false)) return null
       return true
     }, this.store.loadError === undefined)
     this.deliverables.recoverIntegrations(i => this.store.loadError !== undefined ? false : this.store.tickets.get(i.root)?.inputs.some(n => n.kind === 'note' && n.id === 'deliverable-integration:' + i.intentId) !== true ? null : this.acceptedIntegration(i), i => this.integrationDelivered(i))

@@ -145,12 +145,12 @@ describe('#1510 item 3: an integrated deliverable after its split is archived', 
 
 const AT = '2026-12-08T00:00:00.000Z'
 const ROOT = 'root1111aaaa2222bbbb3333cccc4444', A = 'chld1111aaaa2222bbbb3333cccc4444', B = 'chld2222aaaa2222bbbb3333cccc4444'
-/** A ledger with one integration of a split's two declarations, not projected yet. */
-function ledger() {
+/** A ledger with one integration of a split's two declarations, not projected yet: one member's, or each part's member's. */
+function ledger(members: readonly [string, string] = ['session-m1', 'session-m1']) {
   const path = join(mkdtempSync(join(tmpdir(), 'int-archive-book-')), 'deliverables.json')
   const book = new DeliverableBook(path, () => AT, 'primary')
-  for (const [child, at] of [[A, '2026-12-08T00:15:00.000Z'], [B, '2026-12-08T00:16:00.000Z']] as const) {
-    book.prepare({ deliverableId: ROOT, ticketIds: [ROOT, child], team: 'primary', memberSession: 'session-m1', seatId: 'seat-1', start: AT, at,
+  for (const [child, at, member] of [[A, '2026-12-08T00:15:00.000Z', members[0]], [B, '2026-12-08T00:16:00.000Z', members[1]]] as const) {
+    book.prepare({ deliverableId: ROOT, ticketIds: [ROOT, child], team: 'primary', memberSession: member, seatId: 'seat-1', start: AT, at,
       reportingTicket: child, assignmentId: `asg-${child}`, input: { result: `part-${child}`, to: 'owner' }, reworkEvents: [] })
   }
   book.prepareIntegration({ root: ROOT, children: [A, B], declarations: book.pendingFor(ROOT), by: 'router-1', at: '2026-12-08T00:20:00.000Z',
@@ -244,5 +244,33 @@ describe('#1510 item 3: the ledger keeps what it checked while the root was ther
     const book = new DeliverableBook(f.path)
     expect(book.ready).toBe(true)
     expect(book.wasPublished(ROOT)).toBe(false)
+  })
+})
+
+describe('#1550: a declaration that comes for an integrated root once its result went out, from a part opened again', () => {
+  const later = (book: DeliverableBook, member: string): string => book.prepare({ deliverableId: ROOT, ticketIds: [ROOT, B], team: 'primary', memberSession: member,
+    seatId: 'seat-1', start: AT, at: '2026-12-08T00:30:00.000Z', reportingTicket: B, assignmentId: `asg-${B}-again`, input: { result: 'part-again', to: 'owner' }, reworkEvents: [] })
+
+  it('stays and takes the row of one member\'s integration away (#1549)', () => {
+    const f = ledger()
+    f.book.recoverIntegrations(() => true, () => true)
+    expect(f.ids(f.book)).toEqual([ROOT])
+    later(f.book, 'session-m1')
+    f.book.recover(() => true)
+    expect(f.book.pendingFor(ROOT)).toHaveLength(1)
+    expect(f.ids(f.book)).toEqual([])
+  })
+
+  it('goes for the record of parts of several members, which makes no row before R5 (review of #1576, B1)', () => {
+    const f = ledger(['session-m1', 'session-m2'])
+    f.book.recoverIntegrations(() => true, () => true)
+    expect(f.book.integration(ROOT)?.projected).toBe(true)
+    expect(f.book.pendingFor(ROOT)).toEqual([])
+    later(f.book, 'session-m2')
+    f.book.recover(() => true)
+    expect(f.book.pendingFor(ROOT)).toEqual([])
+    expect(f.ids(f.book)).toEqual([])
+    expect(f.book.resolve(ROOT)).toBeUndefined()
+    expect(f.book.integration(ROOT)?.declarations.map(p => p.reportingTicket)).toEqual([A, B])
   })
 })

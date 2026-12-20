@@ -147,6 +147,10 @@ export class DeliverableBook {
     const declarations = [...group.map(p => ({ ...p.input, memberSession: p.memberSession })), ...(includeOld ? [{ result: old.row.result, to: old.row.to, memberSession: old.row.memberSession }] : [])]
     return new Set(declarations.map(d => JSON.stringify([d.result, d.to, d.memberSession]))).size > 1
   }
+  /** #1550: the record of parts of several members whose integrated result went out: it keeps their declarations until R5. */
+  private held(root: string): boolean {
+    return this.data.integrations.some(i => i.root === root && i.projected === true && new Set(i.declarations.map(p => p.memberSession)).size > 1)
+  }
   hasPendingTicket(ticket: string): boolean { return this.data.pending.some(p => p.ticketIds.includes(ticket)) || this.data.integrations.some(i => this.blockedIntegrations.has(i.root) && [i.root, ...i.children].includes(ticket)) }
   forTicket(ticket: string): DeliverableRow[] { return this.list().filter(r => r.ticketIds.includes(ticket)) }
   resolve(id: string, label?: string): DeliverableRow | undefined {
@@ -185,7 +189,9 @@ export class DeliverableBook {
       let i = recorded
       let verdict = accepted(structuredClone(i))
       // #1550: parts of several members have no row before R5's attribution contract. Once the integrated result is delivered,
-      // the declarations wait in this record, not in pending slots: the record is projected, and checked as one with a row is.
+      // the declarations wait in this record, not in pending slots, and the record is projected; what is declared for the root
+      // later goes at the next reconciliation (recover). Delivery alone decides: once an A2A integration reply goes out, its task
+      // is answered, and the check of a record not projected yet cannot tell that from another settlement (review of #1576, N4).
       if (i.projected !== true && new Set(i.declarations.map(p => p.memberSession)).size > 1 && delivered(structuredClone(i))) {
         i = { ...i, projected: true }
         const done = i
@@ -289,6 +295,9 @@ export class DeliverableBook {
   /** `collapse` false: no verdict proves a witness (the team history cannot be read), so no copy may stand for another. */
   recover(accepted: (p: ReadyDelivery & { intentId: string }) => boolean | null, collapse = true): void {
     if (!this.readable) return
+    // #1550: what is declared later for a root held for R5 (a part opened again) goes, as the root's declarations went once
+    // its result was out: it can make no row before R5.
+    if (this.data.pending.some(p => this.held(p.deliverableId))) this.persist({ ...this.data, pending: this.data.pending.filter(p => !this.held(p.deliverableId)) })
     const decisions = [...this.data.pending].map(p => ({ p, accepted: accepted(p) }))
     for (const d of decisions) if (d.accepted === null) this.discard(d.p.intentId)
     // #1542: the newest witnessed copy of a declaration stands for the older ones, which a host before the fix kept. A root the router
