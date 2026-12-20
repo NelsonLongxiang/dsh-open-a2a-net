@@ -1,6 +1,6 @@
 /** #1529: a host whose tools offer no code-mode API shows it in the team's health, the reminder and the banner. */
 import { describe, expect, it } from 'vitest'
-import { readFileSync } from 'node:fs'
+import { readdirSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { mkdtempSync } from '../temp-dirs.ts'
@@ -179,12 +179,15 @@ describe('a seat whose latest request had native tools (#1529)', () => {
     expect(cards.map(c => c.question)).toEqual([expect.stringContaining('换装支持这一版宿主的 a2a-net')])
   })
 
-  it('ships every document the health texts cite (review of #1538, S2)', () => {
-    const cited = new Set(['../../src/client/locales.ts', '../../src/superagent/host/health-reminders.ts']
+  it('ships every document a text in src/, cli/ or cordis.patch.yml cites (review of #1538, S2; #1558)', () => {
+    const root = new URL('../../', import.meta.url)
+    const sources = [...['src', 'cli'].flatMap(dir => readdirSync(new URL(dir, root), { recursive: true, encoding: 'utf8' })
+      .filter(file => /\.(?:ts|mjs)$/.test(file)).map(file => `${dir}/${file}`)), 'cordis.patch.yml']
+    const cited = new Set(sources
       // The texts, not the comments: a comment may cite a design note that stays in the repository.
-      .flatMap(path => readFileSync(new URL(path, import.meta.url), 'utf8').split('\n').filter(line => !/^\s*(\*|\/\/|\/\*)/.test(line))
+      .flatMap(path => readFileSync(new URL(path, root), 'utf8').split('\n').filter(line => !(path.endsWith('.yml') ? /^\s*#/ : /^\s*(\*|\/\/|\/\*)/).test(line))
         .flatMap(line => [...line.matchAll(/docs\/[\w./-]+\.md/g)].map(m => m[0]))))
-    expect(cited).toContain('docs/design/superagent-ptc-activation.md')
+    for (const doc of ['docs/design/superagent-ptc-activation.md', 'docs/design/superagent-pi-platform.md', 'docs/protocol/delivery-origin-auth.md']) expect(cited).toContain(doc)
     // What npm packs: a document moved, renamed, ignored or excluded ships nothing (review of #1551, N1; of #1559, N1).
     const packed = packedFiles()
     for (const doc of cited) expect(packed.has(doc), doc).toBe(true)
