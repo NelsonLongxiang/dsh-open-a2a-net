@@ -47,7 +47,7 @@ import { hostPackageDriftDetail } from './host-package-drift.ts'
 import { sessionLogHealthProblems } from './session-log-health.ts'
 import { orphanSubprocessDetail } from './orphan-subprocess.ts'
 import { recentScoreNotes } from './recent-scores.ts'
-import { DeliverableBook, PENDING_DELIVERY_LIMIT, parseDeliverable, type ReadyDelivery, type DeliverableInput, type DeliverableRow, type DeliveryIntegration, type PendingDelivery } from './deliverables.ts'
+import { DeliverableBook, DeliveryLedgerFull, parseDeliverable, type ReadyDelivery, type DeliverableInput, type DeliverableRow, type DeliveryIntegration, type PendingDelivery } from './deliverables.ts'
 import { HealthReminders, HEALTH_TICK_MS, HOLD_IGNORE_MS, HOLD_OTHER_MS, cleanName, type HealthHoldRow, type HealthProblem, type ReceiptUnsettledDedupRow } from './health-reminders.ts'
 import { selfCheckIdle } from '../idle-watch.ts'
 import { buildMemberToolsView, resolveExtraTools, unresolvedExtraToolHealth, type MemberToolsView, type UnresolvedExtraTool } from './extra-tools.ts'
@@ -6606,15 +6606,10 @@ export class SuperagentHost {
       try {
         this.recoverDeliveries()
         intent = this.deliverables.prepare(this.deliveryMetadata(resolvedBinding.ticketId, resolvedBinding.assignmentId, member, input))
-      } catch {
+      } catch (error) {
         rollbackRestartClaim?.()
-        // #1542: a full ledger is not a broken one: say what fills it and who settles that.
-        const waiting = this.deliverables.pendingCount()
-        if (waiting >= PENDING_DELIVERY_LIMIT) {
-          return { ok: false, code: 'deliverable-storage', error: `the delivery ledger is full: ${String(waiting)} final-delivery declarations wait for their split's parent ticket to complete, `
-            + 'or, where they conflict, for the router to integrate them; report not accepted. Ask the router to finish or integrate those splits '
-            + '(the team state\'s deliverableConflicts lists the conflicting ones), then report again' }
-        }
+        // #1542: a full ledger is not a broken one: say what fills it and who settles each part of it.
+        if (error instanceof DeliveryLedgerFull) return { ok: false, code: 'deliverable-storage', error: this.fullLedgerText() }
         return { ok: false, code: 'deliverable-storage', error: 'delivery ledger unavailable; report not accepted' }
       }
     }
@@ -6814,6 +6809,24 @@ export class SuperagentHost {
         && (i.projected === true ? this.deliverables.pendingFor(i.root).length === 0 : JSON.stringify(this.acceptedDeliveryGroup(i.root)) === JSON.stringify(i.declarations))
     } catch { return false }
   }
+  /** #1542: what fills a full delivery ledger, counted by who settles it (review of #1546, S1). */
+  private fullLedgerText(): string {
+    const roots = this.deliverables.pendingRoots()
+    const integrated = new Set(this.deliverables.integrations().map(i => i.root))
+    let open = 0, router = 0, kept = 0
+    for (const root of roots) {
+      const parent = this.store.tickets.get(root)
+      if (integrated.has(root) || parent === undefined) kept++
+      else if (parent.ended === undefined) open++
+      else router++
+    }
+    const causes = [
+      open > 0 ? `${String(open)} wait for their split's parent ticket to complete, as its members complete their parts` : '',
+      router > 0 ? `${String(router)} wait for the router to integrate their completed split (team health lists each such split as deliverable-conflict)` : '',
+      kept > 0 ? `${String(kept)} belong to splits the router has integrated already or whose parent is archived, and stay until state retention archives the split` : '',
+    ].filter(cause => cause !== '')
+    return `the delivery ledger is full: ${String(roots.length)} final-delivery declarations wait (${causes.join('; ')}); report not accepted. Report again once some of them are settled`
+  }
   private recoverDeliveries(): void {
     this.deliverables.recover(p => {
       if (this.store.loadError !== undefined) return false
@@ -6822,7 +6835,7 @@ export class SuperagentHost {
       const final = this.store.tickets.get(p.deliverableId)
       if (p.deliverableId !== p.reportingTicket && final?.ended?.outcome !== 'completed' && final?.ended?.outcome !== 'merged') return final?.ended ? null : false
       return true
-    })
+    }, this.store.loadError === undefined)
     this.deliverables.recoverIntegrations(i => this.store.loadError !== undefined ? false : this.store.tickets.get(i.root)?.inputs.some(n => n.kind === 'note' && n.id === 'deliverable-integration:' + i.intentId) !== true ? null : this.acceptedIntegration(i), i => this.integrationDelivered(i))
   }
   private deliveryArtifacts(id: string, messageId: string): Array<{ kind: string; id: string; title?: string }> {

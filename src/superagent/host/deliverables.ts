@@ -39,6 +39,8 @@ interface Store { version: 1; rows: DeliverableRow[]; events: Record<string, str
 interface Memory { entries: KeptRow[]; pending: Pending[]; integrations: DeliveryIntegration[]; published: string[] }
 /** At most this many final-delivery declarations wait in the ledger; `prepare` refuses the next one. */
 export const PENDING_DELIVERY_LIMIT = 100
+/** #1542: `prepare` refuses a declaration past PENDING_DELIVERY_LIMIT with this, so a full ledger is told from a broken one. */
+export class DeliveryLedgerFull extends Error {}
 /**
  * #1542: the same declaration from the same reporting ticket, as a split part that follows a pull request makes each time it
  * reports ready again after a review. The later copy stands for the earlier ones.
@@ -224,19 +226,24 @@ export class DeliverableBook {
   /** Persist intent before the engine report; rejected reports discard it. Recovery only uses retained matching reports. */
   prepare(input: ReadyDelivery): string {
     if (!validReady(input)) throw Error('invalid delivery metadata')
-    if (this.data.pending.length >= PENDING_DELIVERY_LIMIT) throw Error('delivery intents need reconciliation')
+    if (this.data.pending.length >= PENDING_DELIVERY_LIMIT) throw new DeliveryLedgerFull('delivery intents need reconciliation')
     const pending = { ...structuredClone(input), intentId: randomUUID() }
     this.persist({ ...this.data, pending: [...this.data.pending, pending] })
     return pending.intentId
   }
   discard(intentId: string): void { this.persist({ ...this.data, pending: this.data.pending.filter(p => p.intentId !== intentId) }) }
-  /** #1542: a witnessed declaration replaces the copies of it its reporting ticket left pending before, so repeats hold one slot. Recovery settles each, newest first. */
-  settle(intentId: string): void {
+  /**
+   * #1542: a witnessed declaration replaces the copies of it its reporting ticket left pending before, so repeats hold one slot;
+   * the kept copy carries their rework events. Only recovery calls it, newest first, on verdicts that prove a witness.
+   */
+  private settle(intentId: string): void {
     const kept = this.data.pending.find(p => p.intentId === intentId)
     if (kept === undefined || !this.data.pending.some(p => p !== kept && sameDeclaration(p, kept))) return
-    this.persist({ ...this.data, pending: this.data.pending.filter(p => p === kept || !sameDeclaration(p, kept)) })
+    const reworkEvents = [...new Set(this.data.pending.filter(p => sameDeclaration(p, kept)).flatMap(p => p.reworkEvents))]
+    this.persist({ ...this.data, pending: this.data.pending.filter(p => p === kept || !sameDeclaration(p, kept)).map(p => p === kept ? { ...p, reworkEvents } : p) })
   }
-  pendingCount(): number { return this.data.pending.length }
+  /** #1542: the root of each waiting declaration, one entry per declaration, for the full-ledger refusal. */
+  pendingRoots(): string[] { return this.data.pending.map(p => p.deliverableId) }
   complete(intentId: string): DeliverableRow {
     const initial = this.data.pending.find(p => p.intentId === intentId)
     if (!initial) throw Error('delivery intent unavailable')
@@ -269,13 +276,14 @@ export class DeliverableBook {
     this.persist({ ...this.data, entries: old ? this.data.entries.map(e => e === old ? kept : e) : [...this.data.entries, kept], pending: this.data.pending.filter(x => !group.some(g => g.intentId === x.intentId)) })
     return structuredClone(kept.row)
   }
-  recover(accepted: (p: ReadyDelivery & { intentId: string }) => boolean | null): void {
+  /** `collapse` false: no verdict proves a witness (the team history cannot be read), so no copy may stand for another. */
+  recover(accepted: (p: ReadyDelivery & { intentId: string }) => boolean | null, collapse = true): void {
     if (!this.readable) return
     const decisions = [...this.data.pending].map(p => ({ p, accepted: accepted(p) }))
     for (const d of decisions) if (d.accepted === null) this.discard(d.p.intentId)
     // #1542: the newest witnessed copy of a declaration stands for the older ones, which a host before the fix kept. A root the router
     // has integrated keeps its group as the integration names it until the integration is projected.
-    for (const d of [...decisions].reverse()) if (d.accepted !== null && this.data.pending.some(p => p.intentId === d.p.intentId)
+    if (collapse) for (const d of [...decisions].reverse()) if (d.accepted !== null && this.data.pending.some(p => p.intentId === d.p.intentId)
       && !this.data.integrations.some(i => i.root === d.p.deliverableId && i.projected !== true)) this.settle(d.p.intentId)
     for (const d of decisions) if (d.accepted === true && this.data.pending.some(p => p.intentId === d.p.intentId)) {
       const group = decisions.filter(x => x.p.deliverableId === d.p.deliverableId && x.accepted !== null)

@@ -5,10 +5,11 @@
  * deliverable, from any member, was refused as "delivery ledger unavailable".
  */
 import { cleanupBeforeTempDirs, mkdtempSync } from '../temp-dirs.ts'
+import { readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
-import { DeliverableBook, PENDING_DELIVERY_LIMIT, type ReadyDelivery } from '../../src/superagent/host/deliverables.ts'
+import { DeliverableBook, DeliveryLedgerFull, PENDING_DELIVERY_LIMIT, type ReadyDelivery } from '../../src/superagent/host/deliverables.ts'
 import { SuperagentHost } from '../../src/superagent/host/index.ts'
 
 const ROOT = 'b1234567000000000000000000000000', PART = 'c1234567000000000000000000000000', OTHER = 'd1234567000000000000000000000000'
@@ -19,7 +20,7 @@ const book = () => new DeliverableBook(join(mkdtempSync(join(tmpdir(), 'sa-repea
 const shape = (b: DeliverableBook) => b.pendingFor(ROOT).map(p => [p.reportingTicket, p.input.result, p.at])
 
 describe('the delivery ledger keeps one pending copy of a repeated declaration (#1542)', () => {
-  it('settle drops the older copies its reporting ticket made of the same declaration, and nothing else', () => {
+  it('recovery drops the older copies its reporting ticket made of the same declaration, and nothing else', () => {
     const b = book()
     b.prepare(declared())
     b.prepare(declared({ reportingTicket: OTHER, ticketIds: [ROOT, OTHER], at: '2026-11-25T01:30:00.000Z' }))
@@ -30,7 +31,7 @@ describe('the delivery ledger keeps one pending copy of a repeated declaration (
     b.prepare(declared({ deliverableId: ROOT2, ticketIds: [ROOT2, PART], at: '2026-11-25T02:55:00.000Z' }))
     const last = b.prepare(declared({ at: '2026-11-25T03:00:00.000Z', assignmentId: 'assignment-3' }))
     expect(b.pendingFor(ROOT)).toHaveLength(7)
-    b.settle(last)
+    b.recover(() => false)
     expect(shape(b)).toEqual([
       [OTHER, 'PR #41', '2026-11-25T01:30:00.000Z'],
       [PART, 'PR #41, rebased', '2026-11-25T02:30:00.000Z'],
@@ -40,8 +41,9 @@ describe('the delivery ledger keeps one pending copy of a repeated declaration (
     ])
     expect(b.pendingFor(ROOT).map(p => p.memberSession === 'member-two' || p.input.to === 'router')).toEqual([false, false, true, true, false])
     expect(b.pendingFor(ROOT2)).toHaveLength(1)
+    expect(b.pendingFor(ROOT).at(-1)!.intentId).toBe(last)
     expect(b.pendingFor(ROOT).at(-1)!.assignmentId).toBe('assignment-3')
-    b.settle('no-such-intent')
+    b.recover(() => false)
     expect(b.pendingFor(ROOT)).toHaveLength(5)
   })
 
@@ -65,6 +67,37 @@ describe('the delivery ledger keeps one pending copy of a repeated declaration (
     expect(JSON.stringify(b.pendingFor(ROOT))).toBe(JSON.stringify(b.integration(ROOT)!.declarations))
   })
 
+  it('recovery collapses no copies while no verdict proves a witness: a witnessed copy outlives a newer one whose witness never came (review of #1546, B1)', () => {
+    const b = book()
+    const witnessed = b.prepare(declared({ at: '2026-11-25T01:00:00.000Z' }))
+    const unwitnessed = b.prepare(declared({ at: '2026-11-25T02:00:00.000Z' }))
+    // The team history cannot be read, so every verdict is false, witnessed or not.
+    b.recover(() => false, false)
+    expect(b.pendingFor(ROOT).map(p => p.intentId)).toEqual([witnessed, unwitnessed])
+    b.recover(p => p.intentId === unwitnessed ? null : false)
+    expect(b.pendingFor(ROOT).map(p => p.intentId)).toEqual([witnessed])
+  })
+
+  it('the copy recovery keeps carries the rework events of the copies it drops (review of #1546, S2)', () => {
+    const b = book()
+    b.prepare(declared({ at: '2026-11-25T01:00:00.000Z', reworkEvents: ['return:e1', 'review:t1:h1'] }))
+    b.prepare(declared({ at: '2026-11-25T02:00:00.000Z', reworkEvents: ['return:e1'] }))
+    b.prepare(declared({ reportingTicket: OTHER, ticketIds: [ROOT, OTHER], at: '2026-11-25T02:30:00.000Z', reworkEvents: ['return:e2'] }))
+    b.recover(() => false)
+    expect(b.pendingFor(ROOT).map(p => [p.reportingTicket, p.at, p.reworkEvents])).toEqual([
+      [PART, '2026-11-25T02:00:00.000Z', ['return:e1', 'review:t1:h1']],
+      [OTHER, '2026-11-25T02:30:00.000Z', ['return:e2']],
+    ])
+  })
+
+  it('a full ledger refuses with its own error, and only then (review of #1546, N2)', () => {
+    const b = book()
+    expect(() => b.prepare(declared({ at: 'not a time' }))).toThrow('invalid delivery metadata')
+    expect(() => b.prepare(declared({ at: 'not a time' }))).not.toThrow(DeliveryLedgerFull)
+    for (let k = 0; k < PENDING_DELIVERY_LIMIT; k++) b.prepare(declared({ input: { result: `PR #41, version ${String(k)}`, to: 'owner' } }))
+    expect(() => b.prepare(declared())).toThrow(DeliveryLedgerFull)
+  })
+
   it('recovery completes the copy it kept, with that copy\'s time', () => {
     const b = book()
     b.prepare(declared({ deliverableId: PART, ticketIds: [PART], at: '2026-11-25T01:00:00.000Z' }))
@@ -77,12 +110,12 @@ describe('the delivery ledger keeps one pending copy of a repeated declaration (
 
 type Declared = { result: string; to: string }
 
-async function split(prefix: string, members: string[]) {
+async function split(prefix: string, members: string[], others: string[] = []) {
   const { splitRequest } = await import('../../src/superagent/host/tools.ts')
   const clock = { at: Date.parse('2026-11-25T00:00:00.000Z') }
   let tick = 0
   const home = mkdtempSync(join(tmpdir(), prefix))
-  const local = ['router', ...new Set(members), 'observer']
+  const local = ['router', ...new Set([...members, ...others]), 'observer']
   const deps = { home, canvasTeam: (name: string) => name === 'team' ? { local, remote: [] } : undefined,
     presetOf: (id: string) => id === 'observer' ? 'superagent-observer' : id === 'router' ? 'superagent-router' : 'superagent-member',
     canvasLabel: () => 'Team Label', peerTeamAddress: () => 'fixture/canvas/team@01234567', logger: { info() {}, warn() {} },
@@ -92,12 +125,23 @@ async function split(prefix: string, members: string[]) {
   cleanupBeforeTempDirs(() => h.stop())
   expect(h.saveSettings({ canvas: 'team', router: 'router' }, () => true)).toMatchObject({ ok: true })
   h.start()
-  const asked = h.request('请分成几项：各写一部分') as { triggerId: string }
-  h.pass()
-  const out = splitRequest(h, { trigger_id: asked.triggerId, title: '分项工作', scope: '分项工作', reason: 'r', rules: ['deps'], asked: '请分成几项',
-    parts: members.map((member, i) => ({ title: `part ${String(i + 1)}`, scope: `scope ${String(i + 1)}`, member })) }) as { ok: boolean; ticket_id: string; parts: string[] }
-  expect(out.ok).toBe(true)
-  for (const [i, member] of members.entries()) await vi.waitFor(() => { expect(h.executor.bindingFor(member, out.parts[i]!)).toBeDefined() })
+  /** One more split on this host, one part per member, as the router's split tool makes it. */
+  const open = async (who: string[]): Promise<{ parent: string; parts: string[] }> => {
+    const asked = h.request('请分成几项：各写一部分') as { triggerId: string }
+    h.pass()
+    const made = splitRequest(h, { trigger_id: asked.triggerId, title: '分项工作', scope: '分项工作', reason: 'r', rules: ['deps'], asked: '请分成几项',
+      parts: who.map((member, i) => ({ title: `part ${String(i + 1)}`, scope: `scope ${String(i + 1)}`, member })) }) as { ok: boolean; ticket_id: string; parts: string[] }
+    expect(made.ok).toBe(true)
+    for (const [i, member] of who.entries()) await vi.waitFor(() => { expect(h.executor.bindingFor(member, made.parts[i]!)).toBeDefined() })
+    return { parent: made.ticket_id, parts: made.parts }
+  }
+  const out = await open(members)
+  /** A second host on the same state, as after a restart. */
+  const boot = (): SuperagentHost => {
+    const again = new SuperagentHost(deps as never)
+    cleanupBeforeTempDirs(() => again.stop())
+    return again
+  }
   /** The part follows a pull request, so a ready report leaves it open for the next one, as after a failed review. */
   const follow = (i: number): void => { h.engine.bindThread(out.parts[i]!, { source: 'github', id: `fixture/widgets/pull/${String(i + 1)}` } as never, true) }
   const ready = (i: number, deliverable: Declared): Record<string, unknown> => {
@@ -105,10 +149,34 @@ async function split(prefix: string, members: string[]) {
     h.pass()
     return r
   }
-  return { h, parent: out.ticket_id, parts: out.parts, follow, ready }
+  return { h, home, boot, open, parent: out.parent, parts: out.parts, follow, ready }
 }
 
 describe('a split part that reports the same declaration again (#1542)', () => {
+  it('keeps every copy while the team history cannot be read, so the witnessed one outlives a copy whose witness never came (review of #1546, B1)', async () => {
+    const s = await split('repeats-unreadable-', ['member', 'member-two'])
+    s.follow(0)
+    expect(s.ready(1, { result: 'PR #42', to: 'owner' })).toMatchObject({ ok: true })
+    for (let k = 0; k < 2; k++) expect(s.ready(0, { result: 'PR #41', to: 'owner' })).toMatchObject({ ok: true })
+    const witnessed = s.h.deliverables.pendingFor(s.parent).find(p => p.reportingTicket === s.parts[0])!
+    // The host stops between writing a third ready's intent and committing its witness.
+    const { intentId: _witnessed, ...again } = witnessed
+    s.h.deliverables.prepare({ ...again, at: new Date(Date.parse(witnessed.at) + 60_000).toISOString() })
+    s.h.stop()
+    const state = join(s.home, 'superagent', 'state.json')
+    const good = readFileSync(state, 'utf8')
+    writeFileSync(state, '{"version":')
+    const unreadable = s.boot()
+    expect(unreadable.store.loadError).toBeDefined()
+    expect(unreadable.deliverables.pendingFor(s.parent).map(p => p.reportingTicket)).toEqual([s.parts[1], s.parts[0], s.parts[0]])
+    unreadable.stop()
+    writeFileSync(state, good)
+    const repaired = s.boot()
+    expect(repaired.store.loadError).toBeUndefined()
+    expect(repaired.deliverables.pendingFor(s.parent).map(p => [p.reportingTicket, p.input.result])).toEqual([[s.parts[1], 'PR #42'], [s.parts[0], 'PR #41']])
+    expect(repaired.deliverables.pendingFor(s.parent)[1]!.intentId).toBe(witnessed.intentId)
+  })
+
   it('holds one pending declaration however often it reports ready', async () => {
     const s = await split('repeats-host-', ['member', 'member-two'])
     s.follow(0)
@@ -120,16 +188,35 @@ describe('a split part that reports the same declaration again (#1542)', () => {
     expect(Date.parse(pending[1]!.at)).toBeGreaterThan(Date.parse(pending[0]!.at))
   })
 
-  it('a full ledger refuses a ready report saying it is full and who settles it, not that it is unavailable', async () => {
-    const s = await split('repeats-full-', ['member', 'member-two'])
+  it('a full ledger refuses a ready report saying it is full and, by who settles them, what fills it, not that it is unavailable', async () => {
+    const s = await split('repeats-full-', ['member', 'member-two'], ['member-three', 'member-four'])
+    /** A split of member-three's and member-four's parts, each declaring its own result: completed and conflicting. */
+    const conflicting = async (name: string): Promise<string> => {
+      const t = await s.open(['member-three', 'member-four'])
+      for (const [i, member] of ['member-three', 'member-four'].entries()) {
+        expect(s.h.report(member, { state: 'ready', summary: `${member} ready`, deliverable: { result: `${name} part ${String(i + 1)}`, to: 'owner' } }, t.parts[i]!)).toMatchObject({ ok: true })
+        s.h.pass()
+      }
+      expect(s.h.store.tickets.get(t.parent)?.ended?.outcome).toBe('completed')
+      return t.parent
+    }
+    await conflicting('waits for the router')
+    const integrated = await conflicting('integrated')
+    // Two members' parts: the router integrates it, and its declarations wait for member attribution until retention archives it.
+    expect(s.h.integrateDeliveryResult('router', integrated, { result: 'combined', to: 'owner' }, 'Integrated both parts')).toMatchObject({ ok: true })
+    s.h.pass()
+    expect(s.h.deliverables.integration(integrated)).toBeDefined()
     s.follow(0)
-    for (let k = 0; k < PENDING_DELIVERY_LIMIT; k++) expect(s.ready(0, { result: `PR #41, version ${String(k)}`, to: 'owner' })).toMatchObject({ ok: true })
-    expect(s.h.deliverables.pendingFor(s.parent)).toHaveLength(PENDING_DELIVERY_LIMIT)
+    const open = PENDING_DELIVERY_LIMIT - 4
+    for (let k = 0; k < open; k++) expect(s.ready(0, { result: `PR #41, version ${String(k)}`, to: 'owner' })).toMatchObject({ ok: true })
+    expect(s.h.deliverables.pendingFor(s.parent)).toHaveLength(open)
     const refused = s.ready(1, { result: 'PR #42', to: 'owner' })
     expect(refused).toMatchObject({ ok: false, code: 'deliverable-storage' })
-    expect(refused.error).toBe(`the delivery ledger is full: ${String(PENDING_DELIVERY_LIMIT)} final-delivery declarations wait for their split's parent ticket to complete, `
-      + 'or, where they conflict, for the router to integrate them; report not accepted. Ask the router to finish or integrate those splits '
-      + '(the team state\'s deliverableConflicts lists the conflicting ones), then report again')
+    expect(refused.error).toBe(`the delivery ledger is full: ${String(PENDING_DELIVERY_LIMIT)} final-delivery declarations wait (`
+      + `${String(open)} wait for their split's parent ticket to complete, as its members complete their parts; `
+      + '2 wait for the router to integrate their completed split (team health lists each such split as deliverable-conflict); '
+      + '2 belong to splits the router has integrated already or whose parent is archived, and stay until state retention archives the split); '
+      + 'report not accepted. Report again once some of them are settled')
     // The same report without a deliverable is not held up by the ledger.
     expect(s.h.report('member-two', { state: 'working', summary: 'still on it' }, s.parts[1]!)).toMatchObject({ ok: true })
   })
