@@ -1416,7 +1416,15 @@ function shellInspect(command: string, kind: CredentialKind, depth = 0, opts?: C
         const assigned = /^([A-Za-z_][A-Za-z0-9_]*)=(.+)$/.exec(word)
         if (assigned === null) continue
         const value = unquoted(assigned[2]!)
-        if (CREDENTIAL_ENV.test(assigned[1]!) || (unknown && /[/~]|^\./.test(value))) recordMatch(value)
+        // A program may read the value as one path, and a colon may be part of a directory name, so the whole value is judged
+        // and keyed as before. #1543: a value such as KUBECONFIG's is a list of files joined by `:` too, so when it splits, each
+        // file is also judged and folded on its own, and a `..` after a colon folds no file into another. The colon after a
+        // leading drive letter (`C:/…`) joins nothing (review of #1572, B1).
+        if (CREDENTIAL_ENV.test(assigned[1]!) || (unknown && /[/~]|^\./.test(value))) {
+          recordMatch(value)
+          const files = value.split(/(?<!^[A-Za-z]):/).filter(file => file !== '')
+          if (files.length > 1) for (const file of files) recordMatch(file)
+        }
       }
       // `--key-file=f`, `--kubeconfig f`, `--netrc-file f`: the file the option points to is what the program reads.
       for (let i = 0; i < rest.length; i++) {
