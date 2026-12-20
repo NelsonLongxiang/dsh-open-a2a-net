@@ -47,7 +47,7 @@ import { hostPackageDriftDetail } from './host-package-drift.ts'
 import { sessionLogHealthProblems } from './session-log-health.ts'
 import { orphanSubprocessDetail } from './orphan-subprocess.ts'
 import { recentScoreNotes } from './recent-scores.ts'
-import { DeliverableBook, parseDeliverable, type ReadyDelivery, type DeliverableInput, type DeliverableRow, type DeliveryIntegration, type PendingDelivery } from './deliverables.ts'
+import { DeliverableBook, PENDING_DELIVERY_LIMIT, parseDeliverable, type ReadyDelivery, type DeliverableInput, type DeliverableRow, type DeliveryIntegration, type PendingDelivery } from './deliverables.ts'
 import { HealthReminders, HEALTH_TICK_MS, HOLD_IGNORE_MS, HOLD_OTHER_MS, cleanName, type HealthHoldRow, type HealthProblem, type ReceiptUnsettledDedupRow } from './health-reminders.ts'
 import { selfCheckIdle } from '../idle-watch.ts'
 import { buildMemberToolsView, resolveExtraTools, unresolvedExtraToolHealth, type MemberToolsView, type UnresolvedExtraTool } from './extra-tools.ts'
@@ -6608,6 +6608,13 @@ export class SuperagentHost {
         intent = this.deliverables.prepare(this.deliveryMetadata(resolvedBinding.ticketId, resolvedBinding.assignmentId, member, input))
       } catch {
         rollbackRestartClaim?.()
+        // #1542: a full ledger is not a broken one: say what fills it and who settles that.
+        const waiting = this.deliverables.pendingCount()
+        if (waiting >= PENDING_DELIVERY_LIMIT) {
+          return { ok: false, code: 'deliverable-storage', error: `the delivery ledger is full: ${String(waiting)} final-delivery declarations wait for their split's parent ticket to complete, `
+            + 'or, where they conflict, for the router to integrate them; report not accepted. Ask the router to finish or integrate those splits '
+            + '(the team state\'s deliverableConflicts lists the conflicting ones), then report again' }
+        }
         return { ok: false, code: 'deliverable-storage', error: 'delivery ledger unavailable; report not accepted' }
       }
     }

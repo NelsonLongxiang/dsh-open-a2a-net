@@ -37,6 +37,14 @@ interface Store { version: 1; rows: DeliverableRow[]; events: Record<string, str
  * (#1510 item 3). The witness is a note on the root, so nothing can check it again once retention archives the root.
  */
 interface Memory { entries: KeptRow[]; pending: Pending[]; integrations: DeliveryIntegration[]; published: string[] }
+/** At most this many final-delivery declarations wait in the ledger; `prepare` refuses the next one. */
+export const PENDING_DELIVERY_LIMIT = 100
+/**
+ * #1542: the same declaration from the same reporting ticket, as a split part that follows a pull request makes each time it
+ * reports ready again after a review. The later copy stands for the earlier ones.
+ */
+const sameDeclaration = (a: Pending, b: Pending): boolean => a.deliverableId === b.deliverableId && a.reportingTicket === b.reportingTicket
+  && a.memberSession === b.memberSession && a.input.result === b.input.result && a.input.to === b.input.to
 const text = (x: unknown, limit: number): x is string => typeof x === 'string' && x.trim() !== '' && x.length <= limit
 const time = (x: unknown): x is string => typeof x === 'string' && Number.isFinite(Date.parse(x))
 export function parseDeliverable(value: unknown): DeliverableInput | undefined {
@@ -216,12 +224,19 @@ export class DeliverableBook {
   /** Persist intent before the engine report; rejected reports discard it. Recovery only uses retained matching reports. */
   prepare(input: ReadyDelivery): string {
     if (!validReady(input)) throw Error('invalid delivery metadata')
-    if (this.data.pending.length >= 100) throw Error('delivery intents need reconciliation')
+    if (this.data.pending.length >= PENDING_DELIVERY_LIMIT) throw Error('delivery intents need reconciliation')
     const pending = { ...structuredClone(input), intentId: randomUUID() }
     this.persist({ ...this.data, pending: [...this.data.pending, pending] })
     return pending.intentId
   }
   discard(intentId: string): void { this.persist({ ...this.data, pending: this.data.pending.filter(p => p.intentId !== intentId) }) }
+  /** #1542: a witnessed declaration replaces the copies of it its reporting ticket left pending before, so repeats hold one slot. Recovery settles each, newest first. */
+  settle(intentId: string): void {
+    const kept = this.data.pending.find(p => p.intentId === intentId)
+    if (kept === undefined || !this.data.pending.some(p => p !== kept && sameDeclaration(p, kept))) return
+    this.persist({ ...this.data, pending: this.data.pending.filter(p => p === kept || !sameDeclaration(p, kept)) })
+  }
+  pendingCount(): number { return this.data.pending.length }
   complete(intentId: string): DeliverableRow {
     const initial = this.data.pending.find(p => p.intentId === intentId)
     if (!initial) throw Error('delivery intent unavailable')
@@ -258,6 +273,10 @@ export class DeliverableBook {
     if (!this.readable) return
     const decisions = [...this.data.pending].map(p => ({ p, accepted: accepted(p) }))
     for (const d of decisions) if (d.accepted === null) this.discard(d.p.intentId)
+    // #1542: the newest witnessed copy of a declaration stands for the older ones, which a host before the fix kept. A root the router
+    // has integrated keeps its group as the integration names it until the integration is projected.
+    for (const d of [...decisions].reverse()) if (d.accepted !== null && this.data.pending.some(p => p.intentId === d.p.intentId)
+      && !this.data.integrations.some(i => i.root === d.p.deliverableId && i.projected !== true)) this.settle(d.p.intentId)
     for (const d of decisions) if (d.accepted === true && this.data.pending.some(p => p.intentId === d.p.intentId)) {
       const group = decisions.filter(x => x.p.deliverableId === d.p.deliverableId && x.accepted !== null)
       if (group.some(x => x.accepted !== true) || this.declarationConflict(d.p.deliverableId)) continue
