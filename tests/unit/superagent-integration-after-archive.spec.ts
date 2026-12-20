@@ -118,6 +118,29 @@ describe('#1510 item 3: an integrated deliverable after its split is archived', 
     expect(s.warns.filter(w => w.includes('delivery ledger not checked before state retention'))).toEqual([expect.stringContaining('ledger write failed')])
     recover.mockRestore()
   })
+
+  it('keeps a projected integration row listed after a part gets one more input, also after a restart (#1549)', async () => {
+    const { authoredNote } = await import('../../src/superagent/host/note-author.ts')
+    const s = await split('int-later-input-', ONE_MEMBER)
+    expect(s.h.integrateDeliveryResult('router', s.parent, { result: 'combined.md', to: 'owner' }, 'Integrated manual and review')).toMatchObject({ ok: true })
+    s.h.pass()
+    expect(s.h.deliverables.integration(s.parent)?.projected).toBe(true)
+    expect(s.h.deliverableRows().map(r => r.deliverableId)).toEqual([s.parent])
+    // One more input on a part after the integration: a review verdict's note, say.
+    s.h.store.atomic(() => {
+      const part = s.h.store.tickets.get(s.ids[0]!)!
+      part.inputs.push(authoredNote({ id: 'late-note-1', kind: 'note', text: 'a later review note', at: new Date(s.clock.at + 60_000).toISOString() } as never, 'host') as never)
+      s.h.store.tickets.save(part)
+    })
+    s.h.pass()
+    expect(s.h.deliverableRows().map(r => r.deliverableId)).toEqual([s.parent])
+    expect(s.h.deliverables.resolve(s.parent)?.result).toBe('combined.md')
+    s.h.stop()
+    const again = s.make()
+    again.start()
+    again.pass()
+    expect(again.deliverableRows().map(r => r.deliverableId)).toEqual([s.parent])
+  })
 })
 
 const AT = '2026-12-08T00:00:00.000Z'

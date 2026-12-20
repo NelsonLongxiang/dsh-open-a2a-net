@@ -6824,7 +6824,10 @@ export class SuperagentHost {
   }
   private acceptedIntegration(i: DeliveryIntegration): boolean {
     const parent = this.successfulDeliverySplit(i.root)
-    if (!parent || JSON.stringify(this.splits.children(i.root)) !== JSON.stringify(i.children) || this.deliverySplitVersion(i.root) !== i.splitVersion) return false
+    // #1549: the split's snapshot holds until the integration is projected. A projected one is checked by its witness, its
+    // reply and its declarations: a later input on a part (a review note, a message) leaves its row, while a part or the
+    // parent no longer completed, or a new pending declaration on the split, still takes it away.
+    if (!parent || JSON.stringify(this.splits.children(i.root)) !== JSON.stringify(i.children) || (i.projected !== true && this.deliverySplitVersion(i.root) !== i.splitVersion)) return false
     if (!i.declarations.every(p => this.deliveryRoot(p.reportingTicket) === i.root
       && this.store.tickets.get(p.reportingTicket)?.inputs.some(n => n.kind === 'note' && n.id === 'deliverable-intent:' + p.intentId))) return false
     if (i.declarations.some(p => this.store.tickets.get(p.reportingTicket)?.assignments.find(a => a.id === p.assignmentId)?.report?.state !== 'ready')) return false
