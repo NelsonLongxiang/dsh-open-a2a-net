@@ -155,8 +155,8 @@ describe('#920 end-to-end wiring through src/index.ts and /__dsh_a2a/superagent'
       } finally { lift() }
       expect(await post('/__dsh_a2a/superagent', { action: 'settings', settings: { extraTools: { member: ['mcp__json-workbench-market__dataset_list'] } } })).toMatchObject({ ok: true, unresolved: [] })
 
-      // #1529: the real (old) tools present each scope by their own mode, so the same health has no code-mode row; tools
-      // with no code-mode API at all raise it, read from the host's tools at each look.
+      // #1529: the real (old) tools have `presentAs`, which this check does not report (members there get the tools row's
+      // own mode); tools with no code-mode API at all raise the row, read from the host's tools at each look.
       const healthNow = async () => ((await (await globalThis.fetch(base + '/__dsh_a2a/superagent')).json()) as { health: Array<{ code: string; reason?: string }> }).health
       expect((await healthNow()).filter(p => p.code === 'member-code-mode-off')).toEqual([])
       Object.defineProperty(tools, 'presentAs', { value: undefined, configurable: true })

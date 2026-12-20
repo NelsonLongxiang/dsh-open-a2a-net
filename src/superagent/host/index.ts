@@ -338,6 +338,9 @@ function stringsOf(value: unknown, depth = 0, out: string[] = []): string[] {
   return out
 }
 
+/** #1529: what the health row says is missing, by the reason `ptcGap` gives. */
+const CODE_MODE_GAP_DETAIL: Readonly<Record<string, string>> = { 'no-scoped-api': 'no setRoot, setExecutor or presentAs' }
+
 export class SuperagentHost {
   readonly store: JsonRepositories
   readonly engine: ThreadRoutedEngine
@@ -8403,9 +8406,9 @@ export class SuperagentHost {
         detail: orphanSubprocessDetail(orphans),
       })
     }
-    // #1529: the team presets' code-mode entry found no API it knows on this host's tools, so members run native tools.
+    // #1529: the host's tools offer no code-mode API this plugin knows, so members run native tools.
     const codeModeGap = this.d.codeModeGap?.()
-    if (codeModeGap !== undefined) out.push({ code: 'member-code-mode-off', reason: codeModeGap, detail: 'no setRoot, setExecutor or presentAs' })
+    if (codeModeGap !== undefined) out.push({ code: 'member-code-mode-off', reason: codeModeGap, detail: CODE_MODE_GAP_DETAIL[codeModeGap] ?? codeModeGap })
     if (this.settingsValue.idleSweep === true) out.push(...this.idleSweep(now))
     // A short id says nothing to the owner: a problem about a session carries its seat name or title when there is one
     // (owner decision card 2026-11-23). The key stays the session id, so a rename never raises a problem anew.

@@ -277,6 +277,21 @@ describe('tools with no code-mode API (#1529)', () => {
     } finally { await other.ctx.fiber.dispose() }
   })
 
+  it('reads the app by Cordis 4.2\'s root symbol, where ctx.root throws: one warning, no rejection (review of #1531, B1)', async () => {
+    const app = {}
+    const warn = vi.fn()
+    const preset = (): Context => {
+      const ctx = { get: (key: string) => key === 'tools' ? {} : undefined, logger: { warn } } as Record<string | symbol, unknown>
+      Object.defineProperty(ctx, 'root', { get() { throw new Error('cannot get property "root" without inject') } })
+      ctx[Symbol.for('cordis.root')] = app
+      return ctx as unknown as Context
+    }
+    await expect(apply(preset())).resolves.toBeUndefined()
+    await expect(apply(preset())).resolves.toBeUndefined()
+    expect(warn).toHaveBeenCalledOnce()
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('code mode is off'))
+  })
+
   it('stays quiet on old tools, which present each scope by their own mode', async () => {
     const h = host({ oldTools: true })
     try {

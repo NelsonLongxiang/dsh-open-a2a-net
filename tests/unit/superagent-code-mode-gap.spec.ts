@@ -32,6 +32,8 @@ describe('member-code-mode-off (#1529)', () => {
 
     const problems = host.health()
     const row = problems.find(p => p.code === 'member-code-mode-off')
+    // The read-only view (the CLI's and other readers' state) shows it too.
+    expect((host.state({}, { readOnlyHealth: true }).health as Array<{ code: string }>).filter(p => p.code === 'member-code-mode-off')).toHaveLength(1)
     expect(row).toMatchObject({ code: 'member-code-mode-off', reason: 'no-scoped-api', detail: 'no setRoot, setExecutor or presentAs' })
     expect(problemKey(row!)).toBe('member-code-mode-off:')
     const text = problemText(row!)
@@ -54,8 +56,8 @@ describe('member-code-mode-off (#1529)', () => {
 
     const zhLine = healthLine({ ...row!, team: 'ops' }, translator(zh) as never)
     const enLine = healthLine({ ...row!, team: 'ops' }, translator(en) as never)
-    expect(zhLine).toBe('ops：团队席位用的是原生工具，code mode 没开：宿主的工具服务没有本插件认得的 code mode 接口（no setRoot, setExecutor or presentAs）。换装支持这一版宿主的 a2a-net，或换回受支持的宿主')
-    expect(enLine).toBe("ops：Team members use native tools and code mode is off: the host's tools offer no code-mode API this plugin knows (no setRoot, setExecutor or presentAs). Install an a2a-net that supports this host, or go back to a supported host.")
+    expect(zhLine).toBe('ops：团队席位用的是原生工具，code mode 没开：宿主的工具服务没有本插件认得的 code mode 接口（no setRoot, setExecutor or presentAs）。换装支持这一版宿主的 a2a-net，或换回本插件支持的宿主（DSH 0.2.2 的 setExecutor、0.3.0 的 setRoot，见 docs/guides/a2a-ptc.md）')
+    expect(enLine).toBe("ops：Team members use native tools and code mode is off: the host's tools offer no code-mode API this plugin knows (no setRoot, setExecutor or presentAs). Install an a2a-net that supports this host, or go back to a DSH this plugin supports (0.2.2 with setExecutor, 0.3.0 with setRoot; see docs/guides/a2a-ptc.md)")
 
     gap = undefined
     const after = host.health()

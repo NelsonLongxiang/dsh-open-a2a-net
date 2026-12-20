@@ -18,18 +18,32 @@ export function ptcProvider(tools: unknown): typeof EXECUTOR | typeof REGISTRY |
 }
 
 /**
- * Why this host's team presets get no code mode from this entry, or undefined when its tools offer a seam (#1529). Old
- * tools present each scope by their own `mode` setting through `presentAs`, which the host decides. Tools with none of the
- * three seams leave members on native tools: 0.8.10-hotfix.7 did that without a word on DSH 0.3.0-rc.3, which had moved
- * from `setExecutor` to `setRoot`.
+ * Why this host's team presets get no code mode from this entry, or undefined when its tools offer a seam (#1529). Tools
+ * with none of the three seams leave members on native tools: 0.8.10-hotfix.7 did that without a word on DSH 0.3.0-rc.3,
+ * which had moved from `setExecutor` to `setRoot`. On old tools (`presentAs`, DSH 0.1.7 to 0.2.1) this entry selects
+ * nothing either: members get the tools row's own `mode`, `native` unless the operator set `ptc`, and this check does not
+ * report it.
  */
 export function ptcGap(tools: unknown): 'no-scoped-api' | undefined {
   if (tools === null || typeof tools !== 'object') return undefined
   return ptcProvider(tools) === undefined && typeof (tools as { presentAs?: unknown }).presentAs !== 'function' ? 'no-scoped-api' : undefined
 }
 
-/** Apps already told their tools have no seam: once per app, not once per member session that mounts a preset (#1529). */
+/**
+ * Apps already told their tools have no seam (#1529). The entry runs once per preset mount (member, member-work and
+ * observer, and again when a preset registers anew), so the warning is keyed by the app: one line per app.
+ */
 const toldNoSeam = new WeakSet<object>()
+
+/**
+ * The app's root context. Cordis keys it by `Symbol.for('cordis.root')` from 4.2 (DSH after 0.2.2), where reading
+ * `ctx.root` in a plugin's context throws `cannot get property "root" without inject`; older Cordis has only `ctx.root`.
+ */
+function appRoot(ctx: Context): object {
+  const root = (ctx as unknown as Record<symbol, unknown>)[Symbol.for('cordis.root')]
+  if (typeof root === 'object' && root !== null) return root
+  try { return (ctx as unknown as { root: object }).root } catch { return ctx }
+}
 
 /**
  * The earlier service used the same name but has no retained-state/program-form contract. The program format is only
@@ -63,8 +77,9 @@ export async function apply(ctx: Context): Promise<void> {
   // Old DSH tools have an integrated PTC seam, not the split executor API. Do not even import the new package there.
   if (provider === undefined) {
     // Tools with no seam at all drop the owner's code-mode default (2026-11-19); the team's health shows it too (#1529).
-    if (ptcGap(tools) !== undefined && !toldNoSeam.has(ctx.root)) {
-      toldNoSeam.add(ctx.root)
+    const app = ptcGap(tools) === undefined ? undefined : appRoot(ctx)
+    if (app !== undefined && !toldNoSeam.has(app)) {
+      toldNoSeam.add(app)
       ctx.logger.warn('superagent: host tools offer no code-mode API (no setRoot, setExecutor or presentAs); team members use native tools, code mode is off')
     }
     return
