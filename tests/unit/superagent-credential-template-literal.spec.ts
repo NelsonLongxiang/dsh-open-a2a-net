@@ -188,4 +188,15 @@ describe('a span or a word that may be a command keeps its `..` from folding a f
   it('S2 (second round): guards a bare word whose file name an & ends', () => {
     unresolvedFor('mcp__files__fetch', { q: '/home/u/.ssh/id_ed25519&x=/../../y' })
   })
+  // Third round of the review of #1523.
+  it.each([
+    ['awk given the command as an argument', `awk 'BEGIN { system(ARGV[1]) }' '${CMD}'`],
+    ['awk -f given the command as an argument', `awk -f run.awk '${CMD}'`],
+    ['gpg --photo-viewer', `gpg --list-options show-photos --photo-viewer '${CMD}' --list-keys`],
+    ['less through LESSOPEN', `LESSOPEN='|sh -c %s' less '${CMD}'`],
+    ['more through LESSOPEN', `LESSOPEN='|sh -c %s' more '${CMD}'`],
+  ])('B1 (third round): leaves the command a program is given unresolved (%s)', (_case, command) => { unresolvedFor('bash', { command }) })
+  it.each([' ', '\t', '<', '>', '|', ';', '(', ')', '&', '`'])('N1 (third round): guards a quoted program span whatever separator it holds (%j)', sep => {
+    unresolvedFor('run_code', { code: `require('child_process').execSync('/bin/cat${sep}/home/u/.ssh/id_ed25519${sep}/../../x')` })
+  })
 })
