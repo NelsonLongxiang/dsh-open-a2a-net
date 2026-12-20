@@ -994,6 +994,10 @@ export class SuperagentHost {
     this.trimBoundedSets()
     const keepDays = this.d.stateKeepDays
     if (keepDays === undefined || keepDays <= 0) return
+    // #1510 (review of #1548, S1): the ledger checks its integrations once more before retention takes their roots. A reply
+    // sent asynchronously (A2A, a remote member, GitHub) is marked sent in its callback, and this run may come before the
+    // next pass has seen it.
+    try { this.recoverDeliveries() } catch { /* the next pass checks again */ }
     try {
       // #1505: a split's parts stay whatever their age while its parent is in the document: the parent settles from them, and
       // its result, its ending receipt and the integration of its parts' deliverables read them after it ends. They go on the
