@@ -55,6 +55,27 @@ export class ThreadRoutedEngine extends Engine {
     return gate.admissible ? gate.strength : undefined
   }
 
+  /**
+   * #1519: ignore one Trigger by itself. A shared Eval that holds it keeps only it, and the other Triggers go back on the
+   * Thread in order to wait for an Eval of their own, as {@link decideRequest} does for an accept. An ignore needs no
+   * strength or basis, so the gate is not asked, and an Eval under an older Policy is narrowed too: deciding it as it is
+   * would ignore the others with it.
+   */
+  ignoreRequest(triggerId: string, reason: string): Decision {
+    return this.threadStore.atomic(() => {
+      const trigger = this.threadStore.triggers.get(triggerId)
+      const thread = trigger && this.threadStore.threads.get(threadKey(trigger.threads[0]!))
+      const evaluation = thread?.evaluating
+      if (trigger && thread && evaluation?.triggerIds.includes(triggerId) && evaluation.triggerIds.length > 1) {
+        const remaining = evaluation.triggerIds.filter(id => id !== triggerId)
+        thread.pending = [...remaining, ...thread.pending.filter(id => id !== triggerId && !remaining.includes(id))]
+        thread.evaluating = { ...evaluation, triggerIds: [triggerId], primary: triggerId, actor: trigger.actor }
+        this.threadStore.threads.save(thread)
+      }
+      return this.decide(triggerId, { kind: 'ignore', reason })
+    })
+  }
+
   /** Finish only the addressed Trigger of a shared Eval and put the other Triggers back in order. */
   decideRequest(triggerId: string, outcome: Outcome): Decision {
     return this.threadStore.atomic(() => {

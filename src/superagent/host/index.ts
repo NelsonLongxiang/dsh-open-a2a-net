@@ -2204,10 +2204,11 @@ export class SuperagentHost {
       if (accepted.some(d => d.triggerIds.includes(id))) continue
       const prior = this.store.decisions.list().find(d => d.kind === 'ignore' && d.triggerIds.includes(id))
       // #1519 item 2: a part request queued again after its ignore (an older host re-evaluated one, or queued it when the owner
-      // took its sender card) waits in an Eval this cleanup holds from the router, so the Eval never ends: decide it again, as
-      // long as that touches no message but this split's part requests.
-      if (prior === undefined || (this.waitingTrigger(id) && this.partsOnlyEval(id, triggers))) {
-        const settled = this.engine.decide(id, { kind: 'ignore', reason })
+      // took its sender card) waits in an Eval this cleanup holds from the router, so the Eval never ends: decide it again.
+      // Either ignore decides it alone: an Eval it shares with another message, or with another split's part request on the
+      // same thread, keeps only it, and the others wait for an Eval of their own (review of #1536, S1 and S2).
+      if (prior === undefined || this.waitingTrigger(id)) {
+        const settled = this.engine.ignoreRequest(id, reason)
         if (settled.kind !== 'ignore') throw Error('part trigger was not ignored')
       }
       if (this.waitingTrigger(id)) throw Error('part trigger still waits for evaluation')
@@ -2215,11 +2216,6 @@ export class SuperagentHost {
   }
   /** Whether a trigger is queued on its thread or held by the thread's running evaluation. */
   private waitingTrigger(id: string): boolean { return this.store.threads.active().some(t => t.pending.includes(id) || t.evaluating?.triggerIds.includes(id)) }
-  /** #1519 item 2: whether deciding `id` decides only part requests in `triggers`: it is queued, or held by an Eval of them alone. */
-  private partsOnlyEval(id: string, triggers: readonly string[]): boolean {
-    const held = this.store.threads.active().find(t => t.evaluating?.triggerIds.includes(id) === true)
-    return held?.evaluating?.triggerIds.every(other => triggers.includes(other)) ?? true
-  }
 
   /** Explicit retry only; passes/restart never turn an unknown cleanup into permission to execute. */
   retrySplitCleanup(triggerId: string): Record<string, unknown> | undefined {
@@ -7216,6 +7212,20 @@ export class SuperagentHost {
     return typeof parentId === 'string' ? this.store.tickets.get(parentId)?.origin.triggerId : undefined
   }
 
+  /**
+   * #1519, the upgrade case: a host before #1522 could raise a `sender` card for a split's part request. Such a card holds
+   * its sender's one waiting card, so the sender's next message is refused without one, and taking it queues the part
+   * request into an Eval that never ends. Take it back: a part request is the host's copy of the request, and its split
+   * decides it.
+   */
+  private withdrawPartSenderCards(): void {
+    for (const card of this.decisions.open()) {
+      if (card.source !== 'sender' || !this.store.triggers.isSplitPart(card.by)) continue
+      this.decisions.withdraw(card.id)
+      this.d.logger.info('superagent: took back sender card %s, raised for split part request %s', card.id, card.by)
+    }
+  }
+
   /** Design M12: the owner's choice on a message's `sender` card: waiting, taken (either way) or declined; undefined with no card. */
   senderChoice(triggerId: string): 'hold' | 'taken' | 'declined' | undefined {
     if (this.decisions.open().some(card => card.source === 'sender' && card.by === triggerId)) return 'hold'
@@ -7327,6 +7337,7 @@ export class SuperagentHost {
 
   private runPass(): void {
     if (this.store.loadError !== undefined) return
+    try { this.withdrawPartSenderCards() } catch (error) { this.d.logger.warn('superagent: part sender cards not taken back: %s', String(error)) }
     try { this.reconcileAnsweredQuestions() } catch (error) { this.d.logger.warn('superagent: answered questions not reconciled: %s', String(error)) }
     for (const card of this.decisions.observerHistory()) this.advanceObserverDecision(card)
     try{this.outbound.flushNarrowNotes()}catch{this.d.logger.warn('superagent: original recovery result note remains pending')}
