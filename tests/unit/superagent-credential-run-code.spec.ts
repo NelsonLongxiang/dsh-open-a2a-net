@@ -258,10 +258,15 @@ describe('a call a run_code program dispatches (#1474)', () => {
     await h.stop()
   })
 
-  it('is judged as before when it does not carry its root', async () => {
+  it('is judged as before when it does not carry its root: by its source when it has one (#1474), else on its own', async () => {
     const h = await host()
     program(h, 'call-1', CODE)
     h.auditCall('session-m', 'member', 'bash', { command: CMD }, auditCallRefs({ callId: 'call-1:ptc:1' }))
+    expect(audit(h).at(-1).root).toBeUndefined()
+    expect(cards(h)).toHaveLength(1)
+    expect(audit(h).at(-1).dedupedCard).toBe(cards(h)[0].id)
+    h.auditCall('session-m', 'member', 'bash', { command: ELSEWHERE }, auditCallRefs({ callId: 'call-1:ptc:2' }))
+    expect(audit(h).at(-1).root).toBeUndefined()
     expect(cards(h)).toHaveLength(2)
     await h.stop()
   })
@@ -331,10 +336,14 @@ describe('a call a run_code program dispatches (#1474)', () => {
       program(h, 'call-1', CODE)
       const card = cards(h)[0]
       h.decide(card.id, 'choose', '知道了')
-      inner(h, 'call-1', 1, 'bash', { command: CMD })
+      inner(h, 'call-1', 1, 'bash', { command: ELSEWHERE })
       const hit = audit(h).at(-1)
       expect(hit.root).toBeUndefined()
       expect(hit.dedupedCard).not.toBe(card.id)
+      // #1474: the same source sent to the same place is the card's own send; after「知道了」it is counted there.
+      inner(h, 'call-1', 2, 'bash', { command: CMD })
+      expect(audit(h).at(-1).root).toBeUndefined()
+      expect(audit(h).at(-1).dedupedCard).toBe(card.id)
       await h.stop()
     })
     it('a file the program spells out, named by a tool that does more with it than open it', async () => {
@@ -555,11 +564,17 @@ describe('a call a run_code program dispatches (#1474)', () => {
       expect(h.saveSettings({ canvas: 'team', router: 'session-m', credentialAckMinutes: 5 }, () => true)).toMatchObject({ ok: true })
       program(h, 'call-1', calls(ELSEWHERE))
       expect(cards(h)).toHaveLength(1)
+      const card = cards(h)[0]
       advance(6 * 60_000)
       expect(h.ackCredentialCards()).toBe(1)
-      inner(h, 'call-1', 1, 'bash', { command: ELSEWHERE })
+      inner(h, 'call-1', 1, 'bash', { command: CMD })
       expect(cards(h)).toHaveLength(2)
       expect(audit(h).at(-1).root).toBeUndefined()
+      // #1474: the same source sent to the same place as the card's is counted on it, closed on the timeout too.
+      inner(h, 'call-1', 2, 'bash', { command: ELSEWHERE })
+      expect(cards(h)).toHaveLength(2)
+      expect(audit(h).at(-1).root).toBeUndefined()
+      expect(audit(h).at(-1).dedupedCard).toBe(card.id)
       await h.stop()
     })
     it('on the program card, for a read the card names no path for (S7)', async () => {

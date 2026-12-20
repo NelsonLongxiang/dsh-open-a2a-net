@@ -2058,3 +2058,140 @@ export function sendsProtected(tool: string, args: unknown): boolean {
   if (runs.some(run => run.program === UNWALKED)) return namesProtected(command)
   return runs.some(run => payloadOf(run).some(namesProtected) || run.targets.some(namesProtected) || namesProtected(run.program))
 }
+
+// ---- #1474 endpoint 1: one card per credential source ----
+
+/** #1474: the programs a credential may be read into a variable with: they read files and filter lines, and send nothing. */
+const SOURCE_READERS: ReadonlySet<string> = new Set(['grep', 'egrep', 'fgrep', 'cut', 'cat', 'head', 'tail', 'tr'])
+
+/**
+ * #1474: the request programs a credential may go to in a header, how each takes a header, and the options that print the
+ * request's headers or take options from elsewhere (curl's -v, --trace*, --libcurl, -K; wget's -d, --debug, -e).
+ */
+const HEADER_SENDERS: ReadonlyMap<string, { readonly header: ReadonlySet<string>; readonly attached: RegExp; readonly shows: RegExp }> = new Map([
+  ['curl', { header: new Set(['-H', '--header']), attached: /^(?:-H|--header=)(?=[^])/, shows: /^(?:-[A-Za-z0-9#:]*[vK][^]*|--verbose|--trace(?:-[a-z]+)?(?:=[^]*)?|--libcurl(?:=[^]*)?|--config(?:=[^]*)?)$/ }],
+  ['wget', { header: new Set(['--header']), attached: /^--header=(?=[^])/, shows: /^(?:-[A-Za-z0-9]*[de][^]*|--debug|--execute(?:=[^]*)?|--config(?:=[^]*)?)$/ }],
+])
+
+/** A word as a shell reads it back: single-quoted, its own single quotes spelled out. */
+const shellQuoted = (word: string): string => `'${word.replace(/'/g, `'\\''`)}'`
+
+/** Where a credential comes from and where it goes; see {@link credentialSource}. */
+export interface CredentialSource { readonly source: string; readonly to: string }
+
+/**
+ * #1474: where the credential a call uses comes from and where it goes, when that is all the call does with it. A shell
+ * command sets one variable from one credential file with programs that only read and filter
+ * (`T=$(grep API_TOKEN .env | cut -d= -f2)`), and the variable goes only into the headers of requests to one place
+ * (`curl -H "Authorization: Bearer $T" http://…`), none of which prints its headers; nothing else in the command touches a
+ * credential. `source` names the file (absolute; else joined to the call's directory; else as written, `rel:`) and the
+ * upper-case names the reading picks out; `to` is the requests' origin. A `run_code` program has a source when each of its
+ * string literals that touches a credential is such a command, all with the same source and place, and the rest of the
+ * program touches none. Anything else is undefined: the call is judged as before.
+ */
+export function credentialSource(tool: string, args: unknown, opts?: { readonly homeDir?: string }): CredentialSource | undefined {
+  const homeDir = opts?.homeDir ?? homedir()
+  try {
+    if (tool === 'run_code') return programSource(args, homeDir)
+    if (!SHELL_TOOLS.has(tool)) return undefined
+    const command = field(args, ['command', 'CommandLine'])
+    return command === undefined ? undefined : commandSource(command, field(args, ['workdir', 'cwd', 'Cwd']), homeDir)
+  } catch {
+    // A command the walk cannot read is judged as before.
+    return undefined
+  }
+}
+
+function programSource(args: unknown, homeDir: string): CredentialSource | undefined {
+  const code = field(args, ['code'])
+  if (code === undefined) return undefined
+  let found: CredentialSource | undefined
+  let rest = '', last = 0
+  for (const m of code.matchAll(PROGRAM_LITERAL)) {
+    const literal = unquoteLiteral(m[0])
+    if (literal === undefined || literal === '' || credentialAccess({ command: literal }).length === 0) continue
+    const one = commandSource(literal, undefined, homeDir)
+    if (one === undefined || (found !== undefined && (one.source !== found.source || one.to !== found.to))) return undefined
+    found = one
+    rest += `${code.slice(last, m.index)}''`
+    last = m.index + m[0].length
+  }
+  if (found === undefined) return undefined
+  rest += code.slice(last)
+  return credentialVerdict('run_code', { ...(args as Record<string, unknown>), code: rest }).card.length === 0 ? found : undefined
+}
+
+function commandSource(command: string, directory: string | undefined, homeDir: string): CredentialSource | undefined {
+  if (withoutHeredocs(command) !== command) return undefined
+  const parts = segments(command).map(part => part.trim()).filter(part => part !== '')
+  let name: string | undefined, body: string | undefined, at = -1
+  for (let i = 0; i < parts.length; i++) {
+    const split = redirections(parts[i]!)
+    const w = words(split.command)
+    const assignment = w.length === 1 ? w[0]! : w.length === 2 && w[0] === 'export' ? w[1]! : undefined
+    const head = assignment !== undefined ? /^([A-Za-z_][A-Za-z0-9_]*)=\$\(/.exec(assignment) : null
+    if (head === null || assignment === undefined) continue
+    if (endOfSub(assignment, head[0].length) !== assignment.length - 1) return undefined
+    const inner = assignment.slice(head[0].length, -1)
+    if (!matchesFile(inner)) continue
+    if (name !== undefined || split.targets.length > 0) return undefined
+    name = head[1]!; body = inner; at = i
+  }
+  if (name === undefined || body === undefined || body.includes('$(') || body.includes('`')) return undefined
+  const files = new Set<string>(), names = new Set<string>()
+  for (const run of runsOf(body)) {
+    if (!run.known || !SOURCE_READERS.has(run.program) || run.targets.some(target => target !== '/dev/null')) return undefined
+    for (const item of run.rest) {
+      if (matchesFile(item)) { files.add(item); continue }
+      for (const key of item.matchAll(/(?<![A-Za-z0-9_])[A-Z][A-Z0-9_]*[A-Z0-9](?![A-Za-z0-9_])/g)) names.add(key[0])
+    }
+  }
+  if (files.size !== 1) return undefined
+  const file = [...files][0]!
+  const place = dedupPathOf(file, homeDir)
+    ?? (directory !== undefined && !/^[~/$]/.test(file) ? dedupPathOf(posix.join(directory.replace(/\\/g, '/'), file), homeDir) : undefined)
+    ?? `rel:${file}`
+  const pattern = new RegExp(String.raw`\$(?:${name}(?![A-Za-z0-9_])|\{${name}\})`, 'g')
+  const uses = (text: string): number => [...text.matchAll(pattern)].length
+  const kept: string[] = []
+  const origins = new Set<string>()
+  let used = 0
+  for (let i = 0; i < parts.length; i++) {
+    if (i === at) continue
+    const part = parts[i]!
+    const split = redirections(part)
+    const w = words(split.command)
+    const program = w.length > 0 ? programName(w[0]!) : undefined
+    if (program?.name === 'cd' || program?.name === 'pushd') return undefined
+    if (uses(part) === 0) { kept.push(part); continue }
+    const sender = program?.known === true ? HEADER_SENDERS.get(program.name) : undefined
+    if (sender === undefined) return undefined
+    const own: string[] = [w[0]!]
+    let inHeaders = 0
+    for (let j = 1; j < w.length; j++) {
+      const item = w[j]!
+      const separate = sender.header.has(item)
+      const value = separate ? w[j + 1] : sender.attached.test(item) ? item.replace(sender.attached, '') : undefined
+      if (value !== undefined) {
+        if (separate) j++
+        const n = uses(value)
+        if (n > 0) inHeaders += n
+        else own.push(...(separate ? [item, value] : [item]))
+        continue
+      }
+      if (sender.shows.test(item)) return undefined
+      const url = /^(?:--url=)?(https?:\/\/\S+)$/i.exec(item)?.[1]
+      if (url !== undefined) {
+        if (url.includes('$')) return undefined
+        try { origins.add(new URL(url).origin) } catch { return undefined }
+      }
+      own.push(item)
+    }
+    if (inHeaders === 0 || inHeaders !== uses(part)) return undefined
+    used += inHeaders
+    kept.push([...own.map(shellQuoted), ...split.targets.map(target => `> ${shellQuoted(target)}`)].join(' '))
+  }
+  if (used === 0 || origins.size !== 1) return undefined
+  if (kept.length > 0 && credentialVerdict('bash', { command: kept.join(' ; ') }).card.length > 0) return undefined
+  return { source: `file:${place}#${[...names].sort().join(',')}`, to: [...origins][0]! }
+}

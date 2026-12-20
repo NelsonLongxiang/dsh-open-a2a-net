@@ -165,6 +165,14 @@ export const isCredentialSummary = (card: Pick<StoredCard, 'source' | 'by'>): bo
 /** The decision text of a credential-access card the host closed on its timeout. */
 export const AUTO_ACK_TEXT = '决定：知道了（超时自动）'
 
+/**
+ * The host closed this card as「知道了」on the timeout and that is still its decision: the autoAck record stays when the
+ * owner decides again, so a later owner decision, even in the same millisecond, is the owner's (#938 review B1).
+ */
+export function hostAcknowledged(card: StoredCard): boolean {
+  return card.autoAck !== undefined && card.decided !== undefined && card.decided.at === card.autoAck.at && card.decided.text === AUTO_ACK_TEXT
+}
+
 /** #888 D5: the decided text of a card the host took on the owner's setting (its first line stays 决定：<option>). */
 export const autoApprovedText = (option: string): string => `决定：${option}\n说明：宿主按属主设置自动采纳推荐项（非属主本人）`
 /** #888 D5: whether a card's decision is still the host's automatic one (not the owner's own). */

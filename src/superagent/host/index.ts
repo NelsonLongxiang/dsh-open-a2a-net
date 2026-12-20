@@ -29,7 +29,7 @@ import { ProgressReceipts } from './progress.ts'
 import { SplitBook } from './split.ts'
 import { progressState } from './progress.ts'
 import { TeamMcp } from './team-mcp.ts'
-import { ANALYSIS_CAP, callTarget, credentialCallDigest, credentialTargetDigest, credentialVerdict, overCapPreview, withProgramCall, programLiterals, redactedPreview, sendsProtected, type CredentialKind } from './credential-audit.ts'
+import { ANALYSIS_CAP, callTarget, credentialCallDigest, credentialSource, credentialTargetDigest, credentialVerdict, overCapPreview, withProgramCall, programLiterals, redactedPreview, sendsProtected, type CredentialKind } from './credential-audit.ts'
 import { RosterReports } from './roster.ts'
 import { MemberExecutor, runOf, transientError, type DeliveryEvidence, type MemberTurn, type PrepareRunner, type QueuedAssignment, type SlotReleaseRecord, type StaleEndedReason, type TicketPriority } from './executor.ts'
 import { PiEvents } from './pi-events.ts'
@@ -54,7 +54,7 @@ import { buildMemberToolsView, resolveExtraTools, unresolvedExtraToolHealth, typ
 import { DecisionPush, PUSH_TICK_MS } from './decision-push.ts'
 import { namesOtherNumbers, namesTicket, speaksOfTicket, type TicketFace } from './report-subject.ts'
 import { QuestionGate, questionToken } from './question-gate.ts'
-import { ACCESSES_KEPT, AUTO_ACK_TEXT, CREDENTIAL_FULL_BY, DECISION_FILES_MAX, isCredentialSummary, DECISION_WITHDRAW_REASON_MAX, DecisionBook, decisionFiles, DECISION_NOTE_MAX, inputFor, needsInput, offersUnbind, OPEN_CARDS_MAX, UNBIND_OPTION, recommendedNeedsInput, oneClick, parseDecision, resolveOption, ticketCardId, type CardAccess, type DecisionFile, type DecisionSpec, type StoredCard, withdrawerOf } from './decisions.ts'
+import { ACCESSES_KEPT, CREDENTIAL_FULL_BY, hostAcknowledged, DECISION_FILES_MAX, isCredentialSummary, DECISION_WITHDRAW_REASON_MAX, DecisionBook, decisionFiles, DECISION_NOTE_MAX, inputFor, needsInput, offersUnbind, OPEN_CARDS_MAX, UNBIND_OPTION, recommendedNeedsInput, oneClick, parseDecision, resolveOption, ticketCardId, type CardAccess, type DecisionFile, type DecisionSpec, type StoredCard, withdrawerOf } from './decisions.ts'
 import { BLUEPRINT_APPROVE, BLUEPRINT_DECLINE } from './blueprint-card.ts'
 import { GITHUB_SOURCE, PrFollower, defaultGh, parsePullRequest, type GhRun } from './pr-follow.ts'
 import { IssueSource } from './github-issues.ts'
@@ -430,6 +430,11 @@ export class SuperagentHost {
    * other audit dedup maps.
    */
   private readonly credentialRootCard = new Map<string, CredentialRootCover>()
+  /**
+   * #1474: the card a credential source raised, by session, source and place (see credentialSource). Its accesses count on
+   * that card for {@link CREDENTIAL_DEDUP_WINDOW_MS} from the raise. In memory only, like the other audit dedup maps.
+   */
+  private readonly credentialSourceCard = new Map<string, { at: number; card: string }>()
   /** #990: separate per-key reminder cooldown so repeated eviction from the dedup maps cannot cause unbounded re-reminders inside {@link CREDENTIAL_REMIND_COOLDOWN_MS}. */
   private readonly credentialRemindCooldown = new Map<string, { at: number; card: string }>()
   /** docs/design/superagent-team-mcp.md M1–M3: the team's MCP servers, their tokens in this process's memory only. */
@@ -4114,7 +4119,7 @@ export class SuperagentHost {
       : 'open'
     let decidedProjection: Record<string, unknown> | undefined
     if (card.decided !== undefined) {
-      const hostAck = card.autoAck !== undefined && card.decided.at === card.autoAck.at && card.decided.text === AUTO_ACK_TEXT
+      const hostAck = hostAcknowledged(card)
       const decidedBy = card.decided.by ?? (hostAck ? 'host' : 'owner')
       const firstLine = card.decided.text.split('\n')[0] ?? ''
       let optionIndex = typeof card.decided.option === 'number' && Number.isInteger(card.decided.option) && card.options[card.decided.option] !== undefined ? card.decided.option : undefined
@@ -6291,7 +6296,7 @@ export class SuperagentHost {
       // #938 review B1: a credential card the host closed on its timeout carries autoAck and no decided.by. The autoAck record
       // stays when the owner decides again, so the host is named only while the decision is still that auto-ack itself (same
       // time, the host's fixed text); a later owner decision, even in the same millisecond, stays the owner's.
-      const hostAck = known.autoAck !== undefined && known.decided.at === known.autoAck.at && known.decided.text === AUTO_ACK_TEXT
+      const hostAck = hostAcknowledged(known)
       const by = known.decided.by ?? (hostAck ? 'host' : 'owner')
       const first = known.decided.text.split('\n')[0] ?? ''
       now = { decided: { at: known.decided.at, by, ...(known.decided.delegate !== undefined ? { delegate: known.decided.delegate } : {}), text: first } }
@@ -7434,6 +7439,34 @@ export class SuperagentHost {
       this.d.logger.info('superagent: credential-access audit (inside %s, card %s): %s (%s) %s touched %s', opts!.rootRef!, root.card, session, role, auditedTool, cardKinds.join(','))
       return kinds
     }
+    // #1474: a credential read into a variable that goes only into the headers of requests to one place (credentialSource)
+    // counts on the card the same source and place raised in this session, for a day from that card's raise, whatever the
+    // rest of the command: the card open, or closed as「知道了」by the owner or on the timeout. A card decided otherwise, gone,
+    // withdrawn, superseded or full, or a day past its raise: judged as below, and a card raised then is the source's card.
+    const source = overCap || cardKinds.length === 0 ? undefined : credentialSource(auditedTool, auditedArgs)
+    const sourceKey = source !== undefined ? `${session}|${source.source}|${source.to}` : undefined
+    const sourced = sourceKey !== undefined ? this.credentialSourceCard.get(sourceKey) : undefined
+    if (sourced !== undefined && nowMs - sourced.at < CREDENTIAL_DEDUP_WINDOW_MS && this.sourceCardTakes(sourced.card)) {
+      let count = 0
+      try {
+        count = this.decisions.noteRepeat(sourced.card, { at, tool: auditedTool, kinds: [...cardKinds], preview }, c =>
+          `${(c.reason ?? '').replace(/\n已重复 \d+ 次；[^\n]*$/, '')}\n已重复 ${c.count - 1} 次；最近一次 ${c.lastAt}（同会话、同一凭据来源、同一去处，自出卡起 24 小时内合并在本卡下）`)
+      } catch (error) {
+        // The card's words were not kept: the access is judged as below.
+        this.d.logger.warn('superagent: credential card %s: source tally not kept: %s', sourced.card, String(error))
+      }
+      if (count > 0) {
+        this.credentialHits.push({ at, session, role, tool: auditedTool, kinds, preview, dedupedCard: sourced.card, count, lastAt: at })
+        if (this.credentialHits.length > CREDENTIAL_HITS_KEPT) this.credentialHits.splice(0, this.credentialHits.length - CREDENTIAL_HITS_KEPT)
+        this.d.logger.info('superagent: credential-access audit (deduped source, card %s): %s (%s) %s touched %s', sourced.card, session, role, auditedTool, cardKinds.join(','))
+        // The calls the program dispatches count with the card its own call counted on, as below.
+        const literals = tool === 'run_code' && opts?.rootRef === undefined && opts?.traceRef !== undefined ? programLiterals(auditedArgs) : []
+        if (literals.length > 0) {
+          this.setBoundedMap(this.credentialRootCard, `${session}|${opts!.traceRef!}`, { card: sourced.card, kinds: [...cardKinds], ...(paths !== undefined ? { paths } : {}), outbound, literals, at: nowMs }, CREDENTIAL_DEDUP_MAX)
+        }
+        return kinds
+      }
+    }
     if (outKey !== undefined) {
       const prev = this.credentialOutCard.get(outKey)
       if (prev === undefined || nowMs - prev.at >= CREDENTIAL_CARD_GAP_MS) raiseKinds.push(...cardKinds)
@@ -7519,7 +7552,9 @@ export class SuperagentHost {
         if (pathlessKinds.length > 0 && pathlessKinds.some(k => raiseKinds.includes(k))) {
           this.setBoundedMap(this.credentialCardAt, `${session}|${pathlessKinds.join(',')}`, nowMs, CREDENTIAL_DEDUP_MAX)
         }
-        for (const kind of raiseKinds) {
+        // #1474: a source's card takes that source's accesses only; another access of the same file is judged on its own.
+        if (sourceKey !== undefined) this.setBoundedMap(this.credentialSourceCard, sourceKey, { at: nowMs, card }, CREDENTIAL_DEDUP_MAX)
+        for (const kind of sourceKey !== undefined ? [] : raiseKinds) {
           const kindPaths = paths?.[kind]
           if (kindPaths === undefined) continue
           for (const path of kindPaths) this.setBoundedMap(this.credentialPathCard, `${session}|${kind}|${path}`, { at: nowMs, card }, CREDENTIAL_DEDUP_MAX)
@@ -7566,6 +7601,16 @@ export class SuperagentHost {
       this.setBoundedMap(this.credentialRootCard, `${session}|${opts!.traceRef!}`, { card: covering!, kinds: [...cardKinds], ...(paths !== undefined ? { paths } : {}), outbound, literals, at: nowMs }, CREDENTIAL_DEDUP_MAX)
     }
     return kinds
+  }
+
+  /**
+   * #1474: whether a credential source's card still takes that source's accesses: it is there, neither withdrawn nor
+   * superseded nor the full card, and open or closed as「知道了」, by the owner or by the host on the timeout.
+   */
+  private sourceCardTakes(id: string): boolean {
+    const card = this.decisions.get(id)
+    if (card === undefined || card.withdrawn !== undefined || card.supersededBy !== undefined || card.by.startsWith(CREDENTIAL_FULL_BY)) return false
+    return card.decided === undefined || this.credentialChoice(id) === '知道了' || hostAcknowledged(card)
   }
 
   /** The option the owner chose on a card, once it is decided. */
@@ -7633,6 +7678,10 @@ export class SuperagentHost {
 
     for (const [k, entry] of this.credentialRootCard) {
       if (nowMs - entry.at >= CREDENTIAL_ROOT_KEPT_MS) this.credentialRootCard.delete(k)
+    }
+
+    for (const [k, entry] of this.credentialSourceCard) {
+      if (nowMs - entry.at >= CREDENTIAL_DEDUP_WINDOW_MS || this.decisions.get(entry.card) === undefined) this.credentialSourceCard.delete(k)
     }
   }
 
