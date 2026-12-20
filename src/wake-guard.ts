@@ -167,8 +167,10 @@ export function wakeRefusalText(reason: WakeBlockReason, detail: string): string
 }
 
 /**
- * The short ids a session answers to in `wakeExcludeSessions` (#1410): the 8 characters after `session-`, as the plugin
- * shows a session (`id8`), with `import-` and 8 for an imported one, and the first 8 alphanumerics of the whole id.
+ * The short ids a session answers to in `wakeExcludeSessions` (#1410): the first 8 alphanumerics after `session-`, or
+ * of an id without it such as a bare UUID, as the plugin shows a session (`id8`). An imported session (`import-<hex>`,
+ * with or without `session-`) also answers to the first 8 hex after `import-`, alone or as `import-<8hex>`. An entry
+ * matches one of these only when it is 8 hex or `import-<8hex>`.
  */
 function wakeExcludeShortIds(sessionId: string): readonly string[] {
   const bare = sessionId.replace(/^session-/, '')
@@ -180,8 +182,6 @@ function wakeExcludeShortIds(sessionId: string): readonly string[] {
   }
   const bareHex = bare.replace(/[^a-zA-Z0-9]/g, '').slice(0, 8).toLowerCase()
   if (bareHex !== '') out.push(bareHex)
-  const rawHex = sessionId.replace(/[^a-zA-Z0-9]/g, '').slice(0, 8).toLowerCase()
-  if (rawHex !== '' && rawHex !== bareHex) out.push(rawHex)
   return out
 }
 const formatMiB = (bytes: number): string => `${(bytes / MIB).toFixed(1)} MiB`

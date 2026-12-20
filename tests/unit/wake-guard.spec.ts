@@ -162,6 +162,18 @@ async function createHost(home: string, overrides: Partial<Config> = {}) {
 }
 
 describe('#990 wake-guard pure admission & WakeCoordinator', () => {
+  it('matches an imported session whose id has no session- prefix by its import short id (review of #1541, should-fix 1)', () => {
+    const imported = 'import-0123abcd-4444-4555-8666-777777777777'
+    for (const entry of ['import-0123abcd', 'IMPORT-0123ABCD', '0123abcd']) {
+      expect(isSessionWakeExcluded(imported, [entry]), entry).toBe(true)
+      expect(isWakeExcludedSession(imported, [entry]), entry).toBe(true)
+    }
+    for (const entry of ['import-0123abce', '0123abce', 'import01']) {
+      expect(isSessionWakeExcluded(imported, [entry]), entry).toBe(false)
+      expect(isWakeExcludedSession(imported, [entry]), entry).toBe(false)
+    }
+  })
+
   it('matches the short id the plugin shows for a session- or import- id, as the team health does (#1540)', () => {
     const id = 'session-b1111111bbbb2222'
     expect(isSessionWakeExcluded(id, ['b1111111'])).toBe(true)

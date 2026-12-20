@@ -246,7 +246,8 @@ export interface Config {
   /** Backoff ceiling; corrupt-log rows park as needs-repair and never retry. */
   readonly wakeReconcileMaxBackoffMs: number
   /**
-   * #990 / #1410: per-session wake exclude list (exact session IDs or 8-hex short IDs).
+   * #990 / #1410: per-session wake exclude list: exact session IDs, or the short ID the plugin shows (8 hex, or
+   * `import-<8hex>` for an imported session), matched by `isSessionWakeExcluded` in wake-guard.ts.
    * Listed sessions are never woken by `wakeJoinedOnBoot`, `wakeReconcile`, or on-demand route wake,
    * and do not raise `router-not-loaded` / `member-not-loaded` Superagent health alerts.
    * Empty by default (preserves existing behavior).
