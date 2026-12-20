@@ -16,7 +16,22 @@ describe('#1505 SplitBook.needed', () => {
     book.cleanup('gone', 'trigger-orphan', ['orphan-1'], ['t-3'], 'failed')
     book.cleanup('released', 'trigger-released', ['released-1'], ['t-2'], 'failed')
     book.cleanupReleased('trigger-released')
+    // #1510 (review of #1514, B1): an unreleased cleanup whose parent has left holds nothing, its request there or not.
     expect([...book.needed(id => id !== 'gone')].sort()).toEqual(['held-1', 'kept-1', 'kept-2'])
+    expect([...book.needed(() => false)]).toEqual([])
+  })
+})
+
+describe('#1510 SplitBook.unreachable', () => {
+  it('names the unreleased cleanups whose parent, parts and request have all left, and nothing else', () => {
+    const book = new SplitBook(join(mkdtempSync(join(tmpdir(), 'sa-split-unreachable-')), 'split.json'))
+    book.cleanup('p-1', 't-gone', ['c-1'], ['pt-1'], 'failed')
+    book.cleanup('p-2', 't-parent', ['c-2'], ['pt-2'], 'failed')
+    book.cleanup('p-3', 't-part', ['c-3'], ['pt-3'], 'failed')
+    book.cleanup('p-4', 't-request', ['c-4'], ['pt-4'], 'failed')
+    book.cleanup('p-5', 't-released', ['c-5'], ['pt-5'], 'failed')
+    book.cleanupReleased('t-released')
+    expect(book.unreachable(new Set(['p-2', 'c-3']), id => id === 't-request').map(([trigger]) => trigger)).toEqual(['t-gone'])
   })
 })
 
@@ -117,7 +132,8 @@ describe('#1505 a split cleanup that is held keeps its parts until the retry rel
       if (calls === 3 || calls === 4) throw new Error('synthetic failure')
       return decide(id as never, outcome as never)
     }
-    const out = splitRequest(host, { trigger_id: '1', title: 'Both', scope: 'Both', reason: 'requested', rules: ['deps'], asked: ASKED, parts })
+    const input = { trigger_id: '1', title: 'Both', scope: 'Both', reason: 'requested', rules: ['deps'], asked: ASKED, parts }
+    const out = splitRequest(host, input)
     expect(out).toMatchObject({ ok: false, code: 'split-cleanup' })
     const internals = host as unknown as { splits: SplitBook; stateRetentionTick: () => void }
     const [part] = internals.splits.cleanupFor('1')!.children
@@ -128,8 +144,134 @@ describe('#1505 a split cleanup that is held keeps its parts until the retry rel
     internals.stateRetentionTick()
     expect(host.store.tickets.get(out.ticket_id as string)).toBeUndefined()
     expect(host.store.tickets.get(part!)).toBeDefined()
+    // The request left with its parent: a repeat of the split call no longer reaches the cleanup (review of #1508, nit).
+    expect(host.store.triggers.get('1')).toBeUndefined()
+    expect(splitRequest(host, input)).toMatchObject({ ok: false, code: 'not-asked' })
     internals.stateRetentionTick()
     expect(host.store.tickets.get(part!)).toBeUndefined()
+  })
+
+  /**
+   * A split whose second part fails to start and whose cleanup cannot ignore that part's request: the cleanup is held. The
+   * request comes from the market over A2A, or from the workbench, whose request channel names the request itself.
+   * `fail.next` fails the next decision once more; `fail.unheard` answers the next ignore as done without making it.
+   */
+  const heldSplit = async (name: string, source: 'a2a' | 'workbench' = 'a2a') => {
+    const { splitRequest } = await import('../../src/superagent/host/tools.ts')
+    const time = { now: Date.parse('2026-11-11T17:00:00.000Z') }
+    const sent: string[] = [], warns: string[] = []
+    const fail = { next: false, unheard: false }
+    const host = new SuperagentHost({ canvasTeam: (team: string) => team === 'team' ? { local: ['session-r', 'session-a', 'session-b'], remote: [] } : undefined,
+      home: mkdtempSync(join(tmpdir(), name)), logger: { info: () => {}, warn: (...args: unknown[]) => { warns.push(args.map(String).join(' ')) } }, deliverToSession: (_session: string, text: string) => { sent.push(text); return true }, interval: () => () => {},
+      homeUrl: () => 'http://127.0.0.1:1', now: () => new Date(time.now).toISOString(), sessionName: (id: string) => id, stateKeepDays: 2,
+      runCli: async (args: string[]) => (args[0] === 'admission' ? JSON.stringify({ admitted: true, rule: 'cli-deposit' }) : '{}') } as never)
+    cleanupBeforeTempDirs(() => host.stop())
+    expect(host.saveSettings({ canvas: 'team', router: 'session-r', sources: { a2a: true, workbench: true }, acceptMode: 'auto', bots: { a2a: [bot] }, rules: [{ name: 'deps', text: 'Do what the market dispatches.' }] }, () => true)).toMatchObject({ ok: true })
+    let trigger = '1'
+    if (source === 'workbench') {
+      const filed = host.request(TEXT)
+      if (!filed.ok) throw new Error(filed.error)
+      trigger = filed.triggerId
+    } else {
+      host.engine.receive({ id: '1', source: 'a2a', threads: [{ source: 'a2a', id: 'ctx-1' }], actor: { source: 'a2a', id: bot }, human: false, addressed: 'direct', at: new Date(time.now).toISOString(), text: TEXT,
+        channel: { source: 'a2a', thread: 'a2a:ctx-1', address: { caller: bot, task: 'direct-000000000001', context: 'ctx-1' } }, meta: { proof: 'cli-identity', admission: 'cli-deposit', taskId: 'direct-000000000001' } } as never)
+    }
+    host.pass()
+    const decide = host.engine.decide.bind(host.engine)
+    let calls = 0
+    ;(host.engine as unknown as { decide: unknown }).decide = (id: string, outcome: unknown) => {
+      calls += 1
+      if (calls === 3 || calls === 4) throw new Error('synthetic failure')
+      if (fail.next) { fail.next = false; throw new Error('synthetic failure') }
+      if (fail.unheard && (outcome as { kind?: string }).kind === 'ignore') { fail.unheard = false; return { kind: 'ignore' } }
+      return decide(id as never, outcome as never)
+    }
+    const input = { trigger_id: trigger, title: 'Both', scope: 'Both', reason: 'requested', rules: ['deps'], asked: ASKED, parts }
+    const out = splitRequest(host, input)
+    expect(out).toMatchObject({ ok: false, code: 'split-cleanup' })
+    const internals = host as unknown as { splits: SplitBook; stateRetentionTick: () => void }
+    return { splitRequest, time, sent, warns, fail, host, input, trigger, parent: out.ticket_id as string, internals, cleanup: internals.splits.cleanupFor(trigger)! }
+  }
+  const DAY = 24 * 3_600_000
+  const waiting = (host: SuperagentHost, id: string): boolean => host.store.threads.active().some(t => t.pending.includes(id) || t.evaluating?.triggerIds.includes(id))
+
+  it.each(['a2a', 'workbench'] as const)('settles a held cleanup nothing reaches any more, for a request from %s: its part request still waiting is ignored, and the cleanup goes (#1510; review of #1514, B1)', async source => {
+    const s = await heldSplit(`sa-split-cleanup-settled-${source}-`, source)
+    const second = s.cleanup.triggers[1]!
+    // A pass starts an evaluation of the second part's request; the router is never asked about it, so it waits.
+    s.host.pass()
+    expect(waiting(s.host, second)).toBe(true)
+    s.host.engine.stopTicket(s.parent, 'stopped by the owner')
+    s.time.now += 3 * DAY
+    s.internals.stateRetentionTick()
+    expect(s.host.store.tickets.get(s.parent)).toBeUndefined()
+    expect(s.internals.splits.cleanupFor(s.trigger)).toBeDefined()
+    // The next run takes the parts with the request. Then nothing reaches the cleanup: the request still waiting is
+    // ignored, and the cleanup goes.
+    s.internals.stateRetentionTick()
+    expect(s.host.store.tickets.get(s.cleanup.children[0]!)).toBeUndefined()
+    expect(s.host.store.triggers.get(s.trigger)).toBeUndefined()
+    expect(s.internals.splits.cleanupFor(s.trigger)).toBeUndefined()
+    expect(s.internals.splits.sizes()).toEqual({ parents: 0, cleanups: 0, childOf: 0 })
+    expect(waiting(s.host, second)).toBe(false)
+    expect(s.host.store.decisions.list().some(d => d.kind === 'ignore' && d.triggerIds.includes(second))).toBe(true)
+    s.host.pass()
+    expect(s.sent.some(text => text.includes(`trigger ${second}`))).toBe(false)
+    // Old by the run after, the ignored request goes too: nothing of the split is left in the team state.
+    s.time.now += 3 * DAY
+    s.internals.stateRetentionTick()
+    expect(s.host.store.triggers.get(second)).toBeUndefined()
+    expect(s.host.store.tickets.list().length + s.host.store.decisions.list().length).toBe(0)
+  })
+
+  it.each([
+    ['its ignore throws', (s: { fail: { next: boolean } }) => { s.fail.next = true }],
+    ['its ignore leaves the request waiting', (s: { fail: { unheard: boolean } }) => { s.fail.unheard = true }],
+  ] as const)('keeps a cleanup held when settling it fails (%s), asks the router nothing, and settles it on a later run (review of #1514, S1)', async (_case, failOnce) => {
+    const s = await heldSplit('sa-split-cleanup-settle-fails-')
+    const second = s.cleanup.triggers[1]!
+    s.host.pass()
+    s.host.engine.stopTicket(s.parent, 'stopped by the owner')
+    s.time.now += 3 * DAY
+    s.internals.stateRetentionTick()
+    failOnce(s)
+    s.time.now += 3 * DAY
+    s.internals.stateRetentionTick()
+    expect(s.internals.splits.cleanupFor(s.trigger)).toMatchObject({ parent: s.parent })
+    expect(s.internals.splits.cleanupFor(s.trigger)?.released).not.toBe(true)
+    expect(s.warns.some(text => text.includes('still held'))).toBe(true)
+    s.host.pass()
+    expect(s.sent.some(text => text.includes(`trigger ${second}`))).toBe(false)
+    // A later run that archives something settles it: here, another request's ended ticket.
+    s.host.engine.receive({ id: '9', source: 'a2a', threads: [{ source: 'a2a', id: 'ctx-9' }], actor: { source: 'a2a', id: bot }, human: false, addressed: 'direct', at: new Date(s.time.now).toISOString(), text: '[ops] 另一件事：写一句问候。',
+      channel: { source: 'a2a', thread: 'a2a:ctx-9', address: { caller: bot, task: 'direct-000000000009', context: 'ctx-9' } }, meta: { proof: 'cli-identity', admission: 'cli-deposit', taskId: 'direct-000000000009' } } as never)
+    s.host.pass()
+    const other = s.host.engine.decide('9', { kind: 'accept', title: 'Other', scope: 'Other', reason: 'r', rules: ['deps'] } as never)
+    s.host.engine.stopTicket(other.ticketId!, 'done')
+    s.time.now += 3 * DAY
+    s.internals.stateRetentionTick()
+    expect(s.internals.splits.cleanupFor(s.trigger)).toBeUndefined()
+    expect(s.host.store.decisions.list().some(d => d.kind === 'ignore' && d.triggerIds.includes(second))).toBe(true)
+    s.host.pass()
+    expect(s.sent.some(text => text.includes(`trigger ${second}`))).toBe(false)
+  })
+
+  it('answers a late retry after the parts left with the one ticket the request ran as, and settles the cleanup (#1510; review of #1508, nit; review of #1514, B1)', async () => {
+    const s = await heldSplit('sa-split-cleanup-late-retry-')
+    s.host.engine.stopTicket(s.parent, 'stopped by the owner')
+    // A later message on the request's thread waits: the decision on that thread stays, and so does the request it names.
+    s.host.engine.receive({ id: '2', source: 'a2a', threads: [{ source: 'a2a', id: 'ctx-1' }], actor: { source: 'a2a', id: bot }, human: false, addressed: 'direct', at: new Date(s.time.now).toISOString(), text: '[ops] 再补一句。',
+      channel: { source: 'a2a', thread: 'a2a:ctx-1', address: { caller: bot, task: 'direct-000000000002', context: 'ctx-1' } }, meta: { proof: 'cli-identity', admission: 'cli-deposit', taskId: 'direct-000000000002' } } as never)
+    s.time.now += 3 * DAY
+    s.internals.stateRetentionTick()
+    expect(s.host.store.tickets.get(s.parent)).toBeUndefined()
+    s.internals.stateRetentionTick()
+    expect(s.host.store.tickets.get(s.cleanup.children[0]!)).toBeUndefined()
+    expect(s.host.store.triggers.get('1')).toBeDefined()
+    const retry = s.splitRequest(s.host, s.input)
+    expect(retry).toMatchObject({ ok: false, code: 'part', ticket_id: s.parent })
+    expect(String(retry.error)).toContain(`one ticket (${s.parent}), which has ended and left the team state`)
+    expect(s.internals.splits.cleanupFor('1')?.released).toBe(true)
   })
 })
 

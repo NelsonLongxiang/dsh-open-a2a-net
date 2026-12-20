@@ -85,13 +85,25 @@ export class SplitBook {
    * #1505: the tickets this book still needs from the team state, so retention keeps them whatever their age: the parts of
    * a split whose parent is still there (`kept`: the parent settles from them, and what is sent and integrated for it after
    * it ends reads them), and the parts of a cleanup not released yet, while its parent is still there too (a repeat of the
-   * split call stops and checks each one, #1008; once the parent and its request have left, no repeat reaches the cleanup).
+   * split call stops and checks each one, #1008). They go with the parent: the request can name them (a workbench request's
+   * channel is its own id), so holding them for the request would hold both for good. A repeat after they left settles the
+   * cleanup all the same (`abandonParts`, #1510), and one nothing reaches any more is settled by the host ({@link unreachable}).
    */
   needed(kept: (ticketId: string) => boolean): Set<string> {
     const out = new Set<string>()
     for (const [parent, record] of Object.entries(this.parents)) if (kept(parent)) for (const child of record.children) out.add(child)
     for (const entry of Object.values(this.cleanups)) if (entry.released !== true && kept(entry.parent)) for (const id of entry.children) out.add(id)
     return out
+  }
+
+  /**
+   * #1510: the cleanups not released yet that nothing reaches any more: their parent, their parts and their request have all
+   * left the live store, so no repeat of the split call finds them (it needs the request). The host ignores their part
+   * requests still waiting and releases them; the prune that follows takes them.
+   */
+  unreachable(keepTicketIds: ReadonlySet<string>, liveTrigger: (triggerId: string) => boolean): Array<readonly [string, Readonly<SplitCleanup>]> {
+    return Object.entries(this.cleanups).filter(([triggerId, entry]) => entry.released !== true && !liveTrigger(triggerId) &&
+      !keepTicketIds.has(entry.parent) && !entry.children.some(child => keepTicketIds.has(child)))
   }
 
   /** #990 P4: diagnostic sizes of in-memory split journal structures. */
@@ -108,7 +120,7 @@ export class SplitBook {
    * (e.g. archived by state retention), and prune released cleanup journals whose parent and
    * children are likewise gone, and whose trigger is too: a released journal is what answers a
    * repeat of its split call (#1008). Fail-closed: unreleased cleanups and any split with at least
-   * one live ticket are never dropped.
+   * one live ticket are never dropped (the host first releases a cleanup nothing reaches, #1510).
    */
   prune(keepTicketIds: ReadonlySet<string>, liveTrigger: (triggerId: string) => boolean): { readonly parentsRemoved: number; readonly cleanupsRemoved: number } {
     let parentsRemoved = 0
