@@ -16,15 +16,15 @@ const TEXT = '[ops] 写一段问候语。请分成两项、由总工拆单分给
 const bot = 'market/0123456789abcdef'
 const parts = [{ title: '甲：三种问候语', scope: '列出三种中文问候语' }, { title: '乙：挑一种', scope: '从中挑一种并说明理由' }]
 
-/** A host with a stubbed CLI that has one request, from a sender not on the team's list unless `listed`. */
-function mount(listed = false) {
+/** A host with a stubbed CLI that has one request, from a sender not on the team's list unless `listed`; `workbench` also takes the owner's own requests. */
+function mount(listed = false, workbench = false) {
   const time = { now: Date.parse('2026-11-11T17:00:00.000Z') }
   const host = new SuperagentHost({ canvasTeam: (team: string) => team === 'team' ? { local: ['session-r', 'session-a', 'session-b'], remote: [] } : undefined,
     home: mkdtempSync(join(tmpdir(), 'sa-split-owner-take-')), logger: { info: () => {}, warn: () => {} },
     deliverToSession: () => true, interval: () => () => {}, homeUrl: () => 'http://127.0.0.1:1', now: () => new Date(time.now).toISOString(), sessionName: (id: string) => id,
     runCli: async (args: string[]) => args[0] === 'admission' ? JSON.stringify({ admitted: true, rule: 'cli-deposit' }) : '{}' } as never)
   cleanupBeforeTempDirs(() => host.stop())
-  expect(host.saveSettings({ canvas: 'team', router: 'session-r', sources: { a2a: true }, acceptMode: 'auto', ...(listed ? { bots: { a2a: [bot] } } : {}), rules: [{ name: 'deps', text: 'Do what the market dispatches.' }] }, () => true)).toMatchObject({ ok: true })
+  expect(host.saveSettings({ canvas: 'team', router: 'session-r', sources: { a2a: true, ...(workbench ? { workbench: true } : {}) }, acceptMode: 'auto', ...(listed ? { bots: { a2a: [bot] } } : {}), rules: [{ name: 'deps', text: 'Do what the market dispatches.' }] }, () => true)).toMatchObject({ ok: true })
   const receive = (id: string, task: string, text: string, context = `ctx-${id}`): void => {
     host.engine.receive({ id, source: 'a2a', threads: [{ source: 'a2a', id: context }], actor: { source: 'a2a', id: bot }, human: false, addressed: 'direct', at: new Date(time.now).toISOString(), text,
       channel: { source: 'a2a', thread: `a2a:${context}`, address: { caller: bot, task, context } }, meta: { proof: 'cli-identity', admission: 'cli-deposit', taskId: task } } as never)
@@ -32,7 +32,22 @@ function mount(listed = false) {
   receive('1', 'direct-000000000001', TEXT)
   const settle = async (): Promise<void> => { for (let i = 0; i < 8; i++) { host.pass(); await new Promise(resolve => setTimeout(resolve, 5)) } }
   const senderCards = () => host.decisionCards().filter(card => card.source === 'sender')
-  return { host, settle, senderCards, receive, time }
+  // The second part's accept fails: the cleanup ignores its request and the request runs as one ticket (#1515).
+  const failedSplit = async (trigger: string, rules?: string[]) => {
+    const { splitRequest } = await import('../../src/superagent/host/tools.ts')
+    const engine = host.engine as unknown as { decide: (id: string, outcome: unknown) => unknown }
+    const decide = engine.decide.bind(host.engine)
+    let calls = 0
+    engine.decide = (id: string, outcome: unknown) => { calls += 1; if (calls === 3) throw new Error('synthetic failure'); return decide(id, outcome) }
+    try { return splitRequest(host, { trigger_id: trigger, title: 'Both', scope: 'Both', reason: 'requested', ...(rules !== undefined ? { rules } : {}), asked: ASKED, parts }) }
+    finally { delete (engine as { decide?: unknown }).decide }
+  }
+  const ignoredPart = () => host.store.decisions.list().filter(d => d.kind === 'ignore').flatMap(d => d.triggerIds).find(id => id.startsWith('split-'))
+  const waiting = (id: string) => host.store.threads.list().some(th => th.pending.includes(id) || th.evaluating?.triggerIds.includes(id) === true)
+  /** What `reevaluate` answers for `part`, a part request of the split of `request`'s ticket (review of #1526, should-fix 1). */
+  const partRefusal = (part: string, request: string) => `this message is the host's copy of request ${request}, made for one part of the split of ticket ${String(host.store.triggers.get(part)?.meta?.splitOf)}; `
+    + 'a part is not judged on its own: its work is in that ticket, which runs as one ticket when the split did not start'
+  return { host, settle, senderCards, receive, time, failedSplit, ignoredPart, waiting, partRefusal }
 }
 
 describe('#1519 the owner\'s take of a request covers the parts of its split', () => {
@@ -108,28 +123,56 @@ describe('#1519 the owner\'s take of a request covers the parts of its split', (
   })
 
   it.each([['taken', false], ['listed', true]])('refuses to judge again, alone, a part request of a failed split (%s)', async (_name, listed) => {
-    const { splitRequest } = await import('../../src/superagent/host/tools.ts')
-    const { host, settle, senderCards } = mount(listed)
+    const { host, settle, senderCards, failedSplit, ignoredPart, waiting, partRefusal } = mount(listed)
     await settle()
     if (!listed) {
       const card = senderCards().find(c => c.by === '1')
       expect(host.decide(card!.id, 'choose', SENDER_TAKE)).toMatchObject({ ok: true, taken: true })
       await settle()
     }
-    // The second part's accept fails: the cleanup ignores its request and the request runs as one ticket (#1515).
-    const engine = host.engine as unknown as { decide: (id: string, outcome: unknown) => unknown }
-    const decide = engine.decide.bind(host.engine)
-    let calls = 0
-    engine.decide = (id: string, outcome: unknown) => { calls += 1; if (calls === 3) throw new Error('synthetic failure'); return decide(id, outcome) }
-    const out = splitRequest(host, { trigger_id: '1', title: 'Both', scope: 'Both', reason: 'requested', ...(listed ? { rules: ['deps'] } : {}), asked: ASKED, parts })
-    delete (engine as { decide?: unknown }).decide
-    expect(out).toMatchObject({ ok: false, code: 'part' })
+    expect(await failedSplit('1', listed ? ['deps'] : undefined)).toMatchObject({ ok: false, code: 'part' })
     await settle()
-    const part = host.store.decisions.list().filter(d => d.kind === 'ignore').flatMap(d => d.triggerIds).find(id => id.startsWith('split-'))
+    const part = ignoredPart()
     expect(part).toBeDefined()
-    // Judged again alone, the part could be admitted as the request was and reach the router after the request ended.
-    expect(host.reevaluate(part!)).toMatchObject({ ok: false, code: 'splitPart', error: expect.stringContaining('(1)') })
+    // Judged again alone, the part could be admitted as the request was and reach the router after the request ended. The
+    // refusal says where the part's work is: judging the request again would do nothing, since it already started its ticket.
+    expect(host.reevaluate(part!)).toEqual({ ok: false, code: 'splitPart', error: partRefusal(part!, '1') })
     await settle()
-    expect(host.store.threads.list().some(th => th.pending.includes(part!) || th.evaluating?.triggerIds.includes(part!) === true)).toBe(false)
+    expect(waiting(part!)).toBe(false)
+  })
+
+  it('refuses it for a part of the owner\'s own workbench request too (review of #1526, should-fix 2a)', async () => {
+    const { routeItem } = await import('../../src/superagent/host/tools.ts')
+    const { host, settle, failedSplit, ignoredPart, waiting, partRefusal } = mount(false, true)
+    const filed = host.request(TEXT) as { ok: boolean; triggerId: string }
+    expect(filed).toMatchObject({ ok: true })
+    await settle()
+    expect(routeItem(host, { trigger_id: filed.triggerId, kind: 'accept', title: 'Both', scope: 'Both', reason: 'requested' })).toMatchObject({ ok: true })
+    await settle()
+    expect(await failedSplit(filed.triggerId)).toMatchObject({ ok: false, code: 'part' })
+    await settle()
+    const part = ignoredPart()
+    expect(host.store.triggers.get(part!)?.source).toBe('workbench')
+    expect(host.reevaluate(part!)).toEqual({ ok: false, code: 'splitPart', error: partRefusal(part!, filed.triggerId) })
+    await settle()
+    expect(waiting(part!)).toBe(false)
+  })
+
+  it('takes a part\'s sender card left by the code before #1522 without judging the part again (review of #1526, should-fix 2b)', async () => {
+    const { host, settle, senderCards, failedSplit, ignoredPart, waiting, partRefusal } = mount()
+    await settle()
+    const card = senderCards().find(c => c.by === '1')
+    expect(host.decide(card!.id, 'choose', SENDER_TAKE)).toMatchObject({ ok: true, taken: true })
+    await settle()
+    expect(await failedSplit('1')).toMatchObject({ ok: false, code: 'part' })
+    await settle()
+    const part = ignoredPart()!
+    // Before #1522 the host raised this card about a refused part; an upgraded host still has it open.
+    expect(host.senderHold(part)).toBe('hold')
+    const partCard = senderCards().find(c => c.by === part)
+    expect(partCard).toBeDefined()
+    expect(host.decide(partCard!.id, 'choose', SENDER_TAKE)).toEqual({ ok: true, taken: true, note: partRefusal(part, '1') })
+    await settle()
+    expect(waiting(part)).toBe(false)
   })
 })

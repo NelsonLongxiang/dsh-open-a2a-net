@@ -7172,7 +7172,8 @@ export class SuperagentHost {
    * A person asks for a fresh judgement of a stored message (upstream `Engine.reevaluate`, "a person's replay"). An A2A
    * message whose sender already has its formal outcome is refused: its task is settled, and a later decision could not be
    * its outcome — the sender sends it again (design: superagent-reevaluate-note D1). A split's part request is refused
-   * too (`splitPart`, #1519): it is the host's copy of a request, and the request is what a person judges again.
+   * too (`splitPart`, #1519): it is the host's copy of a request that already has its ticket, the split's parent. A part
+   * is not judged on its own; its work is in that ticket, and the refusal names it.
    * @param triggerId - the message's trigger id.
    * @returns queued false while an Eval still holds it.
    */
@@ -7183,7 +7184,10 @@ export class SuperagentHost {
     // cleanup lists it, would reach the router once retention drops the cleanup, after the request ended.
     if (trigger.meta?.splitOf !== undefined) {
       const origin = this.splitOriginOf(triggerId)
-      return { ok: false, code: 'splitPart', error: `this message is the host's copy of a request, made for one part of a split; re-evaluate the request${origin === undefined ? '' : ` (${origin})`} instead` }
+      // Review of #1526 (should-fix 1): judging the request again does nothing either. It already started that ticket, so
+      // the engine ignores it at once (`startedTicket`): say where the part's work is instead.
+      return { ok: false, code: 'splitPart', error: `this message is the host's copy of ${origin === undefined ? 'a request' : `request ${origin}`}, made for one part of the split of ticket ${String(trigger.meta.splitOf)}; `
+        + `a part is not judged on its own: its work is in that ticket${origin === undefined ? ', which has left the team state' : ', which runs as one ticket when the split did not start'}` }
     }
     const task = trigger.source === 'a2a' ? trigger.channel?.address.task : undefined
     if (task !== undefined && this.a2a.answered(task)) return { ok: false, code: 'answered', error: 'its sender already has the formal outcome of this A2A message; ask the sender to send it again' }
@@ -7194,8 +7198,9 @@ export class SuperagentHost {
 
   /**
    * #1519: the request a split's part request was cloned from, the origin of its parent ticket (S2); undefined for any other
-   * trigger. Only {@link splitParent} writes `splitOf`: a message's `meta` is the host's, not its sender's. The gate asks
-   * about every trigger it judges, so any other trigger is answered without a copy.
+   * trigger, and for a part whose parent ticket has left the team state. Only {@link splitParent} writes `splitOf`: a
+   * message's `meta` is the host's, not its sender's. The gate asks it about the non-human triggers it judges from neither
+   * an observer nor a member, so any other trigger is answered without a copy.
    */
   private splitOriginOf(triggerId: string): string | undefined {
     if (!this.store.triggers.isSplitPart(triggerId)) return undefined
