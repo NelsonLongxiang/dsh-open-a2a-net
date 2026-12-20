@@ -991,10 +991,12 @@ export class SuperagentHost {
     try {
       // #1505: a split's parts stay whatever their age while its parent is in the document: the parent settles from them, and
       // its result, its ending receipt and the integration of its parts' deliverables read them after it ends. They go on the
-      // run after the parent's own. So do the parts of a split cleanup not released yet, while its parent is there.
+      // run after the parent's own. So do the parts of a split cleanup not released yet, while its parent or its request is
+      // there (#1510: a repeat of the split call needs the request, which can outlast the parent).
       const ids = new Set<string>()
       this.store.tickets.forEach(ticket => { ids.add(ticket.id) })
-      const out = applyStateRetention(this.store, { root: this.stateDir, now: Date.parse(this.now()), keepDays, held: this.splits.needed(id => ids.has(id)) })
+      const held = this.splits.needed(id => ids.has(id), id => this.store.triggers.atOf(id) !== undefined)
+      const out = applyStateRetention(this.store, { root: this.stateDir, now: Date.parse(this.now()), keepDays, held })
       if (out.pruned) {
         this.d.logger.info('superagent: state retention: archived and removed %d ticket(s), %d trigger(s), %d decision(s), %d outbox row(s), %d thread(s) older than %d day(s) into %s', out.tickets, out.triggers, out.decisions, out.outbox, out.threads, keepDays, out.archives.join(', '))
         this.pruneSplits()
@@ -1011,7 +1013,17 @@ export class SuperagentHost {
     try {
       const tickets = new Set<string>()
       this.store.tickets.forEach(ticket => { tickets.add(ticket.id) })
-      const out = this.splits.prune(tickets, id => this.store.triggers.atOf(id) !== undefined)
+      const live = (id: string): boolean => this.store.triggers.atOf(id) !== undefined
+      // #1510: a cleanup not released that nothing reaches any more is settled as a retry would settle it: its part requests
+      // still waiting are ignored (the router is never asked about them), then it is released, so the prune below takes it.
+      // A part request that still waits keeps it held for the next run.
+      for (const [trigger, cleanup] of this.splits.unreachable(tickets, live)) {
+        try {
+          this.ignoreParts(cleanup.triggers.filter(id => this.waitingTrigger(id)), 'the split did not start, and its parent and parts have left the team state')
+          this.splits.cleanupReleased(trigger)
+        } catch (error) { this.d.logger.warn('superagent: split cleanup %s still held: %s', trigger, String(error)) }
+      }
+      const out = this.splits.prune(tickets, live)
       if (out.parentsRemoved > 0 || out.cleanupsRemoved > 0) this.d.logger.info('superagent: split journal retention: pruned %d parent(s), %d released cleanup(s)', out.parentsRemoved, out.cleanupsRemoved)
     } catch (error) { this.d.logger.warn('superagent: split journal retention skipped: %s', String(error)) }
   }
@@ -2169,17 +2181,7 @@ export class SuperagentHost {
         if (ticket.ended === undefined) this.engine.stopTicket(id, reason)
         if (this.store.tickets.get(id)?.ended === undefined) throw Error('part stop was not confirmed')
       }
-      for (const id of triggers) {
-        if (this.store.triggers.get(id) === undefined) continue
-        if (accepted.some(d => d.triggerIds.includes(id))) continue
-        const prior = this.store.decisions.list().find(d => d.kind === 'ignore' && d.triggerIds.includes(id))
-        if (prior === undefined) {
-          const settled = this.engine.decide(id, { kind: 'ignore', reason })
-          if (settled.kind !== 'ignore') throw Error('part trigger was not ignored')
-        }
-        const stillPending = this.store.threads.active().some(t => t.pending.includes(id) || t.evaluating?.triggerIds.includes(id))
-        if (stillPending) throw Error('part trigger still waits for evaluation')
-      }
+      this.ignoreParts(triggers, reason)
       this.splits.cleanupReleased(trigger)
       return { ok: false, code: 'part', error }
     } catch (fault) {
@@ -2187,6 +2189,23 @@ export class SuperagentHost {
       return { ok: false, code: 'split-cleanup', error: error + '; cleanup not confirmed: ' + String(fault) + '; parent and parts held; retry this split request after recovery' }
     }
   }
+
+  /** Ignore the part requests of a split that did not start, and confirm none still waits for an evaluation (#1008, #1510). */
+  private ignoreParts(triggers: readonly string[], reason: string): void {
+    const accepted = this.store.decisions.list().filter(d => d.kind === 'accept' && d.triggerIds.some(id => triggers.includes(id)))
+    for (const id of triggers) {
+      if (this.store.triggers.get(id) === undefined) continue
+      if (accepted.some(d => d.triggerIds.includes(id))) continue
+      const prior = this.store.decisions.list().find(d => d.kind === 'ignore' && d.triggerIds.includes(id))
+      if (prior === undefined) {
+        const settled = this.engine.decide(id, { kind: 'ignore', reason })
+        if (settled.kind !== 'ignore') throw Error('part trigger was not ignored')
+      }
+      if (this.waitingTrigger(id)) throw Error('part trigger still waits for evaluation')
+    }
+  }
+  /** Whether a trigger is queued on its thread or held by the thread's running evaluation. */
+  private waitingTrigger(id: string): boolean { return this.store.threads.active().some(t => t.pending.includes(id) || t.evaluating?.triggerIds.includes(id)) }
 
   /** Explicit retry only; passes/restart never turn an unknown cleanup into permission to execute. */
   retrySplitCleanup(triggerId: string): Record<string, unknown> | undefined {
