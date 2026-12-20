@@ -29,7 +29,7 @@ describe('#990 P4: SplitBook.prune() and stateRetentionTick() integration', () =
     book.cleanup('p-rel-dead', 'trig-rel-dead', ['p-rel-dead-c1'], ['t-2'], 'failed')
     book.cleanupReleased('trig-rel-dead')
 
-    const pruned = book.prune(new Set(['p-live', 'p-child-live-c2']), () => false)
+    const pruned = book.prune(new Set(['p-live', 'p-child-live-c2']), () => false, () => false)
     expect(pruned).toEqual({ parentsRemoved: 1, cleanupsRemoved: 1 })
     expect(book.isParent('p-live')).toBe(true)
     expect(book.isParent('p-child-live')).toBe(true)
@@ -51,9 +51,9 @@ describe('#990 P4: SplitBook.prune() and stateRetentionTick() integration', () =
     book.cleanup('p-rel-trig', 'trig-rel-live', ['p-rel-trig-c1'], ['t-3'], 'failed')
     book.cleanupReleased('trig-rel-live')
     const live = new Set(['p-live', 'p-child-live-c2'])
-    expect(book.prune(live, id => id === 'trig-rel-live')).toEqual({ parentsRemoved: 0, cleanupsRemoved: 0 })
+    expect(book.prune(live, id => id === 'trig-rel-live', () => false)).toEqual({ parentsRemoved: 0, cleanupsRemoved: 0 })
     expect(book.cleanupFor('trig-rel-live')).toBeDefined()
-    expect(book.prune(live, () => false)).toEqual({ parentsRemoved: 0, cleanupsRemoved: 1 })
+    expect(book.prune(live, () => false, () => false)).toEqual({ parentsRemoved: 0, cleanupsRemoved: 1 })
     expect(book.cleanupFor('trig-rel-live')).toBeUndefined()
 
     expect(new SplitBook(path).cleanupFor('trig-rel-live')).toBeUndefined()

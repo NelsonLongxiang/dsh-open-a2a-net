@@ -1023,7 +1023,8 @@ export class SuperagentHost {
   /**
    * #990 P4: once retention has moved rows out of a document it could read, drop the split records whose parent and parts
    * all left the store with them. Only then: a store that reads as empty (a state.json moved aside), or one no retention
-   * empties, still holds every ticket the records may need.
+   * empties, still holds every ticket the records may need. A released journal one of whose part requests still waits is
+   * kept: it keeps that request's Eval from the router (review of #1539, S1; #1547, N2).
    */
   private pruneSplits(): void {
     try {
@@ -2210,11 +2211,11 @@ export class SuperagentHost {
 
   /** Ignore the part requests of a split that did not start, and confirm none still waits for an evaluation (#1008, #1510). */
   private ignoreParts(triggers: readonly string[], reason: string): void {
-    const accepted = this.store.decisions.list().filter(d => d.kind === 'accept' && d.triggerIds.some(id => triggers.includes(id)))
+    const accepted = this.store.decisions.where(d => d.kind === 'accept' && d.triggerIds.some(id => triggers.includes(id)))
     for (const id of triggers) {
       if (this.store.triggers.get(id) === undefined) continue
       if (accepted.some(d => d.triggerIds.includes(id))) continue
-      const prior = this.store.decisions.list().find(d => d.kind === 'ignore' && d.triggerIds.includes(id))
+      const prior = this.store.decisions.where(d => d.kind === 'ignore' && d.triggerIds.includes(id))[0]
       // #1519 item 2: a part request queued again after its ignore (an older host re-evaluated one, or queued it when the owner
       // took its sender card) waits in an Eval this cleanup holds from the router, so the Eval never ends: decide it again.
       // Either ignore decides it alone: an Eval it shares with another message, or with another split's part request on the
@@ -2229,22 +2230,31 @@ export class SuperagentHost {
   /**
    * Review of #1539 (S1): a released cleanup's part request queued again later, by a host before #1526 (a person re-evaluated
    * it, or the owner took its `sender` card), waits in an Eval that `flushCandidates` keeps from the router, so nothing else
-   * decides it. Each pass decides it again, alone, as the repeat call does; one that cannot be decided keeps its journal.
+   * decides it. Each pass decides it again, alone, once an Eval holds it, as the repeat call does; one that cannot be decided
+   * keeps its journal. A pass reads the thread table once, and only while a released journal exists; a part request only
+   * queued waits for its Eval's start, where the gate may decide it, so a pause or an Eval ahead of it costs a pass nothing
+   * (review of #1547, S1, S2).
    */
   private settleReleasedParts(): void {
-    for (const [trigger, cleanup] of this.splits.released()) {
-      if (!cleanup.triggers.some(id => this.waitingTrigger(id))) continue
+    const released = this.splits.released()
+    if (released.length === 0) return
+    const held = new Set(this.store.threads.active().flatMap(thread => thread.evaluating?.triggerIds ?? []))
+    for (const [trigger, cleanup] of released) {
+      if (!cleanup.triggers.some(id => held.has(id))) continue
       const out = this.releasedPartsDecided(cleanup)
       if (out.code === 'split-cleanup') this.d.logger.warn('superagent: split cleanup %s keeps a waiting part request: %s', trigger, out.error)
     }
   }
-  /** A released cleanup's answer to a repeat call, once its part requests still waiting are ignored again. */
-  private releasedPartsDecided(cleanup: { readonly triggers: readonly string[]; readonly error: string }): { ok: false; code: 'part' | 'split-cleanup'; error: string } {
+  /**
+   * A released cleanup's answer to a repeat call, once its part requests still waiting are ignored again. Its parent runs as
+   * one ticket already, so `split-cleanup` here holds nothing: it says a part request is not decided yet (review of #1547, S3).
+   */
+  private releasedPartsDecided(cleanup: { readonly parent: string; readonly triggers: readonly string[]; readonly error: string }): { ok: false; code: 'part' | 'split-cleanup'; error: string } {
     try {
       this.ignoreParts(cleanup.triggers.filter(id => this.waitingTrigger(id)), 'the split did not start: part preparation failed')
       return { ok: false, code: 'part', error: cleanup.error }
     } catch (fault) {
-      return { ok: false, code: 'split-cleanup', error: cleanup.error + '; a part request queued again was not decided: ' + String(fault) + '; retry this split request after recovery' }
+      return { ok: false, code: 'split-cleanup', error: cleanup.error + '; the request was accepted as one ticket (' + cleanup.parent + ') instead; a part request queued again is not decided yet (' + String(fault) + '), and the host decides it later, without the router' }
     }
   }
   /** Whether a trigger is queued on its thread or held by the thread's running evaluation. */
@@ -2470,7 +2480,10 @@ export class SuperagentHost {
     return `The team's members: ${rows.join('; ') || '(none)'}. Copy the intended full id into member (split: parts[].member), then retry and follow the returned reason.`
   }
 
-  /** A member by its session id, the first eight of it, or its name; undefined when none matches, or more than one. */
+  /**
+   * A member by its session id, the first eight of it, the short id its label shows (`import-<8hex>` for an imported session,
+   * as `id8` in src/index.ts), or its name; undefined when none matches, or more than one.
+   */
   resolveMember(value: string): string | undefined {
     const wanted = value.trim().toLowerCase(), parts = wanted.split('/')
     // #921 handles are dispatch aliases, not aliases for the peer channel's shared selector.
@@ -2485,10 +2498,15 @@ export class SuperagentHost {
     const wanted = value.trim().toLowerCase()
     const matches = members.filter(id => {
       const short = id.replace(/^session-/, '')
+      // Review of #1553 (B1): the short id the team label shows, so an imported member answers to `import-<8hex>` as well as
+      // to its first eight characters; two imported members whose first eight characters agree are told apart by it.
+      const imported = /^import-([0-9a-fA-F]+)/.exec(short)
+      const labelShort = imported !== null ? `import-${imported[1]!.slice(0, 8)}` : short.slice(0, 8)
       // The raw name still matches, and so does the name as shown (the router only ever sees that one); two members that
       // read the same either way match together, so neither is picked. A name cleaned to nothing is reached by its id.
       const raw = this.memberName(id), shown = cleanName(raw)
-      return id.toLowerCase() === wanted || short.toLowerCase() === wanted || short.slice(0, 8).toLowerCase() === wanted || raw.toLowerCase() === wanted || (shown !== undefined && shown.toLowerCase() === wanted)
+      return id.toLowerCase() === wanted || short.toLowerCase() === wanted || short.slice(0, 8).toLowerCase() === wanted || labelShort.toLowerCase() === wanted
+        || raw.toLowerCase() === wanted || (shown !== undefined && shown.toLowerCase() === wanted)
     })
     return matches.length === 1 ? matches[0] : undefined
   }
@@ -6870,7 +6888,7 @@ export class SuperagentHost {
     const causes = [
       open > 0 ? `${String(open)} wait for their split's parent ticket to complete, as its members complete their parts` : '',
       router > 0 ? `${String(router)} wait for the router to integrate their completed split (team health lists each such split as deliverable-conflict)` : '',
-      kept > 0 ? `${String(kept)} belong to splits whose result is settled or integrated already, or whose parent is archived, and stay until state retention archives the split` : '',
+      kept > 0 ? `${String(kept)} belong to splits whose result is settled or integrated already, whose parent is archived, or whose ancestry cannot be read, and stay until state retention archives the split` : '',
     ].filter(cause => cause !== '')
     return `the delivery ledger is full: ${String(roots.length)} final-delivery declarations wait (${causes.join('; ')}); report not accepted. Report again once some of them are settled`
   }
