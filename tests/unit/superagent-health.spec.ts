@@ -164,6 +164,8 @@ describe('the health check', () => {
     expect(m.h.state().health).toEqual([])
     m.clock.ms += (QUIET_MINUTES + 5) * 60_000
     expect(m.h.health()).toEqual([expect.objectContaining({ code: 'ticket-quiet', ticketId: ticket, minutes: QUIET_MINUTES + 5 })])
+    // The state gives each problem in the words its card uses, so the workbench shows them as they are (#1525).
+    expect(m.h.state().health).toEqual([expect.objectContaining({ code: 'ticket-quiet', text: `工单「做事」已经 ${String(QUIET_MINUTES + 5)} 分钟没有动静` })])
     await m.h.stop()
   })
 })
