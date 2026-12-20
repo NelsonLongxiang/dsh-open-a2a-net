@@ -633,6 +633,12 @@ describe('the literals after a template literal with ${…} (review of #1506 at 
     const SPELLED = `const s = \`ls \${d} \`\nconst r = await tools.bash({ command: \`${CMD}\` })\nconsole.log(r)`
     expect(programLiterals({ code: SPELLED })).toEqual([CMD])
     expect(programLiterals({ code: 'await tools.bash({ command: `cat ${home}/.ssh/id_rsa` })' })).toEqual([])
+    // Review of #1513 at f3540205: a quoted string with ${…} is still read (S3); a template spans lines (S3); escapes in a
+    // template, an escaped backtick or a line continuation, do not end it (N2).
+    expect(programLiterals({ code: 'await tools.bash({ command: "cat ${HOME}/.ssh/id_rsa" })' })).toEqual(['cat ${HOME}/.ssh/id_rsa'])
+    expect(programLiterals({ code: `const script = \`\ncd \${dir}\nls\`; const r = await tools.bash({ command: \`${CMD}\` })` })).toEqual([CMD])
+    expect(programLiterals({ code: `const a = \`a\\\`b \${x}\`\nawait tools.bash({ command: \`${CMD}\` })` })).toEqual([CMD])
+    expect(programLiterals({ code: `const a = \`x\\\ny \${z}\`\nawait tools.bash({ command: \`${CMD}\` })` })).toEqual([CMD])
     const h = await host()
     program(h, 'call-1', SPELLED)
     expect(cards(h)).toHaveLength(1)
