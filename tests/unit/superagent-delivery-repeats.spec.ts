@@ -90,6 +90,14 @@ describe('the delivery ledger keeps one pending copy of a repeated declaration (
     ])
   })
 
+  it('the copy recovery keeps keeps its own rework events too, when it has more than the copies it drops (review of #1546, round two, N1)', () => {
+    const b = book()
+    b.prepare(declared({ at: '2026-11-25T01:00:00.000Z', reworkEvents: ['return:e1'] }))
+    b.prepare(declared({ at: '2026-11-25T02:00:00.000Z', reworkEvents: ['return:e1', 'review:t1:h1'] }))
+    b.recover(() => false)
+    expect(b.pendingFor(ROOT).map(p => [p.at, [...p.reworkEvents].sort()])).toEqual([['2026-11-25T02:00:00.000Z', ['return:e1', 'review:t1:h1']]])
+  })
+
   it('a full ledger refuses with its own error, and only then (review of #1546, N2)', () => {
     const b = book()
     expect(() => b.prepare(declared({ at: 'not a time' }))).toThrow('invalid delivery metadata')
@@ -153,6 +161,21 @@ async function split(prefix: string, members: string[], others: string[] = []) {
 }
 
 describe('a split part that reports the same declaration again (#1542)', () => {
+  it('a full ledger whose team history cannot be read says the ledger is unavailable, not full (review of #1546, round two, N1)', async () => {
+    const s = await split('repeats-full-unreadable-', ['member', 'member-two'])
+    s.follow(0)
+    for (let k = 0; k < PENDING_DELIVERY_LIMIT; k++) expect(s.ready(0, { result: `PR #41, version ${String(k)}`, to: 'owner' })).toMatchObject({ ok: true })
+    s.h.stop()
+    writeFileSync(join(s.home, 'superagent', 'state.json'), '{"version":')
+    const unreadable = s.boot()
+    expect(unreadable.store.loadError).toBeDefined()
+    const refused = unreadable.report('member-two', { state: 'ready', summary: 'member-two ready', deliverable: { result: 'PR #42', to: 'owner' } }, s.parts[1]!) as Record<string, unknown>
+    expect(refused).toMatchObject({ ok: false, code: 'deliverable-storage' })
+    expect(String(refused.error)).toContain('delivery ledger unavailable')
+    expect(String(refused.error)).not.toContain('full')
+    unreadable.stop()
+  })
+
   it('keeps every copy while the team history cannot be read, so the witnessed one outlives a copy whose witness never came (review of #1546, B1)', async () => {
     const s = await split('repeats-unreadable-', ['member', 'member-two'])
     s.follow(0)
@@ -200,14 +223,26 @@ describe('a split part that reports the same declaration again (#1542)', () => {
       expect(s.h.store.tickets.get(t.parent)?.ended?.outcome).toBe('completed')
       return t.parent
     }
-    await conflicting('waits for the router')
+    const waiting = await conflicting('waits for the router')
     const integrated = await conflicting('integrated')
     // Two members' parts: the router integrates it, and its declarations wait for member attribution until retention archives it.
     expect(s.h.integrateDeliveryResult('router', integrated, { result: 'combined', to: 'owner' }, 'Integrated both parts')).toMatchObject({ ok: true })
     s.h.pass()
     expect(s.h.deliverables.integration(integrated)).toBeDefined()
+    // Review of #1546, round two, S1: a conflicting split whose formal result the router sent as a plain result reply has no
+    // health row and nothing the router can integrate, so it is not the router's either.
+    const settled = await conflicting('settled')
+    const reply = s.h.engine.reply({ purpose: 'result', ticketId: settled, text: 'Both parts are done' } as never) as { id: string }
+    s.h.pass()
+    expect(s.h.store.messages.get(reply.id)?.status).toBe('sent')
+    // Round two, N1 (A9, A10): a split whose parent retention archived while its parts stay.
+    const archived = await conflicting('archived')
+    s.h.store.prune({ tickets: [archived], triggers: [], decisions: [], outbox: [] } as never)
+    expect(s.h.store.tickets.get(archived)).toBeUndefined()
+    const rows = (s.h.health() as Array<{ code: string; ticketId?: string }>).filter(p => p.code === 'deliverable-conflict').map(p => p.ticketId)
+    expect(rows).toEqual([waiting])
     s.follow(0)
-    const open = PENDING_DELIVERY_LIMIT - 4
+    const open = PENDING_DELIVERY_LIMIT - 8
     for (let k = 0; k < open; k++) expect(s.ready(0, { result: `PR #41, version ${String(k)}`, to: 'owner' })).toMatchObject({ ok: true })
     expect(s.h.deliverables.pendingFor(s.parent)).toHaveLength(open)
     const refused = s.ready(1, { result: 'PR #42', to: 'owner' })
@@ -215,7 +250,7 @@ describe('a split part that reports the same declaration again (#1542)', () => {
     expect(refused.error).toBe(`the delivery ledger is full: ${String(PENDING_DELIVERY_LIMIT)} final-delivery declarations wait (`
       + `${String(open)} wait for their split's parent ticket to complete, as its members complete their parts; `
       + '2 wait for the router to integrate their completed split (team health lists each such split as deliverable-conflict); '
-      + '2 belong to splits the router has integrated already or whose parent is archived, and stay until state retention archives the split); '
+      + '6 belong to splits whose result is settled or integrated already, or whose parent is archived, and stay until state retention archives the split); '
       + 'report not accepted. Report again once some of them are settled')
     // The same report without a deliverable is not held up by the ledger.
     expect(s.h.report('member-two', { state: 'working', summary: 'still on it' }, s.parts[1]!)).toMatchObject({ ok: true })
