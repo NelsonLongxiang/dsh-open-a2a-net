@@ -663,7 +663,8 @@ export class SuperagentHost {
     })
     this.engine = new ThreadRoutedEngine({
       repo: this.store,
-      policy: () => teamPolicy(this.settings, { taken: triggerId => this.senderChoice(triggerId) === 'taken' }),
+      // #1519: a split's part request is the host's copy of its parent's request, so the owner's take of that request covers it.
+      policy: () => teamPolicy(this.settings, { taken: triggerId => this.senderChoice(this.splitOriginOf(triggerId) ?? triggerId) === 'taken' }),
       scope: teamScope(() => this.settingsValue),
       assessor, executor, outbox,
       // P2 light path: decided inside the intake's unit of work, before any pass can hand the message to the router.
@@ -7179,6 +7180,15 @@ export class SuperagentHost {
     const queued = this.engine.reevaluate(triggerId)
     this.pass()
     return { ok: true, queued }
+  }
+
+  /**
+   * #1519: the request a split's part request was cloned from, the origin of its parent ticket (S2); undefined for any other
+   * trigger. Only {@link splitParent} writes `splitOf`: a message's `meta` is the host's, not its sender's.
+   */
+  private splitOriginOf(triggerId: string): string | undefined {
+    const parentId = this.store.triggers.get(triggerId)?.meta?.splitOf
+    return typeof parentId === 'string' ? this.store.tickets.get(parentId)?.origin.triggerId : undefined
   }
 
   /** Design M12: the owner's choice on a message's `sender` card: waiting, taken (either way) or declined; undefined with no card. */
