@@ -201,6 +201,16 @@ describe('#990 wake-guard pure admission & WakeCoordinator', () => {
     }
   })
 
+  it('matches an upper-case session id by its short id written in either case (review of #1553, N1)', () => {
+    for (const id of ['session-2D98AC34-1111-4222-8333-444444444444', '2D98AC34-1111-4222-8333-444444444444']) {
+      expect(isSessionWakeExcluded(id, ['2d98ac34']), id).toBe(true)
+      expect(isWakeExcludedSession(id, ['2D98AC34']), id).toBe(true)
+    }
+    const imported = 'import-0123ABCD-4444-4555-8666-777777777777'
+    expect(isSessionWakeExcluded(imported, ['0123abcd'])).toBe(true)
+    expect(isSessionWakeExcluded(imported, ['import-0123abcd'])).toBe(true)
+  })
+
   it('matches per-session exclude by exact full ID or 8-hex short prefix', () => {
     const id = '2d98ac34-1111-4222-8333-444444444444'
     expect(isSessionWakeExcluded(id, [])).toBe(false)

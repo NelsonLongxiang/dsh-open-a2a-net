@@ -320,6 +320,20 @@ async function bootFixture(options: { seedHeavy?: boolean; seedServed?: boolean 
   }
 }
 
+describe('the imported member answers to the short id its label shows (review of #1553, B1)', () => {
+  it('moves a seat to it by that short id, by its first eight characters and by its full id', async () => {
+    const f = await bootFixture()
+    try {
+      const move = async (to: string) => (await fetch(f.baseUrl + '/__dsh_a2a/superagent', { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-api-key': CONTROL_KEY, Connection: 'close' },
+        body: JSON.stringify({ teamId: f.secondTeamId, action: 'move-seat', from: M2_ID, to }) })).json() as Record<string, unknown>
+      const sec = await (await f.send(`/__dsh_a2a/superagent/members?teamId=${encodeURIComponent(f.secondTeamId)}`, { key: true })).json() as { members: Array<{ sessionId: string; name: string }> }
+      const shown = /\(([^)]*)\)$/.exec(sec.members.find(m => m.sessionId === M2_ID)?.name ?? '')?.[1]
+      expect(shown).toBe('import-b2222222')
+      for (const to of [shown!, M2_ID.slice(0, 8), M2_ID]) expect(await move(to), to).toMatchObject({ ok: true })
+    } finally { await f.dispose() }
+  })
+})
+
 describe('GET /__dsh_a2a/superagent/members (#1031)', () => {
   it('#1472 owner switch is visible on both state surfaces and refuses scheduled activation while closed', async () => {
     const f = await bootFixture()
