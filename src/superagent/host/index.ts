@@ -1027,7 +1027,7 @@ export class SuperagentHost {
           this.splits.cleanupReleased(trigger)
         } catch (error) { this.d.logger.warn('superagent: split cleanup %s still held: %s', trigger, String(error)) }
       }
-      const out = this.splits.prune(tickets, live)
+      const out = this.splits.prune(tickets, live, id => this.waitingTrigger(id))
       if (out.parentsRemoved > 0 || out.cleanupsRemoved > 0) this.d.logger.info('superagent: split journal retention: pruned %d parent(s), %d released cleanup(s)', out.parentsRemoved, out.cleanupsRemoved)
     } catch (error) { this.d.logger.warn('superagent: split journal retention skipped: %s', String(error)) }
   }
@@ -2214,6 +2214,27 @@ export class SuperagentHost {
       if (this.waitingTrigger(id)) throw Error('part trigger still waits for evaluation')
     }
   }
+  /**
+   * Review of #1539 (S1): a released cleanup's part request queued again later, by a host before #1526 (a person re-evaluated
+   * it, or the owner took its `sender` card), waits in an Eval that `flushCandidates` keeps from the router, so nothing else
+   * decides it. Each pass decides it again, alone, as the repeat call does; one that cannot be decided keeps its journal.
+   */
+  private settleReleasedParts(): void {
+    for (const [trigger, cleanup] of this.splits.released()) {
+      if (!cleanup.triggers.some(id => this.waitingTrigger(id))) continue
+      const out = this.releasedPartsDecided(cleanup)
+      if (out.code === 'split-cleanup') this.d.logger.warn('superagent: split cleanup %s keeps a waiting part request: %s', trigger, out.error)
+    }
+  }
+  /** A released cleanup's answer to a repeat call, once its part requests still waiting are ignored again. */
+  private releasedPartsDecided(cleanup: { readonly triggers: readonly string[]; readonly error: string }): { ok: false; code: 'part' | 'split-cleanup'; error: string } {
+    try {
+      this.ignoreParts(cleanup.triggers.filter(id => this.waitingTrigger(id)), 'the split did not start: part preparation failed')
+      return { ok: false, code: 'part', error: cleanup.error }
+    } catch (fault) {
+      return { ok: false, code: 'split-cleanup', error: cleanup.error + '; a part request queued again was not decided: ' + String(fault) + '; retry this split request after recovery' }
+    }
+  }
   /** Whether a trigger is queued on its thread or held by the thread's running evaluation. */
   private waitingTrigger(id: string): boolean { return this.store.threads.active().some(t => t.pending.includes(id) || t.evaluating?.triggerIds.includes(id)) }
 
@@ -2221,7 +2242,7 @@ export class SuperagentHost {
   retrySplitCleanup(triggerId: string): Record<string, unknown> | undefined {
     const cleanup = this.splits.cleanupFor(triggerId)
     if (cleanup === undefined) return undefined
-    const out = cleanup.released ? { ok: false as const, code: 'part', error: cleanup.error }
+    const out = cleanup.released ? this.releasedPartsDecided(cleanup)
       : this.abandonParts(cleanup.parent, triggerId, cleanup.children, cleanup.triggers, cleanup.error)
     if (out.code === 'split-cleanup') return { ...out, ticket_id: cleanup.parent }
     this.releaseSplit(cleanup.parent)
@@ -7214,9 +7235,9 @@ export class SuperagentHost {
 
   /**
    * #1519, the upgrade case: a host before #1522 could raise a `sender` card for a split's part request. Such a card holds
-   * its sender's one waiting card, so the sender's next message is refused without one, and taking it queues the part
-   * request into an Eval that never ends. Take it back: a part request is the host's copy of the request, and its split
-   * decides it.
+   * its sender's one waiting card, so the sender's next message is refused without one; on a host before #1526, taking it
+   * queued the part request into an Eval that never ended. Take it back: a part request is the host's copy of the request,
+   * and its split decides it.
    */
   private withdrawPartSenderCards(): void {
     for (const card of this.decisions.open()) {
@@ -7344,6 +7365,7 @@ export class SuperagentHost {
     try { this.outbound.flushOutboundNotes() } catch (error) { this.d.logger.warn('superagent: outbound answer notes remain owed: %s', String(error)) }
     try { this.readMcpTools() } catch (error) { this.d.logger.warn('superagent: team MCP check failed: %s', String(error)) }
     try { this.engine.evaluateDue() } catch (error) { this.d.logger.warn('superagent: evaluation pass failed: %s', String(error)) }
+    this.settleReleasedParts()
     this.flushCandidates()
     this.flushOutbox()
     this.settleSplits()
