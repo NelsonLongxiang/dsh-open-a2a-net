@@ -1,9 +1,10 @@
 /** #1529: a host whose tools offer no code-mode API shows it in the team's health, the reminder and the banner. */
 import { describe, expect, it } from 'vitest'
+import { readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { mkdtempSync } from '../temp-dirs.ts'
-import { HealthReminders, problemKey, problemText } from '../../src/superagent/host/health-reminders.ts'
+import { HealthReminders, problemKey, problemText, type HealthProblem } from '../../src/superagent/host/health-reminders.ts'
 import { SuperagentHost } from '../../src/superagent/host/index.ts'
 import { healthLine } from '../../src/client/TeamHealthBanner.tsx'
 import { en, zh, type A2aNetKey } from '../../src/client/locales.ts'
@@ -139,12 +140,12 @@ describe('a seat whose latest request had native tools (#1529)', () => {
     const rows = seatRows(team(undefined, true))
     expect(rows).toEqual([expect.objectContaining({ reason: 'tools-row-mode', count: 4, detail: `${M} (bash), ${W} (bash), ${O} (bash), ${P} (pwsh)` })])
     expect(rows[0]!.session).toBeUndefined()
-    expect(problemKey(rows[0]!)).toBe('member-code-mode-off:')
+    expect(problemKey(rows[0]!)).toBe('member-code-mode-off:tools-row-mode')
     const row = { ...rows[0]!, detail: '成员甲 (bash), 观察者 (bash)', count: 2, team: 'ops' }
-    const zhText = '本团队 2 个预设本该带 code mode 的席位，最近一次请求用的是原生工具（成员甲 (bash), 观察者 (bash)）。这一版宿主（DSH 0.2.1）的工具按宿主配置里 tools 行的 mode 给所有会话呈现工具，默认是 native。推荐换到 DSH 0.2.2 或 0.3.0：本插件在那里只给成员、办公模式成员和观察者开 code mode，宿主要有相容的 PTC runtime。tools 行设成 ptc 会让总工、组建席在内的所有会话都换成 code mode，没有 PTC runtime 时这些会话建不出请求。见 docs/design/superagent-ptc-activation.md；这些席位下一次请求都带上 run_code 后，这一行自动消失'
+    const zhText = '本团队 2 个预设本该带 code mode 的席位，最近一次请求用的是原生工具（成员甲 (bash), 观察者 (bash)）。这一版宿主（DSH 0.2.1）的工具按宿主配置里 tools 行的 mode 给所有会话呈现工具，默认是 native。推荐换到 DSH 0.2.2 或 0.3.0：本插件在那里只给成员、办公模式成员和观察者开 code mode，宿主要有相容的 PTC runtime。tools 行设成 ptc 会让总工、组队顾问在内的所有会话都换成 code mode，没有 PTC runtime 时这些会话建不出请求。见 docs/design/superagent-ptc-activation.md；这些席位下一次请求都带上 run_code 后，这一行自动消失'
     expect(problemText(row)).toBe(zhText)
     expect(healthLine(row, translator(zh) as never)).toBe(`ops：${zhText}`)
-    expect(healthLine(row, translator(en) as never)).toBe('ops：2 seats of this team whose presets carry code mode used native tools on their latest request (成员甲 (bash), 观察者 (bash)). The tools of this host (DSH 0.2.1) present tools to every session by the mode field on the tools row of the host config, native by default. Move to DSH 0.2.2 or 0.3.0, where this plugin turns code mode on for members, member-work seats and observers only, given a compatible PTC runtime. Setting the tools row to ptc switches every session to code mode, the router and builder included, and without a PTC runtime those sessions cannot build a request. See docs/design/superagent-ptc-activation.md. The row clears when each of those seats next sends a request with run_code')
+    expect(healthLine(row, translator(en) as never)).toBe('ops：2 seat(s) of this team whose presets carry code mode used native tools on their latest request (成员甲 (bash), 观察者 (bash)). The tools of this host (DSH 0.2.1) present tools to every session by the mode field on the tools row of the host config, native by default. Move to DSH 0.2.2 or 0.3.0, where this plugin turns code mode on for members, member-work seats and observers only, given a compatible PTC runtime. Setting the tools row to ptc switches every session to code mode, the router and builder included, and without a PTC runtime those sessions cannot build a request. See docs/design/superagent-ptc-activation.md. The row clears when each of those seats next sends a request with run_code')
   })
 
   it('keeps the old-tools row to one card when seats come and go, and clips a long seat name (second review of #1532, S2)', () => {
@@ -155,6 +156,36 @@ describe('a seat whose latest request had native tools (#1529)', () => {
     const named = hostOf([R, M], id => id === M ? { preset: presets[id], tools: ['bash'] } : undefined, undefined, true)
     ;(named as unknown as { d: { sessionName: (id: string) => string } }).d.sessionName = () => '名'.repeat(100)
     expect(seatRows(named)[0]!.detail).toBe(`${'名'.repeat(40)}… (60 more characters) (bash)`)
+  })
+
+  it('keys the old-tools row apart from the no-API row, so a card about one is taken back when the other comes (review of #1538, S1)', () => {
+    const oldTools: HealthProblem = { code: 'member-code-mode-off', reason: 'tools-row-mode', count: 2, detail: `${M} (bash), ${W} (bash)` }
+    const noApi: HealthProblem = { code: 'member-code-mode-off', reason: 'no-scoped-api', detail: 'no setRoot, setExecutor or presentAs' }
+    expect(problemKey(noApi)).toBe('member-code-mode-off:')
+    const cards: Array<{ id: string; question: string }> = [], takenBack: string[] = []
+    const reminders = new HealthReminders(
+      question => { const id = `card-${String(cards.length + takenBack.length + 1)}`; cards.push({ id, question }); return id },
+      id => { takenBack.push(id); const at = cards.findIndex(c => c.id === id); if (at >= 0) cards.splice(at, 1) },
+      () => cards,
+      () => '2026-12-20T07:00:00Z',
+    )
+    const now = Date.parse('2026-12-20T07:00:00Z')
+    reminders.tick([oldTools], now)
+    expect(cards.map(c => c.question)).toEqual([expect.stringContaining('这一版宿主（DSH 0.2.1）')])
+    // The host moves to tools whose code-mode API this plugin does not know: the upgrade advice goes, and the new advice comes.
+    reminders.tick([noApi], now + 60_000)
+    expect(takenBack).toEqual(['card-1'])
+    expect(cards.map(c => c.question)).toEqual([expect.stringContaining('换装支持这一版宿主的 a2a-net')])
+  })
+
+  it('ships every document the health texts cite (review of #1538, S2)', () => {
+    const files = (JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')) as { files: string[] }).files
+    const cited = new Set(['../../src/client/locales.ts', '../../src/superagent/host/health-reminders.ts']
+      // The texts, not the comments: a comment may cite a design note that stays in the repository.
+      .flatMap(path => readFileSync(new URL(path, import.meta.url), 'utf8').split('\n').filter(line => !/^\s*(\*|\/\/|\/\*)/.test(line))
+        .flatMap(line => [...line.matchAll(/docs\/[\w./-]+\.md/g)].map(m => m[0]))))
+    expect(cited).toContain('docs/design/superagent-ptc-activation.md')
+    for (const doc of cited) expect(files.some(f => doc === f || doc.startsWith(f + '/')), doc).toBe(true)
   })
 
   it('reports only the host-wide gap when the tools have no code-mode API at all', () => {
