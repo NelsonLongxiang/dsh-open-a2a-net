@@ -173,10 +173,12 @@ describe('delivery integration uses actual accepted engine reports', () => {
     expect(await reply('router', { ...args, deliverable: { result: ' ', to: 'owner' } })).toMatchObject({ ok: false, code: 'deliverable' })
     expect(f.h.deliverableRows()).toEqual([])
     expect(f.h.store.messages.list().filter(r => r.message.ticketId === parent)).toHaveLength(0)
-    // Different-member projection is exactly the attribution contract R5 has not approved; the witness stays pending.
+    // Different-member projection is exactly the attribution contract R5 has not approved: no row. The result went out, so the
+    // declarations hold no pending slot; the integration keeps them for R5 (#1550).
     expect(await reply('router', args)).toMatchObject({ ok: true, integrationPending: true, code: 'member-attribution-pending' })
     expect(f.h.deliverableRows()).toEqual([])
-    expect(f.h.deliverables.hasPendingTicket(parent)).toBe(true)
+    expect(f.h.deliverables.hasPendingTicket(parent)).toBe(false)
+    expect(f.h.deliverables.integration(parent)?.declarations).toHaveLength(2)
     // #1049 review: the integration witness is the host's, stamped host.
     expect(f.h.store.tickets.get(parent)!.inputs.filter(i => i.id.startsWith('deliverable-integration:')).map(i => (i as { author?: string }).author)).toEqual(['host'])
     expect(await reply('router', { ...args, deliverable: { result: 'different.md', to: 'owner' } })).toMatchObject({ ok: false, code: 'integration-locked' })
@@ -187,7 +189,8 @@ describe('delivery integration uses actual accepted engine reports', () => {
     const restored = new SuperagentHost(f.deps as never)
     cleanupBeforeTempDirs(() => restored.stop())
     expect(restored.deliverableRows()).toEqual([])
-    expect(restored.deliverables.integration(parent)?.projected).toBeUndefined()
+    expect(restored.deliverables.integration(parent)?.projected).toBe(true)
+    expect(restored.deliverables.pendingFor(parent)).toEqual([])
     expect(restored.routerSession).toBe('router')
     expect(restored.integrateDeliveryResult('member', parent, args.deliverable, args.text)).toMatchObject({ ok: false, code: 'not-router' })
     expect(restored.integrateDeliveryResult('router', parent, args.deliverable, args.text)).toMatchObject({

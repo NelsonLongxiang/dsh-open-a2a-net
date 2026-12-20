@@ -225,12 +225,13 @@ describe('a split part that reports the same declaration again (#1542)', () => {
     }
     const waiting = await conflicting('waits for the router')
     const integrated = await conflicting('integrated')
-    // Two members' parts: the router integrates it, and its declarations wait for member attribution until retention archives it.
+    // Two members' parts: the router integrates it. Its result is out, so the record keeps the declarations for R5 and they hold
+    // no slot (#1550).
     expect(s.h.integrateDeliveryResult('router', integrated, { result: 'combined', to: 'owner' }, 'Integrated both parts')).toMatchObject({ ok: true })
     s.h.pass()
     expect(s.h.deliverables.integration(integrated)).toBeDefined()
     // Review of #1546, round two, S1: a conflicting split whose formal result the router sent as a plain result reply has no
-    // health row and nothing the router can integrate, so it is not the router's either.
+    // health row and nothing the router can integrate, so its declarations leave the ledger (#1550).
     const settled = await conflicting('settled')
     const reply = s.h.engine.reply({ purpose: 'result', ticketId: settled, text: 'Both parts are done' } as never) as { id: string }
     s.h.pass()
@@ -244,7 +245,7 @@ describe('a split part that reports the same declaration again (#1542)', () => {
     const rows = (): Array<string | undefined> => (s.h.health() as Array<{ code: string; ticketId?: string }>).filter(p => p.code === 'deliverable-conflict').map(p => p.ticketId)
     expect(rows()).toEqual([waiting, unreadable])
     s.follow(0)
-    const open = PENDING_DELIVERY_LIMIT - 10
+    const open = PENDING_DELIVERY_LIMIT - 6
     for (let k = 0; k < open; k++) expect(s.ready(0, { result: `PR #41, version ${String(k)}`, to: 'owner' })).toMatchObject({ ok: true })
     expect(s.h.deliverables.pendingFor(s.parent)).toHaveLength(open)
     const host = s.h as unknown as { deliveryRoot: (id: string) => string }
@@ -257,9 +258,25 @@ describe('a split part that reports the same declaration again (#1542)', () => {
     expect(refused.error).toBe(`the delivery ledger is full: ${String(PENDING_DELIVERY_LIMIT)} final-delivery declarations wait (`
       + `${String(open)} wait for their split's parent ticket to complete, as its members complete their parts; `
       + '2 wait for the router to integrate their completed split (team health lists each such split as deliverable-conflict); '
-      + '8 belong to splits whose result is settled or integrated already, whose parent is archived, or whose ancestry cannot be read, and stay until state retention archives the split); '
+      + '4 belong to splits integrated already, whose parent is archived, or whose ancestry cannot be read: they leave once the integrated result is delivered or state retention archives the split); '
       + 'report not accepted. Report again once some of them are settled')
+    expect(s.h.deliverables.pendingFor(integrated)).toEqual([])
+    expect(s.h.deliverables.pendingFor(settled)).toEqual([])
     // The same report without a deliverable is not held up by the ledger.
     expect(s.h.report('member-two', { state: 'working', summary: 'still on it' }, s.parts[1]!)).toMatchObject({ ok: true })
+  })
+
+  it('makes the row of a split whose declarations agree, even with its result taken as settled (#1550)', async () => {
+    const s = await split('repeats-agree-', ['member', 'member-two'], ['member-three', 'member-four'])
+    const t = await s.open(['member-three', 'member-four'])
+    // Only a split whose declarations differ leaves the ledger once its result is settled: this one has a row to make.
+    const settled = vi.spyOn(s.h as unknown as { deliveryResultSettled: () => boolean }, 'deliveryResultSettled').mockReturnValue(true)
+    expect(s.h.report('member-three', { state: 'ready', summary: 'member-three ready', deliverable: { result: 'agreed.md', to: 'owner' } }, t.parts[0]!)).toMatchObject({ ok: true })
+    s.h.pass()
+    expect(s.h.report('member-four', { state: 'ready', summary: 'member-four ready' }, t.parts[1]!)).toMatchObject({ ok: true })
+    s.h.pass()
+    settled.mockRestore()
+    expect(s.h.store.tickets.get(t.parent)?.ended?.outcome).toBe('completed')
+    expect(s.h.deliverables.forTicket(t.parent).map(r => r.result)).toEqual(['agreed.md'])
   })
 })

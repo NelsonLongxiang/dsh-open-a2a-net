@@ -157,10 +157,13 @@ describe('#1510 item 3: a split conflict the router has not integrated is on tea
     expect(s.h.integrateDeliveryResult('router', s.parent, { result: 'combined.md', to: 'owner' }, 'Integrated manual and review')).toMatchObject({ ok: true })
     expect(s.h.deliverables.integration(s.parent)).toBeDefined()
     expect(s.rows()).toEqual([])
-    // The parts came from two members, so the table records no integrated deliverable and the declarations stay pending and in
-    // conflict (`member-attribution-pending`). Even before the formal result is settled, the router's integration keeps the row gone.
+    // The parts came from two members, so the table records no integrated deliverable (`member-attribution-pending`). The result
+    // went out with the integration, so the declarations hold no pending slot: the integration keeps them for R5 (#1550). Even
+    // with the formal result taken as unsettled, the router's integration keeps the row gone.
+    expect(s.h.deliverables.conflicts()).toEqual([])
+    expect(s.h.deliverables.integration(s.parent)?.projected).toBe(true)
+    expect(new Set(s.h.deliverables.integration(s.parent)?.declarations.map(p => p.memberSession))).toEqual(new Set(['member', 'member-two']))
     const unsettled = vi.spyOn(s.h as unknown as { deliveryResultSettled: (parent: unknown) => boolean }, 'deliveryResultSettled').mockReturnValue(false)
-    expect(s.h.deliverables.conflicts()).toEqual([{ deliverableId: s.parent, code: 'declaration-conflict' }])
     expect(s.rows()).toEqual([])
     unsettled.mockRestore()
   })
@@ -193,6 +196,18 @@ describe('#1510 item 3: a split conflict the router has not integrated is on tea
     expect(s.h.integrateDeliveryResult('router', s.parent, { result: 'combined.md', to: 'owner' }, 'x')).toMatchObject({ ok: false, code: 'settled' })
     expect(s.rows()).toEqual([])
     settled.mockRestore()
+    // A settled result is not taken back: that reconciliation let the split's declarations go, with nothing left to integrate (#1550).
+    expect(s.h.deliverables.pendingFor(s.parent)).toEqual([])
+    expect(s.rows()).toEqual([])
+  })
+  it('keeps the declarations while the settlement of the split\'s formal result cannot be read (#1550)', async () => {
+    const s = await reportedSplit('sa-conflict-health-unread-', REVIEW)
+    // An A2A settlement that cannot be read gives the answer its caller asks for: letting declarations go needs it read.
+    const unread = vi.spyOn(s.h as unknown as { deliveryResultSettled: (parent: unknown, own?: string, unreadable?: boolean) => boolean }, 'deliveryResultSettled')
+      .mockImplementation((_parent, _own, unreadable = true) => unreadable)
+    s.h.deliverableRows()
+    expect(s.h.deliverables.pendingFor(s.parent)).toHaveLength(2)
+    unread.mockRestore()
     expect(s.rows()).toHaveLength(1)
   })
   it('says nothing while a part is open again, since the router integrates only a completed split', async () => {

@@ -27,6 +27,7 @@ type Pending = PendingDelivery
 export interface DeliveryIntegration {
   intentId: string; root: string; children: string[]; declarations: PendingDelivery[]
   by: string; at: string; input: DeliverableInput; text: string; splitVersion: string
+  /** The group has left the pending declarations: into the root's row, or, for parts of several members, into this record until R5 (#1550). */
   projected?: true
 }
 interface Declaration { reportingTicket: string; memberSession: string; result: string; to: string }
@@ -180,8 +181,17 @@ export class DeliverableBook {
   }
   /** Only the host's exact note/outbox witness authorizes integration, never reportingTicket=root. */
   recoverIntegrations(accepted: (i: DeliveryIntegration) => boolean | null, delivered: (i: DeliveryIntegration) => boolean = () => false): void {
-    for (const i of [...this.data.integrations]) {
-      const verdict = accepted(structuredClone(i))
+    for (const recorded of [...this.data.integrations]) {
+      let i = recorded
+      let verdict = accepted(structuredClone(i))
+      // #1550: parts of several members have no row before R5's attribution contract. Once the integrated result is delivered,
+      // the declarations wait in this record, not in pending slots: the record is projected, and checked as one with a row is.
+      if (i.projected !== true && new Set(i.declarations.map(p => p.memberSession)).size > 1 && delivered(structuredClone(i))) {
+        i = { ...i, projected: true }
+        const done = i
+        this.persist({ ...this.data, pending: this.data.pending.filter(p => !done.declarations.some(q => q.intentId === p.intentId)), integrations: this.data.integrations.map(x => x.intentId === done.intentId ? done : x) })
+        verdict = accepted(structuredClone(i))
+      }
       // #1510 item 3: a root that has left the team state (null) can be checked no more; an integration the host checked and saw
       // delivered while the root was there keeps its row as recorded.
       if (verdict === null && i.projected === true && this.data.published.includes(i.root)) {
