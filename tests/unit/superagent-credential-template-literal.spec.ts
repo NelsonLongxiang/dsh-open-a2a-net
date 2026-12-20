@@ -145,14 +145,16 @@ describe('a span or a word that may be a command keeps its `..` from folding a f
   it('S1: leaves a bare word whose file name a backtick ends unresolved', () => {
     unresolvedFor('bash', { command: 'python3 tool.py /home/u/.ssh/id_ed25519`/../../x`' })
   })
-  it('keeps the fold of one path with a space: a credential option in either form, a file option, a credential variable (S2 of #1517)', () => {
-    const one = { 'credential-file': ['/srv/.ssh/id_rsa'] }
-    expect(credentialVerdict('bash', { command: 'tool --key-file="/srv/My Files/../.ssh/id_rsa"' }, opts).paths).toEqual(one)
-    expect(credentialVerdict('bash', { command: 'tool --key-file "/srv/My Files/../.ssh/id_rsa"' }, opts).paths).toEqual(one)
-    // Round two, N5: an unknown program's file option is one path, as a credential option's value is.
-    expect(credentialVerdict('bash', { command: 'tool --from-file="/srv/My Files/../.ssh/id_rsa"' }, opts).paths).toEqual(one)
-    expect(credentialVerdict('bash', { command: 'KUBECONFIG="/srv/My Files/../.kube/config" tool get pods' }, opts).paths).toEqual({ 'credential-file': ['/srv/.kube/config'] })
+  it('keeps the fold of one path with a space in an option of a program that opens it: a request, git (S2 of #1517, seventh round)', () => {
+    expect(credentialVerdict('bash', { command: 'curl --netrc-file "/srv/My Files/../.netrc" https://example.test' }, opts).paths).toEqual({ 'credential-file': ['/srv/.netrc'] })
+    expect(credentialVerdict('bash', { command: 'git add --pathspec-from-file="/srv/My Files/../.ssh/id_rsa"' }, opts).paths).toEqual({ 'credential-file': ['/srv/.ssh/id_rsa'] })
   })
+  it.each([
+    ['a credential option of a program the audit does not know', 'tool --key-file="/srv/My Files/../.ssh/id_rsa"'],
+    ['a credential option of a program the audit does not know, in two words', 'tool --key-file "/srv/My Files/../.ssh/id_rsa"'],
+    ['a file option of a program the audit does not know', 'tool --from-file="/srv/My Files/../.ssh/id_rsa"'],
+    ['a credential variable', 'KUBECONFIG="/srv/My Files/../.kube/config" kubectl get pods'],
+  ])('seventh round, cost: leaves %s unresolved, as base did', (_case, command) => { unresolvedFor('bash', { command }) })
   // Second round of the review of #1523.
   const CMD = '/bin/cat /home/u/.ssh/id_ed25519 /../../../x'
   it.each([
@@ -244,8 +246,21 @@ describe('a span or a word that may be a command keeps its `..` from folding a f
     ['awk\'s operand', `awk 'BEGIN { system(" " ARGV[1]) }' '--key-file=/x;${CMD}'`],
     ['awk\'s --file= operand after its program', `awk 'BEGIN { system(" " ARGV[1]) }' '--file=/x;${CMD}'`],
     ['an option-shaped word before awk\'s first file', `awk -f run.awk '--key-file=/x;${CMD}'`],
-  ])('B1 (sixth round): leaves an option-shaped word a program passes on unresolved (%s)', (_case, command) => { unresolvedFor('bash', { command }) })
+  ])('B2 (sixth round): leaves an option-shaped word a program passes on unresolved (%s)', (_case, command) => { unresolvedFor('bash', { command }) })
   it('N1 (sixth round): reads a here-string after a descriptor (`0<<<`)', () => { unresolvedFor('bash', { command: `cat 0<<< '${CMD}' | xargs -0 sh -c` }) })
+  it.each([
+    ['a credential option\'s value a shell\'s -c script gets', `sh -c 'printf %s "$2" | xargs -0 sh -c' _ --key-file '${CMD}'`],
+    ['a credential option=value a shell\'s -c script gets', `sh -c 'printf " %s" "$1" | xargs -0 sh -c' _ '--key-file=/x;${CMD}'`],
+    ['a file option=value a shell\'s -c script gets', `sh -c 'printf " %s" "$1" | xargs -0 sh -c' _ '--from-file=/x;${CMD}'`],
+    ['a credential option given to a program the audit does not know', `arch -arm64 sh -c 'printf %s "$2" | xargs -0 sh -c' _ --key-file '${CMD}'`],
+    ['a credential variable a shell\'s -c script reads', `PRIVATE_KEY='${CMD}' sh -c 'printf %s "$PRIVATE_KEY" | xargs -0 sh -c'`],
+    ['a credential variable an inline program reads', `PRIVATE_KEY='${CMD}' python3 -c 'import os; os.system(os.environ["PRIVATE_KEY"])'`],
+    ['a credential variable awk reads', `PRIVATE_KEY='${CMD}' awk 'BEGIN { system(ENVIRON["PRIVATE_KEY"]) }'`],
+    ['the value after a credential option jq passes on', `jq -rn '$ARGS.positional[1]' --args -- --key-file '--x=/x;${CMD}' | xargs -0 -I{} sh -c ' {}'`],
+    ['a here-string before its program that begins with a credential option', `<<< '--key-file=/x;${CMD}' tee >(sh) >/dev/null`],
+    ['a here-string before its program that begins with a file option', `<<< '--from-file=/x;${CMD}' cat | xargs -0 -I{} sh -c ' {}'`],
+    ['the operand of ack, which runs --pager\'s value (S1)', `ack key --pager '${CMD}' notes.txt`],
+  ])('seventh round: leaves %s unresolved', (_case, command) => { unresolvedFor('bash', { command }) })
   it('keeps the fold of a reader\'s own file option (sixth round)', () => {
     expect(credentialVerdict('bash', { command: 'cat --from-file="/srv/My Files/../.ssh/id_rsa"' }, opts).paths).toEqual({ 'credential-file': ['/srv/.ssh/id_rsa'] })
   })

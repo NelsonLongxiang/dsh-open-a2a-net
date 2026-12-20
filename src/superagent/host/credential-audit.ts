@@ -683,17 +683,18 @@ function inspectPathsInText(text: string, kind: CredentialKind, homeDir: string,
     // `b.key`): such a span with a `..` names no path it can be deduped on (review of #1506 at eebc82fa, S4). The guard reads
     // a `..` that starts a segment, whatever follows it, as `dedupPathOf` strips a closing `;)]},'"` before it folds (review
     // of #1523, B1). A bare word cannot hold a space or `<>|;()`, but `&` and a backtick end its file name too (S1). One
-    // path still folds its `..`: a tool's target, a redirect target, the value of a credential option or variable, a
-    // reader's operand, a search's files, a git path, a request's file, a file option's value (review of #1517 at
-    // 3cacc6eb, S1, S2; review of #1523, third round, N2). A word the program given it may run is guarded in
+    // path still folds its `..`: a tool's target, a redirect target, a reader's operand, a search's files, a git path, a
+    // request's file, and the value of a credential or file option given to a reader, a search, git or a request (review of
+    // #1517 at 3cacc6eb, S1, S2; review of #1523, third round, N2, seventh round). A word the program given it may run is guarded in
     // `inspectTargetWord` instead (#1523, B2 and its second to sixth rounds): an unknown program's operands and values,
     // any other variable's value, an inline program's arguments, a `ygl-trees` word, a here-string's text (whole, or the
     // value of an option it begins with), the files of
     // awk (its program can run them) and ag (`--pager`), the paths of `git archive` (`--exec`), and the operands of
     // `xargs`, `tar`, `zip`, `bat`, `rsync`, `source`, `sqlite3`, `gpg`, `less`, `more`, `sort` (BSD
-    // `--compress-program`), `security` (`execute-with-privileges`), `jq` and `yq` (they print their filter); the value of
-    // an option word given to one of these programs or to awk or ag is guarded too, as none of them has a credential option
-    // and a word they pass on may only look like one (`--key-file=/x;…`). A word
+    // `--compress-program`), `security` (`execute-with-privileges`), `jq` and `yq` (they print their filter); so is every
+    // variable's value, and the value of a credential or file option given to any other program: a shell's `-c` script, an
+    // inline program or awk's program gets every word and variable it is given, and a program the audit does not know may
+    // start one (`arch -arm64 sh -c …`). A word
     // another program prints, such as a name in an error message, can still reach a shell through a pipe or `>(…)` and
     // fold: the host keys `| sh` by the call (sendsProtected), not `| xargs sh -c`.
     if ((bare === undefined ? /[\s<>|;()&`\\]/ : /[&`]/).test(candidate) && /(?:^|[/\\])\.\./.test(candidate)) { unresolved = true; continue }
@@ -794,8 +795,8 @@ function withoutHeredocs(command: string): string {
 const READS = new Set(['sudoedit', 'cat', 'tac', 'head', 'tail', 'less', 'more', 'bat', 'nl', 'od', 'xxd', 'hexdump', 'strings', 'base64', 'openssl', 'gpg', 'sha256sum', 'shasum', 'md5sum', 'cut', 'sort', 'uniq', 'tr', 'wc', 'diff', 'cmp', 'paste', 'fold', 'jq', 'yq', 'source', '.', 'cp', 'scp', 'sftp', 'rsync', 'mv', 'tar', 'zip', 'unzip', 'gzip', 'gunzip', 'zcat', 'bzip2', 'xz', 'dd', 'sqlite3', 'ssh', 'ssh-add', 'security', 'pbcopy', 'tee', 'xargs'])
 /** Readers that may run a word they are given as a command (`xargs sh -c`, `tar -I`, `tar --to-command`, `zip -TT`, `bat --pager`, `rsync -e`, a sourced script's arguments, sqlite3's `.shell`, `gpg --photo-viewer`, `less` and `more` through `LESSOPEN='|sh -c %s'`, BSD `sort --compress-program`, which it runs with popen, `security execute-with-privileges`, which runs a tool after an admin prompt), and jq and yq, which print their filter and `--arg` values to whatever their output feeds. ssh and sftp send, so the host keys them by the call. */
 const RUNS_GIVEN = new Set(['xargs', 'tar', 'zip', 'bat', 'rsync', 'source', '.', 'sqlite3', 'gpg', 'less', 'more', 'sort', 'security', 'jq', 'yq'])
-/** Searches that may run a word in their file targets: awk's program reaches them through ARGV, and ag runs `--pager`'s value with popen. */
-const RUNS_TARGET = new Set(['awk', 'ag'])
+/** Searches that may run a word in their file targets: awk's program reaches them through ARGV, and ag and ack run `--pager`'s value (review of #1523, seventh round, S1). */
+const RUNS_TARGET = new Set(['awk', 'ag', 'ack'])
 /** Programs whose first plain argument is a search pattern or script, not a file. */
 const PATTERN_FIRST = new Set(['grep', 'egrep', 'fgrep', 'rg', 'ag', 'ack', 'sed', 'awk'])
 /** Programs that make a request. */
@@ -1232,8 +1233,6 @@ const CREDENTIAL_FILE_FLAG = /^--?(?:key-?file|keyfile|credentials?(?:-?file)?|k
 /** An environment variable that names a credential file for the program it is set for: `KUBECONFIG=f`, `GOOGLE_APPLICATION_CREDENTIALS=f`. */
 const CREDENTIAL_ENV = /(?:KUBECONFIG|CONFIG_?FILE|CREDENTIALS?|KEY_?FILE|KEYFILE|SECRETS?_?FILE|TOKEN_?FILE|PASSWORD_?FILE|PASSFILE|PRIVATE_?KEY|NETRC|IDENTITY_?FILE|USERCONFIG|DOCKER_CONFIG|AWS_CONFIG_FILE|SSH_KEY)/i
 
-/** A variable whose whole name is one that names a credential file (`KUBECONFIG`, `GOOGLE_APPLICATION_CREDENTIALS`, `AWS_SHARED_CREDENTIALS_FILE`). */
-const CREDENTIAL_ENV_NAME = /^(?:[A-Za-z0-9]+_)*(?:KUBECONFIG|CONFIG_?FILE|CREDENTIALS?(?:_?FILE)?|KEY_?FILE|KEYFILE|SECRETS?_?FILE|TOKEN_?FILE|PASSWORD_?FILE|PASSFILE|PRIVATE_?KEY(?:_?FILE)?|NETRC|IDENTITY_?FILE|USERCONFIG|DOCKER_CONFIG|SSH_KEY(?:_?FILE)?)$/i
 /** A flag that only leaves files out: its value is not something the program reads. */
 const LEAVES_OUT_FLAG = /^(?:exclude|ignore|skip)(?:-dir|-glob|-pattern)?$/
 
@@ -1384,8 +1383,11 @@ function shellInspect(command: string, kind: CredentialKind, depth = 0, opts?: C
     // value of a `--key-file=`, `--from-file=` or `--file=` it begins with).
     const fed = new Set(rest.flatMap((item, i) => /^\d*<<<$/.test(item) && rest[i + 1] !== undefined ? [rest[i + 1]!] : []))
     const fedPart = (item: string): boolean => [...fed].some(text => text.includes(item))
-    // A program that may run or print what it is given has no option that names a credential file, and may pass such a word on.
-    const passesOn = RUNS_GIVEN.has(verb) || RUNS_TARGET.has(verb)
+    // Whether the value of a credential or file option is a file the program opens: only for a program the audit reads word by
+    // word that runs nothing it is given (a reader outside RUNS_GIVEN, a search outside RUNS_TARGET, git, a request). Any other
+    // program may hand an option-shaped word to code (a shell's `-c` script, an inline program, awk's program) or to a program
+    // it starts (`arch -arm64 sh -c …`), so there the value is guarded.
+    const opensOwn = (READS.has(verb) && !RUNS_GIVEN.has(verb)) || (PATTERN_FIRST.has(verb) && !RUNS_TARGET.has(verb)) || REQUESTS.has(verb) || verb === 'git'
     const effectiveYglHome = segYglHome ?? exportedYglHome
     const yglCtx = kind === 'credential-file'
       ? yglCliOwnContext(verb, rest, effectiveYglHome, ownYglHome, homeDir)
@@ -1427,22 +1429,24 @@ function shellInspect(command: string, kind: CredentialKind, depth = 0, opts?: C
     if (kind !== 'authorization-header' && verb !== '' && (!QUIET.has(verb) || TAKES_CREDENTIAL_FILES.has(verb))) {
       // `NAME=value program`, `env NAME=value program`: the value is what the program is told. A variable that names a credential
       // file counts whatever the program; any other variable counts for a program that is not known to read only what it is given.
+      // Every program the command starts sees the variable, and any of them may run it (a shell's `-c` script, an inline
+      // program, awk's ENVIRON, `sed e`), so its value is guarded whatever its name.
       const unknown = !READS.has(verb) && !PATTERN_FIRST.has(verb) && !REQUESTS.has(verb) && verb !== 'git'
       for (const word of all.slice(0, Math.max(0, all.length - w.length))) {
         const assigned = /^([A-Za-z_][A-Za-z0-9_]*)=(.+)$/.exec(word)
         if (assigned === null) continue
         const value = unquoted(assigned[2]!)
-        if (CREDENTIAL_ENV.test(assigned[1]!) || (unknown && /[/~]|^\./.test(value))) recordMatch(value, CREDENTIAL_ENV_NAME.test(assigned[1]!))
+        if (CREDENTIAL_ENV.test(assigned[1]!) || (unknown && /[/~]|^\./.test(value))) recordMatch(value, false)
       }
       // `--key-file=f`, `--kubeconfig f`, `--netrc-file f`: the file the option points to is what the program reads.
       for (let i = 0; i < rest.length; i++) {
         const item = rest[i]!
         const given = /^(--?[A-Za-z][\w-]*)=(.+)$/.exec(item)
-        if (given !== null) { if (CREDENTIAL_FILE_FLAG.test(given[1]!)) recordMatch(unquoted(given[2]!), !passesOn); continue }
-        if (CREDENTIAL_FILE_FLAG.test(item) && rest[i + 1] !== undefined) recordMatch(unquoted(rest[i + 1]!), !passesOn)
+        if (given !== null) { if (CREDENTIAL_FILE_FLAG.test(given[1]!)) recordMatch(unquoted(given[2]!), opensOwn); continue }
+        if (CREDENTIAL_FILE_FLAG.test(item) && rest[i + 1] !== undefined) recordMatch(unquoted(rest[i + 1]!), opensOwn)
       }
     }
-    if (kind !== 'authorization-header') for (const item of rest) { const file = READS_FILE_FLAG.exec(item)?.[1]; if (file !== undefined) recordMatch(unquoted(file), !passesOn) }
+    if (kind !== 'authorization-header') for (const item of rest) { const file = READS_FILE_FLAG.exec(item)?.[1]; if (file !== undefined) recordMatch(unquoted(file), opensOwn) }
     if (REQUESTS.has(verb)) {
       if (kind === 'authorization-header' && AUTH_HEADER.test(segment)) { hitCard = true; unresolved = true }
       // curl -d @file, --data-binary @file, -F name=@file, -T file, --upload-file file, wget --post-file file: the file is sent.
