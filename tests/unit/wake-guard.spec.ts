@@ -1237,10 +1237,11 @@ describe('#1512 heldReason: why a queued wake waits', () => {
   const flush = async (): Promise<void> => { for (let i = 0; i < 10; i++) await Promise.resolve() }
   // One wake loads at a time, and the budget is 100 MiB.
   function coordinatorFor(policy: 'queue' | 'skip' | 'defer') {
-    const memory = { rss: 50 * MIB }
+    const memory = { rss: 50 * MIB, heap: 0 }
     const finish: Array<() => void> = []
     const c = new WakeCoordinator<string>({
       config: () => ({ memoryBudgetMiB: 100, maxConcurrent: 1, overLimitPolicy: policy }), readRssBytes: () => memory.rss, readLogSizeBytes: () => 0,
+      readHeapStats: () => ({ heapUsed: memory.heap, heapSizeLimit: 4288 * MIB }),
       startMaterialize: id => new Promise<string>(resolve => { finish.push(() => { resolve(id) }) }),
     })
     return { c, memory, finish }
@@ -1261,6 +1262,20 @@ describe('#1512 heldReason: why a queued wake waits', () => {
       memory.rss = 50 * MIB
       c.poke()
       expect([c.heldReason('m'), c.heldReason('n')]).toEqual([undefined, undefined])
+    } finally { c.dispose() }
+  })
+  it('#1524: is heap-budget when the V8 heap, not RSS, is over the budget', async () => {
+    const { c, memory, finish } = coordinatorFor('defer')
+    try {
+      void c.enqueue('x', 'route', 'foreground')
+      memory.heap = 150 * MIB
+      void c.enqueue('m', 'route', 'foreground').catch(() => {})
+      finish.shift()!()
+      await flush()
+      expect(c.heldReason('m')).toBe('heap-budget')
+      memory.heap = 0
+      c.poke()
+      expect(c.heldReason('m')).toBeUndefined()
     } finally { c.dispose() }
   })
   it('under queue, is a wake\'s own hold only: one queued behind a held background wake waits for the slot', () => {
