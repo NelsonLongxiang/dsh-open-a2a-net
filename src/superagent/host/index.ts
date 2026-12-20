@@ -7168,13 +7168,20 @@ export class SuperagentHost {
   /**
    * A person asks for a fresh judgement of a stored message (upstream `Engine.reevaluate`, "a person's replay"). An A2A
    * message whose sender already has its formal outcome is refused: its task is settled, and a later decision could not be
-   * its outcome — the sender sends it again (design: superagent-reevaluate-note D1).
+   * its outcome — the sender sends it again (design: superagent-reevaluate-note D1). A split's part request is refused
+   * too (`splitPart`, #1519): it is the host's copy of a request, and the request is what a person judges again.
    * @param triggerId - the message's trigger id.
    * @returns queued false while an Eval still holds it.
    */
   reevaluate(triggerId: string): { ok: true; queued: boolean } | { ok: false; code: string; error: string } {
     const trigger = this.store.triggers.get(triggerId)
     if (trigger === undefined) return { ok: false, code: 'unknownTrigger', error: 'no such trigger' }
+    // Judged on its own again, a part request would be admitted as its request was, and its Eval, held while the split's
+    // cleanup lists it, would reach the router once retention drops the cleanup, after the request ended.
+    if (trigger.meta?.splitOf !== undefined) {
+      const origin = this.splitOriginOf(triggerId)
+      return { ok: false, code: 'splitPart', error: `this message is the host's copy of a request, made for one part of a split; re-evaluate the request${origin === undefined ? '' : ` (${origin})`} instead` }
+    }
     const task = trigger.source === 'a2a' ? trigger.channel?.address.task : undefined
     if (task !== undefined && this.a2a.answered(task)) return { ok: false, code: 'answered', error: 'its sender already has the formal outcome of this A2A message; ask the sender to send it again' }
     const queued = this.engine.reevaluate(triggerId)
@@ -7184,9 +7191,11 @@ export class SuperagentHost {
 
   /**
    * #1519: the request a split's part request was cloned from, the origin of its parent ticket (S2); undefined for any other
-   * trigger. Only {@link splitParent} writes `splitOf`: a message's `meta` is the host's, not its sender's.
+   * trigger. Only {@link splitParent} writes `splitOf`: a message's `meta` is the host's, not its sender's. The gate asks
+   * about every trigger it judges, so any other trigger is answered without a copy.
    */
   private splitOriginOf(triggerId: string): string | undefined {
+    if (!this.store.triggers.isSplitPart(triggerId)) return undefined
     const parentId = this.store.triggers.get(triggerId)?.meta?.splitOf
     return typeof parentId === 'string' ? this.store.tickets.get(parentId)?.origin.triggerId : undefined
   }
