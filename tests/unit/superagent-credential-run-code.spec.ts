@@ -5,7 +5,7 @@
  * against that card, shown on it in its own preview, and raises nothing; anything else, a「停掉」on either card, or a call
  * after the program's time is judged as before.
  */
-import { mkdtempSync } from '../temp-dirs.ts'
+import { cleanupBeforeTempDirs, mkdtempSync } from '../temp-dirs.ts'
 import { describe, expect, it, vi } from 'vitest'
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -80,6 +80,8 @@ describe('DecisionBook.noteInside', () => {
   const book = () => {
     const path = join(mkdtempSync(join(tmpdir(), 'sa-note-inside-')), 'decisions.json')
     const b = new DecisionBook(path)
+    // A batched write still waiting when the file ends would land after its folder is gone (verify-temp-clean).
+    cleanupBeforeTempDirs(() => { b.close() })
     const card = b.propose({ source: 'health', by: 'credential:session-m', question: 'q', at: '2026-12-19T00:00:00.000Z', spec: { level: 'P1', options: ['知道了', STOP], recommended: '知道了' } })
     if (!card.ok) throw new Error(card.error)
     const onDisk = (): any => (JSON.parse(readFileSync(path, 'utf8')) as any[]).find(c => c.id === card.id)
