@@ -10,9 +10,10 @@
  * - R1–R8 are the stored-shape compatibility matrix (docs/design/1477-paired-record-inventory.md
  *   §4, #1489): each shape remains readable, and the trust lookup answers it as this slice
  *   decided. Nothing here trusts a row it cannot read.
- * - The L7 group stays a named placeholder: whether a row written before the trust fields may
- *   serve the pinned-key path is not ruled. This slice refuses such a row as `unreviewed`
- *   (fail closed, grants nothing) rather than deriving a list from `baseUrl`.
+ * - L7 is ruled A (#1477 comment 7872545050): a row serves the pinned-key path only with the owner's
+ *   review beside its address list. A confirmation writes both, so a row these cases confirm carries
+ *   both (`input` adds the review the confirmation would). The L7 group states the review: who may
+ *   give it, on what, what it records, and that an unreviewed row keeps its pairing management.
  */
 import { generateKeyPairSync } from 'node:crypto'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -22,7 +23,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { encodePublicKey } from '../../src/card.ts'
 import { canvasOwnerFingerprint } from '../../src/canvas-id.ts'
 import { hostKeyFingerprint } from '../../src/pair-intake.ts'
-import { PairedPeers, type PairedInput } from '../../src/paired-peers.ts'
+import { PAIRED_REVIEW_BASES, PAIRED_REVIEW_PAIR_BASES, PairedPeers, type PairedInput } from '../../src/paired-peers.ts'
 import { PAIRED_VERIFIED_CALLER_URLS_MAX, PairedTrust, type PairedTrustCaller } from '../../src/paired-trust.ts'
 
 const dirs: string[] = []
@@ -33,10 +34,13 @@ const id = (n: number) => 'pair_' + n.toString(16).padStart(16, '0')
 const AT = Date.parse('2026-12-19T00:00:00.000Z')
 const host = (n: number) => `https://host-${String(n)}.example.invalid`
 
-/** One row of the book as `PairedPeers.add` takes it. */
+/** The review a pairing confirmation writes (L7 A). */
+const CONFIRMED = { by: 'browser-owner', at: '2026-12-19T00:00:00.000Z', basis: 'pairing-confirmation' } as const
+
+/** One row of the book as `PairedPeers.add` takes it. A row given confirmed addresses carries the confirmation's review too. */
 const input = (n: number, over: Partial<PairedInput> = {}): PairedInput => ({
   id: id(n), name: 'peer-' + String(n), baseUrl: host(n), team: 'zone-' + String(n), publicKey: key(),
-  audiences: [host(n)], ...over,
+  audiences: [host(n)], ...(over.verifiedCallerUrls !== undefined ? { review: CONFIRMED } : {}), ...over,
 })
 
 /** A private book with the skeleton reader opened on the same file. */
@@ -283,18 +287,71 @@ describe('#1477 3b-1a paired trust record — the trust field is written only wi
   })
 })
 
-describe('#1477 3b-1a paired trust record — L7: rows written before the trust fields (NOT RULED)', () => {
-  // Decision L7 is open: may a row written before this slice, which carries no verifiedCallerUrls
-  // and no record of who confirmed its addresses, serve the pinned-key path?
-  // The protocol review (docs/design/1477-pairing-relay-protocol.md §4 item 2) fixes the direction —
-  // suitability must be shown by the original confirmation, and missing information goes to an
-  // explicit review; a confirmation is never made up from a cache or from what a request says.
-  // It does not fix the entry, the evidence accepted, or the refusal code.
-  // This slice therefore answers such a row with the named refusal `unreviewed` (fail closed,
-  // grants nothing) and does not derive a list from baseUrl. The named places below stay open.
+describe('#1477 3b-1a paired trust record — L7 A: the owner reviews a row written before the review', () => {
+  // Ruled 2026-12-19 (#1477 comment 7872545050). A row without the owner's review never serves the
+  // pinned-key path, whatever else it holds; the owner's review on the pairing surface (`review-pair`,
+  // PairedPeers.review, tests/unit/pair-face.spec.ts) gives it one, checked against the row itself.
+  const fp = (publicKey: string) => hostKeyFingerprint(publicKey) as string
 
-  it.skip('L7-b: the entry by which an owner reviews a pre-slice row, and who may call it', () => {})
-  it.skip('L7-c: which sources count as independent confirmation, and which are refused', () => {})
-  it.skip('L7-d: what is recorded at review, and that the record holds no invite code', () => {})
-  it.skip('L7-e: that pairing management, revoke and rollback keep working for an unreviewed row', () => {})
+  it('L7-a: confirmed addresses without the owner\'s review are refused as unreviewed too', () => {
+    const { peers, trust } = book()
+    const { review: _none, ...noReview } = input(1, { verifiedCallerUrls: [host(1)] })
+    peers.add(noReview)
+    expect(trust.lookupForPinnedKey(caller('zone-1', host(1)))).toEqual({ state: 'unreviewed' })
+  })
+
+  it('L7-b: a review of an unreviewed row makes it serve the pinned-key path, for the addresses it confirms', () => {
+    const { peers, trust } = book()
+    const row = input(1, { audiences: [host(1), host(9)] })
+    peers.add(row)
+    const reviewed = peers.review(row.id, { fingerprint: fp(row.publicKey), verifiedCallerUrls: [host(1)], basis: 'peer-host-ui' })
+    expect(reviewed.ok).toBe(true)
+    expect(trust.lookupForPinnedKey(caller('zone-1', host(1)))).toMatchObject({ state: 'active', row: { id: row.id } })
+    expect(trust.lookupForPinnedKey(caller('zone-1', host(9)))).toEqual({ state: 'url-not-allowed' })
+  })
+
+  it('L7-c: only a channel independent of the peer and any relay counts; the original confirmation cannot be claimed after the fact', () => {
+    expect(PAIRED_REVIEW_BASES).toEqual(['pairing-confirmation', 'peer-host-ui', 'offline'])
+    expect(PAIRED_REVIEW_PAIR_BASES).toEqual(['peer-host-ui', 'offline'])
+    const { path, peers, trust } = book()
+    const row = input(1)
+    peers.add(row)
+    const before = readFileSync(path, 'utf8')
+    for (const basis of ['pairing-confirmation', 'request', 'card-cache', 'relay', '']) {
+      expect(peers.review(row.id, { fingerprint: fp(row.publicKey), verifiedCallerUrls: [host(1)], basis: basis as 'offline' })).toEqual({ ok: false, reason: 'input' })
+    }
+    // The fingerprint must be the full one of the key the row pinned, and each address one the row holds.
+    expect(peers.review(row.id, { fingerprint: fp(row.publicKey).slice(0, 8), verifiedCallerUrls: [host(1)], basis: 'offline' })).toEqual({ ok: false, reason: 'input' })
+    expect(peers.review(row.id, { fingerprint: fp(key()), verifiedCallerUrls: [host(1)], basis: 'offline' })).toEqual({ ok: false, reason: 'review-fingerprint' })
+    expect(peers.review(row.id, { fingerprint: fp(row.publicKey), verifiedCallerUrls: [host(2)], basis: 'offline' })).toEqual({ ok: false, reason: 'review-address' })
+    expect(peers.review(row.id, { fingerprint: fp(row.publicKey), verifiedCallerUrls: [], basis: 'offline' })).toEqual({ ok: false, reason: 'input' })
+    expect(peers.review(id(7), { fingerprint: fp(row.publicKey), verifiedCallerUrls: [host(1)], basis: 'offline' })).toEqual({ ok: false, reason: 'unknown' })
+    expect(readFileSync(path, 'utf8')).toBe(before)
+    expect(trust.lookupForPinnedKey(caller('zone-1', host(1)))).toEqual({ state: 'unreviewed' })
+  })
+
+  it('L7-d: a review records who, when and on what beside the confirmed origins, and nothing else', () => {
+    const { path, peers } = book()
+    const row = input(1, { baseUrl: host(1) + '/mount', audiences: [host(1) + '/mount'] })
+    peers.add(row)
+    peers.review(row.id, { fingerprint: fp(row.publicKey), verifiedCallerUrls: [host(1)], basis: 'offline' })
+    const stored = (JSON.parse(readFileSync(path, 'utf8')) as { peers: Record<string, unknown>[] }).peers[0]!
+    expect(stored.review).toEqual({ by: 'browser-owner', at: new Date(AT).toISOString(), basis: 'offline' })
+    expect(stored.verifiedCallerUrls).toEqual([host(1)])
+    expect(Object.keys(stored).sort()).toEqual(['audiences', 'baseUrl', 'fingerprint', 'id', 'name', 'pairedAt', 'publicKey', 'review', 'revokedAt', 'team', 'verifiedCallerUrls'])
+    expect(readFileSync(path, 'utf8')).not.toMatch(/invite|nonce/i)
+  })
+
+  it('L7-e: an unreviewed row is listed, revoked and unpaired as before, and a tombstone is not reviewed', () => {
+    const { peers, trust } = book()
+    const first = input(1), second = input(2)
+    peers.add(first)
+    peers.add(second)
+    expect(peers.list()?.map(row => row.id)).toEqual([first.id, second.id])
+    expect(peers.revoke(first.id).ok).toBe(true)
+    expect(trust.lookupForPinnedKey(caller('zone-1', host(1)))).toEqual({ state: 'revoked' })
+    expect(peers.review(first.id, { fingerprint: fp(first.publicKey), verifiedCallerUrls: [host(1)], basis: 'offline' })).toEqual({ ok: false, reason: 'revoked' })
+    expect(peers.unpair(second.id).ok).toBe(true)
+    expect(trust.lookupForPinnedKey(caller('zone-2', host(2)))).toEqual({ state: 'none' })
+  })
 })

@@ -43,8 +43,9 @@ import {
   PairInviteBook, PairRateLimit, PendingPairs, type PairInvite,
 } from '../pair-intake.ts'
 import {
-  computePairedNetworkDelta, PAIRED_AUDIENCES_MAX, PAIRED_PEERS_MAX, PAIRED_TEXT_MAX, PairedPeers,
+  computePairedNetworkDelta, PAIRED_AUDIENCES_MAX, PAIRED_PEERS_MAX, PAIRED_REVIEW_PAIR_BASES, PAIRED_TEXT_MAX, PairedPeers,
   planPairedNetworkRollback, type PairedInput, type PairedNetworkRollbackPlan, type PairedPeer, type PairedRefusal,
+  type PairedReview, type PairedReviewBasis,
 } from '../paired-peers.ts'
 import { OWNER_DELEGATE_HEADER } from '../superagent/host/owner-delegate.ts'
 import { browserOwnerProof } from '../superagent/host/owner-proof.ts'
@@ -115,7 +116,7 @@ export interface PairFaceDeps {
 export function pairRefusalNext(code: string): string {
   switch (code) {
     case 'method':
-      return 'use GET /__dsh_a2a/pair to read state, or POST with action invite|propose|accept|reject|revoke|unpair|link-check'
+      return 'use GET /__dsh_a2a/pair to read state, or POST with action invite|propose|accept|reject|review-pair|revoke|unpair|link-check'
     case 'owner-auth-unavailable':
       return 'restore or upgrade the host DSH browser owner auth service, then retry'
     case 'owner-delegate':
@@ -126,7 +127,7 @@ export function pairRefusalNext(code: string): string {
     case 'too-large':
       return 'send a JSON object within 32 KiB with a valid action and parameters'
     case 'action':
-      return 'pass action: "invite", "propose", "accept", "reject", "revoke", "unpair", or "link-check"'
+      return 'pass action: "invite", "propose", "accept", "reject", "review-pair", "revoke", "unpair", or "link-check"'
     case 'address':
       return 'pass valid plain http(s) host URLs without credentials; for propose, ownAddress must match one of this host\'s confirmed pairing addresses'
     case 'invite':
@@ -178,6 +179,12 @@ export function pairRefusalNext(code: string): string {
       return 'admit.requester targets only an existing superagent team canvas on this host'
     case 'admit-failed':
       return 'check the target canvas capacity, existing member key bindings, or conflicting CLI home pin on this host, then retry'
+    case 'review-basis':
+      return 'pass basis: "peer-host-ui" (you read the fingerprint and address on the peer host\'s own interface) or "offline" (you checked them with the peer\'s owner outside the network); a request, a cached card or a relayed message is no basis'
+    case 'review-fingerprint':
+      return 'pass the peer\'s full 64-hex key fingerprint as read on the peer host itself; it must be the key this pairing pinned (GET /__dsh_a2a/pair lists each one)'
+    case 'review-address':
+      return 'pass 1 to 8 root origins (scheme://host[:port]) that this pairing already holds as its address or an audience'
     case 'link-check-unavailable':
       return 'link-check is not wired on this host; run GET /__dsh_a2a/net-doctor instead'
     default:
@@ -476,6 +483,9 @@ export function registerPairFaces(webServer: WebServer, d: PairFaceDeps): void {
     return true
   }
 
+  /** #1477 L7 A: the owner's confirmation of a new pairing is its review for the pinned-key path; no second review follows. */
+  const confirmedReview = (): PairedReview => ({ by: 'browser-owner', at: new Date(now()).toISOString(), basis: 'pairing-confirmation' })
+
   /**
    * #1477 C-min (O3 A): the canonical root origins a pairing confirmation is allowed to record as
    * `verifiedCallerUrls`. Order is preserved, duplicates collapse by origin, and a non-root address
@@ -752,6 +762,7 @@ export function registerPairFaces(webServer: WebServer, d: PairFaceDeps): void {
             publicKey: card.publicKey,
             audiences: [targetUrl].slice(0, PAIRED_AUDIENCES_MAX),
             verifiedCallerUrls: confirmedRootOrigins([targetUrl]),
+            review: confirmedReview(),
           }
           const committed = commitHalfAndPair(ownHalf.ops, peerInput, replaceRevoked)
           if (!committed.ok) {
@@ -885,6 +896,7 @@ export function registerPairFaces(webServer: WebServer, d: PairFaceDeps): void {
             publicKey: half.other.publicKey,
             audiences: waiting.proposal.peerAudiences.filter(a => blueprintHttpUrl(a)).slice(0, PAIRED_AUDIENCES_MAX),
             verifiedCallerUrls: confirmedRootOrigins([waiting.proposal.fromUrl, ...waiting.proposal.peerAudiences]),
+            review: confirmedReview(),
           }
 
           let grantedByPair = false
@@ -992,6 +1004,42 @@ export function registerPairFaces(webServer: WebServer, d: PairFaceDeps): void {
           if (taken === undefined) { refuseControl(res, 404, 'unknown', `no pending pairing proposal ${pairId}`); return }
           d.logger?.info(`a2a pair: rejected pending proposal ${pairId}`)
           sendJson(res, 200, { ok: true, pairId, state: 'rejected' })
+          return
+        }
+
+        if (action === 'review-pair') {
+          // #1477 L7 A: the owner reviews a pairing written before the review existed, so that it may serve the pinned-key
+          // path. The owner read the peer's full key fingerprint and its address over a channel independent of the peer and
+          // any relay (`basis`); the book checks both against the row it holds and records who, when and on what.
+          const id = typeof body.id === 'string' ? body.id : ''
+          if (!PAIR_ID_RE.test(id)) { refuseControl(res, 400, 'id', 'id must be pair_<16 hex>'); return }
+          const basis = typeof body.basis === 'string' ? body.basis : ''
+          if (!(PAIRED_REVIEW_PAIR_BASES as readonly string[]).includes(basis)) {
+            refuseControl(res, 400, 'review-basis', `basis must be one of ${PAIRED_REVIEW_PAIR_BASES.join(', ')}`)
+            return
+          }
+          const fingerprint = typeof body.fingerprint === 'string' ? body.fingerprint : ''
+          if (!/^[0-9a-f]{64}$/.test(fingerprint)) {
+            refuseControl(res, 400, 'review-fingerprint', 'fingerprint must be the full 64-hex key fingerprint, lower case')
+            return
+          }
+          const addresses = Array.isArray(body.addresses) ? body.addresses : []
+          if (addresses.length === 0 || addresses.length > PAIRED_AUDIENCES_MAX || !addresses.every(a => typeof a === 'string' && isRootOriginUrl(a))) {
+            refuseControl(res, 400, 'review-address', `addresses must be 1 to ${String(PAIRED_AUDIENCES_MAX)} root origins`)
+            return
+          }
+          let result: ReturnType<PairedPeers['review']>
+          try {
+            result = pairedPeers.review(id, { fingerprint, verifiedCallerUrls: confirmedRootOrigins(addresses as string[]), basis: basis as PairedReviewBasis })
+          } catch (error) {
+            refuseControl(res, 500, 'write-failed', error instanceof Error ? error.message : String(error))
+            return
+          }
+          if (!result.ok) {
+            refuseControl(res, statusForPairedRefusal(result.reason), result.reason, `review-pair refused: ${result.reason}`)
+            return
+          }
+          sendJson(res, 200, { ok: true, peer: result.peer })
           return
         }
 

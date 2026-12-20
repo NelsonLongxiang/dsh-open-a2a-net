@@ -16,15 +16,13 @@
  * Nothing here writes: the lookup reads `PairedPeers.list()` and returns the row or a refusal. In
  * particular a request naming an address that is not on the row changes nothing on disk.
  *
- * Decision L7 (whether, and how, rows written before the trust fields may serve the pinned-key
- * path) is still unruled. The protocol review (docs/design/1477-pairing-relay-protocol.md §4 item 2)
- * fixes the direction: suitability must be shown by the original confirmation; missing information
- * goes to an explicit review, and a confirmation is never made up from a cache or from what a
- * request says. So this slice refuses such a row as `unreviewed` rather than deriving a list from
- * `baseUrl`: a refusal grants nothing, while the derive rule would answer L7 without a ruling.
+ * L7 A (ruled 2026-12-19, https://github.com/NelsonLongxiang/dsh-open-a2a-net/issues/1477#issuecomment-7872545050):
+ * a row serves the pinned-key path only with the owner's `review` beside its address list. A pairing confirmed from now
+ * on carries both; a row written before carries neither until the owner reviews it (`review-pair` on `/__dsh_a2a/pair`,
+ * `PairedPeers.review`). Until then it is refused as `unreviewed`, never given a list derived from `baseUrl`; pairing
+ * management, revoke and rollback treat it as before.
  *
- * Tests: tests/unit/paired-trust.spec.ts — the O2 and O3 cases are live; the L7 cases are still
- * named placeholders because the ruling is open.
+ * Tests: tests/unit/paired-trust.spec.ts (O2, O3, R1–R8 and L7), tests/unit/pair-face.spec.ts (the review entry).
  * @module @nelsonlongxiang/dsh-open-a2a-net/paired-trust
  */
 
@@ -61,7 +59,7 @@ export type PairedTrustRefusal =
   | 'url-not-allowed'
   /** The stated locator does not name the key pinned on the row (O2 A). */
   | 'key-fp-mismatch'
-  /** L7 placeholder: the row predates the trust fields and may not serve the pinned-key path yet. */
+  /** L7 A: the row carries no owner review (written before the review existed, and not reviewed since); 3b-1b refuses it as `paired-unreviewed`. */
   | 'unreviewed'
 
 export type PairedTrustLookup =
@@ -144,7 +142,7 @@ const addressAllowed = (row: PairedTrustRow, callerUrl: string): boolean => {
  * - `revoked`: a tombstone names this address or this pinned key;
  * - `ambiguous`: several active rows share the team and no multi-row locator separates them;
  * - `key-fp-mismatch`: the locator names no pinned key among the team's active rows;
- * - `unreviewed`: the selected row predates the trust fields (L7 unruled — refused, not guessed);
+ * - `unreviewed`: the selected row carries no owner review (L7 A), so it is refused, never guessed;
  * - `url-not-allowed`: the stated address is not one of the row's confirmed root origins;
  * - `none`: nothing is held for this caller's team (an unpaired source, to the online-card path);
  * - `active`: the one row the caller may be verified against.
@@ -179,7 +177,7 @@ export class PairedTrust implements PairedTrustReader {
       selected = active[0]!
     }
 
-    if (selected.verifiedCallerUrls === undefined) return { state: 'unreviewed' }
+    if (selected.review === undefined || selected.verifiedCallerUrls === undefined) return { state: 'unreviewed' }
     if (!addressAllowed(selected, caller.callerUrl)) return { state: 'url-not-allowed' }
     return { state: 'active', row: selected }
   }

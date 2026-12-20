@@ -259,6 +259,10 @@ describe('#838 S2a-4 pair faces — bilateral flow, wire gates, and rollback', (
     // #1477 C-min (O3 A): each confirmation records the peer's confirmed root origin only.
     expect((new PairedPeers(hostA.pairedPath, () => clock).list()![0] as { verifiedCallerUrls?: string[] }).verifiedCallerUrls).toEqual([hostB.baseUrl])
     expect((new PairedPeers(hostB.pairedPath, () => clock).list()![0] as { verifiedCallerUrls?: string[] }).verifiedCallerUrls).toEqual([hostA.baseUrl])
+    // #1477 L7 A: each confirmation is the owner's review of the new pairing, so no second review follows.
+    for (const path of [hostA.pairedPath, hostB.pairedPath]) {
+      expect(new PairedPeers(path, () => clock).list()![0]!.review).toMatchObject({ by: 'browser-owner', basis: 'pairing-confirmation' })
+    }
     expect((await hostB.call('/__dsh_a2a/pair', 'GET', undefined, { headers: ownerHeaders })).body.pending).toEqual([])
   })
 
@@ -673,5 +677,44 @@ describe('#838 S2a-4 pair faces — bilateral flow, wire gates, and rollback', (
     expect(okProp.status).toBe(200)
     expect(hostA.network.peers).toEqual([hostB.baseUrl])
     expect(hostA.network.originClaimByPeer).toEqual({ [hostB.baseUrl]: 'http://alpha-public.test:1' })
+  })
+})
+
+describe('#1477 L7 A pair faces — review-pair', () => {
+  it('the browser owner reviews a pairing written before the review, on what it checked itself; anything else is refused and writes nothing', async () => {
+    const now = 1_700_000_000_000
+    const host = makeHost({ team: 'alpha', baseUrl: 'http://alpha.test:1', now: () => now })
+    const peer = makeHost({ team: 'beta', baseUrl: 'http://beta.test:2', now: () => now })
+    const book = new PairedPeers(host.pairedPath, () => now)
+    // A pairing written before the review existed: no review, no confirmed addresses.
+    const pairId = 'pair_00000000000000a1'
+    expect(book.add({ id: pairId, name: 'beta', baseUrl: peer.baseUrl, team: 'beta', publicKey: peer.publicKey, audiences: [peer.baseUrl] }).ok).toBe(true)
+    const body = { action: 'review-pair', id: pairId, fingerprint: peer.fingerprint, addresses: [peer.baseUrl], basis: 'peer-host-ui' }
+
+    // Only the logged-in browser owner: the surface's own gate.
+    expect((await host.call('/__dsh_a2a/pair', 'POST', body)).status).toBe(401)
+    expect((await host.call('/__dsh_a2a/pair', 'POST', body, { headers: { [API_HDR]: '1' } })).status).toBe(403)
+    expect((await host.call('/__dsh_a2a/pair', 'POST', body, { headers: { ...ownerHeaders, [OWNER_DELEGATE_HEADER]: 'dshod_x' } })).status).toBe(403)
+
+    const before = readFileSync(host.pairedPath, 'utf8')
+    const refused = async (over: Record<string, unknown>, status: number, code: string): Promise<void> => {
+      const reply = await host.call('/__dsh_a2a/pair', 'POST', { ...body, ...over }, { headers: ownerHeaders })
+      expect(reply).toMatchObject({ status, body: { ok: false, code } })
+      expect(reply.body.next).toBe(pairRefusalNext(code))
+    }
+    await refused({ basis: 'pairing-confirmation' }, 400, 'review-basis')
+    await refused({ basis: 'relay' }, 400, 'review-basis')
+    await refused({ fingerprint: peer.fingerprint.slice(0, 8) }, 400, 'review-fingerprint')
+    await refused({ fingerprint: host.fingerprint }, 409, 'review-fingerprint')
+    await refused({ addresses: [peer.baseUrl + '/mount'] }, 400, 'review-address')
+    await refused({ addresses: ['http://gamma.test:3'] }, 409, 'review-address')
+    await refused({ id: 'pair_00000000000000a2' }, 404, 'unknown')
+    expect(readFileSync(host.pairedPath, 'utf8')).toBe(before)
+
+    const ok = await host.call('/__dsh_a2a/pair', 'POST', body, { headers: ownerHeaders })
+    expect(ok.status).toBe(200)
+    const review = { by: 'browser-owner', at: new Date(now).toISOString(), basis: 'peer-host-ui' }
+    expect(ok.body.peer).toMatchObject({ id: pairId, verifiedCallerUrls: [peer.baseUrl], review })
+    expect(book.list()![0]).toMatchObject({ verifiedCallerUrls: [peer.baseUrl], review, revokedAt: null })
   })
 })

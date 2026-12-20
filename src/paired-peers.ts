@@ -20,7 +20,7 @@ import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node
 import { dirname } from 'node:path'
 import { canvasOwnerFingerprint } from './canvas-id.ts'
 import { sameHostUrl } from './live-net-config.ts'
-import { isRootOriginUrl } from './origin-claim.ts'
+import { isRootOriginUrl, originOf } from './origin-claim.ts'
 import { hostKeyFingerprint } from './pair-intake.ts'
 import { blueprintHttpUrl, type NetworkSettings } from './superagent/host/staffing.ts'
 
@@ -87,16 +87,43 @@ export interface PairedPeer {
    * run time from a request (no TOFU).
    */
   readonly verifiedCallerUrls?: readonly string[]
+  /**
+   * #1477 L7 A: the owner's review of this pairing for the pinned-key path. Present once the owner confirmed the pairing
+   * (from this field on) or reviewed it on `/__dsh_a2a/pair` (`review-pair`); a row without it is unreviewed and may not
+   * serve that path. Optional, as every trust field: a required one would leave each host unable to read, revoke or roll
+   * back the rows it already holds (docs/design/1477-paired-record-inventory.md F2c).
+   */
+  readonly review?: PairedReview
 }
 
-export type PairedInput = Pick<PairedPeer, 'id' | 'name' | 'baseUrl' | 'team' | 'publicKey' | 'audiences' | 'appliedNetwork' | 'verifiedCallerUrls'>
+/**
+ * #1477 L7 A: where the owner checked a peer's full key fingerprint and address. Each is independent of the peer and of any
+ * relay. `pairing-confirmation`: the owner confirmed this pairing on this host's pairing surface; `peer-host-ui`: the owner
+ * read them on the peer host's own interface; `offline`: checked with the peer's owner outside the network. What a request
+ * states, a cached card or a relayed message is never one.
+ */
+export const PAIRED_REVIEW_BASES = ['pairing-confirmation', 'peer-host-ui', 'offline'] as const
+export type PairedReviewBasis = typeof PAIRED_REVIEW_BASES[number]
+/** What a review of a pairing written before L7 may rest on: its original confirmation kept no evidence to rest on. */
+export const PAIRED_REVIEW_PAIR_BASES: readonly PairedReviewBasis[] = ['peer-host-ui', 'offline']
+
+/** #1477 L7 A: who reviewed a pairing for the pinned-key path, when, and on what. It holds nothing else (no invite code). */
+export interface PairedReview {
+  /** The host's logged-in browser owner, the only caller the pairing surface admits. */
+  readonly by: 'browser-owner'
+  /** ISO time. */
+  readonly at: string
+  readonly basis: PairedReviewBasis
+}
+
+export type PairedInput = Pick<PairedPeer, 'id' | 'name' | 'baseUrl' | 'team' | 'publicKey' | 'audiences' | 'appliedNetwork' | 'verifiedCallerUrls' | 'review'>
 
 /** What this host holds about a caller's address. `unreadable` must be treated as refusal, not as `none`. */
 export type PairedLookup =
   | { readonly state: 'active' | 'revoked'; readonly peer: PairedPeer }
   | { readonly state: 'none' | 'unreadable' }
 
-export type PairedRefusal = 'input' | 'exists' | 'revoked' | 'full' | 'unknown' | 'unreadable'
+export type PairedRefusal = 'input' | 'exists' | 'revoked' | 'full' | 'unknown' | 'unreadable' | 'review-fingerprint' | 'review-address'
 export type PairedResult = { readonly ok: true; readonly peer: PairedPeer } | { readonly ok: false; readonly reason: PairedRefusal }
 
 const refuse = (reason: PairedRefusal): PairedResult => ({ ok: false, reason })
@@ -282,11 +309,19 @@ export function planPairedNetworkRollback(
   return { patch, restorePatch, removedPeers, removedAudiences, restoredClaimByPeer, skipped }
 }
 
+/** #1477 L7 A: a review names the browser owner, a time and a known basis. Absent is valid (unreviewed). */
+const validReview = (value: unknown): boolean => {
+  if (value === undefined) return true
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false
+  const r = value as Partial<PairedReview>
+  return r.by === 'browser-owner' && time(r.at) && (PAIRED_REVIEW_BASES as readonly unknown[]).includes(r.basis)
+}
+
 const validInput = (r: Partial<PairedInput>): boolean =>
   typeof r.id === 'string' && /^pair_[0-9a-f]{16}$/.test(r.id) && text(r.name) && text(r.team)
   && blueprintHttpUrl(r.baseUrl) && typeof r.publicKey === 'string' && hostKeyFingerprint(r.publicKey) !== undefined
   && Array.isArray(r.audiences) && r.audiences.length <= PAIRED_AUDIENCES_MAX && r.audiences.every(a => blueprintHttpUrl(a))
-  && validNetworkDelta(r.appliedNetwork) && validVerifiedCallerUrls(r.verifiedCallerUrls)
+  && validNetworkDelta(r.appliedNetwork) && validVerifiedCallerUrls(r.verifiedCallerUrls) && validReview(r.review)
 
 const validRow = (row: unknown): row is PairedPeer => {
   const r = row as Partial<PairedPeer> | null
@@ -359,8 +394,37 @@ export class PairedPeers {
       pairedAt: new Date(this.now()).toISOString(), revokedAt: null,
       ...(appliedNetwork !== undefined ? { appliedNetwork } : {}),
       ...(input.verifiedCallerUrls !== undefined ? { verifiedCallerUrls: [...input.verifiedCallerUrls] } : {}),
+      ...(input.review !== undefined ? { review: { by: input.review.by, at: input.review.at, basis: input.review.basis } } : {}),
     }
     this.save([...kept, peer])
+    return { ok: true, peer }
+  }
+
+  /**
+   * #1477 L7 A: record the owner's review of an active pairing, so that it may serve the pinned-key path: the root origins
+   * the owner confirmed, and who reviewed it, when, on what. The fingerprint must be the full one of the key pinned on the
+   * row and each origin one the row already holds (its address or an audience). Reviewing again replaces both; nothing
+   * else on the row changes, and a refusal writes nothing.
+   * @param id the record
+   * @param review the 64-hex fingerprint and the root origins the owner checked, and where (`PAIRED_REVIEW_PAIR_BASES`)
+   */
+  review(id: string, review: { readonly fingerprint: string; readonly verifiedCallerUrls: readonly string[]; readonly basis: PairedReviewBasis }): PairedResult {
+    if (!/^[0-9a-f]{64}$/.test(review.fingerprint) || review.verifiedCallerUrls.length === 0
+      || !validVerifiedCallerUrls(review.verifiedCallerUrls) || !PAIRED_REVIEW_PAIR_BASES.includes(review.basis)) return refuse('input')
+    const rows = this.list()
+    if (rows === undefined) return refuse('unreadable')
+    const found = rows.find(row => row.id === id)
+    if (found === undefined) return refuse('unknown')
+    if (found.revokedAt !== null) return refuse('revoked')
+    if (hostKeyFingerprint(found.publicKey) !== review.fingerprint) return refuse('review-fingerprint')
+    const held = [found.baseUrl, ...found.audiences].map(url => originOf(url))
+    if (!review.verifiedCallerUrls.every(url => held.includes(originOf(url)))) return refuse('review-address')
+    const peer: PairedPeer = {
+      ...found,
+      verifiedCallerUrls: review.verifiedCallerUrls.map(url => originOf(url)),
+      review: { by: 'browser-owner', at: new Date(this.now()).toISOString(), basis: review.basis },
+    }
+    this.save(rows.map(row => row === found ? peer : row))
     return { ok: true, peer }
   }
 
