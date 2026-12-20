@@ -8,7 +8,7 @@ import { cleanupBeforeTempDirs, mkdtempSync } from '../temp-dirs.ts'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
-import { SENDER_TAKE, SuperagentHost } from '../../src/superagent/host/index.ts'
+import { SuperagentHost } from '../../src/superagent/host/index.ts'
 import { A2aReceipts, UNAVAILABLE_RECEIPT_GRACE_MS } from '../../src/superagent/host/receipts.ts'
 import { JsonRepositories } from '../../src/superagent/host/store.ts'
 import type { A2aSource } from '../../src/superagent/host/a2a-source.ts'
@@ -35,7 +35,8 @@ function mount(listed: boolean) {
   const settle = async (): Promise<void> => { for (let i = 0; i < 8; i++) { host.pass(); await new Promise(resolve => setTimeout(resolve, 5)) } }
   // The formal receipts the requester's task got, by outcome (an acknowledgement is not one).
   const outcomes = (): string[] => calls.filter(a => a[0] === 'receipt' && a[1] === TASK && a.includes('--outcome')).map(a => a[a.indexOf('--outcome') + 1]!)
-  return { host, settle, outcomes }
+  const acknowledged = (): number => calls.filter(a => a[0] === 'receipt' && a[1] === TASK && a.includes('--acknowledged')).length
+  return { host, settle, outcomes, acknowledged }
 }
 
 describe('#1515 a failed split tells the requester only how the request ended', () => {
@@ -59,18 +60,16 @@ describe('#1515 a failed split tells the requester only how the request ended', 
     expect(outcomes()).toEqual(['abandoned'])
   })
 
-  it('#1518: raises no sender card about a part of a request the owner took once, and a repeat of the split runs the request as one ticket', async () => {
-    const { splitRequest } = await import('../../src/superagent/host/tools.ts')
-    const { host, settle, outcomes } = mount(false)
+  it('#1518: raises no sender card about a part refused after its sender left the list, and a repeat of the split runs the request as one ticket', async () => {
+    const { routeItem, splitRequest } = await import('../../src/superagent/host/tools.ts')
+    const { host, settle, outcomes, acknowledged } = mount(true)
     await settle()
     const senderCards = () => host.decisionCards().filter(card => card.source === 'sender')
-    const card = senderCards().find(c => c.by === '1')
-    expect(card).toBeDefined()
-    expect(host.decide(card!.id, 'choose', SENDER_TAKE)).toMatchObject({ ok: true, taken: true })
-    await settle()
-    // The take covers the request's own trigger, so the gate refuses the part requests `botNotListed` and the cleanup
-    // cannot confirm on this call.
-    const split = { trigger_id: '1', title: 'Both', scope: 'Both', reason: 'requested', asked: ASKED, parts }
+    expect(routeItem(host, { trigger_id: '1', kind: 'accept', title: 'Both', scope: 'Both', reason: 'requested', rules: ['deps'] })).toMatchObject({ ok: true })
+    // The owner takes the sender off the list. Nobody took the request on a card, so the gate refuses the part requests
+    // `botNotListed` (#1519 covers only a take) and the cleanup cannot confirm on this call.
+    expect(host.saveSettings({ bots: { a2a: [] } }, () => true)).toMatchObject({ ok: true })
+    const split = { trigger_id: '1', title: 'Both', scope: 'Both', reason: 'requested', rules: ['deps'], asked: ASKED, parts }
     expect(splitRequest(host, split)).toMatchObject({ ok: false, code: 'split-cleanup' })
     await settle()
     expect(senderCards()).toEqual([])
@@ -78,8 +77,10 @@ describe('#1515 a failed split tells the requester only how the request ended', 
     const again = splitRequest(host, split)
     expect(again).toMatchObject({ ok: false, code: 'part' })
     await settle()
-    expect(host.store.tickets.get(again.ticket_id as string)?.assignments.map(a => a.state)).toEqual(['running'])
+    expect(host.store.tickets.get(again.ticket_id as string)?.assignments.at(-1)?.state).toBe('running')
     expect(senderCards()).toEqual([])
+    // The requester heard once that the request was taken, and nothing about its parts.
+    expect(acknowledged()).toBe(1)
     expect(outcomes()).toEqual([])
     host.engine.stopTicket(again.ticket_id as string, 'done by the owner')
     await settle()
