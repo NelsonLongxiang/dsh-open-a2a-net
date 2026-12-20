@@ -8488,15 +8488,20 @@ export class SuperagentHost {
     if (codeModeGap !== undefined) out.push({ code: 'member-code-mode-off', reason: codeModeGap, detail: CODE_MODE_GAP_DETAIL[codeModeGap] ?? codeModeGap })
     // Otherwise, each local seat whose preset carries code mode but whose model saw a shell tool and no run_code on its
     // latest request this process built: a seat restored from its log says nothing before its first request since the load
-    // (review of #1532, B1). On old tools that is the tools row's own `mode`, not a missing seam (S2).
+    // (review of #1532, B1). On old tools that is the tools row's own `mode`, not a missing seam (S2): one setting for the
+    // whole host, so the host gets one row that names its seats, keyed once like the gap above (second review, S2).
     else {
-      const reason = this.d.toolsRowMode?.() === true ? 'tools-row-mode' : 'native-tools'
+      const oldTools = this.d.toolsRowMode?.() === true
+      const seats: string[] = []
       for (const member of members) {
         const seat = this.d.seatRequest?.(member)
         if (seat === undefined || (seat.preset !== MEMBER_PRESET && seat.preset !== MEMBER_WORK_PRESET && seat.preset !== OBSERVER_PRESET)) continue
         const shell = seat.tools.find(name => name === 'bash' || name === 'pwsh')
-        if (shell !== undefined && !seat.tools.includes('run_code')) out.push({ code: 'member-code-mode-off', session: member, reason, detail: `${shell}, no run_code` })
+        if (shell === undefined || seat.tools.includes('run_code')) continue
+        if (oldTools) seats.push(`${clip(this.displayName(member), 40)} (${shell})`)
+        else out.push({ code: 'member-code-mode-off', session: member, reason: 'native-tools', detail: `${shell}, no run_code` })
       }
+      if (seats.length > 0) out.push({ code: 'member-code-mode-off', reason: 'tools-row-mode', count: seats.length, detail: clip(seats.join(', '), 400) })
     }
     if (this.settingsValue.idleSweep === true) out.push(...this.idleSweep(now))
     // A short id says nothing to the owner: a problem about a session carries its seat name or title when there is one
