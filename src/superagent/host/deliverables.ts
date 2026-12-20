@@ -31,8 +31,12 @@ export interface DeliveryIntegration {
 }
 interface Declaration { reportingTicket: string; memberSession: string; result: string; to: string }
 interface KeptRow { row: DeliverableRow; events: string[]; declaration?: Declaration }
-interface Store { version: 1; rows: DeliverableRow[]; events: Record<string, string[]>; declarations?: Record<string, Declaration>; pending: Pending[]; integrations?: DeliveryIntegration[] }
-interface Memory { entries: KeptRow[]; pending: Pending[]; integrations: DeliveryIntegration[] }
+interface Store { version: 1; rows: DeliverableRow[]; events: Record<string, string[]>; declarations?: Record<string, Declaration>; pending: Pending[]; integrations?: DeliveryIntegration[]; published?: string[] }
+/**
+ * `published`: the roots of projected integrations the host checked and saw delivered while the root was in the team state
+ * (#1510 item 3). The witness is a note on the root, so nothing can check it again once retention archives the root.
+ */
+interface Memory { entries: KeptRow[]; pending: Pending[]; integrations: DeliveryIntegration[]; published: string[] }
 const text = (x: unknown, limit: number): x is string => typeof x === 'string' && x.trim() !== '' && x.length <= limit
 const time = (x: unknown): x is string => typeof x === 'string' && Number.isFinite(Date.parse(x))
 export function parseDeliverable(value: unknown): DeliverableInput | undefined {
@@ -87,7 +91,7 @@ function validIntegration(i: DeliveryIntegration): boolean {
     && (i.projected === undefined || i.projected === true)
 }
 export class DeliverableBook {
-  private data: Memory = { entries: [], pending: [], integrations: [] }
+  private data: Memory = { entries: [], pending: [], integrations: [], published: [] }
   private readable = true
   private readonly blockedIntegrations = new Set<string>()
   private readonly unpublishedIntegrations = new Set<string>()
@@ -102,8 +106,10 @@ export class DeliverableBook {
         || (x.declarations !== undefined && (x.declarations === null || typeof x.declarations !== 'object' || Array.isArray(x.declarations) || Object.values(x.declarations).some(d => !d || !text(d.reportingTicket, 200) || !text(d.memberSession, 500) || parseDeliverable(d) === undefined)))
         || (x.integrations !== undefined && (!Array.isArray(x.integrations) || x.integrations.some(i => !validIntegration(i))))
         || new Set((x.integrations ?? []).map(i => i.root)).size !== (x.integrations ?? []).length
+        || (x.published !== undefined && (!Array.isArray(x.published) || x.published.some(root => !text(root, 200))))
         || new Set(x.rows.map(row => row.deliverableId)).size !== x.rows.length) throw Error('invalid delivery ledger')
-      this.data = { entries: x.rows.map(row => ({ row, events: x.events[row.deliverableId]!, declaration: x.declarations?.[row.deliverableId] })), pending: x.pending, integrations: x.integrations ?? [] }
+      this.data = { entries: x.rows.map(row => ({ row, events: x.events[row.deliverableId]!, declaration: x.declarations?.[row.deliverableId] })), pending: x.pending, integrations: x.integrations ?? [],
+        published: [...new Set(x.published ?? [])].filter(root => (x.integrations ?? []).some(i => i.root === root && i.projected === true)) }
       for (const i of this.data.integrations) this.unpublishedIntegrations.add(i.root)
     } catch { this.readable = false }
   }
@@ -112,7 +118,7 @@ export class DeliverableBook {
     if (!this.readable) throw Error('delivery ledger unavailable')
     mkdirSync(dirname(this.path), { recursive: true })
     const tmp = this.path + '.tmp-' + randomUUID()
-    try { writeFileSync(tmp, JSON.stringify({ version: 1, rows: next.entries.map(e => e.row), events: Object.fromEntries(next.entries.map(e => [e.row.deliverableId, e.events])), declarations: Object.fromEntries(next.entries.filter(e => e.declaration).map(e => [e.row.deliverableId, e.declaration!])), pending: next.pending, integrations: next.integrations } satisfies Store), { mode: 0o600, flag: 'wx', flush: true }); renameSync(tmp, this.path) }
+    try { writeFileSync(tmp, JSON.stringify({ version: 1, rows: next.entries.map(e => e.row), events: Object.fromEntries(next.entries.map(e => [e.row.deliverableId, e.events])), declarations: Object.fromEntries(next.entries.filter(e => e.declaration).map(e => [e.row.deliverableId, e.declaration!])), pending: next.pending, integrations: next.integrations, published: next.published } satisfies Store), { mode: 0o600, flag: 'wx', flush: true }); renameSync(tmp, this.path) }
     finally { try { rmSync(tmp, { force: true }) } catch { /* rename is the commit; cleanup cannot undo it */ } }
     this.data = next // rename succeeded; cleanup failure cannot leave memory on the old table
   }
@@ -157,6 +163,8 @@ export class DeliverableBook {
     this.unpublishedIntegrations.add(integration.root)
     return structuredClone(integration)
   }
+  /** #1510 item 3: whether the host checked this root's projected integration and saw it delivered while the root was there. */
+  wasPublished(root: string): boolean { return this.data.published.includes(root) }
   discardIntegration(intentId: string): void {
     this.persist({ ...this.data, integrations: this.data.integrations.filter(i => i.intentId !== intentId || i.projected) })
   }
@@ -164,10 +172,21 @@ export class DeliverableBook {
   recoverIntegrations(accepted: (i: DeliveryIntegration) => boolean | null, delivered: (i: DeliveryIntegration) => boolean = () => false): void {
     for (const i of [...this.data.integrations]) {
       const verdict = accepted(structuredClone(i))
+      // #1510 item 3: a root that has left the team state (null) can be checked no more; an integration the host checked and saw
+      // delivered while the root was there keeps its row as recorded.
+      if (verdict === null && i.projected === true && this.data.published.includes(i.root)) {
+        this.blockedIntegrations.delete(i.root)
+        this.unpublishedIntegrations.delete(i.root)
+        continue
+      }
       if (verdict !== true) this.blockedIntegrations.add(i.root)
       else this.blockedIntegrations.delete(i.root)
-      if (verdict === true && delivered(structuredClone(i))) this.unpublishedIntegrations.delete(i.root)
+      const shown = verdict === true && delivered(structuredClone(i))
+      if (shown) this.unpublishedIntegrations.delete(i.root)
       else this.unpublishedIntegrations.add(i.root)
+      if (shown && i.projected === true && !this.data.published.includes(i.root)) {
+        try { this.persist({ ...this.data, published: [...this.data.published, i.root] }) } catch { /* the next check marks it; the row shows meanwhile */ }
+      }
       if (verdict === null && !i.projected) { this.discardIntegration(i.intentId); continue }
       if (verdict !== true || i.projected) continue
       const group = this.pendingFor(i.root)
@@ -190,7 +209,8 @@ export class DeliverableBook {
         rework: (old?.row.rework ?? 0) + events.filter(e => !old?.events.includes(e)).length }
       const kept: KeptRow = { row, events: [...new Set([...(old?.events ?? []), ...events])], declaration: { reportingTicket: i.root, memberSession: first.memberSession, ...i.input } }
       this.persist({ entries: old ? this.data.entries.map(e => e === old ? kept : e) : [...this.data.entries, kept],
-        pending: this.data.pending.filter(p => p.deliverableId !== i.root), integrations: this.data.integrations.map(x => x.intentId === i.intentId ? { ...x, projected: true } : x) })
+        pending: this.data.pending.filter(p => p.deliverableId !== i.root), integrations: this.data.integrations.map(x => x.intentId === i.intentId ? { ...x, projected: true } : x),
+        published: shown && !this.data.published.includes(i.root) ? [...this.data.published, i.root] : this.data.published })
     }
   }
   /** Persist intent before the engine report; rejected reports discard it. Recovery only uses retained matching reports. */

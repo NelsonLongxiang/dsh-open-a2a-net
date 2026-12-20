@@ -6794,6 +6794,8 @@ export class SuperagentHost {
     } catch { return undefined }
   }
   private integrationDelivered(i: DeliveryIntegration): boolean {
+    // #1510 item 3: once seen delivered it stays so; after retention archives the root, its reply is archived with it.
+    if (this.deliverables.wasPublished(i.root)) return true
     const reply = this.integrationReply(i)
     if (!reply || reply.status === 'dropped') return false
     if (reply.status === 'sent') return true
