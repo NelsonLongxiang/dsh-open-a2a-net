@@ -8,7 +8,7 @@ import { QUIET_MINUTES } from '../../src/superagent/host/index.ts'
 import { HEALTH_TICK_MS } from '../../src/superagent/host/health-reminders.ts'
 import { DecisionBook } from '../../src/superagent/host/decisions.ts'
 
-async function team(loaded: Set<string>, settled = () => true, deliver: (id: string, text: string) => boolean = () => true, sessionName: (id: string) => string = id => id) {
+async function team(loaded: Set<string>, settled = () => true, deliver: (id: string, text: string) => boolean = () => true, sessionName: (id: string) => string = id => id, extra: Record<string, unknown> = {}) {
   const { SuperagentHost } = await import('../../src/superagent/host/index.ts')
   const { routeItem } = await import('../../src/superagent/host/tools.ts')
   const clock = { ms: Date.parse('2026-11-10T00:00:00Z') }
@@ -17,7 +17,7 @@ async function team(loaded: Set<string>, settled = () => true, deliver: (id: str
   const h = new SuperagentHost({
     canvasTeam: (name: string) => name === 'team' ? { local: ['session-r', 'session-a'], remote: [] } : undefined, home, logger: { info: () => {}, warn: () => {} },
     deliverToSession: deliver, interval: (fn: () => void, ms: number) => { if (ms === HEALTH_TICK_MS) tick = fn; return () => {} }, memberTurn: () => ({ quiet: true, text: '' }), sessionName,
-    sessionLoaded: (id: string) => loaded.has(id), bootSettled: settled, now: () => new Date(clock.ms).toISOString(),
+    sessionLoaded: (id: string) => loaded.has(id), bootSettled: settled, now: () => new Date(clock.ms).toISOString(), ...extra,
   } as never)
   expect(h.saveSettings({ canvas: 'team', router: 'session-r' }, () => true)).toMatchObject({ ok: true })
   h.start()
@@ -26,6 +26,25 @@ async function team(loaded: Set<string>, settled = () => true, deliver: (id: str
 }
 
 describe('the health check', () => {
+  it('#1502: says a member counted as loaded whose wake failed, with the reason, and only while that holds', async () => {
+    const refused = new Map([['session-a', 'memory-budget']])
+    const warm = await team(new Set(['session-r', 'session-a']), undefined, undefined, undefined, { wakeRefused: (id: string) => refused.get(id) })
+    expect(warm.h.health()).toEqual([{ code: 'member-wake-refused', session: 'session-a', detail: 'memory-budget' }])
+    refused.clear()
+    expect(warm.h.health()).toEqual([])
+    await warm.h.stop()
+    // While the host boots, a session not loaded yet is not said, but a wake that failed is.
+    const booting = await team(new Set(['session-r', 'session-a']), () => false, undefined, undefined, { wakeRefused: (id: string) => id === 'session-a' ? 'memory-budget' : undefined })
+    expect(booting.h.health()).toEqual([{ code: 'member-wake-refused', session: 'session-a', detail: 'memory-budget' }])
+    await booting.h.stop()
+    // A member not loaded already has member-not-loaded: the refusal is not said twice.
+    const cold = await team(new Set(['session-r']), undefined, undefined, undefined, { wakeRefused: () => 'memory-budget' })
+    expect(cold.h.health()).toEqual([{ code: 'member-not-loaded', session: 'session-a' }])
+    await cold.h.stop()
+    const { problemText } = await import('../../src/superagent/host/health-reminders.ts')
+    expect(problemText({ code: 'member-wake-refused', session: 'session-a', detail: 'memory-budget' })).toContain('成员会话 session-a 已空闲卸载，来活时唤醒失败（memory-budget）')
+  })
+
   it('owner decision card 2026-11-23: a problem about a session carries its seat name or title, the key stays the id', async () => {
     const named = await team(new Set(['session-r']), undefined, undefined, id => id === 'session-a' ? '开发席 (aaaaaaaa)' : id)
     expect(named.h.health()).toEqual([{ code: 'member-not-loaded', session: 'session-a', name: '开发席 (aaaaaaaa)' }])
