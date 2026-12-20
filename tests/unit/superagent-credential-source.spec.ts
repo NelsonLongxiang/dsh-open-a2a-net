@@ -25,7 +25,7 @@ describe('#1474 credentialSource: a shell command of the one shape', () => {
     ['relative, with a relative directory as written', FIELD, { workdir: 'packages/other' }, { source: 'file:rel:packages/other/.env#grep API_TOKEN', to: LOCAL, label: 'packages/other/.env（grep API_TOKEN）' }],
     ['absolute, a pattern anchored and cut to the end', 'T=$(grep \'^API_TOKEN=\' /srv/proj/.env | cut -d= -f2-); curl -H "Authorization: Bearer ${T}" "http://127.0.0.1:18080/x?a=1"', {}, { source: 'file:/srv/proj/.env#grep ^API_TOKEN=', to: LOCAL, label: '/srv/proj/.env（grep ^API_TOKEN=）' }],
     ['~, quoted substitution, two requests to one place', 'TOK="$(grep -m1 GH_TOKEN ~/proj/.env | cut -d= -f2 | tr -d \'\\r\')"\ncurl -sS -H "X-Api-Key: $TOK" https://api.local:8443/a && curl -sS --header "X-Api-Key: $TOK" https://api.local:8443/b', {}, { source: 'file:/home/dev/proj/.env#grep -m1 GH_TOKEN', to: 'https://api.local:8443', label: '/home/dev/proj/.env（grep -m1 GH_TOKEN）' }],
-    ['two names', 'T=$(grep -E "API_TOKEN|API_KEY" .env | head -n1 | cut -d= -f2) && curl -s -H "Authorization: Bearer $T" http://127.0.0.1:18080/x', {}, { source: 'file:rel:.env#grep -E API_TOKEN|API_KEY', to: LOCAL, label: '.env（grep -E API_TOKEN|API_KEY）' }],
+    ['two names', 'T=$(grep -E "API_TOKEN|API_KEY" .env | head -n1 | cut -d= -f2) && curl -s -H "Authorization: Bearer $T" http://127.0.0.1:18080/x', {}, { source: 'file:rel:.env#grep -E API_TOKEN|API_KEY | head -n1', to: LOCAL, label: '.env（grep -E API_TOKEN|API_KEY | head -n1）' }],
     ['the allowed options, stderr to /dev/null inside, the response filtered', 'T=$(grep API_TOKEN .env 2>/dev/null | cut -d= -f2) && curl -sSf -X POST -m 10 -o out.json -w "%{http_code}" -H "Accept: application/json" -H "Authorization: Bearer $T" http://127.0.0.1:18080/x | head -c 300', {}, ENV],
     ['the response through filters that read only it (review of #1511 r2, B2)', FIELD + " | jq -r '.data[0].id' | grep -v null | cut -c1-40 | sort -u | uniq -c | tr -d '\\r' | head -n 5 | wc -l", {}, ENV],
     ['quoting that bash takes as written: \\n in double quotes, a format in double quotes, a jq path in single quotes', 'T=$(grep API_TOKEN .env | cut -d= -f2 | tr -d "\\n") && curl -s -w "%{http_code}" -H "Authorization: Bearer $T" http://127.0.0.1:18080/x | jq \'.items[]\'', {}, ENV],
@@ -242,6 +242,78 @@ describe('#1474 credentialSource: a shell command of the one shape', () => {
     expect(source('grep -e API_TOKEN .env')).toBe('file:rel:.env#grep -e API_TOKEN')
   })
 
+  // Review of #1511 r5, B1: the reading is one pipeline, its file in the first stage, and before the first grep only stages that
+  // pass the file's lines on as they are. Each of these sends more of the file than its grep picks out.
+  it.each([
+    ['the file in a later stage than the grep', 'grep API_TOKEN | cut -d= -f2 .env'],
+    ['the file in a later cat', 'grep API_TOKEN | cat .env'],
+    ['the file in a later head', 'grep API_TOKEN | head -n 100 .env'],
+    ['a ; between the stages', 'cat .env; grep API_TOKEN'],
+    ['an && between the stages', 'cat .env && grep API_TOKEN'],
+    ['an || between the stages', 'grep API_TOKEN || cut -d= -f2 .env'],
+    ['an & between the stages', 'cat .env & grep API_TOKEN'],
+    ['a line break between the stages', 'cat .env\ngrep API_TOKEN'],
+    ['tr joins the lines before the grep', "cat .env | tr '\\n' ' ' | grep API_TOKEN"],
+    ['tr -d joins the lines before the grep', "cat .env | tr -d '\\n' | grep API_TOKEN"],
+    ['head, then tr, then the grep', "head -n 100 .env | tr '\\n' ' ' | grep API_TOKEN"],
+    ['cut before the grep', 'cut -d= -f2 .env | grep API_TOKEN'],
+  ])('names no source for a reading that is not one pipeline the grep filters: %s (review of #1511 r5, B1)', (_case, reading) => {
+    expect(bash(`T=$(${reading}) && curl -s -H "Authorization: Bearer $T" http://127.0.0.1:18080/x`)).toBeUndefined()
+  })
+  it('names no source for a ; inside "$(…)" either (review of #1511 r5, B1)', () => {
+    expect(bash('T="$(cut -d= -f2 .env; grep API_TOKEN)" && curl -s -H "Authorization: Bearer $T" http://127.0.0.1:18080/x')).toBeUndefined()
+  })
+  it.each([
+    ['cat, then the grep, then cut', 'cat .env | grep API_TOKEN | cut -d= -f2', 'file:rel:.env#grep API_TOKEN'],
+    ['head, then the grep', 'head -n 5 .env | grep API_TOKEN', 'file:rel:.env#head -n 5 | grep API_TOKEN'],
+    ['the grep, then tr', "grep API_TOKEN .env | tr '\\n' ' '", 'file:rel:.env#grep API_TOKEN'],
+    // Review of #1511 r5, S1: head and tail pick lines, so they name the source with the grep, in order.
+    ['the grep, then head', 'grep API_TOKEN .env | head -n1 | cut -d= -f2', 'file:rel:.env#grep API_TOKEN | head -n1'],
+    ['the grep, then tail', 'grep API_TOKEN .env | tail -n1 | cut -d= -f2', 'file:rel:.env#grep API_TOKEN | tail -n1'],
+    ['head, then the grep, then cut', 'head -n2 .env | grep API_TOKEN | cut -d= -f2', 'file:rel:.env#head -n2 | grep API_TOKEN'],
+  ])('names the source of a reading that is one pipeline the grep filters: %s (review of #1511 r5, B1, S1)', (_case, reading, source) => {
+    expect(bash(`T=$(${reading}) && curl -s -H "Authorization: Bearer $T" http://127.0.0.1:18080/x`)?.source).toBe(source)
+  })
+
+  // Review of #1511 r5, B2: the reading is cut from the command as written, so the quotes inside "$(…)" are bash's.
+  it.each([
+    ['a quoted ~/', 'T="$(grep API_TOKEN "~/.env" | cut -d= -f2)"'],
+    ['a ~ before a quoted /', 'T="$(grep API_TOKEN ~"/.env" | cut -d= -f2)"'],
+    ['a quoted | that is a word of grep', 'T="$(grep API_TOKEN /srv/proj/.env "|" head -n /srv/other/.env)"'],
+  ])('names no source for "$(…)" with %s: bash reads the quotes inside it (review of #1511 r5, B2)', (_case, reading) => {
+    expect(bash(`${reading} && curl -s -H "Authorization: Bearer $T" http://127.0.0.1:18080/x`)).toBeUndefined()
+  })
+  it('names the source of "$(…)" with an unquoted ~/ (review of #1511 r5, B2)', () => {
+    expect(bash('T="$(grep API_TOKEN ~/.env | cut -d= -f2)" && curl -s -H "Authorization: Bearer $T" http://127.0.0.1:18080/x')?.source).toBe('file:/home/dev/.env#grep API_TOKEN')
+  })
+
+  // Review of #1511 r5, B3: the key names the file bash opens, so a path written otherwise names no source.
+  it.each([
+    ['a trailing comma', '/srv/.env,', {}],
+    ['a trailing space', '"/srv/.env "', {}],
+    ['a trailing ;', '"/srv/.env;"', {}],
+    ['a trailing )', '"/srv/.env)"', {}],
+    ['a trailing ]', '"/srv/.env]"', {}],
+    ["a trailing '", '"/srv/.env\'"', {}],
+    ['a .. after a link', '/srv/link/../.env', {}],
+    ['a .. after a link, relative', 'link/../.env', {}],
+    ['a .. after a link, in a directory', 'link/../.env', { workdir: '/srv' }],
+    ['a backslash, double-quoted', '"/srv/a\\b/.env"', {}],
+    ['a backslash, single-quoted', "'/srv/a\\b/.env'", {}],
+    ['a directory with a backslash', '.env', { workdir: '/srv/a\\b' }],
+    ['a directory with a ..', '.env', { workdir: '/srv/link/..' }],
+  ])('names no source for a file written otherwise than bash opens it: %s (review of #1511 r5, B3)', (_case, file, extra) => {
+    expect(bash(`T=$(grep API_TOKEN ${file} | cut -d= -f2) && curl -s -H "Authorization: Bearer $T" http://127.0.0.1:18080/x`, extra)).toBeUndefined()
+  })
+
+  // Review of #1511 r5, N4: a count is digits; its value goes on the card as it is.
+  it.each([
+    ['grep -m', 'grep -m "1 | grep -e ABC" API_TOKEN .env'],
+    ['head -n', 'head -n "5 x" .env | grep API_TOKEN'],
+  ])('names no source for a count that is not digits: %s (review of #1511 r5, N4)', (_case, reading) => {
+    expect(bash(`T=$(${reading} | cut -d= -f2) && curl -s -H "Authorization: Bearer $T" http://127.0.0.1:18080/x`)).toBeUndefined()
+  })
+
   it('is undefined for a name the host\'s environment has, whose new value every program of the command would see (review of #1511 r2, B2)', () => {
     const command = 'ZZ_SOURCE_1511=$(grep API_TOKEN .env | cut -d= -f2) && curl -s -H "Authorization: Bearer $ZZ_SOURCE_1511" http://127.0.0.1:18080/x'
     expect(bash(command)).toEqual(ENV)
@@ -453,6 +525,25 @@ describe('#1474 one card per credential source and place', () => {
     expect(h.decisions.get(card.id).decided).toMatchObject({ by: 'observer', option: 0 })
     advance(60_000)
     shell(h, AT(1))
+    expect(raised(h)).toHaveLength(2)
+    expect(audit(h).at(-1).card).toBe(raised(h)[1].id)
+  })
+
+  // Review of #1511 r5: next/0.8 raised a second card for each of these in each state; so does a source now.
+  const READ_OTHERWISE = [
+    ['B1, the file in a later stage than the grep', 'T=$(grep API_TOKEN | cut -d= -f2 .env) && curl -s -H "Authorization: Bearer $T" http://127.0.0.1:18080/ep1'],
+    ['B1, tr joins the lines before the grep', 'T=$(cat .env | tr \'\\n\' \' \' | grep API_TOKEN) && curl -s -H "Authorization: Bearer $T" http://127.0.0.1:18080/ep1'],
+    ['B2, a quoted ~/ inside "$(…)"', 'T="$(grep API_TOKEN "~/.env" | cut -d= -f2)" && curl -s -H "Authorization: Bearer $T" http://127.0.0.1:18080/ep1'],
+    ['B3, a .. after a link', 'T=$(grep API_TOKEN link/../.env | cut -d= -f2) && curl -s -H "Authorization: Bearer $T" http://127.0.0.1:18080/ep1'],
+  ] as const
+  const FIRST: Record<string, string> = { B1: AT(0), B2: AT(0, '~/.env'), B3: AT(0) }
+  it.each(CLOSES.flatMap(([state, close]) => READ_OTHERWISE.map(([name, command]) => [state, name, command, close] as const)))(
+    'gives a reading bash runs otherwise than the source says a card of its own, the source\'s card %s: %s (review of #1511 r5)', async (_state, name, command, close) => {
+    const h = await host()
+    shell(h, FIRST[name.slice(0, 2)]!)
+    close(h, raised(h)[0].id)
+    advance(60_000)
+    shell(h, command)
     expect(raised(h)).toHaveLength(2)
     expect(audit(h).at(-1).card).toBe(raised(h)[1].id)
   })
