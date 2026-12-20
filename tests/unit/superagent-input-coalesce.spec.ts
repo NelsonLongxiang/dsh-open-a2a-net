@@ -15,7 +15,7 @@ const R = 'session-a0000000aaaa3333', M = 'session-b1111111bbbb4444'
 const tick = (): Promise<void> => new Promise<void>(r => setImmediate(r))
 const settle = async (): Promise<void> => { for (let i = 0; i < 6; i++) await tick() }
 
-async function fixture(opts: { refuse?: () => boolean; quiet?: boolean; hold?: (release: (ok: boolean) => void) => void; seasoned?: boolean; queued?: () => number } = {}) {
+async function fixture(opts: { refuse?: () => boolean; quiet?: boolean; hold?: (release: (ok: boolean) => void) => void; seasoned?: boolean; queued?: () => number; steered?: () => number; busy?: () => boolean } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'input-coalesce-'))
   if (opts.seasoned === true) {
     // A seat that released a delivered slot before (#965): reads without a run no longer count as its claims.
@@ -34,7 +34,8 @@ async function fixture(opts: { refuse?: () => boolean; quiet?: boolean; hold?: (
       if (text.startsWith('[superagent input]') && opts.hold !== undefined) return new Promise<boolean>(resolve => { opts.hold!(resolve) })
       return true
     }) as never,
-    ...(opts.queued !== undefined ? { seatQueues: (id: string) => id === M ? { queued: opts.queued!(), steered: 0 } : undefined } : {}),
+    ...(opts.queued !== undefined ? { seatQueues: (id: string) => id === M ? { queued: opts.queued!(), steered: opts.steered?.() ?? 0 } : undefined } : {}),
+    ...(opts.busy !== undefined ? { sessionBusy: (id: string) => id === M ? opts.busy!() : undefined } : {}),
   })
   cleanupBeforeTempDirs(() => h.stop())
   expect(h.saveSettings({ canvas: 'fixture', router: R, maxConcurrent: 1 }, () => true)).toMatchObject({ ok: true })
@@ -76,6 +77,39 @@ describe('#1142 one untaken Input card per ticket in a member\'s queue', () => {
     queued = 0
     f.h.memberClaimed(M, 'run-old')
     await vi.waitFor(() => expect(f.inputCards()).toHaveLength(3))
+    expect(f.ticket().undelivered).toEqual([])
+  })
+
+  it('a queue the host can read decides alone: a claim while the card still waits there sends nothing more (review of #1567, N1)', async () => {
+    let queued = 1
+    const f = await fixture({ queued: () => queued })
+    await f.followUp('first')
+    await f.followUp('second')
+    expect(f.inputCards()).toHaveLength(1)
+    // A new seat's read counts as its claim, here of its own plan message, while the first card still waits in its queue.
+    f.h.memberClaimed(M)
+    await settle()
+    expect(f.inputCards()).toHaveLength(1)
+    queued = 0
+    f.h.memberClaimed(M)
+    await vi.waitFor(() => expect(f.inputCards()).toHaveLength(2))
+    expect(f.inputCards()[1]).toContain('second')
+    expect(f.ticket().undelivered).toEqual([])
+  })
+
+  it('only a card that may still wait holds the next Input back: a steered message or an idle seat\'s queue does not (review of #1577, B1)', async () => {
+    let queued = 0, steered = 1, busy = true
+    const f = await fixture({ queued: () => queued, steered: () => steered, busy: () => busy })
+    await f.followUp('first')
+    // A running seat: an Input card goes only to its next turn, so a message steered into this turn holds nothing back.
+    await f.followUp('second')
+    await vi.waitFor(() => expect(f.inputCards()).toHaveLength(2))
+    // An idle seat (its stop kept its queue, or a message was inserted without waking it) is woken by the card and takes
+    // its queue in order: the next card goes, also while the last one still waits there.
+    busy = false; queued = 2; steered = 0
+    await f.followUp('third')
+    await vi.waitFor(() => expect(f.inputCards()).toHaveLength(3))
+    expect(f.inputCards()[2]).toContain('third')
     expect(f.ticket().undelivered).toEqual([])
   })
 
