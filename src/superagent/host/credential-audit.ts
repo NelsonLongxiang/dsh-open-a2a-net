@@ -686,11 +686,14 @@ function inspectPathsInText(text: string, kind: CredentialKind, homeDir: string,
     // path still folds its `..`: a tool's target, a redirect target, the value of a credential option or variable, a
     // reader's operand, a search's files, a git path, a request's file, a file option's value (review of #1517 at
     // 3cacc6eb, S1, S2; review of #1523, third round, N2). A word the program given it may run is guarded in
-    // `inspectTargetWord` instead (#1523, B2 and its second to fifth rounds): an unknown program's operands and values,
-    // any other variable's value, an inline program's arguments, a `ygl-trees` word, a here-string's text, the files of
+    // `inspectTargetWord` instead (#1523, B2 and its second to sixth rounds): an unknown program's operands and values,
+    // any other variable's value, an inline program's arguments, a `ygl-trees` word, a here-string's text (whole, or the
+    // value of an option it begins with), the files of
     // awk (its program can run them) and ag (`--pager`), the paths of `git archive` (`--exec`), and the operands of
     // `xargs`, `tar`, `zip`, `bat`, `rsync`, `source`, `sqlite3`, `gpg`, `less`, `more`, `sort` (BSD
-    // `--compress-program`), `security` (`execute-with-privileges`), `jq` and `yq` (they print their filter). A word
+    // `--compress-program`), `security` (`execute-with-privileges`), `jq` and `yq` (they print their filter); the value of
+    // an option word given to one of these programs or to awk or ag is guarded too, as none of them has a credential option
+    // and a word they pass on may only look like one (`--key-file=/x;…`). A word
     // another program prints, such as a name in an error message, can still reach a shell through a pipe or `>(…)` and
     // fold: the host keys `| sh` by the call (sendsProtected), not `| xargs sh -c`.
     if ((bare === undefined ? /[\s<>|;()&`\\]/ : /[&`]/).test(candidate) && /(?:^|[/\\])\.\./.test(candidate)) { unresolved = true; continue }
@@ -852,7 +855,8 @@ function patternCommandTargets(verb: string, rest: readonly string[]): { targets
       if (/^\d?(?:>>?|<)$/.test(item)) i++
       continue
     }
-    if (!afterDoubleDash && item.startsWith('-') && item.length > 1) {
+    // awk takes no option after its first operand: a later `-v` or `--file=` is an operand its program reads through ARGV.
+    if (!afterDoubleDash && item.startsWith('-') && item.length > 1 && !(verb === 'awk' && positionals.length > 0)) {
       if (verb === 'sed') {
         if (item === '-e' || item === '--expression') { hasExplicitPattern = true; i++; continue }
         if (item.startsWith('--expression=')) { hasExplicitPattern = true; continue }
@@ -1376,8 +1380,12 @@ function shellInspect(command: string, kind: CredentialKind, depth = 0, opts?: C
     const verb = (w[0]?.split('/').pop() ?? '').toLowerCase()
     const rest = w.slice(1)
     // A here-string's text (`<<< text`) is what the program reads, not a file it opens: the program (GNU `sed e`) or what its
-    // output feeds (`tee >(sh)`, `| xargs sh -c`) may run it, so it is guarded wherever it is recorded.
+    // output feeds (`tee >(sh)`, `| xargs sh -c`) may run it, so it is guarded wherever it is recorded, whole or in part (the
+    // value of a `--key-file=`, `--from-file=` or `--file=` it begins with).
     const fed = new Set(rest.flatMap((item, i) => /^\d*<<<$/.test(item) && rest[i + 1] !== undefined ? [rest[i + 1]!] : []))
+    const fedPart = (item: string): boolean => [...fed].some(text => text.includes(item))
+    // A program that may run or print what it is given has no option that names a credential file, and may pass such a word on.
+    const passesOn = RUNS_GIVEN.has(verb) || RUNS_TARGET.has(verb)
     const effectiveYglHome = segYglHome ?? exportedYglHome
     const yglCtx = kind === 'credential-file'
       ? yglCliOwnContext(verb, rest, effectiveYglHome, ownYglHome, homeDir)
@@ -1395,7 +1403,7 @@ function shellInspect(command: string, kind: CredentialKind, depth = 0, opts?: C
     const recordMatch = (item: string, onePath = true): boolean => {
       if (!protectedHere(item)) return false
       hitCard = true
-      const res = inspectTargetWord(item, kind, homeDir, onePath && !fed.has(item))
+      const res = inspectTargetWord(item, kind, homeDir, onePath && !fedPart(item))
       for (const p of res.paths) foundPaths.add(p)
       if (res.unresolved) unresolved = true
       return true
@@ -1430,11 +1438,11 @@ function shellInspect(command: string, kind: CredentialKind, depth = 0, opts?: C
       for (let i = 0; i < rest.length; i++) {
         const item = rest[i]!
         const given = /^(--?[A-Za-z][\w-]*)=(.+)$/.exec(item)
-        if (given !== null) { if (CREDENTIAL_FILE_FLAG.test(given[1]!)) recordMatch(unquoted(given[2]!)); continue }
-        if (CREDENTIAL_FILE_FLAG.test(item) && rest[i + 1] !== undefined) recordMatch(unquoted(rest[i + 1]!))
+        if (given !== null) { if (CREDENTIAL_FILE_FLAG.test(given[1]!)) recordMatch(unquoted(given[2]!), !passesOn); continue }
+        if (CREDENTIAL_FILE_FLAG.test(item) && rest[i + 1] !== undefined) recordMatch(unquoted(rest[i + 1]!), !passesOn)
       }
     }
-    if (kind !== 'authorization-header') for (const item of rest) { const file = READS_FILE_FLAG.exec(item)?.[1]; if (file !== undefined) recordMatch(unquoted(file)) }
+    if (kind !== 'authorization-header') for (const item of rest) { const file = READS_FILE_FLAG.exec(item)?.[1]; if (file !== undefined) recordMatch(unquoted(file), !passesOn) }
     if (REQUESTS.has(verb)) {
       if (kind === 'authorization-header' && AUTH_HEADER.test(segment)) { hitCard = true; unresolved = true }
       // curl -d @file, --data-binary @file, -F name=@file, -T file, --upload-file file, wget --post-file file: the file is sent.

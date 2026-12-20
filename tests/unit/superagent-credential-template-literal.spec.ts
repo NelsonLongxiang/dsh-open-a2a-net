@@ -232,4 +232,21 @@ describe('a span or a word that may be a command keeps its `..` from folding a f
     ['source', `source run.sh '${CMD}'`],
     ['.', `. run.sh '${CMD}'`],
   ])('N2 (fifth round): guards the arguments of a sourced script (%s)', (_case, command) => { unresolvedFor('bash', { command }) })
+  // Sixth round of the review of #1523: an option-shaped word whose value an option site reads as one path.
+  it.each([
+    ['a credential option', `tee >(sh) <<< '--key-file=/x;${CMD}' >/dev/null`],
+    ['a file option', `cat <<< '--from-file=/x;${CMD}' | xargs -0 -I{} sh -c ' {}'`],
+    ['sed\'s --file=', `sed e <<< '--file=/x;${CMD}'`],
+  ])('B1 (sixth round): leaves the text of a here-string unresolved when it begins with %s', (_case, command) => { unresolvedFor('bash', { command }) })
+  it.each([
+    ['jq\'s --arg value', `jq -rn --arg c '--key-file=/x;${CMD}' '$c' | xargs -0 -I{} sh -c ' {}'`],
+    ['jq\'s --arg value (a file option)', `jq -rn --arg c '--from-file=/x;${CMD}' '$c' | xargs -0 -I{} sh -c ' {}'`],
+    ['awk\'s operand', `awk 'BEGIN { system(" " ARGV[1]) }' '--key-file=/x;${CMD}'`],
+    ['awk\'s --file= operand after its program', `awk 'BEGIN { system(" " ARGV[1]) }' '--file=/x;${CMD}'`],
+    ['an option-shaped word before awk\'s first file', `awk -f run.awk '--key-file=/x;${CMD}'`],
+  ])('B1 (sixth round): leaves an option-shaped word a program passes on unresolved (%s)', (_case, command) => { unresolvedFor('bash', { command }) })
+  it('N1 (sixth round): reads a here-string after a descriptor (`0<<<`)', () => { unresolvedFor('bash', { command: `cat 0<<< '${CMD}' | xargs -0 sh -c` }) })
+  it('keeps the fold of a reader\'s own file option (sixth round)', () => {
+    expect(credentialVerdict('bash', { command: 'cat --from-file="/srv/My Files/../.ssh/id_rsa"' }, opts).paths).toEqual({ 'credential-file': ['/srv/.ssh/id_rsa'] })
+  })
 })
