@@ -386,6 +386,20 @@ export class WakeCoordinator<T> {
   }
 
   /**
+   * #1512: why a queued wake for `id` is held: its own recorded hold, or, under `skip` and `defer`, the host-wide memory
+   * hold of a wake ahead of it, where the drain stops. Undefined when no queued wake for `id` is held.
+   */
+  heldReason(id: string): WakeBlockReason | undefined {
+    const legacy = this.deps.config().overLimitPolicy !== 'queue'
+    let ahead: WakeBlockReason | undefined
+    for (const entry of this.queue) {
+      if (entry.id === id) return entry.blocked?.reason ?? ahead
+      if (legacy && entry.blocked !== undefined && isGlobalWakeBudgetBlock(entry.blocked.reason)) ahead ??= entry.blocked.reason
+    }
+    return undefined
+  }
+
+  /**
    * #1488: run `release` while every wake for `id` waits on it. The host keeps answering
    * `agents.get(id)` with the disposing agent until teardown ends and drops its inbox, so a wake
    * that resolved meanwhile would take the turn down with it. Same-id wakes share this flight

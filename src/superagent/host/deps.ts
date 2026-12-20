@@ -42,6 +42,12 @@ export interface SuperagentHostDeps {
    * loaded, so its health says this instead of `member-not-loaded`.
    */
   readonly wakeRefused?: (sessionId: string) => string | undefined
+  /**
+   * #1512: why the wake of a member the host unloaded for being idle waits in the host's wake queue (under `skip` and
+   * `defer` a routed wake is held there while the host is over its memory budget); undefined otherwise. Such a member
+   * counts as loaded and as waking, so its work waits for it: its health says this instead.
+   */
+  readonly wakeHeld?: (sessionId: string) => string | undefined
   /** #1410: whether a local session is excluded from automatic wake (`wakeExcludeSessions`); intentionally cold seats do not raise not-loaded health cards. */
   readonly sessionWakeExcluded?: (sessionId: string) => boolean
   /** Whether the host has finished waking its sessions after starting: before that, one not loaded yet is no problem. */

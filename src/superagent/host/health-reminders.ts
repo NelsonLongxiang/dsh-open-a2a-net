@@ -174,6 +174,7 @@ export const problemText = (problem: HealthProblem): string =>
   )
   : problem.code === 'member-not-loaded' ? `成员会话 ${whoOf(problem)} 没有加载，工单派不给它，打开这个会话即可`
   : problem.code === 'member-wake-refused' ? `成员会话 ${whoOf(problem)} 已空闲卸载，来活时唤醒失败（${problem.detail ?? ''}），它的活可能还在等。失败 10 分钟后的下一次交接会再试：内存类原因要等宿主内存回落，日志太大无法回放（heap-expansion、log-too-large）要先轮转它的日志；也可以请总工把活改派给已加载的成员`
+  : problem.code === 'member-wake-held' ? `成员会话 ${whoOf(problem)} 已空闲卸载，来活时的唤醒因宿主内存超出唤醒预算（${problem.detail ?? ''}）挂在唤醒队列里，它的活可能还在等这次唤醒。宿主内存回落后会自动接着唤醒；也可以请总工把活改派给已加载的成员`
   : problem.code === 'tickets-queued' ? queuedText(problem, session => cleanName(problem.name) ?? session)
   : problem.code === 'session-wait-overdue' ? `成员会话 ${whoOf(problem)} 登记的等待已过期限（${problem.detail ?? ''}，已过 ${String(problem.minutes ?? 0)} 分钟），还没有被叫醒；工单「${problem.title ?? problem.ticketId ?? ''}」`
   : problem.code === 'session-orphan-stop' ? `成员会话 ${whoOf(problem)} 上一次停下是孤儿停（没做完，也没登记任何会叫它回来的东西）；工单「${problem.title ?? problem.ticketId ?? ''}」`

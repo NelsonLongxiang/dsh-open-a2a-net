@@ -1232,3 +1232,48 @@ describe('#1488 a wake refusal that memory does not lift', () => {
     }
   })
 })
+
+describe('#1512 heldReason: why a queued wake waits', () => {
+  const flush = async (): Promise<void> => { for (let i = 0; i < 10; i++) await Promise.resolve() }
+  // One wake loads at a time, and the budget is 100 MiB.
+  function coordinatorFor(policy: 'queue' | 'skip' | 'defer') {
+    const memory = { rss: 50 * MIB }
+    const finish: Array<() => void> = []
+    const c = new WakeCoordinator<string>({
+      config: () => ({ memoryBudgetMiB: 100, maxConcurrent: 1, overLimitPolicy: policy }), readRssBytes: () => memory.rss, readLogSizeBytes: () => 0,
+      startMaterialize: id => new Promise<string>(resolve => { finish.push(() => { resolve(id) }) }),
+    })
+    return { c, memory, finish }
+  }
+  it.each(['skip', 'defer'] as const)('under %s, is the host-wide hold of the wake the drain stopped at, and of every wake queued behind it', async policy => {
+    const { c, memory, finish } = coordinatorFor(policy)
+    try {
+      void c.enqueue('x', 'route', 'foreground')
+      memory.rss = 150 * MIB
+      void c.enqueue('m', 'route', 'foreground').catch(() => {})
+      void c.enqueue('n', 'route', 'foreground').catch(() => {})
+      // Waiting for the one slot is not being held.
+      expect([c.heldReason('m'), c.heldReason('n')]).toEqual([undefined, undefined])
+      finish.shift()!()
+      await flush()
+      expect([c.heldReason('x'), c.heldReason('m'), c.heldReason('n')]).toEqual([undefined, 'memory-budget', 'memory-budget'])
+      expect(c.snapshot().queuedBlocked.map(record => record.id)).toEqual(['m'])
+      memory.rss = 50 * MIB
+      c.poke()
+      expect([c.heldReason('m'), c.heldReason('n')]).toEqual([undefined, undefined])
+    } finally { c.dispose() }
+  })
+  it('under queue, is a wake\'s own hold only: one queued behind a held background wake waits for the slot', () => {
+    const { c, memory } = coordinatorFor('queue')
+    try {
+      memory.rss = 150 * MIB
+      void c.enqueue('b', 'reconcile', 'background').catch(() => {})
+      expect(c.heldReason('b')).toBe('memory-budget')
+      memory.rss = 50 * MIB
+      void c.enqueue('x', 'route', 'foreground')
+      memory.rss = 150 * MIB
+      void c.enqueue('m', 'reconcile', 'background').catch(() => {})
+      expect([c.heldReason('b'), c.heldReason('m')]).toEqual(['memory-budget', undefined])
+    } finally { c.dispose() }
+  })
+})

@@ -50,6 +50,7 @@ export function healthLine(row: HealthRow, t: PropsLocale<'a2aNet'>['t']): strin
   }
   if (row.code === 'member-not-loaded') return team + t('team.healthMember', { session: who })
   if (row.code === 'member-wake-refused') return team + t('team.healthWakeRefused', { session: who, detail: (row.detail ?? '').slice(0, 120) })
+  if (row.code === 'member-wake-held') return team + t('team.healthWakeHeld', { session: who, detail: (row.detail ?? '').slice(0, 120) })
   if (row.code === 'reply-undelivered') return team + t('team.healthReplyUndelivered', { session: cleanName(row.name) ?? (row.session?.startsWith('session-') ? row.session.slice(8, 16) : row.session ?? ''), count: String(row.count ?? 1) })
   if (row.code === 'ticket-quiet') return team + t('team.healthQuiet', { title: row.title ?? row.ticketId ?? '', minutes: String(row.minutes ?? 0) })
   if (row.code === 'tickets-queued') {

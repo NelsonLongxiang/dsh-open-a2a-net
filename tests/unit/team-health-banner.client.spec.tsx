@@ -100,6 +100,11 @@ describe('the health banner', () => {
     render(<TeamHealthBanner t={t} />)
     expect(await screen.findByText(/ops：Member session open-a2a-net-开发 \(9b542ad3\) was unloaded while idle, and waking it for work failed \(memory-budget\)/)).toBeTruthy()
   })
+  it('#1512: says a member unloaded while idle whose wake is held in the queue, with the reason', async () => {
+    serve([{ code: 'member-wake-held', team: 'ops', session: 'session-9b542ad3aaaa', name: 'open-a2a-net-开发 (9b542ad3)', detail: 'memory-budget' }])
+    render(<TeamHealthBanner t={t} />)
+    expect(await screen.findByText(/ops：Member session open-a2a-net-开发 \(9b542ad3\) was unloaded while idle, and waking it for work is held in the wake queue because host memory is over the wake budget \(memory-budget\)/)).toBeTruthy()
+  })
   it('says how many tickets are queued and what they wait for', async () => {
     serve([{ code: 'tickets-queued', team: 'ops', reason: 'member-busy', session: 'session-a0000000aaaa', count: 3, minutes: 90, title: 'R1 整改' }, { code: 'tickets-queued', team: 'ops', reason: 'no-repo-member', repo: 'acme/widgets', count: 1, minutes: 70, title: '修文档' }])
     render(<TeamHealthBanner t={t} />)

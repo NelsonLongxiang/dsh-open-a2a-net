@@ -45,6 +45,21 @@ describe('the health check', () => {
     expect(problemText({ code: 'member-wake-refused', session: 'session-a', detail: 'memory-budget' })).toContain('成员会话 session-a 已空闲卸载，来活时唤醒失败（memory-budget）')
   })
 
+  it('#1512: says a wake held in the queue instead, with the reason, while it is held, even after an earlier one failed', async () => {
+    const held = new Map([['session-a', 'memory-budget']])
+    const warm = await team(new Set(['session-r', 'session-a']), undefined, undefined, undefined, { wakeHeld: (id: string) => held.get(id), wakeRefused: (id: string) => id === 'session-a' ? 'heap-budget' : undefined })
+    expect(warm.h.health()).toEqual([{ code: 'member-wake-held', session: 'session-a', detail: 'memory-budget' }])
+    held.clear()
+    expect(warm.h.health()).toEqual([{ code: 'member-wake-refused', session: 'session-a', detail: 'heap-budget' }])
+    await warm.h.stop()
+    // A member not loaded already has member-not-loaded.
+    const cold = await team(new Set(['session-r']), undefined, undefined, undefined, { wakeHeld: () => 'memory-budget' })
+    expect(cold.h.health()).toEqual([{ code: 'member-not-loaded', session: 'session-a' }])
+    await cold.h.stop()
+    const { problemText } = await import('../../src/superagent/host/health-reminders.ts')
+    expect(problemText({ code: 'member-wake-held', session: 'session-a', detail: 'memory-budget' })).toContain('成员会话 session-a 已空闲卸载，来活时的唤醒因宿主内存超出唤醒预算（memory-budget）挂在唤醒队列里')
+  })
+
   it('owner decision card 2026-11-23: a problem about a session carries its seat name or title, the key stays the id', async () => {
     const named = await team(new Set(['session-r']), undefined, undefined, id => id === 'session-a' ? '开发席 (aaaaaaaa)' : id)
     expect(named.h.health()).toEqual([{ code: 'member-not-loaded', session: 'session-a', name: '开发席 (aaaaaaaa)' }])
