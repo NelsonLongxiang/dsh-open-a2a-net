@@ -489,19 +489,25 @@ export class WakeCoordinator<T> {
    * #1488: the refusal a wake on `path` meets whatever the host's memory does: the session is in
    * `wakeExcludeSessions`, or its log is over `wakeMaxLogMiB` under a policy that refuses that path.
    * Memory and heap refusals pass as memory frees up, so no memory reading goes in: the exclusion and
-   * the log size decide alone.
+   * the log size decide alone, with the log's own replay estimate on an empty heap (#1525): no memory freed later lets
+   * a session wake whose log alone reaches the wake budget.
    */
   lastingRefusal(id: string, path: WakePath): Extract<WakeAdmission, { allow: false }> | undefined {
     const config = this.deps.config()
     const maxLogMiB = typeof config.maxLogMiB === 'number' && Number.isFinite(config.maxLogMiB) && config.maxLogMiB > 0
       ? config.maxLogMiB
       : 0
+    const budgetMiB = typeof config.memoryBudgetMiB === 'number' && Number.isFinite(config.memoryBudgetMiB) && config.memoryBudgetMiB > 0
+      ? config.memoryBudgetMiB
+      : 0
+    const heapStats = budgetMiB > 0 ? this.deps.readHeapStats?.() : undefined
     const admission = checkWakeAdmission({
       sessionId: id,
       path,
       config,
-      ...(maxLogMiB > 0 ? { logSizeBytes: this.deps.readLogSizeBytes(id) } : {}),
+      ...(maxLogMiB > 0 || heapStats !== undefined ? { logSizeBytes: this.deps.readLogSizeBytes(id) } : {}),
       rssBytes: 0,
+      ...(heapStats !== undefined ? { heapUsedBytes: 0, heapSizeLimitBytes: heapStats.heapSizeLimit } : {}),
     })
     return admission.allow ? undefined : admission
   }
