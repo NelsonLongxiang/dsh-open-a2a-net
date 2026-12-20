@@ -266,10 +266,15 @@ describe('a member the host unloaded for being idle (#1488)', () => {
       await vi.waitFor(async () => { expect(await refused()).toEqual([expect.objectContaining({ session: M_ID, detail: 'memory-budget' })]) }, { timeout: 8_000 })
       expect(m.assignments()).toBe(0)
       expect(m.resumed).toEqual([])
-      // Loaded some other way (the owner opens it): the problem goes, though the failed wake is still recent.
+      // Loaded some other way (the owner opens it, and it is in use): the problem goes, though the failed wake is still
+      // recent, and stays gone. Without the new event the sweep, every 50 ms here, would find it idle and unload it again.
+      m.M.session.events.push({ type: 'assistant/message', time: Date.now(), data: {} })
       m.agents.map.set(M_ID, m.M)
       m.ctx.emit('agent/created', { agent: m.M as unknown as Agent })
       await vi.waitFor(async () => { expect(await refused()).toEqual([]) }, { timeout: 5_000 })
+      await wait(600)
+      expect(m.agents.map.has(M_ID)).toBe(true)
+      expect(await refused()).toEqual([])
     } finally { await m.dispose() }
   }, 30_000)
 
