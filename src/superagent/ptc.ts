@@ -18,6 +18,20 @@ export function ptcProvider(tools: unknown): typeof EXECUTOR | typeof REGISTRY |
 }
 
 /**
+ * Why this host's team presets get no code mode from this entry, or undefined when its tools offer a seam (#1529). Old
+ * tools present each scope by their own `mode` setting through `presentAs`, which the host decides. Tools with none of the
+ * three seams leave members on native tools: 0.8.10-hotfix.7 did that without a word on DSH 0.3.0-rc.3, which had moved
+ * from `setExecutor` to `setRoot`.
+ */
+export function ptcGap(tools: unknown): 'no-scoped-api' | undefined {
+  if (tools === null || typeof tools !== 'object') return undefined
+  return ptcProvider(tools) === undefined && typeof (tools as { presentAs?: unknown }).presentAs !== 'function' ? 'no-scoped-api' : undefined
+}
+
+/** Apps already told their tools have no seam: once per app, not once per member session that mounts a preset (#1529). */
+const toldNoSeam = new WeakSet<object>()
+
+/**
  * The earlier service used the same name but has no retained-state/program-form contract. The program format is only
  * that contract's marker here: this plugin never interprets it, and the host's own PTC executor, which ships with the
  * runtime, renders instructions for it. So any non-empty format is accepted, not a fixed list that would silently send
@@ -44,9 +58,17 @@ function absentExecutor(error: unknown, provider: string): boolean {
 
 /** Load in the preset scope; Cordis tears the selected executor down with its runtime and the preset. */
 export async function apply(ctx: Context): Promise<void> {
-  const provider = ptcProvider(ctx.get('tools'))
+  const tools = ctx.get('tools')
+  const provider = ptcProvider(tools)
   // Old DSH tools have an integrated PTC seam, not the split executor API. Do not even import the new package there.
-  if (provider === undefined) return
+  if (provider === undefined) {
+    // Tools with no seam at all drop the owner's code-mode default (2026-11-19); the team's health shows it too (#1529).
+    if (ptcGap(tools) !== undefined && !toldNoSeam.has(ctx.root)) {
+      toldNoSeam.add(ctx.root)
+      ctx.logger.warn('superagent: host tools offer no code-mode API (no setRoot, setExecutor or presentAs); team members use native tools, code mode is off')
+    }
+    return
+  }
   const kind = provider === REGISTRY ? 'registry' : 'executor'
   let active = true
   ctx.effect(() => () => { active = false }, 'superagent: optional PTC lifetime')

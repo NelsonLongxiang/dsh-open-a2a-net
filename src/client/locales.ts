@@ -53,6 +53,7 @@ export type A2aNetKey =
   | 'team.healthRouter'
   | 'team.healthRouterFailed'
   | 'team.healthHostPackageMismatch'
+  | 'team.healthCodeModeOff'
   | 'team.healthSessionLogOversized'
   | 'team.healthSessionLogTotalOversized'
  | 'team.healthOrphanSubprocess'
@@ -164,6 +165,7 @@ export const zh: Record<A2aNetKey, string> = {
   'team.healthRouter': '总工会话 {session} 没有加载，需求送不到它，打开这个会话即可',
   'team.healthRouterFailed': '总工会话 {session} 上一回合失败（{detail}），需求在等它判断；常见原因是模型额度用完或服务中断',
   'team.healthHostPackageMismatch': '全局宿主包 {pkg} 磁盘版本与运行中宿主不一致（{detail}），可能导致 run_code 报 bootstrap protocol mismatch；只读检测不会自动回装，请按回装命令对齐版本',
+  'team.healthCodeModeOff': '团队席位用的是原生工具，code mode 没开：宿主的工具服务没有本插件认得的 code mode 接口（{detail}）。换装支持这一版宿主的 a2a-net，或换回受支持的宿主',
   'team.healthSessionLogOversized': '会话 {session} 日志过大（{detail}），长期加载会推高宿主 V8 堆内存并引发 OOM',
   'team.healthSessionLogTotalOversized': '宿主已加载会话日志总量过高（{detail}），多个中型长活会话叠加会推高宿主 V8 堆内存并引发 OOM',
   'team.healthOrphanSubprocess': '已退出的宿主 {hosts} 遗留了 {count} 个 run_code 子进程 scope（{detail}）；只读检测不会自动清理，请确认无会话在用后人工处理',
@@ -288,6 +290,7 @@ export const en: Record<A2aNetKey, string> = {
   'team.healthRouter': 'Router session {session} is not loaded, so requests cannot reach it. Open that session',
   'team.healthRouterFailed': 'Router session {session}\'s last turn failed ({detail}); requests wait for its judgement. A used-up model quota or an outage is the usual cause',
   'team.healthHostPackageMismatch': 'Global host package {pkg} on disk disagrees with the running host ({detail}), which can make run_code fail with bootstrap protocol mismatch; read-only check never auto-reinstalls',
+  'team.healthCodeModeOff': 'Team members use native tools and code mode is off: the host\'s tools offer no code-mode API this plugin knows ({detail}). Install an a2a-net that supports this host, or go back to a supported host.',
   'team.healthSessionLogOversized': 'Session {session} log is oversized ({detail}); keeping large logs loaded grows V8 heap toward OOM',
   'team.healthSessionLogTotalOversized': 'Combined loaded session logs are oversized ({detail}); multiple medium live sessions together grow V8 heap toward OOM',
   'team.healthOrphanSubprocess': 'Exited host {hosts} left {count} run_code subprocess scope(s) behind ({detail}); read-only check never cleans up, confirm no session uses them and handle by hand',
