@@ -1016,7 +1016,7 @@ export class SuperagentHost {
       const live = (id: string): boolean => this.store.triggers.atOf(id) !== undefined
       // #1510: a cleanup not released that nothing reaches any more is settled as a retry would settle it: its part requests
       // still waiting are ignored (the router is never asked about them), then it is released, so the prune below takes it.
-      // A part request that still waits keeps it held for the next run.
+      // A part request that still waits keeps it held until a later run archives something: this step follows only such a run.
       for (const [trigger, cleanup] of this.splits.unreachable(tickets, live)) {
         try {
           this.ignoreParts(cleanup.triggers.filter(id => this.waitingTrigger(id)), 'the split did not start, and its parent and parts have left the team state')

@@ -85,8 +85,9 @@ export class SplitBook {
    * #1505: the tickets this book still needs from the team state, so retention keeps them whatever their age: the parts of
    * a split whose parent is still there (`kept`: the parent settles from them, and what is sent and integrated for it after
    * it ends reads them), and the parts of a cleanup not released yet, while its parent is still there too (a repeat of the
-   * split call stops and checks each one, #1008). They go with the parent: the request can name them (a workbench request's
-   * channel is its own id), so holding them for the request would hold both for good. A repeat after they left settles the
+   * split call stops and checks each one, #1008). They go with the parent: a part can name the request (it copies the request's
+   * channel, and a workbench request's channel carries the request's own id), so holding the parts for the request would hold
+   * both for good. A repeat after they left settles the
    * cleanup all the same (`abandonParts`, #1510), and one nothing reaches any more is settled by the host ({@link unreachable}).
    */
   needed(kept: (ticketId: string) => boolean): Set<string> {
