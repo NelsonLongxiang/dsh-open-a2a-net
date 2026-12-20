@@ -641,10 +641,6 @@ function dedupPathOf(raw: string, homeDir: string): string | undefined {
   const cleaned = unwrapped(raw.trim()).replace(/\\/g, '/')
   if (cleaned === '' || cleaned.includes('$')) return undefined
   if (!(cleaned === '~' || cleaned.startsWith('~/') || cleaned.startsWith('/') || /^[A-Za-z]:\//.test(cleaned))) return undefined
-  // Text that holds a space or a shell separator may be a command read as one span, where a `..` folds its file name out
-  // (`/bin/cat /etc/app/a.key /../x` would read as `/bin/cat /etc/app/x`, as would the same command with `b.key`): such
-  // text with a `..` names no path it can be deduped on (review of #1506 at eebc82fa, S4).
-  if (/[\s<>|;()&`]/.test(cleaned) && /(?:^|\/)\.\.(?:\/|$)/.test(cleaned)) return undefined
   const norm = normalizeAuditPath(cleaned, homeDir)
   return norm !== '' && isAbsoluteNormalized(norm) ? norm : undefined
 }
@@ -652,8 +648,9 @@ function dedupPathOf(raw: string, homeDir: string): string | undefined {
 /** Free-text tokens: a double- or single-quoted span, or a bare word. */
 const TEXT_TOKENS = /"(?<dq>(?:[^"\\]|\\.)*)"|'(?<sq>[^']*)'|(?<bare>[^\s"'<>|;()]+)/g
 /**
- * In program text a template literal is a quoted span too (#1500), `${…}` and all, so its backticks stay paired with each
- * other; a path in one with `${…}` is named only at run time and stays unresolved (dedupPathOf; review of 06e5d7cb, M2).
+ * In program text a template literal is a quoted span too (#1500), `${…}` and all; a path in one with `${…}` is named only
+ * at run time and stays unresolved (dedupPathOf; review of 06e5d7cb, M2). Its pattern is TEMPLATE_LITERAL's, so the match
+ * ends at the first backtick inside `${…}` here too (review of #1517 at 3cacc6eb, N3).
  */
 const CODE_TOKENS = /"(?<dq>(?:[^"\\]|\\.)*)"|'(?<sq>[^']*)'|`(?<tl>(?:[^`\\]|\\[^])*)`|(?<bare>[^\s"'<>|;()]+)/g
 
@@ -676,10 +673,16 @@ function inspectPathsInText(text: string, kind: CredentialKind, homeDir: string,
     if (whole === '') continue
     // A quoted span or a template can hold a command (`cat /etc/app/server.key; echo done`) whose file name ends at a shell
     // separator, where the file rules see no end: the span then names a file it cannot resolve (review of 06e5d7cb, M1, S2).
-    // `&&` and a backtick end one too (review of #1506 at eebc82fa, S5).
-    if (!match(whole)) { if (bare === undefined && match(whole.replace(/[<>|;()&`]/g, ' '))) unresolved = true; continue }
+    // `&&` and a backtick end one too (review of #1506 at eebc82fa, S5), and so does an escape written in the source, such
+    // as `\n` (review of #1517 at 3cacc6eb, P1).
+    if (!match(whole)) { if (bare === undefined && match(whole.replace(/[<>|;()&`\\]/g, ' '))) unresolved = true; continue }
     const eqVal = bare !== undefined && /^[A-Za-z0-9_-]+=/.test(whole) ? whole.slice(whole.indexOf('=') + 1) : whole
     const candidate = match(eqVal) ? eqVal : whole
+    // A span that holds a space, a shell separator or an escape (`\t`, `\x20`) may be a command, where a `..` folds its
+    // file name out (`/bin/cat /etc/app/a.key /../x` would read as `/bin/cat /etc/app/x`, as would the same command with
+    // `b.key`): such a span with a `..` names no path it can be deduped on (review of #1506 at eebc82fa, S4). One path, a
+    // tool's target or a shell word, still folds its `..` (review of #1517 at 3cacc6eb, S1, S2).
+    if (bare === undefined && /[\s<>|;()&`\\]/.test(candidate) && /(?:^|[/\\])\.\.(?:[/\\]|$)/.test(candidate)) { unresolved = true; continue }
     const key = dedupPathOf(candidate, homeDir)
     if (key !== undefined) out.add(key)
     else unresolved = true

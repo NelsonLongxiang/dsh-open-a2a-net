@@ -75,7 +75,14 @@ describe('a template or quoted command beside another file never leaves that fil
     ['an && list in a template', "require('child_process').execSync(`cat /etc/app/d.key&&echo`)"],
     ['a substitution in backticks in a template', "require('child_process').execSync(`echo \\`cat /etc/app/e.key\\``)"],
     ['a .. after the file in a template command', "require('child_process').execSync(`/bin/cat /etc/app/a.key /../x`)"],
-    ['a .. after the file in a quoted command list', "require('child_process').execSync('/bin/cat;/etc/app/a.key;/../etc/app/a.key')"],
+    ['a .. after the file in a quoted command list', "require('child_process').execSync('/bin/cat</home/u/.ssh/id_ed25519;/../../x')"],
+    // Review of #1517 at 3cacc6eb: each kind of separator before a `..` (S3), a `..` that ends the span (S3), whitespace
+    // written as an escape (S1), and an escape right after the file name (P1).
+    ['a < and an && around the file before a .. in a quoted string', "require('child_process').execSync('/bin/cat</home/u/.ssh/id_ed25519&&/../../x')"],
+    ['a .. that ends a template command', "require('child_process').execSync(`/bin/cat /home/u/.ssh/id_ed25519 /..`)"],
+    ['a tab written as an escape before a .. in a template', "require('child_process').execSync(`/bin/cat\\t/home/u/.ssh/id_ed25519\\t/../../../x`)"],
+    ['a space written as \\x20 before a .. in a quoted string', "require('child_process').execSync('/bin/cat\\x20/home/u/.ssh/id_ed25519\\x20/../../../x')"],
+    ['a newline written as an escape after the file in a quoted string', "require('child_process').execSync('cat /etc/app/server.key\\necho ok')"],
   ])('leaves the file unresolved in %s, so the program is not deduped onto the other file\'s card (M1, S2)', (_case, extra) => {
     const verdict = credentialVerdict('run_code', { code: KEY + extra }, opts)
     expect(verdict.card).toEqual(['credential-file'])
@@ -86,6 +93,18 @@ describe('a template or quoted command beside another file never leaves that fil
   })
   it('still dedups a path with a .. and no space on its folded path (review of #1506 at eebc82fa, S4)', () => {
     expect(filePaths("require('fs').readFileSync(`/home/u/.ssh/../.ssh/id_rsa`)")).toEqual(['/home/u/.ssh/id_rsa'])
+  })
+  it('reads past a line continuation in a template literal of program text (review of #1517 at 3cacc6eb, N3)', () => {
+    // Read word by word from the backslash on, the closing backtick would open a span that pairs with the next template's.
+    expect(filePaths("const a = `x\\\ny `\nrequire('fs').readFileSync(`/home/u/.ssh/id_ed25519`)\n" + KEY)).toEqual(['/home/u/.ssh/id_ed25519', '/home/u/.ssh/id_rsa'])
+  })
+  it('folds the .. of one path that holds a space, as a tool\'s target or a shell word (review of #1517 at 3cacc6eb, S2)', () => {
+    const one = { 'credential-file': ['/srv/.ssh/id_rsa'] }
+    expect(credentialVerdict('read', { file_path: '/srv/My Files/../.ssh/id_rsa' }, opts).paths).toEqual(one)
+    expect(credentialVerdict('bash', { command: 'cat "/srv/My Files/../.ssh/id_rsa"' }, opts).paths).toEqual(one)
+    expect(credentialVerdict('bash', { command: 'ssh -i "/srv/My Files/../.ssh/id_rsa" host uptime' }, opts).paths).toEqual(one)
+    // A bare word of free text is one path too, backslashes and all.
+    expect(credentialVerdict('bash', { command: 'node tool.js --key=C:\\Users\\u\\..\\u\\.ssh\\id_rsa' }, { homeDir: 'C:/Users/u' }).paths).toEqual({ 'credential-file': ['c:/Users/u/.ssh/id_rsa'] })
   })
   it('raises a card for a second program that reads a new file inside a template command (M1)', async () => {
     const { SuperagentHost } = await import('../../src/superagent/host/index.ts')
