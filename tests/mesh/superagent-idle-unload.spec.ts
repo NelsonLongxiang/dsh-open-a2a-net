@@ -310,6 +310,32 @@ describe('a member the host unloaded for being idle (#1488)', () => {
     } finally { await m.dispose() }
   }, 40_000)
 
+  it('#1524: has the held row go once the member is loaded some other way, though its wake is still in the queue', async () => {
+    const m = await mount({ superagentWakeColdMembers: false, wakeReconcile: false, wakeMaxConcurrent: 1, wakeOverLimitPolicy: 'skip', wakeMemoryBudgetMiB: 100 } as Partial<Config>, { second: 'unloadable', holdWake: true })
+    try {
+      const memory = { rss: 0 }
+      m.ctx.provide('a2aWakeMemoryReader' as never, (() => memory.rss) as never)
+      const rows = async (code: string): Promise<unknown[]> => ((await m.state()).health as Array<Record<string, unknown>>).filter(row => row.code === code)
+      m.idle()
+      await vi.waitFor(() => { expect(m.agents.map.has(M_ID) || m.agents.map.has(N_ID)).toBe(false) }, { timeout: 5_000 })
+      await m.work(N_ID)
+      await vi.waitFor(() => { expect(m.resumed).toEqual([N_ID]) }, { timeout: 8_000 })
+      await m.work()
+      await vi.waitFor(async () => { expect((await m.hostState()).wakeGuard?.queuedIds).toEqual([M_ID]) }, { timeout: 8_000 })
+      memory.rss = 200 * 1024 * 1024
+      m.openWake()
+      await vi.waitFor(async () => { expect(await rows('member-wake-held')).toEqual([expect.objectContaining({ session: M_ID, detail: 'memory-budget' })]) }, { timeout: 8_000 })
+      // Loaded some other way, as in the #1502 case (the owner opens it, and it is in use): the row goes, though the
+      // wake stays in the queue until memory falls.
+      m.M.session.events.push({ type: 'assistant/message', time: Date.now(), data: {} })
+      m.agents.map.set(M_ID, m.M)
+      m.ctx.emit('agent/created', { agent: m.M as unknown as Agent })
+      await vi.waitFor(async () => { expect(await rows('member-wake-held')).toEqual([]) }, { timeout: 5_000 })
+      expect((await m.hostState()).wakeGuard?.queuedIds).toEqual([M_ID])
+      expect(await rows('member-wake-refused')).toEqual([])
+    } finally { await m.dispose() }
+  }, 40_000)
+
   it('is the host\'s like any other once woken: unloaded later by something else, the reconciler loads it as usual', async () => {
     const m = await mount({ superagentWakeColdMembers: false, wakeReconcile: true })
     try {
