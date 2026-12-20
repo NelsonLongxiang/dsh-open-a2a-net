@@ -6860,7 +6860,7 @@ export class SuperagentHost {
     const causes = [
       open > 0 ? `${String(open)} wait for their split's parent ticket to complete, as its members complete their parts` : '',
       router > 0 ? `${String(router)} wait for the router to integrate their completed split (team health lists each such split as deliverable-conflict)` : '',
-      kept > 0 ? `${String(kept)} belong to splits whose result is settled or integrated already, or whose parent is archived, and stay until state retention archives the split` : '',
+      kept > 0 ? `${String(kept)} belong to splits whose result is settled or integrated already, whose parent is archived, or whose ancestry cannot be read, and stay until state retention archives the split` : '',
     ].filter(cause => cause !== '')
     return `the delivery ledger is full: ${String(roots.length)} final-delivery declarations wait (${causes.join('; ')}); report not accepted. Report again once some of them are settled`
   }

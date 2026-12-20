@@ -239,18 +239,25 @@ describe('a split part that reports the same declaration again (#1542)', () => {
     const archived = await conflicting('archived')
     s.h.store.prune({ tickets: [archived], triggers: [], decisions: [], outbox: [] } as never)
     expect(s.h.store.tickets.get(archived)).toBeUndefined()
-    const rows = (s.h.health() as Array<{ code: string; ticketId?: string }>).filter(p => p.code === 'deliverable-conflict').map(p => p.ticketId)
-    expect(rows).toEqual([waiting])
+    // Review of #1546, round three, N1: a split whose ancestry cannot be read (made so below, once the ledger is full).
+    const unreadable = await conflicting('unreadable')
+    const rows = (): Array<string | undefined> => (s.h.health() as Array<{ code: string; ticketId?: string }>).filter(p => p.code === 'deliverable-conflict').map(p => p.ticketId)
+    expect(rows()).toEqual([waiting, unreadable])
     s.follow(0)
-    const open = PENDING_DELIVERY_LIMIT - 8
+    const open = PENDING_DELIVERY_LIMIT - 10
     for (let k = 0; k < open; k++) expect(s.ready(0, { result: `PR #41, version ${String(k)}`, to: 'owner' })).toMatchObject({ ok: true })
     expect(s.h.deliverables.pendingFor(s.parent)).toHaveLength(open)
+    const host = s.h as unknown as { deliveryRoot: (id: string) => string }
+    const original = host.deliveryRoot.bind(s.h)
+    const ancestry = vi.spyOn(host, 'deliveryRoot').mockImplementation((id: string) => { const root = original(id); if (root === unreadable) throw new Error('split ancestry cycle'); return root })
+    expect(rows()).toEqual([waiting])
     const refused = s.ready(1, { result: 'PR #42', to: 'owner' })
+    ancestry.mockRestore()
     expect(refused).toMatchObject({ ok: false, code: 'deliverable-storage' })
     expect(refused.error).toBe(`the delivery ledger is full: ${String(PENDING_DELIVERY_LIMIT)} final-delivery declarations wait (`
       + `${String(open)} wait for their split's parent ticket to complete, as its members complete their parts; `
       + '2 wait for the router to integrate their completed split (team health lists each such split as deliverable-conflict); '
-      + '6 belong to splits whose result is settled or integrated already, or whose parent is archived, and stay until state retention archives the split); '
+      + '8 belong to splits whose result is settled or integrated already, whose parent is archived, or whose ancestry cannot be read, and stay until state retention archives the split); '
       + 'report not accepted. Report again once some of them are settled')
     // The same report without a deliverable is not held up by the ledger.
     expect(s.h.report('member-two', { state: 'working', summary: 'still on it' }, s.parts[1]!)).toMatchObject({ ok: true })
