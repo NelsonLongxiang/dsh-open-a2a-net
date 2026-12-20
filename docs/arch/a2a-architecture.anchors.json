@@ -3,7 +3,7 @@
   "sourceCommit": "21a5119",
   "scope": "Committed source only; no deployment inference",
   "sources": {
-    "src/index.ts": "2b89c9a8a373b637283989d2b309636b217e7066aeab521b0e9745954fde0379",
+    "src/index.ts": "e30e69c6a1d32a138f25100d557680a521b7385b2bdccd26b53ddbac482d9ba3",
     "src/faces/admin.ts": "900956c35dad6d36ee2c9e0c34d6df1ef41966f4482075e7f5e575fdd73c0b53",
     "src/canvas-store.ts": "9dad5ac587712dd19d909e0950482cfa0248aae84ba037d78f9043d3183a77c0",
     "src/peer-store.ts": "71c914eaf00d18c37e694d3546cdc2a867a102af9eabfcf8e58340ea998ab62a",
@@ -63,7 +63,7 @@
     {
       "page": "p1-arch",
       "cell": "b3",
-      "ref": "src/index.ts:4598",
+      "ref": "src/index.ts:4600",
       "expect": "function callerLinkedToThisHost(caller: string, callerUrl: string, callerCard: A2aPeerCard | undefined): boolean {"
     },
     {
@@ -147,7 +147,7 @@
     {
       "page": "p1-arch",
       "cell": "c5",
-      "ref": "src/index.ts:5185",
+      "ref": "src/index.ts:5187",
       "expect": "path: '/__dsh_a2a/dispatch',"
     },
     {
@@ -225,7 +225,7 @@
     {
       "page": "p1-arch",
       "cell": "e3",
-      "ref": "src/index.ts:6503",
+      "ref": "src/index.ts:6505",
       "expect": "const callerNodeId = originAgentId"
     },
     {
@@ -267,7 +267,7 @@
     {
       "page": "p1-arch",
       "cell": "f1",
-      "ref": "src/index.ts:5646",
+      "ref": "src/index.ts:5648",
       "expect": "function memoizedCardFetch(): ZoneCardFetch {"
     },
     {
@@ -279,13 +279,13 @@
     {
       "page": "p1-arch",
       "cell": "f3",
-      "ref": "src/index.ts:4200",
+      "ref": "src/index.ts:4202",
       "expect": "const result=await receiptOutbox.send(record.taskId)"
     },
     {
       "page": "p1-arch",
       "cell": "f3",
-      "ref": "src/index.ts:4210",
+      "ref": "src/index.ts:4212",
       "expect": "function armReceiptAutosend(target: Agent, taskId: string, callerTeam: string | undefined, deliveredText: string, steerFloor: number): void {"
     },
     {

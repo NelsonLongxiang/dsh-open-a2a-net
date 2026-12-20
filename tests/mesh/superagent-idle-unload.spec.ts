@@ -123,22 +123,24 @@ async function mount(extra: Partial<Config>, opts: { logBytes?: number; holdTear
   ctx.provide('agentLoop', { ctx: { fiber: { getEffects: () => [], _disposables: [lifecycle, scope, ...second] } } } as never)
   const sa = async (body: unknown): Promise<Record<string, any>> => await post('/__dsh_a2a/superagent', body)
   const state = async (): Promise<Record<string, any>> => await (await globalThis.fetch(`http://127.0.0.1:${port}/__dsh_a2a/superagent`, { headers: { Connection: 'close' } })).json() as Record<string, any>
+  /** The host's own state, with the wake guard's queue. */
+  const hostState = async (): Promise<Record<string, any>> => await (await globalThis.fetch(`http://127.0.0.1:${port}/__dsh_a2a/state`, { headers: { Connection: 'close' } })).json() as Record<string, any>
   const tool = async (name: string, from: Agent, args: Record<string, unknown>): Promise<Record<string, any>> =>
     await ctx.tools.get(name)!.execute(args, { signal: new AbortController().signal, agent: from } as never) as Record<string, any>
   /** Past the one-hour threshold: the sweep unloads the member on its next pass. */
   const idle = (): void => {
     for (const a of opts.second === 'unloadable' && N !== undefined ? [M, N] : [M]) a.session.events.splice(0, a.session.events.length, { type: 'assistant/message', time: Date.now() - 2 * 3_600_000, data: {} })
   }
-  /** Work comes for the member: the router accepts a request, and the team hands the member its assignment. */
-  const work = async (): Promise<void> => {
+  /** Work comes for the member, or for the member named: the router accepts a request, and the team hands it the assignment. */
+  const work = async (member?: string): Promise<void> => {
     const ask = await sa({ action: 'request', text: '核对一份清单' })
     await vi.waitFor(() => { expect(R.steered.some(t => t.includes(ask.triggerId))).toBe(true) }, { timeout: 8_000 })
-    await tool('superagent_route', R, { items: [{ trigger_id: ask.triggerId, kind: 'accept', title: '核对一份清单', scope: '核对一份清单', reason: '属主', acknowledgement: '收到' }] })
+    await tool('superagent_route', R, { items: [{ trigger_id: ask.triggerId, kind: 'accept', title: '核对一份清单', scope: '核对一份清单', reason: '属主', acknowledgement: '收到', ...(member !== undefined ? { member } : {}) }] })
   }
   const assignmentsOf = (a: TestAgent): number => a.steered.filter(t => t.includes(ASSIGNMENT)).length
   const assignments = (): number => assignmentsOf(M)
   return {
-    ctx, agents, R, M, N, resumed, sa, state, tool, idle, work, assignments, assignmentsOf,
+    ctx, agents, R, M, N, resumed, sa, state, hostState, tool, idle, work, assignments, assignmentsOf,
     tearingDown: () => tearingDown, finishTeardown: () => { finishTeardown() }, openWake: () => { openWake() },
     dispose: async () => { finishTeardown(); openWake(); await ctx.fiber.dispose() },
   }
@@ -277,6 +279,36 @@ describe('a member the host unloaded for being idle (#1488)', () => {
       expect(await refused()).toEqual([])
     } finally { await m.dispose() }
   }, 30_000)
+
+  it.each(['skip', 'defer'] as const)('#1512: under %s, has the team\'s health say a wake its work needed is held in the queue, until it starts', async policy => {
+    const m = await mount({ superagentWakeColdMembers: false, wakeReconcile: false, wakeMaxConcurrent: 1, wakeOverLimitPolicy: policy, wakeMemoryBudgetMiB: 100 } as Partial<Config>, { second: 'unloadable', holdWake: true })
+    try {
+      // The host's memory as the wake guard reads it: under the 100 MiB budget to begin with.
+      const memory = { rss: 0 }
+      m.ctx.provide('a2aWakeMemoryReader' as never, (() => memory.rss) as never)
+      const rows = async (code: string): Promise<unknown[]> => ((await m.state()).health as Array<Record<string, unknown>>).filter(row => row.code === code)
+      m.idle()
+      await vi.waitFor(() => { expect(m.agents.map.has(M_ID) || m.agents.map.has(N_ID)).toBe(false) }, { timeout: 5_000 })
+      // Work named to the second member wakes it first, and its wake holds the one slot.
+      await m.work(N_ID)
+      await vi.waitFor(() => { expect(m.resumed).toEqual([N_ID]) }, { timeout: 8_000 })
+      // Work comes for M: its wake waits for the slot.
+      await m.work()
+      await vi.waitFor(async () => { expect((await m.hostState()).wakeGuard?.queuedIds).toEqual([M_ID]) }, { timeout: 8_000 })
+      expect(await rows('member-wake-held')).toEqual([])
+      // The host goes over its budget, and the second member's wake ends and frees the slot.
+      memory.rss = 200 * 1024 * 1024
+      m.openWake()
+      await vi.waitFor(async () => { expect(await rows('member-wake-held')).toEqual([expect.objectContaining({ session: M_ID, detail: 'memory-budget' })]) }, { timeout: 8_000 })
+      expect(await rows('member-wake-refused')).toEqual([])
+      expect(m.resumed).toEqual([N_ID])
+      // Host memory is back under the budget: the held wake starts on the guard's next retry, and the row goes. (The
+      // work itself went to the second member once it was loaded, as the team prefers a loaded member.)
+      memory.rss = 0
+      await vi.waitFor(() => { expect(m.resumed).toEqual([N_ID, M_ID]) }, { timeout: 12_000 })
+      await vi.waitFor(async () => { expect(await rows('member-wake-held')).toEqual([]) }, { timeout: 5_000 })
+    } finally { await m.dispose() }
+  }, 40_000)
 
   it('is the host\'s like any other once woken: unloaded later by something else, the reconciler loads it as usual', async () => {
     const m = await mount({ superagentWakeColdMembers: false, wakeReconcile: true })

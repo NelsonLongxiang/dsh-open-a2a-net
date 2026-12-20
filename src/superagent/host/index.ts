@@ -8289,8 +8289,12 @@ export class SuperagentHost {
     }
     // #1502: a member unloaded for being idle counts as loaded (work wakes it), so a wake that failed for its work is said
     // here, while the host boots too: it is a wake that failed, not a session still on its way up.
+    // #1512: under `skip` and `defer` the wake may be held in the host's queue instead; that is what the work waits for now,
+    // even after an earlier wake failed.
     for (const member of members) {
-      const why = loaded(member) ? this.d.wakeRefused?.(member) : undefined
+      const held = loaded(member) ? this.d.wakeHeld?.(member) : undefined
+      const why = loaded(member) && held === undefined ? this.d.wakeRefused?.(member) : undefined
+      if (held !== undefined) out.push({ code: 'member-wake-held', session: member, detail: held })
       if (why !== undefined) out.push({ code: 'member-wake-refused', session: member, detail: why })
     }
     out.push(...sessionLogEval.problems)
