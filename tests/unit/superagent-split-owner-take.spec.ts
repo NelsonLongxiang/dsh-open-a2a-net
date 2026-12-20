@@ -16,11 +16,15 @@ const TEXT = '[ops] 写一段问候语。请分成两项、由总工拆单分给
 const bot = 'market/0123456789abcdef'
 const parts = [{ title: '甲：三种问候语', scope: '列出三种中文问候语' }, { title: '乙：挑一种', scope: '从中挑一种并说明理由' }]
 
-/** A host with a stubbed CLI that has one request, from a sender not on the team's list unless `listed`; `workbench` also takes the owner's own requests. */
-function mount(listed = false, workbench = false) {
+/**
+ * A host with a stubbed CLI that has one request, from a sender not on the team's list unless `listed`; `workbench` also
+ * takes the owner's own requests; `keepDays` runs state retention.
+ */
+function mount(listed = false, workbench = false, keepDays?: number) {
   const time = { now: Date.parse('2026-11-11T17:00:00.000Z') }
+  const home = mkdtempSync(join(tmpdir(), 'sa-split-owner-take-'))
   const host = new SuperagentHost({ canvasTeam: (team: string) => team === 'team' ? { local: ['session-r', 'session-a', 'session-b'], remote: [] } : undefined,
-    home: mkdtempSync(join(tmpdir(), 'sa-split-owner-take-')), logger: { info: () => {}, warn: () => {} },
+    home, ...(keepDays !== undefined ? { stateKeepDays: keepDays, stateDir: join(home, 'superagent') } : {}), logger: { info: () => {}, warn: () => {} },
     deliverToSession: () => true, interval: () => () => {}, homeUrl: () => 'http://127.0.0.1:1', now: () => new Date(time.now).toISOString(), sessionName: (id: string) => id,
     runCli: async (args: string[]) => args[0] === 'admission' ? JSON.stringify({ admitted: true, rule: 'cli-deposit' }) : '{}' } as never)
   cleanupBeforeTempDirs(() => host.stop())
@@ -46,7 +50,7 @@ function mount(listed = false, workbench = false) {
   const waiting = (id: string) => host.store.threads.list().some(th => th.pending.includes(id) || th.evaluating?.triggerIds.includes(id) === true)
   /** What `reevaluate` answers for `part`, a part request of the split of `request`'s ticket (review of #1526, should-fix 1). */
   const partRefusal = (part: string, request: string) => `this message is the host's copy of request ${request}, made for one part of the split of ticket ${String(host.store.triggers.get(part)?.meta?.splitOf)}; `
-    + 'a part is not judged on its own: its work is in that ticket, which runs as one ticket when the split did not start'
+    + 'a part is not judged on its own: its work is in that ticket, which runs as one ticket once the split\'s cleanup is confirmed'
   return { host, settle, senderCards, receive, time, failedSplit, ignoredPart, waiting, partRefusal }
 }
 
@@ -139,6 +143,50 @@ describe('#1519 the owner\'s take of a request covers the parts of its split', (
     expect(host.reevaluate(part!)).toEqual({ ok: false, code: 'splitPart', error: partRefusal(part!, '1') })
     await settle()
     expect(waiting(part!)).toBe(false)
+  })
+
+  /** The owner takes request 1 unless `listed`, and the router splits it: the split goes through. */
+  const splitThrough = async (m: ReturnType<typeof mount>, listed: boolean) => {
+    const { splitRequest } = await import('../../src/superagent/host/tools.ts')
+    await m.settle()
+    if (!listed) {
+      const card = m.senderCards().find(c => c.by === '1')
+      expect(m.host.decide(card!.id, 'choose', SENDER_TAKE)).toMatchObject({ ok: true, taken: true })
+      await m.settle()
+    }
+    const out = splitRequest(m.host, { trigger_id: '1', title: 'Both', scope: 'Both', reason: 'requested', ...(listed ? { rules: ['deps'] } : {}), asked: ASKED, parts }) as { ok: boolean; ticket_id: string; parts: string[] }
+    expect(out).toMatchObject({ ok: true })
+    await m.settle()
+    return { parent: out.ticket_id, own: out.parts[0]!, children: out.parts, part: m.host.store.tickets.get(out.parts[0]!)!.origin.triggerId }
+  }
+
+  it.each([['taken', false], ['listed', true]])('names the part\'s own ticket once the split went through (%s) (review of #1535, should-fix 2)', async (_name, listed) => {
+    const m = mount(listed)
+    const { parent, own, part } = await splitThrough(m, listed)
+    expect(m.host.reevaluate(part)).toEqual({ ok: false, code: 'splitPart', error: `this message is the host's copy of request 1, made for one part of the split of ticket ${parent}; `
+      + `a part is not judged on its own: its work is in its own ticket ${own}, one part of that ticket` })
+    await m.settle()
+    expect(m.waiting(part)).toBe(false)
+  })
+
+  it('names no request once the parent has left the team state, and the part\'s own ticket while it stays (review of #1535, should-fix 3)', async () => {
+    const m = mount(false, false, 2)
+    const { parent, own, children, part } = await splitThrough(m, false)
+    for (const child of children) {
+      const member = m.host.executor.list().find(b => b.ticketId === child)?.member
+      expect(m.host.report(member!, { state: 'ready', summary: 'done' }, child)).toMatchObject({ ok: true })
+      await m.settle()
+      m.time.now += END_RECEIPT_GRACE_MS + 1_000
+      await m.settle()
+    }
+    m.time.now += 3 * 24 * 60 * 60_000
+    const tick = (m.host as unknown as { stateRetentionTick: () => void }).stateRetentionTick.bind(m.host)
+    tick()
+    expect(m.host.store.tickets.get(parent)).toBeUndefined()
+    expect(m.host.reevaluate(part)).toEqual({ ok: false, code: 'splitPart', error: `this message is the host's copy of a request, made for one part of the split of ticket ${parent}; `
+      + `a part is not judged on its own: its work is in its own ticket ${own}, one part of that ticket` })
+    tick()
+    expect(m.host.reevaluate(part)).toMatchObject({ ok: false, code: 'unknownTrigger' })
   })
 
   it('refuses it for a part of the owner\'s own workbench request too (review of #1526, should-fix 2a)', async () => {

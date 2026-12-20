@@ -265,7 +265,7 @@ export function superagentFaceRefusalNext(code: string): string {
       return 'send text as a non-empty string of at most 20000 characters and retry'
     // Review of #1526 (should-fix 1): a split's part request is not judged on its own, so there is nothing to correct.
     case 'splitPart':
-      return 'nothing to resend: a split\'s part request is not judged on its own; follow the ticket the error names, where its work is'
+      return 'nothing to resend; follow the ticket the error names'
     case 'untrusted-origin':
       return 'send a signed, body-bound OriginClaim with the request (the host refuses an unbound or untrusted origin) and retry'
     default:

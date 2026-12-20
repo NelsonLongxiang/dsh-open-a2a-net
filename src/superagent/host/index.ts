@@ -7179,7 +7179,8 @@ export class SuperagentHost {
    * message whose sender already has its formal outcome is refused: its task is settled, and a later decision could not be
    * its outcome — the sender sends it again (design: superagent-reevaluate-note D1). A split's part request is refused
    * too (`splitPart`, #1519): it is the host's copy of a request that already has its ticket, the split's parent. A part
-   * is not judged on its own; its work is in that ticket, and the refusal names it.
+   * is not judged on its own: the refusal names the ticket where its work is, its own once the split went through, else
+   * the parent.
    * @param triggerId - the message's trigger id.
    * @returns queued false while an Eval still holds it.
    */
@@ -7192,8 +7193,14 @@ export class SuperagentHost {
       const origin = this.splitOriginOf(triggerId)
       // Review of #1526 (should-fix 1): judging the request again does nothing either. It already started that ticket, so
       // the engine ignores it at once (`startedTicket`): say where the part's work is instead.
-      return { ok: false, code: 'splitPart', error: `this message is the host's copy of ${origin === undefined ? 'a request' : `request ${origin}`}, made for one part of the split of ticket ${String(trigger.meta.splitOf)}; `
-        + `a part is not judged on its own: its work is in that ticket${origin === undefined ? ', which has left the team state' : ', which runs as one ticket when the split did not start'}` }
+      const parent = String(trigger.meta.splitOf)
+      // Review of #1535 (should-fix 2): once the split went through, the part's work is in its own ticket, which the parent
+      // lists; the parent only coordinates. A failed split has no parts, and its parent runs as one ticket.
+      const own = this.splits.children(parent).find(id => this.store.tickets.get(id)?.origin.triggerId === triggerId)
+      const where = own !== undefined ? `its work is in its own ticket ${own}, one part of that ticket`
+        : `its work is in that ticket${origin === undefined ? ', which has left the team state' : ', which runs as one ticket once the split\'s cleanup is confirmed'}`
+      return { ok: false, code: 'splitPart', error: `this message is the host's copy of ${origin === undefined ? 'a request' : `request ${origin}`}, made for one part of the split of ticket ${parent}; `
+        + `a part is not judged on its own: ${where}` }
     }
     const task = trigger.source === 'a2a' ? trigger.channel?.address.task : undefined
     if (task !== undefined && this.a2a.answered(task)) return { ok: false, code: 'answered', error: 'its sender already has the formal outcome of this A2A message; ask the sender to send it again' }
