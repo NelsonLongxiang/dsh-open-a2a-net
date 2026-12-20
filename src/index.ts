@@ -267,6 +267,7 @@ import { ambiguousCanvasNext, canvasOwnerFingerprint, splitCanvasOwner, homeCanv
 import { forwardReceiptBasis, teamReceiptBasis } from './direct-forward.ts'
 import { NudgeObservability } from './nudge-observability.ts'
 import { registerFace } from './faces/route-policy.ts'
+import { shortSessionId } from './session-short-id.ts'
 export { Config }
 export type { DelegateConfig } from './config.ts'
 
@@ -1782,10 +1783,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
    * 8th char), which collides as soon as several sessions are imported.
    */
   function id8(id: string): string {
-    const bare = id.replace(/^session-/, '')
-    const imported = bare.match(/^import-([0-9a-fA-F]+)/)
-    if (imported !== null) return `import-${imported[1]!.slice(0, 8)}`
-    return bare.slice(0, 8)
+    return shortSessionId(id)
   }
 
   /**

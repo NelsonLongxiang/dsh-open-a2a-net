@@ -48,6 +48,12 @@ describe('#334 durable member provenance',()=>{
   expect(restored.suspensionOf('ops',ref)).toHaveLength(2);expect(restored.membersOf('ops')).not.toContain(ref)
   expect(restored.ownerKeyOf(ref)).toBe(a);expect(restored.suspensionOf('ops','dsh/aaaaaaaa')).toEqual([])
  },FSYNC_TEST_TIMEOUT_MS)
+ it('confirms a handle to the bare session it names, an imported session too (#1554)',()=>{
+  for(const [handle,session] of [['dsh/aaaaaaaa','session-aaaaaaaa-0000-4000-8000-000000000001'],['dsh/import-5630a8ab','import-5630a8ab-0000-4000-8000-000000000005']] as const){
+   const s=new CanvasStore(fixture());s.create('ops');s.addMember('ops',handle)
+   expect(s.confirmMember('ops',handle,session,undefined,s.state().revision,null),handle).toMatchObject({ok:true})
+  }
+ },FSYNC_TEST_TIMEOUT_MS)
  it('keeps an already confirmed equivalent priority and rejects attempts to replace confirmed ownership',()=>{
   const path=fixture(),s=new CanvasStore(path),a=key(),ref=qualifiedSessionMember('dsh/aaaaaaaa',a)!;s.create('ops')
   s.addMember('ops',ref,undefined,{ownerKey:a});s.addMember('ops','session-other');s.addMember('ops','dsh/aaaaaaaa')

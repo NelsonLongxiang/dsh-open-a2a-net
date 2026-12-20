@@ -18,6 +18,7 @@
 
 import type { HealthProblem } from './health-reminders.ts'
 import type { WakeOverLimitPolicy } from '../../wake-guard.ts'
+import { shortSessionId } from '../../session-short-id.ts'
 
 const MIB = 1024 * 1024
 
@@ -239,7 +240,7 @@ export function sessionLogTotalOversizedDetail(reading: SessionLogHealthReading)
   const est = `~${String(reading.loadedEstimatedHeapMinMiB)}–${String(reading.loadedEstimatedHeapMaxMiB)} MiB（按 5.7×–8×）`
   const contributors = reading.topLoaded
     .slice(0, 3)
-    .map(e => `${e.id.slice(0, 8)}:${e.sizeMiB.toFixed(1)}MiB`)
+    .map(e => `${shortSessionId(e.id)}:${e.sizeMiB.toFixed(1)}MiB`)
     .join(', ')
   return `当前已加载 ${String(reading.loadedSessions)} 个会话压缩日志合计 ${reading.loadedLogMiB.toFixed(1)} MiB（预估堆占 ${est}，宿主 RSS ${reading.rssMiB.toFixed(0)} MiB）≥ 总量告警阈值 ${String(reading.totalWarnMiB)} MiB${contributors !== '' ? `；主要贡献：${contributors}` : ''}；建议分批轮换或交接最大的长活会话`
 }

@@ -65,6 +65,7 @@ import { resolveActionIdentity } from './action-identity.ts'
 import { credentialBindingFromIdentity, resolveCredentialBlockTarget, type CredentialCardBinding } from './tool-dispatch.ts'
 import { A2A_ROOT_TOOL_NAME, isRootGrantRefusedName } from './tool-manifest.ts'
 import { CLI_HANDLE_RE } from '../../cli-deposit.ts'
+import { shortSessionId } from '../../session-short-id.ts'
 import { FollowupAcceptanceUnknown } from '../../followup-admission.ts'
 import { MEMBER_ACCEPT_REFUSAL } from '../../member-accept.ts'
 import { armAutoApprove, CREDENTIAL_ACK_MINUTES_DEFAULT, DEFAULT_SETTINGS, WORKBENCH_CLI, WORKBENCH_OWNER, OBSERVER_OPEN_MAX, PROMPT_MAX, memberActor, memberOfActor, observerActor, observerOfActor, parseSettings, parseStoredSettings, policyEffects, policyVersion, teamPolicy, teamScope, type RemoteMember, type TeamSettings } from './policy.ts'
@@ -189,7 +190,9 @@ function workbenchRequestError(body: string, thread?: string): string | undefine
 const ROOT_RULE = 'root-dispatch'
 
 /** A session's name for the market (roster, receipt `by`): without the ` (<id8>)` the host adds for the router's cards; the seat carries the handle. */
-const plainName = (name: string | undefined): string | undefined => name?.replace(/ \([0-9a-f]{8}\)$/, '')
+const plainName = (name: string | undefined): string | undefined => name?.replace(/ \((?:import-)?[0-9a-f]{8}\)$/, '')
+/** The id8 a `<zone>/<id8>` handle ends with: 8 hex, or `import-` and 8 hex for an imported session (#1554). */
+const ID8_TAIL = /^(?:import-)?[0-9a-f]{8}$/i
 import type { SuperagentHostDeps, PersonMessage, WorkbenchVia } from './deps.ts'
 export * from './cards.ts'
 export type * from './deps.ts'
@@ -2459,7 +2462,7 @@ export class SuperagentHost {
   private localSeatHandle(member: string): string | undefined {
     if (isChildTeam(member) || this.settings.remoteMembers.some(row => row.ref === member)) return undefined
     const handle = this.d.handleOf?.(member), parts = handle?.split('/')
-    return parts?.length === 2 && /^[0-9a-f]{8}$/i.test(parts[1]!) ? handle : undefined
+    return parts?.length === 2 && ID8_TAIL.test(parts[1]!) ? handle : undefined
   }
 
   memberListLine(): string {
@@ -2477,7 +2480,7 @@ export class SuperagentHost {
   resolveMember(value: string): string | undefined {
     const wanted = value.trim().toLowerCase(), parts = wanted.split('/')
     // #921 handles are dispatch aliases, not aliases for the peer channel's shared selector.
-    if (parts.length === 2 && /^[0-9a-f]{8}$/i.test(parts[1]!)) {
+    if (parts.length === 2 && ID8_TAIL.test(parts[1]!)) {
       const matches = this.pool().filter(id => this.localSeatHandle(id)?.toLowerCase() === wanted)
       return matches.length === 1 ? matches[0] : undefined
     }
@@ -2490,8 +2493,7 @@ export class SuperagentHost {
       const short = id.replace(/^session-/, '')
       // Review of #1553 (B1): the short id the team label shows, so an imported member answers to `import-<8hex>` as well as
       // to its first eight characters; two imported members whose first eight characters agree are told apart by it.
-      const imported = /^import-([0-9a-fA-F]+)/.exec(short)
-      const labelShort = imported !== null ? `import-${imported[1]!.slice(0, 8)}` : short.slice(0, 8)
+      const labelShort = shortSessionId(id)
       // The raw name still matches, and so does the name as shown (the router only ever sees that one); two members that
       // read the same either way match together, so neither is picked. A name cleaned to nothing is reached by its id.
       const raw = this.memberName(id), shown = cleanName(raw)

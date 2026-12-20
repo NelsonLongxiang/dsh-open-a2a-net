@@ -1,6 +1,7 @@
 /** Pure membership projections: joined-local handles for remote organization members, canvas team indexes, mirror-frame members. */
 import type { RemoteTeamRow } from './federation'
 import type { SessionLite } from './world'
+import { shortSessionId } from './short-session-id'
 
 type HandleSession = Pick<SessionLite, 'id' | 'team' | 'joined' | 'memberRef'>
 
@@ -11,7 +12,7 @@ export function joinedLocalIdsByHandle(sessions: ReadonlyArray<HandleSession>, p
   for (const session of sessions) {
     if (session.joined !== true) continue
     const slash = session.team.lastIndexOf('/')
-    if (slash <= 0 || session.team.slice(slash + 1) !== session.id.replace(/^session-/, '').slice(0, 8)) continue
+    if (slash <= 0 || session.team.slice(slash + 1) !== shortSessionId(session.id)) continue
     const handle = session.team
     if (publishedHandles.has(handle) || ambiguous.has(handle)) continue
     if (localIds.has(handle)) {
@@ -33,7 +34,7 @@ export function remoteMemberBoardId(member: string, localIdsByHandle: ReadonlyMa
   if (localId !== undefined) return localId
   if (member.includes('/')) return `member-${member.replace(/[^a-z0-9-]/gi, '-')}`
   const peerZone = remoteTeams?.find(row => row.via === peerUrl)?.team.split('/')[0] ?? 'dsh'
-  return `member-${peerZone}-${member.replace(/^session-/, '').slice(0, 8)}`
+  return `member-${peerZone}-${shortSessionId(member)}`
 }
 
 /** Each member id → the canvas teams it sits in, with its position in that team's member order. */

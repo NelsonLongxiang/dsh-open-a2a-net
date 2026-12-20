@@ -45,6 +45,7 @@ import type {RecoveryBinding,RecoveryClaim} from '../request-recovery.ts'
 import { WIRE_ERROR_PAYLOAD_TOO_LARGE, withinRouteBodyCap } from '../transport-caps.ts'
 import { WakeBlockedError, wakeRefusalText } from '../wake-guard.ts'
 import { registerFace } from './route-policy.ts'
+import { shortSessionId } from '../session-short-id.ts'
 
 /**
  * #282 S1 (peer wire face): one concrete next step for each refusal the peer routes give
@@ -974,7 +975,7 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
               return
             }
             const senderCardOrg = claim.card.canvasOrg
-            const shortId = d.id8 ?? ((id: string) => id.replace(/^session-/, '').slice(0, 8))
+            const shortId = d.id8 ?? shortSessionId
             let verifiedRemoteMembers: readonly string[] | undefined
             const rawHandoffCanvas = typeof (body.handoff as { canvas?: unknown })?.canvas === 'string'
               ? (body.handoff as { canvas: string }).canvas

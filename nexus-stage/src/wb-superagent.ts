@@ -22,6 +22,7 @@ import { createDecisionsGroup, type DecisionsDeps } from './wb-decisions'
 import { createPairingsBanner, type PairingsDeps } from './wb-pairings'
 import { createAssistantCallsGroup, type AssistantCallsDeps } from './wb-assistant-calls'
 import { createAssistantScopeSection, type AssistantScopeDeps } from './wb-assistant-scope'
+import { shortSessionId } from './short-session-id'
 
 type Json = Record<string, unknown>
 
@@ -329,16 +330,7 @@ export interface SuperagentPane {
   focusDecision(cardId: string): void
 }
 
-/**
- * The short id the host shows a session (`id8`): the first 8 characters after `session-`, and for an imported session
- * `import-` and the first 8 hex of its id, so two imports are told apart and the label matches what the wake exclude
- * list takes (#1552).
- */
-export function shortSessionId(id: string): string {
-  const bare = id.replace(/^session-/, '')
-  const imported = /^import-([0-9a-fA-F]+)/.exec(bare)
-  return imported !== null ? `import-${imported[1]!.slice(0, 8)}` : bare.slice(0, 8)
-}
+export { shortSessionId }
 
 export function createSuperagentPane(deps: SuperagentPaneDeps): SuperagentPane {
   const root = el('section', 'wb-pane wb-sa')
