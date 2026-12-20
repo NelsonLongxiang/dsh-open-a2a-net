@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, render, screen } from '@testing-library/react'
-import { TeamHealthBanner, cleanName as clientCleanName } from '../../src/client/TeamHealthBanner.tsx'
+import { TeamHealthBanner, cleanName as clientCleanName, healthLine } from '../../src/client/TeamHealthBanner.tsx'
 import { cleanName as hostCleanName, NAME_MAX } from '../../src/superagent/host/health-reminders.ts'
 import { en, zh } from '../../src/client/locales.ts'
 
@@ -104,8 +104,17 @@ describe('the health banner', () => {
     serve([{ code: 'member-wake-held', team: 'ops', session: 'session-9b542ad3aaaa', name: 'open-a2a-net-开发 (9b542ad3)', detail: 'memory-budget' }])
     render(<TeamHealthBanner t={t} />)
     expect(await screen.findByText(/ops：Member session open-a2a-net-开发 \(9b542ad3\) was unloaded while idle, and waking it for work is held in the wake queue because host memory is over the wake budget \(memory-budget\)/)).toBeTruthy()
-    // #1524: it says the guard checks again, not that the member wakes.
-    expect(screen.getByText(/Once host memory falls the wake guard checks it again; a log too large to replay \(heap-expansion, log-too-large\) is still refused/)).toBeTruthy()
+    // #1524: it says the guard checks the wake again, not that the member wakes, and what to do about a large log.
+    // Review of #1533 (nit 3): the whole line, so no promise of a wake can be added or swapped in.
+    expect(healthLine({ code: 'member-wake-held', team: 'ops', session: 'session-9b542ad3aaaa', name: 'open-a2a-net-开发 (9b542ad3)', detail: 'memory-budget' }, t)).toBe('ops：Member session open-a2a-net-开发 (9b542ad3) was unloaded while idle, and waking it for work is held in the wake queue because host memory is over the wake budget (memory-budget), so its work may still be waiting for it. Once host memory falls, the wake guard checks the wake again: if the member\'s log is too large to replay (heap-expansion, log-too-large), the wake is still refused, so rotate the log first. You can also ask the router to reassign the work to a loaded member')
+  })
+  it('#1524: the zh banner for a held wake is the reminder card\'s text, so the two cannot drift apart', async () => {
+    const { problemText } = await import('../../src/superagent/host/health-reminders.ts')
+    const row = { code: 'member-wake-held', session: 'session-a', detail: 'memory-budget' }
+    const zhLine = zh['team.healthWakeHeld'].replaceAll('{session}', 'session-a').replaceAll('{detail}', 'memory-budget')
+    expect(zhLine).toBe(problemText(row as never))
+    expect(zhLine).not.toMatch(/自动接着唤醒/)
+    expect(zhLine).toContain('时仍会被拒，要先轮转它的日志')
   })
   it('says how many tickets are queued and what they wait for', async () => {
     serve([{ code: 'tickets-queued', team: 'ops', reason: 'member-busy', session: 'session-a0000000aaaa', count: 3, minutes: 90, title: 'R1 整改' }, { code: 'tickets-queued', team: 'ops', reason: 'no-repo-member', repo: 'acme/widgets', count: 1, minutes: 70, title: '修文档' }])
