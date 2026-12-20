@@ -94,10 +94,11 @@ export class SplitBook {
   /**
    * #990 P4: prune split records whose parent and children have all left the live store
    * (e.g. archived by state retention), and prune released cleanup journals whose parent and
-   * children are likewise gone. Fail-closed: unreleased cleanups and any split with at least
+   * children are likewise gone, and whose trigger is too: a released journal is what answers a
+   * repeat of its split call (#1008). Fail-closed: unreleased cleanups and any split with at least
    * one live ticket are never dropped.
    */
-  prune(keepTicketIds: ReadonlySet<string>): { readonly parentsRemoved: number; readonly cleanupsRemoved: number } {
+  prune(keepTicketIds: ReadonlySet<string>, liveTrigger: (triggerId: string) => boolean): { readonly parentsRemoved: number; readonly cleanupsRemoved: number } {
     let parentsRemoved = 0
     let cleanupsRemoved = 0
     for (const [parent, record] of Object.entries(this.parents)) {
@@ -106,7 +107,7 @@ export class SplitBook {
       parentsRemoved += 1
     }
     for (const [triggerId, entry] of Object.entries(this.cleanups)) {
-      if (!entry.released) continue
+      if (!entry.released || liveTrigger(triggerId)) continue
       if (keepTicketIds.has(entry.parent) || entry.children.some(child => keepTicketIds.has(child))) continue
       delete this.cleanups[triggerId]
       cleanupsRemoved += 1

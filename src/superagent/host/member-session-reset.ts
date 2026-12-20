@@ -1107,51 +1107,23 @@ export class MemberSessionResetRunner {
   }
 
   /**
-   * #990 P5: prune archived or excess retired sessions from `lastResetAtBySession` and `degradedSessions`
-   * without ever evicting active non-archived sessions still present in `keepSessions`. An archived session leaves the
-   * degraded latch too: should it be restored from the workspace archive, its next reset is tried once more. Above
-   * {@link RESET_SESSION_HISTORY_CAP}, the oldest resets (and the first latched) of the other sessions go first.
+   * #990 P5: keep the reset history within {@link RESET_SESSION_HISTORY_CAP} entries, dropping the oldest resets of the
+   * sessions that are not among this sweep's candidates. A sweep with no candidates drops nothing: a team whose canvas is
+   * briefly missing lists none. The per-session degraded latch is left alone: each entry also stopped every later sweep
+   * until the state file was cleared by hand, so it holds one session per such stop.
    */
-  pruneRetiredSessions(keepSessions?: ReadonlySet<string>): { readonly degradedRemoved: number; readonly lastResetRemoved: number } {
-    let degradedRemoved = 0
+  capResetHistory(keepSessions: ReadonlySet<string>): { readonly lastResetRemoved: number } {
     let lastResetRemoved = 0
-    const isArchived = (id: string): boolean => {
-      try { return this.deps.archived(id) === true } catch { return false }
-    }
-    for (const id of [...this.lastResetAtBySession.keys()]) {
-      if (isArchived(id)) {
-        this.lastResetAtBySession.delete(id)
-        lastResetRemoved += 1
-      }
-    }
-    for (const id of [...this.degradedSessions]) {
-      if (isArchived(id)) {
-        this.degradedSessions.delete(id)
-        degradedRemoved += 1
-      }
-    }
-    if (this.lastResetAtBySession.size > RESET_SESSION_HISTORY_CAP) {
-      const candidates = [...this.lastResetAtBySession.entries()]
-        .filter(([id]) => !(keepSessions?.has(id) ?? false))
-        .sort((a, b) => a[1] - b[1])
-      for (const [id] of candidates) {
+    if (this.lastResetAtBySession.size > RESET_SESSION_HISTORY_CAP && keepSessions.size > 0) {
+      const oldestFirst = [...this.lastResetAtBySession.entries()].filter(([id]) => !keepSessions.has(id)).sort((a, b) => a[1] - b[1])
+      for (const [id] of oldestFirst) {
         if (this.lastResetAtBySession.size <= RESET_SESSION_HISTORY_CAP) break
         this.lastResetAtBySession.delete(id)
         lastResetRemoved += 1
       }
     }
-    if (this.degradedSessions.size > RESET_SESSION_HISTORY_CAP) {
-      for (const id of [...this.degradedSessions]) {
-        if (this.degradedSessions.size <= RESET_SESSION_HISTORY_CAP) break
-        if (keepSessions?.has(id)) continue
-        this.degradedSessions.delete(id)
-        degradedRemoved += 1
-      }
-    }
-    if (degradedRemoved > 0 || lastResetRemoved > 0) {
-      this.persistState()
-    }
-    return { degradedRemoved, lastResetRemoved }
+    if (lastResetRemoved > 0) this.persistState()
+    return { lastResetRemoved }
   }
 
   private loadPersistedState(): void {
@@ -1331,7 +1303,7 @@ export class MemberSessionResetRunner {
       }
 
       const activeSessions = new Set(reading.candidates.map(c => c.sessionId))
-      this.pruneRetiredSessions(activeSessions)
+      this.capResetHistory(activeSessions)
 
       const target = reading.candidates.find(c => c.eligible && !this.degradedSessions.has(c.sessionId))
       if (target === undefined) {
@@ -1367,9 +1339,8 @@ export class MemberSessionResetRunner {
       }
 
       const resetAtMs = Date.parse(record.at)
-      this.lastResetAtBySession.delete(target.sessionId)
       this.lastResetAtBySession.set(target.sessionId, Number.isFinite(resetAtMs) ? resetAtMs : now())
-      this.pruneRetiredSessions(activeSessions)
+      this.capResetHistory(activeSessions)
       this.attemptsTotal += 1
       this.succeededTotal += 1
       this.lastAttempt = record
