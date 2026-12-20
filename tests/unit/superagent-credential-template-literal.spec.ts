@@ -295,3 +295,16 @@ describe('a span or a word that may be a command keeps its `..` from folding a f
     unresolvedFor('bash', { command: './cat < "/srv/My Files/../.ssh/id_rsa"' })
   })
 })
+
+describe('a list of files in a credential variable is judged file by file (#1543)', () => {
+  const pathsOf = (command: string, homeDir = '/home/u'): readonly string[] | undefined => credentialVerdict('bash', { command }, { homeDir }).paths?.['credential-file']
+  it('keys each file of the list by itself, so a `..` after a colon folds no file into another', () => {
+    expect(pathsOf('KUBECONFIG=/home/u/.ssh/id_rsa:/../x kubectl get pods')).toEqual(['/home/u/.ssh/id_rsa'])
+    expect(pathsOf('KUBECONFIG=/home/u/.ssh/id_ed25519:/../x kubectl get pods')).toEqual(['/home/u/.ssh/id_ed25519'])
+  })
+  it('finds the file wherever it stands in the list, and a single file keeps its key', () => {
+    expect(pathsOf('KUBECONFIG=/tmp/a:/home/u/.kube/config kubectl get pods')).toEqual(['/home/u/.kube/config'])
+    expect(pathsOf('KUBECONFIG=/home/u/.kube/config kubectl get pods')).toEqual(['/home/u/.kube/config'])
+    expect(pathsOf('KUBECONFIG=C:/Users/u/.kube/config kubectl get pods', 'C:/Users/u')).toEqual(['c:/Users/u/.kube/config'])
+  })
+})

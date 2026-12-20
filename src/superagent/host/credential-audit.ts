@@ -1416,7 +1416,9 @@ function shellInspect(command: string, kind: CredentialKind, depth = 0, opts?: C
         const assigned = /^([A-Za-z_][A-Za-z0-9_]*)=(.+)$/.exec(word)
         if (assigned === null) continue
         const value = unquoted(assigned[2]!)
-        if (CREDENTIAL_ENV.test(assigned[1]!) || (unknown && /[/~]|^\./.test(value))) recordMatch(value)
+        // #1543: a value such as KUBECONFIG's is a list of files joined by `:`, so each file is judged and folded on its own;
+        // the colon after a drive letter (`C:/…`) joins nothing.
+        if (CREDENTIAL_ENV.test(assigned[1]!) || (unknown && /[/~]|^\./.test(value))) for (const file of value.split(/(?<!^[A-Za-z]):/)) if (file !== '') recordMatch(file)
       }
       // `--key-file=f`, `--kubeconfig f`, `--netrc-file f`: the file the option points to is what the program reads.
       for (let i = 0; i < rest.length; i++) {
