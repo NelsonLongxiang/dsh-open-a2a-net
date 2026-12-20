@@ -641,6 +641,10 @@ function dedupPathOf(raw: string, homeDir: string): string | undefined {
   const cleaned = unwrapped(raw.trim()).replace(/\\/g, '/')
   if (cleaned === '' || cleaned.includes('$')) return undefined
   if (!(cleaned === '~' || cleaned.startsWith('~/') || cleaned.startsWith('/') || /^[A-Za-z]:\//.test(cleaned))) return undefined
+  // Text that holds a space or a shell separator may be a command read as one span, where a `..` folds its file name out
+  // (`/bin/cat /etc/app/a.key /../x` would read as `/bin/cat /etc/app/x`, as would the same command with `b.key`): such
+  // text with a `..` names no path it can be deduped on (review of #1506 at eebc82fa, S4).
+  if (/[\s<>|;()&`]/.test(cleaned) && /(?:^|\/)\.\.(?:\/|$)/.test(cleaned)) return undefined
   const norm = normalizeAuditPath(cleaned, homeDir)
   return norm !== '' && isAbsoluteNormalized(norm) ? norm : undefined
 }
@@ -672,7 +676,8 @@ function inspectPathsInText(text: string, kind: CredentialKind, homeDir: string,
     if (whole === '') continue
     // A quoted span or a template can hold a command (`cat /etc/app/server.key; echo done`) whose file name ends at a shell
     // separator, where the file rules see no end: the span then names a file it cannot resolve (review of 06e5d7cb, M1, S2).
-    if (!match(whole)) { if (bare === undefined && match(whole.replace(/[<>|;()]/g, ' '))) unresolved = true; continue }
+    // `&&` and a backtick end one too (review of #1506 at eebc82fa, S5).
+    if (!match(whole)) { if (bare === undefined && match(whole.replace(/[<>|;()&`]/g, ' '))) unresolved = true; continue }
     const eqVal = bare !== undefined && /^[A-Za-z0-9_-]+=/.test(whole) ? whole.slice(whole.indexOf('=') + 1) : whole
     const candidate = match(eqVal) ? eqVal : whole
     const key = dedupPathOf(candidate, homeDir)
@@ -1946,7 +1951,9 @@ export function callTarget(tool: string, args: unknown): string | undefined {
 
 /**
  * A template literal, `${…}` and all, so the backticks after one with `${…}` still pair with each other (review of #1506 at
- * 06e5d7cb, N5); unquoteLiteral reads no value from one with `${…}`.
+ * 06e5d7cb, N5); unquoteLiteral reads no value from one with `${…}`. The match ends at the first backtick inside `${…}`:
+ * a nested template, or one in a string, a regex or a comment there. A string written inside `${…}` is not read on its own,
+ * so a call it spells is judged on its own (review of #1513 at f3540205, S1, S2, N1).
  */
 const TEMPLATE_LITERAL = /`(?:[^`\\]|\\[^])*`/
 /** A string literal in program text: '…' or "…" on one line, or a template literal (one with `${…}` has no value). */
