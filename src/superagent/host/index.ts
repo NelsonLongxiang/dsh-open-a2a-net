@@ -7444,12 +7444,14 @@ export class SuperagentHost {
     // #1474: a credential read into a variable that goes only into the headers of requests to one place (credentialSource: a
     // shell command of one exact shape) counts on the card the same source and place raised in this session, for a day from
     // that card's raise, when it touches no kind that card's access did not: the card open, or closed as「知道了」by the
-    // owner or on the timeout. That card's words name the source and the place. A card decided otherwise, gone, withdrawn,
-    // superseded or full, or a day past its raise: judged as below, and a card raised then is the source's card.
+    // owner in person or on the timeout (sourceCardTakes). That card's words name the source and the place. A card decided
+    // otherwise, gone, withdrawn, superseded or full, or a day past its raise: judged as below, and a card raised then is the
+    // source's card. A「停掉」on this call's own key raises as before, as it does for a program's call (review of #1511, S2).
     const source = overCap || cardKinds.length === 0 ? undefined : credentialSource(auditedTool, auditedArgs)
     const sourceKey = source !== undefined ? `${session}|${source.source}|${source.to}` : undefined
     const sourced = sourceKey !== undefined ? this.credentialSourceCard.get(sourceKey) : undefined
-    if (sourced !== undefined && nowMs - sourced.at < CREDENTIAL_DEDUP_WINDOW_MS && cardKinds.every(kind => sourced.kinds.includes(kind)) && this.sourceCardTakes(sourced.card)) {
+    if (sourced !== undefined && nowMs - sourced.at < CREDENTIAL_DEDUP_WINDOW_MS && cardKinds.every(kind => sourced.kinds.includes(kind)) && this.sourceCardTakes(sourced.card)
+      && this.credentialChoice(this.credentialRepeat.get(repeatKey)?.card) !== CREDENTIAL_STOP) {
       let count = 0
       try {
         // The card's last line shows the latest access it took (masked); the write waits, so a burst is one write.
@@ -7536,7 +7538,7 @@ export class SuperagentHost {
       const who = this.displayName(session)
       const what = raiseKinds.map(kind => CREDENTIAL_KIND_TEXT[kind]).join('、')
       // #1474: the card a source raises says what its「知道了」covers (review of #1511, B3).
-      const sourceNote = source === undefined ? '' : `\n凭据来源：${source.label}；去处：${source.to}。同会话自本卡起 24 小时内，同一来源只放进请求头、发往同一去处、不涉及别的类别的访问都记在本卡，「知道了」也包括这些访问。`
+      const sourceNote = source === undefined ? '' : `\n凭据来源：${source.label}；去处：${source.to}。同会话自本卡起 24 小时内，同一来源只放进请求头、发往同一去处、不涉及别的类别的访问都记在本卡；属主本人选「知道了」或本卡超时自动关，也包括这些访问。`
       const out = this.decisions.propose({ source: 'health', by: `credential:${session}`, question: `${who} 的 ${auditedTool} 调用${overCap ? '过长未分析' : `触及${what}${outbound ? '，并带有向外发送的动作' : ''}`}（${at}）`, reason: `${nested ? '包装程序从字符串里切出的命令无法逐段分析（层数超过分析上限，或引号已无法还原），按全部命中记录。' : overCap ? `超过分析长度上限（${ANALYSIS_CAP} 字符），未逐段分析，按全部命中记录。` : ''}宿主只记录不拦截；命令预览（已遮蔽）：${preview}${sourceNote}`, at,
         observerTarget: { kind: 'credential-ack', supervised: session, optionIndex: 0, preview },
         credentialBinding,
@@ -7609,12 +7611,14 @@ export class SuperagentHost {
 
   /**
    * #1474: whether a credential source's card still takes that source's accesses: it is there, neither withdrawn nor
-   * superseded nor the full card, and open or closed as「知道了」, by the owner or by the host on the timeout.
+   * superseded nor the full card, and open or closed as「知道了」, by the owner in person or by the host on the timeout. An
+   * observer's or a delegate's「知道了」is not the owner's and takes nothing more: what the card takes is in its words, and
+   * an observer is shown its question, options and preview, not its words (review of #1511, S1).
    */
   private sourceCardTakes(id: string): boolean {
     const card = this.decisions.get(id)
     if (card === undefined || card.withdrawn !== undefined || card.supersededBy !== undefined || card.by.startsWith(CREDENTIAL_FULL_BY)) return false
-    return card.decided === undefined || this.credentialChoice(id) === '知道了' || hostAcknowledged(card)
+    return card.decided === undefined || (card.decided.by === undefined && this.credentialChoice(id) === '知道了') || hostAcknowledged(card)
   }
 
   /** The option the owner chose on a card, once it is decided. */

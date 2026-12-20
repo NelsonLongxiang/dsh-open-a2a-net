@@ -2061,8 +2061,11 @@ export function sendsProtected(tool: string, args: unknown): boolean {
 
 // ---- #1474 endpoint 1: one card per credential source ----
 
-/** #1474: a grep pattern that picks out lines by key name: `NAME`, `^NAME`, `NAME=` or `^NAME=`, or such names joined by `|`. */
-const KEY_PATTERN = /^\^?[A-Z][A-Z0-9_]*[A-Z0-9]=?(?:\\?\|\^?[A-Z][A-Z0-9_]*[A-Z0-9]=?)*$/
+/**
+ * #1474: a grep pattern that picks out lines by key name: `NAME`, `^NAME`, `NAME=` or `^NAME=`, or such names joined by `|`.
+ * A name has three characters or more, or two and its `=` (review of #1511, N3): two letters alone are in too many lines.
+ */
+const KEY_PATTERN = /^\^?(?:[A-Z][A-Z0-9_]+[A-Z0-9]=?|[A-Z][A-Z0-9]=)(?:\\?\|\^?(?:[A-Z][A-Z0-9_]+[A-Z0-9]=?|[A-Z][A-Z0-9]=))*$/
 /** #1474: how a program that reads the credential into the variable may be written: its options, and what its other words are. */
 interface SourceReader { readonly flags: RegExp; readonly valued: ReadonlySet<string>; readonly rest: 'pattern' | 'files' | 'sets' }
 const GREP_READER: SourceReader = { flags: /^-(?:[EFwxhs]+|m\d+)$/, valued: new Set(['-m', '-e']), rest: 'pattern' }
@@ -2078,8 +2081,80 @@ const SOURCE_READERS: ReadonlyMap<string, SourceReader> = new Map<string, Source
   ['cat', { flags: /(?!)/, valued: new Set(), rest: 'files' }],
   ['tr', { flags: /^-[ds]+$/, valued: new Set(), rest: 'sets' }],
 ])
-/** #1474: the programs that may take the response after the request: they filter what they are given. */
-const RESPONSE_FILTERS: ReadonlySet<string> = new Set(['head', 'tail', 'jq', 'grep', 'egrep', 'fgrep', 'cut', 'tr', 'wc', 'sort', 'uniq'])
+/**
+ * #1474: how a program that takes the response after the request may be written: it reads only what it is given and writes
+ * only to the pipe (review of #1511, B2). Its options are these, a valued one with its value as the next word; its other
+ * words are its pattern (one, unless given with -e), its character sets (tr) or one path of fields (jq, {@link JQ_PATH}),
+ * never a file: grep -r, sort -o, a uniq output file, jq's env, input_filename, --rawfile or -f would read or write one.
+ */
+interface ResponseFilter { readonly flags: RegExp; readonly valued?: ReadonlySet<string>; readonly rest: 'none' | 'pattern' | 'sets' | 'path' }
+const GREP_FILTER: ResponseFilter = { flags: /^-(?:[EFchiosvwx]+|m\d+)$/, valued: new Set(['-m', '-e']), rest: 'pattern' }
+const HEAD_FILTER: ResponseFilter = { flags: /^-(?:\d+|[nc]\d+)$/, valued: new Set(['-n', '-c']), rest: 'none' }
+const RESPONSE_FILTERS: ReadonlyMap<string, ResponseFilter> = new Map<string, ResponseFilter>([
+  ['head', HEAD_FILTER], ['tail', HEAD_FILTER], ['grep', GREP_FILTER], ['egrep', GREP_FILTER], ['fgrep', GREP_FILTER],
+  ['cut', { flags: /^-(?:d.|[bcf][\d,-]+|s)$/, valued: new Set(['-d', '-b', '-c', '-f']), rest: 'none' }],
+  ['tr', { flags: /^-[cds]+$/, rest: 'sets' }],
+  ['wc', { flags: /^-[clmw]+$/, rest: 'none' }],
+  ['sort', { flags: /^-(?:[bfnruV]+|k[\w.,]+|t.)$/, valued: new Set(['-k', '-t']), rest: 'none' }],
+  ['uniq', { flags: /^-[cdiu]+$/, rest: 'none' }],
+  ['jq', { flags: /^-r$/, rest: 'path' }],
+])
+/** #1474: the jq program a filter may give: a path of field names and array indexes (`.`, `.data[0].id`, `.items[]`). */
+const JQ_PATH = /^\.(?:[A-Za-z_][A-Za-z0-9_]*)?(?:\[\d*\]|\.[A-Za-z_][A-Za-z0-9_]*)*$/
+/** #1474: whether a filter's words after its name are written as {@link RESPONSE_FILTERS} has that filter. */
+function readsOnlyInput(filter: ResponseFilter, w: readonly string[]): boolean {
+  let given = false, operands = 0
+  for (let j = 1; j < w.length; j++) {
+    const item = w[j]!
+    if (filter.valued?.has(item) === true) {
+      if (w[++j] === undefined) return false
+      given ||= item === '-e'
+      continue
+    }
+    if (filter.flags.test(item)) continue
+    if (item.startsWith('-')) return false
+    operands += 1
+    const fits = filter.rest === 'pattern' ? !given && operands === 1 : filter.rest === 'sets' ? operands <= 2 : filter.rest === 'path' ? operands === 1 && JQ_PATH.test(item) : false
+    if (!fits) return false
+  }
+  return true
+}
+/**
+ * #1474 (review of #1511, B2): names the variable may not have. `NAME=` on a name the shell exports changes it for every
+ * program the command runs, so a name of the environment the host's shell tool gives the shell (the host's own, NO_COLOR,
+ * TERM, PAGER and GIT_PAGER, which the tool sets, and DSH_ names) is out, and so are names bash or these programs act on
+ * when set: a locale name makes bash print the value it cannot use, a proxy name turns curl to the proxy.
+ */
+const SHELL_NAMES = /^(?:HOME|PATH|USER|LOGNAME|SHELL|PWD|OLDPWD|TMPDIR|TZ|IFS|PS[0-4]|ENV|CDPATH|GLOBIGNORE|HIST\w*|HOSTFILE|MAIL\w*|OPTERR|OPTIND|TMOUT|FUNCNEST|COLUMNS|LINES|POSIXLY_CORRECT|TEXTDOMAIN(?:DIR)?|LANG|LANGUAGE|LC_\w+|NO_COLOR|TERM|PAGER|GIT_PAGER|(?:BASH|DSH_|CURL|SSL|XDG_|JQ_|GREP_|LD_|DYLD_)\w*)$|proxy/i
+/**
+ * #1474 (review of #1511, B1): whether bash runs `text` as {@link words} reads it, with nothing to expand but the `$` uses:
+ * no brace or pathname expansion (`{ } * ? [ ]` outside quotes), no backslash bash takes off (one outside quotes; in double
+ * quotes one before `$`, a backtick, `"`, `\` or a line break), no `$'…'` or `$"…"`. `${NAME}` is a use; single-quoted
+ * text is as written.
+ */
+function shellLiteral(text: string): boolean {
+  let quote: string | undefined
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!
+    if (quote === "'") { if (ch === "'") quote = undefined; continue }
+    if (quote === '"') {
+      if (ch === '"') quote = undefined
+      else if (ch === '\\' && /[$`"\\\n]/.test(text[i + 1] ?? '')) return false
+      continue
+    }
+    if (ch === "'" || ch === '"') { quote = ch; continue }
+    if (ch === '$') {
+      NAME_USE.lastIndex = i
+      const use = NAME_USE.exec(text)
+      if (use !== null) { i += use[0].length - 1; continue }
+      if (text[i + 1] === "'" || text[i + 1] === '"') return false
+      continue
+    }
+    if (/[{}*?[\]\\]/.test(ch)) return false
+  }
+  return quote === undefined
+}
+const NAME_USE = /\$\{[A-Za-z_][A-Za-z0-9_]*\}/y
 /**
  * #1474: how the request may be written: `curl`, the variable only in header values, and besides the headers only options
  * that keep the request to the place its URLs name and show none of it. Any other option (a proxy, `--connect-to`,
@@ -2099,36 +2174,39 @@ export interface CredentialSource { readonly source: string; readonly to: string
 /**
  * #1474: where the credential a shell command uses comes from and where it goes, when the command is exactly this shape and
  * nothing more (review of #1511, B1, B2):
- * - first, one `NAME=$(…)` or `NAME="$(…)"`, not exported, that reads one credential file with the programs and options
- *   {@link SOURCE_READERS} lists, picks out lines by key name with grep, and holds no `$`;
+ * - first, one `NAME=$(…)` or `NAME="$(…)"`, not exported, on a name the shell does not have ({@link SHELL_NAMES}, the
+ *   environment), that reads one credential file with the programs and options {@link SOURCE_READERS} lists, picks out
+ *   lines by key name with grep, and holds no `$`;
  * - then one or more requests, `curl` as written, each using the variable only in header values (literal text and the one
- *   `$NAME` or `${NAME}`), with only the options {@link CURL_FLAGS} and {@link CURL_VALUED} list, and URLs of one place;
- * - then, optionally, filters of the response ({@link RESPONSE_FILTERS}) with no `$`.
+ *   `$NAME` or `${NAME}`), with only the options {@link CURL_FLAGS} and {@link CURL_VALUED} list, no header or format from
+ *   a file (`@…`), and URLs of one place;
+ * - then, optionally, filters of the response that read only what they are given ({@link RESPONSE_FILTERS}), with no `$`.
+ * Each reading, request and filter is as bash runs it ({@link shellLiteral}; review of #1511 r2, B1).
  * No backticks, process substitutions, heredocs, groups, functions, builtins or other statements, and no redirection but to
  * /dev/null; the rest of the command, its header values aside, touches no credential. `source` names the file (absolute or
  * under ~; a relative one with the call's directory as written, `rel:`) and the key names; `to` is the requests' origin;
  * `label` is how the card names the source. Anything else, a `run_code` program included, is undefined: the call is
  * judged as before.
  */
-export function credentialSource(tool: string, args: unknown, opts?: { readonly homeDir?: string }): CredentialSource | undefined {
+export function credentialSource(tool: string, args: unknown, opts?: { readonly homeDir?: string; readonly env?: Readonly<Record<string, string | undefined>> }): CredentialSource | undefined {
   if (!SHELL_TOOLS.has(tool)) return undefined
   try {
     const command = field(args, ['command', 'CommandLine'])
-    return command === undefined ? undefined : commandSource(command, field(args, ['workdir', 'cwd', 'Cwd']), opts?.homeDir ?? homedir())
+    return command === undefined ? undefined : commandSource(command, field(args, ['workdir', 'cwd', 'Cwd']), opts?.homeDir ?? homedir(), opts?.env ?? process.env)
   } catch {
     // A command the walk cannot read is judged as before.
     return undefined
   }
 }
 
-function commandSource(command: string, directory: string | undefined, homeDir: string): CredentialSource | undefined {
+function commandSource(command: string, directory: string | undefined, homeDir: string, env: Readonly<Record<string, string | undefined>>): CredentialSource | undefined {
   if (withoutHeredocs(command) !== command || /`|[<>]\(/.test(command)) return undefined
   const parts = segments(command).map(part => part.trim()).filter(part => part !== '')
   // The variable: the first statement, one word.
   const first = redirections(parts[0] ?? '')
   const assignment = words(first.command)
   const head = assignment.length === 1 && first.targets.length === 0 ? /^([A-Za-z_][A-Za-z0-9_]*)=\$\(/.exec(assignment[0]!) : null
-  if (head === null || /proxy/i.test(head[1]!) || endOfSub(assignment[0]!, head[0].length) !== assignment[0]!.length - 1) return undefined
+  if (head === null || SHELL_NAMES.test(head[1]!) || Object.prototype.hasOwnProperty.call(env, head[1]!) || endOfSub(assignment[0]!, head[0].length) !== assignment[0]!.length - 1) return undefined
   const name = head[1]!
   const body = assignment[0]!.slice(head[0].length, -1)
   if (body.includes('$')) return undefined
@@ -2141,6 +2219,7 @@ function commandSource(command: string, directory: string | undefined, homeDir: 
     return true
   }
   for (const stage of segments(body).map(part => part.trim()).filter(part => part !== '')) {
+    if (!shellLiteral(stage)) return undefined
     const split = redirections(stage)
     const w = words(split.command)
     const reader = SOURCE_READERS.get(w[0] ?? '')
@@ -2177,11 +2256,13 @@ function commandSource(command: string, directory: string | undefined, homeDir: 
   const origins = new Set<string>()
   let requests = 0
   for (const part of parts.slice(1)) {
+    if (!shellLiteral(part)) return undefined
     const split = redirections(part)
     const w = words(split.command)
     if (w.length === 0 || split.targets.some(target => target !== '/dev/null')) return undefined
     if (w[0] !== 'curl') {
-      if (requests === 0 || !RESPONSE_FILTERS.has(w[0]!) || part.includes('$')) return undefined
+      const filter = RESPONSE_FILTERS.get(w[0]!)
+      if (requests === 0 || filter === undefined || part.includes('$') || !readsOnlyInput(filter, w)) return undefined
       recheck.push(part)
       continue
     }
@@ -2192,7 +2273,8 @@ function commandSource(command: string, directory: string | undefined, homeDir: 
       const item = w[j]!
       if (CURL_HEADER.has(item)) {
         const value = w[++j]
-        if (value === undefined) return undefined
+        // `@file` reads the headers from a file; `@$T` opens the credential as one and names it in the error (r2, B2).
+        if (value === undefined || value.startsWith('@')) return undefined
         if (uses(value) === 0) { own.push(item, value); continue }
         // `\$T` sends the text `$T`, not the credential: that is no use of it.
         if (value.includes('\\')) return undefined
@@ -2202,11 +2284,13 @@ function commandSource(command: string, directory: string | undefined, homeDir: 
       if (CURL_FLAGS.test(item)) { own.push(item); continue }
       if (CURL_VALUED.has(item)) {
         const value = w[++j]
-        if (value === undefined) return undefined
+        // `-w @file` prints the file as the format (r2, B2).
+        if (value === undefined || ((item === '-w' || item === '--write-out') && value.startsWith('@'))) return undefined
         own.push(item, value)
         continue
       }
-      if (!/^https?:\/\/[^\s{}[\]]+$/i.test(item)) return undefined
+      // A backslash, quoted or not: Node's URL reads it as `/`, curl as part of a user name (r2, B1).
+      if (!/^https?:\/\/[^\s{}[\]\\]+$/i.test(item)) return undefined
       let url: URL
       try { url = new URL(item) } catch { return undefined }
       // A user or password in the URL is a credential of the command's own.
