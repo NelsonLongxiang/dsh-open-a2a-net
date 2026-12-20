@@ -8,6 +8,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { mkdirSync, truncateSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
+import { isWakeExcludedSession } from '../../src/config.ts'
 import { getHeapStatistics } from 'node:v8'
 import { Context, Service } from '@deepseek-ai/cordis'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
@@ -161,6 +162,24 @@ async function createHost(home: string, overrides: Partial<Config> = {}) {
 }
 
 describe('#990 wake-guard pure admission & WakeCoordinator', () => {
+  it('matches the short id the plugin shows for a session- or import- id, as the team health does (#1540)', () => {
+    const id = 'session-b1111111bbbb2222'
+    expect(isSessionWakeExcluded(id, ['b1111111'])).toBe(true)
+    expect(isSessionWakeExcluded(id, ['  B1111111 '])).toBe(true)
+    expect(isSessionWakeExcluded(id, ['bbbb2222', 'sessionb'])).toBe(false)
+    const imported = 'session-import-0123abcdef99'
+    expect(isSessionWakeExcluded(imported, ['import-0123abcd'])).toBe(true)
+    expect(isSessionWakeExcluded(imported, ['0123abcd'])).toBe(true)
+    for (const [session, entry] of [[id, 'b1111111'], [imported, 'import-0123abcd'], ['2d98ac34-1111-4222-8333-444444444444', '2d98ac34'], [id, 'deadbeef']] as const) {
+      expect(isWakeExcludedSession(session, [entry])).toBe(isSessionWakeExcluded(session, [entry]))
+    }
+    // A member listed by its short id is not woken on any path.
+    for (const path of ['boot', 'reconcile', 'route'] as const) {
+      expect(checkWakeAdmission({ sessionId: id, path, config: { excludeSessions: ['b1111111'] }, logSizeBytes: 1 * MIB, rssBytes: 100 * MIB }))
+        .toMatchObject({ allow: false, reason: 'excluded', action: 'skip' })
+    }
+  })
+
   it('matches per-session exclude by exact full ID or 8-hex short prefix', () => {
     const id = '2d98ac34-1111-4222-8333-444444444444'
     expect(isSessionWakeExcluded(id, [])).toBe(false)

@@ -220,7 +220,7 @@ a2a-net pi install                            # 把 a2a-seat 扩展复制到 ~/.
 | `wakePrewarmQuietMs` | `5000` | 前台静默窗口：窗口内有唤醒/路由需求（或有出站路由在途）则推迟下一步预热；`0` 关闭时间窗，但有出站路由在途时仍会让路。对账循环（`wakeReconcile`）也按此窗口让路，每轮最多让路 5 次。 |
 | `wakeBootStaggerMs` | `3000` | 启动预热串行唤醒之间的停顿（压住重启后的日志解码饱和；路由唤醒不排此队）。 |
 | `wakeReconcile` | `true` | 持续的期望态对账：每个 tick 重新推导到期的冷加入意图，每轮唤醒一个（覆盖启动后漂移、唤醒失败、晚挂载的网关）。由 `wakeReconcileIntervalMs`（`60000`）、`wakeReconcileBackoffBaseMs`（`5000`）、`wakeReconcileMaxBackoffMs`（`600000`）调节。 |
-| `wakeExcludeSessions` | `[]` | #990 / #1410 逐席唤醒排除名单（完整会话 ID 或精确 8 位十六进制短 ID）。名单中的席位在 `wakeJoinedOnBoot`、`wakeReconcile` 与按需路由唤醒中一律跳过，且不会触发 Superagent `router-not-loaded` / `member-not-loaded` 健康提醒卡；为空时默认行为不变。 |
+| `wakeExcludeSessions` | `[]` | #990 / #1410 逐席唤醒排除名单（完整会话 ID，或插件显示的短 ID：`session-` 之后的 8 位十六进制；导入的会话写 `import-<8 位十六进制>`）。名单中的席位在 `wakeJoinedOnBoot`、`wakeReconcile` 与按需路由唤醒中一律跳过，且不会触发 Superagent `router-not-loaded` / `member-not-loaded` 健康提醒卡；为空时默认行为不变。 |
 | `sessionLogWarnMiB` | `50` | #990 只读单会话压缩日志体积告警阈值（MiB，`0` 表示关闭）。未归档且活跃/已加载的团队总工/成员会话达到该阈值（或因 `wakeMaxLogMiB` 的 `skip`/`defer` 策略阻止/延后自动唤醒）时在 Superagent 健康体检、提醒卡与横幅上报 `session-log-oversized`（并抑制误导性的 `not-loaded`「打开即可」提醒），同时在 `NodeOps.status()`、`a2a-net user node status` 与 `/__dsh_a2a/state` 的 `sessionLogs` 中展示（仅 `statSync` 元数据，不读日志正文；已归档或超过 7 天未写入的冷会话不误报）。 |
 | `sessionLogTotalWarnMiB` | `100` | #990 只读已加载会话压缩日志总量告警阈值（MiB，`0` 表示关闭）。当宿主上全部已加载会话的压缩日志合计达到该阈值时上报 `session-log-total-oversized`（兜住多个中型长活会话叠加推高堆内存、但单会话未达 `sessionLogWarnMiB` 的场景）。 |
 | `wakeMaxLogMiB` | `50` | 会话磁盘日志体积上限（MiB）。超过上限时适用 `wakeOverLimitPolicy`。设为 `0` 关闭体积检查。 |

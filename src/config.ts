@@ -5,7 +5,7 @@ import s from '@deepseek-ai/schemastery'
 import { TASK_STALE_TTL_MS } from './task-ledger.ts'
 import { DEFAULT_TARGET_QUEUE_CAP } from './queue-guard.ts'
 import type { SettlementMode } from './task-auth.ts'
-import { computeDefaultWakeMemoryBudgetMiB, type WakeOverLimitPolicy } from './wake-guard.ts'
+import { computeDefaultWakeMemoryBudgetMiB, isSessionWakeExcluded, type WakeOverLimitPolicy } from './wake-guard.ts'
 
 const defaultWakeMemoryBudgetMiB = computeDefaultWakeMemoryBudgetMiB(totalmem(), getHeapStatistics().heap_size_limit)
 
@@ -547,36 +547,10 @@ export function legacyTeamScopeKeys(raw: unknown): string[] {
   return (['teamScopeRouting', 'teamScopeInfo'] as const).filter((k) => o[k] !== undefined)
 }
 
-const WAKE_EXCLUDE_SHORT_HEX_RE = /^[0-9a-f]{8}$/i
-const WAKE_EXCLUDE_IMPORT_HEX_RE = /^import-[0-9a-f]{8}$/i
-
-function wakeExcludeShortIds(sessionId: string): readonly string[] {
-  const bare = sessionId.replace(/^session-/, '')
-  const imported = bare.match(/^import-([0-9a-fA-F]+)/)
-  const out: string[] = []
-  if (imported !== null) {
-    const short = imported[1]!.slice(0, 8).toLowerCase()
-    out.push(short, `import-${short}`)
-  }
-  const bareHex = bare.replace(/[^a-zA-Z0-9]/g, '').slice(0, 8).toLowerCase()
-  if (bareHex !== '') out.push(bareHex)
-  const rawHex = sessionId.replace(/[^a-zA-Z0-9]/g, '').slice(0, 8).toLowerCase()
-  if (rawHex !== '' && rawHex !== bareHex) out.push(rawHex)
-  return out
-}
-
 /**
- * #1410: whether `sessionId` matches `wakeExcludeSessions` (exact full session ID, 8-hex short ID, or `import-<8hex>`).
+ * #1410: whether `sessionId` matches `wakeExcludeSessions` (exact full session ID, 8-hex short ID, or `import-<8hex>`), as
+ * the wake guard answers it (#1540).
  */
 export function isWakeExcludedSession(sessionId: string, excludeSessions: readonly string[] | undefined): boolean {
-  if (excludeSessions === undefined || excludeSessions.length === 0) return false
-  const shorts = wakeExcludeShortIds(sessionId)
-  for (const raw of excludeSessions) {
-    if (typeof raw !== 'string') continue
-    const entry = raw.trim()
-    if (entry === '') continue
-    if (entry === sessionId) return true
-    if ((WAKE_EXCLUDE_SHORT_HEX_RE.test(entry) || WAKE_EXCLUDE_IMPORT_HEX_RE.test(entry)) && shorts.includes(entry.toLowerCase())) return true
-  }
-  return false
+  return isSessionWakeExcluded(sessionId, excludeSessions)
 }
