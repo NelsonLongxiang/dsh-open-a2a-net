@@ -9,6 +9,86 @@
 
 本节在发版前由发版 PR 补全；有不能漏的升级注意时先记在这里。
 
+## 0.8.12（正式版，发布为 GitHub Release）
+
+- 发布方式：同 0.8.11，只发 GitHub Release，包括附注标签、说明和 `npm pack` 的 tgz 附件，不发 npm。npm 的 `latest` 仍是 0.8.9，`preview` 仍是 0.8.10-hotfix.8。
+- 截点与发布：
+  - 发版 PR 以分支名 `next/0.8` 为基线。
+  - 合入后，在合并提交上打附注标签 `v0.8.12`，在该提交的干净检出上 `npm pack`，tgz 作为 Release 附件，Release 标为 Latest。
+  - tgz 的字节数、SHA-256 与 SHA-1 写在 Release 页面上。
+- 范围：`v0.8.11`（`b455b339`）之后合入 `next/0.8` 的 19 个 PR，用 `git log --first-parent v0.8.11..<截点>` 逐个核对。
+- 本次发布不含节点装版。
+
+### 升级注意
+
+- **空闲卸载多了两种要等的情况（#1569、#1570）**：0.8.11 默认开启的空闲成员卸载，下面两种成员现在留着不卸：
+  - 日志的回放估算（日志大小的 8 倍）本身就够到唤醒预算的成员，不论哪种策略都不卸载，和列在 `wakeExcludeSessions` 里、日志超过 `wakeMaxLogMiB` 的成员一样。这种成员会一直加载着；要让它能卸载，先轮转它的日志。
+  - 团队还在反复派给它的工单（还在排队，最后一张派单卡被它拒收）算作它手上的工作，等这张单派走或结束才卸载。这张单被总工或属主点名给另一名成员后，只算那名成员的，拒收的成员照常卸载（#1577）。
+- **回退到本版之前的宿主（#1576）**：结果已送达的多成员整合，在旧宿主上，总工重复整合时回 `integrationPending: false` 加 `integration-result-pending`；子单续开再报交付时，根单会出一行，记在报的那名成员名下、能评分（本版不出这行）。回退后出现这种行，用 skip 把它标掉；或者不要回退到本版之前。
+
+### 修复
+
+- #1561（#1542，#1546 第三轮评审跟进）：账本满了时，祖先读不出的冲突拆分算进最后一类（等保留期），拒绝原因和设计稿写明这一类；`report()` 读祖先出错时照常回 `deliverable-storage` 拒绝。用例补上这种拆分，评审时存活的三个变异都被抓到。
+- #1523（#1520，#1517 评审跟进）：凭据审计的 `..` 守卫从折叠路径的地方移到读整段文本的地方。
+  - 工具的目标（`read`、`write`、`edit`）、搜索工具的 `path` 和 `include`、笔记的 `files`、自由文本里的裸词这类单一路径，0.8.11 里带空白又含 `..` 时记为未解析；本版改回折叠 `..`，保留 24 小时去重键。
+  - 用 JS 转义写的空白（`\t`、`\x20`）不再绕过守卫；程序字符串里文件名紧挨转义（如源码里写的 `\n`）时，整段记为未解析。
+  - 代价都在多出卡的方向：引号串、模板串里含 `..` 的 Windows 路径，以及引号内以 `;` 或 `)` 结尾、又含 `..` 的路径，记为未解析，按 10 分钟间隔合并。
+- #1556（#1519，#1547、#1544 评审跟进）：处理已放开拆分日志的那一圈，每圈只读一次线程表，只处理已有评估接着的子单请求。只在排队的那种，等它的评估开始时由门决定，所以团队暂停时不会每圈都告警。忽略失败时，重复调用的回答写明请求已按一张票（父单）接下，子单请求由宿主稍后决定、不经过总工。子单被拒时，每一份都指名自己的票；父单被保留期归档后，回答照实说它已离开团队状态。
+- #1562（#1549）：整合结果落成交付行之后，子单又收到输入时，这一行不再因拆分版本变了而消失：子单仍是完成状态（如收到自动消息）时照常列出、能评分，重启后也一样；人发来的消息会重开子单，子单再完成之前这一行不列出。落成行之前的整合照旧：子单收到新输入就判为过时（`integration-stale`）。
+- #1569（#1525）：团队还在反复派给成员的工单（还在排队、最后一张派单卡被它拒收；成员已卸载、正被唤醒时的拒收也算）算作它手上的工作，空闲卸载和成员会话重置都等这张单派走或结束。此前属主刚打开的成员，可能赶在团队 30 秒一次的重试之前被下一轮巡检卸掉。
+- #1566（#1554，#1552 的后续）：各处短号统一成插件显示的那一种：`session-` 之后的前 8 个字符，导入会话是 `import-` 加它的前 8 位十六进制。此前几处按前 8 个字符取，导入会话都成了 `import-0`：已加入的导入会话映射不到规划板上的本地卡，两个导入的远端成员占同一张卡，导入成员不能按句柄派单，用导入会话确认画布来源时总被拒，日志总量告警里的网页会话显示成 `session-`。
+- #1563（#1537）：A2A 来的请求拆给多名成员时，路由席的整合结果照常作为正式结果发给请求方，不带交付物；此前发送时取交付物出错，回复重试 24 小时后被丢掉，请求方拿不到结果。交付表里的行照旧等 R5 的归属规则，不编造归属。
+- #1570（#1525，#1527 评审跟进）：单是日志估算的回放大小（日志的 8 倍）就达到唤醒预算的成员，不论哪种策略、`wakeMaxLogMiB` 填多少，都不再被空闲卸载：唤醒守卫对它的 `heap-expansion` 拒绝算作持续拒绝，和在排除名单里、日志超过上限一样处理。此前这种成员会被卸载，之后它的活怎么唤醒都不会成功。
+- #1567（#1565）：#1142 的压住多了一个放行条件：承办的队列（排队加插入）为 0 时，压住的输入合成一张发出；承办每读一次，不论这次读算不算认领，都重查一次。读不到队列时（成员已卸载，或是远端、Pi 成员），仍按认领判断。此前读不计入认领的承办（有过已消费的 run，或认领对不上 run），之后的输入会一直压着，直到重启宿主。
+- #1571（#1543 第一块）：凭据审计把 `xargs sh -c`、`xargs -I{} sh -c '{}'`、`find -exec sh -c '…{}…'`、`busybox sh`、`parallel`、进程替换 `>(sh)`、`<(…)` 也算作把看不见的文本交给 shell。命令里带受保护文件名时按调用计键，`..` 折叠不再把两条不同的命令并成一张卡。
+- #1573（#1558）：CLI 帮助和投递来源报错里引用的两份文档（`docs/design/superagent-pi-platform.md`、`docs/protocol/delivery-origin-auth.md`）随包发出；「随包文档」测试改为扫 `src/`、`cli/`、`cordis.patch.yml` 的全部非注释行。
+- #1572（#1543 第三块）：凭据审计读命令前的变量赋值（如 `KUBECONFIG`）时，整个值照旧当一条路径判、计键；值按 `:` 切出多段时，每段也各自判断、各自折叠 `..`，键取两者的并集；值开头盘符后的冒号（`C:/…`）不切。`<钥匙文件>:/../x` 这种写法不再把这个钥匙文件并进别的文件的键。
+- #1574（#1543 第二块）：凭据审计把写在选项值里的命令当成命令来判：git 的 `--exec`、`--upload-pack`、`--receive-pack`，git grep 的 `-O`、`--open-files-in-pager`，sort 的 `--compress-program`，ag 的 `--pager`。选项和值照旧留在程序的参数里，值另外当一条命令判：值里的命令读了钥匙文件就出卡；第一道关和外发判定也读这些值，名字紧跟 `;`、`|`、`&&` 时照样出卡，值里的发送算向外发送。值写在下一个词里的 git archive、sort 照旧按调用计键。
+- #1575（#1525 第 2 项、#1529 N6）：工作台团队页的每条健康问题都照宿主的说法显示。原来工作台只认得 4 种代码，其余 20 多种（如 `member-wake-held`、`session-log-oversized`）只显示裸代码；现在团队状态的健康行带着卡片用的那句话，工作台照着显示。宿主也补上了 `ticket-quiet`（用标题和分钟数，原来写的是「工单 <工单号> 很久没有动静」）和 `ticket-orphaned`（「没有持票席」，和 P0 卡一致）的说法；没有自己说法的代码，兜底写出代码和工单，不再说「很久没有动静」。
+- #1576（#1550，#1546 评审 PE1）：多名成员的子单经总工整合、结果送达以后，交付账本放掉这些声明占着的待定名额，声明留在整合记录里等 R5；此后同一根单再来的声明（子单续开再报）在对账时放掉，R5 之前不出行。此前这些声明要等保留期才离开，保留期关着时，整合过 50 个两成员拆分的团队就收不了带交付的 ready。总工收到的整合回答不变；冲突又已结算、没有整合的拆分仍留到保留期（PE3，见 #1550）。
+- #1560（#1555，#1547 评审的既有问题）：拆分清理放开后宿主自己忽略子单请求，这条决定记上 `audit: { by: 'host' }`，原因里不再带 `ignoredFromCard`（原来读起来像属主在卡上点的忽略）；总工或属主经决定工具做的忽略照旧带着。
+- #1577（#1565，#1567、#1569 评审跟进）：宿主读得到承办的队列时，压住的输入只看队列：席位正在跑，它下一回合的队列为 0 才发出，不为 0 就继续压（插入本回合的消息不算）；席位空闲时照常发出，输入卡会唤醒它，它按顺序把队列取完；读不到队列才看认领。此前队列不空时，一次别的认领（如席位自己的计划消息）也会放出下一张，上一张输入卡还排着。成员拒收的单被总工或属主点名给另一名成员后，不再算作拒收成员手上的工作，它可以照常空闲卸载。
+
+### 文档与测试
+
+- #1559（#1529，#1551 评审跟进）：随包发出的 PTC 设计稿（席位文案让读者来这里查原因）照代码写明入口怎么选包：有 `setRoot` 的宿主（DSH 0.3.0）用 registry，有 `setExecutor` 的（DSH 0.2.2）用 executor，旧版工具留在原生执行；写明两条路径等运行时各打什么警告（registry 打「waiting for a compatible provider」，executor 不打）。「随包文档」测试再核被引用的文档在仓里确实存在，`files` 里 `!` 开头的条目算作不发出。
+- #1568（#1564 评审跟进）：两份 README 里 `superagentIdleUnloadHours` 的说明照实写：填非整数时不卸载任何人；填 1–168 以外的数时，配置校验不通过，宿主不加载本插件。与 0.8.11 的说明一致。
+
+### 已知限制
+
+- 升级前已经被归档掉子单的分单父单不会自动恢复，仍停在未结。被归档的子单可以在 `<team>/archive/state-<日>.jsonl` 里读回（#1505）。
+- `run_code` 程序里，`${…}` 中出现反引号（嵌套模板串，或那里的字符串、正则、注释里的反引号）时，后面的模板串仍会配错；`${…}` 里写的字符串不单独读出，它拼出的调用单独出卡。两者都是多出卡的方向（#1513）。
+- `skip`、`defer` 策略下，成员的唤醒若又被挂起，挂起期间健康只报 `member-wake-held`；内存回落、守卫再查时才再报 `heap-expansion` 拒绝（#1524）。
+- 路由席到保留期满还没整合的拆分冲突，仍随父单归档离开，冲突记录不进归档；在这之前团队健康一直报着它（#1510 第 3 项，#1534）。拆分清理时子单停不下来、它的请求又已离开时，这条清理会一直留着；手动停掉那个子单，下一次归档就会收掉（#1514 评审）。
+- 卸载期间到达的路由找不到这名成员。助理的 `session prompt` 对已卸载成员回「未加载」，同伴消息被拒，都不会唤醒它（#1488 已知限制）。
+- 一轮派单里有多名成员拒收同一张工单时，只记最后一名：之前拒收的成员不算它手上的工作，仍可能赶在团队重试之前被空闲卸载（#1569 评审 N2）。
+- 各子单声明不一致、没有整合而正式结果已经结算的拆分，声明仍留在交付账本里，等保留期归档拆分才离开；保留期关着时一直占着待定名额（#1550 PE3）。
+- 宿主读不到承办队列的成员（远端成员、Pi 成员、已卸载的成员）仍按认领放行压住的输入：认领对不上的，之后的输入照旧压着（#1565）。
+- 席位处在维护阶段时（属主发 `/compact`，或席位加载时初始化），宿主读到它空闲，这期间到达的每条输入各发一张卡，不合成一张。维护结束后席位照常按顺序取走，输入不丢也不卡（#1577 复评应改）。
+- `a2a-net serve` 缺运行时包时打印的安装行是 `npm i @nelsonlongxiang/dsh-open-a2a-net@0.8.12 …`，npm 上没有这个版本：把第一个包换成 Release 的 tgz 路径，其余照抄。
+
+### 本版全部 PR（新到旧，共 19 个）
+
+- fix(superagent): a readable queue alone holds a member's next Input; a ticket kept for another member leaves the refuser (#1565) [#1577](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1577)
+- fix(superagent): the host's own ignore of a part request says the host made it (#1555) [#1560](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1560)
+- fix(superagent): a split whose result is out gives its delivery ledger slots back (#1550) [#1576](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1576)
+- fix(workbench): show every health problem in the host's own words (#1525) [#1575](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1575)
+- fix(credential-audit): judge a command given in an option's value as the command it is (#1543) [#1574](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1574)
+- fix(credential-audit): judge each file of a colon-separated credential variable on its own (#1543) [#1572](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1572)
+- fix(pack): ship the documents user-facing texts cite, and check every source text's citations (#1558) [#1573](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1573)
+- fix(credential-audit): count text that xargs, find, parallel, busybox and process substitution hand to a shell (#1543) [#1571](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1571)
+- fix(superagent): a held Input goes out once the member's queue is empty (#1565) [#1567](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1567)
+- fix(wake): a log whose own replay estimate reaches the wake budget is a lasting refusal (#1525) [#1570](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1570)
+- fix(superagent): send a mixed-member split's integrated result to its A2A requester (#1537) [#1563](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1563)
+- fix: one short session id everywhere, imported sessions included (#1554) [#1566](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1566)
+- fix(superagent): a ticket the team keeps offering a member is its work for idle unload (#1525) [#1569](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1569)
+- docs(readme): an out-of-range superagentIdleUnloadHours stops the plugin from loading [#1568](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1568)
+- docs(superagent): the shipped PTC note says how the entry picks its provider (#1529) [#1559](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1559)
+- fix(superagent): a projected integration's row stays listed after a part gets one more input (#1549) [#1562](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1562)
+- fix(superagent): a released split's pass reads its table once and leaves a queued part request to the gate (#1519) [#1556](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1556)
+- fix(superagent): guard a span's `..`, not one path's (#1520) [#1523](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1523)
+- fix(superagent): a full ledger names the splits whose ancestry cannot be read (#1542) [#1561](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1561)
+
 ## 0.8.11（正式版，发布为 GitHub Release）
 
 - 发布方式：同 0.8.10，只发 GitHub Release，包括附注标签、说明和 `npm pack` 的 tgz 附件，不发 npm。npm 的 `latest` 仍是 0.8.9，`preview` 仍是 0.8.10-hotfix.8。
