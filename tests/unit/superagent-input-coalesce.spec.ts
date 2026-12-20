@@ -79,6 +79,23 @@ describe('#1142 one untaken Input card per ticket in a member\'s queue', () => {
     expect(f.ticket().undelivered).toEqual([])
   })
 
+  it('a queue the host can read decides alone: a claim while the card still waits there sends nothing more (review of #1567, N1)', async () => {
+    let queued = 1
+    const f = await fixture({ queued: () => queued })
+    await f.followUp('first')
+    await f.followUp('second')
+    expect(f.inputCards()).toHaveLength(1)
+    // A new seat's read counts as its claim, here of its own plan message, while the first card still waits in its queue.
+    f.h.memberClaimed(M)
+    await settle()
+    expect(f.inputCards()).toHaveLength(1)
+    queued = 0
+    f.h.memberClaimed(M)
+    await vi.waitFor(() => expect(f.inputCards()).toHaveLength(2))
+    expect(f.inputCards()[1]).toContain('second')
+    expect(f.ticket().undelivered).toEqual([])
+  })
+
   it('five Inputs during one long turn: one card; once taken, the other four go out as a second card; all five recorded delivered', async () => {
     const f = await fixture()
     for (let i = 1; i <= 5; i++) await f.followUp(`follow-up ${String(i)}`)

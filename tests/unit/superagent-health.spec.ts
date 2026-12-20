@@ -307,6 +307,22 @@ describe('queued tickets beside a free member (#744 review R1)', () => {
     expect(workOf()).toBe(0)
     await m.h.stop()
   })
+  it('#1525: a ticket the router hands to another member, here a busy one, no longer counts for the member that refused it (review of #1569, N1)', async () => {
+    const three = { canvasTeam: (name: string) => name === 'team' ? { local: ['session-r', 'session-a', 'session-b'], remote: [] } : undefined }
+    const m = await team(new Set(['session-r', 'session-a', 'session-b']), () => true, (id, text) => !(id === 'session-a' && text.startsWith('[superagent assignment]')), id => id, three)
+    const workOf = (id: string): number | undefined => m.h.localMemberResetWorkloads('').find(r => r.sessionId === id)?.openTickets
+    const first = m.open()
+    await vi.waitFor(() => { expect(m.h.executor.bindingOf('session-b')?.ticketId).toBe(first) })
+    const second = m.open()
+    await vi.waitFor(() => { expect(m.h.executor.queued()).toEqual([expect.objectContaining({ ticketId: second, reason: 'delivery-refused', member: 'session-a' })]) })
+    expect(workOf('session-a')).toBe(1)
+    // The team now keeps it for B alone, who is busy with the first: A no longer holds it.
+    expect(m.h.assignTicket(second, 'session-b')).toMatchObject({ ok: true })
+    await vi.waitFor(() => { expect(m.h.executor.queued()).toEqual([expect.objectContaining({ ticketId: second, reason: 'member-busy', member: 'session-b' })]) })
+    expect(workOf('session-a')).toBe(0)
+    expect(workOf('session-b')).toBe(2)
+    await m.h.stop()
+  })
   it('names a ticket whose delivery to a free member keeps being refused, with the member', async () => {
     let attempts = 0
     const m = await team(new Set(['session-r', 'session-a']), () => true, (id, text) => { if (id === 'session-a' && text.startsWith('[superagent assignment]')) { attempts++; return false } return true })

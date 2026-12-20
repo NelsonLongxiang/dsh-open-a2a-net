@@ -476,9 +476,11 @@ export class MemberExecutor implements Executor {
   private closed = false
   private readonly deliverAgain = new Set<string>()
   /**
-   * #1142: the causal number of the last Input card sent to each Assignment. While the member has not claimed it (its last
-   * claim is causally older), new Inputs stay undelivered and go out as one card when it does, so a member's queue holds at
-   * most one untaken Input card per ticket. Memory only: after a restart the first Input goes out as before.
+   * #1142: the causal number of the last Input card sent to each Assignment. While that card may still wait in the member's
+   * queue, new Inputs stay undelivered and go out as one card once it is taken in, so a member's queue holds at most one
+   * untaken Input card per ticket. #1565: a queue the host can read decides alone (empty: taken in); one it cannot read,
+   * the member's claim (its last claim is causally older: not taken). Memory only: after a restart the first Input goes out
+   * as before.
    */
   private readonly inputSentSeq = new Map<string, number>()
   /**
@@ -893,9 +895,21 @@ export class MemberExecutor implements Executor {
     const named = Object.entries(this.ticketMembers).filter(([, m]) => m.named && m.member === member).map(([id]) => id)
     return [...new Set([...held, ...named])].filter(open)
   }
-  /** #1525: waiting tickets whose last card this member refused, a cold member's included: the team offers them to it again. */
+  /**
+   * #1525: waiting tickets whose last card this member refused, a cold member's included: the team offers them to it again.
+   * One kept for another member since (the router or the owner named it) goes to that member alone, as free() keeps it, so
+   * it no longer counts for this one (review of #1569, N1).
+   */
   offeredTo(member: string): string[] {
-    return this.waiting.filter(w => this.refused.get(w.assignmentId)?.member === member).map(w => w.ticketId)
+    const members = this.d.members()
+    return this.waiting.filter(w => {
+      if (this.refused.get(w.assignmentId)?.member !== member) return false
+      const held = this.ticketMembers[w.ticketId]
+      if (held === undefined) return true
+      const preferred = this.resolvePreferred(held.member, members)
+      if ((this.d.excluded?.(w.ticketId) ?? []).includes(preferred)) return true
+      return members.includes(preferred) ? preferred === member : !held.named
+    }).map(w => w.ticketId)
   }
   /** #1268: follow `move-seat` replacements only when `member` is absent from the active pool so live members are never hijacked. */
   private resolvePreferred(member: string, members: readonly string[] = this.d.members()): string {
@@ -2484,9 +2498,12 @@ export class MemberExecutor implements Executor {
       }
       if (this.closed || binding.card !== undefined || binding.deferredAssign === true || this.beingPrepared.has(assignment.id)) return
       // #1142: the last Input card is still in the member's queue: hold, and close the delivery chain as an empty pass would.
-      // #1565: an empty queue says the card was taken in, also when no read could be counted as the member's claim.
+      // #1565: a queue the host can read decides alone: empty, the card was taken in, also when no read could be counted as
+      // the member's claim; still waiting, a claim of something else (the seat's own plan message) sends nothing more.
+      // Only a queue it cannot read leaves it to the member's claim.
       const lastSent = this.inputSentSeq.get(assignment.id)
-      if (lastSent !== undefined && (this.claimSeq.get(binding.member) ?? 0) < lastSent && this.d.queuedFor?.(binding.member) !== 0) {
+      const queued = lastSent !== undefined ? this.d.queuedFor?.(binding.member) : undefined
+      if (lastSent !== undefined && (queued !== undefined ? queued !== 0 : (this.claimSeq.get(binding.member) ?? 0) < lastSent)) {
         const chain = this.chainSent.get(assignment.id)
         this.chainSent.delete(assignment.id)
         this.replayIdle(assignment.id, chain)
