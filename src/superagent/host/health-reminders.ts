@@ -182,13 +182,15 @@ export const problemText = (problem: HealthProblem): string =>
   : problem.code === 'member-not-loaded' ? `成员会话 ${whoOf(problem)} 没有加载，工单派不给它，打开这个会话即可`
   : problem.code === 'member-wake-refused' ? `成员会话 ${whoOf(problem)} 已空闲卸载，来活时唤醒失败（${problem.detail ?? ''}），它的活可能还在等。失败 10 分钟后的下一次交接会再试：内存类原因要等宿主内存回落，日志太大无法回放（heap-expansion、log-too-large）要先轮转它的日志；也可以请总工把活改派给已加载的成员`
   : problem.code === 'member-wake-held' ? `成员会话 ${whoOf(problem)} 已空闲卸载，来活时的唤醒因宿主内存超出唤醒预算（${problem.detail ?? ''}）挂在唤醒队列里，它的活可能还在等这次唤醒。宿主内存回落后唤醒守卫会再查一次，日志太大无法回放（heap-expansion、log-too-large）时仍会被拒，要先轮转它的日志；也可以请总工把活改派给已加载的成员`
+  : problem.code === 'ticket-orphaned' ? `工单「${problem.title ?? problem.ticketId ?? ''}」没有持票席：最近一次派单还在进行，却没有成员在做`
+  : problem.code === 'ticket-quiet' ? `工单「${problem.title ?? problem.ticketId ?? ''}」已经 ${String(problem.minutes ?? 0)} 分钟没有动静`
   : problem.code === 'tickets-queued' ? queuedText(problem, session => cleanName(problem.name) ?? session)
   : problem.code === 'session-wait-overdue' ? `成员会话 ${whoOf(problem)} 登记的等待已过期限（${problem.detail ?? ''}，已过 ${String(problem.minutes ?? 0)} 分钟），还没有被叫醒；工单「${problem.title ?? problem.ticketId ?? ''}」`
   : problem.code === 'session-orphan-stop' ? `成员会话 ${whoOf(problem)} 上一次停下是孤儿停（没做完，也没登记任何会叫它回来的东西）；工单「${problem.title ?? problem.ticketId ?? ''}」`
   : problem.code === 'session-no-selfcheck' ? `成员会话 ${whoOf(problem)} 持单 ${String(problem.minutes ?? 0)} 分钟，一条收尾自查记录都没有（可能出错、中断或没加载）；工单「${problem.title ?? problem.ticketId ?? ''}」`
   : problem.code === 'deliverable-conflict' ? `拆分工单「${problem.title ?? problem.ticketId ?? ''}」的各子单声明的交付在结果、收件方或成员上不一致（${problem.detail ?? ''}），要总工整合：总工用 superagent_reply 发最终结果（purpose 为 result，带这张工单的 ticket_id 和整合后的 deliverable）；各子单出自同一成员时，交付表记下整合后的交付`
     + (problem.archiveAt === undefined ? '' : `。父单结束满保留期（superagentStateKeepDays，默认 2 天）后会归档，约 ${problem.archiveAt.slice(0, 16).replace('T', ' ')} UTC 起，整合要在这之前做`)
-  : problem.ticketId !== undefined ? `工单 ${problem.ticketId} 很久没有动静`
+  : problem.ticketId !== undefined ? `问题 ${problem.code}（工单「${problem.title ?? problem.ticketId}」）`
   : `问题 ${problem.code}`
 
 /**

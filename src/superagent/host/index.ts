@@ -48,7 +48,7 @@ import { sessionLogHealthProblems } from './session-log-health.ts'
 import { orphanSubprocessDetail } from './orphan-subprocess.ts'
 import { recentScoreNotes } from './recent-scores.ts'
 import { DeliverableBook, DeliveryLedgerFull, parseDeliverable, type ReadyDelivery, type DeliverableInput, type DeliverableRow, type DeliveryIntegration, type PendingDelivery } from './deliverables.ts'
-import { HealthReminders, HEALTH_TICK_MS, HOLD_IGNORE_MS, HOLD_OTHER_MS, cleanName, type HealthHoldRow, type HealthProblem, type ReceiptUnsettledDedupRow } from './health-reminders.ts'
+import { HealthReminders, HEALTH_TICK_MS, HOLD_IGNORE_MS, HOLD_OTHER_MS, cleanName, problemText, type HealthHoldRow, type HealthProblem, type ReceiptUnsettledDedupRow } from './health-reminders.ts'
 import { selfCheckIdle } from '../idle-watch.ts'
 import { buildMemberToolsView, resolveExtraTools, unresolvedExtraToolHealth, type MemberToolsView, type UnresolvedExtraTool } from './extra-tools.ts'
 import { DecisionPush, PUSH_TICK_MS } from './decision-push.ts'
@@ -8797,7 +8797,8 @@ export class SuperagentHost {
     }
     let loaded: StoredMessage[] | undefined
     const messages = (): StoredMessage[] => { loaded ??= this.store.messages.list(); return loaded }
-    put('health', () => this.health(undefined, options.readOnlyHealth === true))
+    // Each problem in the words its card uses, so the workbench shows them as they are (#1525).
+    put('health', () => this.health(undefined, options.readOnlyHealth === true).map(problem => ({ ...problem, text: problemText(problem) })))
       // Design Y1d/Y1e: what the installed ygl-trees can do, and this team's project and kb scope.
     put('ygl', () => ({ ...this.yglCaps(), ...(this.yglProject() !== undefined ? { project: this.yglProject() } : {}), ...(this.yglScope() !== undefined ? { scope: this.yglScope() } : {}) }))
     put('settings', () => this.settings)
