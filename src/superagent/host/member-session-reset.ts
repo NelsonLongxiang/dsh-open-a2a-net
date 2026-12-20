@@ -1065,6 +1065,9 @@ export type MemberSessionResetSweepResult =
   | { readonly ran: false; readonly outcome: 'skipped' | 'idle' | 'degraded-stopped'; readonly reason: string }
   | { readonly ran: true; readonly outcome: 'succeeded' | 'degraded'; readonly record: MemberSessionResetRecord }
 
+/** #990 P5: upper bound on per-session reset history entries kept in memory and persisted state. */
+export const RESET_SESSION_HISTORY_CAP = 512
+
 /**
  * #990 Slice 2 runner: executes at most one eligible member-session reset per sweep with single-flight locking,
  * per-session cooldown tracking, and persistent state across process restarts.
@@ -1093,6 +1096,34 @@ export class MemberSessionResetRunner {
 
   isSessionDegraded(sessionId: string): boolean {
     return this.degradedSessions.has(sessionId)
+  }
+
+  /** #990 P5: read-only sizes of per-session tracking structures. */
+  inMemoryCacheSizes(): { readonly degradedSessions: number; readonly lastResetAtBySession: number } {
+    return {
+      degradedSessions: this.degradedSessions.size,
+      lastResetAtBySession: this.lastResetAtBySession.size,
+    }
+  }
+
+  /**
+   * #990 P5: keep the reset history within {@link RESET_SESSION_HISTORY_CAP} entries, dropping the oldest resets of the
+   * sessions that are not among this sweep's candidates. A sweep with no candidates drops nothing: a team whose canvas is
+   * briefly missing lists none. The per-session degraded latch is left alone: each entry also stopped every later sweep
+   * until the state file was cleared by hand, so it holds one session per such stop.
+   */
+  capResetHistory(keepSessions: ReadonlySet<string>): { readonly lastResetRemoved: number } {
+    let lastResetRemoved = 0
+    if (this.lastResetAtBySession.size > RESET_SESSION_HISTORY_CAP && keepSessions.size > 0) {
+      const oldestFirst = [...this.lastResetAtBySession.entries()].filter(([id]) => !keepSessions.has(id)).sort((a, b) => a[1] - b[1])
+      for (const [id] of oldestFirst) {
+        if (this.lastResetAtBySession.size <= RESET_SESSION_HISTORY_CAP) break
+        this.lastResetAtBySession.delete(id)
+        lastResetRemoved += 1
+      }
+    }
+    if (lastResetRemoved > 0) this.persistState()
+    return { lastResetRemoved }
   }
 
   private loadPersistedState(): void {
@@ -1271,6 +1302,9 @@ export class MemberSessionResetRunner {
         }))
       }
 
+      const activeSessions = new Set(reading.candidates.map(c => c.sessionId))
+      this.capResetHistory(activeSessions)
+
       const target = reading.candidates.find(c => c.eligible && !this.degradedSessions.has(c.sessionId))
       if (target === undefined) {
         return { ran: false, outcome: 'idle', reason: 'no-eligible-candidates' }
@@ -1306,6 +1340,7 @@ export class MemberSessionResetRunner {
 
       const resetAtMs = Date.parse(record.at)
       this.lastResetAtBySession.set(target.sessionId, Number.isFinite(resetAtMs) ? resetAtMs : now())
+      this.capResetHistory(activeSessions)
       this.attemptsTotal += 1
       this.succeededTotal += 1
       this.lastAttempt = record

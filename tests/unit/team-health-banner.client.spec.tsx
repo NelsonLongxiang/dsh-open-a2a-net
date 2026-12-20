@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, render, screen } from '@testing-library/react'
-import { TeamHealthBanner, cleanName as clientCleanName } from '../../src/client/TeamHealthBanner.tsx'
+import { TeamHealthBanner, cleanName as clientCleanName, healthLine } from '../../src/client/TeamHealthBanner.tsx'
 import { cleanName as hostCleanName, NAME_MAX } from '../../src/superagent/host/health-reminders.ts'
 import { en, zh } from '../../src/client/locales.ts'
 
@@ -94,6 +94,48 @@ describe('the health banner', () => {
     serve([{ code: 'router-turn-failed', team: 'ops', session: 'session-a0000000aaaa', detail: 'GoUsageLimitError: usage limit reached' }])
     render(<TeamHealthBanner t={t} />)
     expect(await screen.findByText(/ops：Router session a0000000's last turn failed \(GoUsageLimitError: usage limit reached\)/)).toBeTruthy()
+  })
+  it('#1502: says a member unloaded while idle whose wake failed, with the reason', async () => {
+    serve([{ code: 'member-wake-refused', team: 'ops', session: 'session-9b542ad3aaaa', name: 'open-a2a-net-开发 (9b542ad3)', detail: 'memory-budget' }])
+    render(<TeamHealthBanner t={t} />)
+    expect(await screen.findByText(/ops：Member session open-a2a-net-开发 \(9b542ad3\) was unloaded while idle, and waking it for work failed \(memory-budget\)/)).toBeTruthy()
+  })
+  it('#1512: says a member unloaded while idle whose wake is held in the queue, with the reason', async () => {
+    serve([{ code: 'member-wake-held', team: 'ops', session: 'session-9b542ad3aaaa', name: 'open-a2a-net-开发 (9b542ad3)', detail: 'memory-budget' }])
+    render(<TeamHealthBanner t={t} />)
+    expect(await screen.findByText(/ops：Member session open-a2a-net-开发 \(9b542ad3\) was unloaded while idle, and waking it for work is held in the wake queue because host memory is over the wake budget \(memory-budget\)/)).toBeTruthy()
+    // #1524: it says the guard checks the wake again, not that the member wakes, and what to do about a large log.
+    // Review of #1533 (nit 3): the whole line, so no promise of a wake can be added or swapped in.
+    expect(healthLine({ code: 'member-wake-held', team: 'ops', session: 'session-9b542ad3aaaa', name: 'open-a2a-net-开发 (9b542ad3)', detail: 'memory-budget' }, t)).toBe('ops：Member session open-a2a-net-开发 (9b542ad3) was unloaded while idle, and waking it for work is held in the wake queue because host memory is over the wake budget (memory-budget), so its work may still be waiting for it. Once host memory falls, the wake guard checks the wake again: if the member\'s log is too large to replay (heap-expansion, log-too-large), the wake is still refused, so rotate the log first. You can also ask the router to reassign the work to a loaded member')
+  })
+  it('#1524: the zh banner for a held wake is the reminder card\'s text, so the two cannot drift apart', async () => {
+    const { problemText } = await import('../../src/superagent/host/health-reminders.ts')
+    const row = { code: 'member-wake-held', session: 'session-a', detail: 'memory-budget' }
+    const zhLine = zh['team.healthWakeHeld'].replaceAll('{session}', 'session-a').replaceAll('{detail}', 'memory-budget')
+    expect(zhLine).toBe(problemText(row as never))
+    expect(zhLine).not.toMatch(/自动接着唤醒/)
+    expect(zhLine).toContain('时仍会被拒，要先轮转它的日志')
+  })
+  it('#1510: says the parts of a split declared deliverables that differ, and the router integrates them', async () => {
+    serve([{ code: 'deliverable-conflict', team: 'ops', ticketId: 'aedfbf365a61', title: '文档与审校', detail: 'manual.md → requester（member）; review.md → reviewer（member-two）', archiveAt: '2026-11-27T00:00:00.002Z' }])
+    render(<TeamHealthBanner t={t} />)
+    expect(await screen.findByText('ops：The parts of split ticket “文档与审校” declared deliverables that differ in result, recipient or member (manual.md → requester（member）; review.md → reviewer（member-two）): '
+      + 'the router integrates them by sending the final result with superagent_reply (purpose result, with this ticket\'s ticket_id and the integrated deliverable), and the deliverables table records it when every part came from one member. '
+      + 'The router has to integrate them before state retention archives the parent, from about 2026-11-27 00:00 UTC (superagentStateKeepDays, 2 days by default, after the parent ended)')).toBeTruthy()
+  })
+  it('#1534: says it in Chinese with the archive time, says nothing of an archive when none comes, and shows whole items', async () => {
+    const translate = ((key: string, values?: Record<string, string>) => Object.entries(values ?? {}).reduce((text, [name, value]) => text.replace('{'+name+'}', value), (zh as Record<string, string>)[key] ?? key)) as never
+    const items = ['a', 'b', 'c'].map(c => `${c.repeat(100)} → owner（member）`)
+    serve([
+      { code: 'deliverable-conflict', team: 'ops', ticketId: 'aedfbf365a61', title: '文档与审校', detail: 'manual.md → requester（member）; review.md → reviewer（member-two）', archiveAt: '2026-11-27T00:00:00.002Z' },
+      { code: 'deliverable-conflict', team: 'docs', ticketId: 'bedfbf365a61', title: '附录', detail: items.join('; ') },
+    ])
+    render(<TeamHealthBanner t={translate} />)
+    const said = '要总工整合：总工用 superagent_reply 发最终结果（purpose 为 result，带这张工单的 ticket_id 和整合后的 deliverable）；各子单出自同一成员时，交付表记下整合后的交付'
+    expect(await screen.findByText('ops：拆分工单「文档与审校」的各子单声明的交付在结果、收件方或成员上不一致（manual.md → requester（member）; review.md → reviewer（member-two）），'
+      + `${said}。父单结束满保留期（superagentStateKeepDays，默认 2 天）后会归档，约 2026-11-27 00:00 UTC 起，整合要在这之前做`)).toBeTruthy()
+    // Two whole items fit in 240 characters; the third is marked, not cut in the middle. The card carries it.
+    expect(screen.getByText(`docs：拆分工单「附录」的各子单声明的交付在结果、收件方或成员上不一致（${items[0]}; ${items[1]}; …），${said}`)).toBeTruthy()
   })
   it('says how many tickets are queued and what they wait for', async () => {
     serve([{ code: 'tickets-queued', team: 'ops', reason: 'member-busy', session: 'session-a0000000aaaa', count: 3, minutes: 90, title: 'R1 整改' }, { code: 'tickets-queued', team: 'ops', reason: 'no-repo-member', repo: 'acme/widgets', count: 1, minutes: 70, title: '修文档' }])

@@ -199,6 +199,8 @@ export class JsonRepositories implements Repositories {
     sourceOf: (id: string): string | undefined => this.triggerRows.get(id)?.source,
     /** Zero-clone trigger timestamp lookup for hot receipt horizon checks (#990). */
     atOf: (id: string): string | undefined => this.triggerRows.get(id)?.at,
+    /** Zero-clone lookup for hot receipt passes: whether a trigger is a split's part request, the host's copy of a request (#1515). */
+    isSplitPart: (id: string): boolean => this.triggerRows.get(id)?.meta?.splitOf !== undefined,
   }
   /** #1270: run `work` with these tickets absent from every Thread it reads; what they subscribe to is unchanged. */
   withoutSubscribers<T>(ticketIds: ReadonlySet<string>, work: () => T): T {

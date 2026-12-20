@@ -29,7 +29,7 @@ import { ProgressReceipts } from './progress.ts'
 import { SplitBook } from './split.ts'
 import { progressState } from './progress.ts'
 import { TeamMcp } from './team-mcp.ts'
-import { ANALYSIS_CAP, credentialCallDigest, credentialTargetDigest, credentialVerdict, overCapPreview, redactedPreview, sendsProtected, type CredentialKind } from './credential-audit.ts'
+import { ANALYSIS_CAP, callTarget, credentialCallDigest, credentialSource, credentialTargetDigest, credentialVerdict, overCapPreview, withProgramCall, programLiterals, redactedPreview, sendsProtected, type CredentialKind } from './credential-audit.ts'
 import { RosterReports } from './roster.ts'
 import { MemberExecutor, runOf, transientError, type DeliveryEvidence, type MemberTurn, type PrepareRunner, type QueuedAssignment, type SlotReleaseRecord, type StaleEndedReason, type TicketPriority } from './executor.ts'
 import { PiEvents } from './pi-events.ts'
@@ -47,24 +47,25 @@ import { hostPackageDriftDetail } from './host-package-drift.ts'
 import { sessionLogHealthProblems } from './session-log-health.ts'
 import { orphanSubprocessDetail } from './orphan-subprocess.ts'
 import { recentScoreNotes } from './recent-scores.ts'
-import { DeliverableBook, parseDeliverable, type ReadyDelivery, type DeliverableInput, type DeliverableRow, type DeliveryIntegration, type PendingDelivery } from './deliverables.ts'
-import { HealthReminders, HEALTH_TICK_MS, HOLD_IGNORE_MS, HOLD_OTHER_MS, cleanName, type HealthHoldRow, type HealthProblem, type ReceiptUnsettledDedupRow } from './health-reminders.ts'
+import { DeliverableBook, DeliveryLedgerFull, parseDeliverable, type ReadyDelivery, type DeliverableInput, type DeliverableRow, type DeliveryIntegration, type PendingDelivery } from './deliverables.ts'
+import { HealthReminders, HEALTH_TICK_MS, HOLD_IGNORE_MS, HOLD_OTHER_MS, cleanName, problemText, type HealthHoldRow, type HealthProblem, type ReceiptUnsettledDedupRow } from './health-reminders.ts'
 import { selfCheckIdle } from '../idle-watch.ts'
 import { buildMemberToolsView, resolveExtraTools, unresolvedExtraToolHealth, type MemberToolsView, type UnresolvedExtraTool } from './extra-tools.ts'
 import { DecisionPush, PUSH_TICK_MS } from './decision-push.ts'
 import { namesOtherNumbers, namesTicket, speaksOfTicket, type TicketFace } from './report-subject.ts'
 import { QuestionGate, questionToken } from './question-gate.ts'
-import { ACCESSES_KEPT, AUTO_ACK_TEXT, CREDENTIAL_FULL_BY, DECISION_FILES_MAX, isCredentialSummary, DECISION_WITHDRAW_REASON_MAX, DecisionBook, decisionFiles, DECISION_NOTE_MAX, inputFor, needsInput, offersUnbind, OPEN_CARDS_MAX, UNBIND_OPTION, recommendedNeedsInput, oneClick, parseDecision, resolveOption, ticketCardId, type CardAccess, type DecisionFile, type DecisionSpec, type StoredCard, withdrawerOf } from './decisions.ts'
+import { ACCESSES_KEPT, CREDENTIAL_FULL_BY, hostAcknowledged, DECISION_FILES_MAX, isCredentialSummary, DECISION_WITHDRAW_REASON_MAX, DecisionBook, decisionFiles, DECISION_NOTE_MAX, inputFor, needsInput, offersUnbind, OPEN_CARDS_MAX, UNBIND_OPTION, recommendedNeedsInput, oneClick, parseDecision, resolveOption, ticketCardId, type CardAccess, type DecisionFile, type DecisionSpec, type StoredCard, withdrawerOf } from './decisions.ts'
 import { BLUEPRINT_APPROVE, BLUEPRINT_DECLINE } from './blueprint-card.ts'
 import { GITHUB_SOURCE, PrFollower, defaultGh, parsePullRequest, type GhRun } from './pr-follow.ts'
 import { IssueSource } from './github-issues.ts'
 import type { ReportState } from '../upstream/dsh-superagent/src/core/index.ts'
 import type { StateQuery } from './state-query.ts'
-import { ASSISTANT_PRESET, MEMBER_PRESET, OBSERVER_PRESET, ROUTER_PRESET, YGL_TREES, blockableTool, grantClass, grantableTool, type Role } from './role-tools.ts'
+import { ASSISTANT_PRESET, MEMBER_PRESET, MEMBER_WORK_PRESET, OBSERVER_PRESET, ROUTER_PRESET, YGL_TREES, blockableTool, grantClass, grantableTool, type Role } from './role-tools.ts'
 import { resolveActionIdentity } from './action-identity.ts'
 import { credentialBindingFromIdentity, resolveCredentialBlockTarget, type CredentialCardBinding } from './tool-dispatch.ts'
 import { A2A_ROOT_TOOL_NAME, isRootGrantRefusedName } from './tool-manifest.ts'
 import { CLI_HANDLE_RE } from '../../cli-deposit.ts'
+import { shortSessionId } from '../../session-short-id.ts'
 import { FollowupAcceptanceUnknown } from '../../followup-admission.ts'
 import { MEMBER_ACCEPT_REFUSAL } from '../../member-accept.ts'
 import { armAutoApprove, CREDENTIAL_ACK_MINUTES_DEFAULT, DEFAULT_SETTINGS, WORKBENCH_CLI, WORKBENCH_OWNER, OBSERVER_OPEN_MAX, PROMPT_MAX, memberActor, memberOfActor, observerActor, observerOfActor, parseSettings, parseStoredSettings, policyEffects, policyVersion, teamPolicy, teamScope, type RemoteMember, type TeamSettings } from './policy.ts'
@@ -189,7 +190,9 @@ function workbenchRequestError(body: string, thread?: string): string | undefine
 const ROOT_RULE = 'root-dispatch'
 
 /** A session's name for the market (roster, receipt `by`): without the ` (<id8>)` the host adds for the router's cards; the seat carries the handle. */
-const plainName = (name: string | undefined): string | undefined => name?.replace(/ \([0-9a-f]{8}\)$/, '')
+const plainName = (name: string | undefined): string | undefined => name?.replace(/ \((?:import-)?[0-9a-f]{8}\)$/, '')
+/** The id8 a `<zone>/<id8>` handle ends with: 8 hex, or `import-` and 8 hex for an imported session (#1554). */
+const ID8_TAIL = /^(?:import-)?[0-9a-f]{8}$/i
 import type { SuperagentHostDeps, PersonMessage, WorkbenchVia } from './deps.ts'
 export * from './cards.ts'
 export type * from './deps.ts'
@@ -263,6 +266,31 @@ export const CREDENTIAL_STOP = '停掉这个会话的工单', CREDENTIAL_BLOCK =
 /** How long a credential card the host closed on a timeout stays on the panel, open to the owner's decision. */
 export const AUTO_ACK_SHOWN_MS = 24 * 60 * 60_000
 const CREDENTIAL_HITS_KEPT = 100
+/**
+ * #1474: how long a program's card covers the calls the program dispatches: the PTC runtime's default cap on a program's
+ * run (600 s). A call that comes later is judged on its own, as before.
+ */
+export const CREDENTIAL_ROOT_KEPT_MS = 10 * 60_000
+/** #1474: what the card of a `run_code` call covers, for the calls the program dispatches. */
+interface CredentialRootCover {
+  readonly card: string
+  readonly kinds: readonly CredentialKind[]
+  readonly paths?: Readonly<Partial<Record<CredentialKind, readonly string[]>>>
+  readonly outbound: boolean
+  /** The commands and files the program spells out (see {@link programLiterals}): only a call that names one of them is covered. */
+  readonly literals: readonly string[]
+  readonly at: number
+}
+/**
+ * #1474: whether a program's card covers what one of its calls touches of `kind`: the program touched that kind too, and
+ * where its card named the paths, the call touched only those.
+ */
+function rootCovers(root: CredentialRootCover, kind: CredentialKind, innerPaths: readonly string[] | undefined): boolean {
+  if (!root.kinds.includes(kind)) return false
+  const rootPaths = root.paths?.[kind]
+  if (rootPaths === undefined || rootPaths.length === 0) return true
+  return innerPaths !== undefined && innerPaths.length > 0 && innerPaths.every(path => rootPaths.includes(path))
+}
 const CREDENTIAL_KIND_TEXT: Record<CredentialKind, string> = { 'credential-file': '凭据类文件或目录', 'authorization-header': '带 Authorization 的请求', 'other-session': '别的会话的文件' }
 
 /** Staffing changes (S1a): a team's confirmation card answers one of these. */
@@ -313,6 +341,9 @@ function stringsOf(value: unknown, depth = 0, out: string[] = []): string[] {
   return out
 }
 
+/** #1529: what the health row says is missing, by the reason `ptcGap` gives. */
+const CODE_MODE_GAP_DETAIL: Readonly<Record<string, string>> = { 'no-scoped-api': 'no setRoot, setExecutor or presentAs' }
+
 export class SuperagentHost {
   readonly store: JsonRepositories
   readonly engine: ThreadRoutedEngine
@@ -347,6 +378,8 @@ export class SuperagentHost {
   private releaseTimer: (() => void) | undefined
   /** The router's latest failed turn (its model refused: a quota, an outage), until it decides again. In memory only. */
   private routerFailure: { at: string; error: string } | undefined
+  /** A split left out of team health is logged once per root and error, not on every look (review of #1534, round two). */
+  private readonly conflictRowsLeftOut = new Set<string>()
   /** The A2A executor (PR-C1): the owner's fixed member pool, one worker slot each. */
   readonly executor: MemberExecutor
   /** #983 one exact-receiver delivery shared by report and subsequent dispatch. */
@@ -386,7 +419,7 @@ export class SuperagentHost {
   /** #825 review: the request a credential card filed back, by trigger id, and the session its ticket must not go to. */
   private readonly credentialExclusions = new Map<string, string>()
   private readonly exclusionsPath: string
-  private readonly credentialHits: Array<{ at: string; session: string; role: string; tool: string; kinds: readonly CredentialKind[]; preview: string; card?: string; dedupedCard?: string; count?: number; lastAt?: string; recordOnly?: true }> = []
+  private readonly credentialHits: Array<{ at: string; session: string; role: string; tool: string; kinds: readonly CredentialKind[]; preview: string; card?: string; dedupedCard?: string; count?: number; lastAt?: string; recordOnly?: true; root?: string }> = []
   private readonly credentialCardAt = new Map<string, number>()
   // In-memory only: host restart resets 24h path dedup (biases toward raising a fresh card rather than silently suppressing).
   private readonly credentialPathCard = new Map<string, { at: number; card: string }>()
@@ -399,6 +432,17 @@ export class SuperagentHost {
   private readonly credentialStop = new Set<string>()
   /** A call that sends outward raises a card of its own whatever a window holds: only the same call again within 10 minutes shares one. In memory only. */
   private readonly credentialOutCard = new Map<string, { at: number; card: string }>()
+  /**
+   * #1474: what the audit made of a `run_code` call, by session and call id: the card that covers it and what that card
+   * covers. The calls the program dispatches carry this id as their root and count once with it. In memory only, like the
+   * other audit dedup maps.
+   */
+  private readonly credentialRootCard = new Map<string, CredentialRootCover>()
+  /**
+   * #1474: the card a credential source raised, by session, source and place (see credentialSource). Its accesses count on
+   * that card for {@link CREDENTIAL_DEDUP_WINDOW_MS} from the raise. In memory only, like the other audit dedup maps.
+   */
+  private readonly credentialSourceCard = new Map<string, { at: number; card: string; kinds: readonly CredentialKind[] }>()
   /** #990: separate per-key reminder cooldown so repeated eviction from the dedup maps cannot cause unbounded re-reminders inside {@link CREDENTIAL_REMIND_COOLDOWN_MS}. */
   private readonly credentialRemindCooldown = new Map<string, { at: number; card: string }>()
   /** docs/design/superagent-team-mcp.md M1–M3: the team's MCP servers, their tokens in this process's memory only. */
@@ -433,6 +477,12 @@ export class SuperagentHost {
       path: join(dir, 'executor.json'), members: () => this.pool(),
       held: ticketId => this.splitHeld(ticketId) || this.named.held(ticketId),
       repoOf: member => this.settingsValue.repos[member],
+      // #1565: what a loaded member's seat takes in ahead of a new card. A running seat: its next-turn queue (an Input card
+      // goes only there; a steered message is taken in this turn). An idle one: nothing, since the card wakes it and it takes
+      // its queue in order (review of #1577, B1). A seat in maintenance (a /compact, or while it loads) reads idle
+      // too, but its wake waits until that ends: each Input that comes meanwhile goes out as its own card, all taken in
+      // after, none lost (review of #1577, round two).
+      queuedFor: member => { const waiting = this.d.seatQueues?.(member); return waiting === undefined ? undefined : this.d.sessionBusy?.(member) === false ? 0 : waiting.queued },
       excluded: ticketId => this.credentialExcluded(ticketId),
       accepting: (member, ticketId) => this.memberAccepting(member) || this.executor.ownerDesignated(ticketId, member) || this.executor.continuingAfterRestart(ticketId, member),
       acceptingInput: (member, input) => this.memberAccepting(member) || this.allowedClosedInput(input),
@@ -448,6 +498,8 @@ export class SuperagentHost {
       resolveSuccessor: member => this.named?.successorOf(member),
       hasA2aRoot: member => this.d.hasTool?.(member, A2A_ROOT_TOOL_NAME) === true,
       sessionLoaded: member => this.isMemberSessionLoaded(member),
+      cold: member => this.d.idleReleased?.(member) === true,
+      waking: member => this.d.waking?.(member) === true,
       ...(d.runPrepare !== undefined ? { runPrepare: d.runPrepare } : {}),
     })
     const outbox: Outbox = this.outbox = {
@@ -630,7 +682,8 @@ export class SuperagentHost {
     })
     this.engine = new ThreadRoutedEngine({
       repo: this.store,
-      policy: () => teamPolicy(this.settings, { taken: triggerId => this.senderChoice(triggerId) === 'taken' }),
+      // #1519: a split's part request is the host's copy of its parent's request, so the owner's take of that request covers it.
+      policy: () => teamPolicy(this.settings, { taken: triggerId => this.senderChoice(this.splitOriginOf(triggerId) ?? triggerId) === 'taken' }),
       scope: teamScope(() => this.settingsValue),
       assessor, executor, outbox,
       // P2 light path: decided inside the intake's unit of work, before any pass can hand the message to the router.
@@ -786,6 +839,10 @@ export class SuperagentHost {
    * once active count falls below `BOUNDED_SET_CAP`, sizes converge immediately without waiting for new writes.
    */
   private static readonly BOUNDED_SET_CAP = 2_048
+  /** #990 P5: upper bound on per-session/per-ref host metadata maps (`modelResults`, `servedPeerGrants`, `piPins`). */
+  private static readonly METADATA_MAP_CAP = 1_024
+  /** #990 P5: upper bound on distinct rule keys kept in `refusalCounts`. */
+  private static readonly REFUSAL_COUNTS_CAP = 512
 
   private static trimBoundedSet(set: Set<string>, isLive: (entry: string) => boolean): void {
     if (set.size <= SuperagentHost.BOUNDED_SET_CAP) return
@@ -793,6 +850,21 @@ export class SuperagentHost {
       if (set.size <= SuperagentHost.BOUNDED_SET_CAP) break
       if (!isLive(candidate)) set.delete(candidate)
     }
+  }
+
+  private static trimBoundedMap<V>(map: Map<string, V>, cap: number, isLive?: (key: string) => boolean): void {
+    if (map.size <= cap) return
+    for (const key of [...map.keys()]) {
+      if (map.size <= cap) break
+      if (isLive?.(key) === true) continue
+      map.delete(key)
+    }
+  }
+
+  /** #990 P5: write a metadata map entry as its newest; {@link trimBoundedSets} drops the oldest first. */
+  private static touch<V>(map: Map<string, V>, key: string, value: V): void {
+    map.delete(key)
+    map.set(key, value)
   }
 
   private static addBoundedProtectingLive(set: Set<string>, key: string, isLive: (entry: string) => boolean): void {
@@ -872,11 +944,30 @@ export class SuperagentHost {
     if (this.acknowledgedCardNotices.size > SuperagentHost.BOUNDED_SET_CAP) this.trimAcknowledgedCardNotices()
   }
 
-  /** #990: converge all bounded sets to `<= max(BOUNDED_SET_CAP, activeEntries)` without requiring a new write. */
+  /** #990: converge all bounded sets and per-session/per-key metadata maps without requiring a new write. */
   private trimBoundedSets(): void {
     if (this.yglReminded.size > SuperagentHost.BOUNDED_SET_CAP) this.trimYglReminded()
     if (this.acknowledgedCardNotices.size > SuperagentHost.BOUNDED_SET_CAP) this.trimAcknowledgedCardNotices()
     if (this.handedOver.size > SuperagentHost.BOUNDED_SET_CAP) this.trimHandedOver()
+    if (this.modelResults.size > SuperagentHost.METADATA_MAP_CAP) {
+      SuperagentHost.trimBoundedMap(this.modelResults, SuperagentHost.METADATA_MAP_CAP, id => this.isActiveTeamSession(id))
+    }
+    if (this.servedPeerGrants.size > SuperagentHost.METADATA_MAP_CAP) {
+      SuperagentHost.trimBoundedMap(this.servedPeerGrants, SuperagentHost.METADATA_MAP_CAP, id => this.settingsValue.serves?.members.includes(id) === true)
+    }
+    if (this.piPins.size > SuperagentHost.METADATA_MAP_CAP) {
+      // A stop reads a seat's pin after the seat left the canvas (#685 review F2): keep those of seats still holding work.
+      const live = new Set([...this.settings.remoteMembers.map(r => r.ref), ...this.executor.list().map(b => b.member)])
+      SuperagentHost.trimBoundedMap(this.piPins, SuperagentHost.METADATA_MAP_CAP, ref => live.has(ref))
+    }
+    if (this.refusalCounts.size > SuperagentHost.REFUSAL_COUNTS_CAP) {
+      SuperagentHost.trimBoundedMap(this.refusalCounts, SuperagentHost.REFUSAL_COUNTS_CAP)
+    }
+  }
+
+  private isActiveTeamSession(session: string): boolean {
+    const s = this.settings
+    return s.router === session || s.members.includes(session) || s.observers.includes(session)
   }
 
   /** #990: read-only sizes of bounded in-memory tracking sets/maps (diagnostics and memory-bound regression tests). */
@@ -886,6 +977,11 @@ export class SuperagentHost {
     readonly handedOver: number
     readonly deliveredMessageRuns: number
     readonly progressGone: number
+    readonly modelResults: number
+    readonly servedPeerGrants: number
+    readonly piPins: number
+    readonly refusalCounts: number
+    readonly splits: ReturnType<SplitBook['sizes']>
     readonly executor: ReturnType<MemberExecutor['inMemoryCacheSizes']>
   } {
     return {
@@ -894,6 +990,11 @@ export class SuperagentHost {
       handedOver: this.handedOver.size,
       deliveredMessageRuns: this.deliveredMessageRuns.size,
       progressGone: this.progress.goneSize(),
+      modelResults: this.modelResults.size,
+      servedPeerGrants: this.servedPeerGrants.size,
+      piPins: this.piPins.size,
+      refusalCounts: this.refusalCounts.size,
+      splits: this.splits.sizes(),
       executor: this.executor.inMemoryCacheSizes(),
     }
   }
@@ -907,11 +1008,50 @@ export class SuperagentHost {
     this.trimBoundedSets()
     const keepDays = this.d.stateKeepDays
     if (keepDays === undefined || keepDays <= 0) return
+    // #1510 (review of #1548, S1): the ledger checks its integrations once more before retention takes their roots. A reply
+    // sent asynchronously (A2A, a remote member, GitHub) is marked sent in its callback, and this run may come before the
+    // next pass has seen it. When the check fails the run archives as before and the log says so; a root it archives is
+    // not checked again (review of #1557, S1).
+    try { this.recoverDeliveries() } catch (fault) { this.d.logger.warn('superagent: delivery ledger not checked before state retention: %s', String(fault)) }
     try {
-      const out = applyStateRetention(this.store, { root: this.stateDir, now: Date.parse(this.now()), keepDays })
-      if (out.pruned) this.d.logger.info('superagent: state retention: archived and removed %d ticket(s), %d trigger(s), %d decision(s), %d outbox row(s), %d thread(s) older than %d day(s) into %s', out.tickets, out.triggers, out.decisions, out.outbox, out.threads, keepDays, out.archives.join(', '))
-      else if (out.reason === 'archive-write-failed' || out.reason === 'store-unreadable') this.d.logger.warn('superagent: state retention skipped (%s): the document keeps every row', out.reason)
+      // #1505: a split's parts stay whatever their age while its parent is in the document: the parent settles from them, and
+      // its result, its ending receipt and the integration of its parts' deliverables read them after it ends. They go on the
+      // run after the parent's own. So do the parts of a split cleanup not released yet, while its parent is there (#1510: a
+      // repeat of the split call after that settles the cleanup all the same).
+      const ids = new Set<string>()
+      this.store.tickets.forEach(ticket => { ids.add(ticket.id) })
+      const held = this.splits.needed(id => ids.has(id))
+      const out = applyStateRetention(this.store, { root: this.stateDir, now: Date.parse(this.now()), keepDays, held })
+      if (out.pruned) {
+        this.d.logger.info('superagent: state retention: archived and removed %d ticket(s), %d trigger(s), %d decision(s), %d outbox row(s), %d thread(s) older than %d day(s) into %s', out.tickets, out.triggers, out.decisions, out.outbox, out.threads, keepDays, out.archives.join(', '))
+        this.pruneSplits()
+      } else if (out.reason === 'archive-write-failed' || out.reason === 'store-unreadable') this.d.logger.warn('superagent: state retention skipped (%s): the document keeps every row', out.reason)
     } catch (error) { this.d.logger.warn('superagent: state retention skipped: %s', String(error)) }
+  }
+
+  /**
+   * #990 P4: once retention has moved rows out of a document it could read, drop the split records whose parent and parts
+   * all left the store with them. Only then: a store that reads as empty (a state.json moved aside), or one no retention
+   * empties, still holds every ticket the records may need. A released journal one of whose part requests still waits is
+   * kept: it keeps that request's Eval from the router (review of #1539, S1; #1547, N2).
+   */
+  private pruneSplits(): void {
+    try {
+      const tickets = new Set<string>()
+      this.store.tickets.forEach(ticket => { tickets.add(ticket.id) })
+      const live = (id: string): boolean => this.store.triggers.atOf(id) !== undefined
+      // #1510: a cleanup not released that nothing reaches any more is settled as a retry would settle it: its part requests
+      // still waiting are ignored (the router is never asked about them), then it is released, so the prune below takes it.
+      // A part request that still waits keeps it held until a later run archives something: this step follows only such a run.
+      for (const [trigger, cleanup] of this.splits.unreachable(tickets, live)) {
+        try {
+          this.ignoreParts(cleanup.triggers.filter(id => this.waitingTrigger(id)), 'the split did not start, and its parent and parts have left the team state')
+          this.splits.cleanupReleased(trigger)
+        } catch (error) { this.d.logger.warn('superagent: split cleanup %s still held: %s', trigger, String(error)) }
+      }
+      const out = this.splits.prune(tickets, live, id => this.waitingTrigger(id))
+      if (out.parentsRemoved > 0 || out.cleanupsRemoved > 0) this.d.logger.info('superagent: split journal retention: pruned %d parent(s), %d released cleanup(s)', out.parentsRemoved, out.cleanupsRemoved)
+    } catch (error) { this.d.logger.warn('superagent: split journal retention skipped: %s', String(error)) }
   }
 
   /** #931 R3a-2b: one beat of the assistant events (what the timer runs; a test may call it). Never throws. */
@@ -1828,7 +1968,7 @@ export class SuperagentHost {
     if (remote.platform === PI_PLATFORM) {
       const delivered = this.d.piDeliver?.(remote.ref, remote.key, piCardText(text, kind, ticketId), ticketId, context) ?? false
       // #685 review F2: the key its work went out under, so a stop after the seat leaves the canvas still finds it (and only it).
-      if (delivered) this.piPins.set(remote.ref, remote.key)
+      if (delivered) SuperagentHost.touch(this.piPins, remote.ref, remote.key)
       return delivered
     }
     if (this.d.signedPost === undefined || remote.url === '') return false
@@ -2063,21 +2203,13 @@ export class SuperagentHost {
       const reason = 'the split did not start: part preparation failed'
       for (const id of all) {
         const ticket = this.store.tickets.get(id)
+        // #1510: a part that left the team state with its parent was archived, so it had ended: nothing can run it.
+        if (ticket === undefined && this.store.tickets.get(parent) === undefined) continue
         if (ticket === undefined) throw Error('created part ticket is unavailable')
         if (ticket.ended === undefined) this.engine.stopTicket(id, reason)
         if (this.store.tickets.get(id)?.ended === undefined) throw Error('part stop was not confirmed')
       }
-      for (const id of triggers) {
-        if (this.store.triggers.get(id) === undefined) continue
-        if (accepted.some(d => d.triggerIds.includes(id))) continue
-        const prior = this.store.decisions.list().find(d => d.kind === 'ignore' && d.triggerIds.includes(id))
-        if (prior === undefined) {
-          const settled = this.engine.decide(id, { kind: 'ignore', reason })
-          if (settled.kind !== 'ignore') throw Error('part trigger was not ignored')
-        }
-        const stillPending = this.store.threads.active().some(t => t.pending.includes(id) || t.evaluating?.triggerIds.includes(id))
-        if (stillPending) throw Error('part trigger still waits for evaluation')
-      }
+      this.ignoreParts(triggers, reason)
       this.splits.cleanupReleased(trigger)
       return { ok: false, code: 'part', error }
     } catch (fault) {
@@ -2086,15 +2218,68 @@ export class SuperagentHost {
     }
   }
 
+  /** Ignore the part requests of a split that did not start, and confirm none still waits for an evaluation (#1008, #1510). */
+  private ignoreParts(triggers: readonly string[], reason: string): void {
+    const accepted = this.store.decisions.where(d => d.kind === 'accept' && d.triggerIds.some(id => triggers.includes(id)))
+    for (const id of triggers) {
+      if (this.store.triggers.get(id) === undefined) continue
+      if (accepted.some(d => d.triggerIds.includes(id))) continue
+      const prior = this.store.decisions.where(d => d.kind === 'ignore' && d.triggerIds.includes(id))[0]
+      // #1519 item 2: a part request queued again after its ignore (an older host re-evaluated one, or queued it when the owner
+      // took its sender card) waits in an Eval this cleanup holds from the router, so the Eval never ends: decide it again.
+      // Either ignore decides it alone: an Eval it shares with another message, or with another split's part request on the
+      // same thread, keeps only it, and the others wait for an Eval of their own (review of #1536, S1 and S2).
+      if (prior === undefined || this.waitingTrigger(id)) {
+        const settled = this.engine.ignoreRequest(id, reason)
+        if (settled.kind !== 'ignore') throw Error('part trigger was not ignored')
+      }
+      if (this.waitingTrigger(id)) throw Error('part trigger still waits for evaluation')
+    }
+  }
+  /**
+   * Review of #1539 (S1): a released cleanup's part request queued again later, by a host before #1526 (a person re-evaluated
+   * it, or the owner took its `sender` card), waits in an Eval that `flushCandidates` keeps from the router, so nothing else
+   * decides it. Each pass decides it again, alone, once an Eval holds it, as the repeat call does; one that cannot be decided
+   * keeps its journal. A pass reads the thread table once, and only while a released journal exists; a part request only
+   * queued waits for its Eval's start, where the gate may decide it, so a pause or an Eval ahead of it costs a pass nothing
+   * (review of #1547, S1, S2).
+   */
+  private settleReleasedParts(): void {
+    const released = this.splits.released()
+    if (released.length === 0) return
+    const held = new Set(this.store.threads.active().flatMap(thread => thread.evaluating?.triggerIds ?? []))
+    for (const [trigger, cleanup] of released) {
+      if (!cleanup.triggers.some(id => held.has(id))) continue
+      const out = this.releasedPartsDecided(cleanup)
+      if (out.code === 'split-cleanup') this.d.logger.warn('superagent: split cleanup %s keeps a waiting part request: %s', trigger, out.error)
+    }
+  }
+  /**
+   * A released cleanup's answer to a repeat call, once its part requests still waiting are ignored again. Its parent runs as
+   * one ticket already, so `split-cleanup` here holds nothing: it says a part request is not decided yet (review of #1547, S3).
+   */
+  private releasedPartsDecided(cleanup: { readonly parent: string; readonly triggers: readonly string[]; readonly error: string }): { ok: false; code: 'part' | 'split-cleanup'; error: string } {
+    try {
+      this.ignoreParts(cleanup.triggers.filter(id => this.waitingTrigger(id)), 'the split did not start: part preparation failed')
+      return { ok: false, code: 'part', error: cleanup.error }
+    } catch (fault) {
+      return { ok: false, code: 'split-cleanup', error: cleanup.error + '; the request was accepted as one ticket (' + cleanup.parent + ') instead; a part request queued again is not decided yet (' + String(fault) + '), and the host decides it later, without the router' }
+    }
+  }
+  /** Whether a trigger is queued on its thread or held by the thread's running evaluation. */
+  private waitingTrigger(id: string): boolean { return this.store.threads.active().some(t => t.pending.includes(id) || t.evaluating?.triggerIds.includes(id)) }
+
   /** Explicit retry only; passes/restart never turn an unknown cleanup into permission to execute. */
   retrySplitCleanup(triggerId: string): Record<string, unknown> | undefined {
     const cleanup = this.splits.cleanupFor(triggerId)
     if (cleanup === undefined) return undefined
-    const out = cleanup.released ? { ok: false as const, code: 'part', error: cleanup.error }
+    const out = cleanup.released ? this.releasedPartsDecided(cleanup)
       : this.abandonParts(cleanup.parent, triggerId, cleanup.children, cleanup.triggers, cleanup.error)
     if (out.code === 'split-cleanup') return { ...out, ticket_id: cleanup.parent }
     this.releaseSplit(cleanup.parent)
-    return { ...out, error: out.error + '; the request was accepted as one ticket (' + cleanup.parent + ') instead', ticket_id: cleanup.parent }
+    // #1510: a retry after the parent left the team state finds a ticket that has ended; say so, so nobody looks for it.
+    const gone = this.store.tickets.get(cleanup.parent) === undefined ? ', which has ended and left the team state' : ''
+    return { ...out, error: out.error + '; the request was accepted as one ticket (' + cleanup.parent + ')' + gone + ' instead', ticket_id: cleanup.parent }
   }
   /** A split that failed after its parent was accepted: the parent runs as an ordinary ticket after all. */
   releaseSplit(parentId: string): void {
@@ -2293,7 +2478,7 @@ export class SuperagentHost {
   private localSeatHandle(member: string): string | undefined {
     if (isChildTeam(member) || this.settings.remoteMembers.some(row => row.ref === member)) return undefined
     const handle = this.d.handleOf?.(member), parts = handle?.split('/')
-    return parts?.length === 2 && /^[0-9a-f]{8}$/i.test(parts[1]!) ? handle : undefined
+    return parts?.length === 2 && ID8_TAIL.test(parts[1]!) ? handle : undefined
   }
 
   memberListLine(): string {
@@ -2304,11 +2489,14 @@ export class SuperagentHost {
     return `The team's members: ${rows.join('; ') || '(none)'}. Copy the intended full id into member (split: parts[].member), then retry and follow the returned reason.`
   }
 
-  /** A member by its session id, the first eight of it, or its name; undefined when none matches, or more than one. */
+  /**
+   * A member by its session id, the first eight of it, the short id its label shows (`import-<8hex>` for an imported session,
+   * as `id8` in src/index.ts), or its name; undefined when none matches, or more than one.
+   */
   resolveMember(value: string): string | undefined {
     const wanted = value.trim().toLowerCase(), parts = wanted.split('/')
     // #921 handles are dispatch aliases, not aliases for the peer channel's shared selector.
-    if (parts.length === 2 && /^[0-9a-f]{8}$/i.test(parts[1]!)) {
+    if (parts.length === 2 && ID8_TAIL.test(parts[1]!)) {
       const matches = this.pool().filter(id => this.localSeatHandle(id)?.toLowerCase() === wanted)
       return matches.length === 1 ? matches[0] : undefined
     }
@@ -2319,10 +2507,14 @@ export class SuperagentHost {
     const wanted = value.trim().toLowerCase()
     const matches = members.filter(id => {
       const short = id.replace(/^session-/, '')
+      // Review of #1553 (B1): the short id the team label shows, so an imported member answers to `import-<8hex>` as well as
+      // to its first eight characters; two imported members whose first eight characters agree are told apart by it.
+      const labelShort = shortSessionId(id)
       // The raw name still matches, and so does the name as shown (the router only ever sees that one); two members that
       // read the same either way match together, so neither is picked. A name cleaned to nothing is reached by its id.
       const raw = this.memberName(id), shown = cleanName(raw)
-      return id.toLowerCase() === wanted || short.toLowerCase() === wanted || short.slice(0, 8).toLowerCase() === wanted || raw.toLowerCase() === wanted || (shown !== undefined && shown.toLowerCase() === wanted)
+      return id.toLowerCase() === wanted || short.toLowerCase() === wanted || short.slice(0, 8).toLowerCase() === wanted || labelShort.toLowerCase() === wanted
+        || raw.toLowerCase() === wanted || (shown !== undefined && shown.toLowerCase() === wanted)
     })
     return matches.length === 1 ? matches[0] : undefined
   }
@@ -3989,7 +4181,7 @@ export class SuperagentHost {
       : 'open'
     let decidedProjection: Record<string, unknown> | undefined
     if (card.decided !== undefined) {
-      const hostAck = card.autoAck !== undefined && card.decided.at === card.autoAck.at && card.decided.text === AUTO_ACK_TEXT
+      const hostAck = hostAcknowledged(card)
       const decidedBy = card.decided.by ?? (hostAck ? 'host' : 'owner')
       const firstLine = card.decided.text.split('\n')[0] ?? ''
       let optionIndex = typeof card.decided.option === 'number' && Number.isInteger(card.decided.option) && card.options[card.decided.option] !== undefined ? card.decided.option : undefined
@@ -4937,7 +5129,7 @@ export class SuperagentHost {
     const answer = await this.forwardPeerChannel(sender, 'peer-channel-list')
     this.syncPeerBindings()
     if (binding !== this.peerChannels.binding('served:' + sender)) return []
-    this.servedPeerGrants.set(sender, { binding, grants: answer.ok === true && Array.isArray(answer.grants) ? answer.grants.filter(validPeerGrantView).map(({ id, ticketId, recipient, expiresAt }) => ({ id, ticketId, recipient, expiresAt })) : [] })
+    SuperagentHost.touch(this.servedPeerGrants, sender, { binding, grants: answer.ok === true && Array.isArray(answer.grants) ? answer.grants.filter(validPeerGrantView).map(({ id, ticketId, recipient, expiresAt }) => ({ id, ticketId, recipient, expiresAt })) : [] })
     this.d.onRolesChanged?.()
     return this.peerGrantViews(sender)
   }
@@ -6166,7 +6358,7 @@ export class SuperagentHost {
       // #938 review B1: a credential card the host closed on its timeout carries autoAck and no decided.by. The autoAck record
       // stays when the owner decides again, so the host is named only while the decision is still that auto-ack itself (same
       // time, the host's fixed text); a later owner decision, even in the same millisecond, stays the owner's.
-      const hostAck = known.autoAck !== undefined && known.decided.at === known.autoAck.at && known.decided.text === AUTO_ACK_TEXT
+      const hostAck = hostAcknowledged(known)
       const by = known.decided.by ?? (hostAck ? 'host' : 'owner')
       const first = known.decided.text.split('\n')[0] ?? ''
       now = { decided: { at: known.decided.at, by, ...(known.decided.delegate !== undefined ? { delegate: known.decided.delegate } : {}), text: first } }
@@ -6276,8 +6468,8 @@ export class SuperagentHost {
       // The outcome is kept for the team page (review of #566: the host log does not reach the operator, so a silent miss looked like success).
       const at = this.now(), model = `${pick.provider}/${pick.model}${pick.reasoningEffort !== undefined ? ` (${pick.reasoningEffort})` : ''}`
       void select(session, pick).then(
-        ok => { this.modelResults.set(session, { model, at, ok: ok === true, ...(ok === true ? {} : { error: 'session not loaded, or the model service refused it' }) }); if (ok !== true) this.d.logger.warn('superagent: the team model was not selected for %s', session) },
-        error => { this.modelResults.set(session, { model, at, ok: false, error: String(error).slice(0, 300) }); this.d.logger.warn('superagent: the team model was not selected for %s: %s', session, String(error)) })
+        ok => { SuperagentHost.touch(this.modelResults, session, { model, at, ok: ok === true, ...(ok === true ? {} : { error: 'session not loaded, or the model service refused it' }) }); if (ok !== true) this.d.logger.warn('superagent: the team model was not selected for %s', session) },
+        error => { SuperagentHost.touch(this.modelResults, session, { model, at, ok: false, error: String(error).slice(0, 300) }); this.d.logger.warn('superagent: the team model was not selected for %s: %s', session, String(error)) })
     } catch (error) { this.d.logger.warn('superagent: applying the team model failed: %s', String(error)) }
   }
 
@@ -6471,8 +6663,10 @@ export class SuperagentHost {
       try {
         this.recoverDeliveries()
         intent = this.deliverables.prepare(this.deliveryMetadata(resolvedBinding.ticketId, resolvedBinding.assignmentId, member, input))
-      } catch {
+      } catch (error) {
         rollbackRestartClaim?.()
+        // #1542: a full ledger is not a broken one: say what fills it and who settles each part of it.
+        if (error instanceof DeliveryLedgerFull) return { ok: false, code: 'deliverable-storage', error: this.fullLedgerText() }
         return { ok: false, code: 'deliverable-storage', error: 'delivery ledger unavailable; report not accepted' }
       }
     }
@@ -6573,7 +6767,7 @@ export class SuperagentHost {
       if (old) {
         if (old.input.result !== input.result || old.input.to !== input.to || old.text !== text) return refuse('integration-locked', 'first integration is locked; a different declaration cannot replace it')
         if (!this.acceptedIntegration(old)) return refuse('integration-stale', 'integration witness no longer matches the split')
-        return { ok: true, duplicate: true, integrationPending: !this.integrationDelivered(old) || old.projected !== true, ...(this.deliverables.forTicket(root)[0] ? { deliverable: this.deliverables.forTicket(root)[0] } : { code: old.projected ? 'integration-result-pending' : 'member-attribution-pending' }) }
+        return { ok: true, duplicate: true, ...this.integrationAnswer(old) }
       }
       if (this.deliveryResultSettled(parent)) return refuse('settled', 'the formal result is settled or its settlement cannot be read')
       const declarations = this.acceptedDeliveryGroup(root)
@@ -6596,8 +6790,15 @@ export class SuperagentHost {
       }
       try { this.recoverDeliveries() } catch { return { ok: true, integrationPending: true, code: 'storage', error: 'accepted integration witness retained; projection unconfirmed' } }
       const kept = this.deliverables.integration(root)!
-      return { ok: true, integrationPending: !this.integrationDelivered(kept) || kept.projected !== true, ...(this.deliverables.forTicket(root)[0] ? { deliverable: this.deliverables.forTicket(root)[0] } : { code: kept.projected ? 'integration-result-pending' : 'member-attribution-pending' }) }
+      return { ok: true, ...this.integrationAnswer(kept) }
     } catch (error) { return refuse('integration-unavailable', error instanceof Error ? error.message : String(error)) }
+  }
+  /** What the router is told of its integration: the root's row, or why there is none yet. */
+  private integrationAnswer(i: DeliveryIntegration): Record<string, unknown> {
+    const row = this.deliverables.forTicket(i.root)[0]
+    // Parts of several members have no row before R5, also once their record is projected after the result went out (#1550).
+    const attribution = new Set(i.declarations.map(p => p.memberSession)).size > 1 || i.projected !== true
+    return { integrationPending: attribution || !this.integrationDelivered(i), ...(row ? { deliverable: row } : { code: attribution ? 'member-attribution-pending' : 'integration-result-pending' }) }
   }
   private successfulDeliverySplit(root: string): Ticket | undefined {
     const parent = this.store.tickets.get(root), children = this.splits.children(root)
@@ -6638,6 +6839,8 @@ export class SuperagentHost {
     } catch { return undefined }
   }
   private integrationDelivered(i: DeliveryIntegration): boolean {
+    // #1510 item 3: once seen delivered it stays so; after retention archives the root, its reply is archived with it.
+    if (this.deliverables.wasPublished(i.root)) return true
     const reply = this.integrationReply(i)
     if (!reply || reply.status === 'dropped') return false
     if (reply.status === 'sent') return true
@@ -6654,7 +6857,10 @@ export class SuperagentHost {
   }
   private acceptedIntegration(i: DeliveryIntegration): boolean {
     const parent = this.successfulDeliverySplit(i.root)
-    if (!parent || JSON.stringify(this.splits.children(i.root)) !== JSON.stringify(i.children) || this.deliverySplitVersion(i.root) !== i.splitVersion) return false
+    // #1549: the split's snapshot holds until the integration is projected. A projected one is checked by its witness, its
+    // reply and its declarations: a later input on a part (a review note, a message) leaves its row, while a part or the
+    // parent no longer completed, or a new pending declaration on the split, still takes it away.
+    if (!parent || JSON.stringify(this.splits.children(i.root)) !== JSON.stringify(i.children) || (i.projected !== true && this.deliverySplitVersion(i.root) !== i.splitVersion)) return false
     if (!i.declarations.every(p => this.deliveryRoot(p.reportingTicket) === i.root
       && this.store.tickets.get(p.reportingTicket)?.inputs.some(n => n.kind === 'note' && n.id === 'deliverable-intent:' + p.intentId))) return false
     if (i.declarations.some(p => this.store.tickets.get(p.reportingTicket)?.assignments.find(a => a.id === p.assignmentId)?.report?.state !== 'ready')) return false
@@ -6670,6 +6876,41 @@ export class SuperagentHost {
         && (i.projected === true ? this.deliverables.pendingFor(i.root).length === 0 : JSON.stringify(this.acceptedDeliveryGroup(i.root)) === JSON.stringify(i.declarations))
     } catch { return false }
   }
+  /**
+   * #1510 item 3: a completed split whose parts' declarations differ, that the router can still integrate (what
+   * `integrateDeliveryResult` takes): no integration yet, its formal result not settled, its parts' declarations the accepted
+   * group. Team health lists each such split as `deliverable-conflict`, and a full ledger counts it as the router's (review
+   * of #1546, round two, S1). Throws when the split's ancestry cannot be read.
+   */
+  private integrableConflict(root: string): { parent: Ticket; group: PendingDelivery[] } | undefined {
+    const parent = this.successfulDeliverySplit(root)
+    const group = parent === undefined || this.deliverables.integration(root) !== undefined || this.deliveryResultSettled(parent) ? undefined : this.acceptedDeliveryGroup(root)
+    return parent === undefined || group === undefined ? undefined : { parent, group }
+  }
+  /** #1542: what fills a full delivery ledger, counted by who settles it (review of #1546, S1). */
+  private fullLedgerText(): string {
+    const roots = this.deliverables.pendingRoots()
+    const integrated = new Set(this.deliverables.integrations().map(i => i.root))
+    const conflicts = new Set(this.deliverables.conflicts().map(c => c.deliverableId))
+    // Only a split team health lists waits for the router; one whose result went out already, or whose ancestry cannot be
+    // read, has no row and nothing the router can do: it stays until retention (round two, S1). An integrated one of several
+    // members leaves once its result is delivered (#1550).
+    const listed = (root: string): boolean => { try { return conflicts.has(root) && this.integrableConflict(root) !== undefined } catch { return false } }
+    let open = 0, router = 0, kept = 0
+    for (const root of roots) {
+      const parent = this.store.tickets.get(root)
+      if (integrated.has(root) || parent === undefined) kept++
+      else if (parent.ended === undefined) open++
+      else if (listed(root)) router++
+      else kept++
+    }
+    const causes = [
+      open > 0 ? `${String(open)} wait for their split's parent ticket to complete, as its members complete their parts` : '',
+      router > 0 ? `${String(router)} wait for the router to integrate their completed split (team health lists each such split as deliverable-conflict)` : '',
+      kept > 0 ? `${String(kept)} belong to splits whose result is settled or integrated already, whose parent is archived, or whose ancestry cannot be read: integrated ones of several members leave once their result is delivered, the others when state retention archives the split` : '',
+    ].filter(cause => cause !== '')
+    return `the delivery ledger is full: ${String(roots.length)} final-delivery declarations wait (${causes.join('; ')}); report not accepted. Report again once some of them are settled`
+  }
   private recoverDeliveries(): void {
     this.deliverables.recover(p => {
       if (this.store.loadError !== undefined) return false
@@ -6678,7 +6919,7 @@ export class SuperagentHost {
       const final = this.store.tickets.get(p.deliverableId)
       if (p.deliverableId !== p.reportingTicket && final?.ended?.outcome !== 'completed' && final?.ended?.outcome !== 'merged') return final?.ended ? null : false
       return true
-    })
+    }, this.store.loadError === undefined)
     this.deliverables.recoverIntegrations(i => this.store.loadError !== undefined ? false : this.store.tickets.get(i.root)?.inputs.some(n => n.kind === 'note' && n.id === 'deliverable-integration:' + i.intentId) !== true ? null : this.acceptedIntegration(i), i => this.integrationDelivered(i))
   }
   private deliveryArtifacts(id: string, messageId: string): Array<{ kind: string; id: string; title?: string }> {
@@ -6690,6 +6931,10 @@ export class SuperagentHost {
       // This callback runs only after sendReply classified a first non-attention formal result.
       // An unrelated reply/fallback cannot borrow the unpublished integration's artifact.
       if (reply?.status === 'pending' && reply.message.id === messageId && row && this.acceptedIntegration(integration)) return [{ kind: 'deliverable', id: row.deliverableId, title: row.result }]
+      // #1537: declarations from several members wait for R5's attribution contract, so there is no row to point at. The
+      // result still goes to the requester, with no artifact; the row stays pending until R5 is approved.
+      if (reply?.status === 'pending' && reply.message.id === messageId && !row && integration.projected !== true
+        && new Set(integration.declarations.map(p => p.memberSession)).size > 1 && this.acceptedIntegration(integration)) return []
       throw Error(this.integrationProblem(id) ?? 'integration attribution is unconfirmed')
     }
     if (!this.deliverables.ready || this.deliverables.hasPendingTicket(id)) throw Error('delivery ledger unconfirmed; receipt retained for retry')
@@ -7042,18 +7287,62 @@ export class SuperagentHost {
   /**
    * A person asks for a fresh judgement of a stored message (upstream `Engine.reevaluate`, "a person's replay"). An A2A
    * message whose sender already has its formal outcome is refused: its task is settled, and a later decision could not be
-   * its outcome — the sender sends it again (design: superagent-reevaluate-note D1).
+   * its outcome — the sender sends it again (design: superagent-reevaluate-note D1). A split's part request is refused
+   * too (`splitPart`, #1519): it is the host's copy of a request that already has its ticket, the split's parent. A part
+   * is not judged on its own: the refusal names the ticket where its work is, its own once the split went through, else
+   * the parent.
    * @param triggerId - the message's trigger id.
    * @returns queued false while an Eval still holds it.
    */
   reevaluate(triggerId: string): { ok: true; queued: boolean } | { ok: false; code: string; error: string } {
     const trigger = this.store.triggers.get(triggerId)
     if (trigger === undefined) return { ok: false, code: 'unknownTrigger', error: 'no such trigger' }
+    // Judged on its own again, a part request would be admitted as its request was, and its Eval, held while the split's
+    // cleanup lists it, would reach the router once retention drops the cleanup, after the request ended.
+    if (trigger.meta?.splitOf !== undefined) {
+      const origin = this.splitOriginOf(triggerId)
+      // Review of #1526 (should-fix 1): judging the request again does nothing either. It already started that ticket, so
+      // the engine ignores it at once (`startedTicket`): say where the part's work is instead.
+      const parent = String(trigger.meta.splitOf)
+      // Review of #1535 (should-fix 2): once the split went through, the part's work is in its own ticket, which the parent
+      // lists; the parent only coordinates. A failed split has no parts, and its parent runs as one ticket.
+      const own = this.splits.children(parent).find(id => this.store.tickets.get(id)?.origin.triggerId === triggerId)
+      const where = own !== undefined ? `its work is in its own ticket ${own}, one part of that ticket`
+        : `its work is in that ticket${origin === undefined ? ', which has left the team state' : ', which runs as one ticket once the split\'s cleanup is confirmed'}`
+      return { ok: false, code: 'splitPart', error: `this message is the host's copy of ${origin === undefined ? 'a request' : `request ${origin}`}, made for one part of the split of ticket ${parent}; `
+        + `a part is not judged on its own: ${where}` }
+    }
     const task = trigger.source === 'a2a' ? trigger.channel?.address.task : undefined
     if (task !== undefined && this.a2a.answered(task)) return { ok: false, code: 'answered', error: 'its sender already has the formal outcome of this A2A message; ask the sender to send it again' }
     const queued = this.engine.reevaluate(triggerId)
     this.pass()
     return { ok: true, queued }
+  }
+
+  /**
+   * #1519: the request a split's part request was cloned from, the origin of its parent ticket (S2); undefined for any other
+   * trigger, and for a part whose parent ticket has left the team state. Only {@link splitParent} writes `splitOf`: a
+   * message's `meta` is the host's, not its sender's. The gate asks it about the non-human triggers it judges from neither
+   * an observer nor a member, so any other trigger is answered without a copy.
+   */
+  private splitOriginOf(triggerId: string): string | undefined {
+    if (!this.store.triggers.isSplitPart(triggerId)) return undefined
+    const parentId = this.store.triggers.get(triggerId)?.meta?.splitOf
+    return typeof parentId === 'string' ? this.store.tickets.get(parentId)?.origin.triggerId : undefined
+  }
+
+  /**
+   * #1519, the upgrade case: a host before #1522 could raise a `sender` card for a split's part request. Such a card holds
+   * its sender's one waiting card, so the sender's next message is refused without one; on a host before #1526, taking it
+   * queued the part request into an Eval that never ended. Take it back: a part request is the host's copy of the request,
+   * and its split decides it.
+   */
+  private withdrawPartSenderCards(): void {
+    for (const card of this.decisions.open()) {
+      if (card.source !== 'sender' || !this.store.triggers.isSplitPart(card.by)) continue
+      this.decisions.withdraw(card.id)
+      this.d.logger.info('superagent: took back sender card %s, raised for split part request %s', card.id, card.by)
+    }
   }
 
   /** Design M12: the owner's choice on a message's `sender` card: waiting, taken (either way) or declined; undefined with no card. */
@@ -7167,12 +7456,14 @@ export class SuperagentHost {
 
   private runPass(): void {
     if (this.store.loadError !== undefined) return
+    try { this.withdrawPartSenderCards() } catch (error) { this.d.logger.warn('superagent: part sender cards not taken back: %s', String(error)) }
     try { this.reconcileAnsweredQuestions() } catch (error) { this.d.logger.warn('superagent: answered questions not reconciled: %s', String(error)) }
     for (const card of this.decisions.observerHistory()) this.advanceObserverDecision(card)
     try{this.outbound.flushNarrowNotes()}catch{this.d.logger.warn('superagent: original recovery result note remains pending')}
     try { this.outbound.flushOutboundNotes() } catch (error) { this.d.logger.warn('superagent: outbound answer notes remain owed: %s', String(error)) }
     try { this.readMcpTools() } catch (error) { this.d.logger.warn('superagent: team MCP check failed: %s', String(error)) }
     try { this.engine.evaluateDue() } catch (error) { this.d.logger.warn('superagent: evaluation pass failed: %s', String(error)) }
+    this.settleReleasedParts()
     this.flushCandidates()
     this.flushOutbox()
     this.settleSplits()
@@ -7249,12 +7540,15 @@ export class SuperagentHost {
    * files, an Authorization header or another session's files is recorded — the kinds, the tool, a redacted preview,
    * never what was read. #895 (owner ruling 2026-11-26): only a call that really reads, sends or copies a protected file,
    * makes a request with an Authorization or x-api-key header, or reads another session's credential files also gives the
-   * owner a P1 card, at most one per session and kind every 10 minutes; a name that only appears in a search term, a
-   * description or a body is recorded and nothing more. It does not block: a team session's sandbox limits writes, not
-   * reads, and the boundary is the owner's to set.
+   * owner a P1 card, at most one per session and kind every 10 minutes; a name that only appears in a search term or a
+   * description is recorded and nothing more, and a write or an edit with a target is judged by that target alone (#1474).
+   * It does not block: a team session's sandbox limits writes, not reads, and the boundary is the owner's to set.
+   * A call a `run_code` program dispatches (`rootRef`, the program's call id) counts once with the program's own call
+   * (#1474): when the command or file it names is spelled out in the program and that call's card already covers what it
+   * touches, it is recorded against that card and raises nothing, unless the owner chose「停掉」on either card.
    * @returns the kinds recorded, whether or not a card was raised.
    */
-  auditCall(session: string, role: string, tool: string, args: unknown, opts?: { readonly executorSession?: string; readonly traceRef?: string }): CredentialKind[] {
+  auditCall(session: string, role: string, tool: string, args: unknown, opts?: { readonly executorSession?: string; readonly traceRef?: string; readonly rootRef?: string }): CredentialKind[] {
     // #909 §2.3 B2: resolve canonical action identity for root `a2a` calls so verdict, dedup, audit log, and persisted card binding target the exact capability (never root `a2a`).
     const resolvedRoot = tool === A2A_ROOT_TOOL_NAME ? resolveActionIdentity({ transportName: A2A_ROOT_TOOL_NAME, rawInput: args }) : undefined
     const auditedTool = resolvedRoot !== undefined
@@ -7262,6 +7556,8 @@ export class SuperagentHost {
       : tool
     const auditedArgs = resolvedRoot !== undefined && resolvedRoot.parsed !== undefined && resolvedRoot.parsed.ok && resolvedRoot.parsed.kind === 'action' ? resolvedRoot.parsed.params : args
     const { kinds, card: cardKinds, paths, overCap, nested } = credentialVerdict(auditedTool, auditedArgs, { ownYglHome: this.d.yglHome ?? teamYglHome() })
+    // #1474: a call id is the model provider's and can come again; a new program under it starts with no cover.
+    if (tool === 'run_code' && opts?.rootRef === undefined && opts?.traceRef !== undefined) this.credentialRootCard.delete(`${session}|${opts.traceRef}`)
     if (kinds.length === 0) return kinds
     const at = this.now(), nowMs = Date.parse(at)
     const teamRef = this.d.decisionTeamId || 'primary'
@@ -7280,9 +7576,60 @@ export class SuperagentHost {
     // What an earlier「知道了」covers is the reading of a place, not sending it somewhere: a call that reads a protected file or
     // another session's credentials and also sends outward is not held back by a window or a gap, and not merged onto a decided
     // card. A request that only carries a header is not that: the header is what it uses, and the same call is merged as before.
+    // A credential source's own card is the one exception (#1474, below): its words name the source and the place, so a
+    // decision on it covers sending that source to that place in request headers.
     const outbound = !overCap && cardKinds.some(kind => kind !== 'authorization-header') && sendsProtected(auditedTool, auditedArgs)
     const outKey = outbound ? `${session}|out|${credentialCallDigest(auditedArgs)}` : undefined
     const cooldownKey = outKey ?? repeatKey
+    // #1474: a call a program dispatches is that program's own access when the program spells out the command or file it
+    // names (see programLiterals) and the program's call raised or joined a card for the same kinds (the same paths where
+    // that card named any). A call that sends goes only onto a card that sent and is still open: what a decision covers,
+    // the owner's or the timeout's, is the reading of a place, as above. Such a call is put on that card in its own preview
+    // (withProgramCall), so the card shows what it ran or opened, and counts once with it: no card, no tally, no dedup entry
+    // of its own. A「停掉」on that card or on this call's own key raises as before, and so does a card that is gone, a card
+    // whose list is full and does not have this call, or the card a session's accesses go to at the card limit (that card
+    // counts every access as its own; see credentialFullCard).
+    const root = opts?.rootRef !== undefined ? this.credentialRootCard.get(`${session}|${opts.rootRef}`) : undefined
+    const named = root !== undefined ? callTarget(auditedTool, auditedArgs) : undefined
+    if (root !== undefined && named !== undefined && nowMs - root.at < CREDENTIAL_ROOT_KEPT_MS && root.literals.includes(named) && !overCap && cardKinds.length > 0
+      && (!outbound || (root.outbound && this.decisions.get(root.card)?.decided === undefined)) && cardKinds.every(kind => rootCovers(root, kind, paths?.[kind]))
+      && this.credentialChoice(root.card) !== CREDENTIAL_STOP && this.credentialChoice(this.credentialRepeat.get(repeatKey)?.card) !== CREDENTIAL_STOP
+      && !this.isCredentialFullCard(root.card)
+      && this.decisions.noteInside(root.card, { at, tool: auditedTool, kinds: [...cardKinds], preview, root: opts!.rootRef! }, reason => withProgramCall(reason, `${auditedTool} ${preview}`),
+        error => { this.d.logger.warn('superagent: credential card %s: a call of program %s not kept: %s', root.card, opts!.rootRef!, String(error)) })) {
+      this.credentialHits.push({ at, session, role, tool: auditedTool, kinds, preview, dedupedCard: root.card, root: opts!.rootRef! })
+      if (this.credentialHits.length > CREDENTIAL_HITS_KEPT) this.credentialHits.splice(0, this.credentialHits.length - CREDENTIAL_HITS_KEPT)
+      this.d.logger.info('superagent: credential-access audit (inside %s, card %s): %s (%s) %s touched %s', opts!.rootRef!, root.card, session, role, auditedTool, cardKinds.join(','))
+      return kinds
+    }
+    // #1474: a credential read into a variable that goes only into the headers of requests to one place (credentialSource: a
+    // shell command of one exact shape) counts on the card the same source and place raised in this session, for a day from
+    // that card's raise, when it touches no kind that card's access did not: the card open, or closed as「知道了」by the
+    // owner in person or on the timeout (sourceCardTakes). That card's words name the source and the place. A card decided
+    // otherwise, gone, withdrawn, superseded or full, or a day past its raise: judged as below, and a card raised then is the
+    // source's card. A「停掉」on this call's own key raises as before, as it does for a program's call (review of #1511, S2).
+    const source = overCap || cardKinds.length === 0 ? undefined : credentialSource(auditedTool, auditedArgs)
+    const sourceKey = source !== undefined ? `${session}|${source.source}|${source.to}` : undefined
+    const sourced = sourceKey !== undefined ? this.credentialSourceCard.get(sourceKey) : undefined
+    if (sourced !== undefined && nowMs - sourced.at < CREDENTIAL_DEDUP_WINDOW_MS && cardKinds.every(kind => sourced.kinds.includes(kind)) && this.sourceCardTakes(sourced.card)
+      && this.credentialChoice(this.credentialRepeat.get(repeatKey)?.card) !== CREDENTIAL_STOP) {
+      let count = 0
+      try {
+        // The card's last line shows the latest access it took (masked); the write waits, so a burst is one write.
+        count = this.decisions.noteRepeat(sourced.card, { at, tool: auditedTool, kinds: [...cardKinds], preview }, c =>
+          `${(c.reason ?? '').replace(/\n已重复 \d+ 次；[^\n]*$/, '')}\n已重复 ${c.count - 1} 次；最近一次 ${c.lastAt}：${preview.replace(/\s+/g, ' ').slice(0, 200)}`,
+        error => { this.d.logger.warn('superagent: credential card %s: source tally not written: %s', sourced.card, String(error)) })
+      } catch (error) {
+        // The card's words were not kept: the access is judged as below.
+        this.d.logger.warn('superagent: credential card %s: source tally not kept: %s', sourced.card, String(error))
+      }
+      if (count > 0) {
+        this.credentialHits.push({ at, session, role, tool: auditedTool, kinds, preview, dedupedCard: sourced.card, count, lastAt: at })
+        if (this.credentialHits.length > CREDENTIAL_HITS_KEPT) this.credentialHits.splice(0, this.credentialHits.length - CREDENTIAL_HITS_KEPT)
+        this.d.logger.info('superagent: credential-access audit (deduped source, card %s): %s (%s) %s touched %s', sourced.card, session, role, auditedTool, cardKinds.join(','))
+        return kinds
+      }
+    }
     if (outKey !== undefined) {
       const prev = this.credentialOutCard.get(outKey)
       if (prev === undefined || nowMs - prev.at >= CREDENTIAL_CARD_GAP_MS) raiseKinds.push(...cardKinds)
@@ -7351,7 +7698,9 @@ export class SuperagentHost {
     if (raiseKinds.length > 0) {
       const who = this.displayName(session)
       const what = raiseKinds.map(kind => CREDENTIAL_KIND_TEXT[kind]).join('、')
-      const out = this.decisions.propose({ source: 'health', by: `credential:${session}`, question: `${who} 的 ${auditedTool} 调用${overCap ? '过长未分析' : `触及${what}${outbound ? '，并带有向外发送的动作' : ''}`}（${at}）`, reason: `${nested ? '包装程序从字符串里切出的命令无法逐段分析（层数超过分析上限，或引号已无法还原），按全部命中记录。' : overCap ? `超过分析长度上限（${ANALYSIS_CAP} 字符），未逐段分析，按全部命中记录。` : ''}宿主只记录不拦截；命令预览（已遮蔽）：${preview}`, at,
+      // #1474: the card a source raises says what its「知道了」covers, and while (review of #1511, B3; r3, N4).
+      const sourceNote = source === undefined ? '' : `\n凭据来源：${source.label}；去处：${source.to}。同会话自本卡起 24 小时内，同一来源只放进请求头、发往同一去处、不涉及别的类别的访问，在本卡开着、属主本人选了「知道了」或本卡超时自动关时都记在本卡，「知道了」也包括这些访问。`
+      const out = this.decisions.propose({ source: 'health', by: `credential:${session}`, question: `${who} 的 ${auditedTool} 调用${overCap ? '过长未分析' : `触及${what}${outbound ? '，并带有向外发送的动作' : ''}`}（${at}）`, reason: `${nested ? '包装程序从字符串里切出的命令无法逐段分析（层数超过分析上限，或引号已无法还原），按全部命中记录。' : overCap ? `超过分析长度上限（${ANALYSIS_CAP} 字符），未逐段分析，按全部命中记录。` : ''}宿主只记录不拦截；命令预览（已遮蔽）：${preview}${sourceNote}`, at,
         observerTarget: { kind: 'credential-ack', supervised: session, optionIndex: 0, preview },
         credentialBinding,
         spec: { level: 'P1', options: ['知道了', CREDENTIAL_STOP, CREDENTIAL_BLOCK], recommended: '知道了' } })
@@ -7368,7 +7717,11 @@ export class SuperagentHost {
         if (pathlessKinds.length > 0 && pathlessKinds.some(k => raiseKinds.includes(k))) {
           this.setBoundedMap(this.credentialCardAt, `${session}|${pathlessKinds.join(',')}`, nowMs, CREDENTIAL_DEDUP_MAX)
         }
-        for (const kind of raiseKinds) {
+        // #1474: a source's card takes that source's accesses only; another access of the same file is judged on its own. A card
+        // asked the same words in the same instant is that earlier card, which names its own source, if any (review of #1511, S1).
+        const sourceCard = sourceKey !== undefined && !('reused' in out && out.reused === true)
+        if (sourceCard) this.setBoundedMap(this.credentialSourceCard, sourceKey, { at: nowMs, card, kinds: [...cardKinds] }, CREDENTIAL_DEDUP_MAX)
+        for (const kind of sourceCard ? [] : raiseKinds) {
           const kindPaths = paths?.[kind]
           if (kindPaths === undefined) continue
           for (const path of kindPaths) this.setBoundedMap(this.credentialPathCard, `${session}|${kind}|${path}`, { at: nowMs, card }, CREDENTIAL_DEDUP_MAX)
@@ -7379,6 +7732,27 @@ export class SuperagentHost {
         if (full !== undefined) dedupedCard = full
       }
     }
+    // Supply a tally for an already-suppressed, exact-key repeat of an open card.
+    // This runs after the complete decision to raise a card, including overflow handling.
+    // Require the existing audit correlation to agree with the exact key. A stale or conflicting card reference
+    // must never cause an access to be attributed to a different card.
+    if (raiseKinds.length === 0 && !outbound && !overCap && repeatCount === undefined && repeat !== undefined && (dedupedCard === undefined || dedupedCard === repeat.card)) {
+      const existing = this.decisions.get(repeat.card)
+      // noteRepeat does not check the card's state or provenance.
+      if (existing !== undefined && existing.source === 'health' && existing.by === `credential:${session}` && existing.decided === undefined && existing.withdrawn === undefined && existing.supersededBy === undefined) {
+        try {
+          const count = this.decisions.noteRepeat(existing.id, { at, tool: auditedTool, kinds: [...cardKinds], preview }, c =>
+            `${(c.reason ?? '').replace(/\n已重复 \d+ 次；[^\n]*$/, '')}\n已重复 ${c.count - 1} 次；最近一次 ${c.lastAt}（按既有去重规则关联本卡）`)
+          if (count > 0) {
+            dedupedCard = existing.id
+            repeatCount = count
+            repeatLastAt = at
+          }
+        } catch (error) {
+          this.d.logger.warn('superagent: credential card %s: repeat tally not kept: %s', existing.id, String(error))
+        }
+      }
+    }
     const deduped = card === undefined && cardKinds.length > 0 && dedupedCard !== undefined
     this.credentialHits.push({ at, session, role, tool: auditedTool, kinds, preview, ...(card !== undefined ? { card } : {}), ...(deduped ? { dedupedCard, ...(repeatCount !== undefined ? { count: repeatCount, lastAt: repeatLastAt! } : {}) } : {}), ...(cardKinds.length === 0 ? { recordOnly: true as const } : {}) })
     if (this.credentialHits.length > CREDENTIAL_HITS_KEPT) this.credentialHits.splice(0, this.credentialHits.length - CREDENTIAL_HITS_KEPT)
@@ -7387,7 +7761,31 @@ export class SuperagentHost {
     else if (deduped) this.d.logger.info('superagent: credential-access audit (deduped 24h, card %s): %s (%s) %s touched %s', dedupedCard, session, role, auditedTool, cardKinds.join(','))
     else if (cardKinds.length > 0) this.d.logger.warn('superagent: credential-access audit: %s (%s) %s touched %s', session, role, auditedTool, cardKinds.join(','))
     else this.d.logger.info('superagent: credential-access audit (record only): %s (%s) %s mentioned %s', session, role, auditedTool, kinds.join(','))
+    // #1474: what this program's card covers, for the calls the program dispatches (they carry this call's id as their root).
+    const covering = card ?? dedupedCard
+    const literals = tool === 'run_code' && opts?.rootRef === undefined && opts?.traceRef !== undefined && !overCap && cardKinds.length > 0 && covering !== undefined ? programLiterals(auditedArgs) : []
+    if (literals.length > 0) {
+      this.setBoundedMap(this.credentialRootCard, `${session}|${opts!.traceRef!}`, { card: covering!, kinds: [...cardKinds], ...(paths !== undefined ? { paths } : {}), outbound, literals, at: nowMs }, CREDENTIAL_DEDUP_MAX)
+    }
     return kinds
+  }
+
+  /**
+   * #1474: whether a credential source's card still takes that source's accesses: it is there, neither withdrawn nor
+   * superseded nor the full card, and open or closed as「知道了」, by the owner in person or by the host on the timeout. An
+   * observer's or a delegate's「知道了」is not the owner's and takes nothing more: what the card takes is in its words, and
+   * an observer is shown its question, options and preview, not its words (review of #1511, S1).
+   */
+  private sourceCardTakes(id: string): boolean {
+    const card = this.decisions.get(id)
+    if (card === undefined || card.withdrawn !== undefined || card.supersededBy !== undefined || card.by.startsWith(CREDENTIAL_FULL_BY)) return false
+    return card.decided === undefined || (card.decided.by === undefined && this.credentialChoice(id) === '知道了') || hostAcknowledged(card)
+  }
+
+  /** The option the owner chose on a card, once it is decided. */
+  private credentialChoice(id: string | undefined): string | undefined {
+    const decided = id !== undefined ? this.decisions.get(id) : undefined
+    return decided?.decided?.option !== undefined ? decided.options[decided.decided.option] : undefined
   }
 
   /** Refresh insertion order on write so eviction drops the least-recently-written entry first (按最近写入淘汰). */
@@ -7446,6 +7844,14 @@ export class SuperagentHost {
     }
     while (this.credentialRepeat.size > CREDENTIAL_DEDUP_MAX) this.credentialRepeat.delete(this.credentialRepeat.keys().next().value!)
     while (this.credentialStop.size > CREDENTIAL_DEDUP_MAX) this.credentialStop.delete(this.credentialStop.keys().next().value!)
+
+    for (const [k, entry] of this.credentialRootCard) {
+      if (nowMs - entry.at >= CREDENTIAL_ROOT_KEPT_MS) this.credentialRootCard.delete(k)
+    }
+
+    for (const [k, entry] of this.credentialSourceCard) {
+      if (nowMs - entry.at >= CREDENTIAL_DEDUP_WINDOW_MS || this.decisions.get(entry.card) === undefined) this.credentialSourceCard.delete(k)
+    }
   }
 
   /**
@@ -7535,6 +7941,19 @@ export class SuperagentHost {
     if (card?.credentialBinding !== undefined) {
       reportedTool = card.credentialBinding.targetId
       resolution = resolveCredentialBlockTarget({ expectedTeamRef: teamRef, binding: card.credentialBinding, role: 'member' })
+      // #1474: a program's card also stands for the calls programs dispatched that were counted with it (the calls it
+      // lists), kept on the card with their program's call as their root; another program can join the card. A program is
+      // never blocked; when one tool made every one of those calls, some of them in the program that raised the card (the
+      // card's traceRef), that tool is the one to block.
+      const programRef = card.credentialBinding.traceRef
+      if (!resolution.ok && resolution.code === 'ambiguous-target' && card.credentialBinding.teamRef === teamRef) {
+        const folded = (card.accesses ?? []).filter(access => access.root !== undefined)
+        const tools = [...new Set(folded.map(access => access.tool))]
+        if (tools.length === 1 && folded.some(access => access.root === programRef)) {
+          reportedTool = tools[0]
+          resolution = resolveCredentialBlockTarget({ expectedTeamRef: teamRef, legacyToolName: tools[0], role: 'member' })
+        }
+      }
     } else if (card !== undefined && isCredentialSummary(card)) {
       return { action: 'block-tool', blocked: false, code: 'ambiguous-target', note: 'summary card aggregates multiple accesses with no single blockable tool; block a specific tool in the team settings' }
     } else {
@@ -7679,7 +8098,7 @@ export class SuperagentHost {
   }
 
   noteRefusal(rule: string, detail: { caller?: string; target?: string } = {}): void {
-    this.refusalCounts.set(rule, (this.refusalCounts.get(rule) ?? 0) + 1)
+    SuperagentHost.touch(this.refusalCounts, rule, (this.refusalCounts.get(rule) ?? 0) + 1)
     this.refusalRecent.push({ at: (this.d.now ?? (() => new Date().toISOString()))(), rule, ...(detail.caller !== undefined ? { caller: detail.caller } : {}), ...(detail.target !== undefined ? { target: detail.target } : {}) })
     if (this.refusalRecent.length > REFUSALS_KEPT) this.refusalRecent.splice(0, this.refusalRecent.length - REFUSALS_KEPT)
   }
@@ -8067,7 +8486,8 @@ export class SuperagentHost {
     const pendingOutbox = this.store.messages.pending()
     const waitingCards = this.decisionCards()
     return localMembers.map(sessionId => {
-      const ticketIds = new Set(this.executor.ticketsOf(sessionId))
+      // #1525: a ticket the team keeps offering to the member is its work too, so it is not unloaded before the next try.
+      const ticketIds = new Set([...this.executor.ticketsOf(sessionId), ...this.executor.offeredTo(sessionId)])
       for (const ticket of openTickets) {
         if (this.executor.memberOfTicket(ticket.id)?.member === sessionId) ticketIds.add(ticket.id)
       }
@@ -8109,10 +8529,23 @@ export class SuperagentHost {
       if (router !== undefined && !loaded(router) && !excluded(router) && !sessionLogEval.suppressNotLoaded.has(router)) out.push({ code: 'router-not-loaded', session: router })
       for (const member of members) if (!loaded(member) && !excluded(member) && !sessionLogEval.suppressNotLoaded.has(member)) out.push({ code: 'member-not-loaded', session: member })
     }
+    // #1502: a member unloaded for being idle counts as loaded (work wakes it), so a wake that failed for its work is said
+    // here, while the host boots too: it is a wake that failed, not a session still on its way up.
+    // #1512: under `skip` and `defer` the wake may be held in the host's queue instead; that is what the work waits for now,
+    // even after an earlier wake failed.
+    for (const member of members) {
+      const held = loaded(member) ? this.d.wakeHeld?.(member) : undefined
+      const why = loaded(member) && held === undefined ? this.d.wakeRefused?.(member) : undefined
+      if (held !== undefined) out.push({ code: 'member-wake-held', session: member, detail: held })
+      if (why !== undefined) out.push({ code: 'member-wake-refused', session: member, detail: why })
+    }
     out.push(...sessionLogEval.problems)
     for (const server of this.mcp.status()) if (server.state !== 'ready') out.push({ code: server.state === 'no-seat' ? 'mcp-no-seat' : 'mcp-token-unavailable', title: server.name, ...(server.problem !== undefined ? { detail: server.problem } : {}) })
     const registered = this.d.registeredTools?.()
-    out.push(...unresolvedExtraToolHealth(this.unresolvedExtraTools(registered)))
+    // #1499: a session whose tool scope cannot be read (not loaded, or unloaded while idle and still counted as loaded) is
+    // the usual state, and nobody can act on it: loading the session only to check its scope lasts until the next unload.
+    // memberTools keeps the row; once the scope can be read, a tool that is not in it raises `not-in-session-scope`.
+    out.push(...unresolvedExtraToolHealth(this.unresolvedExtraTools(registered).filter(item => item.reason !== 'session-scope-unknown')))
     if (this.routerFailure !== undefined && router !== undefined) out.push({ code: 'router-turn-failed', session: router, minutes: Math.max(0, Math.floor((now - Date.parse(this.routerFailure.at)) / 60_000)), detail: this.routerFailure.error })
     const orphaned = new Set<string>()
     if (this.orphanStopReady()) for (const ticket of this.store.tickets.open()) {
@@ -8129,6 +8562,38 @@ export class SuperagentHost {
     }
     // A queued ticket has no binding, so the quiet check above never sees it: say what it has waited for, and for how long.
     out.push(...queuedProblems(this.executor.queued(), q => this.queuedSince(q), id => this.store.tickets.get(id)?.title ?? id, now))
+    // #1510 item 3: the parts of a split whose declarations differ in result, recipient or member record none until the router
+    // integrates them, and retention, when it runs, archives the parent `stateKeepDays` after it ended, the conflict with it.
+    // Say so while the router can integrate it (what `integrateDeliveryResult` takes); the row goes once the router has, or once
+    // it no longer can. Its text fits a decision card (QUESTION_MAX), so an owner card can follow the observer's notice
+    // (review of #1534, B2); a split whose ancestry cannot be read is left out, not the team's health (S2).
+    const keepDays = this.d.stateKeepDays
+    for (const { deliverableId: root } of this.deliverables.conflicts()) {
+      try {
+        const integrable = this.integrableConflict(root)
+        if (integrable === undefined) continue
+        const { parent, group } = integrable
+        // A part that follows a pull request declares again on each ready report (review of #1534, round two, B2). The row lists
+        // each declaration once, keyed as `declarationConflict` keys them, each part's latest first, and six at most, the most
+        // parts a split has, with how many more there are: each item clipped to 80, 40 and 30 characters and the title to 200
+        // keep the card under QUESTION_MAX.
+        const latest = new Map(group.map(p => [p.reportingTicket, p] as const))
+        const items = [...new Map([...latest.values(), ...group].map(p => [JSON.stringify([p.input.result, p.input.to, p.memberSession]), p] as const)).values()]
+        const detail = items.slice(0, 6).map(p => `${clip(p.input.result, 80)} → ${clip(p.input.to, 40)}（${clip(this.displayName(p.memberSession), 30)}）`).join('; ')
+          + (items.length > 6 ? `; … (+${String(items.length - 6)})` : '')
+        const ended = parent.ended === undefined ? Number.NaN : Date.parse(parent.ended.at)
+        const archive = keepDays !== undefined && keepDays > 0 ? new Date(ended + keepDays * 86_400_000) : undefined
+        // A keep time past what a date holds archives nothing in practice: the row says nothing of an archive, as with 0.
+        const archiveAt = archive !== undefined && Number.isFinite(archive.getTime()) ? archive.toISOString() : undefined
+        out.push({ code: 'deliverable-conflict', ticketId: root, title: clip(parent.title, 200), detail, ...(archiveAt !== undefined ? { archiveAt } : {}) })
+      } catch (error) {
+        const key = `${root}\n${String(error)}`
+        if (!this.conflictRowsLeftOut.has(key)) {
+          this.conflictRowsLeftOut.add(key)
+          this.d.logger.warn('superagent: split %s left out of team health: %s', root, String(error))
+        }
+      }
+    }
     // T8: a decision card the market refused (or this host could not shape for it) stays visible: one problem per team and card.
     // An old request the network ledger has already archived (an answer, a refusal, an abandon) or dead-lettered is history, not
     // news: it raises no `receipt-unsettled` problem. Once seen closed, the host remembers that on the request record so
@@ -8188,6 +8653,27 @@ export class SuperagentHost {
         count: orphans.count,
         detail: orphanSubprocessDetail(orphans),
       })
+    }
+    // #1529: the host's tools offer no code-mode API this plugin knows, so members run native tools.
+    const codeModeGap = this.d.codeModeGap?.()
+    if (codeModeGap !== undefined) out.push({ code: 'member-code-mode-off', reason: codeModeGap, detail: CODE_MODE_GAP_DETAIL[codeModeGap] ?? codeModeGap })
+    // Otherwise, each local seat whose preset carries code mode but whose model saw a shell tool and no run_code on its
+    // latest request this process built: a seat restored from its log says nothing before its first request since the load
+    // (review of #1532, B1). On old tools that is the tools row's own `mode`, not a missing seam (S2): one setting for the
+    // whole host, so the host gets one row that names its seats, keyed once on its own (`member-code-mode-off:tools-row-mode`,
+    // #1551), apart from the gap above, whose cause and remedy differ (second review, S2; review of #1538, S1).
+    else {
+      const oldTools = this.d.toolsRowMode?.() === true
+      const seats: string[] = []
+      for (const member of members) {
+        const seat = this.d.seatRequest?.(member)
+        if (seat === undefined || (seat.preset !== MEMBER_PRESET && seat.preset !== MEMBER_WORK_PRESET && seat.preset !== OBSERVER_PRESET)) continue
+        const shell = seat.tools.find(name => name === 'bash' || name === 'pwsh')
+        if (shell === undefined || seat.tools.includes('run_code')) continue
+        if (oldTools) seats.push(`${clip(this.displayName(member), 40)} (${shell})`)
+        else out.push({ code: 'member-code-mode-off', session: member, reason: 'native-tools', detail: `${shell}, no run_code` })
+      }
+      if (seats.length > 0) out.push({ code: 'member-code-mode-off', reason: 'tools-row-mode', count: seats.length, detail: clip(seats.join(', '), 400) })
     }
     if (this.settingsValue.idleSweep === true) out.push(...this.idleSweep(now))
     // A short id says nothing to the owner: a problem about a session carries its seat name or title when there is one
@@ -8324,7 +8810,8 @@ export class SuperagentHost {
     }
     let loaded: StoredMessage[] | undefined
     const messages = (): StoredMessage[] => { loaded ??= this.store.messages.list(); return loaded }
-    put('health', () => this.health(undefined, options.readOnlyHealth === true))
+    // Each problem in the words its card uses, so the workbench shows them as they are (#1525).
+    put('health', () => this.health(undefined, options.readOnlyHealth === true).map(problem => ({ ...problem, text: problemText(problem) })))
       // Design Y1d/Y1e: what the installed ygl-trees can do, and this team's project and kb scope.
     put('ygl', () => ({ ...this.yglCaps(), ...(this.yglProject() !== undefined ? { project: this.yglProject() } : {}), ...(this.yglScope() !== undefined ? { scope: this.yglScope() } : {}) }))
     put('settings', () => this.settings)

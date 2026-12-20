@@ -8,7 +8,7 @@ import { QUIET_MINUTES } from '../../src/superagent/host/index.ts'
 import { HEALTH_TICK_MS } from '../../src/superagent/host/health-reminders.ts'
 import { DecisionBook } from '../../src/superagent/host/decisions.ts'
 
-async function team(loaded: Set<string>, settled = () => true, deliver: (id: string, text: string) => boolean = () => true, sessionName: (id: string) => string = id => id) {
+async function team(loaded: Set<string>, settled = () => true, deliver: (id: string, text: string) => boolean = () => true, sessionName: (id: string) => string = id => id, extra: Record<string, unknown> = {}) {
   const { SuperagentHost } = await import('../../src/superagent/host/index.ts')
   const { routeItem } = await import('../../src/superagent/host/tools.ts')
   const clock = { ms: Date.parse('2026-11-10T00:00:00Z') }
@@ -17,7 +17,7 @@ async function team(loaded: Set<string>, settled = () => true, deliver: (id: str
   const h = new SuperagentHost({
     canvasTeam: (name: string) => name === 'team' ? { local: ['session-r', 'session-a'], remote: [] } : undefined, home, logger: { info: () => {}, warn: () => {} },
     deliverToSession: deliver, interval: (fn: () => void, ms: number) => { if (ms === HEALTH_TICK_MS) tick = fn; return () => {} }, memberTurn: () => ({ quiet: true, text: '' }), sessionName,
-    sessionLoaded: (id: string) => loaded.has(id), bootSettled: settled, now: () => new Date(clock.ms).toISOString(),
+    sessionLoaded: (id: string) => loaded.has(id), bootSettled: settled, now: () => new Date(clock.ms).toISOString(), ...extra,
   } as never)
   expect(h.saveSettings({ canvas: 'team', router: 'session-r' }, () => true)).toMatchObject({ ok: true })
   h.start()
@@ -26,6 +26,45 @@ async function team(loaded: Set<string>, settled = () => true, deliver: (id: str
 }
 
 describe('the health check', () => {
+  it('#1502: says a member counted as loaded whose wake failed, with the reason, and only while that holds', async () => {
+    const refused = new Map([['session-a', 'memory-budget']])
+    const warm = await team(new Set(['session-r', 'session-a']), undefined, undefined, undefined, { wakeRefused: (id: string) => refused.get(id) })
+    expect(warm.h.health()).toEqual([{ code: 'member-wake-refused', session: 'session-a', detail: 'memory-budget' }])
+    refused.clear()
+    expect(warm.h.health()).toEqual([])
+    await warm.h.stop()
+    // While the host boots, a session not loaded yet is not said, but a wake that failed is.
+    const booting = await team(new Set(['session-r', 'session-a']), () => false, undefined, undefined, { wakeRefused: (id: string) => id === 'session-a' ? 'memory-budget' : undefined })
+    expect(booting.h.health()).toEqual([{ code: 'member-wake-refused', session: 'session-a', detail: 'memory-budget' }])
+    await booting.h.stop()
+    // A member not loaded already has member-not-loaded: the refusal is not said twice.
+    const cold = await team(new Set(['session-r']), undefined, undefined, undefined, { wakeRefused: () => 'memory-budget' })
+    expect(cold.h.health()).toEqual([{ code: 'member-not-loaded', session: 'session-a' }])
+    await cold.h.stop()
+    const { problemText } = await import('../../src/superagent/host/health-reminders.ts')
+    expect(problemText({ code: 'member-wake-refused', session: 'session-a', detail: 'memory-budget' })).toContain('成员会话 session-a 已空闲卸载，来活时唤醒失败（memory-budget）')
+  })
+
+  it('#1512: says a wake held in the queue instead, with the reason, while it is held, even after an earlier one failed', async () => {
+    const held = new Map([['session-a', 'memory-budget']])
+    const warm = await team(new Set(['session-r', 'session-a']), undefined, undefined, undefined, { wakeHeld: (id: string) => held.get(id), wakeRefused: (id: string) => id === 'session-a' ? 'heap-budget' : undefined })
+    expect(warm.h.health()).toEqual([{ code: 'member-wake-held', session: 'session-a', detail: 'memory-budget' }])
+    held.set('session-a', 'heap-budget')
+    expect(warm.h.health()).toEqual([{ code: 'member-wake-held', session: 'session-a', detail: 'heap-budget' }])
+    held.clear()
+    expect(warm.h.health()).toEqual([{ code: 'member-wake-refused', session: 'session-a', detail: 'heap-budget' }])
+    await warm.h.stop()
+    // A member not loaded already has member-not-loaded.
+    const cold = await team(new Set(['session-r']), undefined, undefined, undefined, { wakeHeld: () => 'memory-budget' })
+    expect(cold.h.health()).toEqual([{ code: 'member-not-loaded', session: 'session-a' }])
+    await cold.h.stop()
+    const { problemText } = await import('../../src/superagent/host/health-reminders.ts')
+    expect(problemText({ code: 'member-wake-held', session: 'session-a', detail: 'memory-budget' })).toContain('成员会话 session-a 已空闲卸载，来活时的唤醒因宿主内存超出唤醒预算（memory-budget）挂在唤醒队列里')
+    // #1524: when memory falls the guard checks the wake again, and a log too large to replay is still refused.
+    // Review of #1533 (nit 3): the whole card, which the zh banner equals (team-health-banner.client.spec.tsx).
+    expect(problemText({ code: 'member-wake-held', session: 'session-a', detail: 'memory-budget' })).toBe('成员会话 session-a 已空闲卸载，来活时的唤醒因宿主内存超出唤醒预算（memory-budget）挂在唤醒队列里，它的活可能还在等这次唤醒。宿主内存回落后唤醒守卫会再查一次，日志太大无法回放（heap-expansion、log-too-large）时仍会被拒，要先轮转它的日志；也可以请总工把活改派给已加载的成员')
+  })
+
   it('owner decision card 2026-11-23: a problem about a session carries its seat name or title, the key stays the id', async () => {
     const named = await team(new Set(['session-r']), undefined, undefined, id => id === 'session-a' ? '开发席 (aaaaaaaa)' : id)
     expect(named.h.health()).toEqual([{ code: 'member-not-loaded', session: 'session-a', name: '开发席 (aaaaaaaa)' }])
@@ -125,6 +164,8 @@ describe('the health check', () => {
     expect(m.h.state().health).toEqual([])
     m.clock.ms += (QUIET_MINUTES + 5) * 60_000
     expect(m.h.health()).toEqual([expect.objectContaining({ code: 'ticket-quiet', ticketId: ticket, minutes: QUIET_MINUTES + 5 })])
+    // The state gives each problem in the words its card uses, so the workbench shows them as they are (#1525).
+    expect(m.h.state().health).toEqual([expect.objectContaining({ code: 'ticket-quiet', text: `工单「做事」已经 ${String(QUIET_MINUTES + 5)} 分钟没有动静` })])
     await m.h.stop()
   })
 })
@@ -146,6 +187,8 @@ describe('#1330 orphaned running ticket', () => {
     const m = await orphan()
     try {
       expect(m.h.health()).toContainEqual(expect.objectContaining({ code: 'ticket-orphaned', ticketId: m.ticketId }))
+      // Review of #1575, B1: the team page says what the owner's card says, by the ticket's title.
+      expect(m.h.state().health).toContainEqual(expect.objectContaining({ code: 'ticket-orphaned', text: '工单「做事」没有持票席：最近一次派单还在进行，却没有成员在做' }))
       m.tick()
       const card = m.h.decisionCards().find(c => c.orphanStop?.ticketId === m.ticketId)!
       expect(card).toMatchObject({ level: 'P0', options: ['结掉', '保留'], orphanStop: { assignmentId: m.assignment.id } })
@@ -165,6 +208,12 @@ describe('#1330 orphaned running ticket', () => {
     } finally { await m.h.stop() }
   })
 
+  it('a code with no words of its own names itself and its ticket, and judges nothing (review of #1575, B1)', async () => {
+    const { problemText } = await import('../../src/superagent/host/health-reminders.ts')
+    expect(problemText({ code: 'ticket-unnamed', ticketId: 't-0123abcd', title: '做事' })).toBe('问题 ticket-unnamed（工单「做事」）')
+    expect(problemText({ code: 'ticket-unnamed', ticketId: 't-0123abcd' })).toBe('问题 ticket-unnamed（工单「t-0123abcd」）')
+  })
+
   it('keeps the ticket and never renews its card after choosing 保留', async () => {
     const m = await orphan()
     try {
@@ -175,6 +224,8 @@ describe('#1330 orphaned running ticket', () => {
       m.tick()
       expect(m.h.decisionCards().some(c => c.orphanStop?.ticketId === m.ticketId)).toBe(false)
       expect(m.h.store.tickets.get(m.ticketId)?.ended).toBeUndefined()
+      // Review of #1575, round two: with no card left to choose on, the row still says only what holds.
+      expect(m.h.state().health).toContainEqual(expect.objectContaining({ code: 'ticket-orphaned', text: '工单「做事」没有持票席：最近一次派单还在进行，却没有成员在做' }))
     } finally { await m.h.stop() }
   })
 
@@ -255,6 +306,35 @@ describe('queued tickets (field report 2026-11-19: eleven queued for days beside
 })
 
 describe('queued tickets beside a free member (#744 review R1)', () => {
+  it('#1525: a ticket the team keeps offering to a member counts as that member\'s work until the ticket ends', async () => {
+    const m = await team(new Set(['session-r', 'session-a']), () => true, (id, text) => !(id === 'session-a' && text.startsWith('[superagent assignment]')))
+    const ticket = m.open()
+    const workOf = (): number | undefined => m.h.localMemberResetWorkloads('').find(r => r.sessionId === 'session-a')?.openTickets
+    await vi.waitFor(() => {
+      expect(m.h.executor.list()).toEqual([])
+      expect(m.h.executor.queued()).toEqual([expect.objectContaining({ ticketId: ticket, reason: 'delivery-refused', member: 'session-a' })])
+    })
+    expect(workOf()).toBe(1)
+    m.h.stopTicket(ticket, 'test stop')
+    expect(workOf()).toBe(0)
+    await m.h.stop()
+  })
+  it('#1525: a ticket the router hands to another member, here a busy one, no longer counts for the member that refused it (review of #1569, N1)', async () => {
+    const three = { canvasTeam: (name: string) => name === 'team' ? { local: ['session-r', 'session-a', 'session-b'], remote: [] } : undefined }
+    const m = await team(new Set(['session-r', 'session-a', 'session-b']), () => true, (id, text) => !(id === 'session-a' && text.startsWith('[superagent assignment]')), id => id, three)
+    const workOf = (id: string): number | undefined => m.h.localMemberResetWorkloads('').find(r => r.sessionId === id)?.openTickets
+    const first = m.open()
+    await vi.waitFor(() => { expect(m.h.executor.bindingOf('session-b')?.ticketId).toBe(first) })
+    const second = m.open()
+    await vi.waitFor(() => { expect(m.h.executor.queued()).toEqual([expect.objectContaining({ ticketId: second, reason: 'delivery-refused', member: 'session-a' })]) })
+    expect(workOf('session-a')).toBe(1)
+    // The team now keeps it for B alone, who is busy with the first: A no longer holds it.
+    expect(m.h.assignTicket(second, 'session-b')).toMatchObject({ ok: true })
+    await vi.waitFor(() => { expect(m.h.executor.queued()).toEqual([expect.objectContaining({ ticketId: second, reason: 'member-busy', member: 'session-b' })]) })
+    expect(workOf('session-a')).toBe(0)
+    expect(workOf('session-b')).toBe(2)
+    await m.h.stop()
+  })
   it('names a ticket whose delivery to a free member keeps being refused, with the member', async () => {
     let attempts = 0
     const m = await team(new Set(['session-r', 'session-a']), () => true, (id, text) => { if (id === 'session-a' && text.startsWith('[superagent assignment]')) { attempts++; return false } return true })

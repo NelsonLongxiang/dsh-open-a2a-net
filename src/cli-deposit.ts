@@ -321,6 +321,31 @@ export function verifyForwardCheckQuery(
   }
 }
 
+/**
+ * #1492: the bytes a CLI identity signs to read the receipt for one task it sent — one row, read-only, the inbox
+ * cursor untouched. Domain-separated from the other CLI forms; the CLI builds the identical array (`cli/a2a.mjs`).
+ */
+export const receiptReadPayload = (handle: string, from: string, taskId: string, contextId: string, ts: number): string =>
+  JSON.stringify(['a2a-receipt-read-v1', handle, from, taskId, contextId, ts])
+
+/**
+ * #1492: whether a receipt read is signed by `handle`'s deposited key (live or offline tombstone), fresh within
+ * `ADMISSION_QUERY_WINDOW_MS`, over exactly the sender, task and conversation it names.
+ */
+export function verifyReceiptRead(
+  publicKeySpkiBase64: string | undefined,
+  q: { handle: string; from: string; taskId: string; contextId: string; ts: number; sig: string },
+  now: number,
+): boolean {
+  if (publicKeySpkiBase64 === undefined || publicKeySpkiBase64 === '' || q.handle === '' || q.from === '' || q.taskId === '' || q.contextId === '' || !Number.isFinite(q.ts) || Math.abs(now - q.ts) > ADMISSION_QUERY_WINDOW_MS || q.sig === '') return false
+  try {
+    const publicKey = createPublicKey({ key: Buffer.from(publicKeySpkiBase64, 'base64'), format: 'der', type: 'spki' })
+    return verify(null, Buffer.from(receiptReadPayload(q.handle, q.from, q.taskId, q.contextId, q.ts)), publicKey, Buffer.from(q.sig, 'base64'))
+  } catch {
+    return false
+  }
+}
+
 export const MAILBOX_CAP = 64
 export const MAILBOX_TEXT_CAP = 4000
 /** #990: cap on orphaned `nextSeq` cursors kept after their deposit and mailbox are gone. */
@@ -604,6 +629,26 @@ export class CliDepositStore {
 
   readMail(handle: string): readonly CliMail[] {
     return [...(this.mailbox.get(handle) ?? [])]
+  }
+
+  /**
+   * #1492: the row in `handle`'s own mailbox that answers task `taskId` (its `receipt_for`) from `from` in conversation
+   * `contextId` — the newest result among them, else the newest interim one (an acknowledgement, a progress step or a
+   * question, as the ledger's holdsRow counts them), so a late interim row never hides the result. Null when none
+   * matches; 'scope' when none matches but the ledger accepted (settled or held) a receipt for the task from another
+   * sender or conversation — a row the ledger turned away (anyone may mail one) never makes a refusal, and with
+   * `trustVerdicts` false (settlementAuth off, which stores most rows settled without judging them) no row does.
+   * A question is told by its canonical transport id `attention-<task>-<qid>`; one sent on another id reads as a
+   * result. Reads only: no cursor moves.
+   */
+  receiptRow(handle: string, taskId: string, from: string, contextId: string, trustVerdicts = true): CliMail | null | 'scope' {
+    const rows = (this.mailbox.get(handle) ?? []).filter(m => m.receipt_for === taskId)
+    const exact = rows.filter(m => m.from === from && m.context_id === contextId)
+    const interim = (m: CliMail): boolean => m.disposition === 'acknowledged' || m.disposition === 'progress'
+      || (m.disposition === 'attention' && m.task_id?.startsWith(`attention-${taskId}-`) === true)
+    const row = exact.find(m => !interim(m)) ?? exact[0]
+    if (row !== undefined) return row
+    return trustVerdicts && rows.some(m => m.settlement === 'settled' || m.settlement === 'held') ? 'scope' : null
   }
 
   /** gh#113: the mailbox with its seq bounds and loss counter; `afterSeq` keeps only newer rows. */

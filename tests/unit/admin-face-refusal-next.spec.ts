@@ -9,7 +9,7 @@ import { LayoutStore } from '../../src/layout-store.ts'
 import { CANVAS_MEMBER_CAP, CanvasStore } from '../../src/canvas-store.ts'
 
 type Handler = (req: unknown, res: unknown) => void
-const CODES = ['canvas-action', 'canvas-add-member', 'canvas-add-unsaved', 'canvas-cli-member', 'canvas-confirm', 'canvas-exists', 'canvas-failed', 'canvas-home-lookup', 'canvas-member-input', 'canvas-name', 'canvas-remove', 'canvas-remove-failed', 'canvas-remove-member', 'canvas-root', 'canvas-suspended', 'cli-publish', 'cli-signature-invalid', 'cli-signature-required', 'fleet-failed', 'fleet-input', 'fleet-member', 'fleet-peer-http', 'fleet-peer-not-json', 'fleet-peer-untracked', 'join-failed', 'join-session', 'label', 'layout-action', 'layout-document', 'leave-failed', 'no-team', 'read-only']
+const CODES = ['canvas-action', 'canvas-add-member', 'canvas-add-unsaved', 'canvas-cli-member', 'canvas-confirm', 'canvas-exists', 'canvas-failed', 'canvas-home-lookup', 'canvas-member-input', 'canvas-name', 'canvas-remove', 'canvas-remove-failed', 'canvas-remove-member', 'canvas-root', 'canvas-suspended', 'cli-publish', 'cli-receipt-read-input', 'cli-receipt-read-signature', 'cli-receipt-scope', 'cli-signature-invalid', 'cli-signature-required', 'fleet-failed', 'fleet-input', 'fleet-member', 'fleet-peer-http', 'fleet-peer-not-json', 'fleet-peer-untracked', 'join-failed', 'join-session', 'label', 'layout-action', 'layout-document', 'leave-failed', 'no-team', 'read-only']
 const STORE_CODES = ['no-team', 'read-only']
 
 function mount(over: Record<string, unknown> = {}) {

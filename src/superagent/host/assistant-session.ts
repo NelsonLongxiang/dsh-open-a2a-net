@@ -12,6 +12,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { MessageId, type UserMessage } from '@deepseek-ai/dsh-llm'
 import { OWNER_REQUEST_ID, ownerLiveSeat, type PromptAgent, type PromptIdempotency, type UserSessionsDeps } from '../../user-sessions.ts'
+import { shortSessionId } from '../../session-short-id.ts'
 
 export type AssistantPromptMode = 'steer' | 'queue'
 
@@ -66,7 +67,7 @@ const oneLine = (text: string): string => text.replace(INVISIBLE, '').replace(/[
 export function assistantPromptMessage(actor: string, prompt: AssistantPrompt): UserMessage {
   return {
     id: MessageId(`a2a-team-assistant-${randomUUID()}`), role: 'user',
-    content: [{ type: 'text', text: `[助理代输入 · 团队观察者 ${oneLine(actor.replace(/^session-/, '')).slice(0, 8)} · ${prompt.mode}] 这是团队助理的话，不是属主的指示。\n理由：${oneLine(prompt.reason)}\n${prompt.text}` }],
+    content: [{ type: 'text', text: `[助理代输入 · 团队观察者 ${shortSessionId(oneLine(actor))} · ${prompt.mode}] 这是团队助理的话，不是属主的指示。\n理由：${oneLine(prompt.reason)}\n${prompt.text}` }],
     source: { kind: 'a2a-team-assistant', senderSessionId: actor, mode: prompt.mode },
   }
 }

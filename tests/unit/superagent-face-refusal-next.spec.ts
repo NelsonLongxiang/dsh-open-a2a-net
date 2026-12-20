@@ -63,6 +63,8 @@ const CODES: ReadonlyArray<readonly [code: string, status: number]> = [
   ['not-team', 200],
   ['text', 200],
   ['untrusted-origin', 200],
+  // Review of #1535: reevaluate's refusal of a split's part request has a next step of its own.
+  ['splitPart', 200],
   ['handle', 400],
   // #282 review round 3: codes the decision, answer and peer-channel routes pass through from the host, and
   // the three input refusals of the two host-to-host faces. Each now has a next step of its own.
@@ -230,14 +232,23 @@ describe('#282 S1 superagent face: superagentRefusal', () => {
    */
   const caseArms = (): Set<string> => {
     const names = new Set<string>()
-    for (const m of FACE_SOURCE.matchAll(/\bcase '([a-z][a-z-]+)':/g)) names.add(m[1])
+    for (const m of FACE_SOURCE.matchAll(/\bcase '([a-zA-Z][a-zA-Z-]+)':/g)) names.add(m[1])
     return names
   }
+  const codeLiterals = (): Set<string> => new Set([...FACE_SOURCE.matchAll(/\bcode: *'([a-zA-Z][a-zA-Z-]+)'/g)].map((m) => m[1]))
+
+  it('the two readers see every case label and code: literal in the face source, camelCase included', () => {
+    // Review of #1535, should-fix 1: the readers took only lower-case codes, so `case 'splitPart':` was invisible
+    // and the tests below passed without seeing it. A label or literal the readers skip is a code nothing guards.
+    expect(caseArms()).toEqual(new Set([...FACE_SOURCE.matchAll(/\bcase '([^']+)':/g)].map((m) => m[1])))
+    expect(caseArms().has('splitPart')).toBe(true)
+    expect(codeLiterals()).toEqual(new Set([...FACE_SOURCE.matchAll(/\bcode: *'([^']+)'/g)].map((m) => m[1])))
+  })
 
   it('every code: literal in the face source is in CODES, so none can fall to the fallback', () => {
     // #282 review round 2, must-fix 1: the first audit compared only the derivation function. It must also
     // cover the codes the face sends as literals, which is where the round-2 miss hid.
-    const literals = new Set([...FACE_SOURCE.matchAll(/\bcode: *'([a-z][a-z-]+)'/g)].map((m) => m[1]))
+    const literals = codeLiterals()
     const listed = new Set(CODES.map(([code]) => code))
     expect(literals.size).toBeGreaterThan(20)
     expect([...literals].filter((code) => !listed.has(code))).toEqual([])
@@ -313,7 +324,7 @@ describe('#282 S1 superagent face: superagentRefusal', () => {
     // This is the whole-face form of the contract, so the check survives a future code being added through either
     // route: it must land in CODES or in the fallback list, and in only one of them.
     const emitted = new Set<string>()
-    for (const m of FACE_SOURCE.matchAll(/\bcode: *'([a-z][a-z-]+)'/g)) emitted.add(m[1])
+    for (const code of codeLiterals()) emitted.add(code)
     for (const code of caseArms()) emitted.add(code)
     const inCodes = new Set(CODES.map(([code]) => code))
     const inFallback = new Set(PASSTHROUGH_FALLBACK)

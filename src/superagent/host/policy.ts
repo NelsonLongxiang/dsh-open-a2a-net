@@ -678,7 +678,8 @@ const admits = (settings: TeamSettings, rules: readonly string[]): boolean => se
 
 /**
  * Design M12: what the team's owner granted one message from a sender the bot list does not hold — its trigger was taken
- * from a `sender` decision card. Granted triggers pass the gate as explicit requests (authority `owner-once`).
+ * from a `sender` decision card. Granted triggers pass the gate as explicit requests (authority `owner-once`). The host
+ * answers for a split's part request by the request it copies (superagent-split S2, #1519).
  */
 export interface SenderGrants { taken(triggerId: string): boolean }
 

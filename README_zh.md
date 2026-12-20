@@ -2,11 +2,11 @@
 
 [English](README.md) | 中文
 
-[![npm](https://img.shields.io/npm/v/@nelsonlongxiang/dsh-open-a2a-net?label=npm)](https://www.npmjs.com/package/@nelsonlongxiang/dsh-open-a2a-net)
+[![release](https://img.shields.io/github/v/release/NelsonLongxiang/dsh-open-a2a-net?label=release)](https://github.com/NelsonLongxiang/dsh-open-a2a-net/releases/latest)
 
 **新版重点：Superagent 把需求变成团队工单——总工受理、成员分工、进展可追踪，需要你拍板的事以决策卡呈现。**
 
-> **正式版说明：** 2026-12-03 核对 npm `latest` 为 **0.8.4**；0.8.5 为准备中的发版候选。稳定包已提供 Superagent；使用前在宿主绑定团队、配置成员、规则与接单来源，具体能力以所装版本随包文档为准。
+> **正式版说明：** 正式版以 [GitHub Release](https://github.com/NelsonLongxiang/dsh-open-a2a-net/releases/latest) 发布并附包的 tgz，不发 npm；npm `latest` 停在 0.8.9，它的 CLI 会被 0.8.10 及以后的宿主拒绝信箱读取与撤销。稳定包已提供 Superagent；使用前在宿主绑定团队、配置成员、规则与接单来源，具体能力以所装版本随包文档为准。
 
 面向 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 的开源插件。A2A 底座负责会话和主机之间的发现、寻址、路由与回执；新版 **Superagent** 在这层网络之上组织需求、工单、固定成员和人的决策，而不只是让多个对话互发消息。
 
@@ -72,10 +72,10 @@
 
 ## 安装与首次使用
 
-安装 npm `latest` 的稳定版，在已配置的宿主上使用下文的 Superagent 流程。
+从[最新的 GitHub Release](https://github.com/NelsonLongxiang/dsh-open-a2a-net/releases/latest) 下载 `nelsonlongxiang-dsh-open-a2a-net-<版本>.tgz` 安装，在已配置的宿主上使用下文的 Superagent 流程。
 
 ```sh
-dsh plugin --profile web add @nelsonlongxiang/dsh-open-a2a-net
+dsh plugin --profile web add ./nelsonlongxiang-dsh-open-a2a-net-<版本>.tgz
 ```
 
 标签会变化，排障时记录实际插件及 DSH 版本。上面针对常规 `dsh web` 的 `web` profile；自定义 profile 请替换名称，Desktop 用应用自己的插件管理入口。安装后按所选版本文档重启并进入工作台。
@@ -86,7 +86,7 @@ dsh plugin --profile web add @nelsonlongxiang/dsh-open-a2a-net
 
 **信任边界：**跨主机不是零配置；`announce` 默认关闭；开放监听器到 loopback 之外前配置鉴权。收录不等于安全审计，也不保证任意第三方 A2A 互通。
 
-（支持包名、本地路径或 Git URL，参数原样交给 pnpm。包的 `prepare` 脚本是 `pnpm build`，但只有 Git URL 安装会在安装时触发它，而且 pnpm 11 会拦住 Git 包的构建脚本：`dsh plugin` 会报错并打印确切的键，须把它加到 profile 的 `pnpm-workspace.yaml` 的 `allowBuilds` 下再重跑。registry 安装的包已带构建产物，不再构建；本地路径安装不会构建，须先在该目录执行 `pnpm build`。构建需要 pnpm ≥11.24 且 <12（见 `package.json` 的 `engines`）。脱离 DSH profile 的独立 Git 安装现在可以构建（`@deepseek-ai/*` peers 取自 npm；0.7.0 实测通过），不再需要限定 registry 或 profile 安装。）插件组合在标准 webserver 行旁边：在共享监听器上注册状态与控制路由（`/__dsh_a2a/*`，`sessionNodes` 开启时，默认开启），在共享工具运行时上注册模型工具；卡片路由 `/.well-known/agent-card.json` 只在 `announce: true` 时注册（默认关闭）。
+（支持包名、本地路径或 Git URL，参数原样交给 pnpm。包的 `prepare` 脚本是 `pnpm build`，但只有 Git URL 安装会在安装时触发它，而且 pnpm 11 会拦住 Git 包的构建脚本：`dsh plugin` 会报错并打印确切的键，须把它加到 profile 的 `pnpm-workspace.yaml` 的 `allowBuilds` 下再重跑。registry 安装的包与 GitHub Release 的 tgz 都已带构建产物，不再构建；本地源码目录安装不会构建，须先在该目录执行 `pnpm build`。构建需要 pnpm ≥11.24 且 <12（见 `package.json` 的 `engines`）。脱离 DSH profile 的独立 Git 安装现在可以构建（`@deepseek-ai/*` peers 取自 npm；0.7.0 实测通过），不再需要限定 registry 或 profile 安装。）插件组合在标准 webserver 行旁边：在共享监听器上注册状态与控制路由（`/__dsh_a2a/*`，`sessionNodes` 开启时，默认开启），在共享工具运行时上注册模型工具；卡片路由 `/.well-known/agent-card.json` 只在 `announce: true` 时注册（默认关闭）。
 
 ## 你能得到什么
 
@@ -124,7 +124,7 @@ dsh plugin --profile web add @nelsonlongxiang/dsh-open-a2a-net
 本包还附带一个命令 `a2a-net`（`bin` → `cli/a2a.mjs`，0.6.27+），供脚本、终端和其他 agent 工具链这类非 DSH 会话的调用方使用。它生成自己的 Ed25519 身份（`<name>/<16 位十六进制>`），把签名卡片寄存到一台 home 宿主上，最长 4 小时（`publish`；过期的寄存以离线行保留，重新 publish 即恢复），并在该宿主上用信箱收件（保留 64 条），而不是被唤醒：
 
 ```sh
-npm i -g @nelsonlongxiang/dsh-open-a2a-net            # 从 npm latest 安装稳定版 CLI
+npm i -g ./nelsonlongxiang-dsh-open-a2a-net-<版本>.tgz   # 从 GitHub Release 的 tgz 安装 CLI
 a2a-net init review-seat --home http://127.0.0.1:3080   # 身份 + home 宿主
 A2A_KEY=... a2a-net publish                              # 寄存（有密钥的宿主）
 a2a-net route dsh/1a2b3c4d "status?"                     # 默认异步；--sync 等待回复
@@ -193,8 +193,8 @@ a2a-net pi install                            # 把 a2a-seat 扩展复制到 ~/.
 | `receiptBypassProgressIntervalMs` | `60000` | 同一任务两条这类进度回执的最小间隔；更近的按 team-scope 判并记告警。`0` 有效，表示不限间隔（仍受条数约束）；只有非有限或负值才按默认。极大的有限值等于首条之后不再放行进度。 |
 | `receiptBypassAttentionMax` | `20` | 每个欠单任务最多有多少个不同的 attention 问题可作为「已准入任务的回执」免发送方 team-scope；已放行的问题重发是同一条回执。超出的按 team-scope 判并记告警。`0` 有效，表示 attention 回执一条都不免检；只有非有限或负值才按默认。极大的有限值等于不限。 |
 | `superagent` | `true` | superagent（设计 v4，团队模型 v5）：在本主机运行 superagent 自己的领域引擎（原样引入的上游 `src/core`）。绑定团队前保持空闲；`false` 关闭。团队就是一支画布团队：属主在画布上组队（总工与成员，本机或其他主机），再在 `/__dsh_a2a/superagent` 绑定画布、指定总工和允许的发送者；团队的 A2A 地址就是画布地址 `<zone>/canvas/<名字>`。总工与成员分别使用插件自带的 `superagent-router` / `superagent-member` 智能体预设；见 [`superagent.md`](src/skill/references/superagent.md)。 |
-| `superagentTeamRoleInPrompt` | `false` | 可选开关（#961 S1）：开启后通过常驻系统提示词段 `a2a:team
-| `superagentStateKeepDays` | `2` | 状态文件上限（#1308）：已结单的票、决策、触发、outbox 行在团队 superagent `state.json` 里保留的天数，超过后移到 `<team>/archive/state-<日>.jsonl`（一行一个 JSON 对象，可读回）。启动时跑一次、之后每小时一次；未结单、未送达、运行中、待发送的行无论多旧都保留。先写归档再删，归档写失败则一条都不删。只接受整天：设 `0` 关闭修剪、全部保留（文件照旧只增不减），0 到 1 之间的值在配置时即被拒，不会拖到运行时每小时失败一次。 |-role`（order 8900，`{{a2a_team_role}}`）提供团队角色与规则定义，并在工单消息中省略已常驻的重复角色/规则正文。仅当宿主此刻能为该会话渲染常驻段时才省略（#961 S2）；渲染失败或该会话在此无团队角色时，该条消息保留原有定义行，并按会话记一条日志。这只说明宿主能渲染该段，不证明某一步模型请求收到了它；预设人设保持静态，默认关闭。 |
+| `superagentTeamRoleInPrompt` | `false` | 可选开关（#961 S1）：开启后通过常驻系统提示词段 `a2a:team-role`（order 8900，`{{a2a_team_role}}`）提供团队角色与规则定义，并在工单消息中省略已常驻的重复角色/规则正文。仅当宿主此刻能为该会话渲染常驻段时才省略（#961 S2）；渲染失败或该会话在此无团队角色时，该条消息保留原有定义行，并按会话记一条日志。这只说明宿主能渲染该段，不证明某一步模型请求收到了它；预设人设保持静态，默认关闭。 |
+| `superagentStateKeepDays` | `2` | 状态文件上限（#1308）：已结单的票、决策、触发、outbox 行在团队 superagent `state.json` 里保留的天数，超过后移到 `<team>/archive/state-<日>.jsonl`（一行一个 JSON 对象，可读回）。启动时跑一次、之后每小时一次；未结单、未送达、运行中、待发送的行无论多旧都保留；分单的子单在父单还在状态文件里时一样保留（父单归档后的下一轮再归档），拆分失败、清理尚未完成时，只要父单还在状态文件里，子单也一样保留（#1505）；父单、子单和原请求都离开时，归档掉其中最后一个的那一轮把这次失败拆分的残留收掉：还在等待的子单请求记为忽略，清理记录随之删除（#1510）。先写归档再删，归档写失败则一条都不删。只接受整天：设 `0` 关闭修剪、全部保留（文件照旧只增不减），0 到 1 之间的值在配置时即被拒，不会拖到运行时每小时失败一次。 |
 | `superagentTicketDirRetire` | `report` | 工单工作目录退役（#1420 片 2b，[设计](docs/design/superagent-ticket-dirs.md)）：宿主启动 10 分钟后跑第一轮，之后每小时一轮，看工单目录视图列出的全部目录。`report` 只列出会做什么、不改动任何目录；`act` 照做；`off` 不跑。只退役本机团队结单满 24 小时的工单，并且只动没人占着的：DSH 调度的定义和系统定时任务里没写这个工单号，没有在线席位在里面干活，里面 24 小时内没有改动，也没有进程写到这个工单号（读 Linux 的 `/proc`；别的系统不移除、不挪）。提交都在远端的干净工作树连同它在仓里的登记一起移除，分支保留；空目录删除；`a2a-tickets` 之外有内容的目录挪进 `a2a-tickets/<月>/<工单号>/`；工单目录在 `ticket.json` 里补上结单时间和结局。所有改动都经宿主持有的目录进行；Windows 上宿主无法持有目录，`act` 也只报告。上一轮的结果在 admin state（`ticketDirs`）和工单目录视图里。 |
 | `superagentTicketDirPurge` | `report` | 工单工作目录清理（#1420 片 2c，[设计](docs/design/superagent-ticket-dirs.md)）：在退役那一轮里一起做，`superagentTicketDirRetire` 为 `off` 时也就不跑。在这一轮留在原处的目录里，结单满 24 小时的工单删掉可重建的中间件（`node_modules`、`.venv`、`venv`、`__pycache__`、`.pytest_cache`、`.mypy_cache`、`.cache`、`.pnpm-store`、`.turbo`、`.parcel-cache`、`.next`、`.nuxt`）和自己 `tmp/` 里的临时文件。`tmp/` 里保留文档、数据、图片、压缩包和数据库文件（清单见设计），名字像证据、报告、交付的目录，别的工单的目录，任何仓库，以及 24 小时内改过的任何一项。`ticket.json` 写的是别的工单或读不了的目录，不管哪种布局都不动。git 跟踪的一律保留，名字像证据或报告的目录里面也一律保留。条件和退役那一轮的移除相同：读 Linux 的 `/proc`、调度读得到、24 小时内没有改动、没有席位或进程在里面。每删 256 项让宿主的其他工作先跑，每删 1000 项稍停一下，一轮删满 20 万项后不再开始新的目标，剩下的留到下一轮。没有可删的目录一天后再查。`report` 列出要删的目标；`act` 经宿主持有的目录删除；Windows 上 `act` 也只报告。上一轮的结果在 admin state（`ticketDirs.purge`）和工单目录视图里。 |
 | `superagentStructuredConsent` | `true` | 绑定内容哈希的属主结构化确认闸门（#967 G2/G3），覆盖 `superagent_blueprint_apply`、`superagent_issue_file`、`superagent_rules_apply`、`a2a_member_rules_apply` 四个入口：普通对话回复（如「不要做」）永不放行，必须经浏览器属主在 `/__dsh_a2a/superagent/consent` 显式确认。自 #967 S1 起默认开。没有浏览器属主入口的宿主须显式设为 `false`，沿用旧的时间戳闸门（属主之后的留言）一个版本。 |
@@ -205,6 +205,8 @@ a2a-net pi install                            # 把 a2a-seat 扩展复制到 ~/.
 | `superagentWakeColdMembers` | `false` | #1408。超级团队交接（给成员的派单或补充输入、给冷总工的候选卡、远端团队派给本机所服务成员的活）遇到已入网但未加载的席位时，按需唤醒它（与路由到冷席走同一条单飞物化），加载好后立即让团队重投搁置的活；本次交接仍按拒收返回，唤醒失败后 10 分钟内不再由交接重试唤醒。适用于关闭了 `wakeJoinedOnBoot` 和 `wakeReconcile` 的宿主（此时没有别的机制会加载冷席）。默认关闭：交接照旧失败，由健康检查报出该席。 |
 | `superagentMemberSessionResetLogMiB` | `0` | #990 第一片。按物理会话日志大小触发的阈值（单位 MiB；`0` 关闭，开启最小为 `5`），用于只读候选判定。 |
 | `superagentMemberSessionResetMaxAgeHours` | `0` | #990 第一片。按会话运行时长触发的阈值（单位小时；`0` 关闭，开启最小为 `1`），用于只读候选判定。 |
+| `superagentIdleUnload` | `true` | #990 回退开关。为 `true`（默认）时，本机 `member` 空闲达到 `superagentIdleUnloadHours`、且没有在途工单、排队回合、未结算任务或活跃目标，就卸载其运行时。历史、工单和团队目标仍在磁盘上。唤醒守卫按排除名单或日志上限拒绝的成员永远不卸载：列在 `wakeExcludeSessions` 里的，或日志超过 `wakeMaxLogMiB` 且 `wakeOverLimitPolicy` 为 `queue`（默认）或 `skip` 的。`defer` 时这样的成员会被卸载；`wakeMaxLogMiB` 为 `0`（不查日志大小）时，不论哪种策略，成员都可能这样被卸载。单是日志估算的回放大小（日志的 8 倍）就达到唤醒预算的成员，不论哪种策略、`wakeMaxLogMiB` 填多少，也永远不卸载：之后内存再怎么回落，它也唤不醒，所以唤醒守卫的 `heap-expansion` 拒绝算作持续拒绝（#1525）。卸载后成员一直保持未加载，直到有活来找它：对账器不会把它唤回，团队仍把它算作可以派活的席位，派活时先给已加载的成员。下一次交到它手上的活经 #1408 的交接唤醒把它唤醒，不看 `superagentWakeColdMembers` 的取值；加载好后由团队重投送达；唤醒进行中，这份活等它，不再去唤醒另一个已卸载的成员。唤醒失败时（例如唤醒守卫以 `memory-budget` 拒绝），团队健康报 `member-wake-refused` 并带上原因，直到成员加载好，或 20 分钟内不再有唤醒为它失败（#1502）。`wakeOverLimitPolicy` 为 `skip` 或 `defer` 时，这次唤醒也可能因宿主内存超出预算挂在唤醒队列里，这时团队健康报 `member-wake-held` 并带上原因，挂着多久报多久：唤醒开始或被拒、排在前面的唤醒先开始而它只剩等名额、或成员加载好时，这一行消失；这期间活可能已经交给了已加载的成员（#1512）。宿主没有公开的释放接口：只释放能唯一确认的 `agentLoop.lifecycle(<id>)`，任何不确定都拒绝卸载。卸载进行中到达的回合与交给冷席的活一样按拒收返回，团队重投后在唤醒的运行时上只跑一次。设为 `false`，或进程环境 `DSH_SUPERAGENT_IDLE_UNLOAD=0`，则所有已加载成员保持驻留。**两者都要重启宿主才生效**：开关只在插件加载时读取一次，运行中改配置文件或进程环境不会生效，直到宿主重启。 |
+| `superagentIdleUnloadHours` | `4` | #990。空闲满多少整小时才卸载，范围 1 到 168。填非整数时不卸载任何人；填 1–168 以外的数时配置校验不通过，宿主不加载本插件。 |
 | `peers` | `[]` | 种子 base URL；被引荐的 peers 从其卡片学习。 |
 | `delegates` | `[]` | 区域委托：`{ name, url, publicKey }` 发布在卡片上。 |
 | `team` | `'dsh'` | 本节点暴露给直连路由的团队名。 |
@@ -218,7 +220,7 @@ a2a-net pi install                            # 把 a2a-seat 扩展复制到 ~/.
 | `wakePrewarmQuietMs` | `5000` | 前台静默窗口：窗口内有唤醒/路由需求（或有出站路由在途）则推迟下一步预热；`0` 关闭时间窗，但有出站路由在途时仍会让路。对账循环（`wakeReconcile`）也按此窗口让路，每轮最多让路 5 次。 |
 | `wakeBootStaggerMs` | `3000` | 启动预热串行唤醒之间的停顿（压住重启后的日志解码饱和；路由唤醒不排此队）。 |
 | `wakeReconcile` | `true` | 持续的期望态对账：每个 tick 重新推导到期的冷加入意图，每轮唤醒一个（覆盖启动后漂移、唤醒失败、晚挂载的网关）。由 `wakeReconcileIntervalMs`（`60000`）、`wakeReconcileBackoffBaseMs`（`5000`）、`wakeReconcileMaxBackoffMs`（`600000`）调节。 |
-| `wakeExcludeSessions` | `[]` | #990 / #1410 逐席唤醒排除名单（完整会话 ID 或精确 8 位十六进制短 ID）。名单中的席位在 `wakeJoinedOnBoot`、`wakeReconcile` 与按需路由唤醒中一律跳过，且不会触发 Superagent `router-not-loaded` / `member-not-loaded` 健康提醒卡；为空时默认行为不变。 |
+| `wakeExcludeSessions` | `[]` | #990 / #1410 逐席唤醒排除名单（完整会话 ID，或插件显示的短 ID：`session-` 之后的前 8 个字符，没有 `session-` 的 ID（如裸 UUID）取开头 8 个，8 个都是十六进制时才能这样写；导入的会话写 `import-<8 位十六进制>`，或只写这 8 位）。短 ID 不区分大小写；短 ID 不是 8 位十六进制的会话（如 `session-schedule-…`、`webhook-…`）只能写完整 ID。名单中的席位在 `wakeJoinedOnBoot`、`wakeReconcile` 与按需路由唤醒中一律跳过，且不会触发 Superagent `router-not-loaded` / `member-not-loaded` 健康提醒卡；为空时默认行为不变。 |
 | `sessionLogWarnMiB` | `50` | #990 只读单会话压缩日志体积告警阈值（MiB，`0` 表示关闭）。未归档且活跃/已加载的团队总工/成员会话达到该阈值（或因 `wakeMaxLogMiB` 的 `skip`/`defer` 策略阻止/延后自动唤醒）时在 Superagent 健康体检、提醒卡与横幅上报 `session-log-oversized`（并抑制误导性的 `not-loaded`「打开即可」提醒），同时在 `NodeOps.status()`、`a2a-net user node status` 与 `/__dsh_a2a/state` 的 `sessionLogs` 中展示（仅 `statSync` 元数据，不读日志正文；已归档或超过 7 天未写入的冷会话不误报）。 |
 | `sessionLogTotalWarnMiB` | `100` | #990 只读已加载会话压缩日志总量告警阈值（MiB，`0` 表示关闭）。当宿主上全部已加载会话的压缩日志合计达到该阈值时上报 `session-log-total-oversized`（兜住多个中型长活会话叠加推高堆内存、但单会话未达 `sessionLogWarnMiB` 的场景）。 |
 | `wakeMaxLogMiB` | `50` | 会话磁盘日志体积上限（MiB）。超过上限时适用 `wakeOverLimitPolicy`。设为 `0` 关闭体积检查。 |
@@ -308,6 +310,7 @@ a2a-net pi install                            # 把 a2a-seat 扩展复制到 ~/.
 | `/__dsh_a2a/owner-settings` | 属主面板：读取（GET）或写入（POST）`teamScope`、`seatNames` 与 `announce` 到 home patch 层（`announce` 需重启生效，GET 的 `announceRestartPending` 标出；其余即时生效）。home 层的 a2a `config` 块会整段替换 profile 层：键要加进那一个完整的 a2a 块，不要另起只含几行的第二个；生效与否看 `/__dsh_a2a/state` 的 `host.*`，不看文件（[network-operations §六](docs/guides/network-operations.md)，#814）。`seatNames` 为完整映射，删去会话 id 即清除。复用属主鉴权，不提供模型命名工具；本机 shell/配置写入者仍处于既有运营者信任边界内。 |
 | `/__dsh_a2a/fleet-canvas-op` | 把画布操作中继到某 peer 的 `/a2a/canvas-op`，盖上本节点的 OriginClaim；由对端的链接门裁决。 |
 | `/__dsh_a2a/cli-deposit` | `a2a-net` CLI 身份的寄存、列表、撤销、信箱读取与准入查询（`admission`，须由该身份自己签名）。 |
+| `/__dsh_a2a/cli-receipt-read` | 只读地取 CLI 身份发出的某一个任务的回执（`a2a-net receipt-read`）：须由该身份签名，按任务、会话和发送方匹配，不动收件游标。 |
 | `GET /__dsh_a2a/nodes` · `POST` | 节点身份（docs/design/node-identity.md）：GET 读名册或单个节点（`?name=`）；POST 是身份写入，即使在 loopback 也要 `X-API-Key`；未配置 `apiKey` 的主机直接拒绝一切身份写入。 |
 | `GET /__dsh_a2a/net-doctor` | 网络体检（#838）：四个热键（`peers`、`originClaimUrl`、`originClaimAudiences`、`originClaimByPeer`）各自的生效值、来源层、home 文件值与运行值是否一致，加上不联网的检查；`?peer=<本机 peers 里已有的 URL>` 还会问该对端的 `POST /a2a/link-check`「你怎么看我」。本机自己核实的问题若只有一种修法（已验签调用方签给了本机没列的受众、同一对端写了两种拼法），`suggestion` 给出绑定本机 `targetHost` 的蓝图片段 `{ targetHost, ops, basis }`，供属主提议；不在此执行，也绝不由对端的拒绝记录派生（#838 T1）。只读。 |
 | `GET`/`POST /__dsh_a2a/pair` | 宿主对宿主配对（#838 S2a-4）：仅限已登录的 DSH 浏览器属主（拒绝 API 凭据与属主代理令牌）。GET 列出本机标识、待确认的入站成对提议（经 `POST /a2a/pair/propose` 接入，先限速再读正文、全局 20 / 同来源 3 / 24 小时）以及 `<dsh-home>/a2a/paired-peers.json`（文件损坏时返回 `unreadable` 而不读成空）。POST 按 `action` 分派：`invite` 签发 15 分钟一次性邀请码并绑定完整 64 位 SHA-256 公钥指纹（`Cache-Control: no-store`）；`propose` 拉取对端实时名片并核对邀请码指纹、签名成对蓝图并投递对端 `/a2a/pair/propose`，随后仅对本机半边执行热生效 `writeHomeA2a` 并落盘 `paired-peers.json`（`0600`）；`accept` / `reject` 在本机确认或拒绝待处理提议（确认前零配置写入，确认时仅执行本机半边）；`revoke` 写吊销墓碑；`unpair` 解除活跃记录并拒绝墓碑。不改入站 `verifyOriginClaim`。 |
@@ -373,7 +376,7 @@ import { A2aClient } from '@nelsonlongxiang/dsh-open-a2a-net/a2a-client'
 
 外部节点需要自己实现三样东西：签名卡片、`GET /.well-known/agent-card.json` 和 `POST /a2a/direct`，这些模块编码的线上格式就是契约。匿名取卡只能拿到最小发现面，**不带 `peers`**（#312）。引荐列表要求 OriginClaim 验签通过，且调用方是本机 config.peers 显式种下的对端（根地址按 origin，挂载地址精确匹配），或原 operator link 已成立。无关系的自签名陌生人拿不到拓扑；显式 seed 可在双边完整名片链接形成前读取引荐。会话、组织字段仍须原完整名片链接门。带签名的 `?discovery=1` 只请求核心与引荐，用于有限次自举，避免递归获取完整卡片。仅匿名取卡的旧爬取者须显式配置 seed 或升级签名请求；缺少 peers 仍是合法签名卡片，委派记录不变。要拿完整卡片，必须带上通过验证的 OriginClaim 信封（即用你自己的卡片密钥签名的 `X-A2A-Caller` / `-Url` / `-Ts` / `-Sig`；这是不带受众的旧信封，宿主只在 `originClaimUnboundWindow` 打开期间接受，默认仍打开，窗口关闭后必须改用绑定受众的形式——另带 `X-A2A-Caller-Aud` 与 `X-A2A-Caller-Sig2`；带请求体的 POST 还应带 `X-A2A-Caller-Sig3`（链路 key、转发回执结算、superagent 的签名面都要求它），见 `docs/protocol/delivery-origin-auth.md` §2.1），**并且**与提供卡片的宿主有链接：你的卡片 URL 与它同源、你的句柄是它的已加入会话句柄之一、它的操作者把你的精确句柄加成了画布远端成员，或双方操作者互相种了对方（它的 `peers` 列有你的源，你卡片的 `peers` 也列有它的源）。验签通过但没有链接的调用方仍只拿到最小卡片。细节见 `docs/protocol/delivery-origin-auth.md` 及 `docs/protocol/` 下其余文档。
 
-**按哪个产物实现。** npm 直装已含四个子路径：npm 上自 0.6.24 起的发布版都带齐这批导出（0.5.15 与 0.6.24 之间没有发布版），`npm install @nelsonlongxiang/dsh-open-a2a-net` 开箱即用——`examples/external-node/` 有一个可对内嵌 mock peer 跑通全部四个子路径的外部节点参考实现。子路径导出随提交 `9cb3852` 落地（0.6.24 已含），完整卡片的链接门自 0.6.25 起；0.5.15 及更早的发布版没有这批导出，也早于 OriginClaim 信封和上述准入规则，从它们引入会报 `ERR_PACKAGE_PATH_NOT_EXPORTED`——历史上的做法（钉提交、`pnpm build`、`npm pack`、依赖 tarball）仅留作需要从源码构建时的历史注（脱离 DSH profile 的 Git 构建受「安装」一节所述限制，本节的做法未在当前主干上重跑）：
+**按哪个产物实现。** npm 直装已含四个子路径：npm 上自 0.6.24 起的发布版都带齐这批导出（0.5.15 与 0.6.24 之间没有发布版），`npm install @nelsonlongxiang/dsh-open-a2a-net` 开箱即用（npm 上最高为 0.8.9；要 0.8.10 及以后装 GitHub Release 的 tgz）——`examples/external-node/` 有一个可对内嵌 mock peer 跑通全部四个子路径的外部节点参考实现。子路径导出随提交 `9cb3852` 落地（0.6.24 已含），完整卡片的链接门自 0.6.25 起；0.5.15 及更早的发布版没有这批导出，也早于 OriginClaim 信封和上述准入规则，从它们引入会报 `ERR_PACKAGE_PATH_NOT_EXPORTED`——历史上的做法（钉提交、`pnpm build`、`npm pack`、依赖 tarball）仅留作需要从源码构建时的历史注（脱离 DSH profile 的 Git 构建受「安装」一节所述限制，本节的做法未在当前主干上重跑）：
 
 ```bash
 # 历史做法（没有带导出的发布版时）：从钉住的提交自行构建

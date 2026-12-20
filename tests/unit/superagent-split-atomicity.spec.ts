@@ -81,11 +81,26 @@ describe('a split that fails after its parent was accepted leaves no part behind
       await settle(host)
       const failed = host.store.decisions.list().find(d => d.kind === 'ignore' && d.triggerIds.some(id => id.startsWith('split-')))
       expect(failed).toBeDefined()
+      // #1555: the host ignored it, not a card: its audit says so, and its reason has no `ignoredFromCard`.
+      expect(failed!.audit).toEqual({ by: 'host' })
+      expect(failed!.reason.map(r => r.code)).not.toContain('ignoredFromCard')
       for (const thread of host.store.threads.active()) {
         expect(thread.pending.some(id => id.startsWith('split-'))).toBe(false)
         expect(thread.evaluating?.triggerIds.some(id => id.startsWith('split-')) ?? false).toBe(false)
       }
       expect(host.executor.list().map(b => b.ticketId)).toEqual([out.ticket_id])
+    } finally { await host.stop() }
+  })
+
+  it('#1555: an ignore decided through the decide tool, as from its card, still reads as taken from its card', async () => {
+    const { routeItem } = await import('../../src/superagent/host/tools.ts')
+    const host = await team()
+    try {
+      expect(routeItem(host, { trigger_id: '1', kind: 'ignore', reason: 'not for this team' })).toMatchObject({ ok: true })
+      const ignored = host.store.decisions.list().find(d => d.kind === 'ignore' && d.triggerIds.includes('1'))
+      expect(ignored).toBeDefined()
+      expect(ignored!.audit).toBeUndefined()
+      expect(ignored!.reason.map(r => r.code)).toContain('ignoredFromCard')
     } finally { await host.stop() }
   })
 

@@ -4,7 +4,7 @@
  * tickets, the team (pinned keys included) and the settings follow. Records are data: textContent only.
  */
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
-import { createSuperagentPane, personTickets, problemsOf, stageLabel, type SaState, type SaTicket } from '../src/wb-superagent.ts'
+import { createSuperagentPane, personTickets, problemsOf, shortSessionId, stageLabel, type SaState, type SaTicket } from '../src/wb-superagent.ts'
 import { createWorkbench } from '../src/workbench.ts'
 
 const NOW = Date.parse('2026-11-07T12:00:00Z')
@@ -68,11 +68,13 @@ describe('team tab helpers', () => {
     // Design v5: unbound, or bound to a canvas that cannot run as the team.
     const { canvas: _bound, ...unbound } = state().settings
     expect(problemsOf(state({ settings: unbound }), NOW)[0]).toMatchObject({ tone: 'danger', text: expect.stringContaining('还没有绑定画布团队') })
-    const sick = problemsOf(state({ health: [{ code: 'member-not-loaded', session: 'session-x' }, { code: 'ticket-quiet', title: '写文档', minutes: 90 }] }), NOW)
+    const sick = problemsOf(state({ health: [{ code: 'member-not-loaded', session: 'session-x', text: '成员会话 小 x 没有加载，工单派不给它，打开这个会话即可' }, { code: 'ticket-quiet', title: '写文档', minutes: 90, text: '工单「写文档」已经 90 分钟没有动静' }] }), NOW)
     expect(sick.map(p => p.tone)).toEqual(['danger', 'warn'])
-    expect(sick[1]!.text).toContain('90 分钟没有动静')
+    // The banner shows the host's words (#1525); the tone still comes from the code.
+    expect(sick.map(p => p.text)).toEqual(['成员会话 小 x 没有加载，工单派不给它，打开这个会话即可', '工单「写文档」已经 90 分钟没有动静'])
+    expect(problemsOf(state({ health: [{ code: 'member-wake-held', session: 'session-z' }] }), NOW)).toEqual([{ tone: 'danger', text: 'member-wake-held' }])
     // Field report 2026-11-19: queued tickets say what they wait for; waiting cannot clear a member that left (danger).
-    const queued = problemsOf(state({ health: [{ code: 'tickets-queued', reason: 'member-busy', session: 'session-x', count: 3, minutes: 90, title: 'R1 整改' }, { code: 'tickets-queued', reason: 'member-absent', session: 'session-y', count: 1, minutes: 70, title: '修文档' }] }), NOW)
+    const queued = problemsOf(state({ health: [{ code: 'tickets-queued', reason: 'member-busy', session: 'session-x', count: 3, minutes: 90, title: 'R1 整改', text: '3 张工单排队超过 90 分钟（最久的是「R1 整改」）：在等成员 小 x，它手上的工单没结束；可让总工用 superagent_assign 改派给空闲成员' }, { code: 'tickets-queued', reason: 'member-absent', session: 'session-y', count: 1, minutes: 70, title: '修文档', text: '1 张工单排队超过 70 分钟（最久的是「修文档」）：在等成员 小 y，它已不在团队里；请总工改派' }] }), NOW)
     expect(queued.map(p => p.tone)).toEqual(['warn', 'danger'])
     expect(queued[0]!.text).toMatch(/3 张工单排队超过 90 分钟（最久的是「R1 整改」）：在等成员 .*改派/)
     expect(queued[1]!.text).toContain('已不在团队里')
@@ -247,6 +249,19 @@ describe('team tab', () => {
     // Design v5 (D4): the team this host serves shows its canvas id.
     pane.update({ ...state(), settings: { ...state().settings, serves: { url: 'https://team.example.invalid', key: 'MCowBQYDK2VwAyEAabcdefghijklmnopqrstuvwxyz0123456789', members: [M], team: 'alpha/canvas/team@0123abcd' } } }, sessions, NOW + 61_000)
     expect(text(pane.root)).toContain('alpha/canvas/team@0123abcd')
+  })
+
+  it('labels a seat by the short id the host shows, an imported session by import- and its 8 hex (#1552)', () => {
+    expect(shortSessionId('session-c2222222cccc3333')).toBe('c2222222')
+    expect(shortSessionId('2d98ac34-1111-4222-8333-444444444444')).toBe('2d98ac34')
+    expect(shortSessionId('import-0123abcd-4444-4555-8666-777777777777')).toBe('import-0123abcd')
+    expect(shortSessionId('session-import-0123abcdef99')).toBe('import-0123abcd')
+    const I = 'import-c3333333-cccc-4333-8333-333333333333'
+    const { pane } = mount()
+    const queued = ticket('t-imported', { priority: 'priority', stage: { stage: 'working', action: 'queued' } })
+    pane.update(state({ tickets: [queued], executor: { bindings: [], queued: [{ ticketId: 't-imported', designated: I }] } }), [...sessions, { id: I, name: '导入会话', joined: true }], NOW)
+    pane.select('tickets')
+    expect(text(pane.root.querySelector('[data-ticket="t-imported"]')!)).toContain('指定席位导入会话（import-c3333333）')
   })
 
   it('marks priority and the designated seat on the queue and the ticket card, with nothing to press (#965)', () => {

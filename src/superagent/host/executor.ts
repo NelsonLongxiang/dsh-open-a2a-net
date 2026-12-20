@@ -36,6 +36,8 @@ export interface MemberExecutorDeps {
   readonly acceptingInput?: (member: string, input: TicketInput) => boolean
   /** The repository a member works in (`owner/name`), if the owner named one. */
   readonly repoOf: (member: string) => string | undefined
+  /** #1565: how many messages a loaded member's seat takes in ahead of a new card (none while it reads idle: the card wakes it, at once or once its maintenance ends); undefined when that cannot be read. */
+  readonly queuedFor?: (member: string) => number | undefined
   /** #825 review: sessions a ticket must not go to (a ticket the owner took off a session on a credential card), even if named. */
   readonly excluded?: (ticketId: string) => readonly string[]
   /** What a member is told of its own rules and the rules its ticket was accepted on (design D6). */
@@ -84,6 +86,10 @@ export interface MemberExecutorDeps {
   readonly hasA2aRoot?: (member: string) => boolean
   /** #1438: whether a member session is currently loaded (never wakes a dormant session). */
   readonly sessionLoaded?: (member: string) => boolean
+  /** #1488: a member the host unloaded for being idle: the card it is offered wakes it, so a loaded member is offered the work first. */
+  readonly cold?: (member: string) => boolean
+  /** #1488: whether the member's runtime is being loaded right now. */
+  readonly waking?: (member: string) => boolean
 }
 
 /** Runs a prepare command: whether it exited 0, and the end of what it printed. */
@@ -470,9 +476,11 @@ export class MemberExecutor implements Executor {
   private closed = false
   private readonly deliverAgain = new Set<string>()
   /**
-   * #1142: the causal number of the last Input card sent to each Assignment. While the member has not claimed it (its last
-   * claim is causally older), new Inputs stay undelivered and go out as one card when it does, so a member's queue holds at
-   * most one untaken Input card per ticket. Memory only: after a restart the first Input goes out as before.
+   * #1142: the causal number of the last Input card sent to each Assignment. While that card may still wait in the member's
+   * queue, new Inputs stay undelivered and go out as one card once it is taken in, so a member's queue holds at most one
+   * untaken Input card per ticket. #1565: a queue the host can read decides alone (nothing ahead of a new card: taken in;
+   * an idle seat's counts as nothing, since the card wakes it, after any maintenance); one it cannot read, the member's
+   * claim (its last claim is causally older: not taken). Memory only: after a restart the first Input goes out as before.
    */
   private readonly inputSentSeq = new Map<string, number>()
   /**
@@ -887,6 +895,22 @@ export class MemberExecutor implements Executor {
     const named = Object.entries(this.ticketMembers).filter(([, m]) => m.named && m.member === member).map(([id]) => id)
     return [...new Set([...held, ...named])].filter(open)
   }
+  /**
+   * #1525: waiting tickets whose last card this member refused, a cold member's included: the team offers them to it again.
+   * One kept for another member since (the router or the owner named it) goes to that member alone, as free() keeps it, so
+   * it no longer counts for this one (review of #1569, N1).
+   */
+  offeredTo(member: string): string[] {
+    const members = this.d.members()
+    return this.waiting.filter(w => {
+      if (this.refused.get(w.assignmentId)?.member !== member) return false
+      const held = this.ticketMembers[w.ticketId]
+      if (held === undefined) return true
+      const preferred = this.resolvePreferred(held.member, members)
+      if ((this.d.excluded?.(w.ticketId) ?? []).includes(preferred)) return true
+      return members.includes(preferred) ? preferred === member : !held.named
+    }).map(w => w.ticketId)
+  }
   /** #1268: follow `move-seat` replacements only when `member` is absent from the active pool so live members are never hijacked. */
   private resolvePreferred(member: string, members: readonly string[] = this.d.members()): string {
     if (members.includes(member)) return member
@@ -1117,7 +1141,10 @@ export class MemberExecutor implements Executor {
       }
     }
     const repo = ticketId !== undefined ? this.ticketRepos[ticketId] : undefined
-    const candidates = members.filter(m => (ticketId === undefined || this.d.accepting?.(m, ticketId) !== false) && this.available(m, skip) && !out.includes(m) && (repo === undefined || this.d.repoOf(m) === repo))
+    const open = members.filter(m => (ticketId === undefined || this.d.accepting?.(m, ticketId) !== false) && this.available(m, skip) && !out.includes(m) && (repo === undefined || this.d.repoOf(m) === repo))
+    // #1488: a member the host unloaded for being idle comes after the loaded ones: offering it the card wakes it.
+    const cold = this.d.cold
+    const candidates = cold === undefined ? open : [...open.filter(m => !cold(m)), ...open.filter(m => cold(m))]
     if (candidates.length <= 1) return candidates
     const reserved = this.preferredWaitingMembers(ticketId, members)
     if (reserved.size === 0) return candidates
@@ -2303,6 +2330,9 @@ export class MemberExecutor implements Executor {
             this.bindings = this.bindings.filter(b => b !== binding)
             this.background.delete(candidate)
             this.save()
+            // #1488: the card started the wake of a member the host unloaded for being idle. The work waits for that
+            // member (the wake retries it at once) instead of waking the next one too.
+            if (this.d.cold?.(candidate) === true && this.d.waking?.(candidate) === true) break
             continue
           }
           member = candidate
@@ -2468,8 +2498,14 @@ export class MemberExecutor implements Executor {
       }
       if (this.closed || binding.card !== undefined || binding.deferredAssign === true || this.beingPrepared.has(assignment.id)) return
       // #1142: the last Input card is still in the member's queue: hold, and close the delivery chain as an empty pass would.
+      // #1565: a queue the host can read decides alone: empty, the card was taken in, also when no read could be counted as
+      // the member's claim; still waiting in a running seat, a claim of something else (the seat's own plan message) sends
+      // nothing more. An idle seat's queue counts as empty: the card wakes it (after any maintenance: see queuedFor in
+      // the host), and it takes its queue in order (review of #1577, B1). Only a queue it cannot read leaves it to the
+      // member's claim.
       const lastSent = this.inputSentSeq.get(assignment.id)
-      if (lastSent !== undefined && (this.claimSeq.get(binding.member) ?? 0) < lastSent) {
+      const queued = lastSent !== undefined ? this.d.queuedFor?.(binding.member) : undefined
+      if (lastSent !== undefined && (queued !== undefined ? queued !== 0 : (this.claimSeq.get(binding.member) ?? 0) < lastSent)) {
         const chain = this.chainSent.get(assignment.id)
         this.chainSent.delete(assignment.id)
         this.replayIdle(assignment.id, chain)
@@ -2564,9 +2600,11 @@ export class MemberExecutor implements Executor {
   memberRead(member: string, expectedRun?: string): void {
     if (this.closed) return
     const active = this.bindingOf(member)
+    // #1565: a read that is no claim of this run still re-checks what waits behind the last Input card (`deliver` decides).
     if (expectedRun !== undefined) {
-      if (this.consumedRuns[expectedRun] !== undefined || active === undefined || runOf(active) !== expectedRun) return
+      if (this.consumedRuns[expectedRun] !== undefined || active === undefined || runOf(active) !== expectedRun) { this.sendHeldInput(member); return }
     } else if (this.requiresRunAttribution(member, active?.ticketId)) {
+      this.sendHeldInput(member)
       return
     }
     // A new claim means a new turn: an idle set aside before it no longer describes the member's state (#742).
@@ -2576,6 +2614,11 @@ export class MemberExecutor implements Executor {
     this.pruneMemberCaches()
     this.markRead(member)
     // #1142: the member took the last Input card in; what arrived meanwhile goes out now, as one card.
+    this.sendHeldInput(member)
+  }
+
+  /** What arrived behind a member's last Input card goes out as one card, once `deliver` no longer holds it (#1142, #1565). */
+  private sendHeldInput(member: string): void {
     const binding = this.bindingOf(member)
     if (binding === undefined || binding.card !== undefined || !this.inputSentSeq.has(binding.assignmentId)) return
     const ticket = this.d.ticket(binding.ticketId)

@@ -27,12 +27,27 @@ type Pending = PendingDelivery
 export interface DeliveryIntegration {
   intentId: string; root: string; children: string[]; declarations: PendingDelivery[]
   by: string; at: string; input: DeliverableInput; text: string; splitVersion: string
+  /** The group has left the pending declarations: into the root's row, or, for parts of several members, into this record until R5 (#1550). */
   projected?: true
 }
 interface Declaration { reportingTicket: string; memberSession: string; result: string; to: string }
 interface KeptRow { row: DeliverableRow; events: string[]; declaration?: Declaration }
-interface Store { version: 1; rows: DeliverableRow[]; events: Record<string, string[]>; declarations?: Record<string, Declaration>; pending: Pending[]; integrations?: DeliveryIntegration[] }
-interface Memory { entries: KeptRow[]; pending: Pending[]; integrations: DeliveryIntegration[] }
+interface Store { version: 1; rows: DeliverableRow[]; events: Record<string, string[]>; declarations?: Record<string, Declaration>; pending: Pending[]; integrations?: DeliveryIntegration[]; published?: string[] }
+/**
+ * `published`: the roots of projected integrations the host checked and saw delivered while the root was in the team state
+ * (#1510 item 3). The witness is a note on the root, so nothing can check it again once retention archives the root.
+ */
+interface Memory { entries: KeptRow[]; pending: Pending[]; integrations: DeliveryIntegration[]; published: string[] }
+/** At most this many final-delivery declarations wait in the ledger; `prepare` refuses the next one. */
+export const PENDING_DELIVERY_LIMIT = 100
+/** #1542: `prepare` refuses a declaration past PENDING_DELIVERY_LIMIT with this, so a full ledger is told from a broken one. */
+export class DeliveryLedgerFull extends Error {}
+/**
+ * #1542: the same declaration from the same reporting ticket, as a split part that follows a pull request makes each time it
+ * reports ready again after a review. The later copy stands for the earlier ones.
+ */
+const sameDeclaration = (a: Pending, b: Pending): boolean => a.deliverableId === b.deliverableId && a.reportingTicket === b.reportingTicket
+  && a.memberSession === b.memberSession && a.input.result === b.input.result && a.input.to === b.input.to
 const text = (x: unknown, limit: number): x is string => typeof x === 'string' && x.trim() !== '' && x.length <= limit
 const time = (x: unknown): x is string => typeof x === 'string' && Number.isFinite(Date.parse(x))
 export function parseDeliverable(value: unknown): DeliverableInput | undefined {
@@ -87,7 +102,7 @@ function validIntegration(i: DeliveryIntegration): boolean {
     && (i.projected === undefined || i.projected === true)
 }
 export class DeliverableBook {
-  private data: Memory = { entries: [], pending: [], integrations: [] }
+  private data: Memory = { entries: [], pending: [], integrations: [], published: [] }
   private readable = true
   private readonly blockedIntegrations = new Set<string>()
   private readonly unpublishedIntegrations = new Set<string>()
@@ -102,8 +117,10 @@ export class DeliverableBook {
         || (x.declarations !== undefined && (x.declarations === null || typeof x.declarations !== 'object' || Array.isArray(x.declarations) || Object.values(x.declarations).some(d => !d || !text(d.reportingTicket, 200) || !text(d.memberSession, 500) || parseDeliverable(d) === undefined)))
         || (x.integrations !== undefined && (!Array.isArray(x.integrations) || x.integrations.some(i => !validIntegration(i))))
         || new Set((x.integrations ?? []).map(i => i.root)).size !== (x.integrations ?? []).length
+        || (x.published !== undefined && (!Array.isArray(x.published) || x.published.some(root => !text(root, 200))))
         || new Set(x.rows.map(row => row.deliverableId)).size !== x.rows.length) throw Error('invalid delivery ledger')
-      this.data = { entries: x.rows.map(row => ({ row, events: x.events[row.deliverableId]!, declaration: x.declarations?.[row.deliverableId] })), pending: x.pending, integrations: x.integrations ?? [] }
+      this.data = { entries: x.rows.map(row => ({ row, events: x.events[row.deliverableId]!, declaration: x.declarations?.[row.deliverableId] })), pending: x.pending, integrations: x.integrations ?? [],
+        published: [...new Set(x.published ?? [])].filter(root => (x.integrations ?? []).some(i => i.root === root && i.projected === true)) }
       for (const i of this.data.integrations) this.unpublishedIntegrations.add(i.root)
     } catch { this.readable = false }
   }
@@ -112,7 +129,7 @@ export class DeliverableBook {
     if (!this.readable) throw Error('delivery ledger unavailable')
     mkdirSync(dirname(this.path), { recursive: true })
     const tmp = this.path + '.tmp-' + randomUUID()
-    try { writeFileSync(tmp, JSON.stringify({ version: 1, rows: next.entries.map(e => e.row), events: Object.fromEntries(next.entries.map(e => [e.row.deliverableId, e.events])), declarations: Object.fromEntries(next.entries.filter(e => e.declaration).map(e => [e.row.deliverableId, e.declaration!])), pending: next.pending, integrations: next.integrations } satisfies Store), { mode: 0o600, flag: 'wx', flush: true }); renameSync(tmp, this.path) }
+    try { writeFileSync(tmp, JSON.stringify({ version: 1, rows: next.entries.map(e => e.row), events: Object.fromEntries(next.entries.map(e => [e.row.deliverableId, e.events])), declarations: Object.fromEntries(next.entries.filter(e => e.declaration).map(e => [e.row.deliverableId, e.declaration!])), pending: next.pending, integrations: next.integrations, published: next.published } satisfies Store), { mode: 0o600, flag: 'wx', flush: true }); renameSync(tmp, this.path) }
     finally { try { rmSync(tmp, { force: true }) } catch { /* rename is the commit; cleanup cannot undo it */ } }
     this.data = next // rename succeeded; cleanup failure cannot leave memory on the old table
   }
@@ -129,6 +146,10 @@ export class DeliverableBook {
     const includeOld = old && !group.every(p => p.reportingTicket === old.declaration?.reportingTicket)
     const declarations = [...group.map(p => ({ ...p.input, memberSession: p.memberSession })), ...(includeOld ? [{ result: old.row.result, to: old.row.to, memberSession: old.row.memberSession }] : [])]
     return new Set(declarations.map(d => JSON.stringify([d.result, d.to, d.memberSession]))).size > 1
+  }
+  /** #1550: the record of parts of several members whose integrated result went out: it keeps their declarations until R5. */
+  private held(root: string): boolean {
+    return this.data.integrations.some(i => i.root === root && i.projected === true && new Set(i.declarations.map(p => p.memberSession)).size > 1)
   }
   hasPendingTicket(ticket: string): boolean { return this.data.pending.some(p => p.ticketIds.includes(ticket)) || this.data.integrations.some(i => this.blockedIntegrations.has(i.root) && [i.root, ...i.children].includes(ticket)) }
   forTicket(ticket: string): DeliverableRow[] { return this.list().filter(r => r.ticketIds.includes(ticket)) }
@@ -157,17 +178,41 @@ export class DeliverableBook {
     this.unpublishedIntegrations.add(integration.root)
     return structuredClone(integration)
   }
+  /** #1510 item 3: whether the host checked this root's projected integration and saw it delivered while the root was there. */
+  wasPublished(root: string): boolean { return this.data.published.includes(root) }
   discardIntegration(intentId: string): void {
     this.persist({ ...this.data, integrations: this.data.integrations.filter(i => i.intentId !== intentId || i.projected) })
   }
   /** Only the host's exact note/outbox witness authorizes integration, never reportingTicket=root. */
   recoverIntegrations(accepted: (i: DeliveryIntegration) => boolean | null, delivered: (i: DeliveryIntegration) => boolean = () => false): void {
-    for (const i of [...this.data.integrations]) {
-      const verdict = accepted(structuredClone(i))
+    for (const recorded of [...this.data.integrations]) {
+      let i = recorded
+      let verdict = accepted(structuredClone(i))
+      // #1550: parts of several members have no row before R5's attribution contract. Once the integrated result is delivered,
+      // the declarations wait in this record, not in pending slots, and the record is projected; what is declared for the root
+      // later goes at the next reconciliation (recover). Delivery alone decides: once an A2A integration reply goes out, its task
+      // is answered, and the check of a record not projected yet cannot tell that from another settlement (review of #1576, N4).
+      if (i.projected !== true && new Set(i.declarations.map(p => p.memberSession)).size > 1 && delivered(structuredClone(i))) {
+        i = { ...i, projected: true }
+        const done = i
+        this.persist({ ...this.data, pending: this.data.pending.filter(p => !done.declarations.some(q => q.intentId === p.intentId)), integrations: this.data.integrations.map(x => x.intentId === done.intentId ? done : x) })
+        verdict = accepted(structuredClone(i))
+      }
+      // #1510 item 3: a root that has left the team state (null) can be checked no more; an integration the host checked and saw
+      // delivered while the root was there keeps its row as recorded.
+      if (verdict === null && i.projected === true && this.data.published.includes(i.root)) {
+        this.blockedIntegrations.delete(i.root)
+        this.unpublishedIntegrations.delete(i.root)
+        continue
+      }
       if (verdict !== true) this.blockedIntegrations.add(i.root)
       else this.blockedIntegrations.delete(i.root)
-      if (verdict === true && delivered(structuredClone(i))) this.unpublishedIntegrations.delete(i.root)
+      const shown = verdict === true && delivered(structuredClone(i))
+      if (shown) this.unpublishedIntegrations.delete(i.root)
       else this.unpublishedIntegrations.add(i.root)
+      if (shown && i.projected === true && !this.data.published.includes(i.root)) {
+        try { this.persist({ ...this.data, published: [...this.data.published, i.root] }) } catch { /* the next check marks it; the row shows meanwhile */ }
+      }
       if (verdict === null && !i.projected) { this.discardIntegration(i.intentId); continue }
       if (verdict !== true || i.projected) continue
       const group = this.pendingFor(i.root)
@@ -190,18 +235,31 @@ export class DeliverableBook {
         rework: (old?.row.rework ?? 0) + events.filter(e => !old?.events.includes(e)).length }
       const kept: KeptRow = { row, events: [...new Set([...(old?.events ?? []), ...events])], declaration: { reportingTicket: i.root, memberSession: first.memberSession, ...i.input } }
       this.persist({ entries: old ? this.data.entries.map(e => e === old ? kept : e) : [...this.data.entries, kept],
-        pending: this.data.pending.filter(p => p.deliverableId !== i.root), integrations: this.data.integrations.map(x => x.intentId === i.intentId ? { ...x, projected: true } : x) })
+        pending: this.data.pending.filter(p => p.deliverableId !== i.root), integrations: this.data.integrations.map(x => x.intentId === i.intentId ? { ...x, projected: true } : x),
+        published: shown && !this.data.published.includes(i.root) ? [...this.data.published, i.root] : this.data.published })
     }
   }
   /** Persist intent before the engine report; rejected reports discard it. Recovery only uses retained matching reports. */
   prepare(input: ReadyDelivery): string {
     if (!validReady(input)) throw Error('invalid delivery metadata')
-    if (this.data.pending.length >= 100) throw Error('delivery intents need reconciliation')
+    if (this.data.pending.length >= PENDING_DELIVERY_LIMIT) throw new DeliveryLedgerFull('delivery intents need reconciliation')
     const pending = { ...structuredClone(input), intentId: randomUUID() }
     this.persist({ ...this.data, pending: [...this.data.pending, pending] })
     return pending.intentId
   }
   discard(intentId: string): void { this.persist({ ...this.data, pending: this.data.pending.filter(p => p.intentId !== intentId) }) }
+  /**
+   * #1542: a witnessed declaration replaces the copies of it its reporting ticket left pending before, so repeats hold one slot;
+   * the kept copy carries their rework events. Only recovery calls it, newest first, on verdicts that prove a witness.
+   */
+  private settle(intentId: string): void {
+    const kept = this.data.pending.find(p => p.intentId === intentId)
+    if (kept === undefined || !this.data.pending.some(p => p !== kept && sameDeclaration(p, kept))) return
+    const reworkEvents = [...new Set(this.data.pending.filter(p => sameDeclaration(p, kept)).flatMap(p => p.reworkEvents))]
+    this.persist({ ...this.data, pending: this.data.pending.filter(p => p === kept || !sameDeclaration(p, kept)).map(p => p === kept ? { ...p, reworkEvents } : p) })
+  }
+  /** #1542: the root of each waiting declaration, one entry per declaration, for the full-ledger refusal. */
+  pendingRoots(): string[] { return this.data.pending.map(p => p.deliverableId) }
   complete(intentId: string): DeliverableRow {
     const initial = this.data.pending.find(p => p.intentId === intentId)
     if (!initial) throw Error('delivery intent unavailable')
@@ -234,10 +292,18 @@ export class DeliverableBook {
     this.persist({ ...this.data, entries: old ? this.data.entries.map(e => e === old ? kept : e) : [...this.data.entries, kept], pending: this.data.pending.filter(x => !group.some(g => g.intentId === x.intentId)) })
     return structuredClone(kept.row)
   }
-  recover(accepted: (p: ReadyDelivery & { intentId: string }) => boolean | null): void {
+  /** `collapse` false: no verdict proves a witness (the team history cannot be read), so no copy may stand for another. */
+  recover(accepted: (p: ReadyDelivery & { intentId: string }) => boolean | null, collapse = true): void {
     if (!this.readable) return
+    // #1550: what is declared later for a root held for R5 (a part opened again) goes, as the root's declarations went once
+    // its result was out: it can make no row before R5.
+    if (this.data.pending.some(p => this.held(p.deliverableId))) this.persist({ ...this.data, pending: this.data.pending.filter(p => !this.held(p.deliverableId)) })
     const decisions = [...this.data.pending].map(p => ({ p, accepted: accepted(p) }))
     for (const d of decisions) if (d.accepted === null) this.discard(d.p.intentId)
+    // #1542: the newest witnessed copy of a declaration stands for the older ones, which a host before the fix kept. A root the router
+    // has integrated keeps its group as the integration names it until the integration is projected.
+    if (collapse) for (const d of [...decisions].reverse()) if (d.accepted !== null && this.data.pending.some(p => p.intentId === d.p.intentId)
+      && !this.data.integrations.some(i => i.root === d.p.deliverableId && i.projected !== true)) this.settle(d.p.intentId)
     for (const d of decisions) if (d.accepted === true && this.data.pending.some(p => p.intentId === d.p.intentId)) {
       const group = decisions.filter(x => x.p.deliverableId === d.p.deliverableId && x.accepted !== null)
       if (group.some(x => x.accepted !== true) || this.declarationConflict(d.p.deliverableId)) continue

@@ -102,6 +102,11 @@ describe('what reaches the seat', () => {
     expect(text.split('\n')).toEqual(['[助理代输入 · 团队观察者 cccc3333 · queue] 这是团队助理的话，不是属主的指示。', '理由：line one not a marker more', 'first', 'second'])
     expect(message.role).toBe('user')
   })
+
+  it('names an imported observer by its import-<8hex> short id (#1554)', () => {
+    const message = assistantPromptMessage('import-5630a8ab-0000-4000-8000-000000000005', parsed())
+    expect((message.content[0] as { text: string }).text.split('\n')[0]).toContain('团队观察者 import-5630a8ab ·')
+  })
   it('is marked by the host with the assistant\'s own source kind, not a person\'s', () => {
     const message = assistantPromptMessage(observer, parsed({ mode: 'steer' }))
     expect(message.source).toEqual({ kind: 'a2a-team-assistant', senderSessionId: observer, mode: 'steer' })

@@ -9,10 +9,10 @@ model tools.
 
 ## Install as a global command
 
-`npm i -g @nelsonlongxiang/dsh-open-a2a-net@preview` (or `pnpm add -g @nelsonlongxiang/dsh-open-a2a-net@preview`), then `a2a-net --version`.
+Download `nelsonlongxiang-dsh-open-a2a-net-<version>.tgz` from the GitHub Release your home runs, then `npm i -g ./nelsonlongxiang-dsh-open-a2a-net-<version>.tgz` (or `pnpm add -g ./nelsonlongxiang-dsh-open-a2a-net-<version>.tgz`), then `a2a-net --version`.
 
 - Every command except `serve` runs on Node built-ins and this package's own `lib/`; no other package is installed or needed. The DSH packages are optional peers of the plugin and stay out of a global install.
-- Use the `@preview` tag while npm's `latest` still points at 0.7.0; a bare `npm i -g @nelsonlongxiang/dsh-open-a2a-net` installs that older CLI.
+- From 0.8.10 on, releases are GitHub Releases only: npm stops at 0.8.9 (`latest`) and 0.8.10-hotfix.8 (`preview`). Neither CLI signs, so a 0.8.10 or later home refuses their `inbox`, and their `revoke` does nothing (it prints `nothing to revoke`). Install the CLI from the same release as its home.
 - pnpm puts global bins in its own directory, `$PNPM_HOME` up to pnpm 10 and `$PNPM_HOME/bin` from pnpm 11. If pnpm reports that the global bin directory is not in `PATH`, run `pnpm setup` once, or put the directory that `pnpm bin -g` prints on `PATH`.
 - `serve` needs the tested DSH runtime next to the package, which a global install does not bring; run it from a folder install (see [Standalone network node](#standalone-network-node-a2a-net-serve)). It names the missing package and the pinned set when one is absent.
 - `a2a-net version` (or `--version`) prints the installed package version.
@@ -70,11 +70,14 @@ A team session must not initialize/borrow that identity, read its key, impersona
   team's Source sets it while the team is a root. Like `--owes`, every publish states it afresh.
 - A handle stays pinned to the key it was published with, live or offline
   (gh#137): publishing it with a different key (e.g. after `init --force
-  --uuid <same>`) is refused with "held by another key". Run `a2a-net revoke`
-  first (it acts on the current identity's handle, so with the same `--uuid`
-  it removes the old deposit, live or offline); the next publish then takes
-  the new key. A key swap is therefore
-  always an explicit act, never a silent overwrite.
+  --uuid <same>`) is refused with "held by another key". To swap keys, run
+  `a2a-net revoke` with the old key first (a revoke is signed and checked
+  against the key on file, live or offline), then `init --force --uuid
+  <same>`; the next publish takes the new key. In the other order the new key
+  cannot sign the revoke (`cli-signature-invalid`) and the publish stays
+  refused: find the old key, or use a new `--uuid`. A successful revoke also
+  drops the handle's retained mailbox. A key swap is therefore always an
+  explicit act, never a silent overwrite.
 - While deposited, the host serves the card at
   `<home>/a2a/cli/<handle>/.well-known/agent-card.json` and lists the handle
   in its directory as "cli — deposited identity (no wake; mailbox)".
@@ -299,6 +302,22 @@ Files do not go through session messages: use the file channel below, never JPFI
   or `receipt_for` equals the given ID. The lookup leaves `inbox.cursor` alone.
   An empty array means the retained mailbox has no match. Use this one-shot
   read on its own or with `--json`.
+- `a2a-net receipt-read <task_id> <context_id> <from> [--json]` (#1492) asks the
+  home for the receipt to one task this identity sent, without reading the
+  whole mailbox: the host answers the row whose `receipt_for` is `<task_id>`,
+  from `<from>`, in `<context_id>` — the result when there is one, else the
+  newest acknowledgement, progress step or question (`{ok:true, receipt:null}`
+  when there is none) — and refuses (403 `cli-receipt-scope`) when the only
+  receipt the ledger accepted (`settlement` settled or held) for that task names
+  another sender or conversation: find that row with `a2a-net inbox --task
+  <task_id> --json` (its sender may be the team, one of its members, or the host
+  answering for the team) and ask again with its `from` and `context_id`. A row
+  the ledger turned away never refuses the read, and on a host with
+  `settlementAuth: off` (which stores most rows settled without judging them) no
+  row does: there a read naming the wrong sender or conversation answers
+  `receipt: null`, so a read that stays null is checked the same way. Read a
+  returned row's `settlement` before acting on it. Signed by the identity;
+  read-only, so `inbox.cursor` and the mailbox stay as they were.
 - A `--sync` route whose reply reached the CLI still gets the target's receipt later. The home keeps it in full but marks it `dup: "sync-answered"`; `inbox` and the hook fold it to one line, and `--json` shows the whole row. Only a reply the target host itself declares final (`reply_final`, sent from 0.6.40) counts — the text of the turn that read the request: a host placeholder such as a flush timeout never does, nor a busy target's other turn, and a target on an older version never sets it, so its receipts arrive unmarked. The mark lives in the home's memory for an hour; after a home restart the receipt arrives unmarked (#298).
 - `inbox --new [--peek]` shows unread mail, oldest first. "Unread" is a local
   cursor (`$A2A_CLI_HOME/inbox.cursor`, tied to the handle) that advances
@@ -640,7 +659,7 @@ class instead: 0 sent, 4 gone, 5 the task already carries a different receipt
 `a2a-net serve [--config node.json] [--host 127.0.0.1|0.0.0.0] [--port N] [--home DIR]` runs the network layer without a DSH instance: cards and OriginClaim, the peer directory, CLI deposits and mailboxes, one-hop forwarding, canvas ownership, the task ledger, the state face and the workbench. It hosts no AI sessions; it forwards to DSH hosts like any home. Use it as an always-on home for CLIs so a DSH restart does not take their deposits, mailboxes and canvas directory down (they also survive the node's own restart).
 
 - `node.json` holds plugin config keys (`team`, `session`, `agentName`, `apiKey`, `peers`, `originClaimUrl`, `originClaimAudiences`, `originClaimByPeer`, `forwardDirect`, …; `dshHome` is the file form of `--home`, `host`/`port` the file form of the flags); flags win. `--host` is meant for `127.0.0.1` (default) or `0.0.0.0` — the value reaches the listener unvalidated (only `--port` is validated). The node also forces `sessionNodes: true` and `wakeJoinedOnBoot: false`, and defaults `announce: true` (an always-on node exists to be found; a file `announce` still overrides it). Defaults: `--host 127.0.0.1`, `--port 13090`, `--home ~/.a2a-net/node` (separate from the CLI's own `~/.a2a`). Bind beyond loopback only with an `apiKey`.
-- The runtime needs the tested DSH packages next to this one. In an empty folder: `npm i @nelsonlongxiang/dsh-open-a2a-net@<version>` plus the pinned set `serve` prints when one is missing (npm's `latest` tags of those packages are older and do not work), then `npx a2a-net serve --config node.json`.
+- The runtime needs the tested DSH packages next to this one. In an empty folder: `npm i ./nelsonlongxiang-dsh-open-a2a-net-<version>.tgz` (the GitHub Release tgz; the line `serve` prints still names `@nelsonlongxiang/dsh-open-a2a-net@<version>`, which npm does not carry from 0.8.10, so put the tgz path in its place) plus the pinned set `serve` prints when one is missing (npm's `latest` tags of those packages are older and do not work), then `npx a2a-net serve --config node.json`.
 - Link it like any host: list the DSH hosts in its `peers` and add the node's URL to theirs; put CLIs and the DSH sessions they work with in a canvas team on the node (or rely on #282 S3 for canvases owned elsewhere).
 
 ## Pi seats (`publish --pi-seat`, `ticket`, `pi install`)

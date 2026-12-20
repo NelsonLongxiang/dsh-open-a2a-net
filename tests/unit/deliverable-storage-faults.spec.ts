@@ -44,4 +44,18 @@ describe('delivery file commit boundaries', () => {
     expect(book.list()[0]!.ownerScore).toBeUndefined()
     expect(new DeliverableBook(path).list()[0]!.ownerScore).toBeUndefined()
   })
+  it('shows an integrated row whose published mark failed to write, and marks it on the next check (#1510)', () => {
+    const path = join(mkdtempSync(join(tmpdir(), 'delivery-published-')), 'deliverables.json'), book = new DeliverableBook(path)
+    const root = 'root-id', parts = ['part-one', 'part-two']
+    for (const part of parts) book.prepare({ ...delivery, deliverableId: root, ticketIds: [root, part], reportingTicket: part, assignmentId: `a-${part}` })
+    book.prepareIntegration({ root, children: parts, declarations: book.pendingFor(root), by: 'router', at: '2026-11-25T00:20:00Z',
+      input: { result: 'integrated.md', to: 'owner' }, text: 'integrated delivery', splitVersion: 'a'.repeat(64) })
+    book.recoverIntegrations(() => true, () => false)
+    vi.mocked(fs.renameSync).mockImplementationOnce(() => { throw Error('mark rename failed') })
+    expect(() => { book.recoverIntegrations(() => true, () => true) }).not.toThrow()
+    expect(book.list().map(r => r.deliverableId)).toEqual([root])
+    expect(book.wasPublished(root)).toBe(false)
+    book.recoverIntegrations(() => true, () => true)
+    expect(book.wasPublished(root)).toBe(true)
+  })
 })
