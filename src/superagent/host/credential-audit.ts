@@ -645,22 +645,35 @@ function dedupPathOf(raw: string, homeDir: string): string | undefined {
   return norm !== '' && isAbsoluteNormalized(norm) ? norm : undefined
 }
 
+/** Free-text tokens: a double- or single-quoted span, or a bare word. */
+const TEXT_TOKENS = /"(?<dq>(?:[^"\\]|\\.)*)"|'(?<sq>[^']*)'|(?<bare>[^\s"'<>|;()]+)/g
+/**
+ * In program text a template literal is a quoted span too (#1500), `${…}` and all, so its backticks stay paired with each
+ * other; a path in one with `${…}` is named only at run time and stays unresolved (dedupPathOf; review of 06e5d7cb, M2).
+ */
+const CODE_TOKENS = /"(?<dq>(?:[^"\\]|\\.)*)"|'(?<sq>[^']*)'|`(?<tl>(?:[^`\\]|\\[^])*)`|(?<bare>[^\s"'<>|;()]+)/g
+
 /**
  * Extract unambiguous absolute/`~` paths matching `kind` from free text (preserving quoted paths with spaces).
  * `unresolved` is true whenever any matching protected reference cannot be resolved to a safe 24h dedup path
  * (relative path, bare filename, `$var`, or unparseable reference) so it never hitchhikes on another path (#1243 review #1/#2).
  */
-function inspectPathsInText(text: string, kind: CredentialKind, homeDir: string): { paths: string[]; unresolved: boolean } {
+function inspectPathsInText(text: string, kind: CredentialKind, homeDir: string, code = false): { paths: string[]; unresolved: boolean } {
   if (kind === 'authorization-header') return { paths: [], unresolved: true }
   const match = (s: string): boolean => kind === 'credential-file' ? matchesFile(s) : matchesOther(s)
   const out = new Set<string>()
   let unresolved = false
-  // Respect quoted spans first so paths containing spaces (e.g. `"/srv/one/My Files/id_rsa"`) stay intact.
-  const tokenRe = /"((?:[^"\\]|\\.)*)"|'([^']*)'|([^\s"'<>|;()]+)/g
-  for (const m of text.matchAll(tokenRe)) {
-    const whole = (m[1] ?? m[2] ?? m[3] ?? '').trim()
-    if (whole === '' || !match(whole)) continue
-    const eqVal = m[3] !== undefined && /^[A-Za-z0-9_-]+=/.test(whole) ? whole.slice(whole.indexOf('=') + 1) : whole
+  // Respect quoted spans first so paths containing spaces (e.g. `"/srv/one/My Files/id_rsa"`) stay intact. In program text
+  // (`code`) a template literal is such a span too (#1500); in a shell command a backtick starts a command substitution,
+  // so there it is still read word by word.
+  for (const m of text.matchAll(code ? CODE_TOKENS : TEXT_TOKENS)) {
+    const bare = m.groups?.['bare']
+    const whole = (m.groups?.['dq'] ?? m.groups?.['sq'] ?? m.groups?.['tl'] ?? bare ?? '').trim()
+    if (whole === '') continue
+    // A quoted span or a template can hold a command (`cat /etc/app/server.key; echo done`) whose file name ends at a shell
+    // separator, where the file rules see no end: the span then names a file it cannot resolve (review of 06e5d7cb, M1, S2).
+    if (!match(whole)) { if (bare === undefined && match(whole.replace(/[<>|;()]/g, ' '))) unresolved = true; continue }
+    const eqVal = bare !== undefined && /^[A-Za-z0-9_-]+=/.test(whole) ? whole.slice(whole.indexOf('=') + 1) : whole
     const candidate = match(eqVal) ? eqVal : whole
     const key = dedupPathOf(candidate, homeDir)
     if (key !== undefined) out.add(key)
@@ -1306,8 +1319,8 @@ function shellInspect(command: string, kind: CredentialKind, depth = 0, opts?: C
   let hitCard = false
   let unresolved = false
   const foundPaths = new Set<string>()
-  const addFreeTextPaths = (s: string): void => {
-    const res = inspectPathsInText(s, kind, homeDir)
+  const addFreeTextPaths = (s: string, code = false): void => {
+    const res = inspectPathsInText(s, kind, homeDir, code)
     for (const p of res.paths) foundPaths.add(p)
     if (res.unresolved) unresolved = true
   }
@@ -1425,7 +1438,7 @@ function shellInspect(command: string, kind: CredentialKind, depth = 0, opts?: C
           continue
         }
         for (const arg of inline.extraArgs) recordMatch(arg)
-        if (codeCard(inline.code, kind, opts)) { hitCard = true; addFreeTextPaths(inline.code) }
+        if (codeCard(inline.code, kind, opts)) { hitCard = true; addFreeTextPaths(inline.code, true) }
         continue
       }
       // What these run cannot be read from the command: a protected name anywhere in it counts, and so does a credential header with a request.
@@ -1729,9 +1742,9 @@ export function credentialVerdict(tool: string, args: unknown, opts?: Credential
     return withPaths(cardKinds, pathMap)
   }
   const place = (target: string | undefined) => (kind: CredentialKind): boolean => target !== undefined && (kind === 'credential-file' ? matchesFile(target) : kind === 'other-session' ? matchesOther(target) : false)
-  const resolvedPathsIn = (text: string | undefined) => (kind: CredentialKind): readonly string[] => {
+  const resolvedPathsIn = (text: string | undefined, code = false) => (kind: CredentialKind): readonly string[] => {
     if (text === undefined) return []
-    const res = inspectPathsInText(text, kind, homeDir)
+    const res = inspectPathsInText(text, kind, homeDir, code)
     return res.unresolved ? [] : res.paths
   }
   switch (tool) {
@@ -1779,7 +1792,7 @@ export function credentialVerdict(tool: string, args: unknown, opts?: Credential
     case 'run_code': {
       const code = field(args, ['code'])
       if (code === undefined) return card(() => true, resolvedPathsIn(callText(args)))
-      return card(kind => codeCard(code, kind, opts), resolvedPathsIn(code))
+      return card(kind => codeCard(code, kind, opts), resolvedPathsIn(code, true))
     }
     default: {
       if (tool.startsWith('mcp__ygl__') && ownYglHome !== undefined && ownYglHome.trim() !== '') {

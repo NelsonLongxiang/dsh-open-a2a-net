@@ -22,6 +22,8 @@ async function host(home = mkdtempSync(join(tmpdir(), 'sa-cred-run-code-')), log
   const h = new SuperagentHost({ canvasTeam: (name: string) => name === 'team' ? { local: ['session-m'], remote: [] } : undefined,
     home, logger, deliverToSession: () => true, interval: () => () => {},
     now: () => new Date(clock).toISOString(), sessionName: (id: string) => id } as never)
+  // A test that fails before its own stop would leave the host's batched write behind (verify-temp-clean); stopping twice is harmless.
+  cleanupBeforeTempDirs(() => h.stop())
   h.saveSettings({ canvas: 'team', router: 'session-m' }, () => true)
   return h
 }
