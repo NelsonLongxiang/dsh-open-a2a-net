@@ -641,10 +641,6 @@ function dedupPathOf(raw: string, homeDir: string): string | undefined {
   const cleaned = unwrapped(raw.trim()).replace(/\\/g, '/')
   if (cleaned === '' || cleaned.includes('$')) return undefined
   if (!(cleaned === '~' || cleaned.startsWith('~/') || cleaned.startsWith('/') || /^[A-Za-z]:\//.test(cleaned))) return undefined
-  // Text that holds a space or a shell separator may be a command read as one span, where a `..` folds its file name out
-  // (`/bin/cat /etc/app/a.key /../x` would read as `/bin/cat /etc/app/x`, as would the same command with `b.key`): such
-  // text with a `..` names no path it can be deduped on (review of #1506 at eebc82fa, S4).
-  if (/[\s<>|;()&`]/.test(cleaned) && /(?:^|\/)\.\.(?:\/|$)/.test(cleaned)) return undefined
   const norm = normalizeAuditPath(cleaned, homeDir)
   return norm !== '' && isAbsoluteNormalized(norm) ? norm : undefined
 }
@@ -652,8 +648,9 @@ function dedupPathOf(raw: string, homeDir: string): string | undefined {
 /** Free-text tokens: a double- or single-quoted span, or a bare word. */
 const TEXT_TOKENS = /"(?<dq>(?:[^"\\]|\\.)*)"|'(?<sq>[^']*)'|(?<bare>[^\s"'<>|;()]+)/g
 /**
- * In program text a template literal is a quoted span too (#1500), `${…}` and all, so its backticks stay paired with each
- * other; a path in one with `${…}` is named only at run time and stays unresolved (dedupPathOf; review of 06e5d7cb, M2).
+ * In program text a template literal is a quoted span too (#1500), `${…}` and all; a path in one with `${…}` is named only
+ * at run time and stays unresolved (dedupPathOf; review of 06e5d7cb, M2). Its pattern is TEMPLATE_LITERAL's, so the match
+ * ends at the first backtick inside `${…}` here too (review of #1517 at 3cacc6eb, N3).
  */
 const CODE_TOKENS = /"(?<dq>(?:[^"\\]|\\.)*)"|'(?<sq>[^']*)'|`(?<tl>(?:[^`\\]|\\[^])*)`|(?<bare>[^\s"'<>|;()]+)/g
 
@@ -676,10 +673,24 @@ function inspectPathsInText(text: string, kind: CredentialKind, homeDir: string,
     if (whole === '') continue
     // A quoted span or a template can hold a command (`cat /etc/app/server.key; echo done`) whose file name ends at a shell
     // separator, where the file rules see no end: the span then names a file it cannot resolve (review of 06e5d7cb, M1, S2).
-    // `&&` and a backtick end one too (review of #1506 at eebc82fa, S5).
-    if (!match(whole)) { if (bare === undefined && match(whole.replace(/[<>|;()&`]/g, ' '))) unresolved = true; continue }
+    // `&&` and a backtick end one too (review of #1506 at eebc82fa, S5), and so does an escape written in the source, such
+    // as `\n` (review of #1517 at 3cacc6eb, P1).
+    if (!match(whole)) { if (bare === undefined && match(whole.replace(/[<>|;()&`\\]/g, ' '))) unresolved = true; continue }
     const eqVal = bare !== undefined && /^[A-Za-z0-9_-]+=/.test(whole) ? whole.slice(whole.indexOf('=') + 1) : whole
     const candidate = match(eqVal) ? eqVal : whole
+    // A span that holds a space, a shell separator or an escape (`\t`, `\x20`) may be a command, where a `..` folds its
+    // file name out (`/bin/cat /etc/app/a.key /../x` would read as `/bin/cat /etc/app/x`, as would the same command with
+    // `b.key`): such a span with a `..` names no path it can be deduped on (review of #1506 at eebc82fa, S4). The guard reads
+    // a `..` that starts a segment, whatever follows it, as `dedupPathOf` strips a closing `;)]},'"` before it folds (review
+    // of #1523, B1). A bare word cannot hold a space or `<>|;()`, but `&` and a backtick end its file name too (S1). One
+    // path still folds its `..`: a tool's target, the search tool's path and file filter, and a note's files (review of
+    // #1517 at 3cacc6eb, S1, S2). Every word of a shell command is guarded in `inspectTargetWord`, whatever the program's
+    // name: the session decides what runs under a name (a script it calls as `./cat`, a function, an alias, `hash -p`,
+    // `PATH=`, a git alias in the repo's config, and the persistent bash tool keeps these from one call to the next), so an
+    // operand, an option's value or a variable may be run as a command (review of #1523, eighth round). So is a redirect
+    // target: what the audit reads as one is not always one (a `<` inside `${…}` is text the program is given), and the
+    // shell prints a target it cannot open, which a pipe may run (review of #1523, ninth round).
+    if ((bare === undefined ? /[\s<>|;()&`\\]/ : /[&`]/).test(candidate) && /(?:^|[/\\])\.\./.test(candidate)) { unresolved = true; continue }
     const key = dedupPathOf(candidate, homeDir)
     if (key !== undefined) out.add(key)
     else unresolved = true
@@ -688,9 +699,10 @@ function inspectPathsInText(text: string, kind: CredentialKind, homeDir: string,
   return { paths: [...out].sort(), unresolved }
 }
 
-/** Deduplication paths for an already-tokenized target string (never split on spaces, #1243 review #1/#2). */
+/** Deduplication paths for a shell word, already tokenized (never split on spaces, #1243 review #1/#2): a word with a separator and a `..` may be a command, and names no path (see inspectPathsInText). */
 function inspectTargetWord(raw: string, kind: CredentialKind, homeDir: string): { paths: string[]; unresolved: boolean } {
   if (kind === 'authorization-header') return { paths: [], unresolved: true }
+  if (/[\s<>|;()&`\\]/.test(raw) && /(?:^|[/\\])\.\./.test(raw)) return { paths: [], unresolved: true }
   const key = dedupPathOf(raw, homeDir)
   if (key !== undefined) return { paths: [key], unresolved: false }
   const eq = /^--?[A-Za-z0-9_-]+=(.+)$/.exec(raw)
@@ -833,7 +845,8 @@ function patternCommandTargets(verb: string, rest: readonly string[]): { targets
       if (/^\d?(?:>>?|<)$/.test(item)) i++
       continue
     }
-    if (!afterDoubleDash && item.startsWith('-') && item.length > 1) {
+    // awk takes no option after its first operand: a later `-v` or `--file=` is an operand its program reads through ARGV.
+    if (!afterDoubleDash && item.startsWith('-') && item.length > 1 && !(verb === 'awk' && positionals.length > 0)) {
       if (verb === 'sed') {
         if (item === '-e' || item === '--expression') { hasExplicitPattern = true; i++; continue }
         if (item.startsWith('--expression=')) { hasExplicitPattern = true; continue }
@@ -1368,6 +1381,7 @@ function shellInspect(command: string, kind: CredentialKind, depth = 0, opts?: C
       if (isExemptOwnYgl(item)) return false
       return kind === 'credential-file' ? matchesFile(item) : kind === 'other-session' ? matchesOther(item) : false
     }
+    // Every word is guarded, a redirect target too (see inspectPathsInText).
     const recordMatch = (item: string): boolean => {
       if (!protectedHere(item)) return false
       hitCard = true
@@ -1395,6 +1409,8 @@ function shellInspect(command: string, kind: CredentialKind, depth = 0, opts?: C
     if (kind !== 'authorization-header' && verb !== '' && (!QUIET.has(verb) || TAKES_CREDENTIAL_FILES.has(verb))) {
       // `NAME=value program`, `env NAME=value program`: the value is what the program is told. A variable that names a credential
       // file counts whatever the program; any other variable counts for a program that is not known to read only what it is given.
+      // Every program the command starts sees the variable, and any of them may run it (a shell's `-c` script, an inline
+      // program, awk's ENVIRON, `sed e`), so its value is guarded whatever its name.
       const unknown = !READS.has(verb) && !PATTERN_FIRST.has(verb) && !REQUESTS.has(verb) && verb !== 'git'
       for (const word of all.slice(0, Math.max(0, all.length - w.length))) {
         const assigned = /^([A-Za-z_][A-Za-z0-9_]*)=(.+)$/.exec(word)
@@ -1469,7 +1485,8 @@ function shellInspect(command: string, kind: CredentialKind, depth = 0, opts?: C
     }
     if (PATTERN_FIRST.has(verb)) {
       const { targets, patternFiles, globs } = patternCommandTargets(verb, rest)
-      for (const item of [...targets, ...patternFiles, ...globs]) recordMatch(item)
+      for (const item of targets) recordMatch(item)
+      for (const item of [...patternFiles, ...globs]) recordMatch(item)
       continue
     }
     const plain = rest.filter(item => !item.startsWith('-') && !/^\d?[<>]/.test(item))
@@ -1484,8 +1501,10 @@ function shellInspect(command: string, kind: CredentialKind, depth = 0, opts?: C
       continue
     }
     if (QUIET.has(verb)) continue
-    // An unknown program given a path to a protected place: it may read it, so it counts (a bare word does not).
-    for (const item of [...plain, ...flagValues(rest)]) { if (/[/~]|^\./.test(item)) recordMatch(item) }
+    // An unknown program given a path to a protected place: it may read it, so it counts (a bare word does not). The value
+    // of a credential option or of a file option (`--from-file=`) was recorded above.
+    const named = new Set(rest.flatMap((item, i) => CREDENTIAL_FILE_FLAG.test(item) && rest[i + 1] !== undefined ? [rest[i + 1]!] : []))
+    for (const item of [...plain.filter(item => !named.has(item)), ...flagValues(rest.filter(item => !CREDENTIAL_FILE_FLAG.test(item.split('=')[0]!) && !READS_FILE_FLAG.test(item)))]) { if (/[/~]|^\./.test(item)) recordMatch(item) }
   }
   return { card: hitCard, paths: unresolved ? [] : [...foundPaths].sort(), unresolved }
 }
