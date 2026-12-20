@@ -192,7 +192,7 @@ export function requestAudiences(req: IncomingMessage, configured: readonly stri
   return out
 }
 
-const originClaimCallerShape = /^[a-z0-9-]+$/i
+export const originClaimCallerShape = /^[a-z0-9-]+$/i
 /** #64 prerequisite: the code a host team that cannot be carried in an HTTP header is refused with when signing. */
 export const ORIGIN_CLAIM_CALLER_NOT_ASCII = 'ORIGIN_CLAIM_CALLER_NOT_ASCII'
 /** Printable ASCII only: anything else cannot travel in the X-A2A-Caller header (fetch throws a bare ByteString TypeError). */
@@ -264,14 +264,7 @@ export async function verifyOriginClaim(req: IncomingMessage, d: {
   const fallback = !hasBodySig && d.unboundOpen && unboundSig !== ''
   if (hasBound && !audienceOk && !fallback) return { ok: false, reason: 'wrong-audience' }
   if (!hasBound && !d.unboundOpen) return { ok: false, reason: 'unbound-closed' }
-  const verifies = (card: A2aPeerCard, canonical: string, signature: string): boolean => {
-    try {
-      const publicKey = createPublicKey({ key: Buffer.from(card.publicKey, 'base64'), format: 'der', type: 'spki' })
-      return edVerify(undefined, Buffer.from(canonical, 'utf8'), publicKey, Buffer.from(signature, 'base64'))
-    } catch {
-      return false
-    }
-  }
+  const verifies = (card: A2aPeerCard, canonical: string, signature: string): boolean => verifiesUnder(card.publicKey, canonical, signature)
   // Only a successful bound signature is origin proof. A v1/fallback
   // signature is accepted for migration compatibility but remains unbound.
   let bound = false
@@ -349,4 +342,14 @@ export async function verifyOriginClaim(req: IncomingMessage, d: {
   accepted()
   // #282 S3 review: a verified Sig3 means the body itself was signed (stripping it falls back to Sig2, which has no bodyBound).
   return { ok: true, caller, callerUrl, card, bound, ...(bound && hasBodySig ? { bodyBound: true as const } : {}) }
+}
+
+/** Whether `signature` (base64) is an ed25519 signature over `canonical` under `publicKey` (base64 SPKI DER). A key or signature that does not parse is a no. */
+export function verifiesUnder(publicKey: string, canonical: string, signature: string): boolean {
+  try {
+    const key = createPublicKey({ key: Buffer.from(publicKey, 'base64'), format: 'der', type: 'spki' })
+    return edVerify(undefined, Buffer.from(canonical, 'utf8'), key, Buffer.from(signature, 'base64'))
+  } catch {
+    return false
+  }
 }

@@ -1,185 +1,147 @@
 /**
- * #1477 Slice 3b-1b — local pinned-key verification and the hot switch: TYPES AND SIGNATURES ONLY.
+ * #1477 Slice 3b-1b — local pinned-key verification behind the hot switch.
  *
- * This module is a skeleton. It declares the switch reading, the refusal vocabulary, the verdict
- * shape and the counters that the pinned-key verifier will answer with, and nothing that decides
- * anything. The two placeholder bodies answer the safest value of their type: the switch reads
- * as off, and the verifier refuses every request with `not-enabled`.
+ * With `originClaimPinnedKeys` on, a request from a paired host is verified under the key pinned in its
+ * pairing record, with no card fetched online (C-min §3.1). This module is that verifier. Given what a
+ * request states, the bytes it sent, the switch and the pairing book, it answers one of three things:
+ * verified; refused by name; or not the pinned path's to decide — the switch is off, or the book holds no
+ * row for this caller — and then today's online-card verification decides, unchanged (C-min §3.2).
  *
- * Nothing imports this module yet. No route, no host wiring and no configuration schema entry
- * references it, so behaviour on this head is unchanged.
+ * Rulings (#1477): O1, O2, O4, O5 A (comment 7856696953); L7 A, L8 A (comment 7872545050).
+ * - O1 A: only the bound forms prove anything. A request with body bytes, or with Sig3, is verified on Sig3
+ *   and its digest; any other request is verified on Sig2. v1 is never proof, so the input has no v1 field:
+ *   an envelope with only v1, or a body with only Sig2, refuses as `paired-sig-version`. A v1 signature sent
+ *   beside a bound form changes nothing — today's senders attach one while #64's window is open.
+ * - O2 A: `X-A2A-Caller-KeyFp` only selects the row. The book answers `ambiguous` or `key-fp-mismatch`;
+ *   no key is ever tried in turn.
+ * - O4 A: a valid cached card for the same address with another key refuses as `paired-key-conflict` and
+ *   counts. It never switches keys.
+ * - O5 A: the switch is read per request, so turning it off sends the next request the online way.
+ * - L7 A: a row without the owner's review refuses as `paired-unreviewed`.
+ * - L8 A: the switch is read once, when the request arrives, and that verdict stands until the request
+ *   finishes; a request arriving after the flip goes the online way. Requests that came through a relay
+ *   belong to the relay slices.
  *
- * Decisions this skeleton is written against (统筹, #1477 comment 7856696953: O1, O2, O4, O5 all A):
- * - O1 A — a request with a body must carry Sig3 (`X-A2A-Body-Sha256` + `X-A2A-Caller-Sig3`); a bodyless
- *   GET must carry Sig2; v1 is refused outright, with no downgrade.
- * - O2 A — `X-A2A-Caller-KeyFp` is a locator. Several active rows it cannot separate refuse as
- *   `paired-ambiguous`; no key is ever tried in turn.
- * - O4 A — a pinned key that disagrees with a valid cached card for the same address refuses as
- *   `paired-key-conflict`, raises a high-severity doctor warning, and never switches keys.
- * - O5 A — `originClaimPinnedKeys` defaults to false and is hot-switchable; the switch is read per
- *   request, so turning it back stops the pinned path without a restart.
+ * The counters are the pinned path's own (C-min §3.3): nothing here moves #64's `WindowMeasure`.
  *
- * What the skeleton deliberately does not fix:
- * - L8 (not ruled): what happens to a request that passed pinned verification before the switch
- *   turned off and has not finished. `PinnedSwitchReading` carries the instant the reading was
- *   taken so the implementation can tell the two apart; the rule itself is not written here.
- * - The record lookup. The verifier takes a `PairedTrustReader`, which slice 3b-1a (#1485) declares and
- *   implements; how a row is chosen, and whether a pre-slice row may serve at all (L7), belongs to
- *   that slice. That module is not on this branch (3b-1a is an unmerged draft), so the two types the
- *   verifier needs are restated at the bottom of this file with the same names and shape. When 3b-1a
- *   merges, the restatement is deleted and the import takes its place; nothing else changes.
- * - The configuration key. Adding `originClaimPinnedKeys` to the schema and to the hot-key list
- *   is part of the implementation; it is not done here because a schema entry enters the docs
- *   drift gate and the hot reload path.
- *
- * Counters are separate from #64's window on purpose (C-min supplement §3.3): a request the pinned
- * key verified is not a legacy, unbound or bound-miss delivery, so it must not move
- * `WindowMeasure`. The three counters below are the pinned path's own.
- *
- * Tests: tests/unit/pinned-verify.spec.ts — written and skipped.
+ * Not wired yet. The next slice adds the `originClaimPinnedKeys` key, calls this from the host's request
+ * wrapper ahead of `verifyOriginClaim`, and shows the counters in state and net-doctor.
+ * Tests: tests/unit/pinned-verify.spec.ts.
  * @module @nelsonlongxiang/dsh-open-a2a-net/pinned-verify
  */
 
-import type { A2aPeerCard } from './types.ts'
+import {
+  ORIGIN_CLAIM_SKEW_MS, bodyBoundCanonical, boundCanonical, originBodySha256, originClaimCallerShape, originOf, verifiesUnder,
+} from './origin-claim.ts'
+import type { PairedTrustReader, PairedTrustRefusal } from './paired-trust.ts'
 
-/**
- * Whether the pinned-key path is on. `false` is the default (O5 A).
- * A reading that cannot be trusted is off: an absent, malformed or unreadable setting never opens the path.
- */
+/** Whether the pinned-key path is on. Off is the default (O5 A); a setting that is absent or does not read as on is off. */
 export type PinnedSwitch = 'on' | 'off'
 
-/** One reading of the switch, with the moment it was taken. */
-export interface PinnedSwitchReading {
-  readonly state: PinnedSwitch
-  /** When the reading was taken, epoch milliseconds. Lets the caller tell "passed before the flip" from "arrived after" (L8). */
-  readonly at: number
+/** Where the switch is read from: the live network snapshot, which `writeHomeA2a` replaces (L8 A). */
+export interface PinnedSwitchSource {
+  read(): PinnedSwitch
 }
 
-/** Where the switch is read from. Implemented by the live network snapshot once the key exists. */
-export interface PinnedSwitchSource {
-  read(): PinnedSwitchReading
-}
+/** Not the pinned path's to decide: the request goes on to today's online-card verification, unchanged. */
+export type PinnedOnline =
+  /** The switch is off (O5 A). */
+  | 'not-enabled'
+  /** The book holds no row for this caller (C-min §3.1 step 1). */
+  | 'not-paired'
 
 /**
- * Why the pinned-key path refused. Each is a refusal: none falls back to an online card, to another
- * key, or to a weaker envelope. Names follow the C-min supplement §3.1 unless marked otherwise.
+ * Why the pinned path refused. None falls back to an online card, to another key or to a weaker envelope.
+ * Names follow C-min §3.1; `paired-unreviewed` is L7 A's.
  */
 export type PinnedRefusal =
-  /** The path is not enabled on this host (O5 A). The request goes on to today's online-card verification. */
-  | 'not-enabled'
-  /** Placeholder for L8: the switch turned off after this request was verified. The rule is not written yet. */
-  | 'switched-off-in-flight'
-  /** The pairing book cannot be trusted; never treated as empty. */
   | 'paired-store-unreadable'
-  /** A tombstone is held for this caller, even if it is still in `peers`. */
   | 'paired-revoked'
-  /** Several active rows share the team and the locator does not separate them (O2 A). No key is tried in turn. */
   | 'paired-ambiguous'
-  /** The stated caller URL is not one of the confirmed root origins (O3 A). */
+  | 'paired-unreviewed'
   | 'paired-url-not-allowed'
-  /** A bodyless request did not carry Sig2, or a v1 envelope was sent: v1 is refused outright (O1 A). */
-  | 'paired-sig-version'
-  /** A request with a body did not carry Sig3 (O1 A). No downgrade to Sig2. */
-  | 'paired-sig3-required'
-  /** The stated locator names no key pinned on the selected row (O2 A). */
+  /** The locator names another key, or the signature does not verify under the pinned key. */
   | 'paired-bad-sig'
-  /** The pinned key disagrees with a valid cached card for the same address (O4 A). Never resolves by switching keys. */
-  | 'paired-key-conflict'
-  /** The signature does not verify under the pinned key. Never falls back to an online card. */
-  | 'paired-bad-signature'
-  /** The timestamp is outside the ±5 minute window. */
-  | 'bad-ts'
-  /** The audience is not one of this host's origins. */
-  | 'wrong-audience'
-  /** The body bytes do not match `X-A2A-Body-Sha256`. */
+  /** No bound form for the request: no Sig3 with a body, no Sig2 without one (O1 A). */
+  | 'paired-sig-version'
+  /** Sig3 was sent and the digest is malformed, the bytes are missing, or they do not match. */
   | 'body-mismatch'
+  | 'paired-key-conflict'
+  | 'bad-caller-shape'
+  | 'bad-ts'
+  | 'wrong-audience'
 
-/** The verifier's answer: verified under a pinned key, or refused by name. */
 export type PinnedVerdict =
   | {
     readonly ok: true
-    /** The caller as its own envelope states it. */
+    /** The caller's team, as its envelope states it. */
     readonly caller: string
     readonly callerUrl: string
-    /** True when Sig3 bound the body (O1 A). */
+    /** Sig3 bound the body (O1 A). */
     readonly bodyBound: boolean
-    /** The id of the pairing record whose key verified the request. */
+    /** The pairing record whose key verified the request. */
     readonly pairId: string
-    /**
-     * A card built from the pinned record, in the shape today's admission code reads. It stands for
-     * the pinned key only; it is not a card fetched online.
-     */
-    readonly card: A2aPeerCard
   }
-  | { readonly ok: false; readonly reason: PinnedRefusal }
+  | { readonly ok: false; readonly reason: PinnedRefusal | PinnedOnline }
 
-/** The pinned path's own counters. Separate from #64's `WindowMeasure`; see the module note. */
-export interface PinnedCounters {
-  /** Requests the pinned key verified. */
-  readonly verifiedInbound: number
-  /** Refusals for a pinned key that disagrees with a cached card (O4 A). */
-  readonly keyConflict: number
-  /** Refusals for a revoked caller. */
-  readonly revokedRefused: number
+/** The verdict hands the request to today's online-card verification. Every other `ok: false` is a refusal. */
+export function pinnedGoesOnline(verdict: PinnedVerdict): boolean {
+  return !verdict.ok && (verdict.reason === 'not-enabled' || verdict.reason === 'not-paired')
 }
 
-/** Where the pinned path records what it decided. Implemented by the host state; never by `WindowMeasure`. */
+/** The pinned path's own counters (C-min §3.3), kept by the host state; never #64's `WindowMeasure`. */
 export interface PinnedCounterSink {
   verified(): void
   keyConflict(): void
   revokedRefused(): void
 }
 
-/** Everything the verifier is given. No field is optional in spirit: each is checked, none is trusted. */
+/** What one request states, and the bytes it sent. Each value is checked; none is trusted. */
 export interface PinnedVerifyInput {
-  /** The sender's team, `X-A2A-Caller`. */
+  /** `X-A2A-Caller`: the sender's team. */
   readonly caller: string
-  /** The sender's address, `X-A2A-Caller-Url`. */
+  /** `X-A2A-Caller-Url`. */
   readonly callerUrl: string
   /** `X-A2A-Caller-KeyFp`, when sent (O2 A). */
   readonly keyFp?: string
-  /** `X-A2A-Caller-Ts`. */
+  /** `X-A2A-Caller-Ts`, epoch milliseconds. */
   readonly ts: number
-  /** `X-A2A-Caller-Aud`: the audience the envelope names. */
+  /** `X-A2A-Caller-Aud`. */
   readonly audience: string
-  /** The request method, upper-cased. */
+  /** The request method, as the signer signed it. */
   readonly method: string
   /** The request path without its query. */
   readonly path: string
-  /** `X-A2A-Caller-Sig` (v1), when sent. Its presence with a body is a refusal (O1 A). */
-  readonly v1Sig?: string
   /** `X-A2A-Caller-Sig2`, when sent. */
   readonly sig2?: string
-  /** `X-A2A-Caller-Sig3`, when sent (O1 A). */
+  /** `X-A2A-Caller-Sig3`, when sent. */
   readonly sig3?: string
   /** `X-A2A-Body-Sha256`, when sent. */
   readonly bodySha256?: string
-  /** The exact body bytes. A request with a body and no bytes cannot be verified. */
+  /** The exact body bytes, from the bounded body reader. */
   readonly rawBody?: Uint8Array
-  /** This host's own origins. */
+  /** The key of a valid cached card for `callerUrl`, when the host holds one (O4 A). */
+  readonly cachedCardKey?: string
+  /** The origins this host answers to for this request. */
   readonly audiences: readonly string[]
   /** The clock, epoch milliseconds. */
   readonly now: number
 }
 
-/** The pinned-key path: read the switch, then verify against the pairing book, or refuse by name. */
-export interface PinnedVerifier {
-  /**
-   * Verify one request under a pinned key, or refuse.
-   * @param input what the request states, and the bytes it sent
-   * @param trust the pairing book, read only
-   */
-  verify(input: PinnedVerifyInput, trust: PairedTrustReader): Promise<PinnedVerdict>
+/** How each answer of the book ends the pinned path, other than a single active row. */
+const BOOK_ANSWER: Readonly<Record<PairedTrustRefusal, PinnedRefusal | PinnedOnline>> = {
+  unreadable: 'paired-store-unreadable',
+  none: 'not-paired',
+  revoked: 'paired-revoked',
+  ambiguous: 'paired-ambiguous',
+  'url-not-allowed': 'paired-url-not-allowed',
+  'key-fp-mismatch': 'paired-bad-sig',
+  unreviewed: 'paired-unreviewed',
 }
 
-/**
- * The skeleton verifier. Constructed with a switch source and a counter sink it does not read, and
- * answering every request `not-enabled`: the pinned path opens only once L8 is ruled, slice 3b-1a
- * is merged, and the body is implemented.
- */
-export class PinnedKeyVerifier implements PinnedVerifier {
-  // Explicit fields, not `private readonly` constructor parameters: this module is loaded from source
-  // under Node's type-stripping, which does not transform parameter properties.
+/** The pinned-key verifier. One per host: the switch and the counters are the host's. */
+export class PinnedKeyVerifier {
+  // Explicit fields, not constructor parameter properties: Node's type-stripping does not transform those.
   private readonly switchSource: PinnedSwitchSource
   private readonly counters: PinnedCounterSink
 
@@ -188,42 +150,46 @@ export class PinnedKeyVerifier implements PinnedVerifier {
     this.counters = counters
   }
 
-  verify(_input: PinnedVerifyInput, _trust: PairedTrustReader): Promise<PinnedVerdict> {
-    return Promise.resolve({ ok: false, reason: 'not-enabled' })
-  }
-}
-
-/*
- * Restated from slice 3b-1a (src/paired-trust.ts on #1485), same names, same shape. See the module note:
- * delete this block and import from './paired-trust.ts' once that slice merges.
- */
-
-/** What the caller states about itself. Every value is the sender's own claim and is checked, never trusted. */
-export interface PairedTrustCaller {
-  readonly team: string
-  readonly callerUrl: string
-  readonly keyFp?: string
-}
-
-/** What a lookup could not settle. Each is a refusal; none falls back to another key or to an online card. */
-export type PairedTrustRefusal =
-  | 'unreadable' | 'none' | 'revoked' | 'ambiguous' | 'url-not-allowed' | 'key-fp-mismatch' | 'unreviewed'
-
-export type PairedTrustLookup =
-  | {
-    readonly state: 'active'
-    readonly row: {
-      readonly id: string
-      readonly team: string
-      /** Pinned base64 SPKI ed25519 public key: the anchor the signature is verified under. */
-      readonly publicKey: string
-      /** The confirmed root origins (O3 A). Absent means not confirmed for the pinned-key path. */
-      readonly verifiedCallerUrls?: readonly string[]
+  /**
+   * Verify one request under a pinned key, refuse it, or hand it to the online path. Synchronous: the
+   * switch is read once at entry, and nothing after that reading can change the verdict (L8 A).
+   * @param input what the request states, and the bytes it sent
+   * @param trust the pairing book, read only
+   */
+  verify(input: PinnedVerifyInput, trust: PairedTrustReader): PinnedVerdict {
+    if (this.switchSource.read() !== 'on') return { ok: false, reason: 'not-enabled' }
+    const found = trust.lookupForPinnedKey({
+      team: input.caller, callerUrl: input.callerUrl, ...(input.keyFp !== undefined ? { keyFp: input.keyFp } : {}),
+    })
+    if (found.state !== 'active') {
+      if (found.state === 'revoked') this.counters.revokedRefused()
+      return { ok: false, reason: BOOK_ANSWER[found.state] }
     }
+    const { caller, callerUrl, ts, audience, method, path } = input
+    if (!originClaimCallerShape.test(caller)) return { ok: false, reason: 'bad-caller-shape' }
+    if (!Number.isFinite(ts) || ts <= 0 || Math.abs(input.now - ts) > ORIGIN_CLAIM_SKEW_MS) return { ok: false, reason: 'bad-ts' }
+    const audienceOrigin = originOf(audience)
+    if (audienceOrigin === '' || !input.audiences.some(own => originOf(own) === audienceOrigin)) return { ok: false, reason: 'wrong-audience' }
+    const bodyBound = input.sig3 !== undefined || (input.rawBody !== undefined && input.rawBody.byteLength > 0)
+    let canonical: string
+    let signature: string
+    if (bodyBound) {
+      if (input.sig3 === undefined || input.sig3 === '') return { ok: false, reason: 'paired-sig-version' }
+      const digest = input.bodySha256 ?? ''
+      if (!/^[A-Za-z0-9_-]{43}$/.test(digest) || input.rawBody === undefined || originBodySha256(input.rawBody) !== digest) return { ok: false, reason: 'body-mismatch' }
+      canonical = bodyBoundCanonical(caller, callerUrl, ts, audience, method, path, digest)
+      signature = input.sig3
+    } else {
+      if (input.sig2 === undefined || input.sig2 === '') return { ok: false, reason: 'paired-sig-version' }
+      canonical = boundCanonical(caller, callerUrl, ts, audience, method, path)
+      signature = input.sig2
+    }
+    if (input.cachedCardKey !== undefined && input.cachedCardKey !== found.row.publicKey) {
+      this.counters.keyConflict()
+      return { ok: false, reason: 'paired-key-conflict' }
+    }
+    if (!verifiesUnder(found.row.publicKey, canonical, signature)) return { ok: false, reason: 'paired-bad-sig' }
+    this.counters.verified()
+    return { ok: true, caller, callerUrl, bodyBound, pairId: found.row.id }
   }
-  | { readonly state: PairedTrustRefusal }
-
-/** Read-only view of the pairing book for the pinned-key path. It never writes. */
-export interface PairedTrustReader {
-  lookupForPinnedKey(caller: PairedTrustCaller): PairedTrustLookup
 }

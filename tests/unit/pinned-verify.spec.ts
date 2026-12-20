@@ -1,56 +1,46 @@
-// @vitest-environment node
 /**
- * #1477 Slice 3b-1b — local pinned-key verification and the hot switch (src/pinned-verify.ts).
+ * #1477 Slice 3b-1b — the pinned-key verifier (src/pinned-verify.ts), against C-min §3.1–§3.3.
+ * Rulings: O1, O2, O4, O5 A (#1477 comment 7856696953); L7 A, L8 A (comment 7872545050).
  *
- * SKELETON. Every case here is skipped on purpose. The module declares the switch reading, the
- * refusal vocabulary, the verdict shape and the counters; no lookup or signature is checked until
- * L8 (a request verified before the switch turns off) is ruled and slice 3b-1a is merged.
- *
- * What each group fixes:
- * - O1, O2, O4 and O5 are ruled (统筹, #1477 comment 7856696953: all A). Their cases state the ruled
- *   behaviour in full. Changing an assertion in those groups means changing a ruled decision.
- * - The L8 group holds only named places. The decision is open, so those cases assert nothing about
- *   the answer.
- *
- * Signatures in these cases are real: they are made with the production signer and canonical forms
- * (src/origin-claim.ts), so a case that says "a valid Sig3" means one that verifies under the key.
+ * Signatures are real: `signOriginClaim` makes them, so a valid Sig2 or Sig3 verifies under the key that
+ * signed it. Where a single active row matters, the book is a real `paired-peers.json` read by
+ * `PairedTrust`; the table of the book's other answers uses a stand-in that answers what the case chooses.
  */
-import { createHash, generateKeyPairSync, type KeyObject } from 'node:crypto'
+import { generateKeyPairSync, type KeyObject } from 'node:crypto'
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { encodePublicKey } from '../../src/card.ts'
-import {
-  bodyBoundCanonical, boundCanonical, ORIGIN_CLAIM_SKEW_MS, originBodySha256, signOriginClaim,
-} from '../../src/origin-claim.ts'
-import { PinnedKeyVerifier } from '../../src/pinned-verify.ts'
-import type {
-  PinnedCounterSink, PinnedSwitchSource, PinnedTrustCaller, PinnedTrustLookup, PinnedTrustReader, PinnedVerifyInput,
-} from '../../src/pinned-verify.ts'
+import { signOriginClaim } from '../../src/origin-claim.ts'
+import { hostKeyFingerprint } from '../../src/pair-intake.ts'
+import { PairedPeers } from '../../src/paired-peers.ts'
+import { PairedTrust, type PairedTrustCaller, type PairedTrustLookup, type PairedTrustReader, type PairedTrustRefusal } from '../../src/paired-trust.ts'
+import { PinnedKeyVerifier, pinnedGoesOnline, type PinnedCounterSink, type PinnedSwitch, type PinnedVerifyInput } from '../../src/pinned-verify.ts'
 
-const created: Array<() => void> = []
-afterEach(() => { for (const dispose of created.splice(0)) dispose() })
+const dirs: string[] = []
+afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }) })
 
 const AT = Date.parse('2026-12-19T00:00:00.000Z')
+const SKEW = 5 * 60_000
 const SELF = 'https://self.example.invalid'
 const PEER = 'https://peer.example.invalid'
+const PAIR_ID = 'pair_0000000000000001'
 
-/** sha256 over the SPKI DER, as 64 lowercase hex: what X-A2A-Caller-KeyFp carries. */
-const keyFingerprint = (publicKey: KeyObject): string => createHash('sha256').update(publicKey.export({ format: 'der', type: 'spki' }) as Buffer).digest('hex')
-
-/** One ed25519 identity: its key pair, the base64 card key and its full fingerprint. */
+/** One ed25519 identity: the private key that signs and the base64 key a card or a pairing pins. */
 function identity() {
   const pair = generateKeyPairSync('ed25519')
-  return { privateKey: pair.privateKey as KeyObject, publicKey: encodePublicKey(pair.publicKey), keyFp: keyFingerprint(pair.publicKey) }
+  return { privateKey: pair.privateKey as KeyObject, publicKey: encodePublicKey(pair.publicKey) }
 }
 
-/** A switch source the test flips by hand. Its reading carries the moment of the flip, as the real one will. */
-function manualSwitch(initial: 'on' | 'off' = 'off') {
+/** A switch the test flips by hand, counting how often it is read. */
+function manualSwitch(initial: PinnedSwitch) {
   let state = initial
-  let at = AT
-  const source: PinnedSwitchSource = { read: () => ({ state, at }) }
-  return { source, flip: (next: 'on' | 'off', when = AT) => { state = next; at = when } }
+  let reads = 0
+  return { source: { read: () => { reads += 1; return state } }, flip: (next: PinnedSwitch) => { state = next }, reads: () => reads }
 }
 
-/** A counter sink that records each call, so a case can say which counter moved and which did not. */
+/** A counter sink that records each call, so a case can say which counter moved. */
 function recordingCounters() {
   const calls: string[] = []
   const sink: PinnedCounterSink = {
@@ -61,284 +51,281 @@ function recordingCounters() {
   return { sink, calls }
 }
 
-/** A pairing book with one active row for the caller, or a refusal the case chooses. */
+/** A real book holding one pairing with PEER at `key`. Confirmed by the owner (addresses and review) unless `reviewed` is false. */
+function pairedBook(key: { publicKey: string }, reviewed = true) {
+  const dir = mkdtempSync(join(tmpdir(), 'pinned-verify-'))
+  dirs.push(dir)
+  mkdirSync(join(dir, 'a2a'), { recursive: true })
+  const path = join(dir, 'a2a', 'paired-peers.json')
+  const peers = new PairedPeers(path, () => AT)
+  const added = peers.add({
+    id: PAIR_ID, name: 'peer', baseUrl: PEER, team: 'peer', publicKey: key.publicKey, audiences: [PEER], verifiedCallerUrls: [PEER],
+    ...(reviewed ? { review: { by: 'browser-owner', at: '2026-12-19T00:00:00.000Z', basis: 'pairing-confirmation' } as const } : {}),
+  })
+  expect(added.ok).toBe(true)
+  return { peers, trust: new PairedTrust(path) }
+}
+
+/** A stand-in book that answers what the case chooses and records what it was asked. */
 function bookWith(answer: PairedTrustLookup | ((caller: PairedTrustCaller) => PairedTrustLookup)) {
   const seen: PairedTrustCaller[] = []
-  const trust: PinnedTrustReader = {
+  const trust: PairedTrustReader = {
     lookupForPinnedKey: caller => { seen.push(caller); return typeof answer === 'function' ? answer(caller) : answer },
   }
   return { trust, seen }
 }
 
-const activeRow = (key: { publicKey: string }) => ({ state: 'active' as const, row: { id: 'pair_0000000000000001', team: 'peer', publicKey: key.publicKey, verifiedCallerUrls: [PEER] } })
-
-/** What a request states, with a real Sig2 and (when a body is sent) a real Sig3, unless a case overrides. */
-function signedRequest(key: { privateKey: KeyObject }, over: Partial<PinnedVerifyInput> = {}, body?: Uint8Array) {
+/** What a request from PEER states, signed for real by `key`: Sig2, and Sig3 when a body is sent. */
+function request(key: { privateKey: KeyObject }, body?: Uint8Array, over: Partial<PinnedVerifyInput> = {}): PinnedVerifyInput {
+  const method = body === undefined ? 'GET' : 'POST'
   const headers = signOriginClaim(
-    { url: SELF + '/a2a/direct', method: 'POST', ...(body !== undefined ? { body } : {}) },
+    { url: SELF + '/a2a/direct', method, ...(body !== undefined ? { body } : {}) },
     { caller: 'peer', callerUrl: PEER, privateKey: key.privateKey, unbound: false, now: AT },
   )
-  const base: PinnedVerifyInput = {
-    caller: 'peer', callerUrl: PEER, ts: AT, audience: SELF, method: 'POST', path: '/a2a/direct',
-    sig2: headers['X-A2A-Caller-Sig2'], ...(body !== undefined ? { sig3: headers['X-A2A-Caller-Sig3'], bodySha256: headers['X-A2A-Body-Sha256'], rawBody: body } : {}),
-    audiences: [SELF], now: AT,
+  return {
+    caller: 'peer', callerUrl: PEER, ts: AT, audience: headers['X-A2A-Caller-Aud'] ?? '', method, path: '/a2a/direct',
+    sig2: headers['X-A2A-Caller-Sig2'],
+    ...(body !== undefined ? { sig3: headers['X-A2A-Caller-Sig3'], bodySha256: headers['X-A2A-Body-Sha256'], rawBody: body } : {}),
+    audiences: [SELF], now: AT, ...over,
   }
-  return { ...base, ...over }
 }
 
-describe('#1477 3b-1b pinned verification — O5 A: off by default, hot-switchable', () => {
-  it.skip('the switch reads off when nothing turned it on', () => {
-    const { source } = manualSwitch('off')
-    expect(source.read()).toEqual({ state: 'off', at: AT })
-  })
+/** The request with some stated fields left out, as a sender that never sent them. */
+function without(input: PinnedVerifyInput, ...keys: ReadonlyArray<keyof PinnedVerifyInput>): PinnedVerifyInput {
+  const copy: Record<string, unknown> = { ...input }
+  for (const key of keys) delete copy[key]
+  return copy as unknown as PinnedVerifyInput
+}
 
-  it.skip('an unset or malformed setting reads as off, never as on', () => {
-    // O5 A: a reading that cannot be trusted is off. The path is not opened by a value nobody wrote.
-    const { source } = manualSwitch('off')
-    expect(source.read().state).toBe('off')
-  })
+const BODY = new TextEncoder().encode('{"kind":"message"}')
 
-  it.skip('with the switch off every request is refused not-enabled and the book is not consulted', async () => {
-    // O5 A (default): the pinned path is closed. The request then goes on to today's online-card
-    // verification, which is not this module's work. Nothing is read from the pairing book.
+describe('#1477 3b-1b pinned verification — O5 A and L8 A: the switch', () => {
+  it('with the switch off the request goes online and the book is not consulted', () => {
     const key = identity()
-    const { source } = manualSwitch('off')
     const { sink, calls } = recordingCounters()
-    const { trust, seen } = bookWith(activeRow(key))
-    const verifier = new PinnedKeyVerifier(source, sink)
-    expect(await verifier.verify(signedRequest(key), trust)).toEqual({ ok: false, reason: 'not-enabled' })
+    const { trust, seen } = bookWith({ state: 'none' })
+    const verdict = new PinnedKeyVerifier(manualSwitch('off').source, sink).verify(request(key), trust)
+    expect(verdict).toEqual({ ok: false, reason: 'not-enabled' })
+    expect(pinnedGoesOnline(verdict)).toBe(true)
     expect(seen).toEqual([])
     expect(calls).toEqual([])
   })
 
-  it.skip('turning the switch on opens the path without a restart', async () => {
-    // O5 A: the switch is read per request. No rebuild, no new verifier: the same instance sees the flip.
+  it('turning the switch on opens the path and turning it off closes it again, on the same verifier', () => {
     const key = identity()
-    const { source, flip } = manualSwitch('off')
-    const verifier = new PinnedKeyVerifier(source, recordingCounters().sink)
-    const { trust } = bookWith(activeRow(key))
-    expect((await verifier.verify(signedRequest(key, {}, new Uint8Array([1])), trust)).ok).toBe(false)
-    flip('on', AT + 1)
-    expect(source.read()).toEqual({ state: 'on', at: AT + 1 })
+    const { trust } = pairedBook(key)
+    const flag = manualSwitch('off')
+    const verifier = new PinnedKeyVerifier(flag.source, recordingCounters().sink)
+    expect(verifier.verify(request(key), trust)).toEqual({ ok: false, reason: 'not-enabled' })
+    flag.flip('on')
+    expect(verifier.verify(request(key), trust).ok).toBe(true)
+    flag.flip('off')
+    expect(verifier.verify(request(key), trust)).toEqual({ ok: false, reason: 'not-enabled' })
   })
 
-  it.skip('turning the switch back off closes the path again without a restart', async () => {
+  it('L8 A: the switch is read once per request, when it arrives', () => {
     const key = identity()
-    const { source, flip } = manualSwitch('on')
+    const { trust } = pairedBook(key)
+    const on = manualSwitch('on')
+    new PinnedKeyVerifier(on.source, recordingCounters().sink).verify(request(key, BODY), trust)
+    expect(on.reads()).toBe(1)
+    const off = manualSwitch('off')
+    new PinnedKeyVerifier(off.source, recordingCounters().sink).verify(request(key), trust)
+    expect(off.reads()).toBe(1)
+  })
+
+  it('L8 A: a flip while a request is being verified leaves its verdict as it was at arrival; the next request goes online', () => {
+    const key = identity()
+    const { trust: real } = pairedBook(key)
+    const flag = manualSwitch('on')
+    const { trust } = bookWith(caller => { flag.flip('off'); return real.lookupForPinnedKey(caller) })
     const { sink, calls } = recordingCounters()
-    const verifier = new PinnedKeyVerifier(source, sink)
-    const { trust, seen } = bookWith(activeRow(key))
-    flip('off', AT + 2)
-    expect(await verifier.verify(signedRequest(key), trust)).toEqual({ ok: false, reason: 'not-enabled' })
-    expect(seen).toEqual([])
-    expect(calls).toEqual([])
+    const verifier = new PinnedKeyVerifier(flag.source, sink)
+    expect(verifier.verify(request(key), trust)).toMatchObject({ ok: true, pairId: PAIR_ID })
+    expect(verifier.verify(request(key), trust)).toEqual({ ok: false, reason: 'not-enabled' })
+    expect(calls).toEqual(['verified'])
   })
 })
 
-describe('#1477 3b-1b pinned verification — O1 A: Sig3 for a body, Sig2 without, v1 refused', () => {
-  it.skip('a bodyless GET with a valid Sig2 verifies under the pinned key', async () => {
-    // O1 A: no body, Sig2 required. This is the positive case for GET.
+describe('#1477 3b-1b pinned verification — O1 A: Sig3 for a body, Sig2 without, v1 never', () => {
+  it('a bodyless request with a valid Sig2 verifies under the pinned key, and only the pinned counter moves', () => {
     const key = identity()
-    const { source } = manualSwitch('on')
+    const { trust } = pairedBook(key)
     const { sink, calls } = recordingCounters()
-    const { trust } = bookWith(activeRow(key))
-    const verifier = new PinnedKeyVerifier(source, sink)
-    const request = signedRequest(key, { method: 'GET', path: '/a2a/log' })
-    const out = await verifier.verify(request, trust)
-    expect(out.ok).toBe(true)
+    expect(new PinnedKeyVerifier(manualSwitch('on').source, sink).verify(request(key), trust))
+      .toEqual({ ok: true, caller: 'peer', callerUrl: PEER, bodyBound: false, pairId: PAIR_ID })
     expect(calls).toEqual(['verified'])
   })
 
-  it.skip('a request with a body and a valid Sig3 verifies and is bodyBound', async () => {
-    // O1 A: a body must carry Sig3 (X-A2A-Body-Sha256 + X-A2A-Caller-Sig3).
+  it('a request with a body and a valid Sig3 verifies and is bodyBound', () => {
     const key = identity()
-    const { source } = manualSwitch('on')
-    const { sink, calls } = recordingCounters()
-    const { trust } = bookWith(activeRow(key))
-    const body = new Uint8Array([1, 2, 3])
-    const out = await new PinnedKeyVerifier(source, sink).verify(signedRequest(key, {}, body), trust)
-    expect(out.ok).toBe(true)
-    expect(calls).toEqual(['verified'])
+    const { trust } = pairedBook(key)
+    expect(new PinnedKeyVerifier(manualSwitch('on').source, recordingCounters().sink).verify(request(key, BODY), trust))
+      .toEqual({ ok: true, caller: 'peer', callerUrl: PEER, bodyBound: true, pairId: PAIR_ID })
   })
 
-  it.skip('a request with a body but only Sig2 is refused paired-sig3-required: no downgrade', async () => {
-    // O1 A: Sig2 does not cover the body. A body signed only with Sig2 is refused, never accepted
-    // as "bound but not body-bound".
+  it('Sig3 over an empty body binds it too', () => {
     const key = identity()
-    const { source } = manualSwitch('on')
+    const { trust } = pairedBook(key)
+    expect(new PinnedKeyVerifier(manualSwitch('on').source, recordingCounters().sink).verify(request(key, new Uint8Array(0)), trust))
+      .toMatchObject({ ok: true, bodyBound: true })
+  })
+
+  it('a body with only Sig2 is refused paired-sig-version: no downgrade', () => {
+    const key = identity()
+    const { trust } = pairedBook(key)
     const { sink, calls } = recordingCounters()
-    const { trust } = bookWith(activeRow(key))
-    const { sig3: _drop, ...noSig3 } = signedRequest(key, {}, new Uint8Array([1]))
-    expect(await new PinnedKeyVerifier(source, sink).verify(noSig3, trust)).toEqual({ ok: false, reason: 'paired-sig3-required' })
+    expect(new PinnedKeyVerifier(manualSwitch('on').source, sink).verify(without(request(key, BODY), 'sig3', 'bodySha256'), trust))
+      .toEqual({ ok: false, reason: 'paired-sig-version' })
     expect(calls).toEqual([])
   })
 
-  it.skip('a v1 envelope is refused paired-sig-version, on its own and beside Sig2', async () => {
-    // O1 A: v1 is refused outright. Not accepted while any window is open, not accepted as a fallback.
+  it('a request with no bound form, as a v1-only sender sends it, is refused paired-sig-version', () => {
     const key = identity()
-    const { source } = manualSwitch('on')
+    const { trust } = pairedBook(key)
+    expect(new PinnedKeyVerifier(manualSwitch('on').source, recordingCounters().sink).verify(without(request(key), 'sig2'), trust))
+      .toEqual({ ok: false, reason: 'paired-sig-version' })
+    expect(new PinnedKeyVerifier(manualSwitch('on').source, recordingCounters().sink).verify(request(key, undefined, { sig2: '' }), trust))
+      .toEqual({ ok: false, reason: 'paired-sig-version' })
+  })
+
+  it('Sig3 over other bytes, with a malformed digest or with no bytes is refused body-mismatch', () => {
+    const key = identity()
+    const { trust } = pairedBook(key)
+    const verifier = new PinnedKeyVerifier(manualSwitch('on').source, recordingCounters().sink)
+    expect(verifier.verify(request(key, BODY, { rawBody: new TextEncoder().encode('{"kind":"other"}') }), trust)).toEqual({ ok: false, reason: 'body-mismatch' })
+    expect(verifier.verify(request(key, BODY, { bodySha256: 'not-a-digest' }), trust)).toEqual({ ok: false, reason: 'body-mismatch' })
+    expect(verifier.verify(without(request(key, BODY), 'rawBody'), trust)).toEqual({ ok: false, reason: 'body-mismatch' })
+  })
+
+  it('a signature under another key is refused paired-bad-sig and nothing is counted', () => {
+    const key = identity()
+    const { trust } = pairedBook(key)
     const { sink, calls } = recordingCounters()
-    const { trust } = bookWith(activeRow(key))
-    const verifier = new PinnedKeyVerifier(source, sink)
-    const v1 = signOriginClaim({ url: SELF + '/a2a/log', method: 'GET' }, { caller: 'peer', callerUrl: PEER, privateKey: key.privateKey, unbound: true, now: AT })
-    expect(await verifier.verify(signedRequest(key, { method: 'GET', path: '/a2a/log', v1Sig: v1['X-A2A-Caller-Sig'] }), trust)).toEqual({ ok: false, reason: 'paired-sig-version' })
-    expect(await verifier.verify(signedRequest(key, { method: 'GET', path: '/a2a/log', sig2: undefined, v1Sig: v1['X-A2A-Caller-Sig'] } as Partial<PinnedVerifyInput>), trust)).toEqual({ ok: false, reason: 'paired-sig-version' })
+    const verifier = new PinnedKeyVerifier(manualSwitch('on').source, sink)
+    expect(verifier.verify(request(identity()), trust)).toEqual({ ok: false, reason: 'paired-bad-sig' })
+    expect(verifier.verify(request(identity(), BODY), trust)).toEqual({ ok: false, reason: 'paired-bad-sig' })
     expect(calls).toEqual([])
   })
 
-  it.skip('a tampered body is refused body-mismatch', async () => {
-    // O1 A: the digest covers the exact bytes sent. One changed byte refuses.
+  it('a signature over another path is refused paired-bad-sig', () => {
     const key = identity()
-    const { source } = manualSwitch('on')
-    const { sink, calls } = recordingCounters()
-    const { trust } = bookWith(activeRow(key))
-    const sent = new Uint8Array([1, 2, 3])
-    const tampered = new Uint8Array(sent)
-    tampered[1] = 9
-    const request = signedRequest(key, { rawBody: tampered }, sent)
-    expect(await new PinnedKeyVerifier(source, sink).verify(request, trust)).toEqual({ ok: false, reason: 'body-mismatch' })
-    expect(calls).toEqual([])
+    const { trust } = pairedBook(key)
+    expect(new PinnedKeyVerifier(manualSwitch('on').source, recordingCounters().sink).verify(request(key, undefined, { path: '/a2a/other' }), trust))
+      .toEqual({ ok: false, reason: 'paired-bad-sig' })
   })
 
-  it.skip('a signature under another key is refused paired-bad-signature and never falls back to a card', async () => {
-    // The path has no online-card fallback. A signature that does not verify under the pinned key is a refusal.
-    const holder = identity()
-    const stranger = identity()
-    const { source } = manualSwitch('on')
-    const { sink, calls } = recordingCounters()
-    const { trust } = bookWith(activeRow(holder))
-    expect(await new PinnedKeyVerifier(source, sink).verify(signedRequest(stranger), trust)).toEqual({ ok: false, reason: 'paired-bad-signature' })
-    expect(calls).toEqual([])
+  it('a timestamp outside ±5 minutes is refused bad-ts; the edge itself verifies', () => {
+    const key = identity()
+    const { trust } = pairedBook(key)
+    const verifier = new PinnedKeyVerifier(manualSwitch('on').source, recordingCounters().sink)
+    expect(verifier.verify(request(key, undefined, { now: AT + SKEW + 1 }), trust)).toEqual({ ok: false, reason: 'bad-ts' })
+    expect(verifier.verify(request(key, undefined, { now: AT - SKEW - 1 }), trust)).toEqual({ ok: false, reason: 'bad-ts' })
+    expect(verifier.verify(request(key, undefined, { ts: Number.NaN }), trust)).toEqual({ ok: false, reason: 'bad-ts' })
+    expect(verifier.verify(request(key, undefined, { now: AT + SKEW }), trust).ok).toBe(true)
   })
 
-  it.skip('a stale timestamp is refused bad-ts', async () => {
+  it('an audience that is not this host is refused wrong-audience', () => {
     const key = identity()
-    const { source } = manualSwitch('on')
-    const { sink } = recordingCounters()
-    const { trust } = bookWith(activeRow(key))
-    const late = AT + ORIGIN_CLAIM_SKEW_MS + 1
-    const request = signedRequest(key, { now: late })
-    expect(await new PinnedKeyVerifier(source, sink).verify(request, trust)).toEqual({ ok: false, reason: 'bad-ts' })
+    const { trust } = pairedBook(key)
+    const verifier = new PinnedKeyVerifier(manualSwitch('on').source, recordingCounters().sink)
+    expect(verifier.verify(request(key, undefined, { audiences: ['https://other.example.invalid'] }), trust)).toEqual({ ok: false, reason: 'wrong-audience' })
+    expect(verifier.verify(request(key, undefined, { audience: '', audiences: [''] }), trust)).toEqual({ ok: false, reason: 'wrong-audience' })
   })
 
-  it.skip('an audience that is not this host is refused wrong-audience', async () => {
+  it('a caller that is not a team name is refused bad-caller-shape', () => {
     const key = identity()
-    const { source } = manualSwitch('on')
-    const { sink } = recordingCounters()
-    const { trust } = bookWith(activeRow(key))
-    expect(await new PinnedKeyVerifier(source, sink).verify(signedRequest(key, { audience: 'https://other.example.invalid' }), trust)).toEqual({ ok: false, reason: 'wrong-audience' })
+    const row = pairedBook(key).trust.lookupForPinnedKey({ team: 'peer', callerUrl: PEER })
+    const { trust } = bookWith(row)
+    expect(new PinnedKeyVerifier(manualSwitch('on').source, recordingCounters().sink).verify(request(key, undefined, { caller: 'pe er' }), trust))
+      .toEqual({ ok: false, reason: 'bad-caller-shape' })
   })
 })
 
 describe('#1477 3b-1b pinned verification — O2 A: the locator selects, it never verifies', () => {
-  it.skip('an ambiguous book answers paired-ambiguous and no signature is tried', async () => {
-    // O2 A: several active rows share the team and the locator does not separate them. No key is
-    // tried in turn, so a request signed by any one of them is still refused.
-    const key = identity()
-    const { source } = manualSwitch('on')
-    const { sink, calls } = recordingCounters()
-    const { trust } = bookWith({ state: 'ambiguous' })
-    expect(await new PinnedKeyVerifier(source, sink).verify(signedRequest(key, { keyFp: key.keyFp }), trust)).toEqual({ ok: false, reason: 'paired-ambiguous' })
-    expect(calls).toEqual([])
+  it('the book is asked with what the request states, locator included', () => {
+    const keyFp = 'ab'.repeat(32)
+    const { trust, seen } = bookWith({ state: 'none' })
+    new PinnedKeyVerifier(manualSwitch('on').source, recordingCounters().sink).verify(request(identity(), undefined, { keyFp }), trust)
+    expect(seen).toEqual([{ team: 'peer', callerUrl: PEER, keyFp }])
   })
 
-  it.skip('a locator naming no pinned key answers paired-bad-sig', async () => {
+  it('a locator naming the pinned key verifies; one naming another key is refused paired-bad-sig', () => {
     const key = identity()
-    const { source } = manualSwitch('on')
-    const { sink } = recordingCounters()
-    const { trust } = bookWith({ state: 'key-fp-mismatch' })
-    expect(await new PinnedKeyVerifier(source, sink).verify(signedRequest(key, { keyFp: 'ff'.repeat(32) }), trust)).toEqual({ ok: false, reason: 'paired-bad-sig' })
-  })
-
-  it.skip('the fingerprint the caller sends is the full 64 hex of sha256 over the SPKI key', () => {
-    // What X-A2A-Caller-KeyFp carries. The 8-hex canvas owner fingerprint is for display and is not it.
-    const key = identity()
-    expect(key.keyFp).toMatch(/^[0-9a-f]{64}$/)
-    expect(key.keyFp).not.toBe(key.publicKey)
+    const { trust } = pairedBook(key)
+    const verifier = new PinnedKeyVerifier(manualSwitch('on').source, recordingCounters().sink)
+    expect(verifier.verify(request(key, undefined, { keyFp: hostKeyFingerprint(key.publicKey) }), trust).ok).toBe(true)
+    expect(verifier.verify(request(key, undefined, { keyFp: hostKeyFingerprint(identity().publicKey) }), trust)).toEqual({ ok: false, reason: 'paired-bad-sig' })
   })
 })
 
-describe('#1477 3b-1b pinned verification — O4 A: a key conflict refuses and warns', () => {
-  it.skip('a pinned key that disagrees with a valid cached card is refused paired-key-conflict', async () => {
-    // O4 A: the conflict is refused. It is never resolved by switching to the card's key.
+describe('#1477 3b-1b pinned verification — O4 A: a key conflict refuses and counts', () => {
+  it('a valid cached card with another key is refused paired-key-conflict, even under a valid signature', () => {
     const key = identity()
-    const { source } = manualSwitch('on')
+    const { trust } = pairedBook(key)
     const { sink, calls } = recordingCounters()
-    const { trust } = bookWith(activeRow(key))
-    expect(await new PinnedKeyVerifier(source, sink).verify(signedRequest(key), trust)).toEqual({ ok: false, reason: 'paired-key-conflict' })
+    expect(new PinnedKeyVerifier(manualSwitch('on').source, sink).verify(request(key, BODY, { cachedCardKey: identity().publicKey }), trust))
+      .toEqual({ ok: false, reason: 'paired-key-conflict' })
     expect(calls).toEqual(['keyConflict'])
   })
 
-  it.skip('the conflict counter moves and the verified counter does not', async () => {
+  it('a cached card with the pinned key verifies', () => {
     const key = identity()
-    const { source } = manualSwitch('on')
+    const { trust } = pairedBook(key)
     const { sink, calls } = recordingCounters()
-    const { trust } = bookWith(activeRow(key))
-    await new PinnedKeyVerifier(source, sink).verify(signedRequest(key), trust)
-    expect(calls).toEqual(['keyConflict'])
-    expect(calls).not.toContain('verified')
-  })
-})
-
-describe('#1477 3b-1b pinned verification — refusals the book answers, whatever else holds', () => {
-  it.skip('an unreadable book answers paired-store-unreadable and is never treated as empty', async () => {
-    const key = identity()
-    const { source } = manualSwitch('on')
-    const { sink } = recordingCounters()
-    const { trust } = bookWith({ state: 'unreadable' })
-    expect(await new PinnedKeyVerifier(source, sink).verify(signedRequest(key), trust)).toEqual({ ok: false, reason: 'paired-store-unreadable' })
-  })
-
-  it.skip('a revoked caller is refused paired-revoked and counted, even with a valid signature', async () => {
-    const key = identity()
-    const { source } = manualSwitch('on')
-    const { sink, calls } = recordingCounters()
-    const { trust } = bookWith({ state: 'revoked' })
-    expect(await new PinnedKeyVerifier(source, sink).verify(signedRequest(key), trust)).toEqual({ ok: false, reason: 'paired-revoked' })
-    expect(calls).toEqual(['revokedRefused'])
-  })
-
-  it.skip('a caller not in the book answers paired-bad-signature: there is no key to verify under', async () => {
-    const key = identity()
-    const { source } = manualSwitch('on')
-    const { sink } = recordingCounters()
-    const { trust } = bookWith({ state: 'none' })
-    expect(await new PinnedKeyVerifier(source, sink).verify(signedRequest(key), trust)).toEqual({ ok: false, reason: 'paired-bad-signature' })
-  })
-
-  it.skip('a caller address outside the confirmed roots answers paired-url-not-allowed', async () => {
-    // O3 A: the book refuses the address; the verifier passes the refusal through by its own name.
-    const key = identity()
-    const { source } = manualSwitch('on')
-    const { sink } = recordingCounters()
-    const { trust } = bookWith({ state: 'url-not-allowed' })
-    expect(await new PinnedKeyVerifier(source, sink).verify(signedRequest(key), trust)).toEqual({ ok: false, reason: 'paired-url-not-allowed' })
-  })
-})
-
-describe('#1477 3b-1b pinned verification — #64 counters stay separate', () => {
-  it.skip('a verified pinned request does not move the legacy, unbound or bound-miss counters', async () => {
-    // C-min supplement §3.3: the pinned path has its own counters. WindowMeasure keeps meaning
-    // "unpaired and old-version traffic".
-    const key = identity()
-    const { source } = manualSwitch('on')
-    const { sink, calls } = recordingCounters()
-    const { trust } = bookWith(activeRow(key))
-    await new PinnedKeyVerifier(source, sink).verify(signedRequest(key, {}, new Uint8Array([1])), trust)
+    expect(new PinnedKeyVerifier(manualSwitch('on').source, sink).verify(request(key, BODY, { cachedCardKey: key.publicKey }), trust).ok).toBe(true)
     expect(calls).toEqual(['verified'])
   })
 })
 
-describe('#1477 3b-1b pinned verification — L8: a request verified before the switch turned off (NOT RULED)', () => {
-  // Decision L8 is open. The protocol review (docs/design/1477-pairing-relay-protocol.md §4 item 1)
-  // fixes one half already: once the switch is off, a request that arrived through a relay is
-  // refused, whatever it had passed before. It does not fix the direct case — a request that passed
-  // pinned verification, had not finished, and then saw the switch turn off.
-  // These cases assert nothing on purpose. Each names the question its final form settles.
+describe('#1477 3b-1b pinned verification — what the book answers', () => {
+  const answers: ReadonlyArray<readonly [PairedTrustRefusal, string, readonly string[]]> = [
+    ['unreadable', 'paired-store-unreadable', []],
+    ['none', 'not-paired', []],
+    ['revoked', 'paired-revoked', ['revokedRefused']],
+    ['ambiguous', 'paired-ambiguous', []],
+    ['url-not-allowed', 'paired-url-not-allowed', []],
+    ['key-fp-mismatch', 'paired-bad-sig', []],
+    ['unreviewed', 'paired-unreviewed', []],
+  ]
+  it.each(answers)('book %s → %s, under a valid signature', (state, reason, counted) => {
+    const { sink, calls } = recordingCounters()
+    const verdict = new PinnedKeyVerifier(manualSwitch('on').source, sink).verify(request(identity()), bookWith({ state }).trust)
+    expect(verdict).toEqual({ ok: false, reason })
+    expect(pinnedGoesOnline(verdict)).toBe(state === 'none')
+    expect(calls).toEqual(counted)
+  })
 
-  it.skip('L8-a: whether a direct request verified before the flip finishes under its first verdict', () => {})
-  it.skip('L8-b: the moment that counts: the reading taken when the request arrived, or the one at each later step', () => {})
-  it.skip('L8-c: that a request which arrived through a relay is refused once the switch is off, whatever it had passed', () => {})
-  it.skip('L8-d: that the counters record a refused in-flight request truthfully, as neither verified nor refused-at-entry', () => {})
-  it.skip('L8-e: that business admission still runs where it always did, for a request that passed pinned verification', () => {})
+  it('an unpaired caller goes online: for it the pinned path changes nothing', () => {
+    const { trust } = pairedBook(identity())
+    const stranger = identity()
+    const headers = signOriginClaim({ url: SELF + '/a2a/direct', method: 'GET' }, { caller: 'stranger', callerUrl: 'https://stranger.example.invalid', privateKey: stranger.privateKey, unbound: false, now: AT })
+    const input: PinnedVerifyInput = {
+      caller: 'stranger', callerUrl: 'https://stranger.example.invalid', ts: AT, audience: SELF, method: 'GET', path: '/a2a/direct',
+      sig2: headers['X-A2A-Caller-Sig2'], audiences: [SELF], now: AT,
+    }
+    const { sink, calls } = recordingCounters()
+    const verdict = new PinnedKeyVerifier(manualSwitch('on').source, sink).verify(input, trust)
+    expect(verdict).toEqual({ ok: false, reason: 'not-paired' })
+    expect(pinnedGoesOnline(verdict)).toBe(true)
+    expect(calls).toEqual([])
+  })
+
+  it('L7 A: a pairing without the owner\'s review is refused paired-unreviewed until the owner reviews it', () => {
+    const key = identity()
+    const { peers, trust } = pairedBook(key, false)
+    const verifier = new PinnedKeyVerifier(manualSwitch('on').source, recordingCounters().sink)
+    expect(verifier.verify(request(key), trust)).toEqual({ ok: false, reason: 'paired-unreviewed' })
+    expect(peers.review(PAIR_ID, { fingerprint: hostKeyFingerprint(key.publicKey) ?? '', verifiedCallerUrls: [PEER], basis: 'peer-host-ui' }).ok).toBe(true)
+    expect(verifier.verify(request(key), trust)).toMatchObject({ ok: true, pairId: PAIR_ID })
+  })
+
+  it('a revoked pairing is refused paired-revoked and counted, even under a valid signature', () => {
+    const key = identity()
+    const { peers, trust } = pairedBook(key)
+    expect(peers.revoke(PAIR_ID).ok).toBe(true)
+    const { sink, calls } = recordingCounters()
+    expect(new PinnedKeyVerifier(manualSwitch('on').source, sink).verify(request(key), trust)).toEqual({ ok: false, reason: 'paired-revoked' })
+    expect(calls).toEqual(['revokedRefused'])
+  })
 })

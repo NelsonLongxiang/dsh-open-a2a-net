@@ -22,7 +22,7 @@
     "src/faces/wire.ts": "f8f5771838707e1c72c469cd26f0bde849119d342bddd174cfeca2c271874809",
     "src/faces/canvas-notify.ts": "c7ea3c7b1906619d02632ad11ec4e0a2b312bb2d401fa7214a6b31983fe0a962",
     "src/task-auth.ts": "26c5dd4ab0d614dc93060a4f1633fb80c4784137bf87a66944c969427dca662b",
-    "src/origin-claim.ts": "a586d8a0f9b0d88b51ca570f20847b90f6da9b940e5e47ca8a537a23263f9af7",
+    "src/origin-claim.ts": "c1564d2e7067f81900060b930902b921198e10c10803958357cbc7868748e163",
     "src/tools/info.ts": "6f5f4c9114f3f74acb7d3f537bb36ace47d6f33890f35f8e17972e50b3ffd31e",
     "src/tools/act.ts": "f08a26194cca46f5462ec422c6ec4bc05ac4a7d3c4617d55c8fb80292fe1ea64",
     "src/peer-directory.ts": "00520791f63806c6f791a2d6fd221c3368bb84c05ef1a7648ee547a91a52dba7",
