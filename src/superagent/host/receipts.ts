@@ -303,6 +303,9 @@ export class A2aReceipts {
     const consider = (triggerId: string, make: () => { text: string; outcome: 'completed' | 'rejected' | 'failed'; ticketId?: string }): void => {
       if (isTicketOrigin(triggerId) || due.has(triggerId) || this.outcomeReceipted.has(triggerId)) return
       const trigger = this.d.store.triggers.get(triggerId)
+      // #1515: a part request of a split is the host's copy of the request (`splitOf`), not a message of the requester's: the
+      // request's one formal answer is its ticket's ending receipt, so a part's ignore or failure is not told to the requester.
+      if (trigger?.meta?.splitOf !== undefined) { this.markOutcomeReceipted(triggerId); return }
       const channel = trigger?.source === 'a2a' && trigger.human !== true ? trigger.channel : undefined
       const task = channel?.address.task
       const ledger = task === undefined ? undefined : this.ledgerOf(task)
