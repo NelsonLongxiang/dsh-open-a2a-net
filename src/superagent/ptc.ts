@@ -30,6 +30,20 @@ export function ptcGap(tools: unknown): 'no-scoped-api' | undefined {
 }
 
 /**
+ * The tool names the session's model saw on its latest request, read from the host's own fold of `request/header` events,
+ * or undefined before its first request or on a host without that fold (#1529). This is what the acceptance after a host
+ * switch checks: code mode shows `run_code`, native tools show `bash` or `pwsh`.
+ */
+export function requestToolNames(agent: unknown): readonly string[] | undefined {
+  const session = (agent as { session?: { requestHeader?: () => { tools?: ReadonlyArray<{ name?: unknown }> } | undefined } } | undefined)?.session
+  if (typeof session?.requestHeader !== 'function') return undefined
+  try {
+    const header = session.requestHeader()
+    return header === undefined ? undefined : (header.tools ?? []).flatMap(tool => typeof tool?.name === 'string' ? [tool.name] : [])
+  } catch { return undefined }
+}
+
+/**
  * Apps already told their tools have no seam (#1529). The entry runs once per preset mount (member, member-work and
  * observer, and again when a preset registers anew), so the warning is keyed by the app: one line per app.
  */

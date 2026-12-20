@@ -60,7 +60,7 @@ import { GITHUB_SOURCE, PrFollower, defaultGh, parsePullRequest, type GhRun } fr
 import { IssueSource } from './github-issues.ts'
 import type { ReportState } from '../upstream/dsh-superagent/src/core/index.ts'
 import type { StateQuery } from './state-query.ts'
-import { ASSISTANT_PRESET, MEMBER_PRESET, OBSERVER_PRESET, ROUTER_PRESET, YGL_TREES, blockableTool, grantClass, grantableTool, type Role } from './role-tools.ts'
+import { ASSISTANT_PRESET, MEMBER_PRESET, MEMBER_WORK_PRESET, OBSERVER_PRESET, ROUTER_PRESET, YGL_TREES, blockableTool, grantClass, grantableTool, type Role } from './role-tools.ts'
 import { resolveActionIdentity } from './action-identity.ts'
 import { credentialBindingFromIdentity, resolveCredentialBlockTarget, type CredentialCardBinding } from './tool-dispatch.ts'
 import { A2A_ROOT_TOOL_NAME, isRootGrantRefusedName } from './tool-manifest.ts'
@@ -8409,6 +8409,14 @@ export class SuperagentHost {
     // #1529: the host's tools offer no code-mode API this plugin knows, so members run native tools.
     const codeModeGap = this.d.codeModeGap?.()
     if (codeModeGap !== undefined) out.push({ code: 'member-code-mode-off', reason: codeModeGap, detail: CODE_MODE_GAP_DETAIL[codeModeGap] ?? codeModeGap })
+    // Otherwise, a seat whose preset carries code mode but whose model saw a shell tool and no run_code on its latest request.
+    else for (const member of members) {
+      const preset = this.d.presetOf?.(member)
+      if (preset !== MEMBER_PRESET && preset !== MEMBER_WORK_PRESET && preset !== OBSERVER_PRESET) continue
+      const names = this.d.lastRequestTools?.(member)
+      const shell = names?.find(name => name === 'bash' || name === 'pwsh')
+      if (shell !== undefined && !names!.includes('run_code')) out.push({ code: 'member-code-mode-off', session: member, reason: 'native-tools', detail: `${shell}, no run_code` })
+    }
     if (this.settingsValue.idleSweep === true) out.push(...this.idleSweep(now))
     // A short id says nothing to the owner: a problem about a session carries its seat name or title when there is one
     // (owner decision card 2026-11-23). The key stays the session id, so a rename never raises a problem anew.

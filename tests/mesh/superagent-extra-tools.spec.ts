@@ -57,12 +57,16 @@ describe('#920 end-to-end wiring through src/index.ts and /__dsh_a2a/superagent'
     const M_ID = 'session-b1111111bbbb2222'
     const agents = ctx.get('agents') as unknown as ManyAgents
     const scopes: Array<ReturnType<typeof createScope>> = []
+    // As on a real host: the preset registry names each session's preset, and each session folds its request headers (#1529).
+    const presetOfCtx = new Map<unknown, string>(), headers = new Map<string, unknown>()
+    ctx.provide('agentPresets' as never, { inspectCompositions: (scoped: unknown) => { const id = presetOfCtx.get(scoped); return id === undefined ? [] : [{ id }] } } as never)
     await ctx.plugin({ inject: ['tools'], apply(scopedHost: Context) {
       for (const [id, name] of [[R_ID, 'router'], [M_ID, 'member']] as const) {
-        const agent = { id: SessionId(id), session: { id: SessionId(id), events: [], title: name }, steer() {}, followup() {} } as unknown as Agent & { ctx: Context }
+        const agent = { id: SessionId(id), session: { id: SessionId(id), events: [], title: name, requestHeader: () => headers.get(id) }, steer() {}, followup() {} } as unknown as Agent & { ctx: Context }
         const scope = createScope(scopedHost, agent)
         scopes.push(scope)
         agent.ctx = scope.ctx
+        presetOfCtx.set(scope.ctx, name === 'router' ? 'superagent-router' : 'superagent-member')
         expect(scopeKeyOf(agent.ctx)).toBe(agent)
         expect(typeof agent.ctx.tools?.schemas).toBe('function')
         agents.map.set(id, agent)
@@ -163,6 +167,14 @@ describe('#920 end-to-end wiring through src/index.ts and /__dsh_a2a/superagent'
       try {
         expect(await healthNow()).toContainEqual(expect.objectContaining({ code: 'member-code-mode-off', reason: 'no-scoped-api' }))
       } finally { delete (tools as unknown as { presentAs?: unknown }).presentAs }
+      expect((await healthNow()).filter(p => p.code === 'member-code-mode-off')).toEqual([])
+
+      // A member whose latest request had bash and no run_code shows by itself; the router's preset carries no code mode.
+      const tool = (name: string) => ({ name })
+      headers.set(R_ID, { config: {}, tools: [tool('bash')] })
+      headers.set(M_ID, { config: {}, tools: [tool('bash'), tool('read')] })
+      expect((await healthNow()).filter(p => p.code === 'member-code-mode-off')).toEqual([expect.objectContaining({ session: M_ID, reason: 'native-tools', detail: 'bash, no run_code' })])
+      headers.set(M_ID, { config: {}, tools: [tool('run_code')] })
       expect((await healthNow()).filter(p => p.code === 'member-code-mode-off')).toEqual([])
     } finally {
       for (const scope of scopes) await scope.dispose()

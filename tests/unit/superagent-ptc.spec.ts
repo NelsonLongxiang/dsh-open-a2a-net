@@ -9,7 +9,8 @@ import { pathToFileURL } from 'node:url'
 import { homedir } from 'node:os'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
-import { apply, compatiblePtcRuntime, inject, name, ptcGap } from '../../src/superagent/ptc.ts'
+import { apply, compatiblePtcRuntime, inject, name, ptcGap, requestToolNames } from '../../src/superagent/ptc.ts'
+import { Session, SessionId } from '@deepseek-ai/dsh-session'
 
 const runtime = () => ({ language: 'typescript', programFormat: 'function-body', retainsState: false, release() {}, resolve() {}, run() {} })
 const flush = () => new Promise<void>(resolve => setImmediate(resolve))
@@ -298,5 +299,28 @@ describe('tools with no code-mode API (#1529)', () => {
       await h.load()
       expect(h.warn).not.toHaveBeenCalled()
     } finally { await h.ctx.fiber.dispose() }
+  })
+})
+
+describe('the tools a session saw on its latest request (#1529)', () => {
+  const agent = (requestHeader?: () => unknown) => ({ session: requestHeader === undefined ? {} : { requestHeader } })
+  it('reads the names from the header, and nothing before a first request or without the fold', () => {
+    expect(requestToolNames(agent(() => ({ config: {}, tools: [{ name: 'bash' }, { name: 'read' }, { name: 7 }] })))).toEqual(['bash', 'read'])
+    expect(requestToolNames(agent(() => ({ config: {} })))).toEqual([])
+    expect(requestToolNames(agent(() => undefined))).toBeUndefined()
+    expect(requestToolNames(agent(() => { throw Error('fold failed') }))).toBeUndefined()
+    expect(requestToolNames(agent())).toBeUndefined()
+    expect(requestToolNames({})).toBeUndefined()
+    expect(requestToolNames(undefined)).toBeUndefined()
+  })
+
+  it("reads a real session's fold of its request/header events, the latest one winning", () => {
+    const session = Session.create(SessionId('session-code0000mode0001'), [], { version: 4, id: 'session-code0000mode0001', createdAt: Date.now(), isSeeded: false } as never)
+    expect(requestToolNames({ session })).toBeUndefined()
+    const schema = (name: string) => ({ name, description: name, parameters: { type: 'object', properties: {} } })
+    session.append('request/header', { header: { config: { provider: 'p', model: 'm' }, tools: [schema('bash'), schema('read')] }, reason: 'initial' } as never)
+    expect(requestToolNames({ session })).toEqual(['bash', 'read'])
+    session.append('request/header', { header: { config: { provider: 'p', model: 'm' }, tools: [schema('run_code')] }, reason: 'change' } as never)
+    expect(requestToolNames({ session })).toEqual(['run_code'])
   })
 })

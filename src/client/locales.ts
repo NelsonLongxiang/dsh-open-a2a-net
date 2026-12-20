@@ -54,6 +54,7 @@ export type A2aNetKey =
   | 'team.healthRouterFailed'
   | 'team.healthHostPackageMismatch'
   | 'team.healthCodeModeOff'
+  | 'team.healthCodeModeOffSeat'
   | 'team.healthSessionLogOversized'
   | 'team.healthSessionLogTotalOversized'
  | 'team.healthOrphanSubprocess'
@@ -165,6 +166,7 @@ export const zh: Record<A2aNetKey, string> = {
   'team.healthRouter': '总工会话 {session} 没有加载，需求送不到它，打开这个会话即可',
   'team.healthRouterFailed': '总工会话 {session} 上一回合失败（{detail}），需求在等它判断；常见原因是模型额度用完或服务中断',
   'team.healthHostPackageMismatch': '全局宿主包 {pkg} 磁盘版本与运行中宿主不一致（{detail}），可能导致 run_code 报 bootstrap protocol mismatch；只读检测不会自动回装，请按回装命令对齐版本',
+  'team.healthCodeModeOffSeat': '成员会话 {session} 最近一次请求用的是原生工具（{detail}），code mode 没开，而它的预设本该带 code mode。常见原因是本机装的 a2a-net 不认这一版宿主的工具接口：换装支持它的版本，重启宿主',
   'team.healthCodeModeOff': '团队席位用的是原生工具，code mode 没开：宿主的工具服务没有本插件认得的 code mode 接口（{detail}）。换装支持这一版宿主的 a2a-net，或换回本插件支持的宿主（DSH 0.2.2 的 setExecutor、0.3.0 的 setRoot，见 docs/guides/a2a-ptc.md）',
   'team.healthSessionLogOversized': '会话 {session} 日志过大（{detail}），长期加载会推高宿主 V8 堆内存并引发 OOM',
   'team.healthSessionLogTotalOversized': '宿主已加载会话日志总量过高（{detail}），多个中型长活会话叠加会推高宿主 V8 堆内存并引发 OOM',
@@ -290,6 +292,7 @@ export const en: Record<A2aNetKey, string> = {
   'team.healthRouter': 'Router session {session} is not loaded, so requests cannot reach it. Open that session',
   'team.healthRouterFailed': 'Router session {session}\'s last turn failed ({detail}); requests wait for its judgement. A used-up model quota or an outage is the usual cause',
   'team.healthHostPackageMismatch': 'Global host package {pkg} on disk disagrees with the running host ({detail}), which can make run_code fail with bootstrap protocol mismatch; read-only check never auto-reinstalls',
+  'team.healthCodeModeOffSeat': 'Member session {session} used native tools on its latest request ({detail}), so code mode is off, though its preset carries code mode. Usually the a2a-net installed here does not know this host\'s tools API: install a version that does and restart the host.',
   'team.healthCodeModeOff': 'Team members use native tools and code mode is off: the host\'s tools offer no code-mode API this plugin knows ({detail}). Install an a2a-net that supports this host, or go back to a DSH this plugin supports (0.2.2 with setExecutor, 0.3.0 with setRoot; see docs/guides/a2a-ptc.md)',
   'team.healthSessionLogOversized': 'Session {session} log is oversized ({detail}); keeping large logs loaded grows V8 heap toward OOM',
   'team.healthSessionLogTotalOversized': 'Combined loaded session logs are oversized ({detail}); multiple medium live sessions together grow V8 heap toward OOM',

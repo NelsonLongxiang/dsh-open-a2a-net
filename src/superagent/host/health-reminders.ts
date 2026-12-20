@@ -157,6 +157,7 @@ export const problemText = (problem: HealthProblem): string =>
   : problem.code === 'decision-push-refused' ? `决策卡 ${problem.title ?? ''} 没有推到市场：${problem.detail ?? ''}；市场上这张卡会停在原来的状态，请在本机工作台上处理`
   : problem.code === 'origin-claim-unbound-window-hit' ? `OriginClaim 未绑定过渡窗（originClaimUnboundWindow）已命中 ${String(problem.count ?? 1)} 次${problem.detail !== undefined ? `（${problem.detail}）` : ''}；关窗前请定位并清理仍走 v1 未绑定签名的调用方`
   : problem.code === 'host-package-version-mismatch' ? `全局宿主包 ${problem.title ?? '@deepseek-ai/dsh'} 磁盘版本与运行中宿主不一致（${problem.detail ?? ''}），可能导致 run_code 报 bootstrap protocol mismatch；只读检测不会自动回装，请按回装命令对齐版本`
+  : problem.code === 'member-code-mode-off' && problem.reason === 'native-tools' ? `成员会话 ${whoOf(problem)} 最近一次请求用的是原生工具（${problem.detail ?? ''}），code mode 没开，而它的预设本该带 code mode。常见原因是本机装的 a2a-net 不认这一版宿主的工具接口：换装支持它的版本，重启宿主`
   : problem.code === 'member-code-mode-off' ? `团队席位用的是原生工具，code mode 没开：宿主的工具服务没有本插件认得的 code mode 接口（${problem.detail ?? ''}）。换装支持这一版宿主的 a2a-net，或换回本插件支持的宿主（DSH 0.2.2 的 setExecutor、0.3.0 的 setRoot，见 docs/guides/a2a-ptc.md）`
   : problem.code === 'session-log-oversized' ? `会话 ${whoOf(problem)} 日志过大（${problem.detail ?? `${String(problem.count ?? 0)} MiB`}），长期加载会推高宿主 V8 堆内存并引发 OOM`
   : problem.code === 'session-log-total-oversized' ? `宿主已加载会话日志总量过高（${problem.detail ?? `${String(problem.count ?? 0)} MiB`}），多个中型长活会话叠加会推高宿主 V8 堆内存并引发 OOM`

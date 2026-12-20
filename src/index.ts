@@ -63,7 +63,7 @@ import { TaskLedger, TASK_STALE_TTL_MS, SUMMARY_CAP, ARCHIVE_CAP, archivedEndedB
 import { formatReceipt, holdsRow, parseReceipt, receiptExtras, receiptTaskId, taskIdRefusal } from './receipt.ts'
 import { holdsOpenTicket, readSelfChecks, readSeatNotes } from './superagent/host/self-check-read.ts'
 import { SuperagentHost, workerRemotes } from './superagent/host/index.ts'
-import { ptcGap } from './superagent/ptc.ts'
+import { ptcGap, requestToolNames } from './superagent/ptc.ts'
 import { auditCallRefs } from './superagent/host/credential-audit.ts'
 import { registerSuperagentTools } from './superagent/host/tools.ts'
 import { ActionJournal } from './superagent/host/action-identity.ts'
@@ -3197,6 +3197,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     sessionLogHealth: readSessionLogHealth,
     orphanSubprocess: readOrphanSubprocess,
     codeModeGap: () => ptcGap(ctx.get('tools')),
+    lastRequestTools: id => requestToolNames(sessionNodes.get(id)),
     yglReady: yglSettled,
     // Owner ruling 2026-11-18: what the team still owes a requester is read from this one ledger (the team identity publishes
     // with --owes, so each request it receives has an inbound row here); its own memory is only the fallback without a row.
