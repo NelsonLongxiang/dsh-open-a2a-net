@@ -260,6 +260,20 @@ describe('#1505 a split cleanup that is held keeps its parts until the retry rel
     expect(s.sent.some(text => text.includes(`trigger ${second}`))).toBe(false)
   })
 
+  it('keeps a cleanup held when its ignore leaves a part request that is still queued waiting (review of #1530, nit 2)', async () => {
+    const s = await heldSplit('sa-split-cleanup-settle-queued-')
+    const second = s.cleanup.triggers[1]!
+    s.host.engine.stopTicket(s.parent, 'stopped by the owner')
+    s.time.now += 3 * DAY
+    s.internals.stateRetentionTick()
+    s.fail.unheard = true
+    s.time.now += 3 * DAY
+    s.internals.stateRetentionTick()
+    expect(s.internals.splits.cleanupFor(s.trigger)).toMatchObject({ parent: s.parent })
+    expect(s.internals.splits.cleanupFor(s.trigger)?.released).not.toBe(true)
+    expect(waiting(s.host, second)).toBe(true)
+  })
+
   it('answers a late retry after the parts left with the one ticket the request ran as, and settles the cleanup (#1510; review of #1508, nit; review of #1514, B1)', async () => {
     const s = await heldSplit('sa-split-cleanup-late-retry-')
     s.host.engine.stopTicket(s.parent, 'stopped by the owner')
