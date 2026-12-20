@@ -1881,8 +1881,12 @@ const SENDS_WITH: ReadonlyMap<string, ReadonlySet<string>> = new Map([
 ])
 /** An argument that names another machine: `host:path`, `user@host:path`, `user@[::1]:path`, or an `rsync://`, `ssh://` address. */
 const REMOTE_ARGUMENT = /^(?:[A-Za-z][A-Za-z0-9+.-]*:\/\/|(?:[\w.-]+@)?(?:\[[0-9A-Fa-f:.]+\]|[\w.-]+):(?!\/\/))/
-/** Programs that run the words after their own options as a program: those words are the program. */
-const RUNS_OPERANDS = new Set(['find', 'xargs', 'watch', 'script', 'unbuffer', 'strace', 'ltrace'])
+/**
+ * Programs that run the words after their own options as a program: those words are the program. Written bare, `nohup` and
+ * `busybox` stand before the program (BEFORE_PROGRAM); written by a path or escaped (`/usr/bin/nohup`, `\nohup`,
+ * `/bin/busybox`) they are the program, and are read here.
+ */
+const RUNS_OPERANDS = new Set(['find', 'xargs', 'nohup', 'busybox', 'watch', 'script', 'unbuffer', 'strace', 'ltrace'])
 /** Shells: given a string with -c they run it; given none they run a script that cannot be seen from here. `su -c` runs a string too. */
 const SCRIPT_SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'ash', 'csh', 'tcsh', 'fish'])
 const STRING_SHELLS = new Set([...SCRIPT_SHELLS, 'su'])
