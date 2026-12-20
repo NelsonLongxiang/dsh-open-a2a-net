@@ -310,8 +310,36 @@ describe('#1474 credentialSource: a shell command of the one shape', () => {
   it.each([
     ['grep -m', 'grep -m "1 | grep -e ABC" API_TOKEN .env'],
     ['head -n', 'head -n "5 x" .env | grep API_TOKEN'],
-  ])('names no source for a count that is not digits: %s (review of #1511 r5, N4)', (_case, reading) => {
+    ['head -c', 'head -c "5 x" .env | grep API_TOKEN'],
+  ])('names no source for a count that is not digits: %s (review of #1511 r5, N4; r6, N1)', (_case, reading) => {
     expect(bash(`T=$(${reading} | cut -d= -f2) && curl -s -H "Authorization: Bearer $T" http://127.0.0.1:18080/x`)).toBeUndefined()
+  })
+
+  // Review of #1511 r6, B1: bash splits words only at a space, a tab and a line break; a character JS also reads as whitespace
+  // stays in bash's word, so a file word next to one is another file than the one JS sees.
+  it.each([
+    ['a no-break space before the file', '\u00a0.env'],
+    ['a no-break space after the file', '.env\u00a0'],
+    ['a form feed before the file', '\f.env'],
+    ['a form feed after the file', '.env\f'],
+    ['an ideographic space before the directory', '\u3000proj/.env'],
+    ['a vertical tab after the file', '.env\v'],
+  ])('names no source for a file word next to a character JS reads as whitespace and bash does not: %s (review of #1511 r6, B1)', (_case, file) => {
+    expect(bash(`T=$(grep API_TOKEN ${file} | cut -d= -f2) && curl -s -H "Authorization: Bearer $T" http://127.0.0.1:18080/x`)).toBeUndefined()
+  })
+  it('names no source for a quoted file word with a no-break space: a path takes no such character (review of #1511 r6, B1)', () => {
+    expect(bash('T=$(grep API_TOKEN ".env\u00a0" | cut -d= -f2) && curl -s -H "Authorization: Bearer $T" http://127.0.0.1:18080/x')).toBeUndefined()
+  })
+
+  // Review of #1511 r6, S1: a tr stage's words are not read as files, so after one only these rules keep a second statement
+  // (that puts the whole file in the variable) out of the reading.
+  it.each([
+    ['a ;', "grep API_TOKEN .env | tr -d ' '; cat .env"],
+    ['a line break', "grep API_TOKEN .env | tr -d ' '\ncat .env"],
+    ['a &', "grep API_TOKEN .env | tr -d ' ' & cat .env"],
+    ['a &&', "grep API_TOKEN .env | tr -d ' ' && cat .env"],
+  ])('names no source for a second statement after a tr stage, after %s (review of #1511 r6, S1)', (_case, reading) => {
+    expect(bash(`T=$(${reading}) && curl -s -H "Authorization: Bearer $T" http://127.0.0.1:18080/x`)).toBeUndefined()
   })
 
   it('is undefined for a name the host\'s environment has, whose new value every program of the command would see (review of #1511 r2, B2)', () => {
@@ -534,6 +562,8 @@ describe('#1474 one card per credential source and place', () => {
     ['B1, the file in a later stage than the grep', 'T=$(grep API_TOKEN | cut -d= -f2 .env) && curl -s -H "Authorization: Bearer $T" http://127.0.0.1:18080/ep1'],
     ['B1, tr joins the lines before the grep', 'T=$(cat .env | tr \'\\n\' \' \' | grep API_TOKEN) && curl -s -H "Authorization: Bearer $T" http://127.0.0.1:18080/ep1'],
     ['B2, a quoted ~/ inside "$(…)"', 'T="$(grep API_TOKEN "~/.env" | cut -d= -f2)" && curl -s -H "Authorization: Bearer $T" http://127.0.0.1:18080/ep1'],
+    // Review of #1511 r6, B1: a no-break space bash keeps in the file word.
+    ['B1, a no-break space before the file', 'T=$(grep API_TOKEN \u00a0.env | cut -d= -f2) && curl -s -H "Authorization: Bearer $T" http://127.0.0.1:18080/ep1'],
     ['B3, a .. after a link', 'T=$(grep API_TOKEN link/../.env | cut -d= -f2) && curl -s -H "Authorization: Bearer $T" http://127.0.0.1:18080/ep1'],
   ] as const
   const FIRST: Record<string, string> = { B1: AT(0), B2: AT(0, '~/.env'), B3: AT(0) }

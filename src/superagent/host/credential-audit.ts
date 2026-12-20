@@ -2177,6 +2177,9 @@ function writtenWords(text: string): string[] {
  * #1474 (review of #1511 r5, B1): the stages of a reading that is one pipeline, cut at each `|` outside quotes; undefined
  * when the reading has any other separator or operator outside quotes (`;`, `&`, `&&`, `||`, `|&`, a line break, a group)
  * or an empty stage. {@link segments} cuts at all of them alike, so a grep there may filter nothing the file gives.
+ * Outside quotes it also takes no whitespace but a space or a tab (review of #1511 r6, B1): bash splits words only at those
+ * and a line break, while `.trim()` and the `\s` word splits also drop `\v`, `\f`, U+00A0, U+3000 and the like, so a file
+ * word next to one would name another file than the one bash opens.
  */
 function pipeline(body: string): string[] | undefined {
   const stages: string[] = []
@@ -2185,7 +2188,7 @@ function pipeline(body: string): string[] | undefined {
     const ch = body[i]!
     if (quote !== undefined) { if (ch === quote) quote = undefined; continue }
     if (ch === "'" || ch === '"') { quote = ch; continue }
-    if (/[;&\n\r(){}]/.test(ch)) return undefined
+    if (/[;&(){}]|[^\S \t]/.test(ch)) return undefined
     if (ch !== '|') continue
     if (body[i + 1] === '|' || body[i + 1] === '&') return undefined
     stages.push(body.slice(from, i).trim())
