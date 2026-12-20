@@ -2228,6 +2228,8 @@ export interface CredentialSource { readonly source: string; readonly to: string
  * Each reading, request and filter is as bash runs it ({@link shellLiteral}; review of #1511 r2, B1, and r3, B1): its words
  * are the words bash gives the program, each use of the variable one word whose value bash puts in whole. The reading is cut
  * from the command as written, so the quotes inside `"$(…)"` are the ones bash reads there (r5, B2).
+ * No whitespace but a space, a tab and a line break anywhere in the command (review of #1511 r7, S1): bash splits words only
+ * at those and keeps any other in the word, so one before `NAME=` makes the first statement a command, which prints the value.
  * No backticks, process substitutions, heredocs, groups, functions, builtins or other statements, and no redirection but to
  * /dev/null; the rest of the command, its header values aside, touches no credential. `source` names the file and the
  * stages that pick out its lines: the file as an absolute path; one under ~ when bash takes the `~` for the home directory; a
@@ -2254,6 +2256,10 @@ export function credentialSource(tool: string, args: unknown, opts?: { readonly 
 }
 
 function commandSource(command: string, directory: string | undefined, homeDir: string, env: Readonly<Record<string, string | undefined>>): CredentialSource | undefined {
+  // bash splits words only at a space, a tab and a line break (review of #1511 r7, S1). JS's trim, `\s` and `segments` also
+  // take U+00A0, U+FEFF, a form feed or a `\r` for one; bash keeps it in the word, so before the first statement it makes the
+  // word no assignment: bash runs the substitution, then the word as a command, and its error prints the value it read.
+  if (/[^\S \t\n]/.test(command)) return undefined
   if (withoutHeredocs(command) !== command || /`|[<>]\(/.test(command)) return undefined
   const parts = segments(command).map(part => part.trim()).filter(part => part !== '')
   // The variable: the first statement, one word, cut from the command as written (review of #1511 r5, B2): in `NAME="$(…)"`

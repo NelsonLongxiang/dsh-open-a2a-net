@@ -324,11 +324,29 @@ describe('#1474 credentialSource: a shell command of the one shape', () => {
     ['a form feed after the file', '.env\f'],
     ['an ideographic space before the directory', '\u3000proj/.env'],
     ['a vertical tab after the file', '.env\v'],
+    ['a byte order mark before the file', '\ufeff.env'],
+    ['a carriage return after the file', '.env\r'],
   ])('names no source for a file word next to a character JS reads as whitespace and bash does not: %s (review of #1511 r6, B1)', (_case, file) => {
     expect(bash(`T=$(grep API_TOKEN ${file} | cut -d= -f2) && curl -s -H "Authorization: Bearer $T" http://127.0.0.1:18080/x`)).toBeUndefined()
   })
   it('names no source for a quoted file word with a no-break space: a path takes no such character (review of #1511 r6, B1)', () => {
     expect(bash('T=$(grep API_TOKEN ".env\u00a0" | cut -d= -f2) && curl -s -H "Authorization: Bearer $T" http://127.0.0.1:18080/x')).toBeUndefined()
+  })
+  // Review of #1511 r7, S1: such a character before the first statement makes bash's first word no assignment: bash runs
+  // the substitution, then the word as a command, and its error prints the value.
+  it.each([
+    ['a no-break space', '\u00a0'],
+    ['a byte order mark', '\ufeff'],
+    ['a form feed', '\f'],
+    ['a vertical tab', '\v'],
+    ['a carriage return', '\r'],
+  ])('names no source for a command that starts with a character JS strips and bash keeps in the first word: %s (review of #1511 r7, S1)', (_case, lead) => {
+    expect(bash(FIELD)).toBeDefined()
+    expect(bash(lead + FIELD)).toBeUndefined()
+  })
+  it('names no source for such a character later in the command: the whole command keeps to a space, a tab and a line break (review of #1511 r7, S1)', () => {
+    expect(FIELD.split(' && ')).toHaveLength(2)
+    expect(bash(FIELD.replace(' && ', ' &&\u00a0'))).toBeUndefined()
   })
 
   // Review of #1511 r6, S1: a tr stage's words are not read as files, so after one only these rules keep a second statement
@@ -564,9 +582,11 @@ describe('#1474 one card per credential source and place', () => {
     ['B2, a quoted ~/ inside "$(…)"', 'T="$(grep API_TOKEN "~/.env" | cut -d= -f2)" && curl -s -H "Authorization: Bearer $T" http://127.0.0.1:18080/ep1'],
     // Review of #1511 r6, B1: a no-break space bash keeps in the file word.
     ['B1, a no-break space before the file', 'T=$(grep API_TOKEN \u00a0.env | cut -d= -f2) && curl -s -H "Authorization: Bearer $T" http://127.0.0.1:18080/ep1'],
+    // Review of #1511 r7, S1: a no-break space before the first statement; bash runs the substitution, then prints the word.
+    ['S1, a no-break space before the first statement', '\u00a0' + AT(1)],
     ['B3, a .. after a link', 'T=$(grep API_TOKEN link/../.env | cut -d= -f2) && curl -s -H "Authorization: Bearer $T" http://127.0.0.1:18080/ep1'],
   ] as const
-  const FIRST: Record<string, string> = { B1: AT(0), B2: AT(0, '~/.env'), B3: AT(0) }
+  const FIRST: Record<string, string> = { B1: AT(0), B2: AT(0, '~/.env'), B3: AT(0), S1: AT(0) }
   it.each(CLOSES.flatMap(([state, close]) => READ_OTHERWISE.map(([name, command]) => [state, name, command, close] as const)))(
     'gives a reading bash runs otherwise than the source says a card of its own, the source\'s card %s: %s (review of #1511 r5)', async (_state, name, command, close) => {
     const h = await host()
