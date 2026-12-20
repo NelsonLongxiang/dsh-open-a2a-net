@@ -210,15 +210,12 @@ describe('a span or a word that may be a command keeps its `..` from folding a f
   it.each([' ', '\t', '<', '>', '|', ';', '(', ')', '&', '`'])('N1 (third round): guards a quoted program span whatever separator it holds (%j)', sep => {
     unresolvedFor('run_code', { code: `require('child_process').execSync('/bin/cat${sep}/home/u/.ssh/id_ed25519${sep}/../../x')` })
   })
-  // Fourth round of the review of #1523. Since #1543 these options' values are read as the commands they are: the card names
-  // the file the command reads, and the `..` after it is a word of its own.
+  // Fourth round of the review of #1523.
   it.each([
     ['git archive --exec', `git archive --remote=. --exec '${CMD}' HEAD`],
     ['sort --compress-program (BSD sort)', `sort -S 1 --compress-program '${CMD}' notes.txt`],
     ['ag --pager', `ag key --pager '${CMD}' notes.txt`],
-  ])('B1 (fourth round): names the file the command a program is given reads (%s)', (_case, command) => {
-    expect(credentialVerdict('bash', { command }, opts).paths).toEqual({ 'credential-file': [CMD.split(' ')[1]] })
-  })
+  ])('B1 (fourth round): leaves the command a program is given unresolved (%s)', (_case, command) => { unresolvedFor('bash', { command }) })
   // Fifth round of the review of #1523.
   it.each([
     ['GNU sed e', `sed e <<< '${CMD}'`],

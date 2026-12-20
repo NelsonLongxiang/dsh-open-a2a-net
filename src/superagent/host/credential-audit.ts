@@ -184,6 +184,8 @@ function wordsAsRun(command: string, depth = 0): string[] {
       const at = w.findIndex(item => /^-[a-z]*c$/.test(item))
       if (at >= 0 && w[at + 1] !== undefined) out.push(...wordsAsRun(w[at + 1]!, depth + 1))
     }
+    // So is the command an option hands the program to run (`git archive --exec='…'`, #1543).
+    if (depth < 3) for (const inner of optionCommands((w[0]?.split('/').pop() ?? '').toLowerCase(), w.slice(1))) out.push(...wordsAsRun(inner, depth + 1))
   }
   return out
 }
@@ -963,23 +965,24 @@ const RUNS_OPTION_VALUE: ReadonlyMap<string, readonly string[]> = new Map([
   ['sort', ['--compress-program']], ['ag', ['--pager']],
 ])
 
-/** The commands `given`'s options hand the program to run, and the words left once those options are taken out. */
-function optionCommands(verb: string, given: string[]): { commands: string[]; rest: string[] } {
+/**
+ * The commands `given`'s options hand the program to run. The words stay the program's too: a word that looks like one of
+ * these options may be another option's value, and the word after it an operand the program reads (review of #1574, B1).
+ */
+function optionCommands(verb: string, given: readonly string[]): string[] {
   const at = verb === 'git' ? gitSubcommandAt(given) : -1
   const options = [...(RUNS_OPTION_VALUE.get(verb) ?? []), ...(verb === 'git' ? RUNS_OPTION_VALUE.get(`git ${given[at] ?? ''}`) ?? [] : [])]
-  if (options.length === 0) return { commands: [], rest: given }
+  if (options.length === 0) return []
   const joinedTo = (option: string): string => /^--[\w-]+$/.test(option) ? `${option}=` : option
   const commands: string[] = []
-  const rest = given.slice(0, at + 1)
-  for (let i = at + 1; i < given.length; i++) {
+  for (let i = at + 1; i < given.length && given[i] !== '--'; i++) {
     const item = given[i]!
-    if (item === '--') { rest.push(...given.slice(i)); break }
     const option = options.find(o => item === o || item.startsWith(joinedTo(o)))
-    if (option === undefined) rest.push(item)
-    else if (item === option && joinedTo(option) !== option) { if (given[i + 1] !== undefined) commands.push(given[++i]!) }
+    if (option === undefined) continue
+    if (item === option && joinedTo(option) !== option) { if (given[i + 1] !== undefined) commands.push(given[++i]!) }
     else if (item.length > joinedTo(option).length) commands.push(item.slice(joinedTo(option).length))
   }
-  return { commands, rest }
+  return commands
 }
 
 /**
@@ -1073,6 +1076,7 @@ function namedByShell(command: string, depth = 0): string[] {
       const at = rest.findIndex(item => item === '-c' || /^-[a-z]*c$/.test(item))
       if (at >= 0 && rest[at + 1] !== undefined) out.push(...namedByShell(rest[at + 1]!, depth + 1))
     }
+    if (depth < 2) for (const inner of optionCommands(verb, rest)) out.push(...namedByShell(inner, depth + 1))
   }
   return out
 }
@@ -1396,8 +1400,9 @@ function shellInspect(command: string, kind: CredentialKind, depth = 0, opts?: C
       if (yglAssign !== null) segYglHome = yglAssign[1]!
     }
     const verb = (w[0]?.split('/').pop() ?? '').toLowerCase()
-    // A command given in an option (`git archive --exec='…'`) is no operand of the program: it is judged below as a command.
-    const { commands, rest } = optionCommands(verb, w.slice(1))
+    const rest = w.slice(1)
+    // A command given in an option (`git archive --exec='…'`) is judged below as the command it is.
+    const commands = optionCommands(verb, rest)
     const effectiveYglHome = segYglHome ?? exportedYglHome
     const yglCtx = kind === 'credential-file'
       ? yglCliOwnContext(verb, rest, effectiveYglHome, ownYglHome, homeDir)
@@ -1950,6 +1955,7 @@ function runsOf(command: string, depth = 0): Run[] {
       const at = w.findIndex(item => /^-[a-z]*c$/.test(item))
       if (at >= 0 && w[at + 1] !== undefined) out.push(...runsOf(w[at + 1]!, depth + 1))
     }
+    if (depth < 3) for (const inner of optionCommands(name, w.slice(1))) out.push(...runsOf(inner, depth + 1))
   }
   return out
 }
