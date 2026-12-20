@@ -140,4 +140,11 @@ describe('joined local handle projection helper', () => {
     expect(remoteMemberBoardId('session-01234567-1111', local, rows, 'https://peer.invalid')).toBe('member-zone-01234567')
     expect(remoteMemberBoardId('session-01234567-1111', local, [], 'https://peer.invalid')).toBe('member-dsh-01234567')
   })
+
+  it('maps a joined imported session by its import-<8hex> handle, and gives two imported remote members their own cards (#1554)', () => {
+    const imported = 'import-5630a8ab-0000-4000-8000-000000000005', other = 'import-5630a8ac-0000-4000-8000-000000000006'
+    expect(joinedLocalIdsByHandle([{ id: imported, team: 'dsh/import-5630a8ab', joined: true }], new Set()).get('dsh/import-5630a8ab')).toBe(imported)
+    expect(remoteMemberBoardId(imported, new Map(), [], 'https://peer.invalid')).toBe('member-dsh-import-5630a8ab')
+    expect(remoteMemberBoardId(other, new Map(), [], 'https://peer.invalid')).toBe('member-dsh-import-5630a8ac')
+  })
 })

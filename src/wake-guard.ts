@@ -7,6 +7,7 @@
  */
 
 import { readFileSync } from 'node:fs'
+import { shortSessionId } from './session-short-id.ts'
 
 const MIB = 1024 * 1024
 const SHORT_HEX_RE = /^[0-9a-f]{8}$/i
@@ -174,16 +175,9 @@ export function wakeRefusalText(reason: WakeBlockReason, detail: string): string
  * compared without case.
  */
 function wakeExcludeShortIds(sessionId: string): readonly string[] {
-  const bare = sessionId.replace(/^session-/, '')
-  const imported = bare.match(/^import-([0-9a-fA-F]+)/)
-  const out: string[] = []
-  if (imported !== null) {
-    const short = imported[1]!.slice(0, 8).toLowerCase()
-    out.push(short, `import-${short}`)
-  }
-  const shown = bare.slice(0, 8).toLowerCase()
-  if (shown !== '') out.push(shown)
-  return out
+  const shown = shortSessionId(sessionId).toLowerCase()
+  if (shown.startsWith('import-')) return [shown.slice('import-'.length), shown]
+  return shown === '' ? [] : [shown]
 }
 const formatMiB = (bytes: number): string => `${(bytes / MIB).toFixed(1)} MiB`
 

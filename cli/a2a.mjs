@@ -1366,11 +1366,13 @@ async function cmdUserNode(words) {
     const rss = typeof l.rssMiB === 'number' ? ` rss=${l.rssMiB.toFixed(0)}MiB` : ''
     return `  logs=${total}${over}${totalOver}${rss}`
   }
+  // The short id the plugin shows a session, as src/session-short-id.ts takes it (#1554): `import-<8hex>` for an imported one.
+  const shortSessionId = id => { const bare = String(id ?? '').replace(/^session-/, ''); const imported = /^import-([0-9a-fA-F]+)/.exec(bare); return imported !== null ? `import-${imported[1].slice(0, 8)}` : bare.slice(0, 8) }
   const sessionLogNote = s => {
     const l = s.sessionLogs
     if (l === undefined || l === null || typeof l !== 'object' || (!(l.oversizedCount > 0) && l.totalOversized !== true)) return undefined
     const source = Array.isArray(l.oversized) && l.oversized.length > 0 ? l.oversized : (Array.isArray(l.topLoaded) ? l.topLoaded : [])
-    const list = source.slice(0, 3).map(e => `${String(e.id ?? '').slice(0, 8)}:${String(e.sizeMiB)}MiB${e.wakeBlocked === true ? '(wake-blocked)' : e.wakeDeferred === true ? '(wake-deferred)' : e.loaded === true ? '(loaded)' : '(cold)'}`).join(', ')
+    const list = source.slice(0, 3).map(e => `${shortSessionId(e.id)}:${String(e.sizeMiB)}MiB${e.wakeBlocked === true ? '(wake-blocked)' : e.wakeDeferred === true ? '(wake-deferred)' : e.loaded === true ? '(loaded)' : '(cold)'}`).join(', ')
     const loadedPart = typeof l.loadedLogMiB === 'number' ? `, loaded=${String(l.loadedLogMiB)} MiB${l.totalOversized === true ? `(>=${String(l.totalWarnMiB)} MiB)` : ''}` : ''
     return `  [session-logs] ${String(l.oversizedCount)} oversized (>=${String(l.warnMiB)} MiB)${loadedPart}, total=${String(l.totalLogMiB)} MiB, rss=${String(l.rssMiB)} MiB, heap=${String(l.heapUsedMiB)} MiB${list ? ` [${list}]` : ''}`
   }
