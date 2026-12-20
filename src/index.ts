@@ -3241,6 +3241,8 @@ export function apply(ctx: Context, bootConfig: Config): void {
     // starts such a member's wake waits for it instead of waking the next one.
     idleReleased: id => idleReleased.has(id),
     waking: id => wakeCoordinator.hasInFlight(id),
+    // #1502: such a member still counts as loaded, so a wake its work needed and did not get is said by the team's health.
+    wakeRefused: id => idleReleased.has(id) ? wakeForHandover.refused(id)?.reason : undefined,
     sessionWakeExcluded: id => isWakeExcludedSession(id, config.wakeExcludeSessions),
     // The team's model choices (owner 2026-11-10): in-process sessionController.selectModel, not HTTP - the host's
     // /api/session/* answers 401 without a browser cookie, so the loopback call could never work (review of #566).

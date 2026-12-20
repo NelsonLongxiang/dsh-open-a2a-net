@@ -36,6 +36,12 @@ export interface SuperagentHostDeps {
   readonly idleReleased?: (sessionId: string) => boolean
   /** #1488: whether the session's runtime is being loaded right now. */
   readonly waking?: (sessionId: string) => boolean
+  /**
+   * #1502: why the last wake of a member the host unloaded for being idle failed (the wake guard's reason, such as
+   * `memory-budget`, or `wake-failed`), while its work keeps asking for it; undefined otherwise. Such a member counts as
+   * loaded, so its health says this instead of `member-not-loaded`.
+   */
+  readonly wakeRefused?: (sessionId: string) => string | undefined
   /** #1410: whether a local session is excluded from automatic wake (`wakeExcludeSessions`); intentionally cold seats do not raise not-loaded health cards. */
   readonly sessionWakeExcluded?: (sessionId: string) => boolean
   /** Whether the host has finished waking its sessions after starting: before that, one not loaded yet is no problem. */

@@ -8286,6 +8286,12 @@ export class SuperagentHost {
       if (router !== undefined && !loaded(router) && !excluded(router) && !sessionLogEval.suppressNotLoaded.has(router)) out.push({ code: 'router-not-loaded', session: router })
       for (const member of members) if (!loaded(member) && !excluded(member) && !sessionLogEval.suppressNotLoaded.has(member)) out.push({ code: 'member-not-loaded', session: member })
     }
+    // #1502: a member unloaded for being idle counts as loaded (work wakes it), so a wake that failed for its work is said
+    // here, while the host boots too: it is a wake that failed, not a session still on its way up.
+    for (const member of members) {
+      const why = loaded(member) ? this.d.wakeRefused?.(member) : undefined
+      if (why !== undefined) out.push({ code: 'member-wake-refused', session: member, detail: why })
+    }
     out.push(...sessionLogEval.problems)
     for (const server of this.mcp.status()) if (server.state !== 'ready') out.push({ code: server.state === 'no-seat' ? 'mcp-no-seat' : 'mcp-token-unavailable', title: server.name, ...(server.problem !== undefined ? { detail: server.problem } : {}) })
     const registered = this.d.registeredTools?.()
