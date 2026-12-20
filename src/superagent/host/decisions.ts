@@ -458,9 +458,10 @@ export class DecisionBook {
   /**
    * #1296: fold one more access into an already-decided card (a credential card decided「知道了」keeps tallying the same
    * key). The words callback reads the old reason plus the tally, and the card carries the repeat count and the last time;
-   * the new count is returned, 0 when the card is gone (the caller then raises a fresh one).
+   * the new count is returned, 0 when the card is gone (the caller then raises a fresh one). With `failed`, the write waits
+   * like {@link recordAccess}'s, so a burst of repeats is one write, and `failed` hears a write that did not happen (#1474).
    */
-  noteRepeat(id: string, access: CardAccess, words: (old: { reason?: string; count: number; lastAt: string }) => string): number {
+  noteRepeat(id: string, access: CardAccess, words: (old: { reason?: string; count: number; lastAt: string }) => string, failed?: (error: unknown) => void): number {
     const card = this.cards.find(c => c.id === id)
     if (card === undefined) return 0
     // The raise itself was the first access: a card that never carried a tally is already at 1, not 0.
@@ -468,7 +469,8 @@ export class DecisionBook {
     this.cards = this.cards.map(c => c.id === id
       ? { ...c, accesses: withAccess(c.accesses, access), accessCount: count, reason: words({ reason: c.reason, count, lastAt: access.at }) }
       : c)
-    this.save()
+    if (failed === undefined) this.save()
+    else { this.unwritten = true; this.writeFailed = failed; this.saveSoon() }
     return count
   }
 

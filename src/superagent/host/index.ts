@@ -434,7 +434,7 @@ export class SuperagentHost {
    * #1474: the card a credential source raised, by session, source and place (see credentialSource). Its accesses count on
    * that card for {@link CREDENTIAL_DEDUP_WINDOW_MS} from the raise. In memory only, like the other audit dedup maps.
    */
-  private readonly credentialSourceCard = new Map<string, { at: number; card: string }>()
+  private readonly credentialSourceCard = new Map<string, { at: number; card: string; kinds: readonly CredentialKind[] }>()
   /** #990: separate per-key reminder cooldown so repeated eviction from the dedup maps cannot cause unbounded re-reminders inside {@link CREDENTIAL_REMIND_COOLDOWN_MS}. */
   private readonly credentialRemindCooldown = new Map<string, { at: number; card: string }>()
   /** docs/design/superagent-team-mcp.md M1–M3: the team's MCP servers, their tokens in this process's memory only. */
@@ -7415,6 +7415,8 @@ export class SuperagentHost {
     // What an earlier「知道了」covers is the reading of a place, not sending it somewhere: a call that reads a protected file or
     // another session's credentials and also sends outward is not held back by a window or a gap, and not merged onto a decided
     // card. A request that only carries a header is not that: the header is what it uses, and the same call is merged as before.
+    // A credential source's own card is the one exception (#1474, below): its words name the source and the place, so a
+    // decision on it covers sending that source to that place in request headers.
     const outbound = !overCap && cardKinds.some(kind => kind !== 'authorization-header') && sendsProtected(auditedTool, auditedArgs)
     const outKey = outbound ? `${session}|out|${credentialCallDigest(auditedArgs)}` : undefined
     const cooldownKey = outKey ?? repeatKey
@@ -7439,18 +7441,21 @@ export class SuperagentHost {
       this.d.logger.info('superagent: credential-access audit (inside %s, card %s): %s (%s) %s touched %s', opts!.rootRef!, root.card, session, role, auditedTool, cardKinds.join(','))
       return kinds
     }
-    // #1474: a credential read into a variable that goes only into the headers of requests to one place (credentialSource)
-    // counts on the card the same source and place raised in this session, for a day from that card's raise, whatever the
-    // rest of the command: the card open, or closed as「知道了」by the owner or on the timeout. A card decided otherwise, gone,
-    // withdrawn, superseded or full, or a day past its raise: judged as below, and a card raised then is the source's card.
+    // #1474: a credential read into a variable that goes only into the headers of requests to one place (credentialSource: a
+    // shell command of one exact shape) counts on the card the same source and place raised in this session, for a day from
+    // that card's raise, when it touches no kind that card's access did not: the card open, or closed as「知道了」by the
+    // owner or on the timeout. That card's words name the source and the place. A card decided otherwise, gone, withdrawn,
+    // superseded or full, or a day past its raise: judged as below, and a card raised then is the source's card.
     const source = overCap || cardKinds.length === 0 ? undefined : credentialSource(auditedTool, auditedArgs)
     const sourceKey = source !== undefined ? `${session}|${source.source}|${source.to}` : undefined
     const sourced = sourceKey !== undefined ? this.credentialSourceCard.get(sourceKey) : undefined
-    if (sourced !== undefined && nowMs - sourced.at < CREDENTIAL_DEDUP_WINDOW_MS && this.sourceCardTakes(sourced.card)) {
+    if (sourced !== undefined && nowMs - sourced.at < CREDENTIAL_DEDUP_WINDOW_MS && cardKinds.every(kind => sourced.kinds.includes(kind)) && this.sourceCardTakes(sourced.card)) {
       let count = 0
       try {
+        // The card's last line shows the latest access it took (masked); the write waits, so a burst is one write.
         count = this.decisions.noteRepeat(sourced.card, { at, tool: auditedTool, kinds: [...cardKinds], preview }, c =>
-          `${(c.reason ?? '').replace(/\n已重复 \d+ 次；[^\n]*$/, '')}\n已重复 ${c.count - 1} 次；最近一次 ${c.lastAt}（同会话、同一凭据来源、同一去处，自出卡起 24 小时内合并在本卡下）`)
+          `${(c.reason ?? '').replace(/\n已重复 \d+ 次；[^\n]*$/, '')}\n已重复 ${c.count - 1} 次；最近一次 ${c.lastAt}：${preview.replace(/\s+/g, ' ').slice(0, 200)}`,
+        error => { this.d.logger.warn('superagent: credential card %s: source tally not written: %s', sourced.card, String(error)) })
       } catch (error) {
         // The card's words were not kept: the access is judged as below.
         this.d.logger.warn('superagent: credential card %s: source tally not kept: %s', sourced.card, String(error))
@@ -7459,11 +7464,6 @@ export class SuperagentHost {
         this.credentialHits.push({ at, session, role, tool: auditedTool, kinds, preview, dedupedCard: sourced.card, count, lastAt: at })
         if (this.credentialHits.length > CREDENTIAL_HITS_KEPT) this.credentialHits.splice(0, this.credentialHits.length - CREDENTIAL_HITS_KEPT)
         this.d.logger.info('superagent: credential-access audit (deduped source, card %s): %s (%s) %s touched %s', sourced.card, session, role, auditedTool, cardKinds.join(','))
-        // The calls the program dispatches count with the card its own call counted on, as below.
-        const literals = tool === 'run_code' && opts?.rootRef === undefined && opts?.traceRef !== undefined ? programLiterals(auditedArgs) : []
-        if (literals.length > 0) {
-          this.setBoundedMap(this.credentialRootCard, `${session}|${opts!.traceRef!}`, { card: sourced.card, kinds: [...cardKinds], ...(paths !== undefined ? { paths } : {}), outbound, literals, at: nowMs }, CREDENTIAL_DEDUP_MAX)
-        }
         return kinds
       }
     }
@@ -7535,7 +7535,9 @@ export class SuperagentHost {
     if (raiseKinds.length > 0) {
       const who = this.displayName(session)
       const what = raiseKinds.map(kind => CREDENTIAL_KIND_TEXT[kind]).join('、')
-      const out = this.decisions.propose({ source: 'health', by: `credential:${session}`, question: `${who} 的 ${auditedTool} 调用${overCap ? '过长未分析' : `触及${what}${outbound ? '，并带有向外发送的动作' : ''}`}（${at}）`, reason: `${nested ? '包装程序从字符串里切出的命令无法逐段分析（层数超过分析上限，或引号已无法还原），按全部命中记录。' : overCap ? `超过分析长度上限（${ANALYSIS_CAP} 字符），未逐段分析，按全部命中记录。` : ''}宿主只记录不拦截；命令预览（已遮蔽）：${preview}`, at,
+      // #1474: the card a source raises says what its「知道了」covers (review of #1511, B3).
+      const sourceNote = source === undefined ? '' : `\n凭据来源：${source.label}；去处：${source.to}。同会话自本卡起 24 小时内，同一来源只放进请求头、发往同一去处、不涉及别的类别的访问都记在本卡，「知道了」也包括这些访问。`
+      const out = this.decisions.propose({ source: 'health', by: `credential:${session}`, question: `${who} 的 ${auditedTool} 调用${overCap ? '过长未分析' : `触及${what}${outbound ? '，并带有向外发送的动作' : ''}`}（${at}）`, reason: `${nested ? '包装程序从字符串里切出的命令无法逐段分析（层数超过分析上限，或引号已无法还原），按全部命中记录。' : overCap ? `超过分析长度上限（${ANALYSIS_CAP} 字符），未逐段分析，按全部命中记录。` : ''}宿主只记录不拦截；命令预览（已遮蔽）：${preview}${sourceNote}`, at,
         observerTarget: { kind: 'credential-ack', supervised: session, optionIndex: 0, preview },
         credentialBinding,
         spec: { level: 'P1', options: ['知道了', CREDENTIAL_STOP, CREDENTIAL_BLOCK], recommended: '知道了' } })
@@ -7552,9 +7554,11 @@ export class SuperagentHost {
         if (pathlessKinds.length > 0 && pathlessKinds.some(k => raiseKinds.includes(k))) {
           this.setBoundedMap(this.credentialCardAt, `${session}|${pathlessKinds.join(',')}`, nowMs, CREDENTIAL_DEDUP_MAX)
         }
-        // #1474: a source's card takes that source's accesses only; another access of the same file is judged on its own.
-        if (sourceKey !== undefined) this.setBoundedMap(this.credentialSourceCard, sourceKey, { at: nowMs, card }, CREDENTIAL_DEDUP_MAX)
-        for (const kind of sourceKey !== undefined ? [] : raiseKinds) {
+        // #1474: a source's card takes that source's accesses only; another access of the same file is judged on its own. A card
+        // asked the same words in the same instant is that earlier card, which names its own source, if any (review of #1511, S1).
+        const sourceCard = sourceKey !== undefined && !('reused' in out && out.reused === true)
+        if (sourceCard) this.setBoundedMap(this.credentialSourceCard, sourceKey, { at: nowMs, card, kinds: [...cardKinds] }, CREDENTIAL_DEDUP_MAX)
+        for (const kind of sourceCard ? [] : raiseKinds) {
           const kindPaths = paths?.[kind]
           if (kindPaths === undefined) continue
           for (const path of kindPaths) this.setBoundedMap(this.credentialPathCard, `${session}|${kind}|${path}`, { at: nowMs, card }, CREDENTIAL_DEDUP_MAX)
