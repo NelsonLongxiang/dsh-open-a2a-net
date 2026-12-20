@@ -8521,7 +8521,7 @@ export class SuperagentHost {
     // latest request this process built: a seat restored from its log says nothing before its first request since the load
     // (review of #1532, B1). On old tools that is the tools row's own `mode`, not a missing seam (S2): one setting for the
     // whole host, so the host gets one row that names its seats, keyed once on its own (`member-code-mode-off:tools-row-mode`,
-    // #1551), apart from the gap above, whose cause and remedy differ (second review, S2).
+    // #1551), apart from the gap above, whose cause and remedy differ (second review, S2; review of #1538, S1).
     else {
       const oldTools = this.d.toolsRowMode?.() === true
       const seats: string[] = []
