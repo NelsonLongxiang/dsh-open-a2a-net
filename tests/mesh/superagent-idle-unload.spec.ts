@@ -62,7 +62,7 @@ function makeAgent(id: string, name: string): TestAgent {
 const R_ID = 'session-a0000000aaaa1111', M_ID = 'session-b1111111bbbb2222', N_ID = 'session-c2222222cccc3333'
 const ASSIGNMENT = '[superagent assignment]'
 
-async function mount(extra: Partial<Config>, opts: { logBytes?: number; holdTeardown?: boolean; second?: 'loaded' | 'unloadable'; holdWake?: boolean } = {}) {
+async function mount(extra: Partial<Config>, opts: { logBytes?: number; holdTeardown?: boolean; second?: 'loaded' | 'unloadable'; holdWake?: boolean; nativeTools?: boolean } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'sa-idle-unload-'))
   if (opts.logBytes !== undefined) {
     // The member's session log as the host keeps it; only its size is read (a sparse file).
@@ -93,6 +93,14 @@ async function mount(extra: Partial<Config>, opts: { logBytes?: number; holdTear
   for (const a of all) await post('/__dsh_a2a/join', { id: String(a.id) })
   for (const id of all.map(a => String(a.id))) expect(await post('/__dsh_a2a/canvas', { action: 'add-member', name: 'team', id })).toMatchObject({ ok: true })
   expect(await post('/__dsh_a2a/superagent', { action: 'settings', settings: { canvas: 'team', router: R_ID } })).toMatchObject({ ok: true })
+  if (opts.nativeTools === true) {
+    // #1529: from here the preset registry names a member preset for each session (the router is never checked as a seat;
+    // the team was set up before, which takes a router preset), and the member's latest request this process built had bash.
+    ctx.provide('agentPresets' as never, { inspectCompositions: () => [{ id: 'superagent-member' }] } as never)
+    const header = { config: {}, tools: [{ name: 'bash' }] }
+    Object.assign(M.session, { firstLifecycleSeq: 0, requestHeader: () => header })
+    M.session.events.push({ type: 'request/header', header, reason: 'initial' })
+  }
   // The host's wake face: resolve-or-resume puts the member back in the registry, as the host's own does.
   const resumed: string[] = []
   // With holdWake a wake waits until the test lets it finish, as a long log replay does.
@@ -152,6 +160,19 @@ beforeEach(() => { vi.stubGlobal('WebSocket', function throwOnSocket() { throw n
 afterEach(() => { vi.unstubAllGlobals() })
 
 describe('a member the host unloaded for being idle (#1488)', () => {
+  it("#1529: keeps the seat's code-mode row while the host has it unloaded (review of #1532, S3)", async () => {
+    const m = await mount({ superagentWakeColdMembers: false }, { nativeTools: true })
+    try {
+      const rows = async (): Promise<unknown[]> => ((await m.state()).health as Array<Record<string, unknown>>).filter(row => row.code === 'member-code-mode-off')
+      // The installed tools are the old ones (presentAs), so the reason is the tools row's mode.
+      const row = [expect.objectContaining({ session: M_ID, reason: 'tools-row-mode', detail: 'bash, no run_code' })]
+      await vi.waitFor(async () => { expect(await rows()).toEqual(row) }, { timeout: 5_000 })
+      m.idle()
+      await vi.waitFor(() => { expect(m.agents.map.has(M_ID)).toBe(false) }, { timeout: 5_000 })
+      expect(await rows()).toEqual(row)
+    } finally { await m.dispose() }
+  })
+
   it.each([
     ['the host reconciles cold sessions (the default)', { wakeReconcile: true }],
     ['the host reconciles nothing (the #990 stop-gap)', { wakeReconcile: false }],

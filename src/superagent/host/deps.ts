@@ -125,8 +125,13 @@ export interface SuperagentHostDeps {
   readonly orphanSubprocess?: () => import('./orphan-subprocess.ts').OrphanSubprocessReading
   /** #1529: why the host's tools give team presets no code mode (`ptcGap`), or undefined when they offer a seam. */
   readonly codeModeGap?: () => string | undefined
-  /** #1529: the tool names a loaded session's model saw on its latest request (`requestToolNames`); undefined when unknown. */
-  readonly lastRequestTools?: (session: string) => readonly string[] | undefined
+  /**
+   * #1529: the preset a seat ran and the tool names its model saw on its latest request this process built
+   * (`SeatRequests`), kept while the seat is idle-released; undefined before such a request.
+   */
+  readonly seatRequest?: (session: string) => { readonly preset: string | undefined; readonly tools: readonly string[] } | undefined
+  /** #1529: whether the host's tools present each scope by the tools row's `mode` (old tools; `presentsByMode`). */
+  readonly toolsRowMode?: () => boolean
   /** The task ledger's state of a request the team identity received (owner ruling 2026-11-18: one book for receipts owed). */
   readonly receiptLedger?: (task: string) => import('./receipts.ts').LedgerOwed
   /** Where a request this team sent stands in the same book: still owed, dead-lettered, archived, or unknown. Archived and dead ones raise no `receipt-unsettled` health problem. */

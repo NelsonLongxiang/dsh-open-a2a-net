@@ -57,12 +57,15 @@ describe('#920 end-to-end wiring through src/index.ts and /__dsh_a2a/superagent'
     const M_ID = 'session-b1111111bbbb2222'
     const agents = ctx.get('agents') as unknown as ManyAgents
     const scopes: Array<ReturnType<typeof createScope>> = []
-    // As on a real host: the preset registry names each session's preset, and each session folds its request headers (#1529).
-    const presetOfCtx = new Map<unknown, string>(), headers = new Map<string, unknown>()
+    // As on a real host: the preset registry names each session's preset, and each session folds its request headers, which
+    // count from its lifecycle's first offset (#1529).
+    const presetOfCtx = new Map<unknown, string>(), headers = new Map<string, unknown>(), logs = new Map<string, unknown[]>()
     ctx.provide('agentPresets' as never, { inspectCompositions: (scoped: unknown) => { const id = presetOfCtx.get(scoped); return id === undefined ? [] : [{ id }] } } as never)
     await ctx.plugin({ inject: ['tools'], apply(scopedHost: Context) {
       for (const [id, name] of [[R_ID, 'router'], [M_ID, 'member']] as const) {
-        const agent = { id: SessionId(id), session: { id: SessionId(id), events: [], title: name, requestHeader: () => headers.get(id) }, steer() {}, followup() {} } as unknown as Agent & { ctx: Context }
+        const events: unknown[] = []
+        logs.set(id, events)
+        const agent = { id: SessionId(id), session: { id: SessionId(id), events, firstLifecycleSeq: 0, title: name, requestHeader: () => headers.get(id) }, steer() {}, followup() {} } as unknown as Agent & { ctx: Context }
         const scope = createScope(scopedHost, agent)
         scopes.push(scope)
         agent.ctx = scope.ctx
@@ -159,8 +162,8 @@ describe('#920 end-to-end wiring through src/index.ts and /__dsh_a2a/superagent'
       } finally { lift() }
       expect(await post('/__dsh_a2a/superagent', { action: 'settings', settings: { extraTools: { member: ['mcp__json-workbench-market__dataset_list'] } } })).toMatchObject({ ok: true, unresolved: [] })
 
-      // #1529: the real (old) tools have `presentAs`, which this check does not report (members there get the tools row's
-      // own mode); tools with no code-mode API at all raise the row, read from the host's tools at each look.
+      // #1529: the real (old) tools have `presentAs`, so the host-wide row stays quiet (members there get the tools row's own
+      // mode); tools with no code-mode API at all raise it, read from the host's tools at each look.
       const healthNow = async () => ((await (await globalThis.fetch(base + '/__dsh_a2a/superagent')).json()) as { health: Array<{ code: string; reason?: string }> }).health
       expect((await healthNow()).filter(p => p.code === 'member-code-mode-off')).toEqual([])
       Object.defineProperty(tools, 'presentAs', { value: undefined, configurable: true })
@@ -169,12 +172,21 @@ describe('#920 end-to-end wiring through src/index.ts and /__dsh_a2a/superagent'
       } finally { delete (tools as unknown as { presentAs?: unknown }).presentAs }
       expect((await healthNow()).filter(p => p.code === 'member-code-mode-off')).toEqual([])
 
-      // A member whose latest request had bash and no run_code shows by itself; the router's preset carries no code mode.
-      const tool = (name: string) => ({ name })
-      headers.set(R_ID, { config: {}, tools: [tool('bash')] })
-      headers.set(M_ID, { config: {}, tools: [tool('bash'), tool('read')] })
-      expect((await healthNow()).filter(p => p.code === 'member-code-mode-off')).toEqual([expect.objectContaining({ session: M_ID, reason: 'native-tools', detail: 'bash, no run_code' })])
-      headers.set(M_ID, { config: {}, tools: [tool('run_code')] })
+      // A member whose latest request had bash and no run_code shows by itself: on these old tools with their own reason, on
+      // tools with a seam as native-tools. The router is not checked as a seat.
+      const request = (id: string, ...names: string[]) => {
+        const header = { config: {}, tools: names.map(name => ({ name })) }
+        headers.set(id, header)
+        logs.get(id)!.push({ type: 'request/header', header, reason: 'initial' })
+      }
+      request(R_ID, 'bash')
+      request(M_ID, 'bash', 'read')
+      expect((await healthNow()).filter(p => p.code === 'member-code-mode-off')).toEqual([expect.objectContaining({ session: M_ID, reason: 'tools-row-mode', detail: 'bash, no run_code' })])
+      Object.defineProperty(tools, 'setExecutor', { value: () => undefined, configurable: true })
+      try {
+        expect((await healthNow()).filter(p => p.code === 'member-code-mode-off')).toEqual([expect.objectContaining({ session: M_ID, reason: 'native-tools', detail: 'bash, no run_code' })])
+      } finally { delete (tools as unknown as { setExecutor?: unknown }).setExecutor }
+      request(M_ID, 'run_code')
       expect((await healthNow()).filter(p => p.code === 'member-code-mode-off')).toEqual([])
     } finally {
       for (const scope of scopes) await scope.dispose()
