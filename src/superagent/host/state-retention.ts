@@ -13,7 +13,7 @@
  *  - every open ticket, every ticket that ended at or after the horizon, any ended ticket that still has undelivered inputs,
  *    a pending or running assignment or an open question, and any ended ticket whose id a kept ticket names;
  *  - every ticket the caller holds (`held`): the parts of a split whose parent is still in the document, and the parts of
- *    a split cleanup not released yet (#1505);
+ *    a split cleanup not released yet whose parent is still there too (#1505);
  *  - every pending outbox row, every row of a kept ticket, and the ticket and trigger a pending row names (it is delivered
  *    through them);
  *  - every decision of a kept ticket, and any decision on a thread with triggers waiting or an eval running;

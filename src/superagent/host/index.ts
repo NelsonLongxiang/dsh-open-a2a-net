@@ -991,9 +991,10 @@ export class SuperagentHost {
     try {
       // #1505: a split's parts stay whatever their age while its parent is in the document: the parent settles from them, and
       // its result, its ending receipt and the integration of its parts' deliverables read them after it ends. They go on the
-      // run after the parent's own. So do the parts of a split cleanup not released yet.
-      const kept = (id: string): boolean => this.store.tickets.get(id) !== undefined
-      const out = applyStateRetention(this.store, { root: this.stateDir, now: Date.parse(this.now()), keepDays, held: this.splits.needed(kept) })
+      // run after the parent's own. So do the parts of a split cleanup not released yet, while its parent is there.
+      const ids = new Set<string>()
+      this.store.tickets.forEach(ticket => { ids.add(ticket.id) })
+      const out = applyStateRetention(this.store, { root: this.stateDir, now: Date.parse(this.now()), keepDays, held: this.splits.needed(id => ids.has(id)) })
       if (out.pruned) {
         this.d.logger.info('superagent: state retention: archived and removed %d ticket(s), %d trigger(s), %d decision(s), %d outbox row(s), %d thread(s) older than %d day(s) into %s', out.tickets, out.triggers, out.decisions, out.outbox, out.threads, keepDays, out.archives.join(', '))
         this.pruneSplits()
