@@ -2125,7 +2125,7 @@ function readsOnlyInput(filter: ResponseFilter, w: readonly string[]): boolean {
  * TERM, PAGER and GIT_PAGER, which the tool sets, and DSH_ names) is out, and so are names bash or these programs act on
  * when set: a locale name makes bash print the value it cannot use, a proxy name turns curl to the proxy.
  */
-const SHELL_NAMES = /^(?:HOME|PATH|USER|LOGNAME|SHELL|PWD|OLDPWD|TMPDIR|TZ|IFS|PS[0-4]|ENV|CDPATH|GLOBIGNORE|HIST\w*|HOSTFILE|MAIL\w*|OPTERR|OPTIND|TMOUT|FUNCNEST|COLUMNS|LINES|POSIXLY_CORRECT|TEXTDOMAIN(?:DIR)?|LANG|LANGUAGE|LC_\w+|NO_COLOR|TERM|PAGER|GIT_PAGER|(?:BASH|DSH_|CURL|SSL|XDG_|JQ_|GREP_|LD_|DYLD_)\w*)$|proxy/i
+const SHELL_NAMES = /^(?:HOME|PATH|USER|LOGNAME|SHELL|PWD|OLDPWD|TMPDIR|TZ|IFS|PS[0-4]|ENV|CDPATH|GLOBIGNORE|HIST\w*|HOSTFILE|MAIL\w*|OPTERR|OPTIND|TMOUT|FUNCNEST|COLUMNS|LINES|POSIXLY_CORRECT|TEXTDOMAIN(?:DIR)?|SHLVL|EXECIGNORE|LANG|LANGUAGE|LC_\w+|NO_COLOR|TERM|PAGER|GIT_PAGER|(?:BASH|DSH_|CURL|SSL|XDG_|JQ_|GREP_|LD_|DYLD_)\w*)$|proxy/i
 /**
  * #1474 (review of #1511, B1): whether bash runs `text` as {@link words} reads it, with nothing to expand but the `$` uses,
  * each in double quotes: no brace or pathname expansion (`{ } * ? [ ]` outside quotes), no backslash bash takes off (one
@@ -2194,15 +2194,18 @@ export interface CredentialSource { readonly source: string; readonly to: string
  * Each reading, request and filter is as bash runs it ({@link shellLiteral}; review of #1511 r2, B1, and r3, B1): its words
  * are the words bash gives the program, each use of the variable one word whose value bash puts in whole.
  * No backticks, process substitutions, heredocs, groups, functions, builtins or other statements, and no redirection but to
- * /dev/null; the rest of the command, its header values aside, touches no credential. `source` names the file and the key
- * names: an absolute path; one under ~ when bash takes the `~` for the home directory; a relative one joined to the call's
- * directory when that is absolute, else `rel:` and the path as written (review of #1511 r3, N6). `to` is the requests' origin;
+ * /dev/null; the rest of the command, its header values aside, touches no credential. `source` names the file and the greps
+ * that pick out its lines: the file as an absolute path; one under ~ when bash takes the `~` for the home directory; a
+ * relative one joined to the call's directory when that is absolute, else `rel:` and the path as written (review of #1511
+ * r3, N6). Each grep is its words as bash gives them, the file aside: `grep API_TOKEN` also picks out `GITHUB_API_TOKEN`
+ * and `API_TOKEN_OLD`, which `grep ^API_TOKEN=` does not, so they are two sources (r4, S1). `to` is the requests' origin;
  * `label` is how the card names the source. Anything else, a `run_code` program included, is undefined: the call is
  * judged as before.
  */
 export function credentialSource(tool: string, args: unknown, opts?: { readonly homeDir?: string; readonly env?: Readonly<Record<string, string | undefined>> }): CredentialSource | undefined {
   // The host's shell tool: the shape is what bash does, and another tool's command may run in another shell (review of #1511
-  // r3, N3).
+  // r3, N3). Each call is a fresh `bash -c`, the one-shot `dsh-tool-bash` the team presets install
+  // (src/superagent/presets.patch.yml): no function, exported name or directory of an earlier call reaches it (r4, N3).
   if (tool !== 'bash') return undefined
   try {
     const command = field(args, ['command', 'CommandLine'])
@@ -2226,7 +2229,7 @@ function commandSource(command: string, directory: string | undefined, homeDir: 
   if (body.includes('$')) return undefined
   // The reading: each stage a reader as written, one file in all and that a credential file of this session's, and the key
   // names its greps pick out.
-  const files: string[] = [], names = new Set<string>()
+  const files: string[] = [], names = new Set<string>(), greps: string[] = []
   const pick = (pattern: string): boolean => {
     if (!KEY_PATTERN.test(pattern)) return false
     for (const key of pattern.matchAll(/[A-Z][A-Z0-9_]*[A-Z0-9]/g)) names.add(key[0])
@@ -2240,23 +2243,28 @@ function commandSource(command: string, directory: string | undefined, homeDir: 
     const reader = SOURCE_READERS.get(w[0] ?? '')
     if (reader === undefined || split.targets.some(target => target !== '/dev/null')) return undefined
     let picked = false
+    const said = [w[0]!]
     for (let j = 1; j < w.length; j++) {
       const item = w[j]!
       if (reader.valued.has(item)) {
         const value = w[++j]
         if (value === undefined || (item === '-e' && !pick(value))) return undefined
         picked ||= item === '-e'
+        said.push(item, value)
         continue
       }
-      if (reader.flags.test(item)) continue
+      if (reader.flags.test(item)) { said.push(item); continue }
       if (reader.rest === 'sets') continue
-      if (reader.rest === 'pattern' && !picked) { if (!pick(item)) return undefined; picked = true; continue }
+      if (reader.rest === 'pattern' && !picked) { if (!pick(item)) return undefined; picked = true; said.push(item); continue }
       // An option is no file: grep reads `--file=.env` as its patterns' file (review of #1511 r3, N1). Bash takes a `~` that
       // opens the word for the home directory only when it is unquoted, and so is the text up to the first `/`: `~/"a/.env"`
-      // is, while `"~/a/.env"` and `~"/a/.env"` name a directory `~` in the call's directory (r3, B1).
-      if (item.startsWith('-') || (item.startsWith('~') && !/^~(?:\/|$)/.test(written[j]!)) || !matchesFile(item) || OTHER_SESSION.some(re => re.test(item))) return undefined
+      // is, while `"~/a/.env"` and `~"/a/.env"` name a directory `~` in the call's directory (r3, B1). Outside posix mode
+      // bash also takes one after the `=` of a word shaped like an assignment, and after a `:` in it (`X=~/.env`, `X=a:~/.env`),
+      // so a word with a `~` anywhere but at its start names no source (r4, B1).
+      if (item.startsWith('-') || (item.startsWith('~') && !/^~(?:\/|$)/.test(written[j]!)) || item.includes('~', 1) || !matchesFile(item) || OTHER_SESSION.some(re => re.test(item))) return undefined
       files.push(item)
     }
+    if (reader.rest === 'pattern') greps.push(said.join(' '))
   }
   if (files.length !== 1 || names.size === 0) return undefined
   const file = files[0]!
@@ -2325,6 +2333,5 @@ function commandSource(command: string, directory: string | undefined, homeDir: 
   if (requests === 0 || origins.size !== 1) return undefined
   // Nothing else touches a credential, carded or not: another header's literal secret, an output file in a protected place.
   if (credentialVerdict('bash', { command: recheck.join(' ; ') }).kinds.length > 0) return undefined
-  const keys = [...names].sort()
-  return { source: `file:${place}#${keys.join(',')}`, to: [...origins][0]!, label: `${place.replace(/^rel:/, '')}（${keys.join('、')}）` }
+  return { source: `file:${place}#${greps.join(' | ')}`, to: [...origins][0]!, label: `${place.replace(/^rel:/, '')}（${greps.join(' | ')}）` }
 }
