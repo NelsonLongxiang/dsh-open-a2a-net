@@ -991,11 +991,11 @@ export class SuperagentHost {
     try {
       // #1505: a split's parts stay whatever their age while its parent is in the document: the parent settles from them, and
       // its result, its ending receipt and the integration of its parts' deliverables read them after it ends. They go on the
-      // run after the parent's own. So do the parts of a split cleanup not released yet, while its parent or its request is
-      // there (#1510: a repeat of the split call needs the request, which can outlast the parent).
+      // run after the parent's own. So do the parts of a split cleanup not released yet, while its parent is there (#1510: a
+      // repeat of the split call after that settles the cleanup all the same).
       const ids = new Set<string>()
       this.store.tickets.forEach(ticket => { ids.add(ticket.id) })
-      const held = this.splits.needed(id => ids.has(id), id => this.store.triggers.atOf(id) !== undefined)
+      const held = this.splits.needed(id => ids.has(id))
       const out = applyStateRetention(this.store, { root: this.stateDir, now: Date.parse(this.now()), keepDays, held })
       if (out.pruned) {
         this.d.logger.info('superagent: state retention: archived and removed %d ticket(s), %d trigger(s), %d decision(s), %d outbox row(s), %d thread(s) older than %d day(s) into %s', out.tickets, out.triggers, out.decisions, out.outbox, out.threads, keepDays, out.archives.join(', '))
@@ -2177,6 +2177,8 @@ export class SuperagentHost {
       const reason = 'the split did not start: part preparation failed'
       for (const id of all) {
         const ticket = this.store.tickets.get(id)
+        // #1510: a part that left the team state with its parent was archived, so it had ended: nothing can run it.
+        if (ticket === undefined && this.store.tickets.get(parent) === undefined) continue
         if (ticket === undefined) throw Error('created part ticket is unavailable')
         if (ticket.ended === undefined) this.engine.stopTicket(id, reason)
         if (this.store.tickets.get(id)?.ended === undefined) throw Error('part stop was not confirmed')
@@ -2215,7 +2217,9 @@ export class SuperagentHost {
       : this.abandonParts(cleanup.parent, triggerId, cleanup.children, cleanup.triggers, cleanup.error)
     if (out.code === 'split-cleanup') return { ...out, ticket_id: cleanup.parent }
     this.releaseSplit(cleanup.parent)
-    return { ...out, error: out.error + '; the request was accepted as one ticket (' + cleanup.parent + ') instead', ticket_id: cleanup.parent }
+    // #1510: a retry after the parent left the team state finds a ticket that has ended; say so, so nobody looks for it.
+    const gone = this.store.tickets.get(cleanup.parent) === undefined ? ', which has ended and left the team state' : ''
+    return { ...out, error: out.error + '; the request was accepted as one ticket (' + cleanup.parent + ')' + gone + ' instead', ticket_id: cleanup.parent }
   }
   /** A split that failed after its parent was accepted: the parent runs as an ordinary ticket after all. */
   releaseSplit(parentId: string): void {

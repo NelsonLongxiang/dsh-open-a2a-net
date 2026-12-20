@@ -84,16 +84,15 @@ export class SplitBook {
   /**
    * #1505: the tickets this book still needs from the team state, so retention keeps them whatever their age: the parts of
    * a split whose parent is still there (`kept`: the parent settles from them, and what is sent and integrated for it after
-   * it ends reads them), and the parts of a cleanup not released yet, while its parent or its request is still there
-   * (`liveTrigger`, #1510): a repeat of the split call, which needs the request, stops and checks each one (#1008), and the
-   * request can outlast its parent (a decision on a busy thread keeps it). Once both have left, no repeat reaches the cleanup.
+   * it ends reads them), and the parts of a cleanup not released yet, while its parent is still there too (a repeat of the
+   * split call stops and checks each one, #1008). They go with the parent: the request can name them (a workbench request's
+   * channel is its own id), so holding them for the request would hold both for good. A repeat after they left settles the
+   * cleanup all the same (`abandonParts`, #1510), and one nothing reaches any more is settled by the host ({@link unreachable}).
    */
-  needed(kept: (ticketId: string) => boolean, liveTrigger: (triggerId: string) => boolean): Set<string> {
+  needed(kept: (ticketId: string) => boolean): Set<string> {
     const out = new Set<string>()
     for (const [parent, record] of Object.entries(this.parents)) if (kept(parent)) for (const child of record.children) out.add(child)
-    for (const [triggerId, entry] of Object.entries(this.cleanups)) {
-      if (entry.released !== true && (kept(entry.parent) || liveTrigger(triggerId))) for (const id of entry.children) out.add(id)
-    }
+    for (const entry of Object.values(this.cleanups)) if (entry.released !== true && kept(entry.parent)) for (const id of entry.children) out.add(id)
     return out
   }
 
