@@ -9,9 +9,9 @@
  * #895 (owner ruling 2026-11-26): every hit is still recorded, but only three things raise the owner's P1 card — a call
  * whose actual target is a protected credential file and that reads, sends or copies it; an actual request that carries an
  * Authorization or x-api-key header; and reading another session's token or credential files. A name that only appears in
- * a search term, a description or a note is recorded and nothing more, and the body of a write or an edit is not looked at
- * (#1474). `credentialVerdict`
- * says which kinds are which; a shape it cannot read with confidence falls back to the old behaviour (a card).
+ * a search term, a description or a note is recorded and nothing more, and a write or an edit with a target is judged by
+ * that target alone, not its body (#1474). `credentialVerdict` says which kinds are which; a shape it cannot read with
+ * confidence falls back to the old behaviour (a card).
  *
  * A command or a program longer than {@link ANALYSIS_CAP} is not analyzed: it counts as every kind and raises a card,
  * one for each text.
@@ -1907,11 +1907,82 @@ function sendsBy(program: string, known: boolean, rest: readonly string[], opera
 }
 
 /**
+ * #1474: the ids the audit keeps for one tool call: `traceRef`, the call's own id, and for a call a `run_code` program
+ * dispatches, `rootRef`, the program's call id. A root call's root is the call itself, so it has no `rootRef`.
+ */
+export function auditCallRefs(exec: { readonly callId?: unknown; readonly rootCallId?: unknown }): { traceRef?: string; rootRef?: string } {
+  const traceRef = typeof exec.callId === 'string' && exec.callId !== '' ? exec.callId : undefined
+  const rootRef = typeof exec.rootCallId === 'string' && exec.rootCallId !== '' && exec.rootCallId !== traceRef ? exec.rootCallId : undefined
+  return { ...(traceRef !== undefined ? { traceRef } : {}), ...(rootRef !== undefined ? { rootRef } : {}) }
+}
+
+/** The tools whose whole access is the one file they name. */
+const FILE_TOOLS: ReadonlySet<string> = new Set(['read', 'read_image', 'write', 'edit', 'Read', 'Write', 'Edit', 'read_file', 'write_file', 'edit_file', 'view_file'])
+
+/**
+ * #1474: what a call runs or opens, as the program that dispatches it would spell it: a shell command, or a file tool's
+ * file. A command run in a directory the call names has none: the directory is part of what it opens, and the program
+ * may choose it at run time.
+ */
+export function callTarget(tool: string, args: unknown): string | undefined {
+  if (SHELL_TOOLS.has(tool)) return field(args, ['workdir', 'cwd', 'Cwd']) !== undefined ? undefined : field(args, ['command', 'CommandLine'])
+  return FILE_TOOLS.has(tool) ? field(args, FILE_TARGET_FIELDS) : undefined
+}
+
+/** A template literal with no substitution. */
+const TEMPLATE_LITERAL = /`(?:[^`\\$]|\\[^]|\$(?!\{))*`/
+/** A string literal in program text: '…' or "…" on one line, or a template literal with no substitution. */
+const PROGRAM_LITERAL = new RegExp(`${QUOTED}|${TEMPLATE_LITERAL.source}`, 'g')
+
+/**
+ * #1474: the string literals of a `run_code` program that name a protected place or carry a credential header, as the
+ * program would pass them on. A command or a file a dispatched call names is in the program's card only when it is one
+ * of these; one the program builds at run time is not, and its call is judged on its own. A literal with an escape that
+ * cannot be read back is left out.
+ */
+export function programLiterals(args: unknown): string[] {
+  const code = field(args, ['code'])
+  if (code === undefined) return []
+  const out = new Set<string>()
+  for (const m of code.matchAll(PROGRAM_LITERAL)) {
+    const literal = unquoteLiteral(m[0])
+    if (literal !== undefined && literal !== '' && credentialAccess({ command: literal }).length > 0) out.add(literal)
+  }
+  return [...out]
+}
+
+/** #1474: how many different calls counted with a program its card lists; a further different call is judged on its own. */
+export const PROGRAM_CALLS_SHOWN = 5
+const PROGRAM_CALLS_HEAD = `\n程序内的调用（各自的命令预览，已遮蔽；相同的只列一次，列满 ${String(PROGRAM_CALLS_SHOWN)} 条后，新的调用各自出卡）：`
+/** The repeat tally a decided credential card carries as its last line (see the 24-hour repeat). */
+const REPEAT_TALLY = /\n已重复 \d+ 次；[^\n]*$/
+
+/**
+ * #1474: a program card's words with one more call the program dispatched, in that call's own preview, so the card shows
+ * what each call counted with it ran or opened, whatever the program's own preview reaches. A call already listed is not
+ * listed again. Once {@link PROGRAM_CALLS_SHOWN} calls are listed there is no room for another, and the answer is
+ * undefined: that call is not counted with the program but judged on its own, so nothing counted ever leaves the card.
+ * A repeat tally stays the last line.
+ */
+export function withProgramCall(reason: string | undefined, call: string): string | undefined {
+  const whole = reason ?? ''
+  const tally = REPEAT_TALLY.exec(whole)?.[0] ?? ''
+  const text = whole.slice(0, whole.length - tally.length)
+  const at = text.indexOf(PROGRAM_CALLS_HEAD)
+  const listed = at < 0 ? [] : text.slice(at + PROGRAM_CALLS_HEAD.length).split('\n').filter(line => line.startsWith('· '))
+  const line = `· ${call.replace(/\s+/g, ' ').trim()}`
+  if (listed.includes(line)) return whole
+  if (listed.length >= PROGRAM_CALLS_SHOWN) return undefined
+  return `${at < 0 ? text : text.slice(0, at)}${PROGRAM_CALLS_HEAD}${[...listed, line].map(row => `\n${row}`).join('')}${tally}`
+}
+
+/**
  * Whether a call puts anything on another machine: a shell command that runs a program that sends (a request, a copy to
  * another machine, a connection, a push), or a program that reaches the network. A command that cannot be walked, or whose
  * program is not known until the shell has expanded it, or that runs a script that cannot be seen, counts, since what it does
  * is not known. It says nothing of what is sent; see {@link sendsProtected}.
  */
+
 export function sendsOutward(tool: string, args: unknown): boolean {
   // #1474: a write or an edit with a target writes that file and puts nothing on another machine; its body is not run.
   if (WRITE_TOOLS.has(tool) && field(args, FILE_TARGET_FIELDS) !== undefined) return false

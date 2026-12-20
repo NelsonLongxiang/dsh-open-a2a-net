@@ -3,7 +3,7 @@
   "sourceCommit": "21a5119",
   "scope": "Committed source only; no deployment inference",
   "sources": {
-    "src/index.ts": "0667039d36132f90557bd4889e92b0da565bf948dc5e808c0d6c518ec65f8ec5",
+    "src/index.ts": "2caaa81e98b41edb94c7a33ea7b0fe691eb3478bc9519790c45e028bdaed1d3d",
     "src/faces/admin.ts": "900956c35dad6d36ee2c9e0c34d6df1ef41966f4482075e7f5e575fdd73c0b53",
     "src/canvas-store.ts": "9dad5ac587712dd19d909e0950482cfa0248aae84ba037d78f9043d3183a77c0",
     "src/peer-store.ts": "71c914eaf00d18c37e694d3546cdc2a867a102af9eabfcf8e58340ea998ab62a",
@@ -51,7 +51,7 @@
     {
       "page": "p1-arch",
       "cell": "b1",
-      "ref": "src/index.ts:823",
+      "ref": "src/index.ts:824",
       "expect": "const peerAdmissible = (url: string): boolean => {"
     },
     {
@@ -69,7 +69,7 @@
     {
       "page": "p1-arch",
       "cell": "b4",
-      "ref": "src/index.ts:2195",
+      "ref": "src/index.ts:2196",
       "expect": "function exposureDescription(description: string): string | undefined {"
     },
     {
@@ -105,7 +105,7 @@
     {
       "page": "p1-arch",
       "cell": "c1",
-      "ref": "src/index.ts:2903",
+      "ref": "src/index.ts:2904",
       "expect": "path: '/.well-known/agent-card.json',"
     },
     {
@@ -153,13 +153,13 @@
     {
       "page": "p1-arch",
       "cell": "d1",
-      "ref": "src/index.ts:808",
+      "ref": "src/index.ts:809",
       "expect": "const peerStore = new PeerStore(config.peers, join(home, 'a2a', 'peers.json'))"
     },
     {
       "page": "p1-arch",
       "cell": "d2",
-      "ref": "src/index.ts:976",
+      "ref": "src/index.ts:977",
       "expect": "const joinedSessions = new JoinedSessions(join(home, 'a2a', 'joined.json'))"
     },
     {
@@ -171,19 +171,19 @@
     {
       "page": "p1-arch",
       "cell": "d4",
-      "ref": "src/index.ts:985",
+      "ref": "src/index.ts:986",
       "expect": "const exposureStore = new ExposureStore(join(home, 'a2a', 'exposure.json'))"
     },
     {
       "page": "p1-arch",
       "cell": "d5",
-      "ref": "src/index.ts:1068",
+      "ref": "src/index.ts:1069",
       "expect": "const taskLedger = new TaskLedger(join(home, 'a2a', 'tasks.json'), { staleTtlMs: config.taskStaleTtlMs, warn: message => logger.warn(message) })"
     },
     {
       "page": "p1-arch",
       "cell": "d6",
-      "ref": "src/index.ts:1267",
+      "ref": "src/index.ts:1268",
       "expect": "const idempotencyStore = new IdempotencyStore(join(home, 'a2a', 'idempotency.json'))"
     },
     {
@@ -207,7 +207,7 @@
     {
       "page": "p1-arch",
       "cell": "d9",
-      "ref": "src/index.ts:1001",
+      "ref": "src/index.ts:1002",
       "expect": "const cliDeposits = new CliDepositStore(join(home, 'a2a', 'cli-deposits.json'))"
     },
     {
@@ -273,7 +273,7 @@
     {
       "page": "p1-arch",
       "cell": "f2",
-      "ref": "src/index.ts:1588",
+      "ref": "src/index.ts:1589",
       "expect": "const wakeColdTeam = (team: string, skipId?: string): ColdWake => {"
     },
     {
@@ -291,7 +291,7 @@
     {
       "page": "p1-arch",
       "cell": "f4",
-      "ref": "src/index.ts:1588",
+      "ref": "src/index.ts:1589",
       "expect": "const wakeColdTeam = (team: string, skipId?: string): ColdWake => {"
     },
     {
@@ -303,7 +303,7 @@
     {
       "page": "p1-arch",
       "cell": "c6",
-      "ref": "src/index.ts:2768",
+      "ref": "src/index.ts:2769",
       "expect": "registerAdminFaces(webServer, {"
     },
     {
