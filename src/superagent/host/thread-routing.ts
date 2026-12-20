@@ -61,6 +61,8 @@ export class ThreadRoutedEngine extends Engine {
    * strength or basis, so the gate is not asked for an Eval that holds the Trigger; one only queued is decided through the
    * gate, which may refuse it. An Eval under an older Policy is narrowed too, so the `unavailable` record `decide` makes for
    * it names only this Trigger: it goes back on the Thread ahead of the others, and the next call, after a pass, ignores it.
+   * The decision's audit says the host made it (#1555): an inferred candidate's ignore without one reads as taken from its
+   * card (`ignoredFromCard`).
    */
   ignoreRequest(triggerId: string, reason: string): Decision {
     return this.threadStore.atomic(() => {
@@ -73,7 +75,7 @@ export class ThreadRoutedEngine extends Engine {
         thread.evaluating = { ...evaluation, triggerIds: [triggerId], primary: triggerId, actor: trigger.actor }
         this.threadStore.threads.save(thread)
       }
-      return this.decide(triggerId, { kind: 'ignore', reason })
+      return this.decide(triggerId, { kind: 'ignore', reason, audit: { by: 'host' } })
     })
   }
 
