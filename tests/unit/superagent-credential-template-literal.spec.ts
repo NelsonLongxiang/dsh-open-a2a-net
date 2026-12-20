@@ -4,7 +4,10 @@
  * dedup; one with `${…}` names its path only at run time and stays unresolved. All paths are synthetic.
  */
 import { describe, expect, it } from 'vitest'
-import { credentialVerdict } from '../../src/superagent/host/credential-audit.ts'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { cleanupBeforeTempDirs, mkdtempSync } from '../temp-dirs.ts'
+import { auditCallRefs, credentialVerdict } from '../../src/superagent/host/credential-audit.ts'
 
 const opts = { homeDir: '/home/u' }
 
@@ -48,5 +51,42 @@ describe('a template literal names a file like a quoted string (#1500)', () => {
   })
   it('reads a template literal in the code of node -e as well', () => {
     expect(credentialVerdict('bash', { command: "node -e 'require(\"fs\").readFileSync(`/home/u/.ssh/id_rsa`, \"utf8\")'" }, opts).paths).toEqual({ 'credential-file': ['/home/u/.ssh/id_rsa'] })
+  })
+})
+
+
+describe('a template or quoted command beside another file never leaves that file out (review of 06e5d7cb)', () => {
+  const KEY = "require('fs').readFileSync('/home/u/.ssh/id_rsa')\n"
+  const filePaths = (code: string): string[] | undefined => credentialVerdict('run_code', { code }, opts).paths?.['credential-file']
+  it('keeps backticks paired after a template with ${…} and code after it (M2)', () => {
+    const code = "const fs = require('fs')\nconst script = `\ncd ${dir}\nls\n`\nconst key = fs.readFileSync('/home/u/.ssh/id_rsa', 'utf8')\nconsole.log(`len ${key.length}`)"
+    expect(filePaths(code)).toEqual(['/home/u/.ssh/id_rsa'])
+    expect(filePaths("const page = `<p>${name}</p>`\nrequire('fs').readFileSync(`/home/u/.ssh/id_rsa`)")).toEqual(['/home/u/.ssh/id_rsa'])
+  })
+  it.each([
+    ['a substitution in a template', "require('child_process').execSync(`echo $(cat /srv/app/api.token)`)"],
+    ['a command list in a template', "require('child_process').execSync(`cat /etc/app/server.key; echo done`)"],
+    ['an export in a template', 'const s = `export T=$(cat ~/.config/app/api.token)`'],
+    ['a pipe in a quoted string', "require('child_process').execSync('cat /etc/app/server.key|base64')"],
+  ])('leaves the file unresolved in %s, so the program is not deduped onto the other file\'s card (M1, S2)', (_case, extra) => {
+    const verdict = credentialVerdict('run_code', { code: KEY + extra }, opts)
+    expect(verdict.card).toEqual(['credential-file'])
+    expect(verdict.paths?.['credential-file'] ?? []).toEqual([])
+  })
+  it('raises a card for a second program that reads a new file inside a template command (M1)', async () => {
+    const { SuperagentHost } = await import('../../src/superagent/host/index.ts')
+    let clock = Date.parse('2026-12-20T00:00:00.000Z')
+    const h = new SuperagentHost({ canvasTeam: (name: string) => name === 'team' ? { local: ['session-m'], remote: [] } : undefined,
+      home: mkdtempSync(join(tmpdir(), 'sa-cred-template-')), logger: { info: () => {}, warn: () => {} }, deliverToSession: () => true, interval: () => () => {},
+      now: () => new Date(clock).toISOString(), sessionName: (id: string) => id } as never)
+    cleanupBeforeTempDirs(() => h.stop())
+    h.saveSettings({ canvas: 'team', router: 'session-m' }, () => true)
+    const run = (id: string, code: string): void => { h.auditCall('session-m', 'member', 'run_code', { code }, auditCallRefs({ callId: id, rootCallId: id })) }
+    const cards = (): unknown[] => h.decisionCards().filter((c: { by: string }) => c.by === 'credential:session-m')
+    run('call-1', "require('fs').readFileSync('/srv/u/.ssh/id_rsa')")
+    expect(cards()).toHaveLength(1)
+    clock += 11 * 60_000
+    run('call-2', "require('fs').readFileSync('/srv/u/.ssh/id_rsa')\nrequire('child_process').execSync(`echo $(cat /srv/app/api.token)`)")
+    expect(cards()).toHaveLength(2)
   })
 })

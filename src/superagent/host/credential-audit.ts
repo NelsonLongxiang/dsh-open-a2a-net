@@ -647,8 +647,11 @@ function dedupPathOf(raw: string, homeDir: string): string | undefined {
 
 /** Free-text tokens: a double- or single-quoted span, or a bare word. */
 const TEXT_TOKENS = /"(?<dq>(?:[^"\\]|\\.)*)"|'(?<sq>[^']*)'|(?<bare>[^\s"'<>|;()]+)/g
-/** In program text a template literal with no `${…}` is a quoted span too (#1500; the form of TEMPLATE_LITERAL, #1497). */
-const CODE_TOKENS = /"(?<dq>(?:[^"\\]|\\.)*)"|'(?<sq>[^']*)'|`(?<tl>(?:[^`\\$]|\\[^]|\$(?!\{))*)`|(?<bare>[^\s"'<>|;()]+)/g
+/**
+ * In program text a template literal is a quoted span too (#1500), `${…}` and all, so its backticks stay paired with each
+ * other; a path in one with `${…}` is named only at run time and stays unresolved (dedupPathOf; review of 06e5d7cb, M2).
+ */
+const CODE_TOKENS = /"(?<dq>(?:[^"\\]|\\.)*)"|'(?<sq>[^']*)'|`(?<tl>(?:[^`\\]|\\[^])*)`|(?<bare>[^\s"'<>|;()]+)/g
 
 /**
  * Extract unambiguous absolute/`~` paths matching `kind` from free text (preserving quoted paths with spaces).
@@ -666,7 +669,10 @@ function inspectPathsInText(text: string, kind: CredentialKind, homeDir: string,
   for (const m of text.matchAll(code ? CODE_TOKENS : TEXT_TOKENS)) {
     const bare = m.groups?.['bare']
     const whole = (m.groups?.['dq'] ?? m.groups?.['sq'] ?? m.groups?.['tl'] ?? bare ?? '').trim()
-    if (whole === '' || !match(whole)) continue
+    if (whole === '') continue
+    // A quoted span or a template can hold a command (`cat /etc/app/server.key; echo done`) whose file name ends at a shell
+    // separator, where the file rules see no end: the span then names a file it cannot resolve (review of 06e5d7cb, M1, S2).
+    if (!match(whole)) { if (bare === undefined && match(whole.replace(/[<>|;()]/g, ' '))) unresolved = true; continue }
     const eqVal = bare !== undefined && /^[A-Za-z0-9_-]+=/.test(whole) ? whole.slice(whole.indexOf('=') + 1) : whole
     const candidate = match(eqVal) ? eqVal : whole
     const key = dedupPathOf(candidate, homeDir)
