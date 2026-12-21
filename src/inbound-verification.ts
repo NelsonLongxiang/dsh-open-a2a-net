@@ -4,7 +4,8 @@ import type { Admission } from './task-auth.ts'
 import { ORIGIN_CLAIM_VERIFY_MS, type OriginClaimVerdict } from './origin-claim.ts'
 export const WIRE_ERROR_INBOUND_VERIFICATION = -32011
 export function hasOriginClaimFields(req: Pick<IncomingMessage,'headers'>): boolean {
-  return Object.keys(req.headers).some(name=>name.toLowerCase().startsWith('x-a2a-caller')||name.toLowerCase()==='x-a2a-body-sha256')
+  // #1477 3b-3b-ii-a: a relay header counts too, so a request through a relay is always decided by its relayed claim.
+  return Object.keys(req.headers).some(name=>name.toLowerCase().startsWith('x-a2a-caller')||name.toLowerCase()==='x-a2a-body-sha256'||name.toLowerCase().startsWith('x-a2a-relay'))
 }
 export async function completeInboundVerification(work:()=>Promise<OriginClaimVerdict>,timeoutMs=ORIGIN_CLAIM_VERIFY_MS):Promise<OriginClaimVerdict>{
   let timer:ReturnType<typeof setTimeout>|undefined

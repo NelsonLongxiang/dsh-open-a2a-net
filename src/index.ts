@@ -211,10 +211,11 @@ import { registerFileFaces } from './faces/files.ts'
 import { registerNetDoctorFaces } from './faces/net-doctor.ts'
 import { registerPairFaces } from './faces/pair.ts'
 import { pairingIn, registerRelayGrantFace } from './faces/relay-grant.ts'
+import { registerRelayForwardFace, type RelayForwardCounts } from './faces/relay-forward.ts'
 import { registerRelayResultFace, type RelayResultCounts } from './faces/relay-result.ts'
 import { PairedPeers } from './paired-peers.ts'
 import { PairedTrust } from './paired-trust.ts'
-import { PinnedKeyVerifier, pinnedClaim } from './pinned-verify.ts'
+import { PinnedKeyVerifier, pinnedClaim, warmCardFor } from './pinned-verify.ts'
 import { RelayGrants } from './relay-grants.ts'
 import { relayedClaim, type RelayedClaimRefusal } from './relay-hop-check.ts'
 import { networkDeps } from './superagent/host/staffing-wiring.ts'
@@ -2863,6 +2864,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
         get pairedPinCounts() { return pairedPinCounts },
         get relayResultCounts() { return relayResultCounts },
         get relayHopCounts() { return relayHopCounts },
+        get relayForwardCounts() { return relayForwardCounts },
         get ownCardUrl() { return ownCardUrl }, ownCanvasFingerprint,
         get ownerSeatNames() { return ownerSeatNames },
         set ownerSeatNames(v) { ownerSeatNames = v },
@@ -4513,6 +4515,8 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
   const relayResultCounts: RelayResultCounts = { settled: 0, replay: 0, conflict: 0, refused: 0, late: 0 }
   // #1477 3b-3b: requests through a relay taken here, and refused by why (the caller is told only `relay-hop`).
   const relayHopCounts: { taken: number; refused: Partial<Record<RelayedClaimRefusal, number>> } = { taken: 0, refused: {} }
+  // #1477 3b-3b-ii-a: requests this host forwarded as the relay, and refused by why.
+  const relayForwardCounts: RelayForwardCounts = { forwarded: 0, refused: {} }
   const relayHopGrants = new RelayGrants(join(home, 'a2a', 'relay-grants.json'), pairingIn(pairedPeersBook))
   const pinnedVerifier = new PinnedKeyVerifier({ read: () => (config.originClaimPinnedKeys === true ? 'on' : 'off') }, {
     verified: () => { pairedPinCounts.verified += 1 },
@@ -5402,6 +5406,17 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
         return taskLedger.outboundStanding(taskId) === 'archived'
       },
       counts: relayResultCounts, logger,
+    })
+    // #1477 3b-3b-ii-a: this host as the relay. A's request to B under a grant this host's owner approved, checked on the
+    // pinned path as B will check it (the warm card's key included), and sent on with this host's proof for the hop.
+    registerRelayForwardFace(webServer, {
+      ctx, relayGrantsPath: join(home, 'a2a', 'relay-grants.json'), pairedPeersPath,
+      verifyClaim: input => {
+        const warm = warmCardFor(cardCache, input.callerUrl, input.now, config.cardCacheTtlMs)
+        return pinnedVerifier.verify({ ...input, ...(warm !== undefined ? { cachedCardKey: warm.publicKey } : {}) }, pairedTrust)
+      },
+      card: baseUrl => cachedCardFetch(baseUrl),
+      privateKey: nodePrivateKey, counts: relayForwardCounts, logger,
     })
     registerFileFaces(webServer, { ctx, config, blobStore, ownOrigin: () => originOf(ownCardUrl), canvasStore, verifyOriginClaim, peerKeyAdmits, controlRoute, recordActivity })
   })

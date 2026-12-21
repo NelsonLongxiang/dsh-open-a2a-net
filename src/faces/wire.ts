@@ -37,6 +37,7 @@ import { AdmittedBookkeepingError, ADMITTED_BOOKKEEPING_NOTE } from '../admitted
 import { capacityRefusalOf, capacityRefusalNote, type CapacityRefusal } from '../task-delivery-capacity.ts'
 import { isRootOriginUrl, type OriginClaimVerdict } from '../origin-claim.ts'
 import { hasOriginClaimFields, completeInboundVerification, verifiedInboundAdmission, WIRE_ERROR_INBOUND_VERIFICATION } from '../inbound-verification.ts'
+import { carriesRelayHeader } from '../relay-hop.ts'
 import type { VerifiedUnadmittedInput } from '../verified-unadmitted.ts'
 import type { Config } from '../index.ts'
 import { withResponseFields } from '../response-fields.ts'
@@ -782,7 +783,9 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
           // routes demanded the key, making it decorative for delivery.
           // Empty-key deployments keep the documented open posture.
           // #317: a link key admits only its own verified, body-bound peer.
-          if (!await peerKeyAdmits(req, rawBody)) {
+          // #1477 3b-3b-ii-a: a relay forwards no key. A request through a relay is decided by its relayed claim below,
+          // as on a host without an apiKey: B's owner confirmed the grant, and A's and R's keys are pinned here.
+          if (!carriesRelayHeader(req.rawHeaders) && !await peerKeyAdmits(req, rawBody)) {
             const payload = JSON.stringify({ error: 'unauthorized: X-API-Key required on the delivery face (apiKey is configured)', code: -32000, next: wireFaceRefusalNext('unauthorized') })
             res.writeHead(401, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
             res.end(payload)

@@ -59,7 +59,8 @@ export type RelayHopRefusal = 'none' | 'input'
 
 const decimal = (text: string): boolean => DECIMAL_RE.test(text) && Number.isSafeInteger(Number(text))
 
-const carriesRelayHeader = (rawHeaders: readonly string[]): boolean =>
+/** The request carries an `x-a2a-relay…` header: it came through a relay, or says it did. */
+export const carriesRelayHeader = (rawHeaders: readonly string[]): boolean =>
   rawHeaders.some((text, i) => i % 2 === 0 && text.toLowerCase().startsWith(RELAY_PREFIX))
 
 /**
