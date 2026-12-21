@@ -1,11 +1,11 @@
 // @vitest-environment node
 /** #1477 3b-5: the relay's offer of a grant pair — the frozen vector of docs/design/1477-relay-first-contact.md §8. */
-import { createPrivateKey, createPublicKey } from 'node:crypto'
+import { createPrivateKey, createPublicKey, sign } from 'node:crypto'
 import { describe, expect, it } from 'vitest'
 import { encodePublicKey } from '../../src/card.ts'
 import { verifiesUnder } from '../../src/origin-claim.ts'
 import { hostKeyFingerprint } from '../../src/pair-intake.ts'
-import { relayOfferGrant, relayOfferText, signRelayOffer, type RelayOfferFields } from '../../src/relay-offer.ts'
+import { readRelayOffer, readRelayOfferHeader, relayOfferGrant, relayOfferHeader, relayOfferText, signRelayOffer, type RelayOfferFields } from '../../src/relay-offer.ts'
 import type { RelayGrant } from '../../src/relay-grants.ts'
 
 // The frozen vector (design §8), computed with plain Node crypto: Ed25519 signatures are deterministic. R's key is the one
@@ -55,5 +55,37 @@ describe('#1477 3b-5 relay offer (design §8)', () => {
       review: { by: 'browser-owner', at: PERIOD[0] }, revokedAt: null,
     } as unknown as RelayGrant
     expect(relayOfferGrant(row)).toEqual(FIELDS.grant)
+  })
+
+  it('reads an offer under R\'s key as its very text says; another key, a changed text or a text that is not an offer reads as nothing', () => {
+    expect(readRelayOffer({ text: TEXT, signature: SIGNATURE }, RELAY_PUBLIC)).toEqual(FIELDS)
+    const source = encodePublicKey(createPublicKey(keyFrom(0x40)))
+    expect(readRelayOffer({ text: TEXT, signature: SIGNATURE }, source)).toBeUndefined()
+    expect(readRelayOffer({ text: TEXT.replace('"3"', '"4"'), signature: SIGNATURE }, RELAY_PUBLIC)).toBeUndefined()
+    for (const offer of [undefined, null, 'x', { text: TEXT }, { signature: SIGNATURE }]) expect(readRelayOffer(offer, RELAY_PUBLIC)).toBeUndefined()
+    // Signed by R, yet not an offer: another tag, a cell short, a generation or a time that is not a decimal string.
+    const cells = JSON.parse(TEXT) as unknown[]
+    const signed = (text: string) => ({ text, signature: sign(undefined, Buffer.from(text, 'utf8'), RELAY).toString('base64') })
+    expect(readRelayOffer(signed(TEXT), RELAY_PUBLIC)).toEqual(FIELDS)
+    const bad = [
+      ['a2a-relay-offer/2', ...cells.slice(1)], cells.slice(0, 8), [...cells.slice(0, 2), '01766275200000', ...cells.slice(3)],
+      ...[1, 2, 3, 4, 5, 6, 7, 8].map(at => cells.map((cell, i) => (i === at ? 7 : cell))),
+      [...cells.slice(0, 3), ['grant_00000000000000c3', 3, ['direct'], ...PERIOD], ...cells.slice(4)],
+      [...cells.slice(0, 3), ['grant_00000000000000c3', '03', ['direct'], ...PERIOD], ...cells.slice(4)],
+      [...cells.slice(0, 5), 7, ...cells.slice(6)],
+    ]
+    for (const changed of bad) expect(readRelayOffer(signed(JSON.stringify(changed)), RELAY_PUBLIC), JSON.stringify(changed).slice(0, 60)).toBeUndefined()
+    expect(readRelayOffer(signed('not json'), RELAY_PUBLIC)).toBeUndefined()
+  })
+
+  it('carries an offer in one header, standard base64 of the JSON text of `{ text, signature }`, and reads it back', () => {
+    const offer = { text: TEXT, signature: SIGNATURE }
+    const header = relayOfferHeader(offer)
+    expect(Buffer.from(header, 'base64').toString('utf8')).toBe(JSON.stringify(offer))
+    expect(readRelayOfferHeader(header)).toEqual(offer)
+    const b64 = (text: string) => Buffer.from(text, 'utf8').toString('base64')
+    for (const value of [undefined, '', 'not base64!', `${header.slice(0, 8)}\n${header.slice(8)}`, `${header.slice(0, 8)}-_${header.slice(10)}`, header.slice(0, -1), b64('[]'), b64('"x"'), b64('{"text":1,"signature":"s"}'), b64('{"text":"t"}')]) {
+      expect(readRelayOfferHeader(value), String(value).slice(0, 20)).toBeUndefined()
+    }
   })
 })

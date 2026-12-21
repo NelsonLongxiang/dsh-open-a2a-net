@@ -8,10 +8,12 @@
  * (src/relay-hop.ts). The key fingerprints are the ones the grant pins, and the addresses are the ones R holds for those
  * two pairings. The host that receives an offer checks the signature under the key it pinned for R and reads the very text
  * it was given: nothing is serialized again. Frozen vector: docs/design/1477-relay-first-contact.md §8. R hands B the offer
- * for the grant a proposal goes under in one header (§4.2): `relayOfferHeader`.
+ * for the grant a proposal goes under in one header (§4.2): `relayOfferHeader`. A host reads an offer with `readRelayOffer`,
+ * a header's value with `readRelayOfferHeader` first.
  * @module @nelsonlongxiang/dsh-open-a2a-net/relay-offer
  */
 import { sign as edSign, type KeyObject } from 'node:crypto'
+import { verifiesUnder } from './origin-claim.ts'
 import type { RelayGrant } from './relay-grants.ts'
 
 export const RELAY_OFFER_TAG = 'a2a-relay-offer/1'
@@ -73,4 +75,44 @@ export function relayOfferText(f: RelayOfferFields): string {
 export function signRelayOffer(f: RelayOfferFields, privateKey: KeyObject): RelayOffer {
   const text = relayOfferText(f)
   return { text, signature: edSign(undefined, Buffer.from(text, 'utf8'), privateKey).toString('base64') }
+}
+
+const DECIMAL = /^(?:0|[1-9][0-9]*)$/
+const STANDARD_BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/
+const isGrantCell = (cell: unknown): cell is RelayOfferGrant =>
+  Array.isArray(cell) && cell.length === 5 && typeof cell[0] === 'string' && typeof cell[1] === 'string' && DECIMAL.test(cell[1])
+  && Array.isArray(cell[2]) && cell[2].every(face => typeof face === 'string') && typeof cell[3] === 'string' && typeof cell[4] === 'string'
+
+/**
+ * Read an offer R handed over (§8): R's signature over the very text, under the key this host pinned for R, then the text.
+ * The host reads the text it was given; nothing is serialized again.
+ * @param offer as handed over: an item of the offers list, or what `readRelayOfferHeader` read
+ * @param relayPublicKey R's key as this host pinned it, SPKI DER in base64
+ * @returns what the offer says; undefined when the signature does not hold or the text is not an offer
+ */
+export function readRelayOffer(offer: unknown, relayPublicKey: string): RelayOfferFields | undefined {
+  if (typeof offer !== 'object' || offer === null) return undefined
+  const { text, signature } = offer as { readonly text?: unknown; readonly signature?: unknown }
+  if (typeof text !== 'string' || typeof signature !== 'string' || !verifiesUnder(relayPublicKey, text, signature)) return undefined
+  let cells: unknown
+  try { cells = JSON.parse(text) } catch { return undefined }
+  if (!Array.isArray(cells) || cells.length !== 9 || cells[0] !== RELAY_OFFER_TAG) return undefined
+  const [, relayKeyFp, ts, grant, reverse, sourceKeyFp, sourceUrl, targetKeyFp, targetUrl] = cells as unknown[]
+  if (typeof relayKeyFp !== 'string' || typeof ts !== 'string' || !DECIMAL.test(ts) || !isGrantCell(grant) || !isGrantCell(reverse)) return undefined
+  if (typeof sourceKeyFp !== 'string' || typeof sourceUrl !== 'string' || typeof targetKeyFp !== 'string' || typeof targetUrl !== 'string') return undefined
+  return { relayKeyFp, ts, grant, reverse, sourceKeyFp, sourceUrl, targetKeyFp, targetUrl }
+}
+
+/**
+ * The offer a proposal's header carries (§4.2), before its signature is checked.
+ * @param value the header's value
+ * @returns `{ text, signature }`; undefined when the value is not standard base64 of the JSON text of such an object
+ */
+export function readRelayOfferHeader(value: unknown): RelayOffer | undefined {
+  if (typeof value !== 'string' || !STANDARD_BASE64.test(value)) return undefined
+  let parsed: unknown
+  try { parsed = JSON.parse(Buffer.from(value, 'base64').toString('utf8')) } catch { return undefined }
+  if (typeof parsed !== 'object' || parsed === null) return undefined
+  const { text, signature } = parsed as { readonly text?: unknown; readonly signature?: unknown }
+  return typeof text === 'string' && typeof signature === 'string' ? { text, signature } : undefined
 }

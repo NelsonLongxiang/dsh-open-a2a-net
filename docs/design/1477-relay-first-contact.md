@@ -57,7 +57,7 @@ A、B 两台主机互相连不上，各自都和 R 配过对、复核过；R 是
   - `card` 是 A 自己的自签名片，只放签过名的字段（`name`、`session`、`team`、`capabilities`、`expiresAt`、`records`）和 `publicKey`、`signature`。`peers` 这类不在签名里的字段 B 验不了，不放。名片计入 32 KiB 正文上限，不另设上限；A 发出前核总大小，超了不发，告诉属主。
 - R 的核对同 4.1，正文上限是 B 的提出面的 32 KiB（`PAIR_WIRE_MAX`），另核作用面含 `pair`，受众的 origin 是目标配对的地址、路径是 `/a2a/pair/propose`（与 `direct` 同法），B 的名片声明 `relayPair`（第 2 节）。核过之后：
   1. R 按 [1477-relay-hop.md](1477-relay-hop.md) 签本跳；
-  2. 再加一个头 `X-A2A-Grant-Offer`，内容是 R 签过的这条授权的要约（第 8 节）：要约 `{ text, signature }`（与 `offers` 应答里的一项相同）的 JSON 文字（UTF-8）的标准 base64（`src/relay-offer.ts` 的 `relayOfferHeader`）。只在成对批准的授权下转（第 4.3 节那样的一对），单条授权回不透明 404。这个头不用 `x-a2a-relay-` 前缀：本跳规范要求 B 读到的中继头恰好是那五个，这条规则不动；
+  2. 再加一个头 `X-A2A-Grant-Offer`，内容是 R 签过的这条授权的要约（第 8 节）：要约 `{ text, signature }`（与 `offers` 应答里的一项相同）的 JSON 文字（UTF-8）的标准 base64（`src/relay-offer.ts` 的 `relayOfferHeader`）；B 先用 `readRelayOfferHeader` 读出这个对象，再用 `readRelayOffer` 验签、读原文。只在成对批准的授权下转（第 4.3 节那样的一对），单条授权回不透明 404。这个头不用 `x-a2a-relay-` 前缀：本跳规范要求 B 读到的中继头恰好是那五个，这条规则不动；
   3. 转给 B，B 的应答原样交回 A。
 
 ### 4.3 取要约：`GET /a2a/relay/offers`
@@ -143,9 +143,15 @@ B 按 `id` 找到自己发出的邀请，照今天核期限、是否用过和指
 - 邀请本身若经 R 传给 A，R 手里就有 nonce，可以经 B 的直连入口花掉它。这是今天直连配对就有的风险，本稿不改；所以邀请要经独立渠道给 A，经 R 转来的邀请不能当依据（第 7.1 节）。
 - 直连提出不变，照今天带 nonce。
 
+算法在 `src/relay-pair-proof.ts`（`inviteIdOf`、`inviteProofOf`、`inviteProofHolds`）。比对前先核 `proof` 是 64 位小写十六进制。冻结向量（`tests/unit/relay-pair-proof.spec.ts`）：A、B 的钥匙同第 8 节的要约向量，nonce 是 `000102030405060708090a0b0c0d0e0f`，`pairId` 是 `pair_00000000000000e1`；`id` 是 `d65df89f702eec58ca3c7bf2001c9ffc7cd80553ae01d42a799ba26756142d96`，`proof` 是 `666360ac3693679994cf4e99524e2f4205befb85b8677ec24980607974559600`。HMAC 的正文是下面一行：
+
+```
+["a2a-pair-invite-proof/1","pair_00000000000000e1","788de5096f8b530eef97a4015cffb7cfeb260c23795b846bf8112682a93b1101","c7c4c473d09d1bdb37e2a6c5aae8dc137b666abf926c4ca9c8f0a177c5e31a62"]
+```
+
 ### 5.3 回执
 
-应答 200 是 `{ok, pairId, state, ack}`。`state` 是 `pending`，B 已接受时是 `paired`：
+应答 200 是 `{ok, pairId, state, ts, ack}`。`state` 是 `pending`，B 已接受时是 `paired`；`ts` 是 B 签的时间（毫秒，十进制字符串），A 用它重建原文：
 
 - `ack` 是 B 的节点钥对下面这个数组的 JSON 文字的签名：
 
@@ -156,6 +162,11 @@ B 按 `id` 找到自己发出的邀请，照今天核期限、是否用过和指
 - 签的是邀请 id（nonce 的摘要），所以回执里不出现 nonce。配对行不存邀请 id，`state` 为 `paired` 时，回执里的邀请 id 取自这次请求。
 - `state` 签在数组里，R 改不了。A 的页面照它显示「对端待接受」或「对端已接受」。
 - 重复提出（第 5.1 节第 6 条）回一份新签的回执，`ts` 换成当下，不新增任何状态。A 丢了应答、R 扣下回执时，A 原样重试就能拿到。R 签不出 A 的 Sig3，冒充不了重试。
+- 签名是标准 base64，与本跳证明、要约一致（`src/relay-pair-proof.ts` 的 `signPairPending`、`pairPendingHolds`）。冻结向量（`tests/unit/relay-pair-proof.spec.ts`）：B 的钥匙同第 8 节的要约向量（公钥 `MCowBQYDK2VwAyEAF0VTtFbd38aQjsqxwQH+arIeK6oGF3lbfUOmNIKZP9U=`），字段同第 5.2 节的向量，`state` 是 `pending`，`ts` 是 `1766275200000`；签名是 `GOGdl+uUHKDpCK1rSCq+hHY79YsNQdkZ/aq/rTIRaxYov9XM4WywgutNRPlkIFoT45lOdZdBIpkbIvzGbepWBg==`，原文是下面一行：
+
+  ```
+  ["a2a-pair-pending/1","pair_00000000000000e1","d65df89f702eec58ca3c7bf2001c9ffc7cd80553ae01d42a799ba26756142d96","788de5096f8b530eef97a4015cffb7cfeb260c23795b846bf8112682a93b1101","c7c4c473d09d1bdb37e2a6c5aae8dc137b666abf926c4ca9c8f0a177c5e31a62","pending","1766275200000"]
+  ```
 
 ## 6. A：验回执、写自己一半
 
@@ -219,7 +230,7 @@ review: {
 
   `ts` 是 R 签的时间，页面用来显示新旧。地址是 R 认得的两端的地址（R 与两端那两条配对行的 `baseUrl`），由 R 担保：R 直连核过它们。向量随第 2 片冻结。
 
-  第一个授权格（第 4 项）是这份要约的那条授权，源和目标按它读：A→B 那条的要约里 A 是源，B→A 那条的要约里 B 是源。`ts`（毫秒）和代次写成十进制字符串，签名是标准 base64，与本跳证明一致（`src/relay-hop.ts`）。应答是 `{ ok: true, offers: [{ text, signature }] }`；收方验签后读交来的原文，不再序列化（`src/relay-offer.ts`）。
+  第一个授权格（第 4 项）是这份要约的那条授权，源和目标按它读：A→B 那条的要约里 A 是源，B→A 那条的要约里 B 是源。`ts`（毫秒）和代次写成十进制字符串，签名是标准 base64，与本跳证明一致（`src/relay-hop.ts`）。应答是 `{ ok: true, offers: [{ text, signature }] }`；收方验签后读交来的原文，不再序列化（`src/relay-offer.ts` 的 `readRelayOffer`：各格类型不对、代次或 `ts` 不是十进制字符串的，一律读不出）。
 
   冻结向量（`tests/unit/relay-offer.spec.ts`）：R 的钥匙同本跳向量（种子 0x20…0x3f，公钥 `MCowBQYDK2VwAyEAKay64UG8yvCyLhqU000LxzYeUm0L/hLIl5S8kyKWbdc=`），A、B 的钥匙种子是 0x40…0x5f、0x60…0x7f。三把钥匙都按本跳向量的 PKCS#8 前缀由种子生成（[1477-relay-hop.md](1477-relay-hop.md) 第 4 节），指纹是公钥 SPKI DER 的 SHA-256 十六进制。原文是下面一行，签名是 `5UOI7W3buxeBZmL3T7Y0Lmr0xGafYMK91txaR1IopkLTtMs9huS1ICJ50H/OkazX1jx/X1/UAaPhjctU+UalBw==`。
 
