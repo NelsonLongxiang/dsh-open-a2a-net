@@ -30,7 +30,7 @@ import { parseReminder, REMINDER_LONG_MS, type ReminderState } from './reconcili
 import { parseReceiptOutbox, receiptBirth, receiptPayloadHash, receiptLaneMatchesBirth, type ReceiptOutboxRecord } from './receipt-outbox.ts'
 import { holdsRow, parseReceipt, RECEIPT_DISPOSITIONS, RECEIPT_OUTCOMES, type ReceiptDisposition, type ReceiptOutcomeV2 } from './receipt.ts'
 import { classifyConservationBlock, ConservationCounters, type ConservationVerdict } from './ledger-conservation.ts'
-import { CALLER_ENDED_PREFIX, TASK_CAP, ARCHIVE_CAP, SUMMARY_CAP, TASK_STALE_TTL_MS, TASK_ACKNOWLEDGED_TTL_MS, ARCHIVE_ENDS, ECHO_SUMMARY, ROUTING_FACT_CAP, SETTLEMENT_ID_CAP, SETTLEMENT_REFUSAL_CAP, withSender, withAuth, routingOf, birthFacts, withRouting, withSettledBy, parseRefusal, archivedEndedBy, WITHDRAWAL_RESULTS, isWithdrawalResult } from './task-ledger-rows.ts'
+import { CALLER_ENDED_PREFIX, TASK_CAP, ARCHIVE_CAP, SUMMARY_CAP, TASK_STALE_TTL_MS, TASK_ACKNOWLEDGED_TTL_MS, ARCHIVE_ENDS, ECHO_SUMMARY, ROUTING_FACT_CAP, SETTLEMENT_ID_CAP, SETTLEMENT_REFUSAL_CAP, withSender, withAuth, routingOf, birthFacts, withRouting, relayGrantOf, withSettledBy, parseRefusal, archivedEndedBy, WITHDRAWAL_RESULTS, isWithdrawalResult } from './task-ledger-rows.ts'
 import type { TaskRecord, ArchivedRecord, Sender, OutboundBirth, TaskLedgerOptions, ReceiptResolvedInfo, TaskLedgerSnapshot, SettlementRefusalRecord, SettlementJudge, AbandonResult, CancelledResult, ArchiveEnd, DeliveryVoid, VoidActor, ReceiptReturnRow } from './task-ledger-rows.ts'
 export * from './task-ledger-rows.ts'
 
@@ -436,7 +436,7 @@ export class TaskLedger {
    * @param from - the caller's receipt target (label or callback address).
    * @param contextId - the delivery's conversation id, kept for follow-up routes (empty omits it).
    */
-  trackInbound(taskId: string, team: string, from: string, contextId?: string, receiptExpected?: boolean, brief?: string, auth?: TaskAuthorization, deliveredTo?: string, receiverSessionId?: string, consumed?: boolean, delegations?: readonly TaskDelegation[]): void {
+  trackInbound(taskId: string, team: string, from: string, contextId?: string, receiptExpected?: boolean, brief?: string, auth?: TaskAuthorization, deliveredTo?: string, receiverSessionId?: string, consumed?: boolean, delegations?: readonly TaskDelegation[], relayGrantId?: string): void {
     if (taskId === '') return
     this.sweep(this.now())
     if (this.tasks.some(entry => entry.taskId === taskId)) return
@@ -461,6 +461,8 @@ export class TaskLedger {
       ...(auth !== undefined ? { auth } : {}),
       ...(boundedDeliveredTo !== undefined ? { deliveredTo: boundedDeliveredTo } : {}),
       ...(parsedDelegations !== undefined ? { delegations: parsedDelegations } : {}),
+      // #1477 3b-3b-ii-d: taken through a relay; its final result goes back under the same grant.
+      ...relayGrantOf(relayGrantId),
       status: 'pending' as const,
     }, ...this.tasks]
     this.trimOwed()

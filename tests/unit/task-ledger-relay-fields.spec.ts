@@ -52,3 +52,38 @@ describe('#1477 3b-3a relayed task row fields', () => {
     expect(read.find('t-local')).not.toHaveProperty('relayGrantId')
   })
 })
+
+describe('#1477 3b-3b-ii-d an inbound task taken through a relay', () => {
+  it('keeps the grant alone on its row: as born, as read back and in its archive entry', () => {
+    const path = bookPath()
+    const ledger = new TaskLedger(path)
+    ledger.trackInbound('t-in', 'beta', 'alpha', undefined, true, 'brief', undefined, undefined, undefined, undefined, undefined, relay.relayGrantId)
+    ledger.trackInbound('t-straight', 'beta', 'alpha', undefined, true, 'brief')
+    for (const book of [ledger, new TaskLedger(path)]) {
+      expect(book.find('t-in')).toMatchObject({ direction: 'inbound', relayGrantId: relay.relayGrantId })
+      expect(book.find('t-in')).not.toHaveProperty('targetPairId')
+      expect(book.find('t-straight')).not.toHaveProperty('relayGrantId')
+    }
+    expect(ledger.evictInbound('t-in', 'beta')).toBe(true)
+    for (const book of [ledger, new TaskLedger(path)]) {
+      const archived = book.archive().find(row => row.taskId === 't-in')
+      expect(archived).toMatchObject({ direction: 'inbound', relayGrantId: relay.relayGrantId })
+      expect(archived).not.toHaveProperty('targetPairId')
+    }
+  })
+
+  it('only a well-formed grant is kept, as born and as read from disk; the row itself stays', () => {
+    const path = bookPath()
+    const ledger = new TaskLedger(path)
+    ledger.trackInbound('t-bad', 'beta', 'alpha', undefined, true, 'brief', undefined, undefined, undefined, undefined, undefined, 'grant_A1')
+    ledger.trackInbound('t-disk', 'beta', 'alpha', undefined, true, 'brief', undefined, undefined, undefined, undefined, undefined, relay.relayGrantId)
+    expect(ledger.find('t-bad')).toBeDefined()
+    expect(ledger.find('t-bad')).not.toHaveProperty('relayGrantId')
+    const disk = JSON.parse(readFileSync(path, 'utf8')) as { tasks: Array<Record<string, unknown>> }
+    for (const row of disk.tasks) if (row.taskId === 't-disk') row.relayGrantId = 'grant_00000000000000A1'
+    writeFileSync(path, JSON.stringify(disk))
+    const read = new TaskLedger(path)
+    expect(read.find('t-disk')).toBeDefined()
+    expect(read.find('t-disk')).not.toHaveProperty('relayGrantId')
+  })
+})

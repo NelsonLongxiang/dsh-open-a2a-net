@@ -2,7 +2,8 @@
 /**
  * #1477 3b-3b-ii-c on real hosts: A's own route to B goes through the relay its owner's sender grant names. R forwards it
  * under the grant its owner approved, B takes it under the grant its owner confirmed, and A's task row keeps the grant and
- * B's pairing for the result that comes back (docs/design/1477-relay-send.md).
+ * B's pairing for the result that comes back (docs/design/1477-relay-send.md). 3b-3b-ii-d: B's final result comes back
+ * the same way and settles A's task; a 404 after an attempt that ended unknown stays unknown (docs/design/1477-relay-back.md).
  */
 import { createPrivateKey } from 'node:crypto'
 import { readFileSync } from 'node:fs'
@@ -25,7 +26,7 @@ const CALLER = 'alpha/0a1b2c3d'
 const TARGET = 'beta/01234567'
 
 describe('#1477 3b-3b-ii-c: A routes to B through R', () => {
-  it('A\'s own route goes through R under its sender grant, B takes it, and A\'s task row keeps the grant and B\'s pairing', async () => {
+  it('A\'s own route goes through R under its sender grant, B takes it, and B\'s final result comes back through R and settles A\'s task; a 404 after an unknown attempt stays unknown', async () => {
     const b = await bootNode({
       name: 'B', session: 'send-b', team: 'beta', sessionNodes: true, teamScope: true, originClaimPinnedKeys: true,
       home: seedCanvasHistory(tmpHome(), [{ name: 'ops', members: [CALLER] }]),
@@ -81,8 +82,15 @@ describe('#1477 3b-3b-ii-c: A routes to B through R', () => {
       const bKey = await keyOf(b)
       await vi.waitFor(() => expect(rowOf(), JSON.stringify(rowOf())).toMatchObject({ relayGrantId: grantId, targetPairId: AB, peerKey: bKey }))
 
-      // 3b-3b-ii-d: B's final result, signed with B's node key for A, comes back through R's result entry and settles A's task.
-      const text = `[A2A receipt] task ${String(result.task_id)} done\n{"outcome":"completed","disposition":"result"}\nDone through the relay.\n`
+      // 3b-3b-ii-d: B's own final result goes back through R under the same grant (B is not seeded with A, so its peer lane
+      // would not carry it), and A settles the task.
+      await vi.waitFor(() => expect(new TaskLedger(join(a.home, 'a2a', 'tasks.json')).archive().find(row => row.taskId === result.task_id)?.endedBy).toBe('receipt'))
+      const [r2, a2] = [await state(r), await state(a)]
+      expect([r2.relayForwarded, r2.relayResultsForwarded, r2.relayResultsForwardRefused, a2.relayResultSettled]).toEqual([1, 1, {}, 1])
+      expect(new TaskLedger(join(b.home, 'a2a', 'tasks.json')).archive().find(row => row.taskId === result.task_id)).toMatchObject({ direction: 'inbound', relayGrantId: grantId })
+
+      // Another result for the same task, signed with B's node key for A: R's sender goes through the host's only way out.
+      const text = `[A2A receipt] task ${String(result.task_id)} done\n{"outcome":"completed","disposition":"result"}\nAnother answer.\n`
       const signedResult = signRelayResult(Buffer.from(text, 'utf8'), new URL(a.baseUrl).origin, createPrivateKey(readFileSync(join(b.home, 'a2a', 'node-key.pem'))))
       if (!signedResult.ok) throw new Error('the result was not signed')
       // A socket kept alive to R before a restart may be gone: try a fresh one (the same result again is A's to dedupe).
@@ -92,20 +100,36 @@ describe('#1477 3b-3b-ii-c: A routes to B through R', () => {
           catch (error) { if (attempt >= 3) throw error }
         }
       }
-      // R sends through the host's only way out: restarted isolated, it carries nothing, and A's task stays owed.
+      // Restarted isolated, R carries nothing; restarted as it was, it hands A's answer back: A keeps the first result.
       const rAt = { home: r.home, port: Number(new URL(r.baseUrl).port) }
       await r.dispose()
       r = await bootR({ ...rAt, isolated: true })
       const blocked = await sendBack()
       expect(`${String(blocked.status)} ${await blocked.text()}`).toBe(`502 ${JSON.stringify({ ok: false, code: 'relay-unreachable' })}`)
-      expect(new TaskLedger(join(a.home, 'a2a', 'tasks.json')).find(String(result.task_id))?.status).toBe('pending')
       await r.dispose()
       r = await bootR(rAt)
       const back = await sendBack()
-      expect(`${String(back.status)} ${await back.text()}`).toBe(`200 ${JSON.stringify({ ok: true, taskId: result.task_id, outcome: 'completed' })}`)
-      await vi.waitFor(() => expect(new TaskLedger(join(a.home, 'a2a', 'tasks.json')).archive().find(row => row.taskId === result.task_id)?.endedBy).toBe('receipt'))
-      const r3 = await state(r)
-      expect([r3.relayResultsForwarded, r3.relayResultsForwardRefused]).toEqual([1, {}])
+      expect(`${String(back.status)} ${await back.text()}`).toBe(`409 ${JSON.stringify({ ok: false, code: 'relay-result-conflict' })}`)
+      const [r3, a3] = [await state(r), await state(a)]
+      expect([r3.relayResultsForwarded, r3.relayResultsForwardRefused, a3.relayResultSettled, a3.relayResultConflict]).toEqual([1, {}, 1, 1])
+
+      // A second task B holds until R is back isolated: B's result gets 502 and stays unknown. R's owner then revokes the
+      // grant: B's next attempt gets 404, which after an unknown attempt stays unknown (relay-back §5).
+      const agentB = b.agents.agent as unknown as { steer: (payload: unknown) => void }
+      const answer = agentB.steer
+      let held: unknown
+      agentB.steer = payload => { held = payload }
+      const second = await a.ctx.tools.get('a2a_route')!.execute({ team: TARGET, message: 'held at B', async: true }, runContext(a.agents.agent)) as Record<string, any>
+      expect(second, JSON.stringify(second)).toMatchObject({ ok: true, task_status: 'TASK_STATE_DELIVERED' })
+      await vi.waitFor(() => expect(held).toBeDefined())
+      await r.dispose()
+      r = await bootR({ ...rAt, isolated: true })
+      r.ctx.plugin(MockGuiConnection)
+      answer(held)
+      const recordOf = () => new TaskLedger(join(b.home, 'a2a', 'tasks.json')).receipts().find(record => record.taskId === second.task_id)
+      await vi.waitFor(() => expect(recordOf(), JSON.stringify(recordOf())).toMatchObject({ phase: 'sending', code: 'RECEIPT_RELAY_UNREACHABLE' }), { timeout: 10_000 })
+      expect(await owner(r, { action: 'revoke', id: grantId })).toMatchObject({ ok: true })
+      await vi.waitFor(() => expect(recordOf(), JSON.stringify(recordOf())).toMatchObject({ phase: 'blocked', code: 'RECEIPT_ACCEPTANCE_UNKNOWN' }), { timeout: 15_000 })
     } finally {
       await a.dispose()
       await r.dispose()

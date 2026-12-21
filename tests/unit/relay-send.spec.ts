@@ -5,13 +5,14 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { A2aClient, RELAY_SEND_BUDGET_MS, type A2aFetch, type RelayRoute } from '../../src/a2a-client.ts'
+import { A2aClient, RELAY_SEND_BUDGET_MS, type A2aFetch, type RelayResultRoute, type RelayRoute } from '../../src/a2a-client.ts'
 import { encodePublicKey } from '../../src/card.ts'
 import { pairingIn } from '../../src/faces/relay-grant.ts'
 import { RELAY_FORWARD_TIMEOUT_MS } from '../../src/faces/relay-forward.ts'
 import { PairedPeers } from '../../src/paired-peers.ts'
 import { RelayGrants } from '../../src/relay-grants.ts'
-import { relayRouteFor } from '../../src/relay-send.ts'
+import { formatReceipt } from '../../src/receipt.ts'
+import { relayedResultOf, relayResultAttempt, relayResultRouteFor, relayRouteFor } from '../../src/relay-send.ts'
 
 const AT = Date.parse('2026-12-21T00:00:00.000Z')
 const HOUR = 3_600_000
@@ -124,5 +125,132 @@ describe('A2aClient.routeDirect through a relay', () => {
     expect(sent[0]!.headers['X-A2A-Guard']).toBe('guard-1')
     expect(sent[0]!.body).toMatchObject({ wait: true })
     expect(result).not.toHaveProperty('relay')
+  })
+})
+
+const A_PAIR = 'pair_00000000000000a1'
+
+/** Host B: paired with R and A; its owner confirmed the receiver side of the grant A's tasks come through. */
+function hostB() {
+  const dir = mkdtempSync(join(tmpdir(), 'relay-back-'))
+  dirs.push(dir)
+  const grantsPath = join(dir, 'a2a', 'relay-grants.json')
+  const paired = new PairedPeers(join(dir, 'a2a', 'paired-peers.json'), () => AT)
+  const review = { by: 'browser-owner' as const, at: new Date(AT - HOUR).toISOString(), basis: 'pairing-confirmation' as const }
+  for (const [id, team, url] of [[R_PAIR, 'relay', R_URL], [A_PAIR, 'alpha', 'https://host-a.example.invalid']] as const) {
+    expect(paired.add({ id, name: team, baseUrl: url, team, publicKey: encodePublicKey(generateKeyPairSync('ed25519').publicKey), audiences: [url], verifiedCallerUrls: [url], review }).ok).toBe(true)
+  }
+  const grants = new RelayGrants(grantsPath, pairingIn(paired), () => AT)
+  const period = { notBefore: new Date(AT - HOUR).toISOString(), expiresAt: new Date(AT + HOUR).toISOString() }
+  expect(grants.confirm({ relayPairId: R_PAIR, sourcePairId: A_PAIR, scope: ['direct'], ...period, id: GRANT, role: 'receiver', generation: 1 }).ok).toBe(true)
+  return { paired, grants, grantsPath, period, route: (id = GRANT, now = AT) => relayResultRouteFor(id, { grants, paired }, now) }
+}
+
+describe('#1477 3b-3b-ii-d relayResultRouteFor: which relay a final result goes back through', () => {
+  it('names the relay and the grant under the receiver grant the task came under, in force', () => {
+    expect(hostB().route()).toEqual({ baseUrl: R_URL, grantId: GRANT })
+    expect(hostB().route('grant_00000000000000ff')).toBeUndefined()
+  })
+
+  it('names none outside the period, once the grant is revoked, or once a pairing it pins is revoked', () => {
+    const b = hostB()
+    expect(b.route(GRANT, AT - 2 * HOUR)).toBeUndefined()
+    expect(b.route(GRANT, AT + 2 * HOUR)).toBeUndefined()
+    const revoked = hostB()
+    expect(revoked.grants.revoke(GRANT).ok).toBe(true)
+    expect(revoked.route()).toBeUndefined()
+    const relayGone = hostB()
+    expect(relayGone.paired.revoke(R_PAIR).ok).toBe(true)
+    expect(relayGone.route()).toBeUndefined()
+    const senderGone = hostB()
+    expect(senderGone.paired.revoke(A_PAIR).ok).toBe(true)
+    expect(senderGone.route()).toBeUndefined()
+  })
+
+  it('takes only the receiver row: a sender or relay row under the same id is no way back, nor an unreadable book', () => {
+    const a = hostA()
+    expect(relayResultRouteFor(GRANT, { grants: a.grants, paired: a.paired }, AT)).toBeUndefined()
+    const b = hostB()
+    writeFileSync(b.grantsPath, '{ not json')
+    expect(b.route()).toBeUndefined()
+  })
+})
+
+describe('#1477 3b-3b-ii-d relayResultAttempt: what the outbox makes of the relay\'s answer', () => {
+  it('settles on 200, sends again on 429, 5xx and no answer, and stops on the rest', () => {
+    expect(relayResultAttempt({ status: 200 }, false)).toEqual({ confirmed: true })
+    expect(relayResultAttempt({ status: 429 }, false)).toEqual({ confirmed: false, code: 'RECEIPT_RELAY_BUSY', retry: true })
+    for (const answer of ['unreachable', { status: 500 }, { status: 502 }, { status: 504 }] as const) {
+      expect(relayResultAttempt(answer, false)).toEqual({ confirmed: false, code: 'RECEIPT_RELAY_UNREACHABLE', retry: true, unknown: true })
+    }
+    expect(relayResultAttempt({ status: 409 }, false)).toEqual({ confirmed: false, code: 'RECEIPT_RELAY_CONFLICT', retry: false })
+    expect(relayResultAttempt({ status: 409 }, true)).toEqual({ confirmed: false, code: 'RECEIPT_RELAY_CONFLICT', retry: false })
+    for (const status of [201, 302, 400, 401, 404, 413]) {
+      expect(relayResultAttempt({ status }, false)).toEqual({ confirmed: false, code: 'RECEIPT_RELAY_REFUSED', retry: false })
+    }
+  })
+
+  it('records a 404 after an unknown attempt as unknown: A answers so for a result it settled and no longer remembers', () => {
+    expect(relayResultAttempt({ status: 404 }, true)).toEqual({ confirmed: false, code: 'RECEIPT_ACCEPTANCE_UNKNOWN', retry: false, unknown: true })
+    expect(relayResultAttempt({ status: 400 }, true)).toEqual({ confirmed: false, code: 'RECEIPT_RELAY_REFUSED', retry: false })
+  })
+})
+
+describe('#1477 3b-3b-ii-d A2aClient.relayResult: the final result to the relay\'s result entry', () => {
+  const HEADERS = { 'x-a2a-result-ts': '1', 'x-a2a-result-aud': 'https://host-a.example.invalid', 'x-a2a-result-sig': 'sig' }
+  function client(answer: () => Promise<{ ok: boolean; status: number; text: () => Promise<string> }>) {
+    const sent: Array<{ url: string; headers: Record<string, string>; body: string | undefined }> = []
+    const signedFor: string[] = []
+    const budgets: number[] = []
+    const fetch: A2aFetch = async (url, init) => { sent.push({ url, headers: init.headers, body: init.body }); return await answer() }
+    const c = new A2aClient({
+      apiKey: '', sessionId: 'beta-session', cardCaller: 'beta', fetch,
+      apiKeyFor: url => url.startsWith(R_URL) ? 'key-for-r' : 'key-for-a',
+      originClaim: target => { signedFor.push(target.url); return { 'X-A2A-Caller': 'beta' } },
+      schedule: (_callback, delayMs) => { budgets.push(delayMs); return () => undefined },
+    })
+    return { c, sent, signedFor, budgets }
+  }
+
+  it('posts the text as it is with the three result headers and the relay\'s key, under no claim of its own', async () => {
+    const { c, sent, signedFor, budgets } = client(async () => ({ ok: false, status: 409, text: async () => '{"ok":false}' }))
+    const route: RelayResultRoute = { baseUrl: `${R_URL}/`, grantId: GRANT }
+    expect(await c.relayResult(route, 'the receipt text\n', HEADERS)).toEqual({ status: 409 })
+    expect(sent).toEqual([{ url: `${R_URL}/a2a/relay/${GRANT}/result`, headers: { 'Content-Type': 'text/plain; charset=utf-8', ...HEADERS, 'X-API-Key': 'key-for-r' }, body: 'the receipt text\n' }])
+    expect(signedFor).toEqual([])
+    expect(budgets).toEqual([RELAY_SEND_BUDGET_MS])
+  })
+
+  it('reads no answer as unreachable', async () => {
+    const { c } = client(async () => { throw new Error('isolated: outbound peer traffic is off on this host') })
+    expect(await c.relayResult({ baseUrl: R_URL, grantId: GRANT }, 'text', HEADERS)).toBe('unreachable')
+  })
+})
+
+describe('#1477 3b-3b-ii-d relayedResultOf: which receipts go back through the relay', () => {
+  const claim = { caller: 'alpha', origin: 'https://host-a.example.invalid' }
+  const inbound = { direction: 'inbound' as const, relayGrantId: GRANT, auth: { claim } as never }
+  const final = formatReceipt('t-1', 'done', { outcome: 'completed', disposition: 'result' })
+
+  it('a final result for a task taken through the relay goes back that way, signed for A\'s origin', () => {
+    const b = hostB()
+    const books = { grants: b.grants, paired: b.paired }
+    expect(relayedResultOf(inbound, final, books, AT)).toEqual({ route: { baseUrl: R_URL, grantId: GRANT }, audience: claim.origin })
+    expect(relayedResultOf(inbound, formatReceipt('t-1', 'done'), books, AT)).toEqual({ route: { baseUrl: R_URL, grantId: GRANT }, audience: claim.origin })
+    expect(relayedResultOf({ ...inbound, auth: { claim: { ...claim, origin: 'https://host-a.example.invalid:8443' } } as never }, final, books, AT)?.audience).toBe('https://host-a.example.invalid:8443')
+    expect(relayedResultOf(inbound, final, books, AT + 2 * HOUR)).toEqual({ route: undefined, audience: claim.origin })
+  })
+
+  it('any other receipt keeps its lane: one that settles nothing, or one for a task that did not come through a relay', () => {
+    const b = hostB()
+    const books = { grants: b.grants, paired: b.paired }
+    for (const disposition of ['acknowledged', 'progress'] as const) {
+      expect(relayedResultOf(inbound, formatReceipt('t-1', 'working', { outcome: 'completed', disposition }), books, AT)).toBeUndefined()
+    }
+    expect(relayedResultOf(inbound, 'not a receipt', books, AT)).toBeUndefined()
+    expect(relayedResultOf({ ...inbound, direction: 'outbound' }, final, books, AT)).toBeUndefined()
+    expect(relayedResultOf({ direction: 'inbound', auth: { claim } as never }, final, books, AT)).toBeUndefined()
+    expect(relayedResultOf({ direction: 'inbound', relayGrantId: GRANT }, final, books, AT)).toBeUndefined()
+    expect(relayedResultOf(undefined, final, books, AT)).toBeUndefined()
   })
 })
