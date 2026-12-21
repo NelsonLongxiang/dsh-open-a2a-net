@@ -600,3 +600,18 @@ describe('#57 local next guidance for target-side remote-ref-cli refusals', () =
     if (!mixedCapOut.ok) expect(mixedCapOut.next).toBeUndefined()
   })
 })
+describe('#1477 3b-3b-ii-d: a forward sent through the relay keeps the relay facts on its row', () => {
+  const relay = { grantId: 'grant_00000000000000d1', targetPairId: 'pair_00000000000000b2', peerKey: 'pinned-key' }
+  it('the row keeps the grant, B\'s pairing and the key pinned for B in place of the card\'s key', async () => {
+    const x = fixture([{ ...ok, relay } as A2aRouteResult])
+    expect((await createDirectForward(x.deps)(request)).ok).toBe(true)
+    expect(x.ledger.list()[0]).toMatchObject({ relayGrantId: relay.grantId, targetPairId: relay.targetPairId, peerKey: 'pinned-key', forwarded: true })
+  })
+  it('a direct forward keeps the card\'s key and no relay facts', async () => {
+    const x = fixture()
+    expect((await createDirectForward(x.deps)(request)).ok).toBe(true)
+    expect(x.ledger.list()[0]).toMatchObject({ peerKey: 'key', forwarded: true })
+    expect(x.ledger.list()[0]!.relayGrantId).toBeUndefined()
+    expect(x.ledger.list()[0]!.targetPairId).toBeUndefined()
+  })
+})
