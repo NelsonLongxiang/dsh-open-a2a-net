@@ -7,13 +7,16 @@
  * the one the other way. The ts and the generations are decimal strings, as the hop's proof writes them
  * (src/relay-hop.ts). The key fingerprints are the ones the grant pins, and the addresses are the ones R holds for those
  * two pairings. The host that receives an offer checks the signature under the key it pinned for R and reads the very text
- * it was given: nothing is serialized again. Frozen vector: docs/design/1477-relay-first-contact.md §8.
+ * it was given: nothing is serialized again. Frozen vector: docs/design/1477-relay-first-contact.md §8. R hands B the offer
+ * for the grant a proposal goes under in one header (§4.2): `relayOfferHeader`.
  * @module @nelsonlongxiang/dsh-open-a2a-net/relay-offer
  */
 import { sign as edSign, type KeyObject } from 'node:crypto'
 import type { RelayGrant } from './relay-grants.ts'
 
 export const RELAY_OFFER_TAG = 'a2a-relay-offer/1'
+/** The header R adds to a proposal it forwards to B (3b-5 §4.2); not `x-a2a-relay-…`, which the hop's proof reads. */
+export const RELAY_GRANT_OFFER_HEADER = 'x-a2a-grant-offer'
 
 /** A grant as an offer names it: `[id, generation, scope, notBefore, expiresAt]`. */
 export type RelayOfferGrant = readonly [string, string, readonly string[], string, string]
@@ -33,6 +36,13 @@ export interface RelayOfferFields {
   readonly targetKeyFp: string
   readonly targetUrl: string
 }
+
+/**
+ * An offer as one header value: the standard base64 of the UTF-8 JSON text of `{ text, signature }`, the same object the
+ * offers list holds (3b-5 §4.2).
+ */
+export const relayOfferHeader = (offer: RelayOffer): string =>
+  Buffer.from(JSON.stringify({ text: offer.text, signature: offer.signature }), 'utf8').toString('base64')
 
 /** An offer as R hands it out: the exact text and R's signature over it, in base64. */
 export interface RelayOffer {

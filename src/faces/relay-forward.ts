@@ -9,6 +9,8 @@
  * #1477 3b-5 (docs/design/1477-relay-first-contact.md §4.1, §4.3, §8): two requests to R itself. `GET /a2a/relay/offers`
  * lists to a host R is paired with the grant pairs R relays with that host at one end, each signed as an offer
  * (src/relay-offer.ts); `GET /a2a/relay/<grantId>/card` hands the grant's source the target's card as R reads it.
+ * `POST /a2a/relay/<grantId>/pair` (§4.2) forwards the source's proposal to the target's `/a2a/pair/propose` as `direct`
+ * forwards, only under a grant pair, with R's offer for the grant in `x-a2a-grant-offer` for B to check.
  * @module @nelsonlongxiang/dsh-open-a2a-net/faces/relay-forward
  */
 import { createPublicKey, type KeyObject } from 'node:crypto'
@@ -18,10 +20,11 @@ import type WebServer from '@deepseek-ai/dsh-host-webserver'
 import { encodePublicKey } from '../card.ts'
 import { originOf, pathOf } from '../origin-claim.ts'
 import { hostKeyFingerprint, PairRateLimit } from '../pair-intake.ts'
+import { PAIR_WIRE_MAX } from '../pair-blueprint.ts'
 import { PairedPeers, type PairedPeer } from '../paired-peers.ts'
 import type { PinnedVerdict, PinnedVerifyInput } from '../pinned-verify.ts'
 import { RelayGrants, type RelayGrant } from '../relay-grants.ts'
-import { relayOfferGrant, signRelayOffer, type RelayOffer } from '../relay-offer.ts'
+import { RELAY_GRANT_OFFER_HEADER, relayOfferGrant, relayOfferHeader, signRelayOffer, type RelayOffer } from '../relay-offer.ts'
 import { signRelayHop } from '../relay-hop.ts'
 import { RELAY_RESULT_AUD_HEADER, RELAY_RESULT_MAX_BYTES, RELAY_RESULT_PATH, RELAY_RESULT_SIG_HEADER, RELAY_RESULT_TS_HEADER, readRelayResult, verifyRelayResult } from '../relay-result.ts'
 import { MAX_ROUTE_BODY_BYTES } from '../transport-caps.ts'
@@ -40,8 +43,14 @@ export const RELAY_FORWARD_TIMEOUT_MS = 15_000
 /** The largest answer from B handed back to A: the cap a direct request has. */
 export const RELAY_FORWARD_MAX_ANSWER_BYTES = MAX_ROUTE_BODY_BYTES
 
-/** The faces a grant's scope opens on B, by the last segment of the entry. */
-const FACE_OF: Readonly<Record<string, string>> = { direct: '/a2a/direct' }
+/**
+ * The faces a grant's scope opens on B, by the last segment of the entry: the path on B, the capability B's card declares
+ * for it (3b-5 §2), the body cap B's face keeps, and whether R hands B its offer for the grant with the request (§4.2).
+ */
+const FACES: ReadonlyMap<string, { readonly path: string; readonly capability: string; readonly cap: number; readonly offer: boolean }> = new Map([
+  ['direct', { path: '/a2a/direct', capability: 'relayHop', cap: MAX_ROUTE_BODY_BYTES, offer: false }],
+  ['pair', { path: '/a2a/pair/propose', capability: 'relayPair', cap: PAIR_WIRE_MAX, offer: true }],
+])
 const ENTRY = /^\/a2a\/relay\/(grant_[0-9a-f]{16})\/([a-z]+)$/
 
 /** Why R turned a request away. The caller is told only `relay-capability-missing` and `relay-unreachable` by name. */
@@ -114,9 +123,9 @@ export function carriedHeaders(rawHeaders: readonly string[]): Record<string, st
   return carried
 }
 
-/** B's card declares that B checks a relay's proof (L4 A). */
-export const declaresRelayHop = (card: unknown): boolean =>
-  typeof card === 'object' && card !== null && (card as { capabilities?: { relayHop?: unknown } }).capabilities?.relayHop === true
+/** B's card declares that B takes a face through a relay, by the face's capability (L4 A, 3b-5 §2). */
+export const declares = (card: unknown, capability: string): boolean =>
+  typeof card === 'object' && card !== null && (card as { capabilities?: Record<string, unknown> | null }).capabilities?.[capability] === true
 
 /**
  * Send over HTTP within the budget and read at most the answer cap; anything short of a whole answer is `unreachable`.
@@ -233,6 +242,20 @@ export function registerRelayForwardFace(webServer: WebServer, d: RelayForwardFa
    * audience. A pair is offered while both rows are in force here as the relay, within their periods, and name each other.
    * With none, the list is empty: the caller is paired with this host already.
    */
+  /**
+   * R's offer for `row` (§8): while `row` and the row it names back are both in force here as the relay, within their
+   * periods, and name each other between the same two hosts, whose addresses and keys R holds.
+   */
+  const offerOf = (row: RelayGrant, rows: readonly RelayGrant[], peers: readonly PairedPeer[], at: number): RelayOffer | undefined => {
+    const live = (one: RelayGrant | undefined): one is RelayGrant => one !== undefined && one.role === 'relay' && grants.stateOf(one) === 'active' && inPeriod(one, at)
+    const back = rows.find(other => other.id === row.reverseId)
+    if (!live(row) || !live(back) || back.reverseId !== row.id || back.sourcePairId !== row.targetPairId || back.targetPairId !== row.sourcePairId) return undefined
+    const addressOfPair = (pairId: string | undefined): string | undefined => peers.find(peer => peer.id === pairId && peer.revokedAt === null)?.baseUrl
+    const sourceUrl = addressOfPair(row.sourcePairId), targetUrl = addressOfPair(row.targetPairId)
+    const sourceKeyFp = row.pinned[row.sourcePairId ?? '']?.keyFp, targetKeyFp = row.pinned[row.targetPairId ?? '']?.keyFp
+    if (sourceUrl === undefined || targetUrl === undefined || sourceKeyFp === undefined || targetKeyFp === undefined) return undefined
+    return signRelayOffer({ relayKeyFp, ts: String(at), grant: relayOfferGrant(row), reverse: relayOfferGrant(back), sourceKeyFp, sourceUrl, targetKeyFp, targetUrl }, d.privateKey)
+  }
   const offers = (req: IncomingMessage, refuse: (why: RelayForwardRefusal) => void, reply: (status: number, value: Record<string, unknown>) => void): void => {
     const at = now()
     const verdict = callerOf(req, RELAY_OFFERS_PATH, at)
@@ -242,18 +265,11 @@ export function registerRelayForwardFace(webServer: WebServer, d: RelayForwardFa
     if (read === undefined) d.logger?.warn('[a2a] relay offers: the grants book cannot be read; none offered')
     const rows = read ?? []
     const peers = paired.list() ?? []
-    const live = (row: RelayGrant | undefined): row is RelayGrant => row !== undefined && row.role === 'relay' && grants.stateOf(row) === 'active'
-      && inPeriod(row, at)
-    const addressOfPair = (pairId: string | undefined): string | undefined => peers.find(peer => peer.id === pairId && peer.revokedAt === null)?.baseUrl
     const list: RelayOffer[] = []
     for (const row of rows) {
-      if (!live(row) || (row.sourcePairId !== verdict.pairId && row.targetPairId !== verdict.pairId)) continue
-      const back = rows.find(other => other.id === row.reverseId)
-      if (!live(back) || back.reverseId !== row.id || back.sourcePairId !== row.targetPairId || back.targetPairId !== row.sourcePairId) continue
-      const sourceUrl = addressOfPair(row.sourcePairId), targetUrl = addressOfPair(row.targetPairId)
-      const sourceKeyFp = row.pinned[row.sourcePairId ?? '']?.keyFp, targetKeyFp = row.pinned[row.targetPairId ?? '']?.keyFp
-      if (sourceUrl === undefined || targetUrl === undefined || sourceKeyFp === undefined || targetKeyFp === undefined) continue
-      list.push(signRelayOffer({ relayKeyFp, ts: String(at), grant: relayOfferGrant(row), reverse: relayOfferGrant(back), sourceKeyFp, sourceUrl, targetKeyFp, targetUrl }, d.privateKey))
+      if (row.sourcePairId !== verdict.pairId && row.targetPairId !== verdict.pairId) continue
+      const offer = offerOf(row, rows, peers, at)
+      if (offer !== undefined) list.push(offer)
     }
     d.logger?.info(`[a2a] relay offers to ${verdict.pairId}: ${String(list.length)}`)
     reply(200, { ok: true, offers: list })
@@ -308,11 +324,11 @@ export function registerRelayForwardFace(webServer: WebServer, d: RelayForwardFa
       if (req.method === 'GET' && pathOf(req.url ?? '') === RELAY_OFFERS_PATH) { offers(req, refuse, reply); return }
       // 3b-5 §4.1: the grant's source reads the target's card through this host.
       if (req.method === 'GET' && entry !== null && entry[2] === 'card') { await card(req, grantId, refuse, count, reply); return }
-      const face = entry === null ? undefined : FACE_OF[entry[2] ?? '']
+      const face = entry === null ? undefined : FACES.get(entry[2] ?? '')
       if (req.method !== 'POST' || entry === null || face === undefined) { refuse('path'); return }
-      // §3 item 3: the declared and the streamed size, as `/a2a/direct` caps them.
-      if (Number(req.headers['content-length'] ?? 0) > MAX_ROUTE_BODY_BYTES) { reply(413, { ok: false, code: 'too-large' }); return }
-      const body = await readBounded(req, MAX_ROUTE_BODY_BYTES)
+      // §3 item 3: the declared and the streamed size, as B's face caps them.
+      if (Number(req.headers['content-length'] ?? 0) > face.cap) { reply(413, { ok: false, code: 'too-large' }); return }
+      const body = await readBounded(req, face.cap)
       if (body === 'too-large') { reply(413, { ok: false, code: 'too-large' }); return }
       if (body === 'body') { reply(400, { ok: false, code: 'input' }); return }
       // §3 item 4: one hop (C-min §4.3 item 4, L3 A rule 1).
@@ -326,9 +342,12 @@ export function registerRelayForwardFace(webServer: WebServer, d: RelayForwardFa
       if (!inPeriod(grant, at)) { refuse('grant'); return }
       const target = paired.list()?.find(peer => peer.id === grant.targetPairId && peer.revokedAt === null)
       if (grant.targetPairId === undefined || target === undefined) { refuse('grant'); return }
+      // 3b-5 §4.2: a proposal goes only under a grant pair, with R's offer for this grant for B to check.
+      const offer = face.offer ? offerOf(grant, grants.list() ?? [], paired.list() ?? [], at) : undefined
+      if (face.offer && offer === undefined) { refuse('grant'); return }
       // §3 item 6: A signed, under the key this host pinned for A, exactly the request B will receive.
       const query = (req.url ?? '').includes('?') ? (req.url ?? '').slice((req.url ?? '').indexOf('?')) : ''
-      const url = addressOf(target, face, query)
+      const url = addressOf(target, face.path, query)
       const carried = carriedHeaders(req.rawHeaders)
       if (carried === undefined) { refuse('claim'); return }
       const keyFp = carried['x-a2a-caller-keyfp'], sig2 = carried['x-a2a-caller-sig2'], sig3 = carried['x-a2a-caller-sig3'], bodySha256 = carried['x-a2a-body-sha256']
@@ -340,13 +359,13 @@ export function registerRelayForwardFace(webServer: WebServer, d: RelayForwardFa
         audiences: [target.baseUrl, ...target.audiences], now: at,
       })
       if (!verdict.ok || verdict.pairId !== grant.sourcePairId) { refuse('claim'); return }
-      // §3 item 7, L4 A: B declares that it checks a relay's proof. A has proven itself by now, so it may hear why.
-      if (!declaresRelayHop(await d.card(target.baseUrl))) { count('capability'); reply(409, { ok: false, code: 'relay-capability-missing' }); return }
+      // §3 item 7, L4 A, 3b-5 §2: B declares that it takes this face through a relay. A has proven itself by now, so it may hear why.
+      if (!declares(await d.card(target.baseUrl), face.capability)) { count('capability'); reply(409, { ok: false, code: 'relay-capability-missing' }); return }
       // §3 item 8: the proof for this hop, over the request B will receive.
       const signed = signRelayHop({ relayKeyId: grant.targetPairId, grantId: grant.id, generation: grant.generation }, { method: 'POST', url, rawHeaders: req.rawHeaders }, d.privateKey, at)
       if (!signed.ok) { refuse('claim'); return }
       // §4: B's answer goes back as it came.
-      const answer = await send({ url, headers: { ...carried, ...signed.headers }, body })
+      const answer = await send({ url, headers: { ...carried, ...signed.headers, ...(offer !== undefined ? { [RELAY_GRANT_OFFER_HEADER]: relayOfferHeader(offer) } : {}) }, body })
       if (answer === 'unreachable') { count('unreachable'); reply(502, { ok: false, code: 'relay-unreachable' }); return }
       d.counts.forwarded += 1
       d.logger?.info(`[a2a] relayed request on ${grant.id} from ${source} forwarded (${String(answer.status)})`)

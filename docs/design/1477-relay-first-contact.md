@@ -55,9 +55,9 @@ A、B 两台主机互相连不上，各自都和 R 配过对、复核过；R 是
 - 正文是 `{invite:{id, fingerprint, proof}, fromUrl, blueprint, card}`：
   - 不带 nonce。R 为了核 Sig3 会读到整份正文，所以 nonce 不出 A；`id` 和 `proof` 见第 5.2 节；
   - `card` 是 A 自己的自签名片，只放签过名的字段（`name`、`session`、`team`、`capabilities`、`expiresAt`、`records`）和 `publicKey`、`signature`。`peers` 这类不在签名里的字段 B 验不了，不放。名片计入 32 KiB 正文上限，不另设上限；A 发出前核总大小，超了不发，告诉属主。
-- R 的核对同 4.1，另核作用面含 `pair`，受众的 origin 是目标配对的地址、路径是 `/a2a/pair/propose`（与 `direct` 同法），B 的名片声明 `relayPair`（第 2 节）。核过之后：
+- R 的核对同 4.1，正文上限是 B 的提出面的 32 KiB（`PAIR_WIRE_MAX`），另核作用面含 `pair`，受众的 origin 是目标配对的地址、路径是 `/a2a/pair/propose`（与 `direct` 同法），B 的名片声明 `relayPair`（第 2 节）。核过之后：
   1. R 按 [1477-relay-hop.md](1477-relay-hop.md) 签本跳；
-  2. 再加一个头 `X-A2A-Grant-Offer`，内容是 R 签过的授权要约（第 8 节）。这个头不用 `x-a2a-relay-` 前缀：本跳规范要求 B 读到的中继头恰好是那五个，这条规则不动；
+  2. 再加一个头 `X-A2A-Grant-Offer`，内容是 R 签过的这条授权的要约（第 8 节）：要约 `{ text, signature }`（与 `offers` 应答里的一项相同）的 JSON 文字（UTF-8）的标准 base64（`src/relay-offer.ts` 的 `relayOfferHeader`）。只在成对批准的授权下转（第 4.3 节那样的一对），单条授权回不透明 404。这个头不用 `x-a2a-relay-` 前缀：本跳规范要求 B 读到的中继头恰好是那五个，这条规则不动；
   3. 转给 B，B 的应答原样交回 A。
 
 ### 4.3 取要约：`GET /a2a/relay/offers`
