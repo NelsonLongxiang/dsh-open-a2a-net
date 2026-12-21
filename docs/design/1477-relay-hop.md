@@ -1,6 +1,6 @@
 # #1477 3b-3b-i：中继的本跳证明
 
-> 状态：3b-3b 的第一片（#1584）只交规范与签、读、验的纯函数（`src/relay-hop.ts`）；3b-3b-ii-b 接上 B 的一侧（第 5 节，`src/relay-hop-check.ts`）。R 的转发入口在 ii-a 接上（[1477-relay-forward.md](1477-relay-forward.md)）；A 经 R 发任务在 ii-c 接上，在那之前没有任务经中继发出。决策闸门 §4 给 3b-3b 列的三样（本跳证明规范、冻结向量、单跳与篡改测试）都在本片。依据 L1 A、L3 A（[1477-wire-options.md](1477-wire-options.md) §1、§3，#1477 issuecomment-7872545050），C-min §2.1 末段的端到端头约定与 §4.3 的中继合同。行号按 `next/0.8@854e110f`。
+> 状态：3b-3b 的第一片（#1584）只交规范与签、读、验的纯函数（`src/relay-hop.ts`）；3b-3b-ii-b 接上 B 的一侧（第 5 节，`src/relay-hop-check.ts`）。R 的转发入口在 ii-a 接上（[1477-relay-forward.md](1477-relay-forward.md)），A 经 R 发任务在 ii-c 接上（[1477-relay-send.md](1477-relay-send.md)）；B 的结果经 R 回来在 ii-d 接上。决策闸门 §4 给 3b-3b 列的三样（本跳证明规范、冻结向量、单跳与篡改测试）都在本片。依据 L1 A、L3 A（[1477-wire-options.md](1477-wire-options.md) §1、§3，#1477 issuecomment-7872545050），C-min §2.1 末段的端到端头约定与 §4.3 的中继合同。行号按 `next/0.8@854e110f`。
 
 ## 1. 范围
 
@@ -97,7 +97,7 @@ B 的核对（3b-3b-ii-b，`src/relay-hop-check.ts` 的 `relayedClaim` 与 `chec
 - 本片：本文、`src/relay-hop.ts`、`tests/unit/relay-hop.spec.ts`（冻结向量、篡改、单跳、格式与时窗）。
 - 3b-3b-ii，按 ii-b → ii-a → ii-c → ii-d 接：
   - ii-b（#1589，已合入）：B 的核对（第 5 节）与名片 `relayHop: true`（L4 A）。
-  - ii-a（已接上，[1477-relay-forward.md](1477-relay-forward.md)）：R 的转发入口（按来源限速、不透明 404，C-min §4.3 第 3 点）与授权检查；B 的名片缺 `relayHop` 即回 `relay-capability-missing`（L4 A）。设了 `apiKey` 的 B 对经中继的请求不要密钥，由第 5 节的核对来定（#1589 评审应改 1）。`relay-hop-unsupported` 用在哪一侧，ii-c 再定。
-  - ii-c：A 经 R 发任务时在任务行上写 `relayGrantId`、`targetPairId` 和 B 钉下的 `peerKey`（3b-3a 设计第 8 节）。
+  - ii-a（已接上，[1477-relay-forward.md](1477-relay-forward.md)）：R 的转发入口（按来源限速、不透明 404，C-min §4.3 第 3 点）与授权检查；B 的名片缺 `relayHop` 即回 `relay-capability-missing`（L4 A）。设了 `apiKey` 的 B 对经中继的请求不要密钥，由第 5 节的核对来定（#1589 评审应改 1）。`relay-hop-unsupported` 不另设，见 [1477-relay-send.md](1477-relay-send.md) 第 5 节。
+  - ii-c（已接上，[1477-relay-send.md](1477-relay-send.md)）：A 有对 B 的 sender 授权时，发往 B 的直投经 R 发出，任务行上写 `relayGrantId`、`targetPairId` 和 B 钉下的 `peerKey`（3b-3a 设计第 8 节）。
   - ii-d：B 的结果经 R 回 A 的 `/a2a/relay-result`。L8 A 里经中继的两条也归 ii-d（#1589 评审应改 4）：开关翻转后，还没过业务准入的经中继请求一律拒，准入时再看一次开关；翻转时已在执行的经中继任务，记进回退时刻的对账清单。ii-d 要让 B 把经中继来的任务记下来、结果经 R 送回 A，这两条用的正是这份记录。
   - #1583 第一轮评审应改 2（`relay-result:` 去重键与 `/a2a/direct` 共用存储的问题）已由 #1585 改掉。

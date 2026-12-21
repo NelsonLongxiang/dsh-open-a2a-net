@@ -29,6 +29,20 @@ export type A2aFetch = (url: string, init: {
 }) => Promise<{ readonly ok: boolean; readonly status: number; readonly text: () => Promise<string> }>
 
 /** Constructor facts; every seam is explicit so tests inject doubles. */
+/** #1477 3b-3b-ii-c: where a direct request for B goes instead: the relay's address, the sender grant, B's pairing here and B's key as pinned. */
+export interface RelayRoute {
+  readonly baseUrl: string
+  readonly grantId: string
+  readonly targetPairId: string
+  readonly peerKey: string
+}
+
+/**
+ * A relayed request's budget: the relay waits for B up to 15 s (`RELAY_FORWARD_TIMEOUT_MS` in faces/relay-forward.ts),
+ * and its answer, B's or its own 502, should reach A before A gives up.
+ */
+export const RELAY_SEND_BUDGET_MS = 20_000
+
 export interface A2aClientOptions {
   /** `X-API-Key` value sent on peer requests; empty omits the header. */
   readonly apiKey: string
@@ -51,6 +65,11 @@ export interface A2aClientOptions {
    * the named-only posture (transition).
    */
   readonly originClaim?: (target: { readonly url: string; readonly method: string; readonly body?: string }) => Record<string, string>
+  /**
+   * #1477 3b-3b-ii-c: the relay a direct request to `baseUrl` goes through, under this host's sender grant; undefined to
+   * send it straight (docs/design/1477-relay-send.md).
+   */
+  readonly relayFor?: (baseUrl: string) => RelayRoute | undefined
   /** Delayed-callback seam (HTTP timeouts). */
   readonly schedule: A2aSchedule
   /** HTTP seam. */
@@ -142,7 +161,7 @@ export class A2aClient {
     this.options = options
   }
 
-  private headers(json: boolean, url: string, method: string, body?: string): Record<string, string> {
+  private headers(json: boolean, url: string, method: string, body?: string, signedUrl = url): Record<string, string> {
     const headers: Record<string, string> = {}
     if (json) headers['Content-Type'] = 'application/json'
     const apiKey = this.options.apiKeyFor?.(url) ?? this.options.apiKey
@@ -154,7 +173,7 @@ export class A2aClient {
     // peer request when the signer is wired (full-card reads and delivery
     // verification both ride it).
     if (this.options.originClaim !== undefined) {
-      for (const [key, value] of Object.entries(this.options.originClaim({ url, method, ...(body !== undefined ? { body } : {}) }))) headers[key] = value
+      for (const [key, value] of Object.entries(this.options.originClaim({ url: signedUrl, method, ...(body !== undefined ? { body } : {}) }))) headers[key] = value
     }
     return headers
   }
@@ -168,6 +187,8 @@ export class A2aClient {
     readonly connectionClose?: true
     /** The time budget for this request; defaults to the full HTTP budget. */
     readonly budgetMs?: number
+    /** The address A's claim names, when the request goes to another (a relay); defaults to where it goes. */
+    readonly signedUrl?: string
   }, baseUrl: string): Promise<unknown> {
     if (init.signal?.aborted) throw new Error('A2A request aborted before dispatch')
     const controller = new AbortController()
@@ -184,7 +205,7 @@ export class A2aClient {
       const url = `${baseUrl}${path}`
       const response = await this.options.fetch(url, {
         method: init.method,
-        headers: { ...this.headers(init.body !== undefined, url, init.method, init.body), ...(init.guard !== undefined ? { 'X-A2A-Guard': init.guard } : {}), ...(init.connectionClose === true ? { Connection: 'close' } : {}) },
+        headers: { ...this.headers(init.body !== undefined, url, init.method, init.body, init.signedUrl), ...(init.guard !== undefined ? { 'X-A2A-Guard': init.guard } : {}), ...(init.connectionClose === true ? { Connection: 'close' } : {}) },
         ...(init.body !== undefined ? { body: init.body } : {}),
         signal: controller.signal,
       })
@@ -297,6 +318,11 @@ export class A2aClient {
     cancelTaskId?: string,
     handoff?: WireHandoffPayload,
   ): Promise<A2aRouteResult> {
+    // #1477 3b-3b-ii-c: under this host's sender grant for B, the request goes through the relay: asynchronous, signed for
+    // B's own face, with no wait guard; B's final result comes back under the same grant.
+    const relay = this.options.relayFor?.(baseUrl)
+    if (relay !== undefined) { asyncMode = true; guard = undefined }
+    const relayed = relay !== undefined ? { relay: { grantId: relay.grantId, targetPairId: relay.targetPairId, peerKey: relay.peerKey } } : {}
     const args: Record<string, unknown> = { team, message, caller_session: callerSession ?? this.options.sessionId }
     if (contextId !== undefined) args.context_id = contextId
     if (cancelTaskId !== undefined) args.cancel_task_id = cancelTaskId
@@ -329,12 +355,13 @@ export class A2aClient {
     let raw: WireRoute
     const dispatchedAt = Date.now()
     try {
-      raw = await this.http('/a2a/direct', {
+      raw = await this.http(relay !== undefined ? `/a2a/relay/${relay.grantId}/direct` : '/a2a/direct', {
         method: 'POST',
         body,
         ...(guard !== undefined ? { guard } : {}),
         ...(signal !== undefined ? { signal } : {}),
-      }, baseUrl) as WireRoute
+        ...(relay !== undefined ? { signedUrl: `${baseUrl}/a2a/direct`, budgetMs: RELAY_SEND_BUDGET_MS } : {}),
+      }, relay?.baseUrl ?? baseUrl) as WireRoute
     } catch (error) {
       const ownBudgetExhausted = (error as { ownBudgetExhausted?: unknown }).ownBudgetExhausted === true
       // F1 half-transaction fix (t-mth5gmxy): the 15s budget firing on a SYNC
@@ -450,6 +477,7 @@ export class A2aClient {
         ...(raw.receipt === 'none' || raw.receipt === 'routed' || raw.receipt === 'mailbox' ? { receipt: raw.receipt } : {}),
         ...(raw.handoff_accepted === true ? { handoffAccepted: true as const } : {}),
         ...(settlementRefused ? { settlementRefused: true as const } : {}),
+        ...relayed,
       }
     }
     const reply = this.replyText(raw.result, '')
@@ -469,6 +497,7 @@ export class A2aClient {
       ...(bridge !== undefined ? { bridge } : {}),
       ...(raw.receipt === 'none' || raw.receipt === 'routed' || raw.receipt === 'mailbox' ? { receipt: raw.receipt } : {}),
       ...(settlementRefused ? { settlementRefused: true as const } : {}),
+      ...relayed,
     }
   }
 
