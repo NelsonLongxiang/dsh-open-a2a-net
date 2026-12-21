@@ -52,6 +52,7 @@ import { createLiveNetConfig, forgetPeerEntries } from './live-net-config.ts'
 import { CLI_HANDLE_RE, CliDepositStore, markReturnedReceipt, remoteCliTarget, type ReceiptSettlement } from './cli-deposit.ts'
 import { WakeBlockedError, WakeCoordinator, canQueueBlockedWake, heapPressureWarning, isGlobalWakeBudgetBlock, readProcessSwapBytes, wakeRefusalText, type WakeBlockReason, type WakePath, type WakePriority } from './wake-guard.ts'
 import { archivedBySameReceipt, relayPair } from './task-ledger-rows.ts'
+import { relayRouteFor } from './relay-send.ts'
 import { cliHomeChoices, cliHomeOrigin, decideCliHome } from './cli-home.ts'
 import { forwardScope, outboundScope, type OutboundScopeRecords } from './outbound-scope.ts'
 import { createDirectForward, ForwardBirths, preflightDirectForward, receiptBypassLimitsFrom } from './direct-forward.ts'
@@ -975,6 +976,8 @@ export function apply(ctx: Context, bootConfig: Config): void {
     // with the node card key (single identity anchor). Until the server
     // settles the URL is unknown; receivers read that as an absent claim.
     originClaim: originClaimHeaders,
+    // #1477 3b-3b-ii-c: a direct request for a host this host's owner granted a relay for goes through that relay.
+    relayFor: baseUrl => relayRouteFor(baseUrl, { grants: relayHopGrants, paired: pairedPeersBook }, Date.now()),
     schedule,
     fetch: fetchImpl,
   })
@@ -6517,7 +6520,7 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
           if (result.ok && routedReceipt) {
             if (result.settlementRefused !== true && !settleOwnInbound(args.message, args.team, { caller: callerSession ?? '', proof: 'in-process', ingress: 'local' })) return { ok: false, error: 'receipt reached the peer but local settlement commit failed; task remains owed', code: -32000, receipt: 'none', next: 'Check local ledger / disk health (`a2a_tasks` and host logs) and reconcile this task before retrying.' }
           }
-          else if (result.ok) trackOwedTask(taskId, args.team, candidate, result, callbackAddress, briefOf(args.message), sender, await peerBirth(fetch, candidate, target === args.team ? undefined : target))
+          else if (result.ok) trackOwedTask(taskId, args.team, candidate, result, callbackAddress, briefOf(args.message), sender, { ...await peerBirth(fetch, candidate, target === args.team ? undefined : target), ...(result.relay !== undefined ? { ...relayPair(result.relay.grantId, result.relay.targetPairId), peerKey: result.relay.peerKey } : {}) })
           const notes: string[] = []
           if (result.ok && args.async === true && result.task_status === 'TASK_STATE_DELIVERED' && !routableCallerLabel(callerSession)) {
             notes.push(unroutableCallerNote(String(callerSession ?? session)))

@@ -99,6 +99,8 @@ export interface A2aRouteOk {
   readonly receiverBookkeeping?:'failed'
   /** Actual member face returned by a forwarded peer delivery. */
   readonly deliveredTo?: string
+  /** #1477 3b-3b-ii-c: the request went to B through a relay, under this sender grant, to B's pairing here and the key it pins. */
+  readonly relay?: { readonly grantId: string; readonly targetPairId: string; readonly peerKey: string }
   /**
    * #298: the peer declares `result.text` is the member's own final reply — never a host-authored placeholder
    * (flush timeout, dead session), a bridge round or a delivered marker. Absent from older peers.
