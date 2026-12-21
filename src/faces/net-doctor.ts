@@ -28,7 +28,8 @@ import { registerFace } from './route-policy.ts'
 /** Checks per source address in a sliding minute, and how many addresses the limiter remembers. */
 export const LINK_CHECKS_PER_MINUTE = 30
 const SOURCES_MAX = 1024
-const BODY_MAX = 4096
+/** The largest body the double-sided check takes; a relay forwarding a check to this face keeps the same cap. */
+export const LINK_CHECK_BODY_MAX = 4096
 
 /**
  * #282 S1: one next step for each refusal of the two doctor faces that names its cause. The link-check 404 is not among
@@ -118,7 +119,7 @@ export function registerNetDoctorFaces(webServer: WebServer, d: NetDoctorFaceDep
       let size = 0
       for await (const chunk of req) {
         size += (chunk as Buffer).length
-        if (size > BODY_MAX) { notFound(res); return }
+        if (size > LINK_CHECK_BODY_MAX) { notFound(res); return }
         chunks.push(chunk as Buffer)
       }
       const rawBody = new Uint8Array(Buffer.concat(chunks))

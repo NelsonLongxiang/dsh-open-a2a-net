@@ -254,7 +254,7 @@ review: {
 
 ## 10. 双向体检经 R
 
-- `POST /a2a/relay/<grantId>/check` 转到 B 的 `/a2a/link-check`，作用面 `check`；R 先核 B 的名片声明 `relayCheck`（第 2 节）。
+- `POST /a2a/relay/<grantId>/check` 转到 B 的 `/a2a/link-check`，作用面 `check`；R 先核 B 的名片声明 `relayCheck`（第 2 节）。其余与 `direct` 同法，正文上限是 B 的体检入口的 4 KiB（`LINK_CHECK_BODY_MAX`），不带要约。
 - 发起一侧：A 的控制面体检对只经 R 可达的对端改走这个入口（今天直连配对行的 `baseUrl`，`src/faces/pair.ts` 的 `link-check` 动作）。
 - B 的体检入口收经中继的请求，核对与 `direct` 相同：本跳、receiver 记录、A 走钉选的签名。经中继时：
   - 不要 `X-API-Key`；

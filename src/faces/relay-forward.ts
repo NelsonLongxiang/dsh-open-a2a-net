@@ -11,6 +11,7 @@
  * (src/relay-offer.ts); `GET /a2a/relay/<grantId>/card` hands the grant's source the target's card as R reads it.
  * `POST /a2a/relay/<grantId>/pair` (§4.2) forwards the source's proposal to the target's `/a2a/pair/propose` as `direct`
  * forwards, only under a grant pair, with R's offer for the grant in `x-a2a-grant-offer` for B to check.
+ * `POST /a2a/relay/<grantId>/check` (§10) forwards a double-sided check to the target's `/a2a/link-check` the same way.
  * @module @nelsonlongxiang/dsh-open-a2a-net/faces/relay-forward
  */
 import { createPublicKey, type KeyObject } from 'node:crypto'
@@ -28,6 +29,7 @@ import { RELAY_GRANT_OFFER_HEADER, relayOfferGrant, relayOfferHeader, signRelayO
 import { signRelayHop } from '../relay-hop.ts'
 import { RELAY_RESULT_AUD_HEADER, RELAY_RESULT_MAX_BYTES, RELAY_RESULT_PATH, RELAY_RESULT_SIG_HEADER, RELAY_RESULT_TS_HEADER, readRelayResult, verifyRelayResult } from '../relay-result.ts'
 import { MAX_ROUTE_BODY_BYTES } from '../transport-caps.ts'
+import { LINK_CHECK_BODY_MAX } from './net-doctor.ts'
 import { pairingIn } from './relay-grant.ts'
 import { readBounded } from './relay-result.ts'
 import { registerFace } from './route-policy.ts'
@@ -50,6 +52,7 @@ export const RELAY_FORWARD_MAX_ANSWER_BYTES = MAX_ROUTE_BODY_BYTES
 const FACES: ReadonlyMap<string, { readonly path: string; readonly capability: string; readonly cap: number; readonly offer: boolean }> = new Map([
   ['direct', { path: '/a2a/direct', capability: 'relayHop', cap: MAX_ROUTE_BODY_BYTES, offer: false }],
   ['pair', { path: '/a2a/pair/propose', capability: 'relayPair', cap: PAIR_WIRE_MAX, offer: true }],
+  ['check', { path: '/a2a/link-check', capability: 'relayCheck', cap: LINK_CHECK_BODY_MAX, offer: false }],
 ])
 const ENTRY = /^\/a2a\/relay\/(grant_[0-9a-f]{16})\/([a-z]+)$/
 
