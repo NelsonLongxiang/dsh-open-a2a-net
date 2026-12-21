@@ -53,6 +53,7 @@ import { CLI_HANDLE_RE, CliDepositStore, markReturnedReceipt, remoteCliTarget, t
 import { WakeBlockedError, WakeCoordinator, canQueueBlockedWake, heapPressureWarning, isGlobalWakeBudgetBlock, readProcessSwapBytes, wakeRefusalText, type WakeBlockReason, type WakePath, type WakePriority } from './wake-guard.ts'
 import { archivedBySameReceipt, relayPair } from './task-ledger-rows.ts'
 import { relayedResultOf, relayResultAttempt, relayRouteFor } from './relay-send.ts'
+import { relayRollbackTasks, writeRelayRollback } from './relay-rollback.ts'
 import { signRelayResult } from './relay-result.ts'
 import { cliHomeChoices, cliHomeOrigin, decideCliHome } from './cli-home.ts'
 import { forwardScope, outboundScope, type OutboundScopeRecords } from './outbound-scope.ts'
@@ -2868,6 +2869,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
         get pairedPinCounts() { return pairedPinCounts },
         get relayResultCounts() { return relayResultCounts },
         get relayHopCounts() { return relayHopCounts },
+        get relayRollback() { return relayRollback },
         get relayForwardCounts() { return relayForwardCounts },
         get relayResultForwardCounts() { return relayResultForwardCounts },
         get ownCardUrl() { return ownCardUrl }, ownCanvasFingerprint,
@@ -4513,6 +4515,14 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     const diff = liveNet.reload(overlay, message => logger.warn(message))
     if (typeof overlay.teamScope === 'boolean') ownerTeamScope = overlay.teamScope
     if (diff.changed.length === 0) return
+    // #1477 L8 A: pinned keys went off. The relayed tasks still open finish as they entered; list them for the owner.
+    if (diff.changed.includes('originClaimPinnedKeys') && config.originClaimPinnedKeys !== true) {
+      try {
+        const list = writeRelayRollback(join(home, 'a2a', 'relay-rollback.json'), relayRollbackTasks(taskLedger.list()), Date.now())
+        relayRollback = { at: list.at, tasks: list.tasks.length }
+        logger.warn(`a2a: pinned keys turned off; ${String(list.tasks.length)} relayed task(s) still open, listed in a2a/relay-rollback.json${list.tasks.length > 0 ? `: ${list.tasks.map(task => task.taskId).join(', ')}` : ''}`)
+      } catch (error) { logger.warn(`a2a: pinned keys turned off; the relayed reconciliation list was not written: ${String(error)}`) }
+    }
     if (diff.changed.includes('originClaimByPeer')) {
       originClaimByPeer = normalizeOriginClaimByPeer(config.originClaimByPeer)
       for (const row of originClaimByPeer.ignored) logger.warn(originClaimByPeerWarning(row))
@@ -4533,6 +4543,8 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
   const relayResultCounts: RelayResultCounts = { settled: 0, replay: 0, conflict: 0, refused: 0, late: 0 }
   // #1477 3b-3b: requests through a relay taken here, and refused by why (the caller is told only `relay-hop`).
   const relayHopCounts: { taken: number; refused: Partial<Record<RelayedClaimRefusal, number>> } = { taken: 0, refused: {} }
+  /** #1477 L8 A: the last reconciliation list this process wrote when pinned keys went off. */
+  let relayRollback: { readonly at: string; readonly tasks: number } | undefined
   // #1477 3b-3b-ii-a: requests this host forwarded as the relay, and refused by why.
   const relayForwardCounts: RelayForwardCounts = { forwarded: 0, refused: {} }
   const relayResultForwardCounts: RelayResultForwardCounts = { forwarded: 0, refused: {} }
@@ -4556,7 +4568,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       audiences: [ownCardUrl, ...config.originClaimAudiences ?? []], now: Date.now(),
     })
     if (relayed !== undefined) {
-      if (relayed.why !== undefined) { relayHopCounts.refused[relayed.why] = (relayHopCounts.refused[relayed.why] ?? 0) + 1; logger.warn(`a2a: relayed request refused (${relayed.why})`) }
+      if (relayed.why !== undefined) relayHopCounts.refused[relayed.why] = (relayHopCounts.refused[relayed.why] ?? 0) + 1
       if (!relayed.verdict.ok) noteClaimReject(req, relayed.verdict.reason)
       else { relayHopCounts.taken += 1; originClaimMeter.note(req, 'bound', { source: originOf(relayed.verdict.callerUrl), team: relayed.verdict.caller, verified: true }) }
       return relayed.verdict
@@ -5044,6 +5056,12 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       remoteCliProof,
       forwardReceiptBasis: (taskId, caller, cliHandle, claim) => forwardReceiptBasis(taskLedger.find(taskId), caller, cliHandle, claim),
       superagentIntakeBasis,
+      relayAdmissionOpen: () => {
+        if (config.originClaimPinnedKeys === true) return true
+        relayHopCounts.refused.unpinned = (relayHopCounts.refused.unpinned ?? 0) + 1
+        logger.warn('a2a: relayed request refused (unpinned) at admission: pinned keys turned off since its check')
+        return false
+      },
       teamReceiptBasis: (taskId, caller, target, onBehalfOf, claim) => teamReceiptBasis(taskLedger.find(taskId), caller, target, onBehalfOf, claim),
       forwardDirect: request => forwardDirect(request), ownCanvasFingerprint,
       ownPublicKey: encodePublicKey(createPublicKey(nodePrivateKey)),
