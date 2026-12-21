@@ -265,6 +265,7 @@ async function mountPairFace(options: {
       session: 'peer-s',
       capabilities: {},
     } as never),
+    originClaim: () => ({}),
     peerFetch: (async (_url: string, init?: RequestInit) => {
       const sent = JSON.parse(String(init?.body ?? '{}')) as { blueprint?: { pairId?: string } }
       return new Response(JSON.stringify({ ok: true, pairId: sent.blueprint?.pairId, state: 'pending' }), { status: 200 })

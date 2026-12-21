@@ -154,6 +154,8 @@ function makeHost(opts: {
       if (opts.peerRouter !== undefined) return await opts.peerRouter(url, init)
       throw new Error(`unexpected peerFetch to ${url}`)
     }) as typeof globalThis.fetch,
+    // What this host would sign, named so a fake peer can tell what it was signed for.
+    originClaim: target => ({ 'X-Test-Claim': `${target.method} ${target.url}` }),
     logger: { info: m => logs.push(`INFO:${m}`), warn: m => logs.push(`WARN:${m}`) },
     now: opts.now,
     nonce: () => `nonce-${String(++nonceSeq).padStart(4, '0')}`,
@@ -1035,5 +1037,116 @@ describe('#1477 3b-5 §5 pair faces — a proposal through a relay', () => {
     configureOwnerDelegates({ check: () => undefined as never, audit: () => true })
     expect((await s.hostB.call('/__dsh_a2a/pair', 'POST', { action: 'unpair', id: sent.pairId }, { headers: ownerHeaders })).status).toBe(200)
     expect(await accept(s, sent)).toMatchObject({ status: 200, body: { ok: true, pairId: sent.pairId } })
+  })
+})
+
+describe('#1477 3b-5 slice 4 pair faces — what A reads before proposing through a relay', () => {
+  const NOW = 1_766_275_200_000
+  const DAY = 86_400_000
+  const iso = (t: number) => new Date(t).toISOString()
+  const R_URL = 'http://relay.test:9', A_URL = 'http://alpha.test:1', B_URL = 'http://beta.test:2'
+  const RELAY_PAIR = 'pair_00000000000000a2'
+  const GRANT = 'grant_00000000000000c3', BACK = 'grant_00000000000000d4'
+  const PERIOD = [iso(NOW - DAY), iso(NOW + 30 * DAY)] as const
+  const OFFERS = `${R_URL}/a2a/relay/offers`, CARD = `${R_URL}/a2a/relay/${GRANT}/card`
+  /** A host's card as R reads it from the host: signed, within its period. */
+  const cardOf = (host: FakeHost) => signCard({ name: `Host ${host.team}`, session: `sess-${host.team}`, team: host.team, expiresAt: NOW + DAY }, host.key)
+
+  /** A, paired with R and the pairing reviewed; B, which issued an invite; R, a fake answering A's two reads. */
+  async function setUp() {
+    const relay = generateKeyPairSync('ed25519')
+    const routes: Record<string, () => Response> = {}
+    const seen: string[] = []
+    const hostA = makeHost({
+      team: 'alpha', baseUrl: A_URL, now: () => NOW,
+      peerRouter: async (url, init) => {
+        seen.push(`${init?.method ?? ''} ${url} [${(init?.headers as Record<string, string>)['X-Test-Claim'] ?? ''}]`)
+        const route = routes[url]
+        if (route === undefined) throw new Error(`no route to ${url}`)
+        return route()
+      },
+    })
+    const hostB = makeHost({ team: 'beta', baseUrl: B_URL, now: () => NOW })
+    const review = { by: 'browser-owner' as const, at: iso(NOW), basis: 'pairing-confirmation' as const }
+    const book = new PairedPeers(hostA.pairedPath, () => NOW)
+    expect(book.add({ id: RELAY_PAIR, name: 'relay', baseUrl: R_URL, team: 'zone-r', publicKey: encodePublicKey(relay.publicKey), audiences: [R_URL], verifiedCallerUrls: [R_URL], review }).ok).toBe(true)
+    const invite = (await hostB.call('/__dsh_a2a/pair', 'POST', { action: 'invite' }, { headers: ownerHeaders })).body.invite as PairInvite
+    const fields = {
+      relayKeyFp: hostKeyFingerprint(encodePublicKey(relay.publicKey))!, ts: String(NOW),
+      grant: [GRANT, '1', ['direct', 'pair'], ...PERIOD] as [string, string, string[], string, string],
+      reverse: [BACK, '1', ['direct', 'pair'], ...PERIOD] as [string, string, string[], string, string],
+      sourceKeyFp: hostA.fingerprint, sourceUrl: A_URL, targetKeyFp: hostB.fingerprint, targetUrl: B_URL,
+    }
+    const json = (status: number, value: unknown) => () => new Response(JSON.stringify(value), { status })
+    routes[OFFERS] = json(200, { ok: true, offers: [signRelayOffer(fields, relay.privateKey)] })
+    routes[CARD] = json(200, cardOf(hostB))
+    const ask = async (over: Record<string, unknown> = {}) =>
+      await hostA.call('/__dsh_a2a/pair', 'POST', { action: 'relay-offers', invite, relayPairId: RELAY_PAIR, ...over }, { headers: ownerHeaders })
+    return { relay, routes, seen, hostA, hostB, book, invite, fields, json, ask }
+  }
+
+  it('shows the offers of a relay A is paired with that fit the invite, and B\'s card read through it under the invite\'s key', async () => {
+    const s = await setUp()
+    const shown = await s.ask()
+    expect(shown).toMatchObject({ status: 200, body: { ok: true, relayPairId: RELAY_PAIR, offers: [s.fields], peer: { team: 'beta', name: 'Host beta', fingerprint: s.hostB.fingerprint } } })
+    // Both reads go to R itself, each signed for the URL it asks.
+    expect(s.seen).toEqual([`GET ${OFFERS} [GET ${OFFERS}]`, `GET ${CARD} [GET ${CARD}]`])
+    // A reads; it writes nothing and leaves B's invite unspent.
+    expect(existsSync(join(s.hostA.dir, 'relay-grants.json'))).toBe(false)
+    expect(s.book.list()!.map(row => row.id)).toEqual([RELAY_PAIR])
+    expect(s.hostA.fetchedUrls).toEqual([])
+  })
+
+  it('refuses with a next step each: the relay pairing, the invite, R\'s answers, no offer that fits, a card under another key, a grant held already', async () => {
+    const s = await setUp()
+    const refused = async (over: Record<string, unknown>, status: number, code: string) => {
+      const answer = await s.ask(over)
+      expect(answer, code).toMatchObject({ status, body: { ok: false, code, next: pairRefusalNext(code) } })
+      expect(pairRefusalNext(code), code).not.toBe(pairRefusalNext('-'))
+    }
+    await refused({ relayPairId: 'relay' }, 400, 'id')
+    await refused({ relayPairId: 'pair_00000000000000ff' }, 404, 'unknown')
+    await refused({ invite: { ...s.invite, expires: NOW - 1 } }, 400, 'invite')
+    const own = (await s.hostA.call('/__dsh_a2a/pair', 'POST', { action: 'invite' }, { headers: ownerHeaders })).body.invite as PairInvite
+    await refused({ invite: own }, 400, 'self-pair')
+    expect(s.seen).toEqual([])
+
+    s.routes[OFFERS] = s.json(404, { ok: false })
+    await refused({}, 502, 'relay-refused')
+    s.routes[OFFERS] = () => { throw new Error('connect ECONNREFUSED') }
+    await refused({}, 502, 'relay-unreachable')
+    s.routes[OFFERS] = s.json(200, { ok: true })
+    await refused({}, 502, 'relay-answer')
+    // An offer for another target, or signed under another key than the one A pinned for R, does not fit.
+    s.routes[OFFERS] = s.json(200, { ok: true, offers: [signRelayOffer({ ...s.fields, targetKeyFp: s.hostA.fingerprint }, s.relay.privateKey), signRelayOffer(s.fields, s.hostB.key)] })
+    await refused({}, 409, 'no-offer')
+
+    s.routes[OFFERS] = s.json(200, { ok: true, offers: [signRelayOffer(s.fields, s.relay.privateKey)] })
+    s.routes[CARD] = s.json(200, cardOf(s.hostA))
+    await refused({}, 409, 'key-mismatch')
+    s.routes[CARD] = s.json(502, { ok: false, code: 'relay-unreachable' })
+    await refused({}, 502, 'relay-unreachable')
+    s.routes[CARD] = s.json(200, cardOf(s.hostB))
+    expect((await s.ask()).status).toBe(200)
+
+    // A grant id A holds already, pinned on another pairing, is not offered again (design §12).
+    const other = generateKeyPairSync('ed25519')
+    const review = { by: 'browser-owner' as const, at: iso(NOW), basis: 'pairing-confirmation' as const }
+    expect(s.book.add({ id: 'pair_00000000000000f1', name: 'gamma', baseUrl: 'http://gamma.test:3', team: 'gamma', publicKey: encodePublicKey(other.publicKey), audiences: ['http://gamma.test:3'], verifiedCallerUrls: ['http://gamma.test:3'], review }).ok).toBe(true)
+    const grants = new RelayGrants(join(s.hostA.dir, 'relay-grants.json'), pairingIn(s.book), () => NOW)
+    expect(grants.confirm({ relayPairId: RELAY_PAIR, targetPairId: 'pair_00000000000000f1', scope: ['direct'], notBefore: PERIOD[0], expiresAt: PERIOD[1], id: BACK, role: 'sender', generation: 1 }).ok).toBe(true)
+    await refused({}, 409, 'no-offer')
+    writeFileSync(join(s.hostA.dir, 'relay-grants.json'), '{')
+    await refused({}, 503, 'relay-grants-unreadable')
+
+    // A relay pairing the owner has not reviewed, or one revoked, is asked nothing.
+    const before = s.seen.length
+    s.book.unpair(RELAY_PAIR)
+    expect(s.book.add({ id: RELAY_PAIR, name: 'relay', baseUrl: R_URL, team: 'zone-r', publicKey: encodePublicKey(s.relay.publicKey), audiences: [R_URL] }).ok).toBe(true)
+    rmSync(join(s.hostA.dir, 'relay-grants.json'))
+    await refused({}, 409, 'relay-pairing')
+    expect(s.book.revoke(RELAY_PAIR).ok).toBe(true)
+    await refused({}, 404, 'unknown')
+    expect(s.seen.length).toBe(before)
   })
 })

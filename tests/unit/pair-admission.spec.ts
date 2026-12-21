@@ -137,6 +137,7 @@ function makeHost(opts: {
     },
     pairedPeersPath: pairedPath,
     fetchCard: async url => opts.cards.get(url),
+    originClaim: () => ({}),
     peerFetch: (async () => { throw new Error('unused') }) as typeof globalThis.fetch,
     ...(opts.autoAdmit !== undefined ? { autoAdmitEnabled: () => host.autoAdmit } : {}),
     canvasAdmit: {

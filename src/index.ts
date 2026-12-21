@@ -5405,6 +5405,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       relayGrantsPath: join(home, 'a2a', 'relay-grants.json'),
       fetchCard: async url => { const out = await client.fetchCardDetail(url); return out.ok ? out.card : undefined },
       peerFetch,
+      originClaim: originClaimHeaders,
       linkCheck: linkCheckPeer,
       autoAdmitEnabled: () => config.pairReceiverAutoAdmit === true,
       canvasAdmit: {

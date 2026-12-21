@@ -33,7 +33,7 @@ import type WebServer from '@deepseek-ai/dsh-host-webserver'
 import { canvasOwnerFingerprint } from '../canvas-id.ts'
 import { encodePublicKey } from '../card.ts'
 import { sameHostUrl } from '../live-net-config.ts'
-import { isRootOriginUrl, originOf } from '../origin-claim.ts'
+import { isRootOriginUrl, originOf, type OriginClaimTarget } from '../origin-claim.ts'
 import {
   halfFor, PAIR_TTL_MAX_MS, PAIR_VERSION, PAIR_WIRE_MAX, signPairBlueprint, verifyPairBlueprint,
   type PairBlueprint, type PairOpInput, type SignedPairBlueprint,
@@ -57,6 +57,7 @@ import { OWNER_DELEGATE_HEADER } from '../superagent/host/owner-delegate.ts'
 import { browserOwnerProof } from '../superagent/host/owner-proof.ts'
 import { applyNetworkOp, blueprintHttpUrl, type NetworkSettings } from '../superagent/host/staffing.ts'
 import type { A2aPeerCard } from '../types.ts'
+import { offersForInvite, relayCardFrom, relayOffersFrom, type RelayContactOffer, type RelayContactRefusal } from './relay-contact.ts'
 import { pairingIn } from './relay-grant.ts'
 import { registerFace } from './route-policy.ts'
 
@@ -100,6 +101,8 @@ export interface PairFaceDeps {
   readonly fetchCard: (url: string) => Promise<A2aPeerCard | undefined>
   /** Outbound HTTP fetch honoring `config.isolated` and `redirect: 'manual'`. */
   readonly peerFetch: typeof globalThis.fetch
+  /** #1477 3b-5: this host's OriginClaim headers for a request it sends (`originClaimHeaders` in src/index.ts); requests to a relay itself carry them. */
+  readonly originClaim: (target: OriginClaimTarget) => Record<string, string>
   /** #838 S2d: optional read-only link-check client (`linkCheckPeer` in src/index.ts), invoked with `{ bilateral: true }` only when opted in (`verifyLink: true` or `action: "link-check"`). */
   readonly linkCheck?: (peerUrl: string, options?: { readonly bilateral?: boolean }) => Promise<Record<string, unknown>>
   /** #838 S2b: opt-in switch (default false); when false, `accept` refuses any `admit` request and never writes to canvases. */
@@ -130,7 +133,7 @@ export interface PairFaceDeps {
 export function pairRefusalNext(code: string): string {
   switch (code) {
     case 'method':
-      return 'use GET /__dsh_a2a/pair to read state, or POST with action invite|propose|accept|reject|review-pair|revoke|unpair|link-check'
+      return 'use GET /__dsh_a2a/pair to read state, or POST with action invite|relay-offers|propose|accept|reject|review-pair|revoke|unpair|link-check'
     case 'owner-auth-unavailable':
       return 'restore or upgrade the host DSH browser owner auth service, then retry'
     case 'owner-delegate':
@@ -141,7 +144,7 @@ export function pairRefusalNext(code: string): string {
     case 'too-large':
       return 'send a JSON object within 32 KiB with a valid action and parameters'
     case 'action':
-      return 'pass action: "invite", "propose", "accept", "reject", "review-pair", "revoke", "unpair", or "link-check"'
+      return 'pass action: "invite", "relay-offers", "propose", "accept", "reject", "review-pair", "revoke", "unpair", or "link-check"'
     case 'address':
       return 'pass valid plain http(s) host URLs without credentials; for propose, ownAddress must match one of this host\'s confirmed pairing addresses'
     case 'invite':
@@ -157,7 +160,7 @@ export function pairRefusalNext(code: string): string {
     case 'peer-unreachable':
       return 'verify the peer host is running and reachable at targetUrl with a valid signed agent card, then retry'
     case 'key-mismatch':
-      return 'the card fetched from targetUrl does not match the invite\'s full public-key fingerprint; obtain a fresh invite from the intended host'
+      return 'the card fetched from targetUrl, or handed back by the relay, does not match the invite\'s full public-key fingerprint; obtain a fresh invite from the intended host'
     case 'peer-refused':
       return 'the peer rejected the pairing proposal (invite expired/used, rate limit, pending cap, or card mismatch); issue a fresh invite on the peer and retry'
     case 'id':
@@ -209,6 +212,18 @@ export function pairRefusalNext(code: string): string {
       return 'the pairing was not written because the relay grants its offer names could not be confirmed, for the reason the error gives; GET /__dsh_a2a/relay-grants shows what the book holds (a revoked or newer grant of the same id, or a full or unreadable book), then accept again or reject'
     case 'relay-grants-unwithdrawn':
       return 'the pairing was written but its relay grants were not, and it could not be withdrawn: check the disk under <dsh-home>/a2a/, unpair it (action unpair with its id), then accept the proposal again or reject it'
+    case 'relay-pairing':
+      return 'pick a relay this host is paired with and whose pairing its owner reviewed (review-pair); GET /__dsh_a2a/pair lists each pairing'
+    case 'relay-grants-unreadable':
+      return 'inspect and repair <dsh-home>/a2a/relay-grants.json before retrying; until it reads, this host cannot tell which grants it holds'
+    case 'relay-refused':
+      return 'the relay answered 404: a relay older than first contact through a relay does, and any relay does for a request it refuses (its log says why); ask the relay\'s owner to upgrade it or to check this host\'s pairing there'
+    case 'relay-unreachable':
+      return 'the relay did not answer, or could not read the peer\'s card; check that the relay is running and reaches the peer, then retry'
+    case 'relay-answer':
+      return 'the relay\'s answer, or the card it handed back, could not be read; check that the relay runs a version that offers first contact through a relay, then retry'
+    case 'no-offer':
+      return 'the relay offers no grant pair for this invite: its owner approves the pair of this host and the peer with approve-pair and the pair face, and the peer\'s address the relay holds must be one the invite lists; a grant id this host already holds is not offered again'
     case 'link-check-unavailable':
       return 'link-check is not wired on this host; run GET /__dsh_a2a/net-doctor instead'
     default:
@@ -489,6 +504,45 @@ export function registerPairFaces(webServer: WebServer, d: PairFaceDeps): void {
   }
   const refuseControl = (res: ServerResponse, status: number, code: string, error: string): void =>
     sendJson(res, status, { ok: false, code, error, next: pairRefusalNext(code) })
+  /** #1477 3b-5 slice 4: what each refusal from the relay is told to this host's owner as. */
+  const RELAY_CONTACT: Readonly<Record<RelayContactRefusal, readonly [number, string]>> = {
+    'relay-pairing': [409, 'relay-pairing'], refused: [502, 'relay-refused'], unreachable: [502, 'relay-unreachable'], answer: [502, 'relay-answer'], card: [409, 'key-mismatch'],
+  }
+  /**
+   * #1477 3b-5 (docs/design/1477-relay-first-contact.md §3 step 2, §4.1, §4.3): what this host reads before it proposes to
+   * an invite's host through a relay it is paired with: the relay's offers that fit the invite, and the card the relay reads
+   * for the first of them, under the invite's key. The invite, which the owner got by a way independent of the relay, is
+   * the anchor; the relay only carries.
+   * @param relayPairId this host's pairing with the relay, as the owner picks it
+   * @param invite the invite the other host's owner issued
+   * @returns the pairing, the offers in the relay's order, and the card; or the refusal to answer with
+   */
+  const relayContact = async (relayPairId: unknown, invite: PairInvite): Promise<
+    | { readonly ok: true; readonly relay: PairedPeer; readonly offers: readonly RelayContactOffer[]; readonly card: A2aPeerCard }
+    | { readonly ok: false; readonly status: number; readonly code: string; readonly error: string }
+  > => {
+    if (typeof relayPairId !== 'string' || !PAIR_ID_RE.test(relayPairId)) return { ok: false, status: 400, code: 'id', error: 'relayPairId must be pair_<16 hex>' }
+    if (invite.fingerprint === ownFingerprint) return { ok: false, status: 400, code: 'self-pair', error: 'a host cannot pair with itself' }
+    const rows = pairedPeers.list()
+    if (rows === undefined) return { ok: false, status: 503, code: 'unreadable', error: 'paired-peers.json is unreadable' }
+    const relay = rows.find(row => row.id === relayPairId && row.revokedAt === null)
+    if (relay === undefined) return { ok: false, status: 404, code: 'unknown', error: `no active pairing ${relayPairId}` }
+    const grants = new RelayGrants(d.relayGrantsPath, pairingIn(pairedPeers), now)
+    if (grants.list() === undefined) return { ok: false, status: 503, code: 'relay-grants-unreadable', error: 'relay-grants.json is unreadable' }
+    const contact = { peerFetch: d.peerFetch, sign: d.originClaim, now, timeoutMs: PAIR_FETCH_TIMEOUT_MS }
+    const refused = (why: { readonly reason: RelayContactRefusal; readonly detail?: string }, what: string) => {
+      const [status, code] = RELAY_CONTACT[why.reason]
+      return { ok: false as const, status, code, error: `${what} through ${relay.id}: ${why.reason}${why.detail !== undefined ? ` (${why.detail})` : ''}` }
+    }
+    const read = await relayOffersFrom(relay, contact)
+    if (!read.ok) return refused(read, 'could not read the relay\'s offers')
+    const offers = offersForInvite(read.offers, { ownKeyFp: ownFingerprint, invite, held: id => grants.lookup(id).state !== 'none' })
+    const first = offers[0]
+    if (first === undefined) return { ok: false, status: 409, code: 'no-offer', error: `relay ${relay.id} offers no grant pair for this invite` }
+    const card = await relayCardFrom(relay, first, invite, contact)
+    if (!card.ok) return refused(card, 'could not read the peer\'s card')
+    return { ok: true, relay, offers, card: card.card }
+  }
   // Wire intake returns ONE bare opaque answer for every refusal except 429 rate-limited (#1218).
   const notFound = (res: ServerResponse): void => sendJson(res, 404, { ok: false, error: 'not found' })
 
@@ -673,6 +727,19 @@ export function registerPairFaces(webServer: WebServer, d: PairFaceDeps): void {
             return
           }
           sendJson(res, 200, { ok: true, invite: issued.invite }, { 'Cache-Control': 'no-store' })
+          return
+        }
+
+        // #1477 3b-5 slice 4: what the owner looks at before proposing through a relay (design §3 step 2, §8).
+        if (action === 'relay-offers') {
+          const invite = parseInviteInput(body.invite, now())
+          if (invite === undefined) { refuseControl(res, 400, 'invite', 'invite must be an unexpired v1 PairInvite'); return }
+          const contact = await relayContact(body.relayPairId, invite)
+          if (!contact.ok) { refuseControl(res, contact.status, contact.code, contact.error); return }
+          sendJson(res, 200, {
+            ok: true, relayPairId: contact.relay.id, offers: contact.offers.map(offer => offer.fields),
+            peer: { team: contact.card.team, name: contact.card.name, fingerprint: invite.fingerprint },
+          }, { 'Cache-Control': 'no-store' })
           return
         }
 
