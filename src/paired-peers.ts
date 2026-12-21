@@ -115,7 +115,7 @@ export interface PairedReview {
   readonly at: string
   readonly basis: PairedReviewBasis
   /**
-   * #1477 3b-5: where the basis came from, in the owner's words (whose interface, when). The full fingerprint checked is
+   * #1477 3b-5: the owner's own detail on the basis (whose interface, when), beside its kind in `basis`. The full fingerprint checked is
    * the one of the key this row pins, and the addresses checked are the `verifiedCallerUrls` the same review wrote, so the
    * review does not copy them (docs/design/1477-relay-first-contact.md §7.2).
    */
@@ -126,9 +126,13 @@ export interface PairedReview {
 export const PAIRED_REVIEW_NOTE_MAX = 200
 /** A run of exactly 32 hex digits on its own: the shape of an invite code (`src/pair-intake.ts`). A 64-hex fingerprint is none. */
 const INVITE_CODE_SHAPE = /(?:^|[^0-9a-f])[0-9a-f]{32}(?:[^0-9a-f]|$)/i
-/** #1477 3b-5: a note an owner may give a review: 1 to 200 characters, no control character, nothing shaped like an invite code. */
+/**
+ * #1477 3b-5: a note the book writes on a review: 1 to 200 characters (code points) of plain text, with no control, format or
+ * line-separating character, and nothing shaped like an invite code. Reading takes any text, so a note never makes the book
+ * unreadable.
+ */
 export const validReviewNote = (note: unknown): note is string => typeof note === 'string' && note.length > 0
-  && note.length <= PAIRED_REVIEW_NOTE_MAX && !/\p{Cc}/u.test(note) && !INVITE_CODE_SHAPE.test(note)
+  && [...note].length <= PAIRED_REVIEW_NOTE_MAX && !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(note) && !INVITE_CODE_SHAPE.test(note)
 
 export type PairedInput = Pick<PairedPeer, 'id' | 'name' | 'baseUrl' | 'team' | 'publicKey' | 'audiences' | 'appliedNetwork' | 'verifiedCallerUrls' | 'review'>
 
@@ -397,7 +401,7 @@ export class PairedPeers {
    * @param options `replaceRevoked`: the owner has confirmed this pairing anew, so the tombstones it matches are cleared
    */
   add(input: PairedInput, options: { readonly replaceRevoked?: boolean } = {}): PairedResult {
-    if (!validInput(input)) return refuse('input')
+    if (!validInput(input) || (input.review?.note !== undefined && !validReviewNote(input.review.note))) return refuse('input')
     const rows = this.list()
     if (rows === undefined) return refuse('unreadable')
     const matches = (row: PairedPeer): boolean => sameHostUrl(row.baseUrl, input.baseUrl) || sameKey(row.publicKey, input.publicKey)
@@ -429,7 +433,8 @@ export class PairedPeers {
    */
   review(id: string, review: { readonly fingerprint: string; readonly verifiedCallerUrls: readonly string[]; readonly basis: PairedReviewBasis; readonly note?: string }): PairedResult {
     if (!/^[0-9a-f]{64}$/.test(review.fingerprint) || review.verifiedCallerUrls.length === 0
-      || !validVerifiedCallerUrls(review.verifiedCallerUrls) || !PAIRED_REVIEW_PAIR_BASES.includes(review.basis)) return refuse('input')
+      || !validVerifiedCallerUrls(review.verifiedCallerUrls) || !PAIRED_REVIEW_PAIR_BASES.includes(review.basis)
+      || (review.note !== undefined && !validReviewNote(review.note))) return refuse('input')
     const rows = this.list()
     if (rows === undefined) return refuse('unreadable')
     const found = rows.find(row => row.id === id)

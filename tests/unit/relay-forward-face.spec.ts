@@ -62,6 +62,7 @@ function relay(options: { relayHop?: boolean; answer?: RelayForwardAnswer | 'unr
   const counts: RelayForwardCounts = { forwarded: 0, refused: {} }
   const resultCounts: RelayResultForwardCounts = { forwarded: 0, refused: {} }
   const routes: Record<string, Handler> = {}
+  const logged: Array<readonly [string, string]> = []
   registerRelayForwardFace({ register: (row: { path: string; handler: Handler }) => { routes[row.path] = row.handler; return () => {} } } as never, {
     ctx: { effect: (fn: () => unknown) => fn() } as never,
     relayGrantsPath, pairedPeersPath,
@@ -71,6 +72,7 @@ function relay(options: { relayHop?: boolean; answer?: RelayForwardAnswer | 'unr
     send: async request => { sent.push(request); return options.answer ?? { status: 202, contentType: 'application/json', body: Buffer.from('{"accepted":true}') } },
     counts, resultCounts,
     now: () => clock,
+    logger: { info: line => { logged.push(['info', line]) }, warn: line => { logged.push(['warn', line]) }, debug: line => { logged.push(['debug', line]) } },
   })
   /** A signs a request the way it would send it to B straight (or to another host, or with another key). */
   const signed = (options: { to?: string; path?: string; by?: string; as?: readonly [string, string]; body?: string } = {}) => {
@@ -104,7 +106,7 @@ function relay(options: { relayHop?: boolean; answer?: RelayForwardAnswer | 'unr
     })
   }
   const resultPath = `${RELAY_FORWARD_PATH}/${grantId}/result`
-  return { post, signed, result, resultPath, answered: () => answered, sent, counts, resultCounts, grantId, grants, paired, rPublicKey: encodePublicKey(rKey.publicKey) }
+  return { post, signed, result, resultPath, answered: () => answered, sent, counts, resultCounts, logged, grantId, grants, paired, rPublicKey: encodePublicKey(rKey.publicKey) }
 }
 
 describe('#1477 3b-3b-ii-a: R forwards on /a2a/relay/<grant>/direct', () => {
@@ -262,6 +264,13 @@ describe('#1477 3b-3b-ii-d: R carries B\'s result to A on /a2a/relay/<grant>/res
     expect(r.counts).toEqual({ forwarded: 0, refused: {} })
   })
 
+  it('takes no result under a grant that does not name `direct` (#1477 3b-5 slice 1)', async () => {
+    const r = relay({ answer: settled, scope: ['pair', 'check'] })
+    expect(await r.post(r.result(), { path: r.resultPath })).toEqual({ status: 404, text: opaque })
+    expect(r.sent).toEqual([])
+    expect(r.resultCounts).toEqual({ forwarded: 0, refused: { grant: 1 } })
+  })
+
   it('refuses under a grant revoked, outside its period, or whose pairing with A or B is revoked', async () => {
     const revoked = relay({ answer: settled })
     expect(revoked.grants.revoke(revoked.grantId).ok).toBe(true)
@@ -290,6 +299,8 @@ describe('#1477 3b-3b-ii-d: R carries B\'s result to A on /a2a/relay/<grant>/res
   it('takes a result only by POST: anything else on the entry is a path refusal', async () => {
     const r = relay({ answer: settled })
     expect(await r.post(r.result(), { path: r.resultPath, method: 'GET' })).toEqual({ status: 404, text: opaque })
+    // A scan of the entry is counted, and its line goes to debug, not warn.
+    expect(r.logged).toEqual([['debug', `[a2a] relayed request on ${r.grantId} from 10.0.0.2 refused (path)`]])
     expect([r.counts, r.resultCounts]).toEqual([{ forwarded: 0, refused: { path: 1 } }, { forwarded: 0, refused: {} }])
   })
 })

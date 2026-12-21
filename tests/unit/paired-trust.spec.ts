@@ -406,6 +406,21 @@ describe('#1477 3b-1a paired trust record — L7 A: the owner reviews a row writ
     expect(stored().review).toEqual({ by: 'browser-owner', at: new Date(AT).toISOString(), basis: 'offline' })
   })
 
+  it('3b-5: the book itself keeps the note rules when it writes: an invite code, too long, a line break, not text is refused, nothing written', () => {
+    const { path, peers } = book()
+    const row = input(1)
+    expect(peers.add(row).ok).toBe(true)
+    const before = readFileSync(path, 'utf8')
+    const review = { fingerprint: fp(row.publicKey), verifiedCallerUrls: [host(1)], basis: 'offline' as const }
+    for (const note of ['invite ' + 'ab'.repeat(16), 'x'.repeat(201), '\u{1F642}'.repeat(201), 'two\nlines', 'a\u2028b', 'right\u202eleft', '', 7]) {
+      expect(peers.review(row.id, { ...review, note: note as string }), String(note)).toEqual({ ok: false, reason: 'input' })
+      expect(peers.add(input(2, { verifiedCallerUrls: [host(2)], review: { ...CONFIRMED, note: note as string } })), String(note)).toEqual({ ok: false, reason: 'input' })
+    }
+    expect(readFileSync(path, 'utf8')).toBe(before)
+    // 200 characters, counted as code points: an emoji is one.
+    expect(peers.review(row.id, { ...review, note: '\u{1F642}'.repeat(200) }).ok).toBe(true)
+  })
+
   it('L7-e: an unreviewed row is listed, revoked and unpaired as before, and a tombstone is not reviewed', () => {
     const { peers, trust } = book()
     const first = input(1), second = input(2)

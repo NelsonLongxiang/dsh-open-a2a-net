@@ -123,7 +123,8 @@ export function registerRelayResultFace(webServer: WebServer, d: RelayResultFace
         send(404, { ok: false })
       }
       // §5 items 3–6: this host is the audience, the row went through a relay, the grant is in force here with this host as
-      // the sender and names the same pairing, and the signature holds under that pairing's key.
+      // the sender and names the same pairing, and the signature holds under that pairing's key. The scope is left alone on
+      // purpose (§5 item 5, L6 A): a task sent while the grant named `direct` still settles after a change drops it.
       if (!d.audiences().some(audience => originOf(audience) === fields.audience)) { refuse('audience'); return }
       const row = d.row(fields.taskId)
       if (row?.relayGrantId === undefined || row.targetPairId === undefined) { refuse('no relayed task'); return }

@@ -159,6 +159,13 @@ describe('#1477 3b-3b-ii-d relayResultRouteFor: which relay a final result goes 
     expect(hostB().route('grant_00000000000000ff')).toBeUndefined()
   })
 
+  it('names none under a receiver grant that does not name `direct` (#1477 3b-5 slice 1)', () => {
+    const b = hostB()
+    const other = 'grant_00000000000000a3'
+    expect(b.grants.confirm({ relayPairId: R_PAIR, sourcePairId: A_PAIR, scope: ['pair', 'check'], ...b.period, id: other, role: 'receiver', generation: 1 }).ok).toBe(true)
+    expect(b.route(other)).toBeUndefined()
+  })
+
   it('names none outside the period, once the grant is revoked, or once a pairing it pins is revoked', () => {
     const b = hostB()
     expect(b.route(GRANT, AT - 2 * HOUR)).toBeUndefined()

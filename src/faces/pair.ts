@@ -6,7 +6,8 @@
  *   Owner delegates and API peers are refused. Issues one-time 15-minute invites (`invite`), initiates first-contact
  *   pairing with a signed paired blueprint (`propose`), lists pending proposals and `paired-peers.json` (`GET`),
  *   confirms or rejects pending proposals locally (`accept` / `reject`), and revokes or unpairs stored peers
- *   (`revoke` / `unpair`). Confirming applies ONLY this host's `halfFor` ops atomically via `writeHomeA2a`
+ *   (`revoke` / `unpair`), and records the owner's review of a pairing (`review-pair`, #1477 L7 A). Confirming applies
+ *   ONLY this host's `halfFor` ops atomically via `writeHomeA2a`
  *   (hot-reloaded immediately, zero restart) and records the pinned peer in `paired-peers.json` (mode 0600),
  *   rolling back the config write if recording fails.
  * - `POST /a2a/pair/propose` — external first-contact intake face. Gate order:
@@ -158,7 +159,7 @@ export function pairRefusalNext(code: string): string {
     case 'exists':
       return 'this host is already actively paired with that peer address or public key; unpair or revoke it first if you intend to replace it'
     case 'revoked':
-      return 'this peer has a revocation tombstone; pass replaceRevoked: true after owner confirmation to re-pair, or leave it revoked'
+      return 'this peer has a revocation tombstone, which is never reviewed or used again; to pair with it again, propose or accept a new pairing with replaceRevoked: true after owner confirmation, or leave it revoked'
     case 'full':
       return 'paired-peers.json has reached its 256-entry capacity; unpair an unused active peer before adding a new one'
     case 'unreadable':
@@ -1050,6 +1051,7 @@ export function registerPairFaces(webServer: WebServer, d: PairFaceDeps): void {
             refuseControl(res, statusForPairedRefusal(result.reason), result.reason, `review-pair refused: ${result.reason}`)
             return
           }
+          d.logger?.info(`a2a pair: reviewed ${id} on ${basis}`)
           sendJson(res, 200, { ok: true, peer: result.peer })
           return
         }
@@ -1175,7 +1177,7 @@ export function registerPairFaces(webServer: WebServer, d: PairFaceDeps): void {
           return
         }
 
-        refuseControl(res, 400, 'action', 'action must be invite, propose, accept, reject, revoke, unpair, or link-check')
+        refuseControl(res, 400, 'action', 'action must be invite, propose, accept, reject, review-pair, revoke, unpair, or link-check')
       })()
     }),
   }), 'a2a: host pairing control face')
