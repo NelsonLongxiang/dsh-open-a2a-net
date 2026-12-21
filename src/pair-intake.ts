@@ -12,6 +12,7 @@
  */
 import { createHash, createPublicKey, randomBytes } from 'node:crypto'
 import { PAIR_TTL_MAX_MS } from './pair-blueprint.ts'
+import { inviteIdOf, inviteProofHolds } from './relay-pair-proof.ts'
 import { blueprintHttpUrl } from './superagent/host/staffing.ts'
 
 export const INVITE_VERSION = 1
@@ -62,7 +63,7 @@ export function inviteMatchesKey(invite: Pick<PairInvite, 'fingerprint'>, cardPu
   return found !== undefined && found === invite.fingerprint
 }
 
-export type InviteRefusal = 'unknown' | 'used' | 'expired' | 'fingerprint'
+export type InviteRefusal = 'unknown' | 'used' | 'expired' | 'fingerprint' | 'proof'
 export type InviteSpend = { readonly ok: true; readonly invite: PairInvite } | { readonly ok: false; readonly reason: InviteRefusal }
 
 /**
@@ -70,6 +71,7 @@ export type InviteSpend = { readonly ok: true; readonly invite: PairInvite } | {
  * tell a remote presenter which one it was.
  */
 export class PairInviteBook {
+  /** By the invite's id (`inviteIdOf`): a presenter names it by the nonce, or through a relay by the id (3b-5 §5.2). */
   private readonly held = new Map<string, { readonly invite: PairInvite; spent: boolean }>()
 
   /**
@@ -89,7 +91,7 @@ export class PairInviteBook {
     if (fingerprint === undefined) return { ok: false, reason: 'key' }
     if (addresses.length === 0 || addresses.length > INVITE_ADDRESSES_MAX || !addresses.every(address => blueprintHttpUrl(address))) return { ok: false, reason: 'address' }
     const invite: PairInvite = Object.freeze({ v: INVITE_VERSION, nonce: this.nonce(), fingerprint, addresses: Object.freeze([...addresses]), expires: this.now() + INVITE_TTL_MS })
-    this.held.set(invite.nonce, { invite, spent: false })
+    this.held.set(inviteIdOf(invite.nonce), { invite, spent: false })
     return { ok: true, invite }
   }
 
@@ -99,18 +101,34 @@ export class PairInviteBook {
    * @param presented the nonce and the fingerprint the presenter read from the code
    */
   spend(presented: { readonly nonce: string; readonly fingerprint: string }): InviteSpend {
-    const entry = this.held.get(presented.nonce)
+    return this.take(inviteIdOf(presented.nonce), presented.fingerprint, () => true)
+  }
+
+  /**
+   * Spend an invite named by its id, with the proof that the presenter holds its nonce (3b-5 §5.2): a proposal through a
+   * relay carries no nonce. The same rules as `spend`; a proof that does not hold is refused without spending the invite.
+   * @param presented the invite's id and the fingerprint the presenter read from the code; the proof, and the pairing and
+   *   the presenter's key fingerprint it binds
+   */
+  spendByProof(presented: { readonly id: string; readonly fingerprint: string; readonly proof: string; readonly pairId: string; readonly sourceKeyFp: string }): InviteSpend {
+    const bound = { pairId: presented.pairId, sourceKeyFp: presented.sourceKeyFp, targetKeyFp: presented.fingerprint }
+    return this.take(presented.id, presented.fingerprint, nonce => inviteProofHolds(nonce, bound, presented.proof))
+  }
+
+  private take(id: string, fingerprint: string, holds: (nonce: string) => boolean): InviteSpend {
+    const entry = this.held.get(id)
     if (entry === undefined) return { ok: false, reason: 'unknown' }
     if (entry.invite.expires <= this.now()) return { ok: false, reason: 'expired' }
     if (entry.spent) return { ok: false, reason: 'used' }
-    if (presented.fingerprint !== entry.invite.fingerprint) return { ok: false, reason: 'fingerprint' }
+    if (fingerprint !== entry.invite.fingerprint) return { ok: false, reason: 'fingerprint' }
+    if (!holds(entry.invite.nonce)) return { ok: false, reason: 'proof' }
     entry.spent = true
     return { ok: true, invite: entry.invite }
   }
 
   /** Forget expired invites; a spent one is kept until then so that a replay reads as used. */
   private prune(): void {
-    for (const [nonce, entry] of this.held) if (entry.invite.expires <= this.now()) this.held.delete(nonce)
+    for (const [id, entry] of this.held) if (entry.invite.expires <= this.now()) this.held.delete(id)
   }
 }
 

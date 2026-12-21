@@ -48,6 +48,10 @@ import {
   planPairedNetworkRollback, validReviewNote, type PairedInput, type PairedNetworkRollbackPlan, type PairedPeer, type PairedRefusal,
   type PairedReview, type PairedReviewBasis,
 } from '../paired-peers.ts'
+import { carriesRelayHeader } from '../relay-hop.ts'
+import type { RelayOffer } from '../relay-offer.ts'
+import { checkRelayedProposal } from '../relay-pair-intake.ts'
+import { signPairPending } from '../relay-pair-proof.ts'
 import { OWNER_DELEGATE_HEADER } from '../superagent/host/owner-delegate.ts'
 import { browserOwnerProof } from '../superagent/host/owner-proof.ts'
 import { applyNetworkOp, blueprintHttpUrl, type NetworkSettings } from '../superagent/host/staffing.ts'
@@ -67,6 +71,11 @@ export interface PendingPairProposal {
   readonly peerAudiences: readonly string[]
   /** The host's own addresses carried in the spent invite; bounds local audience / claim ops at confirm time. */
   readonly inviteAddresses: readonly string[]
+  /**
+   * #1477 3b-5 §5.1: the proposal came through a relay: this host's pairing with it, and the offer it signed. The
+   * proposer's key is its card's, and its address only its own word: the owner checks both independently (§7.1).
+   */
+  readonly relay?: { readonly pairId: string; readonly offer: RelayOffer }
 }
 
 /** One atomic network write onto the home patch layer (reuses `networkDeps().networkWrite` -> `writeHomeA2a`). */
@@ -338,7 +347,7 @@ function parseOpList(raw: unknown): readonly PairOpInput[] | undefined {
   return out
 }
 
-async function readBoundedJson(req: IncomingMessage, maxBytes: number): Promise<{ readonly ok: true; readonly body: unknown } | { readonly ok: false; readonly code: 'too-large' | 'body' }> {
+async function readBoundedJson(req: IncomingMessage, maxBytes: number): Promise<{ readonly ok: true; readonly body: unknown; readonly raw: Buffer } | { readonly ok: false; readonly code: 'too-large' | 'body' }> {
   const chunks: Buffer[] = []
   let size = 0
   try {
@@ -351,10 +360,11 @@ async function readBoundedJson(req: IncomingMessage, maxBytes: number): Promise<
   } catch {
     return { ok: false, code: 'body' }
   }
-  const text = Buffer.concat(chunks).toString('utf8')
+  const raw = Buffer.concat(chunks)
+  const text = raw.toString('utf8')
   if (Buffer.byteLength(text, 'utf8') > maxBytes) return { ok: false, code: 'too-large' }
   try {
-    return { ok: true, body: JSON.parse(text) as unknown }
+    return { ok: true, body: JSON.parse(text) as unknown, raw }
   } catch {
     return { ok: false, code: 'body' }
   }
@@ -593,6 +603,8 @@ export function registerPairFaces(webServer: WebServer, d: PairFaceDeps): void {
               ops: validHalf ? half.ops : [],
               receivedAt: entry.receivedAt,
               expires: entry.expires,
+              // #1477 3b-5 §5.1: through which relay, and the offer it signed.
+              ...(entry.proposal.relay !== undefined ? { relay: entry.proposal.relay } : {}),
             }
           })
           sendJson(res, 200, {
@@ -1182,6 +1194,78 @@ export function registerPairFaces(webServer: WebServer, d: PairFaceDeps): void {
     }),
   }), 'a2a: host pairing control face')
 
+  /**
+   * #1477 3b-5 §5.1: a proposal that came through a relay, decided on this branch alone. Any refusal is the same opaque
+   * 404 and never falls back to the direct branch. Synchronous throughout: the proof is checked, the invite spent and the
+   * entry written in one step, so a retry that arrives meanwhile meets the entry at item 6 and gets a receipt.
+   * @param req the request, its relay headers included
+   * @param res the answer
+   * @param source the address it arrived from: the relay's
+   * @param body the body, parsed
+   * @param raw the body's exact bytes: A's claim signs their digest
+   */
+  const relayedPropose = (req: IncomingMessage, res: ServerResponse, source: string, body: Record<string, unknown>, raw: Uint8Array): void => {
+    const refused = (why: string): void => {
+      d.logger?.warn(`a2a pair intake: relayed proposal refused (${why}) from ${source}`)
+      notFound(res)
+    }
+    const { invite, fromUrl, blueprint } = body
+    if (!isRecord(invite) || !isRecord(blueprint) || !blueprintHttpUrl(fromUrl)) { refused('input'); return }
+    const { id: inviteId, fingerprint, proof } = invite, { pairId } = blueprint
+    if (typeof inviteId !== 'string' || !FINGERPRINT_HEX.test(inviteId) || typeof fingerprint !== 'string' || typeof proof !== 'string' || typeof pairId !== 'string' || !PAIR_ID_RE.test(pairId)) {
+      refused('input')
+      return
+    }
+    const at = now()
+    // Items 2 to 5: R's hop and offer, A's card and claim (src/relay-pair-intake.ts).
+    const checked = checkRelayedProposal({
+      request: { method: req.method ?? '', url: req.url ?? '', rawHeaders: req.rawHeaders }, rawBody: raw, card: body.card, fromUrl,
+      ownKeyFp: ownFingerprint, audiences: [d.ownCardUrl(), ...d.currentNetwork().originClaimAudiences], now: at,
+    }, id => pairedPeers.list()?.find(peer => peer.id === id))
+    if (!checked.ok) { refused(checked.reason); return }
+    const { relayPairId, offer, card, sourceKeyFp } = checked.proposal
+    // §5.3: B's signed receipt; the invite's id is the one this request names.
+    const receipt = (state: 'pending' | 'paired'): void => {
+      const ts = String(at)
+      sendJson(res, 200, { ok: true, pairId, state, ts, ack: signPairPending({ pairId, inviteId, sourceKeyFp, targetKeyFp: ownFingerprint, state, ts }, d.nodePrivateKey) })
+    }
+    // Item 6: the same pairing already here under the same key of A: a retry, answered with a fresh receipt and nothing else.
+    const rows = pairedPeers.list()
+    if (rows === undefined) { refused('unreadable'); return }
+    const row = rows.find(peer => peer.id === pairId)
+    const waiting = pendingPairs.list().find(entry => entry.pairId === pairId)
+    if (row !== undefined || waiting !== undefined) {
+      const held = row !== undefined ? (row.revokedAt === null ? row.publicKey : undefined) : waiting!.proposal.blueprint.hosts[waiting!.proposal.blueprint.signer].publicKey
+      if (held !== card.publicKey) { refused('another pairing by this id'); return }
+      d.logger?.info(`a2a pair intake: relayed proposal ${pairId} again; receipt signed anew (${source})`)
+      receipt(row !== undefined ? 'paired' : 'pending')
+      return
+    }
+    // Item 9, the blueprint: both halves empty, this host's half, signed by A under its card's key and team.
+    const verified = verifyPairBlueprint(blueprint, at, { emptyHalves: true })
+    if (!verified.ok) { refused(`blueprint ${verified.reason}`); return }
+    const half = halfFor(verified.blueprint, { id: ownHostId(), publicKey: ownPublicKey })
+    if ('ok' in half) { refused(`blueprint ${half.reason}`); return }
+    if (verified.blueprint.hosts[verified.blueprint.signer].publicKey !== card.publicKey || half.other.publicKey !== card.publicKey || half.other.id.split('@')[0] !== card.team) {
+      refused('signer')
+      return
+    }
+    // Item 8: A's key and address are new here, so R's own key, paired here, never passes as A's. A tombstone is left to
+    // the owner at acceptance (`replaceRevoked`), as on a direct proposal.
+    const eligible = checkPairedEligible(rows, { baseUrl: fromUrl, publicKey: card.publicKey }, true)
+    if (!eligible.ok) { refused(eligible.code); return }
+    // Items 7 and 9: the proof, the invite spent, the entry written. The cap per source counts R's pairing and A's key.
+    const spent = inviteBook.spendByProof({ id: inviteId, fingerprint, proof, pairId, sourceKeyFp })
+    if (!spent.ok) { refused(`invite ${spent.reason}`); return }
+    const queued = pendingPairs.add(pairId, `${relayPairId} ${sourceKeyFp}`, {
+      blueprint: verified.blueprint, fromUrl, peerName: cleanText(card.name, card.team), peerTeam: cleanText(card.team, 'peer'),
+      peerAudiences: [fromUrl], inviteAddresses: spent.invite.addresses, relay: { pairId: relayPairId, offer },
+    })
+    if (!queued.ok) { refused(`pending ${queued.reason}`); return }
+    d.logger?.info(`a2a pair intake: queued relayed proposal ${pairId} from ${fromUrl} through ${relayPairId} (${source})`)
+    receipt('pending')
+  }
+
   ctx_effect(d.ctx, () => registerFace(webServer, {
     kind: 'exact',
     path: '/a2a/pair/propose',
@@ -1201,6 +1285,8 @@ export function registerPairFaces(webServer: WebServer, d: PairFaceDeps): void {
         notFound(res)
         return
       }
+      // #1477 3b-5 §5: a request with a relay header is decided on the relayed branch alone.
+      if (carriesRelayHeader(req.rawHeaders)) { relayedPropose(req, res, source, parsed.body, parsed.raw); return }
       const { invite, fromUrl, blueprint } = parsed.body
       if (!isRecord(invite) || typeof invite.nonce !== 'string' || typeof invite.fingerprint !== 'string' || !blueprintHttpUrl(fromUrl)) {
         d.logger?.warn(`a2a pair intake: missing invite or invalid fromUrl from ${source}`)

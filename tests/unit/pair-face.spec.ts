@@ -15,6 +15,10 @@ import { pairOpsScopeRefusal, pairRefusalNext, registerPairFaces, type PairFaceD
 import { PAIR_TTL_MAX_MS, PAIR_VERSION, PAIR_WIRE_MAX, signPairBlueprint, type PairBlueprint, type PairOpInput, type SignedPairBlueprint } from '../../src/pair-blueprint.ts'
 import { hostKeyFingerprint, PAIR_RATE_PER_SOURCE, PENDING_PER_SOURCE_MAX, PENDING_TTL_MS, type PairInvite } from '../../src/pair-intake.ts'
 import { PairedPeers } from '../../src/paired-peers.ts'
+import { signOriginClaim } from '../../src/origin-claim.ts'
+import { signRelayHop } from '../../src/relay-hop.ts'
+import { readRelayOfferHeader, relayOfferHeader, signRelayOffer } from '../../src/relay-offer.ts'
+import { inviteIdOf, inviteProofOf, pairPendingHolds } from '../../src/relay-pair-proof.ts'
 import { OWNER_DELEGATE_HEADER } from '../../src/superagent/host/owner-delegate.ts'
 import type { NetworkSettings } from '../../src/superagent/host/staffing.ts'
 import type { A2aPeerCard } from '../../src/types.ts'
@@ -94,6 +98,7 @@ function makeHost(opts: {
       stream.method = method
       stream.url = path
       stream.headers = options.headers ?? {}
+      stream.rawHeaders = Object.entries(options.headers ?? {}).flat()
       stream.socket = { remoteAddress: options.remoteAddress ?? '127.0.0.1' }
       return await new Promise((resolve) => {
         let status = 0
@@ -719,5 +724,150 @@ describe('#1477 L7 A pair faces — review-pair', () => {
     const review = { by: 'browser-owner', at: new Date(now).toISOString(), basis: 'peer-host-ui', note }
     expect(ok.body.peer).toMatchObject({ id: pairId, verifiedCallerUrls: [peer.baseUrl], review })
     expect(book.list()![0]).toMatchObject({ verifiedCallerUrls: [peer.baseUrl], review, revokedAt: null })
+  })
+})
+
+describe('#1477 3b-5 §5 pair faces — a proposal through a relay', () => {
+  const NOW = 1_766_275_200_000
+  const DAY = 86_400_000
+  const iso = (t: number) => new Date(t).toISOString()
+  const R_URL = 'http://relay.test:9', A_URL = 'http://alpha.test:1', B_URL = 'http://beta.test:2'
+  const RELAY_PAIR = 'pair_00000000000000b2'
+  const GRANT = 'grant_00000000000000c3'
+  const keyPair = () => { const { privateKey, publicKey } = generateKeyPairSync('ed25519'); return { privateKey, publicKey: encodePublicKey(publicKey) } }
+  type Keys = ReturnType<typeof keyPair>
+  const EMPTY: readonly [readonly PairOpInput[], readonly PairOpInput[]] = [[], []]
+
+  /** B, with R paired and reviewed, and an invite B's owner issued. */
+  async function setUp() {
+    const clock = { at: NOW }
+    const hostB = makeHost({ team: 'beta', baseUrl: B_URL, now: () => clock.at })
+    const relay = keyPair(), a = keyPair()
+    const review = { by: 'browser-owner' as const, at: iso(NOW), basis: 'pairing-confirmation' as const }
+    expect(new PairedPeers(hostB.pairedPath, () => clock.at).add({ id: RELAY_PAIR, name: 'relay', baseUrl: R_URL, team: 'zone-r', publicKey: relay.publicKey, audiences: [R_URL], verifiedCallerUrls: [R_URL], review }).ok).toBe(true)
+    const invite = (await hostB.call('/__dsh_a2a/pair', 'POST', { action: 'invite' }, { headers: ownerHeaders })).body.invite as PairInvite
+    return { clock, hostB, relay, a, invite }
+  }
+  type SetUp = Awaited<ReturnType<typeof setUp>>
+
+  /** A's proposal as R forwards it to B: A's card, blueprint, invite proof and claim, R's hop and offer, all at the clock. */
+  function relayed(s: SetUp, over: {
+    readonly key?: Keys; readonly pairId?: string; readonly ops?: readonly [readonly PairOpInput[], readonly PairOpInput[]]; readonly proofFor?: string; readonly hopKey?: Keys
+    /** The key and team the blueprint names for A, and signs with. */
+    readonly blueprintKey?: Keys; readonly blueprintTeam?: string; readonly invite?: PairInvite
+  } = {}) {
+    const a = over.key ?? s.a
+    const signer = over.blueprintKey ?? a
+    const invited = over.invite ?? s.invite
+    const pairId = over.pairId ?? 'pair_00000000000000e1'
+    const ops = over.ops ?? EMPTY
+    const card = signCard({ name: 'Host A', session: 'sess-a', team: 'alpha', capabilities: { route: true }, expiresAt: NOW + DAY }, a.privateKey)
+    const blueprint = signPairBlueprint({
+      v: PAIR_VERSION, pairId, issuedAt: s.clock.at, expires: s.clock.at + PAIR_TTL_MAX_MS,
+      hosts: [{ id: `${over.blueprintTeam ?? 'alpha'}@${canvasOwnerFingerprint(signer.publicKey)}`, publicKey: signer.publicKey }, { id: s.hostB.hostId, publicKey: s.hostB.publicKey }],
+      ops: ops as [PairOpInput[], PairOpInput[]], signer: 0,
+    }, signer.privateKey, { emptyHalves: ops === EMPTY })
+    if ('ok' in blueprint) throw new Error(blueprint.detail)
+    const sourceKeyFp = hostKeyFingerprint(a.publicKey)!
+    const proof = inviteProofOf(invited.nonce, { pairId: over.proofFor ?? pairId, sourceKeyFp, targetKeyFp: invited.fingerprint })
+    const invite = { id: inviteIdOf(invited.nonce), fingerprint: invited.fingerprint, proof }
+    const text = JSON.stringify({ invite, fromUrl: A_URL, blueprint, card })
+    const claim = signOriginClaim({ url: `${B_URL}/a2a/pair/propose`, method: 'POST', body: text }, { caller: 'alpha', callerUrl: A_URL, privateKey: a.privateKey, unbound: false, now: s.clock.at })
+    const hop = signRelayHop({ relayKeyId: RELAY_PAIR, grantId: GRANT, generation: 1 }, { method: 'POST', url: '/a2a/pair/propose', rawHeaders: Object.entries(claim).flat() }, (over.hopKey ?? s.relay).privateKey, s.clock.at)
+    if (!hop.ok) throw new Error(hop.reason)
+    const period = [iso(NOW - DAY), iso(NOW + 30 * DAY)] as const
+    const offer = signRelayOffer({
+      relayKeyFp: hostKeyFingerprint(s.relay.publicKey)!, ts: String(s.clock.at),
+      grant: [GRANT, '1', ['direct', 'pair'], ...period], reverse: ['grant_00000000000000d4', '1', ['direct', 'pair'], ...period],
+      sourceKeyFp, sourceUrl: A_URL, targetKeyFp: s.hostB.fingerprint, targetUrl: B_URL,
+    }, s.relay.privateKey)
+    return { pairId, sourceKeyFp, inviteId: invite.id, text, headers: { ...claim, ...hop.headers, 'X-A2A-Grant-Offer': relayOfferHeader(offer) } }
+  }
+  const send = (s: SetUp, sent: { readonly text: string; readonly headers: Record<string, string> }) =>
+    s.hostB.call('/a2a/pair/propose', 'POST', undefined, { rawBody: sent.text, headers: sent.headers, remoteAddress: '10.0.0.9' })
+  const listed = async (s: SetUp) => (await s.hostB.call('/__dsh_a2a/pair', 'GET', undefined, { headers: ownerHeaders })).body.pending as Array<Record<string, unknown>>
+  const pending = async (s: SetUp) => (await listed(s)).map(entry => entry.pairId)
+
+  it('takes it in with a receipt B signed; a retry gets a fresh receipt and changes nothing', async () => {
+    const s = await setUp()
+    const sent = relayed(s)
+    const first = await send(s, sent)
+    expect(first).toEqual({ status: 200, body: { ok: true, pairId: sent.pairId, state: 'pending', ts: String(NOW), ack: expect.any(String) }, headers: expect.anything() })
+    const receipt = { pairId: sent.pairId, inviteId: sent.inviteId, sourceKeyFp: sent.sourceKeyFp, targetKeyFp: s.hostB.fingerprint, state: 'pending' as const, ts: String(NOW) }
+    expect(pairPendingHolds(receipt, first.body.ack, s.hostB.publicKey)).toBe(true)
+    expect(await listed(s)).toEqual([expect.objectContaining({
+      pairId: sent.pairId, source: `${RELAY_PAIR} ${sent.sourceKeyFp}`, fromUrl: A_URL, ops: [],
+      peer: expect.objectContaining({ team: 'alpha', fingerprint: sent.sourceKeyFp }),
+      relay: { pairId: RELAY_PAIR, offer: readRelayOfferHeader(sent.headers['X-A2A-Grant-Offer']) },
+    })])
+    // B never fetches A's card through a relay: A's own signed card came in the body.
+    expect(s.hostB.fetchedUrls).toEqual([])
+
+    s.clock.at += 60_000
+    const again = await send(s, relayed(s))
+    expect(again.body).toMatchObject({ ok: true, pairId: sent.pairId, state: 'pending', ts: String(NOW + 60_000) })
+    expect(pairPendingHolds({ ...receipt, ts: String(NOW + 60_000) }, again.body.ack, s.hostB.publicKey)).toBe(true)
+    expect(await pending(s)).toEqual([sent.pairId])
+
+    // The same id under another key of A is another pairing: refused.
+    expect((await send(s, relayed(s, { key: keyPair() }))).status).toBe(404)
+    expect(s.hostB.logs).toContain('WARN:a2a pair intake: relayed proposal refused (another pairing by this id) from 10.0.0.9')
+  })
+
+  it('a retry after B\'s owner accepted reads paired', async () => {
+    const s = await setUp()
+    const sent = relayed(s)
+    expect(new PairedPeers(s.hostB.pairedPath, () => NOW).add({ id: sent.pairId, name: 'Host A', baseUrl: A_URL, team: 'alpha', publicKey: s.a.publicKey, audiences: [A_URL] }).ok).toBe(true)
+    const again = await send(s, sent)
+    expect(again.body).toMatchObject({ ok: true, pairId: sent.pairId, state: 'paired', ts: String(NOW) })
+    const receipt = { pairId: sent.pairId, inviteId: sent.inviteId, sourceKeyFp: sent.sourceKeyFp, targetKeyFp: s.hostB.fingerprint, state: 'paired' as const, ts: String(NOW) }
+    expect(pairPendingHolds(receipt, again.body.ack, s.hostB.publicKey)).toBe(true)
+    expect(await pending(s)).toEqual([])
+  })
+
+  it('refuses with the opaque 404 on the relayed branch alone, spending nothing and fetching nothing', async () => {
+    const s = await setUp()
+    const refusedFor = async (sent: { readonly text: string; readonly headers: Record<string, string> }, why: string): Promise<void> => {
+      // Fifteen seconds apart: proposals through R count against R's address, five a minute.
+      s.clock.at += 15_000
+      expect(await send(s, sent)).toMatchObject({ status: 404, body: { ok: false, error: 'not found' } })
+      expect(s.hostB.logs.at(-1)).toBe(`WARN:a2a pair intake: relayed proposal refused (${why}) from 10.0.0.9`)
+    }
+    await refusedFor(relayed(s, { hopKey: keyPair() }), 'bad-sig')
+    await refusedFor(relayed(s, { ops: [[{ op: 'network.peer.add', params: { url: B_URL } }], [{ op: 'network.peer.add', params: { url: A_URL } }]] }), 'blueprint ops')
+    await refusedFor(relayed(s, { proofFor: 'pair_00000000000000e2' }), 'invite proof')
+    // The blueprint names and is signed by another key than the card's and the claim's, or names A under another team.
+    await refusedFor(relayed(s, { blueprintKey: keyPair() }), 'signer')
+    await refusedFor(relayed(s, { blueprintTeam: 'gamma' }), 'signer')
+    // R as A: R's key is paired here, so it never passes as a new peer's.
+    await refusedFor(relayed(s, { key: s.relay }), 'exists')
+    // A body the direct branch would take, with a relay header: decided on the relayed branch, never the direct one.
+    const direct = relayed(s)
+    await refusedFor({ ...direct, text: JSON.stringify({ ...JSON.parse(direct.text), invite: { nonce: s.invite.nonce, fingerprint: s.invite.fingerprint } }) }, 'input')
+    expect(s.hostB.fetchedUrls).toEqual([])
+    expect(await pending(s)).toEqual([])
+    // The invite was never spent.
+    s.clock.at += 15_000
+    expect((await send(s, relayed(s))).body).toMatchObject({ ok: true, state: 'pending' })
+  })
+
+  it('the cap per source counts R\'s pairing and A\'s key, not R\'s address', async () => {
+    const s = await setUp()
+    const invites = [s.invite]
+    for (let i = 0; i < 3; i += 1) invites.push((await s.hostB.call('/__dsh_a2a/pair', 'POST', { action: 'invite' }, { headers: ownerHeaders })).body.invite as PairInvite)
+    for (const [i, invite] of invites.entries()) {
+      expect((await send(s, relayed(s, { key: keyPair(), invite, pairId: `pair_00000000000000f${String(i)}` }))).body, String(i)).toMatchObject({ ok: true, state: 'pending' })
+    }
+    expect((await pending(s)).length).toBe(PENDING_PER_SOURCE_MAX + 1)
+  })
+
+  it('a direct proposal with both halves empty is refused before the invite is spent', async () => {
+    const s = await setUp()
+    const sent = relayed(s)
+    const blueprint = (JSON.parse(sent.text) as { blueprint: SignedPairBlueprint }).blueprint
+    const direct = await s.hostB.call('/a2a/pair/propose', 'POST', { invite: { nonce: s.invite.nonce, fingerprint: s.invite.fingerprint }, fromUrl: A_URL, blueprint }, { remoteAddress: '10.0.0.8' })
+    expect(direct).toMatchObject({ status: 404 })
+    expect(s.hostB.logs.at(-1)).toMatch(/^WARN:a2a pair intake: blueprint refused \(ops\)/)
+    expect((await send(s, sent)).body).toMatchObject({ ok: true, state: 'pending' })
   })
 })
