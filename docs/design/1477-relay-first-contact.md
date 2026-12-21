@@ -84,7 +84,7 @@ A、B 两台主机互相连不上，各自都和 R 配过对、复核过；R 是
 
 ### 5.1 核对
 
-B 依次核对，任一不成立回不透明 404：
+B 核对下面各条，任一不成立回不透明 404：
 
 1. 限速与正文上限照今天：读正文之前按套接字地址限速（经中继时就是 R 的地址，每分钟 5 次，配对少见，够用），正文 32 KiB。
 2. 本跳：照 [1477-relay-hop.md](1477-relay-hop.md) §5 的顺序核。这一支与 `direct` 有四处不同：
@@ -113,7 +113,7 @@ B 依次核对，任一不成立回不透明 404：
    - 配对账本可读；
    - 花掉邀请。
 
-第 7 条核证明、第 9 条花邀请和写待定是一个同步步骤。同一 `pairId` 的并发重试在写待定时碰上 `duplicate`，也照第 6 条回回执。
+第 6 至 9 条在一个同步步骤里做完。花掉邀请之前什么都不改，拒绝又都是同一个 404，所以花邀请之前各条的先后不影响结果（代码的次序是 6、9 的蓝图、8、7，再花邀请、写待定）。待定满了（同来源 3 条、全局 20 条）时邀请已经花掉，与直连一样：A 重试只会碰上 `used`，要 B 的属主另发邀请。
 
 实现：第 2 至 5 条在 `src/relay-pair-intake.ts` 的 `checkRelayedProposal`，不读写账本；第 6 至 9 条在 `src/faces/pair.ts` 经中继那一支。这一支从读完正文到回执不让出执行，所以并发的重试在第 6 条就碰上已写的待定项，不会走到写待定。邀请簿按邀请 id 存，直连按 nonce 算出 id 再找（`src/pair-intake.ts` 的 `spend`、`spendByProof`）。第 8 条用 `checkPairedEligible`，墓碑照今天留给接受时的 `replaceRevoked`。
 
@@ -130,7 +130,7 @@ B 依次核对，任一不成立回不透明 404：
 
 经 R 的正文不带 nonce，带：
 
-- `id`：nonce 的 SHA-256，十六进制；
+- `id`：nonce 的 UTF-8 文字（不先按十六进制解码）的 SHA-256，小写十六进制；
 - `fingerprint`：A 从邀请里读到的 B 的指纹，照今天；
 - `proof`：以 nonce（UTF-8）为钥匙，对下面这个数组的 JSON 文字（UTF-8）算 HMAC-SHA256，十六进制：
 
@@ -161,7 +161,7 @@ B 按 `id` 找到自己发出的邀请，照今天核期限、是否用过和指
   ["a2a-pair-pending/1", pairId, 邀请 id, A 的指纹, B 的指纹, state, ts]
   ```
 
-- 签的是邀请 id（nonce 的摘要），所以回执里不出现 nonce。配对行不存邀请 id，`state` 为 `paired` 时，回执里的邀请 id 取自这次请求。
+- 签的是邀请 id（nonce 的摘要），所以回执里不出现 nonce。配对行和待定项都不存邀请 id，两种状态的回执里，邀请 id 都取自这次请求，B 不另核。所以和 B 配过对的 R，用自己的钥匙、拿 B–R 那条配对的 id 发一份经中继的提出，也能拿到一份 `paired` 回执；回执里的源指纹是 R 自己的，A 核不过，所以无害。
 - `state` 签在数组里，R 改不了。A 的页面照它显示「对端待接受」或「对端已接受」。
 - 重复提出（第 5.1 节第 6 条）回一份新签的回执，`ts` 换成当下，不新增任何状态。A 丢了应答、R 扣下回执时，A 原样重试就能拿到。R 签不出 A 的 Sig3，冒充不了重试。
 - 签名是标准 base64，与本跳证明、要约一致（`src/relay-pair-proof.ts` 的 `signPairPending`、`pairPendingHolds`）。冻结向量（`tests/unit/relay-pair-proof.spec.ts`）：B 的钥匙同第 8 节的要约向量（公钥 `MCowBQYDK2VwAyEAF0VTtFbd38aQjsqxwQH+arIeK6oGF3lbfUOmNIKZP9U=`），字段同第 5.2 节的向量，`state` 是 `pending`，`ts` 是 `1766275200000`；签名是 `GOGdl+uUHKDpCK1rSCq+hHY79YsNQdkZ/aq/rTIRaxYov9XM4WywgutNRPlkIFoT45lOdZdBIpkbIvzGbepWBg==`，原文是下面一行：

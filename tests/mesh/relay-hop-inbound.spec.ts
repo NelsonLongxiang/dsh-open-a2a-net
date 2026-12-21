@@ -54,6 +54,9 @@ describe('#1477 3b-3b-ii-b: B takes a request that came through a relay', () => 
       expect(confirmed).toMatchObject({ ok: true })
       const card = await (await fetch(`${b.baseUrl}/.well-known/agent-card.json`)).json() as { capabilities?: Record<string, unknown> }
       expect(card.capabilities?.relayHop).toBe(true)
+      // #1477 3b-5 slice 3: B takes a pairing proposal through a relay; the link check through it comes with slice 5.
+      expect(card.capabilities?.relayPair).toBe(true)
+      expect(card.capabilities).not.toHaveProperty('relayCheck')
 
       const state = async () => await (await fetch(`${b.baseUrl}/__dsh_a2a/state`)).json() as Record<string, any>
       /** A's request as A signs it, and as R forwards it with its proof for the hop. */

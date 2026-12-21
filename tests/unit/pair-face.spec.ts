@@ -769,6 +769,8 @@ describe('#1477 3b-5 §5 pair faces — a proposal through a relay', () => {
     readonly key?: Keys; readonly pairId?: string; readonly ops?: readonly [readonly PairOpInput[], readonly PairOpInput[]]; readonly proofFor?: string; readonly hopKey?: Keys
     /** The key and team the blueprint names for A, and signs with. */
     readonly blueprintKey?: Keys; readonly blueprintTeam?: string; readonly invite?: PairInvite
+    /** The key the blueprint names for B's side, B's own by default. */
+    readonly target?: Keys
   } = {}) {
     const a = over.key ?? s.a
     const signer = over.blueprintKey ?? a
@@ -778,7 +780,10 @@ describe('#1477 3b-5 §5 pair faces — a proposal through a relay', () => {
     const card = signCard({ name: 'Host A', session: 'sess-a', team: 'alpha', capabilities: { route: true }, expiresAt: NOW + DAY }, a.privateKey)
     const blueprint = signPairBlueprint({
       v: PAIR_VERSION, pairId, issuedAt: s.clock.at, expires: s.clock.at + PAIR_TTL_MAX_MS,
-      hosts: [{ id: `${over.blueprintTeam ?? 'alpha'}@${canvasOwnerFingerprint(signer.publicKey)}`, publicKey: signer.publicKey }, { id: s.hostB.hostId, publicKey: s.hostB.publicKey }],
+      hosts: [
+        { id: `${over.blueprintTeam ?? 'alpha'}@${canvasOwnerFingerprint(signer.publicKey)}`, publicKey: signer.publicKey },
+        over.target === undefined ? { id: s.hostB.hostId, publicKey: s.hostB.publicKey } : { id: `beta@${canvasOwnerFingerprint(over.target.publicKey)}`, publicKey: over.target.publicKey },
+      ],
       ops: ops as [PairOpInput[], PairOpInput[]], signer: 0,
     }, signer.privateKey, { emptyHalves: ops === EMPTY })
     if ('ok' in blueprint) throw new Error(blueprint.detail)
@@ -861,6 +866,31 @@ describe('#1477 3b-5 §5 pair faces — a proposal through a relay', () => {
     expect(s.hostB.fetchedUrls).toEqual([])
     expect(await pending(s)).toEqual([])
     // The invite was never spent.
+    s.clock.at += 15_000
+    expect((await send(s, relayed(s))).body).toMatchObject({ ok: true, state: 'pending' })
+  })
+
+  it('refuses a tombstone under the same id and A\'s address on another pairing in force, and a blueprint for another host (§5.1 items 6, 8, 9)', async () => {
+    const s = await setUp()
+    const book = new PairedPeers(s.hostB.pairedPath, () => s.clock.at)
+    const refusedFor = async (sent: { readonly text: string; readonly headers: Record<string, string> }, why: string): Promise<void> => {
+      s.clock.at += 15_000
+      expect(await send(s, sent)).toMatchObject({ status: 404, body: { ok: false, error: 'not found' } })
+      expect(s.hostB.logs.at(-1)).toBe(`WARN:a2a pair intake: relayed proposal refused (${why}) from 10.0.0.9`)
+    }
+    // Item 6: a pairing B's owner revoked, under this id and A's key, is no retry: no receipt reading paired.
+    const gone = 'pair_00000000000000e3'
+    expect(book.add({ id: gone, name: 'Host A', baseUrl: 'http://alpha-old.test:1', team: 'alpha', publicKey: s.a.publicKey, audiences: [] }).ok).toBe(true)
+    expect(book.revoke(gone).ok).toBe(true)
+    await refusedFor(relayed(s, { pairId: gone }), 'another pairing by this id')
+    // Item 9: a blueprint naming another host where B should be.
+    await refusedFor(relayed(s, { target: keyPair() }), 'blueprint own-host')
+    // Item 8: A's address already on a pairing in force, under another key.
+    expect(book.add({ id: 'pair_00000000000000e4', name: 'other', baseUrl: A_URL, team: 'gamma', publicKey: keyPair().publicKey, audiences: [A_URL] }).ok).toBe(true)
+    await refusedFor(relayed(s), 'exists')
+    expect(await pending(s)).toEqual([])
+    // The invite was never spent: with that pairing undone, the same proposal is taken.
+    expect(book.unpair('pair_00000000000000e4').ok).toBe(true)
     s.clock.at += 15_000
     expect((await send(s, relayed(s))).body).toMatchObject({ ok: true, state: 'pending' })
   })
