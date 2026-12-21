@@ -58,7 +58,7 @@ async function persistedHome(remote: boolean, waiting = false) {
   return home
 }
 
-async function activateTwice(home: string, seeds: string[]) {
+async function activateTwice(home: string, seeds: string[], settles = false) {
   const ctx = new Context()
   cleanupBeforeTempDirs(() => ctx.fiber.dispose())
   await ctx.plugin(SystemPrompt); await ctx.plugin(ToolRuntime); await ctx.plugin(TimerService); await ctx.plugin(Agents)
@@ -78,7 +78,12 @@ async function activateTwice(home: string, seeds: string[]) {
   await second.await()
   expect(second.state).toBe(2) // Cordis FiberState.ACTIVE is a declaration-only const enum.
   await second.dispose()
-  expect(readState()).toBe(before)
+  if (!settles) { expect(readState()).toBe(before); return }
+  // #1565 follow-up: no idle will come for the turn its waiting report closed, so the first activation records that turn
+  // end; the ticket, its report and its question stay as they were.
+  const idle = /,"idleAt":"[^"]+"/g
+  expect(readState()!.match(idle)).toHaveLength(1)
+  expect(readState()!.replace(idle, '')).toBe(before)
 }
 
 describe('persisted superagent activation with already-loaded roots', () => {
@@ -92,6 +97,6 @@ describe('persisted superagent activation with already-loaded roots', () => {
     await activateTwice(await persistedHome(true), [])
   })
   it('an open waiting assignment survives activation and re-enable without clearing its state', async () => {
-    await activateTwice(await persistedHome(true, true), ['http://127.0.0.1:1'])
+    await activateTwice(await persistedHome(true, true), ['http://127.0.0.1:1'], true)
   })
 })
