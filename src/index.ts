@@ -210,6 +210,7 @@ import { controlRefusalNext, hostControlRouteRefusalNext } from './control-refus
 import { registerFileFaces } from './faces/files.ts'
 import { registerNetDoctorFaces } from './faces/net-doctor.ts'
 import { registerPairFaces } from './faces/pair.ts'
+import { registerRelayGrantFace } from './faces/relay-grant.ts'
 import { PairedPeers } from './paired-peers.ts'
 import { PairedTrust } from './paired-trust.ts'
 import { PinnedKeyVerifier, pinnedClaim } from './pinned-verify.ts'
@@ -5362,6 +5363,8 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       },
       logger,
     })
+    // #1477 3b-2: the owner's relay grants; nothing reads them until the relay's and the receiver's checks (3b-3b).
+    registerRelayGrantFace(webServer, { ctx, controlRoute, readJsonBody, relayGrantsPath: join(home, 'a2a', 'relay-grants.json'), pairedPeersPath, logger })
     registerFileFaces(webServer, { ctx, config, blobStore, ownOrigin: () => originOf(ownCardUrl), canvasStore, verifyOriginClaim, peerKeyAdmits, controlRoute, recordActivity })
   })
 

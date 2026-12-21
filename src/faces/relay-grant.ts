@@ -1,0 +1,132 @@
+/**
+ * #1477 3b-2: the owner's entry for relay grants, `GET`/`POST /__dsh_a2a/relay-grants`. Control-gated and browser-owner
+ * only, as the pairing surface is: owner-delegate tokens and API credentials are refused. GET lists this host's grants
+ * (`<dsh-home>/a2a/relay-grants.json`, src/relay-grants.ts). POST takes one action, writes it to the owner audit, and only
+ * then changes the book; when the audit cannot be written, nothing changes:
+ * - `approve`, on the relay: `{ sourcePairId, targetPairId, scope, expiresAt, notBefore? }` makes a grant at generation 1
+ *   (`notBefore` defaults to now);
+ * - `confirm`, on the sender or the receiver: `{ id, role, generation, scope, notBefore, expiresAt }` and the two pairings
+ *   its role names, as the relay's owner gave them (`relayPairId` with `targetPairId` on the sender, with `sourcePairId` on
+ *   the receiver);
+ * - `change`, on the relay: `{ id, scope?, notBefore?, expiresAt? }` makes the next generation;
+ * - `revoke`, anywhere: `{ id }`, at once.
+ * Nothing relays yet: the relay's forwarding and the receiver's check read the book from #1477 3b-3b on.
+ * @module @nelsonlongxiang/dsh-open-a2a-net/faces/relay-grant
+ */
+import type { IncomingMessage, ServerResponse } from 'node:http'
+import type { Context } from '@deepseek-ai/cordis'
+import type WebServer from '@deepseek-ai/dsh-host-webserver'
+import { hostKeyFingerprint } from '../pair-intake.ts'
+import { PairedPeers } from '../paired-peers.ts'
+import { RelayGrants, type RelayGrantPairing, type RelayGrantRefusal, type RelayGrantResult, type RelayGrantTerms } from '../relay-grants.ts'
+import { browserOwnerProof } from '../superagent/host/owner-proof.ts'
+import { registerFace } from './route-policy.ts'
+
+export interface RelayGrantFaceDeps {
+  readonly ctx: Context
+  readonly controlRoute: (handler: (req: IncomingMessage, res: ServerResponse) => void) => (req: IncomingMessage, res: ServerResponse) => void
+  readonly readJsonBody: (req: IncomingMessage, res: ServerResponse, use: (body: Record<string, unknown>) => void, maxBytes?: number) => void
+  readonly relayGrantsPath: string
+  readonly pairedPeersPath: string
+  readonly logger?: { readonly info: (msg: string) => void }
+  readonly now?: () => number
+}
+
+/** One concrete next step for each refusal of the book. */
+const NEXT: Readonly<Record<RelayGrantRefusal, string>> = {
+  input: 'Check the fields: pairings are pair_<16 hex> ids of the two other hosts, scope is ["direct"], expiresAt is after notBefore.',
+  unpaired: 'Pair with that host first (/__dsh_a2a/pair), then approve or confirm the grant.',
+  exists: 'That grant is already held here.',
+  revoked: 'That grant was revoked here; relaying again needs a new grant from the relay\'s owner.',
+  unknown: 'No grant with that id is held here; list them with GET.',
+  role: 'Approve and change grants on the relay; confirm them on the sender and the receiver.',
+  'stale-generation': 'Confirm the generation the relay\'s owner shows now; a change takes a higher one than this host holds.',
+  full: 'This host has as many grants in force as it keeps: revoke one no longer used, then try again.',
+  unreadable: 'The grants book cannot be read; it was left as it is. Check relay-grants.json in the host\'s a2a directory.',
+}
+
+/** HTTP status per refusal; the rest are conflicts with what the book holds (409). */
+const STATUS: Readonly<Partial<Record<RelayGrantRefusal, number>>> = { input: 400, unknown: 404, unreadable: 503 }
+
+/**
+ * An active pairing in `paired`, by id, as a relay grant pins it: its full key fingerprint and its pairing time.
+ * @param paired this host's pairing book
+ */
+export const pairingIn = (paired: PairedPeers) => (pairId: string): RelayGrantPairing | undefined => {
+  const row = paired.list()?.find(peer => peer.id === pairId && peer.revokedAt === null)
+  const keyFp = row === undefined ? undefined : hostKeyFingerprint(row.publicKey)
+  return row === undefined || keyFp === undefined ? undefined : { keyFp, pairedAt: row.pairedAt }
+}
+
+const optionalTerm = <K extends keyof RelayGrantTerms>(body: Record<string, unknown>, key: K): Partial<Pick<RelayGrantTerms, K>> =>
+  (body[key] === undefined ? {} : { [key]: body[key] }) as Partial<Pick<RelayGrantTerms, K>>
+
+/**
+ * Register `/__dsh_a2a/relay-grants`.
+ * @param webServer the host's web server
+ * @param d the context, the control-route guard, the body reader and the two books' paths
+ */
+export function registerRelayGrantFace(webServer: WebServer, d: RelayGrantFaceDeps): void {
+  const now = d.now ?? (() => Date.now())
+  const paired = new PairedPeers(d.pairedPeersPath, now)
+  const grants = new RelayGrants(d.relayGrantsPath, pairingIn(paired), now)
+  d.ctx.effect(() => registerFace(webServer, {
+    kind: 'exact',
+    path: '/__dsh_a2a/relay-grants',
+    handler: d.controlRoute((req: IncomingMessage, res: ServerResponse) => {
+      const send = (status: number, value: Record<string, unknown>): void => {
+        const payload = JSON.stringify(value)
+        res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload), 'Cache-Control': 'no-store' })
+        res.end(payload)
+      }
+      const prove = () => {
+        let connection: unknown
+        try { connection = d.ctx.get('connection') } catch { /* refused below */ }
+        return browserOwnerProof(connection, req, { delegate: false, deferAudit: true })
+      }
+      if (req.method === 'GET') {
+        const proof = prove()
+        if (!proof.ok) { send(proof.status, proof); return }
+        const rows = grants.list()
+        send(200, rows === undefined ? { ok: false, code: 'unreadable', error: 'relay grants book unreadable', next: NEXT.unreadable } : { ok: true, grants: rows.map(row => ({ ...row, state: grants.stateOf(row) })) })
+        return
+      }
+      if (req.method !== 'POST') { send(405, { ok: false, code: 'method', error: 'GET or POST only' }); return }
+      d.readJsonBody(req, res, body => {
+        const proof = prove()
+        if (!proof.ok) { send(proof.status, proof); return }
+        const action = body.action
+        const id = typeof body.id === 'string' ? body.id : ''
+        let run: (() => RelayGrantResult) | undefined
+        if (action === 'approve') {
+          const terms = { ...optionalTerm(body, 'sourcePairId'), ...optionalTerm(body, 'targetPairId'), ...optionalTerm(body, 'relayPairId'),
+            ...optionalTerm(body, 'scope'), notBefore: body.notBefore ?? new Date(now()).toISOString(), ...optionalTerm(body, 'expiresAt') } as RelayGrantTerms
+          run = () => grants.approve(terms)
+        } else if (action === 'confirm') {
+          const input = { ...optionalTerm(body, 'relayPairId'), ...optionalTerm(body, 'sourcePairId'), ...optionalTerm(body, 'targetPairId'),
+            ...optionalTerm(body, 'scope'), ...optionalTerm(body, 'notBefore'), ...optionalTerm(body, 'expiresAt'),
+            id, role: body.role, generation: body.generation } as Parameters<RelayGrants['confirm']>[0]
+          run = () => grants.confirm(input)
+        } else if (action === 'change') {
+          const change = { ...optionalTerm(body, 'scope'), ...optionalTerm(body, 'notBefore'), ...optionalTerm(body, 'expiresAt') }
+          run = () => grants.change(id, change)
+        } else if (action === 'revoke') {
+          run = () => grants.revoke(id)
+        }
+        if (run === undefined) { send(400, { ok: false, code: 'action', error: 'action must be approve, confirm, change or revoke' }); return }
+        if (!proof.commit({ action: `relay-grant.${String(action)}`, ...(id !== '' ? { target: id } : {}) })) {
+          send(503, { ok: false, code: 'audit', error: 'the owner audit could not be written; nothing changed' })
+          return
+        }
+        let result: RelayGrantResult
+        try { result = run() } catch (error) {
+          send(500, { ok: false, code: 'write-failed', error: error instanceof Error ? error.message : String(error) })
+          return
+        }
+        if (!result.ok) { send(STATUS[result.reason] ?? 409, { ok: false, code: result.reason, next: NEXT[result.reason] }); return }
+        d.logger?.info(`[a2a] relay grant ${String(action)}: ${result.grant.id} as ${result.grant.role}, generation ${String(result.grant.generation)}${result.grant.revokedAt !== null ? ', revoked' : ''}`)
+        send(200, { ok: true, grant: result.grant })
+      })
+    }),
+  }), 'a2a relay grants face')
+}
