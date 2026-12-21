@@ -78,8 +78,10 @@ export type RelayGrantResult = { readonly ok: true; readonly grant: RelayGrant }
  */
 export type RelayGrantLookup = { readonly state: 'active' | 'revoked' | 'unpaired'; readonly grant: RelayGrant } | { readonly state: 'none' | 'unreadable' }
 
-const GRANT_ID = /^grant_[0-9a-f]{16}$/
-const PAIR_ID = /^pair_[0-9a-f]{16}$/
+/** A relay grant id, made where the relay's owner approves the grant. */
+export const GRANT_ID = /^grant_[0-9a-f]{16}$/
+/** A pairing id, as this host's pairing book holds it. */
+export const PAIR_ID = /^pair_[0-9a-f]{16}$/
 const KEY_FP = /^[0-9a-f]{64}$/
 /** The pairings a row names, by this host's role: the field it leaves out is this host itself. */
 const PAIRS_OF: Readonly<Record<RelayGrantRole, readonly ('relayPairId' | 'sourcePairId' | 'targetPairId')[]>> = {
@@ -91,6 +93,8 @@ const PAIR_FIELDS = ['relayPairId', 'sourcePairId', 'targetPairId'] as const
 
 const refuse = (reason: RelayGrantRefusal): RelayGrantResult => ({ ok: false, reason })
 const time = (value: unknown): value is string => typeof value === 'string' && !Number.isNaN(Date.parse(value))
+/** An instant every host reads alike: ISO-8601 with `Z` or an offset. The owner writes the period so; the book stores `toISOString`. */
+const INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?(?:Z|[+-]\d{2}:\d{2})$/
 
 /** The terms check out for a role: the two pairings it names and no other, a known non-empty scope, a forward period. */
 const validTerms = (role: RelayGrantRole, t: Partial<RelayGrantTerms>): boolean => {
@@ -101,6 +105,9 @@ const validTerms = (role: RelayGrantRole, t: Partial<RelayGrantTerms>): boolean 
     && t.scope.every(face => (RELAY_GRANT_SCOPES as readonly unknown[]).includes(face))
     && time(t.notBefore) && time(t.expiresAt) && Date.parse(t.expiresAt) > Date.parse(t.notBefore)
 }
+
+/** Terms as an owner gives them: valid, with the period in instants every host reads alike. */
+const validInput = (role: RelayGrantRole, t: Partial<RelayGrantTerms>): boolean => validTerms(role, t) && INSTANT.test(t.notBefore ?? '') && INSTANT.test(t.expiresAt ?? '')
 
 const validPairing = (value: unknown): value is RelayGrantPairing => value !== null && typeof value === 'object'
   && typeof (value as RelayGrantPairing).keyFp === 'string' && KEY_FP.test((value as RelayGrantPairing).keyFp) && time((value as RelayGrantPairing).pairedAt)
@@ -127,7 +134,7 @@ const validRow = (row: unknown): row is RelayGrant => {
 /** Only the fields of a row, so nothing else a caller passes is ever written. */
 const termsOf = (role: RelayGrantRole, t: RelayGrantTerms): RelayGrantTerms => ({
   ...Object.fromEntries(PAIRS_OF[role].map(field => [field, t[field]])),
-  scope: [...t.scope], notBefore: t.notBefore, expiresAt: t.expiresAt,
+  scope: [...t.scope], notBefore: new Date(t.notBefore).toISOString(), expiresAt: new Date(t.expiresAt).toISOString(),
 })
 
 export class RelayGrants {
@@ -173,7 +180,7 @@ export class RelayGrants {
    * @param terms the sender's and the receiver's pairings, the faces and the period
    */
   approve(terms: RelayGrantTerms): RelayGrantResult {
-    if (!validTerms('relay', terms)) return refuse('input')
+    if (!validInput('relay', terms)) return refuse('input')
     const pinned = this.pin('relay', terms)
     if (pinned === undefined) return refuse('unpaired')
     const rows = this.list()
@@ -191,7 +198,7 @@ export class RelayGrants {
    */
   confirm(input: RelayGrantTerms & { readonly id: string; readonly role: 'sender' | 'receiver'; readonly generation: number }): RelayGrantResult {
     if (typeof input.id !== 'string' || !GRANT_ID.test(input.id) || (input.role !== 'sender' && input.role !== 'receiver')
-      || !Number.isSafeInteger(input.generation) || input.generation < 1 || !validTerms(input.role, input)) return refuse('input')
+      || !Number.isSafeInteger(input.generation) || input.generation < 1 || !validInput(input.role, input)) return refuse('input')
     const pinned = this.pin(input.role, input)
     if (pinned === undefined) return refuse('unpaired')
     const rows = this.list()
@@ -201,6 +208,8 @@ export class RelayGrants {
       if (held.revokedAt !== null) return refuse('revoked')
       if (held.role !== input.role) return refuse('role')
       if (input.generation <= held.generation) return refuse('stale-generation')
+      // The pairings a grant names never change: a higher generation that names others is not this grant.
+      if (PAIRS_OF[input.role].some(field => held[field] !== input[field])) return refuse('input')
     } else if (inForce(rows) >= RELAY_GRANTS_MAX) return refuse('full')
     return this.put(rows, { id: input.id, role: input.role, ...termsOf(input.role, input), pinned, generation: input.generation, review: this.review(), revokedAt: null })
   }
@@ -218,10 +227,13 @@ export class RelayGrants {
     if (held === undefined) return refuse('unknown')
     if (held.revokedAt !== null) return refuse('revoked')
     if (held.role !== 'relay') return refuse('role')
+    if (this.stateOf(held) === 'unpaired') return refuse('unpaired')
+    // A change changes something: an empty one would only make the sender and the receiver confirm again.
+    if (change.scope === undefined && change.notBefore === undefined && change.expiresAt === undefined) return refuse('input')
     const terms: RelayGrantTerms = {
       ...termsOf('relay', held), scope: change.scope ?? held.scope, notBefore: change.notBefore ?? held.notBefore, expiresAt: change.expiresAt ?? held.expiresAt,
     }
-    if (!validTerms('relay', terms) || held.generation >= Number.MAX_SAFE_INTEGER) return refuse('input')
+    if (!validInput('relay', terms) || held.generation >= Number.MAX_SAFE_INTEGER) return refuse('input')
     return this.put(rows, { ...held, ...termsOf('relay', terms), generation: held.generation + 1, review: this.review() })
   }
 

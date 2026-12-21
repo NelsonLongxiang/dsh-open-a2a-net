@@ -171,15 +171,22 @@ export class PendingPairs<T> {
 export type PairRateRefusal = 'source-rate' | 'total-rate'
 
 /**
- * How often pairing requests are taken in, over a sliding minute. It is the first gate: a route asks it before it reads a
- * proposal or fetches anything. Only admitted requests are counted, so at most {@link PAIR_RATE_TOTAL} entries are ever
- * held, whatever the number of sources. A restart forgets the counts.
+ * How often requests are taken in, over a sliding minute: pairing proposals by default ({@link PAIR_RATE_PER_SOURCE} per
+ * address, {@link PAIR_RATE_TOTAL} in all), or another route's limits. It is the first gate: a route asks it before it
+ * reads a request or fetches anything. Only admitted requests are counted, so at most `total` entries are ever held,
+ * whatever the number of sources. A restart forgets the counts.
  */
 export class PairRateLimit {
   private hits: Array<{ readonly source: string; readonly at: number }> = []
 
-  /** @param now this host's clock, epoch milliseconds */
-  constructor(private readonly now: () => number) {}
+  /**
+   * @param now this host's clock, epoch milliseconds
+   * @param limits requests per sliding minute from one address, and in all
+   */
+  constructor(
+    private readonly now: () => number,
+    private readonly limits: { readonly perSource: number; readonly total: number } = { perSource: PAIR_RATE_PER_SOURCE, total: PAIR_RATE_TOTAL },
+  ) {}
 
   /**
    * Count one request, or say why it is turned away.
@@ -189,8 +196,8 @@ export class PairRateLimit {
   admit(source: string): PairRateRefusal | undefined {
     const now = this.now()
     this.hits = this.hits.filter(hit => hit.at > now - PAIR_RATE_WINDOW_MS)
-    if (this.hits.filter(hit => hit.source === source).length >= PAIR_RATE_PER_SOURCE) return 'source-rate'
-    if (this.hits.length >= PAIR_RATE_TOTAL) return 'total-rate'
+    if (this.hits.filter(hit => hit.source === source).length >= this.limits.perSource) return 'source-rate'
+    if (this.hits.length >= this.limits.total) return 'total-rate'
     this.hits.push({ source, at: now })
     return undefined
   }

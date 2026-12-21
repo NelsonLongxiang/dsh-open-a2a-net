@@ -59,7 +59,7 @@ describe('#1477 3b-2 relay grants', () => {
     expect(second.ok && second.grant.id !== grant!.id).toBe(true)
   })
 
-  it('terms name exactly the two other hosts by distinct pairings, a known face once, and a forward period', () => {
+  it('terms name exactly the two other hosts by distinct pairings, a known face once, and a forward period with a zone', () => {
     const { grants, path } = book()
     for (const bad of [
       { ...relayTerms, sourcePairId: 'pair_1' },
@@ -70,10 +70,20 @@ describe('#1477 3b-2 relay grants', () => {
       { ...relayTerms, scope: ['direct', 'direct'] },
       { ...relayTerms, expiresAt: relayTerms.notBefore },
       { ...relayTerms, notBefore: 'soon' },
+      { ...relayTerms, notBefore: '1' },
+      { ...relayTerms, notBefore: '2026-12-21T10:00' },
+      { ...relayTerms, expiresAt: '2027-01-20' },
     ]) expect(grants.approve(bad as RelayGrantTerms)).toEqual({ ok: false, reason: 'input' })
     expect(grants.confirm({ ...receiverTerms, targetPairId: pair(2), id: GRANT, role: 'receiver', generation: 1 })).toEqual({ ok: false, reason: 'input' })
     expect(grants.confirm({ ...relayTerms, id: GRANT, role: 'receiver', generation: 1 })).toEqual({ ok: false, reason: 'input' })
+    expect(grants.confirm({ ...receiverTerms, expiresAt: '2027-01-20T00:00', id: GRANT, role: 'receiver', generation: 1 })).toEqual({ ok: false, reason: 'input' })
     expect(() => statSync(path)).toThrow()
+  })
+
+  it('the owner may write the period with Z or an offset; the book stores one form', () => {
+    const { grants } = book()
+    const approved = grants.approve({ ...relayTerms, notBefore: '2026-12-21T01:00:00+01:00', expiresAt: '2027-01-20T00:00Z' })
+    expect(approved.ok && [approved.grant.notBefore, approved.grant.expiresAt]).toEqual(['2026-12-21T00:00:00.000Z', '2027-01-20T00:00:00.000Z'])
   })
 
   it('every pairing a grant names must be active here when the owner approves or confirms it', () => {
@@ -97,7 +107,9 @@ describe('#1477 3b-2 relay grants', () => {
     expect(grants.confirm({ ...receiverTerms, id: GRANT, role: 'receiver', generation: 2 })).toEqual({ ok: false, reason: 'stale-generation' })
     expect(grants.confirm({ relayPairId: pair(3), targetPairId: pair(2), scope: ['direct'], ...period, id: GRANT, role: 'sender', generation: 4 }))
       .toEqual({ ok: false, reason: 'role' })
-    expect(grants.lookup(GRANT)).toMatchObject({ state: 'active', grant: { generation: 3 } })
+    // A higher generation never names other pairings.
+    expect(grants.confirm({ ...receiverTerms, sourcePairId: pair(4), id: GRANT, role: 'receiver', generation: 5 })).toEqual({ ok: false, reason: 'input' })
+    expect(grants.lookup(GRANT)).toMatchObject({ state: 'active', grant: { generation: 3, sourcePairId: pair(1) } })
     for (const generation of [0, 1.5, Number.MAX_SAFE_INTEGER + 2]) {
       expect(grants.confirm({ ...receiverTerms, id: 'grant_00000000000000a2', role: 'receiver', generation })).toEqual({ ok: false, reason: 'input' })
     }
@@ -112,6 +124,7 @@ describe('#1477 3b-2 relay grants', () => {
     expect(changed.ok && changed.grant).toMatchObject({ id, generation: 2, sourcePairId: pair(1), targetPairId: pair(2), expiresAt: new Date(AT + DAY).toISOString() })
     expect(grants.change(id, { expiresAt: relayTerms.notBefore })).toEqual({ ok: false, reason: 'input' })
     expect(grants.change(id, { scope: [] })).toEqual({ ok: false, reason: 'input' })
+    expect(grants.change(id, {})).toEqual({ ok: false, reason: 'input' })
     expect(grants.change('grant_00000000000000ff', {})).toEqual({ ok: false, reason: 'unknown' })
     grants.confirm({ ...receiverTerms, id: GRANT, role: 'receiver', generation: 1 })
     expect(grants.change(GRANT, {})).toEqual({ ok: false, reason: 'role' })
@@ -143,6 +156,7 @@ describe('#1477 3b-2 relay grants', () => {
     expect([grants.lookup(id).state, grants.lookup(GRANT).state]).toEqual(['active', 'active'])
     remake(pair(1), standing(pair(1), 'another host'))
     expect(grants.lookup(id)).toMatchObject({ state: 'unpaired', grant: { pinned: pinnedOf(pair(1), pair(2)) } })
+    expect(grants.change(id, { expiresAt: new Date(AT + DAY).toISOString() })).toEqual({ ok: false, reason: 'unpaired' })
     expect(grants.lookup(GRANT).state).toBe('unpaired')
     remake(pair(1), standing(pair(1), pair(1), AT + DAY))
     expect([grants.lookup(id).state, grants.lookup(GRANT).state]).toEqual(['unpaired', 'unpaired'])
@@ -178,6 +192,14 @@ describe('#1477 3b-2 relay grants', () => {
     expect(ids).toContain(dead[1]!.id)
     expect(ids.at(-1)).toBe(live)
     expect(grants.lookup(dead[0]!.id)).toEqual({ state: 'none' })
+  })
+
+  it('a change past the largest safe generation is refused, so the book stays readable', () => {
+    const { grants, path } = book()
+    mkdirSync(join(path, '..'), { recursive: true })
+    writeFileSync(path, JSON.stringify({ version: 1, grants: [{ id: GRANT, role: 'relay', ...relayTerms, pinned: pinnedOf(pair(1), pair(2)), generation: Number.MAX_SAFE_INTEGER, review: REVIEW, revokedAt: null }] }))
+    expect(grants.change(GRANT, { expiresAt: new Date(AT + DAY).toISOString() })).toEqual({ ok: false, reason: 'input' })
+    expect(grants.lookup(GRANT)).toMatchObject({ state: 'active', grant: { generation: Number.MAX_SAFE_INTEGER } })
   })
 
   it('a file that cannot be trusted reads as unreadable, refuses every change, and is never overwritten', () => {

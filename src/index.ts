@@ -51,7 +51,7 @@ import { applyOwnerSettings, loadSeatNames, onHomeA2aWritten, writeHomeA2a, type
 import { createLiveNetConfig, forgetPeerEntries } from './live-net-config.ts'
 import { CLI_HANDLE_RE, CliDepositStore, markReturnedReceipt, remoteCliTarget, type ReceiptSettlement } from './cli-deposit.ts'
 import { WakeBlockedError, WakeCoordinator, canQueueBlockedWake, heapPressureWarning, isGlobalWakeBudgetBlock, readProcessSwapBytes, wakeRefusalText, type WakeBlockReason, type WakePath, type WakePriority } from './wake-guard.ts'
-import { archivedBySameReceipt } from './task-ledger-rows.ts'
+import { archivedBySameReceipt, relayPair } from './task-ledger-rows.ts'
 import { cliHomeChoices, cliHomeOrigin, decideCliHome } from './cli-home.ts'
 import { forwardScope, outboundScope, type OutboundScopeRecords } from './outbound-scope.ts'
 import { createDirectForward, ForwardBirths, preflightDirectForward, receiptBypassLimitsFrom } from './direct-forward.ts'
@@ -211,6 +211,7 @@ import { registerFileFaces } from './faces/files.ts'
 import { registerNetDoctorFaces } from './faces/net-doctor.ts'
 import { registerPairFaces } from './faces/pair.ts'
 import { registerRelayGrantFace } from './faces/relay-grant.ts'
+import { registerRelayResultFace, type RelayResultCounts } from './faces/relay-result.ts'
 import { PairedPeers } from './paired-peers.ts'
 import { PairedTrust } from './paired-trust.ts'
 import { PinnedKeyVerifier, pinnedClaim } from './pinned-verify.ts'
@@ -2858,6 +2859,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
         get claimRejectsInboundCount() { return claimRejectsInboundCount },
         get claimRejectsRecent() { return claimRejectsRecent },
         get pairedPinCounts() { return pairedPinCounts },
+        get relayResultCounts() { return relayResultCounts },
         get ownCardUrl() { return ownCardUrl }, ownCanvasFingerprint,
         get ownerSeatNames() { return ownerSeatNames },
         set ownerSeatNames(v) { ownerSeatNames = v },
@@ -4504,6 +4506,8 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
   // #1477 C-min (3b-1b-ii): a paired host's claim is verified under the key the owner pinned at pairing, without fetching
   // its card (src/pinned-verify.ts). Off by default (O5 A); what the pinned path does not decide goes on to the online path.
   const pairedPinCounts = { verified: 0, keyConflict: 0, revokedRefused: 0 }
+  // #1477 3b-3a: results taken in on /a2a/relay-result since the host started.
+  const relayResultCounts: RelayResultCounts = { settled: 0, replay: 0, conflict: 0, refused: 0, late: 0 }
   const pinnedVerifier = new PinnedKeyVerifier({ read: () => (config.originClaimPinnedKeys === true ? 'on' : 'off') }, {
     verified: () => { pairedPinCounts.verified += 1 },
     keyConflict: () => { pairedPinCounts.keyConflict += 1 },
@@ -5365,6 +5369,24 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     })
     // #1477 3b-2: the owner's relay grants; nothing reads them until the relay's and the receiver's checks (3b-3b).
     registerRelayGrantFace(webServer, { ctx, controlRoute, readJsonBody, relayGrantsPath: join(home, 'a2a', 'relay-grants.json'), pairedPeersPath, logger })
+    // #1477 3b-3a: B's signed results for tasks this host sent through a relay. A row is settled as a receipt on /a2a/direct
+    // from the key A pinned for B would settle it; no task goes out through a relay before 3b-3b.
+    const outboundRow = (taskId: string) => taskLedger.peek().find(r => r.taskId === taskId && r.direction !== 'inbound')
+    registerRelayResultFace(webServer, {
+      ctx, relayGrantsPath: join(home, 'a2a', 'relay-grants.json'), pairedPeersPath,
+      audiences: () => [ownCardUrl, ...config.originClaimAudiences ?? []],
+      row: taskId => {
+        const owed = outboundRow(taskId)
+        const row = owed ?? taskLedger.archive().find(r => r.taskId === taskId && r.direction !== 'inbound')
+        return row === undefined ? undefined : { standing: owed !== undefined ? 'owed' : 'archived', ...relayPair(row.relayGrantId, row.targetPairId) }
+      },
+      idempotency: idempotencyStore,
+      settle: (body, publicKey, taskId) => {
+        settleWithVerdict(body, { caller: outboundRow(taskId)?.peerHost ?? 'relay-result', proof: 'origin-claim', claimKey: publicKey, ingress: 'wire' })
+        return taskLedger.outboundStanding(taskId) === 'archived'
+      },
+      counts: relayResultCounts, logger,
+    })
     registerFileFaces(webServer, { ctx, config, blobStore, ownOrigin: () => originOf(ownCardUrl), canvasStore, verifyOriginClaim, peerKeyAdmits, controlRoute, recordActivity })
   })
 
