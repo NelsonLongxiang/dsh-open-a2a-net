@@ -9,9 +9,57 @@
 
 本节在发版前由发版 PR 补全；有不能漏的升级注意时先记在这里。
 
-- 属主设置面写网络键（`network.peers` 等）时回的 `restartNeeded` 改为 `false`：这些键自 #838 H 起就热生效，只有 `announce` 仍要重启（#1477 3b-1b-ii）。
-- 新键 `originClaimPinnedKeys` 默认关。打开后，与已配对主机同 team 名的未配对主机会被拒（C-min §3.2 第一行的例外）；已复核的有效配对还算与本机连通（完整名片、画布管理），从 `peers` 删掉对方断不开，要 unpair 或 revoke（C-min §3.4）。
-- 新路由 `/__dsh_a2a/relay-grants`（#1477 3b-2）：属主在本机批准、确认、变更、撤销中继授权，记在 `<dsh-home>/a2a/relay-grants.json`。还没有读它的地方，在用节点不受影响。
+## 0.8.13（正式版，发布为 GitHub Release）
+
+- 发布方式：同 0.8.12，只发 GitHub Release，包括附注标签、说明和 `npm pack` 的 tgz 附件，不发 npm。npm 的 `latest` 仍是 0.8.9，`preview` 仍是 0.8.10-hotfix.8。
+- 截点与发布：
+  - 发版 PR 以分支名 `next/0.8` 为基线。
+  - 合入后，在合并提交上打附注标签 `v0.8.13`，在该提交的干净检出上 `npm pack`，tgz 作为 Release 附件，Release 标为 Latest。
+  - tgz 的字节数、SHA-256 与 SHA-1 写在 Release 页面上。
+- 范围：`v0.8.12`（`5f919f31`）之后合入 `next/0.8` 的 5 个 PR，用 `git log --first-parent v0.8.12..<截点>` 逐个核对。
+- 本次发布不含节点装版。
+
+### 升级注意
+
+- **新开关 `originClaimPinnedKeys`，默认关（#1580）**：不打开时，入站验签照旧在线取对方名片，与 0.8.12 相同。打开后，已配对主机的请求改用配对时钉下的公钥验签：
+  - 本版之前确认的配对没有属主复核，这些主机的请求以 `paired-unreviewed` 被拒。打开前，先在配对面用 `review-pair` 给它们补上复核（#1490）。
+  - 与已配对主机同 team 名、本身未配对的主机会被拒（C-min §3.2 第一行的例外）。
+  - 已复核的有效配对算与本机连通（完整名片、画布管理）。从 `peers` 删掉对方断不开，要 unpair 或 revoke（C-min §3.4）。
+- **属主设置面写网络键，回的 `restartNeeded` 改为 `false`（#1580）**：`network.peers` 等键自 #838 H 起就热生效，只有 `announce` 仍要重启。
+- **新路由 `/__dsh_a2a/relay-grants`（#1581）**：属主在本机批准、确认、变更、撤销中继授权，记在 `<dsh-home>/a2a/relay-grants.json`。还没有读它的地方，在用节点不受影响。
+
+### 新增
+
+- #1490（#1477 3b-1a）：配对记录加属主确认的根地址 `verifiedCallerUrls` 与属主复核 `review`，配对面 `propose`、`accept` 确认时一并写入。本版之前的配对用新的属主动作 `review-pair` 补复核：给出该行钉选公钥的完整 64 位指纹和已有地址的根 origin。钉选验签只认复核过的记录。
+- #1486（#1477 3b-1b）：钉选验签器 `src/pinned-verify.ts`。命中单条已复核的配对记录后，先核 caller 形状、±5 分钟与受众，再用钉选公钥验 Sig2 或 Sig3（带 body 时连摘要一起验）；名片缓存里的钥与钉选钥不同时回 `paired-key-conflict`。这一片还没接进宿主，由 #1580 接上。
+- #1580（#1477 3b-1b-ii）：钉选验签接进宿主的入站验签，由开关 `originClaimPinnedKeys` 控制（见升级注意）。开着时，已配对主机即使名片取不到也能验过，不进 #64 的窗口计数；钉选路径的拒绝不回落到在线取卡。state 与 net-doctor 给出 `pairedPinVerifiedInbound`、`pairedPinKeyConflict`、`pairedPinRevokedRefused` 三个计数，冲突数大于 0 时 net-doctor 报警告 `paired-key-conflict`。
+- #1581（#1477 3b-2）：中继授权的账本 `<dsh-home>/a2a/relay-grants.json` 与属主入口 `GET`/`POST /__dsh_a2a/relay-grants`。三台主机各记一行，只由本机浏览器属主批准或确认；每行记下两条配对当时的完整公钥指纹与配对时间，配对解除、重新配对或换钥后读作 `unpaired`。代次只增；撤销留墓碑并腾出名额，同时有效的至多 64 条。中继与接收方的核对随 3b-3b 接上。
+
+### 文档与测试
+
+- #1579（#1560、#1577 评审跟进）：给两次评审点名的路补用例：宿主忽略子单请求时记 `audit: { by: 'host' }`、原因里没有 `ignoredFromCard`；在跑的席位下一回合队列不空时，下一张输入卡先压住，席位空闲后与新来的输入合成一张。空闲规则的注释写明维护阶段这一例外，代码不变。
+
+### 已知限制
+
+- 开关 `originClaimPinnedKeys` 开着时，钉选验过的已配对主机若在本机缓存里没有未过期的名片，宿主用配对记录拼一张不签名的身份卡。要签名名片的面（如画布写入）用不上它，这类请求仍要本机缓存里有对方的名片（#1580）。
+- 升级前已经被归档掉子单的分单父单不会自动恢复，仍停在未结。被归档的子单可以在 `<team>/archive/state-<日>.jsonl` 里读回（#1505）。
+- `run_code` 程序里，`${…}` 中出现反引号（嵌套模板串，或那里的字符串、正则、注释里的反引号）时，后面的模板串仍会配错；`${…}` 里写的字符串不单独读出，它拼出的调用单独出卡。两者都是多出卡的方向（#1513）。
+- `skip`、`defer` 策略下，成员的唤醒若又被挂起，挂起期间健康只报 `member-wake-held`；内存回落、守卫再查时才再报 `heap-expansion` 拒绝（#1524）。
+- 路由席到保留期满还没整合的拆分冲突，仍随父单归档离开，冲突记录不进归档；在这之前团队健康一直报着它（#1510 第 3 项，#1534）。拆分清理时子单停不下来、它的请求又已离开时，这条清理会一直留着；手动停掉那个子单，下一次归档就会收掉（#1514 评审）。
+- 卸载期间到达的路由找不到这名成员。助理的 `session prompt` 对已卸载成员回「未加载」，同伴消息被拒，都不会唤醒它（#1488 已知限制）。
+- 一轮派单里有多名成员拒收同一张工单时，只记最后一名：之前拒收的成员不算它手上的工作，仍可能赶在团队重试之前被空闲卸载（#1569 评审 N2）。
+- 各子单声明不一致、没有整合而正式结果已经结算的拆分，声明仍留在交付账本里，等保留期归档拆分才离开；保留期关着时一直占着待定名额（#1550 PE3）。
+- 宿主读不到承办队列的成员（远端成员、Pi 成员、已卸载的成员）仍按认领放行压住的输入：认领对不上的，之后的输入照旧压着（#1565）。
+- 席位处在维护阶段时（属主发 `/compact`，或席位加载时初始化），宿主读到它空闲，这期间到达的每条输入各发一张卡，不合成一张。维护结束后席位照常按顺序取走，输入不丢也不卡（#1577 复评应改）。
+- `a2a-net serve` 缺运行时包时打印的安装行是 `npm i @nelsonlongxiang/dsh-open-a2a-net@0.8.13 …`，npm 上没有这个版本：把第一个包换成 Release 的 tgz 路径，其余照抄。
+
+### 本版全部 PR（新到旧，共 5 个）
+
+- feat(relay): the owner approves, confirms, changes and revokes relay grants (#1477 3b-2) [#1581](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1581)
+- feat(origin-claim): the host verifies paired hosts under their pinned keys (#1477 3b-1b-ii) [#1580](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1580)
+- feat: #1477 3b-1b pinned-key verifier (not wired yet) [#1486](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1486)
+- feat: #1477 3b-1a paired trust record runtime and confirmation write path [#1490](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1490)
+- test(superagent): pin the two paths the #1560 and #1577 reviews named [#1579](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1579)
 
 ## 0.8.12（正式版，发布为 GitHub Release）
 
