@@ -33,6 +33,31 @@ export interface PendingHostPairRow {
   readonly ops: readonly HostPairOp[]
   readonly receivedAt: number
   readonly expires: number
+  /** #1477 3b-5: the proposal came through a relay; the owner checks the peer's fingerprint and address independently. */
+  readonly relay?: PendingRelayInfo
+}
+
+/**
+ * #1477 3b-5: what the relay's offer says, as the owner sees it before accepting (docs/design/1477-relay-first-contact.md
+ * §8): the pairing with the relay, and the grant to this host with the one back. The host verified the offer when the
+ * proposal came in; the page only reads it to show it.
+ */
+/** One grant of a relay's offer: its faces, period and generation, as the relay signed them. */
+export interface PendingRelayGrant {
+  readonly scope: readonly string[]
+  readonly notBefore: string
+  readonly expiresAt: string
+  readonly generation: string
+}
+
+export interface PendingRelayInfo {
+  readonly pairId: string
+  /** The peer to this host. */
+  readonly grant: PendingRelayGrant
+  /** This host back to the peer. */
+  readonly back: PendingRelayGrant
+  /** The peer's address as the relay holds it. */
+  readonly sourceUrl: string
 }
 
 export interface PairedHostRow {
@@ -100,7 +125,27 @@ function nonEmptyText(value: unknown, max = 256): value is string {
   return typeof value === 'string' && value.trim() !== '' && value.length <= max
 }
 
-/** Validate one pending inbound host-pairing proposal row; malformed rows return undefined and are never rendered. */
+/** #1477 3b-5: one grant of an offer as the accept page lists it. */
+const grantText = (grant: PendingRelayGrant): string => `作用面 ${grant.scope.join(', ')}，期限 ${grant.notBefore} 至 ${grant.expiresAt}，代次 ${grant.generation}`
+
+/** #1477 3b-5: a pending proposal's relay mark and offer, read for display; undefined when either cannot be read. */
+function pendingRelayOf(raw: unknown): PendingRelayInfo | undefined {
+  if (!isRecord(raw) || typeof raw.pairId !== 'string' || !PAIR_ID_RE.test(raw.pairId) || !isRecord(raw.offer) || typeof raw.offer.text !== 'string') return undefined
+  let cells: unknown
+  try { cells = JSON.parse(raw.offer.text) } catch { return undefined }
+  if (!Array.isArray(cells) || cells.length !== 9) return undefined
+  const grantCell = (cell: unknown): cell is [string, string, string[], string, string] => Array.isArray(cell) && cell.length === 5
+    && cell.every((value, i) => i === 2 ? Array.isArray(value) && value.every(face => typeof face === 'string') : typeof value === 'string')
+  const [, , , grant, back, , sourceUrl] = cells as unknown[]
+  if (!grantCell(grant) || !grantCell(back) || !safeHttpUrl(sourceUrl)) return undefined
+  const terms = (cell: [string, string, string[], string, string]): PendingRelayGrant => ({ scope: cell[2], notBefore: cell[3], expiresAt: cell[4], generation: cell[1] })
+  return { pairId: raw.pairId, grant: terms(grant), back: terms(back), sourceUrl }
+}
+
+/**
+ * Validate one pending inbound host-pairing proposal row; malformed rows return undefined and are never rendered. A relay
+ * mark the page cannot read drops the row too, so it is never accepted as a direct proposal.
+ */
 export function pendingHostPairOf(raw: unknown): PendingHostPairRow | undefined {
   if (!isRecord(raw)) return undefined
   if (typeof raw.pairId !== 'string' || !PAIR_ID_RE.test(raw.pairId)) return undefined
@@ -118,6 +163,8 @@ export function pendingHostPairOf(raw: unknown): PendingHostPairRow | undefined 
   }
   if (typeof raw.receivedAt !== 'number' || !Number.isFinite(raw.receivedAt)) return undefined
   if (typeof raw.expires !== 'number' || !Number.isFinite(raw.expires)) return undefined
+  const relay = raw.relay === undefined ? undefined : pendingRelayOf(raw.relay)
+  if (raw.relay !== undefined && relay === undefined) return undefined
   return {
     pairId: raw.pairId,
     source: typeof raw.source === 'string' ? raw.source : '',
@@ -132,6 +179,7 @@ export function pendingHostPairOf(raw: unknown): PendingHostPairRow | undefined 
     ops,
     receivedAt: raw.receivedAt,
     expires: raw.expires,
+    ...(relay !== undefined ? { relay } : {}),
   }
 }
 
@@ -403,17 +451,53 @@ export function createHostPairingsPanel(deps: HostPairingsDeps): HostPairingsPan
       card.append(
         el('div', 'wb-host-pair-title', `${item.peer.name} (${item.peer.team}@${item.peer.fp8}) · ${item.pairId}`),
         el('div', 'wb-host-pair-meta', `来源地址：${item.fromUrl}`),
-        el('div', 'wb-host-pair-fp', `完整指纹：${item.peer.fingerprint}`),
+        // #1477 3b-5 §7.1: through a relay the owner types the full fingerprint read on the peer itself, so the page does not show it.
+        ...(item.relay === undefined ? [el('div', 'wb-host-pair-fp', `完整指纹：${item.peer.fingerprint}`)] : []),
         el('div', 'wb-host-pair-ops', `本机变更：${item.ops.length > 0 ? item.ops.map(formatOp).join(' ; ') : '无'}`),
         el('div', 'wb-host-pair-exp', `过期时间：${new Date(item.expires).toISOString()}`),
       )
       const actions = el('div', 'wb-host-pair-actions')
+      // #1477 3b-5 §7.1: through a relay, the owner reads A's full fingerprint and address on A's own interface or offline and
+      // gives them here; the page never fills them in from the proposal.
+      let relayedAccept: (() => Json | string) | undefined
+      if (item.relay !== undefined) {
+        const relay = item.relay
+        const origin = new URL(item.fromUrl).origin
+        card.append(
+          el('div', 'wb-sa-warn wb-host-pair-relay', '经中继，须独立核对指纹和地址'),
+          el('div', 'wb-host-pair-offer', `中继配对：${relay.pairId} · 对端到本机：${grantText(relay.grant)} · 本机到对端：${grantText(relay.back)} · 中继认得的对端地址：${relay.sourceUrl}`),
+        )
+        const basis = el('select', 'wb-host-pair-basis')
+        for (const [value, text] of [['peer-host-ui', '在对端本机界面核对'], ['offline', '线下与对端属主核对']] as const) {
+          const option = el('option', undefined, text)
+          option.value = value
+          basis.append(option)
+        }
+        const fingerprint = el('input', 'wb-host-pair-fp-input')
+        fingerprint.placeholder = '对端完整指纹（64 位十六进制，从对端本机或线下得到）'
+        const addressLabel = el('label', 'wb-host-pair-address')
+        const address = document.createElement('input')
+        address.type = 'checkbox'
+        addressLabel.append(address, document.createTextNode(`已独立核对对端地址：${origin}`))
+        const note = el('input', 'wb-host-pair-note')
+        note.placeholder = '依据细节（可选，如在对端本机界面、何时；不写邀请码）'
+        actions.append(basis, fingerprint, addressLabel, note)
+        relayedAccept = () => {
+          const fp = fingerprint.value.trim().toLowerCase()
+          if (!/^[0-9a-f]{64}$/.test(fp)) return '请填入从对端本机或线下得到的完整 64 位指纹'
+          if (!address.checked) return '请先独立核对对端地址，再勾选'
+          const text = note.value.trim()
+          return { action: 'accept', pairId: item.pairId, basis: basis.value, fingerprint: fp, addresses: [origin], ...(text !== '' ? { note: text } : {}) }
+        }
+      }
       const acceptBtn = el('button', 'wb-sa-btn is-primary', '同意配对')
       acceptBtn.type = 'button'
       acceptBtn.addEventListener('click', () => {
-        const payload: Json = state.canLinkCheck
+        const relayed = relayedAccept?.()
+        if (typeof relayed === 'string') { statusLine.textContent = relayed; return }
+        const payload: Json = relayed ?? (state.canLinkCheck
           ? { action: 'accept', pairId: item.pairId, verifyLink: true }
-          : { action: 'accept', pairId: item.pairId }
+          : { action: 'accept', pairId: item.pairId })
         void runAction(payload, body => {
           const check = body.linkCheck !== undefined ? ` · ${formatLinkCheck(body.linkCheck)}` : ''
           statusLine.textContent = `已同意配对 ${item.pairId}（立即生效）${check}`

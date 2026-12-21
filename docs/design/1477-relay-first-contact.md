@@ -15,7 +15,7 @@ A、B 两台主机互相连不上，各自都和 R 配过对、复核过；R 是
 ## 2. 前提与本片不做
 
 - R–A、R–B 两条配对有效，且在 R、A、B 上都复核过（`review` 存在）。R 打开 `originClaimPinnedKeys`，用钉选验 A 的签名。B 验 R 的本跳用的是 B–R 配对行的公钥，与这个开关无关（`src/relay-hop-check.ts` 的 `checkRelayHop`）；经中继的提出里，A 的签名用正文名片的公钥验（第 5 节），也不看这个开关。配对之后两端收经中继的业务，照 3b-3a 都要打开这个开关：B 收 A→B，A 收 B→A。
-- 每个经中继的面各有一个能力位，写在 B 的名片 `capabilities` 里。R 转发前核对应的那一个，不声明就回 409，与今天的 `relayHop` 同法（`src/faces/relay-forward.ts` 的 `declaresRelayHop`）：`direct` 看 `relayHop`（今天就有），`pair` 看 `relayPair`，`check` 看 `relayCheck`。
+- 每个经中继的面各有一个能力位，写在 B 的名片 `capabilities` 里。R 转发前核对应的那一个，不声明就回 409，与今天的 `relayHop` 同法（`src/faces/relay-forward.ts` 的 `declares`）：`direct` 看 `relayHop`（今天就有），`pair` 看 `relayPair`，`check` 看 `relayCheck`。
 - 本片不做：经中继的 CLI 请求方准入（经中继的请求拒 CLI 身份，照旧）、端到端加密、多跳、自动挑选中继。
 
 ## 3. 流程
@@ -62,7 +62,7 @@ A、B 两台主机互相连不上，各自都和 R 配过对、复核过；R 是
 
 ### 4.3 取要约：`GET /a2a/relay/offers`
 
-- 发给 R 本身。调用方带 OriginClaim（Sig2），R 用钉选验过。受众是 R 的名片地址或 R 配的 `originClaimAudiences` 之一：R 只认这些，不把请求到达的地址算进去（第 4 片的 A 照此签）。与 R 配对过、复核过的主机都能取：A 在提出前取，B 在接受前和代次变更后取（第 8 节）。
+- 发给 R 本身。调用方带 OriginClaim（Sig2），R 用钉选验过。受众是 R 的名片地址或 R 配的 `originClaimAudiences` 之一：R 只认这些，不把请求到达的地址算进去（第 4 片的 A 照此签）。与 R 配对过、复核过的主机都能取：A 在提出前取；B 接受时用随提出送到的那份（第 8 节）。
 - R 列出调用方是源或目标、还没撤销、在期内的授权，签名交回（第 8 节）。没有就回空表，不回 404，因为调用方已经是 R 的配对对象。
 - 一对授权按两个方向各出一份要约，各以自己那条在前，所以一对的两端各拿到两份。只列成对批准、两行都有效、都在期内、互相指着的授权；单条批准的（`approve`）不列，首接两步都要同时写两条。
 - 调用方用本机与 R 那条配对钉选的公钥验要约签名。
@@ -84,7 +84,7 @@ A、B 两台主机互相连不上，各自都和 R 配过对、复核过；R 是
 
 ### 5.1 核对
 
-B 依次核对，任一不成立回不透明 404：
+B 核对下面各条，任一不成立回不透明 404：
 
 1. 限速与正文上限照今天：读正文之前按套接字地址限速（经中继时就是 R 的地址，每分钟 5 次，配对少见，够用），正文 32 KiB。
 2. 本跳：照 [1477-relay-hop.md](1477-relay-hop.md) §5 的顺序核。这一支与 `direct` 有四处不同：
@@ -113,7 +113,7 @@ B 依次核对，任一不成立回不透明 404：
    - 配对账本可读；
    - 花掉邀请。
 
-第 7 条核证明、第 9 条花邀请和写待定是一个同步步骤。同一 `pairId` 的并发重试在写待定时碰上 `duplicate`，也照第 6 条回回执。
+第 6 至 9 条在一个同步步骤里做完。花掉邀请之前什么都不改，拒绝又都是同一个 404，所以花邀请之前各条的先后不影响结果（代码的次序是 6、9 的蓝图、8、7，再花邀请、写待定）。待定满了（同来源 3 条、全局 20 条）时邀请已经花掉，与直连一样：A 重试只会碰上 `used`，要 B 的属主另发邀请。
 
 实现：第 2 至 5 条在 `src/relay-pair-intake.ts` 的 `checkRelayedProposal`，不读写账本；第 6 至 9 条在 `src/faces/pair.ts` 经中继那一支。这一支从读完正文到回执不让出执行，所以并发的重试在第 6 条就碰上已写的待定项，不会走到写待定。邀请簿按邀请 id 存，直连按 nonce 算出 id 再找（`src/pair-intake.ts` 的 `spend`、`spendByProof`）。第 8 条用 `checkPairedEligible`，墓碑照今天留给接受时的 `replaceRevoked`。
 
@@ -130,7 +130,7 @@ B 依次核对，任一不成立回不透明 404：
 
 经 R 的正文不带 nonce，带：
 
-- `id`：nonce 的 SHA-256，十六进制；
+- `id`：nonce 的 UTF-8 文字（不先按十六进制解码）的 SHA-256，小写十六进制；
 - `fingerprint`：A 从邀请里读到的 B 的指纹，照今天；
 - `proof`：以 nonce（UTF-8）为钥匙，对下面这个数组的 JSON 文字（UTF-8）算 HMAC-SHA256，十六进制：
 
@@ -161,7 +161,7 @@ B 按 `id` 找到自己发出的邀请，照今天核期限、是否用过和指
   ["a2a-pair-pending/1", pairId, 邀请 id, A 的指纹, B 的指纹, state, ts]
   ```
 
-- 签的是邀请 id（nonce 的摘要），所以回执里不出现 nonce。配对行不存邀请 id，`state` 为 `paired` 时，回执里的邀请 id 取自这次请求。
+- 签的是邀请 id（nonce 的摘要），所以回执里不出现 nonce。配对行和待定项都不存邀请 id，两种状态的回执里，邀请 id 都取自这次请求，B 不另核。所以和 B 配过对的 R，用自己的钥匙、拿 B–R 那条配对的 id 发一份经中继的提出，也能拿到一份 `paired` 回执；回执里的源指纹是 R 自己的，A 核不过，所以无害。
 - `state` 签在数组里，R 改不了。A 的页面照它显示「对端待接受」或「对端已接受」。
 - 重复提出（第 5.1 节第 6 条）回一份新签的回执，`ts` 换成当下，不新增任何状态。A 丢了应答、R 扣下回执时，A 原样重试就能拿到。R 签不出 A 的 Sig3，冒充不了重试。
 - 签名是标准 base64，与本跳证明、要约一致（`src/relay-pair-proof.ts` 的 `signPairPending`、`pairPendingHolds`）。冻结向量（`tests/unit/relay-pair-proof.spec.ts`）：B 的钥匙同第 8 节的要约向量（公钥 `MCowBQYDK2VwAyEAF0VTtFbd38aQjsqxwQH+arIeK6oGF3lbfUOmNIKZP9U=`），字段同第 5.2 节的向量，`state` 是 `pending`，`ts` 是 `1766275200000`；签名是 `GOGdl+uUHKDpCK1rSCq+hHY79YsNQdkZ/aq/rTIRaxYov9XM4WywgutNRPlkIFoT45lOdZdBIpkbIvzGbepWBg==`，原文是下面一行：
@@ -190,6 +190,13 @@ B 按 `id` 找到自己发出的邀请，照今天核期限、是否用过和指
 
 - **A（提出时）**：依据是邀请本身。属主在 B 本机界面拿到邀请（`peer-host-ui`），或者从 B 的属主那里线下拿到（`offline`）。宿主核「名片公钥指纹 = 邀请指纹」；B 的地址也取自邀请（第 4.2 节），所以 A 这一行的指纹和地址都独立于 R。邀请如果是经 R 转来的，就不能当依据：属主要另外打进经独立渠道得到的完整指纹。
 - **B（接受时）**：属主在 A 本机界面读到 A 的指纹和地址（`peer-host-ui`），或者线下核对（`offline`），然后打进完整的 64 位十六进制指纹，宿主核它等于待定项公钥的指纹。接受页列出 A 的地址（`fromUrl` 的 origin），属主要明确确认（打进或勾选），像今天 `review-pair` 要填地址那样；确认的 origin 记进这一行的 `verifiedCallerUrls`（第 9 节）。
+
+实现（第 3 片，`src/faces/pair.ts` 的 `accept`）：
+
+- 带 `relay` 标记的待定项，属主照 `review-pair` 的写法给出依据：`basis`、完整 `fingerprint`、`addresses`，`note` 可选。宿主用 `reviewMismatch` 核指纹是待定项公钥的、每个地址是 `fromUrl` 的 origin（与 `review-pair` 核配对行同一条规则）。
+- 宿主再核 B–R 配对仍有效，用它的公钥重读待定项里的要约，然后先写配对行（`review.relay` 记 B–R 配对号），再经授权账本的 `confirmAll` 一步写下两条授权（第 8 节），审计一行。
+- 写不进授权，就撤回刚写的配对行（`unpair`，不留墓碑），待定项留着。撤回也失败时回 500 `relay-grants-unwithdrawn`：配对行还在，属主先 `unpair` 它，再接受或拒绝。带 `replaceRevoked` 接受时，同钥或同址的墓碑在写配对行时已经换掉，撤回后不复原：属主带这个选项，本来就是要换掉它（页面不带）。
+- 这类待定项不收 `admit`（`admit-relay`），`verifyLink` 回 `unavailable`，到第 5 片体检经 R 为止。
 
 经中继首接只收 `peer-host-ui` 和 `offline` 两种依据，与 `PAIRED_REVIEW_BASES` 的注释（L7 A）一致：经中继的消息、缓存的名片都不算依据。两端的指纹和地址都由属主独立核过，所以 L7 A 对这两种依据的定义在经中继的行上照旧成立。`pairing-confirmation` 只留给直连配对。
 
@@ -241,15 +248,15 @@ review: {
   ```
 - 要约这样到 A、B：
   - **A**：A 向 R 拉（第 4.3 节），A 上不开新的入站面；
-  - **B**：随经中继的提出送到（`X-A2A-Grant-Offer`），接受前和代次变更后也向 R 拉（第 4.3 节）。
-  - 要约只在提出、接受的页面上显示和使用，不直接改授权账本。页面打开时拉一次；本机 `relayHopRefused` 里 `generation` 那一项增长时再拉。
+  - **B**：随经中继的提出送到（`X-A2A-Grant-Offer`），接受时用的就是这一份，R 签过，B 用钉选的公钥重读。
+  - 要约只在提出、接受的页面上显示和使用，不直接改授权账本。A 的提出页打开时拉一次。
 - 确认：
   - A 的提出一步写 A→B 的 sender 记录、B→A 的 receiver 记录；
   - B 的接受一步写 A→B 的 receiver 记录、B→A 的 sender 记录。
 
   页面在提出、接受前列出要约内容（中继、作用面、期限、代次、对端地址），属主是看着要约同意的。L2 A「接收端只认本机确认过的授权」照旧成立。
 - 这两步写授权时，「两条配对都须有效」用的是刚写下的 A–B 配对行，所以先写配对行，后写授权。
-- 变更：R 上 `change` 后代次加一，R 从此用新代次签本跳（`src/faces/relay-forward.ts`）；接收端只认本机确认过的代次（`src/relay-hop-check.ts`）。所以从变更到接收端的属主确认新代次，这条授权上经 R 的请求被拒，业务停着：A→B 等 B 确认，B→A 等 A 确认。这是今天的规则，本片不改，也不设两代并存。A、B 经第 4.3 节拉到新要约，页面提示「有待确认的新代次」；确认用今天的 `confirm`。
+- 变更：R 上 `change` 后代次加一，R 从此用新代次签本跳（`src/faces/relay-forward.ts`）；接收端只认本机确认过的代次（`src/relay-hop-check.ts`）。所以从变更到接收端的属主确认新代次，这条授权上经 R 的请求被拒，业务停着：A→B 等 B 确认，B→A 等 A 确认。这是今天的规则，本片不改，也不设两代并存。两端属主用今天的 `confirm` 确认新代次。
 - 撤销同今天：任一端撤销，本机就不再收发这条授权。
 
 ## 9. home 与配对行
@@ -262,7 +269,7 @@ review: {
 - 经中继的蓝图两半必须为空 op 列表：配对只写配对行，不改 `peers`、受众和画布，免得把连不上的地址写进 `peers`，引出发现取数。写法：
   - `verifyPairBlueprint` 加一个显式选项「两半须为空」，默认照今天「每半至少一个」。只有经中继那一支核过本跳之后，以及接受带 `relay` 标记的待定项时的复核（`src/faces/pair.ts` 接受处的 `verifyPairBlueprint`），才传这个选项；永远不从蓝图内容推断；
   - A 只在经中继提出时签空 op 的蓝图；
-  - 测试：直连提出两半为空，在花邀请之前回 404；经中继的提出带了 op，回 404；不带 `relay` 标记的待定项，接受时仍要每半至少一个 op。
+  - 测试：直连提出两半为空，在花邀请之前回 404；经中继的提出带了 op，回 404；不带 `relay` 标记的待定项，接受时仍要每半至少一个 op。直连提出两半为空在收件时就被拒，所以不会有不带标记、两半为空的待定项；接受处传的是 `relay !== undefined`，两个方向的错误各由一组测试拦住：直连接受的用例（带 op）和经中继接受的用例（两半为空）。
 - 任务与回执沿用 3b-3a、3b-3b：任务行记 `relayGrantId`、`targetPairId`、`peerKey`。结果由 R 发到它配对账本里 A 那一行的 `baseUrl`，R 并核受众在 A 的地址之中（今天的 `/result` 转发）。换中继或改走直连时，沿用 #57 的同任务对账。
 
 ## 10. 双向体检经 R

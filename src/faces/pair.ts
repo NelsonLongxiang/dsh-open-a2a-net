@@ -45,17 +45,19 @@ import {
 } from '../pair-intake.ts'
 import {
   computePairedNetworkDelta, PAIRED_AUDIENCES_MAX, PAIRED_PEERS_MAX, PAIRED_REVIEW_NOTE_MAX, PAIRED_REVIEW_PAIR_BASES, PAIRED_TEXT_MAX, PairedPeers,
-  planPairedNetworkRollback, validReviewNote, type PairedInput, type PairedNetworkRollbackPlan, type PairedPeer, type PairedRefusal,
+  planPairedNetworkRollback, reviewMismatch, validReviewNote, type PairedInput, type PairedNetworkRollbackPlan, type PairedPeer, type PairedRefusal,
   type PairedReview, type PairedReviewBasis,
 } from '../paired-peers.ts'
 import { carriesRelayHeader } from '../relay-hop.ts'
-import type { RelayOffer } from '../relay-offer.ts'
+import { RelayGrants, type RelayGrant, type RelayGrantCommit, type RelayGrantConfirmation, type RelayGrantScope } from '../relay-grants.ts'
+import { readRelayOffer, type RelayOffer, type RelayOfferGrant } from '../relay-offer.ts'
 import { checkRelayedProposal } from '../relay-pair-intake.ts'
 import { signPairPending } from '../relay-pair-proof.ts'
 import { OWNER_DELEGATE_HEADER } from '../superagent/host/owner-delegate.ts'
 import { browserOwnerProof } from '../superagent/host/owner-proof.ts'
 import { applyNetworkOp, blueprintHttpUrl, type NetworkSettings } from '../superagent/host/staffing.ts'
 import type { A2aPeerCard } from '../types.ts'
+import { pairingIn } from './relay-grant.ts'
 import { registerFace } from './route-policy.ts'
 
 const PAIR_FETCH_TIMEOUT_MS = 10_000
@@ -92,6 +94,8 @@ export interface PairFaceDeps {
   readonly currentNetwork: () => NetworkSettings
   readonly writeNetwork: WritePairNetwork
   readonly pairedPeersPath: string
+  /** #1477 3b-5: `<dsh-home>/a2a/relay-grants.json`, where accepting a pairing proposed through a relay confirms its two grants. */
+  readonly relayGrantsPath: string
   /** Pure card fetch + signature verify (`client.fetchCardDetail`), never mutating `peerStore`. */
   readonly fetchCard: (url: string) => Promise<A2aPeerCard | undefined>
   /** Outbound HTTP fetch honoring `config.isolated` and `redirect: 'manual'`. */
@@ -197,6 +201,14 @@ export function pairRefusalNext(code: string): string {
       return 'pass note as 1 to 200 characters of plain text giving the details of your basis (whose interface, when), with the invite code left out; or leave note out'
     case 'review-address':
       return 'pass 1 to 8 root origins (scheme://host[:port]) that this pairing already holds as its address or an audience'
+    case 'admit-relay':
+      return 'accept a pairing proposed through a relay without admit; this host reaches that peer only through the relay, which admission does not use'
+    case 'relay-offer':
+      return 'the pairing with the relay this proposal came through is no longer in force here; reject the proposal and ask the peer to propose again through a relay this host is paired with'
+    case 'relay-grants':
+      return 'the pairing was not written because the relay grants its offer names could not be confirmed, for the reason the error gives; GET /__dsh_a2a/relay-grants shows what the book holds (a revoked or newer grant of the same id, or a full or unreadable book), then accept again or reject'
+    case 'relay-grants-unwithdrawn':
+      return 'the pairing was written but its relay grants were not, and it could not be withdrawn: check the disk under <dsh-home>/a2a/, unpair it (action unpair with its id), then accept the proposal again or reject it'
     case 'link-check-unavailable':
       return 'link-check is not wired on this host; run GET /__dsh_a2a/net-doctor instead'
     default:
@@ -498,6 +510,28 @@ export function registerPairFaces(webServer: WebServer, d: PairFaceDeps): void {
 
   /** #1477 L7 A: the owner's confirmation of a new pairing is its review for the pinned-key path; no second review follows. */
   const confirmedReview = (): PairedReview => ({ by: 'browser-owner', at: new Date(now()).toISOString(), basis: 'pairing-confirmation' })
+
+  /**
+   * #1477 L7 A: the owner's own check of a peer, as `review-pair` and accepting a pairing proposed through a relay (3b-5
+   * §7.1) take it: where it was read (`basis`), the full fingerprint and the root origins checked, and the owner's note.
+   */
+  const reviewInput = (body: Record<string, unknown>):
+    | { readonly ok: true; readonly basis: PairedReviewBasis; readonly fingerprint: string; readonly addresses: readonly string[]; readonly note?: string }
+    | { readonly ok: false; readonly code: string; readonly error: string } => {
+    const basis = typeof body.basis === 'string' ? body.basis : ''
+    if (!(PAIRED_REVIEW_PAIR_BASES as readonly string[]).includes(basis)) return { ok: false, code: 'review-basis', error: `basis must be one of ${PAIRED_REVIEW_PAIR_BASES.join(', ')}` }
+    const fingerprint = typeof body.fingerprint === 'string' ? body.fingerprint : ''
+    if (!/^[0-9a-f]{64}$/.test(fingerprint)) return { ok: false, code: 'review-fingerprint', error: 'fingerprint must be the full 64-hex key fingerprint, lower case' }
+    const addresses = Array.isArray(body.addresses) ? body.addresses : []
+    if (addresses.length === 0 || addresses.length > PAIRED_AUDIENCES_MAX || !addresses.every(a => typeof a === 'string' && isRootOriginUrl(a))) {
+      return { ok: false, code: 'review-address', error: `addresses must be 1 to ${String(PAIRED_AUDIENCES_MAX)} root origins` }
+    }
+    const note: unknown = body.note
+    if (note !== undefined && !validReviewNote(note)) {
+      return { ok: false, code: 'review-note', error: `note must be 1 to ${String(PAIRED_REVIEW_NOTE_MAX)} characters of plain text, with no invite code` }
+    }
+    return { ok: true, basis: basis as PairedReviewBasis, fingerprint, addresses: addresses as string[], ...(typeof note === 'string' ? { note } : {}) }
+  }
 
   /**
    * #1477 C-min (O3 A): the canonical root origins a pairing confirmation is allowed to record as
@@ -802,7 +836,9 @@ export function registerPairFaces(webServer: WebServer, d: PairFaceDeps): void {
 
           // The 15-minute blueprint TTL gates wire intake; once accepted into PendingPairs, the owner has PENDING_TTL_MS (24h)
           // to confirm (enforced by pendingPairs.list() above). Re-verify signature & structure as of receipt time.
-          const verified = verifyPairBlueprint(waiting.proposal.blueprint, waiting.receivedAt)
+          // #1477 3b-5 §9: an entry marked as come through a relay has both halves empty, any other at least one op each.
+          const relay = waiting.proposal.relay
+          const verified = verifyPairBlueprint(waiting.proposal.blueprint, waiting.receivedAt, { emptyHalves: relay !== undefined })
           if (!verified.ok) {
             pendingPairs.take(pairId)
             refuseControl(res, 409, 'invalid-blueprint', verified.detail)
@@ -824,6 +860,43 @@ export function registerPairFaces(webServer: WebServer, d: PairFaceDeps): void {
           const replaceRevoked = body.replaceRevoked === true
           const eligible = checkPairedEligible(pairedPeers.list(), { id: half.pairId, baseUrl: waiting.proposal.fromUrl, publicKey: half.other.publicKey }, replaceRevoked)
           if (!eligible.ok) { refuseControl(res, eligible.status, eligible.code, eligible.error); return }
+
+          // #1477 3b-5 §7.1, §8: a pairing proposed through a relay is written on the owner's own check of the peer's full
+          // fingerprint and address, read over a channel independent of the relay, with the two grants the relay's offer
+          // names. It admits nobody: this host reaches the peer only through the relay.
+          let relayed: {
+            readonly review: PairedReview
+            readonly verifiedCallerUrls: readonly string[]
+            readonly grants: readonly [RelayGrantConfirmation, RelayGrantConfirmation]
+          } | undefined
+          if (relay !== undefined) {
+            if (body.admit !== undefined) { refuseControl(res, 409, 'admit-relay', 'a pairing proposed through a relay admits nobody on accept'); return }
+            const checked = reviewInput(body)
+            if (!checked.ok) { refuseControl(res, 400, checked.code, checked.error); return }
+            const mismatch = reviewMismatch(
+              { publicKey: half.other.publicKey, baseUrl: waiting.proposal.fromUrl, audiences: waiting.proposal.peerAudiences },
+              { fingerprint: checked.fingerprint, verifiedCallerUrls: checked.addresses },
+            )
+            if (mismatch !== undefined) { refuseControl(res, 409, mismatch, `accept refused: ${mismatch}`); return }
+            const relayRow = pairedPeers.list()?.find(row => row.id === relay.pairId && row.revokedAt === null)
+            const offer = relayRow === undefined ? undefined : readRelayOffer(relay.offer, relayRow.publicKey)
+            if (offer === undefined) { refuseControl(res, 409, 'relay-offer', `the pairing ${relay.pairId} with the relay is no longer in force here`); return }
+            const terms = (cell: RelayOfferGrant) => ({
+              id: cell[0], generation: Number(cell[1]), scope: cell[2] as readonly RelayGrantScope[], notBefore: cell[3], expiresAt: cell[4], relayPairId: relay.pairId,
+            })
+            relayed = {
+              review: {
+                by: 'browser-owner', at: new Date(now()).toISOString(), basis: checked.basis,
+                ...(checked.note !== undefined ? { note: checked.note } : {}), relay: relay.pairId,
+              },
+              // The origins the owner confirmed, as review-pair writes them (§7.1, §9): a mounted address has no root origin of its own.
+              verifiedCallerUrls: confirmedRootOrigins(checked.addresses),
+              grants: [
+                { ...terms(offer.grant), role: 'receiver', sourcePairId: half.pairId },
+                { ...terms(offer.reverse), role: 'sender', targetPairId: half.pairId },
+              ],
+            }
+          }
 
           let validatedAdmission: ValidatedPairAdmission | undefined
           if (body.admit !== undefined) {
@@ -910,8 +983,9 @@ export function registerPairFaces(webServer: WebServer, d: PairFaceDeps): void {
             team: cleanText(waiting.proposal.peerTeam, 'peer'),
             publicKey: half.other.publicKey,
             audiences: waiting.proposal.peerAudiences.filter(a => blueprintHttpUrl(a)).slice(0, PAIRED_AUDIENCES_MAX),
-            verifiedCallerUrls: confirmedRootOrigins([waiting.proposal.fromUrl, ...waiting.proposal.peerAudiences]),
-            review: confirmedReview(),
+            // Directly, the root origins of the address and audiences the proposal carried; through a relay, the ones the owner confirmed.
+            verifiedCallerUrls: relayed?.verifiedCallerUrls ?? confirmedRootOrigins([waiting.proposal.fromUrl, ...waiting.proposal.peerAudiences]),
+            review: relayed?.review ?? confirmedReview(),
           }
 
           let grantedByPair = false
@@ -958,11 +1032,47 @@ export function registerPairFaces(webServer: WebServer, d: PairFaceDeps): void {
             return
           }
 
+          // #1477 3b-5 §6, §8: the pairing first, then the grants, which pin it; when they cannot be written the pairing is
+          // withdrawn and the proposal stays pending.
+          let grantRows: readonly RelayGrant[] | undefined
+          if (relayed !== undefined) {
+            const audited: RelayGrantCommit = rows => {
+              let connection: unknown
+              try { connection = d.ctx.get('connection') } catch { /* refused below */ }
+              const proof = browserOwnerProof(connection, req, { delegate: false, deferAudit: true })
+              return proof.ok && proof.commit({
+                action: 'relay-grant.confirm', target: rows.map(row => row.id).join(' '), generation: rows.map(row => row.generation).join(' '),
+                pairings: Object.keys(rows[0].pinned),
+              })
+            }
+            let refused: { readonly status: number; readonly error: string } | undefined
+            try {
+              const confirmed = new RelayGrants(d.relayGrantsPath, pairingIn(pairedPeers), now).confirmAll(relayed.grants, audited)
+              if (confirmed.ok) grantRows = confirmed.grants
+              else refused = { status: confirmed.reason === 'unreadable' || confirmed.reason === 'audit' ? 503 : 409, error: `relay grants refused: ${confirmed.reason}` }
+            } catch (error) {
+              d.logger?.warn(`a2a pair: the relay grants of ${pairId} could not be written: ${error instanceof Error ? error.message : String(error)}`)
+              refused = { status: 500, error: 'relay grants could not be written' }
+            }
+            if (refused !== undefined) {
+              let withdrawn = false
+              try { withdrawn = pairedPeers.unpair(half.pairId).ok } catch { /* reported below */ }
+              if (!withdrawn) {
+                d.logger?.warn(`a2a pair: ${pairId} stays paired without its relay grants; unpair it`)
+                refuseControl(res, 500, 'relay-grants-unwithdrawn', `${refused.error}; the pairing ${half.pairId} was written and could not be withdrawn`)
+                return
+              }
+              refuseControl(res, refused.status, 'relay-grants', refused.error)
+              return
+            }
+          }
+
           pendingPairs.take(pairId)
           if (validatedAdmission !== undefined) d.canvasAdmit?.onPairChanged?.()
           let linkCheck: BilateralLinkCheckResult | Record<string, unknown> | undefined
           if (verifyLink) {
-            if (d.linkCheck === undefined) {
+            // #1477 3b-5 §10: a peer reached only through a relay is checked through it from slice 5 on.
+            if (d.linkCheck === undefined || relay !== undefined) {
               linkCheck = { ok: false, status: 'unavailable', bilateral: true, peer: waiting.proposal.fromUrl, reasons: ['link-check-unavailable'] }
             } else {
               try {
@@ -982,7 +1092,8 @@ export function registerPairFaces(webServer: WebServer, d: PairFaceDeps): void {
             : validatedAdmission.kind === 'member'
               ? ` (auto-admitted member ${validatedAdmission.member} to ${validatedAdmission.canvas})`
               : ` (auto-admitted requester ${validatedAdmission.requester} to ${validatedAdmission.canvas})`
-          d.logger?.info(`a2a pair: accepted ${pairId} from ${waiting.proposal.fromUrl} and applied local half${admittedTarget}`)
+          const through = grantRows === undefined ? '' : ` through ${relay?.pairId ?? ''} with grants ${grantRows.map(row => row.id).join(' and ')}`
+          d.logger?.info(`a2a pair: accepted ${pairId} from ${waiting.proposal.fromUrl}${through} and applied local half${admittedTarget}`)
           sendJson(res, 200, {
             ok: true,
             pairId,
@@ -1006,6 +1117,7 @@ export function registerPairFaces(webServer: WebServer, d: PairFaceDeps): void {
                   grantedByPair,
                 },
             } : {}),
+            ...(grantRows !== undefined ? { grants: grantRows } : {}),
             ...(linkCheck !== undefined ? { linkCheck } : {}),
             takesEffect: 'at once',
           })
@@ -1029,31 +1141,13 @@ export function registerPairFaces(webServer: WebServer, d: PairFaceDeps): void {
           // that came from if the owner says so (`note`, #1477 3b-5).
           const id = typeof body.id === 'string' ? body.id : ''
           if (!PAIR_ID_RE.test(id)) { refuseControl(res, 400, 'id', 'id must be pair_<16 hex>'); return }
-          const basis = typeof body.basis === 'string' ? body.basis : ''
-          if (!(PAIRED_REVIEW_PAIR_BASES as readonly string[]).includes(basis)) {
-            refuseControl(res, 400, 'review-basis', `basis must be one of ${PAIRED_REVIEW_PAIR_BASES.join(', ')}`)
-            return
-          }
-          const fingerprint = typeof body.fingerprint === 'string' ? body.fingerprint : ''
-          if (!/^[0-9a-f]{64}$/.test(fingerprint)) {
-            refuseControl(res, 400, 'review-fingerprint', 'fingerprint must be the full 64-hex key fingerprint, lower case')
-            return
-          }
-          const addresses = Array.isArray(body.addresses) ? body.addresses : []
-          if (addresses.length === 0 || addresses.length > PAIRED_AUDIENCES_MAX || !addresses.every(a => typeof a === 'string' && isRootOriginUrl(a))) {
-            refuseControl(res, 400, 'review-address', `addresses must be 1 to ${String(PAIRED_AUDIENCES_MAX)} root origins`)
-            return
-          }
-          const note: unknown = body.note
-          if (note !== undefined && !validReviewNote(note)) {
-            refuseControl(res, 400, 'review-note', `note must be 1 to ${String(PAIRED_REVIEW_NOTE_MAX)} characters of plain text, with no invite code`)
-            return
-          }
+          const checked = reviewInput(body)
+          if (!checked.ok) { refuseControl(res, 400, checked.code, checked.error); return }
           let result: ReturnType<PairedPeers['review']>
           try {
             result = pairedPeers.review(id, {
-              fingerprint, verifiedCallerUrls: confirmedRootOrigins(addresses as string[]), basis: basis as PairedReviewBasis,
-              ...(typeof note === 'string' ? { note } : {}),
+              fingerprint: checked.fingerprint, verifiedCallerUrls: confirmedRootOrigins(checked.addresses), basis: checked.basis,
+              ...(checked.note !== undefined ? { note: checked.note } : {}),
             })
           } catch (error) {
             refuseControl(res, 500, 'write-failed', error instanceof Error ? error.message : String(error))
@@ -1063,7 +1157,7 @@ export function registerPairFaces(webServer: WebServer, d: PairFaceDeps): void {
             refuseControl(res, statusForPairedRefusal(result.reason), result.reason, `review-pair refused: ${result.reason}`)
             return
           }
-          d.logger?.info(`a2a pair: reviewed ${id} on ${basis}`)
+          d.logger?.info(`a2a pair: reviewed ${id} on ${checked.basis}`)
           sendJson(res, 200, { ok: true, peer: result.peer })
           return
         }

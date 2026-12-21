@@ -284,6 +284,59 @@ describe('#838 S2e host pairings panel', () => {
     expect(act).toHaveBeenCalledWith({ action: 'reject', pairId: 'pair_1111222233334444' })
   })
 
+  it('#1477 3b-5: a proposal through a relay is marked with its offer, and accepted only on the fingerprint and address the owner gives', async () => {
+    const period = ['2026-12-20T00:00:00.000Z', '2027-01-20T00:00:00.000Z']
+    const text = JSON.stringify(['a2a-relay-offer/1', 'f'.repeat(64), '1766275200000',
+      ['grant_00000000000000c3', '1', ['direct', 'pair'], ...period], ['grant_00000000000000d4', '2', ['direct'], period[0], '2027-01-10T00:00:00.000Z'],
+      FP64_PEER, 'http://10.0.0.2:3080', FP64_OWN, 'http://10.0.0.1:3080'])
+    const relay = { pairId: 'pair_00000000000000b2', offer: { text, signature: 'c2ln' } }
+    expect(pendingHostPairOf(pendingRow({ ops: [], relay }))?.relay).toEqual({
+      pairId: 'pair_00000000000000b2', sourceUrl: 'http://10.0.0.2:3080',
+      grant: { scope: ['direct', 'pair'], notBefore: period[0], expiresAt: period[1], generation: '1' },
+      back: { scope: ['direct'], notBefore: period[0], expiresAt: '2027-01-10T00:00:00.000Z', generation: '2' },
+    })
+    expect(pendingHostPairOf(pendingRow())).not.toHaveProperty('relay')
+    // A relay mark the page cannot read drops the row, so it is never offered as a direct proposal.
+    for (const bad of [null, {}, { ...relay, pairId: 'nope' }, { ...relay, offer: { text: '[' } }, { ...relay, offer: { text: JSON.stringify([1, 2]) } }, { ...relay, offer: { text: JSON.stringify([...JSON.parse(text), 'x']) } }]) {
+      expect(pendingHostPairOf(pendingRow({ relay: bad }))).toBeUndefined()
+    }
+
+    let state = snapshot({ pending: [pendingRow({ ops: [], relay })] })
+    const act = vi.fn(async (body: Record<string, unknown>) => {
+      if (body.action === 'accept') state = snapshot()
+      return { status: 200, body: { ok: true } }
+    })
+    const panel = createHostPairingsPanel({ read: async () => ({ status: 200, body: state }), act, copy: async () => {}, now: () => Date.parse('2026-12-14T12:00:00.000Z') })
+    document.body.replaceChildren(panel.root)
+    await panel.refresh(); await flush()
+    const card = panel.root.querySelector('[data-pair-id="pair_0123456789abcdef"]')!
+    expect(card.querySelector('.wb-host-pair-relay')?.textContent).toBe('经中继，须独立核对指纹和地址')
+    // Both grants the owner confirms on accept, each with its own faces and period (#1612 review).
+    expect(card.querySelector('.wb-host-pair-offer')?.textContent).toBe(`中继配对：pair_00000000000000b2 · 对端到本机：作用面 direct, pair，期限 ${period[0]} 至 ${period[1]}，代次 1 · 本机到对端：作用面 direct，期限 ${period[0]} 至 2027-01-10T00:00:00.000Z，代次 2 · 中继认得的对端地址：http://10.0.0.2:3080`)
+    // The full fingerprint the owner is to type is nowhere on the card; a direct proposal's card shows it (#1612 review).
+    expect(card.querySelector('.wb-host-pair-fp')).toBeNull()
+    expect(card.textContent).not.toContain(FP64_PEER)
+    // The page never fills the fingerprint in from the proposal, and asks for both checks before it sends anything.
+    const fingerprint = card.querySelector<HTMLInputElement>('.wb-host-pair-fp-input')!
+    expect(fingerprint.value).toBe('')
+    const accept = button(panel.root, '同意配对')
+    accept.click(); await flush()
+    expect(panel.root.querySelector('.wb-sa-status')?.textContent).toBe('请填入从对端本机或线下得到的完整 64 位指纹')
+    fingerprint.value = ` ${FP64_PEER.toUpperCase()} `
+    accept.click(); await flush()
+    expect(panel.root.querySelector('.wb-sa-status')?.textContent).toBe('请先独立核对对端地址，再勾选')
+    expect(act).not.toHaveBeenCalled()
+    const address = card.querySelector<HTMLInputElement>('.wb-host-pair-address input')!
+    expect(address.parentElement?.textContent).toBe('已独立核对对端地址：http://10.0.0.2:3080')
+    address.checked = true
+    card.querySelector<HTMLSelectElement>('.wb-host-pair-basis')!.value = 'offline'
+    card.querySelector<HTMLInputElement>('.wb-host-pair-note')!.value = '  电话核对  '
+    accept.click(); await flush(); await flush()
+    // No verifyLink: the direct link check is not how a relayed pairing is checked.
+    expect(act.mock.calls).toEqual([[{ action: 'accept', pairId: 'pair_0123456789abcdef', basis: 'offline', fingerprint: FP64_PEER, addresses: ['http://10.0.0.2:3080'], note: '电话核对' }]])
+    expect(panel.waiting()).toBe(0)
+  })
+
   it('displays browser-owner 401/403 and host refusal error + next step honestly', async () => {
     const read403 = createHostPairingsPanel({
       read: async () => ({ status: 403, body: { ok: false, code: 'owner-proof', error: 'browser owner login required', next: 'sign in as the host owner in the browser' } }),

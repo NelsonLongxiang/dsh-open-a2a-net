@@ -120,6 +120,11 @@ export interface PairedReview {
    * review does not copy them (docs/design/1477-relay-first-contact.md §7.2).
    */
   readonly note?: string
+  /**
+   * #1477 3b-5: this host's pairing with the relay the pairing was first made through, when it was (docs/design/
+   * 1477-relay-first-contact.md §7.2). A later review keeps it.
+   */
+  readonly relay?: string
 }
 
 /** #1477 3b-5: the longest `note` an owner may give a review. */
@@ -327,17 +332,33 @@ export function planPairedNetworkRollback(
   return { patch, restorePatch, removedPeers, removedAudiences, restoredClaimByPeer, skipped }
 }
 
-/** #1477 L7 A: a review names the browser owner, a time and a known basis; a note (3b-5) is text. Absent is valid (unreviewed). */
+/** #1477 L7 A: a review names the browser owner, a time and a known basis; a note and a relay (3b-5) are text. Absent is valid (unreviewed). */
 const validReview = (value: unknown): boolean => {
   if (value === undefined) return true
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return false
   const r = value as Partial<PairedReview>
   return r.by === 'browser-owner' && time(r.at) && (PAIRED_REVIEW_BASES as readonly unknown[]).includes(r.basis)
-    && (r.note === undefined || typeof r.note === 'string')
+    && (r.note === undefined || typeof r.note === 'string') && (r.relay === undefined || typeof r.relay === 'string')
 }
 
 /** A review as the book stores it: its known fields only, so nothing else rides along (no invite code). */
-const storedReview = (r: PairedReview): PairedReview => ({ by: r.by, at: r.at, basis: r.basis, ...(r.note !== undefined ? { note: r.note } : {}) })
+const storedReview = (r: PairedReview): PairedReview => ({
+  by: r.by, at: r.at, basis: r.basis, ...(r.note !== undefined ? { note: r.note } : {}), ...(r.relay !== undefined ? { relay: r.relay } : {}),
+})
+
+/**
+ * #1477 L7 A: whether the owner's check holds for a pairing: the full fingerprint is that of its key, and each address
+ * checked is the origin of its address or of one of its audiences.
+ * @param row the pairing, written or about to be
+ * @param review the 64-hex fingerprint and the origins the owner checked
+ * @returns why it does not hold, or undefined
+ */
+export function reviewMismatch(row: Pick<PairedPeer, 'publicKey' | 'baseUrl' | 'audiences'>, review: { readonly fingerprint: string; readonly verifiedCallerUrls: readonly string[] }):
+  'review-fingerprint' | 'review-address' | undefined {
+  if (hostKeyFingerprint(row.publicKey) !== review.fingerprint) return 'review-fingerprint'
+  const held = [row.baseUrl, ...row.audiences].map(url => originOf(url))
+  return review.verifiedCallerUrls.every(url => held.includes(originOf(url))) ? undefined : 'review-address'
+}
 
 const validInput = (r: Partial<PairedInput>): boolean =>
   typeof r.id === 'string' && /^pair_[0-9a-f]{16}$/.test(r.id) && text(r.name) && text(r.team)
@@ -401,7 +422,8 @@ export class PairedPeers {
    * @param options `replaceRevoked`: the owner has confirmed this pairing anew, so the tombstones it matches are cleared
    */
   add(input: PairedInput, options: { readonly replaceRevoked?: boolean } = {}): PairedResult {
-    if (!validInput(input) || (input.review?.note !== undefined && !validReviewNote(input.review.note))) return refuse('input')
+    if (!validInput(input) || (input.review?.note !== undefined && !validReviewNote(input.review.note))
+      || (input.review?.relay !== undefined && !/^pair_[0-9a-f]{16}$/.test(input.review.relay))) return refuse('input')
     const rows = this.list()
     if (rows === undefined) return refuse('unreadable')
     const matches = (row: PairedPeer): boolean => sameHostUrl(row.baseUrl, input.baseUrl) || sameKey(row.publicKey, input.publicKey)
@@ -440,13 +462,15 @@ export class PairedPeers {
     const found = rows.find(row => row.id === id)
     if (found === undefined) return refuse('unknown')
     if (found.revokedAt !== null) return refuse('revoked')
-    if (hostKeyFingerprint(found.publicKey) !== review.fingerprint) return refuse('review-fingerprint')
-    const held = [found.baseUrl, ...found.audiences].map(url => originOf(url))
-    if (!review.verifiedCallerUrls.every(url => held.includes(originOf(url)))) return refuse('review-address')
+    const mismatch = reviewMismatch(found, review)
+    if (mismatch !== undefined) return refuse(mismatch)
     const peer: PairedPeer = {
       ...found,
       verifiedCallerUrls: review.verifiedCallerUrls.map(url => originOf(url)),
-      review: storedReview({ by: 'browser-owner', at: new Date(this.now()).toISOString(), basis: review.basis, ...(review.note !== undefined ? { note: review.note } : {}) }),
+      review: storedReview({
+        by: 'browser-owner', at: new Date(this.now()).toISOString(), basis: review.basis, ...(review.note !== undefined ? { note: review.note } : {}),
+        ...(found.review?.relay !== undefined ? { relay: found.review.relay } : {}),
+      }),
     }
     this.save(rows.map(row => row === found ? peer : row))
     return { ok: true, peer }

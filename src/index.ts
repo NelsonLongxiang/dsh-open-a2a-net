@@ -2906,7 +2906,9 @@ export function apply(ctx: Context, bootConfig: Config): void {
         // read its absence as a legacy node (0.5.43 and older).
         // superagent named dispatch: a host running superagent teams reads a request's [A2A dispatch] line (for, rework), so a
         // requester (the workbench market) writes one only to a host that declares it — the same names a requester declares.
-        capabilities: { route: true, async: true, roster: true, canvasMemberProvenance: true, sourcedFollowup: true, queuedTaskCancellation: true, taskHandoff: true, relayHop: true, ...NET_CAPABILITY_BITS, ...(config.superagent === true ? { directedSeats: true, reworkReturns: true } : {}) },
+        // relayHop, relayPair (#1477): this host takes business and a pairing proposal through a relay; a relay forwards each
+        // only to a host that declares it (docs/design/1477-relay-first-contact.md §2).
+        capabilities: { route: true, async: true, roster: true, canvasMemberProvenance: true, sourcedFollowup: true, queuedTaskCancellation: true, taskHandoff: true, relayHop: true, relayPair: true, ...NET_CAPABILITY_BITS, ...(config.superagent === true ? { directedSeats: true, reworkReturns: true } : {}) },
         expiresAt: Date.now() + config.cardTtlMs,
         ...(records.length > 0 ? { records: [...records] } : {}),
       })
@@ -5400,6 +5402,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       currentNetwork: pairNet.networkRead,
       writeNetwork: pairNet.networkWrite,
       pairedPeersPath,
+      relayGrantsPath: join(home, 'a2a', 'relay-grants.json'),
       fetchCard: async url => { const out = await client.fetchCardDetail(url); return out.ok ? out.card : undefined },
       peerFetch,
       linkCheck: linkCheckPeer,

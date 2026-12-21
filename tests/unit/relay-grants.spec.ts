@@ -160,6 +160,33 @@ describe('#1477 3b-2 relay grants', () => {
     expect(grants.confirm({ ...receiverTerms, id: 'grant_A1', role: 'receiver', generation: 1 })).toEqual({ ok: false, reason: 'input' })
   })
 
+  it('3b-5: B confirms the grant to it and the one back in one step, all or none, audited once', () => {
+    const { grants, path } = book()
+    const BACK = 'grant_00000000000000b1'
+    const receiver = { ...receiverTerms, id: GRANT, role: 'receiver' as const, generation: 3 }
+    const sender = { relayPairId: pair(3), targetPairId: pair(1), scope: ['direct', 'pair'] as const, ...period, id: BACK, role: 'sender' as const, generation: 1 }
+    // Either one refused leaves the book as it was: a face it does not know, two of one id.
+    expect(grants.confirmAll([receiver, { ...sender, scope: ['bogus'] as never }])).toEqual({ ok: false, reason: 'input' })
+    expect(grants.confirmAll([receiver, { ...sender, id: GRANT }])).toEqual({ ok: false, reason: 'input' })
+    expect(() => statSync(path)).toThrow()
+    const audited: string[][] = []
+    expect(grants.confirmAll([receiver, sender], rows => { audited.push(rows.map(row => row.id)); return true })).toEqual({ ok: true, grants: [
+      { id: GRANT, role: 'receiver', relayPairId: pair(3), sourcePairId: pair(1), scope: ['direct'], ...period, pinned: pinnedOf(pair(3), pair(1)), generation: 3, review: REVIEW, revokedAt: null },
+      { id: BACK, role: 'sender', relayPairId: pair(3), targetPairId: pair(1), scope: ['direct', 'pair'], ...period, pinned: pinnedOf(pair(3), pair(1)), generation: 1, review: REVIEW, revokedAt: null },
+    ] })
+    expect(audited).toEqual([[GRANT, BACK]])
+    expect(stored(path).grants.map(row => row.id)).toEqual([GRANT, BACK])
+    // One held at its generation refuses both.
+    expect(grants.confirmAll([{ ...receiver, generation: 4 }, sender])).toEqual({ ok: false, reason: 'stale-generation' })
+    expect(grants.lookup(GRANT)).toMatchObject({ state: 'active', grant: { generation: 3 } })
+    // Two new rows take two places in force.
+    const near = book()
+    mkdirSync(join(near.path, '..'), { recursive: true })
+    writeFileSync(near.path, JSON.stringify({ version: 1, grants: Array.from({ length: RELAY_GRANTS_MAX - 1 }, (_, i) => receiverRow('grant_' + (0x100 + i).toString(16).padStart(16, '0'))) }))
+    expect(near.grants.confirmAll([receiver, sender])).toEqual({ ok: false, reason: 'full' })
+    expect(near.grants.confirm(receiver).ok).toBe(true)
+  })
+
   it('a change keeps a period 0.8.13 wrote without a zone, as this host reads it; only what the owner gives needs one (#1583 review)', () => {
     // A zone east of UTC, so a time read as local and one read as UTC come apart (#1586 review). Files run one at a time.
     const zone = process.env.TZ
@@ -204,13 +231,26 @@ describe('#1477 3b-2 relay grants', () => {
     expect(readFileSync(path, 'utf8')).toBe(before)
   })
 
-  it('a change keeps an end past the year 9999, which the book writes with six digits (#1586 review)', () => {
-    const { grants } = book()
-    const approved = grants.approve({ ...relayTerms, expiresAt: '9999-12-31T23:00:00-05:00' })
-    if (!approved.ok) throw new Error(approved.reason)
-    expect(approved.grant.expiresAt).toBe('+010000-01-01T04:00:00.000Z')
-    const changed = grants.change(approved.grant.id, { scope: ['direct', 'pair'] })
-    expect(changed.ok && changed.grant).toMatchObject({ generation: 2, expiresAt: '+010000-01-01T04:00:00.000Z' })
+  it('an end past the year 9999 is refused as the owner gives it, and a change keeps one an older book holds (#1586, #1610 reviews)', () => {
+    const { grants, path } = book()
+    const far = '9999-12-31T23:00:00-05:00'
+    const sixDigits = '+010000-01-01T04:00:00.000Z'
+    expect(grants.approve({ ...relayTerms, expiresAt: far })).toEqual({ ok: false, reason: 'input' })
+    expect(grants.approvePair({ ...relayTerms, expiresAt: far })).toEqual({ ok: false, reason: 'input' })
+    for (const expiresAt of [far, sixDigits]) {
+      expect(grants.confirm({ ...receiverTerms, expiresAt, id: GRANT, role: 'receiver', generation: 1 }), expiresAt).toEqual({ ok: false, reason: 'input' })
+    }
+    // 0.8.14 to 0.8.16 wrote such an end with six digits: a change keeps it, and refuses one given anew.
+    mkdirSync(join(path, '..'), { recursive: true })
+    writeFileSync(path, JSON.stringify({ version: 1, grants: [
+      { id: GRANT, role: 'relay', ...relayTerms, expiresAt: sixDigits, pinned: pinnedOf(pair(1), pair(2)), generation: 1, review: REVIEW, revokedAt: null },
+    ] }))
+    const changed = grants.change(GRANT, { scope: ['direct', 'pair'] })
+    expect(changed.ok && changed.grant).toMatchObject({ generation: 2, expiresAt: sixDigits })
+    // Another end past 9999, with the faces changed too, so only the end can refuse it.
+    expect(grants.change(GRANT, { scope: ['direct'], expiresAt: '9999-12-31T22:00:00-05:00' })).toEqual({ ok: false, reason: 'input' })
+    // The last instant of UTC year 9999 is still one.
+    expect(grants.change(GRANT, { expiresAt: '9999-12-31T23:59:59.999Z' })).toMatchObject({ ok: true, grant: { generation: 3, expiresAt: '9999-12-31T23:59:59.999Z' } })
   })
 
   it('the owner\'s audit runs once the book takes a change, with the rows it writes; a refusal there writes nothing (#1581 review)', () => {

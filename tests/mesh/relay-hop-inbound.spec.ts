@@ -1,7 +1,8 @@
 // @vitest-environment node
 /**
- * #1477 3b-3b-ii-b on a real host: B takes a request A signed and the relay R forwarded with its proof for the hop, when
- * B's owner confirmed a receiver grant naming R and A; its card says `relayHop: true`. Every refusal answers `relay-hop`
+ * #1477 3b-3b-ii-b on a real host: B passes the proofs of a request A signed and the relay R forwarded with its proof for
+ * the hop, when B's owner confirmed a receiver grant naming R and A; its card says `relayHop: true`. Business admission
+ * then decides the request as any other (tests/mesh/relay-forward.spec.ts delivers one). Every refusal answers `relay-hop`
  * alone, is counted by its reason, and never goes online for A's card (docs/design/1477-relay-hop.md §5).
  */
 import { generateKeyPairSync } from 'node:crypto'
@@ -31,7 +32,7 @@ const R_PAIR = 'pair_00000000000000b2'
 const GRANT = 'grant_00000000000000c3'
 
 describe('#1477 3b-3b-ii-b: B takes a request that came through a relay', () => {
-  it('takes it under a confirmed receiver grant; refuses a broken proof, an unknown grant, another generation, another face and the switch off, as relay-hop alone', async () => {
+  it('passes its proofs under a confirmed receiver grant; refuses a broken proof, an unknown grant, another generation, another face and the switch off, as relay-hop alone', async () => {
     const alpha = await unreachableHost()
     const relay = await unreachableHost()
     // A is in B's peers, as link-check asks before it reads a claim; R need not be.
@@ -54,6 +55,9 @@ describe('#1477 3b-3b-ii-b: B takes a request that came through a relay', () => 
       expect(confirmed).toMatchObject({ ok: true })
       const card = await (await fetch(`${b.baseUrl}/.well-known/agent-card.json`)).json() as { capabilities?: Record<string, unknown> }
       expect(card.capabilities?.relayHop).toBe(true)
+      // #1477 3b-5 slice 3: B takes a pairing proposal through a relay; the link check through it comes with slice 5.
+      expect(card.capabilities?.relayPair).toBe(true)
+      expect(card.capabilities).not.toHaveProperty('relayCheck')
 
       const state = async () => await (await fetch(`${b.baseUrl}/__dsh_a2a/state`)).json() as Record<string, any>
       /** A's request as A signs it, and as R forwards it with its proof for the hop. */
@@ -70,10 +74,13 @@ describe('#1477 3b-3b-ii-b: B takes a request that came through a relay', () => 
         return { status: res.status, body: await res.text() }
       }
 
-      // Taken: A's claim verifies under A's pinned key, R's proof under R's, within the grant B's owner confirmed.
+      // The proofs pass: A's claim verifies under A's pinned key, R's proof under R's, within the grant B's owner confirmed
+      // (`relayHopTaken`). Business admission then decides as for any caller: no operator put A's session in a canvas team
+      // with beta here, so B refuses it as it would a direct request (#1589 review).
       const taken = await relayed('/a2a/direct', 'relay-hop-1')
-      expect(taken.body).not.toContain('OriginClaim verification failed')
-      expect(await state()).toMatchObject({ relayHopTaken: 1, relayHopRefused: {} })
+      expect(JSON.parse(taken.body), taken.body).toMatchObject({ task_status: 'TASK_STATE_FAILED', error: expect.stringContaining('no operator-established link') })
+      const passed = await state()
+      expect([passed.relayHopTaken, passed.relayHopRefused]).toEqual([1, {}])
 
       // Refused, each as relay-hop alone (the grants held here stay unsaid), each counted by its reason here.
       const refusals = [
@@ -88,10 +95,8 @@ describe('#1477 3b-3b-ii-b: B takes a request that came through a relay', () => 
       expect(await (await fetch(`${b.baseUrl}/__dsh_a2a/owner-settings`, { method: 'POST', headers: asOwner, body: JSON.stringify({ network: { originClaimPinnedKeys: false } }) })).json())
         .toMatchObject({ ok: true })
       expect(JSON.parse((await relayed('/a2a/direct', 'relay-hop-6')).body)).toMatchObject({ reason: 'relay-hop' })
-      expect(await state()).toMatchObject({
-        relayHopTaken: 1,
-        relayHopRefused: { 'bad-sig': 1, grant: 1, generation: 1, 'not-open': 1, unpinned: 1 },
-      })
+      const after = await state()
+      expect([after.relayHopTaken, after.relayHopRefused]).toEqual([1, { 'bad-sig': 1, grant: 1, generation: 1, 'not-open': 1, unpinned: 1 }])
       expect(alpha.cardReads).toEqual([])
       expect(relay.cardReads).toEqual([])
     } finally {
