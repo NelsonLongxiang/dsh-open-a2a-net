@@ -9,9 +9,10 @@ import { Readable } from 'node:stream'
 import { afterEach, describe, expect, it } from 'vitest'
 import { encodePublicKey } from '../../src/card.ts'
 import { pairingIn } from '../../src/faces/relay-grant.ts'
-import { RELAY_RESULT_RATE, registerRelayResultFace, type RelayResultCounts, type RelayResultRow } from '../../src/faces/relay-result.ts'
+import { RELAY_RESULT_RATE, registerRelayResultFace, relayResultKey, type RelayResultCounts, type RelayResultRow } from '../../src/faces/relay-result.ts'
 import { IdempotencyStore } from '../../src/idempotency-store.ts'
 import { PairedPeers } from '../../src/paired-peers.ts'
+import { taskIdRefusal } from '../../src/receipt.ts'
 import { RelayGrants } from '../../src/relay-grants.ts'
 import { RELAY_RESULT_MAX_BYTES, RELAY_RESULT_PATH, RELAY_RESULT_SIG_HEADER, signRelayResult } from '../../src/relay-result.ts'
 
@@ -105,7 +106,7 @@ describe('#1477 3b-3a: A takes a relayed result on /a2a/relay-result', () => {
   it('keeps the first result: another one for the same task is a conflict, before and after it settles', async () => {
     const h = host()
     // A claim left by an earlier result that never finished (a stop mid-way): another result is refused, the row stays owed.
-    expect(h.store.claim(`relay-result:${TASK}`, 'f'.repeat(64))).toBe('fresh')
+    expect(h.store.claim(relayResultKey(TASK), 'f'.repeat(64))).toBe('fresh')
     expect(await h.post(h.signed(result(TASK)))).toEqual({ status: 409, text: JSON.stringify({ ok: false, code: 'relay-result-conflict' }) })
     expect(h.settled).toEqual([])
     expect(h.rows.get(TASK)?.standing).toBe('owed')
@@ -114,6 +115,18 @@ describe('#1477 3b-3a: A takes a relayed result on /a2a/relay-result', () => {
     expect(await other.post(other.signed(result(TASK, 'A second, different report.')))).toEqual({ status: 409, text: JSON.stringify({ ok: false, code: 'relay-result-conflict' }) })
     expect(other.settled).toHaveLength(1)
     expect(other.counts.conflict).toBe(1)
+  })
+
+  it('keeps its key apart from the tasks /a2a/direct books: no task id is a result key, and one that reads like it takes nothing', async () => {
+    // Every task /a2a/direct books has an id that passes taskIdRefusal; a result key never does.
+    expect(taskIdRefusal(TASK)).toBeUndefined()
+    expect(taskIdRefusal(relayResultKey(TASK))).toBeDefined()
+    // A task booked under an id that reads like a result key holds a claim in the same store: B's result still settles.
+    const h = host()
+    expect(taskIdRefusal(`relay-result:${TASK}`)).toBeUndefined()
+    expect(h.store.claim(`relay-result:${TASK}`, 'f'.repeat(64))).toBe('fresh')
+    expect(await h.post(h.signed(result(TASK)))).toEqual({ status: 200, text: answer(TASK) })
+    expect(h.settled).toEqual([{ body: result(TASK), taskId: TASK }])
   })
 
   it('answers every refusal about its own records with the same opaque 404, and settles nothing', async () => {
