@@ -1192,7 +1192,7 @@ export class TaskLedger {
       // snapshot carried beyond the caps leave the live view but remain in the
       // identity through restoreTrimmed.
       this.tasks = restored.slice(0, TASK_CAP)
-      if(snapshot.receiptOutboxRestoreError===true)this.receiptRestoreError=true
+      // #1600: every load checks the outbox again by the current rule; the flag a refusal writes is for older hosts.
       if(snapshot.receiptOutbox!==undefined) {
         if(!Array.isArray(snapshot.receiptOutbox)||snapshot.receiptOutbox.length>TASK_CAP)this.receiptRestoreError=true
         else {
@@ -1203,6 +1203,8 @@ export class TaskLedger {
             if(!parsed||seen.has(parsed.taskId)||!row||!active||!receiptLaneMatchesBirth(parsed,row)||row.answeredAt===undefined||row.receiptDelivery!=='receipt-undelivered'||receiptBirth(row,this.deliveryFor(row.taskId)?.callerKey)!==parsed.birth||parsed.sourceKey!==this.deliveryFor(row.taskId)?.callerKey||active.holder!==parsed.authorTeam||(active.sessionId!==undefined&&active.sessionId!==parsed.authorId)||(row.auth?.receipt_target??row.sender?.id??(row.peer.startsWith('local:')?row.peer.slice(6):undefined))!==parsed.target) {this.receiptRestoreError=true;break}
             seen.add(parsed.taskId);this.receiptRecords.push(parsed)
           }
+          // #1600: a refused outbox is written back whole, as read, so the next load can check it again.
+          if(this.receiptRestoreError)this.receiptRecords=snapshot.receiptOutbox.filter(raw=>typeof (raw as {taskId?:unknown}|null)?.taskId==='string').map(raw=>structuredClone(raw)) as ReceiptOutboxRecord[]
         }
       }
       if(this.reminderRecoveryPending) {

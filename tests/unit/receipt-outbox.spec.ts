@@ -118,6 +118,23 @@ describe('authored receipt return outbox',()=>{
    expect(new TaskLedger(f.file,{now:f.deps.now}).receipts()).toEqual([f.ledger.receiptFor('job')])
   }
  })
+ it('a record sent on an unresolved lane still refuses the outbox on restore',async()=>{
+  const f=fixture(),record={...f.make(),lane:{kind:'unresolved' as const}}
+  f.ledger.prepareReceipt({...record,payloadHash:receiptPayloadHash(record)})
+  f.deliver.mockResolvedValue({confirmed:false,code:'RECEIPT_RETURN_PROOF_MISSING',retry:false} as never)
+  await f.worker.scan()
+  expect(f.ledger.receiptFor('job')).toMatchObject({phase:'blocked',attempts:1,lane:{kind:'unresolved'}})
+  expect(()=>new TaskLedger(f.file,{now:f.deps.now}).receipts()).toThrow('corrupt')
+ })
+ it('a refused outbox stays whole on disk, and the next load checks it again',()=>{
+  const f=fixture();f.ledger.prepareReceipt(f.make())
+  const good=JSON.parse(readFileSync(f.file,'utf8')),bad=structuredClone(good);bad.receiptOutbox[0].text='corrupt';writeFileSync(f.file,JSON.stringify(bad))
+  const ledger=new TaskLedger(f.file,{now:f.deps.now});expect(()=>ledger.receipts()).toThrow('corrupt')
+  ledger.track('other','beta/cccccccc','local','ctx-other','other work',{kind:'session',id:'alpha/dddddddd'},{receiverSessionId:'session-other'})
+  const written=JSON.parse(readFileSync(f.file,'utf8'));expect([written.receiptOutboxRestoreError,written.receiptOutbox]).toEqual([true,bad.receiptOutbox])
+  writeFileSync(f.file,JSON.stringify({...written,receiptOutbox:good.receiptOutbox}))
+  expect(new TaskLedger(f.file,{now:f.deps.now}).receipts()).toEqual(f.ledger.receipts())
+ })
  it('corrupt receipt persistence never drops debt or authorizes a fallback replay',async()=>{
   const f=fixture();f.ledger.prepareReceipt(f.make());const snapshot=JSON.parse(readFileSync(f.file,'utf8'));snapshot.receiptOutbox[0].text='corrupt';writeFileSync(f.file,JSON.stringify(snapshot));const ledger=new TaskLedger(f.file,{now:()=>1_000_000});expect(()=>ledger.receipts()).toThrow('corrupt');expect(ledger.list()).toHaveLength(1);const worker=new ReceiptOutbox({...f.deps,ledger});await worker.scan();expect(f.deliver).not.toHaveBeenCalled();expect(f.warn).toHaveBeenCalled()
  })
