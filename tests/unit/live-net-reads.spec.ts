@@ -25,7 +25,7 @@ import { join, relative, sep } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { NETWORK_KEYS } from '../../src/owner-settings.ts'
 
-export const HOT_KEYS = ['peers', 'originClaimUrl', 'originClaimAudiences', 'originClaimByPeer'] as const
+export const HOT_KEYS = ['peers', 'originClaimUrl', 'originClaimAudiences', 'originClaimByPeer', 'originClaimPinnedKeys'] as const
 const KEYS = HOT_KEYS.join('|')
 const HOT = new RegExp(String.raw`\b(?:${KEYS})\b`)
 const BINDING = new RegExp(String.raw`^\s*(?:export\s+)?(?:const|let|var)\s+(?:\w+|\[[^\]]*\])\s*(?::[^=]+)?=(?![=>])(?![^;]*=>[^;]*\bconfig\.)[^;]*\bconfig\.(?:${KEYS})\b`)

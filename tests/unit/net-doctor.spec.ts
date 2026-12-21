@@ -87,8 +87,15 @@ describe('localFindings', () => {
     expect(rows[0]!.message).toContain('UNVERIFIED')
     expect(rows[0]!.message).toContain(REJECT_HINTS['bad-sig']!)
   })
+  it('#1477 C-min O4: a key conflict on the pinned path is a warning about this host', () => {
+    const rows = localFindings({ ...base, running: running(), pairedPinKeyConflict: 2 })
+    expect(rows).toEqual([expect.objectContaining({ code: 'paired-key-conflict', severity: 'warn', about: 'this-host' })])
+    expect(rows[0]!.message).toContain('2 request(s)')
+    expect(localFindings({ ...base, running: running(), pairedPinKeyConflict: 0 })).toEqual([])
+  })
   it('every refusal code the verifier can give has a hint', () => {
-    for (const code of ['absent', 'bad-caller-shape', 'bad-ts', 'no-card', 'bad-sig', 'not-derivable', 'wrong-audience', 'unbound-closed', 'body-mismatch', 'verification-timeout']) expect(REJECT_HINTS[code], code).toBeTruthy()
+    for (const code of ['absent', 'bad-caller-shape', 'bad-ts', 'no-card', 'bad-sig', 'not-derivable', 'wrong-audience', 'unbound-closed', 'body-mismatch', 'verification-timeout',
+      'paired-store-unreadable', 'paired-revoked', 'paired-ambiguous', 'paired-unreviewed', 'paired-url-not-allowed', 'paired-bad-sig', 'paired-sig-version', 'paired-key-conflict']) expect(REJECT_HINTS[code], code).toBeTruthy()
   })
   it('the output never names a credential field', () => {
     const rows = localFindings({ ...base, running: running({ peers: ['http://a'] }), boundHost: '127.0.0.1', claimRejects: [{ caller: 'c', callerUrl: 'u', reason: 'bad-sig', count: 1, lastAt: 1 }] })

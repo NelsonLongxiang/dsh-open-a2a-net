@@ -24,16 +24,21 @@
  *
  * The counters are the pinned path's own (C-min §3.3): nothing here moves #64's `WindowMeasure`.
  *
- * Not wired yet. The next slice adds the `originClaimPinnedKeys` key, calls this from the host's request
- * wrapper ahead of `verifyOriginClaim`, and shows the counters in state and net-doctor.
- * Tests: tests/unit/pinned-verify.spec.ts.
+ * The host calls `pinnedClaim` from its request wrapper ahead of the online verifier (src/index.ts verifyOriginClaim); the
+ * switch is the hot key `originClaimPinnedKeys`, and the counters show in state and net-doctor (3b-1b-ii).
+ * Tests: tests/unit/pinned-verify.spec.ts, tests/mesh/pinned-key-inbound.spec.ts.
  * @module @nelsonlongxiang/dsh-open-a2a-net/pinned-verify
  */
 
+import type { IncomingMessage } from 'node:http'
+import { sameHostUrl } from './live-net-config.ts'
 import {
-  ORIGIN_CLAIM_SKEW_MS, bodyBoundCanonical, boundCanonical, originBodySha256, originClaimCallerShape, originOf, verifiesUnder,
+  ORIGIN_CLAIM_SKEW_MS, bodyBoundCanonical, boundCanonical, originBodySha256, originClaimCallerShape, originOf, pathOf, requestAudiences, verifiesUnder,
+  type OriginClaimVerdict,
 } from './origin-claim.ts'
 import type { PairedTrustReader, PairedTrustRefusal } from './paired-trust.ts'
+import type { CardCacheEntry } from './runtime.ts'
+import type { A2aPeerCard } from './types.ts'
 
 /** Whether the pinned-key path is on. Off is the default (O5 A); a setting that is absent or does not read as on is off. */
 export type PinnedSwitch = 'on' | 'off'
@@ -81,12 +86,17 @@ export type PinnedVerdict =
     readonly bodyBound: boolean
     /** The pairing record whose key verified the request. */
     readonly pairId: string
+    /** That key, so the host never reads the book a second time for it. */
+    readonly publicKey: string
   }
   | { readonly ok: false; readonly reason: PinnedRefusal | PinnedOnline }
 
+/** The reasons that hand a request to today's online-card verification. */
+const goesOnline = (reason: PinnedRefusal | PinnedOnline): reason is PinnedOnline => reason === 'not-enabled' || reason === 'not-paired'
+
 /** The verdict hands the request to today's online-card verification. Every other `ok: false` is a refusal. */
 export function pinnedGoesOnline(verdict: PinnedVerdict): boolean {
-  return !verdict.ok && (verdict.reason === 'not-enabled' || verdict.reason === 'not-paired')
+  return !verdict.ok && goesOnline(verdict.reason)
 }
 
 /** The pinned path's own counters (C-min §3.3), kept by the host state; never #64's `WindowMeasure`. */
@@ -190,6 +200,73 @@ export class PinnedKeyVerifier {
     }
     if (!verifiesUnder(found.row.publicKey, canonical, signature)) return { ok: false, reason: 'paired-bad-sig' }
     this.counters.verified()
-    return { ok: true, caller, callerUrl, bodyBound, pairId: found.row.id }
+    return { ok: true, caller, callerUrl, bodyBound, pairId: found.row.id, publicKey: found.row.publicKey }
   }
+}
+
+
+/**
+ * O4 A: the newest warm, valid card the host holds for a caller URL: inside the cache window, not expired, at the same
+ * address with trailing slashes ignored (a peer's claimed URL and this host's cache key are often spelled apart).
+ * @param cache the host's card cache, read only
+ * @param callerUrl the URL the request claims
+ * @param now the clock, epoch milliseconds
+ * @param ttlMs the cache window (`cardCacheTtlMs`)
+ */
+export function warmCardFor(cache: ReadonlyMap<string, CardCacheEntry>, callerUrl: string, now: number, ttlMs: number): A2aPeerCard | undefined {
+  let newest: { at: number; card: A2aPeerCard } | undefined
+  for (const [url, entry] of cache) {
+    if (entry.card === undefined || entry.card.expiresAt <= now || now - entry.at >= ttlMs || !sameHostUrl(url, callerUrl)) continue
+    if (newest === undefined || entry.at > newest.at) newest = { at: entry.at, card: entry.card }
+  }
+  return newest?.card
+}
+
+/** What the host hands the pinned path for one request. */
+export interface PinnedClaimDeps {
+  readonly verifier: PinnedKeyVerifier
+  readonly trust: PairedTrustReader
+  readonly cardCache: ReadonlyMap<string, CardCacheEntry>
+  readonly cardCacheTtlMs: number
+  /** The configured origins this host answers to (own card URL, operator aliases); the arrival address is added per request. */
+  readonly audiences: readonly string[]
+  /** A loopback arrival is an audience of its own (off when originClaimUrl declares a tunnel or proxy). */
+  readonly loopbackArrival: boolean
+  /** On the faces that admit CLI identities: whether a claim URL names a CLI deposited here. Its deposit judges it, online. */
+  readonly cliDeposited?: (callerUrl: string) => boolean
+  /** The exact body bytes, from the bounded body reader. */
+  readonly rawBody?: Uint8Array
+  readonly now: number
+}
+
+/**
+ * The host's pinned path for one request (C-min §3.1), in the online verifier's verdict shape. Undefined sends the request
+ * on to the online path unchanged: the switch is off, the request carries no envelope, the claimed team has no pairing,
+ * or the claim URL names a CLI deposited here (#1486 review, minor 4).
+ * @param req the inbound request
+ * @param d what the host holds
+ */
+export function pinnedClaim(req: IncomingMessage, d: PinnedClaimDeps): OriginClaimVerdict | undefined {
+  const header = (name: string): string | undefined => (req.headers[name] === undefined ? undefined : String(req.headers[name]))
+  if (!Object.keys(req.headers).some(name => name.startsWith('x-a2a-caller') || name === 'x-a2a-body-sha256')) return undefined
+  const callerUrl = header('x-a2a-caller-url') ?? ''
+  if (d.cliDeposited?.(callerUrl) === true) return undefined
+  const warm = warmCardFor(d.cardCache, callerUrl, d.now, d.cardCacheTtlMs)
+  const keyFp = header('x-a2a-caller-keyfp'), sig2 = header('x-a2a-caller-sig2'), sig3 = header('x-a2a-caller-sig3'), bodySha256 = header('x-a2a-body-sha256')
+  const verdict = d.verifier.verify({
+    caller: header('x-a2a-caller') ?? '', callerUrl, ts: Number(header('x-a2a-caller-ts') ?? ''), audience: header('x-a2a-caller-aud') ?? '',
+    method: req.method ?? '', path: pathOf(req.url ?? ''),
+    ...(keyFp !== undefined ? { keyFp } : {}), ...(sig2 !== undefined ? { sig2 } : {}), ...(sig3 !== undefined ? { sig3 } : {}),
+    ...(bodySha256 !== undefined ? { bodySha256 } : {}), ...(d.rawBody !== undefined ? { rawBody: d.rawBody } : {}),
+    ...(warm !== undefined ? { cachedCardKey: warm.publicKey } : {}),
+    audiences: [...requestAudiences(req, d.audiences, d.loopbackArrival)],
+    now: d.now,
+  }, d.trust)
+  if (!verdict.ok) return goesOnline(verdict.reason) ? undefined : { ok: false, reason: verdict.reason }
+  // The card downstream reads: the warm one when it holds the pinned key, else only the record's identity. That one is
+  // unsigned, so verifyCard refuses it and nothing that needs a signed card can use it; it is never cached.
+  const card: A2aPeerCard = warm !== undefined && warm.publicKey === verdict.publicKey && warm.team === verdict.caller
+    ? warm
+    : { name: verdict.caller, team: verdict.caller, session: '', capabilities: {}, expiresAt: d.now + d.cardCacheTtlMs, publicKey: verdict.publicKey, signature: '' }
+  return { ok: true, caller: verdict.caller, callerUrl: verdict.callerUrl, card, bound: true, verifiedVia: 'paired-pin', ...(verdict.bodyBound ? { bodyBound: true as const } : {}) }
 }

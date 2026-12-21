@@ -1,5 +1,6 @@
 /**
- * #838 H: hot-loadable network keys. `peers`, `originClaimUrl`, `originClaimAudiences` and `originClaimByPeer` are read
+ * #838 H: hot-loadable network keys. `peers`, `originClaimUrl`, `originClaimAudiences`, `originClaimByPeer` and the #1477
+ * C-min switch `originClaimPinnedKeys` are read
  * through one process-wide snapshot that the home-layer writer (owner-settings.ts writeHomeA2a) replaces atomically after
  * a successful write, so a change shows up in `host.*` and in the next request without a restart. `teamScope` is already
  * hot-applied by its own holder; `announce` starts and stops a discovery announcer, so it keeps its restart-pending contract.
@@ -28,15 +29,16 @@ export interface LiveNetDiff {
 const isStringArray = (value: unknown): value is string[] => Array.isArray(value) && value.every(item => typeof item === 'string')
 const isStringRecord = (value: unknown): value is Record<string, string> => value !== null && typeof value === 'object' && !Array.isArray(value) && Object.values(value as object).every(item => typeof item === 'string')
 
-/** The schema's shape for each hot key (src/config.ts): peers/originClaimAudiences string[], originClaimUrl string, originClaimByPeer string map. */
+/** The schema's shape for each hot key (src/config.ts): peers/originClaimAudiences string[], originClaimUrl string, originClaimByPeer string map, originClaimPinnedKeys boolean. */
 export function sanitizeLiveNetValue(key: LiveNetKey, value: unknown): { readonly ok: true; readonly value: unknown } | { readonly ok: false } {
   if (key === 'originClaimUrl') return typeof value === 'string' ? { ok: true, value } : { ok: false }
+  if (key === 'originClaimPinnedKeys') return typeof value === 'boolean' ? { ok: true, value } : { ok: false }
   if (key === 'originClaimByPeer') return isStringRecord(value) ? { ok: true, value: Object.freeze({ ...value }) } : { ok: false }
   return isStringArray(value) ? { ok: true, value: Object.freeze([...value]) } : { ok: false }
 }
 
 export interface LiveNet<C extends object> {
-  /** The boot config with the four hot keys served from the snapshot; hand this to everything that reads them. */
+  /** The boot config with the hot network keys served from the snapshot; hand this to everything that reads them. */
   readonly config: C
   /** Replace the snapshot from the keys the home-layer writer wrote (unknown keys are skipped). */
   reload(overlay: Readonly<Record<string, unknown>>, warn?: (message: string) => void): LiveNetDiff
@@ -63,6 +65,7 @@ export function createLiveNetConfig<C extends object>(boot: C): LiveNet<C> {
     originClaimUrl: (boot as Record<string, unknown>).originClaimUrl,
     originClaimAudiences: (boot as Record<string, unknown>).originClaimAudiences,
     originClaimByPeer: (boot as Record<string, unknown>).originClaimByPeer,
+    originClaimPinnedKeys: (boot as Record<string, unknown>).originClaimPinnedKeys,
   }
   const config = Object.defineProperties({ ...boot }, Object.fromEntries(NETWORK_KEYS.map(key => [key, { enumerable: true, configurable: false, get: () => state[key] }]))) as C
   return {

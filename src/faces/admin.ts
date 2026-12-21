@@ -44,7 +44,7 @@ import type { ExposureStore } from '../exposure-store.ts'
 import type { IdempotencyStore } from '../idempotency-store.ts'
 import { JOIN_CAP, type JoinedSessions } from '../joined-store.ts'
 import type { LayoutStore } from '../layout-store.ts'
-import { homeA2aWrittenSinceBoot, ownerSettingsRefusalNext, parseOwnerNetworkPeersOp, parseSeatNames, writeHomeA2a, type OwnerNetworkPeersOp, type OwnerSettings } from '../owner-settings.ts'
+import { homeA2aWrittenSinceBoot, ownerSettingsRefusalNext, parseOwnerNetworkPeersOp, parseSeatNames, pinnedKeysSwitchOf, writeHomeA2a, type OwnerNetworkPeersOp, type OwnerSettings } from '../owner-settings.ts'
 import { Config as ConfigSchema } from '../config.ts'
 import { OWNER_DELEGATE_AUDIT_LIMIT_MAX, OWNER_DELEGATE_HEADER, readOwnerDelegateAudit, type OwnerDelegateAuditEntry } from '../superagent/host/owner-delegate.ts'
 import { browserOwnerProof, type DeferredOwnerProof } from '../superagent/host/owner-proof.ts'
@@ -176,6 +176,8 @@ export interface AdminFaceDeps extends Pick<CanvasNotifyDeps, 'verifyOriginClaim
   readonly boundMissRecent: ReadonlyArray<{ caller: string; audience: string; count: number; lastAt: number }>
   readonly claimRejectsInboundCount: number
   readonly claimRejectsRecent: ReadonlyArray<{ caller: string; callerUrl: string; reason: string; count: number; lastAt: number }>
+  /** #1477 C-min §3.3: the pinned-key path's own counters, apart from #64's window. */
+  readonly pairedPinCounts?: { readonly verified: number; readonly keyConflict: number; readonly revokedRefused: number }
   readonly ownCardUrl: string
   /** #282 S2: this host's canvas owner fingerprint. */
   readonly ownCanvasFingerprint: string
@@ -628,6 +630,11 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
           // Present-but-unverifiable envelopes by claimed caller and reason (bad-ts = sender clock skew > ±5 min).
           claimRejectsInbound: d.claimRejectsInboundCount,
           claimRejectsRecent: d.claimRejectsRecent,
+          // #1477 C-min §3.3: requests verified under a pinned key, refused for a cached card that holds another key (an
+          // alarm, see net-doctor), and refused for a revoked pairing. None of them counts toward #64's window.
+          pairedPinVerifiedInbound: d.pairedPinCounts?.verified ?? 0,
+          pairedPinKeyConflict: d.pairedPinCounts?.keyConflict ?? 0,
+          pairedPinRevokedRefused: d.pairedPinCounts?.revokedRefused ?? 0,
           // gh#113: CLI mailbox loss, all handles — mail the 64-row cap
           // pushed out, and mail cut at 4000 chars. The team verifier
           // holds `dropped` to zero.
@@ -965,14 +972,14 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
     res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
     res.end(payload)
   }
-  const currentNetworkState = (): { peers: string[]; originClaimByPeer: Record<string, unknown> } => {
+  const currentNetworkState = (): { peers: string[]; originClaimByPeer: Record<string, unknown>; originClaimPinnedKeys: boolean } => {
     const at = { ...(config as unknown as Record<string, unknown>), ...homeA2aWrittenSinceBoot(home) }
     const peers = Array.isArray(at.peers) ? at.peers.filter((x): x is string => typeof x === 'string') : []
     const rawByPeer = at.originClaimByPeer
     const originClaimByPeer = rawByPeer !== null && typeof rawByPeer === 'object' && !Array.isArray(rawByPeer)
       ? rawByPeer as Record<string, unknown>
       : {}
-    return { peers, originClaimByPeer }
+    return { peers, originClaimByPeer, originClaimPinnedKeys: at.originClaimPinnedKeys === true }
   }
   const proveOwnerSettings = (req: IncomingMessage, res: ServerResponse): DeferredOwnerProof | undefined => {
     let connection: unknown
@@ -1000,7 +1007,7 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
           teamScope: d.ownerTeamScope,
           announce: config.announce === true,
           announceRestartPending: d.ownerAnnounceRestartPending,
-          network: { peers: currentNetworkState().peers },
+          network: { peers: currentNetworkState().peers, originClaimPinnedKeys: currentNetworkState().originClaimPinnedKeys },
         })
         return
       }
@@ -1019,6 +1026,7 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
         }
         const changes: OwnerSettings = {}
         let peerOp: OwnerNetworkPeersOp | undefined
+        const pinnedSwitch = touchesNetwork ? pinnedKeysSwitchOf(body.network) : undefined
         if (Object.hasOwn(body, 'seatName') || Object.hasOwn(body, 'seatNames')) {
           const names = body.seatNames
           const parsedNames = parseSeatNames(names)
@@ -1030,7 +1038,8 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
         }
         if (typeof body.teamScope === 'boolean') changes.teamScope = body.teamScope
         if (typeof body.announce === 'boolean') changes.announce = body.announce
-        if (touchesNetwork) {
+        if (pinnedSwitch !== undefined) changes.network = { originClaimPinnedKeys: pinnedSwitch }
+        else if (touchesNetwork) {
           const netState = currentNetworkState()
           const parsed = parseOwnerNetworkPeersOp(body.network, netState.peers, netState.originClaimByPeer)
           if (!parsed.ok) {
@@ -1041,7 +1050,7 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
           changes.network = { peers: peerOp.nextPeers }
         }
         if (Object.keys(changes).length === 0) {
-          sendOwnerJson(res, 200, { ok: false, code: 'no-recognized-keys', error: 'no recognized keys: teamScope (bool), announce (bool), seatNames (Record<string, string>), network.peers ({ add | remove })', next: ownerSettingsRefusalNext('no-recognized-keys') })
+          sendOwnerJson(res, 200, { ok: false, code: 'no-recognized-keys', error: 'no recognized keys: teamScope (bool), announce (bool), seatNames (Record<string, string>), network.peers ({ add | remove }), network.originClaimPinnedKeys (bool)', next: ownerSettingsRefusalNext('no-recognized-keys') })
           return
         }
         try {
@@ -1054,7 +1063,9 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
                   beforeWrite: () => proof.commit(
                     peerOp !== undefined
                       ? { action: peerOp.action, target: peerOp.url, keys: Object.keys(changes) }
-                      : { action: 'owner-settings.write', keys: Object.keys(changes) },
+                      : pinnedSwitch !== undefined
+                        ? { action: 'network.pinned-keys', target: pinnedSwitch ? 'on' : 'off', keys: Object.keys(changes) }
+                        : { action: 'owner-settings.write', keys: Object.keys(changes) },
                   ),
                 })
           if (!written.ok) {
@@ -1073,6 +1084,7 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
             restartNeeded,
             keys: Object.keys(changes),
             ...(peerOp !== undefined ? { network: { peers: peerOp.nextPeers } } : {}),
+            ...(pinnedSwitch !== undefined ? { network: { originClaimPinnedKeys: pinnedSwitch } } : {}),
           })
         } catch (error) {
           sendOwnerJson(res, 200, { ok: false, code: 'write-failed', error: `patch-layer write failed: ${error instanceof Error ? error.message : String(error)}`, next: ownerSettingsRefusalNext('write-failed') })

@@ -10,7 +10,7 @@ import { registerAdminFaces, type AdminFaceDeps } from '../../src/faces/admin.ts
 import { CanvasStore } from '../../src/canvas-store.ts'
 import { PeerStore } from '../../src/peer-store.ts'
 import { Config as ConfigSchema } from '../../src/config.ts'
-import { homeA2aWrittenSinceBoot, onHomeA2aWritten, ownerSettingsRefusalNext, parseOwnerNetworkPeersOp, writeHomeA2a, type OwnerSettingsRefusalCode } from '../../src/owner-settings.ts'
+import { homeA2aWrittenSinceBoot, onHomeA2aWritten, ownerSettingsRefusalNext, parseOwnerNetworkPeersOp, pinnedKeysSwitchOf, writeHomeA2a, type OwnerSettingsRefusalCode } from '../../src/owner-settings.ts'
 import { OWNER_DELEGATE_CALLER_HEADER, OWNER_DELEGATE_HEADER, OwnerDelegates, issueOwnerDelegate, revokeOwnerDelegate } from '../../src/superagent/host/owner-delegate.ts'
 import { configureOwnerDelegates } from '../../src/superagent/host/owner-proof.ts'
 
@@ -57,6 +57,15 @@ describe('parseOwnerNetworkPeersOp & writeHomeA2a beforeWrite (#951 S4)', () => 
       .toMatchObject({ ok: false, status: 409, code: 'peer-missing' })
     expect(parseOwnerNetworkPeersOp({ peers: { remove: 'https://peer-a.example' } }, ['https://peer-a.example'], { 'https://peer-a.example': 'https://claim.example' }))
       .toMatchObject({ ok: false, status: 409, code: 'peer-in-use' })
+  })
+
+  it('#1477 C-min: pinnedKeysSwitchOf takes exactly { originClaimPinnedKeys: boolean } and leaves every other shape to the peers parser', () => {
+    expect(pinnedKeysSwitchOf({ originClaimPinnedKeys: true })).toBe(true)
+    expect(pinnedKeysSwitchOf({ originClaimPinnedKeys: false })).toBe(false)
+    for (const other of [{ originClaimPinnedKeys: 'true' }, { originClaimPinnedKeys: true, peers: { add: 'https://x.example' } }, { peers: { add: 'https://x.example' } }, [], null, true]) {
+      expect(pinnedKeysSwitchOf(other)).toBeUndefined()
+    }
+    expect(parseOwnerNetworkPeersOp({ originClaimPinnedKeys: 'true' }, [])).toMatchObject({ ok: false, status: 400, code: 'network-peers' })
   })
 
   it('aborts writeHomeA2a without touching disk, overlay, or listeners when beforeWrite returns false', () => {
@@ -198,7 +207,7 @@ describe('/__dsh_a2a/owner-settings network.peers over real HTTP (#951 S4)', () 
       )
       expect(addRes).toMatchObject({
         status: 200,
-        json: { ok: true, restartNeeded: true, keys: ['network'], network: { peers: ['https://peer-a.example', 'https://peer-b.example'] } },
+        json: { ok: true, restartNeeded: false, keys: ['network'], network: { peers: ['https://peer-a.example', 'https://peer-b.example'] } },
       })
       const patchAfterAdd = readFileSync(join(home, 'cordis.patch.yml'), 'utf8')
       expect(patchAfterAdd).toContain('peers: ["https://peer-a.example","https://peer-b.example"]')
@@ -211,7 +220,7 @@ describe('/__dsh_a2a/owner-settings network.peers over real HTTP (#951 S4)', () 
       const rmRes = await post({ network: { peers: { remove: 'https://peer-b.example' } } }, { cookie: 'login=ok' })
       expect(rmRes).toMatchObject({
         status: 200,
-        json: { ok: true, restartNeeded: true, keys: ['network'], network: { peers: ['https://peer-a.example'] } },
+        json: { ok: true, restartNeeded: false, keys: ['network'], network: { peers: ['https://peer-a.example'] } },
       })
       expect((await get()).json.network.peers).toEqual(['https://peer-a.example'])
       expect(hotEvents.at(-1)?.peers).toEqual(['https://peer-a.example'])
@@ -220,6 +229,31 @@ describe('/__dsh_a2a/owner-settings network.peers over real HTTP (#951 S4)', () 
         expect.objectContaining({ id: 'd-full', name: '带教', method: 'GET', path: '/__dsh_a2a/owner-settings', action: 'network.peers.read', target: 'network.peers', caller: 'user-serve:inst1' }),
         expect.objectContaining({ id: 'd-full', name: '带教', method: 'POST', path: '/__dsh_a2a/owner-settings', action: 'network.peer.add', target: 'https://peer-b.example', caller: 'user-serve:inst1' }),
         expect.objectContaining({ id: null, name: 'browser-owner', method: 'POST', path: '/__dsh_a2a/owner-settings', action: 'network.peer.remove', target: 'https://peer-b.example' }),
+      ])
+    } finally { unsub() }
+  })
+
+  it('#1477 C-min: network.originClaimPinnedKeys turns the switch on and off under owner proof, hot, audited, and read back by GET', async () => {
+    const hotEvents: Array<Record<string, unknown>> = []
+    const unsub = onHomeA2aWritten(home, overlay => { hotEvents.push({ ...overlay }) })
+    try {
+      expect((await get()).json.network).toEqual({ peers: ['https://peer-a.example'], originClaimPinnedKeys: false })
+      expect((await post({ network: { originClaimPinnedKeys: true } }, {})).status).toBe(401)
+      expect(await post({ network: { originClaimPinnedKeys: 'yes' } })).toMatchObject({ status: 400, json: { ok: false, code: 'network-peers' } })
+      expect(existsSync(join(home, 'cordis.patch.yml'))).toBe(false)
+
+      expect(await post({ network: { originClaimPinnedKeys: true } }, { [OWNER_DELEGATE_HEADER]: token, [OWNER_DELEGATE_CALLER_HEADER]: 'user-serve:inst1' }))
+        .toMatchObject({ status: 200, json: { ok: true, restartNeeded: false, keys: ['network'], network: { originClaimPinnedKeys: true } } })
+      expect(readFileSync(join(home, 'cordis.patch.yml'), 'utf8')).toContain('originClaimPinnedKeys: true')
+      expect(hotEvents.at(-1)?.originClaimPinnedKeys).toBe(true)
+      expect((await get()).json.network).toEqual({ peers: ['https://peer-a.example'], originClaimPinnedKeys: true })
+
+      expect((await post({ network: { originClaimPinnedKeys: false } }, { cookie: 'login=ok' })).json).toMatchObject({ ok: true, network: { originClaimPinnedKeys: false } })
+      expect(hotEvents.at(-1)?.originClaimPinnedKeys).toBe(false)
+      expect((await get()).json.network.originClaimPinnedKeys).toBe(false)
+      expect(audit()).toEqual([
+        expect.objectContaining({ id: 'd-full', method: 'POST', action: 'network.pinned-keys', target: 'on', caller: 'user-serve:inst1' }),
+        expect.objectContaining({ id: null, name: 'browser-owner', method: 'POST', action: 'network.pinned-keys', target: 'off' }),
       ])
     } finally { unsub() }
   })

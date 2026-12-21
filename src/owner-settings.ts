@@ -18,12 +18,12 @@ export interface OwnerSettings {
   teamScope?: boolean
   announce?: boolean
   seatNames?: Record<string, string>
-  /** #808 P2: network keys a blueprint writes (restart needed): peers, originClaimUrl, originClaimAudiences, originClaimByPeer. */
+  /** #808 P2: network keys the home-layer writer sets, hot since #838 H: peers, originClaimUrl, originClaimAudiences, originClaimByPeer, originClaimPinnedKeys. */
   network?: Partial<Record<NetworkKey, unknown>>
 }
 
 /** #808 P2: the network keys the home-layer writer may set besides the owner keys. Never credentials. */
-export const NETWORK_KEYS = ['peers', 'originClaimUrl', 'originClaimAudiences', 'originClaimByPeer'] as const
+export const NETWORK_KEYS = ['peers', 'originClaimUrl', 'originClaimAudiences', 'originClaimByPeer', 'originClaimPinnedKeys'] as const
 export type NetworkKey = typeof NETWORK_KEYS[number]
 
 /** Validated single-item `network.peers` change for `/__dsh_a2a/owner-settings` (#951 S4). */
@@ -59,7 +59,7 @@ export function parseOwnerNetworkPeersOp(
   }
   const netKeys = Object.keys(rawNetwork)
   if (netKeys.length !== 1 || netKeys[0] !== 'peers') {
-    return { ok: false, status: 400, code: 'network-peers', error: 'network only accepts the single key peers ({ add: url } or { remove: url })' }
+    return { ok: false, status: 400, code: 'network-peers', error: 'network accepts one key: peers ({ add: url } or { remove: url }) or originClaimPinnedKeys (true or false)' }
   }
   const rawPeers = (rawNetwork as Record<string, unknown>).peers
   if (rawPeers === null || typeof rawPeers !== 'object' || Array.isArray(rawPeers)) {
@@ -87,6 +87,18 @@ export function parseOwnerNetworkPeersOp(
     return { ok: false, status: 409, code: 'peer-in-use', error: `originClaimByPeer has an entry for ${url}: remove it first` }
   }
   return { ok: true, op: { action: 'network.peer.remove', url, nextPeers: currentPeers.filter(x => x !== url) } }
+}
+
+/**
+ * #1477 C-min (O5 A): `network: { originClaimPinnedKeys: true | false }` turns pinned-key verification on or off.
+ * @param rawNetwork - the request's `network` value.
+ * @returns the requested value; undefined for any other network change, which parseOwnerNetworkPeersOp then answers.
+ */
+export function pinnedKeysSwitchOf(rawNetwork: unknown): boolean | undefined {
+  if (rawNetwork === null || typeof rawNetwork !== 'object' || Array.isArray(rawNetwork)) return undefined
+  const keys = Object.keys(rawNetwork)
+  const value = (rawNetwork as Record<string, unknown>).originClaimPinnedKeys
+  return keys.length === 1 && keys[0] === 'originClaimPinnedKeys' && typeof value === 'boolean' ? value : undefined
 }
 
 export type OwnerSettingsRefusalCode =
@@ -196,7 +208,9 @@ export function applyOwnerSettings(patchYaml: string, changes: OwnerSettings, se
   if (changes.teamScope !== undefined) writes.push(`    teamScope: ${changes.teamScope ? 'true' : 'false'}`)
   if (changes.announce !== undefined) writes.push(`    announce: ${changes.announce ? 'true' : 'false'}`)
   if (changes.seatNames !== undefined) writes.push(`    seatNames: ${JSON.stringify(changes.seatNames)}`)
-  for (const key of NETWORK_KEYS) if (changes.network !== undefined && Object.hasOwn(changes.network, key)) { writes.push(`    ${key}: ${JSON.stringify(changes.network[key])}`); restartNeeded = true }
+  // #838 H: network keys apply through the live snapshot at once; only announce keeps the restart-pending contract
+  // (the blueprint side says the same: staffing.ts RESTART_ONLY_NETWORK_KEYS).
+  for (const key of NETWORK_KEYS) if (changes.network !== undefined && Object.hasOwn(changes.network, key)) writes.push(`    ${key}: ${JSON.stringify(changes.network[key])}`)
   if (writes.length === 0) return { yaml: patchYaml, restartNeeded }
   // #812: a new config block starts from the lower layers' keys (JSON is YAML flow); the keys written now win.
   const written = new Set(writes.map(w => w.trim().split(':')[0]!))

@@ -48,6 +48,8 @@ export interface OriginClaimTarget {
 }
 
 export type OriginClaimRefusal = 'absent' | 'bad-caller-shape' | 'bad-ts' | 'no-card' | 'bad-sig' | 'not-derivable' | 'wrong-audience' | 'unbound-closed' | 'body-mismatch' | 'verification-timeout'
+  /** #1477 C-min: the pinned-key path's own refusals (src/pinned-verify.ts). */
+  | 'paired-store-unreadable' | 'paired-revoked' | 'paired-ambiguous' | 'paired-unreviewed' | 'paired-url-not-allowed' | 'paired-bad-sig' | 'paired-sig-version' | 'paired-key-conflict'
 
 /** Only the canonical origin root can claim that origin's identity. */
 export function isRootOriginUrl(value: string): boolean {
@@ -72,7 +74,7 @@ export function sameMountedUrl(seeded: string, claimUrl: string): boolean {
   } catch { return false }
 }
 export type OriginClaimVerdict =
-  | { ok: true; caller: string; callerUrl: string; card: A2aPeerCard; bound: boolean; cli?: true; bodyBound?: true }
+  | { ok: true; caller: string; callerUrl: string; card: A2aPeerCard; bound: boolean; cli?: true; bodyBound?: true; /** #1477 C-min: verified under the pinned key, no card fetched. */ verifiedVia?: 'paired-pin' }
   | { ok: false; reason: OriginClaimRefusal }
 
 /** The unbound (v1) canonical form. */

@@ -113,7 +113,7 @@ C-min **不改变**现行 `OriginClaim` 签名规范的算法与主体头格式�
   │     ├─ 状态 = unreadable        → 硬拒绝 paired-store-unreadable（不回落在线取卡）
   │     ├─ 状态 = revoked（墓碑）    → 硬拒绝 paired-revoked（即便 config.peers 仍有该 URL 亦拒绝）
   │     ├─ 状态 = ambiguous（多条命中）→ 硬拒绝 paired-ambiguous（绝不遍历试签）
-  │     └─ 状态 = none（未配对来源）  → 走现行在线取卡 verifyOriginClaim（完整服从 #64 关窗规则）
+  │     └─ 状态 = none（未配对来源：所称 team 没有活记录，也没有墓碑命中）→ 走现行在线取卡 verifyOriginClaim（完整服从 #64 关窗规则）
   │
   ├─ 2. 命中单条 active 配对记录（进入 C-min 本地钉选验签，不再放宽回在线取卡）
   │     ├─ 记录无 review（未复核的旧记录，L7 A）→ 硬拒绝 paired-unreviewed（属主 review-pair 复核后放行）
@@ -131,13 +131,13 @@ C-min **不改变**现行 `OriginClaim` 签名规范的算法与主体头格式�
   │          └─ 验签通过 → 返回 { ok: true, bound: true, bodyBound, verifiedVia: 'paired-pin', ... }
 ```
 
-基础校验在查询配对记录之后：未配对来源由第 1 步原样交回在线取卡，现行窗口内的 v1 等形式不受本路径影响（§3.2 第一行）。`isRootOriginUrl(callerUrl)` 由第 2 步的地址校验涵盖，记录只存根 origin。随 Sig2 或 Sig3 附带的 v1 签名不影响判定：`originClaimUnboundWindow` 开着时现行发送端都会附带它，§3.2 拒绝的是只发 v1 的宿主。实现见 `src/pinned-verify.ts`（3b-1b）。
+基础校验在查询配对记录之后：未配对来源（所称 team 在本机账本里既无活记录、也无墓碑命中）由第 1 步原样交回在线取卡，现行窗口内的 v1 等形式不受本路径影响（§3.2 第一行）。与某个已配对主机同 team 名、却从未确认的地址来的主机不算未配对，按第 2 步拒为 `paired-url-not-allowed`，这是 §4.2「自报伪造 callerUrl 别名」的稳妥读法。`isRootOriginUrl(callerUrl)` 由第 2 步的地址校验涵盖，记录只存根 origin。随 Sig2 或 Sig3 附带的 v1 签名不影响判定：`originClaimUnboundWindow` 开着时现行发送端都会附带它，§3.2 拒绝的是只发 v1 的宿主。实现见 `src/pinned-verify.ts`（3b-1b 的验签器，3b-1b-ii 的请求层 `pinnedClaim`），宿主接线见 §3.4。
 
 ### 3.2 与现行协议及 `#64` 过渡窗的兼容矩阵
 
 | 场景 | `originClaimPinnedKeys: false`（默认） | `originClaimPinnedKeys: true`（C-min 开启） |
 |---|---|---|
-| 未配对的新/旧直连宿主 | 现行在线取卡 `verifyOriginClaim` + `#64` 窗口 | **不变**：继续走现行在线取卡 + `#64` 窗口，零放松 |
+| 未配对的新/旧直连宿主 | 现行在线取卡 `verifyOriginClaim` + `#64` 窗口 | **不变**：继续走现行在线取卡 + `#64` 窗口，零放松。例外：所称 team 与某个已配对主机相同（默认 `dsh` 常见）、又从未确认的地址来时，拒为 `paired-url-not-allowed`；给它配对，或给它另起 team 名 |
 | 已配对宿主（新版本，发 `Sig3`/`Sig2`） | 现行在线取卡（需直连可达） | 本地钉选公钥直验通过（零网络取卡；不可直达/中继场景同样可验） |
 | 已配对旧版宿主（仅发 v1，或带 body 仅发 `Sig2`） | 按 `#64` 现行窗口规则处理 | **拒绝**（`paired-sig-version`，见选项 O1 推荐：不给 C-min 留 v1/无体绑定降级口；升级对端或临时关闭 `originClaimPinnedKeys`） |
 | 已 `revoke` 的宿主 | 若仍在 `config.peers` 则在线取卡仅受现行门禁 | **一律硬拒绝 `paired-revoked`**（不受 `config.peers` 残留或 `cardCache` 影响） |
@@ -149,6 +149,14 @@ C-min **不改变**现行 `OriginClaim` 签名规范的算法与主体头格式�
 
 - C-min 本地直验通过的请求**不计入** `legacyInbound`、`unboundInbound` 或 `boundMissInbound`，确保 `#64` 的 `WindowMeasure`（`originClaimWindow`）纯粹反映未配对/旧版流量。
 - 在 `/__dsh_a2a/state` 与 `net-doctor` 增加只读独立计数：`pairedPinVerifiedInbound`、`pairedPinKeyConflict`、`pairedPinRevokedRefused`（及 `net-doctor` 对 `paired-key-conflict` 的明确故障提示）。
+
+### 3.4 宿主接线（3b-1b-ii）
+
+- **开关**：`originClaimPinnedKeys` 是第五个热网络键。属主设置面 `POST /__dsh_a2a/owner-settings` 收 `{ "network": { "originClaimPinnedKeys": true | false } }`，要属主证明并记审计（`network.pinned-keys`，target 为 `on` 或 `off`），写入即生效；GET 读回当前值。
+- **顺序**：`verifyOriginClaim` 先走钉选路径。没有信封、收 CLI 身份的面上本机寄存的 CLI、开关关、所称 team 未配对，都原样交给在线路径；其余由钉选路径裁决，验过即返回，拒绝不回落。
+- **验过的判定**：`bound: true`，验过 Sig3 时 `bodyBound: true`，另带 `verifiedVia: 'paired-pin'`。名片取缓存里同一地址（忽略末尾斜杠）、缓存期内、未过期、同钥同 team 的那张；没有就用记录的 team 与钥拼一张不签名的身份卡，它永不入缓存。下游要签名名片的地方（如画布写入的编辑者卡）用不上它，按缺省收紧；#312 的种子证据回取在钉选路径上跳过，保持零网络。
+- **连通**：开关开时，本机账本里有效、已复核、地址已确认、钥与名片相同的配对，算 `callerLinkedToThisHost` 的第 4 基。它与第 3 基同义，都是双方属主各自确认的双边手势。开关关时不加。
+- **观测**：`/__dsh_a2a/state` 与 `net-doctor` 给出 §3.3 的三个计数；`pairedPinKeyConflict` 大于 0 时 `net-doctor` 报警告 `paired-key-conflict`；八个 `paired-*` 拒绝码进入拒收记录并带提示。
 
 ---
 
