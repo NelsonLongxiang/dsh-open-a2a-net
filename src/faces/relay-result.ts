@@ -69,7 +69,7 @@ export interface RelayResultFaceDeps {
 }
 
 /** The request body, up to `max` bytes. */
-async function readBounded(req: IncomingMessage, max: number): Promise<Buffer | 'too-large' | 'body'> {
+export async function readBounded(req: IncomingMessage, max: number): Promise<Buffer | 'too-large' | 'body'> {
   const chunks: Buffer[] = []
   let size = 0
   try {

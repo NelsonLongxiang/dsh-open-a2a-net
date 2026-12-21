@@ -9,6 +9,12 @@
 
 本节在发版前由发版 PR 补全；有不能漏的升级注意时先记在这里。
 
+### 升级注意（先记）
+
+- **B 收经中继的请求（#1589，#1477 3b-3b-ii-b）**：名片声明 `relayHop: true`。本机属主确认过 receiver 授权、钉选开关 `originClaimPinnedKeys` 开着时，`/a2a/direct` 收经中继转来的请求：A 的签名用本机钉下的 A 公钥验，本跳用钉下的中继公钥验；其他面不收。没确认过 receiver 授权的节点照旧。`/__dsh_a2a/state` 多 `relayHopTaken` 和按原因分项的 `relayHopRefused`。
+- **新路由 `POST /a2a/relay/<grantId>/direct`（#1477 3b-3b-ii-a）**：本机当中继，只在本机属主批准的 relay 授权下，把 A 签给 B 的请求加上本跳证明转给 B，再把 B 的应答原样交回；要开着钉选开关。没批准过 relay 授权的节点对它一律回 404。`/__dsh_a2a/state` 多 `relayForwarded` 和按原因分项的 `relayForwardRefused`。设计见 `docs/design/1477-relay-forward.md`。
+- **设了 `apiKey` 的节点（#1477 3b-3b-ii-a）**：`/a2a/direct` 对带 `x-a2a-relay…` 头的请求不再要 `X-API-Key`，由经中继的核对来定；核对不成立回 `relay-hop`（200，`delivered: false`），以前回 401。只带中继头、没有调用方签名的请求也由这条核对来拒。
+
 ## 0.8.14（正式版，发布为 GitHub Release）
 
 - 发布方式：同 0.8.13，只发 GitHub Release，包括附注标签、说明和 `npm pack` 的 tgz 附件，不发 npm。npm 上 `latest` 是 0.8.12，`preview` 是 0.8.10-hotfix.8。
