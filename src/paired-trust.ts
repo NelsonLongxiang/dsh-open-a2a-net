@@ -110,20 +110,22 @@ const LOCATOR_FP = /^(?:[0-9a-f]{8}|[0-9a-f]{64})$/
 const locatorMatches = (row: PairedTrustRow, keyFp: string): boolean =>
   LOCATOR_FP.test(keyFp) && (pinnedKeyFp(row)?.startsWith(keyFp) ?? false)
 
+/** The caller's stated address as a canonical root origin, or '' when it is not one. */
+const declaredRoot = (caller: PairedTrustCaller): string => isRootOriginUrl(caller.callerUrl) ? originOf(caller.callerUrl) : ''
+
+/** Whether a row is held for this root origin: its `baseUrl`, a stored audience or a confirmed root (O3 A). */
+const rowHoldsRoot = (row: PairedTrustRow, root: string): boolean =>
+  root !== '' && [row.baseUrl, ...row.audiences, ...(row.verifiedCallerUrls ?? [])].some(url => originOf(url) === root)
+
 /**
- * Whether a tombstone is held for what the caller states: the same address (record `baseUrl`, an
- * O3 A confirmed root, or — for rows written before the trust field — the stored audiences), or the
- * same pinned key when the caller sends its fingerprint. A team is not needed here: a tombstone
- * for an address or a key wins whatever team the request claims.
+ * Whether a tombstone is held for what the caller states: the same address (`baseUrl` exactly, or
+ * the root origin of any address the row holds), or the same pinned key when the caller sends its
+ * fingerprint. A team is not needed here: a tombstone for an address or a key wins whatever team
+ * the request claims.
  */
 const tombstoneMatches = (row: PairedTrustRow, caller: PairedTrustCaller): boolean => {
   if (row.revokedAt === null) return false
-  const declaredRoot = isRootOriginUrl(caller.callerUrl) ? originOf(caller.callerUrl) : ''
-  if (sameHostUrl(row.baseUrl, caller.callerUrl)) return true
-  if (declaredRoot !== '') {
-    if ((row.verifiedCallerUrls ?? []).some(root => originOf(root) === declaredRoot)) return true
-    if (row.verifiedCallerUrls === undefined && row.audiences.some(url => originOf(url) === declaredRoot)) return true
-  }
+  if (sameHostUrl(row.baseUrl, caller.callerUrl) || rowHoldsRoot(row, declaredRoot(caller))) return true
   return caller.keyFp !== undefined && locatorMatches(row, caller.keyFp)
 }
 
@@ -140,10 +142,10 @@ const addressAllowed = (row: PairedTrustRow, callerUrl: string): boolean => {
  *
  * - `unreadable`: the book cannot be trusted (fail closed, never treated as empty);
  * - `revoked`: a tombstone names this address or this pinned key;
- * - `ambiguous`: several active rows share the team and no multi-row locator separates them;
+ * - `ambiguous`: several of the team's active rows hold the stated address, or match the locator (O2 A);
  * - `key-fp-mismatch`: the locator names no pinned key among the team's active rows;
  * - `unreviewed`: the selected row carries no owner review (L7 A), so it is refused, never guessed;
- * - `url-not-allowed`: the stated address is not one of the row's confirmed root origins;
+ * - `url-not-allowed`: the stated address is not one of the row's confirmed root origins, or no row of the team holds it;
  * - `none`: nothing is held for this caller's team (an unpaired source, to the online-card path);
  * - `active`: the one row the caller may be verified against.
  */
@@ -173,8 +175,12 @@ export class PairedTrust implements PairedTrustReader {
       if (named.length > 1) return { state: 'ambiguous' }
       selected = named[0]!
     } else {
-      if (active.length > 1) return { state: 'ambiguous' }
-      selected = active[0]!
+      // O2 A: without a locator, (team, callerUrl) selects. One row of the team needs no address to be chosen;
+      // it still has to pass the review and the address check below.
+      const atAddress = active.length > 1 ? active.filter(row => rowHoldsRoot(row, declaredRoot(caller))) : active
+      if (atAddress.length > 1) return { state: 'ambiguous' }
+      if (atAddress.length === 0) return { state: 'url-not-allowed' }
+      selected = atAddress[0]!
     }
 
     if (selected.review === undefined || selected.verifiedCallerUrls === undefined) return { state: 'unreviewed' }

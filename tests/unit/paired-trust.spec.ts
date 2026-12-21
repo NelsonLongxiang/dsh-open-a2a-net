@@ -116,13 +116,26 @@ describe('#1477 3b-1a paired trust record — O2 A: one row, or ambiguous', () =
     expect(first.publicKey).not.toBe(second.publicKey)
   })
 
-  it('refuses as ambiguous when several active rows share the team and no locator is sent', () => {
-    // O2 A: without the locator, several active rows for one team refuse as ambiguous. No key is
-    // tried in turn.
+  it('refuses as ambiguous when several of the team\'s active rows hold the stated address and no locator is sent', () => {
+    // O2 A: without the locator, (team, callerUrl) selects; several active rows at that address refuse
+    // as ambiguous. No key is tried in turn. Two mounts on one origin both hold its root origin.
     const { peers, trust } = book()
-    peers.add(input(1, { team: 'shared' }))
-    peers.add(input(2, { team: 'shared' }))
+    expect(peers.add(input(1, { team: 'shared', baseUrl: host(1) + '/a', audiences: [host(1) + '/a'] })).ok).toBe(true)
+    expect(peers.add(input(2, { team: 'shared', baseUrl: host(1) + '/b', audiences: [host(1) + '/b'] })).ok).toBe(true)
     expect(trust.lookupForPinnedKey(caller('shared', host(1)))).toEqual({ state: 'ambiguous' })
+  })
+
+  it('without a locator the stated address selects among the team\'s rows, and never answers none', () => {
+    // O2 A: the default team lets several hosts share a team name, so the address picks the row. A row it
+    // picks still needs its review (L7 A); an address no row of the team holds is refused, not sent online.
+    const { peers, trust } = book()
+    peers.add(input(1, { team: 'shared', verifiedCallerUrls: [host(1)] }))
+    peers.add(input(2, { team: 'shared', verifiedCallerUrls: [host(2)] }))
+    peers.add(input(3, { team: 'shared' }))
+    expect(trust.lookupForPinnedKey(caller('shared', host(1)))).toMatchObject({ state: 'active', row: { id: id(1) } })
+    expect(trust.lookupForPinnedKey(caller('shared', host(2)))).toMatchObject({ state: 'active', row: { id: id(2) } })
+    expect(trust.lookupForPinnedKey(caller('shared', host(3)))).toEqual({ state: 'unreviewed' })
+    expect(trust.lookupForPinnedKey(caller('shared', host(4)))).toEqual({ state: 'url-not-allowed' })
   })
 
   it('accepts the 8-hex canvas owner fingerprint as the locator too (C-min §2.1)', () => {
@@ -193,12 +206,32 @@ describe('#1477 3b-1a paired trust record — refusals that hold whatever L7 say
     expect(peers.list()).toBeUndefined()
   })
 
-  it('a tombstone refuses as revoked even when its address is still named elsewhere', () => {
+  it('a tombstone for the stated address refuses as revoked', () => {
     // A revoked record is a tombstone and wins over any other row for its address.
     const { peers, trust } = book()
     peers.add(input(1, { verifiedCallerUrls: [host(1)] }))
     peers.revoke(id(1))
     expect(trust.lookupForPinnedKey(caller('zone-1', host(1)))).toEqual({ state: 'revoked' })
+  })
+
+  it('a revoked pairing at a mounted address refuses as revoked for its root origin, confirmed or not', () => {
+    // A confirmation at a mounted address stores no confirmed root; the tombstone still holds the root origin
+    // of every address the row held, so the caller is refused, never sent the online way.
+    const { peers, trust } = book()
+    peers.add(input(1, { baseUrl: host(1) + '/mount', audiences: [host(1) + '/mount'], verifiedCallerUrls: [] }))
+    peers.add(input(2, { baseUrl: host(2) + '/mount', audiences: [host(2) + '/mount'] }))
+    expect(peers.revoke(id(1)).ok && peers.revoke(id(2)).ok).toBe(true)
+    expect(trust.lookupForPinnedKey(caller('zone-1', host(1)))).toEqual({ state: 'revoked' })
+    expect(trust.lookupForPinnedKey(caller('zone-2', host(2)))).toEqual({ state: 'revoked' })
+  })
+
+  it('a tombstone the locator names refuses as revoked, whatever address and team the request states', () => {
+    const { peers, trust } = book()
+    const row = input(1, { verifiedCallerUrls: [host(1)] })
+    peers.add(row)
+    peers.revoke(id(1))
+    expect(trust.lookupForPinnedKey(caller('zone-other', host(5), hostKeyFingerprint(row.publicKey)!))).toEqual({ state: 'revoked' })
+    expect(trust.lookupForPinnedKey(caller('zone-other', host(5)))).toEqual({ state: 'none' })
   })
 
   it('a caller nothing is held for refuses as none', () => {
@@ -222,12 +255,12 @@ describe('#1477 3b-1a paired trust record — R1–R8 stored shapes remain reada
     expect(trust.lookupForPinnedKey(caller('zone-1', host(1), hostKeyFingerprint(peers.list()![0]!.publicKey)!))).toEqual({ state: 'unreviewed' })
   })
 
-  it('R4: two rows for one team stay readable; a locator picks one, none refuses ambiguous', () => {
+  it('R4: two rows for one team stay readable; the stated address or a locator picks one', () => {
     const { peers, trust } = book()
     const a = input(1, { team: 'shared', verifiedCallerUrls: [host(1)] })
     const b = input(2, { team: 'shared', verifiedCallerUrls: [host(2)] })
     expect(peers.add(a).ok && peers.add(b).ok).toBe(true)
-    expect(trust.lookupForPinnedKey(caller('shared', host(1)))).toEqual({ state: 'ambiguous' })
+    expect(trust.lookupForPinnedKey(caller('shared', host(1)))).toMatchObject({ state: 'active', row: { id: id(1) } })
     expect(trust.lookupForPinnedKey(caller('shared', host(1), hostKeyFingerprint(a.publicKey)!))).toMatchObject({ state: 'active', row: { id: id(1) } })
     expect(trust.lookupForPinnedKey(caller('shared', host(2), hostKeyFingerprint(b.publicKey)!))).toMatchObject({ state: 'active', row: { id: id(2) } })
   })
@@ -247,6 +280,20 @@ describe('#1477 3b-1a paired trust record — R1–R8 stored shapes remain reada
     writeFileSync(path, JSON.stringify({ version: 2, peers: [] }))
     expect(peers.list()).toBeUndefined()
     expect(trust.lookupForPinnedKey(caller('zone-1', host(1)))).toEqual({ state: 'unreadable' })
+  })
+
+  it('refuses a stored review that is not the owner\'s or names an unknown basis (fail closed)', () => {
+    const { path, trust } = book()
+    const publicKey = key()
+    const row = {
+      id: id(1), name: 'peer-1', baseUrl: host(1), team: 'zone-1', publicKey,
+      fingerprint: canvasOwnerFingerprint(publicKey), audiences: [host(1)], pairedAt: '2026-12-19T00:00:00.000Z', revokedAt: null,
+      verifiedCallerUrls: [host(1)],
+    }
+    for (const review of [true, { by: 'browser-owner', at: '2026-12-19T00:00:00.000Z', basis: 'relay' }, { by: 'peer', at: '2026-12-19T00:00:00.000Z', basis: 'offline' }]) {
+      writeFileSync(path, JSON.stringify({ version: 1, peers: [{ ...row, review }] }))
+      expect(trust.lookupForPinnedKey(caller('zone-1', host(1)))).toEqual({ state: 'unreadable' })
+    }
   })
 
   it('refuses a stored verifiedCallerUrls that is not a list of canonical root origins (fail closed)', () => {
@@ -324,6 +371,7 @@ describe('#1477 3b-1a paired trust record — L7 A: the owner reviews a row writ
     expect(peers.review(row.id, { fingerprint: fp(row.publicKey).slice(0, 8), verifiedCallerUrls: [host(1)], basis: 'offline' })).toEqual({ ok: false, reason: 'input' })
     expect(peers.review(row.id, { fingerprint: fp(key()), verifiedCallerUrls: [host(1)], basis: 'offline' })).toEqual({ ok: false, reason: 'review-fingerprint' })
     expect(peers.review(row.id, { fingerprint: fp(row.publicKey), verifiedCallerUrls: [host(2)], basis: 'offline' })).toEqual({ ok: false, reason: 'review-address' })
+    expect(peers.review(row.id, { fingerprint: fp(row.publicKey), verifiedCallerUrls: [host(1), host(2)], basis: 'offline' })).toEqual({ ok: false, reason: 'review-address' })
     expect(peers.review(row.id, { fingerprint: fp(row.publicKey), verifiedCallerUrls: [], basis: 'offline' })).toEqual({ ok: false, reason: 'input' })
     expect(peers.review(id(7), { fingerprint: fp(row.publicKey), verifiedCallerUrls: [host(1)], basis: 'offline' })).toEqual({ ok: false, reason: 'unknown' })
     expect(readFileSync(path, 'utf8')).toBe(before)

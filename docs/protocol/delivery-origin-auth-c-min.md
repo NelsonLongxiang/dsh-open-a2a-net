@@ -92,7 +92,7 @@ C-min **不改变**现行 `OriginClaim` 签名规范的算法与主体头格式�
 - **`review`（可选对象，L7 A，[裁定](https://github.com/NelsonLongxiang/dsh-open-a2a-net/issues/1477#issuecomment-7872545050)）**：属主对这条配对的复核，钉选路径只认带 `review` 且带 `verifiedCallerUrls` 的记录。
   - 字段：`by`（固定 `browser-owner`，配对面只认本机浏览器属主）、`at`（ISO 时间）、`basis`（核对指纹与地址所走的渠道，须独立于对端与中继）。不存邀请码。
   - 新配对：属主在配对面确认时与 `verifiedCallerUrls` 同时写入，`basis` 为 `pairing-confirmation`，无需二次复核。
-  - 旧记录（无 `review`）：视为未复核，钉选路径一律拒绝 `paired-unreviewed`；配对管理、撤销、回滚照旧。属主用 `POST /__dsh_a2a/pair { action: "review-pair", id, fingerprint, addresses, basis }` 复核：`fingerprint` 须为钉选公钥的完整 64 位十六进制指纹，`addresses` 为该行已有地址（`baseUrl` 或 `audiences`）的 1–8 个根 origin，`basis` 只收 `peer-host-ui`（在对端宿主本机界面上核对）或 `offline`（线下与对端属主核对）。入站请求自报、名片缓存、经中继传来的内容都不算依据。
+  - 旧记录（无 `review`）：视为未复核，钉选路径一律拒绝 `paired-unreviewed`；配对管理、撤销、回滚照旧。属主用 `POST /__dsh_a2a/pair { action: "review-pair", id, fingerprint, addresses, basis }` 复核：`fingerprint` 须为钉选公钥的完整 64 位十六进制指纹，`addresses` 为该行已有地址（`baseUrl` 或 `audiences`）的 1–8 个根 origin，`basis` 只收 `peer-host-ui`（在对端宿主本机界面上核对）或 `offline`（线下与对端属主核对）。入站请求自报、名片缓存、经中继传来的内容都不算依据。新配对的地址带路径（挂载）时，确认写下的 `verifiedCallerUrls` 为空，钉选路径回 `paired-url-not-allowed`，同样由属主经 `review-pair` 核对根 origin 后放行。
   - 字段可选，与 `verifiedCallerUrls` 同理：必填会让现存主机读不了账本、失去撤销能力（见 [`1477-paired-record-inventory.md`](../design/1477-paired-record-inventory.md) F2c）。
 - **损坏文件 fail-closed**：沿用 `src/paired-peers.ts` 既定规则——文件无法读取、JSON 损坏、版本不认识或任一行校验不通过时返回 `unreadable`；**绝不视为空表**（空表会遗忘吊销墓碑）。
 
@@ -109,9 +109,6 @@ C-min **不改变**现行 `OriginClaim` 签名规范的算法与主体头格式�
 ```text
 入站请求携带 OriginClaim
   │
-  ├─ 0. 校验基础形状、ts (±5m)、受众 (audience ∈ ownOrigins)、isRootOriginUrl(callerUrl)
-  │     不满足 → 按现行原因拒绝 (bad-caller-shape / bad-ts / wrong-audience)
-  │
   ├─ 1. 查询 paired-peers.json（按 caller=team 与 callerUrl，可选 KeyFp 消歧）
   │     ├─ 状态 = unreadable        → 硬拒绝 paired-store-unreadable（不回落在线取卡）
   │     ├─ 状态 = revoked（墓碑）    → 硬拒绝 paired-revoked（即便 config.peers 仍有该 URL 亦拒绝）
@@ -123,7 +120,9 @@ C-min **不改变**现行 `OriginClaim` 签名规范的算法与主体头格式�
   │     ├─ 校验 callerUrl ∈ record.verifiedCallerUrls（精确根 origin 集合）
   │     │    不命中 → 硬拒绝 paired-url-not-allowed
   │     ├─ 若携带 X-A2A-Caller-KeyFp 且不匹配 record.publicKey 指纹 → 硬拒绝 paired-bad-sig
-  │     ├─ 强制信封版本：带 body 必须 Sig3 + bodySha256 匹配；无 body 必须 Sig2；禁止 v1
+  │     ├─ 校验基础形状、ts (±5m)、受众 (audience ∈ ownOrigins)
+  │     │    不满足 → 按现行原因拒绝 (bad-caller-shape / bad-ts / wrong-audience)
+  │     ├─ 强制信封版本：带 body 或带 Sig3 必须 Sig3 + bodySha256 匹配；其余必须 Sig2；v1 不作证明
   │     │    不满足 → 硬拒绝 paired-sig-version / body-mismatch
   │     ├─ 冲突交叉检查：若本地 cardCache 恰有同 callerUrl 的有效名片且 card.publicKey !== record.publicKey
   │     │    → 硬拒绝 paired-key-conflict 并记录告警（绝不自动切钥、绝不放行）
@@ -131,6 +130,8 @@ C-min **不改变**现行 `OriginClaim` 签名规范的算法与主体头格式�
   │          ├─ 验签失败 → 硬拒绝 paired-bad-sig（绝不回落在线取卡）
   │          └─ 验签通过 → 返回 { ok: true, bound: true, bodyBound, verifiedVia: 'paired-pin', ... }
 ```
+
+基础校验在查询配对记录之后：未配对来源由第 1 步原样交回在线取卡，现行窗口内的 v1 等形式不受本路径影响（§3.2 第一行）。`isRootOriginUrl(callerUrl)` 由第 2 步的地址校验涵盖，记录只存根 origin。随 Sig2 或 Sig3 附带的 v1 签名不影响判定：`originClaimUnboundWindow` 开着时现行发送端都会附带它，§3.2 拒绝的是只发 v1 的宿主。实现见 `src/pinned-verify.ts`（3b-1b）。
 
 ### 3.2 与现行协议及 `#64` 过渡窗的兼容矩阵
 
