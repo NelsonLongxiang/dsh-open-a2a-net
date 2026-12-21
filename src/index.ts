@@ -212,7 +212,7 @@ import { registerFileFaces } from './faces/files.ts'
 import { registerNetDoctorFaces } from './faces/net-doctor.ts'
 import { registerPairFaces } from './faces/pair.ts'
 import { pairingIn, registerRelayGrantFace } from './faces/relay-grant.ts'
-import { registerRelayForwardFace, type RelayForwardCounts } from './faces/relay-forward.ts'
+import { registerRelayForwardFace, type RelayForwardCounts, type RelayResultForwardCounts } from './faces/relay-forward.ts'
 import { registerRelayResultFace, type RelayResultCounts } from './faces/relay-result.ts'
 import { PairedPeers } from './paired-peers.ts'
 import { PairedTrust } from './paired-trust.ts'
@@ -2868,6 +2868,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
         get relayResultCounts() { return relayResultCounts },
         get relayHopCounts() { return relayHopCounts },
         get relayForwardCounts() { return relayForwardCounts },
+        get relayResultForwardCounts() { return relayResultForwardCounts },
         get ownCardUrl() { return ownCardUrl }, ownCanvasFingerprint,
         get ownerSeatNames() { return ownerSeatNames },
         set ownerSeatNames(v) { ownerSeatNames = v },
@@ -4520,6 +4521,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
   const relayHopCounts: { taken: number; refused: Partial<Record<RelayedClaimRefusal, number>> } = { taken: 0, refused: {} }
   // #1477 3b-3b-ii-a: requests this host forwarded as the relay, and refused by why.
   const relayForwardCounts: RelayForwardCounts = { forwarded: 0, refused: {} }
+  const relayResultForwardCounts: RelayResultForwardCounts = { forwarded: 0, refused: {} }
   const relayHopGrants = new RelayGrants(join(home, 'a2a', 'relay-grants.json'), pairingIn(pairedPeersBook))
   const pinnedVerifier = new PinnedKeyVerifier({ read: () => (config.originClaimPinnedKeys === true ? 'on' : 'off') }, {
     verified: () => { pairedPinCounts.verified += 1 },
@@ -5419,7 +5421,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
         return pinnedVerifier.verify({ ...input, ...(warm !== undefined ? { cachedCardKey: warm.publicKey } : {}) }, pairedTrust)
       },
       card: baseUrl => cachedCardFetch(baseUrl),
-      privateKey: nodePrivateKey, counts: relayForwardCounts, logger,
+      privateKey: nodePrivateKey, fetch: peerFetch, counts: relayForwardCounts, resultCounts: relayResultForwardCounts, logger,
     })
     registerFileFaces(webServer, { ctx, config, blobStore, ownOrigin: () => originOf(ownCardUrl), canvasStore, verifyOriginClaim, peerKeyAdmits, controlRoute, recordActivity })
   })

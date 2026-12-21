@@ -104,8 +104,8 @@ describe('#1477 3b-3b-ii-a: R forwards A\'s request to B', () => {
       expect(taken.status).toBe(200)
       expect(parsed(taken), taken.body).toMatchObject({ delivered: true })
       expect(b.steered.map(payload => steerText(payload)).some(text => text.includes('(task relay-forward-1)'))).toBe(true)
-      expect(await state(b)).toMatchObject({ relayHopTaken: 1, relayHopRefused: {} })
-      expect(await state(r)).toMatchObject({ relayForwarded: 1, relayForwardRefused: {} })
+      const [b1, r1] = [await state(b), await state(r)]
+      expect([b1.relayHopTaken, b1.relayHopRefused, r1.relayForwarded, r1.relayForwardRefused]).toEqual([1, {}, 1, {}])
 
       // R: a grant its owner never approved is the same opaque 404 as any other refusal about its records.
       expect(await viaRelay('relay-forward-2', 'grant_00000000000000ff')).toEqual({ status: 404, body: JSON.stringify({ ok: false }) })
@@ -118,8 +118,8 @@ describe('#1477 3b-3b-ii-a: R forwards A\'s request to B', () => {
       expect(refused.status).toBe(200)
       expect(parsed(refused)).toMatchObject({ reason: 'relay-hop', delivered: false })
 
-      expect(await state(r)).toMatchObject({ relayForwarded: 2, relayForwardRefused: { grant: 1 } })
-      expect(await state(b)).toMatchObject({ relayHopTaken: 1, relayHopRefused: { input: 1, grant: 1 } })
+      const [r2, b2] = [await state(r), await state(b)]
+      expect([r2.relayForwarded, r2.relayForwardRefused, b2.relayHopTaken, b2.relayHopRefused]).toEqual([2, { grant: 1 }, 1, { input: 1, grant: 1 }])
       // Neither R nor B went online for A's card: both checked A's claim under the key they pinned.
       expect(alpha.cardReads, alpha.cardReads.join('; ')).toEqual([])
     } finally {

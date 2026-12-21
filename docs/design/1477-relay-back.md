@@ -1,0 +1,125 @@
+# #1477 3b-3b-ii-d：B 的结果经中继回到 A
+
+状态：3b-3b-ii-d-2 接上 R 的结果转发（第 4 节，`src/faces/relay-forward.ts`）。B 记下授权号、经 R 发结果（第 2、3、5 节）在 ii-d-3；替本机 CLI 转发的任务行补记中继事实（第 6 节）在 ii-d-1。
+
+底稿：
+- `docs/design/1477-relay-result.md`：A 的结果入口（#1583）；
+- `docs/design/1477-relay-forward.md`：R 的转发入口（#1590）；
+- `docs/design/1477-relay-send.md`：A 经 R 发出（#1592）；
+- `docs/design/1477-wire-options.md` §5：L5 A。
+
+## 1. 范围
+
+本片接上中继的最后一段：B 收下经中继来的任务后，把最终结果签好名，经 R 送到 A 的 `POST /a2a/relay-result`，A 照 #1583 结清。分三处：
+
+- B：记下任务是经哪条授权来的；回执外发箱发最终结果时改走 R。
+- R：转发结果的入口 `POST /a2a/relay/<grantId>/result`。
+- A：结果入口不动。替本机 CLI 转发出去的任务，任务行补记中继事实（#1592 评审应改 1）。
+
+L8 A 里经中继的两条（开关翻转后的处置）不在本片，见第 10 节。
+
+## 2. B 记下经中继来的任务
+
+B 收下经中继的请求时，核对结果带着授权号（`relay-hop-check.ts` 的 `relayedClaim` 返回 `relay: { grantId, relayPairId }`）。直投面记入站任务行时，把授权号写进任务行的 `relayGrantId`。A 的外发行上已经有这个字段（#1583），三端的授权号是同一个。
+
+授权号不写进 `auth`。`auth` 经 `canonicalAuthorization` 算进回执记录的出生哈希（`receipt-outbox.ts` 的 `receiptBirth`）。往 `auth` 里加字段，降级到旧版后，在途回执的哈希会对不上。授权号记成任务行自己的字段，出生哈希不变；旧版读到它，只当作不认得的字段。
+
+## 3. B 怎么发结果
+
+回执外发箱投递一条记录时，先看它的任务行：
+
+- 经 R 发：任务行带 `relayGrantId`，且这条回执是最终结果。最终结果的判法见 `docs/design/1477-relay-result.md` §2 第 4 条：`disposition` 为 `result`、不带 `question` 的 `attention`，或没有 `disposition`。
+- 照旧走对端通道：其他回执。不结清的回执经中继怎么走，仍留给以后（同文 §2 第 4 条）。
+
+经 R 发的步骤：
+
+1. 读本机授权账本里的这条授权，须读作 `active`、角色 `receiver`、在期限内、作用面含 `direct`。R 的地址取授权的 `relayPairId` 那条配对，须未撤销。
+2. 受众取任务行 `auth.claim.origin`，也就是 A 签请求时用的地址的 origin。A 的入口按本机名片地址的 origin 核它（#1583 §5）。
+3. 用 B 的节点钥签：`signRelayResult(正文, 受众, 节点私钥)`。正文是这条回执的整段文字（UTF-8）。
+4. `POST <R>/a2a/relay/<grantId>/result`，正文原样。请求头只有：
+   - `Content-Type: text/plain; charset=utf-8`；
+   - 三个结果头；
+   - 照 ii-c，按 R 的地址取的 `X-API-Key`。
+5. 预算 20 秒（R 等 A 15 秒）。
+
+第 1 步不成立（授权撤销、过期、R 的配对没了）时，这条回执停下，记 `RECEIPT_RELAY_GRANT`，不重试，照外发箱现行做法提醒。
+
+经 R 发的回执，核对时由第 1 步的授权和 R 的配对把关，A 的结果入口再核 B 的签名与受众。对端通道直连的几步不用于它，B 连不到 A 时它照样发得出：
+
+- 不要求 A 在本机的种子对端或委托名单里；
+- 不直连读 A 的名片；
+- 不看与 A 的链接状态。
+
+与通道无关的几步照旧：回执的出生与本机身份、隔离、作者仍在、作者的权限。发出后结果不明的对账也经 R 重发，A 按 `relay-result <taskId>` 去重：同一份再到回 200，另一份回 409。
+
+## 4. R 的结果转发
+
+入口与请求转发同一族：`POST /a2a/relay/<grantId>/result`。R 只搬运字节，不加本跳证明（L5 A）。核对按顺序：
+
+1. 按来源地址限速，与请求转发同一个限速器（每地址每分钟 60、总共 240），超了回 429。
+2. 方法须是 `POST`，路径须是这个样子；不是就按请求转发的 `path` 拒。
+3. 正文上限 64 KiB（`RELAY_RESULT_MAX_BYTES`），超了回 413，读不完回 400。
+4. 单跳：带中继头的拒。
+5. 授权须满足四条：本机账本读作 `active`，角色 `relay`，在期限内，作用面含 `direct`。授权里 A、B 两条配对都在、未撤销。
+6. 读出结果的三个头和正文，须是一份结清任务的结果；用 R 为 B 钉下的公钥（授权 `targetPairId` 那条配对）验 B 的签名。
+7. 受众须是 A 在本机配对里的地址之一（授权 `sourcePairId` 那条配对的 `baseUrl` 或 `audiences`）的 origin。
+8. 转给 A 的 `/a2a/relay-result`。带上正文、`Content-Type` 和三个结果头，别的头不带。发送走宿主唯一的对外出口 `peerFetch`。15 秒内拿到 A 的完整应答，就把状态码与正文原样交回，不跟随跳转；拿不到回 502 `relay-unreachable`。
+
+第 2 步和第 4 至 7 步的拒绝都回同一个不透明 404（第 2 步记在请求转发的 `path` 下），与请求转发一样，不让调用方看出 R 上登记了哪些授权与配对。`/__dsh_a2a/state` 另有两项，与请求转发的计数分开：
+
+- `relayResultsForwarded`：转给了 A 的次数，A 怎么应答都算；
+- `relayResultsForwardRefused`：按原因分项，原因有 `relayed`、`grant`、`input`、`signature`、`audience`、`unreachable`。
+
+A 已收下同一任务的另一份结果时回 409，R 照样交回 B。
+
+## 5. B 这边的应答处理
+
+| 应答 | 外发箱 |
+| --- | --- |
+| 200 | 送达。A 结清了，或者同一份结果再到一次 |
+| 409 | A 已收下这个任务的另一份结果：停下，记 `RECEIPT_RELAY_CONFLICT`，不重试 |
+| 404、400、413 | R 或 A 拒收：停下，记 `RECEIPT_RELAY_REFUSED`，不重试 |
+| 429 | 按外发箱退避重试 |
+| 502、其他 5xx、超时、连接断开 | 按外发箱退避重试。A 按 `relay-result <taskId>` 去重，同一份再到回同样的 200 |
+
+## 6. A 这边
+
+主路径不动。#1592 起，经中继发出的任务行带三项：`relayGrantId`、`targetPairId`，以及为 B 钉下的 `peerKey`。结果入口据此核对。
+
+替本机 CLI 转发的任务（`src/direct-forward.ts`）也经中继发出，任务行同样带上路由结果里的这三项（ii-d-1）。不带的话，它的结果会被入口拒收。
+
+## 7. 顺带改正
+
+- ii-d-1，`docs/design/1477-relay-send.md`（#1592 评审应改 2 与小意见）。经中继的范围与失败处理照代码写清：
+  - 经中继的是所有 `routeDirect` 调用方；
+  - 502 只对回执外发箱留到重发；
+  - 回执外发箱投递前先直连读名片；
+  - 请求恢复直连；
+  - 同一个 B 有两条授权时只试第一条；
+  - 「停在送达」只在 B 连不到 A 时成立。
+- ii-d-2，`src/faces/relay-forward.ts`（#1590 评审应改与小意见）：
+  - 发送走 `peerFetch`；
+  - 502 的含义写进 `1477-relay-forward.md` §4；
+  - 补用例：真发送器不跟随跳转、应答超上限、授权过期，mesh 计数整体比对；
+  - 注释步号对上设计；
+  - `path` 拒绝记 debug。
+
+## 8. 已知限制
+
+- 不结清的回执（`acknowledged`、`progress`、带 `question` 的 `attention`）仍走对端通道。对端通道要 A 在 B 的种子对端或委托名单里，并直连读 A 的名片；B 连不到 A 时，这些回执送不到。
+- 授权在 B 收下任务后被撤销或过期时，这个任务的结果送不回 A，停在 B 的外发箱里，等属主处理。
+
+## 9. 分片
+
+- ii-d-1：第 6 节替本机 CLI 转发的补记，第 7 节对 `1477-relay-send.md` 的更正。
+- ii-d-2：第 4 节 R 的结果转发，以及第 7 节对 `relay-forward.ts` 的几处改正。
+- ii-d-3：第 2、3、5 节 B 记授权号、经 R 发结果，以及整环用例 A→R→B→R→A。
+
+## 10. 不在本片
+
+L8 A 里经中继的两条：
+
+- 开关 `originClaimPinnedKeys` 关掉后，还没过业务准入的经中继请求一律拒，准入时再看一次开关；
+- 翻转时已在执行的经中继任务，记进回退时刻的对账清单。
+
+它们要用到第 2 节记下的 `relayGrantId`，放在下一片。

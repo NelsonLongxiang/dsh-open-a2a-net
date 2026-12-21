@@ -2,20 +2,21 @@
 /** #1477 3b-3b-ii-a: the relay R forwards A's request to B only under its owner's grant, and only as A signed it for B. */
 import { generateKeyPairSync, type KeyObject } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
-import type { IncomingMessage } from 'node:http'
+import { createServer, type IncomingMessage } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import { afterEach, describe, expect, it } from 'vitest'
 import { encodePublicKey } from '../../src/card.ts'
 import { pairingIn } from '../../src/faces/relay-grant.ts'
-import { RELAY_FORWARD_PATH, RELAY_FORWARD_RATE, registerRelayForwardFace, type RelayForwardAnswer, type RelayForwardCounts, type RelayForwardSend } from '../../src/faces/relay-forward.ts'
+import { RELAY_FORWARD_MAX_ANSWER_BYTES, RELAY_FORWARD_PATH, RELAY_FORWARD_RATE, registerRelayForwardFace, sendOverHttp, type RelayForwardAnswer, type RelayForwardCounts, type RelayForwardSend, type RelayResultForwardCounts } from '../../src/faces/relay-forward.ts'
 import { signOriginClaim } from '../../src/origin-claim.ts'
 import { PairedPeers } from '../../src/paired-peers.ts'
 import { PairedTrust } from '../../src/paired-trust.ts'
 import { PinnedKeyVerifier } from '../../src/pinned-verify.ts'
 import { RelayGrants } from '../../src/relay-grants.ts'
 import { readRelayHop, verifyRelayHop } from '../../src/relay-hop.ts'
+import { RELAY_RESULT_MAX_BYTES, RELAY_RESULT_PATH, signRelayResult } from '../../src/relay-result.ts'
 
 type Handler = (req: unknown, res: unknown) => Promise<void>
 const AT = Date.parse('2026-12-21T00:00:00.000Z')
@@ -33,7 +34,8 @@ const dirs: string[] = []
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }) })
 
 /** Host R: paired with A, B and C; its owner approved A → B through it; B's card says whether B checks a relay's proof. */
-function relay(options: { relayHop?: boolean; answer?: RelayForwardAnswer | 'unreachable'; notBefore?: number } = {}) {
+function relay(options: { relayHop?: boolean; answer?: RelayForwardAnswer | 'unreachable'; notBefore?: number; at?: number } = {}) {
+  const clock = options.at ?? AT
   const dir = mkdtempSync(join(tmpdir(), 'relay-forward-face-'))
   dirs.push(dir)
   const pairedPeersPath = join(dir, 'a2a', 'paired-peers.json')
@@ -58,6 +60,7 @@ function relay(options: { relayHop?: boolean; answer?: RelayForwardAnswer | 'unr
   const trust = new PairedTrust(pairedPeersPath)
   const sent: RelayForwardSend[] = []
   const counts: RelayForwardCounts = { forwarded: 0, refused: {} }
+  const resultCounts: RelayResultForwardCounts = { forwarded: 0, refused: {} }
   const routes: Record<string, Handler> = {}
   registerRelayForwardFace({ register: (row: { path: string; handler: Handler }) => { routes[row.path] = row.handler; return () => {} } } as never, {
     ctx: { effect: (fn: () => unknown) => fn() } as never,
@@ -66,17 +69,25 @@ function relay(options: { relayHop?: boolean; answer?: RelayForwardAnswer | 'unr
     card: async baseUrl => (baseUrl === B_URL ? { capabilities: { relayHop: options.relayHop ?? true } } : undefined),
     privateKey: rKey.privateKey,
     send: async request => { sent.push(request); return options.answer ?? { status: 202, contentType: 'application/json', body: Buffer.from('{"accepted":true}') } },
-    counts,
-    now: () => AT,
+    counts, resultCounts,
+    now: () => clock,
   })
   /** A signs a request the way it would send it to B straight (or to another host, or with another key). */
   const signed = (options: { to?: string; path?: string; by?: string; as?: readonly [string, string]; body?: string } = {}) => {
     const body = options.body ?? BODY
     const [caller, callerUrl] = options.as ?? ['alpha', A_URL]
     const headers = signOriginClaim({ url: `${options.to ?? B_URL}${options.path ?? '/a2a/direct'}`, method: 'POST', body },
-      { caller, callerUrl, privateKey: keys[options.by ?? caller]!, unbound: false, now: AT })
+      { caller, callerUrl, privateKey: keys[options.by ?? caller]!, unbound: false, now: clock })
     return { body, headers: { 'Content-Type': 'application/json', ...headers } as Record<string, string> }
   }
+  /** B signs its final result for A, as B sends it (or for another host, or with another key). */
+  const result = (options: { taskId?: string; text?: string; audience?: string; by?: string } = {}) => {
+    const body = options.text ?? `[A2A receipt] task ${options.taskId ?? 't-1'} done\n{"outcome":"completed","disposition":"result"}\nThe report is attached.\n`
+    const out = signRelayResult(Buffer.from(body, 'utf8'), options.audience ?? A_URL, keys[options.by ?? 'beta']!, clock)
+    if (!out.ok) throw new Error('result not signed')
+    return { body, headers: { 'Content-Type': 'text/plain; charset=utf-8', ...out.headers } as Record<string, string> }
+  }
+  let answered: Record<string, unknown> = {}
   const post = async (request: { body: string; headers: Record<string, string> }, options: { path?: string; method?: string; source?: string } = {}) => {
     const stream = Readable.from(request.body === '' ? [] : [Buffer.from(request.body, 'utf8')]) as Readable & Record<string, unknown>
     stream.method = options.method ?? 'POST'
@@ -87,12 +98,13 @@ function relay(options: { relayHop?: boolean; answer?: RelayForwardAnswer | 'unr
     return await new Promise<{ status: number; text: string }>(resolve => {
       let status = 0
       void routes[RELAY_FORWARD_PATH]!(stream as unknown as IncomingMessage, {
-        writeHead: (s: number) => { status = s },
+        writeHead: (s: number, headers?: Record<string, unknown>) => { status = s; answered = headers ?? {} },
         end: (text: string | Buffer) => { resolve({ status, text: String(text) }) },
       })
     })
   }
-  return { post, signed, sent, counts, grantId, grants, paired, rPublicKey: encodePublicKey(rKey.publicKey) }
+  const resultPath = `${RELAY_FORWARD_PATH}/${grantId}/result`
+  return { post, signed, result, resultPath, answered: () => answered, sent, counts, resultCounts, grantId, grants, paired, rPublicKey: encodePublicKey(rKey.publicKey) }
 }
 
 describe('#1477 3b-3b-ii-a: R forwards on /a2a/relay/<grant>/direct', () => {
@@ -157,10 +169,119 @@ describe('#1477 3b-3b-ii-a: R forwards on /a2a/relay/<grant>/direct', () => {
     expect([old.counts, gone.counts]).toEqual([{ forwarded: 0, refused: { capability: 1 } }, { forwarded: 0, refused: { unreachable: 1 } }])
   })
 
-  it('turns an address away past its rate, before reading anything else', async () => {
+  it('turns an address away past its rate, before it looks the grant up', async () => {
     const r = relay()
     for (let i = 0; i < RELAY_FORWARD_RATE.perSource; i++) await r.post(r.signed(), { path: `${RELAY_FORWARD_PATH}/grant_00000000000000ff/direct` })
     expect(await r.post(r.signed())).toEqual({ status: 429, text: JSON.stringify({ ok: false, code: 'rate-limited' }) })
     expect((await r.post(r.signed(), { source: '10.0.0.3' })).status).toBe(202)
+  })
+})
+
+describe('#1590 review: the grant period and the real sender', () => {
+  it('refuses under a grant past its expiresAt, counted as the grant', async () => {
+    const late = relay({ at: AT + 2 * HOUR })
+    expect(await late.post(late.signed())).toEqual({ status: 404, text: opaque })
+    expect(late.sent).toEqual([])
+    expect(late.counts).toEqual({ forwarded: 0, refused: { grant: 1 } })
+  })
+
+  it('follows no redirect and hands no Location on; an answer over the cap, or no way out, is unreachable', async () => {
+    let elsewhere = 0
+    const other = createServer((_req, res) => { elsewhere += 1; res.end('moved here') })
+    await new Promise<void>(resolve => other.listen(0, '127.0.0.1', resolve))
+    const otherUrl = `http://127.0.0.1:${String((other.address() as { port: number }).port)}`
+    const b = createServer((req, res) => {
+      if (req.url === '/moved') { res.writeHead(302, { Location: `${otherUrl}/x`, 'Content-Type': 'text/plain' }); res.end('see there'); return }
+      res.writeHead(200, { 'Content-Type': 'application/octet-stream' })
+      res.end(Buffer.alloc(RELAY_FORWARD_MAX_ANSWER_BYTES + 1))
+    })
+    await new Promise<void>(resolve => b.listen(0, '127.0.0.1', resolve))
+    const bUrl = `http://127.0.0.1:${String((b.address() as { port: number }).port)}`
+    try {
+      const moved = await sendOverHttp({ url: `${bUrl}/moved`, headers: {}, body: Buffer.from('x') })
+      expect(moved).toEqual({ status: 302, contentType: 'text/plain', body: Buffer.from('see there') })
+      expect(elsewhere).toBe(0)
+      expect(await sendOverHttp({ url: `${bUrl}/big`, headers: {}, body: Buffer.from('x') })).toBe('unreachable')
+      let reached = 0
+      const isolated: typeof globalThis.fetch = async () => { reached += 1; throw new Error('isolated') }
+      expect(await sendOverHttp({ url: `${bUrl}/moved`, headers: {}, body: Buffer.from('x') }, isolated)).toBe('unreachable')
+      expect(reached).toBe(1)
+    } finally {
+      await new Promise<void>(resolve => b.close(() => resolve()))
+      await new Promise<void>(resolve => other.close(() => resolve()))
+    }
+    // The face writes B's status, type and length only: a Location never reaches A.
+    const r = relay({ answer: { status: 302, contentType: 'text/plain', body: Buffer.from('see there') } })
+    expect(await r.post(r.signed())).toEqual({ status: 302, text: 'see there' })
+    expect(Object.keys(r.answered()).sort()).toEqual(['Cache-Control', 'Content-Length', 'Content-Type'])
+  })
+})
+
+describe('#1477 3b-3b-ii-d: R carries B\'s result to A on /a2a/relay/<grant>/result', () => {
+  const settled = { status: 200, contentType: 'application/json', body: Buffer.from('{"ok":true,"taskId":"t-1","outcome":"completed"}') }
+
+  it("carries B's signed result to A's result entry as it came, and hands A's answer back", async () => {
+    const r = relay({ answer: settled })
+    const signed = r.result()
+    expect(await r.post({ ...signed, headers: { ...signed.headers, Cookie: 'sid=1', 'X-API-Key': 'k' } }, { path: r.resultPath })).toEqual({ status: 200, text: settled.body.toString('utf8') })
+    const [out] = r.sent
+    expect(out!.url).toBe(`${A_URL}${RELAY_RESULT_PATH}`)
+    expect(out!.body.toString('utf8')).toBe(signed.body)
+    expect(out!.headers).toEqual(Object.fromEntries(Object.entries(signed.headers).map(([name, value]) => [name.toLowerCase(), value])))
+    expect([r.resultCounts, r.counts]).toEqual([{ forwarded: 1, refused: {} }, { forwarded: 0, refused: {} }])
+  })
+
+  it('answers A\'s refusal as it came: the same task answered twice is A\'s to judge', async () => {
+    const conflict = { status: 409, contentType: 'application/json', body: Buffer.from('{"ok":false,"code":"relay-result-conflict"}') }
+    const r = relay({ answer: conflict })
+    expect(await r.post(r.result(), { path: r.resultPath })).toEqual({ status: 409, text: conflict.body.toString('utf8') })
+    expect(r.resultCounts).toEqual({ forwarded: 1, refused: {} })
+  })
+
+  it('answers every refusal about its records or about B with the same opaque 404, and counts why', async () => {
+    const r = relay({ answer: settled })
+    const cases: Array<[string, () => Promise<{ status: number; text: string }>]> = [
+      ['an unknown grant', () => r.post(r.result(), { path: `${RELAY_FORWARD_PATH}/grant_00000000000000ff/result` })],
+      ['a result a relay already carried', async () => { const s = r.result(); return await r.post({ ...s, headers: { ...s.headers, 'X-A2A-Relay-Ts': String(AT) } }, { path: r.resultPath }) }],
+      ['not a result', async () => { const s = r.result(); return await r.post({ ...s, body: 'hello' }, { path: r.resultPath }) }],
+      ['signed with another key', () => r.post(r.result({ by: 'gamma' }), { path: r.resultPath })],
+      ['signed by A for itself', () => r.post(r.result({ by: 'alpha' }), { path: r.resultPath })],
+      ['a body other than the one signed', async () => { const s = r.result(); return await r.post({ ...s, body: s.body.replace('attached', 'detached') }, { path: r.resultPath }) }],
+      ['for another host', () => r.post(r.result({ audience: C_URL }), { path: r.resultPath })],
+    ]
+    for (const [name, run] of cases) expect(await run(), name).toEqual({ status: 404, text: opaque })
+    expect(r.sent).toEqual([])
+    expect(r.resultCounts).toEqual({ forwarded: 0, refused: { grant: 1, relayed: 1, input: 1, signature: 3, audience: 1 } })
+    expect(r.counts).toEqual({ forwarded: 0, refused: {} })
+  })
+
+  it('refuses under a grant revoked, past its period, or whose pairing with A or B is revoked', async () => {
+    const revoked = relay({ answer: settled })
+    expect(revoked.grants.revoke(revoked.grantId).ok).toBe(true)
+    const late = relay({ answer: settled, at: AT + 2 * HOUR })
+    const noA = relay({ answer: settled })
+    expect(noA.paired.revoke(A_PAIR).ok).toBe(true)
+    const noB = relay({ answer: settled })
+    expect(noB.paired.revoke(B_PAIR).ok).toBe(true)
+    for (const r of [revoked, late, noA, noB]) {
+      expect(await r.post(r.result(), { path: r.resultPath })).toEqual({ status: 404, text: opaque })
+      expect(r.sent).toEqual([])
+      expect(r.resultCounts).toEqual({ forwarded: 0, refused: { grant: 1 } })
+    }
+  })
+
+  it('takes no result over its cap, and tells B when A cannot be reached', async () => {
+    const r = relay({ answer: 'unreachable' })
+    expect(await r.post({ ...r.result(), body: 'x'.repeat(RELAY_RESULT_MAX_BYTES + 1) }, { path: r.resultPath })).toEqual({ status: 413, text: JSON.stringify({ ok: false, code: 'too-large' }) })
+    expect(r.sent).toEqual([])
+    expect(await r.post(r.result(), { path: r.resultPath })).toEqual({ status: 502, text: JSON.stringify({ ok: false, code: 'relay-unreachable' }) })
+    expect(r.sent).toHaveLength(1)
+    expect(r.resultCounts).toEqual({ forwarded: 0, refused: { unreachable: 1 } })
+  })
+
+  it('takes a result only by POST: anything else on the entry is a path refusal', async () => {
+    const r = relay({ answer: settled })
+    expect(await r.post(r.result(), { path: r.resultPath, method: 'GET' })).toEqual({ status: 404, text: opaque })
+    expect([r.counts, r.resultCounts]).toEqual([{ forwarded: 0, refused: { path: 1 } }, { forwarded: 0, refused: {} }])
   })
 })
