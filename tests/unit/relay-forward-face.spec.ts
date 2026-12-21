@@ -264,6 +264,13 @@ describe('#1477 3b-3b-ii-d: R carries B\'s result to A on /a2a/relay/<grant>/res
     expect(r.counts).toEqual({ forwarded: 0, refused: {} })
   })
 
+  it('takes no result under a grant that does not name `direct` (#1477 3b-5 slice 1)', async () => {
+    const r = relay({ answer: settled, scope: ['pair', 'check'] })
+    expect(await r.post(r.result(), { path: r.resultPath })).toEqual({ status: 404, text: opaque })
+    expect(r.sent).toEqual([])
+    expect(r.resultCounts).toEqual({ forwarded: 0, refused: { grant: 1 } })
+  })
+
   it('refuses under a grant revoked, outside its period, or whose pairing with A or B is revoked', async () => {
     const revoked = relay({ answer: settled })
     expect(revoked.grants.revoke(revoked.grantId).ok).toBe(true)
