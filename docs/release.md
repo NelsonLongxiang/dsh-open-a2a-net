@@ -9,6 +9,9 @@
 
 本节在发版前由发版 PR 补全；有不能漏的升级注意时先记在这里。
 
+- 新路由 `POST /a2a/relay-result`（#1477 3b-3a）：经中继发出的任务，接收方把签过名的最终结果送到这里结清。3b-3b 之前没有任务经中继发出，它对任何请求都回 404 或 400；`/__dsh_a2a/state` 多五个计数 `relayResultSettled`、`relayResultReplay`、`relayResultConflict`、`relayResultRefused`、`relayResultLate`。
+- 开关 `originClaimPinnedKeys`（0.8.13 起）补两点（#1582 评审）：新配对的地址带路径（挂载）时，确认写下的 `verifiedCallerUrls` 为空，打开开关后这台主机的请求以 `paired-url-not-allowed` 被拒，同样先用 `review-pair` 核对根 origin；`review-pair` 要带 `basis`，只收 `peer-host-ui`（在对端宿主本机界面上核对）或 `offline`（线下与对端属主核对）。
+
 ## 0.8.13（正式版，发布为 GitHub Release）
 
 - 发布方式：同 0.8.12，只发 GitHub Release，包括附注标签、说明和 `npm pack` 的 tgz 附件，不发 npm。npm 的 `latest` 仍是 0.8.9，`preview` 仍是 0.8.10-hotfix.8。

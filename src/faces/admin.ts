@@ -55,6 +55,7 @@ import { resolveStageMount } from '../stage-mount.ts'
 import { ARCHIVE_CAP, archivedEndedBy, type TaskLedger } from '../task-ledger.ts'
 import { MAX_LAYOUT_BODY_BYTES } from '../transport-caps.ts'
 import type { OriginClaimTarget } from '../origin-claim.ts'
+import type { RelayResultCounts } from './relay-result.ts'
 import { queuedFor } from '../queue-guard.ts'
 import { registerFace } from './route-policy.ts'
 
@@ -178,6 +179,8 @@ export interface AdminFaceDeps extends Pick<CanvasNotifyDeps, 'verifyOriginClaim
   readonly claimRejectsRecent: ReadonlyArray<{ caller: string; callerUrl: string; reason: string; count: number; lastAt: number }>
   /** #1477 C-min §3.3: the pinned-key path's own counters, apart from #64's window. */
   readonly pairedPinCounts?: { readonly verified: number; readonly keyConflict: number; readonly revokedRefused: number }
+  /** #1477 3b-3a: results taken in on /a2a/relay-result. */
+  readonly relayResultCounts?: Readonly<RelayResultCounts>
   readonly ownCardUrl: string
   /** #282 S2: this host's canvas owner fingerprint. */
   readonly ownCanvasFingerprint: string
@@ -635,6 +638,13 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
           pairedPinVerifiedInbound: d.pairedPinCounts?.verified ?? 0,
           pairedPinKeyConflict: d.pairedPinCounts?.keyConflict ?? 0,
           pairedPinRevokedRefused: d.pairedPinCounts?.revokedRefused ?? 0,
+          // #1477 3b-3a: relayed results settled here, the same one again, another one for the same task (the first stays),
+          // refused (an opaque 404 to the caller), and signed outside the ±5 min window (counted, never refused).
+          relayResultSettled: d.relayResultCounts?.settled ?? 0,
+          relayResultReplay: d.relayResultCounts?.replay ?? 0,
+          relayResultConflict: d.relayResultCounts?.conflict ?? 0,
+          relayResultRefused: d.relayResultCounts?.refused ?? 0,
+          relayResultLate: d.relayResultCounts?.late ?? 0,
           // gh#113: CLI mailbox loss, all handles — mail the 64-row cap
           // pushed out, and mail cut at 4000 chars. The team verifier
           // holds `dropped` to zero.

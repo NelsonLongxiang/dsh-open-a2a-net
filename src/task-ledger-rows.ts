@@ -1,6 +1,7 @@
 /** Stateless ledger row types, classifiers and restore projections; moved verbatim for #258. */
 import { parseAuthorization, type AuthProof, type ChainRole, type SettlementReason, type SettlementVerdict, type TaskAuthorization } from './task-auth.ts'
 import { parseDelegations, type TaskDelegation } from './task-delegation.ts'
+import { GRANT_ID, PAIR_ID } from './relay-grants.ts'
 import type { ReceiptDisposition, ReceiptOutcomeV2 } from './receipt.ts'
 import type { ConservationSnapshot } from './ledger-conservation.ts'
 
@@ -156,7 +157,7 @@ export function withAuth(raw: unknown, entry: { direction?: unknown; team?: unkn
 }
 
 /** Routing and answer facts copied unchanged between a row and its archive entry. */
-export function routingOf(row: Pick<TaskRecord, 'peerKey' | 'peerHost' | 'deliveredTo' | 'forwarded' | 'answeredAt' | 'receiverMembers' | 'acknowledgedAt' | 'receiptFollows' | 'delegations'>): Pick<TaskRecord, 'peerKey' | 'peerHost' | 'deliveredTo' | 'forwarded' | 'answeredAt' | 'receiverMembers' | 'acknowledgedAt' | 'receiptFollows' | 'delegations'> {
+export function routingOf(row: Pick<TaskRecord, 'peerKey' | 'peerHost' | 'deliveredTo' | 'forwarded' | 'answeredAt' | 'receiverMembers' | 'acknowledgedAt' | 'receiptFollows' | 'delegations' | 'relayGrantId' | 'targetPairId'>): Pick<TaskRecord, 'peerKey' | 'peerHost' | 'deliveredTo' | 'forwarded' | 'answeredAt' | 'receiverMembers' | 'acknowledgedAt' | 'receiptFollows' | 'delegations' | 'relayGrantId' | 'targetPairId'> {
   return {
     ...(row.receiptFollows === true ? { receiptFollows: true as const } : {}),
     ...(row.acknowledgedAt !== undefined ? { acknowledgedAt: row.acknowledgedAt } : {}),
@@ -165,6 +166,7 @@ export function routingOf(row: Pick<TaskRecord, 'peerKey' | 'peerHost' | 'delive
     ...(row.forwarded === true ? { forwarded: true as const } : {}),
     ...(row.peerKey !== undefined ? { peerKey: row.peerKey } : {}),
     ...(row.peerHost !== undefined ? { peerHost: row.peerHost } : {}),
+    ...(row.relayGrantId !== undefined && row.targetPairId !== undefined ? { relayGrantId: row.relayGrantId, targetPairId: row.targetPairId } : {}),
     ...(row.deliveredTo !== undefined ? { deliveredTo: row.deliveredTo } : {}),
     ...(row.delegations !== undefined && row.delegations.length > 0 ? { delegations: row.delegations.map(d => ({ ...d })) } : {}),
   }
@@ -182,6 +184,9 @@ export interface OutboundBirth {
   readonly auth?: TaskAuthorization
   readonly peerKey?: string
   readonly peerHost?: string
+  /** #1477 3b-3a: the relay grant the task goes under and the receiver's pairing here; kept only as a well-formed pair. */
+  readonly relayGrantId?: string
+  readonly targetPairId?: string
   readonly deliveredTo?: string
   /** #125 P2a: carried over from the live row unchanged for audit and late-receipt judgement. */
   readonly delegations?: readonly TaskDelegation[]
@@ -190,7 +195,7 @@ export interface OutboundBirth {
 }
 
 /** The facts of one outbound birth that fit the row (see {@link withRouting} for the same shape on restore). */
-export function birthFacts(peer: string, birth: OutboundBirth | undefined, team = '', sender?: Sender, now = Date.now(), warn: (message: string) => void = console.warn): Pick<TaskRecord, 'auth' | 'peerKey' | 'peerHost' | 'deliveredTo' | 'forwarded' | 'receiverMembers' | 'receiverSessionId' | 'consumed' | 'receiptFollows'> {
+export function birthFacts(peer: string, birth: OutboundBirth | undefined, team = '', sender?: Sender, now = Date.now(), warn: (message: string) => void = console.warn): Pick<TaskRecord, 'auth' | 'peerKey' | 'peerHost' | 'deliveredTo' | 'forwarded' | 'receiverMembers' | 'receiverSessionId' | 'consumed' | 'receiptFollows' | 'relayGrantId' | 'targetPairId'> {
   if (birth === undefined) return {}
   const fact = (v: string | undefined): v is string => v !== undefined && v !== '' && v.length <= ROUTING_FACT_CAP
   const remote = peer !== 'local' && !peer.startsWith('local:')
@@ -203,6 +208,7 @@ export function birthFacts(peer: string, birth: OutboundBirth | undefined, team 
     ...(remote && birth.forwarded === true ? { forwarded: true as const } : {}),
     ...(remote && fact(birth.peerKey) ? { peerKey: birth.peerKey } : {}),
     ...(remote && fact(birth.peerHost) ? { peerHost: birth.peerHost } : {}),
+    ...(remote ? relayPair(birth.relayGrantId, birth.targetPairId) : {}),
     ...(fact(birth.deliveredTo) ? { deliveredTo: birth.deliveredTo } : {}),
     ...(remote && birth.forwarded === true && birth.receiptFollows === true && fact(birth.deliveredTo) ? { receiptFollows: true as const } : {}),
   }
@@ -210,6 +216,16 @@ export function birthFacts(peer: string, birth: OutboundBirth | undefined, team 
 
 /** Bound on a persisted routing fact; anything longer (or empty, or not a string) is dropped on restore. */
 export const ROUTING_FACT_CAP = 256
+
+/**
+ * #1477 3b-3a: the relay grant and the receiver's pairing of a task sent through a relay, as a row keeps them: both
+ * well-formed, or neither.
+ * @param grant the grant id
+ * @param pair the receiver's pairing id in this host's pairing book
+ */
+export function relayPair(grant: unknown, pair: unknown): Pick<TaskRecord, 'relayGrantId' | 'targetPairId'> {
+  return typeof grant === 'string' && GRANT_ID.test(grant) && typeof pair === 'string' && PAIR_ID.test(pair) ? { relayGrantId: grant, targetPairId: pair } : {}
+}
 export function parseReceiverMembers(value: unknown, warn: (message: string) => void = console.warn): readonly string[] | undefined {
   if (value === undefined) return undefined
   if (!Array.isArray(value)) { warn('a2a: receiverMembers is not an array; ignored'); return undefined }
@@ -228,7 +244,7 @@ export function parseReceiverMembers(value: unknown, warn: (message: string) => 
  * a remote outbound row; anything else is dropped (the row survives as one
  * born before the fields, judged by current membership and origin).
  */
-export function withRouting(entry: Record<string, unknown>, warn: (message: string) => void = console.warn): Pick<TaskRecord, 'peerKey' | 'peerHost' | 'deliveredTo' | 'forwarded' | 'answeredAt' | 'receiverMembers' | 'receiptDelivery' | 'acknowledgedAt' | 'receiptFollows' | 'delegations'> {
+export function withRouting(entry: Record<string, unknown>, warn: (message: string) => void = console.warn): Pick<TaskRecord, 'peerKey' | 'peerHost' | 'deliveredTo' | 'forwarded' | 'answeredAt' | 'receiverMembers' | 'receiptDelivery' | 'acknowledgedAt' | 'receiptFollows' | 'delegations' | 'relayGrantId' | 'targetPairId'> {
   const fact = (v: unknown): v is string => typeof v === 'string' && v !== '' && v.length <= ROUTING_FACT_CAP
   const remoteOutbound = entry.direction === 'outbound' && typeof entry.peer === 'string' && entry.peer !== 'local' && !entry.peer.startsWith('local:')
   const receiverMembers = remoteOutbound && entry.forwarded === true && fact(entry.peerKey) ? parseReceiverMembers(entry.receiverMembers, warn) : undefined
@@ -243,6 +259,7 @@ export function withRouting(entry: Record<string, unknown>, warn: (message: stri
     ...(remoteOutbound && entry.forwarded === true ? { forwarded: true as const } : {}),
     ...(remoteOutbound && fact(entry.peerKey) ? { peerKey: entry.peerKey } : {}),
     ...(remoteOutbound && fact(entry.peerHost) ? { peerHost: entry.peerHost } : {}),
+    ...(remoteOutbound ? relayPair(entry.relayGrantId, entry.targetPairId) : {}),
     ...(deliveredTo !== undefined ? { deliveredTo } : {}),
     ...(delegations !== undefined ? { delegations } : {}),
     ...(remoteOutbound && entry.forwarded === true && entry.receiptFollows === true && deliveredTo !== undefined ? { receiptFollows: true as const } : {}),
@@ -297,6 +314,12 @@ export interface TaskRecord {
   readonly peerKey?: string
   /** #139: that card's session label (the peer host's process label). */
   readonly peerHost?: string
+  /**
+   * #1477 3b-3a: a task sent through a relay: the grant it went under and the receiver's pairing in this host's pairing
+   * book. A result for it is taken only under that grant and that pairing's key (docs/design/1477-relay-result.md §5).
+   */
+  readonly relayGrantId?: string
+  readonly targetPairId?: string
   /** #139: the member that actually received the task (canvas / bare-zone deliveries). */
   readonly deliveredTo?: string
   /** #125 P2a: bounded explicit canvas handoff chain rooted at `deliveredTo`. */
@@ -375,6 +398,9 @@ export interface ArchivedRecord {
   /** #139: carried over from the live row unchanged (a late receipt is judged against them). */
   readonly peerKey?: string
   readonly peerHost?: string
+  /** #1477 3b-3a: carried over from the live row unchanged (a relayed result is checked against them). */
+  readonly relayGrantId?: string
+  readonly targetPairId?: string
   readonly deliveredTo?: string
   /** #125 P2a: carried over from the live row unchanged for audit and late-receipt judgement. */
   readonly delegations?: readonly TaskDelegation[]
