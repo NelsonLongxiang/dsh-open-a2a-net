@@ -116,6 +116,24 @@ describe('#1477 3b-2 relay grants', () => {
     expect(grants.confirm({ ...receiverTerms, id: 'grant_A1', role: 'receiver', generation: 1 })).toEqual({ ok: false, reason: 'input' })
   })
 
+  it('a change keeps a period 0.8.13 wrote without a zone, as this host reads it; only what the owner gives needs one (#1583 review)', () => {
+    const { grants, path, open } = book()
+    const approved = grants.approve(relayTerms)
+    const id = approved.ok ? approved.grant.id : ''
+    const written = stored(path)
+    const zoneless = { notBefore: '2026-12-21T00:00:00', expiresAt: '2027-01-20T00:00:00' }
+    const asRead = { notBefore: new Date(zoneless.notBefore).toISOString(), expiresAt: new Date(zoneless.expiresAt).toISOString() }
+    const as0813 = () => { writeFileSync(path, JSON.stringify({ ...written, grants: [{ ...written.grants[0], ...zoneless }] })); return open() }
+    expect(as0813().lookup(id)).toMatchObject({ state: 'active', grant: { generation: 1, ...zoneless } })
+    // The faces alone, then one end alone: neither has to give the other end again.
+    const faces = as0813().change(id, { scope: ['direct'] })
+    expect(faces.ok && faces.grant).toMatchObject({ generation: 2, ...asRead })
+    const end = as0813().change(id, { expiresAt: '2027-02-01T00:00:00Z' })
+    expect(end.ok && end.grant).toMatchObject({ generation: 2, notBefore: asRead.notBefore, expiresAt: '2027-02-01T00:00:00.000Z' })
+    // What the owner gives this time is still an instant with a zone.
+    expect(as0813().change(id, { expiresAt: '2027-02-01T00:00:00' })).toEqual({ ok: false, reason: 'input' })
+  })
+
   it('the relay changes a grant it approved: the next generation, the same pairings; the others cannot change one', () => {
     const { grants } = book()
     const approved = grants.approve(relayTerms)
