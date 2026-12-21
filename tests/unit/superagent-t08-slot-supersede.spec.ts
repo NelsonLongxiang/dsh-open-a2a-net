@@ -669,8 +669,10 @@ describe('#965 T08: host-verified delivery slot release, host-bound active-turn 
     expect(await ticketReport.execute({ ticket_id: t2, state: 'failed', summary: 'non-superagent turn 3 report' }, { agent, turn: 3 })).toMatchObject({ ok: true, stale: true, reconciled: true })
     m.h.memberTurnStopping('session-m1', 3)
     m.h.memberIdle('session-m1') // consumes stopping turn 3 (unattributed) -> MUST NOT touch t2/run2!
-    expect(m.h.executor.bindingOf('session-m1')?.ticketId).toBe(t2)
-    expect(runOf(m.h.executor.bindingOf('session-m1')!)).toBe(run2)
+    // #1565 follow-up: turn 3 began, so turn 2 ended: t2 settled on run2 as a turn end without a report does (parked,
+    // off the member's slot), and turn 3's own stopping idle left it there.
+    expect(m.h.executor.bindingOf('session-m1')).toBeUndefined()
+    expect(m.h.executor.slotStateOf('session-m1').parkedTickets).toContainEqual(expect.objectContaining({ ticketId: t2, run: run2 }))
 
     // Case C: Legitimate Turn 2 report WITHOUT manual run_id succeeds cleanly on t2/run2, and Turn 2's own stopping+idle settles it!
     expect(await ticketReport.execute({ ticket_id: t2, state: 'progress', summary: 't2 run2 progress via host turn 2 binding' }, { agent, turn: 2 })).toMatchObject({ ok: true, ticketId: t2 })
