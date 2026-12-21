@@ -230,8 +230,11 @@ export class RelayGrants {
     if (this.stateOf(held) === 'unpaired') return refuse('unpaired')
     // A change changes something: an empty one would only make the sender and the receiver confirm again.
     if (change.scope === undefined && change.notBefore === undefined && change.expiresAt === undefined) return refuse('input')
+    // What the owner leaves out is kept in the form the book stores: a period 0.8.13 wrote without a zone is read as this
+    // host has read it all along, and only what the owner gives this time must be written with one (#1583 review).
+    const kept = termsOf('relay', held)
     const terms: RelayGrantTerms = {
-      ...termsOf('relay', held), scope: change.scope ?? held.scope, notBefore: change.notBefore ?? held.notBefore, expiresAt: change.expiresAt ?? held.expiresAt,
+      ...kept, scope: change.scope ?? kept.scope, notBefore: change.notBefore ?? kept.notBefore, expiresAt: change.expiresAt ?? kept.expiresAt,
     }
     if (!validInput('relay', terms) || held.generation >= Number.MAX_SAFE_INTEGER) return refuse('input')
     return this.put(rows, { ...held, ...termsOf('relay', terms), generation: held.generation + 1, review: this.review() })
