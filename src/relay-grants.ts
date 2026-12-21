@@ -35,9 +35,10 @@ export const RELAY_GRANTS_MAX = 64
 export const RELAY_GRANT_TOMBSTONES_MAX = 256
 /**
  * The faces a grant may name: `direct` (business), `pair` (first contact through the relay) and `check` (the link check
- * through it). Only `direct` opens a face so far; each other one opens with its dedupe (#1477 3b-4, acceptance 6) in a
- * later 3b-5 slice. Known from 3b-5 slice 1 on, so that a book naming them, tombstones included, still reads on this
- * version (docs/design/1477-relay-first-contact.md §12).
+ * through it). The relay forwards all three (3b-5 slice 2); a receiver takes `pair` once its card declares `relayPair`
+ * (slice 3) and `check` once it declares `relayCheck` (slice 5), and the relay answers 409 until then. Known from 3b-5
+ * slice 1 on, so that a book naming them, tombstones included, still reads on this version
+ * (docs/design/1477-relay-first-contact.md §12).
  */
 export const RELAY_GRANT_SCOPES = ['direct', 'pair', 'check'] as const
 export type RelayGrantScope = typeof RELAY_GRANT_SCOPES[number]
@@ -89,6 +90,10 @@ export type RelayGrantRefusal = 'input' | 'unpaired' | 'revoked' | 'unknown' | '
 export type RelayGrantCommit = (rows: readonly [RelayGrant, ...RelayGrant[]]) => boolean
 export type RelayGrantRefused = { readonly ok: false; readonly reason: RelayGrantRefusal }
 export type RelayGrantResult = { readonly ok: true; readonly grant: RelayGrant } | RelayGrantRefused
+/** What the sender's or the receiver's owner confirms: the relay's id and generation, this host's role, and the terms. */
+export type RelayGrantConfirmation = RelayGrantTerms & { readonly id: string; readonly role: 'sender' | 'receiver'; readonly generation: number }
+/** Grants confirmed in one step (#1477 3b-5): each row as written, in the order given. */
+export type RelayGrantsResult = { readonly ok: true; readonly grants: readonly [RelayGrant, ...RelayGrant[]] } | RelayGrantRefused
 /** An endpoint pair approved at once: the grant from the source to the target, and the one back. */
 export type RelayGrantPairResult = { readonly ok: true; readonly grant: RelayGrant; readonly reverse: RelayGrant } | RelayGrantRefused
 /**
@@ -126,7 +131,13 @@ const validTerms = (role: RelayGrantRole, t: Partial<RelayGrantTerms>): boolean 
 }
 
 /** Terms as an owner gives them: valid, with the period in instants every host reads alike. */
-const validInput = (role: RelayGrantRole, t: Partial<RelayGrantTerms>): boolean => validTerms(role, t) && INSTANT.test(t.notBefore ?? '') && INSTANT.test(t.expiresAt ?? '')
+/**
+ * An instant as an owner gives it: ISO-8601 with `Z` or an offset, which the book also stores in that form, so no later
+ * than the end of UTC year 9999; past it `toISOString` writes six digits, which `confirm` would not take back (#1610 review).
+ */
+const instant = (value: unknown): value is string => typeof value === 'string' && INSTANT.test(value) && !Number.isNaN(Date.parse(value))
+  && INSTANT.test(new Date(value).toISOString())
+const validInput = (role: RelayGrantRole, t: Partial<RelayGrantTerms>): boolean => validTerms(role, t) && instant(t.notBefore) && instant(t.expiresAt)
 
 const validPairing = (value: unknown): value is RelayGrantPairing => value !== null && typeof value === 'object'
   && typeof (value as RelayGrantPairing).keyFp === 'string' && KEY_FP.test((value as RelayGrantPairing).keyFp) && time((value as RelayGrantPairing).pairedAt)
@@ -243,22 +254,46 @@ export class RelayGrants {
    * higher generation replaces the terms. A lower or equal generation is refused, and so is a revoked id.
    * @param input the relay's id and generation, this host's role, and the terms as this host's pairings name them
    */
-  confirm(input: RelayGrantTerms & { readonly id: string; readonly role: 'sender' | 'receiver'; readonly generation: number }, commit?: RelayGrantCommit): RelayGrantResult {
-    if (typeof input.id !== 'string' || !GRANT_ID.test(input.id) || (input.role !== 'sender' && input.role !== 'receiver')
-      || !Number.isSafeInteger(input.generation) || input.generation < 1 || !validInput(input.role, input)) return refuse('input')
-    const pinned = this.pin(input.role, input)
-    if (pinned === undefined) return refuse('unpaired')
+  confirm(input: RelayGrantConfirmation, commit?: RelayGrantCommit): RelayGrantResult {
+    const done = this.confirmAll([input], commit)
+    return done.ok ? { ok: true, grant: done.grants[0] } : done
+  }
+
+  /**
+   * Confirm grants in one step, all of them or none (#1477 3b-5): B confirms the grant to it and the one back as its owner
+   * accepts a pairing proposed through the relay (docs/design/1477-relay-first-contact.md §8). Each is checked as `confirm`
+   * checks one, and two of the same id are refused.
+   * @param inputs each grant as `confirm` takes it
+   */
+  confirmAll(inputs: readonly [RelayGrantConfirmation, ...RelayGrantConfirmation[]], commit?: RelayGrantCommit): RelayGrantsResult {
+    const pins: Record<string, RelayGrantPairing>[] = []
+    for (const input of inputs) {
+      if (typeof input.id !== 'string' || !GRANT_ID.test(input.id) || (input.role !== 'sender' && input.role !== 'receiver')
+        || !Number.isSafeInteger(input.generation) || input.generation < 1 || !validInput(input.role, input)) return refuse('input')
+      const pinned = this.pin(input.role, input)
+      if (pinned === undefined) return refuse('unpaired')
+      pins.push(pinned)
+    }
+    if (new Set(inputs.map(input => input.id)).size !== inputs.length) return refuse('input')
     const rows = this.list()
     if (rows === undefined) return refuse('unreadable')
-    const held = rows.find(row => row.id === input.id)
-    if (held !== undefined) {
+    let fresh = 0
+    for (const input of inputs) {
+      const held = rows.find(row => row.id === input.id)
+      if (held === undefined) { fresh += 1; continue }
       if (held.revokedAt !== null) return refuse('revoked')
       if (held.role !== input.role) return refuse('role')
       if (input.generation <= held.generation) return refuse('stale-generation')
       // The pairings a grant names never change: a higher generation that names others is not this grant.
       if (PAIRS_OF[input.role].some(field => held[field] !== input[field])) return refuse('input')
-    } else if (inForce(rows) >= RELAY_GRANTS_MAX) return refuse('full')
-    return this.put(rows, commit, { id: input.id, role: input.role, ...termsOf(input.role, input), pinned, generation: input.generation, review: this.review(), revokedAt: null })
+    }
+    if (inForce(rows) + fresh > RELAY_GRANTS_MAX) return refuse('full')
+    const review = this.review()
+    const grants = inputs.map((input, i): RelayGrant => ({
+      id: input.id, role: input.role, ...termsOf(input.role, input), pinned: pins[i]!, generation: input.generation, review, revokedAt: null,
+    })) as unknown as readonly [RelayGrant, ...RelayGrant[]]
+    const written = this.put(rows, commit, ...grants)
+    return written.ok ? { ok: true, grants } : written
   }
 
   /**
@@ -276,14 +311,14 @@ export class RelayGrants {
     if (held.role !== 'relay') return refuse('role')
     if (this.stateOf(held) === 'unpaired') return refuse('unpaired')
     // What the owner leaves out is kept as this host has read it all along: a period 0.8.13 wrote without a zone, or a year
-    // past 9999 the book wrote with six digits. Only what the owner gives this time must be an instant with a zone (#1583
-    // review, #1586 review).
+    // past 9999 that 0.8.14 to 0.8.16 wrote with six digits. Only what the owner gives this time must be an instant (#1583,
+    // #1586 and #1610 reviews).
     const kept = termsOf('relay', held)
     const terms: RelayGrantTerms = {
       ...kept, scope: change.scope ?? kept.scope, notBefore: change.notBefore ?? kept.notBefore, expiresAt: change.expiresAt ?? kept.expiresAt,
     }
     const given = [change.notBefore, change.expiresAt].filter(time => time !== undefined && time !== null)
-    if (!validTerms('relay', terms) || !given.every(time => typeof time === 'string' && INSTANT.test(time)) || held.generation >= Number.MAX_SAFE_INTEGER) return refuse('input')
+    if (!validTerms('relay', terms) || !given.every(time => instant(time)) || held.generation >= Number.MAX_SAFE_INTEGER) return refuse('input')
     // A change changes something, by value: one that leaves the terms as they are would only make the sender and the
     // receiver confirm again.
     const next = termsOf('relay', terms)

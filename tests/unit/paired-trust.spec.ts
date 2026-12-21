@@ -406,6 +406,22 @@ describe('#1477 3b-1a paired trust record — L7 A: the owner reviews a row writ
     expect(stored().review).toEqual({ by: 'browser-owner', at: new Date(AT).toISOString(), basis: 'offline' })
   })
 
+  it('3b-5: a review names the relay a pairing was first made through (`relay`); the book writes a pairing id there, and a review again keeps it', () => {
+    const { path, peers, trust } = book()
+    const RELAY = id(9)
+    expect(peers.add(input(2, { verifiedCallerUrls: [host(2)], review: { ...CONFIRMED, relay: 'relay-r' } }))).toEqual({ ok: false, reason: 'input' })
+    const row = input(1, { verifiedCallerUrls: [host(1)], review: { ...CONFIRMED, basis: 'offline', relay: RELAY } })
+    expect(peers.add(row).ok).toBe(true)
+    const stored = () => (JSON.parse(readFileSync(path, 'utf8')) as { peers: Record<string, unknown>[] }).peers[0]!
+    expect(stored().review).toEqual({ ...CONFIRMED, basis: 'offline', relay: RELAY })
+    expect(trust.lookupForPinnedKey(caller('zone-1', host(1))).state).toBe('active')
+    peers.review(row.id, { fingerprint: fp(row.publicKey), verifiedCallerUrls: [host(1)], basis: 'peer-host-ui' })
+    expect(stored().review).toEqual({ by: 'browser-owner', at: new Date(AT).toISOString(), basis: 'peer-host-ui', relay: RELAY })
+    // Reading takes any text there, so a row is never unreadable for it.
+    writeFileSync(path, JSON.stringify({ version: 1, peers: [{ ...stored(), review: { ...CONFIRMED, relay: 'r' } }] }))
+    expect(trust.lookupForPinnedKey(caller('zone-1', host(1))).state).toBe('active')
+  })
+
   it('3b-5: the book itself keeps the note rules when it writes: an invite code, too long, a line break, not text is refused, nothing written', () => {
     const { path, peers } = book()
     const row = input(1)

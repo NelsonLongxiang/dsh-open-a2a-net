@@ -5400,6 +5400,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       currentNetwork: pairNet.networkRead,
       writeNetwork: pairNet.networkWrite,
       pairedPeersPath,
+      relayGrantsPath: join(home, 'a2a', 'relay-grants.json'),
       fetchCard: async url => { const out = await client.fetchCardDetail(url); return out.ok ? out.card : undefined },
       peerFetch,
       linkCheck: linkCheckPeer,

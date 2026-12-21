@@ -15,7 +15,7 @@ A、B 两台主机互相连不上，各自都和 R 配过对、复核过；R 是
 ## 2. 前提与本片不做
 
 - R–A、R–B 两条配对有效，且在 R、A、B 上都复核过（`review` 存在）。R 打开 `originClaimPinnedKeys`，用钉选验 A 的签名。B 验 R 的本跳用的是 B–R 配对行的公钥，与这个开关无关（`src/relay-hop-check.ts` 的 `checkRelayHop`）；经中继的提出里，A 的签名用正文名片的公钥验（第 5 节），也不看这个开关。配对之后两端收经中继的业务，照 3b-3a 都要打开这个开关：B 收 A→B，A 收 B→A。
-- 每个经中继的面各有一个能力位，写在 B 的名片 `capabilities` 里。R 转发前核对应的那一个，不声明就回 409，与今天的 `relayHop` 同法（`src/faces/relay-forward.ts` 的 `declaresRelayHop`）：`direct` 看 `relayHop`（今天就有），`pair` 看 `relayPair`，`check` 看 `relayCheck`。
+- 每个经中继的面各有一个能力位，写在 B 的名片 `capabilities` 里。R 转发前核对应的那一个，不声明就回 409，与今天的 `relayHop` 同法（`src/faces/relay-forward.ts` 的 `declares`）：`direct` 看 `relayHop`（今天就有），`pair` 看 `relayPair`，`check` 看 `relayCheck`。
 - 本片不做：经中继的 CLI 请求方准入（经中继的请求拒 CLI 身份，照旧）、端到端加密、多跳、自动挑选中继。
 
 ## 3. 流程
@@ -191,6 +191,13 @@ B 按 `id` 找到自己发出的邀请，照今天核期限、是否用过和指
 - **A（提出时）**：依据是邀请本身。属主在 B 本机界面拿到邀请（`peer-host-ui`），或者从 B 的属主那里线下拿到（`offline`）。宿主核「名片公钥指纹 = 邀请指纹」；B 的地址也取自邀请（第 4.2 节），所以 A 这一行的指纹和地址都独立于 R。邀请如果是经 R 转来的，就不能当依据：属主要另外打进经独立渠道得到的完整指纹。
 - **B（接受时）**：属主在 A 本机界面读到 A 的指纹和地址（`peer-host-ui`），或者线下核对（`offline`），然后打进完整的 64 位十六进制指纹，宿主核它等于待定项公钥的指纹。接受页列出 A 的地址（`fromUrl` 的 origin），属主要明确确认（打进或勾选），像今天 `review-pair` 要填地址那样；确认的 origin 记进这一行的 `verifiedCallerUrls`（第 9 节）。
 
+实现（第 3 片，`src/faces/pair.ts` 的 `accept`）：
+
+- 带 `relay` 标记的待定项，属主照 `review-pair` 的写法给出依据：`basis`、完整 `fingerprint`、`addresses`，`note` 可选。宿主用 `reviewMismatch` 核指纹是待定项公钥的、每个地址是 `fromUrl` 的 origin（与 `review-pair` 核配对行同一条规则）。
+- 宿主再核 B–R 配对仍有效，用它的公钥重读待定项里的要约，然后先写配对行（`review.relay` 记 B–R 配对号），再经授权账本的 `confirmAll` 一步写下两条授权（第 8 节），审计一行。
+- 写不进授权，就撤回刚写的配对行（`unpair`，不留墓碑），待定项留着。
+- 这类待定项不收 `admit`（`admit-relay`），`verifyLink` 回 `unavailable`，到第 5 片体检经 R 为止。
+
 经中继首接只收 `peer-host-ui` 和 `offline` 两种依据，与 `PAIRED_REVIEW_BASES` 的注释（L7 A）一致：经中继的消息、缓存的名片都不算依据。两端的指纹和地址都由属主独立核过，所以 L7 A 对这两种依据的定义在经中继的行上照旧成立。`pairing-confirmation` 只留给直连配对。
 
 ### 7.2 留痕
@@ -262,7 +269,7 @@ review: {
 - 经中继的蓝图两半必须为空 op 列表：配对只写配对行，不改 `peers`、受众和画布，免得把连不上的地址写进 `peers`，引出发现取数。写法：
   - `verifyPairBlueprint` 加一个显式选项「两半须为空」，默认照今天「每半至少一个」。只有经中继那一支核过本跳之后，以及接受带 `relay` 标记的待定项时的复核（`src/faces/pair.ts` 接受处的 `verifyPairBlueprint`），才传这个选项；永远不从蓝图内容推断；
   - A 只在经中继提出时签空 op 的蓝图；
-  - 测试：直连提出两半为空，在花邀请之前回 404；经中继的提出带了 op，回 404；不带 `relay` 标记的待定项，接受时仍要每半至少一个 op。
+  - 测试：直连提出两半为空，在花邀请之前回 404；经中继的提出带了 op，回 404；不带 `relay` 标记的待定项，接受时仍要每半至少一个 op。直连提出两半为空在收件时就被拒，所以不会有不带标记、两半为空的待定项；接受处传的是 `relay !== undefined`，两个方向的错误各由一组测试拦住：直连接受的用例（带 op）和经中继接受的用例（两半为空）。
 - 任务与回执沿用 3b-3a、3b-3b：任务行记 `relayGrantId`、`targetPairId`、`peerKey`。结果由 R 发到它配对账本里 A 那一行的 `baseUrl`，R 并核受众在 A 的地址之中（今天的 `/result` 转发）。换中继或改走直连时，沿用 #57 的同任务对账。
 
 ## 10. 双向体检经 R

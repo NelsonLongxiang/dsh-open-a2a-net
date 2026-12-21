@@ -14,12 +14,15 @@ import { encodePublicKey, signCard } from '../../src/card.ts'
 import { pairOpsScopeRefusal, pairRefusalNext, registerPairFaces, type PairFaceDeps } from '../../src/faces/pair.ts'
 import { PAIR_TTL_MAX_MS, PAIR_VERSION, PAIR_WIRE_MAX, signPairBlueprint, type PairBlueprint, type PairOpInput, type SignedPairBlueprint } from '../../src/pair-blueprint.ts'
 import { hostKeyFingerprint, PAIR_RATE_PER_SOURCE, PENDING_PER_SOURCE_MAX, PENDING_TTL_MS, type PairInvite } from '../../src/pair-intake.ts'
+import { pairingIn } from '../../src/faces/relay-grant.ts'
 import { PairedPeers } from '../../src/paired-peers.ts'
+import { RelayGrants } from '../../src/relay-grants.ts'
 import { signOriginClaim } from '../../src/origin-claim.ts'
 import { signRelayHop } from '../../src/relay-hop.ts'
 import { readRelayOfferHeader, relayOfferHeader, signRelayOffer } from '../../src/relay-offer.ts'
 import { inviteIdOf, inviteProofOf, pairPendingHolds } from '../../src/relay-pair-proof.ts'
 import { OWNER_DELEGATE_HEADER } from '../../src/superagent/host/owner-delegate.ts'
+import { configureOwnerDelegates } from '../../src/superagent/host/owner-proof.ts'
 import type { NetworkSettings } from '../../src/superagent/host/staffing.ts'
 import type { A2aPeerCard } from '../../src/types.ts'
 
@@ -29,6 +32,7 @@ type Handler = (req: unknown, res: unknown) => void | Promise<void>
 
 const dirs: string[] = []
 afterEach(() => {
+  configureOwnerDelegates(undefined)
   while (dirs.length > 0) rmSync(dirs.pop()!, { recursive: true, force: true })
 })
 
@@ -57,6 +61,7 @@ function makeHost(opts: {
   cards?: Map<string, A2aPeerCard>
   peerRouter?: (url: string, init?: RequestInit) => Promise<Response>
   withConnection?: boolean
+  linkCheck?: PairFaceDeps['linkCheck']
 }): FakeHost {
   const dir = mkdtempSync(join(tmpdir(), `pair-face-${opts.team}-`))
   dirs.push(dir)
@@ -137,6 +142,8 @@ function makeHost(opts: {
       return { ok: true }
     },
     pairedPeersPath: pairedPath,
+    relayGrantsPath: join(dir, 'relay-grants.json'),
+    ...(opts.linkCheck !== undefined ? { linkCheck: opts.linkCheck } : {}),
     fetchCard: async url => {
       fetchedUrls.push(url)
       return opts.cards?.get(url)
@@ -741,12 +748,19 @@ describe('#1477 3b-5 §5 pair faces — a proposal through a relay', () => {
   /** B, with R paired and reviewed, and an invite B's owner issued. */
   async function setUp() {
     const clock = { at: NOW }
-    const hostB = makeHost({ team: 'beta', baseUrl: B_URL, now: () => clock.at })
+    const linkChecks: string[] = []
+    const hostB = makeHost({ team: 'beta', baseUrl: B_URL, now: () => clock.at, linkCheck: async url => { linkChecks.push(url); return {} } })
+    const audit: Array<Record<string, unknown>> = []
+    const auditing = { ok: true }
+    configureOwnerDelegates({
+      check: () => undefined as never,
+      audit: (who, _request, extra) => { if (!auditing.ok) return false; audit.push({ who: who.name, ...extra }); return true },
+    })
     const relay = keyPair(), a = keyPair()
     const review = { by: 'browser-owner' as const, at: iso(NOW), basis: 'pairing-confirmation' as const }
     expect(new PairedPeers(hostB.pairedPath, () => clock.at).add({ id: RELAY_PAIR, name: 'relay', baseUrl: R_URL, team: 'zone-r', publicKey: relay.publicKey, audiences: [R_URL], verifiedCallerUrls: [R_URL], review }).ok).toBe(true)
     const invite = (await hostB.call('/__dsh_a2a/pair', 'POST', { action: 'invite' }, { headers: ownerHeaders })).body.invite as PairInvite
-    return { clock, hostB, relay, a, invite }
+    return { clock, hostB, relay, a, invite, linkChecks, audit, auditing }
   }
   type SetUp = Awaited<ReturnType<typeof setUp>>
 
@@ -869,5 +883,94 @@ describe('#1477 3b-5 §5 pair faces — a proposal through a relay', () => {
     expect(direct).toMatchObject({ status: 404 })
     expect(s.hostB.logs.at(-1)).toMatch(/^WARN:a2a pair intake: blueprint refused \(ops\)/)
     expect((await send(s, sent)).body).toMatchObject({ ok: true, state: 'pending' })
+  })
+
+  /** B's owner accepts on A's full fingerprint and address, read on A's own interface or offline (§7.1). */
+  const accept = (s: SetUp, sent: { readonly pairId: string; readonly sourceKeyFp: string }, over: Record<string, unknown> = {}) =>
+    s.hostB.call('/__dsh_a2a/pair', 'POST', { action: 'accept', pairId: sent.pairId, basis: 'offline', fingerprint: sent.sourceKeyFp, addresses: [A_URL], ...over }, { headers: ownerHeaders })
+  const rows = (s: SetUp) => new PairedPeers(s.hostB.pairedPath, () => s.clock.at).list()!
+  const grantsOf = (s: SetUp) => new RelayGrants(join(s.hostB.dir, 'relay-grants.json'), pairingIn(new PairedPeers(s.hostB.pairedPath, () => s.clock.at)), () => s.clock.at)
+  const BACK = 'grant_00000000000000d4'
+
+  it('B\'s owner accepts on the fingerprint and address read independently: the pairing, then its two grants, audited', async () => {
+    const s = await setUp()
+    const sent = relayed(s)
+    expect((await send(s, sent)).status).toBe(200)
+    s.clock.at += 60_000
+    const res = await accept(s, sent, { note: 'read on host A itself, 12-21', verifyLink: true })
+    expect(res).toMatchObject({ status: 200, body: {
+      ok: true, pairId: sent.pairId, state: 'accepted', applied: [],
+      peer: {
+        id: sent.pairId, baseUrl: A_URL, audiences: [A_URL], publicKey: s.a.publicKey, verifiedCallerUrls: [A_URL],
+        review: { by: 'browser-owner', at: iso(NOW + 60_000), basis: 'offline', note: 'read on host A itself, 12-21', relay: RELAY_PAIR },
+      },
+      grants: [
+        { id: GRANT, role: 'receiver', relayPairId: RELAY_PAIR, sourcePairId: sent.pairId, generation: 1, scope: ['direct', 'pair'] },
+        { id: BACK, role: 'sender', relayPairId: RELAY_PAIR, targetPairId: sent.pairId, generation: 1, scope: ['direct', 'pair'] },
+      ],
+      // §10: a peer reached only through R is checked through it from slice 5 on.
+      linkCheck: { ok: false, status: 'unavailable', reasons: ['link-check-unavailable'] },
+    } })
+    expect(s.linkChecks).toEqual([])
+    expect([grantsOf(s).lookup(GRANT).state, grantsOf(s).lookup(BACK).state]).toEqual(['active', 'active'])
+    expect(s.audit.map(line => [line.who, line.action, line.target, line.generation, line.pairings])).toEqual([
+      ['browser-owner', 'relay-grant.confirm', `${GRANT} ${BACK}`, '1 1', [RELAY_PAIR, sent.pairId]],
+    ])
+    expect(s.hostB.logs).toContain(`INFO:a2a pair: accepted ${sent.pairId} from ${A_URL} through ${RELAY_PAIR} with grants ${GRANT} and ${BACK} and applied local half`)
+    expect(await pending(s)).toEqual([])
+    // A's retry now reads paired.
+    const again = await send(s, relayed(s))
+    expect(again.body).toMatchObject({ ok: true, pairId: sent.pairId, state: 'paired' })
+  })
+
+  it('refuses to accept without the owner\'s own check of A, or with admit; nothing is written and the proposal stays', async () => {
+    const s = await setUp()
+    const sent = relayed(s)
+    await send(s, sent)
+    for (const [over, status, code] of [
+      [{ basis: undefined }, 400, 'review-basis'],
+      [{ basis: 'pairing-confirmation' }, 400, 'review-basis'],
+      [{ fingerprint: undefined }, 400, 'review-fingerprint'],
+      [{ fingerprint: hostKeyFingerprint(s.relay.publicKey) }, 409, 'review-fingerprint'],
+      [{ addresses: [R_URL] }, 409, 'review-address'],
+      [{ note: '0123456789abcdef0123456789abcdef' }, 400, 'review-note'],
+      [{ admit: { canvas: 'beta', member: 'alpha' } }, 409, 'admit-relay'],
+    ] as const) {
+      const res = await accept(s, sent, over)
+      expect([res.status, res.body.code], JSON.stringify(over)).toEqual([status, code])
+    }
+    expect(await pending(s)).toEqual([sent.pairId])
+    expect(rows(s).map(row => row.id)).toEqual([RELAY_PAIR])
+    expect(existsSync(join(s.hostB.dir, 'relay-grants.json'))).toBe(false)
+    expect(s.audit).toEqual([])
+    // R's pairing undone since: its offer no longer reads here.
+    expect(new PairedPeers(s.hostB.pairedPath, () => s.clock.at).revoke(RELAY_PAIR).ok).toBe(true)
+    expect(await accept(s, sent)).toMatchObject({ status: 409, body: { code: 'relay-offer' } })
+    expect(await pending(s)).toEqual([sent.pairId])
+  })
+
+  it('when its grants cannot be confirmed, the pairing is withdrawn and the proposal stays pending', async () => {
+    const s = await setUp()
+    const sent = relayed(s)
+    await send(s, sent)
+    const grantsPath = join(s.hostB.dir, 'relay-grants.json')
+    writeFileSync(grantsPath, '{corrupt')
+    expect(await accept(s, sent)).toMatchObject({ status: 503, body: { code: 'relay-grants', error: 'relay grants refused: unreadable' } })
+    expect(rows(s).map(row => row.id)).toEqual([RELAY_PAIR])
+    rmSync(grantsPath)
+    s.auditing.ok = false
+    expect(await accept(s, sent)).toMatchObject({ status: 503, body: { code: 'relay-grants', error: 'relay grants refused: audit' } })
+    expect(rows(s).map(row => row.id)).toEqual([RELAY_PAIR])
+    expect(existsSync(grantsPath)).toBe(false)
+    s.auditing.ok = true
+    // The grant back already held here at the generation offered.
+    const other = keyPair()
+    expect(new PairedPeers(s.hostB.pairedPath, () => s.clock.at).add({ id: 'pair_00000000000000f9', name: 'other', baseUrl: 'http://other.test:3', team: 'zone-o', publicKey: other.publicKey, audiences: [] }).ok).toBe(true)
+    expect(grantsOf(s).confirm({ id: BACK, role: 'sender', generation: 1, relayPairId: RELAY_PAIR, targetPairId: 'pair_00000000000000f9', scope: ['direct'], notBefore: iso(NOW), expiresAt: iso(NOW + DAY) }).ok).toBe(true)
+    expect(await accept(s, sent)).toMatchObject({ status: 409, body: { code: 'relay-grants', error: 'relay grants refused: stale-generation' } })
+    expect(rows(s).map(row => row.id)).toEqual([RELAY_PAIR, 'pair_00000000000000f9'])
+    expect(grantsOf(s).lookup(GRANT)).toEqual({ state: 'none' })
+    expect(await pending(s)).toEqual([sent.pairId])
+    expect(s.hostB.logs.filter(line => line.includes('stays paired'))).toEqual([])
   })
 })
