@@ -9,9 +9,67 @@
 
 本节在发版前由发版 PR 补全；有不能漏的升级注意时先记在这里。
 
-### 升级注意（先记）
+## 0.8.16（正式版，发布为 GitHub Release）
 
-- **补正 0.8.15 的中继说明（#1593 评审）**：中继入口 `POST /a2a/relay/<grantId>/direct` 不核本机的 `X-API-Key`，把关的是本机属主批准的 relay 授权和 A 的钉选签名；设了 `apiKey` 的节点，批准 relay 授权前请知悉。这个入口在核授权之前，限速超了回 429，正文超大回 413，正文读不出回 400，这几种应答都不转发，也不透露授权与配对；之后各步的拒绝都回同一个 404。有 sender 授权时，属主对账后的请求恢复仍直连 B：B 只能经中继到达时，恢复在读 B 名片一步就停下，不会绕过中继投递。
+- 发布方式：同 0.8.15，只发 GitHub Release，包括附注标签、说明和 `npm pack` 的 tgz 附件，不发 npm。npm 上 `latest` 是 0.8.12，`preview` 是 0.8.10-hotfix.8。
+- 截点与发布：
+  - 发版 PR 以分支名 `next/0.8` 为基线。
+  - 合入后，在合并提交上打附注标签 `v0.8.16`，在该提交的干净检出上 `npm pack`，tgz 作为 Release 附件，Release 标为 Latest。
+  - tgz 的字节数、SHA-256 与 SHA-1 写在 Release 页面上。
+- 范围：`v0.8.15`（`21f6b8b9`）之后合入 `next/0.8` 的 9 个 PR，用 `git log --first-parent v0.8.15..<截点>` 逐个核对。
+- 本次发布不含节点装版。
+
+### 升级注意
+
+- **补正 0.8.15 的中继说明（#1593 评审）**：中继入口 `POST /a2a/relay/<grantId>/direct` 不核本机的 `X-API-Key`，把关的是本机属主批准的 relay 授权和 A 的钉选签名；设了 `apiKey` 的节点，批准 relay 授权前请知悉。这个入口在核授权之前，限速超了回 429，正文超大回 413，正文读不出回 400，这几种应答都不转发，也不透露授权与配对；之后的拒绝都回同一个 404；A 的签名验过之后还有两种应答：B 的名片没声明 `relayHop` 回 409 `relay-capability-missing`，B 没给完整应答回 502 `relay-unreachable`。有 sender 授权时，属主对账后的请求恢复仍直连 B：B 只能经中继到达时，恢复在读 B 名片一步就停下，不会绕过中继投递。
+- **新路由 `POST /a2a/relay/<grantId>/result`（#1477 3b-3b-ii-d-2）**：本机当中继、批准过 relay 授权时，把 B 签给 A 的最终结果转到 A 的 `/a2a/relay-result`，应答原样交回。不核本机 `X-API-Key`，把关的是 relay 授权、为 B 钉下的公钥和受众；授权、配对、签名或受众不成立都回同一个 404（限速 429、正文超 64 KiB 的 413、读不出正文的 400 在前），A 没给完整应答回 502。`/__dsh_a2a/state` 多 `relayResultsForwarded` 和按原因分项的 `relayResultsForwardRefused`。中继转发（请求与结果）改走宿主的 `peerFetch`：本机隔离时什么也不转出去。以前 B 的名片不在缓存里时，请求转发停在读名片一步（409）；在缓存里时，隔离的中继照样转出去。
+- **B 的结果经中继发回（#1477 3b-3b-ii-d-3）**：本机属主确认过 receiver 授权时，B 在主路径上经中继收下、调用方已验明（`origin-claim`）的任务，最终结果由回执外发箱经同一中继发回 A：B 的节点钥签给 A 的地址，发到中继的 `/a2a/relay/<grantId>/result`。不再要 A 在本机的种子对端或委托名单里，也不直连读 A 的名片。不结清的回执、经中继的跨主机交接和没验明调用方的任务照旧走对端通道。回执外发箱多五个码：授权或中继的配对不在了记 `RECEIPT_RELAY_GRANT`，拒收记 `RECEIPT_RELAY_REFUSED`，A 已收下另一份结果记 `RECEIPT_RELAY_CONFLICT`，这三种停下；限速记 `RECEIPT_RELAY_BUSY`，中继或 A 没给应答记 `RECEIPT_RELAY_UNREACHABLE`，这两种按退避重试。先把中继节点升到本版，再升接收方：B 先升而中继还是 0.8.15 时，中继没有结果入口，B 的最终结果记 `RECEIPT_RELAY_REFUSED` 停下，中继升级后也不会再发。替本机 CLI 经中继转发过任务的发送方，也要先于接收方升级：A 还是 0.8.15 时，这类任务行不记授权（#1594），A 的结果入口回 404，B 记 `RECEIPT_RELAY_REFUSED` 停下，A 升级后也不会再发。主路径上发出的任务不受影响。降级到旧版时，入站行上的授权号在载入时丢掉，这些最终结果改走对端通道，先过通道的核对：A 不在本机的种子对端或委托名单里时停下（`RECEIPT_AUTHORITY_CHANGED`），读不到 A 的名片时等着；已经经中继投递过、结果不明的只做对账，查不到就等到 23 小时的窗口结束。
+- **回执外发箱（#1598、#1601）**：从没发出过就停下的回执记录（通道还未解析，核对拒绝或 23 小时窗口结束），重启后不再让整个外发箱判为损坏。报过 `receipt outbox is corrupt`、或有任务的 `receiptRecovery.state` 为 `corrupt` 的节点，升级后每次载入都按当前规则重核盘上剩下的记录，核过就恢复，自动补发和新回执照常。被拒的那条和它之后的记录，已在旧版写账本时丢掉，找不回；对应的任务显示 `receiptRecovery: legacy-unknown`，接收会话会收到一次「回执送不出」的提示，要按原 task 核账（`docs/ops/0.8.1-upgrade-check.md`）。降到旧版时，旧版仍按损坏标记判损坏，并在写账本时再丢掉被拒那条之后的记录；再升回来，按剩下的记录重核恢复。
+- **成员执行槽（#1603）**：因 #1602 一直占着的槽，升级重启时放开：已经回报过的派单按重启结清并停放，最后一次回报照旧；还没回报的派单按宿主重启结束，带恢复说明再派一次；同一成员停放的单子收到新输入时回来。升级后不再新出这种占槽。
+
+### 新增
+
+- #1595（#1477 3b-3b-ii-d-2）：中继 R 的结果入口 `POST /a2a/relay/<grantId>/result`。在本机属主批准的 relay 授权下（在期限内、作用面含 `direct`、A 与 B 的配对都在），R 用为 B 钉下的公钥验 B 签给 A 的最终结果，核受众是 A 在本机配对里的地址，再把正文和三个结果头经宿主唯一的对外出口 `peerFetch` 转给 A 的 `/a2a/relay-result`，A 的应答原样交回。拒绝回同一个不透明 404，A 没给完整应答回 502；`/__dsh_a2a/state` 另计 `relayResultsForwarded`、`relayResultsForwardRefused`。
+- #1596（#1477 3b-3b-ii-d-3）：接收方 B 把经中继收下的任务的最终结果经同一中继发回 A。B 在主路径上收下经中继的请求时，入站任务行记下授权号；回执外发箱投递调用方已验明的任务的最终结果时，用 B 的节点钥为 A 的地址签名，发到中继的 `/a2a/relay/<grantId>/result`。由授权和中继的配对把关，不要求 A 在本机的种子对端里，也不直连读 A 的名片，B 连不到 A 时 A 也能结清。中继的应答按 `docs/design/1477-relay-back.md` §5 记：429、5xx 和没有应答按退避重试，结果不明之后的 404 仍记结果不明。
+- #1599（#1477 ii-e，L8 A）：接收方 B 的属主关掉钉选开关 `originClaimPinnedKeys` 时，经中继来、还没收进会话的请求一律拒，答复与核对失败相同（`reason: relay-hop`），计进 `relayHopRefused.unpinned`。开关读两次：业务准入的末尾一次，收进会话的那一步再一次，所以等冷会话唤醒、跨主机交接、请求恢复途中翻转的也会拒；拒时放开幂等占的任务号，开关开回后同一任务可重发。关掉的那一刻，B 把还没结的经中继任务（主路径上收下、行上记着授权号的入站任务）写进 `a2a/relay-rollback.json`，状态面 `relayRollback` 给出时间和件数；这些任务照进入时的判定做完，结果照旧经 R 回 A。已知限制见下。B 核对经中继的请求时，拒绝只计数，不再逐条记 warn。
+
+### 修复
+
+- #1594（#1477 3b-3b-ii-d-1）：替本机 CLI 转发的任务经中继发出时，任务行和主路径一样记下授权、B 的配对和为 B 钉下的公钥，B 的结果经中继回来时 A 的结果入口据此核对。以前这类任务的结果会被入口拒收（#1592 评审应改 1）。
+- #1597（#1596 评审）：结果不明之后中继回 429，仍记结果不明，之后的 404 不会被记成拒收；B 没验明调用方的经中继任务，结果照旧走对端通道，B 的回执外发箱重启后照常恢复。设计补写升级次序（先升中继）和另外四处记入站行的地方。
+- #1598（#1597 评审）：回执外发箱里通道还未解析的记录，在投递前就停下（核对拒绝，或 23 小时窗口结束）时，重启后整个外发箱会被判为损坏，自动补发全部停下。现在这类从没发出过的记录照常恢复。0.8.1 起各版都有这个问题；已经判过损坏的节点见升级注意。
+- #1601（#1600，#1598 评审应改 2）：回执外发箱载入时只要判过一次损坏，就永久停用：自动补发停下，新回执也预留不了；被拒那条和它之后的记录，还会在下一次写账本时从盘上丢掉。现在判损坏时，外发箱照读到的样子写回，每次载入都按当前规则重新核，核过就恢复。没有任务行的项、任务号不是字符串的项，以及本身不是数组或超过上限的外发箱，仍在第一次写账本时去掉。损坏标记照旧写出，旧版读到它仍判损坏。
+- #1603（#1602）：超级助理把单子消息送进空闲的成员会话时，DSH 在送达调用里就开了回合、认领了消息，宿主这时还没登记消息属于哪个执行号。这个回合结束时对不上执行号，单子停在 `waiting`、`blocked` 或没回报时，成员唯一的执行槽就一直占着，直到成员结单或宿主重启。现在会话送达方在交出消息之前就报出消息号，宿主当即登记；执行器派单和团队宿主转来的工作都这样。
+- #1604（#1603 评审）：送达方报出消息号后，送达又失败（拒收或抛错）时，宿主撤掉会话还没认领的那条登记。之前这条登记会一直留着，下一个回合紧接着开始时，压住这个执行号回合的结束，单子又占着成员的执行槽。
+
+### 已知限制
+
+- 开关 `originClaimPinnedKeys` 开着时，钉选验过的已配对主机若在本机缓存里没有未过期的名片，宿主用配对记录拼一张不签名的身份卡。要签名名片的面（如画布写入）用不上它，这类请求仍要本机缓存里有对方的名片（#1580）。
+- 升级前已经被归档掉子单的分单父单不会自动恢复，仍停在未结。被归档的子单可以在 `<team>/archive/state-<日>.jsonl` 里读回（#1505）。
+- `run_code` 程序里，`${…}` 中出现反引号（嵌套模板串，或那里的字符串、正则、注释里的反引号）时，后面的模板串仍会配错；`${…}` 里写的字符串不单独读出，它拼出的调用单独出卡。两者都是多出卡的方向（#1513）。
+- `skip`、`defer` 策略下，成员的唤醒若又被挂起，挂起期间健康只报 `member-wake-held`；内存回落、守卫再查时才再报 `heap-expansion` 拒绝（#1524）。
+- 路由席到保留期满还没整合的拆分冲突，仍随父单归档离开，冲突记录不进归档；在这之前团队健康一直报着它（#1510 第 3 项，#1534）。拆分清理时子单停不下来、它的请求又已离开时，这条清理会一直留着；手动停掉那个子单，下一次归档就会收掉（#1514 评审）。
+- 卸载期间到达的路由找不到这名成员。助理的 `session prompt` 对已卸载成员回「未加载」，同伴消息被拒，都不会唤醒它（#1488 已知限制）。
+- 一轮派单里有多名成员拒收同一张工单时，只记最后一名：之前拒收的成员不算它手上的工作，仍可能赶在团队重试之前被空闲卸载（#1569 评审 N2）。
+- 各子单声明不一致、没有整合而正式结果已经结算的拆分，声明仍留在交付账本里，等保留期归档拆分才离开；保留期关着时一直占着待定名额（#1550 PE3）。
+- 宿主读不到承办队列的成员（远端成员、Pi 成员、已卸载的成员）仍按认领放行压住的输入：认领对不上的，之后的输入照旧压着（#1565）。
+- 席位处在维护阶段时（属主发 `/compact`，或席位加载时初始化），宿主读到它空闲，这期间到达的每条输入各发一张卡，不合成一张。维护结束后席位照常按顺序取走，输入不丢也不卡（#1577 复评应改）。
+- `a2a-net serve` 缺运行时包时打印的安装行是 `npm i @nelsonlongxiang/dsh-open-a2a-net@0.8.16 …`，npm 上没有这个版本：把第一个包换成 Release 的 tgz 路径，其余照抄。
+- 宿主重启后，远端会话成员和 Pi 席位上保留的运行中派单也按回合结束结清（#1591）。它们的回合跑在自己的主机上，本机重启时可能还没跑完：这时让出的执行槽可能先派给别的单，卡片排进或插进那个还在跑的回合；之后迟到的回合结束被忽略，不丢单（#1591 评审 A1）。
+- 中继：不结清的回执（`acknowledged`、`progress`、带 `question` 的 `attention`）、经中继的跨主机交接、经中继发到 B 上 CLI 信箱的任务和 B 没验明调用方的任务，B 的结果仍走对端通道，B 连不到 A 时送不到。授权在 B 收下任务后被撤销或过期时，这个任务的结果停在 B 的回执外发箱里，等属主处理。读名片、按任务号查结果等其他请求仍直连 B（`docs/design/1477-relay-back.md` §8，`docs/design/1477-relay-send.md` §6）。
+- 钉选开关关掉时（#1599）：经中继收进 CLI 信箱、跨主机交接和请求恢复的在办任务不进 `relay-rollback.json` 的清单；A 自己拼的经中继同步请求（`wait` 不为 `false`）在等冷会话唤醒途中开关翻转时，可能照样收进会话，也不进清单（`docs/design/1477-relay-back.md` §10、`docs/design/1477-wire-options.md` §8）。清单只在热更新把开关改成关时写；改启动配置后重启关掉的，不写清单，`relayRollback` 为 null。
+
+### 本版全部 PR（新到旧，共 9 个）
+
+- fix(superagent): a delivery that fails after reporting its id leaves no binding behind (#1603 review) [#1604](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1604)
+- fix(superagent): bind a run's message before an idle session takes it in (#1602) [#1603](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1603)
+- feat(relay): pinned keys turned off: refuse relayed requests at admission, list relayed tasks still open (#1477 ii-e) [#1599](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1599)
+- fix(task-ledger): a refused receipt outbox stays whole on disk, and every load checks it again (#1600) [#1601](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1601)
+- fix(receipt-outbox): a record never sent on an unresolved lane restores after it stops (#1597 review) [#1598](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1598)
+- fix(relay): keep the unknown after a busy relay; relay only proven callers' results (#1596 review) [#1597](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1597)
+- feat(relay): B sends its final result back to A through the relay (#1477 3b-3b-ii-d-3) [#1596](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1596)
+- feat(relay): the relay carries B's signed result to A under its owner's grant (#1477 3b-3b-ii-d-2) [#1595](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1595)
+- fix(relay): a CLI forward sent through the relay keeps the relay facts on its row (#1477 3b-3b-ii-d-1) [#1594](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1594)
 
 ## 0.8.15（正式版，发布为 GitHub Release）
 
