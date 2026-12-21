@@ -185,7 +185,7 @@ export function pairRefusalNext(code: string): string {
     case 'review-fingerprint':
       return 'pass the peer\'s full 64-hex key fingerprint as read on the peer host itself; it must be the key this pairing pinned (GET /__dsh_a2a/pair lists each one)'
     case 'review-note':
-      return 'pass note as 1 to 200 characters of plain text saying where your basis came from (whose interface, when), with the invite code left out; or leave note out'
+      return 'pass note as 1 to 200 characters of plain text giving the details of your basis (whose interface, when), with the invite code left out; or leave note out'
     case 'review-address':
       return 'pass 1 to 8 root origins (scheme://host[:port]) that this pairing already holds as its address or an audience'
     case 'link-check-unavailable':

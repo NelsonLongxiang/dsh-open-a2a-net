@@ -107,6 +107,21 @@ describe('#1477 3b-2 the relay grants entry', () => {
     expect((await call('GET', OWNER)).body).toMatchObject({ ok: true, grants: [{ id: grant.id, generation: 2, state: 'revoked' }] })
   })
 
+  it('3b-5: the relay approves an endpoint pair at once: the grant and the one back, audited once, each naming the other', async () => {
+    const { call, audit } = host()
+    const approved = await call('POST', OWNER, { action: 'approve-pair', sourcePairId: pair(1), targetPairId: pair(2), scope: ['direct', 'pair'], expiresAt: period.expiresAt })
+    expect(approved.status).toBe(200)
+    const grant = approved.body.grant as { id: string }, reverse = approved.body.reverse as { id: string }
+    expect(approved.body).toMatchObject({
+      ok: true,
+      grant: { role: 'relay', generation: 1, sourcePairId: pair(1), targetPairId: pair(2), reverseId: reverse.id, scope: ['direct', 'pair'] },
+      reverse: { role: 'relay', generation: 1, sourcePairId: pair(2), targetPairId: pair(1), reverseId: grant.id, scope: ['direct', 'pair'] },
+    })
+    expect(audit.map(line => [line.who, line.action, line.target])).toEqual([['browser-owner', 'relay-grant.approve-pair', undefined]])
+    expect((await call('GET', OWNER)).body).toMatchObject({ ok: true, grants: [{ id: grant.id, state: 'active' }, { id: reverse.id, state: 'active' }] })
+    expect(await call('POST', OWNER, { action: 'approve-pair', sourcePairId: pair(1), targetPairId: pair(1), scope: ['direct'], expiresAt: period.expiresAt })).toMatchObject({ status: 400, body: { ok: false, code: 'input' } })
+  })
+
   it('a grant holds only while the pairings it pins stand: paired again under the same id, by the same key a day later or by another key, it reads unpaired', async () => {
     const { call, paired, pairedPeersPath } = host()
     const approve = async (target: number) =>

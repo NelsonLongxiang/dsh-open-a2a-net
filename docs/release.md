@@ -9,7 +9,7 @@
 
 本节在发版前由发版 PR 补全；有不能漏的升级注意时先记在这里。
 
-- **回退注意（#1607，#1477 3b-5 第 1 片）**：从本版起，中继授权的 `approve`、`confirm`、`change` 收 `pair`、`check` 两个作用面，但只有 `direct` 开了面，另两个随 3b-5 后几片开。账本里只要有一行带 `pair` 或 `check`（撤销留下的墓碑也算），回退到本版之前的版本，整本就读作 unreadable：本机中继全停，授权面连 `revoke` 也拒。要回退时，先停服务，把 `<dsh-home>/a2a/relay-grants.json` 移到别处留档，再回退；旧版本读到没有账本，就当空账本。之后由 R 的属主只选 `direct` 重批，两端确认新的一对（`docs/design/1477-relay-first-contact.md` §12）。对端还是旧版时，批准只选 `direct`，因为旧版的 `confirm` 只收 `direct`。改作用面会让代次加一，两端都要确认新代次。
+- **回退注意（#1607，#1477 3b-5 第 1 片）**：从本版起，中继授权的 `approve`、`confirm`、`change` 收 `pair`、`check` 两个作用面，但只有 `direct` 开了面，另两个随 3b-5 后几片开。账本里只要有一行带 `pair` 或 `check`（撤销留下的墓碑也算），回退到本版之前的版本，整本就读作 unreadable：这台主机不再经中继收发（作为 A，发给 B 的请求改走直连），授权面连 `revoke` 也拒。要回退时，先停服务，把 `<dsh-home>/a2a/relay-grants.json` 移到别处留档，再回退；旧版本读到没有账本，就当空账本。没回退的各端先撤销这条路上的旧授权行：A 选路取账本里第一条有效的 sender 行，旧行排在前面，会一直被选中。之后由 R 的属主只选 `direct` 重批，两端确认新的一对（`docs/design/1477-relay-first-contact.md` §12）。对端还是旧版时，批准只选 `direct`，因为旧版的 `confirm` 只收 `direct`。改作用面会让代次加一，两端都要确认新代次。
 
 ## 0.8.16（正式版，发布为 GitHub Release）
 

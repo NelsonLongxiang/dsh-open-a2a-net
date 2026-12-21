@@ -421,6 +421,20 @@ describe('#1477 3b-1a paired trust record — L7 A: the owner reviews a row writ
     expect(peers.review(row.id, { ...review, note: '\u{1F642}'.repeat(200) }).ok).toBe(true)
   })
 
+  it('3b-5: reading takes any text as a note, even one the book would not write now, so a note never makes the book unreadable', () => {
+    const { path, trust } = book()
+    const publicKey = key()
+    const row = {
+      id: id(1), name: 'peer-1', baseUrl: host(1), team: 'zone-1', publicKey,
+      fingerprint: canvasOwnerFingerprint(publicKey), audiences: [host(1)], pairedAt: '2026-12-19T00:00:00.000Z', revokedAt: null,
+      verifiedCallerUrls: [host(1)],
+    }
+    for (const note of ['a\u2028b', 'right\u202eleft', 'invite ' + 'ab'.repeat(16), 'x'.repeat(300), '']) {
+      writeFileSync(path, JSON.stringify({ version: 1, peers: [{ ...row, review: { by: 'browser-owner', at: '2026-12-19T00:00:00.000Z', basis: 'offline', note } }] }))
+      expect(trust.lookupForPinnedKey(caller('zone-1', host(1))).state, JSON.stringify(note)).toBe('active')
+    }
+  })
+
   it('L7-e: an unreviewed row is listed, revoked and unpaired as before, and a tombstone is not reviewed', () => {
     const { peers, trust } = book()
     const first = input(1), second = input(2)

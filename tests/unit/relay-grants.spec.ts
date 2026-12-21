@@ -72,6 +72,37 @@ describe('#1477 3b-2 relay grants', () => {
     expect(second.ok && second.grant.id !== grant!.id).toBe(true)
   })
 
+  it('3b-5: the relay approves an endpoint pair at once: the grant and the one back, on the same terms, each naming the other; each then changes and is revoked on its own', () => {
+    const { grants, path } = book()
+    const approved = grants.approvePair({ ...relayTerms, scope: ['direct', 'pair'], extra: 'dropped' } as RelayGrantTerms)
+    if (!approved.ok) throw new Error(approved.reason)
+    const { grant, reverse } = approved
+    const id = expect.stringMatching(/^grant_[0-9a-f]{16}$/) as unknown as string
+    const common = { role: 'relay', pinned: pinnedOf(pair(1), pair(2)), scope: ['direct', 'pair'], ...period, generation: 1, review: REVIEW, revokedAt: null }
+    expect(grant).toEqual({ id, sourcePairId: pair(1), targetPairId: pair(2), reverseId: reverse.id, ...common })
+    expect(reverse).toEqual({ id, sourcePairId: pair(2), targetPairId: pair(1), reverseId: grant.id, ...common })
+    expect(grant.id).not.toBe(reverse.id)
+    expect(stored(path)).toEqual({ version: 1, grants: [grant, reverse] })
+    const changed = grants.change(grant.id, { scope: ['direct'] })
+    expect(changed.ok && changed.grant).toEqual({ ...grant, scope: ['direct'], generation: 2 })
+    expect(grants.revoke(reverse.id).ok).toBe(true)
+    expect(grants.lookup(reverse.id)).toEqual({ state: 'revoked', grant: { ...reverse, revokedAt: new Date(AT).toISOString() } })
+    expect(grants.lookup(grant.id)).toEqual({ state: 'active', grant: { ...grant, scope: ['direct'], generation: 2 } })
+  })
+
+  it('3b-5: a pair is refused where a single grant would be, and takes two places in force; a refusal writes nothing', () => {
+    expect(book(id => id !== pair(2)).grants.approvePair(relayTerms)).toEqual({ ok: false, reason: 'unpaired' })
+    const { grants, path } = book()
+    expect(grants.approvePair({ ...relayTerms, targetPairId: pair(1) })).toEqual({ ok: false, reason: 'input' })
+    mkdirSync(join(path, '..'), { recursive: true })
+    const rows = Array.from({ length: RELAY_GRANTS_MAX - 1 }, (_, n) => receiverRow('grant_' + n.toString(16).padStart(16, '0')))
+    writeFileSync(path, JSON.stringify({ version: 1, grants: rows }))
+    const before = readFileSync(path, 'utf8')
+    expect(grants.approvePair(relayTerms)).toEqual({ ok: false, reason: 'full' })
+    expect(readFileSync(path, 'utf8')).toBe(before)
+    expect(grants.approve(relayTerms).ok).toBe(true)
+  })
+
   it('terms name exactly the two other hosts by distinct pairings, a known face once, and a forward period with a zone', () => {
     const { grants, path } = book()
     for (const bad of [

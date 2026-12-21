@@ -6,17 +6,21 @@
  * and hands B's answer back. R vouches for nothing to B: B checks A's signature under its own pinned key (C-min §4.3
  * item 1). Every refusal about R's records or A's identity is the same opaque 404, after the rate per address, so a
  * caller cannot learn which grants or pairings R holds (item 3).
+ * #1477 3b-5 (docs/design/1477-relay-first-contact.md §4.3, §8): `GET /a2a/relay/offers`, a request to R itself, lists to a
+ * host R is paired with the grant pairs R relays with that host at one end, each signed as an offer (src/relay-offer.ts).
  * @module @nelsonlongxiang/dsh-open-a2a-net/faces/relay-forward
  */
-import type { KeyObject } from 'node:crypto'
+import { createPublicKey, type KeyObject } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Context } from '@deepseek-ai/cordis'
 import type WebServer from '@deepseek-ai/dsh-host-webserver'
+import { encodePublicKey } from '../card.ts'
 import { originOf, pathOf } from '../origin-claim.ts'
-import { PairRateLimit } from '../pair-intake.ts'
+import { hostKeyFingerprint, PairRateLimit } from '../pair-intake.ts'
 import { PairedPeers, type PairedPeer } from '../paired-peers.ts'
 import type { PinnedVerdict, PinnedVerifyInput } from '../pinned-verify.ts'
-import { RelayGrants } from '../relay-grants.ts'
+import { RelayGrants, type RelayGrant } from '../relay-grants.ts'
+import { relayOfferGrant, signRelayOffer, type RelayOffer } from '../relay-offer.ts'
 import { signRelayHop } from '../relay-hop.ts'
 import { RELAY_RESULT_AUD_HEADER, RELAY_RESULT_MAX_BYTES, RELAY_RESULT_PATH, RELAY_RESULT_SIG_HEADER, RELAY_RESULT_TS_HEADER, readRelayResult, verifyRelayResult } from '../relay-result.ts'
 import { MAX_ROUTE_BODY_BYTES } from '../transport-caps.ts'
@@ -26,6 +30,8 @@ import { registerFace } from './route-policy.ts'
 
 /** The mount: `/a2a/relay/<grantId>/<face>`. */
 export const RELAY_FORWARD_PATH = '/a2a/relay'
+/** R's offers to a host it is paired with (#1477 3b-5). */
+export const RELAY_OFFERS_PATH = '/a2a/relay/offers'
 /** Requests taken in per sliding minute: from one address, and in all (as `/a2a/relay-result`). */
 export const RELAY_FORWARD_RATE = { perSource: 60, total: 240 } as const
 /** The time B has to answer: the budget a direct send has (`src/a2a-client.ts`). */
@@ -75,8 +81,10 @@ export interface RelayForwardFaceDeps {
   readonly verifyClaim: (input: PinnedVerifyInput) => PinnedVerdict
   /** B's card, from the cache or fetched; undefined when it cannot be had. */
   readonly card: (baseUrl: string) => Promise<unknown>
-  /** This host's node key: R signs the hop with it. */
+  /** This host's node key: R signs the hop and its offers with it. */
   readonly privateKey: KeyObject
+  /** This host's own addresses: a request to R itself (its offers) is signed for one of them. */
+  readonly audiences: () => readonly string[]
   /** Send the request to B within the budget; `unreachable` when no whole answer comes back in time. */
   readonly send?: (request: RelayForwardSend) => Promise<RelayForwardAnswer | 'unreachable'>
   /** The host's only way out to peers (`peerFetch`: nothing leaves an isolated host); the sender goes through it. */
@@ -138,9 +146,11 @@ export async function sendOverHttp(request: RelayForwardSend, fetchImpl: typeof 
 const addressOf = (peer: PairedPeer, face: string, query: string): string => `${peer.baseUrl.replace(/\/+$/, '')}${face}${query}`
 
 /**
- * Register `POST /a2a/relay/<grantId>/<face>`, and `POST /a2a/relay/<grantId>/result` for B's result for A (3b-3b-ii-d).
+ * Register `POST /a2a/relay/<grantId>/<face>`, `POST /a2a/relay/<grantId>/result` for B's result for A (3b-3b-ii-d), and
+ * `GET /a2a/relay/offers` (3b-5).
  * @param webServer the host's web server
- * @param d the context, the two books' paths, the host's pinned verifier, B's card, the node key, the sender and the counts
+ * @param d the context, the two books' paths, the host's pinned verifier, B's card, the node key, this host's addresses,
+ *   the sender and the counts
  */
 export function registerRelayForwardFace(webServer: WebServer, d: RelayForwardFaceDeps): void {
   const now = d.now ?? (() => Date.now())
@@ -197,6 +207,44 @@ export function registerRelayForwardFace(webServer: WebServer, d: RelayForwardFa
     res.writeHead(answer.status, { ...(answer.contentType !== undefined ? { 'Content-Type': answer.contentType } : {}), 'Content-Length': answer.body.byteLength, 'Cache-Control': 'no-store' })
     res.end(answer.body)
   }
+  const relayKeyFp = hostKeyFingerprint(encodePublicKey(createPublicKey(d.privateKey))) ?? ''
+  /**
+   * 3b-5 §4.3, §8: the grant pairs this host relays with the caller at one end, each signed as an offer: the grant first,
+   * the one back second. The caller proves itself on its own pinned path, as for `/a2a/direct`, for this host as the
+   * audience. A pair is offered while both rows are in force here as the relay, within their periods, and name each other.
+   * With none, the list is empty: the caller is paired with this host already.
+   */
+  const offers = (req: IncomingMessage, refuse: (why: RelayForwardRefusal) => void, reply: (status: number, value: Record<string, unknown>) => void): void => {
+    const carried = carriedHeaders(req.rawHeaders)
+    if (carried === undefined) { refuse('claim'); return }
+    const at = now()
+    const keyFp = carried['x-a2a-caller-keyfp'], sig2 = carried['x-a2a-caller-sig2'], sig3 = carried['x-a2a-caller-sig3'], bodySha256 = carried['x-a2a-body-sha256']
+    const verdict = d.verifyClaim({
+      caller: carried['x-a2a-caller'] ?? '', callerUrl: carried['x-a2a-caller-url'] ?? '', ts: Number(carried['x-a2a-caller-ts'] ?? ''),
+      audience: carried['x-a2a-caller-aud'] ?? '', method: 'GET', path: RELAY_OFFERS_PATH,
+      ...(keyFp !== undefined ? { keyFp } : {}), ...(sig2 !== undefined ? { sig2 } : {}), ...(sig3 !== undefined ? { sig3 } : {}),
+      ...(bodySha256 !== undefined ? { bodySha256 } : {}), rawBody: Buffer.alloc(0),
+      audiences: d.audiences(), now: at,
+    })
+    if (!verdict.ok) { refuse('claim'); return }
+    const rows = grants.list() ?? []
+    const peers = paired.list() ?? []
+    const live = (row: RelayGrant | undefined): row is RelayGrant => row !== undefined && row.role === 'relay' && grants.stateOf(row) === 'active'
+      && Date.parse(row.notBefore) <= at && at <= Date.parse(row.expiresAt)
+    const addressOfPair = (pairId: string | undefined): string | undefined => peers.find(peer => peer.id === pairId && peer.revokedAt === null)?.baseUrl
+    const list: RelayOffer[] = []
+    for (const row of rows) {
+      if (!live(row) || (row.sourcePairId !== verdict.pairId && row.targetPairId !== verdict.pairId)) continue
+      const back = rows.find(other => other.id === row.reverseId)
+      if (!live(back) || back.reverseId !== row.id || back.sourcePairId !== row.targetPairId || back.targetPairId !== row.sourcePairId) continue
+      const sourceUrl = addressOfPair(row.sourcePairId), targetUrl = addressOfPair(row.targetPairId)
+      const sourceKeyFp = row.pinned[row.sourcePairId ?? '']?.keyFp, targetKeyFp = row.pinned[row.targetPairId ?? '']?.keyFp
+      if (sourceUrl === undefined || targetUrl === undefined || sourceKeyFp === undefined || targetKeyFp === undefined) continue
+      list.push(signRelayOffer({ relayKeyFp, ts: String(at), grant: relayOfferGrant(row), reverse: relayOfferGrant(back), sourceKeyFp, sourceUrl, targetKeyFp, targetUrl }, d.privateKey))
+    }
+    d.logger?.info(`[a2a] relay offers to ${verdict.pairId}: ${String(list.length)}`)
+    reply(200, { ok: true, offers: list })
+  }
   d.ctx.effect(() => registerFace(webServer, {
     kind: 'prefix',
     path: RELAY_FORWARD_PATH,
@@ -222,6 +270,8 @@ export function registerRelayForwardFace(webServer: WebServer, d: RelayForwardFa
       if (rateLimit.admit(source) !== undefined) { reply(429, { ok: false, code: 'rate-limited' }); return }
       // 3b-3b-ii-d: B's result for A goes its own way.
       if (req.method === 'POST' && entry !== null && entry[2] === 'result') { await forwardResult(req, res, grantId, source, reply); return }
+      // 3b-5 §4.3: a host paired with this one asks for its offers.
+      if (req.method === 'GET' && pathOf(req.url ?? '') === RELAY_OFFERS_PATH) { offers(req, refuse, reply); return }
       const face = entry === null ? undefined : FACE_OF[entry[2] ?? '']
       if (req.method !== 'POST' || entry === null || face === undefined) { refuse('path'); return }
       // §3 item 3: the declared and the streamed size, as `/a2a/direct` caps them.

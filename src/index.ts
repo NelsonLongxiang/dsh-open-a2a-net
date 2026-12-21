@@ -5453,7 +5453,8 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
         return pinnedVerifier.verify({ ...input, ...(warm !== undefined ? { cachedCardKey: warm.publicKey } : {}) }, pairedTrust)
       },
       card: baseUrl => cachedCardFetch(baseUrl),
-      privateKey: nodePrivateKey, fetch: peerFetch, counts: relayForwardCounts, resultCounts: relayResultForwardCounts, logger,
+      privateKey: nodePrivateKey, audiences: () => [ownCardUrl, ...config.originClaimAudiences ?? []],
+      fetch: peerFetch, counts: relayForwardCounts, resultCounts: relayResultForwardCounts, logger,
     })
     registerFileFaces(webServer, { ctx, config, blobStore, ownOrigin: () => originOf(ownCardUrl), canvasStore, verifyOriginClaim, peerKeyAdmits, controlRoute, recordActivity })
   })
