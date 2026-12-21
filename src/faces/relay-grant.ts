@@ -16,8 +16,9 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Context } from '@deepseek-ai/cordis'
 import type WebServer from '@deepseek-ai/dsh-host-webserver'
+import { hostKeyFingerprint } from '../pair-intake.ts'
 import { PairedPeers } from '../paired-peers.ts'
-import { RelayGrants, type RelayGrantRefusal, type RelayGrantResult, type RelayGrantTerms } from '../relay-grants.ts'
+import { RelayGrants, type RelayGrantPairing, type RelayGrantRefusal, type RelayGrantResult, type RelayGrantTerms } from '../relay-grants.ts'
 import { browserOwnerProof } from '../superagent/host/owner-proof.ts'
 import { registerFace } from './route-policy.ts'
 
@@ -40,12 +41,22 @@ const NEXT: Readonly<Record<RelayGrantRefusal, string>> = {
   unknown: 'No grant with that id is held here; list them with GET.',
   role: 'Approve and change grants on the relay; confirm them on the sender and the receiver.',
   'stale-generation': 'Confirm the generation the relay\'s owner shows now; a change takes a higher one than this host holds.',
-  full: 'Revoke a grant no longer used, then try again.',
+  full: 'This host has as many grants in force as it keeps: revoke one no longer used, then try again.',
   unreadable: 'The grants book cannot be read; it was left as it is. Check relay-grants.json in the host\'s a2a directory.',
 }
 
 /** HTTP status per refusal; the rest are conflicts with what the book holds (409). */
 const STATUS: Readonly<Partial<Record<RelayGrantRefusal, number>>> = { input: 400, unknown: 404, unreadable: 503 }
+
+/**
+ * An active pairing in `paired`, by id, as a relay grant pins it: its full key fingerprint and its pairing time.
+ * @param paired this host's pairing book
+ */
+export const pairingIn = (paired: PairedPeers) => (pairId: string): RelayGrantPairing | undefined => {
+  const row = paired.list()?.find(peer => peer.id === pairId && peer.revokedAt === null)
+  const keyFp = row === undefined ? undefined : hostKeyFingerprint(row.publicKey)
+  return row === undefined || keyFp === undefined ? undefined : { keyFp, pairedAt: row.pairedAt }
+}
 
 const optionalTerm = <K extends keyof RelayGrantTerms>(body: Record<string, unknown>, key: K): Partial<Pick<RelayGrantTerms, K>> =>
   (body[key] === undefined ? {} : { [key]: body[key] }) as Partial<Pick<RelayGrantTerms, K>>
@@ -58,7 +69,7 @@ const optionalTerm = <K extends keyof RelayGrantTerms>(body: Record<string, unkn
 export function registerRelayGrantFace(webServer: WebServer, d: RelayGrantFaceDeps): void {
   const now = d.now ?? (() => Date.now())
   const paired = new PairedPeers(d.pairedPeersPath, now)
-  const grants = new RelayGrants(d.relayGrantsPath, id => paired.isActive(id), now)
+  const grants = new RelayGrants(d.relayGrantsPath, pairingIn(paired), now)
   d.ctx.effect(() => registerFace(webServer, {
     kind: 'exact',
     path: '/__dsh_a2a/relay-grants',
@@ -77,7 +88,7 @@ export function registerRelayGrantFace(webServer: WebServer, d: RelayGrantFaceDe
         const proof = prove()
         if (!proof.ok) { send(proof.status, proof); return }
         const rows = grants.list()
-        send(200, rows === undefined ? { ok: false, code: 'unreadable', error: 'relay grants book unreadable', next: NEXT.unreadable } : { ok: true, grants: rows })
+        send(200, rows === undefined ? { ok: false, code: 'unreadable', error: 'relay grants book unreadable', next: NEXT.unreadable } : { ok: true, grants: rows.map(row => ({ ...row, state: grants.stateOf(row) })) })
         return
       }
       if (req.method !== 'POST') { send(405, { ok: false, code: 'method', error: 'GET or POST only' }); return }

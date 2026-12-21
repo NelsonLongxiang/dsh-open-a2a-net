@@ -1,10 +1,11 @@
 // @vitest-environment node
 /** #1477 3b-2 (L2 A): the relay grants book on disk — what each role holds, how a generation rises, tombstones, unreadable. */
+import { createHash } from 'node:crypto'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { RELAY_GRANTS_MAX, RelayGrants, type RelayGrantTerms } from '../../src/relay-grants.ts'
+import { RELAY_GRANT_TOMBSTONES_MAX, RELAY_GRANTS_MAX, RelayGrants, type RelayGrantPairing, type RelayGrantTerms } from '../../src/relay-grants.ts'
 
 const dirs: string[] = []
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }) })
@@ -16,14 +17,21 @@ const DAY = 86_400_000
 const period = { notBefore: new Date(AT).toISOString(), expiresAt: new Date(AT + 30 * DAY).toISOString() }
 const relayTerms: RelayGrantTerms = { sourcePairId: pair(1), targetPairId: pair(2), scope: ['direct'], ...period }
 const receiverTerms: RelayGrantTerms = { relayPairId: pair(3), sourcePairId: pair(1), scope: ['direct'], ...period }
+/** A pairing as it stands here: a key fingerprint and a pairing time of its own. */
+const standing = (id: string, key = id, at = AT): RelayGrantPairing => ({ keyFp: createHash('sha256').update(key).digest('hex'), pairedAt: new Date(at).toISOString() })
+const pinnedOf = (...ids: string[]) => Object.fromEntries(ids.map(id => [id, standing(id)]))
+const REVIEW = { by: 'browser-owner', at: new Date(AT).toISOString() }
+const receiverRow = (id: string, revokedAt: string | null = null) => ({ id, role: 'receiver', ...receiverTerms, pinned: pinnedOf(pair(3), pair(1)), generation: 1, review: REVIEW, revokedAt })
 
 function book(active: (id: string) => boolean = () => true) {
   const dir = mkdtempSync(join(tmpdir(), 'relay-grants-'))
   dirs.push(dir)
   const path = join(dir, 'a2a', 'relay-grants.json')
   let at = AT
-  const open = () => new RelayGrants(path, active, () => at)
-  return { path, open, grants: open(), later: (ms: number) => { at += ms } }
+  /** Pairings undone and made again under the same id since. */
+  const remade = new Map<string, RelayGrantPairing>()
+  const open = () => new RelayGrants(path, id => (active(id) ? remade.get(id) ?? standing(id) : undefined), () => at)
+  return { path, open, grants: open(), later: (ms: number) => { at += ms }, remake: (id: string, pairing: RelayGrantPairing) => { remade.set(id, pairing) } }
 }
 const stored = (path: string) => JSON.parse(readFileSync(path, 'utf8')) as { version: number; grants: Array<Record<string, unknown>> }
 
@@ -42,7 +50,7 @@ describe('#1477 3b-2 relay grants', () => {
     const grant = approved.ok ? approved.grant : undefined
     expect(grant).toEqual({
       id: expect.stringMatching(/^grant_[0-9a-f]{16}$/) as unknown as string, role: 'relay', sourcePairId: pair(1), targetPairId: pair(2),
-      scope: ['direct'], ...period, generation: 1, review: { by: 'browser-owner', at: new Date(AT).toISOString() }, revokedAt: null,
+      pinned: pinnedOf(pair(1), pair(2)), scope: ['direct'], ...period, generation: 1, review: { by: 'browser-owner', at: new Date(AT).toISOString() }, revokedAt: null,
     })
     expect(stored(path)).toEqual({ version: 1, grants: [grant] })
     expect(statSync(path).mode & 0o777).toBe(0o600)
@@ -80,7 +88,7 @@ describe('#1477 3b-2 relay grants', () => {
   it('the receiver confirms the relay\'s grant, and a change only at a higher generation (L2 A)', () => {
     const { grants, later } = book()
     const first = grants.confirm({ ...receiverTerms, id: GRANT, role: 'receiver', generation: 1 })
-    expect(first).toEqual({ ok: true, grant: { id: GRANT, role: 'receiver', ...receiverTerms, generation: 1, review: { by: 'browser-owner', at: new Date(AT).toISOString() }, revokedAt: null } })
+    expect(first).toEqual({ ok: true, grant: receiverRow(GRANT) })
     expect(grants.confirm({ ...receiverTerms, id: GRANT, role: 'receiver', generation: 1 })).toEqual({ ok: false, reason: 'stale-generation' })
     later(DAY)
     const shorter = { ...receiverTerms, expiresAt: new Date(AT + 7 * DAY).toISOString() }
@@ -127,23 +135,55 @@ describe('#1477 3b-2 relay grants', () => {
     expect(grants.revoke('grant_00000000000000ff')).toEqual({ ok: false, reason: 'unknown' })
   })
 
-  it('a full book refuses a new grant but still takes a change of one it holds', () => {
+  it('a grant pins the keys and pairing times it was confirmed with: a pairing remade under the same id leaves it unpaired (C-min §4.3 item 3)', () => {
+    const { grants, remake } = book()
+    const approved = grants.approve(relayTerms)
+    const id = approved.ok ? approved.grant.id : ''
+    grants.confirm({ ...receiverTerms, id: GRANT, role: 'receiver', generation: 1 })
+    expect([grants.lookup(id).state, grants.lookup(GRANT).state]).toEqual(['active', 'active'])
+    remake(pair(1), standing(pair(1), 'another host'))
+    expect(grants.lookup(id)).toMatchObject({ state: 'unpaired', grant: { pinned: pinnedOf(pair(1), pair(2)) } })
+    expect(grants.lookup(GRANT).state).toBe('unpaired')
+    remake(pair(1), standing(pair(1), pair(1), AT + DAY))
+    expect([grants.lookup(id).state, grants.lookup(GRANT).state]).toEqual(['unpaired', 'unpaired'])
+    remake(pair(1), standing(pair(1)))
+    expect([grants.lookup(id).state, grants.lookup(GRANT).state]).toEqual(['active', 'active'])
+  })
+
+  it('a full book refuses a new grant but still takes a change of one it holds; revoking one frees its place, never its id', () => {
     const { grants, path } = book()
     mkdirSync(join(path, '..'), { recursive: true })
-    const rows = Array.from({ length: RELAY_GRANTS_MAX }, (_, n) => ({
-      id: 'grant_' + n.toString(16).padStart(16, '0'), role: 'receiver', ...receiverTerms, generation: 1,
-      review: { by: 'browser-owner', at: new Date(AT).toISOString() }, revokedAt: null,
-    }))
-    writeFileSync(path, JSON.stringify({ version: 1, grants: rows }))
+    const rows = Array.from({ length: RELAY_GRANTS_MAX }, (_, n) => receiverRow('grant_' + n.toString(16).padStart(16, '0')))
+    writeFileSync(path, JSON.stringify({ version: 1, grants: [...rows, receiverRow('grant_00000000000000ff', new Date(AT).toISOString())] }))
     expect(grants.approve(relayTerms)).toEqual({ ok: false, reason: 'full' })
     expect(grants.confirm({ ...receiverTerms, id: GRANT, role: 'receiver', generation: 1 })).toEqual({ ok: false, reason: 'full' })
     expect(grants.confirm({ ...receiverTerms, id: rows[0]!.id, role: 'receiver', generation: 2 }).ok).toBe(true)
+    expect(grants.revoke(rows[1]!.id).ok).toBe(true)
+    expect(grants.confirm({ ...receiverTerms, id: GRANT, role: 'receiver', generation: 1 }).ok).toBe(true)
+    expect(grants.approve(relayTerms)).toEqual({ ok: false, reason: 'full' })
+    expect(grants.confirm({ ...receiverTerms, id: rows[1]!.id, role: 'receiver', generation: 2 })).toEqual({ ok: false, reason: 'revoked' })
+  })
+
+  it('the newest tombstones are kept: one past the most drops the oldest', () => {
+    const { grants, path, later } = book()
+    mkdirSync(join(path, '..'), { recursive: true })
+    const dead = Array.from({ length: RELAY_GRANT_TOMBSTONES_MAX }, (_, n) => receiverRow('grant_' + n.toString(16).padStart(16, '0'), new Date(AT + (n + 1) * 1000).toISOString()))
+    const live = 'grant_1000000000000000'
+    writeFileSync(path, JSON.stringify({ version: 1, grants: [dead[1]!, dead[0]!, ...dead.slice(2), receiverRow(live)] }))
+    later((RELAY_GRANT_TOMBSTONES_MAX + 1) * 1000)
+    expect(grants.revoke(live).ok).toBe(true)
+    const ids = stored(path).grants.map(row => row.id)
+    expect(ids).toHaveLength(RELAY_GRANT_TOMBSTONES_MAX)
+    expect(ids).not.toContain(dead[0]!.id)
+    expect(ids).toContain(dead[1]!.id)
+    expect(ids.at(-1)).toBe(live)
+    expect(grants.lookup(dead[0]!.id)).toEqual({ state: 'none' })
   })
 
   it('a file that cannot be trusted reads as unreadable, refuses every change, and is never overwritten', () => {
     const { grants, path } = book()
     mkdirSync(join(path, '..'), { recursive: true })
-    const row = { id: GRANT, role: 'receiver', ...receiverTerms, generation: 1, review: { by: 'browser-owner', at: new Date(AT).toISOString() }, revokedAt: null }
+    const row = receiverRow(GRANT)
     for (const text of [
       '{',
       JSON.stringify({ version: 2, grants: [] }),
@@ -151,6 +191,9 @@ describe('#1477 3b-2 relay grants', () => {
       JSON.stringify({ version: 1, grants: [{ ...row, role: 'relay' }] }),
       JSON.stringify({ version: 1, grants: [{ ...row, review: { by: 'peer', at: row.review.at } }] }),
       JSON.stringify({ version: 1, grants: [row, row] }),
+      JSON.stringify({ version: 1, grants: [{ ...row, pinned: pinnedOf(pair(3)) }] }),
+      JSON.stringify({ version: 1, grants: [{ ...row, pinned: pinnedOf(pair(3), pair(2)) }] }),
+      JSON.stringify({ version: 1, grants: [{ ...row, pinned: { ...row.pinned, [pair(1)]: { keyFp: 'ab', pairedAt: REVIEW.at } } }] }),
     ]) {
       writeFileSync(path, text)
       expect(grants.list()).toBeUndefined()

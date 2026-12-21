@@ -75,7 +75,7 @@ function host(options: { paired?: readonly number[]; auditOk?: boolean } = {}) {
       })
     })
   }
-  return { call, audit, relayGrantsPath }
+  return { call, audit, relayGrantsPath, pairedPeersPath, paired: book }
 }
 
 describe('#1477 3b-2 the relay grants entry', () => {
@@ -104,7 +104,24 @@ describe('#1477 3b-2 the relay grants entry', () => {
     expect(audit.map(line => [line.who, line.action, line.target])).toEqual([
       ['browser-owner', 'relay-grant.approve', undefined], ['browser-owner', 'relay-grant.change', grant.id], ['browser-owner', 'relay-grant.revoke', grant.id],
     ])
-    expect((await call('GET', OWNER)).body).toMatchObject({ ok: true, grants: [{ id: grant.id, generation: 2 }] })
+    expect((await call('GET', OWNER)).body).toMatchObject({ ok: true, grants: [{ id: grant.id, generation: 2, state: 'revoked' }] })
+  })
+
+  it('a grant holds only while the pairings it pins stand: paired again under the same id, by the same key a day later or by another key, it reads unpaired', async () => {
+    const { call, paired, pairedPeersPath } = host()
+    const approve = async (target: number) =>
+      ((await call('POST', OWNER, { action: 'approve', sourcePairId: pair(1), targetPairId: pair(target), scope: ['direct'], ...period })).body.grant as { id: string }).id
+    const [g2, g3] = [await approve(2), await approve(3)]
+    const states = async () => ((await call('GET', OWNER)).body.grants as Array<{ id: string; state: string }>).map(row => [row.id, row.state])
+    expect(await states()).toEqual([[g2, 'active'], [g3, 'active']])
+    const same = paired.list()!.find(peer => peer.id === pair(2))!
+    expect(paired.unpair(pair(2)).ok).toBe(true)
+    expect(new PairedPeers(pairedPeersPath, () => AT + DAY).add({ id: same.id, name: same.name, baseUrl: same.baseUrl, team: same.team, publicKey: same.publicKey, audiences: [...same.audiences] }).ok).toBe(true)
+    expect(await states()).toEqual([[g2, 'unpaired'], [g3, 'active']])
+    expect(paired.unpair(pair(1)).ok).toBe(true)
+    const url = 'https://host-m.example.invalid'
+    expect(paired.add({ id: pair(1), name: 'host-m', baseUrl: url, team: 'zone-m', publicKey: encodePublicKey(generateKeyPairSync('ed25519').publicKey), audiences: [url] }).ok).toBe(true)
+    expect(await states()).toEqual([[g2, 'unpaired'], [g3, 'unpaired']])
   })
 
   it('the receiver confirms the relay\'s grant; a stale generation, the wrong role, an unknown id and an unpaired host are refused with a next step', async () => {
