@@ -17,8 +17,11 @@ const R = 'session-a0000000aaaa3333', M = 'session-b1111111bbbb4444'
 const tick = (): Promise<void> => new Promise<void>(r => setImmediate(r))
 const settle = async (): Promise<void> => { for (let i = 0; i < 6; i++) await tick() }
 
-/** @param claimInside the session takes M's message into a new turn inside the delivery call, as an idle DSH session does. */
-async function fixture(claimInside = false) {
+/**
+ * @param claimInside the session takes M's message into a new turn inside the delivery call, as an idle DSH session does.
+ * @param throwInputs the session deliverer reports an Input's id, then throws, as when followup fails before it gets in.
+ */
+async function fixture(claimInside = false, throwInputs = false) {
   const home = mkdtempSync(join(tmpdir(), 'turn-end-'))
   const sent: Array<{ text: string; messageId: string; ticketId?: string; run?: string }> = []
   let seq = 0, turn = 0
@@ -29,6 +32,7 @@ async function fixture(claimInside = false) {
       const messageId = `msg-${String(++seq)}`
       if (id === M) sent.push({ text, messageId, ...(meta !== undefined ? { ticketId: meta.ticketId, run: meta.run } : {}) })
       options?.onMessageId?.(messageId)
+      if (throwInputs && id === M && text.startsWith('[superagent input]')) throw new Error('followup failed before the message got in')
       if (claimInside && id === M) h.memberInboxClaimed(M, messageId, ++turn)
       return { ok: true, messageId }
     }) as never,
@@ -134,4 +138,52 @@ describe('#1565 follow-up: a ticket\'s turn end reaches the executor', () => {
     host.memberIdle(M, undefined, 1)
     expect(posts).toEqual([{ op: 'read', run: 'run-9' }, { op: 'idle', run: 'run-9' }])
   })
+
+  it('a card an idle session took in inside the call, followed at once by the seat\'s own plan, still ends for the ticket (#1603 review)', async () => {
+    const f = await fixture(true)
+    await f.open('A')
+    // Turn 2, the seat's own plan, starts right after turn 1 took A's card in: turn 1's end is A's, and A settles.
+    f.h.memberInboxClaimed(M, 'plan-1', 2)
+    await vi.waitFor(() => expect(f.h.executor.bindingOf(M)).toBeUndefined())
+  })
+
+  it('an Input whose delivery throws after its id was reported leaves no binding behind (#1603 review)', async () => {
+    const f = await fixture(false, true)
+    const a = await f.open('A')
+    f.h.memberInboxClaimed(M, f.card(a.id).messageId, 1)
+    f.h.request('more for A', a.thread)
+    await vi.waitFor(() => expect(f.inputCards(a.id).length).toBeGreaterThan(0))
+    // The card was claimed and the Input never got in: no message of A's run is waiting in the session.
+    expect(f.h.inMemoryCacheSizes().deliveredMessageRuns).toBe(0)
+  })
+
+  for (const outcome of ['refused', 'thrown'] as const) {
+    it(`served work whose delivery is ${outcome} after its id was reported leaves the run's turn end to be told (#1603 review)`, () => {
+      const posts: Array<{ op: unknown; run: unknown }> = []
+      let next = { id: 'a-1', fail: false }
+      let host: SuperagentHost | undefined
+      host = new SuperagentHost({
+        home: mkdtempSync(join(tmpdir(), 'turn-end-served-fail-')), canvasTeam: () => undefined, logger: { info() {}, warn() {} }, interval: () => () => {},
+        memberTurn: () => ({ quiet: true, text: '' }), sessionName: (id: string) => id,
+        localSessionOf: (handle: string) => handle === 'dsh/m-remote' ? M : undefined, handleOf: (id: string) => id === M ? 'dsh/m-remote' : id,
+        deliverToSession: ((_id: string, _text: string, _meta: unknown, options?: { onMessageId?: (messageId: string) => void }) => {
+          options?.onMessageId?.(next.id)
+          if (next.fail && outcome === 'thrown') throw new Error('followup failed before the message got in')
+          return next.fail ? { ok: false } : { ok: true, messageId: next.id }
+        }) as never,
+        signedPost: async (_url: string, _path: string, body: { op: unknown; report?: { run_id?: unknown } }) => { posts.push({ op: body.op, run: body.report?.run_id }); return { ok: true } },
+      } as never)
+      cleanupBeforeTempDirs(() => host!.stop())
+      expect(host.serveTeam({ url: 'http://team-host', canvas: 'dsh/canvas/team', key: 'team-key' }, [M], () => true)).toEqual({ ok: true })
+      expect(host.assignedWork('assign', 'dsh/m-remote', 'team-key', '[superagent assignment] ticket t-rem', 'run-9', 't-rem')).toEqual({ ok: true })
+      host.memberInboxClaimed(M, 'a-1', 1)
+      next = { id: 'i-1', fail: true }
+      const input = (): unknown => host!.assignedWork('input', 'dsh/m-remote', 'team-key', '[superagent input] more', 'run-9', 't-rem')
+      if (outcome === 'thrown') expect(input).toThrow()
+      else expect(input()).toEqual({ ok: false })
+      // Turn 2, the seat's own plan, follows turn 1 at once (#1565 follow-up): turn 1's end is run-9's.
+      host.memberInboxClaimed(M, 'plan-1', 2)
+      expect(posts.filter(p => p.op === 'idle')).toEqual([{ op: 'idle', run: 'run-9' }])
+    })
+  }
 })

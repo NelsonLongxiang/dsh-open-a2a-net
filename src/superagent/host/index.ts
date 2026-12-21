@@ -1677,18 +1677,23 @@ export class SuperagentHost {
    * #1602: an idle session takes a follow-up into a new turn inside the delivery call, and that claim has to find the
    * message's run. So the session deliverer is asked for the id before it hands the message over (`onMessageId`), and the
    * message is bound to its run then; one that does not report it has the message bound when it returns, as before. A
-   * delivery that throws keeps the binding: like the executor, the host does not take an exception for non-delivery.
+   * delivery that fails, refused or thrown, takes back a binding the session has not claimed: a message that never got
+   * in is never claimed, and its binding would hold back the end of the run's turn (#1603 review). One the session took
+   * in inside the call stays bound.
    */
-  private bindRunMessage(sessionId: string, ticketId: string, run: string | undefined): { readonly options: [] | [{ readonly onMessageId: (messageId: string) => void }]; readonly delivered: (out: boolean | { readonly ok: boolean; readonly messageId?: string }) => boolean } {
-    let bound = false
-    const bind = (messageId: string): void => { if (run === undefined || messageId === '') return; bound = true; this.recordDeliveredSessionMessage(sessionId, messageId, ticketId, run) }
+  private bindRunMessage(sessionId: string, ticketId: string, run: string | undefined): { readonly options: [] | [{ readonly onMessageId: (messageId: string) => void }]; readonly delivered: (out: boolean | { readonly ok: boolean; readonly messageId?: string }) => boolean; readonly failed: () => void } {
+    let bound: string | undefined
+    const bind = (messageId: string): void => { if (run === undefined || messageId === '') return; bound = messageId; this.recordDeliveredSessionMessage(sessionId, messageId, ticketId, run) }
+    const failed = (): void => { if (bound !== undefined) this.deliveredMessageRuns.delete(`${sessionId}\u0000${bound}`) }
     return {
       options: run === undefined ? [] : [{ onMessageId: bind }],
       delivered: out => {
         const ok = typeof out === 'boolean' ? out : out.ok
-        if (ok && !bound && typeof out === 'object' && typeof out.messageId === 'string') bind(out.messageId)
+        if (!ok) failed()
+        else if (bound === undefined && typeof out === 'object' && typeof out.messageId === 'string') bind(out.messageId)
         return ok
       },
+      failed,
     }
   }
 
@@ -1997,7 +2002,9 @@ export class SuperagentHost {
     }
     if (remote === undefined) {
       const bind = this.bindRunMessage(member, ticketId, kind !== 'stop' ? run : undefined)
-      return bind.delivered(await this.d.deliverToSession(member, text, { ticketId, ...(run !== undefined ? { run } : {}), kind }, ...bind.options))
+      try {
+        return bind.delivered(await this.d.deliverToSession(member, text, { ticketId, ...(run !== undefined ? { run } : {}), kind }, ...bind.options))
+      } catch (error) { bind.failed(); throw error }
     }
     // Pi platform P3: a Pi seat's work goes to its CLI mailbox on this host, as the Pi variant of the card.
     if (remote.platform === PI_PLATFORM) {
@@ -2125,8 +2132,9 @@ export class SuperagentHost {
     if ((op === 'assign' || op === 'input') && !this.memberAccepting(local)) return { ok: false, code: 'member-accept', error: MEMBER_ACCEPT_REFUSAL }
     // #1252: the team host sends a reply again until it hears an answer.
     const bind = this.bindRunMessage(local, tid, op === 'assign' || op === 'input' ? runId : undefined)
-    const ok = bind.delivered(this.d.deliverToSession(local, text, { ticketId: tid, ...(runId !== undefined ? { run: runId } : {}), kind: op === 'input' ? 'input' : 'assign' }, ...(op === 'reply' ? [{ oncePending: true }] : bind.options)))
-    return { ok }
+    try {
+      return { ok: bind.delivered(this.d.deliverToSession(local, text, { ticketId: tid, ...(runId !== undefined ? { run: runId } : {}), kind: op === 'input' ? 'input' : 'assign' }, ...(op === 'reply' ? [{ oncePending: true }] : bind.options))) }
+    } catch (error) { bind.failed(); throw error }
   }
 
   /** PR-C2, member host side: a served member's report goes to the team host (it answers whether it took it). */
