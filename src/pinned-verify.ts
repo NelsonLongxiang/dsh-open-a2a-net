@@ -268,5 +268,5 @@ export function pinnedClaim(req: IncomingMessage, d: PinnedClaimDeps): OriginCla
   const card: A2aPeerCard = warm !== undefined && warm.publicKey === verdict.publicKey && warm.team === verdict.caller
     ? warm
     : { name: verdict.caller, team: verdict.caller, session: '', capabilities: {}, expiresAt: d.now + d.cardCacheTtlMs, publicKey: verdict.publicKey, signature: '' }
-  return { ok: true, caller: verdict.caller, callerUrl: verdict.callerUrl, card, bound: true, verifiedVia: 'paired-pin', ...(verdict.bodyBound ? { bodyBound: true as const } : {}) }
+  return { ok: true, caller: verdict.caller, callerUrl: verdict.callerUrl, card, bound: true, verifiedVia: 'paired-pin', pairId: verdict.pairId, ...(verdict.bodyBound ? { bodyBound: true as const } : {}) }
 }

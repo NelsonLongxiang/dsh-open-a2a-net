@@ -181,6 +181,8 @@ export interface AdminFaceDeps extends Pick<CanvasNotifyDeps, 'verifyOriginClaim
   readonly pairedPinCounts?: { readonly verified: number; readonly keyConflict: number; readonly revokedRefused: number }
   /** #1477 3b-3a: results taken in on /a2a/relay-result. */
   readonly relayResultCounts?: Readonly<RelayResultCounts>
+  /** #1477 3b-3b: requests through a relay taken on /a2a/direct, and refused by why. */
+  readonly relayHopCounts?: { readonly taken: number; readonly refused: Readonly<Partial<Record<string, number>>> }
   readonly ownCardUrl: string
   /** #282 S2: this host's canvas owner fingerprint. */
   readonly ownCanvasFingerprint: string
@@ -645,6 +647,9 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
           relayResultConflict: d.relayResultCounts?.conflict ?? 0,
           relayResultRefused: d.relayResultCounts?.refused ?? 0,
           relayResultLate: d.relayResultCounts?.late ?? 0,
+          // #1477 3b-3b: requests through a relay taken here, and refused by why (the caller is told only `relay-hop`).
+          relayHopTaken: d.relayHopCounts?.taken ?? 0,
+          relayHopRefused: { ...d.relayHopCounts?.refused },
           // gh#113: CLI mailbox loss, all handles — mail the 64-row cap
           // pushed out, and mail cut at 4000 chars. The team verifier
           // holds `dropped` to zero.
