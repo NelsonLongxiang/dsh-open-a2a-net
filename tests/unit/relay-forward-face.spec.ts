@@ -375,3 +375,56 @@ describe('#1477 3b-5: R offers the grant pairs it relays to the hosts at their e
     expect(r.sent).toEqual([])
   })
 })
+
+describe('#1477 3b-5: R hands the grant\'s source the target\'s card (GET /a2a/relay/<grant>/card)', () => {
+  type Rig = ReturnType<typeof relay>
+  const cardOf = async (r: Rig, as: readonly [string, string], options: { grantId?: string; to?: string; signedFor?: string; method?: string; extra?: Record<string, string> } = {}) => {
+    const path = `${RELAY_FORWARD_PATH}/${options.grantId ?? r.grantId}/card`
+    const request = r.signed({ to: options.to ?? R_URL, path: options.signedFor ?? path, method: 'GET', body: '', as })
+    return await r.post({ body: '', headers: { ...request.headers, ...options.extra } }, { method: options.method ?? 'GET', path })
+  }
+
+  it('reads the card at the target pairing\'s address and hands it back as it is, under a grant open to any face; it forwards nothing', async () => {
+    const r = relay({ scope: ['check'], relayHop: false })
+    expect(await cardOf(r, ['alpha', A_URL])).toEqual({ status: 200, text: JSON.stringify({ capabilities: { relayHop: false } }) })
+    expect(r.sent).toEqual([])
+    expect(r.counts).toEqual({ forwarded: 0, refused: {} })
+    expect(r.logged.filter(([level]) => level === 'info')).toEqual([['info', `[a2a] relayed card on ${r.grantId} for ${A_PAIR}`]])
+  })
+
+  it('answers every refusal about its records or about the caller with the same opaque 404, and counts why', async () => {
+    const r = relay()
+    // A grant this host holds as a sender through another relay is not one it relays under.
+    const asSender = r.grants.confirm({ id: 'grant_00000000000000e5', role: 'sender', relayPairId: C_PAIR, targetPairId: B_PAIR, scope: ['direct'], notBefore: new Date(AT - HOUR).toISOString(), expiresAt: new Date(AT + HOUR).toISOString(), generation: 1 })
+    expect(asSender.ok).toBe(true)
+    const refused = [
+      await cardOf(r, ['alpha', A_URL], { grantId: 'grant_00000000000000e5' }),
+      // Only the grant's source: not its target, not a host the grant does not name.
+      await cardOf(r, ['beta', B_URL]), await cardOf(r, ['gamma', C_URL]),
+      // Signed for another audience, for another path, or not at all.
+      await cardOf(r, ['alpha', A_URL], { to: B_URL }), await cardOf(r, ['alpha', A_URL], { signedFor: RELAY_OFFERS_PATH }),
+      await r.post({ body: '', headers: {} }, { method: 'GET', path: `${RELAY_FORWARD_PATH}/${r.grantId}/card` }),
+      // Carried by a relay already, under a grant this host does not hold, or not a GET.
+      await cardOf(r, ['alpha', A_URL], { extra: { 'X-A2A-Relay-Ts': String(AT) } }),
+      await cardOf(r, ['alpha', A_URL], { grantId: 'grant_00000000000000ff' }), await cardOf(r, ['alpha', A_URL], { method: 'POST' }),
+    ]
+    for (const got of refused) expect(got).toEqual({ status: 404, text: opaque })
+    expect(r.counts).toEqual({ forwarded: 0, refused: { claim: 5, relayed: 1, grant: 2, path: 1 } })
+    expect(r.sent).toEqual([])
+  })
+
+  it('refuses under a grant not yet in force, past its end or revoked; tells the source, once proven, that the target cannot be read', async () => {
+    for (const r of [relay({ notBefore: AT + HOUR / 2 }), relay({ at: AT + 2 * HOUR })]) {
+      expect(await cardOf(r, ['alpha', A_URL])).toEqual({ status: 404, text: opaque })
+      expect(r.counts.refused).toEqual({ grant: 1 })
+    }
+    const r = relay()
+    const toC = r.grants.approve({ sourcePairId: A_PAIR, targetPairId: C_PAIR, scope: ['direct'], notBefore: new Date(AT - HOUR).toISOString(), expiresAt: new Date(AT + HOUR).toISOString() })
+    if (!toC.ok) throw new Error(toC.reason)
+    expect(await cardOf(r, ['alpha', A_URL], { grantId: toC.grant.id })).toEqual({ status: 502, text: JSON.stringify({ ok: false, code: 'relay-unreachable' }) })
+    expect(await cardOf(r, ['gamma', C_URL], { grantId: toC.grant.id })).toEqual({ status: 404, text: opaque })
+    expect(r.grants.revoke(r.grantId).ok).toBe(true)
+    expect(await cardOf(r, ['alpha', A_URL])).toEqual({ status: 404, text: opaque })
+    expect(r.counts.refused).toEqual({ unreachable: 1, claim: 1, grant: 1 })
+  })
+})
