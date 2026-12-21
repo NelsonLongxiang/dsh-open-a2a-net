@@ -9,12 +9,62 @@
 
 本节在发版前由发版 PR 补全；有不能漏的升级注意时先记在这里。
 
-- 新路由 `POST /a2a/relay-result`（#1477 3b-3a）：经中继发出的任务，接收方把签过名的最终结果送到这里结清。3b-3b 之前没有任务经中继发出，它对任何请求都回 404 或 400；`/__dsh_a2a/state` 多五个计数 `relayResultSettled`、`relayResultReplay`、`relayResultConflict`、`relayResultRefused`、`relayResultLate`。
-- 开关 `originClaimPinnedKeys`（0.8.13 起）补两点（#1582 评审）：新配对的地址带路径（挂载）时，确认写下的 `verifiedCallerUrls` 为空，打开开关后这台主机的请求以 `paired-url-not-allowed` 被拒，同样先用 `review-pair` 核对根 origin；`review-pair` 要带 `basis`，只收 `peer-host-ui`（在对端宿主本机界面上核对）或 `offline`（线下与对端属主核对）。
+## 0.8.14（正式版，发布为 GitHub Release）
+
+- 发布方式：同 0.8.13，只发 GitHub Release，包括附注标签、说明和 `npm pack` 的 tgz 附件，不发 npm。npm 上 `latest` 是 0.8.12，`preview` 是 0.8.10-hotfix.8。
+- 截点与发布：
+  - 发版 PR 以分支名 `next/0.8` 为基线。
+  - 合入后，在合并提交上打附注标签 `v0.8.14`，在该提交的干净检出上 `npm pack`，tgz 作为 Release 附件，Release 标为 Latest。
+  - tgz 的字节数、SHA-256 与 SHA-1 写在 Release 页面上。
+- 范围：`v0.8.13`（`854e110f`）之后合入 `next/0.8` 的 5 个 PR，用 `git log --first-parent v0.8.13..<截点>` 逐个核对。
+- 本次发布不含节点装版。
+
+### 升级注意
+
+- **新路由 `POST /a2a/relay-result`（#1583）**：经中继发出的任务，接收方把签过名的最终结果送到这里结清。3b-3b 接上之前没有任务经中继发出，它对任何请求都回 404 或 400；`/__dsh_a2a/state` 多五个计数 `relayResultSettled`、`relayResultReplay`、`relayResultConflict`、`relayResultRefused`、`relayResultLate`。
+- **中继授权的属主入口收紧（#1583）**：
+  - 属主写的期限只收带 `Z` 或时差的 ISO-8601（0.8.13 收 `Date.parse` 能读的任何写法），账本统一存成 `toISOString` 的形式。
+  - 0.8.13 写下的不带时区的期限照旧按本机时区读。中继下一次 `change` 时，属主没给的那一端按这个时刻改存成 `toISOString`（#1586）。
+  - `change` 不收空改动，回 `input`；配对已失效的授权，`change` 回 `unpaired`。
+  - 更高代次的确认不能换掉所列的配对，回 `input`。
+- **开关 `originClaimPinnedKeys`（0.8.13 起）补两点（#1582 评审）**：新配对的地址带路径（挂载）时，确认写下的 `verifiedCallerUrls` 为空，打开开关后这台主机的请求以 `paired-url-not-allowed` 被拒，同样先用 `review-pair` 核对根 origin；`review-pair` 要带 `basis`，只收 `peer-host-ui`（在对端宿主本机界面上核对）或 `offline`（线下与对端属主核对）。
+
+### 新增
+
+- #1583（#1477 3b-3a）：经中继发出的任务，接收方签名的最终结果回到发送方结清，这一片是发送方。`POST /a2a/relay-result` 读体之前先按来源地址限速（每地址每分钟 60、总共 240）；读体之后依次核头与回执、受众、任务行上的授权与配对、这条授权在本机读作 `active` 且角色是 `sender`，再用为接收方钉下的公钥验签。全部成立后照直投的回执结清，不加新凭据。每个任务只认一份结果：同一份再来回同样的 200，另一份回 409；涉及本机记录的拒绝一律回同一个 404。远端外发的任务行加 `relayGrantId`、`targetPairId` 两个字段。设计见 `docs/design/1477-relay-result.md`。
+- #1584（#1477 3b-3b-i）：中继本跳证明的四个纯函数 `src/relay-hop.ts`：请求摘要、签、读、验。设计 `docs/design/1477-relay-hop.md` 写明线上格式、冻结向量，以及接收方接线后的核对顺序。还没有接线，在用节点不受影响。
+
+### 修复
+
+- #1585（本版 #1583 的评审跟进）：中继结果在幂等存储里的键改为 `relay-result <taskId>`（冒号换成空格），任务号不会与它相同，直投的任务占不住接收方结果的键。
+- #1586（本版 #1583 的评审跟进）：变更授权时，属主没给的作用面和期限按账本存的形式保留。0.8.13 写下的不带时区的期限，只改作用面或一端时不用再把两端都重给一遍；属主这次给的仍要带时区。
+- #1587（#1565 跟进）：成员派单回合的结束现在都能传到执行器。原来有两条路会丢掉它，派单因此在回合结束后一直占着成员唯一的执行槽，同一成员被停放的其他派单收到新输入后回不来：一是回合中途取进一条不带 run 的消息（本人插话、宿主注入的自查），把这一回合和派单的对应删掉了；二是下一回合紧接着开始，整个 agent 中间不转空闲。现在回合中途取进的消息不改这一回合的对应；认领进入新回合时，上一回合按结束报给它的派单，除非这次认领或还在会话里等着的消息属于同一个派单。本人在派单回合中途和席位说话时，这一回合照旧算这张单的：回合结束后席位会收到「和属主的对话与本单无关，接着做」的提示，派单接着做（这条规则原本就有，以前这种回合对不上派单，用不上它）。
+
+### 已知限制
+
+- 开关 `originClaimPinnedKeys` 开着时，钉选验过的已配对主机若在本机缓存里没有未过期的名片，宿主用配对记录拼一张不签名的身份卡。要签名名片的面（如画布写入）用不上它，这类请求仍要本机缓存里有对方的名片（#1580）。
+- 升级前已经被归档掉子单的分单父单不会自动恢复，仍停在未结。被归档的子单可以在 `<team>/archive/state-<日>.jsonl` 里读回（#1505）。
+- `run_code` 程序里，`${…}` 中出现反引号（嵌套模板串，或那里的字符串、正则、注释里的反引号）时，后面的模板串仍会配错；`${…}` 里写的字符串不单独读出，它拼出的调用单独出卡。两者都是多出卡的方向（#1513）。
+- `skip`、`defer` 策略下，成员的唤醒若又被挂起，挂起期间健康只报 `member-wake-held`；内存回落、守卫再查时才再报 `heap-expansion` 拒绝（#1524）。
+- 路由席到保留期满还没整合的拆分冲突，仍随父单归档离开，冲突记录不进归档；在这之前团队健康一直报着它（#1510 第 3 项，#1534）。拆分清理时子单停不下来、它的请求又已离开时，这条清理会一直留着；手动停掉那个子单，下一次归档就会收掉（#1514 评审）。
+- 卸载期间到达的路由找不到这名成员。助理的 `session prompt` 对已卸载成员回「未加载」，同伴消息被拒，都不会唤醒它（#1488 已知限制）。
+- 一轮派单里有多名成员拒收同一张工单时，只记最后一名：之前拒收的成员不算它手上的工作，仍可能赶在团队重试之前被空闲卸载（#1569 评审 N2）。
+- 各子单声明不一致、没有整合而正式结果已经结算的拆分，声明仍留在交付账本里，等保留期归档拆分才离开；保留期关着时一直占着待定名额（#1550 PE3）。
+- 宿主读不到承办队列的成员（远端成员、Pi 成员、已卸载的成员）仍按认领放行压住的输入：认领对不上的，之后的输入照旧压着（#1565）。
+- 席位处在维护阶段时（属主发 `/compact`，或席位加载时初始化），宿主读到它空闲，这期间到达的每条输入各发一张卡，不合成一张。维护结束后席位照常按顺序取走，输入不丢也不卡（#1577 复评应改）。
+- `a2a-net serve` 缺运行时包时打印的安装行是 `npm i @nelsonlongxiang/dsh-open-a2a-net@0.8.14 …`，npm 上没有这个版本：把第一个包换成 Release 的 tgz 路径，其余照抄。
+
+### 本版全部 PR（新到旧，共 5 个）
+
+- fix(superagent): a ticket's turn end reaches the executor (#1565 follow-up) [#1587](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1587)
+- fix(relay): a grant change keeps the period it leaves out as the book stores it (#1583 review 应改 3) [#1586](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1586)
+- fix(relay): keep a relayed result's key apart from direct task ids (#1583 review 应改 2) [#1585](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1585)
+- feat(relay): the relay's proof for one hop: digest, sign, read, verify (#1477 3b-3b-i) [#1584](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1584)
+- feat(relay): the sender takes the receiver's signed result on /a2a/relay-result (#1477 3b-3a) [#1583](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1583)
 
 ## 0.8.13（正式版，发布为 GitHub Release）
 
-- 发布方式：同 0.8.12，只发 GitHub Release，包括附注标签、说明和 `npm pack` 的 tgz 附件，不发 npm。npm 的 `latest` 仍是 0.8.9，`preview` 仍是 0.8.10-hotfix.8。
+- 发布方式：同 0.8.12，只发 GitHub Release，包括附注标签、说明和 `npm pack` 的 tgz 附件，不发 npm。npm 的 `latest` 在本版发布前已是 0.8.12，`preview` 仍是 0.8.10-hotfix.8。
 - 截点与发布：
   - 发版 PR 以分支名 `next/0.8` 为基线。
   - 合入后，在合并提交上打附注标签 `v0.8.13`，在该提交的干净检出上 `npm pack`，tgz 作为 Release 附件，Release 标为 Latest。
