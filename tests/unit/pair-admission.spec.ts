@@ -106,6 +106,7 @@ function makeHost(opts: {
       stream.method = method
       stream.url = path
       stream.headers = options.headers ?? {}
+      stream.rawHeaders = Object.entries(options.headers ?? {}).flat()
       stream.socket = { remoteAddress: options.remoteAddress ?? '127.0.0.1' }
       return await new Promise((resolve) => {
         let status = 0

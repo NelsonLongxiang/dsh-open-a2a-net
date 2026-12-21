@@ -60,6 +60,19 @@ describe('a signed pair', () => {
   })
 })
 
+describe('#1477 3b-5 §9 a pair proposed through a relay', () => {
+  it('carries no operation when the reader says so, and only then: the blueprint itself never says it', () => {
+    const empty = signPairBlueprint(fields({ ops: [[], []] }), A.privateKey, { emptyHalves: true })
+    if (!('signature' in empty)) throw new Error(empty.detail)
+    expect(verifyPairBlueprint(empty, NOW + 1000, { emptyHalves: true }).ok).toBe(true)
+    expect(reason(empty)).toBe('ops')
+    expect(signPairBlueprint(fields({ ops: [[], []] }), A.privateKey)).toMatchObject({ ok: false, reason: 'ops' })
+    for (const ops of [[opsA, []], [[], opsB], [opsA, opsB], [[], {}]]) {
+      expect(signPairBlueprint(fields({ ops: ops as never }), A.privateKey, { emptyHalves: true }), JSON.stringify(ops)).toMatchObject({ ok: false, reason: 'ops' })
+    }
+  })
+})
+
 describe('time', () => {
   it('expired, not yet valid, and too long a life are refused', () => {
     const s = signed()

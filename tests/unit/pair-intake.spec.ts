@@ -8,6 +8,7 @@ import {
   PendingPairs, PENDING_MAX, PENDING_PER_SOURCE_MAX, PENDING_TTL_MS,
   PairRateLimit, PAIR_RATE_PER_SOURCE, PAIR_RATE_TOTAL, PAIR_RATE_WINDOW_MS,
 } from '../../src/pair-intake.ts'
+import { inviteIdOf, inviteProofOf } from '../../src/relay-pair-proof.ts'
 
 const key = () => encodePublicKey(generateKeyPairSync('ed25519').publicKey)
 const mine = key()
@@ -93,6 +94,39 @@ describe('#838 S2a-2 invite', () => {
     expect(inviteMatchesKey(invite, key())).toBe(false)
     expect(inviteMatchesKey(invite, 'not-a-key')).toBe(false)
     expect(inviteMatchesKey({ fingerprint: invite.fingerprint.slice(0, 8) }, mine)).toBe(false)
+  })
+})
+
+describe('#1477 3b-5 §5.2 an invite spent through a relay, by its id and a proof', () => {
+  const pairId = 'pair_00000000000000e1'
+  const sourceKeyFp = hostKeyFingerprint(key())!
+  const byProof = (book: PairInviteBook, invite: { readonly nonce: string; readonly fingerprint: string }, over: Partial<Parameters<PairInviteBook['spendByProof']>[0]> = {}) =>
+    book.spendByProof({ id: inviteIdOf(invite.nonce), fingerprint: invite.fingerprint, proof: inviteProofOf(invite.nonce, { pairId, sourceKeyFp, targetKeyFp: invite.fingerprint }), pairId, sourceKeyFp, ...over })
+
+  it('spends it once, after which neither its id nor its nonce spends it', () => {
+    const { book, invite, spend } = issued()
+    expect(byProof(book, invite)).toEqual({ ok: true, invite })
+    expect(byProof(book, invite)).toEqual({ ok: false, reason: 'used' })
+    expect(spend()).toEqual({ ok: false, reason: 'used' })
+  })
+
+  it('a proof for another pairing, another key or another nonce, or not in lower-case hex, does not spend it', () => {
+    const { book, invite, spend } = issued()
+    const proof = inviteProofOf(invite.nonce, { pairId, sourceKeyFp, targetKeyFp: invite.fingerprint })
+    for (const over of [
+      { pairId: 'pair_00000000000000e2' }, { sourceKeyFp: hostKeyFingerprint(key())! },
+      { proof: inviteProofOf('0'.repeat(32), { pairId, sourceKeyFp, targetKeyFp: invite.fingerprint }) }, { proof: proof.toUpperCase() },
+    ]) expect(byProof(book, invite, over), JSON.stringify(over)).toEqual({ ok: false, reason: 'proof' })
+    expect(byProof(book, invite, { fingerprint: hostKeyFingerprint(key())! })).toEqual({ ok: false, reason: 'fingerprint' })
+    // The nonce is not the id: R, which sees only the id, cannot spend the invite at the direct face either.
+    for (const id of [invite.nonce, inviteIdOf('0'.repeat(32))]) expect(byProof(book, invite, { id })).toEqual({ ok: false, reason: 'unknown' })
+    expect(spend()).toEqual({ ok: true, invite })
+  })
+
+  it('is gone at 15 minutes by its id as by its nonce', () => {
+    const { book, invite, time } = issued()
+    time.add(INVITE_TTL_MS)
+    expect(byProof(book, invite)).toEqual({ ok: false, reason: 'expired' })
   })
 })
 

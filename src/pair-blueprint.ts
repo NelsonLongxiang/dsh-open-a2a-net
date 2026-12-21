@@ -110,14 +110,15 @@ function hostRefusal(host: unknown): { reason: 'host' | 'key'; detail: string } 
  * Sign a paired blueprint with one of the two hosts' node keys.
  * @param fields what is proposed; `issuedAt` and `expires` are epoch milliseconds
  * @param privateKey the signing host's ed25519 node key; it must be the key `hosts[signer]` names
+ * @param options as for `verifyPairBlueprint`: `emptyHalves` for a pairing proposed through a relay
  * @returns the signed object, or why it cannot be made (the same refusals verification gives)
  */
-export function signPairBlueprint(fields: PairBlueprint, privateKey: KeyObject): SignedPairBlueprint | { readonly ok: false; readonly reason: PairRefusal; readonly detail: string } {
+export function signPairBlueprint(fields: PairBlueprint, privateKey: KeyObject, options: { readonly emptyHalves?: boolean } = {}): SignedPairBlueprint | { readonly ok: false; readonly reason: PairRefusal; readonly detail: string } {
   const own = encodePublicKey(createPublicKey(privateKey))
   if (fields.hosts[fields.signer]?.publicKey !== own) return { ok: false, reason: 'signer', detail: 'the signing key is not the key of hosts[signer]' }
   const signature = edSign(null, Buffer.from(payload(fields), 'utf8'), privateKey).toString('base64')
   const signed: SignedPairBlueprint = { ...fields, signature }
-  const checked = verifyPairBlueprint(JSON.parse(JSON.stringify(signed)) as unknown, fields.issuedAt)
+  const checked = verifyPairBlueprint(JSON.parse(JSON.stringify(signed)) as unknown, fields.issuedAt, options)
   return checked.ok ? signed : checked
 }
 
@@ -125,8 +126,10 @@ export function signPairBlueprint(fields: PairBlueprint, privateKey: KeyObject):
  * Read a paired blueprint from outside. Pure: no I/O. Anything unexpected is a refusal with a short code, never a throw.
  * @param input the object, or its JSON text
  * @param now the reader's clock, epoch milliseconds
+ * @param options `emptyHalves`: both halves carry no operation, as in a pairing proposed through a relay (3b-5 §9). Only
+ *   the relayed branch sets it; it is never read off the blueprint. By default each half carries at least one.
  */
-export function verifyPairBlueprint(input: unknown, now: number): PairVerification {
+export function verifyPairBlueprint(input: unknown, now: number, options: { readonly emptyHalves?: boolean } = {}): PairVerification {
   let value = input
   if (typeof input === 'string') {
     if (Buffer.byteLength(input) > PAIR_WIRE_MAX) return refuse('too-large', 'over ' + String(PAIR_WIRE_MAX) + ' bytes')
@@ -147,7 +150,10 @@ export function verifyPairBlueprint(input: unknown, now: number): PairVerificati
   const hosts = value.hosts as [PairHost, PairHost]
   if (hosts[0].id === hosts[1].id || hosts[0].publicKey === hosts[1].publicKey) return refuse('host', 'the two hosts are one')
   if (!Array.isArray(value.ops) || value.ops.length !== 2) return refuse('ops', 'one list of operations per host')
-  for (const half of value.ops) { const bad = opsRefusal(half); if (bad !== undefined) return refuse('ops', bad) }
+  for (const half of value.ops) {
+    const bad = options.emptyHalves === true ? (Array.isArray(half) && half.length === 0 ? undefined : 'a pairing through a relay carries no operation') : opsRefusal(half)
+    if (bad !== undefined) return refuse('ops', bad)
+  }
   if (value.signer !== 0 && value.signer !== 1) return refuse('signer', 'signer is 0 or 1')
   if (typeof value.signature !== 'string') return refuse('signature', 'no signature')
   const blueprint = value as unknown as SignedPairBlueprint
