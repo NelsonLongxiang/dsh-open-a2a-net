@@ -34,7 +34,7 @@ export interface RelayGrantFaceDeps {
 
 /** One concrete next step for each refusal of the book. */
 const NEXT: Readonly<Record<RelayGrantRefusal, string>> = {
-  input: 'Check the fields: pairings are pair_<16 hex> ids of the two other hosts, scope lists distinct faces from "direct", "pair" and "check" (only "direct" opens one so far), notBefore and expiresAt are ISO times with Z or an offset, and expiresAt is after notBefore.',
+  input: 'Check the fields: pairings are pair_<16 hex> ids of the two other hosts, scope lists distinct faces from "direct", "pair" and "check" (only "direct" opens one so far), notBefore and expiresAt are ISO times with Z or an offset, and expiresAt is after notBefore; confirm also names id (grant_<16 hex>), role (sender or receiver) and generation (an integer from 1); change names at least one of scope, notBefore and expiresAt.',
   unpaired: 'Pair with that host first (/__dsh_a2a/pair), then approve or confirm the grant.',
   exists: 'That grant is already held here.',
   revoked: 'That grant was revoked here; relaying again needs a new grant from the relay\'s owner.',
