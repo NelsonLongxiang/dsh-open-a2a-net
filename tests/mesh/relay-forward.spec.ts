@@ -7,10 +7,11 @@
 import { generateKeyPairSync } from 'node:crypto'
 import { createServer } from 'node:http'
 import { join } from 'node:path'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { encodePublicKey } from '../../src/card.ts'
 import { signOriginClaim } from '../../src/origin-claim.ts'
 import { PairedPeers } from '../../src/paired-peers.ts'
+import { TaskLedger } from '../../src/task-ledger.ts'
 import { seedCanvasHistory } from '../fixtures/canvas-history.ts'
 import { bootNode, MockGuiConnection, mockGuiLogin, steerText, tmpHome } from './harness.ts'
 
@@ -37,13 +38,15 @@ const RB = 'pair_00000000000000b2'
 const API_KEY = 'relay-fixture-key'
 const CALLER = 'alpha/0a1b2c3d'
 const TARGET = 'beta/01234567'
+/** A session A's claim (signed as alpha) does not cover. */
+const STRAY = 'delta/0a1b2c3d'
 
 describe('#1477 3b-3b-ii-a: R forwards A\'s request to B', () => {
   it('B takes it under its confirmed grant without a key; R refuses an unknown grant and hands back what B answers', async () => {
     const alpha = await unreachableHost()
     const b = await bootNode({
       name: 'B', session: 'relay-b', team: 'beta', sessionNodes: true, teamScope: true, peers: [alpha.url], originClaimPinnedKeys: true, apiKey: API_KEY,
-      home: seedCanvasHistory(tmpHome(), [{ name: 'ops', members: [CALLER] }]),
+      home: seedCanvasHistory(tmpHome(), [{ name: 'ops', members: [CALLER, STRAY] }]),
     })
     const r = await bootNode({ name: 'R', session: 'relay-r', team: 'relay', sessionNodes: true, originClaimPinnedKeys: true, agentId: 'session-fedcba9876543210' })
     b.ctx.plugin(MockGuiConnection)
@@ -84,10 +87,10 @@ describe('#1477 3b-3b-ii-a: R forwards A\'s request to B', () => {
         const text = await res.text()
         try { return JSON.parse(text) as Record<string, any> } catch { throw new Error(`state of ${node === b ? "B" : "R"} answered ${String(res.status)}: ${text.slice(0, 300)}`) }
       }
-      const message = (task: string) => JSON.stringify({ team: TARGET, message: 'through the relay', caller_session: CALLER, task_id: task, context_id: 'relay-context', wait: false })
+      const message = (task: string, caller = CALLER) => JSON.stringify({ team: TARGET, message: 'through the relay', caller_session: caller, task_id: task, context_id: 'relay-context', wait: false })
       /** A's request as A would send it to B, handed to R. */
-      const viaRelay = async (task: string, grant = grantId) => {
-        const body = message(task)
+      const viaRelay = async (task: string, grant = grantId, caller = CALLER) => {
+        const body = message(task, caller)
         const signed = signOriginClaim({ url: `${b.baseUrl}/a2a/direct`, method: 'POST', body }, { caller: 'alpha', callerUrl: alpha.url, privateKey: aKey.privateKey, unbound: true, now: Date.now() })
         const res = await fetch(`${r.baseUrl}/a2a/relay/${grant}/direct`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...signed }, body })
         return { status: res.status, body: await res.text() }
@@ -110,6 +113,15 @@ describe('#1477 3b-3b-ii-a: R forwards A\'s request to B', () => {
       const [b1, r1] = [await state(b), await state(r)]
       expect([b1.relayHopTaken, b1.relayHopRefused, r1.relayForwarded, r1.relayForwardRefused]).toEqual([1, {}, 1, {}])
 
+      // A session B's owner admitted, outside the zone A's claim covers: B takes it unproven (claim-mismatch), so the task
+      // has no lane back. Its result does not go through R (relay-back §3): the receipt waits for a lane, untried, as
+      // before the relay, and B's outbox still restores (each read here restores it).
+      expect(await asOwnerOn(b, '/__dsh_a2a/canvas', { action: 'add-member', name: 'ops', id: STRAY })).toMatchObject({ ok: true })
+      const stray = await viaRelay('relay-forward-stray', grantId, STRAY)
+      expect(parsed(stray), stray.body).toMatchObject({ delivered: true })
+      const strayRecord = () => new TaskLedger(join(b.home, 'a2a', 'tasks.json')).receipts().find(record => record.taskId === 'relay-forward-stray')
+      await vi.waitFor(() => expect(strayRecord(), JSON.stringify(strayRecord())).toMatchObject({ phase: 'ready', attempts: 0, code: 'RECEIPT_ROUTE_UNAVAILABLE', lane: { kind: 'unresolved' } }), { timeout: 10_000 })
+
       // R: a grant its owner never approved is the same opaque 404 as any other refusal about its records.
       expect(await viaRelay('relay-forward-2', 'grant_00000000000000ff')).toEqual({ status: 404, body: JSON.stringify({ ok: false }) })
       // B: without the key, a request that says it came through a relay is the relay check's to refuse; any other meets the key gate.
@@ -122,7 +134,7 @@ describe('#1477 3b-3b-ii-a: R forwards A\'s request to B', () => {
       expect(parsed(refused)).toMatchObject({ reason: 'relay-hop', delivered: false })
 
       const [r2, b2] = [await state(r), await state(b)]
-      expect([r2.relayForwarded, r2.relayForwardRefused, b2.relayHopTaken, b2.relayHopRefused]).toEqual([2, { grant: 1 }, 1, { input: 1, grant: 1 }])
+      expect([r2.relayForwarded, r2.relayForwardRefused, b2.relayHopTaken, b2.relayHopRefused]).toEqual([3, { grant: 1 }, 2, { input: 1, grant: 1 }])
       // Neither R nor B went online for A's card: both checked A's claim under the key they pinned.
       expect(alpha.cardReads, alpha.cardReads.join('; ')).toEqual([])
     } finally {

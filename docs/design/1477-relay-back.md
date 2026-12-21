@@ -22,21 +22,25 @@ L8 A 里经中继的两条（开关翻转后的处置）不在本片，见第 10
 
 B 收下经中继的请求时，核对结果带着授权号（`relay-hop-check.ts` 的 `relayedClaim` 返回 `relay: { grantId, relayPairId }`）。直投面在主路径上记入站任务行时，把授权号写进任务行的 `relayGrantId`。入站行只记授权号：R 的配对取授权的 `relayPairId`，A 的配对取 `sourcePairId`。A 的外发行上已经有这个字段，在那里与 `targetPairId` 成对（#1583）；三端的授权号是同一个。
 
-直投面另外两处记入站行的地方不记授权号：
+直投面另外四处记入站行的地方不记授权号：
 
 - 跨主机交接：A 把交接记在自己的入站行上，A 的结果入口只认带 `relayGrantId` 与 `targetPairId` 的行（`src/faces/relay-result.ts`），经 R 发回会被拒。交接的结果照旧走对端通道，见第 8 节。
 - 同步路径：要带 `X-A2A-Guard`，R 不转这个头（`relay-forward.ts` 的 `carriedHeaders`），经中继的请求到不了这里。
+- CLI 信箱：`relayedClaim` 不限目标，目标是 B 上已存放的 CLI 句柄、或绑定了 CLI 信箱的团队时，经中继的请求会落到这里。结果由 CLI 自己的回执经 B 的转发发回（`src/direct-forward.ts` 用 `routeDirect` 直连 A，只有 B 自己持有对 A 的 sender 授权时才经中继），不经外发箱，也不用这条 receiver 授权。B 连不到 A 时送不到，见第 8 节。
+- 请求恢复：A 的恢复直连 B，不经 R。只有手工经 R 发出、且 B 的属主已给过恢复同意的请求会到这里；这时入站行已先记下，主路径不会再写授权号，结果走通道。
 
 任务账本有三处照此放行：`trackInbound` 记入；`withRouting` 载入入站行时，只留下格式正确的授权号；`routingOf` 归档时照抄。
 
-授权号不写进 `auth`。`auth` 经 `canonicalAuthorization` 算进回执记录的出生哈希（`receipt-outbox.ts` 的 `receiptBirth`）。往 `auth` 里加字段，降级到旧版后，在途回执的哈希会对不上。授权号记成任务行自己的字段，出生哈希不变。旧版载入时会丢掉它：降级到旧版再升级回来，在途的经中继任务没有了授权号，最终结果改走对端通道。
+授权号不写进 `auth`。`auth` 经 `canonicalAuthorization` 算进回执记录的出生哈希（`receipt-outbox.ts` 的 `receiptBirth`）。往 `auth` 里加字段，降级到旧版后，在途回执的哈希会对不上。授权号记成任务行自己的字段，出生哈希不变。旧版载入时会丢掉它：降级到旧版再升级回来，在途的经中继任务没有了授权号，最终结果改走对端通道。这只对还没投递过的记录成立：经 R 投递过、结果不明的记录停在 `sending`，降级后只做对账，直连查 A 的 `/a2a/query`；A 记的是 `relay-result <taskId>`，查不到，记录一直是结果不明，等到 23 小时的窗口结束（`RECEIPT_REPLAY_WINDOW_ENDED`），期间不再发。
 
 ## 3. B 怎么发结果
 
 回执外发箱投递一条记录时，先看它的任务行：
 
-- 经 R 发：任务行带 `relayGrantId`，且这条回执是最终结果。最终结果的判法与 A、R 的入口相同（`relay-result.ts` 的 `resultIn`），见 `docs/design/1477-relay-result.md` §2 第 4 条：`disposition` 为 `result`、不带 `question` 的 `attention`，或没有 `disposition`。
+- 经 R 发：任务行带 `relayGrantId`，B 验明了调用方（`auth.proof` 为 `origin-claim`），且这条回执是最终结果。最终结果的判法与 A、R 的入口相同（`relay-result.ts` 的 `resultIn`），见 `docs/design/1477-relay-result.md` §2 第 4 条：`disposition` 为 `result`、不带 `question` 的 `attention`，或没有 `disposition`。
 - 照旧走对端通道：其他回执。不结清的回执经中继怎么走，仍留给以后（同文 §2 第 4 条）。
+
+验明的调用方，回执记录出生时的通道就是指向 A 的 `peer`。未验明的（`claim-mismatch`、`unbound`）经中继来的任务，记录出生时没有回 A 的通道，回执照旧等通道或按目录找 A，与有中继之前相同。它若经 R 发出，记录投递过而通道仍未解析；外发箱恢复时只认没投递过的未解析记录（`receiptLaneMatchesBirth`），会把整个外发箱判为损坏，所以不分给 R。
 
 经 R 发的步骤：
 
@@ -89,7 +93,7 @@ A 已收下同一任务的另一份结果时回 409，R 照样交回 B。
 | 409 | A 已收下这个任务的另一份结果：停下，记 `RECEIPT_RELAY_CONFLICT`，不重试 |
 | 前一次结果不明之后的 404 | A 对已结清的任务，去重条目过期（24 小时，或被挤出：至多 256 条，与 `/a2a/direct` 共用）后也回 404。记 `RECEIPT_ACCEPTANCE_UNKNOWN`（结果不明），不重试，照外发箱现行做法提醒 |
 | 其余的 404、400、413 等 | R 或 A 拒收：停下，记 `RECEIPT_RELAY_REFUSED`，不重试 |
-| 429 | 记 `RECEIPT_RELAY_BUSY`，按外发箱退避重试 |
+| 429 | 记 `RECEIPT_RELAY_BUSY`，按外发箱退避重试。前一次结果不明时仍记结果不明：记录留在 `sending`，下一次照旧只对账，之后的 404 仍记 `RECEIPT_ACCEPTANCE_UNKNOWN` |
 | 502、其他 5xx、超时、连接断开 | 记 `RECEIPT_RELAY_UNREACHABLE`（结果不明），按外发箱退避重发。去重条目还在时，A 对同一份回同样的 200 |
 
 映射在 `relay-send.ts` 的 `relayResultAttempt`。
@@ -116,12 +120,16 @@ A 已收下同一任务的另一份结果时回 409，R 照样交回 B。
   - 注释步号对上设计；
   - `path` 拒绝记 debug。
 - ii-d-3（#1595 评审）：结果入口补「尚未生效的授权」的用例，注释步号指向本文第 4 节；`1477-relay-send.md` 照 #1594 评审应改 1、2 与小意见 1、2 改正。
+- #1596 评审：429 保留结果不明（第 5 节）；只把验明调用方的任务分给 R（第 3 节）；第 2 节列全四处入站行，补降级时 `sending` 记录的去向；第 8 节补升级次序与 CLI 信箱；`1477-relay-send.md` 补「查不到就等到窗口结束」。
 
 ## 8. 已知限制
 
 - 不结清的回执（`acknowledged`、`progress`、带 `question` 的 `attention`）仍走对端通道。对端通道要 A 在 B 的种子对端或委托名单里，并直连读 A 的名片；B 连不到 A 时，这些回执送不到。
 - 授权在 B 收下任务后被撤销或过期时，这个任务的结果送不回 A，停在 B 的外发箱里，等属主处理。
 - 经中继的跨主机交接，B 的结果仍走对端通道，B 连不到 A 时送不到。要经 R 回来，A 的结果入口得先认交接记下的入站行。
+- 经中继发到 B 上 CLI 信箱的任务，结果由 CLI 的回执经 B 的转发直连 A（第 2 节），B 连不到 A 时送不到。
+- B 没验明调用方的经中继任务，结果照旧走通道（第 3 节），B 连不到 A 时送不到。
+- 升级次序：先把中继节点升到本版，再升接收方。B 先升而 R 还是 0.8.15 时，R 没有结果入口，回 404：B 收下的经中继任务，最终结果记 `RECEIPT_RELAY_REFUSED` 停下，不重试，R 升级后也不会再发。升级前，B 能直连 A 时这些结果经通道送到。
 
 ## 9. 分片
 

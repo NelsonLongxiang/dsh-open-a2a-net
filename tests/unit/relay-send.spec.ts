@@ -192,6 +192,11 @@ describe('#1477 3b-3b-ii-d relayResultAttempt: what the outbox makes of the rela
 
   it('records a 404 after an unknown attempt as unknown: A answers so for a result it settled and no longer remembers', () => {
     expect(relayResultAttempt({ status: 404 }, true)).toEqual({ confirmed: false, code: 'RECEIPT_ACCEPTANCE_UNKNOWN', retry: false, unknown: true })
+    // A busy relay or no answer after an unknown attempt keeps it unknown, so the 404 that may follow still reads unknown.
+    expect(relayResultAttempt({ status: 429 }, true)).toEqual({ confirmed: false, code: 'RECEIPT_RELAY_BUSY', retry: true, unknown: true })
+    for (const answer of ['unreachable', { status: 502 }] as const) {
+      expect(relayResultAttempt(answer, true)).toEqual({ confirmed: false, code: 'RECEIPT_RELAY_UNREACHABLE', retry: true, unknown: true })
+    }
     expect(relayResultAttempt({ status: 400 }, true)).toEqual({ confirmed: false, code: 'RECEIPT_RELAY_REFUSED', retry: false })
   })
 })
@@ -229,7 +234,7 @@ describe('#1477 3b-3b-ii-d A2aClient.relayResult: the final result to the relay\
 
 describe('#1477 3b-3b-ii-d relayedResultOf: which receipts go back through the relay', () => {
   const claim = { caller: 'alpha', origin: 'https://host-a.example.invalid' }
-  const inbound = { direction: 'inbound' as const, relayGrantId: GRANT, auth: { claim } as never }
+  const inbound = { direction: 'inbound' as const, relayGrantId: GRANT, auth: { claim, proof: 'origin-claim' } as never }
   const final = formatReceipt('t-1', 'done', { outcome: 'completed', disposition: 'result' })
 
   it('a final result for a task taken through the relay goes back that way, signed for A\'s origin', () => {
@@ -237,7 +242,7 @@ describe('#1477 3b-3b-ii-d relayedResultOf: which receipts go back through the r
     const books = { grants: b.grants, paired: b.paired }
     expect(relayedResultOf(inbound, final, books, AT)).toEqual({ route: { baseUrl: R_URL, grantId: GRANT }, audience: claim.origin })
     expect(relayedResultOf(inbound, formatReceipt('t-1', 'done'), books, AT)).toEqual({ route: { baseUrl: R_URL, grantId: GRANT }, audience: claim.origin })
-    expect(relayedResultOf({ ...inbound, auth: { claim: { ...claim, origin: 'https://host-a.example.invalid:8443' } } as never }, final, books, AT)?.audience).toBe('https://host-a.example.invalid:8443')
+    expect(relayedResultOf({ ...inbound, auth: { claim: { ...claim, origin: 'https://host-a.example.invalid:8443' }, proof: 'origin-claim' } as never }, final, books, AT)?.audience).toBe('https://host-a.example.invalid:8443')
     expect(relayedResultOf(inbound, final, books, AT + 2 * HOUR)).toEqual({ route: undefined, audience: claim.origin })
   })
 
@@ -251,6 +256,10 @@ describe('#1477 3b-3b-ii-d relayedResultOf: which receipts go back through the r
     expect(relayedResultOf({ ...inbound, direction: 'outbound' }, final, books, AT)).toBeUndefined()
     expect(relayedResultOf({ direction: 'inbound', auth: { claim } as never }, final, books, AT)).toBeUndefined()
     expect(relayedResultOf({ direction: 'inbound', relayGrantId: GRANT }, final, books, AT)).toBeUndefined()
+    // A caller this host did not prove: the task has no lane back, and its result keeps the lane path.
+    for (const proof of ['claim-mismatch', 'unbound'] as const) {
+      expect(relayedResultOf({ ...inbound, auth: { claim, proof } as never }, final, books, AT)).toBeUndefined()
+    }
     expect(relayedResultOf(undefined, final, books, AT)).toBeUndefined()
   })
 })

@@ -51,7 +51,8 @@ export function relayResultRouteFor(grantId: string, books: { readonly grants: R
 
 /**
  * #1477 3b-3b-ii-d: whether a receipt goes back through a relay (docs/design/1477-relay-back.md §3). A final result for a
- * task this host took through a relay does; any other receipt keeps its lane.
+ * task this host took through a relay from a caller it proved (origin-claim) does: its lane was born pointing at A. Any
+ * other receipt keeps its lane, an unproven caller's included.
  * @param row the task's row
  * @param text the receipt text
  * @param books this host's grant and pairing books
@@ -59,7 +60,7 @@ export function relayResultRouteFor(grantId: string, books: { readonly grants: R
  * @returns undefined to keep the lane; else the route while the grant still carries the result, and A's origin to sign for
  */
 export function relayedResultOf(row: Pick<TaskRecord, 'direction' | 'relayGrantId' | 'auth'> | undefined, text: string, books: { readonly grants: RelayGrants; readonly paired: PairedPeers }, now: number): { readonly route: RelayResultRoute | undefined; readonly audience: string } | undefined {
-  if (row?.direction !== 'inbound' || row.relayGrantId === undefined || row.auth?.claim === undefined) return undefined
+  if (row?.direction !== 'inbound' || row.relayGrantId === undefined || row.auth?.claim === undefined || row.auth.proof !== 'origin-claim') return undefined
   if (!resultIn(Buffer.from(text, 'utf8')).ok) return undefined
   return { route: relayResultRouteFor(row.relayGrantId, books, now), audience: originOf(row.auth.claim.origin) }
 }
@@ -67,14 +68,14 @@ export function relayedResultOf(row: Pick<TaskRecord, 'direction' | 'relayGrantI
 /**
  * #1477 3b-3b-ii-d: what the receipt outbox makes of the relay's answer to a final result (docs/design/1477-relay-back.md §5).
  * A dedupes the same text, so an unknown attempt is sent again; a 404 after one may be A's for a result it settled and
- * no longer remembers, so it is recorded as unknown, not as refused.
+ * no longer remembers, so it is recorded as unknown, not as refused. A busy relay between the two keeps the unknown.
  * @param answer the relay's status, or unreachable when no answer came within the budget
  * @param reconcile whether an earlier attempt ended unknown
  */
 export function relayResultAttempt(answer: { readonly status: number } | 'unreachable', reconcile: boolean): ReceiptAttemptResult {
   if (answer === 'unreachable' || answer.status >= 500) return { confirmed: false, code: 'RECEIPT_RELAY_UNREACHABLE', retry: true, unknown: true }
   if (answer.status === 200) return { confirmed: true }
-  if (answer.status === 429) return { confirmed: false, code: 'RECEIPT_RELAY_BUSY', retry: true }
+  if (answer.status === 429) return { confirmed: false, code: 'RECEIPT_RELAY_BUSY', retry: true, ...(reconcile ? { unknown: true as const } : {}) }
   if (answer.status === 409) return { confirmed: false, code: 'RECEIPT_RELAY_CONFLICT', retry: false }
   if (answer.status === 404 && reconcile) return { confirmed: false, code: 'RECEIPT_ACCEPTANCE_UNKNOWN', retry: false, unknown: true }
   return { confirmed: false, code: 'RECEIPT_RELAY_REFUSED', retry: false }
