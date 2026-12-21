@@ -2799,6 +2799,11 @@ export class MemberExecutor implements Executor {
           this.recordRestartInterrupted(ticket.id, binding.member, assignment.id, runOf(binding))
         }
         this.bindings = this.bindings.filter(b => b !== binding)
+      } else if (current.state === 'running') {
+        // Kept, and no idle will come for the turn on it (#1565 follow-up): a restart ended that turn, and after a plugin
+        // reload in a running process its end no longer matches a run, since the turn-to-run claims lived in memory. It
+        // settles as that idle would: a handed-off Assignment parks and gives the slot back; one with input on its way waits.
+        this.memberIdle(binding.member, { quiet: true, text: '' }, runOf(binding))
       }
     }
     // A waiting Assignment whose ticket ended or moved past pending while this host was down is forgotten before save() prunes orphan caches.
