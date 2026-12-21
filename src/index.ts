@@ -3143,7 +3143,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     deliverToSession: (id, text, _meta, options) => deliverToMember({
       deliver: agent => {
         let messageId: string | undefined
-        followupDelivery.deliver(agent, text, config.team, undefined, undefined, undefined, true, mid => { messageId = mid }, options?.oncePending === true)
+        followupDelivery.deliver(agent, text, config.team, undefined, undefined, undefined, true, mid => { messageId = mid; options?.onMessageId?.(mid) }, options?.oncePending === true)
         return messageId !== undefined ? { ok: true, messageId } : true
       },
       nodeOf: deliverableNode,

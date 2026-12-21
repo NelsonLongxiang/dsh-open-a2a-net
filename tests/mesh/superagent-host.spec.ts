@@ -1009,6 +1009,35 @@ describe('superagent engine in the a2a host', () => {
     } finally { await m.dispose() }
   }, 60_000)
 
+  it('#1602: a member\'s session that takes the card in inside its delivery, as an idle DSH session does, still ends the ticket\'s turn: the next ticket starts', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'sa-claim-inside-'))
+    const m = await mount(home)
+    try {
+      expect(await m.team(R_ID, [M_ID])).toMatchObject({ ok: true, settings: { members: [M_ID] } })
+      // M is idle: its session opens a turn for each follow-up and takes it in before the delivery call returns, and it
+      // keeps working on an assignment card.
+      let turn = 0
+      const cardTurns: number[] = []
+      m.M.holdAssignmentTurn = true
+      m.M.followup = ((message: { content: Array<{ text?: string }> }) => {
+        turn += 1
+        if (message.content.map(b => b.text ?? '').join('').includes('[superagent assignment]')) cardTurns.push(turn)
+        m.M.host?.emit('agent/inbox/claimed', { agent: m.M, message, turn })
+        m.M.steer(message)
+      }) as never
+      const asks: Array<{ triggerId: string }> = []
+      for (const text of ['需求一：加搜索框', '需求二：修复排序']) asks.push(await m.sa({ action: 'request', text }) as never)
+      await vi.waitFor(() => { expect(asks.every(a => m.R.steered.some(t => t.includes(a.triggerId)))).toBe(true) }, { timeout: 8000 })
+      for (const [i, a] of asks.entries()) {
+        await m.tool('superagent_route', m.R, { items: [{ trigger_id: a.triggerId, kind: 'accept', title: `工单${String(i + 1)}`, scope: '小改动', reason: '属主', acknowledgement: '收到' }] })
+      }
+      await vi.waitFor(() => { expect(cardTurns).toHaveLength(1) }, { timeout: 8000 })
+      // The card's turn ends with no report: that end is its ticket's, which parks, and the other ticket starts on M.
+      m.M.host?.emit('agent/status', { agent: m.M as unknown as Agent, status: 'idle', turn: cardTurns[0] })
+      await vi.waitFor(() => { expect(cardTurns).toHaveLength(2) }, { timeout: 8000 })
+    } finally { await m.dispose() }
+  })
+
   it('PR-C1: the A2A executor runs tickets on the fixed members — one slot each, queue, report, relay, follow-ups — and never opens a session', async () => {
     const home = mkdtempSync(join(tmpdir(), 'sa-exec-'))
     const m = await mount(home)
