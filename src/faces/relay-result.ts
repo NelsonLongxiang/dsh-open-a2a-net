@@ -130,6 +130,7 @@ export function registerRelayResultFace(webServer: WebServer, d: RelayResultFace
       const row = d.row(fields.taskId)
       if (row?.relayGrantId === undefined || row.targetPairId === undefined) { refuse('no relayed task'); return }
       const held = grants.lookup(row.relayGrantId)
+      // `active` already says both pairings stand as pinned (`pairingIn`); the check of the pairing below is a second guard.
       if (held.state !== 'active' || held.grant.role !== 'sender' || held.grant.targetPairId !== row.targetPairId) { refuse('grant'); return }
       const publicKey = paired.list()?.find(peer => peer.id === row.targetPairId && peer.revokedAt === null)?.publicKey
       if (publicKey === undefined || !verifyRelayResult(fields, signature, publicKey)) { refuse('signature'); return }

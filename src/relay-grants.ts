@@ -81,7 +81,12 @@ export interface RelayGrant {
 /** The terms an owner approves or confirms: the two other hosts' pairings, the faces and the period. */
 export type RelayGrantTerms = Pick<RelayGrant, 'relayPairId' | 'sourcePairId' | 'targetPairId' | 'scope' | 'notBefore' | 'expiresAt'>
 
-export type RelayGrantRefusal = 'input' | 'unpaired' | 'exists' | 'revoked' | 'unknown' | 'role' | 'stale-generation' | 'full' | 'unreadable'
+export type RelayGrantRefusal = 'input' | 'unpaired' | 'revoked' | 'unknown' | 'role' | 'stale-generation' | 'full' | 'unreadable' | 'audit'
+/**
+ * Runs once the book has taken a change, with the rows it is about to write, before it writes them; `false` leaves the book
+ * as it was, refused as `audit`. The owner's entry writes its audit line here, so the line names what is written (#1581).
+ */
+export type RelayGrantCommit = (rows: readonly [RelayGrant, ...RelayGrant[]]) => boolean
 export type RelayGrantRefused = { readonly ok: false; readonly reason: RelayGrantRefusal }
 export type RelayGrantResult = { readonly ok: true; readonly grant: RelayGrant } | RelayGrantRefused
 /** An endpoint pair approved at once: the grant from the source to the target, and the one back. */
@@ -193,7 +198,7 @@ export class RelayGrants {
    * The relay's owner approves a grant: a new id at generation 1.
    * @param terms the sender's and the receiver's pairings, the faces and the period
    */
-  approve(terms: RelayGrantTerms): RelayGrantResult {
+  approve(terms: RelayGrantTerms, commit?: RelayGrantCommit): RelayGrantResult {
     if (!validInput('relay', terms)) return refuse('input')
     const pinned = this.pin('relay', terms)
     if (pinned === undefined) return refuse('unpaired')
@@ -202,7 +207,7 @@ export class RelayGrants {
     if (inForce(rows) >= RELAY_GRANTS_MAX) return refuse('full')
     let id = `grant_${randomBytes(8).toString('hex')}`
     while (rows.some(row => row.id === id)) id = `grant_${randomBytes(8).toString('hex')}`
-    return this.put(rows, { id, role: 'relay', ...termsOf('relay', terms), pinned, generation: 1, review: this.review(), revokedAt: null })
+    return this.put(rows, commit, { id, role: 'relay', ...termsOf('relay', terms), pinned, generation: 1, review: this.review(), revokedAt: null })
   }
 
   /**
@@ -211,7 +216,7 @@ export class RelayGrants {
    * one step, or neither; each is then changed and revoked on its own.
    * @param terms the source's and the target's pairings, the faces and the period, for the grant from the source
    */
-  approvePair(terms: RelayGrantTerms): RelayGrantPairResult {
+  approvePair(terms: RelayGrantTerms, commit?: RelayGrantCommit): RelayGrantPairResult {
     if (!validInput('relay', terms)) return refuse('input')
     const pinned = this.pin('relay', terms)
     if (pinned === undefined) return refuse('unpaired')
@@ -229,8 +234,8 @@ export class RelayGrants {
     const back: RelayGrantTerms = { ...terms, sourcePairId: terms.targetPairId, targetPairId: terms.sourcePairId }
     const grant: RelayGrant = { id, role: 'relay', ...termsOf('relay', terms), reverseId, pinned, generation: 1, review, revokedAt: null }
     const reverse: RelayGrant = { id: reverseId, role: 'relay', ...termsOf('relay', back), reverseId: id, pinned, generation: 1, review, revokedAt: null }
-    this.put(rows, grant, reverse)
-    return { ok: true, grant, reverse }
+    const written = this.put(rows, commit, grant, reverse)
+    return written.ok ? { ok: true, grant, reverse } : written
   }
 
   /**
@@ -238,7 +243,7 @@ export class RelayGrants {
    * higher generation replaces the terms. A lower or equal generation is refused, and so is a revoked id.
    * @param input the relay's id and generation, this host's role, and the terms as this host's pairings name them
    */
-  confirm(input: RelayGrantTerms & { readonly id: string; readonly role: 'sender' | 'receiver'; readonly generation: number }): RelayGrantResult {
+  confirm(input: RelayGrantTerms & { readonly id: string; readonly role: 'sender' | 'receiver'; readonly generation: number }, commit?: RelayGrantCommit): RelayGrantResult {
     if (typeof input.id !== 'string' || !GRANT_ID.test(input.id) || (input.role !== 'sender' && input.role !== 'receiver')
       || !Number.isSafeInteger(input.generation) || input.generation < 1 || !validInput(input.role, input)) return refuse('input')
     const pinned = this.pin(input.role, input)
@@ -253,7 +258,7 @@ export class RelayGrants {
       // The pairings a grant names never change: a higher generation that names others is not this grant.
       if (PAIRS_OF[input.role].some(field => held[field] !== input[field])) return refuse('input')
     } else if (inForce(rows) >= RELAY_GRANTS_MAX) return refuse('full')
-    return this.put(rows, { id: input.id, role: input.role, ...termsOf(input.role, input), pinned, generation: input.generation, review: this.review(), revokedAt: null })
+    return this.put(rows, commit, { id: input.id, role: input.role, ...termsOf(input.role, input), pinned, generation: input.generation, review: this.review(), revokedAt: null })
   }
 
   /**
@@ -262,7 +267,7 @@ export class RelayGrants {
    * @param id the grant
    * @param change the new faces, start or end
    */
-  change(id: string, change: Partial<Pick<RelayGrantTerms, 'scope' | 'notBefore' | 'expiresAt'>>): RelayGrantResult {
+  change(id: string, change: Partial<Pick<RelayGrantTerms, 'scope' | 'notBefore' | 'expiresAt'>>, commit?: RelayGrantCommit): RelayGrantResult {
     const rows = this.list()
     if (rows === undefined) return refuse('unreadable')
     const held = rows.find(row => row.id === id)
@@ -270,29 +275,33 @@ export class RelayGrants {
     if (held.revokedAt !== null) return refuse('revoked')
     if (held.role !== 'relay') return refuse('role')
     if (this.stateOf(held) === 'unpaired') return refuse('unpaired')
-    // A change changes something: an empty one would only make the sender and the receiver confirm again.
-    if (change.scope === undefined && change.notBefore === undefined && change.expiresAt === undefined) return refuse('input')
-    // What the owner leaves out is kept in the form the book stores: a period 0.8.13 wrote without a zone is read as this
-    // host has read it all along, and only what the owner gives this time must be written with one (#1583 review).
+    // What the owner leaves out is kept as this host has read it all along: a period 0.8.13 wrote without a zone, or a year
+    // past 9999 the book wrote with six digits. Only what the owner gives this time must be an instant with a zone (#1583
+    // review, #1586 review).
     const kept = termsOf('relay', held)
     const terms: RelayGrantTerms = {
       ...kept, scope: change.scope ?? kept.scope, notBefore: change.notBefore ?? kept.notBefore, expiresAt: change.expiresAt ?? kept.expiresAt,
     }
-    if (!validInput('relay', terms) || held.generation >= Number.MAX_SAFE_INTEGER) return refuse('input')
-    return this.put(rows, { ...held, ...termsOf('relay', terms), generation: held.generation + 1, review: this.review() })
+    const given = [change.notBefore, change.expiresAt].filter(time => time !== undefined && time !== null)
+    if (!validTerms('relay', terms) || !given.every(time => typeof time === 'string' && INSTANT.test(time)) || held.generation >= Number.MAX_SAFE_INTEGER) return refuse('input')
+    // A change changes something, by value: one that leaves the terms as they are would only make the sender and the
+    // receiver confirm again.
+    const next = termsOf('relay', terms)
+    if (next.notBefore === kept.notBefore && next.expiresAt === kept.expiresAt && [...next.scope].sort().join() === [...kept.scope].sort().join()) return refuse('input')
+    return this.put(rows, commit, { ...held, ...next, generation: held.generation + 1, review: this.review() })
   }
 
   /**
    * Revoke a grant here, at once: the row stays as a tombstone. Revoking again keeps the first time.
    * @param id the grant
    */
-  revoke(id: string): RelayGrantResult {
+  revoke(id: string, commit?: RelayGrantCommit): RelayGrantResult {
     const rows = this.list()
     if (rows === undefined) return refuse('unreadable')
     const held = rows.find(row => row.id === id)
     if (held === undefined) return refuse('unknown')
     if (held.revokedAt !== null) return { ok: true, grant: held }
-    return this.put(rows, { ...held, revokedAt: new Date(this.now()).toISOString() })
+    return this.put(rows, commit, { ...held, revokedAt: new Date(this.now()).toISOString() })
   }
 
   /** The pairings a role's terms name, pinned as they stand now; undefined when one is not an active pairing here. */
@@ -325,9 +334,10 @@ export class RelayGrants {
 
   /**
    * Write each of `grants` in place of the row with its id, or after the others, keeping the newest tombstones (any of
-   * `grants` among them when it is one). A disk failure throws and changes nothing.
+   * `grants` among them when it is one), once `commit` (when given) agrees. A disk failure throws and changes nothing.
    */
-  private put(rows: readonly RelayGrant[], ...grants: readonly [RelayGrant, ...RelayGrant[]]): RelayGrantResult {
+  private put(rows: readonly RelayGrant[], commit: RelayGrantCommit | undefined, ...grants: readonly [RelayGrant, ...RelayGrant[]]): RelayGrantResult {
+    if (commit !== undefined && !commit(grants)) return refuse('audit')
     const by = new Map(grants.map(grant => [grant.id, grant]))
     const all = [...rows.map(row => by.get(row.id) ?? row), ...grants.filter(grant => !rows.some(row => row.id === grant.id))]
     const older = all.filter(row => row.revokedAt !== null && !by.has(row.id)).sort((a, b) => Date.parse(b.revokedAt!) - Date.parse(a.revokedAt!))
