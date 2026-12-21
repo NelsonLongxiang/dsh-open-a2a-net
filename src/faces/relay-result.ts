@@ -23,6 +23,12 @@ import { registerFace } from './route-policy.ts'
 /** Results taken in per sliding minute: from one address (a relay carries many results), and in all. */
 export const RELAY_RESULT_RATE = { perSource: 60, total: 240 } as const
 
+/**
+ * The key a task's result is kept under, in the store /a2a/direct books its tasks in. The space keeps the two apart: no
+ * task id holds one (`taskIdRefusal`), so no task sent to /a2a/direct can take this key first (#1583 review 应改 2).
+ */
+export const relayResultKey = (taskId: string): string => `relay-result ${taskId}`
+
 /** What A holds for a task id it sent: still owed, or ended; when it went through a relay, the grant and B's pairing. */
 export interface RelayResultRow {
   readonly standing: 'owed' | 'archived'
@@ -128,7 +134,7 @@ export function registerRelayResultFace(webServer: WebServer, d: RelayResultFace
       // L6 A: the time never refuses a result; outside the window it is counted as late.
       if (Math.abs(now() - fields.ts) > ORIGIN_CLAIM_SKEW_MS) counts.late += 1
       // §7: one answer per task. The same result again gets the same 200; another one, 409; the first stays.
-      const key = `relay-result:${fields.taskId}`
+      const key = relayResultKey(fields.taskId)
       const answer = { ok: true, taskId: fields.taskId, outcome: fields.outcome }
       if (row.standing === 'owed') {
         if (d.idempotency.claim(key, fields.bodySha256) === 'conflict') { counts.conflict += 1; send(409, { ok: false, code: 'relay-result-conflict' }); return }

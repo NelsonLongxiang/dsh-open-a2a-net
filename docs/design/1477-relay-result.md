@@ -76,7 +76,7 @@ Ed25519 签名是确定的，实现的单测照这组值逐项比对；另配反
 
 ## 7. 与回执状态机、幂等存储的关联
 
-去重键是 `relay-result:<taskId>`，载荷指纹是 `bodySha256`，用现行的 `IdempotencyStore`（`src/idempotency-store.ts`：`claim` L212–238 回 `fresh`、`replay` 或 `conflict`，`recordOutcome` L291–304 首写为准，`query` L315–326）。A 先找这个任务的外发行（`src/index.ts` 的接线：未结的从 `peek()` 里找，已结的从 `archive()` 里找，入站行不算），再按下表走：
+去重键是 `relay-result <taskId>`（中间是空格：任务号不能含空白，`/a2a/direct` 收的任务因此占不到这个键，#1583 评审应改 2），载荷指纹是 `bodySha256`，用现行的 `IdempotencyStore`（`src/idempotency-store.ts`：`claim` L212–238 回 `fresh`、`replay` 或 `conflict`，`recordOutcome` L291–304 首写为准，`query` L315–326）。A 先找这个任务的外发行（`src/index.ts` 的接线：未结的从 `peek()` 里找，已结的从 `archive()` 里找，入站行不算），再按下表走：
 
 | 任务行 | 存储 | 做什么 |
 |---|---|---|
@@ -108,7 +108,7 @@ Ed25519 签名是确定的，实现的单测照这组值逐项比对；另配反
 
 ## 9. 对照 C-min §4.1 与 §4.3
 
-- §4.1 硬门槛（`docs/protocol/delivery-origin-auth-c-min.md` L185）：新回调路由要有 ≥ ±5 分钟的去重，才能开放中继。这里键 `relay-result:<taskId>` 留 24 小时，加上第 7 节不依赖存储的「已结即拒」。
+- §4.1 硬门槛（`docs/protocol/delivery-origin-auth-c-min.md` L185）：新回调路由要有 ≥ ±5 分钟的去重，才能开放中继。这里键 `relay-result <taskId>` 留 24 小时，加上第 7 节不依赖存储的「已结即拒」。
 - 读体之前的准入：长度上限与按来源地址限速（第 5 节第 1 项）。
 - §4.3：R 只搬运字节。A 只认自己钉下的 B 公钥和自己的授权记录；同一份结果经 R 还是直接到，A 的判定和应答都一样。
 
