@@ -1855,13 +1855,17 @@ export class SuperagentHost {
   /**
    * #965 T08: a local member session claimed `messageId` from its inbox into runtime `turn`.
    * Only a host-issued `messageId` recorded at delivery time binds `(sessionId, turn)`; any unrecognized or non-superagent
-   * message leaves that turn unbound without disturbing other turns, so an unattributed turn can never inherit an earlier run.
+   * message that opens a turn leaves that turn unbound without disturbing other turns, so an unattributed turn can never
+   * inherit an earlier run. One taken into the turn that runs (a steer, a host's injection) leaves that turn's run as it is:
+   * the turn is still the one that took the ticket's message, and its end is the ticket's (#1565 follow-up).
    */
   memberInboxClaimed(sessionId: string, messageId?: string, turn?: number): void {
     const key = typeof messageId === 'string' && messageId !== '' ? `${sessionId}\u0000${messageId}` : undefined
     const delivered = key !== undefined ? this.deliveredMessageRuns.get(key) : undefined
     const numbered = typeof turn === 'number' && Number.isInteger(turn) && turn >= 0 ? turn : undefined
     if (numbered !== undefined) {
+      const opens = this.openTurns.get(sessionId) !== numbered
+      this.endOpenTurn(sessionId, numbered)
       this.unnumberedTurnRuns.delete(sessionId)
       const map = this.turnMapOf(sessionId)
       this.openTurns.delete(sessionId)
@@ -1876,7 +1880,7 @@ export class SuperagentHost {
         this.memberEvent(sessionId, 'read', delivered.run)
         return
       }
-      map.delete(numbered)
+      if (opens) map.delete(numbered)
       this.memberEvent(sessionId, 'read', undefined)
       return
     }
@@ -1901,6 +1905,22 @@ export class SuperagentHost {
     }
     this.unnumberedTurnRuns.delete(sessionId)
     this.memberEvent(sessionId, 'read', undefined)
+  }
+
+  /**
+   * #1565 follow-up: a claim into a new turn means the session's open turn ended (a session runs one turn at a time).
+   * The host hears a turn end only when the whole agent goes idle, and back-to-back turns never do: a ticket's turn that
+   * the seat's own plan followed at once kept the member's one slot for good. So the open turn's run hears its end now,
+   * unless that run goes on: this claim, or a message still waiting in the session, is its own. The turn's run stays
+   * recorded, for a late report of that turn; a later idle for it finds the ticket settled.
+   */
+  private endOpenTurn(sessionId: string, turn: number): void {
+    const open = this.openTurns.get(sessionId)
+    const ended = open === undefined || open === turn ? undefined : this.turnRuns.get(sessionId)?.get(open)
+    if (ended === undefined) return
+    const prefix = `${sessionId}\u0000`
+    for (const [key, waiting] of this.deliveredMessageRuns) if (key.startsWith(prefix) && waiting.run === ended.run) return
+    this.memberEvent(sessionId, 'idle', ended.run)
   }
 
   /**
