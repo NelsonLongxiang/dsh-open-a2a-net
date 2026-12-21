@@ -237,7 +237,10 @@ export function registerRelayForwardFace(webServer: WebServer, d: RelayForwardFa
     const at = now()
     const verdict = callerOf(req, RELAY_OFFERS_PATH, at)
     if (verdict?.ok !== true) { refuse('claim'); return }
-    const rows = grants.list() ?? []
+    const read = grants.list()
+    // A book this host cannot read offers nothing, as an empty one does; the host's log tells the two apart (#1609 review).
+    if (read === undefined) d.logger?.warn('[a2a] relay offers: the grants book cannot be read; none offered')
+    const rows = read ?? []
     const peers = paired.list() ?? []
     const live = (row: RelayGrant | undefined): row is RelayGrant => row !== undefined && row.role === 'relay' && grants.stateOf(row) === 'active'
       && inPeriod(row, at)

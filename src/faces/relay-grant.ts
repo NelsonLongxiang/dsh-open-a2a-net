@@ -45,7 +45,7 @@ const NEXT: Readonly<Record<RelayGrantRefusal, string>> = {
   unknown: 'No grant with that id is held here; list them with GET.',
   role: 'Approve and change grants on the relay; confirm them on the sender and the receiver.',
   'stale-generation': 'Confirm the generation the relay\'s owner shows now; a change takes a higher one than this host holds.',
-  full: 'This host has as many grants in force as it keeps: revoke one no longer used, then try again.',
+  full: 'This host has as many grants in force as it keeps: revoke one no longer used (a pair takes two places), then try again.',
   unreadable: 'The grants book cannot be read; it was left as it is. Check relay-grants.json in the host\'s a2a directory.',
   audit: 'The owner audit could not be written, so nothing changed; try again once the host can write it.',
 }

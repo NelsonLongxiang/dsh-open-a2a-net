@@ -340,12 +340,17 @@ describe('#1477 3b-5: R offers the grant pairs it relays to the hosts at their e
     ])
   })
 
-  it('offers no single grant, no pair with a row revoked, and none outside the period', async () => {
+  it('offers no single grant, no pair with a row revoked, none outside the period, and none from a book it cannot read', async () => {
     expect((await offersOf(relay({ scope: ['direct', 'pair'] }), ['alpha', A_URL])).offers).toEqual([])
     const r = relay({ pair: true })
     expect(r.grants.revoke(r.reverseId!).ok).toBe(true)
     expect((await offersOf(r, ['alpha', A_URL])).offers).toEqual([])
     expect((await offersOf(relay({ pair: true, at: AT + 2 * HOUR }), ['alpha', A_URL])).offers).toEqual([])
+    expect((await offersOf(relay({ pair: true, notBefore: AT + HOUR / 2 }), ['alpha', A_URL])).offers).toEqual([])
+    const unreadable = relay({ pair: true })
+    writeFileSync(unreadable.relayGrantsPath, '{')
+    expect((await offersOf(unreadable, ['alpha', A_URL])).offers).toEqual([])
+    expect(unreadable.logged.filter(([level]) => level === 'warn')).toEqual([['warn', '[a2a] relay offers: the grants book cannot be read; none offered']])
   })
 
   it('offers only two rows that name each other between the same two hosts', async () => {

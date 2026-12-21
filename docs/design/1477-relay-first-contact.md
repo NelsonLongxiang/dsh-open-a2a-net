@@ -62,7 +62,7 @@ A、B 两台主机互相连不上，各自都和 R 配过对、复核过；R 是
 
 ### 4.3 取要约：`GET /a2a/relay/offers`
 
-- 发给 R 本身。调用方带 OriginClaim（Sig2），R 用钉选验过。与 R 配对过、复核过的主机都能取：A 在提出前取，B 在接受前和代次变更后取（第 8 节）。
+- 发给 R 本身。调用方带 OriginClaim（Sig2），R 用钉选验过。受众是 R 的名片地址或 R 配的 `originClaimAudiences` 之一：R 只认这些，不把请求到达的地址算进去（第 4 片的 A 照此签）。与 R 配对过、复核过的主机都能取：A 在提出前取，B 在接受前和代次变更后取（第 8 节）。
 - R 列出调用方是源或目标、还没撤销、在期内的授权，签名交回（第 8 节）。没有就回空表，不回 404，因为调用方已经是 R 的配对对象。
 - 一对授权按两个方向各出一份要约，各以自己那条在前，所以一对的两端各拿到两份。只列成对批准、两行都有效、都在期内、互相指着的授权；单条批准的（`approve`）不列，首接两步都要同时写两条。
 - 调用方用本机与 R 那条配对钉选的公钥验要约签名。
@@ -212,16 +212,16 @@ review: {
 
   ```
   ["a2a-relay-offer/1", R 的指纹, ts,
-   [A→B 的 id, generation, scope, notBefore, expiresAt],
-   [B→A 的 id, generation, scope, notBefore, expiresAt],
-   A 的指纹, A 的地址, B 的指纹, B 的地址]
+   [源→目标 的 id, generation, scope, notBefore, expiresAt],
+   [目标→源 的 id, generation, scope, notBefore, expiresAt],
+   源的指纹, 源的地址, 目标的指纹, 目标的地址]
   ```
 
-  `ts` 是 R 签的时间，页面用来显示新旧。地址是 R 认得的 A、B 的地址（R–A、R–B 配对行的 `baseUrl`），由 R 担保：R 直连核过它们。向量随第 2 片冻结。
+  `ts` 是 R 签的时间，页面用来显示新旧。地址是 R 认得的两端的地址（R 与两端那两条配对行的 `baseUrl`），由 R 担保：R 直连核过它们。向量随第 2 片冻结。
 
-  第一格是这份要约的那条授权，A、B 按它的源和目标读；B→A 那条的要约里 B 在前。`ts`（毫秒）和代次写成十进制字符串，签名是标准 base64，与本跳证明一致（`src/relay-hop.ts`）。应答是 `{ ok: true, offers: [{ text, signature }] }`；收方验签后读交来的原文，不再序列化（`src/relay-offer.ts`）。
+  第一个授权格（第 4 项）是这份要约的那条授权，源和目标按它读：A→B 那条的要约里 A 是源，B→A 那条的要约里 B 是源。`ts`（毫秒）和代次写成十进制字符串，签名是标准 base64，与本跳证明一致（`src/relay-hop.ts`）。应答是 `{ ok: true, offers: [{ text, signature }] }`；收方验签后读交来的原文，不再序列化（`src/relay-offer.ts`）。
 
-  冻结向量（`tests/unit/relay-offer.spec.ts`）：R 的钥匙同本跳向量（种子 0x20…0x3f，公钥 `MCowBQYDK2VwAyEAKay64UG8yvCyLhqU000LxzYeUm0L/hLIl5S8kyKWbdc=`），A、B 的钥匙种子是 0x40…0x5f、0x60…0x7f。原文是下面一行，签名是 `5UOI7W3buxeBZmL3T7Y0Lmr0xGafYMK91txaR1IopkLTtMs9huS1ICJ50H/OkazX1jx/X1/UAaPhjctU+UalBw==`。
+  冻结向量（`tests/unit/relay-offer.spec.ts`）：R 的钥匙同本跳向量（种子 0x20…0x3f，公钥 `MCowBQYDK2VwAyEAKay64UG8yvCyLhqU000LxzYeUm0L/hLIl5S8kyKWbdc=`），A、B 的钥匙种子是 0x40…0x5f、0x60…0x7f。三把钥匙都按本跳向量的 PKCS#8 前缀由种子生成（[1477-relay-hop.md](1477-relay-hop.md) 第 4 节），指纹是公钥 SPKI DER 的 SHA-256 十六进制。原文是下面一行，签名是 `5UOI7W3buxeBZmL3T7Y0Lmr0xGafYMK91txaR1IopkLTtMs9huS1ICJ50H/OkazX1jx/X1/UAaPhjctU+UalBw==`。
 
   ```
   ["a2a-relay-offer/1","824c89aa8efb95ef93629b4519599129cace4adac9a6180daba31ceed41ecee6","1766275200000",["grant_00000000000000c3","3",["direct","pair","check"],"2025-12-21T00:00:00.000Z","2026-01-21T00:00:00.000Z"],["grant_00000000000000d4","1",["direct","pair"],"2025-12-21T00:00:00.000Z","2026-01-21T00:00:00.000Z"],"788de5096f8b530eef97a4015cffb7cfeb260c23795b846bf8112682a93b1101","https://host-a.example.invalid","c7c4c473d09d1bdb37e2a6c5aae8dc137b666abf926c4ca9c8f0a177c5e31a62","https://host-b.example.invalid/mount"]
@@ -286,9 +286,9 @@ review: {
   - 要重来：各端先撤销本机的旧授权记录，再由 R 的属主另批一对，B 的属主再发邀请。重新配对接不过旧授权：同一授权号再确认，要代次更高、钉的配对相同（`src/relay-grants.ts`；协议 §5）。所以 A 的提出页跳过本机已持有、钉在别的配对上的授权号（第 4.3 节）。今天 `add` 遇到同钥或同址的有效行会拒，所以重来之前先 `unpair`。
 - **授权账本回退**：
   - 第 1 片起，账本认得 `pair`、`check`，回退到第 1 片之后的版本照常读。
-  - 第 1 片之前的版本只认 `direct`。账本里只要有一行带 `pair` 或 `check`，整本读作 unreadable，本机中继全停（失败即关）。撤销过的行也算：撤销只加 `revokedAt`，作用面留着，墓碑还要保留最近 256 条（`src/relay-grants.ts`）。
+  - 第 1 片之前的版本只认 `direct`。账本里只要有一行带 `pair` 或 `check`，整本读作 unreadable，这台主机不再经中继收发（作为 A，发给 B 的请求改走直连；失败即关）。撤销过的行也算：撤销只加 `revokedAt`，作用面留着，墓碑还要保留最近 256 条（`src/relay-grants.ts`）。
   - 账本里有这类行，又要回退到第 1 片之前时：停服务，把 `<dsh-home>/a2a/relay-grants.json` 移到别处留档，再回退。旧版本读到没有账本，就是空账本，读得通（`src/relay-grants.ts` 的 `list`）。代价是本机只含 `direct` 的其他授权也一起停了。之后 R 的属主重批（只选 `direct`），两端确认新的一对。配对账本不动。
-  - 回退的是 R 时，没回退的 A、B 先撤销本机的旧授权行，再确认新的。`relayRouteFor` 取账本里第一条有效授权，旧行不撤会一直选那条 R 已经不认识的。
+  - 回退的是 R 或 B 时，没回退的各端先撤销本机的旧授权行，再确认新的。`relayRouteFor` 取账本里第一条有效的 sender 行，旧行不撤会一直选那条回退的一端已经不认的。
   - 发版说明写进升级注意。
 - **升级次序**：先升 R，再升 B，最后升 A。
   - 旧 R 不认 `pair`、`card`、`check` 路径，回 404；对 `GET /a2a/relay/offers` 也回 404，A 的页面读成「R 不支持」。
@@ -297,7 +297,7 @@ review: {
 ## 13. 分片
 
 1. 账本两处：
-   - `review` 加 `note`，`review-pair` 收属主写的依据来源；`relay` 随第 3 片写；
+   - `review` 加 `note`，`review-pair` 收属主补写的依据细节；`relay` 随第 3 片写；
    - 授权账本认得 `pair`、`check`，只认得，不开面。测试：带这两个作用面的行（墓碑也算）读得通；账本文件不在时读作空账本（今天就这样，补一条断言，第 12 节的回退步骤靠它）。
 
    这一片不开任何经中继的新面。
