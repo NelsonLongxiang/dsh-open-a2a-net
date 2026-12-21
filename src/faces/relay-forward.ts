@@ -313,7 +313,9 @@ export function registerRelayForwardFace(webServer: WebServer, d: RelayForwardFa
       const count = (why: RelayForwardRefusal): void => {
         d.counts.refused[why] = (d.counts.refused[why] ?? 0) + 1
         // A scan of `/a2a/relay…` is counted; its lines go to debug.
-        const line = `[a2a] relayed request on ${grantId} from ${source} refused (${why})`
+        // A request for offers names no grant: its line says what it was (#1609 review).
+        const subject = pathOf(req.url ?? '') === RELAY_OFFERS_PATH ? 'relay offers request' : `relayed request on ${grantId}`
+        const line = `[a2a] ${subject} from ${source} refused (${why})`
         if (why === 'path') d.logger?.debug?.(line)
         else d.logger?.warn(line)
       }

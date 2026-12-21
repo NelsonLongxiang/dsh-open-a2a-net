@@ -395,6 +395,8 @@ describe('#1477 3b-5: R offers the grant pairs it relays to the hosts at their e
     expect(await offersOf(r, ['alpha', A_URL], { to: B_URL })).toMatchObject({ status: 404, text: opaque })
     expect(await offersOf(r, ['alpha', A_URL], { method: 'POST' })).toMatchObject({ status: 404, text: opaque })
     expect(r.counts).toEqual({ forwarded: 0, refused: { claim: 2, path: 1 } })
+    const refused = (why: string) => `[a2a] relay offers request from 10.0.0.2 refused (${why})`
+    expect(r.logged).toEqual([['warn', refused('claim')], ['warn', refused('claim')], ['debug', refused('path')]])
     expect(r.sent).toEqual([])
   })
 })
