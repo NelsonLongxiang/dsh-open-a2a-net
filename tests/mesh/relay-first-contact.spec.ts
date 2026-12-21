@@ -78,7 +78,7 @@ describe('#1477 3b-5 slice 4: A reads through R what it would propose to B under
   it('A proposes to B through R on the invite, B\'s owner accepts, and each end holds the pairing under R with the grant pair R\'s owner approved', async () => {
     const { a, b, keyOf, asOwnerOn, approved, invite, dispose } = await threeHosts()
     try {
-      const proposed = await asOwnerOn(a, '/__dsh_a2a/pair', { action: 'propose', invite, relayPairId: AR, basis: 'peer-host-ui' })
+      const proposed = await asOwnerOn(a, '/__dsh_a2a/pair', { action: 'propose', invite, relayPairId: AR, grantId: approved.grant.id, basis: 'peer-host-ui' })
       expect(proposed, JSON.stringify(proposed)).toMatchObject({ ok: true, state: 'proposed', peerState: 'pending' })
       const pairId = proposed.pairId as string
       const pending = ((await (await fetch(`${b.baseUrl}/__dsh_a2a/pair`, { headers: mockGuiLogin() })).json()) as { pending: Array<Record<string, unknown>> }).pending

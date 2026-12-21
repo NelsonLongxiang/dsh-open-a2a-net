@@ -1092,7 +1092,7 @@ describe('#1477 3b-5 slice 4 pair faces — what A reads before proposing throug
     const ask = async (over: Record<string, unknown> = {}) =>
       await hostA.call('/__dsh_a2a/pair', 'POST', { action: 'relay-offers', invite, relayPairId: RELAY_PAIR, ...over }, { headers: ownerHeaders })
     const propose = async (over: Record<string, unknown> = {}) =>
-      await hostA.call('/__dsh_a2a/pair', 'POST', { action: 'propose', invite, relayPairId: RELAY_PAIR, basis: 'peer-host-ui', ...over }, { headers: ownerHeaders })
+      await hostA.call('/__dsh_a2a/pair', 'POST', { action: 'propose', invite, relayPairId: RELAY_PAIR, basis: 'peer-host-ui', grantId: GRANT, ...over }, { headers: ownerHeaders })
     /** R handing A's proposal to B, and B's signed receipt for what it read; `sent` keeps each body. */
     const sent: string[] = []
     const receipt = (over: {
@@ -1233,6 +1233,8 @@ describe('#1477 3b-5 slice 4 pair faces — what A reads before proposing throug
     await refused({ basis: 'pairing-confirmation' }, 400, 'review-basis')
     await refused({ basis: undefined }, 400, 'review-basis')
     await refused({ note: 'x'.repeat(10_000) }, 400, 'review-note')
+    await refused({ grantId: undefined }, 400, 'grant')
+    await refused({ grantId: 'grant' }, 400, 'grant')
     await refused({ relayPairId: 'pair_00000000000000ff' }, 404, 'unknown')
     const card = s.own.card
     delete s.own.card
@@ -1245,6 +1247,8 @@ describe('#1477 3b-5 slice 4 pair faces — what A reads before proposing throug
     await refused({}, 409, 'address')
     expect(pairRefusalNext('address')).toContain('through a relay, the address the relay holds for this host')
     s.routes[OFFERS] = s.json(200, { ok: true, offers: [signRelayOffer(s.fields, s.relay.privateKey)] })
+    // Only under the grant of the offer the owner agreed to.
+    await refused({ grantId: 'grant_00000000000000ee' }, 409, 'no-offer')
     expect(s.sent).toEqual([])
 
     // R's answers, and receipts that are not B's for this proposal.
@@ -1281,6 +1285,8 @@ describe('#1477 3b-5 slice 4 pair faces — what A reads before proposing throug
     expect(pairRefusalNext('no-offer')).toContain('propose with a fresh invite from the peer\'s owner')
     s.routes[OFFERS] = s.json(200, { ok: true, offers: [another, signRelayOffer(s.fields, s.relay.privateKey)] })
     s.routes[PAIR] = s.receipt({ signed: { ts: String(NOW + 4 * 60_000) } })
+    // The proposal kept went out under GRANT: another grant the relay offers is no way for it.
+    await refused({ grantId: 'grant_00000000000000e5' }, 409, 'no-offer')
     expect(await s.propose()).toMatchObject({ status: 200, body: { ok: true, pairId: kept.blueprint.pairId, peerState: 'pending' } })
     expect(new Set(s.sent).size).toBe(1)
     // Its grants are held now, so the relay offers nothing more for this invite.

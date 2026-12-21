@@ -49,7 +49,7 @@ import {
   type PairedReview, type PairedReviewBasis,
 } from '../paired-peers.ts'
 import { carriesRelayHeader } from '../relay-hop.ts'
-import { RelayGrants, type RelayGrant, type RelayGrantCommit, type RelayGrantConfirmation, type RelayGrantScope } from '../relay-grants.ts'
+import { GRANT_ID, RelayGrants, type RelayGrant, type RelayGrantCommit, type RelayGrantConfirmation, type RelayGrantScope } from '../relay-grants.ts'
 import { readRelayOffer, type RelayOffer, type RelayOfferGrant } from '../relay-offer.ts'
 import { checkRelayedProposal } from '../relay-pair-intake.ts'
 import { inviteIdOf, inviteProofOf, pairPendingHolds, signPairPending } from '../relay-pair-proof.ts'
@@ -175,6 +175,8 @@ export function pairRefusalNext(code: string): string {
       return 'the peer rejected the pairing proposal (invite expired/used, rate limit, pending cap, or card mismatch); issue a fresh invite on the peer and retry; through a relay, the 404 may be the relay\'s own refusal too, which its log names'
     case 'id':
       return 'pass a valid pairId (pair_<16 hex>)'
+    case 'grant':
+      return 'pass grantId: the id of the grant the offer the owner agreed to opens with (the first cell of its grant, as relay-offers lists it)'
     case 'unknown':
       return 'run GET /__dsh_a2a/pair to list current pending proposals and paired peers, then retry with a valid id'
     case 'wrong-host':
@@ -233,7 +235,7 @@ export function pairRefusalNext(code: string): string {
     case 'relay-answer':
       return 'the relay\'s answer, or the card it handed back, could not be read; check that the relay runs a version that offers first contact through a relay, then retry'
     case 'no-offer':
-      return 'the relay offers no grant pair for this invite: its owner approves the pair of this host and the peer with approve-pair and the pair face, and the peer\'s address the relay holds must be one the invite lists; a grant id this host already holds is not offered again; a proposal that went out with this invite goes only under its first grant until the invite ends, so when the relay no longer offers that grant, propose with a fresh invite from the peer\'s owner'
+      return 'the relay offers no grant pair for this invite, or not the one given: read its offers again (relay-offers) and propose under one it shows; when it shows none, its owner approves the pair of this host and the peer with approve-pair and the pair face, and the peer\'s address the relay holds must be one the invite lists; a grant id this host already holds is not offered again; a proposal that went out with this invite goes only under its first grant until the invite ends, so when the relay no longer offers that grant, propose with a fresh invite from the peer\'s owner'
     case 'peer-unsupported':
       return 'the peer does not take a pairing proposal through a relay yet (its card does not declare relayPair); upgrade the peer, or pair directly'
     case 'receipt':
@@ -748,13 +750,22 @@ export function registerPairFaces(webServer: WebServer, d: PairFaceDeps): void {
     for (const [id, kept] of relayProposals) if (kept.expires <= ts) relayProposals.delete(id)
     const given = basisInput(body)
     if (!given.ok) { refuseControl(res, 400, given.code, given.error); return }
+    // The owner agrees to the offer it was shown (§8): the proposal names that offer's grant and goes under it only.
+    const grantId = typeof body.grantId === 'string' ? body.grantId : ''
+    if (!GRANT_ID.test(grantId)) { refuseControl(res, 400, 'grant', 'grantId must name the grant of the offer the owner agreed to (grant_<16 hex>)'); return }
     const contact = await relayContact(body.relayPairId, invite)
     if (!contact.ok) { refuseControl(res, contact.status, contact.code, contact.error); return }
     const { relay, card, own } = contact
     const inviteId = inviteIdOf(invite.nonce)
     const kept = relayProposals.get(inviteId)
-    const offer = kept === undefined ? contact.offers[0] : contact.offers.find(fits => fits.fields.grant[0] === kept.grantId)
-    if (offer === undefined) { refuseControl(res, 409, 'no-offer', `relay ${relay.id} no longer offers the grant this proposal went out under`); return }
+    // A kept proposal goes again under its own grant only (§6).
+    const offer = kept !== undefined && kept.grantId !== grantId ? undefined : contact.offers.find(fits => fits.fields.grant[0] === grantId)
+    if (offer === undefined) {
+      refuseControl(res, 409, 'no-offer', kept !== undefined && kept.grantId !== grantId
+        ? `this invite's proposal went out under ${kept.grantId}, not ${grantId}`
+        : `relay ${relay.id} does not offer ${grantId} for this invite`)
+      return
+    }
     const targetUrl = offer.fields.targetUrl
     const fromUrl = confirmedOwnAddresses().find(address => originOf(address) === originOf(offer.fields.sourceUrl))
     if (fromUrl === undefined) { refuseControl(res, 409, 'address', `relay ${relay.id} holds ${offer.fields.sourceUrl} for this host, not one of its confirmed pairing addresses`); return }
