@@ -2,9 +2,11 @@
  * #838 S2e: browser-owner host-pairing panel for `GET/POST /__dsh_a2a/pair`.
  *
  * Host pairing stays strictly browser-owner-only (`delegate: false` on the host): this panel shows the host's own
- * pairing identity, issues one-time invites, lets the owner inspect full 64-hex fingerprints and ops of pending
- * inbound proposals before confirming or rejecting, and runs bilateral link-check / unpair / revoke (with opt-in
- * network rollback) on paired hosts. Every string from the host is rendered strictly via `textContent`.
+ * pairing identity, issues one-time invites, proposes to a peer with the invite its owner gave (directly, or through a
+ * relay this host is paired with, #1477 3b-5), lets the owner inspect the ops of pending inbound proposals and their
+ * full 64-hex fingerprints (except through a relay, where the owner types the fingerprint read on the peer itself)
+ * before confirming or rejecting, and runs bilateral link-check / unpair / revoke (with opt-in network rollback) on
+ * paired hosts. Every string from the host is rendered strictly via `textContent`.
  * @module
  */
 
@@ -37,11 +39,6 @@ export interface PendingHostPairRow {
   readonly relay?: PendingRelayInfo
 }
 
-/**
- * #1477 3b-5: what the relay's offer says, as the owner sees it before accepting (docs/design/1477-relay-first-contact.md
- * §8): the pairing with the relay, and the grant to this host with the one back. The host verified the offer when the
- * proposal came in; the page only reads it to show it.
- */
 /** One grant of a relay's offer: its faces, period and generation, as the relay signed them. */
 export interface PendingRelayGrant {
   readonly scope: readonly string[]
@@ -50,6 +47,11 @@ export interface PendingRelayGrant {
   readonly generation: string
 }
 
+/**
+ * #1477 3b-5: what the relay's offer says, as the owner sees it before accepting (docs/design/1477-relay-first-contact.md
+ * §8): the pairing with the relay, and the grant to this host with the one back. The host verified the offer when the
+ * proposal came in; the page only reads it to show it.
+ */
 export interface PendingRelayInfo {
   readonly pairId: string
   /** The peer to this host. */
@@ -58,6 +60,29 @@ export interface PendingRelayInfo {
   readonly back: PendingRelayGrant
   /** The peer's address as the relay holds it. */
   readonly sourceUrl: string
+}
+
+/**
+ * #1477 3b-5 slice 4: an offer a relay holds for this host and the invite's host, as `relay-offers` answers it: the grant
+ * this host sends under, the one back, and the two addresses the relay holds. The host verified the offer under the key
+ * it pinned for the relay; the page only reads it to show it.
+ */
+export interface RelayOfferView {
+  /** This host to the peer. */
+  readonly grant: PendingRelayGrant
+  /** The peer back to this host. */
+  readonly back: PendingRelayGrant
+  /** This host's address as the relay holds it. */
+  readonly sourceUrl: string
+  /** The peer's address, one the invite lists. */
+  readonly targetUrl: string
+}
+
+export interface RelayOffersView {
+  readonly relayPairId: string
+  readonly offers: readonly RelayOfferView[]
+  /** The peer's card as read through the relay, under the invite's fingerprint. */
+  readonly peer: { readonly name: string; readonly team: string }
 }
 
 export interface PairedHostRow {
@@ -125,8 +150,14 @@ function nonEmptyText(value: unknown, max = 256): value is string {
   return typeof value === 'string' && value.trim() !== '' && value.length <= max
 }
 
-/** #1477 3b-5: one grant of an offer as the accept page lists it. */
+/** #1477 3b-5: one grant of an offer as the accept and propose pages list it. */
 const grantText = (grant: PendingRelayGrant): string => `作用面 ${grant.scope.join(', ')}，期限 ${grant.notBefore} 至 ${grant.expiresAt}，代次 ${grant.generation}`
+
+/** #1477 3b-5: a grant cell of a relay's offer, as the relay signed it: id, generation, faces, not before, expires at. */
+type GrantCell = [string, string, string[], string, string]
+const grantCell = (cell: unknown): cell is GrantCell => Array.isArray(cell) && cell.length === 5
+  && cell.every((value, i) => i === 2 ? Array.isArray(value) && value.every(face => typeof face === 'string') : typeof value === 'string')
+const termsOf = (cell: GrantCell): PendingRelayGrant => ({ scope: cell[2], notBefore: cell[3], expiresAt: cell[4], generation: cell[1] })
 
 /** #1477 3b-5: a pending proposal's relay mark and offer, read for display; undefined when either cannot be read. */
 function pendingRelayOf(raw: unknown): PendingRelayInfo | undefined {
@@ -134,12 +165,21 @@ function pendingRelayOf(raw: unknown): PendingRelayInfo | undefined {
   let cells: unknown
   try { cells = JSON.parse(raw.offer.text) } catch { return undefined }
   if (!Array.isArray(cells) || cells.length !== 9) return undefined
-  const grantCell = (cell: unknown): cell is [string, string, string[], string, string] => Array.isArray(cell) && cell.length === 5
-    && cell.every((value, i) => i === 2 ? Array.isArray(value) && value.every(face => typeof face === 'string') : typeof value === 'string')
   const [, , , grant, back, , sourceUrl] = cells as unknown[]
   if (!grantCell(grant) || !grantCell(back) || !safeHttpUrl(sourceUrl)) return undefined
-  const terms = (cell: [string, string, string[], string, string]): PendingRelayGrant => ({ scope: cell[2], notBefore: cell[3], expiresAt: cell[4], generation: cell[1] })
-  return { pairId: raw.pairId, grant: terms(grant), back: terms(back), sourceUrl }
+  return { pairId: raw.pairId, grant: termsOf(grant), back: termsOf(back), sourceUrl }
+}
+
+/** #1477 3b-5 slice 4: what `relay-offers` answers, read for display; undefined when any of it cannot be read. */
+export function relayOffersOf(raw: unknown): RelayOffersView | undefined {
+  if (!isRecord(raw) || typeof raw.relayPairId !== 'string' || !PAIR_ID_RE.test(raw.relayPairId) || !Array.isArray(raw.offers) || !isRecord(raw.peer)) return undefined
+  if (!nonEmptyText(raw.peer.name) || !nonEmptyText(raw.peer.team)) return undefined
+  const offers: RelayOfferView[] = []
+  for (const offer of raw.offers) {
+    if (!isRecord(offer) || !grantCell(offer.grant) || !grantCell(offer.reverse) || !safeHttpUrl(offer.sourceUrl) || !safeHttpUrl(offer.targetUrl)) return undefined
+    offers.push({ grant: termsOf(offer.grant), back: termsOf(offer.reverse), sourceUrl: offer.sourceUrl, targetUrl: offer.targetUrl })
+  }
+  return { relayPairId: raw.relayPairId, offers, peer: { name: raw.peer.name, team: raw.peer.team } }
 }
 
 /**
@@ -343,10 +383,34 @@ export function createHostPairingsPanel(deps: HostPairingsDeps): HostPairingsPan
   const inviteOut = el('pre', 'wb-host-pair-invite-out')
   inviteOut.hidden = true
   inviteBar.append(inviteBtn, copyInviteBtn)
+  // #1477 3b-5 slice 4: propose to a peer with the invite its owner gave, directly or through a relay this host is paired with.
+  const proposeSection = el('div', 'wb-host-pair-propose')
+  const inviteInput = el('input', 'wb-host-pair-invite-input')
+  inviteInput.type = 'password'
+  inviteInput.autocomplete = 'off'
+  inviteInput.placeholder = '粘贴对端属主给的一次性邀请（整段；读取后从输入框清掉，不显示在页面上）'
+  const readInviteBtn = el('button', 'wb-sa-btn', '读取对端邀请')
+  readInviteBtn.type = 'button'
+  const peerInviteLine = el('div', 'wb-host-pair-meta wb-host-pair-propose-invite')
+  const routeSelect = el('select', 'wb-host-pair-route')
+  const offerBox = el('div', 'wb-host-pair-propose-offer')
+  const relayFields = el('div', 'wb-host-pair-propose-relay')
+  const proposeBasis = el('select', 'wb-host-pair-basis')
+  for (const [value, text] of [['peer-host-ui', '邀请是在对端本机界面上拿到的'], ['offline', '邀请是线下从对端属主拿到的']] as const) {
+    const option = el('option', undefined, text)
+    option.value = value
+    proposeBasis.append(option)
+  }
+  const proposeNote = el('input', 'wb-host-pair-note')
+  proposeNote.placeholder = '依据细节（可选，如在对端本机界面、何时；不写邀请码）'
+  relayFields.append(proposeBasis, proposeNote)
+  const proposeBtn = el('button', 'wb-sa-btn is-primary', '提出配对')
+  proposeBtn.type = 'button'
+  proposeSection.append(el('div', 'wb-host-pair-subhead', '向对端提出配对'), inviteInput, readInviteBtn, peerInviteLine, routeSelect, offerBox, relayFields, proposeBtn)
   const pendingSection = el('div', 'wb-host-pair-pending')
   const pairedSection = el('div', 'wb-host-pair-paired')
   const statusLine = el('div', 'wb-sa-status')
-  root.append(head, hint, ownBox, inviteBar, inviteOut, pendingSection, pairedSection, statusLine)
+  root.append(head, hint, ownBox, inviteBar, inviteOut, proposeSection, pendingSection, pairedSection, statusLine)
 
   const now = deps.now ?? (() => Date.now())
   const copyText = deps.copy ?? (async (text: string) => {
@@ -436,6 +500,118 @@ export function createHostPairingsPanel(deps: HostPairingsDeps): HostPairingsPan
       () => { statusLine.textContent = '已复制完整一次性邀请到剪贴板（含 nonce 与指纹，未写入页面 DOM），请发给对端用于 propose。' },
       (error: unknown) => { statusLine.textContent = `复制失败：${error instanceof Error ? error.message : String(error)}` },
     )
+  })
+
+  // The peer's invite, held in closure memory only (its nonce is a one-time credential) until a proposal with it is made.
+  let peerInvite: IssuedHostInvite | undefined
+  // The relay and invite the shown offer was read for: through a relay, the owner proposes having seen the offer (§8).
+  let shownOffer: { readonly relayPairId: string; readonly invite: IssuedHostInvite } | undefined
+
+  function forgetPeerInvite(): void {
+    peerInvite = undefined
+    shownOffer = undefined
+    peerInviteLine.textContent = ''
+    offerBox.replaceChildren()
+    proposeNote.value = ''
+  }
+
+  function syncPropose(): void {
+    if (peerInvite !== undefined && peerInvite.expires <= now()) {
+      forgetPeerInvite()
+      peerInviteLine.textContent = '对端邀请已过期，请对端属主重新签发'
+    }
+    if (shownOffer !== undefined && (shownOffer.relayPairId !== routeSelect.value || shownOffer.invite !== peerInvite)) {
+      shownOffer = undefined
+      offerBox.replaceChildren()
+    }
+    relayFields.hidden = routeSelect.value === ''
+  }
+
+  /** The routes this host can propose by: directly, or through each pairing in force (the host refuses one not reviewed). */
+  function renderRoutes(state: HostPairState): void {
+    const chosen = routeSelect.value
+    const direct = el('option', undefined, '直连（邀请里的地址）')
+    direct.value = ''
+    const relays = state.paired.ok ? state.paired.peers.filter(peer => peer.revokedAt === null) : []
+    routeSelect.replaceChildren(direct, ...relays.map(peer => {
+      const option = el('option', undefined, `经中继 ${peer.name}（${peer.id}）`)
+      option.value = peer.id
+      return option
+    }))
+    routeSelect.value = relays.some(peer => peer.id === chosen) ? chosen : ''
+    syncPropose()
+  }
+
+  /** Through a relay: what it offers for this host and the invite's host, and the peer's card read through it. */
+  function readOffer(): void {
+    const invite = peerInvite, relayPairId = routeSelect.value
+    if (invite === undefined || relayPairId === '') return
+    void runAction({ action: 'relay-offers', invite, relayPairId }, body => {
+      if (peerInvite !== invite || routeSelect.value !== relayPairId) return
+      const view = relayOffersOf(body)
+      const first = view?.offers[0]
+      if (view === undefined || first === undefined || view.relayPairId !== relayPairId) {
+        statusLine.textContent = '中继的要约格式异常，未显示'
+        return
+      }
+      shownOffer = { relayPairId, invite }
+      offerBox.replaceChildren(
+        el('div', 'wb-host-pair-offer', `中继配对：${relayPairId} · 本机到对端：${grantText(first.grant)} · 对端到本机：${grantText(first.back)} · 中继认得的本机地址：${first.sourceUrl} · 对端地址：${first.targetUrl}`),
+        el('div', 'wb-host-pair-meta', `对端名片（经中继读到，公钥指纹与邀请相符）：${view.peer.name}（${view.peer.team}）`),
+        ...(view.offers.length > 1 ? [el('div', 'wb-sa-hint', `中继给了 ${String(view.offers.length)} 条要约，提出时用上面这一条`)] : []),
+      )
+      statusLine.textContent = '已读到中继的要约，核对后选依据再提出'
+    }, false)
+  }
+
+  readInviteBtn.addEventListener('click', () => {
+    const text = inviteInput.value.trim()
+    inviteInput.value = ''
+    let parsed: unknown
+    try { parsed = JSON.parse(text) } catch { parsed = undefined }
+    const invite = issuedInviteOf(parsed)
+    if (invite === undefined || invite.expires <= now()) {
+      statusLine.textContent = '读不出对端邀请：请粘贴对端属主给的整段一次性邀请（未过期）'
+      return
+    }
+    forgetPeerInvite()
+    peerInvite = invite
+    peerInviteLine.textContent = `对端邀请：指纹 ${invite.fingerprint} · 地址 ${invite.addresses.join(', ')} · 有效期至 ${new Date(invite.expires).toISOString()}`
+    statusLine.textContent = '已读取对端邀请（邀请码只留在内存里），选直连或经中继后提出'
+    syncPropose()
+    readOffer()
+  })
+
+  routeSelect.addEventListener('change', () => {
+    syncPropose()
+    readOffer()
+  })
+
+  proposeBtn.addEventListener('click', () => {
+    syncPropose()
+    const invite = peerInvite, relayPairId = routeSelect.value
+    if (invite === undefined) {
+      statusLine.textContent = '请先粘贴并读取对端的一次性邀请'
+      return
+    }
+    const pairIdOf = (body: Json): string => typeof body.pairId === 'string' ? body.pairId : ''
+    if (relayPairId === '') {
+      void runAction({ action: 'propose', invite }, body => {
+        forgetPeerInvite()
+        statusLine.textContent = `已向对端提出配对 ${pairIdOf(body)}（立即生效）`
+      })
+      return
+    }
+    if (shownOffer === undefined) {
+      statusLine.textContent = '请先读到这条中继的要约，核对后再提出'
+      return
+    }
+    const note = proposeNote.value.trim()
+    // A refusal keeps the invite: proposing again sends the same proposal through the same grant (§6).
+    void runAction({ action: 'propose', invite, relayPairId, basis: proposeBasis.value, ...(note !== '' ? { note } : {}) }, body => {
+      forgetPeerInvite()
+      statusLine.textContent = `已经中继提出配对 ${pairIdOf(body)}：${body.peerState === 'paired' ? '对端已接受' : '对端待接受'}`
+    })
   })
 
   function renderPending(state: HostPairState): void {
@@ -609,6 +785,7 @@ export function createHostPairingsPanel(deps: HostPairingsDeps): HostPairingsPan
       )
       renderPending(state)
       renderPaired(state)
+      renderRoutes(state)
       syncInviteControls()
     } catch (error) {
       waitingCount = 0
