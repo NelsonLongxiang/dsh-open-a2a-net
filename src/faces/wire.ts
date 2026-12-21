@@ -932,6 +932,9 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
           // N3 proves a NAME's linkability, never key possession.
           // gh#133: the delivery face is where a deposited CLI identity signs its routes.
           const claim = earlyClaim
+          // #1477 3b-3b-ii-d: a request taken through a relay keeps its grant on its main-path row; its final result goes back
+          // that way (docs/design/1477-relay-back.md §2).
+          const relayGrantId = claim.ok ? claim.relay?.grantId : undefined
           if (!claim.ok) {
             if (claim.reason !== 'absent' || config.originClaimWindow !== true) {
               recordActivity('in', team, caller, false)
@@ -1444,7 +1447,7 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
                       hostBDelegations,
                     )
                   } else {
-                    taskLedger.trackInbound(taskId, team, receiptTarget, contextId === '' ? undefined : contextId, receiptExpectation !== 'process-label', briefOf(message), auth, deliveredTo === team ? undefined : deliveredTo, String(target.id), consumedProbe)
+                    taskLedger.trackInbound(taskId, team, receiptTarget, contextId === '' ? undefined : contextId, receiptExpectation !== 'process-label', briefOf(message), auth, deliveredTo === team ? undefined : deliveredTo, String(target.id), consumedProbe, undefined, relayGrantId)
                   }
                   if(acceptance!=='inserted')armReceiptAutosend(target, taskId, receiptTarget, message, steerFloor)
                   if(acceptance!=='inserted')armAsyncNudge(target, team, taskId, config.asyncNudgeDelayMs)

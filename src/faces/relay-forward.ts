@@ -161,14 +161,15 @@ export function registerRelayForwardFace(webServer: WebServer, d: RelayForwardFa
       if (why === 'unreachable') reply(502, { ok: false, code: 'relay-unreachable' })
       else reply(404, { ok: false })
     }
-    // §3 item 3, at a result's own cap.
+    // relay-back §4 item 3: a result's own cap.
     if (Number(req.headers['content-length'] ?? 0) > RELAY_RESULT_MAX_BYTES) { reply(413, { ok: false, code: 'too-large' }); return }
     const body = await readBounded(req, RELAY_RESULT_MAX_BYTES)
     if (body === 'too-large') { reply(413, { ok: false, code: 'too-large' }); return }
     if (body === 'body') { reply(400, { ok: false, code: 'input' }); return }
-    // §3 item 4: one hop.
+    // relay-back §4 item 4: one hop.
     if (req.rawHeaders.some((name, i) => i % 2 === 0 && name.toLowerCase().startsWith('x-a2a-relay'))) { refuse('relayed'); return }
-    // §3 item 5, for the face the task went through: in force, this host as the relay, open to `direct`, now; A's and B's pairings stand.
+    // relay-back §4 item 5, for the face the task went through: in force, this host as the relay, open to `direct`, now; A's and B's
+    // pairings stand.
     const held = grants.lookup(grantId)
     if (held.state !== 'active' || held.grant.role !== 'relay' || !(held.grant.scope as readonly string[]).includes('direct')) { refuse('grant'); return }
     const grant = held.grant
@@ -178,12 +179,13 @@ export function registerRelayForwardFace(webServer: WebServer, d: RelayForwardFa
     const target = peers.find(peer => peer.id === grant.targetPairId && peer.revokedAt === null)
     const origin = peers.find(peer => peer.id === grant.sourcePairId && peer.revokedAt === null)
     if (target === undefined || origin === undefined) { refuse('grant'); return }
-    // B signed this result under the key this host pinned for B, for A: the audience is A's address here.
+    // relay-back §4 items 6 and 7: B signed this result under the key this host pinned for B, for A: the audience is A's address here.
     const header = (name: string): string | undefined => { const value = req.headers[name]; return typeof value === 'string' ? value : undefined }
     const read = readRelayResult(body, header)
     if (!read.ok) { refuse('input'); return }
     if (!verifyRelayResult(read.fields, read.signature, target.publicKey)) { refuse('signature'); return }
     if (![origin.baseUrl, ...origin.audiences].some(url => originOf(url) === read.fields.audience)) { refuse('audience'); return }
+    // relay-back §4 item 8: to A's result entry, with the body and the four headers only.
     const answer = await send({
       url: addressOf(origin, RELAY_RESULT_PATH, ''),
       headers: { 'content-type': header('content-type') ?? 'text/plain; charset=utf-8', [RELAY_RESULT_TS_HEADER]: String(read.fields.ts), [RELAY_RESULT_AUD_HEADER]: read.fields.audience, [RELAY_RESULT_SIG_HEADER]: read.signature },

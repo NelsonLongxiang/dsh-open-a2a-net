@@ -52,7 +52,8 @@ import { createLiveNetConfig, forgetPeerEntries } from './live-net-config.ts'
 import { CLI_HANDLE_RE, CliDepositStore, markReturnedReceipt, remoteCliTarget, type ReceiptSettlement } from './cli-deposit.ts'
 import { WakeBlockedError, WakeCoordinator, canQueueBlockedWake, heapPressureWarning, isGlobalWakeBudgetBlock, readProcessSwapBytes, wakeRefusalText, type WakeBlockReason, type WakePath, type WakePriority } from './wake-guard.ts'
 import { archivedBySameReceipt, relayPair } from './task-ledger-rows.ts'
-import { relayRouteFor } from './relay-send.ts'
+import { relayedResultOf, relayResultAttempt, relayRouteFor } from './relay-send.ts'
+import { signRelayResult } from './relay-result.ts'
 import { cliHomeChoices, cliHomeOrigin, decideCliHome } from './cli-home.ts'
 import { forwardScope, outboundScope, type OutboundScopeRecords } from './outbound-scope.ts'
 import { createDirectForward, ForwardBirths, preflightDirectForward, receiptBypassLimitsFrom } from './direct-forward.ts'
@@ -4036,6 +4037,8 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
   const depositKey = (handle:string):string|undefined => {
     try {const row=cliDeposits.get(handle);return row?String((JSON.parse(row.cardJson) as {publicKey?:unknown}).publicKey??'')||undefined:undefined}catch{return undefined}
   }
+  /** #1477 3b-3b-ii-d: a final result for a task this host took through a relay goes back through that relay. */
+  const relayedResultFor=(record:ReceiptOutboxRecord)=>relayedResultOf(taskLedger.find(record.taskId),record.text,{grants:relayHopGrants,paired:pairedPeersBook},Date.now())
   function receiptReturnLane(row:TaskRecord,target:string):ReceiptLane {
     const incomingKey=taskLedger.deliveryFor(row.taskId)?.callerKey
     const household=CLI_HANDLE_RE.test(target)?cliDeposits.heldKey(target):undefined
@@ -4093,6 +4096,9 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
           if(!scope.ok)return refuse('RECEIPT_AUTHORITY_CHANGED')
         }
       }
+      // #1477 3b-3b-ii-d: the grant and the relay's pairing carry a relayed final result; the lane's direct checks do not apply.
+      const relayed=relayedResultFor(record)
+      if(relayed!==undefined)return relayed.route===undefined?refuse('RECEIPT_RELAY_GRANT'):allow()
       let lane=record.lane
       if(lane.kind==='unresolved'&&record.attempts===0) {
         const urls=await directoryPeerCandidates(memoizedCardFetch(),record.target,[])
@@ -4154,6 +4160,14 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
         followupRelay(receiver,header+'\n\n'+record.text,record.caller,record.authorId,record.transportId,undefined,false)
         const persisted=taskLedger.deliveryFor(record.transportId)
         return persisted&&(persisted.state==='enqueued'||persisted.state==='claimed')?{confirmed:true}:fail('RECEIPT_LOCAL_INSERTION_UNCONFIRMED',true,true)
+      }
+      // #1477 3b-3b-ii-d §5: through the relay, signed for A; a reconcile sends the same text again (A dedupes on it).
+      const relayed=relayedResultFor(record)
+      if(relayed!==undefined) {
+        if(relayed.route===undefined)return fail('RECEIPT_RELAY_GRANT',false)
+        const signed=signRelayResult(Buffer.from(record.text,'utf8'),relayed.audience,nodePrivateKey)
+        if(!signed.ok)return fail('RECEIPT_RELAY_REFUSED',false)
+        return relayResultAttempt(await client.relayResult(relayed.route,record.text,signed.headers),reconcile)
       }
       const qualified=splitCanvasOwner(record.target)
       const wireTeam=qualified.owner===canvasOwnerFingerprint(lane.key)?qualified.team:record.target

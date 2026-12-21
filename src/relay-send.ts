@@ -3,9 +3,13 @@
  * goes through a relay when this host's owner confirmed a sender grant for B; it goes straight otherwise, as before.
  * @module @nelsonlongxiang/dsh-open-a2a-net/relay-send
  */
-import type { RelayRoute } from './a2a-client.ts'
+import type { RelayResultRoute, RelayRoute } from './a2a-client.ts'
 import type { PairedPeers } from './paired-peers.ts'
+import type { ReceiptAttemptResult } from './receipt-outbox.ts'
 import type { RelayGrants } from './relay-grants.ts'
+import { originOf } from './link-keys.ts'
+import { resultIn } from './relay-result.ts'
+import type { TaskRecord } from './task-ledger-rows.ts'
 
 /**
  * The relay a direct request for `baseUrl` goes through: this host's sender grant for B's pairing, in force, in its
@@ -26,4 +30,52 @@ export function relayRouteFor(baseUrl: string, books: { readonly grants: RelayGr
     if (relay !== undefined) return { baseUrl: relay.baseUrl, grantId: grant.id, targetPairId: target.peer.id, peerKey: target.peer.publicKey }
   }
   return undefined
+}
+
+/**
+ * #1477 3b-3b-ii-d: the relay a final result goes back through, for a task this host took through a relay
+ * (docs/design/1477-relay-back.md §3): the receiver grant it came under, in force, in its period and open to `direct`,
+ * through the relay pairing it pins.
+ * @param grantId the grant on the task's row
+ * @param books this host's grant and pairing books
+ * @param now this host's clock, epoch milliseconds
+ * @returns the relay's address and the grant; undefined when the grant no longer carries the result
+ */
+export function relayResultRouteFor(grantId: string, books: { readonly grants: RelayGrants; readonly paired: PairedPeers }, now: number): RelayResultRoute | undefined {
+  const held = books.grants.lookup(grantId)
+  if (held.state !== 'active' || held.grant.role !== 'receiver' || !(held.grant.scope as readonly string[]).includes('direct')) return undefined
+  if (!(Date.parse(held.grant.notBefore) <= now && now <= Date.parse(held.grant.expiresAt))) return undefined
+  const relay = (books.paired.list() ?? []).find(peer => peer.id === held.grant.relayPairId && peer.revokedAt === null)
+  return relay === undefined ? undefined : { baseUrl: relay.baseUrl, grantId: held.grant.id }
+}
+
+/**
+ * #1477 3b-3b-ii-d: whether a receipt goes back through a relay (docs/design/1477-relay-back.md §3). A final result for a
+ * task this host took through a relay does; any other receipt keeps its lane.
+ * @param row the task's row
+ * @param text the receipt text
+ * @param books this host's grant and pairing books
+ * @param now this host's clock, epoch milliseconds
+ * @returns undefined to keep the lane; else the route while the grant still carries the result, and A's origin to sign for
+ */
+export function relayedResultOf(row: Pick<TaskRecord, 'direction' | 'relayGrantId' | 'auth'> | undefined, text: string, books: { readonly grants: RelayGrants; readonly paired: PairedPeers }, now: number): { readonly route: RelayResultRoute | undefined; readonly audience: string } | undefined {
+  if (row?.direction !== 'inbound' || row.relayGrantId === undefined || row.auth?.claim === undefined) return undefined
+  if (!resultIn(Buffer.from(text, 'utf8')).ok) return undefined
+  return { route: relayResultRouteFor(row.relayGrantId, books, now), audience: originOf(row.auth.claim.origin) }
+}
+
+/**
+ * #1477 3b-3b-ii-d: what the receipt outbox makes of the relay's answer to a final result (docs/design/1477-relay-back.md §5).
+ * A dedupes the same text, so an unknown attempt is sent again; a 404 after one may be A's for a result it settled and
+ * no longer remembers, so it is recorded as unknown, not as refused.
+ * @param answer the relay's status, or unreachable when no answer came within the budget
+ * @param reconcile whether an earlier attempt ended unknown
+ */
+export function relayResultAttempt(answer: { readonly status: number } | 'unreachable', reconcile: boolean): ReceiptAttemptResult {
+  if (answer === 'unreachable' || answer.status >= 500) return { confirmed: false, code: 'RECEIPT_RELAY_UNREACHABLE', retry: true, unknown: true }
+  if (answer.status === 200) return { confirmed: true }
+  if (answer.status === 429) return { confirmed: false, code: 'RECEIPT_RELAY_BUSY', retry: true }
+  if (answer.status === 409) return { confirmed: false, code: 'RECEIPT_RELAY_CONFLICT', retry: false }
+  if (answer.status === 404 && reconcile) return { confirmed: false, code: 'RECEIPT_ACCEPTANCE_UNKNOWN', retry: false, unknown: true }
+  return { confirmed: false, code: 'RECEIPT_RELAY_REFUSED', retry: false }
 }

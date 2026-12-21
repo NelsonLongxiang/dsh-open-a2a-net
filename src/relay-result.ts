@@ -51,7 +51,7 @@ export function relayResultCanonical(f: RelayResultFields): string {
  * The receipt in a body, when the body is UTF-8 text holding a receipt that settles a task.
  * @param body the request body's bytes
  */
-function resultIn(body: Uint8Array): { readonly ok: true; readonly text: string; readonly taskId: string; readonly outcome: string | null; readonly disposition: string | null } | { readonly ok: false; readonly reason: RelayResultRefusal } {
+export function resultIn(body: Uint8Array): { readonly ok: true; readonly text: string; readonly taskId: string; readonly outcome: string | null; readonly disposition: string | null } | { readonly ok: false; readonly reason: RelayResultRefusal } {
   if (body.byteLength === 0 || body.byteLength > RELAY_RESULT_MAX_BYTES) return { ok: false, reason: 'input' }
   let text: string
   try { text = utf8.decode(body) } catch { return { ok: false, reason: 'input' } }

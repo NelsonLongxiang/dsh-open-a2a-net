@@ -255,15 +255,16 @@ describe('#1477 3b-3b-ii-d: R carries B\'s result to A on /a2a/relay/<grant>/res
     expect(r.counts).toEqual({ forwarded: 0, refused: {} })
   })
 
-  it('refuses under a grant revoked, past its period, or whose pairing with A or B is revoked', async () => {
+  it('refuses under a grant revoked, outside its period, or whose pairing with A or B is revoked', async () => {
     const revoked = relay({ answer: settled })
     expect(revoked.grants.revoke(revoked.grantId).ok).toBe(true)
     const late = relay({ answer: settled, at: AT + 2 * HOUR })
+    const early = relay({ answer: settled, notBefore: AT + HOUR / 2 })
     const noA = relay({ answer: settled })
     expect(noA.paired.revoke(A_PAIR).ok).toBe(true)
     const noB = relay({ answer: settled })
     expect(noB.paired.revoke(B_PAIR).ok).toBe(true)
-    for (const r of [revoked, late, noA, noB]) {
+    for (const r of [revoked, late, early, noA, noB]) {
       expect(await r.post(r.result(), { path: r.resultPath })).toEqual({ status: 404, text: opaque })
       expect(r.sent).toEqual([])
       expect(r.resultCounts).toEqual({ forwarded: 0, refused: { grant: 1 } })

@@ -43,6 +43,12 @@ export interface RelayRoute {
  */
 export const RELAY_SEND_BUDGET_MS = 20_000
 
+/** #1477 3b-3b-ii-d: where a final result for a task taken through a relay goes back: the relay's address and the grant. */
+export interface RelayResultRoute {
+  readonly baseUrl: string
+  readonly grantId: string
+}
+
 export interface A2aClientOptions {
   /** `X-API-Key` value sent on peer requests; empty omits the header. */
   readonly apiKey: string
@@ -230,6 +236,31 @@ export class A2aClient {
     } finally {
       timer()
       init.signal?.removeEventListener('abort', abort)
+    }
+  }
+
+  /**
+   * #1477 3b-3b-ii-d: a final result, signed for the host that sent the task, to the relay's result entry
+   * (docs/design/1477-relay-back.md §3): the receipt text as it is, the three result headers and the relay's API key;
+   * no claim of this host's own, since the result carries its signature. Budget as for a relayed request.
+   * @param route the relay's address and the grant
+   * @param text the receipt text
+   * @param headers the three result headers
+   * @returns the relay's status, or unreachable when no answer came within the budget
+   */
+  async relayResult(route: RelayResultRoute, text: string, headers: Readonly<Record<string, string>>): Promise<{ readonly status: number } | 'unreachable'> {
+    const url = `${route.baseUrl.replace(/\/+$/, '')}/a2a/relay/${route.grantId}/result`
+    const controller = new AbortController()
+    const timer = this.options.schedule(() => { controller.abort() }, RELAY_SEND_BUDGET_MS)
+    try {
+      const apiKey = this.options.apiKeyFor?.(url) ?? this.options.apiKey
+      const response = await this.options.fetch(url, { method: 'POST', headers: { 'Content-Type': 'text/plain; charset=utf-8', ...headers, ...(apiKey !== '' ? { 'X-API-Key': apiKey } : {}) }, body: text, signal: controller.signal })
+      await response.text()
+      return { status: response.status }
+    } catch {
+      return 'unreachable'
+    } finally {
+      timer()
     }
   }
 

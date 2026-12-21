@@ -14,12 +14,15 @@ import { PairedPeers } from '../../src/paired-peers.ts'
 import { seedCanvasHistory } from '../fixtures/canvas-history.ts'
 import { bootNode, MockGuiConnection, mockGuiLogin, steerText, tmpHome } from './harness.ts'
 
-/** A paired host that answers every request with 503, so its card can never be read; the unsigned reads are counted. */
+/**
+ * A paired host that answers every request with 503, so its card can never be read; the unsigned reads are counted. B's
+ * final result coming back through R (3b-3b-ii-d) is a POST, not a read.
+ */
 async function unreachableHost() {
   const cardReads: string[] = []
   const server = createServer((req, res) => {
     // B's discovery reads A's card signed, as for any peer; a claim checked online would read it unsigned.
-    if (req.headers['x-a2a-caller'] === undefined) cardReads.push(`${req.method ?? ''} ${req.url ?? ''}`)
+    if (req.method === 'GET' && req.headers['x-a2a-caller'] === undefined) cardReads.push(`${req.method} ${req.url ?? ''}`)
     res.writeHead(503).end()
   })
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))

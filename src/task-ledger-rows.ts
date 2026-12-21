@@ -166,7 +166,7 @@ export function routingOf(row: Pick<TaskRecord, 'peerKey' | 'peerHost' | 'delive
     ...(row.forwarded === true ? { forwarded: true as const } : {}),
     ...(row.peerKey !== undefined ? { peerKey: row.peerKey } : {}),
     ...(row.peerHost !== undefined ? { peerHost: row.peerHost } : {}),
-    ...(row.relayGrantId !== undefined && row.targetPairId !== undefined ? { relayGrantId: row.relayGrantId, targetPairId: row.targetPairId } : {}),
+    ...(row.relayGrantId !== undefined ? { relayGrantId: row.relayGrantId, ...(row.targetPairId !== undefined ? { targetPairId: row.targetPairId } : {}) } : {}),
     ...(row.deliveredTo !== undefined ? { deliveredTo: row.deliveredTo } : {}),
     ...(row.delegations !== undefined && row.delegations.length > 0 ? { delegations: row.delegations.map(d => ({ ...d })) } : {}),
   }
@@ -226,6 +226,14 @@ export const ROUTING_FACT_CAP = 256
 export function relayPair(grant: unknown, pair: unknown): Pick<TaskRecord, 'relayGrantId' | 'targetPairId'> {
   return typeof grant === 'string' && GRANT_ID.test(grant) && typeof pair === 'string' && PAIR_ID.test(pair) ? { relayGrantId: grant, targetPairId: pair } : {}
 }
+
+/**
+ * #1477 3b-3b-ii-d: the grant an inbound task came through, as its row keeps it: well-formed, or not at all.
+ * @param grant the grant id
+ */
+export function relayGrantOf(grant: unknown): Pick<TaskRecord, 'relayGrantId'> {
+  return typeof grant === 'string' && GRANT_ID.test(grant) ? { relayGrantId: grant } : {}
+}
 export function parseReceiverMembers(value: unknown, warn: (message: string) => void = console.warn): readonly string[] | undefined {
   if (value === undefined) return undefined
   if (!Array.isArray(value)) { warn('a2a: receiverMembers is not an array; ignored'); return undefined }
@@ -259,7 +267,7 @@ export function withRouting(entry: Record<string, unknown>, warn: (message: stri
     ...(remoteOutbound && entry.forwarded === true ? { forwarded: true as const } : {}),
     ...(remoteOutbound && fact(entry.peerKey) ? { peerKey: entry.peerKey } : {}),
     ...(remoteOutbound && fact(entry.peerHost) ? { peerHost: entry.peerHost } : {}),
-    ...(remoteOutbound ? relayPair(entry.relayGrantId, entry.targetPairId) : {}),
+    ...(remoteOutbound ? relayPair(entry.relayGrantId, entry.targetPairId) : entry.direction === 'inbound' ? relayGrantOf(entry.relayGrantId) : {}),
     ...(deliveredTo !== undefined ? { deliveredTo } : {}),
     ...(delegations !== undefined ? { delegations } : {}),
     ...(remoteOutbound && entry.forwarded === true && entry.receiptFollows === true && deliveredTo !== undefined ? { receiptFollows: true as const } : {}),
@@ -317,6 +325,8 @@ export interface TaskRecord {
   /**
    * #1477 3b-3a: a task sent through a relay: the grant it went under and the receiver's pairing in this host's pairing
    * book. A result for it is taken only under that grant and that pairing's key (docs/design/1477-relay-result.md §5).
+   * #1477 3b-3b-ii-d: on an inbound row, the grant alone: the task came through that grant's relay, and its final result
+   * goes back the same way (docs/design/1477-relay-back.md §2).
    */
   readonly relayGrantId?: string
   readonly targetPairId?: string
