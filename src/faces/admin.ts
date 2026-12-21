@@ -185,6 +185,7 @@ export interface AdminFaceDeps extends Pick<CanvasNotifyDeps, 'verifyOriginClaim
   readonly relayHopCounts?: { readonly taken: number; readonly refused: Readonly<Partial<Record<string, number>>> }
   /** #1477 3b-3b-ii-a: requests this host forwarded as the relay, and refused by why. */
   readonly relayForwardCounts?: { readonly forwarded: number; readonly refused: Readonly<Partial<Record<string, number>>> }
+  readonly relayResultForwardCounts?: { readonly forwarded: number; readonly refused: Readonly<Partial<Record<string, number>>> }
   readonly ownCardUrl: string
   /** #282 S2: this host's canvas owner fingerprint. */
   readonly ownCanvasFingerprint: string
@@ -656,6 +657,8 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
           // hears an opaque 404, or `relay-capability-missing` and `relay-unreachable` once it has proven itself).
           relayForwarded: d.relayForwardCounts?.forwarded ?? 0,
           relayForwardRefused: { ...d.relayForwardCounts?.refused },
+          relayResultsForwarded: d.relayResultForwardCounts?.forwarded ?? 0,
+          relayResultsForwardRefused: { ...d.relayResultForwardCounts?.refused },
           // gh#113: CLI mailbox loss, all handles — mail the 64-row cap
           // pushed out, and mail cut at 4000 chars. The team verifier
           // holds `dropped` to zero.

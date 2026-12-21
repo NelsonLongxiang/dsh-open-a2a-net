@@ -4,10 +4,13 @@
  * under the grant its owner approved, B takes it under the grant its owner confirmed, and A's task row keeps the grant and
  * B's pairing for the result that comes back (docs/design/1477-relay-send.md).
  */
+import { createPrivateKey } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { PairedPeers } from '../../src/paired-peers.ts'
+import { signRelayResult } from '../../src/relay-result.ts'
+import { TaskLedger } from '../../src/task-ledger.ts'
 import { seedCanvasHistory } from '../fixtures/canvas-history.ts'
 import { bootNode, MockGuiConnection, mockGuiLogin, runContext, steerText, tmpHome } from './harness.ts'
 
@@ -27,7 +30,9 @@ describe('#1477 3b-3b-ii-c: A routes to B through R', () => {
       name: 'B', session: 'send-b', team: 'beta', sessionNodes: true, teamScope: true, originClaimPinnedKeys: true,
       home: seedCanvasHistory(tmpHome(), [{ name: 'ops', members: [CALLER] }]),
     })
-    const r = await bootNode({ name: 'R', session: 'send-r', team: 'relay', sessionNodes: true, originClaimPinnedKeys: true, agentId: 'session-fedcba9876543210' })
+    const bootR = async (more: { home?: string; port?: number; isolated?: boolean } = {}) =>
+      await bootNode({ name: 'R', session: 'send-r', team: 'relay', sessionNodes: true, originClaimPinnedKeys: true, agentId: 'session-fedcba9876543210', ...more })
+    let r = await bootR()
     const a = await bootNode({ name: 'A', session: 'send-a', team: 'alpha', sessionNodes: true, teamScope: false, peers: [b.baseUrl], agentId: A_SESSION })
     for (const node of [a, b, r]) node.ctx.plugin(MockGuiConnection)
     try {
@@ -68,13 +73,39 @@ describe('#1477 3b-3b-ii-c: A routes to B through R', () => {
       const result = await a.ctx.tools.get('a2a_route')!.execute({ team: TARGET, message: 'through the relay', async: true }, runContext(a.agents.agent)) as Record<string, any>
       expect(result, JSON.stringify(result)).toMatchObject({ ok: true, task_status: 'TASK_STATE_DELIVERED' })
       expect(b.steered.map(payload => steerText(payload)).some(text => text.includes('through the relay'))).toBe(true)
-      expect(await state(r)).toMatchObject({ relayForwarded: 1, relayForwardRefused: {} })
-      expect(await state(b)).toMatchObject({ relayHopTaken: 1, relayHopRefused: {} })
+      const [r1, b1] = [await state(r), await state(b)]
+      expect([r1.relayForwarded, r1.relayForwardRefused, b1.relayHopTaken, b1.relayHopRefused]).toEqual([1, {}, 1, {}])
       // The routing facts are on the ledger row itself (the state face shows a summary of it).
       const rowOf = (): Record<string, unknown> | undefined => Object.values(JSON.parse(readFileSync(join(a.home, 'a2a', 'tasks.json'), 'utf8')) as Record<string, unknown>)
         .flatMap(value => Array.isArray(value) ? value as Array<Record<string, unknown>> : []).find(row => row.taskId === result.task_id)
       const bKey = await keyOf(b)
       await vi.waitFor(() => expect(rowOf(), JSON.stringify(rowOf())).toMatchObject({ relayGrantId: grantId, targetPairId: AB, peerKey: bKey }))
+
+      // 3b-3b-ii-d: B's final result, signed with B's node key for A, comes back through R's result entry and settles A's task.
+      const text = `[A2A receipt] task ${String(result.task_id)} done\n{"outcome":"completed","disposition":"result"}\nDone through the relay.\n`
+      const signedResult = signRelayResult(Buffer.from(text, 'utf8'), new URL(a.baseUrl).origin, createPrivateKey(readFileSync(join(b.home, 'a2a', 'node-key.pem'))))
+      if (!signedResult.ok) throw new Error('the result was not signed')
+      // A socket kept alive to R before a restart may be gone: try a fresh one (the same result again is A's to dedupe).
+      const sendBack = async (): Promise<Response> => {
+        for (let attempt = 1; ; attempt++) {
+          try { return await fetch(`${r.baseUrl}/a2a/relay/${grantId}/result`, { method: 'POST', headers: { 'Content-Type': 'text/plain; charset=utf-8', ...signedResult.headers }, body: text }) }
+          catch (error) { if (attempt >= 3) throw error }
+        }
+      }
+      // R sends through the host's only way out: restarted isolated, it carries nothing, and A's task stays owed.
+      const rAt = { home: r.home, port: Number(new URL(r.baseUrl).port) }
+      await r.dispose()
+      r = await bootR({ ...rAt, isolated: true })
+      const blocked = await sendBack()
+      expect(`${String(blocked.status)} ${await blocked.text()}`).toBe(`502 ${JSON.stringify({ ok: false, code: 'relay-unreachable' })}`)
+      expect(new TaskLedger(join(a.home, 'a2a', 'tasks.json')).find(String(result.task_id))?.status).toBe('pending')
+      await r.dispose()
+      r = await bootR(rAt)
+      const back = await sendBack()
+      expect(`${String(back.status)} ${await back.text()}`).toBe(`200 ${JSON.stringify({ ok: true, taskId: result.task_id, outcome: 'completed' })}`)
+      await vi.waitFor(() => expect(new TaskLedger(join(a.home, 'a2a', 'tasks.json')).archive().find(row => row.taskId === result.task_id)?.endedBy).toBe('receipt'))
+      const r3 = await state(r)
+      expect([r3.relayResultsForwarded, r3.relayResultsForwardRefused]).toEqual([1, {}])
     } finally {
       await a.dispose()
       await r.dispose()

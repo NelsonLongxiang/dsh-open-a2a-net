@@ -12,12 +12,13 @@ import type { KeyObject } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Context } from '@deepseek-ai/cordis'
 import type WebServer from '@deepseek-ai/dsh-host-webserver'
-import { pathOf } from '../origin-claim.ts'
+import { originOf, pathOf } from '../origin-claim.ts'
 import { PairRateLimit } from '../pair-intake.ts'
 import { PairedPeers, type PairedPeer } from '../paired-peers.ts'
 import type { PinnedVerdict, PinnedVerifyInput } from '../pinned-verify.ts'
 import { RelayGrants } from '../relay-grants.ts'
 import { signRelayHop } from '../relay-hop.ts'
+import { RELAY_RESULT_AUD_HEADER, RELAY_RESULT_MAX_BYTES, RELAY_RESULT_PATH, RELAY_RESULT_SIG_HEADER, RELAY_RESULT_TS_HEADER, readRelayResult, verifyRelayResult } from '../relay-result.ts'
 import { MAX_ROUTE_BODY_BYTES } from '../transport-caps.ts'
 import { pairingIn } from './relay-grant.ts'
 import { readBounded } from './relay-result.ts'
@@ -45,6 +46,15 @@ export interface RelayForwardCounts {
   refused: Partial<Record<RelayForwardRefusal, number>>
 }
 
+/** Why R turned B's result for A away (3b-3b-ii-d). Only `relay-unreachable` is told by name. */
+export type RelayResultForwardRefusal = 'relayed' | 'grant' | 'input' | 'signature' | 'audience' | 'unreachable'
+
+/** How B's results for A fared here since the host started (state), apart from requests. */
+export interface RelayResultForwardCounts {
+  forwarded: number
+  refused: Partial<Record<RelayResultForwardRefusal, number>>
+}
+
 /** What R sends B, and what comes back. */
 export interface RelayForwardSend {
   readonly url: string
@@ -69,8 +79,12 @@ export interface RelayForwardFaceDeps {
   readonly privateKey: KeyObject
   /** Send the request to B within the budget; `unreachable` when no whole answer comes back in time. */
   readonly send?: (request: RelayForwardSend) => Promise<RelayForwardAnswer | 'unreachable'>
+  /** The host's only way out to peers (`peerFetch`: nothing leaves an isolated host); the sender goes through it. */
+  readonly fetch?: typeof globalThis.fetch
   readonly counts: RelayForwardCounts
-  readonly logger?: { readonly info: (msg: string) => void; readonly warn: (msg: string) => void }
+  /** B's results for A (3b-3b-ii-d), counted apart from requests. */
+  readonly resultCounts?: RelayResultForwardCounts
+  readonly logger?: { readonly info: (msg: string) => void; readonly warn: (msg: string) => void; readonly debug?: (msg: string) => void }
   readonly now?: () => number
 }
 
@@ -95,10 +109,15 @@ export function carriedHeaders(rawHeaders: readonly string[]): Record<string, st
 export const declaresRelayHop = (card: unknown): boolean =>
   typeof card === 'object' && card !== null && (card as { capabilities?: { relayHop?: unknown } }).capabilities?.relayHop === true
 
-/** Send to B over HTTP within the budget and read at most the answer cap; anything short of a whole answer is `unreachable`. */
-async function sendOverHttp(request: RelayForwardSend): Promise<RelayForwardAnswer | 'unreachable'> {
+/**
+ * Send over HTTP within the budget and read at most the answer cap; anything short of a whole answer is `unreachable`.
+ * No redirect is followed: a 3xx comes back as an answer, and its `Location` is not handed on.
+ * @param request where to, the headers and the body
+ * @param fetchImpl the host's way out to peers
+ */
+export async function sendOverHttp(request: RelayForwardSend, fetchImpl: typeof globalThis.fetch = globalThis.fetch): Promise<RelayForwardAnswer | 'unreachable'> {
   try {
-    const response = await fetch(request.url, {
+    const response = await fetchImpl(request.url, {
       method: 'POST', headers: request.headers, body: request.body, redirect: 'manual', signal: AbortSignal.timeout(RELAY_FORWARD_TIMEOUT_MS),
     })
     const chunks: Buffer[] = []
@@ -119,16 +138,63 @@ async function sendOverHttp(request: RelayForwardSend): Promise<RelayForwardAnsw
 const addressOf = (peer: PairedPeer, face: string, query: string): string => `${peer.baseUrl.replace(/\/+$/, '')}${face}${query}`
 
 /**
- * Register `POST /a2a/relay/<grantId>/<face>`.
+ * Register `POST /a2a/relay/<grantId>/<face>`, and `POST /a2a/relay/<grantId>/result` for B's result for A (3b-3b-ii-d).
  * @param webServer the host's web server
  * @param d the context, the two books' paths, the host's pinned verifier, B's card, the node key, the sender and the counts
  */
 export function registerRelayForwardFace(webServer: WebServer, d: RelayForwardFaceDeps): void {
   const now = d.now ?? (() => Date.now())
-  const send = d.send ?? sendOverHttp
+  const send = d.send ?? ((request: RelayForwardSend) => sendOverHttp(request, d.fetch))
   const paired = new PairedPeers(d.pairedPeersPath, now)
   const grants = new RelayGrants(d.relayGrantsPath, pairingIn(paired), now)
   const rateLimit = new PairRateLimit(now, RELAY_FORWARD_RATE)
+  const resultCounts = d.resultCounts ?? { forwarded: 0, refused: {} }
+  /**
+   * 3b-3b-ii-d (docs/design/1477-relay-back.md §4): B's final result for A, under a grant this host relays. B signed it
+   * under the key this host pinned for B, for A as the audience; it goes to A's result entry as it came, and A's answer
+   * comes back as it came. No proof for this hop (L5 A): A checks B's signature itself.
+   */
+  const forwardResult = async (req: IncomingMessage, res: ServerResponse, grantId: string, source: string, reply: (status: number, value: Record<string, unknown>) => void): Promise<void> => {
+    const refuse = (why: RelayResultForwardRefusal): void => {
+      resultCounts.refused[why] = (resultCounts.refused[why] ?? 0) + 1
+      d.logger?.warn(`[a2a] relayed result on ${grantId} from ${source} refused (${why})`)
+      if (why === 'unreachable') reply(502, { ok: false, code: 'relay-unreachable' })
+      else reply(404, { ok: false })
+    }
+    // §3 item 3, at a result's own cap.
+    if (Number(req.headers['content-length'] ?? 0) > RELAY_RESULT_MAX_BYTES) { reply(413, { ok: false, code: 'too-large' }); return }
+    const body = await readBounded(req, RELAY_RESULT_MAX_BYTES)
+    if (body === 'too-large') { reply(413, { ok: false, code: 'too-large' }); return }
+    if (body === 'body') { reply(400, { ok: false, code: 'input' }); return }
+    // §3 item 4: one hop.
+    if (req.rawHeaders.some((name, i) => i % 2 === 0 && name.toLowerCase().startsWith('x-a2a-relay'))) { refuse('relayed'); return }
+    // §3 item 5, for the face the task went through: in force, this host as the relay, open to `direct`, now; A's and B's pairings stand.
+    const held = grants.lookup(grantId)
+    if (held.state !== 'active' || held.grant.role !== 'relay' || !(held.grant.scope as readonly string[]).includes('direct')) { refuse('grant'); return }
+    const grant = held.grant
+    const at = now()
+    if (!(Date.parse(grant.notBefore) <= at && at <= Date.parse(grant.expiresAt))) { refuse('grant'); return }
+    const peers = paired.list() ?? []
+    const target = peers.find(peer => peer.id === grant.targetPairId && peer.revokedAt === null)
+    const origin = peers.find(peer => peer.id === grant.sourcePairId && peer.revokedAt === null)
+    if (target === undefined || origin === undefined) { refuse('grant'); return }
+    // B signed this result under the key this host pinned for B, for A: the audience is A's address here.
+    const header = (name: string): string | undefined => { const value = req.headers[name]; return typeof value === 'string' ? value : undefined }
+    const read = readRelayResult(body, header)
+    if (!read.ok) { refuse('input'); return }
+    if (!verifyRelayResult(read.fields, read.signature, target.publicKey)) { refuse('signature'); return }
+    if (![origin.baseUrl, ...origin.audiences].some(url => originOf(url) === read.fields.audience)) { refuse('audience'); return }
+    const answer = await send({
+      url: addressOf(origin, RELAY_RESULT_PATH, ''),
+      headers: { 'content-type': header('content-type') ?? 'text/plain; charset=utf-8', [RELAY_RESULT_TS_HEADER]: String(read.fields.ts), [RELAY_RESULT_AUD_HEADER]: read.fields.audience, [RELAY_RESULT_SIG_HEADER]: read.signature },
+      body,
+    })
+    if (answer === 'unreachable') { refuse('unreachable'); return }
+    resultCounts.forwarded += 1
+    d.logger?.info(`[a2a] relayed result on ${grant.id} from ${source} forwarded (${String(answer.status)})`)
+    res.writeHead(answer.status, { ...(answer.contentType !== undefined ? { 'Content-Type': answer.contentType } : {}), 'Content-Length': answer.body.byteLength, 'Cache-Control': 'no-store' })
+    res.end(answer.body)
+  }
   d.ctx.effect(() => registerFace(webServer, {
     kind: 'prefix',
     path: RELAY_FORWARD_PATH,
@@ -143,15 +209,20 @@ export function registerRelayForwardFace(webServer: WebServer, d: RelayForwardFa
       const grantId = entry?.[1] ?? '-'
       const count = (why: RelayForwardRefusal): void => {
         d.counts.refused[why] = (d.counts.refused[why] ?? 0) + 1
-        d.logger?.warn(`[a2a] relayed request on ${grantId} from ${source} refused (${why})`)
+        // A scan of `/a2a/relay…` is counted; its lines go to debug.
+        const line = `[a2a] relayed request on ${grantId} from ${source} refused (${why})`
+        if (why === 'path') d.logger?.debug?.(line)
+        else d.logger?.warn(line)
       }
-      // §3 items 3–6 answer alike: nothing tells a caller which grants and pairings this host holds.
+      // §3 items 2, 4, 5 and 6 answer alike: nothing tells a caller which grants and pairings this host holds.
       const refuse = (why: RelayForwardRefusal): void => { count(why); reply(404, { ok: false }) }
       // §3 item 1, before anything else: the rate per address.
       if (rateLimit.admit(source) !== undefined) { reply(429, { ok: false, code: 'rate-limited' }); return }
+      // 3b-3b-ii-d: B's result for A goes its own way.
+      if (req.method === 'POST' && entry !== null && entry[2] === 'result') { await forwardResult(req, res, grantId, source, reply); return }
       const face = entry === null ? undefined : FACE_OF[entry[2] ?? '']
       if (req.method !== 'POST' || entry === null || face === undefined) { refuse('path'); return }
-      // §3 item 2: the declared and the streamed size, as `/a2a/direct` caps them.
+      // §3 item 3: the declared and the streamed size, as `/a2a/direct` caps them.
       if (Number(req.headers['content-length'] ?? 0) > MAX_ROUTE_BODY_BYTES) { reply(413, { ok: false, code: 'too-large' }); return }
       const body = await readBounded(req, MAX_ROUTE_BODY_BYTES)
       if (body === 'too-large') { reply(413, { ok: false, code: 'too-large' }); return }

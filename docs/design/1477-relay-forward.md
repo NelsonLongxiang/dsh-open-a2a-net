@@ -1,6 +1,6 @@
 # #1477 3b-3b-ii-a：中继 R 的转发入口
 
-> 状态：3b-3b-ii-a 接上 R 的一段（`src/faces/relay-forward.ts`）。B 的一侧在 ii-b（#1589，[1477-relay-hop.md](1477-relay-hop.md) 第 5 节）。A 经 R 发任务归 ii-c，结果经 R 回 A 归 ii-d；在那之前，只有手工照 A 直投 B 的样子签好的请求会经过这里。依据 C-min §4.3 第 1–5 点、L3 A 规则 1、L4 A（[1477-wire-options.md](1477-wire-options.md) §3、§4，#1477 issuecomment-7872545050），授权账本（[1477-pairing-relay-protocol.md](1477-pairing-relay-protocol.md) §5），本跳证明（[1477-relay-hop.md](1477-relay-hop.md)）。
+> 状态：3b-3b-ii-a 接上 R 的一段（`src/faces/relay-forward.ts`）。B 的一侧在 ii-b（#1589，[1477-relay-hop.md](1477-relay-hop.md) 第 5 节）。A 经 R 发任务在 ii-c（#1592，[1477-relay-send.md](1477-relay-send.md)）。B 的结果经 R 回 A 的入口 `POST /a2a/relay/<grantId>/result` 在 ii-d-2，见 [1477-relay-back.md](1477-relay-back.md) §4。依据 C-min §4.3 第 1–5 点、L3 A 规则 1、L4 A（[1477-wire-options.md](1477-wire-options.md) §3、§4，#1477 issuecomment-7872545050），授权账本（[1477-pairing-relay-protocol.md](1477-pairing-relay-protocol.md) §5），本跳证明（[1477-relay-hop.md](1477-relay-hop.md)）。
 
 ## 1. 范围
 
@@ -47,11 +47,13 @@ A 到不了 B，R 两头都到得了。A 把发给 B 的请求交给 R 的转发
 
   别的头一律不带，包括 `Cookie`、`Authorization`、`X-API-Key`、`X-Forwarded-*`。
 - 正文原样。
-- B 的应答：状态码与正文原样交回 A，`Content-Type` 照抄。B 回 3xx 也照原样交回，R 不跟随。
+- 不带 `X-A2A-Guard`：A 经中继发出时本就不带它（ii-c），R 也不转。
+- 发送走宿主唯一的对外出口 `peerFetch`：本机隔离时什么也不发出去，跳转一律不跟随。
+- B 的应答：状态码与正文原样交回 A，`Content-Type` 照抄，别的应答头不带。B 回 3xx 也照原样交回，R 不跟随，`Location` 不交回。
 - 时限与上限：
   - 转发用直投同一个 15 秒预算（`src/a2a-client.ts` 的 `HTTP_TIMEOUT_MS`）；B 的应答至多 512 KiB，同请求上限。
-  - 连不上、超时、应答超上限，都回 502 `relay-unreachable`。
-  - A 自己的预算也是 15 秒，先到的一方停。经中继的任务该用 `wait: false`，结果经 ii-d 的 `/a2a/relay-result` 回来；这一条归 ii-c 写进 A 的发送。
+  - 连不上、超时、应答超上限，都回 502 `relay-unreachable`。502 只说 R 没拿到 B 的完整应答，B 是否收下未知：A 记为送达不确定，不换候选，按任务号对账；回执外发箱用同一任务号重发，B 按任务号去重（ii-c）。
+  - A 经中继发出时的预算是 20 秒（ii-c，`RELAY_SEND_BUDGET_MS`），通常 R 的应答先到。
 
 ## 5. B 的密钥闸（#1589 评审应改 1）
 
@@ -69,7 +71,7 @@ R 不转密钥，经中继的请求不带 `X-API-Key`。设了 `apiKey` 的 B �
 - `relayForwarded`：转给了 B 的次数，B 怎么应答都算；
 - `relayForwardRefused`：按原因分项，原因有 `path`、`relayed`、`grant`、`claim`、`capability`、`unreachable`。
 
-每次拒绝记一行日志，写原因、授权 id、来源地址。R 验 A 签名用的是宿主同一个钉选验签器，验过的也计入 `pairedPinVerifiedInbound`。
+每次拒绝记一行日志，写原因、授权 id、来源地址；`path` 一类只记 debug，扫 `/a2a/relay…` 的请求不刷警告。B 的结果另有两项计数，见 [1477-relay-back.md](1477-relay-back.md) §4。R 验 A 签名用的是宿主同一个钉选验签器，验过的也计入 `pairedPinVerifiedInbound`。
 
 ## 7. 本片交付什么，以后归谁
 
@@ -82,5 +84,5 @@ R 不转密钥，经中继的请求不带 `X-API-Key`。设了 `apiKey` 的 B �
     - `tests/unit/relay-forward-face.spec.ts`：转发只带该带的头，本跳在 R 的钥下验得过；九种拒绝回同一个 404 并分项计数；授权未生效、已撤销、A 或 B 的配对已吊销；B 名片缺 `relayHop`、B 连不上；按地址限速；
     - `tests/mesh/relay-forward.spec.ts`：A、R、B 三台，B 设了 `apiKey`。A 经 R 发一次，B 收下并送达；R 拒未知授权；直接发给 B、只带中继头的请求由中继核对拒，不带钥的普通请求仍是 401；B 的属主撤销授权后，R 照转，把 B 的拒绝原样交回。
 - 以后：
-  - ii-c：A 经 R 发任务。`relay-hop-unsupported` 用在哪一侧，ii-c 再定。
-  - ii-d：B 的结果经 R 回 A，以及 L8 A 里经中继的两条（[1477-relay-hop.md](1477-relay-hop.md) 第 7 节）。
+  - ii-c（#1592）：A 经 R 发任务。`relay-hop-unsupported` 不另设，见 [1477-relay-send.md](1477-relay-send.md) 第 5 节。
+  - ii-d：B 的结果经 R 回 A（[1477-relay-back.md](1477-relay-back.md)），以及 L8 A 里经中继的两条（[1477-relay-hop.md](1477-relay-hop.md) 第 7 节）。
