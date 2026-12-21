@@ -1,7 +1,7 @@
 // @vitest-environment node
 /** #1477 3b-2: the owner's relay grants entry — browser owner only, audited before the book changes, the book's refusals named. */
 import { generateKeyPairSync } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import type { IncomingMessage } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -83,7 +83,9 @@ describe('#1477 3b-2 the relay grants entry', () => {
     const { call, audit, relayGrantsPath } = host()
     expect((await call('GET', {})).status).toBe(401)
     expect((await call('GET', API)).status).toBe(403)
-    expect((await call('POST', { [OWNER_DELEGATE_HEADER]: 'dshod_x' }, { action: 'revoke', id: 'grant_00000000000000a1' })).status).toBe(401)
+    // Like pairing, an owner-delegate token is told so first, even beside the owner's own login.
+    expect(await call('POST', { [OWNER_DELEGATE_HEADER]: 'dshod_x' }, { action: 'revoke', id: 'grant_00000000000000a1' })).toMatchObject({ status: 403, body: { ok: false, code: 'owner-delegate' } })
+    expect(await call('GET', { ...OWNER, [OWNER_DELEGATE_HEADER]: 'dshod_x' })).toMatchObject({ status: 403, body: { ok: false, code: 'owner-delegate' } })
     expect((await call('POST', API, { action: 'approve', sourcePairId: pair(1), targetPairId: pair(2), scope: ['direct'], ...period })).status).toBe(403)
     expect(await call('GET', OWNER)).toEqual({ status: 200, body: { ok: true, grants: [] } })
     expect((await call('DELETE', OWNER)).status).toBe(405)
@@ -101,8 +103,10 @@ describe('#1477 3b-2 the relay grants entry', () => {
     expect(changed.body).toMatchObject({ ok: true, grant: { generation: 2, expiresAt: new Date(AT + DAY).toISOString() } })
     const revoked = await call('POST', OWNER, { action: 'revoke', id: grant.id })
     expect(revoked.body).toMatchObject({ ok: true, grant: { revokedAt: new Date(AT).toISOString() } })
-    expect(audit.map(line => [line.who, line.action, line.target])).toEqual([
-      ['browser-owner', 'relay-grant.approve', undefined], ['browser-owner', 'relay-grant.change', grant.id], ['browser-owner', 'relay-grant.revoke', grant.id],
+    // Each line names the row written, its generation and its two pairings (#1581 review).
+    expect(audit.map(line => [line.who, line.action, line.target, line.generation, line.pairings])).toEqual([
+      ['browser-owner', 'relay-grant.approve', grant.id, 1, [pair(1), pair(2)]], ['browser-owner', 'relay-grant.change', grant.id, 2, [pair(1), pair(2)]],
+      ['browser-owner', 'relay-grant.revoke', grant.id, 2, [pair(1), pair(2)]],
     ])
     expect((await call('GET', OWNER)).body).toMatchObject({ ok: true, grants: [{ id: grant.id, generation: 2, state: 'revoked' }] })
   })
@@ -117,7 +121,7 @@ describe('#1477 3b-2 the relay grants entry', () => {
       grant: { role: 'relay', generation: 1, sourcePairId: pair(1), targetPairId: pair(2), reverseId: reverse.id, scope: ['direct', 'pair'] },
       reverse: { role: 'relay', generation: 1, sourcePairId: pair(2), targetPairId: pair(1), reverseId: grant.id, scope: ['direct', 'pair'] },
     })
-    expect(audit.map(line => [line.who, line.action, line.target])).toEqual([['browser-owner', 'relay-grant.approve-pair', undefined]])
+    expect(audit.map(line => [line.who, line.action, line.target])).toEqual([['browser-owner', 'relay-grant.approve-pair', `${grant.id} ${reverse.id}`]])
     expect((await call('GET', OWNER)).body).toMatchObject({ ok: true, grants: [{ id: grant.id, state: 'active' }, { id: reverse.id, state: 'active' }] })
     expect(await call('POST', OWNER, { action: 'approve-pair', sourcePairId: pair(1), targetPairId: pair(1), scope: ['direct'], expiresAt: period.expiresAt })).toMatchObject({ status: 400, body: { ok: false, code: 'input' } })
   })
@@ -151,6 +155,34 @@ describe('#1477 3b-2 the relay grants entry', () => {
     expect(await call('POST', OWNER, { action: 'approve', sourcePairId: pair(1), targetPairId: pair(2), scope: ['direct'], ...period })).toMatchObject({ status: 409, body: { code: 'unpaired' } })
     expect(await call('POST', OWNER, { action: 'approve', relayPairId: pair(3), sourcePairId: pair(1), targetPairId: pair(2), scope: ['direct'], ...period })).toMatchObject({ status: 400, body: { code: 'input' } })
     expect(await call('POST', OWNER, { action: 'grant' })).toMatchObject({ status: 400, body: { code: 'action' } })
+  })
+
+  it('a refused action leaves no audit line; confirm, change and revoke without an id are refused as input (#1581 review)', async () => {
+    const { call, audit } = host()
+    expect(await call('POST', OWNER, { action: 'approve', sourcePairId: pair(1), targetPairId: pair(9), scope: ['direct'], ...period })).toMatchObject({ status: 409, body: { code: 'unpaired' } })
+    expect(await call('POST', OWNER, { action: 'change', id: 'grant_00000000000000a1', scope: ['pair'] })).toMatchObject({ status: 404, body: { code: 'unknown' } })
+    for (const action of ['confirm', 'change', 'revoke']) expect(await call('POST', OWNER, { action }), action).toMatchObject({ status: 400, body: { code: 'input' } })
+    expect(audit).toEqual([])
+  })
+
+  it('a pairing revoked here, its tombstone kept, leaves the grants that name it unpaired (#1581 review)', async () => {
+    const { call, paired } = host()
+    const approved = await call('POST', OWNER, { action: 'approve', sourcePairId: pair(1), targetPairId: pair(2), scope: ['direct'], ...period })
+    const id = (approved.body.grant as { id: string }).id
+    expect(paired.revoke(pair(2)).ok).toBe(true)
+    expect((await call('GET', OWNER)).body).toMatchObject({ ok: true, grants: [{ id, state: 'unpaired' }] })
+  })
+
+  it.skipIf(process.getuid?.() === 0)('a book that cannot be written answers with a next step, never the error itself (#1581 review)', async () => {
+    const { call, relayGrantsPath } = host()
+    const dir = join(relayGrantsPath, '..')
+    chmodSync(dir, 0o500)
+    try {
+      const failed = await call('POST', OWNER, { action: 'approve', sourcePairId: pair(1), targetPairId: pair(2), scope: ['direct'], ...period })
+      expect(failed).toEqual({ status: 500, body: { ok: false, code: 'write-failed', next: expect.stringContaining('could not be written') as unknown } })
+    } finally {
+      chmodSync(dir, 0o700)
+    }
   })
 
   it('when the owner audit cannot be written nothing changes; an unreadable book is reported, never overwritten', async () => {

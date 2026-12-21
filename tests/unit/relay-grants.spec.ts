@@ -161,21 +161,73 @@ describe('#1477 3b-2 relay grants', () => {
   })
 
   it('a change keeps a period 0.8.13 wrote without a zone, as this host reads it; only what the owner gives needs one (#1583 review)', () => {
-    const { grants, path, open } = book()
-    const approved = grants.approve(relayTerms)
-    const id = approved.ok ? approved.grant.id : ''
-    const written = stored(path)
-    const zoneless = { notBefore: '2026-12-21T00:00:00', expiresAt: '2027-01-20T00:00:00' }
-    const asRead = { notBefore: new Date(zoneless.notBefore).toISOString(), expiresAt: new Date(zoneless.expiresAt).toISOString() }
-    const as0813 = () => { writeFileSync(path, JSON.stringify({ ...written, grants: [{ ...written.grants[0], ...zoneless }] })); return open() }
-    expect(as0813().lookup(id)).toMatchObject({ state: 'active', grant: { generation: 1, ...zoneless } })
-    // The faces alone, then one end alone: neither has to give the other end again.
-    const faces = as0813().change(id, { scope: ['direct'] })
-    expect(faces.ok && faces.grant).toMatchObject({ generation: 2, ...asRead })
-    const end = as0813().change(id, { expiresAt: '2027-02-01T00:00:00Z' })
-    expect(end.ok && end.grant).toMatchObject({ generation: 2, notBefore: asRead.notBefore, expiresAt: '2027-02-01T00:00:00.000Z' })
-    // What the owner gives this time is still an instant with a zone.
-    expect(as0813().change(id, { expiresAt: '2027-02-01T00:00:00' })).toEqual({ ok: false, reason: 'input' })
+    // A zone east of UTC, so a time read as local and one read as UTC come apart (#1586 review). Files run one at a time.
+    const zone = process.env.TZ
+    process.env.TZ = 'Asia/Shanghai'
+    try {
+      expect(new Date('2026-12-21T00:00:00').toISOString()).toBe('2026-12-20T16:00:00.000Z')
+      const { grants, path, open } = book()
+      const approved = grants.approve(relayTerms)
+      const id = approved.ok ? approved.grant.id : ''
+      const written = stored(path)
+      const local = { notBefore: '2026-12-20T16:00:00.000Z', expiresAt: '2027-01-19T16:00:00.000Z' }
+      // As 0.8.13 could write them: a local time with or without seconds, or a date alone, which is read as UTC.
+      for (const [zoneless, asRead] of [
+        [{ notBefore: '2026-12-21T00:00:00', expiresAt: '2027-01-20T00:00:00' }, local],
+        [{ notBefore: '2026-12-21T00:00', expiresAt: '2027-01-20T00:00' }, local],
+        [{ notBefore: '2026-12-21', expiresAt: '2027-01-20' }, { notBefore: '2026-12-21T00:00:00.000Z', expiresAt: '2027-01-20T00:00:00.000Z' }],
+      ] as const) {
+        const as0813 = () => { writeFileSync(path, JSON.stringify({ ...written, grants: [{ ...written.grants[0], ...zoneless }] })); return open() }
+        expect(as0813().lookup(id)).toMatchObject({ state: 'active', grant: { generation: 1, ...zoneless } })
+        // The faces alone, then one end alone: neither has to give the other end again.
+        const faces = as0813().change(id, { scope: ['direct', 'pair'] })
+        expect(faces.ok && faces.grant, zoneless.notBefore).toMatchObject({ generation: 2, ...asRead })
+        const end = as0813().change(id, { expiresAt: '2027-02-01T00:00:00Z' })
+        expect(end.ok && end.grant, zoneless.notBefore).toMatchObject({ generation: 2, notBefore: asRead.notBefore, expiresAt: '2027-02-01T00:00:00.000Z' })
+        // What the owner gives this time is still an instant with a zone.
+        expect(as0813().change(id, { expiresAt: '2027-02-01T00:00:00' })).toEqual({ ok: false, reason: 'input' })
+      }
+    } finally {
+      if (zone === undefined) delete process.env.TZ
+      else process.env.TZ = zone
+    }
+  })
+
+  it('a change that leaves the terms as they are is refused, by value: the period given again, a null, the faces in another order (#1583 review)', () => {
+    const { grants, path } = book()
+    const approved = grants.approve({ ...relayTerms, scope: ['direct', 'pair'] })
+    if (!approved.ok) throw new Error(approved.reason)
+    const before = readFileSync(path, 'utf8')
+    for (const change of [{}, { expiresAt: approved.grant.expiresAt }, { scope: null }, { scope: ['pair', 'direct'] }, { notBefore: '2026-12-21T08:00:00+08:00' }]) {
+      expect(grants.change(approved.grant.id, change as never), JSON.stringify(change)).toEqual({ ok: false, reason: 'input' })
+    }
+    expect(readFileSync(path, 'utf8')).toBe(before)
+  })
+
+  it('a change keeps an end past the year 9999, which the book writes with six digits (#1586 review)', () => {
+    const { grants } = book()
+    const approved = grants.approve({ ...relayTerms, expiresAt: '9999-12-31T23:00:00-05:00' })
+    if (!approved.ok) throw new Error(approved.reason)
+    expect(approved.grant.expiresAt).toBe('+010000-01-01T04:00:00.000Z')
+    const changed = grants.change(approved.grant.id, { scope: ['direct', 'pair'] })
+    expect(changed.ok && changed.grant).toMatchObject({ generation: 2, expiresAt: '+010000-01-01T04:00:00.000Z' })
+  })
+
+  it('the owner\'s audit runs once the book takes a change, with the rows it writes; a refusal there writes nothing (#1581 review)', () => {
+    const { grants, path } = book()
+    const seen: string[][] = []
+    const approved = grants.approvePair(relayTerms, rows => { seen.push(rows.map(row => row.id)); return true })
+    if (!approved.ok) throw new Error(approved.reason)
+    expect(seen).toEqual([[approved.grant.id, approved.reverse.id]])
+    const before = readFileSync(path, 'utf8')
+    expect(grants.revoke(approved.grant.id, () => false)).toEqual({ ok: false, reason: 'audit' })
+    expect(grants.change(approved.grant.id, { scope: ['pair'] }, () => false)).toEqual({ ok: false, reason: 'audit' })
+    expect(grants.approve(relayTerms, () => false)).toEqual({ ok: false, reason: 'audit' })
+    expect(readFileSync(path, 'utf8')).toBe(before)
+    // An action the book refuses never reaches the audit.
+    const never = () => { throw new Error('audited') }
+    expect(grants.change('grant_00000000000000ff', { scope: ['pair'] }, never)).toEqual({ ok: false, reason: 'unknown' })
+    expect(grants.approvePair({ ...relayTerms, targetPairId: pair(1) }, never)).toEqual({ ok: false, reason: 'input' })
   })
 
   it('the relay changes a grant it approved: the next generation, the same pairings; the others cannot change one', () => {

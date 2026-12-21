@@ -9,15 +9,17 @@ import { Readable } from 'node:stream'
 import { afterEach, describe, expect, it } from 'vitest'
 import { encodePublicKey } from '../../src/card.ts'
 import { pairingIn } from '../../src/faces/relay-grant.ts'
+import { LINK_CHECK_BODY_MAX } from '../../src/faces/net-doctor.ts'
 import { RELAY_FORWARD_MAX_ANSWER_BYTES, RELAY_FORWARD_PATH, RELAY_FORWARD_RATE, RELAY_OFFERS_PATH, registerRelayForwardFace, sendOverHttp, type RelayForwardAnswer, type RelayForwardCounts, type RelayForwardSend, type RelayResultForwardCounts } from '../../src/faces/relay-forward.ts'
 import { signOriginClaim, verifiesUnder } from '../../src/origin-claim.ts'
 import { hostKeyFingerprint } from '../../src/pair-intake.ts'
 import { PairedPeers } from '../../src/paired-peers.ts'
 import { PairedTrust } from '../../src/paired-trust.ts'
 import { PinnedKeyVerifier } from '../../src/pinned-verify.ts'
+import { PAIR_WIRE_MAX } from '../../src/pair-blueprint.ts'
 import { RelayGrants, type RelayGrantScope } from '../../src/relay-grants.ts'
 import { readRelayHop, verifyRelayHop } from '../../src/relay-hop.ts'
-import type { RelayOffer } from '../../src/relay-offer.ts'
+import { RELAY_GRANT_OFFER_HEADER, type RelayOffer } from '../../src/relay-offer.ts'
 import { RELAY_RESULT_MAX_BYTES, RELAY_RESULT_PATH, signRelayResult } from '../../src/relay-result.ts'
 
 type Handler = (req: unknown, res: unknown) => Promise<void>
@@ -37,7 +39,7 @@ const dirs: string[] = []
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }) })
 
 /** Host R: paired with A, B and C; its owner approved A → B through it; B's card says whether B checks a relay's proof. */
-function relay(options: { relayHop?: boolean; answer?: RelayForwardAnswer | 'unreachable'; notBefore?: number; at?: number; scope?: RelayGrantScope[]; pair?: boolean } = {}) {
+function relay(options: { relayHop?: boolean; relayPair?: boolean; relayCheck?: boolean; answer?: RelayForwardAnswer | 'unreachable'; notBefore?: number; at?: number; scope?: RelayGrantScope[]; pair?: boolean } = {}) {
   const clock = options.at ?? AT
   const dir = mkdtempSync(join(tmpdir(), 'relay-forward-face-'))
   dirs.push(dir)
@@ -72,7 +74,7 @@ function relay(options: { relayHop?: boolean; answer?: RelayForwardAnswer | 'unr
     ctx: { effect: (fn: () => unknown) => fn() } as never,
     relayGrantsPath, pairedPeersPath,
     verifyClaim: input => verifier.verify(input, trust),
-    card: async baseUrl => (baseUrl === B_URL ? { capabilities: { relayHop: options.relayHop ?? true } } : undefined),
+    card: async baseUrl => (baseUrl === B_URL ? { capabilities: { relayHop: options.relayHop ?? true, relayPair: options.relayPair ?? true, relayCheck: options.relayCheck ?? true } } : undefined),
     privateKey: rKey.privateKey, audiences: () => [R_URL],
     send: async request => { sent.push(request); return options.answer ?? { status: 202, contentType: 'application/json', body: Buffer.from('{"accepted":true}') } },
     counts, resultCounts,
@@ -152,11 +154,27 @@ describe('#1477 3b-3b-ii-a: R forwards on /a2a/relay/<grant>/direct', () => {
     expect(r.counts).toEqual({ forwarded: 0, refused: { grant: 1, path: 2, relayed: 1, claim: 5 } })
   })
 
-  it('opens only `direct` under a grant that also names `pair` and `check`, until 3b-5 opens them (#1477 3b-5 slice 1)', async () => {
-    const r = relay({ scope: ['direct', 'pair', 'check'] })
-    for (const face of ['pair', 'check']) expect(await r.post(r.signed(), { path: `${RELAY_FORWARD_PATH}/${r.grantId}/${face}` }), face).toEqual({ status: 404, text: opaque })
-    expect(r.sent).toEqual([])
-    expect(r.counts).toEqual({ forwarded: 0, refused: { path: 2 } })
+  it('forwards a check under a grant open to `check` to B\'s /a2a/link-check, with no offer (#1477 3b-5 slice 2)', async () => {
+    const r = relay({ scope: ['check'] })
+    const body = JSON.stringify({ bilateral: true })
+    expect(await r.post(r.signed({ path: '/a2a/link-check', body }), { path: `${RELAY_FORWARD_PATH}/${r.grantId}/check` })).toEqual({ status: 202, text: '{"accepted":true}' })
+    const [out] = r.sent
+    expect(out!.url).toBe(`${B_URL}/a2a/link-check`)
+    expect(out!.body.toString('utf8')).toBe(body)
+    const hop = readRelayHop({ method: 'POST', url: out!.url, rawHeaders: Object.entries(out!.headers).flat() })
+    if (!hop.ok) throw new Error(hop.reason)
+    expect(verifyRelayHop(hop.fields, hop.signature, r.rPublicKey, AT)).toBe('ok')
+    expect(Object.keys(out!.headers).filter(name => !name.startsWith('x-a2a-') && name !== 'content-type')).toEqual([])
+    expect(out!.headers[RELAY_GRANT_OFFER_HEADER]).toBeUndefined()
+    // Under a grant closed to `check`, to a B that does not declare `relayCheck`, and over B's 4 KiB.
+    const closed = relay({ scope: ['direct', 'pair'] })
+    expect(await closed.post(closed.signed({ path: '/a2a/link-check', body }), { path: `${RELAY_FORWARD_PATH}/${closed.grantId}/check` })).toEqual({ status: 404, text: opaque })
+    expect(closed.counts.refused).toEqual({ grant: 1 })
+    const old = relay({ scope: ['check'], relayCheck: false })
+    expect(await old.post(old.signed({ path: '/a2a/link-check', body }), { path: `${RELAY_FORWARD_PATH}/${old.grantId}/check` })).toEqual({ status: 409, text: JSON.stringify({ ok: false, code: 'relay-capability-missing' }) })
+    const big = 'x'.repeat(LINK_CHECK_BODY_MAX + 1)
+    expect(await r.post(r.signed({ path: '/a2a/link-check', body: big }), { path: `${RELAY_FORWARD_PATH}/${r.grantId}/check` })).toEqual({ status: 413, text: JSON.stringify({ ok: false, code: 'too-large' }) })
+    expect(r.sent).toHaveLength(1)
   })
 
   it('refuses under a grant not yet in force, revoked, or whose pairing with A or B is revoked', async () => {
@@ -340,12 +358,17 @@ describe('#1477 3b-5: R offers the grant pairs it relays to the hosts at their e
     ])
   })
 
-  it('offers no single grant, no pair with a row revoked, and none outside the period', async () => {
+  it('offers no single grant, no pair with a row revoked, none outside the period, and none from a book it cannot read', async () => {
     expect((await offersOf(relay({ scope: ['direct', 'pair'] }), ['alpha', A_URL])).offers).toEqual([])
     const r = relay({ pair: true })
     expect(r.grants.revoke(r.reverseId!).ok).toBe(true)
     expect((await offersOf(r, ['alpha', A_URL])).offers).toEqual([])
     expect((await offersOf(relay({ pair: true, at: AT + 2 * HOUR }), ['alpha', A_URL])).offers).toEqual([])
+    expect((await offersOf(relay({ pair: true, notBefore: AT + HOUR / 2 }), ['alpha', A_URL])).offers).toEqual([])
+    const unreadable = relay({ pair: true })
+    writeFileSync(unreadable.relayGrantsPath, '{')
+    expect((await offersOf(unreadable, ['alpha', A_URL])).offers).toEqual([])
+    expect(unreadable.logged.filter(([level]) => level === 'warn')).toEqual([['warn', '[a2a] relay offers: the grants book cannot be read; none offered']])
   })
 
   it('offers only two rows that name each other between the same two hosts', async () => {
@@ -372,6 +395,108 @@ describe('#1477 3b-5: R offers the grant pairs it relays to the hosts at their e
     expect(await offersOf(r, ['alpha', A_URL], { to: B_URL })).toMatchObject({ status: 404, text: opaque })
     expect(await offersOf(r, ['alpha', A_URL], { method: 'POST' })).toMatchObject({ status: 404, text: opaque })
     expect(r.counts).toEqual({ forwarded: 0, refused: { claim: 2, path: 1 } })
+    const refused = (why: string) => `[a2a] relay offers request from 10.0.0.2 refused (${why})`
+    expect(r.logged).toEqual([['warn', refused('claim')], ['warn', refused('claim')], ['debug', refused('path')]])
     expect(r.sent).toEqual([])
+  })
+})
+
+describe('#1477 3b-5: R hands the grant\'s source the target\'s card (GET /a2a/relay/<grant>/card)', () => {
+  type Rig = ReturnType<typeof relay>
+  const cardOf = async (r: Rig, as: readonly [string, string], options: { grantId?: string; to?: string; signedFor?: string; method?: string; extra?: Record<string, string> } = {}) => {
+    const path = `${RELAY_FORWARD_PATH}/${options.grantId ?? r.grantId}/card`
+    const request = r.signed({ to: options.to ?? R_URL, path: options.signedFor ?? path, method: 'GET', body: '', as })
+    return await r.post({ body: '', headers: { ...request.headers, ...options.extra } }, { method: options.method ?? 'GET', path })
+  }
+
+  it('reads the card at the target pairing\'s address and hands it back as it is, under a grant open to any face; it forwards nothing', async () => {
+    const r = relay({ scope: ['check'], relayHop: false })
+    expect(await cardOf(r, ['alpha', A_URL])).toEqual({ status: 200, text: JSON.stringify({ capabilities: { relayHop: false, relayPair: true, relayCheck: true } }) })
+    expect(r.sent).toEqual([])
+    expect(r.counts).toEqual({ forwarded: 0, refused: {} })
+    expect(r.logged.filter(([level]) => level === 'info')).toEqual([['info', `[a2a] relayed card on ${r.grantId} for ${A_PAIR}`]])
+  })
+
+  it('answers every refusal about its records or about the caller with the same opaque 404, and counts why', async () => {
+    const r = relay()
+    // A grant this host holds as a sender through another relay is not one it relays under.
+    const asSender = r.grants.confirm({ id: 'grant_00000000000000e5', role: 'sender', relayPairId: C_PAIR, targetPairId: B_PAIR, scope: ['direct'], notBefore: new Date(AT - HOUR).toISOString(), expiresAt: new Date(AT + HOUR).toISOString(), generation: 1 })
+    expect(asSender.ok).toBe(true)
+    const refused = [
+      await cardOf(r, ['alpha', A_URL], { grantId: 'grant_00000000000000e5' }),
+      // Only the grant's source: not its target, not a host the grant does not name.
+      await cardOf(r, ['beta', B_URL]), await cardOf(r, ['gamma', C_URL]),
+      // Signed for another audience, for another path, or not at all.
+      await cardOf(r, ['alpha', A_URL], { to: B_URL }), await cardOf(r, ['alpha', A_URL], { signedFor: RELAY_OFFERS_PATH }),
+      await r.post({ body: '', headers: {} }, { method: 'GET', path: `${RELAY_FORWARD_PATH}/${r.grantId}/card` }),
+      // Carried by a relay already, under a grant this host does not hold, or not a GET.
+      await cardOf(r, ['alpha', A_URL], { extra: { 'X-A2A-Relay-Ts': String(AT) } }),
+      await cardOf(r, ['alpha', A_URL], { grantId: 'grant_00000000000000ff' }), await cardOf(r, ['alpha', A_URL], { method: 'POST' }),
+    ]
+    for (const got of refused) expect(got).toEqual({ status: 404, text: opaque })
+    expect(r.counts).toEqual({ forwarded: 0, refused: { claim: 5, relayed: 1, grant: 2, path: 1 } })
+    expect(r.sent).toEqual([])
+  })
+
+  it('refuses under a grant not yet in force, past its end or revoked; tells the source, once proven, that the target cannot be read', async () => {
+    for (const r of [relay({ notBefore: AT + HOUR / 2 }), relay({ at: AT + 2 * HOUR })]) {
+      expect(await cardOf(r, ['alpha', A_URL])).toEqual({ status: 404, text: opaque })
+      expect(r.counts.refused).toEqual({ grant: 1 })
+    }
+    const r = relay()
+    const toC = r.grants.approve({ sourcePairId: A_PAIR, targetPairId: C_PAIR, scope: ['direct'], notBefore: new Date(AT - HOUR).toISOString(), expiresAt: new Date(AT + HOUR).toISOString() })
+    if (!toC.ok) throw new Error(toC.reason)
+    expect(await cardOf(r, ['alpha', A_URL], { grantId: toC.grant.id })).toEqual({ status: 502, text: JSON.stringify({ ok: false, code: 'relay-unreachable' }) })
+    expect(await cardOf(r, ['gamma', C_URL], { grantId: toC.grant.id })).toEqual({ status: 404, text: opaque })
+    expect(r.grants.revoke(r.grantId).ok).toBe(true)
+    expect(await cardOf(r, ['alpha', A_URL])).toEqual({ status: 404, text: opaque })
+    expect(r.counts.refused).toEqual({ unreachable: 1, claim: 1, grant: 1 })
+  })
+})
+
+describe('#1477 3b-5: R forwards the source\'s proposal to the target (POST /a2a/relay/<grant>/pair)', () => {
+  type Rig = ReturnType<typeof relay>
+  const PROPOSAL = JSON.stringify({ invite: { id: 'invite-1', fingerprint: 'f', proof: 'p' }, fromUrl: A_URL, blueprint: {}, card: {} })
+  const propose = async (r: Rig, options: { body?: string; signedFor?: string } = {}) =>
+    await r.post(r.signed({ path: options.signedFor ?? '/a2a/pair/propose', body: options.body ?? PROPOSAL }), { path: `${RELAY_FORWARD_PATH}/${r.grantId}/pair` })
+  const period = [new Date(AT - HOUR).toISOString(), new Date(AT + HOUR).toISOString()]
+
+  it('forwards it under a grant pair open to `pair` to B\'s /a2a/pair/propose, with the hop\'s proof and R\'s offer for this grant; B\'s answer comes back', async () => {
+    const r = relay({ pair: true, scope: ['direct', 'pair'], answer: { status: 200, contentType: 'application/json', body: Buffer.from('{"ok":true}') } })
+    expect(await propose(r)).toEqual({ status: 200, text: '{"ok":true}' })
+    expect(r.counts).toEqual({ forwarded: 1, refused: {} })
+    const [out] = r.sent
+    expect(out!.url).toBe(`${B_URL}/a2a/pair/propose`)
+    expect(out!.body.toString('utf8')).toBe(PROPOSAL)
+    const hop = readRelayHop({ method: 'POST', url: out!.url, rawHeaders: Object.entries(out!.headers).flat() })
+    if (!hop.ok) throw new Error(hop.reason)
+    expect(verifyRelayHop(hop.fields, hop.signature, r.rPublicKey, AT)).toBe('ok')
+    // The offer: the object the offers list holds, as standard base64 of its JSON text, for this grant first.
+    const offer = JSON.parse(Buffer.from(out!.headers[RELAY_GRANT_OFFER_HEADER]!, 'base64').toString('utf8')) as RelayOffer
+    expect(Object.keys(offer)).toEqual(['text', 'signature'])
+    expect(verifiesUnder(r.rPublicKey, offer.text, offer.signature)).toBe(true)
+    expect((JSON.parse(offer.text) as unknown[]).slice(3, 5)).toEqual([[r.grantId, '1', ['direct', 'pair'], ...period], [r.reverseId, '1', ['direct', 'pair'], ...period]])
+  })
+
+  it('goes only under a grant pair open to `pair`: a single grant, a pair closed to it, or one whose row back is revoked is the grant', async () => {
+    const halved = relay({ pair: true, scope: ['direct', 'pair'] })
+    expect(halved.grants.revoke(halved.reverseId!).ok).toBe(true)
+    for (const r of [relay({ scope: ['direct', 'pair'] }), relay({ pair: true, scope: ['direct'] }), halved]) {
+      expect(await propose(r)).toEqual({ status: 404, text: opaque })
+      expect(r.counts).toEqual({ forwarded: 0, refused: { grant: 1 } })
+      expect(r.sent).toEqual([])
+    }
+  })
+
+  it('takes A\'s claim for B\'s /a2a/pair/propose only, caps the body at B\'s 32 KiB, and tells A, once proven, when B does not declare `relayPair`', async () => {
+    const r = relay({ pair: true, scope: ['direct', 'pair'] })
+    expect(await propose(r, { signedFor: '/a2a/direct' })).toEqual({ status: 404, text: opaque })
+    expect(await propose(r, { body: 'x'.repeat(PAIR_WIRE_MAX + 1) })).toEqual({ status: 413, text: JSON.stringify({ ok: false, code: 'too-large' }) })
+    expect(r.counts).toEqual({ forwarded: 0, refused: { claim: 1 } })
+    const old = relay({ pair: true, scope: ['direct', 'pair'], relayPair: false })
+    expect(await propose(old)).toEqual({ status: 409, text: JSON.stringify({ ok: false, code: 'relay-capability-missing' }) })
+    expect(old.sent).toEqual([])
+    // A direct request under the same pair still goes: its capability is `relayHop`, its cap B's direct cap.
+    expect((await old.post(old.signed({ body: JSON.stringify({ team: 'beta', message: 'x'.repeat(PAIR_WIRE_MAX) }) }))).status).toBe(202)
   })
 })
