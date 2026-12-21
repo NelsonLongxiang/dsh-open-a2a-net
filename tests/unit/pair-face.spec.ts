@@ -16,6 +16,7 @@ import { PAIR_TTL_MAX_MS, PAIR_VERSION, PAIR_WIRE_MAX, signPairBlueprint, type P
 import { hostKeyFingerprint, PAIR_RATE_PER_SOURCE, PENDING_PER_SOURCE_MAX, PENDING_TTL_MS, type PairInvite } from '../../src/pair-intake.ts'
 import { pairingIn } from '../../src/faces/relay-grant.ts'
 import { PairedPeers } from '../../src/paired-peers.ts'
+import { PairedTrust } from '../../src/paired-trust.ts'
 import { RelayGrants } from '../../src/relay-grants.ts'
 import { signOriginClaim } from '../../src/origin-claim.ts'
 import { signRelayHop } from '../../src/relay-hop.ts'
@@ -771,6 +772,8 @@ describe('#1477 3b-5 §5 pair faces — a proposal through a relay', () => {
     readonly blueprintKey?: Keys; readonly blueprintTeam?: string; readonly invite?: PairInvite
     /** The key the blueprint names for B's side, B's own by default. */
     readonly target?: Keys
+    /** A's address in the body, A's root origin by default. */
+    readonly fromUrl?: string
   } = {}) {
     const a = over.key ?? s.a
     const signer = over.blueprintKey ?? a
@@ -790,7 +793,7 @@ describe('#1477 3b-5 §5 pair faces — a proposal through a relay', () => {
     const sourceKeyFp = hostKeyFingerprint(a.publicKey)!
     const proof = inviteProofOf(invited.nonce, { pairId: over.proofFor ?? pairId, sourceKeyFp, targetKeyFp: invited.fingerprint })
     const invite = { id: inviteIdOf(invited.nonce), fingerprint: invited.fingerprint, proof }
-    const text = JSON.stringify({ invite, fromUrl: A_URL, blueprint, card })
+    const text = JSON.stringify({ invite, fromUrl: over.fromUrl ?? A_URL, blueprint, card })
     const claim = signOriginClaim({ url: `${B_URL}/a2a/pair/propose`, method: 'POST', body: text }, { caller: 'alpha', callerUrl: A_URL, privateKey: a.privateKey, unbound: false, now: s.clock.at })
     const hop = signRelayHop({ relayKeyId: RELAY_PAIR, grantId: GRANT, generation: 1 }, { method: 'POST', url: '/a2a/pair/propose', rawHeaders: Object.entries(claim).flat() }, (over.hopKey ?? s.relay).privateKey, s.clock.at)
     if (!hop.ok) throw new Error(hop.reason)
@@ -953,6 +956,16 @@ describe('#1477 3b-5 §5 pair faces — a proposal through a relay', () => {
     expect(again.body).toMatchObject({ ok: true, pairId: sent.pairId, state: 'paired' })
   })
 
+  it('writes the origins the owner confirmed, so A at a mounted address is taken on the pinned path at once; and the basis the owner gave (#1612 review)', async () => {
+    const s = await setUp()
+    const sent = relayed(s, { fromUrl: `${A_URL}/dsh` })
+    expect((await send(s, sent)).body).toMatchObject({ ok: true, state: 'pending' })
+    const res = await accept(s, sent, { basis: 'peer-host-ui' })
+    expect(res).toMatchObject({ status: 200, body: { ok: true, peer: { baseUrl: `${A_URL}/dsh`, verifiedCallerUrls: [A_URL], review: { basis: 'peer-host-ui', relay: RELAY_PAIR } } } })
+    // A claims with its root origin, as the pinned path takes only root origins (O3 A).
+    expect(new PairedTrust(s.hostB.pairedPath).lookupForPinnedKey({ team: 'alpha', callerUrl: A_URL, keyFp: sent.sourceKeyFp })).toMatchObject({ state: 'active' })
+  })
+
   it('refuses to accept without the owner\'s own check of A, or with admit; nothing is written and the proposal stays', async () => {
     const s = await setUp()
     const sent = relayed(s)
@@ -1002,5 +1015,25 @@ describe('#1477 3b-5 §5 pair faces — a proposal through a relay', () => {
     expect(grantsOf(s).lookup(GRANT)).toEqual({ state: 'none' })
     expect(await pending(s)).toEqual([sent.pairId])
     expect(s.hostB.logs.filter(line => line.includes('stays paired'))).toEqual([])
+  })
+
+  it('when the pairing cannot be withdrawn either, says so: the row stays, and the owner unpairs it before accepting again (#1612 review)', async () => {
+    const s = await setUp()
+    const sent = relayed(s)
+    await send(s, sent)
+    // The audit refuses once the pairing is written, and the books' directory turns read-only, so the withdrawal fails too.
+    configureOwnerDelegates({ check: () => undefined as never, audit: () => { chmodSync(s.hostB.dir, 0o500); return false } })
+    let res: Awaited<ReturnType<typeof accept>>
+    try { res = await accept(s, sent) } finally { chmodSync(s.hostB.dir, 0o700) }
+    expect(res).toMatchObject({ status: 500, body: {
+      code: 'relay-grants-unwithdrawn', error: `relay grants refused: audit; the pairing ${sent.pairId} was written and could not be withdrawn`, next: pairRefusalNext('relay-grants-unwithdrawn'),
+    } })
+    expect(s.hostB.logs).toContain(`WARN:a2a pair: ${sent.pairId} stays paired without its relay grants; unpair it`)
+    expect(rows(s).map(row => row.id)).toEqual([RELAY_PAIR, sent.pairId])
+    expect(await pending(s)).toEqual([sent.pairId])
+    // As the next step says.
+    configureOwnerDelegates({ check: () => undefined as never, audit: () => true })
+    expect((await s.hostB.call('/__dsh_a2a/pair', 'POST', { action: 'unpair', id: sent.pairId }, { headers: ownerHeaders })).status).toBe(200)
+    expect(await accept(s, sent)).toMatchObject({ status: 200, body: { ok: true, pairId: sent.pairId } })
   })
 })

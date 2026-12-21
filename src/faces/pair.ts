@@ -206,7 +206,9 @@ export function pairRefusalNext(code: string): string {
     case 'relay-offer':
       return 'the pairing with the relay this proposal came through is no longer in force here; reject the proposal and ask the peer to propose again through a relay this host is paired with'
     case 'relay-grants':
-      return 'the pairing was not written because the relay grants its offer names could not be confirmed; GET /__dsh_a2a/relay-grants shows a revoked or newer grant of the same id, then accept again or reject'
+      return 'the pairing was not written because the relay grants its offer names could not be confirmed, for the reason the error gives; GET /__dsh_a2a/relay-grants shows what the book holds (a revoked or newer grant of the same id, or a full or unreadable book), then accept again or reject'
+    case 'relay-grants-unwithdrawn':
+      return 'the pairing was written but its relay grants were not, and it could not be withdrawn: check the disk under <dsh-home>/a2a/, unpair it (action unpair with its id), then accept the proposal again or reject it'
     case 'link-check-unavailable':
       return 'link-check is not wired on this host; run GET /__dsh_a2a/net-doctor instead'
     default:
@@ -864,6 +866,7 @@ export function registerPairFaces(webServer: WebServer, d: PairFaceDeps): void {
           // names. It admits nobody: this host reaches the peer only through the relay.
           let relayed: {
             readonly review: PairedReview
+            readonly verifiedCallerUrls: readonly string[]
             readonly grants: readonly [RelayGrantConfirmation, RelayGrantConfirmation]
           } | undefined
           if (relay !== undefined) {
@@ -886,6 +889,8 @@ export function registerPairFaces(webServer: WebServer, d: PairFaceDeps): void {
                 by: 'browser-owner', at: new Date(now()).toISOString(), basis: checked.basis,
                 ...(checked.note !== undefined ? { note: checked.note } : {}), relay: relay.pairId,
               },
+              // The origins the owner confirmed, as review-pair writes them (§7.1, §9): a mounted address has no root origin of its own.
+              verifiedCallerUrls: confirmedRootOrigins(checked.addresses),
               grants: [
                 { ...terms(offer.grant), role: 'receiver', sourcePairId: half.pairId },
                 { ...terms(offer.reverse), role: 'sender', targetPairId: half.pairId },
@@ -978,8 +983,8 @@ export function registerPairFaces(webServer: WebServer, d: PairFaceDeps): void {
             team: cleanText(waiting.proposal.peerTeam, 'peer'),
             publicKey: half.other.publicKey,
             audiences: waiting.proposal.peerAudiences.filter(a => blueprintHttpUrl(a)).slice(0, PAIRED_AUDIENCES_MAX),
-            // Through a relay these are the origins the owner confirmed: reviewMismatch held them to these.
-            verifiedCallerUrls: confirmedRootOrigins([waiting.proposal.fromUrl, ...waiting.proposal.peerAudiences]),
+            // Directly, the root origins of the address and audiences the proposal carried; through a relay, the ones the owner confirmed.
+            verifiedCallerUrls: relayed?.verifiedCallerUrls ?? confirmedRootOrigins([waiting.proposal.fromUrl, ...waiting.proposal.peerAudiences]),
             review: relayed?.review ?? confirmedReview(),
           }
 
@@ -1052,7 +1057,11 @@ export function registerPairFaces(webServer: WebServer, d: PairFaceDeps): void {
             if (refused !== undefined) {
               let withdrawn = false
               try { withdrawn = pairedPeers.unpair(half.pairId).ok } catch { /* reported below */ }
-              if (!withdrawn) d.logger?.warn(`a2a pair: ${pairId} stays paired without its relay grants; unpair it`)
+              if (!withdrawn) {
+                d.logger?.warn(`a2a pair: ${pairId} stays paired without its relay grants; unpair it`)
+                refuseControl(res, 500, 'relay-grants-unwithdrawn', `${refused.error}; the pairing ${half.pairId} was written and could not be withdrawn`)
+                return
+              }
               refuseControl(res, refused.status, 'relay-grants', refused.error)
               return
             }

@@ -42,13 +42,20 @@ export interface PendingHostPairRow {
  * §8): the pairing with the relay, and the grant to this host with the one back. The host verified the offer when the
  * proposal came in; the page only reads it to show it.
  */
-export interface PendingRelayInfo {
-  readonly pairId: string
+/** One grant of a relay's offer: its faces, period and generation, as the relay signed them. */
+export interface PendingRelayGrant {
   readonly scope: readonly string[]
   readonly notBefore: string
   readonly expiresAt: string
   readonly generation: string
-  readonly backGeneration: string
+}
+
+export interface PendingRelayInfo {
+  readonly pairId: string
+  /** The peer to this host. */
+  readonly grant: PendingRelayGrant
+  /** This host back to the peer. */
+  readonly back: PendingRelayGrant
   /** The peer's address as the relay holds it. */
   readonly sourceUrl: string
 }
@@ -118,6 +125,9 @@ function nonEmptyText(value: unknown, max = 256): value is string {
   return typeof value === 'string' && value.trim() !== '' && value.length <= max
 }
 
+/** #1477 3b-5: one grant of an offer as the accept page lists it. */
+const grantText = (grant: PendingRelayGrant): string => `作用面 ${grant.scope.join(', ')}，期限 ${grant.notBefore} 至 ${grant.expiresAt}，代次 ${grant.generation}`
+
 /** #1477 3b-5: a pending proposal's relay mark and offer, read for display; undefined when either cannot be read. */
 function pendingRelayOf(raw: unknown): PendingRelayInfo | undefined {
   if (!isRecord(raw) || typeof raw.pairId !== 'string' || !PAIR_ID_RE.test(raw.pairId) || !isRecord(raw.offer) || typeof raw.offer.text !== 'string') return undefined
@@ -128,7 +138,8 @@ function pendingRelayOf(raw: unknown): PendingRelayInfo | undefined {
     && cell.every((value, i) => i === 2 ? Array.isArray(value) && value.every(face => typeof face === 'string') : typeof value === 'string')
   const [, , , grant, back, , sourceUrl] = cells as unknown[]
   if (!grantCell(grant) || !grantCell(back) || !safeHttpUrl(sourceUrl)) return undefined
-  return { pairId: raw.pairId, scope: grant[2], notBefore: grant[3], expiresAt: grant[4], generation: grant[1], backGeneration: back[1], sourceUrl }
+  const terms = (cell: [string, string, string[], string, string]): PendingRelayGrant => ({ scope: cell[2], notBefore: cell[3], expiresAt: cell[4], generation: cell[1] })
+  return { pairId: raw.pairId, grant: terms(grant), back: terms(back), sourceUrl }
 }
 
 /**
@@ -440,7 +451,8 @@ export function createHostPairingsPanel(deps: HostPairingsDeps): HostPairingsPan
       card.append(
         el('div', 'wb-host-pair-title', `${item.peer.name} (${item.peer.team}@${item.peer.fp8}) · ${item.pairId}`),
         el('div', 'wb-host-pair-meta', `来源地址：${item.fromUrl}`),
-        el('div', 'wb-host-pair-fp', `完整指纹：${item.peer.fingerprint}`),
+        // #1477 3b-5 §7.1: through a relay the owner types the full fingerprint read on the peer itself, so the page does not show it.
+        ...(item.relay === undefined ? [el('div', 'wb-host-pair-fp', `完整指纹：${item.peer.fingerprint}`)] : []),
         el('div', 'wb-host-pair-ops', `本机变更：${item.ops.length > 0 ? item.ops.map(formatOp).join(' ; ') : '无'}`),
         el('div', 'wb-host-pair-exp', `过期时间：${new Date(item.expires).toISOString()}`),
       )
@@ -453,7 +465,7 @@ export function createHostPairingsPanel(deps: HostPairingsDeps): HostPairingsPan
         const origin = new URL(item.fromUrl).origin
         card.append(
           el('div', 'wb-sa-warn wb-host-pair-relay', '经中继，须独立核对指纹和地址'),
-          el('div', 'wb-host-pair-offer', `中继配对：${relay.pairId} · 作用面：${relay.scope.join(', ')} · 期限：${relay.notBefore} 至 ${relay.expiresAt} · 代次：${relay.generation}（回程 ${relay.backGeneration}）· 中继认得的对端地址：${relay.sourceUrl}`),
+          el('div', 'wb-host-pair-offer', `中继配对：${relay.pairId} · 对端到本机：${grantText(relay.grant)} · 本机到对端：${grantText(relay.back)} · 中继认得的对端地址：${relay.sourceUrl}`),
         )
         const basis = el('select', 'wb-host-pair-basis')
         for (const [value, text] of [['peer-host-ui', '在对端本机界面核对'], ['offline', '线下与对端属主核对']] as const) {
