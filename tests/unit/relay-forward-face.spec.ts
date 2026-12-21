@@ -14,7 +14,7 @@ import { signOriginClaim } from '../../src/origin-claim.ts'
 import { PairedPeers } from '../../src/paired-peers.ts'
 import { PairedTrust } from '../../src/paired-trust.ts'
 import { PinnedKeyVerifier } from '../../src/pinned-verify.ts'
-import { RelayGrants } from '../../src/relay-grants.ts'
+import { RelayGrants, type RelayGrantScope } from '../../src/relay-grants.ts'
 import { readRelayHop, verifyRelayHop } from '../../src/relay-hop.ts'
 import { RELAY_RESULT_MAX_BYTES, RELAY_RESULT_PATH, signRelayResult } from '../../src/relay-result.ts'
 
@@ -34,7 +34,7 @@ const dirs: string[] = []
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }) })
 
 /** Host R: paired with A, B and C; its owner approved A → B through it; B's card says whether B checks a relay's proof. */
-function relay(options: { relayHop?: boolean; answer?: RelayForwardAnswer | 'unreachable'; notBefore?: number; at?: number } = {}) {
+function relay(options: { relayHop?: boolean; answer?: RelayForwardAnswer | 'unreachable'; notBefore?: number; at?: number; scope?: RelayGrantScope[] } = {}) {
   const clock = options.at ?? AT
   const dir = mkdtempSync(join(tmpdir(), 'relay-forward-face-'))
   dirs.push(dir)
@@ -50,7 +50,7 @@ function relay(options: { relayHop?: boolean; answer?: RelayForwardAnswer | 'unr
   }
   const grants = new RelayGrants(relayGrantsPath, pairingIn(paired), () => AT)
   const approved = grants.approve({
-    sourcePairId: A_PAIR, targetPairId: B_PAIR, scope: ['direct'],
+    sourcePairId: A_PAIR, targetPairId: B_PAIR, scope: options.scope ?? ['direct'],
     notBefore: new Date(options.notBefore ?? AT - HOUR).toISOString(), expiresAt: new Date(AT + HOUR).toISOString(),
   })
   if (!approved.ok) throw new Error(approved.reason)
@@ -143,6 +143,13 @@ describe('#1477 3b-3b-ii-a: R forwards on /a2a/relay/<grant>/direct', () => {
     for (const [name, run] of cases) expect(await run(), name).toEqual({ status: 404, text: opaque })
     expect(r.sent).toEqual([])
     expect(r.counts).toEqual({ forwarded: 0, refused: { grant: 1, path: 2, relayed: 1, claim: 5 } })
+  })
+
+  it('opens only `direct` under a grant that also names `pair` and `check`, until 3b-5 opens them (#1477 3b-5 slice 1)', async () => {
+    const r = relay({ scope: ['direct', 'pair', 'check'] })
+    for (const face of ['pair', 'check']) expect(await r.post(r.signed(), { path: `${RELAY_FORWARD_PATH}/${r.grantId}/${face}` }), face).toEqual({ status: 404, text: opaque })
+    expect(r.sent).toEqual([])
+    expect(r.counts).toEqual({ forwarded: 0, refused: { path: 2 } })
   })
 
   it('refuses under a grant not yet in force, revoked, or whose pairing with A or B is revoked', async () => {

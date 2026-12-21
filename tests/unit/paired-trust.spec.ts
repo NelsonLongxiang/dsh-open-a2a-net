@@ -23,7 +23,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { encodePublicKey } from '../../src/card.ts'
 import { canvasOwnerFingerprint } from '../../src/canvas-id.ts'
 import { hostKeyFingerprint } from '../../src/pair-intake.ts'
-import { PAIRED_REVIEW_BASES, PAIRED_REVIEW_PAIR_BASES, PairedPeers, type PairedInput } from '../../src/paired-peers.ts'
+import { PAIRED_REVIEW_BASES, PAIRED_REVIEW_PAIR_BASES, PairedPeers, type PairedInput, type PairedReview } from '../../src/paired-peers.ts'
 import { PAIRED_VERIFIED_CALLER_URLS_MAX, PairedTrust, type PairedTrustCaller } from '../../src/paired-trust.ts'
 
 const dirs: string[] = []
@@ -290,7 +290,10 @@ describe('#1477 3b-1a paired trust record — R1–R8 stored shapes remain reada
       fingerprint: canvasOwnerFingerprint(publicKey), audiences: [host(1)], pairedAt: '2026-12-19T00:00:00.000Z', revokedAt: null,
       verifiedCallerUrls: [host(1)],
     }
-    for (const review of [true, { by: 'browser-owner', at: '2026-12-19T00:00:00.000Z', basis: 'relay' }, { by: 'peer', at: '2026-12-19T00:00:00.000Z', basis: 'offline' }]) {
+    for (const review of [
+      true, { by: 'browser-owner', at: '2026-12-19T00:00:00.000Z', basis: 'relay' }, { by: 'peer', at: '2026-12-19T00:00:00.000Z', basis: 'offline' },
+      { by: 'browser-owner', at: '2026-12-19T00:00:00.000Z', basis: 'offline', note: 7 },
+    ]) {
       writeFileSync(path, JSON.stringify({ version: 1, peers: [{ ...row, review }] }))
       expect(trust.lookupForPinnedKey(caller('zone-1', host(1)))).toEqual({ state: 'unreadable' })
     }
@@ -388,6 +391,19 @@ describe('#1477 3b-1a paired trust record — L7 A: the owner reviews a row writ
     expect(stored.verifiedCallerUrls).toEqual([host(1)])
     expect(Object.keys(stored).sort()).toEqual(['audiences', 'baseUrl', 'fingerprint', 'id', 'name', 'pairedAt', 'publicKey', 'review', 'revokedAt', 'team', 'verifiedCallerUrls'])
     expect(readFileSync(path, 'utf8')).not.toMatch(/invite|nonce/i)
+  })
+
+  it('3b-5: a review may say where its basis came from (`note`); the book keeps that and nothing else, and a review again replaces it', () => {
+    const { path, peers, trust } = book()
+    const row = input(1, { verifiedCallerUrls: [host(1)], review: { ...CONFIRMED, note: 'read on host-1 itself', extra: 'dropped' } as PairedReview })
+    expect(peers.add(row).ok).toBe(true)
+    const stored = () => (JSON.parse(readFileSync(path, 'utf8')) as { peers: Record<string, unknown>[] }).peers[0]!
+    expect(stored().review).toEqual({ ...CONFIRMED, note: 'read on host-1 itself' })
+    expect(trust.lookupForPinnedKey(caller('zone-1', host(1))).state).toBe('active')
+    peers.review(row.id, { fingerprint: fp(row.publicKey), verifiedCallerUrls: [host(1)], basis: 'peer-host-ui', note: 'on its own interface, 12-21' })
+    expect(stored().review).toEqual({ by: 'browser-owner', at: new Date(AT).toISOString(), basis: 'peer-host-ui', note: 'on its own interface, 12-21' })
+    peers.review(row.id, { fingerprint: fp(row.publicKey), verifiedCallerUrls: [host(1)], basis: 'offline' })
+    expect(stored().review).toEqual({ by: 'browser-owner', at: new Date(AT).toISOString(), basis: 'offline' })
   })
 
   it('L7-e: an unreviewed row is listed, revoked and unpaired as before, and a tombstone is not reviewed', () => {

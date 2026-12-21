@@ -107,14 +107,28 @@ export type PairedReviewBasis = typeof PAIRED_REVIEW_BASES[number]
 /** What a review of a pairing written before L7 may rest on: its original confirmation kept no evidence to rest on. */
 export const PAIRED_REVIEW_PAIR_BASES: readonly PairedReviewBasis[] = ['peer-host-ui', 'offline']
 
-/** #1477 L7 A: who reviewed a pairing for the pinned-key path, when, and on what. It holds nothing else (no invite code). */
+/** #1477 L7 A: who reviewed a pairing for the pinned-key path, when, on what and (3b-5) where that came from. Never an invite code. */
 export interface PairedReview {
   /** The host's logged-in browser owner, the only caller the pairing surface admits. */
   readonly by: 'browser-owner'
   /** ISO time. */
   readonly at: string
   readonly basis: PairedReviewBasis
+  /**
+   * #1477 3b-5: where the basis came from, in the owner's words (whose interface, when). The full fingerprint checked is
+   * the one of the key this row pins, and the addresses checked are the `verifiedCallerUrls` the same review wrote, so the
+   * review does not copy them (docs/design/1477-relay-first-contact.md §7.2).
+   */
+  readonly note?: string
 }
+
+/** #1477 3b-5: the longest `note` an owner may give a review. */
+export const PAIRED_REVIEW_NOTE_MAX = 200
+/** A run of exactly 32 hex digits on its own: the shape of an invite code (`src/pair-intake.ts`). A 64-hex fingerprint is none. */
+const INVITE_CODE_SHAPE = /(?:^|[^0-9a-f])[0-9a-f]{32}(?:[^0-9a-f]|$)/i
+/** #1477 3b-5: a note an owner may give a review: 1 to 200 characters, no control character, nothing shaped like an invite code. */
+export const validReviewNote = (note: unknown): note is string => typeof note === 'string' && note.length > 0
+  && note.length <= PAIRED_REVIEW_NOTE_MAX && !/\p{Cc}/u.test(note) && !INVITE_CODE_SHAPE.test(note)
 
 export type PairedInput = Pick<PairedPeer, 'id' | 'name' | 'baseUrl' | 'team' | 'publicKey' | 'audiences' | 'appliedNetwork' | 'verifiedCallerUrls' | 'review'>
 
@@ -309,13 +323,17 @@ export function planPairedNetworkRollback(
   return { patch, restorePatch, removedPeers, removedAudiences, restoredClaimByPeer, skipped }
 }
 
-/** #1477 L7 A: a review names the browser owner, a time and a known basis. Absent is valid (unreviewed). */
+/** #1477 L7 A: a review names the browser owner, a time and a known basis; a note (3b-5) is text. Absent is valid (unreviewed). */
 const validReview = (value: unknown): boolean => {
   if (value === undefined) return true
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return false
   const r = value as Partial<PairedReview>
   return r.by === 'browser-owner' && time(r.at) && (PAIRED_REVIEW_BASES as readonly unknown[]).includes(r.basis)
+    && (r.note === undefined || typeof r.note === 'string')
 }
+
+/** A review as the book stores it: its known fields only, so nothing else rides along (no invite code). */
+const storedReview = (r: PairedReview): PairedReview => ({ by: r.by, at: r.at, basis: r.basis, ...(r.note !== undefined ? { note: r.note } : {}) })
 
 const validInput = (r: Partial<PairedInput>): boolean =>
   typeof r.id === 'string' && /^pair_[0-9a-f]{16}$/.test(r.id) && text(r.name) && text(r.team)
@@ -394,7 +412,7 @@ export class PairedPeers {
       pairedAt: new Date(this.now()).toISOString(), revokedAt: null,
       ...(appliedNetwork !== undefined ? { appliedNetwork } : {}),
       ...(input.verifiedCallerUrls !== undefined ? { verifiedCallerUrls: [...input.verifiedCallerUrls] } : {}),
-      ...(input.review !== undefined ? { review: { by: input.review.by, at: input.review.at, basis: input.review.basis } } : {}),
+      ...(input.review !== undefined ? { review: storedReview(input.review) } : {}),
     }
     this.save([...kept, peer])
     return { ok: true, peer }
@@ -406,9 +424,10 @@ export class PairedPeers {
    * row and each origin one the row already holds (its address or an audience). Reviewing again replaces both; nothing
    * else on the row changes, and a refusal writes nothing.
    * @param id the record
-   * @param review the 64-hex fingerprint and the root origins the owner checked, and where (`PAIRED_REVIEW_PAIR_BASES`)
+   * @param review the 64-hex fingerprint and the root origins the owner checked, and where (`PAIRED_REVIEW_PAIR_BASES`);
+   * the owner's note on where that came from, if any (3b-5)
    */
-  review(id: string, review: { readonly fingerprint: string; readonly verifiedCallerUrls: readonly string[]; readonly basis: PairedReviewBasis }): PairedResult {
+  review(id: string, review: { readonly fingerprint: string; readonly verifiedCallerUrls: readonly string[]; readonly basis: PairedReviewBasis; readonly note?: string }): PairedResult {
     if (!/^[0-9a-f]{64}$/.test(review.fingerprint) || review.verifiedCallerUrls.length === 0
       || !validVerifiedCallerUrls(review.verifiedCallerUrls) || !PAIRED_REVIEW_PAIR_BASES.includes(review.basis)) return refuse('input')
     const rows = this.list()
@@ -422,7 +441,7 @@ export class PairedPeers {
     const peer: PairedPeer = {
       ...found,
       verifiedCallerUrls: review.verifiedCallerUrls.map(url => originOf(url)),
-      review: { by: 'browser-owner', at: new Date(this.now()).toISOString(), basis: review.basis },
+      review: storedReview({ by: 'browser-owner', at: new Date(this.now()).toISOString(), basis: review.basis, ...(review.note !== undefined ? { note: review.note } : {}) }),
     }
     this.save(rows.map(row => row === found ? peer : row))
     return { ok: true, peer }

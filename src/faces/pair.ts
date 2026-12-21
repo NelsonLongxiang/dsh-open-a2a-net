@@ -43,8 +43,8 @@ import {
   PairInviteBook, PairRateLimit, PendingPairs, type PairInvite,
 } from '../pair-intake.ts'
 import {
-  computePairedNetworkDelta, PAIRED_AUDIENCES_MAX, PAIRED_PEERS_MAX, PAIRED_REVIEW_PAIR_BASES, PAIRED_TEXT_MAX, PairedPeers,
-  planPairedNetworkRollback, type PairedInput, type PairedNetworkRollbackPlan, type PairedPeer, type PairedRefusal,
+  computePairedNetworkDelta, PAIRED_AUDIENCES_MAX, PAIRED_PEERS_MAX, PAIRED_REVIEW_NOTE_MAX, PAIRED_REVIEW_PAIR_BASES, PAIRED_TEXT_MAX, PairedPeers,
+  planPairedNetworkRollback, validReviewNote, type PairedInput, type PairedNetworkRollbackPlan, type PairedPeer, type PairedRefusal,
   type PairedReview, type PairedReviewBasis,
 } from '../paired-peers.ts'
 import { OWNER_DELEGATE_HEADER } from '../superagent/host/owner-delegate.ts'
@@ -183,6 +183,8 @@ export function pairRefusalNext(code: string): string {
       return 'pass basis: "peer-host-ui" (you read the fingerprint and address on the peer host\'s own interface) or "offline" (you checked them with the peer\'s owner outside the network); a request, a cached card or a relayed message is no basis'
     case 'review-fingerprint':
       return 'pass the peer\'s full 64-hex key fingerprint as read on the peer host itself; it must be the key this pairing pinned (GET /__dsh_a2a/pair lists each one)'
+    case 'review-note':
+      return 'pass note as 1 to 200 characters of plain text saying where your basis came from (whose interface, when), with the invite code left out; or leave note out'
     case 'review-address':
       return 'pass 1 to 8 root origins (scheme://host[:port]) that this pairing already holds as its address or an audience'
     case 'link-check-unavailable':
@@ -1010,7 +1012,8 @@ export function registerPairFaces(webServer: WebServer, d: PairFaceDeps): void {
         if (action === 'review-pair') {
           // #1477 L7 A: the owner reviews a pairing written before the review existed, so that it may serve the pinned-key
           // path. The owner read the peer's full key fingerprint and its address over a channel independent of the peer and
-          // any relay (`basis`); the book checks both against the row it holds and records who, when and on what.
+          // any relay (`basis`); the book checks both against the row it holds and records who, when and on what, and where
+          // that came from if the owner says so (`note`, #1477 3b-5).
           const id = typeof body.id === 'string' ? body.id : ''
           if (!PAIR_ID_RE.test(id)) { refuseControl(res, 400, 'id', 'id must be pair_<16 hex>'); return }
           const basis = typeof body.basis === 'string' ? body.basis : ''
@@ -1028,9 +1031,17 @@ export function registerPairFaces(webServer: WebServer, d: PairFaceDeps): void {
             refuseControl(res, 400, 'review-address', `addresses must be 1 to ${String(PAIRED_AUDIENCES_MAX)} root origins`)
             return
           }
+          const note: unknown = body.note
+          if (note !== undefined && !validReviewNote(note)) {
+            refuseControl(res, 400, 'review-note', `note must be 1 to ${String(PAIRED_REVIEW_NOTE_MAX)} characters of plain text, with no invite code`)
+            return
+          }
           let result: ReturnType<PairedPeers['review']>
           try {
-            result = pairedPeers.review(id, { fingerprint, verifiedCallerUrls: confirmedRootOrigins(addresses as string[]), basis: basis as PairedReviewBasis })
+            result = pairedPeers.review(id, {
+              fingerprint, verifiedCallerUrls: confirmedRootOrigins(addresses as string[]), basis: basis as PairedReviewBasis,
+              ...(typeof note === 'string' ? { note } : {}),
+            })
           } catch (error) {
             refuseControl(res, 500, 'write-failed', error instanceof Error ? error.message : String(error))
             return

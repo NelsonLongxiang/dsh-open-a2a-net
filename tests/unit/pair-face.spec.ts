@@ -709,11 +709,14 @@ describe('#1477 L7 A pair faces — review-pair', () => {
     await refused({ addresses: [peer.baseUrl + '/mount'] }, 400, 'review-address')
     await refused({ addresses: ['http://gamma.test:3'] }, 409, 'review-address')
     await refused({ id: 'pair_00000000000000a2' }, 404, 'unknown')
+    // #1477 3b-5: a note says where the basis came from; an invite code (32 hex on its own) is refused, never kept.
+    for (const note of ['invite ' + 'ab'.repeat(16), '"' + '0f'.repeat(16) + '"', 'x'.repeat(201), '', 'two\nlines', 7]) await refused({ note }, 400, 'review-note')
     expect(readFileSync(host.pairedPath, 'utf8')).toBe(before)
 
-    const ok = await host.call('/__dsh_a2a/pair', 'POST', body, { headers: ownerHeaders })
+    const note = `read ${peer.fingerprint} on beta itself`
+    const ok = await host.call('/__dsh_a2a/pair', 'POST', { ...body, note }, { headers: ownerHeaders })
     expect(ok.status).toBe(200)
-    const review = { by: 'browser-owner', at: new Date(now).toISOString(), basis: 'peer-host-ui' }
+    const review = { by: 'browser-owner', at: new Date(now).toISOString(), basis: 'peer-host-ui', note }
     expect(ok.body.peer).toMatchObject({ id: pairId, verifiedCallerUrls: [peer.baseUrl], review })
     expect(book.list()![0]).toMatchObject({ verifiedCallerUrls: [peer.baseUrl], review, revokedAt: null })
   })

@@ -90,9 +90,9 @@ C-min **不改变**现行 `OriginClaim` 签名规范的算法与主体头格式�
   - 写入来源严格限定为「配对确认时由属主核对的 `fromUrl` 与已确认地址集」，**严禁运行时根据入站请求自报自动追加（禁 TOFU）**；
   - 兼容已有 `paired-peers.json`：旧记录未含该字段时不推导任何地址（L7 A），见下一条 `review`。
 - **`review`（可选对象，L7 A，[裁定](https://github.com/NelsonLongxiang/dsh-open-a2a-net/issues/1477#issuecomment-7872545050)）**：属主对这条配对的复核，钉选路径只认带 `review` 且带 `verifiedCallerUrls` 的记录。
-  - 字段：`by`（固定 `browser-owner`，配对面只认本机浏览器属主）、`at`（ISO 时间）、`basis`（核对指纹与地址所走的渠道，须独立于对端与中继）。不存邀请码。
+  - 字段：`by`（固定 `browser-owner`，配对面只认本机浏览器属主）、`at`（ISO 时间）、`basis`（核对指纹与地址所走的渠道，须独立于对端与中继），以及可选的 `note`（属主写的依据来源，如在哪台主机的界面、何时；1–200 字符，#1477 3b-5）。不存邀请码：`note` 里单独出现的 32 位十六进制串会被拒。
   - 新配对：属主在配对面确认时与 `verifiedCallerUrls` 同时写入，`basis` 为 `pairing-confirmation`，无需二次复核。
-  - 旧记录（无 `review`）：视为未复核，钉选路径一律拒绝 `paired-unreviewed`；配对管理、撤销、回滚照旧。属主用 `POST /__dsh_a2a/pair { action: "review-pair", id, fingerprint, addresses, basis }` 复核：`fingerprint` 须为钉选公钥的完整 64 位十六进制指纹，`addresses` 为该行已有地址（`baseUrl` 或 `audiences`）的 1–8 个根 origin，`basis` 只收 `peer-host-ui`（在对端宿主本机界面上核对）或 `offline`（线下与对端属主核对）。入站请求自报、名片缓存、经中继传来的内容都不算依据。新配对的地址带路径（挂载）时，确认写下的 `verifiedCallerUrls` 为空，钉选路径回 `paired-url-not-allowed`，同样由属主经 `review-pair` 核对根 origin 后放行。
+  - 旧记录（无 `review`）：视为未复核，钉选路径一律拒绝 `paired-unreviewed`；配对管理、撤销、回滚照旧。属主用 `POST /__dsh_a2a/pair { action: "review-pair", id, fingerprint, addresses, basis, note? }` 复核：`fingerprint` 须为钉选公钥的完整 64 位十六进制指纹，`addresses` 为该行已有地址（`baseUrl` 或 `audiences`）的 1–8 个根 origin，`basis` 只收 `peer-host-ui`（在对端宿主本机界面上核对）或 `offline`（线下与对端属主核对）。入站请求自报、名片缓存、经中继传来的内容都不算依据。新配对的地址带路径（挂载）时，确认写下的 `verifiedCallerUrls` 为空，钉选路径回 `paired-url-not-allowed`，同样由属主经 `review-pair` 核对根 origin 后放行。
   - 字段可选，与 `verifiedCallerUrls` 同理：必填会让现存主机读不了账本、失去撤销能力（见 [`1477-paired-record-inventory.md`](../design/1477-paired-record-inventory.md) F2c）。
 - **损坏文件 fail-closed**：沿用 `src/paired-peers.ts` 既定规则——文件无法读取、JSON 损坏、版本不认识或任一行校验不通过时返回 `unreadable`；**绝不视为空表**（空表会遗忘吊销墓碑）。
 
