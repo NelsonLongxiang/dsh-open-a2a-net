@@ -69,6 +69,18 @@ describe('createLiveNetConfig', () => {
     expect(sanitizeLiveNetValue('originClaimByPeer', { a: 'b' })).toMatchObject({ ok: true })
     expect(sanitizeLiveNetValue('originClaimByPeer', { a: 1 })).toEqual({ ok: false })
     expect(sanitizeLiveNetValue('originClaimUrl', '')).toMatchObject({ ok: true })
+    expect(sanitizeLiveNetValue('originClaimPinnedKeys', true)).toEqual({ ok: true, value: true })
+    expect(sanitizeLiveNetValue('originClaimPinnedKeys', 'true')).toEqual({ ok: false })
+  })
+  it('#1477 C-min: the pinned-keys switch is a hot key: off at boot by default, on and back off at the next read', () => {
+    const live = createLiveNetConfig(boot())
+    expect(live.config.originClaimPinnedKeys).toBe(false)
+    expect(live.reload({ originClaimPinnedKeys: true }).changed).toEqual(['originClaimPinnedKeys'])
+    expect(live.config.originClaimPinnedKeys).toBe(true)
+    expect(live.reload({ originClaimPinnedKeys: 'on' }, vi.fn()).ignored).toEqual(['originClaimPinnedKeys'])
+    expect(live.config.originClaimPinnedKeys).toBe(true)
+    live.reload({ originClaimPinnedKeys: false })
+    expect(live.config.originClaimPinnedKeys).toBe(false)
   })
 })
 

@@ -7,6 +7,7 @@
  * `PairedTrust`; the table of the book's other answers uses a stand-in that answers what the case chooses.
  */
 import { generateKeyPairSync, type KeyObject } from 'node:crypto'
+import type { IncomingMessage } from 'node:http'
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -16,7 +17,11 @@ import { signOriginClaim } from '../../src/origin-claim.ts'
 import { hostKeyFingerprint } from '../../src/pair-intake.ts'
 import { PairedPeers } from '../../src/paired-peers.ts'
 import { PairedTrust, type PairedTrustCaller, type PairedTrustLookup, type PairedTrustReader, type PairedTrustRefusal } from '../../src/paired-trust.ts'
-import { PinnedKeyVerifier, pinnedGoesOnline, type PinnedCounterSink, type PinnedSwitch, type PinnedVerifyInput } from '../../src/pinned-verify.ts'
+import {
+  PinnedKeyVerifier, pinnedClaim, pinnedGoesOnline, warmCardFor, type PinnedClaimDeps, type PinnedCounterSink, type PinnedSwitch, type PinnedVerifyInput,
+} from '../../src/pinned-verify.ts'
+import type { CardCacheEntry } from '../../src/runtime.ts'
+import type { A2aPeerCard } from '../../src/types.ts'
 
 const dirs: string[] = []
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }) })
@@ -153,7 +158,7 @@ describe('#1477 3b-1b pinned verification — O1 A: Sig3 for a body, Sig2 withou
     const { trust } = pairedBook(key)
     const { sink, calls } = recordingCounters()
     expect(new PinnedKeyVerifier(manualSwitch('on').source, sink).verify(request(key), trust))
-      .toEqual({ ok: true, caller: 'peer', callerUrl: PEER, bodyBound: false, pairId: PAIR_ID })
+      .toEqual({ ok: true, caller: 'peer', callerUrl: PEER, bodyBound: false, pairId: PAIR_ID, publicKey: key.publicKey })
     expect(calls).toEqual(['verified'])
   })
 
@@ -161,7 +166,7 @@ describe('#1477 3b-1b pinned verification — O1 A: Sig3 for a body, Sig2 withou
     const key = identity()
     const { trust } = pairedBook(key)
     expect(new PinnedKeyVerifier(manualSwitch('on').source, recordingCounters().sink).verify(request(key, BODY), trust))
-      .toEqual({ ok: true, caller: 'peer', callerUrl: PEER, bodyBound: true, pairId: PAIR_ID })
+      .toEqual({ ok: true, caller: 'peer', callerUrl: PEER, bodyBound: true, pairId: PAIR_ID, publicKey: key.publicKey })
   })
 
   it('Sig3 over an empty body binds it too', () => {
@@ -169,6 +174,13 @@ describe('#1477 3b-1b pinned verification — O1 A: Sig3 for a body, Sig2 withou
     const { trust } = pairedBook(key)
     expect(new PinnedKeyVerifier(manualSwitch('on').source, recordingCounters().sink).verify(request(key, new Uint8Array(0)), trust))
       .toMatchObject({ ok: true, bodyBound: true })
+  })
+
+  it('no body bytes and no Sig3 is verified on Sig2 and is not bodyBound, as on the online path (downstream gates read bodyBound)', () => {
+    const key = identity()
+    const { trust } = pairedBook(key)
+    expect(new PinnedKeyVerifier(manualSwitch('on').source, recordingCounters().sink).verify({ ...request(key), rawBody: new Uint8Array(0) }, trust))
+      .toMatchObject({ ok: true, bodyBound: false })
   })
 
   it('a body with only Sig2 is refused paired-sig-version: no downgrade', () => {
@@ -269,6 +281,16 @@ describe('#1477 3b-1b pinned verification — O4 A: a key conflict refuses and c
     expect(calls).toEqual(['keyConflict'])
   })
 
+  it('a peer that changed its key, signing with the new key while its new card is cached, is refused paired-key-conflict and counted', () => {
+    const pinned = identity()
+    const rotated = identity()
+    const { trust } = pairedBook(pinned)
+    const { sink, calls } = recordingCounters()
+    expect(new PinnedKeyVerifier(manualSwitch('on').source, sink).verify(request(rotated, BODY, { cachedCardKey: rotated.publicKey }), trust))
+      .toEqual({ ok: false, reason: 'paired-key-conflict' })
+    expect(calls).toEqual(['keyConflict'])
+  })
+
   it('a cached card with the pinned key verifies', () => {
     const key = identity()
     const { trust } = pairedBook(key)
@@ -327,5 +349,83 @@ describe('#1477 3b-1b pinned verification — what the book answers', () => {
     const { sink, calls } = recordingCounters()
     expect(new PinnedKeyVerifier(manualSwitch('on').source, sink).verify(request(key), trust)).toEqual({ ok: false, reason: 'paired-revoked' })
     expect(calls).toEqual(['revokedRefused'])
+  })
+})
+
+/** An inbound request as the host's wrapper sees it: lower-case headers and no socket, so only the configured audiences count. */
+function inbound(headers: Record<string, string>, method = 'GET'): IncomingMessage {
+  return { headers: Object.fromEntries(Object.entries(headers).map(([name, value]) => [name.toLowerCase(), value])), method, url: '/a2a/direct' } as unknown as IncomingMessage
+}
+
+/** A request from PEER as today's senders sign it: the bound form, with the v1 signature beside it. */
+function signedInbound(key: { privateKey: KeyObject }, body?: Uint8Array): IncomingMessage {
+  const method = body === undefined ? 'GET' : 'POST'
+  return inbound(signOriginClaim(
+    { url: SELF + '/a2a/direct', method, ...(body !== undefined ? { body } : {}) },
+    { caller: 'peer', callerUrl: PEER, privateKey: key.privateKey, unbound: true, now: AT },
+  ), method)
+}
+
+/** One card-cache entry for PEER's team, read at `at`. */
+const cached = (card: Partial<A2aPeerCard> & { publicKey: string }, at = AT): CardCacheEntry =>
+  ({ at, card: { name: 'peer', team: 'peer', session: 's', capabilities: {}, expiresAt: AT + 3_600_000, signature: 'signed', ...card } })
+
+function claimDeps(trust: PairedTrustReader, over: Partial<PinnedClaimDeps> = {}): PinnedClaimDeps {
+  return {
+    verifier: new PinnedKeyVerifier(manualSwitch('on').source, recordingCounters().sink), trust,
+    cardCache: new Map(), cardCacheTtlMs: 60_000, audiences: [SELF], loopbackArrival: true, now: AT, ...over,
+  }
+}
+
+describe('#1477 3b-1b-ii the host request path (pinnedClaim)', () => {
+  it('a verified request has the online verdict shape, marked paired-pin, with an unsigned identity card when no warm card holds the key', () => {
+    const key = identity()
+    const { trust } = pairedBook(key)
+    const verdict = pinnedClaim(signedInbound(key, BODY), claimDeps(trust, { rawBody: BODY }))
+    expect(verdict).toMatchObject({ ok: true, caller: 'peer', callerUrl: PEER, bound: true, bodyBound: true, verifiedVia: 'paired-pin' })
+    expect(verdict?.ok === true ? verdict.card : undefined).toMatchObject({ team: 'peer', publicKey: key.publicKey, signature: '' })
+  })
+
+  it('no envelope, or a CLI deposited here, goes online and the book is not asked', () => {
+    const { trust, seen } = bookWith({ state: 'unreadable' })
+    expect(pinnedClaim(inbound({}), claimDeps(trust))).toBeUndefined()
+    expect(pinnedClaim(signedInbound(identity()), claimDeps(trust, { cliDeposited: url => url === PEER }))).toBeUndefined()
+    expect(seen).toEqual([])
+  })
+
+  it('the switch off and an unpaired caller go online; every refusal stays a refusal', () => {
+    const key = identity()
+    const { trust } = pairedBook(key)
+    expect(pinnedClaim(signedInbound(key), claimDeps(trust, { verifier: new PinnedKeyVerifier(manualSwitch('off').source, recordingCounters().sink) }))).toBeUndefined()
+    expect(pinnedClaim(signedInbound(key), claimDeps(bookWith({ state: 'none' }).trust))).toBeUndefined()
+    expect(pinnedClaim(signedInbound(identity()), claimDeps(trust))).toEqual({ ok: false, reason: 'paired-bad-sig' })
+    expect(pinnedClaim(signedInbound(key), claimDeps(bookWith({ state: 'unreadable' }).trust))).toEqual({ ok: false, reason: 'paired-store-unreadable' })
+  })
+
+  it('O4 A: a warm card for the address, spelled with a trailing slash or not, is checked against the pinned key and used when it holds it', () => {
+    const key = identity()
+    const { trust } = pairedBook(key)
+    expect(pinnedClaim(signedInbound(key), claimDeps(trust, { cardCache: new Map([[PEER + '/', cached({ publicKey: identity().publicKey })]]) })))
+      .toEqual({ ok: false, reason: 'paired-key-conflict' })
+    const same = cached({ publicKey: key.publicKey, peers: ['https://self.example.invalid'] })
+    const verdict = pinnedClaim(signedInbound(key), claimDeps(trust, { cardCache: new Map([[PEER, same]]) }))
+    expect(verdict?.ok === true ? verdict.card : undefined).toBe(same.card)
+    const renamed = pinnedClaim(signedInbound(key), claimDeps(trust, { cardCache: new Map([[PEER, cached({ publicKey: key.publicKey, team: 'renamed' })]]) }))
+    expect(renamed?.ok === true ? renamed.card : undefined).toMatchObject({ team: 'peer', signature: '' })
+  })
+
+  it('warmCardFor takes the newest card inside the cache window that has not expired, at the same address only', () => {
+    const older = identity().publicKey
+    const newer = identity().publicKey
+    const cache = new Map<string, CardCacheEntry>([
+      [PEER, cached({ publicKey: older }, AT - 10)],
+      [PEER + '/', cached({ publicKey: newer }, AT - 5)],
+      ['https://other.example.invalid', cached({ publicKey: identity().publicKey }, AT)],
+    ])
+    expect(warmCardFor(cache, PEER, AT, 60_000)?.publicKey).toBe(newer)
+    expect(warmCardFor(new Map([[PEER, cached({ publicKey: older }, AT - 60_000)]]), PEER, AT, 60_000)).toBeUndefined()
+    expect(warmCardFor(new Map([[PEER, cached({ publicKey: older, expiresAt: AT })]]), PEER, AT, 60_000)).toBeUndefined()
+    expect(warmCardFor(new Map([[PEER, { at: AT, card: undefined }]]), PEER, AT, 60_000)).toBeUndefined()
+    expect(warmCardFor(cache, 'https://peer.example.invalid/mounted', AT, 60_000)).toBeUndefined()
   })
 })

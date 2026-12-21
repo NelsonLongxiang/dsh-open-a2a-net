@@ -145,6 +145,12 @@ export interface Config {
    * closed, it signs and accepts the audience-bound form only.
    */
   readonly originClaimUnboundWindow: boolean
+  /**
+   * #1477 C-min (O5 A): verify a paired host's OriginClaim with the Ed25519 key pinned at pairing, without fetching its
+   * card. Default false; hot through the owner-settings face (`network.originClaimPinnedKeys`). See
+   * docs/protocol/delivery-origin-auth-c-min.md §3.1.
+   */
+  readonly originClaimPinnedKeys: boolean
   /** #335: preserve unsuspended legacy bare member inference until the owner closes the window. */
   readonly canvasLegacyBareMembers: boolean
   /**
@@ -506,6 +512,8 @@ export const Config: s<Config> = s.intersect([s.transform<s<ParsedConfig>, Confi
    * audience-bound form only. See docs/protocol/delivery-origin-auth.md §2.1.
    */
   originClaimUnboundWindow: s.boolean().default(true),
+  /** #1477 C-min (O5 A): pinned-key OriginClaim verification for paired hosts; off by default, hot. */
+  originClaimPinnedKeys: s.boolean().default(false),
   canvasLegacyBareMembers: s.boolean().default(true),
   /** Extra OriginClaim audience origins (port-mapped/proxied hosts). */
   originClaimAudiences: s.array(s.string()).default([]),

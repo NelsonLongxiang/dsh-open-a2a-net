@@ -31,7 +31,7 @@ describe('writeHomeA2a', () => {
   it('replaces a block-style peers list whole and keeps foreign keys', () => {
     const h = home()
     writeFileSync(join(h, 'cordis.patch.yml'), '- id: a2a\n  config:\n    wakeJoinedOnBoot: true\n    peers:\n      - http://a.example:1\n      - http://b.example:2\n    announce: true\n')
-    expect(writeHomeA2a(h, { network: { peers: ['http://c.example:3'] } }, effective(), defaults, fs)).toMatchObject({ ok: true, restartNeeded: true })
+    expect(writeHomeA2a(h, { network: { peers: ['http://c.example:3'] } }, effective(), defaults, fs)).toMatchObject({ ok: true, restartNeeded: false })
     const yaml = readFileSync(join(h, 'cordis.patch.yml'), 'utf8')
     expect(yaml).toBe('- id: a2a\n  config:\n    wakeJoinedOnBoot: true\n    peers: ["http://c.example:3"]\n    announce: true\n')
   })

@@ -23,8 +23,8 @@ import type { VerifiedUnadmittedRow } from './verified-unadmitted.ts'
 
 export type NetLayer = 'default' | 'profile' | 'home'
 
-/** The schema defaults of the four keys (src/config.ts), for the layer reading. */
-export const NET_KEY_DEFAULTS: Readonly<Record<NetworkKey, unknown>> = { peers: [], originClaimUrl: '', originClaimAudiences: [], originClaimByPeer: {} }
+/** The schema defaults of the hot network keys (src/config.ts), for the layer reading. */
+export const NET_KEY_DEFAULTS: Readonly<Record<NetworkKey, unknown>> = { peers: [], originClaimUrl: '', originClaimAudiences: [], originClaimByPeer: {}, originClaimPinnedKeys: false }
 
 /** The a2a `config:` block of the home patch file, as far as it could be read. */
 export interface HomeBlock {
@@ -124,6 +124,15 @@ export const REJECT_HINTS: Readonly<Record<string, string>> = {
   'unbound-closed': 'the caller sent only the unbound signature after that window closed: the caller needs the audience-bound form',
   'body-mismatch': 'the body changed in transit (a proxy rewrote it)',
   'verification-timeout': 'this host timed out reaching the caller card URL: check reachability from this host',
+  // #1477 C-min: the pinned-key path's refusals.
+  'paired-store-unreadable': 'the receiving host could not read its pairing book: its owner repairs a2a/paired-peers.json there',
+  'paired-revoked': 'the receiving host owner revoked the pairing with this caller: pair again if that was a mistake',
+  'paired-ambiguous': 'more than one pairing on the receiving host matches this caller: its owner unpairs the stale one',
+  'paired-unreviewed': 'the pairing predates owner review: the receiving host owner reviews it (review-pair)',
+  'paired-url-not-allowed': 'the caller URL is not an address confirmed for this pairing, or an unpaired host uses a paired team name: pair that host, or give it its own team name',
+  'paired-bad-sig': 'the signature did not verify under the key pinned at pairing: the caller key changed (revoke and pair again) or the request was forged',
+  'paired-sig-version': 'a paired caller signs the bound form (Sig3 with a body, Sig2 without): upgrade the caller',
+  'paired-key-conflict': 'a cached card for this caller URL holds a key other than the pinned one: compare fingerprints with the peer owner',
   absent: 'no origin claim at all: the caller is not a signing peer',
 }
 
@@ -143,6 +152,8 @@ export function localFindings(args: {
   readonly boundMisses: readonly DoctorMissRow[]
   /** #838 S2f: cryptographically verified callers refused for missing canvas/team admission on this host. */
   readonly verifiedUnadmitted?: readonly VerifiedUnadmittedRow[]
+  /** #1477 C-min O4 A: paired requests refused because a cached card for the caller URL holds another key. */
+  readonly pairedPinKeyConflict?: number
 }): DoctorFinding[] {
   const out: DoctorFinding[] = []
   const peers = Array.isArray(args.running.peers) ? args.running.peers as string[] : []
@@ -169,6 +180,9 @@ export function localFindings(args: {
   }
   for (const row of args.verifiedUnadmitted ?? []) {
     out.push({ code: 'verified-caller-unadmitted', severity: 'info', about: 'this-host', message: `A verified ${row.isCli ? 'CLI ' : ''}caller (${row.caller}@${row.signerFp8} from ${row.callerOrigin}) reached ${row.targetTeam} but lacks canvas/team admission on THIS host (${String(row.count)}x). Draft an owner-confirmed admission blueprint if this caller should be admitted.` })
+  }
+  if ((args.pairedPinKeyConflict ?? 0) > 0) {
+    out.push({ code: 'paired-key-conflict', severity: 'warn', about: 'this-host', message: `${String(args.pairedPinKeyConflict)} request(s) from a paired host were refused because a cached card for its address holds a key other than the one pinned at pairing (#1477 C-min O4): the peer changed its key, or something serves a forged card at its address. Compare the fingerprint with the peer's owner; to accept a new key, revoke the pairing and pair again.` })
   }
   for (const row of args.claimRejects) {
     out.push({ code: `peer-rejected:${row.reason}`, severity: 'info', about: 'peer-declared-unverified', message: `A request that declared itself ${row.caller === '' ? 'anonymous' : row.caller} (${row.callerUrl === '' ? 'no URL' : row.callerUrl}) was refused ${String(row.count)}x as ${row.reason}. UNVERIFIED: the caller is self-reported. Hint for the host that sent it: ${REJECT_HINTS[row.reason] ?? 'see docs/protocol/delivery-origin-auth.md'}` })

@@ -9,6 +9,9 @@
 
 本节在发版前由发版 PR 补全；有不能漏的升级注意时先记在这里。
 
+- 属主设置面写网络键（`network.peers` 等）时回的 `restartNeeded` 改为 `false`：这些键自 #838 H 起就热生效，只有 `announce` 仍要重启（#1477 3b-1b-ii）。
+- 新键 `originClaimPinnedKeys` 默认关。打开后，与已配对主机同 team 名的未配对主机会被拒（C-min §3.2 第一行的例外）。
+
 ## 0.8.12（正式版，发布为 GitHub Release）
 
 - 发布方式：同 0.8.11，只发 GitHub Release，包括附注标签、说明和 `npm pack` 的 tgz 附件，不发 npm。npm 的 `latest` 仍是 0.8.9，`preview` 仍是 0.8.10-hotfix.8。

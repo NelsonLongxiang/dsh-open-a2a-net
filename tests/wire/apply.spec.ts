@@ -2699,6 +2699,8 @@ describe('a2a plugin module surface', () => {
       originClaimWindow: false,
       // OriginClaim audience binding: unbound window open, no extra audiences.
       originClaimUnboundWindow: true,
+      // #1477 C-min: pinned-key verification for paired hosts, off by default (O5 A).
+      originClaimPinnedKeys: false,
       canvasLegacyBareMembers: true,
       originClaimAudiences: [],
       linkKeys: {},

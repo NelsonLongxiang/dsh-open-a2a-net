@@ -211,6 +211,8 @@ import { registerFileFaces } from './faces/files.ts'
 import { registerNetDoctorFaces } from './faces/net-doctor.ts'
 import { registerPairFaces } from './faces/pair.ts'
 import { PairedPeers } from './paired-peers.ts'
+import { PairedTrust } from './paired-trust.ts'
+import { PinnedKeyVerifier, pinnedClaim } from './pinned-verify.ts'
 import { networkDeps } from './superagent/host/staffing-wiring.ts'
 import { effectiveNetView, evaluateTargetCliChecks, LINK_CHECK_CLI_MAX, localFindings, pairedHostsSummary, sanitizeTargetCliChecksFromPeer, suggestFixes, NET_KEY_DEFAULTS, readHomeBlock } from './net-doctor.ts'
 import { VerifiedUnadmittedRing } from './verified-unadmitted.ts'
@@ -340,7 +342,7 @@ export const CARD_TTL_MAX_MS = 4 * TIMER_MAX_DELAY_MS + 3
 
 export function apply(ctx: Context, bootConfig: Config): void {
   const logger = ctx.logger('a2a')
-  // #838 H: peers / originClaimUrl / originClaimAudiences / originClaimByPeer are read through one live snapshot that the
+  // #838 H: peers / originClaimUrl / originClaimAudiences / originClaimByPeer / originClaimPinnedKeys are read through one live snapshot that the
   // home-layer writer swaps after a write (src/live-net-config.ts); every read below goes through `config`, never `bootConfig`.
   const liveNet = createLiveNetConfig(bootConfig)
   const config = liveNet.config
@@ -453,10 +455,10 @@ export function apply(ctx: Context, bootConfig: Config): void {
   /** #838 A: this host's own effective network view and offline checks; no peer call, no credential. */
   function netDoctorReport(): Record<string, unknown> {
     const patchPath = join(home, 'cordis.patch.yml')
-    const running = { peers: config.peers, originClaimUrl: config.originClaimUrl ?? '', originClaimAudiences: config.originClaimAudiences ?? [], originClaimByPeer: config.originClaimByPeer ?? {} }
+    const running = { peers: config.peers, originClaimUrl: config.originClaimUrl ?? '', originClaimAudiences: config.originClaimAudiences ?? [], originClaimByPeer: config.originClaimByPeer ?? {}, originClaimPinnedKeys: config.originClaimPinnedKeys === true }
     const view = effectiveNetView({ running, defaults: NET_KEY_DEFAULTS, home: readHomeBlock(existsSync(patchPath) ? readFileSync(patchPath, 'utf8') : '') })
     const unadmitted = verifiedUnadmitted.list()
-    return { ...view, pairing: pairingInventory({ peers: config.peers, originClaimByPeer: config.originClaimByPeer ?? {}, originClaimAudiences: config.originClaimAudiences ?? [], cards: [...cardCache.entries()].map(([url, entry]) => ({ url, card: entry.card, ...(entry.missAt !== undefined ? { miss: true } : {}) })), ownPublicKey: encodePublicKey(createPublicKey(nodePrivateKey)) }), pairedHosts: pairedHostsSummary(pairedPeersBook.list()), verifiedUnadmitted: unadmitted, findings: localFindings({ running, announce: config.announce === true, boundHost: webBoundHost, claimRejects: claimRejectsRecent, boundMisses: boundMissRecent, verifiedUnadmitted: unadmitted }),
+    return { ...view, pairing: pairingInventory({ peers: config.peers, originClaimByPeer: config.originClaimByPeer ?? {}, originClaimAudiences: config.originClaimAudiences ?? [], cards: [...cardCache.entries()].map(([url, entry]) => ({ url, card: entry.card, ...(entry.missAt !== undefined ? { miss: true } : {}) })), ownPublicKey: encodePublicKey(createPublicKey(nodePrivateKey)) }), pairedHosts: pairedHostsSummary(pairedPeersBook.list()), verifiedUnadmitted: unadmitted, pairedPinVerifiedInbound: pairedPinCounts.verified, pairedPinKeyConflict: pairedPinCounts.keyConflict, pairedPinRevokedRefused: pairedPinCounts.revokedRefused, findings: localFindings({ running, announce: config.announce === true, boundHost: webBoundHost, claimRejects: claimRejectsRecent, boundMisses: boundMissRecent, verifiedUnadmitted: unadmitted, pairedPinKeyConflict: pairedPinCounts.keyConflict }),
       // #838 T1: a read-only fragment for what this host found about itself; never run here, never fed the peers' reject rows.
       ...((fix => fix === undefined ? {} : { suggestion: fix })(suggestFixes({ running, boundMisses: boundMissRecent, hostId: `${config.team}@${ownCanvasFingerprint}` }))) }
   }
@@ -2854,6 +2856,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
         get boundMissRecent() { return boundMissRecent },
         get claimRejectsInboundCount() { return claimRejectsInboundCount },
         get claimRejectsRecent() { return claimRejectsRecent },
+        get pairedPinCounts() { return pairedPinCounts },
         get ownCardUrl() { return ownCardUrl }, ownCanvasFingerprint,
         get ownerSeatNames() { return ownerSeatNames },
         set ownerSeatNames(v) { ownerSeatNames = v },
@@ -4497,7 +4500,28 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     logger.info(`a2a: network config hot-applied (${diff.changed.join(', ')})`)
   })
   ctx.effect(() => () => { stopHotNet() }, 'a2a: hot network config')
+  // #1477 C-min (3b-1b-ii): a paired host's claim is verified under the key the owner pinned at pairing, without fetching
+  // its card (src/pinned-verify.ts). Off by default (O5 A); what the pinned path does not decide goes on to the online path.
+  const pairedPinCounts = { verified: 0, keyConflict: 0, revokedRefused: 0 }
+  const pinnedVerifier = new PinnedKeyVerifier({ read: () => (config.originClaimPinnedKeys === true ? 'on' : 'off') }, {
+    verified: () => { pairedPinCounts.verified += 1 },
+    keyConflict: () => { pairedPinCounts.keyConflict += 1 },
+    revokedRefused: () => { pairedPinCounts.revokedRefused += 1 },
+  })
+  const pairedTrust = new PairedTrust(pairedPeersPath)
   async function verifyOriginClaim(req: IncomingMessage, options?: { readonly cli?: boolean; readonly rawBody?: Uint8Array }): Promise<OriginClaimVerdict> {
+    const pinned = pinnedClaim(req, {
+      verifier: pinnedVerifier, trust: pairedTrust, cardCache, cardCacheTtlMs: config.cardCacheTtlMs,
+      audiences: [ownCardUrl, ...config.originClaimAudiences ?? []], loopbackArrival: (config.originClaimUrl ?? '') === '',
+      ...(options?.cli === true ? { cliDeposited: (url: string) => cliDepositCard(url) !== undefined } : {}),
+      ...(options?.rawBody !== undefined ? { rawBody: options.rawBody } : {}),
+      now: Date.now(),
+    })
+    if (pinned !== undefined) {
+      if (!pinned.ok) noteClaimReject(req, pinned.reason)
+      else originClaimMeter.note(req, 'bound', { source: originOf(pinned.callerUrl), team: pinned.caller, verified: true })
+      return pinned
+    }
     const claim = await verifyOriginClaimOf(req, {
       cardCache,
       fetch: fetchImpl,
@@ -4600,6 +4624,8 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
    *      zero commitment from us): peers is an unsigned served-fresh
    *      field, exactly the self-description trust class N3/V5 abolished.
    *      Our operator's config anchors; the card shadow corroborates.
+   *   4. #1477 C-min, with originClaimPinnedKeys on: an active pairing the owner reviewed (same team, key and confirmed
+   *      address), read from this host's own pairing book.
    */
   function callerLinkedToThisHost(caller: string, callerUrl: string, callerCard: A2aPeerCard | undefined): boolean {
     // gh#133 review: a CLI identity's card (team = its handle) is never a host link, whatever face asks.
@@ -4646,6 +4672,13 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       })
       // #787: only the default ownCardUrl and the claim URL mapped for THIS caller count as us.
       if (weSeedThem && cardListsOwnClaim(callerCard.peers, ownClaimUrlsFor(callerUrl))) return true
+    }
+    // #1477 C-min (3b-1b-ii): with pinned keys on, an active pairing the owner reviewed is the bilateral gesture basis 3
+    // stands for (both owners confirmed it, each on their own side), read from THIS host's book: the same team, the same
+    // key and a confirmed address. A revoked or unreviewed pairing never links; with the switch off nothing changes.
+    if (config.originClaimPinnedKeys === true && callerCard !== undefined) {
+      const paired = pairedTrust.lookupForPinnedKey({ team: caller, callerUrl })
+      if (paired.state === 'active' && paired.row.publicKey === callerCard.publicKey) return true
     }
     return false
   }
