@@ -18,11 +18,12 @@ import { RELAY_FORWARD_PATH, RELAY_OFFERS_PATH } from './relay-forward.ts'
  * Why a request to R gave nothing to propose with:
  * - `relay-pairing`: this host's pairing with R is not in force, or not reviewed, so R's pinned path cannot take it;
  * - `refused`: R answered 404, as an older R does on these paths and any R does for a request it refuses;
+ * - `busy`: R answered 429, too many requests from this host for now;
  * - `unreachable`: no answer from R, or, for the card, R could not read B's;
  * - `answer`: an answer that cannot be read, or a card that is not a valid signed card;
  * - `card`: the card R handed back is signed under a key other than the one the invite names.
  */
-export type RelayContactRefusal = 'relay-pairing' | 'refused' | 'unreachable' | 'answer' | 'card'
+export type RelayContactRefusal = 'relay-pairing' | 'refused' | 'busy' | 'unreachable' | 'answer' | 'card'
 
 export interface RelayContactDeps {
   readonly peerFetch: typeof globalThis.fetch
@@ -76,6 +77,7 @@ export async function relayOffersFrom(relay: PairedPeer, d: RelayContactDeps): P
   const got = await getFromRelay(relay, RELAY_OFFERS_PATH, d)
   if ('ok' in got) return got
   if (got.status === 404) return refuse('refused')
+  if (got.status === 429) return refuse('busy')
   const body = got.json as { readonly ok?: unknown; readonly offers?: unknown } | null | undefined
   if (got.status !== 200 || typeof body !== 'object' || body === null || body.ok !== true || !Array.isArray(body.offers)) return refuse('answer', `HTTP ${String(got.status)}`)
   const relayKeyFp = hostKeyFingerprint(relay.publicKey)
@@ -123,6 +125,7 @@ export async function relayCardFrom(relay: PairedPeer, offer: RelayContactOffer,
   const got = await getFromRelay(relay, `${RELAY_FORWARD_PATH}/${grantId}/card`, d)
   if ('ok' in got) return got
   if (got.status === 404) return refuse('refused')
+  if (got.status === 429) return refuse('busy')
   if (got.status === 502) return refuse('unreachable', 'the relay could not read the card')
   if (got.status !== 200) return refuse('answer', `HTTP ${String(got.status)}`)
   const card = verifyCard(got.json, d.now())
