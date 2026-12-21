@@ -45,7 +45,7 @@ A 发往 B 的地址先在本机配对簿里找 B 的配对（同源、同挂载
 | 404 `{ok:false}` | 中继拒收，不说哪一步。是哪一步要看 R 状态面的 `relayForwardRefused`；R 是旧版时没有这一项。照普通失败报出，候选循环试下一个 |
 | 409 `relay-capability-missing` | B 的名片没声明 `relayHop`（B 是旧版）。照普通失败报出 |
 | 429 `rate-limited` | R 限速。照普通失败报出 |
-| 502 `relay-unreachable`、连接断开、超时 | 自带任务号的调用方记为送达不确定（`acceptance: unknown`）：主路径和替本机 CLI 的转发保留这一单，把不确定交回调用方按任务号对账，不自动重发；回执外发箱把这条记录留在 `sending`，之后只对账、不再投递（直连读 B 的名片，再直连查 B 的结果，见第 6 节）。不带任务号的发送（智能体自己发的回执、取消通知）照普通失败报出 |
+| 502 `relay-unreachable`、连接断开、超时 | 自带任务号的调用方记为送达不确定（`acceptance: unknown`）：主路径和替本机 CLI 的转发保留这一单，把不确定交回调用方按任务号对账，不自动重发；回执外发箱把这条记录留在 `sending`，之后只对账、不再投递（直连读 B 的名片，再直连查 B 的结果，见第 6 节；查不到就一直是结果不明，等到 23 小时的窗口结束）。不带任务号的发送（智能体自己发的回执、取消通知）照普通失败报出 |
 
 拒绝码不另设 `relay-hop-unsupported`（`docs/design/1477-wire-options.md` §4 把它放在接收方一侧）。R 转发前已核 B 的名片，缺 `relayHop` 回 `relay-capability-missing`，旧版 B 收不到经中继的请求；B 自己的拒绝统一回 `relay-hop`（#1589）。L4 A 的「能力在名片中声明，缺失即拒绝」由 B 的 `relayHop` 加 R 的核对覆盖。
 
