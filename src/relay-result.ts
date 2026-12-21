@@ -36,7 +36,8 @@ export type RelayResultRefusal = 'input' | 'not-a-result'
 
 const TS_RE = /^[1-9][0-9]{0,15}$/
 const SIG_RE = /^[A-Za-z0-9+/]{86}==$/
-const utf8 = new TextDecoder('utf-8', { fatal: true })
+/** Exact: a leading BOM stays in the text, so a body that starts with one is no receipt (#1583 review B1). */
+const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
 
 /**
  * The exact text the signature is over.
@@ -50,14 +51,14 @@ export function relayResultCanonical(f: RelayResultFields): string {
  * The receipt in a body, when the body is UTF-8 text holding a receipt that settles a task.
  * @param body the request body's bytes
  */
-function resultIn(body: Uint8Array): { readonly ok: true; readonly taskId: string; readonly outcome: string | null; readonly disposition: string | null } | { readonly ok: false; readonly reason: RelayResultRefusal } {
+function resultIn(body: Uint8Array): { readonly ok: true; readonly text: string; readonly taskId: string; readonly outcome: string | null; readonly disposition: string | null } | { readonly ok: false; readonly reason: RelayResultRefusal } {
   if (body.byteLength === 0 || body.byteLength > RELAY_RESULT_MAX_BYTES) return { ok: false, reason: 'input' }
   let text: string
   try { text = utf8.decode(body) } catch { return { ok: false, reason: 'input' } }
   const receipt = parseReceipt(text)
   if (receipt === null || taskIdRefusal(receipt.taskId) !== undefined) return { ok: false, reason: 'input' }
   if (holdsRow(receipt.envelope)) return { ok: false, reason: 'not-a-result' }
-  return { ok: true, taskId: receipt.taskId, outcome: receipt.envelope?.outcome ?? null, disposition: receipt.envelope?.disposition ?? null }
+  return { ok: true, text, taskId: receipt.taskId, outcome: receipt.envelope?.outcome ?? null, disposition: receipt.envelope?.disposition ?? null }
 }
 
 /**
@@ -81,16 +82,17 @@ export function signRelayResult(body: Uint8Array, audience: string, privateKey: 
  * The sending host reads a result request: the three headers and a body holding a receipt that settles a task.
  * @param body the request body's bytes, as received
  * @param header the request's header, by lower-case name
- * @returns the signed fields and the signature, or why it is not a readable result
+ * @returns the signed fields, the signature and the receipt text they were read from (the text to settle with), or why
+ *   it is not a readable result
  */
-export function readRelayResult(body: Uint8Array, header: (name: string) => string | undefined): { readonly ok: true; readonly fields: RelayResultFields; readonly signature: string } | { readonly ok: false; readonly reason: RelayResultRefusal } {
+export function readRelayResult(body: Uint8Array, header: (name: string) => string | undefined): { readonly ok: true; readonly fields: RelayResultFields; readonly signature: string; readonly text: string } | { readonly ok: false; readonly reason: RelayResultRefusal } {
   const ts = header(RELAY_RESULT_TS_HEADER) ?? ''
   const audience = header(RELAY_RESULT_AUD_HEADER) ?? ''
   const signature = header(RELAY_RESULT_SIG_HEADER) ?? ''
   if (!TS_RE.test(ts) || !Number.isSafeInteger(Number(ts)) || audience === '' || originOf(audience) !== audience || !SIG_RE.test(signature)) return { ok: false, reason: 'input' }
   const read = resultIn(body)
   if (!read.ok) return read
-  return { ok: true, fields: { audience, taskId: read.taskId, outcome: read.outcome, disposition: read.disposition, bodySha256: originBodySha256(body), ts: Number(ts) }, signature }
+  return { ok: true, fields: { audience, taskId: read.taskId, outcome: read.outcome, disposition: read.disposition, bodySha256: originBodySha256(body), ts: Number(ts) }, signature, text: read.text }
 }
 
 /**

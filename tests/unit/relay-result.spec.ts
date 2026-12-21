@@ -27,7 +27,7 @@ describe('#1477 3b-3a the relay result', () => {
     expect(createPublicKey(PRIVATE).export({ format: 'der', type: 'spki' }).toString('base64')).toBe(PUBLIC)
     expect(signRelayResult(bytes(BODY), AUD, PRIVATE, TS)).toEqual({ ok: true, headers: vectorHeaders })
     const read = readRelayResult(bytes(BODY), headersOf(vectorHeaders))
-    expect(read).toEqual({ ok: true, signature: SIG, fields: { audience: AUD, taskId: 't-relay-vector-1', outcome: 'completed', disposition: 'result', bodySha256: SHA, ts: TS } })
+    expect(read).toEqual({ ok: true, signature: SIG, fields: { audience: AUD, taskId: 't-relay-vector-1', outcome: 'completed', disposition: 'result', bodySha256: SHA, ts: TS }, text: BODY })
     if (!read.ok) return
     expect(relayResultCanonical(read.fields)).toBe(CANONICAL)
     expect(verifyRelayResult(read.fields, read.signature, PUBLIC)).toBe(true)
@@ -83,11 +83,14 @@ describe('#1477 3b-3a the relay result', () => {
     for (const body of [
       Buffer.alloc(0),
       Buffer.concat([bytes('[A2A receipt] task t-7 done '), Buffer.from([0xff])]),
+      // #1583 review B1: read exactly, a leading BOM stays in the text, so the body is no receipt.
+      Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), bytes(BODY)]),
       bytes('not a receipt'),
       bytes('[A2A receipt] task t)5 done'),
       bytes('[A2A receipt] task t-6 done\n' + 'x'.repeat(RELAY_RESULT_MAX_BYTES)),
     ]) expect(readRelayResult(body, headersOf(vectorHeaders))).toEqual({ ok: false, reason: 'input' })
     expect(signRelayResult(bytes(BODY), AUD + '/', PRIVATE, TS)).toEqual({ ok: false, reason: 'input' })
     expect(signRelayResult(bytes(BODY), '', PRIVATE, TS)).toEqual({ ok: false, reason: 'input' })
+    expect(signRelayResult(Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), bytes(BODY)]), AUD, PRIVATE, TS)).toEqual({ ok: false, reason: 'input' })
   })
 })

@@ -50,7 +50,7 @@ export interface RelayResultFaceDeps {
   readonly idempotency: Pick<IdempotencyStore, 'claim' | 'recordOutcome' | 'query' | 'releaseUncompleted'>
   /**
    * Settle the owed row with the result, as a receipt on `/a2a/direct` signed by that key would.
-   * @param body the result, a receipt
+   * @param body the receipt text the result was read from: the one decoding of the request body, naming this task
    * @param publicKey the key it verified under: B's, as A pinned it
    * @param taskId the task it settles
    * @returns whether the row has ended
@@ -110,7 +110,7 @@ export function registerRelayResultFace(webServer: WebServer, d: RelayResultFace
       // §5 item 2: the headers and a receipt that settles a task.
       const read = readRelayResult(body, name => { const value = req.headers[name]; return typeof value === 'string' ? value : undefined })
       if (!read.ok) { send(400, { ok: false, code: read.reason }); return }
-      const { fields, signature } = read
+      const { fields, signature, text } = read
       const refuse = (why: string): void => {
         counts.refused += 1
         d.logger?.warn(`[a2a] relay result for task ${fields.taskId} refused (${why})`)
@@ -132,7 +132,7 @@ export function registerRelayResultFace(webServer: WebServer, d: RelayResultFace
       const answer = { ok: true, taskId: fields.taskId, outcome: fields.outcome }
       if (row.standing === 'owed') {
         if (d.idempotency.claim(key, fields.bodySha256) === 'conflict') { counts.conflict += 1; send(409, { ok: false, code: 'relay-result-conflict' }); return }
-        if (!d.settle(body.toString('utf8'), publicKey, fields.taskId)) { d.idempotency.releaseUncompleted(key, fields.bodySha256); refuse('not settled'); return }
+        if (!d.settle(text, publicKey, fields.taskId)) { d.idempotency.releaseUncompleted(key, fields.bodySha256); refuse('not settled'); return }
         d.idempotency.recordOutcome(key, { status: 'completed', reply: fields.outcome ?? '' })
         counts.settled += 1
         d.logger?.info(`[a2a] relay result settled task ${fields.taskId}`)

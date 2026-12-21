@@ -51,7 +51,7 @@ Ed25519 签名是确定的，实现的单测照这组值逐项比对；另配反
 
 读体之后，任一项不成立即停：
 
-2. 三个头齐全、格式对；请求体是一份回执，头行有合法任务号；它会结清任务（第 2 节读法 4）。不成立回 400（`input` 或 `not-a-result`）。
+2. 三个头齐全、格式对；请求体按 UTF-8 精确解码（开头的 BOM 留在文字里）后是一份回执，头行有合法任务号；它会结清任务（第 2 节读法 4）。不成立回 400（`input` 或 `not-a-result`）。
 3. `X-A2A-Result-Aud` 是 A 自己的受众之一。
 4. 任务台账里有这个任务，行上记着发它所用的授权 `relayGrantId` 和 B 在 A 这里的配对 `targetPairId`（第 8 节）。
 5. A 的授权账本对这条授权读作 `active`、角色 `sender`、`targetPairId` 与行上的相同。`active` 即没有撤销，且所列两条配对仍是 A 的属主确认时的样子（3b-2 记下的完整公钥指纹与配对时间都没变）；配对解除、重新配对或换过钥，授权读作 `unpaired`，结果一律不收。授权过期不影响收结果：任务是在有效期内发出的，L6 A 只把撤销算作失效。
@@ -90,7 +90,9 @@ Ed25519 签名是确定的，实现的单测照这组值逐项比对；另配反
 
 已结的任务行一律不再交给结清（`settleWithVerdict` 里的 `resolveFromMessage`）：它对已归档的行会用新回执改写结果（`src/task-ledger.ts` L790–795），而 L6 A 要首份保持权威。所以「任务已结」是最后一道防线，不依赖存储里还有没有键（L6 A「存储淘汰后的兜底」）。
 
-结清用现成的判定，不加新凭据。第 5 节各项都成立后，A 把请求体当作一份经线路来的回执交给 `settleWithVerdict`（`src/index.ts`），结清方是 `{ caller: 行上的 peerHost（没有时用 relay-result）, proof: 'origin-claim', claimKey: B 在 A 这里钉下的公钥, ingress: 'wire' }`。`judgeSettlement`（`src/task-auth.ts`）在 `claimKey` 等于行上的 `peerKey` 时认它来自行上的对端（#139）：回执没写代办方时角色是 `compat`，写了就按 `host-face` 核。3b-3b 发任务时把 `peerKey` 记成 B 钉下的公钥（第 8 节），`observe` 与 `enforce` 下就都结得成；`AuthProof`、链上角色和结清记录都照旧。
+结清用现成的判定，不加新凭据。第 5 节各项都成立后，A 把第 2 项读出的那段回执文字当作一份经线路来的回执交给 `settleWithVerdict`（`src/index.ts`），结清方是 `{ caller: 行上的 peerHost（没有时用 relay-result）, proof: 'origin-claim', claimKey: B 在 A 这里钉下的公钥, ingress: 'wire' }`。`judgeSettlement`（`src/task-auth.ts`）在 `claimKey` 等于行上的 `peerKey` 时认它来自行上的对端（#139）：回执没写代办方时角色是 `compat`，写了就按 `host-face` 核。3b-3b 发任务时把 `peerKey` 记成 B 钉下的公钥（第 8 节），`observe` 与 `enforce` 下就都结得成；`AuthProof`、链上角色和结清记录都照旧。
+
+交去结清的就是第 2 项读出的文字，请求体不另解一次：它点名的正是第 4 项刚核过未结的那一行，核对与结清之间没有等待，所以 `settleWithVerdict` 走回执头那条路，到不了只在没点名未结行时才走的回声兜底（`resolveEcho`）。（#1583 评审 B1：曾经读时去掉 BOM、结清时又留着，回执头认不出，正文里提到的别的任务行被回声结清。）
 
 计数在 `/__dsh_a2a/state`：`relayResultSettled`、`relayResultReplay`、`relayResultConflict`、`relayResultRefused`、`relayResultLate`，从宿主启动算起。net-doctor 的告警随 3b-3b 的发送一起定。
 

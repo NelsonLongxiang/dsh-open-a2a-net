@@ -169,6 +169,8 @@ describe('#1477 3b-3a: A takes a relayed result on /a2a/relay-result', () => {
     expect(await h.post({ body: 'hello', headers: good.headers })).toEqual({ status: 400, text: JSON.stringify({ ok: false, code: 'input' }) })
     const held = `[A2A receipt] task ${TASK} got it\n{"disposition":"acknowledged"}\n`
     expect(await h.post({ body: held, headers: good.headers })).toEqual({ status: 400, text: JSON.stringify({ ok: false, code: 'not-a-result' }) })
+    // #1583 review B1: the body is read exactly, so one that starts with a BOM is no receipt.
+    expect(await h.post({ body: '\uFEFF' + good.body, headers: good.headers })).toEqual({ status: 400, text: JSON.stringify({ ok: false, code: 'input' }) })
     expect(h.settled).toEqual([])
     // The rate, per address and before the body: the limit from one address is refused, another address is still read.
     const limited = host()
