@@ -868,6 +868,8 @@ export function apply(ctx: Context, bootConfig: Config): void {
   const ownCanvasFingerprint = canvasOwnerFingerprint(encodePublicKey(createPublicKey(nodePrivateKey)))
   /** Our own card URL once the web server settles — the OriginClaim anchor. */
   let ownCardUrl = ''
+  /** #1477 3b-5: our own signed card as published, once the web server settles with announce on. */
+  let ownSignedCard: () => A2aPeerCard | undefined = () => undefined
   /** The card URL the web server's own address gives, kept so clearing `originClaimUrl` falls back to it without a restart. */
   let ownCardUrlDefault = ''
   /**
@@ -2913,6 +2915,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
         ...(records.length > 0 ? { records: [...records] } : {}),
       })
       let currentCard = signCard(cardCore(), privateKey)
+      ownSignedCard = () => currentCard
       // Re-sign at TTL/4: four publication opportunities per validity window
       // tolerate three lost refreshes (GNUnet zonemaster cadence).
       const refresh = ctx.timer.interval(() => {
@@ -5406,6 +5409,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       fetchCard: async url => { const out = await client.fetchCardDetail(url); return out.ok ? out.card : undefined },
       peerFetch,
       originClaim: originClaimHeaders,
+      ownCard: () => ownSignedCard(),
       linkCheck: linkCheckPeer,
       autoAdmitEnabled: () => config.pairReceiverAutoAdmit === true,
       canvasAdmit: {

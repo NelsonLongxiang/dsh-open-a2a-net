@@ -33,7 +33,7 @@ import type WebServer from '@deepseek-ai/dsh-host-webserver'
 import { canvasOwnerFingerprint } from '../canvas-id.ts'
 import { encodePublicKey } from '../card.ts'
 import { sameHostUrl } from '../live-net-config.ts'
-import { isRootOriginUrl, originOf, type OriginClaimTarget } from '../origin-claim.ts'
+import { isRootOriginUrl, ORIGIN_CLAIM_SKEW_MS, originOf, type OriginClaimTarget } from '../origin-claim.ts'
 import {
   halfFor, PAIR_TTL_MAX_MS, PAIR_VERSION, PAIR_WIRE_MAX, signPairBlueprint, verifyPairBlueprint,
   type PairBlueprint, type PairOpInput, type SignedPairBlueprint,
@@ -52,18 +52,26 @@ import { carriesRelayHeader } from '../relay-hop.ts'
 import { RelayGrants, type RelayGrant, type RelayGrantCommit, type RelayGrantConfirmation, type RelayGrantScope } from '../relay-grants.ts'
 import { readRelayOffer, type RelayOffer, type RelayOfferGrant } from '../relay-offer.ts'
 import { checkRelayedProposal } from '../relay-pair-intake.ts'
-import { signPairPending } from '../relay-pair-proof.ts'
+import { inviteIdOf, inviteProofOf, pairPendingHolds, signPairPending } from '../relay-pair-proof.ts'
 import { OWNER_DELEGATE_HEADER } from '../superagent/host/owner-delegate.ts'
 import { browserOwnerProof } from '../superagent/host/owner-proof.ts'
 import { applyNetworkOp, blueprintHttpUrl, type NetworkSettings } from '../superagent/host/staffing.ts'
 import type { A2aPeerCard } from '../types.ts'
 import { offersForInvite, relayCardFrom, relayOffersFrom, type RelayContactOffer, type RelayContactRefusal } from './relay-contact.ts'
+import { RELAY_FORWARD_PATH } from './relay-forward.ts'
 import { pairingIn } from './relay-grant.ts'
 import { registerFace } from './route-policy.ts'
 
 const PAIR_FETCH_TIMEOUT_MS = 10_000
 const FINGERPRINT_HEX = /^[0-9a-f]{64}$/
 const PAIR_ID_RE = /^pair_[0-9a-f]{16}$/
+/** #1477 3b-5 §6: proposals through a relay kept for a retry at once; the oldest goes first. */
+const RELAY_PROPOSALS_MAX = 32
+
+/** #1477 3b-5 §8: one grant cell of a relay's offer as this host confirms it, under its pairing with the relay. */
+const relayGrantTerms = (cell: RelayOfferGrant, relayPairId: string) => ({
+  id: cell[0], generation: Number(cell[1]), scope: cell[2] as readonly RelayGrantScope[], notBefore: cell[3], expiresAt: cell[4], relayPairId,
+})
 
 /** What `PendingPairs` holds on the receiving host while waiting for its browser owner. */
 export interface PendingPairProposal {
@@ -103,6 +111,8 @@ export interface PairFaceDeps {
   readonly peerFetch: typeof globalThis.fetch
   /** #1477 3b-5: this host's OriginClaim headers for a request it sends (`originClaimHeaders` in src/index.ts); requests to a relay itself carry them. */
   readonly originClaim: (target: OriginClaimTarget) => Record<string, string>
+  /** #1477 3b-5: this host's own signed card, as it publishes it; undefined while it publishes none. A proposal through a relay carries it. */
+  readonly ownCard: () => A2aPeerCard | undefined
   /** #838 S2d: optional read-only link-check client (`linkCheckPeer` in src/index.ts), invoked with `{ bilateral: true }` only when opted in (`verifyLink: true` or `action: "link-check"`). */
   readonly linkCheck?: (peerUrl: string, options?: { readonly bilateral?: boolean }) => Promise<Record<string, unknown>>
   /** #838 S2b: opt-in switch (default false); when false, `accept` refuses any `admit` request and never writes to canvases. */
@@ -224,6 +234,14 @@ export function pairRefusalNext(code: string): string {
       return 'the relay\'s answer, or the card it handed back, could not be read; check that the relay runs a version that offers first contact through a relay, then retry'
     case 'no-offer':
       return 'the relay offers no grant pair for this invite: its owner approves the pair of this host and the peer with approve-pair and the pair face, and the peer\'s address the relay holds must be one the invite lists; a grant id this host already holds is not offered again'
+    case 'peer-unsupported':
+      return 'the peer does not take a pairing proposal through a relay yet (its card does not declare relayPair); upgrade the peer, or pair directly'
+    case 'receipt':
+      return 'the answer through the relay is not the peer\'s signed receipt for this proposal, so nothing was written; propose again with the same invite, which sends the same proposal through the same grant'
+    case 'own-card':
+      return 'this host publishes no signed card yet (announce is off, or its web server has not started); a pairing proposed through a relay carries it'
+    case 'card-too-large':
+      return 'this host\'s card and the blueprint exceed the 32 KiB a pairing proposal may carry; remove zone records from this host, then propose again'
     case 'link-check-unavailable':
       return 'link-check is not wired on this host; run GET /__dsh_a2a/net-doctor instead'
     default:
@@ -569,22 +587,30 @@ export function registerPairFaces(webServer: WebServer, d: PairFaceDeps): void {
    * #1477 L7 A: the owner's own check of a peer, as `review-pair` and accepting a pairing proposed through a relay (3b-5
    * §7.1) take it: where it was read (`basis`), the full fingerprint and the root origins checked, and the owner's note.
    */
-  const reviewInput = (body: Record<string, unknown>):
-    | { readonly ok: true; readonly basis: PairedReviewBasis; readonly fingerprint: string; readonly addresses: readonly string[]; readonly note?: string }
+  /** The owner's basis and an optional note, as review-pair and both ends of a pairing through a relay take them. */
+  const basisInput = (body: Record<string, unknown>):
+    | { readonly ok: true; readonly basis: PairedReviewBasis; readonly note?: string }
     | { readonly ok: false; readonly code: string; readonly error: string } => {
     const basis = typeof body.basis === 'string' ? body.basis : ''
     if (!(PAIRED_REVIEW_PAIR_BASES as readonly string[]).includes(basis)) return { ok: false, code: 'review-basis', error: `basis must be one of ${PAIRED_REVIEW_PAIR_BASES.join(', ')}` }
+    const note: unknown = body.note
+    if (note !== undefined && !validReviewNote(note)) {
+      return { ok: false, code: 'review-note', error: `note must be 1 to ${String(PAIRED_REVIEW_NOTE_MAX)} characters of plain text, with no invite code` }
+    }
+    return { ok: true, basis: basis as PairedReviewBasis, ...(typeof note === 'string' ? { note } : {}) }
+  }
+  const reviewInput = (body: Record<string, unknown>):
+    | { readonly ok: true; readonly basis: PairedReviewBasis; readonly fingerprint: string; readonly addresses: readonly string[]; readonly note?: string }
+    | { readonly ok: false; readonly code: string; readonly error: string } => {
+    const given = basisInput(body)
+    if (!given.ok) return given
     const fingerprint = typeof body.fingerprint === 'string' ? body.fingerprint : ''
     if (!/^[0-9a-f]{64}$/.test(fingerprint)) return { ok: false, code: 'review-fingerprint', error: 'fingerprint must be the full 64-hex key fingerprint, lower case' }
     const addresses = Array.isArray(body.addresses) ? body.addresses : []
     if (addresses.length === 0 || addresses.length > PAIRED_AUDIENCES_MAX || !addresses.every(a => typeof a === 'string' && isRootOriginUrl(a))) {
       return { ok: false, code: 'review-address', error: `addresses must be 1 to ${String(PAIRED_AUDIENCES_MAX)} root origins` }
     }
-    const note: unknown = body.note
-    if (note !== undefined && !validReviewNote(note)) {
-      return { ok: false, code: 'review-note', error: `note must be 1 to ${String(PAIRED_REVIEW_NOTE_MAX)} characters of plain text, with no invite code` }
-    }
-    return { ok: true, basis: basis as PairedReviewBasis, fingerprint, addresses: addresses as string[], ...(typeof note === 'string' ? { note } : {}) }
+    return { ...given, fingerprint, addresses: addresses as string[] }
   }
 
   /**
@@ -658,6 +684,146 @@ export function registerPairFaces(webServer: WebServer, d: PairFaceDeps): void {
       return { ok: false, status: statusForPairedRefusal(added.reason), code: added.reason, error: `paired-peers refused: ${added.reason}` }
     }
     return { ok: true, peer: added.peer }
+  }
+
+  /**
+   * #1477 3b-5 §6, §8: the two grants of a pairing made through a relay, confirmed in one audited step once the pairing
+   * they pin is written. When they cannot be written, the pairing is withdrawn. Both ends write this way: B on accept, A on
+   * the peer's receipt.
+   * @param req the owner's request, whose proof audits the step
+   * @param pairId the pairing just written
+   * @param grants the two grants as this host confirms them
+   * @returns the rows written, or the refusal to answer with
+   */
+  const confirmRelayGrants = (req: IncomingMessage, pairId: string, grants: readonly [RelayGrantConfirmation, RelayGrantConfirmation]):
+    | { readonly ok: true; readonly grants: readonly RelayGrant[] }
+    | { readonly ok: false; readonly status: number; readonly code: string; readonly error: string } => {
+    const audited: RelayGrantCommit = rows => {
+      let connection: unknown
+      try { connection = d.ctx.get('connection') } catch { /* refused below */ }
+      const proof = browserOwnerProof(connection, req, { delegate: false, deferAudit: true })
+      return proof.ok && proof.commit({
+        action: 'relay-grant.confirm', target: rows.map(row => row.id).join(' '), generation: rows.map(row => row.generation).join(' '),
+        pairings: Object.keys(rows[0].pinned),
+      })
+    }
+    let refused: { readonly status: number; readonly error: string }
+    try {
+      const confirmed = new RelayGrants(d.relayGrantsPath, pairingIn(pairedPeers), now).confirmAll(grants, audited)
+      if (confirmed.ok) return { ok: true, grants: confirmed.grants }
+      refused = { status: confirmed.reason === 'unreadable' || confirmed.reason === 'audit' ? 503 : 409, error: `relay grants refused: ${confirmed.reason}` }
+    } catch (error) {
+      d.logger?.warn(`a2a pair: the relay grants of ${pairId} could not be written: ${error instanceof Error ? error.message : String(error)}`)
+      refused = { status: 500, error: 'relay grants could not be written' }
+    }
+    let withdrawn = false
+    try { withdrawn = pairedPeers.unpair(pairId).ok } catch { /* reported below */ }
+    if (!withdrawn) {
+      d.logger?.warn(`a2a pair: ${pairId} stays paired without its relay grants; unpair it`)
+      return { ok: false, status: 500, code: 'relay-grants-unwithdrawn', error: `${refused.error}; the pairing ${pairId} was written and could not be withdrawn` }
+    }
+    return { ok: false, status: refused.status, code: 'relay-grants', error: refused.error }
+  }
+
+  /** #1477 3b-5 §6: this host's proposals through a relay, by invite id, kept for a retry until the receipt or the invite's end. */
+  const relayProposals = new Map<string, { readonly pairId: string; readonly grantId: string; readonly text: string; readonly expires: number }>()
+
+  /**
+   * #1477 3b-5 §4.2, §5.2, §5.3, §6 (slice 4): this host proposes to the invite's host through a relay it is paired with,
+   * under the first of the relay's offers that fits, and writes its own half on the receipt the peer signed: the pairing,
+   * with the owner's basis and the relay it went through, then the offer's two grants. The body carries no nonce, only the
+   * invite's id and proof, and this host's own signed card; the claim is for the peer's address. A proposal is kept until
+   * its receipt or the invite's end, and proposing again with the invite sends the same body through the same grant, with
+   * a fresh claim (§6).
+   */
+  const proposeThroughRelay = async (req: IncomingMessage, res: ServerResponse, body: Record<string, unknown>, invite: PairInvite): Promise<void> => {
+    const ts = now()
+    for (const [id, kept] of relayProposals) if (kept.expires <= ts) relayProposals.delete(id)
+    const given = basisInput(body)
+    if (!given.ok) { refuseControl(res, 400, given.code, given.error); return }
+    const contact = await relayContact(body.relayPairId, invite)
+    if (!contact.ok) { refuseControl(res, contact.status, contact.code, contact.error); return }
+    const { relay, card } = contact
+    const inviteId = inviteIdOf(invite.nonce)
+    const kept = relayProposals.get(inviteId)
+    const offer = kept === undefined ? contact.offers[0] : contact.offers.find(fits => fits.fields.grant[0] === kept.grantId)
+    if (offer === undefined) { refuseControl(res, 409, 'no-offer', `relay ${relay.id} no longer offers the grant this proposal went out under`); return }
+    const targetUrl = offer.fields.targetUrl
+    const fromUrl = confirmedOwnAddresses().find(address => originOf(address) === originOf(offer.fields.sourceUrl))
+    if (fromUrl === undefined) { refuseControl(res, 409, 'address', `relay ${relay.id} holds ${offer.fields.sourceUrl} for this host, not one of its confirmed pairing addresses`); return }
+    const replaceRevoked = body.replaceRevoked === true
+    const pairId = kept?.pairId ?? newPairId()
+    const eligible = checkPairedEligible(pairedPeers.list(), { id: pairId, baseUrl: targetUrl, publicKey: card.publicKey }, replaceRevoked)
+    if (!eligible.ok) { refuseControl(res, eligible.status, eligible.code, eligible.error); return }
+    let text = kept?.text
+    if (text === undefined) {
+      const own = d.ownCard()
+      if (own === undefined) { refuseControl(res, 503, 'own-card', 'this host publishes no signed card'); return }
+      const blueprint = signPairBlueprint({
+        v: PAIR_VERSION, pairId, issuedAt: ts, expires: Math.min(ts + PAIR_TTL_MAX_MS, invite.expires),
+        hosts: [{ id: ownHostId(), publicKey: ownPublicKey }, { id: `${card.team}@${canvasOwnerFingerprint(card.publicKey)}`, publicKey: card.publicKey }],
+        ops: [[], []], signer: 0,
+      }, d.nodePrivateKey, { emptyHalves: true })
+      if ('ok' in blueprint) { refuseControl(res, 500, 'invalid-blueprint', blueprint.detail); return }
+      // Only what the card's signature covers: the peer verifies it and nothing else (§4.2).
+      const signedCard = {
+        name: own.name, session: own.session, team: own.team, capabilities: own.capabilities, expiresAt: own.expiresAt,
+        ...(own.records !== undefined ? { records: own.records } : {}), publicKey: own.publicKey, signature: own.signature,
+      }
+      const proof = inviteProofOf(invite.nonce, { pairId, sourceKeyFp: ownFingerprint, targetKeyFp: invite.fingerprint })
+      text = JSON.stringify({ invite: { id: inviteId, fingerprint: invite.fingerprint, proof }, fromUrl, blueprint, card: signedCard })
+      if (Buffer.byteLength(text) > PAIR_WIRE_MAX) { refuseControl(res, 413, 'card-too-large', `the proposal is ${String(Buffer.byteLength(text))} bytes, over ${String(PAIR_WIRE_MAX)}`); return }
+      while (relayProposals.size >= RELAY_PROPOSALS_MAX) relayProposals.delete(relayProposals.keys().next().value as string)
+      relayProposals.set(inviteId, { pairId, grantId: offer.fields.grant[0], text, expires: invite.expires })
+    }
+    const proposeUrl = `${targetUrl.replace(/\/+$/, '')}/a2a/pair/propose`
+    const relayUrl = `${relay.baseUrl.replace(/\/+$/, '')}${RELAY_FORWARD_PATH}/${offer.fields.grant[0]}/pair`
+    let answer: Response
+    try {
+      answer = await d.peerFetch(relayUrl, {
+        method: 'POST', headers: { 'Content-Type': 'application/json', ...d.originClaim({ url: proposeUrl, method: 'POST', body: text }) }, body: text,
+        signal: AbortSignal.timeout(PAIR_FETCH_TIMEOUT_MS),
+      })
+    } catch (error) {
+      refuseControl(res, 502, 'relay-unreachable', `could not send the proposal through ${relay.id}: ${error instanceof Error ? error.message : String(error)}`)
+      return
+    }
+    const answerText = await answer.text().catch(() => '')
+    if (answer.status !== 200) {
+      // R's own refusals and the peer's are both an opaque 404; R answers 409 for a peer that does not declare relayPair (§12).
+      const [status, code] = answer.status === 404 ? [502, 'peer-refused'] : answer.status === 409 ? [409, 'peer-unsupported']
+        : answer.status === 429 ? [429, 'rate-limited'] : answer.status === 502 ? [502, 'relay-unreachable'] : [502, 'relay-answer']
+      refuseControl(res, status, code, `the proposal through ${relay.id} was answered HTTP ${String(answer.status)}`)
+      return
+    }
+    let receipt: Record<string, unknown> | undefined
+    try { const value = JSON.parse(answerText) as unknown; if (isRecord(value)) receipt = value } catch { /* refused below */ }
+    const state = receipt?.state === 'pending' || receipt?.state === 'paired' ? receipt.state : undefined
+    const signedAt = typeof receipt?.ts === 'string' ? receipt.ts : ''
+    // §5.3: the peer signed it under the key the invite names, for this pairing and invite, within the window (a time that
+    // reads as no number is outside it).
+    if (receipt?.ok !== true || state === undefined || !(Math.abs(now() - Number(signedAt)) <= ORIGIN_CLAIM_SKEW_MS)
+      || !pairPendingHolds({ pairId, inviteId, sourceKeyFp: ownFingerprint, targetKeyFp: invite.fingerprint, state, ts: signedAt }, receipt.ack, card.publicKey)) {
+      refuseControl(res, 502, 'receipt', `the answer through ${relay.id} is not the peer's signed receipt for ${pairId}`)
+      return
+    }
+    const peerInput: PairedInput = {
+      id: pairId, name: cleanText(card.name, card.team), baseUrl: targetUrl, team: cleanText(card.team, 'peer'), publicKey: card.publicKey,
+      audiences: [targetUrl], verifiedCallerUrls: confirmedRootOrigins([targetUrl]),
+      // §7.1: the invite the owner got on the peer's own interface or offline is the basis; the card's key is the invite's.
+      review: { by: 'browser-owner', at: new Date(now()).toISOString(), basis: given.basis, ...(given.note !== undefined ? { note: given.note } : {}), relay: relay.id },
+    }
+    const committed = commitHalfAndPair([], peerInput, replaceRevoked)
+    if (!committed.ok) { refuseControl(res, committed.status, committed.code, committed.error); return }
+    // A is the sender of the offer's grant and the receiver of the one back.
+    const confirmed = confirmRelayGrants(req, pairId, [
+      { ...relayGrantTerms(offer.fields.grant, relay.id), role: 'sender', targetPairId: pairId },
+      { ...relayGrantTerms(offer.fields.reverse, relay.id), role: 'receiver', sourcePairId: pairId },
+    ])
+    if (!confirmed.ok) { refuseControl(res, confirmed.status, confirmed.code, confirmed.error); return }
+    relayProposals.delete(inviteId)
+    d.logger?.info(`a2a pair: proposed ${pairId} to ${targetUrl} through ${relay.id} with grants ${confirmed.grants.map(row => row.id).join(' and ')}; the peer reads it ${state}`)
+    sendJson(res, 200, { ok: true, pairId, state: 'proposed', peerState: state, applied: [], peer: committed.peer, grants: confirmed.grants, takesEffect: 'at once' })
   }
 
   ctx_effect(d.ctx, () => registerFace(webServer, {
@@ -750,6 +916,8 @@ export function registerPairFaces(webServer: WebServer, d: PairFaceDeps): void {
             refuseControl(res, 400, 'invite', 'invite must be an unexpired v1 PairInvite')
             return
           }
+          // #1477 3b-5 slice 4: through a relay this host is paired with, to the address the relay's offer names.
+          if (body.relayPairId !== undefined) { await proposeThroughRelay(req, res, body, invite); return }
           const targetUrl = typeof body.targetUrl === 'string' ? body.targetUrl : invite.addresses[0] ?? ''
           if (!blueprintHttpUrl(targetUrl) || !invite.addresses.includes(targetUrl)) {
             refuseControl(res, 400, 'target', 'targetUrl must match one of the addresses in the invite')
@@ -948,9 +1116,7 @@ export function registerPairFaces(webServer: WebServer, d: PairFaceDeps): void {
             const relayRow = pairedPeers.list()?.find(row => row.id === relay.pairId && row.revokedAt === null)
             const offer = relayRow === undefined ? undefined : readRelayOffer(relay.offer, relayRow.publicKey)
             if (offer === undefined) { refuseControl(res, 409, 'relay-offer', `the pairing ${relay.pairId} with the relay is no longer in force here`); return }
-            const terms = (cell: RelayOfferGrant) => ({
-              id: cell[0], generation: Number(cell[1]), scope: cell[2] as readonly RelayGrantScope[], notBefore: cell[3], expiresAt: cell[4], relayPairId: relay.pairId,
-            })
+            const terms = (cell: RelayOfferGrant) => relayGrantTerms(cell, relay.pairId)
             relayed = {
               review: {
                 by: 'browser-owner', at: new Date(now()).toISOString(), basis: checked.basis,
@@ -1103,35 +1269,9 @@ export function registerPairFaces(webServer: WebServer, d: PairFaceDeps): void {
           // withdrawn and the proposal stays pending.
           let grantRows: readonly RelayGrant[] | undefined
           if (relayed !== undefined) {
-            const audited: RelayGrantCommit = rows => {
-              let connection: unknown
-              try { connection = d.ctx.get('connection') } catch { /* refused below */ }
-              const proof = browserOwnerProof(connection, req, { delegate: false, deferAudit: true })
-              return proof.ok && proof.commit({
-                action: 'relay-grant.confirm', target: rows.map(row => row.id).join(' '), generation: rows.map(row => row.generation).join(' '),
-                pairings: Object.keys(rows[0].pinned),
-              })
-            }
-            let refused: { readonly status: number; readonly error: string } | undefined
-            try {
-              const confirmed = new RelayGrants(d.relayGrantsPath, pairingIn(pairedPeers), now).confirmAll(relayed.grants, audited)
-              if (confirmed.ok) grantRows = confirmed.grants
-              else refused = { status: confirmed.reason === 'unreadable' || confirmed.reason === 'audit' ? 503 : 409, error: `relay grants refused: ${confirmed.reason}` }
-            } catch (error) {
-              d.logger?.warn(`a2a pair: the relay grants of ${pairId} could not be written: ${error instanceof Error ? error.message : String(error)}`)
-              refused = { status: 500, error: 'relay grants could not be written' }
-            }
-            if (refused !== undefined) {
-              let withdrawn = false
-              try { withdrawn = pairedPeers.unpair(half.pairId).ok } catch { /* reported below */ }
-              if (!withdrawn) {
-                d.logger?.warn(`a2a pair: ${pairId} stays paired without its relay grants; unpair it`)
-                refuseControl(res, 500, 'relay-grants-unwithdrawn', `${refused.error}; the pairing ${half.pairId} was written and could not be withdrawn`)
-                return
-              }
-              refuseControl(res, refused.status, 'relay-grants', refused.error)
-              return
-            }
+            const confirmed = confirmRelayGrants(req, half.pairId, relayed.grants)
+            if (!confirmed.ok) { refuseControl(res, confirmed.status, confirmed.code, confirmed.error); return }
+            grantRows = confirmed.grants
           }
 
           pendingPairs.take(pairId)
