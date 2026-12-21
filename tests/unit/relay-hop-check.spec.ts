@@ -67,7 +67,7 @@ describe('#1477 3b-3b-ii: B checks a relayed request against its grant and pairi
       ['a proof after the grant ends', input(), deps({ state: 'active', grant: grant({ expiresAt: iso(TS - 1) }) }), 'period'],
       ['a proof for another host', input({ audiences: ['https://host-x.example.invalid'] }), deps(), 'audience'],
       ['a request from another sender', input({ sourcePairId: 'pair_00000000000000a2' }), deps(), 'source'],
-      ['a face the grant does not open', input(), deps({ state: 'active', grant: grant({ scope: [] }) }), 'scope'],
+      ['a face the grant does not open', input(), deps({ state: 'active', grant: grant({ scope: ['pair', 'check'] }) }), 'scope'],
     ]
     for (const [name, i, d, reason] of cases) expect(checkRelayHop(i, d), name).toEqual({ ok: false, reason })
   })

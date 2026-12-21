@@ -43,6 +43,19 @@ describe('#1477 3b-2 relay grants', () => {
     expect(() => statSync(path)).toThrow()
   })
 
+  it('knows the faces #1477 3b-5 adds: a book naming `pair` and `check`, tombstones too, reads here, and the owner may name them', () => {
+    const { grants, path } = book()
+    mkdirSync(join(path, '..'), { recursive: true })
+    const faces = { ...receiverRow(GRANT), scope: ['direct', 'pair', 'check'] }
+    const tombstone = { ...receiverRow('grant_00000000000000a2', new Date(AT).toISOString()), scope: ['check'] }
+    writeFileSync(path, JSON.stringify({ version: 1, grants: [faces, tombstone] }))
+    expect(grants.list()).toEqual([faces, tombstone])
+    expect(grants.lookup(GRANT)).toEqual({ state: 'active', grant: faces })
+    expect(grants.lookup('grant_00000000000000a2')).toEqual({ state: 'revoked', grant: tombstone })
+    const approved = grants.approve({ ...relayTerms, scope: ['pair', 'check', 'direct'] })
+    expect(approved.ok && approved.grant.scope).toEqual(['pair', 'check', 'direct'])
+  })
+
   it('the relay approves a grant: a new id at generation 1, the owner review, mode 0600, and only the known fields', () => {
     const { grants, path } = book()
     const approved = grants.approve({ ...relayTerms, extra: 'dropped' } as RelayGrantTerms)
@@ -230,6 +243,7 @@ describe('#1477 3b-2 relay grants', () => {
       JSON.stringify({ version: 1, grants: [{ ...row, generation: 0 }] }),
       JSON.stringify({ version: 1, grants: [{ ...row, role: 'relay' }] }),
       JSON.stringify({ version: 1, grants: [{ ...row, review: { by: 'peer', at: row.review.at } }] }),
+      JSON.stringify({ version: 1, grants: [{ ...row, scope: ['direct', 'canvas-op'] }] }),
       JSON.stringify({ version: 1, grants: [row, row] }),
       JSON.stringify({ version: 1, grants: [{ ...row, pinned: pinnedOf(pair(3)) }] }),
       JSON.stringify({ version: 1, grants: [{ ...row, pinned: pinnedOf(pair(3), pair(2)) }] }),

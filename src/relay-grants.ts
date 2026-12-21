@@ -32,8 +32,13 @@ export const RELAY_GRANTS_VERSION = 1
 export const RELAY_GRANTS_MAX = 64
 /** The newest tombstones kept; past this, the oldest one is dropped, and only then could its id be confirmed again. */
 export const RELAY_GRANT_TOMBSTONES_MAX = 256
-/** The faces a grant may open: only `/a2a/direct` until each other face has its dedupe (#1477 3b-4, acceptance 6). */
-export const RELAY_GRANT_SCOPES = ['direct'] as const
+/**
+ * The faces a grant may name: `direct` (business), `pair` (first contact through the relay) and `check` (the link check
+ * through it). Only `direct` opens a face so far; each other one opens with its dedupe (#1477 3b-4, acceptance 6) in a
+ * later 3b-5 slice. Known from 3b-5 slice 1 on, so that a book naming them, tombstones included, still reads on this
+ * version (docs/design/1477-relay-first-contact.md §12).
+ */
+export const RELAY_GRANT_SCOPES = ['direct', 'pair', 'check'] as const
 export type RelayGrantScope = typeof RELAY_GRANT_SCOPES[number]
 /** This host's part in a grant: the relay R, the sender A or the receiver B. */
 export type RelayGrantRole = 'relay' | 'sender' | 'receiver'

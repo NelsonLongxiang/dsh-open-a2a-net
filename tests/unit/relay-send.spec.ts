@@ -76,6 +76,13 @@ describe('relayRouteFor: which relay carries a direct request for B', () => {
     expect(a.route(B_URL)).toBeUndefined()
   })
 
+  it('takes only a grant open to `direct`: one naming `pair` and `check` alone is no route (#1477 3b-5 slice 1)', () => {
+    const a = hostA()
+    expect(a.grants.revoke(GRANT).ok).toBe(true)
+    expect(a.grants.confirm({ relayPairId: R_PAIR, targetPairId: B_PAIR, scope: ['pair', 'check'], ...a.period, id: 'grant_00000000000000a3', role: 'sender', generation: 1 }).ok).toBe(true)
+    expect(a.route(B_URL)).toBeUndefined()
+  })
+
   it('sends straight when the grant book cannot be read', () => {
     const a = hostA()
     writeFileSync(a.grantsPath, '{ not json')
