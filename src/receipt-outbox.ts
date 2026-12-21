@@ -69,7 +69,8 @@ export function parseReceiptOutbox(raw: unknown): ReceiptOutboxRecord | undefine
   if(r.payloadHash!==receiptPayloadHash({...r,lane}))return undefined
   return {version:1,taskId:r.taskId,authorId:r.authorId,authorTeam:r.authorTeam,target:r.target,text:r.text,transportId:r.transportId,payloadHash:r.payloadHash,caller:r.caller,payer:r.payer,localKey:r.localKey,birth:r.birth,...(r.sourceKey!==undefined?{sourceKey:r.sourceKey}:{}),lane,...(r.contextId!==undefined?{contextId:r.contextId}:{}),createdAt:r.createdAt,deadline:r.deadline,attempts:r.attempts,nextAt:r.nextAt,phase:r.phase,...(r.code!==undefined?{code:r.code}:{}),...(r.notifiedAt!==undefined?{notifiedAt:r.notifiedAt}:{})}
 }
-/** Integrity is not just a checksum: a retained peer lane must still belong to its authenticated birth. */
+/** Integrity is not just a checksum: a retained peer lane must still belong to its authenticated birth, and nothing
+ * was ever sent on an unresolved lane (ready, or stopped before its first send). */
 export function receiptLaneMatchesBirth(record:ReceiptOutboxRecord,row:TaskRecord):boolean {
   const lane=record.lane
   if(lane.kind==='peer'&&record.sourceKey!==undefined) {
@@ -81,7 +82,7 @@ export function receiptLaneMatchesBirth(record:ReceiptOutboxRecord,row:TaskRecor
     if(lane.kind==='peer'&&lane.cliKey!==row.auth.caller_key)return false
     if(lane.kind==='local-cli'&&lane.key!==row.auth.caller_key)return false
   }
-  return lane.kind!=='unresolved'||record.attempts===0&&record.phase==='ready'
+  return lane.kind!=='unresolved'||record.attempts===0&&record.phase!=='sending'
 }
 export type ReceiptAttemptResult = { confirmed: true } | { confirmed: false; code: string; retry: boolean; unknown?: true }
 export interface ReceiptOutboxDeps {

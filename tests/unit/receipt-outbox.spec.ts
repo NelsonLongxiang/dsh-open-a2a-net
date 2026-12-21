@@ -108,6 +108,16 @@ describe('authored receipt return outbox',()=>{
  it('expired replay window stops without settlement and cancellation removes due work',async()=>{
   const f=fixture();f.ledger.prepareReceipt(f.make());f.advance(23*60*60_000);await f.worker.scan();expect(f.deliver).not.toHaveBeenCalled();expect(f.ledger.receiptFor('job')?.code).toBe('RECEIPT_REPLAY_WINDOW_ENDED');f.ledger.cancel('job');expect(f.ledger.receipts()).toEqual([])
  })
+ it('an unresolved lane stopped before its first send still restores: a refusal, and the window ending',async()=>{
+  for(const stop of ['refused','window'] as const){
+   const f=fixture(),record={...f.make(),lane:{kind:'unresolved' as const}}
+   f.ledger.prepareReceipt({...record,payloadHash:receiptPayloadHash(record)})
+   if(stop==='refused')f.validate.mockResolvedValue({ok:false,code:'RECEIPT_AUTHORITY_CHANGED',retry:false} as never);else f.advance(23*60*60_000)
+   await f.worker.scan()
+   expect(f.ledger.receiptFor('job')).toMatchObject({phase:'blocked',attempts:0,lane:{kind:'unresolved'}})
+   expect(new TaskLedger(f.file,{now:f.deps.now}).receipts()).toEqual([f.ledger.receiptFor('job')])
+  }
+ })
  it('corrupt receipt persistence never drops debt or authorizes a fallback replay',async()=>{
   const f=fixture();f.ledger.prepareReceipt(f.make());const snapshot=JSON.parse(readFileSync(f.file,'utf8'));snapshot.receiptOutbox[0].text='corrupt';writeFileSync(f.file,JSON.stringify(snapshot));const ledger=new TaskLedger(f.file,{now:()=>1_000_000});expect(()=>ledger.receipts()).toThrow('corrupt');expect(ledger.list()).toHaveLength(1);const worker=new ReceiptOutbox({...f.deps,ledger});await worker.scan();expect(f.deliver).not.toHaveBeenCalled();expect(f.warn).toHaveBeenCalled()
  })
