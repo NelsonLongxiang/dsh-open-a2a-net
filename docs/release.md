@@ -9,12 +9,55 @@
 
 本节在发版前由发版 PR 补全；有不能漏的升级注意时先记在这里。
 
-### 升级注意（先记）
+## 0.8.15（正式版，发布为 GitHub Release）
+
+- 发布方式：同 0.8.14，只发 GitHub Release，包括附注标签、说明和 `npm pack` 的 tgz 附件，不发 npm。npm 上 `latest` 是 0.8.12，`preview` 是 0.8.10-hotfix.8。
+- 截点与发布：
+  - 发版 PR 以分支名 `next/0.8` 为基线。
+  - 合入后，在合并提交上打附注标签 `v0.8.15`，在该提交的干净检出上 `npm pack`，tgz 作为 Release 附件，Release 标为 Latest。
+  - tgz 的字节数、SHA-256 与 SHA-1 写在 Release 页面上。
+- 范围：`v0.8.14`（`f35ce228`）之后合入 `next/0.8` 的 4 个 PR，用 `git log --first-parent v0.8.14..<截点>` 逐个核对。
+- 本次发布不含节点装版。
+
+### 升级注意
 
 - **B 收经中继的请求（#1589，#1477 3b-3b-ii-b）**：名片声明 `relayHop: true`。本机属主确认过 receiver 授权、钉选开关 `originClaimPinnedKeys` 开着时，`/a2a/direct` 收经中继转来的请求：A 的签名用本机钉下的 A 公钥验，本跳用钉下的中继公钥验；其他面不收。没确认过 receiver 授权的节点照旧。`/__dsh_a2a/state` 多 `relayHopTaken` 和按原因分项的 `relayHopRefused`。
 - **新路由 `POST /a2a/relay/<grantId>/direct`（#1477 3b-3b-ii-a）**：本机当中继，只在本机属主批准的 relay 授权下，把 A 签给 B 的请求加上本跳证明转给 B，再把 B 的应答原样交回；要开着钉选开关。没批准过 relay 授权的节点对它一律回 404。`/__dsh_a2a/state` 多 `relayForwarded` 和按原因分项的 `relayForwardRefused`。设计见 `docs/design/1477-relay-forward.md`。
 - **设了 `apiKey` 的节点（#1477 3b-3b-ii-a）**：`/a2a/direct` 对带 `x-a2a-relay…` 头的请求不再要 `X-API-Key`，由经中继的核对来定；核对不成立回 `relay-hop`（200，`delivered: false`），以前回 401。只带中继头、没有调用方签名的请求也由这条核对来拒。
-- **A 经中继发出（#1477 3b-3b-ii-c）**：本机属主确认过对 B 的 sender 授权时，发往 B 的直投改经该授权的中继发出，一律异步，签名仍签给 B；任务行记授权、B 的配对和为 B 钉下的公钥。没确认过 sender 授权的节点照旧直投。B 的结果经中继回来要等 ii-d，在那之前经中继的任务停在送达。设计见 `docs/design/1477-relay-send.md`。
+- **A 经中继发出（#1477 3b-3b-ii-c）**：本机属主确认过对 B 的 sender 授权时，发往 B 的每一次直投都改经该授权的中继发出，包括主路径、回执、替本机 CLI 的转发、跨主机交接和取消通知；一律异步，签名仍签给 B。主路径的任务行记授权、B 的配对和为 B 钉下的公钥。没确认过 sender 授权的节点照旧直投。B 的结果经中继回来要等 ii-d；在那之前，B 连不到 A 时，经中继的任务停在送达。设计见 `docs/design/1477-relay-send.md`。
+
+### 新增
+
+- #1589（#1477 3b-3b-ii-b）：接收方 B 收经中继转来的请求。名片声明 `relayHop: true`。本机属主确认过 receiver 授权、钉选开关 `originClaimPinnedKeys` 开着时，`/a2a/direct` 按 `docs/design/1477-relay-hop.md` §5 的顺序核：receiver 授权有效、中继的配对未吊销且已复核、本跳签名与时窗、代次、授权期限、受众、A 的配对、业务面；A 的签名只走钉选路径。全部成立才照直投收下，别的面见到中继头一律拒。对外只回 `relay-hop`，原因分项记在 `/__dsh_a2a/state` 的 `relayHopRefused`。同一 PR 里，`/a2a/query` 对任务号不合规的查询，在任何查找之前回 `unknown-task`（#1585 评审）。
+- #1590（#1477 3b-3b-ii-a）：中继 R 的转发入口 `POST /a2a/relay/<grantId>/direct`。R 先按来源地址限速（每地址每分钟 60、总共 240，超了回 429），再依次核方法与路径、正文上限 512 KiB、单跳、本机 relay 授权（`active`、作用面、期限）、A 的签名（只走钉选路径，验过的配对须是授权的 `sourcePairId`）、B 的名片声明 `relayHop`，然后用 R 的节点钥签本跳转给 B，把 B 的状态码与正文原样交回。方法路径、单跳、授权、A 的签名这几步的拒绝都回同一个不透明 404；A 证明了自己之后，才回 409 `relay-capability-missing` 或 502 `relay-unreachable`（15 秒内没拿到 B 的完整应答）。设计见 `docs/design/1477-relay-forward.md`。
+- #1592（#1477 3b-3b-ii-c）：本机属主确认过对 B 的 sender 授权时，A 发给 B 的直投改经该授权指定的中继发出：发到中继的 `/a2a/relay/<grantId>/direct`，签名仍签给 B 的 `/a2a/direct`，`X-API-Key` 按中继的地址取，一律异步、不带等待保护。选路在客户端：发往 B 的每一次直投都经中继，包括主路径、回执、替本机 CLI 的转发、跨主机交接和取消通知。主路径的任务行记授权号、B 的配对号和为 B 钉下的公钥，供 B 的结果经中继回来时核对（ii-d）。没有 sender 授权的节点照旧直投。设计见 `docs/design/1477-relay-send.md`。
+
+### 修复
+
+- #1591（#1565 跟进）：宿主重启后，或插件在运行中的进程里停用再启用后，上游保留下来的运行中派单（最近回报已定、之后没再送过输入）现在按一次空闲结清：已交出去的派单停放，让出执行槽；还有输入在路上的，照旧等它送完。以前这一回合的空闲不会再来：进程重启时，这一回合已随重启结束；进程内重载后，回合与 run 的对应只在内存里，回合结束对不上 run，被当成无归属的空闲丢掉。派单因此一直占着成员唯一的执行槽，同一成员被停放的其他派单收到新输入也回不来。能活过重启的成员（在自己主机上的子团队）照旧不动。
+
+### 已知限制
+
+- 开关 `originClaimPinnedKeys` 开着时，钉选验过的已配对主机若在本机缓存里没有未过期的名片，宿主用配对记录拼一张不签名的身份卡。要签名名片的面（如画布写入）用不上它，这类请求仍要本机缓存里有对方的名片（#1580）。
+- 升级前已经被归档掉子单的分单父单不会自动恢复，仍停在未结。被归档的子单可以在 `<team>/archive/state-<日>.jsonl` 里读回（#1505）。
+- `run_code` 程序里，`${…}` 中出现反引号（嵌套模板串，或那里的字符串、正则、注释里的反引号）时，后面的模板串仍会配错；`${…}` 里写的字符串不单独读出，它拼出的调用单独出卡。两者都是多出卡的方向（#1513）。
+- `skip`、`defer` 策略下，成员的唤醒若又被挂起，挂起期间健康只报 `member-wake-held`；内存回落、守卫再查时才再报 `heap-expansion` 拒绝（#1524）。
+- 路由席到保留期满还没整合的拆分冲突，仍随父单归档离开，冲突记录不进归档；在这之前团队健康一直报着它（#1510 第 3 项，#1534）。拆分清理时子单停不下来、它的请求又已离开时，这条清理会一直留着；手动停掉那个子单，下一次归档就会收掉（#1514 评审）。
+- 卸载期间到达的路由找不到这名成员。助理的 `session prompt` 对已卸载成员回「未加载」，同伴消息被拒，都不会唤醒它（#1488 已知限制）。
+- 一轮派单里有多名成员拒收同一张工单时，只记最后一名：之前拒收的成员不算它手上的工作，仍可能赶在团队重试之前被空闲卸载（#1569 评审 N2）。
+- 各子单声明不一致、没有整合而正式结果已经结算的拆分，声明仍留在交付账本里，等保留期归档拆分才离开；保留期关着时一直占着待定名额（#1550 PE3）。
+- 宿主读不到承办队列的成员（远端成员、Pi 成员、已卸载的成员）仍按认领放行压住的输入：认领对不上的，之后的输入照旧压着（#1565）。
+- 席位处在维护阶段时（属主发 `/compact`，或席位加载时初始化），宿主读到它空闲，这期间到达的每条输入各发一张卡，不合成一张。维护结束后席位照常按顺序取走，输入不丢也不卡（#1577 复评应改）。
+- `a2a-net serve` 缺运行时包时打印的安装行是 `npm i @nelsonlongxiang/dsh-open-a2a-net@0.8.15 …`，npm 上没有这个版本：把第一个包换成 Release 的 tgz 路径，其余照抄。
+- 宿主重启后，远端会话成员和 Pi 席位上保留的运行中派单也按回合结束结清（#1591）。它们的回合跑在自己的主机上，本机重启时可能还没跑完：这时让出的执行槽可能先派给别的单，卡片排进或插进那个还在跑的回合；之后迟到的回合结束被忽略，不丢单（#1591 评审 A1）。
+- 中继还差一片：接收方的结果经中继回到 A（#1477 3b-3b-ii-d）。在那之前，B 连不到 A 时，经中继发出的任务停在送达，按任务号对账；替本机 CLI 转发的任务行不记授权（#1592 评审应改 1）。读名片、按任务号查结果等其他请求仍直连 B。
+
+### 本版全部 PR（新到旧，共 4 个）
+
+- feat(relay): A sends its direct requests for B through the relay its owner's sender grant names (#1477 3b-3b-ii-c) [#1592](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1592)
+- fix(superagent): recovery settles a kept Assignment whose turn end will never come (#1565 follow-up) [#1591](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1591)
+- feat(relay): the relay forwards A's request to B under its owner's grant (#1477 3b-3b-ii-a) [#1590](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1590)
+- feat(relay): B takes a request that came through a relay, under its owner's receiver grant (#1477 3b-3b-ii-b) [#1589](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1589)
 
 ## 0.8.14（正式版，发布为 GitHub Release）
 
