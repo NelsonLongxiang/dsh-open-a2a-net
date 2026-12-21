@@ -210,6 +210,11 @@ export interface WireDeps {
    * zone covers the caller, never this host's own key; the team owner's sender card decides the rest (M12).
    */
   readonly superagentIntakeBasis?: (team: string, caller: string, claim: Extract<OriginClaimResult, { ok: true }>, taskId: string) => Promise<string | undefined>
+  /**
+   * #1477 L8 A: whether a request that came through a relay may still be admitted, read where business admission ends.
+   * False once pinned keys are off; the host counts and logs that refusal as its relayed check would.
+   */
+  readonly relayAdmissionOpen?: () => boolean
   /** Keep an admitted session delivery's text for its receiver (src/task-bodies.ts; receipts are skipped there). */
   readonly keepTaskBody?: (taskId: string, target: Agent, from: string, message: string) => void
   readonly refuseIfFlooded: (caller: string, message: string, team: string, taskId: string, res: ServerResponse) => boolean
@@ -846,11 +851,12 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
           const earlyClaim: OriginClaimResult = envelopePresent ? await completeInboundVerification(()=>verifyOriginClaim(req, { cli: true, rawBody, relay: true })) : {ok:false,reason:'absent'}
           const memberClaim=/^[^/\s]+\/[0-9a-f]{8}(?:@[0-9a-f]{8})?$/.test(caller)||caller===config.team||caller.startsWith(config.team+'/')||canvasStore.list().some(name=>canvasStore.rawMembersOf(name).some(ref=>ref===caller||ref.startsWith(caller+'@')))||String(req.headers['x-a2a-caller']??'')===config.team
           const gate=verifiedInboundAdmission(earlyClaim,envelopePresent,memberClaim,key=>a2aCallerAdmission(caller,mailTeam,undefined,key))
-          if(!gate.ok) {
+          const refuseUnverified=(reason:string)=>{
             recordActivity('in',team,caller,false)
-            const payload=JSON.stringify({error:'untrusted-origin: OriginClaim verification failed ('+gate.reason+')',code:WIRE_ERROR_INBOUND_VERIFICATION,reason:gate.reason,team,task_status:'TASK_STATE_FAILED',delivered:false,next:wireFaceRefusalNext('untrusted-origin')})
-            res.writeHead(200,{'Content-Type':'application/json','Content-Length':Buffer.byteLength(payload)});res.end(payload);return
+            const payload=JSON.stringify({error:'untrusted-origin: OriginClaim verification failed ('+reason+')',code:WIRE_ERROR_INBOUND_VERIFICATION,reason,team,task_status:'TASK_STATE_FAILED',delivered:false,next:wireFaceRefusalNext('untrusted-origin')})
+            res.writeHead(200,{'Content-Type':'application/json','Content-Length':Buffer.byteLength(payload)});res.end(payload)
           }
+          if(!gate.ok){refuseUnverified(gate.reason);return}
           let narrow:{binding:RecoveryBinding;claim:RecoveryClaim}|undefined
           if(body.request_recovery!==undefined){
             try{
@@ -920,6 +926,8 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
             res.end(payload)
             return
           }
+          // #1477 L8 A: pinned keys turned off since the relayed check refuse the request here, as that check would have.
+          if(earlyClaim.ok&&earlyClaim.relay!==undefined&&d.relayAdmissionOpen?.()===false){refuseUnverified('relay-hop');return}
           // #114 S6: a version an inbound record is born under is always in the history.
           observeAuthorization('lazy')
           // #114 S2: the version is read at admission time, beside the decision it explains.

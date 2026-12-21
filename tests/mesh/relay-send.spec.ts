@@ -26,7 +26,7 @@ const CALLER = 'alpha/0a1b2c3d'
 const TARGET = 'beta/01234567'
 
 describe('#1477 3b-3b-ii-c: A routes to B through R', () => {
-  it('A\'s own route goes through R under its sender grant, B takes it, and B\'s final result comes back through R and settles A\'s task; a 404 after an unknown attempt stays unknown', async () => {
+  it('A\'s own route goes through R under its sender grant, B takes it, and B\'s final result comes back through R and settles A\'s task; a task still running when B\'s pinned keys go off is listed and finishes through R; a 404 after an unknown attempt stays unknown', async () => {
     const b = await bootNode({
       name: 'B', session: 'send-b', team: 'beta', sessionNodes: true, teamScope: true, originClaimPinnedKeys: true,
       home: seedCanvasHistory(tmpHome(), [{ name: 'ops', members: [CALLER] }]),
@@ -82,8 +82,9 @@ describe('#1477 3b-3b-ii-c: A routes to B through R', () => {
       const bKey = await keyOf(b)
       await vi.waitFor(() => expect(rowOf(), JSON.stringify(rowOf())).toMatchObject({ relayGrantId: grantId, targetPairId: AB, peerKey: bKey }))
 
-      // 3b-3b-ii-d: B's own final result goes back through R under the same grant (B is not seeded with A, so its peer lane
-      // would not carry it), and A settles the task.
+      // 3b-3b-ii-d: B's own final result goes back through R under the same grant, and A settles the task. B is not seeded
+      // with A, so only the check before sending stops the peer lane; were the result sent on that lane, it would still
+      // reach A on loopback. R's counts below, not the settlement, pin that it went through R.
       await vi.waitFor(() => expect(new TaskLedger(join(a.home, 'a2a', 'tasks.json')).archive().find(row => row.taskId === result.task_id)?.endedBy).toBe('receipt'))
       const [r2, a2] = [await state(r), await state(a)]
       expect([r2.relayForwarded, r2.relayResultsForwarded, r2.relayResultsForwardRefused, a2.relayResultSettled]).toEqual([1, 1, {}, 1])
@@ -112,6 +113,25 @@ describe('#1477 3b-3b-ii-c: A routes to B through R', () => {
       expect(`${String(back.status)} ${await back.text()}`).toBe(`409 ${JSON.stringify({ ok: false, code: 'relay-result-conflict' })}`)
       const [r3, a3] = [await state(r), await state(a)]
       expect([r3.relayResultsForwarded, r3.relayResultsForwardRefused, a3.relayResultSettled, a3.relayResultConflict]).toEqual([1, {}, 1, 1])
+
+      // #1477 L8 A: B's owner turns pinned keys off while B still runs a relayed task. B lists it at that moment, and the
+      // task finishes as it entered: its result still goes back through R and settles A's task. The switch goes on again.
+      const bAgent = b.agents.agent as unknown as { steer: (payload: unknown) => void }
+      const steerB = bAgent.steer
+      let running: unknown
+      bAgent.steer = payload => { running = payload }
+      const third = await a.ctx.tools.get('a2a_route')!.execute({ team: TARGET, message: 'running at the rollback', async: true }, runContext(a.agents.agent)) as Record<string, any>
+      expect(third, JSON.stringify(third)).toMatchObject({ ok: true, task_status: 'TASK_STATE_DELIVERED' })
+      await vi.waitFor(() => expect(running).toBeDefined())
+      expect(await asOwnerOn(b, '/__dsh_a2a/owner-settings', { network: { originClaimPinnedKeys: false } })).toMatchObject({ ok: true })
+      const rollback = JSON.parse(readFileSync(join(b.home, 'a2a', 'relay-rollback.json'), 'utf8')) as { at: string; tasks: Array<Record<string, unknown>> }
+      expect(rollback.tasks.map(task => task.taskId)).toEqual([third.task_id])
+      expect(rollback.tasks[0]).toMatchObject({ relayGrantId: grantId, team: TARGET })
+      expect((await state(b)).relayRollback).toEqual({ at: rollback.at, tasks: 1 })
+      bAgent.steer = steerB
+      steerB(running)
+      await vi.waitFor(() => expect(new TaskLedger(join(a.home, 'a2a', 'tasks.json')).archive().find(row => row.taskId === third.task_id)?.endedBy).toBe('receipt'))
+      expect(await asOwnerOn(b, '/__dsh_a2a/owner-settings', { network: { originClaimPinnedKeys: true } })).toMatchObject({ ok: true })
 
       // A second task B holds until R is back isolated: B's result gets 502 and stays unknown. R's owner then revokes the
       // grant: B's next attempt gets 404, which after an unknown attempt stays unknown (relay-back §5).

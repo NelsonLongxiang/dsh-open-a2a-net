@@ -99,5 +99,5 @@ B 的核对（3b-3b-ii-b，`src/relay-hop-check.ts` 的 `relayedClaim` 与 `chec
   - ii-b（#1589，已合入）：B 的核对（第 5 节）与名片 `relayHop: true`（L4 A）。
   - ii-a（已接上，[1477-relay-forward.md](1477-relay-forward.md)）：R 的转发入口（按来源限速、不透明 404，C-min §4.3 第 3 点）与授权检查；B 的名片缺 `relayHop` 即回 `relay-capability-missing`（L4 A）。设了 `apiKey` 的 B 对经中继的请求不要密钥，由第 5 节的核对来定（#1589 评审应改 1）。`relay-hop-unsupported` 不另设，见 [1477-relay-send.md](1477-relay-send.md) 第 5 节。
   - ii-c（已接上，[1477-relay-send.md](1477-relay-send.md)）：A 有对 B 的 sender 授权时，发往 B 的直投经 R 发出，任务行上写 `relayGrantId`、`targetPairId` 和 B 钉下的 `peerKey`（3b-3a 设计第 8 节）。
-  - ii-d：B 的结果经 R 回 A 的 `/a2a/relay-result`。L8 A 里经中继的两条也归 ii-d（#1589 评审应改 4）：开关翻转后，还没过业务准入的经中继请求一律拒，准入时再看一次开关；翻转时已在执行的经中继任务，记进回退时刻的对账清单。ii-d 要让 B 把经中继来的任务记下来、结果经 R 送回 A，这两条用的正是这份记录。
+  - ii-d：B 的结果经 R 回 A 的 `/a2a/relay-result`。L8 A 里经中继的两条也归 ii-d（#1589 评审应改 4）：开关翻转后，还没过业务准入的经中继请求一律拒，准入时再看一次开关；翻转时已在执行的经中继任务，记进回退时刻的对账清单。ii-d 要让 B 把经中继来的任务记下来、结果经 R 送回 A，这两条用的正是这份记录。两条已由 ii-e 接上，见 [1477-relay-back.md](1477-relay-back.md) 第 10 节。
   - #1583 第一轮评审应改 2（`relay-result:` 去重键与 `/a2a/direct` 共用存储的问题）已由 #1585 改掉。

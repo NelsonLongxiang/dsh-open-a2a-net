@@ -16,7 +16,7 @@
 - R：转发结果的入口 `POST /a2a/relay/<grantId>/result`。
 - A：结果入口不动。替本机 CLI 转发出去的任务，任务行补记中继事实（#1592 评审应改 1）。
 
-L8 A 里经中继的两条（开关翻转后的处置）不在本片，见第 10 节。
+L8 A 里经中继的两条（开关翻转后的处置）由 ii-e 接上，见第 10 节。
 
 ## 2. B 记下经中继来的任务
 
@@ -31,7 +31,7 @@ B 收下经中继的请求时，核对结果带着授权号（`relay-hop-check.t
 
 任务账本有三处照此放行：`trackInbound` 记入；`withRouting` 载入入站行时，只留下格式正确的授权号；`routingOf` 归档时照抄。
 
-授权号不写进 `auth`。`auth` 经 `canonicalAuthorization` 算进回执记录的出生哈希（`receipt-outbox.ts` 的 `receiptBirth`）。往 `auth` 里加字段，降级到旧版后，在途回执的哈希会对不上。授权号记成任务行自己的字段，出生哈希不变。旧版载入时会丢掉它：降级到旧版再升级回来，在途的经中继任务没有了授权号，最终结果改走对端通道。这只对还没投递过的记录成立：经 R 投递过、结果不明的记录停在 `sending`，降级后只做对账，直连查 A 的 `/a2a/query`；A 记的是 `relay-result <taskId>`，查不到，记录一直是结果不明，等到 23 小时的窗口结束（`RECEIPT_REPLAY_WINDOW_ENDED`），期间不再发。
+授权号不写进 `auth`。`auth` 经 `canonicalAuthorization` 算进回执记录的出生哈希（`receipt-outbox.ts` 的 `receiptBirth`）。往 `auth` 里加字段，降级到旧版后，在途回执的哈希会对不上。授权号记成任务行自己的字段，出生哈希不变。旧版载入时会丢掉它：降级到旧版再升级回来，在途的经中继任务没有了授权号，最终结果改走对端通道，先过通道的核对。B 只经 R 到得了 A 时，A 多半不在 B 的种子对端或委托名单里，记录当场记 `RECEIPT_AUTHORITY_CHANGED` 停下；B 读不到 A 的名片时记 `RECEIPT_ROUTE_UNAVAILABLE` 等着。两步都过了，还没投递过的记录直连发给 A；经 R 投递过、结果不明的记录停在 `sending`，只做对账，直连查 A 的 `/a2a/query`。A 记的是 `relay-result <taskId>`，查不到，记录一直是结果不明，等到 23 小时的窗口结束（`RECEIPT_REPLAY_WINDOW_ENDED`），期间不再发。
 
 ## 3. B 怎么发结果
 
@@ -40,7 +40,7 @@ B 收下经中继的请求时，核对结果带着授权号（`relay-hop-check.t
 - 经 R 发：任务行带 `relayGrantId`，B 验明了调用方（`auth.proof` 为 `origin-claim`），且这条回执是最终结果。最终结果的判法与 A、R 的入口相同（`relay-result.ts` 的 `resultIn`），见 `docs/design/1477-relay-result.md` §2 第 4 条：`disposition` 为 `result`、不带 `question` 的 `attention`，或没有 `disposition`。
 - 照旧走对端通道：其他回执。不结清的回执经中继怎么走，仍留给以后（同文 §2 第 4 条）。
 
-验明的调用方，回执记录出生时的通道就是指向 A 的 `peer`。未验明的（`claim-mismatch`、`unbound`）经中继来的任务，记录出生时没有回 A 的通道，回执照旧等通道或按目录找 A，与有中继之前相同。它若经 R 发出，记录投递过而通道仍未解析；外发箱恢复时只认没投递过的未解析记录（`receiptLaneMatchesBirth`），会把整个外发箱判为损坏，所以不分给 R。
+验明的调用方，回执记录出生时的通道就是指向 A 的 `peer`。未验明的经中继来的任务，记录出生时没有回 A 的通道，回执照旧等通道或按目录找收件方，与有中继之前相同。经中继的行上实际只有 `claim-mismatch`：钉选验签总给 `bound: true`，`unbound` 走不到，一并防住。它若经 R 发出，记录投递过而通道仍未解析；外发箱恢复时只认没投递过的未解析记录（`receiptLaneMatchesBirth`），会把整个外发箱判为损坏，所以不分给 R。
 
 经 R 发的步骤：
 
@@ -136,15 +136,16 @@ A 已收下同一任务的另一份结果时回 409，R 照样交回 B。
 - ii-d-1：第 6 节替本机 CLI 转发的补记，第 7 节对 `1477-relay-send.md` 的更正。
 - ii-d-2：第 4 节 R 的结果转发，以及第 7 节对 `relay-forward.ts` 的几处改正。
 - ii-d-3：第 2、3、5 节 B 记授权号、经 R 发结果，以及整环用例 A→R→B→R→A。
+- ii-e：第 10 节 L8 A 里经中继的两条。
 
-## 10. 不在本片
+## 10. 开关关掉时（L8 A，ii-e）
 
-L8 A 里经中继的两条：
+裁定 L8 A（#1477 评论 7872545050，`1477-wire-options.md` §8）里经中继的两条：
 
-- 开关 `originClaimPinnedKeys` 关掉后，还没过业务准入的经中继请求一律拒，准入时再看一次开关；
-- 翻转时已在执行的经中继任务，记进回退时刻的对账清单。
+- 准入时再看一次开关。B 在直投面业务准入的末尾（`src/faces/wire.ts`，路由器拒绝之后、记版本之前）再读一次 `originClaimPinnedKeys`。请求经中继来而开关已关，就照核对失败回同一个答复（`reason: relay-hop`），计进 `relayHopRefused.unpinned`，记一行 warn。这个请求在核对时已计进 `relayHopTaken`。准入中途要等的几处都在这之前：请求恢复、远端 CLI 的证明、回执等出生、超级助理收件读 A 的名片。主路径从这里到记下任务行之间没有等待，开关翻不进去。
+- 翻转时的对账清单。属主经 owner-settings 关掉开关的那一刻（`onHomeA2aWritten`），B 把还没结的经中继任务写进 `a2a/relay-rollback.json`（`src/relay-rollback.ts`）。还没结的经中继任务，指入站、行上记着授权号、状态仍是 `pending` 的任务：还在执行，或结果还没送达。每项记任务号、团队、来方、授权号和开始时间。下一次回退整个替换它。状态面的 `relayRollback` 给出本进程最近一次的时间和件数，warn 一行列出任务号。这些任务照进入时的判定做完，结果照回执外发箱走；经 R 回 A 的那条路不看开关（第 3 节）。
+- 清单只列行上记着授权号的任务，也就是主路径上收下的（第 2 节）。经中继的跨主机交接、CLI 信箱和请求恢复记下的入站行没有授权号，不在清单里，它们的结果也不走 R。
 
-它们要用到第 2 节记下的 `relayGrantId`，放在下一片。同一片里还有两处：
+同一片还做了 #1590 评审小意见 3：B 核对经中继的请求时，拒绝不再逐条记 warn。它和别的来源声明拒绝一样，按原因计进状态面的 `relayHopRefused`，最近的几条进 `claimRejectsRecent`。准入时再看开关的拒绝仍记 warn：只有过了核对的请求、又赶上开关翻转，才会碰到它。
 
-- B 对每个带中继头的拒绝都记一行 warn（#1590 评审小意见 3）；
-- 请求转发的 `path` 拒绝记 debug，补一条用例（#1595 评审小意见 3）。
+还留到以后的一处：请求转发的 `path` 拒绝记 debug，补一条用例（#1595 评审小意见 3）。
