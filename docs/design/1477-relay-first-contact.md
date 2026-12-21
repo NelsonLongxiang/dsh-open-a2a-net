@@ -64,6 +64,7 @@ A、B 两台主机互相连不上，各自都和 R 配过对、复核过；R 是
 
 - 发给 R 本身。调用方带 OriginClaim（Sig2），R 用钉选验过。与 R 配对过、复核过的主机都能取：A 在提出前取，B 在接受前和代次变更后取（第 8 节）。
 - R 列出调用方是源或目标、还没撤销、在期内的授权，签名交回（第 8 节）。没有就回空表，不回 404，因为调用方已经是 R 的配对对象。
+- 一对授权按两个方向各出一份要约，各以自己那条在前，所以一对的两端各拿到两份。只列成对批准、两行都有效、都在期内、互相指着的授权；单条批准的（`approve`）不列，首接两步都要同时写两条。
 - 调用方用本机与 R 那条配对钉选的公钥验要约签名。
 - A 的提出页用它找这样的要约：作用面含 `pair`，要约里 A 的指纹是自己的，目标指纹等于邀请指纹，B 的地址在邀请地址里。本机已持有、但钉在别的配对上的授权号跳过（第 12 节）。没有对得上的，就不能经中继提出。
 - 旧 R 对这个 GET 回 404（今天 `/a2a/relay/` 入口只收 POST）。页面把它读成「这个 R 还不支持经中继首接」。
@@ -206,7 +207,7 @@ review: {
 
 ## 8. 授权要约与确认
 
-- R 批准端点对时生成两条授权（A→B、B→A），各自的字段同今天（[1477-pairing-relay-protocol.md](1477-pairing-relay-protocol.md) §5.1）。两行一次写下，每行记对面那条的 id（`reverseId`），要约据此列出这一对。旧版本读得过多出的字段，撤销时也原样保留。R 的属主批准时选作用面；对端还是第 1 片之前的版本时只选 `direct`，因为它们的 `confirm` 只收 `direct`。
+- R 批准端点对时（属主入口的 `approve-pair` 动作）生成两条授权（A→B、B→A），各自的字段同今天（[1477-pairing-relay-protocol.md](1477-pairing-relay-protocol.md) §5.1）。两行一次写下，每行记对面那条的 id（`reverseId`），要约据此列出这一对。旧版本读得过多出的字段，撤销时也原样保留。R 的属主批准时选作用面；对端还是第 1 片之前的版本时只选 `direct`，因为它们的 `confirm` 只收 `direct`。
 - 要约是一段文字加 R 的节点钥对它的 ed25519 签名。文字是下面这个数组的 JSON 文字（UTF-8）：
 
   ```
@@ -217,6 +218,14 @@ review: {
   ```
 
   `ts` 是 R 签的时间，页面用来显示新旧。地址是 R 认得的 A、B 的地址（R–A、R–B 配对行的 `baseUrl`），由 R 担保：R 直连核过它们。向量随第 2 片冻结。
+
+  第一格是这份要约的那条授权，A、B 按它的源和目标读；B→A 那条的要约里 B 在前。`ts`（毫秒）和代次写成十进制字符串，签名是标准 base64，与本跳证明一致（`src/relay-hop.ts`）。应答是 `{ ok: true, offers: [{ text, signature }] }`；收方验签后读交来的原文，不再序列化（`src/relay-offer.ts`）。
+
+  冻结向量（`tests/unit/relay-offer.spec.ts`）：R 的钥匙同本跳向量（种子 0x20…0x3f，公钥 `MCowBQYDK2VwAyEAKay64UG8yvCyLhqU000LxzYeUm0L/hLIl5S8kyKWbdc=`），A、B 的钥匙种子是 0x40…0x5f、0x60…0x7f。原文是下面一行，签名是 `5UOI7W3buxeBZmL3T7Y0Lmr0xGafYMK91txaR1IopkLTtMs9huS1ICJ50H/OkazX1jx/X1/UAaPhjctU+UalBw==`。
+
+  ```
+  ["a2a-relay-offer/1","824c89aa8efb95ef93629b4519599129cace4adac9a6180daba31ceed41ecee6","1766275200000",["grant_00000000000000c3","3",["direct","pair","check"],"2025-12-21T00:00:00.000Z","2026-01-21T00:00:00.000Z"],["grant_00000000000000d4","1",["direct","pair"],"2025-12-21T00:00:00.000Z","2026-01-21T00:00:00.000Z"],"788de5096f8b530eef97a4015cffb7cfeb260c23795b846bf8112682a93b1101","https://host-a.example.invalid","c7c4c473d09d1bdb37e2a6c5aae8dc137b666abf926c4ca9c8f0a177c5e31a62","https://host-b.example.invalid/mount"]
+  ```
 - 要约这样到 A、B：
   - **A**：A 向 R 拉（第 4.3 节），A 上不开新的入站面；
   - **B**：随经中继的提出送到（`X-A2A-Grant-Offer`），接受前和代次变更后也向 R 拉（第 4.3 节）。

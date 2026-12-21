@@ -19,7 +19,8 @@
  * - a file that cannot be read or parsed, has another version, or holds a row that does not check out reads as
  *   `unreadable`, never as empty, and is not overwritten.
  *
- * Storage only: nothing calls it yet. The owner's entry, and the relay's and receiver's checks, come with the next pieces.
+ * The owner's entry (src/faces/relay-grant.ts) writes it; the relay's forwarding and the sender's and the receiver's
+ * checks read it.
  * One writer process: each change reads the file and replaces it in one synchronous step.
  * @module @nelsonlongxiang/dsh-open-a2a-net/relay-grants
  */
@@ -59,6 +60,11 @@ export interface RelayGrant {
   readonly sourcePairId?: string
   /** The pairing with the receiver; absent where this host is the receiver. */
   readonly targetPairId?: string
+  /**
+   * The grant the other way, on the relay, when its owner approved the endpoint pair at once (#1477 3b-5,
+   * docs/design/1477-relay-first-contact.md §8): only such a pair is offered to its two hosts.
+   */
+  readonly reverseId?: string
   /** The two pairings above, by pairing id, as they stood when this host's owner approved or confirmed the current terms. */
   readonly pinned: Readonly<Record<string, RelayGrantPairing>>
   readonly scope: readonly RelayGrantScope[]
@@ -76,7 +82,10 @@ export interface RelayGrant {
 export type RelayGrantTerms = Pick<RelayGrant, 'relayPairId' | 'sourcePairId' | 'targetPairId' | 'scope' | 'notBefore' | 'expiresAt'>
 
 export type RelayGrantRefusal = 'input' | 'unpaired' | 'exists' | 'revoked' | 'unknown' | 'role' | 'stale-generation' | 'full' | 'unreadable'
-export type RelayGrantResult = { readonly ok: true; readonly grant: RelayGrant } | { readonly ok: false; readonly reason: RelayGrantRefusal }
+export type RelayGrantRefused = { readonly ok: false; readonly reason: RelayGrantRefusal }
+export type RelayGrantResult = { readonly ok: true; readonly grant: RelayGrant } | RelayGrantRefused
+/** An endpoint pair approved at once: the grant from the source to the target, and the one back. */
+export type RelayGrantPairResult = { readonly ok: true; readonly grant: RelayGrant; readonly reverse: RelayGrant } | RelayGrantRefused
 /**
  * What this host holds for a grant id. `unpaired`: a pairing the grant names was undone or made again since, so it no longer
  * holds. Only `active` lets a request through; `unreadable` must be treated as refusal, not as `none`.
@@ -96,7 +105,7 @@ const PAIRS_OF: Readonly<Record<RelayGrantRole, readonly ('relayPairId' | 'sourc
 }
 const PAIR_FIELDS = ['relayPairId', 'sourcePairId', 'targetPairId'] as const
 
-const refuse = (reason: RelayGrantRefusal): RelayGrantResult => ({ ok: false, reason })
+const refuse = (reason: RelayGrantRefusal): RelayGrantRefused => ({ ok: false, reason })
 const time = (value: unknown): value is string => typeof value === 'string' && !Number.isNaN(Date.parse(value))
 /** An instant every host reads alike: ISO-8601 with `Z` or an offset. The owner writes the period so; the book stores `toISOString`. */
 const INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?(?:Z|[+-]\d{2}:\d{2})$/
@@ -197,6 +206,34 @@ export class RelayGrants {
   }
 
   /**
+   * The relay's owner approves an endpoint pair at once (#1477 3b-5, design §8): the grant from the source to the target
+   * and the one back, on the same terms, at generation 1, each naming the other as `reverseId`. Both rows are written in
+   * one step, or neither; each is then changed and revoked on its own.
+   * @param terms the source's and the target's pairings, the faces and the period, for the grant from the source
+   */
+  approvePair(terms: RelayGrantTerms): RelayGrantPairResult {
+    if (!validInput('relay', terms)) return refuse('input')
+    const pinned = this.pin('relay', terms)
+    if (pinned === undefined) return refuse('unpaired')
+    const rows = this.list()
+    if (rows === undefined) return refuse('unreadable')
+    if (inForce(rows) + 2 > RELAY_GRANTS_MAX) return refuse('full')
+    const taken = new Set(rows.map(row => row.id))
+    const fresh = (): string => {
+      let id = `grant_${randomBytes(8).toString('hex')}`
+      while (taken.has(id)) id = `grant_${randomBytes(8).toString('hex')}`
+      taken.add(id)
+      return id
+    }
+    const id = fresh(), reverseId = fresh(), review = this.review()
+    const back: RelayGrantTerms = { ...terms, sourcePairId: terms.targetPairId, targetPairId: terms.sourcePairId }
+    const grant: RelayGrant = { id, role: 'relay', ...termsOf('relay', terms), reverseId, pinned, generation: 1, review, revokedAt: null }
+    const reverse: RelayGrant = { id: reverseId, role: 'relay', ...termsOf('relay', back), reverseId: id, pinned, generation: 1, review, revokedAt: null }
+    this.put(rows, grant, reverse)
+    return { ok: true, grant, reverse }
+  }
+
+  /**
    * The sender's or the receiver's owner confirms a grant the relay's owner approved, or a change of it: the same id at a
    * higher generation replaces the terms. A lower or equal generation is refused, and so is a revoked id.
    * @param input the relay's id and generation, this host's role, and the terms as this host's pairings name them
@@ -287,17 +324,18 @@ export class RelayGrants {
   }
 
   /**
-   * Write `grant` in place of the row with its id, or after the others, keeping the newest tombstones (`grant` among them
-   * when it is one). A disk failure throws and changes nothing.
+   * Write each of `grants` in place of the row with its id, or after the others, keeping the newest tombstones (any of
+   * `grants` among them when it is one). A disk failure throws and changes nothing.
    */
-  private put(rows: readonly RelayGrant[], grant: RelayGrant): RelayGrantResult {
-    const all = rows.some(row => row.id === grant.id) ? rows.map(row => row.id === grant.id ? grant : row) : [...rows, grant]
-    const older = all.filter(row => row.revokedAt !== null && row.id !== grant.id).sort((a, b) => Date.parse(b.revokedAt!) - Date.parse(a.revokedAt!))
-    const dropped = new Set(older.slice(RELAY_GRANT_TOMBSTONES_MAX - (grant.revokedAt !== null ? 1 : 0)).map(row => row.id))
+  private put(rows: readonly RelayGrant[], ...grants: readonly [RelayGrant, ...RelayGrant[]]): RelayGrantResult {
+    const by = new Map(grants.map(grant => [grant.id, grant]))
+    const all = [...rows.map(row => by.get(row.id) ?? row), ...grants.filter(grant => !rows.some(row => row.id === grant.id))]
+    const older = all.filter(row => row.revokedAt !== null && !by.has(row.id)).sort((a, b) => Date.parse(b.revokedAt!) - Date.parse(a.revokedAt!))
+    const dropped = new Set(older.slice(RELAY_GRANT_TOMBSTONES_MAX - grants.filter(grant => grant.revokedAt !== null).length).map(row => row.id))
     const next = all.filter(row => !dropped.has(row.id))
     mkdirSync(dirname(this.path), { recursive: true })
     const tmp = `${this.path}.${String(process.pid)}.${randomBytes(6).toString('hex')}.tmp`
     try { writeFileSync(tmp, JSON.stringify({ version: RELAY_GRANTS_VERSION, grants: next }), { mode: 0o600, flag: 'wx' }); renameSync(tmp, this.path) } finally { rmSync(tmp, { force: true }) }
-    return { ok: true, grant }
+    return { ok: true, grant: grants[0] }
   }
 }

@@ -33,6 +33,7 @@
 | L5 | 最终结果的承载入口 | 须为 B 本机钥签名工件，A 按钉选公钥独立验签；经 R 的同步应答只算本跳观察 | 采用独立签名回调还是回执信封扩展；签名规则、原任务与状态绑定 | A（12-19，[出处](https://github.com/NelsonLongxiang/dsh-open-a2a-net/issues/1477#issuecomment-7872545050)） | 3b-3a |
 | L6 | 重复与失效工件的处置 | 重放或幂等冲突按原请求关联对账 | 工件有效期、重复到达时的返回、失效后的状态 | A（12-19，[出处](https://github.com/NelsonLongxiang/dsh-open-a2a-net/issues/1477#issuecomment-7872545050)） | 3b-3a |
 | L7 | 旧版配对记录地址的适用性 | 以原确认事实证明适用，信息不足时显式复核，不用缓存或自报补造 | 旧记录进入 C-min 前的复核入口与可接受的确认依据 | A（12-19，[出处](https://github.com/NelsonLongxiang/dsh-open-a2a-net/issues/1477#issuecomment-7872545050)） | 3b-1a |
+| I1 | R 上 `GET /a2a/relay/offers`（#1477 3b-5 第 2 片）的去重 | 补充稿 §4.1 对只读 GET 路由的要求：无状态变更，要 `Sig2` 与受众绑定 | 去重键与存储 | 不设去重：只读、不改任何状态，是发给 R 本身的请求，重复的请求各得一份当时签的要约。调用方在钉选路径上验签，受众是 R 本身；按来源限速与中继转发面共用。依据 [3b-5 设计](1477-relay-first-contact.md)第 11 节（#1606） | 3b-5 第 2 片 |
 | L8 | 回退瞬间的在途请求 | 回退后经中继请求一律拒绝，不降级为在线取卡；依赖 C-min 的链路立即停止放行（均已由复评确认） | 开关翻转前已通过钉选验签、尚未处理完的直连在途请求如何处置 | A（12-19，[出处](https://github.com/NelsonLongxiang/dsh-open-a2a-net/issues/1477#issuecomment-7872545050)） | 3b-1b |
 
 ## 2. 评审稿留待澄清的两点
