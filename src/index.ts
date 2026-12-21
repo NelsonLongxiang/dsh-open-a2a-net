@@ -210,11 +210,13 @@ import { controlRefusalNext, hostControlRouteRefusalNext } from './control-refus
 import { registerFileFaces } from './faces/files.ts'
 import { registerNetDoctorFaces } from './faces/net-doctor.ts'
 import { registerPairFaces } from './faces/pair.ts'
-import { registerRelayGrantFace } from './faces/relay-grant.ts'
+import { pairingIn, registerRelayGrantFace } from './faces/relay-grant.ts'
 import { registerRelayResultFace, type RelayResultCounts } from './faces/relay-result.ts'
 import { PairedPeers } from './paired-peers.ts'
 import { PairedTrust } from './paired-trust.ts'
 import { PinnedKeyVerifier, pinnedClaim } from './pinned-verify.ts'
+import { RelayGrants } from './relay-grants.ts'
+import { relayedClaim, type RelayedClaimRefusal } from './relay-hop-check.ts'
 import { networkDeps } from './superagent/host/staffing-wiring.ts'
 import { effectiveNetView, evaluateTargetCliChecks, LINK_CHECK_CLI_MAX, localFindings, pairedHostsSummary, sanitizeTargetCliChecksFromPeer, suggestFixes, NET_KEY_DEFAULTS, readHomeBlock } from './net-doctor.ts'
 import { VerifiedUnadmittedRing } from './verified-unadmitted.ts'
@@ -2860,6 +2862,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
         get claimRejectsRecent() { return claimRejectsRecent },
         get pairedPinCounts() { return pairedPinCounts },
         get relayResultCounts() { return relayResultCounts },
+        get relayHopCounts() { return relayHopCounts },
         get ownCardUrl() { return ownCardUrl }, ownCanvasFingerprint,
         get ownerSeatNames() { return ownerSeatNames },
         set ownerSeatNames(v) { ownerSeatNames = v },
@@ -2894,7 +2897,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
         // read its absence as a legacy node (0.5.43 and older).
         // superagent named dispatch: a host running superagent teams reads a request's [A2A dispatch] line (for, rework), so a
         // requester (the workbench market) writes one only to a host that declares it — the same names a requester declares.
-        capabilities: { route: true, async: true, roster: true, canvasMemberProvenance: true, sourcedFollowup: true, queuedTaskCancellation: true, taskHandoff: true, ...NET_CAPABILITY_BITS, ...(config.superagent === true ? { directedSeats: true, reworkReturns: true } : {}) },
+        capabilities: { route: true, async: true, roster: true, canvasMemberProvenance: true, sourcedFollowup: true, queuedTaskCancellation: true, taskHandoff: true, relayHop: true, ...NET_CAPABILITY_BITS, ...(config.superagent === true ? { directedSeats: true, reworkReturns: true } : {}) },
         expiresAt: Date.now() + config.cardTtlMs,
         ...(records.length > 0 ? { records: [...records] } : {}),
       })
@@ -4508,13 +4511,16 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
   const pairedPinCounts = { verified: 0, keyConflict: 0, revokedRefused: 0 }
   // #1477 3b-3a: results taken in on /a2a/relay-result since the host started.
   const relayResultCounts: RelayResultCounts = { settled: 0, replay: 0, conflict: 0, refused: 0, late: 0 }
+  // #1477 3b-3b: requests through a relay taken here, and refused by why (the caller is told only `relay-hop`).
+  const relayHopCounts: { taken: number; refused: Partial<Record<RelayedClaimRefusal, number>> } = { taken: 0, refused: {} }
+  const relayHopGrants = new RelayGrants(join(home, 'a2a', 'relay-grants.json'), pairingIn(pairedPeersBook))
   const pinnedVerifier = new PinnedKeyVerifier({ read: () => (config.originClaimPinnedKeys === true ? 'on' : 'off') }, {
     verified: () => { pairedPinCounts.verified += 1 },
     keyConflict: () => { pairedPinCounts.keyConflict += 1 },
     revokedRefused: () => { pairedPinCounts.revokedRefused += 1 },
   })
   const pairedTrust = new PairedTrust(pairedPeersPath)
-  async function verifyOriginClaim(req: IncomingMessage, options?: { readonly cli?: boolean; readonly rawBody?: Uint8Array }): Promise<OriginClaimVerdict> {
+  async function verifyOriginClaim(req: IncomingMessage, options?: { readonly cli?: boolean; readonly rawBody?: Uint8Array; readonly relay?: boolean }): Promise<OriginClaimVerdict> {
     const pinned = pinnedClaim(req, {
       verifier: pinnedVerifier, trust: pairedTrust, cardCache, cardCacheTtlMs: config.cardCacheTtlMs,
       audiences: [ownCardUrl, ...config.originClaimAudiences ?? []], loopbackArrival: (config.originClaimUrl ?? '') === '',
@@ -4522,6 +4528,16 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       ...(options?.rawBody !== undefined ? { rawBody: options.rawBody } : {}),
       now: Date.now(),
     })
+    const relayed = relayedClaim({ method: req.method ?? '', url: req.url ?? '', rawHeaders: req.rawHeaders }, options?.relay === true, pinned, {
+      grant: id => relayHopGrants.lookup(id), peer: id => pairedPeersBook.list()?.find(peer => peer.id === id),
+      audiences: [ownCardUrl, ...config.originClaimAudiences ?? []], now: Date.now(),
+    })
+    if (relayed !== undefined) {
+      if (relayed.why !== undefined) { relayHopCounts.refused[relayed.why] = (relayHopCounts.refused[relayed.why] ?? 0) + 1; logger.warn(`a2a: relayed request refused (${relayed.why})`) }
+      if (!relayed.verdict.ok) noteClaimReject(req, relayed.verdict.reason)
+      else { relayHopCounts.taken += 1; originClaimMeter.note(req, 'bound', { source: originOf(relayed.verdict.callerUrl), team: relayed.verdict.caller, verified: true }) }
+      return relayed.verdict
+    }
     if (pinned !== undefined) {
       if (!pinned.ok) noteClaimReject(req, pinned.reason)
       else originClaimMeter.note(req, 'bound', { source: originOf(pinned.callerUrl), team: pinned.caller, verified: true })

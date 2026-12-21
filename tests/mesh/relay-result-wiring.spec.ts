@@ -1,13 +1,15 @@
 // @vitest-environment node
 /**
  * #1477 3b-3a (#1583 review B1): B's signed result through A's real wiring settles the row its receipt names and no other,
- * under every settlement mode; a body that starts with a BOM is no receipt, even signed by B, and settles nothing.
+ * under every settlement mode; a body that starts with a BOM is no receipt, even signed by B, and settles nothing; and a
+ * query for the key that result is kept under answers as for an unknown task (#1585 review).
  */
 import { generateKeyPairSync, sign as edSign, type KeyObject } from 'node:crypto'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { encodePublicKey } from '../../src/card.ts'
 import { pairingIn } from '../../src/faces/relay-grant.ts'
+import { relayResultKey } from '../../src/faces/relay-result.ts'
 import { originBodySha256 } from '../../src/origin-claim.ts'
 import { PairedPeers } from '../../src/paired-peers.ts'
 import { RelayGrants } from '../../src/relay-grants.ts'
@@ -80,5 +82,19 @@ describe('#1477 3b-3a: a relayed result through the real wiring', () => {
         answer: `400 ${JSON.stringify({ ok: false, code: 'input' })}`, 't-relay-x': 'pending', 't-to-b-direct': 'pending', 't-to-c': 'pending',
       })
     }
+  }, 60_000)
+
+  it('answers a query for the key a relayed result is kept under as for an unknown task, whatever the fingerprint (#1585 review)', async () => {
+    const { home, bKey } = seed()
+    const body = Buffer.from(TEXT, 'utf8')
+    const node = await bootNode({ name: 'a', session: 'sess-a', team: 'a-zone', home, originClaimAudiences: [AUD] })
+    try {
+      expect((await globalThis.fetch(`${node.baseUrl}${RELAY_RESULT_PATH}`, { method: 'POST', body, headers: { 'content-type': 'text/plain; charset=utf-8', ...signedBy(bKey, body) } })).status).toBe(200)
+      const key = relayResultKey('t-relay-x')
+      const query = async (fingerprint: string): Promise<unknown> =>
+        (await globalThis.fetch(`${node.baseUrl}/a2a/query`, { method: 'POST', body: JSON.stringify({ task_id: key, fingerprint }), headers: { 'content-type': 'application/json' } })).json()
+      // The fingerprint the result was kept with, and any other: neither tells that key apart from a task this host never saw.
+      for (const fingerprint of [originBodySha256(body), 'x']) expect(await query(fingerprint), fingerprint).toEqual({ found: false, reason: 'unknown-task', task_id: key })
+    } finally { await node.dispose() }
   }, 60_000)
 })

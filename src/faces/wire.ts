@@ -164,7 +164,7 @@ export interface WireDeps {
   readonly sessionNodes: Map<string, Agent>
   readonly joinedSessions: JoinedSessions
   readonly idempotencyStore: IdempotencyStore
-  readonly verifyOriginClaim: (req: IncomingMessage, options?: { readonly cli?: boolean; readonly rawBody?: Uint8Array }) => Promise<OriginClaimResult>
+  readonly verifyOriginClaim: (req: IncomingMessage, options?: { readonly cli?: boolean; readonly rawBody?: Uint8Array; readonly relay?: boolean }) => Promise<OriginClaimResult>
   readonly forwardDirect: (request: ForwardRequest) => Promise<A2aRouteResult>
   /** #282 S2: this host's canvas owner fingerprint. */
   readonly ownCanvasFingerprint: string
@@ -648,6 +648,14 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
         }
         const taskId = typeof body.task_id === 'string' ? body.task_id : ''
         const fingerprint = typeof body.fingerprint === 'string' ? body.fingerprint : ''
+        // #1585 review: an id no task can carry names no task here, before any lookup. The keys relayed results are kept
+        // under (`relay-result <id>`) are such ids, so a query cannot tell one of them from a task this host never saw.
+        if (taskIdRefusal(taskId) !== undefined) {
+          const payload = JSON.stringify({ found: false, reason: 'unknown-task', task_id: taskId })
+          res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
+          res.end(payload)
+          return
+        }
         let verdict = taskId === '' || fingerprint === ''
           ? { found: false as const, reason: 'unknown-task' as const }
           : idempotencyStore.query(taskId, fingerprint)
@@ -832,7 +840,7 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
           // The fully absent-envelope migration policy remains independent.
           const foreignCli = d.teamScope() && CLI_HANDLE_RE.test(caller) && cliDeposits.get(caller) === undefined
           const envelopePresent=hasOriginClaimFields(req)
-          const earlyClaim: OriginClaimResult = envelopePresent ? await completeInboundVerification(()=>verifyOriginClaim(req, { cli: true, rawBody })) : {ok:false,reason:'absent'}
+          const earlyClaim: OriginClaimResult = envelopePresent ? await completeInboundVerification(()=>verifyOriginClaim(req, { cli: true, rawBody, relay: true })) : {ok:false,reason:'absent'}
           const memberClaim=/^[^/\s]+\/[0-9a-f]{8}(?:@[0-9a-f]{8})?$/.test(caller)||caller===config.team||caller.startsWith(config.team+'/')||canvasStore.list().some(name=>canvasStore.rawMembersOf(name).some(ref=>ref===caller||ref.startsWith(caller+'@')))||String(req.headers['x-a2a-caller']??'')===config.team
           const gate=verifiedInboundAdmission(earlyClaim,envelopePresent,memberClaim,key=>a2aCallerAdmission(caller,mailTeam,undefined,key))
           if(!gate.ok) {

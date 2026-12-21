@@ -118,7 +118,9 @@ describe('#1477 3b-3a: A takes a relayed result on /a2a/relay-result', () => {
   })
 
   it('keeps its key apart from the tasks /a2a/direct books: no task id is a result key, and one that reads like it takes nothing', async () => {
-    // Every task /a2a/direct books has an id that passes taskIdRefusal; a result key never does.
+    // Every task /a2a/direct books has an id that passes taskIdRefusal; a result key never does. That /a2a/direct asks
+    // taskIdRefusal before it books is the other half, pinned at intake in tests/wire/receipt-routing.spec.ts ('a task id
+    // with ")", whitespace or control characters is refused at intake').
     expect(taskIdRefusal(TASK)).toBeUndefined()
     expect(taskIdRefusal(relayResultKey(TASK))).toBeDefined()
     // A task booked under an id that reads like a result key holds a claim in the same store: B's result still settles.

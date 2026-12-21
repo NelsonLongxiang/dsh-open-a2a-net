@@ -26,7 +26,8 @@ export const RELAY_GEN_HEADER = 'x-a2a-relay-gen'
 export const RELAY_TS_HEADER = 'x-a2a-relay-ts'
 export const RELAY_SIG_HEADER = 'x-a2a-relay-sig'
 const RELAY_HEADERS: ReadonlySet<string> = new Set([RELAY_ID_HEADER, RELAY_GRANT_HEADER, RELAY_GEN_HEADER, RELAY_TS_HEADER, RELAY_SIG_HEADER])
-const RELAY_PREFIX = 'x-a2a-relay-'
+/** No dash, as `x-a2a-caller`: a bare `X-A2A-Relay` is a relay header too, and L3 A rule 3 refuses every one the proof does not cover. */
+const RELAY_PREFIX = 'x-a2a-relay'
 const CALLER_PREFIX = 'x-a2a-caller'
 const BODY_HEADER = 'x-a2a-body-sha256'
 const AUD_HEADER = 'x-a2a-caller-aud'
@@ -62,7 +63,7 @@ const carriesRelayHeader = (rawHeaders: readonly string[]): boolean =>
   rawHeaders.some((text, i) => i % 2 === 0 && text.toLowerCase().startsWith(RELAY_PREFIX))
 
 /**
- * The headers this module reads, once each: every `x-a2a-caller…` and `x-a2a-relay-…` header, and `x-a2a-body-sha256`.
+ * The headers this module reads, once each: every `x-a2a-caller…` and `x-a2a-relay…` header, and `x-a2a-body-sha256`.
  * @param rawHeaders the headers as received, name and value in turn
  * @returns their values by lower-case name, or undefined when one of them comes twice
  */
@@ -159,9 +160,11 @@ export function readRelayHop(request: RelayRequest): { readonly ok: true; readon
  * @param signature the request's signature
  * @param publicKey the key pinned for the receiving host's pairing with the relay (base64 SPKI DER)
  * @param now the time to hold `ts` against, in epoch milliseconds
- * @returns `ok`; `stale` when ts is more than five minutes from now; `bad-sig` when the signature does not verify
+ * @returns `ok`; `stale` when ts is more than five minutes from now, or either is not a number; `bad-sig` when the
+ *   signature does not verify
  */
 export function verifyRelayHop(fields: RelayHopFields, signature: string, publicKey: string, now: number = Date.now()): 'ok' | 'stale' | 'bad-sig' {
-  if (Math.abs(now - Number(fields.ts)) > ORIGIN_CLAIM_SKEW_MS) return 'stale'
+  // Written as "not within", so a time that is not a number (`now` or `ts`) is outside the window (#1584 review 应改 1).
+  if (!(Math.abs(now - Number(fields.ts)) <= ORIGIN_CLAIM_SKEW_MS)) return 'stale'
   return verifiesUnder(publicKey, relayHopCanonical(fields), signature) ? 'ok' : 'bad-sig'
 }

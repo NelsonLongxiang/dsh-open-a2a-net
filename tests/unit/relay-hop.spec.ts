@@ -109,17 +109,19 @@ describe('#1477 3b-3b the relay hop', () => {
   })
 
   it('carries one hop: the relay signs no request that already carries a relay header, and B reads the five headers once each and no other', () => {
-    for (const name of ['X-A2A-Relay-Id', 'X-A2A-Relay-Grant', 'X-A2A-Relay-Gen', 'X-A2A-Relay-Ts', 'X-A2A-Relay-Sig', 'x-a2a-relay-via']) {
+    for (const name of ['X-A2A-Relay-Id', 'X-A2A-Relay-Grant', 'X-A2A-Relay-Gen', 'X-A2A-Relay-Ts', 'X-A2A-Relay-Sig', 'x-a2a-relay-via', 'X-A2A-Relay']) {
       expect(signRelayHop(HOP, { ...REQUEST, rawHeaders: withHeader(REQUEST.rawHeaders, name, 'x') }, RELAY, TS), name).toEqual(input)
     }
     expect(signRelayHop(HOP, forwarded(), RELAY, TS)).toEqual(input)
     expect(signRelayHop(HOP, { ...REQUEST, rawHeaders: [...REQUEST.rawHeaders, 'x-a2a-caller-ts', '1766275200000'] }, RELAY, TS)).toEqual(input)
     expect(readRelayHop(REQUEST)).toEqual({ ok: false, reason: 'none' })
+    expect(readRelayHop({ ...REQUEST, rawHeaders: [...REQUEST.rawHeaders, 'X-A2A-Relay', '1'] })).toEqual(input)
     const raw = forwarded().rawHeaders
     const refused: ReadonlyArray<readonly [string, readonly string[]]> = [
       ['a second relay id, even the same one', [...raw, 'X-A2A-Relay-Id', HOP.relayKeyId]],
       ['a second proof', [...raw, ...Object.entries(HOP_HEADERS).flat()]],
       ['a relay header the proof does not cover', [...raw, 'X-A2A-Relay-Hops', '1']],
+      ['a bare relay header', [...raw, 'X-A2A-Relay', '1']],
       ['a caller header twice', [...raw, 'x-a2a-caller-ts', '1766275200000']],
       ['the body digest twice', [...raw, 'X-A2A-Body-Sha256', BODY_SHA]],
       ...Object.keys(HOP_HEADERS).map(name => [`no ${name}`, withHeader(raw, name, undefined)] as const),
@@ -141,12 +143,17 @@ describe('#1477 3b-3b the relay hop', () => {
     for (const hop of [{ ...HOP, generation: 0 }, { ...HOP, generation: 1.5 }, { ...HOP, generation: 2 ** 53 }, { ...HOP, relayKeyId: 'pair_1' }, { ...HOP, grantId: 'grant_1' }]) {
       expect(signRelayHop(hop, REQUEST, RELAY, TS), JSON.stringify(hop)).toEqual(input)
     }
-    expect(signRelayHop(HOP, REQUEST, RELAY, 0)).toEqual(input)
+    for (const now of [0, Number.NaN, 1.5]) expect(signRelayHop(HOP, REQUEST, RELAY, now), String(now)).toEqual(input)
+    // A URL whose host cannot be read has no path to digest.
+    expect(signRelayHop(HOP, { ...REQUEST, url: 'http://[::1/a2a/direct' }, RELAY, TS)).toEqual(input)
     expect(signRelayHop(HOP, { ...REQUEST, method: '' }, RELAY, TS)).toEqual(input)
     expect(signRelayHop(HOP, { ...REQUEST, rawHeaders: withHeader(REQUEST.rawHeaders, 'X-A2A-Caller-Aud', undefined) }, RELAY, TS)).toEqual(input)
     const read = readRelayHop(forwarded())
     if (!read.ok) throw new Error(read.reason)
     for (const now of [TS - WINDOW, TS + WINDOW]) expect(verifyRelayHop(read.fields, read.signature, RELAY_PUBLIC, now)).toBe('ok')
     for (const now of [TS - WINDOW - 1, TS + WINDOW + 1]) expect(verifyRelayHop(read.fields, read.signature, RELAY_PUBLIC, now)).toBe('stale')
+    // A time that is not a number is outside the window, never inside it.
+    for (const now of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) expect(verifyRelayHop(read.fields, read.signature, RELAY_PUBLIC, now)).toBe('stale')
+    expect(verifyRelayHop({ ...read.fields, ts: 'x' }, read.signature, RELAY_PUBLIC, TS)).toBe('stale')
   })
 })

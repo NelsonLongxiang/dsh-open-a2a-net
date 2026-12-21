@@ -382,7 +382,7 @@ describe('#1477 3b-1b-ii the host request path (pinnedClaim)', () => {
     const key = identity()
     const { trust } = pairedBook(key)
     const verdict = pinnedClaim(signedInbound(key, BODY), claimDeps(trust, { rawBody: BODY }))
-    expect(verdict).toMatchObject({ ok: true, caller: 'peer', callerUrl: PEER, bound: true, bodyBound: true, verifiedVia: 'paired-pin' })
+    expect(verdict).toMatchObject({ ok: true, caller: 'peer', callerUrl: PEER, bound: true, bodyBound: true, verifiedVia: 'paired-pin', pairId: PAIR_ID })
     expect(verdict?.ok === true ? verdict.card : undefined).toMatchObject({ team: 'peer', publicKey: key.publicKey, signature: '' })
   })
 
