@@ -17,16 +17,19 @@ const R = 'session-a0000000aaaa3333', M = 'session-b1111111bbbb4444'
 const tick = (): Promise<void> => new Promise<void>(r => setImmediate(r))
 const settle = async (): Promise<void> => { for (let i = 0; i < 6; i++) await tick() }
 
-async function fixture() {
+/** @param claimInside the session takes M's message into a new turn inside the delivery call, as an idle DSH session does. */
+async function fixture(claimInside = false) {
   const home = mkdtempSync(join(tmpdir(), 'turn-end-'))
   const sent: Array<{ text: string; messageId: string; ticketId?: string; run?: string }> = []
-  let seq = 0
+  let seq = 0, turn = 0
   const h = new SuperagentHost({
     home, canvasTeam: () => ({ local: [R, M], remote: [] }), logger: { info() {}, warn() {} }, interval: () => () => {},
     memberTurn: () => ({ quiet: true, text: '' }),
-    deliverToSession: ((id: string, text: string, meta?: { ticketId: string; run?: string }) => {
+    deliverToSession: ((id: string, text: string, meta?: { ticketId: string; run?: string }, options?: { onMessageId?: (messageId: string) => void }) => {
       const messageId = `msg-${String(++seq)}`
       if (id === M) sent.push({ text, messageId, ...(meta !== undefined ? { ticketId: meta.ticketId, run: meta.run } : {}) })
+      options?.onMessageId?.(messageId)
+      if (claimInside && id === M) h.memberInboxClaimed(M, messageId, ++turn)
       return { ok: true, messageId }
     }) as never,
   })
@@ -95,5 +98,40 @@ describe('#1565 follow-up: a ticket\'s turn end reaches the executor', () => {
     // Turn 4, the plan again, right after it: turn 3 ended, and A settles.
     f.h.memberInboxClaimed(M, 'plan-2', 4)
     await vi.waitFor(() => expect(f.h.executor.bindingOf(M)).toBeUndefined())
+  })
+
+  it('an idle session that takes the message in before the delivery call returns still ends the ticket\'s turn (#1602)', async () => {
+    const f = await fixture(true)
+    // A's card goes to an idle session, which takes it into turn 1 inside the call; turn 1's end parks A.
+    const a = await f.open('A')
+    f.h.memberIdle(M, undefined, 1)
+    await vi.waitFor(() => expect(f.h.executor.bindingOf(M)).toBeUndefined())
+    // A's new input comes back on the free slot and is taken into turn 2 the same way; turn 2's end parks A again.
+    f.h.request('a question for A', a.thread)
+    await vi.waitFor(() => expect(f.inputCards(a.id)).toHaveLength(1))
+    expect(f.h.executor.bindingOf(M)?.ticketId).toBe(a.id)
+    f.h.memberIdle(M, undefined, 2)
+    await vi.waitFor(() => expect(f.h.executor.bindingOf(M)).toBeUndefined())
+  })
+
+  it('work a served team host sends, taken in inside its delivery, is read and ends for its run on the team host (#1602)', async () => {
+    const posts: Array<{ op: unknown; run: unknown }> = []
+    let host: SuperagentHost | undefined
+    host = new SuperagentHost({
+      home: mkdtempSync(join(tmpdir(), 'turn-end-served-')), canvasTeam: () => undefined, logger: { info() {}, warn() {} }, interval: () => () => {},
+      memberTurn: () => ({ quiet: true, text: '' }), sessionName: (id: string) => id,
+      localSessionOf: (handle: string) => handle === 'dsh/m-remote' ? M : undefined, handleOf: (id: string) => id === M ? 'dsh/m-remote' : id,
+      deliverToSession: ((id: string, _text: string, _meta: unknown, options?: { onMessageId?: (messageId: string) => void }) => {
+        options?.onMessageId?.('served-1')
+        host!.memberInboxClaimed(id, 'served-1', 1)
+        return { ok: true, messageId: 'served-1' }
+      }) as never,
+      signedPost: async (_url: string, _path: string, body: { op: unknown; report?: { run_id?: unknown } }) => { posts.push({ op: body.op, run: body.report?.run_id }); return { ok: true } },
+    } as never)
+    cleanupBeforeTempDirs(() => host!.stop())
+    expect(host.serveTeam({ url: 'http://team-host', canvas: 'dsh/canvas/team', key: 'team-key' }, [M], () => true)).toEqual({ ok: true })
+    expect(host.assignedWork('assign', 'dsh/m-remote', 'team-key', '[superagent assignment] ticket t-rem', 'run-9', 't-rem')).toEqual({ ok: true })
+    host.memberIdle(M, undefined, 1)
+    expect(posts).toEqual([{ op: 'read', run: 'run-9' }, { op: 'idle', run: 'run-9' }])
   })
 })

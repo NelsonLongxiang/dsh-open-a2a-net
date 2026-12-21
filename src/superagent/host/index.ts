@@ -1673,6 +1673,25 @@ export class SuperagentHost {
     return map
   }
 
+  /**
+   * #1602: an idle session takes a follow-up into a new turn inside the delivery call, and that claim has to find the
+   * message's run. So the session deliverer is asked for the id before it hands the message over (`onMessageId`), and the
+   * message is bound to its run then; one that does not report it has the message bound when it returns, as before. A
+   * delivery that throws keeps the binding: like the executor, the host does not take an exception for non-delivery.
+   */
+  private bindRunMessage(sessionId: string, ticketId: string, run: string | undefined): { readonly options: [] | [{ readonly onMessageId: (messageId: string) => void }]; readonly delivered: (out: boolean | { readonly ok: boolean; readonly messageId?: string }) => boolean } {
+    let bound = false
+    const bind = (messageId: string): void => { if (run === undefined || messageId === '') return; bound = true; this.recordDeliveredSessionMessage(sessionId, messageId, ticketId, run) }
+    return {
+      options: run === undefined ? [] : [{ onMessageId: bind }],
+      delivered: out => {
+        const ok = typeof out === 'boolean' ? out : out.ok
+        if (ok && !bound && typeof out === 'object' && typeof out.messageId === 'string') bind(out.messageId)
+        return ok
+      },
+    }
+  }
+
   private recordDeliveredSessionMessage(sessionId: string, messageId: string, ticketId: string, run: string): void {
     const key = `${sessionId}\u0000${messageId}`
     this.deliveredMessageRuns.set(key, { ticketId, run })
@@ -1977,12 +1996,8 @@ export class SuperagentHost {
       return pinned !== undefined ? this.d.piDeliver?.(member, pinned, piCardText(text, kind, ticketId), ticketId, context) ?? false : false
     }
     if (remote === undefined) {
-      const out = await this.d.deliverToSession(member, text, { ticketId, ...(run !== undefined ? { run } : {}), kind })
-      const ok = typeof out === 'boolean' ? out : out.ok
-      if (ok && typeof out === 'object' && typeof out.messageId === 'string' && out.messageId !== '' && run !== undefined && kind !== 'stop') {
-        this.recordDeliveredSessionMessage(member, out.messageId, ticketId, run)
-      }
-      return ok
+      const bind = this.bindRunMessage(member, ticketId, kind !== 'stop' ? run : undefined)
+      return bind.delivered(await this.d.deliverToSession(member, text, { ticketId, ...(run !== undefined ? { run } : {}), kind }, ...bind.options))
     }
     // Pi platform P3: a Pi seat's work goes to its CLI mailbox on this host, as the Pi variant of the card.
     if (remote.platform === PI_PLATFORM) {
@@ -2109,11 +2124,8 @@ export class SuperagentHost {
     }
     if ((op === 'assign' || op === 'input') && !this.memberAccepting(local)) return { ok: false, code: 'member-accept', error: MEMBER_ACCEPT_REFUSAL }
     // #1252: the team host sends a reply again until it hears an answer.
-    const out = this.d.deliverToSession(local, text, { ticketId: tid, ...(runId !== undefined ? { run: runId } : {}), kind: op === 'input' ? 'input' : 'assign' }, ...(op === 'reply' ? [{ oncePending: true }] : []))
-    const ok = typeof out === 'boolean' ? out : out.ok
-    if (ok && typeof out === 'object' && typeof out.messageId === 'string' && out.messageId !== '' && runId !== undefined && (op === 'assign' || op === 'input')) {
-      this.recordDeliveredSessionMessage(local, out.messageId, tid, runId)
-    }
+    const bind = this.bindRunMessage(local, tid, op === 'assign' || op === 'input' ? runId : undefined)
+    const ok = bind.delivered(this.d.deliverToSession(local, text, { ticketId: tid, ...(runId !== undefined ? { run: runId } : {}), kind: op === 'input' ? 'input' : 'assign' }, ...(op === 'reply' ? [{ oncePending: true }] : bind.options)))
     return { ok }
   }
 
