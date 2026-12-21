@@ -131,6 +131,7 @@ describe('#1477 3b-3b-ii-c: A routes to B through R', () => {
       bAgent.steer = steerB
       steerB(running)
       await vi.waitFor(() => expect(new TaskLedger(join(a.home, 'a2a', 'tasks.json')).archive().find(row => row.taskId === third.task_id)?.endedBy).toBe('receipt'))
+      expect((await state(r)).relayResultsForwarded).toBe(2)
       expect(await asOwnerOn(b, '/__dsh_a2a/owner-settings', { network: { originClaimPinnedKeys: true } })).toMatchObject({ ok: true })
 
       // A second task B holds until R is back isolated: B's result gets 502 and stays unknown. R's owner then revokes the

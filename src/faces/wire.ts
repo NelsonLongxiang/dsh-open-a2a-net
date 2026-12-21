@@ -1333,7 +1333,16 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
             const deliver = async (target: Agent): Promise<void> => {
               try { await deliverInto(target) } finally { journalSlot?.() }
             }
+            // #1477 L8 A (#1599 review B1): read the switch again where the request is taken in, in the same step as its
+            // steer and row; a refusal here gives the task id back, so the task can be sent again once the switch is on.
+            const relayClosed = (): boolean => {
+              if (!(claim.ok && claim.relay !== undefined && d.relayAdmissionOpen?.() === false)) return false
+              idempotencyStore.releaseUncompleted(taskId, idemFingerprint)
+              refuseUnverified('relay-hop')
+              return true
+            }
             const deliverInto = async (target: Agent): Promise<void> => {
+              if (relayClosed()) return
               const from = caller === '' ? 'an unknown node' : caller
               const memberRefusal = d.memberAcceptRefusal?.(String(target.id))
               if (memberRefusal !== undefined) { refuseNoWait(memberRefusal); return }
@@ -1372,6 +1381,7 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
                 if(narrow){
                   if(!d.requestRecovery)throw Error('recovery unavailable')
                   const fresh=await d.requestRecovery.inspect(body.request_recovery,{caller,hostKey:claim.ok?claim.card.publicKey:'',home:claim.ok?originOf(claim.callerUrl):'',team,message,taskId,contextId,noWait,callback})
+                  if(relayClosed())return
                   if(fresh.binding.requestId!==narrow.binding.requestId||String(target.id)!==fresh.binding.receiverSession)throw Error('fixed recovery receiver changed')
                   if(refuseIfQueueFull(caller,message,team,taskId,false,res))return
                   const auth=buildAuthorization(admission,{caller,proof:'origin-claim',claim:{caller:claim.ok?claim.caller:'',origin:fresh.binding.senderHome},carrierUrl:fresh.binding.senderHome,...(fresh.binding.caller===caller?{callerKey:fresh.binding.cliKey}:{}),ingress:'wire',allowlistVersion:admittedAt.version,target:team,receiptTarget,receivedAt:admittedAt.at})
