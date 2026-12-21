@@ -170,7 +170,7 @@ C-min **不改变**现行 `OriginClaim` 签名规范的算法与主体头格式�
 
 | 路由 | 源码位置 | 是否有状态副作用 | 现有幂等 / 防重放保护 | 经 C-min / Slice 3b 中继要求 |
 |---|---|---|---|---|
-| `POST /a2a/direct` | `src/faces/wire.ts:703` | 是（投递消息 / 回执 / 结算） | **已有**：24h `IdempotencyStore`（按 `task_id` 去重，冲突返 `-32003`）+ 回执状态机幂等 | 复用既有 24h `IdempotencyStore`，不重复造轮子；强制 `Sig3` |
+| `POST /a2a/direct` | `src/faces/wire.ts:703` | 是（投递消息 / 回执 / 结算） | **已有**：24h `IdempotencyStore`（按 `task_id` 去重，冲突返 `-32002`，重放返 `-32003`）+ 回执状态机幂等 | 复用既有 24h `IdempotencyStore`，不重复造轮子；强制 `Sig3` |
 | `POST /a2a/pair/propose` | `src/faces/pair.ts:1105` | 是（入队待确认配对卡） | **已有**：`PairInviteBook.spend` 原子单次消费 `nonce` + 来源限速 + 20/3/24h 上限 | 复用原子单次消费 `nonce`；Slice 3b 经中继首次接触亦须单次消费 |
 | `POST /a2a/canvas-op` | `src/faces/wire.ts:384` | 是（远程画布成员/团队写操作） | **需补齐**：当前依赖 `revision`/集合状态，无请求级重放账本 | Slice 3b 允许经中继前，须补齐窗口 ≥ `2 × ORIGIN_CLAIM_SKEW_MS`（推荐 15 分钟或 24h）的 `(callerKeyFp, bodySha256, ts)` 或操作 ID 去重，并强制 `Sig3` |
 | `POST /a2a/canvas-changed` | `src/faces/canvas-notify.ts:159` | 轻副作用（触发缓存刷新/通知） | 幂等通知，但可被重放放大刷盘/刷新 | Slice 3b 允许经中继前，补齐按来源限速 + 短期 `(callerKeyFp, bodySha256)` 去重，强制 `Sig3` |
