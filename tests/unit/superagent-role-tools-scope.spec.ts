@@ -8,14 +8,15 @@ import { Context } from '@deepseek-ai/cordis'
 import ToolRuntime, { defineTool } from '@deepseek-ai/dsh-tools'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import { createScope } from '@deepseek-ai/dsh-scope'
-import { RoleTools, scopeKeyOf, type RoleAgent } from '../../src/superagent/host/role-tools.ts'
+import { RoleTools, scopeKeyOf, toolNames, toolSourceOf, type Role, type RoleAgent } from '../../src/superagent/host/role-tools.ts'
+import { ToolsOf030 } from '../mesh/harness.ts'
 
 const tool = (name: string) => defineTool({ name, description: name, parameters: {}, output: { schema: { type: 'object', additionalProperties: true }, render: () => [{ type: 'text', text: name }] }, execute: async () => ({ ok: true }) })
 
-async function host() {
+async function host(Tools: typeof ToolRuntime = ToolRuntime) {
   const ctx = new Context()
   await ctx.plugin(SystemPrompt)
-  await ctx.plugin(ToolRuntime)
+  await ctx.plugin(Tools)
   // Global tools: what the a2a plugin registers.
   for (const name of ['a2a_ticket_report', 'a2a_file_fetch', 'a2a_route', 'superagent_route']) ctx.tools.register(tool(name))
   // The agent preset: its own scope, contributing the work tools and a session tool.
@@ -64,6 +65,36 @@ describe('role tool visibility reads the agent\'s own scope', () => {
     roles.sync({ id: 'x', ctx: { tools: { get: () => ({}), restrict: () => { restricted = true; return () => {} } } } })
     expect(restricted).toBe(false)
     expect(warned.join()).toContain('guarded, not hidden')
+  })
+})
+
+describe('a session in code mode on DSH 0.3.0, where the registry answers with run_code alone (#1450)', () => {
+  it.each<[Role | undefined, readonly string[]]>([
+    ['router', ['read', 'superagent_route']],
+    ['assistant', ['a2a_file_fetch', 'mcp__market__action', 'read']],
+    [undefined, ['a2a_file_fetch', 'a2a_route', 'bash', 'edit', 'mcp__market__action', 'mcp__other__action', 'read', 'subagent']],
+  ])('%s: it is restricted by the tools it has', async (role, left) => {
+    const { ctx, agent, key } = await host(ToolsOf030)
+    for (const name of ['mcp__market__action', 'mcp__other__action']) ctx.tools.register(tool(name))
+    const registry = ctx.tools as unknown as ToolsOf030, toolSource = toolSourceOf(ctx, { warn: () => {} })
+    registry.inCodeMode.add(key)
+    new RoleTools({ roleOf: () => role, assistantMcpServersOf: () => ['market'], agentOf: () => undefined, toolSource, logger: { warn: () => {} } }).sync(agent)
+    expect(toolNames(registry, key)).toEqual(['run_code'])
+    expect(toolNames(toolSource(), key)!.sort()).toEqual(left)
+    // One registry, in a scope that is neither the host's nor the session's.
+    expect([...registry.roots.keys()]).toEqual([expect.any(Object)])
+    expect(registry.roots.has(key)).toBe(false)
+  })
+
+  it('asks a host that refuses once, says so, and goes by the session\'s own registry', async () => {
+    const { ctx, agent, key } = await host(ToolsOf030), warned: string[] = []
+    Object.defineProperty(ctx.tools, 'setRoot', { value: () => { throw new Error('no more roots') } })
+    const toolSource = toolSourceOf(ctx, { warn: (f, ...a) => { warned.push([f, ...a].join(' ')) } })
+    const roles = new RoleTools({ roleOf: () => 'router', agentOf: () => undefined, toolSource, logger: { warn: () => {} } })
+    roles.sync(agent)
+    roles.sync(agent)
+    expect(toolNames(ctx.tools, key)).toEqual(['superagent_route', 'read'])
+    expect(warned).toEqual([expect.stringContaining('no more roots')])
   })
 })
 

@@ -25,6 +25,7 @@ import { SessionId } from '@deepseek-ai/dsh-session'
 import { signCard, encodePublicKey } from '../../src/card.ts'
 import { cliDepositActionPayload } from '../../src/cli-deposit.ts'
 import type { A2aPeerCard } from '../../src/types.ts'
+import { scopeKeyOf, type ToolSource } from '../../src/superagent/host/role-tools.ts'
 import { apply, type Config } from '../../src/index.ts'
 
 /** Fake agents registry: one recoverable root agent or none. */
@@ -504,15 +505,17 @@ export class MockGuiConnection extends Service {
 /**
  * Host Connection as DSH 0.3.0 has it (#1450): `admit` reaches the sign-in service through whoever calls it, and throws
  * for a caller that did not ask for that service; each browser login has a Peer of its own, which the device directory
- * knows; `browserPeer` is nobody's login. Mount it with `ctx.plugin(mockSignInOf030)`.
+ * knows; `browserPeer` is nobody's login. A sign-in plugin may also let in somebody who is not the owner.
+ * @returns what opens the device directory, which may come up after the plugin.
  */
-export async function mockSignInOf030(ctx: Context): Promise<void> {
-  const browser = { id: 'fixture-login' }, api = { id: 'fixture-api-client' }
+export async function mockSignInOf030(ctx: Context): Promise<() => void> {
+  const owner = { kind: 'owner' }, api = { id: 'fixture-api-client', principal: owner }
+  const logins = new Map([['dsh-auth-test=1', { id: 'fixture-login', principal: owner }], ['fixture-guest=1', { id: 'fixture-guest', principal: { kind: 'guest' } }], ['fixture-api-operator=1', api]])
   class SignIn extends Service {
     constructor(owner: Context) { super(owner, 'connection.authentication' as never) }
     authenticate(request: Pick<IncomingMessage, 'headers'>): { peer: { id: string } } | { rejection: 401 } {
-      const { cookie } = request.headers
-      return cookie === 'dsh-auth-test=1' ? { peer: browser } : cookie === 'fixture-api-operator=1' ? { peer: api } : { rejection: 401 }
+      const peer = logins.get(request.headers.cookie ?? '')
+      return peer === undefined ? { rejection: 401 } : { peer }
     }
   }
   class Connection extends Service {
@@ -524,7 +527,32 @@ export async function mockSignInOf030(ctx: Context): Promise<void> {
   }
   await ctx.plugin(SignIn)
   await ctx.plugin(Connection)
-  ctx.provide('deviceHub' as never, { lookup: (peer: unknown) => peer === browser ? { kind: 'desktop' } : undefined } as never)
+  return () => { ctx.provide('deviceHub' as never, { lookup: (peer: unknown) => peer === api ? undefined : { kind: 'desktop' } } as never) }
+}
+
+/**
+ * The tool registry as DSH 0.3.0 has it (#1450), over the one the tests run on: it answers with the entries the model
+ * sees, `run_code` alone for a scope in code mode, and hands what each scope has to its root registries, one to a scope.
+ */
+export class ToolsOf030 extends ToolRuntime {
+  readonly inCodeMode = new Set<unknown>()
+  readonly roots = new Map<object | undefined, object>()
+  constructor(ctx: Context, config?: ConstructorParameters<typeof ToolRuntime>[1]) {
+    super(ctx, config)
+    Object.defineProperty(this, 'schemas', { value: undefined })
+  }
+  private program(scope?: object): readonly { readonly name: string }[] | undefined { return this.inCodeMode.has(scope) ? [{ name: 'run_code' }] : undefined }
+  override get(name: string, scope?: object): ReturnType<ToolRuntime['get']> {
+    const program = this.program(scope)
+    return program === undefined ? super.get(name, scope) : program.find(entry => entry.name === name) as ReturnType<ToolRuntime['get']>
+  }
+  getAll(scope?: object): readonly { readonly name: string }[] { return this.program(scope) ?? ToolRuntime.prototype.schemas.call(this, scope) }
+  setRoot(registry: { include(source: ToolSource): () => void }): void {
+    const scope = scopeKeyOf(this.ctx)
+    if (this.roots.has(scope)) throw new Error('Only one root tool registry may be installed in each scope')
+    this.roots.set(scope, registry)
+    registry.include({ get: (name, viewer) => super.get(name, viewer), getAll: viewer => ToolRuntime.prototype.schemas.call(this, viewer) })
+  }
 }
 
 /** The credential sentinel understood only by an explicitly installed MockGuiConnection. Never a real browser cookie. */
