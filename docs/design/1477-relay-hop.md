@@ -70,7 +70,7 @@ gBjpP1A8Y/B1nNwD6zKUEf9HnZX0Uk+3Nv9yas5tA+VOnVBCOcVJJclnAiF/tN5DMLR94FDovG7Fu5Pp
 B 的核对（3b-3b-ii-b，`src/relay-hop-check.ts` 的 `relayedClaim` 与 `checkRelayHop`）按这个顺序，任一不成立即拒：
 
 1. 读出本跳。一个中继头也没有，就不是经中继来的，照原样处理。
-2. 这个面收经中继的请求：现在只有 `/a2a/direct`，别的面见到中继头一律拒。
+2. 这个面收经中继的请求：`/a2a/direct` 收作用面 `direct`，`/a2a/link-check` 收作用面 `check`（#1477 3b-5 第 5a 片，[1477-relay-first-contact.md](1477-relay-first-contact.md) 第 10 节），授权不开这个面就拒（`scope`）；别的面见到中继头一律拒（`not-open`）。
 3. 本跳的头齐全、格式对（`readRelayHop`）。
 4. A 的 OriginClaim 只走钉选路径验（[1477-pairing-relay-protocol.md](1477-pairing-relay-protocol.md) §4 第 1 点）：不回落到在线取卡，不认 CLI 身份。A 自己的签名不成立时回 A 的拒绝，与直投相同。
 5. 按 `grantId` 取本机 receiver 授权，读作 `active`（L2 A 第 1、4 条）。

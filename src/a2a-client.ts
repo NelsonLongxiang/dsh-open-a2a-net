@@ -29,9 +29,10 @@ export type A2aFetch = (url: string, init: {
 }) => Promise<{ readonly ok: boolean; readonly status: number; readonly text: () => Promise<string> }>
 
 /** Constructor facts; every seam is explicit so tests inject doubles. */
-/** #1477 3b-3b-ii-c: where a direct request for B goes instead: the relay's address, the sender grant, B's pairing here and B's key as pinned. */
+/** #1477 3b-3b-ii-c: where a request for B goes instead: the relay's address and its pairing here, the sender grant, B's pairing here and B's key as pinned. */
 export interface RelayRoute {
   readonly baseUrl: string
+  readonly relayPairId: string
   readonly grantId: string
   readonly targetPairId: string
   readonly peerKey: string

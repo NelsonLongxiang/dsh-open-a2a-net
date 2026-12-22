@@ -100,23 +100,31 @@ const refusedFor = (why: string) => ({ verdict: { ok: false, reason: 'relay-hop'
 
 describe('#1477 3b-3b-ii: the host decides a relayed request in one place', () => {
   it('leaves a request with no relay header to the host, and takes a relayed one under its grant', () => {
-    expect(relayedClaim(REQUEST, true, PINNED, host)).toBeUndefined()
-    expect(relayedClaim(REQUEST, false, undefined, host)).toBeUndefined()
-    expect(relayedClaim(RELAYED, true, PINNED, host)).toEqual({ verdict: { ...PINNED, relay: { grantId: FIELDS.grantId, relayPairId: FIELDS.relayKeyId } } })
+    expect(relayedClaim(REQUEST, 'direct', PINNED, host)).toBeUndefined()
+    expect(relayedClaim(REQUEST, undefined, undefined, host)).toBeUndefined()
+    expect(relayedClaim(RELAYED, 'direct', PINNED, host)).toEqual({ verdict: { ...PINNED, relay: { grantId: FIELDS.grantId, relayPairId: FIELDS.relayKeyId } } })
+  })
+
+  it('takes a relayed request only under a grant open to the face it came to (3b-5 slice 5: link-check is `check`)', () => {
+    expect(relayedClaim(RELAYED, 'check', PINNED, host)).toEqual(refusedFor('scope'))
+    const checks = { ...host, grant: () => ({ state: 'active' as const, grant: grant({ scope: ['direct', 'check'] }) }) }
+    expect(relayedClaim(RELAYED, 'check', PINNED, checks)).toEqual({ verdict: { ...PINNED, relay: { grantId: FIELDS.grantId, relayPairId: FIELDS.relayKeyId } } })
+    const pairOnly = { ...host, grant: () => ({ state: 'active' as const, grant: grant({ scope: ['pair'] }) }) }
+    expect(relayedClaim(RELAYED, 'direct', PINNED, pairOnly)).toEqual(refusedFor('scope'))
   })
 
   it('refuses a relayed request on a face that is not open to relays, off the pinned path, or from a CLI, telling the caller only relay-hop', () => {
-    expect(relayedClaim(RELAYED, false, PINNED, host)).toEqual(refusedFor('not-open'))
-    expect(relayedClaim({ ...RELAYED, rawHeaders: [...RELAYED.rawHeaders, 'X-A2A-Relay-Id', FIELDS.relayKeyId] }, true, PINNED, host)).toEqual(refusedFor('input'))
-    expect(relayedClaim(RELAYED, true, undefined, host)).toEqual(refusedFor('unpinned'))
+    expect(relayedClaim(RELAYED, undefined, PINNED, host)).toEqual(refusedFor('not-open'))
+    expect(relayedClaim({ ...RELAYED, rawHeaders: [...RELAYED.rawHeaders, 'X-A2A-Relay-Id', FIELDS.relayKeyId] }, 'direct', PINNED, host)).toEqual(refusedFor('input'))
+    expect(relayedClaim(RELAYED, 'direct', undefined, host)).toEqual(refusedFor('unpinned'))
     const { verifiedVia: _online, ...online } = PINNED as Extract<OriginClaimVerdict, { ok: true }>
-    expect(relayedClaim(RELAYED, true, online, host)).toEqual(refusedFor('unpinned'))
-    expect(relayedClaim(RELAYED, true, { ...PINNED, cli: true } as OriginClaimVerdict, host)).toEqual(refusedFor('unpinned'))
-    expect(relayedClaim(RELAYED, true, PINNED, { ...host, grant: () => ({ state: 'none' }) })).toEqual(refusedFor('grant'))
+    expect(relayedClaim(RELAYED, 'direct', online, host)).toEqual(refusedFor('unpinned'))
+    expect(relayedClaim(RELAYED, 'direct', { ...PINNED, cli: true } as OriginClaimVerdict, host)).toEqual(refusedFor('unpinned'))
+    expect(relayedClaim(RELAYED, 'direct', PINNED, { ...host, grant: () => ({ state: 'none' }) })).toEqual(refusedFor('grant'))
   })
 
   it("answers with A's own refusal when A's claim fails on the pinned path, as on a direct request", () => {
     const failed: OriginClaimVerdict = { ok: false, reason: 'paired-bad-sig' }
-    expect(relayedClaim(RELAYED, true, failed, host)).toEqual({ verdict: failed })
+    expect(relayedClaim(RELAYED, 'direct', failed, host)).toEqual({ verdict: failed })
   })
 })

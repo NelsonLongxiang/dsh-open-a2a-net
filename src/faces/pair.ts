@@ -264,6 +264,9 @@ export interface LinkCheckDirectionResult {
   readonly httpStatus?: number
   readonly error?: string
   readonly answer?: Record<string, unknown>
+  /** #1477 3b-5 slice 5b: which way the check went, as the host that sent it says. */
+  readonly via?: 'direct' | 'relay'
+  readonly relay?: { readonly relayPairId: string; readonly grantId: string }
 }
 
 export interface BilateralLinkCheckResult {
@@ -276,7 +279,17 @@ export interface BilateralLinkCheckResult {
   readonly reasons: readonly string[]
 }
 
+/** One direction of a check, with the way it went when the host that sent it says so (#1477 3b-5 slice 5b, §10). */
 function evaluateLinkCheckDirection(raw: Record<string, unknown>, peer: string): LinkCheckDirectionResult {
+  const relay = isRecord(raw.relay) && typeof raw.relay.relayPairId === 'string' && PAIR_ID_RE.test(raw.relay.relayPairId)
+    && typeof raw.relay.grantId === 'string' && GRANT_ID.test(raw.relay.grantId)
+    ? { relayPairId: raw.relay.relayPairId, grantId: raw.relay.grantId }
+    : undefined
+  const via = raw.via === 'relay' && relay !== undefined ? { via: 'relay' as const, relay } : raw.via === 'direct' ? { via: 'direct' as const } : {}
+  return { ...directionOf(raw, peer), ...via }
+}
+
+function directionOf(raw: Record<string, unknown>, peer: string): LinkCheckDirectionResult {
   const status = typeof raw.status === 'string' ? raw.status : 'error'
   const answer = isRecord(raw.answer) ? raw.answer : undefined
   const you = answer !== undefined && isRecord(answer.you) ? answer.you : undefined

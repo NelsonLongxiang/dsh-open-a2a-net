@@ -62,7 +62,7 @@ R 不转密钥，经中继的请求不带 `X-API-Key`。设了 `apiKey` 的 B �
 - 成立：B 的属主确认过的 receiver 授权，加上 B 钉下的 A、R 两把公钥，都对得上，就放行。这比链接密钥更强，也是 B 的属主亲手认过的。
 - 不成立：回与没设 `apiKey` 的 B 相同的 `relay-hop`，不回 401。
 - 中继头算进 OriginClaim 的信封（`hasOriginClaimFields`）。只带中继头、没有 A 签名的请求，因此也由中继核对来拒，不会当成没带信封的请求去走准入。
-- 其他面不收经中继的请求：密钥闸照旧，核对时回 `relay-hop`（`not-open`）。
+- 其他面不收经中继的请求：密钥闸照旧，核对时回 `relay-hop`（`not-open`）。B 的体检入口 `/a2a/link-check` 例外（#1477 3b-5 第 5a 片）：经中继时同样不过密钥闸，也不要求调用方在 `config.peers` 里，由含 `check` 的 receiver 授权和钉选的签名把关。
 
 ## 6. 计数与日志
 

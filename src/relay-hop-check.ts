@@ -72,28 +72,28 @@ export type RelayedClaimRefusal = RelayHopCheckRefusal | 'not-open' | 'input' | 
 
 /**
  * The claim on a request that came through a relay, or `undefined` when it carries no relay header (the host then goes on
- * as before). A relayed request is decided here alone: only on a face that takes relayed requests (`open`, `/a2a/direct`
- * alone), only on the pinned path (docs/design/1477-pairing-relay-protocol.md §4 item 1: never the online one, never a
- * CLI identity), and only under the grant `checkRelayHop` finds.
+ * as before). A relayed request is decided here alone: only on a face that takes relayed requests (`direct` on
+ * `/a2a/direct`, `check` on `/a2a/link-check`), only on the pinned path (docs/design/1477-pairing-relay-protocol.md §4
+ * item 1: never the online one, never a CLI identity), and only under a grant `checkRelayHop` finds open to that face.
  * @param request the request as it arrived
- * @param open whether the face takes relayed requests
+ * @param face the grant face the request's face takes relayed requests under; `undefined` when it takes none
  * @param pinned A's claim on the pinned path; `undefined` when that path did not decide it
  * @param d this host's books, audiences and time
  * @returns the verdict, with why when it is a refusal; a taken one carries the grant and the relay's pairing
  */
-export function relayedClaim(request: RelayRequest, open: boolean, pinned: OriginClaimVerdict | undefined, d: RelayHopCheckDeps & Pick<RelayHopCheckInput, 'audiences' | 'now'>):
+export function relayedClaim(request: RelayRequest, face: RelayGrantScope | undefined, pinned: OriginClaimVerdict | undefined, d: RelayHopCheckDeps & Pick<RelayHopCheckInput, 'audiences' | 'now'>):
   | { readonly verdict: OriginClaimVerdict; readonly why?: RelayedClaimRefusal }
   | undefined {
   const hop = readRelayHop(request)
   if (!hop.ok && hop.reason === 'none') return undefined
   const refused = (why: RelayedClaimRefusal) => ({ verdict: { ok: false as const, reason: 'relay-hop' as const }, why })
-  if (!open) return refused('not-open')
+  if (face === undefined) return refused('not-open')
   if (!hop.ok) return refused('input')
   if (pinned === undefined) return refused('unpinned')
   // A's own claim failed on the pinned path: that answer is A's, as on a direct request.
   if (!pinned.ok) return { verdict: pinned }
   if (pinned.verifiedVia !== 'paired-pin' || pinned.pairId === undefined || pinned.cli === true) return refused('unpinned')
-  const check = checkRelayHop({ fields: hop.fields, signature: hop.signature, sourcePairId: pinned.pairId, scope: 'direct', audiences: d.audiences, now: d.now }, d)
+  const check = checkRelayHop({ fields: hop.fields, signature: hop.signature, sourcePairId: pinned.pairId, scope: face, audiences: d.audiences, now: d.now }, d)
   if (!check.ok) return refused(check.reason)
   return { verdict: { ...pinned, relay: { grantId: check.grantId, relayPairId: check.relayPairId } } }
 }

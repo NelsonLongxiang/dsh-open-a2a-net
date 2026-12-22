@@ -12,7 +12,7 @@ import { RELAY_FORWARD_TIMEOUT_MS } from '../../src/faces/relay-forward.ts'
 import { PairedPeers } from '../../src/paired-peers.ts'
 import { RelayGrants } from '../../src/relay-grants.ts'
 import { formatReceipt } from '../../src/receipt.ts'
-import { relayedResultOf, relayResultAttempt, relayResultRouteFor, relayRouteFor } from '../../src/relay-send.ts'
+import { relayedCheckOutcome, relayedResultOf, relayResultAttempt, relayResultRouteFor, relayRouteFor } from '../../src/relay-send.ts'
 
 const AT = Date.parse('2026-12-21T00:00:00.000Z')
 const HOUR = 3_600_000
@@ -43,13 +43,13 @@ function hostA() {
   const grants = new RelayGrants(grantsPath, pairingIn(paired), () => AT)
   const period = { notBefore: new Date(AT - HOUR).toISOString(), expiresAt: new Date(AT + HOUR).toISOString() }
   expect(grants.confirm({ relayPairId: R_PAIR, targetPairId: B_PAIR, scope: ['direct'], ...period, id: GRANT, role: 'sender', generation: 1 }).ok).toBe(true)
-  return { paired, grants, grantsPath, period, keys, route: (url: string, now = AT) => relayRouteFor(url, { grants, paired }, now) }
+  return { paired, grants, grantsPath, period, keys, route: (url: string, now = AT, scope?: 'direct' | 'check') => relayRouteFor(url, { grants, paired }, now, scope) }
 }
 
 describe('relayRouteFor: which relay carries a direct request for B', () => {
   it('names the relay, the grant and B pairing under a sender grant in force, and nothing for a host without one', () => {
     const a = hostA()
-    expect(a.route(B_URL)).toEqual({ baseUrl: R_URL, grantId: GRANT, targetPairId: B_PAIR, peerKey: a.keys.beta })
+    expect(a.route(B_URL)).toEqual({ baseUrl: R_URL, relayPairId: R_PAIR, grantId: GRANT, targetPairId: B_PAIR, peerKey: a.keys.beta })
     expect(a.route(C_URL)).toBeUndefined()
     expect(a.route('https://unpaired.example.invalid')).toBeUndefined()
   })
@@ -76,11 +76,13 @@ describe('relayRouteFor: which relay carries a direct request for B', () => {
     expect(a.route(B_URL)).toBeUndefined()
   })
 
-  it('takes only a grant open to `direct`: one naming `pair` and `check` alone is no route (#1477 3b-5 slice 1)', () => {
+  it('takes only a grant open to the face asked for: `pair` and `check` alone is no route for a direct request, `direct` alone none for a check (#1477 3b-5 slices 1, 5b)', () => {
+    expect(hostA().route(B_URL, AT, 'check')).toBeUndefined()
     const a = hostA()
     expect(a.grants.revoke(GRANT).ok).toBe(true)
     expect(a.grants.confirm({ relayPairId: R_PAIR, targetPairId: B_PAIR, scope: ['pair', 'check'], ...a.period, id: 'grant_00000000000000a3', role: 'sender', generation: 1 }).ok).toBe(true)
     expect(a.route(B_URL)).toBeUndefined()
+    expect(a.route(B_URL, AT, 'check')).toEqual({ baseUrl: R_URL, relayPairId: R_PAIR, grantId: 'grant_00000000000000a3', targetPairId: B_PAIR, peerKey: a.keys.beta })
   })
 
   it('sends straight when the grant book cannot be read', () => {
@@ -90,8 +92,19 @@ describe('relayRouteFor: which relay carries a direct request for B', () => {
   })
 })
 
+describe('relayedCheckOutcome: a link check through a relay answered neither 200 nor 429 (#1477 3b-5 slice 5b)', () => {
+  it('reads the relay\'s 409 as a peer without relayCheck, its 502 as a peer it could not reach, and any other answer as a refusal by the relay or the peer', () => {
+    expect(relayedCheckOutcome(409)).toMatchObject({ status: 'unsupported', httpStatus: 409, reason: 'relay-capability-missing' })
+    expect(relayedCheckOutcome(502)).toMatchObject({ status: 'unreachable', httpStatus: 502 })
+    for (const status of [404, 413, 503]) {
+      expect(relayedCheckOutcome(status)).toMatchObject({ status: 'refused', httpStatus: status })
+      expect(String(relayedCheckOutcome(status).note)).toContain('the relay\'s or the peer\'s')
+    }
+  })
+})
+
 describe('A2aClient.routeDirect through a relay', () => {
-  const ROUTE: RelayRoute = { baseUrl: R_URL, grantId: GRANT, targetPairId: B_PAIR, peerKey: 'pinned-key-of-b' }
+  const ROUTE: RelayRoute = { baseUrl: R_URL, relayPairId: R_PAIR, grantId: GRANT, targetPairId: B_PAIR, peerKey: 'pinned-key-of-b' }
   function client(relayFor: (url: string) => RelayRoute | undefined) {
     const sent: Array<{ url: string; headers: Record<string, string>; body: Record<string, unknown> }> = []
     const signedFor: string[] = []

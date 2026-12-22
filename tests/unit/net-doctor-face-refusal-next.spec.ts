@@ -28,7 +28,7 @@ function mount(over: Partial<NetDoctorFaceDeps> = {}) {
   })
   const send = (path: string, method: string, url = path, headers: Record<string, string> = {}, body = '') => new Promise<Reply>(resolve => {
     const reply: Reply = { status: 0, headers: {}, raw: '' }
-    const req = Object.assign(Readable.from(body === '' ? [] : [Buffer.from(body)]), { method, url, headers, socket: { remoteAddress: '192.0.2.1' } })
+    const req = Object.assign(Readable.from(body === '' ? [] : [Buffer.from(body)]), { method, url, headers, rawHeaders: Object.entries(headers).flat(), socket: { remoteAddress: '192.0.2.1' } })
     void routes.get(path)!(req, {
       writeHead: (s: number, h: Record<string, unknown>) => { reply.status = s; reply.headers = h },
       end: (text: string) => { reply.raw = text; resolve(reply) },

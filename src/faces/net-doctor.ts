@@ -21,6 +21,8 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Context } from '@deepseek-ai/cordis'
 import type WebServer from '@deepseek-ai/dsh-host-webserver'
 import { parseCheckCliHandles, type DoctorMissRow, type TargetCliCheckRow } from '../net-doctor.ts'
+import type { RelayGrantScope } from '../relay-grants.ts'
+import { carriesRelayHeader } from '../relay-hop.ts'
 import type { A2aPeerCard } from '../types.ts'
 import type { OriginClaimResult } from './wire.ts'
 import { registerFace } from './route-policy.ts'
@@ -65,10 +67,12 @@ export interface NetDoctorFaceDeps {
   readonly keyPrecheck: (req: IncomingMessage) => boolean
   /** Step 3: whether the declared caller URL is already one of this host's peers (no request). */
   readonly peerConfigured: (callerUrl: string) => boolean
-  readonly verifyOriginClaim: (req: IncomingMessage, options?: { readonly cli?: boolean; readonly rawBody?: Uint8Array }) => Promise<OriginClaimResult>
+  readonly verifyOriginClaim: (req: IncomingMessage, options?: { readonly cli?: boolean; readonly rawBody?: Uint8Array; readonly relay?: RelayGrantScope }) => Promise<OriginClaimResult>
   readonly peerKeyAdmits: (req: IncomingMessage, rawBody?: Uint8Array) => Promise<boolean>
   readonly boundMisses: () => readonly DoctorMissRow[]
   readonly pinnedCliHomes: () => ReadonlyArray<readonly [string, string]>
+  /** #1477 3b-5 slice 5: a check that came through a relay was answered: the caller, the grant and the relay's pairing. */
+  readonly relayedCheck?: (caller: string, relay: { readonly grantId: string; readonly relayPairId: string }) => void
   readonly now?: () => number
 }
 
@@ -112,9 +116,13 @@ export function registerNetDoctorFaces(webServer: WebServer, d: NetDoctorFaceDep
     handler: async (req: IncomingMessage, res: ServerResponse) => {
       if (req.method !== 'POST') { notFound(res); return }
       if (!takeCheck(req.socket.remoteAddress ?? 'unknown')) { refuse(res, 429, 'rate-limited', 'rate-limited'); return }
-      if (!d.keyPrecheck(req)) { notFound(res); return }
+      // #1477 3b-5 slice 5: a check through a relay carries no key, and its caller need not be one of this host's peers. Its
+      // relayed claim decides it, as on /a2a/direct: the grant this host's owner confirmed, open to `check`, with A's and R's
+      // keys pinned here (docs/design/1477-relay-first-contact.md §10).
+      const relayed = carriesRelayHeader(req.rawHeaders)
+      if (!relayed && !d.keyPrecheck(req)) { notFound(res); return }
       const declared = String(req.headers['x-a2a-caller-url'] ?? '')
-      if (declared === '' || !d.peerConfigured(declared)) { notFound(res); return }
+      if (declared === '' || (!relayed && !d.peerConfigured(declared))) { notFound(res); return }
       const chunks: Buffer[] = []
       let size = 0
       for await (const chunk of req) {
@@ -123,9 +131,10 @@ export function registerNetDoctorFaces(webServer: WebServer, d: NetDoctorFaceDep
         chunks.push(chunk as Buffer)
       }
       const rawBody = new Uint8Array(Buffer.concat(chunks))
-      const claim = await d.verifyOriginClaim(req, { rawBody })
+      const claim = await d.verifyOriginClaim(req, { rawBody, relay: 'check' })
       if (!claim.ok || claim.cli === true || claim.bound !== true || claim.bodyBound !== true) { notFound(res); return }
-      if (!await d.peerKeyAdmits(req, rawBody)) { notFound(res); return }
+      const relay = claim.relay
+      if (relayed ? relay === undefined : !await d.peerKeyAdmits(req, rawBody)) { notFound(res); return }
       const mine = (name: string): boolean => name === claim.caller || name.startsWith(claim.caller + '/')
       // #838 S2d & #57 S3: parse optional body-bound signed fields (`bilateral`, `checkCli`) only after all peer gates pass.
       let bilateral = false
@@ -139,6 +148,8 @@ export function registerNetDoctorFaces(webServer: WebServer, d: NetDoctorFaceDep
           }
         } catch { /* non-JSON body stays single-direction */ }
       }
+      // The way back goes as this host sends any check (§10): through the relay its own sender grant open to `check`
+      // names, straight otherwise.
       let reverse: Record<string, unknown> | undefined
       if (bilateral && d.linkCheck !== undefined) {
         try {
@@ -157,13 +168,16 @@ export function registerNetDoctorFaces(webServer: WebServer, d: NetDoctorFaceDep
           ...(claim.card !== undefined ? { card: claim.card } : {}),
         })
       }
+      // §10: each end records a check its peer sent through the relay once the hop and the signature hold.
+      if (relay !== undefined) d.relayedCheck?.(claim.caller, relay)
       json(res, 200, {
         ok: true,
         you: {
           caller: claim.caller,
           callerUrl: claim.callerUrl,
-          inPeers: true,
-          // The Host header is the address the caller itself dialled; it is not this host's socket address.
+          // Through a relay the caller is in no peer list here: the grant admitted it.
+          ...(relay === undefined ? { inPeers: true } : {}),
+          // The Host header is the address the caller dialled, through a relay the relay's; it is not this host's socket address.
           dialledHost: String(req.headers.host ?? ''),
           audienceMisses: d.boundMisses().filter(row => row.caller === claim.caller).map(row => ({ audience: row.audience, count: row.count, lastAt: row.lastAt })),
           pinnedCliHomes: d.pinnedCliHomes().filter(([handle]) => mine(handle)).map(([handle, home]) => ({ handle, home })),
