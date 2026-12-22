@@ -149,6 +149,14 @@ describe('idempotency store', () => {
     expect(restarted.claim('task', 'other body', 20)).toBe('fresh')
     restarted.recordOutcome('task', { status: 'completed', reply: 'done' })
     expect(restarted.claim('task', 'other body', 30)).toBe('replay')
+
+    // In a full window it takes its own place, not the oldest one's.
+    const full = new IdempotencyStore('', { cap: 2 })
+    full.claim('oldest', 'body')
+    full.claim('task', 'body', 10)
+    full.recordOutcome('task', { status: 'failed', error: 'full' })
+    expect(full.claim('task', 'body', 20)).toBe('fresh')
+    expect(full.claim('oldest', 'body')).toBe('replay')
   })
   it('the window persists across restarts (including conflict memory)', () => {
     const { store, file } = tmpStore()
