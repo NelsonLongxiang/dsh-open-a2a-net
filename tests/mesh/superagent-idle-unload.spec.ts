@@ -44,6 +44,7 @@ import { SessionId } from '@deepseek-ai/dsh-session'
 import { apply, type Config } from '../../src/index.ts'
 import { signOriginClaim } from '../../src/origin-claim.ts'
 import { REMINDER_MIN_MS, REMINDER_WARNING_MS } from '../../src/reconciliation-state.ts'
+import { SuperagentHost } from '../../src/superagent/host/index.ts'
 import { mkdtempSync } from '../temp-dirs.ts'
 import { templatesQueue } from '../templates-queue.ts'
 import { envelopeFor } from '../wire/envelope.ts'
@@ -61,9 +62,11 @@ class ManyAgents extends Service {
 }
 
 interface TestAgent extends Agent { steered: string[]; mute?: boolean; host?: Context; status: string; session: { id: unknown; events: unknown[]; title: string } }
+/** What a node adds to the prompt of a session that carries it. */
+const part = () => () => {}
 function makeAgent(id: string, name: string): TestAgent {
   const agent = {
-    id: SessionId(id), ctx: { of: id }, status: 'idle', session: { id: SessionId(id), events: [] as unknown[], title: name }, steered: [] as string[],
+    id: SessionId(id), ctx: { of: id, get: (service: string) => service === 'systemPrompt' ? { section: part, context: part, variable: part } : undefined }, status: 'idle', session: { id: SessionId(id), events: [] as unknown[], title: name }, steered: [] as string[],
     inbox: { nextTurn: [], nextStep: [] },
     followup(message: unknown): void { queueMicrotask(() => { agent.host?.emit('agent/inbox/claimed', { agent, message, turn: 1 }); agent.steer(message) }) },
     steer(payload: unknown): void {
@@ -93,6 +96,8 @@ interface MountOptions {
   first?: boolean
   /** The folder of a host that ran before: it is started again. */
   home?: string
+  /** Who is loaded by the time that host starts this plugin; everybody, when it is left out. */
+  loaded?: string[]
   /** What the host has stored; every session, when it is left out. */
   stored?: string[]
 }
@@ -110,7 +115,8 @@ async function mount(extra: Partial<Config>, opts: MountOptions = {}) {
     await c.plugin(ManyAgents)
     await c.plugin(MockGuiConnection)
     // A card waits for the member all the while: it is kept until the member's next step, so it holds nothing up.
-    c.provide('promptTemplates' as never, templatesQueue([M_ID]) as never)
+    c.provide('promptTemplates' as never, { ...templatesQueue([M_ID]), castWithdraw: () => ({ ok: true, withdrawn: false }), castEnabled: () => true,
+      castCapabilities: () => ({ modes: ['insert', 'queue'], origin: true, confirmedDelivery: true }), cast: () => ({ ok: true, queued: 1, id: 'cq_2' }) } as never)
     c.provide('sessionTitle' as never, {
       get: (session: { title: string }) => ({ title: session.title, source: { kind: 'generated' } }),
       rename: (session: { title: string }, title: string) => { session.title = title; return { title } },
@@ -125,7 +131,7 @@ async function mount(extra: Partial<Config>, opts: MountOptions = {}) {
   const O = makeAgent(O_ID, 'observer'), X = makeAgent(X_ID, 'outside'), Y = makeAgent(Y_ID, 'other')
   const team = [R, M, ...(N === undefined ? [] : [N]), ...(opts.observer === true ? [O] : [])]
   const all = [...team, ...(opts.first === true ? [O] : []), ...(opts.pair === true ? [X, Y] : [])]
-  for (const a of all) { agents.map.set(String(a.id), a); a.host = ctx }
+  for (const a of all) { if (opts.loaded?.includes(String(a.id)) ?? true) agents.map.set(String(a.id), a); a.host = ctx }
   apply(ctx, {
     apiKey: '', session: 'host-sess', team: 'dsh', routeTimeoutMs: 5_000, flushTimeoutMs: 300_000, announce: true, cardTtlMs: 172_800_000,
     agentName: 'sa-host', peers: [], delegates: [], sessionNodes: true, wakeJoinedOnBoot: false, dshHome: home, superagent: true,
@@ -140,14 +146,15 @@ async function mount(extra: Partial<Config>, opts: MountOptions = {}) {
   const key = extra.apiKey === undefined ? {} : { 'X-API-Key': extra.apiKey }
   const post = async (path: string, body: unknown, headers: Record<string, string> = {}): Promise<Record<string, any>> => await (await globalThis.fetch(`http://127.0.0.1:${port}${path}`, { method: 'POST', headers: { 'Content-Type': 'application/json', Connection: 'close', ...key, ...headers }, body: JSON.stringify(body) })).json() as Record<string, any>
   if (opts.home === undefined) for (const a of all) await post('/__dsh_a2a/join', { id: String(a.id) })
-  for (const [name, seats] of [['team', team], ['pair', all.filter(a => !team.includes(a))]] as const) {
+  // A host that is started again has the canvases and the team's settings as it left them.
+  if (opts.home === undefined) for (const [name, seats] of [['team', team], ['pair', all.filter(a => !team.includes(a))]] as const) {
     for (const a of seats) expect(await post('/__dsh_a2a/canvas', { action: 'add-member', name, id: String(a.id) })).toMatchObject({ ok: true })
   }
   if (opts.observer === true) {
     const presets = new Map<unknown, string>(all.map(a => [a.ctx, a === R ? 'superagent-router' : a === O ? 'superagent-observer' : a === X ? 'superagent-builder' : 'superagent-member']))
     ctx.provide('agentPresets' as never, { inspectCompositions: (of: unknown) => [{ id: presets.get(of) }] } as never)
   }
-  expect(await post('/__dsh_a2a/superagent', { action: 'settings', settings: { canvas: 'team', router: R_ID } })).toMatchObject({ ok: true })
+  if (opts.home === undefined) expect(await post('/__dsh_a2a/superagent', { action: 'settings', settings: { canvas: 'team', router: R_ID } })).toMatchObject({ ok: true })
   if (opts.nativeTools === true) {
     // #1529: from here the preset registry names a member preset for each session (the router is never checked as a seat;
     // the team was set up before, which takes a router preset), and the member's latest request this process built had bash.
@@ -725,7 +732,11 @@ describe('any session that joined sleeps, and is woken by what comes for it (#99
     } finally { await m.dispose() }
   }, 30_000)
 
-  it('the router, when the host is started again before it could be woken: it hears what it was told, once', async () => {
+  it.each([
+    ['asleep as it was', {}],
+    // With the switch off no sweep comes round: what is kept is said as the host starts.
+    ['loaded already', { superagentIdleUnload: false }],
+  ])('the router, when the host is started again before it could be woken, %s: it hears what it was told, once', async (how, config) => {
     const m = await mount({ ...quiet, wakeMemoryBudgetMiB: 100 } as Partial<Config>)
     let again: Awaited<ReturnType<typeof mount>> | undefined
     try {
@@ -735,11 +746,99 @@ describe('any session that joined sleeps, and is woken by what comes for it (#99
       await m.gone(m.R)
       expect(await m.tool('a2a_ticket_report', m.M, { ticket_id, state: 'progress', summary: '核对到一半' })).toMatchObject({ ok: true })
       await m.dispose()
-      // With the switch off no sweep comes round: what is kept is said as the host starts.
-      again = await mount({ ...quiet, superagentIdleUnload: false } as Partial<Config>, { home: m.home })
+      again = await mount({ ...quiet, ...config } as Partial<Config>, { home: m.home, ...(how === 'loaded already' ? {} : { loaded: [M_ID] }) })
       const { R } = again
       await vi.waitFor(() => { expect(heard(R, '核对到一半')).toHaveLength(1) }, { timeout: 5_000 })
       expect(JSON.parse(readFileSync(join(m.home, 'a2a', 'kept-words.json'), 'utf8'))).toEqual({})
+    } finally { await (again ?? m).dispose() }
+  }, 30_000)
+
+  it('whoever slept when the host went down sleeps on once it is started again, and is woken as before', async () => {
+    const m = await mount(quiet, { pair: true })
+    let again: Awaited<ReturnType<typeof mount>> | undefined
+    const row = async (host: typeof m, id: string): Promise<unknown> => ((await host.hostState()).sessions as Array<Record<string, unknown>>).find(session => session.id === id)
+    try {
+      m.idle(m.X, m.M)
+      await m.gone(m.X, m.M)
+      const before = await row(m, X_ID)
+      expect(before).toMatchObject({ name: 'outside', live: false, asleepSince: expect.any(Number) })
+      // What was said in it stays out of the file.
+      expect(Object.keys(JSON.parse(readFileSync(join(m.home, 'a2a', 'asleep.json'), 'utf8'))[X_ID]).sort()).toEqual(['name', 'since', 'title'])
+      await m.dispose()
+      // The host itself has loaded the member by then.
+      again = await mount({ ...quiet, wakeReconcile: true }, { pair: true, home: m.home, loaded: [R_ID, M_ID] })
+      const { resumed, X } = again
+      await vi.waitFor(() => { expect(resumed).toEqual([Y_ID]) }, { timeout: 5_000 })
+      await wait(400)
+      expect(resumed).toEqual([Y_ID])
+      expect(await row(again, X_ID)).toEqual(before)
+      expect(await row(again, M_ID)).toMatchObject({ live: true })
+      expect(Object.keys(JSON.parse(readFileSync(join(m.home, 'a2a', 'asleep.json'), 'utf8')))).toEqual([X_ID])
+      expect(await again.owner('/__dsh_a2a/dispatch', { team: 'dsh/a7777777', message: '还在吗' })).toMatchObject({ ok: true })
+      expect([resumed, heard(X, '还在吗').length]).toEqual([[Y_ID, X_ID], 1])
+    } finally { await (again ?? m).dispose() }
+  }, 30_000)
+
+  it('whoever slept when the host went down is loaded like the others when nobody is to sleep any longer', async () => {
+    const m = await mount(quiet, { pair: true })
+    let again: Awaited<ReturnType<typeof mount>> | undefined
+    try {
+      m.idle(m.X)
+      await m.gone(m.X)
+      await m.dispose()
+      again = await mount({ ...quiet, wakeReconcile: true, superagentIdleUnload: false } as Partial<Config>, { pair: true, home: m.home, loaded: [R_ID, M_ID] })
+      const { resumed } = again
+      await vi.waitFor(() => { expect([...resumed].sort()).toEqual([X_ID, Y_ID]) }, { timeout: 5_000 })
+      expect(JSON.parse(readFileSync(join(m.home, 'a2a', 'asleep.json'), 'utf8'))).toEqual({})
+    } finally { await (again ?? m).dispose() }
+  }, 30_000)
+
+  it.each(['insert', 'trigger'])('a member that sleeps when a card waiting for it is released (%s): it is told of the card, once', async then => {
+    const looks = vi.spyOn(SuperagentHost.prototype, 'castCard')
+    const m = await mount(quiet, { observer: true })
+    try {
+      expect(await m.owner('/__dsh_a2a/superagent', { action: 'settings', settings: { observerCast: true } })).toMatchObject({ ok: true })
+      expect(await m.tool('a2a_card_cast', m.O, { session_id: M_ID, template_id: 't', reason: '核对', basis: 'none: 属主要求', mode: 'release', when: 'idle:10', then })).toMatchObject({ ok: true, mode: 'release' })
+      const team = looks.mock.contexts[0] as SuperagentHost
+      m.idle()
+      await m.gone(m.M)
+      team.releaseTick()
+      vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 11 * 60_000 })
+      team.releaseTick()
+      vi.useRealTimers()
+      expect((await m.tool('a2a_card_queue', m.O, {})).releases).toEqual([expect.objectContaining({ state: 'released' })])
+      await vi.waitFor(() => { expect(heard(m.M, '[superagent card]')).toHaveLength(1) }, { timeout: 5_000 })
+      await wait(200)
+      expect([m.resumed, heard(m.M, '[superagent card]').length]).toEqual([[M_ID], 1])
+    } finally { vi.useRealTimers(); looks.mockRestore(); await m.dispose() }
+  }, 30_000)
+
+  it('the router, out of the network before it could be woken: what it was told is kept no longer', async () => {
+    const m = await mount(quiet)
+    const kept = (): string[] => Object.keys(JSON.parse(readFileSync(join(m.home, 'a2a', 'kept-words.json'), 'utf8')))
+    let again: Awaited<ReturnType<typeof mount>> | undefined
+    try {
+      const ticket_id = await m.work()
+      await vi.waitFor(() => { expect(m.assignments()).toBe(1) }, { timeout: 8_000 })
+      m.idle(m.R)
+      await m.gone(m.R)
+      m.broken.add(R_ID)
+      await m.tool('a2a_ticket_report', m.M, { ticket_id, state: 'progress', summary: '核对到一半' })
+      await m.dispose()
+      // While nobody can tell who has joined, nobody is taken to have left.
+      const joined = join(m.home, 'a2a', 'joined.json'), who = readFileSync(joined, 'utf8')
+      writeFileSync(joined, 'not json')
+      again = await mount(quiet, { home: m.home, loaded: [M_ID] })
+      await wait(300)
+      expect(kept()).toEqual([R_ID])
+      await again.dispose()
+      writeFileSync(joined, who)
+      again = await mount(quiet, { home: m.home, loaded: [M_ID] })
+      again.broken.add(R_ID)
+      await wait(300)
+      expect(kept()).toEqual([R_ID])
+      expect(await again.owner('/__dsh_a2a/leave', { id: R_ID })).toEqual({ id: R_ID })
+      await vi.waitFor(() => { expect(kept()).toEqual([]) }, { timeout: 5_000 })
     } finally { await (again ?? m).dispose() }
   }, 30_000)
 
@@ -818,6 +917,8 @@ describe('any session that joined sleeps, and is woken by what comes for it (#99
       expect(await read('turns')).toMatchObject({ ok: true, turns: [{ turnIndex: 3, assistantText: '清单缺一页' }] })
       expect(await read('errors')).toMatchObject({ ok: true, errors: [{ tool: 'bash', code: 'exit-1' }] })
       expect(m.resumed).toEqual([])
+      // Its observer reads them, and nobody else: the state shows who it is.
+      expect(Object.keys(await rowOf(m, M_ID)).sort()).toEqual(['accepting', 'asleepSince', 'canvasTeams', 'id', 'joined', 'label', 'live', 'memberRef', 'name', 'preset', 'team'])
     } finally { await m.dispose() }
   }, 30_000)
 
@@ -925,7 +1026,10 @@ describe('any session that joined sleeps, and is woken by what comes for it (#99
     } finally { await m.dispose() }
   }, 30_000)
 
-  it('a session bound to a node: what the node waited for wakes it, and it hears that once', async () => {
+  it.each([
+    ['sleeps', false],
+    ['is being unloaded', true],
+  ])('a session bound to a node, when what the node waited for is done and it %s: it is woken, and hears that once', async (_, holdTeardown) => {
     let pull: Record<string, unknown> = { state: 'open' }, asked: Promise<void> = Promise.resolve(), answer: () => void = () => {}
     const real = globalThis.fetch
     vi.stubEnv('GITHUB_TOKEN', 'test-token')
@@ -947,13 +1051,12 @@ describe('any session that joined sleeps, and is woken by what comes for it (#99
       // The host checks again when it starts; by the time GitHub answers, the session sleeps.
       pull = { state: 'closed', pull_request: { merged_at: new Date().toISOString() } }
       asked = new Promise(resolve => { answer = resolve })
-      m = await mount(keyed, { pair: true, home: m.home })
-      // Loaded again, it gets the node's sections, and with them any news the node still owes.
-      const part = () => () => {}
-      Object.assign(m.X.ctx, { get: (name: string) => name === 'systemPrompt' ? { section: part, context: part, variable: part } : undefined })
+      m = await mount(keyed, { pair: true, home: m.home, holdTeardown })
       m.idle(m.X)
-      await m.gone(m.X)
+      if (holdTeardown) await vi.waitFor(() => { expect(m.tearingDown()).toBe(true) }, { timeout: 5_000 }); else await m.gone(m.X)
       answer()
+      await wait(200)
+      m.finishTeardown()
       await vi.waitFor(() => { expect(heard(m.X, '[节点复盘] o/r#172 已合并')).toHaveLength(1) }, { timeout: 5_000 })
       await wait(200)
       expect([m.resumed, heard(m.X, '[节点复盘]').length, heard(m.Y, '[节点复盘]')]).toEqual([[X_ID], 1, []])

@@ -292,7 +292,12 @@ export function registerBuilderFace(server: WebServer, d: BuilderFaceDeps): void
       const requests = d.requests
       /** @param awake - the builder this speaks to was loaded for it. */
       const act = (body: Record<string, unknown>, awake = requests.awaken === undefined): void => {
-        const wake = (builder: string): void => { requests.awaken!(builder).then(() => { act(body, true) }).catch(failed) }
+        const wake = (builder: string): void => {
+          requests.awaken!(builder).then(() => {
+            // Said before the audit line: that is for what was accepted.
+            if (requests.isBuilder(builder) && requests.statusOf(builder) === 'offline') refuse(409, 'not-live', 'builder session is not loaded'); else act(body, true)
+          }).catch(failed)
+        }
         const fields = (body ?? {}) as Record<string, unknown>
         // #903 (903-1a): the door admits a scoped delegate holding any builder write; the body says which write this is, and the
         // scope must carry exactly that one. An action the face does not serve ends at the 400 below. An unscoped legacy delegate

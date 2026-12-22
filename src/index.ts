@@ -245,6 +245,7 @@ import { NodeOps, ownPackageRoot } from './superagent/host/node-ops.ts'
 import {registerReceiptCapacityFace} from './faces/receipt-capacity.ts'
 import { SidebarSends } from './sidebar-sends.ts'
 import { KeptWords, type KeptWord } from './kept-words.ts'
+import { SessionFile } from './session-file.ts'
 import { PI_PLATFORM, piDeliverable, piSeatAdmission } from './superagent/platforms/pi.ts'
 import { cancelAgentTurn, memberTurnFrom, personMessageFrom, selectSessionModel, stageCardFiles } from './superagent/session-reads.ts'
 import { createFileTools, isSameHostFileTarget } from './tools/files.ts'
@@ -1420,7 +1421,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     return reached + asleep.length
   } })
   nodeTasks.schedule(ctx)
-  const nodeBinder = createNodeBinder({ store: nodeStore, bindings: nodeBindings, logger, joined: id => joinedSessions.has(id), joinedList: () => joinedSessions.list(), archived: id => archivedSessionFilter()?.(id) === true, live: id => liveRoots.get(id), tasksText: node => nodeTasks.render(node), pendingReminders: node => nodeTasks.takePending(node).map(settledReminder), selfUpdate: { store: nodeStore, queue: nodeReviews, taint: nodeTaint, events: agent => sessionEventsOf(agent as Agent), localSession: id => liveRoots.has(id) || joinedSessions.has(id), journal: actionJournal, sessionChain: (agent, session) => sessionJournalChainOf(agent, session) } })
+  const nodeBinder = createNodeBinder({ store: nodeStore, bindings: nodeBindings, logger, joined: id => joinedSessions.has(id), joinedList: () => joinedSessions.list(), archived: id => archivedSessionFilter()?.(id) === true, live: id => unloading.has(id) ? undefined : liveRoots.get(id), tasksText: node => nodeTasks.render(node), pendingReminders: node => nodeTasks.takePending(node).map(settledReminder), selfUpdate: { store: nodeStore, queue: nodeReviews, taint: nodeTaint, events: agent => sessionEventsOf(agent as Agent), localSession: id => liveRoots.has(id) || joinedSessions.has(id), journal: actionJournal, sessionChain: (agent, session) => sessionJournalChainOf(agent, session) } })
   // No boot reconcile: a joined.json that failed to parse reads as empty, and ending every binding on that
   // reading would destroy them (the 3081 lesson). A stale row is harmless — mount checks joined itself.
   ctx.effect(() => joinedSessions.onChange(() => { nodeBinder.reconcile() }), 'a2a: node bindings follow join')
@@ -2026,9 +2027,14 @@ export function apply(ctx: Context, bootConfig: Config): void {
    * the team counts it as loaded, since a card for it wakes it. Loading it again clears the mark.
    *
    * What each showed when it was unloaded stays with the mark: its name, preset and folder can be read from a loaded
-   * session only, and the router and the board go on naming it.
+   * session only, and the router and the board go on naming it. A host that is started again still has the marks, so it
+   * does not load everybody again; what a session said last is in memory only.
    */
-  const idleReleased = new Map<string, Asleep>()
+  const idleReleased = new SessionFile<Asleep>({
+    path: join(home, 'a2a', 'asleep.json'), what: 'who sleeps', warn: message => { logger.warn(message) },
+    write: ({ recent: _recent, ...shown }) => shown,
+  })
+  if (!idleUnloadEnabled(config.superagentIdleUnload)) for (const id of idleReleased.keys()) idleReleased.delete(id)
   const asleepOf = (id: string): Asleep | undefined => {
     const asleep = idleReleased.get(id)
     return asleep === undefined || ownerSeatNames[id] === undefined ? asleep : { ...asleep, name: ownerSeatNames[id] }
@@ -2387,6 +2393,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     })
     for (const agent of liveRootAgents(ctx.get('agents'))) {
       liveRoots.set(String(agent.id), agent)
+      idleReleased.delete(String(agent.id))
       if (joinedSessions.has(String(agent.id))) mountSessionNode(agent)
       nodeBinder.mount(agent, { atFrozen: true })
     }
@@ -2652,7 +2659,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
             return
           }
           while (index < ids.length
-            && (liveRoots.has(ids[index]!) || !joinedSessions.has(ids[index]!) || archivedSessionFilter()?.(ids[index]!) === true)) index += 1
+            && (liveRoots.has(ids[index]!) || idleReleased.has(ids[index]!) || !joinedSessions.has(ids[index]!) || archivedSessionFilter()?.(ids[index]!) === true)) index += 1
           if (index >= ids.length) {
             prewarmStatus.state = 'done'
             return
@@ -2915,8 +2922,9 @@ export function apply(ctx: Context, bootConfig: Config): void {
         },
         log: message => logger.info('a2a: %s', message),
       })
-      // A session told something while it was being unloaded, or whose wake was refused, is asked awake again.
-      for (const id of kept.sessions()) sayKept(id)
+      // A session told something while it was being unloaded, or whose wake was refused, is asked awake again; one that left
+      // the network hears nothing later. A joined.json that cannot be read says nothing of who left.
+      for (const id of kept.sessions()) if (joinedCorruptHold || joinedSessions.has(id)) sayKept(id); else kept.take(id)
     }
     const cachedMemberSessionResetRead = createCachedMemberSessionResetReader(() => collectMemberSessionResetReading({
       enabled: config.superagentMemberSessionResetEnabled === true, logMiB: config.superagentMemberSessionResetLogMiB ?? 0, maxAgeHours: config.superagentMemberSessionResetMaxAgeHours ?? 0,

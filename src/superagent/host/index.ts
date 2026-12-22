@@ -4471,9 +4471,10 @@ export class SuperagentHost {
       if (mode === 'trigger') entry.triggerAt = now
     }
     // #902 review (#910 B2): the wake is reported as it went — sent, the target not live here, or failed — never assumed.
+    // Only who casts now is told that it did not go and may cast again: what a release says is kept for a seat that sleeps.
     let wakeResult: 'none' | 'sent' | 'not-live' | 'failed' = 'none'
     if (wake) {
-      try { wakeResult = this.d.deliverToSession(target, '[superagent card] 团队观察者投来一张卡，会在你下一步看到；它不是新的指令，不授予任何权限。', undefined, { again: true }) ? 'sent' : 'not-live' } catch { wakeResult = 'failed' }
+      try { wakeResult = this.d.deliverToSession(target, '[superagent card] 团队观察者投来一张卡，会在你下一步看到；它不是新的指令，不授予任何权限。', undefined, { again: release === undefined }) ? 'sent' : 'not-live' } catch { wakeResult = 'failed' }
     }
     limits[target] = entry
     const recorded = this.saveCastLimits(limits)

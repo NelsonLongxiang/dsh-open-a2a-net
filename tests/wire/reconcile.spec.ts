@@ -268,6 +268,32 @@ describe('F8 desired-state reconciliation', () => {
     await ctx.fiber.dispose()
   })
 
+  it.each([
+    ['the prewarm at boot', { wakeJoinedOnBoot: true, wakeBootStaggerMs: 5, wakeReconcile: false }],
+    ['the reconciler', {}],
+  ])('#990: %s leaves a session asleep that slept when the host went down', async (_, loads) => {
+    const home = tmpHome(), sleeper = 'session-2-0000-0000-0000-000000000000'
+    writeIntents(home, [sleeper, 'agent-1'])
+    writeFileSync(join(home, 'a2a', 'asleep.json'), JSON.stringify({ [sleeper]: { since: 1, name: 'router' } }))
+    const { ctx, port } = await mountStack()
+    const resolved: string[] = []
+    ctx.provide('sessionController', {
+      resolveAgent: async (id: unknown) => {
+        resolved.push(String(id))
+        const agent = { id, session: { events: [] }, steer: vi.fn() } as unknown as Agent
+        ;(ctx.get('agents') as unknown as FakeAgentsService).agent = agent
+        ctx.emit('agent/created', { agent })
+        return { agent }
+      },
+    } as never)
+    apply(ctx, makeConfig({ dshHome: home, superagent: true, ...loads }))
+    await vi.waitFor(() => { expect(resolved).toEqual(['agent-1']) }, { timeout: 5_000 })
+    await new Promise(resolve => setTimeout(resolve, 300))
+    expect(resolved).toEqual(['agent-1'])
+    expect((await getState(port())).sessions).toContainEqual(expect.objectContaining({ id: sleeper, name: 'router', live: false, asleepSince: 1 }))
+    await ctx.fiber.dispose()
+  })
+
   it('a wake face without resolveAgent is no face at all: prewarm skips honestly and the reconciler stays off', async () => {
     const home = tmpHome()
     writeIntents(home, ['agent-1', 'session-2-0000-0000-0000-000000000000'])

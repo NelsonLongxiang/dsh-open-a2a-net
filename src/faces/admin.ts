@@ -126,7 +126,7 @@ export interface AdminFaceDeps extends Pick<CanvasNotifyDeps, 'verifyOriginClaim
   readonly mountSessionNode: (agent: Agent) => void
   readonly coldJoinedIds: () => Promise<Set<string>>
   /** #990: a session unloaded for being idle: since when, and what it showed. The work or the message that comes for it wakes it. */
-  readonly asleepOf?: (id: string) => Asleep | undefined
+  readonly asleepOf?: (id: string) => Pick<Asleep, 'since' | 'name' | 'workspace' | 'preset'> | undefined
   /** #990: why the last idle sweep left a loaded member loaded; undefined for a session it does not look at. */
   readonly awakeWhyOf?: (id: string) => readonly string[] | undefined
   /** #990: a page holds these sessions open. */
@@ -346,12 +346,11 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
           // transient; the 3081 wake defect came from deleting them), so
           // the join surface must skip them here instead.
           if (!persisted.has(id) || isArchived?.(id) === true) continue
-          const { since, ...shown } = d.asleepOf?.(id) ?? {}
+          const asleep = d.asleepOf?.(id)
           sessions.push({
             id,
             label: `${session}-${id8(id)}`,
-            ...shown,
-            ...(since !== undefined ? { asleepSince: since } : {}),
+            ...(asleep !== undefined ? { name: asleep.name, workspace: asleep.workspace, preset: asleep.preset, asleepSince: asleep.since } : {}),
             ...(d.ownerSeatNames[id] !== undefined ? { name: d.ownerSeatNames[id], seatName: d.ownerSeatNames[id] } : {}),
             team: `${config.team}/${id8(id)}`,
             memberRef: `${config.team}/${id8(id)}@${d.ownCanvasFingerprint}`,

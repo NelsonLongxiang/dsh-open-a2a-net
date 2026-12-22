@@ -152,11 +152,15 @@ describe('/__dsh_a2a/superagent/builder (#903 S2 requests, answers, threads)', (
   let events: unknown[] = []
   let reqFile = ''
   let wake: () => Promise<void> = async () => {}
+  let status: 'idle' | 'offline' = 'idle'
+  let builders: string[] = []
   let warned: string[] = []
 
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), 'builder-face-s2-'))
     wake = async () => {}
+    status = 'idle'
+    builders = ['b1']
     warned = []
     reqFile = join(dir, 'builder-requests.json')
     const store = join(dir, 'owner-delegates.json')
@@ -178,7 +182,7 @@ describe('/__dsh_a2a/superagent/builder (#903 S2 requests, answers, threads)', (
       roster: () => [{ id: 'b1', live: true, joined: true }],
       requests: {
         store: reqStore,
-        isBuilder: s => s === 'b1',
+        isBuilder: s => builders.includes(s),
         awaken: async () => { await wake() },
         deliver: (session, message) => {
           delivered.push({ session, message })
@@ -186,7 +190,7 @@ describe('/__dsh_a2a/superagent/builder (#903 S2 requests, answers, threads)', (
           return { ok: true }
         },
         eventsOf: s => (s === 'b1' ? events : []),
-        statusOf: s => (s === 'b1' ? 'idle' : 'offline'),
+        statusOf: s => (s === 'b1' ? status : 'offline'),
       },
     })
   })
@@ -259,6 +263,21 @@ describe('/__dsh_a2a/superagent/builder (#903 S2 requests, answers, threads)', (
     ]) expect(out).toMatchObject({ status: 500, body: { ok: false, code: 'internal-error', error: 'internal error', next: expect.any(String) } })
     expect(delivered).toEqual([])
     expect(warned).toEqual(Array.from({ length: 3 }, () => 'Error: its log cannot be read'))
+  })
+
+  it('tells the owner of a builder that could not be loaded, and audits nothing for it', async () => {
+    const auth = { [OWNER_DELEGATE_HEADER]: token }
+    const { id } = (await call('POST', '/__dsh_a2a/superagent/builder', auth, { action: 'request', builder: 'b1', scene: 'onboard-qa', text: 'Draft a QA team blueprint' })).body
+    const audited = readFileSync(join(dir, 'audit.jsonl'), 'utf8')
+    delivered = []
+    status = 'offline'
+    for (const body of [{ action: 'request', builder: 'b1', scene: 'onboard-qa', text: 'And one more seat' }, { action: 'answer', id, text: 'Two seats' }]) {
+      expect(await call('POST', '/__dsh_a2a/superagent/builder', auth, body)).toMatchObject({ status: 409, body: { ok: false, code: 'not-live', next: expect.any(String) } })
+    }
+    // One that is no builder any longer is refused as such.
+    builders = []
+    expect(await call('POST', '/__dsh_a2a/superagent/builder', auth, { action: 'answer', id, text: 'Two seats' })).toMatchObject({ status: 409, body: { ok: false, code: 'not-builder' } })
+    expect([delivered, readFileSync(join(dir, 'audit.jsonl'), 'utf8')]).toEqual([[], audited])
   })
 
   it('validates method, auth, action, builder target, plan format, and unknown thread id', async () => {
