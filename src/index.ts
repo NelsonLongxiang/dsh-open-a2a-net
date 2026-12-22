@@ -2160,10 +2160,10 @@ export function apply(ctx: Context, bootConfig: Config): void {
    * The sessions here, by handle, that can take what a team is sent: the one it names, a canvas's members besides the sender
    * (`skipId`), or for the process team the one {@link liveAgent} names, unless that is the sender. Issue #41: the sender's
    * own slot never makes a canvas local, or the message would come home to it. Each member is joined and not archived; one
-   * that is not loaded is woken for it, unless it is never to be woken. Undefined for a CLI on deposit: it takes what it is
-   * sent itself.
+   * that is not loaded is woken for it, unless it is never to be woken (`all` names that one too). Undefined for a CLI on
+   * deposit: it takes what it is sent itself.
    */
-  function takersOf(team: string, skipId?: string): ReadonlySet<string> | undefined {
+  function takersOf(team: string, skipId?: string, all = false): ReadonlySet<string> | undefined {
     if (cliDeposits.get(teamMailboxOf(team) ?? team) !== undefined) return undefined
     if (team === config.team) {
       const live = liveAgent()
@@ -2175,7 +2175,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     const canvas = parseCanvasTeamName(team), isArchived = archivedSessionFilter()
     const handle = (id: string): string => `${config.team}/${id8(id)}`
     const ids = canvas === undefined ? joinedSessions.list().filter(id => handle(id) === team) : canvasLocalMembersOf(canvas, true).filter(id => id !== skipId && joinedSessions.has(id))
-    return new Set(ids.filter(id => isArchived?.(id) !== true && !(notLoaded(id) && isWakeExcludedSession(id, config.wakeExcludeSessions))).map(handle))
+    return new Set(ids.filter(id => isArchived?.(id) !== true && (all || !notLoaded(id) || !isWakeExcludedSession(id, config.wakeExcludeSessions))).map(handle))
   }
 
   /**
@@ -4555,7 +4555,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       return routeIntoAgentFor(agent, team, message, caller, taskId, proofClause, buildHeader, localFrom, onSteered, callerKey)
     }
     // Wake-on-route: a cold joined team materializes on demand, then steers.
-    const wake = wakeColdTeam(team)
+    const wake = wakeColdTeam(team, localFrom)
     if (wake.kind === 'flight') {
       return wake.flight.then(
         agent => routeIntoAgentFor(agent, team, message, caller, taskId, proofClause, buildHeader, localFrom, onSteered, callerKey),
@@ -6201,6 +6201,10 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
    * by task id and taken (deleted) by whoever dispatched.
    */
   const localBirths = new Map<string, OutboundBirth>()
+  /** The session here that a message went into, as its delivery was recorded. A damaged ledger names none. */
+  const wentInto = (taskId: string): string | undefined => {
+    try { return taskLedger.deliveryFor(taskId)?.sessionId } catch { return undefined }
+  }
   const localBirthOf = (team: string, callerSession: string | undefined, receiptTarget: string | undefined, deliveredTo: string, receiverSessionId: string): OutboundBirth => {
     const admission = localCandidateAdmission(admissionRecords, callerSession, team)
     const caller = callerSession ?? session
@@ -6752,8 +6756,8 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
         if (outcome.ok) {
           // gh#141: a receipt owes no receipt — booking it would strand a row nothing settles.
           if (!routedReceipt) trackOwedTask(taskId, args.team, 'local', outcome, callbackAddress, briefOf(args.message), sender, localBirth)
-          // gh#198: host-built delivery notes, or a reply from a clean local session (resolved as routeIntoAgent does), are this host's alone.
-          return ((outcome.bridge === undefined && (outcome.task_status === 'TASK_STATE_DELIVERED' || outcome.task_status === 'TASK_STATE_ABORTED_WAIT' || (t => t !== undefined && nodeTaint.of(String(t.id)) === '')(resolveAgentForTeam(args.team) ?? canvasLiveAgent(parseCanvasTeamName(args.team))))) ? localRoute(outcome) : outcome) as unknown as Record<string, JsonValue>
+          // gh#198: host-built delivery notes, or a reply from a clean local session (the one that took the message), are this host's alone.
+          return ((outcome.bridge === undefined && (outcome.task_status === 'TASK_STATE_DELIVERED' || outcome.task_status === 'TASK_STATE_ABORTED_WAIT' || (id => id !== undefined && nodeTaint.of(id) === '')(wentInto(taskId)))) ? localRoute(outcome) : outcome) as unknown as Record<string, JsonValue>
         }
         if(outcome.acceptance==='unknown'){retainDispatch=true;return localRoute(outcome) as unknown as Record<string,JsonValue>}
         if (outcome.refusal) capacityRefusals.push(outcome.refusal)
@@ -6882,7 +6886,8 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
     // passes none and never exempts.
     const callerNodeId = originAgentId
     const takers = takersOf(team, callerNodeId)
-    const teamIsLocal = team === config.team || takers === undefined || takers.size > 0
+    // One never to be woken takes nothing, but its canvas is this host's to answer: with that reason.
+    const teamIsLocal = team === config.team || takers === undefined || takers.size > 0 || takersOf(team, callerNodeId, true)!.size > 0
       // #1291: an archived session, or a canvas whose only local member is archived, is still this host's to answer, with the archive remedy.
       || joinedSessions.list().some(id => `${config.team}/${id8(id)}` === team)
       || (canvasName !== undefined && runsArchived(team, callerNodeId))

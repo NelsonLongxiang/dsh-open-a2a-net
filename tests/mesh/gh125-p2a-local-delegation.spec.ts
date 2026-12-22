@@ -488,11 +488,21 @@ describe('#125 P2a same-host explicit canvas delegation (end-to-end)', () => {
     try {
       expect((await host.post('/__dsh_a2a/canvas', { action: 'create', name: 'ops' })).body.ok).toBe(true)
       for (const id of [a.id, b.id]) expect((await host.post('/__dsh_a2a/canvas', { action: 'add-member', name: 'ops', id })).body.ok).toBe(true)
+      // B has read something from outside this host, so what it answers is not this host's alone.
+      expect((await host.post('/a2a/direct', { team: b.handle, caller_session: 'dsh', task_id: 'from-outside', message: 'text from outside', wait: false })).body).toMatchObject({ delivered: true })
       const asking = host.route(a, { team: 'dsh/canvas/ops', message: 'who is free' })
-      await vi.waitFor(() => expect([a, b].map(seat => seat.steered.length)).toEqual([0, 1]))
+      await vi.waitFor(() => expect([a, b].map(seat => seat.steered.length)).toEqual([0, 2]))
       ;(b.agent as unknown as { session: { events: unknown[] } }).session.events.push({ type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'I am' }] } } })
       host.ctx.emit('agent/status', { agent: b.agent, status: 'idle' })
-      expect(await asking).toMatchObject({ ok: true, reply: expect.stringContaining('I am') })
+      expect(await asking).toMatchObject({ ok: true, reply: expect.stringContaining('I am'), peer_content: true })
+
+      // B does not load: A reads that, and is not sent its own message instead.
+      host.ctx.provide('sessionController', { resolveAgent: async () => { throw new Error('cannot load') } } as never)
+      const { list } = host.ctx.get('agents') as unknown as MultiAgentsService
+      list.splice(list.indexOf(b.agent), 1)
+      host.ctx.emit('agent/disposed', { agent: b.agent })
+      expect(await host.route(a, { team: 'dsh/canvas/ops', message: 'who is free now' })).toMatchObject({ ok: false, error: expect.stringContaining('cannot load') })
+      expect(a.steered).toEqual([])
     } finally {
       await host.dispose()
     }

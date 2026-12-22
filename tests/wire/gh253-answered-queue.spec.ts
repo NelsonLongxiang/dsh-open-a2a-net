@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { generateKeyPairSync } from 'node:crypto'
-import { writeFileSync } from 'node:fs'
+import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { SessionId } from '@deepseek-ai/dsh-session'
@@ -110,6 +110,10 @@ describe('#253 answered work is not queued, but remains owed', () => {
     n.ctx.emit('agent/disposed', { agent })
     expect((await dispatch('never-woken')).error).toContain('is excluded from automatic/route wake')
     expect((await inbound('taken-too', OPS)).delivered).toBe(true)
+    // One who asks a canvas with nobody else on it reads the reason as well.
+    await post(n, '/__dsh_a2a/canvas', { action: 'create', name: 'two' })
+    for (const id of [ID, String(third.id)]) await post(n, '/__dsh_a2a/canvas', { action: 'add-member', name: 'two', id })
+    expect((await route(n, third, 'dsh/canvas/two')).error).toContain('is excluded from automatic/route wake')
   })
   it('#224: the process team has the queue of the session that takes what it is sent, and none for what that one sends', async () => {
     const { n, agent } = await setup({ teamScope: false })
@@ -128,6 +132,14 @@ describe('#253 answered work is not queued, but remains owed', () => {
     const next = await another(n, agent, [])
     n.agents.roots = () => [next]
     expect((await inbound('for-the-next')).delivered).toBe(true)
+  })
+  it('gh#198: with a damaged ledger a receipt still reaches a mailbox here, and reads as sent', async () => {
+    const home = tmpHome()
+    mkdirSync(join(home, 'a2a'), { recursive: true })
+    writeFileSync(join(home, 'a2a', 'tasks.json'), JSON.stringify({ tasks: [], archived: [], taskDeliveries: 'damaged' }))
+    const { n, agent } = await setup({ teamScope: false, home })
+    const sent = await n.ctx.tools.get('a2a_route')!.execute({ team: CLI, message: '[A2A receipt] task some-task done' }, runContext(agent))
+    expect(sent).toMatchObject({ ok: true, receipt: 'mailbox' })
   })
   it('#282 S1: a full member that is not loaded is not loaded to be asked', async () => {
     const { n, agent, dispatch } = await setup({ teamScope: false })
