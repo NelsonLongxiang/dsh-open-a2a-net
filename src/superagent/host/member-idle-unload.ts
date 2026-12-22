@@ -17,8 +17,6 @@
  */
 export const IDLE_UNLOAD_SWITCH = 'superagentIdleUnload'
 export const IDLE_UNLOAD_ENV = 'DSH_SUPERAGENT_IDLE_UNLOAD'
-export const DEFAULT_IDLE_UNLOAD_HOURS = 4
-export const IDLE_UNLOAD_MAX_HOURS = 168
 export const IDLE_UNLOAD_SWEEP_INTERVAL_MS = 5 * 60 * 1000
 /** Upper bound on the resume owed to a wake that waited through a release; a slower one is left to that waiter's own retry. */
 export const IDLE_UNLOAD_RESUME_TIMEOUT_MS = 30 * 1000
@@ -31,7 +29,16 @@ export interface Asleep {
   readonly name?: string | undefined
   readonly preset?: string | undefined
   readonly workspace?: string | undefined
+  readonly title?: SessionTitle | undefined
+  /** The tools it saw: some are registered on a session alone, and count as registered on this host while it sleeps. */
+  readonly tools?: readonly string[] | undefined
+  /** Its newest turns and how the last one ended: its team's observer reads them without loading it. */
+  readonly recent?: import('../../session-transcript.ts').RecentTranscriptProjection | undefined
+  readonly stopReason?: string | undefined
 }
+
+/** A session's title in the host's list, when it has one, and whether a person set it. */
+export interface SessionTitle { readonly title?: string; readonly pinned: boolean }
 
 export type IdleGoalPhase = 'none' | 'active' | 'paused' | 'blocked' | 'complete' | 'unknown'
 
@@ -55,7 +62,8 @@ export interface IdleUnloadMember {
   readonly armedRelease: boolean
   /** Whether a page holds the member open: on the hosts in use such a page cannot write to it again once it was unloaded. */
   readonly openInPage: boolean
-  readonly goalPhase: IdleGoalPhase
+  /** Whether the host goes on with the session's goal by itself; `undefined` when that cannot be read. */
+  readonly goalRunning: boolean | undefined
   /**
    * #1488: why the plugin's wake guard would refuse to load the member again whatever memory does (it is in
    * `wakeExcludeSessions`, or its log is over `wakeMaxLogMiB` under a policy that refuses a route wake). Such a member
@@ -68,13 +76,6 @@ export interface IdleUnloadMember {
 export function idleUnloadEnabled(configFlag: boolean | undefined, env: string | undefined = process.env[IDLE_UNLOAD_ENV]): boolean {
   if (env === '0' || env === 'false' || env === 'off') return false
   return configFlag !== false
-}
-
-/** Undefined means misconfigured: the sweep must not unload anyone. */
-export function idleUnloadThresholdMs(hours: number | undefined): number | undefined {
-  const value = hours === undefined ? DEFAULT_IDLE_UNLOAD_HOURS : hours
-  if (!Number.isInteger(value) || value < 1 || value > IDLE_UNLOAD_MAX_HOURS) return undefined
-  return value * 60 * 60 * 1000
 }
 
 /** Last activity is the newest event's own timestamp. Missing time fails closed; creation age is not idle time. */
@@ -112,8 +113,8 @@ export function unloadBlockers(member: IdleUnloadMember, nowMs: number, threshol
   if (member.openInPage) blocked.push('open-in-page')
   if (member.unsettledTasks === true) blocked.push('unsettled-tasks')
   else if (member.unsettledTasks !== false) blocked.push('tasks-unknown')
-  if (member.goalPhase === 'active' || member.goalPhase === 'paused' || member.goalPhase === 'blocked') blocked.push('goal-' + member.goalPhase)
-  else if (member.goalPhase !== 'none' && member.goalPhase !== 'complete') blocked.push('goal-unknown')
+  if (member.goalRunning === true) blocked.push('goal-active')
+  else if (member.goalRunning !== false) blocked.push('goal-unknown')
   if (member.wakeRefusal !== undefined) blocked.push('wake-' + member.wakeRefusal)
   return blocked
 }
@@ -309,44 +310,48 @@ export async function resumeReleasedMember<T>(face: ResumeFace<T> | undefined, i
 
 export interface IdleUnloadSweepDeps {
   readonly enabled: () => boolean
-  readonly thresholdMs: () => number | undefined
+  readonly thresholdMs: number
   readonly nowMs?: () => number
   readonly members: () => readonly IdleUnloadMember[]
   readonly release: (sessionId: string) => Promise<{ ok: boolean; reason?: string }>
-  /** Told why this sweep leaves each loaded member loaded, by session: no reason for one a later sweep unloads. */
+  /** Told why each loaded session stays loaded, by session, whenever the sweep has read them: no reason for one whose turn is next. */
   readonly awake?: (why: ReadonlyMap<string, readonly string[]>) => void
   readonly log?: (message: string) => void
 }
 
-/** Release at most one eligible member. Any probe uncertainty is a skip, not a release. */
+/**
+ * Release every session that is due, one after another and each once. All are read again before each release: one takes
+ * a while, and what came meanwhile counts. Any probe uncertainty is a skip, not a release.
+ */
 export async function runIdleUnloadSweep(deps: IdleUnloadSweepDeps): Promise<{ unloaded: readonly string[] }> {
-  if (!deps.enabled()) return { unloaded: [] }
-  const thresholdMs = deps.thresholdMs()
-  if (thresholdMs === undefined) return { unloaded: [] }
-  const nowMs = (deps.nowMs ?? Date.now)()
-  let members: readonly IdleUnloadMember[]
-  try { members = deps.members() } catch (error) {
-    // What the last sweep read says nothing any more.
-    deps.awake?.(new Map())
-    deps.log?.('idle unload could not read the sessions: ' + String(error))
-    return { unloaded: [] }
-  }
-  const why = new Map<string, readonly string[]>()
-  for (const member of members) if (member.loaded) why.set(member.sessionId, unloadBlockers(member, nowMs, thresholdMs))
-  deps.awake?.(why)
-  for (const [id, blockers] of why) {
-    if (blockers.length > 0) continue
-    let result: { ok: boolean; reason?: string }
-    try { result = await deps.release(id) } catch { result = { ok: false, reason: 'failed' } }
-    if (result.ok) {
-      why.delete(id)
-      deps.log?.('idle unload released ' + id)
-      return { unloaded: [id] }
+  const unloaded: string[] = []
+  /** The sessions this sweep tried, with the reason of one that was refused. */
+  const tried = new Map<string, string | undefined>()
+  while (deps.enabled()) {
+    let members: readonly IdleUnloadMember[]
+    try { members = deps.members() } catch (error) {
+      // What was read before says nothing any more.
+      deps.awake?.(new Map())
+      deps.log?.('idle unload could not read the sessions: ' + String(error))
+      break
     }
-    why.set(id, ['release-' + (result.reason ?? 'refused')])
-    deps.log?.('idle unload refused ' + id)
+    const nowMs = (deps.nowMs ?? Date.now)()
+    const why = new Map<string, readonly string[]>()
+    for (const member of members) {
+      if (!member.loaded) continue
+      const blockers = unloadBlockers(member, nowMs, deps.thresholdMs), refused = tried.get(member.sessionId)
+      why.set(member.sessionId, blockers.length === 0 && refused !== undefined ? ['release-' + refused] : blockers)
+    }
+    deps.awake?.(why)
+    const next = [...why].find(([id, blockers]) => blockers.length === 0 && !tried.has(id))?.[0]
+    if (next === undefined) break
+    let result: { ok: boolean; reason?: string }
+    try { result = await deps.release(next) } catch { result = { ok: false, reason: 'failed' } }
+    tried.set(next, result.ok ? undefined : result.reason ?? 'refused')
+    if (result.ok) unloaded.push(next)
+    deps.log?.(`idle unload ${result.ok ? 'released' : 'refused'} ${next}`)
   }
-  return { unloaded: [] }
+  return { unloaded }
 }
 
 /** What a team holds for one of its members. */
@@ -404,6 +409,16 @@ export function readGoalPhase(goalsService: unknown, agent: unknown): IdleGoalPh
   } catch { return 'unknown' }
 }
 
+/**
+ * Whether the host goes on with the session's goal by itself, which an unload would end: that a goal is armed is kept in
+ * memory only. The goal and its phase are in the session's log, so one that waits for somebody holds nothing.
+ */
+export function readGoalRunning(goalsService: unknown, agent: unknown): boolean | undefined {
+  const phase = readGoalPhase(goalsService, agent)
+  if (phase === 'unknown') return undefined
+  return phase === 'active' && (goalsService as { get(target: unknown): { activation?: unknown } }).get(agent).activation !== 'disarmed'
+}
+
 export function readBusy(agent: unknown): boolean | undefined {
   if (agent == null || typeof agent !== 'object') return undefined
   try {
@@ -438,7 +453,7 @@ export function collectIdleUnloadMembers(deps: IdleUnloadCollectDeps): IdleUnloa
       subagentRunning: deps.subagentRunning(sessionId),
       armedRelease: deps.armedRelease(sessionId),
       openInPage: deps.openInPage(sessionId),
-      goalPhase: loaded ? readGoalPhase(deps.goalsService, agent) : 'unknown',
+      goalRunning: loaded ? readGoalRunning(deps.goalsService, agent) : undefined,
       wakeRefusal: deps.wakeRefusal?.(sessionId),
     }
   })

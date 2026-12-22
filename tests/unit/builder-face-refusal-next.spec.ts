@@ -66,7 +66,7 @@ describe('builderRefusalNext (#282 S1)', () => {
       'view', 'id', 'unavailable', 'no-thread', 'no-blueprint', 'action',
       'builder', 'scene', 'text', 'plan', 'blueprint', 'sha256', 'verdict', 'notes', 'reason',
       'not-builder', 'audit-unavailable', 'not-awaiting', 'hash-mismatch', 'expired', 'stale-rules',
-      'not-requester', 'unknown', 'not-live', 'deliver-failed',
+      'not-requester', 'unknown', 'not-live', 'deliver-failed', 'internal-error',
     ]
     const fallback = builderRefusalNext('some-future-code')
     expect(fallback.length).toBeGreaterThan(10)

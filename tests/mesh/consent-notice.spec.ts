@@ -162,16 +162,23 @@ describe('#852 D-2: the owner\'s decision in the UI reaches the proposing sessio
     } finally { await f.dispose() }
   })
 
-  it('a session that is not running is loaded for the note', async () => {
+  it.each([
+    ['is loaded for the note', true],
+    ['and cannot be loaded hears the note once it is', false],
+  ])('a session that is not running %s', async (_case, loads) => {
     const f = await boot()
     try {
       const proposed = await f.tool('superagent_blueprint_propose', f.builder, proposeOps('s'))
       const agent = f.builder as unknown as Agent
-      f.ctx.provide('sessionController' as never, { resolveAgent: async (id: unknown) => { expect(String(id)).toBe(BUILDER_ID); f.agents.map.set(BUILDER_ID, agent); f.ctx.emit('agent/created', { agent }); return { agent } } } as never)
+      let asked = 0
+      const load = (): void => { f.agents.map.set(BUILDER_ID, agent); f.ctx.emit('agent/created', { agent }) }
+      f.ctx.provide('sessionController' as never, { resolveAgent: async (id: unknown) => { expect(String(id)).toBe(BUILDER_ID); asked++; if (!loads) return { error: { message: 'its log cannot be read' } }; load(); return { agent } } } as never)
       f.agents.map.delete(BUILDER_ID)
       f.ctx.emit('agent/disposed', { agent })
       expect((await f.asOwner('POST', CONSENT, { kind: 'blueprint', proposalId: String(proposed.id), contentHash: String(proposed.consentHash), decision: 'approve' })).status).toBe(200)
-      await vi.waitFor(() => { expect(notices(f)).toHaveLength(1) })
+      await vi.waitFor(() => { expect(asked).toBe(1) })
+      if (!loads) { expect(notices(f)).toEqual([]); load() }
+      await vi.waitFor(() => { expect(notices(f)).toEqual([expect.objectContaining({ source: { kind: 'consent-notice', consentKind: 'blueprint', proposalId: String(proposed.id), decision: 'approve' } })]) })
     } finally { await f.dispose() }
   })
 

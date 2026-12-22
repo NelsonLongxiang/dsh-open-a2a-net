@@ -151,9 +151,13 @@ describe('/__dsh_a2a/superagent/builder (#903 S2 requests, answers, threads)', (
   let delivered: Array<{ session: string; message: UserMessage }> = []
   let events: unknown[] = []
   let reqFile = ''
+  let wake: () => Promise<void> = async () => {}
+  let warned: string[] = []
 
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), 'builder-face-s2-'))
+    wake = async () => {}
+    warned = []
     reqFile = join(dir, 'builder-requests.json')
     const store = join(dir, 'owner-delegates.json')
     delivered = []
@@ -167,7 +171,7 @@ describe('/__dsh_a2a/superagent/builder (#903 S2 requests, answers, threads)', (
     }).token
     const reqStore = new BuilderRequestStore(reqFile, () => at)
     registerBuilderFace({ register: (row: { handler: Handler }) => { handler = row.handler; return () => {} } } as never, {
-      ctx: { effect: (fn: () => unknown) => fn(), get: () => ({ browserPeer: { id: 'owner' }, admit: () => ({ rejection: 401 }) }) } as never,
+      ctx: { effect: (fn: () => unknown) => fn(), get: () => ({ browserPeer: { id: 'owner' }, admit: () => ({ rejection: 401 }) }), logger: () => ({ warn: (_format: string, error: string) => { warned.push(error) } }) } as never,
       controlRoute: fn => fn,
       readJsonBody: (req, _res, use) => { use((req as unknown as { body?: Record<string, unknown> }).body ?? {}) },
       inventory,
@@ -175,6 +179,7 @@ describe('/__dsh_a2a/superagent/builder (#903 S2 requests, answers, threads)', (
       requests: {
         store: reqStore,
         isBuilder: s => s === 'b1',
+        awaken: async () => { await wake() },
         deliver: (session, message) => {
           delivered.push({ session, message })
           events.push({ type: 'user/message', time: at.getTime(), data: message })
@@ -240,6 +245,20 @@ describe('/__dsh_a2a/superagent/builder (#903 S2 requests, answers, threads)', (
     // Persistence across reload
     const reloaded = new BuilderRequestStore(reqFile, () => at)
     expect(reloaded.get(threadId)?.messages).toHaveLength(2)
+  })
+
+  it('answers a request whose builder fails while it is loaded, and logs why', async () => {
+    const auth = { [OWNER_DELEGATE_HEADER]: token }
+    const { id } = (await call('POST', '/__dsh_a2a/superagent/builder', auth, { action: 'request', builder: 'b1', scene: 'onboard-qa', text: 'Draft a QA team blueprint' })).body
+    delivered = []
+    wake = async () => { throw new Error('its log cannot be read') }
+    for (const out of [
+      await call('POST', '/__dsh_a2a/superagent/builder', auth, { action: 'request', builder: 'b1', scene: 'onboard-qa', text: 'And one more seat' }),
+      await call('POST', '/__dsh_a2a/superagent/builder', auth, { action: 'answer', id, text: 'Two seats' }),
+      await call('GET', `/__dsh_a2a/superagent/builder?view=thread&id=${String(id)}`, auth),
+    ]) expect(out).toMatchObject({ status: 500, body: { ok: false, code: 'internal-error', error: 'internal error', next: expect.any(String) } })
+    expect(delivered).toEqual([])
+    expect(warned).toEqual(Array.from({ length: 3 }, () => 'Error: its log cannot be read'))
   })
 
   it('validates method, auth, action, builder target, plan format, and unknown thread id', async () => {

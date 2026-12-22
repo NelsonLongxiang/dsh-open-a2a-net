@@ -255,6 +255,8 @@ export function superagentFaceRefusalNext(code: string): string {
       return 'submit the change through the owner-local route only (source \'owner-local\' or omitted); other sources are refused here'
     case 'not-granted':
       return 'read the waiting decision card again and decide a card that is still live (this one was already decided or is no longer granted)'
+    case 'not-live':
+      return 'open this session in the DSH page of this host, which loads it, then send the same request again'
     case 'not-joined':
       return 'join this session to the A2A network first (the a2a_whoami tool shows the join state), then retry the request'
     case 'not-listed':
@@ -762,14 +764,14 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
       }), label)
     }
     // Design M6: each team answers only for its own members and pinned keys, so the first that does not refuse is the one.
-    const firstTeam = (ask: (team: SuperagentHost) => Record<string, unknown>): Record<string, unknown> => {
+    const firstTeam = async (ask: (team: SuperagentHost) => Record<string, unknown> | Promise<Record<string, unknown>>): Promise<Record<string, unknown>> => {
       let refused: Record<string, unknown> = { ok: false, code: 'not-team', error: 'no team here' }
-      for (const team of superagentTeams!.all()) { refused = ask(team); if (!['not-team', 'not-member'].includes(String(refused.code))) return refused }
+      for (const team of superagentTeams!.all()) { refused = await ask(team); if (!['not-team', 'not-member'].includes(String(refused.code))) return refused }
       return refused
     }
-    signedFace('/a2a/superagent-member', (body, claim) => {
+    signedFace('/a2a/superagent-member', async (body, claim) => {
       if (typeof body.op !== 'string' || !body.op.startsWith('peer-channel-')) return firstTeam(team => team.assignedWork(body.op, body.member, claim.key, body.text, body.run, body.ticket))
-      const result = firstTeam(team => team.peerMemberDelivery(body.op, body.member, claim.key, body.team, body.message))
+      const result = await firstTeam(team => team.peerMemberDelivery(body.op, body.member, claim.key, body.team, body.message))
       if (body.op !== 'peer-channel-status' || result.ok !== true) return result
       const query = readPeerStatusQuery(body.message)
       if (query === undefined || typeof body.team !== 'string' || typeof body.member !== 'string' || typeof result.status !== 'string' || d.signPeerStatus === undefined) return { ok: false, code: 'unavailable' }
@@ -1170,6 +1172,7 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
             void (async () => {
               await d.awaken?.(from)
               const agent = sessionNodes.get(from)
+              if (agent === undefined && joinedSessions.has(from)) { send(200, { ok: false, code: 'not-live', error: 'this session is not loaded, and loading it failed: open it, then send again' }); return }
               if (agent === undefined) { send(200, { ok: false, code: 'not-joined', error: 'join this session to the A2A network first: a request to another instance is sent as this session' }); return }
               const out = await routeTrunk({ team: address, message: text, async: true }, agent, new AbortController().signal)
               const sender = sessionTeamOf(agent)

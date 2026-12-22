@@ -43,6 +43,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { apply, type Config } from '../../src/index.ts'
 import { signOriginClaim } from '../../src/origin-claim.ts'
+import { REMINDER_MIN_MS, REMINDER_WARNING_MS } from '../../src/reconciliation-state.ts'
 import { mkdtempSync } from '../temp-dirs.ts'
 import { templatesQueue } from '../templates-queue.ts'
 import { envelopeFor } from '../wire/envelope.ts'
@@ -70,7 +71,7 @@ function makeAgent(id: string, name: string): TestAgent {
         ? ((payload as { content: Array<{ text?: string }> }).content.map(b => b.text ?? '').join(''))
         : String(payload)
       agent.steered.push(text)
-      agent.session.events.push({ type: 'user/message', time: Date.now(), data: { content: [{ type: 'text', text }] } })
+      agent.session.events.push({ type: 'user/message', time: Date.now(), data: typeof payload === 'string' ? { content: [{ type: 'text', text }] } : payload })
       if (agent.mute !== true) agent.session.events.push({ type: 'assistant/message', time: Date.now(), data: { message: { content: [{ type: 'text', text: `noted by ${name}` }] } } })
       agent.host?.emit('agent/status', { agent: agent as unknown as Agent, status: 'idle' })
     },
@@ -86,12 +87,18 @@ interface MountOptions {
   logBytes?: number; holdTeardown?: boolean; second?: 'loaded' | 'unloadable'; holdWake?: boolean; nativeTools?: boolean
   /** The team has an observer. */
   observer?: boolean
-  /** Two sessions outside the team, X and Y in this order, share the canvas `pair`. */
+  /** Two sessions outside the team, X and Y in this order, share the canvas `pair`. Where sessions have presets, X is a team builder. */
   pair?: boolean
+  /** O is outside the team too, and first on that canvas. */
+  first?: boolean
+  /** The folder of a host that ran before: it is started again. */
+  home?: string
+  /** What the host has stored; every session, when it is left out. */
+  stored?: string[]
 }
 
 async function mount(extra: Partial<Config>, opts: MountOptions = {}) {
-  const home = mkdtempSync(join(tmpdir(), 'sa-idle-unload-'))
+  const home = opts.home ?? mkdtempSync(join(tmpdir(), 'sa-idle-unload-'))
   if (opts.logBytes !== undefined) {
     // The member's session log as the host keeps it; only its size is read (a sparse file).
     const dir = join(home, 'sessions', '2026-12', M_ID)
@@ -104,8 +111,11 @@ async function mount(extra: Partial<Config>, opts: MountOptions = {}) {
     await c.plugin(MockGuiConnection)
     // A card waits for the member all the while: it is kept until the member's next step, so it holds nothing up.
     c.provide('promptTemplates' as never, templatesQueue([M_ID]) as never)
-    c.provide('sessionTitle' as never, { get: (session: { title: string }) => ({ title: session.title, source: { kind: 'generated' } }) } as never)
-    c.provide('sessionPersistence' as never, { list: async () => [R_ID, M_ID, N_ID, O_ID, X_ID, Y_ID].map(id => ({ header: { id: SessionId(id) } })) } as never)
+    c.provide('sessionTitle' as never, {
+      get: (session: { title: string }) => ({ title: session.title, source: { kind: 'generated' } }),
+      rename: (session: { title: string }, title: string) => { session.title = title; return { title } },
+    } as never)
+    c.provide('sessionPersistence' as never, { list: async () => (opts.stored ?? [R_ID, M_ID, N_ID, O_ID, X_ID, Y_ID]).map(id => ({ header: { id: SessionId(id) } })) } as never)
   })
   const port = (ctx as unknown as { webServer: { port: number } }).webServer.port
   const agents = ctx.get('agents') as unknown as ManyAgents
@@ -114,25 +124,27 @@ async function mount(extra: Partial<Config>, opts: MountOptions = {}) {
   const N = opts.second === undefined ? undefined : makeAgent(N_ID, 'second')
   const O = makeAgent(O_ID, 'observer'), X = makeAgent(X_ID, 'outside'), Y = makeAgent(Y_ID, 'other')
   const team = [R, M, ...(N === undefined ? [] : [N]), ...(opts.observer === true ? [O] : [])]
-  const all = [...team, ...(opts.pair === true ? [X, Y] : [])]
+  const all = [...team, ...(opts.first === true ? [O] : []), ...(opts.pair === true ? [X, Y] : [])]
   for (const a of all) { agents.map.set(String(a.id), a); a.host = ctx }
   apply(ctx, {
     apiKey: '', session: 'host-sess', team: 'dsh', routeTimeoutMs: 5_000, flushTimeoutMs: 300_000, announce: true, cardTtlMs: 172_800_000,
     agentName: 'sa-host', peers: [], delegates: [], sessionNodes: true, wakeJoinedOnBoot: false, dshHome: home, superagent: true,
     wakePrewarmDelayMs: 0, wakePrewarmQuietMs: 0, wakeBootStaggerMs: 3_000, wakeReconcileIntervalMs: 50, wakeReconcileBackoffBaseMs: 5_000,
-    wakeReconcileMaxBackoffMs: 600_000, superagentIdleUnload: true, superagentIdleUnloadHours: 1, ...extra,
+    wakeReconcileMaxBackoffMs: 600_000, superagentIdleUnload: true, ...extra,
   } as unknown as Config)
   // Loaded three hours ago: a member is not idle before the threshold has passed since its load.
   vi.useFakeTimers({ toFake: ['Date'], now: Date.now() - 3 * 3_600_000 })
-  for (const a of all) ctx.emit('agent/created', { agent: a as unknown as Agent })
+  // One that is started again has them loaded before this plugin.
+  if (opts.home === undefined) for (const a of all) ctx.emit('agent/created', { agent: a as unknown as Agent })
   vi.useRealTimers()
-  const post = async (path: string, body: unknown, headers: Record<string, string> = {}): Promise<Record<string, any>> => await (await globalThis.fetch(`http://127.0.0.1:${port}${path}`, { method: 'POST', headers: { 'Content-Type': 'application/json', Connection: 'close', ...headers }, body: JSON.stringify(body) })).json() as Record<string, any>
-  for (const a of all) await post('/__dsh_a2a/join', { id: String(a.id) })
+  const key = extra.apiKey === undefined ? {} : { 'X-API-Key': extra.apiKey }
+  const post = async (path: string, body: unknown, headers: Record<string, string> = {}): Promise<Record<string, any>> => await (await globalThis.fetch(`http://127.0.0.1:${port}${path}`, { method: 'POST', headers: { 'Content-Type': 'application/json', Connection: 'close', ...key, ...headers }, body: JSON.stringify(body) })).json() as Record<string, any>
+  if (opts.home === undefined) for (const a of all) await post('/__dsh_a2a/join', { id: String(a.id) })
   for (const [name, seats] of [['team', team], ['pair', all.filter(a => !team.includes(a))]] as const) {
     for (const a of seats) expect(await post('/__dsh_a2a/canvas', { action: 'add-member', name, id: String(a.id) })).toMatchObject({ ok: true })
   }
   if (opts.observer === true) {
-    const presets = new Map<unknown, string>(all.map(a => [a.ctx, a === R ? 'superagent-router' : a === O ? 'superagent-observer' : 'superagent-member']))
+    const presets = new Map<unknown, string>(all.map(a => [a.ctx, a === R ? 'superagent-router' : a === O ? 'superagent-observer' : a === X ? 'superagent-builder' : 'superagent-member']))
     ctx.provide('agentPresets' as never, { inspectCompositions: (of: unknown) => [{ id: presets.get(of) }] } as never)
   }
   expect(await post('/__dsh_a2a/superagent', { action: 'settings', settings: { canvas: 'team', router: R_ID } })).toMatchObject({ ok: true })
@@ -146,6 +158,8 @@ async function mount(extra: Partial<Config>, opts: MountOptions = {}) {
   }
   // The host's wake face: resolve-or-resume puts the member back in the registry, as the host's own does.
   const resumed: string[] = []
+  // Those whose log cannot be read.
+  const broken = new Set<string>()
   // With holdWake a wake waits until the test lets it finish, as a long log replay does.
   let openWake: () => void = () => {}
   const wakeGate = new Promise<void>(resolve => { openWake = resolve })
@@ -154,6 +168,7 @@ async function mount(extra: Partial<Config>, opts: MountOptions = {}) {
       resumed.push(String(id))
       const agent = all.find(a => String(a.id) === String(id))
       if (agent === undefined) return { error: { message: 'not this session' } }
+      if (broken.has(String(id))) return { error: { message: 'its log cannot be read' } }
       if (opts.holdWake === true) await wakeGate
       agents.map.set(String(id), agent)
       ctx.emit('agent/created', { agent: agent as unknown as Agent })
@@ -185,7 +200,7 @@ async function mount(extra: Partial<Config>, opts: MountOptions = {}) {
   const card = async (): Promise<Record<string, any>> => await (await globalThis.fetch(`http://127.0.0.1:${port}/.well-known/agent-card.json`, { headers: { Connection: 'close', ...envelopeFor(home, port, 'dsh') } })).json() as Record<string, any>
   const tool = async (name: string, from: Agent, args: Record<string, unknown>): Promise<Record<string, any>> =>
     await ctx.tools.get(name)!.execute(args, { signal: new AbortController().signal, agent: from } as never) as Record<string, any>
-  /** Past the one-hour threshold: the sweep unloads the sessions named, or the members, on its next passes. */
+  /** Idle for two hours, far past the threshold: the sweep unloads the sessions named, or the members, on its next pass. */
   const idle = (...seats: TestAgent[]): void => {
     for (const a of seats.length > 0 ? seats : opts.second === 'unloadable' && N !== undefined ? [M, N] : [M]) a.session.events.splice(0, a.session.events.length, { type: 'assistant/message', time: Date.now() - 2 * 3_600_000, data: {} })
   }
@@ -203,9 +218,9 @@ async function mount(extra: Partial<Config>, opts: MountOptions = {}) {
   const assignmentsOf = (a: TestAgent): number => a.steered.filter(t => t.includes(ASSIGNMENT)).length
   const assignments = (): number => assignmentsOf(M)
   return {
-    ctx, agents, R, M, N, O, X, Y, resumed, sa, state, hostState, card, tool, idle, gone, work, assignments, assignmentsOf, pages,
+    ctx, home, agents, R, M, N, O, X, Y, resumed, broken, sa, state, hostState, card, tool, idle, gone, work, assignments, assignmentsOf, pages,
     /** What the signed-in owner reads. */
-    read: async (path: string): Promise<Record<string, any>> => await (await globalThis.fetch(`http://127.0.0.1:${port}${path}`, { headers: { Connection: 'close', ...mockGuiLogin() } })).json() as Record<string, any>,
+    read: async (path: string): Promise<Record<string, any>> => await (await globalThis.fetch(`http://127.0.0.1:${port}${path}`, { headers: { Connection: 'close', ...key, ...mockGuiLogin() } })).json() as Record<string, any>,
     /** A message from another host of the network, in the name of a process that takes no answer. */
     tell: async (to: string, message: string): Promise<Record<string, any>> => {
       const callerUrl = `http://127.0.0.1:${port}`, privateKey = createPrivateKey(readFileSync(join(home, 'a2a', 'node-key.pem')))
@@ -306,6 +321,20 @@ describe('a member the host unloaded for being idle (#1488)', () => {
     } finally { await m.dispose() }
   }, 30_000)
 
+  it('sleeps after fifteen minutes without anything happening, or after as many as the host is given', async () => {
+    for (const [minutes, extra] of [[15, {}], [40, { superagentIdleUnloadMinutes: 40 }]] as const) {
+      const m = await mount({ superagentWakeColdMembers: false, wakeReconcile: false, ...extra })
+      const last = (ago: number): void => { m.M.session.events.splice(0, m.M.session.events.length, { type: 'assistant/message', time: Date.now() - ago * 60_000, data: {} }) }
+      try {
+        last(minutes - 1)
+        await wait(400)
+        expect(m.agents.map.has(M_ID)).toBe(true)
+        last(minutes + 1)
+        await m.gone(m.M)
+      } finally { await m.dispose() }
+    }
+  }, 30_000)
+
   it('stays loaded while a page holds it open, which its row in the state says, and is unloaded once the page is gone', async () => {
     const m = await mount({ superagentWakeColdMembers: false, wakeReconcile: false })
     const say = async (): Promise<unknown> => await m.owner('/__dsh_a2a/open-in-page', { sessions: [M_ID] })
@@ -364,7 +393,7 @@ describe('a member the host unloaded for being idle (#1488)', () => {
   ] as const)('keeps one row on the open pages when its unload leaves it %s', async (_case, loads, putBack) => {
     const m = await mount({ superagentWakeColdMembers: false, wakeReconcile: false }, { holdTeardown: true })
     try {
-      if (!loads) (m.ctx.get('sessionController' as never) as { resolveAgent: unknown }).resolveAgent = async () => ({ error: { message: 'its log cannot be read' } })
+      if (!loads) m.broken.add(M_ID)
       m.idle()
       await vi.waitFor(() => { expect(m.tearingDown()).toBe(true) }, { timeout: 5_000 })
       const said = m.owner('/__dsh_a2a/user/session/prompt', { id: M_ID, mode: 'queue', text: '看一下清单' })
@@ -696,6 +725,59 @@ describe('any session that joined sleeps, and is woken by what comes for it (#99
     } finally { await m.dispose() }
   }, 30_000)
 
+  it('the router, when the host is started again before it could be woken: it hears what it was told, once', async () => {
+    const m = await mount({ ...quiet, wakeMemoryBudgetMiB: 100 } as Partial<Config>)
+    let again: Awaited<ReturnType<typeof mount>> | undefined
+    try {
+      const ticket_id = await m.work()
+      await vi.waitFor(() => { expect(m.assignments()).toBe(1) }, { timeout: 8_000 })
+      m.idle(m.R)
+      await m.gone(m.R)
+      expect(await m.tool('a2a_ticket_report', m.M, { ticket_id, state: 'progress', summary: '核对到一半' })).toMatchObject({ ok: true })
+      await m.dispose()
+      // With the switch off no sweep comes round: what is kept is said as the host starts.
+      again = await mount({ ...quiet, superagentIdleUnload: false } as Partial<Config>, { home: m.home })
+      const { R } = again
+      await vi.waitFor(() => { expect(heard(R, '核对到一半')).toHaveLength(1) }, { timeout: 5_000 })
+      expect(JSON.parse(readFileSync(join(m.home, 'a2a', 'kept-words.json'), 'utf8'))).toEqual({})
+    } finally { await (again ?? m).dispose() }
+  }, 30_000)
+
+  it('the router, archived while it sleeps: nothing is kept for it', async () => {
+    const m = await mount(quiet)
+    try {
+      const ticket_id = await m.work()
+      await vi.waitFor(() => { expect(m.assignments()).toBe(1) }, { timeout: 8_000 })
+      m.idle(m.R)
+      await m.gone(m.R)
+      m.ctx.provide('workspaceRegistry' as never, { archivedSessionIds: [R_ID] } as never)
+      await m.tool('a2a_ticket_report', m.M, { ticket_id, state: 'progress', summary: '核对到一半' })
+      await wait(200)
+      expect([m.resumed, existsSync(join(m.home, 'a2a', 'kept-words.json'))]).toEqual([[], false])
+    } finally { await m.dispose() }
+  }, 30_000)
+
+  it.each([
+    ['its router passes the answer on, and nobody is woken', 'router-note', []],
+    ['it is woken to hear the answer, when the router cannot be told', 'note', [X_ID]],
+  ])('who asked a session that is a team\'s member by the time it answers: %s', async (_, receipt, resumed) => {
+    const m = await mount(quiet, { pair: true })
+    try {
+      m.Y.mute = true
+      const sent = await m.tool('a2a_route', m.X, { team: 'dsh/b8888888', message: '核对一份清单', async: true })
+      expect(sent, JSON.stringify(sent)).toMatchObject({ ok: true })
+      expect(await m.owner('/__dsh_a2a/canvas', { action: 'add-member', name: 'team', id: Y_ID })).toMatchObject({ ok: true })
+      m.idle(m.X)
+      await m.gone(m.X)
+      if (receipt === 'note') Reflect.deleteProperty(m.R, 'followup')
+      const said = { team: 'dsh/a7777777', message: `[A2A receipt] task ${String(sent.task_id)} 核对完了` }
+      const answered = await m.ctx.tools.execute({ callId: 'answer' as never, name: 'a2a_route', arguments: said, agent: m.Y, signal: new AbortController().signal }) as { value?: unknown }
+      expect(answered.value, JSON.stringify(answered)).toMatchObject({ ok: true, receipt, settled: false })
+      await vi.waitFor(() => { expect(heard(receipt === 'note' ? m.X : m.R, '核对完了')).toHaveLength(1) }, { timeout: 5_000 })
+      expect(m.resumed).toEqual(resumed)
+    } finally { await m.dispose() }
+  }, 30_000)
+
   it('who asked for the work, when its wake is refused: the answer waits with the team, and is said once when it is loaded', async () => {
     const m = await mount({ ...quiet, wakeMemoryBudgetMiB: 100 } as Partial<Config>, { second: 'loaded' })
     try {
@@ -718,14 +800,37 @@ describe('any session that joined sleeps, and is woken by what comes for it (#99
     } finally { await m.dispose() }
   }, 30_000)
 
-  it('a member, as the observer reads it: idle, and it is not loaded for that', async () => {
+  it('a member, as the observer reads it: idle, with its last turns, and it is not loaded for that', async () => {
     const m = await mount(quiet, { observer: true })
     try {
+      const time = Date.now() - 2 * 3_600_000
+      m.M.session.events.splice(0, m.M.session.events.length,
+        { type: 'turn/start', time, data: { turn: 3 } },
+        { type: 'tool/call', time, data: { callId: 'c1', name: 'bash' } },
+        { type: 'tool/result', time, data: { message: { toolCallId: 'c1', isError: true }, error: { code: 'exit-1' } } },
+        { type: 'assistant/message', time, data: { message: { content: [{ type: 'text', text: '清单缺一页' }] } } },
+        { type: 'turn/end', time, data: { turn: 3, reason: { kind: 'completed' } } })
+      await m.gone(m.M)
+      const read = async (view: string): Promise<Record<string, any>> => await m.tool('a2a_ticket_read', m.O, { kind: 'context', session_id: M_ID, view })
+      const summary = await read('summary')
+      expect(summary).toMatchObject({ ok: true, state: 'idle', lastStopReason: 'completed' })
+      expect(Math.round(summary.idleMs / 60_000)).toBe(120)
+      expect(await read('turns')).toMatchObject({ ok: true, turns: [{ turnIndex: 3, assistantText: '清单缺一页' }] })
+      expect(await read('errors')).toMatchObject({ ok: true, errors: [{ tool: 'bash', code: 'exit-1' }] })
+      expect(m.resumed).toEqual([])
+    } finally { await m.dispose() }
+  }, 30_000)
+
+  it('a member with a tool that only its own session has: the team\'s health does not call the tool missing', async () => {
+    const m = await mount(quiet)
+    try {
+      Object.assign(m.M.ctx, { [Symbol('dsh.scope')]: {}, tools: { schemas: () => [{ name: 'seat_notes' }] } })
+      const missing = async (): Promise<unknown[]> => (await m.state()).health.filter((row: Record<string, unknown>) => row.code === 'extra-tool-unresolved')
+      expect(await m.owner('/__dsh_a2a/superagent', { action: 'settings', settings: { extraTools: { member: ['seat_notes'] } } })).toMatchObject({ ok: true })
+      expect(await missing()).toEqual([])
       m.idle(m.M)
       await m.gone(m.M)
-      const read = await m.tool('a2a_ticket_read', m.O, { kind: 'context', session_id: M_ID, view: 'summary' })
-      expect(read, JSON.stringify(read)).toMatchObject({ ok: true, state: 'idle' })
-      expect(m.resumed).toEqual([])
+      expect(await missing()).toEqual([])
     } finally { await m.dispose() }
   }, 30_000)
 
@@ -742,6 +847,119 @@ describe('any session that joined sleeps, and is woken by what comes for it (#99
       await vi.waitFor(() => { expect(heard(m.O, '用哪一份清单？')).toHaveLength(1) }, { timeout: 5_000 })
       expect(m.resumed).toEqual([O_ID])
     } finally { await m.dispose() }
+  }, 30_000)
+
+  it('the observer, when its wake is refused: the team\'s health says so', async () => {
+    const m = await mount({ ...quiet, wakeMemoryBudgetMiB: 100 } as Partial<Config>, { observer: true })
+    try {
+      const ticket_id = await m.work()
+      await vi.waitFor(() => { expect(m.assignments()).toBe(1) }, { timeout: 8_000 })
+      m.idle(m.O)
+      await m.gone(m.O)
+      await m.tool('a2a_ticket_report', m.M, { ticket_id, state: 'blocked', summary: '缺一份原件', question: '用哪一份清单？', options: ['旧的', '新的'], recommended: '新的' })
+      await vi.waitFor(async () => { expect((await m.state()).health).toContainEqual(expect.objectContaining({ code: 'member-wake-refused', session: O_ID, detail: 'memory-budget' })) }, { timeout: 5_000 })
+    } finally { await m.dispose() }
+  }, 30_000)
+
+  it('a team builder: what the owner asks of it and answers it wakes it, it hears each once, and its thread shows what it said', async () => {
+    const m = await mount(quiet, { observer: true, pair: true })
+    const face = '/__dsh_a2a/superagent/builder'
+    /** Two hours go by. */
+    const sleep = async (): Promise<void> => {
+      for (const event of m.X.session.events as Array<{ time: number }>) event.time -= 2 * 3_600_000
+      m.agents.map.delete(X_ID)
+      vi.useFakeTimers({ toFake: ['Date'], now: Date.now() - 2 * 3_600_000 })
+      m.agents.map.set(X_ID, m.X)
+      m.ctx.emit('agent/created', { agent: m.X as unknown as Agent })
+      vi.useRealTimers()
+      await m.gone(m.X)
+      m.resumed.length = 0
+    }
+    try {
+      m.idle(m.X)
+      await m.gone(m.X)
+      m.X.session.events.length = 0
+      expect((await m.read(`${face}?view=builders`)).builders).toEqual([expect.objectContaining({ session: X_ID, name: 'outside', live: true })])
+      const asked = await m.owner(face, { action: 'request', builder: X_ID, scene: 'new-team', text: '起草一个团队' })
+      expect(asked, JSON.stringify(asked)).toMatchObject({ ok: true, delivered: true })
+      expect([m.resumed, heard(m.X, '起草一个团队').length]).toEqual([[X_ID], 1])
+      await sleep()
+      expect(await m.owner(face, { action: 'answer', id: asked.id, text: '两席就够' })).toMatchObject({ ok: true })
+      expect([m.resumed, heard(m.X, '两席就够').length]).toEqual([[X_ID], 1])
+      await sleep()
+      const { thread } = await m.read(`${face}?view=thread&id=${String(asked.id)}`)
+      expect((thread.replies as Array<{ text: string }>).map(reply => reply.text)).toEqual(['noted by outside', 'noted by outside'])
+      expect(m.resumed).toEqual([X_ID])
+      // One that cannot be loaded is not running, as the owner is told, and hears nothing later.
+      await sleep()
+      m.broken.add(X_ID)
+      expect(await m.owner(face, { action: 'request', builder: X_ID, scene: 'new-team', text: '再加一席' })).toMatchObject({ ok: false, code: 'not-live' })
+      expect(heard(m.X, '再加一席')).toEqual([])
+    } finally { await m.dispose() }
+  }, 30_000)
+
+  it('a team builder whose teardown takes too long is told nothing, then or later: the owner hears that it is not running', async () => {
+    const m = await mount(quiet, { observer: true, pair: true, holdTeardown: true })
+    try {
+      m.idle(m.X)
+      await vi.waitFor(() => { expect(m.tearingDown()).toBe(true) }, { timeout: 5_000 })
+      expect(await m.owner('/__dsh_a2a/superagent/builder', { action: 'request', builder: X_ID, scene: 'new-team', text: '起草一个团队' })).toMatchObject({ ok: false, code: 'not-live' })
+      m.finishTeardown()
+      await wait(300)
+      expect(m.X.steered).toEqual([])
+    } finally { await m.dispose() }
+  }, 30_000)
+
+  it('a session a blueprint gives a title: it is loaded when the blueprint is carried out, and has the title', async () => {
+    const m = await mount(quiet, { observer: true, pair: true })
+    try {
+      m.idle(m.Y)
+      await m.gone(m.Y)
+      const proposed = await m.tool('superagent_blueprint_propose', m.X, { summary: '改一个标题', ops: [{ op: 'session.title.set', params: { session: Y_ID, title: '对账席' } }] })
+      expect(proposed, JSON.stringify(proposed)).toMatchObject({ ok: true })
+      expect(m.resumed).toEqual([])
+      expect(await m.owner('/__dsh_a2a/superagent/consent', { kind: 'blueprint', proposalId: proposed.id, contentHash: proposed.consentHash, decision: 'approve' })).toMatchObject({ ok: true })
+      const applied = await m.tool('superagent_blueprint_apply', m.X, { id: proposed.id })
+      expect(applied, JSON.stringify(applied)).toMatchObject({ ok: true })
+      expect([m.resumed, m.Y.session.title]).toEqual([[Y_ID], '对账席'])
+    } finally { await m.dispose() }
+  }, 30_000)
+
+  it('a session bound to a node: what the node waited for wakes it, and it hears that once', async () => {
+    let pull: Record<string, unknown> = { state: 'open' }, asked: Promise<void> = Promise.resolve(), answer: () => void = () => {}
+    const real = globalThis.fetch
+    vi.stubEnv('GITHUB_TOKEN', 'test-token')
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      if (!url.startsWith('https://api.github.com/')) return await real(url, init)
+      await asked
+      return new Response(JSON.stringify(pull))
+    })
+    // A node is written with the host's key only.
+    const keyed = { ...quiet, apiKey: 'the-host-key' }
+    let m = await mount(keyed, { pair: true })
+    try {
+      for (const body of [{ action: 'create', name: 'chief' }, { action: 'bind', name: 'chief', session: X_ID }, { action: 'track', name: 'chief', ref: 'o/r#172' }]) {
+        const done = await m.owner('/__dsh_a2a/nodes', body)
+        expect(done, JSON.stringify(done)).toMatchObject({ ok: true })
+      }
+      await vi.waitFor(async () => { expect((await m.read('/__dsh_a2a/nodes?name=chief')).tasks).toEqual([expect.objectContaining({ state: 'open' })]) }, { timeout: 5_000 })
+      await m.dispose()
+      // The host checks again when it starts; by the time GitHub answers, the session sleeps.
+      pull = { state: 'closed', pull_request: { merged_at: new Date().toISOString() } }
+      asked = new Promise(resolve => { answer = resolve })
+      m = await mount(keyed, { pair: true, home: m.home })
+      // Loaded again, it gets the node's sections, and with them any news the node still owes.
+      const part = () => () => {}
+      Object.assign(m.X.ctx, { get: (name: string) => name === 'systemPrompt' ? { section: part, context: part, variable: part } : undefined })
+      m.idle(m.X)
+      await m.gone(m.X)
+      answer()
+      await vi.waitFor(() => { expect(heard(m.X, '[节点复盘] o/r#172 已合并')).toHaveLength(1) }, { timeout: 5_000 })
+      await wait(200)
+      expect([m.resumed, heard(m.X, '[节点复盘]').length, heard(m.Y, '[节点复盘]')]).toEqual([[X_ID], 1, []])
+      // Nothing is owed that the next session with this node would be told once more.
+      expect((await m.read('/__dsh_a2a/nodes?name=chief')).tasks).toEqual([expect.not.objectContaining({ remind_pending: true })])
+    } finally { answer(); await m.dispose() }
   }, 30_000)
 
   it('two sessions outside the team: a task wakes the one, which stays loaded until it has answered, and the answer wakes the other', async () => {
@@ -765,6 +983,41 @@ describe('any session that joined sleeps, and is woken by what comes for it (#99
     } finally { await m.dispose() }
   }, 30_000)
 
+  it.each([
+    ['sleeps', false],
+    ['is being unloaded', true],
+  ])('a session that waits for an answer and %s, once the other was reminded of it in vain: it is woken to be told, and told once', async (_, holdTeardown) => {
+    const m = await mount(quiet, { pair: true, holdTeardown })
+    let now = Date.now()
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => now)
+    try {
+      m.Y.mute = true
+      expect(await m.tool('a2a_route', m.X, { team: 'dsh/b8888888', message: '看一下清单', async: true })).toMatchObject({ ok: true })
+      if (holdTeardown) {
+        m.idle(m.X)
+        await vi.waitFor(() => { expect(m.tearingDown()).toBe(true) }, { timeout: 5_000 })
+      } else {
+        // The router sleeps too, and has nothing to do with it.
+        m.idle(m.X, m.R)
+        await m.gone(m.X, m.R)
+      }
+      // The host looks for overdue receipts once a minute, and whenever a session falls idle.
+      const look = async (later = 0): Promise<void> => { now += later; m.ctx.emit('agent/status', { agent: m.Y as unknown as Agent, status: 'idle' }); await wait(50) }
+      for (const later of [0, REMINDER_MIN_MS, 600_000]) await look(later)
+      expect([m.Y.steered.filter(said => said.startsWith('[A2A reconciliation reminder]')).length, m.resumed]).toEqual([3, []])
+      await look(REMINDER_WARNING_MS)
+      if (holdTeardown) {
+        m.finishTeardown()
+        await m.gone(m.X)
+        expect(heard(m.X, '[A2A reconciliation notice]')).toEqual([])
+        await look()
+      }
+      await vi.waitFor(() => { expect(m.resumed).toEqual([X_ID]) }, { timeout: 5_000 })
+      for (let i = 0; i < 3; i++) await look()
+      expect(heard(m.X, '[A2A reconciliation notice]')).toHaveLength(1)
+    } finally { clock.mockRestore(); await m.dispose() }
+  }, 30_000)
+
   it('a session whose answer could not be delivered stays loaded: the answer goes out in its name once the other can be woken', async () => {
     const m = await mount({ ...quiet, wakeMemoryBudgetMiB: 100 } as Partial<Config>, { pair: true })
     try {
@@ -780,6 +1033,21 @@ describe('any session that joined sleeps, and is woken by what comes for it (#99
     } finally { await m.dispose() }
   }, 30_000)
 
+  it('a session that took over another\'s task stays loaded until it has answered, and the other sleeps', async () => {
+    const m = await mount(quiet, { pair: true })
+    try {
+      m.X.mute = m.Y.mute = true
+      const sent = await m.owner('/__dsh_a2a/dispatch', { team: 'dsh/canvas/pair', message: '看一下清单' })
+      expect(sent, JSON.stringify(sent)).toMatchObject({ ok: true })
+      const over = await m.tool('a2a_route', m.X, { team: 'dsh/b8888888', message: '你来看', handoff_task_id: String(sent.task_id), async: true })
+      expect(over, JSON.stringify(over)).toMatchObject({ ok: true })
+      m.idle(m.X, m.Y)
+      await m.gone(m.X)
+      await wait(200)
+      expect((await rowOf(m, Y_ID)).awake).toEqual(['unsettled-tasks'])
+    } finally { await m.dispose() }
+  }, 30_000)
+
   it('a session outside the team: a message nobody expects a receipt for does not keep it loaded', async () => {
     const m = await mount(quiet, { pair: true })
     try {
@@ -792,12 +1060,16 @@ describe('any session that joined sleeps, and is woken by what comes for it (#99
     } finally { await m.dispose() }
   }, 30_000)
 
-  it.each(['dsh/a7777777', 'dsh/canvas/pair'])('is handed what comes for %s while its runtime is being torn down once that is done, on the runtime loaded after it', async (team) => {
+  it.each([
+    ['another session sends it', 'dsh/a7777777'],
+    ['another session sends its canvas', 'dsh/canvas/pair'],
+    ['the owner sends its canvas', 'dsh/canvas/pair'],
+  ])('is handed what %s while its runtime is being torn down once that is done, on the runtime loaded after it', async (by, team) => {
     const m = await mount(quiet, { pair: true, holdTeardown: true })
     try {
       m.idle(m.X)
       await vi.waitFor(() => { expect(m.tearingDown()).toBe(true) }, { timeout: 5_000 })
-      const sent = m.tool('a2a_route', m.Y, { team, message: '看一下清单', async: true })
+      const sent = by.startsWith('the owner') ? m.owner('/__dsh_a2a/dispatch', { team, message: '看一下清单' }) : m.tool('a2a_route', m.Y, { team, message: '看一下清单', async: true })
       await wait(100)
       expect([m.resumed, m.X.steered]).toEqual([[], []])
       m.finishTeardown()
@@ -829,6 +1101,19 @@ describe('any session that joined sleeps, and is woken by what comes for it (#99
     } finally { await m.dispose() }
   }, 30_000)
 
+  it('is listed as soon as it sleeps, also when it was created after the host last read what it has stored', async () => {
+    const m = await mount(quiet, { pair: true, stored: [X_ID] })
+    try {
+      const asleep = async (): Promise<unknown[]> => ((await m.hostState()).sessions as Array<Record<string, unknown>>).filter(row => row.asleepSince !== undefined).map(row => row.id)
+      m.idle(m.X)
+      await m.gone(m.X)
+      expect(await asleep()).toEqual([X_ID])
+      m.idle(m.Y)
+      await m.gone(m.Y)
+      expect(await asleep()).toContain(Y_ID)
+    } finally { await m.dispose() }
+  }, 30_000)
+
   it('gives way on its canvas to the next member while the host has no memory to load it', async () => {
     const m = await mount({ ...quiet, wakeMemoryBudgetMiB: 100 } as Partial<Config>, { pair: true })
     try {
@@ -840,12 +1125,33 @@ describe('any session that joined sleeps, and is woken by what comes for it (#99
     } finally { await m.dispose() }
   }, 30_000)
 
-  it('on a host where every session sleeps, the owner\'s dispatch still goes out as one that can take the answer', async () => {
+  it.each([
+    ['the next one, which is loaded, hears what is sent to the canvas when the one that sleeps cannot be loaded', {}, [X_ID], [], [X_ID], Y_ID],
+    ['the one that sleeps is woken, not one before it that nobody has loaded', { first: true }, [], [O_ID], [X_ID], X_ID],
+    ['nobody hears it when none can be loaded: each was tried once, in order', {}, [X_ID, Y_ID], [Y_ID], [X_ID, Y_ID], undefined],
+    ['one that nobody has loaded comes last', { first: true }, [X_ID, Y_ID], [O_ID, Y_ID], [X_ID, O_ID], O_ID],
+  ] as const)('on its canvas: %s', async (_case, opts, broken, cold, tried, hears) => {
+    const m = await mount(quiet, { pair: true, ...opts })
+    try {
+      for (const a of [m.O, m.X, m.Y].filter(({ id }) => (cold as readonly string[]).includes(String(id)))) { m.agents.map.delete(String(a.id)); m.ctx.emit('agent/disposed', { agent: a as unknown as Agent }) }
+      for (const id of broken) m.broken.add(id)
+      m.idle(m.X)
+      await m.gone(m.X)
+      const sent = await m.owner('/__dsh_a2a/dispatch', { team: 'dsh/canvas/pair', message: '轮到谁' })
+      expect(sent.ok, JSON.stringify(sent)).toBe(hears !== undefined)
+      expect([m.resumed, [m.O, m.X, m.Y].flatMap(a => heard(a, '轮到谁').map(() => String(a.id)))]).toEqual([tried, hears === undefined ? [] : [hears]])
+    } finally { await m.dispose() }
+  }, 30_000)
+
+  it.each([
+    ['every session sleeps', ['R', 'M', 'X', 'Y']],
+    ['only those sleep that it can go out as', ['X', 'Y']],
+  ] as const)('on a host where %s, the owner\'s dispatch still goes out as one that can take the answer', async (_case, asleep) => {
     const m = await mount(quiet, { pair: true })
     try {
       m.Y.mute = true
-      m.idle(m.R, m.M, m.X, m.Y)
-      await m.gone(m.R, m.M, m.X, m.Y)
+      m.idle(...asleep.map(name => m[name]))
+      await m.gone(...asleep.map(name => m[name]))
       const sent = await m.owner('/__dsh_a2a/dispatch', { team: 'dsh/b8888888', message: '都睡着也能派' })
       expect(sent, JSON.stringify(sent)).toMatchObject({ ok: true })
       expect(heard(m.Y, '都睡着也能派')).toEqual([expect.stringContaining('a2a_route { team: "dsh/a7777777"')])

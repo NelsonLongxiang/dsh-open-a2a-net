@@ -4473,7 +4473,7 @@ export class SuperagentHost {
     // #902 review (#910 B2): the wake is reported as it went — sent, the target not live here, or failed — never assumed.
     let wakeResult: 'none' | 'sent' | 'not-live' | 'failed' = 'none'
     if (wake) {
-      try { wakeResult = this.d.deliverToSession(target, '[superagent card] 团队观察者投来一张卡，会在你下一步看到；它不是新的指令，不授予任何权限。') ? 'sent' : 'not-live' } catch { wakeResult = 'failed' }
+      try { wakeResult = this.d.deliverToSession(target, '[superagent card] 团队观察者投来一张卡，会在你下一步看到；它不是新的指令，不授予任何权限。', undefined, { again: true }) ? 'sent' : 'not-live' } catch { wakeResult = 'failed' }
     }
     limits[target] = entry
     const recorded = this.saveCastLimits(limits)
@@ -5305,7 +5305,7 @@ export class SuperagentHost {
     return { ok: false, code: 'op' }
   }
 
-  peerMemberDelivery(op: unknown, member: unknown, signerKey: string, team: unknown, raw: unknown): Record<string, unknown> {
+  async peerMemberDelivery(op: unknown, member: unknown, signerKey: string, team: unknown, raw: unknown, awake = false): Promise<Record<string, unknown>> {
     const served = this.settingsValue.serves
     if (!served || served.key !== signerKey || served.team === undefined || served.team !== team) return { ok: false, code: 'not-team' }
     const local = typeof member === 'string' ? this.d.localSessionOf?.(member) : undefined
@@ -5334,6 +5334,11 @@ export class SuperagentHost {
     if (op !== 'peer-channel-message') return { ok: false, code: 'op' }
     if (prior) return { ok: true, status: prior.status, replayed: true }
     if (!this.memberAccepting(local)) return { ok: false, code: 'member-accept', error: MEMBER_ACCEPT_REFUSAL }
+    // As in teamMessage, the wait comes first, and all of the above is checked again after it. The sending host waits 15 seconds.
+    if (!awake) {
+      await this.d.awaken?.(local, 10_000)
+      return this.peerMemberDelivery(op, member, signerKey, team, raw, true)
+    }
     try { this.peerChannels.reserve(owner, message) } catch { return { ok: false, code: 'storage' } }
     try {
       const status = this.d.deliverPeerMessage?.(local, message, binding) ?? 'refused'

@@ -11,6 +11,7 @@ import type { RemoteTeamRow } from './federation'
 import type { PlanningSession, PlanningTeam } from './planning-types'
 import type { WorldModel } from './world'
 import { makeSessionDraggable } from './session-drag'
+import { asleep, sleepLine, type SleepFacts } from './sleep'
 
 export interface NodeListFacts {
   readonly sessions: ReadonlyArray<PlanningSession>
@@ -157,9 +158,10 @@ export function createNodeList(d: NodeListDeps): PlanningNodeList {
     body.scrollTop = scroll
   }
 
-  function nodeRowDot(live: boolean | undefined, joined: boolean): HTMLSpanElement {
+  function nodeRowDot(row: SleepFacts, joined: boolean): HTMLSpanElement {
     const dot = document.createElement('span')
-    dot.className = 'p-nodedot' + (joined !== true ? ' off' : live === false ? ' cold' : '')
+    dot.className = 'p-nodedot' + (joined !== true ? ' off' : row.live === false ? ' cold' : '')
+    if (row.live === false) dot.title = asleep(row) ? sleepLine(row) : '冷会话'
     return dot
   }
 
@@ -240,7 +242,7 @@ export function createNodeList(d: NodeListDeps): PlanningNodeList {
       tag.className = 'p-nonet'
       tag.textContent = '无网络能力'
       const joinBtn = listBtn('入队▸', () => openNodeJoinMenu(joinBtn, s.id))
-      row.append(nodeRowDot(s.live, true), name, tag, joinBtn,
+      row.append(nodeRowDot(s, true), name, tag, joinBtn,
         listBtn('退网', () => { closeNodePanel(); d.emit({ type: 'leave-network', id: s.id }) }))
       body.appendChild(row)
     }
@@ -253,7 +255,7 @@ export function createNodeList(d: NodeListDeps): PlanningNodeList {
       name.className = 'p-nodename'
       name.textContent = s.name !== undefined && s.name !== '' ? s.name : s.label
       name.title = s.id
-      row.append(nodeRowDot(s.live, false), name,
+      row.append(nodeRowDot(s, false), name,
         listBtn('入网', () => { closeNodePanel(); d.emit({ type: 'join-network', id: s.id }) }))
       body.appendChild(row)
     }
@@ -271,7 +273,7 @@ export function createNodeList(d: NodeListDeps): PlanningNodeList {
       const badge = document.createElement('span')
       badge.className = 'p-teamcount'
       badge.textContent = `队×${String(canvasCount)}`
-      row.append(nodeRowDot(s.live, true), name, badge,
+      row.append(nodeRowDot(s, true), name, badge,
         listBtn('定位', () => { d.locate(s.id) }))
       body.appendChild(row)
     }
@@ -293,7 +295,7 @@ export function createNodeList(d: NodeListDeps): PlanningNodeList {
       name.className = 'p-nodename'
       name.textContent = r.name !== undefined && r.name !== '' ? r.name : r.team
       name.title = r.team
-      row.append(nodeRowDot(true, true), name)
+      row.append(nodeRowDot({}, true), name)
       body.appendChild(row)
     }
     if (rows.length === 0) {

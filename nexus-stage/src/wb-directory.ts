@@ -23,7 +23,7 @@ export type DirFilter = 'all' | 'local' | 'canvas' | 'remote' | 'logs'
 
 export const DIRECTORY_FILTERS: ReadonlyArray<{ key: DirFilter; label: string; hint: string }> = [
   { key: 'all', label: '全部', hint: '不过滤：目录全部条目' },
-  { key: 'local', label: '本机', hint: '本机会话节点（现场 + 冷启动）' },
+  { key: 'local', label: '本机', hint: '本机会话节点，睡着的和冷的也在' },
   { key: 'canvas', label: '队', hint: '画布队（人类手工分配的组队）' },
   { key: 'remote', label: '远端', hint: '远端会话队（来自对端卡片）' },
   { key: 'logs', label: '日志', hint: '本机日志：不在网络目录里的会话档案' },

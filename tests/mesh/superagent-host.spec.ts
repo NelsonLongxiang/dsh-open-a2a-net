@@ -226,8 +226,8 @@ describe('superagent engine in the a2a host', () => {
       expect(await a.tool('a2a_team_message', a.M, { ...args, to: O_ID })).toMatchObject({ ok: false, code: 'not-granted' })
       if (remote) {
         const original = SuperagentHost.prototype.peerMemberDelivery
-        const delivery = vi.spyOn(SuperagentHost.prototype, 'peerMemberDelivery').mockImplementation(function (this: SuperagentHost, ...params) {
-          const result = original.apply(this, params)
+        const delivery = vi.spyOn(SuperagentHost.prototype, 'peerMemberDelivery').mockImplementation(async function (this: SuperagentHost, ...params) {
+          const result = await original.apply(this, params)
           return params[0] === 'peer-channel-message' && result.status === 'queued' ? { ok: true, status: 'unknown' } : result
         })
         try {
@@ -259,6 +259,23 @@ describe('superagent engine in the a2a host', () => {
         const unsigned = await postJson(b.baseUrl, '/a2a/superagent-member', { op: 'peer-channel-message', member: handle, team: 'alpha/canvas/team', message: args })
         expect(await unsigned.json()).toMatchObject({ ok: false, code: 'untrusted-origin' })
         expect(received().filter(line => line.includes(args.text))).toHaveLength(1)
+        // #990: the teammate sleeps on its host, and what is said to it from this one wakes it there.
+        const seat = b.agents.agent!, woken: string[] = []
+        let meanwhile = async (): Promise<unknown> => undefined
+        b.ctx.provide('sessionController', { resolveAgent: async (id: unknown) => { woken.push(String(id)); await meanwhile(); b.agents.agent = seat; b.ctx.emit('agent/created', { agent: seat }); return { agent: seat } } } as never)
+        const sayAsleep = async (message_id: string, text: string) => {
+          b.agents.agent = undefined
+          b.ctx.emit('agent/disposed', { agent: seat })
+          return await a.tool('a2a_team_message', a.M, { ...args, message_id, text })
+        }
+        expect(await sayAsleep('peer-asleep', 'Said while the teammate sleeps')).toMatchObject({ ok: true, status: 'queued' })
+        await vi.waitFor(() => expect(received().filter(line => line.includes('Said while the teammate sleeps'))).toHaveLength(1))
+        expect(woken).toEqual([X_ID])
+        // What changed while it was loading counts: its host stopped serving the team.
+        meanwhile = async () => await postJson(b.baseUrl, '/__dsh_a2a/superagent', { action: 'serve', team: null })
+        expect(await sayAsleep('peer-too-late', 'Said to a teammate no more')).toMatchObject({ ok: true, status: 'refused' })
+        expect(woken).toEqual([X_ID, X_ID])
+        expect(received().filter(line => line.includes('Said to a teammate no more'))).toEqual([])
       }
       const file = { path: '/fixture/reference-only', sha256: 'a'.repeat(64) }
       const fileArgs = { to: peer, message_id: 'file-ref', file }

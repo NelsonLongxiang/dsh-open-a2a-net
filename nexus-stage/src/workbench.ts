@@ -1249,7 +1249,7 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
       const pick = canvasForm.pick
       const keep = pick.value
       clear(pick)
-      pick.appendChild(new Option('本机会话（现场/冷启动）…', '', true, true))
+      pick.appendChild(new Option('本机会话…', '', true, true))
       const memberIds = new Set(fresh.members.map(member => member.id))
       for (const session of last?.sessions ?? []) {
         if (session.joined !== true || memberIds.has(session.id)) continue

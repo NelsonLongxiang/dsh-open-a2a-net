@@ -387,7 +387,8 @@ describe('team tab', () => {
 
     it('offers a session that is not loaded as router too, and says so, for a new team and in the settings', () => {
       const { pane } = open()
-      pane.update(state(), sessions.map(row => ({ ...row, live: row.id !== N })), NOW)
+      // The router's own row does not say, as an older host's does not: nothing is said of it.
+      pane.update(state(), sessions.map(row => row.id === R ? row : { ...row, live: row.id !== N }), NOW)
       button(pane.root, '新增团队').click()
       pane.select('settings')
       for (const label of ['新团队的总工', '总工']) {
