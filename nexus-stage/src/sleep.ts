@@ -21,6 +21,8 @@ const WHY: Readonly<Record<string, string>> = {
   'active-shell-jobs': '有命令在后台跑',
   'executor-background-jobs': '工单的后台任务在跑',
   materializing: '正在加载',
+  unloading: '正在卸载',
+  'unloads-stuck': '有两个会话一直卸不完，先不卸别的',
   'open-tickets': '手上有工单',
   'pending-outbox': '工单有消息没发出',
   'pending-decisions': '有决策卡在等',

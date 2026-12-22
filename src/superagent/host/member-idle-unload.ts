@@ -20,6 +20,8 @@ export const IDLE_UNLOAD_ENV = 'DSH_SUPERAGENT_IDLE_UNLOAD'
 export const IDLE_UNLOAD_SWEEP_INTERVAL_MS = 5 * 60 * 1000
 /** Upper bound on the resume owed to a wake that waited through a release; a slower one is left to that waiter's own retry. */
 export const IDLE_UNLOAD_RESUME_TIMEOUT_MS = 30 * 1000
+/** How long a sweep waits for one unload: what a plugin still does at a session's end may never finish, and the others are due as well. */
+export const IDLE_UNLOAD_RELEASE_TIMEOUT_MS = 60 * 1000
 /** How long a seat counts as open in a page after the page last said so. A hidden tab's timers run about once a minute. */
 export const OPEN_IN_PAGE_MS = 3 * 60 * 1000
 
@@ -52,6 +54,8 @@ export interface IdleUnloadMember {
   readonly shellJobsQuiet: boolean | undefined
   readonly executorBackgroundJobs: boolean | undefined
   readonly materializing: boolean | undefined
+  /** Whether an unload of it is still under way, longer than the sweep waited for it. */
+  readonly unloading: boolean
   readonly openTickets: number | undefined
   readonly pendingOutbox: number | undefined
   readonly pendingDecisions: number | undefined
@@ -100,7 +104,9 @@ export function unloadBlockers(member: IdleUnloadMember, nowMs: number, threshol
   else if (member.shellJobsQuiet !== true) blocked.push('shell-jobs-unknown')
   if (member.executorBackgroundJobs === true) blocked.push('executor-background-jobs')
   else if (member.executorBackgroundJobs !== false) blocked.push('executor-jobs-unknown')
-  if (member.materializing === true) blocked.push('materializing')
+  // Its wake slot is held for the whole unload.
+  if (member.unloading) blocked.push('unloading')
+  else if (member.materializing === true) blocked.push('materializing')
   else if (member.materializing !== false) blocked.push('materializing-unknown')
   if (member.openTickets === undefined) blocked.push('tickets-unknown')
   else if (member.openTickets !== 0) blocked.push('open-tickets')
@@ -287,6 +293,11 @@ export function deliverToMember<T>(deps: DeliverToMemberDeps<T>, id: string, tex
   return deps.deliver(node, text)
 }
 
+/** What `work` comes to, or undefined when that takes longer than `ms`. The work itself goes on. */
+function within<T>(work: Promise<T>, ms: number): Promise<T | undefined> {
+  return Promise.race([work, new Promise<undefined>(resolve => { setTimeout(() => { resolve(undefined) }, ms).unref() })])
+}
+
 /** The slice of the host's session controller the resume needs. */
 export interface ResumeFace<T> {
   /** resolve-or-resume: answers the live agent, or a result carrying an error. */
@@ -300,10 +311,7 @@ export interface ResumeFace<T> {
  */
 export async function resumeReleasedMember<T>(face: ResumeFace<T> | undefined, id: unknown, timeoutMs: number): Promise<T> {
   if (face === undefined) throw new Error('sessionController unavailable')
-  const result = await Promise.race([
-    face.resolveAgent(id),
-    new Promise<undefined>((resolve) => { const timer = setTimeout(() => resolve(undefined), timeoutMs); timer.unref?.() }),
-  ])
+  const result = await within(face.resolveAgent(id), timeoutMs)
   if (result?.agent === undefined) throw new Error(result?.error?.message ?? 'resume after idle unload did not return an agent')
   return result.agent
 }
@@ -314,14 +322,16 @@ export interface IdleUnloadSweepDeps {
   readonly nowMs?: () => number
   readonly members: () => readonly IdleUnloadMember[]
   readonly release: (sessionId: string) => Promise<{ ok: boolean; reason?: string }>
+  readonly releaseTimeoutMs: number
   /** Told why each loaded session stays loaded, by session, whenever the sweep has read them: no reason for one whose turn is next. */
   readonly awake?: (why: ReadonlyMap<string, readonly string[]>) => void
   readonly log?: (message: string) => void
 }
 
 /**
- * Release every session that is due, one after another and each once. All are read again before each release: one takes
- * a while, and what came meanwhile counts. Any probe uncertainty is a skip, not a release.
+ * Release every session that is due, one after another and each once; one that takes too long is left to itself. All are
+ * read again before each release: one takes a while, and what came meanwhile counts. Any probe uncertainty is a skip, not a release.
+ * A session is out of reach for as long as its unload lasts: while two do not finish, whatever holds them up, no other is begun.
  */
 export async function runIdleUnloadSweep(deps: IdleUnloadSweepDeps): Promise<{ unloaded: readonly string[] }> {
   const unloaded: string[] = []
@@ -337,19 +347,24 @@ export async function runIdleUnloadSweep(deps: IdleUnloadSweepDeps): Promise<{ u
     }
     const nowMs = (deps.nowMs ?? Date.now)()
     const why = new Map<string, readonly string[]>()
+    const held = members.filter(member => member.unloading).length < 2 ? [] : ['unloads-stuck']
     for (const member of members) {
       if (!member.loaded) continue
       const blockers = unloadBlockers(member, nowMs, deps.thresholdMs), refused = tried.get(member.sessionId)
-      why.set(member.sessionId, blockers.length === 0 && refused !== undefined ? ['release-' + refused] : blockers)
+      why.set(member.sessionId, blockers.length > 0 ? blockers : refused !== undefined ? ['release-' + refused] : held)
     }
     deps.awake?.(why)
     const next = [...why].find(([id, blockers]) => blockers.length === 0 && !tried.has(id))?.[0]
     if (next === undefined) break
     let result: { ok: boolean; reason?: string }
-    try { result = await deps.release(next) } catch { result = { ok: false, reason: 'failed' } }
+    try {
+      const work = deps.release(next), ended = await within(work, deps.releaseTimeoutMs)
+      if (ended === undefined) work.then(late => { if (late.ok) deps.log?.('idle unload released ' + next + ' after all') }, () => {})
+      result = ended ?? { ok: false, reason: 'unfinished' }
+    } catch { result = { ok: false, reason: 'failed' } }
     tried.set(next, result.ok ? undefined : result.reason ?? 'refused')
     if (result.ok) unloaded.push(next)
-    deps.log?.(`idle unload ${result.ok ? 'released' : 'refused'} ${next}`)
+    deps.log?.(`idle unload ${result.ok ? 'released ' + next : 'refused ' + next + ': ' + tried.get(next)!}`)
   }
   return { unloaded }
 }
@@ -371,6 +386,7 @@ export interface IdleUnloadCollectDeps {
   readonly sessionOf: (sessionId: string) => unknown
   readonly archived: (sessionId: string) => boolean
   readonly materializing: (sessionId: string) => boolean | undefined
+  readonly unloading: (sessionId: string) => boolean
   readonly seatQueues: (sessionId: string) => { readonly queued: number; readonly steered: number } | undefined
   readonly jobsService: unknown
   readonly goalsService: unknown
@@ -446,6 +462,7 @@ export function collectIdleUnloadMembers(deps: IdleUnloadCollectDeps): IdleUnloa
       shellJobsQuiet: loaded ? readShellJobsQuiet(deps.jobsService, sessionId) : undefined,
       executorBackgroundJobs: row?.executorBackgroundJobs ?? false,
       materializing: deps.materializing(sessionId),
+      unloading: deps.unloading(sessionId),
       openTickets: row?.openTickets ?? 0,
       pendingOutbox: row?.pendingOutbox ?? 0,
       pendingDecisions: row?.pendingDecisions ?? 0,
