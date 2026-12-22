@@ -37,12 +37,16 @@ describe('the health check', () => {
     const booting = await team(new Set(['session-r', 'session-a']), () => false, undefined, undefined, { wakeRefused: (id: string) => id === 'session-a' ? 'memory-budget' : undefined })
     expect(booting.h.health()).toEqual([{ code: 'member-wake-refused', session: 'session-a', detail: 'memory-budget' }])
     await booting.h.stop()
+    // The router sleeps too, and what comes for the team waits for its wake.
+    const router = await team(new Set(['session-r', 'session-a']), undefined, undefined, undefined, { wakeRefused: (id: string) => id === 'session-r' ? 'memory-budget' : undefined })
+    expect(router.h.health()).toEqual([{ code: 'member-wake-refused', session: 'session-r', detail: 'memory-budget' }])
+    await router.h.stop()
     // A member not loaded already has member-not-loaded: the refusal is not said twice.
-    const cold = await team(new Set(['session-r']), undefined, undefined, undefined, { wakeRefused: () => 'memory-budget' })
+    const cold = await team(new Set(['session-r']), undefined, undefined, undefined, { wakeRefused: (id: string) => id === 'session-a' ? 'memory-budget' : undefined })
     expect(cold.h.health()).toEqual([{ code: 'member-not-loaded', session: 'session-a' }])
     await cold.h.stop()
     const { problemText } = await import('../../src/superagent/host/health-reminders.ts')
-    expect(problemText({ code: 'member-wake-refused', session: 'session-a', detail: 'memory-budget' })).toContain('成员会话 session-a 已空闲卸载，来活时唤醒失败（memory-budget）')
+    expect(problemText({ code: 'member-wake-refused', session: 'session-a', detail: 'memory-budget' })).toContain('会话 session-a 已空闲卸载，来活时唤醒失败（memory-budget）')
   })
 
   it('#1512: says a wake held in the queue instead, with the reason, while it is held, even after an earlier one failed', async () => {
@@ -55,14 +59,14 @@ describe('the health check', () => {
     expect(warm.h.health()).toEqual([{ code: 'member-wake-refused', session: 'session-a', detail: 'heap-budget' }])
     await warm.h.stop()
     // A member not loaded already has member-not-loaded.
-    const cold = await team(new Set(['session-r']), undefined, undefined, undefined, { wakeHeld: () => 'memory-budget' })
+    const cold = await team(new Set(['session-r']), undefined, undefined, undefined, { wakeHeld: (id: string) => id === 'session-a' ? 'memory-budget' : undefined })
     expect(cold.h.health()).toEqual([{ code: 'member-not-loaded', session: 'session-a' }])
     await cold.h.stop()
     const { problemText } = await import('../../src/superagent/host/health-reminders.ts')
-    expect(problemText({ code: 'member-wake-held', session: 'session-a', detail: 'memory-budget' })).toContain('成员会话 session-a 已空闲卸载，来活时的唤醒因宿主内存超出唤醒预算（memory-budget）挂在唤醒队列里')
+    expect(problemText({ code: 'member-wake-held', session: 'session-a', detail: 'memory-budget' })).toContain('会话 session-a 已空闲卸载，来活时的唤醒因宿主内存超出唤醒预算（memory-budget）挂在唤醒队列里')
     // #1524: when memory falls the guard checks the wake again, and a log too large to replay is still refused.
     // Review of #1533 (nit 3): the whole card, which the zh banner equals (team-health-banner.client.spec.tsx).
-    expect(problemText({ code: 'member-wake-held', session: 'session-a', detail: 'memory-budget' })).toBe('成员会话 session-a 已空闲卸载，来活时的唤醒因宿主内存超出唤醒预算（memory-budget）挂在唤醒队列里，它的活可能还在等这次唤醒。宿主内存回落后唤醒守卫会再查一次，日志太大无法回放（heap-expansion、log-too-large）时仍会被拒，要先轮转它的日志；也可以请总工把活改派给已加载的成员')
+    expect(problemText({ code: 'member-wake-held', session: 'session-a', detail: 'memory-budget' })).toBe('会话 session-a 已空闲卸载，来活时的唤醒因宿主内存超出唤醒预算（memory-budget）挂在唤醒队列里，它的活可能还在等这次唤醒。宿主内存回落后唤醒守卫会再查一次，日志太大无法回放（heap-expansion、log-too-large）时仍会被拒，要先轮转它的日志；派给成员的活，也可以请总工改派给已加载的成员')
   })
 
   it('owner decision card 2026-11-23: a problem about a session carries its seat name or title, the key stays the id', async () => {

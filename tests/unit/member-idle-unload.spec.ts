@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
-  DEFAULT_IDLE_UNLOAD_HOURS, IDLE_UNLOAD_SWITCH, collectIdleUnloadMembers, findLifecycleDispose, idleUnloadEnabled, idleUnloadThresholdMs,
+  IDLE_UNLOAD_SWITCH, collectIdleUnloadMembers, findLifecycleDispose, idleUnloadEnabled,
   lastActivityMs, releaseIdleRuntime, releaseMemberRuntime, deliverToMember, resumeReleasedMember, runIdleUnloadSweep,
   unloadBlockers, type IdleUnloadCollectDeps, type IdleUnloadMember,
 } from '../../src/superagent/host/member-idle-unload.ts'
@@ -12,17 +12,18 @@ const now = 10_000 * HOUR
 
 function member(over: Partial<IdleUnloadMember> = {}): IdleUnloadMember {
   return {
-    sessionId: 'session-idle', role: 'member', loaded: true, archived: false, busy: false,
+    sessionId: 'session-idle', loaded: true, archived: false, busy: false,
     idleSinceMs: now - 5 * HOUR, queues: { queued: 0, steered: 0 }, shellJobsQuiet: true,
     executorBackgroundJobs: false, materializing: false, openTickets: 0, pendingOutbox: 0, pendingDecisions: 0,
-    unsettledTasks: false, subagentRunning: false, armedRelease: false, openInPage: false, goalPhase: 'none', ...over,
+    unsettledTasks: false, subagentRunning: false, armedRelease: false, openInPage: false, goalRunning: false, ...over,
   }
 }
 
-/** What keeps one member loaded, read as the sweep reads it: five hours after its last event, against the 4 hour threshold. */
+/** What keeps one session loaded, read as the sweep reads it: five hours after its last event, against the 4 hour threshold. */
 function heldBy(over: Partial<IdleUnloadCollectDeps> = {}): string[] {
   const agent = { status: 'idle' }
   return unloadBlockers(collectIdleUnloadMembers({
+    sessions: () => ['session-idle'],
     workloads: () => [{ sessionId: 'session-idle', openTickets: 0, pendingOutbox: 0, pendingDecisions: 0, executorBackgroundJobs: false }],
     sessionOf: () => agent, archived: () => false, materializing: () => false, seatQueues: () => ({ queued: 0, steered: 0 }),
     jobsService: undefined, goalsService: undefined, eventsOf: () => [{ time: now - 5 * HOUR }], unsettled: () => false,
@@ -31,20 +32,16 @@ function heldBy(over: Partial<IdleUnloadCollectDeps> = {}): string[] {
 }
 
 describe('member idle unload', () => {
-  it('names the rollback switch and keeps the 4 hour default', () => {
+  it('names the rollback switch, which the config and the environment turn off', () => {
     expect(IDLE_UNLOAD_SWITCH).toBe('superagentIdleUnload')
-    expect(DEFAULT_IDLE_UNLOAD_HOURS).toBe(4)
     expect(idleUnloadEnabled(undefined, undefined)).toBe(true)
     expect(idleUnloadEnabled(true, undefined)).toBe(true)
     expect(idleUnloadEnabled(false, undefined)).toBe(false)
     expect(idleUnloadEnabled(true, '0')).toBe(false)
     expect(idleUnloadEnabled(true, 'off')).toBe(false)
-    expect(idleUnloadThresholdMs(undefined)).toBe(4 * HOUR)
-    expect(idleUnloadThresholdMs(0)).toBeUndefined()
-    expect(idleUnloadThresholdMs(169)).toBeUndefined()
   })
 
-  it('refuses unknown idle, open tickets, queued turns, and non-members', () => {
+  it('refuses unknown idle, open tickets, and queued turns', () => {
     const threshold = 4 * HOUR
     expect(unloadBlockers(member(), now, threshold)).toEqual([])
     expect(unloadBlockers(member({ idleSinceMs: undefined }), now, threshold)).toContain('idle-unknown')
@@ -53,8 +50,6 @@ describe('member idle unload', () => {
     expect(unloadBlockers(member({ openTickets: undefined }), now, threshold)).toContain('tickets-unknown')
     expect(unloadBlockers(member({ queues: { queued: 1, steered: 0 } }), now, threshold)).toContain('queue-non-empty')
     expect(unloadBlockers(member({ queues: undefined }), now, threshold)).toContain('queue-unknown')
-    expect(unloadBlockers(member({ role: 'router' }), now, threshold)).toContain('not-member')
-    expect(unloadBlockers(member({ goalPhase: 'active' }), now, threshold)).toContain('goal-active')
     expect(unloadBlockers(member({ unsettledTasks: true }), now, threshold)).toContain('unsettled-tasks')
     // What a subagent ends with goes to a loaded session only, and a release fires into a running seat only.
     expect(unloadBlockers(member({ subagentRunning: true }), now, threshold)).toEqual(['subagent-running'])
@@ -67,10 +62,26 @@ describe('member idle unload', () => {
     expect(lastActivityMs({ length: 1, at: () => ({ time: now - 5 * HOUR }) })).toBe(now - 5 * HOUR)
   })
 
-  it('is held by a release the owner armed and by one the observer armed alike', () => {
+  it('is held by a release the owner armed', () => {
     expect(heldBy()).toEqual([])
     expect(heldBy({ armedRelease: () => true })).toEqual(['armed-release'])
-    expect(heldBy({ workloads: () => [{ sessionId: 'session-idle', openTickets: 0, pendingOutbox: 0, pendingDecisions: 0, executorBackgroundJobs: false, armedRelease: true }] })).toEqual(['armed-release'])
+  })
+
+  it('is held by its goal only while the host goes on with it by itself: one that waits for somebody is in the log', () => {
+    const goal = (view: unknown) => heldBy({ goalsService: { get: () => view } })
+    expect(goal({ phase: 'active', activation: 'armed' })).toEqual(['goal-active'])
+    for (const waiting of [undefined, { phase: 'active', activation: 'disarmed' }, { phase: 'paused' }, { phase: 'blocked' }, { phase: 'complete' }]) expect(goal(waiting)).toEqual([])
+    // A host that does not say whether it goes on with an active one is taken to.
+    expect(goal({ phase: 'active' })).toEqual(['goal-active'])
+    expect(goal({ phase: 'resting' })).toEqual(['goal-unknown'])
+    expect(heldBy({ goalsService: { get: () => { throw new Error('no') } } })).toEqual(['goal-unknown'])
+  })
+
+  it('is held by what its team holds for it; a session no team holds anything for has no ticket of its own', () => {
+    const work = { sessionId: 'session-idle', openTickets: 1, pendingOutbox: 1, pendingDecisions: 1, executorBackgroundJobs: true }
+    expect(heldBy({ workloads: () => [work] })).toEqual(['executor-background-jobs', 'open-tickets', 'pending-outbox', 'pending-decisions'])
+    expect(heldBy({ workloads: () => [{ ...work, sessionId: 'session-other' }] })).toEqual([])
+    expect(heldBy({ workloads: () => [], unsettled: () => true })).toEqual(['unsettled-tasks'])
   })
 
   it('is held while a page has it open, and for the whole threshold after it was loaded', () => {
@@ -132,48 +143,62 @@ describe('member idle unload', () => {
     expect(refused).toEqual({ ok: false, reason: 'still-resident' })
   })
 
-  it('unloads one eligible member and skips a busy one without calling release', async () => {
+  it('unloads every member that is due in one sweep, each once, and reads them all again before each', async () => {
     const released: string[] = []
-    const result = await runIdleUnloadSweep({
-      enabled: () => true,
-      thresholdMs: () => 4 * HOUR,
-      nowMs: () => now,
-      members: () => [member({ sessionId: 'busy', busy: true }), member({ sessionId: 'ready' })],
+    const sweep = async (enabled: () => boolean = () => true) => await runIdleUnloadSweep({
+      enabled, thresholdMs: 4 * HOUR, nowMs: () => now,
+      // Work comes for one while the first is unloaded; `back` is loaded again at once, for somebody who waited.
+      members: () => ['at-work', 'first', 'called', 'back', 'last'].filter(id => id === 'back' || !released.includes(id))
+        .map(id => member({ sessionId: id, busy: id === 'at-work' || (id === 'called' && released.length > 0) })),
       release: async id => { released.push(id); return { ok: true } },
     })
-    expect(released).toEqual(['ready'])
-    expect(result.unloaded).toEqual(['ready'])
-    const off = await runIdleUnloadSweep({
-      enabled: () => false, thresholdMs: () => 4 * HOUR, members: () => [member()],
-      release: async () => { throw new Error('must not release') },
-    })
-    expect(off.unloaded).toEqual([])
+    expect(await sweep()).toEqual({ unloaded: ['first', 'back', 'last'] })
+    expect(released).toEqual(['first', 'back', 'last'])
+    // Switched off, it unloads nobody, or nobody more.
+    released.length = 0
+    expect(await sweep(() => false)).toEqual({ unloaded: [] })
+    expect(await sweep(() => released.length === 0)).toEqual({ unloaded: ['first'] })
   })
 
-  it('tells why it leaves each loaded member loaded, a refused unload included; one it unloaded, or found unloaded, is not in it', async () => {
-    let why: ReadonlyMap<string, readonly string[]> = new Map()
+  it('tells why each loaded member stays loaded, a refused unload included, which the sweep asks for once; one it unloaded, or found unloaded, is not in it', async () => {
+    const asked: string[] = []
+    const told: Array<ReadonlyMap<string, readonly string[]>> = []
     await runIdleUnloadSweep({
-      enabled: () => true, thresholdMs: () => 4 * HOUR, nowMs: () => now, awake: read => { why = read },
+      enabled: () => true, thresholdMs: 4 * HOUR, nowMs: () => now, awake: read => { told.push(read) },
       members: () => [
         member({ sessionId: 'at-work', busy: true, openTickets: 1 }), member({ sessionId: 'cold', loaded: false }), member({ sessionId: 'moved' }),
-        member({ sessionId: 'broken' }), member({ sessionId: 'unloaded' }), member({ sessionId: 'next' }),
+        member({ sessionId: 'broken' }), member({ sessionId: 'unloaded', loaded: !asked.includes('unloaded') }),
       ],
-      release: async id => { if (id === 'broken') throw new Error('no'); return id === 'moved' ? { ok: false, reason: 'changed' } : { ok: true } },
+      release: async id => { asked.push(id); if (id === 'broken') throw new Error('no'); return id === 'moved' ? { ok: false, reason: 'changed' } : { ok: true } },
     })
-    expect([...why]).toEqual([['at-work', ['busy', 'open-tickets']], ['moved', ['release-changed']], ['broken', ['release-failed']], ['next', []]])
+    expect(asked).toEqual(['moved', 'broken', 'unloaded'])
+    // Told before each unload as well: who is due has no reason.
+    expect([...told[0]!]).toEqual([['at-work', ['busy', 'open-tickets']], ['moved', []], ['broken', []], ['unloaded', []]])
+    expect([...told.at(-1)!]).toEqual([['at-work', ['busy', 'open-tickets']], ['moved', ['release-changed']], ['broken', ['release-failed']]])
+  })
+
+  it('forgets the reasons of the last sweep, and logs one line, when the sessions cannot be read', async () => {
+    let why: ReadonlyMap<string, readonly string[]> = new Map([['s1', ['open-in-page']]])
+    const lines: string[] = []
+    expect(await runIdleUnloadSweep({
+      enabled: () => true, thresholdMs: 4 * HOUR, awake: read => { why = read }, log: line => { lines.push(line) },
+      members: () => { throw new Error('no state') }, release: async () => ({ ok: true }),
+    })).toEqual({ unloaded: [] })
+    expect([[...why], lines]).toEqual([[], ['idle unload could not read the sessions: Error: no state']])
   })
 
   it('has words on the workbench for every reason', () => {
     const held = member({
-      busy: true, idleSinceMs: now - HOUR, queues: { queued: 1, steered: 0 }, shellJobsQuiet: false, executorBackgroundJobs: true, materializing: true,
-      openTickets: 1, pendingOutbox: 1, pendingDecisions: 1, unsettledTasks: true, subagentRunning: true, armedRelease: true, openInPage: true, goalPhase: 'active',
+      archived: true, busy: true, idleSinceMs: now - HOUR, queues: { queued: 1, steered: 0 }, shellJobsQuiet: false, executorBackgroundJobs: true, materializing: true,
+      openTickets: 1, pendingOutbox: 1, pendingDecisions: 1, unsettledTasks: true, subagentRunning: true, armedRelease: true, openInPage: true, goalRunning: true,
     })
-    const codes = [held, ...(['paused', 'blocked'] as const).map(goalPhase => member({ goalPhase })), ...['excluded', 'log-too-large', 'heap-expansion'].map(wakeRefusal => member({ wakeRefusal }))]
+    const codes = [held, ...['excluded', 'log-too-large', 'heap-expansion'].map(wakeRefusal => member({ wakeRefusal }))]
       .flatMap(row => unloadBlockers(row, now, 4 * HOUR))
-    expect(new Set(codes).size).toBe(19)
+    expect(new Set(codes).size).toBe(18)
     for (const code of codes) expect(sleepLine({ live: true, awake: [code] })).not.toMatch(/[a-z]/)
-    expect(sleepLine({ live: true, awake: ['goal-unknown', 'release-changed'] })).toBe('上次查看没睡：状态读不出（goal）、卸载没成（changed）')
-    expect(sleepLine({ live: true, awake: [] })).toBe('空闲够久，下次查看就睡')
+    // Two readings that failed are one thing to whoever looks at the page.
+    expect(sleepLine({ live: true, awake: ['goal-unknown', 'release-changed', 'tasks-unknown'] })).toBe('上次查看没睡：有状态读不出、卸载没成')
+    expect(sleepLine({ live: true, awake: [] })).toBe('空闲够久，轮到它就睡')
     for (const unsaid of [{ live: true }, { live: false }, { live: false, awake: ['busy'] }]) expect(sleepLine(unsaid)).toBe('')
   })
 })

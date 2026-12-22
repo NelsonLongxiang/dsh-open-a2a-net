@@ -11,7 +11,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { mkdtempSync } from '../temp-dirs.ts'
 import { LayoutStore } from '../../src/layout-store.ts'
 import { registerAdminFaces } from '../../src/faces/admin.ts'
-import { registerSuperagentFaces, superagentFaceRefusalNext, type SuperagentFaceDeps } from '../../src/faces/superagent.ts'
+import { liveSeatCwds, registerSuperagentFaces, superagentFaceRefusalNext, type SuperagentFaceDeps } from '../../src/faces/superagent.ts'
 import { OWNER_DELEGATE_HEADER } from '../../src/superagent/host/owner-delegate.ts'
 import { TicketDirRetirer, type TicketDirRetireReport } from '../../src/superagent/host/ticket-dir-retire.ts'
 import { ticketDirPurger } from '../../src/superagent/host/ticket-dir-purge.ts'
@@ -61,6 +61,7 @@ async function fixture(extra: Partial<SuperagentFaceDeps> = {}) {
     readJsonBody: (req: IncomingMessage, _res: ServerResponse, use: (body: Record<string, unknown>) => void) => {
       let body = ''; req.on('data', part => { body += String(part) }); req.on('end', () => use(JSON.parse(body)))
     },
+    seatCwds: () => liveSeatCwds(sessionNodes as never),
     ...extra,
   } as unknown as SuperagentFaceDeps
   registerSuperagentFaces(ctx.webServer, deps)

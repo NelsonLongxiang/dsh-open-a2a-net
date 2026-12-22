@@ -1,5 +1,5 @@
 /**
- * Members the host unloads for being idle: since when one sleeps, and why another does not (the state's `asleepSince`
+ * Sessions the host unloads for being idle: since when one sleeps, and why another does not (the state's `asleepSince`
  * and `awake`, #990). Work, or anything said to it, loads a sleeping one again; any other session that is not loaded
  * is cold.
  * @module nexus-stage/sleep
@@ -15,7 +15,8 @@ export interface SleepFacts {
 
 const WHY: Readonly<Record<string, string>> = {
   busy: '正在干活',
-  'below-threshold': '刚有过动静',
+  archived: '已归档',
+  'below-threshold': '空闲还不够久',
   'queue-non-empty': '有消息在排队',
   'active-shell-jobs': '有命令在后台跑',
   'executor-background-jobs': '工单的后台任务在跑',
@@ -28,16 +29,13 @@ const WHY: Readonly<Record<string, string>> = {
   'open-in-page': '网页开着',
   'unsettled-tasks': '有任务没结清',
   'goal-active': '目标进行中',
-  'goal-paused': '目标暂停着',
-  'goal-blocked': '目标卡着',
   'wake-excluded': '设置里不让自动唤醒它',
   'wake-log-too-large': '日志太大，睡了叫不醒',
   'wake-heap-expansion': '日志太大，睡了叫不醒',
 }
 
-/** A code without words of its own is a reading that failed, or an unload that did. */
-const inWords = (code: string): string => WHY[code]
-  ?? (code.startsWith('release-') ? `卸载没成（${code.slice(8)}）` : code.endsWith('-unknown') ? `状态读不出（${code.slice(0, -8)}）` : code)
+/** A code without words of its own is a reading that failed, or an unload that did; which one, the state says. */
+const inWords = (code: string): string => WHY[code] ?? (code.startsWith('release-') ? '卸载没成' : code.endsWith('-unknown') ? '有状态读不出' : code)
 
 export const asleep = (row: SleepFacts): boolean => row.live !== true && row.asleepSince !== undefined
 
@@ -49,7 +47,7 @@ export function sleepLine(row: SleepFacts): string {
     return `睡着（${since.getMonth() + 1}月${since.getDate()}日 ${clock} 起），有活或有人找就醒`
   }
   if (row.live !== true || row.awake === undefined) return ''
-  return row.awake.length === 0 ? '空闲够久，下次查看就睡' : `上次查看没睡：${row.awake.map(inWords).join('、')}`
+  return row.awake.length === 0 ? '空闲够久，轮到它就睡' : `上次查看没睡：${[...new Set(row.awake.map(inWords))].join('、')}`
 }
 
 /** The same line where only what stands out belongs: a sleeping member, and one idle long enough that something keeps awake. */

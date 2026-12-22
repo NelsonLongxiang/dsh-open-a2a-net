@@ -180,8 +180,8 @@ export const problemText = (problem: HealthProblem): string =>
     : `extraTools 中的工具 ${problem.title ?? ''} 未在宿主注册（${problem.detail ?? ''}）；请核对已注册的工具公开名`
   )
   : problem.code === 'member-not-loaded' ? `成员会话 ${whoOf(problem)} 没有加载，工单派不给它，打开这个会话即可`
-  : problem.code === 'member-wake-refused' ? `成员会话 ${whoOf(problem)} 已空闲卸载，来活时唤醒失败（${problem.detail ?? ''}），它的活可能还在等。失败 10 分钟后的下一次交接会再试：内存类原因要等宿主内存回落，日志太大无法回放（heap-expansion、log-too-large）要先轮转它的日志；也可以请总工把活改派给已加载的成员`
-  : problem.code === 'member-wake-held' ? `成员会话 ${whoOf(problem)} 已空闲卸载，来活时的唤醒因宿主内存超出唤醒预算（${problem.detail ?? ''}）挂在唤醒队列里，它的活可能还在等这次唤醒。宿主内存回落后唤醒守卫会再查一次，日志太大无法回放（heap-expansion、log-too-large）时仍会被拒，要先轮转它的日志；也可以请总工把活改派给已加载的成员`
+  : problem.code === 'member-wake-refused' ? `会话 ${whoOf(problem)} 已空闲卸载，来活时唤醒失败（${problem.detail ?? ''}），它的活可能还在等。失败 10 分钟后的下一次交接会再试：内存类原因要等宿主内存回落，日志太大无法回放（heap-expansion、log-too-large）要先轮转它的日志；派给成员的活，也可以请总工改派给已加载的成员`
+  : problem.code === 'member-wake-held' ? `会话 ${whoOf(problem)} 已空闲卸载，来活时的唤醒因宿主内存超出唤醒预算（${problem.detail ?? ''}）挂在唤醒队列里，它的活可能还在等这次唤醒。宿主内存回落后唤醒守卫会再查一次，日志太大无法回放（heap-expansion、log-too-large）时仍会被拒，要先轮转它的日志；派给成员的活，也可以请总工改派给已加载的成员`
   : problem.code === 'ticket-orphaned' ? `工单「${problem.title ?? problem.ticketId ?? ''}」没有持票席：最近一次派单还在进行，却没有成员在做`
   : problem.code === 'ticket-quiet' ? `工单「${problem.title ?? problem.ticketId ?? ''}」已经 ${String(problem.minutes ?? 0)} 分钟没有动静`
   : problem.code === 'tickets-queued' ? queuedText(problem, session => cleanName(problem.name) ?? session)

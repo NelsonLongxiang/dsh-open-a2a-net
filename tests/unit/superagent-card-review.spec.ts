@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os'
 
 type Row = { id: string; session_id: string; state: string; origin?: string | null }
 
-async function team(o: { caps?: boolean; origin?: boolean; rows?: Row[]; deliver?: (id: string) => boolean; home?: string; clock?: { ms: number }; observer?: string } = {}) {
+async function team(o: { caps?: boolean; origin?: boolean; rows?: Row[]; deliver?: (id: string, told: boolean) => boolean; home?: string; clock?: { ms: number }; observer?: string } = {}) {
   const { SuperagentHost } = await import('../../src/superagent/host/index.ts')
   const { registerSuperagentTools } = await import('../../src/superagent/host/tools.ts')
   const observer = o.observer ?? 'session-o'
@@ -23,7 +23,7 @@ async function team(o: { caps?: boolean; origin?: boolean; rows?: Row[]; deliver
   const clock = o.clock ?? { ms: Date.parse('2026-11-25T00:00:00Z') }
   const h = new SuperagentHost({
     canvasTeam: (name: string) => name === 'team' ? { local: ['session-r', 'session-m', observer], remote: [] } : undefined, home: o.home ?? mkdtempSync(join(tmpdir(), 'sa-rev-')), logger: { info: () => {}, warn: () => {} },
-    deliverToSession: (id: string) => { order.push(`tell ${id}`); return (o.deliver ?? (() => true))(id) }, awaken: async (id: string) => { order.push(`load ${id}`) }, interval: () => () => {}, memberTurn: () => ({ quiet: true, text: '' }), sessionName: (id: string) => id, presetOf: (id: string) => presets[id],
+    deliverToSession: (id: string, _text: string, _meta: unknown, options?: { again?: boolean }) => { order.push(`tell ${id}`); return (o.deliver ?? (() => true))(id, options?.again === true) }, awaken: async (id: string) => { order.push(`load ${id}`) }, interval: () => () => {}, memberTurn: () => ({ quiet: true, text: '' }), sessionName: (id: string) => id, presetOf: (id: string) => presets[id],
     now: () => new Date(clock.ms).toISOString(), sessionBusy: () => false,
     ...(o.caps === false ? {} : { castCapabilities: () => ({ modes: ['insert', 'queue'], origin: o.origin !== false, confirmedDelivery: true }) }),
     castCard: (input: Record<string, unknown>) => { casts.push(input); const id = `q${String(casts.length)}`; rows.push({ id, session_id: String(input.sessionId), state: 'waiting', origin: (input.origin as string | undefined) ?? null }); return { ok: true, queued: 1, id } },
@@ -68,23 +68,26 @@ describe('a cast into a seat that sleeps', () => {
     expect(m.order).toEqual([])
     await m.h.stop()
   })
-  it('loads the seat to arm a release into it, and the armed release holds the seat until it ends', async () => {
+  it('leaves the seat asleep when a release is armed into it, and tells it once the release casts its card', async () => {
     const m = await team()
-    const held = (): boolean | undefined => m.h.localMemberResetWorkloads('').find(row => row.sessionId === 'session-m')?.armedRelease
-    expect(held()).toBe(false)
     expect(await m.cast({ mode: 'release', when: 'idle:10', expires_hours: 1 })).toMatchObject({ ok: true, mode: 'release' })
-    expect(m.order).toEqual(['load session-m'])
-    expect(held()).toBe(true)
-    m.clock.ms += 2 * 3_600_000
     m.h.releaseTick()
-    expect(held()).toBe(false)
+    m.clock.ms += 5 * 60_000
+    m.h.releaseTick()
+    expect([m.order, m.casts]).toEqual([[], []])
+    m.clock.ms += 5 * 60_000
+    m.h.releaseTick()
+    m.h.releaseTick()
+    expect(m.casts).toHaveLength(1)
+    expect(m.order).toEqual(['tell session-m'])
     await m.h.stop()
   })
 })
 
 describe('#910 review B2: what is reported is what happened', () => {
   it('the wake is sent, not live, or failed — woken only when sent', async () => {
-    const m = await team({ deliver: () => false })
+    // The seat sleeps on, its wake refused: the host answers so only to who wants a refusal told, and keeps the words of anyone else.
+    const m = await team({ deliver: (_id, told) => !told })
     expect(await m.cast({})).toMatchObject({ ok: true, woken: false, wake: 'not-live' })
     const n = await team({ deliver: () => { throw new Error('boom') } })
     expect(await n.cast({})).toMatchObject({ ok: true, woken: false, wake: 'failed' })

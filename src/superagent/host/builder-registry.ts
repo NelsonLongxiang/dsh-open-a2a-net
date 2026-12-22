@@ -38,7 +38,8 @@ export class BuilderRegistry {
 
   /**
    * Bring the notes up to date with what is loaded now and answer the builder rows' sessions.
-   * @param input.loaded - the sessions loaded now, each with the preset it runs (undefined when unreadable).
+   * @param input.loaded - the sessions loaded now, and those that sleep (a request to one wakes it), each with the preset
+   *   it runs (undefined when unreadable).
    * @param input.onTeam - whether a session holds a team role (a builder on a team is no longer a builder).
    * @param input.known - every other local session the host knows (joined, or mounted), not loaded now.
    * @returns the builder sessions: loaded ones running the builder preset, and noted ones not loaded now.

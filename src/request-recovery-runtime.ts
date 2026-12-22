@@ -16,6 +16,8 @@ export interface RequestRecoveryRuntimeDeps {
  cli:(home:string,caller:string)=>Promise<A2aPeerCard|undefined>
  localCli:(caller:string)=>A2aPeerCard|undefined
  target:(team:string)=>Agent|undefined
+ /** Load the receiver when it sleeps, and wait for it. */
+ awaken:(session:string)=>Promise<void>
  targetValid:(agent:Agent,team:string)=>boolean
  post:(home:string,path:string,body:Record<string,unknown>)=>Promise<Record<string,unknown>>
  now?:()=>number
@@ -39,7 +41,9 @@ export class RequestRecoveryRuntime {
  }
  async grant(raw:unknown,reconciliation:string,checked:boolean):Promise<RecoveryPermit>{
   const proposal=verifyRecoveryProposal(raw);if(!proposal)throw Error('invalid original proposal')
-  const b=proposal.binding,target=this.d.target(b.target)
+  const b=proposal.binding
+  if(b.receiverKey===this.key)await this.d.awaken(b.receiverSession)
+  const target=this.d.target(b.target)
   if(b.receiverKey!==this.key||b.receiverHome!==this.d.home()||!target||String(target.id)!==b.receiverSession||!this.d.targetValid(target,b.target))throw Error('exact original receiver unavailable')
   await this.peer(b.senderHome,b.senderKey,b.caller,b.cliKey)
   if(this.d.target(b.target)!==target||!this.d.targetValid(target,b.target)||b.receiverHome!==this.d.home())throw Error('receiver changed while reconciling')
@@ -51,7 +55,9 @@ export class RequestRecoveryRuntime {
  }
  async inspect(raw:unknown,input:{caller:string;hostKey:string;home:string;team:string;message:string;taskId:string;contextId:string;noWait:boolean;callback?:string}):Promise<{binding:RecoveryBinding;claim:RecoveryClaim}>{
   const permit=verifyRecoveryPermit(raw);if(!permit)throw Error('invalid request permit')
-  const b=permit.proposal.binding,target=this.d.target(input.team)
+  const b=permit.proposal.binding
+  if(b.receiverKey===this.key)await this.d.awaken(b.receiverSession)
+  const target=this.d.target(input.team)
   if(!target||!this.d.targetValid(target,input.team)||String(target.id)!==b.receiverSession||b.receiverHome!==this.d.home())throw Error('fixed recovery target is not live')
   await this.peer(b.senderHome,b.senderKey,b.caller,b.cliKey)
   if(this.d.target(input.team)!==target||!this.d.targetValid(target,input.team))throw Error('fixed recovery target changed')

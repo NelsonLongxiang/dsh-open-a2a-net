@@ -106,6 +106,8 @@ export function builderRefusalNext(code: string): string {
       return 'run GET /__dsh_a2a/superagent/builder?view=builders to confirm the builder session is loaded and live, then retry'
     case 'deliver-failed':
       return 'check builder session health via GET /__dsh_a2a/superagent/builder?view=builders and retry delivery'
+    case 'internal-error':
+      return "read why in the host log ('control route failed'), then retry"
     default:
       return 'inspect the error above and retry with valid builder face parameters'
   }
@@ -113,7 +115,10 @@ export function builderRefusalNext(code: string): string {
 
 export interface BuilderRequestFaceDeps {
   readonly store: BuilderRequestStore
+  /** Whether the session is a team builder that is loaded, or sleeps. */
   readonly isBuilder: (sessionId: string) => boolean
+  /** Load a builder that sleeps, and wait for it: what is delivered to it and read from it needs it loaded. */
+  readonly awaken?: (sessionId: string) => Promise<void>
   readonly deliver: (sessionId: string, message: UserMessage) => { ok: true } | { ok: false; status: number; code: string; error: string }
   readonly eventsOf: (sessionId: string) => IndexedEvents
   readonly statusOf: (sessionId: string) => 'running' | 'idle' | 'offline'
@@ -165,6 +170,8 @@ export function registerBuilderFace(server: WebServer, d: BuilderFaceDeps): void
       const refuse = (status: number, code: string, error: string, extra?: Record<string, unknown>): void => {
         send(status, { ok: false, code, error, next: builderRefusalNext(code), ...(extra ?? {}) })
       }
+      // What throws once a builder was waited for is past the control route's own guard: it is logged and answered as there.
+      const failed = (error: unknown): void => { d.ctx.logger('a2a').warn('control route failed: %s', String(error)); if (!res.headersSent) refuse(500, 'internal-error', 'internal error') }
       if (req.method !== 'GET' && req.method !== 'POST') { refuse(405, 'method', 'method must be GET or POST'); return }
       let connection: unknown
       try { connection = d.ctx.get('connection') } catch { /* refused below */ }
@@ -188,16 +195,20 @@ export function registerBuilderFace(server: WebServer, d: BuilderFaceDeps): void
           if (id === '') { refuse(400, 'id', 'id is required'); return }
           const thread = d.requests.store.get(id)
           if (thread === undefined) { refuse(404, 'no-thread', `no builder request thread ${id}`); return }
-          const inventory = d.inventory()
-          send(200, {
-            ok: true,
-            thread: buildThreadView(
-              thread,
-              d.requests.eventsOf(thread.builder),
-              inventory.staffing as ReadonlyArray<{ id: string; state: string; summary?: string; at: string; ops?: readonly unknown[]; by?: { session?: string } }>,
-              d.requests.statusOf(thread.builder),
-            ),
-          })
+          const { awaken, eventsOf, statusOf } = d.requests
+          const answer = (): void => {
+            const inventory = d.inventory()
+            send(200, {
+              ok: true,
+              thread: buildThreadView(
+                thread,
+                eventsOf(thread.builder),
+                inventory.staffing as ReadonlyArray<{ id: string; state: string; summary?: string; at: string; ops?: readonly unknown[]; by?: { session?: string } }>,
+                statusOf(thread.builder),
+              ),
+            })
+          }
+          Promise.resolve(awaken?.(thread.builder)).then(answer).catch(failed)
           return
         }
         if (view === 'blueprint') {
@@ -279,7 +290,14 @@ export function registerBuilderFace(server: WebServer, d: BuilderFaceDeps): void
       }
       const requester = proof.delegate !== undefined ? { id: proof.delegate.id, name: proof.delegate.name } : { id: null, name: 'browser-owner' }
       const requests = d.requests
-      d.readJsonBody(req, res, (body) => {
+      /** @param awake - the builder this speaks to was loaded for it. */
+      const act = (body: Record<string, unknown>, awake = requests.awaken === undefined): void => {
+        const wake = (builder: string): void => {
+          requests.awaken!(builder).then(() => {
+            // Said before the audit line: that is for what was accepted.
+            if (requests.isBuilder(builder) && requests.statusOf(builder) === 'offline') refuse(409, 'not-live', 'builder session is not loaded'); else act(body, true)
+          }).catch(failed)
+        }
         const fields = (body ?? {}) as Record<string, unknown>
         // #903 (903-1a): the door admits a scoped delegate holding any builder write; the body says which write this is, and the
         // scope must carry exactly that one. An action the face does not serve ends at the 400 below. An unscoped legacy delegate
@@ -297,6 +315,7 @@ export function registerBuilderFace(server: WebServer, d: BuilderFaceDeps): void
             refuse(409, 'not-builder', 'target session is not a live team builder session')
             return
           }
+          if (!awake) { wake(checked.builder); return }
           const { thread, entry } = requests.store.prepareRequest({
             builder: checked.builder,
             scene: checked.scene,
@@ -325,6 +344,8 @@ export function registerBuilderFace(server: WebServer, d: BuilderFaceDeps): void
         if (fields.action === 'answer') {
           const checked = validateBuilderAnswerInput({ id: fields.id, text: fields.text })
           if (!checked.ok) { send(400, { ...checked, next: builderRefusalNext(checked.code) }); return }
+          const asked = requests.store.get(checked.id)
+          if (!awake && asked !== undefined) { wake(asked.builder); return }
           const prepared = requests.store.prepareAnswer(checked.id, { text: checked.text, requester })
           if (prepared === undefined) { refuse(404, 'no-thread', `no builder request thread ${checked.id}`); return }
           if (!requests.isBuilder(prepared.thread.builder)) {
@@ -405,7 +426,8 @@ export function registerBuilderFace(server: WebServer, d: BuilderFaceDeps): void
           return
         }
         refuse(400, 'action', 'action must be request, answer, review, or withdraw')
-      }, BUILDER_BODY_MAX_BYTES)
+      }
+      d.readJsonBody(req, res, body => { act(body) }, BUILDER_BODY_MAX_BYTES)
     }),
   }), 'a2a: owner user scope — team builders')
 }

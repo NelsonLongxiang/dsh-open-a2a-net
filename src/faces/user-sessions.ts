@@ -32,6 +32,8 @@ export interface UserSessionFaceDeps {
   readonly scanSessionLogList: () => Array<{ id: string; mtimeMs: number }>
   readonly nameOf: (agent: unknown) => string
   readonly teamOf: (agent: unknown) => string
+  /** The name and team of a session the host unloaded for being idle. */
+  readonly asleepRow?: (id: string) => { readonly name?: string | undefined; readonly team: string } | undefined
   readonly roleOf: (id: string) => SeatRole
   readonly memberAccept?: { get(id: string): boolean | undefined; set(id: string, accepting: boolean): void }
   /** Mark a live session as holding text from beyond this host. */
@@ -263,8 +265,8 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
         ...hostDeps,
         accepting: id => d.memberAccept?.get(id),
         ids: () => [...new Set([...d.liveSessions.keys(), ...d.joinedSessions.list()])],
-        name: id => { const agent = d.liveSessions.get(id); return agent === undefined ? id : d.nameOf(agent) },
-        team: id => { const agent = d.liveSessions.get(id); return agent === undefined ? null : d.teamOf(agent) },
+        name: id => { const agent = d.liveSessions.get(id); return agent === undefined ? d.asleepRow?.(id)?.name ?? id : d.nameOf(agent) },
+        team: id => { const agent = d.liveSessions.get(id); return agent === undefined ? d.asleepRow?.(id)?.team ?? null : d.teamOf(agent) },
         mtimeMs: id => mtimes.get(id),
       }, team === undefined ? {} : { team })
       if (!proof.commit({ action: 'sessions', ...(team !== undefined ? { target: team } : {}) })) { auditRefused(res); return }

@@ -1130,8 +1130,7 @@ export class SuperagentHost {
         const busy = part(() => this.d.sessionBusy?.(row.sessionId))
         const queues = part(() => this.d.seatQueues?.(row.sessionId))
         const report = reports.get(row.sessionId)
-        // A member that sleeps was unloaded for being idle, and there is no agent to ask.
-        const idle = this.d.idleReleased?.(row.sessionId) === true || (busy === undefined ? undefined : !busy)
+        const idle = busy === undefined ? undefined : !busy
         return { session: row.sessionId, role: row.role === 'router' ? 'router' as const : 'member' as const, loaded: row.loaded, idle,
           openTickets: this.executor.ticketsOf(row.sessionId).length, ...(report !== undefined ? { lastReport: report.state } : {}), queued: queues === undefined ? 0 : queues.queued + queues.steered }
       })
@@ -4472,18 +4471,19 @@ export class SuperagentHost {
       if (mode === 'trigger') entry.triggerAt = now
     }
     // #902 review (#910 B2): the wake is reported as it went — sent, the target not live here, or failed — never assumed.
+    // Only who casts now is told that it did not go and may cast again: what a release says is kept for a seat that sleeps.
     let wakeResult: 'none' | 'sent' | 'not-live' | 'failed' = 'none'
     if (wake) {
-      try { wakeResult = this.d.deliverToSession(target, '[superagent card] 团队观察者投来一张卡，会在你下一步看到；它不是新的指令，不授予任何权限。') ? 'sent' : 'not-live' } catch { wakeResult = 'failed' }
+      try { wakeResult = this.d.deliverToSession(target, '[superagent card] 团队观察者投来一张卡，会在你下一步看到；它不是新的指令，不授予任何权限。', undefined, { again: release === undefined }) ? 'sent' : 'not-live' } catch { wakeResult = 'failed' }
     }
     limits[target] = entry
     const recorded = this.saveCastLimits(limits)
     return { ok: true, mode, queued: out.queued ?? 1, woken: wakeResult === 'sent', wake: wakeResult, ...(recorded ? {} : { limitsRecorded: false }), ...(typeof out.id === 'string' ? { id: out.id } : {}), ...(origin !== undefined ? { origin } : {}), basis }
   }
 
-  /** Before a cast runs: load its target when it sleeps, as a release fires into a running seat only. A queued card waits for the target's next turn. */
+  /** Before a cast runs: load its target when it sleeps. A queued card waits for the target's next turn; a release casts later, and that wakes a seat that sleeps. */
   async awakenForCast(observer: string, input: Parameters<SuperagentHost['castCard']>[1]): Promise<void> {
-    if (input.mode === 'queue') return
+    if (input.mode === 'queue' || input.mode === 'release') return
     const checked = this.castCheck(observer, input)
     if (!('refusal' in checked)) await this.d.awaken?.(checked.target)
   }
@@ -5306,7 +5306,7 @@ export class SuperagentHost {
     return { ok: false, code: 'op' }
   }
 
-  peerMemberDelivery(op: unknown, member: unknown, signerKey: string, team: unknown, raw: unknown): Record<string, unknown> {
+  async peerMemberDelivery(op: unknown, member: unknown, signerKey: string, team: unknown, raw: unknown, awake = false): Promise<Record<string, unknown>> {
     const served = this.settingsValue.serves
     if (!served || served.key !== signerKey || served.team === undefined || served.team !== team) return { ok: false, code: 'not-team' }
     const local = typeof member === 'string' ? this.d.localSessionOf?.(member) : undefined
@@ -5335,6 +5335,11 @@ export class SuperagentHost {
     if (op !== 'peer-channel-message') return { ok: false, code: 'op' }
     if (prior) return { ok: true, status: prior.status, replayed: true }
     if (!this.memberAccepting(local)) return { ok: false, code: 'member-accept', error: MEMBER_ACCEPT_REFUSAL }
+    // As in teamMessage, the wait comes first, and all of the above is checked again after it. The sending host waits 15 seconds.
+    if (!awake) {
+      await this.d.awaken?.(local, 10_000)
+      return this.peerMemberDelivery(op, member, signerKey, team, raw, true)
+    }
     try { this.peerChannels.reserve(owner, message) } catch { return { ok: false, code: 'storage' } }
     try {
       const status = this.d.deliverPeerMessage?.(local, message, binding) ?? 'refused'
@@ -7566,7 +7571,7 @@ export class SuperagentHost {
       if (entry.delivered || entry.candidate.triggers.some(t => this.splits.cleanupTrigger(t.id))) continue
       const open = this.store.tickets.open()
       const requeued = new Set(entry.candidate.triggers.filter(t => this.store.triggers.disposition(t.id)?.requeued === true).map(t => t.id))
-      if (!this.d.deliverToSession(router, candidateCard(entry.candidate, this.settingsValue, open, requeued, [...this.teamCardLines(), ...this.named.cardLines(entry.candidate.triggers.map(t => t.id)), ...this.yglRouterLines(router), ...this.promptCardLines('communication')], { a2aRoot: this.d.hasTool?.(router, A2A_ROOT_TOOL_NAME) === true }))) return
+      if (!this.d.deliverToSession(router, candidateCard(entry.candidate, this.settingsValue, open, requeued, [...this.teamCardLines(), ...this.named.cardLines(entry.candidate.triggers.map(t => t.id)), ...this.yglRouterLines(router), ...this.promptCardLines('communication')], { a2aRoot: this.d.hasTool?.(router, A2A_ROOT_TOOL_NAME) === true }), undefined, { again: true })) return
       entry.delivered = true
       try { this.engine.candidateDelivered(evalId) } catch (error) { this.d.logger.warn('superagent: candidate %s delivered but not recorded: %s', evalId, String(error)) }
     }
@@ -8152,7 +8157,7 @@ export class SuperagentHost {
     }
     const text = `[superagent decision] ${auto.deliveryId} 宿主按属主设置自动采纳了你提的决策卡的推荐项（非属主本人，等了 ${String(auto.minutes)} 分钟无人处理）：${card.question}\n决定：${card.recommended}\n这不是属主的指令：不开新工单，不放宽你的权限或接单规则；属主仍可改判。`
     let delivered = false
-    try { const out = this.d.deliverToSession(card.by, text); delivered = typeof out === 'boolean' ? out : out.ok } catch (error) { this.d.logger.warn('superagent: automatic decision %s not told yet: %s', card.id, String(error)) }
+    try { const out = this.d.deliverToSession(card.by, text, undefined, { again: true }); delivered = typeof out === 'boolean' ? out : out.ok } catch (error) { this.d.logger.warn('superagent: automatic decision %s not told yet: %s', card.id, String(error)) }
     if (delivered) this.decisions.autoApproveDelivered(card.id, this.now())
   }
 
@@ -8544,7 +8549,6 @@ export class SuperagentHost {
     const openTickets = this.store.tickets.where(ticket => ticket.ended === undefined)
     const pendingOutbox = this.store.messages.pending()
     const waitingCards = this.decisionCards()
-    const releaseTargets = new Set(this.releases().filter(row => row.state === 'armed' || row.state === 'releasing').map(row => row.session_id))
     return localMembers.map(sessionId => {
       // #1525: a ticket the team keeps offering to the member is its work too, so it is not unloaded before the next try.
       const ticketIds = new Set([...this.executor.ticketsOf(sessionId), ...this.executor.offeredTo(sessionId)])
@@ -8561,7 +8565,6 @@ export class SuperagentHost {
         pendingOutbox: outboxCount,
         pendingDecisions: decisionCount,
         executorBackgroundJobs: this.executor.hasBackgroundJobs(sessionId),
-        armedRelease: releaseTargets.has(sessionId),
       }
     })
   }
@@ -8590,11 +8593,11 @@ export class SuperagentHost {
       if (router !== undefined && !loaded(router) && !excluded(router) && !sessionLogEval.suppressNotLoaded.has(router)) out.push({ code: 'router-not-loaded', session: router })
       for (const member of members) if (!loaded(member) && !excluded(member) && !sessionLogEval.suppressNotLoaded.has(member)) out.push({ code: 'member-not-loaded', session: member })
     }
-    // #1502: a member unloaded for being idle counts as loaded (work wakes it), so a wake that failed for its work is said
+    // #1502: a seat unloaded for being idle counts as loaded (work wakes it), so a wake that failed for its work is said
     // here, while the host boots too: it is a wake that failed, not a session still on its way up.
     // #1512: under `skip` and `defer` the wake may be held in the host's queue instead; that is what the work waits for now,
     // even after an earlier wake failed.
-    for (const member of members) {
+    for (const member of router === undefined ? members : [router, ...members]) {
       const held = loaded(member) ? this.d.wakeHeld?.(member) : undefined
       const why = loaded(member) && held === undefined ? this.d.wakeRefused?.(member) : undefined
       if (held !== undefined) out.push({ code: 'member-wake-held', session: member, detail: held })

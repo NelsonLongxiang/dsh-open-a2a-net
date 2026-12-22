@@ -67,6 +67,7 @@ import { TaskLedger, TASK_STALE_TTL_MS, SUMMARY_CAP, ARCHIVE_CAP, archivedEndedB
 import { formatReceipt, holdsRow, parseReceipt, receiptExtras, receiptTaskId, taskIdRefusal } from './receipt.ts'
 import { holdsOpenTicket, readSelfChecks, readSeatNotes } from './superagent/host/self-check-read.ts'
 import { SuperagentHost, workerRemotes } from './superagent/host/index.ts'
+import type { SuperagentHostDeps } from './superagent/host/deps.ts'
 import { presentsByMode, ptcGap, SeatRequests } from './superagent/ptc.ts'
 import { auditCallRefs } from './superagent/host/credential-audit.ts'
 import { registerSuperagentTools } from './superagent/host/tools.ts'
@@ -76,7 +77,7 @@ import { peerDeliveryId, peerMessageText, signPeerStatus, type PeerMessage } fro
 import { ASSISTANT_PRESET, BUILDER_PRESET, RoleTools, YGL_WORK_TOOLS, scopeKeyOf, type RoleAgent } from './superagent/host/role-tools.ts'
 import { assistantMcpServersOf } from './superagent/host/assistant-mcp.ts'
 import { ReconciliationReminders, type ReminderAgent } from './reconciliation-reminders.ts'
-import { ReconciliationInbox } from './reconciliation-inbox.ts'
+import { ReconciliationInbox, receiptDeliveryBlocked, reconciliationDue } from './reconciliation-inbox.ts'
 import { REMINDER_SCAN_MS, reminderView } from './reconciliation-state.ts'
 import { AdmittedBookkeepingError, ADMITTED_BOOKKEEPING_NOTE } from './admitted-bookkeeping.ts'
 import {FollowupAcceptanceUnknown,ACCEPTANCE_UNKNOWN_NOTE,ACCEPTANCE_INSERTED_NOTE} from './followup-admission.ts'
@@ -163,7 +164,7 @@ import { ToolCallCounts } from './tool-call-counts.ts'
 import { OriginClaimMeter } from './origin-claim-meter.ts'
 import { registerNodeFaces } from './faces/nodes.ts'
 import { NodeStore } from './node-store.ts'
-import { createNodeBinder, NodeBindings } from './node-bind.ts'
+import { createNodeBinder, NodeBindings, reminderMessage } from './node-bind.ts'
 import { NodeTasks, settledReminder } from './node-tasks.ts'
 import { githubProbe } from './node-github.ts'
 import { NEUTRAL_SOURCES, NodeReviewQueue, SessionTaint, localRoute, toolTaint } from './node-self.ts'
@@ -173,15 +174,15 @@ import { BuilderRegistry } from './superagent/host/builder-registry.ts'; import 
 import { formatBlueprintCardState } from './superagent/host/blueprint-audit.ts'; import { readSeatStatus, lastTurnReason, seatQueuesOf } from './user-sessions.ts'
 import { collectMemberSessionResetReading, createCachedMemberSessionResetReader, INPLACE_RESET_PACKAGE, INPLACE_RESET_SERVICE, MEMBER_SESSION_RESET_SWEEP_INTERVAL_MS, MemberSessionResetRunner } from './superagent/host/member-session-reset.ts'
 import { collectIdleUnloadMembers, deliverToMember, IDLE_UNLOAD_RESUME_TIMEOUT_MS, IDLE_UNLOAD_SWEEP_INTERVAL_MS,
-  releaseMemberRuntime, resumeReleasedMember, idleUnloadEnabled, idleUnloadThresholdMs, releaseIdleRuntime, runIdleUnloadSweep, OPEN_IN_PAGE_MS, type Asleep } from './superagent/host/member-idle-unload.ts'
+  releaseMemberRuntime, resumeReleasedMember, idleUnloadEnabled, releaseIdleRuntime, runIdleUnloadSweep, OPEN_IN_PAGE_MS, type Asleep, type SessionTitle } from './superagent/host/member-idle-unload.ts'
 import { symbols as cordisSymbols } from '@deepseek-ai/cordis'
 import { registerBuilderFace } from './faces/builder.ts'
 import { registerConsentFace } from './faces/consent.ts'
 import { consentWaiting } from './superagent/host/consent-waiting.ts'
 import { deadProposal } from './superagent/host/consent-liveness.ts'
 import { StructuredConsentGate, type ConsentRecord } from './superagent/host/consent-gate.ts'
-import { deliverConsentNotice } from './superagent/host/consent-notice.ts'
-import { OBSERVER_VISIBLE_INPUT_KINDS } from './superagent/host/observer-context.ts'
+import { buildConsentNotice, deliverConsentNotice } from './superagent/host/consent-notice.ts'
+import { OBSERVER_CONTEXT_TURNS_MAX, OBSERVER_VISIBLE_INPUT_KINDS } from './superagent/host/observer-context.ts'
 import { defaultGh } from './superagent/host/pr-follow.ts'
 import { createStaffing, staffingTeamRef } from './superagent/host/staffing-wiring.ts'
 import type { StaffingExecutor } from './superagent/host/staffing.ts'
@@ -243,6 +244,8 @@ import { createOrphanSubprocessReader } from './superagent/host/orphan-subproces
 import { NodeOps, ownPackageRoot } from './superagent/host/node-ops.ts'
 import {registerReceiptCapacityFace} from './faces/receipt-capacity.ts'
 import { SidebarSends } from './sidebar-sends.ts'
+import { KeptWords, type KeptWord } from './kept-words.ts'
+import { SessionFile } from './session-file.ts'
 import { PI_PLATFORM, piDeliverable, piSeatAdmission } from './superagent/platforms/pi.ts'
 import { cancelAgentTurn, memberTurnFrom, personMessageFrom, selectSessionModel, stageCardFiles } from './superagent/session-reads.ts'
 import { createFileTools, isSameHostFileTarget } from './tools/files.ts'
@@ -1301,7 +1304,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     peer:async url=>{const card=await fetchPeerCard(url);if(card)cardCache.set(url,{at:Date.now(),card});return card},linked:(url,key)=>intakeHostLinked(url,key),
     cli:(url,caller)=>client.fetchCard(url+'/a2a/cli/'+encodeURIComponent(caller)),
     localCli:caller=>{const row=cliDeposits.get(caller);if(!row)return undefined;try{const v=verifyCard(JSON.parse(row.cardJson),Date.now());return v.ok?v.card:undefined}catch{return undefined}},
-    target:team=>resolveAgentForTeam(team),
+    target:team=>resolveAgentForTeam(team),awaken:id=>awaken(id,10_000),
     targetValid:(agent,team)=>sessionTeamOf(agent)===team&&joinedSessions.has(String(agent.id))&&archivedSessionFilter()?.(String(agent.id))!==true&&superagentRouterRefusal(undefined,String(agent.id))===undefined,
     post:async(url,path,body)=>{const target=url+path,text=JSON.stringify(body),key=outboundKeyFor(url,linkKeyMap,config.apiKey);const res=await peerFetch(target,{method:'POST',headers:{'Content-Type':'application/json',...(key?{'X-API-Key':key}:{}),...originClaimHeaders({url:target,method:'POST',body:text})},body:text,signal:AbortSignal.timeout(15000)});if(!res.ok){void res.body?.cancel().catch(()=>{});throw Error('recovery peer refused HTTP '+res.status)}return await res.json() as Record<string,unknown>},
   })
@@ -1323,6 +1326,13 @@ export function apply(ctx: Context, bootConfig: Config): void {
   // is a local fact: the entry dispatches `/a2a/direct` routes and rides
   // the announced card's unsigned sessionTeams listing.
   const sessionNodes = new Map<string, Agent>()
+  /**
+   * #990: what was said to a session that sleeps, in order, until it is loaded. What a team sends again by itself (work
+   * for a ticket, a reply, a card) is not kept here but refused, as for any session that is not loaded.
+   */
+  const kept = new KeptWords(join(home, 'a2a', 'kept-words.json'), message => { logger.warn(message) })
+  /** Say what is kept for a session. Set where the deliveries are built, below: one mounted before that hears it then. */
+  let sayKept: (id: string) => void = () => {}
   /** Late-bound handle to the teams registry: mountSessionNode runs before the registry's const initializes. */
   let teamsHandle: { ofSession(sessionId: string): { applyModelFor(session: string): void } | undefined } | undefined
   // Live top-level agents: the join surface's candidates and the cold-row
@@ -1335,14 +1345,23 @@ export function apply(ctx: Context, bootConfig: Config): void {
     return name === undefined ? undefined : `${name} (${id8(id)})`
   }
   /**
-   * The agent preset a live session runs (the preset registry's inspection of its exact revision); undefined when the
-   * session is not loaded or the host has no preset registry.
+   * The agent preset a live session runs (the preset registry's inspection of its exact revision), or ran when the host
+   * unloaded it for being idle; undefined for any other session that is not loaded, or without a preset registry.
    */
   const sessionPresetOf = (id: string): string | undefined => {
     const agent = liveRoots.get(id)
+    if (agent === undefined) return asleepOf(id)?.preset
     const presets = (ctx as unknown as { get(name: string): unknown }).get('agentPresets') as { inspectCompositions?(ctx: unknown): ReadonlyArray<{ id: string }> } | undefined
-    if (agent === undefined || presets?.inspectCompositions === undefined) return undefined
+    if (presets?.inspectCompositions === undefined) return undefined
     try { return presets.inspectCompositions(agent.ctx)[0]?.id } catch { return undefined }
+  }
+  /** The names of the tools a loaded session sees; undefined when the host cannot say. */
+  const toolsOf = (agent: Agent): string[] | undefined => {
+    try {
+      const own = (agent as unknown as RoleAgent).ctx, scope = scopeKeyOf(own)
+      const tools = own?.tools as { schemas?(scope?: object): ReadonlyArray<{ name: string }> } | undefined
+      return scope === undefined ? undefined : tools?.schemas?.(scope).map(tool => tool.name)
+    } catch { return undefined }
   }
   // Node identity N2+N3: a joined session that carries a node gets that node's layers on its own scope.
   const nodeBindings = new NodeBindings(join(home, 'a2a'))
@@ -1394,9 +1413,15 @@ export function apply(ctx: Context, bootConfig: Config): void {
     if (via !== '') markLineage(exec.agent, via)
     return next()
   })
-  const nodeTasks = new NodeTasks(join(home, 'a2a'), { probe: githubProbe(), logger, onSettled: (node, p) => nodeBinder.remind(node, settledReminder(p)) })
+  const nodeTasks = new NodeTasks(join(home, 'a2a'), { probe: githubProbe(), logger, onSettled: (node, p) => {
+    // Those that run come first: one that sleeps may be loaded by the time it is asked awake.
+    const text = settledReminder(p), reached = nodeBinder.remind(node, text)
+    const asleep = nodeBindings.list().filter(row => row.node === node && asleepNow(row.session))
+    for (const row of asleep) keepFor(row.session, reminderMessage(node, text))
+    return reached + asleep.length
+  } })
   nodeTasks.schedule(ctx)
-  const nodeBinder = createNodeBinder({ store: nodeStore, bindings: nodeBindings, logger, joined: id => joinedSessions.has(id), joinedList: () => joinedSessions.list(), archived: id => archivedSessionFilter()?.(id) === true, live: id => liveRoots.get(id), tasksText: node => nodeTasks.render(node), pendingReminders: node => nodeTasks.takePending(node).map(settledReminder), selfUpdate: { store: nodeStore, queue: nodeReviews, taint: nodeTaint, events: agent => sessionEventsOf(agent as Agent), localSession: id => liveRoots.has(id) || joinedSessions.has(id), journal: actionJournal, sessionChain: (agent, session) => sessionJournalChainOf(agent, session) } })
+  const nodeBinder = createNodeBinder({ store: nodeStore, bindings: nodeBindings, logger, joined: id => joinedSessions.has(id), joinedList: () => joinedSessions.list(), archived: id => archivedSessionFilter()?.(id) === true, live: id => unloading.has(id) ? undefined : liveRoots.get(id), tasksText: node => nodeTasks.render(node), pendingReminders: node => nodeTasks.takePending(node).map(settledReminder), selfUpdate: { store: nodeStore, queue: nodeReviews, taint: nodeTaint, events: agent => sessionEventsOf(agent as Agent), localSession: id => liveRoots.has(id) || joinedSessions.has(id), journal: actionJournal, sessionChain: (agent, session) => sessionJournalChainOf(agent, session) } })
   // No boot reconcile: a joined.json that failed to parse reads as empty, and ending every binding on that
   // reading would destroy them (the 3081 lesson). A stale row is harmless — mount checks joined itself.
   ctx.effect(() => joinedSessions.onChange(() => { nodeBinder.reconcile() }), 'a2a: node bindings follow join')
@@ -1584,6 +1609,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
    * team's cold tier skips the initiator — waking the author would loop the
    * dispatch home. Bare session-team matches ignore it (an exact team match
    * is the addressed target by definition).
+   * @param failed - a canvas team's members this route could not load.
    * @returns the wake outcome: a flight, or the reason none was started.
    */
   /**
@@ -1620,12 +1646,13 @@ export function apply(ctx: Context, bootConfig: Config): void {
       && (liveRoots.has(id) || sessionNodes.has(id)) && (`${config.team}/${id8(id)}` === team || members.includes(id)))
   }
 
-  const wakeColdTeam = (team: string, skipId?: string): ColdWake => {
+  const wakeColdTeam = (team: string, skipId?: string, failed: ReadonlySet<string> = new Set()): ColdWake => {
     // F7 / #1408: reconcile with joined.json up front so forward and reverse divergence
     // converge deterministically regardless of request order.
     syncJoinedFromDisk()
-    const aliasId = joinedSessions.list().find(entry => !liveRoots.has(entry) && `${config.team}/${id8(entry)}` === team)
+    const aliasId = joinedSessions.list().find(entry => notLoaded(entry) && `${config.team}/${id8(entry)}` === team)
     const isArchived = archivedSessionFilter()
+    const canvas = aliasId === undefined ? parseCanvasTeamName(team) : undefined
     let id: string | undefined = aliasId
     if (id !== undefined) {
       if (isArchived?.(id) === true) return { kind: 'archived' }
@@ -1636,13 +1663,15 @@ export function apply(ctx: Context, bootConfig: Config): void {
         return { kind: 'blocked', reason: admission.reason, detail: wakeRefusalText(admission.reason, admission.detail) }
       }
     } else {
-      // Canvas teams wake their first admissible cold joined member (preferring normal-sized members over
-      // deferred-oversized ones; skipping archived, initiator, and wake-blocked members).
-      const canvas = parseCanvasTeamName(team)
-      const candidates = canvas === undefined
+      // Canvas teams wake the member that sleeps and stands first, as `canvasLiveAgent` reads the order; with none, their
+      // first admissible cold joined member (preferring normal-sized members over deferred-oversized ones; skipping
+      // archived, initiator, and wake-blocked members).
+      const cold = canvas === undefined
         ? []
         : canvasLocalMembersOf(canvas, true).filter(memberId =>
-          memberId !== skipId && joinedSessions.has(memberId) && !liveRoots.has(memberId) && isArchived?.(memberId) !== true)
+          memberId !== skipId && !failed.has(memberId) && joinedSessions.has(memberId) && notLoaded(memberId) && isArchived?.(memberId) !== true)
+      const asleep = cold.find(wokenInPlace)
+      const candidates = asleep === undefined ? cold : [asleep]
       if (candidates.length === 0) return runsArchived(team, skipId) ? { kind: 'archived' } : { kind: 'no-match' }
       let deferredCandidate: string | undefined
       let firstBlocked: { readonly id: string; readonly admission: Extract<ReturnType<typeof wakeCoordinator.check>, { allow: false }> } | undefined
@@ -1671,7 +1700,17 @@ export function apply(ctx: Context, bootConfig: Config): void {
     // Route demand is foreground: boot prewarm yields to it for a quiet window.
     lastWakeDemandAt = Date.now()
     const flight = materializeOnce(id, 'route', 'foreground')
-    return flight === undefined ? { kind: 'no-face' } : { kind: 'flight', flight }
+    if (flight === undefined) return { kind: 'no-face' }
+    if (canvas === undefined) return { kind: 'flight', flight }
+    // One that cannot be loaded is passed over: the members after it are read as if it were not on the canvas.
+    const passed = new Set([...failed, id])
+    return { kind: 'flight', flight: flight.catch((error: unknown) => {
+      const live = canvasLiveAgent(canvas, skipId, passed)
+      if (live !== undefined) return live
+      const next = wakeColdTeam(team, skipId, passed)
+      if (next.kind !== 'flight') throw error
+      return next.flight
+    }) }
   }
 
   /** Route-error text for a team with no live node and no wakeable cold match. */
@@ -1969,30 +2008,51 @@ export function apply(ctx: Context, bootConfig: Config): void {
     }
     const isArchived = archivedSessionFilter()
     const found = [...sessionNodes.values()].find(agent => agentId8(agent) === suffix && isArchived?.(String(agent.id)) !== true)
-    // #1488: a member whose runtime is being unloaded is handed to nobody. For that moment the route
-    // finds no match (the member is still among the live roots, so no cold wake starts either);
-    // members refuse A2A routes anyway, and a route after the unload finds the member cold.
+    // #1488: a session whose runtime is being unloaded is handed to nobody: the route takes the cold
+    // path, which waits for the unload and takes the runtime loaded after it.
     return found !== undefined && unloading.has(String(found.id)) ? undefined : found
   }
 
   /**
-   * #1488: members whose runtime is being unloaded right now. `deliverableNode` hands out nothing
+   * #1488: sessions whose runtime is being unloaded right now. `deliverableNode` hands out nothing
    * for them: the host still answers with the disposing agent and drops its inbox.
    */
   const unloading = new Set<string>()
+  /** Whether a route to the session loads it first; one being unloaded counts, as its wake waits for that. */
+  const notLoaded = (id: string): boolean => !liveRoots.has(id) || unloading.has(id)
   /**
-   * #1488: members this host unloaded for being idle and nothing has loaded since. The reconciler
+   * #1488: sessions this host unloaded for being idle and nothing has loaded since. The reconciler
    * leaves them cold (waking them would undo the unload and restart their idle clock); the work that
    * comes for one wakes it through the handover wake, whatever `superagentWakeColdMembers` says; and
    * the team counts it as loaded, since a card for it wakes it. Loading it again clears the mark.
    *
    * What each showed when it was unloaded stays with the mark: its name, preset and folder can be read from a loaded
-   * session only, and the router and the board go on naming it.
+   * session only, and the router and the board go on naming it. A host that is started again still has the marks, so it
+   * does not load everybody again; what a session said last is in memory only.
    */
-  const idleReleased = new Map<string, Asleep>()
+  const idleReleased = new SessionFile<Asleep>({
+    path: join(home, 'a2a', 'asleep.json'), what: 'who sleeps', warn: message => { logger.warn(message) },
+    write: ({ recent: _recent, ...shown }) => shown,
+  })
+  if (!idleUnloadEnabled(config.superagentIdleUnload)) for (const id of idleReleased.keys()) idleReleased.delete(id)
   const asleepOf = (id: string): Asleep | undefined => {
     const asleep = idleReleased.get(id)
     return asleep === undefined || ownerSeatNames[id] === undefined ? asleep : { ...asleep, name: ownerSeatNames[id] }
+  }
+  /** The title of a session that is loaded or sleeps; undefined for any other. */
+  const titleOf = (id: string): SessionTitle | undefined => {
+    const agent = liveRoots.get(id)
+    if (agent === undefined) return idleReleased.get(id)?.title
+    const entry = ctx.get('sessionTitle')?.get(agent.session)
+    return { ...(entry?.title !== undefined ? { title: entry.title } : {}), pinned: entry?.source.kind === 'user' }
+  }
+  /** Whether what is said to a session now is kept until it is loaded: it sleeps, or is being unloaded. */
+  const asleepNow = (id: string): boolean => (idleReleased.has(id) || unloading.has(id)) && archivedSessionFilter()?.(id) !== true
+  /** Keep what is said to a session that sleeps, and ask it awake to hear it. */
+  const keepFor = (id: string, word: KeptWord): true => {
+    kept.keep(id, word)
+    wakeForHandover(id)
+    return true
   }
   /** When each loaded session was loaded: its idle time starts no earlier. */
   const loadedAt = new WeakMap<object, number>()
@@ -2067,15 +2127,22 @@ export function apply(ctx: Context, bootConfig: Config): void {
    * dispatching session's own id — a live initiator occupying a member slot
    * must not capture the dispatch, or the message only echoes home. Inbound
    * faces pass no skip (a remote caller never equals a local member id).
+   * `failed` names the members a route could not load.
    */
-  function canvasLiveAgent(name: string | undefined, skipId?: string): Agent | undefined {
+  function canvasLiveAgent(name: string | undefined, skipId?: string, failed?: ReadonlySet<string>): Agent | undefined {
     if (name === undefined) return undefined
     for (const id of canvasLocalMembersOf(name, true)) {
-      if (id === skipId) continue
+      if (id === skipId || failed?.has(id) === true) continue
       const agent = deliverableNode(id)
       if (agent !== undefined) return agent
+      if (wokenInPlace(id)) return undefined
     }
     return undefined
+  }
+
+  /** Whether a member that sleeps keeps its place in its canvas's order: the caller's cold path wakes it for what comes. */
+  function wokenInPlace(id: string): boolean {
+    return asleepNow(id) && wakeCoordinator.check(id, 'route').allow
   }
 
   /**
@@ -2089,7 +2156,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     if (name === undefined) return undefined
     const isArchived = archivedSessionFilter()
     return canvasLocalMembersOf(name, true).find(id =>
-      id !== skipId && joinedSessions.has(id) && !liveRoots.has(id) && isArchived?.(id) !== true)
+      id !== skipId && joinedSessions.has(id) && notLoaded(id) && isArchived?.(id) !== true)
   }
 
   /**
@@ -2215,6 +2282,18 @@ export function apply(ctx: Context, bootConfig: Config): void {
     }
   }
 
+  /** The joined sessions that are not loaded, as the card and the directory list them: a route to one wakes it. */
+  function unloadedRows(): Array<{ team: string; name: string; seatName?: string; description: string; workspace?: string }> {
+    const isArchived = archivedSessionFilter()
+    return joinedSessions.list().filter(id => !liveRoots.has(id) && isArchived?.(id) !== true).map(id => ({
+      team: `${config.team}/${id8(id)}`,
+      name: ownerSeatNames[id] ?? asleepOf(id)?.name ?? `${session}-${id8(id)}`,
+      ...(ownerSeatNames[id] !== undefined ? { seatName: ownerSeatNames[id] } : {}),
+      description: 'cold — not loaded; routing here wakes the session',
+      ...(asleepOf(id)?.workspace !== undefined ? { workspace: asleepOf(id)!.workspace } : {}),
+    }))
+  }
+
   /**
    * One line of recent activity: the newest user or assistant text,
    * whitespace-collapsed and truncated.
@@ -2283,6 +2362,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     // sessions) - the start-time pass may have run before this session existed (review of #566 third round). Through the
     // late-bound handle: this function runs before the teams registry's const initializes (a TDZ crash, review four).
     teamsHandle?.ofSession(String(agent.id))?.applyModelFor(String(agent.id))
+    sayKept(String(agent.id))
   }
 
   /** Whether the boot prewarm has finished waking joined sessions: until then a session not yet loaded is not a problem. */
@@ -2313,6 +2393,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     })
     for (const agent of liveRootAgents(ctx.get('agents'))) {
       liveRoots.set(String(agent.id), agent)
+      idleReleased.delete(String(agent.id))
       if (joinedSessions.has(String(agent.id))) mountSessionNode(agent)
       nodeBinder.mount(agent, { atFrozen: true })
     }
@@ -2578,7 +2659,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
             return
           }
           while (index < ids.length
-            && (liveRoots.has(ids[index]!) || !joinedSessions.has(ids[index]!) || archivedSessionFilter()?.(ids[index]!) === true)) index += 1
+            && (liveRoots.has(ids[index]!) || idleReleased.has(ids[index]!) || !joinedSessions.has(ids[index]!) || archivedSessionFilter()?.(ids[index]!) === true)) index += 1
           if (index >= ids.length) {
             prewarmStatus.state = 'done'
             return
@@ -2765,7 +2846,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
         return () => { clearInterval(timer) }
       }, 'a2a: member session reset runner')
     }
-    // #990: unload an idle member runtime. superagentIdleUnload: false is the rollback switch.
+    // #990: unload the runtime of an idle session. superagentIdleUnload: false is the rollback switch.
     ctx.effect(() => {
       let running = false
       const timer = setInterval(() => {
@@ -2776,14 +2857,20 @@ export function apply(ctx: Context, bootConfig: Config): void {
       timer.unref()
       return () => { clearInterval(timer) }
     }, 'a2a: member idle unload')
+    /** Which sessions took a task and still owe its receipt, as the reminders count it: a task nobody expects a receipt for owes nothing. */
+    const owing = (): ((id: string) => boolean | undefined) => {
+      try {
+        const ids = new Set(taskLedger.list().filter(row => reconciliationDue(row) || receiptDeliveryBlocked(row)).map(row => activeDelegationHolder(row).sessionId ?? String(exactReminderTarget(row)?.id)))
+        return id => ids.has(id)
+      } catch { return () => undefined }
+    }
     const runIdleUnloadOnce = async (): Promise<void> => {
-      const thresholdMs = idleUnloadThresholdMs(config.superagentIdleUnloadHours)
-      if (thresholdMs === undefined) return
       await runIdleUnloadSweep({
         enabled: () => idleUnloadEnabled(config.superagentIdleUnload),
-        thresholdMs: () => thresholdMs,
+        thresholdMs: (config.superagentIdleUnloadMinutes ?? 15) * 60_000,
         awake: why => { awakeWhy = why },
         members: () => collectIdleUnloadMembers({
+          sessions: () => joinedSessions.list(),
           workloads: () => superagentTeams?.localMemberResetWorkloads() ?? [],
           sessionOf: memberResetLiveSessionOf,
           archived: id => archivedSessionFilter()?.(id) === true,
@@ -2792,11 +2879,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
           jobsService: ctx.get('jobs' as never),
           goalsService: ctx.get('goals' as never),
           eventsOf: agent => agent === undefined ? undefined : sessionEventsOf(agent as Agent),
-          unsettled: id => {
-            try {
-              return taskLedger.list().some(row => row.status === 'pending' && (row.receiverSessionId === id || row.deliveredTo === id || row.peer === 'local:' + id))
-            } catch { return undefined }
-          },
+          unsettled: owing(),
           // #1488: a member the wake guard would not load again (excluded, or a log over wakeMaxLogMiB under a
           // policy that refuses a route wake) stays loaded: unloaded, the work that comes for it could not wake it.
           wakeRefusal: id => wakeCoordinator.lastingRefusal(id, 'route')?.reason,
@@ -2810,10 +2893,12 @@ export function apply(ctx: Context, bootConfig: Config): void {
         // reconciler leaves it cold). The real-host probe runs this same function.
         release: async id => {
           const member = memberResetLiveSessionOf(id) as Agent | undefined
-          const shown = member === undefined ? {} : { name: nodeMetadataOf(member).name, workspace: nodeMetadataOf(member).workspace, preset: sessionPresetOf(id) }
+          const shown = member === undefined ? {} : {
+            name: nodeMetadataOf(member).name, workspace: nodeMetadataOf(member).workspace, preset: sessionPresetOf(id), title: titleOf(id), tools: toolsOf(member),
+            recent: projectRecentTranscriptEvents(sessionEventsOf(member), { maxTurns: OBSERVER_CONTEXT_TURNS_MAX }), stopReason: lastTurnReason(sessionEventsOf(member)),
+          }
           // The host takes the session's row off the open pages with its runtime. A sleeping member is one the owner still
-          // opens and writes to, so the last row the host sent for it goes back; also when the unload reports a failure
-          // because the load somebody waited for meanwhile failed.
+          // opens and writes to, so the last row the host sent for it goes back.
           let row: Parameters<Events['api-session/added']>[0] | undefined
           const stopReading = ctx.on('api-session/added', summary => { if (String(summary.sessionId) === id) row = summary })
           const outcome = await releaseMemberRuntime({
@@ -2823,17 +2908,23 @@ export function apply(ctx: Context, bootConfig: Config): void {
             eventsOf: agent => sessionEventCountOf(agent),
             seatQueues: id => { const agent = memberResetLiveSessionOf(id) as Agent | undefined; return agent === undefined ? undefined : seatQueuesOf(agent) },
             unloading,
-            forget: memberId => { sessionNodes.delete(memberId); liveRoots.delete(memberId); idleReleased.set(memberId, { since: Date.now(), ...shown }) },
+            // The list of stored sessions may be older than the session is.
+            forget: memberId => { sessionNodes.delete(memberId); liveRoots.delete(memberId); idleReleased.set(memberId, { since: Date.now(), ...shown }); coldRowsCache?.ids.add(memberId) },
             releaseIdleRuntime: memberId => releaseIdleRuntime(ctx, cordisSymbols, memberId),
             resume: memberId => resumeReleasedMember(wakeFace(), SessionId(memberId), IDLE_UNLOAD_RESUME_TIMEOUT_MS),
             log: message => logger.info('a2a: %s', message),
           }, id)
           stopReading()
-          if (row !== undefined && idleReleased.has(id)) ctx.emit('api-session/added', row)
-          return outcome
+          if (!idleReleased.has(id)) return outcome
+          if (row !== undefined) ctx.emit('api-session/added', row)
+          // It sleeps: a load somebody waited for meanwhile may have failed, the unload did not.
+          return { ok: true }
         },
         log: message => logger.info('a2a: %s', message),
       })
+      // A session told something while it was being unloaded, or whose wake was refused, is asked awake again; one that left
+      // the network hears nothing later. A joined.json that cannot be read says nothing of who left.
+      for (const id of kept.sessions()) if (joinedCorruptHold || joinedSessions.has(id)) sayKept(id); else kept.take(id)
     }
     const cachedMemberSessionResetRead = createCachedMemberSessionResetReader(() => collectMemberSessionResetReading({
       enabled: config.superagentMemberSessionResetEnabled === true, logMiB: config.superagentMemberSessionResetLogMiB ?? 0, maxAgeHours: config.superagentMemberSessionResetMaxAgeHours ?? 0,
@@ -3077,9 +3168,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
           }
           const sessionTeams = [
             ...[...sessionNodes.values()].filter(isJoinedNode).map(agent => exposureRow(sessionTeamOf(agent), nodeMetadataOf(agent) as unknown as Record<string, unknown>)),
-            ...joinedSessions.list()
-              .filter(id => !liveRoots.has(id) && isArchived?.(id) !== true)
-              .map(id => exposureRow(`${config.team}/${id8(id)}`, { name: ownerSeatNames[id] ?? asleepOf(id)?.name ?? `${session}-${id8(id)}`, ...(ownerSeatNames[id] !== undefined ? { seatName: ownerSeatNames[id] } : {}), description: 'cold — not loaded; routing here wakes the session' })),
+            ...unloadedRows().map(({ team, ...meta }) => exposureRow(team, meta)),
             // gh#45/47: deposited CLI identities publish as directory rows —
             // the fleet sees them as member cards (draggable = the operator
             // link). Their "zone" is the agent-name. gh#47: an EXPIRED
@@ -3198,7 +3287,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
   // #1408: a team handover that finds its seat joined but cold wakes it when the host opted in (superagentWakeColdMembers);
   // the handover still reports refused and the team's retry delivers once the seat is up (woken retries at once).
   const wakeForHandover = createHandoverWake({
-    enabled: id => config.superagentWakeColdMembers === true || idleReleased.has(id),
+    enabled: id => config.superagentWakeColdMembers === true || idleReleased.has(id) || kept.has(id),
     joined: id => { syncJoinedFromDisk(); return joinedSessions.has(id) },
     archived: id => archivedSessionFilter()?.(id) === true,
     live: id => liveRoots.has(id),
@@ -3206,6 +3295,30 @@ export function apply(ctx: Context, bootConfig: Config): void {
     woken: id => { logger.info(`a2a: seat ${id8(id)} woke for a team handover; retrying the team's held work`); for (const team of superagentTeams?.all() ?? []) team.resumeHeld() },
     warn: message => { logger.warn(message) },
   })
+  // #1488: the host keeps answering with the disposing agent while a member's runtime is being unloaded, and drops its
+  // inbox — a turn taken now would be accepted and never run. No node is handed out then: the turn is refused, the team
+  // sends it again, and it runs once on the woken runtime. The real-host probe runs that same function.
+  const deliverToSession: SuperagentHostDeps['deliverToSession'] = (id, text, meta, options) => {
+    if (asleepNow(id) && meta === undefined && options?.oncePending !== true && options?.again !== true) return keepFor(id, text)
+    return deliverToMember({
+      deliver: agent => {
+        let messageId: string | undefined
+        followupDelivery.deliver(agent, text, config.team, undefined, undefined, undefined, true, mid => { messageId = mid; options?.onMessageId?.(mid) }, options?.oncePending === true)
+        return messageId !== undefined ? { ok: true, messageId } : true
+      },
+      nodeOf: deliverableNode,
+      wakeForHandover,
+    }, id, text)
+  }
+  sayKept = id => {
+    if (!kept.has(id)) return
+    const agent = deliverableNode(id)
+    if (agent === undefined) { wakeForHandover(id); return }
+    for (const word of kept.take(id)) {
+      try { if (typeof word === 'string') deliverToSession(id, word); else agent.followup(word) } catch (error) { logger.warn(`a2a: what ${id8(id)} was told while it slept was lost: ${String(error)}`) }
+    }
+  }
+  for (const id of kept.sessions()) if (liveRoots.has(id)) sayKept(id)
   /** #1529 (review of #1532, B1, S3): each seat's latest request this process built, kept while it is idle-released. */
   const seatRequests = new SeatRequests()
   const superagentTeams: SuperagentTeams | undefined = config.superagent === true ? new SuperagentTeams({
@@ -3215,19 +3328,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     teamRoleResident: teamRoleResidentProbe(() => teamRoleResolver),
     onTeamRoleFallback: () => { teamRoleResolver?.recordFallback() },
     structuredConsent, consentGate,
-    // #1488: the host keeps answering with the disposing agent while a member's runtime is being
-    // unloaded, and drops its inbox — a turn taken now would be accepted and never run. No node is
-    // handed out then: the turn is refused, the team sends it again, and it runs once on the woken
-    // runtime. The real-host probe runs that same function.
-    deliverToSession: (id, text, _meta, options) => deliverToMember({
-      deliver: agent => {
-        let messageId: string | undefined
-        followupDelivery.deliver(agent, text, config.team, undefined, undefined, undefined, true, mid => { messageId = mid; options?.onMessageId?.(mid) }, options?.oncePending === true)
-        return messageId !== undefined ? { ok: true, messageId } : true
-      },
-      nodeOf: deliverableNode,
-      wakeForHandover,
-    }, id, text),
+    deliverToSession,
     peerTeamAddress: canvas => canvasTeamOf(canvas) + '@' + ownCanvasFingerprint,
     peerHostMatches: async (url, key) => (await fetchPeerCard(url))?.publicKey === key,
     // Both roots use this host's filesystem. Remote members have no shared-files authority.
@@ -3252,8 +3353,8 @@ export function apply(ctx: Context, bootConfig: Config): void {
     assistantUserAudit: row => ownerDelegates.audit({ id: null, name: ASSISTANT_AUDIT_NAME }, { method: 'TOOL', url: ASSISTANT_AUDIT_PATH }, { caller: row.caller, action: row.action, target: row.target, argsDigest: row.argsDigest }),
     // #931 R2c: the team panel lists this team's `a2a_user` calls from the same audit file.
     assistantAuditRead: (match, limit) => readOwnerDelegateAudit(join(home, 'a2a', 'owner-delegates-audit.jsonl'), { match, limit }),
-    // #902 S3: whether a local session is in a turn now, for trigger and idle releases.
-    sessionBusy: id => { const agent = sessionNodes.get(id); if (agent === undefined) return undefined; try { return agent.status === 'running' } catch { return undefined } },
+    // #902 S3: whether a local session is in a turn now, for trigger and idle releases. One that sleeps is not.
+    sessionBusy: id => { const agent = sessionNodes.get(id); if (agent === undefined) return idleReleased.has(id) ? false : undefined; try { return agent.status === 'running' } catch { return undefined } },
     // T5-A: dsh-prompt-templates' cast, reached through this plugin's own context so the plugin recognizes the caller.
     // #902 review (#910 B1): the plugin's declared cast capabilities (#89+); an older plugin declares none.
     castCapabilities: () => {
@@ -3365,25 +3466,10 @@ export function apply(ctx: Context, bootConfig: Config): void {
       if (registry?.schemas === undefined) return undefined
       const names = new Set<string>()
       try { for (const s of registry.schemas()) names.add(s.name) } catch { /* ignore */ }
-      for (const agent of sessionNodes.values()) {
-        try {
-          const t = (agent as unknown as RoleAgent).ctx?.tools as { schemas?(scope?: object): ReadonlyArray<{ name: string }> } | undefined
-          const scope = scopeKeyOf((agent as unknown as RoleAgent).ctx)
-          if (t?.schemas !== undefined && scope !== undefined) for (const s of t.schemas(scope)) names.add(s.name)
-        } catch { /* ignore */ }
-      }
+      for (const own of [...[...sessionNodes.values()].map(toolsOf), ...[...idleReleased.values()].map(asleep => asleep.tools)]) for (const name of own ?? []) names.add(name)
       return [...names]
     },
-    sessionTools: id => {
-      const agent = sessionNodes.get(id) as unknown as RoleAgent | undefined
-      if (agent === undefined) return undefined
-      try {
-        const t = agent.ctx?.tools as { schemas?(scope?: object): ReadonlyArray<{ name: string }> } | undefined
-        const scope = scopeKeyOf(agent.ctx)
-        if (t?.schemas === undefined || scope === undefined) return undefined
-        return t.schemas(scope).map(s => s.name)
-      } catch { return undefined }
-    },
+    sessionTools: id => { const agent = sessionNodes.get(id); return agent === undefined ? undefined : toolsOf(agent) },
     // Seat tokens for the market's MCP: the node key signs the exchange; the root is the origin this host publishes its card on.
     seatSigner: { root: () => originOf(ownCardUrl), host: () => ownCanvasFingerprint, sign: text => edSign(undefined, Buffer.from(text, 'utf8'), nodePrivateKey).toString('base64') },
     bootSettled: () => bootPrewarm.settled(),
@@ -3410,16 +3496,17 @@ export function apply(ctx: Context, bootConfig: Config): void {
       return { ok: true }
     },
     revokeFiles: (id, files, canvas, to) => { for (const file of files) { blobStore.revoke(file.sha256, `${config.team}/canvas/${canvas}`, id); if (to !== '') blobStore.revoke(file.sha256, to, id) } },
-    // #931 R1d: a loaded session's own events as turns, for the observer's context read; one not loaded here answers no-log.
+    // #931 R1d: a loaded session's own events as turns, for the observer's context read; one that sleeps, as it was when it was
+    // unloaded; any other answers no-log.
     sessionTurns: id => { const agent = sessionNodes.get(id); return agent === undefined ? undefined : projectTranscriptEvents(sessionEventsOf(agent)) },
-    sessionRecentTurns: (id, opts) => { const agent = sessionNodes.get(id); return agent === undefined ? undefined : projectRecentTranscriptEvents(sessionEventsOf(agent), opts) },
+    sessionRecentTurns: (id, opts) => { const agent = sessionNodes.get(id); return agent === undefined ? asleepOf(id)?.recent : projectRecentTranscriptEvents(sessionEventsOf(agent), opts) },
     // #1259: of the input lines, only those whose author the host proves are shown; the rest stay redacted.
     observerContextAgentKinds: OBSERVER_VISIBLE_INPUT_KINDS,
     // #931 R1e: the summary view's facts about a loaded seat: counts and a reason kind, never a message.
     seatQueues: id => { const agent = sessionNodes.get(id); return agent === undefined ? undefined : seatQueuesOf(agent) },
     sessionStopReason: id => {
       const agent = sessionNodes.get(id)
-      return agent === undefined ? undefined : lastTurnReason(sessionEventsOf(agent))
+      return agent === undefined ? asleepOf(id)?.stopReason : lastTurnReason(sessionEventsOf(agent))
     },
     seatNotes: id => readSeatNotes(ctx.get('promptTemplates' as never), id),
     memberTurn: id => { const agent = sessionNodes.get(id); return agent === undefined ? undefined : memberTurnFrom(id, sessionEventsOf(agent), ctx.get('jobs' as never), message => logger.warn(message)) },
@@ -3506,15 +3593,17 @@ export function apply(ctx: Context, bootConfig: Config): void {
     warmPeerCards: () => { for (const url of peerStore.list()) void cachedCardFetch(url).catch(() => undefined) },
   }) : undefined
   teamsHandle = superagentTeams
+  /** The working directory of every seat that is loaded or sleeps: a seat comes back to its own. */
+  const seatCwds = (): string[] => [...liveSeatCwds(sessionNodes), ...[...idleReleased.values()].flatMap(asleep => asleep.workspace ?? [])]
   // #1420 slice 2b: a pass over the ticket work directories 10 minutes after start, then hourly. `report` lists what it would
   // do in the ticket-dirs view and admin state; `act` retires them (ticket-dir-retire.ts).
   const ticketDirRetirer = superagentTeams === undefined || config.superagentTicketDirRetire === 'off' ? undefined : new TicketDirRetirer({
     mode: () => config.superagentTicketDirRetire,
     rows: () => {
-      const { roots, ledger } = ticketDirSources(ticketDirTeams(superagentTeams), liveSeatCwds(sessionNodes))
+      const { roots, ledger } = ticketDirSources(ticketDirTeams(superagentTeams), seatCwds())
       return ticketDirsView({ roots, ledger, now: new Date().toISOString(), limit: Number.MAX_SAFE_INTEGER }).rows
     },
-    seatCwds: () => liveSeatCwds(sessionNodes),
+    seatCwds,
     // A DSH schedule (any status) that names a ticket holds its directory, as a system timer does. A schedule service that
     // is there but cannot be read leaves the pass unable to tell, so nothing is removed or moved.
     scheduledIds: async () => {
@@ -3534,11 +3623,11 @@ export function apply(ctx: Context, bootConfig: Config): void {
     const every = ctx.timer.interval(() => { void ticketDirRetirer.pass() }, TICKET_DIR_RETIRE_EVERY_MS)
     return () => { first(); every() }
   }, 'a2a: ticket directory retirement')
-  // #1408: what the join cap keeps longest. An archived session is closure; a seat that is running, sits on a canvas
+  // #1408: what the join cap keeps longest. An archived session is closure; a seat that is running or asleep, sits on a canvas
   // team or holds a superagent team role is the network the owner built, and it stays. Dead ids go first.
   joinedSessions.setProtected(id => {
     if (archivedSessionFilter()?.(id) === true) return false
-    if (liveRoots.has(id) || sessionNodes.has(id)) return true
+    if (liveRoots.has(id) || sessionNodes.has(id) || idleReleased.has(id)) return true
     if (canvasStore.list().some(name => canvasStore.membersOf(name).includes(id))) return true
     return superagentTeams !== undefined && (superagentTeams.ofSession(id) !== undefined || superagentTeams.all().some(team => team.isObserver(id)))
   })
@@ -3559,7 +3648,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
   } as never)
   if (superagentTeams !== undefined) staffing = createStaffing({ hostId: () => `${config.team}@${ownCanvasFingerprint}`, path: join(home, 'a2a', 'superagent', 'staffing.json'), teams: superagentTeams, canvasStore, canvasNameReserved,
     sessionValid: id => joinedSessions.has(id) && archivedSessionFilter()?.(id) !== true, presetOf: sessionPresetOf, memberForWrite: (id, peer) => canvasMemberForWrite(id, peer), cliHomeForAdd, cliDeposited: h => cliDeposits.directoryRows().some(row => row.team === h), a2aHome: home, a2aConfig: config as unknown as Record<string, unknown>, sessionOps: { join: id => { const agent = liveRoots.get(id); if (agent === undefined) return { ok: false, error: `no live local session ${id}` }; try { joinedSessions.add(id) } catch (error) { return { ok: false, error: String(error) } } mountSessionNode(agent); return { ok: true } }, leave: id => { let staged: ReturnType<JoinedSessions['prepareRemove']> | undefined; let canvasRollback: ReturnType<CanvasStore['captureRevokeRollback']> | undefined; let canvasRevoked = false; try { syncJoinedFromDisk(); staged = joinedSessions.prepareRemove(id); canvasRollback = canvasStore.captureRevokeRollback(); canvasRevoked = revokeCanvasMember(id, 'leave'); staged.commit(); sessionNodes.delete(id); return true } catch { staged?.abort(); if (canvasRevoked && canvasRollback !== undefined) { try { canvasStore.restoreRevokeRollback(canvasRollback) } catch (rollbackError) { logger.warn(`a2a: sessionOps leave rollback of canvas store failed for ${id}: ${String(rollbackError)}`) } } return false } }, joined: id => joinedSessions.has(id) }, seatNames: { read: () => ownerSeatNames, write: names => { const out = writeHomeA2a(home, { seatNames: names }, config as unknown as Record<string, unknown>, Config({} as never) as unknown as Record<string, unknown>, { exists: existsSync, read: p => readFileSync(p, 'utf8'), write: (p, s) => writeFileSync(p, s, 'utf8'), mkdir: p => { mkdirSync(p, { recursive: true }) } }); if (!out.ok) return { ok: false, error: out.error }; ownerSeatNames = names; return { ok: true } } },
-    sessionTitles: { read: id => { const agent = liveRoots.get(id); if (agent === undefined) return { live: false }; const title = ctx.get('sessionTitle')?.get(agent.session)?.title; return title !== undefined ? { live: true, title } : { live: true } }, rename: (id, title) => { const agent = liveRoots.get(id), titles = ctx.get('sessionTitle'); if (agent === undefined || titles === undefined) return { ok: false, error: `no live local session ${id} or no session-title service` }; try { return { ok: true, title: titles.rename(agent.session, title).title } } catch (error) { return { ok: false, error: error instanceof Error ? error.message : String(error) } } }, reset: async id => { const agent = liveRoots.get(id), titles = ctx.get('sessionTitle'); if (agent === undefined || titles === undefined) return false; try { await titles.refresh(agent.session) } catch { return false } return titles.get(agent.session)?.source.kind !== 'user' }, available: () => ctx.get('sessionTitle') !== undefined },
+    sessionTitles: { awaken, read: id => { const title = titleOf(id)?.title; return { live: titleOf(id) !== undefined, ...(title !== undefined ? { title } : {}) } }, rename: (id, title) => { const agent = liveRoots.get(id), titles = ctx.get('sessionTitle'); if (agent === undefined || titles === undefined) return { ok: false, error: `no live local session ${id} or no session-title service` }; try { return { ok: true, title: titles.rename(agent.session, title).title } } catch (error) { return { ok: false, error: error instanceof Error ? error.message : String(error) } } }, reset: async id => { const agent = liveRoots.get(id), titles = ctx.get('sessionTitle'); if (agent === undefined || titles === undefined) return false; try { await titles.refresh(agent.session) } catch { return false } return titles.get(agent.session)?.source.kind !== 'user' }, available: () => ctx.get('sessionTitle') !== undefined },
     teamCanvasRefusal: (canvas, member) => superagentTeams.canvasMemberRefusal(canvas, member, sessionPresetOf), revokeCanvasMember: (id, reason, name) => revokeCanvasMember(id, reason, name),
     logger,
     // #903 P1: the withdraw linkage hangs on the state owner, so every way a blueprint is withdrawn (its own session
@@ -3636,7 +3725,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     ctx.effect(() => () => { registeredTeamRolePrompt.dispose() }, 'a2a: team-role prompt')
     // superagent-builder BS1 / #968 I1–I3: the team builder's inventory and rule templates (read-only).
     const isBuilderSession = (id: string): boolean => superagentTeams!.ofSession(id) === undefined && sessionPresetOf(id) === BUILDER_PRESET
-    const builderSessionNameOf = (id: string): string => { const agent = sessionNodes.get(id) ?? liveRoots.get(id); return agent === undefined ? id : nodeMetadataOf(agent).name }
+    const builderSessionNameOf = (id: string): string => { const agent = sessionNodes.get(id) ?? liveRoots.get(id); return agent === undefined ? asleepOf(id)?.name ?? id : nodeMetadataOf(agent).name }
     const builderInventory = (): InventoryInput => {
       const teamCanvasNames = new Set(superagentTeams!.all().map(team => team.settings.canvas).filter((c): c is string => c !== undefined))
       return {
@@ -3646,12 +3735,12 @@ export function apply(ctx: Context, bootConfig: Config): void {
           ...(canvasStore.labelOf(name) !== undefined ? { label: canvasStore.labelOf(name) } : {}),
           members: canvasStore.membersOf(name).map(ref => ({ ref, kind: CLI_HANDLE_RE.test(ref) ? 'cli' as const : isRemoteMemberRef(ref) ? 'remote' as const : 'local' as const })),
         })),
-        sessions: joinedSessions.list().filter(id => sessionNodes.has(id)),
+        sessions: joinedSessions.list().filter(id => sessionNodes.has(id) || idleReleased.has(id)),
         unjoinedSessions: [...liveRoots.keys()].filter(id => !joinedSessions.has(id) && archivedSessionFilter()?.(id) !== true),
         nameOf: builderSessionNameOf,
         presetOf: sessionPresetOf,
         seatNameOf: id => ownerSeatNames[id],
-        titlePinnedOf: id => { const agent = liveRoots.get(id); return agent !== undefined && ctx.get('sessionTitle')?.get(agent.session)?.source.kind === 'user' },
+        titlePinnedOf: id => titleOf(id)?.pinned === true,
         staffing: staffing?.list() ?? [],
       }
     }
@@ -3664,7 +3753,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
       canvases: canvasStore,
       liveSessionIds: () => liveRoots.keys(),
       joined: joinedSessions,
-      titleOf: id => { const agent = liveRoots.get(id); const entry = agent === undefined ? undefined : ctx.get('sessionTitle')?.get(agent.session); return { ...(entry?.title !== undefined ? { title: entry.title } : {}), pinned: entry?.source.kind === 'user' } },
+      titleOf: id => titleOf(id) ?? { pinned: false },
       seatNames: () => ownerSeatNames,
       nameOf: builderSessionNameOf,
     })
@@ -3683,9 +3772,9 @@ export function apply(ctx: Context, bootConfig: Config): void {
       withdraw: card => { superagentTeams!.get(undefined)?.withdrawBlueprintCard(card) },
       log: message => { logger.warn('a2a: blueprint card: %s', message) },
     }, new BlueprintCardLedger(join(home, 'a2a', 'blueprint-cards.json')))
-    whenWebServerSettled(webServer => registerBuilderFace(webServer, { ctx, controlRoute, readJsonBody: readJsonBody as never, inventory: builderInventory, roster: () => builderRegistry.roster({ loaded: [...liveRoots.keys()].map(id => ({ id, preset: sessionPresetOf(id) })), builderPreset: BUILDER_PRESET, onTeam: id => superagentTeams!.ofSession(id) !== undefined, now: new Date().toISOString() }).map(row => ({ ...row, joined: joinedSessions.has(row.id) })), requests: { store: builderRequests, isBuilder: id => liveRoots.has(id) && isBuilderSession(id), deliver: (id, message) => { const agent = liveRoots.get(id); if (agent === undefined) return { ok: false, status: 409, code: 'not-live', error: 'builder session is not loaded' }; try { agent.followup(message); return { ok: true } } catch (error) { return { ok: false, status: 500, code: 'deliver-failed', error: error instanceof Error ? error.message : String(error) } } }, eventsOf: id => { const agent = liveRoots.get(id); return agent === undefined ? [] : sessionEventsOf(agent) }, statusOf: id => { const agent = liveRoots.get(id); if (agent === undefined) return 'offline'; return readSeatStatus(agent) === 'running' ? 'running' : 'idle' } }, blueprints: { getEntry: id => staffing?.get(id), listEntries: () => staffing?.list() ?? [], hostIdentity: () => ({ id: `${config.team}@${ownCanvasFingerprint}` }), ...combinedBuilderDiff, ruleRevision: (teamId, scope) => superagentTeams!.get(teamId === 'primary' ? '' : teamId)?.ruleChanges.revision(scope as never), 
+    whenWebServerSettled(webServer => registerBuilderFace(webServer, { ctx, controlRoute, readJsonBody: readJsonBody as never, inventory: builderInventory, roster: () => builderRegistry.roster({ loaded: [...liveRoots.keys(), ...idleReleased.keys()].map(id => ({ id, preset: sessionPresetOf(id) })), builderPreset: BUILDER_PRESET, onTeam: id => superagentTeams!.ofSession(id) !== undefined, now: new Date().toISOString() }).map(row => ({ ...row, joined: joinedSessions.has(row.id) })), requests: { store: builderRequests, isBuilder: id => (liveRoots.has(id) || idleReleased.has(id)) && isBuilderSession(id), awaken, deliver: (id, message) => { const agent = unloading.has(id) ? undefined : liveRoots.get(id); if (agent === undefined) return { ok: false, status: 409, code: 'not-live', error: 'builder session is not loaded' }; try { agent.followup(message); return { ok: true } } catch (error) { return { ok: false, status: 500, code: 'deliver-failed', error: error instanceof Error ? error.message : String(error) } } }, eventsOf: id => { const agent = liveRoots.get(id); return agent === undefined ? [] : sessionEventsOf(agent) }, statusOf: id => { const agent = liveRoots.get(id); if (agent === undefined) return 'offline'; return readSeatStatus(agent) === 'running' ? 'running' : 'idle' } }, blueprints: { getEntry: id => staffing?.get(id), listEntries: () => staffing?.list() ?? [], hostIdentity: () => ({ id: `${config.team}@${ownCanvasFingerprint}` }), ...combinedBuilderDiff, ruleRevision: (teamId, scope) => superagentTeams!.get(teamId === 'primary' ? '' : teamId)?.ruleChanges.revision(scope as never), 
 withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: 'unavailable', error: 'staffing executor is not ready' } : staffing.withdrawByOwner(id, reason), raiseCard: id => blueprintCards?.raise(id) ?? { ok: false as const, code: 'unavailable', error: 'blueprint cards are not ready on this host' }, cardOf: id => { const row = blueprintCards?.ledger.get(id); return row === undefined ? undefined : formatBlueprintCardState(row) } } }))
-    whenWebServerSettled(webServer => registerConsentFace(webServer, { ctx, controlRoute, readJsonBody: readJsonBody as never, enabled: () => structuredConsent, gate: consentGate, closeDead: closeDeadConsents, onDecided: (record, decision) => { deliverConsentNotice(id => ctx.get('agents')?.get(SessionId(id)) as Agent | undefined, record, decision, message => { logger.warn('a2a: %s', message) }) } }))
+    whenWebServerSettled(webServer => registerConsentFace(webServer, { ctx, controlRoute, readJsonBody: readJsonBody as never, enabled: () => structuredConsent, gate: consentGate, closeDead: closeDeadConsents, onDecided: (record, decision) => { const id = record.session; if (notLoaded(id) && joinedSessions.has(id) && archivedSessionFilter()?.(id) !== true) keepFor(id, buildConsentNotice(record, decision)); else deliverConsentNotice(id => ctx.get('agents')?.get(SessionId(id)) as Agent | undefined, record, decision, message => { logger.warn('a2a: %s', message) }) } }))
     registerBuilderTools(ctx, isBuilderSession, builderInventory, { netDoctor: async peer => { const own = netDoctorReport(); return peer === undefined || peer === '' ? own : config.peers.includes(peer) ? { ...own, peerCheck: await linkCheckPeer(peer, { checkCli: true }) } : { ...own, peerCheck: { status: 'not-a-peer', peer } } }, staffing: () => staffing, personMessage: id => { const agent = ctx.get('agents')?.get(SessionId(id)) as Agent | undefined; return agent === undefined ? undefined : personMessageFrom(sessionEventsOf(agent)) },
       structuredConsent, consentGate,
       ...combinedBuilderDiff,
@@ -4079,8 +4168,9 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
    * isPending (settled/archived/superseded tasks never double-send), and
    * receipts themselves are never tracked as new debts.
    */
+  // One that is being unloaded is told once it is loaded again: the host drops its inbox.
   const reminderAgents = (): Agent[] => {
-    const service=ctx.get('agents');return service ? liveRootAgents(service).filter(a=>archivedSessionFilter()?.(String(a.id))!==true) : []
+    const service=ctx.get('agents');return service ? liveRootAgents(service).filter(a=>!unloading.has(String(a.id))&&archivedSessionFilter()?.(String(a.id))!==true) : []
   }
   const exactReminderTarget = (row: import('./task-ledger.ts').TaskRecord): Agent | undefined => {
     const live=reminderAgents()
@@ -4096,7 +4186,10 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     ledger:taskLedger,agents:reminderAgents,resolve:exactReminderTarget,
     sender:row=>{
       if(row.peer!=='local'||row.sender?.kind!=='session')return undefined
-      const matches=reminderAgents().filter(a=>sessionTeamOf(a)===row.sender!.id);return matches.length===1?matches[0]:undefined
+      const matches=reminderAgents().filter(a=>sessionTeamOf(a)===row.sender!.id)
+      // One that sleeps is woken, and told at the next look.
+      if(matches.length===0)for(const id of idleReleased.keys())if(`${config.team}/${id8(id)}`===row.sender.id)wakeForHandover(id)
+      return matches.length===1?matches[0]:undefined
     },
     available:agent=>reconciliationInbox.available(agent as Agent),
     followup:(agent,text,scope)=>reconciliationInbox.send(agent as Agent,text,scope),
@@ -4197,7 +4290,8 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
         return !key?refuse('RECEIPT_ROUTE_UNAVAILABLE',true):key===lane.key?allow():refuse('RECEIPT_IDENTITY_CHANGED')
       }
       if(lane.kind==='local-session') {
-        const receiver=sessionNodes.get(lane.sessionId)
+        await awaken(lane.sessionId,10_000)
+        const receiver=deliverableNode(lane.sessionId)
         if(!receiver||localHandleResolver()(record.target)!==lane.sessionId)return refuse('RECEIPT_ROUTE_UNAVAILABLE',true)
         return joinedFaceAdmissionRefusal(record.caller,record.target)===undefined&&superagentRouterRefusal(undefined,record.target)===undefined&&teamAddressRefusal(record.target,record.text)===undefined?allow():refuse('RECEIPT_AUTHORITY_CHANGED')
       }
@@ -4233,7 +4327,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
         return {confirmed:true}
       }
       if(lane.kind==='local-session') {
-        const receiver=sessionNodes.get(lane.sessionId)
+        const receiver=deliverableNode(lane.sessionId)
         if(!receiver)return fail('RECEIPT_ROUTE_UNAVAILABLE',true)
         const prior=taskLedger.deliveryFor(record.transportId)
         if(reconcile&&(!prior||prior.state==='reserved'))return fail('RECEIPT_ACCEPTANCE_UNKNOWN',true,true)
@@ -5389,15 +5483,15 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
               while (dispatchLastAt.size > 1_024) dispatchLastAt.delete(dispatchLastAt.keys().next().value!)
             }
             try {
-              // gh#36: a quick dispatch rides a LIVE joined session's node
-              // team as its caller face when one exists — receipts then
-              // route back to that session and the owner SEES the answer in
-              // its chat drawer. Bare-zone callers (the old shape) cannot
-              // receive: the receipt ladder failed every lane and the owner
-              // read it as 派发异常没有收信. No live session keeps the
-              // host face (the reply's reconciliation note still applies).
-              const liveJoined = joinedSessions.list().find(id => liveRoots.has(id))
-              const hostFace = liveJoined !== undefined ? `${config.team}/${id8(liveJoined)}` : config.team
+              // gh#36: a quick dispatch rides a joined session's node team as
+              // its caller face when one is loaded, or sleeps and is woken by
+              // the receipt — receipts then route back to that session and the
+              // owner SEES the answer in its chat drawer. Bare-zone callers
+              // (the old shape) cannot receive: the receipt ladder failed every
+              // lane and the owner read it as 派发异常没有收信. No such session
+              // keeps the host face (the reply's reconciliation note still applies).
+              const answered = joinedSessions.list().find(id => `${config.team}/${id8(id)}` !== target && (liveRoots.has(id) || idleReleased.has(id)))
+              const hostFace = answered !== undefined ? `${config.team}/${id8(answered)}` : config.team
               result = await routeTrunk({ team: target, message, async: true }, undefined, AbortSignal.timeout(20_000), hostFace)
               if (result.ok === false && (typeof result.next !== 'string' || result.next.trim() === '')) {
                 const embeddedNext = typeof result.error === 'string' ? /(?:^|\n| — )next:\s*([^\n]+)/.exec(result.error)?.[1]?.trim() : undefined
@@ -5438,7 +5532,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       has: (id: string): boolean => { syncJoinedFromDisk(); return joinedSessions.has(id) },
       list: (): readonly string[] => { syncJoinedFromDisk(); return joinedSessions.list() },
     }
-    armedRelease = registerUserSessionFaces(webServer, { ctx, transcriptCache, awaken, memberAccept: { get: memberAcceptState, set: (id, accepting) => { memberAccept.set(id, accepting); for (const team of superagentTeams?.all() ?? []) team.pass() } }, releasePath: join(home, 'a2a', 'user-releases.json'), ownerDelegates, warn: message => logger.warn(message), controlRoute, readJsonBody, liveSessions: ownerFaceSeats, joinedSessions: ownerFaceJoined, archived: id => archivedSessionFilter()?.(id) === true, sessionLogRoots, scanSessionLogList, nameOf: agent => nodeMetadataOf(agent as Agent).name, teamOf: agent => sessionTeamOf(agent as Agent), taint: id => markLineage(sessionNodes.get(id), 'relay'), ticketNotice: (id, text) => superagentTeams?.ofSession(id)?.proxyPromptNotice(id, text), prompted: (id, text) => { superagentTeams?.ofSession(id)?.notedProxyPrompt(id, text) }, roleOf: id => superagentTeams?.ofSession(id)?.roleOf(id) ?? (superagentTeams?.all().some(team => team.isObserver(id)) === true ? 'observer' : null) })
+    armedRelease = registerUserSessionFaces(webServer, { ctx, transcriptCache, awaken, memberAccept: { get: memberAcceptState, set: (id, accepting) => { memberAccept.set(id, accepting); for (const team of superagentTeams?.all() ?? []) team.pass() } }, releasePath: join(home, 'a2a', 'user-releases.json'), ownerDelegates, warn: message => logger.warn(message), controlRoute, readJsonBody, liveSessions: ownerFaceSeats, joinedSessions: ownerFaceJoined, archived: id => archivedSessionFilter()?.(id) === true, sessionLogRoots, scanSessionLogList, nameOf: agent => nodeMetadataOf(agent as Agent).name, teamOf: agent => sessionTeamOf(agent as Agent), asleepRow: id => { const asleep = asleepOf(id); return asleep === undefined ? undefined : { name: asleep.name, team: `${config.team}/${id8(id)}` } }, taint: id => markLineage(sessionNodes.get(id), 'relay'), ticketNotice: (id, text) => superagentTeams?.ofSession(id)?.proxyPromptNotice(id, text), prompted: (id, text) => { superagentTeams?.ofSession(id)?.notedProxyPrompt(id, text) }, roleOf: id => superagentTeams?.ofSession(id)?.roleOf(id) ?? (superagentTeams?.all().some(team => team.isObserver(id)) === true ? 'observer' : null) })
     webBoundHost = (webServer as { host?: '127.0.0.1' | '0.0.0.0' }).host
     registerNetDoctorFaces(webServer, {
       ctx, controlRoute, verifyOriginClaim, peerKeyAdmits, keyPrecheck: peerKeyPrecheck, peerConfigured: configuredSeedCaller,
@@ -5658,12 +5752,13 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     registerSuperagentFaces(webServer, {
       transcriptCache,
       ...(ticketDirRetirer !== undefined ? { ticketDirRetire: () => ticketDirRetirer.report() } : {}),
+      seatCwds,
       signPeerStatus: (team, member, query, status) => signPeerStatus(team, member, query, status, nodePrivateKey),
       canvasLabel: name => canvasStore.labelOf(name),
       ownerDelegatesPath: join(home, 'a2a', 'owner-delegates.json'),
       sidebarSends,
       ctx, config, superagentHost, superagentTeams, controlRoute, readJsonBody, recordActivity, routeTrunk,
-      sessionNodes, sessionPresetOf, sessionTeamOf, joinedSessions, archivedSessionFilter, verifyOriginClaim, fetchPeerCard, peerStore, cardCache,
+      sessionNodes, awaken, sessionPresetOf, sessionTeamOf, joinedSessions, archivedSessionFilter, verifyOriginClaim, fetchPeerCard, peerStore, cardCache,
       ownCanvasFingerprint, peerAdmissionLinkState, blobStore, ownOrigin: () => originOf(ownCardUrl), ...(staffing !== undefined ? { staffing } : {}),
       linkRequester: (canvas: string, handle: string, home: unknown) => linkRootRequester({ store: canvasStore, deposited: h => cliDeposits.directoryRows().some(row => row.team === h), pinHome: cliHomeForAdd }, canvas, handle, home),
     })
@@ -5973,7 +6068,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
   /**
    * The directory's listing: this host's own teams lead (the loopback
    * candidates a2a_route dials first) — the process team, then every joined
-   * live session node with its title and activity facts; then every tracked
+   * session, a live one with its title and activity facts; then every tracked
    * peer card's own team plus its joined session teams. Delegated names are
    * not listed — only names a tracked zone publishes directly appear;
    * delegations resolve at route time (a resolvable delegation always
@@ -5998,6 +6093,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
         local: true,
         origin: localOrigin,
       })),
+      ...unloadedRows().map(row => ({ ...row, session, local: true, origin: localOrigin })),
       // Canvas teams: user-composed multi-member rows. Member count and live
       // count are the facts a caller needs before routing — resolution picks
       // the first live member at route time.
@@ -6006,7 +6102,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
         // naming one of this host's own sessions counts as that member, and
         // the two stored shapes of one session collapse to one.
         const members = [...new Set(canvasLocalMembersOf(name))]
-        const live = members.filter(id => sessionNodes.has(id)).length
+        const live = members.filter(id => sessionNodes.has(id) || idleReleased.has(id)).length
         return {
           team: canvasTeamOf(name),
           session,
@@ -6237,7 +6333,7 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
     warmPeers: () => mapBounded(resolutionPeers(), SWEEP_CONCURRENCY, cachedCardFetch),
   }
 
-  function localSessionReceiptNote(args: unknown, agent: Agent | undefined): { team: string; target: Agent; originalReturn: boolean } | undefined {
+  function localSessionReceiptNote(args: unknown, agent: Agent | undefined): { team: string; targetId: string; originalReturn: boolean } | undefined {
     if (agent === undefined || args === null || typeof args !== 'object') return undefined
     const { team, message, handoff_task_id } = args as { team?: unknown; message?: unknown; handoff_task_id?: unknown }
     if (typeof team !== 'string' || typeof message !== 'string' || (typeof handoff_task_id === 'string' && handoff_task_id.trim() !== '')) return undefined
@@ -6245,8 +6341,8 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
     const row = receipt === null ? undefined : taskLedger.find(receipt.taskId)
     if (row?.direction !== 'outbound' || row.sender?.kind !== 'session') return undefined
     const targetId = localHandleResolver(false, false, true)(team.trim())
-    const target = targetId === undefined ? undefined : deliverableNode(targetId)
-    if (target === undefined || target.id === agent.id || row.sender.id !== sessionTeamOf(target)) return undefined
+    if (targetId === undefined || targetId === String(agent.id) || row.sender.id !== `${config.team}/${id8(targetId)}`) return undefined
+    if (deliverableNode(targetId) === undefined && !asleepNow(targetId)) return undefined
     const callerId = String(agent.id)
     const host = superagentTeams?.ofSession(callerId)
     if (host?.toolRoleOf(callerId) !== 'member') return undefined
@@ -6256,7 +6352,7 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
     // This proof is only for a note. It never grants settlement authority or opens a new route.
     const canvas = host.settings.canvas
     const originalReturn = row.peer === 'local' && (isHolder || (canvas !== undefined && row.team === canvasTeamOf(canvas)))
-    return { team: sessionTeamOf(target), target, originalReturn }
+    return { team: row.sender.id, targetId, originalReturn }
   }
 
   async function routeTrunk(args: { team: string; message: string; context_id?: string; async?: boolean; handoff_task_id?: string }, agent: Agent | undefined, signal: AbortSignal, hostCaller?: string): Promise<Record<string, JsonValue>> {
@@ -6312,8 +6408,9 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
         const reason = relay?.error ?? 'the sending session has no team router'
         const refusal = superagentRefusalText(undefined, note.team) ?? (note.originalReturn ? undefined : joinedFaceAdmissionRefusal(callerTeam, note.team))
         if (refusal !== undefined) return localRoute({ ok: false, code: -32000, settled: false, error: reason + '; note delivery refused: ' + refusal, note: text, next: 'Keep the outcome as a non-settling note in the original conversation.' })
+        await awaken(note.targetId)
         try {
-          followupRelay(note.target, '[A2A note] From ' + callerTeam + '. Formal receipt not settled because ' + reason + '.\n' + text, callerTeam, callerId, undefined, undefined, false)
+          followupRelay(deliverableNode(note.targetId)!, '[A2A note] From ' + callerTeam + '. Formal receipt not settled because ' + reason + '.\n' + text, callerTeam, callerId, undefined, undefined, false)
         } catch {
           return localRoute({ ok: false, code: -32000, settled: false, error: reason + '; note delivery was not confirmed', note: text, next: 'Keep the outcome as a non-settling note in the original conversation.' })
         }

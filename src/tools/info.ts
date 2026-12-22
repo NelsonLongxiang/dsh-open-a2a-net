@@ -437,9 +437,8 @@ export function createInfoTools(deps: InfoToolsDeps) {
               // Another session's team row: visible only when we share a
               // canvas with that session.
               const targetId8 = row.team.slice(config.team.length + 1)
-              const target = [...sessionNodes.values()].find(agent => id8(String(agent.id)) === targetId8)
-              if (target === undefined) return true // unresolvable: keep (host fact)
-              const targetId = String(target.id)
+              const targetId = joinedSessions.list().find(id => id8(id) === targetId8)
+              if (targetId === undefined) return true // unresolvable: keep (host fact)
               return [...canvasTeamsOfSession(targetId)].some(name => myCanvas.has(name))
             })
             hiddenLocal = before - teams.length

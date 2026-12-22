@@ -88,12 +88,12 @@ export interface Config {
   /** #990 Slice 1: session age threshold (hours) for member session reset eligibility; 0 disables age trigger. */
   readonly superagentMemberSessionResetMaxAgeHours: number
   /**
-   * #990 rollback switch for idle-member unload. `false` keeps every loaded member resident.
+   * #990 rollback switch for the sleep of idle sessions. `false` keeps every loaded session loaded.
    * `DSH_SUPERAGENT_IDLE_UNLOAD=0` forces the same switch off without editing config.
    */
   readonly superagentIdleUnload: boolean
-  /** #990: hours a local member must be idle, with no in-flight work, before its runtime is unloaded. Default 4. */
-  readonly superagentIdleUnloadHours: number
+  /** #990: minutes a session that joined must be idle, with no work under way, before its runtime is unloaded. Default 15. */
+  readonly superagentIdleUnloadMinutes: number
   /**
    * #1408: when a team handover (an assignment, an input, a candidate card for a cold router, a remote team's work
    * for a served member) finds the session joined but not loaded, wake it and let the team's retry deliver once it is
@@ -418,9 +418,9 @@ export const Config: s<Config> = s.intersect([s.transform<s<ParsedConfig>, Confi
   superagentMemberSessionResetExecute: s.boolean().default(false),
   superagentMemberSessionResetLogMiB: s.union([s.const(0), s.number().min(5)]).default(0),
   superagentMemberSessionResetMaxAgeHours: s.union([s.const(0), s.number().min(1)]).default(0),
-  // #990: unload an idle local member runtime. false is the rollback switch. Hours default to 4 (1..168).
+  // #990: unload the runtime of an idle session that joined. false is the rollback switch.
   superagentIdleUnload: s.boolean().default(true),
-  superagentIdleUnloadHours: s.number().min(1).max(168).default(4),
+  superagentIdleUnloadMinutes: s.number().min(1).max(10_080).default(15),
   // #1408: wake a joined-but-cold seat a team handover finds (opt-in; default off keeps the handover failing as before).
   superagentWakeColdMembers: s.boolean().default(false),
   // #967 S1: on by default; an explicit false keeps the old timestamp gate for one more version.

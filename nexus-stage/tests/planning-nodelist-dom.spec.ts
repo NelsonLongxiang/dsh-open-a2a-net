@@ -68,6 +68,19 @@ describe('teamed-only canvas + node list drawer', () => {
     expect(/#dsh-plan \.p-nodename\{[^}]*min-width:0[^}]*text-overflow:ellipsis/.test(css)).toBe(true)
   })
 
+  it('tells a session that sleeps from a cold one where its dot is pointed at', () => {
+    const { v } = view()
+    const [teamed, unteamed, never] = sessions as [typeof sessions[number], typeof sessions[number], typeof sessions[number]]
+    v.reconcile({ ...input, sessions: [{ ...teamed, live: false, asleepSince: new Date(2026, 11, 22, 9, 5).getTime() }, { ...unteamed, live: false }, never] })
+    const dots = Object.fromEntries([...openPanel(v).querySelectorAll('.p-noderow')].map(row => {
+      const dot = row.querySelector<HTMLElement>('.p-nodedot')!
+      return [row.querySelector('.p-nodename')!.textContent, [dot.className, dot.title]]
+    }))
+    expect(dots).toEqual({
+      'teamed-one': ['p-nodedot cold', '睡着（12月22日 09:05 起），有活或有人找就醒'], 'unteamed-one': ['p-nodedot cold', '冷会话'], 'never-joined': ['p-nodedot off', ''],
+    })
+  })
+
   it('all local groups and remote host groups render hostile names only as text after refresh', () => {
     const { v } = view()
     const hostile = '<img src=x onerror=alert(1)>'

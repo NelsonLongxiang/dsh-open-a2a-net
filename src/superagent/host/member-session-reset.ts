@@ -58,8 +58,6 @@ export interface MemberSessionResetWorkload {
   readonly pendingOutbox: number
   readonly pendingDecisions: number
   readonly executorBackgroundJobs: boolean
-  /** Whether a card release the observer armed waits to go into the seat: it holds the seat loaded, not its reset. */
-  readonly armedRelease?: boolean
 }
 
 export interface MemberSessionResetProbe extends MemberSessionResetWorkload {

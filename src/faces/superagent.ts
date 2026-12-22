@@ -60,6 +60,8 @@ export interface SuperagentFaceDeps {
   readonly recordActivity: (dir: 'in' | 'out' | 'fwd', team: string, peer: string, ok: boolean) => void
   readonly routeTrunk: (args: { team: string; message: string; context_id?: string; async?: boolean }, agent: Agent | undefined, signal: AbortSignal) => Promise<Record<string, unknown>>
   readonly sessionNodes: ReadonlyMap<string, Agent>
+  /** Load a joined session that is not running, before something goes out in its name. */
+  readonly awaken?: (id: string) => Promise<void>
   readonly sessionPresetOf: (id: string) => string | undefined
   readonly sessionTeamOf: (agent: Agent) => string
   readonly joinedSessions: Pick<JoinedSessions, 'has'>
@@ -88,6 +90,8 @@ export interface SuperagentFaceDeps {
   readonly ownerDelegatesPath?: string
   /** #1420 slice 2b: the last pass over the ticket directories, shown beside the ticket-dirs view (absent when off). */
   readonly ticketDirRetire?: () => TicketDirRetireReport | undefined
+  /** The working directory of every seat that is loaded or sleeps. */
+  readonly seatCwds: () => string[]
 }
 
 /**
@@ -251,6 +255,8 @@ export function superagentFaceRefusalNext(code: string): string {
       return 'submit the change through the owner-local route only (source \'owner-local\' or omitted); other sources are refused here'
     case 'not-granted':
       return 'read the waiting decision card again and decide a card that is still live (this one was already decided or is no longer granted)'
+    case 'not-live':
+      return 'open this session in the DSH page of this host, which loads it, then send the same request again'
     case 'not-joined':
       return 'join this session to the A2A network first (the a2a_whoami tool shows the join state), then retry the request'
     case 'not-listed':
@@ -401,7 +407,7 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
         limit = parsed
       }
       try {
-        const { roots, ledger } = ticketDirSources(ticketDirTeams(superagentTeams), liveSeatCwds(sessionNodes))
+        const { roots, ledger } = ticketDirSources(ticketDirTeams(superagentTeams), d.seatCwds())
         const view = ticketDirsView({ roots, ledger, now: new Date().toISOString(), limit })
         // #1420 slices 2b and 2c: what the last retirement pass decided for each row, what its purge took, and their counts.
         const report = d.ticketDirRetire?.()
@@ -758,14 +764,14 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
       }), label)
     }
     // Design M6: each team answers only for its own members and pinned keys, so the first that does not refuse is the one.
-    const firstTeam = (ask: (team: SuperagentHost) => Record<string, unknown>): Record<string, unknown> => {
+    const firstTeam = async (ask: (team: SuperagentHost) => Record<string, unknown> | Promise<Record<string, unknown>>): Promise<Record<string, unknown>> => {
       let refused: Record<string, unknown> = { ok: false, code: 'not-team', error: 'no team here' }
-      for (const team of superagentTeams!.all()) { refused = ask(team); if (!['not-team', 'not-member'].includes(String(refused.code))) return refused }
+      for (const team of superagentTeams!.all()) { refused = await ask(team); if (!['not-team', 'not-member'].includes(String(refused.code))) return refused }
       return refused
     }
-    signedFace('/a2a/superagent-member', (body, claim) => {
+    signedFace('/a2a/superagent-member', async (body, claim) => {
       if (typeof body.op !== 'string' || !body.op.startsWith('peer-channel-')) return firstTeam(team => team.assignedWork(body.op, body.member, claim.key, body.text, body.run, body.ticket))
-      const result = firstTeam(team => team.peerMemberDelivery(body.op, body.member, claim.key, body.team, body.message))
+      const result = await firstTeam(team => team.peerMemberDelivery(body.op, body.member, claim.key, body.team, body.message))
       if (body.op !== 'peer-channel-status' || result.ok !== true) return result
       const query = readPeerStatusQuery(body.message)
       if (query === undefined || typeof body.team !== 'string' || typeof body.member !== 'string' || typeof result.status !== 'string' || d.signPeerStatus === undefined) return { ok: false, code: 'unavailable' }
@@ -1160,16 +1166,20 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
           if (fields.action === 'send') {
             // Design M9: as the session the view is open in, through the ordinary route, so every gate of a2a_route applies.
             const address = typeof fields.address === 'string' ? fields.address : '', text = typeof fields.text === 'string' ? fields.text.trim() : ''
-            const agent = typeof fields.session === 'string' ? sessionNodes.get(fields.session) : undefined
+            const from = typeof fields.session === 'string' ? fields.session : ''
             if (!linkedTeams().some(team => team.address === address)) { send(200, { ok: false, code: 'not-listed', error: 'that team is not on a linked instance, or it takes no A2A requests' }); return }
             if (text === '' || text.length > 20_000) { send(200, { ok: false, code: 'text', error: 'text is required, at most 20000 characters' }); return }
-            if (agent === undefined) { send(200, { ok: false, code: 'not-joined', error: 'join this session to the A2A network first: a request to another instance is sent as this session' }); return }
-            void routeTrunk({ team: address, message: text, async: true }, agent, new AbortController().signal).then((out) => {
+            void (async () => {
+              await d.awaken?.(from)
+              const agent = sessionNodes.get(from)
+              if (agent === undefined && joinedSessions.has(from)) { send(200, { ok: false, code: 'not-live', error: 'this session is not loaded, and loading it failed: open it, then send again' }); return }
+              if (agent === undefined) { send(200, { ok: false, code: 'not-joined', error: 'join this session to the A2A network first: a request to another instance is sent as this session' }); return }
+              const out = await routeTrunk({ team: address, message: text, async: true }, agent, new AbortController().signal)
               const sender = sessionTeamOf(agent)
               // Its receipts come back to the tab, not into the session (owner ruling 2026-11-13).
               if (out.ok !== false && typeof out.task_id === 'string') sidebarSends?.register({ taskId: out.task_id, session: String(agent.id), sender, address, text })
               send(200, { ...out, sender })
-            }, (error: unknown) => { send(200, { ok: false, code: 'internal-error', error: String(error) }) })
+            })().catch((error: unknown) => { send(200, { ok: false, code: 'internal-error', error: String(error) }) })
             return
           }
           send(200, superagentTeams.add({ canvas: fields.canvas, router: fields.router }, id => joinedSessions.has(id) && archivedSessionFilter()?.(id) !== true, sessionPresetOf))

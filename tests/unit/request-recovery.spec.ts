@@ -4,6 +4,7 @@ import {readFileSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {mkdtempSync} from '../temp-dirs.ts'
+import {RequestRecoveryRuntime,type RequestRecoveryRuntimeDeps} from '../../src/request-recovery-runtime.ts'
 import {RequestRecoveryStore,signRecoveryProposal,recoveryFingerprint,verifyRecoveryPermit,verifyRecoveryProposal,recoveryClaimMatches,recoveryDigest,RECOVERY_PERMIT_MAX_MS,type RecoveryBinding,type RecoveryClaim} from '../../src/request-recovery.ts'
 const disk=vi.hoisted(()=>({fail:false}))
 vi.mock('../../src/task-ledger-persistence.ts',async original=>{const actual=await original<typeof import('../../src/task-ledger-persistence.ts')>();return {...actual,writeTaskLedger:(path:string,bytes:string)=>{if(disk.fail)throw Error('disk denied');actual.writeTaskLedger(path,bytes)}}})
@@ -75,6 +76,22 @@ describe('owner-reconciled one-request admission',()=>{
   expect(f.store.fences(b.caller,b.target,'different body',b.originalTasks[0]!)).toBe(true)
   expect(f.store.fences('another-team/0123456789abcdef',b.target,b.message,b.originalTasks[0]!)).toBe(false)
   expect(f.store.fences(b.caller,'beta/bbbbbbbb',b.message,b.originalTasks[0]!)).toBe(false)
+ })
+ it('loads a receiver that sleeps, for the owner\'s consent and for the request itself, and no session for a request that is not its own',async()=>{
+  const f=fixture(),woken:string[]=[],agent={id:f.binding.receiverSession};let loaded=false
+  const runtime=(key:ReturnType<typeof generateKeyPairSync>['privateKey'])=>new RequestRecoveryRuntime({key,home:()=>f.binding.receiverHome,store:f.store,
+   ledger:{find:()=>undefined,archive:()=>[],deliveryFor:()=>undefined},idempotency:{has:()=>false,hasFingerprint:()=>false},
+   peer:async()=>({publicKey:f.binding.senderKey}),linked:()=>true,cli:async()=>({team:f.binding.caller,publicKey:f.binding.cliKey}),localCli:()=>undefined,
+   target:()=>loaded?agent:undefined,targetValid:()=>true,awaken:async(id:string)=>{woken.push(id);loaded=true},post:async()=>({})} as unknown as RequestRecoveryRuntimeDeps)
+  await expect(runtime(key()).grant(f.proposal,'receiver owner checked exact original attempts',true)).rejects.toThrow('exact original receiver unavailable')
+  expect(woken).toEqual([])
+  const permit=await runtime(f.receiver).grant(f.proposal,'receiver owner checked exact original attempts',true)
+  expect(woken).toEqual([f.binding.receiverSession])
+  const {caller,hostKey,home,team,message,taskId,contextId,noWait}=f.claim,sent={caller,hostKey,home,team,message,taskId,contextId,noWait}
+  loaded=false
+  await expect(runtime(key()).inspect(permit,sent)).rejects.toThrow('fixed recovery target is not live')
+  expect(await runtime(f.receiver).inspect(permit,sent)).toMatchObject({binding:{requestId:f.binding.requestId}})
+  expect(woken).toEqual([f.binding.receiverSession,f.binding.receiverSession])
  })
  it('withdrawing the original peer link ends authority without erasing factual acceptance',()=>{
   const f=fixture(),p=f.grant(),b=f.binding;f.store.consume(p,f.claim);f.store.confirm(b.requestId)

@@ -192,6 +192,8 @@ export interface StaffingDeps {
   readonly seatNamesWrite?: (names: Record<string, string>) => { ok: true } | { ok: false; error: string }
   /** The session list's title (the host's session-title service): read a live local session's title, rename it (an explicit title, which the host pins), or put the automatic title back. */
   readonly sessionTitleRead?: (session: string) => { live: boolean; title?: string }
+  /** Load a session that sleeps, so that its title can be set; it reads as live meanwhile. */
+  readonly sessionTitleAwaken?: ((session: string) => Promise<void>) | undefined
   readonly sessionTitleRename?: (session: string, title: string) => { ok: true; title: string } | { ok: false; error: string }
   /** Back to the automatic title; true only when the host no longer keeps a user title (an empty session cannot unpin). */
   readonly sessionTitleReset?: (session: string) => boolean | Promise<boolean>
@@ -760,6 +762,7 @@ export class StaffingExecutor {
     }
     if (input.op === 'session.title.set') {
       const session = p.session as string, title = (p.title as string).trim()
+      await this.d.sessionTitleAwaken?.(session)
       const before = this.d.sessionTitleRead!(session)
       if (!before.live) return { ok: false, error: `no live local session ${session}` }
       const renamed = this.d.sessionTitleRename!(session, title)

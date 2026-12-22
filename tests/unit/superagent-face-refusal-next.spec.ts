@@ -57,6 +57,7 @@ const CODES: ReadonlyArray<readonly [code: string, status: number]> = [
   ['not-allowed', 200],
   ['not-granted', 200],
   ['not-joined', 200],
+  ['not-live', 200],
   ['not-listed', 200],
   ['not-member', 200],
   ['not-signer', 200],

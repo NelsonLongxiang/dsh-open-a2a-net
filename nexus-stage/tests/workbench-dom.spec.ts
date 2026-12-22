@@ -435,7 +435,7 @@ describe('workbench panels', () => {
     const canvas = { ...state.canvas!, teams: [{ name: 'nap', team: 'dsh/canvas/nap', members: [{ id: 'session-aaaaaaaa', live: false, joined: true }] }] }
     v.update({ ...state, canvas, sessions: [...(state.sessions ?? []),
       seat('session-aaaaaaaa', 'sleeper', { live: false, asleepSince: new Date(2026, 11, 22, 9, 5).getTime() }),
-      seat('session-bbbbbbbb', 'kept', { live: true, awake: ['goal-paused'] }),
+      seat('session-bbbbbbbb', 'kept', { live: true, awake: ['goal-active'] }),
       seat('session-cccccccc', 'busy', { live: true, awake: ['busy', 'below-threshold', 'open-tickets'] }),
     ] })
     expect([...v.root.querySelectorAll('.wb-action-text')].map(n => text(n)).filter(t => t.startsWith('冷会话'))).toEqual(['冷会话 1 个（cold-02）：在 GUI 打开即可唤醒加入面'])
@@ -444,10 +444,10 @@ describe('workbench panels', () => {
     const item = (name: string): HTMLElement => items.find(n => text(n.querySelector('.wb-item-label')!) === name)!
     const sub = (name: string): string => text(item(name).querySelector('.wb-item-sub')!)
     expect(sub('sleeper')).toBe('睡着（12月22日 09:05 起），有活或有人找就醒 · dsh/aaaaaaaa')
-    expect(sub('kept')).toBe('上次查看没睡：目标暂停着 · dsh/bbbbbbbb')
+    expect(sub('kept')).toBe('上次查看没睡：目标进行中 · dsh/bbbbbbbb')
     // A member at work is nothing to look at; hovered, it still says why.
     expect(sub('busy')).toBe('dsh/cccccccc')
-    expect(item('busy').title).toContain('上次查看没睡：正在干活、刚有过动静、手上有工单')
+    expect(item('busy').title).toContain('上次查看没睡：正在干活、空闲还不够久、手上有工单')
     item('sleeper').click()
     expect(v.root.querySelector<HTMLElement>('.wb-chat-dot')!.title).toContain('睡着')
     items.find(n => text(n).includes('nap'))!.click()
