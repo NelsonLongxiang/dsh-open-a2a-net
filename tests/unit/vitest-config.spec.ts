@@ -12,8 +12,9 @@ const inspect = [
 
 describe('installed Vitest default scheduling contract', () => {
   it('resolves one worker and the bounded I/O test budget with the owned global lifecycle', () => {
+    // The file's own default: a run may set its number of workers with VITEST_MAX_WORKERS, as the merge train does.
     const result = spawnSync(process.execPath, ['--input-type=module', '-e', inspect], {
-      cwd: process.cwd(), env: process.env, encoding: 'utf8', timeout: 15000,
+      cwd: process.cwd(), env: { ...process.env, VITEST_MAX_WORKERS: undefined }, encoding: 'utf8', timeout: 15000,
     })
     expect(result.error).toBeUndefined()
     expect(result.signal).toBeNull()
