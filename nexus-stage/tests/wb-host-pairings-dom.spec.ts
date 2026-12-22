@@ -122,6 +122,8 @@ describe('#838 S2e host pairings panel', () => {
       expires: Date.parse('2026-12-14T12:15:00.000Z'),
     })
     expect(issuedInviteOf({ ...issued, addresses: eight })?.addresses).toEqual(eight)
+    // Counted once they are deduplicated, as the host counts them.
+    expect(issuedInviteOf({ ...issued, addresses: [...eight, eight[0]] })?.addresses).toEqual(eight)
     for (const addresses of [[], ['http://10.0.0.1:3080', 'http://u:p@10.0.0.1:3080'], [`${longest}a`], [...eight, 'http://10.0.0.9:3080'], 'http://10.0.0.1:3080']) {
       expect(issuedInviteOf({ ...issued, addresses }), JSON.stringify(addresses)).toBeUndefined()
     }
@@ -621,12 +623,37 @@ describe('#1477 3b-5 slice 4: the owner proposes to a peer with the invite its o
   })
 
   it('shows a long card name cut, as the host keeps 128 characters of it', async () => {
-    const act = vi.fn(async (body: Record<string, unknown>): Promise<Answer> => ({ status: 200, body: { ...OFFERS, relayPairId: body.relayPairId, peer: { ...OFFERS.peer, name: 'n'.repeat(300) } } }))
+    const act = vi.fn(async (body: Record<string, unknown>): Promise<Answer> => ({ status: 200, body: { ...OFFERS, relayPairId: body.relayPairId, peer: { ...OFFERS.peer, name: 'n'.repeat(300), team: 't'.repeat(300) } } }))
     const m = await mount(act)
     await m.paste(JSON.stringify(PEER_INVITE))
     await m.choose(RELAY)
     const shown = m.panel.root.querySelector('.wb-host-pair-propose-offer')?.textContent ?? ''
     expect(shown).toContain(`${'n'.repeat(128)}…`)
     expect(shown).not.toContain('n'.repeat(129))
+    expect(shown).toContain(`${'t'.repeat(128)}…`)
+    expect(shown).not.toContain('t'.repeat(129))
+  })
+
+  it('reads the offer again when the relay no longer offers the one shown, and proposes under the new one', async () => {
+    const changedOffer = { ...OFFER, grant: [OFFER.grant[0], '2', ...OFFER.grant.slice(2)] }
+    let offers: Answer = { status: 200, body: OFFERS }
+    let proposed: Answer = { status: 409, body: { ok: false, code: 'no-offer', error: 'no such offer', next: 'read its offers again (relay-offers)' } }
+    const act = vi.fn(async (body: Record<string, unknown>): Promise<Answer> => body.action === 'relay-offers' ? offers : proposed)
+    const m = await mount(act)
+    await m.paste(JSON.stringify(PEER_INVITE))
+    await m.choose(RELAY)
+    offers = { status: 200, body: { ...OFFERS, offers: [changedOffer] } }
+    await m.propose()
+    await flush(); await flush()
+    // Refused under the offer shown: the page asks the relay again and shows what it offers now.
+    expect(act.mock.calls.map(([body]) => body.action)).toEqual(['relay-offers', 'propose', 'relay-offers'])
+    expect(m.panel.root.querySelector('.wb-host-pair-propose-offer')?.textContent).toContain('代次 2')
+    expect(m.status()).toBe('中继的要约变了：上面是它现在给的，核对新条款后再提出')
+    proposed = { status: 200, body: { ok: true, pairId: 'pair_0000000000000003', state: 'proposed', peerState: 'pending' } }
+    await m.propose()
+    expect(act.mock.calls[3]).toEqual([{ action: 'propose', invite: PEER_INVITE, relayPairId: RELAY, grantId: 'grant_00000000000000c3', generation: 2, reverseId: 'grant_00000000000000d4', reverseGeneration: 2, basis: 'peer-host-ui' }])
+    // A read after that says nothing of a change.
+    await m.paste(JSON.stringify({ ...PEER_INVITE, nonce: 'NONCE-PEER-THIRD' }))
+    expect(m.status()).toBe('已读到中继的要约，核对后选依据再提出')
   })
 })

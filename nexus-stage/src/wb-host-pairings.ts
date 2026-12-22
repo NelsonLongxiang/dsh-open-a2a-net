@@ -22,8 +22,20 @@ const INVITE_ADDRESS_CHARS_MAX = 200
 /** The line while an action runs; an answer that came for a route or invite the owner has since left gives way to the next. */
 const SUBMITTING = '正在提交…'
 const STALE_ANSWER = '路线或邀请已换，先前那次中继的应答不再显示'
+const OFFER_READ = '已读到中继的要约，核对后选依据再提出'
+const OFFER_CHANGED = '中继的要约变了：上面是它现在给的，核对新条款后再提出'
 /** A peer's name or team as shown: the host keeps 128 characters of either. */
 const clip = (text: string): string => text.length > 128 ? `${text.slice(0, 128)}…` : text
+
+/**
+ * How one action's answer is taken: `refreshAfter` reads the state again after a success; `stale` says the owner has
+ * since left what it was for; `refused` sees a refusal once it is shown.
+ */
+interface ActionOptions {
+  readonly refreshAfter?: boolean
+  readonly stale?: () => boolean
+  readonly refused?: (body: Json) => void
+}
 
 export interface HostPairOp {
   readonly op: string
@@ -447,6 +459,8 @@ export function createHostPairingsPanel(deps: HostPairingsDeps): HostPairingsPan
   let busy = false
   // A relay's offers asked for while another action was in flight: read once it ends, for the route and invite then.
   let offersAgain = false
+  // The relay refused a proposal under the offer shown (no-offer): the next read shows what the relay offers now.
+  let offerChanged = false
   // Held strictly in closure memory (never written to DOM) so the initiator can copy the full invite
   // (including `nonce` for peer `propose`) without leaking credentials into DOM text/HTML, and so duplicate
   // live invites cannot be minted while one is still active.
@@ -463,14 +477,14 @@ export function createHostPairingsPanel(deps: HostPairingsDeps): HostPairingsPan
     copyInviteBtn.hidden = !alive
   }
 
-  /** Send one action and show its answer; `stale` says the owner has since left what it was for. */
-  async function runAction(payload: Json, onOk: (body: Json) => void, refreshAfter = true, stale?: () => boolean): Promise<void> {
+  /** Send one action and show its answer, taken as `options` say. */
+  async function runAction(payload: Json, onOk: (body: Json) => void, options: ActionOptions = {}): Promise<void> {
     if (busy) return
     busy = true
     statusLine.textContent = SUBMITTING
     // Asked for what the owner has left since: nothing of the answer shows, and only the line saying the action runs gives way.
     const left = (): boolean => {
-      if (stale?.() !== true) return false
+      if (options.stale?.() !== true) return false
       if (statusLine.textContent === SUBMITTING) statusLine.textContent = STALE_ANSWER
       return true
     }
@@ -479,9 +493,10 @@ export function createHostPairingsPanel(deps: HostPairingsDeps): HostPairingsPan
       if (left()) return
       if (res.status >= 200 && res.status < 300 && res.body.ok === true) {
         onOk(res.body)
-        if (refreshAfter) await refresh()
+        if (options.refreshAfter !== false) await refresh()
       } else {
         statusLine.textContent = formatRefusal(res.status, res.body)
+        options.refused?.(res.body)
       }
     } catch (error) {
       if (!left()) statusLine.textContent = `请求失败：${error instanceof Error ? error.message : String(error)}`
@@ -519,7 +534,7 @@ export function createHostPairingsPanel(deps: HostPairingsDeps): HostPairingsPan
         statusLine.textContent = '宿主返回的邀请缺少必要字段（如 nonce 或有效过期时间），未启用复制'
       }
       syncInviteControls()
-    }, false)
+    }, { refreshAfter: false })
   })
 
   copyInviteBtn.addEventListener('click', () => {
@@ -581,6 +596,8 @@ export function createHostPairingsPanel(deps: HostPairingsDeps): HostPairingsPan
     const invite = peerInvite, relayPairId = routeSelect.value
     if (invite === undefined || relayPairId === '') return
     if (busy) { offersAgain = true; return }
+    const changed = offerChanged
+    offerChanged = false
     void runAction({ action: 'relay-offers', invite, relayPairId }, body => {
       const view = relayOffersOf(body)
       const first = view?.offers[0]
@@ -595,10 +612,10 @@ export function createHostPairingsPanel(deps: HostPairingsDeps): HostPairingsPan
         el('div', 'wb-host-pair-meta', `对端名片（经中继读到，公钥指纹与邀请相符）：${view.peer.name.trim() === '' ? '（未命名）' : clip(view.peer.name)}（${view.peer.team.trim() === '' ? '—' : clip(view.peer.team)}）`),
         ...(view.offers.length > 1 ? [el('div', 'wb-sa-hint', `中继给了 ${String(view.offers.length)} 条要约，提出时用上面这一条`)] : []),
       )
-      statusLine.textContent = '已读到中继的要约，核对后选依据再提出'
+      statusLine.textContent = changed ? OFFER_CHANGED : OFFER_READ
       // Asked for another route or invite meanwhile: neither this answer nor a refusal shows; the relay chosen since is read
       // when this action ends.
-    }, false, () => peerInvite !== invite || routeSelect.value !== relayPairId)
+    }, { refreshAfter: false, stale: () => peerInvite !== invite || routeSelect.value !== relayPairId })
   }
 
   readInviteBtn.addEventListener('click', () => {
@@ -650,6 +667,16 @@ export function createHostPairingsPanel(deps: HostPairingsDeps): HostPairingsPan
       reverseId: shownOffer.offer.reverseId, reverseGeneration: Number(shownOffer.offer.back.generation), basis: proposeBasis.value, ...(note !== '' ? { note } : {}) }, body => {
       forgetPeerInvite()
       statusLine.textContent = `已经中继提出配对 ${pairIdOf(body)}：${body.peerState === 'paired' ? '对端已接受' : '对端待接受'}`
+    }, {
+      // The relay's owner changed the offer since it was shown (§6): it is read again once this action ends, for the owner
+      // to look at before proposing again. Any other refusal keeps the offer, and proposing again sends the same proposal.
+      refused: body => {
+        if (body.code !== 'no-offer') return
+        shownOffer = undefined
+        offerBox.replaceChildren()
+        offerChanged = true
+        offersAgain = true
+      },
     })
   })
 
@@ -769,7 +796,7 @@ export function createHostPairingsPanel(deps: HostPairingsDeps): HostPairingsPan
           checkBtn.addEventListener('click', () => {
             void runAction({ action: 'link-check', id: peer.id }, body => {
               statusLine.textContent = `${peer.name}：${formatLinkCheck(body.linkCheck)}`
-            }, false)
+            }, { refreshAfter: false })
           })
           actions.append(checkBtn)
         }

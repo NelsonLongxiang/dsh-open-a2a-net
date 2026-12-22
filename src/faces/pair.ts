@@ -172,7 +172,7 @@ export function pairRefusalNext(code: string): string {
     case 'key-mismatch':
       return 'the card fetched from targetUrl, or handed back by the relay, does not match the invite\'s full public-key fingerprint; obtain a fresh invite from the intended host'
     case 'peer-refused':
-      return 'the peer rejected the pairing proposal (invite expired/used, rate limit, pending cap, or card mismatch); issue a fresh invite on the peer and retry; through a relay, the 404 may be the relay\'s own refusal too: ask the relay\'s owner, whose log names it'
+      return 'the peer rejected the pairing proposal (invite expired/used, rate limit, pending cap, or card mismatch); ask the peer\'s owner for a fresh invite and retry; through a relay, the 404 may be the relay\'s own refusal too: ask the relay\'s owner, whose log names it'
     case 'id':
       return 'pass a valid pairId (pair_<16 hex>)'
     case 'grant':
