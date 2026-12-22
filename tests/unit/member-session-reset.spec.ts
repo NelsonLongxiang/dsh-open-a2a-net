@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { mkdtempSync } from '../temp-dirs.ts'
+import { templatesQueue } from '../templates-queue.ts'
 import {
   collectMemberSessionResetReading,
   createCachedMemberSessionResetReader,
@@ -304,7 +305,7 @@ describe('#990 Slice 1: read-only member session reset candidate evaluation', ()
       materializing: () => false,
       seatQueues: () => ({ queued: 0, steered: 0 }),
       jobsService: { list: () => [] },
-      castQueueService: { castQueue: () => ({ ok: true, items: [] }) },
+      castQueueService: templatesQueue(),
       goalsService: { get: () => ({ phase: 'active', objective: goalSecret }) },
     })
 
@@ -543,7 +544,7 @@ describe('#990 Slice 1: read-only member session reset candidate evaluation', ()
       workloads: () => [workload('s-jobs-throw')],
       sessionOf: () => agent('idle'),
       jobsService: { list: () => { throw new Error('jobs unreadable') } },
-      castQueueService: { castQueue: () => ({ ok: true, items: [] }) },
+      castQueueService: templatesQueue(),
     })
     expect(r20.candidates[0]?.blockedReasons).toContain('shell-jobs-unknown')
     expect(r20.candidates[0]?.eligible).toBe(false)
@@ -554,7 +555,7 @@ describe('#990 Slice 1: read-only member session reset candidate evaluation', ()
       workloads: () => [workload('s-jobs-stop')],
       sessionOf: () => agent('idle'),
       jobsService: { list: () => [{ owner: 's-jobs-stop', status: 'stopping' }] },
-      castQueueService: { castQueue: () => ({ ok: true, items: [] }) },
+      castQueueService: templatesQueue(),
     })
     expect(r21.candidates[0]?.blockedReasons).toContain('active-shell-jobs')
     expect(r21.candidates[0]?.eligible).toBe(false)
@@ -576,7 +577,7 @@ describe('#990 Slice 1: read-only member session reset candidate evaluation', ()
       workloads: () => [workload('s-unloaded')],
       sessionOf: () => undefined,
       jobsService: { list: () => [] },
-      castQueueService: { castQueue: () => ({ ok: true, items: [] }) },
+      castQueueService: templatesQueue(),
     })
     expect(r23.candidates[0]?.goalPhase).toBe('unknown')
     expect(r23.candidates[0]?.blockedReasons).toContain('goal-unknown')
@@ -588,7 +589,7 @@ describe('#990 Slice 1: read-only member session reset candidate evaluation', ()
       workloads: () => [workload('s-empty-status')],
       sessionOf: () => agent(''),
       jobsService: { list: () => [] },
-      castQueueService: { castQueue: () => ({ ok: true, items: [] }) },
+      castQueueService: templatesQueue(),
     })
     expect(r24.candidates[0]?.blockedReasons).toContain('busy-unknown')
     expect(r24.candidates[0]?.eligible).toBe(false)

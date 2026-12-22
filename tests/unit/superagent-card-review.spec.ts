@@ -14,6 +14,7 @@ async function team(o: { caps?: boolean; origin?: boolean; rows?: Row[]; deliver
   const observer = o.observer ?? 'session-o'
   const presets: Record<string, string> = { 'session-r': 'superagent-router', 'session-m': 'superagent-member', [observer]: 'superagent-observer' }
   const casts: Array<Record<string, unknown>> = []
+  const order: string[] = []
   const withdrawn: Array<Record<string, unknown>> = []
   const removed: string[] = []
   const rows = o.rows ?? []
@@ -22,7 +23,7 @@ async function team(o: { caps?: boolean; origin?: boolean; rows?: Row[]; deliver
   const clock = o.clock ?? { ms: Date.parse('2026-11-25T00:00:00Z') }
   const h = new SuperagentHost({
     canvasTeam: (name: string) => name === 'team' ? { local: ['session-r', 'session-m', observer], remote: [] } : undefined, home: o.home ?? mkdtempSync(join(tmpdir(), 'sa-rev-')), logger: { info: () => {}, warn: () => {} },
-    deliverToSession: (id: string) => (o.deliver ?? (() => true))(id), interval: () => () => {}, memberTurn: () => ({ quiet: true, text: '' }), sessionName: (id: string) => id, presetOf: (id: string) => presets[id],
+    deliverToSession: (id: string) => { order.push(`tell ${id}`); return (o.deliver ?? (() => true))(id) }, awaken: async (id: string) => { order.push(`load ${id}`) }, interval: () => () => {}, memberTurn: () => ({ quiet: true, text: '' }), sessionName: (id: string) => id, presetOf: (id: string) => presets[id],
     now: () => new Date(clock.ms).toISOString(), sessionBusy: () => false,
     ...(o.caps === false ? {} : { castCapabilities: () => ({ modes: ['insert', 'queue'], origin: o.origin !== false, confirmedDelivery: true }) }),
     castCard: (input: Record<string, unknown>) => { casts.push(input); const id = `q${String(casts.length)}`; rows.push({ id, session_id: String(input.sessionId), state: 'waiting', origin: (input.origin as string | undefined) ?? null }); return { ok: true, queued: 1, id } },
@@ -41,7 +42,7 @@ async function team(o: { caps?: boolean; origin?: boolean; rows?: Row[]; deliver
   registerSuperagentTools({ tools: { register: (tool: { name: string }) => { registered.set(tool.name, tool as never) } } } as never, id => (h.roleOf(id) !== undefined ? h : undefined))
   const as = (name: string) => async (args: Record<string, unknown>) => await registered.get(name)!.execute(args, { agent: { id: observer }, signal: new AbortController().signal })
   const cast = (args: Record<string, unknown>) => as('a2a_card_cast')({ session_id: 'session-m', template_id: 't', reason: 'r', basis: 'none: x', ...args })
-  return { h, cast, queue: as('a2a_card_queue'), draft: as('a2a_card_draft'), casts, withdrawn, removed, rows, templates, clock }
+  return { h, cast, queue: as('a2a_card_queue'), draft: as('a2a_card_draft'), casts, order, withdrawn, removed, rows, templates, clock }
 }
 
 describe('#910 review B1: an older plugin gets insert only', () => {
@@ -51,6 +52,32 @@ describe('#910 review B1: an older plugin gets insert only', () => {
     expect(m.casts).toEqual([])
     expect(await m.cast({})).toMatchObject({ ok: true, mode: 'insert' })
     expect(m.casts[0]).not.toHaveProperty('origin')
+    await m.h.stop()
+  })
+})
+
+describe('a cast into a seat that sleeps', () => {
+  it('loads the seat before the cast, a queued card and a refused cast excepted', async () => {
+    const m = await team()
+    expect(await m.cast({})).toMatchObject({ ok: true, wake: 'sent' })
+    expect(await m.cast({ mode: 'trigger' })).toMatchObject({ ok: true, wake: 'sent' })
+    expect(m.order).toEqual(['load session-m', 'tell session-m', 'load session-m', 'tell session-m'])
+    m.order.length = 0
+    expect(await m.cast({ mode: 'queue' })).toMatchObject({ ok: true, wake: 'none' })
+    expect(await m.cast({ session_id: 'session-elsewhere' })).toMatchObject({ ok: false, code: 'not-in-team' })
+    expect(m.order).toEqual([])
+    await m.h.stop()
+  })
+  it('loads the seat to arm a release into it, and the armed release holds the seat until it ends', async () => {
+    const m = await team()
+    const held = (): boolean | undefined => m.h.localMemberResetWorkloads('').find(row => row.sessionId === 'session-m')?.armedRelease
+    expect(held()).toBe(false)
+    expect(await m.cast({ mode: 'release', when: 'idle:10', expires_hours: 1 })).toMatchObject({ ok: true, mode: 'release' })
+    expect(m.order).toEqual(['load session-m'])
+    expect(held()).toBe(true)
+    m.clock.ms += 2 * 3_600_000
+    m.h.releaseTick()
+    expect(held()).toBe(false)
     await m.h.stop()
   })
 })

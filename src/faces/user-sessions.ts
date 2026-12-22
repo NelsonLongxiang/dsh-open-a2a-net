@@ -40,6 +40,8 @@ export interface UserSessionFaceDeps {
   readonly ticketNotice?: (id: string, text: string) => string | undefined
   readonly prompted?: (id: string, text: string) => void
   readonly idem?: PromptIdempotency
+  /** Load the seat first when it is joined and not running. */
+  readonly awaken?: (id: string) => Promise<void>
   readonly releasePath?: string
   readonly ownerDelegates?: Pick<OwnerDelegates, 'scheduledDelegateActive' | 'auditReleaseTimer'>
   readonly warn?: (message: string) => void
@@ -90,7 +92,7 @@ export function userSessionRefusalNext(code: string): string {
     case 'not-joined':
       return 'have the session join the A2A network before sending an owner prompt or stop'
     case 'not-live':
-      return 'wake or start the joined session on this host first, then retry'
+      return 'open the session in the host, then retry; when this host could not wake it, its log says why'
     case 'no-model-api':
       return 'change the session model in the DSH host UI until per-session model selection is exposed on this host'
     case 'not-saved':
@@ -201,8 +203,9 @@ function intParam(value: string | null, min: number, max: number): number | unde
  * Register the owner session routes.
  * @param webServer - the host's web server.
  * @param d - what they need from the host.
+ * @returns whether an owner release is armed for a session.
  */
-export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFaceDeps): void {
+export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFaceDeps): (id: string) => boolean {
   const cache = d.transcriptCache ?? new TranscriptCache()
   const idem = d.idem ?? new PromptIdempotency()
   const hostDeps = {
@@ -238,6 +241,14 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
     if (!proof.ok) { sendJson(res, proof.status, proof); return undefined }
     return proof
   }
+  /** Read the body of a request that says something to one seat; a seat that sleeps is loaded before `use` runs. */
+  const readSeatBody: UserSessionFaceDeps['readJsonBody'] = (req, res, use, maxBytes) => d.readJsonBody(req, res, body => {
+    if (typeof body.id !== 'string' || d.awaken === undefined) { use(body); return }
+    void d.awaken(body.id).then(() => { use(body) }).catch((error: unknown) => {
+      d.warn?.(`a2a: a session request failed: ${String(error)}`)
+      if (!res.headersSent) sendJson(res, 500, { ok: false, code: 'deliver-failed', error: 'the request failed on this host' })
+    })
+  }, maxBytes)
   const auditRefused = (res: ServerResponse): void => sendJson(res, 503, { ok: false, code: 'audit', error: '审计记录写不进去，未执行操作。' })
 
   d.ctx.effect(() => registerFace(webServer, {
@@ -386,7 +397,7 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
       if (req.method !== 'POST') { sendJson(res, 405, { ok: false, code: 'method', error: 'POST only' }); return }
       const proof = prove(req, res); if (proof === undefined) return
       if (releases === undefined) { sendJson(res, 503, { ok: false, code: 'not-saved', error: 'release store is unavailable' }); return }
-      d.readJsonBody(req, res, body => {
+      readSeatBody(req, res, body => {
         const fields = body as Record<string, unknown>
         const actor = proof.delegate ?? { id: null, name: 'browser-owner' }
         const result = fields.action === 'arm' ? releases.arm(fields, actor, '', proof.commit)
@@ -452,7 +463,7 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
         if (bodyReached) return
         auditRefusal(proof, 'prompt', undefined, preBodyReqId, res.statusCode === 413 ? 'body-too-large' : 'bad-body')
       })
-      d.readJsonBody(req, res, (body) => {
+      readSeatBody(req, res, (body) => {
         bodyReached = true
         const fields = body as Record<string, unknown>
         const action = fields.mode === 'queue' ? 'prompt-queue' : fields.mode === 'steer' ? 'prompt-steer' : fields.mode === 'trigger' ? 'prompt-trigger' : 'prompt'
@@ -483,4 +494,5 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
       }, OWNER_PROMPT_BODY_MAX_BYTES)
     }),
   }), 'a2a: user session prompt route')
+  return id => releases?.armed(id) === true
 }

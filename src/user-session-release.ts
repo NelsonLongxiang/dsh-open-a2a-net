@@ -131,6 +131,11 @@ export class OwnerReleases {
     return { ok: true as const, releases: rows.map(publicRelease) }
   }
 
+  /** Whether a release waits to fire into the seat. */
+  armed(id: string): boolean {
+    return Array.from(this.rows.values()).some(row => row.id === id && active(row))
+  }
+
   arm(fields: Readonly<Record<string, unknown>>, actor: Actor, callerTaint: string, audit: Audit) {
     if (this.unavailable) return refused(503, 'not-saved', 'release store is unavailable')
     const target = ownerLiveSeat(this.host.deps, fields.id)

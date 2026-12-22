@@ -21,6 +21,8 @@ vi.mock('../../src/superagent/host/member-idle-unload.ts', async importOriginal 
   ...await importOriginal<typeof import('../../src/superagent/host/member-idle-unload.ts')>(),
   // The sweep runs every 5 minutes; here every 50 ms, so a member past the threshold is unloaded at once.
   IDLE_UNLOAD_SWEEP_INTERVAL_MS: 50,
+  // What is said to a sleeping member waits 30 seconds for its wake; here one.
+  IDLE_UNLOAD_RESUME_TIMEOUT_MS: 1_000,
 }))
 import { mkdirSync, truncateSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -31,14 +33,17 @@ import { SessionId } from '@deepseek-ai/dsh-session'
 import { apply, type Config } from '../../src/index.ts'
 import { mkdtempSync } from '../temp-dirs.ts'
 import { templatesQueue } from '../templates-queue.ts'
-import { MockGuiConnection, bootWebServerContext } from './harness.ts'
+import { MockGuiConnection, bootWebServerContext, mockGuiLogin } from './harness.ts'
 
 class ManyAgents extends Service {
   map = new Map<string, Agent>()
   constructor(ctx: Context) { super(ctx, 'agents') }
   requireInitiator(): never { throw new Error('no initiator in this fiber') }
+  /** Subagents: the host lists them, and they are no roots. */
+  subagents: Agent[] = []
   roots(): Agent[] { return [...this.map.values()] }
-  get(id: Agent['id']): Agent | undefined { return this.map.get(String(id)) }
+  list(): Agent[] { return [...this.map.values(), ...this.subagents] }
+  get(id: Agent['id']): Agent | undefined { return this.map.get(String(id)) ?? this.subagents.find(agent => agent.id === id) }
 }
 
 interface TestAgent extends Agent { steered: string[]; host?: Context; status: string; session: { id: unknown; events: unknown[]; title: string } }
@@ -75,7 +80,8 @@ async function mount(extra: Partial<Config>, opts: { logBytes?: number; holdTear
   const ctx = await bootWebServerContext({ host: '127.0.0.1', port: 0 }, async c => {
     await c.plugin(ManyAgents)
     await c.plugin(MockGuiConnection)
-    c.provide('promptTemplates' as never, templatesQueue() as never)
+    // A card waits for the member all the while: it is kept until the member's next step, so it holds nothing up.
+    c.provide('promptTemplates' as never, templatesQueue([M_ID]) as never)
   })
   const port = (ctx as unknown as { webServer: { port: number } }).webServer.port
   const agents = ctx.get('agents') as unknown as ManyAgents
@@ -91,7 +97,7 @@ async function mount(extra: Partial<Config>, opts: { logBytes?: number; holdTear
     wakeReconcileMaxBackoffMs: 600_000, superagentIdleUnload: true, superagentIdleUnloadHours: 1, ...extra,
   } as unknown as Config)
   for (const a of all) ctx.emit('agent/created', { agent: a as unknown as Agent })
-  const post = async (path: string, body: unknown): Promise<Record<string, any>> => await (await globalThis.fetch(`http://127.0.0.1:${port}${path}`, { method: 'POST', headers: { 'Content-Type': 'application/json', Connection: 'close' }, body: JSON.stringify(body) })).json() as Record<string, any>
+  const post = async (path: string, body: unknown, headers: Record<string, string> = {}): Promise<Record<string, any>> => await (await globalThis.fetch(`http://127.0.0.1:${port}${path}`, { method: 'POST', headers: { 'Content-Type': 'application/json', Connection: 'close', ...headers }, body: JSON.stringify(body) })).json() as Record<string, any>
   for (const a of all) await post('/__dsh_a2a/join', { id: String(a.id) })
   for (const id of all.map(a => String(a.id))) expect(await post('/__dsh_a2a/canvas', { action: 'add-member', name: 'team', id })).toMatchObject({ ok: true })
   expect(await post('/__dsh_a2a/superagent', { action: 'settings', settings: { canvas: 'team', router: R_ID } })).toMatchObject({ ok: true })
@@ -151,6 +157,8 @@ async function mount(extra: Partial<Config>, opts: { logBytes?: number; holdTear
   const assignments = (): number => assignmentsOf(M)
   return {
     ctx, agents, R, M, N, resumed, sa, state, hostState, tool, idle, work, assignments, assignmentsOf,
+    /** The owner, signed in to the browser. */
+    owner: async (path: string, body: unknown): Promise<Record<string, any>> => await post(path, body, mockGuiLogin()),
     tearingDown: () => tearingDown, finishTeardown: () => { finishTeardown() }, openWake: () => { openWake() },
     dispose: async () => { finishTeardown(); openWake(); await ctx.fiber.dispose() },
   }
@@ -198,6 +206,58 @@ describe('a member the host unloaded for being idle (#1488)', () => {
       // Once: no second copy of the turn.
       await wait(300)
       expect(m.assignments()).toBe(1)
+    } finally { await m.dispose() }
+  }, 30_000)
+
+  it('is woken by what the owner says to it, and hears it once', async () => {
+    const m = await mount({ superagentWakeColdMembers: false, wakeReconcile: false })
+    try {
+      m.idle()
+      await vi.waitFor(() => { expect(m.agents.map.has(M_ID)).toBe(false) }, { timeout: 5_000 })
+      const said = { id: M_ID, mode: 'queue', text: '看一下清单', request_id: 'owner-1' }
+      expect(await m.owner('/__dsh_a2a/user/session/prompt', said)).toMatchObject({ ok: true, delivered: 'queued' })
+      expect(m.resumed).toEqual([M_ID])
+      await vi.waitFor(() => { expect(m.M.steered.filter(text => text.includes('看一下清单'))).toHaveLength(1) }, { timeout: 5_000 })
+      expect(await m.owner('/__dsh_a2a/user/session/prompt', said)).toMatchObject({ ok: true, replayed: true })
+      expect(m.M.steered.filter(text => text.includes('看一下清单'))).toHaveLength(1)
+    } finally { await m.dispose() }
+  }, 30_000)
+
+  it.each([
+    ['its teardown takes too long', {}, { holdTeardown: true }, []],
+    ['its wake takes too long', {}, { holdWake: true }, [M_ID]],
+    ['its wake is refused', { wakeMemoryBudgetMiB: 100 }, {}, []],
+  ] as const)('is told nothing, then or later, when %s: the owner hears that it is not running', async (_case, config, opts, resumed) => {
+    const m = await mount({ superagentWakeColdMembers: false, wakeReconcile: false, ...config } as Partial<Config>, opts)
+    try {
+      m.idle()
+      await vi.waitFor(() => { expect('holdTeardown' in opts ? m.tearingDown() : !m.agents.map.has(M_ID)).toBe(true) }, { timeout: 5_000 })
+      expect(await m.owner('/__dsh_a2a/user/session/prompt', { id: M_ID, mode: 'queue', text: '看一下清单' })).toMatchObject({ ok: false, code: 'not-live' })
+      expect(m.resumed).toEqual(resumed)
+      m.finishTeardown()
+      m.openWake()
+      await wait(300)
+      expect(m.M.steered).toEqual([])
+    } finally { await m.dispose() }
+  }, 30_000)
+
+  it('stays loaded while a subagent of its subagent is in a turn, and while an owner release is armed for it', async () => {
+    const m = await mount({ superagentWakeColdMembers: false, wakeReconcile: false })
+    const child = (id: string, parentSession: string, status: string) => ({ id: SessionId(id), status, session: { id: SessionId(id), events: [], header: { origin: 'subagent', parentSession: SessionId(parentSession) } } }) as unknown as Agent
+    try {
+      const inner = child('session-e5555555eeee6666', 'session-d4444444dddd5555', 'running') as Agent & { status: string }
+      m.agents.subagents = [child('session-d4444444dddd5555', M_ID, 'idle'), inner]
+      m.idle()
+      await wait(600)
+      expect(m.agents.map.has(M_ID)).toBe(true)
+      const armed = await m.owner('/__dsh_a2a/user/session/release', { action: 'arm', id: M_ID, then: 'queue', when: 'idle:600', text: '再看一遍' })
+      expect(armed).toMatchObject({ ok: true, state: 'armed' })
+      inner.status = 'idle'
+      await wait(600)
+      expect(m.agents.map.has(M_ID)).toBe(true)
+      expect(await m.owner('/__dsh_a2a/user/session/release', { action: 'withdraw', release: armed.release })).toMatchObject({ ok: true, state: 'withdrawn' })
+      await vi.waitFor(() => { expect(m.agents.map.has(M_ID)).toBe(false) }, { timeout: 5_000 })
+      expect(m.resumed).toEqual([])
     } finally { await m.dispose() }
   }, 30_000)
 

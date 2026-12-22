@@ -50,7 +50,7 @@
 
 批准起七天内，申请人的 a2a_whoami 显示对端、关联工单和到期时刻，并可调用 a2a_team_message。参数为 to、稳定 message_id、text，以及有多个匹配工单时的 ticket_id。授权单向生效。到期、撤销、换席或工单丢失后，原授权不能继续发送；续期需要新卡。
 
-发送会先留原单审计，再以非人上下文排入目标会话。queued 表示已入队；对方是否阅读、接手或完成另看相关回执。状态未知时用同一目标和 message_id 加 status=true 对账，再次发送同 id 只读已记录结果。文件只发已确认共享文件系统上的绝对路径及 sha256；该字段不改变读取权限。当前远端 DSH 成员支持文本，文件引用需可证共享存储。
+发送会先留原单审计，再以非人上下文排入目标会话；本机的目标会话睡着时先唤醒它。queued 表示已入队；对方是否阅读、接手或完成另看相关回执。状态未知时用同一目标和 message_id 加 status=true 对账，再次发送同 id 只读已记录结果。文件只发已确认共享文件系统上的绝对路径及 sha256；该字段不改变读取权限。当前远端 DSH 成员支持文本，文件引用需可证共享存储。
 
 观察者用 a2a_ticket_read kind=peer-channels 读授权清单，用 kind=peer-channel-audit 和 ticket_id 读原单通信记录，并可用 a2a_decision_decide 的 revoke_grant=true、card_id=授权号、option=revoke 和 reason 撤销。总工可用 superagent_read kind=peer-channel-audit 读原单审计。真属主使用 /__dsh_a2a/superagent/peer-channels 的 list、audit 和 revoke 操作。跨队联系继续走获批出站。
 

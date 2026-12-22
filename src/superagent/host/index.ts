@@ -76,7 +76,7 @@ import { ASSISTANT_EVENTS_BEAT_MS, AssistantEventRunner } from './assistant-even
 import { stampTeamGoal, type BalanceSeatSnapshot, type GoalSnapshot, type SeatSnapshot, type SelfSnapshot, type TeamSnapshot } from './assistant-events.ts'
 import { evaluateTeamBalance, type BalanceOptions, type SeatBalanceInput, type TeamBalanceView } from './assistant-balance.ts'
 import { evaluateScorecard, type ScorecardReport, type ScorecardThresholds } from './assistant-scorecard.ts'
-import { assistantAuditMatch, assistantScopeCommands, projectAssistantCall, runAssistantUser, scopeActive } from './assistant-user.ts'
+import { assistantAuditMatch, assistantScopeCommands, projectAssistantCall, runAssistantUser, scopeActive, userCommandStatus } from './assistant-user.ts'
 import type { OwnerDelegateAuditEntry } from './owner-delegate.ts'
 import { promptSeat } from './assistant-session.ts'
 import { PromptIdempotency } from '../../user-sessions.ts'
@@ -1130,7 +1130,9 @@ export class SuperagentHost {
         const busy = part(() => this.d.sessionBusy?.(row.sessionId))
         const queues = part(() => this.d.seatQueues?.(row.sessionId))
         const report = reports.get(row.sessionId)
-        return { session: row.sessionId, role: row.role === 'router' ? 'router' as const : 'member' as const, loaded: row.loaded, idle: busy === undefined ? undefined : !busy,
+        // A member that sleeps was unloaded for being idle, and there is no agent to ask.
+        const idle = this.d.idleReleased?.(row.sessionId) === true || (busy === undefined ? undefined : !busy)
+        return { session: row.sessionId, role: row.role === 'router' ? 'router' as const : 'member' as const, loaded: row.loaded, idle,
           openTickets: this.executor.ticketsOf(row.sessionId).length, ...(report !== undefined ? { lastReport: report.state } : {}), queued: queues === undefined ? 0 : queues.queued + queues.steered }
       })
     // A card that was superseded, decided or withdrawn is no longer open, so it is not here: the cards below are all current.
@@ -1508,6 +1510,13 @@ export class SuperagentHost {
     }, actor, prompt)
   }
 
+  /** Before a `session prompt` runs: load the seat it names when that seat sleeps. One the line may not go to is left alone. */
+  async awakenForPrompt(args: unknown): Promise<void> {
+    const call = peerObject(args), id = peerObject(call?.args)?.session_id
+    if (call?.command !== 'session prompt' || userCommandStatus(this.settingsValue.assistantScope, 'session prompt') !== 'allowed') return
+    if (typeof id === 'string' && this.assistantSeat(id)) await this.d.awaken?.(id)
+  }
+
   /** #931 R2b: one `a2a_user` call by the observer, through the gates, the audit that comes first, and the sweep. */
   assistantUser(actor: string, args: unknown): Record<string, unknown> {
     const out = this.assistantUserCall(actor, args)
@@ -1679,7 +1688,9 @@ export class SuperagentHost {
    * message is bound to its run then; one that does not report it has the message bound when it returns, as before. A
    * delivery that fails, refused or thrown, takes back a binding the session has not claimed: a message that never got
    * in is never claimed, and its binding would hold back the end of the run's turn (#1603 review). One the session took
-   * in inside the call stays bound.
+   * in inside the call stays bound. A delivery that throws may still have left the message with a busy session, unclaimed:
+   * the turn that takes it in later is not the run's. An assignment then stands as unknown until a person reconciles it;
+   * an input is sent again as a new message, which carries the run.
    */
   private bindRunMessage(sessionId: string, ticketId: string, run: string | undefined): { readonly options: [] | [{ readonly onMessageId: (messageId: string) => void }]; readonly delivered: (out: boolean | { readonly ok: boolean; readonly messageId?: string }) => boolean; readonly failed: () => void } {
     let bound: string | undefined
@@ -4470,6 +4481,13 @@ export class SuperagentHost {
     return { ok: true, mode, queued: out.queued ?? 1, woken: wakeResult === 'sent', wake: wakeResult, ...(recorded ? {} : { limitsRecorded: false }), ...(typeof out.id === 'string' ? { id: out.id } : {}), ...(origin !== undefined ? { origin } : {}), basis }
   }
 
+  /** Before a cast runs: load its target when it sleeps, as a release fires into a running seat only. A queued card waits for the target's next turn. */
+  async awakenForCast(observer: string, input: Parameters<SuperagentHost['castCard']>[1]): Promise<void> {
+    if (input.mode === 'queue') return
+    const checked = this.castCheck(observer, input)
+    if (!('refusal' in checked)) await this.d.awaken?.(checked.target)
+  }
+
   /** #902 review (#910 B1): the cast modes the plugin declares; an older plugin declares none, so only insert. */
   private castModes(): readonly string[] {
     try { return this.d.castCapabilities?.()?.modes ?? ['insert'] } catch { return ['insert'] }
@@ -5231,15 +5249,15 @@ export class SuperagentHost {
     if (!grant) return { ok: false, code: 'not-granted' }
     const remote = this.peerRemote(grant.recipient)
     if (remote === undefined && !this.memberAccepting(grant.recipient)) return { ok: false, code: 'member-accept', error: MEMBER_ACCEPT_REFUSAL }
-    if (remote !== undefined) {
-      if (await this.d.peerHostMatches?.(remote.url, remote.key) !== true) return { ok: false, code: 'unavailable' }
-      now = Date.parse(this.now())
-      if (!this.eligiblePeerGrants(sender, now, memberBinding).some(row => row.id === grant.id)) return { ok: false, code: 'not-granted' }
-      // Another call may have reserved this id while the remote card was being checked.
-      const concurrent = this.peerChannels.find(owner, id)
-      if (concurrent !== undefined) return concurrent.payload.grantId === grant.id && JSON.stringify(peerPayload(concurrent.payload)) === JSON.stringify(payload)
-        ? { ok: true, status: concurrent.status, messageId: id, replayed: true } : { ok: false, code: 'conflict' }
-    }
+    // The waits come first: a remote host's card, or a seat of this host that sleeps loading again.
+    if (remote === undefined) await this.d.awaken?.(grant.recipient)
+    else if (await this.d.peerHostMatches?.(remote.url, remote.key) !== true) return { ok: false, code: 'unavailable' }
+    now = Date.parse(this.now())
+    if (!this.eligiblePeerGrants(sender, now, memberBinding).some(row => row.id === grant.id)) return { ok: false, code: 'not-granted' }
+    // Another call may have reserved this id meanwhile.
+    const concurrent = this.peerChannels.find(owner, id)
+    if (concurrent !== undefined) return concurrent.payload.grantId === grant.id && JSON.stringify(peerPayload(concurrent.payload)) === JSON.stringify(payload)
+      ? { ok: true, status: concurrent.status, messageId: id, replayed: true } : { ok: false, code: 'conflict' }
     if (payload.file !== undefined && (remote !== undefined || this.d.peerSharedFiles?.(sender, grant.recipient) !== true)) return { ok: false, code: 'shared-files-unverified' }
     const message: PeerMessage = { id, grantId: grant.id, team: grant.team, ticketId: grant.ticketId, sender, recipient: grant.recipient,
       ...(grant.receivingBinding !== undefined ? { receivingBinding: grant.receivingBinding } : {}), at: now, ...payload }
@@ -8525,6 +8543,7 @@ export class SuperagentHost {
     const openTickets = this.store.tickets.where(ticket => ticket.ended === undefined)
     const pendingOutbox = this.store.messages.pending()
     const waitingCards = this.decisionCards()
+    const releaseTargets = new Set(this.releases().filter(row => row.state === 'armed' || row.state === 'releasing').map(row => row.session_id))
     return localMembers.map(sessionId => {
       // #1525: a ticket the team keeps offering to the member is its work too, so it is not unloaded before the next try.
       const ticketIds = new Set([...this.executor.ticketsOf(sessionId), ...this.executor.offeredTo(sessionId)])
@@ -8541,6 +8560,7 @@ export class SuperagentHost {
         pendingOutbox: outboxCount,
         pendingDecisions: decisionCount,
         executorBackgroundJobs: this.executor.hasBackgroundJobs(sessionId),
+        armedRelease: releaseTargets.has(sessionId),
       }
     })
   }

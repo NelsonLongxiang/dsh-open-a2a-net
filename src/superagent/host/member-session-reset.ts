@@ -10,7 +10,7 @@
  */
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
-import { readBusy, readCastQueued, readGoalPhase, readShellJobsQuiet } from './member-idle-unload.ts'
+import { readBusy, readGoalPhase, readShellJobsQuiet } from './member-idle-unload.ts'
 
 export const MIN_INPLACE_RESET_VERSION = '0.13.8'
 export const INPLACE_RESET_SERVICE = 'sessionReset'
@@ -58,6 +58,8 @@ export interface MemberSessionResetWorkload {
   readonly pendingOutbox: number
   readonly pendingDecisions: number
   readonly executorBackgroundJobs: boolean
+  /** Whether a card release the observer armed waits to go into the seat: it holds the seat loaded, not its reset. */
+  readonly armedRelease?: boolean
 }
 
 export interface MemberSessionResetProbe extends MemberSessionResetWorkload {
@@ -398,6 +400,18 @@ export interface CollectMemberSessionResetDeps {
   readonly lastResetAt?: (sessionId: string) => number | undefined
   /** Optional persisted degraded-session lookup (excludes failed sessions from eligibility). */
   readonly degradedSession?: (sessionId: string) => boolean
+}
+
+/** Cards waiting for the seat in the templates service. It refuses a state it does not have, and a refusal reads as unknown. */
+function readCastQueued(castQueueService: unknown, sessionId: string): number | undefined {
+  if (castQueueService == null) return 0
+  const list = (castQueueService as { castQueue?: (filter: object) => { ok?: boolean; items?: unknown[] } }).castQueue
+  if (typeof list !== 'function') return 0
+  try {
+    const out = list.call(castQueueService, { sessionId, state: 'waiting', limit: 1 })
+    if (out?.ok !== true || !Array.isArray(out.items)) return undefined
+    return out.items.length
+  } catch { return undefined }
 }
 
 function readAgentCreatedAtMs(agent: unknown): number | null {

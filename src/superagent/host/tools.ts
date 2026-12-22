@@ -708,6 +708,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
       const h = host(exec)
       const me = exec.agent === undefined ? undefined : String((exec.agent as { id: unknown }).id)
       if (h === undefined || me === undefined) return { ok: false, code: 'not-observer', error: 'a2a_card_cast serves only the team\'s observer', next: 'Only the team\'s observer session can cast cards; check your role with `a2a_whoami`.' }
+      await h.awakenForCast(me, args)
       const cast = h.castCard(me, args)
       if (cast.ok === true) h.assistantEventsSettle(me, `${String(args.reason ?? '')}\n${String(args.basis ?? '')}`)
       return json(cast) as Record<string, JsonValue>
@@ -837,6 +838,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
     execute: async (args: { command?: string; args?: unknown }, exec): Promise<Record<string, JsonValue>> => {
       const h = host(exec), me = callerOf(exec)
       if (h === undefined || me === undefined || !h.assistantUserOffered(me)) return { ok: false, code: 'not-granted', next: 'Ask the owner to enable the observer assistant scope in team settings before calling `a2a_user`.' }
+      await h.awakenForPrompt(args)
       const out = h.assistantUser(me, args)
       // What was read from a seat that holds outside content marks the reader, as the ticket and context reads do.
       return json(h.readCarriesExternal(me, out) ? { ...out, carries_external: true } : out) as Record<string, JsonValue>
