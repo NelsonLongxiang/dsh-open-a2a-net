@@ -501,6 +501,32 @@ export class MockGuiConnection extends Service {
   }
 }
 
+/**
+ * Host Connection as DSH 0.3.0 has it (#1450): `admit` reaches the sign-in service through whoever calls it, and throws
+ * for a caller that did not ask for that service; each browser login has a Peer of its own, which the device directory
+ * knows; `browserPeer` is nobody's login. Mount it with `ctx.plugin(mockSignInOf030)`.
+ */
+export async function mockSignInOf030(ctx: Context): Promise<void> {
+  const browser = { id: 'fixture-login' }, api = { id: 'fixture-api-client' }
+  class SignIn extends Service {
+    constructor(owner: Context) { super(owner, 'connection.authentication' as never) }
+    authenticate(request: Pick<IncomingMessage, 'headers'>): { peer: { id: string } } | { rejection: 401 } {
+      const { cookie } = request.headers
+      return cookie === 'dsh-auth-test=1' ? { peer: browser } : cookie === 'fixture-api-operator=1' ? { peer: api } : { rejection: 401 }
+    }
+  }
+  class Connection extends Service {
+    static override inject = ['connection.authentication']
+    readonly browserPeer = { id: 'fixture-in-process' }
+    readonly authentication: SignIn
+    constructor(owner: Context) { super(owner, 'connection'); this.authentication = owner['connection.authentication' as never] }
+    admit(request: Pick<IncomingMessage, 'headers'>): ReturnType<SignIn['authenticate']> { return this.authentication.authenticate(request) }
+  }
+  await ctx.plugin(SignIn)
+  await ctx.plugin(Connection)
+  ctx.provide('deviceHub' as never, { lookup: (peer: unknown) => peer === browser ? { kind: 'desktop' } : undefined } as never)
+}
+
 /** The credential sentinel understood only by an explicitly installed MockGuiConnection. Never a real browser cookie. */
 export function mockGuiLogin(): { Cookie: string } { return { Cookie: 'dsh-auth-test=1' } }
 
