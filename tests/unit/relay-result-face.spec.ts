@@ -37,16 +37,18 @@ function host(options: { settles?: boolean } = {}) {
   const relayGrantsPath = join(dir, 'a2a', 'relay-grants.json')
   const paired = new PairedPeers(pairedPeersPath, () => AT)
   const keys: Record<number, KeyObject> = {}
+  const pins: Record<number, string> = {}
   for (const n of [1, 2, 3]) {
     const pairKeys = generateKeyPairSync('ed25519')
     keys[n] = pairKeys.privateKey
+    pins[n] = encodePublicKey(pairKeys.publicKey)
     const url = `https://host-${String(n)}.example.invalid`
-    paired.add({ id: pair(n), name: `host-${String(n)}`, baseUrl: url, team: `zone-${String(n)}`, publicKey: encodePublicKey(pairKeys.publicKey), audiences: [url] })
+    paired.add({ id: pair(n), name: `host-${String(n)}`, baseUrl: url, team: `zone-${String(n)}`, publicKey: pins[n]!, audiences: [url] })
   }
   const grants = new RelayGrants(relayGrantsPath, pairingIn(paired), () => AT)
   const confirmed = grants.confirm({ id: GRANT, role: 'sender', generation: 1, relayPairId: pair(1), targetPairId: pair(2), scope: ['direct'], ...period })
   expect(confirmed.ok).toBe(true)
-  const rows = new Map<string, RelayResultRow>([[TASK, { standing: 'owed', relayGrantId: GRANT, targetPairId: pair(2) }]])
+  const rows = new Map<string, RelayResultRow>([[TASK, { standing: 'owed', relayGrantId: GRANT, targetPairId: pair(2), peerKey: pins[2]! }]])
   const store = new IdempotencyStore(join(dir, 'a2a', 'idempotency.json'), { now: () => AT })
   const settled: Array<{ body: string; taskId: string }> = []
   const counts: RelayResultCounts = { settled: 0, replay: 0, conflict: 0, refused: 0, late: 0 }
@@ -86,7 +88,7 @@ function host(options: { settles?: boolean } = {}) {
       })
     })
   }
-  return { post, signed, rows, store, settled, counts, grants, paired, setSettles: (v: boolean) => { settles = v } }
+  return { post, signed, pins, rows, store, settled, counts, grants, paired, setSettles: (v: boolean) => { settles = v } }
 }
 
 const answer = (taskId: string) => JSON.stringify({ ok: true, taskId, outcome: 'completed' })
@@ -141,12 +143,14 @@ describe('#1477 3b-3a: A takes a relayed result on /a2a/relay-result', () => {
       ['a grant A holds as the relay, not as the sender', h => {
         const approved = h.grants.approve({ sourcePairId: pair(3), targetPairId: pair(2), scope: ['direct'], ...period })
         if (!approved.ok) throw new Error(approved.reason)
-        h.rows.set(TASK, { standing: 'owed', relayGrantId: approved.grant.id, targetPairId: pair(2) })
+        h.rows.set(TASK, { standing: 'owed', relayGrantId: approved.grant.id, targetPairId: pair(2), peerKey: h.pins[2]! })
         return h.signed(result(TASK))
       }],
-      ['a row that names the relay\'s pairing, signed by the relay', h => { h.rows.set(TASK, { standing: 'owed', relayGrantId: GRANT, targetPairId: pair(1) }); return h.signed(result(TASK), { by: 1 }) }],
+      ['a row that names the relay\'s pairing, signed by the relay', h => { h.rows.set(TASK, { standing: 'owed', relayGrantId: GRANT, targetPairId: pair(1), peerKey: h.pins[1]! }); return h.signed(result(TASK), { by: 1 }) }],
       ['signed by the relay, not by B', h => h.signed(result(TASK), { by: 1 })],
-      ['a task settled by another path', h => { h.rows.set(TASK, { standing: 'archived', relayGrantId: GRANT, targetPairId: pair(2) }); return h.signed(result(TASK)) }],
+      ['a task settled by another path', h => { h.rows.set(TASK, { standing: 'archived', relayGrantId: GRANT, targetPairId: pair(2), peerKey: h.pins[2]! }); return h.signed(result(TASK)) }],
+      ['a task that went out for a key B no longer has here', h => { h.rows.set(TASK, { standing: 'owed', relayGrantId: GRANT, targetPairId: pair(2), peerKey: h.pins[3]! }); return h.signed(result(TASK)) }],
+      ['a row with no key', h => { h.rows.set(TASK, { standing: 'owed', relayGrantId: GRANT, targetPairId: pair(2) }); return h.signed(result(TASK)) }],
     ]
     for (const [why, make] of cases) {
       const h = host()

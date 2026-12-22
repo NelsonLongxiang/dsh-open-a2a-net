@@ -168,7 +168,11 @@ describe('#1477 3b-5 slice 5: POST /a2a/link-check through a relay', () => {
     const res = await setup({ verifyOriginClaim: async () => relayVerdict as never, linkCheck }).call('/a2a/link-check', relayedRequest(JSON.stringify({ bilateral: true })))
     expect(res.status).toBe(200)
     expect(res.body).toMatchObject({ reverse: { status: 'ok', via: 'relay' } })
-    expect(linkCheck.mock.calls).toEqual([[relayVerdict.callerUrl, { checkCli: false }]])
+    // The relay waits 15 s for this answer and a direct asker 5 s: the way back gets less than either (#1618).
+    expect(linkCheck.mock.calls).toEqual([[relayVerdict.callerUrl, { checkCli: false, withinMs: 12_000 }]])
+    linkCheck.mockClear()
+    expect((await setup({ linkCheck }).call('/a2a/link-check', { body: JSON.stringify({ bilateral: true }) })).status).toBe(200)
+    expect(linkCheck.mock.calls).toEqual([['http://b.example:1/', { checkCli: false, withinMs: 4_000 }]])
   })
 
   it('a check with no relay header still needs its key and a peer entry, whatever its claim says', async () => {

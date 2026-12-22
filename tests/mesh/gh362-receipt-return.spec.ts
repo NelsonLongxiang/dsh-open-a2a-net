@@ -10,7 +10,7 @@ import {TaskLedger}from'../../src/task-ledger.ts'
 import {join}from'node:path'
 import {signCard}from'../../src/card.ts'
 import {signOriginClaim}from'../../src/origin-claim.ts'
-import {bootNode,reservePort,runContext,cliEnv,signedCliDepositAction,type MeshNode}from'./harness.ts'
+import {bootNode,reservePort,runContext,cliEnv,signedCliDepositAction,MockGuiConnection,mockGuiLogin,type MeshNode}from'./harness.ts'
 const receiptFault=vi.hoisted(()=>({path:'',fail:false}))
 vi.mock('../../src/task-ledger-persistence.ts',async original=>{const actual=await original<typeof import('../../src/task-ledger-persistence.ts')>();return {...actual,writeTaskLedger:(path:string,bytes:string)=>{if(receiptFault.fail&&path===receiptFault.path)throw Object.assign(Error('receipt fault'),{code:'EACCES'});actual.writeTaskLedger(path,bytes)}}})
 afterEach(()=>{receiptFault.fail=false;receiptFault.path='';vi.restoreAllMocks()})
@@ -70,6 +70,28 @@ it.each(['recipient','message','home','session'] as const)('isolated manual rece
   expect(result.ok,JSON.stringify(result)).toBe(false)
   expect(result.error).toContain(boundary==='home'?'RECEIPT_AUTHORITY_CHANGED':'teamless')
   expect(receiptPosts).toBe(0);expect((await state(f.a)).tasks.some((r:any)=>r.taskId==='return-boundary')).toBe(true)
+ }finally{await f.dispose()}
+})
+it.each([['an unrelated host is added','add'],["the caller's own host is removed",'remove']] as const)('a receipt being checked when %s is checked again, and goes out or stops by what that check finds (#1622 review)',async(_what,change)=>{
+ const f=await fixture();try{
+  expect((await f.submit('return-directory')).forwarded).toBe(true)
+  f.b.ctx.plugin(MockGuiConnection)
+  // B's list of hosts changes while the last read of the check is out.
+  let changed=0,receiptPosts=0,written:unknown;const original=globalThis.fetch,spy=vi.spyOn(globalThis,'fetch').mockImplementation(async(url,init)=>{
+   if(String(url).startsWith(f.a.baseUrl+'/a2a/cli/')&&changed++===0)written=await(await original(f.b.baseUrl+'/__dsh_a2a/owner-settings',{method:'POST',headers:{'Content-Type':'application/json',Connection:'close',...mockGuiLogin()},body:JSON.stringify({network:{peers:change==='add'?{add:'https://unrelated.example.invalid'}:{remove:f.a.baseUrl}}})})).json()
+   if(String(url)===f.a.baseUrl+'/a2a/direct'&&init?.method==='POST')receiptPosts++
+   return original(url,init)
+  })
+  try{
+   const first=await f.send('[A2A receipt] task return-directory complete')
+   expect(first.ok,JSON.stringify(first)).toBe(false);expect(first.error).toContain('RECEIPT_AUTHORITY_CHANGED')
+   expect(changed).toBe(1);expect(written).toMatchObject({ok:true});expect(receiptPosts).toBe(0)
+   if(change==='add')await vi.waitFor(async()=>expect((await state(f.a)).archived.find((r:any)=>r.taskId==='return-directory')).toMatchObject({endedBy:'receipt'}),{timeout:10_000})
+   else{
+    await vi.waitFor(()=>expect(new TaskLedger(join(f.b.home,'a2a/tasks.json')).receiptFor('return-directory')).toMatchObject({phase:'blocked',code:'RECEIPT_AUTHORITY_CHANGED'}),{timeout:10_000})
+    expect(receiptPosts).toBe(0)
+   }
+  }finally{spy.mockRestore()}
  }finally{await f.dispose()}
 })
 it.each([false,true])('correlated CLI forward receipt returns without receiver team membership (canvas=%s)',async canvas=>{

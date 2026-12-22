@@ -213,9 +213,10 @@ export interface WireDeps {
   readonly superagentIntakeBasis?: (team: string, caller: string, claim: Extract<OriginClaimResult, { ok: true }>, taskId: string) => Promise<string | undefined>
   /**
    * #1477 L8 A: whether a request that came through a relay may still be admitted, read where business admission ends.
-   * False once pinned keys are off; the host counts and logs that refusal as its relayed check would.
+   * False once pinned keys are off, and for one that would wait for its answer (`noWait` false); the host counts and logs
+   * that refusal as its relayed check would.
    */
-  readonly relayAdmissionOpen?: () => boolean
+  readonly relayAdmissionOpen?: (noWait?: boolean) => boolean
   /** Keep an admitted session delivery's text for its receiver (src/task-bodies.ts; receipts are skipped there). */
   readonly keepTaskBody?: (taskId: string, target: Agent, from: string, message: string) => void
   readonly refuseIfFlooded: (caller: string, message: string, team: string, taskId: string, res: ServerResponse) => boolean
@@ -924,8 +925,9 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
             res.end(payload)
             return
           }
-          // #1477 L8 A: pinned keys turned off since the relayed check refuse the request here, as that check would have.
-          if(earlyClaim.ok&&earlyClaim.relay!==undefined&&d.relayAdmissionOpen?.()===false){refuseUnverified('relay-hop');return}
+          // #1477 L8 A: pinned keys turned off since the relayed check refuse the request here, as that check would have. So does
+          // a request that would wait for its answer: A never sends one through a relay, and that path reads no switch (#1599).
+          if(earlyClaim.ok&&earlyClaim.relay!==undefined&&d.relayAdmissionOpen?.(noWait)===false){refuseUnverified('relay-hop');return}
           // #114 S6: a version an inbound record is born under is always in the history.
           observeAuthorization('lazy')
           // #114 S2: the version is read at admission time, beside the decision it explains.

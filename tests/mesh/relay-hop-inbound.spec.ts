@@ -9,25 +9,26 @@
 import { generateKeyPairSync } from 'node:crypto'
 import { createServer } from 'node:http'
 import { join } from 'node:path'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { encodePublicKey } from '../../src/card.ts'
 import { signOriginClaim } from '../../src/origin-claim.ts'
 import { PairedPeers } from '../../src/paired-peers.ts'
 import { signRelayHop } from '../../src/relay-hop.ts'
 import { bootNode, MockGuiConnection, mockGuiLogin } from './harness.ts'
 
-/** A paired host that answers every request with 503, so its card can never be read; the reads are counted. */
+/** A paired host that answers every request with 503, so its card can never be read; the reads are counted. Once it hangs, it answers nothing. */
 async function unreachableHost() {
   const cardReads: string[] = []
   const signed: Array<{ readonly url: string; readonly key: string | undefined }> = []
+  let hangs = false
   const server = createServer((req, res) => {
     if (req.headers['x-a2a-caller'] === undefined) cardReads.push(req.url ?? '')
     else signed.push({ url: req.url ?? '', key: req.headers['x-api-key'] as string | undefined })
-    res.writeHead(503).end()
+    if (!hangs) res.writeHead(503).end()
   })
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
   const url = `http://127.0.0.1:${String((server.address() as { port: number }).port)}`
-  return { url, cardReads, signed, close: () => new Promise<void>(resolve => server.close(() => resolve())) }
+  return { url, cardReads, signed, hang: () => { hangs = true }, close: () => new Promise<void>(resolve => { server.closeAllConnections(); server.close(() => resolve()) }) }
 }
 
 const A_PAIR = 'pair_00000000000000a1'
@@ -132,10 +133,14 @@ describe('#1477 3b-3b-ii-b: B passes the proofs of a request that came through a
       // A asks both ways; R forwards it with its proof for the hop and no key.
       const url = `${b.baseUrl}/a2a/link-check`
       const body = JSON.stringify({ bilateral: true })
-      const signed = signOriginClaim({ url, method: 'POST', body }, { caller: 'alpha', callerUrl: alpha.url, privateKey: aKey.privateKey, unbound: false, now: Date.now() })
-      const proof = signRelayHop({ relayKeyId: R_PAIR, grantId: GRANT, generation: 1 }, { method: 'POST', url: '/a2a/link-check', rawHeaders: Object.entries(signed).flat() }, rKey.privateKey, Date.now())
-      if (!proof.ok) throw new Error(`the relay could not sign: ${proof.reason}`)
-      const res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', ...signed, ...proof.headers }, body })
+      const sign = () => signOriginClaim({ url, method: 'POST', body }, { caller: 'alpha', callerUrl: alpha.url, privateKey: aKey.privateKey, unbound: false, now: Date.now() })
+      const relayed = async (signed: Record<string, string>) => {
+        const proof = signRelayHop({ relayKeyId: R_PAIR, grantId: GRANT, generation: 1 }, { method: 'POST', url: '/a2a/link-check', rawHeaders: Object.entries(signed).flat() }, rKey.privateKey, Date.now())
+        if (!proof.ok) throw new Error(`the relay could not sign: ${proof.reason}`)
+        return await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', ...signed, ...proof.headers }, body })
+      }
+      const signed = sign()
+      const res = await relayed(signed)
       const answer = await res.json() as Record<string, any>
       expect(res.status, JSON.stringify(answer)).toBe(200)
       expect(answer.you).toMatchObject({ caller: 'alpha', dialledHost: new URL(b.baseUrl).host })
@@ -152,6 +157,17 @@ describe('#1477 3b-3b-ii-b: B passes the proofs of a request that came through a
       expect((await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', ...signed }, body })).status).toBe(404)
       expect(alpha.cardReads).toEqual([])
       expect(relay.cardReads).toEqual([])
+
+      // A way back that hangs is told as such within the limit it was given (here 12 s made 50 ms), not when its own request
+      // gives up (5 s straight, 20 s through a relay): the relay in front waits 15 s for this answer (#1618).
+      alpha.hang()
+      const real = AbortSignal.timeout.bind(AbortSignal)
+      const limits = vi.spyOn(AbortSignal, 'timeout').mockImplementation(ms => real(ms === 12_000 ? 50 : ms))
+      try {
+        const started = Date.now()
+        expect((await (await relayed(sign())).json() as Record<string, any>).reverse).toMatchObject({ status: 'unreachable', via: 'direct' })
+        expect(Date.now() - started).toBeLessThan(4_000)
+      } finally { limits.mockRestore() }
     } finally {
       await b.dispose()
       await alpha.close()

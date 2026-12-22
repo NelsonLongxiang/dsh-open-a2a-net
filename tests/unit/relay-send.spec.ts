@@ -266,30 +266,33 @@ describe('#1477 3b-3b-ii-d relayedResultOf: which receipts go back through the r
   const claim = { caller: 'alpha', origin: 'https://host-a.example.invalid' }
   const inbound = { direction: 'inbound' as const, relayGrantId: GRANT, auth: { claim, proof: 'origin-claim' } as never }
   const final = formatReceipt('t-1', 'done', { outcome: 'completed', disposition: 'result' })
+  const peer = { kind: 'peer' as const }
 
   it('a final result for a task taken through the relay goes back that way, signed for A\'s origin', () => {
     const b = hostB()
     const books = { grants: b.grants, paired: b.paired }
-    expect(relayedResultOf(inbound, final, books, AT)).toEqual({ route: { baseUrl: R_URL, grantId: GRANT }, audience: claim.origin })
-    expect(relayedResultOf(inbound, formatReceipt('t-1', 'done'), books, AT)).toEqual({ route: { baseUrl: R_URL, grantId: GRANT }, audience: claim.origin })
-    expect(relayedResultOf({ ...inbound, auth: { claim: { ...claim, origin: 'https://host-a.example.invalid:8443' }, proof: 'origin-claim' } as never }, final, books, AT)?.audience).toBe('https://host-a.example.invalid:8443')
-    expect(relayedResultOf(inbound, final, books, AT + 2 * HOUR)).toEqual({ route: undefined, audience: claim.origin })
+    expect(relayedResultOf(inbound, peer, final, books, AT)).toEqual({ route: { baseUrl: R_URL, grantId: GRANT }, audience: claim.origin })
+    expect(relayedResultOf(inbound, peer, formatReceipt('t-1', 'done'), books, AT)).toEqual({ route: { baseUrl: R_URL, grantId: GRANT }, audience: claim.origin })
+    expect(relayedResultOf({ ...inbound, auth: { claim: { ...claim, origin: 'https://host-a.example.invalid:8443' }, proof: 'origin-claim' } as never }, peer, final, books, AT)?.audience).toBe('https://host-a.example.invalid:8443')
+    expect(relayedResultOf(inbound, peer, final, books, AT + 2 * HOUR)).toEqual({ route: undefined, audience: claim.origin })
   })
 
   it('any other receipt keeps its lane: one that settles nothing, or one for a task that did not come through a relay', () => {
     const b = hostB()
     const books = { grants: b.grants, paired: b.paired }
     for (const disposition of ['acknowledged', 'progress'] as const) {
-      expect(relayedResultOf(inbound, formatReceipt('t-1', 'working', { outcome: 'completed', disposition }), books, AT)).toBeUndefined()
+      expect(relayedResultOf(inbound, peer, formatReceipt('t-1', 'working', { outcome: 'completed', disposition }), books, AT)).toBeUndefined()
     }
-    expect(relayedResultOf(inbound, 'not a receipt', books, AT)).toBeUndefined()
-    expect(relayedResultOf({ ...inbound, direction: 'outbound' }, final, books, AT)).toBeUndefined()
-    expect(relayedResultOf({ direction: 'inbound', auth: { claim } as never }, final, books, AT)).toBeUndefined()
-    expect(relayedResultOf({ direction: 'inbound', relayGrantId: GRANT }, final, books, AT)).toBeUndefined()
+    expect(relayedResultOf(inbound, peer, 'not a receipt', books, AT)).toBeUndefined()
+    expect(relayedResultOf({ ...inbound, direction: 'outbound' }, peer, final, books, AT)).toBeUndefined()
+    expect(relayedResultOf({ direction: 'inbound', auth: { claim } as never }, peer, final, books, AT)).toBeUndefined()
+    expect(relayedResultOf({ direction: 'inbound', relayGrantId: GRANT }, peer, final, books, AT)).toBeUndefined()
     // A caller this host did not prove: the task has no lane back, and its result keeps the lane path.
     for (const proof of ['claim-mismatch', 'unbound'] as const) {
-      expect(relayedResultOf({ ...inbound, auth: { claim, proof } as never }, final, books, AT)).toBeUndefined()
+      expect(relayedResultOf({ ...inbound, auth: { claim, proof } as never }, peer, final, books, AT)).toBeUndefined()
     }
-    expect(relayedResultOf(undefined, final, books, AT)).toBeUndefined()
+    expect(relayedResultOf(undefined, peer, final, books, AT)).toBeUndefined()
+    // A callback to an identity deposited here is not A's: it goes to that mailbox, which checks the deposited key (#1597).
+    for (const kind of ['local-cli', 'local-session', 'unresolved'] as const) expect(relayedResultOf(inbound, { kind }, final, books, AT), kind).toBeUndefined()
   })
 })
