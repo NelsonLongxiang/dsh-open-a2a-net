@@ -162,7 +162,12 @@ export function needsTeamDelegateProof(request: IncomingMessage): boolean {
     || (request.headers[OWNER_DELEGATE_HEADER] !== undefined && request.headers[ON_BEHALF_OF_HEADER] !== undefined)
 }
 
-const unavailable = (): BrowserOwnerProof => ({ ok: false, status: 503, code: 'owner-auth-unavailable', error: '当前 DSH 的浏览器主人鉴权服务不可用，未执行操作；请升级或恢复宿主鉴权服务后重试。' })
+/**
+ * The Host's owner check could not run. `step` names where it stopped, as a fixed label: never the provider's own
+ * words, which may carry request details. `admit 回了 503` is the host's own answer that its auth provider failed;
+ * the host's log has the provider's error (12-22: hosts on core 0.3.0-rc.3 answered every owner write so).
+ */
+const unavailable = (step: string): BrowserOwnerProof => ({ ok: false, status: 503, code: 'owner-auth-unavailable', error: `当前 DSH 的浏览器主人鉴权服务不可用（${step}），未执行操作；请升级或恢复宿主鉴权服务后重试。` })
 
 const SESSION_TARGET_RE = /^session-[A-Za-z0-9._-]{1,80}$/
 
@@ -219,23 +224,23 @@ export function browserOwnerProof(connection: unknown, request: Pick<IncomingMes
     return { ok: true }
   }
   try {
-    if (connection === null || typeof connection !== 'object') return unavailable()
+    if (connection === null || typeof connection !== 'object') return unavailable('宿主没有 Connection 服务')
     const host = connection as BrowserOwnerConnection
-    if (typeof host.admit !== 'function' || typeof host.browserPeer?.id !== 'string' || host.browserPeer.id === '') return unavailable()
+    if (typeof host.admit !== 'function' || typeof host.browserPeer?.id !== 'string' || host.browserPeer.id === '') return unavailable('Connection 缺 admit 或 browserPeer')
     const admission = host.admit(request)
-    if (admission === null || typeof admission !== 'object') return unavailable()
+    if (admission === null || typeof admission !== 'object') return unavailable('admit 没有给出结论')
     if ('rejection' in admission) {
-      if (admission.rejection !== 401 && admission.rejection !== 403) return unavailable()
+      if (admission.rejection !== 401 && admission.rejection !== 403) return unavailable(Number.isInteger(admission.rejection) ? `admit 回了 ${String(admission.rejection)}` : 'admit 回了非整数的码')
       if (options.probe !== true) keepRefusal(request, admission.rejection, 'owner-proof', admission.rejection === 401 ? 'no-login' : 'origin-check')
       return { ok: false, status: admission.rejection, code: 'owner-proof', error: admission.rejection === 401
         ? '此请求没有有效的 DSH 浏览器登录，请在当前访问地址重新登录后重试。'
         : '此请求未通过 DSH 的 Host/Origin 来源校验，未执行操作。' }
     }
-    if (typeof admission.peer?.id !== 'string' || admission.peer.id === '') return unavailable()
+    if (typeof admission.peer?.id !== 'string' || admission.peer.id === '') return unavailable('admit 没认出调用方')
     if (admission.peer.id !== host.browserPeer.id) { if (options.probe !== true) keepRefusal(request, 403, 'owner-proof', 'not-browser-peer'); return { ok: false, status: 403, code: 'owner-proof', error: '此操作只允许已登录的 DSH 浏览器主人；API 凭据不能代替浏览器主人确认。' } }
     return options.deferAudit === true ? deferred({ id: null, name: 'browser-owner' }, undefined) : { ok: true }
   } catch {
     // A disposed/unavailable provider must not authorize the write, and its error may contain sensitive request details.
-    return unavailable()
+    return unavailable('鉴权时抛错')
   }
 }
