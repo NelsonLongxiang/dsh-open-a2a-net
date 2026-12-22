@@ -44,7 +44,7 @@ export function relayRouteFor(baseUrl: string, books: { readonly grants: RelayGr
  */
 export function relayedCheckOutcome(status: number): Record<string, unknown> {
   if (status === 409) return { status: 'unsupported', httpStatus: 409, reason: 'relay-capability-missing', note: 'The relay could not confirm that the peer takes a check through it: the peer\'s card does not declare relayCheck (upgrade the peer), or the relay could not read the card (see whether the peer is up).' }
-  if (status === 502) return { status: 'unreachable', httpStatus: 502, error: 'the relay could not reach the peer or read its card' }
+  if (status === 502) return { status: 'unreachable', httpStatus: 502, error: 'the relay could not reach the peer' }
   return { status: 'refused', httpStatus: status, note: 'Through a relay a refusal is the relay\'s or the peer\'s, and never says why: the relay holds no grant for this host and the peer under that id, or the peer has confirmed none open to check, or it does not pin this host\'s key or the relay\'s. Read the relay\'s and the peer\'s own doctor.' }
 }
 

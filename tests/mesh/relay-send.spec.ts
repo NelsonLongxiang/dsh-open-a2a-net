@@ -10,6 +10,7 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { PairedPeers } from '../../src/paired-peers.ts'
+import { hostKeyFingerprint } from '../../src/pair-intake.ts'
 import { signRelayResult } from '../../src/relay-result.ts'
 import { TaskLedger } from '../../src/task-ledger.ts'
 import { seedCanvasHistory } from '../fixtures/canvas-history.ts'
@@ -155,6 +156,80 @@ describe('#1477 3b-3b-ii-c: A routes to B through R', () => {
       await a.dispose()
       await r.dispose()
       await b.dispose()
+    }
+  })
+})
+
+describe('#1477 3b-5 slice 6: hosts paired only through R reach each other by team name', () => {
+  it('A finds B\'s team among the pairings it reaches through R, reads B\'s card through R, and B\'s result comes back through R; B to A the same; neither is seeded with the other', async () => {
+    const boot = async (name: string, team: string, more: { agentId?: string } = {}) =>
+      await bootNode({ name, session: `alone-${team}`, team, sessionNodes: true, teamScope: false, originClaimPinnedKeys: true, ...more })
+    const r = await boot('R', 'relay', { agentId: 'session-fedcba9876543210' })
+    const a = await boot('A', 'alpha', { agentId: A_SESSION })
+    const b = await boot('B', 'beta')
+    // Every request the hosts send: a card read through R is a GET on R's card route under the reader's own grant.
+    const sent: string[] = []
+    const raw = globalThis.fetch
+    const spy = vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => { sent.push(`${init?.method ?? 'GET'} ${String(input)}`); return raw(input, init) })
+    try {
+      for (const node of [a, b, r]) node.ctx.plugin(MockGuiConnection)
+      const keyOf = async (node: { baseUrl: string }) => ((await (await fetch(`${node.baseUrl}/.well-known/agent-card.json`)).json()) as { publicKey: string }).publicKey
+      const review = { by: 'browser-owner' as const, at: new Date().toISOString(), basis: 'pairing-confirmation' as const }
+      const pairs = [
+        [a.home, AB, 'beta', b.baseUrl, await keyOf(b)],
+        [a.home, AR, 'relay', r.baseUrl, await keyOf(r)],
+        [b.home, AB, 'alpha', a.baseUrl, await keyOf(a)],
+        [b.home, RB, 'relay', r.baseUrl, await keyOf(r)],
+        [r.home, AR, 'alpha', a.baseUrl, await keyOf(a)],
+        [r.home, RB, 'beta', b.baseUrl, await keyOf(b)],
+      ] as const
+      for (const [home, id, team, url, publicKey] of pairs) {
+        // A's pairing with B waits for its owner's review below.
+        const reviewed = home !== a.home || id !== AB
+        expect(new PairedPeers(join(home, 'a2a', 'paired-peers.json')).add({ id, name: team, baseUrl: url, team, publicKey, audiences: [url], verifiedCallerUrls: [url], ...(reviewed ? { review } : {}) }).ok).toBe(true)
+      }
+      const owner = async (node: { baseUrl: string }, body: Record<string, unknown>, path = '/__dsh_a2a/relay-grants') => {
+        const res = await fetch(`${node.baseUrl}${path}`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...mockGuiLogin() }, body: JSON.stringify(body) })
+        return await res.json() as Record<string, any>
+      }
+      const period = { notBefore: new Date(Date.now() - 60_000).toISOString(), expiresAt: new Date(Date.now() + 3_600_000).toISOString() }
+      const approved = await owner(r, { action: 'approve-pair', sourcePairId: AR, targetPairId: RB, scope: ['direct'], ...period })
+      expect(approved, JSON.stringify(approved)).toMatchObject({ ok: true, grant: { role: 'relay' }, reverse: { role: 'relay' } })
+      const [grantId, reverseId] = [approved.grant.id as string, approved.reverse.id as string]
+      for (const [node, body] of [
+        [a, { id: grantId, role: 'sender', relayPairId: AR, targetPairId: AB }],
+        [a, { id: reverseId, role: 'receiver', relayPairId: AR, sourcePairId: AB }],
+        [b, { id: grantId, role: 'receiver', relayPairId: RB, sourcePairId: AB }],
+        [b, { id: reverseId, role: 'sender', relayPairId: RB, targetPairId: AB }],
+      ] as const) {
+        expect(await owner(node, { action: 'confirm', generation: 1, scope: ['direct'], ...period, ...body })).toMatchObject({ ok: true })
+      }
+      // Each sends as a joined session, which expects its result back.
+      for (const [node, id] of [[a, A_SESSION], [b, 'session-0123456789abcdef']] as const) {
+        expect((await fetch(`${node.baseUrl}/__dsh_a2a/join`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...mockGuiLogin() }, body: JSON.stringify({ id }) })).status).toBe(200)
+      }
+      // A pairing its owner has not reviewed names no team, a route through R or not, and neither does one with no route
+      // through a relay (A's pairing with R itself); once reviewed, B's does.
+      for (const [team, message] of [['beta', 'before the review'], ['relay', 'to the relay itself']] as const) {
+        const early = await a.ctx.tools.get('a2a_route')!.execute({ team, message, async: true }, runContext(a.agents.agent)) as Record<string, any>
+        expect(early, JSON.stringify(early)).toMatchObject({ ok: false, error: expect.stringContaining(`team "${team}" is not published by any configured peer`) })
+      }
+      expect(await owner(a, { action: 'review-pair', id: AB, fingerprint: hostKeyFingerprint(await keyOf(b)), addresses: [b.baseUrl], basis: 'offline' }, '/__dsh_a2a/pair')).toMatchObject({ ok: true })
+
+      for (const [from, to, team, grant] of [[a, b, 'beta', grantId], [b, a, 'alpha', reverseId]] as const) {
+        const message = `to ${team}, through R alone`
+        const routed = await from.ctx.tools.get('a2a_route')!.execute({ team, message, async: true }, runContext(from.agents.agent)) as Record<string, any>
+        expect(routed, JSON.stringify(routed)).toMatchObject({ ok: true, task_status: 'TASK_STATE_DELIVERED' })
+        expect(to.steered.map(payload => steerText(payload)).some(text => text.includes(message))).toBe(true)
+        expect(sent).toContain(`GET ${r.baseUrl}/a2a/relay/${grant}/card`)
+        const tasks = join(from.home, 'a2a', 'tasks.json')
+        await vi.waitFor(() => expect(new TaskLedger(tasks).archive().find(row => row.taskId === routed.task_id)?.endedBy, `${team}: ${readFileSync(tasks, 'utf8')}`).toBe('receipt'))
+      }
+      const relayed = (await (await fetch(`${r.baseUrl}/__dsh_a2a/state`)).json()) as Record<string, any>
+      expect([relayed.relayForwarded, relayed.relayResultsForwarded]).toEqual([2, 2])
+    } finally {
+      spy.mockRestore()
+      for (const node of [a, b, r]) await node.dispose()
     }
   })
 })

@@ -59,7 +59,7 @@ describe('a2a-net doctor on a real host', () => {
     } finally { await a.dispose(); await c.dispose() }
   })
 
-  it('a host sends its own key on its check to a peer it lists that shares it; only a peer met through a relay goes without (#1618 review)', async () => {
+  it('a host sends its own key on its check to a peer it lists that shares it (#1618 review)', async () => {
     const portA = await reservePort(); const portC = await reservePort()
     const a = await bootNode({ name: 'A', session: 'cli-doc-fa', team: 'alpha', port: portA, sessionNodes: true, apiKey: 'fleet-key', peers: [`http://127.0.0.1:${String(portC)}`] } as never)
     const c = await bootNode({ name: 'C', session: 'cli-doc-fc', team: 'gamma', port: portC, sessionNodes: true, apiKey: 'fleet-key', peers: [a.baseUrl] } as never)

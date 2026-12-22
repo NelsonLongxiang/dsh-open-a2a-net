@@ -53,6 +53,7 @@ import { CLI_HANDLE_RE, CliDepositStore, markReturnedReceipt, remoteCliTarget, t
 import { WakeBlockedError, WakeCoordinator, canQueueBlockedWake, heapPressureWarning, isGlobalWakeBudgetBlock, readProcessSwapBytes, wakeRefusalText, type WakeBlockReason, type WakePath, type WakePriority } from './wake-guard.ts'
 import { archivedBySameReceipt, relayPair } from './task-ledger-rows.ts'
 import { relayedCheckOutcome, relayedResultOf, relayResultAttempt, relayRouteFor } from './relay-send.ts'
+import { relayCardPinned } from './faces/relay-contact.ts'
 import { relayRollbackTasks, writeRelayRollback } from './relay-rollback.ts'
 import { signRelayResult } from './relay-result.ts'
 import { cliHomeChoices, cliHomeOrigin, decideCliHome } from './cli-home.ts'
@@ -5544,12 +5545,28 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
   }
 
   /**
-   * Fetch one peer's card and settle it into the store (discovery path).
+   * Fetch one peer's card and settle it into the store (discovery path). A paired host this host reaches through a relay
+   * is read through it, under the key pinned at pairing, and a card under another key counts as unreadable; without a
+   * route, straight as before (#1477 3b-5 slice 6, docs/design/1477-relay-first-contact.md §4.1, §13 item 6).
    * @param peer - base URL of the peer to visit.
    * @returns the verified card, or undefined when the peer is unreachable or serves an invalid card.
    */
   async function fetchPeerCard(peer: string): Promise<A2aPeerCard | undefined> {
-    return settlePeerCard(peer, await client.fetchCardDetail(peer))
+    const route = relayRouteFor(peer, { grants: relayHopGrants, paired: pairedPeersBook }, Date.now())
+    return settlePeerCard(peer, route === undefined ? await client.fetchCardDetail(peer) : await relayedPeerCard(route))
+  }
+
+  /**
+   * A paired host's card read through the relay a route names (#1477 3b-5 slice 6), within a relayed request's budget:
+   * the relay reads the card within the client's own.
+   * @param route - the relay, this host's grant to the paired host and the key pinned for it.
+   * @returns the card, or why it could not be read, as a straight fetch says it.
+   */
+  async function relayedPeerCard(route: RelayRoute): Promise<CardFetchOutcome> {
+    const relay = pairedPeersBook.list()?.find(row => row.id === route.relayPairId)
+    if (relay === undefined) return { ok: false, stage: 'unreachable', detail: `relay pairing ${route.relayPairId} is gone` }
+    const read = await relayCardPinned(relay, route.grantId, route.peerKey, { peerFetch, sign: originClaimHeaders, now: Date.now, timeoutMs: RELAY_SEND_BUDGET_MS })
+    return read.ok ? { ok: true, card: read.card } : { ok: false, stage: 'unreachable', detail: `through relay ${route.relayPairId}: ${read.reason}${read.detail !== undefined ? ` (${read.detail})` : ''}` }
   }
 
   /**
@@ -6977,12 +6994,24 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
   }
 
   function resolutionPeers(): readonly string[] {
-    return [...new Set([...peerStore.listSeeded(), ...config.delegates.map(delegate => delegate.url)])]
+    return [...new Set([...peerStore.listSeeded(), ...config.delegates.map(delegate => delegate.url), ...relayPairedPeers()])]
+  }
+  /**
+   * #1477 3b-5 slice 6 (docs/design/1477-relay-first-contact.md §13 item 6): the paired hosts this host has a route to
+   * through a relay (a route needs the pairing in force). The owner confirmed and reviewed each pairing, so like a seed it
+   * may bind team names (#282 S4).
+   * @returns their addresses as the pairing book holds them.
+   */
+  function relayPairedPeers(): readonly string[] {
+    const now = Date.now()
+    const books = { grants: relayHopGrants, paired: pairedPeersBook }
+    return (pairedPeersBook.list() ?? []).filter(row => row.review !== undefined && relayRouteFor(row.baseUrl, books, now) !== undefined).map(row => row.baseUrl)
   }
   async function directoryPeerCandidates(fetch: (url: string) => Promise<A2aPeerCard | undefined>, team: string, failures: string[], scopedCanvasCaller?: { id: string; handle: string }): Promise<string[]> {
     // gh#8 (N9) + #282 S4: a team name resolves only to hosts an operator
     // linked — the seeded subset of the peer store (config seeds,
-    // eviction-immune) plus the delegate records (config-time operator acts).
+    // eviction-immune) plus the delegate records (config-time operator acts),
+    // and the reviewed pairings this host reaches through a relay (#1477 3b-5).
     // The referral-learned tail stays in the store for probing and visibility,
     // but its self-published card claims never bind team names (gh#8: a
     // squatter two gossip hops away captured routes by naming itself after the
