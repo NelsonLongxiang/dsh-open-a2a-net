@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import {
-  IDLE_UNLOAD_SWITCH, collectIdleUnloadMembers, findLifecycleDispose, idleUnloadEnabled,
+  IDLE_UNLOAD_RELEASE_TIMEOUT_MS, IDLE_UNLOAD_SWITCH, collectIdleUnloadMembers, findLifecycleDispose, idleUnloadEnabled,
   lastActivityMs, releaseIdleRuntime, releaseMemberRuntime, deliverToMember, resumeReleasedMember, runIdleUnloadSweep,
   unloadBlockers, type IdleUnloadCollectDeps, type IdleUnloadMember,
 } from '../../src/superagent/host/member-idle-unload.ts'
@@ -14,7 +14,7 @@ function member(over: Partial<IdleUnloadMember> = {}): IdleUnloadMember {
   return {
     sessionId: 'session-idle', loaded: true, archived: false, busy: false,
     idleSinceMs: now - 5 * HOUR, queues: { queued: 0, steered: 0 }, shellJobsQuiet: true,
-    executorBackgroundJobs: false, materializing: false, openTickets: 0, pendingOutbox: 0, pendingDecisions: 0,
+    executorBackgroundJobs: false, materializing: false, unloading: false, openTickets: 0, pendingOutbox: 0, pendingDecisions: 0,
     unsettledTasks: false, subagentRunning: false, armedRelease: false, openInPage: false, goalRunning: false, ...over,
   }
 }
@@ -25,7 +25,7 @@ function heldBy(over: Partial<IdleUnloadCollectDeps> = {}): string[] {
   return unloadBlockers(collectIdleUnloadMembers({
     sessions: () => ['session-idle'],
     workloads: () => [{ sessionId: 'session-idle', openTickets: 0, pendingOutbox: 0, pendingDecisions: 0, executorBackgroundJobs: false }],
-    sessionOf: () => agent, archived: () => false, materializing: () => false, seatQueues: () => ({ queued: 0, steered: 0 }),
+    sessionOf: () => agent, archived: () => false, materializing: () => false, unloading: () => false, seatQueues: () => ({ queued: 0, steered: 0 }),
     jobsService: undefined, goalsService: undefined, eventsOf: () => [{ time: now - 5 * HOUR }], unsettled: () => false,
     subagentRunning: () => false, armedRelease: () => false, openInPage: () => false, loadedAtMs: () => now - 6 * HOUR, ...over,
   })[0]!, now, 4 * HOUR)
@@ -146,7 +146,7 @@ describe('member idle unload', () => {
   it('unloads every member that is due in one sweep, each once, and reads them all again before each', async () => {
     const released: string[] = []
     const sweep = async (enabled: () => boolean = () => true) => await runIdleUnloadSweep({
-      enabled, thresholdMs: 4 * HOUR, nowMs: () => now,
+      enabled, thresholdMs: 4 * HOUR, releaseTimeoutMs: IDLE_UNLOAD_RELEASE_TIMEOUT_MS, nowMs: () => now,
       // Work comes for one while the first is unloaded; `back` is loaded again at once, for somebody who waited.
       members: () => ['at-work', 'first', 'called', 'back', 'last'].filter(id => id === 'back' || !released.includes(id))
         .map(id => member({ sessionId: id, busy: id === 'at-work' || (id === 'called' && released.length > 0) })),
@@ -164,7 +164,7 @@ describe('member idle unload', () => {
     const asked: string[] = []
     const told: Array<ReadonlyMap<string, readonly string[]>> = []
     await runIdleUnloadSweep({
-      enabled: () => true, thresholdMs: 4 * HOUR, nowMs: () => now, awake: read => { told.push(read) },
+      enabled: () => true, thresholdMs: 4 * HOUR, releaseTimeoutMs: IDLE_UNLOAD_RELEASE_TIMEOUT_MS, nowMs: () => now, awake: read => { told.push(read) },
       members: () => [
         member({ sessionId: 'at-work', busy: true, openTickets: 1 }), member({ sessionId: 'cold', loaded: false }), member({ sessionId: 'moved' }),
         member({ sessionId: 'broken' }), member({ sessionId: 'unloaded', loaded: !asked.includes('unloaded') }),
@@ -182,7 +182,7 @@ describe('member idle unload', () => {
     try {
       const lines: string[] = [], asked: string[] = []
       const sweep = runIdleUnloadSweep({
-        enabled: () => true, thresholdMs: 4 * HOUR, nowMs: () => now, log: line => { lines.push(line) },
+        enabled: () => true, thresholdMs: 4 * HOUR, releaseTimeoutMs: IDLE_UNLOAD_RELEASE_TIMEOUT_MS, nowMs: () => now, log: line => { lines.push(line) },
         members: () => ['stuck', 'next'].map(sessionId => member({ sessionId })),
         release: id => { asked.push(id); return id === 'stuck' ? new Promise(() => {}) : Promise.resolve({ ok: true }) },
       })
@@ -194,11 +194,40 @@ describe('member idle unload', () => {
     } finally { vi.useRealTimers() }
   })
 
+  it('begins no other while two do not finish, and goes on once one of them has', async () => {
+    vi.useFakeTimers()
+    try {
+      const lines: string[] = [], under = new Map<string, (out: { ok: boolean }) => void>(), gone: string[] = []
+      let why: ReadonlyMap<string, readonly string[]> = new Map()
+      const sweep = async (): Promise<unknown> => {
+        const swept = runIdleUnloadSweep({
+          enabled: () => true, thresholdMs: 4 * HOUR, releaseTimeoutMs: IDLE_UNLOAD_RELEASE_TIMEOUT_MS, nowMs: () => now, log: line => { lines.push(line) }, awake: read => { why = read },
+          members: () => ['a', 'b', 'c', 'd'].map(sessionId => member({ sessionId, loaded: !gone.includes(sessionId), unloading: under.has(sessionId), materializing: under.has(sessionId) })),
+          release: async id => await new Promise(resolve => { under.set(id, out => { under.delete(id); if (out.ok) gone.push(id); resolve(out) }) }),
+        })
+        await vi.advanceTimersByTimeAsync(5 * 60_000)
+        return await swept
+      }
+      expect(await sweep()).toEqual({ unloaded: [] })
+      expect([...under.keys()]).toEqual(['a', 'b'])
+      expect([...why]).toEqual([['a', ['unloading']], ['b', ['unloading']], ['c', ['unloads-stuck']], ['d', ['unloads-stuck']]])
+      await sweep()
+      expect([...under.keys()]).toEqual(['a', 'b'])
+      under.get('a')!({ ok: true })
+      await sweep()
+      expect([...under.keys()]).toEqual(['b', 'c'])
+      // What ends late is said when it slept after all; a refusal has a line of its own.
+      under.get('b')!({ ok: false })
+      await vi.advanceTimersByTimeAsync(0)
+      expect(lines).toEqual(['idle unload refused a: unfinished', 'idle unload refused b: unfinished', 'idle unload released a after all', 'idle unload refused c: unfinished'])
+    } finally { vi.useRealTimers() }
+  })
+
   it('forgets the reasons of the last sweep, and logs one line, when the sessions cannot be read', async () => {
     let why: ReadonlyMap<string, readonly string[]> = new Map([['s1', ['open-in-page']]])
     const lines: string[] = []
     expect(await runIdleUnloadSweep({
-      enabled: () => true, thresholdMs: 4 * HOUR, awake: read => { why = read }, log: line => { lines.push(line) },
+      enabled: () => true, thresholdMs: 4 * HOUR, releaseTimeoutMs: IDLE_UNLOAD_RELEASE_TIMEOUT_MS, awake: read => { why = read }, log: line => { lines.push(line) },
       members: () => { throw new Error('no state') }, release: async () => ({ ok: true }),
     })).toEqual({ unloaded: [] })
     expect([[...why], lines]).toEqual([[], ['idle unload could not read the sessions: Error: no state']])
@@ -209,9 +238,11 @@ describe('member idle unload', () => {
       archived: true, busy: true, idleSinceMs: now - HOUR, queues: { queued: 1, steered: 0 }, shellJobsQuiet: false, executorBackgroundJobs: true, materializing: true,
       openTickets: 1, pendingOutbox: 1, pendingDecisions: 1, unsettledTasks: true, subagentRunning: true, armedRelease: true, openInPage: true, goalRunning: true,
     })
-    const codes = [held, ...['excluded', 'log-too-large', 'heap-expansion'].map(wakeRefusal => member({ wakeRefusal }))]
-      .flatMap(row => unloadBlockers(row, now, 4 * HOUR))
-    expect(new Set(codes).size).toBe(18)
+    // One that is being unloaded holds its own wake slot: it is not said to be loading.
+    expect(unloadBlockers(member({ unloading: true, materializing: true }), now, 4 * HOUR)).toEqual(['unloading'])
+    const codes = ['unloads-stuck', ...[held, member({ unloading: true }), ...['excluded', 'log-too-large', 'heap-expansion'].map(wakeRefusal => member({ wakeRefusal }))]
+      .flatMap(row => unloadBlockers(row, now, 4 * HOUR))]
+    expect(new Set(codes).size).toBe(20)
     for (const code of codes) expect(sleepLine({ live: true, awake: [code] })).not.toMatch(/[a-z]/)
     // Two readings that failed are one thing to whoever looks at the page.
     expect(sleepLine({ live: true, awake: ['goal-unknown', 'release-changed', 'tasks-unknown'] })).toBe('上次查看没睡：有状态读不出、卸载没成')

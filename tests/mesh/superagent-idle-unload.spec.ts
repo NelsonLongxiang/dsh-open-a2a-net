@@ -29,11 +29,14 @@ vi.mock('../../src/superagent/host/member-idle-unload.ts', async importOriginal 
     IDLE_UNLOAD_SWEEP_INTERVAL_MS: 50,
     // What is said to a sleeping member waits 30 seconds for its wake; here one.
     IDLE_UNLOAD_RESUME_TIMEOUT_MS: 1_000,
+    // A sweep waits a minute for one unload; here a second.
+    IDLE_UNLOAD_RELEASE_TIMEOUT_MS: 1_000,
     // A page's word that it holds a member open counts for three minutes; here for one second.
     OPEN_IN_PAGE_MS: 1_000,
     runIdleUnloadSweep: (deps: Parameters<typeof actual.runIdleUnloadSweep>[0]) => actual.runIdleUnloadSweep({ ...deps, release: async id => { const out = await deps.release(id); released.push(out); return out } }),
   }
 })
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { createPrivateKey } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, truncateSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -54,6 +57,9 @@ class ManyAgents extends Service {
   map = new Map<string, Agent>()
   constructor(ctx: Context) { super(ctx, 'agents') }
   requireInitiator(): never { throw new Error('no initiator in this fiber') }
+  /** Whose turn it is, as the host carries it into whatever the turn starts. */
+  turn = new AsyncLocalStorage<Agent | undefined>()
+  withoutInitiator<T>(operation: () => T): T { return this.turn.run(undefined, operation) }
   /** Subagents: the host lists them, and they are no roots. */
   subagents: Agent[] = []
   roots(): Agent[] { return [...this.map.values()] }
@@ -828,19 +834,52 @@ describe('any session that joined sleeps, and is woken by what comes for it (#99
       // While nobody can tell who has joined, nobody is taken to have left.
       const joined = join(m.home, 'a2a', 'joined.json'), who = readFileSync(joined, 'utf8')
       writeFileSync(joined, 'not json')
-      again = await mount(quiet, { pair: true, home: m.home, loaded: [M_ID] })
+      again = await mount({ ...quiet, wakeReconcile: true }, { pair: true, home: m.home, loaded: [M_ID] })
       await wait(300)
       expect(kept()).toEqual([[R_ID], [R_ID, X_ID].sort()])
       await again.dispose()
       writeFileSync(joined, who)
+      // The router is not even marked as asleep: its log could not be read when it was asked for.
+      const marks = join(m.home, 'a2a', 'asleep.json'), { [R_ID]: _, ...others } = JSON.parse(readFileSync(marks, 'utf8')) as Record<string, unknown>
+      writeFileSync(marks, JSON.stringify(others))
       again = await mount(quiet, { pair: true, home: m.home, loaded: [M_ID] })
       again.broken.add(R_ID)
       await wait(300)
-      expect(kept()).toEqual([[R_ID], [R_ID, X_ID].sort()])
+      expect(kept()).toEqual([[R_ID], [X_ID]])
       for (const id of [R_ID, X_ID]) expect(await again.owner('/__dsh_a2a/leave', { id })).toEqual({ id })
       await vi.waitFor(() => { expect(kept()).toEqual([[], []]) }, { timeout: 5_000 })
       expect(readFileSync(join(m.home, 'a2a', 'plugin.log'), 'utf8')).toContain('left the network, and what was kept for it is dropped (1)\n')
     } finally { await (again ?? m).dispose() }
+  }, 30_000)
+
+  it('while two do not finish their unload no other is begun: the router still hears, and its member gets the work', async () => {
+    const m = await mount(quiet, { pair: true, holdTeardown: true })
+    try {
+      m.idle(m.R, m.M, m.X, m.Y)
+      const why = async (): Promise<unknown> => Object.fromEntries(((await m.hostState()).sessions as Array<{ id: string; awake?: unknown }>).map(row => [row.id, row.awake]))
+      await vi.waitFor(async () => { expect(await why()).toEqual({ [X_ID]: ['unloading'], [Y_ID]: ['unloading'], [R_ID]: ['unloads-stuck'], [M_ID]: ['unloads-stuck'] }) }, { timeout: 8_000 })
+      await m.work()
+      await vi.waitFor(() => { expect(m.assignments()).toBe(1) }, { timeout: 8_000 })
+      m.finishTeardown()
+      await m.gone(m.X, m.Y)
+      expect(m.resumed).toEqual([])
+    } finally { await m.dispose() }
+  }, 30_000)
+
+  it('the watchers the host opens on a session\'s folder are opened for no session: one that sleeps would stay in memory for them', async () => {
+    const m = await mount(quiet)
+    try {
+      const asked: unknown[] = []
+      const load = (): void => { m.agents.turn.run(m.M, () => { m.ctx.emit('agent/created', { agent: m.M as unknown as Agent }) }) }
+      m.ctx.provide('workingDirectory' as never, { get: (session: unknown) => session === m.M.session ? '/work/member' : '/' } as never)
+      const skills = { list: async (of: { cwd: string; scope: unknown }): Promise<unknown[]> => { asked.push([of.cwd, of.scope === m.M, m.agents.turn.getStore()]); return [] } }
+      m.ctx.provide('skills' as never, skills as never)
+      load()
+      await vi.waitFor(() => { expect(asked).toEqual([['/work/member', true, undefined]]) }, { timeout: 5_000 })
+      // A host that cannot tell loads the session all the same.
+      skills.list = () => { throw new Error('no skills') }
+      expect(load).not.toThrow()
+    } finally { await m.dispose() }
   }, 30_000)
 
   it('the router, archived while it sleeps: nothing is kept for it', async () => {

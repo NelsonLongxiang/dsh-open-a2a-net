@@ -173,7 +173,7 @@ import { hostDiffWiring } from './superagent/host/builder-diff-state.ts'
 import { BuilderRegistry } from './superagent/host/builder-registry.ts'; import { BLUEPRINT_REVIEW_TTL_MS, BuilderRequestStore, buildBlueprintView, delegateRequestIdFrom } from './superagent/host/builder-requests.ts'; import { BlueprintCardLedger, BlueprintCards } from './superagent/host/blueprint-card.ts'
 import { formatBlueprintCardState } from './superagent/host/blueprint-audit.ts'; import { readSeatStatus, lastTurnReason, seatQueuesOf } from './user-sessions.ts'
 import { collectMemberSessionResetReading, createCachedMemberSessionResetReader, INPLACE_RESET_PACKAGE, INPLACE_RESET_SERVICE, MEMBER_SESSION_RESET_SWEEP_INTERVAL_MS, MemberSessionResetRunner } from './superagent/host/member-session-reset.ts'
-import { collectIdleUnloadMembers, deliverToMember, IDLE_UNLOAD_RESUME_TIMEOUT_MS, IDLE_UNLOAD_SWEEP_INTERVAL_MS,
+import { collectIdleUnloadMembers, deliverToMember, IDLE_UNLOAD_RELEASE_TIMEOUT_MS, IDLE_UNLOAD_RESUME_TIMEOUT_MS, IDLE_UNLOAD_SWEEP_INTERVAL_MS,
   releaseMemberRuntime, resumeReleasedMember, idleUnloadEnabled, releaseIdleRuntime, runIdleUnloadSweep, OPEN_IN_PAGE_MS, type Asleep, type SessionTitle } from './superagent/host/member-idle-unload.ts'
 import { symbols as cordisSymbols } from '@deepseek-ai/cordis'
 import { logFile } from './log-file.ts'
@@ -2386,6 +2386,14 @@ export function apply(ctx: Context, bootConfig: Config): void {
       nodeBinder.mount(agent)
       return undefined
     })
+    // The host opens its watchers on a folder's skills in the turn that first needs them, and keeps them. What is opened in a
+    // session's turn holds on to the session, which then stays in memory when it sleeps. Asked for here, they are no session's.
+    const openSkillWatchers = async (agent: Agent): Promise<void> => {
+      const skills = ctx.get('skills' as never) as { list(of: { cwd: string; scope: Agent }): Promise<unknown> } | undefined
+      const cwd = (ctx.get('workingDirectory' as never) as { get(session: unknown): string } | undefined)?.get(agent.session)
+      if (cwd !== undefined) await ctx.get('agents')?.withoutInitiator(() => skills?.list({ cwd, scope: agent }))
+    }
+    ctx.on('agent/created', ({ agent }) => { void openSkillWatchers(agent).catch(() => {}); return undefined })
     ctx.on('agent/disposed', ({ agent }) => {
       liveRoots.delete(String(agent.id))
       nodeBinder.forget(String(agent.id))
@@ -2868,6 +2876,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
       await runIdleUnloadSweep({
         enabled: () => idleUnloadEnabled(config.superagentIdleUnload),
         thresholdMs: (config.superagentIdleUnloadMinutes ?? 15) * 60_000,
+        releaseTimeoutMs: IDLE_UNLOAD_RELEASE_TIMEOUT_MS,
         awake: why => { awakeWhy = why },
         members: () => collectIdleUnloadMembers({
           sessions: () => joinedSessions.list(),
@@ -2875,6 +2884,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
           sessionOf: memberResetLiveSessionOf,
           archived: id => archivedSessionFilter()?.(id) === true,
           materializing: id => wakeCoordinator.hasInFlight(id),
+          unloading: id => unloading.has(id),
           seatQueues: id => { const agent = memberResetLiveSessionOf(id) as Agent | undefined; return agent === undefined ? undefined : seatQueuesOf(agent) },
           jobsService: ctx.get('jobs' as never),
           goalsService: ctx.get('goals' as never),
