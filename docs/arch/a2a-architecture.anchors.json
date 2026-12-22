@@ -3,7 +3,7 @@
   "sourceCommit": "21a5119",
   "scope": "Committed source only; no deployment inference",
   "sources": {
-    "src/index.ts": "d7a3397f2934fc4c422fc981c789d0d95983e3631d4fae8159e151550bd23032",
+    "src/index.ts": "aca73ce79055f2c4e746c6641b3bae0962aa1a7fbc306314c761b803fc1e49c1",
     "src/faces/admin.ts": "ead2861e5f76fb48d3ff1ab7675cd580958572f09a3915be274fb60d8e701274",
     "src/canvas-store.ts": "7349ac48c7f5ca199a5113ae4304d2114f3d53fe5bdd72e61d7442526a6ac8a3",
     "src/peer-store.ts": "71c914eaf00d18c37e694d3546cdc2a867a102af9eabfcf8e58340ea998ab62a",
@@ -23,7 +23,7 @@
     "src/faces/canvas-notify.ts": "c7ea3c7b1906619d02632ad11ec4e0a2b312bb2d401fa7214a6b31983fe0a962",
     "src/task-auth.ts": "26c5dd4ab0d614dc93060a4f1633fb80c4784137bf87a66944c969427dca662b",
     "src/origin-claim.ts": "fc76a28d539c83bae934119f444bc5b9560348a77bf9620795f6d6dfadb46157",
-    "src/tools/info.ts": "6f5f4c9114f3f74acb7d3f537bb36ace47d6f33890f35f8e17972e50b3ffd31e",
+    "src/tools/info.ts": "617eadfb4d887884d0fc11ee0f5dc5bd427694f951cf8bfdcaeba1f362415b3e",
     "src/tools/act.ts": "f08a26194cca46f5462ec422c6ec4bc05ac4a7d3c4617d55c8fb80292fe1ea64",
     "src/peer-directory.ts": "00520791f63806c6f791a2d6fd221c3368bb84c05ef1a7648ee547a91a52dba7",
     "src/card.ts": "6e0c4345e9b7ad687a03bfc09e0ca2e19a83c7ed8daea625b3f4b53c8ce164ce",
@@ -33,13 +33,13 @@
     {
       "page": "p1-arch",
       "cell": "a1",
-      "ref": "src/tools/info.ts:222",
+      "ref": "src/tools/info.ts:223",
       "expect": "name: 'a2a_whoami',"
     },
     {
       "page": "p1-arch",
       "cell": "a1",
-      "ref": "src/tools/info.ts:813",
+      "ref": "src/tools/info.ts:814",
       "expect": "name: 'a2a_probe',"
     },
     {
@@ -225,7 +225,7 @@
     {
       "page": "p1-arch",
       "cell": "e3",
-      "ref": "src/index.ts:6679",
+      "ref": "src/index.ts:6689",
       "expect": "const callerNodeId = originAgentId"
     },
     {
@@ -267,7 +267,7 @@
     {
       "page": "p1-arch",
       "cell": "f1",
-      "ref": "src/index.ts:5822",
+      "ref": "src/index.ts:5832",
       "expect": "function memoizedCardFetch(): ZoneCardFetch {"
     },
     {
