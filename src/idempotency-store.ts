@@ -114,6 +114,8 @@ interface ClaimedKey {
   readonly at: number
   readonly outcome?: TaskOutcome
   readonly settledAt?: number
+  /** When its holder handed the task on, if this was a hand-over. */
+  readonly handedAt?: number
 }
 
 export interface IdempotencyOptions {
@@ -132,6 +134,7 @@ interface Snapshot {
     readonly at: number
     readonly outcome?: TaskOutcome
     readonly settledAt?: number
+    readonly handedAt?: number
   }>
   /** Cumulative claim-verdict counters (0.5.36): persisted so the
    * UNIQUE-ization traffic decision sees CROSS-RESTART accumulation —
@@ -208,11 +211,16 @@ export class IdempotencyStore {
    * @returns `'fresh'` when the key may execute now (and is recorded),
    * `'replay'` when the identical fingerprint was already claimed inside the
    * window, `'conflict'` when the key exists with a different fingerprint.
+   * A hand-over can only come under its task's own id, so one that failed here makes room for a later one (`handedAt`).
    */
-  claim(taskId: string, fingerprint: string): ClaimVerdict {
+  claim(taskId: string, fingerprint: string, handedAt?: number): ClaimVerdict {
     if (taskId === '') return 'fresh'
     this.prune(this.now())
-    const existing = this.rows.get(taskId)
+    let existing = this.rows.get(taskId)
+    if (existing?.outcome?.status === 'failed' && (existing.handedAt ?? Infinity) < (handedAt ?? -Infinity)) {
+      this.rows.delete(taskId)
+      existing = undefined
+    }
     if (existing !== undefined) {
       if (existing.fingerprint !== fingerprint) {
         // 0.5.36 observability: conflicts are the "caller bug" verdict —
@@ -232,7 +240,7 @@ export class IdempotencyStore {
     }
     if (this.rows.size >= this.cap) this.evictOldest()
     this.claimsFresh += 1
-    this.rows.set(taskId, { fingerprint, at: this.now() })
+    this.rows.set(taskId, { fingerprint, at: this.now(), ...(handedAt !== undefined ? { handedAt } : {}) })
     this.persist()
     return 'fresh'
   }
@@ -294,8 +302,7 @@ export class IdempotencyStore {
     const existing = this.rows.get(taskId)
     if (existing === undefined || existing.outcome !== undefined) return false
     this.rows.set(taskId, {
-      fingerprint: existing.fingerprint,
-      at: existing.at,
+      ...existing,
       settledAt,
       outcome: capOutcome(outcome),
     })
@@ -373,6 +380,7 @@ export class IdempotencyStore {
           fingerprint: entry.fingerprint,
           at: entry.at,
           ...(outcome !== undefined && settledAt !== undefined ? { outcome, settledAt } : {}),
+          ...(typeof entry.handedAt === 'number' && Number.isFinite(entry.handedAt) ? { handedAt: entry.handedAt } : {}),
         })
       }
       // Counters restore FIRST — before any prune(): a prune that evicts an

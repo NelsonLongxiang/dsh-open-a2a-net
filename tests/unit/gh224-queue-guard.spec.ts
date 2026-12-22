@@ -78,8 +78,9 @@ describe('gh#224 queueFullRefusal', () => {
     expect(queueFullRefusal(three, T, 'work', 3, false, own, new Set([T]))).toContain('already has 3 task(s)')
     expect(queueFullRefusal(three, T, 'work', 3, false, own, new Set())).toBeUndefined()
   })
-  it('the refusal tells the caller to retry with a new task id', () => {
+  it('the refusal tells the caller to retry with a new task id, and who hands a task on that it is still theirs', () => {
     expect(queueFullRefusal(three, T, 'work', 3, false, own)).toContain('NEW task id')
+    expect(queueFullRefusal(three, T, 'work', 3, false, own)).toContain('A task you hand on keeps its id, and stays yours until it is taken')
   })
   it('a config without the key gets the shipped default, not "no cap"', () => {
     expect(DEFAULT_TARGET_QUEUE_CAP).toBe(3)

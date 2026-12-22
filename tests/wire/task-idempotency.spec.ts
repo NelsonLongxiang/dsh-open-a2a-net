@@ -134,6 +134,22 @@ describe('idempotency store', () => {
     expect(store.has('')).toBe(false)
   })
 
+  it('a hand-over that failed makes room for a later one of the same task, and for nothing else', () => {
+    const { store, file } = tmpStore()
+    expect(store.claim('task', 'body', 10)).toBe('fresh')
+    expect(store.claim('task', 'other body', 20)).toBe('conflict') // the first may still be taken
+    store.recordOutcome('task', { status: 'failed', error: 'full' })
+    store.claim('message', 'body')
+    store.recordOutcome('message', { status: 'failed', error: 'full' })
+
+    const restarted = new IdempotencyStore(file)
+    expect(restarted.claim('message', 'body', 20)).toBe('replay')
+    expect(restarted.claim('task', 'body')).toBe('replay')
+    expect(restarted.claim('task', 'body', 10)).toBe('replay') // the refused one, sent again
+    expect(restarted.claim('task', 'other body', 20)).toBe('fresh')
+    restarted.recordOutcome('task', { status: 'completed', reply: 'done' })
+    expect(restarted.claim('task', 'other body', 30)).toBe('replay')
+  })
   it('the window persists across restarts (including conflict memory)', () => {
     const { store, file } = tmpStore()
     expect(store.claim('t-1', 'hash-x')).toBe('fresh')

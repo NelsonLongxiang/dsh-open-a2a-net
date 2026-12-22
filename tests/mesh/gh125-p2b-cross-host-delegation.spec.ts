@@ -438,6 +438,12 @@ describe('#125 P2b cross-host explicit canvas delegation (two-host loopback)', (
       const failed = await handing
       expect(failed.ok).toBe(false)
       expect(hostA.readLedger().tasks.find(t => t.taskId === taskId2)?.delegations).toBeUndefined()
+
+      // It can only go under its own id, so the host that refused it takes it when it is handed on again.
+      hostB.agents.list.push(memberB.agent)
+      hostB.ctx.emit('agent/created', { agent: memberB.agent })
+      const again = await hostA.route(memberA, { team: memberB.handle, message: 'try again', handoff_task_id: taskId2 })
+      expect(again, JSON.stringify(again)).toMatchObject({ ok: true, task_id: taskId2, delegated: true, cross_host: true })
     } finally {
       await hostB.dispose()
       await hostA.dispose()

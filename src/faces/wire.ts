@@ -1066,7 +1066,7 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
             const payload=JSON.stringify({error:ACCEPTANCE_UNKNOWN_NOTE,acceptance:'unknown',task_id:taskId,task_status:'TASK_STATE_FAILED',code:-32000,next:wireFaceRefusalNext('acceptance-unknown')})
             res.writeHead(200,{'Content-Type':'application/json','Content-Length':Buffer.byteLength(payload)});res.end(payload);return
           }
-          const idemVerdict = idempotencyStore.claim(taskId, idemFingerprint)
+          const idemVerdict = idempotencyStore.claim(taskId, idemFingerprint, verifiedHandoff?.tail.at)
           if (idemVerdict !== 'fresh') {
             const replay = idemVerdict === 'replay'
             // p1-mailbox-owes (S33, b): the original caller's same-payload resend of a task an owing deposit still owes

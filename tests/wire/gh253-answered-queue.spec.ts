@@ -111,9 +111,8 @@ describe('#253 answered work is not queued, but remains owed', () => {
     expect((await dispatch('never-woken')).error).toContain('is excluded from automatic/route wake')
     expect((await inbound('taken-too', OPS)).delivered).toBe(true)
     // One who asks a canvas with nobody else on it reads the reason as well.
-    await post(n, '/__dsh_a2a/canvas', { action: 'create', name: 'two' })
-    for (const id of [ID, String(third.id)]) await post(n, '/__dsh_a2a/canvas', { action: 'add-member', name: 'two', id })
-    expect((await route(n, third, 'dsh/canvas/two')).error).toContain('is excluded from automatic/route wake')
+    await post(n, '/__dsh_a2a/canvas', { action: 'remove-member', name: 'ops', id: String(free.id) })
+    expect((await route(n, third, OPS)).error).toContain('is excluded from automatic/route wake')
   })
   it('#224: the process team has the queue of the session that takes what it is sent, and none for what that one sends', async () => {
     const { n, agent } = await setup({ teamScope: false })
