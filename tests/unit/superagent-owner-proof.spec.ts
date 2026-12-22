@@ -49,7 +49,7 @@ describe('original request browser-owner proof', () => {
   })
 
   // Each refusal names the step that failed, so whoever runs the host can tell a missing host interface from the host's
-  // own auth failing (`admit 回了 503`, as hosts on core 0.3.0-rc.3 answered on 12-22) without reading code.
+  // own auth failing (`admit 回了 503`) without reading code.
   it.each([
     [undefined, '宿主没有 Connection 服务'],
     [null, '宿主没有 Connection 服务'],
@@ -58,9 +58,12 @@ describe('original request browser-owner proof', () => {
     [{ admit: () => ({ peer: { id: 'owner' } }) }, 'Connection 缺 admit 或 browserPeer'],
     [{ browserPeer: { id: '' }, admit: () => ({ peer: { id: '' } }) }, 'Connection 缺 admit 或 browserPeer'],
     [{ browserPeer: { id: 'owner' }, admit: () => undefined }, 'admit 没有给出结论'],
+    [{ browserPeer: { id: 'owner' }, admit: () => ({ rejection: 503 }) }, 'admit 回了 503'],
     [{ browserPeer: { id: 'owner' }, admit: () => ({ rejection: 500 }) }, 'admit 回了 500'],
+    // The code is read once: an object whose later reads answer something else still gets its first answer's label.
+    [{ browserPeer: { id: 'owner' }, admit: () => { let reads = 0; return { get rejection() { reads += 1; return reads <= 3 ? 500 : 'sensitive-reason' } } } }, 'admit 回了 500'],
     [{ browserPeer: { id: 'owner' }, admit: () => ({ rejection: 'sensitive-reason' }) }, 'admit 回了非整数的码'],
-    [{ browserPeer: { id: 'owner' }, admit: () => ({ peer: {} }) }, 'admit 没认出调用方'],
+    [{ browserPeer: { id: 'owner' }, admit: () => ({ peer: {} }) }, 'admit 没给出带 id 的 Peer'],
   ] as const)('fails closed for unavailable or malformed Host Connection, naming the step: %#', (host, step) => {
     const result = browserOwnerProof(host, request('http://127.0.0.1:3080'))
     expect(result).toMatchObject({ ok: false, status: 503, code: 'owner-auth-unavailable' })
