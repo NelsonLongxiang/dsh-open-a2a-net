@@ -157,6 +157,8 @@ export interface SessionLite {
   id: string; label: string; team: string; name?: string; description?: string; joined: boolean; live?: boolean
   /** Live local sessions only: mid-turn ('running') or idle, and how many receipt-owing tasks wait on it. */
   status?: 'running' | 'idle'; queued?: number
+  /** #990: since when a member sleeps, or why it does not (see ./sleep). */
+  asleepSince?: number; awake?: readonly string[]
 }
 
 /** Minimal team shape (topology.CanvasTeam satisfies it). `team` is the

@@ -429,6 +429,31 @@ describe('workbench panels', () => {
     expect(text(badge)).toBe('')
   })
 
+  it('#990: a sleeping member asks for nothing; it is told apart from a cold one, and so is one that something keeps awake', () => {
+    const { v } = bench()
+    const seat = (id: string, name: string, extra: Record<string, unknown>) => ({ id, label: id, team: `dsh/${id.slice(8)}`, name, joined: true, ...extra })
+    const canvas = { ...state.canvas!, teams: [{ name: 'nap', team: 'dsh/canvas/nap', members: [{ id: 'session-aaaaaaaa', live: false, joined: true }] }] }
+    v.update({ ...state, canvas, sessions: [...(state.sessions ?? []),
+      seat('session-aaaaaaaa', 'sleeper', { live: false, asleepSince: new Date(2026, 11, 22, 9, 5).getTime() }),
+      seat('session-bbbbbbbb', 'kept', { live: true, awake: ['goal-paused'] }),
+      seat('session-cccccccc', 'busy', { live: true, awake: ['busy', 'below-threshold', 'open-tickets'] }),
+    ] })
+    expect([...v.root.querySelectorAll('.wb-action-text')].map(n => text(n)).filter(t => t.startsWith('冷会话'))).toEqual(['冷会话 1 个（cold-02）：在 GUI 打开即可唤醒加入面'])
+    expect([...v.root.querySelectorAll('.wb-dir-head')].map(n => text(n)).join('|')).toContain('3 在线 · 1 睡着 · 1 冷')
+    const items = [...v.root.querySelectorAll<HTMLElement>('.wb-directory .wb-item')]
+    const item = (name: string): HTMLElement => items.find(n => text(n.querySelector('.wb-item-label')!) === name)!
+    const sub = (name: string): string => text(item(name).querySelector('.wb-item-sub')!)
+    expect(sub('sleeper')).toBe('睡着（12月22日 09:05 起），有活或有人找就醒 · dsh/aaaaaaaa')
+    expect(sub('kept')).toBe('上次查看没睡：目标暂停着 · dsh/bbbbbbbb')
+    // A member at work is nothing to look at; hovered, it still says why.
+    expect(sub('busy')).toBe('dsh/cccccccc')
+    expect(item('busy').title).toContain('上次查看没睡：正在干活、刚有过动静、手上有工单')
+    item('sleeper').click()
+    expect(v.root.querySelector<HTMLElement>('.wb-chat-dot')!.title).toContain('睡着')
+    items.find(n => text(n).includes('nap'))!.click()
+    expect([...v.root.querySelectorAll<HTMLElement>('.wb-member-dot')].map(n => [text(n), n.title])).toEqual([['○ 睡着', '睡着（12月22日 09:05 起），有活或有人找就醒']])
+  })
+
   it('derives plan actions: dead cleanup, stale nudge with copy brief, cold wake, repair flag', () => {
     const { v, copy } = bench()
     v.update(state)

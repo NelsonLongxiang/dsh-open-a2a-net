@@ -30,6 +30,7 @@ import { createReceiverRecovery, type RecoveryJson } from './request-recovery-pa
 import { DIRECTORY_FILTERS, learnLogTitle, loadLogTitles, renderDirectory, type DirFilter } from './wb-directory'
 import { ledgerFacts, renderLedger as paintLedger } from './wb-ledger'
 import { nameInto, teamLabel } from './wb-names'
+import { asleep, sleepLine, type SleepFacts } from './sleep'
 import { remoteMember, remotePeer, remoteSourceKey } from './remote-source'
 
 /** One pending ledger row from /state `tasks`. */
@@ -96,8 +97,8 @@ export interface PeerOrgRow {
   readonly org: ReadonlyArray<{ name: string; team: string; members: readonly string[] }>
 }
 
-/** One session row from /state `sessions` (live or cold joined). */
-export interface SessionRow {
+/** One session row from /state `sessions` (live, asleep or cold joined). */
+export interface SessionRow extends SleepFacts {
   readonly accepting?: boolean
   readonly memberRef?: string
   /** #650: the agent preset a live local session runs (absent when unknown). */
@@ -110,7 +111,6 @@ export interface SessionRow {
   readonly description?: string
   readonly workspace?: string
   readonly joined?: boolean
-  readonly live?: boolean
   /** Final scoped assembly lacks at least one registered node section (#174). */
   readonly nodePromptMissing?: boolean
   /** Canvas teams this session is a member of (0.6.6). */
@@ -848,8 +848,8 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
     }
     // Cold sessions are one action, not one per session: they share the same
     // remedy (open them in the GUI), and a list of identical lines buried the
-    // actions that differ.
-    const cold = (state.sessions ?? []).filter(row => row.live !== true).map(row => displayName(row))
+    // actions that differ. A sleeping one asks for nothing: what comes for it wakes it.
+    const cold = (state.sessions ?? []).filter(row => row.live !== true && !asleep(row)).map(row => displayName(row))
     if (cold.length > 0) {
       const names = cold.slice(0, 3).join('、') + (cold.length > 3 ? ` 等 ${cold.length} 个` : '')
       actions.push({ severity: 'normal', text: `冷会话 ${cold.length} 个（${names}）：在 GUI 打开即可唤醒加入面` })
@@ -1100,10 +1100,12 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
       }
       for (const member of fresh.members) {
         const row = el('div', 'wb-member-row')
-        const dot = member.cliHeld === true ? '本机持有，无需指定' : member.remote === true ? (member.cliHome === null ? '◇ 远端 · home 未确定' : '◇ 远端') : member.live === true ? '● 现场' : member.joined === true ? '○ 冷启' : '· 未入网'
-        row.appendChild(el('span', 'wb-member-dot')).textContent = dot + (member.provenance ? ' · 来源未确认' + (member.provenance === 'legacy-inferred' ? '（兼容推断）' : '') : '')
-        const label = el('span', 'wb-member-label')
         const session = (last?.sessions ?? []).find(s => s.id === member.id)
+        const dot = member.cliHeld === true ? '本机持有，无需指定' : member.remote === true ? (member.cliHome === null ? '◇ 远端 · home 未确定' : '◇ 远端') : member.live === true ? '● 现场' : session !== undefined && asleep(session) ? '○ 睡着' : member.joined === true ? '○ 冷启' : '· 未入网'
+        const state = row.appendChild(el('span', 'wb-member-dot'))
+        state.textContent = dot + (member.provenance ? ' · 来源未确认' + (member.provenance === 'legacy-inferred' ? '（兼容推断）' : '') : '')
+        state.title = session === undefined ? '' : sleepLine(session)
+        const label = el('span', 'wb-member-label')
         label.textContent = member.remote === true ? member.id : (session !== undefined ? displayName(session) : member.id)
         label.title = member.cliHeld === true ? '本机持有，无需指定' : member.cliHome !== undefined ? (member.cliHome ?? 'home 未确定') : (member.team ?? member.id)
         row.appendChild(label)

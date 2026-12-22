@@ -5,11 +5,13 @@
  * @module nexus-stage/planning-card
  */
 import type { PlanningSession } from './planning-types'
+import { asleep } from './sleep'
 import type { WorldNode } from './world'
 
-/** The card's 工作中/空闲 chip text; empty when the host reported no status (older host, cold or remote node). */
-export function workLabel(work: Pick<PlanningSession, 'status' | 'queued'> | undefined): string {
-  if (work?.status === undefined) return ''
+/** The card's 工作中/空闲/睡着 chip text; empty when the host reported no status (older host, cold or remote node). */
+export function workLabel(work: Pick<PlanningSession, 'live' | 'status' | 'queued' | 'asleepSince'> | undefined): string {
+  if (work !== undefined && asleep(work)) return '睡着'
+  if (work?.status === undefined || work.live === false) return ''
   const base = work.status === 'running' ? '工作中' : '空闲'
   return typeof work.queued === 'number' && work.queued > 0 ? `${base} · 排队 ${String(work.queued)}` : base
 }

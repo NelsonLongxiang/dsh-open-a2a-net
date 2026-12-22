@@ -1,6 +1,6 @@
 /**
  * The 目录 tab (2026-10-23 rewrite): unified search + category chips over
- * four groups — 本机会话 (live first, then cold), 画布队, 远端节点, 本机日志.
+ * four groups — 本机会话 (live first, then asleep, then cold), 画布队, 远端节点, 本机日志.
  * Peer hosts moved to the 主机 tab (the directory listed them twice).
  *
  * 本机日志 rows used to read `…arket-review · 48 KB`: the id's last 12
@@ -16,6 +16,7 @@ import type { CanvasTeamRow, StateBody } from './workbench'
 import type { ChatTarget } from './wb-chat'
 import { displayName } from './stage-name'
 import { makeSessionDraggable } from './session-drag'
+import { asleep, sleepLine, sleepNote } from './sleep'
 import { remoteSourceKey } from './remote-source'
 
 export type DirFilter = 'all' | 'local' | 'canvas' | 'remote' | 'logs'
@@ -146,17 +147,20 @@ export function renderDirectory(box: HTMLElement, ctx: DirectoryContext): string
     item.appendChild(chip)
   }
 
-  // ── 本机会话: live first, then cold ──
+  // ── 本机会话: live first, then asleep, then cold ──
   const sessions = (state.sessions ?? []).filter(s => admit('local', haystack(displayName(s), s.team, s.label, s.id, s.canvasTeams)))
   const live = sessions.filter(s => s.live === true)
-  const cold = sessions.filter(s => s.live !== true)
+  const sleeping = sessions.filter(asleep)
+  const cold = sessions.filter(s => s.live !== true && !asleep(s))
   if (sessions.length > 0) {
-    const g = group('本机会话', sessions.length, cold.length > 0 ? `${live.length} 在线 · ${cold.length} 冷` : undefined)
-    for (const s of [...live, ...cold]) {
+    const counts = [`${live.length} 在线`, ...(sleeping.length > 0 ? [`${sleeping.length} 睡着`] : []), ...(cold.length > 0 ? [`${cold.length} 冷`] : [])]
+    const g = group('本机会话', sessions.length, counts.length > 1 ? counts.join(' · ') : undefined)
+    for (const s of [...live, ...sleeping, ...cold]) {
       const isLive = s.live === true
       const missing = s.nodePromptMissing === true
-      const item = row(g, 'session:' + s.id, isLive ? 'wb-dot-live' : 'wb-dot-cold', isLive ? '●' : '○', displayName(s), isLive ? s.team : `冷 · ${s.team}`,
-        () => ctx.openChat({ kind: 'session', id: s.id, title: displayName(s), sub: s.team, team: s.team, live: s.live }), s.id)
+      const note = sleepNote(s) || (isLive ? '' : '冷')
+      const item = row(g, 'session:' + s.id, isLive ? 'wb-dot-live' : 'wb-dot-cold', isLive ? '●' : '○', displayName(s), note === '' ? s.team : `${note} · ${s.team}`,
+        () => ctx.openChat({ kind: 'session', id: s.id, title: displayName(s), sub: s.team, team: s.team, live: s.live }), [s.id, sleepLine(s)].filter(Boolean).join('\n'))
       if (missing) {
         item.classList.add('is-node-prompt-missing')
         const note = el('span', 'wb-node-warning')

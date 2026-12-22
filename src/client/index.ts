@@ -34,7 +34,7 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
 const NS = 'a2aNet'
 
 /** Services required by the browser half: the slot system, the sessions
- * flow used to wake cold rows, and the locale dictionaries. */
+ * a page holds open, and the locale dictionaries. */
 export const inject = ['slots', 'sessions', 'locale']
 
 // The slot registry moved from client-runtime to ui-renderer. Keep this
@@ -51,8 +51,7 @@ interface A2aBrowserServices {
     }, component: typeof A2aControl): () => void
   }
   readonly sessions: {
-    open(id: SessionIdOf): unknown
-    readonly list?: { getSnapshot(): { readonly ids: readonly SessionIdOf[] } }
+    readonly list?: { getSnapshot(): { readonly ids: readonly SessionIdOf[] }; subscribe(listener: () => void): () => void }
     retainInfo?(id: SessionIdOf): { getSnapshot(): { readonly referenceCount: number; readonly retainedBy: { readonly recentViews?: number } } }
   }
 }
@@ -63,15 +62,23 @@ const OPEN_IN_PAGE_EVERY_MS = 10_000
 /**
  * #990: say which sessions this page holds open, so the host does not unload one for being idle meanwhile: on the hosts in
  * use, a page cannot write to a session again once its runtime was unloaded. A newer host also holds the sessions viewed
- * last, and brings those back by itself.
+ * last, and brings those back by itself. A session just opened may be due for unloading, so it is said at once.
+ * @returns what stops it.
  */
-function sayOpenInPage(sessions: A2aBrowserServices['sessions']): void {
-  const open = (sessions.list?.getSnapshot().ids ?? []).filter((id) => {
-    const held = sessions.retainInfo?.(id).getSnapshot()
-    return held !== undefined && held.referenceCount > (held.retainedBy.recentViews ?? 0)
+function sayOpenInPage(sessions: A2aBrowserServices['sessions']): () => void {
+  let said: readonly SessionIdOf[] = []
+  const held = (): readonly SessionIdOf[] => (sessions.list?.getSnapshot().ids ?? []).filter((id) => {
+    const info = sessions.retainInfo?.(id).getSnapshot()
+    return info !== undefined && info.referenceCount > (info.retainedBy.recentViews ?? 0)
   })
-  if (open.length === 0) return
-  void fetch('/__dsh_a2a/open-in-page', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sessions: open }) }).catch(() => {})
+  const say = (): void => {
+    said = held()
+    if (said.length > 0) void fetch('/__dsh_a2a/open-in-page', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sessions: said }) }).catch(() => {})
+  }
+  say()
+  const timer = setInterval(say, OPEN_IN_PAGE_EVERY_MS)
+  const stop = sessions.list?.subscribe(() => { if (held().some(id => !said.includes(id))) say() })
+  return () => { clearInterval(timer); stop?.() }
 }
 
 /** Registers the network control's dictionaries and its sidebar seat.
@@ -98,13 +105,10 @@ export function apply(ctx: Context): void {
         // session's agent and the a2a host half's persisted intent remounts
         // the node, so the cold row flips live on the next poll.
         inject: () => ({
-          openSession: (id: string) => { client.sessions.open(id as SessionIdOf) },
+          openSession: (id: string) => { (ctx.get('uiWorkspace' as never) as { openSession(id: SessionIdOf): void } | undefined)?.openSession(id as SessionIdOf) },
         }),
       }, A2aControl))
-      ctx.effect(() => {
-        const timer = setInterval(() => { sayOpenInPage(client.sessions) }, OPEN_IN_PAGE_EVERY_MS)
-        return () => { clearInterval(timer) }
-      }, 'a2a-net: sessions open in this page')
+      ctx.effect(() => sayOpenInPage(client.sessions), 'a2a-net: sessions open in this page')
     })
     .catch(() => {})
 }

@@ -21,6 +21,7 @@
 import type { ArchivedRow, DeadRow, PendingRow, RemoteRow, StateBody } from './workbench'
 import { overHour, VERDICTS } from './wb-ledger'
 import { displayName } from './stage-name'
+import { asleep, sleepLine } from './sleep'
 
 /** Chat target: a node picked on the board or in the directory. Session and
  *  log read the local transcript; remote rows and peers read through the
@@ -214,7 +215,8 @@ export function createChatDrawer(deps: ChatDrawerDeps): ChatDrawer {
     if (t === null) return
     const cold = t.kind === 'log' || t.kind === 'remote' || (t.kind === 'session' && t.live === false)
     dot.className = `wb-chat-dot ${t.kind === 'peer' ? 'is-peer' : cold ? 'is-cold' : 'is-live'}`
-    dot.title = t.kind === 'peer' ? '对端主机' : t.kind === 'log' ? '只读日志' : t.kind === 'remote' ? '远端会话' : t.live === false ? '冷会话' : '在线'
+    const row = t.kind === 'session' ? last?.sessions?.find(s => s.id === t.id) : undefined
+    dot.title = t.kind === 'peer' ? '对端主机' : t.kind === 'log' ? '只读日志' : t.kind === 'remote' ? '远端会话' : row !== undefined && asleep(row) ? sleepLine(row) : t.live === false ? '冷会话' : '在线'
     title.textContent = t.kind === 'peer' && t.picked !== undefined ? `…${t.picked.slice(-12)}` : t.title
     sub.textContent = t.kind === 'peer' && t.picked !== undefined ? t.title : t.sub
     back.hidden = !(t.kind === 'peer' && t.picked !== undefined)

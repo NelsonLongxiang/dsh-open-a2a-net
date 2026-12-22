@@ -267,9 +267,10 @@ describe('a member the host unloaded for being idle (#1488)', () => {
     } finally { await m.dispose() }
   }, 30_000)
 
-  it('stays loaded while a page holds it open, and is unloaded once the page is gone', async () => {
+  it('stays loaded while a page holds it open, which its row in the state says, and is unloaded once the page is gone', async () => {
     const m = await mount({ superagentWakeColdMembers: false, wakeReconcile: false })
     const say = async (): Promise<unknown> => await m.owner('/__dsh_a2a/open-in-page', { sessions: [M_ID] })
+    const awake = async (id: string): Promise<unknown> => ((await m.hostState()).sessions as Array<Record<string, unknown>>).find(row => row.id === id)!.awake
     try {
       expect(await say()).toEqual({ ok: true })
       const page = setInterval(() => { void say().catch(() => {}) }, 100)
@@ -277,8 +278,12 @@ describe('a member the host unloaded for being idle (#1488)', () => {
         m.idle()
         await wait(1_500)
         expect(m.agents.map.has(M_ID)).toBe(true)
+        expect(await awake(M_ID)).toEqual(['open-in-page'])
+        // Only members are unloaded: there is nothing to say about the router.
+        expect(await awake(R_ID)).toBeUndefined()
       } finally { clearInterval(page) }
       await vi.waitFor(() => { expect(m.agents.map.has(M_ID)).toBe(false) }, { timeout: 5_000 })
+      expect(await awake(M_ID)).toBeUndefined()
     } finally { await m.dispose() }
   }, 30_000)
 
@@ -311,6 +316,25 @@ describe('a member the host unloaded for being idle (#1488)', () => {
       m.openWake()
       await wait(300)
       expect(m.M.steered).toEqual([])
+    } finally { await m.dispose() }
+  }, 30_000)
+
+  it.each([
+    ['loaded again for what was said meanwhile', true, []],
+    ['asleep, because that load failed', false, [`added ${M_ID}`]],
+  ] as const)('keeps one row on the open pages when its unload leaves it %s', async (_case, loads, putBack) => {
+    const m = await mount({ superagentWakeColdMembers: false, wakeReconcile: false }, { holdTeardown: true })
+    try {
+      if (!loads) (m.ctx.get('sessionController' as never) as { resolveAgent: unknown }).resolveAgent = async () => ({ error: { message: 'its log cannot be read' } })
+      m.idle()
+      await vi.waitFor(() => { expect(m.tearingDown()).toBe(true) }, { timeout: 5_000 })
+      const said = m.owner('/__dsh_a2a/user/session/prompt', { id: M_ID, mode: 'queue', text: '看一下清单' })
+      await wait(100)
+      m.finishTeardown()
+      expect((await said).ok).toBe(loads)
+      await wait(100)
+      expect(m.agents.map.has(M_ID)).toBe(loads)
+      expect(m.pages).toEqual([`added ${M_ID}`, `removed ${M_ID}`, ...putBack])
     } finally { await m.dispose() }
   }, 30_000)
 

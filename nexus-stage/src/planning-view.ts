@@ -57,6 +57,7 @@ import { createLayoutUndo, type LayoutSnap } from './planning-undo'
 import { createNodeList } from './planning-nodelist'
 import { cardText } from './planning-card-text'
 import { createCardElement, paintPrio, workLabel } from './planning-card'
+import { asleep, sleepLine } from './sleep'
 import { createLegend } from './planning-legend'
 import { UNREACHABLE_HINT, showFrameReachability, unreachableRefs } from './planning-reachability'
 import { viewportBucket, type Gesture, type PlanningDeps, type PlanningInput, type PlanningSession, type PlanningTeam, type PlanningView, type SeamKey, type SeamPointer, type ViewportBucket } from './planning-types'
@@ -444,9 +445,9 @@ export function createPlanningView(deps: PlanningDeps): PlanningView {
       el.style.top = `${r.y}px`
       el.classList.toggle('cold', !n.live)
       el.classList.toggle('remote', n.remote === true)
-      // 工作中/空闲: live local sessions only; the host reports nothing for cold or remote nodes.
-      const work = n.live && n.remote !== true ? lastWork.get(n.id) : undefined
-      el.classList.toggle('is-working', work?.status === 'running')
+      // 工作中/空闲/睡着: local sessions only; the host reports nothing for cold or remote nodes.
+      const work = n.remote !== true ? lastWork.get(n.id) : undefined
+      el.classList.toggle('is-working', n.live && work?.status === 'running')
       const workText = workLabel(work)
       const workEl = el.querySelector<HTMLElement>('.work')!
       if (workEl.textContent !== workText) workEl.textContent = workText
@@ -462,7 +463,8 @@ export function createPlanningView(deps: PlanningDeps): PlanningView {
       const subEl = el.querySelector<HTMLElement>('.sub')!
       const subText = unavailable ? `未应答 · ${txt.sub}` : txt.sub
       if (subEl.textContent !== subText) subEl.textContent = subText
-      const tip = unavailable ? `${txt.tip} · ${UNREACHABLE_HINT}` : txt.tip
+      const sleep = work === undefined ? '' : sleepLine(work)
+      const tip = unavailable ? `${txt.tip} · ${UNREACHABLE_HINT}` : sleep === '' ? txt.tip : `${txt.tip}\n${sleep}`
       if (el.title !== tip) el.title = tip
       // A member card's chip follows the link of the host that publishes its handle.
       const linkHost = n.id.startsWith('member-') ? memberHostByHandle.get(n.remoteHandle ?? '') : host
@@ -485,7 +487,7 @@ export function createPlanningView(deps: PlanningDeps): PlanningView {
   const federation = createFederationOverlay(svg, model)
   let lastPeers: ReadonlyArray<PeerRow> = []
   let lastRemoteTeams: ReadonlyMap<string, RemoteTeamRow[]> = new Map()
-  let lastWork: ReadonlyMap<string, Pick<PlanningSession, 'status' | 'queued'>> = new Map()
+  let lastWork: ReadonlyMap<string, PlanningSession> = new Map()
   const peerScoreByText = new Map<string, number | undefined>()
   /** gh#20 W-A: per-host link/verified info for the peer badges. */
   const peerInfoByHost = new Map<string, { link?: 'linked' | 'stranger'; verified?: boolean }>()
@@ -513,8 +515,9 @@ export function createPlanningView(deps: PlanningDeps): PlanningView {
       b.textContent = text
       host.replaceChildren(b)
     }
-    dot(statusLive, 'ok', `● ${live} live`)
-    dot(statusCold, 'warn', `● ${input.sessions.length - live} cold`)
+    const sleeping = input.sessions.filter(asleep).length
+    dot(statusLive, 'ok', `● ${live} live${sleeping > 0 ? ` · ${sleeping} asleep` : ''}`)
+    dot(statusCold, 'warn', `● ${input.sessions.length - live - sleeping} cold`)
     statusAct.textContent = `${input.inFlight?.length ?? 0} inFlight`
     statusMut.className = 'mut'
     statusMut.textContent = `${input.teams.length} 队 · ${input.peerCount} peer`
@@ -1194,7 +1197,7 @@ export function createPlanningView(deps: PlanningDeps): PlanningView {
     const peerSeen = new Set<string>()
     lastRemoteTeams = groupRemoteTeams(input.remoteTeams ?? [])
     memberHostByHandle = new Map([...lastRemoteTeams].flatMap(([h, rows]) => rows.map(row => [row.team, h] as const)))
-    lastWork = new Map(input.sessions.map(s => [s.id, { status: s.status, queued: s.queued }]))
+    lastWork = new Map(input.sessions.map(s => [s.id, s]))
     reachability = unreachableRefs(input)
     peerScoreByText.clear()
     for (const p of input.peers ?? []) {

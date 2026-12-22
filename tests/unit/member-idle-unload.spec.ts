@@ -5,6 +5,7 @@ import {
   unloadBlockers, type IdleUnloadCollectDeps, type IdleUnloadMember,
 } from '../../src/superagent/host/member-idle-unload.ts'
 import { WakeCoordinator } from '../../src/wake-guard.ts'
+import { sleepLine } from '../../nexus-stage/src/sleep.ts'
 
 const HOUR = 60 * 60 * 1000
 const now = 10_000 * HOUR
@@ -147,6 +148,33 @@ describe('member idle unload', () => {
       release: async () => { throw new Error('must not release') },
     })
     expect(off.unloaded).toEqual([])
+  })
+
+  it('tells why it leaves each loaded member loaded, a refused unload included; one it unloaded, or found unloaded, is not in it', async () => {
+    let why: ReadonlyMap<string, readonly string[]> = new Map()
+    await runIdleUnloadSweep({
+      enabled: () => true, thresholdMs: () => 4 * HOUR, nowMs: () => now, awake: read => { why = read },
+      members: () => [
+        member({ sessionId: 'at-work', busy: true, openTickets: 1 }), member({ sessionId: 'cold', loaded: false }), member({ sessionId: 'moved' }),
+        member({ sessionId: 'broken' }), member({ sessionId: 'unloaded' }), member({ sessionId: 'next' }),
+      ],
+      release: async id => { if (id === 'broken') throw new Error('no'); return id === 'moved' ? { ok: false, reason: 'changed' } : { ok: true } },
+    })
+    expect([...why]).toEqual([['at-work', ['busy', 'open-tickets']], ['moved', ['release-changed']], ['broken', ['release-failed']], ['next', []]])
+  })
+
+  it('has words on the workbench for every reason', () => {
+    const held = member({
+      busy: true, idleSinceMs: now - HOUR, queues: { queued: 1, steered: 0 }, shellJobsQuiet: false, executorBackgroundJobs: true, materializing: true,
+      openTickets: 1, pendingOutbox: 1, pendingDecisions: 1, unsettledTasks: true, subagentRunning: true, armedRelease: true, openInPage: true, goalPhase: 'active',
+    })
+    const codes = [held, ...(['paused', 'blocked'] as const).map(goalPhase => member({ goalPhase })), ...['excluded', 'log-too-large', 'heap-expansion'].map(wakeRefusal => member({ wakeRefusal }))]
+      .flatMap(row => unloadBlockers(row, now, 4 * HOUR))
+    expect(new Set(codes).size).toBe(19)
+    for (const code of codes) expect(sleepLine({ live: true, awake: [code] })).not.toMatch(/[a-z]/)
+    expect(sleepLine({ live: true, awake: ['goal-unknown', 'release-changed'] })).toBe('上次查看没睡：状态读不出（goal）、卸载没成（changed）')
+    expect(sleepLine({ live: true, awake: [] })).toBe('空闲够久，下次查看就睡')
+    for (const unsaid of [{ live: true }, { live: false }, { live: false, awake: ['busy'] }]) expect(sleepLine(unsaid)).toBe('')
   })
 })
 

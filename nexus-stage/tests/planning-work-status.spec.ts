@@ -43,4 +43,18 @@ describe('node work status chip', () => {
     expect(card('a').querySelector('.work')?.textContent).toBe('')
     expect(card('a').classList.contains('is-working')).toBe(false)
   })
+
+  it('#990: a member unloaded for being idle reads 睡着, counted apart from the cold ones; hovered, a member says why it is loaded', () => {
+    const { v, card } = board([
+      row('a', { live: false, asleepSince: new Date(2026, 11, 22, 9, 5).getTime() }), row('b', { live: false }),
+      row('c', { status: 'idle', queued: 0, awake: ['open-tickets', 'open-in-page'] }),
+    ])
+    expect(card('a').querySelector('.work')?.textContent).toBe('睡着')
+    expect(card('a').title).toContain('睡着（12月22日 09:05 起），有活或有人找就醒')
+    expect(card('b').querySelector('.work')?.textContent).toBe('')
+    expect(card('c').querySelector('.work')?.textContent).toBe('空闲')
+    expect(card('c').title).toContain('上次查看没睡：手上有工单、网页开着')
+    expect(v.root.textContent).toContain('● 1 live · 1 asleep')
+    expect(v.root.textContent).toContain('● 1 cold')
+  })
 })

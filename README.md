@@ -343,8 +343,8 @@ Set an `apiKey` before exposing the listener beyond loopback.
 
 | Control route | Purpose |
 | --- | --- |
-| `GET /__dsh_a2a/state` | The state face the panel and workbench poll (sessions, canvas, peers, remote rows, activity, ledger). A session unloaded for being idle keeps its `name`, `preset` and `workspace` there, with `live: false` and `asleepSince` (ms). |
-| `POST /__dsh_a2a/open-in-page` | An open page of this host names the sessions it shows, every 10 seconds: body `{ "sessions": ["session-…"] }`. A loaded one named in the last three minutes is not unloaded for being idle. |
+| `GET /__dsh_a2a/state` | The state face the panel and workbench poll (sessions, canvas, peers, remote rows, activity, ledger). A session unloaded for being idle keeps its `name`, `preset` and `workspace` there, with `live: false` and `asleepSince` (ms). A loaded team member has `awake`: why the last idle check, every five minutes, left it loaded (`open-tickets`, `open-in-page`, `goal-paused` …; empty when a later check unloads it). The workbench shows both. |
+| `POST /__dsh_a2a/open-in-page` | An open page of this host names the sessions it shows, as soon as it opens one and every 10 seconds: body `{ "sessions": ["session-…"] }`. A loaded one named in the last three minutes is not unloaded for being idle. |
 | `POST /__dsh_a2a/join` · `/leave` | Join or leave one session node. |
 | `/__dsh_a2a/canvas` · `/canvas-layout` | Canvas teams (create/remove/add-member/remove-member, plus `set-label` (#953: the team's display label, owner delegate or browser login; the name stays the address) and the owner's confirm-member / restore-suspended / delete-suspended / cli-home-options) and the board layout. |
 | `POST /__dsh_a2a/dispatch` | Workbench quick dispatch into a team. |
