@@ -737,6 +737,8 @@ describe('#1477 L7 A pair faces — review-pair', () => {
     const review = { by: 'browser-owner', at: new Date(now).toISOString(), basis: 'peer-host-ui', note }
     expect(ok.body.peer).toMatchObject({ id: pairId, verifiedCallerUrls: [peer.baseUrl], review })
     expect(book.list()![0]).toMatchObject({ verifiedCallerUrls: [peer.baseUrl], review, revokedAt: null })
+    // The owner's log says what was reviewed and on what, never the note.
+    expect(host.logs.at(-1)).toBe(`INFO:a2a pair: reviewed ${pairId} on peer-host-ui`)
   })
 })
 
@@ -1092,7 +1094,7 @@ describe('#1477 3b-5 slice 4 pair faces — what A reads before proposing throug
     const ask = async (over: Record<string, unknown> = {}) =>
       await hostA.call('/__dsh_a2a/pair', 'POST', { action: 'relay-offers', invite, relayPairId: RELAY_PAIR, ...over }, { headers: ownerHeaders })
     const propose = async (over: Record<string, unknown> = {}) =>
-      await hostA.call('/__dsh_a2a/pair', 'POST', { action: 'propose', invite, relayPairId: RELAY_PAIR, basis: 'peer-host-ui', grantId: GRANT, ...over }, { headers: ownerHeaders })
+      await hostA.call('/__dsh_a2a/pair', 'POST', { action: 'propose', invite, relayPairId: RELAY_PAIR, basis: 'peer-host-ui', grantId: GRANT, generation: 1, reverseId: BACK, reverseGeneration: 1, ...over }, { headers: ownerHeaders })
     /** R handing A's proposal to B, and B's signed receipt for what it read; `sent` keeps each body. */
     const sent: string[] = []
     const receipt = (over: {
@@ -1112,6 +1114,7 @@ describe('#1477 3b-5 slice 4 pair faces — what A reads before proposing throug
   it('shows the offers of a relay A is paired with that fit the invite, and B\'s card read through it under the invite\'s key', async () => {
     const s = await setUp()
     const shown = await s.ask()
+    // The fingerprint of the card's own key, which the page checks against the invite once more.
     expect(shown).toMatchObject({ status: 200, body: { ok: true, relayPairId: RELAY_PAIR, offers: [s.fields], peer: { team: 'beta', name: 'Host beta', fingerprint: s.hostB.fingerprint } } })
     // Both reads go to R itself, each signed for the URL it asks.
     expect(s.seen).toEqual([`GET ${OFFERS} [GET ${OFFERS}]`, `GET ${CARD} [GET ${CARD}]`])
@@ -1233,13 +1236,16 @@ describe('#1477 3b-5 slice 4 pair faces — what A reads before proposing throug
     await refused({ basis: 'pairing-confirmation' }, 400, 'review-basis')
     await refused({ basis: undefined }, 400, 'review-basis')
     await refused({ note: 'x'.repeat(10_000) }, 400, 'review-note')
-    await refused({ grantId: undefined }, 400, 'grant')
-    await refused({ grantId: 'grant' }, 400, 'grant')
+    for (const over of [{ grantId: undefined }, { grantId: 'grant' }, { reverseId: undefined }, { reverseId: 'grant' }, { generation: undefined }, { generation: 0 }, { generation: '1' }, { reverseGeneration: 1.5 }]) {
+      await refused(over, 400, 'grant')
+    }
     await refused({ relayPairId: 'pair_00000000000000ff' }, 404, 'unknown')
     const card = s.own.card
     delete s.own.card
     await refused({}, 503, 'own-card')
     expect(s.seen).toEqual([])
+    // announce takes effect on a restart.
+    expect(pairRefusalNext('own-card')).toContain('restart the host')
     s.own.card = signCard({ name: 'x'.repeat(PAIR_WIRE_MAX), session: 'sess-alpha', team: 'alpha', expiresAt: NOW + 86_400_000 }, s.hostA.key)
     await refused({}, 413, 'card-too-large')
     s.own.card = card
@@ -1247,8 +1253,15 @@ describe('#1477 3b-5 slice 4 pair faces — what A reads before proposing throug
     await refused({}, 409, 'address')
     expect(pairRefusalNext('address')).toContain('through a relay, the address the relay holds for this host')
     s.routes[OFFERS] = s.json(200, { ok: true, offers: [signRelayOffer(s.fields, s.relay.privateKey)] })
-    // Only under the grant of the offer the owner agreed to.
-    await refused({ grantId: 'grant_00000000000000ee' }, 409, 'no-offer')
+    // Only under the two grants of the offer the owner agreed to, at the generations it saw.
+    for (const over of [{ grantId: 'grant_00000000000000ee' }, { generation: 2 }, { reverseId: 'grant_00000000000000ee' }, { reverseGeneration: 2 }]) {
+      await refused(over, 409, 'no-offer')
+    }
+    // R's owner changed the grant since the owner looked: same id, the next generation, another face and a year.
+    s.routes[OFFERS] = s.json(200, { ok: true, offers: [signRelayOffer({ ...s.fields, grant: [GRANT, '2', ['direct', 'pair', 'check'], PERIOD[0], iso(NOW + 365 * DAY)] }, s.relay.privateKey)] })
+    await refused({}, 409, 'no-offer')
+    expect(pairRefusalNext('no-offer')).toContain('keeps its id under another generation')
+    s.routes[OFFERS] = s.json(200, { ok: true, offers: [signRelayOffer(s.fields, s.relay.privateKey)] })
     expect(s.sent).toEqual([])
 
     // R's answers, and receipts that are not B's for this proposal.
@@ -1258,6 +1271,9 @@ describe('#1477 3b-5 slice 4 pair faces — what A reads before proposing throug
       s.routes[PAIR] = s.json(status, { ok: false })
       await refused({}, as, code)
     }
+    // Steps the proposing host's owner can take: R answers 429 on its reads too, and only R's owner reads R's log.
+    expect(pairRefusalNext('rate-limited')).toContain('reading a relay\'s offers again')
+    expect(pairRefusalNext('peer-refused')).toContain('ask the relay\'s owner')
     s.routes[PAIR] = s.json(200, { ok: true })
     await refused({}, 502, 'receipt')
     // Signed under another key; for another pairing; saying what B did not sign; out of the window; signed at a time that is no number; not ok.
