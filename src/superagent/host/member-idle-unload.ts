@@ -314,30 +314,35 @@ export interface IdleUnloadSweepDeps {
   readonly nowMs?: () => number
   readonly members: () => readonly IdleUnloadMember[]
   readonly release: (sessionId: string) => Promise<{ ok: boolean; reason?: string }>
+  /** Told why this sweep leaves each loaded member loaded, by session: no reason for one a later sweep unloads. */
+  readonly awake?: (why: ReadonlyMap<string, readonly string[]>) => void
   readonly log?: (message: string) => void
 }
 
 /** Release at most one eligible member. Any probe uncertainty is a skip, not a release. */
-export async function runIdleUnloadSweep(deps: IdleUnloadSweepDeps): Promise<{ unloaded: readonly string[]; skipped: number }> {
-  if (!deps.enabled()) return { unloaded: [], skipped: 0 }
+export async function runIdleUnloadSweep(deps: IdleUnloadSweepDeps): Promise<{ unloaded: readonly string[] }> {
+  if (!deps.enabled()) return { unloaded: [] }
   const thresholdMs = deps.thresholdMs()
-  if (thresholdMs === undefined) return { unloaded: [], skipped: 0 }
+  if (thresholdMs === undefined) return { unloaded: [] }
   const nowMs = (deps.nowMs ?? Date.now)()
-  let skipped = 0
   let members: readonly IdleUnloadMember[]
-  try { members = deps.members() } catch { return { unloaded: [], skipped: 0 } }
-  for (const member of members) {
-    if (unloadBlockers(member, nowMs, thresholdMs).length > 0) { skipped += 1; continue }
+  try { members = deps.members() } catch { return { unloaded: [] } }
+  const why = new Map<string, readonly string[]>()
+  for (const member of members) if (member.loaded) why.set(member.sessionId, unloadBlockers(member, nowMs, thresholdMs))
+  deps.awake?.(why)
+  for (const [id, blockers] of why) {
+    if (blockers.length > 0) continue
     let result: { ok: boolean; reason?: string }
-    try { result = await deps.release(member.sessionId) } catch { skipped += 1; continue }
+    try { result = await deps.release(id) } catch { result = { ok: false, reason: 'failed' } }
     if (result.ok) {
-      deps.log?.('idle unload released ' + member.sessionId)
-      return { unloaded: [member.sessionId], skipped }
+      why.delete(id)
+      deps.log?.('idle unload released ' + id)
+      return { unloaded: [id] }
     }
-    deps.log?.('idle unload refused ' + member.sessionId)
-    skipped += 1
+    why.set(id, ['release-' + (result.reason ?? 'refused')])
+    deps.log?.('idle unload refused ' + id)
   }
-  return { unloaded: [], skipped }
+  return { unloaded: [] }
 }
 
 export interface IdleWorkload {

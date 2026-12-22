@@ -127,6 +127,8 @@ export interface AdminFaceDeps extends Pick<CanvasNotifyDeps, 'verifyOriginClaim
   readonly coldJoinedIds: () => Promise<Set<string>>
   /** #990: a session unloaded for being idle: since when, and what it showed. The work or the message that comes for it wakes it. */
   readonly asleepOf?: (id: string) => Asleep | undefined
+  /** #990: why the last idle sweep left a loaded member loaded; undefined for a session it does not look at. */
+  readonly awakeWhyOf?: (id: string) => readonly string[] | undefined
   /** #990: a page holds these sessions open. */
   readonly openInPage: (ids: readonly string[]) => void
   readonly prewarmStatus: { state: 'off' | 'skipped:no-wake-face' | 'draining' | 'done' | 'cancelled' | 'paused:memory-budget'; attempted: number; woken: number; failed: Array<{ id: string; error: string }>; skipped?: Array<{ id: string; reason: string; action: 'skip' | 'defer'; detail: string }> }
@@ -316,6 +318,7 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
               // Owner 2026-11-03: whether the session is mid-turn right now, and how many
               // receipt-owing tasks wait on it (the gh#224 queue count) — the board's 工作中/空闲.
               status: liveStatusOf(agent),
+              ...(d.awakeWhyOf?.(String(agent.id)) !== undefined ? { awake: d.awakeWhyOf(String(agent.id)) } : {}),
               queued: queuedFor(taskLedger.list(), sessionTeamOf(agent)),
               // #19 D3: the session's exposure tier (linked floor /
               // fleet opt-up) — readable on the state face.
@@ -326,9 +329,9 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
             }
           })
         // Cold joined sessions: a remembered intent whose Agent is not
-        // back yet (host restarted, session not opened). The row carries
-        // no facts — the Web client merges the session title from its
-        // own list — and wakes through the normal session-open path,
+        // back yet (host restarted, session not opened, or unloaded for
+        // being idle). Only the last kind's row carries facts: what it
+        // showed then. It wakes through the normal session-open path,
         // after which the remount above joins it automatically.
         // Cold rows only exist when a joined intent lacks a live agent;
         // with all intents live (or none) the persistence layer is never

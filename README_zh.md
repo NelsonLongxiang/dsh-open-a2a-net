@@ -272,8 +272,8 @@ a2a-net pi install                            # 把 a2a-seat 扩展复制到 ~/.
 
 | 控制路由 | 用途 |
 | --- | --- |
-| `GET /__dsh_a2a/state` | 面板与工作台轮询的状态面（会话、画布、peers、远端行、活动、账本）。因空闲被卸载的会话在这里保留 `name`、`preset`、`workspace`，`live` 为 `false`，并带 `asleepSince`（毫秒）。 |
-| `POST /__dsh_a2a/open-in-page` | 本机打开的网页每 10 秒报一次它正显示的会话：请求体 `{ "sessions": ["session-…"] }`。三分钟内报过的已加载会话不会因空闲被卸载。 |
+| `GET /__dsh_a2a/state` | 面板与工作台轮询的状态面（会话、画布、peers、远端行、活动、账本）。因空闲被卸载的会话在这里保留 `name`、`preset`、`workspace`，`live` 为 `false`，并带 `asleepSince`（毫秒）。已载入的团队成员带 `awake`：最近一次空闲检查（每五分钟一次）为什么没有卸载它（`open-tickets`、`open-in-page`、`goal-paused` 等；空表示之后的检查会卸载它）。工作台显示这两项。 |
+| `POST /__dsh_a2a/open-in-page` | 本机的网页打开一个会话时马上报、之后每 10 秒报一次它正显示的会话：请求体 `{ "sessions": ["session-…"] }`。三分钟内报过的已加载会话不会因空闲被卸载。 |
 | `POST /__dsh_a2a/join` · `/leave` | 加入或退出一个会话节点。 |
 | `/__dsh_a2a/canvas` · `/canvas-layout` | 画布队伍（create/remove/add-member/remove-member，另有 `set-label`（#953：队伍的显示名，属主委托或浏览器登录；队名仍是地址）与属主的 confirm-member / restore-suspended / delete-suspended / cli-home-options）与规划板布局。 |
 | `POST /__dsh_a2a/dispatch` | 工作台快速派单到一个团队。 |

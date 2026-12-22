@@ -385,6 +385,17 @@ describe('team tab', () => {
       expect(Array.from(picker.options).map(o => o.text)).toEqual(['ops（2 待你处理）', 'docs'])
     })
 
+    it('offers a session that is not loaded as router too, and says so, for a new team and in the settings', () => {
+      const { pane } = open()
+      pane.update(state(), sessions.map(row => ({ ...row, live: row.id !== N })), NOW)
+      button(pane.root, '新增团队').click()
+      pane.select('settings')
+      for (const label of ['新团队的总工', '总工']) {
+        const options = [...pane.root.querySelectorAll<HTMLOptionElement>(`[aria-label="${label}"] option`)]
+        expect(options.filter(o => o.text.endsWith('（未载入）')).map(o => o.value)).toEqual([N])
+      }
+    })
+
     it('asks for both, and shows a refusal', async () => {
       const { pane, addTeam } = open()
       button(pane.root, '新增团队').click()

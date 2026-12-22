@@ -27,7 +27,9 @@ function fakeContext(nodes = true) {
     effect,
     inject: lateInject,
     slots: { inject: injectSlot, register },
-    sessions: { open },
+    sessions: {},
+    // The page's main view, as every supported host has it; the sessions service opens nothing.
+    get: (name: string) => name === 'uiWorkspace' ? { openSession: open } : undefined,
   }
   vi.stubGlobal('fetch', vi.fn(async (url: string) => ({
     ok: true,
@@ -40,7 +42,7 @@ function fakeContext(nodes = true) {
 afterEach(() => { vi.unstubAllGlobals() })
 
 describe('browser entry apply()', () => {
-  it('registers dictionaries, the sidebar seat, and forwards openSession to the sessions service', async () => {
+  it('registers dictionaries, the sidebar seat, and opens the session a row names in the main view', async () => {
     const f = fakeContext()
     apply(f.ctx as never)
     expect(inject).toEqual(['slots', 'sessions', 'locale'])
@@ -75,28 +77,39 @@ describe('browser entry apply()', () => {
     expect(f.injectSlot).not.toHaveBeenCalledWith('sidebar.footer.action', expect.any(Function))
   })
 
-  it('says every ten seconds which sessions this page holds open, and nothing when it holds none', async () => {
+  it('says at once, and then every ten seconds, which sessions this page holds open, and nothing when it holds none', async () => {
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
     try {
       const f = fakeContext()
+      const listeners = new Set<() => void>()
       // As the host's own service: what a page holds is read through the service itself.
       Object.assign(f.ctx.sessions, {
         held: { shown: { referenceCount: 2, retainedBy: { mainView: 1, sidebarView: 1 } }, before: { referenceCount: 1, retainedBy: { recentViews: 1 } }, listed: { referenceCount: 0, retainedBy: {} } } as Record<string, unknown>,
-        list: { getSnapshot: () => ({ ids: ['listed', 'before', 'shown'] }) },
+        list: { getSnapshot: () => ({ ids: ['listed', 'before', 'shown'] }), subscribe: (listener: () => void) => { listeners.add(listener); return () => { listeners.delete(listener) } } },
         retainInfo(this: { held: Record<string, unknown> }, id: string) { return { getSnapshot: () => this.held[id] } },
       })
       apply(f.ctx as never)
       await vi.waitFor(() => expect(f.effect).toHaveBeenCalledWith(expect.any(Function), 'a2a-net: sessions open in this page'))
       const said = () => vi.mocked(fetch).mock.calls.filter(([url]) => url === '/__dsh_a2a/open-in-page').map(([, init]) => JSON.parse(String(init?.body)))
+      expect(said()).toEqual([{ sessions: ['shown'] }])
       vi.advanceTimersByTime(20_000)
-      expect(said()).toEqual([{ sessions: ['shown'] }, { sessions: ['shown'] }])
-      ;(f.ctx.sessions as unknown as { held: Record<string, unknown> }).held.shown = { referenceCount: 0, retainedBy: {} }
+      expect(said()).toEqual([{ sessions: ['shown'] }, { sessions: ['shown'] }, { sessions: ['shown'] }])
+      // Another one is opened: it is said at once. The list changing for any other reason says nothing.
+      const held = (f.ctx.sessions as unknown as { held: Record<string, unknown> }).held
+      held.before = { referenceCount: 2, retainedBy: { mainView: 1, recentViews: 1 } }
+      for (const listener of listeners) listener()
+      expect(said().slice(3)).toEqual([{ sessions: ['before', 'shown'] }])
+      held.shown = { referenceCount: 0, retainedBy: {} }
+      for (const listener of listeners) listener()
+      expect(said()).toHaveLength(4)
+      held.before = held.shown
       vi.advanceTimersByTime(20_000)
-      expect(said()).toHaveLength(2)
+      expect(said()).toHaveLength(4)
       // Leaving the page's plugin stops it.
       const at = f.effect.mock.calls.findIndex(([, label]) => label === 'a2a-net: sessions open in this page')
       ;(f.effect.mock.results[at]!.value as () => void)()
       expect(vi.getTimerCount()).toBe(0)
+      expect(listeners.size).toBe(0)
     } finally { vi.useRealTimers() }
   })
 

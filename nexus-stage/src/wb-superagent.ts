@@ -149,7 +149,7 @@ export function releaseWhenText(when: string, ticketTitle: (id: string) => strin
 }
 
 /** A local session the pickers offer (the workbench's /state rows). */
-export interface SaSession { readonly id: string; readonly name?: string; readonly joined?: boolean }
+export interface SaSession { readonly id: string; readonly name?: string; readonly joined?: boolean; readonly live?: boolean }
 
 export interface SuperagentPaneDeps {
   /** POST /__dsh_a2a/superagent. */
@@ -438,7 +438,7 @@ export function createSuperagentPane(deps: SuperagentPaneDeps): SuperagentPane {
     const router = el('select', 'wb-sa-select')
     router.setAttribute('aria-label', '新团队的总工')
     router.appendChild(new Option('选择总工', ''))
-    for (const row of sessions) if (row.joined === true) router.appendChild(new Option(row.name ?? row.id, row.id))
+    for (const row of sessions) if (row.joined === true) router.appendChild(new Option((row.name ?? row.id) + unloaded(row), row.id))
     const confirm = el('button', 'wb-btn wb-btn-primary', '添加')
     confirm.type = 'button'
     confirm.addEventListener('click', () => {
@@ -510,6 +510,8 @@ export function createSuperagentPane(deps: SuperagentPaneDeps): SuperagentPane {
     return false
   }
 
+  /** A router picker lists a joined session that is not loaded too: it can be picked, and is told apart. */
+  const unloaded = (row: SaSession): string => row.live === false ? '（未载入）' : ''
   function sessionName(id: string): string {
     const row = sessions.find(s => s.id === id)
     return row?.name !== undefined && row.name !== '' ? `${row.name}（${shortSessionId(id)}）` : id
@@ -927,7 +929,7 @@ export function createSuperagentPane(deps: SuperagentPaneDeps): SuperagentPane {
     const router = el('select', 'wb-sa-select')
     router.setAttribute('aria-label', '总工')
     router.appendChild(new Option('（不指定）', ''))
-    for (const x of joined) router.appendChild(new Option(sessionName(x.id), x.id, false, x.id === s.router))
+    for (const x of joined) router.appendChild(new Option(sessionName(x.id) + unloaded(x), x.id, false, x.id === s.router))
     if (s.router !== undefined && !joined.some(x => x.id === s.router)) router.appendChild(new Option(`${s.router}（不在线）`, s.router, false, true))
     router.addEventListener('change', mark)
     form.appendChild(label('总工', router))
