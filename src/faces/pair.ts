@@ -236,6 +236,8 @@ export function pairRefusalNext(code: string): string {
       return 'the relay\'s answer, or the card it handed back, could not be read; check that the relay runs a version that offers first contact through a relay, then retry'
     case 'no-offer':
       return 'the relay offers no grant pair for this invite, or not the one given: read its offers again (relay-offers) and propose under one it shows, once the owner has looked at it (a grant the relay\'s owner changed keeps its id under another generation); when it shows none, its owner approves the pair of this host and the peer with approve-pair and the pair face, and the peer\'s address the relay holds must be one the invite lists; a grant id this host already holds is not offered again; a proposal that went out with this invite goes only under its first grant until the invite ends, so when the relay no longer offers that grant, propose with a fresh invite from the peer\'s owner'
+    case 'kept-grant':
+      return 'a proposal that went out with this invite goes again only under the grant it went out under, until the invite ends: propose under that grant while the relay offers it, or else with a fresh invite from the peer\'s owner'
     case 'peer-unsupported':
       return 'the peer does not take a pairing proposal through a relay yet (its card does not declare relayPair); upgrade the peer, or pair directly'
     case 'receipt':
@@ -766,12 +768,14 @@ export function registerPairFaces(webServer: WebServer, d: PairFaceDeps): void {
     const inviteId = inviteIdOf(invite.nonce)
     const kept = relayProposals.get(inviteId)
     // A kept proposal goes again under its own grant only (§6).
-    const offer = kept !== undefined && kept.grantId !== grantId ? undefined : contact.offers.find(fits =>
+    if (kept !== undefined && kept.grantId !== grantId) {
+      refuseControl(res, 409, 'kept-grant', `this invite's proposal went out under ${kept.grantId}, not ${grantId}`)
+      return
+    }
+    const offer = contact.offers.find(fits =>
       fits.fields.grant[0] === grantId && fits.fields.grant[1] === shown.grant && fits.fields.reverse[0] === reverseId && fits.fields.reverse[1] === shown.reverse)
     if (offer === undefined) {
-      refuseControl(res, 409, 'no-offer', kept !== undefined && kept.grantId !== grantId
-        ? `this invite's proposal went out under ${kept.grantId}, not ${grantId}`
-        : `relay ${relay.id} does not offer ${grantId} at generation ${shown.grant} with ${reverseId} at generation ${shown.reverse} for this invite`)
+      refuseControl(res, 409, 'no-offer', `relay ${relay.id} does not offer ${grantId} at generation ${shown.grant} with ${reverseId} at generation ${shown.reverse} for this invite`)
       return
     }
     const targetUrl = offer.fields.targetUrl
