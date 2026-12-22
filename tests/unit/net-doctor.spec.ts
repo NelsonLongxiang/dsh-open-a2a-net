@@ -71,6 +71,16 @@ describe('localFindings', () => {
     expect(localFindings({ ...base, running: running({ peers, originClaimByPeer: { 'http://typo.example:1': 'http://x.example:3' } }) }).map(f => f.code)).toContain('by-peer-not-in-peers')
     expect(localFindings({ ...base, running: running({ peers, originClaimByPeer: { 'http://a.example:1': 'http://x.example:3' } }) }).map(f => f.code)).not.toContain('by-peer-not-in-peers')
   })
+  it('flags a per-peer claim that gives a peer\'s address for ours, except on loopback, where a tunnel may end on the same port at both ends', () => {
+    const a = 'http://a.example:1', b = 'http://b.example:1', self = 'http://self.example:3'
+    const found = (originClaimByPeer: Record<string, string>): string[] => localFindings({ ...base, running: running({ peers: Object.keys(originClaimByPeer), originClaimByPeer }) })
+      .filter(f => f.code === 'by-peer-claims-peer').map(f => f.message)
+    expect(found({ [a]: a, [b]: self })).toEqual([`originClaimByPeer tells ${a} this host is at ${a}, which the table names as a peer. If ${a} refuses us as bad-sig, set our card URL as it reaches us, or remove the entry.`])
+    // The table names a peer by its key, however that is spelled and whatever its own entry holds.
+    expect(found({ [a]: b, [`${b}/`]: '' })).toEqual([expect.stringContaining(`tells ${a} this host is at ${b}`)])
+    expect(found({ [a]: self, [b]: self })).toEqual([])
+    for (const tunnel of ['http://localhost:9', 'http://b.localhost:9', 'http://127.0.0.1:9', 'http://[::1]:9']) expect(found({ [tunnel]: tunnel }), tunnel).toEqual([])
+  })
   it('flags one peer written two ways, not two different peers', () => {
     expect(localFindings({ ...base, running: running({ peers: ['http://a.example:1', 'http://a.example:1/'] }) }).map(f => f.code)).toContain('peer-duplicate-spelling')
     expect(localFindings({ ...base, running: running({ peers: ['http://a.example:1', 'http://b.example:1'] }) }).map(f => f.code)).not.toContain('peer-duplicate-spelling')
@@ -86,11 +96,12 @@ describe('localFindings', () => {
     expect(rows[0]).toMatchObject({ code: 'peer-rejected:bad-sig', about: 'peer-declared-unverified', severity: 'info' })
     expect(rows[0]!.message).toContain('UNVERIFIED')
     expect(rows[0]!.message).toContain(REJECT_HINTS['bad-sig']!)
+    expect(REJECT_HINTS['bad-sig']).toContain('its originClaimByPeer giving this host an address that is not its own')
   })
   it('#1477 C-min O4: a key conflict on the pinned path is a warning about this host', () => {
-    const rows = localFindings({ ...base, running: running(), pairedPinKeyConflict: 2 })
+    const rows = localFindings({ ...base, running: running(), pairedPinKeyConflict: 1 })
     expect(rows).toEqual([expect.objectContaining({ code: 'paired-key-conflict', severity: 'warn', about: 'this-host' })])
-    expect(rows[0]!.message).toContain('2 request(s)')
+    expect(rows[0]!.message).toContain('1 request(s)')
     expect(localFindings({ ...base, running: running(), pairedPinKeyConflict: 0 })).toEqual([])
   })
   it('every refusal code the verifier can give has a hint', () => {

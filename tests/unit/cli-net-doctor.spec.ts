@@ -87,6 +87,12 @@ describe('doctorLines', () => {
     expect(show('x'.repeat(5000)).length).toBeLessThanOrEqual(240)
   })
 
+  it('prints a finding whole, because the advice is at its end, and still cuts one of absurd length', () => {
+    const printed = (message: string): string => doctorLines({ ok: true, rows: [], findings: [{ code: 'c', severity: 'warn', about: 'this-host', message }] }, 'http://h').join('\n')
+    expect(printed(`${'why '.repeat(150)}and what to do`)).toContain('and what to do')
+    expect(printed('x'.repeat(50_000)).length).toBeLessThan(1_500)
+  })
+
   it('#838 S2f: omits pairedHosts and verifiedUnadmitted sections when absent or empty', () => {
     const clean = doctorLines({ ok: true, rows: [], notes: [], findings: [], verifiedUnadmitted: [] }, 'http://h').join('\n')
     expect(clean).not.toContain('paired hosts')
