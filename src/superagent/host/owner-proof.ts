@@ -80,7 +80,7 @@ export function touchesRules(settings: unknown): boolean {
 /** The public Host Connection contract needed here, structurally typed for older optional host dependencies. */
 export interface BrowserOwnerConnection {
   readonly browserPeer: { readonly id: string }
-  admit(request: Pick<IncomingMessage, 'headers'>): { readonly peer: { readonly id: string } } | { readonly rejection: 401 | 403 }
+  admit(request: Pick<IncomingMessage, 'headers'>): { readonly peer: { readonly id: string } } | { readonly rejection: 401 | 403 | 503 }
 }
 
 /** Request-bound, single-use delivery score/skip capabilities. Never accept an agent-supplied {ok:true}. */
@@ -162,7 +162,11 @@ export function needsTeamDelegateProof(request: IncomingMessage): boolean {
     || (request.headers[OWNER_DELEGATE_HEADER] !== undefined && request.headers[ON_BEHALF_OF_HEADER] !== undefined)
 }
 
-const unavailable = (): BrowserOwnerProof => ({ ok: false, status: 503, code: 'owner-auth-unavailable', error: '当前 DSH 的浏览器主人鉴权服务不可用，未执行操作；请升级或恢复宿主鉴权服务后重试。' })
+/**
+ * The Host's owner check could not run. `step` names where it stopped, as a fixed label: never the provider's own
+ * words, which may carry request details. `admit 回了 503` is the host's own answer that an auth provider failed.
+ */
+const unavailable = (step: string): BrowserOwnerProof => ({ ok: false, status: 503, code: 'owner-auth-unavailable', error: `当前 DSH 的浏览器主人鉴权服务不可用（${step}），未执行操作；请升级或恢复宿主鉴权服务后重试。` })
 
 const SESSION_TARGET_RE = /^session-[A-Za-z0-9._-]{1,80}$/
 
@@ -219,23 +223,25 @@ export function browserOwnerProof(connection: unknown, request: Pick<IncomingMes
     return { ok: true }
   }
   try {
-    if (connection === null || typeof connection !== 'object') return unavailable()
+    if (connection === null || typeof connection !== 'object') return unavailable('宿主没有 Connection 服务')
     const host = connection as BrowserOwnerConnection
-    if (typeof host.admit !== 'function' || typeof host.browserPeer?.id !== 'string' || host.browserPeer.id === '') return unavailable()
+    if (typeof host.admit !== 'function' || typeof host.browserPeer?.id !== 'string' || host.browserPeer.id === '') return unavailable('Connection 缺 admit 或 browserPeer')
     const admission = host.admit(request)
-    if (admission === null || typeof admission !== 'object') return unavailable()
+    if (admission === null || typeof admission !== 'object') return unavailable('admit 没有给出结论')
     if ('rejection' in admission) {
-      if (admission.rejection !== 401 && admission.rejection !== 403) return unavailable()
-      if (options.probe !== true) keepRefusal(request, admission.rejection, 'owner-proof', admission.rejection === 401 ? 'no-login' : 'origin-check')
-      return { ok: false, status: admission.rejection, code: 'owner-proof', error: admission.rejection === 401
+      // Read once: an object the host hands back may answer differently on a later read.
+      const rejection = admission.rejection
+      if (rejection !== 401 && rejection !== 403) return unavailable(Number.isInteger(rejection) ? `admit 回了 ${String(rejection)}` : 'admit 回了非整数的码')
+      if (options.probe !== true) keepRefusal(request, rejection, 'owner-proof', rejection === 401 ? 'no-login' : 'origin-check')
+      return { ok: false, status: rejection, code: 'owner-proof', error: rejection === 401
         ? '此请求没有有效的 DSH 浏览器登录，请在当前访问地址重新登录后重试。'
         : '此请求未通过 DSH 的 Host/Origin 来源校验，未执行操作。' }
     }
-    if (typeof admission.peer?.id !== 'string' || admission.peer.id === '') return unavailable()
+    if (typeof admission.peer?.id !== 'string' || admission.peer.id === '') return unavailable('admit 没给出带 id 的 Peer')
     if (admission.peer.id !== host.browserPeer.id) { if (options.probe !== true) keepRefusal(request, 403, 'owner-proof', 'not-browser-peer'); return { ok: false, status: 403, code: 'owner-proof', error: '此操作只允许已登录的 DSH 浏览器主人；API 凭据不能代替浏览器主人确认。' } }
     return options.deferAudit === true ? deferred({ id: null, name: 'browser-owner' }, undefined) : { ok: true }
   } catch {
     // A disposed/unavailable provider must not authorize the write, and its error may contain sensitive request details.
-    return unavailable()
+    return unavailable('鉴权时抛错')
   }
 }
