@@ -374,9 +374,8 @@ describe('#1477 3b-5 slice 4: the owner proposes to a peer with the invite its o
   type Answer = { status: number; body: Record<string, unknown> }
 
   /** The panel, with a relay pairing in force and a revoked one; `clock.at` is the page's time. */
-  async function mount(act: (body: Record<string, unknown>) => Promise<Answer>) {
+  async function mount(act: (body: Record<string, unknown>) => Promise<Answer>, peers = [pairedRow({ id: RELAY, name: 'relay-r', team: 'relay', baseUrl: 'http://10.0.0.9:3080' }), pairedRow({ id: 'pair_00000000000000e1', revokedAt: '2026-12-13T00:00:00.000Z' })]) {
     const clock = { at: NOW }
-    const peers = [pairedRow({ id: RELAY, name: 'relay-r', team: 'relay', baseUrl: 'http://10.0.0.9:3080' }), pairedRow({ id: 'pair_00000000000000e1', revokedAt: '2026-12-13T00:00:00.000Z' })]
     const panel = createHostPairingsPanel({ read: async () => ({ status: 200, body: snapshot({ paired: { ok: true, peers } }) }), act, now: () => clock.at })
     document.body.replaceChildren(panel.root)
     await panel.refresh(); await flush()
@@ -395,8 +394,9 @@ describe('#1477 3b-5 slice 4: the owner proposes to a peer with the invite its o
 
   it('reads relay-offers strictly', () => {
     expect(relayOffersOf(OFFERS)).toEqual({
-      relayPairId: RELAY, peer: { name: `peer-host${XSS}`, team: 'peer' },
+      relayPairId: RELAY, peer: { name: `peer-host${XSS}`, team: 'peer', fingerprint: FP64_PEER },
       offers: [{
+        grantId: 'grant_00000000000000c3',
         grant: { scope: ['direct', 'pair'], notBefore: period[0], expiresAt: period[1], generation: '1' },
         back: { scope: ['direct'], notBefore: period[0], expiresAt: '2027-01-10T00:00:00.000Z', generation: '2' },
         sourceUrl: 'http://10.0.0.1:3080', targetUrl: 'http://10.0.0.2:3080',
@@ -406,7 +406,11 @@ describe('#1477 3b-5 slice 4: the owner proposes to a peer with the invite its o
       null, { ...OFFERS, relayPairId: 'nope' }, { ...OFFERS, offers: 'none' }, { ...OFFERS, peer: { team: 'peer' } },
       { ...OFFERS, offers: [{ ...OFFER, grant: ['grant_00000000000000c3', '1', 'direct', ...period] }] }, { ...OFFERS, offers: [{ ...OFFER, reverse: [] }] },
       { ...OFFERS, offers: [{ ...OFFER, targetUrl: 'javascript:alert(1)' }] }, { ...OFFERS, offers: [{ ...OFFER, sourceUrl: 'http://u:p@10.0.0.1:3080' }] },
+      { ...OFFERS, peer: { ...OFFERS.peer, fingerprint: 'beef' } }, { ...OFFERS, offers: [{ ...OFFER, grant: ['g1', ...OFFER.grant.slice(1)] }] },
+      { ...OFFERS, offers: [{ ...OFFER, grant: [OFFER.grant[0], '01', ...OFFER.grant.slice(2)] }] }, { ...OFFERS, offers: [{ ...OFFER, reverse: [OFFER.reverse[0], 'two', ...OFFER.reverse.slice(2)] }] },
     ]) expect(relayOffersOf(bad)).toBeUndefined()
+    // A card's blank name or team is a card's still, as the host reads it.
+    expect(relayOffersOf({ ...OFFERS, peer: { ...OFFERS.peer, name: '', team: ' ' } })?.peer).toEqual({ name: '', team: ' ', fingerprint: FP64_PEER })
   })
 
   it('holds the peer\'s invite in memory only, proposes directly with it, and forgets it once spent or expired', async () => {
@@ -417,7 +421,8 @@ describe('#1477 3b-5 slice 4: the owner proposes to a peer with the invite its o
     await m.propose()
     expect(m.status()).toBe('请先粘贴并读取对端的一次性邀请')
     // What is not a whole, unexpired invite is not read; the field is cleared either way.
-    for (const bad of ['not json', JSON.stringify({ ...PEER_INVITE, nonce: undefined }), JSON.stringify({ ...PEER_INVITE, expires: NOW })]) {
+    // Nor what the host would refuse: another version, or no address it reads.
+    for (const bad of ['not json', JSON.stringify({ ...PEER_INVITE, nonce: undefined }), JSON.stringify({ ...PEER_INVITE, expires: NOW }), JSON.stringify({ ...PEER_INVITE, v: 2 }), JSON.stringify({ ...PEER_INVITE, addresses: ['javascript:alert(1)'] })]) {
       expect((await m.paste(bad)).value).toBe('')
       expect(m.status()).toBe('读不出对端邀请：请粘贴对端属主给的整段一次性邀请（未过期）')
     }
@@ -427,6 +432,13 @@ describe('#1477 3b-5 slice 4: the owner proposes to a peer with the invite its o
     expect(document.body.innerHTML).not.toContain(PEER_INVITE.nonce)
     expect(m.panel.root.querySelector<HTMLElement>('.wb-host-pair-propose-relay')!.hidden).toBe(true)
     expect(act).not.toHaveBeenCalled()
+    // A paste that does not read leaves no invite behind: the one read before is forgotten too.
+    await m.paste('not json')
+    expect(m.panel.root.querySelector('.wb-host-pair-propose-invite')?.textContent).toBe('')
+    await m.propose()
+    expect(m.status()).toBe('请先粘贴并读取对端的一次性邀请')
+    expect(act).not.toHaveBeenCalled()
+    await m.paste(JSON.stringify(PEER_INVITE))
     await m.propose()
     expect(act.mock.calls).toEqual([[{ action: 'propose', invite: PEER_INVITE }]])
     expect(m.status()).toBe('已向对端提出配对 pair_0000000000000001（立即生效）')
@@ -461,7 +473,8 @@ describe('#1477 3b-5 slice 4: the owner proposes to a peer with the invite its o
     m.panel.root.querySelector<HTMLSelectElement>('.wb-host-pair-propose-relay .wb-host-pair-basis')!.value = 'offline'
     m.panel.root.querySelector<HTMLInputElement>('.wb-host-pair-propose-relay .wb-host-pair-note')!.value = '  电话核对  '
     await m.propose()
-    expect(act.mock.calls[1]).toEqual([{ action: 'propose', invite: PEER_INVITE, relayPairId: RELAY, basis: 'offline', note: '电话核对' }])
+    // The proposal names the grant of the offer shown, the one the owner agreed to.
+    expect(act.mock.calls[1]).toEqual([{ action: 'propose', invite: PEER_INVITE, relayPairId: RELAY, grantId: 'grant_00000000000000c3', basis: 'offline', note: '电话核对' }])
     expect(m.status()).toBe('已经中继提出配对 pair_0000000000000002：对端待接受')
     expect(offer.textContent).toBe('')
     expect(m.panel.root.querySelector<HTMLInputElement>('.wb-host-pair-propose-relay .wb-host-pair-note')!.value).toBe('')
@@ -509,7 +522,69 @@ describe('#1477 3b-5 slice 4: the owner proposes to a peer with the invite its o
     proposed = { status: 200, body: { ok: true, pairId: 'pair_0000000000000003', state: 'proposed', peerState: 'paired' } }
     await m.propose()
     expect(act.mock.calls[6]).toEqual(act.mock.calls[5])
-    expect(act.mock.calls[6]).toEqual([{ action: 'propose', invite: PEER_INVITE, relayPairId: RELAY, basis: 'peer-host-ui' }])
+    expect(act.mock.calls[6]).toEqual([{ action: 'propose', invite: PEER_INVITE, relayPairId: RELAY, grantId: 'grant_00000000000000c3', basis: 'peer-host-ui' }])
     expect(m.status()).toBe('已经中继提出配对 pair_0000000000000003：对端已接受')
+  })
+
+  it('shows an offer only for the relay and invite chosen now, checked against the invite; reads the relay chosen once busy ends; drops it when that relay leaves the routes', async () => {
+    const RELAY2 = 'pair_00000000000000a3'
+    const held: Array<(answer: Answer) => void> = []
+    let hold = false
+    let answerFor = (body: Record<string, unknown>): Answer => ({ status: 200, body: { ...OFFERS, relayPairId: body.relayPairId } })
+    const act = vi.fn(async (body: Record<string, unknown>): Promise<Answer> => hold ? await new Promise<Answer>(resolve => { held.push(resolve) }) : answerFor(body))
+    const peers = [pairedRow({ id: RELAY, name: 'relay-r', team: 'relay', baseUrl: 'http://10.0.0.9:3080' }), pairedRow({ id: RELAY2, name: 'relay-s', team: 'relay', baseUrl: 'http://10.0.0.8:3080' })]
+    const m = await mount(act, peers)
+    const offerText = () => m.panel.root.querySelector('.wb-host-pair-propose-offer')?.textContent ?? ''
+    await m.paste(JSON.stringify(PEER_INVITE))
+    // The answer for a relay left while it was asked is not shown; the relay chosen meanwhile is asked once that ends.
+    hold = true
+    await m.choose(RELAY)
+    await m.choose(RELAY2)
+    hold = false
+    held.shift()!(answerFor({ relayPairId: RELAY }))
+    await flush(); await flush(); await flush()
+    expect(act.mock.calls.map(([body]) => body.relayPairId)).toEqual([RELAY, RELAY2])
+    expect(offerText()).toContain(`中继配对：${RELAY2}`)
+    expect(m.status()).toBe('已读到中继的要约，核对后选依据再提出')
+    // Left for the direct route while asked: the answer is not shown, and the page says so.
+    hold = true
+    await m.choose(RELAY)
+    await m.choose('')
+    hold = false
+    held.shift()!(answerFor({ relayPairId: RELAY }))
+    await flush(); await flush()
+    expect(offerText()).toBe('')
+    expect(m.status()).toBe('路线或邀请已换，先前那次中继的应答不再显示')
+    expect(act).toHaveBeenCalledTimes(3)
+    // A new invite drops the offer shown and asks again with it.
+    await m.choose(RELAY2)
+    expect(offerText()).toContain(`中继配对：${RELAY2}`)
+    const second = { ...PEER_INVITE, nonce: 'NONCE-PEER-SECOND', expires: PEER_INVITE.expires + 60_000 }
+    hold = true
+    await m.paste(JSON.stringify(second))
+    expect(offerText()).toBe('')
+    hold = false
+    held.shift()!(answerFor({ relayPairId: RELAY2 }))
+    await flush(); await flush()
+    expect(act.mock.calls[4]).toEqual([{ action: 'relay-offers', invite: second, relayPairId: RELAY2 }])
+    expect(offerText()).toContain(`中继配对：${RELAY2}`)
+    // An answer naming another relay, a card under another key, or an address the invite does not list is not shown.
+    for (const wrong of [{ relayPairId: RELAY }, { peer: { ...OFFERS.peer, fingerprint: FP64_OWN } }, { offers: [{ ...OFFER, targetUrl: 'http://10.0.0.7:3080' }] }]) {
+      answerFor = body => ({ status: 200, body: { ...OFFERS, relayPairId: body.relayPairId, ...wrong } })
+      await m.choose(''); await m.choose(RELAY2)
+      expect(offerText(), JSON.stringify(wrong)).toBe('')
+      expect(m.status()).toBe('中继的要约格式异常，未显示')
+    }
+    answerFor = body => ({ status: 200, body: { ...OFFERS, relayPairId: body.relayPairId } })
+    await m.choose(''); await m.choose(RELAY2)
+    expect(offerText()).toContain(`中继配对：${RELAY2}`)
+    // The relay chosen is revoked: the next refresh leaves the direct route and drops the offer.
+    peers[1] = pairedRow({ id: RELAY2, name: 'relay-s', team: 'relay', revokedAt: '2026-12-14T11:00:00.000Z' })
+    await m.panel.refresh(); await flush()
+    expect(m.route.value).toBe('')
+    // The direct route is the one selected, not a blank select.
+    expect(m.route.selectedIndex).toBe(0)
+    expect(offerText()).toBe('')
+    expect(m.panel.root.querySelector<HTMLElement>('.wb-host-pair-propose-relay')!.hidden).toBe(true)
   })
 })

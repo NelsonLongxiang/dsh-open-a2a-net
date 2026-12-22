@@ -78,6 +78,7 @@ describe('#1477 3b-5 slice 4: A reads R\'s offers and B\'s card through R', () =
   it('says why there is nothing to read: R refused (404, as an older R does), no answer, an answer that does not read; a pairing not in force or not reviewed asks nothing', async () => {
     const at = (answer: () => Response) => fakeRelay({ [OFFERS]: answer })
     expect(await relayOffersFrom(relayRow(), at(json(404, { ok: false })).deps)).toEqual({ ok: false, reason: 'refused' })
+    expect(await relayOffersFrom(relayRow(), at(json(429, { ok: false })).deps)).toEqual({ ok: false, reason: 'busy' })
     expect(await relayOffersFrom(relayRow(), at(() => { throw new Error('connect ECONNREFUSED') }).deps)).toEqual({ ok: false, reason: 'unreachable', detail: 'connect ECONNREFUSED' })
     for (const answer of [json(500, { ok: false }), json(200, { ok: false, offers: [] }), json(200, { ok: true }), () => new Response('<html>', { status: 200 })]) {
       expect(await relayOffersFrom(relayRow(), at(answer).deps)).toMatchObject({ ok: false, reason: 'answer' })
@@ -120,6 +121,7 @@ describe('#1477 3b-5 slice 4: A reads R\'s offers and B\'s card through R', () =
     expect(await relayCardFrom(relayRow(), offer, INVITE, at(json(200, cardOf(A))).deps)).toEqual({ ok: false, reason: 'card', detail: 'the card\'s key is not the invite\'s' })
     expect(await relayCardFrom(relayRow(), offer, INVITE, at(json(200, cardOf(B, { team: 'gamma' }))).deps)).toEqual({ ok: false, reason: 'answer', detail: 'card bad-signature' })
     expect(await relayCardFrom(relayRow(), offer, INVITE, at(json(404, { ok: false })).deps)).toEqual({ ok: false, reason: 'refused' })
+    expect(await relayCardFrom(relayRow(), offer, INVITE, at(json(429, { ok: false })).deps)).toEqual({ ok: false, reason: 'busy' })
     expect(await relayCardFrom(relayRow(), offer, INVITE, at(json(502, { ok: false, code: 'relay-unreachable' })).deps)).toMatchObject({ ok: false, reason: 'unreachable' })
     expect(await relayCardFrom(relayRow(), offer, INVITE, at(json(500, {})).deps)).toEqual({ ok: false, reason: 'answer', detail: 'HTTP 500' })
   })

@@ -15,6 +15,7 @@ type Json = Record<string, unknown>
 const PAIR_ID_RE = /^pair_[0-9a-f]{16}$/
 const FP8_RE = /^[0-9a-f]{8}$/
 const FP64_RE = /^[0-9a-f]{64}$/
+const GRANT_ID_RE = /^grant_[0-9a-f]{16}$/
 
 export interface HostPairOp {
   readonly op: string
@@ -68,6 +69,8 @@ export interface PendingRelayInfo {
  * it pinned for the relay; the page only reads it to show it.
  */
 export interface RelayOfferView {
+  /** The id of the grant this host to the peer, which a proposal under this offer names. */
+  readonly grantId: string
   /** This host to the peer. */
   readonly grant: PendingRelayGrant
   /** The peer back to this host. */
@@ -82,7 +85,7 @@ export interface RelayOffersView {
   readonly relayPairId: string
   readonly offers: readonly RelayOfferView[]
   /** The peer's card as read through the relay, under the invite's fingerprint. */
-  readonly peer: { readonly name: string; readonly team: string }
+  readonly peer: { readonly name: string; readonly team: string; readonly fingerprint: string }
 }
 
 export interface PairedHostRow {
@@ -157,6 +160,7 @@ const grantText = (grant: PendingRelayGrant): string => `作用面 ${grant.scope
 type GrantCell = [string, string, string[], string, string]
 const grantCell = (cell: unknown): cell is GrantCell => Array.isArray(cell) && cell.length === 5
   && cell.every((value, i) => i === 2 ? Array.isArray(value) && value.every(face => typeof face === 'string') : typeof value === 'string')
+  && /^(0|[1-9][0-9]*)$/.test(cell[1])
 const termsOf = (cell: GrantCell): PendingRelayGrant => ({ scope: cell[2], notBefore: cell[3], expiresAt: cell[4], generation: cell[1] })
 
 /** #1477 3b-5: a pending proposal's relay mark and offer, read for display; undefined when either cannot be read. */
@@ -173,13 +177,15 @@ function pendingRelayOf(raw: unknown): PendingRelayInfo | undefined {
 /** #1477 3b-5 slice 4: what `relay-offers` answers, read for display; undefined when any of it cannot be read. */
 export function relayOffersOf(raw: unknown): RelayOffersView | undefined {
   if (!isRecord(raw) || typeof raw.relayPairId !== 'string' || !PAIR_ID_RE.test(raw.relayPairId) || !Array.isArray(raw.offers) || !isRecord(raw.peer)) return undefined
-  if (!nonEmptyText(raw.peer.name) || !nonEmptyText(raw.peer.team)) return undefined
+  // The card's name and team as the host reads them: any text, blank included (src/card.ts verifyCard checks the type).
+  const { name, team, fingerprint } = raw.peer
+  if (typeof name !== 'string' || name.length > 256 || typeof team !== 'string' || team.length > 256 || typeof fingerprint !== 'string' || !FP64_RE.test(fingerprint)) return undefined
   const offers: RelayOfferView[] = []
   for (const offer of raw.offers) {
-    if (!isRecord(offer) || !grantCell(offer.grant) || !grantCell(offer.reverse) || !safeHttpUrl(offer.sourceUrl) || !safeHttpUrl(offer.targetUrl)) return undefined
-    offers.push({ grant: termsOf(offer.grant), back: termsOf(offer.reverse), sourceUrl: offer.sourceUrl, targetUrl: offer.targetUrl })
+    if (!isRecord(offer) || !grantCell(offer.grant) || !GRANT_ID_RE.test(offer.grant[0]) || !grantCell(offer.reverse) || !safeHttpUrl(offer.sourceUrl) || !safeHttpUrl(offer.targetUrl)) return undefined
+    offers.push({ grantId: offer.grant[0], grant: termsOf(offer.grant), back: termsOf(offer.reverse), sourceUrl: offer.sourceUrl, targetUrl: offer.targetUrl })
   }
-  return { relayPairId: raw.relayPairId, offers, peer: { name: raw.peer.name, team: raw.peer.team } }
+  return { relayPairId: raw.relayPairId, offers, peer: { name, team, fingerprint } }
 }
 
 /**
@@ -317,11 +323,13 @@ export function safeInviteSummaryOf(raw: unknown): SafeInviteSummary | undefined
  */
 export function issuedInviteOf(raw: unknown): IssuedHostInvite | undefined {
   if (!isRecord(raw)) return undefined
-  if (typeof raw.v !== 'number' || !Number.isInteger(raw.v) || raw.v <= 0) return undefined
+  // The one version the host reads (src/faces/pair.ts INVITE_VERSION).
+  if (raw.v !== 1) return undefined
   if (typeof raw.nonce !== 'string' || raw.nonce.trim() === '' || raw.nonce.length > 128) return undefined
   if (typeof raw.fingerprint !== 'string' || !FP64_RE.test(raw.fingerprint)) return undefined
   if (typeof raw.expires !== 'number' || !Number.isSafeInteger(raw.expires) || raw.expires <= 0) return undefined
   const addresses = Array.isArray(raw.addresses) ? raw.addresses.filter(safeHttpUrl) : []
+  if (addresses.length === 0) return undefined
   return {
     v: raw.v,
     nonce: raw.nonce,
@@ -387,7 +395,7 @@ export function createHostPairingsPanel(deps: HostPairingsDeps): HostPairingsPan
   const proposeSection = el('div', 'wb-host-pair-propose')
   const inviteInput = el('input', 'wb-host-pair-invite-input')
   inviteInput.type = 'password'
-  inviteInput.autocomplete = 'off'
+  inviteInput.autocomplete = 'one-time-code'
   inviteInput.placeholder = '粘贴对端属主给的一次性邀请（整段；读取后从输入框清掉，不显示在页面上）'
   const readInviteBtn = el('button', 'wb-sa-btn', '读取对端邀请')
   readInviteBtn.type = 'button'
@@ -403,6 +411,7 @@ export function createHostPairingsPanel(deps: HostPairingsDeps): HostPairingsPan
   }
   const proposeNote = el('input', 'wb-host-pair-note')
   proposeNote.placeholder = '依据细节（可选，如在对端本机界面、何时；不写邀请码）'
+  proposeNote.maxLength = 200
   relayFields.append(proposeBasis, proposeNote)
   const proposeBtn = el('button', 'wb-sa-btn is-primary', '提出配对')
   proposeBtn.type = 'button'
@@ -423,6 +432,8 @@ export function createHostPairingsPanel(deps: HostPairingsDeps): HostPairingsPan
 
   let waitingCount = 0
   let busy = false
+  // A relay's offers asked for while another action was in flight: read once it ends, for the route and invite then.
+  let offersAgain = false
   // Held strictly in closure memory (never written to DOM) so the initiator can copy the full invite
   // (including `nonce` for peer `propose`) without leaking credentials into DOM text/HTML, and so duplicate
   // live invites cannot be minted while one is still active.
@@ -455,6 +466,7 @@ export function createHostPairingsPanel(deps: HostPairingsDeps): HostPairingsPan
       statusLine.textContent = `请求失败：${error instanceof Error ? error.message : String(error)}`
     } finally {
       busy = false
+      if (offersAgain) { offersAgain = false; readOffer() }
     }
   }
 
@@ -505,7 +517,7 @@ export function createHostPairingsPanel(deps: HostPairingsDeps): HostPairingsPan
   // The peer's invite, held in closure memory only (its nonce is a one-time credential) until a proposal with it is made.
   let peerInvite: IssuedHostInvite | undefined
   // The relay and invite the shown offer was read for: through a relay, the owner proposes having seen the offer (§8).
-  let shownOffer: { readonly relayPairId: string; readonly invite: IssuedHostInvite } | undefined
+  let shownOffer: { readonly relayPairId: string; readonly invite: IssuedHostInvite; readonly grantId: string } | undefined
 
   function forgetPeerInvite(): void {
     peerInvite = undefined
@@ -546,18 +558,24 @@ export function createHostPairingsPanel(deps: HostPairingsDeps): HostPairingsPan
   function readOffer(): void {
     const invite = peerInvite, relayPairId = routeSelect.value
     if (invite === undefined || relayPairId === '') return
+    if (busy) { offersAgain = true; return }
     void runAction({ action: 'relay-offers', invite, relayPairId }, body => {
-      if (peerInvite !== invite || routeSelect.value !== relayPairId) return
+      // Asked for another route or invite: not shown; the relay chosen since, if any, is read when this action ends.
+      if (peerInvite !== invite || routeSelect.value !== relayPairId) {
+        statusLine.textContent = '路线或邀请已换，先前那次中继的应答不再显示'
+        return
+      }
       const view = relayOffersOf(body)
       const first = view?.offers[0]
-      if (view === undefined || first === undefined || view.relayPairId !== relayPairId) {
+      // What the page says of the card and the address, it checks itself against the invite.
+      if (view === undefined || first === undefined || view.relayPairId !== relayPairId || view.peer.fingerprint !== invite.fingerprint || !invite.addresses.includes(first.targetUrl)) {
         statusLine.textContent = '中继的要约格式异常，未显示'
         return
       }
-      shownOffer = { relayPairId, invite }
+      shownOffer = { relayPairId, invite, grantId: first.grantId }
       offerBox.replaceChildren(
         el('div', 'wb-host-pair-offer', `中继配对：${relayPairId} · 本机到对端：${grantText(first.grant)} · 对端到本机：${grantText(first.back)} · 中继认得的本机地址：${first.sourceUrl} · 对端地址：${first.targetUrl}`),
-        el('div', 'wb-host-pair-meta', `对端名片（经中继读到，公钥指纹与邀请相符）：${view.peer.name}（${view.peer.team}）`),
+        el('div', 'wb-host-pair-meta', `对端名片（经中继读到，公钥指纹与邀请相符）：${view.peer.name.trim() === '' ? '（未命名）' : view.peer.name}（${view.peer.team.trim() === '' ? '—' : view.peer.team}）`),
         ...(view.offers.length > 1 ? [el('div', 'wb-sa-hint', `中继给了 ${String(view.offers.length)} 条要约，提出时用上面这一条`)] : []),
       )
       statusLine.textContent = '已读到中继的要约，核对后选依据再提出'
@@ -571,6 +589,7 @@ export function createHostPairingsPanel(deps: HostPairingsDeps): HostPairingsPan
     try { parsed = JSON.parse(text) } catch { parsed = undefined }
     const invite = issuedInviteOf(parsed)
     if (invite === undefined || invite.expires <= now()) {
+      forgetPeerInvite()
       statusLine.textContent = '读不出对端邀请：请粘贴对端属主给的整段一次性邀请（未过期）'
       return
     }
@@ -608,7 +627,7 @@ export function createHostPairingsPanel(deps: HostPairingsDeps): HostPairingsPan
     }
     const note = proposeNote.value.trim()
     // A refusal keeps the invite: proposing again sends the same proposal through the same grant (§6).
-    void runAction({ action: 'propose', invite, relayPairId, basis: proposeBasis.value, ...(note !== '' ? { note } : {}) }, body => {
+    void runAction({ action: 'propose', invite, relayPairId, grantId: shownOffer.grantId, basis: proposeBasis.value, ...(note !== '' ? { note } : {}) }, body => {
       forgetPeerInvite()
       statusLine.textContent = `已经中继提出配对 ${pairIdOf(body)}：${body.peerState === 'paired' ? '对端已接受' : '对端待接受'}`
     })

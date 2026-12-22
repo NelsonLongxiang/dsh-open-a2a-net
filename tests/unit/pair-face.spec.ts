@@ -11,7 +11,7 @@ import { Readable } from 'node:stream'
 import { afterEach, describe, expect, it } from 'vitest'
 import { canvasOwnerFingerprint } from '../../src/canvas-id.ts'
 import { encodePublicKey, signCard, verifyCard } from '../../src/card.ts'
-import { pairOpsScopeRefusal, pairRefusalNext, registerPairFaces, type PairFaceDeps } from '../../src/faces/pair.ts'
+import { pairOpsScopeRefusal, pairRefusalNext, registerPairFaces, RELAY_PROPOSALS_MAX, type PairFaceDeps } from '../../src/faces/pair.ts'
 import { PAIR_TTL_MAX_MS, PAIR_VERSION, PAIR_WIRE_MAX, signPairBlueprint, verifyPairBlueprint, type PairBlueprint, type PairOpInput, type SignedPairBlueprint } from '../../src/pair-blueprint.ts'
 import { hostKeyFingerprint, PAIR_RATE_PER_SOURCE, PENDING_PER_SOURCE_MAX, PENDING_TTL_MS, type PairInvite } from '../../src/pair-intake.ts'
 import { pairingIn } from '../../src/faces/relay-grant.ts'
@@ -155,8 +155,9 @@ function makeHost(opts: {
       if (opts.peerRouter !== undefined) return await opts.peerRouter(url, init)
       throw new Error(`unexpected peerFetch to ${url}`)
     }) as typeof globalThis.fetch,
-    // What this host would sign, named so a fake peer can tell what it was signed for.
-    originClaim: target => ({ 'X-Test-Claim': `${target.method} ${target.url}` }),
+    // What this host would sign, named so a fake peer can tell what it was signed for. As on a host, where announce sets the
+    // claim's anchor and the published card together (src/index.ts), a host given a card signs nothing while it has none.
+    originClaim: target => opts.ownCard !== undefined && opts.ownCard() === undefined ? {} : { 'X-Test-Claim': `${target.method} ${target.url}` },
     ownCard: opts.ownCard ?? (() => undefined),
     logger: { info: m => logs.push(`INFO:${m}`), warn: m => logs.push(`WARN:${m}`) },
     now: opts.now,
@@ -1062,9 +1063,10 @@ describe('#1477 3b-5 slice 4 pair faces — what A reads before proposing throug
     const seen: string[] = []
     const own: { card?: A2aPeerCard } = {}
     const audit: Array<Record<string, unknown>> = []
+    const clock = { t: NOW }
     configureOwnerDelegates({ check: () => undefined as never, audit: (who, _request, extra) => { audit.push({ who: who.name, ...extra }); return true } })
     const hostA = makeHost({
-      team: 'alpha', baseUrl: A_URL, now: () => NOW, ownCard: () => own.card,
+      team: 'alpha', baseUrl: A_URL, now: () => clock.t, ownCard: () => own.card,
       peerRouter: async (url, init) => {
         seen.push(`${init?.method ?? ''} ${url} [${(init?.headers as Record<string, string>)['X-Test-Claim'] ?? ''}]`)
         const route = routes[url]
@@ -1090,7 +1092,7 @@ describe('#1477 3b-5 slice 4 pair faces — what A reads before proposing throug
     const ask = async (over: Record<string, unknown> = {}) =>
       await hostA.call('/__dsh_a2a/pair', 'POST', { action: 'relay-offers', invite, relayPairId: RELAY_PAIR, ...over }, { headers: ownerHeaders })
     const propose = async (over: Record<string, unknown> = {}) =>
-      await hostA.call('/__dsh_a2a/pair', 'POST', { action: 'propose', invite, relayPairId: RELAY_PAIR, basis: 'peer-host-ui', ...over }, { headers: ownerHeaders })
+      await hostA.call('/__dsh_a2a/pair', 'POST', { action: 'propose', invite, relayPairId: RELAY_PAIR, basis: 'peer-host-ui', grantId: GRANT, ...over }, { headers: ownerHeaders })
     /** R handing A's proposal to B, and B's signed receipt for what it read; `sent` keeps each body. */
     const sent: string[] = []
     const receipt = (over: {
@@ -1104,7 +1106,7 @@ describe('#1477 3b-5 slice 4 pair faces — what A reads before proposing throug
       const said = { pairId: proposal.blueprint.pairId, inviteId: proposal.invite.id, sourceKeyFp: hostA.fingerprint, targetKeyFp: hostB.fingerprint, state: 'pending' as 'pending' | 'paired', ts: String(NOW), ...over.signed }
       return new Response(JSON.stringify({ ok: true, ...said, ack: signPairPending(said, over.key ?? hostB.key), ...over.says }), { status: 200 })
     }
-    return { relay, routes, seen, own, audit, hostA, hostB, book, invite, fields, json, ask, propose, sent, receipt }
+    return { relay, routes, seen, own, audit, clock, hostA, hostB, book, invite, fields, json, ask, propose, sent, receipt }
   }
 
   it('shows the offers of a relay A is paired with that fit the invite, and B\'s card read through it under the invite\'s key', async () => {
@@ -1131,6 +1133,11 @@ describe('#1477 3b-5 slice 4 pair faces — what A reads before proposing throug
     await refused({ invite: { ...s.invite, expires: NOW - 1 } }, 400, 'invite')
     const own = (await s.hostA.call('/__dsh_a2a/pair', 'POST', { action: 'invite' }, { headers: ownerHeaders })).body.invite as PairInvite
     await refused({ invite: own }, 400, 'self-pair')
+    // A signs what it asks R under the card it publishes: with none, it asks R nothing and says what is its own to set.
+    const card = s.own.card
+    delete s.own.card
+    await refused({}, 503, 'own-card')
+    s.own.card = card
     expect(s.seen).toEqual([])
 
     s.routes[OFFERS] = s.json(404, { ok: false })
@@ -1139,6 +1146,8 @@ describe('#1477 3b-5 slice 4 pair faces — what A reads before proposing throug
     await refused({}, 502, 'relay-unreachable')
     s.routes[OFFERS] = s.json(200, { ok: true })
     await refused({}, 502, 'relay-answer')
+    s.routes[OFFERS] = s.json(429, { ok: false })
+    await refused({}, 429, 'rate-limited')
     // An offer for another target, or signed under another key than the one A pinned for R, does not fit.
     s.routes[OFFERS] = s.json(200, { ok: true, offers: [signRelayOffer({ ...s.fields, targetKeyFp: s.hostA.fingerprint }, s.relay.privateKey), signRelayOffer(s.fields, s.hostB.key)] })
     await refused({}, 409, 'no-offer')
@@ -1148,6 +1157,8 @@ describe('#1477 3b-5 slice 4 pair faces — what A reads before proposing throug
     await refused({}, 409, 'key-mismatch')
     s.routes[CARD] = s.json(502, { ok: false, code: 'relay-unreachable' })
     await refused({}, 502, 'relay-unreachable')
+    s.routes[CARD] = s.json(429, { ok: false })
+    await refused({}, 429, 'rate-limited')
     s.routes[CARD] = s.json(200, cardOf(s.hostB))
     expect((await s.ask()).status).toBe(200)
 
@@ -1222,16 +1233,22 @@ describe('#1477 3b-5 slice 4 pair faces — what A reads before proposing throug
     await refused({ basis: 'pairing-confirmation' }, 400, 'review-basis')
     await refused({ basis: undefined }, 400, 'review-basis')
     await refused({ note: 'x'.repeat(10_000) }, 400, 'review-note')
+    await refused({ grantId: undefined }, 400, 'grant')
+    await refused({ grantId: 'grant' }, 400, 'grant')
     await refused({ relayPairId: 'pair_00000000000000ff' }, 404, 'unknown')
     const card = s.own.card
     delete s.own.card
     await refused({}, 503, 'own-card')
+    expect(s.seen).toEqual([])
     s.own.card = signCard({ name: 'x'.repeat(PAIR_WIRE_MAX), session: 'sess-alpha', team: 'alpha', expiresAt: NOW + 86_400_000 }, s.hostA.key)
     await refused({}, 413, 'card-too-large')
     s.own.card = card
     s.routes[OFFERS] = s.json(200, { ok: true, offers: [signRelayOffer({ ...s.fields, sourceUrl: 'http://elsewhere.test:5' }, s.relay.privateKey)] })
     await refused({}, 409, 'address')
+    expect(pairRefusalNext('address')).toContain('through a relay, the address the relay holds for this host')
     s.routes[OFFERS] = s.json(200, { ok: true, offers: [signRelayOffer(s.fields, s.relay.privateKey)] })
+    // Only under the grant of the offer the owner agreed to.
+    await refused({ grantId: 'grant_00000000000000ee' }, 409, 'no-offer')
     expect(s.sent).toEqual([])
 
     // R's answers, and receipts that are not B's for this proposal.
@@ -1249,6 +1266,8 @@ describe('#1477 3b-5 slice 4 pair faces — what A reads before proposing throug
       { signed: { ts: String(NOW + 6 * 60_000) } }, { signed: { ts: 'soon' } }, { says: { ok: false } }, { says: { state: 'held' } },
     ]) {
       s.routes[PAIR] = s.receipt(over)
+      // Time moves on between the tries: what goes again is the proposal kept, not one built anew.
+      s.clock.t += 1_000
       await refused({}, 502, 'receipt')
     }
     expect(s.book.list()!.map(row => row.id)).toEqual([RELAY_PAIR])
@@ -1263,8 +1282,11 @@ describe('#1477 3b-5 slice 4 pair faces — what A reads before proposing throug
     s.routes[OFFERS] = s.json(200, { ok: true, offers: [another] })
     s.routes[`${R_URL}/a2a/relay/grant_00000000000000e5/card`] = s.json(200, cardOf(s.hostB))
     await refused({}, 409, 'no-offer')
+    expect(pairRefusalNext('no-offer')).toContain('propose with a fresh invite from the peer\'s owner')
     s.routes[OFFERS] = s.json(200, { ok: true, offers: [another, signRelayOffer(s.fields, s.relay.privateKey)] })
     s.routes[PAIR] = s.receipt({ signed: { ts: String(NOW + 4 * 60_000) } })
+    // The proposal kept went out under GRANT: another grant the relay offers is no way for it.
+    await refused({ grantId: 'grant_00000000000000e5' }, 409, 'no-offer')
     expect(await s.propose()).toMatchObject({ status: 200, body: { ok: true, pairId: kept.blueprint.pairId, peerState: 'pending' } })
     expect(new Set(s.sent).size).toBe(1)
     // Its grants are held now, so the relay offers nothing more for this invite.
@@ -1281,6 +1303,7 @@ describe('#1477 3b-5 slice 4 pair faces — what A reads before proposing throug
     expect(await s.propose()).toMatchObject({ status: 503, body: { ok: false, code: 'relay-grants', error: 'relay grants refused: audit', next: pairRefusalNext('relay-grants') } })
     expect(s.book.list()!.map(row => row.id)).toEqual([RELAY_PAIR])
     expect(existsSync(join(s.hostA.dir, 'relay-grants.json'))).toBe(false)
+    for (const code of ['relay-grants', 'relay-grants-unwithdrawn']) expect(pairRefusalNext(code), code).toContain('propose again with the same invite on the host that proposed')
     const pairId = (JSON.parse(s.sent[0]) as { blueprint: { pairId: string } }).blueprint.pairId
 
     // The audit refuses once the pairing is written, and the books' directory turns read-only, so the withdrawal fails too.
@@ -1304,5 +1327,32 @@ describe('#1477 3b-5 slice 4 pair faces — what A reads before proposing throug
     expect(await s.propose()).toMatchObject({ status: 200, body: { ok: true, pairId, state: 'proposed', peerState: 'paired' } })
     expect(new Set(s.sent).size).toBe(1)
     expect(s.book.list()!.map(row => row.id)).toEqual([RELAY_PAIR, pairId])
+  })
+
+  it('keeps a proposal until its invite ends, and at most RELAY_PROPOSALS_MAX of them, dropping the oldest first', async () => {
+    const s = await setUp()
+    s.routes[PAIR] = (init?: RequestInit) => { s.sent.push(String(init?.body)); return new Response(JSON.stringify({ ok: false }), { status: 502 }) }
+    let n = 0
+    const inviteUntil = (expires: number): PairInvite => ({ ...s.invite, nonce: `nonce-${String(++n).padStart(6, '0')}`, expires })
+    const sentWith = async (invite: PairInvite): Promise<string> => {
+      expect(await s.propose({ invite })).toMatchObject({ status: 502, body: { ok: false, code: 'relay-unreachable' } })
+      return s.sent[s.sent.length - 1]!
+    }
+    const long = inviteUntil(NOW + 15 * 60_000)
+    const first = await sentWith(long)
+    // The other proposals kept go with invites that end within a minute.
+    for (let i = 1; i < RELAY_PROPOSALS_MAX; i++) await sentWith(inviteUntil(NOW + 60_000))
+    expect(await sentWith(long)).toBe(first)
+    // Once those invites end, their proposals leave first: the next one does not push out the oldest kept.
+    s.clock.t = NOW + 2 * 60_000
+    await sentWith(inviteUntil(NOW + 15 * 60_000))
+    expect(await sentWith(long)).toBe(first)
+    // With the most kept, a new proposal pushes out the oldest; proposing with its invite again builds it anew.
+    for (let i = 2; i < RELAY_PROPOSALS_MAX; i++) await sentWith(inviteUntil(NOW + 15 * 60_000))
+    expect(await sentWith(long)).toBe(first)
+    await sentWith(inviteUntil(NOW + 15 * 60_000))
+    const anew = await sentWith(long)
+    expect(anew).not.toBe(first)
+    expect((JSON.parse(anew) as { blueprint: { pairId: string } }).blueprint.pairId).not.toBe((JSON.parse(first) as { blueprint: { pairId: string } }).blueprint.pairId)
   })
 })
