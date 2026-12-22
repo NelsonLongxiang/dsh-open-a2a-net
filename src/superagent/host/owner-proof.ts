@@ -3,7 +3,8 @@
  *
  * A browser login is bound to its original authority. Replaying just its Cookie header to a loopback URL rejects valid
  * domain/forwarded-port logins. Let Host Connection admit the unchanged incoming request instead: it owns Host/Origin,
- * cookie lifetime and credential checks. Only its browser-owner Peer may perform these operations, never an API Peer.
+ * cookie lifetime and credential checks. Only its browser-owner Peer may perform these operations, never an API Peer:
+ * the one Peer DSH 0.2.2 gives every browser login, or, since DSH 0.3.0 (#1450), a Peer in the host's device directory.
  * Missing/older Connection services fail closed; no HTTP probe, API-key or unauthenticated-host fallback is used.
  * @module @nelsonlongxiang/dsh-open-a2a-net/superagent/host/owner-proof
  */
@@ -29,6 +30,21 @@ let refusals: Pick<OwnerRefusalAudit, 'record'> | undefined
  * @param trace - the trace, or undefined to keep none.
  */
 export function configureOwnerRefusalAudit(trace: Pick<OwnerRefusalAudit, 'record'> | undefined): void { refusals = trace }
+
+/** The host's sign-in since DSH 0.3.0 (#1450). */
+export interface OwnerHost {
+  /** The host's Connection, as a caller has it who asked for its sign-in service: `admit` throws for any other. */
+  readonly connection: unknown
+  /** Whether the host's device directory has this Peer. Each browser login has a Peer of its own there; an API client's is not in it. */
+  readonly signedIn: (peer: object) => boolean
+}
+let ownerHost: OwnerHost | undefined
+
+/**
+ * Install the host's sign-in.
+ * @param host - what the host offers, or undefined where it has one Peer for every browser login (DSH 0.2.2).
+ */
+export function configureOwnerHost(host: OwnerHost | undefined): void { ownerHost = host }
 
 /** Keep one refusal of the owner surface. 401 and 403 only; a failure to keep it never changes the refusal. */
 function keepRefusal(request: Pick<IncomingMessage, 'headers'> & Partial<Pick<IncomingMessage, 'method' | 'url'>>, status: number, code: string, reason?: string): void {
@@ -164,7 +180,8 @@ export function needsTeamDelegateProof(request: IncomingMessage): boolean {
 
 /**
  * The Host's owner check could not run. `step` names where it stopped, as a fixed label: never the provider's own
- * words, which may carry request details. `admit 回了 503` is the host's own answer that an auth provider failed.
+ * words, which may carry request details. `admit 回了 503` is the host's own answer that an auth provider failed; the
+ * host logs what the provider threw.
  */
 const unavailable = (step: string): BrowserOwnerProof => ({ ok: false, status: 503, code: 'owner-auth-unavailable', error: `当前 DSH 的浏览器主人鉴权服务不可用（${step}），未执行操作；请升级或恢复宿主鉴权服务后重试。` })
 
@@ -223,8 +240,9 @@ export function browserOwnerProof(connection: unknown, request: Pick<IncomingMes
     return { ok: true }
   }
   try {
-    if (connection === null || typeof connection !== 'object') return unavailable('宿主没有 Connection 服务')
-    const host = connection as BrowserOwnerConnection
+    const found = ownerHost?.connection ?? connection
+    if (found === null || typeof found !== 'object') return unavailable('宿主没有 Connection 服务')
+    const host = found as BrowserOwnerConnection
     if (typeof host.admit !== 'function' || typeof host.browserPeer?.id !== 'string' || host.browserPeer.id === '') return unavailable('Connection 缺 admit 或 browserPeer')
     const admission = host.admit(request)
     if (admission === null || typeof admission !== 'object') return unavailable('admit 没有给出结论')
@@ -238,7 +256,7 @@ export function browserOwnerProof(connection: unknown, request: Pick<IncomingMes
         : '此请求未通过 DSH 的 Host/Origin 来源校验，未执行操作。' }
     }
     if (typeof admission.peer?.id !== 'string' || admission.peer.id === '') return unavailable('admit 没给出带 id 的 Peer')
-    if (admission.peer.id !== host.browserPeer.id) { if (options.probe !== true) keepRefusal(request, 403, 'owner-proof', 'not-browser-peer'); return { ok: false, status: 403, code: 'owner-proof', error: '此操作只允许已登录的 DSH 浏览器主人；API 凭据不能代替浏览器主人确认。' } }
+    if (admission.peer.id !== host.browserPeer.id && ownerHost?.signedIn(admission.peer) !== true) { if (options.probe !== true) keepRefusal(request, 403, 'owner-proof', 'not-browser-peer'); return { ok: false, status: 403, code: 'owner-proof', error: '此操作只允许已登录的 DSH 浏览器主人；API 凭据不能代替浏览器主人确认。' } }
     return options.deferAudit === true ? deferred({ id: null, name: 'browser-owner' }, undefined) : { ok: true }
   } catch {
     // A disposed/unavailable provider must not authorize the write, and its error may contain sensitive request details.

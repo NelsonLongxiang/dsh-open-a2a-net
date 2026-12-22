@@ -191,7 +191,7 @@ import { TeamMcpTools } from './superagent/host/team-mcp-tools.ts'
 import { missingReceiptReturn, sameReceiptReturn } from './receipt-return-guard.ts'
 import { createProviderCacheUsageTracker, registerTeamRolePrompt, teamRoleResidentProbe, type TeamRolePromptResolver } from './superagent/host/team-role-prompt.ts'
 import { sessionEventAt, sessionEventCount, sessionEventsView, type IndexedEvents, type SessionEventSource } from './session-events.ts'
-import { browserOwnerProof, configureOwnerDelegates, configureOwnerRefusalAudit, keepControlRefusal, scopedOwnerControl, touchesRules } from './superagent/host/owner-proof.ts'
+import { browserOwnerProof, configureOwnerDelegates, configureOwnerHost, configureOwnerRefusalAudit, keepControlRefusal, scopedOwnerControl, touchesRules } from './superagent/host/owner-proof.ts'
 import { OwnerRefusalAudit } from './superagent/host/owner-refusal-audit.ts'
 import { createOwnerDelegateVerifier } from './superagent/host/owner-delegate-verifier.ts'
 import { OwnerDelegates, readOwnerDelegateAudit } from './superagent/host/owner-delegate.ts'
@@ -827,6 +827,12 @@ export function apply(ctx: Context, bootConfig: Config): void {
   configureOwnerDelegates(ownerDelegates)
   // #1213: the owner surface's 401/403 refusals, kept apart from the accepted-use audit above.
   configureOwnerRefusalAudit(new OwnerRefusalAudit(join(home, 'a2a', 'owner-refusals-audit.jsonl')))
+  // #1450: a host before DSH 0.3.0 does not have the second service, and this never runs.
+  ctx.inject(['connection', 'connection.authentication'] as never, signIn => {
+    const devices = (): { lookup(peer: object): unknown } | undefined => signIn.get('deviceHub' as never)
+    configureOwnerHost({ connection: signIn.get('connection'), signedIn: peer => devices()?.lookup(peer) !== undefined })
+    return () => { configureOwnerHost(undefined) }
+  })
   const toolCallCounts = new ToolCallCounts(join(home, 'a2a', 'tool-call-counts.json'), Date.now, message => logger.warn(message))
   ctx.on('tools/pre-execute', (exec, next) => {
     toolCallCounts.note(exec.name)
