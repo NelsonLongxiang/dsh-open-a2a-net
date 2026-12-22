@@ -278,7 +278,7 @@ review: {
 ## 10. 双向体检经 R
 
 - `POST /a2a/relay/<grantId>/check` 转到 B 的 `/a2a/link-check`，作用面 `check`；R 先核 B 的名片声明 `relayCheck`（第 2 节）。其余与 `direct` 同法，正文上限是 B 的体检入口的 4 KiB（`LINK_CHECK_BODY_MAX`），不带要约。
-- 发起一侧（第 5b 片）：本机对对端有含 `check` 的 sender 授权时，体检经 R 走这个入口（`src/index.ts` 的 `linkCheckPeer`，`relayRouteFor` 按作用面 `check` 取路），没有就照旧直连配对行的 `baseUrl`。配对面的 `link-check` 动作、体检页的 `?peer=` 和 B 的回程都经它。经中继不带 `X-API-Key`（R 凭 A 的签名收，B 凭授权收），时限是中继发送的 20 秒。R 回 409 读作 `unsupported`（B 的名片不声明 `relayCheck`），回 502 读作 `unreachable`；别的拒绝读作 `refused`，并注明可能是 R 拒的，也可能是 B 拒的。
+- 发起一侧（第 5b 片）：本机对对端有含 `check` 的 sender 授权时，体检经 R 走这个入口（`src/index.ts` 的 `linkCheckPeer`，`relayRouteFor` 按作用面 `check` 取路），没有就照旧直连配对行的 `baseUrl`。配对面的 `link-check` 动作、体检页的 `?peer=` 和 B 的回程都经它。经中继不带 `X-API-Key`（R 凭 A 的签名收，B 凭授权收）；直连时本机自己的钥匙只给本机对端列表里的主机，经中继得来的配对不在列表里，只带它的链路钥匙，没有就不带（#1618 评审），时限是中继发送的 20 秒。R 回 409 读作 `unsupported`（R 手上或取到的 B 的名片不声明 `relayCheck`，读不到名片也在内，见 [1477-relay-forward.md](1477-relay-forward.md) 第 7 条；说明里两种都写），回 502 读作 `unreachable`；别的拒绝读作 `refused`，并注明可能是 R 拒的，也可能是 B 拒的。
 - B 的体检入口收经中继的请求，核对与 `direct` 相同：本跳、receiver 记录、A 走钉选的签名。经中继时：
   - 不要 `X-API-Key`；
   - 调用方不必在 `config.peers` 里。今天的入口要求 `x-a2a-caller-url` 是本机的对端（`src/faces/net-doctor.ts` 的 `peerConfigured`），经中继改由授权和 receiver 记录把关；

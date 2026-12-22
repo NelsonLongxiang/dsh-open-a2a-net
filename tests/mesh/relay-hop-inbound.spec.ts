@@ -19,13 +19,15 @@ import { bootNode, MockGuiConnection, mockGuiLogin } from './harness.ts'
 /** A paired host that answers every request with 503, so its card can never be read; the reads are counted. */
 async function unreachableHost() {
   const cardReads: string[] = []
+  const signed: Array<{ readonly url: string; readonly key: string | undefined }> = []
   const server = createServer((req, res) => {
     if (req.headers['x-a2a-caller'] === undefined) cardReads.push(req.url ?? '')
+    else signed.push({ url: req.url ?? '', key: req.headers['x-api-key'] as string | undefined })
     res.writeHead(503).end()
   })
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
   const url = `http://127.0.0.1:${String((server.address() as { port: number }).port)}`
-  return { url, cardReads, close: () => new Promise<void>(resolve => server.close(() => resolve())) }
+  return { url, cardReads, signed, close: () => new Promise<void>(resolve => server.close(() => resolve())) }
 }
 
 const A_PAIR = 'pair_00000000000000a1'
@@ -141,6 +143,8 @@ describe('#1477 3b-3b-ii-b: B passes the proofs of a request that came through a
       // The way back goes as B sends any check (slice 5b): B holds no sender grant open to check for A, so it goes straight,
       // and A, here a host that answers 503 to everything, refuses it.
       expect(answer.reverse).toMatchObject({ status: 'refused', httpStatus: 503, via: 'direct' })
+      // A is in no peer list here, so B's own key does not go with it (#1618 review).
+      expect(alpha.signed).toEqual([{ url: '/a2a/link-check', key: undefined }])
       const state = await (await fetch(`${b.baseUrl}/__dsh_a2a/state`, { headers: { 'X-API-Key': 'b-only' } })).json() as Record<string, any>
       expect([state.relayHopTaken, state.relayCheckTaken, state.relayHopRefused]).toEqual([1, 1, {}])
 

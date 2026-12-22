@@ -35,14 +35,15 @@ export function relayRouteFor(baseUrl: string, books: { readonly grants: RelayGr
 
 /**
  * #1477 3b-5 slice 5b: what a link check sent through a relay reads as when the answer is neither 200 nor 429
- * (docs/design/1477-relay-first-contact.md §10). The relay answers 409 when the peer's card does not declare
- * `relayCheck`, and 502 when it could not reach the peer or read its card; a 404 is the relay's refusal or the peer's,
- * both opaque. The peer's own answers come back as it gave them.
+ * (docs/design/1477-relay-first-contact.md §10). The relay answers 409 when the card it holds or fetches for the peer
+ * does not declare `relayCheck`, a card it could not read included (docs/design/1477-relay-forward.md item 7), and 502
+ * when it could not reach the peer; a 404 is the relay's refusal or the peer's, both opaque. The peer's own answers
+ * come back as it gave them.
  * @param status the HTTP status of the answer
  * @returns the check's result, without the peer
  */
 export function relayedCheckOutcome(status: number): Record<string, unknown> {
-  if (status === 409) return { status: 'unsupported', httpStatus: 409, reason: 'relay-capability-missing', note: 'The peer does not take a check through a relay yet: its card does not declare relayCheck. Upgrade the peer.' }
+  if (status === 409) return { status: 'unsupported', httpStatus: 409, reason: 'relay-capability-missing', note: 'The relay could not confirm that the peer takes a check through it: the peer\'s card does not declare relayCheck (upgrade the peer), or the relay could not read the card (see whether the peer is up).' }
   if (status === 502) return { status: 'unreachable', httpStatus: 502, error: 'the relay could not reach the peer or read its card' }
   return { status: 'refused', httpStatus: status, note: 'Through a relay a refusal is the relay\'s or the peer\'s, and never says why: the relay holds no grant for this host and the peer under that id, or the peer has confirmed none open to check, or it does not pin this host\'s key or the relay\'s. Read the relay\'s and the peer\'s own doctor.' }
 }

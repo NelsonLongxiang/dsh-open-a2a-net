@@ -13,6 +13,7 @@
  *   1. limit by source address;   2. static key check (apiKey, or the link key for the declared caller origin);
  *   3. the declared caller URL must already be one of this host's peers;   4. only then verify the claim (body-bound) and
  *   run the full peer key gate.
+ * A check with the relay headers takes steps 2 to 4 as one: the relayed claim under a grant open to check (#1477 3b-5).
  * The answer holds only facts about the verified caller. It never carries this host's socket address (NAT/forwarding would
  * leak an inner one), peer list, other peers' configuration, member rosters, or any credential.
  * @module @nelsonlongxiang/dsh-open-a2a-net/faces/net-doctor
@@ -177,7 +178,8 @@ export function registerNetDoctorFaces(webServer: WebServer, d: NetDoctorFaceDep
           callerUrl: claim.callerUrl,
           // Through a relay the caller is in no peer list here: the grant admitted it.
           ...(relay === undefined ? { inPeers: true } : {}),
-          // The Host header is the address the caller dialled, through a relay the relay's; it is not this host's socket address.
+          // The Host header is the address the caller dialled, through a relay the one the relay dialled; it is not this host's
+          // socket address.
           dialledHost: String(req.headers.host ?? ''),
           audienceMisses: d.boundMisses().filter(row => row.caller === claim.caller).map(row => ({ audience: row.audience, count: row.count, lastAt: row.lastAt })),
           pinnedCliHomes: d.pinnedCliHomes().filter(([handle]) => mine(handle)).map(([handle, home]) => ({ handle, home })),

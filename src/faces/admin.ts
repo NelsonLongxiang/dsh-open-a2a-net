@@ -181,7 +181,7 @@ export interface AdminFaceDeps extends Pick<CanvasNotifyDeps, 'verifyOriginClaim
   readonly pairedPinCounts?: { readonly verified: number; readonly keyConflict: number; readonly revokedRefused: number }
   /** #1477 3b-3a: results taken in on /a2a/relay-result. */
   readonly relayResultCounts?: Readonly<RelayResultCounts>
-  /** #1477 3b-3b: requests through a relay taken on /a2a/direct, and refused by why. */
+  /** #1477 3b-3b, 3b-5: requests through a relay taken on /a2a/direct, checks taken on /a2a/link-check, and refusals by why. */
   readonly relayHopCounts?: { readonly taken: number; readonly checks: number; readonly refused: Readonly<Partial<Record<string, number>>> }
   /** #1477 L8 A: the last reconciliation list written since start when pinned keys went off (a2a/relay-rollback.json). */
   readonly relayRollback?: { readonly at: string; readonly tasks: number }
