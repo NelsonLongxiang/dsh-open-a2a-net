@@ -5249,8 +5249,9 @@ export class SuperagentHost {
     if (!grant) return { ok: false, code: 'not-granted' }
     const remote = this.peerRemote(grant.recipient)
     if (remote === undefined && !this.memberAccepting(grant.recipient)) return { ok: false, code: 'member-accept', error: MEMBER_ACCEPT_REFUSAL }
-    // The waits come first: a remote host's card, or a seat of this host that sleeps loading again.
-    if (remote === undefined) await this.d.awaken?.(grant.recipient)
+    // The waits come first: a remote host's card, or a seat of this host that sleeps loading again. A sender on another host
+    // (it comes with its binding) waits 15 seconds for this answer: a longer load would tell it one thing and do another.
+    if (remote === undefined) await this.d.awaken?.(grant.recipient, memberBinding === undefined ? undefined : 10_000)
     else if (await this.d.peerHostMatches?.(remote.url, remote.key) !== true) return { ok: false, code: 'unavailable' }
     now = Date.parse(this.now())
     if (!this.eligiblePeerGrants(sender, now, memberBinding).some(row => row.id === grant.id)) return { ok: false, code: 'not-granted' }

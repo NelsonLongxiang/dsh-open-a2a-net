@@ -17,7 +17,7 @@ const start = Date.parse('2026-11-26T10:00:00Z')
 type RemoteDeps = Pick<SuperagentHostDeps, 'peerHostMatches' | 'signedPost'>
 const remotePeer = { ref: 'remote/01234567@abcdef12', url: 'https://peer.example.test', key: 'fixture-host-key' }
 
-async function fixture(remote?: RemoteDeps & { key?: string }, handles = false) {
+async function fixture(remote?: RemoteDeps & { key?: string }, handles = false, from = sender) {
   const home = mkdtempSync(join(tmpdir(), 'peer-channel-'))
   let members = [router, sender, peer, observer]
   const clock = { now: start }
@@ -38,9 +38,9 @@ async function fixture(remote?: RemoteDeps & { key?: string }, handles = false) 
   host.start()
   const request = host.request('Coordinate a held ticket') as { triggerId: string }
   host.pass()
-  const accepted = routeItem(host, { trigger_id: request.triggerId, kind: 'accept', title: 'Peer fixture', scope: 'fixture', reason: 'fixture', member: sender })
+  const accepted = routeItem(host, { trigger_id: request.triggerId, kind: 'accept', title: 'Peer fixture', scope: 'fixture', reason: 'fixture', member: from })
   const ticket = accepted.ticket_id as string
-  await vi.waitFor(() => expect(host.executor.bindingFor(sender, ticket)).toBeDefined())
+  await vi.waitFor(() => expect(host.executor.bindingFor(from, ticket)).toBeDefined())
   clock.now++
   const recipient = remote === undefined ? peer : remotePeer.ref
   const propose = () => host.proposePeerChannel(sender, ticket, recipient, 'Discuss the current ticket')
@@ -140,8 +140,20 @@ describe('#931 B grant lifetime and decision boundaries', () => {
       f.deliver.mockImplementation(() => { wasLoaded.push(loaded); return 'queued' })
       const both = await Promise.all([f.send(), f.send()])
       expect(both.map(out => out.replayed === true).sort()).toEqual([false, true])
-      expect(f.awaken.mock.calls).toEqual([[peer], [peer]])
+      expect(f.awaken.mock.calls).toEqual([[peer, undefined], [peer, undefined]])
       expect(wasLoaded).toEqual([true])
+    } finally { await f.host.stop() }
+  })
+
+  it('gives the load of a sleeping member less time than a sender on another host waits for the answer', async () => {
+    const f = await fixture({ peerHostMatches: async () => true, signedPost: async () => ({ ok: true, binding: 'fixture-binding' }) }, false, remotePeer.ref)
+    const from = async (op: string, body: object): Promise<Record<string, unknown>> => await f.host.peerRemoteOperation(op, 'remote/01234567', remotePeer.key, { ...body, memberBinding: 'fixture-binding' })
+    try {
+      const id = cardId(await from('peer-channel-propose', { ticket_id: f.ticket, to: peer, reason: 'Discuss the current ticket' }))
+      expect(f.host.decide(id, 'choose', 'o1', undefined, undefined, true)).toMatchObject({ ok: true, granted: true })
+      expect(await from('peer-channel-message', { to: peer, message_id: 'known-message', text: 'A message' })).toMatchObject({ ok: true, status: 'queued' })
+      expect(f.awaken).toHaveBeenCalledExactlyOnceWith(peer, expect.any(Number))
+      expect(f.awaken.mock.calls[0]![1]).toBeLessThan(15_000)
     } finally { await f.host.stop() }
   })
 

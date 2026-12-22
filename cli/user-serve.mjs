@@ -21,7 +21,8 @@ import { createUserServeEventPool } from './user-serve-events.mjs'
 
 export const USER_SERVE_USAGE = 'usage: a2a-net user serve [--port 0..65535] [--token-file PATH]'
 export const USER_SERVE_BODY_LIMIT = 65_536
-export const USER_SERVE_TIMEOUT_MS = 30_000
+/** Longer than the 30 seconds a host may take to load a sleeping seat before it answers what was said to it. */
+export const USER_SERVE_TIMEOUT_MS = 45_000
 
 const OWNER_DELEGATE_HEADER = 'X-DSH-Owner-Delegate'
 const OWNER_DELEGATE_CALLER_HEADER = 'X-DSH-Owner-Caller'
