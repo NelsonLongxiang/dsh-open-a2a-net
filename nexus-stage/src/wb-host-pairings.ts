@@ -669,9 +669,10 @@ export function createHostPairingsPanel(deps: HostPairingsDeps): HostPairingsPan
       statusLine.textContent = `已经中继提出配对 ${pairIdOf(body)}：${body.peerState === 'paired' ? '对端已接受' : '对端待接受'}`
     }, {
       // The relay's owner changed the offer since it was shown (§6): it is read again once this action ends, for the owner
-      // to look at before proposing again. Any other refusal keeps the offer, and proposing again sends the same proposal.
+      // to look at before proposing again, if the owner is still on this route and invite. Any other refusal, kept-grant
+      // among them, keeps the offer, and proposing again sends the same proposal.
       refused: body => {
-        if (body.code !== 'no-offer') return
+        if (body.code !== 'no-offer' || peerInvite !== invite || routeSelect.value !== relayPairId) return
         shownOffer = undefined
         offerBox.replaceChildren()
         offerChanged = true

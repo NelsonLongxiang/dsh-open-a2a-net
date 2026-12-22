@@ -1304,17 +1304,22 @@ describe('#1477 3b-5 slice 4 pair faces — what A reads before proposing throug
     s.routes[OFFERS] = s.json(200, { ok: true, offers: [another, signRelayOffer(s.fields, s.relay.privateKey)] })
     s.routes[PAIR] = s.receipt({ signed: { ts: String(NOW + 4 * 60_000) } })
     // The proposal kept went out under GRANT: another offer the relay holds, both its grants named, is no way for it.
-    await refused({ grantId: 'grant_00000000000000e5', reverseId: 'grant_00000000000000f6' }, 409, 'no-offer')
-    // The relay's owner changed GRANT meanwhile (same id, generation 2): the kept proposal goes again only under the
-    // offer the owner saw, so generation 1 sends nothing, and generation 2 sends the same proposal and confirms that.
-    const changed = { ...s.fields, grant: [GRANT, '2', ...s.fields.grant.slice(2)] as typeof s.fields.grant }
+    await refused({ grantId: 'grant_00000000000000e5', reverseId: 'grant_00000000000000f6' }, 409, 'kept-grant')
+    expect(pairRefusalNext('kept-grant')).toContain('fresh invite from the peer\'s owner')
+    // The relay's owner changed GRANT and BACK meanwhile (same ids, generation 2): the kept proposal goes again only under
+    // the offer the owner saw, so the old generation of either grant sends nothing, and generation 2 of both sends the
+    // same proposal and confirms that.
+    const changed = { ...s.fields, grant: [GRANT, '2', ...s.fields.grant.slice(2)] as typeof s.fields.grant, reverse: [BACK, '2', ...s.fields.reverse.slice(2)] as typeof s.fields.reverse }
     s.routes[OFFERS] = s.json(200, { ok: true, offers: [another, signRelayOffer(changed, s.relay.privateKey)] })
     const sentBeforeChange = s.sent.length
-    await refused({}, 409, 'no-offer')
+    await refused({ reverseGeneration: 2 }, 409, 'no-offer')
+    await refused({ generation: 2 }, 409, 'no-offer')
     expect(s.sent.length).toBe(sentBeforeChange)
-    expect(await s.propose({ generation: 2 })).toMatchObject({ status: 200, body: { ok: true, pairId: kept.blueprint.pairId, peerState: 'pending' } })
+    expect(await s.propose({ generation: 2, reverseGeneration: 2 })).toMatchObject({ status: 200, body: { ok: true, pairId: kept.blueprint.pairId, peerState: 'pending' } })
     expect(new Set(s.sent).size).toBe(1)
-    expect(new RelayGrants(join(s.hostA.dir, 'relay-grants.json'), pairingIn(s.book), () => NOW).lookup(GRANT)).toMatchObject({ state: 'active', grant: { role: 'sender', generation: 2 } })
+    const grantsNow = new RelayGrants(join(s.hostA.dir, 'relay-grants.json'), pairingIn(s.book), () => NOW)
+    expect(grantsNow.lookup(GRANT)).toMatchObject({ state: 'active', grant: { role: 'sender', generation: 2 } })
+    expect(grantsNow.lookup(BACK)).toMatchObject({ state: 'active', grant: { role: 'receiver', generation: 2 } })
     // Its grants are held now, so the relay offers nothing more for this invite.
     s.routes[OFFERS] = s.json(200, { ok: true, offers: [signRelayOffer(s.fields, s.relay.privateKey)] })
     const sentBefore = s.sent.length

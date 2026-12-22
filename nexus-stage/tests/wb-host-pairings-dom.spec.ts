@@ -647,13 +647,53 @@ describe('#1477 3b-5 slice 4: the owner proposes to a peer with the invite its o
     await flush(); await flush()
     // Refused under the offer shown: the page asks the relay again and shows what it offers now.
     expect(act.mock.calls.map(([body]) => body.action)).toEqual(['relay-offers', 'propose', 'relay-offers'])
-    expect(m.panel.root.querySelector('.wb-host-pair-propose-offer')?.textContent).toContain('代次 2')
+    expect(m.panel.root.querySelector('.wb-host-pair-propose-offer')?.textContent).toContain(`本机到对端：作用面 direct, pair，期限 ${period[0]} 至 ${period[1]}，代次 2`)
     expect(m.status()).toBe('中继的要约变了：上面是它现在给的，核对新条款后再提出')
     proposed = { status: 200, body: { ok: true, pairId: 'pair_0000000000000003', state: 'proposed', peerState: 'pending' } }
     await m.propose()
     expect(act.mock.calls[3]).toEqual([{ action: 'propose', invite: PEER_INVITE, relayPairId: RELAY, grantId: 'grant_00000000000000c3', generation: 2, reverseId: 'grant_00000000000000d4', reverseGeneration: 2, basis: 'peer-host-ui' }])
     // A read after that says nothing of a change.
     await m.paste(JSON.stringify({ ...PEER_INVITE, nonce: 'NONCE-PEER-THIRD' }))
+    expect(m.status()).toBe('已读到中继的要约，核对后选依据再提出')
+  })
+
+  it('drops the offer a relay no longer offers, so nothing goes out again until one is read', async () => {
+    let offers: Answer = { status: 200, body: OFFERS }
+    const act = vi.fn(async (body: Record<string, unknown>): Promise<Answer> => body.action === 'relay-offers'
+      ? offers
+      : { status: 409, body: { ok: false, code: 'no-offer', error: 'no such offer', next: 'read its offers again (relay-offers)' } })
+    const m = await mount(act)
+    await m.paste(JSON.stringify(PEER_INVITE))
+    await m.choose(RELAY)
+    // Refused under the offer shown, and the read again refused too: no offer is left to propose under.
+    offers = { status: 409, body: { ok: false, code: 'no-offer', error: 'offers none', next: 'ask the relay owner to approve the pair' } }
+    await m.propose()
+    await flush(); await flush()
+    expect(act.mock.calls.map(([body]) => body.action)).toEqual(['relay-offers', 'propose', 'relay-offers'])
+    expect(m.panel.root.querySelector('.wb-host-pair-propose-offer')?.textContent).toBe('')
+    await m.propose()
+    expect(m.status()).toBe('请先读到这条中继的要约，核对后再提出')
+    expect(act).toHaveBeenCalledTimes(3)
+  })
+
+  it('says the offer changed only on the route and invite a proposal was refused under', async () => {
+    const RELAY2 = 'pair_00000000000000a3'
+    const held: Array<(answer: Answer) => void> = []
+    const act = vi.fn(async (body: Record<string, unknown>): Promise<Answer> => body.action === 'relay-offers'
+      ? { status: 200, body: { ...OFFERS, relayPairId: body.relayPairId } }
+      : await new Promise<Answer>(resolve => { held.push(resolve) }))
+    const peers = [pairedRow({ id: RELAY, name: 'relay-r', team: 'relay', baseUrl: 'http://10.0.0.9:3080' }), pairedRow({ id: RELAY2, name: 'relay-s', team: 'relay', baseUrl: 'http://10.0.0.8:3080' })]
+    const m = await mount(act, peers)
+    await m.paste(JSON.stringify(PEER_INVITE))
+    await m.choose(RELAY)
+    await m.propose()
+    // The owner went direct while the proposal was out: its no-offer reads nothing again and marks nothing.
+    await m.choose('')
+    held.shift()!({ status: 409, body: { ok: false, code: 'no-offer', error: 'no such offer', next: 'read its offers again (relay-offers)' } })
+    await flush(); await flush()
+    expect(act.mock.calls.map(([body]) => body.action)).toEqual(['relay-offers', 'propose'])
+    await m.choose(RELAY2)
+    await flush()
     expect(m.status()).toBe('已读到中继的要约，核对后选依据再提出')
   })
 })
