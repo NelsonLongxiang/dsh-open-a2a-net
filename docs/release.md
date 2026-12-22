@@ -9,6 +9,91 @@
 
 本节在发版前由发版 PR 补全；有不能漏的升级注意时先记在这里。
 
+## 0.8.18（正式版，发布为 GitHub Release）
+
+- 发布方式：同 0.8.17，只发 GitHub Release，包括附注标签、说明和 `npm pack` 的 tgz 附件，不发 npm。npm 上 `latest` 是 0.8.12，`preview` 是 0.8.10-hotfix.8。
+- 截点与发布：
+  - 发版 PR 以分支名 `next/0.8` 为基线。
+  - 合入后，在合并提交上打附注标签 `v0.8.18`，在该提交的干净检出上 `npm pack`，tgz 作为 Release 附件，Release 标为 Latest。
+  - tgz 的字节数、SHA-256 与 SHA-1 写在 Release 页面上。
+- 范围：`v0.8.17`（`e06c5f14`）之后合入 `next/0.8` 的 4 个 PR，用 `git log --first-parent v0.8.17..<截点>` 逐个核对。
+- 本次发布不含节点装版。
+
+### 升级注意
+
+- **体检经中继（#1477 3b-5 第 5 片）**：A、B 只经 R 互通时，链路体检也经 R 走。
+  - A 对 B 有含 `check` 的 sender 授权时，体检经 R 的 `POST /a2a/relay/<grantId>/check` 走：配对面的 `link-check` 动作、体检页的 `?peer=`、接受时的 `verifyLink`（体检页的 `?peer=` 只收本机 `peers` 配置里的对端，只经中继配上的对端回 400 `peer-unknown`，请用配对面的 `link-check`），以及 B 收到 `bilateral` 体检后的回程。没有这样的授权照旧直连。
+  - B 的 `/a2a/link-check` 收经中继的体检：不要 `X-API-Key`，调用方也不必在 `config.peers` 里，改由授权、receiver 记录和钉选签名把关。报告里 `you.dialledHost` 是 R 拨 B 用的地址，不写 `you.inPeers`。B 的名片声明 `relayCheck`。
+  - 报告每一腿写 `via`：`'relay'` 带 `relay: { relayPairId, grantId }`，或 `'direct'`。配对页在经中继的那一腿后标「（经中继转述）」。
+  - 每端收到对端经 R 的体检、核过本跳和签名时记一笔：日志一行，`/__dsh_a2a/state` 的 `relayCheckTaken`。
+  - 接受经中继的待定项时，`verifyLink` 照常体检，页面也带上它；0.8.17 回 `unavailable`。
+  - 升级次序：R 自 0.8.17 起转 `check`，不必再升；B 要升到本版才声明 `relayCheck`，否则 R 回 409，A 读作 `unsupported`；A 要升到本版才经 R 发起。B 刚升级的一分钟内，R 可能还按缓存里的旧名片回 409（名片缓存 `cardCacheTtlMs` 默认 60 秒），过一分钟再查即可。
+- **直连体检带的钥匙（#1621）**：直连体检只给本机 `config.peers` 里的对端带本机的 `apiKey`。不在列表里的对端只带它的链路钥匙，没有就不带，包括经中继配上的对端和蓝图不把它写进对端列表的 #838 配对。0.8.17 对任何对端都退回本机的 `apiKey`。升级后体检不在列表里的对端被拒时，给它配链路钥匙，或把它加进 `peers`。经中继的体检从不带钥匙。
+- **R 回 409 的读法（#1621）**：经中继体检时 R 回 409，A 读作 `unsupported`，说明里写两种可能：对端名片没声明 `relayCheck`（请对端升级），或 R 读不到对端名片（看对端在不在）。回 502 读作 `unreachable`。
+- **只经中继可达的配对对端按团队名可达（第 6 片，#1622）**：本机对一个配对对端有含 `direct` 的 sender 授权、经某个中继有路时：
+  - 读它的名片经 R 的 `GET /a2a/relay/<grantId>/card`，名片公钥必须是配对时钉的那把，不是就当读不到。目录和 `a2a_probe` 都这样读（#1623）；
+  - 目录收这样的配对行（要已复核），按团队名找得到它，与种子一样。
+
+  没有中继授权的节点不受影响。
+- **宿主 core 为 0.3.0-rc.3 时，浏览器属主的操作回 503（#1450）**：配对面和中继授权面的读写、决策卡的浏览器属主写操作，都回 503 `owner-auth-unavailable`，与 a2a-net 的版本无关；用属主代理令牌写决策卡不经宿主连接，不受影响。12-22 跑 core `0.2.2-rc.5` 的宿主正常（npm 上没有 `0.3.0-rc.5`）。要在这样的宿主上用配对和中继授权，先把宿主 core 换回 `0.2.2-rc.5`。
+- **回退**：本版不改任何账本的格式，回退到 0.8.17 照读。
+- **补正 0.8.17 的升级注意（#1620 评审）**：0.8.17「R 上的新路由」说 R 读不到 B 的名片回 502 `relay-unreachable`。名片入口是这样；`pair`、`check` 读不到 B 的名片、名片缓存里也没有在期副本时，回 409 `relay-capability-missing`。经 R 提议配对时，A 同一次操作先经 R 读名片，所以属主多半先看到 502；体检不先读名片，属主看到的是 409，读法见「R 回 409 的读法」。0.8.17 一节已照此改正。
+
+### 新增
+
+- #1618（第 5 片 5a、5b）：
+  - B 的 `/a2a/link-check` 收经中继的体检，名片声明 `relayCheck`，本机记一笔（日志与 `relayCheckTaken`）。
+  - A 的体检对只经 R 可达的对端改走 R，B 的 `bilateral` 回程也经 R，两处共用一个发送半边（`relayRouteFor` 按作用面 `check` 取路）。报告每一腿写 `via`。
+- #1621（第 5 片 5c）：配对页在经中继的那一腿后标「（经中继转述）」；接受经中继的待定项时 `verifyLink` 照常体检。
+- #1622（第 6 片）：只经中继可达的配对对端按团队名可达；读它的名片经 R，公钥须是配对时钉的那把。
+
+### 修复
+
+- #1621（#1618 评审）：
+  - 直连体检只给 `config.peers` 里的对端带本机的 `apiKey`，见升级注意。
+  - R 回 409 的说明写两种可能，见升级注意。
+  - 对端报告里的授权号格式不对时，`relay` 不收，那一腿也不写 `via`。
+- #1622（#1621 评审）：R 回 502 时的说明只说 R 连不上对端；设计稿、注释和用例名的几处说法。
+- #1623（#1622 评审）：`a2a_probe` 对只经中继可达的对端经 R 读名片，不再报它不可达、扣它的分。
+
+### 文档
+
+- 设计稿 `docs/design/1477-relay-first-contact.md` 的 §10、§13 随各片更新：体检经 R 的两侧、直连带钥匙的规则、页面标记说的是哪一腿；§13 第 6 项列出仍直连读主机名片之处和两条已知限制。
+- 设计稿 `docs/design/1477-relay-send.md` §3、§6 改成第 6 片之后的事实：名片经 R 读，取消通知带得上 `cancel_task_id`，写明请求恢复和回执外发箱现在各走到哪一步（#1623）。
+- 0.8.17 一节补正，见升级注意。
+
+### 已知限制
+
+- 经中继首接与只经中继可达的对端（#1477 3b-5）：
+  - CLI 名片（`/a2a/cli/<handle>`）R 不转。家在只经 R 可达的主机上的 CLI 客户端，本机读不到它的 CLI 名片：回执回送与在线核对、体检里核调用方 CLI 的家、画布准入、请求恢复都用不上它（3b-6 之后再做）。
+  - 经 R 读到的名片如果带着 `peers` 推荐表，推荐的地址照样进本机的对端列表。它们多半在对端那一侧，本机随后直连去探，探不通由淘汰和冷却收住。
+  - 本机持有作用面含 `direct` 的 sender 授权时，回执授权戳含整个目录。目录会随中继授权的起止而变，也会在属主的改动让某条经中继可达的配对进出目录时变。一条回执在验证到投递之间碰上这种变化，就以 `RECEIPT_AUTHORITY_CHANGED` 停住，不论发往哪里。这段窗口里经 R 读名片一次最长 20 秒；结果是拦住不发。
+  - 经中继的待定项不收 `admit`。
+  - A 留着的提出只在内存里，留到邀请过期，至多 15 分钟。提出已送到 B、A 还没写下自己一半时 A 重启，再用同一份邀请提出会被 B 拒（邀请已花掉），要请 B 的属主另发一份。B 上那条待定项由 B 的属主拒掉，或 24 小时后过期。
+  - 本机名片连同蓝图超过 32 KiB 时提不出（`card-too-large`），要先减本机的 zone 记录。
+  - 还没在在用节点上验收（3b-6）。
+- 开关 `originClaimPinnedKeys` 开着时，钉选验过的已配对主机若在本机缓存里没有未过期的名片，宿主用配对记录拼一张不签名的身份卡。要签名名片的面（如画布写入）用不上它，这类请求仍要本机缓存里有对方的名片（#1580）。
+- 升级前已经被归档掉子单的分单父单不会自动恢复，仍停在未结。被归档的子单可以在 `<team>/archive/state-<日>.jsonl` 里读回（#1505）。
+- `run_code` 程序里，`${…}` 中出现反引号（嵌套模板串，或那里的字符串、正则、注释里的反引号）时，后面的模板串仍会配错；`${…}` 里写的字符串不单独读出，它拼出的调用单独出卡。两者都是多出卡的方向（#1513）。
+- `skip`、`defer` 策略下，成员的唤醒若又被挂起，挂起期间健康只报 `member-wake-held`；内存回落、守卫再查时才再报 `heap-expansion` 拒绝（#1524）。
+- 路由席到保留期满还没整合的拆分冲突，仍随父单归档离开，冲突记录不进归档；在这之前团队健康一直报着它（#1510 第 3 项，#1534）。拆分清理时子单停不下来、它的请求又已离开时，这条清理会一直留着；手动停掉那个子单，下一次归档就会收掉（#1514 评审）。
+- 卸载期间到达的路由找不到这名成员。助理的 `session prompt` 对已卸载成员回「未加载」，同伴消息被拒，都不会唤醒它（#1488 已知限制）。
+- 一轮派单里有多名成员拒收同一张工单时，只记最后一名：之前拒收的成员不算它手上的工作，仍可能赶在团队重试之前被空闲卸载（#1569 评审 N2）。
+- 各子单声明不一致、没有整合而正式结果已经结算的拆分，声明仍留在交付账本里，等保留期归档拆分才离开；保留期关着时一直占着待定名额（#1550 PE3）。
+- 宿主读不到承办队列的成员（远端成员、Pi 成员、已卸载的成员）仍按认领放行压住的输入：认领对不上的，之后的输入照旧压着（#1565）。
+- 席位处在维护阶段时（属主发 `/compact`，或席位加载时初始化），宿主读到它空闲，这期间到达的每条输入各发一张卡，不合成一张。维护结束后席位照常按顺序取走，输入不丢也不卡（#1577 复评应改）。
+- `a2a-net serve` 缺运行时包时打印的安装行是 `npm i @nelsonlongxiang/dsh-open-a2a-net@0.8.18 …`，npm 上没有这个版本：把第一个包换成 Release 的 tgz 路径，其余照抄。
+- 宿主重启后，远端会话成员和 Pi 席位上保留的运行中派单也按回合结束结清（#1591）。它们的回合跑在自己的主机上，本机重启时可能还没跑完：这时让出的执行槽可能先派给别的单，卡片排进或插进那个还在跑的回合；之后迟到的回合结束被忽略，不丢单（#1591 评审 A1）。
+- 中继：不结清的回执（`acknowledged`、`progress`、带 `question` 的 `attention`）、经中继的跨主机交接、经中继发到 B 上 CLI 信箱的任务和 B 没验明调用方的任务，B 的结果仍走对端通道，B 连不到 A 时送不到。授权在 B 收下任务后被撤销或过期时，这个任务的结果停在 B 的回执外发箱里，等属主处理。按任务号查结果、请求恢复等其他请求仍直连 B；读名片自 0.8.18 起经 R（`docs/design/1477-relay-back.md` §8，`docs/design/1477-relay-send.md` §6，`docs/design/1477-relay-first-contact.md` §13 第 6 项）。
+- 钉选开关关掉时（#1599）：经中继收进 CLI 信箱、跨主机交接和请求恢复的在办任务不进 `relay-rollback.json` 的清单；A 自己拼的经中继同步请求（`wait` 不为 `false`）在等冷会话唤醒途中开关翻转时，可能照样收进会话，也不进清单（`docs/design/1477-relay-back.md` §10、`docs/design/1477-wire-options.md` §8）。清单只在热更新把开关改成关时写；改启动配置后重启关掉的，不写清单，`relayRollback` 为 null。
+
+### 本版全部 PR（新到旧，共 4 个）
+
+- fix(relay): a2a_probe reads a relay-only peer's card through the relay; design notes after the #1622 review [#1623](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1623)
+- feat(relay): a host reached only through a relay is found by team name, its card read through the relay (#1477 3b-5 slice 6) [#1622](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1622)
+- feat(relay): accepting a relayed pairing checks it, and this host's key stays off peers met through a relay (#1477 3b-5 slice 5c) [#1621](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1621)
+- feat(relay): a link check through a relay, both ways (#1477 3b-5 slices 5a, 5b) [#1618](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1618)
+
 ## 0.8.17（正式版，发布为 GitHub Release）
 
 - 发布方式：同 0.8.16，只发 GitHub Release，包括附注标签、说明和 `npm pack` 的 tgz 附件，不发 npm。npm 上 `latest` 是 0.8.12（2026-12-21 发上 npm），`preview` 是 0.8.10-hotfix.8。
@@ -32,7 +117,7 @@
   - 与 `direct` 一样不核本机 `X-API-Key`，把关的是本机属主批准的授权和调用方的钉选签名。授权、配对或签名不成立，都回同一个不透明 404。
   - `pair` 只在成对批准、作用面含 `pair` 的授权下转，B 的名片没声明 `relayPair` 时回 409 `relay-capability-missing`。
   - `check` 要 B 声明 `relayCheck`，本版还没有版本声明它。
-  - R 读不到 B 的名片，或 B 没给完整应答，回 502 `relay-unreachable`。
+  - 名片入口读不到 B 的名片、名片缓存里也没有在期副本时，回 502 `relay-unreachable`；`pair`、`check` 这时回 409 `relay-capability-missing`（0.8.18 补正）。B 没给完整应答，回 502 `relay-unreachable`。
 - **B 的提出面（第 3 片）**：`POST /a2a/pair/propose` 收到带中继头的请求，只按经中继的规则核：R 的本跳签名、R 签的要约、A 的名片和邀请证明。拒绝一律回不透明 404，不落回直连那一支。
 - **属主配对面 `POST /__dsh_a2a/pair`**：
   - 新动作 `relay-offers`：经某条配对的中继读要约和对端名片，不写任何东西。
