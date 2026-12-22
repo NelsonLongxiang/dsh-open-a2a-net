@@ -76,6 +76,8 @@ export interface MeshNodeOptions extends Partial<Config> {
   silent?: boolean
   /** Real lifecycle state for boot-only reminder tests; omitted preserves legacy fixture behavior. */
   initialStatus?: 'idle' | 'running'
+  /** The tool registry the node runs on: {@link ToolsOf030} for a host on DSH 0.3.0. */
+  Tools?: typeof ToolRuntime
 }
 
 export interface MeshNode {
@@ -296,6 +298,7 @@ function meshConfig(options: MeshNodeOptions): Config {
 export async function bootWebServerContext(
   listen: { host?: string; port?: number } = {},
   extraPlugins?: (ctx: Context) => Promise<void>,
+  Tools: typeof ToolRuntime = ToolRuntime,
 ): Promise<Context> {
   const fixedPort = listen.port !== undefined && listen.port !== 0
   const maxAttempts = fixedPort ? BOOT_ADDRINUSE_DELAYS_MS.length + 1 : 1
@@ -303,7 +306,7 @@ export async function bootWebServerContext(
     const candidate = new Context()
     try {
       await candidate.plugin(SystemPrompt)
-      await candidate.plugin(ToolRuntime)
+      await candidate.plugin(Tools)
       await candidate.plugin(TimerService)
       await candidate.plugin(WebServer, { host: listen.host ?? '127.0.0.1', port: listen.port ?? 0 })
       if (extraPlugins !== undefined) await extraPlugins(candidate)
@@ -321,7 +324,7 @@ export async function bootWebServerContext(
 export async function bootNode(options: MeshNodeOptions): Promise<MeshNode> {
   const home = options.home ?? tmpHome()
   const reply: ReplyFn = options.reply ?? ((message) => `ok from ${options.name}: ${message}`)
-  const activeCtx = await bootWebServerContext({ host: options.host ?? '127.0.0.1', port: options.port ?? 0 })
+  const activeCtx = await bootWebServerContext({ host: options.host ?? '127.0.0.1', port: options.port ?? 0 }, undefined, options.Tools)
   cleanupBeforeTempDirs(() => activeCtx.fiber.dispose())
   await activeCtx.plugin(FakeAgentsService)
   const agents = activeCtx.get('agents') as unknown as FakeAgentsService
@@ -371,8 +374,8 @@ export async function bootNode(options: MeshNodeOptions): Promise<MeshNode> {
   ;(agent as any).inbox = {nextTurn:pending,nextStep:[],remove:(id:unknown)=>{const i=pending.findIndex(m=>m.id===id);if(i<0)return false;pending.splice(i,1);return true}}
   agent.followup = payload => {pending.push(payload);queueMicrotask(()=>{const i=pending.indexOf(payload);if(i<0)return;pending.splice(i,1);activeCtx.emit('agent/inbox/claimed',{agent,message:payload,turn:1});agent.steer(payload)})}
   const port = (activeCtx as unknown as { webServer: WebServer }).webServer.port
-  const { agentId: _agentId, silent: _silent, resolveConfig, ...configOptions } = options
-  void _agentId
+  const { agentId: _agentId, silent: _silent, Tools: _tools, resolveConfig, ...configOptions } = options
+  void _agentId; void _tools
   const dynamicConfig = resolveConfig?.(port) ?? {}
   apply(activeCtx, meshConfig({ ...configOptions, ...dynamicConfig, home }))
   return {

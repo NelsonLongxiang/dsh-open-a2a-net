@@ -2885,7 +2885,8 @@ export function apply(ctx: Context, bootConfig: Config): void {
         releaseTimeoutMs: IDLE_UNLOAD_RELEASE_TIMEOUT_MS,
         awake: why => { awakeWhy = why },
         members: () => collectIdleUnloadMembers({
-          sessions: () => joinedSessions.list(),
+          // One that leaves the network while its unload hangs still counts as unloading.
+          sessions: () => [...new Set([...joinedSessions.list(), ...unloading])],
           workloads: () => superagentTeams?.localMemberResetWorkloads() ?? [],
           sessionOf: memberResetLiveSessionOf,
           archived: id => archivedSessionFilter()?.(id) === true,
@@ -3497,7 +3498,8 @@ export function apply(ctx: Context, bootConfig: Config): void {
     workspaceOf: id => { const cwd = (sessionNodes.get(id)?.session as { header?: { cwd?: unknown } } | undefined)?.header?.cwd; return typeof cwd === 'string' ? cwd : asleepOf(id)?.workspace },
     hasTool: (id, name) => {
       const own = (ctx.get('agents')?.get(SessionId(id)) as RoleAgent | undefined)?.ctx
-      return (toolSource(own) ?? own?.tools)?.get(name, scopeKeyOf(own)) !== undefined
+      // Without its own scope the question would be whether anyone on this host has the tool: a member on another host does not.
+      return own !== undefined && (toolSource(own) ?? own.tools)?.get(name, scopeKeyOf(own)) !== undefined
     },
     ticketFileChannel: { store: blobStore, origin: () => originOf(ownCardUrl) },
     // Decision cards C8: a proposer's files go on the file channel, granted to its team's canvas, as a2a_file_send stages them.

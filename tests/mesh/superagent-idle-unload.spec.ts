@@ -858,6 +858,10 @@ describe('any session that joined sleeps, and is woken by what comes for it (#99
       m.idle(m.R, m.M, m.X, m.Y)
       const why = async (): Promise<unknown> => Object.fromEntries(((await m.hostState()).sessions as Array<{ id: string; awake?: unknown }>).map(row => [row.id, row.awake]))
       await vi.waitFor(async () => { expect(await why()).toEqual({ [X_ID]: ['unloading'], [Y_ID]: ['unloading'], [R_ID]: ['unloads-stuck'], [M_ID]: ['unloads-stuck'] }) }, { timeout: 8_000 })
+      // Nor when one of the two leaves the network meanwhile.
+      expect(await m.owner('/__dsh_a2a/leave', { id: X_ID })).toEqual({ id: X_ID })
+      await wait(300)
+      expect(await why()).toMatchObject({ [R_ID]: ['unloads-stuck'], [M_ID]: ['unloads-stuck'] })
       await m.work()
       await vi.waitFor(() => { expect(m.assignments()).toBe(1) }, { timeout: 8_000 })
       m.finishTeardown()
@@ -879,6 +883,9 @@ describe('any session that joined sleeps, and is woken by what comes for it (#99
       // A host that cannot tell loads the session all the same.
       skills.list = () => { throw new Error('no skills') }
       expect(load).not.toThrow()
+      // Nor does the host, which waits for whoever listens, wait for a list that never comes.
+      skills.list = () => new Promise(() => {})
+      expect(await Promise.race([m.ctx.serial('agent/created', { agent: m.M as unknown as Agent } as never).then(() => 'loaded'), wait(2_000)])).toBe('loaded')
     } finally { await m.dispose() }
   }, 30_000)
 
