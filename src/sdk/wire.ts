@@ -6,8 +6,7 @@
  * never live in this export.
  * @module @nelsonlongxiang/dsh-open-a2a-net/sdk/wire
  */
-import { ID_MAX, DISPATCH_PREFIX, type DispatchLine } from '../dispatch.ts'
-import type { ReceiptOutcomeV2 } from '../receipt.ts'
+import { ID_MAX, DISPATCH_PREFIX } from '../dispatch.ts'
 import { parseDisplayLabel } from '../display-label.ts'
 
 // The dispatch line, receipts: one implementation, two import paths.
@@ -86,7 +85,7 @@ export function parseRoster(text: string): ParsedRoster | undefined {
   return { host, at, seats }
 }
 
-import { holdsRow as envelopeHoldsRow, SEAT_ID_PATTERN } from '../receipt.ts'
+import { SEAT_ID_PATTERN } from '../receipt.ts'
 
 /** The task-id forms a receipt or report rides (receipt-envelope-fields.md, superagent-market-progress-roster.md). */
 export type TaskKind =

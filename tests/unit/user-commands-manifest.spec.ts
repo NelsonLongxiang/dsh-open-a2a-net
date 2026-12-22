@@ -3,7 +3,7 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { USER_COMMAND_SPECS, userCommandCategory } from '../../src/user-commands-manifest.ts'
+import { USER_COMMAND_SPECS } from '../../src/user-commands-manifest.ts'
 
 const SOURCE = readFileSync(join(import.meta.dirname, '../../cli/a2a.mjs'), 'utf8')
 
@@ -67,7 +67,7 @@ describe('user command manifest (#931 R2a)', () => {
     expect(added).toEqual(expect.arrayContaining(['brand-new', 'builder clone', 'node wipe']))
     expect(added.some(command => command.endsWith(' freeze'))).toBe(true)
     expect(added).toContain('session release purge')
-    for (const command of added) expect(userCommandCategory(command), command).toBe('admin-forbidden')
+    for (const command of added) expect(USER_COMMAND_SPECS.some(spec => spec.command === command), command).toBe(false)
   })
 
   it('names each command once, and a command with no team binding is never allowed', () => {
@@ -82,7 +82,5 @@ describe('user command manifest (#931 R2a)', () => {
   it('what a team may ever allow is this list and no more', () => {
     const open = USER_COMMAND_SPECS.filter(spec => spec.category !== 'admin-forbidden').map(spec => `${spec.command}:${spec.category}`)
     expect(open).toEqual(['teams:read', 'state:read', 'decisions:read', 'decide:decide', 'request status:read', 'request:ticket', 'answer:ticket', 'sessions:read', 'session read:read', 'session prompt:session', 'api:api', 'help:read', 'context:read'])
-    expect(userCommandCategory('anything else')).toBe('admin-forbidden')
-    expect(userCommandCategory('')).toBe('admin-forbidden')
   })
 })

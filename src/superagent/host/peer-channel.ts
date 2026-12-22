@@ -4,7 +4,6 @@ import { dirname, isAbsolute, win32 } from 'node:path'
 
 export const PEER_CHANNEL_APPROVE = '批准七天队内交流'
 export const PEER_CHANNEL_DECLINE = '拒绝'
-export const PEER_CHANNEL_TOOL = 'a2a_team_message'
 export const PEER_CHANNEL_LIFETIME = 7 * 24 * 60 * 60 * 1000
 const CAP = 4096
 

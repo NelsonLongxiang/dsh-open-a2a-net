@@ -29,7 +29,6 @@ export const HIGH_RISK_SEND_PILOT_ACTIONS = [
   ['network', 'route'],
   ['file', 'send'],
 ] as const
-export type HighRiskSendPilotAction = typeof HIGH_RISK_SEND_PILOT_ACTIONS[number]
 export type HighRiskSendKey = 'network/route' | 'file/send'
 
 const str = { type: 'string' } as const

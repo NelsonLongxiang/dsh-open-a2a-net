@@ -23,7 +23,6 @@ export const FILE_PILOT_ACTIONS = [
   ['file', 'grants'],
   ['file', 'revoke'],
 ] as const
-export type FilePilotAction = typeof FILE_PILOT_ACTIONS[number]
 export type FilePilotKey = 'file/fetch' | 'file/grants' | 'file/revoke'
 
 const str = { type: 'string' } as const

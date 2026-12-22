@@ -25,7 +25,6 @@ export const DECISION_OUTBOUND_PILOT_ACTIONS = [
   ['decision', 'decide'],
   ['outbound', 'request'],
 ] as const
-export type DecisionOutboundPilotAction = typeof DECISION_OUTBOUND_PILOT_ACTIONS[number]
 export type DecisionOutboundKey = 'decision/propose' | 'decision/decide' | 'outbound/request'
 
 const str = { type: 'string' } as const

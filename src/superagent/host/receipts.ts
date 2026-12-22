@@ -3,29 +3,11 @@
  * host/index.ts for the #570 line ratchet. Behaviour unchanged; one pass at a time each, retried on later passes.
  * @module @nelsonlongxiang/dsh-open-a2a-net/superagent/host/receipts
  */
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
-import { randomUUID } from 'node:crypto'
-import { dirname, join } from 'node:path'
-import { Engine, UserError, reasonText, ticketStage, type Assessor, type Candidate, type Outbox, type Reason, type Ticket, type Trigger, type ReceiveResult } from '../upstream/dsh-superagent/src/core/index.ts'
-import { JsonRepositories, type StoredMessage } from './store.ts'
+import { reasonText, type Ticket, type Trigger } from '../upstream/dsh-superagent/src/core/index.ts'
+import { JsonRepositories } from './store.ts'
 import { A2aSource } from './a2a-source.ts'
 import type { ReceiptSeat } from '../a2a-watch.ts'
-import { MemberExecutor, transientError, type MemberTurn, type PrepareRunner } from './executor.ts'
-import { ReviewRequests } from './review-requests.ts'
-import { RuleChanges, memberScope, type RuleScope } from './rule-changes.ts'
-import { SettingsHistory } from './settings-history.ts'
-import { HealthReminders, HEALTH_TICK_MS, type HealthProblem } from './health-reminders.ts'
-import { DECISION_FILES_MAX, DecisionBook, oneClick, parseDecision, ticketCardId, type DecisionFile, type DecisionSpec, type StoredCard } from './decisions.ts'
-import { parseFileRef } from '../../blob-store.ts'
-import { GITHUB_SOURCE, PrFollower, defaultGh, parsePullRequest, type GhRun } from './pr-follow.ts'
-import { IssueSource } from './github-issues.ts'
-import type { ReportState } from '../upstream/dsh-superagent/src/core/index.ts'
-import { MEMBER_PRESET, OBSERVER_PRESET, ROUTER_PRESET, type Role } from './role-tools.ts'
-import { CLI_HANDLE_RE } from '../../cli-deposit.ts'
-import { DEFAULT_SETTINGS, WORKBENCH_CLI, WORKBENCH_OWNER, OBSERVER_OPEN_MAX, PROMPT_MAX, observerActor, observerOfActor, parseSettings, parseStoredSettings, policyEffects, policyVersion, teamPolicy, teamScope, type RemoteMember, type TeamSettings } from './policy.ts'
-import { searchTeam } from './search.ts'
-import { agentLedEnd, clip, TEXT_CAP, presetRefusal, notTakenText, OTHER_TICKETS_SHOWN, ORIGIN_LINE_NOTE, OBSERVER_LINE, candidateCard, YGL_WRITE, YGL_CARD_LINES } from './cards.ts'
-import type { SuperagentHostDeps, PersonMessage, WorkbenchVia } from './deps.ts'
+import { clip, notTakenText } from './cards.ts'
 
 /** How long an ended ticket's request waits for the router's own result before the host sends the ending receipt. */
 export const END_RECEIPT_GRACE_MS = 5 * 60_000

@@ -85,8 +85,3 @@ export const USER_COMMAND_SPECS: readonly UserCommandSpec[] = [
   toolOnly('help', 'what each command is and whether it is allowed'),
   toolOnly('context', 'a teammate\'s context (the a2a_ticket_read kind context)'),
 ]
-
-/** The category a command is filed under; anything unlisted is forbidden. */
-export function userCommandCategory(command: string): UserCommandCategory {
-  return USER_COMMAND_SPECS.find(spec => spec.command === command)?.category ?? 'admin-forbidden'
-}

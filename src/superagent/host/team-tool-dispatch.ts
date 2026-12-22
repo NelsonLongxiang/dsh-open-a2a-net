@@ -39,7 +39,6 @@ export const TEAM_TOOL_PILOT_ACTIONS = [
   ['team', 'decision-propose'],
   ['tool', 'request'],
 ] as const
-export type TeamToolPilotAction = typeof TEAM_TOOL_PILOT_ACTIONS[number]
 export type TeamToolKey =
   | 'team/split'
   | 'team/route'

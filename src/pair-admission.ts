@@ -23,21 +23,6 @@ import { isRootOriginUrl } from './origin-claim.ts'
 import type { PairHost } from './pair-blueprint.ts'
 import { blueprintHttpUrl } from './superagent/host/staffing.ts'
 
-/** What the receiving host's browser owner passes on `accept` to auto-admit the paired party onto one local canvas. */
-export type PairAutoAdmitInput =
-  | {
-    /** Existing local canvas name on the receiving host. */
-    readonly canvas: string
-    /** Qualified remote session member ref belonging strictly to `half.other`: `<peerTeam>/<8hex>@<peerFp8>`. */
-    readonly member: string
-  }
-  | {
-    /** Existing superagent team canvas name on the receiving host. */
-    readonly canvas: string
-    /** External CLI identity handle `<agent-name>/<16hex>` actively deposited on `half.other`. */
-    readonly requester: string
-  }
-
 /** Verified identity facts of the proposing party from the signed paired blueprint + live first-contact card. */
 export interface VerifiedPairAdmissionParty {
   /** Signed `half.other` (`<peerTeam>@<fp8>` + Ed25519 SPKI public key) from the verified paired blueprint. */

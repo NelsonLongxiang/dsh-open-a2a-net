@@ -93,11 +93,6 @@ export function admittedReceipt(ledger: TaskLedger, caller: string, target: stri
   if (transportId !== receiptTaskId(receipt.taskId, kind, envelope?.question, envelope?.progress)) return undefined
   return { taskId: receipt.taskId, kind, ...(kind === 'attention' && envelope?.question !== undefined ? { questionId: envelope.question.id } : {}) }
 }
-/** The admitted task id, or undefined (see admittedReceipt). */
-export function receiptOfAdmitted(ledger: TaskLedger, caller: string, target: string, message: string, transportId: string): string | undefined {
-  return admittedReceipt(ledger, caller, target, message, transportId)?.taskId
-}
-
 /** The bounds from config: a non-finite or negative value falls back to the default, never to no limit (NaN compares false). */
 export function receiptBypassLimitsFrom(progressMax: number, progressIntervalMs: number, attentionMax: number = RECEIPT_BYPASS_DEFAULTS.attentionMax): ReceiptBypassLimits {
   return {

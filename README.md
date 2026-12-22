@@ -455,7 +455,7 @@ pnpm verify        # verify:core wrapped in a "zero leftover temp directories" g
 pnpm test          # ALL vitest layers L0-L3 (gates included)
 pnpm test:unit     # L0 — pure logic, usually no fiber and no sockets (stores, codecs, jsdom components); a few exceptions:
                    #     cli-args / cli-receipt / cli-thread start a loopback HTTP server to test the real CLI,
-                   #     receipt-retry / superagent-role-tools-scope build a bare cordis Context
+                   #     superagent-role-tools-scope builds a bare cordis Context
 pnpm test:wire     # L1 — ONE real plugin instance over real HTTP against faked peers
 pnpm test:mesh     # L2 — >=2 REAL nodes (own homes/keys/peers.json) over real HTTP: the
                    #     cross-machine equivalent, incl. fault injection (clock-skew cards,

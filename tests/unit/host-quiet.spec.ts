@@ -19,12 +19,13 @@ import type { QueueRow } from '../../src/queue-guard.ts'
 import { TaskLedger } from '../../src/task-ledger.ts'
 import { RoleTools, memberBoundary, roleToolRefusal, type Role, type RoleAgent } from '../../src/superagent/host/role-tools.ts'
 import {
-  HOST_QUIET_FIELDS,
   buildHostQuietSnapshot,
   registerHostQuiet,
   type HostQuietAgent,
   type HostQuietSnapshot,
 } from '../../src/tools/host-quiet.ts'
+
+const FIELDS = ['at', 'inFlight', 'queued', 'running', 'sessions']
 
 // A plugin booted with `superagent: true` otherwise starts this machine's `ygl-trees db init` and does not wait for it: when
 // this file runs alone it outlives the run and creates the run's ygl home again after the global teardown removed it.
@@ -102,7 +103,7 @@ describe('a2a_host_quiet (#1048)', () => {
     })
 
     // Strict key allowlist
-    expect(Object.keys(snap).sort()).toEqual([...HOST_QUIET_FIELDS].sort())
+    expect(Object.keys(snap).sort()).toEqual(FIELDS)
     expect(snap).toEqual({
       at: '2026-12-04T06:00:00.000Z',
       sessions: 2,
@@ -309,7 +310,7 @@ describe('a2a_host_quiet (#1048)', () => {
     expect(tool).toBeDefined()
 
     const memberOut = await tool!.execute({}, { agent: { id: memberId } })
-    expect(Object.keys(memberOut).sort()).toEqual([...HOST_QUIET_FIELDS].sort())
+    expect(Object.keys(memberOut).sort()).toEqual(FIELDS)
     expect(memberOut).toEqual({
       at: '2026-12-04T06:07:00.000Z',
       sessions: 1,
@@ -364,7 +365,7 @@ describe('a2a_host_quiet (#1048)', () => {
     const execAs = (id: string): ToolRunContext => ({ signal: new AbortController().signal, agent: { id } }) as unknown as ToolRunContext
     const out = await tool!.execute({}, execAs(memberId)) as HostQuietSnapshot
 
-    expect(Object.keys(out).sort()).toEqual([...HOST_QUIET_FIELDS].sort())
+    expect(Object.keys(out).sort()).toEqual(FIELDS)
     expect(typeof out.at).toBe('string')
     expect(Number.isNaN(Date.parse(out.at))).toBe(false)
     expect(out.sessions).toBe(2)
@@ -556,7 +557,7 @@ describe('a2a_host_quiet (#1048)', () => {
 
       // While fresh: unjoined superagent team member succeeds via isTeamMember (kills Q6 & Q8) and sees queued=1
       const freshOut = await tool!.execute({}, execAs(memberId)) as HostQuietSnapshot
-      expect(Object.keys(freshOut).sort()).toEqual([...HOST_QUIET_FIELDS].sort())
+      expect(Object.keys(freshOut).sort()).toEqual(FIELDS)
       expect(freshOut.sessions).toBe(2)
       expect(freshOut.running).toEqual([])
       expect(freshOut.queued).toBe(1)

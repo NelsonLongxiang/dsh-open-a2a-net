@@ -28,7 +28,6 @@ import {
 } from '../../src/session-transcript.ts'
 import {
   readPlainJsonlTailSlice,
-  readPlainJsonlTailWindow,
   readSessionLogTailBounded,
   readSessionPage,
   TRANSCRIPT_PLAIN_TAIL_MAX_WINDOW_BYTES,
@@ -276,7 +275,7 @@ describe('#990: avoid full-history memory amplification on large session logs an
     const logPath = join(root, 'b1', ID, 'session.jsonl')
 
     // Direct window helper reads strictly <= window bytes and strips any torn leading line.
-    const win = readPlainJsonlTailWindow(logPath, buf.length, 512)
+    const win = readPlainJsonlTailSlice(logPath, buf.length, 512).buffer
     expect(win.length).toBeLessThanOrEqual(512)
     expect(win.toString('utf8')).toContain('FINAL_TURN_WINDOW')
     expect(win.toString('utf8')).not.toContain('old-0-')

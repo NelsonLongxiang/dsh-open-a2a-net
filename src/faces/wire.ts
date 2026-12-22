@@ -239,8 +239,6 @@ export interface WireDeps {
   readonly localSessionOfHandle: (ref: string) => string | undefined
   readonly cancelQueuedTask: (taskId:string, message:string, sender:string, original?: import('../task-ledger.ts').TaskRecord) => Promise<{removed:boolean;steered:boolean}>
   readonly followupRelay: (agent: Agent, text: string, sender?: string, localFrom?: string, taskId?: string, callerKey?: string, taskExpected?:boolean) => 'inserted'|void
-  readonly steerRelay: (agent: Agent, text: string, sender?: string) => void
-  readonly fromClause: (from: string) => string
   readonly sanitizeFromClause: (from: string) => string
   readonly armReceiptAutosend: (target: Agent, taskId: string, callerTeam: string | undefined, deliveredText: string, steerFloor: number) => void
   /** #114 S5: the target's session-log length, read just before a steer. */
@@ -338,8 +336,7 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
     probeConsumption,
     sessionTeamOf,
     localSessionOfHandle,
-    steerRelay, followupRelay, cancelQueuedTask,
-    fromClause,
+    followupRelay, cancelQueuedTask,
     sanitizeFromClause,
     armReceiptAutosend,
     eventCountOf,

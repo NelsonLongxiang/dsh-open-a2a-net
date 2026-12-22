@@ -474,7 +474,6 @@ describe('#990 Slice 1: read-only member session reset candidate evaluation', ()
         id8: (s: string) => s.slice(0, 8),
         sessionLabelOf: (s: string) => s,
         sessionTeamOf: () => '',
-        ownCanvasHandleOf: () => '',
         localSessionOfHandle: () => undefined,
         canvasTeamsOfSession: () => [],
         nodeMetadataOf: () => ({}),

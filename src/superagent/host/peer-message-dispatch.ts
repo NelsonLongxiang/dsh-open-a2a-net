@@ -21,7 +21,6 @@ import type { RegisteredLegacyTool } from './ticket-dispatch.ts'
 export const PEER_MESSAGE_PILOT_ACTIONS = [
   ['team', 'peer-message'],
 ] as const
-export type PeerMessagePilotAction = typeof PEER_MESSAGE_PILOT_ACTIONS[number]
 export type PeerMessageKey = 'team/peer-message'
 
 const str = { type: 'string' } as const

@@ -12,7 +12,7 @@ import { networkInterfaces } from 'node:os'
 import { getHeapStatistics } from 'node:v8'
 import { selectLanIPv4 } from './lan-ip.ts'
 import { isLinkKey, normalizeLinkKeys, originOf, outboundKeyFor } from './link-keys.ts'
-import { dirname, isAbsolute, join, resolve } from 'node:path'
+import { dirname, join } from 'node:path'
 import { resolveDshHome } from '@deepseek-ai/dsh-home-paths'
 // The package own version, read from package.json at load time so the
 // panel never drifts from the manifest the installer actually resolved.
@@ -47,7 +47,7 @@ import { fileURLToPath } from 'node:url'
 import { JoinedSessions, type JoinedReloadResult } from './joined-store.ts'
 import { createHandoverWake } from './handover-wake.ts'
 import { ExposureStore } from './exposure-store.ts'
-import { applyOwnerSettings, loadSeatNames, onHomeA2aWritten, writeHomeA2a, type OwnerSettings } from './owner-settings.ts'
+import { loadSeatNames, onHomeA2aWritten, writeHomeA2a } from './owner-settings.ts'
 import { createLiveNetConfig, forgetPeerEntries } from './live-net-config.ts'
 import { CLI_HANDLE_RE, CliDepositStore, markReturnedReceipt, remoteCliTarget, type ReceiptSettlement } from './cli-deposit.ts'
 import { WakeBlockedError, WakeCoordinator, canQueueBlockedWake, heapPressureWarning, isGlobalWakeBudgetBlock, readProcessSwapBytes, wakeRefusalText, type WakeBlockReason, type WakePath, type WakePriority } from './wake-guard.ts'
@@ -62,8 +62,7 @@ import { createDirectForward, ForwardBirths, preflightDirectForward, receiptBypa
 import { retiredRosterWarnings } from './retired-roster.ts'
 import { PeerStore } from './peer-store.ts'
 import { SelfReferralFilter } from './self-suppress.ts'
-import { resolveStageMount } from './stage-mount.ts'
-import { TaskLedger, TASK_STALE_TTL_MS, SUMMARY_CAP, ARCHIVE_CAP, archivedEndedBy, briefOf, type OutboundBirth, type ReceiptResolvedInfo, type Sender, type SettlementJudge, type TaskRecord } from './task-ledger.ts'
+import { TaskLedger, TASK_STALE_TTL_MS, SUMMARY_CAP, briefOf, type OutboundBirth, type ReceiptResolvedInfo, type Sender, type SettlementJudge, type TaskRecord } from './task-ledger.ts'
 import { formatReceipt, holdsRow, parseReceipt, receiptExtras, receiptTaskId, taskIdRefusal } from './receipt.ts'
 import { holdsOpenTicket, readSelfChecks, readSeatNotes } from './superagent/host/self-check-read.ts'
 import { SuperagentHost, workerRemotes } from './superagent/host/index.ts'
@@ -84,8 +83,7 @@ import {FollowupAcceptanceUnknown,ACCEPTANCE_UNKNOWN_NOTE,ACCEPTANCE_INSERTED_NO
 import { capacityRefusalOf, capacityRefusalNote, capacityRefusalFields, type CapacityRefusal } from './task-delivery-capacity.ts'
 import { ReceiptOutbox, receiptBirth, receiptTransportId, receiptPayloadHash, type ReceiptOutboxRecord, type ReceiptLane, type ReceiptAttemptResult } from './receipt-outbox.ts'
 import { receiptFailure, readReceiptReplay, RECEIPT_RETRYABLE, RECEIPT_NOT_INSERTED, RECEIPT_CONFIRMED, RECEIPT_PRECONNECT_REFUSED } from './receipt-retry.ts'
-import { IdempotencyStore, WIRE_ERROR_IDEMPOTENCY_CONFLICT, WIRE_ERROR_REPLAY_REJECTED, peerPayloadFingerprint, type IdempotencyStats } from './idempotency-store.ts'
-import { refuseIfBudgetExhausted } from './recursion-guard.ts'
+import { IdempotencyStore, WIRE_ERROR_IDEMPOTENCY_CONFLICT, WIRE_ERROR_REPLAY_REJECTED, peerPayloadFingerprint } from './idempotency-store.ts'
 import { createFloodGuard, fileChannelAdvice } from './flood-guard.ts'
 import { createQueueGuard, queueFullRefusal, QUEUE_FULL_NEXT, WIRE_ERROR_QUEUE_FULL } from './queue-guard.ts'
 import { resolveZone, type ZoneCardFetch } from './zone.ts'
@@ -93,7 +91,7 @@ import { registerA2aNetworkSkill } from './skill-registration.ts'
 import { isRootOriginUrl, sameMountedUrl, originClaimTeamWarning, originClaimForeignCard, requestAudiences, signOriginClaim, verifyOriginClaim as verifyOriginClaimOf, type CliDepositCard, type OriginClaimTarget, type OriginClaimVerdict } from './origin-claim.ts'
 import { allOwnClaimUrls, cardListsOwnClaim, claimUrlForTarget, isOwnClaimCaller, normalizeOriginClaimByPeer, originClaimByPeerWarning, ownClaimUrlsForPeer } from './origin-claim-by-peer.ts'
 import { AuthObserver, type AffectedEntry } from './auth-observer.ts'
-import { claimCovers, allowlistVersion, authorizationRef, buildAuthorization, type SettlementRefusal, callerAdmission, localCandidateAdmission, canonicalAllowlist, judgeSettlement, type Settler, joinedFaceAdmission, refusalOf, sameZoneAdmission, type Admission, type AdmissionRecords, type AllowlistInputs, type PeerOrgEntry, type RemoteCliProof, recheckRemoteCliAuthorization, recheckCallerAdmission } from './task-auth.ts'
+import { claimCovers, allowlistVersion, authorizationRef, buildAuthorization, type SettlementRefusal, callerAdmission, localCandidateAdmission, canonicalAllowlist, judgeSettlement, type Settler, joinedFaceAdmission, refusalOf, type Admission, type AdmissionRecords, type AllowlistInputs, type PeerOrgEntry, type RemoteCliProof, recheckRemoteCliAuthorization, recheckCallerAdmission } from './task-auth.ts'
 import { activeDelegationHolder, validateLocalDelegation, type WireHandoffPayload } from './task-delegation.ts'
 import type { Context, Events } from '@deepseek-ai/cordis'
 // Type-only: the vendored timer plugin's declaration merging is what puts
@@ -119,7 +117,6 @@ import type { } from '@deepseek-ai/dsh-session-persistence'
 // the api gateway package (4f00a8b82a).
 import type { } from '@deepseek-ai/dsh-api-session-controller'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { defineTool } from '@deepseek-ai/dsh-tools'
 // JsonValue is declared locally instead of imported from @deepseek-ai/dsh-tools
 // or dsh-session: those packages re-export the type through a dsh-session
 // index.d.ts `export type { JsonValue } from './json.ts'` chain that breaks
@@ -155,7 +152,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { liveRootAgents } from './live-roots.ts'
 import { A2aClient, RELAY_SEND_BUDGET_MS, type A2aFetch, type A2aSchedule, type CardFetchOutcome, type RelayRoute } from './a2a-client.ts'
-import { MAX_LAYOUT_BODY_BYTES, WIRE_ERROR_PAYLOAD_TOO_LARGE, withinRouteBodyCap } from './transport-caps.ts'
+import { WIRE_ERROR_PAYLOAD_TOO_LARGE } from './transport-caps.ts'
 import { BoundedCardCache, CARD_CACHE_CAP, type CardCacheEntry, type InFlightRoute, type RouteActivityEntry } from './runtime.ts'
 import { registerAdminFaces } from './faces/admin.ts'
 import { scopeHints } from './scope-hints.ts'
@@ -167,7 +164,7 @@ import { NodeStore } from './node-store.ts'
 import { createNodeBinder, NodeBindings, reminderMessage } from './node-bind.ts'
 import { NodeTasks, settledReminder } from './node-tasks.ts'
 import { githubProbe } from './node-github.ts'
-import { NEUTRAL_SOURCES, NodeReviewQueue, SessionTaint, localRoute, toolTaint } from './node-self.ts'
+import { NodeReviewQueue, SessionTaint, localRoute, toolTaint } from './node-self.ts'
 import { registerBuilderIssueTools, registerBuilderTools, type InventoryInput } from './superagent/host/builder-tools.ts'
 import { hostDiffWiring } from './superagent/host/builder-diff-state.ts'
 import { BuilderRegistry } from './superagent/host/builder-registry.ts'; import { BLUEPRINT_REVIEW_TTL_MS, BuilderRequestStore, buildBlueprintView, delegateRequestIdFrom } from './superagent/host/builder-requests.ts'; import { BlueprintCardLedger, BlueprintCards } from './superagent/host/blueprint-card.ts'
@@ -191,7 +188,7 @@ import { TeamMcpTools } from './superagent/host/team-mcp-tools.ts'
 import { missingReceiptReturn, sameReceiptReturn } from './receipt-return-guard.ts'
 import { createProviderCacheUsageTracker, registerTeamRolePrompt, teamRoleResidentProbe, type TeamRolePromptResolver } from './superagent/host/team-role-prompt.ts'
 import { sessionEventAt, sessionEventCount, sessionEventsView, type IndexedEvents, type SessionEventSource } from './session-events.ts'
-import { browserOwnerProof, configureOwnerDelegates, configureOwnerHost, configureOwnerRefusalAudit, keepControlRefusal, scopedOwnerControl, touchesRules } from './superagent/host/owner-proof.ts'
+import { browserOwnerProof, configureOwnerDelegates, configureOwnerHost, configureOwnerRefusalAudit, keepControlRefusal, scopedOwnerControl } from './superagent/host/owner-proof.ts'
 import { OwnerRefusalAudit } from './superagent/host/owner-refusal-audit.ts'
 import { createOwnerDelegateVerifier } from './superagent/host/owner-delegate-verifier.ts'
 import { OwnerDelegates, readOwnerDelegateAudit } from './superagent/host/owner-delegate.ts'
@@ -250,7 +247,7 @@ import { SessionFile } from './session-file.ts'
 import { PI_PLATFORM, piDeliverable, piSeatAdmission } from './superagent/platforms/pi.ts'
 import { cancelAgentTurn, memberTurnFrom, personMessageFrom, selectSessionModel, stageCardFiles } from './superagent/session-reads.ts'
 import { createFileTools, isSameHostFileTarget } from './tools/files.ts'
-import { BLOB_FILE_MAX, BlobStore, formatFileRef, parseFileRef } from './blob-store.ts'
+import { BlobStore, parseFileRef } from './blob-store.ts'
 import { DECISION_PENDING_BY, decisionPendingAudience } from './superagent/host/decisions.ts'
 import { canvasCandidateMatches, canvasTargetAmbiguous, peerDirectoryRows, routableCallerLabel, sessionCandidateMatches, unroutableCallerNote } from './peer-directory.ts'
 import { createActTools } from './tools/act.ts'
@@ -929,26 +926,11 @@ export function apply(ctx: Context, bootConfig: Config): void {
    * node's card there, undefined while unknown or when the card is ours. Set by readOwnPublishedCard().
    */
   let foreignCardMessage: string | undefined
-  /** When the last completed read finished; 0 means none yet. A verdict is re-read after cardTtl/4 (see readOwnCardIfStale). */
+  /** When the last completed read finished; 0 means none yet. A verdict older than cardTtl/4 counts as unknown. */
   let ownCardReadAt = 0
   let ownCardReadInFlight: Promise<void> | undefined
   function foreignCardAtOwnUrl(): string | undefined {
     return foreignCardMessage
-  }
-  /**
-   * Read our own published card if the verdict is missing or older than cardTtl/4 (#1214).
-   *
-   * On demand, not on a timer: the verdict only matters when this host is about to sign an
-   * origin claim, and a background read fires even on hosts that never push — an un-awaited global
-   * fetch per refresh, invisible to config.isolated and counted by anything that stubs global fetch
-   * (tests/wire/apply.spec.ts counts every fetch a directory sweep makes). Callers await this.
-   */
-  async function readOwnCardIfStale(signal?: AbortSignal): Promise<void> {
-    const interval = Math.max(1, Math.floor(config.cardTtlMs / 4))
-    if (ownCardReadAt !== 0 && Date.now() - ownCardReadAt < interval) return
-    if (ownCardReadInFlight !== undefined) return ownCardReadInFlight
-    ownCardReadInFlight = readOwnPublishedCard(signal).finally(() => { ownCardReadInFlight = undefined })
-    return ownCardReadInFlight
   }
   /**
    * #1214 review round 3: the door the operator uses to CONFIRM a fix must not answer with a
@@ -1957,11 +1939,6 @@ export function apply(ctx: Context, bootConfig: Config): void {
       })),
       ...canvasStore.state() }
   }
-  function ownCanvasHandleOf(id: string, includeArchived = false): string | undefined {
-    const handle = `${config.team}/${id8(id)}`
-    return localHandleResolver(includeArchived)(handle) === id ? handle : undefined
-  }
-
   /**
    * gh#152: a local session's canvas teams as every READ face sees them — the
    * stored member id, or one of this host's own handles that reads as this
@@ -2991,7 +2968,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
         reminderDiagnostics:()=>({...idleReminders.diagnostics}),
         nudgeEscalations:()=>nudgeObservations.snapshot(),
         ownerConsentWaiting: () => structuredConsent ? consentWaiting(consentGate.list().filter(record => deadConsent(record) === undefined), Date.now(), consentGate.loadError !== undefined) : undefined,
-        a2aDirPrivacy, ctx, config, logger, home, session, lanIp, PLUGIN_VERSION, controlRoute, controlTrustedWithoutKey, readJsonBody, peerFetch, peerStore, peerLinkState, originClaimHeaders, refreshRemoteRows, joinedSessions, exposureStore, cliDeposits, canvasStore, revokeCanvasMember, canvasMigrationState, canvasMemberForWrite, cliHomeForAdd, cliHomeOptions, layoutStore, taskLedger, idempotencyStore, inFlightRoutes, recentActivity, teamAuditRing, reportRing, sessionNodes, liveRoots, mountSessionNode, coldJoinedIds, prewarmStatus, reconcileStatus, asleepOf: id => asleepOf(id) ?? (asleepNow(id) ? { since: droppedAt.get(id) ?? bootStartedAt } : undefined), awakeWhyOf: id => awakeWhy.get(id), openInPage: ids => { for (const id of ids) if (liveRoots.has(id)) openInPageAt.set(id, Date.now()) }, wakeGuard: () => wakeCoordinator.snapshot(), parkedFollowups: () => parkedFollowups.observe(liveRoots), ticketDirs: () => ticketDirRetirer?.state(), teamRolePrompt: () => { const metrics = teamRoleResolver?.metrics(); if (metrics === undefined) return undefined; const teamSessions: Array<{ readonly key: object; readonly events: IndexedEvents }> = []; for (const [id, agent] of liveRoots) if (superagentTeams?.ofSession(id) !== undefined) teamSessions.push({ key: agent, events: sessionEventsOf(agent) }); return { ...metrics, providerCache: providerCacheTracker.summarize(teamSessions) } }, superagentYgl: () => { if (superagentTeams === undefined) return undefined; const hasToolOn = (id: string, name: string): boolean => { try { const agent = ctx.get('agents')?.get(SessionId(id)) as RoleAgent | undefined; return agent?.ctx?.tools?.get(name, scopeKeyOf(agent.ctx)) !== undefined } catch { return false } }; return buildSuperagentYglState({ teams: superagentTeams.rows().flatMap(row => { const team = superagentTeams!.get(row.id); if (team === undefined) return []; const routerId = team.settings.router !== undefined && team.settings.router !== '' ? team.settings.router : null; const routerLoaded = routerId !== null && (liveRoots.has(routerId) || sessionNodes.has(routerId)); return [{ teamId: row.id === '' ? 'primary' : row.id, canvas: team.settings.canvas ?? null, routerSessionId: routerId, routerLoaded, routerPreset: routerId !== null ? (sessionPresetOf(routerId) ?? null) : null, routerRegisteredYglTools: routerId !== null ? YGL_WORK_TOOLS.filter(name => hasToolOn(routerId, name)) : [], routerExtraTools: team.settings.extraTools?.router ?? [], teamMcpServers: team.settings.mcp ?? [], teamMcpStatuses: team.mcp.status() }] }) }) }, id8, sessionLabelOf, sessionTeamOf, ownCanvasHandleOf, localSessionOfHandle, canvasTeamsOfSession, nodeMetadataOf, canvasTeamOf, archivedSessionFilter, syncJoinedFromDisk, pruneArchivedJoins, pruneCanvasMemberships, verifyOriginClaim, callerLinkedToThisHost, cachedCardFetch, authorizationView,
+        a2aDirPrivacy, ctx, config, logger, home, session, lanIp, PLUGIN_VERSION, controlRoute, controlTrustedWithoutKey, readJsonBody, peerFetch, peerStore, peerLinkState, originClaimHeaders, refreshRemoteRows, joinedSessions, exposureStore, cliDeposits, canvasStore, revokeCanvasMember, canvasMigrationState, canvasMemberForWrite, cliHomeForAdd, cliHomeOptions, layoutStore, taskLedger, idempotencyStore, inFlightRoutes, recentActivity, teamAuditRing, reportRing, sessionNodes, liveRoots, mountSessionNode, coldJoinedIds, prewarmStatus, reconcileStatus, asleepOf: id => asleepOf(id) ?? (asleepNow(id) ? { since: droppedAt.get(id) ?? bootStartedAt } : undefined), awakeWhyOf: id => awakeWhy.get(id), openInPage: ids => { for (const id of ids) if (liveRoots.has(id)) openInPageAt.set(id, Date.now()) }, wakeGuard: () => wakeCoordinator.snapshot(), parkedFollowups: () => parkedFollowups.observe(liveRoots), ticketDirs: () => ticketDirRetirer?.state(), teamRolePrompt: () => { const metrics = teamRoleResolver?.metrics(); if (metrics === undefined) return undefined; const teamSessions: Array<{ readonly key: object; readonly events: IndexedEvents }> = []; for (const [id, agent] of liveRoots) if (superagentTeams?.ofSession(id) !== undefined) teamSessions.push({ key: agent, events: sessionEventsOf(agent) }); return { ...metrics, providerCache: providerCacheTracker.summarize(teamSessions) } }, superagentYgl: () => { if (superagentTeams === undefined) return undefined; const hasToolOn = (id: string, name: string): boolean => { try { const agent = ctx.get('agents')?.get(SessionId(id)) as RoleAgent | undefined; return agent?.ctx?.tools?.get(name, scopeKeyOf(agent.ctx)) !== undefined } catch { return false } }; return buildSuperagentYglState({ teams: superagentTeams.rows().flatMap(row => { const team = superagentTeams!.get(row.id); if (team === undefined) return []; const routerId = team.settings.router !== undefined && team.settings.router !== '' ? team.settings.router : null; const routerLoaded = routerId !== null && (liveRoots.has(routerId) || sessionNodes.has(routerId)); return [{ teamId: row.id === '' ? 'primary' : row.id, canvas: team.settings.canvas ?? null, routerSessionId: routerId, routerLoaded, routerPreset: routerId !== null ? (sessionPresetOf(routerId) ?? null) : null, routerRegisteredYglTools: routerId !== null ? YGL_WORK_TOOLS.filter(name => hasToolOn(routerId, name)) : [], routerExtraTools: team.settings.extraTools?.router ?? [], teamMcpServers: team.settings.mcp ?? [], teamMcpStatuses: team.mcp.status() }] }) }) }, id8, sessionLabelOf, sessionTeamOf, localSessionOfHandle, canvasTeamsOfSession, nodeMetadataOf, canvasTeamOf, archivedSessionFilter, syncJoinedFromDisk, pruneArchivedJoins, pruneCanvasMemberships, verifyOriginClaim, callerLinkedToThisHost, cachedCardFetch, authorizationView,
         indexUrl: import.meta.url, enforceRefused,
         teamCanvasRefusal: (canvas: string, member: string) => superagentTeams?.canvasMemberRefusal(canvas, member, sessionPresetOf),
         sessionPresetOf, memberAccepting: memberAcceptState,
@@ -3188,7 +3165,6 @@ export function apply(ctx: Context, bootConfig: Config): void {
           // #1408: a joined seat running without its node is published as live, not left out of both kinds of row.
           syncJoinedFromDisk()
           syncJoinedLiveRoots()
-          const isArchived = archivedSessionFilter()
           // Discovery invisibility for unjoined sessions (owner ruling B,
           // 2026-09-02): an unjoined session node is not advertised at all —
           // peers neither see it in the card's sessionTeams nor can address
@@ -5016,11 +4992,6 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     }),
   }
 
-  /** W1/W2 shared-team admission (see sameZoneAdmission in src/task-auth.ts). */
-  function sameZoneSharedTeamRefusal(caller: string, targetTeam?: string): string | undefined {
-    return refusalOf(sameZoneAdmission(admissionRecords, caller, targetTeam))
-  }
-
   /** W1: the joined-face gate of the local dispatch candidate (see joinedFaceAdmission). */
   function joinedFaceAdmissionRefusal(callerSession: string | undefined, targetTeam?: string): string | undefined {
     const verdict = joinedFaceAdmission(admissionRecords, callerSession, targetTeam)
@@ -5352,8 +5323,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       probeConsumption,
       sessionTeamOf,
       localSessionOfHandle,
-      steerRelay, followupRelay, cancelQueuedTask,
-      fromClause,
+      followupRelay, cancelQueuedTask,
       sanitizeFromClause,
       armReceiptAutosend,
       eventCountOf: (agent: Agent) => sessionEventCountOf(agent),
@@ -5824,17 +5794,9 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
   observeAuthorization('boot')
 
   /** Security headers omit all unsigned peer display metadata. */
-  function fromClause(from: string): string {
+  function sanitizeFromClause(from: string): string {
     const caller = from.replace(/[\x00-\x1f\x7f\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff\uff08\uff09\ufe59\ufe5a]/g, '')
     return `from ${JSON.stringify(caller)}`
-  }
-
-  function sanitizeFromClause(from: string): string {
-    return fromClause(from)
-  }
-
-  function hostDirectHeader(team: string, taskId: string, from: string, proofClause: string): string {
-    return `[A2A direct] (task ${taskId}) ${proofClause} ${sanitizeFromClause(from)} (routed to ${team}) sent:`
   }
 
   /**
@@ -6084,25 +6046,25 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     approvalOf: id => { const h = superagentTeams?.ofSession(id); return h === undefined ? undefined : { approver: h.isDecisionApprover(id), observer: h.isObserver(id), delegationEnabled: h.settings.observerDecides?.armedAt !== undefined && !h.settings.paused } },
     nudgeEscalations:()=>nudgeObservations.snapshot(),
     peerChannelsOf: id => superagentTeams?.ofSession(id)?.refreshPeerGrants(id) ?? Promise.resolve([]),
-    ctx, config, logger, session, lanIp, get ownCardUrl() { return ownCardUrl }, ownPublicKey: encodePublicKey(createPublicKey(nodePrivateKey)), peerStore, taskLedger,
+    ctx, config, get ownCardUrl() { return ownCardUrl }, ownPublicKey: encodePublicKey(createPublicKey(nodePrivateKey)), peerStore, taskLedger,
     inFlightRoutes, recentActivity, joinedSessions, sessionNodes, canvasStore,
-    exposureStore, idempotencyStore, cardCache,
+    idempotencyStore, cardCache,
     id8, sessionTeamOf,
     nodeMetadataOf, canvasTeamOf, memoizedCardFetch, mapBounded,
     // Hot-applied owner settings: getters keep the tools' call-time read live.
     // Passing these by value snapshots the apply-scope lets and silently
     // disables owner-settings hot-apply (teams scoping).
     get ownerTeamScope() { return ownerTeamScope },
-    teamAuditRing, reportRing, a2aJoinGateRefusal, observeAuthorization,
-    settlePeerCard, peerCardOutcome, client, listDirectoryTeams, canvasTeamsOfSession, localHandleResolver, canvasMigrationState,
+    teamAuditRing, a2aJoinGateRefusal, observeAuthorization,
+    settlePeerCard, peerCardOutcome, listDirectoryTeams, canvasTeamsOfSession, localHandleResolver, canvasMigrationState,
     SWEEP_CONCURRENCY,
   })
   infoTools.registerWhoami()
 
   const actTools = createActTools({
-    ctx, config, logger, sessionNodes, joinedSessions,
+    ctx, config, logger, joinedSessions,
     exposureStore, reportRing, recordTeamAudit,
-    a2aJoinGateRefusal, id8, routeTrunk,
+    id8, routeTrunk,
     ...(progressive !== undefined ? { alias: progressive.alias } : {}),
   })
   actTools.registerExposure()

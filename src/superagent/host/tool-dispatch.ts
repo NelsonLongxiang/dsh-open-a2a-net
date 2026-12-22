@@ -673,13 +673,3 @@ export function resolveCredentialBlockTarget(opts: {
   }
   return { ok: true, capabilityId: targetId, targetKind: canonical !== undefined ? 'canonical-a2a' : 'native-tool' }
 }
-
-/**
- * B2 guard for `tool/request`: refuses blanket root names (`a2a`, `run_code`) BEFORE `already-yours` (#909 §2.3 B2).
- */
-export function rootToolRequestRefusal(requestedTool: string): string | undefined {
-  if (isRootGrantRefusedName(requestedTool)) {
-    return `${requestedTool} is a root envelope or transport and cannot be requested or granted as a whole`
-  }
-  return undefined
-}

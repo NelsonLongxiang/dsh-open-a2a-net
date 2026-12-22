@@ -13,9 +13,6 @@
 import { readdirSync, readFileSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 
-/** The scope a `run_code` worker lives in: `dsh-subprocess-<hostPid>-<id>.scope`. */
-export const SUBPROCESS_SCOPE_PREFIX = 'dsh-subprocess-'
-
 /** Same bound as upstream `dsh-subprocess-local/src/linux-scope.ts`, so a hung user bus cannot block the host. */
 const SYSTEMCTL_TIMEOUT_MS = 5_000
 

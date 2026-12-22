@@ -23,7 +23,3 @@ export function hostAutoDecisionNote(deliveryId: string, cardId: string, option:
     hostAutoDecision: { cardId, option, minutes, human: false },
   }
 }
-
-/** Whether a ticket input is a host automatic decision (so it is never read as a person's word). */
-export const isHostAutoDecision = (input: TicketInput): input is HostAutoDecisionNote =>
-  input.kind === 'note' && 'hostAutoDecision' in input && (input as { hostAutoDecision?: { human?: unknown } }).hostAutoDecision?.human === false

@@ -2,27 +2,10 @@
  * superagent: the team page search over one team's records (moved out of host/index.ts for the #570 line ratchet).
  * @module @nelsonlongxiang/dsh-open-a2a-net/superagent/host/search
  */
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
-import { randomUUID } from 'node:crypto'
-import { dirname, join } from 'node:path'
-import { Engine, UserError, reasonText, ticketStage, type Assessor, type Candidate, type Outbox, type Reason, type Ticket, type Trigger, type ReceiveResult } from '../upstream/dsh-superagent/src/core/index.ts'
-import { JsonRepositories, type StoredMessage } from './store.ts'
-import { A2aSource } from './a2a-source.ts'
-import { MemberExecutor, transientError, type MemberTurn, type PrepareRunner } from './executor.ts'
-import { ReviewRequests } from './review-requests.ts'
-import { RuleChanges, memberScope, type RuleScope } from './rule-changes.ts'
-import { SettingsHistory } from './settings-history.ts'
-import { HealthReminders, HEALTH_TICK_MS, type HealthProblem } from './health-reminders.ts'
-import { DECISION_FILES_MAX, DecisionBook, oneClick, parseDecision, ticketCardId, type DecisionFile, type DecisionSpec, type StoredCard } from './decisions.ts'
-import { parseFileRef } from '../../blob-store.ts'
-import { GITHUB_SOURCE, PrFollower, defaultGh, parsePullRequest, type GhRun } from './pr-follow.ts'
-import { IssueSource } from './github-issues.ts'
-import type { ReportState } from '../upstream/dsh-superagent/src/core/index.ts'
-import { MEMBER_PRESET, OBSERVER_PRESET, ROUTER_PRESET, type Role } from './role-tools.ts'
-import { CLI_HANDLE_RE } from '../../cli-deposit.ts'
-import { DEFAULT_SETTINGS, WORKBENCH_CLI, WORKBENCH_OWNER, OBSERVER_OPEN_MAX, PROMPT_MAX, observerActor, observerOfActor, parseSettings, parseStoredSettings, policyEffects, policyVersion, teamPolicy, teamScope, type RemoteMember, type TeamSettings } from './policy.ts'
-import { agentLedEnd, clip, TEXT_CAP, presetRefusal, notTakenText, OTHER_TICKETS_SHOWN, ORIGIN_LINE_NOTE, OBSERVER_LINE, candidateCard, YGL_WRITE, YGL_CARD_LINES } from './cards.ts'
-import type { SuperagentHostDeps, PersonMessage, WorkbenchVia } from './deps.ts'
+import { ticketStage, type Trigger } from '../upstream/dsh-superagent/src/core/index.ts'
+import { JsonRepositories } from './store.ts'
+import { DecisionBook } from './decisions.ts'
+import { clip } from './cards.ts'
 
 /**
  * The team page's 搜索 (upstream's search): a person looks for a request, a thread, a ticket, or a decision card by

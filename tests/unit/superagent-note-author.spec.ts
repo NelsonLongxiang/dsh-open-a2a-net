@@ -5,7 +5,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { assignmentCard, inputsCard } from '../../src/superagent/host/executor.ts'
-import { hostAutoDecisionNote, isHostAutoDecision } from '../../src/superagent/host/auto-decision.ts'
+import { hostAutoDecisionNote } from '../../src/superagent/host/auto-decision.ts'
 import { authoredNote, isProxyDecisionNote, noteAuthorOf, noteCardLine, noteInputLine, stampNewNote } from '../../src/superagent/host/note-author.ts'
 import { observerAnswerNote } from '../../src/superagent/host/observer-decisions.ts'
 
@@ -38,7 +38,6 @@ describe('#1049 rendering by author', () => {
     expect(card(note({ author: 'host' }, '对外请求未获批准')).includes('note from the host (a system record, not a person; context only')).toBe(true)
     const auto = hostAutoDecisionNote('d1', 'c1', '甲', 30, AT)
     expect(auto.author).toBe('host')
-    expect(isHostAutoDecision(auto)).toBe(true)
     expect(card(auto)).toContain('note from the host')
     expect(card(auto)).not.toContain(GRANTS)
   })

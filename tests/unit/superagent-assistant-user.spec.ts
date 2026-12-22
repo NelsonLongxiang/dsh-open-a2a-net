@@ -12,7 +12,7 @@ import { mkdtempSync } from '../temp-dirs.ts'
 import { SuperagentHost } from '../../src/superagent/host/index.ts'
 import { registerSuperagentTools } from '../../src/superagent/host/tools.ts'
 import { RoleTools, ASSISTANT_USER_TOOL, type RoleAgent } from '../../src/superagent/host/role-tools.ts'
-import { ASSISTANT_ANSWER_BYTES, ASSISTANT_DECISIONS_MAX, ASSISTANT_STATE_ROWS, ASSISTANT_STATE_SECTIONS, ASSISTANT_SUMMARY, ASSISTANT_TEXT_MAX, runAssistantUser, scopeActive, sweep, userCommandStatus, type AssistantUserAudit, type AssistantUserDeps } from '../../src/superagent/host/assistant-user.ts'
+import { ASSISTANT_ANSWER_BYTES, ASSISTANT_STATE_ROWS, ASSISTANT_STATE_SECTIONS, ASSISTANT_SUMMARY, ASSISTANT_TEXT_MAX, runAssistantUser, scopeActive, sweep, userCommandStatus, type AssistantUserAudit, type AssistantUserDeps } from '../../src/superagent/host/assistant-user.ts'
 import { USER_COMMAND_SPECS } from '../../src/user-commands-manifest.ts'
 import type { AssistantScopeRule } from '../../src/superagent/host/assistant-scope.ts'
 
@@ -241,10 +241,10 @@ describe('the read commands', () => {
 
   it('decisions returns the waiting cards up to a limit and says how many there were', () => {
     const f = fixture(on(['decisions']))
-    for (let i = 0; i < ASSISTANT_DECISIONS_MAX + 7; i++) f.cards.push({ id: `c${i}` })
+    for (let i = 0; i < ASSISTANT_STATE_ROWS + 7; i++) f.cards.push({ id: `c${i}` })
     const out = f.call({ command: 'decisions' }) as { count: number; decisions: unknown[] }
-    expect(out.count).toBe(ASSISTANT_DECISIONS_MAX + 7)
-    expect(out.decisions).toHaveLength(ASSISTANT_DECISIONS_MAX)
+    expect(out.count).toBe(ASSISTANT_STATE_ROWS + 7)
+    expect(out.decisions).toHaveLength(ASSISTANT_STATE_ROWS)
     expect(out.decisions[0]).toEqual({ id: 'c0' })
   })
 

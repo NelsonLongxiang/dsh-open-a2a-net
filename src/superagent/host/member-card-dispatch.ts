@@ -24,7 +24,6 @@ export const MEMBER_CARD_PILOT_ACTIONS = [
   ['card', 'draft'],
   ['card', 'queue'],
 ] as const
-export type MemberCardPilotAction = typeof MEMBER_CARD_PILOT_ACTIONS[number]
 export type MemberCardKey = 'member/rules-propose' | 'member/rules-apply' | 'card/cast' | 'card/draft' | 'card/queue'
 
 const str = { type: 'string' } as const

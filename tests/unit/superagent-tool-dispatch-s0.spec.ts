@@ -38,7 +38,6 @@ import {
   A2aToolDispatcher,
   credentialBindingFromIdentity,
   resolveCredentialBlockTarget,
-  rootToolRequestRefusal,
   type DispatchCallerContext,
 } from '../../src/superagent/host/tool-dispatch.ts'
 
@@ -500,9 +499,6 @@ describe('#909 S0 B2 immutable credential binding, canonical blocking, and root-
     // Root `a2a` and `run_code` refused BEFORE `already-yours` in `tool/request`.
     expect(isRootGrantRefusedName('a2a')).toBe(true)
     expect(isRootGrantRefusedName('run_code')).toBe(true)
-    expect(rootToolRequestRefusal('a2a')).toBeDefined()
-    expect(rootToolRequestRefusal('run_code')).toBeDefined()
-    expect(rootToolRequestRefusal('bash')).toBeUndefined()
 
     // Unauthenticated identity never falls back to ordinary unroled session.
     const whoamiEntry = resolveLegacyCapability('a2a_whoami')!

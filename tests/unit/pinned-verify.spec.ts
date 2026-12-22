@@ -18,7 +18,7 @@ import { hostKeyFingerprint } from '../../src/pair-intake.ts'
 import { PairedPeers } from '../../src/paired-peers.ts'
 import { PairedTrust, type PairedTrustCaller, type PairedTrustLookup, type PairedTrustReader, type PairedTrustRefusal } from '../../src/paired-trust.ts'
 import {
-  PinnedKeyVerifier, pinnedClaim, pinnedGoesOnline, warmCardFor, type PinnedClaimDeps, type PinnedCounterSink, type PinnedSwitch, type PinnedVerifyInput,
+  PinnedKeyVerifier, pinnedClaim, warmCardFor, type PinnedClaimDeps, type PinnedCounterSink, type PinnedSwitch, type PinnedVerifyInput,
 } from '../../src/pinned-verify.ts'
 import type { CardCacheEntry } from '../../src/runtime.ts'
 import type { A2aPeerCard } from '../../src/types.ts'
@@ -111,7 +111,6 @@ describe('#1477 3b-1b pinned verification — O5 A and L8 A: the switch', () => 
     const { trust, seen } = bookWith({ state: 'none' })
     const verdict = new PinnedKeyVerifier(manualSwitch('off').source, sink).verify(request(key), trust)
     expect(verdict).toEqual({ ok: false, reason: 'not-enabled' })
-    expect(pinnedGoesOnline(verdict)).toBe(true)
     expect(seen).toEqual([])
     expect(calls).toEqual([])
   })
@@ -314,7 +313,6 @@ describe('#1477 3b-1b pinned verification — what the book answers', () => {
     const { sink, calls } = recordingCounters()
     const verdict = new PinnedKeyVerifier(manualSwitch('on').source, sink).verify(request(identity()), bookWith({ state }).trust)
     expect(verdict).toEqual({ ok: false, reason })
-    expect(pinnedGoesOnline(verdict)).toBe(state === 'none')
     expect(calls).toEqual(counted)
   })
 
@@ -329,7 +327,6 @@ describe('#1477 3b-1b pinned verification — what the book answers', () => {
     const { sink, calls } = recordingCounters()
     const verdict = new PinnedKeyVerifier(manualSwitch('on').source, sink).verify(input, trust)
     expect(verdict).toEqual({ ok: false, reason: 'not-paired' })
-    expect(pinnedGoesOnline(verdict)).toBe(true)
     expect(calls).toEqual([])
   })
 
