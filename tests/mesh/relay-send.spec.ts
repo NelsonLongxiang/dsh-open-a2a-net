@@ -170,7 +170,17 @@ describe('#1477 3b-5 slice 6: hosts paired only through R reach each other by te
     // Every request the hosts send: a card read through R is a GET on R's card route under the reader's own grant.
     const sent: string[] = []
     const raw = globalThis.fetch
-    const spy = vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => { sent.push(`${init?.method ?? 'GET'} ${String(input)}`); return raw(input, init) })
+    // And every request A or B sends the other without a relay hop: there must be none (#1622 review).
+    const straight: string[] = []
+    const origin = (url: string) => { try { return new URL(url).origin } catch { return '' } }
+    const spy = vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
+      const line = `${init?.method ?? 'GET'} ${String(input)}`
+      sent.push(line)
+      const headers = new Headers(init?.headers as HeadersInit | undefined)
+      const [to, by] = [origin(String(input)), origin(headers.get('x-a2a-caller-url') ?? '')]
+      if (!headers.has('x-a2a-relay-id') && [[a, b], [b, a]].some(([x, y]) => to === origin(x.baseUrl) && by === origin(y.baseUrl))) straight.push(line)
+      return raw(input, init)
+    })
     try {
       for (const node of [a, b, r]) node.ctx.plugin(MockGuiConnection)
       const keyOf = async (node: { baseUrl: string }) => ((await (await fetch(`${node.baseUrl}/.well-known/agent-card.json`)).json()) as { publicKey: string }).publicKey
@@ -225,8 +235,15 @@ describe('#1477 3b-5 slice 6: hosts paired only through R reach each other by te
         const tasks = join(from.home, 'a2a', 'tasks.json')
         await vi.waitFor(() => expect(new TaskLedger(tasks).archive().find(row => row.taskId === routed.task_id)?.endedBy, `${team}: ${readFileSync(tasks, 'utf8')}`).toBe('receipt'))
       }
+      // a2a_probe reads B's card through R, as discovery does.
+      const throughR = () => sent.filter(line => line === `GET ${r.baseUrl}/a2a/relay/${grantId}/card`).length
+      const before = throughR()
+      const probed = await a.ctx.tools.get('a2a_probe')!.execute({ url: b.baseUrl }, runContext(a.agents.agent)) as Record<string, any>
+      expect(probed, JSON.stringify(probed)).toMatchObject({ results: [expect.objectContaining({ reachable: true, team: 'beta' })] })
+      expect(throughR()).toBeGreaterThan(before)
       const relayed = (await (await fetch(`${r.baseUrl}/__dsh_a2a/state`)).json()) as Record<string, any>
       expect([relayed.relayForwarded, relayed.relayResultsForwarded]).toEqual([2, 2])
+      expect(straight).toEqual([])
     } finally {
       spy.mockRestore()
       for (const node of [a, b, r]) await node.dispose()

@@ -5552,8 +5552,18 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
    * @returns the verified card, or undefined when the peer is unreachable or serves an invalid card.
    */
   async function fetchPeerCard(peer: string): Promise<A2aPeerCard | undefined> {
+    return settlePeerCard(peer, await peerCardOutcome(peer))
+  }
+
+  /**
+   * One peer's card read, not yet settled: through the relay a route names, else straight (#1477 3b-5 slice 6).
+   * a2a_probe settles it itself, to report how a read failed (#1622 review).
+   * @param peer - base URL of the peer to read.
+   * @returns the card, or why it could not be read.
+   */
+  async function peerCardOutcome(peer: string): Promise<CardFetchOutcome> {
     const route = relayRouteFor(peer, { grants: relayHopGrants, paired: pairedPeersBook }, Date.now())
-    return settlePeerCard(peer, route === undefined ? await client.fetchCardDetail(peer) : await relayedPeerCard(route))
+    return route === undefined ? await client.fetchCardDetail(peer) : await relayedPeerCard(route)
   }
 
   /**
@@ -5881,7 +5891,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     // disables owner-settings hot-apply (teams scoping).
     get ownerTeamScope() { return ownerTeamScope },
     teamAuditRing, reportRing, a2aJoinGateRefusal, observeAuthorization,
-    settlePeerCard, client, listDirectoryTeams, canvasTeamsOfSession, localHandleResolver, canvasMigrationState,
+    settlePeerCard, peerCardOutcome, client, listDirectoryTeams, canvasTeamsOfSession, localHandleResolver, canvasMigrationState,
     SWEEP_CONCURRENCY,
   })
   infoTools.registerWhoami()

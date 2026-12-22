@@ -116,6 +116,7 @@ export interface InfoToolsDeps {
   readonly a2aJoinGateRefusal: (exec: { agent?: { id: unknown } } | undefined) => void
   readonly observeAuthorization: (cause: string) => void
   readonly settlePeerCard: (peer: string, outcome: CardFetchOutcome) => A2aPeerCard | undefined
+  readonly peerCardOutcome: (peer: string) => Promise<CardFetchOutcome>
   readonly client: A2aClient
   readonly listDirectoryTeams: (expand: boolean, includeCanvas?: boolean) => Promise<DirectoryTeamRow[]>
 }
@@ -134,7 +135,7 @@ export function createInfoTools(deps: InfoToolsDeps) {
     sessionNodes,
     id8, sessionTeamOf, nodeMetadataOf, canvasTeamOf, canvasTeamsOfSession, localHandleResolver, memoizedCardFetch,
     mapBounded, SWEEP_CONCURRENCY, a2aJoinGateRefusal, observeAuthorization,
-    settlePeerCard, client, listDirectoryTeams,
+    settlePeerCard, peerCardOutcome, client, listDirectoryTeams,
   } = deps
 
   // S5 (owner directive 2026-10-20): information-plane scoping. The host's
@@ -865,11 +866,13 @@ export function createInfoTools(deps: InfoToolsDeps) {
         const maxLatencyMs = probeLatencyBound(args.maxLatencyMs)
         const probeOne = async (url: string): Promise<ProbeRow> => {
           const startedAt = Date.now()
-          const outcome = await client.fetchCardDetail(url)
+          const outcome = await peerCardOutcome(url)
           const ms = Date.now() - startedAt
           // The fetch is the probe: settling it moves the peer's quality score
           // and learns its referrals, exactly like a discovery sweep would,
-          // while the outcome's stage names the failure for the report.
+          // while the outcome's stage names the failure for the report. A peer
+          // this host reaches through a relay is read through it, as discovery
+          // reads it (#1477 3b-5, #1622 review).
           const card = settlePeerCard(url, outcome)
           if (card !== undefined) {
             // gh#71 fix ①: a successful full-face fetch persists into the warm

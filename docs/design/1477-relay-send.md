@@ -24,7 +24,7 @@ A 发往 B 的地址先在本机配对簿里找 B 的配对（同源、同挂载
 - 发到 R 的 `POST /a2a/relay/<grantId>/direct`。
 - A 的签名照直投签给 B：地址是 B 的 `/a2a/direct`，受众是 B。R 和 B 都按这个地址核（#1590 §3 第 6 步、#1589 §5）。
 - `X-API-Key` 按实际发往的地址取，也就是 R 的。B 的密钥不发给 R。
-- 一律 `wait: false`，不带 `X-A2A-Guard`（R 也不转它）。调用方生成的任务号随请求走。取消通知不带自己的任务号；B 的名片声明 `queuedTaskCancellation` 时（名片直连 B 读），带上要取消的任务号（`cancel_task_id`）。B 只能经 R 到达时读不到名片，取消通知照样经 R 发出，但不带 `cancel_task_id`。
+- 一律 `wait: false`，不带 `X-A2A-Guard`（R 也不转它）。调用方生成的任务号随请求走。取消通知不带自己的任务号；B 的名片声明 `queuedTaskCancellation` 时，带上要取消的任务号（`cancel_task_id`）。名片经 `fetchPeerCard` 读，本机有到 B 的经中继的路就经 R 读（`1477-relay-first-contact.md` §13 第 6 项），B 只经 R 可达时也带得上。
 - 本次请求的预算是 20 秒（`RELAY_SEND_BUDGET_MS`）。R 等 B 最多 15 秒，通常是 B 的应答或 R 自己的 502 先回到 A。R 转发前还要读 B 的名片（#1590 §3 第 7 步），读得慢时 A 的预算先到：A 记为送达不确定，不换候选。
 - 客户端 `A2aClient` 的选项 `relayFor` 在 `routeDirect` 里统一选路，所以发往 B 的每一次 `routeDirect` 都经中继：
   - 主路径 `a2a_route` 的候选循环；
@@ -51,10 +51,10 @@ A 发往 B 的地址先在本机配对簿里找 B 的配对（同源、同挂载
 
 ## 6. 已知限制
 
-- A 的候选池仍要先找到 B：目录与名片照旧。B 只能经 R 到达时，候选池找不到 B 的情形留给以后。
-- 只有 `routeDirect` 经中继。A 发往 B 的其他请求仍直连 B，例如读名片、属主对账后的请求恢复（先查结果，再重投 B 的 `/a2a/direct`，`src/request-recovery-runtime.ts`），以及回执外发箱在结果不明之后的对账：先直连读 B 的名片，再查 B 的结果（`queryOutcome`）；遇到 B 回 replay 后的结果查询也是这一条。B 只能经 R 到达时，这些请求会失败：
-  - 请求恢复先直连读 B 的名片，读不到就停下，不会绕过中继投递；
-  - 回执外发箱投递前先直连读 B 的名片核对身份，读不到就停在这一步（`RECEIPT_ROUTE_UNAVAILABLE`，留待重试），到不了发送；
+- A 的候选池要先找到 B。B 只能经 R 到达时，属主复核过 A 与 B 的配对、A 又持有到 B 的有效 sender 授权，B 的团队就进 A 的目录，名片经 R 读（`1477-relay-first-contact.md` §13 第 6 项）。
+- 经中继的是 `routeDirect` 和读 B 的名片（3b-5 第 6 片起，`fetchPeerCard`）。A 发往 B 的其他请求仍直连 B：属主对账后的请求恢复（先查结果，再重投 B 的 `/a2a/direct`，`src/request-recovery-runtime.ts`），回执外发箱在结果不明之后查 B 的结果（`queryOutcome`，遇到 B 回 replay 后的结果查询也是这一条），以及 CLI 名片（`/a2a/cli/<handle>`）。B 只能经 R 到达时：
+  - 请求恢复经 R 读到 B 的名片，接着核 B 是否已连通（`intakeHostLinked`：B 在 A 的对端配置里、名片也列着 A，或画布上有经 B 的钥匙确认过的成员）。只经 R 可达的 B 核不过，就此停下，不会绕过中继投递；
+  - 回执外发箱经 R 读 B 的名片核对身份，再经 R 投递；
   - 结果查询失败的一单记为 `RECEIPT_REPLAY_UNCONFIRMED` 或 `RECEIPT_ACCEPTANCE_UNKNOWN`（结果不明），之后只对账、不重发。
 - 同一个 B 有两条有效的 sender 授权时，账本里排在前面的那条胜出；它的 R 连不上时照普通失败报出，不改试另一条。
 - B 在 A 配对簿里的地址，要与 A 路由到 B 用的地址同源、同挂载路径，才认得出这条配对。
