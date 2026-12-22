@@ -118,7 +118,7 @@ export const REJECT_HINTS: Readonly<Record<string, string>> = {
   'bad-caller-shape': 'the caller headers were malformed: its originClaimUrl should be one root card URL',
   'bad-ts': 'the clocks differ by more than the signature window: sync time on either host',
   'no-card': 'this host could not fetch the caller card: the caller originClaimUrl must be a card URL this host can reach, and the caller must be in this host peers',
-  'bad-sig': 'the signature did not verify: usual cause is the caller originClaimUrl unset while it is bound to loopback (#814), or its key changed',
+  'bad-sig': 'the signature did not verify: usual cause is the caller originClaimUrl unset while it is bound to loopback (#814), its originClaimByPeer giving this host an address that is not its own, or its key changed',
   'not-derivable': 'the caller URL is not a card URL this host can derive: it should be the root card URL or a seeded mounted card',
   'wrong-audience': 'the caller signed for an address this host does not list: add the address the caller actually dials to this host originClaimAudiences (see audienceMisses)',
   'unbound-closed': 'the caller sent only the unbound signature after that window closed: the caller needs the audience-bound form',
@@ -162,7 +162,15 @@ export function localFindings(args: {
   if (args.announce && url === '' && args.boundHost === '127.0.0.1') {
     out.push({ code: 'claim-url-loopback', severity: 'warn', about: 'this-host', message: 'originClaimUrl is empty and the web server is bound to loopback: the card URL this host declares is 127.0.0.1, which no peer can fetch, so peers will see bad-sig (#814). Set originClaimUrl to the card URL peers reach.' })
   }
-  for (const row of normalizeOriginClaimByPeer(byPeer).ignored) out.push({ code: 'by-peer-ignored', severity: 'warn', about: 'this-host', message: originClaimByPeerWarning(row) })
+  const claims = normalizeOriginClaimByPeer(byPeer)
+  for (const row of claims.ignored) out.push({ code: 'by-peer-ignored', severity: 'warn', about: 'this-host', message: originClaimByPeerWarning(row) })
+  // The peer's address in place of ours: the peer refuses us and never says why, so only this host can tell. On loopback it
+  // can be right: a tunnel may end on the same local port at both ends.
+  const named = new Set(Object.keys(byPeer).map(canonical))
+  for (const { key, claimUrl } of claims.rules) {
+    if (!named.has(claimUrl) || /^(?:(?:.+\.)?localhost|127\..*|\[::1\])$/.test(new URL(claimUrl).hostname)) continue
+    out.push({ code: 'by-peer-claims-peer', severity: 'warn', about: 'this-host', message: `originClaimByPeer tells ${key} this host is at ${claimUrl}, which the table names as a peer. If ${key} refuses us as bad-sig, set our card URL as it reaches us, or remove the entry.` })
+  }
   const peerOrigins = new Set(peers.map(originOfUrl).filter(origin => origin !== ''))
   for (const key of Object.keys(byPeer)) {
     const origin = originOfUrl(key)

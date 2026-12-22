@@ -12,9 +12,11 @@
  */
 
 const MAX_VALUE = 240
+/** A finding is this host's own sentence and ends with the advice: only a value of absurd length in it gets it cut. */
+const MAX_FINDING = 1_000
 /** A URL's user name and password never reach the terminal, whatever the host put in a value. The userinfo runs to the LAST `@` of the authority (a password may hold `@`: a URL parser splits there), so the class does not exclude `@`. */
 const hideUserinfo = text => text.replace(/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/?#"']*@/gi, '$1***@')
-const clip = text => (text.length > MAX_VALUE ? `${text.slice(0, MAX_VALUE - 1)}…` : text)
+const clip = (text, max = MAX_VALUE) => (text.length > max ? `${text.slice(0, max - 1)}…` : text)
 /** One value on one line: JSON, user info hidden, cut. A value that cannot be shown says so. */
 export function show(value) {
   let text
@@ -232,7 +234,7 @@ export function doctorLines(report, host) {
   for (const finding of findings) {
     // A row a peer declared about itself is its own unverified claim: said so on the line, and never offered as a fix.
     const unverified = finding.about === 'peer-declared-unverified'
-    out.push(`  ${String(finding.severity ?? '?').padEnd(5)} ${unverified ? '[peer-declared, unverified]' : '[this host]'} ${String(finding.code ?? '?')}: ${clip(hideUserinfo(String(finding.message ?? '')))}`)
+    out.push(`  ${String(finding.severity ?? '?').padEnd(5)} ${unverified ? '[peer-declared, unverified]' : '[this host]'} ${String(finding.code ?? '?')}: ${clip(hideUserinfo(String(finding.message ?? '')), MAX_FINDING)}`)
   }
 
   if (isObject(report.suggestion)) {
