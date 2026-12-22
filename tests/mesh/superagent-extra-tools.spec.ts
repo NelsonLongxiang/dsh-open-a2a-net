@@ -33,7 +33,7 @@ const dirs: string[] = []
 afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }) })
 
 describe('#920 end-to-end wiring through src/index.ts and /__dsh_a2a/superagent', () => {
-  it.each([['up to DSH 0.2.2', ToolRuntime], ['of DSH 0.3.0, both sessions in code mode (#1450)', ToolsOf030]] as const)('resolves extraTools against the registrations at settings write, state read, and health check: the registry %s', async (_, Tools) => {
+  it.each([['up to DSH 0.2.2', ToolRuntime], ['of DSH 0.3.0, the host and both sessions in code mode (#1450)', ToolsOf030]] as const)('resolves extraTools against the registrations at settings write, state read, and health check: the registry %s', async (_, Tools) => {
     const home = mkdtempSync(join(tmpdir(), 'a2a-mesh-920-'))
     dirs.push(home)
     const ctx = new Context()
@@ -52,6 +52,8 @@ describe('#920 end-to-end wiring through src/index.ts and /__dsh_a2a/superagent'
       output: { schema: { type: 'object', additionalProperties: true }, render: () => [{ type: 'text', text: 'ok' }] },
       execute: async () => ({ ok: true }),
     }))
+
+    if (Tools === ToolsOf030) (tools as ToolsOf030).inCodeMode.add(undefined)
 
     const R_ID = 'session-a0000000aaaa1111'
     const M_ID = 'session-b1111111bbbb2222'

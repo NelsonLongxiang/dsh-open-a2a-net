@@ -7,7 +7,10 @@
  * B's zone label and the member's id8 but not B's key, can neither report for the member nor be assigned work.
  */
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
-import { bootNode, postJson, reservePort, runContext, tmpHome, type MeshNode } from './harness.ts'
+import type { Context } from '@deepseek-ai/cordis'
+import ToolRuntime, { defineTool } from '@deepseek-ai/dsh-tools'
+import { createScope } from '@deepseek-ai/dsh-scope'
+import { bootNode, postJson, reservePort, runContext, tmpHome, ToolsOf030, type MeshNode } from './harness.ts'
 
 beforeEach(() => { vi.stubGlobal('WebSocket', function throwOnSocket() { throw new Error('no socket') }) })
 afterEach(() => { vi.unstubAllGlobals() })
@@ -20,16 +23,21 @@ const tool = async (n: MeshNode, name: string, args: Record<string, unknown>): P
 const texts = (n: MeshNode): string[] => n.steered.map(p => typeof p === 'string' ? p : JSON.stringify(p))
 
 describe('superagent members on other hosts', () => {
-  for (const sameZone of [true, false]) {
-    it(`${sameZone ? 'one zone label (instances on one machine)' : 'distinct zones (physical nodes)'}: assign A→B, report B→A, impostor refused`, async () => {
+  for (const [sameZone, Tools] of [[true, ToolRuntime], [false, ToolsOf030]] as const) {
+    it(`${sameZone ? 'one zone label (instances on one machine)' : 'distinct zones (physical nodes), A on DSH 0.3.0'}: assign A→B, report B→A, impostor refused`, async () => {
       const [pA, pB, pE] = await Promise.all([reservePort(), reservePort(), reservePort()])
       const zA = sameZone ? 'dsh' : 'alpha', zB = sameZone ? 'dsh' : 'bravo'
       const common = { sessionNodes: true, superagent: true }
       // B's and E's agents only record what reaches them (they work slowly): reports are explicit tool calls.
-      const A = await bootNode({ name: 'A', session: 'hostA', team: zA, agentId: R_ID, port: pA, peers: [url(pB), url(pE)], home: tmpHome(), ...common } as never)
+      const A = await bootNode({ name: 'A', session: 'hostA', team: zA, agentId: R_ID, port: pA, peers: [url(pB), url(pE)], home: tmpHome(), Tools, ...common } as never)
       const B = await bootNode({ name: 'B', session: 'hostB', team: zB, agentId: B_ID, port: pB, peers: [url(pA)], home: tmpHome(), silent: true, ...common } as never)
       const E = await bootNode({ name: 'E', session: 'hostE', team: zB, agentId: E_ID, port: pE, peers: [url(pA)], home: tmpHome(), silent: true, ...common } as never)
       try {
+        // A plugin gives every session of A's host the team's memory; B's member has none.
+        await A.ctx.plugin({ inject: ['tools'], apply(host: Context) {
+          host.tools.register(defineTool({ name: 'mcp__ygl__write', description: 'team memory', parameters: {}, output: { schema: { type: 'object', additionalProperties: true }, render: () => [] }, execute: async () => ({ ok: true }) }))
+          Object.assign(A.agents.agent!, { ctx: createScope(host, A.agents.agent!).ctx })
+        } } as never)
         for (const [n, id] of [[A, R_ID], [B, B_ID], [E, E_ID]] as const) expect((await postJson(n.baseUrl, '/__dsh_a2a/join', { id })).status).toBe(200)
         const member = `${zB}/bbbbbbbb`
         // Design v5: the team is A's canvas team `team` — its router, and B's session added on the canvas. E publishes the
@@ -68,6 +76,7 @@ describe('superagent members on other hosts', () => {
         const routed = await tool(A, 'superagent_route', { items: [{ trigger_id: asked.triggerId, kind: 'accept', title: '搜索框', scope: '小', reason: '属主', acknowledgement: '收到' }] })
         const ticketId = routed.results[0].ticket_id as string
         await vi.waitFor(() => { expect(texts(B).some(t => t.includes('[superagent assignment]') && t.includes(ticketId))).toBe(true) }, { timeout: 10_000 })
+        expect(texts(B).find(t => t.includes('[superagent assignment]'))).not.toContain('mcp__ygl__write')
         expect(texts(E).some(t => t.includes('[superagent assignment]'))).toBe(false)
         expect((await state(A)).executor.bindings).toMatchObject([{ ticketId }])
 
