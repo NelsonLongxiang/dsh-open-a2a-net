@@ -10,6 +10,7 @@
  */
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
+import { readBusy, readCastQueued, readGoalPhase, readShellJobsQuiet } from './member-idle-unload.ts'
 
 export const MIN_INPLACE_RESET_VERSION = '0.13.8'
 export const INPLACE_RESET_SERVICE = 'sessionReset'
@@ -399,60 +400,6 @@ export interface CollectMemberSessionResetDeps {
   readonly degradedSession?: (sessionId: string) => boolean
 }
 
-function readShellJobsQuiet(jobsService: unknown, sessionId: string): boolean | undefined {
-  if (jobsService === null || jobsService === undefined) return true
-  const list = (jobsService as { list?: (caller: string) => readonly { owner?: string; status?: string }[] }).list
-  if (typeof list !== 'function') return true
-  try {
-    return !(list.call(jobsService, sessionId) ?? []).some(
-      job => job.owner === sessionId && (job.status === 'running' || job.status === 'stopping'),
-    )
-  } catch {
-    return undefined
-  }
-}
-
-function readCastQueued(castQueueService: unknown, sessionId: string): number | undefined {
-  if (castQueueService === null || castQueueService === undefined) return 0
-  const list = (castQueueService as { castQueue?: (filter: object) => { ok?: boolean; items?: unknown[] } }).castQueue
-  if (typeof list !== 'function') return 0
-  try {
-    const out = list.call(castQueueService, { sessionId, state: 'queued', limit: 1 })
-    if (out?.ok !== true || !Array.isArray(out.items)) return undefined
-    return out.items.length
-  } catch {
-    return undefined
-  }
-}
-
-function readGoalPhase(goalsService: unknown, agent: unknown): MemberGoalPhase {
-  if (goalsService === null || goalsService === undefined) return 'none'
-  const get = (goalsService as { get?: (a: unknown) => { phase?: unknown } | undefined }).get
-  if (typeof get !== 'function') return 'none'
-  if (agent === undefined) return 'unknown'
-  try {
-    const view = get.call(goalsService, agent)
-    if (view === undefined || view === null) return 'none'
-    const phase = view.phase
-    if (phase === 'active' || phase === 'paused' || phase === 'blocked' || phase === 'complete') return phase
-    return 'unknown'
-  } catch {
-    return 'unknown'
-  }
-}
-
-function readAgentBusy(agent: unknown): boolean | undefined {
-  if (agent === undefined || agent === null || typeof agent !== 'object') return undefined
-  try {
-    const status = (agent as { status?: unknown }).status
-    if (status === 'running') return true
-    if (typeof status === 'string' && status !== '') return false
-    return undefined
-  } catch {
-    return undefined
-  }
-}
-
 function readAgentCreatedAtMs(agent: unknown): number | null {
   if (agent === undefined || agent === null || typeof agent !== 'object') return null
   try {
@@ -511,7 +458,7 @@ export function collectMemberSessionResetReading(deps: CollectMemberSessionReset
         archived: deps.archived(row.sessionId),
         sizeBytes: logSizes.get(row.sessionId) ?? null,
         createdAtMs: readAgentCreatedAtMs(agent),
-        busy: loaded ? readAgentBusy(agent) : undefined,
+        busy: loaded ? readBusy(agent) : undefined,
         shellJobsQuiet: loaded ? readShellJobsQuiet(deps.jobsService, row.sessionId) : undefined,
         queues: loaded ? deps.seatQueues(row.sessionId) : undefined,
         castQueued: readCastQueued(deps.castQueueService, row.sessionId),
@@ -845,7 +792,7 @@ export async function executeMemberSessionReset(
     try { return deps.sessionOf(sessionId) } catch { return undefined }
   })()
   if (liveAgent === undefined) return skipped('session-not-loaded', savedGoal !== null)
-  if (readAgentBusy(liveAgent) !== false) return skipped('session-became-busy', savedGoal !== null)
+  if (readBusy(liveAgent) !== false) return skipped('session-became-busy', savedGoal !== null)
   if (deps.archived !== undefined) {
     try { if (deps.archived(sessionId) === true) return skipped('session-archived', savedGoal !== null) } catch { return skipped('session-archived', savedGoal !== null) }
   }

@@ -1,10 +1,11 @@
 import { describe, expect, it } from 'vitest'
 import {
-  DEFAULT_IDLE_UNLOAD_HOURS, IDLE_UNLOAD_SWITCH, findLifecycleDispose, idleUnloadEnabled, idleUnloadThresholdMs,
+  DEFAULT_IDLE_UNLOAD_HOURS, IDLE_UNLOAD_SWITCH, collectIdleUnloadMembers, findLifecycleDispose, idleUnloadEnabled, idleUnloadThresholdMs,
   lastActivityMs, releaseIdleRuntime, releaseMemberRuntime, deliverToMember, resumeReleasedMember, runIdleUnloadSweep,
   unloadBlockers, type IdleUnloadMember,
 } from '../../src/superagent/host/member-idle-unload.ts'
 import { WakeCoordinator } from '../../src/wake-guard.ts'
+import { templatesQueue } from '../templates-queue.ts'
 
 const HOUR = 60 * 60 * 1000
 const now = 10_000 * HOUR
@@ -50,6 +51,17 @@ describe('member idle unload', () => {
     expect(lastActivityMs(undefined)).toBeUndefined()
     expect(lastActivityMs({ length: 1, at: () => ({}) })).toBeUndefined()
     expect(lastActivityMs({ length: 1, at: () => ({ time: now - 5 * HOUR }) })).toBe(now - 5 * HOUR)
+  })
+
+  it('beside the templates plugin, an idle member can be unloaded and a card waiting for it holds it', () => {
+    const agent = { status: 'idle' }
+    const blockers = (castQueueService: unknown): string[] => unloadBlockers(collectIdleUnloadMembers({
+      workloads: () => [{ sessionId: 'session-idle', openTickets: 0, pendingOutbox: 0, pendingDecisions: 0, executorBackgroundJobs: false }],
+      sessionOf: () => agent, archived: () => false, materializing: () => false, seatQueues: () => ({ queued: 0, steered: 0 }),
+      jobsService: undefined, castQueueService, goalsService: undefined, eventsOf: () => [{ time: now - 5 * HOUR }], unsettled: () => false,
+    })[0]!, now, 4 * HOUR)
+    expect(blockers(templatesQueue())).toEqual([])
+    expect(blockers(templatesQueue(['session-idle']))).toEqual(['cast-queue-non-empty'])
   })
 
   it('disposes only a unique lifecycle owner and refuses an ambiguous group', async () => {

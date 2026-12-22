@@ -2626,11 +2626,8 @@ export function apply(ctx: Context, bootConfig: Config): void {
       const persistence = ctx.get('sessionPersistence')
       if (persistence === undefined) return Promise.resolve()
       coldRowsRefresh = persistence.list()
-        .then(headers => {
-          // The header's `id` is a runtime fact of every generation; the
-          // alpha.4 persistence type simply stopped naming it, so read it
-          // through a widened shape instead of trusting the ambient type.
-          coldRowsCache = { at: Date.now(), ids: new Set(headers.map(header => String((header as { id?: unknown }).id))) }
+        .then(snapshots => {
+          coldRowsCache = { at: Date.now(), ids: new Set(snapshots.map(snapshot => String(snapshot.header.id))) }
         })
         .catch(() => {
           // Keep serving the last snapshot; the next expiry retries.

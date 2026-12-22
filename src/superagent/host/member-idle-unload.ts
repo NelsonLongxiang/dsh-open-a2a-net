@@ -347,7 +347,7 @@ export interface IdleUnloadCollectDeps {
   readonly wakeRefusal?: (sessionId: string) => string | undefined
 }
 
-function readShellJobsQuiet(jobsService: unknown, sessionId: string): boolean | undefined {
+export function readShellJobsQuiet(jobsService: unknown, sessionId: string): boolean | undefined {
   if (jobsService == null) return true
   const list = (jobsService as { list?: (caller: string) => readonly { owner?: string; status?: string }[] }).list
   if (typeof list !== 'function') return true
@@ -356,18 +356,19 @@ function readShellJobsQuiet(jobsService: unknown, sessionId: string): boolean | 
   } catch { return undefined }
 }
 
-function readCastQueued(castQueueService: unknown, sessionId: string): number | undefined {
+/** Cards waiting for the seat in the templates service. It refuses a state it does not have, and a refusal reads as unknown. */
+export function readCastQueued(castQueueService: unknown, sessionId: string): number | undefined {
   if (castQueueService == null) return 0
   const list = (castQueueService as { castQueue?: (filter: object) => { ok?: boolean; items?: unknown[] } }).castQueue
   if (typeof list !== 'function') return 0
   try {
-    const out = list.call(castQueueService, { sessionId, state: 'queued', limit: 1 })
+    const out = list.call(castQueueService, { sessionId, state: 'waiting', limit: 1 })
     if (out?.ok !== true || !Array.isArray(out.items)) return undefined
     return out.items.length
   } catch { return undefined }
 }
 
-function readGoalPhase(goalsService: unknown, agent: unknown): IdleGoalPhase {
+export function readGoalPhase(goalsService: unknown, agent: unknown): IdleGoalPhase {
   if (goalsService == null) return 'none'
   const get = (goalsService as { get?: (target: unknown) => { phase?: unknown } | undefined }).get
   if (typeof get !== 'function') return 'none'
@@ -381,7 +382,7 @@ function readGoalPhase(goalsService: unknown, agent: unknown): IdleGoalPhase {
   } catch { return 'unknown' }
 }
 
-function readBusy(agent: unknown): boolean | undefined {
+export function readBusy(agent: unknown): boolean | undefined {
   if (agent == null || typeof agent !== 'object') return undefined
   try {
     const status = (agent as { status?: unknown }).status
