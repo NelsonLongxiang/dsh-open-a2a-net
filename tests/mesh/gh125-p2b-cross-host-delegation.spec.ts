@@ -22,6 +22,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { apply, type Config } from '../../src/index.ts'
 import { encodePublicKey, signCard } from '../../src/card.ts'
+import { TaskLedger } from '../../src/task-ledger.ts'
 import { signOriginClaim } from '../../src/origin-claim.ts'
 import { cleanupBeforeTempDirs } from '../temp-dirs.ts'
 import { bootWebServerContext, bootWithRetry, preseedNodeKey, reservePorts, runContext, tmpHome } from './harness.ts'
@@ -442,8 +443,13 @@ describe('#125 P2b cross-host explicit canvas delegation (two-host loopback)', (
       // It can only go under its own id, so the host that refused it takes it when it is handed on again.
       hostB.agents.list.push(memberB.agent)
       hostB.ctx.emit('agent/created', { agent: memberB.agent })
+      // Host B gives it to memberB but cannot write that down: memberB is still the one who holds it.
+      vi.spyOn(TaskLedger.prototype, 'trackInbound').mockImplementationOnce(() => { throw new Error('disk full') })
       const again = await hostA.route(memberA, { team: memberB.handle, message: 'try again', handoff_task_id: taskId2 })
-      expect(again, JSON.stringify(again)).toMatchObject({ ok: true, task_id: taskId2, delegated: true, cross_host: true })
+      expect(again, JSON.stringify(again)).toMatchObject({ ok: true, task_id: taskId2, delegated: true, cross_host: true, receiverBookkeeping: 'failed' })
+      expect(memberB.steered.filter(t => t.includes('try again'))).toHaveLength(1)
+      expect(await hostB.route(memberB, { team: callerA.handle, message: `[A2A receipt] task ${taskId2} done by B`, async: true })).toMatchObject({ ok: true })
+      expect(hostA.readLedger().archived.find(t => t.taskId === taskId2)).toMatchObject({ endedBy: 'receipt', summary: 'done by B' })
     } finally {
       await hostB.dispose()
       await hostA.dispose()

@@ -1507,7 +1507,8 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
                 if(!(error instanceof AdmittedBookkeepingError))taskLedger.noteAdmittedBookkeepingFailure(error)
                 logger.warn('a2a: admitted task bookkeeping failed; reconcile original delivery')
                 if (!res.headersSent) {
-                  const payload = JSON.stringify({ routed: true, delivered: true, team, task_id: taskId, context_id: contextId, task_status: 'TASK_STATE_DELIVERED', artifacts: [], consumed: false, receipt: 'routed',receiverBookkeeping:'failed',note:ADMITTED_BOOKKEEPING_NOTE })
+                  // The member has it: a hand-over is not taken back for this, or two would hold the task.
+                  const payload = JSON.stringify({ ...(verifiedHandoff !== undefined ? { handoff_accepted: true } : {}), routed: true, delivered: true, team, task_id: taskId, context_id: contextId, task_status: 'TASK_STATE_DELIVERED', artifacts: [], consumed: false, receipt: 'routed',receiverBookkeeping:'failed',note:ADMITTED_BOOKKEEPING_NOTE })
                   res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
                   res.end(payload)
                 }

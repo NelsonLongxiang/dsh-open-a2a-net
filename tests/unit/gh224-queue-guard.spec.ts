@@ -3,7 +3,7 @@
  * is refused (receipts and CLI mailboxes never are; cap 0 is off; a config without the key gets 3).
  */
 import { describe, expect, it } from 'vitest'
-import { createQueueGuard, DEFAULT_TARGET_QUEUE_CAP, queueFullRefusal, queuedFor, type QueueRow } from '../../src/queue-guard.ts'
+import { createQueueGuard, DEFAULT_TARGET_QUEUE_CAP, QUEUE_FULL_NEXT, queueFullRefusal, queuedFor, type QueueRow } from '../../src/queue-guard.ts'
 
 const T = 'dsh/ec4ce7f8'
 const inbound = (extra: Partial<QueueRow> = {}): QueueRow => ({ team: T, peer: 'local:supervisor-seat/f1f4623c55e14e1c', status: 'pending', direction: 'inbound', ...extra })
@@ -80,7 +80,8 @@ describe('gh#224 queueFullRefusal', () => {
   })
   it('the refusal tells the caller to retry with a new task id, and who hands a task on that it is still theirs', () => {
     expect(queueFullRefusal(three, T, 'work', 3, false, own)).toContain('NEW task id')
-    expect(queueFullRefusal(three, T, 'work', 3, false, own)).toContain('A task you hand on keeps its id, and stays yours until it is taken')
+    expect(queueFullRefusal(three, T, 'work', 3, false, own)).toContain('A task you hand on keeps its id, and stays yours until it is taken: hand it on again later, or to another member')
+    expect(QUEUE_FULL_NEXT).toContain('a task you hand on keeps its own')
   })
   it('a config without the key gets the shipped default, not "no cap"', () => {
     expect(DEFAULT_TARGET_QUEUE_CAP).toBe(3)
