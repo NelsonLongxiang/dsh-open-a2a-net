@@ -35,8 +35,6 @@ export const SESSION_LOG_OVERSIZED_CAP = 32
 /** Empirical V8 heap amplification range of compressed DSH JSONL/Zstd logs measured in #990 (5.7x–8x compressed size). */
 export const ESTIMATED_HEAP_MULTIPLIER_MIN = 5.7
 export const ESTIMATED_HEAP_MULTIPLIER_MAX = 8
-/** Upper-bound heap multiplier used for conservative `estimatedHeapMiB` reporting. */
-export const ESTIMATED_HEAP_MULTIPLIER = ESTIMATED_HEAP_MULTIPLIER_MAX
 /** Cold (unloaded) logs untouched for at least 7 days are treated as dormant and do not emit `cold` alerts. */
 export const STALE_COLD_SESSION_MS = 7 * 24 * 3_600_000
 

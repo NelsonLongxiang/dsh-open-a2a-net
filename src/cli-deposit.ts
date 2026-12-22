@@ -15,8 +15,7 @@
  * polls while alive).
  */
 import { createPublicKey, randomUUID, verify } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { existsSync, readFileSync } from 'node:fs'
 import { verifyCard } from './card.ts'
 import { writeTaskLedger } from './task-ledger-persistence.ts'
 import {parseReceiptMailbox,receiptMailboxHash,RECEIPT_MAILBOX_CAP,RECEIPT_MAILBOX_RETENTION_MS,type ReceiptMailboxCommit} from './receipt-mailbox.ts'
@@ -676,7 +675,7 @@ export class CliDepositStore {
   private sweep(): void {
     const now = this.now()
     let dirty = false
-    for (const [handle, row] of this.deposits) {
+    for (const row of this.deposits.values()) {
       if (row.expiresAt <= now && row.expiredAt === undefined) {
         this.markExpired(row, false)
         dirty = true

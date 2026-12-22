@@ -94,11 +94,6 @@ export type PinnedVerdict =
 /** The reasons that hand a request to today's online-card verification. */
 const goesOnline = (reason: PinnedRefusal | PinnedOnline): reason is PinnedOnline => reason === 'not-enabled' || reason === 'not-paired'
 
-/** The verdict hands the request to today's online-card verification. Every other `ok: false` is a refusal. */
-export function pinnedGoesOnline(verdict: PinnedVerdict): boolean {
-  return !verdict.ok && goesOnline(verdict.reason)
-}
-
 /** The pinned path's own counters (C-min §3.3), kept by the host state; never #64's `WindowMeasure`. */
 export interface PinnedCounterSink {
   verified(): void

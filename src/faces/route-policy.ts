@@ -47,24 +47,11 @@ export function withOwnAdmission(route: Route): OwnedRoute {
 /**
  * Register one a2a face with the host policy made explicit.
  *
- * Every a2a HTTP route goes through here (the one exception is the static
- * workbench tree, which serves built assets and holds no admission of its
- * own — see registerStaticFace).
+ * Every a2a HTTP route goes through here.
  * @param webServer - the host web server.
  * @param route - the face as declared.
  * @returns the disposer removing the route.
  */
 export function registerFace(webServer: WebServer, route: Route): () => void {
   return webServer.register(withOwnAdmission(route))
-}
-
-/**
- * Register one static, data-free face (built assets) with the host policy
- * made explicit. It carries no admission because it serves no host state.
- * @param webServer - the host web server.
- * @param route - the static face as declared.
- * @returns the disposer removing the route.
- */
-export function registerStaticFace(webServer: WebServer, route: Route): () => void {
-  return registerFace(webServer, route)
 }

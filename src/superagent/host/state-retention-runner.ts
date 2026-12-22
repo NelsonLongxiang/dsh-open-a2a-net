@@ -19,7 +19,7 @@
  */
 import { appendFileSync, closeSync, mkdirSync, openSync, readSync, statSync } from 'node:fs'
 import { join } from 'node:path'
-import { planStateRetention, RETENTION_MIN_MS, type RetentionPlan } from './state-retention.ts'
+import { planStateRetention, type RetentionPlan } from './state-retention.ts'
 import type { JsonRepositories } from './store.ts'
 
 const DAY = 24 * 60 * 60 * 1000
@@ -138,6 +138,4 @@ export function applyStateRetention(store: JsonRepositories, options: { readonly
   return { pruned: true, tickets: plan.tickets.length, triggers: plan.triggers.length, decisions: plan.decisions.length, outbox: plan.outbox.length, threads: planThreads.length, archives: [...files.keys()].sort() }
 }
 
-/** The smallest keep window the runner accepts, the planner's own floor. */
-export const RETENTION_RUNNER_MIN_DAYS = RETENTION_MIN_MS / DAY
 export type { RetentionPlan }

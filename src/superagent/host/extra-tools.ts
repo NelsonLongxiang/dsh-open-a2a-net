@@ -6,7 +6,7 @@
  */
 import type { HealthProblem } from './health-reminders.ts'
 import type { TeamSettings } from './policy.ts'
-import { blockableTool, grantClass, grantableTool, roleToolRefusal, type Role } from './role-tools.ts'
+import { blockableTool, grantClass, grantableTool, roleToolRefusal } from './role-tools.ts'
 
 export type UnresolvedExtraToolReason =
   | 'tool-registry-unavailable'

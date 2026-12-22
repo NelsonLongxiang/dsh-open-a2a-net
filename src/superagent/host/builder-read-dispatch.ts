@@ -21,7 +21,6 @@ export const BUILDER_READ_PILOT_ACTIONS = [
   ['builder', 'rule-templates'],
   ['builder', 'net-doctor'],
 ] as const
-export type BuilderReadPilotAction = typeof BUILDER_READ_PILOT_ACTIONS[number]
 export type BuilderReadKey = 'builder/inventory' | 'builder/rule-templates' | 'builder/net-doctor'
 
 const str = { type: 'string' } as const

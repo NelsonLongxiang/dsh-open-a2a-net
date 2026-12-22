@@ -3,27 +3,10 @@
  * refusals), moved out of host/index.ts for the #570 line ratchet. Pure functions of settings and records.
  * @module @nelsonlongxiang/dsh-open-a2a-net/superagent/host/cards
  */
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
-import { randomUUID } from 'node:crypto'
-import { dirname, join } from 'node:path'
-import { Engine, UserError, reasonText, ticketStage, type Assessor, type Candidate, type Outbox, type Reason, type Ticket, type Trigger, type ReceiveResult } from '../upstream/dsh-superagent/src/core/index.ts'
-import { JsonRepositories, type StoredMessage } from './store.ts'
-import { A2aSource } from './a2a-source.ts'
-import { MemberExecutor, transientError, type MemberTurn, type PrepareRunner } from './executor.ts'
-import { ReviewRequests } from './review-requests.ts'
-import { RuleChanges, memberScope, type RuleScope } from './rule-changes.ts'
-import { SettingsHistory } from './settings-history.ts'
-import { HealthReminders, HEALTH_TICK_MS, type HealthProblem } from './health-reminders.ts'
-import { DECISION_FILES_MAX, DecisionBook, oneClick, parseDecision, ticketCardId, type DecisionFile, type DecisionSpec, type StoredCard } from './decisions.ts'
-import { parseFileRef } from '../../blob-store.ts'
-import { GITHUB_SOURCE, PrFollower, defaultGh, parsePullRequest, type GhRun } from './pr-follow.ts'
-import { IssueSource } from './github-issues.ts'
-import type { ReportState } from '../upstream/dsh-superagent/src/core/index.ts'
-import { ASSISTANT_PRESET, MEMBER_PRESETS, OBSERVER_PRESET, ROUTER_PRESET, type Role } from './role-tools.ts'
-import { CLI_HANDLE_RE } from '../../cli-deposit.ts'
-import { DEFAULT_SETTINGS, WORKBENCH_CLI, WORKBENCH_OWNER, OBSERVER_OPEN_MAX, PROMPT_MAX, observerActor, observerOfActor, proposerKind, parseSettings, parseStoredSettings, policyEffects, policyVersion, teamPolicy, teamScope, type RemoteMember, type TeamSettings } from './policy.ts'
+import { reasonText, ticketStage, type Candidate, type Reason, type Ticket } from '../upstream/dsh-superagent/src/core/index.ts'
+import { ASSISTANT_PRESET, MEMBER_PRESETS, OBSERVER_PRESET, ROUTER_PRESET } from './role-tools.ts'
+import { proposerKind, type TeamSettings } from './policy.ts'
 import { proxyOfTrigger, proxySignature } from './note-author.ts'
-import type { PersonMessage, WorkbenchVia } from './deps.ts'
 import { YGL_UNKNOWN, type YglCapabilities } from './ygl-home.ts'
 
 
@@ -257,8 +240,6 @@ const yglMatchLine = (t: YglToolNames): string => `- also first: ${t.read} domai
 const yglTaskLine = (t: YglToolNames, named?: string): string => named === undefined
   ? `- when you take it: ${t.write} domain task action add with text set to this ticket's title, then domain task action advance id <its id> to doing`
   : `- when you take it: ${t.write} domain project action use name ${named} (for your session only; task advance takes no project), then domain task action add with text set to this ticket's title and project ${named}, then domain task action advance id <its id> to doing`
-/** The steps without a project, for callers from before Y1c. */
-export const YGL_CARD_LINES: readonly string[] = yglCardLines()
 /** The line on a router's candidate card that names the team's project (Y1c). */
 export const yglRouterLine = (project: string, scope?: string): string => scope === undefined
   ? `team memory: this team's ygl-trees project is ${JSON.stringify(project)}; pass it as project when you search there before deciding.`

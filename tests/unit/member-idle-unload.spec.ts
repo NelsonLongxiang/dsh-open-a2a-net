@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import {
-  IDLE_UNLOAD_RELEASE_TIMEOUT_MS, IDLE_UNLOAD_SWITCH, collectIdleUnloadMembers, findLifecycleDispose, idleUnloadEnabled,
+  IDLE_UNLOAD_RELEASE_TIMEOUT_MS, collectIdleUnloadMembers, findLifecycleDispose, idleUnloadEnabled,
   lastActivityMs, releaseIdleRuntime, releaseMemberRuntime, deliverToMember, resumeReleasedMember, runIdleUnloadSweep,
   unloadBlockers, type IdleUnloadCollectDeps, type IdleUnloadMember,
 } from '../../src/superagent/host/member-idle-unload.ts'
@@ -32,8 +32,7 @@ function heldBy(over: Partial<IdleUnloadCollectDeps> = {}): string[] {
 }
 
 describe('member idle unload', () => {
-  it('names the rollback switch, which the config and the environment turn off', () => {
-    expect(IDLE_UNLOAD_SWITCH).toBe('superagentIdleUnload')
+  it('is on unless the config or the environment turns it off', () => {
     expect(idleUnloadEnabled(undefined, undefined)).toBe(true)
     expect(idleUnloadEnabled(true, undefined)).toBe(true)
     expect(idleUnloadEnabled(false, undefined)).toBe(false)

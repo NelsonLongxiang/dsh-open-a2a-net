@@ -34,7 +34,6 @@ export const NODE_NAME = /^[a-z][a-z0-9-]{1,31}$/
 export const NODE_CAP = 64
 /** The four mutable sections, in prompt order (§5). */
 export const MUTABLE_SECTIONS = ['当前状态', '执行要点', '已知陷阱', '当前重点'] as const
-export type MutableSection = typeof MUTABLE_SECTIONS[number]
 /** §8-9 quotas, in characters (code points, not UTF-16 units). */
 export const QUOTA = { core: 2000, mutable: 3000, mutableSection: 1000 } as const
 const chars = (text: string): number => [...text].length

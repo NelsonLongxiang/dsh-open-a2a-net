@@ -15,7 +15,6 @@
  * Rollback switch: `superagentIdleUnload: false` (or the process env
  * `DSH_SUPERAGENT_IDLE_UNLOAD=0`, which forces the same switch off).
  */
-export const IDLE_UNLOAD_SWITCH = 'superagentIdleUnload'
 export const IDLE_UNLOAD_ENV = 'DSH_SUPERAGENT_IDLE_UNLOAD'
 export const IDLE_UNLOAD_SWEEP_INTERVAL_MS = 5 * 60 * 1000
 /** Upper bound on the resume owed to a wake that waited through a release; a slower one is left to that waiter's own retry. */

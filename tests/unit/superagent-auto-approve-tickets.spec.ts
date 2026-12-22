@@ -5,7 +5,6 @@ import { describe, expect, it, vi } from 'vitest'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { AUTO_APPROVE_DEFAULT, DEFAULT_SETTINGS, parseSettings } from '../../src/superagent/host/policy.ts'
-import { isHostAutoDecision } from '../../src/superagent/host/auto-decision.ts'
 import { agentLedEnd } from '../../src/superagent/host/cards.ts'
 import { ticketCardId } from '../../src/superagent/host/decisions.ts'
 
@@ -44,7 +43,7 @@ async function team() {
   const enable = (over: Record<string, unknown> = {}) => expect(h.saveSettings({ autoApprove: on(over) }, () => true)).toMatchObject({ ok: true })
   const book = () => (h as unknown as { decisions: { get(id: string): Record<string, any> | undefined } }).decisions
   const ticketOf = (id: string) => h.store.tickets.get(id)!
-  const autoNotes = (id: string) => ticketOf(id).inputs.filter(isHostAutoDecision)
+  const autoNotes = (id: string) => ticketOf(id).inputs.filter(input => 'hostAutoDecision' in input)
   return { h, clock, sent, call, openTicket, ask, enable, book, ticketOf, autoNotes }
 }
 

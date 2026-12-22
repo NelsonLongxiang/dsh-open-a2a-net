@@ -15,7 +15,6 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { QueueRow } from '../queue-guard.ts'
 import { readSeatStatus, seatState } from '../user-sessions.ts'
 
-export const HOST_QUIET_FIELDS = ['at', 'sessions', 'running', 'queued', 'inFlight'] as const
 
 export interface HostQuietSnapshot {
   readonly at: string

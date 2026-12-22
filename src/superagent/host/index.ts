@@ -17,7 +17,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync
 import { readObserverContext, type ObserverContextAudit, type SeatFacts } from './observer-context.ts'
 import { createHash, randomUUID } from 'node:crypto'
 import { dirname, join } from 'node:path'
-import { UserError, key, reasonText, ticketStage, waitsForPerson, type Assessor, type Assignment, type Candidate, type OutboundMessage, type Outbox, type Reason, type Ticket, type TicketInput, type Trigger, type ReceiveResult } from '../upstream/dsh-superagent/src/core/index.ts'
+import { UserError, key, ticketStage, waitsForPerson, type Assessor, type Assignment, type Candidate, type OutboundMessage, type Outbox, type Ticket, type TicketInput, type Trigger, type ReceiveResult } from '../upstream/dsh-superagent/src/core/index.ts'
 import { JsonRepositories, type StoredMessage } from './store.ts'
 import { applyStateRetention } from './state-retention-runner.ts'
 import { archivedTickets, type ArchiveCache, type ArchivedTicket } from './ticket-dirs.ts'
@@ -31,7 +31,7 @@ import { progressState } from './progress.ts'
 import { TeamMcp } from './team-mcp.ts'
 import { ANALYSIS_CAP, callTarget, credentialCallDigest, credentialSource, credentialTargetDigest, credentialVerdict, overCapPreview, withProgramCall, programLiterals, redactedPreview, sendsProtected, type CredentialKind } from './credential-audit.ts'
 import { RosterReports } from './roster.ts'
-import { MemberExecutor, runOf, transientError, type DeliveryEvidence, type MemberTurn, type PrepareRunner, type QueuedAssignment, type SlotReleaseRecord, type StaleEndedReason, type TicketPriority } from './executor.ts'
+import { MemberExecutor, runOf, transientError, type MemberTurn, type QueuedAssignment, type StaleEndedReason, type TicketPriority } from './executor.ts'
 import { PiEvents } from './pi-events.ts'
 import { ReviewRequests, reviewRoute } from './review-requests.ts'
 import { unsettledText } from './receipt-settlement.ts'
@@ -56,11 +56,11 @@ import { namesOtherNumbers, namesTicket, speaksOfTicket, type TicketFace } from 
 import { QuestionGate, questionToken } from './question-gate.ts'
 import { ACCESSES_KEPT, CREDENTIAL_FULL_BY, hostAcknowledged, DECISION_FILES_MAX, isCredentialSummary, DECISION_WITHDRAW_REASON_MAX, DecisionBook, decisionFiles, DECISION_NOTE_MAX, inputFor, needsInput, offersUnbind, OPEN_CARDS_MAX, UNBIND_OPTION, recommendedNeedsInput, oneClick, parseDecision, resolveOption, ticketCardId, type CardAccess, type DecisionFile, type DecisionSpec, type StoredCard, withdrawerOf } from './decisions.ts'
 import { BLUEPRINT_APPROVE, BLUEPRINT_DECLINE } from './blueprint-card.ts'
-import { GITHUB_SOURCE, PrFollower, defaultGh, parsePullRequest, type GhRun } from './pr-follow.ts'
+import { GITHUB_SOURCE, PrFollower, defaultGh, parsePullRequest } from './pr-follow.ts'
 import { IssueSource } from './github-issues.ts'
 import type { ReportState } from '../upstream/dsh-superagent/src/core/index.ts'
 import type { StateQuery } from './state-query.ts'
-import { ASSISTANT_PRESET, MEMBER_PRESET, MEMBER_WORK_PRESET, OBSERVER_PRESET, ROUTER_PRESET, YGL_TREES, blockableTool, grantClass, grantableTool, type Role } from './role-tools.ts'
+import { ASSISTANT_PRESET, MEMBER_PRESET, MEMBER_WORK_PRESET, OBSERVER_PRESET, YGL_TREES, blockableTool, grantClass, grantableTool, type Role } from './role-tools.ts'
 import { resolveActionIdentity } from './action-identity.ts'
 import { credentialBindingFromIdentity, resolveCredentialBlockTarget, type CredentialCardBinding } from './tool-dispatch.ts'
 import { A2A_ROOT_TOOL_NAME, isRootGrantRefusedName } from './tool-manifest.ts'
@@ -173,7 +173,7 @@ export interface SuperagentMembersView {
   readonly router: string | null
   readonly members: readonly SuperagentMemberRow[]
 }
-import { agentLedEnd, clip, TEXT_CAP, presetRefusal, notTakenText, OTHER_TICKETS_SHOWN, ORIGIN_LINE_NOTE, OBSERVER_LINE, candidateCard, senderListEffect, YGL_WRITE, yglCardLines, yglRouterLine } from './cards.ts'
+import { agentLedEnd, clip, presetRefusal, candidateCard, senderListEffect, YGL_WRITE, yglCardLines, yglRouterLine } from './cards.ts'
 import { teamYglHome, teamYglProject, teamYglScope, YGL_UNKNOWN } from './ygl-home.ts'
 import { NamedDispatch, WAIT, SWAP } from './named-dispatch.ts'
 import { RootDispatch, childLabel, isChildTeam } from './root-dispatch.ts'
@@ -6468,7 +6468,6 @@ export class SuperagentHost {
   teamRepos(): Map<string, string[]> {
     const out = new Map<string, string[]>()
     // Only members the canvas still has: a repository named for a member that left is kept for its return, not used.
-    const now = this.settings
     const pool = new Set(this.pool())
     for (const [member, repo] of Object.entries(this.settingsValue.repos)) if (pool.has(member)) out.set(repo, [...(out.get(repo) ?? []), member])
     return out

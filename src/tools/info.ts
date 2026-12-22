@@ -21,9 +21,8 @@ import { canvasMemberships, canvasOwners } from '../canvas-discovery.ts'
 import { peerContentMeta } from '../node-self.ts'
 import type { DescriptionAlias } from '../superagent/host/tool-manifest.ts'
 import type { ZoneCardFetch } from '../zone.ts'
-import type { A2aClient, CardFetchOutcome } from '../a2a-client.ts'
+import type { CardFetchOutcome } from '../a2a-client.ts'
 import type { CanvasStore } from '../canvas-store.ts'
-import type { ExposureStore } from '../exposure-store.ts'
 import type { IdempotencyStore, IdempotencyStats } from '../idempotency-store.ts'
 import type { JoinedSessions } from '../joined-store.ts'
 import type { PeerStore } from '../peer-store.ts'
@@ -78,9 +77,6 @@ export interface InfoToolsDeps {
   readonly peerChannelsOf?: (sessionId: string) => Promise<readonly { id: string; ticketId: string; recipient: string; expiresAt: number }[]>
   readonly ctx: Context
   readonly config: Config
-  readonly logger: ReturnType<Context['logger']>
-  readonly session: string
-  readonly lanIp: string
   readonly ownCardUrl: string
   readonly ownPublicKey?: string
   readonly peerStore: PeerStore
@@ -89,13 +85,11 @@ export interface InfoToolsDeps {
   readonly joinedSessions: JoinedSessions
   readonly canvasStore: CanvasStore
   readonly canvasMigrationState: () => Record<string, unknown>
-  readonly exposureStore: ExposureStore
   readonly idempotencyStore: IdempotencyStore
   readonly cardCache: Map<string, CardCacheEntry>
   readonly inFlightRoutes: Map<number, InFlightRoute>
   readonly recentActivity: RouteActivityEntry[]
   readonly teamAuditRing: { at: number; action: 'join' | 'leave' | 'archive-prune' | 'agent-less'; team: string; id: string; ok: boolean; reason?: string }[]
-  readonly reportRing: { at: number; level: 'info' | 'warning' | 'error'; message: string; session: string; task?: string }[]
   readonly sessionNodes: Map<string, Agent>
   // Hot-applied owner settings: the caller passes these as getters over the
   // apply-scope lets, so every call-time read must go through `deps.X` — a
@@ -117,7 +111,6 @@ export interface InfoToolsDeps {
   readonly observeAuthorization: (cause: string) => void
   readonly settlePeerCard: (peer: string, outcome: CardFetchOutcome) => A2aPeerCard | undefined
   readonly peerCardOutcome: (peer: string) => Promise<CardFetchOutcome>
-  readonly client: A2aClient
   readonly listDirectoryTeams: (expand: boolean, includeCanvas?: boolean) => Promise<DirectoryTeamRow[]>
 }
 
@@ -129,13 +122,13 @@ export interface InfoToolsDeps {
 export function createInfoTools(deps: InfoToolsDeps) {
   const alias: DescriptionAlias = deps.alias ?? ((_id, full) => full)
   const {
-    ctx, config, logger, session, lanIp, peerStore, taskLedger,
-    joinedSessions, canvasStore, exposureStore, idempotencyStore,
-    cardCache, inFlightRoutes, recentActivity, teamAuditRing, reportRing,
+    ctx, config, peerStore, taskLedger,
+    joinedSessions, canvasStore, idempotencyStore,
+    cardCache, inFlightRoutes, recentActivity, teamAuditRing,
     sessionNodes,
     id8, sessionTeamOf, nodeMetadataOf, canvasTeamOf, canvasTeamsOfSession, localHandleResolver, memoizedCardFetch,
     mapBounded, SWEEP_CONCURRENCY, a2aJoinGateRefusal, observeAuthorization,
-    settlePeerCard, peerCardOutcome, client, listDirectoryTeams,
+    settlePeerCard, peerCardOutcome, listDirectoryTeams,
   } = deps
 
   // S5 (owner directive 2026-10-20): information-plane scoping. The host's

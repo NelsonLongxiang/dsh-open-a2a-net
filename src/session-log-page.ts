@@ -173,13 +173,6 @@ export function readPlainJsonlTailSlice(path: string, size: number, maxWindowByt
   return { buffer: view, offset: 0, droppedLeadingLine: false }
 }
 
-/**
- * Read complete trailing JSONL lines from at most `maxWindowBytes` at the end of a plain `.jsonl` file (#990).
- */
-export function readPlainJsonlTailWindow(path: string, size: number, maxWindowBytes = TRANSCRIPT_PLAIN_TAIL_WINDOW_BYTES): Buffer {
-  return readPlainJsonlTailSlice(path, size, maxWindowBytes).buffer
-}
-
 export interface ReadSessionPageOptions {
   readonly roots: () => readonly string[]
   readonly cache: TranscriptCache

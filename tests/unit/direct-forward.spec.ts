@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { mkdtempSync } from '../temp-dirs.ts'
-import { createDirectForward, ForwardBirths, forwardReceiptBasis, receiptOfAdmitted, receiptBypassLimitsFrom, RECEIPT_BYPASS_DEFAULTS, remoteCliRefusalNext, type ReceiptBypassLimits, teamReceiptBasis, type DirectForwardDeps, type ForwardRequest } from '../../src/direct-forward.ts'
+import { admittedReceipt, createDirectForward, ForwardBirths, forwardReceiptBasis, receiptBypassLimitsFrom, RECEIPT_BYPASS_DEFAULTS, remoteCliRefusalNext, type ReceiptBypassLimits, teamReceiptBasis, type DirectForwardDeps, type ForwardRequest } from '../../src/direct-forward.ts'
 import { TaskLedger } from '../../src/task-ledger.ts'
 import { formatReceipt } from '../../src/receipt.ts'
 import {receiptBirth,receiptPayloadHash,receiptTransportId,type ReceiptOutboxRecord} from '../../src/receipt-outbox.ts'
@@ -57,11 +57,11 @@ describe('observer ruling 2026-11-23 (c981a2f2): the receipt of an admitted task
     let now = 1_700_000_000_000
     const ledger = new TaskLedger('', { now: () => now, staleTtlMs: 1000 })
     owe(ledger, 'job-8')
-    expect(receiptOfAdmitted(ledger, request.caller, request.team, '[A2A receipt] task job-8 done', 'receipt-job-8')).toBe('job-8')
+    expect(admittedReceipt(ledger, request.caller, request.team, '[A2A receipt] task job-8 done', 'receipt-job-8')?.taskId).toBe('job-8')
     now += 2000
     ledger.trackInbound('job-other', request.caller, request.team, 'ctx', true, 'work', { receipt_target: request.team } as never)
     expect(ledger.find('job-8')).toMatchObject({ status: 'dead' })
-    expect(receiptOfAdmitted(ledger, request.caller, request.team, '[A2A receipt] task job-8 done', 'receipt-job-8')).toBeUndefined()
+    expect(admittedReceipt(ledger, request.caller, request.team, '[A2A receipt] task job-8 done', 'receipt-job-8')).toBeUndefined()
   })
 
   it('#853 re-review gaps: the audit names the exact (owner-qualified) address; case and surrounding whitespace never match', async () => {
@@ -84,9 +84,9 @@ describe('observer ruling 2026-11-23 (c981a2f2): the receipt of an admitted task
   it('a settled task passes no second time', async () => {
     const x = fixture()
     owe(x.ledger, 'job-7')
-    expect(receiptOfAdmitted(x.ledger, request.caller, request.team, '[A2A receipt] task job-7 done', 'receipt-job-7')).toBe('job-7')
+    expect(admittedReceipt(x.ledger, request.caller, request.team, '[A2A receipt] task job-7 done', 'receipt-job-7')?.taskId).toBe('job-7')
     x.ledger.cancel('job-7', 'settled for the test')
-    expect(receiptOfAdmitted(x.ledger, request.caller, request.team, '[A2A receipt] task job-7 done', 'receipt-job-7')).toBeUndefined()
+    expect(admittedReceipt(x.ledger, request.caller, request.team, '[A2A receipt] task job-7 done', 'receipt-job-7')).toBeUndefined()
   })
 })
 

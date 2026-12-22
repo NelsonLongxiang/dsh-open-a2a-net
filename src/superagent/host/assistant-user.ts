@@ -134,8 +134,6 @@ export interface AssistantUserDeps {
 
 /** The `state` sections an assistant may ask for: what the team is doing, not how the host is set up or what it has seen. */
 export const ASSISTANT_STATE_SECTIONS = ['health', 'threads', 'tickets'] as const
-/** How many waiting cards one `decisions` call returns at most; `count` says how many there were. */
-export const ASSISTANT_DECISIONS_MAX = 50
 /** How many rows of one `state` section one call returns at most, newest first; `counts` says how many there were. */
 export const ASSISTANT_STATE_ROWS = 50
 /** The size an answer of `state` or `decisions` stays within, whatever the team holds: rows are dropped, never the answer. */

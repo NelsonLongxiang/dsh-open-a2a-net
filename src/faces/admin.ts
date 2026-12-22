@@ -35,7 +35,7 @@ import type { Config } from '../index.ts'
 import { normalizeOriginClaimByPeer, originClaimByPeerMap } from '../origin-claim-by-peer.ts'
 import type { CardCacheEntry, InFlightRoute, RouteActivityEntry } from '../runtime.ts'
 import { reminderView } from '../reconciliation-state.ts'
-import { CanvasStore, canvasNameReserved as reservedCanvasName, isRemoteMemberRef, validRemoteMemberRef, legacyBareMember } from '../canvas-store.ts'
+import { CanvasStore, canvasNameReserved as reservedCanvasName, isRemoteMemberRef, legacyBareMember } from '../canvas-store.ts'
 import { qualifiedCanvasId } from '../canvas-id.ts'
 import { refreshPeerCard, registerCanvasNotify, type CanvasNotifyDeps } from './canvas-notify.ts'
 import { CLI_HANDLE_RE, cliDepositPublicKey, verifyAdmissionQuery, verifyCliDepositAction, verifyForwardCheckQuery, verifyReceiptRead, type CliDepositStore } from '../cli-deposit.ts'
@@ -144,8 +144,6 @@ export interface AdminFaceDeps extends Pick<CanvasNotifyDeps, 'verifyOriginClaim
   readonly id8: (id: string) => string
   readonly sessionLabelOf: (agent: Agent) => string
   readonly sessionTeamOf: (agent: Agent) => string
-  /** gh#131: the `<zone>/<id8>` handle a canvas may hold for this local session, if it reads as this session. */
-  readonly ownCanvasHandleOf: (id: string) => string | undefined
   readonly revokeCanvasMember: (id: string, reason: 'leave' | 'archive' | 'remove', name?: string) => boolean
   readonly canvasMigrationState: () => Record<string, unknown>
   /** gh#131: the local session a remote-shaped member ref reads as, if unambiguous. */
@@ -246,7 +244,6 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
     id8,
     sessionLabelOf,
     sessionTeamOf,
-    ownCanvasHandleOf,
     localSessionOfHandle,
     canvasTeamsOfSession,
     nodeMetadataOf,

@@ -29,10 +29,7 @@
 import { sameHostUrl } from './live-net-config.ts'
 import { isRootOriginUrl, originOf } from './origin-claim.ts'
 import { hostKeyFingerprint } from './pair-intake.ts'
-import { PAIRED_AUDIENCES_MAX, PairedPeers, type PairedPeer } from './paired-peers.ts'
-
-/** Upper bound on a `verifiedCallerUrls` list; the same bound pairing audiences already have (O3 A). */
-export const PAIRED_VERIFIED_CALLER_URLS_MAX = PAIRED_AUDIENCES_MAX
+import { PairedPeers, type PairedPeer } from './paired-peers.ts'
 
 /**
  * The O3 A address list, when the owner confirmed it. Absent on a row written before this slice:

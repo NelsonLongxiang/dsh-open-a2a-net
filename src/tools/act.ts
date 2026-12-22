@@ -41,12 +41,10 @@ export interface ActToolsDeps {
   readonly ctx: Context
   readonly config: Config
   readonly logger: ReturnType<Context['logger']>
-  readonly sessionNodes: Map<string, Agent>
   readonly joinedSessions: JoinedSessions
   readonly exposureStore: ExposureStore
   readonly reportRing: { at: number; level: 'info' | 'warning' | 'error'; message: string; session: string; task?: string }[]
   readonly recordTeamAudit: (action: 'join' | 'leave' | 'archive-prune' | 'agent-less', team: string, id: string, ok: boolean, reason?: string) => void
-  readonly a2aJoinGateRefusal: (exec: { agent?: { id: unknown } } | undefined) => void
   readonly id8: (id: string) => string
   readonly routeTrunk: (args: { team: string; message: string; context_id?: string; async?: boolean; handoff_task_id?: string }, agent: Agent | undefined, signal: AbortSignal, hostCaller?: string) => Promise<Record<string, JsonValue>>
   readonly alias?: DescriptionAlias
@@ -104,9 +102,9 @@ function pruneReportDedup(
  */
 export function createActTools(deps: ActToolsDeps) {
   const {
-    ctx, config, logger, sessionNodes, joinedSessions,
+    ctx, config, logger, joinedSessions,
     exposureStore, reportRing, recordTeamAudit,
-    a2aJoinGateRefusal, id8, routeTrunk,
+    id8, routeTrunk,
   } = deps
   const alias: DescriptionAlias = deps.alias ?? ((_id, full) => full)
   const clock: () => number = deps.now ?? Date.now

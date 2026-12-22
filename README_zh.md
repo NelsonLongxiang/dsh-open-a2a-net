@@ -351,7 +351,7 @@ pnpm verify        # 包在「临时目录零残留」闸门里的 verify:core�
 pnpm test          # L0–L3 全部 vitest 层（含 gates）
 pnpm test:unit     # L0 —— 纯逻辑，通常无 fiber、无 socket（store/codec/jsdom 组件）；少数例外：
                    #      cli-args / cli-receipt / cli-thread 起本机回环 HTTP 服务测真实 CLI，
-                   #      receipt-retry / superagent-role-tools-scope 建裸 cordis Context
+                   #      superagent-role-tools-scope 建裸 cordis Context
 pnpm test:wire     # L1 —— 单个真实插件实例 + 真实 HTTP，对端 peer 为 fake
 pnpm test:mesh     # L2 —— ≥2 个真实节点（独立 home/密钥/peers.json）走真实 HTTP：
                    #      跨机器等价层，含故障注入（时钟偏差卡片、篡改卡片、分区/重启、

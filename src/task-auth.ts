@@ -6,8 +6,8 @@
  * the faces have always shown, byte for byte) but also WHICH rule admitted it
  * and on which shared teams — the facts the immutable per-task authorization
  * record (S2) freezes at birth. The host's closures (`a2aCallerRefusal`,
- * `sameZoneSharedTeamRefusal`, `joinedFaceAdmissionRefusal`) are thin
- * wrappers over this module, so the faces and the record can never disagree.
+ * `joinedFaceAdmissionRefusal`) are thin wrappers over this module, so the
+ * faces and the record can never disagree.
  *
  * Also here, as the single implementation: the allowlist version hash (§2.3).
  * @module @nelsonlongxiang/dsh-open-a2a-net/task-auth
@@ -58,8 +58,6 @@ export const VIA_OF: Readonly<Record<AdmissionRule, Via>> = {
   'request-recovery': 'peer-org',
 }
 
-/** superagent p1-mail-admission: every admission rule name (the closed set a mailbox row's `admission` may carry). */
-export const ADMISSION_RULES = Object.keys(VIA_OF) as readonly AdmissionRule[]
 
 /**
  * One admission decision. `basis` lists every shared team that held; `rule`

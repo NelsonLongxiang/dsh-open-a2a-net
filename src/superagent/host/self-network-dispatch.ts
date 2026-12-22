@@ -23,7 +23,6 @@ import type { RegisteredLegacyTool } from './ticket-dispatch.ts'
 export const SELF_NETWORK_PILOT_ACTIONS = [
   ['self', 'whoami'], ['network', 'teams'], ['network', 'status'], ['network', 'tasks'], ['network', 'probe'],
 ] as const
-export type SelfNetworkPilotAction = typeof SELF_NETWORK_PILOT_ACTIONS[number]
 export type SelfNetworkKey = 'self/whoami' | 'network/teams' | 'network/status' | 'network/tasks' | 'network/probe'
 
 const str = { type: 'string' } as const

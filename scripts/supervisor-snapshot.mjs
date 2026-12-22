@@ -239,10 +239,14 @@ function collectAdmissionRemoteRef() {
   try {
     const src = readFileSync(join(REPO, 'src/index.ts'), 'utf8')
     const hasChannel = /remoteMembersOf/.test(src)
-    const idx14 = src.indexOf('sameZoneSharedTeamRefusal')
-    const near = src.slice(Math.max(0, idx14 - 2000), idx14 + 2000)
-    const inSameZone = idx14 >= 0 && /remoteMembersOf/.test(near)
-    rows.push({ name: 'remote-ref-channel', ok: (hasChannel && inSameZone) ? 1 : 0, detail: 'sameZoneSharedTeamRefusal 经 remoteMembersOf 解析 operator 手工组（PR#44 对称补齐）' })
+    const auth = readFileSync(join(REPO, 'src/task-auth.ts'), 'utf8')
+    const idx14 = auth.indexOf('function sameZoneAdmission')
+    // 窗口从函数开头算起：上面的 remoteCliBasis 也读这个名字。接线要每一份记录都读 canvasStore，少一份就是 0。
+    const near = auth.slice(idx14, idx14 + 2000)
+    const count = re => (src.match(re) ?? []).length
+    const wired = count(/canvasRemoteMembersOf: (?:name|\(name: string\)) => canvasStore\.remoteMembersOf\(/g)
+    const inSameZone = idx14 >= 0 && /canvasRemoteMembersOf/.test(near) && wired > 0 && wired === count(/canvasRemoteMembersOf:/g)
+    rows.push({ name: 'remote-ref-channel', ok: (hasChannel && inSameZone) ? 1 : 0, detail: 'sameZoneAdmission 经 remoteMembersOf 解析 operator 手工组（PR#44 对称补齐）' })
     // V5 信任基：渠道须读 canvasStore（宿主权威面）非请求体——caller 自述不进 declared
     const readsStore = /remoteMembersOf/.test(src) && /canvasStore/.test(src.slice(Math.max(0, src.indexOf('remoteMembersOf') - 1500), src.indexOf('remoteMembersOf') + 1500))
     rows.push({ name: 'operator-only-source', ok: readsStore ? 1 : 0, detail: 'declared 扩容邻域含 canvasStore 读（宿主 operator 面）' })
@@ -372,8 +376,8 @@ function collectHopBudget() {
     const guard = readFileSync(join(REPO, 'src/recursion-guard.ts'), 'utf8')
     const hasConst = /DEFAULT_HOP_BUDGET\s*=\s*4/.test(guard)
     const hasRefuse = /refuseIfBudgetExhausted/.test(guard)
-    const idx = readFileSync(join(REPO, 'src/index.ts'), 'utf8')
-    const singleSeam = (idx.match(/refuseIfBudgetExhausted/g) || []).length >= 1 && /recursion-guard/.test(idx)
+    const wire = readFileSync(join(REPO, 'src/faces/wire.ts'), 'utf8')
+    const singleSeam = /refuseIfBudgetExhausted\(/.test(wire) && /recursion-guard/.test(wire)
     rows.push({ name: 'hop-budget-first-step', ok: (hasConst && hasRefuse && singleSeam) ? 1 : 0, detail: 'guard 模块（budget=4+refuse 助手）+ingress 接线（#60 第一步·576de3e）' })
   } catch (e) { rows.push({ name: 'hop-budget-first-step', ok: 0, detail: String(e).slice(0, 60) }) }
   return rows

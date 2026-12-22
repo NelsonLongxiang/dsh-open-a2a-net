@@ -26,7 +26,6 @@ export const CORE_WRITE_PILOT_ACTIONS = [
   ['builder', 'issue-propose'],
   ['builder', 'issue-file'],
 ] as const
-export type CoreWritePilotAction = typeof CORE_WRITE_PILOT_ACTIONS[number]
 export type CoreWriteKey =
   | 'network/task-read'
   | 'network/exposure'

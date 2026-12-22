@@ -24,7 +24,7 @@ import { encodePublicKey } from '../../src/card.ts'
 import { canvasOwnerFingerprint } from '../../src/canvas-id.ts'
 import { hostKeyFingerprint } from '../../src/pair-intake.ts'
 import { PAIRED_REVIEW_BASES, PAIRED_REVIEW_PAIR_BASES, PairedPeers, type PairedInput, type PairedReview } from '../../src/paired-peers.ts'
-import { PAIRED_VERIFIED_CALLER_URLS_MAX, PairedTrust, type PairedTrustCaller } from '../../src/paired-trust.ts'
+import { PairedTrust, type PairedTrustCaller } from '../../src/paired-trust.ts'
 
 const dirs: string[] = []
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }) })
@@ -70,9 +70,8 @@ describe('#1477 3b-1a paired trust record — O3 A: confirmed root origins only'
     }
   })
 
-  it(`refuses a verifiedCallerUrls list longer than ${String(PAIRED_VERIFIED_CALLER_URLS_MAX)}`, () => {
-    // O3 A: at most PAIRED_VERIFIED_CALLER_URLS_MAX entries, the bound pairing audiences already have.
-    expect(PAIRED_VERIFIED_CALLER_URLS_MAX).toBe(8)
+  it('refuses a verifiedCallerUrls list longer than 8', () => {
+    // O3 A: the bound pairing audiences already have (PAIRED_AUDIENCES_MAX).
     const { peers } = book()
     const nine = Array.from({ length: 9 }, (_, i) => `https://a${String(i)}.example.invalid`)
     expect(peers.add(input(1, { verifiedCallerUrls: nine })).ok).toBe(false)

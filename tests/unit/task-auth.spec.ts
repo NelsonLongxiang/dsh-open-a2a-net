@@ -5,7 +5,7 @@
  */
 import { describe, expect, it } from 'vitest'
 import {
-  ADMISSION_RULES, VIA_OF, allowlistVersion, callerAdmission, canonicalAllowlist, joinedFaceAdmission, nextOf, refusalOf, sameZoneAdmission, buildAuthorization, recheckRemoteCliAuthorization,
+  VIA_OF, allowlistVersion, callerAdmission, canonicalAllowlist, joinedFaceAdmission, nextOf, refusalOf, sameZoneAdmission, buildAuthorization, recheckRemoteCliAuthorization,
   type AdmissionRecords, type AdmissionRule, type AllowlistInputs, type PeerOrgEntry,
 } from '../../src/task-auth.ts'
 
@@ -57,7 +57,6 @@ describe('gh#114 S1: every admission rule, with its basis', () => {
   })
 
   it('roster-shared is no longer decided (#282) but stays in the closed set, so records written before still read', () => {
-    expect(ADMISSION_RULES).toContain('roster-shared')
     expect(VIA_OF['roster-shared']).toBe('joined-session')
   })
 
