@@ -3,7 +3,7 @@
   "sourceCommit": "21a5119",
   "scope": "Committed source only; no deployment inference",
   "sources": {
-    "src/index.ts": "abacdc64d7acb26b0727fefbd8c4c177001395ef92604e1755038ddcb24a42f8",
+    "src/index.ts": "39afbeb9c108adcac09093565524957c2ae1889a54e6285eea7a0c95fc19aaab",
     "src/faces/admin.ts": "2c113c165c3a70d0c8ff5b018bbdfabe919eb7df8821392784ea99db0e8d4064",
     "src/canvas-store.ts": "7349ac48c7f5ca199a5113ae4304d2114f3d53fe5bdd72e61d7442526a6ac8a3",
     "src/peer-store.ts": "71c914eaf00d18c37e694d3546cdc2a867a102af9eabfcf8e58340ea998ab62a",
@@ -63,13 +63,13 @@
     {
       "page": "p1-arch",
       "cell": "b3",
-      "ref": "src/index.ts:4885",
+      "ref": "src/index.ts:4897",
       "expect": "function callerLinkedToThisHost(caller: string, callerUrl: string, callerCard: A2aPeerCard | undefined): boolean {"
     },
     {
       "page": "p1-arch",
       "cell": "b4",
-      "ref": "src/index.ts:2356",
+      "ref": "src/index.ts:2367",
       "expect": "function exposureDescription(description: string): string | undefined {"
     },
     {
@@ -105,7 +105,7 @@
     {
       "page": "p1-arch",
       "cell": "c1",
-      "ref": "src/index.ts:3113",
+      "ref": "src/index.ts:3124",
       "expect": "path: '/.well-known/agent-card.json',"
     },
     {
@@ -147,7 +147,7 @@
     {
       "page": "p1-arch",
       "cell": "c5",
-      "ref": "src/index.ts:5485",
+      "ref": "src/index.ts:5497",
       "expect": "path: '/__dsh_a2a/dispatch',"
     },
     {
@@ -225,7 +225,7 @@
     {
       "page": "p1-arch",
       "cell": "e3",
-      "ref": "src/index.ts:6867",
+      "ref": "src/index.ts:6887",
       "expect": "const callerNodeId = originAgentId"
     },
     {
@@ -267,31 +267,31 @@
     {
       "page": "p1-arch",
       "cell": "f1",
-      "ref": "src/index.ts:6013",
+      "ref": "src/index.ts:6025",
       "expect": "function memoizedCardFetch(): ZoneCardFetch {"
     },
     {
       "page": "p1-arch",
       "cell": "f2",
-      "ref": "src/index.ts:1657",
+      "ref": "src/index.ts:1660",
       "expect": "const wakeColdTeam = (team: string, skipId?: string, failed: ReadonlySet<string> = new Set()): ColdWake => {"
     },
     {
       "page": "p1-arch",
       "cell": "f3",
-      "ref": "src/index.ts:4435",
+      "ref": "src/index.ts:4446",
       "expect": "const result=await receiptOutbox.send(record.taskId)"
     },
     {
       "page": "p1-arch",
       "cell": "f3",
-      "ref": "src/index.ts:4445",
+      "ref": "src/index.ts:4456",
       "expect": "function armReceiptAutosend(target: Agent, taskId: string, callerTeam: string | undefined, deliveredText: string, steerFloor: number): void {"
     },
     {
       "page": "p1-arch",
       "cell": "f4",
-      "ref": "src/index.ts:1657",
+      "ref": "src/index.ts:1660",
       "expect": "const wakeColdTeam = (team: string, skipId?: string, failed: ReadonlySet<string> = new Set()): ColdWake => {"
     },
     {
@@ -303,7 +303,7 @@
     {
       "page": "p1-arch",
       "cell": "c6",
-      "ref": "src/index.ts:2969",
+      "ref": "src/index.ts:2980",
       "expect": "registerAdminFaces(webServer, {"
     },
     {

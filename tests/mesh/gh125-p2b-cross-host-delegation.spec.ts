@@ -264,6 +264,11 @@ describe('#125 P2b cross-host explicit canvas delegation (two-host loopback)', (
       expect(hop2, JSON.stringify(hop2)).toMatchObject({ ok: true, task_id: taskId, delegated: true, cross_host: true })
       await new Promise(resolve => setTimeout(resolve, 35))
 
+      // #224: each host counts it for the one who holds it now.
+      const queued = async (host: { baseUrl: string }, seat: TestSeat) => (await globalThis.fetch(`${host.baseUrl}/__dsh_a2a/state`).then(r => r.json()) as { sessions: Array<{ id: string; queued?: number }> })
+        .sessions.find(row => row.id === seat.id)?.queued
+      expect(await Promise.all([queued(hostA, memberA2), queued(hostB, memberB)])).toEqual([0, 1])
+
       // Verify memberB on Host B received the task with receiptHint pointing back to callerA!
       expect(memberB.steered.some(text => text.includes(taskId) && text.includes(callerA.handle) && text.includes(`[A2A receipt] task ${taskId}`))).toBe(true)
 
@@ -388,10 +393,16 @@ describe('#125 P2b cross-host explicit canvas delegation (two-host loopback)', (
       expect(d1.ok).toBe(true)
       const taskId1 = String(d1.task_id)
       await new Promise(resolve => setTimeout(resolve, 25))
+      const more = async () => await hostA.route(callerA, { team: memberA.handle, message: 'one more', async: true })
+      for (let i = 0; i < 2; i++) expect(await more()).toMatchObject({ ok: true })
 
       const handoff1 = await hostA.route(memberA, { team: memberB.handle, message: 'handle and finish', handoff_task_id: taskId1 })
       expect(handoff1, JSON.stringify(handoff1)).toMatchObject({ ok: true, task_id: taskId1, delegated: true, cross_host: true })
       await new Promise(resolve => setTimeout(resolve, 35))
+      // #224: it has arrived, so memberA has room for another third.
+      const third = await more()
+      expect(third).toMatchObject({ ok: true })
+      expect((await hostA.post('/__dsh_a2a/tasks/abandon', { task_id: third.task_id })).status).toBe(200)
 
       // memberB completes its turn with a plain assistant reply (no manual a2a_route) -> auto-receipt settles both hosts!
       ;(memberB.agent as unknown as { session: { events: unknown[] } }).session.events.push({
@@ -416,7 +427,15 @@ describe('#125 P2b cross-host explicit canvas delegation (two-host loopback)', (
       if (idx >= 0) hostB.agents.list.splice(idx, 1)
       hostB.ctx.emit('agent/disposed', { agent: memberB.agent })
 
-      const failed = await hostA.route(memberA, { team: memberB.handle, message: 'try handoff to dead B', handoff_task_id: taskId2 })
+      // #224: while it is on its way it keeps its place with memberA as well, who has three, not four, when it comes back.
+      let fail = (_error: Error): void => {}
+      const resolveAgent = vi.fn(() => new Promise((_resolve, reject) => { fail = reject }))
+      hostB.ctx.provide('sessionController', { resolveAgent } as never)
+      const handing = hostA.route(memberA, { team: memberB.handle, message: 'try handoff to dead B', handoff_task_id: taskId2 })
+      await vi.waitFor(() => expect(resolveAgent).toHaveBeenCalled(), { timeout: 5_000 })
+      expect(await more()).toMatchObject({ ok: false, code: -32009 })
+      fail(new Error('cannot load'))
+      const failed = await handing
       expect(failed.ok).toBe(false)
       expect(hostA.readLedger().tasks.find(t => t.taskId === taskId2)?.delegations).toBeUndefined()
     } finally {

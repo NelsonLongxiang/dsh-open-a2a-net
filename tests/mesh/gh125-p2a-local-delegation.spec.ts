@@ -9,7 +9,7 @@
  *   (`HANDOFF_MAX_HOPS = 4`, `handoff-hop-limit`), cross-host refusal (`cross-host-handoff-unsupported`),
  *   and atomic rollback when local delivery fails synchronously.
  */
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { Context, Service } from '@deepseek-ai/cordis'
@@ -325,6 +325,44 @@ describe('#125 P2a same-host explicit canvas delegation (end-to-end)', () => {
     }
   }, 60_000)
 
+  it('#224: a task that was handed on is in the queue of its new holder, and out of the former one\'s', async () => {
+    const host = await bootMultiSeatHost()
+    const { caller, a, b } = host.seats
+    try {
+      for (const name of ['ops', 'more']) {
+        expect((await host.post('/__dsh_a2a/canvas', { action: 'create', name })).body.ok).toBe(true)
+        for (const id of [a.id, b.id, caller.id]) expect((await host.post('/__dsh_a2a/canvas', { action: 'add-member', name, id })).body.ok).toBe(true)
+      }
+      const send = async (from: TestSeat, team: string) => await host.route(from, { team, message: 'inspect release', async: true })
+      const hand = async (task: unknown) => await host.route(a, { team: b.handle, message: 'take this', handoff_task_id: String(task), async: true })
+      const queued = async () => {
+        const { sessions } = await fetch(`${host.baseUrl}/__dsh_a2a/state`).then(r => r.json()) as { sessions: Array<{ id: string; queued?: number }> }
+        return [a, b].map(seat => sessions.find(row => row.id === seat.id)?.queued)
+      }
+      const tasks: unknown[] = []
+      for (let i = 0; i < 3; i++) tasks.push((await send(caller, 'dsh/canvas/ops')).task_id)
+      expect(await send(caller, a.handle)).toMatchObject({ ok: false, code: -32009 })
+      expect(await queued()).toEqual([3, 0])
+
+      // The third is booked to its new holder before it is delivered: it is not in its own way.
+      for (const task of tasks) expect(await hand(task)).toMatchObject({ ok: true, delegated: true })
+      expect(await queued()).toEqual([0, 3])
+      expect(await send(caller, b.handle)).toMatchObject({ ok: false, code: -32009 })
+      expect(await send(caller, a.handle)).toMatchObject({ ok: true })
+      // What the asker holds itself is no queue of the canvas it asks.
+      expect(await send(caller, 'dsh/canvas/ops')).toMatchObject({ ok: false, code: -32009 })
+      expect(await send(b, 'dsh/canvas/ops')).toMatchObject({ ok: true })
+
+      // One more than the new holder may have stays where it is.
+      const { task_id: fourth } = await send(caller, 'dsh/canvas/more')
+      expect(await hand(fourth)).toMatchObject({ ok: false, code: -32009 })
+      expect(host.readLedger().tasks.find(t => t.taskId === fourth)).toMatchObject({ deliveredTo: a.handle })
+      expect(host.readLedger().tasks.find(t => t.taskId === fourth)?.delegations).toBeUndefined()
+    } finally {
+      await host.dispose()
+    }
+  }, 60_000)
+
   it('delivers handoff_task_id without async:true on the async receipt path, suppresses former holder auto-receipt, and settles via delegated tail (#1374 review)', async () => {
     const host = await bootMultiSeatHost()
     const { caller, a, d } = host.seats
@@ -425,6 +463,46 @@ describe('#125 P2a same-host explicit canvas delegation (end-to-end)', () => {
       const unreach = await host.route(a, { team: b.handle, message: 'handoff to cold un-wakeable B', handoff_task_id: taskId })
       expect(unreach.ok).toBe(false)
       expect(host.readLedger().tasks.find(t => t.taskId === taskId)?.delegations).toBeUndefined()
+
+      // #224: while it is on its way it keeps its place with A as well, so that A has three, not four, when it comes back.
+      let fail = (_error: Error): void => {}
+      const resolveAgent = vi.fn(() => new Promise((_resolve, reject) => { fail = reject }))
+      host.ctx.provide('sessionController', { resolveAgent } as never)
+      const more = async () => await host.route(caller, { team: a.handle, message: 'one more', async: true })
+      for (let i = 0; i < 2; i++) expect(await more()).toMatchObject({ ok: true })
+      const handing = host.route(a, { team: b.handle, message: 'handoff to B, which does not load', handoff_task_id: taskId })
+      await vi.waitFor(() => expect(resolveAgent).toHaveBeenCalled())
+      expect(await more()).toMatchObject({ ok: false, code: -32009 })
+      expect((await host.post('/a2a/direct', { team: a.handle, caller_session: 'dsh', task_id: 'from-outside', message: 'one more', wait: false })).body).toMatchObject({ code: -32009 })
+      fail(new Error('cannot load'))
+      expect(await handing).toMatchObject({ ok: false })
+      expect(host.readLedger().tasks.find(t => t.taskId === taskId)?.delegations).toBeUndefined()
+    } finally {
+      await host.dispose()
+    }
+  }, 60_000)
+
+  it('#41: what a member sends its own canvas and waits for goes to another member, though it stands first itself', async () => {
+    const host = await bootMultiSeatHost()
+    const { a, b } = host.seats
+    try {
+      expect((await host.post('/__dsh_a2a/canvas', { action: 'create', name: 'ops' })).body.ok).toBe(true)
+      for (const id of [a.id, b.id]) expect((await host.post('/__dsh_a2a/canvas', { action: 'add-member', name: 'ops', id })).body.ok).toBe(true)
+      // B has read something from outside this host, so what it answers is not this host's alone.
+      expect((await host.post('/a2a/direct', { team: b.handle, caller_session: 'dsh', task_id: 'from-outside', message: 'text from outside', wait: false })).body).toMatchObject({ delivered: true })
+      const asking = host.route(a, { team: 'dsh/canvas/ops', message: 'who is free' })
+      await vi.waitFor(() => expect([a, b].map(seat => seat.steered.length)).toEqual([0, 2]))
+      ;(b.agent as unknown as { session: { events: unknown[] } }).session.events.push({ type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'I am' }] } } })
+      host.ctx.emit('agent/status', { agent: b.agent, status: 'idle' })
+      expect(await asking).toMatchObject({ ok: true, reply: expect.stringContaining('I am'), peer_content: true })
+
+      // B does not load: A reads that, and is not sent its own message instead.
+      host.ctx.provide('sessionController', { resolveAgent: async () => { throw new Error('cannot load') } } as never)
+      const { list } = host.ctx.get('agents') as unknown as MultiAgentsService
+      list.splice(list.indexOf(b.agent), 1)
+      host.ctx.emit('agent/disposed', { agent: b.agent })
+      expect(await host.route(a, { team: 'dsh/canvas/ops', message: 'who is free now' })).toMatchObject({ ok: false, error: expect.stringContaining('cannot load') })
+      expect(a.steered).toEqual([])
     } finally {
       await host.dispose()
     }

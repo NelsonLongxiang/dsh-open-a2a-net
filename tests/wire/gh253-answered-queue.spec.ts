@@ -1,9 +1,11 @@
 // @vitest-environment node
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { generateKeyPairSync } from 'node:crypto'
+import { mkdirSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { SessionId } from '@deepseek-ai/dsh-session'
-import { bootNode, runContext, type MeshNode } from '../mesh/harness.ts'
+import { bootNode, runContext, tmpHome, type MeshNode } from '../mesh/harness.ts'
 import { CliDepositStore } from '../../src/cli-deposit.ts'
 import { signCard } from '../../src/card.ts'
 const ID = 'session-0123456789abcdef', TEAM = 'dsh/01234567', CLI = 'answer-cli/aabbccddeeff0011'
@@ -31,10 +33,11 @@ async function setup(extra: Record<string, unknown> = {}) {
   const dispatch = async (task: string) => await post(n, '/a2a/direct', { team: TEAM, caller_session: 'dsh', callback: CLI, task_id: task, message: 'work ' + task, wait: false })
   return { n, agent, expire, dispatch }
 }
-/** A second session of the host, on the network and on these canvases. */
-async function another(n: MeshNode, agent: Agent, canvases: string[]) {
-  const other = { id: SessionId('session-8888888811112222'), session: { events: [] }, steer() {}, followup() {} } as unknown as Agent
-  n.agents.roots = () => [agent, other]
+/** Another session of the host, on the network and on these canvases. */
+async function another(n: MeshNode, agent: Agent, canvases: string[], id = 'session-8888888811112222') {
+  const other = { id: SessionId(id), session: { events: [] }, steer() {}, followup: vi.fn() } as unknown as Agent
+  const before = n.agents.roots().filter(root => root !== agent)
+  n.agents.roots = () => [agent, ...before, other]
   n.ctx.emit('agent/created', { agent: other })
   await post(n, '/__dsh_a2a/join', { id: String(other.id) })
   for (const name of canvases) await post(n, '/__dsh_a2a/canvas', { action: 'add-member', name, id: String(other.id) })
@@ -79,6 +82,76 @@ describe('#253 answered work is not queued, but remains owed', () => {
     await post(n, '/__dsh_a2a/leave', { id: ID })
     expect(await into(PAIR)).toMatchObject({ code: -32004, error: expect.stringContaining('no live or wakeable member besides the initiating session') })
     expect(await into(TEAM)).toMatchObject({ code: -32004, error: expect.stringContaining('is not published by any configured peer') })
+  })
+  it('#282 S1: what an archived member still holds is no queue of the one who can take the message, asked here or from another host', async () => {
+    const { n, agent, dispatch } = await setup({ teamScope: false, wakeExcludeSessions: [ID] })
+    const registry = { archivedSessionIds: [] as string[] }
+    n.ctx.provide('workspaceRegistry', registry as never)
+    const OPS = 'dsh/canvas/ops'
+    const inbound = async (task: string, team: string) => await post(n, '/a2a/direct', { team, caller_session: 'dsh', callback: CLI, task_id: task, message: 'work ' + task, wait: false })
+    const free = await another(n, agent, [])
+    for (let i = 0; i < 3; i++) expect((await inbound('held-' + i, OPS)).delivered).toBe(true)
+    expect((await inbound('full', OPS)).code).toBe(-32009)
+
+    // Nobody else is on the canvas: the answer is why this one takes nothing, not to wait for it.
+    registry.archivedSessionIds = [ID]
+    for (const team of [TEAM, OPS]) expect((await inbound('archived-' + team.slice(-3), team)).error).toContain('it is archived')
+
+    await post(n, '/__dsh_a2a/canvas', { action: 'add-member', name: 'ops', id: String(free.id) })
+    expect((await inbound('taken', OPS)).delivered).toBe(true)
+    const third = await another(n, agent, ['ops'], 'session-9999999911112222')
+    expect(await route(n, third, OPS)).toMatchObject({ ok: true })
+    expect(free.followup).toHaveBeenCalledTimes(2)
+    registry.archivedSessionIds = []
+    expect((await dispatch('restored')).code).toBe(-32009)
+
+    // Nor is what one holds who is not loaded and never to be woken (`wakeExcludeSessions`).
+    n.agents.roots = () => [free, third]
+    n.ctx.emit('agent/disposed', { agent })
+    expect((await dispatch('never-woken')).error).toContain('is excluded from automatic/route wake')
+    expect((await inbound('taken-too', OPS)).delivered).toBe(true)
+    // One who asks a canvas with nobody else on it reads the reason as well.
+    await post(n, '/__dsh_a2a/canvas', { action: 'create', name: 'two' })
+    for (const id of [ID, String(third.id)]) await post(n, '/__dsh_a2a/canvas', { action: 'add-member', name: 'two', id })
+    expect((await route(n, third, 'dsh/canvas/two')).error).toContain('is excluded from automatic/route wake')
+  })
+  it('#224: the process team has the queue of the session that takes what it is sent, and none for what that one sends', async () => {
+    const { n, agent } = await setup({ teamScope: false })
+    const inbound = async (task: string) => await post(n, '/a2a/direct', { team: 'dsh', caller_session: 'dsh', callback: CLI, task_id: task, message: 'work ' + task, wait: false })
+    for (let i = 0; i < 3; i++) expect((await inbound('held-' + i)).delivered).toBe(true)
+    expect((await inbound('full')).code).toBe(-32009)
+
+    // A file it sends there would come home to it: that is what it is told, not to wait for a receipt of its own.
+    const file = join(tmpHome(), 'note.txt')
+    writeFileSync(file, 'x')
+    const initiator = vi.spyOn(n.agents, 'requireInitiator').mockReturnValue(agent)
+    const sent = await n.ctx.tools.get('a2a_file_send')!.execute({ team: 'dsh', paths: [file] }, runContext(agent))
+    expect(sent).toMatchObject({ ok: false, error: expect.stringContaining('Self-route refused') })
+    initiator.mockRestore()
+
+    const next = await another(n, agent, [])
+    n.agents.roots = () => [next]
+    expect((await inbound('for-the-next')).delivered).toBe(true)
+  })
+  it('gh#198: with a damaged ledger a receipt still reaches a mailbox here, and reads as sent', async () => {
+    const home = tmpHome()
+    mkdirSync(join(home, 'a2a'), { recursive: true })
+    writeFileSync(join(home, 'a2a', 'tasks.json'), JSON.stringify({ tasks: [], archived: [], taskDeliveries: 'damaged' }))
+    const { n, agent } = await setup({ teamScope: false, home })
+    const sent = await n.ctx.tools.get('a2a_route')!.execute({ team: CLI, message: '[A2A receipt] task some-task done' }, runContext(agent))
+    expect(sent).toMatchObject({ ok: true, receipt: 'mailbox' })
+  })
+  it('#282 S1: a full member that is not loaded is not loaded to be asked', async () => {
+    const { n, agent, dispatch } = await setup({ teamScope: false })
+    const resolveAgent = vi.fn(async () => ({ agent }))
+    n.ctx.provide('sessionController', { resolveAgent } as never)
+    const other = await another(n, agent, ['ops'])
+    for (let i = 0; i < 3; i++) expect((await dispatch('held-' + i)).delivered).toBe(true)
+    n.agents.roots = () => [other]
+    n.ctx.emit('agent/disposed', { agent })
+    expect(await route(n, other, TEAM)).toMatchObject({ code: -32009 })
+    expect((await dispatch('full')).code).toBe(-32009)
+    expect(resolveAgent).not.toHaveBeenCalled()
   })
   it('an expired CLI prevents receipt delivery while finals release capacity and preserve pending rows', async () => {
     const { n, agent, expire, dispatch } = await setup()
