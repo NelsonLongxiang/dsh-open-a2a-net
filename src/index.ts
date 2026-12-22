@@ -6257,8 +6257,10 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
         code: -32004,
       }
     }
+    // #282 S1: a full local queue means the target exists and is busy. Waiting is the only right next step, so nothing else is said.
+    const queueFull = failures.find(entry => entry.startsWith('local: target-queue-full'))
+    if (queueFull !== undefined) return { ok: false, error: queueFull.slice('local: '.length), code: WIRE_ERROR_QUEUE_FULL, next: QUEUE_FULL_NEXT }
     const remote = failures.filter(entry => !entry.startsWith('local: '))
-    const queueFull = failures.some(entry => entry.startsWith('local: target-queue-full'))
     const suffix = team.slice(team.indexOf('/') + 1)
     const near = [...new Set([
       ...joinedSessions.list().map(id => `${config.team}/${id8(id)}`),
@@ -6274,10 +6276,9 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
       `team "${team}" is not published by any configured peer${remote.length > 0 ? ` (unresolved delegations: ${remote.join('; ')})` : ''}`,
       ...failures.filter(entry => entry.startsWith('local: ')).map(entry => `local reason: ${entry.slice('local: '.length)}`),
       near.length > 0 ? `nearby advertised teams: ${near.join(', ')}` : undefined,
-      // #282 S1: a full local queue means the target exists and is busy — waiting is the only right next step.
-      queueFull ? `next: ${QUEUE_FULL_NEXT}` : 'next: enumerate live alternatives with a2a_teams; do not retry unchanged; joining is the target session\'s own gesture (its sidebar) — relay that request to the human',
+      'next: enumerate live alternatives with a2a_teams; do not retry unchanged; joining is the target session\'s own gesture (its sidebar) — relay that request to the human',
     ].filter((line): line is string => line !== undefined)
-    return queueFull ? { ok: false, error: lines.join(' — '), code: WIRE_ERROR_QUEUE_FULL, next: QUEUE_FULL_NEXT } : { ok: false, error: lines.join(' — '), code: -32004 }
+    return { ok: false, error: lines.join(' — '), code: -32004 }
   }
 
   actTools.registerRoute()
@@ -6754,7 +6755,9 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
       // gh#131: one of this host's own handles is a local member, never a directory target.
       const remoteTargets = canvasName !== undefined ? ((resolve) => canvasStore.remoteMembersOf(canvasName).filter(ref => resolve(ref) === undefined && (memberProvenance(ref, canvasStore.ownerKeyOf(ref), encodePublicKey(createPublicKey(nodePrivateKey))) !== 'conflict')))(localHandleResolver()) : []
       const targets = remoteTargets.length > 0 ? [...remoteTargets] : [args.team]
-      if (remoteTargets.length > 0) {
+      if (outcome !== undefined) {
+        // A local member was found and refused; its own reason, above, is the one to read.
+      } else if (remoteTargets.length > 0) {
         failures.push(`local: canvas team "${args.team}" has no live or wakeable local member`)
       } else if (canvasName !== undefined && canvasStore.hasTeam(canvasName)) {
         // Issue #41: no remote members and no usable local tier — the only

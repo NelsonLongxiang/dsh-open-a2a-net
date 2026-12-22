@@ -41,9 +41,18 @@ describe('#253 answered work is not queued, but remains owed', () => {
     n.ctx.emit('agent/created', { agent: other })
     await post(n, '/__dsh_a2a/join', { id: String(other.id) })
     await post(n, '/__dsh_a2a/canvas', { action: 'add-member', name: 'ops', id: String(other.id) })
-    const result = await n.ctx.tools.get('a2a_route')!.execute({ team: TEAM, message: 'a fourth request', async: true }, runContext(other)) as { ok: boolean; code?: number; next?: string }
-    expect(result).toMatchObject({ ok: false, code: -32009 })
-    expect(result.next).toContain('wait for a receipt from the target')
+    const route = async (team: string) => await n.ctx.tools.get('a2a_route')!.execute({ team, message: 'one more request', async: true }, runContext(other)) as { ok: boolean; code?: number; error?: string; next?: string }
+    const refused = async (team: string) => {
+      const result = await route(team)
+      expect(result).toMatchObject({ ok: false, code: -32009 })
+      expect(result.next).toContain('wait for a receipt from the target')
+      // That one reason is all it says: neither that nobody publishes the team, nor to try another member of it.
+      expect(result.error).toMatch(/^target-queue-full /)
+      expect(result.error).not.toMatch(/not published|would loop/)
+    }
+    await refused(TEAM)
+    for (let i = 0; i < 3; i++) expect((await route('dsh/canvas/ops')).ok).toBe(true)
+    await refused('dsh/canvas/ops')
   })
   it('an expired CLI prevents receipt delivery while finals release capacity and preserve pending rows', async () => {
     const { n, agent, expire, dispatch } = await setup()

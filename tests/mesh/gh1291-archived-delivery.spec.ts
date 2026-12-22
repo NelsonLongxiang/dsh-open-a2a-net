@@ -30,6 +30,8 @@ describe('#1291 a route to an archived session', () => {
       expect(refused.error).toContain('it is archived')
       expect(refused.error).toContain('Restore the session from the workspace archive')
       expect(refused.error).not.toContain('no cold joined session matches')
+      // The member is there, archived: that is not a canvas of the caller alone.
+      expect(refused.error).not.toContain('would loop')
       expect(heard('into the archive')).toBe(false)
 
       registry.archivedSessionIds = []
