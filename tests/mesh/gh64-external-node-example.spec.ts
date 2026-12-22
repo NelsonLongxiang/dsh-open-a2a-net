@@ -97,11 +97,12 @@ describe('#64 S-a: the external-node example', () => {
     // and `index.mjs` both bind port 0 (zero reservePort TOCTOU window).
     let upstream = ''
     const front = createServer(async (req, res) => {
-      if (upstream === '') { res.statusCode = 503; res.end('{}'); return }
-      const r = await fetch(upstream + (req.url ?? '/'))
-      res.statusCode = r.status
-      res.setHeader('Content-Type', r.headers.get('content-type') ?? 'application/json')
-      res.end(await r.text())
+      // The example is stopped before `host`, which may be reading its card again just then: that read gets a 503 as well.
+      const got = upstream === '' ? undefined : await fetch(upstream + (req.url ?? '/'))
+        .then(async r => ({ status: r.status, type: r.headers.get('content-type'), text: await r.text() })).catch(() => undefined)
+      res.statusCode = got?.status ?? 503
+      res.setHeader('Content-Type', got?.type ?? 'application/json')
+      res.end(got?.text ?? '{}')
     })
     await new Promise<void>(resolve => front.listen(0, '127.0.0.1', () => resolve()))
     const addr = front.address()
