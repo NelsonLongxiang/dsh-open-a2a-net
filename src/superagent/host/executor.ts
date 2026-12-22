@@ -90,6 +90,8 @@ export interface MemberExecutorDeps {
   readonly cold?: (member: string) => boolean
   /** #1488: whether the member's runtime is being loaded right now. */
   readonly waking?: (member: string) => boolean
+  /** Start the member's wake, as a card for it does. */
+  readonly wake?: (member: string) => void
 }
 
 /** Runs a prepare command: whether it exited 0, and the end of what it printed. */
@@ -2304,8 +2306,14 @@ export class MemberExecutor implements Executor {
         for (const candidate of this.free(ticket.id, skip)) {
           if (this.closed || this.hasPendingReconcile()) return
           preparing = this.preparationFor(ticket.id, candidate)
-          if (preparing !== undefined) { member = candidate; break }
+          if (preparing !== undefined && this.d.cold?.(candidate) !== true) { member = candidate; break }
           tried = candidate
+          if (preparing !== undefined) {
+            // The command runs in the folder of a loaded member. Any other is woken first, and the work waits for it.
+            this.d.wake?.(candidate)
+            if (this.d.waking?.(candidate) === true) break
+            continue
+          }
           const a2aRoot = this.d.hasA2aRoot?.(candidate) === true
           const ticketDir = this.ticketDirFor(ticket, candidate)
           const cardText = assignmentCard(ticket, this.d.trigger, this.ticketRepos[ticket.id], this.d.memberNotes?.(candidate, ticket) ?? [], [...this.pendingNoteLines(ticket, assignment.id, candidate), ...this.pendingInputLines(ticket, assignment.id, candidate, a2aRoot)], run, this.decisionCardsOfTicket(ticket.id), { a2aRoot, ticketDir })

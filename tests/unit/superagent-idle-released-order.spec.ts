@@ -29,7 +29,7 @@ async function makeTeam(members: string[], released: Set<string>, opts: { wakeSt
       return { ok: true, messageId: `msg-${String(++seq)}` }
     },
     sessionLoaded: () => true,
-    idleReleased: (id: string) => released.has(id),
+    asleep: (id: string) => released.has(id),
     waking: (id: string) => waking.has(id),
     sessionBusy: () => false,
     memberTurn: () => ({ quiet: true, text: '' }),

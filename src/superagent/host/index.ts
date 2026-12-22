@@ -498,8 +498,9 @@ export class SuperagentHost {
       resolveSuccessor: member => this.named?.successorOf(member),
       hasA2aRoot: member => this.d.hasTool?.(member, A2A_ROOT_TOOL_NAME) === true,
       sessionLoaded: member => this.isMemberSessionLoaded(member),
-      cold: member => this.d.idleReleased?.(member) === true,
+      cold: member => !this.hasRuntime(member),
       waking: member => this.d.waking?.(member) === true,
+      wake: member => { this.d.wake?.(member) },
       ...(d.runPrepare !== undefined ? { runPrepare: d.runPrepare } : {}),
     })
     const outbox: Outbox = this.outbox = {
@@ -3486,6 +3487,9 @@ export class SuperagentHost {
     return true
   }
 
+  /** Whether a member has a runtime now: one that sleeps is counted as loaded elsewhere, since work wakes it, but it runs nothing. */
+  private hasRuntime(member: string): boolean { return this.isMemberSessionLoaded(member) && this.d.asleep?.(member) !== true }
+
   /**
    * #1438: idempotently align every committed stale-assignment record (`committed-pending-reconcile`) with the ticket
    * store without ending the ticket or waking the member session.
@@ -3610,7 +3614,7 @@ export class SuperagentHost {
           run: refreshed.run,
           ended_reason: refreshed.endedReason ?? 'stale',
           member: this.displayName(refreshed.member),
-          member_loaded: this.isMemberSessionLoaded(refreshed.member),
+          member_loaded: this.hasRuntime(refreshed.member),
           record: refreshed,
           slot: this.executor.slotStateOf(refreshed.member),
         }
@@ -3651,7 +3655,7 @@ export class SuperagentHost {
       return { ok: false, code: 'delivery-unconfirmed', error: 'ticket has an unconfirmed deliverable intent; reconcile before ending the assignment' }
     }
     const member = found.binding.member
-    const memberLoaded = this.isMemberSessionLoaded(member)
+    const memberLoaded = this.hasRuntime(member)
     let activeTurnToCancel = false
     let hasActiveTurn = false
     if (memberLoaded) {
@@ -8585,10 +8589,10 @@ export class SuperagentHost {
     if (loaded === undefined || !this.teamBound()) return out
     const { router, members } = this.settings
     const excluded = (id: string): boolean => this.d.sessionWakeExcluded?.(id) === true
-    // #990: evaluate oversized session logs before raising `not-loaded` alerts so sessions intentionally blocked
-    // by `wakeMaxLogMiB` report `session-log-oversized` instead of advising operators to open an OOM-sized session.
+    // #990: a session whose log is over `wakeMaxLogMiB` is reported as that, and not as one that is not loaded. This alert
+    // is about memory, and a session that sleeps takes none.
     const sessionLogSnapshot = (() => { try { return this.d.sessionLogHealth?.() } catch { return undefined } })()
-    const sessionLogEval = sessionLogHealthProblems({ router, members, loaded, excluded, snapshot: sessionLogSnapshot })
+    const sessionLogEval = sessionLogHealthProblems({ router, members, loaded: member => this.hasRuntime(member), excluded, snapshot: sessionLogSnapshot })
     if (this.d.bootSettled?.() !== false) {
       if (router !== undefined && !loaded(router) && !excluded(router) && !sessionLogEval.suppressNotLoaded.has(router)) out.push({ code: 'router-not-loaded', session: router })
       for (const member of members) if (!loaded(member) && !excluded(member) && !sessionLogEval.suppressNotLoaded.has(member)) out.push({ code: 'member-not-loaded', session: member })

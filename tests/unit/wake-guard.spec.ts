@@ -1331,16 +1331,18 @@ describe('#1512 heldReason: why a queued wake waits', () => {
       expect(c.heldReason('m')).toBeUndefined()
     } finally { c.dispose() }
   })
-  it('under queue, is a wake\'s own hold only: one queued behind a held background wake waits for the slot', () => {
+  it('under queue, is a wake\'s own hold only, once something asks for it: one queued behind it waits for the slot', () => {
     const { c, memory } = coordinatorFor('queue')
     try {
       memory.rss = 150 * MIB
       void c.enqueue('b', 'reconcile', 'background').catch(() => {})
-      expect(c.heldReason('b')).toBe('memory-budget')
+      // Queued by the host itself: nothing waits for it.
+      expect([c.snapshot().queuedBlocked.map(record => record.id), c.heldReason('b')]).toEqual([['b'], undefined])
       memory.rss = 50 * MIB
       void c.enqueue('x', 'route', 'foreground')
       memory.rss = 150 * MIB
-      void c.enqueue('m', 'reconcile', 'background').catch(() => {})
+      void c.enqueue('b', 'route', 'foreground')!.catch(() => {})
+      void c.enqueue('m', 'route', 'foreground')!.catch(() => {})
       expect([c.heldReason('b'), c.heldReason('m')]).toEqual(['memory-budget', undefined])
     } finally { c.dispose() }
   })

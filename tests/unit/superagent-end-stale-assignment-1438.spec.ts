@@ -26,6 +26,7 @@ async function makeTeam(opts: {
   maxConcurrent?: number
   nowMs?: () => number
   sessionLoaded?: (member: string) => boolean
+  asleep?: (member: string) => boolean
   sessionBusy?: (member: string) => boolean | undefined
   memberTurn?: (member: string) => { quiet: boolean; text: string } | undefined
   cancelTurnResult?: boolean
@@ -64,6 +65,7 @@ async function makeTeam(opts: {
     },
     interval: () => () => {},
     sessionLoaded: (id: string) => (opts.sessionLoaded ? opts.sessionLoaded(id) : (loadedMap.get(id) ?? false)),
+    asleep: (id: string) => opts.asleep?.(id) === true,
     sessionBusy: (id: string) => {
       busyCalls.push(id)
       return opts.sessionBusy ? opts.sessionBusy(id) : busyMap.get(id)
@@ -228,6 +230,24 @@ describe('#1438 end-stale-assignment', () => {
       m.h.executor.launch()
       await m.waitBound('session-m1', waitingTicket)
       expect(m.slotsUsed('session-m1')).toBe(1)
+    } finally {
+      await m.h.stop()
+    }
+  })
+
+  it('ends the assignment of a member that sleeps, which runs nothing, and the next ticket goes to it', async () => {
+    const asleep = new Set<string>()
+    const m = await makeTeam({ asleep: id => asleep.has(id) })
+    try {
+      const ticketId = m.accept('held-by-a-sleeper')
+      const run = runOf(await m.waitBound('session-m1', ticketId))
+      const next = m.accept('waiting')
+      // It counts as loaded, since work wakes it; there is no turn to read.
+      asleep.add('session-m1'); m.turnMap.set('session-m1', undefined)
+      const end = () => m.h.endStaleAssignment({ operationId: 'op-asleep-1', ticketId, run, reason: 'nothing came of it', actor: 'browser-owner' })
+      expect(end()).toMatchObject({ ok: true, ended: true, member_loaded: false, released_slot: true })
+      expect(end()).toMatchObject({ ok: true, idempotent: true, member_loaded: false })
+      await m.waitBound('session-m1', next)
     } finally {
       await m.h.stop()
     }

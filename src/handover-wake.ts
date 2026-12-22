@@ -4,15 +4,11 @@
  * A team hands work to its seats through the host relay (an assignment or an
  * input to a member, a candidate card to the router, a remote team's work to a
  * member this host serves). The relay only reaches a session whose node is
- * mounted, so a seat that is joined but not loaded refused every handover, and
- * the team retried until something else loaded it. Boot prewarm and the
- * reconciler used to be that something; with `wakeJoinedOnBoot` and
- * `wakeReconcile` off (the #990 out-of-memory stop-gap) nothing did, and the
- * health check could only ask a person to open the session.
+ * mounted, so a seat that is joined but not loaded refuses the handover.
  *
- * With `superagentWakeColdMembers` on, a refused handover starts the seat's
- * wake — the same single-flight materialization a route to a cold team pays —
- * and once the seat is loaded the team retries at once. The handover itself
+ * A refused handover starts the seat's wake — the same single-flight
+ * materialization a route to a cold team pays — and once the seat is loaded
+ * the team retries at once. The handover itself
  * still reports refused (the relay is synchronous; the team's own retry
  * delivers), so callers keep their exact contract. A wake that fails waits out
  * a quiet period before a handover may start another: a wake is a full log
@@ -26,12 +22,10 @@
 
 /** What one refused handover did about the cold seat. */
 export type HandoverWake =
-  | 'off' | 'not-joined' | 'archived' | 'live' | 'waking' | 'cooldown' | 'no-face' | 'started'
+  | 'not-joined' | 'archived' | 'live' | 'waking' | 'cooldown' | 'no-face' | 'started'
 
 /** What the handover wake needs from the host. */
 export interface HandoverWakeDeps {
-  /** Whether a handover wakes this seat: the host opted in (`superagentWakeColdMembers`), or the host itself unloaded the seat for being idle (#1488). */
-  readonly enabled: (id: string) => boolean
   /** Whether the session holds a join intent (a seat joined to the network). */
   readonly joined: (id: string) => boolean
   /** Whether the workspace archive holds the session (archive is closure: it never wakes). */
@@ -104,7 +98,6 @@ export function createHandoverWake(d: HandoverWakeDeps): HandoverWakeFn {
   const forget = (id: string): void => { quietUntil.delete(id); refusals.delete(id) }
   const wake = (id: string): HandoverWake => {
     try {
-      if (!d.enabled(id)) return 'off'
       if (!d.joined(id)) { forget(id); return 'not-joined' }
       if (d.archived(id)) { forget(id); return 'archived' }
       if (d.live(id)) { forget(id); return 'live' }

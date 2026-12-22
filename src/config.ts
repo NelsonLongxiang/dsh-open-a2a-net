@@ -95,13 +95,6 @@ export interface Config {
   /** #990: minutes a session that joined must be idle, with no work under way, before its runtime is unloaded. Default 15. */
   readonly superagentIdleUnloadMinutes: number
   /**
-   * #1408: when a team handover (an assignment, an input, a candidate card for a cold router, a remote team's work
-   * for a served member) finds the session joined but not loaded, wake it and let the team's retry deliver once it is
-   * up, instead of failing until something else loads it. For hosts that run with `wakeJoinedOnBoot` and
-   * `wakeReconcile` off. Default false: the handover fails as before and the health check reports the seat.
-   */
-  readonly superagentWakeColdMembers?: boolean
-  /**
    * #967 G2/G3: require explicit browser owner UI confirmation bound to the proposal content hash before
    * `superagent_blueprint_apply`, `superagent_issue_file`, `superagent_rules_apply`, or `a2a_member_rules_apply` runs.
    * Off by default (`false`) so existing timestamp-gate deployments keep their current behavior.
@@ -421,8 +414,6 @@ export const Config: s<Config> = s.intersect([s.transform<s<ParsedConfig>, Confi
   // #990: unload the runtime of an idle session that joined. false is the rollback switch.
   superagentIdleUnload: s.boolean().default(true),
   superagentIdleUnloadMinutes: s.number().min(1).max(10_080).default(15),
-  // #1408: wake a joined-but-cold seat a team handover finds (opt-in; default off keeps the handover failing as before).
-  superagentWakeColdMembers: s.boolean().default(false),
   // #967 S1: on by default; an explicit false keeps the old timestamp gate for one more version.
   superagentStructuredConsent: s.boolean().default(true),
   superagentProgressiveDisclosure: s.boolean().default(false),
