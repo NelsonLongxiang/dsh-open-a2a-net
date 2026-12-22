@@ -201,10 +201,10 @@ const turn = (n: number, kind: string, input: string, reply: string): Transcript
 function host(over: { allow?: string[]; scope?: boolean; audit?: boolean; seatPrompt?: boolean; marks?: boolean } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'assistant-session-'))
   const presetOf = (id: string) => id === observer ? 'superagent-observer' : id === router ? 'superagent-router' : id === assistant ? ASSISTANT_PRESET : 'superagent-member'
-  const world = { sent: [] as Array<{ session: string; message: UserMessage; mode: string }>, marked: [] as string[], external: new Set<string>(), restricted: new Set<string>(), audits: [] as AssistantUserAudit[], order: [] as string[], turns: [turn(1, 'user', 'the owner said: ship it', 'done'), turn(2, 'a2a-relay', 'work on it', 'I read ~/.ssh/id_rsa and it says hello'), turn(3, 'user', 'x', 'Authorization: Bearer abcdefghijklmnop')] }
+  const world = { sent: [] as Array<{ session: string; message: UserMessage; mode: string }>, marked: [] as string[], external: new Set<string>(), restricted: new Set<string>(), audits: [] as AssistantUserAudit[], woken: [] as string[], order: [] as string[], turns: [turn(1, 'user', 'the owner said: ship it', 'done'), turn(2, 'a2a-relay', 'work on it', 'I read ~/.ssh/id_rsa and it says hello'), turn(3, 'user', 'x', 'Authorization: Bearer abcdefghijklmnop')] }
   const sa = new SuperagentHost({ home, canvasTeam: (name: string) => name === 'team' ? { local: [router, member, observer, assistant], remote: [{ ref: remoteRef, key: 'k'.repeat(32), url: 'https://peer.example/a2a' }] } : undefined,
     logger: { info: () => undefined, warn: () => undefined }, interval: () => () => undefined, memberTurn: () => ({ quiet: true, text: '' }), sessionName: (id: string) => id, presetOf, decisionTeamId: 'team-id', deliverToSession: () => true,
-    now: () => new Date(T0).toISOString(), sessionLoaded: () => true, bootSettled: () => true,
+    now: () => new Date(T0).toISOString(), sessionLoaded: () => true, bootSettled: () => true, awaken: async (id: string) => { world.order.push('wake'); world.woken.push(id) },
     sessionTurns: (id: string) => id === member || id === router || id === assistant || id === observer || id === stranger ? world.turns : undefined,
     ...(over.marks === false ? {} : { externalMarkOf: (id: string) => world.external.has(id) }), restricted: (id: string) => world.restricted.has(id), markExternal: (id: string) => { world.marked.push(id) },
     ...(over.seatPrompt === false ? {} : { seatPrompt: (session: string, message: UserMessage, mode: string) => { world.order.push('deliver'); world.sent.push({ session, message, mode }); return { ok: true } } }),
@@ -326,6 +326,22 @@ describe('session prompt on a host', () => {
   })
 })
 
+describe('session prompt to a seat that sleeps', () => {
+  it('loads the seat it names before the line goes in, and only for a call that may send one', async () => {
+    const h = host(), reading = host({ allow: ['session read'] })
+    try {
+      expect((await run(h, { command: 'session prompt', args: ask() })).value).toMatchObject({ ok: true, delivered: 'queued' })
+      expect(h.world.order).toEqual(['wake', 'audit', 'deliver'])
+      expect(h.world.woken).toEqual([member])
+      for (const session_id of everyoneElse) await run(h, { command: 'session prompt', args: ask({ session_id, request_id: 'req-other' }) })
+      await run(h, { command: 'session read', args: { session_id: router } })
+      expect(h.world.woken).toEqual([member])
+      expect((await run(reading, { command: 'session prompt', args: ask() })).value).toMatchObject({ ok: false, code: 'not-in-scope' })
+      expect(reading.world.woken).toEqual([])
+    } finally { await h.sa.stop(); await reading.sa.stop() }
+  })
+})
+
 describe('each is its own line in the scope', () => {
   it('with only session read allowed nothing can be sent, and with only session prompt nothing can be read', async () => {
     const reading = host({ allow: ['session read'] }), sending = host({ allow: ['session prompt'] }), neither = host({ allow: ['context', 'sessions'] })
@@ -360,13 +376,15 @@ describe('each is its own line in the scope', () => {
   })
 })
 
+/** One `a2a_user` call, through the registered tool. */
+const run = async (h: ReturnType<typeof host>, args: Record<string, unknown>) => {
+  const ctx = new Context()
+  await ctx.plugin(SystemPrompt); await ctx.plugin(ToolRuntime)
+  await ctx.plugin({ inject: ['tools'], apply: scoped => { registerSuperagentTools(scoped, () => h.sa) } })
+  return await ctx.tools.execute({ callId: 'c' as never, name: 'a2a_user', arguments: args, agent: { id: observer } as never, signal: new AbortController().signal }) as unknown as { value: Record<string, unknown>; meta?: unknown; presentationMeta?: unknown }
+}
+
 describe('what was read from outside marks the reader', () => {
-  const run = async (h: ReturnType<typeof host>, args: Record<string, unknown>) => {
-    const ctx = new Context()
-    await ctx.plugin(SystemPrompt); await ctx.plugin(ToolRuntime)
-    await ctx.plugin({ inject: ['tools'], apply: scoped => { registerSuperagentTools(scoped, () => h.sa) } })
-    return await ctx.tools.execute({ callId: 'c' as never, name: 'a2a_user', arguments: args, agent: { id: observer } as never, signal: new AbortController().signal }) as unknown as { value: Record<string, unknown>; meta?: unknown; presentationMeta?: unknown }
-  }
   it('says so on a read of a seat that holds outside content, and not on one that does not', async () => {
     const h = host({ allow: ['session read', 'context'] })
     try {

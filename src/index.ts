@@ -1983,6 +1983,8 @@ export function apply(ctx: Context, bootConfig: Config): void {
    * the team counts it as loaded, since a card for it wakes it. Loading it again clears the mark.
    */
   const idleReleased = new Set<string>()
+  /** Whether an owner release is armed for the seat: it fires into a running seat only. Set by the owner's session routes. */
+  let armedRelease: (id: string) => boolean = () => false
 
   /**
    * #1291: a session's node when it may be handed something. An archived session's node can stay mounted until the next
@@ -1998,6 +2000,39 @@ export function apply(ctx: Context, bootConfig: Config): void {
     // #1408: a joined seat that is running without its node takes the handover too.
     if (!sessionNodes.has(id) && liveRoots.has(id)) syncJoinedLiveRoots(id)
     return archivedSessionFilter()?.(id) === true ? undefined : sessionNodes.get(id)
+  }
+
+  /**
+   * Load a joined seat that is not running before something is said to it, and wait for it: the wake a route to it pays,
+   * under the same wake guard, for at most IDLE_UNLOAD_RESUME_TIMEOUT_MS. A seat that runs is left alone. When the wake
+   * fails or takes longer, the caller's own check answers as it does for any seat that is not running.
+   */
+  const awaken = async (id: string): Promise<void> => {
+    if (deliverableNode(id) !== undefined || !joinedSessions.has(id) || archivedSessionFilter()?.(id) === true) return
+    lastWakeDemandAt = Date.now()
+    const loaded = Promise.resolve(materializeOnce(id)).then(() => {}, (error: unknown) => {
+      logger.warn(`a2a: seat ${id8(id)} could not be woken for a message: ${error instanceof Error ? error.message : String(error)}`)
+    })
+    await Promise.race([loaded, new Promise<void>(resolve => { setTimeout(resolve, IDLE_UNLOAD_RESUME_TIMEOUT_MS).unref() })])
+  }
+
+  /** Whether a subagent under the session is in a turn: the host closes a session's subagents when it unloads the session. */
+  const subagentRunning = (id: string): boolean | undefined => {
+    try {
+      const agents = ctx.get('agents')
+      return agents?.list().some(agent => {
+        if (agent.status !== 'running') return false
+        const seen = new Set<string>()
+        for (let at: Agent | undefined = agent; at !== undefined && !seen.has(String(at.id));) {
+          seen.add(String(at.id))
+          const { origin, parentSession } = at.session.header
+          if (origin !== 'subagent' || parentSession === undefined) return false
+          if (String(parentSession) === id) return true
+          at = agents.get(parentSession)
+        }
+        return false
+      })
+    } catch { return undefined }
   }
 
   /**
@@ -2742,7 +2777,6 @@ export function apply(ctx: Context, bootConfig: Config): void {
           materializing: id => wakeCoordinator.hasInFlight(id),
           seatQueues: id => { const agent = memberResetLiveSessionOf(id) as Agent | undefined; return agent === undefined ? undefined : seatQueuesOf(agent) },
           jobsService: ctx.get('jobs' as never),
-          castQueueService: ctx.get('promptTemplates' as never),
           goalsService: ctx.get('goals' as never),
           eventsOf: agent => agent === undefined ? undefined : sessionEventsOf(agent as Agent),
           unsettled: id => {
@@ -2753,6 +2787,8 @@ export function apply(ctx: Context, bootConfig: Config): void {
           // #1488: a member the wake guard would not load again (excluded, or a log over wakeMaxLogMiB under a
           // policy that refuses a route wake) stays loaded: unloaded, the work that comes for it could not wake it.
           wakeRefusal: id => wakeCoordinator.lastingRefusal(id, 'route')?.reason,
+          subagentRunning,
+          armedRelease: id => armedRelease(id),
         }),
         // #1488: the wake slot is held for the whole release, and the resume is owed only to a wake
         // that actually waited — with nobody waiting the member stays released (and marked, so the
@@ -3179,6 +3215,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
       return peerDeliveryStatus(id, message, binding)
     },
     peerDeliveryStatus,
+    awaken,
     interval: (fn, ms) => ctx.timer.interval(fn, ms),
     // The team's A2A address (PR-B2b) is a CLI identity the a2a-net CLI runs against this very host.
     homeUrl: () => superagentHomeUrl,
@@ -5361,6 +5398,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     // touch instead of reading as not live.
     const ownerFaceSeat = (id: string): Agent | undefined => {
       syncJoinedFromDisk()
+      if (unloading.has(id)) return undefined
       if (!sessionNodes.has(id) && liveRoots.has(id)) syncJoinedLiveRoots(id)
       return sessionNodes.get(id)
     }
@@ -5373,7 +5411,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       has: (id: string): boolean => { syncJoinedFromDisk(); return joinedSessions.has(id) },
       list: (): readonly string[] => { syncJoinedFromDisk(); return joinedSessions.list() },
     }
-    registerUserSessionFaces(webServer, { ctx, transcriptCache, memberAccept: { get: memberAcceptState, set: (id, accepting) => { memberAccept.set(id, accepting); for (const team of superagentTeams?.all() ?? []) team.pass() } }, releasePath: join(home, 'a2a', 'user-releases.json'), ownerDelegates, warn: message => logger.warn(message), controlRoute, readJsonBody, liveSessions: ownerFaceSeats, joinedSessions: ownerFaceJoined, archived: id => archivedSessionFilter()?.(id) === true, sessionLogRoots, scanSessionLogList, nameOf: agent => nodeMetadataOf(agent as Agent).name, teamOf: agent => sessionTeamOf(agent as Agent), taint: id => markLineage(sessionNodes.get(id), 'relay'), ticketNotice: (id, text) => superagentTeams?.ofSession(id)?.proxyPromptNotice(id, text), prompted: (id, text) => { superagentTeams?.ofSession(id)?.notedProxyPrompt(id, text) }, roleOf: id => superagentTeams?.ofSession(id)?.roleOf(id) ?? (superagentTeams?.all().some(team => team.isObserver(id)) === true ? 'observer' : null) })
+    armedRelease = registerUserSessionFaces(webServer, { ctx, transcriptCache, awaken, memberAccept: { get: memberAcceptState, set: (id, accepting) => { memberAccept.set(id, accepting); for (const team of superagentTeams?.all() ?? []) team.pass() } }, releasePath: join(home, 'a2a', 'user-releases.json'), ownerDelegates, warn: message => logger.warn(message), controlRoute, readJsonBody, liveSessions: ownerFaceSeats, joinedSessions: ownerFaceJoined, archived: id => archivedSessionFilter()?.(id) === true, sessionLogRoots, scanSessionLogList, nameOf: agent => nodeMetadataOf(agent as Agent).name, teamOf: agent => sessionTeamOf(agent as Agent), taint: id => markLineage(sessionNodes.get(id), 'relay'), ticketNotice: (id, text) => superagentTeams?.ofSession(id)?.proxyPromptNotice(id, text), prompted: (id, text) => { superagentTeams?.ofSession(id)?.notedProxyPrompt(id, text) }, roleOf: id => superagentTeams?.ofSession(id)?.roleOf(id) ?? (superagentTeams?.all().some(team => team.isObserver(id)) === true ? 'observer' : null) })
     webBoundHost = (webServer as { host?: '127.0.0.1' | '0.0.0.0' }).host
     registerNetDoctorFaces(webServer, {
       ctx, controlRoute, verifyOriginClaim, peerKeyAdmits, keyPrecheck: peerKeyPrecheck, peerConfigured: configuredSeedCaller,

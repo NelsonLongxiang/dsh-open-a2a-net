@@ -22,11 +22,12 @@ async function fixture(remote?: RemoteDeps & { key?: string }, handles = false) 
   let members = [router, sender, peer, observer]
   const clock = { now: start }
   const deliver = vi.fn<NonNullable<SuperagentHostDeps['deliverPeerMessage']>>(() => 'queued')
+  const awaken = vi.fn<NonNullable<SuperagentHostDeps['awaken']>>(async () => {})
   const deps = { home, logger: { info() {}, warn() {} }, deliverToSession: () => true,
     interval: () => () => {},
     canvasTeam: () => ({ local: members, remote: remote === undefined ? [] : [{ ...remotePeer, key: remote.key ?? remotePeer.key }] }),
     peerHostMatches: remote?.peerHostMatches, signedPost: remote?.signedPost,
-    peerTeamAddress: () => 'fixture/canvas/team@abcdef12', deliverPeerMessage: deliver,
+    peerTeamAddress: () => 'fixture/canvas/team@abcdef12', deliverPeerMessage: deliver, awaken,
     ...(handles ? { handleOf: (id: string) => id === peer ? 'fixture/aaaa1111' : 'fixture/bbbb2222', sessionName: (id: string) => id === peer ? 'Peer reviewer' : id } : {}),
     now: () => new Date(clock.now).toISOString(),
     presetOf: (id: string) => id === observer || id === peer ? 'superagent-observer' : id === router ? 'superagent-router' : 'superagent-member',
@@ -44,7 +45,7 @@ async function fixture(remote?: RemoteDeps & { key?: string }, handles = false) 
   const recipient = remote === undefined ? peer : remotePeer.ref
   const propose = () => host.proposePeerChannel(sender, ticket, recipient, 'Discuss the current ticket')
   const send = (h = host, id = 'known-message') => h.teamMessage(sender, { to: recipient, message_id: id, text: 'A message' })
-  return { host, home, clock, ticket, propose, send, open, deliver, members: (next: string[]) => { members = next; host.poolChanged() } }
+  return { host, home, clock, ticket, propose, send, open, deliver, awaken, members: (next: string[]) => { members = next; host.poolChanged() } }
 }
 
 function cardId(result: Record<string, unknown>): string {
@@ -125,6 +126,36 @@ describe('#931 B grant lifetime and decision boundaries', () => {
     } finally { await restarted?.stop(); await f.host.stop() }
   })
 
+  it('loads a teammate that sleeps before the message goes to it, and one message id goes in once', async () => {
+    const f = await fixture()
+    try {
+      const id = cardId(await f.propose())
+      // Nothing is loaded for a message that may not be sent.
+      expect(await f.send()).toMatchObject({ ok: false, code: 'not-granted' })
+      expect(f.awaken).not.toHaveBeenCalled()
+      expect(f.host.decide(id, 'choose', 'o1', undefined, undefined, true)).toMatchObject({ ok: true, granted: true })
+      let loaded = false
+      const wasLoaded: boolean[] = []
+      f.awaken.mockImplementation(async () => { await new Promise(resolve => setTimeout(resolve, 20)); loaded = true })
+      f.deliver.mockImplementation(() => { wasLoaded.push(loaded); return 'queued' })
+      const both = await Promise.all([f.send(), f.send()])
+      expect(both.map(out => out.replayed === true).sort()).toEqual([false, true])
+      expect(f.awaken.mock.calls).toEqual([[peer], [peer]])
+      expect(wasLoaded).toEqual([true])
+    } finally { await f.host.stop() }
+  })
+
+  it('sends nothing when the grant is revoked while the teammate loads', async () => {
+    const f = await fixture()
+    try {
+      const id = cardId(await f.propose())
+      expect(f.host.decide(id, 'choose', 'o1', undefined, undefined, true)).toMatchObject({ ok: true, granted: true })
+      f.awaken.mockImplementationOnce(async () => { f.host.peerChannelAdmin(observer, 'revoke', f.host.peerGrantViews(sender)[0]!.id) })
+      expect(await f.send()).toMatchObject({ ok: false, code: 'not-granted' })
+      expect(f.deliver).not.toHaveBeenCalled()
+    } finally { await f.host.stop() }
+  })
+
   it('keeps an uncertain delivery unchanged when the approved host key cannot be confirmed', async () => {
     const check = vi.fn<NonNullable<RemoteDeps['peerHostMatches']>>(async () => true)
     const post = vi.fn<NonNullable<RemoteDeps['signedPost']>>(async (_url, _path, body) =>
@@ -134,6 +165,8 @@ describe('#931 B grant lifetime and decision boundaries', () => {
       const id = cardId(await f.propose())
       expect(f.host.decide(id, 'choose', 'o1', undefined, undefined, true)).toMatchObject({ ok: true, granted: true })
       expect(await f.send()).toMatchObject({ ok: true, status: 'unknown' })
+      // A teammate on another host is that host's to load.
+      expect(f.awaken).not.toHaveBeenCalled()
       post.mockClear()
       check.mockClear()
       check.mockResolvedValue(false)

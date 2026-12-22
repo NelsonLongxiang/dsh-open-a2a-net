@@ -71,6 +71,7 @@ function makeFakeHost(opts: { personReply?: { text: string; atMs: number } } = {
       calls.push({ method: 'applyRules', args: [scope, by, person] })
       return { ok: true, scope, by, applied: true }
     },
+    awakenForCast: async () => {},
     castCard: (by: string, args: unknown) => {
       calls.push({ method: 'castCard', args: [by, args] })
       return { ok: true, id: 'cast-1', by, cast: args }

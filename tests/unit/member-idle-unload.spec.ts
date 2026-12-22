@@ -5,7 +5,6 @@ import {
   unloadBlockers, type IdleUnloadMember,
 } from '../../src/superagent/host/member-idle-unload.ts'
 import { WakeCoordinator } from '../../src/wake-guard.ts'
-import { templatesQueue } from '../templates-queue.ts'
 
 const HOUR = 60 * 60 * 1000
 const now = 10_000 * HOUR
@@ -13,9 +12,9 @@ const now = 10_000 * HOUR
 function member(over: Partial<IdleUnloadMember> = {}): IdleUnloadMember {
   return {
     sessionId: 'session-idle', role: 'member', loaded: true, archived: false, busy: false,
-    idleSinceMs: now - 5 * HOUR, queues: { queued: 0, steered: 0 }, castQueued: 0, shellJobsQuiet: true,
+    idleSinceMs: now - 5 * HOUR, queues: { queued: 0, steered: 0 }, shellJobsQuiet: true,
     executorBackgroundJobs: false, materializing: false, openTickets: 0, pendingOutbox: 0, pendingDecisions: 0,
-    unsettledTasks: false, goalPhase: 'none', ...over,
+    unsettledTasks: false, subagentRunning: false, armedRelease: false, goalPhase: 'none', ...over,
   }
 }
 
@@ -45,6 +44,10 @@ describe('member idle unload', () => {
     expect(unloadBlockers(member({ role: 'router' }), now, threshold)).toContain('not-member')
     expect(unloadBlockers(member({ goalPhase: 'active' }), now, threshold)).toContain('goal-active')
     expect(unloadBlockers(member({ unsettledTasks: true }), now, threshold)).toContain('unsettled-tasks')
+    // The host closes a session's subagents with it, and a release fires into a running seat only.
+    expect(unloadBlockers(member({ subagentRunning: true }), now, threshold)).toEqual(['subagent-running'])
+    expect(unloadBlockers(member({ subagentRunning: undefined }), now, threshold)).toEqual(['subagents-unknown'])
+    expect(unloadBlockers(member({ armedRelease: true }), now, threshold)).toEqual(['armed-release'])
     // #1488: a member the wake guard would not load again stays loaded.
     expect(unloadBlockers(member({ wakeRefusal: 'log-too-large' }), now, threshold)).toEqual(['wake-log-too-large'])
     expect(unloadBlockers(member({ wakeRefusal: 'excluded' }), now, threshold)).toEqual(['wake-excluded'])
@@ -53,15 +56,17 @@ describe('member idle unload', () => {
     expect(lastActivityMs({ length: 1, at: () => ({ time: now - 5 * HOUR }) })).toBe(now - 5 * HOUR)
   })
 
-  it('beside the templates plugin, an idle member can be unloaded and a card waiting for it holds it', () => {
+  it('is held by a release the owner armed and by one the observer armed alike', () => {
     const agent = { status: 'idle' }
-    const blockers = (castQueueService: unknown): string[] => unloadBlockers(collectIdleUnloadMembers({
-      workloads: () => [{ sessionId: 'session-idle', openTickets: 0, pendingOutbox: 0, pendingDecisions: 0, executorBackgroundJobs: false }],
+    const blockers = (armed: { readonly owner?: boolean; readonly observer?: boolean }): string[] => unloadBlockers(collectIdleUnloadMembers({
+      workloads: () => [{ sessionId: 'session-idle', openTickets: 0, pendingOutbox: 0, pendingDecisions: 0, executorBackgroundJobs: false, armedRelease: armed.observer === true }],
       sessionOf: () => agent, archived: () => false, materializing: () => false, seatQueues: () => ({ queued: 0, steered: 0 }),
-      jobsService: undefined, castQueueService, goalsService: undefined, eventsOf: () => [{ time: now - 5 * HOUR }], unsettled: () => false,
+      jobsService: undefined, goalsService: undefined, eventsOf: () => [{ time: now - 5 * HOUR }], unsettled: () => false,
+      subagentRunning: () => false, armedRelease: () => armed.owner === true,
     })[0]!, now, 4 * HOUR)
-    expect(blockers(templatesQueue())).toEqual([])
-    expect(blockers(templatesQueue(['session-idle']))).toEqual(['cast-queue-non-empty'])
+    expect(blockers({})).toEqual([])
+    expect(blockers({ owner: true })).toEqual(['armed-release'])
+    expect(blockers({ observer: true })).toEqual(['armed-release'])
   })
 
   it('disposes only a unique lifecycle owner and refuses an ambiguous group', async () => {

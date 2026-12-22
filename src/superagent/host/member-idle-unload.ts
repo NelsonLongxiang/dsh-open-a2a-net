@@ -32,7 +32,6 @@ export interface IdleUnloadMember {
   readonly busy: boolean | undefined
   readonly idleSinceMs: number | undefined
   readonly queues: { readonly queued: number; readonly steered: number } | undefined
-  readonly castQueued: number | undefined
   readonly shellJobsQuiet: boolean | undefined
   readonly executorBackgroundJobs: boolean | undefined
   readonly materializing: boolean | undefined
@@ -40,6 +39,10 @@ export interface IdleUnloadMember {
   readonly pendingOutbox: number | undefined
   readonly pendingDecisions: number | undefined
   readonly unsettledTasks: boolean | undefined
+  /** Whether a subagent the member started is in a turn: the host closes a session's subagents when it unloads the session. */
+  readonly subagentRunning: boolean | undefined
+  /** Whether a release the owner or the observer armed waits to go into the member: it fires into a running seat only. */
+  readonly armedRelease: boolean
   readonly goalPhase: IdleGoalPhase
   /**
    * #1488: why the plugin's wake guard would refuse to load the member again whatever memory does (it is in
@@ -81,8 +84,6 @@ export function unloadBlockers(member: IdleUnloadMember, nowMs: number, threshol
   else if (nowMs - member.idleSinceMs < thresholdMs) blocked.push('below-threshold')
   if (member.queues === undefined) blocked.push('queue-unknown')
   else if (member.queues.queued > 0 || member.queues.steered > 0) blocked.push('queue-non-empty')
-  if (member.castQueued === undefined) blocked.push('cast-queue-unknown')
-  else if (member.castQueued > 0) blocked.push('cast-queue-non-empty')
   if (member.shellJobsQuiet === false) blocked.push('active-shell-jobs')
   else if (member.shellJobsQuiet !== true) blocked.push('shell-jobs-unknown')
   if (member.executorBackgroundJobs === true) blocked.push('executor-background-jobs')
@@ -95,6 +96,9 @@ export function unloadBlockers(member: IdleUnloadMember, nowMs: number, threshol
   else if (member.pendingOutbox !== 0) blocked.push('pending-outbox')
   if (member.pendingDecisions === undefined) blocked.push('decisions-unknown')
   else if (member.pendingDecisions !== 0) blocked.push('pending-decisions')
+  if (member.subagentRunning === undefined) blocked.push('subagents-unknown')
+  else if (member.subagentRunning) blocked.push('subagent-running')
+  if (member.armedRelease) blocked.push('armed-release')
   if (member.unsettledTasks === true) blocked.push('unsettled-tasks')
   else if (member.unsettledTasks !== false) blocked.push('tasks-unknown')
   if (member.goalPhase === 'active' || member.goalPhase === 'paused' || member.goalPhase === 'blocked') blocked.push('goal-' + member.goalPhase)
@@ -330,6 +334,7 @@ export interface IdleWorkload {
   readonly pendingOutbox: number
   readonly pendingDecisions: number
   readonly executorBackgroundJobs: boolean
+  readonly armedRelease?: boolean
 }
 
 export interface IdleUnloadCollectDeps {
@@ -339,10 +344,13 @@ export interface IdleUnloadCollectDeps {
   readonly materializing: (sessionId: string) => boolean | undefined
   readonly seatQueues: (sessionId: string) => { readonly queued: number; readonly steered: number } | undefined
   readonly jobsService: unknown
-  readonly castQueueService: unknown
   readonly goalsService: unknown
   readonly eventsOf: (agent: unknown) => { readonly length: number; at(index: number): unknown } | undefined
   readonly unsettled: (sessionId: string) => boolean | undefined
+  /** Whether a subagent the session started is in a turn; `undefined` when that cannot be read. */
+  readonly subagentRunning: (sessionId: string) => boolean | undefined
+  /** Whether an owner release waits to fire into the seat. */
+  readonly armedRelease: (sessionId: string) => boolean
   /** #1488: the reason the wake guard would refuse to load the member again whatever memory does; `undefined` when it would not. */
   readonly wakeRefusal?: (sessionId: string) => string | undefined
 }
@@ -353,18 +361,6 @@ export function readShellJobsQuiet(jobsService: unknown, sessionId: string): boo
   if (typeof list !== 'function') return true
   try {
     return !(list.call(jobsService, sessionId) ?? []).some(job => job.owner === sessionId && (job.status === 'running' || job.status === 'stopping'))
-  } catch { return undefined }
-}
-
-/** Cards waiting for the seat in the templates service. It refuses a state it does not have, and a refusal reads as unknown. */
-export function readCastQueued(castQueueService: unknown, sessionId: string): number | undefined {
-  if (castQueueService == null) return 0
-  const list = (castQueueService as { castQueue?: (filter: object) => { ok?: boolean; items?: unknown[] } }).castQueue
-  if (typeof list !== 'function') return 0
-  try {
-    const out = list.call(castQueueService, { sessionId, state: 'waiting', limit: 1 })
-    if (out?.ok !== true || !Array.isArray(out.items)) return undefined
-    return out.items.length
   } catch { return undefined }
 }
 
@@ -408,7 +404,6 @@ export function collectIdleUnloadMembers(deps: IdleUnloadCollectDeps): IdleUnloa
       busy: loaded ? readBusy(agent) : undefined,
       idleSinceMs: loaded ? lastActivityMs(deps.eventsOf(agent)) : undefined,
       queues: loaded ? deps.seatQueues(row.sessionId) : undefined,
-      castQueued: readCastQueued(deps.castQueueService, row.sessionId),
       shellJobsQuiet: loaded ? readShellJobsQuiet(deps.jobsService, row.sessionId) : undefined,
       executorBackgroundJobs: row.executorBackgroundJobs,
       materializing: deps.materializing(row.sessionId),
@@ -416,6 +411,8 @@ export function collectIdleUnloadMembers(deps: IdleUnloadCollectDeps): IdleUnloa
       pendingOutbox: row.pendingOutbox,
       pendingDecisions: row.pendingDecisions,
       unsettledTasks: deps.unsettled(row.sessionId),
+      subagentRunning: loaded ? deps.subagentRunning(row.sessionId) : undefined,
+      armedRelease: row.armedRelease === true || deps.armedRelease(row.sessionId),
       goalPhase: loaded ? readGoalPhase(deps.goalsService, agent) : 'unknown',
       wakeRefusal: deps.wakeRefusal?.(row.sessionId),
     }

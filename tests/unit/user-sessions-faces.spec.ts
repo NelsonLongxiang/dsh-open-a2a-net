@@ -21,6 +21,9 @@ let catalog: unknown
 let controllerSelect: ReturnType<typeof vi.fn>
 let effects: Array<() => unknown>
 let acceptBook: MemberAcceptBook | undefined
+let live: string[]
+let awaken: ReturnType<typeof vi.fn>
+let armed: (id: string) => boolean
 
 const event = (i: number): string => JSON.stringify(i % 2 === 0 ? { type: 'user/message', time: 1000 + i, data: { content: [{ type: 'text', text: `问 ${String(i)}` }] } } : { type: 'assistant/message', time: 1000 + i, data: { message: { content: [{ type: 'text', text: `答 ${String(i)} ${'长'.repeat(i === 3 ? 900 : 1)}` }] } } })
 
@@ -33,6 +36,8 @@ beforeEach(async () => {
   configureOwnerDelegates(delegates)
   effects = []
   acceptBook = undefined
+  live = [LIVE, UNJOINED, ARCHIVED]
+  awaken = vi.fn(async () => undefined)
   mkdirSync(join(dir, 'sessions', 'b1', LIVE), { recursive: true })
   writeFileSync(join(dir, 'sessions', 'b1', LIVE, 'session.jsonl'), Array.from({ length: 45 }, (_, i) => event(i)).join('\n') + '\n')
   agent = { steer: vi.fn(), followup: vi.fn(), status: 'running', inbox: { nextTurn: [1], nextStep: [] } }
@@ -42,7 +47,7 @@ beforeEach(async () => {
   routes = new Map(); maxBytesSeen = []
   const webServer = { register: (r: { path: string; handler: (req: IncomingMessage, res: ServerResponse) => void }) => { routes.set(r.path, r.handler); return () => undefined } }
   const connection = { browserPeer: { id: 'owner' }, admit: (req: Pick<IncomingMessage, 'headers'>) => (req.headers.cookie === 'login=ok' ? { peer: { id: 'owner' } } : { rejection: 401 as const }) }
-  registerUserSessionFaces(webServer as never, {
+  armed = registerUserSessionFaces(webServer as never, {
     ctx: { effect: (fn: () => () => unknown) => effects.push(fn()), on: () => undefined, get: (key: string) => key === 'connection'
       ? connection : { modelCatalog: async () => catalog, selectModel: controllerSelect } } as never,
     memberAccept: { get: id => id === LIVE ? acceptBook?.accepting(id) : undefined, set: (id, accepting) => acceptBook!.set(id, accepting) },
@@ -54,7 +59,7 @@ beforeEach(async () => {
       req.on('data', (c: Buffer) => { size += c.length; if (size > (maxBytes ?? 10_000)) over = true; else chunks.push(c) })
       req.on('end', () => { if (over) { res.writeHead(413); res.end('{}'); return } use(JSON.parse(Buffer.concat(chunks).toString('utf8'))) })
     },
-    liveSessions: { has: id => [LIVE, UNJOINED, ARCHIVED].includes(id), get: id => ([LIVE, UNJOINED, ARCHIVED].includes(id) ? agent : undefined), keys: () => [LIVE, UNJOINED, ARCHIVED] },
+    liveSessions: { has: id => live.includes(id), get: id => (live.includes(id) ? agent : undefined), keys: () => live }, awaken: id => awaken(id) as Promise<void>,
     joinedSessions: { has: id => [LIVE, COLD, ARCHIVED].includes(id), list: () => [LIVE, COLD, ARCHIVED] },
     archived: id => id === ARCHIVED, sessionLogRoots: () => [join(dir, 'sessions')], scanSessionLogList: () => [{ id: LIVE, mtimeMs: 50 }],
     nameOf: () => '席位一', teamOf: () => 'ops', roleOf: id => (id === LIVE ? 'member' : null), taint,
@@ -208,6 +213,35 @@ describe('trigger and release', () => {
     expect(cleared.json.state).toBe('withdrawn')
     expect(audit().at(-1)).toMatchObject({ action: 'release-withdraw', actor: { id: null, name: 'browser-owner' }, armedBy: { id: 'd-1', name: '带教' } })
     expect(JSON.stringify(audit())).not.toContain(fields.text)
+  })
+})
+
+describe('a seat that sleeps', () => {
+  const wakes = (): void => { awaken.mockImplementation(async (id: string) => { live.push(id) }) }
+  it('is loaded before the prompt goes in, once', async () => {
+    wakes()
+    expect(await prompt({ id: COLD })).toMatchObject({ status: 200, json: { ok: true, delivered: 'steered' } })
+    expect(awaken.mock.calls).toEqual([[COLD]])
+    expect(agent.steer).toHaveBeenCalledTimes(1)
+    expect(audit()).toEqual([expect.objectContaining({ action: 'prompt-steer', target: COLD, phase: 'accepted' })])
+  })
+  it('is loaded before a release is armed for it, and the release is told from then until it ends', async () => {
+    wakes()
+    const path = '/__dsh_a2a/user/session/release'
+    expect(armed(COLD)).toBe(false)
+    const done = await call('POST', path, owner(), { action: 'arm', id: COLD, then: 'queue', when: 'idle:10', text: '稍后看' })
+    expect(done).toMatchObject({ status: 200, json: { state: 'armed' } })
+    expect(awaken.mock.calls).toEqual([[COLD]])
+    expect([armed(COLD), armed(LIVE)]).toEqual([true, false])
+    await call('POST', path, owner(), { action: 'withdraw', release: done.json.release })
+    expect(awaken).toHaveBeenCalledTimes(1)
+    expect(armed(COLD)).toBe(false)
+  })
+  it('gets nothing when the wake breaks: a 500, and no accepted line', async () => {
+    awaken.mockRejectedValueOnce(new Error('no wake'))
+    expect(await prompt({ id: COLD })).toMatchObject({ status: 500, json: { ok: false, code: 'deliver-failed' } })
+    expect(agent.steer).not.toHaveBeenCalled()
+    expect(audit().filter(row => row.phase === 'accepted')).toEqual([])
   })
 })
 

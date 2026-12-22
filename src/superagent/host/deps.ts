@@ -159,6 +159,8 @@ export interface SuperagentHostDeps {
   readonly peerSharedFiles?: (sender: string, recipient: string) => boolean
   readonly deliverPeerMessage?: (sessionId: string, message: import('./peer-channel.ts').PeerMessage, binding: string) => import('./peer-channel.ts').PeerMessageStatus
   readonly peerDeliveryStatus?: (sessionId: string, message: import('./peer-channel.ts').PeerMessage, binding: string) => import('./peer-channel.ts').PeerMessageStatus
+  /** Load a joined seat that is not running before something is said to it, and wait for it; a seat that runs is left alone. */
+  readonly awaken?: (sessionId: string) => Promise<void>
   /** Stop a session's running turn; true when one was running. */
   readonly cancelTurn?: (sessionId: string) => boolean
   /**

@@ -209,7 +209,7 @@ export function ownerLiveSeat(deps: Pick<UserSessionsDeps, 'live' | 'joined' | '
   if (!live && !joined) return refuse(404, 'unknown-session', 'no such session on this host')
   if (deps.archived(id)) return refuse(409, 'archived', 'the session is archived: it takes no turns until it is restored from the workspace archive')
   if (live && !joined) return refuse(409, 'not-joined', 'the session is running but has not joined the network; a prompt goes only to joined sessions')
-  if (!live) return refuse(409, 'not-live', 'the session is joined but not running; wake it first (a prompt does not start one)')
+  if (!live) return refuse(409, 'not-live', 'the session is joined but not running')
   return { ok: true, id }
 }
 
