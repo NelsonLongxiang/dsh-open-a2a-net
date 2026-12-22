@@ -2621,10 +2621,10 @@ describe('a2a control-route authorization', () => {
       }
     })
 
-    it('7. #1450: on DSH 0.3.0, where each login has a Peer of its own, a signed-in browser passes and an API client does not', async () => {
+    it('7. #1450: on DSH 0.3.0, where each login has a Peer of its own, the owner\'s browser passes, an API client and a guest do not', async () => {
       const ctx = new Context(), routes: { path: string; handler: (req: FakeReq, res: FakeRes) => void }[] = []
       for (const service of [SystemPrompt, ToolRuntime, TimerService]) await ctx.plugin(service as never)
-      await mockSignInOf030(ctx)
+      const openDirectory = await mockSignInOf030(ctx)
       ctx.provide('webServer', { register: (route: typeof routes[number]) => { routes.push(route); return () => {} } } as never)
       // As a plugin of the host's, which may use only what it asked for.
       const plugin = await ctx.plugin({ name: 'a2a', inject: ['tools', 'timer', 'systemPrompt', 'webServer'], apply: (inner: Context) => { apply(inner, makeConfig({ sessionNodes: true, apiKey: 'sekrit' })) } })
@@ -2633,11 +2633,15 @@ describe('a2a control-route authorization', () => {
         routes.find(route => route.path === '/__dsh_a2a/state')!.handler(proxied(headers), res)
         return res.state.status
       }
+      const proof = (): unknown => browserOwnerProof(undefined, { headers: { cookie: mockGuiLogin().Cookie } })
+      // The directory may open after the plugin has the rest of the sign-in; till then nobody is known to be the owner.
+      await vi.waitFor(() => { expect(proof()).toMatchObject({ ok: false, status: 403 }) })
+      openDirectory()
       await vi.waitFor(() => { expect(state({})).toBe(200) })
-      expect([{ cookie: 'fixture-api-operator=1' }, { cookie: '' }].map(state)).toEqual([401, 401])
+      expect([{ cookie: 'fixture-api-operator=1' }, { cookie: 'fixture-guest=1' }, { cookie: '' }].map(state)).toEqual([401, 401, 401])
       // Unloaded, the plugin keeps nothing of the host's sign-in.
       await plugin.dispose()
-      expect(JSON.stringify(browserOwnerProof(undefined, { headers: { cookie: mockGuiLogin().Cookie } }))).toContain('宿主没有 Connection 服务')
+      expect(JSON.stringify(proof())).toContain('宿主没有 Connection 服务')
       await ctx.fiber.dispose()
     })
   })

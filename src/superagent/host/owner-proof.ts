@@ -4,7 +4,7 @@
  * A browser login is bound to its original authority. Replaying just its Cookie header to a loopback URL rejects valid
  * domain/forwarded-port logins. Let Host Connection admit the unchanged incoming request instead: it owns Host/Origin,
  * cookie lifetime and credential checks. Only its browser-owner Peer may perform these operations, never an API Peer:
- * the one Peer DSH 0.2.2 gives every browser login, or, since DSH 0.3.0 (#1450), a Peer in the host's device directory.
+ * the one Peer DSH 0.2.2 gives every browser login, or, since DSH 0.3.0 (#1450), one of the owner's in the host's device directory.
  * Missing/older Connection services fail closed; no HTTP probe, API-key or unauthenticated-host fallback is used.
  * @module @nelsonlongxiang/dsh-open-a2a-net/superagent/host/owner-proof
  */
@@ -35,8 +35,8 @@ export function configureOwnerRefusalAudit(trace: Pick<OwnerRefusalAudit, 'recor
 export interface OwnerHost {
   /** The host's Connection, as a caller has it who asked for its sign-in service: `admit` throws for any other. */
   readonly connection: unknown
-  /** Whether the host's device directory has this Peer. Each browser login has a Peer of its own there; an API client's is not in it. */
-  readonly signedIn: (peer: object) => boolean
+  /** Whether this Peer is the owner's, as the host tells, and in its device directory: each browser login has one of its own there, an API client's is not. */
+  readonly signedIn: (peer: { readonly id: string; readonly principal?: { readonly kind?: unknown } }) => boolean
 }
 let ownerHost: OwnerHost | undefined
 

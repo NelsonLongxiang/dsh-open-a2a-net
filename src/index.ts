@@ -74,7 +74,7 @@ import { registerSuperagentTools } from './superagent/host/tools.ts'
 import { ActionJournal } from './superagent/host/action-identity.ts'
 import { createProgressiveDisclosure, effectiveToolName } from './superagent/host/progressive-wiring.ts'
 import { peerDeliveryId, peerMessageText, signPeerStatus, type PeerMessage } from './superagent/host/peer-channel.ts'
-import { ASSISTANT_PRESET, BUILDER_PRESET, RoleTools, YGL_WORK_TOOLS, scopeKeyOf, type RoleAgent } from './superagent/host/role-tools.ts'
+import { ASSISTANT_PRESET, BUILDER_PRESET, RoleTools, YGL_WORK_TOOLS, scopeKeyOf, toolNames, toolSourceOf, type RoleAgent, type ToolSource } from './superagent/host/role-tools.ts'
 import { assistantMcpServersOf } from './superagent/host/assistant-mcp.ts'
 import { ReconciliationReminders, type ReminderAgent } from './reconciliation-reminders.ts'
 import { ReconciliationInbox, receiptDeliveryBlocked, reconciliationDue } from './reconciliation-inbox.ts'
@@ -827,10 +827,10 @@ export function apply(ctx: Context, bootConfig: Config): void {
   configureOwnerDelegates(ownerDelegates)
   // #1213: the owner surface's 401/403 refusals, kept apart from the accepted-use audit above.
   configureOwnerRefusalAudit(new OwnerRefusalAudit(join(home, 'a2a', 'owner-refusals-audit.jsonl')))
-  // #1450: a host before DSH 0.3.0 does not have the second service, and this never runs.
+  // #1450: a host up to DSH 0.2.2 does not have the second service, and this never runs.
   ctx.inject(['connection', 'connection.authentication'] as never, signIn => {
     const devices = (): { lookup(peer: object): unknown } | undefined => signIn.get('deviceHub' as never)
-    configureOwnerHost({ connection: signIn.get('connection'), signedIn: peer => devices()?.lookup(peer) !== undefined })
+    configureOwnerHost({ connection: signIn.get('connection'), signedIn: peer => peer.principal?.kind === 'owner' && devices()?.lookup(peer) !== undefined })
     return () => { configureOwnerHost(undefined) }
   })
   const toolCallCounts = new ToolCallCounts(join(home, 'a2a', 'tool-call-counts.json'), Date.now, message => logger.warn(message))
@@ -1363,12 +1363,12 @@ export function apply(ctx: Context, bootConfig: Config): void {
     if (presets?.inspectCompositions === undefined) return undefined
     try { return presets.inspectCompositions(agent.ctx)[0]?.id } catch { return undefined }
   }
-  /** The names of the tools a loaded session sees; undefined when the host cannot say. */
+  const toolSource = toolSourceOf(ctx, logger)
+  /** The names of the tools a loaded session can call; undefined when the host cannot say. */
   const toolsOf = (agent: Agent): string[] | undefined => {
     try {
       const own = (agent as unknown as RoleAgent).ctx, scope = scopeKeyOf(own)
-      const tools = own?.tools as { schemas?(scope?: object): ReadonlyArray<{ name: string }> } | undefined
-      return scope === undefined ? undefined : tools?.schemas?.(scope).map(tool => tool.name)
+      return scope === undefined ? undefined : toolNames(toolSource(own) ?? own?.tools, scope)
     } catch { return undefined }
   }
   // Node identity N2+N3: a joined session that carries a node gets that node's layers on its own scope.
@@ -3483,10 +3483,10 @@ export function apply(ctx: Context, bootConfig: Config): void {
     },
     mcpToolsChanged: () => teamMcpTools?.refresh(),
     registeredTools: () => {
-      const registry = ctx.get('tools') as { schemas?(scope?: object): ReadonlyArray<{ name: string }> } | undefined
-      if (registry?.schemas === undefined) return undefined
+      const registry = toolSource() ?? ctx.get('tools') as ToolSource | undefined
+      if (registry?.schemas === undefined && registry?.getAll === undefined) return undefined
       const names = new Set<string>()
-      try { for (const s of registry.schemas()) names.add(s.name) } catch { /* ignore */ }
+      try { for (const name of toolNames(registry) ?? []) names.add(name) } catch { /* ignore */ }
       for (const own of [...[...sessionNodes.values()].map(toolsOf), ...[...idleReleased.values()].map(asleep => asleep.tools)]) for (const name of own ?? []) names.add(name)
       return [...names]
     },
@@ -3496,8 +3496,8 @@ export function apply(ctx: Context, bootConfig: Config): void {
     bootSettled: () => bootPrewarm.settled(),
     workspaceOf: id => { const cwd = (sessionNodes.get(id)?.session as { header?: { cwd?: unknown } } | undefined)?.header?.cwd; return typeof cwd === 'string' ? cwd : asleepOf(id)?.workspace },
     hasTool: (id, name) => {
-      const agent = ctx.get('agents')?.get(SessionId(id)) as RoleAgent | undefined
-      return agent?.ctx?.tools?.get(name, scopeKeyOf(agent.ctx)) !== undefined
+      const own = (ctx.get('agents')?.get(SessionId(id)) as RoleAgent | undefined)?.ctx
+      return (toolSource(own) ?? own?.tools)?.get(name, scopeKeyOf(own)) !== undefined
     },
     ticketFileChannel: { store: blobStore, origin: () => originOf(ownCardUrl) },
     // Decision cards C8: a proposer's files go on the file channel, granted to its team's canvas, as a2a_file_send stages them.
@@ -3694,6 +3694,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
   // #909 S4w: the single `a2a` entry exists only while this switch is on; off, nothing below changes.
   const progressive = config.superagentProgressiveDisclosure === true ? createProgressiveDisclosure({ journal: actionJournal }) : undefined
   const superagentRoleTools = new RoleTools({
+    toolSource,
     ...(progressive !== undefined ? { progressive: progressive.roleHooks } : {}),
     // superagent-builder TB1: a session under the builder preset that holds no team role is the team builder.
     roleOf: id => superagentTeams?.ofSession(id)?.toolRoleOf(id) ?? (superagentTeams !== undefined ? (sessionPresetOf(id) === BUILDER_PRESET ? 'builder' : sessionPresetOf(id) === ASSISTANT_PRESET ? 'assistant' : undefined) : undefined), grantedOf: id => superagentTeams?.ofSession(id)?.grantedTools(id) ?? [], blockedOf: id => superagentTeams?.ofSession(id)?.settings.blockedTools ?? [], assistantMcpServersOf: id => assistantMcpServersOf(superagentTeams, id), onRefused: (id, role, name) => superagentTeams?.ofSession(id)?.requestTool(id, role, name),

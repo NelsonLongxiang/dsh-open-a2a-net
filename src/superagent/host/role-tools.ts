@@ -250,8 +250,19 @@ export function roleToolRefusal(role: Role, name: string, args?: unknown, grante
 export interface RoleAgent {
   readonly id: unknown
   readonly session?: { readonly header?: { readonly parentSession?: unknown } }
-  readonly ctx?: { readonly tools?: { get(name: string, scope?: object): unknown; schemas?(scope?: object): readonly { name: string }[]; restrict(filter: { allow?: readonly string[]; deny?: readonly string[] }): () => void } }
+  readonly ctx?: { readonly tools?: ToolSource & { restrict(filter: { allow?: readonly string[]; deny?: readonly string[] }): () => void } }
 }
+
+/** The tools a scope has, by either interface the host has had: `schemas` up to DSH 0.2.2, `getAll` since DSH 0.3.0. */
+export interface ToolSource {
+  get(name: string, scope?: object): unknown
+  schemas?(scope?: object): readonly { readonly name: string }[]
+  getAll?(scope?: object): readonly { readonly name: string }[]
+}
+
+/** The names a source lists for a scope; undefined when it has neither interface. */
+export const toolNames = (source: ToolSource | undefined, scope?: object): string[] | undefined =>
+  (source?.schemas?.(scope) ?? source?.getAll?.(scope))?.map(tool => tool.name)
 
 /**
  * The agent's scope key (what `scopeOf(agent.ctx)` returns in DSH): the tool registry's view for that scope includes the
@@ -259,15 +270,39 @@ export interface RoleAgent {
  * dsh-scope's `Symbol("dsh.scope")`, possibly up the context's prototype chain (cordis `extend`). It is read by its
  * description because the plugin's own copy of dsh-scope would hold another symbol and another parent map.
  */
-export function scopeKeyOf(ctx: unknown): object | undefined {
+export function scopeKeyOf(ctx: unknown): object | undefined { return scopeTagOf(ctx)?.key }
+
+function scopeTagOf(ctx: unknown): { readonly symbol: symbol; readonly key: object } | undefined {
   for (let cursor = ctx, depth = 0; cursor !== null && typeof cursor === 'object' && depth < 32; cursor = Object.getPrototypeOf(cursor), depth++) {
     for (const symbol of Object.getOwnPropertySymbols(cursor)) {
       if (symbol.description !== 'dsh.scope') continue
       const key = (cursor as Record<symbol, unknown>)[symbol]
-      if (key !== null && typeof key === 'object') return key
+      if (key !== null && typeof key === 'object') return { symbol, key }
     }
   }
   return undefined
+}
+
+/**
+ * What a session can call, where the host's `ctx.tools` does not say (#1450). Since DSH 0.3.0 that answers with the
+ * entries the model sees, and for a session in code mode this is `run_code` alone. What each scope has is handed to every
+ * root registry instead, so the plugin sets one up too, in a scope of its own that no session runs in.
+ * @param ctx - the plugin's context, which owns that registry.
+ * @returns a read that takes a session's context, whose scope shows how this host tags one. It gives undefined up to
+ *   DSH 0.2.2, and as long as it was never given a session's context.
+ */
+export function toolSourceOf(ctx: { extend(meta: object): unknown }, logger: { warn(format: string, ...args: unknown[]): void }): (session?: unknown) => ToolSource | undefined {
+  let handed: ToolSource | undefined, asked = false
+  return session => {
+    const tag = asked ? undefined : scopeTagOf(session)
+    if (tag === undefined) return handed
+    asked = true
+    try {
+      const own = ctx.extend({ [tag.symbol]: {} }) as { readonly tools: { setRoot?(registry: object): unknown } }
+      own.tools.setRoot?.({ register: () => () => {}, include: (source: ToolSource) => { handed = source; return () => {} }, get: () => undefined, getAll: () => [] })
+    } catch (error) { logger.warn('superagent: the host did not say which tools a session in code mode has: %s', String(error)) }
+    return handed
+  }
 }
 
 /** The root `a2a` entry's name, as the guard and the visibility rules see it (#909 S4w). */
@@ -308,6 +343,8 @@ export interface RoleToolsDeps {
   readonly onRefused?: (sessionId: string, role: Role, name: string) => string | undefined
   /** A loaded agent by session id (for a subagent's parents). */
   readonly agentOf: (sessionId: string) => RoleAgent | undefined
+  /** {@link toolSourceOf}; absent, the session's own registry is asked. */
+  readonly toolSource?: (session: unknown) => ToolSource | undefined
   readonly logger: { warn(format: string, ...args: unknown[]): void }
 }
 
@@ -433,18 +470,19 @@ export class RoleTools {
     let tools: NonNullable<RoleAgent['ctx']>['tools']
     try { tools = agent.ctx?.tools } catch { return }
     if (tools === undefined) return
-    if (role === undefined) { this.hideTeamTools(id, agent, tools, key, root); return }
+    const source = this.d.toolSource?.(agent.ctx) ?? tools
+    if (role === undefined) { this.hideTeamTools(id, agent, tools, source, key, root); return }
     // The registry refuses names it does not know, so restrict to the role's tools this agent can see — through its own
     // scope, which includes its preset's tools (bash, read, edit…). The global view misses them, and restricting to it
     // would hide a member's work tools. Without the scope key, visibility stays as it is: the guard is the rule.
     const scope = scopeKeyOf(agent.ctx)
     if (scope === undefined) { this.d.logger.warn('superagent: no tool scope for %s; its tools are guarded, not hidden', id); return }
-    const has = (name: string): boolean => { try { return tools.get(name, scope) !== undefined } catch { return false } }
+    const has = (name: string): boolean => { try { return source.get(name, scope) !== undefined } catch { return false } }
     if (role === 'assistant') {
       // Lift and refresh the scoped catalogue on each assistant sync, including declaration revocation
       // and MCP tools registered since the previous turn. The global guard remains authoritative.
       let names: readonly string[] = []
-      try { names = tools.schemas?.(scope).map(tool => tool.name).filter(name => name.startsWith('mcp__') || name.startsWith('team__')) ?? [] } catch { /* guard still fails closed */ }
+      try { names = toolNames(source, scope)?.filter(name => name.startsWith('mcp__') || name.startsWith('team__')) ?? [] } catch { /* guard still fails closed */ }
       const deny = [...new Set([...names, ...MEMBER_DENY, ...TEAM_TOOLS, ...YGL_WORK_TOOLS, ...MEMBER_WORK_TOOLS.filter(n => !ASSISTANT_TOOLS.includes(n)), ...blocked])]
         .filter(name => (name === ASSISTANT_DECISION_PROPOSE_TOOL ? !assistantCardTool : roleToolRefusal('assistant', name, undefined, [], blocked, assistantMcp) !== undefined) && has(name))
       if (!root && has(ROOT_TOOL) && !deny.includes(ROOT_TOOL)) deny.push(ROOT_TOOL)
@@ -462,7 +500,7 @@ export class RoleTools {
       try { this.applied.set(id, { role, key, dispose: deny.length === 0 ? () => {} : tools.restrict({ deny }) }) } catch (error) { this.d.logger.warn('superagent: tools of %s not restricted: %s', id, String(error)) }
       return
     }
-    const allow = [...roleTools(role), ...granted, ...(root ? [ROOT_TOOL] : [])].filter(name => { try { return tools.get(name, scope) !== undefined } catch { return false } })
+    const allow = [...roleTools(role), ...granted, ...(root ? [ROOT_TOOL] : [])].filter(has)
     if (allow.length === 0) return
     if (this.short(role, allow)) { if (!this.warnedShort.has(id)) { this.warnedShort.add(id); while (this.warnedShort.size > ROLE_WARNED_SHORT_CAP) this.warnedShort.delete(this.warnedShort.keys().next().value!); this.d.logger.warn('superagent: %s (%s) does not see %s yet; its tools are made again at its next turn', id, role, roleTools(role).filter(name => TEAM_TOOLS.includes(name) && !allow.includes(name)).join(',')) } } else this.warnedShort.delete(id)
     try { this.applied.set(id, { role, key, allow, dispose: tools.restrict({ allow }) }) } catch (error) { this.d.logger.warn('superagent: tools of %s not restricted: %s', id, String(error)) }
@@ -474,11 +512,12 @@ export class RoleTools {
   }
 
   /** A session with no role: the names its scope has of the team's tools come off its list. */
-  private hideTeamTools(id: string, agent: RoleAgent, tools: NonNullable<NonNullable<RoleAgent['ctx']>['tools']>, key: string, root: boolean): void {
+  private hideTeamTools(id: string, agent: RoleAgent, tools: NonNullable<NonNullable<RoleAgent['ctx']>['tools']>, source: ToolSource, key: string, root: boolean): void {
     const scope = scopeKeyOf(agent.ctx)
     if (scope === undefined) return
-    const deny = TEAM_TOOLS.filter(name => { try { return tools.get(name, scope) !== undefined } catch { return false } })
-    if (!root && (() => { try { return tools.get(ROOT_TOOL, scope) !== undefined } catch { return false } })()) deny.push(ROOT_TOOL)
+    const has = (name: string): boolean => { try { return source.get(name, scope) !== undefined } catch { return false } }
+    const deny = TEAM_TOOLS.filter(has)
+    if (!root && has(ROOT_TOOL)) deny.push(ROOT_TOOL)
     if (deny.length === 0) return
     try { this.applied.set(id, { role: undefined, key, dispose: tools.restrict({ deny }) }) } catch (error) { this.d.logger.warn('superagent: team tools of %s not hidden: %s', id, String(error)) }
   }

@@ -19,7 +19,7 @@ import { createScope } from '@deepseek-ai/dsh-scope'
 import { scopeKeyOf } from '../../src/superagent/host/role-tools.ts'
 import { apply, type Config } from '../../src/index.ts'
 import { mkdtempSync } from '../temp-dirs.ts'
-import { MockGuiConnection, mockGuiLogin } from './harness.ts'
+import { MockGuiConnection, mockGuiLogin, ToolsOf030 } from './harness.ts'
 
 class ManyAgents extends Service {
   map = new Map<string, Agent>()
@@ -33,20 +33,20 @@ const dirs: string[] = []
 afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }) })
 
 describe('#920 end-to-end wiring through src/index.ts and /__dsh_a2a/superagent', () => {
-  it('resolves extraTools against real ToolRuntime registrations at settings write, state read, and health check', async () => {
+  it.each([['up to DSH 0.2.2', ToolRuntime], ['of DSH 0.3.0, both sessions in code mode (#1450)', ToolsOf030]] as const)('resolves extraTools against the registrations at settings write, state read, and health check: the registry %s', async (_, Tools) => {
     const home = mkdtempSync(join(tmpdir(), 'a2a-mesh-920-'))
     dirs.push(home)
     const ctx = new Context()
     await ctx.plugin(SystemPrompt)
-    await ctx.plugin(ToolRuntime)
+    await ctx.plugin(Tools)
     await ctx.plugin(TimerService)
     await ctx.plugin(WebServer, { host: '127.0.0.1', port: 0 })
     await ctx.plugin(ManyAgents)
     await ctx.plugin(MockGuiConnection)
 
     const tools = ctx.get('tools') as ToolRuntime
-    tools.register(defineTool({
-      name: 'mcp__json-workbench-market__dataset_list',
+    for (const name of ['mcp__json-workbench-market__dataset_list', 'mcp__ygl__read']) tools.register(defineTool({
+      name,
       description: 'list datasets',
       parameters: {},
       output: { schema: { type: 'object', additionalProperties: true }, render: () => [{ type: 'text', text: 'ok' }] },
@@ -59,19 +59,20 @@ describe('#920 end-to-end wiring through src/index.ts and /__dsh_a2a/superagent'
     const scopes: Array<ReturnType<typeof createScope>> = []
     // As on a real host: the preset registry names each session's preset, and each session folds its request headers, which
     // count from its lifecycle's first offset (#1529).
-    const presetOfCtx = new Map<unknown, string>(), headers = new Map<string, unknown>(), logs = new Map<string, unknown[]>()
+    const told: string[] = [], presetOfCtx = new Map<unknown, string>(), headers = new Map<string, unknown>(), logs = new Map<string, unknown[]>()
     ctx.provide('agentPresets' as never, { inspectCompositions: (scoped: unknown) => { const id = presetOfCtx.get(scoped); return id === undefined ? [] : [{ id }] } } as never)
     await ctx.plugin({ inject: ['tools'], apply(scopedHost: Context) {
       for (const [id, name] of [[R_ID, 'router'], [M_ID, 'member']] as const) {
         const events: unknown[] = []
         logs.set(id, events)
-        const agent = { id: SessionId(id), session: { id: SessionId(id), events, firstLifecycleSeq: 0, title: name, requestHeader: () => headers.get(id) }, steer() {}, followup() {} } as unknown as Agent & { ctx: Context }
+        const agent = { id: SessionId(id), session: { id: SessionId(id), events, firstLifecycleSeq: 0, title: name, requestHeader: () => headers.get(id) }, steer() {}, followup(message: unknown) { told.push(JSON.stringify(message)) } } as unknown as Agent & { ctx: Context }
         const scope = createScope(scopedHost, agent)
         scopes.push(scope)
         agent.ctx = scope.ctx
         presetOfCtx.set(scope.ctx, name === 'router' ? 'superagent-router' : 'superagent-member')
         expect(scopeKeyOf(agent.ctx)).toBe(agent)
-        expect(typeof agent.ctx.tools?.schemas).toBe('function')
+        expect(typeof agent.ctx.tools?.schemas).toBe(Tools === ToolRuntime ? 'function' : 'undefined')
+        if (Tools === ToolsOf030) (tools as ToolsOf030).inCodeMode.add(agent)
         agents.map.set(id, agent)
       }
     } })
@@ -162,6 +163,13 @@ describe('#920 end-to-end wiring through src/index.ts and /__dsh_a2a/superagent'
       } finally { lift() }
       expect(await post('/__dsh_a2a/superagent', { action: 'settings', settings: { extraTools: { member: ['mcp__json-workbench-market__dataset_list'] } } })).toMatchObject({ ok: true, unresolved: [] })
 
+      // The router's list is its own tools, and its card names the team's memory because it can search there.
+      const router = agents.get(SessionId(R_ID))
+      expect(ToolRuntime.prototype.schemas.call(tools, router).map(t => t.name).filter(name => name.startsWith('mcp__'))).toEqual(['mcp__ygl__read'])
+      const asked = await post('/__dsh_a2a/superagent', { action: 'request', text: 'a request for the router' })
+      await vi.waitFor(() => expect(told.find(text => text.includes(asked.triggerId))).toContain("team memory: this team's ygl-trees project is"))
+
+      if (Tools === ToolsOf030) return
       // #1529: the real (old) tools have `presentAs`, so the host-wide row stays quiet (members there get the tools row's own
       // mode); tools with no code-mode API at all raise it, read from the host's tools at each look.
       const healthNow = async () => ((await (await globalThis.fetch(base + '/__dsh_a2a/superagent')).json()) as { health: Array<{ code: string; reason?: string }> }).health
