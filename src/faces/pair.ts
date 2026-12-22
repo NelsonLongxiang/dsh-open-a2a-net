@@ -1320,8 +1320,8 @@ export function registerPairFaces(webServer: WebServer, d: PairFaceDeps): void {
           if (validatedAdmission !== undefined) d.canvasAdmit?.onPairChanged?.()
           let linkCheck: BilateralLinkCheckResult | Record<string, unknown> | undefined
           if (verifyLink) {
-            // #1477 3b-5 §10: a peer reached only through a relay is checked through it from slice 5 on.
-            if (d.linkCheck === undefined || relay !== undefined) {
+            // #1477 3b-5 §10: the check takes its own way, through the relay a sender grant open to check names, else straight (slice 5c).
+            if (d.linkCheck === undefined) {
               linkCheck = { ok: false, status: 'unavailable', bilateral: true, peer: waiting.proposal.fromUrl, reasons: ['link-check-unavailable'] }
             } else {
               try {

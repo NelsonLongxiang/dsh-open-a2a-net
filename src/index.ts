@@ -498,7 +498,9 @@ export function apply(ctx: Context, bootConfig: Config): void {
       ...(cliBatch.length > 0 ? { checkCli: cliBatch } : {}),
     })
     // Through a relay the request carries no key: the relay admits it by this host's signature, and the peer by its grant.
-    const key = route === undefined ? outboundKeyFor(target, linkKeyMap, config.apiKey) : ''
+    // This host's own key goes only to a peer it lists, as a check coming in needs; a peer met through a relay gets its
+    // link key or none (#1618 review).
+    const key = route === undefined ? outboundKeyFor(target, linkKeyMap, configuredSeedCaller(peer) ? config.apiKey : '') : ''
     const url = route === undefined ? target : `${route.baseUrl.replace(/\/+$/, '')}/a2a/relay/${route.grantId}/check`
     try {
       const response = await peerFetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', ...originClaimHeaders({ url: target, method: 'POST', body }), ...(key !== '' ? { 'X-API-Key': key } : {}) }, body, redirect: 'manual', signal: AbortSignal.timeout(route === undefined ? 5_000 : RELAY_SEND_BUDGET_MS) })

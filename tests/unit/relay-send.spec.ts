@@ -95,6 +95,9 @@ describe('relayRouteFor: which relay carries a direct request for B', () => {
 describe('relayedCheckOutcome: a link check through a relay answered neither 200 nor 429 (#1477 3b-5 slice 5b)', () => {
   it('reads the relay\'s 409 as a peer without relayCheck, its 502 as a peer it could not reach, and any other answer as a refusal by the relay or the peer', () => {
     expect(relayedCheckOutcome(409)).toMatchObject({ status: 'unsupported', httpStatus: 409, reason: 'relay-capability-missing' })
+    // The relay answers 409 for a card it could not read too, so the note names both (#1618 review).
+    expect(relayedCheckOutcome(409).note).toEqual(expect.stringContaining('does not declare relayCheck'))
+    expect(relayedCheckOutcome(409).note).toEqual(expect.stringContaining('could not read the card'))
     expect(relayedCheckOutcome(502)).toMatchObject({ status: 'unreachable', httpStatus: 502 })
     for (const status of [404, 413, 503]) {
       expect(relayedCheckOutcome(status)).toMatchObject({ status: 'refused', httpStatus: status })

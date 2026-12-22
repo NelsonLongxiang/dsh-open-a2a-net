@@ -608,6 +608,8 @@ describe('#838 S2d control face rollbackNetwork & link-check gates', () => {
     expect(odd.inbound).toMatchObject({ status: 'refused', via: 'direct' })
     expect(odd.inbound).not.toHaveProperty('relay')
     expect(evaluateBilateralLinkCheck('https://peer-b.example', { status: 'ok', peer: 'https://peer-b.example', via: 'around', answer: answer({ status: 'ok', peer: 'x' }) }).outbound).not.toHaveProperty('via')
+    // A relay whose grant id is not one this host would write is dropped too (#1618 review).
+    expect(evaluateBilateralLinkCheck('https://peer-b.example', { status: 'ok', peer: 'https://peer-b.example', via: 'relay', relay: { relayPairId: 'pair_00000000000000a2', grantId: 'grant_x' }, answer: answer({ status: 'ok', peer: 'x' }) }).outbound).not.toHaveProperty('via')
   })
 
   it('action: "link-check" returns 501 when linkCheck dep is unwired and accept validates verifyLink boolean', async () => {

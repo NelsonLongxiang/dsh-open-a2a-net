@@ -395,7 +395,9 @@ function formatLinkCheck(raw: unknown): string {
     if (row === undefined) return `${label}: unknown`
     const st = typeof row.status === 'string' ? row.status : 'unknown'
     const reason = typeof row.reason === 'string' && row.reason !== '' ? `(${row.reason})` : ''
-    return `${label}: ${st}${reason}`
+    // #1477 3b-5 §10: a leg that went through a relay is the relay's report of it (slice 5c).
+    const relayed = row.via === 'relay' ? '（经中继转述）' : ''
+    return `${label}: ${st}${reason}${relayed}`
   }
   return `${raw.ok === true ? '双向通过' : '双向未完全通过'} · ${side('出站', out)} · ${side('入站', inb)}`
 }
@@ -738,9 +740,9 @@ export function createHostPairingsPanel(deps: HostPairingsDeps): HostPairingsPan
       acceptBtn.addEventListener('click', () => {
         const relayed = relayedAccept?.()
         if (typeof relayed === 'string') { statusLine.textContent = relayed; return }
-        const payload: Json = relayed ?? (state.canLinkCheck
-          ? { action: 'accept', pairId: item.pairId, verifyLink: true }
-          : { action: 'accept', pairId: item.pairId })
+        // A relayed pending item is checked the way any check goes (#1477 3b-5 slice 5c).
+        const base: Json = relayed ?? { action: 'accept', pairId: item.pairId }
+        const payload: Json = state.canLinkCheck ? { ...base, verifyLink: true } : base
         void runAction(payload, body => {
           const check = body.linkCheck !== undefined ? ` · ${formatLinkCheck(body.linkCheck)}` : ''
           statusLine.textContent = `已同意配对 ${item.pairId}（立即生效）${check}`
