@@ -737,6 +737,8 @@ describe('#1477 L7 A pair faces — review-pair', () => {
     const review = { by: 'browser-owner', at: new Date(now).toISOString(), basis: 'peer-host-ui', note }
     expect(ok.body.peer).toMatchObject({ id: pairId, verifiedCallerUrls: [peer.baseUrl], review })
     expect(book.list()![0]).toMatchObject({ verifiedCallerUrls: [peer.baseUrl], review, revokedAt: null })
+    // The owner's log says what was reviewed and on what, never the note.
+    expect(host.logs.at(-1)).toBe(`INFO:a2a pair: reviewed ${pairId} on peer-host-ui`)
   })
 })
 

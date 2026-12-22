@@ -92,7 +92,7 @@ export interface RelayForwardFaceDeps {
   readonly pairedPeersPath: string
   /** A's claim on this host's pinned path, for the request as B will receive it (the host's verifier and book). */
   readonly verifyClaim: (input: PinnedVerifyInput) => PinnedVerdict
-  /** B's card, from the cache or fetched; undefined when it cannot be had. R hands it to A as it is (3b-5 §4.1). */
+  /** B's card, from the cache or fetched; undefined when it cannot be had. R hands it to A as its card cache holds it (3b-5 §4.1). */
   readonly card: (baseUrl: string) => Promise<unknown>
   /** This host's node key: R signs the hop and its offers with it. */
   readonly privateKey: KeyObject
