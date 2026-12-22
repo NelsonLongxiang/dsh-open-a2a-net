@@ -3,8 +3,8 @@
   "sourceCommit": "21a5119",
   "scope": "Committed source only; no deployment inference",
   "sources": {
-    "src/index.ts": "b30ce1cbf60879ea6c12118ff5d2f4565ea5fae9492cf76666f521f516bb0ea6",
-    "src/faces/admin.ts": "409d170697c2ad10d8a139c2d5b52589fb0589a500d6b984b19e03d80eea72e9",
+    "src/index.ts": "6f7fbf4854f62860d3467db6d7326b2aa389dfe48f6c5b6e18ca3849fc676ffc",
+    "src/faces/admin.ts": "5b083204f9db7af5ec54fb548c89d19dd6f2a575cdfb68ae80bd458dc22f37ad",
     "src/canvas-store.ts": "7349ac48c7f5ca199a5113ae4304d2114f3d53fe5bdd72e61d7442526a6ac8a3",
     "src/peer-store.ts": "71c914eaf00d18c37e694d3546cdc2a867a102af9eabfcf8e58340ea998ab62a",
     "src/cli-deposit.ts": "1375a489e1c8fd65114e0de07065e10ca0a38c9e0e2d2474e0d86f70f7d09fc9",
@@ -19,7 +19,7 @@
     "nexus-stage/src/planning-overlap.ts": "f4e7ecf5af229f6107191f35be2b5a10ebab921b175ba0950f577458dacc5019",
     "src/recursion-guard.ts": "986d3c0c80655b7957e6bccb362b8e5663b744d8169dbac93010354bcb0a4c37",
     "src/flood-guard.ts": "5aa2646647229114617859b0e1f0f5db504a25063a2cc0af833a46547da725df",
-    "src/faces/wire.ts": "2d5c866951bd53db06fb5120f6d9ad3bdad4d4bc41764fe65d8881ccda0f69f7",
+    "src/faces/wire.ts": "11e4a81021e8fc4246063ac3ffa629d7fea144e01028fcfb36f6cecbfb43a1ed",
     "src/faces/canvas-notify.ts": "c7ea3c7b1906619d02632ad11ec4e0a2b312bb2d401fa7214a6b31983fe0a962",
     "src/task-auth.ts": "26c5dd4ab0d614dc93060a4f1633fb80c4784137bf87a66944c969427dca662b",
     "src/origin-claim.ts": "fc76a28d539c83bae934119f444bc5b9560348a77bf9620795f6d6dfadb46157",
@@ -63,7 +63,7 @@
     {
       "page": "p1-arch",
       "cell": "b3",
-      "ref": "src/index.ts:4691",
+      "ref": "src/index.ts:4692",
       "expect": "function callerLinkedToThisHost(caller: string, callerUrl: string, callerCard: A2aPeerCard | undefined): boolean {"
     },
     {
@@ -117,25 +117,25 @@
     {
       "page": "p1-arch",
       "cell": "c2",
-      "ref": "src/faces/wire.ts:722",
+      "ref": "src/faces/wire.ts:723",
       "expect": "path: '/a2a/direct',"
     },
     {
       "page": "p1-arch",
       "cell": "c3",
-      "ref": "src/faces/wire.ts:502",
+      "ref": "src/faces/wire.ts:503",
       "expect": "path: '/a2a/log',"
     },
     {
       "page": "p1-arch",
       "cell": "c4",
-      "ref": "src/faces/wire.ts:612",
+      "ref": "src/faces/wire.ts:613",
       "expect": "path: '/a2a/query',"
     },
     {
       "page": "p1-arch",
       "cell": "c5",
-      "ref": "src/faces/admin.ts:735",
+      "ref": "src/faces/admin.ts:736",
       "expect": "path: '/__dsh_a2a/join',"
     },
     {
@@ -147,7 +147,7 @@
     {
       "page": "p1-arch",
       "cell": "c5",
-      "ref": "src/index.ts:5291",
+      "ref": "src/index.ts:5292",
       "expect": "path: '/__dsh_a2a/dispatch',"
     },
     {
@@ -225,7 +225,7 @@
     {
       "page": "p1-arch",
       "cell": "e3",
-      "ref": "src/index.ts:6644",
+      "ref": "src/index.ts:6649",
       "expect": "const callerNodeId = originAgentId"
     },
     {
@@ -267,7 +267,7 @@
     {
       "page": "p1-arch",
       "cell": "f1",
-      "ref": "src/index.ts:5787",
+      "ref": "src/index.ts:5792",
       "expect": "function memoizedCardFetch(): ZoneCardFetch {"
     },
     {
@@ -333,7 +333,7 @@
     {
       "page": "p1-arch",
       "cell": "f6",
-      "ref": "src/faces/wire.ts:1105",
+      "ref": "src/faces/wire.ts:1106",
       "expect": "if (refuseIfFlooded(caller, message, team, taskId, res)) return"
     },
     {
@@ -345,7 +345,7 @@
     {
       "page": "p1-arch",
       "cell": "c6",
-      "ref": "src/faces/wire.ts:306",
+      "ref": "src/faces/wire.ts:307",
       "expect": "export function registerWireFaces(webServer: WebServer, d: WireDeps): void {"
     },
     {

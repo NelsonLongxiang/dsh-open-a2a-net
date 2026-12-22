@@ -283,9 +283,9 @@ review: {
   - 不要 `X-API-Key`；
   - 调用方不必在 `config.peers` 里。今天的入口要求 `x-a2a-caller-url` 是本机的对端（`src/faces/net-doctor.ts` 的 `peerConfigured`），经中继改由授权和 receiver 记录把关；
   - 报告里的 `you.dialledHost` 是 R 拨 B 用的地址，不是 A 拨的；`you.inPeers` 今天写死为 `true`，经中继时不写这一项。
-- `bilateral` 时，B 的回程经 R，走 B→A 那条授权：`POST /a2a/relay/<B→A grantId>/check`。今天回程直连 `claim.callerUrl`（`src/faces/net-doctor.ts` 的 `d.linkCheck`），经中继时改走这里。回程不带 `bilateral`，所以不递归（C-min）；今天直连的回程本来就不带，经中继照旧。
+- `bilateral` 时，B 的回程经 R，走 B→A 那条授权：`POST /a2a/relay/<B→A grantId>/check`。今天回程直连 `claim.callerUrl`（`src/faces/net-doctor.ts` 的 `d.linkCheck`），经中继时改走这里。第 5a 片先只答单程：经中继来的 `bilateral` 体检，应答不带 `reverse`，回程随第 5b 片接上。回程不带 `bilateral`，所以不递归（C-min）；今天直连的回程本来就不带，经中继照旧。
 - 报告每一腿写 `via: 'relay'`，带中继的 hostId 和授权号，或者写 `via: 'direct'`。
-- 经 R 带回的报告是 R 转来的话，页面标「经 R 转述」。双向通不通，以两端各自的本机记录为准：每端在收到对端经 R 的体检、本跳和签名都验过时记一笔（日志与计数）。3b-6 验收取这两笔记录。
+- 经 R 带回的报告是 R 转来的话，页面标「经 R 转述」。双向通不通，以两端各自的本机记录为准：每端在收到对端经 R 的体检、本跳和签名都验过时记一笔（日志一行，`/__dsh_a2a/state` 的 `relayCheckTaken`；B 一侧随第 5a 片）。3b-6 验收取这两笔记录。
 
 ## 11. 幂等登记（3b-4 的规则）
 
@@ -332,10 +332,10 @@ review: {
    - 在 decision-gates §3 补一句，指向第 5 节的例外；
    - 名片声明 `relayPair`；交邀请证明与回执向量。
 4. A：向 R 取要约、经中继取名片与提出、留住提出以备重试、验回执、写一半，写不进授权就撤回配对行；用第 2、3 片的向量和假 R 测。
-5. 体检经 R，两侧都做：
-   - B 的体检入口收经中继的请求，名片声明 `relayCheck`；
-   - A 的控制面体检对只经 R 可达的对端改走 R，B 的 `bilateral` 回程经 R；
-   - 报告的 `via`、页面的「经 R 转述」、两端本机记的那一笔。
+5. 体检经 R，两侧都做，分三步：
+   - 5a（B 收）：B 的体检入口收经中继的请求，名片声明 `relayCheck`，本机记一笔（日志与 `relayCheckTaken`）；`bilateral` 先只答单程；
+   - 5b（发）：A 的控制面体检对只经 R 可达的对端改走 R，B 的 `bilateral` 回程经 R，两处共用一个发送半边（`relayRouteFor` 按作用面取路）；报告每一腿写 `via`；
+   - 5c（页面）：页面的「经 R 转述」，经中继的待定项的 `verifyLink`。
 6. 经 R 可达的配对对端进候选池：
    - 读对端名片改在一处：`src/index.ts` 的 `fetchPeerCard`（目录经 `cachedCardFetch` 也落到它）。本机对这个地址有经中继的路（`relayRouteFor`），就经 R 读（第 4.1 节），读到的公钥要等于配对行钉的那把，不等就当读不到；没有路照今天直连。经它读名片的各处因此都读得到只经 R 可达的对端；不经它的直连读名片，这一片逐个列出，改走它或写进已知限制；
    - 目录的来源：`resolutionPeers()` 在 `config.peers` 的种子和委托之外，加上本机配对账本里有效、复核过、`relayRouteFor` 有路的配对行。配对行是属主确认的，与种子同属「属主连上的主机」（#282 S4 的口径），可以绑团队名；

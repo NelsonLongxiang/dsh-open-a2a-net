@@ -3,7 +3,8 @@
  * #1477 3b-3b-ii-b on a real host: B passes the proofs of a request A signed and the relay R forwarded with its proof for
  * the hop, when B's owner confirmed a receiver grant naming R and A; its card says `relayHop: true`. Business admission
  * then decides the request as any other (tests/mesh/relay-forward.spec.ts delivers one). Every refusal answers `relay-hop`
- * alone, is counted by its reason, and never goes online for A's card (docs/design/1477-relay-hop.md §5).
+ * alone, is counted by its reason, and never goes online for A's card (docs/design/1477-relay-hop.md §5). 3b-5 slice 5:
+ * B answers a link check that came the same way under a grant open to `check` (docs/design/1477-relay-first-contact.md §10).
  */
 import { generateKeyPairSync } from 'node:crypto'
 import { createServer } from 'node:http'
@@ -31,12 +32,11 @@ const A_PAIR = 'pair_00000000000000a1'
 const R_PAIR = 'pair_00000000000000b2'
 const GRANT = 'grant_00000000000000c3'
 
-describe('#1477 3b-3b-ii-b: B takes a request that came through a relay', () => {
-  it('passes its proofs under a confirmed receiver grant; refuses a broken proof, an unknown grant, another generation, another face and the switch off, as relay-hop alone', async () => {
+describe('#1477 3b-3b-ii-b: B passes the proofs of a request that came through a relay', () => {
+  it('passes its proofs under a confirmed receiver grant; refuses a broken proof, an unknown grant, another generation, a face the grant does not open and the switch off, as relay-hop alone', async () => {
     const alpha = await unreachableHost()
     const relay = await unreachableHost()
-    // A is in B's peers, as link-check asks before it reads a claim; R need not be.
-    const b = await bootNode({ name: 'B', session: 'relay-b', team: 'beta', sessionNodes: true, peers: [alpha.url], originClaimPinnedKeys: true })
+    const b = await bootNode({ name: 'B', session: 'relay-b', team: 'beta', sessionNodes: true, originClaimPinnedKeys: true })
     b.ctx.plugin(MockGuiConnection)
     try {
       const aKey = generateKeyPairSync('ed25519')
@@ -55,9 +55,9 @@ describe('#1477 3b-3b-ii-b: B takes a request that came through a relay', () => 
       expect(confirmed).toMatchObject({ ok: true })
       const card = await (await fetch(`${b.baseUrl}/.well-known/agent-card.json`)).json() as { capabilities?: Record<string, unknown> }
       expect(card.capabilities?.relayHop).toBe(true)
-      // #1477 3b-5 slice 3: B takes a pairing proposal through a relay; the link check through it comes with slice 5.
+      // #1477 3b-5 slices 3 and 5: B takes a pairing proposal and a link check through a relay.
       expect(card.capabilities?.relayPair).toBe(true)
-      expect(card.capabilities).not.toHaveProperty('relayCheck')
+      expect(card.capabilities?.relayCheck).toBe(true)
 
       const state = async () => await (await fetch(`${b.baseUrl}/__dsh_a2a/state`)).json() as Record<string, any>
       /** A's request as A signs it, and as R forwards it with its proof for the hop. */
@@ -89,14 +89,62 @@ describe('#1477 3b-3b-ii-b: B takes a request that came through a relay', () => 
         await relayed('/a2a/direct', 'relay-hop-4', { generation: 2 }),
       ]
       for (const refused of refusals) expect(JSON.parse(refused.body)).toMatchObject({ reason: 'relay-hop', delivered: false })
-      // Another face: only /a2a/direct takes a relayed request.
+      // A face the grant does not open: link-check takes a relayed request only under a grant open to `check`.
       expect((await relayed('/a2a/link-check', 'relay-hop-5')).status).toBe(404)
       // The switch off: the pinned path does not decide A's claim, and a relayed request never goes online.
       expect(await (await fetch(`${b.baseUrl}/__dsh_a2a/owner-settings`, { method: 'POST', headers: asOwner, body: JSON.stringify({ network: { originClaimPinnedKeys: false } }) })).json())
         .toMatchObject({ ok: true })
       expect(JSON.parse((await relayed('/a2a/direct', 'relay-hop-6')).body)).toMatchObject({ reason: 'relay-hop' })
       const after = await state()
-      expect([after.relayHopTaken, after.relayHopRefused]).toEqual([1, { 'bad-sig': 1, grant: 1, generation: 1, 'not-open': 1, unpinned: 1 }])
+      expect([after.relayHopTaken, after.relayHopRefused]).toEqual([1, { 'bad-sig': 1, grant: 1, generation: 1, scope: 1, unpinned: 1 }])
+      expect(alpha.cardReads).toEqual([])
+      expect(relay.cardReads).toEqual([])
+    } finally {
+      await b.dispose()
+      await alpha.close()
+      await relay.close()
+    }
+  })
+
+  it('answers a link check that came through a relay under a grant open to check: no key, its caller in no peer list, one way, and recorded (3b-5 slice 5)', async () => {
+    const alpha = await unreachableHost()
+    const relay = await unreachableHost()
+    // B keeps a key and lists no peer: the grant alone admits a check through the relay.
+    const b = await bootNode({ name: 'B', session: 'relay-b-check', team: 'beta', sessionNodes: true, originClaimPinnedKeys: true, apiKey: 'b-only' })
+    b.ctx.plugin(MockGuiConnection)
+    try {
+      const aKey = generateKeyPairSync('ed25519')
+      const rKey = generateKeyPairSync('ed25519')
+      const book = new PairedPeers(join(b.home, 'a2a', 'paired-peers.json'))
+      const review = { by: 'browser-owner' as const, at: new Date().toISOString(), basis: 'pairing-confirmation' as const }
+      for (const [id, name, host, key] of [[A_PAIR, 'alpha', alpha.url, aKey], [R_PAIR, 'relay', relay.url, rKey]] as const) {
+        expect(book.add({ id, name, baseUrl: host, team: name, publicKey: encodePublicKey(key.publicKey), audiences: [host], verifiedCallerUrls: [host], review }).ok).toBe(true)
+      }
+      const asOwner = { 'Content-Type': 'application/json', 'X-API-Key': 'b-only', ...mockGuiLogin() }
+      expect(await (await fetch(`${b.baseUrl}/__dsh_a2a/relay-grants`, {
+        method: 'POST', headers: asOwner,
+        body: JSON.stringify({ action: 'confirm', id: GRANT, role: 'receiver', generation: 1, relayPairId: R_PAIR, sourcePairId: A_PAIR, scope: ['check'],
+          notBefore: new Date(Date.now() - 60_000).toISOString(), expiresAt: new Date(Date.now() + 3_600_000).toISOString() }),
+      })).json()).toMatchObject({ ok: true })
+
+      // A asks both ways; R forwards it with its proof for the hop and no key.
+      const url = `${b.baseUrl}/a2a/link-check`
+      const body = JSON.stringify({ bilateral: true })
+      const signed = signOriginClaim({ url, method: 'POST', body }, { caller: 'alpha', callerUrl: alpha.url, privateKey: aKey.privateKey, unbound: false, now: Date.now() })
+      const proof = signRelayHop({ relayKeyId: R_PAIR, grantId: GRANT, generation: 1 }, { method: 'POST', url: '/a2a/link-check', rawHeaders: Object.entries(signed).flat() }, rKey.privateKey, Date.now())
+      if (!proof.ok) throw new Error(`the relay could not sign: ${proof.reason}`)
+      const res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', ...signed, ...proof.headers }, body })
+      const answer = await res.json() as Record<string, any>
+      expect(res.status, JSON.stringify(answer)).toBe(200)
+      expect(answer.you).toMatchObject({ caller: 'alpha', dialledHost: new URL(b.baseUrl).host })
+      expect(answer.you).not.toHaveProperty('inPeers')
+      // The way back through the relay comes with the sending half; until then the check is answered one way.
+      expect(answer).not.toHaveProperty('reverse')
+      const state = await (await fetch(`${b.baseUrl}/__dsh_a2a/state`, { headers: { 'X-API-Key': 'b-only' } })).json() as Record<string, any>
+      expect([state.relayHopTaken, state.relayCheckTaken, state.relayHopRefused]).toEqual([1, 1, {}])
+
+      // The same signed check without the relay's proof is a direct one: it needs the key B keeps, and A in B's peers.
+      expect((await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', ...signed }, body })).status).toBe(404)
       expect(alpha.cardReads).toEqual([])
       expect(relay.cardReads).toEqual([])
     } finally {

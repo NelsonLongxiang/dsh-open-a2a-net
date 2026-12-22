@@ -182,7 +182,7 @@ export interface AdminFaceDeps extends Pick<CanvasNotifyDeps, 'verifyOriginClaim
   /** #1477 3b-3a: results taken in on /a2a/relay-result. */
   readonly relayResultCounts?: Readonly<RelayResultCounts>
   /** #1477 3b-3b: requests through a relay taken on /a2a/direct, and refused by why. */
-  readonly relayHopCounts?: { readonly taken: number; readonly refused: Readonly<Partial<Record<string, number>>> }
+  readonly relayHopCounts?: { readonly taken: number; readonly checks: number; readonly refused: Readonly<Partial<Record<string, number>>> }
   /** #1477 L8 A: the last reconciliation list written since start when pinned keys went off (a2a/relay-rollback.json). */
   readonly relayRollback?: { readonly at: string; readonly tasks: number }
   /** #1477 3b-3b-ii-a: requests this host forwarded as the relay, and refused by why. */
@@ -654,6 +654,7 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
           relayResultLate: d.relayResultCounts?.late ?? 0,
           // #1477 3b-3b: requests through a relay taken here, and refused by why (the caller is told only `relay-hop`).
           relayHopTaken: d.relayHopCounts?.taken ?? 0,
+          relayCheckTaken: d.relayHopCounts?.checks ?? 0,
           relayHopRefused: { ...d.relayHopCounts?.refused },
           // #1477 L8 A: when pinned keys last went off since start, and how many relayed tasks were then still open.
           relayRollback: d.relayRollback ?? null,

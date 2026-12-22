@@ -25,7 +25,8 @@ function setup(over: Partial<NetDoctorFaceDeps> = {}) {
   registerNetDoctorFaces(webServer as never, deps)
   const call = async (path: string, init: { method?: string; headers?: Record<string, string>; body?: string; remote?: string } = {}) => {
     const pathname = path.split('?')[0]!
-    const req = Object.assign(Readable.from([Buffer.from(init.body ?? '{}')]), { url: path, method: init.method ?? 'POST', headers: { host: 'me.example:3', 'x-a2a-caller-url': 'http://b.example:1/', ...(init.headers ?? {}) }, socket: { remoteAddress: init.remote ?? '192.0.2.9' } })
+    const headers = { host: 'me.example:3', 'x-a2a-caller-url': 'http://b.example:1/', ...(init.headers ?? {}) }
+    const req = Object.assign(Readable.from([Buffer.from(init.body ?? '{}')]), { url: path, method: init.method ?? 'POST', headers, rawHeaders: Object.entries(headers).flat(), socket: { remoteAddress: init.remote ?? '192.0.2.9' } })
     let status = 0; let body = ''
     await new Promise<void>((resolve, reject) => {
       const done = (b: string) => { body = b; resolve() }
@@ -133,5 +134,46 @@ describe('#57 S3: POST /a2a/link-check checkCli authorization and bounds', () =>
     expect((await setup({ verifyOriginClaim: async () => ({ ok: true, caller: 'c', callerUrl: 'u', bound: true, bodyBound: true, cli: true }) as never, checkCli }).call('/a2a/link-check', { body })).status).toBe(404)
     expect((await setup({ peerKeyAdmits: async () => false, checkCli }).call('/a2a/link-check', { body })).status).toBe(404)
     expect(checkCli).not.toHaveBeenCalled()
+  })
+})
+
+describe('#1477 3b-5 slice 5: POST /a2a/link-check through a relay', () => {
+  /** What R forwards: A's signed request with R's proof for the hop, and no key. */
+  const hop = { 'x-a2a-relay-id': 'pair_00000000000000b2', 'x-a2a-relay-grant': 'grant_00000000000000c3' }
+  const relayedRequest = (body = '{}') => ({ headers: hop, body, remote: '192.0.2.40' })
+  const relayVerdict = { ok: true, caller: 'zone-a', callerUrl: 'http://a.example:1/', bound: true, bodyBound: true, relay: { grantId: 'grant_00000000000000c3', relayPairId: 'pair_00000000000000b2' } }
+
+  it('needs no key and no peer entry: the relayed claim under a grant open to check decides it; the answer leaves inPeers out and the check is recorded', async () => {
+    const relayedCheck = vi.fn()
+    const { call, calls } = setup({ keyPrecheck: () => false, peerConfigured: () => false, verifyOriginClaim: async (...args) => { calls.verify(...args); return relayVerdict as never }, relayedCheck })
+    const res = await call('/a2a/link-check', relayedRequest())
+    expect(res.status).toBe(200)
+    expect(res.body.you).toEqual({ caller: 'zone-a', callerUrl: 'http://a.example:1/', dialledHost: 'me.example:3', audienceMisses: [], pinnedCliHomes: [] })
+    expect(calls.verify).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ relay: 'check' }))
+    expect(calls.admits).not.toHaveBeenCalled()
+    expect(relayedCheck).toHaveBeenCalledWith('zone-a', relayVerdict.relay)
+  })
+
+  it('refuses with the same bare 404 when the relayed claim does not hold, or holds with no grant behind it', async () => {
+    const notFound = { status: 404, body: { ok: false, error: 'not found' } }
+    const relayedCheck = vi.fn()
+    expect(await setup({ verifyOriginClaim: async () => ({ ok: false, reason: 'relay-hop' }) as never, relayedCheck }).call('/a2a/link-check', relayedRequest())).toEqual(notFound)
+    const { relay: _gone, ...unrelayed } = relayVerdict
+    expect(await setup({ verifyOriginClaim: async () => unrelayed as never, relayedCheck }).call('/a2a/link-check', relayedRequest())).toEqual(notFound)
+    expect(relayedCheck).not.toHaveBeenCalled()
+  })
+
+  it('answers a relayed check one way until its way back goes through the relay too', async () => {
+    const linkCheck = vi.fn(async () => ({ status: 'ok' }))
+    const res = await setup({ verifyOriginClaim: async () => relayVerdict as never, linkCheck }).call('/a2a/link-check', relayedRequest(JSON.stringify({ bilateral: true })))
+    expect(res.status).toBe(200)
+    expect(res.body).not.toHaveProperty('reverse')
+    expect(linkCheck).not.toHaveBeenCalled()
+  })
+
+  it('a check with no relay header still needs its key and a peer entry, whatever its claim says', async () => {
+    const notFound = { status: 404, body: { ok: false, error: 'not found' } }
+    expect(await setup({ keyPrecheck: () => false, verifyOriginClaim: async () => relayVerdict as never }).call('/a2a/link-check')).toEqual(notFound)
+    expect(await setup({ peerConfigured: () => false, verifyOriginClaim: async () => relayVerdict as never }).call('/a2a/link-check')).toEqual(notFound)
   })
 })

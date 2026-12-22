@@ -37,6 +37,7 @@ import { AdmittedBookkeepingError, ADMITTED_BOOKKEEPING_NOTE } from '../admitted
 import { capacityRefusalOf, capacityRefusalNote, type CapacityRefusal } from '../task-delivery-capacity.ts'
 import { isRootOriginUrl, type OriginClaimVerdict } from '../origin-claim.ts'
 import { hasOriginClaimFields, completeInboundVerification, verifiedInboundAdmission, WIRE_ERROR_INBOUND_VERIFICATION } from '../inbound-verification.ts'
+import type { RelayGrantScope } from '../relay-grants.ts'
 import { carriesRelayHeader } from '../relay-hop.ts'
 import type { VerifiedUnadmittedInput } from '../verified-unadmitted.ts'
 import type { Config } from '../index.ts'
@@ -165,7 +166,7 @@ export interface WireDeps {
   readonly sessionNodes: Map<string, Agent>
   readonly joinedSessions: JoinedSessions
   readonly idempotencyStore: IdempotencyStore
-  readonly verifyOriginClaim: (req: IncomingMessage, options?: { readonly cli?: boolean; readonly rawBody?: Uint8Array; readonly relay?: boolean }) => Promise<OriginClaimResult>
+  readonly verifyOriginClaim: (req: IncomingMessage, options?: { readonly cli?: boolean; readonly rawBody?: Uint8Array; readonly relay?: RelayGrantScope }) => Promise<OriginClaimResult>
   readonly forwardDirect: (request: ForwardRequest) => Promise<A2aRouteResult>
   /** #282 S2: this host's canvas owner fingerprint. */
   readonly ownCanvasFingerprint: string
@@ -848,7 +849,7 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
           // The fully absent-envelope migration policy remains independent.
           const foreignCli = d.teamScope() && CLI_HANDLE_RE.test(caller) && cliDeposits.get(caller) === undefined
           const envelopePresent=hasOriginClaimFields(req)
-          const earlyClaim: OriginClaimResult = envelopePresent ? await completeInboundVerification(()=>verifyOriginClaim(req, { cli: true, rawBody, relay: true })) : {ok:false,reason:'absent'}
+          const earlyClaim: OriginClaimResult = envelopePresent ? await completeInboundVerification(()=>verifyOriginClaim(req, { cli: true, rawBody, relay: 'direct' })) : {ok:false,reason:'absent'}
           const memberClaim=/^[^/\s]+\/[0-9a-f]{8}(?:@[0-9a-f]{8})?$/.test(caller)||caller===config.team||caller.startsWith(config.team+'/')||canvasStore.list().some(name=>canvasStore.rawMembersOf(name).some(ref=>ref===caller||ref.startsWith(caller+'@')))||String(req.headers['x-a2a-caller']??'')===config.team
           const gate=verifiedInboundAdmission(earlyClaim,envelopePresent,memberClaim,key=>a2aCallerAdmission(caller,mailTeam,undefined,key))
           const refuseUnverified=(reason:string)=>{
