@@ -16,6 +16,14 @@ const PAIR_ID_RE = /^pair_[0-9a-f]{16}$/
 const FP8_RE = /^[0-9a-f]{8}$/
 const FP64_RE = /^[0-9a-f]{64}$/
 const GRANT_ID_RE = /^grant_[0-9a-f]{16}$/
+/** An invite's addresses as the host reads them: at most this many (src/pair-intake.ts), each this long at most (blueprintHttpUrl). */
+const INVITE_ADDRESSES_MAX = 8
+const INVITE_ADDRESS_CHARS_MAX = 200
+/** The line while an action runs; an answer that came for a route or invite the owner has since left gives way to the next. */
+const SUBMITTING = '正在提交…'
+const STALE_ANSWER = '路线或邀请已换，先前那次中继的应答不再显示'
+/** A peer's name or team as shown: the host keeps 128 characters of either. */
+const clip = (text: string): string => text.length > 128 ? `${text.slice(0, 128)}…` : text
 
 export interface HostPairOp {
   readonly op: string
@@ -69,8 +77,10 @@ export interface PendingRelayInfo {
  * it pinned for the relay; the page only reads it to show it.
  */
 export interface RelayOfferView {
-  /** The id of the grant this host to the peer, which a proposal under this offer names. */
+  /** The id of the grant this host to the peer; a proposal under this offer names it and its generation. */
   readonly grantId: string
+  /** The id of the grant the peer back to this host; a proposal names it and its generation too. */
+  readonly reverseId: string
   /** This host to the peer. */
   readonly grant: PendingRelayGrant
   /** The peer back to this host. */
@@ -84,7 +94,7 @@ export interface RelayOfferView {
 export interface RelayOffersView {
   readonly relayPairId: string
   readonly offers: readonly RelayOfferView[]
-  /** The peer's card as read through the relay, under the invite's fingerprint. */
+  /** The peer's card as read through the relay: its name, its team and the fingerprint of its key, which the page checks against the invite. */
   readonly peer: { readonly name: string; readonly team: string; readonly fingerprint: string }
 }
 
@@ -179,11 +189,12 @@ export function relayOffersOf(raw: unknown): RelayOffersView | undefined {
   if (!isRecord(raw) || typeof raw.relayPairId !== 'string' || !PAIR_ID_RE.test(raw.relayPairId) || !Array.isArray(raw.offers) || !isRecord(raw.peer)) return undefined
   // The card's name and team as the host reads them: any text, blank included (src/card.ts verifyCard checks the type).
   const { name, team, fingerprint } = raw.peer
-  if (typeof name !== 'string' || name.length > 256 || typeof team !== 'string' || team.length > 256 || typeof fingerprint !== 'string' || !FP64_RE.test(fingerprint)) return undefined
+  if (typeof name !== 'string' || typeof team !== 'string' || typeof fingerprint !== 'string' || !FP64_RE.test(fingerprint)) return undefined
   const offers: RelayOfferView[] = []
   for (const offer of raw.offers) {
-    if (!isRecord(offer) || !grantCell(offer.grant) || !GRANT_ID_RE.test(offer.grant[0]) || !grantCell(offer.reverse) || !safeHttpUrl(offer.sourceUrl) || !safeHttpUrl(offer.targetUrl)) return undefined
-    offers.push({ grantId: offer.grant[0], grant: termsOf(offer.grant), back: termsOf(offer.reverse), sourceUrl: offer.sourceUrl, targetUrl: offer.targetUrl })
+    if (!isRecord(offer) || !grantCell(offer.grant) || !GRANT_ID_RE.test(offer.grant[0]) || !grantCell(offer.reverse) || !GRANT_ID_RE.test(offer.reverse[0])
+      || !safeHttpUrl(offer.sourceUrl) || !safeHttpUrl(offer.targetUrl)) return undefined
+    offers.push({ grantId: offer.grant[0], reverseId: offer.reverse[0], grant: termsOf(offer.grant), back: termsOf(offer.reverse), sourceUrl: offer.sourceUrl, targetUrl: offer.targetUrl })
   }
   return { relayPairId: raw.relayPairId, offers, peer: { name, team, fingerprint } }
 }
@@ -328,8 +339,10 @@ export function issuedInviteOf(raw: unknown): IssuedHostInvite | undefined {
   if (typeof raw.nonce !== 'string' || raw.nonce.trim() === '' || raw.nonce.length > 128) return undefined
   if (typeof raw.fingerprint !== 'string' || !FP64_RE.test(raw.fingerprint)) return undefined
   if (typeof raw.expires !== 'number' || !Number.isSafeInteger(raw.expires) || raw.expires <= 0) return undefined
-  const addresses = Array.isArray(raw.addresses) ? raw.addresses.filter(safeHttpUrl) : []
-  if (addresses.length === 0) return undefined
+  // As the host reads them (src/faces/pair.ts normalizeAddresses): one entry it cannot take makes the whole invite unreadable.
+  if (!Array.isArray(raw.addresses) || !raw.addresses.every(address => safeHttpUrl(address) && address.length <= INVITE_ADDRESS_CHARS_MAX)) return undefined
+  const addresses = [...new Set(raw.addresses as string[])]
+  if (addresses.length === 0 || addresses.length > INVITE_ADDRESSES_MAX) return undefined
   return {
     v: raw.v,
     nonce: raw.nonce,
@@ -450,12 +463,20 @@ export function createHostPairingsPanel(deps: HostPairingsDeps): HostPairingsPan
     copyInviteBtn.hidden = !alive
   }
 
-  async function runAction(payload: Json, onOk: (body: Json) => void, refreshAfter = true): Promise<void> {
+  /** Send one action and show its answer; `stale` says the owner has since left what it was for. */
+  async function runAction(payload: Json, onOk: (body: Json) => void, refreshAfter = true, stale?: () => boolean): Promise<void> {
     if (busy) return
     busy = true
-    statusLine.textContent = '正在提交…'
+    statusLine.textContent = SUBMITTING
+    // Asked for what the owner has left since: nothing of the answer shows, and only the line saying the action runs gives way.
+    const left = (): boolean => {
+      if (stale?.() !== true) return false
+      if (statusLine.textContent === SUBMITTING) statusLine.textContent = STALE_ANSWER
+      return true
+    }
     try {
       const res = await deps.act(payload)
+      if (left()) return
       if (res.status >= 200 && res.status < 300 && res.body.ok === true) {
         onOk(res.body)
         if (refreshAfter) await refresh()
@@ -463,7 +484,7 @@ export function createHostPairingsPanel(deps: HostPairingsDeps): HostPairingsPan
         statusLine.textContent = formatRefusal(res.status, res.body)
       }
     } catch (error) {
-      statusLine.textContent = `请求失败：${error instanceof Error ? error.message : String(error)}`
+      if (!left()) statusLine.textContent = `请求失败：${error instanceof Error ? error.message : String(error)}`
     } finally {
       busy = false
       if (offersAgain) { offersAgain = false; readOffer() }
@@ -517,7 +538,7 @@ export function createHostPairingsPanel(deps: HostPairingsDeps): HostPairingsPan
   // The peer's invite, held in closure memory only (its nonce is a one-time credential) until a proposal with it is made.
   let peerInvite: IssuedHostInvite | undefined
   // The relay and invite the shown offer was read for: through a relay, the owner proposes having seen the offer (§8).
-  let shownOffer: { readonly relayPairId: string; readonly invite: IssuedHostInvite; readonly grantId: string } | undefined
+  let shownOffer: { readonly relayPairId: string; readonly offer: RelayOfferView } | undefined
 
   function forgetPeerInvite(): void {
     peerInvite = undefined
@@ -532,7 +553,8 @@ export function createHostPairingsPanel(deps: HostPairingsDeps): HostPairingsPan
       forgetPeerInvite()
       peerInviteLine.textContent = '对端邀请已过期，请对端属主重新签发'
     }
-    if (shownOffer !== undefined && (shownOffer.relayPairId !== routeSelect.value || shownOffer.invite !== peerInvite)) {
+    // Every new invite goes through forgetPeerInvite, which drops the offer shown with the last one.
+    if (shownOffer !== undefined && shownOffer.relayPairId !== routeSelect.value) {
       shownOffer = undefined
       offerBox.replaceChildren()
     }
@@ -560,11 +582,6 @@ export function createHostPairingsPanel(deps: HostPairingsDeps): HostPairingsPan
     if (invite === undefined || relayPairId === '') return
     if (busy) { offersAgain = true; return }
     void runAction({ action: 'relay-offers', invite, relayPairId }, body => {
-      // Asked for another route or invite: not shown; the relay chosen since, if any, is read when this action ends.
-      if (peerInvite !== invite || routeSelect.value !== relayPairId) {
-        statusLine.textContent = '路线或邀请已换，先前那次中继的应答不再显示'
-        return
-      }
       const view = relayOffersOf(body)
       const first = view?.offers[0]
       // What the page says of the card and the address, it checks itself against the invite.
@@ -572,14 +589,16 @@ export function createHostPairingsPanel(deps: HostPairingsDeps): HostPairingsPan
         statusLine.textContent = '中继的要约格式异常，未显示'
         return
       }
-      shownOffer = { relayPairId, invite, grantId: first.grantId }
+      shownOffer = { relayPairId, offer: first }
       offerBox.replaceChildren(
         el('div', 'wb-host-pair-offer', `中继配对：${relayPairId} · 本机到对端：${grantText(first.grant)} · 对端到本机：${grantText(first.back)} · 中继认得的本机地址：${first.sourceUrl} · 对端地址：${first.targetUrl}`),
-        el('div', 'wb-host-pair-meta', `对端名片（经中继读到，公钥指纹与邀请相符）：${view.peer.name.trim() === '' ? '（未命名）' : view.peer.name}（${view.peer.team.trim() === '' ? '—' : view.peer.team}）`),
+        el('div', 'wb-host-pair-meta', `对端名片（经中继读到，公钥指纹与邀请相符）：${view.peer.name.trim() === '' ? '（未命名）' : clip(view.peer.name)}（${view.peer.team.trim() === '' ? '—' : clip(view.peer.team)}）`),
         ...(view.offers.length > 1 ? [el('div', 'wb-sa-hint', `中继给了 ${String(view.offers.length)} 条要约，提出时用上面这一条`)] : []),
       )
       statusLine.textContent = '已读到中继的要约，核对后选依据再提出'
-    }, false)
+      // Asked for another route or invite meanwhile: neither this answer nor a refusal shows; the relay chosen since is read
+      // when this action ends.
+    }, false, () => peerInvite !== invite || routeSelect.value !== relayPairId)
   }
 
   readInviteBtn.addEventListener('click', () => {
@@ -627,7 +646,8 @@ export function createHostPairingsPanel(deps: HostPairingsDeps): HostPairingsPan
     }
     const note = proposeNote.value.trim()
     // A refusal keeps the invite: proposing again sends the same proposal through the same grant (§6).
-    void runAction({ action: 'propose', invite, relayPairId, grantId: shownOffer.grantId, basis: proposeBasis.value, ...(note !== '' ? { note } : {}) }, body => {
+    void runAction({ action: 'propose', invite, relayPairId, grantId: shownOffer.offer.grantId, generation: Number(shownOffer.offer.grant.generation),
+      reverseId: shownOffer.offer.reverseId, reverseGeneration: Number(shownOffer.offer.back.generation), basis: proposeBasis.value, ...(note !== '' ? { note } : {}) }, body => {
       forgetPeerInvite()
       statusLine.textContent = `已经中继提出配对 ${pairIdOf(body)}：${body.peerState === 'paired' ? '对端已接受' : '对端待接受'}`
     })

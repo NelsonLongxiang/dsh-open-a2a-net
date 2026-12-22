@@ -109,22 +109,22 @@ describe('#838 S2e host pairings panel', () => {
     })
     expect(safeInviteSummaryOf('bad')).toBeUndefined()
 
-    expect(issuedInviteOf({
-      v: 1,
-      nonce: 'nonce-abc',
-      code: 'DROP-ME',
-      apiKey: 'DROP-ME',
-      fingerprint: FP64_OWN,
-      addresses: ['http://10.0.0.1:3080', 'http://u:p@10.0.0.1:3080'],
-      expires: Date.parse('2026-12-14T12:15:00.000Z'),
-    })).toEqual({
+    // Read as the host reads it (src/faces/pair.ts normalizeAddresses): one to eight distinct addresses of at most 200
+    // characters; one it cannot take makes the whole invite unreadable.
+    const issued = { v: 1, nonce: 'nonce-abc', code: 'DROP-ME', apiKey: 'DROP-ME', fingerprint: FP64_OWN, expires: Date.parse('2026-12-14T12:15:00.000Z') }
+    const longest = `http://10.0.0.1:3080/${'a'.repeat(179)}`
+    const eight = Array.from({ length: 8 }, (_, i) => `http://10.0.0.${String(i + 1)}:3080`)
+    expect(issuedInviteOf({ ...issued, addresses: ['http://10.0.0.1:3080', 'http://10.0.0.1:3080', longest] })).toEqual({
       v: 1,
       nonce: 'nonce-abc',
       fingerprint: FP64_OWN,
-      addresses: ['http://10.0.0.1:3080'],
+      addresses: ['http://10.0.0.1:3080', longest],
       expires: Date.parse('2026-12-14T12:15:00.000Z'),
     })
-    expect(issuedInviteOf({ v: 1, fingerprint: FP64_OWN, addresses: [], expires: Date.parse('2026-12-14T12:15:00.000Z') })).toBeUndefined()
+    expect(issuedInviteOf({ ...issued, addresses: eight })?.addresses).toEqual(eight)
+    for (const addresses of [[], ['http://10.0.0.1:3080', 'http://u:p@10.0.0.1:3080'], [`${longest}a`], [...eight, 'http://10.0.0.9:3080'], 'http://10.0.0.1:3080']) {
+      expect(issuedInviteOf({ ...issued, addresses }), JSON.stringify(addresses)).toBeUndefined()
+    }
   })
 
   it('renders both empty-state messages when pending and paired lists are both empty', async () => {
@@ -191,7 +191,10 @@ describe('#838 S2e host pairings panel', () => {
               privateKey: 'PRIV-KEY-6666',
               token: 'BEARER-TOKEN-5555',
               fingerprint: FP64_OWN,
-              addresses: ['http://10.0.0.1:3080', 'http://u:LEAKPASS@10.0.0.1:3080'],
+              // An address with a password makes the whole invite unreadable (the parser test above); here it rides in a
+              // field the allowlist drops.
+              proxy: 'http://u:LEAKPASS@10.0.0.1:3080',
+              addresses: ['http://10.0.0.1:3080'],
               expires: inviteExp,
             },
           },
@@ -396,7 +399,7 @@ describe('#1477 3b-5 slice 4: the owner proposes to a peer with the invite its o
     expect(relayOffersOf(OFFERS)).toEqual({
       relayPairId: RELAY, peer: { name: `peer-host${XSS}`, team: 'peer', fingerprint: FP64_PEER },
       offers: [{
-        grantId: 'grant_00000000000000c3',
+        grantId: 'grant_00000000000000c3', reverseId: 'grant_00000000000000d4',
         grant: { scope: ['direct', 'pair'], notBefore: period[0], expiresAt: period[1], generation: '1' },
         back: { scope: ['direct'], notBefore: period[0], expiresAt: '2027-01-10T00:00:00.000Z', generation: '2' },
         sourceUrl: 'http://10.0.0.1:3080', targetUrl: 'http://10.0.0.2:3080',
@@ -408,9 +411,12 @@ describe('#1477 3b-5 slice 4: the owner proposes to a peer with the invite its o
       { ...OFFERS, offers: [{ ...OFFER, targetUrl: 'javascript:alert(1)' }] }, { ...OFFERS, offers: [{ ...OFFER, sourceUrl: 'http://u:p@10.0.0.1:3080' }] },
       { ...OFFERS, peer: { ...OFFERS.peer, fingerprint: 'beef' } }, { ...OFFERS, offers: [{ ...OFFER, grant: ['g1', ...OFFER.grant.slice(1)] }] },
       { ...OFFERS, offers: [{ ...OFFER, grant: [OFFER.grant[0], '01', ...OFFER.grant.slice(2)] }] }, { ...OFFERS, offers: [{ ...OFFER, reverse: [OFFER.reverse[0], 'two', ...OFFER.reverse.slice(2)] }] },
+      { ...OFFERS, offers: [{ ...OFFER, reverse: ['g2', ...OFFER.reverse.slice(1)] }] },
     ]) expect(relayOffersOf(bad)).toBeUndefined()
     // A card's blank name or team is a card's still, as the host reads it.
     expect(relayOffersOf({ ...OFFERS, peer: { ...OFFERS.peer, name: '', team: ' ' } })?.peer).toEqual({ name: '', team: ' ', fingerprint: FP64_PEER })
+    // Of any length too: the page cuts what it shows.
+    expect(relayOffersOf({ ...OFFERS, peer: { ...OFFERS.peer, name: 'n'.repeat(300) } })?.peer.name).toHaveLength(300)
   })
 
   it('holds the peer\'s invite in memory only, proposes directly with it, and forgets it once spent or expired', async () => {
@@ -474,7 +480,8 @@ describe('#1477 3b-5 slice 4: the owner proposes to a peer with the invite its o
     m.panel.root.querySelector<HTMLInputElement>('.wb-host-pair-propose-relay .wb-host-pair-note')!.value = '  电话核对  '
     await m.propose()
     // The proposal names the grant of the offer shown, the one the owner agreed to.
-    expect(act.mock.calls[1]).toEqual([{ action: 'propose', invite: PEER_INVITE, relayPairId: RELAY, grantId: 'grant_00000000000000c3', basis: 'offline', note: '电话核对' }])
+    // The two grants of the offer shown, at the generations shown.
+    expect(act.mock.calls[1]).toEqual([{ action: 'propose', invite: PEER_INVITE, relayPairId: RELAY, grantId: 'grant_00000000000000c3', generation: 1, reverseId: 'grant_00000000000000d4', reverseGeneration: 2, basis: 'offline', note: '电话核对' }])
     expect(m.status()).toBe('已经中继提出配对 pair_0000000000000002：对端待接受')
     expect(offer.textContent).toBe('')
     expect(m.panel.root.querySelector<HTMLInputElement>('.wb-host-pair-propose-relay .wb-host-pair-note')!.value).toBe('')
@@ -522,7 +529,7 @@ describe('#1477 3b-5 slice 4: the owner proposes to a peer with the invite its o
     proposed = { status: 200, body: { ok: true, pairId: 'pair_0000000000000003', state: 'proposed', peerState: 'paired' } }
     await m.propose()
     expect(act.mock.calls[6]).toEqual(act.mock.calls[5])
-    expect(act.mock.calls[6]).toEqual([{ action: 'propose', invite: PEER_INVITE, relayPairId: RELAY, grantId: 'grant_00000000000000c3', basis: 'peer-host-ui' }])
+    expect(act.mock.calls[6]).toEqual([{ action: 'propose', invite: PEER_INVITE, relayPairId: RELAY, grantId: 'grant_00000000000000c3', generation: 1, reverseId: 'grant_00000000000000d4', reverseGeneration: 2, basis: 'peer-host-ui' }])
     expect(m.status()).toBe('已经中继提出配对 pair_0000000000000003：对端已接受')
   })
 
@@ -586,5 +593,40 @@ describe('#1477 3b-5 slice 4: the owner proposes to a peer with the invite its o
     expect(m.route.selectedIndex).toBe(0)
     expect(offerText()).toBe('')
     expect(m.panel.root.querySelector<HTMLElement>('.wb-host-pair-propose-relay')!.hidden).toBe(true)
+  })
+
+  it('shows no refusal or failure that came for a route or invite the owner has left, and keeps what the page said since', async () => {
+    const held: Array<{ readonly resolve: (answer: Answer) => void; readonly reject: (error: Error) => void }> = []
+    const act = vi.fn(async (): Promise<Answer> => await new Promise<Answer>((resolve, reject) => { held.push({ resolve, reject }) }))
+    const m = await mount(act)
+    await m.paste(JSON.stringify(PEER_INVITE))
+    // Left for the direct route while the relay was asked: neither its refusal nor a failure shows.
+    await m.choose(RELAY)
+    await m.choose('')
+    held.shift()!.resolve({ status: 409, body: { ok: false, code: 'no-offer', error: 'no offer', next: 'read its offers again' } })
+    await flush(); await flush()
+    expect(m.status()).toBe('路线或邀请已换，先前那次中继的应答不再显示')
+    await m.choose(RELAY)
+    await m.choose('')
+    held.shift()!.reject(new Error('network down'))
+    await flush(); await flush()
+    expect(m.status()).toBe('路线或邀请已换，先前那次中继的应答不再显示')
+    // An unreadable paste meanwhile: what the page said of it stays.
+    await m.choose(RELAY)
+    await m.paste('not json')
+    held.shift()!.resolve({ status: 502, body: { ok: false, code: 'relay-refused', error: 'refused', next: 'ask the relay owner' } })
+    await flush(); await flush()
+    expect(m.status()).toBe('读不出对端邀请：请粘贴对端属主给的整段一次性邀请（未过期）')
+    expect(act).toHaveBeenCalledTimes(3)
+  })
+
+  it('shows a long card name cut, as the host keeps 128 characters of it', async () => {
+    const act = vi.fn(async (body: Record<string, unknown>): Promise<Answer> => ({ status: 200, body: { ...OFFERS, relayPairId: body.relayPairId, peer: { ...OFFERS.peer, name: 'n'.repeat(300) } } }))
+    const m = await mount(act)
+    await m.paste(JSON.stringify(PEER_INVITE))
+    await m.choose(RELAY)
+    const shown = m.panel.root.querySelector('.wb-host-pair-propose-offer')?.textContent ?? ''
+    expect(shown).toContain(`${'n'.repeat(128)}…`)
+    expect(shown).not.toContain('n'.repeat(129))
   })
 })

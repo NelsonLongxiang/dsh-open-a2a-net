@@ -172,11 +172,11 @@ export function pairRefusalNext(code: string): string {
     case 'key-mismatch':
       return 'the card fetched from targetUrl, or handed back by the relay, does not match the invite\'s full public-key fingerprint; obtain a fresh invite from the intended host'
     case 'peer-refused':
-      return 'the peer rejected the pairing proposal (invite expired/used, rate limit, pending cap, or card mismatch); issue a fresh invite on the peer and retry; through a relay, the 404 may be the relay\'s own refusal too, which its log names'
+      return 'the peer rejected the pairing proposal (invite expired/used, rate limit, pending cap, or card mismatch); issue a fresh invite on the peer and retry; through a relay, the 404 may be the relay\'s own refusal too: ask the relay\'s owner, whose log names it'
     case 'id':
       return 'pass a valid pairId (pair_<16 hex>)'
     case 'grant':
-      return 'pass grantId: the id of the grant the offer the owner agreed to opens with (the first cell of its grant, as relay-offers lists it)'
+      return 'pass grantId, generation, reverseId and reverseGeneration: the ids and generations of the two grants of the offer the owner agreed to, as relay-offers lists them (the first two cells of its grant and of its reverse; a generation as a whole number)'
     case 'unknown':
       return 'run GET /__dsh_a2a/pair to list current pending proposals and paired peers, then retry with a valid id'
     case 'wrong-host':
@@ -195,7 +195,7 @@ export function pairRefusalNext(code: string): string {
     case 'write-failed':
       return 'check home config and <dsh-home>/a2a/ file permissions and disk space, then retry'
     case 'rate-limited':
-      return 'wait a minute before sending another pairing proposal from this address'
+      return 'wait a minute before sending another pairing proposal, or reading a relay\'s offers again, from this address'
     case 'auto-admit-disabled':
       return 'enable pairReceiverAutoAdmit in host config to allow receiver-side auto-admission on accept, or omit admit'
     case 'admit':
@@ -235,13 +235,13 @@ export function pairRefusalNext(code: string): string {
     case 'relay-answer':
       return 'the relay\'s answer, or the card it handed back, could not be read; check that the relay runs a version that offers first contact through a relay, then retry'
     case 'no-offer':
-      return 'the relay offers no grant pair for this invite, or not the one given: read its offers again (relay-offers) and propose under one it shows; when it shows none, its owner approves the pair of this host and the peer with approve-pair and the pair face, and the peer\'s address the relay holds must be one the invite lists; a grant id this host already holds is not offered again; a proposal that went out with this invite goes only under its first grant until the invite ends, so when the relay no longer offers that grant, propose with a fresh invite from the peer\'s owner'
+      return 'the relay offers no grant pair for this invite, or not the one given: read its offers again (relay-offers) and propose under one it shows, once the owner has looked at it (a grant the relay\'s owner changed keeps its id under another generation); when it shows none, its owner approves the pair of this host and the peer with approve-pair and the pair face, and the peer\'s address the relay holds must be one the invite lists; a grant id this host already holds is not offered again; a proposal that went out with this invite goes only under its first grant until the invite ends, so when the relay no longer offers that grant, propose with a fresh invite from the peer\'s owner'
     case 'peer-unsupported':
       return 'the peer does not take a pairing proposal through a relay yet (its card does not declare relayPair); upgrade the peer, or pair directly'
     case 'receipt':
       return 'the answer through the relay is not the peer\'s signed receipt for this proposal, so nothing was written; propose again with the same invite, which sends the same proposal through the same grant'
     case 'own-card':
-      return 'this host publishes no signed card yet (announce is off, or its web server has not started); reading a relay\'s offers and proposing through a relay both need it, so turn announce on, then try again'
+      return 'this host publishes no signed card yet (announce is off, or its web server has not started); reading a relay\'s offers and proposing through a relay both need it, so turn announce on and restart the host, then try again'
     case 'card-too-large':
       return 'this host\'s card and the blueprint exceed the 32 KiB a pairing proposal may carry; remove zone records from this host, then propose again'
     case 'link-check-unavailable':
@@ -750,20 +750,28 @@ export function registerPairFaces(webServer: WebServer, d: PairFaceDeps): void {
     for (const [id, kept] of relayProposals) if (kept.expires <= ts) relayProposals.delete(id)
     const given = basisInput(body)
     if (!given.ok) { refuseControl(res, 400, given.code, given.error); return }
-    // The owner agrees to the offer it was shown (§8): the proposal names that offer's grant and goes under it only.
+    // The owner agrees to the offer it was shown (§8): the proposal names both its grants with their generations and goes
+    // under that offer only. A grant the relay's owner changed since keeps its id, under another generation and terms.
     const grantId = typeof body.grantId === 'string' ? body.grantId : ''
-    if (!GRANT_ID.test(grantId)) { refuseControl(res, 400, 'grant', 'grantId must name the grant of the offer the owner agreed to (grant_<16 hex>)'); return }
+    const reverseId = typeof body.reverseId === 'string' ? body.reverseId : ''
+    const generation = (value: unknown): string | undefined => Number.isSafeInteger(value) && (value as number) >= 1 ? String(value) : undefined
+    const shown = { grant: generation(body.generation), reverse: generation(body.reverseGeneration) }
+    if (!GRANT_ID.test(grantId) || !GRANT_ID.test(reverseId) || shown.grant === undefined || shown.reverse === undefined) {
+      refuseControl(res, 400, 'grant', 'grantId, generation, reverseId and reverseGeneration must name the two grants of the offer the owner agreed to (grant_<16 hex>, a whole number from 1)')
+      return
+    }
     const contact = await relayContact(body.relayPairId, invite)
     if (!contact.ok) { refuseControl(res, contact.status, contact.code, contact.error); return }
     const { relay, card, own } = contact
     const inviteId = inviteIdOf(invite.nonce)
     const kept = relayProposals.get(inviteId)
     // A kept proposal goes again under its own grant only (§6).
-    const offer = kept !== undefined && kept.grantId !== grantId ? undefined : contact.offers.find(fits => fits.fields.grant[0] === grantId)
+    const offer = kept !== undefined && kept.grantId !== grantId ? undefined : contact.offers.find(fits =>
+      fits.fields.grant[0] === grantId && fits.fields.grant[1] === shown.grant && fits.fields.reverse[0] === reverseId && fits.fields.reverse[1] === shown.reverse)
     if (offer === undefined) {
       refuseControl(res, 409, 'no-offer', kept !== undefined && kept.grantId !== grantId
         ? `this invite's proposal went out under ${kept.grantId}, not ${grantId}`
-        : `relay ${relay.id} does not offer ${grantId} for this invite`)
+        : `relay ${relay.id} does not offer ${grantId} at generation ${shown.grant} with ${reverseId} at generation ${shown.reverse} for this invite`)
       return
     }
     const targetUrl = offer.fields.targetUrl
@@ -920,7 +928,8 @@ export function registerPairFaces(webServer: WebServer, d: PairFaceDeps): void {
           if (!contact.ok) { refuseControl(res, contact.status, contact.code, contact.error); return }
           sendJson(res, 200, {
             ok: true, relayPairId: contact.relay.id, offers: contact.offers.map(offer => offer.fields),
-            peer: { team: contact.card.team, name: contact.card.name, fingerprint: invite.fingerprint },
+            // The card's own key, which the page checks against the invite once more (§8).
+            peer: { team: contact.card.team, name: contact.card.name, fingerprint: hostKeyFingerprint(contact.card.publicKey) ?? '' },
           }, { 'Cache-Control': 'no-store' })
           return
         }
