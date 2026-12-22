@@ -278,14 +278,14 @@ review: {
 ## 10. 双向体检经 R
 
 - `POST /a2a/relay/<grantId>/check` 转到 B 的 `/a2a/link-check`，作用面 `check`；R 先核 B 的名片声明 `relayCheck`（第 2 节）。其余与 `direct` 同法，正文上限是 B 的体检入口的 4 KiB（`LINK_CHECK_BODY_MAX`），不带要约。
-- 发起一侧（第 5b 片）：本机对对端有含 `check` 的 sender 授权时，体检经 R 走这个入口（`src/index.ts` 的 `linkCheckPeer`，`relayRouteFor` 按作用面 `check` 取路），没有就照旧直连配对行的 `baseUrl`。配对面的 `link-check` 动作、体检页的 `?peer=` 和 B 的回程都经它。经中继不带 `X-API-Key`（R 凭 A 的签名收，B 凭授权收）；直连时本机自己的钥匙只给本机对端列表里的主机，经中继得来的配对不在列表里，只带它的链路钥匙，没有就不带（#1618 评审），时限是中继发送的 20 秒。R 回 409 读作 `unsupported`（R 手上或取到的 B 的名片不声明 `relayCheck`，读不到名片也在内，见 [1477-relay-forward.md](1477-relay-forward.md) 第 7 条；说明里两种都写），回 502 读作 `unreachable`；别的拒绝读作 `refused`，并注明可能是 R 拒的，也可能是 B 拒的。
+- 发起一侧（第 5b 片）：本机对对端有含 `check` 的 sender 授权时，体检经 R 走这个入口（`src/index.ts` 的 `linkCheckPeer`，`relayRouteFor` 按作用面 `check` 取路），没有就照旧直连配对行的 `baseUrl`。配对面的 `link-check` 动作、体检页的 `?peer=` 和 B 的回程都经它。经中继不带 `X-API-Key`（R 凭 A 的签名收，B 凭授权收），时限是中继发送的 20 秒；直连时本机自己的钥匙只给本机对端列表里的主机，经中继得来的配对不在列表里，只带它的链路钥匙，没有就不带（#1618 评审）。R 回 409 读作 `unsupported`（R 手上或取到的 B 的名片不声明 `relayCheck`，读不到名片也在内，见 [1477-relay-forward.md](1477-relay-forward.md) 第 7 条；说明里两种都写），回 502 读作 `unreachable`；别的拒绝读作 `refused`，并注明可能是 R 拒的，也可能是 B 拒的。
 - B 的体检入口收经中继的请求，核对与 `direct` 相同：本跳、receiver 记录、A 走钉选的签名。经中继时：
   - 不要 `X-API-Key`；
   - 调用方不必在 `config.peers` 里。今天的入口要求 `x-a2a-caller-url` 是本机的对端（`src/faces/net-doctor.ts` 的 `peerConfigured`），经中继改由授权和 receiver 记录把关；
   - 报告里的 `you.dialledHost` 是 R 拨 B 用的地址，不是 A 拨的；`you.inPeers` 今天写死为 `true`，经中继时不写这一项。
 - `bilateral` 时，B 的回程与 B 发起的体检同路（`src/faces/net-doctor.ts` 的 `d.linkCheck`，第 5b 片）：B 有对 A 含 `check` 的 sender 授权就经 R，走 B→A 那条授权：`POST /a2a/relay/<B→A grantId>/check`；没有就直连 `claim.callerUrl`。回程不带 `bilateral`，所以不递归（C-min）；今天直连的回程本来就不带，经中继照旧。
 - 报告每一腿写 `via: 'relay'`，带本机与 R 那条配对的号和授权号（`relay: { relayPairId, grantId }`），或者写 `via: 'direct'`。回程那一腿是 B 写的，A 只收这两个值，号的格式不对就不收 `relay`，也不写 `via`。
-- 经 R 带回的报告是 R 转来的话：页面在 `via` 为 `relay` 的那一腿后标「经中继转述」（第 5c 片）。双向通不通，以两端各自的本机记录为准：每端在收到对端经 R 的体检、本跳和签名都验过时记一笔（日志一行，`/__dsh_a2a/state` 的 `relayCheckTaken`；体检入口随第 5a 片记，A 收到 B 经 R 的回程随第 5b 片）。3b-6 验收取这两笔记录。
+- 经 R 带回的报告是 R 转来的话：页面在 `via` 为 `relay` 的那一腿后标「经中继转述」（第 5c 片）。标记跟着每一腿自己的 `via`，说的是这一腿怎么走；A 经 R 发起时，回程那一腿的报告也在 B 经 R 带回的答复里，看发起那一腿的标记（#1621 评审）。双向通不通，以两端各自的本机记录为准：每端在收到对端经 R 的体检、本跳和签名都验过时记一笔（日志一行，`/__dsh_a2a/state` 的 `relayCheckTaken`；体检入口随第 5a 片记，A 收到 B 经 R 的回程随第 5b 片）。3b-6 验收取这两笔记录。
 
 ## 11. 幂等登记（3b-4 的规则）
 
@@ -338,6 +338,7 @@ review: {
    - 5c（页面与接受）：经中继的那一腿标「经中继转述」；接受经中继的待定项时 `verifyLink` 照常体检，页面也带上它。
 6. 经 R 可达的配对对端进候选池：
    - 读对端名片改在一处：`src/index.ts` 的 `fetchPeerCard`（目录经 `cachedCardFetch` 也落到它）。本机对这个地址有经中继的路（`relayRouteFor`），就经 R 读（第 4.1 节），读到的公钥要等于配对行钉的那把，不等就当读不到；没有路照今天直连。经它读名片的各处因此都读得到只经 R 可达的对端；不经它的直连读名片，这一片逐个列出，改走它或写进已知限制；
+   - 不经它的直连读名片（第 6 片逐个核过）：直接配对（#838）提出时读目标的名片、收件时读提出方的名片，直接配对本来就直连；经中继的首次接触经 R 读 B 的名片（第 4.1 节），A 的名片随经中继的提出交给 B（第 5 节）。其余都是 CLI 名片（`/a2a/cli/<handle>`）：回执回送与在线核对、体检里核调用方 CLI 的家、画布准入、请求恢复。R 的名片入口只给主机名片，家在只经 R 可达的主机上的 CLI 客户端因此读不到，记为已知限制，3b-6 之后再做；
    - 目录的来源：`resolutionPeers()` 在 `config.peers` 的种子和委托之外，加上本机配对账本里有效、复核过、`relayRouteFor` 有路的配对行。配对行是属主确认的，与种子同属「属主连上的主机」（#282 S4 的口径），可以绑团队名；
    - 测试：A、B 互相连不上，只配了经 R 的授权；A 发一条消息到 B 上的团队，收齐回执；B→A 同理；
    - 仍是已知限制，3b-6 之后再做：请求恢复要直连 B 的 `/a2a/direct`，回执外发箱结果不明时的查询要直连 B 的 `/a2a/query`，B 只经 R 可达时照 [1477-relay-send.md](1477-relay-send.md) §6 停下或记结果不明。#1477 终点第 7 项要的是实发一条消息并收齐回执，不靠这两条。

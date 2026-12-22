@@ -110,17 +110,17 @@ export function offersForInvite(offers: readonly RelayContactOffer[], input: {
 }
 
 /**
- * B's card as R reads it (§4.1), held to the invite: a card whose self-signature verifies, under the key the invite names.
- * R may hand back any card; the invite's fingerprint, which A's owner got from B by a way independent of R, is the anchor.
+ * A host's card as R reads it under one of this host's grants (§4.1): a card whose self-signature verifies, under a key
+ * this host already holds for that host. R may hand back any card; the key is the anchor.
  * @param relay this host's pairing with R
- * @param offer the offer this host proposes under; its grant names the card's host as the target
- * @param invite the invite B's owner issued
+ * @param grantId the grant whose target's card R reads
+ * @param holds whether a card's key is the one this host holds for its target
+ * @param other what to log when it is not
  * @param d how to reach R, sign for it, and the clock
- * @returns B's verified card, or why there is none
+ * @returns the verified card, or why there is none
  */
-export async function relayCardFrom(relay: PairedPeer, offer: RelayContactOffer, invite: Pick<PairInvite, 'fingerprint'>, d: RelayContactDeps): Promise<{ readonly ok: true; readonly card: A2aPeerCard } | RelayContactRefused> {
+async function relayCardUnder(relay: PairedPeer, grantId: string, holds: (publicKey: string) => boolean, other: string, d: RelayContactDeps): Promise<{ readonly ok: true; readonly card: A2aPeerCard } | RelayContactRefused> {
   if (!usable(relay)) return refuse('relay-pairing')
-  const grantId = offer.fields.grant[0]
   if (!GRANT_ID.test(grantId)) return refuse('answer', 'grant id')
   const got = await getFromRelay(relay, `${RELAY_FORWARD_PATH}/${grantId}/card`, d)
   if ('ok' in got) return got
@@ -130,6 +130,32 @@ export async function relayCardFrom(relay: PairedPeer, offer: RelayContactOffer,
   if (got.status !== 200) return refuse('answer', `HTTP ${String(got.status)}`)
   const card = verifyCard(got.json, d.now())
   if (!card.ok) return refuse('answer', `card ${card.reason}`)
-  if (!inviteMatchesKey(invite, card.card.publicKey)) return refuse('card', 'the card\'s key is not the invite\'s')
+  if (!holds(card.card.publicKey)) return refuse('card', other)
   return { ok: true, card: card.card }
+}
+
+/**
+ * B's card as R reads it (§4.1), held to the invite: the invite's fingerprint, which A's owner got from B by a way
+ * independent of R, is the anchor.
+ * @param relay this host's pairing with R
+ * @param offer the offer this host proposes under; its grant names the card's host as the target
+ * @param invite the invite B's owner issued
+ * @param d how to reach R, sign for it, and the clock
+ * @returns B's verified card, or why there is none
+ */
+export async function relayCardFrom(relay: PairedPeer, offer: RelayContactOffer, invite: Pick<PairInvite, 'fingerprint'>, d: RelayContactDeps): Promise<{ readonly ok: true; readonly card: A2aPeerCard } | RelayContactRefused> {
+  return relayCardUnder(relay, offer.fields.grant[0], key => inviteMatchesKey(invite, key), 'the card\'s key is not the invite\'s', d)
+}
+
+/**
+ * #1477 3b-5 slice 6 (§13 item 6): a paired host's card as R reads it, held to the key this host pinned for it at
+ * pairing. A card under another key is no card.
+ * @param relay this host's pairing with R
+ * @param grantId this host's sender grant to the paired host
+ * @param pinnedKey the paired host's key as this host pinned it
+ * @param d how to reach R, sign for it, and the clock
+ * @returns the paired host's verified card, or why there is none
+ */
+export async function relayCardPinned(relay: PairedPeer, grantId: string, pinnedKey: string, d: RelayContactDeps): Promise<{ readonly ok: true; readonly card: A2aPeerCard } | RelayContactRefused> {
+  return relayCardUnder(relay, grantId, key => key === pinnedKey, 'the card\'s key is not the one pinned at pairing', d)
 }

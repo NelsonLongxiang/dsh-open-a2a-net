@@ -6,7 +6,7 @@
 import { createPrivateKey, createPublicKey, type KeyObject } from 'node:crypto'
 import { describe, expect, it } from 'vitest'
 import { encodePublicKey, signCard } from '../../src/card.ts'
-import { offersForInvite, relayCardFrom, relayOffersFrom, type RelayContactDeps, type RelayContactOffer } from '../../src/faces/relay-contact.ts'
+import { offersForInvite, relayCardFrom, relayCardPinned, relayOffersFrom, type RelayContactDeps, type RelayContactOffer } from '../../src/faces/relay-contact.ts'
 import { hostKeyFingerprint } from '../../src/pair-intake.ts'
 import type { PairedPeer } from '../../src/paired-peers.ts'
 import { signRelayOffer, type RelayOfferFields } from '../../src/relay-offer.ts'
@@ -124,5 +124,28 @@ describe('#1477 3b-5 slice 4: A reads R\'s offers and B\'s card through R', () =
     expect(await relayCardFrom(relayRow(), offer, INVITE, at(json(429, { ok: false })).deps)).toEqual({ ok: false, reason: 'busy' })
     expect(await relayCardFrom(relayRow(), offer, INVITE, at(json(502, { ok: false, code: 'relay-unreachable' })).deps)).toMatchObject({ ok: false, reason: 'unreachable' })
     expect(await relayCardFrom(relayRow(), offer, INVITE, at(json(500, {})).deps)).toEqual({ ok: false, reason: 'answer', detail: 'HTTP 500' })
+  })
+})
+
+describe('#1477 3b-5 slice 6: a paired host\'s card through R, held to the key pinned at pairing', () => {
+  it('hands back the card when its key is the pinned one; another key, a card that does not verify, R\'s refusals, a malformed grant id and a pairing with R not in force or not reviewed are refused', async () => {
+    const cardOf = (key: KeyObject, over: Record<string, unknown> = {}) => ({ ...signCard({ name: 'Host B', session: 'sess-b', team: 'beta', expiresAt: NOW + 60_000 }, key), ...over })
+    const at = (answer: () => Response) => fakeRelay({ [CARD]: answer })
+    const GRANT = 'grant_00000000000000c3'
+    const taken = at(json(200, cardOf(B)))
+    expect(await relayCardPinned(relayRow(), GRANT, publicOf(B), taken.deps)).toEqual({ ok: true, card: cardOf(B) })
+    expect(taken.seen).toEqual([`GET ${CARD} [GET ${CARD}]`])
+    expect(await relayCardPinned(relayRow(), GRANT, publicOf(B), at(json(200, cardOf(A))).deps)).toEqual({ ok: false, reason: 'card', detail: 'the card\'s key is not the one pinned at pairing' })
+    expect(await relayCardPinned(relayRow(), GRANT, publicOf(B), at(json(200, cardOf(B, { team: 'gamma' }))).deps)).toEqual({ ok: false, reason: 'answer', detail: 'card bad-signature' })
+    expect(await relayCardPinned(relayRow(), GRANT, publicOf(B), at(json(404, { ok: false })).deps)).toEqual({ ok: false, reason: 'refused' })
+    expect(await relayCardPinned(relayRow(), GRANT, publicOf(B), at(json(502, { ok: false, code: 'relay-unreachable' })).deps)).toMatchObject({ ok: false, reason: 'unreachable' })
+    const malformed = at(json(200, cardOf(B)))
+    expect(await relayCardPinned(relayRow(), 'grant_x', publicOf(B), malformed.deps)).toEqual({ ok: false, reason: 'answer', detail: 'grant id' })
+    expect(malformed.seen).toEqual([])
+    for (const row of [relayRow({ revokedAt: PERIOD[1] }), relayRow({ review: undefined })]) {
+      const { deps, seen } = at(json(200, cardOf(B)))
+      expect(await relayCardPinned(row, GRANT, publicOf(B), deps)).toEqual({ ok: false, reason: 'relay-pairing' })
+      expect(seen).toEqual([])
+    }
   })
 })
