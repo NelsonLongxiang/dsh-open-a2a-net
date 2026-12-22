@@ -128,7 +128,12 @@ describe('authored receipt return outbox',()=>{
  })
  it('a refused outbox stays whole on disk, and the next load checks it again',()=>{
   const f=fixture();f.ledger.prepareReceipt(f.make())
-  const good=JSON.parse(readFileSync(f.file,'utf8')),bad=structuredClone(good);bad.receiptOutbox[0].text='corrupt';writeFileSync(f.file,JSON.stringify(bad))
+  for(const taskId of ['second','third']){
+   f.ledger.track(taskId,'beta/aaaaaaaa','local','ctx','original work',{kind:'session',id:'alpha/bbbbbbbb'},{receiverSessionId:'session-author'})
+   const text=`[A2A receipt] task ${taskId} completed`,row={...f.make(),taskId,text,transportId:receiptTransportId(taskId,'alpha/bbbbbbbb',text),birth:receiptBirth(f.ledger.find(taskId)!)}
+   f.ledger.prepareReceipt({...row,payloadHash:receiptPayloadHash(row)})
+  }
+  const good=JSON.parse(readFileSync(f.file,'utf8')),bad=structuredClone(good);bad.receiptOutbox[1].text='corrupt';writeFileSync(f.file,JSON.stringify({...bad,receiptOutbox:[...bad.receiptOutbox,null]}))
   const ledger=new TaskLedger(f.file,{now:f.deps.now});expect(()=>ledger.receipts()).toThrow('corrupt')
   ledger.track('other','beta/cccccccc','local','ctx-other','other work',{kind:'session',id:'alpha/dddddddd'},{receiverSessionId:'session-other'})
   const written=JSON.parse(readFileSync(f.file,'utf8'));expect([written.receiptOutboxRestoreError,written.receiptOutbox]).toEqual([true,bad.receiptOutbox])

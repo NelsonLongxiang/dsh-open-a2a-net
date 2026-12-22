@@ -135,10 +135,6 @@
   border-radius: 4px;
 }
 
-.activityRow[data-ok='false'] {
-  opacity: 0.55;
-}
-
 .activityDir {
   flex: none;
   font-weight: 600;

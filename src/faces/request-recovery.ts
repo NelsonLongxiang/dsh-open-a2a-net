@@ -2,7 +2,7 @@
 import type {Context} from '@deepseek-ai/cordis'
 import type WebServer from '@deepseek-ai/dsh-host-webserver'
 import type {IncomingMessage,ServerResponse} from 'node:http'
-import {browserOwnerProof} from '../superagent/host/owner-proof.ts'
+import {browserOwnerProof,type BrowserOwnerProof} from '../superagent/host/owner-proof.ts'
 import type {RequestRecoveryRuntime} from '../request-recovery-runtime.ts'
 import { registerFace } from './route-policy.ts'
 interface RecoveryFaceDeps {
@@ -53,11 +53,12 @@ export function registerRequestRecoveryFace(server:WebServer,d:RecoveryFaceDeps)
   const send=(status:number,value:unknown)=>{res.writeHead(status,{'Content-Type':'application/json'});res.end(JSON.stringify(value))}
   if(req.method!=='POST'){send(405,refuse('method','POST owner reconciliation only'));return}
   let connection:unknown;try{connection=d.ctx.get('connection')}catch{}
-  const proof=browserOwnerProof(connection,req);if(!proof.ok){send(proof.status,{...proof,next:requestRecoveryRefusalNext(proof.code==='owner-delegate'&&proof.status===503?'owner-delegate-audit':String(proof.code))});return}
+  const proved=(proof:BrowserOwnerProof):boolean=>{if(!proof.ok)send(proof.status,{...proof,next:requestRecoveryRefusalNext(proof.code==='owner-delegate'&&proof.status===503?'owner-delegate-audit':String(proof.code))});return proof.ok}
+  if(!proved(browserOwnerProof(connection,req)))return
   d.readJsonBody(req,res,body=>{const f=body as Record<string,unknown>
    if(f.action==='revoke'&&Object.keys(f).every(k=>['action','request_id'].includes(k))&&typeof f.request_id==='string'&&f.request_id.length<=80){try{d.recovery.revoke(f.request_id);send(200,{ok:true})}catch(error){send(409,refuse(revokeRefusalCode(error),'original grant unavailable'))}return}
    if(f.action!=='grant'||Object.keys(f).some(k=>!['action','proposal','reconciliation','checked_not_admitted'].includes(k))||typeof f.reconciliation!=='string'||f.checked_not_admitted!==true){send(400,refuse('input','original proposal and explicit receiver-owner reconciliation required'));return}
-   void d.recovery.grant(f.proposal,f.reconciliation,true).then(permit=>send(200,{ok:true,permit})).catch((error:unknown)=>send(409,refuse(grantRefusalCode(error),'original reconciliation, principal or receiver evidence unavailable; no permission issued')))
+   void d.recovery.grant(f.proposal,f.reconciliation,true,()=>proved(browserOwnerProof(connection,req,{deferAudit:true}))).then(permit=>{if(permit!==undefined)send(200,{ok:true,permit})}).catch((error:unknown)=>send(409,refuse(grantRefusalCode(error),'original reconciliation, principal or receiver evidence unavailable; no permission issued')))
   })
  })}),'a2a: owner-only one-request recovery consent')
 }

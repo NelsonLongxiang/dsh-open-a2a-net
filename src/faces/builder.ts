@@ -282,8 +282,8 @@ export function registerBuilderFace(server: WebServer, d: BuilderFaceDeps): void
         return
       }
 
-      const proof = browserOwnerProof(connection, req, { deferAudit: true })
-      if (!proof.ok) { send(proof.status, { ...proof, next: builderRefusalNext(proof.code) }); return }
+      const prove = () => { const proof = browserOwnerProof(connection, req, { deferAudit: true }); if (!proof.ok) send(proof.status, { ...proof, next: builderRefusalNext(proof.code) }); return proof }
+      const proof = prove(); if (!proof.ok) return
       if (d.requests === undefined || d.readJsonBody === undefined) {
         refuse(405, 'read-only', 'S1 is read-only: GET ?view=inventory or ?view=builders')
         return
@@ -294,6 +294,7 @@ export function registerBuilderFace(server: WebServer, d: BuilderFaceDeps): void
       const act = (body: Record<string, unknown>, awake = requests.awaken === undefined): void => {
         const wake = (builder: string): void => {
           requests.awaken!(builder).then(() => {
+            if (!prove().ok) return // the wait may have been half a minute
             // Said before the audit line: that is for what was accepted.
             if (requests.isBuilder(builder) && requests.statusOf(builder) === 'offline') refuse(409, 'not-live', 'builder session is not loaded'); else act(body, true)
           }).catch(failed)

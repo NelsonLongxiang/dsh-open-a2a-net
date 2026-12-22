@@ -39,7 +39,8 @@ export class RequestRecoveryRuntime {
   if(!fresh||Object.entries(fresh).some(([k,v])=>binding[k as keyof RecoveryBinding]!==v)||this.d.home()!==binding.senderHome)throw Error('sender identity unavailable or changed')
   return signRecoveryProposal(binding,this.d.key)
  }
- async grant(raw:unknown,reconciliation:string,checked:boolean):Promise<RecoveryPermit>{
+ /** `still` says whether the owner is still proved. It is asked after the waits (the receiver's wake, the sender's card): no permit is given when it is not. */
+ async grant(raw:unknown,reconciliation:string,checked:boolean,still:()=>boolean):Promise<RecoveryPermit|undefined>{
   const proposal=verifyRecoveryProposal(raw);if(!proposal)throw Error('invalid original proposal')
   const b=proposal.binding
   if(b.receiverKey===this.key)await this.d.awaken(b.receiverSession)
@@ -51,7 +52,7 @@ export class RequestRecoveryRuntime {
   for(const task of [...b.originalTasks,b.taskId])if(this.d.ledger.find(task)||this.d.ledger.archive().some(r=>r.taskId===task)||this.d.ledger.deliveryFor(task)||this.d.idempotency.has(task))throw Error('original attempt already has local admission evidence; reconcile it first')
   // A different transport id cannot hide an admitted original body. Both wait modes are the same business.
   for(const noWait of [true,false])if(this.d.idempotency.hasFingerprint(peerPayloadFingerprint({caller:b.caller,team:b.target,message:b.message,noWait})))throw Error('original payload already has local admission evidence; reconcile it first')
-  return this.d.store.grant(proposal,this.d.key,reconciliation,checked)
+  return still()?this.d.store.grant(proposal,this.d.key,reconciliation,checked):undefined
  }
  async inspect(raw:unknown,input:{caller:string;hostKey:string;home:string;team:string;message:string;taskId:string;contextId:string;noWait:boolean;callback?:string}):Promise<{binding:RecoveryBinding;claim:RecoveryClaim}>{
   const permit=verifyRecoveryPermit(raw);if(!permit)throw Error('invalid request permit')

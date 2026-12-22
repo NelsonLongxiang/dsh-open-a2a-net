@@ -243,10 +243,10 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
     if (!proof.ok) { sendJson(res, proof.status, proof); return undefined }
     return proof
   }
-  /** Read the body of a request that says something to one seat; a seat that sleeps is loaded before `use` runs. */
+  /** Read the body of a request that says something to one seat; a seat that sleeps is loaded before `use` runs, and as that may take half a minute, the owner is proved again. */
   const readSeatBody: UserSessionFaceDeps['readJsonBody'] = (req, res, use, maxBytes) => d.readJsonBody(req, res, body => {
     if (typeof body.id !== 'string' || d.awaken === undefined) { use(body); return }
-    void d.awaken(body.id).then(() => { use(body) }).catch((error: unknown) => {
+    void d.awaken(body.id).then(() => { if (prove(req, res) !== undefined) use(body) }).catch((error: unknown) => {
       d.warn?.(`a2a: a session request failed: ${String(error)}`)
       if (!res.headersSent) sendJson(res, 500, { ok: false, code: 'deliver-failed', error: 'the request failed on this host' })
     })
@@ -463,7 +463,7 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
       let bodyReached = false
       res.once('finish', () => {
         if (bodyReached) return
-        auditRefusal(proof, 'prompt', undefined, preBodyReqId, res.statusCode === 413 ? 'body-too-large' : 'bad-body')
+        auditRefusal(proof, 'prompt', undefined, preBodyReqId, res.statusCode === 413 ? 'body-too-large' : res.statusCode === 500 ? 'deliver-failed' : [401, 403, 503].includes(res.statusCode) ? 'owner-proof' : 'bad-body')
       })
       readSeatBody(req, res, (body) => {
         bodyReached = true

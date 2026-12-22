@@ -66,7 +66,7 @@ canvas?: {
 
 **采纳（硬性要求，逐项已验）**
 
-- 文本对比 ≥4.5:1：依赖宿主 --dsh-color-* 变量达成；字面色仅作宿主缺变量时的近似 fallback
+- 文本对比 ≥4.5:1：依赖宿主 --dsw-alias-* 变量达成；字面色仅作宿主缺变量时的近似 fallback
 - 键盘焦点可见：focus-visible 外描边环已加（移除钮）；宿主 Button 自带
 - reduced-motion 尊重：新增媒体查询关闭 chip 过渡；面板本身无动画依赖
 - 无 emoji 作图标：SVG 图标或纯字符（×、#）
@@ -75,7 +75,7 @@ canvas?: {
 
 **拒绝（记录理由）**
 
-- 推荐配色板与 Fira 字体对：DSH 插件组件渲染在宿主主题树内，令牌主权归宿主（--dsh-color-*）；引入独立调色板或 Google Fonts @import 会撕裂主题一致性并违反客户端 bundle 纪律。
+- 推荐配色板与 Fira 字体对：DSH 插件组件渲染在宿主主题树内，令牌主权归宿主（--dsw-alias-*）；引入独立调色板或 Google Fonts @import 会撕裂主题一致性并违反客户端 bundle 纪律。
 - 落地页模式（Enterprise Gateway）为检索误配的面板外原型，不适用于侧栏面板场景。
 
 再审计节奏：本文档版本每次 bump 时重跑该技能三条域检索（chip 溢出 / 焦点可见 / 小型移除钮）。

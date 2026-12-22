@@ -166,3 +166,20 @@ it.each([false,true])('a receiver grant fences an in-flight ordinary request: sa
   expect(f.b.steered).toHaveLength(1)
  }finally{release?.();await f.dispose()}
 })
+
+it('gives no permit to an owner who logs out while the grant reads the sender\'s card',async()=>{
+ const f=await fixture()
+ try{
+  let out=false
+  const fetchCard=A2aClient.prototype.fetchCardDetail,admit=MockGuiConnection.prototype.admit
+  vi.spyOn(A2aClient.prototype,'fetchCardDetail').mockImplementation(async function(this:A2aClient,url:string){
+   out||=vi.mocked(RequestRecoveryRuntime.prototype.grant).mock.calls.length>0
+   return fetchCard.call(this,url)
+  })
+  vi.spyOn(MockGuiConnection.prototype,'admit').mockImplementation(function(this:MockGuiConnection,request){return out?{rejection:401}:admit.call(this,request)})
+  const grant=await f.grant()
+  expect(out).toBe(true)
+  expect(grant,JSON.stringify(grant)).toMatchObject({status:401,data:{ok:false,code:'owner-proof'}})
+  expect((await f.post(f.b,'/a2a/query',{task_id:f.binding.taskId,fingerprint:recoveryFingerprint(f.binding)})).data.found).toBe(false)
+ }finally{await f.dispose()}
+})
