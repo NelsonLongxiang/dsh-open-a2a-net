@@ -64,11 +64,11 @@ export function queueFullRefusal(rows: readonly QueueRow[], team: string, messag
   if (receipt !== null && receipt.taskId !== '' && ownTask(receipt.taskId)) return undefined
   const queued = queuedFor(rows, team, takers)
   if (queued < limit) return undefined
-  return `target-queue-full (gh#224): "${team}" already has ${String(queued)} task(s) not yet answered by the target (cap ${String(limit)}) — nothing was delivered. Wait for a receipt from it (a2a inbox / a2a_tasks), or send again later with a NEW task id (this one is recorded as failed); do not resend in a loop. A task that never gets a receipt turns dead after taskStaleTtlMs and stops counting.`
+  return `target-queue-full (gh#224): "${team}" already has ${String(queued)} task(s) not yet answered by the target (cap ${String(limit)}) — nothing was delivered. Wait for a receipt from it (a2a inbox / a2a_tasks), or send again later with a NEW task id (this one is recorded as failed); do not resend in a loop. A task you hand on keeps its id, and stays yours until it is taken: hand it on again later, or to another member. A task that never gets a receipt turns dead after taskStaleTtlMs and stops counting.`
 }
 
 /** #282 S1: the one next step for a full target queue. */
-export const QUEUE_FULL_NEXT = 'wait for a receipt from the target after it reconciles its outstanding tasks (a2a-net inbox / a2a_tasks), then send again with a new task id; do not resend in a loop'
+export const QUEUE_FULL_NEXT = 'wait for a receipt from the target after it reconciles its outstanding tasks (a2a-net inbox / a2a_tasks), then send again with a new task id (a task you hand on keeps its own); do not resend in a loop'
 
 /** Wire-face adapter in the flood guard's shape: a refused fresh key is FAILED, not stranded pending. */
 export function createQueueGuard(
