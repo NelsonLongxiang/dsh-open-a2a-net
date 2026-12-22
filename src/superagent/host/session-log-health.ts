@@ -11,8 +11,8 @@
  *   `session-log-total-oversized` when combined loaded session logs reach `sessionLogTotalWarnMiB` (catching
  *   multi-session accumulation like .88 where 4×33–42 MiB sessions sum to ~147 MiB without any single session
  *   crossing 50 MiB).
- * - Suppresses misleading `member-not-loaded` / `router-not-loaded` ("open to wake") alerts for sessions that
- *   are archived, wake-blocked (`skip`), or wake-deferred (`defer`).
+ * - Suppresses `member-not-loaded` / `router-not-loaded` alerts for sessions that are archived, wake-blocked
+ *   (`skip`), or wake-deferred (`defer`).
  * @module @nelsonlongxiang/dsh-open-a2a-net/superagent/host/session-log-health
  */
 

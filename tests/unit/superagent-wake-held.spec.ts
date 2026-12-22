@@ -26,7 +26,7 @@ async function seats(policy: WakeOverLimitPolicy) {
   })
   // session-a was unloaded for being idle.
   const idleReleased = new Set(['session-a'])
-  const wake = createHandoverWake({ enabled: id => idleReleased.has(id), joined: () => true, archived: () => false, live: () => false,
+  const wake = createHandoverWake({ joined: () => true, archived: () => false, live: () => false,
     materialize: id => coordinator.enqueue(id, 'route', 'foreground'), woken: id => { idleReleased.delete(id) }, warn: () => {} })
   const h = new SuperagentHost({
     canvasTeam: (name: string) => name === 'team' ? { local: ['session-r', 'session-a'], remote: [] } : undefined, home: mkdtempSync(join(tmpdir(), 'sa-wake-held-')),

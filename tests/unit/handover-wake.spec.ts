@@ -1,7 +1,7 @@
 /**
  * #1408 handover wake: a superagent handover that finds its seat joined but cold wakes it once (single flight),
- * retries the team's held work when the seat is up, and waits out a quiet period after a failed wake. Off, unjoined,
- * archived and live seats are left alone.
+ * retries the team's held work when the seat is up, and waits out a quiet period after a failed wake. Unjoined, archived
+ * and live seats are left alone.
  */
 import { describe, expect, it } from 'vitest'
 import { createHandoverWake, HANDOVER_WAKE_QUIET_CAP, type HandoverWakeDeps } from '../../src/handover-wake.ts'
@@ -19,7 +19,6 @@ function harness(over: Partial<HandoverWakeDeps> = {}) {
   let clock = 1_000
   const flights: Array<ReturnType<typeof deferred>> = []
   const deps: HandoverWakeDeps = {
-    enabled: () => true,
     joined: () => true,
     archived: () => false,
     live: () => false,
@@ -36,21 +35,11 @@ function harness(over: Partial<HandoverWakeDeps> = {}) {
 const settle = async (): Promise<void> => { await new Promise(resolve => setTimeout(resolve, 0)) }
 
 describe('#1408 handover wake', () => {
-  it('leaves the seat alone when the host did not opt in, or the seat is unjoined, archived or live', () => {
-    expect(harness({ enabled: () => false }).wake('s')).toBe('off')
+  it('leaves the seat alone when it is unjoined, archived or live', () => {
     expect(harness({ joined: () => false }).wake('s')).toBe('not-joined')
     expect(harness({ archived: () => true }).wake('s')).toBe('archived')
     expect(harness({ live: () => true }).wake('s')).toBe('live')
     expect(harness({ materialize: () => undefined }).wake('s')).toBe('no-face')
-  })
-
-  it('#1488: is decided per seat, so a seat the host unloaded for being idle wakes even with the host not opted in', () => {
-    const asked: string[] = []
-    const h = harness({ enabled: id => { asked.push(id); return id === 'idle-released' } })
-    expect(h.wake('cold')).toBe('off')
-    expect(h.wake('idle-released')).toBe('started')
-    expect(asked).toEqual(['cold', 'idle-released'])
-    expect(h.calls.materialize).toEqual(['idle-released'])
   })
 
   it('starts one wake per seat while it runs and retries the team once the seat is up', async () => {

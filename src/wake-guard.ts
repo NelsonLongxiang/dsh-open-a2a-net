@@ -400,14 +400,15 @@ export class WakeCoordinator<T> {
   }
 
   /**
-   * #1512: why a queued wake for `id` is held: its own recorded hold, or, under `skip` and `defer`, the host-wide memory
-   * hold of a wake ahead of it, where the drain stops. Undefined when no queued wake for `id` is held.
+   * #1512: why a queued wake for `id` that something asked for is held: its own recorded hold, or, under `skip` and
+   * `defer`, the host-wide memory hold of a wake ahead of it, where the drain stops. Undefined when none is held, and for
+   * one the host queued by itself (at its start, or to reconcile): nothing waits for that.
    */
   heldReason(id: string): WakeBlockReason | undefined {
     const legacy = this.deps.config().overLimitPolicy !== 'queue'
     let ahead: WakeBlockReason | undefined
     for (const entry of this.queue) {
-      if (entry.id === id) return entry.blocked?.reason ?? ahead
+      if (entry.id === id) return entry.priority === 'foreground' ? entry.blocked?.reason ?? ahead : undefined
       if (legacy && entry.blocked !== undefined && isGlobalWakeBudgetBlock(entry.blocked.reason)) ahead ??= entry.blocked.reason
     }
     return undefined

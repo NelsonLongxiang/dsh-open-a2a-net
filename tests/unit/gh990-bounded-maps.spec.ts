@@ -184,7 +184,6 @@ describe('#990 handover-wake bounded quietUntil', () => {
     let clock = 5_000
     const archived = new Set<string>()
     const wake = createHandoverWake({
-      enabled: () => true,
       joined: () => true,
       archived: id => archived.has(id),
       live: () => false,

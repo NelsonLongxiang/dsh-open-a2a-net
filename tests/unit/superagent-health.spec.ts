@@ -46,7 +46,7 @@ describe('the health check', () => {
     expect(cold.h.health()).toEqual([{ code: 'member-not-loaded', session: 'session-a' }])
     await cold.h.stop()
     const { problemText } = await import('../../src/superagent/host/health-reminders.ts')
-    expect(problemText({ code: 'member-wake-refused', session: 'session-a', detail: 'memory-budget' })).toContain('会话 session-a 已空闲卸载，来活时唤醒失败（memory-budget）')
+    expect(problemText({ code: 'member-wake-refused', session: 'session-a', detail: 'memory-budget' })).toContain('会话 session-a 睡着，来活时唤醒失败（memory-budget）')
   })
 
   it('#1512: says a wake held in the queue instead, with the reason, while it is held, even after an earlier one failed', async () => {
@@ -63,10 +63,10 @@ describe('the health check', () => {
     expect(cold.h.health()).toEqual([{ code: 'member-not-loaded', session: 'session-a' }])
     await cold.h.stop()
     const { problemText } = await import('../../src/superagent/host/health-reminders.ts')
-    expect(problemText({ code: 'member-wake-held', session: 'session-a', detail: 'memory-budget' })).toContain('会话 session-a 已空闲卸载，来活时的唤醒因宿主内存超出唤醒预算（memory-budget）挂在唤醒队列里')
+    expect(problemText({ code: 'member-wake-held', session: 'session-a', detail: 'memory-budget' })).toContain('会话 session-a 睡着，来活时的唤醒因宿主内存超出唤醒预算（memory-budget）挂在唤醒队列里')
     // #1524: when memory falls the guard checks the wake again, and a log too large to replay is still refused.
     // Review of #1533 (nit 3): the whole card, which the zh banner equals (team-health-banner.client.spec.tsx).
-    expect(problemText({ code: 'member-wake-held', session: 'session-a', detail: 'memory-budget' })).toBe('会话 session-a 已空闲卸载，来活时的唤醒因宿主内存超出唤醒预算（memory-budget）挂在唤醒队列里，它的活可能还在等这次唤醒。宿主内存回落后唤醒守卫会再查一次，日志太大无法回放（heap-expansion、log-too-large）时仍会被拒，要先轮转它的日志；派给成员的活，也可以请总工改派给已加载的成员')
+    expect(problemText({ code: 'member-wake-held', session: 'session-a', detail: 'memory-budget' })).toBe('会话 session-a 睡着，来活时的唤醒因宿主内存超出唤醒预算（memory-budget）挂在唤醒队列里，它的活可能还在等这次唤醒。宿主内存回落后唤醒守卫会再查一次，日志太大无法回放（heap-expansion、log-too-large）时仍会被拒，要先轮转它的日志；派给成员的活，也可以请总工改派给已加载的成员')
   })
 
   it('owner decision card 2026-11-23: a problem about a session carries its seat name or title, the key stays the id', async () => {
@@ -82,7 +82,8 @@ describe('the health check', () => {
     // #846 review M9: the queued reminder's dedupe key must not use the name, or renaming a seat resends the card.
     const queued = { code: 'tickets-queued', reason: 'member-busy', session: 'session-a', count: 2, minutes: 70, title: '写文档' }
     expect(problemKey({ ...queued, name: '开发席 (aaaaaaaa)' } as never)).toBe(problemKey(queued as never))
-    expect(problemText({ code: 'member-not-loaded', session: 'session-a' })).toContain('成员会话 session-a 没有加载')
+    expect(problemText({ code: 'member-not-loaded', session: 'session-a' })).toBe('成员会话 session-a 没有加载，也叫不醒（例如已离开网络、会话记录不在了，或日志太大），工单派不给它：让它重新入网，或请总工改派')
+    expect(problemText({ code: 'router-not-loaded', session: 'session-r' })).toBe('总工会话 session-r 没有加载，也叫不醒（例如已离开网络、会话记录不在了，或日志太大），需求送不到它：让它重新入网，或给团队换一个总工')
   })
 
   it('follow-up of the #846 review: a member name is shown without control characters and at most 120 long, the key stays the id', async () => {

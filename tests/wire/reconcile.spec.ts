@@ -188,21 +188,29 @@ describe('F8 desired-state reconciliation', () => {
     const agents = ctx.get('agents') as unknown as FakeAgentsService
     const woken = { id: SessionId('agent-1'), session: { events: [] }, steer: vi.fn() } as unknown as Agent
     // A controller that is mid-swap for a while: even reading its face throws, inside the pass itself.
-    let broken = 3
+    let broken = true, thrown = 0
     const controller = {}
     Object.defineProperty(controller, 'resolveAgent', {
       get() {
-        if (broken > 0) { broken -= 1; throw new Error('controller is being replaced') }
+        if (broken) { thrown += 1; throw new Error('controller is being replaced') }
         return async () => { agents.agent = woken; ctx.emit('agent/created', { agent: woken }); return { agent: woken } }
       },
     })
     ctx.provide('sessionController', controller as never)
+    mkdirSync(join(home, 'sessions', '2026-12', 'agent-1'), { recursive: true })
+    writeFileSync(join(home, 'sessions', '2026-12', 'agent-1', 'session.0001.jsonl.zstd'), '')
     apply(ctx, makeConfig({ dshHome: home }))
+    // The state is answered meanwhile, and the session is said to sleep: this host can load it, only not just now.
+    const meanwhile = await getState(port())
+    expect(meanwhile.reconcile.woken).toBe(0)
+    expect(meanwhile.sessions.find(row => row.id === 'agent-1')).toMatchObject({ live: false, asleepSince: expect.any(Number) })
+    const before = thrown
+    await vi.waitFor(() => { expect(thrown).toBeGreaterThanOrEqual(before + 3) }, { timeout: 5_000 })
+    broken = false
     await vi.waitFor(async () => {
       const state = await getState(port())
       expect(state.reconcile.woken).toBeGreaterThanOrEqual(1)
     }, { timeout: 5_000 })
-    expect(broken).toBe(0)
     await ctx.fiber.dispose()
   })
 

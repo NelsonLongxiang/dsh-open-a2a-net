@@ -30,20 +30,22 @@ import { DEFAULT_SETTINGS, WORKBENCH_CLI, WORKBENCH_OWNER, OBSERVER_OPEN_MAX, PR
 export interface SuperagentHostDeps {
   /** The a2a home directory; state lives under `<home>/superagent/`. */
   readonly home: string
-  /** Whether a local session is loaded and on the network, so the host can put a card into it (reliability R6). A member the host unloaded for being idle counts: a card wakes it (#1488). */
+  /** Whether a local session is loaded and on the network, so the host can put a card into it (reliability R6). One that sleeps counts: a card wakes it (#1488). */
   readonly sessionLoaded?: (sessionId: string) => boolean
-  /** #1488: whether the host unloaded this local member for being idle and nothing has loaded it since; a card for it wakes it. */
-  readonly idleReleased?: (sessionId: string) => boolean
+  /** #1488: whether this local member sleeps: it is not loaded, and a card for it wakes it. */
+  readonly asleep?: (sessionId: string) => boolean
   /** #1488: whether the session's runtime is being loaded right now. */
   readonly waking?: (sessionId: string) => boolean
+  /** Start the wake of a member that sleeps, as a card for it does. */
+  readonly wake?: (sessionId: string) => void
   /**
-   * #1502: why the last wake of a member the host unloaded for being idle failed (the wake guard's reason, such as
+   * #1502: why the last wake of a member that sleeps failed (the wake guard's reason, such as
    * `memory-budget`, or `wake-failed`), while its work keeps asking for it; undefined otherwise. Such a member counts as
    * loaded, so its health says this instead of `member-not-loaded`.
    */
   readonly wakeRefused?: (sessionId: string) => string | undefined
   /**
-   * #1512: why the wake of a member the host unloaded for being idle waits in the host's wake queue (under `skip` and
+   * #1512: why the wake of a member that sleeps waits in the host's wake queue (under `skip` and
    * `defer` a routed wake is held there while the host is over its memory budget); undefined otherwise. Such a member
    * counts as loaded and as waking, so its work waits for it: its health says this instead.
    */
