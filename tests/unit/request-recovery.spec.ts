@@ -83,9 +83,9 @@ describe('owner-reconciled one-request admission',()=>{
    ledger:{find:()=>undefined,archive:()=>[],deliveryFor:()=>undefined},idempotency:{has:()=>false,hasFingerprint:()=>false},
    peer:async()=>({publicKey:f.binding.senderKey}),linked:()=>true,cli:async()=>({team:f.binding.caller,publicKey:f.binding.cliKey}),localCli:()=>undefined,
    target:()=>loaded?agent:undefined,targetValid:()=>true,awaken:async(id:string)=>{woken.push(id);loaded=true},post:async()=>({})} as unknown as RequestRecoveryRuntimeDeps)
-  await expect(runtime(key()).grant(f.proposal,'receiver owner checked exact original attempts',true)).rejects.toThrow('exact original receiver unavailable')
+  await expect(runtime(key()).grant(f.proposal,'receiver owner checked exact original attempts',true,()=>true)).rejects.toThrow('exact original receiver unavailable')
   expect(woken).toEqual([])
-  const permit=await runtime(f.receiver).grant(f.proposal,'receiver owner checked exact original attempts',true)
+  const permit=await runtime(f.receiver).grant(f.proposal,'receiver owner checked exact original attempts',true,()=>loaded)
   expect(woken).toEqual([f.binding.receiverSession])
   const {caller,hostKey,home,team,message,taskId,contextId,noWait}=f.claim,sent={caller,hostKey,home,team,message,taskId,contextId,noWait}
   loaded=false

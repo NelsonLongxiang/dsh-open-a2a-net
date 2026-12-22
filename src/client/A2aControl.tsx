@@ -108,7 +108,6 @@ function FeedRow({ dir, team, peer, ts, ok, target, openSession, t }: {
   return (
     <div
       className={clsx(css.activityRow, fresh && css.fresh)}
-      data-ok={ok === undefined ? undefined : String(ok)}
       data-jump={target !== undefined}
       title={target !== undefined ? t('a2a.jump') : undefined}
       onClick={() => { if (target !== undefined) openSession(target.id) }}

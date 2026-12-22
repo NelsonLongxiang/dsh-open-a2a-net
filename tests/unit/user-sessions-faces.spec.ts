@@ -237,11 +237,27 @@ describe('a seat that sleeps', () => {
     expect(awaken).toHaveBeenCalledTimes(1)
     expect(armed(COLD)).toBe(false)
   })
-  it('gets nothing when the wake breaks: a 500, and no accepted line', async () => {
+  it('gets nothing when the wake breaks: a 500, and the audit line says why', async () => {
     awaken.mockRejectedValueOnce(new Error('no wake'))
     expect(await prompt({ id: COLD })).toMatchObject({ status: 500, json: { ok: false, code: 'deliver-failed' } })
     expect(agent.steer).not.toHaveBeenCalled()
-    expect(audit().filter(row => row.phase === 'accepted')).toEqual([])
+    expect(audit()).toEqual([expect.objectContaining({ action: 'prompt', outcome: 'refused', code: 'deliver-failed' })])
+  })
+  it('gets nothing, and has no release armed for it, from a delegate revoked while it was being loaded', async () => {
+    const store = join(dir, 'delegates.json')
+    awaken.mockImplementation(async (id: string) => {
+      live.push(id)
+      const rows = JSON.parse(readFileSync(store, 'utf8')) as { delegates: Array<Record<string, unknown>> }
+      rows.delegates[0]!.revokedAt = new Date().toISOString(); writeFileSync(store, JSON.stringify(rows))
+    })
+    const arm = { action: 'arm', id: COLD, then: 'queue', when: 'idle:10', text: '稍后看' }
+    const kept = readFileSync(store, 'utf8')
+    expect(await prompt({ id: COLD })).toMatchObject({ status: 403, json: { ok: false, code: 'owner-delegate' } })
+    writeFileSync(store, kept)
+    expect(await call('POST', '/__dsh_a2a/user/session/release', owner(), arm)).toMatchObject({ status: 403, json: { ok: false, code: 'owner-delegate' } })
+    expect(agent.steer).not.toHaveBeenCalled()
+    expect(armed(COLD)).toBe(false)
+    expect(audit()).toEqual([expect.objectContaining({ action: 'prompt', outcome: 'refused', code: 'owner-proof' })])
   })
 })
 

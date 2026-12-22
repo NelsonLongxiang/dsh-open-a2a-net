@@ -100,6 +100,8 @@ beforeEach(async () => {
         try { parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) } catch {
           res.writeHead(400, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ ok: false, code: 'bad-body' })); return
         }
+        // As the plugin's own reader does with text its sender garbled.
+        if (JSON.stringify(parsed).includes('\uFFFD')) { res.writeHead(422, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ ok: false, code: 'text-corrupted' })); return }
         use(parsed as Record<string, unknown>)
       })
     },
@@ -361,8 +363,11 @@ describe('#951 S3 user-scope coaching audit fields (read / steer / queue / stop)
     expect(rawStopBadJson.status).toBe(400)
     expect((await call('POST', '/__dsh_a2a/user/session/stop', delegateHeaders(), { id: UNKNOWN, request_id: 'req-stop-missing' })).status).toBe(404)
 
+    // 5. A prompt whose text its sender garbled (422) is a bad body, not a lost owner proof.
+    expect((await call('POST', '/__dsh_a2a/user/session/prompt', delegateHeaders({ [OWNER_REQUEST_ID_HEADER]: 'req-prompt-garbled' }), { id: LIVE, mode: 'steer', text: '\uFFFD' })).status).toBe(422)
+
     const rows = auditRows()
-    expect(rows).toHaveLength(16)
+    expect(rows).toHaveLength(17)
     expect(rows[0]).toMatchObject({ id: 'del-coach-1', action: 'read', target: LIVE, request_id: badReadQuery.headers.get('x-dsh-request-id'), outcome: 'refused', code: 'request-id' })
     expect(rows[1]).toMatchObject({ id: 'del-coach-1', action: 'read', target: LIVE, request_id: badReadHdr.headers.get('x-dsh-request-id'), outcome: 'refused', code: 'request-id' })
     expect(rows[2]).toMatchObject({ id: 'del-coach-1', action: 'prompt-steer', target: LIVE, request_id: badPromptReqId.headers.get('x-dsh-request-id'), outcome: 'refused', code: 'request-id' })
@@ -379,6 +384,7 @@ describe('#951 S3 user-scope coaching audit fields (read / steer / queue / stop)
     expect(rows[13]).toMatchObject({ action: 'prompt-steer', target: LIVE, request_id: 'req-prompt-long', outcome: 'refused', code: 'text-too-long' })
     expect(rows[14]).toMatchObject({ action: 'stop', request_id: 'req-stop-bad-json', outcome: 'refused', code: 'bad-body' })
     expect(rows[15]).toMatchObject({ action: 'stop', target: UNKNOWN, request_id: 'req-stop-missing', outcome: 'refused', code: 'unknown-session' })
+    expect(rows[16]).toMatchObject({ action: 'prompt', request_id: 'req-prompt-garbled', outcome: 'refused', code: 'bad-body' })
 
     // Strict privacy: malformed caller request_id values, session lines, prompt bodies, and credentials must NEVER appear in the audit log.
     const raw = rawAuditText()

@@ -15,7 +15,7 @@ import {
 } from '../../src/superagent/host/builder-requests.ts'
 import { builderSessions, orgInventory, type InventoryInput } from '../../src/superagent/host/builder-tools.ts'
 import type { StaffingEntry } from '../../src/superagent/host/staffing.ts'
-import { OWNER_DELEGATE_HEADER, OwnerDelegates, issueOwnerDelegate } from '../../src/superagent/host/owner-delegate.ts'
+import { OWNER_DELEGATE_HEADER, OwnerDelegates, issueOwnerDelegate, revokeOwnerDelegate } from '../../src/superagent/host/owner-delegate.ts'
 import { configureOwnerDelegates } from '../../src/superagent/host/owner-proof.ts'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 
@@ -263,6 +263,13 @@ describe('/__dsh_a2a/superagent/builder (#903 S2 requests, answers, threads)', (
     ]) expect(out).toMatchObject({ status: 500, body: { ok: false, code: 'internal-error', error: 'internal error', next: expect.any(String) } })
     expect(delivered).toEqual([])
     expect(warned).toEqual(Array.from({ length: 3 }, () => 'Error: its log cannot be read'))
+  })
+
+  it('delivers nothing for a delegate revoked while the builder was being loaded', async () => {
+    wake = async () => { revokeOwnerDelegate(join(dir, 'owner-delegates.json'), 'd2', { read: p => readFileSync(p, 'utf8'), write: (p, t) => { writeFileSync(p, t) }, now: () => at }) }
+    expect(await call('POST', '/__dsh_a2a/superagent/builder', { [OWNER_DELEGATE_HEADER]: token }, { action: 'request', builder: 'b1', scene: 'onboard-qa', text: 'Draft a QA team blueprint' }))
+      .toMatchObject({ status: 403, body: { ok: false, code: 'owner-delegate', next: expect.any(String) } })
+    expect(delivered).toEqual([])
   })
 
   it('tells the owner of a builder that could not be loaded, and audits nothing for it', async () => {
