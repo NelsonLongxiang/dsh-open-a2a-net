@@ -46,7 +46,7 @@ const bootWith = async (overrides: Record<string, unknown>, withAgent = false) =
   }
   const lines: string[] = []
   const fake = { warn: (m: unknown) => lines.push(String(m)), info: () => {}, error: () => {}, debug: () => {} }
-  ;(ctx as unknown as { logger: unknown }).logger = () => fake
+  ;(ctx as unknown as { logger: unknown }).logger = Object.assign(() => fake, { exporter: () => {} })
   apply(ctx, makeConfig({ dshHome: mkdtempSync(join(tmpdir(), 'dsh-a2a-legacy-')), ...overrides }))
   if (agent) ctx.emit('agent/created', { agent })
   return { ctx, lines, agent }

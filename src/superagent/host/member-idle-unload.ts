@@ -20,6 +20,8 @@ export const IDLE_UNLOAD_ENV = 'DSH_SUPERAGENT_IDLE_UNLOAD'
 export const IDLE_UNLOAD_SWEEP_INTERVAL_MS = 5 * 60 * 1000
 /** Upper bound on the resume owed to a wake that waited through a release; a slower one is left to that waiter's own retry. */
 export const IDLE_UNLOAD_RESUME_TIMEOUT_MS = 30 * 1000
+/** How long a sweep waits for one unload: what a plugin still does at a session's end may never finish, and the others are due as well. */
+export const IDLE_UNLOAD_RELEASE_TIMEOUT_MS = 60 * 1000
 /** How long a seat counts as open in a page after the page last said so. A hidden tab's timers run about once a minute. */
 export const OPEN_IN_PAGE_MS = 3 * 60 * 1000
 
@@ -287,6 +289,11 @@ export function deliverToMember<T>(deps: DeliverToMemberDeps<T>, id: string, tex
   return deps.deliver(node, text)
 }
 
+/** What `work` comes to, or undefined when that takes longer than `ms`. The work itself goes on. */
+function within<T>(work: Promise<T>, ms: number): Promise<T | undefined> {
+  return Promise.race([work, new Promise<undefined>(resolve => { setTimeout(() => { resolve(undefined) }, ms).unref() })])
+}
+
 /** The slice of the host's session controller the resume needs. */
 export interface ResumeFace<T> {
   /** resolve-or-resume: answers the live agent, or a result carrying an error. */
@@ -300,10 +307,7 @@ export interface ResumeFace<T> {
  */
 export async function resumeReleasedMember<T>(face: ResumeFace<T> | undefined, id: unknown, timeoutMs: number): Promise<T> {
   if (face === undefined) throw new Error('sessionController unavailable')
-  const result = await Promise.race([
-    face.resolveAgent(id),
-    new Promise<undefined>((resolve) => { const timer = setTimeout(() => resolve(undefined), timeoutMs); timer.unref?.() }),
-  ])
+  const result = await within(face.resolveAgent(id), timeoutMs)
   if (result?.agent === undefined) throw new Error(result?.error?.message ?? 'resume after idle unload did not return an agent')
   return result.agent
 }
@@ -320,8 +324,8 @@ export interface IdleUnloadSweepDeps {
 }
 
 /**
- * Release every session that is due, one after another and each once. All are read again before each release: one takes
- * a while, and what came meanwhile counts. Any probe uncertainty is a skip, not a release.
+ * Release every session that is due, one after another and each once; one that takes too long is left to itself. All are
+ * read again before each release: one takes a while, and what came meanwhile counts. Any probe uncertainty is a skip, not a release.
  */
 export async function runIdleUnloadSweep(deps: IdleUnloadSweepDeps): Promise<{ unloaded: readonly string[] }> {
   const unloaded: string[] = []
@@ -346,10 +350,10 @@ export async function runIdleUnloadSweep(deps: IdleUnloadSweepDeps): Promise<{ u
     const next = [...why].find(([id, blockers]) => blockers.length === 0 && !tried.has(id))?.[0]
     if (next === undefined) break
     let result: { ok: boolean; reason?: string }
-    try { result = await deps.release(next) } catch { result = { ok: false, reason: 'failed' } }
+    try { result = await within(deps.release(next), IDLE_UNLOAD_RELEASE_TIMEOUT_MS) ?? { ok: false, reason: 'unfinished' } } catch { result = { ok: false, reason: 'failed' } }
     tried.set(next, result.ok ? undefined : result.reason ?? 'refused')
     if (result.ok) unloaded.push(next)
-    deps.log?.(`idle unload ${result.ok ? 'released' : 'refused'} ${next}`)
+    deps.log?.(`idle unload ${result.ok ? 'released ' + next : 'refused ' + next + ': ' + tried.get(next)!}`)
   }
   return { unloaded }
 }

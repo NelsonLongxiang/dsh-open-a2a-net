@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import {
   IDLE_UNLOAD_SWITCH, collectIdleUnloadMembers, findLifecycleDispose, idleUnloadEnabled,
   lastActivityMs, releaseIdleRuntime, releaseMemberRuntime, deliverToMember, resumeReleasedMember, runIdleUnloadSweep,
@@ -175,6 +175,23 @@ describe('member idle unload', () => {
     // Told before each unload as well: who is due has no reason.
     expect([...told[0]!]).toEqual([['at-work', ['busy', 'open-tickets']], ['moved', []], ['broken', []], ['unloaded', []]])
     expect([...told.at(-1)!]).toEqual([['at-work', ['busy', 'open-tickets']], ['moved', ['release-changed']], ['broken', ['release-failed']]])
+  })
+
+  it('goes on with the next one when an unload takes longer than a minute', async () => {
+    vi.useFakeTimers()
+    try {
+      const lines: string[] = [], asked: string[] = []
+      const sweep = runIdleUnloadSweep({
+        enabled: () => true, thresholdMs: 4 * HOUR, nowMs: () => now, log: line => { lines.push(line) },
+        members: () => ['stuck', 'next'].map(sessionId => member({ sessionId })),
+        release: id => { asked.push(id); return id === 'stuck' ? new Promise(() => {}) : Promise.resolve({ ok: true }) },
+      })
+      await vi.advanceTimersByTimeAsync(59_000)
+      expect(asked).toEqual(['stuck'])
+      await vi.advanceTimersByTimeAsync(1_000)
+      expect(await sweep).toEqual({ unloaded: ['next'] })
+      expect(lines).toEqual(['idle unload refused stuck: unfinished', 'idle unload released next'])
+    } finally { vi.useRealTimers() }
   })
 
   it('forgets the reasons of the last sweep, and logs one line, when the sessions cannot be read', async () => {

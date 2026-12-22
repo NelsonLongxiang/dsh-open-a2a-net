@@ -215,11 +215,11 @@ a2a-net pi install                            # 把 a2a-seat 扩展复制到 ~/.
 | `apiKey` | `''` | 发往 peer 的请求携带的 `X-API-Key`（配了 `linkKeys` 的对端改带链路 key）；非空时同时门禁控制路由和本机对端面（`/a2a/direct`、`/a2a/log`、`/a2a/blob`，链路 key 的接受条件见 `linkKeys`）。为空时对端面保持开放姿态，按调用方身份准入。 |
 | `rejectProxiedLoopbackControl` | `false` | 启用后，经代理转发的请求不能仅凭回环套接字访问控制面。逐节点启用前，先配置 `apiKey` 并向 CLI 调用方配发 `A2A_KEY`。 |
 | `sessionNodes` | `true` | 把主会话暴露为可加入的网络节点。 |
-| `wakeJoinedOnBoot` | `false` | 挂载后预热冷加入会话的 agent（需要 session controller 唤醒面，缺失时跳过并在状态面记 `skipped:no-wake-face`；关闭时冷会话仍会被路由时唤醒（wake-on-route）和 `wakeReconcile` 对账唤醒，二者同样需要唤醒面）。预热是延迟启动、前台让路、可取消的——不会阻塞启动窗口（见下方两个参数）。 |
+| `wakeJoinedOnBoot` | `false` | 挂载后预热冷加入会话的 agent（需要 session controller 唤醒面，缺失时跳过并在状态面记 `skipped:no-wake-face`；关闭时冷会话仍会被路由时唤醒（wake-on-route）和 `wakeReconcile` 对账唤醒，二者同样需要唤醒面）。睡着的会话（见 `superagentIdleUnload`）不预热。预热是延迟启动、前台让路、可取消的——不会阻塞启动窗口（见下方两个参数）。 |
 | `wakePrewarmDelayMs` | `10000` | loader 树就绪到第一次预热唤醒之间的空闲延迟；`0` 恢复就绪即唤醒的旧行为。 |
 | `wakePrewarmQuietMs` | `5000` | 前台静默窗口：窗口内有唤醒/路由需求（或有出站路由在途）则推迟下一步预热；`0` 关闭时间窗，但有出站路由在途时仍会让路。对账循环（`wakeReconcile`）也按此窗口让路，每轮最多让路 5 次。 |
 | `wakeBootStaggerMs` | `3000` | 启动预热串行唤醒之间的停顿（压住重启后的日志解码饱和；路由唤醒不排此队）。 |
-| `wakeReconcile` | `true` | 持续的期望态对账：每个 tick 重新推导到期的冷加入意图，每轮唤醒一个（覆盖启动后漂移、唤醒失败、晚挂载的网关）。由 `wakeReconcileIntervalMs`（`60000`）、`wakeReconcileBackoffBaseMs`（`5000`）、`wakeReconcileMaxBackoffMs`（`600000`）调节。 |
+| `wakeReconcile` | `true` | 持续的期望态对账：每个 tick 重新推导到期的冷加入意图，每轮唤醒一个（覆盖启动后漂移、唤醒失败、晚挂载的网关）。睡着的会话（见 `superagentIdleUnload`）不算到期。由 `wakeReconcileIntervalMs`（`60000`）、`wakeReconcileBackoffBaseMs`（`5000`）、`wakeReconcileMaxBackoffMs`（`600000`）调节。 |
 | `wakeExcludeSessions` | `[]` | #990 / #1410 逐席唤醒排除名单（完整会话 ID，或插件显示的短 ID：`session-` 之后的前 8 个字符，没有 `session-` 的 ID（如裸 UUID）取开头 8 个，8 个都是十六进制时才能这样写；导入的会话写 `import-<8 位十六进制>`，或只写这 8 位）。短 ID 不区分大小写；短 ID 不是 8 位十六进制的会话（如 `session-schedule-…`、`webhook-…`）只能写完整 ID。名单中的席位在 `wakeJoinedOnBoot`、`wakeReconcile` 与按需路由唤醒中一律跳过，且不会触发 Superagent `router-not-loaded` / `member-not-loaded` 健康提醒卡；为空时默认行为不变。 |
 | `sessionLogWarnMiB` | `50` | #990 只读单会话压缩日志体积告警阈值（MiB，`0` 表示关闭）。未归档且活跃/已加载的团队总工/成员会话达到该阈值（或因 `wakeMaxLogMiB` 的 `skip`/`defer` 策略阻止/延后自动唤醒）时在 Superagent 健康体检、提醒卡与横幅上报 `session-log-oversized`（并抑制误导性的 `not-loaded`「打开即可」提醒），同时在 `NodeOps.status()`、`a2a-net user node status` 与 `/__dsh_a2a/state` 的 `sessionLogs` 中展示（仅 `statSync` 元数据，不读日志正文；已归档或超过 7 天未写入的冷会话不误报）。 |
 | `sessionLogTotalWarnMiB` | `100` | #990 只读已加载会话压缩日志总量告警阈值（MiB，`0` 表示关闭）。当宿主上全部已加载会话的压缩日志合计达到该阈值时上报 `session-log-total-oversized`（兜住多个中型长活会话叠加推高堆内存、但单会话未达 `sessionLogWarnMiB` 的场景）。 |
@@ -246,7 +246,7 @@ a2a-net pi install                            # 把 a2a-seat 扩展复制到 ~/.
 | `asyncNudgeDelayMs` | `120000` | 经 `/a2a/direct` 入站、已投递但目标未消费的异步任务，在此延迟后用一行催办重新唤醒目标（目标忙时先让一轮，再升级为排队提示）；`0` 关闭。 |
 | `targetQueueCap` | `3` | 本宿主上同一个目标最多排队这么多条目标尚未回应且等回执的任务；再来新投递就可见拒收（`-32009 target-queue-full`，不投递）。本宿主自己记过账的任务的回执、以及 CLI 信箱从不拦；一个画布队算一个目标。被拒的 task id 记为失败，重试要换新 id。目标消费本任务后的 final 或目标自己发回执会记 `answeredAt` 并释放名额，即使回执投递失败；行仍欠回执，死信、迟到回执和守恒不变，状态面/画布排队数采用同一口径。`0` 关闭（#224/#253）。 |
 | `taskStaleTtlMs` | `86400000` | 欠账任务的 stale TTL（24h）：过期后 pending 行自动转死信（迟到回执仍可结清）。 |
-| `dshHome` | `''` | 插件状态所用的 DSH home 目录覆盖（`<home>/a2a/…`）；`''` 解析默认 home。其中的日志只允许本人读写：POSIX 上文件权限 0600；Windows 不认文件权限位，宿主每次启动给 `<home>/a2a` 设只授当前用户 SID 的 ACL（新文件继承），结果在 `/__dsh_a2a/state` 的 `filePrivacy` 字段（#731）。 |
+| `dshHome` | `''` | 插件状态所用的 DSH home 目录覆盖（`<home>/a2a/…`）；`''` 解析默认 home。`a2a/plugin.log` 是插件自己的日志，一行一条，因为宿主不把插件的日志写到任何文件；满 5 MiB 改名为 `plugin.log.1`，只留上一份。其中的日志只允许本人读写：POSIX 上文件权限 0600；Windows 不认文件权限位，宿主每次启动给 `<home>/a2a` 设只授当前用户 SID 的 ACL（新文件继承），结果在 `/__dsh_a2a/state` 的 `filePrivacy` 字段（#731）。 |
 | `cardTtlMs` / `flushTimeoutMs` / `routeTimeoutMs` | `172800000` / `300000` / `1800000` | 卡片生命周期（48h，每 1/4 周期重签一次）。须为 `100` 到 `8589934591` 之间的整数毫秒（上限即 4 × (2^31 − 1) + 3，约 99.4 天，使 1/4 周期的重签定时器不超出 Node 定时器上限）；不是整数、低于 `100` 或高于 `8589934591` 都会让插件拒绝启动，不会被截短或取整；会话在此窗口内没有最终回复时，回复等待者以占位应答释放（5 分钟）；`a2a_route` 工具的单次调用超时（30 分钟）。 |
 | `cardCacheTtlMs` / `cardCacheNegativeTtlMs` / `remoteRowsTtlMs` / `stateColdRowsTtlMs` | `60000` / `30000` / `15000` / `5000` | peer 卡片缓存（命中/未命中）、远端会话行刷新窗口、状态面冷行刷新窗口。 |
 

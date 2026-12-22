@@ -176,6 +176,7 @@ import { collectMemberSessionResetReading, createCachedMemberSessionResetReader,
 import { collectIdleUnloadMembers, deliverToMember, IDLE_UNLOAD_RESUME_TIMEOUT_MS, IDLE_UNLOAD_SWEEP_INTERVAL_MS,
   releaseMemberRuntime, resumeReleasedMember, idleUnloadEnabled, releaseIdleRuntime, runIdleUnloadSweep, OPEN_IN_PAGE_MS, type Asleep, type SessionTitle } from './superagent/host/member-idle-unload.ts'
 import { symbols as cordisSymbols } from '@deepseek-ai/cordis'
+import { logFile } from './log-file.ts'
 import { registerBuilderFace } from './faces/builder.ts'
 import { registerConsentFace } from './faces/consent.ts'
 import { consentWaiting } from './superagent/host/consent-waiting.ts'
@@ -368,6 +369,11 @@ export function apply(ctx: Context, bootConfig: Config): void {
   if (config.cardTtlMs > CARD_TTL_MAX_MS) {
     throw new Error(`a2a: cardTtlMs must be a whole number of milliseconds, at most ${String(CARD_TTL_MAX_MS)} (got ${String(config.cardTtlMs)}): the card is re-signed every TTL/4, and a longer interval overflows the timer into a re-sign every millisecond; refusing to sign node cards with an invalid lifetime`)
   }
+  const home = config.dshHome === '' ? resolveDshHome() : resolveDshHome(config.dshHome)
+  // #731: Windows ignores the 0600 every journal here is created with; give the a2a directory an owner-only ACL.
+  const a2aDirPrivacy = restrictDirToCurrentUser(join(home, 'a2a'))
+  ctx.logger.exporter(logFile(join(home, 'a2a', 'plugin.log'), 'a2a'))
+  if (a2aDirPrivacy.mode === 'windows-acl' && !a2aDirPrivacy.ok) logger.warn('a2a: could not restrict the a2a directory to the current user (%s); its journals keep the inherited ACL', a2aDirPrivacy.error)
   // Plugin-owned agent skill (obelisk pattern): the packaged SKILL.md rides
   // the standard DSH skill catalog through ctx.skills; uninstall is implicit
   // — the registration disposer unwinds with the fiber, so the skill lives
@@ -799,7 +805,6 @@ export function apply(ctx: Context, bootConfig: Config): void {
   // Slice 2: the configured peer list is a seed set; referral URLs learned
   // from fetched cards join a bounded, quality-scored store persisted under
   // the same home as the node key.
-  const home = config.dshHome === '' ? resolveDshHome() : resolveDshHome(config.dshHome)
   const memberAccept = new MemberAcceptBook(join(home, 'a2a', 'member-accept.json'))
   const memberAccepting = (id: string): boolean => !id.startsWith('session-') || memberAccept.accepting(id)
   const memberAcceptState = (id: string): boolean | undefined => {
@@ -817,9 +822,6 @@ export function apply(ctx: Context, bootConfig: Config): void {
   const readHostPackageDrift = () => checkHostPackageDrift(runningHostSnapshot)
   // #1447: read-only check for `dsh-subprocess-<pid>-*` scopes whose parent host is gone; reported, never cleaned.
   const readOrphanSubprocess = createOrphanSubprocessReader()
-  // #731: Windows ignores the 0600 every journal here is created with; give the a2a directory an owner-only ACL.
-  const a2aDirPrivacy = restrictDirToCurrentUser(join(home, 'a2a'))
-  if (a2aDirPrivacy.mode === 'windows-acl' && !a2aDirPrivacy.ok) logger.warn('a2a: could not restrict the a2a directory to the current user (%s); its journals keep the inherited ACL', a2aDirPrivacy.error)
   // The control API's user scope: tokens the owner issued with `a2a-net user issue` stand in for the browser owner.
   const ownerDelegates = new OwnerDelegates(join(home, 'a2a', 'owner-delegates.json'), join(home, 'a2a', 'owner-delegates-audit.jsonl'))
   configureOwnerDelegates(ownerDelegates)
@@ -2476,8 +2478,6 @@ export function apply(ctx: Context, bootConfig: Config): void {
     const reconcilePass = (): void => {
       if (reconcileCancelled || ctx.fiber.uid === null) return
       const interval = Math.max(50, config.wakeReconcileIntervalMs)
-      // #1488: a member that left the network is no longer one the host unloaded; this runs whether or not the host reconciles.
-      for (const id of idleReleased.keys()) if (!joinedSessions.has(id)) idleReleased.delete(id)
       if (!config.wakeReconcile || wakeFace() === undefined) {
         // Late-mounting wake face: keep the cadence so a session controller
         // that appears after apply still starts reconciling (the P3
@@ -2922,9 +2922,14 @@ export function apply(ctx: Context, bootConfig: Config): void {
         },
         log: message => logger.info('a2a: %s', message),
       })
-      // A session told something while it was being unloaded, or whose wake was refused, is asked awake again; one that left
-      // the network hears nothing later. A joined.json that cannot be read says nothing of who left.
-      for (const id of kept.sessions()) if (joinedCorruptHold || joinedSessions.has(id)) sayKept(id); else kept.take(id)
+      // One that left the network does not sleep any longer, and hears nothing later. A joined.json that cannot be read says nothing of who left.
+      for (const id of joinedCorruptHold ? [] : [...idleReleased.keys(), ...kept.sessions()]) if (!joinedSessions.has(id)) {
+        idleReleased.delete(id)
+        const words = kept.take(id).length
+        if (words > 0) logger.info(`a2a: seat ${id8(id)} left the network, and what was kept for it is dropped (${String(words)})`)
+      }
+      // A session told something while it was being unloaded, or whose wake was refused, is asked awake again.
+      for (const id of kept.sessions()) sayKept(id)
     }
     const cachedMemberSessionResetRead = createCachedMemberSessionResetReader(() => collectMemberSessionResetReading({
       enabled: config.superagentMemberSessionResetEnabled === true, logMiB: config.superagentMemberSessionResetLogMiB ?? 0, maxAgeHours: config.superagentMemberSessionResetMaxAgeHours ?? 0,

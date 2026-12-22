@@ -813,32 +813,33 @@ describe('any session that joined sleeps, and is woken by what comes for it (#99
     } finally { vi.useRealTimers(); looks.mockRestore(); await m.dispose() }
   }, 30_000)
 
-  it('the router, out of the network before it could be woken: what it was told is kept no longer', async () => {
-    const m = await mount(quiet)
-    const kept = (): string[] => Object.keys(JSON.parse(readFileSync(join(m.home, 'a2a', 'kept-words.json'), 'utf8')))
+  it('out of the network, a session counts as asleep no longer, and what the router was told meanwhile is kept no longer', async () => {
+    const m = await mount(quiet, { pair: true })
+    const kept = (): string[][] => ['kept-words.json', 'asleep.json'].map(file => Object.keys(JSON.parse(readFileSync(join(m.home, 'a2a', file), 'utf8'))).sort())
     let again: Awaited<ReturnType<typeof mount>> | undefined
     try {
       const ticket_id = await m.work()
       await vi.waitFor(() => { expect(m.assignments()).toBe(1) }, { timeout: 8_000 })
-      m.idle(m.R)
-      await m.gone(m.R)
+      m.idle(m.R, m.X)
+      await m.gone(m.R, m.X)
       m.broken.add(R_ID)
       await m.tool('a2a_ticket_report', m.M, { ticket_id, state: 'progress', summary: '核对到一半' })
       await m.dispose()
       // While nobody can tell who has joined, nobody is taken to have left.
       const joined = join(m.home, 'a2a', 'joined.json'), who = readFileSync(joined, 'utf8')
       writeFileSync(joined, 'not json')
-      again = await mount(quiet, { home: m.home, loaded: [M_ID] })
+      again = await mount(quiet, { pair: true, home: m.home, loaded: [M_ID] })
       await wait(300)
-      expect(kept()).toEqual([R_ID])
+      expect(kept()).toEqual([[R_ID], [R_ID, X_ID].sort()])
       await again.dispose()
       writeFileSync(joined, who)
-      again = await mount(quiet, { home: m.home, loaded: [M_ID] })
+      again = await mount(quiet, { pair: true, home: m.home, loaded: [M_ID] })
       again.broken.add(R_ID)
       await wait(300)
-      expect(kept()).toEqual([R_ID])
-      expect(await again.owner('/__dsh_a2a/leave', { id: R_ID })).toEqual({ id: R_ID })
-      await vi.waitFor(() => { expect(kept()).toEqual([]) }, { timeout: 5_000 })
+      expect(kept()).toEqual([[R_ID], [R_ID, X_ID].sort()])
+      for (const id of [R_ID, X_ID]) expect(await again.owner('/__dsh_a2a/leave', { id })).toEqual({ id })
+      await vi.waitFor(() => { expect(kept()).toEqual([[], []]) }, { timeout: 5_000 })
+      expect(readFileSync(join(m.home, 'a2a', 'plugin.log'), 'utf8')).toContain('left the network, and what was kept for it is dropped (1)\n')
     } finally { await (again ?? m).dispose() }
   }, 30_000)
 
