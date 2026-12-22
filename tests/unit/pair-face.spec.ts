@@ -757,7 +757,8 @@ describe('#1477 3b-5 §5 pair faces — a proposal through a relay', () => {
   async function setUp() {
     const clock = { at: NOW }
     const linkChecks: string[] = []
-    const hostB = makeHost({ team: 'beta', baseUrl: B_URL, now: () => clock.at, linkCheck: async url => { linkChecks.push(url); return {} } })
+    const linkAnswer: { value: Record<string, unknown> } = { value: {} }
+    const hostB = makeHost({ team: 'beta', baseUrl: B_URL, now: () => clock.at, linkCheck: async url => { linkChecks.push(url); return linkAnswer.value } })
     const audit: Array<Record<string, unknown>> = []
     const auditing = { ok: true }
     configureOwnerDelegates({
@@ -768,7 +769,7 @@ describe('#1477 3b-5 §5 pair faces — a proposal through a relay', () => {
     const review = { by: 'browser-owner' as const, at: iso(NOW), basis: 'pairing-confirmation' as const }
     expect(new PairedPeers(hostB.pairedPath, () => clock.at).add({ id: RELAY_PAIR, name: 'relay', baseUrl: R_URL, team: 'zone-r', publicKey: relay.publicKey, audiences: [R_URL], verifiedCallerUrls: [R_URL], review }).ok).toBe(true)
     const invite = (await hostB.call('/__dsh_a2a/pair', 'POST', { action: 'invite' }, { headers: ownerHeaders })).body.invite as PairInvite
-    return { clock, hostB, relay, a, invite, linkChecks, audit, auditing }
+    return { clock, hostB, relay, a, invite, linkChecks, linkAnswer, audit, auditing }
   }
   type SetUp = Awaited<ReturnType<typeof setUp>>
 
@@ -937,6 +938,9 @@ describe('#1477 3b-5 §5 pair faces — a proposal through a relay', () => {
     const sent = relayed(s)
     expect((await send(s, sent)).status).toBe(200)
     s.clock.at += 60_000
+    // What B's own check of A answers when both legs went through R (slice 5b).
+    s.linkAnswer.value = { status: 'ok', peer: A_URL, via: 'relay', relay: { relayPairId: RELAY_PAIR, grantId: BACK },
+      answer: { reverse: { status: 'ok', peer: B_URL, via: 'relay', relay: { relayPairId: 'pair_00000000000000a9', grantId: GRANT } } } }
     const res = await accept(s, sent, { note: 'read on host A itself, 12-21', verifyLink: true })
     expect(res).toMatchObject({ status: 200, body: {
       ok: true, pairId: sent.pairId, state: 'accepted', applied: [],
@@ -948,10 +952,14 @@ describe('#1477 3b-5 §5 pair faces — a proposal through a relay', () => {
         { id: GRANT, role: 'receiver', relayPairId: RELAY_PAIR, sourcePairId: sent.pairId, generation: 1, scope: ['direct', 'pair'] },
         { id: BACK, role: 'sender', relayPairId: RELAY_PAIR, targetPairId: sent.pairId, generation: 1, scope: ['direct', 'pair'] },
       ],
-      // §10: a peer reached only through R is checked through it from slice 5 on.
-      linkCheck: { ok: false, status: 'unavailable', reasons: ['link-check-unavailable'] },
+      // §10: checked the way any check goes, here through R both ways (slice 5c).
+      linkCheck: {
+        ok: true, bilateral: true,
+        outbound: { status: 'ok', via: 'relay', relay: { relayPairId: RELAY_PAIR, grantId: BACK } },
+        inbound: { status: 'ok', via: 'relay', relay: { relayPairId: 'pair_00000000000000a9', grantId: GRANT } },
+      },
     } })
-    expect(s.linkChecks).toEqual([])
+    expect(s.linkChecks).toEqual([A_URL])
     expect([grantsOf(s).lookup(GRANT).state, grantsOf(s).lookup(BACK).state]).toEqual(['active', 'active'])
     expect(s.audit.map(line => [line.who, line.action, line.target, line.generation, line.pairings])).toEqual([
       ['browser-owner', 'relay-grant.confirm', `${GRANT} ${BACK}`, '1 1', [RELAY_PAIR, sent.pairId]],
@@ -1305,6 +1313,8 @@ describe('#1477 3b-5 slice 4 pair faces — what A reads before proposing throug
     s.routes[PAIR] = s.receipt({ signed: { ts: String(NOW + 4 * 60_000) } })
     // The proposal kept went out under GRANT: another offer the relay holds, both its grants named, is no way for it.
     await refused({ grantId: 'grant_00000000000000e5', reverseId: 'grant_00000000000000f6' }, 409, 'kept-grant')
+    // Both refusals hold, another grant and a generation the relay does not offer: kept-grant, which reading again cannot fix (#1619 review).
+    await refused({ grantId: 'grant_00000000000000e5', reverseId: 'grant_00000000000000f6', generation: 9 }, 409, 'kept-grant')
     expect(pairRefusalNext('kept-grant')).toContain('fresh invite from the peer\'s owner')
     // The relay's owner changed GRANT and BACK meanwhile (same ids, generation 2): the kept proposal goes again only under
     // the offer the owner saw, so the old generation of either grant sends nothing, and generation 2 of both sends the

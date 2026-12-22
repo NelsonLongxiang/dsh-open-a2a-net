@@ -44,7 +44,7 @@ async function threeHosts() {
       try { return JSON.parse(text) as Record<string, any> } catch { throw new Error(`${path} answered ${String(res.status)}: ${text}`) }
     }
     const period = { notBefore: new Date(Date.now() - 60_000).toISOString(), expiresAt: new Date(Date.now() + 3_600_000).toISOString() }
-    const approved = await asOwnerOn(r, '/__dsh_a2a/relay-grants', { action: 'approve-pair', sourcePairId: AR, targetPairId: RB, scope: ['direct', 'pair'], ...period })
+    const approved = await asOwnerOn(r, '/__dsh_a2a/relay-grants', { action: 'approve-pair', sourcePairId: AR, targetPairId: RB, scope: ['direct', 'pair', 'check'], ...period })
     expect(approved).toMatchObject({ ok: true, grant: { role: 'relay' }, reverse: { role: 'relay' } })
     const invite = (await asOwnerOn(b, '/__dsh_a2a/pair', { action: 'invite' })).invite as { fingerprint: string; addresses: string[] }
     expect(invite.addresses).toEqual([b.baseUrl])
@@ -62,7 +62,7 @@ describe('#1477 3b-5 slice 4: A reads through R what it would propose to B under
       const shown = await asOwnerOn(a, '/__dsh_a2a/pair', { action: 'relay-offers', invite, relayPairId: AR })
       expect(shown, JSON.stringify(shown)).toMatchObject({
         ok: true, relayPairId: AR,
-        offers: [{ grant: [approved.grant.id, '1', ['direct', 'pair'], approved.grant.notBefore, approved.grant.expiresAt], reverse: [approved.reverse.id, '1', ['direct', 'pair'], approved.grant.notBefore, approved.grant.expiresAt], sourceUrl: a.baseUrl, targetKeyFp: invite.fingerprint, targetUrl: b.baseUrl }],
+        offers: [{ grant: [approved.grant.id, '1', ['direct', 'pair', 'check'], approved.grant.notBefore, approved.grant.expiresAt], reverse: [approved.reverse.id, '1', ['direct', 'pair', 'check'], approved.grant.notBefore, approved.grant.expiresAt], sourceUrl: a.baseUrl, targetKeyFp: invite.fingerprint, targetUrl: b.baseUrl }],
         peer: { team: 'beta', fingerprint: invite.fingerprint },
       })
       expect(shown.offers).toHaveLength(1)
@@ -75,7 +75,7 @@ describe('#1477 3b-5 slice 4: A reads through R what it would propose to B under
     }
   })
 
-  it('A proposes to B through R on the invite, B\'s owner accepts, and each end holds the pairing under R with the grant pair R\'s owner approved', async () => {
+  it('A proposes to B through R on the invite, B\'s owner accepts, and each end holds the pairing under R with the grant pair R\'s owner approved; the check on accept goes through R both ways (slice 5c)', async () => {
     const { a, b, keyOf, asOwnerOn, approved, invite, dispose } = await threeHosts()
     try {
       const proposed = await asOwnerOn(a, '/__dsh_a2a/pair', { action: 'propose', invite, relayPairId: AR, grantId: approved.grant.id, generation: 1, reverseId: approved.reverse.id, reverseGeneration: 1, basis: 'peer-host-ui' })
@@ -83,8 +83,14 @@ describe('#1477 3b-5 slice 4: A reads through R what it would propose to B under
       const pairId = proposed.pairId as string
       const pending = ((await (await fetch(`${b.baseUrl}/__dsh_a2a/pair`, { headers: mockGuiLogin() })).json()) as { pending: Array<Record<string, unknown>> }).pending
       expect(pending.map(entry => entry.pairId)).toEqual([pairId])
-      const accepted = await asOwnerOn(b, '/__dsh_a2a/pair', { action: 'accept', pairId, basis: 'offline', fingerprint: hostKeyFingerprint(await keyOf(a)), addresses: [a.baseUrl] })
+      const accepted = await asOwnerOn(b, '/__dsh_a2a/pair', { action: 'accept', pairId, basis: 'offline', fingerprint: hostKeyFingerprint(await keyOf(a)), addresses: [a.baseUrl], verifyLink: true })
       expect(accepted, JSON.stringify(accepted)).toMatchObject({ ok: true, pairId })
+      // B checks A under its sender grant (the reverse) through R, and A checks back under its own (the grant), through R too.
+      expect(accepted.linkCheck, JSON.stringify(accepted.linkCheck)).toMatchObject({
+        ok: true, bilateral: true,
+        outbound: { status: 'ok', via: 'relay', relay: { relayPairId: RB, grantId: approved.reverse.id } },
+        inbound: { status: 'ok', via: 'relay', relay: { relayPairId: AR, grantId: approved.grant.id } },
+      })
 
       const bookOf = (node: Node) => new PairedPeers(join(node.home, 'a2a', 'paired-peers.json'))
       const grantOf = (node: Node, id: string) => new RelayGrants(join(node.home, 'a2a', 'relay-grants.json'), pairingIn(bookOf(node))).lookup(id)

@@ -264,6 +264,7 @@ describe('#838 S2e host pairings panel', () => {
     button(panel.root, '同意配对').click(); await flush(); await flush()
     expect(act).toHaveBeenCalledWith({ action: 'accept', pairId: 'pair_0123456789abcdef', verifyLink: true })
     expect(panel.root.textContent).toContain('双向通过')
+    expect(panel.root.textContent).not.toContain('转述')
     expect(panel.waiting()).toBe(0)
 
     button(panel.root, '双向体检').click(); await flush()
@@ -308,9 +309,10 @@ describe('#838 S2e host pairings panel', () => {
     }
 
     let state = snapshot({ pending: [pendingRow({ ops: [], relay })] })
+    const leg = { status: 'ok', via: 'relay', relay: { relayPairId: 'pair_00000000000000b2', grantId: 'grant_00000000000000d4' } }
     const act = vi.fn(async (body: Record<string, unknown>) => {
       if (body.action === 'accept') state = snapshot()
-      return { status: 200, body: { ok: true } }
+      return { status: 200, body: { ok: true, ...(body.action === 'accept' ? { linkCheck: { ok: true, status: 'ok', bilateral: true, outbound: leg, inbound: leg } } : {}) } }
     })
     const panel = createHostPairingsPanel({ read: async () => ({ status: 200, body: state }), act, copy: async () => {}, now: () => Date.parse('2026-12-14T12:00:00.000Z') })
     document.body.replaceChildren(panel.root)
@@ -338,8 +340,9 @@ describe('#838 S2e host pairings panel', () => {
     card.querySelector<HTMLSelectElement>('.wb-host-pair-basis')!.value = 'offline'
     card.querySelector<HTMLInputElement>('.wb-host-pair-note')!.value = '  电话核对  '
     accept.click(); await flush(); await flush()
-    // No verifyLink: the direct link check is not how a relayed pairing is checked.
-    expect(act.mock.calls).toEqual([[{ action: 'accept', pairId: 'pair_0123456789abcdef', basis: 'offline', fingerprint: FP64_PEER, addresses: ['http://10.0.0.2:3080'], note: '电话核对' }]])
+    // Checked the way any check goes: through the relay a grant open to check names, else straight (slice 5c).
+    expect(act.mock.calls).toEqual([[{ action: 'accept', pairId: 'pair_0123456789abcdef', basis: 'offline', fingerprint: FP64_PEER, addresses: ['http://10.0.0.2:3080'], note: '电话核对', verifyLink: true }]])
+    expect(panel.root.querySelector('.wb-sa-status')?.textContent).toBe('已同意配对 pair_0123456789abcdef（立即生效） · 双向通过 · 出站: ok（经中继转述） · 入站: ok（经中继转述）')
     expect(panel.waiting()).toBe(0)
   })
 
@@ -676,6 +679,23 @@ describe('#1477 3b-5 slice 4: the owner proposes to a peer with the invite its o
     expect(act).toHaveBeenCalledTimes(3)
   })
 
+  it('keeps the offer on a kept-grant refusal, shows the host\'s error and next step, and sends the same proposal again (#1619 review)', async () => {
+    const KEPT = { status: 409, body: { ok: false, code: 'kept-grant', error: 'went out under grant_00000000000000aa, not grant_00000000000000c3', next: 'propose under that grant while the relay offers it, or else with a fresh invite from the peer\'s owner' } }
+    const act = vi.fn(async (body: Record<string, unknown>): Promise<Answer> => body.action === 'relay-offers' ? { status: 200, body: OFFERS } : KEPT)
+    const m = await mount(act)
+    await m.paste(JSON.stringify(PEER_INVITE))
+    await m.choose(RELAY)
+    await m.propose()
+    await flush(); await flush()
+    expect(m.status()).toBe('went out under grant_00000000000000aa, not grant_00000000000000c3 · 下一步：propose under that grant while the relay offers it, or else with a fresh invite from the peer\'s owner')
+    expect(m.panel.root.querySelector('.wb-host-pair-propose-offer .wb-host-pair-offer')).not.toBeNull()
+    expect(act.mock.calls.map(([body]) => body.action)).toEqual(['relay-offers', 'propose'])
+    await m.propose()
+    await flush(); await flush()
+    expect(act.mock.calls.map(([body]) => body.action)).toEqual(['relay-offers', 'propose', 'propose'])
+    expect(act.mock.calls[2]).toEqual(act.mock.calls[1])
+  })
+
   it('says the offer changed only on the route and invite a proposal was refused under', async () => {
     const RELAY2 = 'pair_00000000000000a3'
     const held: Array<(answer: Answer) => void> = []
@@ -694,6 +714,15 @@ describe('#1477 3b-5 slice 4: the owner proposes to a peer with the invite its o
     expect(act.mock.calls.map(([body]) => body.action)).toEqual(['relay-offers', 'propose'])
     await m.choose(RELAY2)
     await flush()
+    expect(m.status()).toBe('已读到中继的要约，核对后选依据再提出')
+    // The owner read another invite while a proposal was out on the same route: its no-offer reads nothing again and marks
+    // nothing; the one read that follows is the new invite's own (#1619 review).
+    await m.propose()
+    await m.paste(JSON.stringify({ ...PEER_INVITE, nonce: 'NONCE-PEER-535353' }))
+    const calls = act.mock.calls.length
+    held.shift()!({ status: 409, body: { ok: false, code: 'no-offer', error: 'no such offer', next: 'read its offers again (relay-offers)' } })
+    await flush(); await flush()
+    expect(act.mock.calls.slice(calls).map(([body]) => [body.action, (body.invite as { nonce?: string } | undefined)?.nonce])).toEqual([['relay-offers', 'NONCE-PEER-535353']])
     expect(m.status()).toBe('已读到中继的要约，核对后选依据再提出')
   })
 })
