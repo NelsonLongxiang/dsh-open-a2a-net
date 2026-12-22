@@ -34,21 +34,22 @@ export interface QueueRow {
   readonly deliveredTo?: string
 }
 
-/** How many receipt-owing tasks this host holds pending and unanswered for `team`. */
-export function queuedFor(rows: readonly QueueRow[], team: string): number {
+/** How many receipt-owing tasks this host holds pending and unanswered for `team`. `sender` is the seat that asks: what it
+ * owes itself is no queue of the canvas it writes to, whose other members take the message. */
+export function queuedFor(rows: readonly QueueRow[], team: string, sender?: string): number {
   return rows.filter(row => row.status === 'pending' && row.receiptExpected !== false && row.answeredAt === undefined && row.acknowledgedAt === undefined &&
     (row.direction === 'inbound' || row.peer === 'local') &&
-    (row.team === team || row.deliveredTo === team)).length
+    (row.team === team || row.deliveredTo === team) && (sender === undefined || row.deliveredTo !== sender)).length
 }
 
 /** The refusal text when `team`'s queue is full, else undefined. `cap <= 0` disables the guard. */
-export function queueFullRefusal(rows: readonly QueueRow[], team: string, message: string, cap: number, mailbox: boolean, ownTask: (taskId: string) => boolean): string | undefined {
+export function queueFullRefusal(rows: readonly QueueRow[], team: string, message: string, cap: number, mailbox: boolean, ownTask: (taskId: string) => boolean, sender?: string): string | undefined {
   // A config without the key (old patch layer, test harness) gets the shipped default, not "no cap".
   const limit = typeof cap === 'number' && Number.isFinite(cap) ? cap : DEFAULT_TARGET_QUEUE_CAP
   if (limit <= 0 || mailbox) return undefined
   const receipt = parseReceipt(message)
   if (receipt !== null && receipt.taskId !== '' && ownTask(receipt.taskId)) return undefined
-  const queued = queuedFor(rows, team)
+  const queued = queuedFor(rows, team, sender)
   if (queued < limit) return undefined
   return `target-queue-full (gh#224): "${team}" already has ${String(queued)} task(s) not yet answered by the target (cap ${String(limit)}) — nothing was delivered. Wait for a receipt from it (a2a inbox / a2a_tasks), or send again later with a NEW task id (this one is recorded as failed); do not resend in a loop. A task that never gets a receipt turns dead after taskStaleTtlMs and stops counting.`
 }

@@ -31,19 +31,54 @@ async function setup(extra: Record<string, unknown> = {}) {
   const dispatch = async (task: string) => await post(n, '/a2a/direct', { team: TEAM, caller_session: 'dsh', callback: CLI, task_id: task, message: 'work ' + task, wait: false })
   return { n, agent, expire, dispatch }
 }
+/** A second session of the host, on the network and on these canvases. */
+async function another(n: MeshNode, agent: Agent, canvases: string[]) {
+  const other = { id: SessionId('session-8888888811112222'), session: { events: [] }, steer() {}, followup() {} } as unknown as Agent
+  n.agents.roots = () => [agent, other]
+  n.ctx.emit('agent/created', { agent: other })
+  await post(n, '/__dsh_a2a/join', { id: String(other.id) })
+  for (const name of canvases) await post(n, '/__dsh_a2a/canvas', { action: 'add-member', name, id: String(other.id) })
+  return other
+}
+const route = async (n: MeshNode, from: Agent, team: string) => await n.ctx.tools.get('a2a_route')!.execute({ team, message: 'one more request', async: true }, runContext(from)) as { ok: boolean; code?: number; error?: string; next?: string }
 describe('#253 answered work is not queued, but remains owed', () => {
+  // Scope routing off in the #282 cases: they target the queue gate on the model-tool path, not the scope gate.
   it('#282 S1: a model a2a_route into a full queue returns -32009 with one next step', async () => {
-    // Scope routing off: this case targets the queue gate on the model-tool path, not the scope gate.
     const { n, agent, dispatch } = await setup({ teamScope: false })
     for (let i = 0; i < 3; i++) expect((await dispatch('next-' + i)).delivered).toBe(true)
-    const other = { id: SessionId('session-8888888811112222'), session: { events: [] }, steer() {} } as unknown as Agent
-    n.agents.roots = () => [agent, other]
-    n.ctx.emit('agent/created', { agent: other })
-    await post(n, '/__dsh_a2a/join', { id: String(other.id) })
-    await post(n, '/__dsh_a2a/canvas', { action: 'add-member', name: 'ops', id: String(other.id) })
-    const result = await n.ctx.tools.get('a2a_route')!.execute({ team: TEAM, message: 'a fourth request', async: true }, runContext(other)) as { ok: boolean; code?: number; next?: string }
-    expect(result).toMatchObject({ ok: false, code: -32009 })
-    expect(result.next).toContain('wait for a receipt from the target')
+    const other = await another(n, agent, ['ops'])
+    const refused = async (team: string) => {
+      const result = await route(n, other, team)
+      expect(result).toMatchObject({ ok: false, code: -32009 })
+      expect(result.next).toContain('wait for a receipt from the target')
+      // That one reason is all it says: neither that nobody publishes the team, nor to try another member of it.
+      expect(result.error).toMatch(/^target-queue-full /)
+      expect(result.error).not.toMatch(/not published|no live or wakeable/)
+    }
+    await refused(TEAM)
+    for (let i = 0; i < 3; i++) expect((await route(n, other, 'dsh/canvas/ops')).ok).toBe(true)
+    await refused('dsh/canvas/ops')
+  })
+  it('#282 S1: nobody is told to wait for what the sender owes itself, or for one who is archived or left', async () => {
+    const { n, agent } = await setup({ teamScope: false })
+    const registry = { archivedSessionIds: [] as string[] }, PAIR = 'dsh/canvas/pair'
+    n.ctx.provide('workspaceRegistry', registry as never)
+    await post(n, '/__dsh_a2a/canvas', { action: 'create', name: 'pair' })
+    await post(n, '/__dsh_a2a/canvas', { action: 'add-member', name: 'pair', id: ID })
+    const other = await another(n, agent, ['pair'])
+    for (let i = 0; i < 3; i++) expect((await route(n, other, PAIR)).ok).toBe(true)
+    expect((await route(n, other, PAIR)).code).toBe(-32009)
+    // The three are the first one's own: the other member of the canvas is free to take what it asks.
+    expect(await route(n, agent, PAIR)).toMatchObject({ ok: true })
+
+    registry.archivedSessionIds = [ID]
+    const into = async (team: string) => { const result = await route(n, other, team); expect(result.ok).toBe(false); expect(result.error).not.toContain('target-queue-full'); return result }
+    for (const team of [TEAM, PAIR]) expect((await into(team)).error).toContain('it is archived')
+
+    registry.archivedSessionIds = []
+    await post(n, '/__dsh_a2a/leave', { id: ID })
+    expect(await into(PAIR)).toMatchObject({ code: -32004, error: expect.stringContaining('no live or wakeable member besides the initiating session') })
+    expect(await into(TEAM)).toMatchObject({ code: -32004, error: expect.stringContaining('is not published by any configured peer') })
   })
   it('an expired CLI prevents receipt delivery while finals release capacity and preserve pending rows', async () => {
     const { n, agent, expire, dispatch } = await setup()

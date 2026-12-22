@@ -6257,8 +6257,10 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
         code: -32004,
       }
     }
+    // #282 S1: a full local queue means the target is here and busy. Waiting is the only right next step, so nothing else is said.
+    const queueFull = failures.find(entry => entry.startsWith('local: target-queue-full'))
+    if (queueFull !== undefined) return { ok: false, error: queueFull.slice('local: '.length), code: WIRE_ERROR_QUEUE_FULL, next: QUEUE_FULL_NEXT }
     const remote = failures.filter(entry => !entry.startsWith('local: '))
-    const queueFull = failures.some(entry => entry.startsWith('local: target-queue-full'))
     const suffix = team.slice(team.indexOf('/') + 1)
     const near = [...new Set([
       ...joinedSessions.list().map(id => `${config.team}/${id8(id)}`),
@@ -6274,10 +6276,9 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
       `team "${team}" is not published by any configured peer${remote.length > 0 ? ` (unresolved delegations: ${remote.join('; ')})` : ''}`,
       ...failures.filter(entry => entry.startsWith('local: ')).map(entry => `local reason: ${entry.slice('local: '.length)}`),
       near.length > 0 ? `nearby advertised teams: ${near.join(', ')}` : undefined,
-      // #282 S1: a full local queue means the target exists and is busy — waiting is the only right next step.
-      queueFull ? `next: ${QUEUE_FULL_NEXT}` : 'next: enumerate live alternatives with a2a_teams; do not retry unchanged; joining is the target session\'s own gesture (its sidebar) — relay that request to the human',
+      'next: enumerate live alternatives with a2a_teams; do not retry unchanged; joining is the target session\'s own gesture (its sidebar) — relay that request to the human',
     ].filter((line): line is string => line !== undefined)
-    return queueFull ? { ok: false, error: lines.join(' — '), code: WIRE_ERROR_QUEUE_FULL, next: QUEUE_FULL_NEXT } : { ok: false, error: lines.join(' — '), code: -32004 }
+    return { ok: false, error: lines.join(' — '), code: -32004 }
   }
 
   actTools.registerRoute()
@@ -6754,7 +6755,9 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
       // gh#131: one of this host's own handles is a local member, never a directory target.
       const remoteTargets = canvasName !== undefined ? ((resolve) => canvasStore.remoteMembersOf(canvasName).filter(ref => resolve(ref) === undefined && (memberProvenance(ref, canvasStore.ownerKeyOf(ref), encodePublicKey(createPublicKey(nodePrivateKey))) !== 'conflict')))(localHandleResolver()) : []
       const targets = remoteTargets.length > 0 ? [...remoteTargets] : [args.team]
-      if (remoteTargets.length > 0) {
+      if (outcome !== undefined) {
+        // Refused here for a reason of its own, above: that is the one to read.
+      } else if (remoteTargets.length > 0) {
         failures.push(`local: canvas team "${args.team}" has no live or wakeable local member`)
       } else if (canvasName !== undefined && canvasStore.hasTeam(canvasName)) {
         // Issue #41: no remote members and no usable local tier — the only
@@ -6854,14 +6857,6 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
       recordActivity('out', team, callerSession ?? 'local', false)
       return { ok: false, error: idRefusal, code: -32000, next: 'Use a header-safe ASCII task id (letters, digits, `.`, `_`, `-`) and retry.' }
     }
-    // gh#224: a full target queue refuses a same-host delivery as the wire face does (receipts, CLI mailboxes pass).
-    // p1-mailbox-owes (S33): a deposit that declares it owes receipts is under the cap like a session.
-    // superagent v4: a request to the team's A2A address is a Trigger; the engine's worker slots govern it, not this cap.
-    const queueRefusal = handoffDeliveryId===undefined&&parseReceipt(message)===null&&!taskLedger.receiptCapacityAvailable(taskIdFromCaller)?taskLedger.receiptCapacityRefusal('nothing delivered'):queueFullRefusal(taskLedger.list(), team, message, config.targetQueueCap, (cliDeposits.get(mailTeam) !== undefined && !cliDeposits.owes(mailTeam)) || superagentHost?.a2aAddress === mailTeam, ownTask)
-    if (queueRefusal !== undefined) {
-      recordActivity('out', team, callerSession ?? 'local', false)
-      return { ok: false, error: queueRefusal, code: WIRE_ERROR_QUEUE_FULL, next: QUEUE_FULL_NEXT }
-    }
     const canvasName = parseCanvasTeamName(team)
     // Issue #41 shape note: the caller label is the WIRE form (<zone>/<id8>
     // or a session label) and quick-dispatch BORROWS a live session's team
@@ -6873,21 +6868,33 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
     // #1408: reconcile with joined.json before deciding locality so forward and reverse divergence
     // converge deterministically (parity with /a2a/direct and owner faces).
     syncJoinedFromDisk()
-    const teamIsLocal = team === config.team
+    const isArchived = archivedSessionFilter()
+    const named = joinedSessions.list().find(id => `${config.team}/${id8(id)}` === team)
+    // Somebody here who can take it.
+    const canTake = team === config.team
       || resolveAgentForTeam(team) !== undefined
-      || joinedSessions.list().some(id => `${config.team}/${id8(id)}` === team)
+      || (named !== undefined && isArchived?.(named) !== true)
       // Issue #41 (self-route rule on canvas tiers): the initiator's own
       // member slot never makes the team local — an exempt local tier must
       // fall through to the remote members instead of echoing home.
       || (canvasName !== undefined && (canvasLiveAgent(canvasName, callerNodeId) !== undefined || canvasColdMemberId(canvasName, callerNodeId) !== undefined))
-      // #1291: a canvas whose only local member is archived is still this host's to answer, with the archive remedy.
-      || (canvasName !== undefined && runsArchived(team, callerNodeId))
+    // #1291: an archived session, or a canvas whose only local member is archived, is still this host's to answer, with the archive remedy.
+    const teamIsLocal = canTake || named !== undefined || (canvasName !== undefined && runsArchived(team, callerNodeId))
+    const cliRow = cliDeposits.get(mailTeam)
+    // gh#224: a full target queue refuses a same-host delivery as the wire face does (receipts, CLI mailboxes pass).
+    // p1-mailbox-owes (S33): a deposit that declares it owes receipts is under the cap like a session.
+    // superagent v4: a request to the team's A2A address is a Trigger; the engine's worker slots govern it, not this cap.
+    // A queue is a reason to wait only while somebody here works it off: not one who left or is archived, nor the sender itself.
+    const queueRefusal = handoffDeliveryId===undefined&&parseReceipt(message)===null&&!taskLedger.receiptCapacityAvailable(taskIdFromCaller)?taskLedger.receiptCapacityRefusal('nothing delivered'):!canTake&&cliRow===undefined?undefined:queueFullRefusal(taskLedger.list(), team, message, config.targetQueueCap, (cliRow !== undefined && !cliDeposits.owes(mailTeam)) || superagentHost?.a2aAddress === mailTeam, ownTask, callerNodeId === undefined ? undefined : `${config.team}/${id8(callerNodeId)}`)
+    if (queueRefusal !== undefined) {
+      recordActivity('out', team, callerSession ?? 'local', false)
+      return { ok: false, error: queueRefusal, code: WIRE_ERROR_QUEUE_FULL, next: QUEUE_FULL_NEXT }
+    }
     // gh#45 CLI mailbox: a delivery targeting a DEPOSITED CLI handle is
     // local by definition — it lands in the deposit's mailbox (the CLI
     // polls while alive; receipts and messages never wake anything).
     // The settler of any receipt on this path: this host's own caller (in-process).
     const localSettler: Settler = { caller: callerSession ?? '', proof: 'in-process', ingress: 'local' }
-    const cliRow = cliDeposits.get(mailTeam)
     if (cliRow !== undefined) {
       // #114 S4 (design §4.5): a receipt dropped into a local CLI mailbox is
       // exactly the settlement a CLI-originated task waits for — settle it,

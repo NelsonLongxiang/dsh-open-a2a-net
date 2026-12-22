@@ -3,7 +3,7 @@
   "sourceCommit": "21a5119",
   "scope": "Committed source only; no deployment inference",
   "sources": {
-    "src/index.ts": "15d39e67f9e6eb62e910d669c448b86f6c94a1dab2952dbc725b75858bc885b4",
+    "src/index.ts": "abacdc64d7acb26b0727fefbd8c4c177001395ef92604e1755038ddcb24a42f8",
     "src/faces/admin.ts": "2c113c165c3a70d0c8ff5b018bbdfabe919eb7df8821392784ea99db0e8d4064",
     "src/canvas-store.ts": "7349ac48c7f5ca199a5113ae4304d2114f3d53fe5bdd72e61d7442526a6ac8a3",
     "src/peer-store.ts": "71c914eaf00d18c37e694d3546cdc2a867a102af9eabfcf8e58340ea998ab62a",
@@ -225,7 +225,7 @@
     {
       "page": "p1-arch",
       "cell": "e3",
-      "ref": "src/index.ts:6872",
+      "ref": "src/index.ts:6867",
       "expect": "const callerNodeId = originAgentId"
     },
     {

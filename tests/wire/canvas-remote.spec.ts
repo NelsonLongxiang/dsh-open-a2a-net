@@ -133,6 +133,36 @@ describe('canvas team remote-member routing', () => {
     expect(owed!.sender).toEqual({ kind: 'host', id: 'canvas-remote-test' })
   })
 
+  it('#282 S1: a full member here and one elsewhere that fails are both named, and not that nobody is here', async () => {
+    const { generateKeyPairSync } = await import('node:crypto')
+    const { signCard } = await import('../../src/card.ts')
+    const card = {
+      ...signCard({ name: 'remote node', session: 'sess-r', team: 'nel157', capabilities: { route: true, async: true }, expiresAt: Date.now() + 60_000 }, generateKeyPairSync('ed25519').privateKey),
+      sessionTeams: [{ team: MEMBER_HANDLE, name: 'remote-agent', description: 'remote session team' }],
+    }
+    const realFetch = globalThis.fetch
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => url === 'http://peer-x/.well-known/agent-card.json' ? new Response(JSON.stringify(card))
+      : url === 'http://peer-x/a2a/direct' ? new Response(JSON.stringify({ error: 'the far one is full too', code: -32009, delivered: false, task_status: 'TASK_STATE_FAILED' })) : await realFetch(url, init))
+    const m = await mount([{ name: 'ops', members: [MEMBER_HANDLE] }])
+    mounted.push(m.dispose)
+    const post = async (path: string, body: object) => await fetch(`http://127.0.0.1:${String(m.port)}/__dsh_a2a/${path}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+    const [here, sender] = await Promise.all(['session-0123456789abcdef', 'session-fedcba9876543210'].map(async (id) => {
+      const agent = { id, session: { events: [] }, steer() {}, followup() {} } as unknown as Agent
+      ;(m.ctx.get('agents') as unknown as FakeMultiAgents).agents.push(agent)
+      m.ctx.emit('agent/created', { agent } as never)
+      await post('join', { id })
+      return agent
+    }))
+    for (const agent of [here, sender]) await post('canvas', { action: 'add-member', name: 'ops', id: String(agent!.id) })
+
+    const route = async () => await m.ctx.tools.get('a2a_route')!.execute({ team: 'dsh/canvas/ops', message: 'one more', async: true }, { ...noAgent(), agent: sender } as ToolRunContext) as { ok: boolean; error?: string; code?: number }
+    for (let i = 0; i < 3; i++) expect((await route()).ok).toBe(true)
+    const result = await route()
+    expect(result).toMatchObject({ ok: false, code: -32004 })
+    expect(result.error).toMatch(/failed on every candidate: local: target-queue-full .*the far one is full too/)
+    expect(result.error).not.toContain('no live or wakeable')
+  })
+
   it('reports honest exhaustion when no peer publishes the member handle', async () => {
     const realFetch = globalThis.fetch
     vi.stubGlobal('fetch', (url: string, init?: { method?: string }) => {
