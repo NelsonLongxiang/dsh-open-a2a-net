@@ -325,6 +325,44 @@ describe('#125 P2a same-host explicit canvas delegation (end-to-end)', () => {
     }
   }, 60_000)
 
+  it('#224: a task that was handed on is in the queue of its new holder, and out of the former one\'s', async () => {
+    const host = await bootMultiSeatHost()
+    const { caller, a, b } = host.seats
+    try {
+      for (const name of ['ops', 'more']) {
+        expect((await host.post('/__dsh_a2a/canvas', { action: 'create', name })).body.ok).toBe(true)
+        for (const id of [a.id, b.id, caller.id]) expect((await host.post('/__dsh_a2a/canvas', { action: 'add-member', name, id })).body.ok).toBe(true)
+      }
+      const send = async (from: TestSeat, team: string) => await host.route(from, { team, message: 'inspect release', async: true })
+      const hand = async (task: unknown) => await host.route(a, { team: b.handle, message: 'take this', handoff_task_id: String(task), async: true })
+      const queued = async () => {
+        const { sessions } = await fetch(`${host.baseUrl}/__dsh_a2a/state`).then(r => r.json()) as { sessions: Array<{ id: string; queued?: number }> }
+        return [a, b].map(seat => sessions.find(row => row.id === seat.id)?.queued)
+      }
+      const tasks: unknown[] = []
+      for (let i = 0; i < 3; i++) tasks.push((await send(caller, 'dsh/canvas/ops')).task_id)
+      expect(await send(caller, a.handle)).toMatchObject({ ok: false, code: -32009 })
+      expect(await queued()).toEqual([3, 0])
+
+      // The third is booked to its new holder before it is delivered: it is not in its own way.
+      for (const task of tasks) expect(await hand(task)).toMatchObject({ ok: true, delegated: true })
+      expect(await queued()).toEqual([0, 3])
+      expect(await send(caller, b.handle)).toMatchObject({ ok: false, code: -32009 })
+      expect(await send(caller, a.handle)).toMatchObject({ ok: true })
+      // What the asker holds itself is no queue of the canvas it asks.
+      expect(await send(caller, 'dsh/canvas/ops')).toMatchObject({ ok: false, code: -32009 })
+      expect(await send(b, 'dsh/canvas/ops')).toMatchObject({ ok: true })
+
+      // One more than the new holder may have stays where it is.
+      const { task_id: fourth } = await send(caller, 'dsh/canvas/more')
+      expect(await hand(fourth)).toMatchObject({ ok: false, code: -32009 })
+      expect(host.readLedger().tasks.find(t => t.taskId === fourth)).toMatchObject({ deliveredTo: a.handle })
+      expect(host.readLedger().tasks.find(t => t.taskId === fourth)?.delegations).toBeUndefined()
+    } finally {
+      await host.dispose()
+    }
+  }, 60_000)
+
   it('delivers handoff_task_id without async:true on the async receipt path, suppresses former holder auto-receipt, and settles via delegated tail (#1374 review)', async () => {
     const host = await bootMultiSeatHost()
     const { caller, a, d } = host.seats

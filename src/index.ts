@@ -1321,7 +1321,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
   const sidebarSends = new SidebarSends(join(home, 'a2a', 'sidebar-sends.json'))
   const refuseIfFlooded = createFloodGuard(idempotencyStore, recordActivity)
   const ownTask = (taskId: string): boolean => taskLedger.list().some(r => r.taskId === taskId) || taskLedger.archive().some(r => r.taskId === taskId)
-  const refuseIfQueueFull = createQueueGuard(() => taskLedger.list(), () => config.targetQueueCap, ownTask, idempotencyStore, recordActivity, id=>reminderView(taskLedger.reminderState(id)),()=>taskLedger.receiptCapacityAvailable(),()=>taskLedger.receiptCapacityRefusal('no new work delivered; retained results require reconciliation'))
+  const refuseIfQueueFull = createQueueGuard(() => taskLedger.list(), () => config.targetQueueCap, ownTask, idempotencyStore, recordActivity, id=>reminderView(taskLedger.reminderState(id)),()=>taskLedger.receiptCapacityAvailable(),()=>taskLedger.receiptCapacityRefusal('no new work delivered; retained results require reconciliation'), team => takersOf(team))
 
   // Unmasked-identity suppression: gossip mirrors peer lists back and forth,
   // so a URL whose fetch just proved it serves this node — or an already
@@ -2165,6 +2165,23 @@ export function apply(ctx: Context, bootConfig: Config): void {
     const isArchived = archivedSessionFilter()
     return canvasLocalMembersOf(name, true).find(id =>
       id !== skipId && joinedSessions.has(id) && notLoaded(id) && isArchived?.(id) !== true)
+  }
+
+  /**
+   * The sessions here, by handle, that can take what a team is sent: the one it names, or a canvas's members besides the
+   * sender (`skipId`). Issue #41: the sender's own slot never makes a canvas local, or the message would come home to it.
+   * Each is joined and not archived; one that is not loaded is woken for it. Undefined for the process team and for a CLI
+   * on deposit: those take what they are sent themselves.
+   */
+  function takersOf(team: string, skipId?: string): ReadonlySet<string> | undefined {
+    if (team === config.team || cliDeposits.get(teamMailboxOf(team) ?? team) !== undefined) return undefined
+    // #1408: reconcile with joined.json before deciding locality so forward and reverse divergence
+    // converge deterministically (parity with /a2a/direct and owner faces).
+    syncJoinedFromDisk()
+    const canvas = parseCanvasTeamName(team), isArchived = archivedSessionFilter()
+    const handle = (id: string): string => `${config.team}/${id8(id)}`
+    const ids = canvas === undefined ? joinedSessions.list().filter(id => handle(id) === team) : canvasLocalMembersOf(canvas, true).filter(id => id !== skipId && joinedSessions.has(id))
+    return new Set(ids.filter(id => isArchived?.(id) !== true).map(handle))
   }
 
   /**
@@ -6764,7 +6781,7 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
         // remaining candidate shape is the initiator itself, and routing
         // there would loop. Name it instead of letting the directory walk
         // report an unrelated miss.
-        failures.push(`local: canvas team "${args.team}" has no live or wakeable member besides the initiating session — routing to a canvas team whose only member is the caller itself would loop; target another member's team handle directly`)
+        failures.push(`local: canvas team "${args.team}" has no live or wakeable member besides the initiating session — routing there would loop`)
       }
       const candidatePool: Array<{ candidate: string; target: string }> = []
       for (const target of targets) {
@@ -6865,27 +6882,17 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
     // (same shape as a member slot) passed down by routeTrunk; the host face
     // passes none and never exempts.
     const callerNodeId = originAgentId
-    // #1408: reconcile with joined.json before deciding locality so forward and reverse divergence
-    // converge deterministically (parity with /a2a/direct and owner faces).
-    syncJoinedFromDisk()
-    const isArchived = archivedSessionFilter()
-    const named = joinedSessions.list().find(id => `${config.team}/${id8(id)}` === team)
-    // Somebody here who can take it.
-    const canTake = team === config.team
-      || resolveAgentForTeam(team) !== undefined
-      || (named !== undefined && isArchived?.(named) !== true)
-      // Issue #41 (self-route rule on canvas tiers): the initiator's own
-      // member slot never makes the team local — an exempt local tier must
-      // fall through to the remote members instead of echoing home.
-      || (canvasName !== undefined && (canvasLiveAgent(canvasName, callerNodeId) !== undefined || canvasColdMemberId(canvasName, callerNodeId) !== undefined))
-    // #1291: an archived session, or a canvas whose only local member is archived, is still this host's to answer, with the archive remedy.
-    const teamIsLocal = canTake || named !== undefined || (canvasName !== undefined && runsArchived(team, callerNodeId))
+    const takers = takersOf(team, callerNodeId)
+    const teamIsLocal = takers === undefined || takers.size > 0
+      // #1291: an archived session, or a canvas whose only local member is archived, is still this host's to answer, with the archive remedy.
+      || joinedSessions.list().some(id => `${config.team}/${id8(id)}` === team)
+      || (canvasName !== undefined && runsArchived(team, callerNodeId))
     const cliRow = cliDeposits.get(mailTeam)
     // gh#224: a full target queue refuses a same-host delivery as the wire face does (receipts, CLI mailboxes pass).
     // p1-mailbox-owes (S33): a deposit that declares it owes receipts is under the cap like a session.
     // superagent v4: a request to the team's A2A address is a Trigger; the engine's worker slots govern it, not this cap.
-    // A queue is a reason to wait only while somebody here works it off: not one who left or is archived, nor the sender itself.
-    const queueRefusal = handoffDeliveryId===undefined&&parseReceipt(message)===null&&!taskLedger.receiptCapacityAvailable(taskIdFromCaller)?taskLedger.receiptCapacityRefusal('nothing delivered'):!canTake&&cliRow===undefined?undefined:queueFullRefusal(taskLedger.list(), team, message, config.targetQueueCap, (cliRow !== undefined && !cliDeposits.owes(mailTeam)) || superagentHost?.a2aAddress === mailTeam, ownTask, callerNodeId === undefined ? undefined : `${config.team}/${id8(callerNodeId)}`)
+    // A task that is handed on is its new holder's already, before it is delivered: it is not in its own way.
+    const queueRefusal = handoffDeliveryId===undefined&&parseReceipt(message)===null&&!taskLedger.receiptCapacityAvailable(taskIdFromCaller)?taskLedger.receiptCapacityRefusal('nothing delivered'):queueFullRefusal(taskLedger.list().filter(row => row.taskId !== taskIdFromCaller), team, message, config.targetQueueCap, (cliRow !== undefined && !cliDeposits.owes(mailTeam)) || superagentHost?.a2aAddress === mailTeam, ownTask, takers)
     if (queueRefusal !== undefined) {
       recordActivity('out', team, callerSession ?? 'local', false)
       return { ok: false, error: queueRefusal, code: WIRE_ERROR_QUEUE_FULL, next: QUEUE_FULL_NEXT }

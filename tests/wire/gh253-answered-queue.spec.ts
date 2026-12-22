@@ -31,10 +31,11 @@ async function setup(extra: Record<string, unknown> = {}) {
   const dispatch = async (task: string) => await post(n, '/a2a/direct', { team: TEAM, caller_session: 'dsh', callback: CLI, task_id: task, message: 'work ' + task, wait: false })
   return { n, agent, expire, dispatch }
 }
-/** A second session of the host, on the network and on these canvases. */
-async function another(n: MeshNode, agent: Agent, canvases: string[]) {
-  const other = { id: SessionId('session-8888888811112222'), session: { events: [] }, steer() {}, followup() {} } as unknown as Agent
-  n.agents.roots = () => [agent, other]
+/** Another session of the host, on the network and on these canvases. */
+async function another(n: MeshNode, agent: Agent, canvases: string[], id = 'session-8888888811112222') {
+  const other = { id: SessionId(id), session: { events: [] }, steer() {}, followup: vi.fn() } as unknown as Agent
+  const before = n.agents.roots().filter(root => root !== agent)
+  n.agents.roots = () => [agent, ...before, other]
   n.ctx.emit('agent/created', { agent: other })
   await post(n, '/__dsh_a2a/join', { id: String(other.id) })
   for (const name of canvases) await post(n, '/__dsh_a2a/canvas', { action: 'add-member', name, id: String(other.id) })
@@ -79,6 +80,39 @@ describe('#253 answered work is not queued, but remains owed', () => {
     await post(n, '/__dsh_a2a/leave', { id: ID })
     expect(await into(PAIR)).toMatchObject({ code: -32004, error: expect.stringContaining('no live or wakeable member besides the initiating session') })
     expect(await into(TEAM)).toMatchObject({ code: -32004, error: expect.stringContaining('is not published by any configured peer') })
+  })
+  it('#282 S1: what an archived member still holds is no queue of the one who can take the message, asked here or from another host', async () => {
+    const { n, agent, dispatch } = await setup({ teamScope: false })
+    const registry = { archivedSessionIds: [] as string[] }
+    n.ctx.provide('workspaceRegistry', registry as never)
+    const OPS = 'dsh/canvas/ops'
+    const inbound = async (task: string, team: string) => await post(n, '/a2a/direct', { team, caller_session: 'dsh', callback: CLI, task_id: task, message: 'work ' + task, wait: false })
+    const free = await another(n, agent, [])
+    for (let i = 0; i < 3; i++) expect((await inbound('held-' + i, OPS)).delivered).toBe(true)
+    expect((await inbound('full', OPS)).code).toBe(-32009)
+
+    // Nobody else is on the canvas: the answer is why this one takes nothing, not to wait for it.
+    registry.archivedSessionIds = [ID]
+    for (const team of [TEAM, OPS]) expect((await inbound('archived-' + team.slice(-3), team)).error).toContain('it is archived')
+
+    await post(n, '/__dsh_a2a/canvas', { action: 'add-member', name: 'ops', id: String(free.id) })
+    expect((await inbound('taken', OPS)).delivered).toBe(true)
+    expect(await route(n, await another(n, agent, ['ops'], 'session-9999999911112222'), OPS)).toMatchObject({ ok: true })
+    expect(free.followup).toHaveBeenCalledTimes(2)
+    registry.archivedSessionIds = []
+    expect((await dispatch('restored')).code).toBe(-32009)
+  })
+  it('#282 S1: a full member that is not loaded is not loaded to be asked', async () => {
+    const { n, agent, dispatch } = await setup({ teamScope: false })
+    const resolveAgent = vi.fn(async () => ({ agent }))
+    n.ctx.provide('sessionController', { resolveAgent } as never)
+    const other = await another(n, agent, ['ops'])
+    for (let i = 0; i < 3; i++) expect((await dispatch('held-' + i)).delivered).toBe(true)
+    n.agents.roots = () => [other]
+    n.ctx.emit('agent/disposed', { agent })
+    expect(await route(n, other, TEAM)).toMatchObject({ code: -32009 })
+    expect((await dispatch('full')).code).toBe(-32009)
+    expect(resolveAgent).not.toHaveBeenCalled()
   })
   it('an expired CLI prevents receipt delivery while finals release capacity and preserve pending rows', async () => {
     const { n, agent, expire, dispatch } = await setup()
