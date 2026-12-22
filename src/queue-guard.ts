@@ -3,9 +3,9 @@
  * busy session. This counts what the target already owes and refuses a NEW delivery once the
  * count reaches the cap, visibly and before anything is steered or booked.
  *
- * Counted ("queued for T"): unanswered rows this host's ledger still holds pending for T that expect a
- * receipt — inbound rows born at /a2a/direct (addressed to T, or delivered to T), and same-host
- * routes (peer 'local') to T. Never refused: a receipt for a task this host's ledger holds
+ * Counted ("queued for T"): unanswered rows this host's ledger still holds pending that expect a
+ * receipt and that T has now ({@link queueOf}) — inbound rows born at /a2a/direct, and same-host
+ * routes (peer 'local'). Never refused: a receipt for a task this host's ledger holds
  * (terminal; refusing one strands that row — a genuine receipt always returns to the host that
  * booked its task, so a '[A2A receipt]' header naming an unknown id is ordinary traffic and is
  * counted), and deliveries into a CLI mailbox (its own 64-mail bound applies). A canvas team is
@@ -34,17 +34,24 @@ export interface QueueRow {
   readonly acknowledgedAt?: number
   readonly deliveredTo?: string
   readonly delegations?: readonly TaskDelegation[]
+  /** The seat that is handing it on, until it has arrived. */
+  readonly handedBy?: string
 }
 
-/** How many receipt-owing tasks this host holds pending and unanswered for `team`, each with the seat that holds it now: one
- * that was handed on is its new holder's. `takers` are the seats that can take what the team is sent. What anybody else
- * still holds of a canvas (the sender, a member who is archived or left) is no queue of theirs. */
-export function queuedFor(rows: readonly QueueRow[], team: string, takers?: ReadonlySet<string>): number {
+/** The receipt-owing tasks this host holds pending and unanswered for `team`, each with the seat that holds it now: one that
+ * was handed on is its new holder's, and on its way there it is both's, for it comes back if nobody takes it. `takers` are
+ * the seats that can take what the team is sent. What anybody else still holds of a canvas (the sender, a member who is
+ * archived or left) is no queue of theirs. */
+function queueOf(rows: readonly QueueRow[], team: string, takers?: ReadonlySet<string>): readonly QueueRow[] {
   return rows.filter(row => {
     if (row.status !== 'pending' || row.receiptExpected === false || row.answeredAt !== undefined || row.acknowledgedAt !== undefined || (row.direction !== 'inbound' && row.peer !== 'local')) return false
-    const { holder } = activeDelegationHolder(row)
-    return holder === team || (row.team === team && (takers === undefined || takers.has(holder)))
-  }).length
+    return [activeDelegationHolder(row).holder, row.handedBy].some(seat => seat !== undefined && (seat === team || (row.team === team && (takers === undefined || takers.has(seat)))))
+  })
+}
+
+/** How many tasks are queued for `team` ({@link queueOf}). */
+export function queuedFor(rows: readonly QueueRow[], team: string, takers?: ReadonlySet<string>): number {
+  return queueOf(rows, team, takers).length
 }
 
 /** The refusal text when `team`'s queue is full, else undefined. `cap <= 0` disables the guard. With no `takers` there is
@@ -82,7 +89,7 @@ export function createQueueGuard(
     if (error === undefined) return false
     outcomes.recordOutcome(taskId, { status: 'failed', error })
     recordActivity('in', team, caller, false)
-    const visible = rows().filter(row=>row.status==='pending'&&row.receiptExpected!==false&&row.answeredAt===undefined&&(row.direction==='inbound'||row.peer==='local')&&(row.team===team||row.deliveredTo===team)).filter(row=>row.auth?.caller===caller||row.sender?.id===caller).slice(0,3).map(row=>({taskId:row.taskId,...reminder(row.taskId??'')}))
+    const visible = queueOf(rows(), team, takers(team)).filter(row=>row.auth?.caller===caller||row.sender?.id===caller).slice(0,3).map(row=>({taskId:row.taskId,...reminder(row.taskId??'')}))
     const payload = JSON.stringify({ occupyingTasks: visible, error, reason: 'target-queue-full', code: WIRE_ERROR_QUEUE_FULL, task_id: taskId, team, delivered: false, task_status: 'TASK_STATE_FAILED', next: QUEUE_FULL_NEXT })
     res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
     res.end(payload)

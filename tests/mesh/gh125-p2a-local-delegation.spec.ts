@@ -9,7 +9,7 @@
  *   (`HANDOFF_MAX_HOPS = 4`, `handoff-hop-limit`), cross-host refusal (`cross-host-handoff-unsupported`),
  *   and atomic rollback when local delivery fails synchronously.
  */
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { Context, Service } from '@deepseek-ai/cordis'
@@ -463,6 +463,36 @@ describe('#125 P2a same-host explicit canvas delegation (end-to-end)', () => {
       const unreach = await host.route(a, { team: b.handle, message: 'handoff to cold un-wakeable B', handoff_task_id: taskId })
       expect(unreach.ok).toBe(false)
       expect(host.readLedger().tasks.find(t => t.taskId === taskId)?.delegations).toBeUndefined()
+
+      // #224: while it is on its way it keeps its place with A as well, so that A has three, not four, when it comes back.
+      let fail = (_error: Error): void => {}
+      const resolveAgent = vi.fn(() => new Promise((_resolve, reject) => { fail = reject }))
+      host.ctx.provide('sessionController', { resolveAgent } as never)
+      const more = async () => await host.route(caller, { team: a.handle, message: 'one more', async: true })
+      for (let i = 0; i < 2; i++) expect(await more()).toMatchObject({ ok: true })
+      const handing = host.route(a, { team: b.handle, message: 'handoff to B, which does not load', handoff_task_id: taskId })
+      await vi.waitFor(() => expect(resolveAgent).toHaveBeenCalled())
+      expect(await more()).toMatchObject({ ok: false, code: -32009 })
+      expect((await host.post('/a2a/direct', { team: a.handle, caller_session: 'dsh', task_id: 'from-outside', message: 'one more', wait: false })).body).toMatchObject({ code: -32009 })
+      fail(new Error('cannot load'))
+      expect(await handing).toMatchObject({ ok: false })
+      expect(host.readLedger().tasks.find(t => t.taskId === taskId)?.delegations).toBeUndefined()
+    } finally {
+      await host.dispose()
+    }
+  }, 60_000)
+
+  it('#41: what a member sends its own canvas and waits for goes to another member, though it stands first itself', async () => {
+    const host = await bootMultiSeatHost()
+    const { a, b } = host.seats
+    try {
+      expect((await host.post('/__dsh_a2a/canvas', { action: 'create', name: 'ops' })).body.ok).toBe(true)
+      for (const id of [a.id, b.id]) expect((await host.post('/__dsh_a2a/canvas', { action: 'add-member', name: 'ops', id })).body.ok).toBe(true)
+      const asking = host.route(a, { team: 'dsh/canvas/ops', message: 'who is free' })
+      await vi.waitFor(() => expect([a, b].map(seat => seat.steered.length)).toEqual([0, 1]))
+      ;(b.agent as unknown as { session: { events: unknown[] } }).session.events.push({ type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'I am' }] } } })
+      host.ctx.emit('agent/status', { agent: b.agent, status: 'idle' })
+      expect(await asking).toMatchObject({ ok: true, reply: expect.stringContaining('I am') })
     } finally {
       await host.dispose()
     }
