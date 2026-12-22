@@ -163,12 +163,12 @@ describe('#1477 3b-5 slice 5: POST /a2a/link-check through a relay', () => {
     expect(relayedCheck).not.toHaveBeenCalled()
   })
 
-  it('answers a relayed check one way until its way back goes through the relay too', async () => {
-    const linkCheck = vi.fn(async () => ({ status: 'ok' }))
+  it('answers a relayed check both ways: the way back goes as any check this host sends, to the caller\'s address and one way (slice 5b)', async () => {
+    const linkCheck = vi.fn(async () => ({ status: 'ok', via: 'relay' }))
     const res = await setup({ verifyOriginClaim: async () => relayVerdict as never, linkCheck }).call('/a2a/link-check', relayedRequest(JSON.stringify({ bilateral: true })))
     expect(res.status).toBe(200)
-    expect(res.body).not.toHaveProperty('reverse')
-    expect(linkCheck).not.toHaveBeenCalled()
+    expect(res.body).toMatchObject({ reverse: { status: 'ok', via: 'relay' } })
+    expect(linkCheck.mock.calls).toEqual([[relayVerdict.callerUrl, { checkCli: false }]])
   })
 
   it('a check with no relay header still needs its key and a peer entry, whatever its claim says', async () => {

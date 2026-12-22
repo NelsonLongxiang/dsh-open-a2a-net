@@ -52,7 +52,7 @@ import { createLiveNetConfig, forgetPeerEntries } from './live-net-config.ts'
 import { CLI_HANDLE_RE, CliDepositStore, markReturnedReceipt, remoteCliTarget, type ReceiptSettlement } from './cli-deposit.ts'
 import { WakeBlockedError, WakeCoordinator, canQueueBlockedWake, heapPressureWarning, isGlobalWakeBudgetBlock, readProcessSwapBytes, wakeRefusalText, type WakeBlockReason, type WakePath, type WakePriority } from './wake-guard.ts'
 import { archivedBySameReceipt, relayPair } from './task-ledger-rows.ts'
-import { relayedResultOf, relayResultAttempt, relayRouteFor } from './relay-send.ts'
+import { relayedCheckOutcome, relayedResultOf, relayResultAttempt, relayRouteFor } from './relay-send.ts'
 import { relayRollbackTasks, writeRelayRollback } from './relay-rollback.ts'
 import { signRelayResult } from './relay-result.ts'
 import { cliHomeChoices, cliHomeOrigin, decideCliHome } from './cli-home.ts'
@@ -152,7 +152,7 @@ declare module '@deepseek-ai/dsh-llm' {
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { liveRootAgents } from './live-roots.ts'
-import { A2aClient, type A2aFetch, type A2aSchedule, type CardFetchOutcome } from './a2a-client.ts'
+import { A2aClient, RELAY_SEND_BUDGET_MS, type A2aFetch, type A2aSchedule, type CardFetchOutcome, type RelayRoute } from './a2a-client.ts'
 import { MAX_LAYOUT_BODY_BYTES, WIRE_ERROR_PAYLOAD_TOO_LARGE, withinRouteBodyCap } from './transport-caps.ts'
 import { BoundedCardCache, CARD_CACHE_CAP, type CardCacheEntry, type InFlightRoute, type RouteActivityEntry } from './runtime.ts'
 import { registerAdminFaces } from './faces/admin.ts'
@@ -472,6 +472,14 @@ export function apply(ctx: Context, bootConfig: Config): void {
   }
   /** #838 A / S2d / #57 S3: ask one configured peer how it sees this host (POST /a2a/link-check, signed and body-bound). A 404 is uninformative on purpose; non-empty `you.audienceMisses` degrades a 200 to `status: 'degraded'`. */
   async function linkCheckPeer(peer: string, options?: { readonly bilateral?: boolean; readonly checkCli?: boolean }): Promise<Record<string, unknown>> {
+    // #1477 3b-5 slice 5b: under this host's sender grant open to `check` the check goes through the relay, and each result
+    // says which way it went (docs/design/1477-relay-first-contact.md §10).
+    const route = relayRouteFor(peer, { grants: relayHopGrants, paired: pairedPeersBook }, Date.now(), 'check')
+    const result = await linkCheckThrough(peer, route, options)
+    return { ...result, ...(route === undefined ? { via: 'direct' } : { via: 'relay', relay: { relayPairId: route.relayPairId, grantId: route.grantId } }) }
+  }
+  /** One link check, straight to the peer, or through the relay `route` names. */
+  async function linkCheckThrough(peer: string, route: RelayRoute | undefined, options?: { readonly bilateral?: boolean; readonly checkCli?: boolean }): Promise<Record<string, unknown>> {
     // #1214: this is the door the operator uses to ask "am I reachable and accepted?" — and, after
     // fixing the address, to CONFIRM the fix. A cached verdict here would keep refusing, so this
     // door reads fresh every time (the signer's separate staleness rule still applies).
@@ -489,9 +497,11 @@ export function apply(ctx: Context, bootConfig: Config): void {
       ...(options?.bilateral === true ? { bilateral: true } : {}),
       ...(cliBatch.length > 0 ? { checkCli: cliBatch } : {}),
     })
-    const key = outboundKeyFor(target, linkKeyMap, config.apiKey)
+    // Through a relay the request carries no key: the relay admits it by this host's signature, and the peer by its grant.
+    const key = route === undefined ? outboundKeyFor(target, linkKeyMap, config.apiKey) : ''
+    const url = route === undefined ? target : `${route.baseUrl.replace(/\/+$/, '')}/a2a/relay/${route.grantId}/check`
     try {
-      const response = await peerFetch(target, { method: 'POST', headers: { 'Content-Type': 'application/json', ...originClaimHeaders({ url: target, method: 'POST', body }), ...(key !== '' ? { 'X-API-Key': key } : {}) }, body, redirect: 'manual', signal: AbortSignal.timeout(5_000) })
+      const response = await peerFetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', ...originClaimHeaders({ url: target, method: 'POST', body }), ...(key !== '' ? { 'X-API-Key': key } : {}) }, body, redirect: 'manual', signal: AbortSignal.timeout(route === undefined ? 5_000 : RELAY_SEND_BUDGET_MS) })
       if (response.status === 200) {
         const answer = JSON.parse(await response.text()) as { ok?: unknown; you?: { audienceMisses?: unknown }; cliChecks?: unknown } | null
         if (answer === null || typeof answer !== 'object' || answer.ok !== true) {
@@ -521,6 +531,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
         return { status: 'ok', peer, ...cliSummary, answer: cleanAnswer }
       }
       if (response.status === 429) return { status: 'rate-limited', peer }
+      if (route !== undefined) return { ...relayedCheckOutcome(response.status), peer }
       return { status: 'refused', peer, httpStatus: response.status, note: 'A refusal never says why. It means the peer does not accept us as a verified peer on this face: our key, our declared URL, our entry in its peers, or our signature. Read the peer host\'s own doctor for the reason.' }
     } catch (error) { return { status: 'unreachable', peer, error: error instanceof Error ? error.message : String(error) } }
   }

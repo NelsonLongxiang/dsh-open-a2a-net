@@ -278,14 +278,14 @@ review: {
 ## 10. 双向体检经 R
 
 - `POST /a2a/relay/<grantId>/check` 转到 B 的 `/a2a/link-check`，作用面 `check`；R 先核 B 的名片声明 `relayCheck`（第 2 节）。其余与 `direct` 同法，正文上限是 B 的体检入口的 4 KiB（`LINK_CHECK_BODY_MAX`），不带要约。
-- 发起一侧：A 的控制面体检对只经 R 可达的对端改走这个入口（今天直连配对行的 `baseUrl`，`src/faces/pair.ts` 的 `link-check` 动作）。
+- 发起一侧（第 5b 片）：本机对对端有含 `check` 的 sender 授权时，体检经 R 走这个入口（`src/index.ts` 的 `linkCheckPeer`，`relayRouteFor` 按作用面 `check` 取路），没有就照旧直连配对行的 `baseUrl`。配对面的 `link-check` 动作、体检页的 `?peer=` 和 B 的回程都经它。经中继不带 `X-API-Key`（R 凭 A 的签名收，B 凭授权收），时限是中继发送的 20 秒。R 回 409 读作 `unsupported`（B 的名片不声明 `relayCheck`），回 502 读作 `unreachable`；别的拒绝读作 `refused`，并注明可能是 R 拒的，也可能是 B 拒的。
 - B 的体检入口收经中继的请求，核对与 `direct` 相同：本跳、receiver 记录、A 走钉选的签名。经中继时：
   - 不要 `X-API-Key`；
   - 调用方不必在 `config.peers` 里。今天的入口要求 `x-a2a-caller-url` 是本机的对端（`src/faces/net-doctor.ts` 的 `peerConfigured`），经中继改由授权和 receiver 记录把关；
   - 报告里的 `you.dialledHost` 是 R 拨 B 用的地址，不是 A 拨的；`you.inPeers` 今天写死为 `true`，经中继时不写这一项。
-- `bilateral` 时，B 的回程经 R，走 B→A 那条授权：`POST /a2a/relay/<B→A grantId>/check`。今天回程直连 `claim.callerUrl`（`src/faces/net-doctor.ts` 的 `d.linkCheck`），经中继时改走这里。第 5a 片先只答单程：经中继来的 `bilateral` 体检，应答不带 `reverse`，回程随第 5b 片接上。回程不带 `bilateral`，所以不递归（C-min）；今天直连的回程本来就不带，经中继照旧。
-- 报告每一腿写 `via: 'relay'`，带中继的 hostId 和授权号，或者写 `via: 'direct'`。
-- 经 R 带回的报告是 R 转来的话，页面标「经 R 转述」。双向通不通，以两端各自的本机记录为准：每端在收到对端经 R 的体检、本跳和签名都验过时记一笔（日志一行，`/__dsh_a2a/state` 的 `relayCheckTaken`；B 一侧随第 5a 片）。3b-6 验收取这两笔记录。
+- `bilateral` 时，B 的回程与 B 发起的体检同路（`src/faces/net-doctor.ts` 的 `d.linkCheck`，第 5b 片）：B 有对 A 含 `check` 的 sender 授权就经 R，走 B→A 那条授权：`POST /a2a/relay/<B→A grantId>/check`；没有就直连 `claim.callerUrl`。回程不带 `bilateral`，所以不递归（C-min）；今天直连的回程本来就不带，经中继照旧。
+- 报告每一腿写 `via: 'relay'`，带本机与 R 那条配对的号和授权号（`relay: { relayPairId, grantId }`），或者写 `via: 'direct'`。回程那一腿是 B 写的，A 只收这两个值，号的格式不对就不收 `relay`，也不写 `via`。
+- 经 R 带回的报告是 R 转来的话，页面标「经 R 转述」。双向通不通，以两端各自的本机记录为准：每端在收到对端经 R 的体检、本跳和签名都验过时记一笔（日志一行，`/__dsh_a2a/state` 的 `relayCheckTaken`；体检入口随第 5a 片记，A 收到 B 经 R 的回程随第 5b 片）。3b-6 验收取这两笔记录。
 
 ## 11. 幂等登记（3b-4 的规则）
 

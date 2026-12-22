@@ -6,30 +6,45 @@
 import type { RelayResultRoute, RelayRoute } from './a2a-client.ts'
 import type { PairedPeers } from './paired-peers.ts'
 import type { ReceiptAttemptResult } from './receipt-outbox.ts'
-import type { RelayGrants } from './relay-grants.ts'
+import type { RelayGrants, RelayGrantScope } from './relay-grants.ts'
 import { originOf } from './link-keys.ts'
 import { resultIn } from './relay-result.ts'
 import type { TaskRecord } from './task-ledger-rows.ts'
 
 /**
- * The relay a direct request for `baseUrl` goes through: this host's sender grant for B's pairing, in force, in its
- * period and open to `direct`, through the relay pairing it pins. The first such grant in the book wins.
+ * The relay a request for `baseUrl` goes through: this host's sender grant for B's pairing, in force, in its period and
+ * open to the face the request is for, through the relay pairing it pins. The first such grant in the book wins.
  * @param baseUrl B's address, as this host routes to it; it names B's pairing (same origin and mount path)
  * @param books this host's grant and pairing books
  * @param now this host's clock, epoch milliseconds
- * @returns the relay's address, the grant, B's pairing and the key it pins; undefined to send straight
+ * @param scope the face: `direct` for a request to B's `/a2a/direct`, `check` for a link check (#1477 3b-5 slice 5b)
+ * @returns the relay's address and its pairing here, the grant, B's pairing and the key it pins; undefined to send straight
  */
-export function relayRouteFor(baseUrl: string, books: { readonly grants: RelayGrants; readonly paired: PairedPeers }, now: number): RelayRoute | undefined {
+export function relayRouteFor(baseUrl: string, books: { readonly grants: RelayGrants; readonly paired: PairedPeers }, now: number, scope: RelayGrantScope = 'direct'): RelayRoute | undefined {
   const target = books.paired.lookup(baseUrl)
   if (target.state !== 'active') return undefined
   const peers = books.paired.list() ?? []
   for (const grant of books.grants.list() ?? []) {
-    if (grant.role !== 'sender' || grant.targetPairId !== target.peer.id || !(grant.scope as readonly string[]).includes('direct')) continue
+    if (grant.role !== 'sender' || grant.targetPairId !== target.peer.id || !(grant.scope as readonly string[]).includes(scope)) continue
     if (books.grants.stateOf(grant) !== 'active' || !(Date.parse(grant.notBefore) <= now && now <= Date.parse(grant.expiresAt))) continue
     const relay = peers.find(peer => peer.id === grant.relayPairId && peer.revokedAt === null)
-    if (relay !== undefined) return { baseUrl: relay.baseUrl, grantId: grant.id, targetPairId: target.peer.id, peerKey: target.peer.publicKey }
+    if (relay !== undefined) return { baseUrl: relay.baseUrl, relayPairId: relay.id, grantId: grant.id, targetPairId: target.peer.id, peerKey: target.peer.publicKey }
   }
   return undefined
+}
+
+/**
+ * #1477 3b-5 slice 5b: what a link check sent through a relay reads as when the answer is neither 200 nor 429
+ * (docs/design/1477-relay-first-contact.md §10). The relay answers 409 when the peer's card does not declare
+ * `relayCheck`, and 502 when it could not reach the peer or read its card; a 404 is the relay's refusal or the peer's,
+ * both opaque. The peer's own answers come back as it gave them.
+ * @param status the HTTP status of the answer
+ * @returns the check's result, without the peer
+ */
+export function relayedCheckOutcome(status: number): Record<string, unknown> {
+  if (status === 409) return { status: 'unsupported', httpStatus: 409, reason: 'relay-capability-missing', note: 'The peer does not take a check through a relay yet: its card does not declare relayCheck. Upgrade the peer.' }
+  if (status === 502) return { status: 'unreachable', httpStatus: 502, error: 'the relay could not reach the peer or read its card' }
+  return { status: 'refused', httpStatus: status, note: 'Through a relay a refusal is the relay\'s or the peer\'s, and never says why: the relay holds no grant for this host and the peer under that id, or the peer has confirmed none open to check, or it does not pin this host\'s key or the relay\'s. Read the relay\'s and the peer\'s own doctor.' }
 }
 
 /**

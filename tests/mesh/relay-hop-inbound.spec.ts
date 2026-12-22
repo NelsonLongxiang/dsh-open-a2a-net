@@ -106,7 +106,7 @@ describe('#1477 3b-3b-ii-b: B passes the proofs of a request that came through a
     }
   })
 
-  it('answers a link check that came through a relay under a grant open to check: no key, its caller in no peer list, one way, and recorded (3b-5 slice 5)', async () => {
+  it('answers a link check that came through a relay under a grant open to check: no key, its caller in no peer list, and recorded; the way back goes straight without a grant of B\'s own (3b-5 slices 5a, 5b)', async () => {
     const alpha = await unreachableHost()
     const relay = await unreachableHost()
     // B keeps a key and lists no peer: the grant alone admits a check through the relay.
@@ -138,8 +138,9 @@ describe('#1477 3b-3b-ii-b: B passes the proofs of a request that came through a
       expect(res.status, JSON.stringify(answer)).toBe(200)
       expect(answer.you).toMatchObject({ caller: 'alpha', dialledHost: new URL(b.baseUrl).host })
       expect(answer.you).not.toHaveProperty('inPeers')
-      // The way back through the relay comes with the sending half; until then the check is answered one way.
-      expect(answer).not.toHaveProperty('reverse')
+      // The way back goes as B sends any check (slice 5b): B holds no sender grant open to check for A, so it goes straight,
+      // and A, here a host that answers 503 to everything, refuses it.
+      expect(answer.reverse).toMatchObject({ status: 'refused', httpStatus: 503, via: 'direct' })
       const state = await (await fetch(`${b.baseUrl}/__dsh_a2a/state`, { headers: { 'X-API-Key': 'b-only' } })).json() as Record<string, any>
       expect([state.relayHopTaken, state.relayCheckTaken, state.relayHopRefused]).toEqual([1, 1, {}])
 

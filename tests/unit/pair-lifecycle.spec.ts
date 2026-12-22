@@ -589,6 +589,27 @@ describe('#838 S2d control face rollbackNetwork & link-check gates', () => {
     }
   })
 
+  it('says which way each leg of a check went, as the host that sent it says, and drops a relay it cannot read (#1477 3b-5 slice 5b)', () => {
+    const answer = (reverse: Record<string, unknown>) => ({ ok: true, you: { caller: 'alpha', audienceMisses: [] }, reverse })
+    expect(evaluateBilateralLinkCheck('https://peer-b.example', {
+      status: 'ok', peer: 'https://peer-b.example', via: 'relay', relay: { relayPairId: 'pair_00000000000000a2', grantId: 'grant_00000000000000c3' },
+      answer: answer({ status: 'ok', peer: 'https://alpha.example', via: 'relay', relay: { relayPairId: 'pair_00000000000000b2', grantId: 'grant_00000000000000d4' } }),
+    })).toMatchObject({
+      ok: true,
+      outbound: { ok: true, via: 'relay', relay: { relayPairId: 'pair_00000000000000a2', grantId: 'grant_00000000000000c3' } },
+      inbound: { ok: true, via: 'relay', relay: { relayPairId: 'pair_00000000000000b2', grantId: 'grant_00000000000000d4' } },
+    })
+    const odd = evaluateBilateralLinkCheck('https://peer-b.example', {
+      status: 'ok', peer: 'https://peer-b.example', via: 'relay', relay: { relayPairId: 'pair_x', grantId: 'grant_00000000000000c3' },
+      answer: answer({ status: 'refused', peer: 'https://alpha.example', httpStatus: 404, via: 'direct', relay: { relayPairId: 'pair_00000000000000b2', grantId: 'grant_00000000000000d4' } }),
+    })
+    expect(odd.outbound).not.toHaveProperty('via')
+    expect(odd.outbound).not.toHaveProperty('relay')
+    expect(odd.inbound).toMatchObject({ status: 'refused', via: 'direct' })
+    expect(odd.inbound).not.toHaveProperty('relay')
+    expect(evaluateBilateralLinkCheck('https://peer-b.example', { status: 'ok', peer: 'https://peer-b.example', via: 'around', answer: answer({ status: 'ok', peer: 'x' }) }).outbound).not.toHaveProperty('via')
+  })
+
   it('action: "link-check" returns 501 when linkCheck dep is unwired and accept validates verifyLink boolean', async () => {
     const m = await mountPairFace()
     try {

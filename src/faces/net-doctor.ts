@@ -148,10 +148,10 @@ export function registerNetDoctorFaces(webServer: WebServer, d: NetDoctorFaceDep
           }
         } catch { /* non-JSON body stays single-direction */ }
       }
-      // The way back for a check that came through a relay goes through it too (§10), with the sending half (slice 5b);
-      // until then that check is answered one way.
+      // The way back goes as this host sends any check (§10): through the relay its own sender grant open to `check`
+      // names, straight otherwise.
       let reverse: Record<string, unknown> | undefined
-      if (bilateral && relay === undefined && d.linkCheck !== undefined) {
+      if (bilateral && d.linkCheck !== undefined) {
         try {
           reverse = await d.linkCheck(claim.callerUrl, { checkCli: false })
         } catch (error) {
