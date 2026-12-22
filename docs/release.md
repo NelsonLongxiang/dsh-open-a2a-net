@@ -9,7 +9,128 @@
 
 本节在发版前由发版 PR 补全；有不能漏的升级注意时先记在这里。
 
+## 0.8.17（正式版，发布为 GitHub Release）
+
+- 发布方式：同 0.8.16，只发 GitHub Release，包括附注标签、说明和 `npm pack` 的 tgz 附件，不发 npm。npm 上 `latest` 是 0.8.12（2026-12-21 发上 npm），`preview` 是 0.8.10-hotfix.8。
+- 截点与发布：
+  - 发版 PR 以分支名 `next/0.8` 为基线。
+  - 合入后，在合并提交上打附注标签 `v0.8.17`，在该提交的干净检出上 `npm pack`，tgz 作为 Release 附件，Release 标为 Latest。
+  - tgz 的字节数、SHA-256 与 SHA-1 写在 Release 页面上。
+- 范围：`v0.8.16`（`bf41f52e`）之后合入 `next/0.8` 的 13 个 PR，用 `git log --first-parent v0.8.16..<截点>` 逐个核对。
+- 本次发布不含节点装版。
+
+### 升级注意
+
+- **经中继首接（#1477 3b-5 第 1–4 片）**：A、B 互相连不上、都和中继 R 配过对时，从本版起可以经 R 首次配对，不用两端直连。共四步：
+  1. R 的属主用授权面的 `approve-pair` 一次批准 A、B 之间的一对授权，作用面含 `pair`；之后业务也要经 R 走，就再含 `direct`。R 把这一对签成要约，交给两端。
+  2. B 的属主签发一次性邀请，经不走 R 的渠道交给 A 的属主。
+  3. A 的属主在主机配对页的「向对端提出配对」粘进邀请，选经 R。页面经 R 读要约和 B 的名片，名片公钥与邀请指纹相符才显示。属主看着要约选依据，再提出。A 验过 B 签的回执，写下自己一半配对和两条授权。
+  4. B 的属主在配对页看到标着「经中继」的待定项，填从对端本机或线下得到的完整指纹，勾选核对过的地址，再接受。B 写下自己一半配对和两条授权。
+
+  三端都要升到本版：R 新开四个入口，B 的名片声明 `relayPair`，A 的配对面和配对页会经中继提出。先升 R，再升 B，最后升 A。R 还是旧版时，R 对读要约回 404，A 回 `relay-refused`，下一步请 R 的属主升级；B 还是旧版时，R 回 409，A 回 `peer-unsupported`，下一步请升级对端。A 要开着 `announce`：A 发给 R 的请求用本机的签名名片签，没有名片就回 `own-card`。
+- **R 上的新路由（第 2 片）**：`GET /a2a/relay/offers`、`GET /a2a/relay/<grantId>/card`、`POST /a2a/relay/<grantId>/pair`、`POST /a2a/relay/<grantId>/check`。
+  - 与 `direct` 一样不核本机 `X-API-Key`，把关的是本机属主批准的授权和调用方的钉选签名。授权、配对或签名不成立，都回同一个不透明 404。
+  - `pair` 只在成对批准、作用面含 `pair` 的授权下转，B 的名片没声明 `relayPair` 时回 409 `relay-capability-missing`。
+  - `check` 要 B 声明 `relayCheck`，本版还没有版本声明它。
+  - R 读不到 B 的名片，或 B 没给完整应答，回 502 `relay-unreachable`。
+- **B 的提出面（第 3 片）**：`POST /a2a/pair/propose` 收到带中继头的请求，只按经中继的规则核：R 的本跳签名、R 签的要约、A 的名片和邀请证明。拒绝一律回不透明 404，不落回直连那一支。
+- **属主配对面 `POST /__dsh_a2a/pair`**：
+  - 新动作 `relay-offers`：经某条配对的中继读要约和对端名片，不写任何东西。
+  - `propose` 带 `relayPairId` 就经这个中继提出，另收 `grantId`、`generation`、`reverseId`、`reverseGeneration`（属主看过的那条要约两条授权的授权号与代次，R 现在给的要约四项都对上才提出）、`basis` 和可选的 `note`。
+  - 接受经中继的待定项要给 `basis`、`fingerprint`、`addresses`，不收 `admit`。
+  - `review-pair` 收可选的 `note`。
+  - 配对行的 `review` 多了 `note`、`relay` 两格。0.8.16 读配对账本时不看这两格，回退照读。
+- **中继授权面 `POST /__dsh_a2a/relay-grants`（#1609、#1610、#1612）**：
+  - 新动作 `approve-pair`，一次批准一对授权。
+  - 审计行改在账本接受改动之后、写盘之前记，写明所写各行的 id、代次和两条配对；被拒的动作不留审计行。
+  - 带属主代理令牌的请求先回 403 `owner-delegate`。`confirm`、`change`、`revoke` 不带 `id` 回 `input`。写盘失败只回下一步，错误原文进日志。
+  - `change` 按值判断有没有改动：同样的期限、`null`、换个顺序的作用面，都拒为 `input`。
+  - 属主给的时间晚于 UTC 9999 年末就拒。以前这样的时间会存成六位年份，`confirm` 读不回来。
 - **回退注意（#1607，#1477 3b-5 第 1 片）**：从本版起，中继授权的 `approve`、`confirm`、`change` 收 `pair`、`check` 两个作用面：R 三面都转（第 2 片）；B 的名片声明 `relayPair`，收经中继的配对提出（第 3 片）；A 的配对面经 R 读要约和 B 的名片（`relay-offers`），再经 R 提出、验 B 的回执、写自己一半（`propose` 带 `relayPairId`，以及属主看过的要约两条授权的授权号与代次），配对页加了「向对端提出配对」，直连与经中继同一个入口（第 4 片）；`check` 等 B 声明 `relayCheck`（第 5 片）。账本里只要有一行带 `pair` 或 `check`（撤销留下的墓碑也算），回退到本版之前的版本，整本就读作 unreadable：这台主机不再经中继收发（作为 A，发给 B 的请求改走直连），授权面连 `revoke` 也拒。要回退时，先停服务，把 `<dsh-home>/a2a/relay-grants.json` 移到别处留档，再回退；旧版本读到没有账本，就当空账本。没回退的各端先撤销这条路上的旧授权行：A 选路取账本里第一条有效的 sender 行，旧行排在前面，会一直被选中。之后由 R 的属主只选 `direct` 重批，两端确认新的一对（`docs/design/1477-relay-first-contact.md` §12）。对端还是旧版时，批准只选 `direct`，因为旧版的 `confirm` 只收 `direct`。改作用面会让代次加一，两端都要确认新代次。
+- **补正 0.8.16 的升级注意（#1605 第二轮评审）**：0.8.16「成员执行槽（#1603）」一条说宽了。升级重启时按重启结清并停放的，只有最近一次回报为 `waiting`、`ready`、`blocked` 或 `failed`、之后没再送进输入的派单。最近一次回报是 `progress`、回报后又送进了输入，以及还没回报的派单，都按宿主重启结束，带恢复说明再派一次。0.8.16 一节已照此改正。
+
+### 新增
+
+- #1607（第 1 片）：授权账本认得 `pair`、`check` 两个作用面（墓碑也算），`approve`、`confirm`、`change` 也收它们。配对复核收属主写的 `note`：1–200 字符的纯文本，不收邀请码样子的串，账本把它与 `by`、`at`、`basis` 一起存。
+- #1609（第 2 片 2a）：R 一次批准一对授权（`approve-pair`），两行互记 `reverseId`，要么都写成，要么都不写。R 上的 `GET /a2a/relay/offers` 给每对授权按两个方向各出一份 R 签名的要约，冻结向量见设计 §8。
+- #1610（第 2 片 2b–2d），R 一侧的其余三个入口：
+  - `GET /a2a/relay/<grantId>/card`：R 经名片缓存读 B 的名片，交给 A；
+  - `POST /a2a/relay/<grantId>/pair`：在成对批准、含 `pair` 的授权下，把 A 的配对提出转给 B，附上要约头 `x-a2a-grant-offer`；
+  - `POST /a2a/relay/<grantId>/check`：在含 `check` 的授权下，把体检转给 B 的 `/a2a/link-check`。
+- #1611（第 3 片 3a、3b）：
+  - 邀请证明、B 的回执签名和要约读取，都带冻结向量。
+  - B 的 `/a2a/pair/propose` 收经中继的提出：核本跳、要约、A 的名片与签名、邀请证明，然后花掉邀请、写待定项（记下中继配对号和要约），回 B 签的回执。
+  - 邀请簿改按邀请 id 存。
+- #1612（第 3 片 3c）：
+  - B 的属主接受经中继的待定项：给依据、完整指纹和核过的地址。B 先写配对行（`review.relay`），再一步确认两条授权（`confirmAll`，要么都成，要么都不成）；授权写不进就撤回配对行。
+  - B 的名片声明 `relayPair`。
+  - 配对页给这类待定项标「经中继」，并列出要约。
+- #1613（第 4 片服务端）：A 经 R 读要约和 B 的名片（`relay-offers`），再经 R 提出（`propose` 带 `relayPairId`）。
+  - A 送出邀请 id 与证明、空蓝图和本机签名名片，不送邀请码。
+  - A 验过 B 签的回执，才写自己一半配对和两条授权。
+  - 提出留在内存里，直到收到回执或邀请过期；重试经同一条授权原样再发。
+- #1614（第 4 片页面）：配对页加「向对端提出配对」，直连与经中继走同一个入口；邀请码只留在内存里。
+
+### 修复
+
+- #1608（#1607 评审）：配对账本写入时自己守 `note` 的规则。结果回程上的两处 `direct` 检查补了用例。
+- #1610 的第一个提交（#1581、#1583、#1586 评审）：授权面的审计、拒绝次序和 `change` 的判断，见升级注意。
+- #1612（#1610 评审应改 2）：属主给的时间晚于 UTC 9999 年末就拒，见升级注意。
+- #1615（#1613、#1614 评审）：
+  - `announce` 关着时，A 读要约、经中继提出都先回 `own-card`。以前 R 拒掉没签名的请求，A 回 `relay-refused`，让属主去找 R 的属主。
+  - `propose` 只在属主看过的那条要约的授权（`grantId`）下提出。
+  - A 侧几种拒绝的下一步改成提出方照得着做的。
+  - 页面的几处防护：读不出的粘贴之后不留旧邀请；换路线时作废要约，忙完再读；页面自己核名片指纹和地址与邀请相符。
+- #1616（#1615 评审）：
+  - `propose` 改带要约两条授权的授权号与代次。R 的属主在此期间改过授权，代次就变了，A 回 `no-offer`，不会写进属主没看过的条款。
+  - `relay-offers` 应答里的名片指纹取经中继读到的名片公钥，页面拿它再与邀请核一次。
+  - 页面：换了路线或邀请之后才到的拒绝和失败也不显示；名片的名字、团队不限长，显示截到 128 字；读邀请照宿主的规矩，1 到 8 个地址、每个不超过 200 字，有一个读不了就整份不收。
+- #1617（#1616 评审）：经中继的提出回 `no-offer` 时，页面丢掉所示要约、自动重读一次，并写明要约变了，属主核对新条款再提出；`peer-refused` 的下一步改成请对端属主另发邀请。
+- #1619（#1617 评审）：留住的提出在别的授权下提出时，单独回 `kept-grant`，下一步是 R 仍给原授权就在它下面提出，否则请对端属主另发邀请；`no-offer` 只表示 R 没给提出所带的那四项。页面只在属主还在被拒的那条路线和那份邀请上时，才丢掉要约、重读并写明要约变了。
+
+### 文档
+
+- #1606：经中继首接、home 与链路体检的设计稿（`docs/design/1477-relay-first-contact.md`），写定了决策闸门 §4 要求的两样东西：首接控制报文的审查，独立指纹核对的留痕格式。
+- 0.8.12 一节和 `src/skill/references/cli.md` 改正：npm 上现在有 0.8.12（`latest`）。
+
+### 已知限制
+
+- 经中继首接（#1477 3b-5）：
+  - 体检还不经 R。`check` 要 B 声明 `relayCheck`（第 5 片）；B 接受经中继的待定项时，`verifyLink` 回 `unavailable`；`net-doctor?peer=` 仍直连。
+  - 经中继配上的对端，A 读它的名片、目录、home 仍直连（第 6 片）。授权含 `direct` 时，经 R 走的是业务请求和结果。
+  - 经中继的待定项不收 `admit`。
+  - A 留着的提出只在内存里，留到邀请过期，至多 15 分钟。提出已送到 B、A 还没写下自己一半时 A 重启，再用同一份邀请提出会被 B 拒（邀请已花掉），要请 B 的属主另发一份。B 上那条待定项由 B 的属主拒掉，或 24 小时后过期。
+  - 本机名片连同蓝图超过 32 KiB 时提不出（`card-too-large`），要先减本机的 zone 记录。
+- 开关 `originClaimPinnedKeys` 开着时，钉选验过的已配对主机若在本机缓存里没有未过期的名片，宿主用配对记录拼一张不签名的身份卡。要签名名片的面（如画布写入）用不上它，这类请求仍要本机缓存里有对方的名片（#1580）。
+- 升级前已经被归档掉子单的分单父单不会自动恢复，仍停在未结。被归档的子单可以在 `<team>/archive/state-<日>.jsonl` 里读回（#1505）。
+- `run_code` 程序里，`${…}` 中出现反引号（嵌套模板串，或那里的字符串、正则、注释里的反引号）时，后面的模板串仍会配错；`${…}` 里写的字符串不单独读出，它拼出的调用单独出卡。两者都是多出卡的方向（#1513）。
+- `skip`、`defer` 策略下，成员的唤醒若又被挂起，挂起期间健康只报 `member-wake-held`；内存回落、守卫再查时才再报 `heap-expansion` 拒绝（#1524）。
+- 路由席到保留期满还没整合的拆分冲突，仍随父单归档离开，冲突记录不进归档；在这之前团队健康一直报着它（#1510 第 3 项，#1534）。拆分清理时子单停不下来、它的请求又已离开时，这条清理会一直留着；手动停掉那个子单，下一次归档就会收掉（#1514 评审）。
+- 卸载期间到达的路由找不到这名成员。助理的 `session prompt` 对已卸载成员回「未加载」，同伴消息被拒，都不会唤醒它（#1488 已知限制）。
+- 一轮派单里有多名成员拒收同一张工单时，只记最后一名：之前拒收的成员不算它手上的工作，仍可能赶在团队重试之前被空闲卸载（#1569 评审 N2）。
+- 各子单声明不一致、没有整合而正式结果已经结算的拆分，声明仍留在交付账本里，等保留期归档拆分才离开；保留期关着时一直占着待定名额（#1550 PE3）。
+- 宿主读不到承办队列的成员（远端成员、Pi 成员、已卸载的成员）仍按认领放行压住的输入：认领对不上的，之后的输入照旧压着（#1565）。
+- 席位处在维护阶段时（属主发 `/compact`，或席位加载时初始化），宿主读到它空闲，这期间到达的每条输入各发一张卡，不合成一张。维护结束后席位照常按顺序取走，输入不丢也不卡（#1577 复评应改）。
+- `a2a-net serve` 缺运行时包时打印的安装行是 `npm i @nelsonlongxiang/dsh-open-a2a-net@0.8.17 …`，npm 上没有这个版本：把第一个包换成 Release 的 tgz 路径，其余照抄。
+- 宿主重启后，远端会话成员和 Pi 席位上保留的运行中派单也按回合结束结清（#1591）。它们的回合跑在自己的主机上，本机重启时可能还没跑完：这时让出的执行槽可能先派给别的单，卡片排进或插进那个还在跑的回合；之后迟到的回合结束被忽略，不丢单（#1591 评审 A1）。
+- 中继：不结清的回执（`acknowledged`、`progress`、带 `question` 的 `attention`）、经中继的跨主机交接、经中继发到 B 上 CLI 信箱的任务和 B 没验明调用方的任务，B 的结果仍走对端通道，B 连不到 A 时送不到。授权在 B 收下任务后被撤销或过期时，这个任务的结果停在 B 的回执外发箱里，等属主处理。读名片、按任务号查结果等其他请求仍直连 B（`docs/design/1477-relay-back.md` §8，`docs/design/1477-relay-send.md` §6）。
+- 钉选开关关掉时（#1599）：经中继收进 CLI 信箱、跨主机交接和请求恢复的在办任务不进 `relay-rollback.json` 的清单；A 自己拼的经中继同步请求（`wait` 不为 `false`）在等冷会话唤醒途中开关翻转时，可能照样收进会话，也不进清单（`docs/design/1477-relay-back.md` §10、`docs/design/1477-wire-options.md` §8）。清单只在热更新把开关改成关时写；改启动配置后重启关掉的，不写清单，`relayRollback` 为 null。
+
+### 本版全部 PR（新到旧，共 13 个）
+
+- fix(pair): a kept proposal under another grant is refused as kept-grant; the page marks a changed offer only where it was refused (#1617 review) [#1619](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1619)
+- fix(pair): the page reads the offer again after no-offer; tests that can fail for a kept proposal (#1616 review) [#1617](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1617)
+- fix(pair): propose under the offer the owner saw, both grants and their generations (#1615 review) [#1616](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1616)
+- fix(relay): A checks its own card first and proposes under the grant the owner saw (#1477) [#1615](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1615)
+- feat(nexus): the pairings page proposes to a peer, directly or through a relay (#1477) [#1614](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1614)
+- feat(relay): A proposes a pairing through a relay and writes its half on the peer's receipt (#1477) [#1613](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1613)
+- feat(relay): B accepts a pairing through R and declares relayPair (#1477) [#1612](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1612)
+- feat(relay): B takes a pairing proposal that came through R (#1477) [#1611](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1611)
+- feat(relay): R hands over B's card and forwards a pairing proposal and a check (#1477) [#1610](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1610)
+- feat(relay): approve an endpoint pair at once; R offers it to the two hosts (#1477) [#1609](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1609)
+- fix(relay): hold the review note rules in the book; test the result's direct checks (#1477) [#1608](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1608)
+- feat(relay): know the pair and check grant faces; keep a review's note (#1477) [#1607](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1607)
+- docs(relay): first contact, home and link check through a relay (#1477 3b-5 design) [#1606](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1606)
 
 ## 0.8.16（正式版，发布为 GitHub Release）
 
@@ -27,7 +148,7 @@
 - **新路由 `POST /a2a/relay/<grantId>/result`（#1477 3b-3b-ii-d-2）**：本机当中继、批准过 relay 授权时，把 B 签给 A 的最终结果转到 A 的 `/a2a/relay-result`，应答原样交回。不核本机 `X-API-Key`，把关的是 relay 授权、为 B 钉下的公钥和受众；授权、配对、签名或受众不成立都回同一个 404（限速 429、正文超 64 KiB 的 413、读不出正文的 400 在前），A 没给完整应答回 502。`/__dsh_a2a/state` 多 `relayResultsForwarded` 和按原因分项的 `relayResultsForwardRefused`。中继转发（请求与结果）改走宿主的 `peerFetch`：本机隔离时什么也不转出去。以前 B 的名片不在缓存里时，请求转发停在读名片一步（409）；在缓存里时，隔离的中继照样转出去。
 - **B 的结果经中继发回（#1477 3b-3b-ii-d-3）**：本机属主确认过 receiver 授权时，B 在主路径上经中继收下、调用方已验明（`origin-claim`）的任务，最终结果由回执外发箱经同一中继发回 A：B 的节点钥签给 A 的地址，发到中继的 `/a2a/relay/<grantId>/result`。不再要 A 在本机的种子对端或委托名单里，也不直连读 A 的名片。不结清的回执、经中继的跨主机交接和没验明调用方的任务照旧走对端通道。回执外发箱多五个码：授权或中继的配对不在了记 `RECEIPT_RELAY_GRANT`，拒收记 `RECEIPT_RELAY_REFUSED`，A 已收下另一份结果记 `RECEIPT_RELAY_CONFLICT`，这三种停下；限速记 `RECEIPT_RELAY_BUSY`，中继或 A 没给应答记 `RECEIPT_RELAY_UNREACHABLE`，这两种按退避重试。先把中继节点升到本版，再升接收方：B 先升而中继还是 0.8.15 时，中继没有结果入口，B 的最终结果记 `RECEIPT_RELAY_REFUSED` 停下，中继升级后也不会再发。替本机 CLI 经中继转发过任务的发送方，也要先于接收方升级：A 还是 0.8.15 时，这类任务行不记授权（#1594），A 的结果入口回 404，B 记 `RECEIPT_RELAY_REFUSED` 停下，A 升级后也不会再发。主路径上发出的任务不受影响。降级到旧版时，入站行上的授权号在载入时丢掉，这些最终结果改走对端通道，先过通道的核对：A 不在本机的种子对端或委托名单里时停下（`RECEIPT_AUTHORITY_CHANGED`），读不到 A 的名片时等着；已经经中继投递过、结果不明的只做对账，查不到就等到 23 小时的窗口结束。
 - **回执外发箱（#1598、#1601）**：从没发出过就停下的回执记录（通道还未解析，核对拒绝或 23 小时窗口结束），重启后不再让整个外发箱判为损坏。报过 `receipt outbox is corrupt`、或有任务的 `receiptRecovery.state` 为 `corrupt` 的节点，升级后每次载入都按当前规则重核盘上剩下的记录，核过就恢复，自动补发和新回执照常。被拒的那条和它之后的记录，已在旧版写账本时丢掉，找不回；对应的任务显示 `receiptRecovery: legacy-unknown`，接收会话会收到一次「回执送不出」的提示，要按原 task 核账（`docs/ops/0.8.1-upgrade-check.md`）。降到旧版时，旧版仍按损坏标记判损坏，并在写账本时再丢掉被拒那条之后的记录；再升回来，按剩下的记录重核恢复。
-- **成员执行槽（#1603）**：因 #1602 一直占着的槽，升级重启时放开：已经回报过的派单按重启结清并停放，最后一次回报照旧；还没回报的派单按宿主重启结束，带恢复说明再派一次；同一成员停放的单子收到新输入时回来。升级后不再新出这种占槽。
+- **成员执行槽（#1603）**：因 #1602 一直占着的槽，升级重启时放开：最近一次回报为 `waiting`、`ready`、`blocked` 或 `failed`、之后没再送进输入的派单，按重启结清并停放，最后一次回报照旧；最近一次回报是 `progress`、回报后又送进了输入，以及还没回报的派单，按宿主重启结束，带恢复说明再派一次（0.8.17 补正）；同一成员停放的单子收到新输入时回来。升级后不再新出这种占槽。
 
 ### 新增
 
@@ -135,7 +256,7 @@
 
 ### 升级注意
 
-- **新路由 `POST /a2a/relay-result`（#1583）**：经中继发出的任务，接收方把签过名的最终结果送到这里结清。3b-3b 接上之前没有任务经中继发出，它对任何请求都回 404 或 400；`/__dsh_a2a/state` 多五个计数 `relayResultSettled`、`relayResultReplay`、`relayResultConflict`、`relayResultRefused`、`relayResultLate`。
+- **新路由 `POST /a2a/relay-result`（#1583）**：经中继发出的任务，接收方把签过名的最终结果送到这里结清。3b-3b 接上之前没有任务经中继发出，它对任何请求都回 404 或 400（正文过大回 413，同一来源太频繁回 429）；`/__dsh_a2a/state` 多五个计数 `relayResultSettled`、`relayResultReplay`、`relayResultConflict`、`relayResultRefused`、`relayResultLate`。
 - **中继授权的属主入口收紧（#1583）**：
   - 属主写的期限只收带 `Z` 或时差的 ISO-8601（0.8.13 收 `Date.parse` 能读的任何写法），账本统一存成 `toISOString` 的形式。
   - 0.8.13 写下的不带时区的期限照旧按本机时区读。中继下一次 `change` 时，属主没给的那一端按这个时刻改存成 `toISOString`（#1586）。
@@ -284,7 +405,7 @@
 - 各子单声明不一致、没有整合而正式结果已经结算的拆分，声明仍留在交付账本里，等保留期归档拆分才离开；保留期关着时一直占着待定名额（#1550 PE3）。
 - 宿主读不到承办队列的成员（远端成员、Pi 成员、已卸载的成员）仍按认领放行压住的输入：认领对不上的，之后的输入照旧压着（#1565）。
 - 席位处在维护阶段时（属主发 `/compact`，或席位加载时初始化），宿主读到它空闲，这期间到达的每条输入各发一张卡，不合成一张。维护结束后席位照常按顺序取走，输入不丢也不卡（#1577 复评应改）。
-- `a2a-net serve` 缺运行时包时打印的安装行是 `npm i @nelsonlongxiang/dsh-open-a2a-net@0.8.12 …`，npm 上没有这个版本：把第一个包换成 Release 的 tgz 路径，其余照抄。
+- `a2a-net serve` 缺运行时包时打印的安装行是 `npm i @nelsonlongxiang/dsh-open-a2a-net@0.8.12 …`。发版时 npm 上没有这个版本；2026-12-21 起 npm 上有了，`latest` 指向它，与 Release 的 tgz 是同一个包（SHA-1 `bf195b1f…` 相同），这一行可以照抄。
 
 ### 本版全部 PR（新到旧，共 19 个）
 
