@@ -96,7 +96,7 @@ The owner can talk to a member or an observer directly in its own session. Treat
 
 - The owner can set a team **prepare command** (team page → 设置 → 执行). Before a local member gets a ticket's card, the host runs it once with `sh` in the member's workspace, with `SUPERAGENT_TICKET_ID`, `SUPERAGENT_TICKET_NAME`, `SUPERAGENT_TICKET_DIR` (the ticket's own directory, made by the host before the command runs; empty where the host made none: a link or a file in the way, an id that is not one path segment, or Windows), `SUPERAGENT_REPO` and `SUPERAGENT_MEMBER` set; the card then says it ran. A failure frees the member and leaves the ticket waiting for a retry. Writing it needs the GUI login.
 - **同时进行的工单上限** caps how many tickets run at once (0: one per member, no other cap). A ticket coming back for a person's message is not held by it.
-- The host lists what keeps a team from working (a router or member session not loaded, a working ticket quiet for an hour). The team page and the right-bar views show it.
+- The host lists what keeps a team from working (a router or member session that cannot be woken, a working ticket quiet for an hour). The team page and the right-bar views show it.
   - `receipt-unsettled` (an outbound request or review request of this team whose receipt is still owed) is raised only while the network ledger still holds that request as owed. A request the ledger has already closed — answered, refused by the other team, echoed, abandoned or cancelled (archived), or dead-lettered — raises no problem; the host remembers on the request record that the ledger closed it (`ledgerClosed`), so archive eviction and a restart do not bring the problem back. It returns, as a new problem, only when the ledger moves the request back to owed. A host without the ledger lookup, a request the ledger has no row for, or a ledger that cannot be read keeps the old behaviour: the problem stays visible rather than being hidden (#1099, #1100).
 
 ## Schedules
@@ -241,7 +241,7 @@ A request whose first line is `[A2A dispatch] {json}` is read by the host, not o
 
 - **`for`** (capability `directedSeats`) names a seat: a seat id, a handle or a member name.
   - The router only decides whether to take the request. On accept the host gives the ticket to that seat. A busy seat makes it wait.
-  - A seat that is not on the team, not loaded or unknown holds the ticket. The requester is asked 「等」 or 「换人」 on `attention-<task>-<id>`.
+  - A seat that is not on the team, cannot be woken or is unknown holds the ticket. The requester is asked 「等」 or 「换人」 on `attention-<task>-<id>`.
   - A split of a named ticket gives its parts to the seat, unless a part names another member.
 - **`rework`** (capability `reworkReturns`, `{"of": "<returned task id>"}`) is accepted by the host at once as a new ticket, 「打回重做：<title>」. It goes on the member that last worked the returned ticket, or the `for` seat.
 - **Seats.** Each member slot has a stable `seatId`, carried in the roster. `POST /__dsh_a2a/superagent { action: 'move-seat', from, to }` moves it to the session that replaced a member.
