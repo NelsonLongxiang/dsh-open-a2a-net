@@ -134,7 +134,7 @@ describe('V4 inverted (N2): no model tool declares team membership (roster self-
     await ctx.plugin(TimerService)
     await ctx.plugin(WebServer, { host: '127.0.0.1', port: 0 })
     await ctx.plugin(FakeAgentsService)
-    ctx.provide('sessionPersistence', { list: async () => [{ id: SessionId('agent-1') }, { id: SessionId('agent-2') }] } as never)
+    ctx.provide('sessionPersistence', { list: async () => [{ header: { id: SessionId('agent-1') } }, { header: { id: SessionId('agent-2') } }] } as never)
     apply(ctx, {
       apiKey: '', session: 'sess-1', team: 'dsh', routeTimeoutMs: 60_000, flushTimeoutMs: 300_000, announce: true, agentName: 'n',
       peers: [], delegates: [], sessionNodes: true, wakeJoinedOnBoot: false, wakePrewarmDelayMs: 0, wakePrewarmQuietMs: 0,

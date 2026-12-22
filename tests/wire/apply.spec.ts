@@ -1554,7 +1554,7 @@ describe('a2a session nodes (opt-in join)', () => {
 
   it('lists cold joined sessions (intent persisted, agent not back) until woken or left', async () => {
     const home = tmpHome()
-    const headers: Array<{ id: ReturnType<typeof SessionId> }> = [{ id: SessionId('agent-1') }]
+    const snapshots: Array<{ header: { id: ReturnType<typeof SessionId> } }> = [{ header: { id: SessionId('agent-1') } }]
     const ctx = new Context()
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
@@ -1563,7 +1563,7 @@ describe('a2a session nodes (opt-in join)', () => {
     await ctx.plugin(FakeAgentsService)
     const agents = ctx.get('agents') as unknown as FakeAgentsService
     ctx.provide('sessionPersistence', {
-      list: async () => [...headers],
+      list: async () => [...snapshots],
     } as unknown as import('@deepseek-ai/dsh-session-persistence').SessionPersistence)
     apply(ctx, makeConfig({ sessionNodes: true, dshHome: home, stateColdRowsTtlMs: 10 }))
     const port = (ctx as unknown as { webServer: WebServer }).webServer.port
@@ -1581,13 +1581,13 @@ describe('a2a session nodes (opt-in join)', () => {
     // The cold-row id set serves stale-while-revalidate: the read past the
     // 10ms TTL serves the old snapshot and kicks a background refresh, so
     // the deletion lands on a poll after the refresh settles.
-    headers.length = 0
+    snapshots.length = 0
     await new Promise(resolve => setTimeout(resolve, 30))
     await vi.waitFor(async () => {
       await expect(readState()).resolves.toMatchObject({ sessions: [] })
     })
     // Leave on the cold id drops the intent without any runtime node.
-    headers.push({ id: SessionId('agent-1') })
+    snapshots.push({ header: { id: SessionId('agent-1') } })
     await postJson(port, '/__dsh_a2a/leave', { id: 'agent-1' })
     await expect(readState()).resolves.toMatchObject({ sessions: [] })
     await ctx.fiber.dispose()
@@ -1603,7 +1603,7 @@ describe('a2a session nodes (opt-in join)', () => {
     await ctx.plugin(FakeAgentsService)
     const agents = ctx.get('agents') as unknown as FakeAgentsService
     ctx.provide('sessionPersistence', {
-      list: async () => [{ id: SessionId('agent-1') }],
+      list: async () => [{ header: { id: SessionId('agent-1') } }],
     } as unknown as import('@deepseek-ai/dsh-session-persistence').SessionPersistence)
     apply(ctx, makeConfig({ sessionNodes: true, announce: true, dshHome: home }))
     const port = (ctx as unknown as { webServer: WebServer }).webServer.port
@@ -1656,7 +1656,7 @@ describe('a2a session nodes (opt-in join)', () => {
     await ctx.plugin(WebServer, { host: '127.0.0.1', port: 0 })
     await ctx.plugin(FakeAgentsService)
     ctx.provide('sessionPersistence', {
-      list: async () => [{ id: SessionId('agent-1') }],
+      list: async () => [{ header: { id: SessionId('agent-1') } }],
     } as unknown as import('@deepseek-ai/dsh-session-persistence').SessionPersistence)
     const materialize = vi.fn(async () => {
       ;(ctx.get('agents') as unknown as FakeAgentsService).agent = woken
@@ -1706,7 +1706,7 @@ describe('a2a session nodes (opt-in join)', () => {
     await ctx.plugin(FakeLoaderService)
     const loader = ctx.get('loader') as unknown as FakeLoaderService
     ctx.provide('sessionPersistence', {
-      list: async () => [{ id: SessionId('agent-1') }],
+      list: async () => [{ header: { id: SessionId('agent-1') } }],
     } as unknown as import('@deepseek-ai/dsh-session-persistence').SessionPersistence)
     apply(ctx, makeConfig({ sessionNodes: true, wakeJoinedOnBoot: true, dshHome: home }))
     const materialize = vi.fn(async () => woken)
@@ -1745,7 +1745,7 @@ describe('a2a session nodes (opt-in join)', () => {
     await ctx.plugin(WebServer, { host: '127.0.0.1', port: 0 })
     await ctx.plugin(FakeAgentsService)
     ctx.provide('sessionPersistence', {
-      list: async () => [{ id: SessionId('agent-1') }, { id: SessionId('session-2-0000-0000-0000-000000000000') }],
+      list: async () => [{ header: { id: SessionId('agent-1') } }, { header: { id: SessionId('session-2-0000-0000-0000-000000000000') } }],
     } as unknown as import('@deepseek-ai/dsh-session-persistence').SessionPersistence)
     const events: string[] = []
     let resolveFirst: (() => void) | undefined
@@ -1779,7 +1779,7 @@ describe('a2a session nodes (opt-in join)', () => {
     await ctx.plugin(WebServer, { host: '127.0.0.1', port: 0 })
     await ctx.plugin(FakeAgentsService)
     ctx.provide('sessionPersistence', {
-      list: async () => [{ id: SessionId(slowId) }, { id: SessionId('agent-1') }],
+      list: async () => [{ header: { id: SessionId(slowId) } }, { header: { id: SessionId('agent-1') } }],
     } as unknown as import('@deepseek-ai/dsh-session-persistence').SessionPersistence)
     let releaseSlow: (() => void) | undefined
     const slowGate = new Promise<void>(resolve => { releaseSlow = resolve })
@@ -1830,7 +1830,7 @@ describe('a2a session nodes (opt-in join)', () => {
     await ctx.plugin(WebServer, { host: '127.0.0.1', port: 0 })
     await ctx.plugin(FakeAgentsService)
     ctx.provide('sessionPersistence', {
-      list: async () => [{ id: SessionId('agent-1') }],
+      list: async () => [{ header: { id: SessionId('agent-1') } }],
     } as unknown as import('@deepseek-ai/dsh-session-persistence').SessionPersistence)
     let release: (() => void) | undefined
     const gate = new Promise<void>(resolve => { release = resolve })
@@ -1886,7 +1886,7 @@ describe('a2a session nodes (opt-in join)', () => {
     await ctx.plugin(WebServer, { host: '127.0.0.1', port: 0 })
     await ctx.plugin(FakeAgentsService)
     ctx.provide('sessionPersistence', {
-      list: async () => [{ id: SessionId('agent-1') }],
+      list: async () => [{ header: { id: SessionId('agent-1') } }],
     } as unknown as import('@deepseek-ai/dsh-session-persistence').SessionPersistence)
     let release: (() => void) | undefined
     const gate = new Promise<void>(resolve => { release = resolve })
@@ -1925,7 +1925,7 @@ describe('a2a session nodes (opt-in join)', () => {
     await ctx.plugin(WebServer, { host: '127.0.0.1', port: 0 })
     await ctx.plugin(FakeAgentsService)
     ctx.provide('sessionPersistence', {
-      list: async () => [{ id: SessionId('agent-1') }],
+      list: async () => [{ header: { id: SessionId('agent-1') } }],
     } as unknown as import('@deepseek-ai/dsh-session-persistence').SessionPersistence)
     const materialize = vi.fn(async () => makeAgent())
     ctx.provide('sessionController', { resolveAgent: async (id: string) => ({ agent: await materialize(id) }) } as never)
@@ -1955,7 +1955,7 @@ describe('a2a session nodes (opt-in join)', () => {
     await ctx.plugin(WebServer, { host: '127.0.0.1', port: 0 })
     await ctx.plugin(FakeAgentsService)
     ctx.provide('sessionPersistence', {
-      list: async () => [{ id: SessionId('agent-1') }, { id: SessionId('agent-2') }],
+      list: async () => [{ header: { id: SessionId('agent-1') } }, { header: { id: SessionId('agent-2') } }],
     } as unknown as import('@deepseek-ai/dsh-session-persistence').SessionPersistence)
     const materialize = vi.fn(async (id: string) => {
       const woken = replyingAgent(ctx)
@@ -2010,7 +2010,7 @@ describe('a2a session nodes (opt-in join)', () => {
     await ctx.plugin(WebServer, { host: '127.0.0.1', port: 0 })
     await ctx.plugin(FakeAgentsService)
     ctx.provide('sessionPersistence', {
-      list: async () => [{ id: SessionId('agent-1') }, { id: SessionId('agent-2') }],
+      list: async () => [{ header: { id: SessionId('agent-1') } }, { header: { id: SessionId('agent-2') } }],
     } as unknown as import('@deepseek-ai/dsh-session-persistence').SessionPersistence)
     const materialize = vi.fn(async () => makeAgent())
     ctx.provide('sessionController', { resolveAgent: async (id: string) => ({ agent: await materialize(id) }) } as never)
@@ -2030,7 +2030,7 @@ describe('a2a session nodes (opt-in join)', () => {
 
   it('serves cold rows stale-while-revalidate: a hung enumeration never blocks the poll', async () => {
     const home = tmpHome()
-    const headers: Array<{ id: ReturnType<typeof SessionId> }> = [{ id: SessionId('agent-1') }]
+    const snapshots: Array<{ header: { id: ReturnType<typeof SessionId> } }> = [{ header: { id: SessionId('agent-1') } }]
     const ctx = new Context()
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
@@ -2041,9 +2041,9 @@ describe('a2a session nodes (opt-in join)', () => {
     let hang = false
     let pendingRelease: (() => void) | undefined
     const list = vi.fn(async () => {
-      if (!hang) return [...headers]
+      if (!hang) return [...snapshots]
       await new Promise<void>(resolve => { pendingRelease = resolve })
-      return [...headers]
+      return [...snapshots]
     })
     ctx.provide('sessionPersistence', { list } as unknown as import('@deepseek-ai/dsh-session-persistence').SessionPersistence)
     apply(ctx, makeConfig({ sessionNodes: true, dshHome: home, stateColdRowsTtlMs: 10 }))
@@ -2060,7 +2060,7 @@ describe('a2a session nodes (opt-in join)', () => {
     // Past the TTL with the enumeration hung: the poll serves the stale
     // snapshot immediately instead of blocking on the persistence layer.
     hang = true
-    headers.length = 0
+    snapshots.length = 0
     await new Promise(resolve => setTimeout(resolve, 30))
     const served = await readState()
     expect(served.sessions).toMatchObject([{ id: 'agent-1', live: false }])
@@ -2111,7 +2111,7 @@ describe('a2a session nodes (opt-in join)', () => {
     await ctx.plugin(FakeAgentsService)
     const agents = ctx.get('agents') as unknown as FakeAgentsService
     ctx.provide('sessionPersistence', {
-      list: async () => [{ id: SessionId('agent-1') }],
+      list: async () => [{ header: { id: SessionId('agent-1') } }],
     } as unknown as import('@deepseek-ai/dsh-session-persistence').SessionPersistence)
     apply(ctx, makeConfig({ sessionNodes: true, dshHome: home }))
     const port = (ctx as unknown as { webServer: WebServer }).webServer.port
@@ -3382,7 +3382,7 @@ describe('a2a plugin archive pruning (archived sessions leave the network)', () 
     await ctx.plugin(WebServer, { host: '127.0.0.1', port: 0 })
     await ctx.plugin(FakeAgentsService)
     ctx.provide('sessionPersistence', {
-      list: async () => [{ id: SessionId(archivedId) }],
+      list: async () => [{ header: { id: SessionId(archivedId) } }],
     } as unknown as import('@deepseek-ai/dsh-session-persistence').SessionPersistence)
     ctx.provide('workspaceRegistry', { archivedSessionIds: [archivedId] })
     apply(ctx, makeConfig({ sessionNodes: true, dshHome: home }))
@@ -3408,7 +3408,7 @@ describe('a2a plugin archive pruning (archived sessions leave the network)', () 
     await ctx.plugin(WebServer, { host: '127.0.0.1', port: 0 })
     await ctx.plugin(FakeAgentsService)
     ctx.provide('sessionPersistence', {
-      list: async () => [{ id: SessionId(archivedId) }],
+      list: async () => [{ header: { id: SessionId(archivedId) } }],
     } as unknown as import('@deepseek-ai/dsh-session-persistence').SessionPersistence)
     const archived: string[] = []
     ctx.provide('workspaceRegistry', { get archivedSessionIds(): readonly string[] { return archived } })

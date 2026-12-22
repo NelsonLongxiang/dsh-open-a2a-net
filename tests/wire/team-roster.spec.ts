@@ -98,7 +98,7 @@ async function mountHost(overrides: Partial<Config> = {}, canvas: Record<string,
       .exporter({ colors: 0, levels: { default: 3 }, export: message => { if (message.name === 'a2a' && message.type === 'warn') warnings.push(message.args.map(String).join(' ')) } })
   }
   ctx.provide('sessionPersistence', {
-    list: async () => [{ id: SessionId('agent-1') }],
+    list: async () => [{ header: { id: SessionId('agent-1') } }],
   } as unknown as import('@deepseek-ai/dsh-session-persistence').SessionPersistence)
   apply(ctx, makeConfig({ dshHome: home, ...overrides }))
   // Mount agent-1 live so the join gate passes and the S3 assertions
@@ -435,7 +435,7 @@ describe('a2a_whoami + structured join refusals (K3 feedback, 0.6.14)', () => {
     await ctx.plugin(WebServer, { host: '127.0.0.1', port: 0 })
     await ctx.plugin(FakeAgentsService)
     ctx.provide('sessionPersistence', {
-      list: async () => [{ id: SessionId('agent-1') }],
+      list: async () => [{ header: { id: SessionId('agent-1') } }],
     } as unknown as import('@deepseek-ai/dsh-session-persistence').SessionPersistence)
     apply(ctx, makeConfig({ dshHome: home, ...overrides }))
     const agents = ctx.get('agents') as unknown as FakeAgentsService

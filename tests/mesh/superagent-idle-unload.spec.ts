@@ -30,6 +30,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { apply, type Config } from '../../src/index.ts'
 import { mkdtempSync } from '../temp-dirs.ts'
+import { templatesQueue } from '../templates-queue.ts'
 import { MockGuiConnection, bootWebServerContext } from './harness.ts'
 
 class ManyAgents extends Service {
@@ -74,6 +75,7 @@ async function mount(extra: Partial<Config>, opts: { logBytes?: number; holdTear
   const ctx = await bootWebServerContext({ host: '127.0.0.1', port: 0 }, async c => {
     await c.plugin(ManyAgents)
     await c.plugin(MockGuiConnection)
+    c.provide('promptTemplates' as never, templatesQueue() as never)
   })
   const port = (ctx as unknown as { webServer: { port: number } }).webServer.port
   const agents = ctx.get('agents') as unknown as ManyAgents

@@ -304,7 +304,7 @@ describe('S5 information-plane scoping (teamScope)', () => {
       await ctx.plugin(TimerService)
       await ctx.plugin(WebServer, { host: '127.0.0.1', port: 0 })
       await ctx.plugin(FakeAgentsService)
-      ctx.provide('sessionPersistence', { list: async () => [{ id: SessionId('agent-1') }] } as never)
+      ctx.provide('sessionPersistence', { list: async () => [{ header: { id: SessionId('agent-1') } }] } as never)
       apply(ctx, makeConfig({ announce: true, peers: ['http://peer-a'], dshHome: home, teamScope }))
       const agents = ctx.get('agents') as unknown as FakeAgentsService
       const live = { id: SessionId('agent-1'), session: { events: [] }, steer: vi.fn() }
@@ -449,7 +449,7 @@ describe('S5 information-plane scoping (teamScope)', () => {
       await ctx.plugin(TimerService)
       await ctx.plugin(WebServer, { host: '127.0.0.1', port: 0 })
       await ctx.plugin(FakeAgentsService)
-      ctx.provide('sessionPersistence', { list: async () => [{ id: SessionId('agent-1') }] } as never)
+      ctx.provide('sessionPersistence', { list: async () => [{ header: { id: SessionId('agent-1') } }] } as never)
       apply(ctx, makeConfig({ announce: true, dshHome: home, teamScope: true }))
       const agents = ctx.get('agents') as unknown as FakeAgentsService
       const live = { id: SessionId('agent-1'), session: { events: [] }, steer: vi.fn() }

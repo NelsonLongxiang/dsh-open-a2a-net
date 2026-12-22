@@ -109,7 +109,7 @@ async function mountStack(): Promise<{ ctx: Context; port: () => number }> {
   await ctx.plugin(WebServer, { host: '127.0.0.1', port: 0 })
   await ctx.plugin(FakeAgentsService)
   ctx.provide('sessionPersistence', {
-    list: async () => [{ id: SessionId('agent-1') }, { id: SessionId('session-2-0000-0000-0000-000000000000') }],
+    list: async () => [{ header: { id: SessionId('agent-1') } }, { header: { id: SessionId('session-2-0000-0000-0000-000000000000') } }],
   } as unknown as import('@deepseek-ai/dsh-session-persistence').SessionPersistence)
   return {
     ctx,
