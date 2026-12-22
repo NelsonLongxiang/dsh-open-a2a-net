@@ -73,9 +73,15 @@ describe('superagent v5-B2: a requester on another host', () => {
       await vi.waitFor(async () => { expect((await owedOnC()).some(t => t.taskId === taskId)).toBe(false) }, { timeout: 30_000 })
       const archived = (await get(C, '/__dsh_a2a/state')).archived as any[]
       expect(archived.find(r => r.taskId === taskId)).toMatchObject({ outcome: 'abandoned', settledBy: { chain_role: 'host-face' } })
-      // The right bar's way in reaches the same mailbox, as the same session.
+      // The right bar's way in reaches the same mailbox, as the same session, which is loaded for it when it is not.
+      const woken: string[] = []
+      C.ctx.provide('sessionController' as never, { resolveAgent: async (id: unknown) => { woken.push(String(id)); C.agents.agent = asleep; C.ctx.emit('agent/created', { agent: asleep as never }); return { agent: asleep } } } as never)
+      const asleep = C.agents.agent!
+      C.agents.agent = undefined
+      C.ctx.emit('agent/disposed', { agent: asleep as never })
       const sent = await post(C, '/__dsh_a2a/superagent/teams', { action: 'send', address: qualified, session: C_ID, text: '从右栏发的需求' })
       expect(sent, JSON.stringify(sent)).toMatchObject({ sender: requester })
+      expect(woken).toEqual([C_ID])
       await vi.waitFor(() => { expect(texts(A).some(t => t.includes('[superagent candidate]') && t.includes('从右栏发的需求'))).toBe(true) }, { timeout: 40_000 })
     } finally { await A.dispose(); await C.dispose() }
   }, 120_000)

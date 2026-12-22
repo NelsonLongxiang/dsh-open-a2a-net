@@ -105,7 +105,7 @@ async function boot(consent: boolean | 'omit' = true, givenHome?: string) {
   const asVisitor = (method: string, path: string, body?: unknown) =>
     fetch(`${baseUrl}${path}`, { method, headers: { 'Content-Type': 'application/json', Connection: 'close', 'x-api-key': CONTROL_KEY }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) })
   const tool = (name: string, agent: Agent, args: Record<string, unknown>) => ctx.tools.get(name)!.execute(args, { signal: new AbortController().signal, agent } as never) as Promise<Record<string, any>>
-  return { home, builder, router, member, asOwner, asVisitor, tool, close: async () => { await ctx.fiber.dispose() }, dispose: async () => { await ctx.fiber.dispose(); rmSync(home, { recursive: true, force: true }) } }
+  return { ctx, agents, home, builder, router, member, asOwner, asVisitor, tool, close: async () => { await ctx.fiber.dispose() }, dispose: async () => { await ctx.fiber.dispose(); rmSync(home, { recursive: true, force: true }) } }
 }
 
 const json = async (res: Response) => (await res.json()) as Record<string, any>
@@ -159,6 +159,19 @@ describe('#852 D-2: the owner\'s decision in the UI reaches the proposing sessio
       expect(got[0]!.source).toMatchObject({ decision: 'reject' })
       expect(String(got[0]!.content?.[0]?.text)).toContain('不要调用 superagent_blueprint_apply')
       expect(await f.tool('superagent_blueprint_apply', f.builder, { id })).toMatchObject({ ok: false, code: 'rejected' })
+    } finally { await f.dispose() }
+  })
+
+  it('a session that is not running is loaded for the note', async () => {
+    const f = await boot()
+    try {
+      const proposed = await f.tool('superagent_blueprint_propose', f.builder, proposeOps('s'))
+      const agent = f.builder as unknown as Agent
+      f.ctx.provide('sessionController' as never, { resolveAgent: async (id: unknown) => { expect(String(id)).toBe(BUILDER_ID); f.agents.map.set(BUILDER_ID, agent); f.ctx.emit('agent/created', { agent }); return { agent } } } as never)
+      f.agents.map.delete(BUILDER_ID)
+      f.ctx.emit('agent/disposed', { agent })
+      expect((await f.asOwner('POST', CONSENT, { kind: 'blueprint', proposalId: String(proposed.id), contentHash: String(proposed.consentHash), decision: 'approve' })).status).toBe(200)
+      await vi.waitFor(() => { expect(notices(f)).toHaveLength(1) })
     } finally { await f.dispose() }
   })
 

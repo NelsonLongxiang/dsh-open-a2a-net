@@ -13,13 +13,13 @@ const MIN = 60_000
 const on = (over: Record<string, unknown> = {}) => ({ enabled: true, levels: ['P3'], sources: ['router', 'observer'], afterMinutes: 30, perHour: 10, ...over })
 const p3 = (over: Partial<DecisionSpec> = {}): DecisionSpec => ({ level: 'P3', options: ['甲', '乙'], recommended: '甲', ...over })
 
-async function team(deliver: (id: string, text: string) => boolean = () => true, home = mkdtempSync(join(tmpdir(), 'sa-auto-'))) {
+async function team(deliver: (id: string, text: string, again?: boolean) => boolean = () => true, home = mkdtempSync(join(tmpdir(), 'sa-auto-'))) {
   const { SuperagentHost } = await import('../../src/superagent/host/index.ts')
   const clock = { t: T0 }
   const sent: Array<[string, string]> = []
   const h = new SuperagentHost({
     canvasTeam: (name: string) => name === 'team' ? { local: ['session-r', 'session-m', 'session-o'], remote: [] } : undefined, home, logger: { info: () => {}, warn: () => {} },
-    deliverToSession: (id: string, text: string) => { sent.push([id, text]); return deliver(id, text) }, interval: () => () => {}, memberTurn: () => ({ quiet: true, text: '' }), sessionName: (id: string) => id,
+    deliverToSession: (id: string, text: string, _meta: unknown, options?: { again?: boolean }) => { sent.push([id, text]); return deliver(id, text, options?.again) }, interval: () => () => {}, memberTurn: () => ({ quiet: true, text: '' }), sessionName: (id: string) => id,
     now: () => new Date(clock.t).toISOString(),
   } as never)
   return { h, clock, sent, home }
@@ -139,7 +139,8 @@ describe('D5 on the host', () => {
   })
   it('a note that could not be delivered is sent again with the same delivery id, once', async () => {
     let up = false
-    const m = await team(() => up)
+    // The proposer sleeps and cannot be woken yet: what is said to it once is kept for it, what the team says again is refused.
+    const m = await team((_id, _text, again) => up || again !== true)
     m.h.saveSettings({ canvas: 'team', router: 'session-r', autoApprove: on() }, () => true)
     const id = (m.h.proposeDecision('router', 'session-r', '投递', p3()) as { id: string }).id
     m.clock.t = T0 + 30 * MIN; m.h.pass()

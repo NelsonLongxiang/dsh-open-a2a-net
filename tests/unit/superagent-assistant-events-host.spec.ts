@@ -12,12 +12,12 @@ const router = 'session-router', worker = 'session-member', other = 'session-mem
 const T0 = Date.parse('2026-12-09T10:00:00.000Z')
 const MIN = 60_000
 
-interface World { minute: number; asleep: Set<string>; busy: Map<string, boolean | undefined>; queued: Map<string, number>; steered: Map<string, number>; unknownQueues: Set<string>; loaded: Map<string, boolean>; told: Array<{ session: string; text: string }>; takes: boolean; booting: boolean; noSeatSource: boolean }
+interface World { minute: number; busy: Map<string, boolean | undefined>; queued: Map<string, number>; steered: Map<string, number>; unknownQueues: Set<string>; loaded: Map<string, boolean>; told: Array<{ session: string; text: string }>; takes: boolean; booting: boolean; noSeatSource: boolean }
 
 function open(opts: { home?: string; state?: object; noSeatSource?: boolean; world?: World; remote?: Array<{ ref: string; key: string; url: string }> } = {}) {
   const home = opts.home ?? mkdtempSync(join(tmpdir(), 'assistant-events-host-'))
   if (opts.state !== undefined) { mkdirSync(join(home, 'superagent'), { recursive: true }); writeFileSync(join(home, 'superagent', 'state.json'), JSON.stringify({ v: 1, triggers: [], dispositions: [], threads: [], tickets: [], decisions: [], outbox: [], ...opts.state })) }
-  const world: World = opts.world ?? { minute: 0, asleep: new Set(), busy: new Map(), queued: new Map(), steered: new Map(), unknownQueues: new Set(), loaded: new Map(), told: [], takes: true, booting: false, noSeatSource: opts.noSeatSource === true }
+  const world: World = opts.world ?? { minute: 0, busy: new Map(), queued: new Map(), steered: new Map(), unknownQueues: new Set(), loaded: new Map(), told: [], takes: true, booting: false, noSeatSource: opts.noSeatSource === true }
   const timers: Array<{ fn: () => void; ms: number }> = []
   const stopped: number[] = []
   const presetOf = (id: string) => id === observer ? 'superagent-observer' : id === router ? 'superagent-router' : id === assistant ? 'personal-assistant' : 'superagent-member'
@@ -25,7 +25,7 @@ function open(opts: { home?: string; state?: object; noSeatSource?: boolean; wor
     logger: { info: () => undefined, warn: () => undefined }, deliverToSession: (session: string, text: string) => { if (!world.takes) return false; world.told.push({ session, text }); return true },
     interval: (fn: () => void, ms: number) => { timers.push({ fn, ms }); return () => { stopped.push(ms) } }, sessionName: (id: string) => id, now: () => new Date(T0 + world.minute * MIN).toISOString(), presetOf,
     decisionTeamId: 'team-id', ...(world.noSeatSource ? {} : { sessionLoaded: (id: string) => world.loaded.get(id) ?? true }),
-    idleReleased: (id: string) => world.asleep.has(id), sessionBusy: (id: string) => world.busy.has(id) ? world.busy.get(id) : true, seatQueues: (id: string) => world.unknownQueues.has(id) ? undefined : ({ queued: world.queued.get(id) ?? 0, steered: world.steered.get(id) ?? 0 }), bootSettled: () => !world.booting } as never)
+    sessionBusy: (id: string) => world.busy.has(id) ? world.busy.get(id) : true, seatQueues: (id: string) => world.unknownQueues.has(id) ? undefined : ({ queued: world.queued.get(id) ?? 0, steered: world.steered.get(id) ?? 0 }), bootSettled: () => !world.booting } as never)
   const save = (settings: object) => host.saveSettings({ canvas: 'team', router, ...settings }, () => true, presetOf)
   const at = (minute: number) => { world.minute = minute; host.assistantEventsTick() }
   return { host, home, world, timers, stopped, save, at, file: join(home, 'superagent', 'assistant-events.json') }
@@ -86,9 +86,7 @@ describe('the beat on a host', () => {
     try {
       expect(h.save(on)).toMatchObject({ ok: true })
       h.at(0)
-      for (const id of [router, worker]) h.world.busy.set(id, false)
-      // The third sleeps: the host unloaded it for being idle, so nothing says whether it is in a turn.
-      h.world.asleep.add(other); h.world.busy.set(other, undefined)
+      for (const id of [router, worker, other]) h.world.busy.set(id, false)
       h.at(1); h.at(5)
       expect(texts(h.world).join('\n')).not.toContain('HALT')
       h.at(6)

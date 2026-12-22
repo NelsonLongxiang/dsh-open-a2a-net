@@ -1,6 +1,7 @@
 /**
- * #990: unload a local member whose runtime has been idle past a threshold
- * and that has no in-flight ticket or queued turn.
+ * #990: unload a session joined to the network whose runtime has been idle past a
+ * threshold and that has no in-flight ticket or queued turn: a team's router,
+ * observer, assistant or member, or a session outside every team.
  *
  * The installed host exposes no public session dispose/unload/close API.
  * `SessionController.resolveAgent` resumes a cold session; `AgentHandle.dispose`
@@ -8,8 +9,8 @@
  * disposes the unique Cordis effect labeled `agentLoop.lifecycle(<id>)`, the
  * same ownership the host tears down when a session closes. Disposing that
  * outer effect releases runtime residency. It does not delete session
- * persistence, team tickets, or team goals. The next assignment wakes the
- * member through the normal `resolveAgent` resume.
+ * persistence, team tickets, or team goals. What comes for the session next
+ * wakes it through the normal `resolveAgent` resume.
  *
  * Rollback switch: `superagentIdleUnload: false` (or the process env
  * `DSH_SUPERAGENT_IDLE_UNLOAD=0`, which forces the same switch off).
@@ -24,7 +25,7 @@ export const IDLE_UNLOAD_RESUME_TIMEOUT_MS = 30 * 1000
 /** How long a seat counts as open in a page after the page last said so. A hidden tab's timers run about once a minute. */
 export const OPEN_IN_PAGE_MS = 3 * 60 * 1000
 
-/** What a member showed when it was unloaded for being idle, and since when it is. */
+/** What a session showed when it was unloaded for being idle, and since when it is. */
 export interface Asleep {
   readonly since: number
   readonly name?: string | undefined
@@ -36,7 +37,6 @@ export type IdleGoalPhase = 'none' | 'active' | 'paused' | 'blocked' | 'complete
 
 export interface IdleUnloadMember {
   readonly sessionId: string
-  readonly role: string
   readonly loaded: boolean
   readonly archived: boolean
   readonly busy: boolean | undefined
@@ -51,7 +51,7 @@ export interface IdleUnloadMember {
   readonly unsettledTasks: boolean | undefined
   /** Whether a subagent under the member is running: what it ends with goes to a loaded session only. */
   readonly subagentRunning: boolean
-  /** Whether a release the owner or the observer armed waits to go into the member: it fires into a running seat only. */
+  /** Whether a release the owner armed waits to go into the session: it fires into a running seat only. */
   readonly armedRelease: boolean
   /** Whether a page holds the member open: on the hosts in use such a page cannot write to it again once it was unloaded. */
   readonly openInPage: boolean
@@ -87,7 +87,6 @@ export function lastActivityMs(events: { readonly length: number; at(index: numb
 
 export function unloadBlockers(member: IdleUnloadMember, nowMs: number, thresholdMs: number): string[] {
   const blocked: string[] = []
-  if (member.role !== 'member') blocked.push('not-member')
   if (!member.loaded) blocked.push('not-loaded')
   if (member.archived) blocked.push('archived')
   if (member.busy === true) blocked.push('busy')
@@ -326,7 +325,12 @@ export async function runIdleUnloadSweep(deps: IdleUnloadSweepDeps): Promise<{ u
   if (thresholdMs === undefined) return { unloaded: [] }
   const nowMs = (deps.nowMs ?? Date.now)()
   let members: readonly IdleUnloadMember[]
-  try { members = deps.members() } catch { return { unloaded: [] } }
+  try { members = deps.members() } catch (error) {
+    // What the last sweep read says nothing any more.
+    deps.awake?.(new Map())
+    deps.log?.('idle unload could not read the sessions: ' + String(error))
+    return { unloaded: [] }
+  }
   const why = new Map<string, readonly string[]>()
   for (const member of members) if (member.loaded) why.set(member.sessionId, unloadBlockers(member, nowMs, thresholdMs))
   deps.awake?.(why)
@@ -345,16 +349,19 @@ export async function runIdleUnloadSweep(deps: IdleUnloadSweepDeps): Promise<{ u
   return { unloaded: [] }
 }
 
+/** What a team holds for one of its members. */
 export interface IdleWorkload {
   readonly sessionId: string
   readonly openTickets: number
   readonly pendingOutbox: number
   readonly pendingDecisions: number
   readonly executorBackgroundJobs: boolean
-  readonly armedRelease?: boolean
 }
 
 export interface IdleUnloadCollectDeps {
+  /** Every session joined to the network. */
+  readonly sessions: () => readonly string[]
+  /** What the teams hold for their members. Any other session has no row, and holds no ticket of its own. */
   readonly workloads: () => readonly IdleWorkload[]
   readonly sessionOf: (sessionId: string) => unknown
   readonly archived: (sessionId: string) => boolean
@@ -407,35 +414,32 @@ export function readBusy(agent: unknown): boolean | undefined {
   } catch { return undefined }
 }
 
-/**
- * Local member probes. A thrown reader fails the sweep closed (no release). The workloads list members only (the team
- * leaves its router, observers and assistants out of it), so every row is a member.
- */
+/** What the sweep reads of every joined session. A thrown reader fails the sweep closed (no release). */
 export function collectIdleUnloadMembers(deps: IdleUnloadCollectDeps): IdleUnloadMember[] {
-  return deps.workloads().map(row => {
-    const agent = deps.sessionOf(row.sessionId)
+  const work = new Map(deps.workloads().map(row => [row.sessionId, row]))
+  return deps.sessions().map(sessionId => {
+    const agent = deps.sessionOf(sessionId), row = work.get(sessionId)
     const loaded = agent != null
     const lastEventMs = loaded ? lastActivityMs(deps.eventsOf(agent)) : undefined
     return {
-      sessionId: row.sessionId,
-      role: 'member',
+      sessionId,
       loaded,
-      archived: deps.archived(row.sessionId) === true,
+      archived: deps.archived(sessionId) === true,
       busy: loaded ? readBusy(agent) : undefined,
       idleSinceMs: lastEventMs === undefined ? undefined : Math.max(lastEventMs, deps.loadedAtMs(agent) ?? lastEventMs),
-      queues: loaded ? deps.seatQueues(row.sessionId) : undefined,
-      shellJobsQuiet: loaded ? readShellJobsQuiet(deps.jobsService, row.sessionId) : undefined,
-      executorBackgroundJobs: row.executorBackgroundJobs,
-      materializing: deps.materializing(row.sessionId),
-      openTickets: row.openTickets,
-      pendingOutbox: row.pendingOutbox,
-      pendingDecisions: row.pendingDecisions,
-      unsettledTasks: deps.unsettled(row.sessionId),
-      subagentRunning: deps.subagentRunning(row.sessionId),
-      armedRelease: row.armedRelease === true || deps.armedRelease(row.sessionId),
-      openInPage: deps.openInPage(row.sessionId),
+      queues: loaded ? deps.seatQueues(sessionId) : undefined,
+      shellJobsQuiet: loaded ? readShellJobsQuiet(deps.jobsService, sessionId) : undefined,
+      executorBackgroundJobs: row?.executorBackgroundJobs ?? false,
+      materializing: deps.materializing(sessionId),
+      openTickets: row?.openTickets ?? 0,
+      pendingOutbox: row?.pendingOutbox ?? 0,
+      pendingDecisions: row?.pendingDecisions ?? 0,
+      unsettledTasks: deps.unsettled(sessionId),
+      subagentRunning: deps.subagentRunning(sessionId),
+      armedRelease: deps.armedRelease(sessionId),
+      openInPage: deps.openInPage(sessionId),
       goalPhase: loaded ? readGoalPhase(deps.goalsService, agent) : 'unknown',
-      wakeRefusal: deps.wakeRefusal?.(row.sessionId),
+      wakeRefusal: deps.wakeRefusal?.(sessionId),
     }
   })
 }

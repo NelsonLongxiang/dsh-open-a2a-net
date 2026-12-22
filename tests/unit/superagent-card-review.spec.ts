@@ -68,16 +68,18 @@ describe('a cast into a seat that sleeps', () => {
     expect(m.order).toEqual([])
     await m.h.stop()
   })
-  it('loads the seat to arm a release into it, and the armed release holds the seat until it ends', async () => {
+  it('leaves the seat asleep when a release is armed into it, and tells it once the release casts its card', async () => {
     const m = await team()
-    const held = (): boolean | undefined => m.h.localMemberResetWorkloads('').find(row => row.sessionId === 'session-m')?.armedRelease
-    expect(held()).toBe(false)
     expect(await m.cast({ mode: 'release', when: 'idle:10', expires_hours: 1 })).toMatchObject({ ok: true, mode: 'release' })
-    expect(m.order).toEqual(['load session-m'])
-    expect(held()).toBe(true)
-    m.clock.ms += 2 * 3_600_000
     m.h.releaseTick()
-    expect(held()).toBe(false)
+    m.clock.ms += 5 * 60_000
+    m.h.releaseTick()
+    expect([m.order, m.casts]).toEqual([[], []])
+    m.clock.ms += 5 * 60_000
+    m.h.releaseTick()
+    m.h.releaseTick()
+    expect(m.casts).toHaveLength(1)
+    expect(m.order).toEqual(['tell session-m'])
     await m.h.stop()
   })
 })

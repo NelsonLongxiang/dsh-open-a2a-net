@@ -12,17 +12,18 @@ const now = 10_000 * HOUR
 
 function member(over: Partial<IdleUnloadMember> = {}): IdleUnloadMember {
   return {
-    sessionId: 'session-idle', role: 'member', loaded: true, archived: false, busy: false,
+    sessionId: 'session-idle', loaded: true, archived: false, busy: false,
     idleSinceMs: now - 5 * HOUR, queues: { queued: 0, steered: 0 }, shellJobsQuiet: true,
     executorBackgroundJobs: false, materializing: false, openTickets: 0, pendingOutbox: 0, pendingDecisions: 0,
     unsettledTasks: false, subagentRunning: false, armedRelease: false, openInPage: false, goalPhase: 'none', ...over,
   }
 }
 
-/** What keeps one member loaded, read as the sweep reads it: five hours after its last event, against the 4 hour threshold. */
+/** What keeps one session loaded, read as the sweep reads it: five hours after its last event, against the 4 hour threshold. */
 function heldBy(over: Partial<IdleUnloadCollectDeps> = {}): string[] {
   const agent = { status: 'idle' }
   return unloadBlockers(collectIdleUnloadMembers({
+    sessions: () => ['session-idle'],
     workloads: () => [{ sessionId: 'session-idle', openTickets: 0, pendingOutbox: 0, pendingDecisions: 0, executorBackgroundJobs: false }],
     sessionOf: () => agent, archived: () => false, materializing: () => false, seatQueues: () => ({ queued: 0, steered: 0 }),
     jobsService: undefined, goalsService: undefined, eventsOf: () => [{ time: now - 5 * HOUR }], unsettled: () => false,
@@ -44,7 +45,7 @@ describe('member idle unload', () => {
     expect(idleUnloadThresholdMs(169)).toBeUndefined()
   })
 
-  it('refuses unknown idle, open tickets, queued turns, and non-members', () => {
+  it('refuses unknown idle, open tickets, and queued turns', () => {
     const threshold = 4 * HOUR
     expect(unloadBlockers(member(), now, threshold)).toEqual([])
     expect(unloadBlockers(member({ idleSinceMs: undefined }), now, threshold)).toContain('idle-unknown')
@@ -53,7 +54,6 @@ describe('member idle unload', () => {
     expect(unloadBlockers(member({ openTickets: undefined }), now, threshold)).toContain('tickets-unknown')
     expect(unloadBlockers(member({ queues: { queued: 1, steered: 0 } }), now, threshold)).toContain('queue-non-empty')
     expect(unloadBlockers(member({ queues: undefined }), now, threshold)).toContain('queue-unknown')
-    expect(unloadBlockers(member({ role: 'router' }), now, threshold)).toContain('not-member')
     expect(unloadBlockers(member({ goalPhase: 'active' }), now, threshold)).toContain('goal-active')
     expect(unloadBlockers(member({ unsettledTasks: true }), now, threshold)).toContain('unsettled-tasks')
     // What a subagent ends with goes to a loaded session only, and a release fires into a running seat only.
@@ -67,10 +67,16 @@ describe('member idle unload', () => {
     expect(lastActivityMs({ length: 1, at: () => ({ time: now - 5 * HOUR }) })).toBe(now - 5 * HOUR)
   })
 
-  it('is held by a release the owner armed and by one the observer armed alike', () => {
+  it('is held by a release the owner armed', () => {
     expect(heldBy()).toEqual([])
     expect(heldBy({ armedRelease: () => true })).toEqual(['armed-release'])
-    expect(heldBy({ workloads: () => [{ sessionId: 'session-idle', openTickets: 0, pendingOutbox: 0, pendingDecisions: 0, executorBackgroundJobs: false, armedRelease: true }] })).toEqual(['armed-release'])
+  })
+
+  it('is held by what its team holds for it; a session no team holds anything for has no ticket of its own', () => {
+    const work = { sessionId: 'session-idle', openTickets: 1, pendingOutbox: 1, pendingDecisions: 1, executorBackgroundJobs: true }
+    expect(heldBy({ workloads: () => [work] })).toEqual(['executor-background-jobs', 'open-tickets', 'pending-outbox', 'pending-decisions'])
+    expect(heldBy({ workloads: () => [{ ...work, sessionId: 'session-other' }] })).toEqual([])
+    expect(heldBy({ workloads: () => [], unsettled: () => true })).toEqual(['unsettled-tasks'])
   })
 
   it('is held while a page has it open, and for the whole threshold after it was loaded', () => {
@@ -161,6 +167,16 @@ describe('member idle unload', () => {
       release: async id => { if (id === 'broken') throw new Error('no'); return id === 'moved' ? { ok: false, reason: 'changed' } : { ok: true } },
     })
     expect([...why]).toEqual([['at-work', ['busy', 'open-tickets']], ['moved', ['release-changed']], ['broken', ['release-failed']], ['next', []]])
+  })
+
+  it('forgets the reasons of the last sweep, and logs one line, when the sessions cannot be read', async () => {
+    let why: ReadonlyMap<string, readonly string[]> = new Map([['s1', ['open-in-page']]])
+    const lines: string[] = []
+    expect(await runIdleUnloadSweep({
+      enabled: () => true, thresholdMs: () => 4 * HOUR, awake: read => { why = read }, log: line => { lines.push(line) },
+      members: () => { throw new Error('no state') }, release: async () => ({ ok: true }),
+    })).toEqual({ unloaded: [] })
+    expect([[...why], lines]).toEqual([[], ['idle unload could not read the sessions: Error: no state']])
   })
 
   it('has words on the workbench for every reason', () => {

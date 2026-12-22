@@ -98,15 +98,15 @@ describe('the health banner', () => {
   it('#1502: says a member unloaded while idle whose wake failed, with the reason', async () => {
     serve([{ code: 'member-wake-refused', team: 'ops', session: 'session-9b542ad3aaaa', name: 'open-a2a-net-开发 (9b542ad3)', detail: 'memory-budget' }])
     render(<TeamHealthBanner t={t} />)
-    expect(await screen.findByText(/ops：Member session open-a2a-net-开发 \(9b542ad3\) was unloaded while idle, and waking it for work failed \(memory-budget\)/)).toBeTruthy()
+    expect(await screen.findByText(/ops：Session open-a2a-net-开发 \(9b542ad3\) was unloaded while idle, and waking it for work failed \(memory-budget\)/)).toBeTruthy()
   })
   it('#1512: says a member unloaded while idle whose wake is held in the queue, with the reason', async () => {
     serve([{ code: 'member-wake-held', team: 'ops', session: 'session-9b542ad3aaaa', name: 'open-a2a-net-开发 (9b542ad3)', detail: 'memory-budget' }])
     render(<TeamHealthBanner t={t} />)
-    expect(await screen.findByText(/ops：Member session open-a2a-net-开发 \(9b542ad3\) was unloaded while idle, and waking it for work is held in the wake queue because host memory is over the wake budget \(memory-budget\)/)).toBeTruthy()
+    expect(await screen.findByText(/ops：Session open-a2a-net-开发 \(9b542ad3\) was unloaded while idle, and waking it for work is held in the wake queue because host memory is over the wake budget \(memory-budget\)/)).toBeTruthy()
     // #1524: it says the guard checks the wake again, not that the member wakes, and what to do about a large log.
     // Review of #1533 (nit 3): the whole line, so no promise of a wake can be added or swapped in.
-    expect(healthLine({ code: 'member-wake-held', team: 'ops', session: 'session-9b542ad3aaaa', name: 'open-a2a-net-开发 (9b542ad3)', detail: 'memory-budget' }, t)).toBe('ops：Member session open-a2a-net-开发 (9b542ad3) was unloaded while idle, and waking it for work is held in the wake queue because host memory is over the wake budget (memory-budget), so its work may still be waiting for it. Once host memory falls, the wake guard checks the wake again: if the member\'s log is too large to replay (heap-expansion, log-too-large), the wake is still refused, so rotate the log first. You can also ask the router to reassign the work to a loaded member')
+    expect(healthLine({ code: 'member-wake-held', team: 'ops', session: 'session-9b542ad3aaaa', name: 'open-a2a-net-开发 (9b542ad3)', detail: 'memory-budget' }, t)).toBe('ops：Session open-a2a-net-开发 (9b542ad3) was unloaded while idle, and waking it for work is held in the wake queue because host memory is over the wake budget (memory-budget), so its work may still be waiting for it. Once host memory falls, the wake guard checks the wake again: if its log is too large to replay (heap-expansion, log-too-large), the wake is still refused, so rotate the log first. You can also ask the router to reassign a member\'s work to a loaded member')
   })
   it('#1524: the zh banner for a held wake is the reminder card\'s text, so the two cannot drift apart', async () => {
     const { problemText } = await import('../../src/superagent/host/health-reminders.ts')
