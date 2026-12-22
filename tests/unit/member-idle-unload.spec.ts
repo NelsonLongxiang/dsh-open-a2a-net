@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
   DEFAULT_IDLE_UNLOAD_HOURS, IDLE_UNLOAD_SWITCH, collectIdleUnloadMembers, findLifecycleDispose, idleUnloadEnabled, idleUnloadThresholdMs,
   lastActivityMs, releaseIdleRuntime, releaseMemberRuntime, deliverToMember, resumeReleasedMember, runIdleUnloadSweep,
-  unloadBlockers, type IdleUnloadMember,
+  unloadBlockers, type IdleUnloadCollectDeps, type IdleUnloadMember,
 } from '../../src/superagent/host/member-idle-unload.ts'
 import { WakeCoordinator } from '../../src/wake-guard.ts'
 
@@ -14,8 +14,19 @@ function member(over: Partial<IdleUnloadMember> = {}): IdleUnloadMember {
     sessionId: 'session-idle', role: 'member', loaded: true, archived: false, busy: false,
     idleSinceMs: now - 5 * HOUR, queues: { queued: 0, steered: 0 }, shellJobsQuiet: true,
     executorBackgroundJobs: false, materializing: false, openTickets: 0, pendingOutbox: 0, pendingDecisions: 0,
-    unsettledTasks: false, subagentRunning: false, armedRelease: false, goalPhase: 'none', ...over,
+    unsettledTasks: false, subagentRunning: false, armedRelease: false, openInPage: false, goalPhase: 'none', ...over,
   }
+}
+
+/** What keeps one member loaded, read as the sweep reads it: five hours after its last event, against the 4 hour threshold. */
+function heldBy(over: Partial<IdleUnloadCollectDeps> = {}): string[] {
+  const agent = { status: 'idle' }
+  return unloadBlockers(collectIdleUnloadMembers({
+    workloads: () => [{ sessionId: 'session-idle', openTickets: 0, pendingOutbox: 0, pendingDecisions: 0, executorBackgroundJobs: false }],
+    sessionOf: () => agent, archived: () => false, materializing: () => false, seatQueues: () => ({ queued: 0, steered: 0 }),
+    jobsService: undefined, goalsService: undefined, eventsOf: () => [{ time: now - 5 * HOUR }], unsettled: () => false,
+    subagentRunning: () => false, armedRelease: () => false, openInPage: () => false, loadedAtMs: () => now - 6 * HOUR, ...over,
+  })[0]!, now, 4 * HOUR)
 }
 
 describe('member idle unload', () => {
@@ -44,9 +55,8 @@ describe('member idle unload', () => {
     expect(unloadBlockers(member({ role: 'router' }), now, threshold)).toContain('not-member')
     expect(unloadBlockers(member({ goalPhase: 'active' }), now, threshold)).toContain('goal-active')
     expect(unloadBlockers(member({ unsettledTasks: true }), now, threshold)).toContain('unsettled-tasks')
-    // The host closes a session's subagents with it, and a release fires into a running seat only.
+    // What a subagent ends with goes to a loaded session only, and a release fires into a running seat only.
     expect(unloadBlockers(member({ subagentRunning: true }), now, threshold)).toEqual(['subagent-running'])
-    expect(unloadBlockers(member({ subagentRunning: undefined }), now, threshold)).toEqual(['subagents-unknown'])
     expect(unloadBlockers(member({ armedRelease: true }), now, threshold)).toEqual(['armed-release'])
     // #1488: a member the wake guard would not load again stays loaded.
     expect(unloadBlockers(member({ wakeRefusal: 'log-too-large' }), now, threshold)).toEqual(['wake-log-too-large'])
@@ -57,16 +67,17 @@ describe('member idle unload', () => {
   })
 
   it('is held by a release the owner armed and by one the observer armed alike', () => {
-    const agent = { status: 'idle' }
-    const blockers = (armed: { readonly owner?: boolean; readonly observer?: boolean }): string[] => unloadBlockers(collectIdleUnloadMembers({
-      workloads: () => [{ sessionId: 'session-idle', openTickets: 0, pendingOutbox: 0, pendingDecisions: 0, executorBackgroundJobs: false, armedRelease: armed.observer === true }],
-      sessionOf: () => agent, archived: () => false, materializing: () => false, seatQueues: () => ({ queued: 0, steered: 0 }),
-      jobsService: undefined, goalsService: undefined, eventsOf: () => [{ time: now - 5 * HOUR }], unsettled: () => false,
-      subagentRunning: () => false, armedRelease: () => armed.owner === true,
-    })[0]!, now, 4 * HOUR)
-    expect(blockers({})).toEqual([])
-    expect(blockers({ owner: true })).toEqual(['armed-release'])
-    expect(blockers({ observer: true })).toEqual(['armed-release'])
+    expect(heldBy()).toEqual([])
+    expect(heldBy({ armedRelease: () => true })).toEqual(['armed-release'])
+    expect(heldBy({ workloads: () => [{ sessionId: 'session-idle', openTickets: 0, pendingOutbox: 0, pendingDecisions: 0, executorBackgroundJobs: false, armedRelease: true }] })).toEqual(['armed-release'])
+  })
+
+  it('is held while a page has it open, and for the whole threshold after it was loaded', () => {
+    expect(heldBy({ openInPage: id => id === 'session-idle' })).toEqual(['open-in-page'])
+    expect(heldBy({ loadedAtMs: () => now - HOUR })).toEqual(['below-threshold'])
+    // Loaded before this plugin was: the time is not known, and the last event decides. Without one, nothing does.
+    expect(heldBy({ loadedAtMs: () => undefined })).toEqual([])
+    expect(heldBy({ eventsOf: () => [] })).toEqual(['idle-unknown'])
   })
 
   it('disposes only a unique lifecycle owner and refuses an ambiguous group', async () => {

@@ -50,7 +50,28 @@ interface A2aBrowserServices {
       inject: () => A2aControlInjected
     }, component: typeof A2aControl): () => void
   }
-  readonly sessions: { open(id: SessionIdOf): unknown }
+  readonly sessions: {
+    open(id: SessionIdOf): unknown
+    readonly list?: { getSnapshot(): { readonly ids: readonly SessionIdOf[] } }
+    retainInfo?(id: SessionIdOf): { getSnapshot(): { readonly referenceCount: number; readonly retainedBy: { readonly recentViews?: number } } }
+  }
+}
+
+/** How often a page says which sessions it holds open. */
+const OPEN_IN_PAGE_EVERY_MS = 10_000
+
+/**
+ * #990: say which sessions this page holds open, so the host does not unload one for being idle meanwhile: on the hosts in
+ * use, a page cannot write to a session again once its runtime was unloaded. A newer host also holds the sessions viewed
+ * last, and brings those back by itself.
+ */
+function sayOpenInPage(sessions: A2aBrowserServices['sessions']): void {
+  const open = (sessions.list?.getSnapshot().ids ?? []).filter((id) => {
+    const held = sessions.retainInfo?.(id).getSnapshot()
+    return held !== undefined && held.referenceCount > (held.retainedBy.recentViews ?? 0)
+  })
+  if (open.length === 0) return
+  void fetch('/__dsh_a2a/open-in-page', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sessions: open }) }).catch(() => {})
 }
 
 /** Registers the network control's dictionaries and its sidebar seat.
@@ -80,6 +101,10 @@ export function apply(ctx: Context): void {
           openSession: (id: string) => { client.sessions.open(id as SessionIdOf) },
         }),
       }, A2aControl))
+      ctx.effect(() => {
+        const timer = setInterval(() => { sayOpenInPage(client.sessions) }, OPEN_IN_PAGE_EVERY_MS)
+        return () => { clearInterval(timer) }
+      }, 'a2a-net: sessions open in this page')
     })
     .catch(() => {})
 }

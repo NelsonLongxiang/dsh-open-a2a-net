@@ -18,6 +18,7 @@
 import type { ScopeHint } from '../scope-hints.ts'
 import type { OriginClaimUnboundWindowReading, WindowMeasureView } from '../window-measure.ts'
 import type { HostPackageDriftReading } from '../superagent/host/host-package-drift.ts'
+import type { Asleep } from '../superagent/host/member-idle-unload.ts'
 import type { MemberSessionResetReading } from '../superagent/host/member-session-reset.ts'
 import type { SessionLogHealthReading } from '../superagent/host/session-log-health.ts'
 import type { OriginClaimReading } from '../origin-claim-meter.ts'
@@ -124,6 +125,10 @@ export interface AdminFaceDeps extends Pick<CanvasNotifyDeps, 'verifyOriginClaim
   readonly memberAccepting?: (id: string) => boolean | undefined
   readonly mountSessionNode: (agent: Agent) => void
   readonly coldJoinedIds: () => Promise<Set<string>>
+  /** #990: a session unloaded for being idle: since when, and what it showed. The work or the message that comes for it wakes it. */
+  readonly asleepOf?: (id: string) => Asleep | undefined
+  /** #990: a page holds these sessions open. */
+  readonly openInPage: (ids: readonly string[]) => void
   readonly prewarmStatus: { state: 'off' | 'skipped:no-wake-face' | 'draining' | 'done' | 'cancelled' | 'paused:memory-budget'; attempted: number; woken: number; failed: Array<{ id: string; error: string }>; skipped?: Array<{ id: string; reason: string; action: 'skip' | 'defer'; detail: string }> }
   readonly reconcileStatus: { state: 'off' | 'idle' | 'draining' | 'paused:memory-budget'; lastTickAt: number; lastChecked: number; woken: number; rows: Array<{ id: string; error: string; attempts: number; nextRetryAt: number; needsRepair: boolean }>; skipped?: Array<{ id: string; reason: string; action: 'skip' | 'defer'; detail: string }> }
   readonly wakeGuard?: () => import('../wake-guard.ts').WakeGuardSnapshot
@@ -338,9 +343,12 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
           // transient; the 3081 wake defect came from deleting them), so
           // the join surface must skip them here instead.
           if (!persisted.has(id) || isArchived?.(id) === true) continue
+          const { since, ...shown } = d.asleepOf?.(id) ?? {}
           sessions.push({
             id,
             label: `${session}-${id8(id)}`,
+            ...shown,
+            ...(since !== undefined ? { asleepSince: since } : {}),
             ...(d.ownerSeatNames[id] !== undefined ? { name: d.ownerSeatNames[id], seatName: d.ownerSeatNames[id] } : {}),
             team: `${config.team}/${id8(id)}`,
             memberRef: `${config.team}/${id8(id)}@${d.ownCanvasFingerprint}`,
@@ -802,6 +810,19 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
       })
     }),
   }), 'a2a: session-node leave route')
+  // #990: a page says every ten seconds which sessions it holds open (src/client/index.ts); the idle unload leaves them loaded.
+  ctx.effect(() => registerFace(webServer, {
+    kind: 'exact',
+    path: '/__dsh_a2a/open-in-page',
+    handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
+      readJsonBody(req, res, (body) => {
+        const { sessions } = body as { sessions?: unknown }
+        d.openInPage(Array.isArray(sessions) ? sessions.map(String) : [])
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end('{"ok":true}')
+      })
+    }),
+  }), 'a2a: sessions open in a page')
   // gh#45 CLI 户口 control face (loopback/key gated like every write):
   // publish (deposit a signed CLI card, ≤4h by ruling), revoke, list,
   // and mailbox readout — the CLI polls this while alive.

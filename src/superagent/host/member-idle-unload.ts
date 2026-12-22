@@ -21,6 +21,16 @@ export const IDLE_UNLOAD_MAX_HOURS = 168
 export const IDLE_UNLOAD_SWEEP_INTERVAL_MS = 5 * 60 * 1000
 /** Upper bound on the resume owed to a wake that waited through a release; a slower one is left to that waiter's own retry. */
 export const IDLE_UNLOAD_RESUME_TIMEOUT_MS = 30 * 1000
+/** How long a seat counts as open in a page after the page last said so. A hidden tab's timers run about once a minute. */
+export const OPEN_IN_PAGE_MS = 3 * 60 * 1000
+
+/** What a member showed when it was unloaded for being idle, and since when it is. */
+export interface Asleep {
+  readonly since: number
+  readonly name?: string | undefined
+  readonly preset?: string | undefined
+  readonly workspace?: string | undefined
+}
 
 export type IdleGoalPhase = 'none' | 'active' | 'paused' | 'blocked' | 'complete' | 'unknown'
 
@@ -39,10 +49,12 @@ export interface IdleUnloadMember {
   readonly pendingOutbox: number | undefined
   readonly pendingDecisions: number | undefined
   readonly unsettledTasks: boolean | undefined
-  /** Whether a subagent the member started is in a turn: the host closes a session's subagents when it unloads the session. */
-  readonly subagentRunning: boolean | undefined
+  /** Whether a subagent under the member is running: what it ends with goes to a loaded session only. */
+  readonly subagentRunning: boolean
   /** Whether a release the owner or the observer armed waits to go into the member: it fires into a running seat only. */
   readonly armedRelease: boolean
+  /** Whether a page holds the member open: on the hosts in use such a page cannot write to it again once it was unloaded. */
+  readonly openInPage: boolean
   readonly goalPhase: IdleGoalPhase
   /**
    * #1488: why the plugin's wake guard would refuse to load the member again whatever memory does (it is in
@@ -96,9 +108,9 @@ export function unloadBlockers(member: IdleUnloadMember, nowMs: number, threshol
   else if (member.pendingOutbox !== 0) blocked.push('pending-outbox')
   if (member.pendingDecisions === undefined) blocked.push('decisions-unknown')
   else if (member.pendingDecisions !== 0) blocked.push('pending-decisions')
-  if (member.subagentRunning === undefined) blocked.push('subagents-unknown')
-  else if (member.subagentRunning) blocked.push('subagent-running')
+  if (member.subagentRunning) blocked.push('subagent-running')
   if (member.armedRelease) blocked.push('armed-release')
+  if (member.openInPage) blocked.push('open-in-page')
   if (member.unsettledTasks === true) blocked.push('unsettled-tasks')
   else if (member.unsettledTasks !== false) blocked.push('tasks-unknown')
   if (member.goalPhase === 'active' || member.goalPhase === 'paused' || member.goalPhase === 'blocked') blocked.push('goal-' + member.goalPhase)
@@ -347,10 +359,12 @@ export interface IdleUnloadCollectDeps {
   readonly goalsService: unknown
   readonly eventsOf: (agent: unknown) => { readonly length: number; at(index: number): unknown } | undefined
   readonly unsettled: (sessionId: string) => boolean | undefined
-  /** Whether a subagent the session started is in a turn; `undefined` when that cannot be read. */
-  readonly subagentRunning: (sessionId: string) => boolean | undefined
+  readonly subagentRunning: (sessionId: string) => boolean
   /** Whether an owner release waits to fire into the seat. */
   readonly armedRelease: (sessionId: string) => boolean
+  readonly openInPage: (sessionId: string) => boolean
+  /** When the session was loaded: one just opened, or just woken, is not idle yet, however old its last event is. */
+  readonly loadedAtMs: (agent: unknown) => number | undefined
   /** #1488: the reason the wake guard would refuse to load the member again whatever memory does; `undefined` when it would not. */
   readonly wakeRefusal?: (sessionId: string) => string | undefined
 }
@@ -396,13 +410,14 @@ export function collectIdleUnloadMembers(deps: IdleUnloadCollectDeps): IdleUnloa
   return deps.workloads().map(row => {
     const agent = deps.sessionOf(row.sessionId)
     const loaded = agent != null
+    const lastEventMs = loaded ? lastActivityMs(deps.eventsOf(agent)) : undefined
     return {
       sessionId: row.sessionId,
       role: 'member',
       loaded,
       archived: deps.archived(row.sessionId) === true,
       busy: loaded ? readBusy(agent) : undefined,
-      idleSinceMs: loaded ? lastActivityMs(deps.eventsOf(agent)) : undefined,
+      idleSinceMs: lastEventMs === undefined ? undefined : Math.max(lastEventMs, deps.loadedAtMs(agent) ?? lastEventMs),
       queues: loaded ? deps.seatQueues(row.sessionId) : undefined,
       shellJobsQuiet: loaded ? readShellJobsQuiet(deps.jobsService, row.sessionId) : undefined,
       executorBackgroundJobs: row.executorBackgroundJobs,
@@ -411,8 +426,9 @@ export function collectIdleUnloadMembers(deps: IdleUnloadCollectDeps): IdleUnloa
       pendingOutbox: row.pendingOutbox,
       pendingDecisions: row.pendingDecisions,
       unsettledTasks: deps.unsettled(row.sessionId),
-      subagentRunning: loaded ? deps.subagentRunning(row.sessionId) : undefined,
+      subagentRunning: deps.subagentRunning(row.sessionId),
       armedRelease: row.armedRelease === true || deps.armedRelease(row.sessionId),
+      openInPage: deps.openInPage(row.sessionId),
       goalPhase: loaded ? readGoalPhase(deps.goalsService, agent) : 'unknown',
       wakeRefusal: deps.wakeRefusal?.(row.sessionId),
     }

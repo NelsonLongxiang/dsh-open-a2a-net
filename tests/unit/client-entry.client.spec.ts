@@ -74,4 +74,40 @@ describe('browser entry apply()', () => {
     await vi.waitFor(() => expect(f.rightTabs).toHaveBeenCalledTimes(2))
     expect(f.injectSlot).not.toHaveBeenCalledWith('sidebar.footer.action', expect.any(Function))
   })
+
+  it('says every ten seconds which sessions this page holds open, and nothing when it holds none', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    try {
+      const f = fakeContext()
+      // As the host's own service: what a page holds is read through the service itself.
+      Object.assign(f.ctx.sessions, {
+        held: { shown: { referenceCount: 2, retainedBy: { mainView: 1, sidebarView: 1 } }, before: { referenceCount: 1, retainedBy: { recentViews: 1 } }, listed: { referenceCount: 0, retainedBy: {} } } as Record<string, unknown>,
+        list: { getSnapshot: () => ({ ids: ['listed', 'before', 'shown'] }) },
+        retainInfo(this: { held: Record<string, unknown> }, id: string) { return { getSnapshot: () => this.held[id] } },
+      })
+      apply(f.ctx as never)
+      await vi.waitFor(() => expect(f.effect).toHaveBeenCalledWith(expect.any(Function), 'a2a-net: sessions open in this page'))
+      const said = () => vi.mocked(fetch).mock.calls.filter(([url]) => url === '/__dsh_a2a/open-in-page').map(([, init]) => JSON.parse(String(init?.body)))
+      vi.advanceTimersByTime(20_000)
+      expect(said()).toEqual([{ sessions: ['shown'] }, { sessions: ['shown'] }])
+      ;(f.ctx.sessions as unknown as { held: Record<string, unknown> }).held.shown = { referenceCount: 0, retainedBy: {} }
+      vi.advanceTimersByTime(20_000)
+      expect(said()).toHaveLength(2)
+      // Leaving the page's plugin stops it.
+      const at = f.effect.mock.calls.findIndex(([, label]) => label === 'a2a-net: sessions open in this page')
+      ;(f.effect.mock.results[at]!.value as () => void)()
+      expect(vi.getTimerCount()).toBe(0)
+    } finally { vi.useRealTimers() }
+  })
+
+  it('says nothing on a host whose pages do not tell what they hold', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    try {
+      const f = fakeContext()
+      apply(f.ctx as never)
+      await vi.waitFor(() => expect(f.effect).toHaveBeenCalledWith(expect.any(Function), 'a2a-net: sessions open in this page'))
+      vi.advanceTimersByTime(20_000)
+      expect(vi.mocked(fetch)).not.toHaveBeenCalledWith('/__dsh_a2a/open-in-page', expect.anything())
+    } finally { vi.useRealTimers() }
+  })
 })
