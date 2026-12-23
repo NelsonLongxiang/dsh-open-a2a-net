@@ -33,9 +33,4 @@ describe('#282 T1 runtime: legacy per-half keys are ignored, warned, and teamSco
     expect(index).toContain('legacyTeamScopeKeys(config)')
     expect(index).toContain('config.teamScope === true')
   })
-
-  it('owner-settings shadow write does not carry a stale legacy line into a new config block', () => {
-    const shadow = readFileSync(resolve(import.meta.dirname, '../../src/owner-settings.ts'), 'utf8')
-    expect(shadow).toMatch(/key === 'teamScopeInfo'[^\n]*changes\.teamScope !== undefined/)
-  })
 })

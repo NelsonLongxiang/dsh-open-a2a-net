@@ -2,7 +2,7 @@
 /** #951 S4 (comment #7191062495): `/__dsh_a2a/owner-settings` network.peers read + single-item add/remove via owner delegate, #812 seeding, and fail-closed S3 audit. */
 import { mkdtempSync } from '../temp-dirs.ts'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -10,6 +10,7 @@ import { registerAdminFaces, type AdminFaceDeps } from '../../src/faces/admin.ts
 import { CanvasStore } from '../../src/canvas-store.ts'
 import { PeerStore } from '../../src/peer-store.ts'
 import { Config as ConfigSchema } from '../../src/config.ts'
+import { HOME_FILES } from '../../src/home-layer.ts'
 import { homeA2aWrittenSinceBoot, onHomeA2aWritten, ownerSettingsRefusalNext, parseOwnerNetworkPeersOp, pinnedKeysSwitchOf, writeHomeA2a, type OwnerSettingsRefusalCode } from '../../src/owner-settings.ts'
 import { OWNER_DELEGATE_CALLER_HEADER, OWNER_DELEGATE_HEADER, OwnerDelegates, issueOwnerDelegate, revokeOwnerDelegate } from '../../src/superagent/host/owner-delegate.ts'
 import { configureOwnerDelegates } from '../../src/superagent/host/owner-proof.ts'
@@ -79,7 +80,7 @@ describe('parseOwnerNetworkPeersOp & writeHomeA2a beforeWrite (#951 S4)', () => 
         { network: { peers: ['https://peer-b.example'] } },
         { peers: [] },
         ConfigSchema({} as never) as unknown as Record<string, unknown>,
-        { exists: existsSync, read: p => readFileSync(p, 'utf8'), write: (p, s) => writeFileSync(p, s, 'utf8'), mkdir: p => { mkdirSync(p, { recursive: true }) } },
+        HOME_FILES,
         { beforeWrite: () => false },
       )
       expect(out).toMatchObject({ ok: false, code: 'audit' })
@@ -343,7 +344,7 @@ describe('/__dsh_a2a/owner-settings network.peers over real HTTP (#951 S4)', () 
     }
   })
 
-  it('#282 R2e: the credential, audit and write refusals carry their next step', async () => {
+  it('#282 R2e: the credential, layout, audit and write refusals carry their next step', async () => {
     await teardown()
     await mount({ apiKey: 'lower-layer-secret' })
     const refused = await post({ network: { peers: { add: 'https://peer-b.example' } } })
@@ -352,6 +353,10 @@ describe('/__dsh_a2a/owner-settings network.peers over real HTTP (#951 S4)', () 
 
     await teardown()
     await mount()
+    writeFileSync(join(home, 'cordis.patch.yml'), 'other:\n  disabled: true\n')
+    expect(await post({ network: { peers: { add: 'https://peer-b.example' } } })).toMatchObject(stepped(409, 'layout'))
+    expect(audit()).toEqual([])
+    rmSync(join(home, 'cordis.patch.yml'))
     configureOwnerDelegates(new OwnerDelegates(delegatesPath, join(dir, 'missing-dir', 'audit.jsonl'), () => new Date('2026-12-07T12:01:00Z')))
     expect(await post({ network: { peers: { add: 'https://peer-b.example' } } })).toMatchObject(stepped(503, 'audit'))
     expect(await get({ [OWNER_DELEGATE_HEADER]: token })).toMatchObject(stepped(503, 'audit'))
@@ -366,8 +371,8 @@ describe('/__dsh_a2a/owner-settings network.peers over real HTTP (#951 S4)', () 
 
   it('#282 R2e: each code has its own step and none names an address or a local path', () => {
     const codes: readonly OwnerSettingsRefusalCode[] = ['method', 'owner-proof', 'owner-auth-unavailable', 'owner-delegate', 'owner-delegate-scope', 'on-behalf-of', 'seat-names',
-      'network-peers', 'peer-exists', 'peer-missing', 'peer-in-use', 'no-recognized-keys', 'credentials', 'audit', 'write-failed']
-    expect(new Set(codes.map(ownerSettingsRefusalNext)).size).toBe(codes.length)
+      'network-peers', 'peer-exists', 'peer-missing', 'peer-in-use', 'no-recognized-keys', 'credentials', 'layout', 'audit', 'write-failed']
+    expect(new Set(codes.map(ownerSettingsRefusalNext).filter(step => step !== '')).size).toBe(codes.length)
     for (const code of codes) expect(ownerSettingsRefusalNext(code)).not.toMatch(/https?:\/\/|\/Users\//)
     expect(ownerSettingsRefusalNext('owner-auth-unavailable')).toContain('auth service')
     expect(ownerSettingsRefusalNext('no-recognized-keys')).not.toContain('teamJoinAllowlist')

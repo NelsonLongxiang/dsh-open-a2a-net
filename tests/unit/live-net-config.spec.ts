@@ -1,16 +1,16 @@
 // @vitest-environment node
 /** #838 H: the four hot network keys are served from one snapshot that the home-layer writer swaps; tightening bites at once. */
 import { mkdtempSync } from '../temp-dirs.ts'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { Config } from '../../src/config.ts'
+import { HOME_FILES as fs } from '../../src/home-layer.ts'
 import { createLiveNetConfig, forgetPeerEntries, sameHostUrl, sanitizeLiveNetValue } from '../../src/live-net-config.ts'
 import { onHomeA2aWritten, writeHomeA2a } from '../../src/owner-settings.ts'
 import { PeerStore } from '../../src/peer-store.ts'
 
-const fs = { exists: existsSync, read: (p: string) => readFileSync(p, 'utf8'), write: (p: string, s: string) => writeFileSync(p, s, 'utf8'), mkdir: (p: string) => { mkdirSync(p, { recursive: true }) } }
 const defaults = Config({} as never) as unknown as Record<string, unknown>
 const boot = () => Config({ peers: ['http://a.example:1', 'http://b.example:2'], originClaimUrl: 'http://self.example:3', originClaimAudiences: ['http://alias.example:3'], originClaimByPeer: { 'http://a.example:1': 'http://self-a.example:3' } } as never)
 const home = () => mkdtempSync(join(tmpdir(), 'live-net-'))

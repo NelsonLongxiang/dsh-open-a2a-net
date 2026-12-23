@@ -24,7 +24,7 @@ import type { SessionLogHealthReading } from '../superagent/host/session-log-hea
 import type { OriginClaimReading } from '../origin-claim-meter.ts'
 import { isRootAction, rootAction, type CanvasRootDeps } from '../canvas-root.ts'
 import { childLabel } from '../superagent/host/root-dispatch.ts'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { readFileSync } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -45,6 +45,7 @@ import type { ExposureStore } from '../exposure-store.ts'
 import type { IdempotencyStore } from '../idempotency-store.ts'
 import { JOIN_CAP, type JoinedSessions } from '../joined-store.ts'
 import type { LayoutStore } from '../layout-store.ts'
+import { HOME_FILES } from '../home-layer.ts'
 import { homeA2aWrittenSinceBoot, ownerSettingsRefusalNext, parseOwnerNetworkPeersOp, parseSeatNames, pinnedKeysSwitchOf, writeHomeA2a, type OwnerNetworkPeersOp, type OwnerSettings } from '../owner-settings.ts'
 import { Config as ConfigSchema } from '../config.ts'
 import { OWNER_DELEGATE_AUDIT_LIMIT_MAX, OWNER_DELEGATE_HEADER, readOwnerDelegateAudit, type OwnerDelegateAuditEntry } from '../superagent/host/owner-delegate.ts'
@@ -1096,7 +1097,7 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
         try {
           // #812/#808/#951 S4: one shared home-layer write (src/owner-settings.ts writeHomeA2a), audited before disk write when owner proof applies.
           const written = writeHomeA2a(home, changes, config as unknown as Record<string, unknown>, ConfigSchema({} as never) as unknown as Record<string, unknown>,
-            { exists: existsSync, read: p => readFileSync(p, 'utf8'), write: (p, s) => writeFileSync(p, s, 'utf8'), mkdir: p => { mkdirSync(p, { recursive: true }) } },
+            HOME_FILES,
             proof === undefined
               ? undefined
               : {

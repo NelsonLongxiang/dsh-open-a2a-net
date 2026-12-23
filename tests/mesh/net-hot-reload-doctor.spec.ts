@@ -4,13 +4,12 @@
  * warm card cache and the doctor all follow), and the double-sided check works between two real peers and refuses a
  * stranger without saying why.
  */
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import { Config } from '../../src/config.ts'
+import { HOME_FILES as fs } from '../../src/home-layer.ts'
 import { writeHomeA2a } from '../../src/owner-settings.ts'
 import { bootNode, reservePort } from './harness.ts'
 
-const fs = { exists: existsSync, read: (p: string) => readFileSync(p, 'utf8'), write: (p: string, s: string) => writeFileSync(p, s, 'utf8'), mkdir: (p: string) => { mkdirSync(p, { recursive: true }) } }
 const defaults = Config({} as never) as unknown as Record<string, unknown>
 type State = { peers: Array<{ url: string; name?: string }>; host: { originClaimAudiences: string[]; originClaimByPeer: Record<string, string> } }
 const stateOf = async (base: string) => await (await fetch(base + '/__dsh_a2a/state')).json() as State

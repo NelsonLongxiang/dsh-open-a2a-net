@@ -3,18 +3,19 @@
  * build-out needs — teamScope / announce / seatNames — written
  * into the HOME patch layer (DSH_HOME/cordis.patch.yml), the authoritative
  * config surface (the 3081 lesson: the home-level patch wins over the
- * profile layer). A conservative line editor: it locates the a2a entry's
- * config: block and sets exactly these three keys, never touching anything
- * else; a missing entry is appended in the canonical short-id form.
+ * profile layer). It sets exactly the keys it is given and leaves the rest of
+ * the file as it stands; where that cannot be done line by line, a new a2a row
+ * comes at the end. The host's own reader has read every text that is written.
  * @module @nelsonlongxiang/dsh-open-a2a-net/owner-settings
  */
 
+import { isDeepStrictEqual } from 'node:util'
 import { parseDisplayLabel } from './display-label.ts'
 
 export { parseDisplayLabel } from './display-label.ts'
 
 export interface OwnerSettings {
-  /** One switch for routing and information scope (owner ruling 2026-11-18); legacy per-half keys are gone (#282 T1) and a stale line in the seed is not carried forward. */
+  /** One switch for routing and information scope (owner ruling 2026-11-18); legacy per-half keys are gone (#282 T1). */
   teamScope?: boolean
   announce?: boolean
   seatNames?: Record<string, string>
@@ -104,7 +105,7 @@ export function pinnedKeysSwitchOf(rawNetwork: unknown): boolean | undefined {
 export type OwnerSettingsRefusalCode =
   | 'method' | 'owner-proof' | 'owner-auth-unavailable' | 'owner-delegate' | 'owner-delegate-scope' | 'on-behalf-of'
   | 'seat-names' | 'network-peers' | 'peer-exists' | 'peer-missing' | 'peer-in-use'
-  | 'no-recognized-keys' | 'credentials' | 'audit' | 'write-failed'
+  | 'no-recognized-keys' | 'credentials' | 'layout' | 'no-reader' | 'audit' | 'write-failed'
 
 /**
  * #282 S1 R2e: one next step for each refusal `/__dsh_a2a/owner-settings` writes after the shared control gate.
@@ -127,6 +128,8 @@ export function ownerSettingsRefusalNext(code: OwnerSettingsRefusalCode): string
     case 'peer-in-use': return 'first take that URL out of originClaimByPeer in this host\'s a2a config and have the host load the change, then send the remove again'
     case 'no-recognized-keys': return 'send at least one of teamScope, announce, seatNames or network with the type GET shows; nothing was written'
     case 'credentials': return 'add the a2a config, with the keys the error names, to the home patch layer by hand first, then send the change again; nothing was written'
+    case 'layout': return 'change that file by hand, as a list with one row under the other, each from the first column on (`- id: ...`); nothing was written'
+    case 'no-reader': return 'change them by hand: a standalone node (a2a-net serve) has its settings in its node.json, a DSH host in the file the error names; then restart it; nothing was written'
     case 'audit': return 'nothing was done: restore the host\'s owner audit log so it can be written, then retry; a new token or login will not help'
     case 'write-failed': return 'clear what the error names, read the settings with GET to see what is in effect, then send what is still missing'
   }
@@ -156,34 +159,61 @@ export function loadSeatNames(value: unknown, warn: (reason: string) => void): R
 /** #812: credentials never copied from one patch layer into another. */
 export const SECRET_KEYS = ['apiKey', 'linkKeys'] as const
 
+/** A row of a host's settings file, as the host's own reader has it. */
+export type PatchRow = Readonly<Record<string, unknown>>
+
 /**
- * #812: true when a write would create the home layer's a2a `config:` block (no a2a entry, or an entry without one).
- * DSH patches replace an entry's top-level keys whole, so a new block holding only the owner keys would hide every
- * a2a key the profile and bundle layers set (peers, originClaimUrl, originClaimAudiences, ...).
+ * What a host takes from its settings file: the rows, and the settings of ours they come to. It passes over some rows:
+ * one that names another plugin, one that stands before the entry it is about.
  */
-export function createsConfigBlock(patchYaml: string): boolean {
-  const lines = patchYaml.split('\n')
-  const start = lines.findIndex(line => /^(\s*)-\s*id:\s*'?(a2a)'?\s*$/.test(line))
-  if (start === -1) return true
-  for (let i = start + 1; i < lines.length; i += 1) {
-    const line = lines[i] ?? ''
-    if (/^\S/.test(line)) return true
-    if (/^\s{2}config:\s*$/.test(line)) return false
+export interface Taken { readonly rows: readonly PatchRow[]; readonly config: unknown }
+
+/** The disk as the home-layer writer uses it (src/home-layer.ts). */
+export interface HomeFiles {
+  exists(p: string): boolean
+  read(p: string): string
+  write(p: string, s: string): void
+  /** What the host would take from this text at that place (src/home-layer.ts `takesFrom`). */
+  takes(p: string, yaml: string): Taken | Error | undefined
+}
+
+/** Something that is neither blank nor a comment: those may stand anywhere. */
+const SAID = /^\s*[^\s#]/m
+
+/**
+ * The file with these settings where ours stand already: `config:` two spaces in, a key four, one to a line, as this module
+ * writes them. A guess by the indentation alone: it counts once the host has read it back ({@link writeHomeA2a}).
+ * @returns undefined when no row of ours stands there like that.
+ */
+function setInPlace(yaml: string, settings: Readonly<Record<string, unknown>>): string | undefined {
+  const lines = yaml.split('\n'), ending = (i: number): string => lines[i]!.endsWith('\r') ? '\r' : ''
+  const at = lines.findLastIndex((line, i) => /^ {2}(["']?)config\1\s*:\s*(?:#.*)?\r?$/.test(line)
+    && /^-\s+(["']?)id\1\s*:\s*(["']?)a2a\2\s*(?:#.*)?\r?$/.test(lines.slice(0, i).findLast(before => before.startsWith('-')) ?? ''))
+  if (at === -1) return undefined
+  for (const [key, value] of Object.entries(settings)) {
+    const ours = new RegExp(`^ {4}(["']?)${key}\\1\\s*:(?:\\s|$)`), becomes = `    ${key}: ${JSON.stringify(value)}`
+    // Up to the next row: another plugin may have a setting of that name.
+    const from = lines.findIndex((line, i) => i > at && (ours.test(line) || line.startsWith('-')))
+    if (from === -1 || lines[from]!.startsWith('-')) { lines.splice(at + 1, 0, becomes + ending(at)); continue }
+    // To its value belong the lines further in, the items at its own indentation and the bracket that closes it.
+    let to = from + 1
+    for (let i = to; /^(?: {5}| {4}-\s|\s*(?:[\]}#]|$))/.test(lines[i] ?? 'end'); i += 1) if (SAID.test(lines[i]!)) to = i + 1
+    lines.splice(from, to - from, becomes + ending(to - 1))
   }
-  return true
+  return lines.join('\n')
 }
 
 /**
- * #812: the a2a keys the lower layers set, to carry into a new home `config:` block. While the home layer has no such
- * block, the running config is exactly the lower layers' a2a config; keys equal to the schema default are left out so
- * the home layer does not pin defaults. A credential the lower layers set refuses the write (`blocked`): copying it
- * would spread a secret, dropping it would silently turn auth off.
+ * #812: the a2a keys in effect, to carry into a new home row, which hides the config of the layers and rows before it.
+ * Keys equal to the schema default are left out so the home layer does not pin defaults. A credential refuses the write
+ * (`blocked`): copying it would spread a secret, dropping it would silently turn auth off.
  */
 export function lowerLayerSeed(effective: Readonly<Record<string, unknown>>, defaults: Readonly<Record<string, unknown>>): { ok: true; seed: Record<string, unknown> } | { ok: false; blocked: string[] } {
   const seed: Record<string, unknown> = {}
   const blocked: string[] = []
   for (const [key, value] of Object.entries(effective)) {
     if (value === undefined || typeof value === 'function') continue
+    if (key === 'teamScopeRouting' || key === 'teamScopeInfo') continue // removed (#282 T1): all they do is a warning at every start
     if (JSON.stringify(value) === JSON.stringify(defaults[key])) continue
     if ((SECRET_KEYS as readonly string[]).includes(key)) { blocked.push(key); continue }
     seed[key] = value
@@ -191,121 +221,47 @@ export function lowerLayerSeed(effective: Readonly<Record<string, unknown>>, def
   return blocked.length > 0 ? { ok: false, blocked } : { ok: true, seed }
 }
 
-/** The exact keys this module may touch, in wire order. */
-const KEYS = ['teamScope', 'announce', 'seatNames'] as const
-
-export function applyOwnerSettings(patchYaml: string, changes: OwnerSettings, seed: Readonly<Record<string, unknown>> = {}): { yaml: string; restartNeeded: boolean } {
-  const lines = patchYaml.split('\n')
-  // Find the a2a entry: `- id: a2a` / `- id: 'a2a'` variants.
-  let entryStart = -1
-  for (let i = 0; i < lines.length; i += 1) {
-    const m = /^(\s*)-\s*id:\s*'?(a2a)'?\s*$/.exec(lines[i] ?? '')
-    if (m !== null) { entryStart = i; break }
-  }
-  let restartNeeded = false
-  if (changes.announce !== undefined) restartNeeded = true
-  const writes: string[] = []
-  if (changes.teamScope !== undefined) writes.push(`    teamScope: ${changes.teamScope ? 'true' : 'false'}`)
-  if (changes.announce !== undefined) writes.push(`    announce: ${changes.announce ? 'true' : 'false'}`)
-  if (changes.seatNames !== undefined) writes.push(`    seatNames: ${JSON.stringify(changes.seatNames)}`)
-  // #838 H: network keys apply through the live snapshot at once; only announce keeps the restart-pending contract
-  // (the blueprint side says the same: staffing.ts RESTART_ONLY_NETWORK_KEYS).
-  for (const key of NETWORK_KEYS) if (changes.network !== undefined && Object.hasOwn(changes.network, key)) writes.push(`    ${key}: ${JSON.stringify(changes.network[key])}`)
-  if (writes.length === 0) return { yaml: patchYaml, restartNeeded }
-  // #812: a new config block starts from the lower layers' keys (JSON is YAML flow); the keys written now win.
-  const written = new Set(writes.map(w => w.trim().split(':')[0]!))
-  // A stale legacy per-half key in the seed (teamScopeInfo, removed #282 T1) is not carried into a new config block.
-  const seeded = Object.entries(seed).filter(([key]) => !written.has(key) && !(key === 'teamScopeInfo' && changes.teamScope !== undefined)).map(([key, value]) => `    ${key}: ${JSON.stringify(value)}`)
-
-  if (entryStart === -1) {
-    // Append a canonical entry (the home patch is a top-level list).
-    const trailing = patchYaml.endsWith('\n') ? '' : '\n'
-    return { yaml: `${patchYaml}${trailing}- id: a2a\n  config:\n${[...seeded, ...writes].join('\n')}\n`, restartNeeded }
-  }
-  // Locate the config: block inside the entry (the entry's own indentation
-  // is two spaces under the `- id:` line).
-  let i = entryStart + 1
-  let configAt = -1
-  while (i < lines.length) {
-    const line = lines[i] ?? ''
-    if (/^\S/.test(line)) break // next top-level entry
-    if (/^\s{2}config:\s*$/.test(line)) { configAt = i; break }
-    i += 1
-  }
-  if (configAt === -1) {
-    // Insert a config: block right after the id line.
-    lines.splice(entryStart + 1, 0, '  config:', ...seeded, ...writes)
-    return { yaml: lines.join('\n'), restartNeeded }
-  }
-  // Rewrite exactly our keys inside the block; keep foreign lines verbatim.
-  const blockIndent = '    '
-  let insertAt = configAt + 1
-  for (const key of [...KEYS, ...NETWORK_KEYS]) {
-    let found = false
-    let j = configAt + 1
-    while (j < lines.length) {
-      const line = lines[j] ?? ''
-      if (/^\S/.test(line) || /^\s{2}\S/.test(line) && !/^\s{4}/.test(line) && !/^\s{2}config:/.test(lines[configAt] ?? '')) {
-        if (!line.startsWith(blockIndent) && !/^\s*$/.test(line) && j > configAt) {
-          // leaving the block when a line is less indented than the keys
-          if (!line.startsWith('    ')) break
-        }
-      }
-      const kv = new RegExp(`^\\s*${key}:`).exec(line)
-      if (kv !== null) {
-        const write = writes.find(w => w.trim().startsWith(`${key}:`))
-        if (write !== undefined) {
-          lines[j] = write; found = true
-          // A map or list may have been authored as block YAML (nested rows, or `- item` rows at the key's own indent):
-          // replace them too, not just the heading.
-          while (j + 1 < lines.length && (/^ {5,}\S/.test(lines[j + 1] ?? '') || /^ {4}-\s/.test(lines[j + 1] ?? '') || /^\s*$/.test(lines[j + 1] ?? '') && /^ {4,}\S/.test(lines[j + 2] ?? ''))) lines.splice(j + 1, 1)
-        }
-        break
-      }
-      if (/^\s*-\s*id:/.test(line)) break
-      j += 1
-    }
-    if (!found) {
-      const write = writes.find(w => w.trim().startsWith(`${key}:`))
-      if (write !== undefined) { lines.splice(insertAt, 0, write); insertAt += 1 }
-    }
-  }
-  return { yaml: lines.join('\n'), restartNeeded }
-}
-
 /**
  * #808 P2 / #812: the one home-layer a2a write, for the owner-settings route and the team builder's network ops alike.
- * Reads the home patch, seeds a new config block from the lower layers (credentials refuse), writes `changes`.
+ * Only our keys change: in their place, or else in a new row at the end, which carries what is in effect as well, as it hides
+ * it (credentials refuse). The host's own functions decide: nothing is written from which it would not take all that was
+ * there and the change, so that no write leaves a file the host does not start with.
  * @param home - the DSH home (the patch file is <home>/cordis.patch.yml).
- * @param effective - the running a2a config (exactly the lower layers while the home block is absent).
+ * @param effective - the running a2a config.
  * @param defaults - the schema defaults (left out of a seed).
  */
 export function writeHomeA2a(home: string, changes: OwnerSettings, effective: Readonly<Record<string, unknown>>, defaults: Readonly<Record<string, unknown>>,
-  fs: { exists(p: string): boolean; read(p: string): string; write(p: string, s: string): void; mkdir(p: string): void },
-  options?: { readonly beforeWrite?: () => boolean }): { ok: true; restartNeeded: boolean; path: string } | { ok: false; code: 'credentials' | 'audit'; error: string; path: string } {
-  const path = home.replace(/\/+$/, '') + '/cordis.patch.yml'
-  const current = fs.exists(path) ? fs.read(path) : ''
-  let seed: Record<string, unknown> = {}
-  if (createsConfigBlock(current)) {
+  fs: HomeFiles, options?: { readonly beforeWrite?: () => boolean }): { ok: true; restartNeeded: boolean; path: string } | { ok: false; code: 'credentials' | 'layout' | 'no-reader' | 'audit'; error: string; path: string } {
+  const path = home.replace(/\/+$/, '') + '/cordis.patch.yml', refuse = (code: 'credentials' | 'layout' | 'no-reader' | 'audit', error: string) => ({ ok: false, code, path, error } as const)
+  const { teamScope, announce, seatNames, network } = changes
+  // By way of JSON: it leaves out what is not set.
+  const settings = JSON.parse(JSON.stringify({ teamScope, announce, seatNames, ...network })) as Record<string, unknown>
+  // Some editors put a mark first; not every host takes it.
+  const file = fs.exists(path) ? fs.read(path).replace(/^\uFEFF/, '') : '', was = fs.takes(path, SAID.test(file) ? file : '[]')
+  if (was === undefined) return refuse('no-reader', `没有写入：这里拿不到宿主自己的读取程序，写好的内容没法先核一遍。请手工改好再重启：独立节点（a2a-net serve）改它的 node.json，DSH 宿主改 ${path}。`)
+  if (was instanceof Error) return refuse('layout', `${path} 没有写入：宿主读不了现在这份文件，下次启动也会停在这里，请先手工改好${was.message === '' ? '' : `：读到第 ${was.message.replace(':', ' 行第 ')} 个字停下的`}。`)
+  const gives = (yaml: string, rows: readonly PatchRow[], config: object): boolean => isDeepStrictEqual(fs.takes(path, yaml), { rows, config })
+  const had = { ...was.config as object | null | undefined }, next = { ...had, ...settings }, own = was.rows.findLast(row => row.id === 'a2a' && row.config !== undefined)
+  let yaml = setInPlace(file, settings)
+  if (yaml === undefined || !gives(yaml, was.rows.map(row => row === own ? { ...row, config: next } : row), next)) {
     // What the plugin took since it started is newer than the configuration it started with.
     const lower = lowerLayerSeed({ ...effective, ...WRITTEN_SINCE_BOOT.get(path) }, defaults)
-    if (!lower.ok) return { ok: false, code: 'credentials', path, error: `the profile layer sets ${lower.blocked.join(', ')}: a new home-layer a2a config would hide it and credentials are not copied between layers; add the a2a config (with ${lower.blocked.join(', ')}) to ${path} first` }
-    seed = lower.seed
+    // One that is named there counts also while it is empty: an environment variable that is not set today.
+    const blocked = SECRET_KEYS.filter(key => Object.hasOwn(had, key) || (!lower.ok && lower.blocked.includes(key)))
+    if (!lower.ok || blocked.length > 0) return refuse('credentials', `${path} 没有写入：本页没法在里面逐行改 a2a 设置，在末尾另加一段会盖住现在的 ${blocked.join('、')}，密钥又不能由本页抄过去。请先手工写好：「- id: a2a」下面空两格写 config:，再下面空四格一行写一项，连同 ${blocked.join('、')}。`)
+    const config = { ...lower.seed, ...settings }, end = file.includes('\r\n') ? '\r\n' : '\n'
+    const before = was.rows.length === 0 ? file.replace(/^\[\s*\]/m, '') : file // an empty list written out has no place for a row
+    yaml = before + (/(^|\n)$/.test(before) ? '' : end) + ['- id: a2a', '  config:', ...Object.entries(config).map(([key, value]) => `    ${key}: ${JSON.stringify(value)}`), ''].join(end)
+    if (!gives(yaml, [...was.rows, { id: 'a2a', config }], config)) return refuse('layout', `${path} 没有写入：本页没法在里面逐行改 a2a 设置，在末尾另加一段，宿主读回来又和该有的对不上。请手工改这份文件。`)
   }
-  const { yaml, restartNeeded } = applyOwnerSettings(current, changes, seed)
-  if (options?.beforeWrite !== undefined && !options.beforeWrite()) {
-    return { ok: false, code: 'audit', path, error: '审计记录写不进去，未执行操作。' }
-  }
-  fs.mkdir(home)
+  if (options?.beforeWrite !== undefined && !options.beforeWrite()) return refuse('audit', '审计记录写不进去，未执行操作。')
   fs.write(path, yaml)
   // #817 R2: every home-layer a2a write this boot, from the owner panel and from blueprints alike, in one overlay.
   const overlay = WRITTEN_SINCE_BOOT.get(path) ?? {}
-  for (const key of ['teamScope', 'announce', 'seatNames'] as const) if (changes[key] !== undefined) overlay[key] = changes[key]
-  for (const [key, value] of Object.entries(changes.network ?? {})) overlay[key] = value
-  WRITTEN_SINCE_BOOT.set(path, overlay)
+  WRITTEN_SINCE_BOOT.set(path, Object.assign(overlay, settings))
   // #838 H: tell the host that owns this home so the hot network keys apply now (a listener failing never fails the write).
   for (const listener of [...(WRITE_LISTENERS.get(path) ?? [])]) { try { listener({ ...overlay }) } catch { /* the file is already written; the host logs its own reload failure */ } }
-  return { ok: true, restartNeeded, path }
+  return { ok: true, restartNeeded: announce !== undefined, path }
 }
 
 const WRITE_LISTENERS = new Map<string, Set<(overlay: Readonly<Record<string, unknown>>) => void>>()
