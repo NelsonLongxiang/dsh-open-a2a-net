@@ -478,7 +478,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
       ...((fix => fix === undefined ? {} : { suggestion: fix })(suggestFixes({ running, boundMisses: boundMissRecent, hostId: `${config.team}@${ownCanvasFingerprint}` }))) }
   }
   /** #838 A / S2d / #57 S3: ask one configured peer how it sees this host (POST /a2a/link-check, signed and body-bound). A 404 is uninformative on purpose; non-empty `you.audienceMisses` degrades a 200 to `status: 'degraded'`. */
-  async function linkCheckPeer(peer: string, options?: { readonly bilateral?: boolean; readonly checkCli?: boolean }): Promise<Record<string, unknown>> {
+  async function linkCheckPeer(peer: string, options?: { readonly bilateral?: boolean; readonly checkCli?: boolean; readonly withinMs?: number }): Promise<Record<string, unknown>> {
     // #1477 3b-5 slice 5b: under this host's sender grant open to `check` the check goes through the relay, and each result
     // says which way it went (docs/design/1477-relay-first-contact.md §10).
     const route = relayRouteFor(peer, { grants: relayHopGrants, paired: pairedPeersBook }, Date.now(), 'check')
@@ -486,11 +486,12 @@ export function apply(ctx: Context, bootConfig: Config): void {
     return { ...result, ...(route === undefined ? { via: 'direct' } : { via: 'relay', relay: { relayPairId: route.relayPairId, grantId: route.grantId } }) }
   }
   /** One link check, straight to the peer, or through the relay `route` names. */
-  async function linkCheckThrough(peer: string, route: RelayRoute | undefined, options?: { readonly bilateral?: boolean; readonly checkCli?: boolean }): Promise<Record<string, unknown>> {
+  async function linkCheckThrough(peer: string, route: RelayRoute | undefined, options?: { readonly bilateral?: boolean; readonly checkCli?: boolean; readonly withinMs?: number }): Promise<Record<string, unknown>> {
     // #1214: this is the door the operator uses to ask "am I reachable and accepted?" — and, after
     // fixing the address, to CONFIRM the fix. A cached verdict here would keep refusing, so this
     // door reads fresh every time (the signer's separate staleness rule still applies).
-    await readOwnCardNow()
+    const within = options?.withinMs === undefined ? undefined : AbortSignal.timeout(options.withinMs)
+    await readOwnCardNow(within)
     const target = peer.replace(/\/+$/, '') + '/a2a/link-check'
     const onlineCli = options?.checkCli === true
       ? cliDeposits.directoryRows()
@@ -510,7 +511,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     const key = route === undefined ? outboundKeyFor(target, linkKeyMap, configuredSeedCaller(peer) ? config.apiKey : '') : ''
     const url = route === undefined ? target : `${route.baseUrl.replace(/\/+$/, '')}/a2a/relay/${route.grantId}/check`
     try {
-      const response = await peerFetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', ...originClaimHeaders({ url: target, method: 'POST', body }), ...(key !== '' ? { 'X-API-Key': key } : {}) }, body, redirect: 'manual', signal: AbortSignal.timeout(route === undefined ? 5_000 : RELAY_SEND_BUDGET_MS) })
+      const response = await peerFetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', ...originClaimHeaders({ url: target, method: 'POST', body }), ...(key !== '' ? { 'X-API-Key': key } : {}) }, body, redirect: 'manual', signal: AbortSignal.any([AbortSignal.timeout(route === undefined ? 5_000 : RELAY_SEND_BUDGET_MS), ...(within !== undefined ? [within] : [])]) })
       if (response.status === 200) {
         const answer = JSON.parse(await response.text()) as { ok?: unknown; you?: { audienceMisses?: unknown }; cliChecks?: unknown } | null
         if (answer === null || typeof answer !== 'object' || answer.ok !== true) {
@@ -4234,7 +4235,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     try {const row=cliDeposits.get(handle);return row?String((JSON.parse(row.cardJson) as {publicKey?:unknown}).publicKey??'')||undefined:undefined}catch{return undefined}
   }
   /** #1477 3b-3b-ii-d: a final result for a task this host took through a relay goes back through that relay. */
-  const relayedResultFor=(record:ReceiptOutboxRecord)=>relayedResultOf(taskLedger.find(record.taskId),record.text,{grants:relayHopGrants,paired:pairedPeersBook},Date.now())
+  const relayedResultFor=(record:ReceiptOutboxRecord)=>relayedResultOf(taskLedger.find(record.taskId),record.lane,record.text,{grants:relayHopGrants,paired:pairedPeersBook},Date.now())
   function receiptReturnLane(row:TaskRecord,target:string):ReceiptLane {
     const incomingKey=taskLedger.deliveryFor(row.taskId)?.callerKey
     const household=CLI_HANDLE_RE.test(target)?cliDeposits.heldKey(target):undefined
@@ -4262,7 +4263,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     const receipt={version:1 as const,taskId:row.taskId,authorId:String(target.id),authorTeam,target:to,text,transportId:receiptTransportId(row.taskId,to,text),caller,payer:automatic?session:authorTeam,localKey:receiptLocalKey,birth:receiptBirth(row,taskLedger.deliveryFor(row.taskId)?.callerKey),...(taskLedger.deliveryFor(row.taskId)?.callerKey?{sourceKey:taskLedger.deliveryFor(row.taskId)!.callerKey}:{}),lane:receiptReturnLane(row,to),...(row.contextId!==undefined?{contextId:row.contextId}:{}),createdAt:Date.now(),deadline:Date.now()+23*60*60_000,attempts:0,nextAt:Date.now(),phase:'ready' as const}
     return taskLedger.prepareReceipt({...receipt,payloadHash:receiptPayloadHash(receipt)})
   }
-  const receiptValidationStamps=new Map<string,string>()
+  /** What a check of a receipt rests on. When it changed while the check was out, the receipt is checked again; the check itself says whether its authority is gone (#1622 review). */
   function receiptAuthorityStamp(record:ReceiptOutboxRecord):string {
     const author=sessionNodes.get(record.authorId)??reminderAgents().find(a=>String(a.id)===record.authorId)
     return JSON.stringify([allowlistVersionNow(),config.isolated,session,receiptLocalKey,author?sessionTeamOf(author):'',archivedSessionFilter()?.(record.authorId)===true,superagentTeams?.ofSession(record.authorId)!==undefined,record.lane.kind==='local-session'?localHandleResolver()(record.target):'',record.lane.kind==='local-cli'?depositKey(record.target):'',CLI_HANDLE_RE.test(record.target)?canvasStore.cliHomeOf(record.target):'',resolutionPeers()])
@@ -4272,7 +4273,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     ledger:taskLedger,
     validate:async(record,row)=>{
       const stamp=receiptAuthorityStamp(record)
-      const allow=()=>{if(stamp!==receiptAuthorityStamp(record))return {ok:false as const,code:'RECEIPT_AUTHORITY_CHANGED',retry:false};receiptValidationStamps.set(record.transportId,stamp);return {ok:true as const}}
+      const allow=()=>stamp===receiptAuthorityStamp(record)?{ok:true as const}:{ok:false as const,code:'RECEIPT_AUTHORITY_CHANGED',retry:true}
       const refuse=(code:string,retry=false)=>({ok:false as const,code,retry})
       if(record.localKey!==receiptLocalKey||receiptBirth(row,taskLedger.deliveryFor(row.taskId)?.callerKey)!==record.birth||record.sourceKey!==taskLedger.deliveryFor(row.taskId)?.callerKey)return refuse('RECEIPT_IDENTITY_CHANGED')
       if(config.isolated)return refuse('RECEIPT_ROUTE_UNAVAILABLE',true)
@@ -4334,8 +4335,6 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     },
     deliver:async(record,reconcile):Promise<ReceiptAttemptResult>=>{
       const fail=(code:string,retry:boolean,unknown=false):ReceiptAttemptResult=>({confirmed:false,code,retry,...(unknown?{unknown:true as const}:{})})
-      const stamp=receiptValidationStamps.get(record.transportId);receiptValidationStamps.delete(record.transportId)
-      if(stamp===undefined||stamp!==receiptAuthorityStamp(record))return fail('RECEIPT_AUTHORITY_CHANGED',false)
       const lane=record.lane
       if(lane.kind==='unresolved')return fail('RECEIPT_RETURN_PROOF_MISSING',false)
       if(lane.kind==='local-cli') {
@@ -4406,7 +4405,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     },
     warn:code=>logger.warn('a2a: receipt outbox %s',code),
   })
-  ctx.effect(()=>{const timer=ctx.timer.interval(()=>{void receiptOutbox.scan()},REMINDER_SCAN_MS);queueMicrotask(()=>{void receiptOutbox.scan()});return ()=>{receiptOutbox.stop();timer();for(const stop of receiptTimers)stop();receiptTimers.clear();receiptValidationStamps.clear()}},'a2a: durable original receipt return')
+  ctx.effect(()=>{const timer=ctx.timer.interval(()=>{void receiptOutbox.scan()},REMINDER_SCAN_MS);queueMicrotask(()=>{void receiptOutbox.scan()});return ()=>{receiptOutbox.stop();timer();for(const stop of receiptTimers)stop();receiptTimers.clear()}},'a2a: durable original receipt return')
   /** The original-receipt return's settlement, with the verdict its local mailbox row carries (#881 v2 B2). */
   function settleOutboxReceipt(record:ReceiptOutboxRecord):{ok:boolean;settlement:ReceiptSettlement} {
     const parsed=parseReceipt(record.text),positive:ReceiptSettlement=holdsRow(parsed?.envelope)?{settlement:'held'}:{settlement:'settled'}
@@ -5248,10 +5247,11 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       remoteCliProof,
       forwardReceiptBasis: (taskId, caller, cliHandle, claim) => forwardReceiptBasis(taskLedger.find(taskId), caller, cliHandle, claim),
       superagentIntakeBasis,
-      relayAdmissionOpen: () => {
-        if (config.originClaimPinnedKeys === true) return true
-        relayHopCounts.refused.unpinned = (relayHopCounts.refused.unpinned ?? 0) + 1
-        logger.warn('a2a: relayed request refused (unpinned) at admission: pinned keys turned off since its check')
+      relayAdmissionOpen: (noWait = true) => {
+        if (config.originClaimPinnedKeys === true && noWait) return true
+        const reason = noWait ? 'unpinned' : 'waits'
+        relayHopCounts.refused[reason] = (relayHopCounts.refused[reason] ?? 0) + 1
+        logger.warn(`a2a: relayed request refused (${reason}) at admission: ${noWait ? 'pinned keys turned off since its check' : 'it would wait for its answer'}`)
         return false
       },
       teamReceiptBasis: (taskId, caller, target, onBehalfOf, claim) => teamReceiptBasis(taskLedger.find(taskId), caller, target, onBehalfOf, claim),
@@ -5634,7 +5634,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       row: taskId => {
         const owed = outboundRow(taskId)
         const row = owed ?? taskLedger.archive().find(r => r.taskId === taskId && r.direction !== 'inbound')
-        return row === undefined ? undefined : { standing: owed !== undefined ? 'owed' : 'archived', ...relayPair(row.relayGrantId, row.targetPairId) }
+        return row === undefined ? undefined : { standing: owed !== undefined ? 'owed' : 'archived', ...relayPair(row.relayGrantId, row.targetPairId), ...(row.peerKey !== undefined ? { peerKey: row.peerKey } : {}) }
       },
       idempotency: idempotencyStore,
       settle: (body, publicKey, taskId) => {

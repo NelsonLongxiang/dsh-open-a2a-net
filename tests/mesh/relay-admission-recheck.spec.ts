@@ -89,8 +89,8 @@ describe('#1477 L8 A: pinned keys turned off while a relayed request waits in ad
       await vi.waitFor(async () => { expect((await get(b, '/__dsh_a2a/state')).peers.find((p: any) => p.url === alpha.url)).toMatchObject({ verified: true, link: 'linked' }) }, { timeout: 10_000 })
 
       /** A's request to B's superagent team, handed to R. */
-      const viaRelay = async (task: string) => {
-        const body = JSON.stringify({ team: 'beta/canvas/finance', caller_session: CALLER, callback: CALLER, task_id: task, message: 'through the relay', wait: false })
+      const viaRelay = async (task: string, wait = false) => {
+        const body = JSON.stringify({ team: 'beta/canvas/finance', caller_session: CALLER, callback: CALLER, task_id: task, message: 'through the relay', wait })
         const signed = signOriginClaim({ url: `${b.baseUrl}/a2a/direct`, method: 'POST', body }, { caller: 'alpha', callerUrl: alpha.url, privateKey: aKey.privateKey, unbound: false, now: Date.now() })
         const res = await fetch(`${r.baseUrl}/a2a/relay/${grantId}/direct`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...signed }, body })
         const text = await res.text()
@@ -99,6 +99,8 @@ describe('#1477 L8 A: pinned keys turned off while a relayed request waits in ad
 
       // The switch on: intake takes the relayed request.
       expect(await viaRelay('relay-intake-on')).toMatchObject({ routed: true })
+      // One that would wait for its answer is refused where admission ends, the switch still on (#1599 review).
+      expect(await viaRelay('relay-intake-waits', true)).toMatchObject({ reason: 'relay-hop', delivered: false })
       // Held in intake's card read, the switch goes off: B refuses the request where admission ends.
       alpha.hold()
       const pending = viaRelay('relay-intake-off')
@@ -107,7 +109,7 @@ describe('#1477 L8 A: pinned keys turned off while a relayed request waits in ad
       alpha.release()
       expect(await pending).toMatchObject({ reason: 'relay-hop', delivered: false })
       const state = await get(b, '/__dsh_a2a/state')
-      expect([state.relayHopTaken, state.relayHopRefused]).toEqual([2, { unpinned: 1 }])
+      expect([state.relayHopTaken, state.relayHopRefused]).toEqual([3, { waits: 1, unpinned: 1 }])
     } finally {
       await r.dispose()
       await b.dispose()

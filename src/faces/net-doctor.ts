@@ -55,7 +55,7 @@ export interface NetDoctorFaceDeps {
   /** This host's own report (built from live config, the home file and the recent-refusal rings). */
   readonly report: () => Record<string, unknown>
   /** The double-sided half this host initiates: ask one configured peer how it sees us (src/index.ts linkCheckPeer). */
-  readonly linkCheck?: (peer: string, options?: { readonly checkCli?: boolean }) => Promise<Record<string, unknown>>
+  readonly linkCheck?: (peer: string, options?: { readonly checkCli?: boolean; readonly withinMs?: number }) => Promise<Record<string, unknown>>
   /** #57 S3: read-only target-host evaluation of CLI handles owned by the verified caller peer (never mutates state). */
   readonly checkCli?: (args: {
     readonly handles: readonly string[]
@@ -154,7 +154,9 @@ export function registerNetDoctorFaces(webServer: WebServer, d: NetDoctorFaceDep
       let reverse: Record<string, unknown> | undefined
       if (bilateral && d.linkCheck !== undefined) {
         try {
-          reverse = await d.linkCheck(claim.callerUrl, { checkCli: false })
+          // In less time than the asker waits: a relay gives this answer 15 s and a direct check 5 s, so a way back that hangs is
+          // told as such, and is not taken for this host being out of reach (#1618).
+          reverse = await d.linkCheck(claim.callerUrl, { checkCli: false, withinMs: relay === undefined ? 4_000 : 12_000 })
         } catch (error) {
           reverse = { status: 'error', peer: claim.callerUrl, error: error instanceof Error ? error.message : String(error) }
         }

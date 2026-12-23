@@ -5,7 +5,7 @@
  */
 import type { RelayResultRoute, RelayRoute } from './a2a-client.ts'
 import type { PairedPeers } from './paired-peers.ts'
-import type { ReceiptAttemptResult } from './receipt-outbox.ts'
+import type { ReceiptAttemptResult, ReceiptLane } from './receipt-outbox.ts'
 import type { RelayGrants, RelayGrantScope } from './relay-grants.ts'
 import { originOf } from './link-keys.ts'
 import { resultIn } from './relay-result.ts'
@@ -68,15 +68,17 @@ export function relayResultRouteFor(grantId: string, books: { readonly grants: R
 /**
  * #1477 3b-3b-ii-d: whether a receipt goes back through a relay (docs/design/1477-relay-back.md §3). A final result for a
  * task this host took through a relay from a caller it proved (origin-claim) does: its lane was born pointing at A. Any
- * other receipt keeps its lane, an unproven caller's included.
+ * other receipt keeps its lane, an unproven caller's included, and so does one whose callback is a CLI identity deposited
+ * here: that lane checks the deposited key (#1597 review).
  * @param row the task's row
+ * @param lane the way back the receipt was born with
  * @param text the receipt text
  * @param books this host's grant and pairing books
  * @param now this host's clock, epoch milliseconds
  * @returns undefined to keep the lane; else the route while the grant still carries the result, and A's origin to sign for
  */
-export function relayedResultOf(row: Pick<TaskRecord, 'direction' | 'relayGrantId' | 'auth'> | undefined, text: string, books: { readonly grants: RelayGrants; readonly paired: PairedPeers }, now: number): { readonly route: RelayResultRoute | undefined; readonly audience: string } | undefined {
-  if (row?.direction !== 'inbound' || row.relayGrantId === undefined || row.auth?.claim === undefined || row.auth.proof !== 'origin-claim') return undefined
+export function relayedResultOf(row: Pick<TaskRecord, 'direction' | 'relayGrantId' | 'auth'> | undefined, lane: Pick<ReceiptLane, 'kind'>, text: string, books: { readonly grants: RelayGrants; readonly paired: PairedPeers }, now: number): { readonly route: RelayResultRoute | undefined; readonly audience: string } | undefined {
+  if (lane.kind !== 'peer' || row?.direction !== 'inbound' || row.relayGrantId === undefined || row.auth?.claim === undefined || row.auth.proof !== 'origin-claim') return undefined
   if (!resultIn(Buffer.from(text, 'utf8')).ok) return undefined
   return { route: relayResultRouteFor(row.relayGrantId, books, now), audience: originOf(row.auth.claim.origin) }
 }

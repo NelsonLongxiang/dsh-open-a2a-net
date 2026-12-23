@@ -45,14 +45,14 @@ A 发往 B 的地址先在本机配对簿里找 B 的配对（同源、同挂载
 | 404 `{ok:false}` | 中继拒收，不说哪一步。是哪一步要看 R 状态面的 `relayForwardRefused`；R 是旧版时没有这一项。照普通失败报出，候选循环试下一个 |
 | 409 `relay-capability-missing` | B 的名片没声明 `relayHop`（B 是旧版）。照普通失败报出 |
 | 429 `rate-limited` | R 限速。照普通失败报出 |
-| 502 `relay-unreachable`、连接断开、超时 | 自带任务号的调用方记为送达不确定（`acceptance: unknown`）：主路径和替本机 CLI 的转发保留这一单，把不确定交回调用方按任务号对账，不自动重发；回执外发箱把这条记录留在 `sending`，之后只对账、不再投递（直连读 B 的名片，再直连查 B 的结果，见第 6 节；查不到就一直是结果不明，等到 23 小时的窗口结束）。不带任务号的发送（智能体自己发的回执、取消通知）照普通失败报出 |
+| 502 `relay-unreachable`、连接断开、超时 | 自带任务号的调用方记为送达不确定（`acceptance: unknown`）：主路径和替本机 CLI 的转发保留这一单，把不确定交回调用方按任务号对账，不自动重发；回执外发箱把这条记录留在 `sending`，之后只对账、不再投递（经 R 读 B 的名片，再直连查 B 的结果，见第 6 节；查不到就一直是结果不明，等到 23 小时的窗口结束）。不带任务号的发送（智能体自己发的回执、取消通知）照普通失败报出 |
 
 拒绝码不另设 `relay-hop-unsupported`（`docs/design/1477-wire-options.md` §4 把它放在接收方一侧）。R 转发前已核 B 的名片，缺 `relayHop` 回 `relay-capability-missing`，旧版 B 收不到经中继的请求；B 自己的拒绝统一回 `relay-hop`（#1589）。L4 A 的「能力在名片中声明，缺失即拒绝」由 B 的 `relayHop` 加 R 的核对覆盖。
 
 ## 6. 已知限制
 
 - A 的候选池要先找到 B。B 只能经 R 到达时，属主复核过 A 与 B 的配对、A 又持有到 B 的有效 sender 授权，B 的团队就进 A 的目录，名片经 R 读（`1477-relay-first-contact.md` §13 第 6 项）。
-- 经中继的是 `routeDirect` 和读 B 的名片（3b-5 第 6 片起，`fetchPeerCard`）。A 发往 B 的其他请求仍直连 B：属主对账后的请求恢复（先查结果，再重投 B 的 `/a2a/direct`，`src/request-recovery-runtime.ts`），回执外发箱在结果不明之后查 B 的结果（`queryOutcome`，遇到 B 回 replay 后的结果查询也是这一条），以及 CLI 名片（`/a2a/cli/<handle>`）。B 只能经 R 到达时：
+- 经中继的是 `routeDirect` 和读 B 的名片（3b-5 第 6 片起，`fetchPeerCard`）。A 发往 B 的其他请求仍直连 B：属主对账后的请求恢复（先查结果，再重投 B 的 `/a2a/direct`，`src/request-recovery-runtime.ts`），回执外发箱在结果不明之后查 B 的结果（`queryOutcome`，遇到 B 回 replay 后的结果查询也是这一条），CLI 名片（`/a2a/cli/<handle>`），取文件（`a2a_file_fetch`），以及代读会话日志。B 只能经 R 到达时：
   - 请求恢复经 R 读到 B 的名片，接着核 B 是否已连通（`intakeHostLinked`：B 在 A 的对端配置里、名片也列着 A，或画布上有经 B 的钥匙确认过的成员）。只经 R 可达的 B 核不过，就此停下，不会绕过中继投递；
   - 回执外发箱经 R 读 B 的名片核对身份，再经 R 投递；
   - 结果查询失败的一单记为 `RECEIPT_REPLAY_UNCONFIRMED` 或 `RECEIPT_ACCEPTANCE_UNKNOWN`（结果不明），之后只对账、不重发。

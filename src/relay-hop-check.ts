@@ -68,7 +68,7 @@ export function checkRelayHop(input: RelayHopCheckInput, d: RelayHopCheckDeps): 
 }
 
 /** Why a relayed request was refused: the checks above, or before them. */
-export type RelayedClaimRefusal = RelayHopCheckRefusal | 'not-open' | 'input' | 'unpinned'
+export type RelayedClaimRefusal = RelayHopCheckRefusal | 'not-open' | 'input' | 'unpinned' | 'waits'
 
 /**
  * The claim on a request that came through a relay, or `undefined` when it carries no relay header (the host then goes on

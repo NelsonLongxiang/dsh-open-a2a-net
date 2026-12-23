@@ -28,7 +28,7 @@ describe('#1214 wiring: the self-read compares keys and the signer refuses on it
     // disposal. The read is now awaited by the door that needs the verdict.
     expect(source).not.toMatch(/void readOwnPublishedCard\(\)/)
     // The doctor door reads fresh every time (review round 3); the signer's staleness rule is separate.
-    expect(source).toContain('await readOwnCardNow()')
+    expect(source).toContain('await readOwnCardNow(')
     expect(source).toContain('async function readOwnCardNow(')
     // ...and its re-read cadence is bounded by the card TTL, not by a background timer.
     expect(source).toContain('config.cardTtlMs / 4')

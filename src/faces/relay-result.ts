@@ -29,11 +29,12 @@ export const RELAY_RESULT_RATE = { perSource: 60, total: 240 } as const
  */
 export const relayResultKey = (taskId: string): string => `relay-result ${taskId}`
 
-/** What A holds for a task id it sent: still owed, or ended; when it went through a relay, the grant and B's pairing. */
+/** What A holds for a task id it sent: still owed, or ended; when it went through a relay, the grant, B's pairing and the key it pinned then. */
 export interface RelayResultRow {
   readonly standing: 'owed' | 'archived'
   readonly relayGrantId?: string
   readonly targetPairId?: string
+  readonly peerKey?: string
 }
 
 /** How results fared here since the host started (state and net-doctor). */
@@ -134,7 +135,8 @@ export function registerRelayResultFace(webServer: WebServer, d: RelayResultFace
       // `active` already says both pairings stand as pinned (`pairingIn`); the check of the pairing below is a second guard.
       if (held.state !== 'active' || held.grant.role !== 'sender' || held.grant.targetPairId !== row.targetPairId) { refuse('grant'); return }
       const publicKey = paired.list()?.find(peer => peer.id === row.targetPairId && peer.revokedAt === null)?.publicKey
-      if (publicKey === undefined || !verifyRelayResult(fields, signature, publicKey)) { refuse('signature'); return }
+      // The key is the one the task went out for: a pairing made again under another key does not bring an old task back (#1583).
+      if (publicKey === undefined || publicKey !== row.peerKey || !verifyRelayResult(fields, signature, publicKey)) { refuse('signature'); return }
       // L6 A: the time never refuses a result; outside the window it is counted as late.
       if (Math.abs(now() - fields.ts) > ORIGIN_CLAIM_SKEW_MS) counts.late += 1
       // §7: one answer per task. The same result again gets the same 200; another one, 409; the first stays.
