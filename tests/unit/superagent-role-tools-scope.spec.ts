@@ -8,7 +8,7 @@ import { Context } from '@deepseek-ai/cordis'
 import ToolRuntime, { defineTool } from '@deepseek-ai/dsh-tools'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import { createScope } from '@deepseek-ai/dsh-scope'
-import { RoleTools, scopeKeyOf, toolNames, toolSourceOf, type Role, type RoleAgent } from '../../src/superagent/host/role-tools.ts'
+import { RoleTools, TEAM_TOOLS, roleTools, scopeKeyOf, toolNames, toolSourceOf, type Role, type RoleAgent } from '../../src/superagent/host/role-tools.ts'
 import { ToolsOf030 } from '../mesh/harness.ts'
 
 const tool = (name: string) => defineTool({ name, description: name, parameters: {}, output: { schema: { type: 'object', additionalProperties: true }, render: () => [{ type: 'text', text: name }] }, execute: async () => ({ ok: true }) })
@@ -29,7 +29,7 @@ async function host(Tools: typeof ToolRuntime = ToolRuntime) {
   const scope = createScope(ctx, agent, { parent: presetKey })
   // The agent's context: its scope (the key rides the prototype chain) with the tool registry bound to it, as DSH injects it.
   agent.ctx = Object.create(scope.ctx, { tools: { value: scope.ctx.get('tools') } }) as Context
-  return { ctx, agent: agent as unknown as RoleAgent & { ctx: Context }, key: agent as object }
+  return { ctx, agent: agent as unknown as RoleAgent & { ctx: Context }, key: agent as object, presetTools }
 }
 
 describe('role tool visibility reads the agent\'s own scope', () => {
@@ -49,6 +49,19 @@ describe('role tool visibility reads the agent\'s own scope', () => {
     const visible = (name: string): boolean => ctx.tools.get(name, key) !== undefined
     expect(['bash', 'read', 'edit', 'a2a_ticket_report', 'a2a_file_fetch'].filter(visible)).toEqual(['bash', 'read', 'edit', 'a2a_ticket_report', 'a2a_file_fetch'])
     expect(['subagent', 'a2a_route', 'superagent_route'].filter(visible)).toEqual([])
+  })
+
+  it.each([['the host up to DSH 0.2.2', ToolRuntime], ['DSH 0.3.0', ToolsOf030]])('the router gets the team memory whose server was up only after its tools were narrowed (%s)', async (_, Tools) => {
+    const { ctx, agent, key, presetTools } = await host(Tools as typeof ToolRuntime)
+    // With every team tool there, nothing else has the router's list made again.
+    for (const name of roleTools('router')) if (TEAM_TOOLS.includes(name) && ctx.tools.get(name) === undefined) ctx.tools.register(tool(name))
+    const roles = new RoleTools({ roleOf: () => 'router', agentOf: () => undefined, yglInstalled: () => true, logger: { warn: () => {} } })
+    const memory = (): string[] => ['mcp__ygl__read', 'mcp__ygl__trees', 'mcp__ygl__write'].filter(name => ctx.tools.get(name, key) !== undefined)
+    roles.sync(agent)
+    for (const name of ['mcp__ygl__read', 'mcp__ygl__trees', 'mcp__ygl__write']) presetTools.register(tool(name))
+    expect(memory()).toEqual([])
+    roles.sync(agent)
+    expect(memory()).toEqual(['mcp__ygl__read', 'mcp__ygl__trees'])
   })
 
   it('the router sees its superagent tools and its reads (owner 2026-11-18), nothing that writes or runs', async () => {

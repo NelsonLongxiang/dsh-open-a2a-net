@@ -115,6 +115,8 @@ function findOutboundFile(dir: string): string {
   }
   throw new Error('no outbound.json')
 }
+/** One of the tools the team memory's server brings. */
+const teamMemory = () => defineTool({ name: 'mcp__ygl__read', description: 'reads the team memory', parameters: {}, output: { schema: { type: 'object', additionalProperties: true }, render: () => [] }, execute: async () => ({}) })
 const triggerIn = (card: string): string => /^trigger (\S+) /m.exec(card)![1]!
 
 beforeEach(() => { vi.stubGlobal('WebSocket', function throwOnSocket() { throw new Error('no socket') }) })
@@ -1137,6 +1139,24 @@ describe('superagent engine in the a2a host', () => {
     } finally { await m.dispose() }
   }, 60_000)
 
+  it('the card names the team memory though its server came up after the router\'s tools were narrowed', async () => {
+    const m = await mount(tmpHome())
+    try {
+      // As in the host's registry: while an allow list stands, a tool that comes later is not seen.
+      let allow: string[] | undefined
+      ;(m.R as unknown as { ctx: unknown }).ctx = { [Symbol('dsh.scope')]: m.R, tools: {
+        get: (name: string) => allow === undefined || allow.includes(name) ? m.ctx.tools.get(name) : undefined,
+        restrict: (filter: { allow?: string[] }) => { allow = filter.allow; return () => { allow = undefined } },
+      } }
+      expect(await m.team(R_ID, [M_ID])).toMatchObject({ ok: true })
+      m.ctx.tools.register(teamMemory())
+      expect(allow).toContain('superagent_route'); expect(allow).not.toContain('mcp__ygl__read')
+      const request = await m.sa({ action: 'request', text: 'Look it up first' })
+      await vi.waitFor(() => expect(m.R.steered.some(text => text.includes(request.triggerId))).toBe(true))
+      expect(m.R.steered.find(text => text.includes(request.triggerId))).toContain('this team\'s ygl-trees project is')
+    } finally { await m.dispose() }
+  })
+
   it('PR-D: the router and the members call only their role\'s tools — through the real tool pipeline, any preset, a subagent too', async () => {
     const home = mkdtempSync(join(tmpdir(), 'sa-host-mesh-'))
     const m = await mount(home)
@@ -1153,6 +1173,7 @@ describe('superagent engine in the a2a host', () => {
       }
       // Each role session's own tool scope, observed: what it may see is restricted, and lifted when the role goes.
       const scopes = new Map<string, { allow: string[] | undefined; deny: string[] | undefined; lifted: number }>()
+      m.ctx.tools.register(teamMemory())
       for (const a of [m.R, m.M, m.O]) {
         const seen = { allow: undefined as string[] | undefined, deny: undefined as string[] | undefined, lifted: 0 }
         scopes.set(String(a.id), seen)
@@ -1171,7 +1192,7 @@ describe('superagent engine in the a2a host', () => {
       expect(await m.team(R_ID, [M_ID])).toMatchObject({ ok: true })
 
       // The router: superagent_* only. Its visible tools are exactly those.
-      expect(scopes.get(R_ID)!.allow).toEqual(['a2a_whoami', 'a2a_tool_request', 'a2a_outbound_request', 'superagent_route', 'superagent_split', 'superagent_read', 'superagent_reply', 'superagent_status', 'superagent_note', 'superagent_request', 'superagent_assign', 'superagent_rules_propose', 'superagent_rules_apply', 'superagent_decision_propose'])
+      expect(scopes.get(R_ID)!.allow).toEqual(['a2a_whoami', 'mcp__ygl__read', 'a2a_tool_request', 'a2a_outbound_request', 'superagent_route', 'superagent_split', 'superagent_read', 'superagent_reply', 'superagent_status', 'superagent_note', 'superagent_request', 'superagent_assign', 'superagent_rules_propose', 'superagent_rules_apply', 'superagent_decision_propose'])
       const statusRun = await run('superagent_read', m.R, { kind: 'tickets' }); expect(statusRun.isError, statusRun.text).toBe(false)
       for (const name of ['a2a_route', 'a2a_report', 'a2a_teams', 'a2a_ticket_report', 'a2a_file_send']) expect(await refusedByRole(name, m.R, { team: 'dsh/c2222222', message: 'x' }), name).toBe(true)
 
@@ -1202,7 +1223,7 @@ describe('superagent engine in the a2a host', () => {
       // Each was an outsider first (team tools hidden), then held a role: both restrictions were lifted in turn.
       expect(scopes.get(R_ID)).toMatchObject({ allow: undefined, lifted: 2 })
       expect(scopes.get(M_ID)).toMatchObject({ allow: undefined, lifted: 2 })
-      expect(scopes.get(O_ID)!.allow).toEqual(['a2a_whoami', 'a2a_tool_request', 'a2a_outbound_request', 'superagent_route', 'superagent_split', 'superagent_read', 'superagent_reply', 'superagent_status', 'superagent_note', 'superagent_request', 'superagent_assign', 'superagent_rules_propose', 'superagent_rules_apply', 'superagent_decision_propose'])
+      expect(scopes.get(O_ID)!.allow).toEqual(['a2a_whoami', 'mcp__ygl__read', 'a2a_tool_request', 'a2a_outbound_request', 'superagent_route', 'superagent_split', 'superagent_read', 'superagent_reply', 'superagent_status', 'superagent_note', 'superagent_request', 'superagent_assign', 'superagent_rules_propose', 'superagent_rules_apply', 'superagent_decision_propose'])
       expect(await refusedByRole('a2a_teams', m.R)).toBe(false)
       expect(await refusedByRole('a2a_teams', m.O)).toBe(true)
       expect(await refusedByRole('a2a_route', S, { team: 'dsh/c2222222', message: 'x' })).toBe(false)

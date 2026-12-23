@@ -501,7 +501,7 @@ export class SuperagentHost {
       resolveSuccessor: member => this.named?.successorOf(member),
       hasA2aRoot: member => this.d.hasTool?.(member, A2A_ROOT_TOOL_NAME) === true,
       sessionLoaded: member => this.isMemberSessionLoaded(member),
-      cold: member => !this.hasRuntime(member),
+      cold: member => !this.hasRuntime(member) || this.d.waking?.(member) === true,
       waking: member => this.d.waking?.(member) === true,
       wake: member => { this.d.wake?.(member) },
       ...(d.runPrepare !== undefined ? { runPrepare: d.runPrepare } : {}),
@@ -7572,8 +7572,9 @@ export class SuperagentHost {
 
   private flushCandidates(): void {
     const router = this.settingsValue.router
-    // #739 review R1: a candidate card names the team's kb scope, which waits on the ygl-trees version read.
-    if (router === undefined || this.settingsValue.paused || !this.yglReady()) return
+    // #739 review R1: a candidate card names the team's kb scope, which waits on the ygl-trees version read; and the team
+    // memory, whose server comes up last while the router is loaded.
+    if (router === undefined || this.settingsValue.paused || !this.yglReady() || this.d.waking?.(router) === true) return
     for (const [evalId, entry] of this.candidates) {
       if (entry.delivered || entry.candidate.triggers.some(t => this.splits.cleanupTrigger(t.id))) continue
       const open = this.store.tickets.open()

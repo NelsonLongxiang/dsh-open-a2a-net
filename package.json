@@ -46,6 +46,10 @@
       "types": "./lib/types/superagent/ptc.d.ts",
       "default": "./lib/superagent/ptc.js"
     },
+    "./superagent-ygl": {
+      "types": "./lib/types/superagent/ygl-local.d.ts",
+      "default": "./lib/superagent/ygl-local.js"
+    },
     "./superagent-ygl-market": {
       "types": "./lib/types/superagent/ygl-market.d.ts",
       "default": "./lib/superagent/ygl-market.js"

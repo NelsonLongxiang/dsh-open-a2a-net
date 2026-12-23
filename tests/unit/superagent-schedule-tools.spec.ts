@@ -59,7 +59,9 @@ describe('ygl-trees in the team presets', () => {
     const preset = (id: string) => layer.slice(layer.indexOf(`- id: ${id}-preset`)).split(/\n    - id: superagent-/)[0]!
     for (const id of ['superagent-router', 'superagent-member', 'superagent-observer']) {
       const text = preset(id)
-      expect(text).toContain("name: '@deepseek-ai/dsh-mcp-client'")
+      expect(text).toContain("name: '@nelsonlongxiang/dsh-open-a2a-net/superagent-ygl'")
+      // A plain MCP row would start its server with the host, team or no team.
+      expect(text).not.toContain('dsh-mcp-client')
       expect(text).toContain('serverName: ygl')
       expect(text).toContain('transport: stdio')
       expect(text).toContain('YGL_SESSION="superagent-$$" exec ygl-trees mcp')

@@ -321,6 +321,8 @@ export interface RoleToolsProgressive {
 export interface RoleToolsDeps {
   /** #909 S4w: present only when `superagentProgressiveDisclosure` is on. */
   readonly progressive?: RoleToolsProgressive
+  /** Whether this host has ygl-trees, so that a router without the team memory's tools gets them later on. */
+  readonly yglInstalled?: () => boolean
   /** A local session's role in the team (or the team this host serves). */
   readonly roleOf: (sessionId: string) => Role | undefined
   readonly peerMessageOf?: (sessionId: string) => boolean
@@ -463,8 +465,10 @@ export class RoleTools {
     const current = this.applied.get(id)
     // A restriction made while some of this plugin's own tools were not yet visible in the session's scope (a session restored
     // as the host starts) would hide them for good, since nothing about the role changed (a router left without superagent_*
-    // after a restart, 2026-11-11). Such a restriction is made again on the next sync, which every turn start asks for.
-    if (current !== undefined && current.role === role && current.key === key && role !== 'assistant' && !this.short(role, current.allow)) return
+    // after a restart, 2026-11-11). Such a restriction is made again on the next sync, which every turn start asks for. So is
+    // a router's without the team memory where this host has ygl-trees: its server starts with the session and may be late.
+    const late = role === 'router' && this.d.yglInstalled?.() === true && current?.allow?.some(name => YGL_READ_TOOLS.includes(name)) !== true
+    if (current !== undefined && current.role === role && current.key === key && role !== 'assistant' && !late && !this.short(role, current.allow)) return
     if (current !== undefined) { this.applied.delete(id); try { current.dispose() } catch { /* the scope is gone */ } }
     // Runs for every session now, in `agent/created`: a context that has not injected the tools service throws on the read.
     let tools: NonNullable<RoleAgent['ctx']>['tools']
