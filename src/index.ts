@@ -4226,8 +4226,9 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     const service=ctx.get('agents');return service ? liveRootAgents(service).filter(a=>!unloading.has(String(a.id))&&archivedSessionFilter()?.(String(a.id))!==true) : []
   }
   const exactReminderTarget = (row: import('./task-ledger.ts').TaskRecord): Agent | undefined => {
-    const live=reminderAgents()
-    if(row.receiverSessionId)return live.find(a=>String(a.id)===row.receiverSessionId)
+    // Whoever holds the task now owes its answer: once it was handed on, that is not who first received it.
+    const live=reminderAgents(),holder=activeDelegationHolder(row).sessionId??row.receiverSessionId
+    if(holder)return live.find(a=>String(a.id)===holder)
     // Legacy concrete face only; never reassign a canvas/process slot to its current roster.
     const face=row.deliveredTo??row.team
     if(face.includes('/canvas/')||face===config.team)return undefined
@@ -4236,7 +4237,13 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
   }
   const reconciliationInbox = new ReconciliationInbox({sender:config.team,rows:()=>taskLedger.list(),taint:agent=>markLineage(agent,'relay')})
   const idleReminders = new ReconciliationReminders({
-    ledger:taskLedger,agents:reminderAgents,resolve:exactReminderTarget,
+    ledger:taskLedger,agents:reminderAgents,
+    resolve:row=>{
+      const owes=exactReminderTarget(row),holder=activeDelegationHolder(row).sessionId
+      // Who owes an answer stays loaded, but a restart loads nobody: it is woken, and told at the next look.
+      if(owes===undefined&&holder!==undefined)wakeForHandover(holder)
+      return owes
+    },
     sender:row=>{
       if(row.peer!=='local'||row.sender?.kind!=='session')return undefined
       const matches=reminderAgents().filter(a=>sessionTeamOf(a)===row.sender!.id)
@@ -4437,6 +4444,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     warn:code=>logger.warn('a2a: receipt outbox %s',code),
   })
   ctx.effect(()=>{const timer=ctx.timer.interval(()=>{void receiptOutbox.scan()},REMINDER_SCAN_MS);queueMicrotask(()=>{void receiptOutbox.scan()});return ()=>{receiptOutbox.stop();timer();for(const stop of receiptTimers)stop();receiptTimers.clear()}},'a2a: durable original receipt return')
+  ctx.on('agent/created',({agent})=>{queueMicrotask(()=>{receiptOutbox.loaded(String(agent.id))});return undefined})
   /** The original-receipt return's settlement, with the verdict its local mailbox row carries (#881 v2 B2). */
   function settleOutboxReceipt(record:ReceiptOutboxRecord):{ok:boolean;settlement:ReceiptSettlement} {
     const parsed=parseReceipt(record.text),positive:ReceiptSettlement=holdsRow(parsed?.envelope)?{settlement:'held'}:{settlement:'settled'}
