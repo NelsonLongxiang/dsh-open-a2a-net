@@ -155,7 +155,7 @@ a2a-net inbox --new                                      # 未读来信；--wait
 | 组队顾问 | `user builder inventory`、`list`、`plan`、`request`、`thread`、`answer`、`show`、`review`、`withdraw` |
 | OriginClaim 关窗取证（#64） | `user window [--all] [--expect <宿主清单>]`：只读取证包，逐台 `ZERO` / `DRAINING` / `UNKNOWN`，整舰队只有对着属主给出的清单才可能 `READY` |
 
-终端配对用 `user pair`（0.8.3 起）。参数见 [CLI 参考](src/skill/references/cli.md)，版本见 [发布记录](docs/release.md)。
+终端配对用 `user pair`（0.8.3 起）。参数见 [CLI 参考](src/skill/references/cli.md)，版本见 [发布记录](docs/archive/release-to-0.8.10.md)。
 
 ### Pi 席位（让 Pi 作为 superagent 团队成员）
 

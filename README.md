@@ -212,7 +212,7 @@ variables and exit codes: [`src/skill/references/cli.md`](src/skill/references/c
 | Builder | `user builder inventory`, `list`, `plan`, `request`, `thread`, `answer`, `show`, `review`, `withdraw` |
 | OriginClaim window (#64) | `user window [--all] [--expect <host list>]`: read-only evidence pack, per host `ZERO` / `DRAINING` / `UNKNOWN`, fleet `READY` only against an owner-supplied host list |
 
-Pair from a terminal with `user pair` (since 0.8.3). See the [CLI reference](src/skill/references/cli.md) for flags and the [release record](docs/release.md) for availability.
+Pair from a terminal with `user pair` (since 0.8.3). See the [CLI reference](src/skill/references/cli.md) for flags and the [release record](docs/archive/release-to-0.8.10.md) for availability.
 
 ### Pi seats (a Pi agent as a superagent team member)
 
@@ -399,7 +399,7 @@ For [#967](https://github.com/NelsonLongxiang/dsh-open-a2a-net/issues/967) accep
 
 - Propose a blueprint, an issue draft, a router rules change and a member rules change. For each, a newer reply in the session leaves the execution tool at `not-confirmed`.
 - Use the browser owner consent page to decide each proposal. The page binds the decision to the proposal ID and content hash. An approval for a different hash is refused. A matching approval lets the proposing tool run. Use a synthetic transport for issue filing in the test.
-- Check the explicit `false` compatibility path and the [upgrade notes](docs/release.md#升级注意) alongside the default path. A production host's use of the compatibility setting must be verified separately before retiring it.
+- Check the explicit `false` compatibility path and the [upgrade notes of 0.8.9](docs/archive/release-to-0.8.10.md#升级注意-1) alongside the default path. A production host's use of the compatibility setting must be verified separately before retiring it.
 
 The state face's ledger: `tasks` (pending, each with `settleable`), `tasksStaleCount`, `tasksDead` (with
 `direction` when known), and `archived` — the newest 64 settled rows, newest first, each with `outcome`,
