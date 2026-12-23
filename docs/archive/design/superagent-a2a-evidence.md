@@ -121,8 +121,8 @@ _generated 2026-11-07 08:19:57 UTC by ygl-trees_
 [16] a2a-net design 351 durable reconciliation · docs/design/351-durable-inbound-reconciliation.md#上下文 — 属主认定拥堵是背压正常工作；去中心化协作要求会话本人强制对账。
 [17] a2a-net protocol route-bookkeeping-observation · docs/protocol/route-bookkeeping-observation.md — receiverBookkeeping 目前唯一合法值是 failed
 [18] a2a-net PR #375 followup admission · docs/protocol/followup-admission.md (PR #375) — 选择失败形状上的观察字段 `acceptance:"unknown"`，不采用 -32005
-[19] a2a-net PR #364 inbound admission fail closed · docs/release.md#0.7.0 #364 — 带任一 OriginClaim 字段必须在本请求内完成有界校验
-[20] a2a-net PR #372 synchronous reply contract · docs/release.md 下一版本候选 (PR #372) — 返回已有 `TASK_STATE_DELIVERED` 且不带 `reply_final`
+[19] a2a-net PR #364 inbound admission fail closed · docs/archive/release-to-0.8.10.md#0.7.0 #364 — 带任一 OriginClaim 字段必须在本请求内完成有界校验
+[20] a2a-net PR #372 synchronous reply contract · docs/archive/release-to-0.8.10.md 下一版本候选 (PR #372) — 返回已有 `TASK_STATE_DELIVERED` 且不带 `reply_final`
 [21] superagent 003 Execution · docs/003-execution.md#Concurrency — The configured concurrency limit applies to these slots, with one extra slot for a person's message or a status request.
 [22] superagent 001 Domain model · docs/001-domain.md#Concepts (Assignment) — A Ticket has several over time. Goes pending → running → ended independently of the Ticket.
 [23] a2a-net 新版本分支 next/0.8 · git ls-remote origin refs/heads/next/0.8 — refs/heads/next/0.8 = a510152435fd410676cf979507037470ed473e4d（v0.7.0 tag 1d5513557c67 → c12c299 是其祖先）
