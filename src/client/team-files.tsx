@@ -91,7 +91,7 @@ export function AttachedFiles({ t, files, setFiles, addFiles, disabled = false, 
       <button type="button" className={styles.attach} disabled={disabled} onClick={() => { picker.current?.click() }}>{t('team.addFiles')}</button>
       {hint && <span className={styles.hint}>{t('team.dropHint')}</span>}
       {files.map(file => (
-        <div key={`${file.name}:${String(file.size)}`} className={styles.file}>
+        <div key={`${file.name}:${String(file.size)}:${String(file.lastModified)}`} className={styles.file}>
           <span className={styles.fileName}>{file.name}</span>
           <button type="button" className={styles.remove} disabled={disabled} aria-label={t('team.removeFile', { name: file.name })} onClick={() => { setFiles(files.filter(row => row !== file)) }}>×</button>
         </div>

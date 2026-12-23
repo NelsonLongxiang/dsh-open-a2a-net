@@ -66,7 +66,13 @@ export function createPairingsBanner(deps: PairingsDeps): PairingsBanner {
   const busy = new Set<string>()
   let reading: Promise<void> | undefined
 
+  let drawn = ''
+
   function draw(): void {
+    // Every poll comes through here. What has not changed stays in the page: a press that spans a poll counts, and the focus stays.
+    const now = JSON.stringify([rows, delegates, [...said], [...busy]])
+    if (now === drawn) return
+    drawn = now
     list.replaceChildren()
     const waiting = rows.filter(r => r.state === 'waiting')
     root.hidden = waiting.length === 0 && said.size === 0 && delegates.length === 0
@@ -77,11 +83,11 @@ export function createPairingsBanner(deps: PairingsDeps): PairingsBanner {
     }
     head.hidden = hint.hidden = waiting.length === 0 && said.size === 0
     for (const r of waiting) {
-      const card = el('div', 'wb-sa-pairing')
+      const card = el('div', 'wb-led-card wb-sa-pairing')
       card.dataset.pairing = r.id
       card.append(el('div', 'wb-sa-pairing-title', `终端配对请求：${r.name}`), el('div', 'wb-sa-pairing-code', `短码 ${r.code}`), el('div', 'wb-sa-hint', `有效 ${String(r.days)} 天的凭据 · 请求在 ${r.expiresAt} 前有效`))
       card.append(el('div', 'wb-sa-hint', '委托范围：' + scopeText(r.scope)))
-      const allow = el('button', 'wb-btn', '允许')
+      const allow = el('button', 'wb-btn wb-btn-primary', '允许')
       const deny = el('button', 'wb-btn is-ghost', '拒绝')
       allow.type = 'button'; deny.type = 'button'
       allow.disabled = deny.disabled = busy.has(r.id)
@@ -90,10 +96,20 @@ export function createPairingsBanner(deps: PairingsDeps): PairingsBanner {
       const note = said.get(r.id)
       card.append(el('div', 'wb-sa-pairing-actions'))
       card.lastElementChild!.append(allow, deny)
-      if (note !== undefined) card.append(el('div', 'wb-sa-hint', note))
+      if (note !== undefined) {
+        const line = el('div', 'wb-sa-hint', note)
+        line.setAttribute('role', 'status')
+        line.setAttribute('aria-live', 'polite')
+        card.append(line)
+      }
       list.append(card)
     }
-    for (const [id, note] of said) if (!waiting.some(r => r.id === id)) list.append(el('div', 'wb-sa-hint', note))
+    for (const [id, note] of said) if (!waiting.some(r => r.id === id)) {
+      const line = el('div', 'wb-sa-hint', note)
+      line.setAttribute('role', 'status')
+      line.setAttribute('aria-live', 'polite')
+      list.append(line)
+    }
   }
 
   async function answer(r: PairingRow, action: 'pair-approve' | 'pair-deny'): Promise<void> {

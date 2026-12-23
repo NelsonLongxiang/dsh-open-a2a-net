@@ -106,6 +106,7 @@ export function TeamHealthBanner({ t }: PropsLocale<'a2aNet'>) {
     <div role="alert" className={styles.health}>
       <strong>{t('team.healthTitle', { count: String(rows.length) })}</strong>
       {rows.slice(0, 5).map(row => <span key={`${row.code}:${row.reason ?? ''}:${row.session ?? row.ticketId ?? row.title ?? ''}:${row.team}`}>{healthLine(row, t)}</span>)}
+      {rows.length > 5 && <span className={styles.hint}>{t('team.healthMore', { count: String(rows.length - 5) })}</span>}
       <a className={styles.link} href="/__dsh_a2a_nexus/" target="_blank" rel="noreferrer">{t('team.open')}</a>
     </div>
   )

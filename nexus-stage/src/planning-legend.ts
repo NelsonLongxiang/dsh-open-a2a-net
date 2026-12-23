@@ -14,7 +14,7 @@ export function createLegend(): HTMLDetailsElement {
   legend.className = 'p-legend'
   const summary = document.createElement('summary')
   summary.textContent = '图例'
-  summary.title = '边的含义（点击展开 / 收起）'
+  summary.title = '边图例与快捷键（点击展开 / 收起）'
   const rows = document.createElement('div')
   rows.className = 'p-legend-rows'
   const row = (dashed: boolean, text: string, color?: string): void => {
@@ -29,7 +29,24 @@ export function createLegend(): HTMLDetailsElement {
   row(true, '跨队多属（虚线）')
   row(false, '活动边（inFlight 路由，瞬时）', 'var(--accent)')
   row(true, '联邦线（→peer）', 'var(--federal)')
-  legend.append(summary, rows)
+  const keys = document.createElement('div')
+  keys.className = 'p-legend-keys'
+  const shortcuts: ReadonlyArray<[string, string]> = [
+    ['0', '适配视图'],
+    ['Ctrl+K', '搜索节点'],
+    ['G', '组建团队'],
+    ['Ctrl+Z', '撤销布局'],
+    ['Space+拖', '平移画布'],
+  ]
+  for (const [k, desc] of shortcuts) {
+    const item = document.createElement('span')
+    item.className = 'p-legend-key'
+    const kbd = document.createElement('kbd')
+    kbd.textContent = k
+    item.append(kbd, document.createTextNode(` ${desc}`))
+    keys.appendChild(item)
+  }
+  legend.append(summary, rows, keys)
   try { legend.open = window.localStorage.getItem(KEY) === 'open' } catch { /* closed */ }
   legend.addEventListener('toggle', () => {
     try { window.localStorage.setItem(KEY, legend.open ? 'open' : 'closed') } catch { /* convenience only */ }

@@ -156,13 +156,15 @@ function ObserverResult({ row, t, done }: { readonly row: DecisionRow; readonly 
     <p className={styles.hint}>{result.reason}</p>
     {result.correction !== undefined && <p className={styles.hint}>{t('team.observerCorrection', { option: result.correction })}</p>}
     {result.canCorrect && <div className={styles.actions}>
-      <select aria-label={t('team.observerCorrect')} value={option} onChange={e => setOption(e.target.value)} disabled={busy}>
+      <select className={styles.input} aria-label={t('team.observerCorrect')} value={option} onChange={e => setOption(e.target.value)} disabled={busy}>
         <option value="" disabled>{t('team.confirmChoice')}</option>
         {row.options.filter(choice => choice !== result.option).map(choice => <option key={choice}>{choice}</option>)}
       </select>
-      <button disabled={busy || option === ''} onClick={() => { void submit('observer-correct', option) }}>{t('team.observerCorrect')}</button>
+      <button type="button" className={styles.send} disabled={busy || option === ''} onClick={() => { void submit('observer-correct', option) }}>{t('team.observerCorrect')}</button>
     </div>}
-    {(result.controlOptions ?? []).map(choice => <button key={choice} disabled={busy} onClick={() => { void submit('credential-control', choice) }}>{choice}</button>)}
+    {(result.controlOptions ?? []).length > 0 && <div className={styles.actions}>
+      {(result.controlOptions ?? []).map(choice => <button key={choice} type="button" className={styles.attach} disabled={busy} onClick={() => { void submit('credential-control', choice) }}>{choice}</button>)}
+    </div>}
     {error !== undefined && <p role="alert" className={styles.error}>{error}</p>}
   </article>
 }

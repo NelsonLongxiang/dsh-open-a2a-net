@@ -11,7 +11,7 @@ afterEach(() => { owned.splice(0).reverse().forEach(fn => fn()); document.body.r
 const session = { id: 'session-candidate', label: 'candidate', name: 'Candidate', team: 'dsh/candidate', joined: true, live: true }
 const team = { name: 'A', team: 'dsh/canvas/A', members: [] }
 function mount(remote: any[] = [], canvasOp: any = vi.fn(async () => ({ ok: false, error: 'synthetic refusal' }))) {
- const v = createWorkbench({ now: () => 1700000000000, abandon: async () => true, copy() {}, canvasOp })
+ const v = createWorkbench({ now: () => 1700000000000, abandon: async () => true, copy: async () => true, canvasOp })
  document.body.appendChild(v.root)
  const state = { sessions: [session], remote, canvas: { teams: [team, { name: 'B', team: 'dsh/canvas/B', members: [] }] } }
  v.update(state)

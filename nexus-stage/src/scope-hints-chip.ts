@@ -8,6 +8,7 @@
  * @module nexus-stage/scope-hints-chip
  */
 import { peerHostOf } from './federation'
+import { placeUnder } from './planning-menus'
 
 export interface ScopeHintLocalView { readonly id: string; readonly handle: string; readonly joined: boolean; readonly canvases: readonly string[] }
 export interface ScopeHintView {
@@ -72,10 +73,23 @@ export function createScopeHintsChip(d: ScopeHintsChipDeps): ScopeHintsChip {
   el.className = 'p-hintbtn'
   el.title = '对端团队里有本机会话、但本机还没声明的协作者（点击查看并加入）'
   el.setAttribute('aria-haspopup', 'menu')
+  el.setAttribute('aria-expanded', 'false')
   el.hidden = true
   let hints: readonly ScopeHintView[] = []
   let menu: HTMLDivElement | null = null
-  const close = (): void => { menu?.remove(); menu = null }
+  const close = (restoreFocus = false): void => {
+    const wasOpen = menu !== null
+    menu?.remove()
+    menu = null
+    el.setAttribute('aria-expanded', 'false')
+    if (wasOpen && restoreFocus) el.focus()
+  }
+  const onEscape = (ev: KeyboardEvent): void => {
+    if (ev.key !== 'Escape' || menu === null) return
+    ev.preventDefault()
+    ev.stopPropagation()
+    close(true)
+  }
   const run = async (a: ScopeHintAction): Promise<void> => {
     close()
     const ok = a.kind === 'add' ? await d.addMember(a.canvas, a.ref) : await d.joinNetwork(a.id)
@@ -112,10 +126,11 @@ export function createScopeHintsChip(d: ScopeHintsChipDeps): ScopeHintsChip {
       m.appendChild(row)
     }
     menu = m
+    el.setAttribute('aria-expanded', 'true')
     ;(el.closest('#dsh-plan') ?? document.body).appendChild(m)
-    const rect = el.getBoundingClientRect()
-    m.style.left = `${String(Math.max(8, Math.min(rect.left, window.innerWidth - 340)))}px`
-    m.style.top = `${String(Math.max(8, rect.top - Math.min(320, hints.length * 92 + 10)))}px`
+    placeUnder(m, el)
+    m.addEventListener('keydown', onEscape)
+    m.querySelector<HTMLButtonElement>('[role="menuitem"]')?.focus()
   })
   document.addEventListener('pointerdown', e => {
     const t = e.target as Node | null

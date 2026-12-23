@@ -337,6 +337,7 @@ export function createSuperagentPane(deps: SuperagentPaneDeps): SuperagentPane {
   })
   const addTeamToggle = el('button', 'wb-btn', '新增团队')
   addTeamToggle.type = 'button'
+  addTeamToggle.setAttribute('aria-expanded', 'false')
   const addTeamBox = el('div', 'wb-sa-addteam')
   addTeamBox.hidden = true
   teamBar.append(teamSelect, addTeamToggle)
@@ -344,17 +345,26 @@ export function createSuperagentPane(deps: SuperagentPaneDeps): SuperagentPane {
   const searchBox = el('input', 'wb-search wb-sa-search')
   searchBox.type = 'search'
   searchBox.setAttribute('aria-label', '搜索本团队')
+  searchBox.setAttribute('role', 'combobox')
+  searchBox.setAttribute('aria-autocomplete', 'list')
+  searchBox.setAttribute('aria-controls', 'wb-sa-drop')
+  searchBox.setAttribute('aria-expanded', 'false')
   searchBox.placeholder = '搜索：文字 / 工单或需求 id / 线程 / #数字'
   const searchDrop = el('div', 'wb-sa-drop')
+  searchDrop.id = 'wb-sa-drop'
+  searchDrop.setAttribute('role', 'listbox')
+  searchDrop.setAttribute('aria-label', '本团队搜索结果')
   searchDrop.hidden = true
   let searchTimer: ReturnType<typeof setTimeout> | undefined
-  const closeSearch = (): void => { searchDrop.hidden = true }
+  let asking = 0 // the search whose answer is still wanted: neither typed over nor left
+  const closeSearch = (): void => { asking++; clearTimeout(searchTimer); searchDrop.hidden = true; searchBox.setAttribute('aria-expanded', 'false') }
   const runSearch = (query: string): void => {
     clearTimeout(searchTimer)
-    if (deps.search === undefined || query.trim().length < 2) { searchDrop.hidden = true; return }
+    if (deps.search === undefined || query.trim().length < 2) { closeSearch(); return }
+    const mine = ++asking
     searchTimer = setTimeout(() => {
       void deps.search?.(query).then(out => {
-        if (searchBox.value !== query || !root.contains(searchBox)) return
+        if (mine !== asking || !root.contains(searchBox)) return
         const rows = Array.isArray(out.results) ? out.results as ReadonlyArray<Record<string, unknown>> : []
         searchDrop.replaceChildren()
         if (rows.length === 0) searchDrop.appendChild(el('div', 'wb-sa-hint', '没有匹配的结果'))
@@ -362,18 +372,36 @@ export function createSuperagentPane(deps: SuperagentPaneDeps): SuperagentPane {
           const kind = String(row.kind)
           const line = el('button', 'wb-sa-hit')
           line.type = 'button'
+          line.setAttribute('role', 'option')
           line.append(el('span', 'wb-sa-hit-kind', kind === 'ticket' ? '工单' : kind === 'request' ? '需求' : '消息'), el('span', 'wb-sa-hit-text', String(row.title ?? '')))
+          line.addEventListener('mousedown', ev => { ev.preventDefault() })
           line.addEventListener('click', () => { closeSearch(); searchBox.value = ''; locate(kind, row) })
           searchDrop.appendChild(line)
         }
         searchDrop.hidden = false
-      }).catch(() => { searchDrop.hidden = true })
+        searchBox.setAttribute('aria-expanded', 'true')
+      }).catch(() => { if (mine === asking) closeSearch() })
     }, 300)
   }
   searchBox.addEventListener('input', () => { runSearch(searchBox.value) })
-  searchBox.addEventListener('blur', () => { setTimeout(closeSearch, 150) })
   const searchWrap = el('div', 'wb-sa-searchwrap')
   searchWrap.append(searchBox, searchDrop)
+  searchWrap.addEventListener('keydown', ev => {
+    if ((ev.key === 'ArrowDown' || ev.key === 'ArrowUp') && !searchDrop.hidden) {
+      const stops: HTMLElement[] = [searchBox, ...Array.from(searchDrop.querySelectorAll<HTMLElement>('.wb-sa-hit'))]
+      ev.preventDefault()
+      stops.at((stops.indexOf(document.activeElement as HTMLElement) + (ev.key === 'ArrowDown' ? 1 : -1)) % stops.length)!.focus()
+      return
+    }
+    if (ev.key !== 'Escape') return
+    ev.preventDefault()
+    ev.stopPropagation()
+    searchBox.focus()
+    closeSearch()
+    searchBox.value = ''
+  })
+  // The results shut once neither the box nor one of them has the focus.
+  searchWrap.addEventListener('focusout', ev => { if (!(ev.relatedTarget instanceof Node && searchWrap.contains(ev.relatedTarget))) closeSearch() })
   root.append(el('div', 'wb-pane-head', 'superagent 团队'), teamBar, addTeamBox, searchWrap, nav, note, body)
   // T8: built once, re-parented into 待你处理 on each render, so a pick or words being written survive the poll.
   const decisionsGroup = deps.decisions === undefined ? undefined : createDecisionsGroup(deps.decisions)
@@ -450,14 +478,19 @@ export function createSuperagentPane(deps: SuperagentPaneDeps): SuperagentPane {
       void deps.addTeam?.(canvas.value, router.value).then((out) => {
         if (out.ok !== true) { note.textContent = `没有添加成功：${String(out.error ?? '未知原因')}`; return }
         addTeamBox.hidden = true
+        addTeamToggle.setAttribute('aria-expanded', 'false')
         note.textContent = `已新增团队 ${canvas.value}`
         switchTeam(String(out.id ?? ''))
       })
     })
     addTeamBox.replaceChildren(canvas, router, confirm, el('div', 'wb-sa-hint', '先在画布上建队。总工用 superagent-router 预设，且必须在这个画布里。'))
     addTeamBox.hidden = false
+    addTeamToggle.setAttribute('aria-expanded', 'true')
   }
-  addTeamToggle.addEventListener('click', () => { if (addTeamBox.hidden) openAddTeam(); else addTeamBox.hidden = true })
+  addTeamToggle.addEventListener('click', () => {
+    if (addTeamBox.hidden) openAddTeam()
+    else { addTeamBox.hidden = true; addTeamToggle.setAttribute('aria-expanded', 'false') }
+  })
 
   const navButtons = new Map<SaView, HTMLButtonElement>()
   for (const def of VIEWS) {
@@ -469,15 +502,40 @@ export function createSuperagentPane(deps: SuperagentPaneDeps): SuperagentPane {
     navButtons.set(def.key, b)
     nav.appendChild(b)
   }
+  nav.addEventListener('keydown', ev => {
+    const keys = VIEWS.map(v => v.key)
+    const at = keys.indexOf(view)
+    let next: SaView | undefined
+    if (ev.key === 'ArrowRight') next = keys[(at + 1) % keys.length]
+    else if (ev.key === 'ArrowLeft') next = keys[(at - 1 + keys.length) % keys.length]
+    else if (ev.key === 'Home') next = keys[0]
+    else if (ev.key === 'End') next = keys[keys.length - 1]
+    if (next === undefined) return
+    ev.preventDefault()
+    select(next)
+    navButtons.get(next)?.focus()
+  })
 
   // Inputs that survive the poll.
   const requestBox = el('textarea', 'wb-sa-input')
   requestBox.rows = 3
-  requestBox.placeholder = '向团队提一个需求：说清楚要什么、范围多大'
+  requestBox.placeholder = '向团队提一个需求：说清楚要什么、范围多大（Ctrl/⌘ + Enter 提交）'
   requestBox.setAttribute('aria-label', '需求内容')
+  let submitting = false // a second click sends nothing more
+  const submitRequest = (): void => {
+    if (submitting) return
+    submitting = true
+    void send({ action: 'request', text: requestBox.value }, () => { clearDraft(requestBox) }, '需求已提交，等总工决定').finally(() => { submitting = false })
+  }
   const requestSend = el('button', 'wb-btn wb-btn-primary', '提交需求')
   requestSend.type = 'button'
-  requestSend.addEventListener('click', () => { void send({ action: 'request', text: requestBox.value }, () => { clearDraft(requestBox) }, '需求已提交，等总工决定') })
+  requestSend.addEventListener('click', submitRequest)
+  requestBox.addEventListener('keydown', ev => {
+    if (ev.key === 'Enter' && (ev.metaKey || ev.ctrlKey) && requestBox.value.trim() !== '') {
+      ev.preventDefault()
+      if (!ev.repeat) submitRequest() // held down it sends once, also when it is refused
+    }
+  })
   requestBox.addEventListener('input', () => { keepDraft(requestBox) })
   /** Follow-up / answer drafts by team and thread; their text also outlives a reload (per-viewer, in localStorage). */
   const drafts = new Map<string, HTMLTextAreaElement>()
@@ -572,7 +630,7 @@ export function createSuperagentPane(deps: SuperagentPaneDeps): SuperagentPane {
           ? '未评分'
           : String(row.ownerScore) + '/5' + (row.scoredAt && row.scoredAt < row.window.end ? ' · 退改后待重评' : ''))
       if (deps.scoreDeliverable && last?.deliverablesReady !== false) {
-        const controls = el('div', 'wb-sa-actions'), reason = el('input', 'wb-input'), note = el('span', 'wb-sa-hint')
+        const controls = el('div', 'wb-sa-actions'), reason = el('input', 'wb-sa-input wb-input'), note = el('span', 'wb-sa-hint')
         const teamId = last?.selectedTeam ?? '', key = scoreKey(teamId, row.deliverableId), generation = scoreRenderGeneration, teamGeneration = scoreTeamGeneration
         controls.dataset.scoreKey = key
         reason.disabled = scorePending.has(key)
@@ -951,7 +1009,7 @@ export function createSuperagentPane(deps: SuperagentPaneDeps): SuperagentPane {
 
     // Which model each role's sessions run (owner 2026-11-10): a picker from DSH's catalog, free text when it cannot be read.
     const modelRow = (text: string, which: 'router' | 'member'): HTMLInputElement => {
-      const input = el('input', 'wb-sa-model')
+      const input = el('input', 'wb-sa-input wb-sa-model')
       input.type = 'text'
       input.setAttribute('list', `wb-sa-models-${which}`)
       input.placeholder = 'provider/model（留空：不动会话自己的选择）'
@@ -995,7 +1053,8 @@ export function createSuperagentPane(deps: SuperagentPaneDeps): SuperagentPane {
     // The owner's prompt supplements (owner 2026-11-10, 对照上游): how the team talks, and what delivery looks like.
     // Empty is the default; the presets' own text cannot be edited, and on a clash it stands.
     const promptBox = (text: string, which: 'communication' | 'delivery', aria: string): HTMLTextAreaElement => {
-      const box = el('textarea', 'wb-sa-prompt')
+      const box = el('textarea', 'wb-sa-input wb-sa-prompt')
+      box.rows = 3
       box.setAttribute('aria-label', aria)
       box.maxLength = 4000
       box.placeholder = '（留空：按预设默认）'
@@ -1057,7 +1116,12 @@ export function createSuperagentPane(deps: SuperagentPaneDeps): SuperagentPane {
 
   function render(): void {
     scoreRenderGeneration++
-    for (const [key, b] of navButtons) { const on = key === view; b.classList.toggle('is-active', on); b.setAttribute('aria-selected', String(on)) }
+    for (const [key, b] of navButtons) {
+      const on = key === view
+      b.classList.toggle('is-active', on)
+      b.setAttribute('aria-selected', String(on))
+      b.tabIndex = on ? 0 : -1
+    }
     body.replaceChildren()
     builtFrom = viewKey()
     builtAt = now

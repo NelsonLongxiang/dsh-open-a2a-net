@@ -133,8 +133,8 @@ function ConsentCard({ row, t, done, groupError, groupBusy = false }: { readonly
         <span className={styles.hint}>{row.proposalId}</span>
       </header>
       {row.summary !== undefined && <p className={styles.question}>{row.summary}</p>}
-      {row.preview !== undefined && <pre className={styles.hint} style={{ whiteSpace: 'pre-wrap', margin: '4px 0', overflowWrap: 'anywhere' }}>{row.preview}</pre>}
-      <p className={styles.hint}>{t('team.consentHash', { hash: row.contentHash })}</p>
+      {row.preview !== undefined && <pre className={styles.consentPreview}>{row.preview}</pre>}
+      <p className={styles.consentHash}>{t('team.consentHash', { hash: row.contentHash })}</p>
       {error !== undefined && <p role="alert" className={styles.error}>{error}</p>}
       <div className={styles.actions}>
         <button type="button" className={styles.send} disabled={busy} onClick={() => { void decide('approve') }}>
@@ -182,7 +182,7 @@ function ConsentGroup({ session, rows, t, done, onStart, onResult }: { readonly 
   ))
   if (rows.length < 2 && confirming === undefined) return <>{cards}</>
   return (
-    <div data-consent-session={session}>
+    <div className={styles.consentGroup} data-consent-session={session}>
       <span className={styles.hint}>{t('team.consentGroup', { session, count: String(rows.length) })}</span>
       {confirming === undefined
         ? (
@@ -252,7 +252,7 @@ export function StructuredConsentList({ t, sessionId }: StructuredConsentListPro
 
   if (!enabled || (rows.length === 0 && result === undefined)) return null
   const outcome = result !== undefined && (
-    <div role="status" className={styles.hint}>
+    <div role="status" aria-live="polite" className={styles.hint}>
       <p>{t('team.consentGroupDone', { ok: String(result.approved), failed: String(result.refused.length) })}</p>
       {result.refused.length > 0 && (
         <ul>

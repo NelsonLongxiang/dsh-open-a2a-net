@@ -167,6 +167,19 @@ describe('the health banner', () => {
     expect(await screen.findByText(/ops：2 request reply\(ies\) to a0000000 have not been delivered yet/)).toBeTruthy()
     expect(screen.getByText(/ops：1 request reply\(ies\) to far\/abcd1234@0badf00d have not been delivered yet/)).toBeTruthy()
   })
+  it('shows an overflow notice when more than 5 health problems exist', async () => {
+    serve(Array.from({ length: 7 }, (_, i) => ({
+      code: 'ticket-quiet',
+      team: `team-${String(i)}`,
+      ticketId: `t-${String(i)}`,
+      title: `Task ${String(i)}`,
+      minutes: 30 + i,
+    })))
+    render(<TeamHealthBanner t={t} />)
+    const alert = await screen.findByRole('alert')
+    expect(alert.textContent).toContain('The team has 7 problem(s)')
+    expect(alert.textContent).toContain('+2 more problem(s)')
+  })
   it('shows nothing when the teams are healthy', async () => {
     serve([])
     render(<TeamHealthBanner t={t} />)

@@ -28,6 +28,8 @@ export type A2aNetKey =
   | 'team.sentUnverified'
   | 'team.sentQuestion'
   | 'team.remoteHint'
+  | 'team.remoteBadge'
+  | 'team.charCount'
   | 'team.decisions'
   | 'team.decisionsGuide'
   | 'team.noDecisions'
@@ -50,6 +52,7 @@ export type A2aNetKey =
   | 'team.fromSender'
   | 'team.fromStaffing'
   | 'team.healthTitle'
+  | 'team.healthMore'
   | 'team.healthRouter'
   | 'team.healthRouterFailed'
   | 'team.healthHostPackageMismatch'
@@ -143,6 +146,8 @@ export const zh: Record<A2aNetKey, string> = {
   'team.sentUnverified': '未核实：发回这条的不是这项任务的对方',
   'team.sentQuestion': '对方提问：{question}',
   'team.remoteHint': '这支团队在其他实例上：这条消息算当前会话发的，不算你本人。对方要把这个会话列入名单，并开 auto 和对应规则，才会开单。',
+  'team.remoteBadge': '跨实例',
+  'team.charCount': '{used} / {max}',
   'team.decisions': '待决策',
   'team.decisionsGuide': '各团队等你拍板的事，附推荐选项',
   'team.noDecisions': '现在没有等你决定的事。',
@@ -165,6 +170,7 @@ export const zh: Record<A2aNetKey, string> = {
   'team.fromSender': '名单外的需求',
   'team.fromStaffing': '编制变更',
   'team.healthTitle': '团队有 {count} 个问题',
+  'team.healthMore': '另有 {count} 个问题，请打开团队页查看全部',
   'team.healthRouter': '总工会话 {session} 没有加载，也叫不醒（例如已离开网络、会话记录不在了，或日志太大），需求送不到它：让它重新入网，或给团队换一个总工',
   'team.healthRouterFailed': '总工会话 {session} 上一回合失败（{detail}），需求在等它判断；常见原因是模型额度用完或服务中断',
   'team.healthHostPackageMismatch': '全局宿主包 {pkg} 磁盘版本与运行中宿主不一致（{detail}），可能导致 run_code 报 bootstrap protocol mismatch；只读检测不会自动回装，请按回装命令对齐版本',
@@ -271,6 +277,8 @@ export const en: Record<A2aNetKey, string> = {
   'team.sentUnverified': 'Unverified: this came from someone other than the task\'s team',
   'team.sentQuestion': 'The team asks: {question}',
   'team.remoteHint': 'This team is on another instance. The message counts as this session\'s, not yours. That team opens a ticket only if it lists this session and runs auto with a matching rule.',
+  'team.remoteBadge': 'Remote',
+  'team.charCount': '{used} / {max}',
   'team.decisions': 'Decisions',
   'team.decisionsGuide': 'What your teams need you to decide, each with a recommendation',
   'team.noDecisions': 'Nothing is waiting for your decision.',
@@ -293,6 +301,7 @@ export const en: Record<A2aNetKey, string> = {
   'team.fromSender': 'Request from an unlisted sender',
   'team.fromStaffing': 'Staffing change',
   'team.healthTitle': 'The team has {count} problem(s)',
+  'team.healthMore': '+{count} more problem(s) — open the team page to see all',
   'team.healthRouter': 'Router session {session} is not loaded and cannot be woken (for example, it left the network, its log is gone, or its log is too large), so requests cannot reach it. Have it join again, or give the team another router',
   'team.healthRouterFailed': 'Router session {session}\'s last turn failed ({detail}); requests wait for its judgement. A used-up model quota or an outage is the usual cause',
   'team.healthHostPackageMismatch': 'Global host package {pkg} on disk disagrees with the running host ({detail}), which can make run_code fail with bootstrap protocol mismatch; read-only check never auto-reinstalls',

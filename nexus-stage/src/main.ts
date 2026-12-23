@@ -8,7 +8,7 @@
  */
 import { createScopeHintsChip, parseScopeHints, type ScopeHintsChip } from './scope-hints-chip'
 import { createFaultReporter } from './fault'
-import { createWorkbench, type StateBody } from './workbench'
+import { createWorkbench, pressOnce, type StateBody } from './workbench'
 import type { OwnerFace } from './wb-host-pairings'
 import type { SaState } from './wb-superagent'
 import { decisionLink } from './wb-decisions'
@@ -68,31 +68,44 @@ if (CONTROL_KEY === '') {
     if (res.status !== 401) return
     const gate = document.createElement('div')
     gate.className = 'nexus-keygate'
-    gate.style.cssText = 'position:fixed;inset:0;display:flex;align-items:center;justify-content:center;flex-direction:column;gap:10px;background:#fff;z-index:9999;font:14px/1.5 system-ui,sans-serif;color:#000'
+    gate.setAttribute('role', 'dialog')
+    gate.setAttribute('aria-modal', 'true')
+    gate.setAttribute('aria-label', '控制密钥验证')
+    const card = document.createElement('div')
+    card.className = 'nexus-keygate-card'
     const label = document.createElement('div')
+    label.className = 'nexus-keygate-title'
     label.textContent = '此面板经远程面打开（密钥不随页面下发）——输入控制密钥'
     const input = document.createElement('input')
+    input.className = 'wb-search nexus-keygate-input'
     input.type = 'password'
     input.placeholder = 'X-API-Key'
     input.setAttribute('aria-label', '控制密钥')
     const submit = document.createElement('button')
+    submit.className = 'wb-btn wb-btn-primary nexus-keygate-submit'
     submit.type = 'button'
     submit.textContent = '进入面板'
     const err = document.createElement('div')
-    err.style.color = '#b00'
+    err.className = 'nexus-keygate-err'
+    err.setAttribute('role', 'alert')
     const tryKey = (): void => {
       const v = input.value.trim()
       if (v === '') return
       void fetch('/__dsh_a2a/owner-settings', { headers: { 'X-API-Key': v } }).then(r => {
-        if (r.status === 401) { err.textContent = '密钥不对，再试一次'; return }
+        if (r.status === 401) { err.textContent = '密钥不对，再试一次'; input.focus(); input.select(); return }
         try { window.sessionStorage.setItem('dsh_a2a_key', v) } catch { /* blocked site data: keep in-page */ }
         window.location.reload()
       })
     }
     submit.addEventListener('click', tryKey)
+    input.addEventListener('input', () => { err.textContent = '' })
     input.addEventListener('keydown', ev => { if (ev.key === 'Enter') tryKey() })
-    gate.append(label, input, submit, err)
+    pressOnce(gate)
+    card.append(label, input, submit, err)
+    gate.append(card)
     document.body.appendChild(gate)
+    app.inert = true // what lies behind it takes no Tab; the right key loads the page anew
+    input.focus()
   })
 }
 
@@ -427,8 +440,18 @@ const bench = createWorkbench({
       return false
     }
   },
-  copy(text) {
-    void navigator.clipboard?.writeText(text).catch(() => {})
+  async copy(text) {
+    try { await navigator.clipboard.writeText(text); return true } catch { /* the older way below */ }
+    // A page opened over plain http, other than on localhost, has no clipboard interface: there a selected field is copied.
+    const at = document.activeElement, field = document.createElement('textarea')
+    field.value = text
+    field.style.cssText = 'position:fixed;opacity:0'
+    document.body.append(field)
+    field.select()
+    const done = document.execCommand('copy')
+    field.remove()
+    if (at instanceof HTMLElement) at.focus()
+    return done
   },
   // 0.6.10: the ↗ jump affordances (0.6.7 L1 broadcast / 0.6.8 L2 deep
   // link) are REMOVED by ruling — 禁止任何跳转，全部使用响应式布局.

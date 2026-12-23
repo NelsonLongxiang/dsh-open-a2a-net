@@ -10,6 +10,7 @@ import type { CanvasAction } from './canvas-ops'
 import type { RemoteTeamRow } from './federation'
 import type { PlanningSession, PlanningTeam } from './planning-types'
 import type { WorldModel } from './world'
+import { place, placeUnder } from './planning-menus'
 import { makeSessionDraggable } from './session-drag'
 import { asleep, sleepLine, type SleepFacts } from './sleep'
 
@@ -87,6 +88,13 @@ export function createNodeList(d: NodeListDeps): PlanningNodeList {
     hostSelector = null
     renderedFacts = ''
   }
+  const onEscape = (ev: Event): void => {
+    if ((ev as KeyboardEvent).key !== 'Escape' || nodePanel === null) return
+    ev.preventDefault()
+    ev.stopPropagation()
+    closeNodePanel()
+    nodesBtn.focus()
+  }
   function toggleNodePanel(): void {
     if (nodePanel !== null) { closeNodePanel(); return }
     const el = document.createElement('div')
@@ -95,17 +103,9 @@ export function createNodeList(d: NodeListDeps): PlanningNodeList {
     el.setAttribute('aria-label', '节点清单')
     nodePanel = el
     root.appendChild(el)
-    const rect = nodesBtn.getBoundingClientRect()
-    el.style.left = `${String(Math.min(rect.left, window.innerWidth - 340))}px`
-    el.style.top = `${String(Math.max(8, rect.top - 320))}px`
-    el.addEventListener('keydown', (ev) => {
-      if ((ev as KeyboardEvent).key === 'Escape') {
-        ev.stopPropagation()
-        closeNodePanel()
-        nodesBtn.focus()
-      }
-    })
+    el.addEventListener('keydown', onEscape)
     renderNodePanel()
+    placeUnder(el, nodesBtn)
   }
 
   /** Rebuild the panel's host selector + body from the latest poll facts. */
@@ -215,8 +215,7 @@ export function createNodeList(d: NodeListDeps): PlanningNodeList {
     refreshChoices()
     root.appendChild(el)
     const rect = anchor.getBoundingClientRect()
-    el.style.left = `${String(Math.min(rect.right + 4, window.innerWidth - 180))}px`
-    el.style.top = `${String(Math.max(8, rect.top - 60))}px`
+    place(el, rect.right + 4, rect.top)
     el.addEventListener('keydown', (ev) => {
       if ((ev as KeyboardEvent).key === 'Escape') { ev.stopPropagation(); closeNodeJoinMenu(); anchor.focus() }
     })

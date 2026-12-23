@@ -46,6 +46,7 @@ describe('the group', () => {
     expect(cards.map(card => (card as HTMLElement).dataset.command)).toEqual(['decisions', 'teams'])
     expect(cards[0]!.textContent).toBe(`at 10:02 · seat:session-aaaa1111 · decisions → tk-1 · 参数摘要 01234567`)
     expect(cards[1]!.textContent).toBe(`at 10:01 · seat:session-aaaa1111 · teams · 参数摘要 01234567`)
+    expect([...cards[0]!.querySelectorAll<HTMLElement>('[title]')].map(part => part.title)).toEqual(['2026-12-10T10:02:00.000Z', DIGEST])
     expect(group.count()).toBe(2)
     expect(group.root.textContent).toContain('参数本身不保存')
   })

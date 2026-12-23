@@ -59,6 +59,9 @@
 }
 
 .title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   font-size: 13px;
   font-weight: 600;
 }
@@ -170,6 +173,12 @@
 }
 
 .activityRow[data-jump='true']:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+.activityRow[data-jump='true']:focus-visible {
+  outline: 2px solid var(--dsw-alias-state-business-primary);
+  outline-offset: -1px;
   background: var(--dsw-alias-interactive-bg-hover);
 }
 

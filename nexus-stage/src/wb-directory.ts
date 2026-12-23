@@ -44,6 +44,8 @@ export interface DirectoryContext {
   readonly now: number
   openChat(target: ChatTarget): void
   selectCanvas(row: CanvasTeamRow): void
+  /** Shows everything again: no search text, no filter. */
+  resetFilter(): void
 }
 
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, className?: string): HTMLElementTagNameMap[K] {
@@ -234,7 +236,18 @@ export function renderDirectory(box: HTMLElement, ctx: DirectoryContext): string
   }
 
   if (sessions.length + canvases.length + remote.length + logs.length === 0) {
-    const empty = el('div', 'wb-dir-empty'); empty.textContent = filtering ? '无匹配条目' : '目录为空'; place(box, empty)
+    let empty = box.querySelector<HTMLElement>(':scope > .wb-dir-empty')
+    if (empty === null) {
+      empty = el('div', 'wb-dir-empty')
+      const reset = el('button', 'wb-btn wb-dir-reset')
+      reset.type = 'button'
+      reset.textContent = '清空筛选'
+      reset.addEventListener('click', () => ctx.resetFilter())
+      empty.append(el('span'), reset)
+    }
+    text(empty.querySelector('span')!, filtering ? '无匹配条目' : '目录为空')
+    empty.querySelector('button')!.hidden = !filtering
+    place(box, empty)
   }
   for (const [parent, keep] of wanted) for (const node of Array.from(parent.childNodes)) if (!keep.has(node)) node.remove()
   const allSessions = state.sessions ?? []

@@ -472,16 +472,21 @@ export function createHostPairingsPanel(deps: HostPairingsDeps): HostPairingsPan
   const inviteInput = el('input', 'wb-sa-input wb-host-pair-invite-input')
   inviteInput.type = 'password'
   inviteInput.autocomplete = 'one-time-code'
+  inviteInput.setAttribute('aria-label', '对端一次性邀请')
   inviteInput.placeholder = '粘贴对端属主给的一次性邀请（整段；读取后从输入框清掉，不显示在页面上）'
+  inviteInput.addEventListener('keydown', ev => { if (ev.key === 'Enter') { ev.preventDefault(); readInviteBtn.click() } })
   const readInviteBtn = el('button', 'wb-btn', '读取对端邀请')
   readInviteBtn.type = 'button'
   const peerInviteLine = el('div', 'wb-host-pair-meta wb-host-pair-propose-invite')
   const routeSelect = el('select', 'wb-sa-select wb-host-pair-route')
+  routeSelect.setAttribute('aria-label', '配对路线')
   const offerBox = el('div', 'wb-host-pair-propose-offer')
   const relayFields = el('div', 'wb-host-pair-propose-relay')
   const proposeBasis = el('select', 'wb-sa-select wb-host-pair-basis')
+  proposeBasis.setAttribute('aria-label', '邀请核对依据')
   proposeBasis.append(optionOf('peer-host-ui', '邀请是在对端本机界面上拿到的'), optionOf('offline', '邀请是线下从对端属主拿到的'))
   const proposeNote = el('input', 'wb-sa-input wb-host-pair-note')
+  proposeNote.setAttribute('aria-label', '依据细节')
   proposeNote.placeholder = '依据细节（可选，如在对端本机界面、何时；不写邀请码）'
   proposeNote.maxLength = 200
   relayFields.append(proposeBasis, proposeNote)
@@ -514,6 +519,8 @@ export function createHostPairingsPanel(deps: HostPairingsDeps): HostPairingsPan
     el('div', 'wb-sa-hint', '两台主机互相连不上、又都与本机配对时，在这里批准，请求就由本机转发。批准后两台再配对：一台生成邀请码，另一台提出时选「经中继」。到期就停。'),
     relayList, relayForm)
   const statusLine = el('div', 'wb-sa-status')
+  statusLine.setAttribute('role', 'status')
+  statusLine.setAttribute('aria-live', 'polite')
   root.append(head, hint, ownBox, switchBox, inviteBar, inviteOut, proposeSection, pendingSection, pairedSection, relaySection, statusLine)
 
   const now = deps.now ?? (() => Date.now())
@@ -784,14 +791,17 @@ export function createHostPairingsPanel(deps: HostPairingsDeps): HostPairingsPan
           el('div', 'wb-host-pair-offer', `中继配对：${relay.pairId} · 对端到本机：${grantText(relay.grant)} · 本机到对端：${grantText(relay.back)} · 中继认得的对端地址：${relay.sourceUrl}`),
         )
         const basis = el('select', 'wb-sa-select wb-host-pair-basis')
+        basis.setAttribute('aria-label', '中继核对依据')
         basis.append(optionOf('peer-host-ui', '在对端本机界面核对'), optionOf('offline', '线下与对端属主核对'))
         const fingerprint = el('input', 'wb-sa-input wb-host-pair-fp-input')
+        fingerprint.setAttribute('aria-label', '对端完整 64 位指纹')
         fingerprint.placeholder = '对端完整指纹（64 位十六进制，从对端本机或线下得到）'
         const addressLabel = el('label', 'wb-host-pair-address')
         const address = document.createElement('input')
         address.type = 'checkbox'
         addressLabel.append(address, document.createTextNode(`已独立核对对端地址：${origin}`))
         const note = el('input', 'wb-sa-input wb-host-pair-note')
+        note.setAttribute('aria-label', '核对依据细节')
         note.placeholder = '依据细节（可选，如在对端本机界面、何时；不写邀请码）'
         actions.append(basis, fingerprint, addressLabel, note)
         relayedAccept = () => {

@@ -74,7 +74,7 @@ describe('#838 S2e-2: host-pairings panel wired into workbench 主机 tab', () =
       now: () => NOW,
       abandon: async () => true,
       canvasOp: async () => true,
-      copy: () => {},
+      copy: async () => true,
     })
     v.update(BASE_STATE)
     expect(v.root.querySelector('.wb-host-pairings')).toBeNull()
@@ -95,7 +95,7 @@ describe('#838 S2e-2: host-pairings panel wired into workbench 主机 tab', () =
       now: () => NOW,
       abandon: async () => true,
       canvasOp: async () => true,
-      copy: () => {},
+      copy: async () => true,
       board: { root: document.createElement('div'), activate: () => {}, deactivate: () => {}, available: () => true },
       hostPairings,
     })
@@ -147,7 +147,7 @@ describe('#838 S2e-2: host-pairings panel wired into workbench 主机 tab', () =
       now: () => NOW,
       abandon: async () => true,
       canvasOp: async () => true,
-      copy: () => {},
+      copy: async () => true,
       hostPairings: { read, act, copy: async text => { copied.push(text) }, now: () => NOW },
     })
     v.update(BASE_STATE)
@@ -176,6 +176,30 @@ describe('#838 S2e-2: host-pairings panel wired into workbench 主机 tab', () =
       expires: NOW + 900_000,
     })
     expect(v.root.innerHTML).not.toContain(inviteNonce)
+    v.dispose()
+  })
+
+  it('an invite read with Enter is still there when the key is held down', async () => {
+    const v = createWorkbench({
+      now: () => NOW,
+      abandon: async () => true,
+      canvasOp: async () => true,
+      copy: async () => true,
+      hostPairings: { read: async () => ({ status: 200, body: pairPayload() }), act: async () => ({ status: 200, body: { ok: true } }), now: () => NOW },
+    })
+    document.body.appendChild(v.root)
+    v.update(BASE_STATE)
+    await v.refreshHostPairings()
+    const box = v.root.querySelector<HTMLInputElement>('.wb-host-pair-invite-input')!
+    const said = (): string => v.root.querySelector('.wb-host-pairings .wb-sa-status')!.textContent!
+    const enter = (repeat: boolean): void => { box.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', repeat, bubbles: true, cancelable: true })) }
+    box.value = JSON.stringify({ v: 1, nonce: 'n'.repeat(24), fingerprint: FP_PEER, addresses: ['https://peer-b.lan:3082'], expires: NOW + 900_000 })
+    enter(false)
+    const read = said()
+    expect(read).not.toBe('')
+    expect(read).not.toContain('读不出')
+    enter(true) // the box is empty by now
+    expect(said()).toBe(read)
     v.dispose()
   })
 })

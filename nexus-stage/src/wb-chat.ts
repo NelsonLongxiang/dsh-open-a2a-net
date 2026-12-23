@@ -107,11 +107,15 @@ function targetKey(t: ChatTarget): string {
   return t.kind === 'remote' ? `remote:${t.team}` : `${t.kind}:${t.id}`
 }
 
+let chatInfoSeq = 0
+
 export function createChatDrawer(deps: ChatDrawerDeps): ChatDrawer {
   let target: ChatTarget | null = null
   let last: StateBody | null = null
   let focusPending = false
   let infoOpen = false
+  /** Where the shown conversation was opened from: closing it gives the focus back there. */
+  let opener: HTMLElement | null = null
   /** Transcript per key, kept across open/close; refresh forces one re-read. */
   const transcripts = new Map<string, Transcript>()
   /** Reading position per transcript key (restored on reopen). */
@@ -140,12 +144,24 @@ export function createChatDrawer(deps: ChatDrawerDeps): ChatDrawer {
   const sub = el('span', 'wb-chat-sub')
   titles.append(title, sub)
   const refresh = iconButton('刷新对话', '↻', 'wb-chat-refresh')
+  const infoId = `wb-chat-info-${String(++chatInfoSeq)}`
   const infoBtn = iconButton('会话详情', 'ⓘ', 'wb-chat-info-btn')
   infoBtn.setAttribute('aria-expanded', 'false')
+  infoBtn.setAttribute('aria-controls', infoId)
   const closeBtn = iconButton('关闭对话', '✕', 'wb-chat-close')
   head.append(back, dot, titles, refresh, infoBtn, closeBtn)
   const info = el('div', 'wb-chat-info')
+  info.id = infoId
   info.hidden = true
+  /** Whether what is shown is being read right now. */
+  const reading = (): boolean => {
+    if (target === null) return false
+    if (target.kind === 'peer' && target.picked === undefined) { const key = `peer:${target.url ?? ''}`; return peerLists.has(key) && peerLists.get(key) === undefined }
+    const key = transcriptKey(target)
+    return key !== undefined && transcripts.has(key) && transcripts.get(key) === undefined
+  }
+  /** The button is not disabled meanwhile: that would take the focus from it. */
+  const showReading = (): void => { refresh.setAttribute('aria-busy', String(reading())) }
   const thread = el('div', 'wb-chat-thread')
   thread.setAttribute('role', 'log')
   thread.setAttribute('aria-live', 'polite')
@@ -163,11 +179,12 @@ export function createChatDrawer(deps: ChatDrawerDeps): ChatDrawer {
     paintFace()
   })
   refresh.addEventListener('click', () => {
-    if (target === null) return
+    if (target === null || reading()) return
     const key = transcriptKey(target)
     if (key !== undefined) transcripts.delete(key)
     if (target.kind === 'peer' && target.picked === undefined && target.url !== undefined) peerLists.delete(`peer:${target.url}`)
     paintThread(true)
+    showReading()
   })
   infoBtn.addEventListener('click', () => {
     infoOpen = !infoOpen
@@ -184,7 +201,7 @@ export function createChatDrawer(deps: ChatDrawerDeps): ChatDrawer {
   // Escape from another surface's text field or the planning board's own
   // deselect gesture.
   document.addEventListener('keydown', ev => {
-    if (ev.key !== 'Escape' || !root.classList.contains('is-open')) return
+    if (ev.key !== 'Escape' || ev.defaultPrevented || ev.isComposing || !root.isConnected || !root.classList.contains('is-open')) return
     const t = ev.target
     if (!(t instanceof HTMLElement)) return
     if (!root.contains(t)) {
@@ -192,6 +209,7 @@ export function createChatDrawer(deps: ChatDrawerDeps): ChatDrawer {
       const onBoard = t.closest('.wb-stage-board') !== null
       if (typingElsewhere || onBoard) return
     }
+    ev.preventDefault() // one Escape closes one thing: the card behind it stays
     close()
   })
 
@@ -351,7 +369,7 @@ export function createChatDrawer(deps: ChatDrawerDeps): ChatDrawer {
         const result = { ok: false, error: error instanceof Error ? error.message : String(error) }
         peerLists.set(key, result)
         if (target?.kind === 'peer' && target.url === url && target.picked === undefined) paintPeerList(url, result)
-      })
+      }).finally(showReading)
       return
     }
     const key = transcriptKey(t)
@@ -385,7 +403,7 @@ export function createChatDrawer(deps: ChatDrawerDeps): ChatDrawer {
       const result = { ok: false, error: error instanceof Error ? error.message : String(error) }
       transcripts.set(key, result)
       if (target !== null && transcriptKey(target) === key) paintLog(result)
-    })
+    }).finally(showReading)
   }
 
   // ── outgoing: this page's sends + the ledger's open rows for the same team ──
@@ -576,7 +594,7 @@ export function createChatDrawer(deps: ChatDrawerDeps): ChatDrawer {
       if (ev.key !== 'Enter' || ev.shiftKey || ev.ctrlKey || ev.altKey || ev.metaKey) return
       if (ev.isComposing) return
       ev.preventDefault()
-      form.requestSubmit()
+      if (!ev.repeat) form.requestSubmit() // held down it sends once, also when it is refused
     })
     form.addEventListener('submit', ev => {
       ev.preventDefault()
@@ -645,21 +663,28 @@ export function createChatDrawer(deps: ChatDrawerDeps): ChatDrawer {
     paintHead()
     paintInfo()
     paintThread()
+    showReading()
     paintFoot()
   }
 
   // ── surface ──
   function open(t: ChatTarget): void {
     const same = target !== null && targetKey(target) === targetKey(t)
+    const at = document.activeElement
+    if (at instanceof HTMLElement && !root.contains(at)) opener = at
     target = t
     if (!same) focusPending = true
+    root.classList.add('is-open') // first: nothing in a closed drawer takes the focus (workbench.css)
     paintFace()
-    root.classList.add('is-open')
   }
 
   function close(): void {
     target = null
     root.classList.remove('is-open')
+    const at = document.activeElement
+    if (!(at instanceof HTMLElement) || !root.contains(at)) return
+    at.blur() // what is typed next must not go into a field nobody sees
+    opener?.focus({ preventScroll: true })
   }
 
   function update(state: StateBody | null): void {

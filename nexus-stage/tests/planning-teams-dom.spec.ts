@@ -294,7 +294,10 @@ describe('context menu', () => {
     const join = Array.from(v.root.querySelectorAll<HTMLButtonElement>('[role=menuitem]'))
       .find(b => b.textContent!.includes('加入团队'))!
     join.click() // drill down (the root close consumed the anchor)
-    v.seam.key(key({ key: 'Escape', target: v.root })) // close from the drilled level
+    v.seam.key(key({ key: 'Escape', target: v.root })) // back to the first level
+    expect(v.root.querySelector('.p-menu')!.textContent).toContain('置顶路由')
+    v.seam.key(key({ key: 'Escape', target: v.root })) // and out
+    expect(v.root.querySelector('.p-menu')).toBeNull()
     expect(document.activeElement).toBe(a) // re-seeded anchor: canvas stays keyboard-alive
   })
 

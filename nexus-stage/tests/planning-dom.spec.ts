@@ -54,6 +54,18 @@ describe('planning view DOM', () => {
     expect(onDirty).toHaveBeenCalledTimes(1)
   })
 
+  it('a press on the board leaves its search box: the list shuts, what was typed stays', () => {
+    const { v } = view()
+    v.reconcile({ sessions, teams, peerCount: 0 })
+    const box = v.root.querySelector<HTMLInputElement>('.p-search-input')!, list = v.root.querySelector<HTMLElement>('.p-search-list')!
+    box.focus()
+    box.value = 'scout'
+    box.dispatchEvent(new Event('input'))
+    expect(list.style.display).toBe('block')
+    v.seam.pointerDown(ptr({ target: v.root, clientX: 5, clientY: 5 }))
+    expect([list.style.display, box.value]).toEqual(['none', 'scout'])
+  })
+
   it('a clean click picks the node (0.6.13); shift-click and drag do not', () => {
     const { v, onNodePick } = view()
     v.reconcile({ sessions, teams, peerCount: 0 })

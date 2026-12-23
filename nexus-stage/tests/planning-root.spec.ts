@@ -1,6 +1,7 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { buildChildChip, childChipTitle, childStateText, dropRefusal, inFlightLine } from '../src/planning-root.ts'
 import { chipDroppedOutside, dragPreviewText, dropAllowed } from '../src/planning-root-drop.ts'
+import { createPlanningView } from '../src/planning-view.ts'
 import type { RootChildRow } from '../src/world.ts'
 
 const child = (over: Partial<RootChildRow> = {}): RootChildRow => ({ ref: 'dsh/canvas/docs@a1b2c3d4', label: '子团队 docs（z@a1b2c3d4）', slots: 3, open: 0, state: 'ready', ...over })
@@ -23,6 +24,37 @@ describe('planning-root: chips, badges, edges', () => {
     expect(chip.textContent).not.toMatch(/</)
     // double-click does nothing until focusing the child frame lands (review F2): no meaningless write
     expect(chip.querySelector('button')).toBeNull()
+  })
+  it('a chip is reached and opened by keyboard as by a press', () => {
+    let opened = 0
+    const label = buildChildChip(document, child(), () => { opened++ }).querySelector<HTMLElement>('.planning-root-chip-label')!
+    expect(label.tabIndex).toBe(0)
+    const handled = (key: string): boolean => !label.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }))
+    expect([handled('Enter'), handled(' '), handled('Tab')]).toEqual([true, true, false])
+    expect(opened).toBe(2)
+  })
+  it('a chip whose words are the same is left as it is by the next poll', () => {
+    const v = createPlanningView({ onDirty: vi.fn(), onLampClick: vi.fn(), onCanvasAction: vi.fn(async () => true), viewSize: () => ({ w: 1200, h: 800 }) })
+    const words = (open: number): ChildNode => {
+      v.reconcile({ sessions: [{ id: 'r', label: 'r', team: 'dsh/11111111', joined: true, live: true }], teams: [{ name: 'root', team: 'dsh/canvas/root', members: [{ id: 'r' }], root: true, children: [child({ open })] }], peerCount: 0 })
+      return v.root.querySelector('.planning-root-chip-label')!.firstChild!
+    }
+    const first = words(0)
+    expect(words(0)).toBe(first)
+    expect(words(1).textContent).toContain('1/3')
+    v.destroy()
+  })
+  it('a press on a chip is the chip\'s: with the pointer taken by the board, its click never came', () => {
+    const v = createPlanningView({ onDirty: vi.fn(), onLampClick: vi.fn(), onCanvasAction: vi.fn(async () => true), viewSize: () => ({ w: 1200, h: 800 }) })
+    v.reconcile({ sessions: [{ id: 'r', label: 'r', team: 'dsh/11111111', joined: true, live: true }], teams: [{ name: 'root', team: 'dsh/canvas/root', members: [{ id: 'r' }], root: true, children: [child()] }], peerCount: 0 })
+    const taken = v.root.setPointerCapture = vi.fn()
+    const press = (on: string, button = 0): boolean => !v.root.querySelector(on)!.dispatchEvent(new MouseEvent('pointerdown', { button, bubbles: true, cancelable: true }))
+    expect([press('.planning-root-chip-label'), taken.mock.calls.length]).toEqual([false, 0])
+    expect([press('.p-frame-head'), taken.mock.calls.length]).toEqual([true, 1])
+    expect([press('.planning-root-chip-label', 2), taken.mock.calls.length]).toEqual([true, 2]) // the right button moves the board from anywhere
+    v.root.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true }))
+    expect([press('.planning-root-chip-label'), taken.mock.calls.length]).toEqual([true, 3]) // and so does the left one with the space bar held
+    v.destroy()
   })
 })
 
