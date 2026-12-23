@@ -60,8 +60,8 @@ describe('#282 S1 admin refusals carry one next step', () => {
     for (const code of CODES) expect(adminRefusalNext(code)).not.toMatch(/dshod_|\/Users\/|C:\\/)
   })
 
-  it('join of a session that is not live: 404, same error text (this reply never had ok)', async () => {
-    expect(await mount().call('/__dsh_a2a/join', { id: 'session-none' })).toEqual({ status: 404, body: { code: 'join-session', error: 'no live session with that id', next: adminRefusalNext('join-session') } })
+  it('join of an id no session of this host has: 404 (this reply never had ok)', async () => {
+    expect(await mount().call('/__dsh_a2a/join', { id: 'session-none' })).toEqual({ status: 404, body: { code: 'join-session', error: 'no session with that id on this host', next: adminRefusalNext('join-session') } })
   })
 
   it('join that cannot persist joined.json: 503 join-failed and sessionNodes does not mount the node', async () => {

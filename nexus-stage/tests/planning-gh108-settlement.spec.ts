@@ -24,7 +24,7 @@ describe('gh108 team settlement owns layout correction', () => {
   it('a slow optimistic-layout POST is followed by a rollback correction, not adopted back', async () => {
     let settle!: (ok: boolean) => void; let response!: (reply: {ok: boolean; layout: unknown}) => void
     const sent: LayoutDoc[] = []; const timers: Array<() => void> = []
-    const v = createPlanningView({ onDirty: () => loop.markDirty(), onLampClick() {}, onCanvasAction: () => new Promise<boolean>(ok => { settle = ok }) })
+    const v = createPlanningView({ onDirty: () => loop.markDirty(), onLampClick() {}, unloadedSessions: async () => [], onCanvasAction: () => new Promise<boolean>(ok => { settle = ok }) })
     const loop = createSaveLoop({ snapshot: () => v.snapshotDoc(), send: async doc => {
       sent.push(doc as LayoutDoc)
       return sent.length === 1 ? new Promise(resolve => { response = resolve }) : { ok: true, layout: doc }
@@ -47,7 +47,7 @@ describe('gh108 team settlement owns layout correction', () => {
   it.each(['refuse', 'throw'] as const)('failed create (%s) schedules a correcting save and cannot reuse orphan geometry', async mode => {
     let resolve!: (ok: boolean) => void; let reject!: () => void
     const dirty = vi.fn()
-    const v = createPlanningView({ onDirty: dirty, onLampClick() {}, onCanvasAction: () => new Promise<boolean>((ok, fail) => { resolve = ok; reject = () => fail(new Error('down')) }) })
+    const v = createPlanningView({ onDirty: dirty, onLampClick() {}, unloadedSessions: async () => [], onCanvasAction: () => new Promise<boolean>((ok, fail) => { resolve = ok; reject = () => fail(new Error('down')) }) })
     document.body.append(v.root); v.adoptExternalLayout(saved); v.reconcile(empty); create(v)
     // Simulate geometry which escaped in an earlier layout save/adoption.
     v.adoptExternalLayout(saved)
@@ -63,7 +63,7 @@ describe('gh108 team settlement owns layout correction', () => {
   })
   it('successful dissolve saves frame removal and a same-name team derives a new rect', async () => {
     const dirty = vi.fn()
-    const v = createPlanningView({ onDirty: dirty, onLampClick() {}, onCanvasAction: async () => true })
+    const v = createPlanningView({ onDirty: dirty, onLampClick() {}, unloadedSessions: async () => [], onCanvasAction: async () => true })
     document.body.append(v.root); v.adoptExternalLayout(saved); v.reconcile({ ...empty, teams: [team] })
     const head = v.root.querySelector<HTMLElement>('.p-frame-head[data-frame="新队"]')!
     head.focus(); v.seam.key({ key: 'Delete', target: head, preventDefault() {} }); await micro()
@@ -76,7 +76,7 @@ describe('gh108 team settlement owns layout correction', () => {
   })
   it('refused dissolve restores its rect and schedules correction rather than discarding saved geometry', async () => {
     const dirty = vi.fn()
-    const v = createPlanningView({ onDirty: dirty, onLampClick() {}, onCanvasAction: async () => false })
+    const v = createPlanningView({ onDirty: dirty, onLampClick() {}, unloadedSessions: async () => [], onCanvasAction: async () => false })
     document.body.append(v.root); v.adoptExternalLayout(saved); v.reconcile({ ...empty, teams: [team] })
     const before = (v.snapshotDoc() as LayoutDoc).frames['新队']
     const head = v.root.querySelector<HTMLElement>('.p-frame-head[data-frame="新队"]')!

@@ -23,7 +23,10 @@ export type Gesture =
 export interface PlanningSession extends SessionLite {
   /** #650: the agent preset a live local session runs (the state's `preset`; absent when unknown). */
   preset?: string
+  workspace?: string
 }
+/** A session of this host that is not loaded. */
+export type UnloadedSession = Pick<PlanningSession, 'id' | 'label' | 'name' | 'workspace'>
 export interface PlanningTeam extends TeamLite {
   root?: boolean; children?: ReadonlyArray<import('./world.ts').RootChildRow>
   /** #650: the team's canvas address `<zone>/canvas/<name>@<fp8>` (the form add-team takes); never derived from the frame name. */
@@ -83,6 +86,8 @@ export interface PlanningDeps {
    * false) — the channel must not leave the team's guard pinned.
    */
   onCanvasAction(a: CanvasAction): Promise<boolean>
+  /** This host's sessions that are not loaded: the poll carries of them only those in the network. */
+  unloadedSessions(): Promise<ReadonlyArray<UnloadedSession>>
   /** A plain (non-shift, no-drag) left click selected exactly one node
    * (0.6.13): the host may open the reading face (chat drawer) for it.
    * Selection itself is already applied — this is a notification, not a

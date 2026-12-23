@@ -23,7 +23,7 @@ const submit = (form: HTMLFormElement) => form.dispatchEvent(new Event('submit',
 const tick = async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve() }
 function board() {
  const actions: any[] = []
- const v = createPlanningView({ onDirty() {}, onLampClick() {}, onCanvasAction: async a => { actions.push(a); return false }, viewSize: () => ({ w: 1000, h: 800 }) })
+ const v = createPlanningView({ onDirty() {}, onLampClick() {}, unloadedSessions: async () => [], onCanvasAction: async a => { actions.push(a); return false }, viewSize: () => ({ w: 1000, h: 800 }) })
  document.body.appendChild(v.root); owned.push(() => v.destroy())
  const input = { sessions: [session], teams: [team], peerCount: 0 }
  v.reconcile(input)

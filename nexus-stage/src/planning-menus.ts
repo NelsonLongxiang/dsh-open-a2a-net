@@ -1,5 +1,5 @@
 /**
- * The planning board's popovers: the 建队 name dialog (focus-trapped modal),
+ * The planning board's popovers: the 建队 dialog (focus-trapped modal: a name and the sessions to tick),
  * the node / frame-head context menu (single-level drill-down, full
  * keyboard parity) and the 未入网 dropdown on the toolbar. Split out of
  * planning-view (which keeps gestures, rendering and reconcile); the view
@@ -8,7 +8,7 @@
  * @module nexus-stage/planning-menus
  */
 import { reorderOps, type CanvasAction } from './canvas-ops'
-import type { PlanningSession, PlanningTeam } from './planning-types'
+import type { PlanningSession, PlanningTeam, UnloadedSession } from './planning-types'
 import type { WorldModel } from './world'
 
 export type MenuTarget = { kind: 'node'; id: string } | { kind: 'frame'; name: string }
@@ -22,7 +22,14 @@ export interface MenusDeps {
   readonly model: WorldModel
   /** Canvas teams from the latest poll. */
   teams(): ReadonlyArray<PlanningTeam>
-  joined(id: string): boolean
+  /** This host's sessions from the latest poll, those not in the network included. */
+  sessions(): ReadonlyArray<PlanningSession>
+  /** This host's sessions that are not loaded. */
+  unloaded(): Promise<ReadonlyArray<UnloadedSession>>
+  /** Let a session into the network, loaded or not; whether the host did. */
+  join(session: UnloadedSession): Promise<boolean>
+  /** Whether the frame of that name is a team of another host. */
+  isMirror(frame: string): boolean
   /** superagent-root-team S3: whether the frame's team is marked a root (for 设为/取消 root). */
   isRoot(frame: string): boolean
   /** The card or frame-head element a menu re-focuses on close. */
@@ -51,7 +58,7 @@ export interface PlanningMenus {
 export function createPlanningMenus(d: MenusDeps): PlanningMenus {
   const { root, netBtn, signal, model } = d
 
-  // ── 建队：selection → 命名对话框 → create-team ──
+  // ── 建队：what is selected, ticked in a dialog with this host's other sessions → create-team ──
   function selectedByY(): string[] {
     return model
       .selectedIds()
@@ -64,15 +71,11 @@ export function createPlanningMenus(d: MenusDeps): PlanningMenus {
     if (dialog !== null) return
     // gh#20 W-B: a mixed local+remote selection composes a cross-host team —
     // peers ride their zone/id8 handle at the server boundary. A peer
-    // without a handle yet (no remote team rows) cannot join; drop it and
-    // let the ≥2 floor judge the rest.
-    const ids = selectedByY().filter(id => {
+    // without a handle yet (no remote team rows) cannot join: it is left out.
+    openNameDialog(selectedByY().filter(id => {
       const node = model.getNode(id)
-      if (node === undefined) return false
-      return node.remote !== true || (node.remoteHandle !== undefined && node.remoteHandle !== '')
-    })
-    if (ids.length < 2) { d.notice('info', '框选至少 2 个会话节点'); return }
-    openNameDialog(ids)
+      return node !== undefined && (node.remote !== true || (node.remoteHandle !== undefined && node.remoteHandle !== ''))
+    }))
   }
 
   let dialog: {
@@ -91,34 +94,68 @@ export function createPlanningMenus(d: MenusDeps): PlanningMenus {
     const title = document.createElement('div')
     title.id = 'p-dialog-title'
     title.className = 'p-dialog-title'
-    title.textContent = `组建团队（${ids.length} 个节点，自上而下即优先级）`
-    // Roster creation is retired: this dialog has no hidden second kind.
-    const kindGroup = document.createElement('div')
-    kindGroup.className = 'p-dialog-kind'
-    kindGroup.setAttribute('role', 'radiogroup')
-    kindGroup.setAttribute('aria-label', '团队类型')
-    const kindHint = document.createElement('div')
-    kindHint.className = 'p-dialog-hint'
-    kindHint.textContent = 'canvas 队：画布上的协作组，可以加入远端成员。'
-    const canvasKind = document.createElement('button')
-    canvasKind.type = 'button'
-    canvasKind.dataset.kind = 'canvas'
-    canvasKind.setAttribute('role', 'radio')
-    canvasKind.setAttribute('aria-checked', 'true')
-    canvasKind.tabIndex = 0
-    canvasKind.textContent = 'canvas 队'
-    kindGroup.appendChild(canvasKind)
-    // A one-option radiogroup keeps all four arrow keys on its only checked option.
-    kindGroup.addEventListener('keydown', (ev) => {
-      const e = ev as KeyboardEvent
-      if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(e.key)) return
-      e.preventDefault()
-      canvasKind.focus()
-    })
+    title.textContent = '组建团队'
     const input = document.createElement('input')
     input.className = 'p-dialog-input'
     input.maxLength = 40
     input.setAttribute('aria-label', '团队名')
+    input.placeholder = '团队名'
+    const hint = document.createElement('div')
+    hint.className = 'p-dialog-hint'
+    hint.textContent = '勾上要进队的会话。活先给本机排在上面的，别的主机的在最后；还没入网的会一起入网。'
+    const find = document.createElement('input')
+    find.type = 'search'
+    find.className = 'p-dialog-input'
+    find.setAttribute('aria-label', '找会话')
+    find.placeholder = '按名字或目录找会话'
+    const list = document.createElement('div')
+    list.className = 'p-dialog-list'
+    list.setAttribute('role', 'group')
+    list.setAttribute('aria-label', '进队的会话')
+    // First what was picked on the board or in the node list, then this host's other sessions: free ones, those outside the network, those with a team.
+    const teamsOf = (id: string): number => model.getNode(id)?.memberships.length ?? 0
+    const rank = (s: PlanningSession): number => (s.joined !== true ? 1 : teamsOf(s.id) === 0 ? 0 : 2)
+    const here = d.sessions()
+    const rowOf = (id: string, session: Partial<PlanningSession> | undefined) => {
+      const node = model.getNode(id)
+      const local = node?.remote !== true, joined = !local || session?.joined === true
+      const text = [session?.name, session?.label, node?.name, node?.label, id].find(t => t !== undefined && t !== '')!
+      const row = document.createElement('label')
+      row.className = 'p-noderow'
+      const box = document.createElement('input')
+      box.type = 'checkbox'
+      box.checked = ids.includes(id)
+      const name = document.createElement('span')
+      name.className = 'p-nodename'
+      name.textContent = text
+      name.title = [session?.team ?? id, session?.workspace].filter(Boolean).join(' · ')
+      row.append(box, name)
+      const note = !joined ? '未入网' : teamsOf(id) > 0 ? `队×${String(teamsOf(id))}` : ''
+      const tag = document.createElement('span')
+      tag.className = 'p-teamcount'
+      tag.textContent = note
+      if (note !== '') row.appendChild(tag)
+      const r = {
+        id, text, joined, box, row, tag, session: { label: text, ...session, id }, words: `${text} ${session?.workspace ?? ''}`.toLowerCase(),
+        // One that was in the network, or was let in from here, and is not any more. Of the others the host says so when they are to join.
+        gone: (): boolean => (local ? r.joined && !d.sessions().some(s => s.id === id && s.joined === true) : (model.getNode(id)?.remoteHandle ?? '') === ''),
+      }
+      return r
+    }
+    const rows = [...ids, ...here.filter(s => !ids.includes(s.id)).sort((a, b) => rank(a) - rank(b)).map(s => s.id)].map(id => rowOf(id, here.find(s => s.id === id)))
+    // What is ticked stays in sight, whatever is looked for.
+    const show = (): void => {
+      const at = document.activeElement as HTMLElement | null
+      find.hidden = rows.length <= 8
+      list.replaceChildren(...rows.filter(r => r.box.checked || r.words.includes(find.value.trim().toLowerCase())).map(r => r.row))
+      if (list.contains(at)) at?.focus({ preventScroll: true }) // a row that is put back has lost it, and Esc with it
+    }
+    find.addEventListener('input', show)
+    show()
+    // The host loads a session only when something comes for it, so most of them are not in the poll. They join as they are.
+    d.unloaded().then(found => {
+      rows.push(...found.filter(s => !rows.some(r => r.id === s.id)).map(s => rowOf(s.id, s))); show()
+    }, () => { hint.textContent += '没载入的会话没读出来：先在 DSH 里打开它，再来建队。' })
     const err = document.createElement('div')
     err.className = 'p-dialog-err'
     err.setAttribute('aria-live', 'polite')
@@ -131,7 +168,7 @@ export function createPlanningMenus(d: MenusDeps): PlanningMenus {
     cancelBtn.type = 'button'
     cancelBtn.textContent = '取消'
     row.append(okBtn, cancelBtn)
-    panel.append(title, kindGroup, kindHint, input, err, row)
+    panel.append(title, input, hint, find, list, err, row)
     wrap.appendChild(panel)
     root.appendChild(wrap)
 
@@ -141,42 +178,56 @@ export function createPlanningMenus(d: MenusDeps): PlanningMenus {
       dialog = null
       restoreFocus?.focus()
     }
-    const nameError = (): string | null => {
-      const name = input.value.trim()
+    const picked = (): typeof rows => rows.filter(r => r.box.checked)
+    const problem = (): string | undefined => {
+      const name = input.value.trim(), gone = picked().find(r => r.gone())
       if (name === '' || name.length > 40 || name.includes('/') || name.startsWith('roster:') || /^\d+$/.test(name)) return '队名需 1..40 字，不含“/”、通配符或保留前缀，不为纯数字'
-      if (ids.some(id => model.getNode(id)?.remote !== true && !d.joined(id))) return '本机会话已离开网络或目录，请重新选择后组建团队'
-      return null
+      if (d.isMirror(name)) return '别的主机有同名的队，请换一个名字'
+      if (picked().length === 0) return '先勾上要进队的会话'
+      return gone !== undefined ? `「${gone.text}」现在不在网络里，请重新选择` : undefined
     }
-    const confirm = (): void => {
-      const problem = nameError()
-      if (problem !== null) { err.textContent = problem; input.focus(); return }
-      const name = input.value.trim()
+    const confirm = async (): Promise<void> => {
+      if (okBtn.disabled) return
+      let wrong = problem()
+      okBtn.disabled = true; err.textContent = ''
+      // One after the other. What was changed meanwhile counts: the name and the ticks are read again after each.
+      for (let r; wrong === undefined && (r = picked().find(r => !r.joined)) !== undefined; wrong ??= problem()) {
+        okBtn.textContent = '正在入网…'; input.focus() // a disabled button loses the focus, and Esc with it
+        r.joined = await d.join(r.session)
+        if (!wrap.isConnected) return // cancelled
+        if (r.joined) r.tag.remove(); else wrong = `「${r.text}」没能入网，团队没有建`
+      }
+      okBtn.disabled = false; okBtn.textContent = '组建'
+      if (wrong !== undefined) { err.textContent = wrong; input.focus(); return }
+      const name = input.value.trim(), members = picked()
       close()
       if (model.getFrame(name) !== undefined) {
         // Duplicate name: host create is idempotent-ok, but the optimistic
         // create-team would WIPE the existing members and overwrite its saved
         // frame rect. Join instead — same wire result, nothing destroyed.
         d.notice('info', `已加入现有团队「${name}」`)
-        d.emit({ type: 'add-member', team: name, ids })
+        d.emit({ type: 'add-member', team: name, ids: members.map(r => r.id) })
         return
       }
-      d.emit({ type: 'create-team', name, ids, created: true })
+      d.emit({ type: 'create-team', name, ids: members.map(r => r.id), created: true })
     }
-    okBtn.addEventListener('click', confirm)
+    okBtn.addEventListener('click', () => void confirm())
     cancelBtn.addEventListener('click', close)
     input.addEventListener('keydown', (ev) => {
       const e = ev as KeyboardEvent
-      if (e.key === 'Enter') { e.preventDefault(); confirm() }
+      if (e.key === 'Enter') { e.preventDefault(); void confirm() }
       if (e.key === 'Escape') { e.preventDefault(); close() }
     })
-    // Focus trap (aria-modal must not be a false promise): Tab cycles the
-    // three focusables; Esc anywhere in the panel cancels.
+    // The board's own presses and wheel never see what happens in here: a press focuses a field, the wheel scrolls the list.
+    for (const type of ['pointerdown', 'contextmenu', 'wheel'] as const) wrap.addEventListener(type, ev => ev.stopPropagation(), signal)
+    // Focus trap (aria-modal must not be a false promise): Tab cycles what
+    // can be focused; Esc anywhere in the panel cancels.
     wrap.addEventListener('keydown', (ev) => {
       const e = ev as KeyboardEvent
       if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(); return }
       if (e.key !== 'Tab') return
       e.preventDefault()
-      const focusables = Array.from(panel.querySelectorAll<HTMLElement>('input, select, button:not([tabindex="-1"])'))
+      const focusables = Array.from(panel.querySelectorAll<HTMLElement>('input:not([hidden]), button:enabled'))
       const idx = focusables.indexOf(document.activeElement as HTMLElement)
       const next = e.shiftKey
         ? focusables[(idx - 1 + focusables.length) % focusables.length]
@@ -287,9 +338,7 @@ export function createPlanningMenus(d: MenusDeps): PlanningMenus {
     } else {
       const id = target.id
       if (level === 'root') {
-        const create = menuItem('组成团队…', model.selectedIds().length >= 2, () => openNameDialog(selectedByY()))
-        create.title = '先框选或 Shift 加选至少 2 个节点'
-        items.push(create)
+        items.push(menuItem('组成团队…', true, startCreateFromSelection))
         const teamsOf = model.getNode(id)?.memberships.map(m => m.team) ?? []
         if (d.teams().length > 0) {
           items.push(menuItem('加入团队 ▸', true, () => openMenu(x, y, target, 'join')))

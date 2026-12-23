@@ -120,7 +120,7 @@ const views: ReturnType<typeof createPlanningView>[] = []
 afterEach(() => { for (const view of views.splice(0)) view.destroy(); document.body.replaceChildren() })
 function board(io: ComposeIo) {
   const onDirty = vi.fn(), onCanvasAction = vi.fn(async () => true)
-  const view = createPlanningView({ onDirty, onLampClick: vi.fn(), onCanvasAction, viewSize: () => ({ w: 1000, h: 700 }), compose: io })
+  const view = createPlanningView({ onDirty, onLampClick: vi.fn(), unloadedSessions: async () => [], onCanvasAction, viewSize: () => ({ w: 1000, h: 700 }), compose: io })
   views.push(view); document.body.append(view.root); view.reconcile(boardInput)
   const head = (name: string) => view.root.querySelector<HTMLElement>(`.p-frame-head[data-frame="${name}"]`)!
   const frame = (name: string) => head(name).closest<HTMLElement>('.p-frame')!

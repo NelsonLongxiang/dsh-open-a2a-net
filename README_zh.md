@@ -1,16 +1,57 @@
-# Open A2A Net · Superagent 团队与 A2A 协作网络
+# Open A2A Net · DSH 会话之间的协作网络
 
 [English](README.md) | 中文
 
 [![release](https://img.shields.io/github/v/release/NelsonLongxiang/dsh-open-a2a-net?label=release)](https://github.com/NelsonLongxiang/dsh-open-a2a-net/releases/latest)
 
-**新版重点：Superagent 把需求变成团队工单——总工受理、成员分工、进展可追踪，需要你拍板的事以决策卡呈现。**
+**让一台或几台主机上的 DSH 会话互相找到、互相交活，结果按任务号回到发起的会话。要组队，在工作台上勾几个会话、起个队名就行；流程已经稳定、需要固定分工和工单时，再加上可选的 Superagent 团队。**
 
-> **正式版说明：** 正式版以 [GitHub Release](https://github.com/NelsonLongxiang/dsh-open-a2a-net/releases/latest) 发布并附包的 tgz，不发 npm；npm `latest` 停在 0.8.9，它的 CLI 会被 0.8.10 及以后的宿主拒绝信箱读取与撤销。稳定包已提供 Superagent；使用前在宿主绑定团队、配置成员、规则与接单来源，具体能力以所装版本随包文档为准。
+> **正式版说明：** 正式版以 [GitHub Release](https://github.com/NelsonLongxiang/dsh-open-a2a-net/releases/latest) 发布并附包的 tgz，不发 npm；npm `latest` 停在 0.8.9，它的 CLI 会被 0.8.10 及以后的宿主拒绝信箱读取与撤销。具体能力以所装版本随包文档为准。
 
-面向 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 的开源插件。A2A 底座负责会话和主机之间的发现、寻址、路由与回执；新版 **Superagent** 在这层网络之上组织需求、工单、固定成员和人的决策，而不只是让多个对话互发消息。
+面向 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 的开源插件。没有中心服务器：每台主机签自己的名片，自己判断放行谁。
 
-## 新版重点：Superagent，把“发给谁”升级为“怎样推进一件事”
+## 三步组一个普通团队
+
+1. [装好插件](#安装)，重启宿主，打开工作台 `/__dsh_a2a_nexus/`。
+2. 点画板工具栏的「建队」，勾上要进队的会话（没载入的也列在里面），起个名字；还没入网的会一起入网。队伍的地址就是 `dsh/canvas/<队名>`。
+3. 对队里任何一个会话直接说要交给谁：
+
+   > 把这份清单交给 dsh/canvas/核对组 核对，做完告诉我。
+
+   它用 `a2a_route` 送过去；对方做完，回执自己回来。
+
+| 你想知道 | 普通团队怎么做 |
+| --- | --- |
+| 发给一队，谁来做？ | 先找本机的成员，从上到下：在睡的先叫醒，叫不来才换下一个；都不行，再给别的主机上的成员。要指定某一个，就发给它自己的地址。 |
+| 结果怎么回来？ | 每件活有任务号，结果按任务号回到发起的会话；谁还欠着，用 `a2a_tasks` 看。**已投递不等于已完成。** |
+| 开着很多会话，占内存吗？ | 入网的会话闲够 15 分钟就睡下，有消息找它再叫醒；宿主重启后一个也不载入。 |
+| 同伴在别的主机上？ | 能互通的两台主机在工作台「主机」页配对；互相连不上的，经一台和两边都配过对、它的属主也批准了的主机中转。配好后把对方的会话加进同一个队。两种接法的步骤见 [setup.md](src/skill/references/setup.md) 第 2、3 节。 |
+| 不在 DSH 里的脚本和终端？ | 用随包的 `a2a-net` 命令，它有自己的身份和信箱。 |
+
+## 安装
+
+从[最新的 GitHub Release](https://github.com/NelsonLongxiang/dsh-open-a2a-net/releases/latest) 下载 `nelsonlongxiang-dsh-open-a2a-net-<版本>.tgz` 安装：
+
+```sh
+dsh plugin --profile web add ./nelsonlongxiang-dsh-open-a2a-net-<版本>.tgz
+```
+
+标签会变化，排障时记录实际插件及 DSH 版本。上面针对常规 `dsh web` 的 `web` profile；自定义 profile 请替换名称，Desktop 用应用自己的插件管理入口。安装后按所选版本文档重启并进入工作台。
+
+**信任边界：**跨主机不是零配置；`announce` 默认关闭；开放监听器到 loopback 之外前配置鉴权。收录不等于安全审计，也不保证任意第三方 A2A 互通。
+
+（支持包名、本地路径或 Git URL，参数原样交给 pnpm。包的 `prepare` 脚本是 `pnpm build`，但只有 Git URL 安装会在安装时触发它，而且 pnpm 11 会拦住 Git 包的构建脚本：`dsh plugin` 会报错并打印确切的键，须把它加到 profile 的 `pnpm-workspace.yaml` 的 `allowBuilds` 下再重跑。registry 安装的包与 GitHub Release 的 tgz 都已带构建产物，不再构建；本地源码目录安装不会构建，须先在该目录执行 `pnpm build`。构建需要 pnpm ≥11.24 且 <12（见 `package.json` 的 `engines`）。脱离 DSH profile 的独立 Git 安装现在可以构建（`@deepseek-ai/*` peers 取自 npm；0.7.0 实测通过），不再需要限定 registry 或 profile 安装。）插件组合在标准 webserver 行旁边：在共享监听器上注册状态与控制路由（`/__dsh_a2a/*`，`sessionNodes` 开启时，默认开启），在共享工具运行时上注册模型工具；卡片路由 `/.well-known/agent-card.json` 只在 `announce: true` 时注册（默认关闭）。
+
+## 可选：Superagent 团队
+
+普通团队把话送到、把结果带回来，怎么组织由你和会话自己定。流程已经跑熟、每次都按同样的分工走时，可以再绑一个 Superagent 团队：总工受理需求、开工单，固定成员执行，需要你拍板的事以决策卡呈现。没有绑定团队时，这部分保持空闲。
+
+### 与普通团队有什么不同？
+
+| 普通 A2A 协作 | Superagent 团队 |
+| --- | --- |
+| 回答“网络里有哪些会话、消息发给谁、回执到了吗” | 在网络之上回答“需求是否受理、工单给谁、推进到哪、什么需要人决定” |
+| 发现可路由团队，调用方自行组织工作 | 总工受理和分派，既定成员执行，报告与后续输入挂在工单上 |
 
 ### 一条可见的协作流程
 
@@ -32,6 +73,10 @@
 | 需要我决定时，给我可选的方案 | 决策卡包含问题、2–6 个选项和推荐项；在「待决策」处理，决定回到对应工单，而不是把开放问题反复抛回来。 |
 | 既定成员可以分布在不同主机 | 支持已链接主机的成员，需团队端与成员端各自配置、同意并固定对方身份；不是对任意会话的远程接管。 |
 
+1. 用测试会话创建并绑定团队：指定总工、成员、允许来源和规则；跨主机先完成链接与双方同意。
+2. 提交一个范围清楚的需求，例如“调查这个测试失败并给出修复 PR；不要部署；用测试结果说明修复是否成立”。
+3. 查看工单的成员、阶段和报告；需要你裁决时处理决策卡；交付后按项目流程复验，不将自报 `ready` 当成正式 done。
+
 ### 人掌握规则、来源与关键决策
 
 - **先组队，再接活。** 操作者指定总工、既定成员、角色/规则和接单来源，绑定团队；引擎在未绑定团队时保持空闲。每个成员同一时刻执行一个工单，其他工单排队。
@@ -40,27 +85,9 @@
 - **外部入口需主动开启。** A2A 团队接单按 bot 列表与接单模式控制；GitHub Issue 作为需求来源需属主启用并配置仓库、允许用户，默认关闭。没有启用就不承诺自动监听所有 Issue。
 - **团队不自行扩大权限。** 规则变更要人确认；成员不能擅自增加工单范围、创建会话或直接跨团队派活。跨团队请求需按团队配置审批。
 
-完整机制见 [0.8.5 随包发布的 Superagent 指南](src/skill/references/superagent.md)。跨团队与根团队协调需按版本完成显式链接、准入与相应配置。
+完整机制见 [随包发布的 Superagent 指南](src/skill/references/superagent.md)。跨团队与根团队协调需按版本完成显式链接、准入与相应配置。
 
-### 与普通画布组队有什么不同？
-
-| 普通 A2A 协作 | Superagent 团队 |
-| --- | --- |
-| 回答“网络里有哪些会话、消息发给谁、回执到了吗” | 在网络之上回答“需求是否受理、工单给谁、推进到哪、什么需要人决定” |
-| 发现可路由团队，调用方自行组织工作 | 总工受理和分派，既定成员执行，报告与后续输入挂在工单上 |
-
-## 通用 A2A 协作预设
-
-安装补丁另定义 `a2a-net-ptc`（**A2A 协作（PTC）**），独立于四个 Superagent 岗位。它通过宿主 PTC runtime 与 A2A 工具工作，不派生本地子代理或 workflow 委派；不会自动入网、修改默认预设或扩大权限。使用前需安装包含此变更的版本及兼容的 DSH；详见[预设与迁移指南](docs/guides/a2a-ptc.md)。
-
-## A2A 网络底座仍然重要
-
-- 本机与已链接主机间的会话发现、直连路由与画布组队。
-- 签名节点卡片、种子与引荐发现，不依赖中心注册服务。
-- 异步任务按 task id 追踪待回执、死信和归档；**已投递不等于已完成**。
-- 模型工具用于普通会话协作；CLI 通过自己的身份、home 与信箱接入会话外调用方。
-
-## 用原创手绘看懂 Superagent
+### 手绘示意
 
 以下均为**原创手绘风格功能示意，采用模拟案例，不是实际产品界面、布局承诺或已完成工作的证据**。插画说明 Superagent 工作流，不使用内部会话或主机信息。
 
@@ -70,23 +97,9 @@
 
 ![属主决策原创示意图；模拟案例，非实际界面](images/market/03-owner-decisions.png)
 
-## 安装与首次使用
+## 通用 A2A 协作预设
 
-从[最新的 GitHub Release](https://github.com/NelsonLongxiang/dsh-open-a2a-net/releases/latest) 下载 `nelsonlongxiang-dsh-open-a2a-net-<版本>.tgz` 安装，在已配置的宿主上使用下文的 Superagent 流程。
-
-```sh
-dsh plugin --profile web add ./nelsonlongxiang-dsh-open-a2a-net-<版本>.tgz
-```
-
-标签会变化，排障时记录实际插件及 DSH 版本。上面针对常规 `dsh web` 的 `web` profile；自定义 profile 请替换名称，Desktop 用应用自己的插件管理入口。安装后按所选版本文档重启并进入工作台。
-
-1. 用测试会话创建并绑定团队：指定总工、成员、允许来源和规则；跨主机先完成链接与双方同意。
-2. 提交一个范围清楚的需求，例如“调查这个测试失败并给出修复 PR；不要部署；用测试结果说明修复是否成立”。
-3. 查看工单的成员、阶段和报告；需要你裁决时处理决策卡；交付后按项目流程复验，不将自报 `ready` 当成正式 done。
-
-**信任边界：**跨主机不是零配置；`announce` 默认关闭；开放监听器到 loopback 之外前配置鉴权。收录不等于安全审计，也不保证任意第三方 A2A 互通。
-
-（支持包名、本地路径或 Git URL，参数原样交给 pnpm。包的 `prepare` 脚本是 `pnpm build`，但只有 Git URL 安装会在安装时触发它，而且 pnpm 11 会拦住 Git 包的构建脚本：`dsh plugin` 会报错并打印确切的键，须把它加到 profile 的 `pnpm-workspace.yaml` 的 `allowBuilds` 下再重跑。registry 安装的包与 GitHub Release 的 tgz 都已带构建产物，不再构建；本地源码目录安装不会构建，须先在该目录执行 `pnpm build`。构建需要 pnpm ≥11.24 且 <12（见 `package.json` 的 `engines`）。脱离 DSH profile 的独立 Git 安装现在可以构建（`@deepseek-ai/*` peers 取自 npm；0.7.0 实测通过），不再需要限定 registry 或 profile 安装。）插件组合在标准 webserver 行旁边：在共享监听器上注册状态与控制路由（`/__dsh_a2a/*`，`sessionNodes` 开启时，默认开启），在共享工具运行时上注册模型工具；卡片路由 `/.well-known/agent-card.json` 只在 `announce: true` 时注册（默认关闭）。
+安装补丁另定义 `a2a-net-ptc`（**A2A 协作（PTC）**），独立于四个 Superagent 岗位。它通过宿主 PTC runtime 与 A2A 工具工作，不派生本地子代理或 workflow 委派；不会自动入网、修改默认预设或扩大权限。使用前需安装包含此变更的版本及兼容的 DSH；详见[预设与迁移指南](docs/guides/a2a-ptc.md)。
 
 ## 你能得到什么
 
@@ -134,7 +147,7 @@ a2a-net inbox --new                                      # 未读来信；--wait
 从 0.6.38 起 `forwardDirect` 默认 `true`；本机目标未找到时，home 可替已验签且在线的 CLI 向已链接的对端目标转发一跳。两边运营者必须各自链接：A 链接 B 的接收成员，B 链接 CLI 句柄并将 home 钉为 A。画布目标只需 A 链接画布属主主机（#282 S3，同队即授权；属主主机须为 0.6.37 及以上）：接收成员在转发行出生时从属主签名名片冻结，回执只有来自这些成员、且由该属主公钥签名时才放行进 CLI 信箱并结算。作用域及结算 enforce 开启时，B 成员宿主的自动回执结清 A 的转发行并进入 CLI 信箱；`--sync` 返回 B 的回复，但转发路径上同步等待只有约 15 秒的传输窗口，超时返回 `-32005`（已投递未结清）：对端做完后仍会自动回执，请按 task id / `inbox` 对账，不要盲目重发；长任务用默认的异步 `route`，再 `inbox --wait --renew`。命令、参数、环境变量与退出码见 [`src/skill/references/cli.md`](src/skill/references/cli.md)。
 
 
-| 命令组 | 0.8.2 可用入口 |
+| 命令组 | 可用入口 |
 |---|---|
 | 代理凭证 | `user issue`、`import`、`list`、`revoke`、`nodes` |
 | 团队控制 | `user teams`、`state`、`decisions`、`decide`、`request`、`answer`、`api` |
@@ -142,7 +155,7 @@ a2a-net inbox --new                                      # 未读来信；--wait
 | 组队顾问 | `user builder inventory`、`list`、`plan`、`request`、`thread`、`answer`、`show`、`review`、`withdraw` |
 | OriginClaim 关窗取证（#64） | `user window [--all] [--expect <宿主清单>]`：只读取证包，逐台 `ZERO` / `DRAINING` / `UNKNOWN`，整舰队只有对着属主给出的清单才可能 `READY` |
 
-终端配对 `user pair`（#939）和安装/回滚时的 profile 声明同步（#937）已在当前检出，待下一版发布。参数见 [CLI 参考](src/skill/references/cli.md)，版本见 [发布记录](docs/release.md)。
+终端配对用 `user pair`（0.8.3 起）。参数见 [CLI 参考](src/skill/references/cli.md)，版本见 [发布记录](docs/release.md)。
 
 ### Pi 席位（让 Pi 作为 superagent 团队成员）
 
@@ -266,7 +279,7 @@ a2a-net pi install                            # 把 a2a-seat 扩展复制到 ~/.
 | --- | --- |
 | `GET /__dsh_a2a/state` | 面板与工作台轮询的状态面（会话、画布、peers、远端行、活动、账本）。因空闲被卸载的会话在这里保留 `name`、`preset`、`workspace`，`live` 为 `false`，并带 `asleepSince`（毫秒）。已加载的入网会话从第一次空闲检查起带 `awake`：最近一次检查（每五分钟一次）为什么没有卸载它（`open-tickets`、`open-in-page`、`goal-active` 等；空表示轮到它就卸载）。工作台显示这两项。 |
 | `POST /__dsh_a2a/open-in-page` | 本机的网页打开一个会话时马上报、之后每 10 秒报一次它正显示的会话：请求体 `{ "sessions": ["session-…"] }`。三分钟内报过的已加载会话不会因空闲被卸载。 |
-| `POST /__dsh_a2a/join` · `/leave` | 加入或退出一个会话节点。 |
+| `POST /__dsh_a2a/join` · `/leave` | 加入或退出一个会话节点；没载入的会话也能直接加入，`GET /__dsh_a2a/join` 列出它们。 |
 | `/__dsh_a2a/canvas` · `/canvas-layout` | 画布队伍（create/remove/add-member/remove-member，另有 `set-label`（#953：队伍的显示名，属主委托或浏览器登录；队名仍是地址）与属主的 confirm-member / restore-suspended / delete-suspended / cli-home-options）与规划板布局。 |
 | `POST /__dsh_a2a/dispatch` | 工作台快速派单到一个团队。 |
 | `POST /__dsh_a2a/tasks/abandon` · `/tasks/cancel` | 从调用方一侧结清一个欠账任务（cancel 还会尽力向目标转达停止通知：本机目标直接 steer，远端目标经 wire 投递，卡片声明 `queuedTaskCancellation` 时另带 `cancel_task_id` 撤回队列中的原任务；回复里带 `steered`、`removed`）；该行落入 `archived[]`。 |

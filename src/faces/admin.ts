@@ -125,6 +125,8 @@ export interface AdminFaceDeps extends Pick<CanvasNotifyDeps, 'verifyOriginClaim
   readonly memberAccepting?: (id: string) => boolean | undefined
   readonly mountSessionNode: (agent: Agent) => void
   readonly coldJoinedIds: () => Promise<Set<string>>
+  /** The sessions of this host that are not loaded and could join. */
+  readonly unloadedSessions?: () => Promise<Array<{ id: string; label: string; name?: string | undefined; workspace?: string | undefined }>>
   /** #990: a session unloaded for being idle: since when, and what it showed. The work or the message that comes for it wakes it. */
   readonly asleepOf?: (id: string) => Partial<Pick<Asleep, 'since' | 'name' | 'workspace' | 'preset'>> | undefined
   /** #990: why the last idle sweep left a loaded member loaded; undefined for a session it does not look at. */
@@ -730,24 +732,25 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
     kind: 'exact',
     path: '/__dsh_a2a/join',
     handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
+      const answer = (status: number, body: object): void => {
+        const payload = JSON.stringify(body)
+        res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) }); res.end(payload)
+      }
+      const unloaded = async (): Promise<Array<{ id: string; label: string }>> => await d.unloadedSessions?.() ?? []
+      // Who can join without being loaded first; the loaded ones are in the state.
+      if (req.method === 'GET') { unloaded().then(sessions => { answer(200, { sessions }) }, (error: unknown) => { answer(503, { code: 'join-list', error: String(error) }) }); return }
       readJsonBody(req, res, (body) => {
-        const agent = typeof body.id === 'string' ? liveRoots.get(body.id) : undefined
-        if (agent === undefined) {
-          const payload = JSON.stringify({ code: 'join-session', error: 'no live session with that id', next: adminRefusalNext('join-session') })
-          res.writeHead(404, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
-          res.end(payload)
-          return
-        }
-        try {
-          joinedSessions.add(String(agent.id))
-        } catch (error) {
-          const payload = JSON.stringify({ ok: false, code: 'join-failed', error: String(error), next: adminRefusalNext('join-failed') })
-          res.writeHead(503, { 'Content-Type': 'application/json' }); res.end(payload); return
-        }
-        mountSessionNode(agent)
-        const payload = JSON.stringify({ id: body.id, label: sessionLabelOf(agent), team: sessionTeamOf(agent) })
-        res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
-        res.end(payload)
+        const id = typeof body.id === 'string' ? body.id : ''
+        void (liveRoots.has(id) ? Promise.resolve([]) : unloaded().catch(() => [])).then(sessions => {
+          const row = sessions.find(row => row.id === id)
+          if (row === undefined && !liveRoots.has(id)) { answer(404, { code: 'join-session', error: 'no session with that id on this host', next: adminRefusalNext('join-session') }); return }
+          try {
+            joinedSessions.add(id)
+          } catch (error) { answer(503, { ok: false, code: 'join-failed', error: String(error), next: adminRefusalNext('join-failed') }); return }
+          const agent = liveRoots.get(id)
+          if (agent !== undefined) mountSessionNode(agent)
+          answer(200, { id, label: agent !== undefined ? sessionLabelOf(agent) : row!.label, team: `${config.team}/${id8(id)}` })
+        })
       })
     }),
   }), 'a2a: session-node join route')
@@ -1339,7 +1342,7 @@ function handedBack<T extends object>(out: T, code: string): T & { code?: string
  */
 export function adminRefusalNext(code: string): string {
   switch (code) {
-    case 'join-session': return 'send the id of a session that is live on this host, as GET /__dsh_a2a/state lists it under sessions'
+    case 'join-session': return 'send the id of a session of this host: a loaded one as GET /__dsh_a2a/state lists it under sessions, one that is not loaded as GET /__dsh_a2a/join lists it'
     case 'join-failed': return 'the session has not joined the network: clear what the error names, then send the same join again'
     case 'leave-failed': return 'the session has not left the network: clear what the error names, then send the same leave again'
     case 'layout-document': return 'send action save with a version-1 layout document, shaped as GET returns it; the stored layout is unchanged'

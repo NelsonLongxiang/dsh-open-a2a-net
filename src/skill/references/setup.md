@@ -34,15 +34,13 @@ The owner can open the workbench header ⚙, select a local session under “会
 2. Leave the config at its defaults. `sessionNodes: true` exposes main
    sessions as joinable nodes; no `apiKey` is needed while the listener is
    bound to loopback.
-3. Join each session that should collaborate: workbench `/__dsh_a2a_nexus/` →
-   the session row's network join action (the panel-slim move took join/leave
-   out of the sidebar).
-   An unjoined session is invisible and refused (see
-   [membership.md](membership.md)).
-4. Give the sessions a shared team (`teamScope` is on by default, so a
-   teamless session has no network): a canvas team. In the workbench
-   `/__dsh_a2a_nexus/` select the session cards → 建队, or ask the team
-   builder (组队顾问). Roster teams are removed.
+3. Form a team: workbench `/__dsh_a2a_nexus/` → 建队 on the board's toolbar,
+   tick the sessions that should collaborate, name the team. Sessions that
+   are not loaded are listed too, archived ones are not. A session that
+   is not in the network yet joins on the way; one outside it is invisible
+   and refused (see [membership.md](membership.md)), and with `teamScope`
+   (on by default) one without a team has no network. Or ask the team
+   builder (组队顾问).
 
 **Agent, verify:**
 - `a2a_whoami`: `node.joined: true`, the handle `<zone>/<id8>`, and the
@@ -84,6 +82,17 @@ Do section 1 on both hosts first. Then the **owner**, on BOTH hosts:
 
    Restart. `announce` toggled from the owner panel applies on the next
    restart.
+
+   Once `announce` is on and the keys of step 2 are in place, the hosts can
+   be **paired on the page** instead of writing `peers`, in the pairing panel
+   of the workbench's 主机 tab. The page writes to the home file
+   (`<dsh-home>/cordis.patch.yml`), so on both hosts the a2a config, key
+   included, has to stand in that file: with the key in a profile's file the
+   page refuses and names the file to use. One owner presses 生成一次性邀请码
+   and gives the whole invite to the other, who pastes it under 向对端提出配对,
+   reads it, leaves the route at 直连 and presses 提出配对. The first owner
+   compares the full fingerprint with the one the other host's panel shows and
+   presses 同意配对. Each host then lists the other, without another restart.
 4. **Link the sessions across hosts with a canvas team.** Hosts default to
    the same zone name (`team: 'dsh'`), so a remote caller `dsh/<id8>`
    resolves to no local session. The record that
@@ -163,7 +172,7 @@ a mailbox, no wake. The home can forward eligible requests one hop under section
 
 | Symptom | Go back to |
 |---|---|
-| `declares no team membership` / `shares no team` | §1.4 (same host) or §2.4 (cross-host canvas ref on the target) |
+| `declares no team membership` / `shares no team` | §1.3 (same host) or §2.4 (cross-host canvas ref on the target) |
 | `caller_session is required` | the caller is not a joined session (§1.3) or an external client omitted it |
 | HTTP 401 `X-API-Key required` | §2.2: keys differ between the hosts |
 | `a2a_probe` → `rejected` | §2.2 key, or §0 clock; also card signature/expiry |

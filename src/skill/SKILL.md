@@ -98,10 +98,12 @@ a2a_route { team: "<zone>/<id8 or canvas name>", message, context_id?, async? }
 - Join provides presence and makes a session discoverable/routable. The
   originating face is exempt from outbound join admission; that exception
   does not grant team-role tools, receiver admission or acceptance of work.
-- Join through the workbench planning board (the session row's network
-  join action; the sidebar join toggle was removed with the panel-slim
-  move) or the join gate prompt; leave through the same surface. Membership is visible; leaving removes you from
-  discovery too.
+- Join through the workbench board (建队 lets in the sessions that are
+  ticked, loaded or not; the 节点 list has 入网 for those the board knows) or
+  the join gate prompt;
+  leave on the same board: 退网 is in the 节点 list, for a session that has a
+  team in its card's right-click menu. Membership is visible; leaving removes
+  you from discovery too.
 - Inbound deliveries from a caller with no `caller_session` are refused
   (anonymous injection is a closed hole).
 

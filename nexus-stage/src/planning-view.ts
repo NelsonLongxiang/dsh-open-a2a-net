@@ -52,7 +52,7 @@ import { createPlanningMenus } from './planning-menus'
 import { createNodeFlyer, mountBoardSearch } from './planning-search'
 import { applyBoardRelayout } from './planning-relayout'
 import { createDissolveGuard, mirrorRoute } from './planning-mirror'
-import { separateCards, settleBoard, tidyMembers } from './planning-overlap'
+import { newTeamSeats, separateCards, settleBoard, tidyMembers } from './planning-overlap'
 import { createLayoutUndo, type LayoutSnap } from './planning-undo'
 import { createNodeList } from './planning-nodelist'
 import { cardText } from './planning-card-text'
@@ -154,7 +154,7 @@ export function createPlanningView(deps: PlanningDeps): PlanningView {
     zoomLabel,
     mkButton('＋', '放大', () => zoomCenter(1.2)),
     sep(),
-    mkButton('建队', '组成团队（G）：先框选至少 2 个节点；选中至少 2 个团队框（Shift 点框头）则组成 root 团队', () => buildTeam()),
+    mkButton('建队', '组成团队（G）：勾上要进队的会话，起个名字；选中至少 2 个团队框（Shift 点框头）则组成 root 团队', () => buildTeam()),
     // gh#48 (owner order, review-seat spec): one-click tidy — inside every
     // team frame, the members that belong to EXACTLY that one team re-seat
     // into a padded grid flow (the frame grows downward, bounded); members
@@ -543,9 +543,6 @@ export function createPlanningView(deps: PlanningDeps): PlanningView {
   const dissolving = createDissolveGuard(deps.now)
 
   function emitAction(a: CanvasAction): void {
-    if (a.type === 'create-team' && a.ids.some(id => model.getNode(id)?.remote !== true && !lastSessions.some(s => s.id === id && s.joined === true))) {
-      notice('error', '本机会话已离开网络或目录，请重新选择后组建团队'); return
-    }
     // gh#20 W-B: the SERVER sees zone/id8 remote handles where the model
     // keeps its peer-<host> node id — the canvas member contract is
     // session-id-or-remote-ref. Translation happens here, one boundary;
@@ -584,13 +581,16 @@ export function createPlanningView(deps: PlanningDeps): PlanningView {
     // label/live and keeps the saved-or-seat position.
     if (a.type === 'add-member' || a.type === 'remove-member' || a.type === 'reorder' || a.type === 'create-team') {
       const ids = a.type === 'reorder' ? a.ops.map(op => op.id) : [...a.ids]
+      const beside = a.type === 'create-team'
+        ? newTeamSeats(model, a.name, ids.filter(id => model.getNode(id) === undefined && lastSessions.some(s => s.id === id)), { x: vp.x + viewW / (2 * vp.scale), y: vp.y + viewH / (2 * vp.scale) })
+        : undefined
       for (const id of ids) {
         if (id === '' || id.startsWith('peer-') || id.startsWith('member-')) continue
         if (model.getNode(id) !== undefined) continue
         const s = lastSessions.find(row => row.id === id)
         if (s === undefined) continue
         const saved = layoutDoc?.nodes[id]
-        const seat = saved !== undefined ? { x: saved.x, y: saved.y } : seatFor2(id)
+        const seat = beside?.get(id) ?? (saved !== undefined ? { x: saved.x, y: saved.y } : seatFor2(id))
         model.upsertNode({
           id, x: seat.x, y: seat.y, label: s.label, team: s.team, name: s.name, description: s.description,
           live: s.live !== false, memberships: [],
@@ -635,7 +635,15 @@ export function createPlanningView(deps: PlanningDeps): PlanningView {
   const menus = createPlanningMenus({
     root, netBtn, signal, model,
     teams: () => lastTeams,
-    joined: id => lastSessions.some(s => s.id === id && s.joined === true),
+    sessions: () => lastSessions,
+    unloaded: deps.unloadedSessions,
+    join: async session => {
+      const ok = await deps.onCanvasAction({ type: 'join-network', id: session.id }).catch(() => false)
+      // The next poll brings it too; its card is wanted before that, or the new team's frame goes round the others only.
+      if (ok) lastSessions = [...lastSessions.filter(s => s.id !== session.id), { team: session.label, ...session, joined: true }]
+      return ok
+    },
+    isMirror: name => remoteFramesRef.has(name),
     isRoot: name => lastTeams.find(t => t.name === name)?.root === true,
     anchorFor: (t) => (t.kind === 'node' ? nodeEls.get(t.id) : frameEls.get(t.name)) ?? null,
     emit: emitAction,

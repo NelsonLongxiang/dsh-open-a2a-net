@@ -44,7 +44,7 @@ function view(arranged = false) {
   const v = createPlanningView({
     onDirty,
     onLampClick,
-    onCanvasAction: (a) => new Promise<boolean>((resolve) => {
+    unloadedSessions: async () => [], onCanvasAction: (a) => new Promise<boolean>((resolve) => {
       actions.push(a)
       release = (ok) => resolve(ok)
     }),
@@ -113,30 +113,6 @@ describe('建队 flow', () => {
     expect(actions[0]).toEqual({ type: 'create-team', name: '先锋', ids: ['a', 'b'], created: true })
     // Optimistic before settle: frame + P badges exist already.
     expect(v.root.querySelector('.p-frame[data-name="先锋"]')).not.toBeNull()
-  })
-
-  it('the create dialog offers canvas teams only (roster teams are gone, #282)', () => {
-    const { v, actions } = view()
-    v.reconcile(baseInput)
-    selectTwo(v)
-    v.seam.key(key({ key: 'g', target: v.root }))
-    const dialog = v.root.querySelector<HTMLElement>('.p-dialog')!
-    const kind = dialog.querySelector<HTMLElement>('[role="radiogroup"][aria-label="团队类型"]')!
-    expect(Array.from(kind.querySelectorAll<HTMLButtonElement>('button')).map(b => b.dataset.kind)).toEqual(['canvas'])
-    expect(kind.querySelector('button[data-kind="roster"]')).toBeNull()
-    const input = dialog.querySelector<HTMLInputElement>('input')!
-    input.value = '生产服务组'
-    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
-    expect(actions[0]).toEqual({ type: 'create-team', name: '生产服务组', ids: ['a', 'b'], created: true })
-  })
-
-  it('G with fewer than two selected only raises an info notice', () => {
-    const { v, actions } = view()
-    v.reconcile(baseInput)
-    v.seam.key(key({ key: 'g', target: v.root }))
-    expect(v.root.querySelector('.p-dialog')).toBeNull()
-    expect(actions).toHaveLength(0)
-    expect(v.root.textContent).toContain('框选至少 2 个会话节点')
   })
 
   it('empty name shows the inline mirror error and emits nothing', async () => {

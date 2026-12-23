@@ -55,10 +55,9 @@ export function actionTeam(a: CanvasAction): string {
  */
 export function applyAction(model: WorldModel, a: CanvasAction): Undo {
   if (a.type === 'create-team') {
-    const rects = a.ids
-      .map(id => model.getNode(id))
-      .filter(n => n !== undefined)
-      .map(n => nodeRect(n))
+    // As in the poll's derivation: another host's card and one with another team stay where they are; the frame goes round them only when there are no others.
+    const cards = a.ids.map(id => model.getNode(id)).filter(n => n !== undefined), own = cards.filter(n => n.remote !== true && n.memberships.length === 0)
+    const rects = (own.length > 0 ? own : cards).map(n => nodeRect(n))
     // Ids not on the canvas yet (a create emitted from the node list for an
     // unteamed session) resolve no rect: skip the optimistic frame so the
     // next poll derives it from the member's real seat instead of pinning a
