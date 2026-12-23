@@ -87,7 +87,6 @@ async function mount(overrides: Partial<Config> = {}): Promise<Mounted> {
     peers: [],
     delegates: [],
     sessionNodes: true,
-    wakeJoinedOnBoot: false,
     dshHome: home,
     ...overrides,
   } as Config)

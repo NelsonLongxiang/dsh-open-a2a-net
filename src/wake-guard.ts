@@ -1,6 +1,6 @@
 /**
- * #990: wake admission guards, global concurrency serialization, and RSS memory budget
- * across `wakeJoinedOnBoot`, `wakeReconcile`, and on-demand route wakes (`wakeColdTeam`).
+ * #990: what the load of a session must pass. A session is loaded only for something that came for it; that is refused when
+ * the session is in the exclude list or memory is short, and one is loaded at a time (`wakeMaxConcurrent`).
  *
  * Plugin defaults live in config.ts. Zero disables the corresponding numeric guard.
  * @module @nelsonlongxiang/dsh-open-a2a-net/wake-guard
@@ -13,7 +13,6 @@ const MIB = 1024 * 1024
 const SHORT_HEX_RE = /^[0-9a-f]{8}$/i
 const IMPORT_HEX_RE = /^import-[0-9a-f]{8}$/i
 const BLOCKED_HISTORY_CAP = 64
-const DEFAULT_MEMORY_RETRY_MS = 5_000
 
 /** Linux process swap is outside RSS. Unknown or unsupported readings stay undefined. */
 export function readProcessSwapBytes(platform: NodeJS.Platform = process.platform, readStatus: () => string = () => readFileSync('/proc/self/status', 'utf8')): number | undefined {
@@ -69,34 +68,17 @@ export function estimateWakeHeapExpansionBytes(
   return Math.round(logSizeBytes * factor)
 }
 
-export type WakePath = 'boot' | 'reconcile' | 'route'
-export type WakeBlockReason = 'excluded' | 'log-too-large' | 'memory-budget' | 'heap-budget' | 'heap-expansion'
-
-/** Only current host-wide pressure may pause the whole drain. */
-export function isGlobalWakeBudgetBlock(reason: WakeBlockReason): boolean {
-  return reason === 'memory-budget' || reason === 'heap-budget'
-}
-
-/** A projected session-specific refusal must finish its flight, even under queue policy. */
-export function canQueueBlockedWake(admission: Extract<WakeAdmission, { allow: false }>): boolean {
-  return admission.action === 'defer' && admission.reason !== 'heap-expansion'
-}
-export type WakeOverLimitPolicy = 'queue' | 'skip' | 'defer'
-export type WakePriority = 'foreground' | 'background'
+export type WakeBlockReason = 'excluded' | 'memory-budget' | 'heap-budget' | 'heap-expansion'
 
 export interface WakeGuardConfig {
   readonly excludeSessions?: readonly string[]
-  readonly maxLogMiB?: number
-  readonly overLimitPolicy?: WakeOverLimitPolicy
   readonly maxConcurrent?: number
   readonly memoryBudgetMiB?: number
 }
 
 export interface WakeSkippedRecord {
   readonly id: string
-  readonly path: WakePath
   readonly reason: WakeBlockReason
-  readonly action: 'skip' | 'defer'
   readonly detail: string
   readonly at: number
   readonly logSizeBytes?: number
@@ -108,11 +90,10 @@ export interface WakeSkippedRecord {
 }
 
 export type WakeAdmission =
-  | { readonly allow: true; readonly deferredOversized?: boolean; readonly logSizeBytes?: number }
+  | { readonly allow: true }
   | {
     readonly allow: false
     readonly reason: WakeBlockReason
-    readonly action: 'skip' | 'defer'
     readonly detail: string
     readonly logSizeBytes?: number
     readonly rssBytes?: number
@@ -134,27 +115,22 @@ export interface WakeGuardSnapshot {
   readonly activeIds: readonly string[]
   readonly queuedIds: readonly string[]
   readonly memoryBudgetMiB: number
-  readonly maxLogMiB: number
-  readonly overLimitPolicy: WakeOverLimitPolicy
   readonly excludedCount: number
   readonly rssMiB: number
   readonly swapMiB?: number
   readonly heapUsedMiB?: number
   readonly heapSizeLimitMiB?: number
-  readonly queuedBlocked: readonly WakeSkippedRecord[]
   readonly recentBlocked: readonly WakeSkippedRecord[]
 }
 
-/** Error thrown when a queued wake is blocked by memory budget or admission upon dequeue. */
+/** Why a session was not loaded: what `checkWakeAdmission` said. */
 export class WakeBlockedError extends Error {
   readonly reason: WakeBlockReason
-  readonly action: 'skip' | 'defer'
 
-  constructor(reason: WakeBlockReason, action: 'skip' | 'defer', message: string) {
+  constructor(reason: WakeBlockReason, message: string) {
     super(message)
     this.name = 'WakeBlockedError'
     this.reason = reason
-    this.action = action
   }
 }
 
@@ -163,7 +139,7 @@ export function wakeRefusalText(reason: WakeBlockReason, detail: string): string
   const retry = 'Then retry the route once the session is live.'
   if (reason === 'memory-budget') return `${detail}. Let host RSS fall below the budget (including process swap where available) before asking the owner to open the target from DSH Sessions. ${retry}`
   if (reason === 'heap-budget') return `${detail}. Wait for V8 heap usage to fall below the ceiling, or ask the owner to restart the host in a maintenance window to release heap memory. ${retry}`
-  if (reason === 'log-too-large' || reason === 'heap-expansion') return `${detail}. Ask the owner to rotate the log or, if the host has enough memory for full replay, open the target from DSH Sessions. ${retry}`
+  if (reason === 'heap-expansion') return `${detail}. Ask the owner to rotate the log or, if the host has enough memory for full replay, open the target from DSH Sessions. ${retry}`
   return `${detail}. Ask the owner to open the target from DSH Sessions. ${retry}`
 }
 
@@ -199,13 +175,9 @@ export function isSessionWakeExcluded(sessionId: string, excludeSessions: readon
   return false
 }
 
-/**
- * Evaluate whether `sessionId` may be woken on `path` given exclude list, RSS + V8 heap headroom
- * (including estimated log expansion), and log-size cap.
- */
+/** Whether `sessionId` may be loaded, given the exclude list and the headroom of RSS and V8's heap (with its log's estimated expansion). */
 export function checkWakeAdmission(input: {
   readonly sessionId: string
-  readonly path: WakePath
   readonly config: WakeGuardConfig
   readonly logSizeBytes?: number
   readonly rssBytes: number
@@ -214,12 +186,11 @@ export function checkWakeAdmission(input: {
   readonly heapSizeLimitBytes?: number
   readonly expansionFactor?: number
 }): WakeAdmission {
-  const { sessionId, path, config, logSizeBytes, rssBytes, heapUsedBytes, heapSizeLimitBytes, expansionFactor } = input
+  const { sessionId, config, logSizeBytes, rssBytes, heapUsedBytes, heapSizeLimitBytes, expansionFactor } = input
   if (isSessionWakeExcluded(sessionId, config.excludeSessions)) {
     return {
       allow: false,
       reason: 'excluded',
-      action: 'skip',
       detail: `session "${sessionId}" is excluded from automatic/route wake by wakeExcludeSessions`,
     }
   }
@@ -232,49 +203,11 @@ export function checkWakeAdmission(input: {
     return {
       allow: false,
       reason: 'memory-budget',
-      action: 'defer',
       rssBytes,
       ...(swapBytes !== undefined ? { swapBytes } : {}),
       ...(logSizeBytes !== undefined ? { logSizeBytes } : {}),
-      detail: `wake deferred: host ${swapBytes === undefined ? 'RSS' : 'RSS + swap'} (${formatMiB(footprint)}) reached wakeMemoryBudgetMiB (${String(budgetMiB)} MiB)`,
+      detail: `wake refused: host ${swapBytes === undefined ? 'RSS' : 'RSS + swap'} (${formatMiB(footprint)}) reached wakeMemoryBudgetMiB (${String(budgetMiB)} MiB)`,
     }
-  }
-  let deferredOversized = false
-  const maxLogMiB = typeof config.maxLogMiB === 'number' && Number.isFinite(config.maxLogMiB) && config.maxLogMiB > 0
-    ? config.maxLogMiB
-    : 0
-  if (maxLogMiB > 0 && logSizeBytes !== undefined && logSizeBytes > maxLogMiB * MIB) {
-    const policy = config.overLimitPolicy ?? 'skip'
-    if (policy === 'queue') {
-      return {
-        allow: false,
-        reason: 'log-too-large',
-        action: 'defer',
-        logSizeBytes,
-        detail: `session "${sessionId}" exceeds wakeMaxLogMiB (${String(maxLogMiB)} MiB) with a ${formatMiB(logSizeBytes)} log`,
-      }
-    }
-    if (policy === 'skip') {
-      return {
-        allow: false,
-        reason: 'log-too-large',
-        action: 'skip',
-        logSizeBytes,
-        detail: `session "${sessionId}" wake skipped: log size ${formatMiB(logSizeBytes)} exceeds wakeMaxLogMiB (${String(maxLogMiB)} MiB)`,
-      }
-    }
-    if (path === 'boot') {
-      return {
-        allow: false,
-        reason: 'log-too-large',
-        action: 'defer',
-        logSizeBytes,
-        detail: `session "${sessionId}" boot wake deferred: log size ${formatMiB(logSizeBytes)} exceeds wakeMaxLogMiB (${String(maxLogMiB)} MiB)`,
-      }
-    }
-    // Under defer, a large log may wake on demand or after reconcile cooldown,
-    // but only after passing the heap checks below.
-    deferredOversized = true
   }
   const hasHeapUsed = typeof heapUsedBytes === 'number' && Number.isFinite(heapUsedBytes) && heapUsedBytes >= 0
   if (budgetMiB > 0 && hasHeapUsed) {
@@ -298,7 +231,6 @@ export function checkWakeAdmission(input: {
       return {
         allow: false,
         reason: currentPressure ? 'heap-budget' : 'heap-expansion',
-        action: !currentPressure && (config.overLimitPolicy ?? 'skip') === 'skip' ? 'skip' : 'defer',
         rssBytes,
         heapUsedBytes,
         ...(validHeapLimit !== undefined ? { heapSizeLimitBytes: validHeapLimit } : {}),
@@ -308,14 +240,11 @@ export function checkWakeAdmission(input: {
       }
     }
   }
-  return { allow: true, ...(deferredOversized ? { deferredOversized: true } : {}), ...(logSizeBytes !== undefined ? { logSizeBytes } : {}) }
+  return { allow: true }
 }
 
 interface QueuedWake<T> {
   readonly id: string
-  path: WakePath
-  priority: WakePriority
-  blocked?: WakeSkippedRecord
   readonly resolve: (value: T) => void
   readonly reject: (error: unknown) => void
 }
@@ -332,9 +261,8 @@ interface HeldSlot<T> {
 }
 
 /**
- * Global single-flight wake coordinator enforcing an optional concurrency cap (`0` = unlimited;
- * `>= 1` caps concurrent materializations), foreground-over-background ordering, and pre-launch memory-budget
- * admission re-checks (holding queued requests until RSS recovers instead of dropping them).
+ * Loads sessions: one flight per session, at most `maxConcurrent` at a time (`0` = unlimited), the others in the order they
+ * came. Each is checked again when its turn comes.
  */
 export class WakeCoordinator<T> {
   private readonly inFlight = new Map<string, Promise<T>>()
@@ -342,7 +270,6 @@ export class WakeCoordinator<T> {
   private readonly active = new Set<string>()
   private readonly queue: QueuedWake<T>[] = []
   private readonly recentBlocked: WakeSkippedRecord[] = []
-  private budgetRetryTimer: ReturnType<typeof setTimeout> | undefined
   private disposed = false
 
   constructor(private readonly deps: {
@@ -352,9 +279,8 @@ export class WakeCoordinator<T> {
     readonly readHeapStats?: () => WakeHeapStats
     readonly readLogSizeBytes: (id: string) => number | undefined
     readonly startMaterialize: (id: string) => Promise<T> | undefined
-    readonly canStartQueued?: (id: string, path: WakePath) => boolean
+    readonly canStartQueued?: (id: string) => boolean
     readonly now?: () => number
-    readonly memoryRetryMs?: number
   }) {}
 
   private now(): number {
@@ -371,47 +297,8 @@ export class WakeCoordinator<T> {
     return cap === 0 ? Number.POSITIVE_INFINITY : cap
   }
 
-  private armBudgetRetry(): void {
-    if (this.disposed || this.budgetRetryTimer !== undefined) return
-    const delayMs = typeof this.deps.memoryRetryMs === 'number' && Number.isFinite(this.deps.memoryRetryMs) && this.deps.memoryRetryMs > 0
-      ? Math.floor(this.deps.memoryRetryMs)
-      : DEFAULT_MEMORY_RETRY_MS
-    this.budgetRetryTimer = setTimeout(() => {
-      this.budgetRetryTimer = undefined
-      this.pump()
-    }, delayMs)
-    this.budgetRetryTimer.unref?.()
-  }
-
-  private clearBudgetRetry(): void {
-    if (this.budgetRetryTimer !== undefined) {
-      clearTimeout(this.budgetRetryTimer)
-      this.budgetRetryTimer = undefined
-    }
-  }
-
-  /** Re-check memory budget / concurrency and resume any held queued wakes. */
-  poke(): void {
-    this.pump()
-  }
-
   hasInFlight(id: string): boolean {
     return this.inFlight.has(id)
-  }
-
-  /**
-   * #1512: why a queued wake for `id` that something asked for is held: its own recorded hold, or, under `skip` and
-   * `defer`, the host-wide memory hold of a wake ahead of it, where the drain stops. Undefined when none is held, and for
-   * one the host queued by itself (at its start, or to reconcile): nothing waits for that.
-   */
-  heldReason(id: string): WakeBlockReason | undefined {
-    const legacy = this.deps.config().overLimitPolicy !== 'queue'
-    let ahead: WakeBlockReason | undefined
-    for (const entry of this.queue) {
-      if (entry.id === id) return entry.priority === 'foreground' ? entry.blocked?.reason ?? ahead : undefined
-      if (legacy && entry.blocked !== undefined && isGlobalWakeBudgetBlock(entry.blocked.reason)) ahead ??= entry.blocked.reason
-    }
-    return undefined
   }
 
   /**
@@ -464,12 +351,10 @@ export class WakeCoordinator<T> {
     return hold.waiters > 0
   }
 
-  recordBlocked(id: string, path: WakePath, admission: Extract<WakeAdmission, { allow: false }>): WakeSkippedRecord {
+  recordBlocked(id: string, admission: Extract<WakeAdmission, { allow: false }>): WakeSkippedRecord {
     const record: WakeSkippedRecord = {
       id,
-      path,
       reason: admission.reason,
-      action: admission.action,
       detail: admission.detail,
       at: this.now(),
       ...(admission.logSizeBytes !== undefined ? { logSizeBytes: admission.logSizeBytes } : {}),
@@ -487,84 +372,49 @@ export class WakeCoordinator<T> {
   }
 
   /**
-   * #1488: the refusal a wake on `path` meets whatever the host's memory does: the session is in
-   * `wakeExcludeSessions`, or its log is over `wakeMaxLogMiB` under a policy that refuses that path.
-   * Memory and heap refusals pass as memory frees up, so no memory reading goes in: the exclusion and
-   * the log size decide alone, with the log's own replay estimate on an empty heap (#1525): no memory freed later lets
-   * a session wake whose log alone reaches the wake budget.
+   * #1488: the refusal the session meets whatever the host's memory does: it is in `wakeExcludeSessions`, or its log alone
+   * would fill the wake budget. Memory and heap refusals pass as memory frees up, so no memory reading goes in: the exclusion
+   * and the log's own replay estimate on an empty heap (#1525) decide.
    */
-  lastingRefusal(id: string, path: WakePath): Extract<WakeAdmission, { allow: false }> | undefined {
+  lastingRefusal(id: string): Extract<WakeAdmission, { allow: false }> | undefined {
     const config = this.deps.config()
-    const maxLogMiB = typeof config.maxLogMiB === 'number' && Number.isFinite(config.maxLogMiB) && config.maxLogMiB > 0
-      ? config.maxLogMiB
-      : 0
-    const budgetMiB = typeof config.memoryBudgetMiB === 'number' && Number.isFinite(config.memoryBudgetMiB) && config.memoryBudgetMiB > 0
-      ? config.memoryBudgetMiB
-      : 0
-    const heapStats = budgetMiB > 0 ? this.deps.readHeapStats?.() : undefined
+    const heapStats = this.budgeted(config) ? this.deps.readHeapStats?.() : undefined
     const admission = checkWakeAdmission({
       sessionId: id,
-      path,
       config,
-      ...(maxLogMiB > 0 || heapStats !== undefined ? { logSizeBytes: this.deps.readLogSizeBytes(id) } : {}),
       rssBytes: 0,
-      ...(heapStats !== undefined ? { heapUsedBytes: 0, heapSizeLimitBytes: heapStats.heapSizeLimit } : {}),
+      ...(heapStats !== undefined ? { logSizeBytes: this.deps.readLogSizeBytes(id), heapUsedBytes: 0, heapSizeLimitBytes: heapStats.heapSizeLimit } : {}),
     })
     return admission.allow ? undefined : admission
   }
 
-  check(id: string, path: WakePath): WakeAdmission {
+  private budgeted(config: WakeGuardConfig): boolean {
+    return typeof config.memoryBudgetMiB === 'number' && Number.isFinite(config.memoryBudgetMiB) && config.memoryBudgetMiB > 0
+  }
+
+  check(id: string): WakeAdmission {
     const config = this.deps.config()
-    if (isSessionWakeExcluded(id, config.excludeSessions)) {
-      return checkWakeAdmission({ sessionId: id, path, config, rssBytes: 0 })
-    }
-    const budgetMiB = typeof config.memoryBudgetMiB === 'number' && Number.isFinite(config.memoryBudgetMiB) && config.memoryBudgetMiB > 0
-      ? config.memoryBudgetMiB
-      : 0
-    const rssBytes = budgetMiB > 0 ? this.deps.readRssBytes() : 0
-    const swapBytes = budgetMiB > 0 ? validSwapBytes(this.deps.readSwapBytes?.()) : undefined
-    if (budgetMiB > 0 && rssBytes + (swapBytes ?? 0) >= budgetMiB * MIB) {
-      return checkWakeAdmission({ sessionId: id, path, config, rssBytes, ...(swapBytes !== undefined ? { swapBytes } : {}) })
-    }
-    const heapStats = budgetMiB > 0 ? this.deps.readHeapStats?.() : undefined
-    const maxLogMiB = typeof config.maxLogMiB === 'number' && Number.isFinite(config.maxLogMiB) && config.maxLogMiB > 0
-      ? config.maxLogMiB
-      : 0
-    const needLogSize = maxLogMiB > 0 || (budgetMiB > 0 && heapStats !== undefined)
+    if (!this.budgeted(config) || isSessionWakeExcluded(id, config.excludeSessions)) return checkWakeAdmission({ sessionId: id, config, rssBytes: 0 })
+    const rssBytes = this.deps.readRssBytes()
+    const swapBytes = validSwapBytes(this.deps.readSwapBytes?.())
+    const heapStats = this.deps.readHeapStats?.()
     return checkWakeAdmission({
       sessionId: id,
-      path,
       config,
-      ...(needLogSize ? { logSizeBytes: this.deps.readLogSizeBytes(id) } : {}),
       rssBytes,
       ...(swapBytes !== undefined ? { swapBytes } : {}),
-      ...(heapStats !== undefined ? { heapUsedBytes: heapStats.heapUsed, heapSizeLimitBytes: heapStats.heapSizeLimit } : {}),
+      ...(heapStats !== undefined ? { logSizeBytes: this.deps.readLogSizeBytes(id), heapUsedBytes: heapStats.heapUsed, heapSizeLimitBytes: heapStats.heapSizeLimit } : {}),
     })
   }
 
-  /**
-   * Enqueue a session wake. Same-id callers share the single in-flight promise (promoting a queued background
-   * entry to foreground when a route arrives for it). Returns `undefined` only when no wake face is composed
-   * and an immediate launch attempt finds no materializer.
-   */
-  enqueue(id: string, path: WakePath, priority: WakePriority): Promise<T> | undefined {
+  /** Load a session; whoever asks for the same one shares the flight. `undefined` only when the host has no way to load one. */
+  enqueue(id: string): Promise<T> | undefined {
     const existing = this.inFlight.get(id)
     if (existing !== undefined) {
       // #1488: joining a slot held across an idle unload is what a waiter is. The runtime is
       // resumed for it once the release settles.
       const hold = this.held.get(id)
       if (hold !== undefined) hold.waiters += 1
-      if (priority === 'foreground') {
-        const idx = this.queue.findIndex(item => item.id === id)
-        if (idx >= 0 && this.queue[idx]!.priority !== 'foreground') {
-          const [entry] = this.queue.splice(idx, 1)
-          entry!.priority = 'foreground'
-          if (this.deps.config().overLimitPolicy === 'queue') entry!.path = path
-          const insertAt = this.queue.findIndex(item => item.priority !== 'foreground')
-          if (insertAt < 0) this.queue.push(entry!)
-          else this.queue.splice(insertAt, 0, entry!)
-        }
-      }
       return existing
     }
     if (this.disposed) return Promise.reject(new Error('wake coordinator disposed'))
@@ -572,40 +422,25 @@ export class WakeCoordinator<T> {
     // Fast path: when a concurrency slot is immediately free, invoke startMaterialize synchronously so callers
     // observing `undefined` (no wake face composed) preserve exact synchronous no-face semantics.
     if (this.active.size < this.concurrencyLimit() && this.queue.length === 0) {
-      const admission = this.check(id, path)
-      if (admission.allow) {
-        const started = this.deps.startMaterialize(id)
-        if (started === undefined) return undefined
-        this.active.add(id)
-        const flight = started.finally(() => {
-          this.active.delete(id)
-          if (this.inFlight.get(id) === flight) this.inFlight.delete(id)
-          this.pump()
-        })
-        this.inFlight.set(id, flight)
-        return flight
+      const admission = this.check(id)
+      if (!admission.allow) {
+        this.recordBlocked(id, admission)
+        return Promise.reject(new WakeBlockedError(admission.reason, admission.detail))
       }
-      if (!this.hold(path, admission)) {
-        this.recordBlocked(id, path, admission)
-        return Promise.reject(new WakeBlockedError(admission.reason, admission.action, admission.detail))
-      }
+      const started = this.deps.startMaterialize(id)
+      if (started === undefined) return undefined
+      this.active.add(id)
+      const flight = started.finally(() => {
+        this.active.delete(id)
+        if (this.inFlight.get(id) === flight) this.inFlight.delete(id)
+        this.pump()
+      })
+      this.inFlight.set(id, flight)
+      return flight
     }
 
-    let resolveWake!: (value: T) => void
-    let rejectWake!: (error: unknown) => void
-    const promise = new Promise<T>((resolve, reject) => {
-      resolveWake = resolve
-      rejectWake = reject
-    })
-    const entry: QueuedWake<T> = { id, path, priority, resolve: resolveWake, reject: rejectWake }
-    if (priority === 'foreground') {
-      const insertAt = this.queue.findIndex(item => item.priority !== 'foreground')
-      if (insertAt < 0) this.queue.push(entry)
-      else this.queue.splice(insertAt, 0, entry)
-    } else {
-      this.queue.push(entry)
-    }
-    const tracked = promise.finally(() => {
+    const queued = new Promise<T>((resolve, reject) => { this.queue.push({ id, resolve, reject }) })
+    const tracked = queued.finally(() => {
       if (this.inFlight.get(id) === tracked) this.inFlight.delete(id)
     })
     this.inFlight.set(id, tracked)
@@ -613,56 +448,34 @@ export class WakeCoordinator<T> {
     return tracked
   }
 
-  private hold(path: WakePath, admission: Extract<WakeAdmission, { allow: false }>): boolean {
-    return path !== 'route' && canQueueBlockedWake(admission) && this.deps.config().overLimitPolicy === 'queue'
-  }
-
   private pump(): void {
-    if (this.disposed) return
-    let index = 0
-    while (this.active.size < this.concurrencyLimit() && index < this.queue.length) {
-      const entry = this.queue[index]!
-      if (this.deps.canStartQueued?.(entry.id, entry.path) === false) {
-        this.queue.splice(index, 1)
-        entry.reject(new Error('session no longer eligible for queued wake'))
+    while (!this.disposed && this.active.size < this.concurrencyLimit() && this.queue.length > 0) {
+      const { id, resolve, reject } = this.queue.shift()!
+      if (this.deps.canStartQueued?.(id) === false) {
+        reject(new Error('session no longer eligible for queued wake'))
         continue
       }
-      const admission = this.check(entry.id, entry.path)
+      const admission = this.check(id)
       if (!admission.allow) {
-        const legacyBudgetHold = isGlobalWakeBudgetBlock(admission.reason) && this.deps.config().overLimitPolicy !== 'queue'
-        if (this.hold(entry.path, admission) || legacyBudgetHold) {
-          if (entry.blocked?.reason !== admission.reason || entry.blocked.path !== entry.path) {
-            entry.blocked = this.recordBlocked(entry.id, entry.path, admission)
-          }
-          this.armBudgetRetry()
-          if (legacyBudgetHold) return
-          index += 1
-          continue
-        }
-        this.queue.splice(index, 1)
-        this.recordBlocked(entry.id, entry.path, admission)
-        entry.reject(new WakeBlockedError(admission.reason, admission.action, admission.detail))
+        this.recordBlocked(id, admission)
+        reject(new WakeBlockedError(admission.reason, admission.detail))
         continue
       }
-      this.queue.splice(index, 1)
-      const started = this.deps.startMaterialize(entry.id)
+      const started = this.deps.startMaterialize(id)
       if (started === undefined) {
-        entry.reject(new Error('materializer-unavailable'))
+        reject(new Error('materializer-unavailable'))
         continue
       }
-      this.active.add(entry.id)
-      void started.then(entry.resolve, entry.reject).finally(() => {
-        this.active.delete(entry.id)
+      this.active.add(id)
+      void started.then(resolve, reject).finally(() => {
+        this.active.delete(id)
         this.pump()
       })
     }
-    if (this.queue.length === 0) this.clearBudgetRetry()
   }
-
 
   dispose(): void {
     this.disposed = true
-    this.clearBudgetRetry()
     while (this.queue.length > 0) {
       const item = this.queue.shift()!
       item.reject(new Error('wake coordinator disposed'))
@@ -681,8 +494,6 @@ export class WakeCoordinator<T> {
       activeIds: [...this.active],
       queuedIds: this.queue.map(q => q.id),
       memoryBudgetMiB: typeof cfg.memoryBudgetMiB === 'number' && Number.isFinite(cfg.memoryBudgetMiB) && cfg.memoryBudgetMiB > 0 ? cfg.memoryBudgetMiB : 0,
-      maxLogMiB: typeof cfg.maxLogMiB === 'number' && Number.isFinite(cfg.maxLogMiB) && cfg.maxLogMiB > 0 ? cfg.maxLogMiB : 0,
-      overLimitPolicy: cfg.overLimitPolicy ?? 'skip',
       excludedCount: Array.isArray(cfg.excludeSessions) ? cfg.excludeSessions.filter(s => typeof s === 'string' && s.trim() !== '').length : 0,
       rssMiB: Math.round((rssBytes / MIB) * 10) / 10,
       ...(swapBytes !== undefined ? { swapMiB: Math.round((swapBytes / MIB) * 10) / 10 } : {}),
@@ -690,7 +501,6 @@ export class WakeCoordinator<T> {
         heapUsedMiB: Math.round((heapStats.heapUsed / MIB) * 10) / 10,
         heapSizeLimitMiB: Math.round((heapStats.heapSizeLimit / MIB) * 10) / 10,
       } : {}),
-      queuedBlocked: this.queue.flatMap(entry => entry.blocked === undefined ? [] : [entry.blocked]),
       recentBlocked: [...this.recentBlocked],
     }
   }

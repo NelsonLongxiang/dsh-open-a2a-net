@@ -219,6 +219,7 @@ export function buildMemberToolsView(
   sessionLoadedOf: ((sessionId: string) => boolean) | undefined,
   memberNameOf: (sessionId: string) => string | undefined,
   isAssistant?: (sessionId: string) => boolean,
+  toolsKnown?: (sessionId: string) => boolean,
 ): MemberToolsView[] {
   const regSet = new Set(registered)
   const teamMcpServers = (settings.mcp ?? []).map(s => s.name)
@@ -264,7 +265,7 @@ export function buildMemberToolsView(
         else if (regSet.has(name)) unresolved.push({ role: cls, name, session, reason: 'not-in-session-scope', nextStep: `Tool "${name}" is registered on this host, but not visible in session ${session}'s tool scope.` })
         else unresolved.push(classifyMissing(cls, name, registered, servers))
       } else {
-        if (regSet.has(name)) unresolved.push({ role: cls, name, session, reason: 'session-scope-unknown', nextStep: `Tool "${name}" is registered, but this session's tool scope is unknown. Load the session and verify its scope before treating the tool as effective.` })
+        if (regSet.has(name) || toolsKnown?.(session) === false) unresolved.push({ role: cls, name, session, reason: 'session-scope-unknown', nextStep: `Tool "${name}" is ${regSet.has(name) ? 'registered' : 'not registered for the whole host'}, ${regSet.has(name) ? 'but' : 'and'} this session's tool scope is unknown. Load the session and verify its scope before treating the tool as effective.` })
         else unresolved.push(classifyMissing(cls, name, registered, servers))
       }
     }

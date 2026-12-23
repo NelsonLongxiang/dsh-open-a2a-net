@@ -146,7 +146,6 @@ async function bootBuilderFixture() {
     peers: [],
     delegates: [],
     sessionNodes: true,
-    wakeJoinedOnBoot: false,
     dshHome: home,
     superagent: true,
     // #967 S1: this case pins the old timestamp gate's TB4 boundary, so it opts out of the new default explicitly.

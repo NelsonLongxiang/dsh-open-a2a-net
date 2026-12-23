@@ -44,6 +44,8 @@ export interface UserSessionFaceDeps {
   readonly idem?: PromptIdempotency
   /** Load the seat first when it is joined and not running. */
   readonly awaken?: (id: string) => Promise<void>
+  /** Ask a joined seat awake without waiting for it. */
+  readonly wake?: (id: string) => void
   readonly releasePath?: string
   readonly ownerDelegates?: Pick<OwnerDelegates, 'scheduledDelegateActive' | 'auditReleaseTimer'>
   readonly warn?: (message: string) => void
@@ -225,6 +227,7 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
   const releases = d.releasePath === undefined ? undefined : new OwnerReleases(releaseFile(d.releasePath), {
     deps: hostDeps,
     delegateActive: id => d.ownerDelegates?.scheduledDelegateActive(id) === true,
+    wake: d.wake,
     auditTimer: fields => d.ownerDelegates?.auditReleaseTimer(fields) === true,
     warn: message => d.warn?.(message),
   })

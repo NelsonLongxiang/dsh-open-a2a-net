@@ -116,7 +116,7 @@ describe('#1477 3b-3a: a relayed result through the real wiring', () => {
       const { id: own, face }: Sender = senders[id], to = face ?? own
       return `[A2A direct] (task ${receiptTransportId(id, to, receipt(id))}) 已验证来源 https://host-2.example.invalid from "beta/canvas/ops" (routed to ${to}) sent:\n\n${receipt(id)}`
     }
-    const node = await bootNode({ name: 'a', session: 'sess-a', team: 'a-zone', home, originClaimAudiences: [AUD], sessionNodes: true, wakeJoinedOnBoot: false, silent: true })
+    const node = await bootNode({ name: 'a', session: 'sess-a', team: 'a-zone', home, originClaimAudiences: [AUD], sessionNodes: true, silent: true })
     try {
       // The same result again gets the same answer, and is told to nobody again.
       for (const id of Object.keys(senders).flatMap(id => [id, id])) {
@@ -143,7 +143,7 @@ describe('#1477 3b-3a: a relayed result through the real wiring', () => {
     writeFileSync(join(home, 'sessions', '2026-12', ARCHIVED, 'session.0001.jsonl.zstd'), '')
     writeFileSync(join(home, 'a2a', 'joined.json'), JSON.stringify({ sessions: [ARCHIVED] }))
     const twin = await bootNode({ name: 'twin', session: 'sess-twin', team: 'a-zone', agentId: ID, sessionNodes: true, peers: [`http://127.0.0.1:${String(port)}`] })
-    const node = await bootNode({ name: 'a', session: 'sess-a', team: 'a-zone', agentId: ID, home, port, originClaimAudiences: [AUD], sessionNodes: true, wakeJoinedOnBoot: false, silent: true, peers: [twin.baseUrl] })
+    const node = await bootNode({ name: 'a', session: 'sess-a', team: 'a-zone', agentId: ID, home, port, originClaimAudiences: [AUD], sessionNodes: true, silent: true, peers: [twin.baseUrl] })
     try {
       for (const { baseUrl } of [twin, node]) expect((await globalThis.fetch(`${baseUrl}/__dsh_a2a/join`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id: ID }) })).status).toBe(200)
       await vi.waitFor(async () => {

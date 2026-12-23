@@ -8594,8 +8594,7 @@ export class SuperagentHost {
     if (loaded === undefined || !this.teamBound()) return out
     const { router, members } = this.settings
     const excluded = (id: string): boolean => this.d.sessionWakeExcluded?.(id) === true
-    // #990: a session whose log is over `wakeMaxLogMiB` is reported as that, and not as one that is not loaded. This alert
-    // is about memory, and a session that sleeps takes none.
+    // #990: this alert is about memory, and a session that sleeps takes none.
     const sessionLogSnapshot = (() => { try { return this.d.sessionLogHealth?.() } catch { return undefined } })()
     const sessionLogEval = sessionLogHealthProblems({ router, members, loaded: member => this.hasRuntime(member), excluded, snapshot: sessionLogSnapshot })
     if (this.d.bootSettled?.() !== false) {
@@ -8604,12 +8603,8 @@ export class SuperagentHost {
     }
     // #1502: a seat unloaded for being idle counts as loaded (work wakes it), so a wake that failed for its work is said
     // here, while the host boots too: it is a wake that failed, not a session still on its way up.
-    // #1512: under `skip` and `defer` the wake may be held in the host's queue instead; that is what the work waits for now,
-    // even after an earlier wake failed.
     for (const member of router === undefined ? members : [router, ...members]) {
-      const held = loaded(member) ? this.d.wakeHeld?.(member) : undefined
-      const why = loaded(member) && held === undefined ? this.d.wakeRefused?.(member) : undefined
-      if (held !== undefined) out.push({ code: 'member-wake-held', session: member, detail: held })
+      const why = loaded(member) ? this.d.wakeRefused?.(member) : undefined
       if (why !== undefined) out.push({ code: 'member-wake-refused', session: member, detail: why })
     }
     out.push(...sessionLogEval.problems)
@@ -8829,7 +8824,7 @@ export class SuperagentHost {
   /** A shared diagnostic for settings writes and health; state uses the same per-member resolver. */
   private unresolvedExtraTools(registered: readonly string[] | undefined): readonly UnresolvedExtraTool[] {
     const host = resolveExtraTools(this.settingsValue.extraTools, registered, (this.settingsValue.mcp ?? []).map(s => s.name)).unresolved
-    const members = buildMemberToolsView(this.settings, registered, this.d.sessionTools, this.d.sessionLoaded, id => cleanName(this.memberName(id)), id => this.isAssistant(id))
+    const members = buildMemberToolsView(this.settings, registered, this.d.sessionTools, this.d.sessionLoaded, id => cleanName(this.memberName(id)), id => this.isAssistant(id), this.d.toolsKnown)
     const unique = new Map<string, UnresolvedExtraTool>()
     // A role with member rows has per-session evidence; the host fallback only covers roles without a session.
     const fallback = host.filter(item => !members.some(row => grantClass(row.role) === item.role))
@@ -8843,7 +8838,7 @@ export class SuperagentHost {
   /** #920: per-member effective and unresolved extraTools against the host registry and loaded session scopes. */
   memberTools(): MemberToolsView[] {
     const registered = this.d.registeredTools?.()
-    return buildMemberToolsView(this.settings, registered, this.d.sessionTools, this.d.sessionLoaded, id => cleanName(this.memberName(id)), id => this.isAssistant(id))
+    return buildMemberToolsView(this.settings, registered, this.d.sessionTools, this.d.sessionLoaded, id => cleanName(this.memberName(id)), id => this.isAssistant(id), this.d.toolsKnown)
   }
 
   /** When a waiting Assignment began waiting: its createdAt, or undefined when the ticket or Assignment is gone. */

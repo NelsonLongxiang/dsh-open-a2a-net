@@ -43,7 +43,6 @@ async function mount(): Promise<{ port: number; dispose: () => Promise<void> }> 
   apply(ctx, {
     apiKey: '', originClaimWindow: true /* #64: unsigned fixture deliveries */, session: 'gh60-test', team: 'dsh', routeTimeoutMs: 60_000, flushTimeoutMs: 300_000,
     announce: false, agentName: 'gh60 node', peers: [], delegates: [], sessionNodes: true,
-    wakeJoinedOnBoot: false, wakePrewarmDelayMs: 0, wakePrewarmQuietMs: 0, wakeBootStaggerMs: 3_000,
     stateColdRowsTtlMs: 5_000, cardCacheTtlMs: 60_000, cardCacheNegativeTtlMs: 30_000,
     remoteRowsTtlMs: 15_000, dshHome: home, cardTtlMs: 172_800_000,
   } satisfies Config)

@@ -69,7 +69,6 @@ describe('gh#34 owner-settings face (end-to-end)', () => {
       peers: [],
       delegates: [],
       sessionNodes: true,
-      wakeJoinedOnBoot: false,
       dshHome: home,
       cardTtlMs: 172_800_000,
       // A host from before #282 still has the key: it is ignored and no face echoes it.

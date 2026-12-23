@@ -39,7 +39,7 @@ function makeConfig(overrides: Partial<Config> = {}): Config {
   return {
     apiKey: 'sekrit', session: 'sess-1', team: 'dsh', routeTimeoutMs: 60_000, flushTimeoutMs: 300_000,
     announce: false, agentName: 'admission test node', peers: [], delegates: [], peerAllowlist: [], referralLearning: true,
-    sessionNodes: false, wakeJoinedOnBoot: false, wakePrewarmDelayMs: 0, wakePrewarmQuietMs: 0, wakeBootStaggerMs: 3_000,
+    sessionNodes: false,
     stateColdRowsTtlMs: 5_000, cardCacheTtlMs: 60_000, cardCacheNegativeTtlMs: 30_000, remoteRowsTtlMs: 15_000,
     cardTtlMs: 172_800_000, dshHome: tmpHome(), ...overrides,
   } as Config

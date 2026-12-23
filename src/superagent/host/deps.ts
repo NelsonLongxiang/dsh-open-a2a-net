@@ -29,15 +29,9 @@ export interface SuperagentHostDeps {
    * loaded, so its health says this instead of `member-not-loaded`.
    */
   readonly wakeRefused?: (sessionId: string) => string | undefined
-  /**
-   * #1512: why the wake of a member that sleeps waits in the host's wake queue (under `skip` and
-   * `defer` a routed wake is held there while the host is over its memory budget); undefined otherwise. Such a member
-   * counts as loaded and as waking, so its work waits for it: its health says this instead.
-   */
-  readonly wakeHeld?: (sessionId: string) => string | undefined
   /** #1410: whether a local session is excluded from automatic wake (`wakeExcludeSessions`); intentionally cold seats do not raise not-loaded health cards. */
   readonly sessionWakeExcluded?: (sessionId: string) => boolean
-  /** Whether the host has finished waking its sessions after starting: before that, one not loaded yet is no problem. */
+  /** Whether the host has been up for a while: before that, one not loaded yet is no problem. */
   readonly bootSettled?: () => boolean
   /** #961 S1: when true, role & rule definitions live in the resident system-prompt section, so ticket cards omit repeated role/rule lines. Default false. */
   readonly teamRoleInPrompt?: boolean
@@ -83,6 +77,8 @@ export interface SuperagentHostDeps {
   readonly registeredTools?: () => readonly string[] | undefined
   /** #920: the tool names visible in one loaded session's scope, or undefined when unloaded or unavailable. */
   readonly sessionTools?: (sessionId: string) => readonly string[] | undefined
+  /** Whether this host knows a session's tools: one it has not loaded since it started may have some of its own. */
+  readonly toolsKnown?: (sessionId: string) => boolean
   /** Make the team's ygl-trees project in the team workspace (design Y1c); idempotent. */
   readonly ensureYglProject?: (name: string) => void
   /** The team's own ygl-trees workspace directory (default `teamYglHome()`, #1241). */

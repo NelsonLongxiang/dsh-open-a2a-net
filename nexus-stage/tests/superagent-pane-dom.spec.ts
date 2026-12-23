@@ -75,7 +75,7 @@ describe('team tab helpers', () => {
     expect(sick.map(p => p.tone)).toEqual(['danger', 'warn'])
     // The banner shows the host's words (#1525); the tone still comes from the code.
     expect(sick.map(p => p.text)).toEqual(['成员会话 小 x 没有加载，也叫不醒（例如已离开网络、会话记录不在了，或日志太大），工单派不给它：让它重新入网，或请总工改派', '工单「写文档」已经 90 分钟没有动静'])
-    expect(problemsOf(state({ health: [{ code: 'member-wake-held', session: 'session-z' }] }), NOW)).toEqual([{ tone: 'danger', text: 'member-wake-held' }])
+    expect(problemsOf(state({ health: [{ code: 'member-wake-refused', session: 'session-z' }] }), NOW)).toEqual([{ tone: 'danger', text: 'member-wake-refused' }])
     // Field report 2026-11-19: queued tickets say what they wait for; waiting cannot clear a member that left (danger).
     const queued = problemsOf(state({ health: [{ code: 'tickets-queued', reason: 'member-busy', session: 'session-x', count: 3, minutes: 90, title: 'R1 整改', text: '3 张工单排队超过 90 分钟（最久的是「R1 整改」）：在等成员 小 x，它手上的工单没结束；可让总工用 superagent_assign 改派给空闲成员' }, { code: 'tickets-queued', reason: 'member-absent', session: 'session-y', count: 1, minutes: 70, title: '修文档', text: '1 张工单排队超过 70 分钟（最久的是「修文档」）：在等成员 小 y，它已不在团队里；请总工改派' }] }), NOW)
     expect(queued.map(p => p.tone)).toEqual(['warn', 'danger'])

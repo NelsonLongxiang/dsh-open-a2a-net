@@ -47,14 +47,6 @@ function makeConfig(overrides: Partial<Config> = {}): Config {
     peers: [],
     delegates: [],
     sessionNodes: true,
-    wakeJoinedOnBoot: false,
-    wakePrewarmDelayMs: 0,
-    wakePrewarmQuietMs: 0,
-    wakeBootStaggerMs: 3_000,
-    wakeReconcile: false,
-    wakeReconcileIntervalMs: 60_000,
-    wakeReconcileBackoffBaseMs: 5_000,
-    wakeReconcileMaxBackoffMs: 600_000,
     // teamScopeRouting rides the schema default (phase-2: true) — the
     // helper must not pin the old default over it.
     stateColdRowsTtlMs: 5_000,

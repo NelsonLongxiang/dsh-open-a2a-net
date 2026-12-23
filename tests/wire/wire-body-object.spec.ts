@@ -26,8 +26,8 @@ async function harness(apiKey: string): Promise<string> {
   apply(ctx, {
     apiKey, session: 'wire-body-test', team: 'dsh', routeTimeoutMs: 60_000,
     flushTimeoutMs: 300_000, announce: false, agentName: 'wire body node', peers: [],
-    delegates: [], sessionNodes: true, wakeJoinedOnBoot: false, wakePrewarmDelayMs: 0,
-    wakePrewarmQuietMs: 0, wakeBootStaggerMs: 3_000, stateColdRowsTtlMs: 5_000,
+    delegates: [], sessionNodes: true,
+    stateColdRowsTtlMs: 5_000,
     cardCacheTtlMs: 60_000, cardCacheNegativeTtlMs: 30_000, remoteRowsTtlMs: 15_000,
     dshHome: mkdtempSync(join(tmpdir(), 'a2a-wire-body-')), cardTtlMs: 172_800_000,
   })

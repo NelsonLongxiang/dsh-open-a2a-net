@@ -1,11 +1,11 @@
 /**
  * #990 plugin-side OOM mitigation tests:
  * - read-only `session-log-health` evaluation & TTL cache (`statSync` metadata only)
- * - `SuperagentHost.health()` `session-log-oversized` emission & `not-loaded` suppression when `wakeMaxLogMiB` blocks wake
+ * - `SuperagentHost.health()` `session-log-oversized` emission & `not-loaded` suppression for archived sessions
  * - `HealthReminders`, `TeamHealthBanner` (zh/en), `NodeOps.status()`, and `/__dsh_a2a/state` `sessionLogs` wiring.
  */
 import { mkdtempSync } from '../temp-dirs.ts'
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, it } from 'vitest'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -15,7 +15,6 @@ import ToolRuntime from '@deepseek-ai/dsh-tools'
 import TimerService from '@deepseek-ai/cordis-plugin-timer'
 import WebServer from '@deepseek-ai/dsh-host-webserver'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { SessionId } from '@deepseek-ai/dsh-session'
 import { apply, type Config } from '../../src/index.ts'
 import {
   createCachedSessionLogHealthReader,
@@ -60,21 +59,18 @@ function writeSessionLog(home: string, sessionId: string, bytes: number): void {
 }
 
 describe('#990 session-log-health pure evaluation & alerts', () => {
-  it('summarizes log sizes, flags loaded/cold/wake-blocked oversized sessions, and caps top list', () => {
+  it('summarizes log sizes, flags loaded and cold oversized sessions, and caps top list', () => {
     const snap = evaluateSessionLogHealth({
       entries: [
         { id: 'sess-small', sizeBytes: 2 * MIB },
         { id: 'sess-loaded-big', sizeBytes: 64 * MIB },
-        { id: 'sess-cold-blocked', sizeBytes: 80 * MIB },
-        { id: 'sess-cold-excluded', sizeBytes: 90 * MIB },
+        { id: 'sess-cold-a', sizeBytes: 80 * MIB },
+        { id: 'sess-cold-b', sizeBytes: 90 * MIB },
         { id: 'sess-cold-warn', sizeBytes: 52 * MIB },
         { id: 'sess-mid', sizeBytes: 10 * MIB },
       ],
       isLoaded: id => id === 'sess-loaded-big' || id === 'sess-small',
-      isExcluded: id => id === 'sess-cold-excluded',
       warnMiB: 50,
-      wakeMaxLogMiB: 60,
-      wakeOverLimitPolicy: 'skip',
       memoryUsage: { rss: 1500 * MIB, heapUsed: 900 * MIB },
       topCap: 3,
       nowMs: Date.parse('2026-12-16T00:00:00Z'),
@@ -84,13 +80,9 @@ describe('#990 session-log-health pure evaluation & alerts', () => {
     expect(snap.reading.loadedSessions).toBe(2)
     expect(snap.reading.totalLogMiB).toBe(298)
     expect(snap.reading.oversizedCount).toBe(4)
-    expect(snap.reading.wakeBlockedCount).toBe(1)
     expect(snap.reading.rssMiB).toBe(1500)
     expect(snap.reading.heapUsedMiB).toBe(900)
-    expect(snap.reading.top.map(e => e.id)).toEqual(['sess-cold-excluded', 'sess-cold-blocked', 'sess-loaded-big'])
-    expect(snap.sizeOf('sess-cold-blocked')?.wakeBlocked).toBe(true)
-    expect(snap.sizeOf('sess-cold-excluded')?.wakeBlocked).toBe(false)
-    expect(snap.sizeOf('sess-loaded-big')?.wakeBlocked).toBe(false)
+    expect(snap.reading.top.map(e => e.id)).toEqual(['sess-cold-b', 'sess-cold-a', 'sess-loaded-big'])
     expect(snap.sizeOf('sess-loaded-big')?.estimatedHeapMinMiB).toBe(Math.round(64 * 5.7))
     expect(snap.sizeOf('sess-loaded-big')?.estimatedHeapMaxMiB).toBe(Math.round(64 * 8))
     expect(snap.sizeOf('sess-loaded-big')?.estimatedHeapMiB).toBe(Math.round(64 * 8))
@@ -108,8 +100,6 @@ describe('#990 session-log-health pure evaluation & alerts', () => {
       isLoaded: () => true,
       warnMiB: 50,
       totalWarnMiB: 100,
-      wakeMaxLogMiB: 0,
-      wakeOverLimitPolicy: 'skip',
       memoryUsage: { rss: 1551 * MIB, heapUsed: 980 * MIB },
       nowMs,
     })
@@ -138,98 +128,43 @@ describe('#990 session-log-health pure evaluation & alerts', () => {
     expect(problemText(problems[0]!)).toContain('f94b3039:41.7MiB')
   })
 
-  it.each(['defer', 'queue'] as const)('reports wake-deferred health under %s and suppresses not-loaded alerts', policy => {
+  it('says of a large log whether it is in memory, and says nothing of one that is archived, excluded or long untouched', () => {
     const nowMs = Date.parse('2026-12-17T00:00:00Z')
-    const tenDaysAgo = nowMs - 10 * 24 * 3_600_000
     const snap = evaluateSessionLogHealth({
       entries: [
+        { id: 'router-cold-big', sizeBytes: 72 * MIB, mtimeMs: nowMs - 60_000 },
+        { id: 'member-loaded-big', sizeBytes: 55 * MIB, mtimeMs: nowMs - 60_000 },
+        { id: 'member-cold-excluded', sizeBytes: 88 * MIB, mtimeMs: nowMs - 60_000 },
         { id: 'archived-big', sizeBytes: 80 * MIB, mtimeMs: nowMs - 60_000 },
-        { id: 'stale-cold-big', sizeBytes: 70 * MIB, mtimeMs: tenDaysAgo },
-        { id: 'deferred-big', sizeBytes: 65 * MIB, mtimeMs: nowMs - 60_000 },
+        { id: 'stale-cold-big', sizeBytes: 70 * MIB, mtimeMs: nowMs - 10 * 24 * 3_600_000 },
+        { id: 'member-small-cold', sizeBytes: 1 * MIB, mtimeMs: nowMs - 60_000 },
       ],
-      isLoaded: () => false,
+      isLoaded: id => id === 'member-loaded-big',
       isArchived: id => id === 'archived-big',
       warnMiB: 50,
       totalWarnMiB: 100,
-      wakeMaxLogMiB: 60,
-      wakeOverLimitPolicy: policy,
-      nowMs,
-    })
-
-    expect(snap.sizeOf('archived-big')?.archived).toBe(true)
-    expect(snap.sizeOf('archived-big')?.oversized).toBe(false)
-    expect(snap.sizeOf('deferred-big')?.wakeDeferred).toBe(true)
-    expect(snap.reading.wakeDeferredCount).toBe(2)
-
-    const { problems, suppressNotLoaded } = sessionLogHealthProblems({
-      members: ['archived-big', 'stale-cold-big', 'deferred-big'],
-      loaded: () => false,
-      excluded: () => false,
-      archived: id => id === 'archived-big',
-      snapshot: snap,
-    })
-
-    expect(suppressNotLoaded.has('archived-big')).toBe(true)
-    expect(suppressNotLoaded.has('deferred-big')).toBe(true)
-    expect(problems.some(p => p.session === 'archived-big')).toBe(false)
-    const deferredProblem = problems.find(p => p.session === 'deferred-big')
-    expect(deferredProblem?.code).toBe('session-log-oversized')
-    expect(deferredProblem?.reason).toBe('wake-deferred')
-    expect(problemText(deferredProblem!)).toContain(`（${policy}），已延后自动加载`)
-    expect(problemText(deferredProblem!)).toContain('先原地轮换日志')
-    expect(problemText(deferredProblem!)).toContain('确认宿主内存足以完整回放后，也可由属主从 DSH 会话页手动打开')
-    expect(problemText(deferredProblem!)).toContain('待席位上线后重试路由')
-
-    // With wakeMaxLogMiB=0, stale cold logs (>7d untouched) do not emit false-positive cold alerts.
-    const snapNoCap = evaluateSessionLogHealth({
-      entries: [{ id: 'stale-cold-big', sizeBytes: 70 * MIB, mtimeMs: tenDaysAgo }],
-      isLoaded: () => false,
-      warnMiB: 50,
-      totalWarnMiB: 100,
-      wakeMaxLogMiB: 0,
-      wakeOverLimitPolicy: 'skip',
-      nowMs,
-    })
-    expect(snapNoCap.sizeOf('stale-cold-big')?.staleCold).toBe(true)
-    expect(snapNoCap.reading.oversizedCount).toBe(0)
-    expect(sessionLogHealthProblems({ members: ['stale-cold-big'], loaded: () => false, excluded: () => false, snapshot: snapNoCap }).problems).toHaveLength(0)
-  })
-
-  it('suppresses not-loaded alerts for wake-blocked sessions and emits session-log-oversized instead', () => {
-    const snap = evaluateSessionLogHealth({
-      entries: [
-        { id: 'router-big', sizeBytes: 72 * MIB },
-        { id: 'member-loaded-big', sizeBytes: 55 * MIB },
-        { id: 'member-cold-excluded', sizeBytes: 88 * MIB },
-        { id: 'member-small-cold', sizeBytes: 1 * MIB },
-      ],
-      isLoaded: id => id === 'member-loaded-big',
-      isExcluded: id => id === 'member-cold-excluded',
-      warnMiB: 50,
-      wakeMaxLogMiB: 60,
-      wakeOverLimitPolicy: 'skip',
       memoryUsage: { rss: 512 * MIB, heapUsed: 256 * MIB },
+      nowMs,
     })
+    expect(snap.sizeOf('archived-big')).toMatchObject({ archived: true, oversized: false })
+    expect(snap.sizeOf('stale-cold-big')).toMatchObject({ staleCold: true, oversized: false })
+    expect(snap.reading.oversizedCount).toBe(3)
 
     const { problems, suppressNotLoaded } = sessionLogHealthProblems({
-      router: 'router-big',
-      members: ['member-loaded-big', 'member-cold-excluded', 'member-small-cold'],
+      router: 'router-cold-big',
+      members: ['member-loaded-big', 'member-cold-excluded', 'archived-big', 'stale-cold-big', 'member-small-cold'],
       loaded: id => id === 'member-loaded-big',
       excluded: id => id === 'member-cold-excluded',
       snapshot: snap,
     })
-
-    expect(suppressNotLoaded.has('router-big')).toBe(true)
-    expect(suppressNotLoaded.has('member-small-cold')).toBe(false)
+    expect([...suppressNotLoaded]).toEqual(['archived-big'])
     expect(problems.map(p => ({ code: p.code, session: p.session, reason: p.reason }))).toEqual([
-      { code: 'session-log-oversized', session: 'router-big', reason: 'wake-blocked' },
+      { code: 'session-log-oversized', session: 'router-cold-big', reason: 'cold' },
       { code: 'session-log-oversized', session: 'member-loaded-big', reason: 'loaded' },
     ])
-    const wakeBlockedText = problemText(problems[0]!)
-    expect(problemKey(problems[0]!)).toBe('session-log-oversized:router-big')
-    expect(wakeBlockedText).toContain('（skip），已阻止自动加载')
-    expect(wakeBlockedText).toContain('确认宿主内存足以完整回放后，也可由属主从 DSH 会话页手动打开')
-    expect(wakeBlockedText).not.toContain('打开这个会话即可')
+    expect(problemKey(problems[0]!)).toBe('session-log-oversized:router-cold-big')
+    expect(problemText(problems[0]!)).toContain('（当前未加载）；有事叫醒它时要整份载入，建议先轮换日志')
+    expect(problemText(problems[1]!)).toContain('当前常驻内存')
   })
 
   it('caches snapshots within TTL and refreshes after TTL expires', () => {
@@ -241,8 +176,6 @@ describe('#990 session-log-health pure evaluation & alerts', () => {
         entries: [{ id: 's1', sizeBytes: calls * MIB }],
         isLoaded: () => false,
         warnMiB: 50,
-        wakeMaxLogMiB: 0,
-        wakeOverLimitPolicy: 'skip',
         nowMs: now,
       })
     }, { ttlMs: 30_000, now: () => now })
@@ -277,8 +210,6 @@ describe('#990 session-log-health pure evaluation & alerts', () => {
       entries: [{ id: 'sess-1', sizeBytes: 60 * MIB }],
       isLoaded: () => true,
       warnMiB: 50,
-      wakeMaxLogMiB: 0,
-      wakeOverLimitPolicy: 'skip',
       memoryUsage: { rss: 400 * MIB, heapUsed: 200 * MIB },
     }).reading
     const ops = new NodeOps({ root: pkgDir, dir: join(root, 'node-ops'), sessionLogHealth: () => reading })
@@ -287,7 +218,7 @@ describe('#990 session-log-health pure evaluation & alerts', () => {
     expect(status.sessionLogs?.totalLogMiB).toBe(60)
   })
 
-  it('exposes sessionLogs on /__dsh_a2a/state and skips waking oversized logs while waking normal logs', async () => {
+  it('exposes sessionLogs on /__dsh_a2a/state', async () => {
     const home = mkdtempSync(join(tmpdir(), 'a2a-session-log-health-'))
     const smallId = '11111111-1111-4111-8111-111111111111'
     const bigId = '22222222-2222-4222-8222-222222222222'
@@ -301,47 +232,25 @@ describe('#990 session-log-health pure evaluation & alerts', () => {
     await ctx.plugin(TimerService)
     await ctx.plugin(WebServer, { host: '127.0.0.1', port: 0 })
     await ctx.plugin(FakeAgentsService)
-    const agents = ctx.get('agents') as unknown as FakeAgentsService
-    const woken: string[] = []
-    ctx.provide('sessionController', {
-      resolveAgent: vi.fn(async (sid: SessionId) => {
-        const id = String(sid)
-        woken.push(id)
-        const agent = { id: SessionId(id), session: { id: SessionId(id), snapshotEvents: () => [] }, turnStatus: () => 'idle', steer: vi.fn(), followup: vi.fn() } as unknown as Agent
-        agents.map.set(id, agent)
-        ctx.emit('agent/created' as never, { agent } as never)
-        return { agent }
-      }),
-    } as never)
-
     const port = (ctx as unknown as { webServer: WebServer }).webServer.port
     const cfg = {
       apiKey: '', session: 'host-sess', team: 'dsh', routeTimeoutMs: 5_000, flushTimeoutMs: 300_000,
       announce: false, agentName: 'log-health-test', peers: [], delegates: [], sessionNodes: true,
-      wakeJoinedOnBoot: true, wakePrewarmDelayMs: 0, wakePrewarmQuietMs: 0, wakeBootStaggerMs: 0,
-      wakeReconcile: false, wakeReconcileIntervalMs: 50, wakeReconcileBackoffBaseMs: 50, wakeReconcileMaxBackoffMs: 5_000,
-      wakeExcludeSessions: [], sessionLogWarnMiB: 2, wakeMaxLogMiB: 2, wakeOverLimitPolicy: 'skip', wakeMaxConcurrent: 1, wakeMemoryBudgetMiB: 0,
+      wakeExcludeSessions: [], sessionLogWarnMiB: 2, wakeMaxConcurrent: 1, wakeMemoryBudgetMiB: 0,
       stateColdRowsTtlMs: 5_000, cardCacheTtlMs: 60_000, cardCacheNegativeTtlMs: 30_000, remoteRowsTtlMs: 15_000,
       dshHome: home, cardTtlMs: 172_800_000,
     } as unknown as Config
 
     try {
       apply(ctx, cfg)
-      await vi.waitFor(() => { expect(woken).toContain(smallId) }, { timeout: 3_000 })
-      expect(woken).toEqual([smallId])
-
       const res = await fetch(`http://127.0.0.1:${String(port)}/__dsh_a2a/state`)
       expect(res.status).toBe(200)
       const state = await res.json() as {
-        sessionLogs?: { totalSessions: number; oversizedCount: number; wakeBlockedCount: number; oversized: Array<{ id: string; wakeBlocked: boolean }> }
-        wakeGuard?: { recentBlocked: Array<{ id: string; reason: string }> }
+        sessionLogs?: { totalSessions: number; oversizedCount: number; oversized: Array<{ id: string }> }
       }
       expect(state.sessionLogs?.totalSessions).toBe(2)
       expect(state.sessionLogs?.oversizedCount).toBe(1)
-      expect(state.sessionLogs?.wakeBlockedCount).toBe(1)
       expect(state.sessionLogs?.oversized[0]?.id).toBe(bigId)
-      expect(state.sessionLogs?.oversized[0]?.wakeBlocked).toBe(true)
-      expect(state.wakeGuard?.recentBlocked.some(r => r.id === bigId && r.reason === 'log-too-large')).toBe(true)
     } finally {
       await ctx.fiber.dispose()
     }

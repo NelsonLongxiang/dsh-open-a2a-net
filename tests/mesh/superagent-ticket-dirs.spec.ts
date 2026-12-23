@@ -236,7 +236,6 @@ describe('#1420 GET /__dsh_a2a/superagent/ticket-dirs', () => {
         authorizationView: () => [], idempotencyStore: { size: () => 0, stats: () => ({}) },
         inFlightRoutes: [], recentActivity: [], teamAuditRing: [], reportRing: [],
         sessionNodes: new Map(), liveRoots: new Map(), mountSessionNode: () => {}, coldJoinedIds: () => [],
-        prewarmStatus: { state: 'idle', failed: [] }, reconcileStatus: { rows: [] },
         id8: (s: string) => s.slice(0, 8), sessionLabelOf: (s: string) => s, sessionTeamOf: () => '',
         localSessionOfHandle: () => undefined, canvasTeamsOfSession: () => [],
         nodeMetadataOf: () => ({}), canvasTeamOf: () => undefined, archivedSessionFilter: () => () => false,

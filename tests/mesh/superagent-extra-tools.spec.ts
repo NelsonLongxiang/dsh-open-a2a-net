@@ -91,7 +91,6 @@ describe('#920 end-to-end wiring through src/index.ts and /__dsh_a2a/superagent'
       peers: [],
       delegates: [],
       sessionNodes: true,
-      wakeJoinedOnBoot: false,
       dshHome: home,
       superagent: true,
     } as unknown as Config)

@@ -236,11 +236,15 @@ describe('#125 P2a: TaskLedger.delegateTask, persistence, receipt auth, and caps
       receiverSessionId: 'session-aaaa111100000000',
     })
 
-    // Delegate A -> B, then test rollback removes the hop cleanly
+    // Delegate A -> B, then test rollback removes the hop cleanly. A handoff does not start the reminders over, so one
+    // that fails again and again does not have them sent every two minutes.
+    const reminded = { version: 1, targetId: 'session-aaaa111100000000', attempts: 3, deliveredCount: 3, lastAttemptAt: now, nextAt: now + 7_200_000, requestId: 'reconcile:1', lastResult: 'delivered' } as const
+    ledger.saveReminders([{ taskId: 'direct-r1', state: reminded }])
     expect(ledger.delegateTask('direct-r1', { from: A, fromSessionId: 'session-aaaa111100000000', to: B, toSessionId: 'session-bbbb222200000000' }, [A, B]).ok).toBe(true)
     expect(ledger.rollbackDelegation('direct-r1', 99)).toBe(false)
     expect(ledger.rollbackDelegation('direct-r1', 1)).toBe(true)
     expect(ledger.find('direct-r1')?.delegations).toBeUndefined()
+    expect(ledger.reminderState('direct-r1')).toEqual(reminded)
 
     // Re-delegate A -> B
     now += 50

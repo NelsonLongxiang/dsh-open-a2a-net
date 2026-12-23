@@ -50,7 +50,7 @@ import { ExposureStore } from './exposure-store.ts'
 import { homeA2aBrought, loadSeatNames, onHomeA2aWritten, writeHomeA2a } from './owner-settings.ts'
 import { createLiveNetConfig, forgetPeerEntries, liveChange } from './live-net-config.ts'
 import { CLI_HANDLE_RE, CliDepositStore, markReturnedReceipt, remoteCliTarget, type ReceiptSettlement } from './cli-deposit.ts'
-import { WakeBlockedError, WakeCoordinator, canQueueBlockedWake, heapPressureWarning, isGlobalWakeBudgetBlock, readProcessSwapBytes, wakeRefusalText, type WakeBlockReason, type WakePath, type WakePriority } from './wake-guard.ts'
+import { WakeBlockedError, WakeCoordinator, heapPressureWarning, readProcessSwapBytes, wakeRefusalText, type WakeBlockReason } from './wake-guard.ts'
 import { archivedBySameReceipt, relayPair } from './task-ledger-rows.ts'
 import { relayedCheckOutcome, relayedResultOf, relayPairedHosts, relayResultAttempt, relayRouteFor } from './relay-send.ts'
 import { relayCardPinned } from './faces/relay-contact.ts'
@@ -112,8 +112,8 @@ import type { } from '@deepseek-ai/dsh-session-title'
 import type { } from '@deepseek-ai/dsh-session-persistence'
 // Type-only: the session controller's declaration merging puts
 // `ctx.sessionController` on Context; the service is mounted by app
-// compositions and stays optional here (boot wake and wake-on-route
-// degrade without it). It is the successor wake face after core removed
+// compositions and stays optional here (nobody can be woken without it).
+// It is the successor wake face after core removed
 // the api gateway package (4f00a8b82a).
 import type { } from '@deepseek-ai/dsh-api-session-controller'
 import type { IncomingMessage, ServerResponse } from 'node:http'
@@ -1451,11 +1451,6 @@ export function apply(ctx: Context, bootConfig: Config): void {
   // reading would destroy them (the 3081 lesson). A stale row is harmless — mount checks joined itself.
   ctx.effect(() => joinedSessions.onChange(() => { nodeBinder.reconcile() }), 'a2a: node bindings follow join')
   ctx.effect(() => () => { nodeBinder.disposeAll() }, 'a2a: node mounts')
-  // Last foreground wake/route demand (epoch ms): boot prewarm steps yield
-  // while demand keeps arriving inside the quiet window. Panel polls never
-  // touch this — they are constant and would starve warming forever.
-  let lastWakeDemandAt = 0
-
   /**
    * The wake face, when composed: materializing a persisted session's agent
    * (log replay plus composed preset world) is web-app knowledge, so both
@@ -1475,7 +1470,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     const face = wakeFace()
     if (face === undefined) return undefined
     // The successor face reports failure as a result value; re-throw it so
-    // every caller's rejection policy (reconciler backoff, route error)
+    // every caller's rejection policy (the route's error, the handover's)
     // keeps working unchanged. #756: a face can also throw before any promise
     // exists (an in-place reset's lifecycle guard does); that becomes a
     // rejection too, so it reaches the same policies instead of escaping a
@@ -1554,12 +1549,10 @@ export function apply(ctx: Context, bootConfig: Config): void {
   }
   const wakeGuardConfig = () => ({
     excludeSessions: config.wakeExcludeSessions ?? [],
-    maxLogMiB: config.wakeMaxLogMiB ?? 0,
-    overLimitPolicy: config.wakeOverLimitPolicy ?? 'skip',
     maxConcurrent: config.wakeMaxConcurrent ?? 0,
     memoryBudgetMiB: config.wakeMemoryBudgetMiB ?? 0,
   })
-  // Global wake coordinator (#990): per-id single-flight, a shared concurrency cap, and foreground priority.
+  // Global wake coordinator (#990): per-id single-flight and a shared concurrency cap.
   const wakeCoordinator = new WakeCoordinator<Agent>({
     config: wakeGuardConfig,
     readRssBytes: readWakeRssBytes,
@@ -1570,8 +1563,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
       const live = liveRoots.get(id)
       return live === undefined ? materialize(id) : Promise.resolve(live)
     },
-    canStartQueued: (id, path) => archivedSessionFilter()?.(id) !== true
-      && (path === 'route' || (joinedSessions.has(id) && !liveRoots.has(id))),
+    canStartQueued: id => archivedSessionFilter()?.(id) !== true,
   })
   ctx.effect(() => () => { wakeCoordinator.dispose() }, 'a2a: wake coordinator')
   ctx.effect(() => {
@@ -1585,20 +1577,16 @@ export function apply(ctx: Context, bootConfig: Config): void {
     timer.unref?.()
     return () => clearInterval(timer)
   }, 'a2a: periodic V8 heap pressure warning')
-  const materializeOnce = (id: string, path: WakePath = 'route', priority: WakePriority = 'foreground'): Promise<Agent> | undefined =>
-    wakeCoordinator.enqueue(id, path, priority)
+  const materializeOnce = (id: string): Promise<Agent> | undefined => wakeCoordinator.enqueue(id)
   // #990: 30s-cached read-only session log size & RSS health snapshot (`statSync` metadata only, never reads log bodies).
   const readSessionLogHealth = createCachedSessionLogHealthReader(() => {
     const mem = process.memoryUsage()
     return evaluateSessionLogHealth({
       entries: scanSessionLogList(),
       isLoaded: id => sessionNodes.has(id) || liveRoots.has(id),
-      isExcluded: id => isWakeExcludedSession(id, config.wakeExcludeSessions),
       isArchived: id => archivedSessionFilter()?.(id) === true,
       warnMiB: config.sessionLogWarnMiB ?? DEFAULT_SESSION_LOG_WARN_MIB,
       totalWarnMiB: config.sessionLogTotalWarnMiB ?? DEFAULT_SESSION_LOG_TOTAL_WARN_MIB,
-      wakeMaxLogMiB: config.wakeMaxLogMiB ?? 0,
-      wakeOverLimitPolicy: config.wakeOverLimitPolicy ?? 'skip',
       memoryUsage: { rss: readWakeRssBytes(), heapUsed: mem.heapUsed },
     })
   })
@@ -1615,8 +1603,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
    * matched but this host composes no wake face, so the wake could never
    * have succeeded; `archived` means one matched but archive is closure —
    * the session restores from the workspace archive, the route does not;
-   * `blocked` means wake admission refused it (excluded, oversized log,
-   * or RSS memory budget reached).
+   * `blocked` means wake admission refused it (excluded, or short of memory).
    */
   type ColdWake =
     | { readonly kind: 'flight'; readonly flight: Promise<Agent> }
@@ -1681,16 +1668,15 @@ export function apply(ctx: Context, bootConfig: Config): void {
     let id: string | undefined = aliasId
     if (id !== undefined) {
       if (isArchived?.(id) === true) return { kind: 'archived' }
-      const admission = wakeCoordinator.check(id, 'route')
+      const admission = wakeCoordinator.check(id)
       if (!admission.allow) {
-        wakeCoordinator.recordBlocked(id, 'route', admission)
+        wakeCoordinator.recordBlocked(id, admission)
         logger.warn(`a2a: route wake blocked for ${id8(id)} (${admission.reason}): ${admission.detail}`)
         return { kind: 'blocked', reason: admission.reason, detail: wakeRefusalText(admission.reason, admission.detail) }
       }
     } else {
       // Canvas teams wake the member that sleeps and stands first, as `canvasLiveAgent` reads the order; with none, their
-      // first admissible cold joined member (preferring normal-sized members over deferred-oversized ones; skipping
-      // archived, initiator, and wake-blocked members).
+      // first admissible cold joined member (skipping archived, initiator, and wake-blocked members).
       const cold = canvas === undefined
         ? []
         : canvasLocalMembersOf(canvas, true).filter(memberId =>
@@ -1698,33 +1684,25 @@ export function apply(ctx: Context, bootConfig: Config): void {
       const asleep = cold.find(wokenInPlace)
       const candidates = asleep === undefined ? cold : [asleep]
       if (candidates.length === 0) return runsArchived(team, skipId) ? { kind: 'archived' } : { kind: 'no-match' }
-      let deferredCandidate: string | undefined
       let firstBlocked: { readonly id: string; readonly admission: Extract<ReturnType<typeof wakeCoordinator.check>, { allow: false }> } | undefined
       for (const candidate of candidates) {
-        const admission = wakeCoordinator.check(candidate, 'route')
+        const admission = wakeCoordinator.check(candidate)
         if (admission.allow) {
-          if (admission.deferredOversized === true) {
-            deferredCandidate ??= candidate
-            continue
-          }
           id = candidate
           break
         }
         firstBlocked ??= { id: candidate, admission }
       }
-      id ??= deferredCandidate
       if (id === undefined) {
         if (firstBlocked !== undefined) {
-          wakeCoordinator.recordBlocked(firstBlocked.id, 'route', firstBlocked.admission)
+          wakeCoordinator.recordBlocked(firstBlocked.id, firstBlocked.admission)
           logger.warn(`a2a: route wake blocked for ${id8(firstBlocked.id)} (${firstBlocked.admission.reason}): ${firstBlocked.admission.detail}`)
           return { kind: 'blocked', reason: firstBlocked.admission.reason, detail: wakeRefusalText(firstBlocked.admission.reason, firstBlocked.admission.detail) }
         }
         return runsArchived(team, skipId) ? { kind: 'archived' } : { kind: 'no-match' }
       }
     }
-    // Route demand is foreground: boot prewarm yields to it for a quiet window.
-    lastWakeDemandAt = Date.now()
-    const flight = materializeOnce(id, 'route', 'foreground')
+    const flight = materializeOnce(id)
     if (flight === undefined) return { kind: 'no-face' }
     if (canvas === undefined) return { kind: 'flight', flight }
     // One that cannot be loaded is passed over: the members after it are read as if it were not on the canvas.
@@ -1825,7 +1803,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
       // wiped intents at boot, and cold sessions then never woke — "no cold
       // joined session matches"). Safety without the deletion: wake refuses
       // archived intents (:804), card assembly and the state cold rows filter
-      // them, the reconciler skips them, and JOIN_CAP bounds the file.
+      // them, and JOIN_CAP bounds the file.
       // S4 audit face: record the prune-visible event (silent intent
       // deletion is exactly what made this incident hard to evidence).
       recordTeamAudit('archive-prune', `archived node pruned from join surface: ${id8(id)}`, id, true)
@@ -2041,29 +2019,30 @@ export function apply(ctx: Context, bootConfig: Config): void {
   /** Whether a route to the session loads it first; one being unloaded counts, as its wake waits for that. */
   const notLoaded = (id: string): boolean => !liveRoots.has(id) || unloading.has(id)
   /**
-   * #1488: sessions this host unloaded for being idle and nothing has loaded since. The reconciler
-   * leaves them cold (waking them would undo the unload and restart their idle clock). Loading one
-   * again clears the mark.
+   * #1488: sessions this host unloaded for being idle and nothing has loaded since. Loading one again clears the mark.
    *
    * What each showed when it was unloaded stays with the mark: its name, preset and folder can be read from a loaded
-   * session only, and the router and the board go on naming it. A host that is started again still has the marks, so it
-   * does not load everybody again; what a session said last is in memory only.
+   * session only, and the router and the board go on naming it. A host that is started again still has the marks; what a
+   * session said last is in memory only.
    */
   const idleReleased = new SessionFile<Asleep>({
     path: join(home, 'a2a', 'asleep.json'), what: 'who sleeps', warn: message => { logger.warn(message) },
     write: ({ recent: _recent, ...shown }) => shown,
   })
-  if (!idleUnloadEnabled(config.superagentIdleUnload)) for (const id of idleReleased.keys()) idleReleased.delete(id)
-  /** What the host's own list says of joined sessions: how one is named that was not loaded since the host started. Read when one is missing. */
-  const stored = new Map<string, Omit<Asleep, 'since'>>()
+  /**
+   * What the host's own list says of joined sessions: how one is named that was not loaded since the host started, and what
+   * is queued in it. Read when one is missing, and again for one that has been loaded since.
+   */
+  type Stored = Omit<Asleep, 'since'> & { readonly queued?: unknown; readonly old?: boolean }
+  const stored = new Map<string, Stored>()
   let storedAskedAt = 0
-  const storedOf = (id: string): Omit<Asleep, 'since'> | undefined => {
-    if (!stored.has(id) && joinedSessions.has(id) && Date.now() - storedAskedAt >= 60_000) {
+  const storedOf = (id: string): Stored | undefined => {
+    if ((stored.get(id)?.old ?? !stored.has(id)) && joinedSessions.has(id) && Date.now() - storedAskedAt >= 60_000 && ctx.get('sessionController') !== undefined) {
       storedAskedAt = Date.now()
       void storedSessions(ctx.get('sessionController')).then(found => {
         for (const joined of joinedSessions.list()) {
-          const { title, workspace, preset } = found.get(joined) ?? {}
-          stored.set(joined, { name: shownTitle(title), workspace, preset: typeof preset === 'string' ? preset : undefined })
+          const { title, workspace, preset, queued } = found.get(joined) ?? {}
+          stored.set(joined, { name: shownTitle(title), workspace, preset: typeof preset === 'string' ? preset : undefined, queued })
         }
       }).catch(() => { /* asked again after a minute */ })
     }
@@ -2074,10 +2053,14 @@ export function apply(ctx: Context, bootConfig: Config): void {
     const asleep = idleReleased.get(id) ?? storedOf(id)
     return asleep === undefined || ownerSeatNames[id] === undefined ? asleep : { ...asleep, name: ownerSeatNames[id] }
   }
-  /** The title of a session that is loaded or sleeps; undefined for any other. */
+  /** The title of a session that is loaded or sleeps; undefined for any other. The host's list does not say whether a person set it. */
   const titleOf = (id: string): SessionTitle | undefined => {
     const agent = liveRoots.get(id)
-    if (agent === undefined) return idleReleased.get(id)?.title
+    if (agent === undefined) {
+      if (idleReleased.has(id) || !asleepNow(id)) return idleReleased.get(id)?.title
+      const title = storedOf(id)?.name
+      return title === undefined ? {} : { title }
+    }
     const entry = ctx.get('sessionTitle')?.get(agent.session)
     return { ...(entry?.title !== undefined ? { title: entry.title } : {}), pinned: entry?.source.kind === 'user' }
   }
@@ -2089,7 +2072,11 @@ export function apply(ctx: Context, bootConfig: Config): void {
    * session still has its log, and the wake guard lets it.
    */
   const asleepNow = (id: string): boolean => (idleReleased.has(id) || unloading.has(id)
-    || (joinedSessions.has(id) && !liveRoots.has(id) && canLoad() && sessionLogSizeBytes(id) !== undefined && wakeCoordinator.lastingRefusal(id, 'route') === undefined)) && archivedSessionFilter()?.(id) !== true
+    || (joinedSessions.has(id) && !liveRoots.has(id) && canLoad() && sessionLogSizeBytes(id) !== undefined && wakeCoordinator.lastingRefusal(id) === undefined)) && archivedSessionFilter()?.(id) !== true
+  const sleepers = (): string[] => joinedSessions.list().filter(asleepNow)
+  /** Whose queue may hold a message with no turn to take it: every loaded session, and one that has not been loaded since the host went down. */
+  const queues = (): Map<string, Agent> => new Map([...liveRoots, ...sleepers().filter(id => !idleReleased.has(id))
+    .map(id => [id, { status: 'idle', inbox: { nextTurn: storedOf(id)?.queued } } as unknown as Agent] as const)])
   /** Keep what is said to a session that sleeps, and ask it awake to hear it. */
   const keepFor = (id: string, word: KeptWord): true => {
     kept.keep(id, word)
@@ -2130,7 +2117,6 @@ export function apply(ctx: Context, bootConfig: Config): void {
    */
   const awaken = async (id: string, limitMs = IDLE_UNLOAD_RESUME_TIMEOUT_MS): Promise<void> => {
     if (deliverableNode(id) !== undefined || !joinedSessions.has(id) || archivedSessionFilter()?.(id) === true) return
-    lastWakeDemandAt = Date.now()
     const loaded = Promise.resolve(materializeOnce(id)).then(() => {}, (error: unknown) => {
       logger.warn(`a2a: seat ${id8(id)} could not be woken for a message: ${error instanceof Error ? error.message : String(error)}`)
     })
@@ -2186,7 +2172,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
 
   /** Whether a member that sleeps keeps its place in its canvas's order: the caller's cold path wakes it for what comes. */
   function wokenInPlace(id: string): boolean {
-    return asleepNow(id) && wakeCoordinator.check(id, 'route').allow
+    return asleepNow(id) && wakeCoordinator.check(id).allow
   }
 
   /**
@@ -2418,9 +2404,8 @@ export function apply(ctx: Context, bootConfig: Config): void {
     sayKept(String(agent.id))
   }
 
-  /** Whether the boot prewarm has finished waking joined sessions: until then a session not yet loaded is not a problem. */
+  /** For the first two minutes a session that is not loaded is not a problem: the host may still be putting itself together. */
   const bootStartedAt = Date.now()
-  const bootPrewarm = { settled: (): boolean => Date.now() - bootStartedAt >= 120_000 }
   if (config.sessionNodes) {
     // Track live top-level sessions for the join surface; joining is
     // explicit (the sidebar control), never automatic. A throwing
@@ -2448,6 +2433,9 @@ export function apply(ctx: Context, bootConfig: Config): void {
     ctx.on('agent/disposed', ({ agent }) => {
       liveRoots.delete(String(agent.id))
       if (joinedSessions.has(String(agent.id))) droppedAt.set(String(agent.id), Date.now())
+      // It may have been renamed while it was loaded: the host's list is read again, and until then says what it said last.
+      const said = stored.get(String(agent.id))
+      if (said !== undefined) { stored.set(String(agent.id), { ...said, queued: undefined, old: true }); storedAskedAt = 0 }
       nodeBinder.forget(String(agent.id))
       // Disposal unmounts the runtime node; the persisted intent stays for
       // the remount above (leave is the only intent remover).
@@ -2460,343 +2448,22 @@ export function apply(ctx: Context, bootConfig: Config): void {
       nodeBinder.mount(agent, { atFrozen: true })
     }
 
-    /** F-observability: the boot prewarm's lifecycle, surfaced on the state route (F: prewarm not running was invisible). */
-    const prewarmStatus: {
-      state: 'off' | 'skipped:no-wake-face' | 'draining' | 'done' | 'cancelled' | 'paused:memory-budget'
-      attempted: number
-      woken: number
-      failed: Array<{ id: string; error: string }>
-      skipped: Array<{ id: string; reason: string; action: 'skip' | 'defer'; detail: string }>
-    } = { state: 'off', attempted: 0, woken: 0, failed: [], skipped: [] }
-    // A prewarm that has not begun yet reads 'off' for a moment at boot; the first two minutes count as waking too.
-    bootPrewarm.settled = () => prewarmStatus.state !== 'draining' && (prewarmStatus.state !== 'off' || Date.now() - bootStartedAt >= 120_000)
-
-    // F8: continuous desired-state reconciliation. The boot prewarm is a
-    // one-shot snapshot over a queue — a session that goes cold later, a
-    // wake that failed once, or a gateway absent at that instant never got
-    // a second look (the live shapes behind "auto-wake is crippled":
-    // silent stalls, unretried failures, post-boot drift). The reconciler
-    // re-derives the due set every tick from the join intents and wakes at
-    // most one id per pass, with per-id exponential backoff and a parked
-    // needs-repair state for corrupt logs. Scoped beside prewarmStatus:
-    // the state route reads both, and its cancel flag is its own.
-    const reconcileStatus: {
-      state: 'off' | 'idle' | 'draining' | 'paused:memory-budget'
-      lastTickAt: number
-      lastChecked: number
-      woken: number
-      rows: Array<{ id: string; error: string; attempts: number; nextRetryAt: number; needsRepair: boolean }>
-      skipped: Array<{ id: string; reason: string; action: 'skip' | 'defer'; detail: string }>
-    } = { state: 'off', lastTickAt: 0, lastChecked: 0, woken: 0, rows: [], skipped: [] }
-    const reconcileFailures = new Map<string, { attempts: number; nextRetryAt: number; error: string; needsRepair: boolean }>()
-    const reconcileDeferredUntil = new Map<string, number>()
-    const CORRUPT_LOG_SIGNATURE = /corrupt/i
-    const RECONCILE_YIELD_MS = 1_000
-    const recordWakeFailure = (id: string, error: string): void => {
-      const attempts = (reconcileFailures.get(id)?.attempts ?? 0) + 1
-      const needsRepair = CORRUPT_LOG_SIGNATURE.test(error)
-      const backoff = needsRepair
-        ? // Re-armable slow probe: corrupt rows re-check at the cap cadence
-          // instead of parking forever — a repaired log re-materializes on
-          // its own and clears the flag, and the row stays flagged until
-          // then. The old never-retry park left repaired sessions cold
-          // forever with no observable way back.
-          Math.max(config.wakeReconcileMaxBackoffMs, config.wakeReconcileBackoffBaseMs)
-        : Math.min(
-          Math.max(config.wakeReconcileBackoffBaseMs, 1) * 2 ** Math.min(attempts - 1, 20),
-          Math.max(config.wakeReconcileMaxBackoffMs, config.wakeReconcileBackoffBaseMs),
-        )
-      reconcileFailures.set(id, { attempts, nextRetryAt: Date.now() + backoff, error, needsRepair })
-    }
-    const parkBackgroundWake = (id: string, path: 'boot' | 'reconcile'): void => {
-      // The pass can continue to inspect the other seats while the coordinator holds this one.
-      if (wakeCoordinator.hasInFlight(id)) return
-      void materializeOnce(id, path, 'background')?.then(() => {
-        reconcileFailures.delete(id)
-        if (path === 'boot') prewarmStatus.woken += 1
-        else reconcileStatus.woken += 1
-      }).catch(error => {
-        if (ctx.fiber.uid === null || liveRoots.has(id) || !joinedSessions.has(id) || archivedSessionFilter()?.(id) === true) return
-        if (!(error instanceof WakeBlockedError)) recordWakeFailure(id, String(error).slice(0, 200))
-        logger.warn(`a2a: queued ${path} wake of ${id8(id)} failed: ${String(error)}`)
-      })
-    }
-    let reconcileCancelled = false
-    ctx.effect(() => () => {
-      reconcileCancelled = true
-    })
-    let reconcilePostponed = 0
-    // #756: one bad pass must never take the host down. Whatever a pass throws
-    // synchronously is logged and the loop keeps its cadence; the next pass
-    // re-derives the due set from the join intents.
-    const reconcileTick = (): void => {
-      try { reconcilePass() } catch (error) {
-        logger.warn(`reconcile pass failed: ${String(error).slice(0, 200)}`)
-        if (!reconcileCancelled && ctx.fiber.uid !== null) schedule(reconcileTick, Math.max(50, config.wakeReconcileIntervalMs))
-      }
-    }
-    const reconcilePass = (): void => {
-      if (reconcileCancelled || ctx.fiber.uid === null) return
-      const interval = Math.max(50, config.wakeReconcileIntervalMs)
-      if (!config.wakeReconcile || wakeFace() === undefined) {
-        // Late-mounting wake face: keep the cadence so a session controller
-        // that appears after apply still starts reconciling (the P3
-        // apply-time snapshot lesson, on a loop instead of a one-shot).
-        reconcileStatus.state = 'off'
-        schedule(reconcileTick, interval)
-        return
-      }
-      const now = Date.now()
-      wakeCoordinator.poke()
-      for (const id of reconcileFailures.keys()) {
-        if (liveRoots.has(id) || !joinedSessions.has(id)) reconcileFailures.delete(id)
-      }
-      for (const id of reconcileDeferredUntil.keys()) {
-        if (liveRoots.has(id) || !joinedSessions.has(id)) reconcileDeferredUntil.delete(id)
-      }
-      const rawDue = joinedSessions.list().filter(id =>
-        !liveRoots.has(id)
-        && !idleReleased.has(id)
-        && joinedSessions.has(id)
-        && archivedSessionFilter()?.(id) !== true
-        && !wakeCoordinator.hasInFlight(id)
-        && (reconcileFailures.get(id)?.nextRetryAt ?? 0) <= now)
-      const normalDue: string[] = []
-      const deferredDue: string[] = []
-      const skippedNow: Array<{ id: string; reason: string; action: 'skip' | 'defer'; detail: string }> = []
-      let memoryBudgetBlocked: { id: string; admission: Extract<ReturnType<typeof wakeCoordinator.check>, { allow: false }> } | undefined
-      for (const candidate of rawDue) {
-        const admission = wakeCoordinator.check(candidate, 'reconcile')
-        if (!admission.allow) {
-          skippedNow.push({ id: candidate, reason: admission.reason, action: admission.action, detail: admission.detail })
-          if (canQueueBlockedWake(admission) && config.wakeOverLimitPolicy === 'queue') parkBackgroundWake(candidate, 'reconcile')
-          else if (admission.reason === 'heap-expansion') wakeCoordinator.recordBlocked(candidate, 'reconcile', admission)
-          if (isGlobalWakeBudgetBlock(admission.reason)) {
-            memoryBudgetBlocked ??= { id: candidate, admission }
-          }
-          continue
-        }
-        if (admission.deferredOversized === true) {
-          const until = reconcileDeferredUntil.get(candidate)
-          if (until === undefined) {
-            // First observation under `defer`: park for slow cooldown so normal sessions drain first.
-            const cooldown = Math.max(config.wakeReconcileMaxBackoffMs, config.wakeReconcileBackoffBaseMs, interval)
-            reconcileDeferredUntil.set(candidate, now + cooldown)
-            skippedNow.push({ id: candidate, reason: 'log-too-large', action: 'defer', detail: `deferred oversized session "${candidate}" until ${new Date(now + cooldown).toISOString()}` })
-          } else if (until > now) {
-            skippedNow.push({ id: candidate, reason: 'log-too-large', action: 'defer', detail: `deferred oversized session "${candidate}" until ${new Date(until).toISOString()}` })
-          } else {
-            deferredDue.push(candidate)
-          }
-        } else {
-          reconcileDeferredUntil.delete(candidate)
-          normalDue.push(candidate)
-        }
-      }
-      const due = [...normalDue, ...deferredDue]
-      reconcileStatus.lastTickAt = now
-      reconcileStatus.lastChecked = due.length
-      reconcileStatus.rows = [...reconcileFailures.entries()]
-        .map(([rowId, row]) => ({ id: rowId, error: row.error, attempts: row.attempts, nextRetryAt: row.nextRetryAt, needsRepair: row.needsRepair }))
-      reconcileStatus.skipped = skippedNow
-      if (memoryBudgetBlocked !== undefined && due.length === 0) {
-        if (config.wakeOverLimitPolicy !== 'queue') wakeCoordinator.recordBlocked(memoryBudgetBlocked.id, 'reconcile', memoryBudgetBlocked.admission)
-        reconcileStatus.state = 'paused:memory-budget'
-        logger.warn(`reconcile wake paused: ${memoryBudgetBlocked.admission.detail}`)
-        schedule(reconcileTick, interval)
-        return
-      }
-      if (due.length === 0) {
-        reconcileStatus.state = 'idle'
-        schedule(reconcileTick, interval)
-        return
-      }
-      // Foreground demand postpones a pass — but at most five one-second
-      // yields per pass, then the reconciler proceeds anyway. The boot
-      // prewarm could starve forever under steady traffic; a convergence
-      // loop must not.
-      if ((Date.now() - lastWakeDemandAt < config.wakePrewarmQuietMs || inFlightRoutes.size > 0) && reconcilePostponed < 5) {
-        reconcilePostponed += 1
-        schedule(reconcileTick, RECONCILE_YIELD_MS)
-        return
-      }
-      reconcilePostponed = 0
-      reconcileStatus.state = 'draining'
-      const id = due[0]!
-      const wasDeferred = normalDue.length === 0
-      const flight = materializeOnce(id, 'reconcile', 'background')
-      if (flight === undefined) {
-        // The shape that silently killed the boot prewarm mid-queue: here
-        // it records a reason and the next pass re-derives the set.
-        recordWakeFailure(id, 'materializer-unavailable')
-        schedule(reconcileTick, Math.min(RECONCILE_YIELD_MS, interval))
-        return
-      }
-      let nextDelay = Math.min(RECONCILE_YIELD_MS, interval)
-      void flight
-        .then(() => {
-          reconcileFailures.delete(id)
-          reconcileDeferredUntil.delete(id)
-          reconcileStatus.woken += 1
-        })
-        .catch(error => {
-          if (error instanceof WakeBlockedError) {
-            reconcileStatus.skipped.push({ id, reason: error.reason, action: error.action, detail: error.message })
-            if (isGlobalWakeBudgetBlock(error.reason)) {
-              reconcileStatus.state = 'paused:memory-budget'
-              nextDelay = interval
-            }
-            logger.warn(`reconcile wake of ${id} skipped (${error.reason}): ${error.message}`)
-            return
-          }
-          if (wasDeferred) {
-            const cooldown = Math.max(config.wakeReconcileMaxBackoffMs, config.wakeReconcileBackoffBaseMs, interval)
-            reconcileDeferredUntil.set(id, Date.now() + cooldown)
-          }
-          recordWakeFailure(id, String(error).slice(0, 200))
-          logger.warn(`reconcile wake of ${id} failed: ${String(error).slice(0, 200)}`)
-        })
-        .finally(() => {
-          // A quick re-check after each attempt keeps a multi-id drain
-          // moving at the yield cadence; the interval cadence resumes as
-          // soon as a pass finds nothing due.
-          if (!reconcileCancelled && ctx.fiber.uid !== null) schedule(reconcileTick, nextDelay)
-        })
-    }
-
     {
-      // Archive pruning and boot wake both ride the loader tree's
-      // settlement: the workspace registry and the api gateway may activate
-      // after this row in the same tree, and an apply-time snapshot would
-      // see neither. Archived intents prune first — an archived session
-      // must never wake — and pruning runs even with the wake off.
-      // Prewarm lifecycle: cancelled at fiber teardown so a mid-queue reload
-      // or dispose never lets the old instance's queue keep waking sessions.
-      let prewarmCancelled = false
-      /** Retry cadence while foreground demand holds the prewarm back. */
-      const PREWARM_YIELD_RETRY_MS = 1_000
-      const pruneThenWake = (): void => {
+      // Archive pruning rides the loader tree's settlement: the workspace registry may activate after this row in the
+      // same tree, and an apply-time snapshot would not see it. Nobody is loaded here: a session loaded after a restart
+      // does nothing by itself (its goals and what is queued in it wait for someone), so whoever is not loaded sleeps
+      // (`asleepNow`) and is woken by what comes for it.
+      const prune = (): void => {
         pruneArchivedJoins()
         pruneCanvasMemberships()
-        // F8: the reconciler runs regardless of the boot prewarm flag —
-        // it is the durable convergence loop, not a boot-time courtesy.
-        if (config.wakeReconcile) schedule(reconcileTick, Math.max(50, config.wakeReconcileIntervalMs))
-        if (!config.wakeJoinedOnBoot) {
-          prewarmStatus.state = 'off'
-          return
-        }
-        if (wakeFace() === undefined) {
-          // F-observability: this skip used to be console-only — the state
-          // route now carries it so a dead prewarm is a reading, not a rumor.
-          prewarmStatus.state = 'skipped:no-wake-face'
-          logger.warn('wakeJoinedOnBoot is on but no wake face (sessionController) is composed; cold joined sessions stay asleep')
-          return
-        }
-        // Low-priority prewarm instead of an eager serial chain: each wake
-        // is a full main-thread log replay (the decode yields the loop only
-        // every ~500ms), so waking every cold join at settlement starved
-        // web requests for minutes on hosts with many large joined logs.
-        // Three properties make the prewarm safe:
-        //   deferred — nothing replays until wakePrewarmDelayMs after the
-        //     tree settles, giving boot traffic a clear window;
-        //   yielding — a foreground demand (a wake/route inside
-        //     wakePrewarmQuietMs, or any outbound route in flight)
-        //     postpones the next step; panel polls never count (they are
-        //     constant and would starve warming forever);
-        //   cancellable — disposal (reload, teardown) stops the queue; the
-        //     timer seam itself fails closed after the timer service is gone.
-        // Per-tick rechecks skip ids another path already woke, archived,
-        // or left since queuing; the remount listener joins each node the
-        // moment its woken agent publishes, and a failed wake keeps the cold
-        // row and its intent. Manual opens use the host's Sessions page.
-        prewarmCancelled = false
-        const ids = joinedSessions.list()
-        prewarmStatus.state = 'draining'
-        let index = 0
-        const step = (): void => {
-          if (prewarmCancelled || ctx.fiber.uid === null) {
-            prewarmStatus.state = 'cancelled'
-            return
-          }
-          while (index < ids.length
-            && (liveRoots.has(ids[index]!) || idleReleased.has(ids[index]!) || !joinedSessions.has(ids[index]!) || archivedSessionFilter()?.(ids[index]!) === true)) index += 1
-          if (index >= ids.length) {
-            prewarmStatus.state = 'done'
-            return
-          }
-          const foregroundBusy = Date.now() - lastWakeDemandAt < config.wakePrewarmQuietMs || inFlightRoutes.size > 0
-          if (foregroundBusy) {
-            schedule(step, PREWARM_YIELD_RETRY_MS)
-            return
-          }
-          const id = ids[index++]!
-          const admission = wakeCoordinator.check(id, 'boot')
-          if (!admission.allow) {
-            const queued = canQueueBlockedWake(admission) && config.wakeOverLimitPolicy === 'queue'
-            if (queued) parkBackgroundWake(id, 'boot')
-            else wakeCoordinator.recordBlocked(id, 'boot', admission)
-            prewarmStatus.skipped.push({ id, reason: admission.reason, action: admission.action, detail: admission.detail })
-            logger.warn(`boot wake of ${id} ${queued ? 'queued' : 'skipped'} (${admission.reason}): ${admission.detail}`)
-            if (!queued && isGlobalWakeBudgetBlock(admission.reason)) {
-              prewarmStatus.state = 'paused:memory-budget'
-              return
-            }
-            if (!prewarmCancelled && ctx.fiber.uid !== null) schedule(step, 0)
-            return
-          }
-          prewarmStatus.attempted += 1
-          const startedAt = Date.now()
-          const flight = materializeOnce(id, 'boot', 'background')
-          if (flight === undefined) {
-            prewarmStatus.failed.push({ id, error: 'materializer-unavailable' })
-            // F8 fix: a bare return here used to kill the drain mid-queue —
-            // the remaining ids never got a pass and the state stayed
-            // 'draining' forever (the silent-stall shape). Record the
-            // failure, keep the queue moving.
-            recordWakeFailure(id, 'materializer-unavailable')
-            schedule(step, config.wakeBootStaggerMs)
-            return
-          }
-          let pausedByBudget = false
-          void flight
-            .then(() => {
-              prewarmStatus.woken += 1
-            })
-            .catch(error => {
-              if (error instanceof WakeBlockedError) {
-                prewarmStatus.skipped.push({ id, reason: error.reason, action: error.action, detail: error.message })
-                logger.warn(`boot wake of ${id} skipped (${error.reason}): ${error.message}`)
-                if (isGlobalWakeBudgetBlock(error.reason)) {
-                  prewarmStatus.state = 'paused:memory-budget'
-                  pausedByBudget = true
-                }
-                return
-              }
-              prewarmStatus.failed.push({ id, error: String(error).slice(0, 200) })
-              // Feed the reconciler's backoff bookkeeping so a boot-time
-              // failure does not get hammered again without a pause.
-              recordWakeFailure(id, String(error).slice(0, 200))
-              logger.warn(`boot wake of ${id} failed: ${String(error)}`)
-            })
-            .then(() => {
-              if (pausedByBudget) return
-              logger.info(`a2a: boot prewarm ${id8(id)} settled in ${String(Date.now() - startedAt)}ms (${String(ids.length - index)} left)`)
-              if (!prewarmCancelled && ctx.fiber.uid !== null) schedule(step, config.wakeBootStaggerMs)
-            })
-        }
-        schedule(step, config.wakePrewarmDelayMs)
+        // What the host has stored of them is asked for now: a name, a preset or a folder is known before anybody needs it.
+        for (const id of joinedSessions.list()) storedOf(id)
       }
-      ctx.effect(() => () => {
-        prewarmCancelled = true
-      })
       const settled = ctx.get('loader')?.await()
-      if (settled === undefined) pruneThenWake()
+      if (settled === undefined) prune()
       else void settled.then(() => {
-        if (ctx.fiber.uid !== null) pruneThenWake()
-      }, () => {
-        // A failed boot never wakes anything; the dying tree logs its own
-        // failure once.
-      })
+        if (ctx.fiber.uid !== null) prune()
+      }, () => { /* The dying tree logs its own failure once. */ })
     }
 
     // Cold-row ids are the expensive half of the state read: enumerating
@@ -2944,17 +2611,17 @@ export function apply(ctx: Context, bootConfig: Config): void {
           goalsService: ctx.get('goals' as never),
           eventsOf: agent => agent === undefined ? undefined : sessionEventsOf(agent as Agent),
           unsettled: owing(),
-          // #1488: a member the wake guard would not load again (excluded, or a log over wakeMaxLogMiB under a
-          // policy that refuses a route wake) stays loaded: unloaded, the work that comes for it could not wake it.
-          wakeRefusal: id => wakeCoordinator.lastingRefusal(id, 'route')?.reason,
+          // #1488: a member the wake guard would not load again (excluded, or its log alone fills the wake budget) stays
+          // loaded: unloaded, the work that comes for it could not wake it.
+          wakeRefusal: id => wakeCoordinator.lastingRefusal(id)?.reason,
           subagentRunning: id => [...subagentRuns.values()].includes(id),
           armedRelease: id => armedRelease(id),
           openInPage: id => Date.now() - (openInPageAt.get(id) ?? 0) < OPEN_IN_PAGE_MS,
           loadedAtMs: agent => loadedAt.get(agent as object),
         }),
         // #1488: the wake slot is held for the whole release, and the resume is owed only to a wake
-        // that actually waited — with nobody waiting the member stays released (and marked, so the
-        // reconciler leaves it cold). The real-host probe runs this same function.
+        // that actually waited — with nobody waiting the member stays released, and marked as asleep.
+        // The real-host probe runs this same function.
         release: async id => {
           const member = memberResetLiveSessionOf(id) as Agent | undefined
           const shown = member === undefined ? {} : {
@@ -3017,7 +2684,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
         reminderDiagnostics:()=>({...idleReminders.diagnostics}),
         nudgeEscalations:()=>nudgeObservations.snapshot(),
         ownerConsentWaiting: () => structuredConsent ? consentWaiting(consentGate.list().filter(record => deadConsent(record) === undefined), Date.now(), consentGate.loadError !== undefined) : undefined,
-        a2aDirPrivacy, ctx, config, logger, home, session, lanIp, PLUGIN_VERSION, controlRoute, controlTrustedWithoutKey, readJsonBody, peerFetch, peerStore, peerLinkState, originClaimHeaders, refreshRemoteRows, joinedSessions, exposureStore, cliDeposits, canvasStore, revokeCanvasMember, canvasMigrationState, canvasMemberForWrite, cliHomeForAdd, cliHomeOptions, layoutStore, taskLedger, idempotencyStore, inFlightRoutes, recentActivity, teamAuditRing, reportRing, sessionNodes, liveRoots, mountSessionNode, coldJoinedIds, prewarmStatus, reconcileStatus, asleepOf: id => { const known = asleepOf(id); return known?.since === undefined && asleepNow(id) ? { ...known, since: droppedAt.get(id) ?? bootStartedAt } : known }, awakeWhyOf: id => awakeWhy.get(id), openInPage: ids => { for (const id of ids) if (liveRoots.has(id)) openInPageAt.set(id, Date.now()) }, wakeGuard: () => wakeCoordinator.snapshot(), parkedFollowups: () => parkedFollowups.observe(liveRoots), ticketDirs: () => ticketDirRetirer?.state(), teamRolePrompt: () => { const metrics = teamRoleResolver?.metrics(); if (metrics === undefined) return undefined; const teamSessions: Array<{ readonly key: object; readonly events: IndexedEvents }> = []; for (const [id, agent] of liveRoots) if (superagentTeams?.ofSession(id) !== undefined) teamSessions.push({ key: agent, events: sessionEventsOf(agent) }); return { ...metrics, providerCache: providerCacheTracker.summarize(teamSessions) } }, superagentYgl: () => { if (superagentTeams === undefined) return undefined; const hasToolOn = (id: string, name: string): boolean => { try { const agent = ctx.get('agents')?.get(SessionId(id)) as RoleAgent | undefined; return agent?.ctx?.tools?.get(name, scopeKeyOf(agent.ctx)) !== undefined } catch { return false } }; return buildSuperagentYglState({ teams: superagentTeams.rows().flatMap(row => { const team = superagentTeams!.get(row.id); if (team === undefined) return []; const routerId = team.settings.router !== undefined && team.settings.router !== '' ? team.settings.router : null; const routerLoaded = routerId !== null && (liveRoots.has(routerId) || sessionNodes.has(routerId)); return [{ teamId: row.id === '' ? 'primary' : row.id, canvas: team.settings.canvas ?? null, routerSessionId: routerId, routerLoaded, routerPreset: routerId !== null ? (sessionPresetOf(routerId) ?? null) : null, routerRegisteredYglTools: routerId !== null ? YGL_WORK_TOOLS.filter(name => hasToolOn(routerId, name)) : [], routerExtraTools: team.settings.extraTools?.router ?? [], teamMcpServers: team.settings.mcp ?? [], teamMcpStatuses: team.mcp.status() }] }) }) }, id8, sessionLabelOf, sessionTeamOf, localSessionOfHandle, canvasTeamsOfSession, nodeMetadataOf, canvasTeamOf, archivedSessionFilter, syncJoinedFromDisk, pruneArchivedJoins, pruneCanvasMemberships, verifyOriginClaim, callerLinkedToThisHost, cachedCardFetch, authorizationView,
+        a2aDirPrivacy, ctx, config, logger, home, session, lanIp, PLUGIN_VERSION, controlRoute, controlTrustedWithoutKey, readJsonBody, peerFetch, peerStore, peerLinkState, originClaimHeaders, refreshRemoteRows, joinedSessions, exposureStore, cliDeposits, canvasStore, revokeCanvasMember, canvasMigrationState, canvasMemberForWrite, cliHomeForAdd, cliHomeOptions, layoutStore, taskLedger, idempotencyStore, inFlightRoutes, recentActivity, teamAuditRing, reportRing, sessionNodes, liveRoots, mountSessionNode, coldJoinedIds, asleepOf: id => { const known = asleepOf(id); return known?.since === undefined && asleepNow(id) ? { ...known, since: droppedAt.get(id) ?? bootStartedAt } : known }, awakeWhyOf: id => awakeWhy.get(id), openInPage: ids => { for (const id of ids) if (liveRoots.has(id)) openInPageAt.set(id, Date.now()) }, wakeGuard: () => wakeCoordinator.snapshot(), parkedFollowups: () => parkedFollowups.observe(queues()), ticketDirs: () => ticketDirRetirer?.state(), teamRolePrompt: () => { const metrics = teamRoleResolver?.metrics(); if (metrics === undefined) return undefined; const teamSessions: Array<{ readonly key: object; readonly events: IndexedEvents }> = []; for (const [id, agent] of liveRoots) if (superagentTeams?.ofSession(id) !== undefined) teamSessions.push({ key: agent, events: sessionEventsOf(agent) }); return { ...metrics, providerCache: providerCacheTracker.summarize(teamSessions) } }, superagentYgl: () => { if (superagentTeams === undefined) return undefined; const hasToolOn = (id: string, name: string): boolean => { try { const agent = ctx.get('agents')?.get(SessionId(id)) as RoleAgent | undefined; return agent?.ctx?.tools?.get(name, scopeKeyOf(agent.ctx)) !== undefined } catch { return false } }; return buildSuperagentYglState({ teams: superagentTeams.rows().flatMap(row => { const team = superagentTeams!.get(row.id); if (team === undefined) return []; const routerId = team.settings.router !== undefined && team.settings.router !== '' ? team.settings.router : null; const routerLoaded = routerId !== null && (liveRoots.has(routerId) || sessionNodes.has(routerId)); return [{ teamId: row.id === '' ? 'primary' : row.id, canvas: team.settings.canvas ?? null, routerSessionId: routerId, routerLoaded, routerPreset: routerId !== null ? (sessionPresetOf(routerId) ?? null) : null, routerRegisteredYglTools: routerId !== null ? YGL_WORK_TOOLS.filter(name => hasToolOn(routerId, name)) : [], routerExtraTools: team.settings.extraTools?.router ?? [], teamMcpServers: team.settings.mcp ?? [], teamMcpStatuses: team.mcp.status() }] }) }) }, id8, sessionLabelOf, sessionTeamOf, localSessionOfHandle, canvasTeamsOfSession, nodeMetadataOf, canvasTeamOf, archivedSessionFilter, syncJoinedFromDisk, pruneArchivedJoins, pruneCanvasMemberships, verifyOriginClaim, callerLinkedToThisHost, cachedCardFetch, authorizationView,
         indexUrl: import.meta.url, enforceRefused,
         teamCanvasRefusal: (canvas: string, member: string) => superagentTeams?.canvasMemberRefusal(canvas, member, sessionPresetOf),
         sessionPresetOf, memberAccepting: memberAcceptState,
@@ -3357,7 +3024,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     joined: id => { syncJoinedFromDisk(); return joinedSessions.has(id) },
     archived: id => archivedSessionFilter()?.(id) === true,
     live: id => liveRoots.has(id),
-    materialize: id => { lastWakeDemandAt = Date.now(); return materializeOnce(id) },
+    materialize: materializeOnce,
     woken: id => { logger.info(`a2a: seat ${id8(id)} woke for a team handover; retrying the team's held work`); for (const team of superagentTeams?.all() ?? []) team.resumeHeld() },
     warn: message => { logger.warn(message) },
   })
@@ -3463,7 +3130,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     sessionLogHealth: readSessionLogHealth,
     orphanSubprocess: readOrphanSubprocess,
     codeModeGap: () => ptcGap(ctx.get('tools')),
-    seatRequest: id => seatRequests.read(id, sessionNodes.get(id), idleReleased.has(id), sessionPresetOf(id)),
+    seatRequest: id => seatRequests.read(id, sessionNodes.get(id), asleepNow(id), sessionPresetOf(id)),
     toolsRowMode: () => presentsByMode(ctx.get('tools')),
     yglReady: yglSettled,
     // Owner ruling 2026-11-18: what the team still owes a requester is read from this one ledger (the team identity publishes
@@ -3514,8 +3181,6 @@ export function apply(ctx: Context, bootConfig: Config): void {
     wake: id => { wakeForHandover(id) },
     // #1502: such a member still counts as loaded, so a wake its work needed and did not get is said by the team's health.
     wakeRefused: id => asleepNow(id) ? wakeForHandover.refused(id)?.reason : undefined,
-    // #1512: under `skip` and `defer` that wake may wait in the queue instead, held while the host is over its memory budget.
-    wakeHeld: id => asleepNow(id) ? wakeCoordinator.heldReason(id) : undefined,
     sessionWakeExcluded: id => isWakeExcludedSession(id, config.wakeExcludeSessions),
     // The team's model choices (owner 2026-11-10): in-process sessionController.selectModel, not HTTP - the host's
     // /api/session/* answers 401 without a browser cookie, so the loopback call could never work (review of #566).
@@ -3538,9 +3203,10 @@ export function apply(ctx: Context, bootConfig: Config): void {
       return [...names]
     },
     sessionTools: id => { const agent = sessionNodes.get(id); return agent === undefined ? undefined : toolsOf(agent) },
+    toolsKnown: id => liveRoots.has(id) || idleReleased.has(id),
     // Seat tokens for the market's MCP: the node key signs the exchange; the root is the origin this host publishes its card on.
     seatSigner: { root: () => originOf(ownCardUrl), host: () => ownCanvasFingerprint, sign: text => edSign(undefined, Buffer.from(text, 'utf8'), nodePrivateKey).toString('base64') },
-    bootSettled: () => bootPrewarm.settled(),
+    bootSettled: () => Date.now() - bootStartedAt >= 120_000,
     workspaceOf: id => { const cwd = (sessionNodes.get(id)?.session as { header?: { cwd?: unknown } } | undefined)?.header?.cwd; return typeof cwd === 'string' ? cwd : asleepOf(id)?.workspace },
     hasTool: (id, name) => {
       const own = (ctx.get('agents')?.get(SessionId(id)) as RoleAgent | undefined)?.ctx
@@ -3663,7 +3329,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
   }) : undefined
   teamsHandle = superagentTeams
   /** The working directory of every seat that is loaded or sleeps: a seat comes back to its own. */
-  const seatCwds = (): string[] => [...liveSeatCwds(sessionNodes), ...[...idleReleased.values()].flatMap(asleep => asleep.workspace ?? [])]
+  const seatCwds = (): string[] => [...liveSeatCwds(sessionNodes), ...sleepers().flatMap(id => asleepOf(id)?.workspace ?? [])]
   // #1420 slice 2b: a pass over the ticket work directories 10 minutes after start, then hourly. `report` lists what it would
   // do in the ticket-dirs view and admin state; `act` retires them (ticket-dir-retire.ts).
   const ticketDirRetirer = superagentTeams === undefined || config.superagentTicketDirRetire === 'off' ? undefined : new TicketDirRetirer({
@@ -3674,8 +3340,10 @@ export function apply(ctx: Context, bootConfig: Config): void {
     },
     seatCwds,
     // A DSH schedule (any status) that names a ticket holds its directory, as a system timer does. A schedule service that
-    // is there but cannot be read leaves the pass unable to tell, so nothing is removed or moved.
+    // is there but cannot be read leaves the pass unable to tell, so nothing is removed or moved. So does a session that
+    // sleeps while the host's list, which names its folder, has not been read.
     scheduledIds: async () => {
+      if (sleepers().some(id => asleepOf(id) === undefined)) return undefined
       const timers = await timerTicketIds()
       let schedule: { catalog?: () => Promise<unknown> } | undefined
       try { schedule = ctx.get('schedule' as never) as typeof schedule } catch { return undefined }
@@ -3696,7 +3364,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
   // team or holds a superagent team role is the network the owner built, and it stays. Dead ids go first.
   joinedSessions.setProtected(id => {
     if (archivedSessionFilter()?.(id) === true) return false
-    if (liveRoots.has(id) || sessionNodes.has(id) || idleReleased.has(id)) return true
+    if (liveRoots.has(id) || sessionNodes.has(id) || asleepNow(id)) return true
     if (canvasStore.list().some(name => canvasStore.membersOf(name).includes(id))) return true
     return superagentTeams !== undefined && (superagentTeams.ofSession(id) !== undefined || superagentTeams.all().some(team => team.isObserver(id)))
   })
@@ -3805,12 +3473,12 @@ export function apply(ctx: Context, bootConfig: Config): void {
           ...(canvasStore.labelOf(name) !== undefined ? { label: canvasStore.labelOf(name) } : {}),
           members: canvasStore.membersOf(name).map(ref => ({ ref, kind: CLI_HANDLE_RE.test(ref) ? 'cli' as const : isRemoteMemberRef(ref) ? 'remote' as const : 'local' as const })),
         })),
-        sessions: joinedSessions.list().filter(id => sessionNodes.has(id) || idleReleased.has(id)),
+        sessions: joinedSessions.list().filter(id => sessionNodes.has(id) || asleepNow(id)),
         unjoinedSessions: [...liveRoots.keys()].filter(id => !joinedSessions.has(id) && archivedSessionFilter()?.(id) !== true),
         nameOf: builderSessionNameOf,
         presetOf: sessionPresetOf,
         seatNameOf: id => ownerSeatNames[id],
-        titlePinnedOf: id => titleOf(id)?.pinned === true,
+        titlePinnedOf: id => (titleOf(id) ?? { pinned: false }).pinned,
         staffing: staffing?.list() ?? [],
       }
     }
@@ -3842,7 +3510,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
       withdraw: card => { superagentTeams!.get(undefined)?.withdrawBlueprintCard(card) },
       log: message => { logger.warn('a2a: blueprint card: %s', message) },
     }, new BlueprintCardLedger(join(home, 'a2a', 'blueprint-cards.json')))
-    whenWebServerSettled(webServer => registerBuilderFace(webServer, { ctx, controlRoute, readJsonBody: readJsonBody as never, inventory: builderInventory, roster: () => builderRegistry.roster({ loaded: [...liveRoots.keys(), ...idleReleased.keys()].map(id => ({ id, preset: sessionPresetOf(id) })), builderPreset: BUILDER_PRESET, onTeam: id => superagentTeams!.ofSession(id) !== undefined, now: new Date().toISOString() }).map(row => ({ ...row, joined: joinedSessions.has(row.id) })), requests: { store: builderRequests, isBuilder: id => (liveRoots.has(id) || idleReleased.has(id)) && isBuilderSession(id), awaken, deliver: (id, message) => { const agent = unloading.has(id) ? undefined : liveRoots.get(id); if (agent === undefined) return { ok: false, status: 409, code: 'not-live', error: 'builder session is not loaded' }; try { agent.followup(message); return { ok: true } } catch (error) { return { ok: false, status: 500, code: 'deliver-failed', error: error instanceof Error ? error.message : String(error) } } }, eventsOf: id => { const agent = liveRoots.get(id); return agent === undefined ? [] : sessionEventsOf(agent) }, statusOf: id => { const agent = liveRoots.get(id); if (agent === undefined) return 'offline'; return readSeatStatus(agent) === 'running' ? 'running' : 'idle' } }, blueprints: { getEntry: id => staffing?.get(id), listEntries: () => staffing?.list() ?? [], hostIdentity: () => ({ id: `${config.team}@${ownCanvasFingerprint}` }), ...combinedBuilderDiff, ruleRevision: (teamId, scope) => superagentTeams!.get(teamId === 'primary' ? '' : teamId)?.ruleChanges.revision(scope as never), 
+    whenWebServerSettled(webServer => registerBuilderFace(webServer, { ctx, controlRoute, readJsonBody: readJsonBody as never, inventory: builderInventory, roster: () => builderRegistry.roster({ loaded: [...liveRoots.keys(), ...sleepers()].map(id => ({ id, preset: sessionPresetOf(id) })), builderPreset: BUILDER_PRESET, onTeam: id => superagentTeams!.ofSession(id) !== undefined, now: new Date().toISOString() }).map(row => ({ ...row, joined: joinedSessions.has(row.id) })), requests: { store: builderRequests, isBuilder: id => (liveRoots.has(id) || asleepNow(id)) && isBuilderSession(id), awaken, deliver: (id, message) => { const agent = unloading.has(id) ? undefined : liveRoots.get(id); if (agent === undefined) return { ok: false, status: 409, code: 'not-live', error: 'builder session is not loaded' }; try { agent.followup(message); return { ok: true } } catch (error) { return { ok: false, status: 500, code: 'deliver-failed', error: error instanceof Error ? error.message : String(error) } } }, eventsOf: id => { const agent = liveRoots.get(id); return agent === undefined ? [] : sessionEventsOf(agent) }, statusOf: id => { const agent = liveRoots.get(id); if (agent === undefined) return 'offline'; return readSeatStatus(agent) === 'running' ? 'running' : 'idle' } }, blueprints: { getEntry: id => staffing?.get(id), listEntries: () => staffing?.list() ?? [], hostIdentity: () => ({ id: `${config.team}@${ownCanvasFingerprint}` }), ...combinedBuilderDiff, ruleRevision: (teamId, scope) => superagentTeams!.get(teamId === 'primary' ? '' : teamId)?.ruleChanges.revision(scope as never), 
 withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: 'unavailable', error: 'staffing executor is not ready' } : staffing.withdrawByOwner(id, reason), raiseCard: id => blueprintCards?.raise(id) ?? { ok: false as const, code: 'unavailable', error: 'blueprint cards are not ready on this host' }, cardOf: id => { const row = blueprintCards?.ledger.get(id); return row === undefined ? undefined : formatBlueprintCardState(row) } } }))
     whenWebServerSettled(webServer => registerConsentFace(webServer, { ctx, controlRoute, readJsonBody: readJsonBody as never, enabled: () => structuredConsent, gate: consentGate, closeDead: closeDeadConsents, onDecided: (record, decision) => { const id = record.session; if (notLoaded(id) && joinedSessions.has(id) && archivedSessionFilter()?.(id) !== true) keepFor(id, buildConsentNotice(record, decision)); else deliverConsentNotice(id => ctx.get('agents')?.get(SessionId(id)) as Agent | undefined, record, decision, message => { logger.warn('a2a: %s', message) }) } }))
     registerBuilderTools(ctx, isBuilderSession, builderInventory, { netDoctor: async peer => { const own = netDoctorReport(); return peer === undefined || peer === '' ? own : config.peers.includes(peer) ? { ...own, peerCheck: await linkCheckPeer(peer, { checkCli: true }) } : { ...own, peerCheck: { status: 'not-a-peer', peer } } }, staffing: () => staffing, personMessage: id => { const agent = ctx.get('agents')?.get(SessionId(id)) as Agent | undefined; return agent === undefined ? undefined : personMessageFrom(sessionEventsOf(agent)) },
@@ -4243,9 +3911,9 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     const service=ctx.get('agents');return service ? liveRootAgents(service).filter(a=>!unloading.has(String(a.id))&&archivedSessionFilter()?.(String(a.id))!==true) : []
   }
   const exactReminderTarget = (row: import('./task-ledger.ts').TaskRecord): Agent | undefined => {
-    // Whoever holds the task now owes its answer: once it was handed on, that is not who first received it.
-    const live=reminderAgents(),holder=activeDelegationHolder(row).sessionId??row.receiverSessionId
-    if(holder)return live.find(a=>String(a.id)===holder)
+    // Whoever holds the task now owes its answer: once it was handed on, that is not who first received it, and on another host it is nobody here.
+    const live=reminderAgents(),{delegated,sessionId:holder}=activeDelegationHolder(row)
+    if(delegated||holder)return live.find(a=>String(a.id)===holder)
     // Legacy concrete face only; never reassign a canvas/process slot to its current roster.
     const face=row.deliveredTo??row.team
     if(face.includes('/canvas/')||face===config.team)return undefined
@@ -5407,7 +5075,6 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       refuseIfFlooded,
       refuseIfQueueFull,
       settleAndAnnounce, settleWithVerdict, waitForForwardBirth,
-      touchWakeDemand: () => { lastWakeDemandAt = Date.now() },
       session,
       resolveAgentForTeam,
       parseCanvasTeamName,
@@ -5641,7 +5308,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       has: (id: string): boolean => { syncJoinedFromDisk(); return joinedSessions.has(id) },
       list: (): readonly string[] => { syncJoinedFromDisk(); return joinedSessions.list() },
     }
-    armedRelease = registerUserSessionFaces(webServer, { ctx, transcriptCache, awaken, memberAccept: { get: memberAcceptState, set: (id, accepting) => { memberAccept.set(id, accepting); for (const team of superagentTeams?.all() ?? []) team.pass() } }, releasePath: join(home, 'a2a', 'user-releases.json'), ownerDelegates, warn: message => logger.warn(message), controlRoute, readJsonBody, liveSessions: ownerFaceSeats, joinedSessions: ownerFaceJoined, archived: id => archivedSessionFilter()?.(id) === true, sessionLogRoots, scanSessionLogList, nameOf: agent => nodeMetadataOf(agent as Agent).name, teamOf: agent => sessionTeamOf(agent as Agent), asleepRow: id => { const asleep = asleepOf(id); return asleep?.since === undefined && !asleepNow(id) ? undefined : { name: asleep?.name, team: `${config.team}/${id8(id)}` } }, taint: id => markLineage(sessionNodes.get(id), 'relay'), ticketNotice: (id, text) => superagentTeams?.ofSession(id)?.proxyPromptNotice(id, text), prompted: (id, text) => { superagentTeams?.ofSession(id)?.notedProxyPrompt(id, text) }, roleOf: id => superagentTeams?.ofSession(id)?.roleOf(id) ?? (superagentTeams?.all().some(team => team.isObserver(id)) === true ? 'observer' : null) })
+    armedRelease = registerUserSessionFaces(webServer, { ctx, transcriptCache, awaken, wake: wakeForHandover, memberAccept: { get: memberAcceptState, set: (id, accepting) => { memberAccept.set(id, accepting); for (const team of superagentTeams?.all() ?? []) team.pass() } }, releasePath: join(home, 'a2a', 'user-releases.json'), ownerDelegates, warn: message => logger.warn(message), controlRoute, readJsonBody, liveSessions: ownerFaceSeats, joinedSessions: ownerFaceJoined, archived: id => archivedSessionFilter()?.(id) === true, sessionLogRoots, scanSessionLogList, nameOf: agent => nodeMetadataOf(agent as Agent).name, teamOf: agent => sessionTeamOf(agent as Agent), asleepRow: id => { const asleep = asleepOf(id); return asleep?.since === undefined && !asleepNow(id) ? undefined : { name: asleep?.name, team: `${config.team}/${id8(id)}` } }, taint: id => markLineage(sessionNodes.get(id), 'relay'), ticketNotice: (id, text) => superagentTeams?.ofSession(id)?.proxyPromptNotice(id, text), prompted: (id, text) => { superagentTeams?.ofSession(id)?.notedProxyPrompt(id, text) }, roleOf: id => superagentTeams?.ofSession(id)?.roleOf(id) ?? (superagentTeams?.all().some(team => team.isObserver(id)) === true ? 'observer' : null) })
     webBoundHost = (webServer as { host?: '127.0.0.1' | '0.0.0.0' }).host
     registerNetDoctorFaces(webServer, {
       ctx, controlRoute, verifyOriginClaim, peerKeyAdmits, keyPrecheck: peerKeyPrecheck, peerConfigured: configuredSeedCaller,

@@ -109,7 +109,7 @@ async function bootRealNode(reuse?: { home: string; delegate: ReturnType<typeof 
   }
   apply(ctx, {
     apiKey: CONTROL_KEY, session: 'p1-real-node-host', team: 'dsh', routeTimeoutMs: 5_000, flushTimeoutMs: 300_000, announce: true,
-    cardTtlMs: 172_800_000, agentName: 'p1-real-node-host', peers: [], delegates: [], sessionNodes: true, wakeJoinedOnBoot: false,
+    cardTtlMs: 172_800_000, agentName: 'p1-real-node-host', peers: [], delegates: [], sessionNodes: true,
     dshHome: home, superagent: true,
   } as unknown as Config)
   for (const a of [builder, router, member]) ctx.emit('agent/created', { agent: a as unknown as Agent })

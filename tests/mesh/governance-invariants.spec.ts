@@ -137,8 +137,8 @@ describe('V4 inverted (N2): no model tool declares team membership (roster self-
     ctx.provide('sessionPersistence', { list: async () => [{ header: { id: SessionId('agent-1') } }, { header: { id: SessionId('agent-2') } }] } as never)
     apply(ctx, {
       apiKey: '', session: 'sess-1', team: 'dsh', routeTimeoutMs: 60_000, flushTimeoutMs: 300_000, announce: true, agentName: 'n',
-      peers: [], delegates: [], sessionNodes: true, wakeJoinedOnBoot: false, wakePrewarmDelayMs: 0, wakePrewarmQuietMs: 0,
-      wakeBootStaggerMs: 3_000, teamJoinAllowlist: ['dsh/review-gate'], stateColdRowsTtlMs: 5_000,
+      peers: [], delegates: [], sessionNodes: true,
+      teamJoinAllowlist: ['dsh/review-gate'], stateColdRowsTtlMs: 5_000,
       cardCacheTtlMs: 60_000, cardCacheNegativeTtlMs: 30_000, remoteRowsTtlMs: 15_000, dshHome: home, cardTtlMs: 172_800_000,
     } as unknown as Config)
     const agents = ctx.get('agents') as unknown as FakeAgentsService

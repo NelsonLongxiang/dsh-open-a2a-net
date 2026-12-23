@@ -95,7 +95,7 @@ async function host(progressive: boolean): Promise<Seen> {
   const baseUrl = `http://127.0.0.1:${String((ctx as unknown as { webServer: { port: number } }).webServer.port)}`
   apply(ctx, {
     apiKey: 'secret-control-key', session: 'host-909', team: 'dsh', originClaimUrl: baseUrl, routeTimeoutMs: 5_000, flushTimeoutMs: 300_000,
-    announce: true, cardTtlMs: 172_800_000, agentName: 'sa-909', peers: [], delegates: [], sessionNodes: true, wakeJoinedOnBoot: false,
+    announce: true, cardTtlMs: 172_800_000, agentName: 'sa-909', peers: [], delegates: [], sessionNodes: true,
     dshHome, superagent: true, superagentProgressiveDisclosure: progressive,
   } as unknown as Config)
   const post = async (path: string, body: unknown) => {

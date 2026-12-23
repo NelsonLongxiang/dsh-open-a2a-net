@@ -32,7 +32,6 @@ const WHY: Readonly<Record<string, string>> = {
   'unsettled-tasks': '有任务没结清',
   'goal-active': '目标进行中',
   'wake-excluded': '设置里不让自动唤醒它',
-  'wake-log-too-large': '日志太大，睡了叫不醒',
   'wake-heap-expansion': '日志太大，睡了叫不醒',
 }
 

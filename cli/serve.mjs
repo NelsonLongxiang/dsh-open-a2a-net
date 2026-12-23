@@ -59,7 +59,6 @@ export function nodeConfig(file, flags) {
       // The control faces (state, CLI deposits and mailboxes, canvas) are mounted with session nodes; this node
       // composes no agents service, so there is no session to track, expose or wake.
       sessionNodes: true,
-      wakeJoinedOnBoot: false,
       // A superagent team runs on a host with sessions; this node has none.
       superagent: false,
       dshHome: home,

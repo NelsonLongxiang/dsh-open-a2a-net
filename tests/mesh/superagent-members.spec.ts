@@ -247,7 +247,6 @@ async function bootFixture(options: { seedHeavy?: boolean; seedServed?: boolean 
     peers: [],
     delegates: [],
     sessionNodes: true,
-    wakeJoinedOnBoot: false,
     dshHome: home,
     superagent: true,
   } as unknown as Config)

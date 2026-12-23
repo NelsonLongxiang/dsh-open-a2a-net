@@ -3,21 +3,18 @@
  *
  * Strictly read-only (`statSync` metadata only, never reads or decompresses session log bodies):
  * - Summarizes on-disk compressed session log footprint (`totalSessions`, `totalLogMiB`, `loadedLogMiB`,
- *   `oversizedCount`, `totalOversized`, `wakeBlockedCount`, `wakeDeferredCount`, top-N largest sessions,
+ *   `oversizedCount`, `totalOversized`, top-N largest sessions,
  *   plus host `rssMiB` and `heapUsedMiB`) for `/__dsh_a2a/state`, `SuperagentHost.state()`,
  *   `NodeOps.status()`, and `a2a-net user node status`.
  * - Raises `session-log-oversized` when an active/loaded/unarchived team router or member session exceeds
- *   `sessionLogWarnMiB` or is blocked/deferred by `wakeMaxLogMiB` (`skip` or `defer`), and raises
- *   `session-log-total-oversized` when combined loaded session logs reach `sessionLogTotalWarnMiB` (catching
+ *   `sessionLogWarnMiB`, and `session-log-total-oversized` when combined loaded session logs reach `sessionLogTotalWarnMiB` (catching
  *   multi-session accumulation like .88 where 4×33–42 MiB sessions sum to ~147 MiB without any single session
  *   crossing 50 MiB).
- * - Suppresses `member-not-loaded` / `router-not-loaded` alerts for sessions that are archived, wake-blocked
- *   (`skip`), or wake-deferred (`defer`).
+ * - Suppresses `member-not-loaded` / `router-not-loaded` alerts for sessions that are archived.
  * @module @nelsonlongxiang/dsh-open-a2a-net/superagent/host/session-log-health
  */
 
 import type { HealthProblem } from './health-reminders.ts'
-import type { WakeOverLimitPolicy } from '../../wake-guard.ts'
 import { shortSessionId } from '../../session-short-id.ts'
 
 const MIB = 1024 * 1024
@@ -38,7 +35,7 @@ export const ESTIMATED_HEAP_MULTIPLIER_MAX = 8
 /** Cold (unloaded) logs untouched for at least 7 days are treated as dormant and do not emit `cold` alerts. */
 export const STALE_COLD_SESSION_MS = 7 * 24 * 3_600_000
 
-export type SessionLogOversizedReason = 'wake-blocked' | 'wake-deferred' | 'loaded' | 'cold'
+export type SessionLogOversizedReason = 'loaded' | 'cold'
 
 export interface SessionLogDiskEntry {
   readonly id: string
@@ -58,8 +55,6 @@ export interface SessionLogEntry {
   readonly loaded: boolean
   readonly archived: boolean
   readonly staleCold: boolean
-  readonly wakeBlocked: boolean
-  readonly wakeDeferred: boolean
   readonly oversized: boolean
 }
 
@@ -67,8 +62,6 @@ export interface SessionLogHealthReading {
   readonly checkedAt: string
   readonly warnMiB: number
   readonly totalWarnMiB: number
-  readonly wakeMaxLogMiB: number
-  readonly wakeOverLimitPolicy: WakeOverLimitPolicy
   readonly totalSessions: number
   readonly loadedSessions: number
   readonly totalLogBytes: number
@@ -79,8 +72,6 @@ export interface SessionLogHealthReading {
   readonly loadedEstimatedHeapMaxMiB: number
   readonly totalOversized: boolean
   readonly oversizedCount: number
-  readonly wakeBlockedCount: number
-  readonly wakeDeferredCount: number
   readonly rssMiB: number
   readonly heapUsedMiB: number
   readonly top: readonly SessionLogEntry[]
@@ -96,12 +87,9 @@ export interface SessionLogHealthSnapshot {
 export interface SessionLogHealthInput {
   readonly entries: readonly SessionLogDiskEntry[]
   readonly isLoaded: (id: string) => boolean
-  readonly isExcluded?: (id: string) => boolean
   readonly isArchived?: (id: string) => boolean
   readonly warnMiB: number
   readonly totalWarnMiB?: number
-  readonly wakeMaxLogMiB: number
-  readonly wakeOverLimitPolicy: WakeOverLimitPolicy
   readonly staleColdMs?: number
   readonly memoryUsage?: { readonly rss: number; readonly heapUsed: number }
   readonly topCap?: number
@@ -116,11 +104,8 @@ const positiveMiB = (raw: number): number => (Number.isFinite(raw) && raw > 0 ? 
 export function evaluateSessionLogHealth(input: SessionLogHealthInput): SessionLogHealthSnapshot {
   const warnMiB = positiveMiB(input.warnMiB)
   const totalWarnMiB = positiveMiB(input.totalWarnMiB ?? DEFAULT_SESSION_LOG_TOTAL_WARN_MIB)
-  const wakeMaxLogMiB = positiveMiB(input.wakeMaxLogMiB)
-  const wakeOverLimitPolicy = input.wakeOverLimitPolicy
   const warnBytes = warnMiB > 0 ? warnMiB * MIB : Number.POSITIVE_INFINITY
   const totalWarnBytes = totalWarnMiB > 0 ? totalWarnMiB * MIB : Number.POSITIVE_INFINITY
-  const wakeMaxBytes = wakeMaxLogMiB > 0 ? wakeMaxLogMiB * MIB : Number.POSITIVE_INFINITY
   const staleColdMs = input.staleColdMs !== undefined && Number.isFinite(input.staleColdMs) && input.staleColdMs >= 0
     ? input.staleColdMs
     : STALE_COLD_SESSION_MS
@@ -135,8 +120,6 @@ export function evaluateSessionLogHealth(input: SessionLogHealthInput): SessionL
   let loadedLogBytes = 0
   let loadedSessions = 0
   let oversizedCount = 0
-  let wakeBlockedCount = 0
-  let wakeDeferredCount = 0
 
   for (const raw of input.entries) {
     if (typeof raw.id !== 'string' || raw.id === '') continue
@@ -144,14 +127,9 @@ export function evaluateSessionLogHealth(input: SessionLogHealthInput): SessionL
     if (byId.has(raw.id)) continue
     const mtimeMs = typeof raw.mtimeMs === 'number' && Number.isFinite(raw.mtimeMs) ? raw.mtimeMs : undefined
     const loaded = input.isLoaded(raw.id)
-    const excluded = input.isExcluded?.(raw.id) === true
     const archived = input.isArchived?.(raw.id) === true
-    const overWakeCap = !loaded && !excluded && !archived && wakeMaxLogMiB > 0 && sizeBytes > wakeMaxBytes
-    const wakeBlocked = overWakeCap && wakeOverLimitPolicy === 'skip'
-    const wakeDeferred = overWakeCap && wakeOverLimitPolicy !== 'skip'
-    const staleCold = !loaded && !wakeBlocked && !wakeDeferred && (archived || (mtimeMs !== undefined && staleColdMs > 0 && nowMs - mtimeMs >= staleColdMs))
-    const meetsSingleWarn = warnMiB > 0 && sizeBytes >= warnBytes && (loaded || (!archived && !staleCold))
-    const oversized = meetsSingleWarn || wakeBlocked || wakeDeferred
+    const staleCold = !loaded && (archived || (mtimeMs !== undefined && staleColdMs > 0 && nowMs - mtimeMs >= staleColdMs))
+    const oversized = warnMiB > 0 && sizeBytes >= warnBytes && (loaded || (!archived && !staleCold))
     const sizeMiB = round1(sizeBytes / MIB)
     const estimatedHeapMinMiB = Math.round((sizeBytes / MIB) * ESTIMATED_HEAP_MULTIPLIER_MIN)
     const estimatedHeapMaxMiB = Math.round((sizeBytes / MIB) * ESTIMATED_HEAP_MULTIPLIER_MAX)
@@ -166,8 +144,6 @@ export function evaluateSessionLogHealth(input: SessionLogHealthInput): SessionL
       loaded,
       archived,
       staleCold,
-      wakeBlocked,
-      wakeDeferred,
       oversized,
     }
     byId.set(raw.id, entry)
@@ -178,8 +154,6 @@ export function evaluateSessionLogHealth(input: SessionLogHealthInput): SessionL
       loadedLogBytes += sizeBytes
     }
     if (oversized) oversizedCount += 1
-    if (wakeBlocked) wakeBlockedCount += 1
-    if (wakeDeferred) wakeDeferredCount += 1
   }
 
   all.sort((a, b) => (b.sizeBytes !== a.sizeBytes ? b.sizeBytes - a.sizeBytes : a.id.localeCompare(b.id)))
@@ -192,8 +166,6 @@ export function evaluateSessionLogHealth(input: SessionLogHealthInput): SessionL
     checkedAt: new Date(nowMs).toISOString(),
     warnMiB,
     totalWarnMiB,
-    wakeMaxLogMiB,
-    wakeOverLimitPolicy,
     totalSessions: all.length,
     loadedSessions,
     totalLogBytes,
@@ -204,8 +176,6 @@ export function evaluateSessionLogHealth(input: SessionLogHealthInput): SessionL
     loadedEstimatedHeapMaxMiB: Math.round((loadedLogBytes / MIB) * ESTIMATED_HEAP_MULTIPLIER_MAX),
     totalOversized,
     oversizedCount,
-    wakeBlockedCount,
-    wakeDeferredCount,
     rssMiB: round1(mem.rss / MIB),
     heapUsedMiB: round1(mem.heapUsed / MIB),
     top,
@@ -218,19 +188,15 @@ export function evaluateSessionLogHealth(input: SessionLogHealthInput): SessionL
 /** Human-readable detail for one `session-log-oversized` health problem (no internal paths or secrets). */
 export function sessionLogOversizedDetail(
   entry: SessionLogEntry,
-  reading: Pick<SessionLogHealthReading, 'warnMiB' | 'wakeMaxLogMiB' | 'wakeOverLimitPolicy'>,
+  reading: Pick<SessionLogHealthReading, 'warnMiB'>,
   reason: SessionLogOversizedReason,
 ): string {
   const size = `${entry.sizeMiB.toFixed(1)} MiB`
   const est = `~${String(entry.estimatedHeapMinMiB)}–${String(entry.estimatedHeapMaxMiB)} MiB（按 5.7×–8×，上沿 ${String(entry.estimatedHeapMaxMiB)} MiB）`
-  if (reason === 'wake-blocked' || reason === 'wake-deferred') {
-    const status = reason === 'wake-blocked' ? '已阻止自动加载' : '已延后自动加载'
-    return `压缩日志 ${size}（预估载入堆占 ${est}）超过自动唤醒上限 wakeMaxLogMiB=${String(reading.wakeMaxLogMiB)} MiB（${reading.wakeOverLimitPolicy}），${status}。建议先原地轮换日志或新建交接会话。确认宿主内存足以完整回放后，也可由属主从 DSH 会话页手动打开，待席位上线后重试路由。`
-  }
   if (reason === 'loaded') {
     return `压缩日志 ${size}（预估堆占 ${est}）已达告警阈值 ${String(reading.warnMiB)} MiB 且当前常驻内存；建议空闲时通过原地重置/轮换或交接新会话释放堆占用`
   }
-  return `压缩日志 ${size}（预估载入堆占 ${est}）已达告警阈值 ${String(reading.warnMiB)} MiB（当前未加载）；建议先配置 wakeMaxLogMiB 并轮换后再唤醒`
+  return `压缩日志 ${size}（预估载入堆占 ${est}）已达告警阈值 ${String(reading.warnMiB)} MiB（当前未加载）；有事叫醒它时要整份载入，建议先轮换日志`
 }
 
 /** Human-readable detail for host-wide `session-log-total-oversized` health problem. */
@@ -246,7 +212,7 @@ export function sessionLogTotalOversizedDetail(reading: SessionLogHealthReading)
 /**
  * Derive `session-log-oversized` and `session-log-total-oversized` health problems for a team's router and members,
  * plus the set of unloaded sessions whose `member-not-loaded` / `router-not-loaded` alert should be suppressed
- * because they are archived or intentionally blocked/deferred by `wakeMaxLogMiB`.
+ * because they are archived.
  */
 export function sessionLogHealthProblems(input: {
   readonly router?: string
@@ -285,28 +251,6 @@ export function sessionLogHealthProblems(input: {
       continue
     }
     if (entry === undefined) continue
-    if (!isLoaded && entry.wakeBlocked) {
-      suppressNotLoaded.add(id)
-      problems.push({
-        code: 'session-log-oversized',
-        session: id,
-        reason: 'wake-blocked',
-        count: Math.round(entry.sizeMiB),
-        detail: sessionLogOversizedDetail(entry, reading, 'wake-blocked'),
-      })
-      continue
-    }
-    if (!isLoaded && entry.wakeDeferred) {
-      suppressNotLoaded.add(id)
-      problems.push({
-        code: 'session-log-oversized',
-        session: id,
-        reason: 'wake-deferred',
-        count: Math.round(entry.sizeMiB),
-        detail: sessionLogOversizedDetail(entry, reading, 'wake-deferred'),
-      })
-      continue
-    }
     if (reading.warnMiB > 0 && entry.sizeBytes >= reading.warnMiB * MIB) {
       if (!isLoaded && (isExcluded || entry.staleCold)) continue
       const reason: SessionLogOversizedReason = isLoaded ? 'loaded' : 'cold'

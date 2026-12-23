@@ -59,7 +59,6 @@ dsh web --port 3080 --no-open        # 默认绑 127.0.0.1，不要加 --host �
       'http://192.0.2.<对端A>:13080',
       'http://192.0.2.<对端B>:13080',
     ]
-    wakeJoinedOnBoot: true
 ```
 
 **逐键说明**：
@@ -70,7 +69,6 @@ dsh web --port 3080 --no-open        # 默认绑 127.0.0.1，不要加 --host �
 | `announce: true` | 发布签名卡（节点身份锚） | 缺省为 false，必须显式开 |
 | `apiKey` | LAN 来源访问控制面（`/__dsh_a2a/*`）与面板取数必须带 `X-API-Key` | 环回面可免钥；钥仅供运维与属主面板使用 |
 | `peers` | 互种=运营者链接（W3 basis-3）。链接即授权：跨机团队调节（/a2a/canvas-op）凭它放行 | 填**对端**的 pocket 口；不要填自己 |
-| `wakeJoinedOnBoot` | 重启后冷会话自动唤醒（保持既有行为） | 照旧 |
 
 > lan-ubuntu-a/lan-ubuntu-b 的 `originClaimUrl` 已于 2026-10-24 设置并验证（互看 linked ✓）。**本方案剩余动作集中在 lan-win-a。**
 
@@ -78,7 +76,7 @@ dsh web --port 3080 --no-open        # 默认绑 127.0.0.1，不要加 --host �
 
 `lan-win-a` 的 a2a 配置当前在 `C:\Users\<user>\.dsh\profiles\web\cordis.patch.yml` 的 `- id: a2a` 块。运维操作：
 
-1. 追加/修改上述五键（peers 填 lan-ubuntu-a/lan-ubuntu-b 两台）。
+1. 追加/修改上述四键（peers 填 lan-ubuntu-a/lan-ubuntu-b 两台）。
 2. **重启 3080 宿主属于属主专属门**：运维准备好配置后，向属主申请重启窗口（一次重启=九件叠加重启窗，见 §7）。
 
 ## 4. 节点间信任动作（一次性）

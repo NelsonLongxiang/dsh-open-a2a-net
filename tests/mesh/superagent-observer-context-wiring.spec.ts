@@ -89,7 +89,7 @@ describe('#931 R1d the observer context read on the real wiring', () => {
     const baseUrl = `http://127.0.0.1:${String((ctx as unknown as { webServer: { port: number } }).webServer.port)}`
     apply(ctx, {
       apiKey: KEY, session: 'host-931d', team: 'dsh', originClaimUrl: baseUrl, routeTimeoutMs: 5_000, flushTimeoutMs: 300_000, announce: true,
-      cardTtlMs: 172_800_000, agentName: 'sa-931d', peers: [], delegates: [], sessionNodes: true, wakeJoinedOnBoot: false, dshHome: tmpHome(), superagent: true,
+      cardTtlMs: 172_800_000, agentName: 'sa-931d', peers: [], delegates: [], sessionNodes: true, dshHome: tmpHome(), superagent: true,
     } as unknown as Config)
     for (const agent of made.values()) ctx.emit('agent/created', { agent })
     const post = async (path: string, body: unknown) => await (await fetch(baseUrl + path, { method: 'POST', headers: { 'Content-Type': 'application/json', Connection: 'close', ...mockGuiLogin(), 'x-a2a-api-key': KEY }, body: JSON.stringify(body) })).json() as Record<string, unknown>

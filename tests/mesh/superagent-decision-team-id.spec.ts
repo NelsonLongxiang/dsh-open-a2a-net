@@ -115,7 +115,6 @@ async function mountMultiTeam() {
     peers: [],
     delegates: [],
     sessionNodes: true,
-    wakeJoinedOnBoot: false,
     dshHome: home,
     superagent: true,
   } as unknown as Config)

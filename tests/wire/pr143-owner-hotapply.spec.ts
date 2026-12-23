@@ -37,7 +37,7 @@ async function mounted(extra: Partial<Config> = {}): Promise<{ ctx: Context; age
   apply(ctx, {
     apiKey: '', session: 'host-pr143', team: 'dsh', routeTimeoutMs: 5_000,
     flushTimeoutMs: 300_000, announce: false, agentName: 'pr143-host', peers: [],
-    delegates: [], sessionNodes: true, wakeJoinedOnBoot: false, dshHome: home,
+    delegates: [], sessionNodes: true, dshHome: home,
     cardTtlMs: 172_800_000, ...extra,
   } as Config)
   ctx.emit('agent/created', { agent })
@@ -118,7 +118,7 @@ describe('one teamScope switch (owner ruling 2026-11-18, simplify D3)', () => {
     await ctx.plugin(WebServer, { host: '127.0.0.1', port: 0 }); await ctx.plugin(FakeAgentsService)
     const agent = { id: SessionId('session-0123456789abcdef'), session: { events: [] }, steer(): void {} } as unknown as Agent
     ;(ctx.get('agents') as unknown as FakeAgentsService).map.set(String(agent.id), agent)
-    apply(ctx, { apiKey: '', session: 'host-scope', team: 'dsh', routeTimeoutMs: 5_000, flushTimeoutMs: 300_000, announce: false, agentName: 'scope-host', peers: [], delegates: [], sessionNodes: true, wakeJoinedOnBoot: false, dshHome: home, cardTtlMs: 172_800_000, teamScope: false, } as Config)
+    apply(ctx, { apiKey: '', session: 'host-scope', team: 'dsh', routeTimeoutMs: 5_000, flushTimeoutMs: 300_000, announce: false, agentName: 'scope-host', peers: [], delegates: [], sessionNodes: true, dshHome: home, cardTtlMs: 172_800_000, teamScope: false, } as Config)
     ctx.emit('agent/created', { agent })
     try {
       const port = (ctx as unknown as { webServer: { port: number } }).webServer.port

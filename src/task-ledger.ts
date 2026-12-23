@@ -525,8 +525,6 @@ export class TaskLedger {
     const verdict = validateLocalDelegation(row, input, canvasMembers, this.now())
     if (!verdict.ok || row === undefined) return verdict
     row.delegations = verdict.delegations
-    // What the reminders remember is of the session that had it: whoever has it now is reminded from the start.
-    delete this.reminders[taskId]
     this.persist()
     return verdict
   }

@@ -19,7 +19,7 @@
  * Each card leads with the brief, then a muted meta line (direction, team,
  * age, task id) and chips (可结算 / 入站). A card whose team resolves to a
  * session or remote node opens that conversation. Forensic counters
- * (idempotency, reconcile) fold into a 取证 details element.
+ * (idempotency) fold into a 取证 details element.
  * Rows are attacker-shaped data: textContent only.
  * @module nexus-stage/wb-ledger
  */
@@ -261,13 +261,11 @@ export function renderLedger(pane: HTMLElement, ctx: LedgerContext): { badge: st
 
   // Forensics: the plumbing counters a seat reads when something looks off.
   const idem = state.idempotency
-  const reconcileState = state.reconcile?.state
-  if (idem !== undefined || reconcileState !== undefined) {
+  if (idem !== undefined) {
     const details = el('details', 'wb-led-forensics wb-forensics')
     details.appendChild(el('summary')).textContent = '取证'
     const body = el('div', 'wb-led-forensics-body')
-    if (idem !== undefined) body.appendChild(el('div')).textContent = `幂等 claims ${idem.claimsFresh ?? 0} · replays ${idem.replays ?? 0} · conflicts ${idem.conflicts ?? 0}`
-    if (reconcileState !== undefined) body.appendChild(el('div')).textContent = `reconcile ${reconcileState}`
+    body.appendChild(el('div')).textContent = `幂等 claims ${idem.claimsFresh ?? 0} · replays ${idem.replays ?? 0} · conflicts ${idem.conflicts ?? 0}`
     details.appendChild(body)
     pane.appendChild(details)
   }

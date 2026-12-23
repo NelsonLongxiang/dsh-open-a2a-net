@@ -133,7 +133,6 @@ async function bootFixture() {
     peers: [],
     delegates: [],
     sessionNodes: true,
-    wakeJoinedOnBoot: false,
     dshHome: home,
     superagent: true,
   } as unknown as Config)

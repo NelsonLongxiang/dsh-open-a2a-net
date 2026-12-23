@@ -131,8 +131,6 @@ export interface AdminFaceDeps extends Pick<CanvasNotifyDeps, 'verifyOriginClaim
   readonly awakeWhyOf?: (id: string) => readonly string[] | undefined
   /** #990: a page holds these sessions open. */
   readonly openInPage: (ids: readonly string[]) => void
-  readonly prewarmStatus: { state: 'off' | 'skipped:no-wake-face' | 'draining' | 'done' | 'cancelled' | 'paused:memory-budget'; attempted: number; woken: number; failed: Array<{ id: string; error: string }>; skipped?: Array<{ id: string; reason: string; action: 'skip' | 'defer'; detail: string }> }
-  readonly reconcileStatus: { state: 'off' | 'idle' | 'draining' | 'paused:memory-budget'; lastTickAt: number; lastChecked: number; woken: number; rows: Array<{ id: string; error: string; attempts: number; nextRetryAt: number; needsRepair: boolean }>; skipped?: Array<{ id: string; reason: string; action: 'skip' | 'defer'; detail: string }> }
   readonly wakeGuard?: () => import('../wake-guard.ts').WakeGuardSnapshot
   /** #1416: A2A follow-ups queued on an idle session past the grace period. */
   readonly parkedFollowups?: () => readonly import('../parked-followups.ts').ParkedFollowupRow[]
@@ -239,8 +237,6 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
     liveRoots,
     mountSessionNode,
     coldJoinedIds,
-    prewarmStatus,
-    reconcileStatus,
     id8,
     sessionLabelOf,
     sessionTeamOf,
@@ -675,14 +671,6 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
           // pushed out, and mail cut at 4000 chars. The team verifier
           // holds `dropped` to zero.
           cliMailbox: cliDeposits.mailStats(),
-          // F-observability: the boot prewarm's lifecycle — a dead or
-          // skipped prewarm is the root shape behind "cold rows pile up
-          // after restart" and must be readable, not a console rumor.
-          prewarm: { ...prewarmStatus, failed: [...prewarmStatus.failed], ...(prewarmStatus.skipped !== undefined ? { skipped: [...prewarmStatus.skipped] } : {}) },
-          // F8 observability: reconciliation cadence, wake outcomes,
-          // and per-row failure reasons with backoff and the parked
-          // needs-repair state — the cold row's "why am I still cold".
-          reconcile: { ...reconcileStatus, rows: [...reconcileStatus.rows], ...(reconcileStatus.skipped !== undefined ? { skipped: [...reconcileStatus.skipped] } : {}) },
           ...(d.wakeGuard !== undefined ? { wakeGuard: d.wakeGuard() } : {}),
           // #1416: follow-ups a host exit left queued with no turn to take them; POST /__dsh_a2a/followups/resume wakes one session.
           ...(d.parkedFollowups !== undefined ? { parkedFollowups: d.parkedFollowups().map(row => ({ ...row })) } : {}),
