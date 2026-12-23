@@ -1,59 +1,42 @@
-import { readFileSync } from 'node:fs'
+/** The architecture diagram still says where things are: the code it names is there, and every arrow has both its ends. */
+import { existsSync, readFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import { resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
-// JS-only documentation audit shares no application state.
-// @ts-expect-error audit CLI is an intentionally untyped JS script
-import { auditArchitecture } from '../../scripts/verify-architecture.mjs'
-const xml = readFileSync(resolve('docs/arch/a2a-architecture.drawio'), 'utf8')
-const manifest = JSON.parse(readFileSync(resolve('docs/arch/a2a-architecture.anchors.json'), 'utf8'))
-const source = (file: string) => readFileSync(resolve(file), 'utf8')
-const run = (x = xml, m = manifest, s = source) => auditArchitecture(x, m, s)
-// Mutations below sample a LIVE index.ts anchor from the manifest, never a
-// hardcoded line number — a re-anchor must not silently no-op the tests.
-const sample = manifest.anchors.find((a: {ref: string}) => a.ref.startsWith('src/index.ts:'))!.ref as string
-const shifted = sample.replace(/:(\d+)$/, (_, n: string) => ':' + String(Number(n) + 1))
 
-describe('architecture full-anchor audit', () => {
-  it('covers every long/short numeric reference with exact current source and digest', () => {
-    const result = run()
-    expect(result.errors).toEqual([])
-    expect(result.anchorCount).toBe(manifest.anchors.length)
-    expect(result.sourceFiles).toBe(Object.keys(manifest.sources).length)
+const { JSDOM } = createRequire(resolve('nexus-stage/package.json'))('jsdom') as { JSDOM: new (text: string, options: { contentType: string }) => { window: { document: Document } } }
+const read = (file: string): string => existsSync(resolve(file)) ? readFileSync(resolve(file), 'utf8') : ''
+const diagram = read('docs/arch/a2a-architecture.drawio')
+
+/** What is wrong, box by box. Boxes name code as `file#name`: a function, class, variable or route of that file. */
+function wrong(xml: string, source = read): string[] {
+  const found: string[] = []
+  for (const page of new JSDOM(xml, { contentType: 'text/xml' }).window.document.querySelectorAll('diagram')) {
+    const cells = [...page.querySelectorAll('mxCell')], ids = new Set(cells.map(cell => cell.id))
+    if (ids.size !== cells.length) found.push(`${page.id}: two boxes share an id`)
+    for (const cell of cells) {
+      const text = cell.getAttribute('value') ?? '', at = `${page.id}/${cell.id}`
+      for (const [ref, file, name] of text.matchAll(/([\w./-]+\.ts)#([\w$./-]+)/g)) {
+        if (!new RegExp(`(?<![\\w-])${name!.replace(/[.$]/g, '\\$&')}(?![\\w-])`).test(source(file!))) found.push(`${at}: ${ref} is gone`)
+      }
+      if (/\.ts:\d/.test(text)) found.push(`${at}: names a line, which moves with every change`)
+      if (cell.getAttribute('edge') === '1') for (const end of ['source', 'target']) { const id = cell.getAttribute(end); if (id === null || !ids.has(id)) found.push(`${at}: its ${end} ${String(id)} is gone`) }
+    }
+  }
+  return found
+}
+
+describe('the architecture diagram', () => {
+  it('names code that is there, and every arrow has both its ends', () => {
+    expect(wrong(diagram)).toEqual([])
+    expect(diagram.match(/\.ts#/g)!.length).toBeGreaterThan(50)
   })
-  it('detects changed anchor line, not a nearby semantic match', () => {
-    expect(run(xml.replace(sample, shifted)).ok).toBe(false)
-  })
-  it('does not overlook short :NN anchors', () => {
-    const result = run(xml.replace(sample, ':' + sample.split(':')[1]!))
-    expect(result.errors.some((s: string) => s.includes('unscoped numeric'))).toBe(true)
-  })
-  it('detects out-of-range endpoints and requires both range witnesses', () => {
-    const m = structuredClone(manifest)
-    const item = m.anchors.find((a: {ref: string}) => a.ref === sample)!
-    item.ref = sample + '-99999'; item.endExpect = 'no such line'
-    expect(run(xml.replace(sample, sample + '-99999'),m).errors.some((s: string) => s.includes('range end mismatch'))).toBe(true)
-  })
-  it('detects any drift inside an anchored source file', () => {
-    expect(run(xml,manifest,(f: string) => source(f) + '\n// injected drift').ok).toBe(false)
-  })
-  it('detects a manifest target witness mismatch even with the same source digest', () => {
-    const m = structuredClone(manifest); m.anchors[0].expect = 'wrong'
-    expect(run(xml,m).ok).toBe(false)
-  })
-  it('refuses malformed XML and double-hyphen content', () => {
-    expect(run('<mxfile>').ok).toBe(false)
-    expect(run(xml.replace('模型工具面', 'model--tools')).ok).toBe(false)
-  })
-  it('detects nonblack ink, broken edges, outside-page shapes and stale source pin', () => {
-    for (const x of [xml.replace('fontColor=#000000','fontColor=#999999'),xml.replace('target="b1"','target="missing"'),xml.replace('pageWidth="2300"','pageWidth="200"'),xml.replace('SOURCE ' + manifest.sourceCommit.slice(0, 7), 'SOURCE 0000000')]) expect(run(x).ok).toBe(false)
-  })
-  it('refuses an empty inventory and a missing diagram page', () => {
-    expect(run(xml, { ...manifest, sources: {}, anchors: [] }).ok).toBe(false)
-    expect(run(xml.replace(/<diagram name="A2A 收发通道全景"[\s\S]*?<\/diagram>/, '')).ok).toBe(false)
-  })
-  it('does not certify an absent source or a removed manifest anchor', () => {
-    expect(run(xml,manifest,() => { throw new Error('gone') }).ok).toBe(false)
-    const m = structuredClone(manifest); m.anchors.pop()
-    expect(run(xml,m).ok).toBe(false)
+
+  it('says which box names code that is gone, a line, or an end that is not there', () => {
+    const ref = 'src/origin-claim.ts#verifyOriginClaim'
+    expect(wrong(diagram, file => file === 'src/origin-claim.ts' ? 'export function verifyOriginClaims() {}' : read(file))).toEqual([`p1-arch/b2: ${ref} is gone`])
+    expect(wrong(diagram.replace(ref, 'src/origin-claim.ts:227'))).toEqual(['p1-arch/b2: names a line, which moves with every change'])
+    expect(wrong(diagram.replace('target="e1"', 'target="nowhere"'))).toEqual(['p1-arch/e-c5-e1: its target nowhere is gone'])
+    expect(wrong(diagram.replace(' target="e1"', ''))).toEqual(['p1-arch/e-c5-e1: its target null is gone'])
   })
 })

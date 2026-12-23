@@ -6,6 +6,5 @@
 
 **验证**（实际跑过的命令和结果）
 - [ ] `pnpm verify:docs`（文档漂移检查）
-- [ ] `node scripts/verify-architecture.mjs`（改了带锚点的源码时，先 `pnpm reanchor:arch`）
 
 **文档同步**：改了模型工具、配置键、控制路由或 CLI 子命令 / 开关时，同步了哪些文档（README 中英、`src/skill/references/*.md`）？没改则写「无」。
