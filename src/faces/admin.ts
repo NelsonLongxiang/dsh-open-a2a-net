@@ -126,7 +126,7 @@ export interface AdminFaceDeps extends Pick<CanvasNotifyDeps, 'verifyOriginClaim
   readonly mountSessionNode: (agent: Agent) => void
   readonly coldJoinedIds: () => Promise<Set<string>>
   /** #990: a session unloaded for being idle: since when, and what it showed. The work or the message that comes for it wakes it. */
-  readonly asleepOf?: (id: string) => Pick<Asleep, 'since' | 'name' | 'workspace' | 'preset'> | undefined
+  readonly asleepOf?: (id: string) => Partial<Pick<Asleep, 'since' | 'name' | 'workspace' | 'preset'>> | undefined
   /** #990: why the last idle sweep left a loaded member loaded; undefined for a session it does not look at. */
   readonly awakeWhyOf?: (id: string) => readonly string[] | undefined
   /** #990: a page holds these sessions open. */

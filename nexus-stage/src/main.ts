@@ -578,8 +578,10 @@ if (linkedCard !== undefined) {
 
 /** GET /__dsh_a2a/superagent: 404 (no superagent on this host) or a failure hides the 团队 tab; single flight. */
 let superagentBusy = false
+/** When this host last said it has no superagent: that changes only when the host starts again, so it is asked once a minute then. */
+let superagentAbsentAt = 0
 async function pollSuperagent(): Promise<void> {
-  if (superagentBusy) return
+  if (superagentBusy || Date.now() - superagentAbsentAt < 60_000) return
   superagentBusy = true
   // A switch while this read is out: its answer is the old team's, and must not be shown as the new one's.
   const asked = selectedTeam, generation = teamGeneration
@@ -588,6 +590,7 @@ async function pollSuperagent(): Promise<void> {
       controlFetch(`/__dsh_a2a/superagent${asked !== '' ? `?teamId=${encodeURIComponent(asked)}` : ''}`, { cache: 'no-store' }),
       controlFetch('/__dsh_a2a/superagent/teams', { cache: 'no-store' }),
     ])
+    if (list.status === 404) superagentAbsentAt = Date.now()
     const { teams = [] } = list.ok ? await list.json() as { teams?: SaState['teams'] } : {}
     if (asked !== selectedTeam || generation !== teamGeneration) return
     // A remembered team that is gone (unbound, another host's list): back to the primary team, not a hidden tab.
