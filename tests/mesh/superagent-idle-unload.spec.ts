@@ -164,7 +164,7 @@ async function mount(extra: Partial<Config> = {}, opts: MountOptions = {}) {
     const presets = new Map<unknown, string>(all.map(a => [a.ctx, presetOf(a)]))
     ctx.provide('agentPresets' as never, { inspectCompositions: (of: unknown) => [{ id: presets.get(of) }] } as never)
   }
-  if (opts.home === undefined) expect(await post('/__dsh_a2a/superagent', { action: 'settings', settings: { canvas: 'team', router: R_ID } })).toMatchObject({ ok: true })
+  if (opts.home === undefined && extra.superagent !== false) expect(await post('/__dsh_a2a/superagent', { action: 'settings', settings: { canvas: 'team', router: R_ID } })).toMatchObject({ ok: true })
   if (opts.nativeTools === true) {
     // #1529: from here the preset registry names a member preset for each session (the router is never checked as a seat;
     // the team was set up before, which takes a router preset), and the member's latest request this process built had bash.
@@ -175,21 +175,24 @@ async function mount(extra: Partial<Config> = {}, opts: MountOptions = {}) {
   }
   // The host's wake face: resolve-or-resume puts the member back in the registry, as the host's own does.
   const resumed: string[] = []
-  // Those whose log cannot be read.
-  const broken = new Set<string>()
+  // Those whose log cannot be read, and those just being reset: for them the host throws at once.
+  const broken = new Set<string>(), resetting = new Set<string>()
   // With holdWake a wake waits until the test lets it finish, as a long log replay does.
   let openWake: () => void = () => {}
   const wakeGate = new Promise<void>(resolve => { openWake = resolve })
   if (opts.noWakeFace !== true) ctx.provide('sessionController', {
-    resolveAgent: async (id: unknown) => {
+    resolveAgent: (id: unknown) => {
       resumed.push(String(id))
-      const agent = all.find(a => String(a.id) === String(id))
-      if (agent === undefined) return { error: { message: 'not this session' } }
-      if (broken.has(String(id))) return { error: { message: 'its log cannot be read' } }
-      if (opts.holdWake === true) await wakeGate
-      agents.map.set(String(id), agent)
-      ctx.emit('agent/created', { agent: agent as unknown as Agent })
-      return { agent }
+      if (resetting.has(String(id))) throw new Error('it is being reset')
+      return (async () => {
+        const agent = all.find(a => String(a.id) === String(id))
+        if (agent === undefined) return { error: { message: 'not this session' } }
+        if (broken.has(String(id))) return { error: { message: 'its log cannot be read' } }
+        if (opts.holdWake === true) await wakeGate
+        agents.map.set(String(id), agent)
+        ctx.emit('agent/created', { agent: agent as unknown as Agent })
+        return { agent }
+      })()
     },
     // The host's own list names a stored session without loading it.
     list: async () => ({ items: all.map(a => ({ sessionId: a.id, cwd: a.session.header?.cwd ?? `/work/${String(a.id).slice(-4)}`, projections: { values: { title: a.session.title, agentPreset: presetOf(a), inbox: { 'next-turn': a.inbox.nextTurn, 'next-step': [] } } } })) }),
@@ -239,7 +242,7 @@ async function mount(extra: Partial<Config> = {}, opts: MountOptions = {}) {
   const assignmentsOf = (a: TestAgent): number => a.steered.filter(t => t.includes(ASSIGNMENT)).length
   const assignments = (): number => assignmentsOf(M)
   return {
-    ctx, home, agents, R, M, N, O, X, Y, resumed, broken, sa, state, hostState, card, tool, idle, gone, drop, work, assignments, assignmentsOf, pages,
+    ctx, home, agents, R, M, N, O, X, Y, resumed, broken, resetting, sa, state, hostState, card, tool, idle, gone, drop, work, assignments, assignmentsOf, pages,
     /** What the signed-in owner reads. */
     read: async (path: string): Promise<Record<string, any>> => await (await globalThis.fetch(`http://127.0.0.1:${port}${path}`, { headers: { Connection: 'close', ...key, ...mockGuiLogin() } })).json() as Record<string, any>,
     /** A message from another host of the network, in the name of a process that takes no answer. */
@@ -1190,8 +1193,8 @@ describe('any session that joined sleeps, and is woken by what comes for it (#99
     } finally { answer(); await m.dispose() }
   }, 30_000)
 
-  it('two sessions outside the team: a task wakes the one, which stays loaded until it has answered, and the answer wakes the other', async () => {
-    const m = await mount({}, { pair: true })
+  it.each([true, false])('two sessions outside the team: a task wakes the one, which stays loaded until it has answered, and the answer wakes the other (superagent: %s)', async superagent => {
+    const m = await mount({ superagent } as Partial<Config>, { pair: true })
     try {
       m.Y.mute = true
       m.idle(m.Y)
@@ -1280,6 +1283,23 @@ describe('any session that joined sleeps, and is woken by what comes for it (#99
       await wait(200)
       expect([resumed, heard(Y, '再看一遍').length]).toEqual([[Y_ID], 1])
     } finally { clock.mockRestore(); await (again ?? m).dispose() }
+  }, 30_000)
+
+  it('a session that is just being reset throws when it is asked awake: one failed try, and the next ten minutes later (#756)', async () => {
+    const clock = vi.spyOn(Date, 'now'), m = await mount({}, { pair: true })
+    try {
+      const start = Date.now()
+      expect(await m.owner('/__dsh_a2a/user/session/release', { action: 'arm', id: Y_ID, then: 'queue', when: `at:${new Date(start + 600_000).toISOString()}`, text: '再看一遍' })).toMatchObject({ ok: true, state: 'armed' })
+      m.resetting.add(Y_ID)
+      m.drop(m.Y)
+      await vi.waitFor(() => { expect(m.resumed).toEqual([Y_ID]) }, { timeout: 5_000 })
+      await wait(400)
+      expect(m.resumed).toEqual([Y_ID])
+      m.resetting.delete(Y_ID)
+      clock.mockImplementation(() => start + 11 * 60_000)
+      await vi.waitFor(() => { expect(heard(m.Y, '再看一遍')).toHaveLength(1) }, { timeout: 5_000 })
+      expect(m.resumed).toEqual([Y_ID, Y_ID])
+    } finally { clock.mockRestore(); await m.dispose() }
   }, 30_000)
 
   it('a message left queued in a session that went down with the host is listed though the session is not loaded, and loads nobody', async () => {
