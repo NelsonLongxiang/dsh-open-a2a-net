@@ -279,7 +279,7 @@ Files do not go through session messages: use the file channel below, never JPFI
   `epoch` changes whenever seq numbers could repeat: the store starts empty,
   its snapshot is unreadable or renumbered, or a write to disk failed (the
   next restart would reload older numbers).
-- Text over 4000 chars is cut and marked `truncated: true, chars: <original>`.
+- Text over 4000 chars is cut and marked `truncated: true, chars: <original>`. A receipt is kept whole.
 - Rows mailed by a host from next/0.8 on also carry structured fields, so a
   reader branches on fields and never parses the text:
   - `task_id` and `context_id` of the delivery;

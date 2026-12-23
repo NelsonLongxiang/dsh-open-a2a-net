@@ -100,7 +100,7 @@ export interface CliMail {
    * `oldest_seq` is mail the cap pushed out before it was read.
    */
   readonly seq: number
-  /** gh#113: set when `text` was cut to MAILBOX_TEXT_CAP; `chars` is the original length. */
+  /** gh#113: set when `text` was cut to its cap; `chars` is the original length. */
   readonly truncated?: true
   readonly chars?: number
   /**
@@ -347,6 +347,8 @@ export function verifyReceiptRead(
 
 export const MAILBOX_CAP = 64
 export const MAILBOX_TEXT_CAP = 4000
+/** A receipt is kept whole: its outbox and its journal take 16,000 characters, and it arrives under a header. */
+export const MAILBOX_RECEIPT_CAP = 17_000
 /** #990: cap on orphaned `nextSeq` cursors kept after their deposit and mailbox are gone. */
 export const CLI_NEXT_SEQ_CAP = 256
 
@@ -511,9 +513,10 @@ export class CliDepositStore {
     const list = this.mailbox.get(handle) ?? []
     const seq = this.nextSeq.get(handle) ?? 1
     this.nextSeq.set(handle, seq + 1)
-    const cut = text.length > MAILBOX_TEXT_CAP
+    const cap = thread?.receiptFor === undefined ? MAILBOX_TEXT_CAP : MAILBOX_RECEIPT_CAP
+    const cut = text.length > cap
     if (cut) this.truncated.set(handle, (this.truncated.get(handle) ?? 0) + 1)
-    list.unshift({ at: this.now(), from, text: cut ? text.slice(0, MAILBOX_TEXT_CAP) : text, seq, ...(cut ? { truncated: true as const, chars: text.length } : {}), ...(dup !== undefined ? { dup } : {}),
+    list.unshift({ at: this.now(), from, text: cut ? text.slice(0, cap) : text, seq, ...(cut ? { truncated: true as const, chars: text.length } : {}), ...(dup !== undefined ? { dup } : {}),
       ...(thread?.taskId ? { task_id: thread.taskId } : {}), ...(thread?.contextId ? { context_id: thread.contextId } : {}),
       ...(thread?.disposition !== undefined ? { disposition: thread.disposition } : {}),
       ...(thread?.proof !== undefined ? { proof: thread.proof } : {}), ...(thread?.receiptFor ? { receipt_for: thread.receiptFor } : {}),
@@ -530,7 +533,7 @@ export class CliDepositStore {
   /** Receipt-only mailbox commit: fixed transport id deduplicates and persistence must precede success. */
   mailReceipt(handle:string,from:string,text:string,thread:CliMailThread,dup?:'sync-answered',commit?:ReceiptMailboxCommit):readonly CliMail[] {
     if(this.receiptCommitsCorrupt)throw Error('receipt mailbox journal is corrupt')
-    if(!this.get(handle)||!thread.taskId||!thread.receiptFor||text.length>MAILBOX_TEXT_CAP)throw Error('receipt mailbox is unavailable or invalid')
+    if(!this.get(handle)||!thread.taskId||!thread.receiptFor||text.length>MAILBOX_RECEIPT_CAP)throw Error('receipt mailbox is unavailable or invalid')
     const prior=this.mailbox.get(handle)??[],same=prior.find(row=>row.task_id===thread.taskId)
     if(same&&(same.text!==text||same.from!==from||same.receipt_for!==thread.receiptFor))throw Error('receipt mailbox transport identity conflict')
     const retained=this.receiptCommits.filter(r=>r.phase==='pending'||this.now()-r.at<=RECEIPT_MAILBOX_RETENTION_MS)

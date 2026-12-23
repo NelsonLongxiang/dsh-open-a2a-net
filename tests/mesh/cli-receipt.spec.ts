@@ -75,6 +75,15 @@ describe('superagent p1: receipt <task_id> (real host)', () => {
       expect(result).toMatchObject({ disposition: 'result', context_id: 'ctx-job-1' })
       expect(result!.text).toContain('[A2A receipt] task job-1 built and tested\n{"outcome":"completed","idempotencyKey":"job-1","disposition":"result"}')
 
+      // A long answer arrives whole: longer than a message in the mailbox may be, up to what a receipt may hold.
+      await ask('job-long', 'the whole report, please')
+      const report = `${'line of the report. '.repeat(600)}END`
+      const long = await cli(homes[WORKER.name], ['receipt', 'job-long', report])
+      expect(long.code, long.stderr).toBe(0)
+      const whole = (await askerMail()).find(m => m.text.includes('task job-long'))
+      expect(whole).toMatchObject({ disposition: 'result', text: expect.stringContaining(`${report}\n{"outcome":"completed"`) })
+      expect(whole).not.toHaveProperty('truncated')
+
       // p1-receipt-outcome: how the work ended rides the envelope to the asker as sent.
       for (const outcome of ['failed', 'rejected', 'abandoned']) {
         await ask(`job-${outcome}`, `try ${outcome}`)

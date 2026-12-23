@@ -9,7 +9,7 @@ import { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { generateKeyPairSync } from 'node:crypto'
-import { CliDepositStore, CLI_HANDLE_RE, MAILBOX_CAP, MAILBOX_TEXT_CAP } from '../../src/cli-deposit.ts'
+import { CliDepositStore, CLI_HANDLE_RE, MAILBOX_CAP, MAILBOX_RECEIPT_CAP, MAILBOX_TEXT_CAP } from '../../src/cli-deposit.ts'
 import { signCard } from '../../src/card.ts'
 
 const writeFault = vi.hoisted(() => ({ path: '', hits: 0 }))
@@ -142,6 +142,15 @@ describe('gh#113 CLI mailbox: seq, loss and truncation are visible', () => {
     expect(row).toMatchObject({ truncated: true, chars: 5000, seq: 1 })
     s.mail(H, 'dsh/2772468a', 'short')
     expect(s.readMailbox(H).mail[0]!.truncated).toBeUndefined()
+    expect(s.mailStats().truncated).toBe(1)
+  })
+
+  it('keeps a receipt whole, up to what a receipt may hold', () => {
+    const { s } = store()
+    for (const [length, kept] of [[16_500, 16_500], [18_000, MAILBOX_RECEIPT_CAP]] as const) {
+      s.mail(H, 'dsh/2772468a', 'x'.repeat(length), undefined, { receiptFor: 'job' })
+      expect(s.readMailbox(H).mail[0]!.text).toHaveLength(kept)
+    }
     expect(s.mailStats().truncated).toBe(1)
   })
 
