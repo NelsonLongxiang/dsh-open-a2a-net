@@ -124,7 +124,6 @@ async function boot(givenHome?: string) {
     peers: [],
     delegates: [],
     sessionNodes: true,
-    wakeJoinedOnBoot: false,
     dshHome: home,
     superagent: true,
     superagentStructuredConsent: false,

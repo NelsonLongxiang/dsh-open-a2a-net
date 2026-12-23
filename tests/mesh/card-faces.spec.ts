@@ -31,7 +31,6 @@ async function getCard(port: number, headers: Record<string, string> = {}, query
 const baseConfig: Partial<Config> = {
   apiKey: '', session: 'sess-g1', team: 'g1-zone', routeTimeoutMs: 60_000, flushTimeoutMs: 300_000,
   announce: true, agentName: 'g1 node', peers: [], delegates: [], sessionNodes: true,
-  wakeJoinedOnBoot: false, wakePrewarmDelayMs: 0, wakePrewarmQuietMs: 0, wakeBootStaggerMs: 3_000,
   stateColdRowsTtlMs: 5_000, cardCacheTtlMs: 60_000, cardCacheNegativeTtlMs: 30_000,
   remoteRowsTtlMs: 15_000, cardTtlMs: 172_800_000, teamJoinAllowlist: ['g1-zone/ops'],
 }

@@ -67,7 +67,7 @@ export interface InventoryInput {
   readonly nameOf: (session: string) => string
   readonly presetOf: (session: string) => string | undefined
   readonly seatNameOf?: (session: string) => string | undefined
-  readonly titlePinnedOf?: (session: string) => boolean
+  readonly titlePinnedOf?: (session: string) => boolean | undefined
   readonly staffing: ReadonlyArray<{ readonly id: string; readonly state: string; readonly source: string; readonly summary?: string; readonly at: string; readonly ops: ReadonlyArray<{ readonly op: string }> }>
 }
 
@@ -77,10 +77,13 @@ const rulesOf = (rules: ReadonlyArray<{ name: string; text: string; enabled?: bo
 export function orgInventory(input: InventoryInput): { [key: string]: JsonValue } {
   // #861 review: names are shown to the builder; cleaned like every other shown member name, the session id when nothing is left.
   const nameOf = (session: string): string => cleanName(input.nameOf(session)) ?? session
-  const sessionFlags = (session: string): Record<string, JsonValue> => ({
-    ...(input.seatNameOf !== undefined ? { seatNameSet: typeof input.seatNameOf(session) === 'string' && input.seatNameOf(session) !== '' } : {}),
-    ...(input.titlePinnedOf !== undefined ? { titlePinned: input.titlePinnedOf(session) === true } : {}),
-  })
+  const sessionFlags = (session: string): Record<string, JsonValue> => {
+    const pinned = input.titlePinnedOf?.(session)
+    return {
+      ...(input.seatNameOf !== undefined ? { seatNameSet: typeof input.seatNameOf(session) === 'string' && input.seatNameOf(session) !== '' } : {}),
+      ...(pinned !== undefined ? { titlePinned: pinned } : {}),
+    }
+  }
   const placed = new Set<string>()
   const teamCanvases = new Set<string>()
   const teams = input.teams.filter(t => t.settings.canvas !== undefined).map(t => {
@@ -278,7 +281,7 @@ function blueprintOpLines(ops: StaffingChange['ops'], current: (team: string) =>
       const head = `${n} 把会话 ${session} 的标题改为「${title}」（工作台会话列表里的标题；改后固定，不再自动生成）`
       if (context?.sessions !== undefined) {
         const s = context.sessions[session]
-        const before = s?.title !== undefined && s.title !== '' ? `「${s.title}」（${s.titlePinned === true ? '已固定' : '自动生成'}）` : '（未设）'
+        const before = s?.title !== undefined && s.title !== '' ? `「${s.title}」${s.titlePinned === undefined ? '' : `（${s.titlePinned ? '已固定' : '自动生成'}）`}` : '（未设）'
         return `${head}\n   现在：${before}\n   改为：「${title}」（已固定）`
       }
       return head

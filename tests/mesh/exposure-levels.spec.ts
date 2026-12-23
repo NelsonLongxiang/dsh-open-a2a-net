@@ -71,7 +71,6 @@ async function mount(exposureExcerpt: 'full' | 'masked' | 'off'): Promise<Mounte
     peers: [],
     delegates: [],
     sessionNodes: true,
-    wakeJoinedOnBoot: false,
     dshHome: home,
     cardTtlMs: 172_800_000,
     exposureExcerpt,

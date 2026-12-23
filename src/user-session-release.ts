@@ -33,6 +33,8 @@ export interface ReleaseStorage { read(): unknown; write(rows: readonly Release[
 export interface ReleaseHost {
   readonly deps: UserSessionsDeps
   readonly delegateActive: (id: string) => boolean
+  /** Ask a seat that is not loaded to be loaded. */
+  readonly wake?: ((id: string) => void) | undefined
   readonly auditTimer: Audit
   readonly warn: (message: string) => void
   readonly now?: () => number
@@ -201,7 +203,10 @@ export class OwnerReleases {
     const now = this.now()
     const idleTargets = new Set<string>()
     for (const row of this.rows.values()) {
-      if (row.state === 'armed' && row.condition.kind === 'idle' && readSeatStatus(this.host.deps.agent(row.id)) === 'idle') {
+      if (row.state !== 'armed' || now >= row.expiresAt) continue
+      // A seat a release waits for does not sleep; one the host let go of, as when it is started again, is loaded for it.
+      if (!this.host.deps.live(row.id)) this.host.wake?.(row.id)
+      else if (row.condition.kind === 'idle' && readSeatStatus(this.host.deps.agent(row.id)) === 'idle') {
         idleTargets.add(row.id)
         if (!this.idleSince.has(row.id)) this.idleSince.set(row.id, now)
       }
@@ -219,7 +224,7 @@ export class OwnerReleases {
       return
     }
     if (row?.state !== 'armed') return
-    if (now >= row.expiresAt) { this.finish(row, 'expired', now); return }
+    if (now >= row.expiresAt) { this.finish(row, 'expired', now, this.host.deps.live(row.id) ? undefined : 'not-live'); return }
     if (row.condition.kind === 'idle' && readSeatStatus(this.host.deps.agent(row.id)) !== 'idle') {
       this.idleSince.delete(row.id)
       return
@@ -232,7 +237,8 @@ export class OwnerReleases {
     }
     const prepared = prepareOwnerPrompt(this.host.deps, { id: row.id, mode: row.then, text: row.text, callerTaint: row.callerTaint, delegate: row.armedBy })
     if (!prepared.ok) {
-      if (prepared.code !== 'busy') this.finish(row, 'failed', now, prepared.code)
+      // One that is not loaded yet is tried again every minute until the release expires.
+      if (prepared.code !== 'busy' && prepared.code !== 'not-live') this.finish(row, 'failed', now, prepared.code)
       return
     }
     if (prepared.replay !== undefined) {

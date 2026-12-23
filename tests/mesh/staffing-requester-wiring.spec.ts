@@ -112,7 +112,6 @@ describe('#856 host wiring: local CLI deposit guard through src/index.ts and sta
       peers: [],
       delegates: [],
       sessionNodes: true,
-      wakeJoinedOnBoot: false,
       dshHome: home,
       superagent: true,
       // #967 S1: the apply below is let through by the owner's message (the old gate); this case tests the requester guard.

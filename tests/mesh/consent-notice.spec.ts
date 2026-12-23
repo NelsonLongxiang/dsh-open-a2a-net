@@ -91,7 +91,7 @@ async function boot(consent: boolean | 'omit' = true, givenHome?: string) {
   for (const [a, p] of [[builder, BUILDER_PRESET], [router, ROUTER_PRESET], [member, MEMBER_PRESET]] as const) { agents.map.set(String(a.id), a); presets.presets.set((a as unknown as { ctx: unknown }).ctx, p) }
   const config = {
     apiKey: CONTROL_KEY, session: 'notice-host', team: 'dsh', routeTimeoutMs: 5_000, flushTimeoutMs: 300_000, announce: true, cardTtlMs: 172_800_000, agentName: 'notice-host',
-    peers: [], delegates: [], sessionNodes: true, wakeJoinedOnBoot: false, dshHome: home, superagent: true, ...(consent === 'omit' ? {} : { superagentStructuredConsent: consent }),
+    peers: [], delegates: [], sessionNodes: true, dshHome: home, superagent: true, ...(consent === 'omit' ? {} : { superagentStructuredConsent: consent }),
   } as unknown as Config
   if (consent === 'omit' && Object.hasOwn(config, 'superagentStructuredConsent')) throw new Error('the default case must leave the key out')
   apply(ctx, config)

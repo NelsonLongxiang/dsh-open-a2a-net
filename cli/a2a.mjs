@@ -1372,7 +1372,7 @@ async function cmdUserNode(words) {
     const l = s.sessionLogs
     if (l === undefined || l === null || typeof l !== 'object' || (!(l.oversizedCount > 0) && l.totalOversized !== true)) return undefined
     const source = Array.isArray(l.oversized) && l.oversized.length > 0 ? l.oversized : (Array.isArray(l.topLoaded) ? l.topLoaded : [])
-    const list = source.slice(0, 3).map(e => `${shortSessionId(e.id)}:${String(e.sizeMiB)}MiB${e.wakeBlocked === true ? '(wake-blocked)' : e.wakeDeferred === true ? '(wake-deferred)' : e.loaded === true ? '(loaded)' : '(cold)'}`).join(', ')
+    const list = source.slice(0, 3).map(e => `${shortSessionId(e.id)}:${String(e.sizeMiB)}MiB${e.loaded === true ? '(loaded)' : '(cold)'}`).join(', ')
     const loadedPart = typeof l.loadedLogMiB === 'number' ? `, loaded=${String(l.loadedLogMiB)} MiB${l.totalOversized === true ? `(>=${String(l.totalWarnMiB)} MiB)` : ''}` : ''
     return `  [session-logs] ${String(l.oversizedCount)} oversized (>=${String(l.warnMiB)} MiB)${loadedPart}, total=${String(l.totalLogMiB)} MiB, rss=${String(l.rssMiB)} MiB, heap=${String(l.heapUsedMiB)} MiB${list ? ` [${list}]` : ''}`
   }

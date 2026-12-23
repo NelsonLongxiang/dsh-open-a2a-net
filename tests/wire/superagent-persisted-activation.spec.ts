@@ -65,7 +65,7 @@ async function activateTwice(home: string, seeds: string[], settles = false) {
   const agents = ctx.get('agents') as unknown as Agents
   // These roots are already loaded when the bundle is hot-enabled, as in the report.
   agents.entries = [ROUTER, MEMBER].map(id => ({ id: SessionId(id), session: { events: [] }, ctx: { tools: { get() { return undefined }, restrict() { return () => {} } } } }) as unknown as Agent)
-  const config = Config({ dshHome: home, superagent: true, announce: false, sessionNodes: true, wakeReconcile: false, peers: seeds, referralLearning: false } as never)
+  const config = Config({ dshHome: home, superagent: true, announce: false, sessionNodes: true, peers: seeds, referralLearning: false } as never)
   const statePath = join(home, 'a2a', 'superagent', 'state.json')
   const readState = () => existsSync(statePath) ? readFileSync(statePath, 'utf8') : undefined
   const before = readState()

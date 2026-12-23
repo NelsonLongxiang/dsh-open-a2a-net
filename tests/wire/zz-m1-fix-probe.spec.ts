@@ -17,7 +17,7 @@ function makeConfig(overrides: Partial<Config> = {}): Config {
   return {
     apiKey: '', session: 'sess-1', team: 'dsh', routeTimeoutMs: 60_000, flushTimeoutMs: 300_000,
     announce: true, agentName: 'test node', peers: [], delegates: [], sessionNodes: true,
-    wakeJoinedOnBoot: false, stateColdRowsTtlMs: 5_000,
+    stateColdRowsTtlMs: 5_000,
     cardCacheTtlMs: 60_000, cardCacheNegativeTtlMs: 30_000, cardTtlMs: 172_800_000,
     dshHome: '', ...overrides,
   } as Config

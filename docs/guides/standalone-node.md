@@ -114,7 +114,7 @@ npm i @nelsonlongxiang/dsh-open-a2a-net@0.6.39 @deepseek-ai/cordis@4.0.5 @deepse
 | `originClaimByPeer` | `{}` | 仅对指定对端改用另一本机声明地址（#787）。例如只对云中心声明 Tailscale 地址，原 LAN peer 仍声明 LAN。不改全局 `originClaimUrl`。规则与 DSH 宿主相同。 |
 | `forwardDirect` | `true` | 一跳 CLI 转发，0.6.38 起默认开启。 |
 
-固定由 serve 设定、文件里改不了的键：`sessionNodes: true`（挂载控制面）、`wakeJoinedOnBoot: false`；`announce` 默认 `true`。
+固定由 serve 设定、文件里改不了的键：`sessionNodes: true`（挂载控制面）；`announce` 默认 `true`。
 
 ## 4. 前台试跑
 

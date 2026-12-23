@@ -25,7 +25,7 @@ async function mount(): Promise<Context> {
   apply(ctx, {
     apiKey: '', session: 'host-rv145', team: 'dsh', routeTimeoutMs: 5_000,
     flushTimeoutMs: 300_000, announce: false, agentName: 'rv145', peers: [],
-    delegates: [], sessionNodes: false, wakeJoinedOnBoot: false, dshHome: home,
+    delegates: [], sessionNodes: false, dshHome: home,
     cardTtlMs: 172_800_000, teamJoinAllowlist: [],
   } as Config)
   return ctx

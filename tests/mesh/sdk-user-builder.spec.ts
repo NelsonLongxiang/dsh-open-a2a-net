@@ -89,7 +89,7 @@ async function boot() {
     agents.map.set(String(a.id), a)
     presets.presets.set((a as unknown as { ctx: unknown }).ctx, p)
   }
-  apply(ctx, { apiKey: CONTROL_KEY, session: 'sdk-builder-host', team: 'dsh', routeTimeoutMs: 5_000, flushTimeoutMs: 300_000, announce: true, cardTtlMs: 172_800_000, agentName: 'sdk-builder-host', peers: [], delegates: [], sessionNodes: true, wakeJoinedOnBoot: false, dshHome: home, superagent: true } as unknown as Config)
+  apply(ctx, { apiKey: CONTROL_KEY, session: 'sdk-builder-host', team: 'dsh', routeTimeoutMs: 5_000, flushTimeoutMs: 300_000, announce: true, cardTtlMs: 172_800_000, agentName: 'sdk-builder-host', peers: [], delegates: [], sessionNodes: true, dshHome: home, superagent: true } as unknown as Config)
   for (const a of [builder, router, member]) ctx.emit('agent/created', { agent: a as unknown as Agent })
   const baseUrl = 'http://127.0.0.1:' + String((ctx as unknown as { webServer: { port: number } }).webServer.port)
   for (const id of [BUILDER_ID, ROUTER_ID, MEMBER_ID]) {

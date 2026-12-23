@@ -5,7 +5,7 @@ import s from '@deepseek-ai/schemastery'
 import { TASK_STALE_TTL_MS } from './task-ledger.ts'
 import { DEFAULT_TARGET_QUEUE_CAP } from './queue-guard.ts'
 import type { SettlementMode } from './task-auth.ts'
-import { computeDefaultWakeMemoryBudgetMiB, isSessionWakeExcluded, type WakeOverLimitPolicy } from './wake-guard.ts'
+import { computeDefaultWakeMemoryBudgetMiB, isSessionWakeExcluded } from './wake-guard.ts'
 
 const defaultWakeMemoryBudgetMiB = computeDefaultWakeMemoryBudgetMiB(totalmem(), getHeapStatistics().heap_size_limit)
 
@@ -200,55 +200,10 @@ export interface Config {
    */
   readonly sessionNodes: boolean
   /**
-   * Prewarm every cold joined session's agent after the plugin mounts (dev
-   * boxes and always-on collaboration hosts that restart often: the network
-   * state returns without opening each session). Each wake materializes a
-   * full agent — a main-thread log replay — so the prewarm is deferred,
-   * foreground-yielding, and cancellable (see `wakePrewarmDelayMs` /
-   * `wakePrewarmQuietMs`); the default stays off for deployments that would
-   * rather pay on demand (wake-on-route and the sidebar's wake button remain
-   * available either way).
-   */
-  readonly wakeJoinedOnBoot: boolean
-  /**
-   * Idle delay between loader settlement and the first boot prewarm wake:
-   * boot traffic gets a clear window before any log replay starts. `0`
-   * restores the old fire-at-settle behavior.
-   */
-  readonly wakePrewarmDelayMs: number
-  /**
-   * Foreground quiet window: a wake/route demand inside this window (or any
-   * outbound route still in flight) postpones the next prewarm step. Panel
-   * polls never count. `0` disables the yield.
-   */
-  readonly wakePrewarmQuietMs: number
-  /**
-   * Pause between consecutive boot prewarm wakes. Each wake replays a full
-   * session log — the zstd decode yields the event loop only every 500ms —
-   * so unbounded concurrent wakes of several huge logs starve every request
-   * for tens of seconds after a restart. The serial queue with this pause
-   * keeps the preheat while capping decode saturation, and wake-on-route
-   * never waits on this queue.
-   */
-  readonly wakeBootStaggerMs: number
-  /**
-   * F8: continuous desired-state reconciliation. The boot prewarm is a
-   * one-shot queue; the reconciler re-derives the due set every tick and
-   * wakes one cold intent per pass — covering post-boot drift, failed
-   * wakes, and gateways that mounted late. Default on.
-   */
-  readonly wakeReconcile: boolean
-  /** Cadence between reconciliation ticks (floored at 50ms). */
-  readonly wakeReconcileIntervalMs: number
-  /** First-retry delay after a failed reconcile wake; doubles per attempt. */
-  readonly wakeReconcileBackoffBaseMs: number
-  /** Backoff ceiling; corrupt-log rows park as needs-repair and never retry. */
-  readonly wakeReconcileMaxBackoffMs: number
-  /**
    * #990 / #1410: per-session wake exclude list: exact session IDs, or the short ID the plugin shows (8 hex, compared
    * without case; for an imported session, `import-<8hex>` or those 8 hex alone), matched by `isSessionWakeExcluded` in
    * wake-guard.ts. A session whose short ID is not 8 hex can be listed only by its full ID.
-   * Listed sessions are never woken by `wakeJoinedOnBoot`, `wakeReconcile`, or on-demand route wake,
+   * Listed sessions are never woken by what comes for them,
    * and do not raise `router-not-loaded` / `member-not-loaded` Superagent health alerts.
    * Empty by default (preserves existing behavior).
    */
@@ -265,14 +220,7 @@ export interface Config {
    * even when no single session crosses `sessionLogWarnMiB`.
    */
   readonly sessionLogTotalWarnMiB: number
-  /**
-   * #990: maximum on-disk session log size in MiB for automatic/route wake (default 50, 0 disables).
-   * Larger logs are handled per wakeOverLimitPolicy.
-   */
-  readonly wakeMaxLogMiB: number
-  /** #990: oversized log policy. Queue holds background wakes until admission recovers and refuses immediate routing. */
-  readonly wakeOverLimitPolicy: WakeOverLimitPolicy
-  /** #990: simultaneous session materializations across all wake paths (default 1, 0 means unlimited). */
+  /** #990: how many sessions are loaded at the same time (default 1, 0 means unlimited). */
   readonly wakeMaxConcurrent: number
   /**
    * #990 P1: host memory ceiling in MiB for launching wakes (default `min(40% of host RAM, 75% of V8 heap_size_limit)`, 0 disables).
@@ -360,12 +308,8 @@ export interface Config {
   readonly taskStaleTtlMs: number
 }
 
-type ParsedConfig = Omit<Config, 'wakeMaxLogMiB' | 'wakeOverLimitPolicy'>
-  & Partial<Pick<Config, 'wakeMaxLogMiB' | 'wakeOverLimitPolicy'>>
-
 /** Schemastery configuration for the A2A client plugin row. */
-// The outer intersection retains undeclared legacy keys as the original object schema did.
-export const Config: s<Config> = s.intersect([s.transform<s<ParsedConfig>, Config>(s.object({
+export const Config: s<Config> = s.object({
   apiKey: s.string().default(''),
   rejectProxiedLoopbackControl: s.boolean().default(false),
   session: s.string().default(''),
@@ -423,19 +367,9 @@ export const Config: s<Config> = s.intersect([s.transform<s<ParsedConfig>, Confi
   delegates: s.array(s.object({ name: s.string(), url: s.string(), publicKey: s.string().default('') })).default([]),
   dshHome: s.string().default(''),
   sessionNodes: s.boolean().default(true),
-  wakeJoinedOnBoot: s.boolean().default(false),
-  wakePrewarmDelayMs: s.number().default(10_000),
-  wakePrewarmQuietMs: s.number().default(5_000),
-  wakeBootStaggerMs: s.number().default(3_000),
-  wakeReconcile: s.boolean().default(true),
-  wakeReconcileIntervalMs: s.number().default(60_000),
-  wakeReconcileBackoffBaseMs: s.number().default(5_000),
-  wakeReconcileMaxBackoffMs: s.number().default(600_000),
   wakeExcludeSessions: s.array(s.string()).default([]),
   sessionLogWarnMiB: s.union([s.const(0), s.number().min(1)]).default(50),
   sessionLogTotalWarnMiB: s.union([s.const(0), s.number().min(1)]).default(100),
-  wakeMaxLogMiB: s.union([s.const(0), s.number().min(1)]),
-  wakeOverLimitPolicy: s.union([s.const('queue'), s.const('skip'), s.const('defer')]),
   wakeMaxConcurrent: s.number().min(0).default(1),
   wakeMemoryBudgetMiB: s.union([s.const(0), s.number().min(1)]).default(defaultWakeMemoryBudgetMiB),
   parkedFollowupGraceMs: s.number().min(0).default(60_000),
@@ -530,12 +464,7 @@ export const Config: s<Config> = s.intersect([s.transform<s<ParsedConfig>, Confi
   flushTimeoutMs: s.number().default(300_000),
   routeTimeoutMs: s.number().default(1_800_000),
   taskStaleTtlMs: s.number().default(TASK_STALE_TTL_MS),
-}), config => ({
-  ...config,
-  wakeMaxLogMiB: config.wakeMaxLogMiB ?? 50,
-  // A configured log cap with no policy historically meant skip.
-  wakeOverLimitPolicy: config.wakeOverLimitPolicy ?? (config.wakeMaxLogMiB == null ? 'queue' : 'skip'),
-}), true)]).default({})
+}).default({})
 
 /**
  * #282 T1: names the deprecated per-half scope keys still present in a raw

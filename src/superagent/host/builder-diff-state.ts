@@ -33,7 +33,7 @@ export interface BuilderDiffWiringDeps {
   /** Live and joined local session ids. */
   readonly sessionIds: () => Iterable<string>
   readonly joined: (session: string) => boolean
-  readonly titleOf: (session: string) => { readonly title?: string; readonly pinned: boolean }
+  readonly titleOf: (session: string) => { readonly title?: string; readonly pinned?: boolean }
   readonly seatNameOf: (session: string) => string | undefined
   readonly nameOf: (session: string) => string
 }
@@ -72,14 +72,14 @@ export function builderDiffWiring(d: BuilderDiffWiringDeps): BuilderDiffWiring {
     for (const name of d.canvasNames()) {
       if (!teamCanvases.has(name)) canvases[name] = d.canvasMembers(name)
     }
-    const sessions: Record<string, { joined: boolean; title?: string; titlePinned: boolean; seatName?: string }> = {}
+    const sessions: Record<string, { joined: boolean; title?: string; titlePinned?: boolean; seatName?: string }> = {}
     for (const session of new Set(d.sessionIds())) {
       const title = d.titleOf(session)
       const seatName = d.seatNameOf(session)
       sessions[session] = {
         joined: d.joined(session),
         ...(title.title !== undefined ? { title: title.title } : {}),
-        titlePinned: title.pinned,
+        ...(title.pinned !== undefined ? { titlePinned: title.pinned } : {}),
         ...(seatName !== undefined ? { seatName } : {}),
       }
     }
@@ -96,7 +96,7 @@ export interface HostDiffSources {
   readonly liveSessionIds: () => Iterable<string>
   /** The sessions whose join intent the host remembers (loaded or not). */
   readonly joined: { readonly list: () => readonly string[]; readonly has: (id: string) => boolean }
-  readonly titleOf: (session: string) => { readonly title?: string; readonly pinned: boolean }
+  readonly titleOf: (session: string) => { readonly title?: string; readonly pinned?: boolean }
   readonly seatNames: () => Readonly<Record<string, string | undefined>>
   readonly nameOf: (session: string) => string
 }

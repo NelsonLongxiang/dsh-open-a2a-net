@@ -200,10 +200,6 @@ function makeConfig(overrides: Partial<Config> = {}): Config {
     peers: [],
     delegates: [],
     sessionNodes: false,
-    wakeJoinedOnBoot: false,
-    wakePrewarmDelayMs: 0,
-    wakePrewarmQuietMs: 0,
-    wakeBootStaggerMs: 3_000,
     stateColdRowsTtlMs: 5_000,
     cardCacheTtlMs: 60_000,
     cardCacheNegativeTtlMs: 30_000,
@@ -912,35 +908,6 @@ describe('settlement integrity — debt gate and echo settle (F5 defect card)', 
       }
       expect((state.tasks ?? []).filter(task => task.taskId === 'echo-task')).toHaveLength(1)
       expect((state.settlement?.refusals ?? []).find(r => r.taskId === 'echo-task')).toMatchObject({ reason: 'echo-off-chain', enforced: true })
-    } finally {
-      await dispose()
-    }
-  })
-})
-
-describe('prewarm observability on the state route (F: prewarm not running)', () => {
-  const readPrewarm = async (port: number): Promise<Record<string, unknown> | undefined> => {
-    const res = await globalThis.fetch(`http://127.0.0.1:${String(port)}/__dsh_a2a/state`)
-    const body = (await res.json()) as { prewarm?: Record<string, unknown> }
-    return body.prewarm
-  }
-
-  it('wakeJoinedOnBoot on with no wake face reports skipped:no-wake-face (the silent kill becomes a reading)', async () => {
-    const { port, dispose } = await mount({ wakeJoinedOnBoot: true, announce: true, sessionNodes: true })
-    try {
-      const prewarm = await readPrewarm(port)
-      expect(prewarm).toMatchObject({ state: 'skipped:no-wake-face' })
-      expect(prewarm?.attempted).toBe(0)
-    } finally {
-      await dispose()
-    }
-  })
-
-  it('wakeJoinedOnBoot off reports off (config-intended, not an anomaly)', async () => {
-    const { port, dispose } = await mount({ wakeJoinedOnBoot: false, announce: true, sessionNodes: true })
-    try {
-      const prewarm = await readPrewarm(port)
-      expect(prewarm).toMatchObject({ state: 'off' })
     } finally {
       await dispose()
     }

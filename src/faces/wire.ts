@@ -227,7 +227,6 @@ export interface WireDeps {
   readonly settleAndAnnounce: (message: string, settler?: Settler) => SettlementRefusal | undefined
   /** #881 v2 B2: the same settlement, with the positive verdict a receipt's mailbox row carries. */
   readonly settleWithVerdict: (message: string, settler?: Settler) => ReceiptSettlement & { readonly refusal?: SettlementRefusal }
-  readonly touchWakeDemand: () => void
   readonly session: string
   readonly resolveAgentForTeam: (team: string) => Agent | undefined
   readonly parseCanvasTeamName: (team: string) => string | undefined
@@ -1269,9 +1268,6 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
             res.end(payload)
             return
           }
-          // Inbound routing is foreground demand: boot prewarm yields for a
-          // quiet window around it.
-          d.touchWakeDemand()
           const forwardMiss = async (original: string): Promise<void> => {
             // A receipt forwarded from here settles this host's owed row only once the forward went out (3.65, 2026-11-23:
             // settling first archived the row as completed while the forward was refused not-sent, and the reply was lost).

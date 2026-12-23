@@ -22,7 +22,6 @@ import { fileURLToPath } from 'node:url'
 
 /** Schema keys a README need not list: internal timing knobs with safe defaults. */
 export const CONFIG_UNDOCUMENTED = new Set([
-  'wakeReconcileIntervalMs', 'wakeReconcileBackoffBaseMs', 'wakeReconcileMaxBackoffMs',
   'stateColdRowsTtlMs', 'cardCacheTtlMs', 'cardCacheNegativeTtlMs', 'remoteRowsTtlMs',
   'cardTtlMs', 'flushTimeoutMs', 'routeTimeoutMs',
 ])

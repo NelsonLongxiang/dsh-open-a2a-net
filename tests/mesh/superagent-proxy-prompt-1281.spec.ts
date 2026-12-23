@@ -78,7 +78,7 @@ describe('#1281: a prompt from outside the ticket', () => {
     apply(ctx, {
       apiKey: 'secret-control-key', session: 'host-1281', team: 'dsh', originClaimUrl: baseUrl, routeTimeoutMs: 5_000,
       flushTimeoutMs: 300_000, announce: true, cardTtlMs: 172_800_000, agentName: 'sa-1281', peers: [], delegates: [],
-      sessionNodes: true, wakeJoinedOnBoot: false, dshHome: home, superagent: true,
+      sessionNodes: true, dshHome: home, superagent: true,
     } as unknown as Config)
     for (const a of [R, M, N]) ctx.emit('agent/created', { agent: a })
     const post = async (path: string, body: unknown) => {

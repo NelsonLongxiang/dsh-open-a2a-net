@@ -77,7 +77,6 @@ const state: StateBody = {
   archivedCount: 12,
   archivedSplit: { completed: 9, rejected: 1, failed: 1, abandoned: 1 },
   idempotency: { claimsFresh: 368, replays: 2, conflicts: 0 },
-  reconcile: { state: 'idle', rows: [{ id: 'session-33333333', error: 'corrupt log: boom', attempts: 3, needsRepair: true }] },
 }
 
 function text(node: Element | null | undefined): string {
@@ -415,15 +414,13 @@ describe('workbench panels', () => {
     expect(cells[0]!.querySelector('.wb-row-remote')).toBeNull()
   })
 
-  it('cold sessions collapse into one action; a repair row names its session; an unknown version shows no badge', () => {
+  it('cold sessions collapse into one action; an unknown version shows no badge', () => {
     const { v } = bench()
     const colds = ['c-1', 'c-2', 'c-3', 'c-4'].map((n, i) => ({ id: `session-c${i}`, label: `l${i}`, team: `dsh/c000000${i}`, name: n, live: false, joined: true }))
-    v.update({ ...state, version: undefined, sessions: [...(state.sessions ?? []), ...colds],
-      reconcile: { state: 'idle', rows: [{ id: 'session-c0', error: 'corrupt log: eof', attempts: 3, needsRepair: true }] } })
+    v.update({ ...state, version: undefined, sessions: [...(state.sessions ?? []), ...colds] })
     const pane = [...v.root.querySelectorAll('.wb-pane')].find(p => text(p).includes('待办行动'))!
     const actions = [...pane.querySelectorAll('.wb-action-text')].map(n => text(n))
     expect(actions.filter(t => t.startsWith('冷会话'))).toEqual(['冷会话 5 个（cold-02、c-1、c-2 等 5 个）：在 GUI 打开即可唤醒加入面'])
-    expect(actions).toContain('reconcile 需修复：c-1（session-c0） corrupt log: eof')
     const badge = v.root.querySelector<HTMLElement>('.wb-badge')!
     expect(badge.hidden).toBe(true)
     expect(text(badge)).toBe('')
@@ -454,7 +451,7 @@ describe('workbench panels', () => {
     expect([...v.root.querySelectorAll<HTMLElement>('.wb-member-dot')].map(n => [text(n), n.title])).toEqual([['○ 睡着', '睡着（12月22日 09:05 起），有活或有人找就醒']])
   })
 
-  it('derives plan actions: dead cleanup, stale nudge with copy brief, cold wake, repair flag', () => {
+  it('derives plan actions: dead cleanup, stale nudge with copy brief, cold wake', () => {
     const { v, copy } = bench()
     v.update(state)
     const panes = [...v.root.querySelectorAll('.wb-pane')]
@@ -463,7 +460,6 @@ describe('workbench panels', () => {
     expect(actions.some(t => t.includes('清账 1 条死信'))).toBe(true)
     expect(actions.some(t => t.includes('催办 direct-aaaaaaaa'))).toBe(true)
     expect(actions.some(t => t.includes('冷会话 1 个（cold-02）'))).toBe(true)
-    expect(actions.some(t => t.includes('corrupt log: boom'))).toBe(true)
     // The nudge names its target.
     expect(actions.some(t => t.includes('→ scout-01（等待'))).toBe(true)
     const nudge = [...pane.querySelectorAll('button')].find(b => text(b) === '复制催办')!
@@ -522,7 +518,7 @@ describe('workbench panels', () => {
     expect(v.root.querySelector('.wb-chat')!.classList.contains('is-open')).toBe(false)
   })
 
-  it('each header pill is a button that opens the tab — and ledger group — behind its count', () => {
+  it('each header pill is a button that opens the ledger group behind its count', () => {
     const { v } = bench()
     v.update(state)
     const pill = (t: string) => [...v.root.querySelectorAll<HTMLButtonElement>('.wb-header-stats .wb-alert')].find(p => text(p) === t)!
@@ -535,12 +531,11 @@ describe('workbench panels', () => {
     proto.scrollIntoView = function (this: HTMLElement) { scrolled.push(this.dataset.group ?? this.className) }
     try {
       pill('陈旧 1').click()
-      pill('需修复 1').click()
+      pill('死信 1').click()
     } finally {
       delete proto.scrollIntoView
     }
-    expect(scrolled[0]).toBe('陈旧')
-    expect(scrolled[1]).toContain('wb-pane')
+    expect(scrolled).toEqual(['陈旧', '死信'])
     const groups = [...v.root.querySelectorAll<HTMLElement>('.wb-led-group')].map(g => g.dataset.group)
     expect(groups).toContain('死信')
     expect(groups).toContain('陈旧')
@@ -551,21 +546,20 @@ describe('workbench panels', () => {
     v.update(state)
     const stats = v.root.querySelector('.wb-header-stats')!
     const pills = [...stats.querySelectorAll('.wb-alert')].map(p => text(p))
-    // fixture: 1 dead letter, 1 stale row, 0 conflicts, 1 reconcile row needing repair
-    expect(pills).toEqual(['死信 1', '陈旧 1', '需修复 1'])
+    // fixture: 1 dead letter, 1 stale row, 0 conflicts
+    expect(pills).toEqual(['死信 1', '陈旧 1'])
     expect(stats.querySelector('.wb-alert-danger')).not.toBeNull()
     expect(text(stats)).not.toContain('claims')
     const forensics = text(v.root.querySelector('.wb-forensics'))
     expect(forensics).toContain('claims 368')
     expect(forensics).toContain('conflicts 0')
-    expect(forensics).toContain('reconcile idle')
     expect(text(v.root.querySelector('.wb-badge'))).toBe('v0.6.2')
   })
 
   it('a healthy host shows a quiet header', () => {
     const { v } = bench()
     // Healthy = no stale rows (the header derives 陈旧 from the rows, as the 台账 tab does), no dead letters.
-    v.update({ ...state, tasks: [], tasksDead: [], tasksStaleCount: 0, reconcile: { state: 'idle', rows: [] }, idempotency: { claimsFresh: 1, replays: 0, conflicts: 0 } })
+    v.update({ ...state, tasks: [], tasksDead: [], tasksStaleCount: 0, idempotency: { claimsFresh: 1, replays: 0, conflicts: 0 } })
     const stats = v.root.querySelector('.wb-header-stats')!
     expect(stats.querySelectorAll('.wb-alert').length).toBe(0)
     expect(text(stats)).toContain('无异常')
@@ -578,7 +572,6 @@ describe('workbench panels', () => {
       tasks: [{ taskId: 'direct-ffff0001', team: 'dsh/22222222', startedAt: NOW - 60_000, status: 'pending', receiptExpected: false }],
       tasksStaleCount: 1, // the server count would call this fresh receiptless row stale
       tasksDead: [{ taskId: 'direct-ffff0002', team: 'dsh/22222222', startedAt: NOW - 90_000_000, deadAt: NOW - 1_000, reason: 'fire-forget' }],
-      reconcile: { state: 'idle', rows: [] },
     })
     expect(v.root.querySelectorAll('.wb-header-stats .wb-alert').length).toBe(0)
     expect(text(v.root.querySelector('.wb-header-stats'))).toContain('无异常')
@@ -590,7 +583,6 @@ describe('workbench panels', () => {
       ...state,
       tasks: [{ taskId: 'direct-in000009', team: 'dsh/11111111', peer: 'local:cargo/22222222', startedAt: NOW - 2 * 3_600_000, status: 'pending', direction: 'inbound', receiptExpected: true, settleable: false }],
       tasksDead: [{ taskId: 'direct-ffff0003', team: 'dsh/22222222', startedAt: NOW - 90_000_000, deadAt: NOW - 1_000, reason: 'fire-forget' }],
-      reconcile: { state: 'idle', rows: [] },
     })
     expect([...v.root.querySelectorAll('.wb-header-stats .wb-alert')].map(p => text(p))).toEqual(['欠回执 1'])
     const pane = [...v.root.querySelectorAll('.wb-pane')].find(p => text(p).includes('待办行动'))!

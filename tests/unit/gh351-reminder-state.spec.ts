@@ -54,7 +54,13 @@ describe('#351 observation-only persistence',()=>{
  it('a failed steer remains visible and reserves a future retry, not a successful reminder',()=>{
   const f=fixture();f.steer.mockImplementationOnce(()=>{throw Error('unavailable')});expect(()=>f.controller.scan()).not.toThrow();expect(f.ledger.reminderState('job')).toMatchObject({attempts:1,deliveredCount:0,lastResult:'failed'});expect(f.warn).toHaveBeenCalled();f.advance(REMINDER_MIN_MS);f.controller.scan();expect(f.ledger.reminderState('job')).toMatchObject({attempts:2,deliveredCount:1,lastResult:'delivered'})
  })
- it('the old target identity cannot be reassigned through a new resolver',()=>{
-  const f=fixture();f.controller.scan();f.target.id='replacement';f.advance(REMINDER_LONG_MS);f.controller.scan();expect(f.steer).toHaveBeenCalledTimes(1)
+ it('a task that was handed on is reminded of at the pace it had, whoever has it now',()=>{
+  const f=fixture();f.controller.scan();f.target.id='replacement';f.controller.scan();expect(f.steer).toHaveBeenCalledTimes(1)
+  f.advance(REMINDER_MIN_MS);f.controller.scan();expect(f.steer).toHaveBeenCalledTimes(2);expect(f.ledger.reminderState('job')).toMatchObject({targetId:'replacement',attempts:2})
+ })
+ it('says once that a receipt is held back also when the record of the reminders was damaged',()=>{
+  const f=fixture();f.controller.scan();f.ledger.markAnswered('job','beta/aaaaaaaa');const snapshot=JSON.parse(readFileSync(f.file,'utf8'));snapshot.reconciliationReminders.job.attempts='bad';writeFileSync(f.file,JSON.stringify(snapshot))
+  const now=1_000_000+REMINDER_LONG_MS,ledger=new TaskLedger(f.file,{now:()=>now,staleTtlMs:10*86400000}),followup=vi.fn(),controller=new ReconciliationReminders({ledger,agents:()=>[f.target],resolve:()=>f.target,sender:()=>undefined,available:()=>true,followup,warn:vi.fn(),now:()=>now})
+  controller.scan();controller.scan();expect(followup.mock.calls.map(([,text])=>String(text).slice(0,31))).toEqual(['[A2A receipt delivery blocked] '])
  })
 })

@@ -100,14 +100,6 @@ describe('the health banner', () => {
     render(<TeamHealthBanner t={t} />)
     expect(await screen.findByText(/ops：Session open-a2a-net-开发 \(9b542ad3\) is asleep, and waking it for work failed \(memory-budget\)/)).toBeTruthy()
   })
-  it('#1512: says a sleeping member whose wake is held in the queue, with the reason', async () => {
-    serve([{ code: 'member-wake-held', team: 'ops', session: 'session-9b542ad3aaaa', name: 'open-a2a-net-开发 (9b542ad3)', detail: 'memory-budget' }])
-    render(<TeamHealthBanner t={t} />)
-    expect(await screen.findByText(/ops：Session open-a2a-net-开发 \(9b542ad3\) is asleep, and waking it for work is held in the wake queue because host memory is over the wake budget \(memory-budget\)/)).toBeTruthy()
-    // #1524: it says the guard checks the wake again, not that the member wakes, and what to do about a large log.
-    // Review of #1533 (nit 3): the whole line, so no promise of a wake can be added or swapped in.
-    expect(healthLine({ code: 'member-wake-held', team: 'ops', session: 'session-9b542ad3aaaa', name: 'open-a2a-net-开发 (9b542ad3)', detail: 'memory-budget' }, t)).toBe('ops：Session open-a2a-net-开发 (9b542ad3) is asleep, and waking it for work is held in the wake queue because host memory is over the wake budget (memory-budget), so its work may still be waiting for it. Once host memory falls, the wake guard checks the wake again: if its log is too large to replay (heap-expansion, log-too-large), the wake is still refused, so rotate the log first. You can also ask the router to reassign a member\'s work to a loaded member')
-  })
   it('says of a session that is not loaded that nothing can wake it, why that may be, and what to do, as the reminder card does', async () => {
     const { problemText } = await import('../../src/superagent/host/health-reminders.ts')
     const why = 'is not loaded and cannot be woken (for example, it left the network, its log is gone, or its log is too large)'
@@ -116,14 +108,6 @@ describe('the health banner', () => {
     for (const [code, key] of [['router-not-loaded', 'team.healthRouter'], ['member-not-loaded', 'team.healthMember']] as const) {
       expect(zh[key].replaceAll('{session}', 'session-a')).toBe(problemText({ code, session: 'session-a' }))
     }
-  })
-  it('#1524: the zh banner for a held wake is the reminder card\'s text, so the two cannot drift apart', async () => {
-    const { problemText } = await import('../../src/superagent/host/health-reminders.ts')
-    const row = { code: 'member-wake-held', session: 'session-a', detail: 'memory-budget' }
-    const zhLine = zh['team.healthWakeHeld'].replaceAll('{session}', 'session-a').replaceAll('{detail}', 'memory-budget')
-    expect(zhLine).toBe(problemText(row as never))
-    expect(zhLine).not.toMatch(/自动接着唤醒/)
-    expect(zhLine).toContain('时仍会被拒，要先轮转它的日志')
   })
   it('#1510: says the parts of a split declared deliverables that differ, and the router integrates them', async () => {
     serve([{ code: 'deliverable-conflict', team: 'ops', ticketId: 'aedfbf365a61', title: '文档与审校', detail: 'manual.md → requester（member）; review.md → reviewer（member-two）', archiveAt: '2026-11-27T00:00:00.002Z' }])

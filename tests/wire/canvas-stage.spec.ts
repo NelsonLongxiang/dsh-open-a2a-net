@@ -23,8 +23,8 @@ async function harness(): Promise<number> {
   apply(ctx, {
     apiKey: '', session: 'stage-test', team: 'dsh', routeTimeoutMs: 60_000,
     flushTimeoutMs: 300_000, announce: false, agentName: 'stage node', peers: [],
-    delegates: [], sessionNodes: true, wakeJoinedOnBoot: false, wakePrewarmDelayMs: 0,
-    wakePrewarmQuietMs: 0, wakeBootStaggerMs: 3_000, stateColdRowsTtlMs: 5_000,
+    delegates: [], sessionNodes: true,
+    stateColdRowsTtlMs: 5_000,
     cardCacheTtlMs: 60_000, cardCacheNegativeTtlMs: 30_000, remoteRowsTtlMs: 15_000,
     dshHome: home, cardTtlMs: 172_800_000,
   })

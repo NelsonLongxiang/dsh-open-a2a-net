@@ -88,7 +88,7 @@ async function mount(seed?: (home: string) => void, existing: (host: Context) =>
   const config = {
     apiKey: KEY, session: 'host-nodebind', team: 'dsh', routeTimeoutMs: 5_000, flushTimeoutMs: 300_000,
     announce: false, agentName: 'nodebind-host', peers: [], delegates: [], sessionNodes: true,
-    wakeJoinedOnBoot: false, dshHome: home, cardTtlMs: 172_800_000, teamJoinAllowlist: ['*'],
+    dshHome: home, cardTtlMs: 172_800_000, teamJoinAllowlist: ['*'],
     ...overrides,
   } as Config
   // The plugin runs as its own child fiber, so a test can unload and reload it like a host does.

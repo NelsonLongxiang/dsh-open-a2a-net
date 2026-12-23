@@ -54,7 +54,7 @@ describe('member idle unload', () => {
     expect(unloadBlockers(member({ subagentRunning: true }), now, threshold)).toEqual(['subagent-running'])
     expect(unloadBlockers(member({ armedRelease: true }), now, threshold)).toEqual(['armed-release'])
     // #1488: a member the wake guard would not load again stays loaded.
-    expect(unloadBlockers(member({ wakeRefusal: 'log-too-large' }), now, threshold)).toEqual(['wake-log-too-large'])
+    expect(unloadBlockers(member({ wakeRefusal: 'heap-expansion' }), now, threshold)).toEqual(['wake-heap-expansion'])
     expect(unloadBlockers(member({ wakeRefusal: 'excluded' }), now, threshold)).toEqual(['wake-excluded'])
     expect(lastActivityMs(undefined)).toBeUndefined()
     expect(lastActivityMs({ length: 1, at: () => ({}) })).toBeUndefined()
@@ -239,9 +239,9 @@ describe('member idle unload', () => {
     })
     // One that is being unloaded holds its own wake slot: it is not said to be loading.
     expect(unloadBlockers(member({ unloading: true, materializing: true }), now, 4 * HOUR)).toEqual(['unloading'])
-    const codes = ['unloads-stuck', ...[held, member({ unloading: true }), ...['excluded', 'log-too-large', 'heap-expansion'].map(wakeRefusal => member({ wakeRefusal }))]
+    const codes = ['unloads-stuck', ...[held, member({ unloading: true }), ...['excluded', 'heap-expansion'].map(wakeRefusal => member({ wakeRefusal }))]
       .flatMap(row => unloadBlockers(row, now, 4 * HOUR))]
-    expect(new Set(codes).size).toBe(20)
+    expect(new Set(codes).size).toBe(19)
     for (const code of codes) expect(sleepLine({ live: true, awake: [code] })).not.toMatch(/[a-z]/)
     // Two readings that failed are one thing to whoever looks at the page.
     expect(sleepLine({ live: true, awake: ['goal-unknown', 'release-changed', 'tasks-unknown'] })).toBe('上次查看没睡：有状态读不出、卸载没成')

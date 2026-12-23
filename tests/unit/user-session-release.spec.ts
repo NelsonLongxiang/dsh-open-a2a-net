@@ -222,6 +222,31 @@ describe('owner releases', () => {
     expect(f.store.list()).toMatchObject({ releases: [{ state: 'released' }, { state: 'armed' }] })
   })
 
+  it('has a seat that is not loaded asked awake, fires once it is, and expires saying that it never was', () => {
+    const f = fixture(), wake = vi.fn()
+    let loaded = false
+    const at = armId(f), idle = armId(f, { when: 'idle:10' }), never = armId(f, { when: 'idle:1440', expires_hours: 1 })
+    const deps = { ...f.deps, live: () => loaded, agent: () => loaded ? f.agent : undefined }
+    const store = new OwnerReleases(f.storage, { ...f.host, deps, wake })
+    const states = (): Record<string, unknown> => { const out = store.list(); return out.ok ? Object.fromEntries(out.releases.map(row => [row.release, row.code ?? row.state])) : {} }
+    f.clock(5); store.tick()
+    expect(wake.mock.calls).toEqual([[ID], [ID], [ID]])
+    expect(states()).toEqual({ [at]: 'armed', [idle]: 'armed', [never]: 'armed' })
+    loaded = true
+    f.clock(6); store.tick()
+    f.clock(15); store.tick()
+    expect(states()).toEqual({ [at]: 'released', [idle]: 'armed', [never]: 'armed' })
+    f.clock(16); store.tick()
+    expect(states()).toEqual({ [at]: 'released', [idle]: 'released', [never]: 'armed' })
+    expect(wake).toHaveBeenCalledTimes(3)
+    expect(f.agent.followup).toHaveBeenCalledTimes(2)
+    loaded = false
+    f.clock(60); store.tick()
+    expect(states()[never]).toBe('not-live')
+    expect(store.list()).toMatchObject({ releases: [{ state: 'released' }, { state: 'released' }, { state: 'expired' }] })
+    expect(wake).toHaveBeenCalledTimes(3)
+  })
+
   it('starts idle timing again after a status change or a restart', () => {
     const f = fixture()
     armId(f, { when: 'idle:10' })

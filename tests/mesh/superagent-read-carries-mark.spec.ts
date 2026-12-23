@@ -96,7 +96,7 @@ describe('#931 a read passes the session mark on', () => {
     dshHome = tmpHome()
     apply(ctx, {
       apiKey: KEY, session: 'host-mark', team: 'dsh', originClaimUrl: baseUrl, routeTimeoutMs: 5_000, flushTimeoutMs: 300_000, announce: true,
-      cardTtlMs: 172_800_000, agentName: 'sa-mark', peers: [], delegates: [], sessionNodes: true, wakeJoinedOnBoot: false, dshHome, superagent: true,
+      cardTtlMs: 172_800_000, agentName: 'sa-mark', peers: [], delegates: [], sessionNodes: true, dshHome, superagent: true,
     } as unknown as Config)
     for (const agent of made.values()) ctx.emit('agent/created', { agent })
     const post = async (path: string, body: unknown) => await (await fetch(baseUrl + path, { method: 'POST', headers: { 'Content-Type': 'application/json', Connection: 'close', ...mockGuiLogin(), 'x-a2a-api-key': KEY }, body: JSON.stringify(body) })).json() as Record<string, unknown>

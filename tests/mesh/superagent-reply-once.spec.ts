@@ -80,7 +80,7 @@ describe('#1252: one copy of a reply in a busy member\'s queue', () => {
     apply(ctx, {
       apiKey: 'secret-control-key', session: 'host-1252', team: 'dsh', originClaimUrl: baseUrl, routeTimeoutMs: 5_000,
       flushTimeoutMs: 300_000, announce: true, cardTtlMs: 172_800_000, agentName: 'sa-1252', peers: [], delegates: [],
-      sessionNodes: true, wakeJoinedOnBoot: false, dshHome: home, superagent: true,
+      sessionNodes: true, dshHome: home, superagent: true,
     } as unknown as Config)
     for (const a of [R, M, N]) ctx.emit('agent/created', { agent: a })
     const post = async (path: string, body: unknown) => {

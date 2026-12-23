@@ -86,7 +86,7 @@ async function mount(home: string, extra: Partial<Config> = {}) {
     [R_ID, 'router'], [M_ID, 'member'], [O_ID, 'outsider'], [R2_ID, 'other-router'], [M2_ID, 'other-member'],
   ].map(([id, name]) => makeAgent(id!, name!))
   for (const a of [R!, M!, O!, R2!, M2!]) { agents.map.set(String(a.id), a); a.host = ctx }
-  apply(ctx, { apiKey: '', session: 'host-sess', team: 'dsh', routeTimeoutMs: 5_000, flushTimeoutMs: 300_000, announce: true, cardTtlMs: 172_800_000, agentName: 'sa-host', peers: [], delegates: [], sessionNodes: true, wakeJoinedOnBoot: false, teamScope: true, forwardDirect: false, dshHome: home, superagent: true, ...extra } as unknown as Config)
+  apply(ctx, { apiKey: '', session: 'host-sess', team: 'dsh', routeTimeoutMs: 5_000, flushTimeoutMs: 300_000, announce: true, cardTtlMs: 172_800_000, agentName: 'sa-host', peers: [], delegates: [], sessionNodes: true, teamScope: true, forwardDirect: false, dshHome: home, superagent: true, ...extra } as unknown as Config)
   for (const a of [R!, M!, O!, R2!, M2!]) ctx.emit('agent/created', { agent: a as unknown as Agent })
   const port = (ctx as unknown as { webServer: { port: number } }).webServer.port
   const owner = mockGuiLogin()

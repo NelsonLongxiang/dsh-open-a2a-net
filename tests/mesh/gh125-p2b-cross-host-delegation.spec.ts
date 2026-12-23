@@ -126,10 +126,6 @@ async function bootHost(opts: {
     teamScope: true,
     originClaimWindow: false,
     settlementAuth: 'enforce',
-    wakeJoinedOnBoot: false,
-    wakePrewarmDelayMs: 0,
-    wakePrewarmQuietMs: 0,
-    wakeBootStaggerMs: 3_000,
     stateColdRowsTtlMs: 5_000,
     cardCacheTtlMs: 60,
     cardCacheNegativeTtlMs: 40,
@@ -381,6 +377,35 @@ describe('#125 P2b cross-host explicit canvas delegation (two-host loopback)', (
       const replayJson = await replayRes.json() as Record<string, unknown>
       expect(replayJson, JSON.stringify(replayJson)).toMatchObject({ routed: true, delivered: true })
     } finally {
+      await hostB.dispose()
+      await hostA.dispose()
+    }
+  }, 60_000)
+
+  it('reminds nobody of this host of a task that is with another host now, whoever here had it: the one who has it is reminded there', async () => {
+    const { hostA, hostB, callerA, memberA, memberA2, memberB } = await bootTwoHosts()
+    const clock = vi.spyOn(Date, 'now')
+    try {
+      // One is handed over by who had it first, the other by who took it over from that one.
+      for (const chain of [[memberA], [memberA, memberA2]]) {
+        const sent = await hostA.route(callerA, { team: 'alpha/canvas/ops', message: 'cross-host audit', async: true })
+        expect(sent, JSON.stringify(sent)).toMatchObject({ ok: true })
+        const over = async (from: TestSeat, to: TestSeat) => await hostA.route(from, { team: to.handle, message: 'yours now', handoff_task_id: String(sent.task_id) })
+        if (chain.length > 1) expect(await over(memberA, memberA2)).toMatchObject({ ok: true, delegated: true })
+        expect(await over(chain.at(-1)!, memberB)).toMatchObject({ ok: true, delegated: true, cross_host: true })
+      }
+      for (const { agent } of [...hostA.seats, ...hostB.seats]) Object.assign(agent, { status: 'idle' })
+      const start = Date.now()
+      for (const hours of [3, 6, 9]) {
+        clock.mockImplementation(() => start + hours * 3_600_000)
+        for (const host of [hostA, hostB]) host.ctx.emit('agent/status', { agent: host.seats[0]!.agent, status: 'idle' })
+        await new Promise(resolve => setTimeout(resolve, 100))
+      }
+      const reminders = (seat: TestSeat): number => seat.steered.filter(text => text.startsWith('[A2A reconciliation reminder]')).length
+      expect(hostA.seats.map(reminders)).toEqual([0, 0, 0])
+      expect(reminders(memberB)).toBeGreaterThan(0)
+    } finally {
+      clock.mockRestore()
       await hostB.dispose()
       await hostA.dispose()
     }

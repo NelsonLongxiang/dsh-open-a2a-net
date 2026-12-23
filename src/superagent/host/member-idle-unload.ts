@@ -39,15 +39,15 @@ export interface Asleep {
 }
 
 /** What the host's own list says of each session it has stored, read without loading any. */
-export async function storedSessions(controller: unknown): Promise<Map<string, { title?: unknown; workspace?: string; preset?: unknown }>> {
-  const host = controller as { list?(request: object, signal: AbortSignal): Promise<{ items: ReadonlyArray<{ sessionId: string; cwd?: string; projections?: { values?: { title?: unknown; agentPreset?: unknown } } }> }> } | undefined
+export async function storedSessions(controller: unknown): Promise<Map<string, { title?: unknown; workspace?: string; preset?: unknown; queued?: unknown }>> {
+  const host = controller as { list?(request: object, signal: AbortSignal): Promise<{ items: ReadonlyArray<{ sessionId: string; cwd?: string; projections?: { values?: { title?: unknown; agentPreset?: unknown; inbox?: { 'next-turn'?: unknown } } } }> }> } | undefined
   if (typeof host?.list !== 'function') throw new Error('this host does not list its sessions')
   const { items } = await host.list({}, AbortSignal.timeout(60_000))
-  return new Map(items.map(({ sessionId, cwd, projections }) => [String(sessionId), { title: projections?.values?.title, ...(cwd !== undefined ? { workspace: cwd } : {}), preset: projections?.values?.agentPreset }]))
+  return new Map(items.map(({ sessionId, cwd, projections }) => [String(sessionId), { title: projections?.values?.title, ...(cwd !== undefined ? { workspace: cwd } : {}), preset: projections?.values?.agentPreset, queued: projections?.values?.inbox?.['next-turn'] }]))
 }
 
-/** A session's title in the host's list, when it has one, and whether a person set it. */
-export interface SessionTitle { readonly title?: string; readonly pinned: boolean }
+/** A session's title in the host's list, when it has one, and whether a person set it, when that is known. */
+export interface SessionTitle { readonly title?: string; readonly pinned?: boolean }
 
 export type IdleGoalPhase = 'none' | 'active' | 'paused' | 'blocked' | 'complete' | 'unknown'
 
@@ -77,7 +77,7 @@ export interface IdleUnloadMember {
   readonly goalRunning: boolean | undefined
   /**
    * #1488: why the plugin's wake guard would refuse to load the member again whatever memory does (it is in
-   * `wakeExcludeSessions`, or its log is over `wakeMaxLogMiB` under a policy that refuses a route wake). Such a member
+   * `wakeExcludeSessions`, or its log alone would fill the wake budget). Such a member
    * stays loaded: unloaded, the work that comes for it could not wake it.
    */
   readonly wakeRefusal?: string | undefined

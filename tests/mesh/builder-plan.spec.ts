@@ -122,7 +122,6 @@ async function boot(node = 'solo') {
     peers: [],
     delegates: [],
     sessionNodes: true,
-    wakeJoinedOnBoot: false,
     dshHome: home,
     superagent: true,
     superagentStructuredConsent: false,

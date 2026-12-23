@@ -5,6 +5,7 @@ export const REMINDER_LONG_MS = 2 * 60 * 60_000
 export const REMINDER_WARNING_MS = 30 * 60_000
 export interface ReminderState {
   version: 1
+  /** Who was told last. Who is told next is whoever holds the task then. */
   targetId: string
   attempts: number
   deliveredCount: number

@@ -469,8 +469,6 @@ describe('#990 Slice 1: read-only member session reset candidate evaluation', ()
         liveRoots: new Map(),
         mountSessionNode: () => {},
         coldJoinedIds: () => [],
-        prewarmStatus: { state: 'idle', failed: [] },
-        reconcileStatus: { rows: [] },
         id8: (s: string) => s.slice(0, 8),
         sessionLabelOf: (s: string) => s,
         sessionTeamOf: () => '',

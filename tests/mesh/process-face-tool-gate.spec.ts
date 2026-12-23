@@ -89,7 +89,6 @@ async function mount(): Promise<Mounted> {
     peers: [],
     delegates: [],
     sessionNodes: true,
-    wakeJoinedOnBoot: false,
     dshHome: home,
     cardTtlMs: 172_800_000,
     teamJoinAllowlist: ['*'],
