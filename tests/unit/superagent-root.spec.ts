@@ -10,6 +10,7 @@ import { mkdtempSync } from '../temp-dirs.ts'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
+import { CliDepositStore } from '../../src/cli-deposit.ts'
 import { formatReceipt } from '../../src/receipt.ts'
 
 const bot = 'market/0123456789abcdef'
@@ -52,8 +53,10 @@ async function root(options: { slots?: number; home?: string } = {}) {
   /** A receipt from the child on a task this root sent it, as it lands in the root team's mailbox. */
   let r = 0
   const receipt = (task: string, from: string, summary: string, fields: Record<string, unknown>) => {
+    const box = new CliDepositStore('')
+    box.mail(bot, from, formatReceipt(task, summary, fields as never), undefined, { receiptFor: task })
     const trigger = { id: `rcpt-${String(++r)}`, source: 'a2a', threads: [{ source: 'a2a', id: task }], actor: { source: 'a2a', id: from }, human: false, addressed: 'direct', at: new Date().toISOString(),
-      text: formatReceipt(task, summary, fields as never), channel: { source: 'a2a', thread: `a2a:${task}`, address: { caller: from, task: `receipt-${task}` } }, meta: { proof: 'cli-identity', admission: 'cli-deposit', taskId: `receipt-${task}`, receiptFor: task } }
+      text: box.readMailbox(bot).mail[0]!.text, channel: { source: 'a2a', thread: `a2a:${task}`, address: { caller: from, task: `receipt-${task}` } }, meta: { proof: 'cli-identity', admission: 'cli-deposit', taskId: `receipt-${task}`, receiptFor: task } }
     // As the A2A Source's intake does: the root's book first, then the engine (whose scope keeps a receipt out of judgement).
     host.root.received(trigger as never)
     host.engine.receive(trigger as never)
@@ -105,6 +108,17 @@ describe('the child\'s receipts move the root ticket', () => {
     const last = [...ticket.assignments].reverse().find(a => a.report !== undefined)!.report!
     expect(last.state).toBe('ready')
     expect(last.summary).toContain('报告已写好')
+    await t.host.stop()
+  })
+
+  it('a long result still says how it ended', async () => {
+    const t = await root()
+    const out = t.accept(t.request().trigger, DOCS)
+    await t.settle()
+    t.receipt(t.routes[0]!.task, 'dsh/canvas/docs', '报告的一段。'.repeat(1000), { outcome: 'completed' })
+    await t.settle()
+    const ticket = t.host.store.tickets.get(out.ticket_id as string)!
+    expect([...ticket.assignments].reverse().find(a => a.report !== undefined)!.report!.state).toBe('ready')
     await t.host.stop()
   })
 
