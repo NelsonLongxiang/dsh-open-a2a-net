@@ -350,6 +350,9 @@ export const TIMER_MAX_DELAY_MS = 2_147_483_647
  */
 export const CARD_TTL_MAX_MS = 4 * TIMER_MAX_DELAY_MS + 3
 
+/** What {@link apply} counts as gone from memory, by its place in the host: that memory is there after a restart of this plugin too. */
+const goneFrom = new WeakMap<object, { bytes: number; endedAt: number }>()
+
 export function apply(ctx: Context, bootConfig: Config): void {
   const logger = ctx.logger('a2a')
   // #838 H: peers / originClaimUrl / originClaimAudiences / originClaimByPeer / originClaimPinnedKeys are read through one live snapshot that the
@@ -1562,21 +1565,22 @@ export function apply(ctx: Context, bootConfig: Config): void {
     canStartQueued: id => archivedSessionFilter()?.(id) !== true,
     giveBack: share => giveBack(share),
   })
-  /** About what the sessions took that went from memory since it was last given back, and when the last of them ended. */
-  let letGo = 0, endedAt = 0
+  /** About what the sessions took that went from memory since it was last given back, and when the last of them ended: also before a restart of this plugin. */
+  const gone = goneFrom.get(ctx.fiber) ?? { bytes: 0, endedAt: 0 }
+  goneFrom.set(ctx.fiber, gone)
   /** Counts these, which just ended, and what the host kept of others it only read: it lets go of that. */
   const went = (...ended: readonly string[]): void => {
     const loaded = (id: string): boolean => !ended.includes(id) && (liveRoots.has(id) || wakeCoordinator.hasInFlight(id))
-    for (const id of new Set([...ended, ...dropSessionsRead(ctx, loaded)])) letGo += estimateWakeHeapExpansionBytes(sessionLogSizeBytes(id))
-    if (ended.length > 0) endedAt = Date.now()
+    for (const id of new Set([...ended, ...dropSessionsRead(ctx, loaded)])) gone.bytes += estimateWakeHeapExpansionBytes(sessionLogSizeBytes(id))
+    if (ended.length > 0) gone.endedAt = Date.now()
   }
   /** Gives their memory back when it is likely to be this share of the heap in use: the host stands still for what stays. Says how much that was. */
   const giveBack = (share: number): number => {
     went()
     const { heapUsed } = readWakeMemorySample()
-    if (letGo < heapUsed * share) return 0
+    if (gone.bytes < heapUsed * share) return 0
     // One that ended just now the host still holds, for what it does then: it counts on.
-    if (Date.now() - endedAt > IDLE_UNLOAD_SETTLE_MS / 2) letGo = 0
+    if (Date.now() - gone.endedAt > IDLE_UNLOAD_SETTLE_MS / 2) gone.bytes = 0
     collectGarbage()
     return heapUsed - readWakeMemorySample().heapUsed
   }
@@ -1597,8 +1601,11 @@ export function apply(ctx: Context, bootConfig: Config): void {
   const materializeOnce = (id: string): Promise<Agent> | undefined => {
     // What it was woken for goes to it first; then its team may hold work for it, or for the next one when it could not be loaded.
     const over = (): void => { ctx.timer.timeout(() => { superagentTeams?.resumeHeld() }, 0) }
-    return wakeCoordinator.enqueue(id)?.then(agent => { takeUp(agent); over(); return agent }, (error: unknown) => { over(); throw error })
+    const wake = wakeCoordinator.enqueue(id)
+    return wake?.then(agent => { takeUp(agent); if (!early.has(wake)) over(); return agent }, (error: unknown) => { over(); throw error })
   }
+  /** Wakes that were over while the host was still loading the session: a card written then lacks the tools that come up last. The end of the wake in front sends it. */
+  const early = new WeakSet<Promise<Agent>>()
   // #990: 30s-cached read-only session log size & RSS health snapshot (`statSync` metadata only, never reads log bodies).
   const readSessionLogHealth = createCachedSessionLogHealthReader(() => {
     const mem = process.memoryUsage()
@@ -2445,6 +2452,8 @@ export function apply(ctx: Context, bootConfig: Config): void {
     idleReleased.delete(id)
     if (joinedSessions.has(id)) mountSessionNode(agent)
     nodeBinder.mount(agent)
+    const wake = wakeCoordinator.arrived(id, agent)
+    if (wake !== undefined) early.add(wake)
   }
 
   /** For the first two minutes a session that is not loaded is not a problem: the host may still be putting itself together. */
@@ -3215,8 +3224,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     // #1488: the team offers work to a loaded member before one that sleeps, and a card that starts such a member's wake
     // waits for it instead of waking the next one.
     asleep: asleepNow,
-    // One the host loaded by itself while its wake waits in line has nothing to wait for.
-    waking: id => wakeCoordinator.hasInFlight(id) && !(liveRoots.has(id) && wakeCoordinator.isQueued(id)),
+    waking: id => wakeCoordinator.hasInFlight(id),
     wake: id => { wakeForHandover(id) },
     // #1502: such a member still counts as loaded, so a wake its work needed and did not get is said by the team's health.
     wakeRefused: id => asleepNow(id) ? wakeForHandover.refused(id)?.reason : undefined,

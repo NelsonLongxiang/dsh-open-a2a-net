@@ -357,7 +357,7 @@ describe('#990 wake-guard pure admission & WakeCoordinator', () => {
     expect(checkWakeAdmission({ ...highBudget, heapUsedBytes: heapCeiling - WAKE_LOG_EXPANSION_FACTOR * MIB - 1, logSizeBytes: MIB })).toMatchObject({ allow: true })
   })
 
-  it('wakes one at a time with maxConcurrent=1, in the order they came, and one flight per session', async () => {
+  it('wakes one at a time with maxConcurrent=1, in the order they came, and one flight per session; one the host loads by itself meanwhile waits no longer', async () => {
     let current = 0
     let peak = 0
     const started: string[] = []
@@ -382,15 +382,19 @@ describe('#990 wake-guard pure admission & WakeCoordinator', () => {
     expect(coord.enqueue('s1')).toBe(p1)
     const p2 = coord.enqueue('s2')!
     expect(coord.enqueue('s2')).toBe(p2)
-    const p3 = coord.enqueue('s3')!
+    const p3 = coord.enqueue('s3')!, p4 = coord.enqueue('s4')!
     expect(started).toEqual(['s1'])
-    expect(coord.snapshot()).toMatchObject({ active: 1, queued: 2, activeIds: ['s1'], queuedIds: ['s2', 's3'] })
-    for (const [id, flight] of [['s1', p1], ['s2', p2], ['s3', p3]] as const) {
+    expect(coord.snapshot()).toMatchObject({ active: 1, queued: 3, activeIds: ['s1'], queuedIds: ['s2', 's3', 's4'] })
+    coord.arrived('s3', 'loaded by the host')
+    expect(await p3).toBe('loaded by the host')
+    expect(coord.snapshot()).toMatchObject({ active: 1, queued: 2, activeIds: ['s1'], queuedIds: ['s2', 's4'] })
+    expect([coord.hasInFlight('s3'), coord.hasInFlight('s2')]).toEqual([false, true])
+    for (const [id, flight] of [['s1', p1], ['s2', p2], ['s4', p4]] as const) {
       await vi.waitFor(() => { expect(gates.has(id)).toBe(true) })
       gates.get(id)!()
       expect(await flight).toBe(`agent:${id}`)
     }
-    expect(started).toEqual(['s1', 's2', 's3'])
+    expect(started).toEqual(['s1', 's2', 's4'])
     expect(peak).toBe(1)
     expect(coord.snapshot()).toMatchObject({ active: 0, queued: 0 })
     coord.dispose()

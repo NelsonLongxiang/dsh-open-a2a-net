@@ -845,25 +845,55 @@ describe('any session that joined sleeps, and is woken by what comes for it (#99
     } finally { await m.dispose() }
   }, 30_000)
 
-  it('a member whose wake waits in line behind another: its team\'s work waits for it alone, and goes to it at once when the host has loaded it by itself', async () => {
+  it.each(['other work comes', 'the wake in front is over'])('a member whose wake waits in line behind another: its team\'s work waits for it alone, also when the host is loading it by itself; it has the work when %s, and the card names the team memory', async when => {
     const m = await mount({ wakeMaxConcurrent: 1 } as Partial<Config>, { pair: true, second: 'unloadable', holdWake: true })
     try {
+      const server = memoryOf(m, m.M)
       m.idle(m.M, m.N!, m.X)
       await m.gone(m.M, m.N!, m.X)
-      const say = async (id: string) => await m.owner('/__dsh_a2a/user/session/prompt', { id, mode: 'queue', text: '看一下清单' }), first = say(X_ID)
+      const say = async (id: string) => await m.owner('/__dsh_a2a/user/session/prompt', { id, mode: 'queue', text: '看一下清单' }), first = m.owner('/__dsh_a2a/dispatch', { team: 'dsh/a7777777', message: '看一下清单' })
       await vi.waitFor(() => { expect(m.resumed).toEqual([X_ID]) }, { timeout: 5_000 })
-      const second = say(M_ID), inLine = async (): Promise<unknown> => (await m.hostState()).wakeGuard.queued
+      const others = [say(M_ID), say(M_ID)], inLine = async (): Promise<unknown> => (await m.hostState()).wakeGuard.queued
       await vi.waitFor(async () => { expect(await inLine()).toBe(1) }, { timeout: 5_000 })
       await m.work()
       await wait(300)
       expect(await inLine()).toBe(1)
       m.agents.map.set(M_ID, m.M)
       m.ctx.emit('agent/created', { agent: m.M as unknown as Agent })
-      await m.work()
-      await vi.waitFor(() => { expect(m.assignments()).toBe(2) }, { timeout: 2_000 })
-      expect(m.resumed).toEqual([X_ID])
+      for (const other of others) expect(await other).toMatchObject({ ok: true })
+      await wait(200)
+      expect(m.assignments()).toBe(0)
+      server.up = true
+      if (when === 'other work comes') await m.work(); else m.openWake()
+      await vi.waitFor(() => { expect(m.assignments()).toBe(when === 'other work comes' ? 2 : 1) }, { timeout: 2_000 })
+      for (const card of m.M.steered.filter(text => text.includes(ASSIGNMENT))) expect(card).toContain('team memory (ygl-trees), as part of this ticket')
+      expect([await inLine(), m.resumed]).toEqual([0, [X_ID]])
       m.openWake()
-      expect(await Promise.all([first, second])).toEqual([expect.objectContaining({ ok: true }), expect.objectContaining({ ok: true })])
+      expect(await first).toMatchObject({ ok: true })
+    } finally { await m.dispose() }
+  }, 30_000)
+
+  it.each([false, true])('whose wake waits in line behind another: once the host has loaded it by itself, who asked has it at once, however short memory is, unless it was archived meanwhile (%s)', async archived => {
+    const m = await mount({ wakeMaxConcurrent: 1, wakeMemoryBudgetMiB: 3_216 } as Partial<Config>, { pair: true, holdWake: true })
+    try {
+      let heapUsed = 500 * MiB
+      m.ctx.provide('a2aWakeMemoryReader' as never, (() => ({ rss: 900 * MiB, heapUsed, heapSizeLimit: 4_288 * MiB })) as never)
+      m.idle(m.M, m.X)
+      await m.gone(m.M, m.X)
+      const first = m.owner('/__dsh_a2a/user/session/prompt', { id: M_ID, mode: 'queue', text: '看一下清单' })
+      await vi.waitFor(() => { expect(m.resumed).toEqual([M_ID]) }, { timeout: 5_000 })
+      const asked = m.owner('/__dsh_a2a/dispatch', { team: 'dsh/a7777777', message: '醒一醒' })
+      await vi.waitFor(async () => { expect((await m.hostState()).wakeGuard.queued).toBe(1) }, { timeout: 5_000 })
+      if (archived) m.ctx.provide('workspaceRegistry' as never, { archivedSessionIds: [X_ID] } as never)
+      heapUsed = 3_300 * MiB
+      m.agents.map.set(X_ID, m.X)
+      m.ctx.emit('agent/created', { agent: m.X as unknown as Agent })
+      if (!archived) expect(await Promise.race([asked, wait(1_000)])).toMatchObject({ ok: true })
+      m.openWake()
+      expect(await first).toMatchObject({ ok: true })
+      // The host starts no turn in an archived one.
+      expect(await asked).toMatchObject({ ok: !archived })
+      expect([heard(m.X, '醒一醒').length, m.resumed]).toEqual([archived ? 0 : 1, [M_ID]])
     } finally { await m.dispose() }
   }, 30_000)
 
@@ -911,7 +941,11 @@ describe('any session that joined sleeps, and is woken by what comes for it (#99
         // What it takes itself is the most of what is in use.
         let heapUsed = 2_000 * MiB
         truncateSync(join(m.home, 'sessions', '2026-12', R_ID, 'session.0001.jsonl.zstd'), 80 * MiB)
-        collect.frees = () => { if (!m.agents.map.has(R_ID)) heapUsed = 480 * MiB }
+        // The host holds it for a moment after its end.
+        settle.ms = 400
+        let ended = Infinity
+        m.ctx.on('agent/disposed', ({ agent }) => { if (String(agent.id) === R_ID) ended = Date.now() })
+        collect.frees = () => { if (Date.now() > ended + 150) heapUsed = 480 * MiB }
         m.ctx.provide('a2aWakeMemoryReader' as never, (() => ({ rss: 2_100 * MiB, heapUsed, heapSizeLimit: 4_288 * MiB })) as never)
       }
       const ticket_id = await m.work()
@@ -1800,8 +1834,24 @@ describe('any session that joined sleeps, and is woken by what comes for it (#99
       heapUsed = 13_000 * MiB
       expect([await send(), collect.times, m.resumed]).toEqual([false, 1, []])
       // The process shows what it gives back for some seconds more.
-      heapUsed = 2_900 * MiB; rss = 3_400 * MiB
+      heapUsed = 11_900 * MiB; rss = 12_400 * MiB
       expect([await send(), collect.times, m.resumed]).toEqual([true, 2, [X_ID]])
+    } finally { await m.dispose() }
+  }, 30_000)
+
+  it('is loaded when what went from memory can be given back, also when the plugin was started anew since that went', async () => {
+    let heapUsed = 2_500 * MiB
+    collect.frees = () => { heapUsed = 1_500 * MiB }
+    const m = await mount({ wakeMemoryBudgetMiB: 3_216 } as Partial<Config>, { pair: true, asPlugin: true, logBytes: 40 * MiB })
+    try {
+      m.ctx.provide('a2aWakeMemoryReader' as never, (() => ({ rss: 2_600 * MiB, heapUsed, heapSizeLimit: 4_288 * MiB })) as never)
+      m.idle(m.X)
+      await m.gone(m.X)
+      await wait(200)
+      expect(collect.times).toBe(0)
+      await m.restart()
+      expect(await m.owner('/__dsh_a2a/dispatch', { team: 'dsh/a7777777', message: '醒一醒' })).toMatchObject({ ok: true })
+      expect([collect.times, m.resumed]).toEqual([1, [X_ID]])
     } finally { await m.dispose() }
   }, 30_000)
 
@@ -1825,19 +1875,23 @@ describe('any session that joined sleeps, and is woken by what comes for it (#99
     } finally { await m.dispose() }
   }, 30_000)
 
-  it('is refused while the host still does what it does at its end, and holds it; it counts as gone after that all the same, and the next wake loads it', async () => {
+  it.each([false, true])('is refused while the host still does what it does at its end, and holds it; it counts as gone after that all the same, and the next wake loads it (the plugin was started anew in between: %s)', async anew => {
     let heapUsed = 2_000 * MiB, held = true
-    settle.ms = 600
-    const m = await mount({ wakeMemoryBudgetMiB: 3_216 } as Partial<Config>, { pair: true, logBytes: 80 * MiB })
+    settle.ms = anew ? 60_000 : 600
+    const m = await mount({ wakeMemoryBudgetMiB: 3_216 } as Partial<Config>, { pair: true, asPlugin: true, logBytes: 80 * MiB })
     try {
       collect.frees = () => { if (!held) heapUsed = 480 * MiB }
       m.ctx.provide('a2aWakeMemoryReader' as never, (() => ({ rss: 2_100 * MiB, heapUsed, heapSizeLimit: 4_288 * MiB })) as never)
-      const send = async (): Promise<unknown> => (await m.tool('a2a_route', m.Y, { team: 'dsh/a7777777', message: '醒一醒', async: true })).ok
+      const send = async (): Promise<unknown> => (await m.owner('/__dsh_a2a/user/session/prompt', { id: X_ID, mode: 'queue', text: '醒一醒' })).ok
       m.idle(m.X)
       await m.gone(m.X)
+      if (anew) {
+        noMoreSweeps()
+        await m.restart()
+      }
       expect([await send(), collect.times, m.resumed]).toEqual([false, 1, []])
       held = false
-      await vi.waitFor(() => { expect(collect.times).toBe(2) }, { timeout: 5_000 })
+      if (!anew) await vi.waitFor(() => { expect(collect.times).toBe(2) }, { timeout: 5_000 })
       expect([await send(), collect.times, m.resumed]).toEqual([true, 2, [X_ID]])
     } finally { await m.dispose() }
   }, 30_000)
