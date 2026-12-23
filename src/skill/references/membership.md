@@ -2,9 +2,11 @@
 
 ## Joining
 
-- GUI: the workbench planning board (`/__dsh_a2a_nexus/`, the session row's
-  network join/leave action — the panel-slim move took join/leave out of the
-  sidebar). The join writes the session into `a2a/joined.json` (node home) —
+- GUI: the workbench board (`/__dsh_a2a_nexus/`): 建队 lists this host's
+  sessions, those that are not loaded too, and lets in the ones that are ticked;
+  the 节点 list has 入网 for those the board knows. 退网 is in the 节点 list, for a
+  session that has a team in its card's right-click menu. The join writes the
+  session into `a2a/joined.json` (node home) —
   this is the discovery + admission membership layer.
 - API-created sessions do NOT materialize a consumable agent; open the
   session in the GUI once (a queued prompt is then consumed) or create the

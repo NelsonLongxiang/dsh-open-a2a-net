@@ -1502,6 +1502,48 @@ describe('any session that joined sleeps, and is woken by what comes for it (#99
     } finally { await m.dispose() }
   }, 30_000)
 
+  it('joins without being loaded: the host names who could, it is in the network at once by its name, and a message wakes it', async () => {
+    const m = await mount({}, { pair: true })
+    try {
+      const host = m.ctx.get('sessionController') as unknown as { list(): Promise<{ items: unknown[] }> }, own = host.list
+      host.list = async () => ({ items: [...(await own()).items, { sessionId: 'session-sub', cwd: '/w', origin: 'subagent' }, { sessionId: 'session-blank', cwd: '/w', blank: true }, { sessionId: 'session-shelved', cwd: '/w' }] })
+      m.ctx.provide('workspaceRegistry' as never, { archivedSessionIds: ['session-shelved'] } as never)
+      expect(await m.owner('/__dsh_a2a/leave', { id: Y_ID })).not.toHaveProperty('code')
+      m.drop(m.Y)
+      expect(await m.read('/__dsh_a2a/join')).toEqual({ sessions: [{ id: Y_ID, label: 'host-sess-b8888888', name: 'other', workspace: '/work/9999' }] })
+      for (const id of ['session-sub', 'session-blank', 'session-shelved', 'session-nobody', undefined]) expect(await m.owner('/__dsh_a2a/join', { id })).toMatchObject({ code: 'join-session' })
+      expect(await m.owner('/__dsh_a2a/join', { id: Y_ID })).toEqual({ id: Y_ID, label: 'host-sess-b8888888', team: 'dsh/b8888888' })
+      expect(await rowOf(m, Y_ID)).toMatchObject({ name: 'other', joined: true, live: false, asleepSince: expect.any(Number) })
+      expect(await m.owner('/__dsh_a2a/canvas', { action: 'add-member', name: 'pair', id: Y_ID })).toMatchObject({ ok: true })
+      expect(m.resumed).toEqual([])
+      expect(await m.tool('a2a_route', m.X, { team: 'dsh/b8888888', message: '看一下清单', async: true })).toMatchObject({ ok: true })
+      expect([m.resumed, heard(m.Y, '看一下清单').length]).toEqual([[Y_ID], 1])
+    } finally { await m.dispose() }
+  }, 30_000)
+
+  it('loaded while the host is asked for it, it joins as one that is loaded', async () => {
+    const m = await mount({}, { pair: true })
+    try {
+      const host = m.ctx.get('sessionController') as unknown as { list(): Promise<unknown>; resolveAgent(id: string): Promise<unknown> }, own = host.list
+      await m.owner('/__dsh_a2a/leave', { id: Y_ID })
+      m.drop(m.Y)
+      host.list = async () => { await host.resolveAgent(Y_ID); return await own() }
+      expect(await m.owner('/__dsh_a2a/join', { id: Y_ID })).toMatchObject({ id: Y_ID, team: 'dsh/b8888888' })
+      expect(await rowOf(m, Y_ID)).toMatchObject({ joined: true, live: true })
+    } finally { await m.dispose() }
+  }, 30_000)
+
+  it('where the host does not list its sessions, who is loaded joins all the same, and the others are not made up', async () => {
+    const m = await mount({}, { pair: true, noWakeFace: true })
+    try {
+      for (const id of [X_ID, Y_ID]) await m.owner('/__dsh_a2a/leave', { id })
+      m.drop(m.Y)
+      expect(await m.read('/__dsh_a2a/join')).toMatchObject({ code: 'join-list' })
+      expect(await m.owner('/__dsh_a2a/join', { id: Y_ID })).toMatchObject({ code: 'join-session' })
+      expect(await m.owner('/__dsh_a2a/join', { id: X_ID })).toMatchObject({ id: X_ID })
+    } finally { await m.dispose() }
+  }, 30_000)
+
   it('gives way on its canvas to the next member while the host has no memory to load it', async () => {
     const m = await mount({ wakeMemoryBudgetMiB: 100 } as Partial<Config>, { pair: true })
     try {

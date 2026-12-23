@@ -38,7 +38,7 @@ describe('W-B cross-host compose pipeline', () => {
     const v = createPlanningView({
       onDirty: vi.fn(),
       onLampClick: vi.fn(),
-      onCanvasAction: async a => { actions.push(a as { type: string }); return true },
+      unloadedSessions: async () => [], onCanvasAction: async a => { actions.push(a as { type: string }); return true },
       now: () => NOW,
     })
     document.body.appendChild(v.root)
@@ -66,7 +66,7 @@ describe('W-B cross-host compose pipeline', () => {
   }, 15_000)
   it('a host whose rows lead with its bare process team still joins by its first zone/id8 session handle (owner report 2026-11-04)', async () => {
     const actions: Array<{ type: string; ids?: readonly string[] }> = []
-    const v = createPlanningView({ onDirty: vi.fn(), onLampClick: vi.fn(), onCanvasAction: async a => { actions.push(a as { type: string }); return true }, now: () => NOW })
+    const v = createPlanningView({ onDirty: vi.fn(), onLampClick: vi.fn(), unloadedSessions: async () => [], onCanvasAction: async a => { actions.push(a as { type: string }); return true }, now: () => NOW })
     document.body.appendChild(v.root)
     v.adoptExternalLayout({ version: 1, viewport: { x: 0, y: 0, scale: 1 }, nodes: { a: { x: 0, y: 0 } }, frames: {} })
     // The process-team row 'peerzone' comes first, as live hosts publish it now.

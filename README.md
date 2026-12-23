@@ -1,16 +1,66 @@
-# Open A2A Net · Superagent teams and A2A collaboration
+# Open A2A Net · collaboration between DSH sessions
 
 English | [中文](README_zh.md)
 
 [![release](https://img.shields.io/github/v/release/NelsonLongxiang/dsh-open-a2a-net?label=release)](https://github.com/NelsonLongxiang/dsh-open-a2a-net/releases/latest)
 
-**Superagent turns requests into team tickets. A router accepts work, fixed members execute it, progress stays visible, and owner decisions arrive as option-based cards.**
+**DSH sessions on one host or several find each other, hand each other work, and get the result back by task id. To form a team, tick a few sessions in the workbench and give the team a name. When a process is settled and needs fixed roles and tickets, add the optional Superagent team.**
 
-> **Stable release:** releases are published as [GitHub Releases](https://github.com/NelsonLongxiang/dsh-open-a2a-net/releases/latest) with the package tgz attached, not on npm; npm `latest` stays at 0.8.9, whose CLI a 0.8.10 or later host refuses for mailbox reads and revokes. Superagent is available in the stable package; bind the team and configure its members, rules and sources on your host. Use the documentation shipped with your installed version.
+> **Stable release:** releases are published as [GitHub Releases](https://github.com/NelsonLongxiang/dsh-open-a2a-net/releases/latest) with the package tgz attached, not on npm; npm `latest` stays at 0.8.9, whose CLI a 0.8.10 or later host refuses for mailbox reads and revokes. Use the documentation shipped with your installed version.
 
-An open-source plugin for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness). The A2A foundation handles discovery, addressing, routing and receipts between sessions and hosts. **Superagent** adds requests, scoped tickets, fixed members and human decisions on top—not just messages between multiple chats.
+An open-source plugin for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness). There is no central server: each host signs its own card and decides for itself what it lets in.
 
-## Superagent turns routing into a visible workflow
+## An ordinary team in three steps
+
+1. [Install](#install) the plugin, restart the host and open the workbench at `/__dsh_a2a_nexus/`.
+2. Press 「建队」 (form a team) on the board's toolbar, tick the sessions (those that are not loaded are listed too) and give the team a name; a session that is not in the network yet joins on the way. The team's address is `dsh/canvas/<name>`.
+3. Tell any session of the team whom to hand work to:
+
+   > Hand this list to dsh/canvas/checkers for checking, and tell me when it is done.
+
+   It sends the list with `a2a_route`; when the other side is done, the receipt comes back by itself.
+
+| You want to know | How an ordinary team does it |
+| --- | --- |
+| Who in the team takes it? | The members on this host first, from top to bottom: one that sleeps is woken, and the next one is tried only when it cannot come. Members on other hosts come after them. To reach one in particular, write to its own address. |
+| How does the result come back? | Every piece of work has a task id, and the result returns to the session that asked; `a2a_tasks` shows who still owes one. **Delivered is not completed.** |
+| Do many sessions cost memory? | A joined session that has had nothing to do for 15 minutes goes to sleep and is woken by the next message. After a restart the host loads none of them. |
+| A colleague is on another host? | Two hosts that reach each other pair on the workbench's 「主机」 (hosts) page; two that do not are connected through a host that both are paired with and whose owner agreed. Then add the other host's session to the same team. The steps for both are in sections 2 and 3 of [setup.md](src/skill/references/setup.md). |
+| Scripts and terminals outside DSH? | The `a2a-net` command in the package has its own identity and mailbox. |
+
+## Install
+
+Download `nelsonlongxiang-dsh-open-a2a-net-<version>.tgz` from the [latest GitHub Release](https://github.com/NelsonLongxiang/dsh-open-a2a-net/releases/latest) and install it:
+
+```sh
+dsh plugin --profile web add ./nelsonlongxiang-dsh-open-a2a-net-<version>.tgz
+```
+
+Tags move. Record the actual plugin and DSH versions when reporting issues. These commands target the `web` profile of regular `dsh web`; replace it for a custom profile and use the application’s plugin manager on Desktop. Restart and open the workbench as documented for your chosen release.
+
+**Trust boundaries:** cross-host operation requires setup; `announce` is off by default. Configure authentication before exposing a listener beyond loopback. Listing is not a security audit or a promise of universal A2A interoperability.
+
+(As a package name, a local path, or a Git URL; the argument is handed to pnpm unchanged. The package's `prepare`
+script is `pnpm build`, but only a Git URL install triggers it, and pnpm 11 blocks a Git package's build script:
+`dsh plugin` reports an error that prints the exact key — add it under `allowBuilds` in the profile's
+`pnpm-workspace.yaml` and run it again. A package installed from the registry already ships its build output and
+does not build, and so does a GitHub Release tgz; a local source directory does not build either, so run `pnpm build` in that directory first. Building
+needs pnpm >=11.24 and <12 (`engines` in `package.json`). A standalone Git install outside a DSH profile can now
+build (the `@deepseek-ai/*` peers come from npm; verified on 0.7.0), so it no longer has to be limited to a registry
+or profile install.) The plugin composes beside the stock webserver row: it registers the state and control routes
+(`/__dsh_a2a/*`, while `sessionNodes` is on — the default) on the shared listener and its model tools on the shared
+tool runtime; the card route `/.well-known/agent-card.json` is registered only when `announce: true` (off by default).
+
+## Optional: a Superagent team
+
+An ordinary team carries the message there and the result back; how the work is organized is up to you and the sessions. When a process is settled and always runs with the same roles, a Superagent team can be bound on top: a router accepts requests and opens tickets, fixed members do them, and what needs your judgement arrives as a decision card. While no team is bound, this part stays idle.
+
+### How is this different from an ordinary team?
+
+| Ordinary A2A collaboration | Superagent team |
+| --- | --- |
+| Which sessions are reachable, where does this message go, and has a receipt arrived? | Is this request accepted, who owns the ticket, where does it stand, and what needs a person’s decision? |
+| Discover routable teams; the caller organizes the work | The router accepts and assigns work, fixed members execute it, and reports and follow-ups remain attached to tickets |
 
 ### Follow one request through the team
 
@@ -32,6 +82,10 @@ This is a workflow illustration, not a completed case study or a promise to acce
 | Receive actionable choices when a person must decide | Decision cards carry a question, 2–6 options and a recommendation. The owner decides in the pending-decisions view and the answer returns to the ticket. |
 | Use fixed members across hosts | Linked-host members are supported with explicit consent and identity pins on both sides—not remote takeover of arbitrary sessions. |
 
+1. Bind a test team: choose the router, members, permitted sources and rules. Cross-host members require links and consent on both sides.
+2. Submit one bounded request, for example: “Investigate this failing test and propose a fix PR. Do not deploy. Explain the result with test evidence.”
+3. Follow the ticket’s member, stage and reports. Decide cards that need your judgement, then review the deliverable under your project’s acceptance process rather than treating self-reported `ready` as done.
+
 ### People control rules, sources and significant decisions
 
 - **Form a team before taking work.** The operator names the router, fixed members, roles/rules and permitted sources, then binds the team. The engine stays idle until it is bound. Each member executes one ticket at a time; other tickets wait.
@@ -40,27 +94,9 @@ This is a workflow illustration, not a completed case study or a promise to acce
 - **External intake is opt-in.** A2A intake is controlled by the bot list and accept mode. GitHub Issue intake is off by default and requires owner-configured repositories and allowed users; this is not automatic monitoring of every issue.
 - **No silent expansion of authority.** Rule changes need human confirmation. Members cannot widen tickets, open sessions or directly dispatch to other teams; outbound team requests follow the configured approval flow.
 
-See the [Superagent guide shipped with 0.8.5](src/skill/references/superagent.md). Cross-team and root-team coordination depend on explicit links, admission and the deployed configuration.
+See the [Superagent guide in the package](src/skill/references/superagent.md). Cross-team and root-team coordination depend on explicit links, admission and the deployed configuration.
 
-### How is this different from an ordinary canvas team?
-
-| Ordinary A2A collaboration | Superagent team |
-| --- | --- |
-| Which sessions are reachable, where does this message go, and has a receipt arrived? | Is this request accepted, who owns the ticket, where does it stand, and what needs a person’s decision? |
-| Discover routable teams; the caller organizes the work | The router accepts and assigns work, fixed members execute it, and reports and follow-ups remain attached to tickets |
-
-## General A2A collaboration preset
-
-The bundle also defines `a2a-net-ptc` (**A2A 协作（PTC）**), independent of the four Superagent roles. It uses the host PTC runtime and A2A tools, without local subagents or workflow delegation. It does not join the network, change the default preset or grant permissions. See the [preset and migration guide](docs/guides/a2a-ptc.md); a package containing this change and a compatible DSH runtime are required.
-
-## The A2A foundation still matters
-
-- Session discovery, direct routing and visual canvas teams on one host or across linked hosts.
-- Signed agent cards, seeds and referrals without a central registry service.
-- Async tasks followed by task id through pending receipts, dead letters and the archive. **Delivered is not completed.**
-- Model tools for ordinary session collaboration; a CLI with its own identity, home and mailbox for callers outside a session.
-
-## Superagent, illustrated
+### Illustrated
 
 The following artwork is **original hand-drawn-style functional illustration with a simulated example—not a product UI capture, interface layout or evidence of completed work**. The illustrations explain the Superagent workflow.
 
@@ -70,32 +106,9 @@ The following artwork is **original hand-drawn-style functional illustration wit
 
 ![Original owner-decision illustration; simulated example, not a product UI](images/market/03-owner-decisions.png)
 
-## Install and try one request
+## General A2A collaboration preset
 
-Download `nelsonlongxiang-dsh-open-a2a-net-<version>.tgz` from the [latest GitHub Release](https://github.com/NelsonLongxiang/dsh-open-a2a-net/releases/latest) and install it to use the Superagent workflow on a configured host:
-
-```sh
-dsh plugin --profile web add ./nelsonlongxiang-dsh-open-a2a-net-<version>.tgz
-```
-
-Tags move. Record the actual plugin and DSH versions when reporting issues. These commands target the `web` profile of regular `dsh web`; replace it for a custom profile and use the application’s plugin manager on Desktop. Restart and open the workbench as documented for your chosen release.
-
-1. Bind a test team: choose the router, members, permitted sources and rules. Cross-host members require links and consent on both sides.
-2. Submit one bounded request, for example: “Investigate this failing test and propose a fix PR. Do not deploy. Explain the result with test evidence.”
-3. Follow the ticket’s member, stage and reports. Decide cards that need your judgement, then review the deliverable under your project’s acceptance process rather than treating self-reported `ready` as done.
-
-**Trust boundaries:** cross-host operation requires setup; `announce` is off by default. Configure authentication before exposing a listener beyond loopback. Listing is not a security audit or a promise of universal A2A interoperability.
-
-(As a package name, a local path, or a Git URL; the argument is handed to pnpm unchanged. The package's `prepare`
-script is `pnpm build`, but only a Git URL install triggers it, and pnpm 11 blocks a Git package's build script:
-`dsh plugin` reports an error that prints the exact key — add it under `allowBuilds` in the profile's
-`pnpm-workspace.yaml` and run it again. A package installed from the registry already ships its build output and
-does not build, and so does a GitHub Release tgz; a local source directory does not build either, so run `pnpm build` in that directory first. Building
-needs pnpm >=11.24 and <12 (`engines` in `package.json`). A standalone Git install outside a DSH profile can now
-build (the `@deepseek-ai/*` peers come from npm; verified on 0.7.0), so it no longer has to be limited to a registry
-or profile install.) The plugin composes beside the stock webserver row: it registers the state and control routes
-(`/__dsh_a2a/*`, while `sessionNodes` is on — the default) on the shared listener and its model tools on the shared
-tool runtime; the card route `/.well-known/agent-card.json` is registered only when `announce: true` (off by default).
+The bundle also defines `a2a-net-ptc` (**A2A 协作（PTC）**), independent of the four Superagent roles. It uses the host PTC runtime and A2A tools, without local subagents or workflow delegation. It does not join the network, change the default preset or grant permissions. See the [preset and migration guide](docs/guides/a2a-ptc.md); a package containing this change and a compatible DSH runtime are required.
 
 ## What you get
 
@@ -191,7 +204,7 @@ From 0.6.38, `forwardDirect` defaults to `true`: after a local miss the home can
 variables and exit codes: [`src/skill/references/cli.md`](src/skill/references/cli.md).
 
 
-| CLI family | Available in 0.8.2 |
+| CLI family | Commands |
 |---|---|
 | Delegate lifecycle | `user issue`, `import`, `list`, `revoke`, `nodes` |
 | Team control | `user teams`, `state`, `decisions`, `decide`, `request`, `answer`, `api` |
@@ -199,7 +212,7 @@ variables and exit codes: [`src/skill/references/cli.md`](src/skill/references/c
 | Builder | `user builder inventory`, `list`, `plan`, `request`, `thread`, `answer`, `show`, `review`, `withdraw` |
 | OriginClaim window (#64) | `user window [--all] [--expect <host list>]`: read-only evidence pack, per host `ZERO` / `DRAINING` / `UNKNOWN`, fleet `READY` only against an owner-supplied host list |
 
-Device-code `user pair` (#939) and install/rollback profile-declaration synchronization (#937) are in the checkout, awaiting the next release. See the [CLI reference](src/skill/references/cli.md) for flags and the [release record](docs/release.md) for availability.
+Pair from a terminal with `user pair` (since 0.8.3). See the [CLI reference](src/skill/references/cli.md) for flags and the [release record](docs/release.md) for availability.
 
 ### Pi seats (a Pi agent as a superagent team member)
 
@@ -337,7 +350,7 @@ Set an `apiKey` before exposing the listener beyond loopback.
 | --- | --- |
 | `GET /__dsh_a2a/state` | The state face the panel and workbench poll (sessions, canvas, peers, remote rows, activity, ledger). A session unloaded for being idle keeps its `name`, `preset` and `workspace` there, with `live: false` and `asleepSince` (ms). A loaded one that joined has `awake` from the first idle check on: why the last check, every five minutes, left it loaded (`open-tickets`, `open-in-page`, `goal-active` …; empty when it is next to be unloaded). The workbench shows both. |
 | `POST /__dsh_a2a/open-in-page` | An open page of this host names the sessions it shows, as soon as it opens one and every 10 seconds: body `{ "sessions": ["session-…"] }`. A loaded one named in the last three minutes is not unloaded for being idle. |
-| `POST /__dsh_a2a/join` · `/leave` | Join or leave one session node. |
+| `POST /__dsh_a2a/join` · `/leave` | Join or leave one session node; one that is not loaded can join as it is, and `GET /__dsh_a2a/join` lists those. |
 | `/__dsh_a2a/canvas` · `/canvas-layout` | Canvas teams (create/remove/add-member/remove-member, plus `set-label` (#953: the team's display label, owner delegate or browser login; the name stays the address) and the owner's confirm-member / restore-suspended / delete-suspended / cli-home-options) and the board layout. |
 | `POST /__dsh_a2a/dispatch` | Workbench quick dispatch into a team. |
 | `POST /__dsh_a2a/tasks/abandon` · `/tasks/cancel` | Settle an owed task from the caller side (cancel also makes a best-effort stop notice to the target: a steered notice for a local one, a wire delivery for a remote one — which also carries `cancel_task_id` when the peer's card declares `queuedTaskCancellation`, withdrawing the original task if it is still queued; the reply carries `steered` and `removed`); the row lands in `archived[]`. |

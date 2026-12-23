@@ -38,12 +38,13 @@ export interface Asleep {
   readonly stopReason?: string | undefined
 }
 
-/** What the host's own list says of each session it has stored, read without loading any. */
-export async function storedSessions(controller: unknown): Promise<Map<string, { title?: unknown; workspace?: string; preset?: unknown; queued?: unknown }>> {
-  const host = controller as { list?(request: object, signal: AbortSignal): Promise<{ items: ReadonlyArray<{ sessionId: string; cwd?: string; projections?: { values?: { title?: unknown; agentPreset?: unknown; inbox?: { 'next-turn'?: unknown } } } }> }> } | undefined
+/** What the host's own list says of each session it has stored, read without loading any, the last used first. */
+export async function storedSessions(controller: unknown): Promise<Map<string, { title?: unknown; workspace?: string; preset?: unknown; queued?: unknown; talk: boolean }>> {
+  const host = controller as { list?(request: object, signal: AbortSignal): Promise<{ items: ReadonlyArray<{ sessionId: string; origin?: string; blank?: boolean; cwd?: string; projections?: { values?: { title?: unknown; agentPreset?: unknown; inbox?: { 'next-turn'?: unknown } } } }> }> } | undefined
   if (typeof host?.list !== 'function') throw new Error('this host does not list its sessions')
   const { items } = await host.list({}, AbortSignal.timeout(60_000))
-  return new Map(items.map(({ sessionId, cwd, projections }) => [String(sessionId), { title: projections?.values?.title, ...(cwd !== undefined ? { workspace: cwd } : {}), preset: projections?.values?.agentPreset, queued: projections?.values?.inbox?.['next-turn'] }]))
+  // `talk`: one a person talks to. A subagent's belongs to another session, and nothing was said yet in a blank one.
+  return new Map(items.map(({ sessionId, origin, blank, cwd, projections }) => [String(sessionId), { title: projections?.values?.title, ...(cwd !== undefined ? { workspace: cwd } : {}), preset: projections?.values?.agentPreset, queued: projections?.values?.inbox?.['next-turn'], talk: origin !== 'subagent' && blank !== true }]))
 }
 
 /** A session's title in the host's list, when it has one, and whether a person set it, when that is known. */

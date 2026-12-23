@@ -66,3 +66,37 @@ describe('membership HTTP adapter: confirmed outcomes and visible failures', () 
     }
   })
 })
+
+it('a new team of sessions the host has not loaded: answers from before the last write arrive after it, and it stays in one piece', async () => {
+  const names: Record<string, string> = { 'session-x': '广告花费', 'session-y': '领星导表' }, joined: string[] = [], members: string[] = [], held: Array<() => void> = []
+  let made = false, hold = false
+  const now = () => ({ ...state,
+    sessions: [session, ...joined.map(id => ({ id, label: id, name: names[id], team: `dsh/${id}`, joined: true, live: false }))],
+    canvas: { teams: [{ name: 'test-team', team: 'dsh/canvas/test-team', members: [{ id: session.id }] }, ...(made ? [{ name: '投放组', team: 'dsh/canvas/投放组', members: members.map(id => ({ id })) }] : [])] } })
+  vi.stubGlobal('fetch', async (input: string | URL | Request, init?: RequestInit) => {
+    const path = String(input), body = init?.body === undefined ? undefined : JSON.parse(String(init.body)) as { action: string; id: string }
+    if (path === '/__dsh_a2a/state') { const answer = Response.json(now()); if (hold) await new Promise<void>(go => held.push(go)); return answer }
+    if (path === '/__dsh_a2a/join') { if (body !== undefined) joined.push(body.id); return Response.json({ sessions: Object.keys(names).map(id => ({ id, label: id, name: names[id] })) }) }
+    if (path === '/__dsh_a2a/canvas') { if (body!.action === 'create') made = true; else members.push(body!.id); return Response.json({ ok: true }) }
+    if (path === '/__dsh_a2a/canvas-layout') return Response.json({ layout: null, ok: true })
+    if (path === '/__dsh_a2a/nodes') return Response.json({ bindings: [] })
+    return new Response('{}', { status: 404 })
+  })
+  await import('../src/main')
+  await vi.waitFor(() => expect(document.querySelector('.p-node')).not.toBeNull())
+  const press = (within: string, text: string) => [...document.querySelectorAll<HTMLButtonElement>(`${within} button`)].find(b => b.textContent === text)!.click()
+  press('#dsh-plan', '建队')
+  await vi.waitFor(() => expect(document.querySelectorAll('.p-dialog-list label')).toHaveLength(3))
+  for (const row of document.querySelectorAll<HTMLElement>('.p-dialog-list label')) if (row.textContent !== '候选成员队×1') row.click()
+  document.querySelector<HTMLInputElement>('.p-dialog-input')!.value = '投放组'; hold = true; press('.p-dialog', '组建')
+  await vi.waitFor(() => { expect(members).toEqual(['session-x', 'session-y']); expect(held).toHaveLength(3) })
+  const places = () => [...document.querySelectorAll<HTMLElement>('.p-node')].map(el => [el.querySelector('.p-name')?.textContent ?? el.textContent, el.style.left, el.style.top])
+  const before = places(); expect(before).toHaveLength(3)
+  for (const go of held.splice(0)) { go(); await vi.advanceTimersByTimeAsync(20) }
+  expect(places()).toEqual(before)
+  const frame = document.querySelector<HTMLElement>('.p-frame[data-name="投放组"]')!, px = (el: HTMLElement, side: 'left' | 'top' | 'width' | 'height') => parseFloat(el.style[side])
+  for (const el of [...document.querySelectorAll<HTMLElement>('.p-node')].slice(1)) {
+    expect(px(el, 'left')).toBeGreaterThanOrEqual(px(frame, 'left')); expect(px(el, 'left')).toBeLessThan(px(frame, 'left') + px(frame, 'width'))
+    expect(px(el, 'top')).toBeGreaterThanOrEqual(px(frame, 'top')); expect(px(el, 'top')).toBeLessThan(px(frame, 'top') + px(frame, 'height'))
+  }
+})

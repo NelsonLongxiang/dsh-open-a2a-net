@@ -25,7 +25,7 @@
  * tidyMembers() is the gh#48 整理成员 grid, moved here from planning-view.
  * @module nexus-stage/planning-overlap
  */
-import { NODE_W, NODE_H, nodeRect, type FrameGeom, type WorldModel } from './world'
+import { NODE_W, NODE_H, deriveInitialFrame, nodeRect, planTeamClusters, type FrameGeom, type WorldModel } from './world'
 
 /** Clearance kept between a moved frame or card and what it stepped off. */
 export const OVERLAP_GAP = 24
@@ -123,6 +123,27 @@ export function evictStrangers(model: WorldModel): boolean {
     changed = true
   }
   return changed
+}
+
+/** Seats for a new team's cards: side by side, in the place nearest to `at` where the frame round them lies on no frame and no card. */
+export function newTeamSeats(model: WorldModel, name: string, ids: readonly string[], at: { readonly x: number; readonly y: number }): Map<string, { x: number; y: number }> {
+  const seats = planTeamClusters([{ name, members: ids.map(id => ({ id })) }], ids)
+  if (seats.size === 0) return seats
+  const box = deriveInitialFrame([...seats.values()].map(nodeRect))
+  const taken: Rect[] = [...model.allFrames().map(([, f]) => f), ...model.allNodes().map(nodeRect)]
+  const free = (dx: number, dy: number): boolean => !taken.some(t => hit({ x: box.x + dx - OVERLAP_GAP, y: box.y + dy - OVERLAP_GAP, w: box.w + 2 * OVERLAP_GAP, h: box.h + 2 * OVERLAP_GAP }, t))
+  const midX = Math.round(at.x - box.x - box.w / 2), midY = Math.round(at.y - box.y - box.h / 2), step = NODE_H
+  // The board ends somewhere, so a wide enough ring always has a free place.
+  for (let ring = 0; ; ring++) {
+    let best: { dx: number; dy: number; d: number } | undefined
+    for (let i = -ring; i <= ring; i++) for (let j = -ring; j <= ring; j++) {
+      const d = Math.hypot(i, j), dx = midX + i * step, dy = midY + j * step
+      if (Math.max(Math.abs(i), Math.abs(j)) === ring && (best === undefined || d < best.d) && free(dx, dy)) best = { dx, dy, d }
+    }
+    if (best === undefined) continue
+    for (const s of seats.values()) { s.x += best.dx; s.y += best.dy }
+    return seats
+  }
 }
 
 /** Clearance kept between two cards once separated (the tidy grid's gaps). */

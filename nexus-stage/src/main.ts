@@ -14,6 +14,7 @@ import type { SaState } from './wb-superagent'
 import { decisionLink } from './wb-decisions'
 import { recoveryOwnerResponse } from './request-recovery-panel'
 import { createTeamRoleDecorator, type SaMembersView } from './planning-team-roles'
+import type { UnloadedSession } from './planning-types'
 import { createPlanningView } from './planning-view'
 import { createSaveLoop, type LampState } from './layout-wire'
 import { createCanvasWire } from './canvas-wire'
@@ -143,10 +144,16 @@ const planning = createPlanningView({
   onDirty: () => saveLoop.markDirty(),
   onLampClick: () => saveLoop.retry(),
   onNodePick: (id) => { openNodeChat?.(id) },
+  unloadedSessions: async () => {
+    const r = await controlFetch('/__dsh_a2a/join', { cache: 'no-store' })
+    if (!r.ok) throw new Error(`HTTP ${String(r.status)}`)
+    return (await r.json() as { sessions: UnloadedSession[] }).sessions
+  },
   onCanvasAction: async (a) => {
     const ok = await runCanvasAction(a)
     // Settled: converge on truth either way — success absorbs the host's
     // rich state; failure re-pulls so the rollback matches reality.
+    settledActions += 1
     void poll()
     return ok
   },
@@ -614,7 +621,10 @@ async function pollSuperagent(): Promise<void> {
   }
 }
 
+/** The board's writes that have settled. An answer asked for before the last of them may show a team half made: that write's own poll brings what counts. */
+let settledActions = 0
 async function poll(): Promise<void> {
+  const asked = settledActions
   try {
     const res = await controlFetch('/__dsh_a2a/state', { cache: 'no-store' })
     if (!res.ok) throw new Error(`/__dsh_a2a/state ${res.status}`)
@@ -704,6 +714,7 @@ async function poll(): Promise<void> {
             // #650: the address add-team takes and the card's markers, for 组成 root 团队.
             ...(typeof e.id === 'string' && e.id !== '' ? { id: e.id } : {}), ...(e.superagentTeam === true ? { superagentTeam: true } : {}), ...(e.root === true ? { root: true } : {}) })),
       }))
+    if (asked !== settledActions) return
     planning.reconcile({ sessions: allSessions, teams, peerCount: peers.length, peers, inFlight, remoteTeams, peerOrg })
     mountScopeHints().update(parseScopeHints(body.scopeHints))
   } catch (err) {
