@@ -1482,11 +1482,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
       return Promise.reject(error instanceof Error ? error : new Error(String(error)))
     }
     return resolving.then(result => {
-      if (result.agent !== undefined) {
-        // #1408: a face that hands back a session already running fires no agent/created; a joined one still gets its node.
-        syncJoinedLiveRoots(id)
-        return result.agent
-      }
+      if (result.agent !== undefined) return result.agent
       throw new Error(`materialize refused: ${result.error?.message ?? 'unknown session resolution failure'}`)
     })
   }
@@ -1577,7 +1573,9 @@ export function apply(ctx: Context, bootConfig: Config): void {
     timer.unref?.()
     return () => clearInterval(timer)
   }, 'a2a: periodic V8 heap pressure warning')
-  const materializeOnce = (id: string): Promise<Agent> | undefined => wakeCoordinator.enqueue(id)
+  // One the host is just loading itself is handed back at once, while its `agent/created` may still be with another listener:
+  // whoever woke it has to find it here, or would wake it again, and again, and nothing else would get a turn.
+  const materializeOnce = (id: string): Promise<Agent> | undefined => wakeCoordinator.enqueue(id)?.then(agent => { takeUp(agent); return agent })
   // #990: 30s-cached read-only session log size & RSS health snapshot (`statSync` metadata only, never reads log bodies).
   const readSessionLogHealth = createCachedSessionLogHealthReader(() => {
     const mem = process.memoryUsage()
@@ -2413,6 +2411,18 @@ export function apply(ctx: Context, bootConfig: Config): void {
     sayKept(String(agent.id))
   }
 
+  /** A session that is loaded is known here from now on: what comes for it finds it, and it has its node when it joined. */
+  function takeUp(agent: Agent): void {
+    const id = String(agent.id), agents = ctx.get('agents')
+    // #291: hosts without roots() (0.2.2-rc) resolve top-level via list()+delegation depth; never throws.
+    if (!config.sessionNodes || liveRoots.get(id) === agent || agents === undefined || !liveRootAgents(agents).some(root => root.id === agent.id)) return
+    liveRoots.set(id, agent)
+    loadedAt.set(agent, Date.now())
+    idleReleased.delete(id)
+    if (joinedSessions.has(id)) mountSessionNode(agent)
+    nodeBinder.mount(agent)
+  }
+
   /** For the first two minutes a session that is not loaded is not a problem: the host may still be putting itself together. */
   const bootStartedAt = Date.now()
   if (config.sessionNodes) {
@@ -2420,17 +2430,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     // explicit (the sidebar control), never automatic. A throwing
     // agent/created listener vetoes publication, so tracking is strictly
     // side-effect-only.
-    ctx.on('agent/created', ({ agent }) => {
-      const agents = ctx.get('agents')
-      // #291: hosts without roots() (0.2.2-rc) resolve top-level via list()+delegation depth; never throws.
-      if (agents === undefined || !liveRootAgents(agents).some(root => root.id === agent.id)) return undefined
-      liveRoots.set(String(agent.id), agent)
-      loadedAt.set(agent, Date.now())
-      idleReleased.delete(String(agent.id))
-      if (joinedSessions.has(String(agent.id))) mountSessionNode(agent)
-      nodeBinder.mount(agent)
-      return undefined
-    })
+    ctx.on('agent/created', ({ agent }) => { takeUp(agent); return undefined })
     // The host opens its watchers on a folder's skills in the turn that first needs them, and keeps them. What is opened in a
     // session's turn holds on to the session, which then stays in memory when it sleeps. Asked for here, they are no session's.
     const openSkillWatchers = async (agent: Agent): Promise<void> => {

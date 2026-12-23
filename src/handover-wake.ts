@@ -111,10 +111,12 @@ export function createHandoverWake(d: HandoverWakeDeps): HandoverWakeFn {
       if (flight === undefined) return 'no-face'
       waking.add(id)
       flight.then(() => {
+        // Loaded, and yet not running here: retried at once, the team would only have it woken again, without end.
+        if (!d.live(id)) throw new Error('the host loaded it, but it is not running')
         waking.delete(id)
         forget(id)
         try { d.woken(id) } catch (error) { d.warn(`a2a: seat ${id} woke for a team handover, but the retry did not start: ${String(error)}`) }
-      }, (error: unknown) => {
+      }).catch((error: unknown) => {
         waking.delete(id)
         // A refusal by the wake guard carries its reason (WakeBlockedError); any other failure is said as `wake-failed`.
         const reason = (error as { readonly reason?: unknown } | null | undefined)?.reason
