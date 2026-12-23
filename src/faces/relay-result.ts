@@ -5,7 +5,6 @@
  * signature holds under the key A pinned for B. A then settles the row by the same path as a receipt on `/a2a/direct`, and
  * answers a repeat of the same result as it answered the first one. Every refusal about A's own records is the same opaque
  * 404, so a caller cannot learn which tasks or grants A holds.
- * Nothing sends here yet: tasks go out through a relay, with the two row fields this face reads, from 3b-3b on.
  * @module @nelsonlongxiang/dsh-open-a2a-net/faces/relay-result
  */
 import type { IncomingMessage, ServerResponse } from 'node:http'
@@ -56,7 +55,7 @@ export interface RelayResultFaceDeps {
   readonly row: (taskId: string) => RelayResultRow | undefined
   readonly idempotency: Pick<IdempotencyStore, 'claim' | 'recordOutcome' | 'query' | 'releaseUncompleted'>
   /**
-   * Settle the owed row with the result, as a receipt on `/a2a/direct` signed by that key would.
+   * Settle the owed row with the result, as a receipt on `/a2a/direct` signed by that key would, and tell whoever asked.
    * @param body the receipt text the result was read from: the one decoding of the request body, naming this task
    * @param publicKey the key it verified under: B's, as A pinned it
    * @param taskId the task it settles

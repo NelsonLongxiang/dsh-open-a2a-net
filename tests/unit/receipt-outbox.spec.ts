@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { readFileSync,writeFileSync } from 'node:fs'
 import { mkdtempSync } from '../temp-dirs.ts'
 import { TaskLedger } from '../../src/task-ledger.ts'
+import { ReconciliationReminders } from '../../src/reconciliation-reminders.ts'
 import { ReceiptOutbox, receiptBirth,receiptTransportId,receiptPayloadHash,parseReceiptOutbox,type ReceiptOutboxRecord } from '../../src/receipt-outbox.ts'
 function fixture(){
  let now=1_000_000
@@ -142,6 +143,26 @@ describe('authored receipt return outbox',()=>{
  })
  it('corrupt receipt persistence never drops debt or authorizes a fallback replay',async()=>{
   const f=fixture();f.ledger.prepareReceipt(f.make());const snapshot=JSON.parse(readFileSync(f.file,'utf8'));snapshot.receiptOutbox[0].text='corrupt';writeFileSync(f.file,JSON.stringify(snapshot));const ledger=new TaskLedger(f.file,{now:()=>1_000_000});expect(()=>ledger.receipts()).toThrow('corrupt');expect(ledger.list()).toHaveLength(1);const worker=new ReceiptOutbox({...f.deps,ledger});await worker.scan();expect(f.deliver).not.toHaveBeenCalled();expect(f.warn).toHaveBeenCalled()
+ })
+ /** The sessions `ids`, told by the reminders over `ledger`: each hears of the rows whose receiver it is. */
+ const seats=(ledger:TaskLedger,ids:readonly string[])=>{
+  const agents=ids.map(id=>({id,status:'idle'})),told:Array<[string,string]>=[]
+  const reminders=new ReconciliationReminders({ledger,agents:()=>agents,resolve:row=>agents.find(agent=>agent.id===row.receiverSessionId),sender:()=>undefined,available:()=>true,followup:(agent,text)=>{told.push([String(agent.id),text])},now:()=>1_000_000,warn:vi.fn()} as never)
+  return {reminders,told}
+ }
+ it.each([{retry:true},{retry:false}])('its session hears nothing while a receipt is on its first way out, and once when it could not be delivered: %o',async({retry})=>{
+  const f=fixture(),{reminders,told}=seats(f.ledger,['session-author']);f.ledger.prepareReceipt(f.make());f.notify.mockImplementation(()=>reminders.scan())
+  reminders.scan();f.deliver.mockImplementationOnce((async()=>{reminders.scan();expect(told).toEqual([]);return {confirmed:false,code:'RECEIPT_ROUTE_UNAVAILABLE',retry}}) as never)
+  expect(await f.worker.send('job')).toMatchObject({confirmed:false});reminders.scan()
+  expect(told).toEqual([['session-author',expect.stringMatching(new RegExp('^\\[A2A receipt delivery blocked\\].*state '+(retry?'retained':'blocked'),'s'))]])
+ })
+ it('every session with a stuck receipt hears of it when the stored receipts are damaged (#1651 review)',()=>{
+  const f=fixture();f.ledger.track('job2','beta/cccccccc','local','ctx','work',{kind:'session',id:'alpha/bbbbbbbb'},{receiverSessionId:'session-second'})
+  const text='[A2A receipt] task job2 done',second={...f.make(),taskId:'job2',authorId:'session-second',authorTeam:'beta/cccccccc',caller:'beta/cccccccc',payer:'beta/cccccccc',text,transportId:receiptTransportId('job2','alpha/bbbbbbbb',text),birth:receiptBirth(f.ledger.find('job2')!)}
+  f.ledger.prepareReceipt(f.make());f.ledger.prepareReceipt({...second,payloadHash:receiptPayloadHash(second)})
+  const saved=JSON.parse(readFileSync(f.file,'utf8'));saved.receiptOutbox[0].lane.sessionId='different';writeFileSync(f.file,JSON.stringify(saved))
+  const {reminders,told}=seats(new TaskLedger(f.file,{now:()=>1_000_000}),['session-author','session-second']);reminders.scan();reminders.scan()
+  expect(told.sort()).toEqual(['session-author','session-second'].map(id=>[id,expect.stringMatching(/^\[A2A receipt delivery blocked\].*state corrupt/s)]))
  })
  it('stop during validation refuses further sends and never destroys pending debt',async()=>{
   const f=fixture();f.ledger.prepareReceipt(f.make());f.validate.mockImplementationOnce(async()=>{f.worker.stop();return {ok:true}});await f.worker.scan();expect(f.deliver).not.toHaveBeenCalled();expect(f.ledger.list()).toHaveLength(1)

@@ -28,7 +28,7 @@ export class RequestRecoveryRuntime {
  identity(caller:string){const cli=this.d.localCli(caller);return cli&&cli.team===caller?{caller,cliKey:cli.publicKey,senderHome:this.d.home(),senderKey:this.key}:undefined}
  private async peer(home:string,key:string,caller?:string,cliKey?:string):Promise<void>{
   const card=await this.d.peer(home)
-  if(!card||card.publicKey!==key||!this.d.linked(home,key))throw Error('original recovery peer changed or is not linked')
+  if(!card||card.publicKey!==key||!this.d.linked(home,key))throw Error('original recovery peer changed, is not linked, or is reached through a relay only')
   if(caller){const cli=await this.d.cli(home,caller);if(!cli||cli.team!==caller||cli.publicKey!==cliKey||!this.d.linked(home,key))throw Error('original recovery CLI changed or is offline')}
  }
  async proposal(binding:RecoveryBinding){

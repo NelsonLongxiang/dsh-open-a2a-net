@@ -3,12 +3,12 @@
   "sourceCommit": "21a5119",
   "scope": "Committed source only; no deployment inference",
   "sources": {
-    "src/index.ts": "ac46976ac726971bb3c22dfc26f8c294e62f54f36f59cf9dc3eec8856561259b",
+    "src/index.ts": "61d984094f22e25c157219736f8532d1e0506273c98aa02c05aff85702f778a1",
     "src/faces/admin.ts": "c0e0b7d3fc36579e474c3a75fac717a0390762c4819685635446d8c1bccbe6b1",
     "src/canvas-store.ts": "7349ac48c7f5ca199a5113ae4304d2114f3d53fe5bdd72e61d7442526a6ac8a3",
-    "src/peer-store.ts": "71c914eaf00d18c37e694d3546cdc2a867a102af9eabfcf8e58340ea998ab62a",
+    "src/peer-store.ts": "c810b66135db2c618b7a9e7d0c43bbdbddb8982faf0e1ac236477cb6b3efcde2",
     "src/cli-deposit.ts": "1c20a7760f6440e564b11a38974239357f9b36d804774e79c0a3e04e258fb254",
-    "nexus-stage/src/workbench.ts": "cfa49bd189b2c4955278ad9ae9d887d34f45ef7e0b61bd9bd0ec52f13d517d71",
+    "nexus-stage/src/workbench.ts": "523235af859cc963808bdbc633df697ce9a9ecfa384903c0cb9011171a6d35df",
     "nexus-stage/src/federation.ts": "077c68417f38ea157d405a80322e4c08e94d97ce7ce7d76856cb32c63b96dae7",
     "nexus-stage/src/planning-relayout.ts": "7ce77ba2bc95fcbee62af752f22969b726511d8988133e74123a5e04a7a6a571",
     "nexus-stage/src/planning-search.ts": "d6f8b1a54ec36a047454163e6d32b43a124a1965fbbdda7d58fae34f37c2a7eb",
@@ -63,13 +63,13 @@
     {
       "page": "p1-arch",
       "cell": "b3",
-      "ref": "src/index.ts:4882",
+      "ref": "src/index.ts:4912",
       "expect": "function callerLinkedToThisHost(caller: string, callerUrl: string, callerCard: A2aPeerCard | undefined): boolean {"
     },
     {
       "page": "p1-arch",
       "cell": "b4",
-      "ref": "src/index.ts:2353",
+      "ref": "src/index.ts:2382",
       "expect": "function exposureDescription(description: string): string | undefined {"
     },
     {
@@ -105,7 +105,7 @@
     {
       "page": "p1-arch",
       "cell": "c1",
-      "ref": "src/index.ts:3112",
+      "ref": "src/index.ts:3141",
       "expect": "path: '/.well-known/agent-card.json',"
     },
     {
@@ -147,7 +147,7 @@
     {
       "page": "p1-arch",
       "cell": "c5",
-      "ref": "src/index.ts:5477",
+      "ref": "src/index.ts:5520",
       "expect": "path: '/__dsh_a2a/dispatch',"
     },
     {
@@ -183,7 +183,7 @@
     {
       "page": "p1-arch",
       "cell": "d6",
-      "ref": "src/index.ts:1292",
+      "ref": "src/index.ts:1321",
       "expect": "const idempotencyStore = new IdempotencyStore(join(home, 'a2a', 'idempotency.json'))"
     },
     {
@@ -225,7 +225,7 @@
     {
       "page": "p1-arch",
       "cell": "e3",
-      "ref": "src/index.ts:6859",
+      "ref": "src/index.ts:6911",
       "expect": "const callerNodeId = originAgentId"
     },
     {
@@ -267,31 +267,31 @@
     {
       "page": "p1-arch",
       "cell": "f1",
-      "ref": "src/index.ts:5997",
+      "ref": "src/index.ts:6049",
       "expect": "function memoizedCardFetch(): ZoneCardFetch {"
     },
     {
       "page": "p1-arch",
       "cell": "f2",
-      "ref": "src/index.ts:1643",
+      "ref": "src/index.ts:1672",
       "expect": "const wakeColdTeam = (team: string, skipId?: string, failed: ReadonlySet<string> = new Set()): ColdWake => {"
     },
     {
       "page": "p1-arch",
       "cell": "f3",
-      "ref": "src/index.ts:4431",
+      "ref": "src/index.ts:4461",
       "expect": "const result=await receiptOutbox.send(record.taskId)"
     },
     {
       "page": "p1-arch",
       "cell": "f3",
-      "ref": "src/index.ts:4441",
+      "ref": "src/index.ts:4471",
       "expect": "function armReceiptAutosend(target: Agent, taskId: string, callerTeam: string | undefined, deliveredText: string, steerFloor: number): void {"
     },
     {
       "page": "p1-arch",
       "cell": "f4",
-      "ref": "src/index.ts:1643",
+      "ref": "src/index.ts:1672",
       "expect": "const wakeColdTeam = (team: string, skipId?: string, failed: ReadonlySet<string> = new Set()): ColdWake => {"
     },
     {
@@ -303,7 +303,7 @@
     {
       "page": "p1-arch",
       "cell": "c6",
-      "ref": "src/index.ts:2968",
+      "ref": "src/index.ts:2997",
       "expect": "registerAdminFaces(webServer, {"
     },
     {

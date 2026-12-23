@@ -73,6 +73,8 @@ export interface SuperagentFaceDeps {
   readonly cardCache: Map<string, CardCacheEntry>
   readonly ownCanvasFingerprint: string
   readonly peerAdmissionLinkState: (peerUrl: string) => { link: 'linked' | 'stranger'; verified: boolean }
+  /** #1477: this host reaches that one through a relay only, which carries no work for a team's members. */
+  readonly relayedOnly: (peerUrl: string) => boolean
   readonly blobStore: BlobStore
   /** This host's own origin (for formatting file references staged via `/__dsh_a2a/superagent/decisions/file`). */
   readonly ownOrigin?: () => string
@@ -520,7 +522,7 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
                 if (found === undefined) { send(200, { ok: false, error: `no linked peer's signed card is the owner of ${team} (key fingerprint ${split.owner}) and advertises it` }); return }
                 // The link judgement reads the cached card: cache the verified one first, as the canvas member proof does.
                 cardCache.set(found.url, { at: Date.now(), card: found.card })
-                if (peerAdmissionLinkState(found.url).link !== 'linked') { send(200, { ok: false, error: 'the team host must be a linked peer' }); return }
+                if (peerAdmissionLinkState(found.url).link !== 'linked' || d.relayedOnly(found.url)) { send(200, { ok: false, error: 'the team host must be a linked peer this host reaches straight: a relay carries no work for a team\'s members' }); return }
                 send(200, sa.serveTeam({ url: new URL(found.url).origin, key: found.card.publicKey!, canvas: team }, members, id => joinedSessions.has(id) && archivedSessionFilter()?.(id) !== true, sessionPresetOf))
               })().catch(error => send(200, { ok: false, code: 'internal-error', error: String(error) }))
             } else if (fields.action === 'reevaluate') {
