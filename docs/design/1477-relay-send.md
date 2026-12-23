@@ -52,7 +52,7 @@ A 发往 B 的地址先在本机配对簿里找 B 的配对（同源、同挂载
 ## 6. 已知限制
 
 - A 的候选池要先找到 B。B 只能经 R 到达时，属主复核过 A 与 B 的配对、A 又持有到 B 的有效 sender 授权，B 的团队就进 A 的目录，名片经 R 读（`1477-relay-first-contact.md` §13 第 6 项）。
-- 经中继的是 `routeDirect` 和读 B 的名片（3b-5 第 6 片起，`fetchPeerCard`）。A 发往 B 的其他请求仍直连 B：属主对账后的请求恢复（先查结果，再重投 B 的 `/a2a/direct`，`src/request-recovery-runtime.ts`），回执外发箱在结果不明之后查 B 的结果（`queryOutcome`，遇到 B 回 replay 后的结果查询也是这一条），CLI 名片（`/a2a/cli/<handle>`），取文件（`a2a_file_fetch`），代读会话日志，替 B 的团队干活时的派活与交活，以及画布改动的通知（`/a2a/canvas-changed`）。B 只能经 R 到达时：
+- 经中继的是 `routeDirect` 和读 B 的名片（3b-5 第 6 片起，`fetchPeerCard`）。A 发往 B 的其他请求仍直连 B：属主对账后的请求恢复（先查结果，再重投 B 的 `/a2a/direct`，`src/request-recovery-runtime.ts`），回执外发箱在结果不明之后查 B 的结果（`queryOutcome`，遇到 B 回 replay 后的结果查询也是这一条），CLI 名片（`/a2a/cli/<handle>`），取文件（`a2a_file_fetch`），代读会话日志，替 B 的团队干活时的派活与交活，以及画布改动的通知（`/a2a/canvas-changed`）。B 只能经 R 到达时（属主把 B 的地址列进对端，就当能直连，不算在内）：
   - 请求恢复在准备时就拒，不留恢复记录：它随后要直连 B，只经 R 可达的主机在这里不算连通（`relayedOnly`）；
   - 团队的派活在登记时就拒，写明中继不带派活：A 的会话替 B 的团队干活（页面上的「服务」），B 的会话进 A 的超级助理团队的画布，B 的团队做 A 的子团队；
   - 画布改动的通知送不到，对方照自己的节奏重读名片；
