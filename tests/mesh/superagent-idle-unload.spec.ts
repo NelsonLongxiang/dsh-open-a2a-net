@@ -183,10 +183,14 @@ async function mount(extra: Partial<Config> = {}, opts: MountOptions = {}) {
   if (opts.noWakeFace !== true) ctx.provide('sessionController', {
     resolveAgent: (id: unknown) => {
       resumed.push(String(id))
+      // Asked without end, it would never let the case go on to its end.
+      if (resumed.length > 1_000) throw new Error('asked for it again and again')
       if (resetting.has(String(id))) throw new Error('it is being reset')
       return (async () => {
         const agent = all.find(a => String(a.id) === String(id))
         if (agent === undefined) return { error: { message: 'not this session' } }
+        // One that it has in its list it hands back as it is.
+        if (agents.map.has(String(id))) return { agent }
         if (broken.has(String(id))) return { error: { message: 'its log cannot be read' } }
         if (opts.holdWake === true) await wakeGate
         agents.map.set(String(id), agent)
@@ -412,6 +416,36 @@ describe('a member the host unloaded for being idle (#1488)', () => {
       await vi.waitFor(() => { expect(m.M.steered.filter(text => text.includes('看一下清单'))).toHaveLength(1) }, { timeout: 5_000 })
       expect(await m.owner('/__dsh_a2a/user/session/prompt', said)).toMatchObject({ ok: true, replayed: true })
       expect(m.M.steered.filter(text => text.includes('看一下清单'))).toHaveLength(1)
+    } finally { await m.dispose() }
+  }, 30_000)
+
+  it.each([
+    ['work of its team', async m => { await m.work() }, ASSIGNMENT],
+    ['what the owner says', async m => { expect(await m.owner('/__dsh_a2a/user/session/prompt', { id: M_ID, mode: 'queue', text: '看一下清单' })).toMatchObject({ ok: true }) }, '看一下清单'],
+  ] as ReadonlyArray<[string, (m: Awaited<ReturnType<typeof mount>>) => Promise<void>, string]>)('hears %s once while the host is just loading it itself, for a page that opened it, and the host goes on answering', async (_what, send, text) => {
+    // A node is written with the host's key only.
+    const m = await mount({ apiKey: 'the-host-key' })
+    try {
+      for (const action of ['create', 'bind']) expect(await m.owner('/__dsh_a2a/nodes', { action, name: 'chief', session: M_ID })).toMatchObject({ ok: true })
+      m.drop(m.M)
+      const parts: string[] = [], section = (one: { name: string }) => { parts.push(one.name); return () => {} }
+      Object.assign(m.M.ctx, { get: (service: string) => service === 'systemPrompt' ? { section, context: part, variable: part } : undefined })
+      // The host has it in its list before anybody is told, and another plugin, told first, takes its time over it.
+      let ready!: () => void
+      const first = new Promise<void>(resolve => { ready = resolve })
+      m.ctx.on('agent/created', async () => { await first; return undefined }, { prepend: true })
+      m.agents.map.set(M_ID, m.M)
+      const told = m.ctx.serial('agent/created', { agent: m.M as unknown as Agent, source: 'resume' } as never)
+      const hears = (): number => m.M.steered.filter(said => said.includes(text)).length
+      await send(m)
+      await vi.waitFor(() => { expect(hears()).toBe(1) }, { timeout: 5_000 })
+      expect(m.resumed).toEqual([M_ID])
+      ready()
+      await told
+      await wait(300)
+      expect([hears(), m.resumed]).toEqual([1, [M_ID]])
+      // What its node says is in its prompt, and stands there once.
+      expect(parts.sort()).toEqual(['a2a:node:core', 'a2a:node:mutable'])
     } finally { await m.dispose() }
   }, 30_000)
 
@@ -1094,7 +1128,7 @@ describe('any session that joined sleeps, and is woken by what comes for it (#99
     const sleep = async (): Promise<void> => {
       if (how === 'is not loaded') { m.drop(m.X); m.resumed.length = 0; return }
       for (const event of m.X.session.events as Array<{ time: number }>) event.time -= 2 * 3_600_000
-      m.agents.map.delete(X_ID)
+      m.drop(m.X)
       vi.useFakeTimers({ toFake: ['Date'], now: Date.now() - 2 * 3_600_000 })
       m.agents.map.set(X_ID, m.X)
       m.ctx.emit('agent/created', { agent: m.X as unknown as Agent })

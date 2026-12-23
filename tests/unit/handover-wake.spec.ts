@@ -17,19 +17,19 @@ function deferred(): { promise: Promise<unknown>; resolve: () => void; reject: (
 function harness(over: Partial<HandoverWakeDeps> = {}) {
   const calls = { materialize: [] as string[], woken: [] as string[], warn: [] as string[] }
   let clock = 1_000
-  const flights: Array<ReturnType<typeof deferred>> = []
+  const flights: Array<ReturnType<typeof deferred>> = [], up = new Set<string>()
   const deps: HandoverWakeDeps = {
     joined: () => true,
     archived: () => false,
-    live: () => false,
-    materialize: id => { calls.materialize.push(id); const flight = deferred(); flights.push(flight); return flight.promise },
+    live: id => up.has(id),
+    materialize: id => { calls.materialize.push(id); const flight = deferred(); flights.push(flight); return flight.promise.then(() => { up.add(id) }) },
     woken: id => { calls.woken.push(id) },
     warn: message => { calls.warn.push(message) },
     now: () => clock,
     retryAfterMs: 60_000,
     ...over,
   }
-  return { wake: createHandoverWake(deps), calls, flights, advance: (ms: number) => { clock += ms } }
+  return { wake: createHandoverWake(deps), calls, flights, up, advance: (ms: number) => { clock += ms } }
 }
 
 const settle = async (): Promise<void> => { await new Promise(resolve => setTimeout(resolve, 0)) }
@@ -50,8 +50,21 @@ describe('#1408 handover wake', () => {
     h.flights[0]!.resolve()
     await settle()
     expect(h.calls.woken).toEqual(['seat-1'])
+    expect(h.wake('seat-1')).toBe('live')
+    h.up.clear()
     expect(h.wake('seat-1')).toBe('started')
     expect(h.calls.materialize).toEqual(['seat-1', 'seat-1'])
+  })
+
+  it('a wake after which the seat is not running has failed: the team is not told to try again at once, and nor does the next one start before the quiet period is over', async () => {
+    const h = harness({ live: () => false })
+    expect(h.wake('seat-1')).toBe('started')
+    h.flights[0]!.resolve()
+    await settle()
+    expect(h.calls.woken).toEqual([])
+    expect(h.calls.warn.join('\n')).toContain('it is not running')
+    expect(h.wake('seat-1')).toBe('cooldown')
+    expect(h.calls.materialize).toEqual(['seat-1'])
   })
 
   it('waits out the quiet period after a failed wake, then tries again', async () => {
@@ -116,7 +129,7 @@ describe('#1502 what a failed handover wake leaves for the team\'s health', () =
     h.advance(60_001)
     expect(h.wake('woken')).toBe('started')
     h.flights[4]!.resolve()
-    live.add('live'); gone.add('unjoined'); archived.add('archived')
+    live.add('woken'); live.add('live'); gone.add('unjoined'); archived.add('archived')
     expect([h.wake('live'), h.wake('unjoined'), h.wake('archived')]).toEqual(['live', 'not-joined', 'archived'])
     await settle()
     for (const seat of seats) expect(h.wake.refused(seat)).toBeUndefined()
