@@ -105,7 +105,6 @@ export const ALLOWED_BINDINGS: readonly Allowed[] = [
   { file: 'src/index.ts', startsWith: "const urlOverride = config.originClaimUrl ?? ''", count: 1, reason: 'computes the boot value of ownCardUrl once; the hot-reload handler recomputes ownCardUrl when originClaimUrl changes' },
   { file: 'src/index.ts', startsWith: 'const weSeedThem = config.peers.some(', count: 2, reason: 'a boolean computed per call from the current peers' },
   { file: 'src/index.ts', startsWith: 'const peerUrl = config.peers.find(sameOrigin) ?? origin', count: 1, reason: 'computed per call inside intakeHostLinked' },
-  { file: 'src/index.ts', startsWith: "const bilateral = ourOrigin !== '' && config.peers.some(sameOrigin)", count: 1, reason: 'a boolean computed per call inside intakeHostLinked' },
 ]
 
 /** Check findings against an allowed list: what is not listed, and each entry whose count is not what its file has. Keyed by file AND text. */

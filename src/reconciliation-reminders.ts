@@ -151,11 +151,16 @@ export class ReconciliationReminders {
     }catch(error){const lastResult=error instanceof FollowupAcceptanceUnknown?'unknown' as const:'failed' as const;this.d.ledger.saveReminders(updates.map(u=>({...u,state:{...u.state,lastResult}})));throw error}
     this.d.ledger.saveReminders(updates.map(u=>({...u,state:{...u.state,deliveredCount:Math.min(Number.MAX_SAFE_INTEGER,u.state.deliveredCount+1),lastDeliveredAt:now,lastResult:'delivered' as const}})))
   }
+  /** A receipt on its first way out is not blocked. One whose attempt failed carries a code, and so does one gone or damaged. */
+  private onItsWay(taskId:string):boolean {
+    const receipt=this.d.ledger.receiptObservation(taskId).receiptRecovery
+    return receipt!==undefined&&receipt.code===undefined
+  }
   /** Once per answered debt, not an order to redo work, invent a receipt, rejoin, or retry a broken route. */
   private deliveryNotice(agent:ReminderAgent,rows:TaskRecord[]):void {
     const id=String(agent.id),now=this.now()
     if(!this.idle(agent)||this.throttled(id,now))return
-    const chosen=rows.filter(row=>{const prior=this.d.ledger.reminderState(row.taskId);return taskIdRefusal(row.taskId)===undefined&&(prior?.deliveryNoticeAt===undefined||this.untaken(agent,prior.deliveryNoticeId))&&(prior===undefined||prior.targetId===id)}).slice(0,8)
+    const chosen=rows.filter(row=>{const prior=this.d.ledger.reminderState(row.taskId);return taskIdRefusal(row.taskId)===undefined&&!this.onItsWay(row.taskId)&&(prior?.deliveryNoticeAt===undefined||this.untaken(agent,prior.deliveryNoticeId))&&(prior===undefined||prior.targetId===id)}).slice(0,8)
     if(!chosen.length)return
     const old=chosen.map(row=>({taskId:row.taskId,state:this.d.ledger.reminderState(row.taskId)})),at=this.d.ledger.reminderSessionAt(id)
     const next=chosen.map((row,index)=>({taskId:row.taskId,state:{...(old[index]!.state??{version:1 as const,targetId:id,attempts:0,deliveredCount:0,lastAttemptAt:now,nextAt:now+REMINDER_LONG_MS,requestId:'receipt-blocked:'+row.taskId,lastResult:'unknown' as const}),deliveryNoticeAt:now}}))

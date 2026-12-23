@@ -146,7 +146,7 @@ describe('#282 S1 request-recovery: the step matches what the journal really did
     expect(grantRefusalCode(Error('original attempt already has local admission evidence; reconcile it first'))).toBe('grant-admitted')
     expect(grantRefusalCode(Error('original payload already has local admission evidence; reconcile it first'))).toBe('grant-admitted')
     expect(grantRefusalCode(Error('request recovery capacity reached; maintenance required'))).toBe('grant-capacity')
-    expect(grantRefusalCode(Error('original recovery peer changed or is not linked'))).toBe('grant-unavailable')
+    expect(grantRefusalCode(Error('original recovery peer changed, is not linked, or is reached through a relay only'))).toBe('grant-unavailable')
     const admitted = await mount({ grant: async () => { throw Error('original attempt already has local admission evidence; reconcile it first') } })('POST', grantBody({}), h)
     expect(admitted).toMatchObject({ status: 409, body: { code: 'grant-admitted' } })
     for (const code of ['grant-final', 'grant-admitted', 'grant-capacity']) expect(requestRecoveryRefusalNext(code), code).not.toMatch(/grant again with the same proposal/)
