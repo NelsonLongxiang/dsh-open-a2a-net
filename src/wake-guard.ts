@@ -327,9 +327,12 @@ export class WakeCoordinator<T> {
     return this.inFlight.has(id)
   }
 
-  /** Whether its wake still waits in line behind another: nothing here is loading it yet. */
-  isQueued(id: string): boolean {
-    return this.queue.some(wake => wake.id === id)
+  /** The host loads it by itself while its wake waits in line: whoever asked has it now, and it takes no more memory. Returns that wake. */
+  arrived(id: string, runtime: T): Promise<T> | undefined {
+    const at = this.queue.findIndex(wake => wake.id === id)
+    if (at < 0 || this.deps.canStartQueued?.(id) === false) return undefined
+    this.queue.splice(at, 1)[0]!.resolve(runtime)
+    return this.inFlight.get(id)
   }
 
   /**
