@@ -128,14 +128,25 @@ Long forwarded work should use async `route` plus `inbox --wait --renew`, not ex
 
 Other connectivity options (not authority bypasses):
 
-1. **Make it a peer pair.** Open a tunnel or port-forward so A reaches C,
-   then do section 2 for A↔C. This is the simplest and keeps receipts
-   end-to-end.
-2. **Delegate through B.** Route the task to a session on B, the host both
-   sides reach, and have that session route on to C and report back. Each
-   hop is its own task with its own receipt: B's ledger owns the B→C leg.
-   Keep messages self-contained and use `async: true` per hop.
-3. **Names across zones.** `delegates` publishes signed name records, so a
+1. **Pair A and C through B (0.8.24).** B, the host both sides reach, passes
+   their requests and receipts on; sessions on A and C then use `a2a_route` as
+   if the hosts were linked. The three owners do it on the workbench's 主机 tab,
+   in the pairing panel:
+   - A and C are each paired with B, and all three turn 按配对公钥验签 on;
+   - B's owner approves the two under 给两台主机当中继;
+   - C's owner makes an invite; A's owner reads it, picks B as the route and
+     proposes; C's owner accepts, typing A's full fingerprint as read on A;
+   - each side adds the other's session to a team of its own (§2.4).
+
+   B does not relay CLI identities, file fetches, remote session logs, or work
+   for the members of a superagent team on the other host.
+2. **Make it a peer pair.** Open a tunnel or port-forward so A reaches C,
+   then do section 2 for A↔C.
+3. **Delegate through B.** Route the task to a session on B and have that
+   session route on to C and report back. Each hop is its own task with its own
+   receipt: B's ledger owns the B→C leg. Keep messages self-contained and use
+   `async: true` per hop.
+4. **Names across zones.** `delegates` publishes signed name records, so a
    name can resolve through other zones (≤5 hops, loops fail closed). That
    is name resolution, not message forwarding: the final delivery still
    goes straight to the resolved host, so that host must be reachable.

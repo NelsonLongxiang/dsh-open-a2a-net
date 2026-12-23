@@ -287,7 +287,8 @@ export function writeHomeA2a(home: string, changes: OwnerSettings, effective: Re
   const current = fs.exists(path) ? fs.read(path) : ''
   let seed: Record<string, unknown> = {}
   if (createsConfigBlock(current)) {
-    const lower = lowerLayerSeed(effective, defaults)
+    // What the plugin took since it started is newer than the configuration it started with.
+    const lower = lowerLayerSeed({ ...effective, ...WRITTEN_SINCE_BOOT.get(path) }, defaults)
     if (!lower.ok) return { ok: false, code: 'credentials', path, error: `the profile layer sets ${lower.blocked.join(', ')}: a new home-layer a2a config would hide it and credentials are not copied between layers; add the a2a config (with ${lower.blocked.join(', ')}) to ${path} first` }
     seed = lower.seed
   }
@@ -319,7 +320,12 @@ export function onHomeA2aWritten(home: string, listener: (overlay: Readonly<Reco
 
 const WRITTEN_SINCE_BOOT = new Map<string, Record<string, unknown>>()
 
-/** #817 R2: the a2a keys written to this home layer since boot (they take effect on restart), whoever wrote them. */
+/** The host brought the configuration as its files have it now: this takes the place of what was written before. */
+export function homeA2aBrought(home: string, settings: Readonly<Record<string, unknown>>): void {
+  WRITTEN_SINCE_BOOT.set(home.replace(/\/+$/, '') + '/cordis.patch.yml', { ...settings })
+}
+
+/** #817 R2: the a2a keys written to this home layer since the host last brought the configuration, whoever wrote them. */
 export function homeA2aWrittenSinceBoot(home: string): Readonly<Record<string, unknown>> {
   return { ...WRITTEN_SINCE_BOOT.get(home.replace(/\/+$/, '') + '/cordis.patch.yml') }
 }

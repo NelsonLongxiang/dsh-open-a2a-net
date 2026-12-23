@@ -84,8 +84,9 @@ export function runCli(args: string[], env: NodeJS.ProcessEnv, signal?: AbortSig
     const child = spawn(process.execPath, [CLI_PATH, ...args], { env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, ...(signal !== undefined ? { signal } : {}) })
     let stdout = '', stderr = ''
     const timer = setTimeout(() => child.kill('SIGTERM'), CLI_TIMEOUT_MS)
-    child.stdout.on('data', chunk => { stdout += String(chunk) })
-    child.stderr.on('data', chunk => { stderr += String(chunk) })
+    // Decoded by the stream: a character of several bytes may lie across two chunks.
+    child.stdout.setEncoding('utf8').on('data', chunk => { stdout += String(chunk) })
+    child.stderr.setEncoding('utf8').on('data', chunk => { stderr += String(chunk) })
     child.on('error', error => { clearTimeout(timer); reject(error) })
     child.on('close', code => {
       clearTimeout(timer)

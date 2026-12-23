@@ -47,8 +47,8 @@ import { fileURLToPath } from 'node:url'
 import { JoinedSessions, type JoinedReloadResult } from './joined-store.ts'
 import { createHandoverWake } from './handover-wake.ts'
 import { ExposureStore } from './exposure-store.ts'
-import { loadSeatNames, onHomeA2aWritten, writeHomeA2a } from './owner-settings.ts'
-import { createLiveNetConfig, forgetPeerEntries } from './live-net-config.ts'
+import { homeA2aBrought, loadSeatNames, onHomeA2aWritten, writeHomeA2a } from './owner-settings.ts'
+import { createLiveNetConfig, forgetPeerEntries, liveChange } from './live-net-config.ts'
 import { CLI_HANDLE_RE, CliDepositStore, markReturnedReceipt, remoteCliTarget, type ReceiptSettlement } from './cli-deposit.ts'
 import { WakeBlockedError, WakeCoordinator, canQueueBlockedWake, heapPressureWarning, isGlobalWakeBudgetBlock, readProcessSwapBytes, wakeRefusalText, type WakeBlockReason, type WakePath, type WakePriority } from './wake-guard.ts'
 import { archivedBySameReceipt, relayPair } from './task-ledger-rows.ts'
@@ -473,9 +473,9 @@ export function apply(ctx: Context, bootConfig: Config): void {
     const running = { peers: config.peers, originClaimUrl: config.originClaimUrl ?? '', originClaimAudiences: config.originClaimAudiences ?? [], originClaimByPeer: config.originClaimByPeer ?? {}, originClaimPinnedKeys: config.originClaimPinnedKeys === true }
     const view = effectiveNetView({ running, defaults: NET_KEY_DEFAULTS, home: readHomeBlock(existsSync(patchPath) ? readFileSync(patchPath, 'utf8') : '') })
     const unadmitted = verifiedUnadmitted.list()
-    return { ...view, pairing: pairingInventory({ peers: config.peers, originClaimByPeer: config.originClaimByPeer ?? {}, originClaimAudiences: config.originClaimAudiences ?? [], cards: [...cardCache.entries()].map(([url, entry]) => ({ url, card: entry.card, ...(entry.missAt !== undefined ? { miss: true } : {}) })), ownPublicKey: encodePublicKey(createPublicKey(nodePrivateKey)) }), pairedHosts: pairedHostsSummary(pairedPeersBook.list()), verifiedUnadmitted: unadmitted, pairedPinVerifiedInbound: pairedPinCounts.verified, pairedPinKeyConflict: pairedPinCounts.keyConflict, pairedPinRevokedRefused: pairedPinCounts.revokedRefused, findings: localFindings({ running, announce: config.announce === true, boundHost: webBoundHost, claimRejects: claimRejectsRecent, boundMisses: boundMissRecent, verifiedUnadmitted: unadmitted, pairedPinKeyConflict: pairedPinCounts.keyConflict }),
+    return { ...view, pairing: pairingInventory({ peers: config.peers, originClaimByPeer: config.originClaimByPeer ?? {}, originClaimAudiences: config.originClaimAudiences ?? [], cards: [...cardCache.entries()].map(([url, entry]) => ({ url, card: entry.card, ...(entry.missAt !== undefined ? { miss: true } : {}) })), ownPublicKey: encodePublicKey(createPublicKey(nodePrivateKey)) }), pairedHosts: pairedHostsSummary(pairedPeersBook.list()), verifiedUnadmitted: unadmitted, pairedPinVerifiedInbound: pairedPinCounts.verified, pairedPinKeyConflict: pairedPinCounts.keyConflict, pairedPinRevokedRefused: pairedPinCounts.revokedRefused, findings: localFindings({ running, announce: config.announce === true, boundHost: webBoundHost, claimRejects: claimRejectsRecent, boundMisses: openMisses(), verifiedUnadmitted: unadmitted, pairedPinKeyConflict: pairedPinCounts.keyConflict }),
       // #838 T1: a read-only fragment for what this host found about itself; never run here, never fed the peers' reject rows.
-      ...((fix => fix === undefined ? {} : { suggestion: fix })(suggestFixes({ running, boundMisses: boundMissRecent, hostId: `${config.team}@${ownCanvasFingerprint}` }))) }
+      ...((fix => fix === undefined ? {} : { suggestion: fix })(suggestFixes({ running, boundMisses: openMisses(), hostId: `${config.team}@${ownCanvasFingerprint}` }))) }
   }
   /** #838 A / S2d / #57 S3: ask one configured peer how it sees this host (POST /a2a/link-check, signed and body-bound). A 404 is uninformative on purpose; non-empty `you.audienceMisses` degrades a 200 to `status: 'degraded'`. */
   async function linkCheckPeer(peer: string, options?: { readonly bilateral?: boolean; readonly checkCli?: boolean; readonly withinMs?: number }): Promise<Record<string, unknown>> {
@@ -925,13 +925,14 @@ export function apply(ctx: Context, bootConfig: Config): void {
   /**
    * The self-read verdict for our own callerUrl (#1214): a message once a fetch found some OTHER
    * node's card there, undefined while unknown or when the card is ours. Set by readOwnPublishedCard().
+   * It says nothing about an address set since.
    */
-  let foreignCardMessage: string | undefined
+  let foreignCard: { readonly at: string; readonly message: string } | undefined
   /** When the last completed read finished; 0 means none yet. A verdict older than cardTtl/4 counts as unknown. */
   let ownCardReadAt = 0
   let ownCardReadInFlight: Promise<void> | undefined
   function foreignCardAtOwnUrl(): string | undefined {
-    return foreignCardMessage
+    return foreignCard?.at === ownCardUrl ? foreignCard.message : undefined
   }
   /**
    * #1214 review round 3: the door the operator uses to CONFIRM a fix must not answer with a
@@ -954,7 +955,8 @@ export function apply(ctx: Context, bootConfig: Config): void {
   async function readOwnPublishedCard(signal?: AbortSignal): Promise<void> {
     if (ownCardUrl === '') return
     if (signal?.aborted === true) return
-    const base = new URL(ownCardUrl)
+    const at = ownCardUrl
+    const base = new URL(at)
     base.pathname = `${base.pathname.replace(/\/+$/, '')}/.well-known/agent-card.json`
     base.search = ''; base.hash = ''
     try {
@@ -963,13 +965,13 @@ export function apply(ctx: Context, bootConfig: Config): void {
       // stubs global fetch — tests/wire/apply.spec.ts counts every fetch a directory sweep makes.
       const timeout = AbortSignal.timeout(5_000)
       const response = await fetchImpl(base.toString(), { method: 'GET', headers: {}, signal: signal === undefined ? timeout : AbortSignal.any([signal, timeout]) })
-      if (!response.ok) { foreignCardMessage = undefined; return }
+      if (!response.ok) { foreignCard = undefined; return }
       const served = verifyCard(JSON.parse(await response.text()), Date.now())
-      if (!served.ok) { foreignCardMessage = undefined; return }
+      if (!served.ok) { foreignCard = undefined; return }
       const ours = encodePublicKey(createPublicKey(nodePrivateKey))
-      foreignCardMessage = served.card.publicKey === ours ? undefined : originClaimForeignCard(ownCardUrl, served.card.session)
+      foreignCard = served.card.publicKey === ours ? undefined : { at, message: originClaimForeignCard(at, served.card.session) }
     } catch {
-      foreignCardMessage = undefined
+      foreignCard = undefined
     } finally {
       ownCardReadAt = Date.now()
     }
@@ -3009,7 +3011,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
           localSuperagentCanvas: (name: string) => superagentTeams?.all().some(team => team.a2aAddress !== undefined && team.settings.canvas === name) === true,
           peerCards: async () => (await freshCliHomeCards()).flatMap(row => row.card !== undefined ? [{ url: row.url, card: row.card, linked: row.linked }] : []) },
         admissionRecheck: (caller: string, handle: string, local: boolean, task?: string) => {
-          const verdict = recheckCallerAdmission(linkRecheckRecords, caller, handle, local)
+          const verdict = recheckCallerAdmission(linkRecheckRecords(), caller, handle, local)
           // Owner ruling 2026-11-14 (option B): a linked host's session that asked a superagent team still counts as linked.
           return verdict.ok || local ? verdict : superagentIntakeRecheck(caller, handle, task) ?? verdict
         },
@@ -3109,8 +3111,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
       // else the web server's own address.
       const bound = (webServer as { host?: '127.0.0.1' | '0.0.0.0' }).host
       const urlOverride = config.originClaimUrl ?? ''
-      const reachHost = urlOverride !== '' ? '' : bound === '0.0.0.0' && lanIp !== '' ? lanIp : '127.0.0.1'
-      ownCardUrlDefault = `http://${reachHost !== '' ? reachHost : '127.0.0.1'}:${String((webServer as { port: number }).port)}`
+      ownCardUrlDefault = `http://${bound === '0.0.0.0' && lanIp !== '' ? lanIp : '127.0.0.1'}:${String((webServer as { port: number }).port)}`
       ownCardUrl = urlOverride !== '' ? urlOverride : ownCardUrlDefault
       const cardCore = (): CardCore => ({
         name: config.agentName,
@@ -3435,7 +3436,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     },
     handleOf: id => `${config.team}/${id8(id)}`,
     localSessionOf: handle => localSessionOfHandle(handle),
-    relayedMember: ref => relayPaired().some(host => canvasOwnerFingerprint(host.publicKey) === splitQualifiedMember(ref)?.fingerprint && relayedOnly(host.baseUrl, host.publicKey)),
+    relayedMember: ref => relayPaired().some(host => canvasOwnerFingerprint(host.publicKey) === splitQualifiedMember(ref)?.fingerprint && straightUrl(host.publicKey) === undefined),
     onRolesChanged: () => { syncRoleTools() },
     ensureYglProject: name => { void ensureTeamYglProject(name, { logger }) },
     yglCapabilities,
@@ -3472,7 +3473,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
         if (splitQualifiedMember(ref) === undefined) return []
         const key = canvasStore.ownerKeyOf(ref)
         if (key === undefined || key === ownKey || memberProvenance(ref, key, ownKey) !== 'confirmed-remote') return []
-        const url = [...cardCache.entries()].find(([, entry]) => entry.card?.publicKey === key)?.[0]
+        const url = straightUrl(key) ?? [...cardCache.entries()].find(([, entry]) => entry.card?.publicKey === key)?.[0]
         return [{ ref, key, url: url !== undefined ? new URL(url).origin : '' }]
       })
       // superagent-root-team: a root's child teams are its workers too (kept apart from the canvas members).
@@ -4709,6 +4710,9 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     boundMissRecent.unshift({ ...row, count: row.count + 1, lastAt: Date.now() })
     boundMissRecent.length = Math.min(boundMissRecent.length, 16)
   }
+  /** The misses still to be mended: a caller of an address this host lists by now is taken. */
+  const openMisses = (): typeof boundMissRecent =>
+    boundMissRecent.filter(row => ![ownCardUrl, ...config.originClaimAudiences ?? []].some(url => originOf(url) === originOf(row.audience)))
   /**
    * Envelopes that were present but failed verification, by claimed caller, claimed URL and reason —
    * `bad-ts` is a sender clock off by more than ±5 min, `no-card`/`bad-sig` a key or reachability fault.
@@ -4736,9 +4740,10 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
   const signedDiscoveryPeers = new Map<string, { at: number; expiresAt: number; key: string; peers: readonly string[] }>()
   // #838 H: the home-layer writer calls this after every successful a2a write. Tightening must bite at once: a removed
   // peer, audience or per-peer claim URL loses the caches and derived state that would keep it alive; loosening needs none.
-  const stopHotNet = onHomeA2aWritten(home, overlay => {
+  const takeSettings = (overlay: Readonly<Record<string, unknown>>): void => {
     const diff = liveNet.reload(overlay, message => logger.warn(message))
     if (typeof overlay.teamScope === 'boolean') ownerTeamScope = overlay.teamScope
+    if (overlay.seatNames !== undefined) ownerSeatNames = loadSeatNames(overlay.seatNames as Config['seatNames'], reason => logger.warn(reason))
     if (diff.changed.length === 0) return
     // #1477 L8 A: pinned keys went off. The relayed tasks still open finish as they entered; list them for the owner.
     if (diff.changed.includes('originClaimPinnedKeys') && config.originClaimPinnedKeys !== true) {
@@ -4758,9 +4763,24 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       forgetPeerEntries(diff.removedPeers, cardCache, signedDiscoveryPeers)
     }
     if (diff.changed.includes('originClaimUrl') && ownCardUrl !== '') ownCardUrl = config.originClaimUrl !== '' ? config.originClaimUrl : ownCardUrlDefault
+    // What a peer showed this host under its old address says nothing about the new one: its card is read again when next needed.
+    if (diff.changed.includes('originClaimUrl') || diff.changed.includes('originClaimByPeer')) for (const [url, entry] of [...cardCache]) cardCache.set(url, { ...entry, at: 0 })
     logger.info(`a2a: network config hot-applied (${diff.changed.join(', ')})`)
-  })
+  }
+  const stopHotNet = onHomeA2aWritten(home, takeSettings)
   ctx.effect(() => () => { stopHotNet() }, 'a2a: hot network config')
+  // The host watches its settings files as well: about two seconds after a write it brings the plugin the new configuration
+  // and restarts it, unless the plugin takes the change itself. A restart drops the invites and the pairing proposals waiting
+  // here, and whatever is under way, so a change that applies at once is taken; any other still restarts the plugin.
+  // The restart is the last argument: cordis 4.0 passes (config, noSave, restart), 4.1 (config, restart).
+  // This start was given the settings as the files have them: what was brought or written before it, also while it was off, is in them.
+  homeA2aBrought(home, {})
+  ctx.effect(() => ctx.on('internal/update', (after: Config, ...rest: unknown[]) => {
+    const live = liveChange(bootConfig, after)
+    homeA2aBrought(home, live ?? {})
+    if (live === undefined) return (rest.at(-1) as () => void)()
+    takeSettings(live)
+  }), 'a2a: settings files')
   // #1477 C-min (3b-1b-ii): a paired host's claim is verified under the key the owner pinned at pairing, without fetching
   // its card (src/pinned-verify.ts). Off by default (O5 A); what the pinned path does not decide goes on to the online path.
   const pairedPinCounts = { verified: 0, keyConflict: 0, revokedRefused: 0 }
@@ -5012,14 +5032,14 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
    * for the bare handle too — the delivery-time records match a qualified reference only under the signer's key, which a
    * recheck does not carry.
    */
-  const linkRecheckRecords: AdmissionRecords = {
+  const linkRecheckRecords = (): AdmissionRecords => ({
     ...admissionRecords,
     canvasRemoteMembersOf: name => canvasStore.remoteMembersOf(name).flatMap(ref => {
       const qualified = splitQualifiedMember(ref)
       if (qualified === undefined) return [ref]
       return memberProvenance(ref, canvasStore.ownerKeyOf(ref), encodePublicKey(createPublicKey(nodePrivateKey))) === 'confirmed-remote' ? [ref, qualified.handle] : [ref]
     }),
-  }
+  })
 
   /** W1: the joined-face gate of the local dispatch candidate (see joinedFaceAdmission). */
   function joinedFaceAdmissionRefusal(callerSession: string | undefined, targetTeam?: string): string | undefined {
@@ -5085,12 +5105,17 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       sameOrigin(url) && entry.card?.publicKey === key && cardListsOwnClaim(entry.card.peers, ownClaimUrlsFor(peerUrl)))
   }
 
+  /** The address this host's owner listed for the host with this key: a team's work goes to it straight, and a pairing through a relay may hold another one. */
+  function straightUrl(key: string): string | undefined {
+    return config.peers.find(url => cardCache.get(url)?.card?.publicKey === key)
+  }
+
   /**
    * #1477: this host reaches the one at `url` through a relay only. That host is linked, but whatever dials it straight
    * afterwards refuses it at once: work for a superagent team's members and child teams, a CLI's home, request recovery.
    */
   function relayedOnly(url: string, key = cardCache.get(url)?.card?.publicKey): boolean {
-    return key !== undefined && relayPairedAs(url, key) && !seededBothWays(originOf(url), key)
+    return key !== undefined && relayPairedAs(url, key) && !config.peers.some(peer => originOf(peer) === originOf(url))
   }
 
   /**
@@ -5595,7 +5620,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     webBoundHost = (webServer as { host?: '127.0.0.1' | '0.0.0.0' }).host
     registerNetDoctorFaces(webServer, {
       ctx, controlRoute, verifyOriginClaim, peerKeyAdmits, keyPrecheck: peerKeyPrecheck, peerConfigured: configuredSeedCaller,
-      boundMisses: () => boundMissRecent, pinnedCliHomes: () => canvasStore.pinnedCliHomes(),
+      boundMisses: openMisses, pinnedCliHomes: () => canvasStore.pinnedCliHomes(),
       report: netDoctorReport,
       linkCheck: (peer, opts) => linkCheckPeer(peer, opts),
       relayedCheck: (caller, relay) => {

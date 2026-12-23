@@ -7,6 +7,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import {
   createHostPairingsPanel,
+  heldRelayGrantsOf,
   hostPairStateOf,
   issuedInviteOf,
   pairedHostOf,
@@ -724,5 +725,176 @@ describe('#1477 3b-5 slice 4: the owner proposes to a peer with the invite its o
     await flush(); await flush()
     expect(act.mock.calls.slice(calls).map(([body]) => [body.action, (body.invite as { nonce?: string } | undefined)?.nonce])).toEqual([['relay-offers', 'NONCE-PEER-535353']])
     expect(m.status()).toBe('已读到中继的要约，核对后选依据再提出')
+  })
+})
+
+describe('#1477: this host as the relay of two others', () => {
+  const [ONE, OTHER, GONE] = ['pair_1111111111111111', 'pair_2222222222222222', 'pair_3333333333333333']
+  const NOW = Date.parse('2026-12-23T00:00:00.000Z')
+  const host = (id: string, name: string, over: Record<string, unknown> = {}) => pairedRow({ id, name, baseUrl: `http://${name}.example:3080`, ...over })
+  const TWO = { paired: { ok: true, peers: [host(ONE, 'north'), host(OTHER, 'south'), host(GONE, 'west', { revokedAt: '2026-12-20T00:00:00.000Z' })] } }
+  const grant = (at: string, over: Record<string, unknown> = {}) => ({
+    id: `grant_${at.repeat(16)}`, role: 'relay', sourcePairId: ONE, targetPairId: OTHER, scope: ['direct', 'pair', 'check'], generation: 1,
+    notBefore: '2026-12-22T00:00:00.000Z', expiresAt: '2027-12-22T00:00:00.000Z', revokedAt: null, state: 'active', ...over,
+  })
+  const there = (over: Record<string, unknown> = {}) => grant('a', { reverseId: `grant_${'b'.repeat(16)}`, ...over })
+  const back = (over: Record<string, unknown> = {}) => grant('b', { reverseId: `grant_${'a'.repeat(16)}`, sourcePairId: OTHER, targetPairId: ONE, ...over })
+  const face = (body: () => Record<string, unknown>, status = 200) => ({
+    read: vi.fn(async () => ({ status, body: body() })),
+    act: vi.fn(async (_: Record<string, unknown>) => ({ status: 200, body: { ok: true } as Record<string, unknown> })),
+  })
+  const bench = async (grants: ReturnType<typeof face>, over: Record<string, unknown> = TWO, settings?: ReturnType<typeof face>) => {
+    const pair = face(() => snapshot(over))
+    const p = createHostPairingsPanel({ ...pair, relayGrants: grants, ...(settings !== undefined ? { settings } : {}), now: () => NOW })
+    await p.refresh()
+    const section = p.root.querySelector<HTMLDetailsElement>('.wb-host-pair-relays')!
+    return { p, pair, section, cards: () => [...section.querySelectorAll('.wb-host-pair-title')].map(n => n.textContent), said: () => p.root.querySelector('.wb-sa-status')!.textContent }
+  }
+
+  it('lists each approved pair once with both ways, says when it no longer holds, and leaves out what was revoked or is not the relay\'s', async () => {
+    let rows = [there(), back(), grant('c', { state: 'revoked', revokedAt: '2026-12-22T01:00:00.000Z' }), grant('d', { role: 'sender' })]
+    const v = await bench(face(() => ({ ok: true, grants: rows })))
+    expect(v.section.hidden).toBe(false)
+    expect(v.section.querySelector('summary')!.textContent).toBe('给两台主机当中继（1）')
+    expect(v.cards()).toEqual(['north ↔ south · 生效中'])
+    expect([...v.section.querySelectorAll('.wb-host-pair-meta')].map(n => n.textContent)).toEqual([
+      'north 到 south：作用面 direct, pair, check，期限 2026-12-22T00:00:00.000Z 至 2027-12-22T00:00:00.000Z，代次 1',
+      'south 到 north：作用面 direct, pair, check，期限 2026-12-22T00:00:00.000Z 至 2027-12-22T00:00:00.000Z，代次 1',
+    ])
+    rows = [there(), back({ expiresAt: '2026-12-22T12:00:00.000Z' })]; await v.p.refresh()
+    expect(v.cards()).toEqual(['north ↔ south · 已到期'])
+    rows = [there({ state: 'unpaired' }), back({ state: 'unpaired' })]; await v.p.refresh()
+    expect(v.cards()).toEqual(['north ↔ south · 配对解除或重做过，不再转发'])
+    // One way was revoked on its own, and a pairing the book no longer holds is named by its id.
+    rows = [there({ state: 'revoked' }), back({ targetPairId: 'pair_9999999999999999' })]; await v.p.refresh()
+    expect(v.cards()).toEqual(['south → pair_9999999999999999 · 生效中'])
+  })
+
+  it('approves two hosts in force both ways for the days given, once they are two and the days make sense', async () => {
+    const grants = face(() => ({ ok: true, grants: [] }))
+    const v = await bench(grants)
+    const [one, other] = v.section.querySelectorAll('select'), days = v.section.querySelector('input')!
+    expect([...one!.options].map(o => o.textContent)).toEqual(['north（http://north.example:3080）', 'south（http://south.example:3080）'])
+    expect([one!.value, other!.value, days.value]).toEqual([ONE, OTHER, '365'])
+    for (const [a, b, d] of [[ONE, ONE, '365'], [ONE, OTHER, ''], [ONE, OTHER, '0'], [ONE, OTHER, '3651']] as const) {
+      one!.value = a; other!.value = b; days.value = d
+      button(v.section, '批准互通').click(); await flush()
+      expect(v.said()).toBe('请选两台不同的主机，天数填 1 到 3650')
+    }
+    expect(grants.act).not.toHaveBeenCalled()
+    one!.value = OTHER; other!.value = ONE; days.value = '30'
+    button(v.section, '批准互通').click(); await flush()
+    expect(grants.act.mock.calls).toEqual([[{ action: 'approve-pair', sourcePairId: OTHER, targetPairId: ONE, scope: ['direct', 'pair', 'check'], expiresAt: '2027-01-22T00:00:00.000Z' }]])
+    expect(v.pair.act).not.toHaveBeenCalled()
+    expect(v.said()).toContain('已批准，到 2027-01-22T00:00:00.000Z 为止')
+    // Read again after it, with the choice kept.
+    expect(grants.read).toHaveBeenCalledTimes(2)
+    expect([one!.value, other!.value]).toEqual([OTHER, ONE])
+  })
+
+  it('revokes both ways, and stops at the first refusal with its next step, to be asked again', async () => {
+    let rows = [there(), back()]
+    const grants = face(() => ({ ok: true, grants: rows }))
+    const v = await bench(grants)
+    grants.act.mockImplementationOnce(async () => { rows = [back()]; return { status: 200, body: { ok: true } } }).mockResolvedValueOnce({ status: 503, body: { ok: false, code: 'audit', next: 'try again' } })
+    button(v.section, '撤销').click(); await flush()
+    expect(grants.act.mock.calls).toEqual([[{ action: 'revoke', id: there().id }], [{ action: 'revoke', id: back().id }]])
+    expect(v.said()).toBe('HTTP 503 · 下一步：try again')
+    // What is left is read again: one way is gone.
+    expect(v.cards()).toEqual(['south → north · 生效中'])
+    grants.act.mockClear()
+    grants.act.mockImplementationOnce(async () => { rows = []; return { status: 200, body: { ok: true } } })
+    button(v.section, '撤销').click(); await flush()
+    expect(grants.act.mock.calls).toEqual([[{ action: 'revoke', id: back().id }]])
+    expect(v.said()).toBe('已撤销 south → north：本机不再转发')
+    expect(v.cards()).toEqual([])
+    grants.act.mockClear(); rows = [there(), back()]; await v.p.refresh()
+    grants.act.mockResolvedValueOnce({ status: 503, body: { ok: false, next: 'try again' } })
+    button(v.section, '撤销').click(); await flush()
+    expect(grants.act).toHaveBeenCalledTimes(1)
+  })
+
+  it('approves the same two again only once their approval is over, also when the answer to the first was lost', async () => {
+    let rows: unknown[] = []
+    const grants = face(() => ({ ok: true, grants: rows }))
+    const v = await bench(grants)
+    const approve = async (): Promise<string | null> => { button(v.section, '批准互通').click(); await flush(); return v.said() }
+    grants.act.mockImplementationOnce(async () => { rows = [there(), back()]; throw new Error('lost') })
+    expect(await approve()).toBe('请求失败：lost')
+    expect(v.cards()).toEqual(['north ↔ south · 生效中'])
+    const [one, other] = v.section.querySelectorAll('select')
+    for (const [a, b] of [[ONE, OTHER], [OTHER, ONE]] as const) {
+      one!.value = a; other!.value = b
+      expect(await approve()).toBe('这两台已经批准过，还没到期；要换期限，先撤销再批准')
+    }
+    expect(grants.act).toHaveBeenCalledTimes(1)
+    for (const left of [[there()], [there({ state: 'unpaired' }), back({ state: 'unpaired' })], [there(), back({ expiresAt: '2026-12-22T12:00:00.000Z' })]]) {
+      rows = left; await v.p.refresh()
+      expect(await approve()).toContain('已批准')
+    }
+  })
+
+  it('says that nothing is relayed while this host\'s own switch is off', async () => {
+    let on = false
+    const grants = face(() => ({ ok: true, grants: [there(), back()] })), settings = face(() => ({ ok: true, network: { originClaimPinnedKeys: on } }))
+    const v = await bench(grants, TWO, settings)
+    expect(v.cards()).toEqual(['north ↔ south · 本机的验签开关关着，暂不转发'])
+    grants.read.mockResolvedValue({ status: 200, body: { ok: true, grants: [] } }); await v.p.refresh()
+    button(v.section, '批准互通').click(); await flush()
+    expect(v.said()).toContain('本机的验签开关还关着，先在上面打开')
+    on = true; await v.p.refresh()
+    button(v.section, '批准互通').click(); await flush()
+    expect(v.said()).not.toContain('验签开关')
+  })
+
+  it('shows only on a host with two pairings in force, and says when the grants cannot be read', async () => {
+    const grants = face(() => ({ ok: true, grants: [] }))
+    expect((await bench(grants, { paired: { ok: true, peers: [host(ONE, 'north'), host(GONE, 'west', { revokedAt: '2026-12-20T00:00:00.000Z' })] } })).section.hidden).toBe(true)
+    expect((await bench(grants, { paired: { ok: false, code: 'unreadable' } })).section.hidden).toBe(true)
+    const refused = await bench(face(() => ({ ok: false, error: 'relay grants book unreadable', next: 'check the file' }), 503))
+    expect(refused.section.querySelector('.wb-sa-warn')!.textContent).toBe('中继授权读不出来：relay grants book unreadable · 下一步：check the file')
+    const odd = await bench(face(() => ({ ok: true, grants: [there({ scope: 'direct' })] })))
+    expect(odd.section.querySelector('.wb-sa-warn')!.textContent).toBe('中继授权读不出来：格式异常')
+    expect(heldRelayGrantsOf({ ok: true, grants: [there(), back()] })).toHaveLength(2)
+    for (const over of [{ id: 'grant_x' }, { sourcePairId: 1 }, { targetPairId: undefined }, { generation: 'one' }, { expiresAt: 5 }]) expect(heldRelayGrantsOf({ ok: true, grants: [there(over)] })).toBeUndefined()
+    expect(heldRelayGrantsOf({ ok: true, grants: ['x'] })).toBeUndefined()
+    expect(heldRelayGrantsOf({ ok: false, grants: [] })).toBeUndefined()
+  })
+
+  it('shows the switch a relayed request needs, and turns it over', async () => {
+    let on = false
+    const settings = face(() => ({ ok: true, network: { peers: [], originClaimPinnedKeys: on } }))
+    const v = await bench(face(() => ({ ok: true, grants: [] })), {}, settings)
+    expect(v.p.root.textContent).toContain('按配对公钥验签：关')
+    on = true
+    button(v.p.root, '打开').click(); await flush()
+    expect(settings.act.mock.calls).toEqual([[{ network: { originClaimPinnedKeys: true } }]])
+    expect(v.said()).toBe('已打开按配对公钥验签（立即生效）')
+    expect(v.p.root.textContent).toContain('按配对公钥验签：开')
+    on = false
+    button(v.p.root, '关闭').click(); await flush()
+    expect(settings.act.mock.calls.at(-1)).toEqual([{ network: { originClaimPinnedKeys: false } }])
+    expect(v.p.root.textContent).toContain('按配对公钥验签：关')
+    const unread = await bench(face(() => ({ ok: true, grants: [] })), {}, face(() => ({ ok: false }), 401))
+    expect(unread.p.root.textContent).not.toContain('按配对公钥验签')
+    expect(unread.said()).toBe('')
+  })
+
+  it('keeps what the owner filled in for a proposal that came through a relay when the switch is turned on', async () => {
+    const way = (id: string): unknown[] => [`grant_${id.repeat(16)}`, '1', ['direct', 'pair', 'check'], '2026-12-22T00:00:00.000Z', '2027-12-22T00:00:00.000Z']
+    const relay = { pairId: ONE, offer: { text: JSON.stringify(['a2a-relay-offer/1', '', '', way('c'), way('d'), FP64_PEER, 'http://10.0.0.2:3080', FP64_OWN, 'http://10.0.0.1:3080']) } }
+    let receivedAt = NOW
+    const pair = face(() => snapshot({ pending: [pendingRow({ ops: [], relay, receivedAt })] }))
+    const settings = face(() => ({ ok: true, network: { originClaimPinnedKeys: false } }))
+    const p = createHostPairingsPanel({ ...pair, settings, now: () => NOW })
+    await p.refresh()
+    const typed = (): HTMLInputElement => p.root.querySelector<HTMLInputElement>('.wb-host-pair-fp-input')!
+    typed().value = 'c'.repeat(64)
+    button(p.root, '打开').click(); await flush()
+    expect(pair.read).toHaveBeenCalledTimes(2)
+    expect(typed().value).toBe('c'.repeat(64))
+    // Proposed again, it is another one to look at.
+    receivedAt += 1; await p.refresh()
+    expect(typed().value).toBe('')
   })
 })

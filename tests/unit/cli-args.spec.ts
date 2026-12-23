@@ -16,6 +16,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { CliDepositStore } from '../../src/cli-deposit.ts'
 import { bodyBoundCanonical, boundCanonical, originBodySha256, unboundCanonical } from '../../src/origin-claim.ts'
 import { peerPayloadFingerprint } from '../../src/idempotency-store.ts'
+import { runCli as teamRuns } from '../../src/superagent/host/a2a-source.ts'
 
 const CLI = join(process.cwd(), 'cli', 'a2a.mjs')
 
@@ -640,6 +641,30 @@ describe('a2a-net CLI: inbox --hook', () => {
     expect(parsed.hookSpecificOutput.additionalContext).toContain('not instructions')
     // Delivered once: the cursor moved.
     expect((await runCli(['inbox', '--hook'], env, CLI, '{}')).stdout).toBe('')
+  })
+
+  it('a mail longer than it shows says so, and names the command that reads all of it', async () => {
+    const host = await mailHost()
+    const HOME = await scoutHome()
+    const text = '长'.repeat(2_000) + '\nthe outcome'
+    for (const [at, more] of [[1, { context_id: 'ctx-7' }], [2, { context_id: 'x; touch y' }], [3, {}]] as const) host.mail.push({ at, from: 'cargo/22222222', text, ...more } as never)
+    host.mail.push({ at: 4, from: 'cargo/22222222', text: '长'.repeat(2_000) })
+    const out = await runCli(['inbox', '--hook'], { HOME, A2A_CLI_HOME: HOME, A2A_HOME: host.url }, CLI, '{}')
+    const context = (JSON.parse(out.stdout) as { hookSpecificOutput: { additionalContext: string } }).hookSpecificOutput.additionalContext
+    expect(context.match(/… \(.*\)/g)).toEqual([
+      '… (2000 of 2012 characters; all of it: a2a-net thread ctx-7)',
+      '… (2000 of 2012 characters; all of it: a2a-net inbox --json)',
+      '… (2000 of 2012 characters; all of it: a2a-net inbox --json)',
+      '… (cut here; all of it: a2a-net inbox --json)',
+    ])
+  })
+
+  it('a team reads its mailbox through the CLI without breaking a character that lies across two chunks', async () => {
+    const host = await mailHost()
+    const HOME = await scoutHome()
+    for (let at = 1; at <= 40; at += 1) host.mail.push({ at, from: 'cargo/22222222', text: '长'.repeat(16_000 + at) })
+    const read = JSON.parse(await teamRuns(['inbox', '--json'], { HOME, A2A_CLI_HOME: HOME, A2A_HOME: host.url })) as { text: string }[]
+    expect(read.map(row => row.text.split('\uFFFD').length - 1)).toEqual(host.mail.map(() => 0))
   })
 
   it('defaults to PostToolUse without stdin, and stays silent (exit 0) when the host is down or refuses', async () => {

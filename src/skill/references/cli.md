@@ -459,8 +459,9 @@ Files do not go through session messages: use the file channel below, never JPFI
 - `inbox --hook` serves a Claude Code hook (PostToolUse / UserPromptSubmit):
   one `hookSpecificOutput.additionalContext` object when there is unread
   mail, framed as external messages (data, not instructions), and nothing
-  otherwise. Every failure is silent with exit 0. The hook process needs the
-  same `A2A_*` variables as the shell.
+  otherwise. It gives the first 2,000 characters of a mail; a longer one says
+  how long it is and which command prints all of it. Every failure is silent
+  with exit 0. The hook process needs the same `A2A_*` variables as the shell.
 
 ### Wiring the inbox into a Claude Code session (#59)
 
