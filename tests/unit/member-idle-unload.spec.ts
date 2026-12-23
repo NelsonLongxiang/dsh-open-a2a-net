@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import {
-  IDLE_UNLOAD_RELEASE_TIMEOUT_MS, collectIdleUnloadMembers, findLifecycleDispose, idleUnloadEnabled,
+  IDLE_UNLOAD_RELEASE_TIMEOUT_MS, collectIdleUnloadMembers, dropSessionsRead, findLifecycleDispose, idleUnloadEnabled,
   lastActivityMs, releaseIdleRuntime, releaseMemberRuntime, deliverToMember, resumeReleasedMember, runIdleUnloadSweep,
   unloadBlockers, type IdleUnloadCollectDeps, type IdleUnloadMember,
 } from '../../src/superagent/host/member-idle-unload.ts'
@@ -140,6 +140,18 @@ describe('member idle unload', () => {
     fiber._disposables = [stuck, scope]
     const refused = await releaseIdleRuntime(ctx, { effect, original }, 's1')
     expect(refused).toEqual({ ok: false, reason: 'still-resident' })
+  })
+
+  it('lets go of the logs the host keeps of sessions it read, except of one that is loaded or just being read', () => {
+    const host = (services: Record<string, unknown>) => ({ get: (name: string) => services[name] })
+    const memo = new Map<string, unknown>([['asleep', {}], ['loaded', {}], ['odd', undefined]])
+    const cache = new Map<string, unknown>([['asleep', { refs: 0 }], ['loaded', { refs: 0 }], ['being-read', { refs: 1 }]])
+    expect(dropSessionsRead(host({ sessionPersistence: { coldLogMemo: memo }, sessionQuery: { _observations: { cache } } }), id => id === 'loaded')).toEqual(['asleep', 'odd', 'asleep'])
+    expect([[...memo.keys()], [...cache.keys()]]).toEqual([['loaded'], ['loaded', 'being-read']])
+    // A host that keeps them some other way is left alone.
+    for (const services of [{}, { sessionPersistence: {}, sessionQuery: {} }, { sessionPersistence: { coldLogMemo: 'none' }, sessionQuery: { _observations: { cache: ['asleep'] } } }]) {
+      expect(dropSessionsRead(host(services), () => false)).toEqual([])
+    }
   })
 
   it('unloads every member that is due in one sweep, each once, and reads them all again before each', async () => {

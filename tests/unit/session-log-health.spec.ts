@@ -83,9 +83,9 @@ describe('#990 session-log-health pure evaluation & alerts', () => {
     expect(snap.reading.rssMiB).toBe(1500)
     expect(snap.reading.heapUsedMiB).toBe(900)
     expect(snap.reading.top.map(e => e.id)).toEqual(['sess-cold-b', 'sess-cold-a', 'sess-loaded-big'])
-    expect(snap.sizeOf('sess-loaded-big')?.estimatedHeapMinMiB).toBe(Math.round(64 * 5.7))
-    expect(snap.sizeOf('sess-loaded-big')?.estimatedHeapMaxMiB).toBe(Math.round(64 * 8))
-    expect(snap.sizeOf('sess-loaded-big')?.estimatedHeapMiB).toBe(Math.round(64 * 8))
+    expect(snap.sizeOf('sess-loaded-big')?.estimatedHeapMinMiB).toBe(64 * 5)
+    expect(snap.sizeOf('sess-loaded-big')?.estimatedHeapMaxMiB).toBe(64 * 20)
+    expect(snap.sizeOf('sess-loaded-big')?.estimatedHeapMiB).toBe(64 * 20)
   })
 
   it('catches .88-profile multi-session accumulation via session-log-total-oversized even when no single session reaches 50 MiB', () => {
@@ -106,8 +106,8 @@ describe('#990 session-log-health pure evaluation & alerts', () => {
 
     expect(snap.reading.oversizedCount).toBe(0)
     expect(snap.reading.loadedLogMiB).toBeCloseTo(146.8, 1)
-    expect(snap.reading.loadedEstimatedHeapMinMiB).toBe(Math.round(146.8 * 5.7))
-    expect(snap.reading.loadedEstimatedHeapMaxMiB).toBe(Math.round(146.8 * 8))
+    expect(snap.reading.loadedEstimatedHeapMinMiB).toBe(Math.round(146.8 * 5))
+    expect(snap.reading.loadedEstimatedHeapMaxMiB).toBe(Math.round(146.8 * 20))
     expect(snap.reading.totalOversized).toBe(true)
 
     const { problems } = sessionLogHealthProblems({
@@ -124,7 +124,7 @@ describe('#990 session-log-health pure evaluation & alerts', () => {
 
     expect(problems.map(p => p.code)).toEqual(['session-log-total-oversized'])
     expect(problemKey(problems[0]!)).toBe('session-log-total-oversized')
-    expect(problemText(problems[0]!)).toContain('5.7×–8×')
+    expect(problemText(problems[0]!)).toContain('5×–20×')
     expect(problemText(problems[0]!)).toContain('f94b3039:41.7MiB')
   })
 

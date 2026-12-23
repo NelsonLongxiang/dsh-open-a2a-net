@@ -50,7 +50,7 @@ import { ExposureStore } from './exposure-store.ts'
 import { homeA2aBrought, loadSeatNames, onHomeA2aWritten, writeHomeA2a } from './owner-settings.ts'
 import { createLiveNetConfig, forgetPeerEntries, liveChange } from './live-net-config.ts'
 import { CLI_HANDLE_RE, CliDepositStore, markReturnedReceipt, remoteCliTarget, type ReceiptSettlement } from './cli-deposit.ts'
-import { WakeBlockedError, WakeCoordinator, heapPressureWarning, readProcessSwapBytes, wakeRefusalText, type WakeBlockReason } from './wake-guard.ts'
+import { WakeBlockedError, WakeCoordinator, collectGarbage, estimateWakeHeapExpansionBytes, heapPressureWarning, readProcessSwapBytes, wakeRefusalText, type WakeBlockReason } from './wake-guard.ts'
 import { archivedBySameReceipt, relayPair } from './task-ledger-rows.ts'
 import { relayedCheckOutcome, relayedResultOf, relayPairedHosts, relayResultAttempt, relayRouteFor } from './relay-send.ts'
 import { relayCardPinned } from './faces/relay-contact.ts'
@@ -170,7 +170,7 @@ import { hostDiffWiring } from './superagent/host/builder-diff-state.ts'
 import { BuilderRegistry } from './superagent/host/builder-registry.ts'; import { BLUEPRINT_REVIEW_TTL_MS, BuilderRequestStore, buildBlueprintView, delegateRequestIdFrom } from './superagent/host/builder-requests.ts'; import { BlueprintCardLedger, BlueprintCards } from './superagent/host/blueprint-card.ts'
 import { formatBlueprintCardState } from './superagent/host/blueprint-audit.ts'; import { readSeatStatus, lastTurnReason, seatQueuesOf } from './user-sessions.ts'
 import { collectMemberSessionResetReading, createCachedMemberSessionResetReader, INPLACE_RESET_PACKAGE, INPLACE_RESET_SERVICE, MEMBER_SESSION_RESET_SWEEP_INTERVAL_MS, MemberSessionResetRunner } from './superagent/host/member-session-reset.ts'
-import { collectIdleUnloadMembers, deliverToMember, IDLE_UNLOAD_RELEASE_TIMEOUT_MS, IDLE_UNLOAD_RESUME_TIMEOUT_MS, IDLE_UNLOAD_SWEEP_INTERVAL_MS,
+import { collectIdleUnloadMembers, deliverToMember, dropSessionsRead, IDLE_UNLOAD_RELEASE_TIMEOUT_MS, IDLE_UNLOAD_RESUME_TIMEOUT_MS, IDLE_UNLOAD_SETTLE_MS, IDLE_UNLOAD_SWEEP_INTERVAL_MS,
   releaseMemberRuntime, resumeReleasedMember, idleUnloadEnabled, releaseIdleRuntime, runIdleUnloadSweep, storedSessions, OPEN_IN_PAGE_MS, type Asleep, type SessionTitle } from './superagent/host/member-idle-unload.ts'
 import { symbols as cordisSymbols } from '@deepseek-ai/cordis'
 import { logFile } from './log-file.ts'
@@ -1560,7 +1560,26 @@ export function apply(ctx: Context, bootConfig: Config): void {
       return live === undefined ? materialize(id) : Promise.resolve(live)
     },
     canStartQueued: id => archivedSessionFilter()?.(id) !== true,
+    giveBack: share => giveBack(share),
   })
+  /** About what the sessions took that went from memory since it was last given back, and when the last of them ended. */
+  let letGo = 0, endedAt = 0
+  /** Counts these, which just ended, and what the host kept of others it only read: it lets go of that. */
+  const went = (...ended: readonly string[]): void => {
+    const loaded = (id: string): boolean => !ended.includes(id) && (liveRoots.has(id) || wakeCoordinator.hasInFlight(id))
+    for (const id of new Set([...ended, ...dropSessionsRead(ctx, loaded)])) letGo += estimateWakeHeapExpansionBytes(sessionLogSizeBytes(id))
+    if (ended.length > 0) endedAt = Date.now()
+  }
+  /** Gives their memory back when it is likely to be this share of the heap in use: the host stands still for what stays. Says how much that was. */
+  const giveBack = (share: number): number => {
+    went()
+    const { heapUsed } = readWakeMemorySample()
+    if (letGo < heapUsed * share) return 0
+    // One that ended just now the host still holds, for what it does then: it counts on.
+    if (Date.now() - endedAt > IDLE_UNLOAD_SETTLE_MS / 2) letGo = 0
+    collectGarbage()
+    return heapUsed - readWakeMemorySample().heapUsed
+  }
   ctx.effect(() => () => { wakeCoordinator.dispose() }, 'a2a: wake coordinator')
   ctx.effect(() => {
     const sample = () => {
@@ -1575,12 +1594,11 @@ export function apply(ctx: Context, bootConfig: Config): void {
   }, 'a2a: periodic V8 heap pressure warning')
   // One the host is just loading itself is handed back at once, while its `agent/created` may still be with another listener:
   // whoever woke it has to find it here, or would wake it again, and again, and nothing else would get a turn.
-  const materializeOnce = (id: string): Promise<Agent> | undefined => wakeCoordinator.enqueue(id)?.then(agent => {
-    takeUp(agent)
-    // What it was woken for goes to it first; then its team may hold work for it.
-    ctx.timer.timeout(() => { superagentTeams?.resumeHeld() }, 0)
-    return agent
-  })
+  const materializeOnce = (id: string): Promise<Agent> | undefined => {
+    // What it was woken for goes to it first; then its team may hold work for it, or for the next one when it could not be loaded.
+    const over = (): void => { ctx.timer.timeout(() => { superagentTeams?.resumeHeld() }, 0) }
+    return wakeCoordinator.enqueue(id)?.then(agent => { takeUp(agent); over(); return agent }, (error: unknown) => { over(); throw error })
+  }
   // #990: 30s-cached read-only session log size & RSS health snapshot (`statSync` metadata only, never reads log bodies).
   const readSessionLogHealth = createCachedSessionLogHealthReader(() => {
     const mem = process.memoryUsage()
@@ -2420,7 +2438,8 @@ export function apply(ctx: Context, bootConfig: Config): void {
   function takeUp(agent: Agent): void {
     const id = String(agent.id), agents = ctx.get('agents')
     // #291: hosts without roots() (0.2.2-rc) resolve top-level via list()+delegation depth; never throws.
-    if (!config.sessionNodes || liveRoots.get(id) === agent || agents === undefined || !liveRootAgents(agents).some(root => root.id === agent.id)) return
+    // The plugin was unloaded or started anew while the host was loading it: whoever came after this one takes it up.
+    if (wakeCoordinator.disposed || !config.sessionNodes || liveRoots.get(id) === agent || agents === undefined || !liveRootAgents(agents).some(root => root.id === agent.id)) return
     liveRoots.set(id, agent)
     loadedAt.set(agent, Date.now())
     idleReleased.delete(id)
@@ -2454,6 +2473,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
       // Disposal unmounts the runtime node; the persisted intent stays for
       // the remount above (leave is the only intent remover).
       sessionNodes.delete(String(agent.id))
+      went(String(agent.id))
     })
     for (const agent of liveRootAgents(ctx.get('agents'))) {
       liveRoots.set(String(agent.id), agent)
@@ -2607,7 +2627,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
       } catch { return () => undefined }
     }
     const runIdleUnloadOnce = async (): Promise<void> => {
-      await runIdleUnloadSweep({
+      const { unloaded } = await runIdleUnloadSweep({
         enabled: () => idleUnloadEnabled(config.superagentIdleUnload),
         thresholdMs: (config.superagentIdleUnloadMinutes ?? 15) * 60_000,
         releaseTimeoutMs: IDLE_UNLOAD_RELEASE_TIMEOUT_MS,
@@ -2640,7 +2660,8 @@ export function apply(ctx: Context, bootConfig: Config): void {
           const member = memberResetLiveSessionOf(id) as Agent | undefined
           const shown = member === undefined ? {} : {
             name: nodeMetadataOf(member).name, workspace: nodeMetadataOf(member).workspace, preset: sessionPresetOf(id), title: titleOf(id), tools: toolsOf(member),
-            recent: projectRecentTranscriptEvents(sessionEventsOf(member), { maxTurns: OBSERVER_CONTEXT_TURNS_MAX }), stopReason: lastTurnReason(sessionEventsOf(member)),
+            // Its team's observer reads them; for any other session they would only take memory.
+            recent: superagentTeams?.ofSession(id) === undefined ? undefined : projectRecentTranscriptEvents(sessionEventsOf(member), { maxTurns: OBSERVER_CONTEXT_TURNS_MAX }), stopReason: lastTurnReason(sessionEventsOf(member)),
           }
           // The host takes the session's row off the open pages with its runtime. A sleeping member is one the owner still
           // opens and writes to, so the last row the host sent for it goes back.
@@ -2667,6 +2688,9 @@ export function apply(ctx: Context, bootConfig: Config): void {
         },
         log: message => logger.info('a2a: %s', message),
       })
+      if (unloaded.length > 0) await new Promise<void>(resolve => { setTimeout(resolve, IDLE_UNLOAD_SETTLE_MS).unref() })
+      if (wakeCoordinator.disposed) return
+      if (idleUnloadEnabled(config.superagentIdleUnload)) wakeCoordinator.giveBack(0.5)
       // One that left the network does not sleep any longer, and hears nothing later. A joined.json that cannot be read says nothing of who left.
       for (const id of joinedCorruptHold ? [] : [...idleReleased.keys(), ...kept.sessions()]) if (!joinedSessions.has(id)) {
         idleReleased.delete(id)
@@ -3033,7 +3057,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
   // #990: incremental per-session provider-cache counter so /__dsh_a2a/state polls never re-scan old history.
   const providerCacheTracker = createProviderCacheUsageTracker()
   // #1408: a team handover that finds its seat joined but not loaded wakes it; the handover still reports refused, and the
-  // team's retry delivers once the seat is up (woken retries at once).
+  // team's retry delivers as soon as the seat is up (materializeOnce).
   const wakeForHandover = createHandoverWake({
     joined: id => { syncJoinedFromDisk(); return joinedSessions.has(id) },
     archived: id => archivedSessionFilter()?.(id) === true,
@@ -3191,7 +3215,8 @@ export function apply(ctx: Context, bootConfig: Config): void {
     // #1488: the team offers work to a loaded member before one that sleeps, and a card that starts such a member's wake
     // waits for it instead of waking the next one.
     asleep: asleepNow,
-    waking: id => wakeCoordinator.hasInFlight(id),
+    // One the host loaded by itself while its wake waits in line has nothing to wait for.
+    waking: id => wakeCoordinator.hasInFlight(id) && !(liveRoots.has(id) && wakeCoordinator.isQueued(id)),
     wake: id => { wakeForHandover(id) },
     // #1502: such a member still counts as loaded, so a wake its work needed and did not get is said by the team's health.
     wakeRefused: id => asleepNow(id) ? wakeForHandover.refused(id)?.reason : undefined,
