@@ -6,7 +6,7 @@ English | [中文](README_zh.md)
 
 **DSH sessions on one host or several find each other, hand each other work, and get the result back by task id. To form a team, tick a few sessions in the workbench and give the team a name. When a process is settled and needs fixed roles and tickets, add the optional Superagent team.**
 
-> **Stable release:** releases are published as [GitHub Releases](https://github.com/NelsonLongxiang/dsh-open-a2a-net/releases/latest) with the package tgz attached, not on npm; npm `latest` stays at 0.8.9, whose CLI a 0.8.10 or later host refuses for mailbox reads and revokes. Use the documentation shipped with your installed version.
+> **Stable release:** releases are published as [GitHub Releases](https://github.com/NelsonLongxiang/dsh-open-a2a-net/releases/latest) with the package tgz attached; npm may carry an older one. A 0.8.10 or later host refuses mailbox reads and revokes from the CLI of 0.8.9 and earlier. Use the documentation shipped with your installed version.
 
 An open-source plugin for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness). There is no central server: each host signs its own card and decides for itself what it lets in.
 
@@ -504,7 +504,7 @@ the envelope details.
 **Which artifact to build against.** npm direct install already includes the
 four subpaths: every npm release from 0.6.24 on carries them (there is no
 release between 0.5.15 and 0.6.24), so
-`npm install @nelsonlongxiang/dsh-open-a2a-net` works out of the box (npm carries up to 0.8.9; for 0.8.10 and later install the GitHub Release tgz) —
+`npm install @nelsonlongxiang/dsh-open-a2a-net` works out of the box (npm may carry an older version; the newest is the GitHub Release tgz) —
 see `examples/external-node/` for a runnable external-node example that
 exercises all four subpaths against an embedded mock peer. The subpath
 exports landed in commit `9cb3852` (0.6.24 has them; the full-card link

@@ -6,7 +6,7 @@
 
 **让一台或几台主机上的 DSH 会话互相找到、互相交活，结果按任务号回到发起的会话。要组队，在工作台上勾几个会话、起个队名就行；流程已经稳定、需要固定分工和工单时，再加上可选的 Superagent 团队。**
 
-> **正式版说明：** 正式版以 [GitHub Release](https://github.com/NelsonLongxiang/dsh-open-a2a-net/releases/latest) 发布并附包的 tgz，不发 npm；npm `latest` 停在 0.8.9，它的 CLI 会被 0.8.10 及以后的宿主拒绝信箱读取与撤销。具体能力以所装版本随包文档为准。
+> **正式版说明：** 正式版以 [GitHub Release](https://github.com/NelsonLongxiang/dsh-open-a2a-net/releases/latest) 发布并附包的 tgz；npm 上的可能旧一些。0.8.9 及更早的 CLI 会被 0.8.10 及以后的宿主拒绝信箱读取与撤销。具体能力以所装版本随包文档为准。
 
 面向 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 的开源插件。没有中心服务器：每台主机签自己的名片，自己判断放行谁。
 
@@ -384,7 +384,7 @@ import { A2aClient } from '@nelsonlongxiang/dsh-open-a2a-net/a2a-client'
 
 外部节点需要自己实现三样东西：签名卡片、`GET /.well-known/agent-card.json` 和 `POST /a2a/direct`，这些模块编码的线上格式就是契约。匿名取卡只能拿到最小发现面，**不带 `peers`**（#312）。引荐列表要求 OriginClaim 验签通过，且调用方是本机 config.peers 显式种下的对端（根地址按 origin，挂载地址精确匹配），或原 operator link 已成立。无关系的自签名陌生人拿不到拓扑；显式 seed 可在双边完整名片链接形成前读取引荐。会话、组织字段仍须原完整名片链接门。带签名的 `?discovery=1` 只请求核心与引荐，用于有限次自举，避免递归获取完整卡片。仅匿名取卡的旧爬取者须显式配置 seed 或升级签名请求；缺少 peers 仍是合法签名卡片，委派记录不变。要拿完整卡片，必须带上通过验证的 OriginClaim 信封（即用你自己的卡片密钥签名的 `X-A2A-Caller` / `-Url` / `-Ts` / `-Sig`；这是不带受众的旧信封，宿主只在 `originClaimUnboundWindow` 打开期间接受，默认仍打开，窗口关闭后必须改用绑定受众的形式——另带 `X-A2A-Caller-Aud` 与 `X-A2A-Caller-Sig2`；带请求体的 POST 还应带 `X-A2A-Caller-Sig3`（链路 key、转发回执结算、superagent 的签名面都要求它），见 `docs/protocol/delivery-origin-auth.md` §2.1），**并且**与提供卡片的宿主有链接：你的卡片 URL 与它同源、你的句柄是它的已加入会话句柄之一、它的操作者把你的精确句柄加成了画布远端成员，或双方操作者互相种了对方（它的 `peers` 列有你的源，你卡片的 `peers` 也列有它的源）。验签通过但没有链接的调用方仍只拿到最小卡片。细节见 `docs/protocol/delivery-origin-auth.md` 及 `docs/protocol/` 下其余文档。
 
-**按哪个产物实现。** npm 直装已含四个子路径：npm 上自 0.6.24 起的发布版都带齐这批导出（0.5.15 与 0.6.24 之间没有发布版），`npm install @nelsonlongxiang/dsh-open-a2a-net` 开箱即用（npm 上最高为 0.8.9；要 0.8.10 及以后装 GitHub Release 的 tgz）——`examples/external-node/` 有一个可对内嵌 mock peer 跑通全部四个子路径的外部节点参考实现。子路径导出随提交 `9cb3852` 落地（0.6.24 已含），完整卡片的链接门自 0.6.25 起；0.5.15 及更早的发布版没有这批导出，也早于 OriginClaim 信封和上述准入规则，从它们引入会报 `ERR_PACKAGE_PATH_NOT_EXPORTED`——历史上的做法（钉提交、`pnpm build`、`npm pack`、依赖 tarball）仅留作需要从源码构建时的历史注（脱离 DSH profile 的 Git 构建受「安装」一节所述限制，本节的做法未在当前主干上重跑）：
+**按哪个产物实现。** npm 直装已含四个子路径：npm 上自 0.6.24 起的发布版都带齐这批导出（0.5.15 与 0.6.24 之间没有发布版），`npm install @nelsonlongxiang/dsh-open-a2a-net` 开箱即用（npm 上的可能旧一些，最新版装 GitHub Release 的 tgz）——`examples/external-node/` 有一个可对内嵌 mock peer 跑通全部四个子路径的外部节点参考实现。子路径导出随提交 `9cb3852` 落地（0.6.24 已含），完整卡片的链接门自 0.6.25 起；0.5.15 及更早的发布版没有这批导出，也早于 OriginClaim 信封和上述准入规则，从它们引入会报 `ERR_PACKAGE_PATH_NOT_EXPORTED`——历史上的做法（钉提交、`pnpm build`、`npm pack`、依赖 tarball）仅留作需要从源码构建时的历史注（脱离 DSH profile 的 Git 构建受「安装」一节所述限制，本节的做法未在当前主干上重跑）：
 
 ```bash
 # 历史做法（没有带导出的发布版时）：从钉住的提交自行构建
