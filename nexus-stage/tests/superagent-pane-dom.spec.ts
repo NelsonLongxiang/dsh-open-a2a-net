@@ -68,6 +68,9 @@ describe('team tab helpers', () => {
     // Design v5: unbound, or bound to a canvas that cannot run as the team.
     const { canvas: _bound, ...unbound } = state().settings
     expect(problemsOf(state({ settings: unbound }), NOW)[0]).toMatchObject({ tone: 'danger', text: expect.stringContaining('还没有绑定画布团队') })
+    // No team at all (neither a canvas nor a router) is a choice: nothing is missing.
+    const { router: _router, ...none } = unbound
+    expect(problemsOf(state({ settings: { ...none, members: [], remoteMembers: [] } }), NOW)).toEqual([])
     const sick = problemsOf(state({ health: [{ code: 'member-not-loaded', session: 'session-x', text: '成员会话 小 x 没有加载，也叫不醒（例如已离开网络、会话记录不在了，或日志太大），工单派不给它：让它重新入网，或请总工改派' }, { code: 'ticket-quiet', title: '写文档', minutes: 90, text: '工单「写文档」已经 90 分钟没有动静' }] }), NOW)
     expect(sick.map(p => p.tone)).toEqual(['danger', 'warn'])
     // The banner shows the host's words (#1525); the tone still comes from the code.
@@ -634,6 +637,14 @@ describe('team tab across reloads and teams (nexus sidebar report 2026-11-13)', 
     Object.defineProperty(window, 'localStorage', { value: memoryStorage(), configurable: true })
     onTestFinished(() => { Object.defineProperty(window, 'localStorage', { value: undefined, configurable: true }) })
   }
+
+  it('a host without a superagent team is quiet: no badge, one line on how to set a team up', () => {
+    const { pane } = mount()
+    const { canvas: _canvas, router: _router, ...rest } = state().settings
+    expect(pane.update(state({ settings: { ...rest, members: [], remoteMembers: [] }, threads: [], tickets: [] }), sessions, NOW)).toEqual({ badge: '' })
+    expect(pane.root.textContent).toContain('本机没有 superagent 团队。要组队：')
+    expect(pane.root.textContent).not.toContain('问题')
+  })
 
   it('the rail badge counts every team\'s waiting tickets, not only the shown team\'s', () => {
     const { pane } = mount()
