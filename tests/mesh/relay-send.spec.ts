@@ -370,7 +370,7 @@ describe('#1477 3b-5 slice 6: hosts paired only through R reach each other by te
     }
   })
 
-  it('what goes straight afterwards refuses a host reached through R alone: a member of a team, work lent to another\'s team, a child team, an old request taken up again; and takes it once the two hosts list each other (#1651 review)', async () => {
+  it('what goes straight afterwards refuses a host reached through R alone: a member of a team, work lent to another\'s team, a child team, an old request taken up again; and takes it once this host lists it (#1651 review)', async () => {
     const urls = (await reservePorts(3)).map(port => `http://127.0.0.1:${String(port)}`) as [string, string, string]
     const boot = async (name: string, team: string, own: string, peers: readonly string[], agentId?: string) => {
       const up = await bootNode({ name, session: `works-${team}`, team, port: Number(new URL(own).port), peers: [...peers], sessionNodes: true, teamScope: true, originClaimPinnedKeys: true, superagent: true, ...(agentId === undefined ? {} : { agentId }) } as never)
@@ -417,17 +417,50 @@ describe('#1477 3b-5 slice 6: hosts paired only through R reach each other by te
       expect(await team(a, serve)).toMatchObject({ ok: false, code: 'team', error: expect.stringContaining('a relay carries no work for a team\'s members') })
       expect(await canvas(a, child)).toMatchObject({ ok: false, error: expect.stringContaining('is not a linked peer') })
 
-      // Both owners list the other's host: work goes there straight, so each of them is taken.
-      for (const [node, other] of [[a, urls[1]], [b, urls[0]]] as const) {
-        const listed = await owner(node, { network: { peers: { add: other } } }, '/__dsh_a2a/owner-settings')
-        expect(listed, JSON.stringify(listed)).toMatchObject({ ok: true })
-      }
-      await vi.waitFor(async () => { expect(await canvas(b, { action: 'add-member', name: 'ops', id: guest })).toMatchObject({ ok: true }) }, { timeout: 20_000 })
+      // An owner who lists the other's host is taken to reach it straight; the pairing alone has the other's card list this one back.
+      const settings = async (node: Host, peers: Record<string, string>) => expect(await owner(node, { network: { peers } }, '/__dsh_a2a/owner-settings')).toMatchObject({ ok: true })
+      await settings(a, { add: urls[1] })
       await vi.waitFor(async () => { expect(await canvas(a, child)).toMatchObject({ ok: true }) }, { timeout: 20_000 })
       expect(await team(a, serve)).toMatchObject({ ok: true })
+      expect(await canvas(b, { action: 'add-member', name: 'ops', id: guest })).toMatchObject(refused)
+      // B's lists A by an address the pairing does not have: work goes there straight.
+      const straight = urls[0].replace('127.0.0.1', 'localhost')
+      await settings(b, { add: straight })
+      await vi.waitFor(async () => { expect(await canvas(b, { action: 'add-member', name: 'ops', id: guest })).toMatchObject({ ok: true }) }, { timeout: 20_000 })
+      const read = async (path: string) => await (await fetch(`${b.baseUrl}/__dsh_a2a/${path}`)).json() as Record<string, any>
+      // Its work goes to the listed address, whichever of the host's two cards was read last.
+      for (let i = 0; i < 10; i++) {
+        for (const peers of [{ remove: straight }, { add: straight }]) await settings(b, peers)
+        await vi.waitFor(async () => { expect((await read('state')).peers).toContainEqual(expect.objectContaining({ url: straight, link: 'linked' })) }, { timeout: 20_000, interval: 10 })
+        expect((await read('superagent')).executor.remoteMembers).toMatchObject([{ ref: guest, url: straight }])
+      }
     } finally {
       grants.mockRestore()
       for (const node of [a, b, r]) await node.dispose()
     }
+  })
+
+  it('a host this one lists is reached straight, though that host lists this one by another address', async () => {
+    const urls = (await reservePorts(3)).map(port => `http://127.0.0.1:${String(port)}`) as [string, string, string]
+    const boot = async (name: string, team: string, own: string, peers: readonly string[], agentId?: string) => {
+      const up = await bootNode({ name, session: `lists-${team}`, team, port: Number(new URL(own).port), peers: [...peers], sessionNodes: true, originClaimPinnedKeys: true, superagent: true, ...(agentId === undefined ? {} : { agentId }) } as never)
+      up.ctx.plugin(MockGuiConnection)
+      return up
+    }
+    const r = await boot('R', 'relay', urls[2], [urls[0], urls[1]], 'session-fedcba9876543210')
+    const a = await boot('A', 'alpha', urls[0], [urls[2], urls[1]], A_SESSION)
+    const b = await boot('B', 'beta', urls[1], [urls[2], urls[0].replace('127.0.0.1', 'localhost')], B_SESSION)
+    try {
+      const canvas = async (node: Host, body: Record<string, unknown>) => await owner(node, body, '/__dsh_a2a/canvas')
+      for (const [node, id, name] of [[a, A_SESSION, 'mine'], [b, B_SESSION, 'ops']] as const) {
+        await owner(node, { id }, '/__dsh_a2a/join')
+        expect(await canvas(node, { action: 'add-member', name, id })).toMatchObject({ ok: true })
+      }
+      await pairThroughR(a, b, r)
+      expect(await owner(b, { action: 'settings', settings: { canvas: 'ops', router: B_SESSION, sources: { a2a: true } } }, '/__dsh_a2a/superagent')).toMatchObject({ ok: true })
+      expect(await canvas(a, { action: 'set-root', name: 'mine', root: true })).toMatchObject({ ok: true })
+      const child = { action: 'add-team', name: 'mine', team: `beta/canvas/ops@${canvasOwnerFingerprint(await keyOf(b))}` }
+      await vi.waitFor(async () => { expect(await canvas(a, child)).toMatchObject({ ok: true }) }, { timeout: 20_000 })
+    } finally { for (const node of [a, b, r]) await node.dispose() }
   })
 })

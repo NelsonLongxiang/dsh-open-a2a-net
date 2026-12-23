@@ -54,10 +54,11 @@ network shapes:
 - **one host**: install, join the sessions, give them a shared team;
 - **two hosts that reach each other**: one shared `apiKey`, `announce` plus
   peers seeded both ways, and a canvas team naming both handles;
-- **hosts that cannot reach each other**: an online CLI deposited on a home
-  host gets one-hop forwarding (shipped 0.6.34, on by default from 0.6.38 via
-  `forwardDirect`, links required on both sides); sessions still tunnel or
-  delegate per hop. See setup.md §3.
+- **hosts that cannot reach each other**: the two pair through a host both
+  are paired with, which passes their sessions' requests and receipts on
+  (0.8.24); an online CLI deposited on a home host gets one-hop forwarding
+  (on by default via `forwardDirect`, links required on both sides). See
+  setup.md §3.
 
 The owner does the gestures (install, config, join, allowlist, canvas). The
 agent prepares the exact config and verifies each step with `a2a_whoami`,

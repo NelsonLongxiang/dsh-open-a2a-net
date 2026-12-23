@@ -152,9 +152,9 @@ describe('PeerStore.setSeeds', () => {
 })
 
 describe('no direct read of the boot config', () => {
-  it('index.ts reads the four hot keys only through the live view: bootConfig appears at its one wrapper, and config is never spread', () => {
+  it('index.ts reads the four hot keys only through the live view: bootConfig appears at its one wrapper and where changed settings files are compared with it, and config is never spread', () => {
     const src = readFileSync(join(__dirname, '../../src/index.ts'), 'utf8')
-    expect(src.match(/bootConfig\b/g)?.length).toBe(3)
+    expect(src.match(/bootConfig\b/g)?.length).toBe(4)
     expect(src).not.toMatch(/bootConfig\./)
     expect(src).not.toMatch(/\{\s*\.\.\.config\s*[,}]/)
     expect(src).not.toMatch(/\bconfig\s*=\s*\{/)

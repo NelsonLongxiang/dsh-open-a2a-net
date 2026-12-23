@@ -214,6 +214,10 @@ describe('#282 S1 admin refusals carry one next step', () => {
     const face = mount({ canvasStore, logger: lines, canvasMemberForWrite: async () => ({ ok: false, error: 'member is ambiguous' }) })
     expect(await face.call(canvas, { action: 'confirm-member', name: 'one', id: 'zone/aaaaaaaa', replacement: 'zone/aaaaaaaa' }))
       .toEqual({ status: 200, body: { ...handed('canvas-confirm', { error: 'member is ambiguous' }), ...canvasStore.state() } })
+    // A superagent team's canvas asks of a confirmed member what it asks of an added one.
+    const team = mount({ canvasStore, logger: lines, canvasMemberForWrite: async (ref: string) => ({ ok: true, member: `${ref}@0a1b2c3d`, ownerKey: 'key' }), teamCanvasRefusal: (name: string, member: string) => `${member} works for no team ${name}` })
+    expect(await team.call(canvas, { action: 'confirm-member', name: 'one', id: 'zone/aaaaaaaa', replacement: 'zone/aaaaaaaa' }))
+      .toEqual({ status: 200, body: { ...handed('canvas-confirm', { error: 'zone/aaaaaaaa@0a1b2c3d works for no team one' }), ...canvasStore.state() } })
     for (const action of ['restore-suspended', 'delete-suspended'])
       expect(await face.call(canvas, { action, name: 'one', id: 'zone/aaaaaaaa', revision: -1, expected: [] }), action)
         .toEqual({ status: 200, body: { ...handed('canvas-suspended', { error: 'canvas version, member slot or suspension records changed; refresh first' }), ...canvasStore.state() } })

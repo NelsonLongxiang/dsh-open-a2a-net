@@ -8,10 +8,11 @@
  * The snapshot is not a second source of truth: values come from the boot config and from what the single home-layer writer
  * wrote, are checked with the same shape rules the schema applies at boot, and an invalid value is ignored with a warning
  * (the previous value stays), exactly as an invalid boot entry is. Nothing here opens an endpoint: only the local writer
- * calls `reload`.
+ * and the host's own watcher of its settings files (`liveChange`) lead to `reload`.
  * @module @nelsonlongxiang/dsh-open-a2a-net/live-net-config
  */
 
+import { isDeepStrictEqual } from 'node:util'
 import { NETWORK_KEYS, type NetworkKey } from './owner-settings.ts'
 
 export type LiveNetKey = NetworkKey
@@ -42,6 +43,14 @@ export interface LiveNet<C extends object> {
   readonly config: C
   /** Replace the snapshot from the keys the home-layer writer wrote (unknown keys are skipped). */
   reload(overlay: Readonly<Record<string, unknown>>, warn?: (message: string) => void): LiveNetDiff
+}
+
+/** The settings a running host takes as they are written: the network keys, and the two the owner panel applies at once. */
+const LIVE_KEYS: readonly string[] = [...NETWORK_KEYS, 'teamScope', 'seatNames']
+/** Those settings as `after` has them; undefined when `after` differs from the running configuration in any other setting. */
+export function liveChange(running: object, after: object): Record<string, unknown> | undefined {
+  const part = (config: object, live: boolean): Record<string, unknown> => Object.fromEntries(Object.entries(config).filter(([key]) => LIVE_KEYS.includes(key) === live))
+  return isDeepStrictEqual(part(running, false), part(after, false)) ? part(after, true) : undefined
 }
 
 const same = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.stringify(b)

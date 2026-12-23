@@ -1163,7 +1163,8 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
             const originalHandle = id.replace(/@[0-9a-f]{8}$/, '')
             const localChoice = replacement !== '' && !replacement.includes('/')
             const proof = localChoice && originalHandle !== `${config.team}/${id8(replacement)}` ? { ok: false as const, error: 'local confirmation must match this host zone and the original handle' } : await d.canvasMemberForWrite(replacement, request.peer)
-            const out = proof.ok ? canvasStore.confirmMember(name, id, proof.member, proof.ownerKey, request.revision, request.expectedOwner) : proof
+            const refusal = proof.ok ? d.teamCanvasRefusal?.(name, proof.member) : undefined
+            const out = refusal !== undefined ? { ok: false as const, error: refusal } : proof.ok ? canvasStore.confirmMember(name, id, proof.member, proof.ownerKey, request.revision, request.expectedOwner) : proof
             logger.info('canvas provenance owner confirmation actor=owner-control at=%s team=%s old=%s new=%s ownerKey=%s ok=%s', new Date().toISOString(), name, id, proof.ok ? proof.member : replacement, proof.ok ? proof.ownerKey ?? 'local-id' : 'unconfirmed', out.ok)
             payload = JSON.stringify({ ...handedBack(out, 'canvas-confirm'), ...canvasStore.state() })
           } else if (action === 'restore-suspended' || action === 'delete-suspended') {

@@ -26,6 +26,7 @@ import { signCard, encodePublicKey } from '../../src/card.ts'
 import { cliDepositActionPayload } from '../../src/cli-deposit.ts'
 import type { A2aPeerCard } from '../../src/types.ts'
 import { scopeKeyOf, type ToolSource } from '../../src/superagent/host/role-tools.ts'
+import * as plugin from '../../src/index.ts'
 import { apply, type Config } from '../../src/index.ts'
 
 /** Fake agents registry: one recoverable root agent or none. */
@@ -78,6 +79,8 @@ export interface MeshNodeOptions extends Partial<Config> {
   initialStatus?: 'idle' | 'running'
   /** The tool registry the node runs on: {@link ToolsOf030} for a host on DSH 0.3.0. */
   Tools?: typeof ToolRuntime
+  /** Mount the plugin as a host does; changed settings then reach it through {@link MeshNode.configure}. */
+  asPlugin?: boolean
 }
 
 export interface MeshNode {
@@ -93,6 +96,8 @@ export interface MeshNode {
   setReply(reply: ReplyFn): void
   /** Every steered payload this node's agent has received, in order. */
   steered: unknown[]
+  /** What a host does about two seconds after its settings files changed: hand the plugin its configuration as it is now. */
+  configure(changes: Partial<Config>): Promise<void>
   dispose(): Promise<void>
 }
 
@@ -374,10 +379,12 @@ export async function bootNode(options: MeshNodeOptions): Promise<MeshNode> {
   ;(agent as any).inbox = {nextTurn:pending,nextStep:[],remove:(id:unknown)=>{const i=pending.findIndex(m=>m.id===id);if(i<0)return false;pending.splice(i,1);return true}}
   agent.followup = payload => {pending.push(payload);queueMicrotask(()=>{const i=pending.indexOf(payload);if(i<0)return;pending.splice(i,1);activeCtx.emit('agent/inbox/claimed',{agent,message:payload,turn:1});agent.steer(payload)})}
   const port = (activeCtx as unknown as { webServer: WebServer }).webServer.port
-  const { agentId: _agentId, silent: _silent, Tools: _tools, resolveConfig, ...configOptions } = options
+  const { agentId: _agentId, silent: _silent, Tools: _tools, asPlugin, resolveConfig, ...configOptions } = options
   void _agentId; void _tools
   const dynamicConfig = resolveConfig?.(port) ?? {}
-  apply(activeCtx, meshConfig({ ...configOptions, ...dynamicConfig, home }))
+  let config = meshConfig({ ...configOptions, ...dynamicConfig, home })
+  const fiber = asPlugin === true ? activeCtx.plugin(plugin as never, config as never) : undefined
+  if (fiber === undefined) apply(activeCtx, config); else await fiber
   return {
     name: options.name,
     session: options.session,
@@ -402,6 +409,12 @@ export async function bootNode(options: MeshNodeOptions): Promise<MeshNode> {
       }
     },
     steered: steerCalls,
+    configure: async changes => {
+      if (fiber === undefined) throw new Error('configure needs a node booted with asPlugin')
+      config = { ...config, ...changes }
+      fiber.update(config)
+      await fiber
+    },
     dispose: async () => {
       await activeCtx.fiber.dispose()
     },
