@@ -16,6 +16,7 @@
 
 import type { HealthProblem } from './health-reminders.ts'
 import { shortSessionId } from '../../session-short-id.ts'
+import { WAKE_LOG_EXPANSION_FACTOR } from '../../wake-guard.ts'
 
 const MIB = 1024 * 1024
 
@@ -29,9 +30,10 @@ export const SESSION_LOG_HEALTH_CACHE_TTL_MS = 30_000
 export const SESSION_LOG_TOP_CAP = 5
 /** Maximum number of oversized sessions included in `oversized`. */
 export const SESSION_LOG_OVERSIZED_CAP = 32
-/** Empirical V8 heap amplification range of compressed DSH JSONL/Zstd logs measured in #990 (5.7x–8x compressed size). */
-export const ESTIMATED_HEAP_MULTIPLIER_MIN = 5.7
-export const ESTIMATED_HEAP_MULTIPLIER_MAX = 8
+/** How many times its size on disk a log takes in V8's heap, from talk to browser pages; the most is what the wake guard counts with. */
+export const ESTIMATED_HEAP_MULTIPLIER_MIN = 5
+export const ESTIMATED_HEAP_MULTIPLIER_MAX = WAKE_LOG_EXPANSION_FACTOR
+const ESTIMATED_HEAP_MULTIPLIERS = `${String(ESTIMATED_HEAP_MULTIPLIER_MIN)}×–${String(ESTIMATED_HEAP_MULTIPLIER_MAX)}×`
 /** Cold (unloaded) logs untouched for at least 7 days are treated as dormant and do not emit `cold` alerts. */
 export const STALE_COLD_SESSION_MS = 7 * 24 * 3_600_000
 
@@ -49,7 +51,7 @@ export interface SessionLogEntry {
   readonly sizeMiB: number
   readonly estimatedHeapMinMiB: number
   readonly estimatedHeapMaxMiB: number
-  /** Conservative upper-bound estimated V8 heap footprint in MiB (`8x` compressed log size). */
+  /** Conservative upper-bound estimated V8 heap footprint in MiB: the log's size times `ESTIMATED_HEAP_MULTIPLIER_MAX`. */
   readonly estimatedHeapMiB: number
   readonly mtimeMs?: number
   readonly loaded: boolean
@@ -192,7 +194,7 @@ export function sessionLogOversizedDetail(
   reason: SessionLogOversizedReason,
 ): string {
   const size = `${entry.sizeMiB.toFixed(1)} MiB`
-  const est = `~${String(entry.estimatedHeapMinMiB)}–${String(entry.estimatedHeapMaxMiB)} MiB（按 5.7×–8×，上沿 ${String(entry.estimatedHeapMaxMiB)} MiB）`
+  const est = `~${String(entry.estimatedHeapMinMiB)}–${String(entry.estimatedHeapMaxMiB)} MiB（按 ${ESTIMATED_HEAP_MULTIPLIERS}，上沿 ${String(entry.estimatedHeapMaxMiB)} MiB）`
   if (reason === 'loaded') {
     return `压缩日志 ${size}（预估堆占 ${est}）已达告警阈值 ${String(reading.warnMiB)} MiB 且当前常驻内存；建议空闲时通过原地重置/轮换或交接新会话释放堆占用`
   }
@@ -201,7 +203,7 @@ export function sessionLogOversizedDetail(
 
 /** Human-readable detail for host-wide `session-log-total-oversized` health problem. */
 export function sessionLogTotalOversizedDetail(reading: SessionLogHealthReading): string {
-  const est = `~${String(reading.loadedEstimatedHeapMinMiB)}–${String(reading.loadedEstimatedHeapMaxMiB)} MiB（按 5.7×–8×）`
+  const est = `~${String(reading.loadedEstimatedHeapMinMiB)}–${String(reading.loadedEstimatedHeapMaxMiB)} MiB（按 ${ESTIMATED_HEAP_MULTIPLIERS}）`
   const contributors = reading.topLoaded
     .slice(0, 3)
     .map(e => `${shortSessionId(e.id)}:${e.sizeMiB.toFixed(1)}MiB`)

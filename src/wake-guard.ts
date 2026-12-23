@@ -7,6 +7,8 @@
  */
 
 import { readFileSync } from 'node:fs'
+import { setFlagsFromString } from 'node:v8'
+import { runInNewContext } from 'node:vm'
 import { shortSessionId } from './session-short-id.ts'
 
 const MIB = 1024 * 1024
@@ -40,8 +42,11 @@ export function heapPressureWarning(sample: { rss: number; heapUsed: number; hea
 export const WAKE_HEAP_BUDGET_RATIO = 0.75
 /** #990 P1: hard V8 heap headroom ceiling (heapUsed + estimated wake expansion) before OOM. */
 export const WAKE_HEAP_HEADROOM_RATIO = 0.85
-/** #990 P1: conservative on-disk log -> V8 heap expansion multiplier (zstd + V8 objects + 2x cold-resume overlap). */
-export const WAKE_LOG_EXPANSION_FACTOR = 8
+/**
+ * How many times its size on disk a log takes in V8's heap once its session is loaded. The log is compressed: talk takes about
+ * 5 times its size, browser pages took 19 times on a host in use (178 MiB on disk, 3.3 GiB loaded). The guard counts with the most.
+ */
+export const WAKE_LOG_EXPANSION_FACTOR = 20
 
 /**
  * #990 P1: default wake memory budget in MiB, clamped to both 40% of host RAM and 75% of V8 `heap_size_limit`.
@@ -66,6 +71,24 @@ export function estimateWakeHeapExpansionBytes(
   if (typeof logSizeBytes !== 'number' || !Number.isFinite(logSizeBytes) || logSizeBytes <= 0) return 0
   const factor = Number.isFinite(expansionFactor) && expansionFactor > 0 ? expansionFactor : WAKE_LOG_EXPANSION_FACTOR
   return Math.round(logSizeBytes * factor)
+}
+
+/**
+ * Has V8 give back at once what nobody holds any more: a host with little to do would keep it until it needs much. Everything
+ * stands still while V8 goes over what stays, up to half a second for each GiB of it. (The inspector's own request for this is
+ * no way: it collects later, not at all once its session is closed, and closing that from its answer hangs the process.)
+ */
+export function collectGarbage(): void {
+  try {
+    // A host started with `--expose-gc` has it.
+    let gc = (globalThis as { gc?: () => void }).gc
+    if (gc === undefined) {
+      // V8 shows it to contexts made while this is set, so only to the one made here.
+      setFlagsFromString('--expose-gc')
+      try { gc = runInNewContext('gc') as () => void } finally { setFlagsFromString('--no-expose-gc') }
+    }
+    gc()
+  } catch { /* V8 collects when it needs the room. */ }
 }
 
 export type WakeBlockReason = 'excluded' | 'memory-budget' | 'heap-budget' | 'heap-expansion'
@@ -270,7 +293,8 @@ export class WakeCoordinator<T> {
   private readonly active = new Set<string>()
   private readonly queue: QueuedWake<T>[] = []
   private readonly recentBlocked: WakeSkippedRecord[] = []
-  private disposed = false
+  /** Its plugin was unloaded or started anew. */
+  disposed = false
 
   constructor(private readonly deps: {
     readonly config: () => WakeGuardConfig
@@ -280,6 +304,8 @@ export class WakeCoordinator<T> {
     readonly readLogSizeBytes: (id: string) => number | undefined
     readonly startMaterialize: (id: string) => Promise<T> | undefined
     readonly canStartQueued?: (id: string) => boolean
+    /** Gives back the memory of sessions that are not loaded when it is likely to be this share of the heap, and says how much that was. */
+    readonly giveBack?: (share: number) => number
     readonly now?: () => number
   }) {}
 
@@ -299,6 +325,11 @@ export class WakeCoordinator<T> {
 
   hasInFlight(id: string): boolean {
     return this.inFlight.has(id)
+  }
+
+  /** Whether its wake still waits in line behind another: nothing here is loading it yet. */
+  isQueued(id: string): boolean {
+    return this.queue.some(wake => wake.id === id)
   }
 
   /**
@@ -392,10 +423,32 @@ export class WakeCoordinator<T> {
     return typeof config.memoryBudgetMiB === 'number' && Number.isFinite(config.memoryBudgetMiB) && config.memoryBudgetMiB > 0
   }
 
+  /** What the process will shrink to: for some seconds it still holds what V8 gave back, and that is used again before it grows. */
+  private shrinking = { to: 0, until: 0 }
+
+  private readRss(): number {
+    const rss = this.deps.readRssBytes()
+    return this.now() < this.shrinking.until ? Math.min(rss, this.shrinking.to) : rss
+  }
+
+  /** Has what is not in use given back when it is likely to be this share of the heap. */
+  giveBack(share: number): void {
+    const rss = this.readRss(), freed = this.deps.giveBack?.(share) ?? 0
+    if (freed > 0) this.shrinking = { to: rss - freed, until: this.now() + 10_000 }
+  }
+
+  /** Whether the session may be loaded now. Before one is refused for want of memory, what is not in use is given back. */
   check(id: string): WakeAdmission {
+    const admission = this.judge(id)
+    if (admission.allow || admission.reason === 'excluded') return admission
+    this.giveBack(0.1)
+    return this.judge(id)
+  }
+
+  private judge(id: string): WakeAdmission {
     const config = this.deps.config()
     if (!this.budgeted(config) || isSessionWakeExcluded(id, config.excludeSessions)) return checkWakeAdmission({ sessionId: id, config, rssBytes: 0 })
-    const rssBytes = this.deps.readRssBytes()
+    const rssBytes = this.readRss()
     const swapBytes = validSwapBytes(this.deps.readSwapBytes?.())
     const heapStats = this.deps.readHeapStats?.()
     return checkWakeAdmission({

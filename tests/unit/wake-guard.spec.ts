@@ -9,6 +9,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { isWakeExcludedSession } from '../../src/config.ts'
 import { getHeapStatistics } from 'node:v8'
+import { runInNewContext } from 'node:vm'
 import { Context, Service } from '@deepseek-ai/cordis'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
@@ -23,6 +24,7 @@ import {
   WAKE_LOG_EXPANSION_FACTOR,
   WakeCoordinator,
   checkWakeAdmission,
+  collectGarbage,
   computeDefaultWakeMemoryBudgetMiB,
   estimateWakeHeapExpansionBytes,
   heapPressureWarning,
@@ -218,7 +220,7 @@ describe('#990 wake-guard pure admission & WakeCoordinator', () => {
     expect(checkWakeAdmission({ sessionId: id, config: { memoryBudgetMiB: 4_096 }, logSizeBytes: 1 * MIB, rssBytes: 4_096 * MIB }))
       .toMatchObject({ allow: false, reason: 'memory-budget' })
     // The size of a log alone keeps nobody from being woken: its estimated expansion against the budget does.
-    expect(checkWakeAdmission({ sessionId: id, config: { memoryBudgetMiB: 4_096 }, logSizeBytes: 317 * MIB, rssBytes: 1_000 * MIB, heapUsedBytes: 500 * MIB }))
+    expect(checkWakeAdmission({ sessionId: id, config: { memoryBudgetMiB: 4_096 }, logSizeBytes: 170 * MIB, rssBytes: 1_000 * MIB, heapUsedBytes: 500 * MIB }))
       .toEqual({ allow: true })
   })
 
@@ -274,7 +276,8 @@ describe('#990 wake-guard pure admission & WakeCoordinator', () => {
     expect(coord.check('session-excluded')).toMatchObject({ allow: false, reason: 'excluded' })
     expect([readLogSizeBytes, readRssBytes].map(read => read.mock.calls.length)).toEqual([0, 0])
     expect(coord.check('session-1')).toMatchObject({ allow: false, reason: 'heap-expansion' })
-    expect([readLogSizeBytes, readRssBytes].map(read => read.mock.calls.length)).toEqual([1, 1])
+    // It looks twice before it refuses, and in between at what the process takes.
+    expect([readLogSizeBytes, readRssBytes].map(read => read.mock.calls.length)).toEqual([2, 3])
     coord.dispose()
   })
 
@@ -346,12 +349,12 @@ describe('#990 wake-guard pure admission & WakeCoordinator', () => {
     }
     expectRefusal(checkWakeAdmission({ ...base, rssBytes: 3216 * MIB }), 'memory-budget', 'Let host RSS fall below the budget')
     expectRefusal(checkWakeAdmission({ ...base, heapUsedBytes: 3216 * MIB }), 'heap-budget', 'Wait for V8 heap usage to fall below the ceiling')
-    expectRefusal(checkWakeAdmission({ ...base, heapUsedBytes: 3208 * MIB, logSizeBytes: MIB }), 'heap-expansion', 'Ask the owner to rotate the log')
+    expectRefusal(checkWakeAdmission({ ...base, heapUsedBytes: (3216 - WAKE_LOG_EXPANSION_FACTOR) * MIB, logSizeBytes: MIB }), 'heap-expansion', 'Ask the owner to rotate the log')
     const heapCeiling = Math.floor(4288 * MIB * WAKE_HEAP_HEADROOM_RATIO)
     const highBudget = { ...base, config: { memoryBudgetMiB: 6553 } }
     expectRefusal(checkWakeAdmission({ ...highBudget, heapUsedBytes: heapCeiling }), 'heap-budget', 'restart the host in a maintenance window')
-    expectRefusal(checkWakeAdmission({ ...highBudget, heapUsedBytes: heapCeiling - 8 * MIB, logSizeBytes: MIB }), 'heap-expansion', 'Ask the owner to rotate the log')
-    expect(checkWakeAdmission({ ...highBudget, heapUsedBytes: heapCeiling - 8 * MIB - 1, logSizeBytes: MIB })).toMatchObject({ allow: true })
+    expectRefusal(checkWakeAdmission({ ...highBudget, heapUsedBytes: heapCeiling - WAKE_LOG_EXPANSION_FACTOR * MIB, logSizeBytes: MIB }), 'heap-expansion', 'Ask the owner to rotate the log')
+    expect(checkWakeAdmission({ ...highBudget, heapUsedBytes: heapCeiling - WAKE_LOG_EXPANSION_FACTOR * MIB - 1, logSizeBytes: MIB })).toMatchObject({ allow: true })
   })
 
   it('wakes one at a time with maxConcurrent=1, in the order they came, and one flight per session', async () => {
@@ -391,6 +394,93 @@ describe('#990 wake-guard pure admission & WakeCoordinator', () => {
     expect(peak).toBe(1)
     expect(coord.snapshot()).toMatchObject({ active: 0, queued: 0 })
     coord.dispose()
+  })
+})
+
+describe('what is not in use, when memory is short', () => {
+  it('is given back before a wake is refused: the guard looks once more, and only for a session it may load at all', async () => {
+    let heapUsed = 3_000 * MIB
+    const giveBack = vi.fn(() => { const freed = heapUsed - 500 * MIB; heapUsed -= freed; return freed })
+    const coord = new WakeCoordinator<string>({
+      config: () => ({ excludeSessions: ['session-excluded'], maxConcurrent: 0, memoryBudgetMiB: 3_216 }),
+      readRssBytes: () => 600 * MIB,
+      readHeapStats: () => ({ heapUsed, heapSizeLimit: 4_288 * MIB }),
+      readLogSizeBytes: id => (id === 'big' ? 140 : 20) * MIB,
+      startMaterialize: id => Promise.resolve(id),
+      giveBack,
+    })
+    try {
+      expect(coord.check('session-excluded')).toMatchObject({ allow: false, reason: 'excluded' })
+      expect(giveBack).not.toHaveBeenCalled()
+      await expect(coord.enqueue('small')).resolves.toBe('small')
+      expect(coord.check('small')).toEqual({ allow: true })
+      expect(giveBack).toHaveBeenCalledTimes(1)
+      await expect(coord.enqueue('big')).rejects.toMatchObject({ reason: 'heap-expansion' })
+    } finally { coord.dispose() }
+  })
+
+  it('counts at once for the process too, which shrinks some seconds later', async () => {
+    let heapUsed = 2_100 * MIB, at = 0
+    const coord = new WakeCoordinator<string>({
+      config: () => ({ excludeSessions: [], maxConcurrent: 0, memoryBudgetMiB: 2_048 }),
+      readRssBytes: () => 2_340 * MIB,
+      readHeapStats: () => ({ heapUsed, heapSizeLimit: 4_288 * MIB }),
+      readLogSizeBytes: () => MIB,
+      startMaterialize: id => Promise.resolve(id),
+      giveBack: () => { const freed = Math.max(0, heapUsed - 610 * MIB); heapUsed -= freed; return freed },
+      now: () => at,
+    })
+    try {
+      // The same wake is asked about again on its way.
+      expect(coord.check('one')).toEqual({ allow: true })
+      await expect(coord.enqueue('one')).resolves.toBe('one')
+      // What it still holds after that is in use.
+      at = 11_000
+      expect(coord.check('one')).toMatchObject({ allow: false, reason: 'memory-budget', rssBytes: 2_340 * MIB })
+    } finally { coord.dispose() }
+  })
+
+  it('and counts for what it was: still over the budget without it, the wake is refused as before; after ten seconds, or once the process takes less, what it takes counts', () => {
+    let rss = 3_000 * MIB, frees = 300 * MIB, at = 0
+    const coord = new WakeCoordinator<string>({
+      config: () => ({ excludeSessions: [], maxConcurrent: 0, memoryBudgetMiB: 2_048 }),
+      readRssBytes: () => rss,
+      readHeapStats: () => ({ heapUsed: 1_000 * MIB, heapSizeLimit: 4_288 * MIB }),
+      readLogSizeBytes: () => MIB,
+      startMaterialize: id => Promise.resolve(id),
+      // Some of it the process has let go of by the time it is asked again.
+      giveBack: () => { if (frees > 0) rss -= 100 * MIB; return frees },
+      now: () => at,
+    })
+    const refused = (of: number) => ({ allow: false, reason: 'memory-budget', rssBytes: of * MIB })
+    try {
+      expect(coord.check('one')).toMatchObject(refused(2_700))
+      // The state shows what the process takes.
+      expect(coord.snapshot().rssMiB).toBe(2_900)
+      frees = 0; at = 9_999
+      expect(coord.check('one')).toMatchObject(refused(2_700))
+      rss = 2_000 * MIB
+      expect(coord.check('one')).toEqual({ allow: true })
+      rss = 3_000 * MIB; at = 10_000
+      expect(coord.check('one')).toMatchObject(refused(3_000))
+    } finally { coord.dispose() }
+  })
+
+  it('is collected with what the host has for it, when it was started that way', () => {
+    const gc = vi.fn()
+    vi.stubGlobal('gc', gc)
+    try { collectGarbage() } finally { vi.unstubAllGlobals() }
+    expect(gc).toHaveBeenCalledTimes(1)
+  })
+
+  it('is collected at once, and nobody else is shown how', async () => {
+    const unheld = (): WeakRef<object> => new WeakRef({ text: 'nobody holds this' })
+    const seen = unheld()
+    // What a WeakRef names is held until the job that made it is over.
+    await new Promise(resolve => setImmediate(resolve))
+    collectGarbage()
+    expect(seen.deref()).toBeUndefined()
+    expect(runInNewContext('typeof gc')).toBe('undefined')
   })
 })
 
@@ -579,15 +669,15 @@ describe('#990 the wake guard on a host', () => {
       config: { memoryBudgetMiB: 6_553 },
       logSizeBytes: 48 * MIB,
       rssBytes: 3_500 * MIB,
-      heapUsedBytes: 3_300 * MIB, // 3300 + 384 = 3684 MiB >= 85% * 4288 (3644.8 MiB)
+      heapUsedBytes: 2_700 * MIB, // 2700 + 960 = 3660 MiB >= 85% * 4288 (3644.8 MiB)
       heapSizeLimitBytes: heapLimitBytes,
     })
     expect(manualBudgetTooHigh).toMatchObject({
       allow: false,
       reason: 'heap-expansion',
-      heapUsedBytes: 3_300 * MIB,
+      heapUsedBytes: 2_700 * MIB,
       heapSizeLimitBytes: heapLimitBytes,
-      estimatedExpansionBytes: 384 * MIB,
+      estimatedExpansionBytes: 960 * MIB,
     })
     expect(manualBudgetTooHigh.allow === false && manualBudgetTooHigh.detail).toContain(
       `${String(Math.round(WAKE_HEAP_HEADROOM_RATIO * 100))}% of V8 heap_size_limit`,
@@ -599,7 +689,7 @@ describe('#990 the wake guard on a host', () => {
       config: { memoryBudgetMiB: 3_216 },
       logSizeBytes: 1 * MIB,
       rssBytes: 3_000 * MIB,
-      heapUsedBytes: 2_900 * MIB, // 2900 + 8 = 2908 < 3216
+      heapUsedBytes: 2_900 * MIB, // 2900 + 20 = 2920 < 3216
       heapSizeLimitBytes: heapLimitBytes,
     })
     expect(smallWake).toMatchObject({ allow: true })
@@ -609,13 +699,13 @@ describe('#990 the wake guard on a host', () => {
       config: { memoryBudgetMiB: 3_216 },
       logSizeBytes: 45 * MIB,
       rssBytes: 3_000 * MIB,
-      heapUsedBytes: 2_900 * MIB, // 2900 + 360 = 3260 >= 3216
+      heapUsedBytes: 2_900 * MIB, // 2900 + 900 = 3800 >= 3216
       heapSizeLimitBytes: heapLimitBytes,
     })
     expect(largeWake).toMatchObject({
       allow: false,
       reason: 'heap-expansion',
-      estimatedExpansionBytes: 360 * MIB,
+      estimatedExpansionBytes: 900 * MIB,
     })
   })
 
@@ -638,7 +728,7 @@ describe('#990 the wake guard on a host', () => {
     host.ctx.provide('a2aWakeMemoryReader' as never, (() => ({
       rss: 3_050 * MIB,
       swapBytes,
-      heapUsed: 2_950 * MIB, // + 48*8 (384 MiB) = 3334 MiB >= 3216 MiB; + 1*8 (8 MiB) = 2958 MiB < 3216 MiB
+      heapUsed: 2_950 * MIB, // + 48*20 (960 MiB) = 3910 MiB >= 3216 MiB; + 1*20 (20 MiB) = 2970 MiB < 3216 MiB
       heapSizeLimit: 4_288 * MIB,
     })) as never)
     host.ctx.provide('sessionController', {
@@ -683,7 +773,7 @@ describe('#990 the wake guard on a host', () => {
       expect(state.wakeGuard.recentBlocked.some(b => b.id === tinyId && b.reason === 'memory-budget' && b.swapBytes === 200 * MIB)).toBe(true)
       expect(state.wakeGuard.heapUsedMiB).toBe(2950)
       expect(state.wakeGuard.heapSizeLimitMiB).toBe(4288)
-      expect(state.wakeGuard.recentBlocked.some(b => b.id === bigId && b.reason === 'heap-expansion' && b.estimatedExpansionBytes === 384 * MIB)).toBe(true)
+      expect(state.wakeGuard.recentBlocked.some(b => b.id === bigId && b.reason === 'heap-expansion' && b.estimatedExpansionBytes === 960 * MIB)).toBe(true)
     } finally {
       await host.dispose()
     }

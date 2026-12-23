@@ -17,6 +17,8 @@
  */
 export const IDLE_UNLOAD_ENV = 'DSH_SUPERAGENT_IDLE_UNLOAD'
 export const IDLE_UNLOAD_SWEEP_INTERVAL_MS = 5 * 60 * 1000
+/** What the host still does at a session's end holds it for a moment more: after this its memory can be given back. */
+export const IDLE_UNLOAD_SETTLE_MS = 1_000
 /** Upper bound on the resume owed to a wake that waited through a release; a slower one is left to that waiter's own retry. */
 export const IDLE_UNLOAD_RESUME_TIMEOUT_MS = 30 * 1000
 /** How long a sweep waits for one unload: what a plugin still does at a session's end may never finish, and the others are due as well. */
@@ -195,6 +197,21 @@ export async function releaseIdleRuntime(ctx: IdleRuntimeHost, symbols: { readon
   await found.dispose()
   if (agents?.get?.(id) != null || sessions?.get?.(id) != null) return { ok: false, reason: 'still-resident' }
   return { ok: true }
+}
+
+/**
+ * The host keeps the last sessions it read, up to seven whole logs, until it has read as many others: one that was put to sleep
+ * stays in memory with them. Lets go of each that is not loaded, except what is just being read.
+ * @returns whose they were.
+ */
+export function dropSessionsRead(ctx: IdleRuntimeHost, loaded: (id: string) => boolean): string[] {
+  const persistence = ctx.get('sessionPersistence') as { coldLogMemo?: unknown } | undefined
+  const query = ctx.get('sessionQuery') as { _observations?: { cache?: unknown } } | undefined
+  const dropped: string[] = []
+  for (const kept of [persistence?.coldLogMemo, query?._observations?.cache]) if (kept instanceof Map) {
+    for (const [id, read] of kept as Map<string, { refs?: number } | undefined>) if (!((read?.refs ?? 0) > 0) && !loaded(id) && kept.delete(id)) dropped.push(id)
+  }
+  return dropped
 }
 
 /**

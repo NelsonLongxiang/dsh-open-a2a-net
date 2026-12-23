@@ -34,7 +34,7 @@ export interface HandoverWakeDeps {
   readonly live: (id: string) => boolean
   /** Start, or join, the session's materialization; undefined when the host composes no wake face. */
   readonly materialize: (id: string) => Promise<unknown> | undefined
-  /** The seat is loaded: retry the handovers that waited for it. */
+  /** The seat is loaded. */
   readonly woken: (id: string) => void
   /** Say why a wake did not succeed. */
   readonly warn: (message: string) => void
