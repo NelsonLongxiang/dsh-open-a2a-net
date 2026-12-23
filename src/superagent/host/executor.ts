@@ -2305,6 +2305,8 @@ export class MemberExecutor implements Executor {
         let preparing: { command: string; timeoutMs: number; cwd: string } | 'no-workspace' | undefined
         for (const candidate of this.free(ticket.id, skip)) {
           if (this.closed || this.hasPendingReconcile()) return
+          // One that is just being loaded gets its card once that is over: only then does the card know its tools.
+          if (this.d.waking?.(candidate) === true) { tried = candidate; break }
           preparing = this.preparationFor(ticket.id, candidate)
           if (preparing !== undefined && this.d.cold?.(candidate) !== true) { member = candidate; break }
           tried = candidate

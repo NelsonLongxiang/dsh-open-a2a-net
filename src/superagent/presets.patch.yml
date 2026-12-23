@@ -62,10 +62,10 @@
             name: '@deepseek-ai/dsh-tool-schedule'
           # ygl-trees, the team's memory (owner 2026-11-10): its MCP server runs outside the session's sandbox and reaches the
           # shared workspace; tool mcp__ygl__trees (ygl-trees/1) and, for one release, read/write/verify/doctor; narrowed per role by the host. No ygl-trees on PATH: no tools.
-          # Each session's server gets its own YGL_SESSION (superagent-<pid>): DSH starts it with DSH_* removed, so without one
-          # every team session would share ygl-trees' default session and its project selection.
+          # The server runs while a session of this preset is loaded (superagent/ygl-local.ts). It gets a YGL_SESSION of its own
+          # (superagent-<pid>): DSH starts it with DSH_* removed, so without one all would share ygl-trees' default session and its project selection.
           - id: mcp-ygl
-            name: '@deepseek-ai/dsh-mcp-client'
+            name: '@nelsonlongxiang/dsh-open-a2a-net/superagent-ygl'
             disabled: !!js (process.env.SUPERAGENT_YGL_MCP_URL ?? '').trim() !== '' || process.platform === 'win32'
             config:
               serverName: ygl
@@ -77,7 +77,7 @@
               env:
                 YGL_HOME: !!js process.env.SUPERAGENT_YGL_HOME ?? (process.env.HOME ?? process.env.USERPROFILE ?? process.getBuiltinModule('node:os').homedir()).replace(/[\\/]+$/, "") + "/.ygl-trees-superagent"
           - id: mcp-ygl-win
-            name: '@deepseek-ai/dsh-mcp-client'
+            name: '@nelsonlongxiang/dsh-open-a2a-net/superagent-ygl'
             disabled: !!js (process.env.SUPERAGENT_YGL_MCP_URL ?? '').trim() !== '' || process.platform !== 'win32'
             config:
               serverName: ygl
@@ -189,10 +189,10 @@
             name: '@deepseek-ai/dsh-tool-schedule'
           # ygl-trees, the team's memory (owner 2026-11-10): its MCP server runs outside the session's sandbox and reaches the
           # shared workspace; tool mcp__ygl__trees (ygl-trees/1) and, for one release, read/write/verify/doctor; narrowed per role by the host. No ygl-trees on PATH: no tools.
-          # Each session's server gets its own YGL_SESSION (superagent-<pid>): DSH starts it with DSH_* removed, so without one
-          # every team session would share ygl-trees' default session and its project selection.
+          # The server runs while a session of this preset is loaded (superagent/ygl-local.ts). It gets a YGL_SESSION of its own
+          # (superagent-<pid>): DSH starts it with DSH_* removed, so without one all would share ygl-trees' default session and its project selection.
           - id: mcp-ygl
-            name: '@deepseek-ai/dsh-mcp-client'
+            name: '@nelsonlongxiang/dsh-open-a2a-net/superagent-ygl'
             disabled: !!js (process.env.SUPERAGENT_YGL_MCP_URL ?? '').trim() !== '' || process.platform === 'win32'
             config:
               serverName: ygl
@@ -204,7 +204,7 @@
               env:
                 YGL_HOME: !!js process.env.SUPERAGENT_YGL_HOME ?? (process.env.HOME ?? process.env.USERPROFILE ?? process.getBuiltinModule('node:os').homedir()).replace(/[\\/]+$/, "") + "/.ygl-trees-superagent"
           - id: mcp-ygl-win
-            name: '@deepseek-ai/dsh-mcp-client'
+            name: '@nelsonlongxiang/dsh-open-a2a-net/superagent-ygl'
             disabled: !!js (process.env.SUPERAGENT_YGL_MCP_URL ?? '').trim() !== '' || process.platform !== 'win32'
             config:
               serverName: ygl
@@ -341,10 +341,10 @@
             name: '@deepseek-ai/dsh-tool-schedule'
           # ygl-trees, the team's memory (owner 2026-11-10): its MCP server runs outside the session's sandbox and reaches the
           # shared workspace; tool mcp__ygl__trees (ygl-trees/1) and, for one release, read/write/verify/doctor; narrowed per role by the host. No ygl-trees on PATH: no tools.
-          # Each session's server gets its own YGL_SESSION (superagent-<pid>): DSH starts it with DSH_* removed, so without one
-          # every team session would share ygl-trees' default session and its project selection.
+          # The server runs while a session of this preset is loaded (superagent/ygl-local.ts). It gets a YGL_SESSION of its own
+          # (superagent-<pid>): DSH starts it with DSH_* removed, so without one all would share ygl-trees' default session and its project selection.
           - id: mcp-ygl
-            name: '@deepseek-ai/dsh-mcp-client'
+            name: '@nelsonlongxiang/dsh-open-a2a-net/superagent-ygl'
             disabled: !!js (process.env.SUPERAGENT_YGL_MCP_URL ?? '').trim() !== '' || process.platform === 'win32'
             config:
               serverName: ygl
@@ -356,7 +356,7 @@
               env:
                 YGL_HOME: !!js process.env.SUPERAGENT_YGL_HOME ?? (process.env.HOME ?? process.env.USERPROFILE ?? process.getBuiltinModule('node:os').homedir()).replace(/[\\/]+$/, "") + "/.ygl-trees-superagent"
           - id: mcp-ygl-win
-            name: '@deepseek-ai/dsh-mcp-client'
+            name: '@nelsonlongxiang/dsh-open-a2a-net/superagent-ygl'
             disabled: !!js (process.env.SUPERAGENT_YGL_MCP_URL ?? '').trim() !== '' || process.platform !== 'win32'
             config:
               serverName: ygl

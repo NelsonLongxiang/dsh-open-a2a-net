@@ -134,7 +134,7 @@ curl -s -X PUT -H "X-Admin-Token: <admin-token>" -H 'Content-Type: application/j
 
 | 模式 | 配置 | 什么时候用 |
 |---|---|---|
-| **本地（默认）** | 不设 `SUPERAGENT_YGL_MCP_URL`，或留空 | 宿主自己能跑 `ygl-trees`、要读写本机的团队工作区。行为与之前完全一致：每个会话在本机启动 `ygl-trees mcp`（stdio）。 |
+| **本地（默认）** | 不设 `SUPERAGENT_YGL_MCP_URL`，或留空 | 宿主自己能跑 `ygl-trees`、要读写本机的团队工作区。每个团队预设在有会话载入时，在本机启动一个 `ygl-trees mcp`（stdio），同一预设的会话共用，最后一个会话卸载后停掉。 |
 | **经市场** | `SUPERAGENT_YGL_MCP_URL=<market-url>/mcp` | 想让市场的身份、授权和审计管到 ygl 的调用；或宿主上装不了 ygl-trees。ygl 的工作区在市场那侧（1.2 的 `ygl_home`）。 |
 
 经市场时可选配置上游前缀和访问令牌。

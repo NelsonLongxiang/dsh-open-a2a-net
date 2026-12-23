@@ -97,6 +97,8 @@ const ASSIGNMENT = '[superagent assignment]'
 
 interface MountOptions {
   logBytes?: number; holdTeardown?: boolean; second?: 'loaded' | 'unloadable'; holdWake?: boolean; nativeTools?: boolean
+  /** The host tells this plugin of a session it loads, and is done with loading it once `started` says so. */
+  slowStart?: boolean
   /** The team has an observer. */
   observer?: boolean
   /** Two sessions outside the team, X and Y in this order, share the canvas `pair`. Where sessions have presets, X is a team builder. */
@@ -180,6 +182,8 @@ async function mount(extra: Partial<Config> = {}, opts: MountOptions = {}) {
   // With holdWake a wake waits until the test lets it finish, as a long log replay does.
   let openWake: () => void = () => {}
   const wakeGate = new Promise<void>(resolve => { openWake = resolve })
+  let started: () => void = () => {}
+  const start = new Promise<void>(resolve => { started = resolve })
   if (opts.noWakeFace !== true) ctx.provide('sessionController', {
     resolveAgent: (id: unknown) => {
       resumed.push(String(id))
@@ -195,6 +199,7 @@ async function mount(extra: Partial<Config> = {}, opts: MountOptions = {}) {
         if (opts.holdWake === true) await wakeGate
         agents.map.set(String(id), agent)
         ctx.emit('agent/created', { agent: agent as unknown as Agent })
+        if (opts.slowStart === true) await start
         return { agent }
       })()
     },
@@ -257,8 +262,8 @@ async function mount(extra: Partial<Config> = {}, opts: MountOptions = {}) {
     },
     /** The owner, signed in to the browser. */
     owner: async (path: string, body: unknown): Promise<Record<string, any>> => await post(path, body, mockGuiLogin()),
-    tearingDown: () => tearingDown, finishTeardown: () => { finishTeardown() }, openWake: () => { openWake() },
-    dispose: async () => { finishTeardown(); openWake(); await ctx.fiber.dispose() },
+    tearingDown: () => tearingDown, finishTeardown: () => { finishTeardown() }, openWake: () => { openWake() }, started: () => { started() },
+    dispose: async () => { finishTeardown(); openWake(); started(); await ctx.fiber.dispose() },
   }
 }
 
@@ -268,6 +273,12 @@ beforeEach(() => { released.length = 0; sweeps.stopped = false; vi.stubGlobal('W
 afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs() })
 /** From here on nothing is unloaded, and no sweep asks for a wake: what happens is what the session's load itself does. */
 const noMoreSweeps = (): void => { sweeps.stopped = true }
+/** The team memory's server: the session has its tools once it is up. */
+const memoryOf = (m: Awaited<ReturnType<typeof mount>>, a: TestAgent): { up: boolean } => {
+  const server = { up: false }
+  Object.assign(a.ctx, { [Symbol('dsh.scope')]: a, tools: { schemas: () => [], restrict: () => () => {}, get: (name: string) => name.startsWith('mcp__ygl__') ? (server.up ? {} : undefined) : m.ctx.tools.get(name) } })
+  return server
+}
 /** The team prepares each ticket in the folder of the member it goes to. The folders of the members named, in this order. */
 const preparesIn = async (m: Awaited<ReturnType<typeof mount>>, ...members: TestAgent[]): Promise<string[]> => {
   expect(await m.owner('/__dsh_a2a/superagent', { action: 'settings', settings: { prepare: { command: 'echo ready > prepared' } } })).toMatchObject({ ok: true })
@@ -614,6 +625,21 @@ describe('a member the host unloaded for being idle (#1488)', () => {
     } finally { await m.dispose() }
   }, 30_000)
 
+  it('is offered the work only after a loaded member while it is being loaded for something else', async () => {
+    const m = await mount({}, { second: 'loaded', slowStart: true })
+    try {
+      m.idle()
+      await m.gone(m.M)
+      const said = m.owner('/__dsh_a2a/user/session/prompt', { id: M_ID, mode: 'queue', text: '看一下清单' })
+      await vi.waitFor(() => { expect(m.agents.map.has(M_ID)).toBe(true) }, { timeout: 5_000 })
+      await m.work()
+      await vi.waitFor(() => { expect(m.assignmentsOf(m.N!)).toBe(1) }, { timeout: 2_000 })
+      m.started()
+      expect(await said).toMatchObject({ ok: true })
+      expect(m.assignments()).toBe(0)
+    } finally { await m.dispose() }
+  }, 30_000)
+
   it.each(['sleeps', 'is not loaded'])('#1502: is offered the work only after a loaded member, and stays unloaded when that member takes it (it %s)', async how => {
     const m = await mount({}, { second: 'loaded' })
     try {
@@ -687,6 +713,47 @@ describe('any session that joined sleeps, and is woken by what comes for it (#99
       await vi.waitFor(() => { expect(m.assignments()).toBe(1) }, { timeout: 8_000 })
       expect(m.resumed).toEqual([R_ID])
       expect(heard(m.R, '[superagent candidate]')).toHaveLength(1)
+    } finally { await m.dispose() }
+  }, 30_000)
+
+  it('while the router is being loaded, what comes for the team waits for that: each card names the team memory, whose server comes up last', async () => {
+    const m = await mount({}, { slowStart: true })
+    try {
+      const server = memoryOf(m, m.R)
+      m.idle(m.R)
+      await m.gone(m.R)
+      const asked = [await m.sa({ action: 'request', text: '核对一份清单' })]
+      await vi.waitFor(() => { expect(m.agents.map.has(R_ID)).toBe(true) }, { timeout: 5_000 })
+      asked.push(await m.sa({ action: 'request', text: '再核对一份' }))
+      await wait(200)
+      expect(m.R.steered).toEqual([])
+      server.up = true
+      m.started()
+      for (const { triggerId } of asked) {
+        await vi.waitFor(() => { expect(m.R.steered.some(text => text.includes(triggerId))).toBe(true) }, { timeout: 2_000 })
+        expect(m.R.steered.find(text => text.includes(triggerId))).toContain('this team\'s ygl-trees project is')
+      }
+    } finally { await m.dispose() }
+  }, 30_000)
+
+  it('while a member is being loaded for something else, its team\'s work waits for that, and goes to it at once then: the card names the team memory', async () => {
+    const m = await mount({}, { slowStart: true })
+    try {
+      const server = memoryOf(m, m.M)
+      m.idle()
+      await m.gone(m.M)
+      const said = m.owner('/__dsh_a2a/user/session/prompt', { id: M_ID, mode: 'queue', text: '看一下清单' })
+      await vi.waitFor(() => { expect(m.agents.map.has(M_ID)).toBe(true) }, { timeout: 5_000 })
+      await m.work()
+      await wait(200)
+      expect(m.assignments()).toBe(0)
+      server.up = true
+      m.started()
+      await vi.waitFor(() => { expect(m.assignments()).toBe(1) }, { timeout: 2_000 })
+      expect(await said).toMatchObject({ ok: true })
+      expect(m.M.steered.map(text => text.includes(ASSIGNMENT))).toEqual([false, true])
+      expect(m.M.steered[1]).toContain('team memory (ygl-trees), as part of this ticket')
+      expect(m.resumed).toEqual([M_ID])
     } finally { await m.dispose() }
   }, 30_000)
 

@@ -1575,7 +1575,12 @@ export function apply(ctx: Context, bootConfig: Config): void {
   }, 'a2a: periodic V8 heap pressure warning')
   // One the host is just loading itself is handed back at once, while its `agent/created` may still be with another listener:
   // whoever woke it has to find it here, or would wake it again, and again, and nothing else would get a turn.
-  const materializeOnce = (id: string): Promise<Agent> | undefined => wakeCoordinator.enqueue(id)?.then(agent => { takeUp(agent); return agent })
+  const materializeOnce = (id: string): Promise<Agent> | undefined => wakeCoordinator.enqueue(id)?.then(agent => {
+    takeUp(agent)
+    // What it was woken for goes to it first; then its team may hold work for it.
+    ctx.timer.timeout(() => { superagentTeams?.resumeHeld() }, 0)
+    return agent
+  })
   // #990: 30s-cached read-only session log size & RSS health snapshot (`statSync` metadata only, never reads log bodies).
   const readSessionLogHealth = createCachedSessionLogHealthReader(() => {
     const mem = process.memoryUsage()
@@ -3034,7 +3039,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     archived: id => archivedSessionFilter()?.(id) === true,
     live: id => liveRoots.has(id),
     materialize: materializeOnce,
-    woken: id => { logger.info(`a2a: seat ${id8(id)} woke for a team handover; retrying the team's held work`); for (const team of superagentTeams?.all() ?? []) team.resumeHeld() },
+    woken: id => { logger.info(`a2a: seat ${id8(id)} woke for a team handover`) },
     warn: message => { logger.warn(message) },
   })
   // #1488: the host keeps answering with the disposing agent while a member's runtime is being unloaded, and drops its
@@ -3218,7 +3223,9 @@ export function apply(ctx: Context, bootConfig: Config): void {
     bootSettled: () => Date.now() - bootStartedAt >= 120_000,
     workspaceOf: id => { const cwd = (sessionNodes.get(id)?.session as { header?: { cwd?: unknown } } | undefined)?.header?.cwd; return typeof cwd === 'string' ? cwd : asleepOf(id)?.workspace },
     hasTool: (id, name) => {
-      const own = (ctx.get('agents')?.get(SessionId(id)) as RoleAgent | undefined)?.ctx
+      const agent = ctx.get('agents')?.get(SessionId(id)) as RoleAgent | undefined, own = agent?.ctx
+      // The team memory's server may have come up after a router's tools were narrowed to those that were there.
+      if (agent !== undefined && name.startsWith('mcp__ygl__')) superagentRoleTools.sync(agent)
       // Without its own scope the question would be whether anyone on this host has the tool: a member on another host does not.
       return own !== undefined && (toolSource(own) ?? own.tools)?.get(name, scopeKeyOf(own)) !== undefined
     },
@@ -3423,6 +3430,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     ...(progressive !== undefined ? { progressive: progressive.roleHooks } : {}),
     // superagent-builder TB1: a session under the builder preset that holds no team role is the team builder.
     roleOf: id => superagentTeams?.ofSession(id)?.toolRoleOf(id) ?? (superagentTeams !== undefined ? (sessionPresetOf(id) === BUILDER_PRESET ? 'builder' : sessionPresetOf(id) === ASSISTANT_PRESET ? 'assistant' : undefined) : undefined), grantedOf: id => superagentTeams?.ofSession(id)?.grantedTools(id) ?? [], blockedOf: id => superagentTeams?.ofSession(id)?.settings.blockedTools ?? [], assistantMcpServersOf: id => assistantMcpServersOf(superagentTeams, id), onRefused: (id, role, name) => superagentTeams?.ofSession(id)?.requestTool(id, role, name),
+    yglInstalled: () => yglCapabilities().version !== undefined,
     agentOf: id => ctx.get('agents')?.get(SessionId(id)) as RoleAgent | undefined,
     haltedOf: id => superagentTeams?.ofSession(id)?.haltedOf(id),
     isLocalReceiptNote: (agent, args) => localSessionReceiptNote(args, agent as unknown as Agent) !== undefined,

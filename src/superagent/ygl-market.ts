@@ -43,27 +43,30 @@ function aliasContext(ctx: Context, prefix: string, mount: MarketYglMountHandle)
   })
 }
 
+/** The host's own MCP client, held to the host's plugin policy as any row is; undefined when the row was taken down meanwhile. */
+export async function hostMcpClient(ctx: Context): Promise<{ Config?: (input: unknown) => unknown; apply?: (context: Context, input: unknown) => Promise<void> } | undefined> {
+  const loader = ctx.get('loader')!
+  if (ctx.get('profileContext') !== undefined) {
+    const boot = await loader.import('@deepseek-ai/dsh-app-boot') as {
+      prepareProfileEntries?: (context: Context, rows: { name: string }[], base?: string) => { disabled?: unknown }[]
+    }
+    if (ctx.fiber.uid === null) return undefined
+    if (typeof boot.prepareProfileEntries !== 'function') throw new Error('superagent: host has no plugin compatibility preflight')
+    const admitted = boot.prepareProfileEntries(ctx, [{ name: MCP_CLIENT }], ctx.baseUrl ?? loader.ctx.baseUrl)
+    if (admitted.length !== 1 || admitted[0]?.disabled === true) throw new Error('superagent: host compatibility policy denied the MCP client')
+  }
+  const client = await loader.import(MCP_CLIENT) as object
+  return ctx.fiber.uid === null ? undefined : client
+}
+
 export async function apply(ctx: Context, config: MarketConfig): Promise<void> {
   const { url, headers, upstreamPrefix = 'ygllc' } = config
   const problem = marketYglProblem(url)
   if (problem !== undefined) throw new Error(problem)
   if (!url.trim()) throw new Error('SUPERAGENT_YGL_MCP_URL is required for the market preset')
   if (!MARKET_YGL_PREFIX.test(upstreamPrefix)) throw new Error(YGL_MCP_PREFIX_ENV + ' has an invalid upstream prefix')
-  const loader = ctx.get('loader')!
-  if (ctx.get('profileContext') !== undefined) {
-    const boot = await loader.import('@deepseek-ai/dsh-app-boot') as {
-      prepareProfileEntries?: (context: Context, rows: { name: string }[], base?: string) => { disabled?: unknown }[]
-    }
-    if (ctx.fiber.uid === null) return
-    if (typeof boot.prepareProfileEntries !== 'function') throw new Error('superagent: host has no plugin compatibility preflight')
-    const admitted = boot.prepareProfileEntries(ctx, [{ name: MCP_CLIENT }], ctx.baseUrl ?? loader.ctx.baseUrl)
-    if (admitted.length !== 1 || admitted[0]?.disabled === true) throw new Error('superagent: host compatibility policy denied the market MCP client')
-  }
-  const client = await loader.import(MCP_CLIENT) as {
-    Config?: (input: unknown) => unknown
-    apply?: (context: Context, input: unknown) => Promise<void>
-  }
-  if (ctx.fiber.uid === null) return
+  const client = await hostMcpClient(ctx)
+  if (client === undefined) return
   if (typeof client.apply !== 'function' || typeof client.Config !== 'function') throw new Error('superagent: incompatible market MCP client module')
   const tokenConfigured = Object.entries(headers ?? {}).some(([key, value]) => key.toLowerCase() === 'authorization' && typeof value === 'string' && value.trim() !== '')
   const mount = trackMarketYglMount({ url: url.trim(), upstreamPrefix, tokenConfigured })
