@@ -48,6 +48,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { apply, type Config } from '../../src/index.ts'
 import { signOriginClaim } from '../../src/origin-claim.ts'
+import { RECEIPT_UNLOADED_RETRY_MS } from '../../src/receipt-outbox.ts'
 import { REMINDER_MIN_MS, REMINDER_WARNING_MS } from '../../src/reconciliation-state.ts'
 import { SuperagentHost } from '../../src/superagent/host/index.ts'
 import { mkdtempSync } from '../temp-dirs.ts'
@@ -1323,6 +1324,67 @@ describe('any session that joined sleeps, and is woken by what comes for it (#99
     } finally { await m.dispose() }
   }, 30_000)
 
+  it('a session that owed an answer when the host went down is woken once the host is started again, and reminded', async () => {
+    const m = await mount(quiet, { pair: true })
+    let again: Awaited<ReturnType<typeof mount>> | undefined
+    const clock = vi.spyOn(Date, 'now')
+    try {
+      m.Y.mute = true
+      expect(await m.tool('a2a_route', m.X, { team: 'dsh/b8888888', message: '看一下清单', async: true })).toMatchObject({ ok: true })
+      await vi.waitFor(() => { expect(heard(m.Y, '看一下清单')).toHaveLength(1) }, { timeout: 5_000 })
+      await m.dispose()
+      const later = Date.now() + 3 * 3_600_000
+      clock.mockImplementation(() => later)
+      again = await mount(quiet, { pair: true, home: m.home, loaded: [R_ID, M_ID, X_ID] })
+      const { ctx, resumed, X, Y } = again
+      Y.mute = true
+      // The host looks for overdue receipts once a minute, and whenever a session falls idle.
+      const look = async (): Promise<void> => { ctx.emit('agent/status', { agent: X as unknown as Agent, status: 'idle' }); await wait(100) }
+      await look()
+      await vi.waitFor(() => { expect(resumed).toEqual([Y_ID]) }, { timeout: 5_000 })
+      for (let i = 0; i < 3; i++) await look()
+      expect([resumed, Y.steered.filter(said => said.startsWith('[A2A reconciliation reminder]')).length]).toEqual([[Y_ID], 1])
+    } finally { clock.mockRestore(); await (again ?? m).dispose() }
+  }, 30_000)
+
+  it('an answer goes out as soon as who waits for it is loaded, when it could not be woken before', async () => {
+    const m = await mount(quiet, { pair: true })
+    try {
+      m.Y.mute = true
+      const sent = await m.tool('a2a_route', m.X, { team: 'dsh/b8888888', message: '看一下清单', async: true })
+      m.idle(m.X)
+      await m.gone(m.X)
+      m.broken.add(X_ID)
+      expect(await m.tool('a2a_route', m.Y, { team: 'dsh/a7777777', message: `[A2A receipt] task ${String(sent.task_id)} 看过了`, async: true })).toMatchObject({ ok: false })
+      m.broken.delete(X_ID)
+      expect(await m.owner('/__dsh_a2a/dispatch', { team: 'dsh/a7777777', message: '还在吗' })).toMatchObject({ ok: true })
+      await vi.waitFor(() => { expect(heard(m.X, '看过了')).toHaveLength(1) }, { timeout: 5_000 })
+      await vi.waitFor(async () => { expect((await rowOf(m, Y_ID)).awake).not.toContain('unsettled-tasks') }, { timeout: 5_000 })
+    } finally { await m.dispose() }
+  }, 30_000)
+
+  it('an answer that could not be delivered goes out once the host is started again, though who gave it is not loaded', async () => {
+    const m = await mount({ ...quiet, wakeMemoryBudgetMiB: 100 } as Partial<Config>, { pair: true })
+    let again: Awaited<ReturnType<typeof mount>> | undefined
+    const clock = vi.spyOn(Date, 'now')
+    try {
+      m.Y.mute = true
+      const sent = await m.tool('a2a_route', m.X, { team: 'dsh/b8888888', message: '看一下清单', async: true })
+      expect(sent, JSON.stringify(sent)).toMatchObject({ ok: true })
+      m.idle(m.X)
+      await m.gone(m.X)
+      expect(await m.tool('a2a_route', m.Y, { team: 'dsh/a7777777', message: `[A2A receipt] task ${String(sent.task_id)} 看过了`, async: true })).toMatchObject({ ok: false })
+      await m.dispose()
+      const later = Date.now() + RECEIPT_UNLOADED_RETRY_MS
+      clock.mockImplementation(() => later)
+      again = await mount(quiet, { pair: true, home: m.home, loaded: [R_ID, M_ID] })
+      const { ctx, resumed, R, X } = again
+      ctx.emit('agent/status', { agent: R as unknown as Agent, status: 'idle' })
+      await vi.waitFor(() => { expect(heard(X, '看过了')).toHaveLength(1) }, { timeout: 5_000 })
+      expect(resumed).toEqual([Y_ID, X_ID])
+    } finally { clock.mockRestore(); await (again ?? m).dispose() }
+  }, 30_000)
+
   it('a session that took over another\'s task stays loaded until it has answered, and the other sleeps', async () => {
     const m = await mount(quiet, { pair: true })
     try {
@@ -1335,7 +1397,38 @@ describe('any session that joined sleeps, and is woken by what comes for it (#99
       await m.gone(m.X)
       await wait(200)
       expect((await rowOf(m, Y_ID)).awake).toEqual(['unsettled-tasks'])
+      // The host looks for overdue answers whenever a session falls idle: who handed the task on owes nothing, and is left asleep.
+      for (let i = 0; i < 3; i++) { m.ctx.emit('agent/status', { agent: m.R as unknown as Agent, status: 'idle' }); await wait(100) }
+      expect(m.resumed).toEqual([])
     } finally { await m.dispose() }
+  }, 30_000)
+
+  it('a session that took over another\'s task is the one woken for it once the host is started again, and the one reminded, though the other had been before', async () => {
+    const m = await mount(quiet, { pair: true })
+    let again: Awaited<ReturnType<typeof mount>> | undefined
+    const clock = vi.spyOn(Date, 'now')
+    const reminders = (agent: TestAgent): number => agent.steered.filter(said => said.startsWith('[A2A reconciliation reminder]')).length
+    try {
+      m.X.mute = m.Y.mute = true
+      const sent = await m.owner('/__dsh_a2a/dispatch', { team: 'dsh/canvas/pair', message: '看一下清单' })
+      expect(sent, JSON.stringify(sent)).toMatchObject({ ok: true })
+      const first = Date.now() + 3 * 3_600_000
+      clock.mockImplementation(() => first)
+      m.ctx.emit('agent/status', { agent: m.X as unknown as Agent, status: 'idle' })
+      await vi.waitFor(() => { expect(reminders(m.X)).toBe(1) }, { timeout: 5_000 })
+      const over = await m.tool('a2a_route', m.X, { team: 'dsh/b8888888', message: '你来看', handoff_task_id: String(sent.task_id), async: true })
+      expect(over, JSON.stringify(over)).toMatchObject({ ok: true })
+      await m.dispose()
+      clock.mockImplementation(() => first + 3_600_000)
+      again = await mount(quiet, { pair: true, home: m.home, loaded: [R_ID, M_ID] })
+      const { ctx, resumed, R, X, Y } = again
+      Y.mute = true
+      const look = async (): Promise<void> => { ctx.emit('agent/status', { agent: R as unknown as Agent, status: 'idle' }); await wait(100) }
+      await look()
+      await vi.waitFor(() => { expect(resumed).toEqual([Y_ID]) }, { timeout: 5_000 })
+      for (let i = 0; i < 3; i++) await look()
+      expect([resumed, reminders(X), reminders(Y)]).toEqual([[Y_ID], 0, 1])
+    } finally { clock.mockRestore(); await (again ?? m).dispose() }
   }, 30_000)
 
   it('a session outside the team: a message nobody expects a receipt for does not keep it loaded', async () => {

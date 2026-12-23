@@ -5,7 +5,7 @@ import { readFileSync,writeFileSync } from 'node:fs'
 import { mkdtempSync } from '../temp-dirs.ts'
 import { TaskLedger } from '../../src/task-ledger.ts'
 import { ReconciliationReminders } from '../../src/reconciliation-reminders.ts'
-import { ReceiptOutbox, receiptBirth,receiptTransportId,receiptPayloadHash,parseReceiptOutbox,type ReceiptOutboxRecord } from '../../src/receipt-outbox.ts'
+import { ReceiptOutbox, RECEIPT_UNLOADED_RETRY_MS, receiptBirth,receiptTransportId,receiptPayloadHash,parseReceiptOutbox,type ReceiptOutboxRecord } from '../../src/receipt-outbox.ts'
 function fixture(){
  let now=1_000_000
  const file=join(mkdtempSync(join(tmpdir(),'receipt-outbox-')),'tasks.json'),ledger=new TaskLedger(file,{now:()=>now}),target='alpha/bbbbbbbb',author='beta/aaaaaaaa',text='[A2A receipt] task job completed with original words'
@@ -100,8 +100,15 @@ describe('authored receipt return outbox',()=>{
   const restored=new ReceiptOutbox({...f.deps,ledger,deliver,settle,now:()=>1_001_000});await restored.scan();expect(deliver).toHaveBeenCalledTimes(1);expect(deliver.mock.calls[0]![1]).toBe(true);expect(deliver.mock.calls[0]![0].transportId).toBe(f.make().transportId);expect(ledger.archive()).toHaveLength(1)
  })
  it('route unavailable schedules long delay, sends one nonreceipt notice, and original result stays owed',async()=>{
-  const f=fixture();f.ledger.prepareReceipt(f.make());f.validate.mockResolvedValue({ok:false,code:'RECEIPT_ROUTE_UNAVAILABLE',retry:true} as never)
+  const f=fixture(),nowhere={...f.make(),lane:{kind:'unresolved' as const}};f.ledger.prepareReceipt({...nowhere,payloadHash:receiptPayloadHash(nowhere)});f.validate.mockResolvedValue({ok:false,code:'RECEIPT_ROUTE_UNAVAILABLE',retry:true} as never)
   await f.worker.scan();await f.worker.scan();expect(f.deliver).not.toHaveBeenCalled();expect(f.notify).toHaveBeenCalledTimes(1);expect(f.schedule).toHaveBeenCalledWith(2*60*60_000);expect(f.ledger.find('job')?.status).toBe('pending');expect(f.ledger.archive()).toEqual([])
+ })
+ it.each([['RECEIPT_ROUTE_UNAVAILABLE','session-caller','session-author'],['RECEIPT_AUTHOR_UNAVAILABLE','session-author','session-caller']])('%s: what waits for a session of this host goes out as soon as that one is loaded, or is tried again after ten minutes',async(code,awaited,other)=>{
+  const f=fixture();f.ledger.prepareReceipt(f.make());f.validate.mockResolvedValue({ok:false,code,retry:true} as never)
+  await f.worker.scan();expect(f.schedule.mock.calls).toEqual([[RECEIPT_UNLOADED_RETRY_MS]])
+  f.advance(RECEIPT_UNLOADED_RETRY_MS-1);await f.worker.scan();expect(f.validate).toHaveBeenCalledTimes(1);f.advance(1);await f.worker.scan();expect(f.validate).toHaveBeenCalledTimes(2)
+  f.validate.mockResolvedValue({ok:true});f.worker.loaded(other);await f.worker.scan();expect(f.deliver).not.toHaveBeenCalled()
+  f.worker.loaded(awaited);await vi.waitFor(()=>{expect(f.ledger.archive()).toHaveLength(1)});expect(f.deliver).toHaveBeenCalledTimes(1)
  })
  it('revocation, changed identity or terminal refusal blocks without falling back to owner',async()=>{
   const f=fixture();f.ledger.prepareReceipt(f.make());f.validate.mockResolvedValue({ok:false,code:'RECEIPT_AUTHORITY_CHANGED',retry:false} as never);await f.worker.scan();f.advance(3*60*60_000);await f.worker.scan();expect(f.deliver).not.toHaveBeenCalled();expect(f.ledger.receiptFor('job')?.phase).toBe('blocked');expect(f.ledger.list()).toHaveLength(1)

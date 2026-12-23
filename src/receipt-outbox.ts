@@ -96,6 +96,11 @@ export interface ReceiptOutboxDeps {
   now?: () => number
 }
 export const RECEIPT_OUTBOX_FAST_DELAYS = [1000,2000,4000,8000,16000,30000] as const
+/** A receipt that waits for a session of this host to be loaded goes out as soon as it is; when nobody loads it, it is tried again after this. */
+export const RECEIPT_UNLOADED_RETRY_MS = 10*60_000
+/** The session of this host a receipt waits for: the one that wrote it, or the one that gets it. */
+const waitsFor = (r:Pick<ReceiptOutboxRecord,'authorId'|'lane'>,code:string|undefined):string|undefined =>
+  code==='RECEIPT_AUTHOR_UNAVAILABLE'?r.authorId:code==='RECEIPT_ROUTE_UNAVAILABLE'&&r.lane.kind==='local-session'?r.lane.sessionId:undefined
 /** One host owns a ledger. Flights precede the first await; the shared atomic ledger owns crash safety. */
 export class ReceiptOutbox {
   private stopped=false
@@ -108,6 +113,16 @@ export class ReceiptOutbox {
     try {
       const next=this.d.ledger.receipts().filter(r=>r.phase!=='blocked'&&r.nextAt<=this.now()&&this.d.ledger.find(r.taskId)?.status==='pending').sort((a,b)=>a.nextAt-b.nextAt)[0]
       if(next)await this.send(next.taskId)
+    }catch{this.d.warn('RECEIPT_OUTBOX_SCAN_FAILED')}
+  }
+  /** A session of this host was loaded: what waited for it goes out. */
+  loaded(id:string):void {
+    if(this.stopped)return
+    try {
+      for(const r of this.d.ledger.receipts())if(r.phase!=='blocked'&&waitsFor(r,r.code)===id) {
+        this.d.ledger.updateReceipt(r.taskId,r.transportId,{nextAt:this.now()})
+        void this.send(r.taskId)
+      }
     }catch{this.d.warn('RECEIPT_OUTBOX_SCAN_FAILED')}
   }
   send(taskId:string):Promise<ReceiptAttemptResult> {
@@ -149,7 +164,7 @@ export class ReceiptOutbox {
   }
   private delay(attempts:number):number {return this.delays[Math.min(attempts-1,this.delays.length)]??REMINDER_LONG_MS}
   private failure(record:ReceiptOutboxRecord,result:Extract<ReceiptAttemptResult,{confirmed:false}>):ReceiptAttemptResult {
-    const next=this.d.ledger.updateReceipt(record.taskId,record.transportId,{phase:result.retry?(result.unknown||record.phase==='sending'&&result.code==='RECEIPT_ROUTE_UNAVAILABLE'?'sending':'ready'):'blocked',code:result.code,nextAt:this.now()+(result.code==='RECEIPT_ROUTE_UNAVAILABLE'?REMINDER_LONG_MS:this.delay(Math.max(1,record.attempts)))})
+    const next=this.d.ledger.updateReceipt(record.taskId,record.transportId,{phase:result.retry?(result.unknown||record.phase==='sending'&&result.code==='RECEIPT_ROUTE_UNAVAILABLE'?'sending':'ready'):'blocked',code:result.code,nextAt:this.now()+(waitsFor(record,result.code)!==undefined?RECEIPT_UNLOADED_RETRY_MS:result.code==='RECEIPT_ROUTE_UNAVAILABLE'?REMINDER_LONG_MS:this.delay(Math.max(1,record.attempts)))})
     if(next.notifiedAt===undefined) {
       this.d.ledger.updateReceipt(record.taskId,record.transportId,{notifiedAt:this.now()})
       try {this.d.notify(next)}catch{this.d.warn('RECEIPT_DELIVERY_NOTICE_FAILED')}

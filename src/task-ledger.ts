@@ -525,6 +525,8 @@ export class TaskLedger {
     const verdict = validateLocalDelegation(row, input, canvasMembers, this.now())
     if (!verdict.ok || row === undefined) return verdict
     row.delegations = verdict.delegations
+    // What the reminders remember is of the session that had it: whoever has it now is reminded from the start.
+    delete this.reminders[taskId]
     this.persist()
     return verdict
   }
@@ -1211,7 +1213,7 @@ export class TaskLedger {
         const recoveredAt=this.now()
         for(const row of this.tasks) {
           if(row.status!=='pending'||!Object.hasOwn(snapshot.reconciliationReminders??{},row.taskId)||this.reminders[row.taskId])continue
-          this.reminders[row.taskId]={version:1,targetId:row.receiverSessionId??'unresolved-metadata-reset',attempts:3,deliveredCount:0,lastAttemptAt:recoveredAt,nextAt:recoveredAt+REMINDER_LONG_MS,requestId:'metadata-reset',lastResult:'unknown',diagnostic:'metadata-reset'}
+          this.reminders[row.taskId]={version:1,targetId:'unresolved-metadata-reset',attempts:3,deliveredCount:0,lastAttemptAt:recoveredAt,nextAt:recoveredAt+REMINDER_LONG_MS,requestId:'metadata-reset',lastResult:'unknown',diagnostic:'metadata-reset'}
         }
       }
       this.counters.restoreTrimmed += Math.max(0, restored.length - this.tasks.length)
