@@ -38,6 +38,14 @@ export interface Asleep {
   readonly stopReason?: string | undefined
 }
 
+/** What the host's own list says of each session it has stored, read without loading any. */
+export async function storedSessions(controller: unknown): Promise<Map<string, { title?: unknown; workspace?: string; preset?: unknown }>> {
+  const host = controller as { list?(request: object, signal: AbortSignal): Promise<{ items: ReadonlyArray<{ sessionId: string; cwd?: string; projections?: { values?: { title?: unknown; agentPreset?: unknown } } }> }> } | undefined
+  if (typeof host?.list !== 'function') throw new Error('this host does not list its sessions')
+  const { items } = await host.list({}, AbortSignal.timeout(60_000))
+  return new Map(items.map(({ sessionId, cwd, projections }) => [String(sessionId), { title: projections?.values?.title, ...(cwd !== undefined ? { workspace: cwd } : {}), preset: projections?.values?.agentPreset }]))
+}
+
 /** A session's title in the host's list, when it has one, and whether a person set it. */
 export interface SessionTitle { readonly title?: string; readonly pinned: boolean }
 

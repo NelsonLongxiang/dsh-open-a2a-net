@@ -3,8 +3,8 @@
   "sourceCommit": "21a5119",
   "scope": "Committed source only; no deployment inference",
   "sources": {
-    "src/index.ts": "5f62e840e40fd712ecb788ef65f7bbc69706f8b1ccf511907a59925b202cb413",
-    "src/faces/admin.ts": "16abbbb4590835b7e6265e6cdd20bd09e52089b626f027f86226163360c3b75d",
+    "src/index.ts": "017069e4d1497b512a57a21bb34d82556984b139ca1986c80283e566ee19838e",
+    "src/faces/admin.ts": "ccece17c1593dbf8a38d8ca18418427259d035072235d1d74ca37a8d0c338824",
     "src/canvas-store.ts": "7349ac48c7f5ca199a5113ae4304d2114f3d53fe5bdd72e61d7442526a6ac8a3",
     "src/peer-store.ts": "c810b66135db2c618b7a9e7d0c43bbdbddb8982faf0e1ac236477cb6b3efcde2",
     "src/cli-deposit.ts": "bfe68f078616ef0854496448de0d982a9808e37bb41edf92518dfcaf7bb8a59d",
@@ -63,13 +63,13 @@
     {
       "page": "p1-arch",
       "cell": "b3",
-      "ref": "src/index.ts:4940",
+      "ref": "src/index.ts:4957",
       "expect": "function callerLinkedToThisHost(caller: string, callerUrl: string, callerCard: A2aPeerCard | undefined): boolean {"
     },
     {
       "page": "p1-arch",
       "cell": "b4",
-      "ref": "src/index.ts:2384",
+      "ref": "src/index.ts:2401",
       "expect": "function exposureDescription(description: string): string | undefined {"
     },
     {
@@ -105,7 +105,7 @@
     {
       "page": "p1-arch",
       "cell": "c1",
-      "ref": "src/index.ts:3142",
+      "ref": "src/index.ts:3159",
       "expect": "path: '/.well-known/agent-card.json',"
     },
     {
@@ -147,7 +147,7 @@
     {
       "page": "p1-arch",
       "cell": "c5",
-      "ref": "src/index.ts:5553",
+      "ref": "src/index.ts:5570",
       "expect": "path: '/__dsh_a2a/dispatch',"
     },
     {
@@ -225,7 +225,7 @@
     {
       "page": "p1-arch",
       "cell": "e3",
-      "ref": "src/index.ts:6944",
+      "ref": "src/index.ts:6961",
       "expect": "const callerNodeId = originAgentId"
     },
     {
@@ -267,7 +267,7 @@
     {
       "page": "p1-arch",
       "cell": "f1",
-      "ref": "src/index.ts:6082",
+      "ref": "src/index.ts:6099",
       "expect": "function memoizedCardFetch(): ZoneCardFetch {"
     },
     {
@@ -279,13 +279,13 @@
     {
       "page": "p1-arch",
       "cell": "f3",
-      "ref": "src/index.ts:4470",
+      "ref": "src/index.ts:4487",
       "expect": "const result=await receiptOutbox.send(record.taskId)"
     },
     {
       "page": "p1-arch",
       "cell": "f3",
-      "ref": "src/index.ts:4480",
+      "ref": "src/index.ts:4497",
       "expect": "function armReceiptAutosend(target: Agent, taskId: string, callerTeam: string | undefined, deliveredText: string, steerFloor: number): void {"
     },
     {
@@ -303,7 +303,7 @@
     {
       "page": "p1-arch",
       "cell": "c6",
-      "ref": "src/index.ts:2999",
+      "ref": "src/index.ts:3016",
       "expect": "registerAdminFaces(webServer, {"
     },
     {

@@ -16,7 +16,8 @@
   --n-error-ink:#fecaca; --n-error-panel:#2a0d10f2; --n-shadow:rgba(0,0,0,.35);
 }
 @media (prefers-color-scheme: light){
-  :root{ --n-bg:#eef2fa; --n-ink:#1a2438; --n-ink-muted:#5a6580; --n-panel:#ffffff;
+  :root{ color-scheme:light;
+         --n-bg:#eef2fa; --n-ink:#1a2438; --n-ink-muted:#5a6580; --n-panel:#ffffff;
          --n-live:#157a37; --n-border:#c6d0e6; --n-act:#a84d08;
          --n-danger:#b91c1c; --n-accent:#6d28d9;
          --n-cold:#636c81; --n-canvas:#0e7490;
@@ -25,13 +26,14 @@
 }
 @media (min-width:1440px){ :root{ --n-rail-w:340px } }
 html,body,#app{height:100%;margin:0}
+/* What is hidden stays hidden, whatever display its class sets. */
+[hidden]{display:none!important}
 body{background:var(--n-bg);color:var(--n-ink);font:13px/1.45 system-ui,"Segoe UI",Roboto,"PingFang SC","Microsoft YaHei",sans-serif}
 
 .wb{display:flex;flex-direction:column;height:100%}
 .wb-header{display:flex;align-items:center;gap:12px;padding:8px 14px;border-bottom:1px solid var(--n-border);background:var(--n-panel)}
 .wb-title{display:flex;align-items:center;gap:10px;font-weight:600;font-size:14px;white-space:nowrap}
 .wb-badge{font-size:11px;font-weight:400;color:var(--n-ink-muted);border:1px solid var(--n-border);border-radius:99px;padding:1px 8px}
-.wb-badge[hidden]{display:none}
 .wb-row-remote{margin-left:6px;padding:0 6px;border:1px solid currentColor;border-radius:99px;font-size:10.5px;color:var(--n-ink-muted);vertical-align:1px}
 .wb-header-stats{display:flex;gap:16px;font-size:12px;color:var(--n-ink-muted);flex-wrap:wrap;min-width:0}
 .wb-header-stats .wb-kv{display:flex;gap:6px}
@@ -98,7 +100,6 @@ body{background:var(--n-bg);color:var(--n-ink);font:13px/1.45 system-ui,"Segoe U
 .wb-member-result{flex-basis:100%;font-size:12px;line-height:1.5;overflow-wrap:anywhere}
 .wb-member-result[role=alert]{color:var(--n-danger)}
 .wb-cli-home{display:flex;flex-wrap:wrap;gap:6px;padding:8px;margin:4px 0 10px;border:1px solid var(--n-border);border-radius:6px}
-.wb-cli-home [hidden]{display:none}
 .wb-cli-home .wb-hint{flex-basis:100%;margin-top:0}
 .wb-cli-home .wb-member-pick{min-width:0;max-width:100%}
 .wb-member-pick,.wb-member-manual{background:var(--n-panel);border:1px solid var(--n-border);color:var(--n-ink);
@@ -185,11 +186,9 @@ body{background:var(--n-bg);color:var(--n-ink);font:13px/1.45 system-ui,"Segoe U
 .wb-chat .wb-icon-btn{display:inline-flex;width:28px;height:28px;font-size:13px;flex:none;border-color:transparent}
 .wb-chat .wb-icon-btn:hover{border-color:var(--n-border)}
 .wb-chat .wb-icon-btn:focus-visible{outline:2px solid var(--n-accent);outline-offset:1px}
-.wb-chat .wb-chat-back[hidden]{display:none}
 .wb-chat-info-btn[aria-expanded="true"]{border-color:var(--n-accent);color:var(--n-accent)}
 .wb-chat-info{flex:none;display:flex;flex-direction:column;gap:4px;padding:8px 12px;font-size:12px;
   border-bottom:1px solid var(--n-border);background:color-mix(in srgb,var(--n-bg) 55%,var(--n-panel))}
-.wb-chat-info[hidden]{display:none}
 .wb-chat-info .wb-kv-v{font-family:ui-monospace,Consolas,monospace;font-size:11.5px}
 .wb-chat-thread{flex:1 1 auto;min-height:0;overflow-y:auto;overscroll-behavior:contain;
   display:flex;flex-direction:column;gap:10px;padding:12px}
@@ -197,7 +196,6 @@ body{background:var(--n-bg);color:var(--n-ink);font:13px/1.45 system-ui,"Segoe U
 .wb-chat-log,.wb-chat-sent{display:flex;flex-direction:column;gap:10px}
 .wb-chat-notice{align-self:center;max-width:92%;text-align:center;font-size:11.5px;line-height:1.5;
   color:var(--n-ink-muted);border:1px dashed var(--n-border);border-radius:8px;padding:6px 10px}
-.wb-chat-notice[hidden]{display:none}
 .wb-chat-empty{align-self:center;padding:24px 8px;font-size:12px;color:var(--n-ink-muted);text-align:center}
 .wb-chat-empty.is-error{color:var(--n-danger)}
 .wb-msg{display:flex;flex-direction:column;gap:4px;max-width:86%;padding:8px 11px;border-radius:12px;
@@ -300,7 +298,6 @@ body{background:var(--n-bg);color:var(--n-ink);font:13px/1.45 system-ui,"Segoe U
 .wb-tab:hover{color:var(--n-ink)}
 .wb-tab.is-active{color:var(--n-ink);border-bottom-color:var(--n-accent);font-weight:600}
 .wb-tab:focus-visible{outline:2px solid var(--n-accent);outline-offset:-2px;border-radius:6px 6px 0 0}
-.wb-tab[hidden]{display:none}
 .wb-tab-badge{font:10.5px/16px ui-monospace,Consolas,monospace;color:var(--n-ink-muted);font-weight:400}
 .wb-tab-badge:empty{display:none}
 .wb-tab-badge.is-danger,.wb-tab-badge.is-warn,.wb-tab-badge.is-accent{padding:0 6px;border-radius:99px;border:1px solid currentColor}
@@ -309,7 +306,6 @@ body{background:var(--n-bg);color:var(--n-ink);font:13px/1.45 system-ui,"Segoe U
 .wb-tab-badge.is-accent{color:var(--n-accent)}
 .wb-tabpanels{flex:1 1 auto;min-height:0;display:flex;flex-direction:column}
 .wb-tabpanel{flex:1 1 auto;min-height:0;overflow-y:auto;overscroll-behavior:contain;padding:8px 10px 16px}
-.wb-tabpanel[hidden]{display:none}
 .wb-tabpanel:focus-visible{outline:2px solid var(--n-accent);outline-offset:-2px}
 .wb-tabpanel .wb-pane{display:flex;flex-direction:column;gap:8px}
 
@@ -437,24 +433,21 @@ body{background:var(--n-bg);color:var(--n-ink);font:13px/1.45 system-ui,"Segoe U
 .wb-sa-decision{font-size:11.5px;color:var(--n-ink-muted);overflow-wrap:anywhere}
 
 .wb-sa-teambar{display:flex;align-items:center;gap:8px;padding:0 0 8px}
-.wb-sa-teambar[hidden]{display:none}
 .wb-sa-teambar .wb-sa-select{flex:1;min-width:0}
 .wb-sa-addteam{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:0 0 8px}
-.wb-sa-addteam[hidden]{display:none}
 /* The team page's 搜索 (upstream's search): a box above the views, its results a dropdown. */
 .wb-sa-searchwrap{position:relative;padding:0 0 8px}
 .wb-sa-search{width:100%;box-sizing:border-box}
-.wb-sa-drop{position:absolute;top:100%;left:0;right:0;z-index:30;max-height:320px;overflow:auto;background:var(--bg-panel,#fff);border:1px solid var(--border,#ccc);border-radius:8px;box-shadow:0 8px 24px rgba(0,0,0,.18)}
-.wb-sa-drop[hidden]{display:none}
-.wb-sa-hit{display:flex;gap:8px;align-items:baseline;width:100%;text-align:left;padding:6px 10px;border:0;background:none;cursor:pointer;font:inherit}
-.wb-sa-hit:hover{background:var(--bg-hover,#f0f0f0)}
-.wb-sa-hit-kind{flex:none;font-size:12px;color:var(--muted,#888)}
+.wb-sa-drop{position:absolute;top:100%;left:0;right:0;z-index:30;max-height:320px;overflow:auto;background:var(--n-panel);border:1px solid var(--n-border);border-radius:8px;box-shadow:0 8px 24px var(--n-shadow)}
+.wb-sa-hit{display:flex;gap:8px;align-items:baseline;width:100%;text-align:left;padding:6px 10px;border:0;background:none;color:var(--n-ink);cursor:pointer;font:inherit}
+.wb-sa-hit:hover{background:var(--n-bg)}
+.wb-sa-hit-kind{flex:none;font-size:12px;color:var(--n-ink-muted)}
 .wb-sa-hit-text{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 /* A search result the person opened: flash the row it located. */
 .is-flash{outline:2px solid var(--accent,#4a90d9);outline-offset:2px;transition:outline-color .4s}
 /* The settings saves, under 设置. */
 .wb-sa-hist{padding:4px 0}
-.wb-sa-hist-line{font-size:12px;color:var(--muted,#888);word-break:break-all}
+.wb-sa-hist-line{font-size:12px;color:var(--n-ink-muted);word-break:break-all}
 /* T8: 等你拍板 — the decision cards in 待你处理 (wb-decisions.ts). */
 .wb-sa-decision-card{display:flex;flex-direction:column;gap:6px}
 .wb-sa-decision-head{display:flex;flex-wrap:wrap;gap:8px;align-items:baseline;font-size:11.5px;color:var(--n-ink-muted)}
@@ -485,7 +478,6 @@ body{background:var(--n-bg);color:var(--n-ink);font:13px/1.45 system-ui,"Segoe U
 
 /* #838 S2e: browser-owner host-pairings panel mounted inside the 主机 tab. */
 .wb-host-pairings{margin-top:12px;padding-top:10px;border-top:1px solid var(--n-line,rgba(127,127,127,.22));display:flex;flex-direction:column;gap:8px;overflow-wrap:anywhere}
-.wb-host-pairings [hidden]{display:none}
 .wb-host-pairings .wb-btn{margin:0;align-self:flex-start}
 .wb-host-pair-own,.wb-host-pair-propose,.wb-host-pair-propose-relay,.wb-host-pair-pending,.wb-host-pair-paired{display:flex;flex-direction:column;gap:6px}
 .wb-host-pair-relays>*+*{margin-top:6px}

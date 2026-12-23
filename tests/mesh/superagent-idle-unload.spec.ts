@@ -192,6 +192,8 @@ async function mount(extra: Partial<Config>, opts: MountOptions = {}) {
       ctx.emit('agent/created', { agent: agent as unknown as Agent })
       return { agent }
     },
+    // The host's own list names a stored session without loading it.
+    list: async () => ({ items: all.map(a => ({ sessionId: a.id, cwd: `/work/${String(a.id).slice(-4)}`, projections: { values: { title: a.session.title, agentPreset: 'superagent-member' } } })) }),
   } as never)
   // The agent loop's lifecycle for each session: disposing it takes the session out of the registry, as the host's does.
   // With holdTeardown the teardown waits until the test lets it finish, as a slow one does.
@@ -852,6 +854,10 @@ describe('any session that joined sleeps, and is woken by what comes for it (#99
       // Nobody has to open it, and the pages list it asleep since the host was started.
       expect([resumed, await healthLater(again)]).toEqual([[], []])
       expect((await rowOf(again, M_ID)).asleepSince).toBeGreaterThanOrEqual(started)
+      // They name it as the host's own list does, and so does the card.
+      const shown = { name: 'member', workspace: `/work/${M_ID.slice(-4)}` }
+      await vi.waitFor(async () => { expect(await rowOf(again!, M_ID)).toMatchObject({ ...shown, preset: 'superagent-member', live: false }) })
+      expect(JSON.stringify(await again.card())).toContain(JSON.stringify(shown).slice(1, -1))
       await again.work()
       await vi.waitFor(() => { expect(assignments()).toBe(1) }, { timeout: 8_000 })
       await wait(300)
