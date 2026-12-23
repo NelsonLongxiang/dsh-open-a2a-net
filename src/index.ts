@@ -52,7 +52,7 @@ import { createLiveNetConfig, forgetPeerEntries } from './live-net-config.ts'
 import { CLI_HANDLE_RE, CliDepositStore, markReturnedReceipt, remoteCliTarget, type ReceiptSettlement } from './cli-deposit.ts'
 import { WakeBlockedError, WakeCoordinator, canQueueBlockedWake, heapPressureWarning, isGlobalWakeBudgetBlock, readProcessSwapBytes, wakeRefusalText, type WakeBlockReason, type WakePath, type WakePriority } from './wake-guard.ts'
 import { archivedBySameReceipt, relayPair } from './task-ledger-rows.ts'
-import { relayedCheckOutcome, relayedResultOf, relayResultAttempt, relayRouteFor } from './relay-send.ts'
+import { relayedCheckOutcome, relayedResultOf, relayPairedHosts, relayResultAttempt, relayRouteFor } from './relay-send.ts'
 import { relayCardPinned } from './faces/relay-contact.ts'
 import { relayRollbackTasks, writeRelayRollback } from './relay-rollback.ts'
 import { signRelayResult } from './relay-result.ts'
@@ -1286,13 +1286,42 @@ export function apply(ctx: Context, bootConfig: Config): void {
     }
   }
 
+  /**
+   * #1477: a result that comes back through a relay settles its row and reaches nobody by that, so whoever asked is told
+   * here, where a receipt sent straight would arrive and in the same words: in the team tab the request was sent from, in a
+   * CLI's mailbox, which keeps it while the CLI is offline, or in the session, woken when it sleeps.
+   * @param row - the task's row, as it was before the result ended it.
+   * @param key - the key the result verified under.
+   * @param text - the receipt text.
+   */
+  function tellAsker(row: TaskRecord, key: string, text: string): void {
+    const asker = row.sender?.face ?? row.sender?.id ?? ''
+    if (sidebarSends.take(asker, text, row.team, true)) return
+    const transportId = receiptTransportId(row.taskId, asker, text)
+    const words = `[A2A direct] (task ${transportId}) 已验证来源 ${originOf(row.peer)} ${sanitizeFromClause(row.team)} (routed to ${asker}) sent:\n\n${text}`
+    if (cliDeposits.heldKey(asker) !== undefined) {
+      const thread = { taskId: transportId, receiptFor: row.taskId, proof: 'origin-claim', settlement: 'settled', ...(row.contextId !== undefined ? { contextId: row.contextId } : {}) } as const
+      for (const gone of cliDeposits.mail(asker, row.team, words, undefined, thread)) if (gone.task_id !== undefined) taskLedger.evictInbound(gone.task_id, taskLedger.find(gone.task_id)?.team ?? asker)
+      return
+    }
+    // Only this host's own sessions count, as for a receipt sent straight: another host's card may list the same handle.
+    const archived = archivedSessionFilter()
+    const id = [...new Set([...joinedSessions.list(), ...sessionNodes.keys()])].find(own => `${config.team}/${id8(own)}` === asker && archived?.(own) !== true && memberAcceptState(own) !== false)
+    if (id === undefined) { logger.warn(`a2a: nobody was told the result of task ${row.taskId}: ${asker} is archived, has left the network or takes no work`); return }
+    try {
+      const agent = deliverableNode(id)
+      if (agent === undefined) keepFor(id, words)
+      else followupRelay(agent, words, row.team, undefined, transportId, key, false)
+    } catch (error) { logger.warn(`a2a: ${id8(id)} was not told the result of task ${row.taskId}: ${String(error)}`) }
+  }
+
   // Server-side idempotency keys (work-order P3): a caller-born task id
   // executes at most once inside the 24h window — same-key replays answer
   // refused-but-idempotent, same-key different-payload answers conflict.
   const idempotencyStore = new IdempotencyStore(join(home, 'a2a', 'idempotency.json'))
   const requestRecovery=new RequestRecoveryRuntime({key:nodePrivateKey,home:()=>originOf(ownCardUrl),ledger:taskLedger,idempotency:idempotencyStore,
     store:new RequestRecoveryStore(join(home,'a2a','request-recovery.json')),
-    peer:async url=>{const card=await fetchPeerCard(url);if(card)cardCache.set(url,{at:Date.now(),card});return card},linked:(url,key)=>intakeHostLinked(url,key),
+    peer:async url=>{const card=await fetchPeerCard(url);if(card)cardCache.set(url,{at:Date.now(),card});return card},linked:(url,key)=>intakeHostLinked(url,key)&&!relayedOnly(url,key),
     cli:(url,caller)=>client.fetchCard(url+'/a2a/cli/'+encodeURIComponent(caller)),
     localCli:caller=>{const row=cliDeposits.get(caller);if(!row)return undefined;try{const v=verifyCard(JSON.parse(row.cardJson),Date.now());return v.ok?v.card:undefined}catch{return undefined}},
     target:team=>resolveAgentForTeam(team),awaken:id=>awaken(id,10_000),
@@ -2978,7 +3007,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
         rootChildRegistration: (canvas, childRef, rootHandle) => childRegistration({ keyOf: ref => canvasStore.ownerKeyOf(ref), ownKey: encodePublicKey(createPublicKey(nodePrivateKey)), cards: [...cardCache.values()].map(entry => ({ card: entry.card ?? {} })) }, childRef, rootHandle),
         canvasRoot: { store: canvasStore, zone: config.team, ownKey: encodePublicKey(createPublicKey(nodePrivateKey)),
           localSuperagentCanvas: (name: string) => superagentTeams?.all().some(team => team.a2aAddress !== undefined && team.settings.canvas === name) === true,
-          peerCards: async () => (await freshCliHomeCards()).flatMap(row => row.card !== undefined ? [{ url: row.url, card: row.card, linked: peerAdmissionLinkState(row.url).link === 'linked' }] : []) },
+          peerCards: async () => (await freshCliHomeCards()).flatMap(row => row.card !== undefined ? [{ url: row.url, card: row.card, linked: row.linked }] : []) },
         admissionRecheck: (caller: string, handle: string, local: boolean, task?: string) => {
           const verdict = recheckCallerAdmission(linkRecheckRecords, caller, handle, local)
           // Owner ruling 2026-11-14 (option B): a linked host's session that asked a superagent team still counts as linked.
@@ -3406,6 +3435,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     },
     handleOf: id => `${config.team}/${id8(id)}`,
     localSessionOf: handle => localSessionOfHandle(handle),
+    relayedMember: ref => relayPaired().some(host => canvasOwnerFingerprint(host.publicKey) === splitQualifiedMember(ref)?.fingerprint && relayedOnly(host.baseUrl, host.publicKey)),
     onRolesChanged: () => { syncRoleTools() },
     ensureYglProject: name => { void ensureTeamYglProject(name, { logger }) },
     yglCapabilities,
@@ -5000,8 +5030,8 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
   /**
    * Owner ruling 2026-11-14 (option B): the canvas team a session on a linked host may ask — a superagent team's canvas
    * address only. #697 review: the evidence is the request's own — its bound claim from a root card (not this host's key,
-   * not a CLI identity), the host at exactly that origin and key linked by the operator ({@link intakeHostLinked}: a
-   * bilateral seed or a key-pinned remote reference, never a bare-ref zone match), and that host's card, read FRESH now,
+   * not a CLI identity), the host at exactly that origin and key linked by the operator ({@link intakeHostLinked}, never a
+   * bare-ref zone match), and that host's card, read FRESH now,
    * listing the caller as one of its sessions (never an earlier cached listing). The admitted origin and key are kept for
    * the rechecks. Whether the team takes the request stays the team owner's sender card (M12).
    */
@@ -5014,7 +5044,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     if (!intakeCallerShape(caller)) return undefined
     let origin: string
     try { origin = new URL(claim.callerUrl).origin } catch { return undefined }
-    for (const url of peerStore.list()) {
+    for (const url of new Set([...peerStore.list(), ...resolutionPeers()])) {
       try { if (new URL(url).origin !== origin) continue } catch { continue }
       const card = await fetchPeerCard(url)
       if (card === undefined || card.publicKey !== key) continue
@@ -5036,18 +5066,31 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
 
   /**
    * #697 review F1: whether the operator linked the host at exactly `origin` under `key` — a bilateral seed (we seed that
-   * origin and its card, under that key, seeds us) or a key-pinned canvas remote reference confirmed for that key. A bare
-   * legacy reference's zone match (peerAdmissionLinkState's compatibility basis) is never a link here.
+   * origin and its card, under that key, seeds us), a pairing through a relay ({@link relayPairedAs}) or a key-pinned
+   * canvas remote reference confirmed for that key. A bare legacy reference's zone match (peerAdmissionLinkState's
+   * compatibility basis) is never a link here.
    */
   function intakeHostLinked(origin: string, key: string): boolean {
+    if (seededBothWays(origin, key) || relayPairedAs(origin, key)) return true
+    const ownKey = encodePublicKey(createPublicKey(nodePrivateKey))
+    return canvasStore.list().some(name => canvasStore.remoteMembersOf(name).some(ref => splitQualifiedMember(ref) !== undefined && canvasStore.ownerKeyOf(ref) === key && memberProvenance(ref, key, ownKey) === 'confirmed-remote'))
+  }
+
+  /** This host seeds the one at `origin`, and that one's card, under this key, seeds us. */
+  function seededBothWays(origin: string, key: string): boolean {
     const ourOrigin = ownCardUrl === '' ? '' : (() => { try { return new URL(ownCardUrl).origin } catch { return '' } })()
     const sameOrigin = (u: string): boolean => { try { return new URL(u).origin === origin } catch { return false } }
     const peerUrl = config.peers.find(sameOrigin) ?? origin
-    const bilateral = ourOrigin !== '' && config.peers.some(sameOrigin) && [...cardCache.entries()].some(([url, entry]) =>
+    return ourOrigin !== '' && config.peers.some(sameOrigin) && [...cardCache.entries()].some(([url, entry]) =>
       sameOrigin(url) && entry.card?.publicKey === key && cardListsOwnClaim(entry.card.peers, ownClaimUrlsFor(peerUrl)))
-    if (bilateral) return true
-    const ownKey = encodePublicKey(createPublicKey(nodePrivateKey))
-    return canvasStore.list().some(name => canvasStore.remoteMembersOf(name).some(ref => splitQualifiedMember(ref) !== undefined && canvasStore.ownerKeyOf(ref) === key && memberProvenance(ref, key, ownKey) === 'confirmed-remote'))
+  }
+
+  /**
+   * #1477: this host reaches the one at `url` through a relay only. That host is linked, but whatever dials it straight
+   * afterwards refuses it at once: work for a superagent team's members and child teams, a CLI's home, request recovery.
+   */
+  function relayedOnly(url: string, key = cardCache.get(url)?.card?.publicKey): boolean {
+    return key !== undefined && relayPairedAs(url, key) && !seededBothWays(originOf(url), key)
   }
 
   /**
@@ -5638,8 +5681,11 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       },
       idempotency: idempotencyStore,
       settle: (body, publicKey, taskId) => {
-        settleWithVerdict(body, { caller: outboundRow(taskId)?.peerHost ?? 'relay-result', proof: 'origin-claim', claimKey: publicKey, ingress: 'wire' })
-        return taskLedger.outboundStanding(taskId) === 'archived'
+        const row = outboundRow(taskId)
+        settleWithVerdict(body, { caller: row?.peerHost ?? 'relay-result', proof: 'origin-claim', claimKey: publicKey, ingress: 'wire' })
+        if (taskLedger.outboundStanding(taskId) !== 'archived') return false
+        if (row !== undefined) tellAsker(row, publicKey, body)
+        return true
       },
       counts: relayResultCounts, logger,
     })
@@ -5708,10 +5754,14 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     }
     peerStore.noteSuccess(peer)
     peerStore.learnSession(peer, outcome.card.session)
-    for (const referral of outcome.card.peers ?? []) {
+    // #1477: a host paired through a relay is the owner's choice: tracked whoever refers it, though its address was given up
+    // before the pairing, when only the straight way to it was tried.
+    const paired = relayPairedPeers()
+    for (const referral of [...outcome.card.peers ?? [], ...paired]) {
       if (!selfReferrals.shouldOffer(referral)) continue
-      if (!peerAdmissible(referral)) continue
-      peerStore.offer(referral)
+      const chosen = paired.includes(referral)
+      if (!chosen && !peerAdmissible(referral)) continue
+      peerStore.offer(referral, chosen)
     }
     return outcome.card
   }
@@ -5775,7 +5825,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       sidebarSends,
       ctx, config, superagentHost, superagentTeams, controlRoute, readJsonBody, recordActivity, routeTrunk,
       sessionNodes, awaken, sessionPresetOf, sessionTeamOf, joinedSessions, archivedSessionFilter, verifyOriginClaim, fetchPeerCard, peerStore, cardCache,
-      ownCanvasFingerprint, peerAdmissionLinkState, blobStore, ownOrigin: () => originOf(ownCardUrl), ...(staffing !== undefined ? { staffing } : {}),
+      ownCanvasFingerprint, peerAdmissionLinkState, relayedOnly, blobStore, ownOrigin: () => originOf(ownCardUrl), ...(staffing !== undefined ? { staffing } : {}),
       linkRequester: (canvas: string, handle: string, home: unknown) => linkRootRequester({ store: canvasStore, deposited: h => cliDeposits.directoryRows().some(row => row.team === h), pinHome: cliHomeForAdd }, canvas, handle, home),
     })
   })
@@ -5819,8 +5869,9 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
    * Pure over warm caches and config; never fetches.
    */
   function peerLinkState(peerUrl: string): { link: 'linked' | 'stranger'; verified: boolean } {
+    const card = cardCache.get(peerUrl)?.card
     return peerLinkDisplay(peerUrl, {
-      card: cardCache.get(peerUrl)?.card, ownUrl: ownCardUrl, ownAudiences: config.originClaimAudiences,
+      card, relayPaired: relayPairedAs(peerUrl, card?.publicKey), ownUrl: ownCardUrl, ownAudiences: config.originClaimAudiences,
       ownPeerClaimUrls: ownClaimUrlsFor(peerUrl).filter(url => url !== ownCardUrl), seeds: config.peers,
       refs: canvasStore.list().flatMap(name => [...canvasStore.remoteMembersOf(name)]),
       ownHandles: new Set([...joinedSessions.list(), ...liveRoots.keys()].map(id => `${config.team}/${id8(id)}`)),
@@ -5836,9 +5887,10 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     const handles = new Set<string>()
     if (zone !== '') handles.add(zone)
     for (const row of cached?.sessionTeams ?? []) handles.add(row.team)
-    let linked = false
+    // #1477: a pairing through a relay is the gesture of basis 1, made at both ends, and seeds nobody.
+    let linked = relayPairedAs(peerUrl, cached?.publicKey)
     // Basis 1: bilateral seeds (origin match both ways).
-    if (cached !== undefined && ownCardUrl !== '') {
+    if (!linked && cached !== undefined && ownCardUrl !== '') {
       try {
         const peerOrigin = new URL(peerUrl).origin
         const weSeedThem = config.peers.some(peer => {
@@ -5877,7 +5929,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       // Conservatively leave automatic ownership unknown; explicit fresh choices still work.
       const card = await fetchPeerCard(url).catch(() => undefined)
       if (card !== undefined) cardCache.set(url, { at: Date.now(), card })
-      return { url, card, linked: card === undefined || peerAdmissionLinkState(url).link === 'linked' }
+      return { url, card, linked: card === undefined || (peerAdmissionLinkState(url).link === 'linked' && !relayedOnly(url)) }
     })
   }
 
@@ -5899,7 +5951,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       if (locals.length === 1) return { ok: true, member: ref, ownerKey: ownKey }
       return { ok: false, error: 'local qualified member is not uniquely joined' }
     }
-    const peers = [...new Set([...peerStore.listSeeded(), ...config.delegates.map(row => row.url)])]
+    const peers = resolutionPeers()
     if (requestedPeer !== undefined && (typeof requestedPeer !== 'string' || !peers.includes(requestedPeer))) return { ok: false, error: 'select an existing linked seed/delegate owner' }
     const cards: A2aPeerCard[] = []
     for (const peer of peers) {
@@ -7179,16 +7231,17 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
   function resolutionPeers(): readonly string[] {
     return [...new Set([...peerStore.listSeeded(), ...config.delegates.map(delegate => delegate.url), ...relayPairedPeers()])]
   }
-  /**
-   * #1477 3b-5 slice 6 (docs/design/1477-relay-first-contact.md §13 item 6): the paired hosts this host has a route to
-   * through a relay (a route needs the pairing in force). The owner confirmed and reviewed each pairing, so like a seed it
-   * may bind team names (#282 S4).
-   * @returns their addresses as the pairing book holds them.
-   */
+  /** The hosts paired through a relay ({@link relayPairedHosts}); with `at`, the one of that address and key alone. */
+  function relayPaired(at?: { readonly url: string; readonly key: string | undefined }) {
+    return relayPairedHosts({ grants: relayHopGrants, paired: pairedPeersBook }, Date.now(), at)
+  }
+  /** Their addresses. */
   function relayPairedPeers(): readonly string[] {
-    const now = Date.now()
-    const books = { grants: relayHopGrants, paired: pairedPeersBook }
-    return (pairedPeersBook.list() ?? []).filter(row => row.review !== undefined && relayRouteFor(row.baseUrl, books, now) !== undefined).map(row => row.baseUrl)
+    return relayPaired().map(row => row.baseUrl)
+  }
+  /** Whether the host at `url`, under this key, is one of them: linked, though neither host lists the other among its peers. */
+  function relayPairedAs(url: string, key: string | undefined): boolean {
+    return relayPaired({ url, key }).length > 0
   }
   async function directoryPeerCandidates(fetch: (url: string) => Promise<A2aPeerCard | undefined>, team: string, failures: string[], scopedCanvasCaller?: { id: string; handle: string }): Promise<string[]> {
     // gh#8 (N9) + #282 S4: a team name resolves only to hosts an operator

@@ -294,6 +294,8 @@ export interface SuperagentHostDeps {
   /** A local session's `<zone>/<id8>` handle, and the local session a handle of this host names. */
   readonly handleOf?: (sessionId: string) => string
   readonly localSessionOf?: (handle: string) => string | undefined
+  /** #1477: whether a remote session's host is reached through a relay only, so no work of this team can get there. */
+  readonly relayedMember?: (ref: string) => boolean
   /** Tests shorten the A2A mailbox poll. */
   readonly a2aPollSeconds?: number
   /** Tests stub the CLI. */

@@ -4,7 +4,7 @@
  * @module @nelsonlongxiang/dsh-open-a2a-net/relay-send
  */
 import type { RelayResultRoute, RelayRoute } from './a2a-client.ts'
-import type { PairedPeers } from './paired-peers.ts'
+import type { PairedPeer, PairedPeers } from './paired-peers.ts'
 import type { ReceiptAttemptResult, ReceiptLane } from './receipt-outbox.ts'
 import type { RelayGrants, RelayGrantScope } from './relay-grants.ts'
 import { originOf } from './link-keys.ts'
@@ -31,6 +31,21 @@ export function relayRouteFor(baseUrl: string, books: { readonly grants: RelayGr
     if (relay !== undefined) return { baseUrl: relay.baseUrl, relayPairId: relay.id, grantId: grant.id, targetPairId: target.peer.id, peerKey: target.peer.publicKey }
   }
   return undefined
+}
+
+/**
+ * #1477 3b-5 slice 6 (docs/design/1477-relay-first-contact.md §13 item 6): the paired hosts this host has a route to
+ * through a relay (a route needs the pairing in force). The owner confirmed and reviewed each pairing, so like a seed it
+ * is linked and may bind team names (#282 S4).
+ * @param books this host's grant and pairing books
+ * @param now this host's clock, epoch milliseconds
+ * @param at only the host at this address under this key; each route looked for reads both books again
+ * @returns their rows in the pairing book
+ */
+export function relayPairedHosts(books: { readonly grants: RelayGrants; readonly paired: PairedPeers }, now: number, at?: { readonly url: string; readonly key: string | undefined }): readonly PairedPeer[] {
+  return (books.paired.list() ?? []).filter(row => row.review !== undefined
+    && (at === undefined || (row.publicKey === at.key && originOf(row.baseUrl) === originOf(at.url)))
+    && relayRouteFor(row.baseUrl, books, now) !== undefined)
 }
 
 /**

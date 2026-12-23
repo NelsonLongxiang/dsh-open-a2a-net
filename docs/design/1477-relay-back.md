@@ -40,7 +40,7 @@ B 收下经中继的请求时，核对结果带着授权号（`relay-hop-check.t
 - 经 R 发：任务行带 `relayGrantId`，B 验明了调用方（`auth.proof` 为 `origin-claim`），回执的通道指向对端主机（`peer`），且这条回执是最终结果。回调写成 B 上已存放的 CLI 句柄时，通道是本机信箱，不经 R，照信箱的规矩核存放的钥（#1597 评审）。最终结果的判法与 A、R 的入口相同（`relay-result.ts` 的 `resultIn`），见 `docs/design/1477-relay-result.md` §2 第 4 条：`disposition` 为 `result`、不带 `question` 的 `attention`，或没有 `disposition`。
 - 照旧走对端通道：其他回执。不结清的回执经中继怎么走，仍留给以后（同文 §2 第 4 条）。
 
-验明的调用方，回执记录出生时的通道就是指向 A 的 `peer`。未验明的经中继来的任务，记录出生时没有回 A 的通道，回执照旧等通道或按目录找收件方，与有中继之前相同。经中继的行上实际只有 `claim-mismatch`：钉选验签总给 `bound: true`，`unbound` 走不到，一并防住。它若经 R 发出，记录投递过而通道仍未解析；外发箱恢复时只认没投递过的未解析记录（`receiptLaneMatchesBirth`），会把整个外发箱判为损坏，所以不分给 R。
+验明的调用方，回执记录出生时的通道就是指向 A 的 `peer`；回调写成 B 上已存放的 CLI 句柄时是本机信箱（上文）。未验明的经中继来的任务，记录出生时没有回 A 的通道，回执照旧等通道或按目录找收件方，与有中继之前相同。经中继的行上实际只有 `claim-mismatch`：钉选验签总给 `bound: true`，`unbound` 走不到，一并防住。它若经 R 发出，记录投递过而通道仍未解析；外发箱恢复时只认没投递过的未解析记录（`receiptLaneMatchesBirth`），会把整个外发箱判为损坏，所以不分给 R。
 
 经 R 发的步骤：
 

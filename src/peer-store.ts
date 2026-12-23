@@ -169,9 +169,10 @@ export class PeerStore {
    * Offer a referral URL learned from a fetched card. Bounded: an unknown
    * URL only joins when under the cap; a known URL changes nothing.
    * @param url - the referred card URL.
+   * @param owner - the owner chose this address (a pairing through a relay): the cooldown does not hold it back.
    * @returns whether the peer is tracked (freshly joined or already known).
    */
-  offer(url: string): boolean {
+  offer(url: string, owner = false): boolean {
     if (url === '') return false
     if (this.peers.has(url)) return true
     // gh#46 cooldown: an address we EVICTED is refused while the window
@@ -180,7 +181,7 @@ export class PeerStore {
     // fixed within a day heals naturally at INITIAL_SCORE.
     const evictedAt = this.evictions.get(url)
     if (evictedAt !== undefined) {
-      if (this.now() - evictedAt < EVICTION_COOLDOWN_MS) return false
+      if (!owner && this.now() - evictedAt < EVICTION_COOLDOWN_MS) return false
       this.evictions.delete(url)
     }
     if (!this.hasRoom()) return false

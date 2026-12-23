@@ -12,7 +12,7 @@ import { RELAY_FORWARD_TIMEOUT_MS } from '../../src/faces/relay-forward.ts'
 import { PairedPeers } from '../../src/paired-peers.ts'
 import { RelayGrants } from '../../src/relay-grants.ts'
 import { formatReceipt } from '../../src/receipt.ts'
-import { relayedCheckOutcome, relayedResultOf, relayResultAttempt, relayResultRouteFor, relayRouteFor } from '../../src/relay-send.ts'
+import { relayedCheckOutcome, relayedResultOf, relayPairedHosts, relayResultAttempt, relayResultRouteFor, relayRouteFor } from '../../src/relay-send.ts'
 
 const AT = Date.parse('2026-12-21T00:00:00.000Z')
 const HOUR = 3_600_000
@@ -89,6 +89,16 @@ describe('relayRouteFor: which relay carries a direct request for B', () => {
     const a = hostA()
     writeFileSync(a.grantsPath, '{ not json')
     expect(a.route(B_URL)).toBeUndefined()
+  })
+})
+
+describe('relayPairedHosts: the paired hosts this host reaches through a relay (#1477 3b-5 slice 6)', () => {
+  it('names the one with a route, and at an address only the host whose key was pinned there', () => {
+    const a = hostA()
+    const names = (at?: { url: string; key: string | undefined }) => relayPairedHosts(a, AT, at).map(row => row.name)
+    expect(names()).toEqual(['beta'])
+    expect(names({ url: `${B_URL}/`, key: a.keys.beta })).toEqual(['beta'])
+    for (const at of [{ url: C_URL, key: a.keys.beta }, { url: B_URL, key: a.keys.gamma }, { url: B_URL, key: undefined }]) expect(names(at)).toEqual([])
   })
 })
 

@@ -245,6 +245,9 @@ export function queuedProblems(queued: readonly QueuedAssignment[], since: (q: Q
   return [...groups.values()]
 }
 
+/** #1477: why a session of a host reached through a relay only is no member of a team: its tickets go straight to that host. */
+const relayedMemberRefusal = (member: string): string => `[superagent-team-canvas] ${member} is on a host reached through a relay only, and a relay carries no work for a team's members: link the two hosts straight, or keep it in another canvas`
+
 /** A remote member's refs that take tickets: those whose handle is not on the team's A2A bot list. */
 export function workerRemotes(settings: Pick<TeamSettings, 'remoteMembers' | 'bots'>): string[] {
   const bots = new Set(settings.bots.a2a.map(ref => ref.split('@')[0]))
@@ -6490,6 +6493,7 @@ export class SuperagentHost {
         if (seat?.ok === true) return undefined
         return `[superagent-team-canvas] ${canvas} is the superagent team's canvas: a CLI handle is a requester, not a member — it sends requests to the team's address instead${seat !== undefined ? ` (${seat.error})` : ''}`
       }
+      if (local === undefined && this.d.relayedMember?.(member) === true) return relayedMemberRefusal(member)
       if (local === undefined || local === this.settingsValue.router) return undefined
       if (this.settingsValue.serves?.members.includes(local) === true) return `[superagent-team-canvas] ${local} serves another team host: a session has one team role`
       return presetRefusal(undefined, [local], presetOf)
@@ -8251,6 +8255,8 @@ export class SuperagentHost {
     if (serving !== undefined) return { ok: false, error: `${serving} already serves another team host: a session has one team role` }
     const wrongPreset = presetRefusal(parsed.settings.router, next.members, presetOf)
     if (wrongPreset !== undefined) return { ok: false, error: wrongPreset }
+    const relayed = parsed.settings.canvas === this.settingsValue.canvas ? undefined : next.remoteMembers.find(row => this.d.relayedMember?.(row.ref) === true)
+    if (relayed !== undefined) return { ok: false, error: relayedMemberRefusal(relayed.ref) }
     const before = policyVersion(this.settingsValue)
     const previous = this.settings
     const routerChanged = parsed.settings.router !== this.settingsValue.router
