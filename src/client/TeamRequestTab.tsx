@@ -88,15 +88,15 @@ export function SentList({ t, sent }: PropsLocale<'a2aNet'> & { readonly sent: r
       <span className={styles.label}>{t('team.sentList')}</span>
       <ul className={styles.sentRows}>
         {sent.map((row) => {
-          const last = row.returns[row.returns.length - 1]
           return (
             <li key={row.taskId} className={styles.sentRow}>
               <span className={styles.sentHead}>{teamName(row.address)} · {row.brief}</span>
-              {last === undefined
-                ? <span className={styles.hint}>{t('team.sentWaiting')}</span>
-                : <span className={last.settled ? (row.ended === true ? styles.ok : styles.hint) : styles.error}>
-                    {last.summary}{last.question !== undefined ? ` ${t('team.sentQuestion', { question: last.question })}` : ''}{last.settled ? '' : ` (${t('team.sentUnverified')})`}
-                  </span>}
+              {row.returns.length === 0 && <span className={styles.hint}>{t('team.sentWaiting')}</span>}
+              {row.returns.map((back, i) => (
+                <span key={i} className={back.settled ? (row.ended === true ? styles.ok : styles.hint) : styles.error}>
+                  {back.summary}{back.question !== undefined ? ` ${t('team.sentQuestion', { question: back.question })}` : ''}{back.settled ? '' : ` (${t('team.sentUnverified')})`}
+                </span>
+              ))}
             </li>
           )
         })}

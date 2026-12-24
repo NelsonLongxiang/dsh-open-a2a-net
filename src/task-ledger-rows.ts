@@ -96,9 +96,9 @@ export interface Sender {
    */
   readonly id: string
   /**
-   * Host senders only: the label the call borrowed on the wire when it
-   * differs from {@link id} (quick dispatch rides a live joined session's
-   * team). Display context, never a bucket key.
+   * Host senders only: the label the call went out under when it differs
+   * from {@link id} (work from the workbench: the host's own name, or a
+   * session's handle), and that its answers come back to. Never a bucket key.
    */
   readonly face?: string
 }

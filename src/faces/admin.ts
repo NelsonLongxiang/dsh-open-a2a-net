@@ -117,6 +117,8 @@ export interface AdminFaceDeps extends Pick<CanvasNotifyDeps, 'verifyOriginClaim
   /** #114 S6: observe (lazily) and return the /state `authorization` block. */
   readonly authorizationView: () => unknown
   readonly idempotencyStore: IdempotencyStore
+  /** What a person sent from the workbench, newest first. */
+  readonly sentFromPage: () => readonly import('../sidebar-sends.ts').SidebarSend[]
   readonly inFlightRoutes: Map<number, InFlightRoute>
   readonly recentActivity: RouteActivityEntry[]
   readonly teamAuditRing: { at: number; action: 'join' | 'leave' | 'archive-prune' | 'agent-less'; team: string; id: string; ok: boolean; actor?: string; reason?: string }[]
@@ -553,6 +555,8 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
             ...(row.settledBy !== undefined ? { settledBy: row.settledBy } : {}),
           })),
           archivedCount: taskLedger.archive().length,
+          // What a person sent from this page, each with the answer, or the last word before one comes, and beside it what came since.
+          sent: d.sentFromPage().slice(0, 20).map(({ taskId, address, brief, at, owed, ended, returns }) => ({ taskId, address, brief, at, ended: ended === true || (owed === true && taskLedger.find(taskId) === undefined), ...(returns[0] !== undefined ? { last: returns[0] } : {}), ...(returns.length > 1 ? { beside: returns.slice(1) } : {}) })),
           // #114 S4: settlement authorization. The team verifier holds
           // `refusalsTotal` (monotonic) to zero; `offChain`, `legacy` and
           // `compat` count the bounded archive window (ARCHIVE_CAP rows), so

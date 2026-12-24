@@ -434,6 +434,10 @@ describe('one-hop CLI forwarding', () => {
       [{ peerKey: undefined }, 'hostA', 'charlie/cccccccc', 'alpha/canvas/team', claim],
     ] as const) expect(teamReceiptBasis({ ...row, ...over }, caller, target, onBehalfOf, c as never), JSON.stringify([over, caller, target, onBehalfOf])).toBeUndefined()
     expect(teamReceiptBasis(undefined, 'hostA', 'charlie/cccccccc', 'alpha/canvas/team', claim)).toBeUndefined()
+    // Work from the workbench went out under a session's name: the receipt comes back to that name, and to no other.
+    const page = { ...row, sender: { kind: 'host', id: 'hostC', face: 'charlie/cccccccc' } }
+    expect(teamReceiptBasis(page, 'hostA', 'charlie/cccccccc', 'alpha/canvas/team', claim)).toBe('peer-org:alpha/canvas/team')
+    for (const target of ['charlie/dddddddd', 'hostC']) expect(teamReceiptBasis(page, 'hostA', target, 'alpha/canvas/team', claim)).toBeUndefined()
   })
   it('#282 S3: a forward receipt is admissible only for that CLI, from a frozen receiver, on the frozen peer key', () => {
     const cli = request.caller

@@ -18,7 +18,7 @@
  * Data is attacker-shaped (session titles, log text): textContent only.
  * @module nexus-stage/wb-chat
  */
-import type { ArchivedRow, DeadRow, PendingRow, RemoteRow, StateBody } from './workbench'
+import type { ArchivedRow, DeadRow, PendingRow, RemoteRow, SentWork, StateBody } from './workbench'
 import { overHour, VERDICTS } from './wb-ledger'
 import { displayName } from './stage-name'
 import { asleep, sleepLine } from './sleep'
@@ -52,6 +52,8 @@ export interface ChatDrawer {
   isOpen(): boolean
   /** Poll facts: refreshes the head (title / live) and the outgoing statuses in place. */
   update(state: StateBody | null): void
+  /** Fills `box` with what was sent to `team` from this page and what came back; an unchanged list is not touched. */
+  paintSentTo(team: string, box: HTMLElement): void
 }
 
 /** The composer's hard limit (dispatch route contract). */
@@ -420,8 +422,8 @@ export function createChatDrawer(deps: ChatDrawerDeps): ChatDrawer {
   /** One ledger-area row. `side`: whose words it is — ours (sent to this
    *  team), theirs (a peer's delivery to this session, receipt owed by us), or
    *  a neutral ledger line when the direction cannot be known. */
-  type SentRow = { at: number; side: 'mine' | 'theirs' | 'system'; text: string; status: { text: string; tone: Tone; hint?: string }; taskId?: string }
-  let sentSig = ''
+  type SentRow = { at: number; side: 'mine' | 'theirs' | 'system'; text: string; status: { text: string; tone: Tone; hint?: string }; taskId?: string; from?: string }
+  const sentSig = new WeakMap<HTMLElement, string>()
 
   function deadStatus(row: DeadRow): SentRow['status'] {
     // 'fire-forget' is a receiptless row expiring — expected bookkeeping,
@@ -481,8 +483,31 @@ export function createChatDrawer(deps: ChatDrawerDeps): ChatDrawer {
     return { text: `已回执 · ${v?.label ?? row.outcome}`, tone, hint: `${when}${summary}` }
   }
 
+  /** What came back for work sent from this page: the answer, or a word in between. */
+  function backStatus(last: NonNullable<SentWork['last']>): SentRow['status'] {
+    if (!last.settled) return { text: '来源未核实', tone: 'warn', hint: '答复报了这件活，但台账没有认：发来的不是接活的一方，或身份没有核实到' }
+    if (last.disposition === 'attention') return { text: '有疑问', tone: 'warn', hint: '对方在等你答复：再发一条给它' }
+    if (last.disposition === 'acknowledged') return { text: '已接手', tone: 'wait' }
+    if (last.disposition === 'progress') return { text: '在办', tone: 'wait' }
+    if (last.disposition === 'note') return { text: '另外说的', tone: 'muted', hint: '团队在正式答复之外说的话；答没答完，看派出去的那一条' }
+    const v = VERDICTS.find(x => x.key === last.outcome)
+    return { text: v?.label ?? last.outcome ?? '已答复', tone: v?.tone === 'failed' ? 'danger' : v?.tone === 'rejected' ? 'warn' : v === undefined || v.tone === 'completed' ? 'ok' : 'muted' }
+  }
+
+  /**
+   * What the host keeps of the work sent to `team` from this page, the newest first, each with what came back for it: it
+   * outlives a reload and the ledger's window. What was sent is left out when the thread shows it already (`shown`: since when).
+   */
+  function bookedRows(team: string, now: number, shown: ReadonlyMap<string | undefined, number> = new Map()): SentRow[] {
+    return (last?.sent ?? []).filter(work => work.address === team).flatMap((work): SentRow[] => [
+      ...(shown.has(work.taskId) ? [] : [{ at: Date.parse(work.at), side: 'mine' as const, text: work.brief, status: receiptOf(work.taskId, team, now, work), taskId: work.taskId }]),
+      // In the order they were said: a team's earlier result stands above its answer, a correction below. The page's clock may be ahead of the host's: an answer comes after what it answers.
+      ...(work.last === undefined ? [] : [work.last, ...work.beside ?? []].sort((a, b) => Date.parse(a.at) - Date.parse(b.at))).map(back => ({ at: Math.max(Date.parse(back.at), (shown.get(work.taskId) ?? 0) + 1), side: 'theirs' as const, text: back.question ?? back.summary.replace(/ \(auto\)$/, ''), status: backStatus(back), from: back.from })),
+    ])
+  }
+
   /** Status of a send this page made, by task id. */
-  function receiptOf(taskId: string, team: string, now: number): SentRow['status'] {
+  function receiptOf(taskId: string, team: string, now: number, booked?: SentWork): SentRow['status'] {
     const dead = deadFor(team).find(r => r.taskId === taskId)
     if (dead !== undefined) return deadStatus(dead)
     const pending = pendingFor(team).find(r => r.taskId === taskId)
@@ -491,10 +516,12 @@ export function createChatDrawer(deps: ChatDrawerDeps): ChatDrawer {
     // that settled between two polls and was never seen pending.
     const settled = (last?.archived ?? []).find(r => r.taskId === taskId && r.team === team)
     if (settled !== undefined) return settledStatus(settled, now)
+    if (booked !== undefined && booked.ended !== true) return { text: '待回执', tone: 'wait' }
+    if (booked?.last?.disposition === 'result' && booked.last.settled) return { text: '已回执', tone: 'ok' }
     // No archived row: an older host without the archive face, or a row past
     // its newest-64 window — say only that it left.
-    if (seenPending.has(taskId)) return { text: '已离开台账', tone: 'muted', hint: '已结算、放弃或撤回之一；主机未给出这条的结局（旧主机，或已超出最近 64 条归档）' }
-    return { text: '已派发', tone: 'muted', hint: '异步送达；回执到达后进台账' }
+    if (booked !== undefined || seenPending.has(taskId)) return { text: '已离开台账', tone: 'muted', hint: '已结算、放弃或撤回之一；主机未给出这条的结局（旧主机，或已超出最近 64 条归档）' }
+    return { text: '已派发', tone: 'muted', hint: '异步送达；答复会显示在这里' }
   }
 
   function sentRows(team: string): SentRow[] {
@@ -521,36 +548,44 @@ export function createChatDrawer(deps: ChatDrawerDeps): ChatDrawer {
           : o.taskId !== undefined ? receiptOf(o.taskId, team, now) : { text: '已派发', tone: 'muted' },
       taskId: o.taskId,
     }))
-    return [...owed, ...dead, ...local].sort((a, b) => a.at - b.at)
+    const known = [...owed, ...dead, ...local]
+    return [...known, ...bookedRows(team, now, new Map(known.map(r => [r.taskId, r.at])))].sort((a, b) => a.at - b.at)
+  }
+
+  function sentBubble(r: SentRow): HTMLElement {
+    const cls = r.side === 'mine' ? 'wb-msg wb-msg-user wb-msg-out' : r.side === 'theirs' ? 'wb-msg wb-msg-assistant wb-msg-in' : 'wb-msg wb-msg-ledger'
+    const b = el('div', cls)
+    b.appendChild(el('span', 'wb-msg-who')).textContent = r.side === 'mine' ? '我' : r.side === 'theirs' ? '对方' : '台账记录'
+    b.appendChild(el('div', 'wb-msg-text')).textContent = r.text
+    const meta = el('div', 'wb-msg-meta')
+    if (r.taskId !== undefined) meta.appendChild(el('span', 'wb-msg-task')).textContent = r.taskId
+    if (r.from !== undefined) { const row = last?.sessions?.find(s => s.team === r.from); meta.appendChild(el('span')).textContent = row === undefined ? r.from : displayName(row) }
+    const chip = el('span', `wb-msg-status is-${r.status.tone}`)
+    chip.textContent = r.status.text
+    if (r.status.hint !== undefined) chip.title = r.status.hint
+    meta.appendChild(chip)
+    b.appendChild(meta)
+    return b
+  }
+
+  /** Paints `rows` into `box` when they differ from what it shows (`force`: anyway). */
+  function paintRows(box: HTMLElement, key: string, rows: readonly SentRow[], force = false): boolean {
+    const sig = JSON.stringify([key, ...rows.map(r => [r.taskId ?? '', r.side, r.text, r.status.text])])
+    if (!force && sig === sentSig.get(box)) return false
+    sentSig.set(box, sig)
+    box.replaceChildren(...rows.map(sentBubble))
+    return true
   }
 
   function paintSent(force = false): void {
     const t = target
     const team = t !== null ? dispatchTeamOf(t) : undefined
     const rows = team !== undefined ? sentRows(team) : []
-    const sig = JSON.stringify([team ?? '', ...rows.map(r => [r.taskId ?? '', r.side, r.text, r.status.text])])
-    if (!force && sig === sentSig) return
-    sentSig = sig
     const stick = atBottom()
-    sent.replaceChildren()
-    if (rows.length === 0) return
+    if (!paintRows(sent, team ?? '', rows, force) || rows.length === 0) return
     const divider = el('div', 'wb-chat-divider')
-    divider.textContent = '台账往来 · 异步送达，回执进台账'
-    sent.appendChild(divider)
-    for (const r of rows) {
-      const cls = r.side === 'mine' ? 'wb-msg wb-msg-user wb-msg-out' : r.side === 'theirs' ? 'wb-msg wb-msg-assistant wb-msg-in' : 'wb-msg wb-msg-ledger'
-      const b = el('div', cls)
-      b.appendChild(el('span', 'wb-msg-who')).textContent = r.side === 'mine' ? '我' : r.side === 'theirs' ? '对方' : '台账记录'
-      b.appendChild(el('div', 'wb-msg-text')).textContent = r.text
-      const meta = el('div', 'wb-msg-meta')
-      if (r.taskId !== undefined) meta.appendChild(el('span', 'wb-msg-task')).textContent = r.taskId
-      const chip = el('span', `wb-msg-status is-${r.status.tone}`)
-      chip.textContent = r.status.text
-      if (r.status.hint !== undefined) chip.title = r.status.hint
-      meta.appendChild(chip)
-      b.appendChild(meta)
-      sent.appendChild(b)
-    }
+    divider.textContent = '派出去的活 · 异步送达，答复显示在这里'
+    sent.prepend(divider)
     if (stick) settle(true)
   }
 
@@ -619,7 +654,7 @@ export function createChatDrawer(deps: ChatDrawerDeps): ChatDrawer {
           item.state = 'sent'
           item.taskId = outcome.task_id
           note.classList.remove('is-error')
-          note.textContent = `已派发${outcome.task_id !== undefined ? ` · ${outcome.task_id}` : ''} · 回执将入台账`
+          note.textContent = `已派发${outcome.task_id !== undefined ? ` · ${outcome.task_id}` : ''} · 答复会显示在这里`
         } else {
           item.state = 'failed'
           item.error = outcome.error ?? '未知原因'
@@ -707,5 +742,5 @@ export function createChatDrawer(deps: ChatDrawerDeps): ChatDrawer {
     paintSent()
   }
 
-  return { root, open, close, isOpen: () => target !== null, update }
+  return { root, open, close, isOpen: () => target !== null, update, paintSentTo: (team, box) => { paintRows(box, team, bookedRows(team, deps.now())) } }
 }

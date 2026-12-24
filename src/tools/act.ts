@@ -307,24 +307,6 @@ export function createActTools(deps: ActToolsDeps) {
       timeoutMs: config.routeTimeoutMs,
       presentCall: args => ({ card: 'generic', title: `A2A route → ${args.team}`, kind: 'other', rawInput: args }),
       execute: async (args: { team: string; message: string; context_id?: string; async?: boolean; handoff_task_id?: string }, exec): Promise<Record<string, JsonValue>> => {
-        // Owner ruling (tool-layer interception): the PROCESS face (bare
-        // zone === config.team) keeps its host-level EXEMPTION on the network
-        // admission layer — receipts, quick dispatch and host-side routing
-        // still target it internally — but a MODEL TOOL call must not address
-        // it: the machine's own mailbox is not a member face, and letting a
-        // session route there would turn the host entrance into a group-free
-        // hop. Host-face entry (agent-less control routes, receipt ladders)
-        // never passes through this tool and stays untouched.
-        const requestedTeam = String(args.team ?? '').trim()
-        if (exec.agent !== undefined && requestedTeam === config.team) {
-          return {
-            peer_content: false,
-            ok: false,
-            error: `the process face "${config.team}" is the host's own mailbox — model tools must target a member face. Route to a session team handle ("${config.team}/<id8>" from a2a_teams) or a canvas team; receipts and quick dispatch reach the host face on their own paths.`,
-            code: -32000,
-            next: `call a2a_teams and route to a member handle ("${config.team}/<id8>") or canvas team instead of "${config.team}"`,
-          }
-        }
         // gh#198: the host's own flag, written last so a peer's reply fields cannot set it — a result
         // routeTrunk built on this host alone carries the LOCAL_ROUTE symbol; everything else reached a peer.
         const { [LOCAL_ROUTE]: local, ...result } = await routeTrunk(args, exec.agent, exec.signal) as Record<string, JsonValue> & { [LOCAL_ROUTE]?: true }

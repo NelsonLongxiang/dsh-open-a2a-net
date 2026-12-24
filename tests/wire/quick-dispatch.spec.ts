@@ -132,15 +132,18 @@ describe('quick dispatch control route (0.6.9)', () => {
     expect(owed).toBeDefined()
     expect(owed!.team).toBe('dsh/canvas/ops')
     // #121: quick dispatch is the host's own gesture — bucketed under the
-    // host process label; the live session team it borrows on the wire rides
-    // apart as `face`, so the dispatch never lands in that session's seat.
-    expect(owed!.sender).toEqual({ kind: 'host', id: 'quick-dispatch-test', face: 'dsh/aaaabbbb' })
+    // host process label; the name it goes out under rides apart as `face`.
+    expect(owed!.sender).toEqual({ kind: 'host', id: 'quick-dispatch-test', face: 'dsh' })
   })
 
-  it('fails over to a remote canvas member with the member handle on the wire', async () => {
+  // Another host judges the sender by its canvases and answers to it: of three sessions here, only the second is on one with the target.
+  const MEMBER_HANDLE = 'nel157/a1b2c3d4', HERE = ['session-11111111aaaaaaaa', 'session-22222222aaaaaaaa', 'session-33333333aaaaaaaa']
+  it.each([
+    ['its canvas, with no session here to go out under', 'dsh/canvas/ops', [], 'dsh'],
+    ['itself, under the one here that is on its canvas', MEMBER_HANDLE, HERE, 'dsh/22222222'],
+  ] as const)('reaches a member on another host by %s', async (_, target, here, caller) => {
     const { generateKeyPairSync } = await import('node:crypto')
     const { signCard } = await import('../../src/card.ts')
-    const MEMBER_HANDLE = 'nel157/a1b2c3d4'
     const { privateKey } = generateKeyPairSync('ed25519')
     const card = {
       ...signCard({ name: 'remote node', session: 'sess-r', team: 'nel157', capabilities: { route: true, async: true }, expiresAt: Date.now() + 60_000 }, privateKey),
@@ -162,18 +165,18 @@ describe('quick dispatch control route (0.6.9)', () => {
       }
       return realFetch(url, init as never)
     })
-    const m = await mount([{ name: 'ops', members: [MEMBER_HANDLE] }], { peers: ['http://peer-x'] })
+    const m = await mount([{ name: 'ops', members: [MEMBER_HANDLE, ...here.slice(1, 2)] }], { peers: ['http://peer-x'] }, [...here])
     mounted.push(m.dispose)
+    for (const id of here) goLive(m, makeAgent(id))
 
-    const res = await postJson(m.port, '/__dsh_a2a/dispatch', { team: 'dsh/canvas/ops', message: 'remote quick' })
+    const res = await postJson(m.port, '/__dsh_a2a/dispatch', { team: target, message: 'remote quick' })
     const body = await res.json() as { ok: boolean; team?: string; task_id?: string }
     expect(body.ok).toBe(true)
-    expect(body.team).toBe('dsh/canvas/ops')
-    // The peer request carried the MEMBER handle and the host's bare team as
-    // the caller (能发即能收): receipts can route back.
+    expect(body.team).toBe(target)
+    // The peer request carried the MEMBER handle and a caller that receipts can route back to (能发即能收).
     expect(posted.length).toBe(1)
     expect(posted[0]!.team).toBe(MEMBER_HANDLE)
-    expect(posted[0]!.caller_session).toBe('dsh')
+    expect(posted[0]!.caller_session).toBe(caller)
   })
 
   it('takes the standard control-plane guard: wrong key 401, right key through', async () => {

@@ -949,6 +949,25 @@ describe('quick dispatch form (0.6.9)', () => {
     expect(areaAfter).toBe(area)
   })
 
+  it('what was sent to a canvas and what came back is under its form, the newest first, and comes while the caret is there', () => {
+    const { v } = bench()
+    const at = (ago: number) => new Date(NOW - ago).toISOString()
+    const older = { taskId: 'direct-old', address: 'dsh/canvas/ygl', brief: '昨天的', at: at(9_000), ended: true, last: { at: at(8_000), from: 'dsh/11111111', disposition: 'result', outcome: 'completed', summary: '昨天做完了', settled: true } }
+    const asked = { taskId: 'direct-new', address: 'dsh/canvas/ygl', brief: '看一下清单', at: at(5_000), ended: false }
+    v.update({ ...state, sent: [asked, { ...older, address: 'dsh/canvas/other', brief: '别队的' }, older] })
+    const card = openTeam(v), area = card.querySelector('.wb-dispatch-text') as HTMLTextAreaElement
+    const said = () => [...v.root.querySelectorAll('.wb-dispatch .wb-msg-text')].map(text)
+    expect(said()).toEqual(['看一下清单', '昨天的', '昨天做完了'])
+    area.focus()
+    v.update({ ...state, sent: [{ ...asked, ended: true, last: { ...older.last, summary: '清单没问题' } }, older] })
+    expect(said()).toEqual(['看一下清单', '清单没问题', '昨天的', '昨天做完了'])
+    expect(document.activeElement).toBe(area)
+    // A poll with nothing new leaves what is there as it is, a selection in it included.
+    const shown = v.root.querySelector('.wb-dispatch .wb-msg')
+    v.update({ ...state, sent: [{ ...asked, ended: true, last: { ...older.last, summary: '清单没问题' } }, older] })
+    expect(v.root.querySelector('.wb-dispatch .wb-msg')).toBe(shown)
+  })
+
   it('dispatches from the remote row inspector keyed to the remote team handle', async () => {
     const { v, dispatchQuick } = bench()
     v.update(state)

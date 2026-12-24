@@ -167,6 +167,18 @@ export interface ActivityRow {
   readonly ok: boolean
 }
 
+/** What a person sent from this page to a session or a canvas, with the answer, or the last word before one comes, and beside it what came since. */
+export interface SentWork {
+  readonly taskId: string
+  readonly address: string
+  readonly brief: string
+  readonly at: string
+  readonly ended?: boolean
+  readonly last?: SentAnswer
+  readonly beside?: readonly SentAnswer[]
+}
+type SentAnswer = { readonly at: string; readonly from: string; readonly disposition: string; readonly outcome?: string; readonly summary: string; readonly question?: string; readonly settled: boolean }
+
 /** The /state subset the workbench consumes (additive fields ignored). */
 export interface StateBody {
   readonly zone?: string
@@ -194,6 +206,7 @@ export interface StateBody {
   readonly tasksDead?: readonly DeadRow[]
   /** gh#31: per-task outcomes for rows that left the ledger (bounded). */
   readonly archived?: readonly ArchivedRow[]
+  readonly sent?: readonly SentWork[]
   /** gh#41 fleet planning: each tracked peer's published canvas org. */
   readonly peerOrg?: readonly PeerOrgRow[]
   /** Production feedback 2026-11-14: the board's 协作提示 (parsed tolerantly by scope-hints-chip.ts). */
@@ -390,8 +403,8 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
   const memberAddRequests = new Map<string, { busy: boolean; message: string; failed: boolean }>()
   // Quick-dispatch form (0.6.9), cached per target routing team the same
   // draftForm way: a textarea's draft must survive the 3s poll remount.
-  /** By team: what was not sent yet is still there when its card opens again. */
-  const dispatchForms = new Map<string, { form: HTMLFormElement; text: HTMLTextAreaElement; note: HTMLElement }>()
+  /** By team: what was not sent yet is still there when its card opens again; under the form, what was sent to it from here. */
+  const dispatchForms = new Map<string, { form: HTMLFormElement; text: HTMLTextAreaElement; note: HTMLElement; sent: HTMLElement }>()
   // 0.6.12: readable local logs (host-scope list, newest first). Refreshed
   // opportunistically per poll; rows render in the directory's 本机日志 section.
   let logRows: Array<{ id: string; mtimeMs: number; sizeBytes: number }> = []
@@ -1433,7 +1446,7 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
     const form = el('form', 'wb-dispatch-form')
     const text = document.createElement('textarea')
     text.className = 'wb-dispatch-text'
-    text.placeholder = '一句话任务…（≤4000 字符，异步送达，回执进台账）'
+    text.placeholder = '一句话任务…（≤4000 字符，异步送达，答复显示在下面）'
     text.setAttribute('aria-label', '快派消息')
     const submit = el('button', 'wb-dispatch-submit')
     submit.type = 'submit'
@@ -1470,7 +1483,7 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
       }
       text.focus({ preventScroll: true })
       note.textContent = outcome.ok === true
-        ? `已派发${outcome.task_id !== undefined ? ` · ${outcome.task_id}` : ''} · 回执将入台账（待回执）`
+        ? `已派发${outcome.task_id !== undefined ? ` · ${outcome.task_id}` : ''} · 答复会显示在下面`
         : `失败：${outcome.error ?? '未知原因'}`
     })
     return { form, text, note }
@@ -1481,9 +1494,10 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
     const head = el('div', 'wb-side-head')
     head.textContent = '快派'
     wrap.appendChild(head)
-    const kept = dispatchForms.get(target) ?? buildDispatchForm(target)
+    const kept = dispatchForms.get(target) ?? { ...buildDispatchForm(target), sent: el('div', 'wb-chat-sent') }
     dispatchForms.set(target, kept)
-    wrap.appendChild(kept.form)
+    wrap.append(kept.form, kept.sent)
+    chat.paintSentTo(target, kept.sent)
     return wrap
   }
 
@@ -1592,6 +1606,7 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
     // The open chat drawer refreshes in place (head + receipt statuses); its
     // thread and composer are never rebuilt by the poll.
     chat.update(state)
+    for (const [team, { sent }] of dispatchForms) chat.paintSentTo(team, sent)
     renderActivity()
     renderPlan()
     renderInspector(true)

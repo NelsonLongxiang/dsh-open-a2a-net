@@ -73,6 +73,13 @@ describe('superagent v5-B2: a requester on another host', () => {
       await vi.waitFor(async () => { expect((await owedOnC()).some(t => t.taskId === taskId)).toBe(false) }, { timeout: 30_000 })
       const archived = (await get(C, '/__dsh_a2a/state')).archived as any[]
       expect(archived.find(r => r.taskId === taskId)).toMatchObject({ outcome: 'abandoned', settledBy: { chain_role: 'host-face' } })
+      // From C's workbench a request goes out under that session's name, and what the team answers is the page's.
+      const asks = await post(C, '/__dsh_a2a/dispatch', { team: qualified, message: '从工作台发的需求' })
+      expect(asks, JSON.stringify(asks)).toMatchObject({ ok: true })
+      const next = await vi.waitFor(() => { const found = texts(A).find(t => t.includes('[superagent candidate]') && t.includes('从工作台发的需求')); expect(found).toBeDefined(); return /trigger (\S+) · /.exec(found!)![1]! }, { timeout: 40_000 })
+      expect((await tool(A, 'superagent_route', { items: [{ trigger_id: next, kind: 'accept', title: 'bump lib-8', scope: 'one dep', reason: 'matches deps', rules: ['deps'] }] })).results[0]).toMatchObject({ ok: true })
+      await vi.waitFor(async () => { expect((await get(C, '/__dsh_a2a/state')).sent).toMatchObject([{ taskId: asks.task_id, ended: false, last: { from: 'hostA', disposition: 'acknowledged', settled: true } }]) }, { timeout: 30_000 })
+      expect(texts(C).filter(t => t.includes(asks.task_id))).toEqual([])
       // The right bar's way in reaches the same mailbox, as the same session, which is loaded for it when it is not.
       const woken: string[] = []
       let loads = true

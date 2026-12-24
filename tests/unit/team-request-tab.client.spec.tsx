@@ -199,6 +199,7 @@ describe('a team on another instance', () => {
       { taskId: 't-2', address: 'z/canvas/far@abcd1234', brief: '第二件', at: '2026-11-13T00:00:00Z', ended: true, returns: [{ at: '', disposition: 'result', summary: '做完了', settled: true }] },
       { taskId: 't-3', address: 'z/canvas/far@abcd1234', brief: '第三件', at: '2026-11-13T00:00:00Z', returns: [{ at: '', disposition: 'result', summary: '冒充的', settled: false }] },
       { taskId: 't-4', address: 'z/canvas/far@abcd1234', brief: '第四件', at: '2026-11-13T00:00:00Z', returns: [{ at: '', disposition: 'attention', summary: '要你选', question: 'A 还是 B', settled: true }] },
+      { taskId: 't-5', address: 'z/canvas/far@abcd1234', brief: '第五件', at: '2026-11-13T00:00:00Z', ended: true, returns: [{ at: '', disposition: 'result', summary: '真做完了', settled: true }, { at: '', disposition: 'result', summary: '也说做完了', settled: false }] },
     ]
     const f = serve({ teams: [remote], sent })
     render(<TeamRequestTab t={t} sessionId="session-aaaaaaaa" />)
@@ -206,6 +207,7 @@ describe('a team on another instance', () => {
     expect(screen.getByText('far · 第一件')).toBeTruthy()
     expect(screen.getByText(en['team.sentWaiting'])).toBeTruthy()
     expect(screen.getByText('做完了')).toBeTruthy()
+    expect([...screen.getByText('far · 第五件').parentElement!.children].slice(1).map(back => back.textContent)).toEqual(['真做完了', `也说做完了 (${en['team.sentUnverified']})`])
     expect(screen.getByText(/冒充的/).textContent).toContain(en['team.sentUnverified'])
     expect(screen.getByText(/要你选/).textContent).toContain('A 还是 B')
     expect(f.mock.calls.some(([url]) => url === '/__dsh_a2a/superagent/teams?session=session-aaaaaaaa')).toBe(true)

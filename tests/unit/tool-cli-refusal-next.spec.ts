@@ -63,7 +63,7 @@ async function runCli(args: string[], cliHome: string, extra: Record<string, str
 }
 
 describe('#282 model tool refusal next steps', () => {
-  it('a2a_route renders result.next when present and attaches next on bare process-face refusal', async () => {
+  it('a2a_route hands on the next step of a refusal, and renders it', async () => {
     const { ctx, map } = toolRegistry()
     const act = createActTools({
       ctx,
@@ -76,14 +76,13 @@ describe('#282 model tool refusal next steps', () => {
       recordTeamAudit: () => {},
       a2aJoinGateRefusal: () => {},
       id8: s => s.slice(0, 8),
-      routeTrunk: async () => ({ ok: false, error: 'ambiguous canvas', next: 'use dsh/canvas/team@12345678' }),
+      routeTrunk: async () => ({ ok: false, code: -32000, error: 'ambiguous canvas', next: 'use dsh/canvas/team@12345678' }),
     })
     act.registerRoute()
     const tool = map.get('a2a_route')!
-    const bare = await tool.execute({ team: 'dsh', message: 'hi' }, { agent: { id: 'session-1' }, signal: new AbortController().signal })
-    expect(bare).toMatchObject({ ok: false, code: -32000 })
-    expect(String(bare.next)).toContain('a2a_teams')
-    expect(tool.output?.render?.({}, bare)?.[0]?.text).toContain('\nNext: ')
+    const refused = await tool.execute({ team: 'dsh/canvas/team', message: 'hi' }, { agent: { id: 'session-1' }, signal: new AbortController().signal })
+    expect(refused).toMatchObject({ ok: false, code: -32000, next: 'use dsh/canvas/team@12345678' })
+    expect(tool.output?.render?.({}, refused)?.[0]?.text).toContain('\nNext: use dsh/canvas/team@12345678')
 
     // Without next: legacy text unchanged.
     expect(tool.output?.render?.({}, { ok: false, code: -32000, error: 'peer down' })?.[0]?.text).toBe('A2A route failed (code -32000): peer down')

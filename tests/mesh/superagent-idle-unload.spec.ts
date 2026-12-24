@@ -1144,6 +1144,15 @@ describe('any session that joined sleeps, and is woken by what comes for it (#99
     } finally { await (again ?? m).dispose() }
   }, 30_000)
 
+  it('a session is listed as asleep while the host replaces what loads a session, and to read that throws', async () => {
+    const m = await mount({}, { noWakeFace: true })
+    try {
+      m.ctx.provide('sessionController', { get resolveAgent(): never { throw new Error('it is being replaced') }, list: async () => ({ items: [] }) } as never)
+      m.drop(m.M)
+      expect(await rowOf(m, M_ID)).toMatchObject({ asleepSince: expect.any(Number) })
+    } finally { await m.dispose() }
+  }, 30_000)
+
   it.each([['sleeps', 'insert'], ['sleeps', 'trigger'], ['is not loaded', 'trigger']])('a member that %s when a card waiting for it is released (%s): it is told of the card, once', async (how, then) => {
     const looks = vi.spyOn(SuperagentHost.prototype, 'castCard')
     const m = await mount({}, { observer: true })
@@ -1974,19 +1983,19 @@ describe('any session that joined sleeps, and is woken by what comes for it (#99
     } finally { await m.dispose() }
   }, 30_000)
 
-  it.each([
-    ['every session sleeps', ['R', 'M', 'X', 'Y']],
-    ['only those sleep that it can go out as', ['X', 'Y']],
-    ['no session is loaded', ['R', 'M', 'X', 'Y']],
-  ] as const)('on a host where %s, the owner\'s dispatch still goes out as one that can take the answer', async (how, asleep) => {
+  it.each(['every session sleeps', 'no session is loaded'])('on a host where %s, work the owner sends wakes the one it is for, and its answer wakes nobody', async how => {
     const m = await mount({}, { pair: true })
     try {
       m.Y.mute = true
-      if (how === 'no session is loaded') m.drop(...asleep.map(name => m[name])); else m.idle(...asleep.map(name => m[name]))
-      await m.gone(...asleep.map(name => m[name]))
+      const all = [m.R, m.M, m.X, m.Y]
+      if (how === 'no session is loaded') m.drop(...all); else m.idle(...all)
+      await m.gone(...all)
       const sent = await m.owner('/__dsh_a2a/dispatch', { team: 'dsh/b8888888', message: '都睡着也能派' })
       expect(sent, JSON.stringify(sent)).toMatchObject({ ok: true })
-      expect(heard(m.Y, '都睡着也能派')).toEqual([expect.stringContaining('a2a_route { team: "dsh/a7777777"')])
+      expect(heard(m.Y, '都睡着也能派')).toHaveLength(1)
+      const answered = await m.tool('a2a_route', m.Y, { team: 'dsh', message: `[A2A receipt] task ${String(sent.task_id)} 看过了`, async: true })
+      expect(answered, JSON.stringify(answered)).toMatchObject({ ok: true })
+      await vi.waitFor(async () => { expect((await m.hostState()).archived).toContainEqual(expect.objectContaining({ taskId: sent.task_id, endedBy: 'receipt', summary: '看过了' })) }, { timeout: 5_000 })
       expect(m.resumed).toEqual([Y_ID])
     } finally { await m.dispose() }
   }, 30_000)

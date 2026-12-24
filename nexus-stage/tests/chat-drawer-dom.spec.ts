@@ -9,7 +9,7 @@
  */
 import { describe, expect, it, vi } from 'vitest'
 import { createChatDrawer, type ChatDrawerDeps } from '../src/wb-chat.ts'
-import type { ArchivedRow, StateBody } from '../src/workbench.ts'
+import type { ArchivedRow, SentWork, StateBody } from '../src/workbench.ts'
 
 const NOW = 1_800_000_000_000
 const TEAM = 'dsh/11111111'
@@ -261,6 +261,84 @@ describe('chat drawer (wb-chat)', () => {
     expect(statuses(d.root)).toEqual(['已过期（免回执）'])
     expect(q(d.root, '.wb-msg-status').classList.contains('is-muted')).toBe(true)
     expect(q(d.root, '.wb-chat-sent .wb-msg').classList.contains('wb-msg-out')).toBe(true)
+  })
+
+  const back = (over: Partial<NonNullable<SentWork['last']>> = {}): NonNullable<SentWork['last']> => ({ at: new Date(NOW - 30_000).toISOString(), from: TEAM, disposition: 'result', outcome: 'completed', summary: '对完了，差两单 (auto)', settled: true, ...over })
+  const work = (over: Partial<SentWork> = {}): SentWork => ({ taskId: 'direct-page0001', address: TEAM, brief: '核对九月的单子', at: new Date(NOW - 60_000).toISOString(), ended: true, last: back(), ...over })
+  const thread = (root: Element) => [...root.querySelectorAll('.wb-chat-sent .wb-msg')].map(b => [b.classList.contains('wb-msg-out') ? '我' : '对方', q(b, '.wb-msg-text').textContent, q(b, '.wb-msg-status').textContent])
+
+  it('the answer to a send is in the thread in the other side’s words, also on a page that was loaded anew', () => {
+    const { d } = drawer()
+    d.update({ ...baseState, sent: [work({ taskId: 'direct-page0009', address: 'dsh/99999999', brief: '别人的' }), work({ last: back({ summary: '<b>对完了</b>，差两单 (auto)' }) })] })
+    d.open(session)
+    expect(thread(d.root)).toEqual([['我', '核对九月的单子', '已回执'], ['对方', '<b>对完了</b>，差两单', '完成']])
+    expect(d.root.querySelectorAll('.wb-chat-sent b').length).toBe(0)
+    expect(q(d.root, '.wb-msg-in .wb-msg-meta').textContent).toContain('scout-01')
+  })
+
+  it('the answer comes after what was sent from here, which is there once, whatever the clocks say', async () => {
+    const { d, resolve } = drawer()
+    d.update(baseState)
+    d.open(session)
+    send(d.root, '核对九月的单子')
+    resolve({ ok: true, task_id: 'direct-page0001' })
+    await vi.waitFor(() => expect(statuses(d.root)).toEqual(['已派发']))
+    d.update({ ...baseState, sent: [work({ ended: false, last: undefined })] })
+    expect(thread(d.root)).toEqual([['我', '核对九月的单子', '已派发']])
+    d.update({ ...baseState, sent: [work({ last: back({ at: new Date(NOW - 3_600_000).toISOString() }) })] })
+    expect(thread(d.root).map(row => row[0])).toEqual(['我', '对方'])
+  })
+
+  it('a word in between says what it is, and one from somebody else that it is not verified', () => {
+    const { d } = drawer()
+    d.open(session)
+    const said = (over: Partial<NonNullable<SentWork['last']>>) => { d.update({ ...baseState, sent: [work({ ended: false, last: back(over) })] }); return thread(d.root) }
+    expect(said({ disposition: 'acknowledged', outcome: undefined, summary: '收到' })).toEqual([['我', '核对九月的单子', '待回执'], ['对方', '收到', '已接手']])
+    expect(said({ disposition: 'progress', outcome: undefined, summary: '对了一半' })[1]).toEqual(['对方', '对了一半', '在办'])
+    expect(said({ disposition: 'attention', outcome: undefined, summary: '', question: '按含税价对吗？' })[1]).toEqual(['对方', '按含税价对吗？', '有疑问'])
+    expect(said({ outcome: 'failed', summary: '账号登不上' })[1]).toEqual(['对方', '账号登不上', '失败'])
+    expect(said({ settled: false, summary: '是我做的' })[1]).toEqual(['对方', '是我做的', '来源未核实'])
+    expect(said({ disposition: 'note', outcome: undefined, summary: '差两单，等合并' })).toEqual([['我', '核对九月的单子', '待回执'], ['对方', '差两单，等合并', '另外说的']])
+    expect(q(d.root, '.wb-msg-in .wb-msg-status').classList.contains('is-muted')).toBe(true)
+    const [note, more, other] = [back({ disposition: 'note', outcome: undefined, summary: '更正：差三单' }), back({ disposition: 'attention', outcome: undefined, summary: '', question: '下个月也照这样？' }), back({ settled: false, summary: '是我做的', from: 'dsh/99999999' })]
+    d.update({ ...baseState, sent: [work({ beside: [note, more, other] })] })
+    expect(thread(d.root)).toEqual([['我', '核对九月的单子', '已回执'], ['对方', '对完了，差两单', '完成'], ['对方', '更正：差三单', '另外说的'], ['对方', '下个月也照这样？', '有疑问'], ['对方', '是我做的', '来源未核实']])
+  })
+
+  it('the words stand in the order they were said, under the card and in the drawer: an earlier result above the answer, a correction below it', async () => {
+    const { d, resolve } = drawer(), card = document.createElement('div')
+    const at = (s: number): string => new Date(NOW - s * 1000).toISOString(), note = (s: number, summary: string) => back({ at: at(s), disposition: 'note', outcome: undefined, summary })
+    const both = (over: Partial<SentWork>): string[][] => {
+      d.update({ ...baseState, sent: [work(over)] })
+      d.paintSentTo(TEAM, card)
+      const texts = (root: Element): string[] => [...root.querySelectorAll('.wb-msg-text')].map(x => x.textContent ?? '')
+      return [texts(card), texts(q(d.root, '.wb-chat-sent'))]
+    }
+    const earlier = { last: back({ at: at(10), summary: '重算后全对上了' }), beside: [note(30, '差两单，等合并')] }, later = { last: back({ at: at(30), summary: '全对上了' }), beside: [note(10, '更正：差两单')] }
+    d.open(session)
+    expect(both(earlier)).toEqual(Array(2).fill(['核对九月的单子', '差两单，等合并', '重算后全对上了']))
+    expect(both(later)).toEqual(Array(2).fill(['核对九月的单子', '全对上了', '更正：差两单']))
+    // A question stands above the result that came after it; a later piece of work stands on top under the card, last in the drawer.
+    expect(both({ ended: false, last: note(10, '差两单，等合并'), beside: [back({ at: at(30), disposition: 'attention', outcome: undefined, summary: '', question: '按含税价对吗？' })] })).toEqual(Array(2).fill(['核对九月的单子', '按含税价对吗？', '差两单，等合并']))
+    d.update({ ...baseState, sent: [work({ taskId: 'direct-page0002', brief: '后来的', at: at(5), ended: false, last: undefined }), work(earlier)] })
+    d.paintSentTo(TEAM, card)
+    expect([...card.querySelectorAll('.wb-msg-text')].map(x => x.textContent)).toEqual(['后来的', '核对九月的单子', '差两单，等合并', '重算后全对上了'])
+    expect(thread(d.root).map(row => row[1])).toEqual(['核对九月的单子', '差两单，等合并', '重算后全对上了', '后来的'])
+    // Also when the page's clock is ahead of the host's by more than the work took.
+    d.update(baseState)
+    send(d.root, '核对九月的单子')
+    resolve({ ok: true, task_id: 'direct-page0001' })
+    await vi.waitFor(() => expect(statuses(d.root)[0]).toBe('已派发'))
+    expect(both({ last: back({ at: at(3_600), summary: '重算后全对上了' }), beside: [note(3_700, '差两单，等合并')] })).toEqual(Array(2).fill(['核对九月的单子', '差两单，等合并', '重算后全对上了']))
+  })
+
+  it('one that was taken back is not awaited any more, also when the ledger’s window does not show it', () => {
+    const { d } = drawer()
+    d.open(session)
+    for (const last of [undefined, back({ disposition: 'acknowledged', outcome: undefined, summary: '收到' }), back({ settled: false, summary: '是我做的' })]) {
+      d.update({ ...baseState, sent: [work({ last })] })
+      expect(thread(d.root)[0]).toEqual(['我', '核对九月的单子', '已离开台账'])
+    }
   })
 
   it('a refused send hands the text back to the composer and says why', async () => {

@@ -1,14 +1,15 @@
 /**
- * Requests a person sent from a session's right-bar team tab to a team on another instance (design M9), and what came
- * back for them. The request goes out as the session, so every gate of a2a_route applies; its receipts are the
- * person's, not the session's: they settle the ledger as any receipt does and land here for the tab to show, instead
- * of entering the session as a new message that wakes its model (owner ruling 2026-11-13).
+ * What a person sent from a page, and what came back for it: from a session's right-bar team tab to a team on another
+ * instance (design M9), and from the workbench to any session or team. The tab's goes out as the session, so every gate
+ * of a2a_route applies. The receipts are the person's, not a session's: they settle the ledger as any receipt does and
+ * land here for the page to show, instead of entering a session as a new message that wakes its model (owner ruling
+ * 2026-11-13).
  */
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { parseReceipt } from './receipt.ts'
 
-/** One step back from the team: an acknowledgement, progress, a question, or the result. */
+/** One step back from the team: an acknowledgement, progress, a question, the result, or (`note`) what a team said beside its one receipt. */
 export interface SidebarReturn {
   readonly at: string
   readonly from: string
@@ -16,26 +17,37 @@ export interface SidebarReturn {
   readonly outcome?: string
   readonly summary: string
   readonly question?: string
-  /** False when this host's settlement judge refused the receipt (it named the task, but its sender is not on the task's chain). */
+  /** False when the ledger did not take it, and it is not known to be from the one who has that work. */
   readonly settled: boolean
 }
 
 export interface SidebarSend {
   readonly taskId: string
+  /** The session whose tab it was sent from; empty for the workbench's. */
   readonly session: string
-  /** The session's team: the address the request went out as, and so the address its receipts come back to. */
+  /** The address the request went out as, and so the address its receipts come back to. */
   readonly sender: string
   readonly address: string
+  /** Who has it: the member of that team that got it, when that is known here, or whom the ledger named when the last word came. */
+  to?: string
   readonly brief: string
   readonly at: string
-  readonly returns: SidebarReturn[]
+  /** The last answer that counts, the last note, the last word in between that counts, the last that does not count; {@link SidebarSends.put} says what a new one takes the place of. */
+  returns: SidebarReturn[]
+  /** The ledger had a row for it when it went out: once that is gone, nothing is awaited any more. A mailbox that only polls gets none. */
+  readonly owed?: true
   /** Set by the result receipt; until then the request is open. */
   ended?: true
 }
 
 const KEEP = 50
 const KEEP_MS = 7 * 24 * 3600_000
-const RETURNS = 20
+
+/** What a word weighs on the page: an answer that counts, a note, a word in between that counts, one that does not count. */
+const weight = (word: SidebarReturn): number => word.settled ? word.disposition === 'result' ? 3 : word.disposition === 'note' ? 2 : 1 : 0
+
+/** The text up to `max` characters; one that is cut ends in `…`. */
+export const cut = (text: string, max: number): string => text.length > max ? `${text.slice(0, max - 1)}…` : text
 
 /** The task a receipt id answers: its own id, or the base of a `progress-<task>-<n>` / `attention-<task>-<q>` id. */
 function baseTaskIds(id: string): string[] {
@@ -60,43 +72,60 @@ export class SidebarSends {
     }
   }
 
-  /** Book one request that went out; the oldest and the expired fall off. */
-  register(send: { taskId: string; session: string; sender: string; address: string; text: string }): void {
+  /** Book one request that went out; the expired fall off, then the oldest, those that were answered first. */
+  register(send: { taskId: string; session: string; sender: string; address: string; to?: string | undefined; text: string; owed?: boolean }): void {
     if (send.taskId === '') return
     this.prune()
-    this.rows = [...this.rows.filter(row => row.taskId !== send.taskId), { taskId: send.taskId, session: send.session, sender: send.sender, address: send.address, brief: send.text.slice(0, 200), at: new Date(this.now()).toISOString(), returns: [] }].slice(-KEEP)
+    this.rows = [...this.rows.filter(row => row.taskId !== send.taskId), { taskId: send.taskId, session: send.session, sender: send.sender, address: send.address, ...(send.to !== undefined ? { to: send.to } : {}), brief: cut(send.text, 200), at: new Date(this.now()).toISOString(), returns: [], ...(send.owed === true ? { owed: true as const } : {}) }]
+    while (this.rows.length > KEEP) this.rows.splice(Math.max(0, this.rows.findIndex(row => row.ended === true)), 1)
     this.save()
   }
 
   /**
    * Take a receipt addressed to `team` when it answers a request sent from the tab as that team; false leaves the message
    * to its ordinary delivery. Only a receipt is taken: anything else the team sends reaches the session as before.
+   * @param settled - whether it counts as from the one who has that work.
+   * @param holder - who has that work now, when that is known: it may have been handed on.
    */
-  take(team: string, message: string, from: string, settled: boolean): boolean {
+  take(team: string, message: string, from: string, settled: boolean, holder?: string): boolean {
     const parsed = parseReceipt(message)
-    const row = this.rowFor(team, message)
+    const row = this.find(team, message)
     if (parsed === null || row === undefined) return false
     const envelope = parsed.envelope
     const disposition = envelope?.disposition ?? 'result'
-    const summary = (envelope?.progress?.summary ?? parsed.summary).trim().slice(0, 1000)
-    row.returns.push({ at: new Date(this.now()).toISOString(), from: from.slice(0, 200), disposition, ...(envelope?.outcome !== undefined ? { outcome: envelope.outcome } : {}), summary, ...(envelope?.question !== undefined ? { question: envelope.question.text.slice(0, 500) } : {}), settled })
-    if (row.returns.length > RETURNS) row.returns.splice(0, row.returns.length - RETURNS)
+    const summary = cut((envelope?.progress?.summary ?? parsed.summary).trim(), 1000)
+    const word = { at: new Date(this.now()).toISOString(), from: from.slice(0, 200), disposition, ...(envelope?.outcome !== undefined ? { outcome: envelope.outcome } : {}), summary, ...(envelope?.question !== undefined ? { question: cut(envelope.question.text, 500) } : {}), settled }
     if (disposition === 'result' && settled) row.ended = true
-    this.save()
+    if (holder !== undefined) row.to = holder
+    this.put(row, word)
     return true
   }
 
-  /** Whether {@link take} would take this receipt, without recording anything. */
-  claims(team: string, message: string): boolean { return this.rowFor(team, message) !== undefined }
+  /** Put what the team that has this work says beside its one receipt: a result while its ticket stays open, a correction. */
+  note(row: SidebarSend, text: string): void {
+    this.put(row, { at: new Date(this.now()).toISOString(), from: row.address, disposition: 'note', summary: cut(text.trim(), 1000), settled: true })
+  }
 
-  private rowFor(team: string, message: string): SidebarSend | undefined {
+  private put(row: SidebarSend, word: SidebarReturn): void {
+    // It takes the place of its like and of what weighs less: an answer stands until another comes, whatever is asked or said after it.
+    // Two stay all the same: a note when the answer comes, which may be the host's own word that the ticket ended, and a question when a note follows.
+    const stays = (was: SidebarReturn): boolean => weight(was) > weight(word) || (was.disposition === 'note' && weight(word) === 3) || (was.disposition === 'attention' && was.settled && word.disposition === 'note')
+    row.returns = [...row.returns.filter(stays), word].sort((a, b) => weight(b) - weight(a))
+    this.save()
+  }
+
+  /** Whether {@link take} would take this receipt, without recording anything. */
+  claims(team: string, message: string): boolean { return this.find(team, message) !== undefined }
+
+  /** The request that a receipt addressed to `team` answers. */
+  find(team: string, message: string): SidebarSend | undefined {
     const parsed = parseReceipt(message)
     if (parsed === null || parsed.taskId === '') return undefined
     const ids = baseTaskIds(parsed.taskId)
     return this.rows.find(entry => entry.sender === team && ids.includes(entry.taskId))
   }
 
-  /** The tab's view: one session's requests, newest first. */
+  /** What was sent from one session's tab, or (empty) from the workbench, newest first. */
   of(session: string): readonly SidebarSend[] {
     return this.rows.filter(row => row.session === session).slice().reverse()
   }

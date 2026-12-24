@@ -144,9 +144,9 @@ export interface WireDeps {
   readonly memberAcceptRefusal?: (sessionId: string) => string | undefined
   /** superagent design v4: whether `team` is the team's A2A address (its requests take no target queue slot). */
   readonly superagentIntake: (team: string) => boolean
-  /** A receipt for a request a person sent from the team tab as `team`: kept for the tab, never steered into the session. */
-  readonly sidebarReceipt?: (team: string, message: string, caller: string, settled: boolean) => boolean
-  /** Whether the team tab would take this receipt (no side effect). */
+  /** A receipt for what a person sent from a page (the team tab, the workbench) as `team`: kept for the page, never steered into a session. */
+  readonly sidebarReceipt?: (team: string, message: string, settler: Settler, verdict: ReturnType<WireDeps['settleWithVerdict']>) => boolean
+  /** Whether such a page would take this receipt (no side effect). */
   readonly sidebarClaims?: (team: string, message: string) => boolean
   /** Design v5 (D2): the team mailbox a route to the bound team canvas lands in; undefined for any other target. */
   readonly teamMailboxOf?: (team: string) => string | undefined
@@ -226,7 +226,7 @@ export interface WireDeps {
   readonly waitForForwardBirth: (message: string) => Promise<void>
   readonly settleAndAnnounce: (message: string, settler?: Settler) => SettlementRefusal | undefined
   /** #881 v2 B2: the same settlement, with the positive verdict a receipt's mailbox row carries. */
-  readonly settleWithVerdict: (message: string, settler?: Settler) => ReceiptSettlement & { readonly refusal?: SettlementRefusal }
+  readonly settleWithVerdict: (message: string, settler?: Settler) => ReceiptSettlement & { readonly refusal?: SettlementRefusal; readonly taken?: true }
   readonly session: string
   readonly resolveAgentForTeam: (team: string) => Agent | undefined
   readonly parseCanvasTeamName: (team: string) => string | undefined
@@ -916,7 +916,8 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
             res.end(payload)
             return
           }
-          const routerRefusal = d.superagentInbound(team) ?? d.teamAddressRefusal?.(team, message)
+          // An answer to work from a page is that page's, not the seat's whose name the work went out under.
+          const routerRefusal = d.sidebarClaims?.(mailTeam, message) === true ? undefined : d.superagentInbound(team) ?? d.teamAddressRefusal?.(team, message)
           if (routerRefusal !== undefined) {
             recordActivity('in', team, caller, false)
             const payload = JSON.stringify({ error: routerRefusal, code: -32000, team, task_status: 'TASK_STATE_FAILED', next: wireFaceRefusalNext('router') })
@@ -1113,14 +1114,14 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
           // #139: the claim's card key names the host whatever address spelling it signed with.
           // The response can race a fast peer receipt. Wait for this exact forwarding birth before judging or acknowledging it.
           await waitForForwardBirth(message)
-          let refusedSettlement: SettlementRefusal | undefined
+          let refusedSettlement: SettlementRefusal | undefined, verdict: ReturnType<typeof settleWithVerdict> | undefined
           const settler = { caller, proof: callerProof, ...settlerClaimFields(claim, originOf), ingress: 'wire' as const }
           // #708 review R2: a receipt for a session settles only once it is in that session, as the CLI mailbox path does.
           // A definite refusal to insert then leaves the caller's task owed and the sender's retained receipt retryable,
           // never ended on this side while the sender's copy is blocked for good.
           const deferSessionReceipt = noWait && parseReceipt(message) !== null && cliDeposits.get(mailTeam) === undefined && d.sidebarClaims?.(mailTeam, message) !== true
           try {
-            if(!deferSessionReceipt&&(parseReceipt(message)===null||cliDeposits.get(mailTeam)===undefined))refusedSettlement = settleAndAnnounce(message, settler)
+            if(!deferSessionReceipt&&(parseReceipt(message)===null||cliDeposits.get(mailTeam)===undefined))refusedSettlement = (verdict = settleWithVerdict(message, settler)).refusal
           } catch {
             // A failed receipt settlement did not deliver: keep its fixed transport identity retryable.
             if(parseReceipt(message)!==null)idempotencyStore.releaseUncompleted(taskId,idemFingerprint)
@@ -1182,11 +1183,11 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
               return false
             }
           }
-          // A request sent from the team tab is the person's: its receipt settles above and goes to the tab, not to the
-          // session it went out as (owner ruling 2026-11-13: a sidebar send must not turn into a new message that wakes it).
-          if (cliDeposits.get(mailTeam)===undefined&&d.sidebarReceipt?.(mailTeam, message, caller, refusedSettlement === undefined) === true) {
+          // A request sent from a page is the person's: its receipt settles above and goes to the page, not to the session
+          // it went out as (owner ruling 2026-11-13: what a person sends from a page must not come back as a message that wakes it).
+          if (verdict !== undefined && d.sidebarReceipt?.(mailTeam, message, settler, verdict) === true) {
             recordActivity('in', team, caller, true)
-            const note = `received for the team tab of ${team}`
+            const note = `received for the page it was asked from, as ${team}`
             idempotencyStore.recordOutcome(taskId, { status: 'completed', reply: note, receiptDelivery:refusedSettlement===undefined?'delivered':'refused' })
             const payload = JSON.stringify({ routed: true, delivered: true, receipt: 'sidebar', team, task_id: taskId, context_id: contextId, task_status: 'TASK_STATE_COMPLETED', note })
             res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
