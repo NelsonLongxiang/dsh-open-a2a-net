@@ -120,12 +120,12 @@ describe('#253 answered work is not queued, but remains owed', () => {
     for (let i = 0; i < 3; i++) expect((await inbound('held-' + i)).delivered).toBe(true)
     expect((await inbound('full')).code).toBe(-32009)
 
-    // A file it sends there would come home to it: that is what it is told, not to wait for a receipt of its own.
+    // A file it sends there would come home to it: it is told so, and not to wait for a receipt of its own.
     const file = join(tmpHome(), 'note.txt')
     writeFileSync(file, 'x')
     const initiator = vi.spyOn(n.agents, 'requireInitiator').mockReturnValue(agent)
     const sent = await n.ctx.tools.get('a2a_file_send')!.execute({ team: 'dsh', paths: [file] }, runContext(agent))
-    expect(sent).toMatchObject({ ok: false, error: expect.stringContaining('Self-route refused') })
+    expect(sent).toMatchObject({ ok: false, error: expect.stringContaining("is the host's own mailbox") })
     initiator.mockRestore()
 
     const next = await another(n, agent, [])

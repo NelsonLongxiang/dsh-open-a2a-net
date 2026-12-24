@@ -28,16 +28,16 @@ async function cli(home: string, args: string[]) {
     p.on('error', reject); p.on('close', code => resolve({ code, stdout, stderr }))
   })
 }
-async function setup(directLink = true, extraHome = false, replayAtHome = false, latePublish = false, waitMs?: number, settlementAuth: 'observe' | 'enforce' = 'enforce', historicalGamma = false) {
+async function setup(directLink = true, extraHome = false, replayAtHome = false, latePublish = false, waitMs?: number, settlementAuth: 'observe' | 'enforce' = 'enforce', historicalGamma = false, teamScope = true, owes = false) {
   const pa = await reservePort(), pb = await reservePort()
   const pc = extraHome ? await reservePort() : undefined
-  const scoped = { sessionNodes: true, teamScope: true, settlementAuth, forwardDirect: true, cardCacheTtlMs: 0, ...(waitMs !== undefined ? { flushTimeoutMs: waitMs } : {}) }
+  const scoped = { sessionNodes: true, teamScope, settlementAuth, forwardDirect: true, cardCacheTtlMs: 0, ...(waitMs !== undefined ? { flushTimeoutMs: waitMs } : {}) }
   const a = await bootNode({ name: 'A', session: 'receipt-home', team: 'alpha', port: pa, peers: ['http://127.0.0.1:' + pb, ...(replayAtHome && pc !== undefined ? ['http://127.0.0.1:' + pc] : [])], ...scoped })
   const c = pc === undefined ? undefined : await bootNode({ name: 'C', session: 'receipt-namesake', team: 'gamma', port: pc, peers: ['http://127.0.0.1:' + pb, ...(replayAtHome ? [a.baseUrl] : [])], ...scoped })
   const b = await bootNode({ ...(historicalGamma?{home:seedCanvasHistory(tmpHome(),[{name:'ops',members:['gamma/cccccccc']}])}:{}), name: 'B', session: 'receipt-target', team: 'beta', agentId: targetId, port: pb, peers: [...(c === undefined ? [] : [c.baseUrl]), a.baseUrl], ...scoped })
   const home = mkdtempSync(join(tmpdir(), 'cli-receipt-'))
   writeFileSync(join(home, 'cli.json'), JSON.stringify({ name: 'receipt-cli', uuid: 'a1b2c3d4e5f60718', handle, home: a.baseUrl, privateKeyPem: privateKey.export({ type: 'pkcs8', format: 'pem' }) }), { mode: 0o600 })
-  const card = JSON.stringify(signCard({ name: 'receipt-cli', session: 'cli-receipt', team: handle, capabilities: { route: true, async: true }, expiresAt: Date.now() + 172800000 }, privateKey))
+  const card = JSON.stringify(signCard({ name: 'receipt-cli', session: 'cli-receipt', team: handle, capabilities: { route: true, async: true, ...(owes ? { owes } : {}) }, expiresAt: Date.now() + 172800000 }, privateKey))
   if (!latePublish) expect((await post(a, '/__dsh_a2a/cli-deposit', { action: 'publish', card })).ok).toBe(true)
   if (c !== undefined) expect((await post(c, '/__dsh_a2a/cli-deposit', { action: 'publish', card })).ok).toBe(true)
   await post(b, '/__dsh_a2a/join', { id: targetId })
@@ -72,6 +72,35 @@ async function signedPost(target: MeshNode, signerHome: string, signerZone: stri
   return await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: opts.swap !== undefined ? JSON.stringify(opts.swap) : raw }).then(async r => await r.json())
 }
 describe('#234 CLI forwarded receipt roundtrip with enforce and scope on both hosts', () => {
+  it.each([true, false])('gh#36: work a person sends from the page of B is answered there by the client that lives on A (team scope %s): A, its registered home, vouches for its name, and C does not', async teamScope => {
+    const { a, b, c, home } = await setup(true, true, false, false, undefined, 'enforce', false, teamScope)
+    try {
+      expect((await post(c!, '/__dsh_a2a/cli-deposit', signedCliDepositAction(privateKey, 'revoke', handle))).ok).toBe(true) // it lives on A alone
+      const sent = await post(b, '/__dsh_a2a/dispatch', { team: handle, message: 'the page asks' })
+      expect(sent, JSON.stringify(sent)).toMatchObject({ ok: true })
+      const theirs = await signedPost(b, c!.home, 'gamma', c!.baseUrl, { team: targetHandle, caller_session: handle, message: `[A2A receipt] task ${sent.task_id} not from it` })
+      expect(theirs.routed === true, JSON.stringify(theirs)).toBe(!teamScope) // with team scope on it does not get in at all
+      expect((await state(b)).sent[0].last).toEqual(teamScope ? undefined : expect.objectContaining({ summary: 'not from it', settled: false }))
+      const said = await cli(home, ['receipt', String(sent.task_id), 'did it'])
+      expect(said.code, said.stderr).toBe(0)
+      expect((await state(b)).sent).toMatchObject([{ taskId: sent.task_id, address: handle, ended: true, last: { from: handle, summary: 'did it', settled: true } }])
+    } finally { await a.dispose(); await b.dispose(); await c!.dispose() }
+  }, 30000)
+  it.each([false, true])('gh#36: work the page of B gives to a canvas where nobody but that client can take it (it owes receipts: %s): its answer counts there as well, also after the work was taken back', async owes => {
+    const { a, b, home } = await setup(true, false, false, false, undefined, 'observe', false, true, owes)
+    try {
+      expect((await post(b, '/__dsh_a2a/canvas', { action: 'add-member', name: 'desk', id: handle, home: a.baseUrl })).ok).toBe(true)
+      const sent = await post(b, '/__dsh_a2a/dispatch', { team: 'beta/canvas/desk', message: 'the page asks' }), task = String(sent.task_id)
+      expect(sent, JSON.stringify(sent)).toMatchObject({ ok: true })
+      const says = async (...words: string[]): Promise<void> => { const said = await cli(home, ['receipt', task, ...words]); expect(said.code, said.stderr).toBe(0) }
+      if (owes) {
+        await says('--acknowledged', 'on it')
+        expect(await post(b, '/__dsh_a2a/tasks/cancel', { task_id: task, reason: 'not needed' })).toMatchObject({ outcome: 'cleared' })
+      }
+      await says('did it')
+      expect((await state(b)).sent).toMatchObject([{ taskId: task, address: 'beta/canvas/desk', ended: true, last: { from: handle, summary: 'did it', settled: true } }])
+    } finally { await a.dispose(); await b.dispose() }
+  }, 30000)
   it('#282 S3 review P2: a receipt that beats the dispatch answer still settles with only the owner host linked', async () => {
     const { a, b, home } = await setup(false)
     const original = globalThis.fetch

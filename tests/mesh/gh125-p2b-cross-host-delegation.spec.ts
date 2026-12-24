@@ -95,6 +95,7 @@ async function bootHost(opts: {
   peers: string[]
   seatHexIds: readonly string[]
   onBound?: (baseUrl: string) => void
+  settlementAuth?: Config['settlementAuth']
 }) {
   const home = tmpHome()
   preseedNodeKey(home)
@@ -125,7 +126,7 @@ async function bootHost(opts: {
     sessionNodes: true,
     teamScope: true,
     originClaimWindow: false,
-    settlementAuth: 'enforce',
+    settlementAuth: opts.settlementAuth ?? 'enforce',
     stateColdRowsTtlMs: 5_000,
     cardCacheTtlMs: 60,
     cardCacheNegativeTtlMs: 40,
@@ -176,11 +177,13 @@ async function bootHost(opts: {
     post,
     route,
     readLedger,
+    /** The book of what was sent from this host's pages, as it is on the disk. */
+    readBook: () => (JSON.parse(readFileSync(join(home, 'a2a', 'sidebar-sends.json'), 'utf8')) as { sends: Array<Record<string, unknown>> }).sends,
     dispose: () => ctx.fiber.dispose(),
   }
 }
 
-async function bootTwoHosts() {
+async function bootTwoHosts(teamB = 'beta', morePeersOfA: readonly string[] = [], settlementAuth: Config['settlementAuth'] = 'enforce') {
   const [hostA, hostB] = await bootWithRetry(async () => {
     const [portA, portB] = await reservePorts(2)
     const urlA = `http://127.0.0.1:${String(portA)}`
@@ -190,17 +193,19 @@ async function bootTwoHosts() {
       session: 'host-a-sess',
       team: 'alpha',
       port: portA,
-      peers: [urlB],
+      peers: [urlB, ...morePeersOfA],
       seatHexIds: ['0000111100000001', 'aaaa111100000002', 'aaaa222200000003'],
+      settlementAuth,
     })
     try {
       const b = await bootHost({
         name: 'HostB',
         session: 'host-b-sess',
-        team: 'beta',
+        team: teamB,
         port: portB,
         peers: [urlA],
         seatHexIds: ['bbbb222200000004', 'bbbb333300000005'],
+        settlementAuth,
       })
       return [a, b] as const
     } catch (error) {
@@ -233,7 +238,116 @@ async function bootTwoHosts() {
   return { hostA, hostB, callerA, memberA, memberA2, memberB, otherB }
 }
 
+/** The two hosts, and a third one whose session is in host A's team too. */
+async function bootThreeHosts(mode: Config['settlementAuth']) {
+  const hosts = await bootWithRetry(async () => {
+    const [port] = await reservePorts(1), two = await bootTwoHosts('beta', [`http://127.0.0.1:${String(port)}`], mode)
+    try { return { ...two, hostC: await bootHost({ name: 'HostC', session: 'host-c-sess', team: 'gamma', port: port!, peers: [two.hostA.baseUrl], seatHexIds: ['cccc444400000006'], settlementAuth: mode }) } } catch (error) { await two.hostB.dispose(); await two.hostA.dispose(); throw error }
+  })
+  const { hostA, hostB, hostC } = hosts, stranger = hostC.seats[0]!
+  expect((await hostA.post('/__dsh_a2a/canvas', { action: 'add-member', name: 'ops', id: stranger.handle, peer: hostC.baseUrl })).body.ok).toBe(true)
+  expect((await hostC.post('/__dsh_a2a/canvas', { action: 'create', name: 'ops' })).body.ok).toBe(true)
+  for (const seat of [{ id: stranger.id }, ...hostA.seats.map(({ handle }) => ({ id: handle, peer: hostA.baseUrl }))]) expect((await hostC.post('/__dsh_a2a/canvas', { action: 'add-member', name: 'ops', ...seat })).body.ok).toBe(true)
+  return { ...hosts, stranger, dispose: async () => { await hostC.dispose(); await hostB.dispose(); await hostA.dispose() } }
+}
+
+/** Work a person sends from the page of `from` to `team` at `at`: who has it there, and the name its answer goes to. */
+async function fromPage(from: Awaited<ReturnType<typeof bootHost>>, at: Awaited<ReturnType<typeof bootHost>>, team: string) {
+  const sent = (await from.post('/__dsh_a2a/dispatch', { team, message: 'the page asks' })).body
+  expect(sent, JSON.stringify(sent)).toMatchObject({ ok: true })
+  const heard = (seat: TestSeat): string | undefined => seat.steered.find(text => text.includes('the page asks'))
+  const has = await vi.waitFor(() => { const seat = at.seats.find(heard); expect(seat).toBeDefined(); return seat! })
+  const state = async () => await (await globalThis.fetch(`${from.baseUrl}/__dsh_a2a/state`)).json() as { sent: unknown[]; tasks: Array<{ taskId: string }> }
+  return { task: String(sent.task_id), has, back: /a2a_route \{ team: "([^"]+)"/.exec(heard(has)!)![1]!, state }
+}
+
 describe('#125 P2b cross-host explicit canvas delegation (two-host loopback)', () => {
+
+  // Two hosts have the same name by default.
+  it.each(['beta', 'alpha'].flatMap(teamB => ['at once', 'after a day', 'with a question first', 'with a question first, after a day'].map(when => [teamB, when] as const)))("work from this host's page that was handed on to another host, %s, is answered on that page %s: nobody is loaded here by then", async (teamB, when) => {
+    const { hostA, hostB, memberB, otherB } = await bootTwoHosts(teamB), clock = vi.spyOn(Date, 'now')
+    try {
+      const sent = (await hostA.post('/__dsh_a2a/dispatch', { team: 'alpha/canvas/ops', message: 'the page asks' })).body
+      expect(sent, JSON.stringify(sent)).toMatchObject({ ok: true })
+      const task = String(sent.task_id), has = hostA.seats.find(seat => seat.steered.some(text => text.includes('the page asks')))!
+      expect(await hostA.route(has, { team: memberB.handle, message: 'yours now', handoff_task_id: task })).toMatchObject({ ok: true, delegated: true, cross_host: true })
+      for (const { agent } of hostA.seats) { hostA.agents.list.splice(hostA.agents.list.indexOf(agent), 1); hostA.ctx.emit('agent/disposed', { agent }) }
+      expect(memberB.steered.at(-1)).toContain('a2a_route { team: "alpha"')
+      const page = async (of = hostA) => await (await globalThis.fetch(`${of.baseUrl}/__dsh_a2a/state`)).json() as Record<'sent' | 'archived' | 'tasksDead', Array<Record<string, unknown>>>
+      const answer = async (words: string, envelope?: object, who = memberB) => await hostB.route(who, { team: 'alpha', message: `[A2A receipt] task ${task} ${words}${envelope === undefined ? '' : `\n${JSON.stringify(envelope)}`}` })
+      if (when.includes('after a day')) {
+        const start = Date.now()
+        clock.mockImplementation(() => start + 25 * 3_600_000)
+        for (const host of [hostA, hostB]) expect((await page(host)).tasksDead.map(row => row.taskId)).toEqual([task])
+      }
+      if (when.startsWith('with a question')) {
+        const question = ['is this with tax?', { disposition: 'attention', question: { id: 'q1', text: 'is this with tax?' } }] as const
+        expect(await answer(...question, otherB)).toMatchObject({ ok: false })
+        expect(await answer(...question)).toMatchObject({ ok: true })
+        expect((await page()).sent).toMatchObject([{ taskId: task, ended: false, last: { from: memberB.handle, disposition: 'attention', question: 'is this with tax?', settled: true } }])
+        expect(hostA.readBook()).toMatchObject([{ taskId: task, to: memberB.handle }]) // who has it now, for when the ledger has forgotten the row
+      }
+      expect(await answer('did it')).toMatchObject({ ok: true })
+      const shown = await page()
+      expect(shown.sent).toMatchObject([{ taskId: task, address: 'alpha/canvas/ops', ended: true, last: { from: memberB.handle, summary: 'did it', settled: true } }])
+      for (const host of [hostA, hostB]) expect((await page(host)).archived.find(row => row.taskId === task)).toMatchObject({ endedBy: 'receipt', summary: 'did it' })
+    } finally {
+      clock.mockRestore()
+      await hostB.dispose()
+      await hostA.dispose()
+    }
+  }, 60_000)
+
+  // Who may settle for others is `settlementAuth`: only `enforce` keeps the ledger from taking the word of one it was not told of.
+  it.each((['observe', 'off', 'enforce'] as const).flatMap(mode => (['a colleague it was handed on to there', 'somebody of a third host'] as const).map(who => [who, mode] as const)))("work from this host's page to a team of another host, answered by %s: that counts on the page as it does in the ledger (%s)", async (who, mode) => {
+    const { hostA, hostB, hostC, stranger, dispose } = await bootThreeHosts(mode)
+    try {
+      const { task, has, back, state } = await fromPage(hostA, hostB, 'beta/canvas/ops'), colleague = hostB.seats.find(seat => seat !== has)!
+      const [host, says] = who === 'somebody of a third host' ? [hostC, stranger] : [hostB, colleague]
+      if (says === colleague) expect(await hostB.route(has, { team: colleague.handle, message: 'yours now', handoff_task_id: task })).toMatchObject({ ok: true, delegated: true })
+      for (const [words, disposition] of [['on it', 'acknowledged'], ['did it', 'result']]) {
+        const told = JSON.stringify(await host.route(says, { team: back, message: `[A2A receipt] task ${task} ${words}\n${JSON.stringify({ disposition })}` }))
+        expect(/settlement_?refused/i.test(told), told).toBe(mode === 'enforce')
+        const { sent, tasks } = await state(), over = mode !== 'enforce' && disposition === 'result'
+        expect(sent).toMatchObject([{ taskId: task, ended: over, last: { from: says.handle, disposition, summary: words, settled: mode !== 'enforce' } }])
+        expect(tasks.some(row => row.taskId === task)).toBe(!over)
+      }
+    } finally { await dispose() }
+  }, 60_000)
+
+  it.each([
+    ['one', 'had answered', 'enforce'], ['one', 'had not, and it was taken back', 'off'],
+    // Under enforce the ledger refuses the answer of a team there: which of them got the work is known there alone.
+    ['a team', 'had answered', 'off'], ['a team', 'had not, and it was taken back', 'enforce'],
+    // The workbench lists the other host itself as well.
+    ['nobody in particular', 'had not, and it was taken back', 'observe'],
+  ] as const)("work from this host's page to %s on another host, answered by somebody else when that one %s: that is not verified, and never stands in front of the answer (%s)", async (whom, when, mode) => {
+    const { hostA, hostB, hostC, memberB, otherB, stranger, dispose } = await bootThreeHosts(mode)
+    try {
+      const { task, has, back, state } = await fromPage(hostA, hostB, { one: memberB.handle, 'a team': 'beta/canvas/ops', 'nobody in particular': 'beta' }[whom])
+      const answer = async (host: typeof hostA, who: TestSeat, words: string) => { const said = await host.route(who, { team: back, message: `[A2A receipt] task ${task} ${words}` }); expect(said, JSON.stringify(said)).toMatchObject({ ok: true }) }
+      if (when === 'had answered') {
+        // A question that leaves the work open stands too, where the ledger takes no word of somebody else.
+        if (mode === 'enforce') {
+          await answer(hostB, has, `one thing first\n${JSON.stringify({ disposition: 'attention', question: { id: 'q1', text: 'with tax?' } })}`)
+          await hostC.route(stranger, { team: back, message: `[A2A receipt] task ${task} I did it` })
+          expect((await state()).sent).toMatchObject([{ taskId: task, ended: false, last: { from: has.handle, question: 'with tax?', settled: true } }])
+        }
+        await answer(hostB, has, 'did it')
+        await answer(hostC, stranger, 'I did it')
+      } else {
+        expect((await hostA.post('/__dsh_a2a/tasks/cancel', { task_id: task, reason: 'not needed' })).body).toMatchObject({ outcome: 'cleared' })
+        for (const [host, who] of [[hostC, stranger], ...(whom === 'one' ? [[hostB, otherB] as const] : [])] as const) {
+          await answer(host, who, 'I did it')
+          expect((await state()).sent).toMatchObject([{ taskId: task, ended: true, last: { from: who.handle, summary: 'I did it', settled: false } }])
+        }
+        // Late as it is, the word of the one who has the work counts.
+        await answer(hostB, has, 'did it')
+      }
+      expect((await state()).sent).toMatchObject([{ taskId: task, ended: true, last: { from: has.handle, summary: 'did it', settled: true } }])
+    } finally { await dispose() }
+  }, 60_000)
+
   it('propagates delegation chain across hosts, records evidence in both ledgers, enforces single active holder, and settles as delegated-member', async () => {
     const { hostA, hostB, callerA, memberA, memberA2, memberB, otherB } = await bootTwoHosts()
     try {

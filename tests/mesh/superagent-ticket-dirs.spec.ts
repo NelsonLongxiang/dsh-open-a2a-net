@@ -233,7 +233,7 @@ describe('#1420 GET /__dsh_a2a/superagent/ticket-dirs', () => {
         canvasStore: { onChange: () => () => {}, hasTeam: () => false, list: () => [], teams: () => [] },
         layoutStore: new LayoutStore(join(adminHome, 'canvas-layout.json')),
         taskLedger: new TaskLedger(join(adminHome, 'tasks.json')),
-        authorizationView: () => [], idempotencyStore: { size: () => 0, stats: () => ({}) },
+        authorizationView: () => [], sentFromPage: () => [], idempotencyStore: { size: () => 0, stats: () => ({}) },
         inFlightRoutes: [], recentActivity: [], teamAuditRing: [], reportRing: [],
         sessionNodes: new Map(), liveRoots: new Map(), mountSessionNode: () => {}, coldJoinedIds: () => [],
         id8: (s: string) => s.slice(0, 8), sessionLabelOf: (s: string) => s, sessionTeamOf: () => '',

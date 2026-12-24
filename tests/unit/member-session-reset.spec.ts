@@ -460,6 +460,7 @@ describe('#990 Slice 1: read-only member session reset candidate evaluation', ()
         layoutStore: new LayoutStore(join(home, 'canvas-layout.json')),
         taskLedger: new TaskLedger(join(home, 'tasks.json')),
         authorizationView: () => [],
+        sentFromPage: () => [],
         idempotencyStore: { size: () => 0, stats: () => ({}) },
         inFlightRoutes: [],
         recentActivity: [],

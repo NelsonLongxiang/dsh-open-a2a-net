@@ -90,7 +90,8 @@ a2a_route { team: "<zone>/<id8 or canvas name>", message, context_id?, async? }
   keeps executing. Either way, **never re-dispatch blindly** — reconcile via
   the task id (the receipt, `a2a_status` activity, or `a2a_tasks`) instead.
 - Model tools cannot route to the bare process team (`<zone>` alone, the
-  host's own mailbox): target a session handle or a canvas team.
+  host's own mailbox): target a session handle or a canvas team. It takes
+  only the receipts for work that came from it.
 - `context_id` from a previous reply continues that conversation.
 
 ## Membership rules

@@ -112,12 +112,16 @@ beforeEach(() => {
 afterEach(() => { vi.unstubAllGlobals() })
 
 describe('tool-layer interception on the process face', () => {
-  it('① a model tool call to the bare zone is refused with member-face guidance', async () => {
+  it.each([
+    ['a message', '直达宿主'],
+    ['an answer to work the host never sent it', '[A2A receipt] task direct-00000000 直达宿主'],
+  ])('① a model tool call to the bare zone with %s is refused with member-face guidance', async (_, message) => {
     const m = await mount()
     try {
-      const refused = await m.ctx.tools.get('a2a_route')?.execute({ team: 'dsh', message: '直达宿主' }, execAs(m.a)) as { ok: boolean; error?: string }
-      expect(refused?.ok).toBe(false)
+      const refused = await m.ctx.tools.get('a2a_route')?.execute({ team: 'dsh', message }, execAs(m.a)) as { ok: boolean; error?: string; next?: string }
+      expect(refused).toMatchObject({ ok: false, next: expect.stringContaining('call a2a_teams') })
       expect(String(refused?.error)).toContain('process face')
+      expect(String(refused?.next)).toContain('is answered, or asked about, with its receipt')
       expect(String(refused?.error)).toContain('member face')
       // Nothing was steered anywhere: the gate sits before any dispatch.
       expect(m.b.steerCalls).toHaveLength(0)

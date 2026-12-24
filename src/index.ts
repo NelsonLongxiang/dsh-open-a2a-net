@@ -241,7 +241,7 @@ import { createCachedSessionLogHealthReader, DEFAULT_SESSION_LOG_TOTAL_WARN_MIB,
 import { createOrphanSubprocessReader } from './superagent/host/orphan-subprocess.ts'
 import { NodeOps, ownPackageRoot } from './superagent/host/node-ops.ts'
 import {registerReceiptCapacityFace} from './faces/receipt-capacity.ts'
-import { SidebarSends } from './sidebar-sends.ts'
+import { cut, SidebarSends, type SidebarSend } from './sidebar-sends.ts'
 import { KeptWords, type KeptWord } from './kept-words.ts'
 import { SessionFile } from './session-file.ts'
 import { PI_PLATFORM, piDeliverable, piSeatAdmission } from './superagent/platforms/pi.ts'
@@ -1165,8 +1165,9 @@ export function apply(ctx: Context, bootConfig: Config): void {
    * #881 v2 B2: settle a receipt and say what the ledger did with it, as a positive verdict a mailbox row can carry:
    * `settled` only when this receipt resolved an owed row, `held` only when an interim one marked it. Silence is never
    * a verdict: a receipt that settled nothing it may (another identity's row, a task not owed here, an echo) is `none`.
+   * `taken`: it ended or marked the owed row all the same, as under observe a settler's does whom the judge does not accept.
    */
-  function settleWithVerdict(message: string, settler?: Settler): ReceiptSettlement & { readonly refusal?: SettlementRefusal } {
+  function settleWithVerdict(message: string, settler?: Settler): ReceiptSettlement & { readonly refusal?: SettlementRefusal; readonly taken?: true } {
     const parsedForJudge = parseReceipt(message)
     const judge = settlementJudgeFor(settler, parsedForJudge)
     // W7 slice-2 hook 3: a receipt that correlates an id THIS node's
@@ -1203,8 +1204,8 @@ export function apply(ctx: Context, bootConfig: Config): void {
       // #884 review B1: an interim receipt is held only for a row owed here, by a settler the judge accepts. An off-chain
       // one is refused under enforce (and the sender is told), and under observe marks the row but is no verdict.
       if (owedRow === undefined) return { settlement: 'none', reason: 'not-owed' }
-      if (rowVerdict !== undefined && !rowVerdict.ok) return judge!.enforce ? { settlement: 'refused', reason: rowVerdict.reason, refusal: { status: 'refused', reason: rowVerdict.reason, task_id: parsed!.taskId } } : { settlement: 'none', reason: rowVerdict.reason }
-      return resolved?.acknowledged === true ? { settlement: 'held' } : { settlement: 'none', reason: 'not-resolved' }
+      if (rowVerdict !== undefined && !rowVerdict.ok) return judge!.enforce ? { settlement: 'refused', reason: rowVerdict.reason, refusal: { status: 'refused', reason: rowVerdict.reason, task_id: parsed!.taskId } } : { settlement: 'none', reason: rowVerdict.reason, taken: true }
+      return resolved?.acknowledged === true ? { settlement: 'held', taken: true } : { settlement: 'none', reason: 'not-resolved' }
     }
     if(resolved!==undefined)pruneReceiptWaiters()
     if (parsed !== null && parsed.taskId !== '') {
@@ -1250,7 +1251,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     }
     // Under observe the ledger still settles an off-chain settler's receipt (and records it as would-refuse): that is not a
     // positive verdict the team may take as an answer.
-    return offChainSettled(resolved.taskId) ? { settlement: 'none', reason: 'settler-off-chain' } : { settlement: 'settled' }
+    return offChainSettled(resolved.taskId) ? { settlement: 'none', reason: 'settler-off-chain', taken: true } : { settlement: 'settled', taken: true }
   }
 
   /** #881 v2 B2: whether the row a receipt just settled was settled by an off-chain settler (recorded by the judge). */
@@ -1334,8 +1335,35 @@ export function apply(ctx: Context, bootConfig: Config): void {
     post:async(url,path,body)=>{const target=url+path,text=JSON.stringify(body),key=outboundKeyFor(url,linkKeyMap,config.apiKey);const res=await peerFetch(target,{method:'POST',headers:{'Content-Type':'application/json',...(key?{'X-API-Key':key}:{}),...originClaimHeaders({url:target,method:'POST',body:text})},body:text,signal:AbortSignal.timeout(15000)});if(!res.ok){void res.body?.cancel().catch(()=>{});throw Error('recovery peer refused HTTP '+res.status)}return await res.json() as Record<string,unknown>},
   })
 
-  // Requests a person sent from a session's team tab to another instance, and their receipts (kept for the tab).
+  // What a person sent from a page (a session's team tab, the workbench), and what came back for it.
   const sidebarSends = new SidebarSends(join(home, 'a2a', 'sidebar-sends.json'))
+  const rowOf = (taskId: string) => taskLedger.find(taskId) ?? taskLedger.archive().find(row => row.taskId === taskId)
+  /** Who has such work: the ledger says while it keeps the row, then the page's own book, which was told whenever a word came. */
+  function holderOf(work: SidebarSend): string {
+    const row = rowOf(work.taskId)
+    return row === undefined ? work.to ?? work.address : activeDelegationHolder(row).holder
+  }
+  /** An answer given on this host to work a person sent from a page: the ledger takes it as any receipt, the page shows it, and no session hears of it. False when it answers no such work. */
+  function toPage(to: string, text: string, from: string): boolean {
+    const work = sidebarSends.find(to, text)
+    if (work === undefined) return false
+    return sidebarSends.take(to, text, from, settleAndAnnounce(text, { caller: from, proof: 'in-process', ingress: 'local' }) === undefined, holderOf(work))
+  }
+  /**
+   * The same for one that came over the wire and was put to the ledger there. It counts when the ledger took it or, with nothing owed for that work any
+   * more, when it is from the one who has it: a command-line client, which its key or the host registered as its home proves, anybody else by the work's row.
+   */
+  function toPageFromWire(to: string, text: string, settler: Settler, { refusal, taken }: ReturnType<typeof settleWithVerdict>): boolean {
+    const work = sidebarSends.find(to, text)
+    if (work === undefined) return false
+    const row = rowOf(work.taskId), holder = holderOf(work)
+    // Which session got what went to a team of another host, or to that host itself, is known there alone: any of its sessions counts.
+    const someoneThere = row?.deliveredTo === undefined && /\/canvas\/|^[^/]+$/.test(work.address) ? { deliveredTo: settler.caller } : {}
+    const proved = settler.proof === 'cli-identity' || (settler.claimOrigin !== undefined && settler.claimOrigin === canvasStore.cliHomeOf(holder))
+    const hasIt = CLI_HANDLE_RE.test(settler.caller) ? settler.caller === holder && proved
+      : row !== undefined && settlementJudgeFor(settler, parseReceipt(text), true)!.check({ ...row, ...someoneThere }, false).ok
+    return sidebarSends.take(to, text, settler.caller, refusal === undefined && (taken === true || hasIt), holder)
+  }
   const refuseIfFlooded = createFloodGuard(idempotencyStore, recordActivity)
   const ownTask = (taskId: string): boolean => taskLedger.list().some(r => r.taskId === taskId) || taskLedger.archive().some(r => r.taskId === taskId)
   // Who is handing a task on just now, by task: refused, it comes back to them, so its place there is kept until it has arrived.
@@ -2213,6 +2241,22 @@ export function apply(ctx: Context, bootConfig: Config): void {
   }
 
   /**
+   * Whose name work sent from the workbench goes out under. A session of this host gets it from the host itself, whatever
+   * team it is in. A mailbox and another host (`elsewhere`: what nobody here takes goes on there) judge the sender by its
+   * canvases (gh#36), and a superagent team takes nothing from the bare host name: there it goes under a session here that
+   * is loaded or sleeps, one that shares a canvas with the target before any other. Either way the answer is the page's
+   * (`toPage`), and no session hears of it.
+   */
+  function pageFaceFor(target: string, elsewhere = cliDeposits.get(teamMailboxOf(target) ?? target) !== undefined): string {
+    if (!elsewhere) return config.team
+    const handle = (id: string): string => `${config.team}/${id8(id)}`, canvas = parseCanvasTeamName(target)
+    const near = (canvas !== undefined ? [canvas] : canvasStore.list().filter(name => canvasStore.membersOf(name).some(ref => (splitQualifiedMember(ref)?.handle ?? ref) === target))).flatMap(name => canvasLocalMembersOf(name))
+    const up = joinedSessions.list().filter(id => liveRoots.has(id) || asleepNow(id))
+    const lent = up.find(id => near.includes(id)) ?? up[0]
+    return lent === undefined ? config.team : handle(lent)
+  }
+
+  /**
    * The sessions here, by handle, that can take what a team is sent: the one it names, a canvas's members besides the sender
    * (`skipId`), or for the process team the one {@link liveAgent} names, unless that is the sender. Issue #41: the sender's
    * own slot never makes a canvas local, or the message would come home to it. Each member is joined and not archived; one
@@ -2730,6 +2774,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
       registerAdminFaces(webServer, {
         reminderDiagnostics:()=>({...idleReminders.diagnostics}),
         nudgeEscalations:()=>nudgeObservations.snapshot(),
+        sentFromPage: () => sidebarSends.of(''),
         ownerConsentWaiting: () => structuredConsent ? consentWaiting(consentGate.list().filter(record => deadConsent(record) === undefined), Date.now(), consentGate.loadError !== undefined) : undefined,
         a2aDirPrivacy, ctx, config, logger, home, session, lanIp, PLUGIN_VERSION, controlRoute, controlTrustedWithoutKey, readJsonBody, peerFetch, peerStore, peerLinkState, originClaimHeaders, refreshRemoteRows, joinedSessions, exposureStore, cliDeposits, canvasStore, revokeCanvasMember, canvasMigrationState, canvasMemberForWrite, cliHomeForAdd, cliHomeOptions, layoutStore, taskLedger, idempotencyStore, inFlightRoutes, recentActivity, teamAuditRing, reportRing, sessionNodes, liveRoots, mountSessionNode, unloadedSessions, coldJoinedIds, asleepOf: id => { const known = asleepOf(id); return known?.since === undefined && asleepNow(id) ? { ...known, since: droppedAt.get(id) ?? bootStartedAt } : known }, awakeWhyOf: id => awakeWhy.get(id), openInPage: ids => { for (const id of ids) if (liveRoots.has(id)) openInPageAt.set(id, Date.now()) }, wakeGuard: () => wakeCoordinator.snapshot(), parkedFollowups: () => parkedFollowups.observe(queues()), ticketDirs: () => ticketDirRetirer?.state(), teamRolePrompt: () => { const metrics = teamRoleResolver?.metrics(); if (metrics === undefined) return undefined; const teamSessions: Array<{ readonly key: object; readonly events: IndexedEvents }> = []; for (const [id, agent] of liveRoots) if (superagentTeams?.ofSession(id) !== undefined) teamSessions.push({ key: agent, events: sessionEventsOf(agent) }); return { ...metrics, providerCache: providerCacheTracker.summarize(teamSessions) } }, superagentYgl: () => { if (superagentTeams === undefined) return undefined; const hasToolOn = (id: string, name: string): boolean => { try { const agent = ctx.get('agents')?.get(SessionId(id)) as RoleAgent | undefined; return agent?.ctx?.tools?.get(name, scopeKeyOf(agent.ctx)) !== undefined } catch { return false } }; return buildSuperagentYglState({ teams: superagentTeams.rows().flatMap(row => { const team = superagentTeams!.get(row.id); if (team === undefined) return []; const routerId = team.settings.router !== undefined && team.settings.router !== '' ? team.settings.router : null; const routerLoaded = routerId !== null && (liveRoots.has(routerId) || sessionNodes.has(routerId)); return [{ teamId: row.id === '' ? 'primary' : row.id, canvas: team.settings.canvas ?? null, routerSessionId: routerId, routerLoaded, routerPreset: routerId !== null ? (sessionPresetOf(routerId) ?? null) : null, routerRegisteredYglTools: routerId !== null ? YGL_WORK_TOOLS.filter(name => hasToolOn(routerId, name)) : [], routerExtraTools: team.settings.extraTools?.router ?? [], teamMcpServers: team.settings.mcp ?? [], teamMcpStatuses: team.mcp.status() }] }) }) }, id8, sessionLabelOf, sessionTeamOf, localSessionOfHandle, canvasTeamsOfSession, nodeMetadataOf, canvasTeamOf, archivedSessionFilter, syncJoinedFromDisk, pruneArchivedJoins, pruneCanvasMemberships, verifyOriginClaim, callerLinkedToThisHost, cachedCardFetch, authorizationView,
         indexUrl: import.meta.url, enforceRefused,
@@ -3690,7 +3735,9 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       const task = args[1] ?? '', to = flagOf('--to') ?? ''
       const pending = taskLedger.find(task)
       const findReturn = () => taskLedger.find(task) ?? taskLedger.archive().find(entry => entry.taskId === task && entry.direction === 'inbound' && (entry.endedBy === 'receipt' || entry.endedBy === 'evicted') && teamMailboxOf(entry.team) !== undefined) ?? taskLedger.receiptReturn(task)
-      const row = pending ?? findReturn()
+      // Work sent from this host's own page and taken back or given up since: the page's book still says that it is the team's.
+      const booked = sidebarSends.find(to, formatReceipt(task, '…'))
+      const row = pending ?? findReturn() ?? (booked === undefined ? undefined : { taskId: task, team: booked.address, direction: 'outbound' } as TaskRecord)
       const teamMailbox = row === undefined ? undefined : teamMailboxOf(row.team)
       if (to === '') return undefined
       if (row === undefined || teamMailbox === undefined) {
@@ -3747,9 +3794,9 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       if (receiptTask.length > 80) return fail(2, `receipt: its task id ${receiptTask} is longer than 80 characters`)
       try {
         const signal = new AbortController().signal
-        const out = remoteHome === undefined
-          ? await dispatchAnywhere(to, receipt, session, row.contextId, signal, true, receiptTask)
-          : await dispatchPeerCandidate(remoteHome, to, receipt, row.contextId, signal, session, true, receiptTask)
+        const out: A2aRouteResult = remoteHome !== undefined ? await dispatchPeerCandidate(remoteHome, to, receipt, row.contextId, signal, session, true, receiptTask)
+          : toPage(to, receipt, row.team) ? { ok: true, team: to, reply: '', task_id: receiptTask, context_id: row.contextId ?? '', task_status: 'TASK_STATE_COMPLETED' }
+            : await dispatchAnywhere(to, receipt, session, row.contextId, signal, true, receiptTask)
         if (!out.ok) return fail(1, out.error)
         if (remoteHome !== undefined && (out.settlementRefused === true || out[RECEIPT_CONFIRMED] !== true)) return fail(1, 'original canvas receipt settlement was not confirmed')
         // An interim receipt marks the original task without ending it.
@@ -3764,6 +3811,13 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       }
     }
     const to = args[1] ?? '', context = flagOf('--context') ?? '', followTask = flagOf('--task')
+    // Beside its one receipt a team says like this whatever else it has to say. Work from the workbench has no context of its own (the task is
+    // named), and nobody but its page to say it to.
+    const work = mailbox === undefined ? undefined : sidebarSends.find(to, formatReceipt(context, ''))
+    if (work !== undefined && teamMailboxOf(work.address) === mailbox) {
+      sidebarSends.note(work, text)
+      return JSON.stringify({ delivered: true, class: 'sent', ...(followTask !== undefined ? { task_id: followTask } : {}), team: to, context_id: context })
+    }
     const origin = taskLedger.list().find(r => r.contextId === context && teamMailboxOf(r.team) !== undefined)
     if (origin === undefined || to === '' || remoteCliTarget(to, handle => cliDeposits.get(handle) !== undefined)) return undefined
     try {
@@ -4245,7 +4299,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       // waiter itself fires at most once per armed task, which is the dedup.
       const row = taskLedger.list().find(entry => entry.taskId === taskId)
       if (row !== undefined && (row.status !== 'pending' || activeDelegationHolder(row).holder !== sessionTeamOf(target))) return
-      const summary = `${collapseSummary(finalText, SUMMARY_CAP) || 'done'} (auto)`
+      const summary = `${cut(collapseSummary(finalText, SUMMARY_CAP + 1), SUMMARY_CAP) || 'done'} (auto)`
       // v2 envelope projection: header stays byte-compatible for every
       // legacy correlator; the machine JSON rides exactly one following line.
       // #114 S5 binding: onBehalfOf names the session that did the work (the
@@ -4258,6 +4312,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
         ...(row?.auth !== undefined ? { authRef: authorizationRef(row.auth) } : {}),
       })
       if(row!==undefined) {
+        if(toPage(callerTeam,receipt,sessionTeamOf(target)))return
         const retained=reserveAuthoredReceipt(target,row,callerTeam,receipt,true) // throws synchronously: the final waiter remains for a later idle
         void deliverRetainedReceipt(retained)
       }
@@ -5045,7 +5100,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       superagentInbound: team => superagentRouterRefusal(undefined, team),
       memberAcceptRefusal: id => memberAcceptState(id) === false ? MEMBER_ACCEPT_REFUSAL : undefined,
       superagentIntake: team => superagentTeams?.all().some(host => host.a2aAddress === team) === true,
-      sidebarReceipt: (team, message, caller, settled) => sidebarSends.take(team, message, caller, settled),
+      sidebarReceipt: toPageFromWire,
       sidebarClaims: (team, message) => sidebarSends.claims(team, message),
       teamMailboxOf: team => teamMailboxOf(team),
       teamAddressRefusal: (team, message) => teamAddressRefusal(team, message),
@@ -5309,16 +5364,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
               while (dispatchLastAt.size > 1_024) dispatchLastAt.delete(dispatchLastAt.keys().next().value!)
             }
             try {
-              // gh#36: a quick dispatch rides a joined session's node team as
-              // its caller face when one is loaded, or sleeps and is woken by
-              // the receipt — receipts then route back to that session and the
-              // owner SEES the answer in its chat drawer. Bare-zone callers
-              // (the old shape) cannot receive: the receipt ladder failed every
-              // lane and the owner read it as 派发异常没有收信. No such session
-              // keeps the host face (the reply's reconciliation note still applies).
-              const answered = joinedSessions.list().find(id => `${config.team}/${id8(id)}` !== target && (liveRoots.has(id) || asleepNow(id)))
-              const hostFace = answered !== undefined ? `${config.team}/${id8(answered)}` : config.team
-              result = await routeTrunk({ team: target, message, async: true }, undefined, AbortSignal.timeout(20_000), hostFace)
+              result = await routeTrunk({ team: target, message, async: true }, undefined, AbortSignal.timeout(20_000), pageFaceFor(target))
               if (result.ok === false && (typeof result.next !== 'string' || result.next.trim() === '')) {
                 const embeddedNext = typeof result.error === 'string' ? /(?:^|\n| — )next:\s*([^\n]+)/.exec(result.error)?.[1]?.trim() : undefined
                 result = {
@@ -6258,10 +6304,18 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
       const receiptActive=receiptRow===undefined?undefined:activeDelegationHolder(receiptRow)
       const retainedTarget=receiptRow?.auth?.receipt_target??receiptRow?.sender?.id??(receiptRow?.peer.startsWith('local:')?receiptRow.peer.slice(6):undefined)
       const originalReceiver=agent!==undefined&&receiptRow?.status==='pending'&&(receiptRow.direction==='inbound'||receiptRow.peer==='local')&&receiptActive!==undefined&&receiptActive.holder===sessionTeamOf(agent)&&(receiptActive.sessionId===undefined||receiptActive.sessionId===String(agent.id))
+      // The answer to work a person sent from a page, by who holds that work: late, after it was taken back, or in between, the page shows it.
+      const me=agent===undefined?undefined:sessionTeamOf(agent),asked=answer===null?undefined:rowOf(answer.taskId)
+      const booked=asked===undefined?sidebarSends.find(requestedReceiptTarget,args.message):undefined,holder=asked===undefined?booked&&holderOf(booked):activeDelegationHolder(asked).holder
+      if(me!==undefined&&answer!==null&&(holder===me?toPage(requestedReceiptTarget,args.message,me):booked!==undefined&&sidebarSends.take(requestedReceiptTarget,args.message,me,false))) {
+        return localRoute({ok:true,team:requestedReceiptTarget,reply:'the answer is on the page the work was sent from',task_id:answer.taskId,context_id:asked?.contextId??'',task_status:'TASK_STATE_COMPLETED',receipt:'none'})
+      }
       if(originalReceiver&&answer!==null&&!holdsRow(answer.envelope)&&retainedTarget===requestedReceiptTarget) {
         return sendAuthoredReceipt(agent!,receiptRow!,requestedReceiptTarget,args.message)
       }
-      const ownReceipt=agent!==undefined&&receiptRow?.status==='pending'&&receiptRow.direction==='inbound'&&receiptRow.receiptExpected!==false&&receiptRow.auth?.receipt_target===args.team&&receiptActive!==undefined&&receiptActive.holder===sessionTeamOf(agent)&&(receiptActive.sessionId===undefined||receiptActive.sessionId===String(agent.id))
+      // An answer to another host's work goes back the way that work came. After a day, when the row is a dead letter, a session is
+      // looked up like any other; a host's own name still has this way alone.
+      const ownReceipt=agent!==undefined&&receiptRow?.direction==='inbound'&&(receiptRow.status==='pending'||!args.team.includes('/'))&&receiptRow.receiptExpected!==false&&receiptRow.auth?.receipt_target===args.team&&receiptActive!==undefined&&receiptActive.holder===sessionTeamOf(agent)&&(receiptActive.sessionId===undefined||receiptActive.sessionId===String(agent.id))
       if(ownReceipt&&receiptRow.auth?.proof==='origin-claim'&&receiptRow.auth.claim!==undefined) {
         const birthHome=receiptRow.auth.carrier_url??receiptRow.auth.claim.origin
         const home=CLI_HANDLE_RE.test(args.team)?canvasStore.cliHomeOf(args.team)??birthHome:birthHome
@@ -6269,6 +6323,17 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
         const result=await dispatchPeerCandidate(home,args.team,args.message,args.context_id,signal,sessionTeamOf(agent!),true)
         if(result.ok&&result.settlementRefused!==true&&!settleOwnInbound(args.message,args.team,{caller:sessionTeamOf(agent!),proof:'in-process',ingress:'local'}))return {ok:false,error:'receipt reached the peer but local settlement commit failed; task remains owed',code:-32000,receipt:'none',next:'Check local ledger / disk health (`a2a_tasks` and host logs) and reconcile this task before retrying.'}
         return result as unknown as Record<string,JsonValue>
+      }
+      // Owner ruling: the bare host name (the process face) keeps its exemption on the admission layer, for what the host
+      // itself sends and is answered, but a session must not address it: the machine's own mailbox is no member, and a
+      // route there would be a hop outside every group. A session's answer to work that came from a host itself left just above.
+      if (agent !== undefined && requestedReceiptTarget === config.team) {
+        return localRoute({
+          ok: false,
+          error: `the process face "${config.team}" is the host's own mailbox — model tools must target a member face. Route to a session team handle ("${config.team}/<id8>" from a2a_teams) or a canvas team; receipts and quick dispatch reach the host face on their own paths.`,
+          code: -32000,
+          next: `call a2a_teams and route to a member handle ("${config.team}/<id8>") or canvas team instead of "${config.team}"; work that "${config.team}" sent you is answered, or asked about, with its receipt: "[A2A receipt] task <id> …"`,
+        })
       }
       // #125 P2a: explicit same-host canvas task handoff from the current active holder to a current member of the same canvas.
       const handoffTaskId = typeof args.handoff_task_id === 'string' ? args.handoff_task_id.trim() : ''
@@ -6498,27 +6563,24 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
         joinedTeam: agent === undefined ? undefined : sessionTeamOf(agent),
         sessionLabel: agent === undefined ? undefined : sessionLabelOf(agent),
       })
-      // The quick-dispatch control face (0.6.9) passes the bare node team
-      // explicitly: receipts address it and land on the team face (the
-      // "能发即能收" invariant). Agent-less TOOL calls keep the legacy
-      // fallback (the node session label) — apply.spec pins it.
+      // The workbench's dispatch face says whose name its work goes under (pageFaceFor).
+      // Agent-less TOOL calls keep the legacy fallback (the node session label) — apply.spec pins it.
       if (agent === undefined && hostCaller !== undefined) callerSession = hostCaller
       // P2 receipt-callback: the caller's routable address rides the wire so
       // a peer routes its receipt to THIS session's node team (not to
       // wherever its caller-label heuristics land). The bare node team is
       // team-name routable on the target even though it lacks the /hash
       // suffix the regex demands — accepted explicitly here.
-      const callbackAddress = routableCallerLabel(callerSession) || callerSession === config.team
+      let callbackAddress = routableCallerLabel(callerSession) || callerSession === config.team
         ? callerSession
         : undefined
       // #114 S3: the outbound row records who really sent it instead of
       // every row reading as "home". A session is always its own node team
       // (<zone>/<id8>) — joined or not, initiator or not — so one seat keeps
       // one bucket. An agent-less call is the host process itself; the label
-      // it borrowed on the wire (quick dispatch rides a live joined session's
-      // team) is kept apart as `face`, so a human's workbench gesture never
-      // lands in that session's seat.
-      const sender: Sender = agent !== undefined
+      // it went out under (pageFaceFor) is kept apart as `face`, so a human's
+      // workbench gesture never lands in that session's seat.
+      let sender: Sender = agent !== undefined
         ? { kind: 'session', id: sessionTeamOf(agent) }
         : { kind: 'host', id: session, ...(callerSession !== undefined && callerSession !== session ? { face: callerSession } : {}) }
       const fetch = memoizedCardFetch()
@@ -6527,6 +6589,12 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
       // steered receipt header names it — so "[A2A receipt] task <id>" from
       // the target correlates with the route's own result verbatim.
       const taskId = `direct-${Math.random().toString(16).slice(2, 10)}`
+      /** The row of what was sent; what the page sent is in the page's book too, so that its answer comes there. */
+      const track = (peer: string, result: A2aRouteResult, birth?: OutboundBirth): void => {
+        trackOwedTask(taskId, args.team, peer, result, callbackAddress, briefOf(args.message), sender, birth)
+        const owed = taskLedger.find(taskId) !== undefined
+        if (hostCaller !== undefined && callbackAddress !== undefined && (owed || result.receipt === 'mailbox')) sidebarSends.register({ taskId, session: '', sender: callbackAddress, address: requestedReceiptTarget, to: birth?.deliveredTo, text: args.message, owed })
+      }
       const routedReceipt = parseReceipt(args.message) !== null
       if(!routedReceipt&&!taskLedger.receiptCapacityAvailable())return localRoute({ok:false,error:taskLedger.receiptCapacityRefusal('nothing delivered'),code:WIRE_ERROR_QUEUE_FULL,next:QUEUE_FULL_NEXT})
       let retainDispatch=false
@@ -6546,7 +6614,7 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
       if (outcome !== undefined) {
         if (outcome.ok) {
           // gh#141: a receipt owes no receipt — booking it would strand a row nothing settles.
-          if (!routedReceipt) trackOwedTask(taskId, args.team, 'local', outcome, callbackAddress, briefOf(args.message), sender, localBirth)
+          if (!routedReceipt) track('local', outcome, localBirth)
           // gh#198: host-built delivery notes, or a reply from a clean local session (the one that took the message), are this host's alone.
           return ((outcome.bridge === undefined && (outcome.task_status === 'TASK_STATE_DELIVERED' || outcome.task_status === 'TASK_STATE_ABORTED_WAIT' || (id => id !== undefined && nodeTaint.of(id) === '')(wentInto(taskId)))) ? localRoute(outcome) : outcome) as unknown as Record<string, JsonValue>
         }
@@ -6554,6 +6622,8 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
         if (outcome.refusal) capacityRefusals.push(outcome.refusal)
         failures.push(`local: ${outcome.error}`)
       }
+      // What the host itself sent and nobody here took goes to a member on another host under a session that is answered there.
+      if (agent === undefined && hostCaller === config.team) { callerSession = callbackAddress = pageFaceFor(args.team, true); sender = { kind: 'host', id: session, face: callerSession } }
       // Failover seam for canvas teams: after the local tiers miss, the
       // canvas team's remote members (zone-qualified team handles) are dialed
       // in member order — the same priority rule the local live/cold tiers
@@ -6605,9 +6675,9 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
           if (result.ok && routedReceipt) {
             if (result.settlementRefused !== true && !settleOwnInbound(args.message, args.team, { caller: callerSession ?? '', proof: 'in-process', ingress: 'local' })) return { ok: false, error: 'receipt reached the peer but local settlement commit failed; task remains owed', code: -32000, receipt: 'none', next: 'Check local ledger / disk health (`a2a_tasks` and host logs) and reconcile this task before retrying.' }
           }
-          else if (result.ok) trackOwedTask(taskId, args.team, candidate, result, callbackAddress, briefOf(args.message), sender, { ...await peerBirth(fetch, candidate, target === args.team ? undefined : target), ...(result.relay !== undefined ? { ...relayPair(result.relay.grantId, result.relay.targetPairId), peerKey: result.relay.peerKey } : {}) })
+          else if (result.ok) track(candidate, result, { ...await peerBirth(fetch, candidate, target === args.team ? undefined : target), ...(result.relay !== undefined ? { ...relayPair(result.relay.grantId, result.relay.targetPairId), peerKey: result.relay.peerKey } : {}) })
           const notes: string[] = []
-          if (result.ok && args.async === true && result.task_status === 'TASK_STATE_DELIVERED' && !routableCallerLabel(callerSession)) {
+          if (result.ok && args.async === true && result.task_status === 'TASK_STATE_DELIVERED' && callbackAddress === undefined) {
             notes.push(unroutableCallerNote(String(callerSession ?? session)))
           }
           if (result.ok && args.async === true && !peerAsync) {
@@ -6670,8 +6740,8 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
     }
     const canvasName = parseCanvasTeamName(team)
     // Issue #41 shape note: the caller label is the WIRE form (<zone>/<id8>
-    // or a session label) and quick-dispatch BORROWS a live session's team
-    // as its host face — so the label alone cannot tell an initiating agent
+    // or a session label) and work from the workbench may go out under a
+    // session's handle (pageFaceFor) — so the label alone cannot tell an initiating agent
     // from a borrowed one. The exemption keys on the ORIGINATING agent's id
     // (same shape as a member slot) passed down by routeTrunk; the host face
     // passes none and never exempts.
@@ -6773,10 +6843,9 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
         // accept only <zone>/<short-id> shapes so envelopes stop bouncing -32004.
         // An explicit callback address (P2) wins over the caller-label
         // derivation: it is the submitting session's own node team.
-        const routable = routableCallerLabel(callerSession)
         const callerTeam = callbackAddress !== undefined && callbackAddress !== ''
           ? callbackAddress
-          : routable ? callerSession : undefined
+          : routableCallerLabel(callerSession) ? callerSession : undefined
         const receiptHint = callerTeam === undefined ? '' : `\n\n(When done, route your outcome back with one call — a2a_route { team: "${callerTeam}", message: "[A2A receipt] task ${taskId} <one-line outcome>" }.)`
         // #114 S5: the consumption search starts at the pre-steer log length.
         const steerFloor = sessionEventCountOf(target)
@@ -6796,7 +6865,7 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
           ok: true,
           team,
           ...(acceptance==='inserted'?{acceptance,consumed:false}:{}),
-          reply: acceptance==='inserted'?ACCEPTANCE_INSERTED_NOTE:`Delivered to ${team} (async). The target routes a receipt — a message starting "[A2A receipt] task ${taskId} <outcome summary>" — back to your team when done; watch a2a_status activity or follow up with the context id.${routable ? '' : unroutableCallerNote(String(callerSession ?? session))}`,
+          reply: acceptance==='inserted'?ACCEPTANCE_INSERTED_NOTE:`Delivered to ${team} (async). The target routes a receipt — a message starting "[A2A receipt] task ${taskId} <outcome summary>" — back to your team when done; watch a2a_status activity or follow up with the context id.${callerTeam !== undefined ? '' : unroutableCallerNote(String(callerSession ?? session))}`,
           task_id: taskId,
           context_id: contextId ?? `ctx-${Math.random().toString(16).slice(2, 10)}`,
           task_status: 'TASK_STATE_DELIVERED',

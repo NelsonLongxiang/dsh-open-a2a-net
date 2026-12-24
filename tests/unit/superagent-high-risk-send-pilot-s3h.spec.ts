@@ -7,7 +7,7 @@
  *  - `network/*` (8/8) and `file/*` (4/4) reach 100% manifest coverage in `PILOT_ALIASES`;
  *  - switch OFF preserves full `a2a_route` & `a2a_file_send` descriptions; switch ON cuts them by ≥80% to ≤58-char aliases;
  *  - real `createActTools().registerRoute()` equivalence: remote reply (`a2aPeerContent: true`), same-host `LOCAL_ROUTE`
- *    (`a2aPeerContent: false`), bare process-face refusal (`code: -32000`, `routeTrunk` never called), `AbortSignal`
+ *    (`a2aPeerContent: false`), a refusal by this host (`code: -32000`), `AbortSignal`
  *    forwarding, and `timeoutMs` propagation onto the wired root `a2a` tool;
  *  - real `createFileTools().registerFileSend()` equivalence: same-host local hashing (#922, zero grants, `a2aPeerContent: false`),
  *    cross-host `grant_only: true` (`a2aPeerContent: false`), cross-host routed send (`a2aPeerContent: true`, `task_id` tagged,
@@ -171,7 +171,7 @@ describe('#909 S3h network/route & file/send — manifest accounting, budgets, a
 })
 
 describe('#909 S3h network/route & file/send — real tool equivalence, taint, rollback, and security boundaries', () => {
-  it('network/route matches legacy a2a_route for remote, local, process-face refusal, AbortSignal, and root timeoutMs', async () => {
+  it('network/route matches legacy a2a_route for remote, local, a refusal by this host, AbortSignal, and root timeoutMs', async () => {
     const dir = makeTempDir()
     const ctx = new Context()
     await ctx.plugin(SystemPrompt)
@@ -252,15 +252,14 @@ describe('#909 S3h network/route & file/send — real tool equivalence, taint, r
       expect(rootLocal.presentationMeta.a2aPeerContent).toBe(false)
     }
 
-    // 3. Bare process face interception: refused identically, routeTrunk not invoked, peerContent=false in journal.
-    const callsBeforeProcessFace = trunkCalls.length
+    // 3. What this host refuses itself: refused identically, peerContent=false in journal.
+    nextReply = { [LOCAL_ROUTE]: true, ok: false, code: -32000, error: "the host's own mailbox" }
     const processRefusal = await dispatcher.dispatch(caller('session-plain', undefined), {
       domain: 'network',
       action: 'route',
       params: { team: 'host-a', message: 'should refuse' },
     })
     expect(processRefusal).toMatchObject({ ok: false, kind: 'error', code: '-32000' })
-    expect(trunkCalls.length).toBe(callsBeforeProcessFace)
     const settled = journalRows.filter(r => r.phase === 'settled')
     expect(settled.map(r => r.capabilityId)).toEqual(['a2a_route', 'a2a_route', 'a2a_route'])
     expect(settled.map(r => r.peerContent)).toEqual([true, false, false])
@@ -624,7 +623,8 @@ describe('#909 S3h network/route & file/send — real tool equivalence, taint, r
     })
     expect(rootTool.output.presentationMeta(rootUnknownCall, rootUnknownRoute)).toEqual({ a2aPeerContent: true, a2aOutboundBody: false })
 
-    // 4. network/route bare process-face local refusal: root preserves numeric code -32000, error, peer_content=false verbatim.
+    // 4. network/route refused by this host: root preserves numeric code -32000, error, peer_content=false verbatim.
+    nextRouteFail = { [LOCAL_ROUTE]: true, ok: false, code: -32000, error: "the host's own mailbox" }
     const procArgs = { team: 'host-a', message: 'bad target' }
     const directProc = await legacyRoute.execute(procArgs, plainExec)
     const rootProcCall = { domain: 'network', action: 'route', params: procArgs }

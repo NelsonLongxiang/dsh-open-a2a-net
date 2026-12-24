@@ -6,6 +6,8 @@
  * settle: the receiver's own inbound row, the receipt's outbound row on the
  * sender, and a fresh inbound row for the receipt on the original caller.
  */
+import { mkdirSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type { Agent } from '@deepseek-ai/dsh-agent'
@@ -85,6 +87,71 @@ describe('gh#141 cross-host receipts leave no unpayable rows (settlementAuth enf
       expect(((await state(B)).archived ?? []).filter((x: any) => String(x.brief ?? '').startsWith('[A2A receipt]'))).toEqual([])
       expect((await state(A)).settlement.refusals).toEqual([])
       expect((await state(B)).settlement.refusals).toEqual([])
+    } finally { await A.dispose(); await B.dispose() }
+  }, 60_000)
+
+  // Both hosts have the same name, as they do by default. Scope-off: the host itself has no operator team membership.
+  it.each(['its own words', 'a receipt'])("work from another host's page, with nobody joined or loaded there, is answered with %s: the answer is on that page", async how => {
+    const { A, B } = await pair()
+    try {
+      expect((await postJson(A.baseUrl, '/__dsh_a2a/leave', { id: A_ID })).status).toBe(200)
+      const own = A.agents.agent!
+      Object.assign(A.agents, { roots: () => [], get: () => undefined }); A.ctx.emit('agent/disposed', { agent: own })
+      if (how === 'a receipt') silent(B); else answering(B)
+      const job = await (await postJson(A.baseUrl, '/__dsh_a2a/dispatch', { team: 'dsh/bbbbbbbb', message: 'the page asks' })).json() as Record<string, any>
+      expect(job).toMatchObject({ ok: true })
+      expect(String(job.reply)).not.toContain('not network-routable')
+      if (how === 'a receipt') expect(await route(B, { team: 'dsh', message: `[A2A receipt] task ${String(job.task_id)} did it` })).toMatchObject({ ok: true })
+      for (const [host, direction] of [[A, 'outbound'], [B, 'inbound']] as const) {
+        await vi.waitFor(async () => { expect(await archived(host, job.task_id)).toMatchObject({ direction, endedBy: 'receipt', summary: expect.stringMatching(/^did it/) }) }, { timeout: 8000 })
+      }
+      expect([await owed(A), await owed(B)]).toEqual([[], []])
+      expect((await state(A)).sent).toMatchObject([{ taskId: job.task_id, address: 'dsh/bbbbbbbb', brief: 'the page asks', ended: true, last: { summary: expect.stringMatching(/^did it/), settled: true } }])
+    } finally { await A.dispose(); await B.dispose() }
+  }, 60_000)
+
+  it('work from the page for a session of another host that shares no canvas with anybody here is refused there, as a session’s is', async () => {
+    const { A, B } = await pair('enforce', 'enforce', { teamScope: true, announce: true })
+    try {
+      await A.ctx.tools.get('a2a_probe')!.execute({}, runContext())
+      const heard = vi.spyOn(B.agents.agent as any, 'steer')
+      expect(await (await postJson(A.baseUrl, '/__dsh_a2a/dispatch', { team: 'dsh/bbbbbbbb', message: 'the page asks' })).json()).toMatchObject({ ok: false, error: expect.stringContaining('caller "dsh/aaaaaaaa" declares no team membership') })
+      expect(heard).not.toHaveBeenCalled()
+      expect((await state(A)).sent).toEqual([])
+    } finally { await A.dispose(); await B.dispose() }
+  }, 60_000)
+
+  it.each(['', ', also after it was taken back, when a colleague’s answer does not count'])('work from the page for a canvas whose session here cannot be loaded: a member on another host hears it from that session, and answers it%s', async late => {
+    const { A, B } = await pair('enforce', 'enforce', { teamScope: true, announce: true })
+    try {
+      await addSession(A, C_ID)
+      const colleague = await addSession(B, 'session-dddddddd77778888')
+      for (const member of [{ action: 'create' }, { action: 'add-member', id: A_ID }, { action: 'add-member', id: 'dsh/bbbbbbbb', homeOrigin: B.baseUrl }, { action: 'add-member', id: 'dsh/dddddddd', homeOrigin: B.baseUrl }]) expect((await postJson(A.baseUrl, '/__dsh_a2a/canvas', { ...member, name: 'mixed' })).status).toBe(200)
+      for (const host of [A, B]) await host.ctx.tools.get('a2a_probe')!.execute({}, runContext())
+      const own = A.agents.agent!, svc = A.agents as any, { roots, get } = svc, heard: string[] = []
+      ;(B.agents.agent as any).steer = (said: any) => { heard.push(typeof said === 'string' ? said : said.content.map((block: any) => block.text).join('')) }
+      // It sleeps, and the host cannot load it just now.
+      mkdirSync(join(A.home, 'sessions', '2026-12', A_ID), { recursive: true })
+      writeFileSync(join(A.home, 'sessions', '2026-12', A_ID, 'session.0001.jsonl.zstd'), '')
+      A.ctx.provide('sessionController' as never, { resolveAgent: async () => ({ error: { message: 'its log cannot be read' } }), list: async () => ({ items: [] }) } as never)
+      svc.roots = () => roots().filter((agent: Agent) => agent !== own); svc.get = (id: unknown) => id === own.id ? undefined : get(id)
+      A.ctx.emit('agent/disposed', { agent: own })
+      const job = await (await postJson(A.baseUrl, '/__dsh_a2a/dispatch', { team: 'dsh/canvas/mixed', message: 'the page asks' })).json() as Record<string, any>
+      expect(job).toMatchObject({ ok: true })
+      await vi.waitFor(() => { expect(heard).toEqual([expect.stringMatching(/from "dsh\/aaaaaaaa" .*the page asks.*team: "dsh\/aaaaaaaa"/s)]) }, { timeout: 8000 })
+      // It is loaded again by the time the work is done, and hears nothing of the answer: that is the page's.
+      Object.assign(svc, { roots, get }); A.ctx.emit('agent/created', { agent: own })
+      const told = vi.spyOn(own as any, 'steer')
+      const says = async (words: string, agent?: Agent): Promise<void> => { expect(await route(B, { team: 'dsh/aaaaaaaa', message: `[A2A receipt] task ${String(job.task_id)} ${words}` }, agent)).toMatchObject({ ok: true }) }
+      if (late !== '') {
+        expect(await (await postJson(A.baseUrl, '/__dsh_a2a/tasks/cancel', { task_id: job.task_id, reason: 'not needed' })).json()).toMatchObject({ outcome: 'cleared' })
+        await says('I did it', colleague)
+        expect((await state(A)).sent).toMatchObject([{ taskId: job.task_id, last: { from: 'dsh/dddddddd', settled: false } }])
+      }
+      await says('did it')
+      await vi.waitFor(async () => { expect(await archived(A, job.task_id)).toMatchObject({ endedBy: late === '' ? 'receipt' : 'cancelled', sender: { kind: 'host', face: 'dsh/aaaaaaaa' } }) }, { timeout: 8000 })
+      expect((await state(A)).sent).toMatchObject([{ taskId: job.task_id, address: 'dsh/canvas/mixed', ended: true, last: { from: 'dsh/bbbbbbbb', summary: 'did it', settled: true } }])
+      expect(told).not.toHaveBeenCalled()
     } finally { await A.dispose(); await B.dispose() }
   }, 60_000)
 

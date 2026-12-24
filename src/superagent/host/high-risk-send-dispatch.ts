@@ -12,7 +12,7 @@
  *  - Owner blocks: blocking `a2a_route` / `network/route` or `a2a_file_send` / `file/send` refuses both doors and
  *    hides the action from `help`.
  *  - Direct delegation: invokes the already-registered legacy tool's `execute` with `exec.agent` and `exec.signal`
- *    so process-face interception (`requestedTeam === config.team`), join gate, same-host local hashing (#922),
+ *    so the refusal of the bare host name, the join gate, same-host local hashing (#922),
  *    `grant_only`, partial-failure grant rollback, and unknown-outcome live-grant preservation cannot drift.
  *  - Peer-content taint (gh#198 / #909 B1): `peerContent` derives strictly from `peerContentOf(capabilityId, value)`
  *    on the host-written `peer_content` flag (fail-closed `true` unless the host explicitly set `peer_content: false`).
@@ -52,7 +52,7 @@ export const HIGH_RISK_SEND_ACTION_HELP: Readonly<Record<HighRiskSendKey, Action
     },
     preconditions: [
       'Ordinary non-team joined sessions only (team roles are refused; never grantable to team roles).',
-      'Target a member or canvas team handle from network/teams — never the bare host process face.',
+      'Target a member or canvas team handle from network/teams; the bare host process face only with the receipt for work that came from it.',
     ],
     sideEffects: 'Sends a routed A2A task message to the target team; blocks until reply unless async=true. Remote replies count as peer content.',
     example: { team: 'ops/canvas/build', message: 'Run verification on latest commit.', async: true },
