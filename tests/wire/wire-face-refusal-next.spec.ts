@@ -99,7 +99,7 @@ describe('wireFaceRefusalNext (#282 S1, peer wire face)', () => {
     'superagent-team', 'canvas-create', 'canvas-reserved', 'canvas-member', 'home-pin', 'member-refused',
     'canvas-name', 'canvas-op', 'internal', 'log-method', 'unauthorized', 'caller', 'log-id',
     'session-unavailable', 'team-message', 'task-id', 'recovery-consent', 'recovery-fence', 'router',
-    'acceptance-unknown', 'cancel',
+    'acceptance-unknown', 'cancel', 'handoff', 'unknown-host',
   ]
 
   it('gives every key its own actionable step, distinct from the fallback', () => {

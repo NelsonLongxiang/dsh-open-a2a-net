@@ -28,9 +28,9 @@ async function setupPair(opts: {
   const au = `http://127.0.0.1:${String(pa)}`, bu = `http://127.0.0.1:${String(pb)}`
   const a = await bootNode({
     name: 't0A', session: 't0A', team: 'alpha', agentId: ID_A, port: pa,
-    // When linkPeerOnB is false, keep A unilateral (peers: []) so peerAdmissionLinkState(au) on B is 'stranger',
-    // exercising the line-3187 `!ownerTeamScopeRouting` peer-link gate directly.
-    peers: opts.linkPeerOnB ? [bu] : [], sessionNodes: true, teamScope: false, originClaimWindow: true,
+    // When linkPeerOnB is false, A lists B under another spelling: A knows B by its key, and B, which does not find its own
+    // address there, has A as a 'stranger', exercising the `!ownerTeamScopeRouting` peer-link gate directly.
+    peers: [opts.linkPeerOnB ? bu : bu.replace('127.0.0.1', 'localhost')], sessionNodes: true, teamScope: false, originClaimWindow: true,
     settlementAuth: 'observe', asyncNudgeDelayMs: 86_400_000,
   } as never)
   const b = await bootNode({

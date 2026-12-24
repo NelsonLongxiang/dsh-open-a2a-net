@@ -282,6 +282,7 @@ certifies only itself, an unlinked nobody that N3/N9 already gate.
 | envelope absent, window CLOSED | minimal card | **reject `untrusted-origin`** — same code as signature failure (M1) |
 | envelope present, key mismatch / unreachable / rejected card / bad `ts` | **minimal card** | reject `untrusted-origin` |
 | envelope present, verified, caller linked (N3/N9 basis) | full card | accept |
+| envelope present, verified, host not known | minimal card | refuse; the refusal names the address that signed |
 
 *[2026-10-27 note: "linked" on the card face is `callerLinkedToThisHost`,
 which has three bases: (1) same-host membership, meaning the caller's card
@@ -290,6 +291,14 @@ URL origin equals ours or the caller is one of our joined session handles;
 exact handle only); (3) bilateral seeding, meaning our `config.peers`
 seeds the caller's origin and the caller's card lists ours. A verified
 caller with none of these gets the minimal card.]*
+
+*[2026-12-24 note: on the delivery face, and at `/a2a/log` and `/a2a/blob`,
+the host that signed is known when it is this one, when the owner listed it
+(`peers`, `delegates`), paired with it, or confirmed one of its sessions on a
+canvas (`knownHost`, `src/index.ts`). Being listed counts by the address it
+signs for or by the key of the card at the listed address; its card need not
+list this host back. Where an `apiKey` is set, a host that brings the key is
+known.]*
 
 No dual-track: a valid SHAPE never substitutes for a valid SIGNATURE
 (ruling: "shape-valid or signature-valid" leaves m1's self-asserted zone
@@ -372,7 +381,7 @@ the control face must serve. And on a host that gives sessions a shell
 
 | Face | Callers | Credential | Mechanism |
 |---|---|---|---|
-| Peer face (`/a2a/direct`, `/a2a/log`, card GET) | other NODES | card key (held by design) | OriginClaim envelope (this doc) |
+| Peer face (`/a2a/direct`, `/a2a/log`, `/a2a/blob`, card GET) | other NODES | card key (held by design) | OriginClaim envelope (this doc); all but the card GET also want a host this one knows (§4) |
 | Control face (`/__dsh_a2a/*` writes) | operator browser + local tools | **apiKey, promoted from optional to the control-plane norm** | header secret; loopback demoted from "authentication" to **explicit leniency for keyless deployments** |
 | Fleet canvas face (`/a2a/canvas-op`, gh#41) | linked peer NODES | card key | OriginClaim envelope **plus** `callerLinkedToThisHost`; unlinked → refused |
 | Outcome query (`/a2a/query`, W7) | peer NODES | none | no envelope: the submit payload's fingerprint match is the authorization; read-only, constant-200 |

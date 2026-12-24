@@ -178,7 +178,8 @@ describe('mesh faults — zone delegation across real nodes', () => {
     // exact public key before either node boots.
     const cargoHome = tmpHome()
     const cargoPub = preseedNodeKey(cargoHome)
-    const cargo = await bootNode({ ...LEGACY_OPEN_SCOPE, name: 'cargo', session: 'mesh-cargo', team: 'cargo', home: cargoHome })
+    const deltaPort = await reservePort()
+    const cargo = await bootNode({ ...LEGACY_OPEN_SCOPE, name: 'cargo', session: 'mesh-cargo', team: 'cargo', home: cargoHome, peers: [`http://127.0.0.1:${String(deltaPort)}`] })
     // alpha is the delegating zone: its signed card claims the name 'cargo'
     // resolves at cargo's URL under cargo's bound key.
     const alpha = await bootNode({ ...LEGACY_OPEN_SCOPE,
@@ -186,7 +187,7 @@ describe('mesh faults — zone delegation across real nodes', () => {
       delegates: [{ name: 'cargo', url: cargo.baseUrl, publicKey: cargoPub }],
     })
     // delta sees ONLY alpha; the name must resolve through the delegation.
-    const delta = await bootNode({ ...LEGACY_OPEN_SCOPE, name: 'delta', session: 'mesh-delta', team: 'delta', peers: [alpha.baseUrl] })
+    const delta = await bootNode({ ...LEGACY_OPEN_SCOPE, name: 'delta', session: 'mesh-delta', team: 'delta', port: deltaPort, peers: [alpha.baseUrl] })
     try {
       const result = await delta.ctx.tools.get('a2a_route')?.execute({ team: 'cargo', message: 'delegated hello' }, runContext()) as { ok: boolean; reply?: string }
       expect(result.ok).toBe(true)

@@ -69,8 +69,8 @@ describe('mesh baseline — real cross-machine closed loops', () => {
 
   // Scope-off: This baseline fixture tests discovery and receipt transport with no operator team roster.
   it('gh#8 N9: a third node is learned through a middle peer — visible via gossip, but routable only when seeded (or via the migration flag)', async () => {
-    const cargo = await bootNode({ settlementAuth: 'observe', ...LEGACY_OPEN_SCOPE, name: 'cargo', session: 'mesh-cargo', team: 'cargo' })
     const alphaPort = await reservePort()
+    const cargo = await bootNode({ settlementAuth: 'observe', ...LEGACY_OPEN_SCOPE, name: 'cargo', session: 'mesh-cargo', team: 'cargo', peers: ['http://127.0.0.1:' + alphaPort] })
     const relay = await bootNode({ settlementAuth: 'observe', ...LEGACY_OPEN_SCOPE, name: 'relay', session: 'mesh-relay', team: 'relay', peers: [cargo.baseUrl, 'http://127.0.0.1:' + alphaPort] })
     const alpha = await bootNode({ settlementAuth: 'observe', ...LEGACY_OPEN_SCOPE, name: 'alpha', session: 'mesh-alpha', team: 'alpha', port: alphaPort, teamScope: false, peers: [relay.baseUrl] })
     try {
@@ -102,7 +102,7 @@ describe('mesh baseline — real cross-machine closed loops', () => {
       await alphaLegacy.dispose()
 
       // And the operator-linked basis: seed cargo directly.
-      const alphaSeeded = await bootNode({ settlementAuth: 'observe', ...LEGACY_OPEN_SCOPE, name: 'alpha', session: 'mesh-alpha', team: 'alpha', peers: [relay.baseUrl, cargo.baseUrl] })
+      const alphaSeeded = await bootNode({ settlementAuth: 'observe', ...LEGACY_OPEN_SCOPE, name: 'alpha', session: 'mesh-alpha', team: 'alpha', port: alphaPort, peers: [relay.baseUrl, cargo.baseUrl] })
       const seeded = await alphaSeeded.ctx.tools.get('a2a_route')?.execute({ team: 'cargo', message: 'seeded basis' }, runContext()) as { ok: boolean; reply?: string }
       expect(seeded.ok).toBe(true)
       expect(seeded.reply).toContain('ok from cargo:')

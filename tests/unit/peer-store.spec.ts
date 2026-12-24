@@ -277,10 +277,14 @@ describe('gh#24 contact outcome (host-rail lamp semantics)', () => {
     store.noteSuccess('http://ok')
     // A learned peer here; the seed failure path has its own case below.
     store.offer('http://bad')
-    store.noteFailure('http://bad')
+    store.noteFailure('http://bad', { status: 401 })
     await store.flush()
     expect(store.lastContactOk('http://ok')).toBe(true)
     expect(store.lastContactOk('http://bad')).toBe(false)
+    // The answer it failed with is the last one's, and none after a success or when there was no answer.
+    expect([store.lastContactShut('http://bad'), store.lastContactShut('http://ok'), store.lastContactShut('http://none')]).toEqual([{ status: 401 }, undefined, undefined])
+    store.noteFailure('http://bad')
+    expect(store.lastContactShut('http://bad')).toBeUndefined()
     // The restart must remember outcome AND time — the pre-fix restore
     // dropped the stamp silently (gh#24 H2 residual).
     const reloaded = makeStore([], path)

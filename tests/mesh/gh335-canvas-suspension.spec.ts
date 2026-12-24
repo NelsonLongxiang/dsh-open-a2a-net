@@ -52,7 +52,7 @@ describe('#335 real canvas lifecycle',()=>{
  it('membership-specific foreign blob grants cannot use a suspended canvas slot',async()=>{
   const pair=generateKeyPairSync('ed25519'),remote='foreign/aaaaaaaa'
   const ghost=await ghostNode(signCard({name:'foreign',session:'foreign',team:'foreign',capabilities:{},expiresAt:Date.now()+60000},pair.privateKey))
-  const a=await bootNode({name:'grant335',home:legacyHome([remote]),session:'grant335',team:'dsh',sessionNodes:true})
+  const a=await bootNode({name:'grant335',home:legacyHome([remote]),session:'grant335',team:'dsh',sessionNodes:true,peers:[ghost.baseUrl]})
   try{
    await post(a.baseUrl,'/__dsh_a2a/canvas',{action:'add-member',name:'ops',id:remote})
    const staged=await fetch(a.baseUrl+'/__dsh_a2a/blob?to='+encodeURIComponent('dsh/canvas/ops')+'&name=x',{method:'POST',body:'grant'}).then(r=>r.json())
@@ -63,7 +63,7 @@ describe('#335 real canvas lifecycle',()=>{
    await a.dispose()
    snapshot.revision++;snapshot.suspendedMembers=[{team:'ops',member:remote,localSessionId:'session-history',reason:'leave',at:new Date().toISOString(),token:'retained'}]
    writeFileSync(file,JSON.stringify(snapshot))
-   const restarted=await bootNode({name:'grant335',session:'grant335',team:'dsh',sessionNodes:true,home:a.home})
+   const restarted=await bootNode({name:'grant335',session:'grant335',team:'dsh',sessionNodes:true,home:a.home,peers:[ghost.baseUrl]})
    try{
     const changed=restarted.baseUrl+'/a2a/blob?sha256='+staged.sha256+'&caller_session='+encodeURIComponent(remote)
     const response=await fetch(changed,{headers:signOriginClaim({url:changed,method:'GET'},{caller:'foreign',callerUrl:ghost.baseUrl,privateKey:pair.privateKey,now:Date.now(),unbound:false})})

@@ -406,6 +406,14 @@ export function forwardReceiptBasis(row: TaskRecord | undefined, caller: string,
 }
 
 /**
+ * The answer to work this host gave away: a receipt to the one who asked, signed over its very words by the key of the host that
+ * took the work. That host need not be known here: a name that a listed host delegates leads to a third.
+ */
+export function answersOurs(row: TaskRecord | undefined, target: string, claim: { readonly bound: boolean; readonly bodyBound?: true; readonly card: { readonly publicKey: string } }): boolean {
+  return row?.peerKey !== undefined && row.peerKey === claim.card.publicKey && claim.bound && claim.bodyBound === true && (row.sender?.face ?? row.sender?.id) === target
+}
+
+/**
  * Design v5 (v5-B2): a superagent team's receipt to one of this host's own requests, sent from the team host's process face
  * on its canvas's behalf. It is admitted as the answer to that request alone: the row is this host's pending outbound
  * request to a canvas, sent by the very session or CLI the receipt is delivered to, or from the workbench under its name;

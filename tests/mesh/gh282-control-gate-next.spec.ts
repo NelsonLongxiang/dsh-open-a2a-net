@@ -18,7 +18,7 @@ vi.mock('../../src/superagent/host/ygl-home.ts', async importOriginal => ({
 
 const agentId = 'session-eeeeffff11112222'
 const key = 'fixture-control-key'
-const CODES: readonly ControlRefusalCode[] = ['unauthorized', 'untrusted-origin', 'owner-delegate-scope', 'too-large', 'malformed-body', 'text-corrupted', 'internal-error']
+const CODES: readonly ControlRefusalCode[] = ['unauthorized', 'untrusted-origin', 'owner-delegate-scope', 'owner-delegate', 'on-behalf-of', 'too-large', 'malformed-body', 'text-corrupted', 'internal-error']
 
 async function boot(apiKey: string) {
   const home = tmpHome()
@@ -49,6 +49,8 @@ describe('#282 S1 R5 control gate refusals', () => {
       unauthorized: ['X-API-Key', 'logged-in browser'],
       'untrusted-origin': ['another site', 'apiKey', 'loopback', 'logged-in browser'],
       'owner-delegate-scope': ['delegate whose scope covers', 'logged-in browser'],
+      'owner-delegate': ['unknown, revoked or expired', 'a2a-net user pair'],
+      'on-behalf-of': ['valid id and name'],
       'too-large': ['at most 10 bytes'],
       'malformed-body': ['one JSON object', 'not an array, a string or null'],
       'text-corrupted': ['UTF-8', 'nothing was stored'],

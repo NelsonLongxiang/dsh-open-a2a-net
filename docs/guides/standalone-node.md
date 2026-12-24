@@ -109,14 +109,15 @@ npm i @nelsonlongxiang/dsh-open-a2a-net@0.6.39 @deepseek-ai/cordis@4.0.5 @deepse
 | `team` | `dsh` | 节点所在 zone，通常与舰队一致。 |
 | `session` | `a2a-node-<主机名>` | 节点的调用方标签。 |
 | `apiKey` | `''` | 绑 `0.0.0.0` 时必须设置。设置后所有控制路由（含 state、CLI 户口、canvas）和投递面都要求 `X-API-Key`。互联主机必须用**同一把** key，否则对端请求 401。 |
-| `peers` | `[]` | 要互联的 DSH 宿主 URL。对方也要把本节点 URL 加进它的 `peers`（双向种子才算互联）。 |
+| `peers` | `[]` | 要互联的 DSH 宿主 URL。对方也要把本节点 URL 加进它的 `peers`（双向种子才算互联）。不在这里的宿主，发来的话节点不收，会话记录和文件也不给（README 的 `peers` 一行）。 |
 | `originClaimUrl` / `originClaimAudiences` | | 端口映射、反代、pocket 隧道时使用，规则与 DSH 宿主相同（见 `docs/ops/lan-deploy-plan-a.md`）。 |
+| `peerPort` | `0` | `host` 留在 `127.0.0.1`，另给别的宿主开的端口：工作台不出本机，控制面在那里只认带来的属主委托，也就不需要 `apiKey`。规则与 DSH 宿主相同（README「DSH 前面有登录」）。 |
 | `originClaimByPeer` | `{}` | 仅对指定对端改用另一本机声明地址（#787）。例如只对云中心声明 Tailscale 地址，原 LAN peer 仍声明 LAN。不改全局 `originClaimUrl`。规则与 DSH 宿主相同。 |
 | `forwardDirect` | `true` | 一跳 CLI 转发，0.6.38 起默认开启。 |
 
 固定由 serve 设定、文件里改不了的键：`sessionNodes: true`（挂载控制面）；`announce` 默认 `true`。
 
-设置只在这份文件里：工作台上的属主设置和「主机」页在独立节点上改不了它（会答「没有写入」），改好文件后重启节点。
+设置只在这份文件里，工作台上改不了它：属主设置会答「没有写入」（两个开关只是跳回原样）；「主机」页会说主人鉴权服务不可用，独立节点没有这个服务，不用去升级。改好文件后重启节点。
 
 ## 4. 前台试跑
 

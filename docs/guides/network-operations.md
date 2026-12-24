@@ -11,14 +11,14 @@
 
 - **peer 集合**：`peers: [<种子 URL>]` 配置出发，卡片 referral 扩散学习（上限 30、质量评分、持久化 `<home>/a2a/peers.json`；种子永不驱逐）。评分驱逐的地址进入 **24h 冷却**（gh#46）：冷却期内再被引荐一律拒收，防止死地址经他人卡片反复回流。
 - **发布**：`announce: true` 发布本节点卡片（`/.well-known/agent-card.json`）。
-- **zone 委派**：`delegates` 发布签名命名记录，名字可穿 zone 解析（≤5 跳，成环失败关闭）。
+- **zone 委派**：`delegates` 发布签名命名记录，名字可穿 zone 解析（≤5 跳，成环失败关闭）。名字只管找到地址：做事的那台要认识发出的那台（列在它的 `peers`，或配过对）才收；它的回执按派活时记下的钥匙认，发出的那台不必列它（它设了 `apiKey` 时回执仍要带上，`teamScope` 开着时还要过画布那一关，和别的来信一样）。两台互相列上最省心：回执比派活的应答先到，会话也听得到，还能传文件、看会话记录。
 - **卡片双面**（0.6.21+ G1）：匿名取卡得**最小发现面**（name/team/session/capabilities/records/签名，不含 peers）；peers 引荐只向通过 OriginClaim 验签且被本机显式 seed 或已链接的调用方提供（#312/#324 F1，单纯持有自签名私钥不够）；全量面（sessionTeams/canvasOrg/lanIp）需 **OriginClaim 信封**（`X-A2A-Caller/-Url/-Ts/-Sig`，卡钥签名）且**验签 ∧ 链接**双过（0.6.23-25：链接=同宿成员/canvas 句柄 ref/双边互种——单边自申报不成链接）。
 
 ### 应用方法
 配置面：a2a 行 `peers`（种子）+ `announce: true`（发布）+ `apiKey`（出回环必设）。发现面：`a2a_teams`（模型工具）或 state 面（Web）读目录。
 
 ### 使用场景
-- 新机入网：配 peers 指向既有节点 + announce，卡片经 referral 扩散即可被发现。
+- 新机入网：配 peers 指向既有节点 + announce，卡片经 referral 扩散即可被发现；既有节点也列上它，它才发得进话；既有节点设了 `apiKey` 的，光列上还不够，要把那把密钥给它。
 - 名字跨 zone 路由：delegates 链；候选全败报 `-32004` 且逐条列原因（含环/深度/密钥不匹配=delegates 配错）。
 
 ### 跨内网部署（跨子网/NAT）——四前置条件
@@ -100,6 +100,8 @@
 | 全新会话首轮静默 | 激活窗内 steer 被 latch | 先经 /api/session/prompt 预热（活动事实非空后委派即正常） |
 | **禁重启宿主铁律** | worker 会话随宿主死=任务自杀回环 | 确需重启用分离拉起（先派新再杀旧） |
 | untrusted-origin 拒 | 信封缺席（窗口关）或验签败 | 带四头信封或升级节点 |
+| 「which the receiving host does not know」，体检里是 `peer-rejected:unknown-host` | 签名没错，收的那台没把发的那台列进 `peers`，也没配对过 | 是自己的宿主，就在收的那台补上（两边互列）；不是就不用管 |
+| 链接还在，两头都不通，对端答 401 | 那边的 DSH 前面开了登录（pocket 的 PIN、门户），把宿主也挡住了 | 在那边给 A2A 开独立端口 `peerPort`（README「DSH 前面有登录」） |
 | 卡片只有最小面 | 未验签或未链接 | 链接经 canvas/双边互种，非自申报 |
 
 ### 按段覆盖：核验与恢复（#812 / #814）
@@ -123,7 +125,7 @@
 ### 热加载与体检（#838 第一批）
 
 - **热加载**：`peers`、`originClaimUrl`、`originClaimAudiences`、`originClaimByPeer` 经 home 层写入器（属主面板或团队顾问的网络蓝图）写成功后**不重启立即生效**：`/__dsh_a2a/state` 与之后的每个请求读到新值，进行中的请求用它开始时的快照。写入值形状不对时与启动一样被忽略并告警，原值继续运行。删掉一个 peer 时，该 peer 的名片缓存与签名发现缓存同步清掉（收紧立即生效）；新增则等下次读取自然生效。`teamScope` 本就即时生效；`announce` 控制发现通告的启停，仍按「重启后生效」。
-- **本机体检**：控制面 `GET /__dsh_a2a/net-doctor`（需控制面鉴权）给出四个键各自的**生效值、来源层（默认 / profile / home；home 那份文件没读到时是 `unknown`，附原因）、home 文件值与运行值是否一致**，以及不联网的检查：`originClaimUrl` 为空且绑 loopback（#814）、`originClaimByPeer` 键不在 `peers`、值填成了对端的地址、同一 peer 两种写法、受众未命中。被拒请求（`claimRejectsRecent`）只当作**对端自报、未验证**的提示列出，不据此起草任何一台主机的改动。
+- **本机体检**：控制面 `GET /__dsh_a2a/net-doctor`（需控制面鉴权）给出四个键各自的**生效值、来源层（默认 / profile / home；home 那份文件没读到时是 `unknown`，附原因）、home 文件值与运行值是否一致**，以及不联网的检查：`originClaimUrl` 为空且绑 loopback（#814）、独立端口没开成、`originClaimByPeer` 键不在 `peers`、值填成了对端的地址、同一 peer 两种写法、受众未命中。被拒请求（`claimRejectsRecent`）只当作**对端自报、未验证**的提示列出，不据此起草任何一台主机的改动；`unknown-host` 这一种签名核过，那个地址确实是它自己的。
 - **双侧检查**：`GET /__dsh_a2a/net-doctor?peer=<本机 peers 里已有的 URL>` 让本机向该对端的 `POST /a2a/link-check` 问「你怎么看我」。link-check 的门顺序：按来源地址限速 → 静态密钥检查 → 声明的调用方 URL 必须已在对端 `peers` → 才验签（此前不出站）。任何一道不过都是**同一个 404**，不说原因；它只能诊断验签**之后**的故障（受众未命中、准入或钉住的 home 不对），验签失败类读对端自己的体检。答复只含与调用方有关的事实，不含本机 socket 地址、对端配置或凭据。团队顾问用只读工具 `superagent_net_doctor` 调同一份数据。
 - **迁移前盘点（#952 Stage 0）**：同一份 `GET /__dsh_a2a/net-doctor` 的 `pairing` 段，只读、不联网：列出本机 `peers` 里每条手写互联——基址、本机已缓存名片里的团队与**公钥指纹（8 位十六进制）**、`originClaimByPeer` 里只为这一条链路服务的回拨地址、同一对端的多种写法——并给出本机自己的指纹，供与对端主机的盘点对照。没有缓存名片的对端指纹显示 `unknown`，不猜；不输出公钥或任何凭据。宿主对宿主配对（#952 P1）尚未实现，这里不配对、不解除、不改 `peers`；哪些链路迁移由属主对照两端盘点后决定。
 

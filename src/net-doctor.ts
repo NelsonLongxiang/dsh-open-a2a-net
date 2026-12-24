@@ -3,10 +3,11 @@
  * value, which layer it came from, whether the home-layer file and the running value agree, and the checks the host can
  * make on its own (no network, no peer call).
  *
- * What it must not do: turn a peer's report about us into an action. The rejected-request rows (`claimRejectsRecent`) are
- * the caller's own, unverified declarations (caller and callerUrl are self-reported and the signature did not verify), so
- * they only become a hint about what the OTHER host might change; this module never drafts a change for either host from
- * them. Credentials never appear in the output (apiKey and linkKeys are not read here).
+ * What it must not do: turn a peer's report about us into an action. The rejected-request rows (`claimRejectsRecent`)
+ * are the caller's own, unverified declarations (caller and callerUrl are self-reported and the signature did not
+ * verify), so they only become a hint about what the OTHER host might change. With `unknown-host` the signature did
+ * verify, and the hint is for this host's owner. This module never drafts a change for either host from these rows.
+ * Credentials never appear in the output (apiKey and linkKeys are not read here).
  * @module @nelsonlongxiang/dsh-open-a2a-net/net-doctor
  */
 
@@ -17,6 +18,7 @@ import { cliHomeOrigin } from './cli-home.ts'
 import { normalizeOriginClaimByPeer, originClaimByPeerWarning } from './origin-claim-by-peer.ts'
 import { NETWORK_KEYS, type NetworkKey, type Taken } from './owner-settings.ts'
 import type { PairedPeer } from './paired-peers.ts'
+import { isLoginAnswer, type AddressShut } from './peer-door.ts'
 import { BLUEPRINT_OPS_MAX, blueprintHttpUrl } from './superagent/host/staffing.ts'
 import { remoteCliBasis, type AdmissionRecords } from './task-auth.ts'
 import type { VerifiedUnadmittedRow } from './verified-unadmitted.ts'
@@ -94,7 +96,7 @@ export interface DoctorFinding {
 export const REJECT_HINTS: Readonly<Record<string, string>> = {
   'bad-caller-shape': 'the caller headers were malformed: its originClaimUrl should be one root card URL',
   'bad-ts': 'the clocks differ by more than the signature window: sync time on either host',
-  'no-card': 'this host could not fetch the caller card: the caller originClaimUrl must be a card URL this host can reach, and the caller must be in this host peers',
+  'no-card': 'this host could not fetch the caller card: the caller originClaimUrl must be a card URL this host can reach with no login in front of it, and the caller must be in this host peers',
   'bad-sig': 'the signature did not verify: usual cause is the caller originClaimUrl unset while it is bound to loopback (#814), its originClaimByPeer giving this host an address that is not its own, or its key changed',
   'not-derivable': 'the caller URL is not a card URL this host can derive: it should be the root card URL or a seeded mounted card',
   'wrong-audience': 'the caller signed for an address this host does not list: add the address the caller actually dials to this host originClaimAudiences (see audienceMisses)',
@@ -124,7 +126,11 @@ export function localFindings(args: {
   readonly running: Readonly<Record<NetworkKey, unknown>>
   readonly announce: boolean
   /** The address the web server is bound to, when known. */
-  readonly boundHost?: '127.0.0.1' | '0.0.0.0' | undefined
+  readonly boundHost?: string | undefined
+  /** The own port for other hosts, when one is set (src/peer-door.ts). */
+  readonly peerDoor?: { readonly port: number; readonly host: string; readonly open: boolean; readonly why?: string } | undefined
+  /** What other hosts got at this host's own address when it was last tried, if not its card. */
+  readonly addressShut?: AddressShut | undefined
   readonly claimRejects: readonly DoctorRejectRow[]
   readonly boundMisses: readonly DoctorMissRow[]
   /** #838 S2f: cryptographically verified callers refused for missing canvas/team admission on this host. */
@@ -138,6 +144,19 @@ export function localFindings(args: {
   const url = typeof args.running.originClaimUrl === 'string' ? args.running.originClaimUrl : ''
   if (args.announce && url === '' && args.boundHost === '127.0.0.1') {
     out.push({ code: 'claim-url-loopback', severity: 'warn', about: 'this-host', message: 'originClaimUrl is empty and the web server is bound to loopback: the card URL this host declares is 127.0.0.1, which no peer can fetch, so peers will see bad-sig (#814). Set originClaimUrl to the card URL peers reach.' })
+  }
+  if (args.peerDoor?.open === false) {
+    out.push({ code: 'peer-port-shut', severity: 'warn', about: 'this-host', message: `The port for other hosts (peerPort ${String(args.peerDoor.port)} on ${args.peerDoor.host}) is not open${args.peerDoor.why !== undefined ? `: ${args.peerDoor.why}` : ''}, so nobody comes in there. EADDRINUSE means that something else on this machine has the port, as a login proxy in front of DSH does until it is given another one; this host tries again every few seconds.` })
+  }
+  if (args.addressShut !== undefined) {
+    const { url: at, status, moved } = args.addressShut
+    const door = args.peerDoor
+    const [as, next] = moved !== undefined ? [`, leading on to ${moved}`, `Set originClaimUrl to that address, and have the other hosts name it in their peers.`]
+      : !isLoginAnswer(args.addressShut) ? ['', 'Look at what stands in front of this host there.']
+        : [', as a login in front of DSH does', door === undefined ? 'Give A2A a port of its own (peerPort) and let that address lead to it: README, "A login in front of DSH".'
+          : new URL(at).port === String(door.port) ? `The own port has that number as well (peerPort ${String(door.port)}), and at that address the login still holds it: give the login another one.`
+            : `The own port is ${String(door.port)}: let that address lead to it, or set originClaimUrl to the one they reach it at.`]
+    out.push({ code: 'own-address-shut', severity: 'warn', about: 'this-host', message: `Other hosts are turned away at ${at}, the address this host gives them: it answers a read of the card with HTTP ${String(status)}${as!}. They cannot deliver to this host, and they refuse what it sends, because they cannot check its signature. ${next!}` })
   }
   const claims = normalizeOriginClaimByPeer(byPeer)
   for (const row of claims.ignored) out.push({ code: 'by-peer-ignored', severity: 'warn', about: 'this-host', message: originClaimByPeerWarning(row) })
@@ -170,6 +189,10 @@ export function localFindings(args: {
     out.push({ code: 'paired-key-conflict', severity: 'warn', about: 'this-host', message: `${String(args.pairedPinKeyConflict)} request(s) from a paired host were refused because a cached card for its address holds a key other than the one pinned at pairing (#1477 C-min O4): the peer changed its key, or something serves a forged card at its address. Compare the fingerprint with the peer's owner; to accept a new key, revoke the pairing and pair again.` })
   }
   for (const row of args.claimRejects) {
+    if (row.reason === 'unknown-host') {
+      out.push({ code: 'peer-rejected:unknown-host', severity: 'info', about: 'this-host', message: `A host that this one does not know asked for something ${String(row.count)}x and got nothing: ${row.caller} at ${row.callerUrl}. Its signature holds, so the address is its own. If it is one of yours, list that address in \`peers\` here or pair the two hosts.` })
+      continue
+    }
     out.push({ code: `peer-rejected:${row.reason}`, severity: 'info', about: 'peer-declared-unverified', message: `A request that declared itself ${row.caller === '' ? 'anonymous' : row.caller} (${row.callerUrl === '' ? 'no URL' : row.callerUrl}) was refused ${String(row.count)}x as ${row.reason}. UNVERIFIED: the caller is self-reported. Hint for the host that sent it: ${REJECT_HINTS[row.reason] ?? 'see docs/protocol/delivery-origin-auth.md'}` })
   }
   return out

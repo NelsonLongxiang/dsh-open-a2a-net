@@ -28,7 +28,7 @@ import type WebServer from '@deepseek-ai/dsh-host-webserver'
 import type { Config } from '../index.ts'
 import { LOCAL_TICKET_BLOB_PREFIX, BLOB_FILE_MAX, formatFileRef, type BlobGrant, type BlobStore } from '../blob-store.ts'
 import type { CanvasStore } from '../canvas-store.ts'
-import { isRootOriginUrl } from '../origin-claim.ts'
+import { isRootOriginUrl, unknownHostText } from '../origin-claim.ts'
 import { claimCovers } from '../task-auth.ts'
 import { splitQualifiedMember } from '../canvas-member.ts'
 import type { OriginClaimResult } from './wire.ts'
@@ -56,6 +56,7 @@ export function fileRefusalNext(code: string, caller?: 'cli'): string {
         ? 'configure this CLI with the home host apiKey (A2A_KEY or --key) and retry'
         : 'pass this host apiKey or a linked peer key in X-API-Key'
     case 'untrusted-origin': return 'retry with a signed, audience-bound OriginClaim (for CLI stage/grants, run `a2a-net publish` on your home host first)'
+    case 'unknown-host': return 'ask the owner of the host that holds the file to list this host in its `peers`, or to pair the two hosts, then retry'
     case 'not-granted': return 'ask the sender to run a2a_file_send / `a2a-net file send` targeting your handle or canvas team'
     case 'rate-limited': return 'wait up to 60 seconds before retrying this file pull'
     case 'gone': return 'ask the sender to re-stage the file and send a fresh reference'
@@ -93,6 +94,8 @@ export interface FileFaceDeps {
   readonly ownOrigin?: () => string
   readonly canvasStore: Pick<CanvasStore, 'membersOf'> & Partial<Pick<CanvasStore, 'ownerKeyOf'>>
   readonly verifyOriginClaim: (req: IncomingMessage, options?: { readonly cli?: boolean; readonly rawBody?: Uint8Array }) => Promise<OriginClaimResult>
+  /** Whether this host knows the host that signed: a signature that holds is no more than that. */
+  readonly knownHost: (req: IncomingMessage, claim: Extract<OriginClaimResult, { ok: true }>) => Promise<boolean>
   /** #317: the peer-face key gate — this host's apiKey, or a link key from the verified peer it belongs to. */
   readonly peerKeyAdmits: (req: IncomingMessage, rawBody?: Uint8Array) => Promise<boolean>
   readonly controlRoute: (handler: (req: IncomingMessage, res: ServerResponse) => void) => (req: IncomingMessage, res: ServerResponse) => void
@@ -126,7 +129,7 @@ export function grantAdmits(to: string, caller: string, signer: string, zone: st
  * @param d - the captures listed on {@link FileFaceDeps}.
  */
 export function registerFileFaces(webServer: WebServer, d: FileFaceDeps): void {
-  const { ctx, config, blobStore, canvasStore, verifyOriginClaim, peerKeyAdmits, controlRoute, recordActivity } = d
+  const { ctx, config, blobStore, canvasStore, verifyOriginClaim, knownHost, peerKeyAdmits, controlRoute, recordActivity } = d
   const now = d.now ?? (() => Date.now())
   const pulls = new Map<string, number[]>()
   const json = (res: ServerResponse, status: number, body: Record<string, unknown>): void => {
@@ -169,6 +172,7 @@ export function registerFileFaces(webServer: WebServer, d: FileFaceDeps): void {
         ? caller === claim.caller
         : claim.bound === true && isRootOriginUrl(claim.callerUrl) && claimCovers(caller, claim.caller)
       if (!proven) { refuse(403, 'untrusted-origin', 'the envelope does not prove this caller (it must be the audience-bound form, signed from a root card URL whose zone covers caller_session)'); return }
+      if (claim.cli !== true && !await knownHost(req, claim)) { refuse(403, 'unknown-host', unknownHostText(caller, claim.callerUrl)); return }
       const grant = blobStore.list().find(g => g.sha256 === sha256 && grantAdmits(g.to, caller, claim.caller, config.team, name => canvasStore.membersOf(name).flatMap(ref => { const member = splitQualifiedMember(ref); return member ? (canvasStore.ownerKeyOf?.(ref) === claim.card.publicKey ? [member.handle] : []) : [ref] }), claim.cli === true))
       // One answer for "no such blob", "expired" and "not yours": a refusal is no existence oracle.
       if (grant === undefined) { refuse(403, 'not-granted', 'no live grant lets this caller pull that file'); return }

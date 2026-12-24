@@ -12,6 +12,7 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
+import type { Shut } from './peer-door.ts'
 
 /** Hard cap on tracked peers, seeds included (hostlist bound: 30). */
 export const PEER_CAP = 30
@@ -55,6 +56,8 @@ export interface PeerRecord {
    *  fresh success (green) from a fresh failure (red); recency alone made
    *  a dead peer glow green. */
   lastContactOk?: boolean
+  /** The HTTP answer it failed with, when there was one: a login in front of the peer shows there. Not read back at a start. */
+  lastContactShut?: Shut
 }
 
 /** The persisted store document (whole-file read/write, small by design). */
@@ -210,12 +213,15 @@ export class PeerStore {
    * evicted, so a bad referral disappears rather than degrading forever.
    * Seeds are config-owned and never penalized.
    * @param url - the peer that failed.
+   * @param shut - its HTTP answer, when it gave one.
    */
-  noteFailure(url: string): void {
+  noteFailure(url: string, shut?: Shut): void {
     const peer = this.peers.get(url)
     if (peer === undefined) return
     peer.lastContactAt = this.now()
     peer.lastContactOk = false
+    if (shut === undefined) delete peer.lastContactShut
+    else peer.lastContactShut = shut
     if (!peer.seed) {
       peer.score -= FAILURE_PENALTY
       if (peer.score <= EVICTION_FLOOR) {
@@ -240,6 +246,7 @@ export class PeerStore {
     peer.score += SUCCESS_REWARD
     peer.lastContactAt = this.now()
     peer.lastContactOk = true
+    delete peer.lastContactShut
     // A re-admitted URL that answers has proven itself again — its ledger
     // row (if any survived) is moot.
     this.evictions.delete(url)
@@ -252,6 +259,11 @@ export class PeerStore {
    */
   lastContact(url: string): number | undefined {
     return this.peers.get(url)?.lastContactAt
+  }
+
+  /** The HTTP answer the last contact failed with, when there was one. */
+  lastContactShut(url: string): Shut | undefined {
+    return this.peers.get(url)?.lastContactShut
   }
 
   /**

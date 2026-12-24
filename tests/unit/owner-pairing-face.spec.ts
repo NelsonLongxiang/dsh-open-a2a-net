@@ -10,15 +10,17 @@ import { OWNER_DELEGATE_HEADER, parseOwnerDelegates } from '../../src/superagent
 type Handler = (req: unknown, res: unknown) => void
 let dir = '', store = ''
 let routes: Record<string, Handler> = {}
+let login = true
 const OWNER = 'x-test-browser-owner'
 
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'pair-face-'))
   store = join(dir, 'owner-delegates.json')
   routes = {}
+  login = true
   const connection = { browserPeer: { id: 'owner' }, admit: (req: { headers: Record<string, string> }) => (req.headers[OWNER] === '1' ? { peer: { id: 'owner' } } : { rejection: 401 }) }
   registerOwnerDelegateFaces({ register: (row: { path: string; handler: Handler }) => { routes[row.path] = row.handler; return () => {} } } as never, {
-    ctx: { effect: (fn: () => unknown) => fn(), get: () => connection } as never,
+    ctx: { effect: (fn: () => unknown) => fn(), get: () => login ? connection : undefined } as never,
     controlRoute: fn => fn,
     readJsonBody: (req, _res, use) => use((req as unknown as { body: never }).body),
     ownerDelegatesPath: store,
@@ -92,6 +94,13 @@ describe('#933 pairing routes', () => {
     expect((await call(PAIR, 'POST', { action: 'approve', id: 'x' })).status).toBe(400)
     expect((await call(PAIR, 'POST', { action: 'start', name: '', days: 1 })).status).toBe(400)
   })
+  it('a node without a browser login starts none, and says how a delegate is made there', async () => {
+    login = false
+    expect(await call(PAIR, 'POST', { action: 'start', name: 'laptop', days: 7 })).toMatchObject({ status: 503, body: { ok: false, code: 'no-owner-login', next: expect.stringContaining('a2a-net user issue') } })
+    login = true
+    expect((await call(PAIR, 'POST', { action: 'start', name: 'laptop', days: 7 })).status).toBe(200)
+  })
+
   it('#951 S3: GET /__dsh_a2a/owner-delegates serves per-delegate audit rows when audit or delegate is queried', async () => {
     const auditFile = join(dir, 'owner-delegates-audit.jsonl')
     writeFileSync(auditFile, [

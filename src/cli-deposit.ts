@@ -51,6 +51,8 @@ export interface CliDeposit {
   readonly cardJson: string
   readonly depositedAt: number
   readonly expiresAt: number
+  /** When the identity signed its last publish, by its own clock; absent from an older client. */
+  readonly signedAt?: number
   /**
    * gh#47 tombstone: set when the deposit expired — the row stays (offline)
    * so the directory/board keeps the member visible and team refs never
@@ -251,10 +253,10 @@ export function verifyAdmissionQuery(cardJson: string | undefined, q: { handle: 
 }
 
 /**
- * The bytes a CLI identity signs for `cli-deposit` `inbox` and `revoke` actions.
+ * The bytes a CLI identity signs for `cli-deposit` `inbox`, `revoke` and `publish` actions.
  * The CLI builds the same JSON array (`cli/a2a.mjs`); a unit test pins the two together.
  */
-export const cliDepositActionPayload = (action: 'inbox' | 'revoke', handle: string, ts: number, afterSeq?: number): string =>
+export const cliDepositActionPayload = (action: 'inbox' | 'revoke' | 'publish', handle: string, ts: number, afterSeq?: number): string =>
   action === 'inbox' && afterSeq !== undefined
     ? JSON.stringify(['a2a-cli-inbox/2', handle, ts, afterSeq])
     : JSON.stringify([`a2a-cli-${action}`, handle, ts])
@@ -275,12 +277,12 @@ export function cliDepositPublicKey(
 }
 
 /**
- * Whether a `cli-deposit` `inbox` or `revoke` request is signed by `handle`'s deposited key,
+ * Whether a `cli-deposit` `inbox`, `revoke` or `publish` request is signed by `handle`'s deposited key,
  * within `ADMISSION_QUERY_WINDOW_MS`, over the exact action fields.
  */
 export function verifyCliDepositAction(
   publicKeySpkiBase64: string | undefined,
-  q: { action: 'inbox' | 'revoke'; handle: string; ts: number; sig: string; afterSeq?: number },
+  q: { action: 'inbox' | 'revoke' | 'publish'; handle: string; ts: number; sig: string; afterSeq?: number },
   now: number,
 ): boolean {
   if (publicKeySpkiBase64 === undefined || publicKeySpkiBase64 === '' || q.handle === '' || !Number.isFinite(q.ts) || Math.abs(now - q.ts) > ADMISSION_QUERY_WINDOW_MS || q.sig === '') return false
@@ -396,7 +398,7 @@ export class CliDepositStore {
   }
 
   /** Deposit (or refresh) one CLI card. TTL is clamped to the 4h ruling. */
-  deposit(cardJson: string): { ok: true; handle: string; expiresAt: number } | { ok: false; error: string } {
+  deposit(cardJson: string, signedAt = 0): { ok: true; handle: string; expiresAt: number } | { ok: false; error: string } {
     let parsed: unknown
     try {
       parsed = JSON.parse(cardJson)
@@ -423,12 +425,17 @@ export class CliDepositStore {
     }
     // gh#47: a re-publish un-tombstones (expiredAt clears) and refreshes
     // the card — same handle, same key, back online.
-    const row: CliDeposit = { handle, name, cardJson, depositedAt: at, expiresAt: at + ttl }
+    // A clock far from ours says nothing: kept, it would hold up what this identity signs once its clock is right.
+    const signed = Math.max(prior?.signedAt ?? 0, Math.abs(at - signedAt) <= ADMISSION_QUERY_WINDOW_MS ? signedAt : 0)
+    const row: CliDeposit = { handle, name, cardJson, depositedAt: at, expiresAt: at + ttl, ...(signed > 0 ? { signedAt: signed } : {}) }
     this.deposits.set(handle, row)
     this.pruneTombstones()
     this.requestPersist()
     return { ok: true, handle, expiresAt: row.expiresAt }
   }
+
+  /** Whether the identity published after it signed something at `ts`: then that is an old request sent again, and counts no more. */
+  publishedSince(handle: string, ts: number): boolean { return ts < (this.deposits.get(handle)?.signedAt ?? 0) }
 
   revoke(handle: string): boolean {
     const had = this.deposits.delete(handle)

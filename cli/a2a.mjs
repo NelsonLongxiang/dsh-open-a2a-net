@@ -336,9 +336,8 @@ async function homeFetch(url, init) {
 /** The home host's zone, which names its process team (#503); `dsh` when the host does not say. */
 async function homeZone() {
   try {
-    const res = await homeFetch(`${home()}/__dsh_a2a/state`, { headers: keyHeaders() })
-    const zone = res.ok ? (await res.json())?.zone : undefined
-    return typeof zone === 'string' && zone !== '' ? zone : 'dsh'
+    const { status, out } = await askHome('/__dsh_a2a/state')
+    return status === 200 && typeof out.zone === 'string' && out.zone !== '' ? out.zone : 'dsh'
   } catch { return 'dsh' }
 }
 
@@ -372,27 +371,35 @@ async function replyBody(res) {
   return body
 }
 
+/**
+ * Ask a control address of this home; gives the HTTP status and the answer. The port a home has for other hosts takes some of it
+ * for the owner's delegate alone, and says so: the one saved for that port is brought then.
+ */
+async function askHome(path, init = {}) {
+  const ask = async headers => { const res = await homeFetch(`${home()}${path}`, { ...init, headers: { ...init.headers, ...headers } }); return { status: res.status, out: await replyOf(res) } }
+  const got = await ask(keyHeaders())
+  return ['peer-port', 'cli-first-publish'].includes(got.out.code) && typeof readDelegates().homes[homeKey()]?.token === 'string' ? await ask(userHeaders()) : got
+}
+
 async function control(body) {
-  const res = await homeFetch(`${home()}/__dsh_a2a/cli-deposit`, {
-    method: 'POST', headers: { 'Content-Type': 'application/json', ...keyHeaders() }, body: JSON.stringify(body),
-  })
-  if (res.status === 401 || res.status === 403) die(keyHint(res.status))
-  return await replyOf(res)
+  const { status, out } = await askHome('/__dsh_a2a/cli-deposit', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+  if (status === 401 || status === 403) die(keyHint(status))
+  return out
 }
 
 function keyHint(status) {
-  const pocket = pocketToken() === undefined ? '; behind dsh-pocket also set $A2A_POCKET_TOKEN' : ''
+  const pocket = pocketToken() === undefined ? '; behind dsh-pocket also set $A2A_POCKET_TOKEN, or make the port it has for other hosts (peerPort) your $A2A_HOME' : ''
   return `host ${home()} answered ${String(status)} — ${apiKey() === undefined ? 'it is keyed: set $A2A_KEY (or pass --key)' : 'the key was refused: check $A2A_KEY / --key'}${pocket}`
 }
 
 async function state(optional = false) {
-  const res = await homeFetch(`${home()}/__dsh_a2a/state`, { headers: keyHeaders() })
-  if (res.status === 401 || res.status === 403) die(keyHint(res.status))
-  if (res.status !== 200) {
-    if (optional) return { error: `state face ${String(res.status)} on ${home()}` }
-    die(`state face ${String(res.status)} on ${home()}\n[state] next: check --home / $A2A_HOME and run \`a2a-net doctor\` to verify host availability`)
-  }
-  return await replyOf(res)
+  const { status, out } = await askHome('/__dsh_a2a/state')
+  if (status === 200) return out
+  // What the port for other hosts says, of the request or of the delegate brought there.
+  if (out.code === 'peer-port' || String(out.code).startsWith('owner-delegate')) { if (optional) return { error: out.error }; die(`[state] ${home()}: ${out.error}${nextLine('state', out)}`) }
+  if (status === 401 || status === 403) die(keyHint(status))
+  if (optional) return { error: `state face ${String(status)} on ${home()}` }
+  die(`state face ${String(status)} on ${home()}\n[state] next: check --home / $A2A_HOME and run \`a2a-net doctor\` to verify host availability`)
 }
 
 // ── the plugin's core a2a tools, one line each (mirrors src registration; the team-only superagent tools are not mirrored) ─────
@@ -904,7 +911,7 @@ async function probeStandbyEntry(role, dir, primaryOrigin, warnMinutes, checkTea
     res = await homeFetch(`${targetHome}/__dsh_a2a/cli-deposit`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...headers },
-      body: JSON.stringify({ action: 'list' }),
+      body: JSON.stringify({ action: 'list', handle: pub.handle }),
       signal: AbortSignal.timeout(5_000),
     })
   } catch (error) {
@@ -1667,7 +1674,7 @@ async function cmdUser() {
     return
   }
   if (sub === 'pair') {
-    // #933: device-code pairing. The node answers a short code; the owner allows it on that node's team page (their browser
+    // #933: device-code pairing. The node answers a short code; the owner allows it in that node's workbench (their browser
     // login), and the token is handed once to this terminal, which saves it to the delegate book. The token is never printed.
     const name = flag('--name') ?? `terminal@${homeKey()}`
     const days = Number(flag('--days') ?? '30')
@@ -1680,7 +1687,7 @@ async function cmdUser() {
       die(`[user] ${homeKey()} did not start a pairing: ${String(started.error ?? started.code ?? 'no answer')}${n !== '' ? n : `\n[user] next: verify ${homeKey()} is reachable and supports pairing, then retry 'a2a-net user pair --home ${homeKey()}'.`}`)
     }
     console.error(`[user] pairing with ${homeKey()} as "${name}": code ${String(started.code)}, valid until ${String(started.expiresAt)}.`)
-    console.error('[user] open that node\'s team page, check the code matches, and allow it there. Waiting…')
+    console.error('[user] open that node\'s workbench, its 团队 page or, where there is none, its 主机 page; check the code matches, and allow it there. Waiting…')
     const until = Date.parse(String(started.expiresAt)) + 5000
     while (Date.now() < until) {
       await new Promise(r => setTimeout(r, pollMs))
@@ -2407,7 +2414,7 @@ function hookContext(handle, mail, lost = 0) {
 
 /** Re-publish when the deposit is gone or under ten minutes from expiry (--renew). */
 async function renewIfExpiring(handle) {
-  const list = await control({ action: 'list' })
+  const list = await control({ action: 'list', handle })
   if (!Array.isArray(list.deposits)) return
   const mine = list.deposits.find(d => d.handle === handle)
   if (mine !== undefined && mine.expiresAt - Date.now() > 10 * 60_000) return
@@ -2435,7 +2442,9 @@ async function publishDeposit({ renew = false } = {}) {
   }
   const capabilities = { route: true, async: true, ...(owes ? { owes: true } : {}), ...Object.fromEntries(declared.map(name => [name, true])) }
   const card = signCard({ name: id.name, session: `cli-${id.name}`, team: id.handle, capabilities, expiresAt: Date.now() + 2 * 24 * 60 * 60 * 1000 }, privateKey)
-  return await control({ action: 'publish', card: JSON.stringify(card) })
+  const ts = Date.now()
+  const sig = edSign(null, Buffer.from(JSON.stringify(['a2a-cli-publish', id.handle, ts])), privateKey).toString('base64')
+  return await control({ action: 'publish', card: JSON.stringify(card), ts, sig })
 }
 
 async function cmdInbox() {
@@ -2807,6 +2816,8 @@ async function cmdFileFetch() {
     // metadata fails closed; same-origin fetches retain their no-lookup path.
     const metadata = await homeFetch(`${homeBase}/__dsh_a2a/state`, { headers: keyHeaders(), signal: AbortSignal.timeout(5_000) })
     if (metadata.status === 401 || metadata.status === 403) die(keyHint(metadata.status))
+    // At the home's port for other hosts its aliases are not told: the file is asked for there all the same.
+    if (metadata.status === 404) localSource = (await replyOf(metadata)).code === 'peer-port'
     if (metadata.status === 200) {
       const info = await replyOf(metadata)
       const aliases = [info.ownerHost, ...(Array.isArray(info.host?.originClaimAudiences) ? info.host.originClaimAudiences : [])]
@@ -3052,7 +3063,7 @@ async function main() {
       usage('whoami: --warn-minutes, --require-standby, and --check-team require --standby')
     }
     const id = identity()
-    const list = await control({ action: 'list' })
+    const list = await control({ action: 'list', handle: id.handle })
     const s = await state(true)
     const canvas = stateCanvasTeams(s).filter(team => team.members.includes(id.handle)).map(({ members, ...row }) => row)
     if (has('--json')) { console.log(JSON.stringify({ handle: id.handle, host: home(), deposit: depositLine(list, id.handle, 'OFFLINE'), canvas, ...(s.error ? { canvasError: s.error } : {}) }, null, 2)); return }
@@ -3130,7 +3141,7 @@ async function main() {
   }
   if (cmd === 'status') {
     const s = await state()
-    const list = await control({ action: 'list' })
+    const list = await control({ action: 'list', handle: storedIdentity()?.handle })
     const safeCode=value=>typeof value==='string'&&['EACCES','EPERM','EBUSY','ENOSPC','ENOENT','EIO','EROFS','EMFILE','ENFILE','ETIMEDOUT','ECONNRESET','ECONNREFUSED','ABORT_ERR','LEDGER_WRITE_FAILED','NUDGE_QUEUE_FAILED','PROMPT_UNAVAILABLE'].includes(value)?value:'UNKNOWN_ERROR'
     const time=value=>typeof value==='number'&&Number.isFinite(value)&&value>=0?value:undefined
     const ledgerPersistence=s.ledgerPersistence&&typeof s.ledgerPersistence.ok==='boolean'?{ok:s.ledgerPersistence.ok,...(!s.ledgerPersistence.ok&&s.ledgerPersistence.lastError?{lastError:{at:time(s.ledgerPersistence.lastError.at),code:safeCode(s.ledgerPersistence.lastError.code)}}:{})}:undefined
@@ -3176,15 +3187,14 @@ async function main() {
     const peer = flag('--peer')
     if (positionals().length !== 0 || (has('--peer') && (peer === undefined || peer === ''))) usage('usage: a2a doctor [--peer <one of this host peers>] [--json]')
     const { doctorLines, sanitizeDoctorReport } = await import('./net-doctor.mjs')
-    const res = await homeFetch(`${home()}/__dsh_a2a/net-doctor${peer === undefined ? '' : `?peer=${encodeURIComponent(peer)}`}`, { headers: keyHeaders() })
-    const report = await replyOf(res)
+    const { status, out: report } = await askHome(`/__dsh_a2a/net-doctor${peer === undefined ? '' : `?peer=${encodeURIComponent(peer)}`}`)
     if (has('--json')) {
       console.log(JSON.stringify(sanitizeDoctorReport(report)))
-      if (res.status !== 200 || report?.ok !== true) process.exitCode = 1
+      if (status !== 200 || report?.ok !== true) process.exitCode = 1
       return
     }
-    if ((res.status === 401 || res.status === 403) && !hasStructuredRefusal(report)) die(keyHint(res.status))
-    if (res.status !== 200 || report?.ok !== true) die(`[doctor] ${home()} answered ${String(res.status)}: ${String(report?.error ?? 'no report')}${res.status === 404 ? ' (a host before the network doctor, #838)' : ''}${nextLine('doctor', report)}`)
+    if ((status === 401 || status === 403) && !hasStructuredRefusal(report)) die(keyHint(status))
+    if (status !== 200 || report?.ok !== true) die(`[doctor] ${home()} answered ${String(status)}: ${String(report?.error ?? 'no report')}${status === 404 && report?.code !== 'peer-port' ? ' (a host before the network doctor, #838)' : ''}${nextLine('doctor', report)}`)
     for (const text of doctorLines(report, home())) console.log(text)
     return
   }

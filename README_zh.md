@@ -155,7 +155,7 @@ a2a-net inbox --new                                      # 未读来信；--wait
 | 组队顾问 | `user builder inventory`、`list`、`plan`、`request`、`thread`、`answer`、`show`、`review`、`withdraw` |
 | OriginClaim 关窗取证（#64） | `user window [--all] [--expect <宿主清单>]`：只读取证包，逐台 `ZERO` / `DRAINING` / `UNKNOWN`，整舰队只有对着属主给出的清单才可能 `READY` |
 
-终端配对用 `user pair`（0.8.3 起）。参数见 [CLI 参考](src/skill/references/cli.md)，版本见 [发布记录](docs/archive/release-to-0.8.10.md)。
+终端配对用 `user pair`（0.8.3 起），属主在工作台的「团队」页放行；没有这一页的宿主（`superagent: false`）在「主机」页放行（0.8.26 起）。参数见 [CLI 参考](src/skill/references/cli.md)，版本见 [发布记录](docs/archive/release-to-0.8.10.md)。
 
 ### Pi 席位（让 Pi 作为 superagent 团队成员）
 
@@ -219,12 +219,12 @@ a2a-net pi install                            # 把 a2a-seat 扩展复制到 ~/.
 | `superagentMemberSessionResetMaxAgeHours` | `0` | #990 第一片。按会话运行时长触发的阈值（单位小时；`0` 关闭，开启最小为 `1`），用于只读候选判定。 |
 | `superagentIdleUnload` | `true` | #990。为 `true`（默认）时，入网的会话空闲满 `superagentIdleUnloadMinutes` 就睡眠，也就是卸载运行时；团队的总工、观察者、成员和不在任何团队里的会话都一样。离开内存的会话占过的估计够在用内存的一半时，就把那部分腾出来。历史、工单、目标、名字、团队和画布都还在，宿主会话列表里的那一行也在。**以下情形不睡**：正在干活；有回合或属主的定时投递在等它，或它的后台任务、子代理还在跑（子代理被打断、还有没读的输入，也算在跑）；它是本机团队的成员，手上有没结的工单或决策；它欠着回执；宿主正自动推进它的目标（目标暂停了、卡住了或因重启停下的，睡着等也一样）；本机有网页正显示它（浏览器冻结了标签页，或电脑睡了超过三分钟，就不算了）。刚加载也算一次活动。唤醒守卫不论腾出多少内存都不肯再加载的会话永远不睡：列在 `wakeExcludeSessions` 里的；单是日志的 20 倍就达到唤醒预算的（#1525）。**有事找它就叫醒它**，内容在醒来的运行时上只送达一次：别的会话发来的消息或回执、团队交给它的活、属主或队友对它说的话、观察者投的卡（用 `queue` 投的等它的下一个回合）、属主向团队搭建会话提的需求（打开需求线程也算）、属主对它提案的决定、它的节点在等的 PR 有了结果、它等的回执多次提醒仍没来。观察者读它最近的对话不会叫醒它。只是告诉它的事，例如成员向睡着的总工报进展、上面说的决定和 PR 结果，会写到磁盘上（DSH 主目录的 `a2a/kept-words.json`，每个会话留最近 100 条），等它加载好再说，中途重启宿主也不会丢。宿主重启后，入网的会话都睡着，有事才叫醒，挂着属主定时投递的会为它加载（谁从什么时候起睡着，记在 DSH 主目录的 `a2a/asleep.json`）；观察者要等会话再加载过，才又读得到它最近的对话，睡着时才进团队的会话也一样。属主或队友对它说的话最多等 30 秒，回执最多等 10 秒，别的会话发来的消息等到唤醒有结果为止；唤醒失败或更久时，得到的答复与会话没在运行时一样，团队会再次派出它的活。新活先给已加载的成员。唤醒失败时团队健康报 `member-wake-refused`，带原因（#1502）。设为 `false`，或进程环境 `DSH_SUPERAGENT_IDLE_UNLOAD=0`，则已加载的会话都不睡。**两者都要重启宿主才生效。** |
 | `superagentIdleUnloadMinutes` | `15` | #990。空闲满多少分钟才睡，范围 1 到 10080（一周）。宿主每五分钟查一次，到点的会话一次全部卸载，所以最多再晚五分钟睡。填范围以外的数时配置校验不通过，宿主不加载本插件。它取代 `superagentIdleUnloadHours`（到 0.8.20 为止默认 `4`），旧键不再读取。 |
-| `peers` | `[]` | 种子 base URL；被引荐的 peers 从其卡片学习。 |
+| `peers` | `[]` | 本机认识的宿主，写 base URL，两边互相列上。只有列在这里的（直接配对会写上）或 `delegates` 里的、经中继和本机配对的、按钉下的公钥认的（`originClaimPinnedKeys`）、有会话被属主在画布上确认过的、或带着本机所要密钥（`apiKey`）的宿主，才能往这里发话、读会话记录、取留给它的文件；从这里派出去的活，回执按派活时记下的钥匙认，不必列；本机设了 `apiKey` 时仍要带上它（或链路 key），`teamScope` 开着时仍要过画布那一关。被引荐的 peers 从其卡片学习，不算在内。 |
 | `delegates` | `[]` | 区域委托：`{ name, url, publicKey }` 发布在卡片上。 |
 | `team` | `'dsh'` | 本节点暴露给直连路由的团队名。 |
 | `session` | `''` | 调用方标签；`''` 为每个 home 派生稳定的 `dsh-host-<8hex>`。 |
 | `agentName` | `'DeepSeek Harness A2A node'` | 卡片上的人类可读名称。 |
-| `apiKey` | `''` | 发往 peer 的请求携带的 `X-API-Key`（配了 `linkKeys` 的对端改带链路 key）；非空时同时门禁控制路由和本机对端面（`/a2a/direct`、`/a2a/log`、`/a2a/blob`，链路 key 的接受条件见 `linkKeys`）。为空时对端面保持开放姿态，按调用方身份准入。 |
+| `apiKey` | `''` | 发往 peer 的请求携带的 `X-API-Key`（配了 `linkKeys` 的对端改带链路 key）；非空时同时门禁控制路由和本机对端面（`/a2a/direct`、`/a2a/log`、`/a2a/blob`，链路 key 的接受条件见 `linkKeys`）。为空时对端面只看调用方的签名，并且只答本机认识的宿主（`peers`）。 |
 | `rejectProxiedLoopbackControl` | `false` | 启用后，经代理转发的请求不能仅凭回环套接字访问控制面。逐节点启用前，先配置 `apiKey` 并向 CLI 调用方配发 `A2A_KEY`。 |
 | `sessionNodes` | `true` | 把主会话暴露为可加入的网络节点。 |
 | `wakeExcludeSessions` | `[]` | #990 / #1410 逐席唤醒排除名单（完整会话 ID，或插件显示的短 ID：`session-` 之后的前 8 个字符，没有 `session-` 的 ID（如裸 UUID）取开头 8 个，8 个都是十六进制时才能这样写；导入的会话写 `import-<8 位十六进制>`，或只写这 8 位）。短 ID 不区分大小写；短 ID 不是 8 位十六进制的会话（如 `session-schedule-…`、`webhook-…`）只能写完整 ID。名单中的席位有事也不叫醒，且不会触发 Superagent `router-not-loaded` / `member-not-loaded` 健康提醒卡；为空时默认行为不变。 |
@@ -238,8 +238,10 @@ a2a-net pi install                            # 把 a2a-seat 扩展复制到 ~/.
 | `peerAllowlist` | `[]` | 非空时，引荐只有在主机匹配某条目时才被接纳（精确 `host[:port]`、裸域名后缀或完整 URL）。种子从不过滤。 |
 | `referralLearning` | `true` | `false` 把跟踪集冻结为配置的种子：既不学习也不提供引荐。 |
 | `exposureExcerpt` | `'full'` | 卡片发布会话活动摘录的程度：`full`、`masked`（仅形状前缀）或 `off`。标题与句柄始终保留。 |
-| `originClaimWindow` | `false` | OriginClaim 过渡窗口，自 #64 第一步起默认关闭：不带信封的投递按验签失败拒绝。设为 `true` 重新打开，这类投递重新走调用方门，并计入 `legacyInbound`。 |
+| `originClaimWindow` | `false` | OriginClaim 过渡窗口，自 #64 第一步起默认关闭：不带信封的投递和会话记录读取按验签失败拒绝。设为 `true` 就对所有连得到本机的重新打开，这类请求重新走调用方门，并计入 `legacyInbound`。 |
 | `originClaimUrl` | `''` | 信封 `callerUrl` 的覆盖值（pocket 隧道宿主用）；`''` 自动推导。 |
+| `peerPort` | `0` | 给别的宿主和命令行客户端单开的 A2A 端口，DSH 前面的登录就不会把它们一起挡住（[见下](#dsh-前面有登录)）；`0` 不开。 |
+| `peerHost` | `'0.0.0.0'` | `peerPort` 开在哪个网卡上。 |
 | `originClaimByPeer` | `{}` | #787：把目标 peer（精确 origin 或精确挂载卡片 URL）映射为本机对该 peer 声明的 OriginClaim 卡片地址。空则所有对端仍用全局 `originClaimUrl` / 推导出的卡片地址。不改节点密钥、`linkKeys` 或接收侧 `originClaimAudiences`。非法、带用户信息、非 http(s)、带查询/片段以及冲突的条目会被忽略。文件通道的 `from` 仍写默认卡片 origin（本映射不覆盖）。 |
 | `originClaimUnboundWindow` | `true` | OriginClaim 受众绑定过渡窗口：同时签发并接受不带受众的旧信封（接受数计入 `unboundInbound`；其中绑定形式在本机未命中的另计 `boundMissInbound`）；`false` 只签发、只接受绑定受众的信封。 |
 | `originClaimPinnedKeys` | `false` | #1477 C-min：已配对宿主的 OriginClaim 用属主确认配对时钉下的 Ed25519 公钥在本机验签，不回取名片，本机回拨不到的已配对宿主也能进来。所称 team 没有配对记录的调用方照旧在线验；已配对的在这里没过就拒，不转在线。热生效：经属主设置面写入（`network: { originClaimPinnedKeys: true }`），设回 `false` 立刻关。开着时，已复核的有效配对也算与本机连通（完整名片、画布管理），从 `peers` 删掉对方断不开，要断开就 unpair 或 revoke 这条配对。见 docs/protocol/delivery-origin-auth-c-min.md。 |
@@ -264,6 +266,21 @@ a2a-net pi install                            # 把 a2a-seat 扩展复制到 ~/.
     announce: true
     peers: ['http://127.0.0.1:41243']
 ```
+
+### DSH 前面有登录
+
+DSH 只听本机回环地址。前面加一层带密码的代理（开了局域网 PIN 的 dsh-pocket、门户），是给别的机器上的人用的，它把别的宿主也一起挡住：宿主带的是签名，不是密码。链接还在列表里，两个方向却都不通，因为它们读不到本机名片，也就核不了本机签的东西。「主机」页和 `a2a-net doctor`（`own-address-shut`）会说明，并说该怎么办。给 A2A 开一个自己的端口，登录照旧；写进已有的那个 a2a `config` 块：
+
+```yaml
+    announce: true
+    peerPort: 13080                              # 别的宿主已经在用的那个号
+    originClaimUrl: 'http://192.0.2.10:13080'    # 它们 peers 里写的地址
+```
+
+- **那里有什么**：本机名片、`/a2a/` 下的全部地址，和命令行客户端问自己家的那几个（`/__dsh_a2a/cli-deposit`、`/__dsh_a2a/cli-receipt-read`、`a2a-net user pair` 的配对）。它们照旧各自核对来的是谁。其余控制地址只接带着属主委托的请求；本机设了 `apiKey` 时，带着这个密钥的也接，不限范围的委托则要两样都带。对别的一律 404，从本机打来的也一样。浏览器里登没登录，在这个端口上都不算数，和委托、密钥一起带来也一样。页面在那里对谁都没有，仍在登录后面。
+- **用哪个号**：最好让 A2A 接用别的宿主 `peers` 里已有的那个，登录换一个新号，别的宿主就一处都不用改。登录让出来之前，本机每 5 秒再试一次（`peer-port-shut`）。
+- **别的机器上的命令行客户端**：把这个端口当 `A2A_HOME`（CLI v0.8.26 起）。`route`、`receipt`、`inbox`、`file` 和续期凭客户端自己的签名（本机设了 `apiKey` 时，`route`、`receipt`、`file` 还要带上它）；第一次 `publish`、`status`、`teams`、`tasks`、`doctor` 和 `user …` 凭属主委托（用 `a2a-net user pair` 申请，属主在本机的工作台上放行），或凭控制密钥。
+- 和 DSH 一样是明文 HTTP；跨网络用时在它前面放 TLS，不要加密码。
 
 ## 退出语义（有界的陈旧期）
 
@@ -299,7 +316,7 @@ a2a-net pi install                            # 把 a2a-seat 扩展复制到 ~/.
 | `POST /__dsh_a2a/superagent/peer-channels` | 仅限浏览器属主。列出队内交流授权、查看指定工单的通信审计，或撤销指定授权。POST { teamId?, op: list / audit / revoke, id?, reason? }。 |
 | `GET`/`POST /__dsh_a2a/superagent/teams` | 未配 `superagent: false` 时：本实例的团队；POST `{ canvas, router }` 新增一个。列表也含已建链实例公布的团队，POST `{ action: 'send', address, session, text }` 以该会话的身份发需求（设计 M9）。`/__dsh_a2a/superagent` 的 POST 体 `teamId` 或 GET 的 `?teamId=` 按 id 选团队（设计 M3）。 |
 | `GET`/`POST /__dsh_a2a/owner-delegates` | 控制 API 的 user 范畴：属主代理凭证。GET 列出（不含令牌）。POST `{ action: 'issue', name, days }` 签发一个并只返回一次令牌（仅浏览器属主）；`{ action: 'revoke', id }` 吊销（浏览器属主或代理本身）。有效代理凭证放在 `X-DSH-Owner-Delegate` 头里、与控制密钥同发，可在决策卡、规则等只归属主的操作上代替浏览器属主；每次使用追加到 `a2a/owner-delegates-audit.jsonl`。#933：GET 另列出待处理的终端配对（不含密钥与令牌）；POST `{ action: 'pair-approve' | 'pair-deny', id }` 允许或拒绝一个配对（仅浏览器属主，属主代理不可代行），允许只作标记，代理凭证在终端凭密钥领取时才签发，令牌只交一次；允许后未领取（过期或节点重启）不留任何凭证。 |
-| `POST /__dsh_a2a/owner-delegates/pair` | #933 终端配对（`user pair`）：`{ action: 'start', name, days }` 返回短码、轮询密钥与 10 分钟有效期；`{ action: 'poll', id, secret }` 返回 waiting / approved（此时签发，只此一次带令牌）/ retry（签发失败，配对仍为已允许）/ denied / expired / not-found（未知 id 与错误密钥同答）。不经控制路由、不需凭证；限制为同时待处理至多 3 个、按来源地址限频、属主核对短码后在团队页允许。回复不缓存。 |
+| `POST /__dsh_a2a/owner-delegates/pair` | #933 终端配对（`user pair`）：`{ action: 'start', name, days }` 返回短码、轮询密钥与 10 分钟有效期；`{ action: 'poll', id, secret }` 返回 waiting / approved（此时签发，只此一次带令牌）/ retry（签发失败，配对仍为已允许）/ denied / expired / not-found（未知 id 与错误密钥同答）。不经控制路由、不需凭证；限制为同时待处理至多 3 个、按来源地址限频、属主核对短码后在工作台允许。回复不缓存。 |
 | `GET /__dsh_a2a/user/sessions` | #951 S1，user 范畴的会话列表：本节点在线与已加入的会话，含 joined、live、archived、角色、状态与排队条数（`?team=` 只留一个画布团队）。需要控制密钥加上属主（`X-DSH-Owner-Delegate` 里的代理凭证，或浏览器登录）：只有密钥为 401，代理凭证无效为 403。回答前先写一行审计；审计写不进去为 503。 |
 | `GET /__dsh_a2a/user/session` | #951 S1：读一页会话转录，`?id=&before=&limit=&chars=`（条目带序号；`before` 向前翻页，`stale` 表示日志在游标下变过；`chars` 至多 4000）。属主证明与审计同列表。 |
 | `GET /__dsh_a2a/user/session/state` | 属主鉴权并审计的单席状态读取（`?id=`）。只返回可取得的运行状态、排队计数和来源种类计数，缺省字段表示未知。 |

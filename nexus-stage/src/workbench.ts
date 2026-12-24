@@ -27,6 +27,7 @@ import { createRailTabs } from './wb-rail'
 import { shutTop } from './planning-menus'
 import { createSuperagentPane, type SaState, type SuperagentPaneDeps } from './wb-superagent'
 import { createHostPairingsPanel, type HostPairingsDeps, type HostPairingsPanel } from './wb-host-pairings'
+import { createPairingsBanner } from './wb-pairings'
 import { createReceiverRecovery, type RecoveryJson } from './request-recovery-panel'
 import { DIRECTORY_FILTERS, learnLogTitle, loadLogTitles, renderDirectory, type DirFilter } from './wb-directory'
 import { ledgerFacts, renderLedger as paintLedger } from './wb-ledger'
@@ -179,6 +180,9 @@ export interface SentWork {
 }
 type SentAnswer = { readonly at: string; readonly from: string; readonly disposition: string; readonly outcome?: string; readonly summary: string; readonly question?: string; readonly settled: boolean }
 
+/** The HTTP answer of an address that did not give another host what it asked for; `moved` is the origin it leads on to. */
+type Shut = { readonly status: number; readonly moved?: string }
+
 /** The /state subset the workbench consumes (additive fields ignored). */
 export interface StateBody {
   readonly zone?: string
@@ -197,7 +201,14 @@ export interface StateBody {
     lastContactAt?: number
     /** gh#24: whether the last contact attempt succeeded. */
     lastContactOk?: boolean
+    /** The HTTP answer it failed with, when there was one. */
+    lastContactShut?: Shut
   }>
+  /** How other hosts get in here: the port of A2A's own, when one is set, and what they met at this host's address if not its card. */
+  readonly host?: {
+    readonly peerPort?: { readonly port: number; readonly open: boolean; readonly why?: string }
+    readonly addressShut?: Shut & { readonly url: string }
+  }
   readonly remote?: readonly RemoteRow[]
   readonly activity?: readonly ActivityRow[]
   readonly inFlight?: ReadonlyArray<{ team: string; peer: string; startedAt: number }>
@@ -581,6 +592,8 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
     })
     hostsPane.appendChild(hostPairingsPanel.root)
   }
+  // A terminal that asks for the owner's delegate is allowed on the 团队 pane; a host without one asks here.
+  const terminals = deps.superagent?.pairings === undefined ? undefined : createPairingsBanner({ ...deps.superagent.pairings, onChange: updateHostsBadge })
   // superagent v4 PR-E: the 团队 pane, shown only while the host answers a superagent state.
   const superagentPane = deps.superagent === undefined ? undefined : createSuperagentPane(deps.superagent)
   let teamOn = false
@@ -770,7 +783,7 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
    * drawer (remote log entry) rides the existing face.
    */
   function updateHostsBadge(): void {
-    const waiting = hostPairingsPanel?.waiting() ?? 0
+    const waiting = (hostPairingsPanel?.waiting() ?? 0) + (terminals?.root.parentElement === hostsPane ? terminals.waiting() : 0)
     if (last === null) {
       railTabs.setBadge('hosts', waiting > 0 ? `待确认 ${String(waiting)}` : '', waiting > 0 ? 'warn' : undefined)
       return
@@ -808,6 +821,19 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
       return rank(a) - rank(b) || (b.score ?? 0) - (a.score ?? 0)
     })
     updateHostsBadge()
+    const why = (text: string): void => { pane.appendChild(el('div', 'wb-host-why')).textContent = text }
+    /** What a login answers to one who brings no password: another host is turned away by it like anybody. */
+    const isLogin = ({ status, moved }: Shut): boolean => moved === undefined && (status === 401 || status === 403 || (status >= 300 && status < 400))
+    const { peerPort, addressShut } = last.host ?? {}
+    if (peerPort?.open === false) why(`给别的宿主用的端口 ${String(peerPort.port)} 没有开成${peerPort.why === undefined ? '' : `（${peerPort.why}）`}。多半是 DSH 前面的登录还占着这个号：给登录换一个端口，本机每 5 秒再试一次。`)
+    else if (addressShut !== undefined) {
+      const next = addressShut.moved !== undefined ? `它转到 ${addressShut.moved}：把 originClaimUrl 改成那个地址，别的宿主的 peers 里也用它。`
+        : !isLogin(addressShut) ? ''
+          : peerPort === undefined ? 'DSH 前面的登录把它们也挡在外面，给 A2A 开一个独立端口（peerPort）就好，登录照旧。'
+            : new URL(addressShut.url).port === String(peerPort.port) ? `那个地址上的 ${String(peerPort.port)} 还被 DSH 前面的登录占着：给登录换一个端口。`
+              : `那里是 DSH 前面的登录；给它们开的端口是 ${String(peerPort.port)}，把 originClaimUrl 改成它的地址。`
+      why(`别的宿主进不来：它们在 ${addressShut.url} 读本机名片，得到的是 HTTP ${String(addressShut.status)}。${next}`)
+    }
     if (peers.length === 0) {
       pane.appendChild(el('div', 'wb-nodelist-empty')).textContent = '暂无 tracked peer——配 peers 种子或等 referral 到达'
       return
@@ -856,6 +882,9 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
       lineEl.addEventListener('click', drill)
       lineEl.addEventListener('keydown', ev => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); drill() } })
       pane.appendChild(lineEl)
+      const shut = ok === false ? row.lastContactShut : undefined
+      if (shut?.moved !== undefined) why(`这个地址转到 ${shut.moved}：把本机 peers 里的这一条改成它。`)
+      else if (shut !== undefined && isLogin(shut)) why(`那边的 DSH 前面有登录（HTTP ${String(shut.status)}），把本机也挡在外面：名片读不到，消息送不进去。请那边给 A2A 开一个独立端口（peerPort）。`)
     }
   }
 
@@ -1610,6 +1639,7 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
     renderActivity()
     renderPlan()
     renderInspector(true)
+    if (terminals?.root.parentElement === hostsPane) void terminals.refresh()
     // Mode is availability-derived every poll: canvas face down → data mode,
     // the board deactivates and the panes return to the stage stack.
     syncMode()
@@ -1628,6 +1658,8 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
   function updateSuperagent(state: SaState | null): void {
     if (superagentPane === undefined) return
     teamOn = state !== null
+    if (teamOn) terminals?.root.remove()
+    else if (terminals?.root.parentElement === null) hostsList.after(terminals.root)
     const out = superagentPane.update(state, last?.sessions ?? [], deps.now())
     railTabs.setBadge('team', out.badge, out.tone)
     placePanes(mode)

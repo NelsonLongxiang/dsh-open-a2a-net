@@ -50,6 +50,16 @@ the anonymous-injection hole (2026-09-02, probed four times live) happened.
 
 ## Layer 3 — Delivery admission (S3, pre-existing)
 
+*[2026-12-24 note: whatever `teamScope` says, the host that signed must be
+one this host knows: itself, one in `peers` (a direct pairing writes it) or
+`delegates`, one paired with it through a relay or by a pinned key, or one
+with a session the owner confirmed on a canvas here (`knownHost`,
+`src/index.ts`). A host learned through a referral (Layer 1) is not, nor one
+that a listed host delegates a name to. The same goes for `/a2a/log` and
+`/a2a/blob`. Where an `apiKey` is set, the key decides, as before. A receipt for work this host gave away, signed
+by the key of the host that took it (`answersOurs`, `src/direct-forward.ts`),
+and a command-line client under its deposited key have proof of their own.]*
+
 With `teamScope: true` (default), admission depends on the caller’s form.
 
 - **Same-zone session handle (`<zone>/<id8>`)**: the shared-team check uses

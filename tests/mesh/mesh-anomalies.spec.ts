@@ -140,8 +140,9 @@ describe('mesh anomalies — receipt-ledger honesty under odd settlement shapes'
     // receipt (bare process team) used to birth invisible debt. Fix ② keeps
     // the row VISIBLE with receiptExpected:false — supervision must not
     // chase it — and an honest receipt still closes it.
-    const cargo = await bootNode({ settlementAuth: 'observe', ...LEGACY_OPEN_SCOPE, name: 'cargo', session: 'mesh-anom-d', team: 'cargo', sessionNodes: true })
-    const alpha = await bootNode({ settlementAuth: 'observe', ...LEGACY_OPEN_SCOPE, name: 'alpha', session: 'mesh-anom-e', team: 'alpha', sessionNodes: true, peers: [cargo.baseUrl] })
+    const port = await reservePort()
+    const cargo = await bootNode({ settlementAuth: 'observe', ...LEGACY_OPEN_SCOPE, name: 'cargo', session: 'mesh-anom-d', team: 'cargo', sessionNodes: true, peers: [`http://127.0.0.1:${String(port)}`] })
+    const alpha = await bootNode({ settlementAuth: 'observe', ...LEGACY_OPEN_SCOPE, name: 'alpha', session: 'mesh-anom-e', team: 'alpha', sessionNodes: true, port, peers: [cargo.baseUrl] })
     try {
       // No join and no live agent in the tool context: the caller label is
       // the bare process label — exactly the non-routable shape.

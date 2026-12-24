@@ -123,6 +123,7 @@ describe('changed settings files reach a running plugin', () => {
   it('requests go out as soon as a wrong address of this host is put right', async () => {
     const b = await boot('B', 'beta', { teamScope: false })
     const a = await boot('A', 'alpha', { teamScope: false, peers: [b.baseUrl] })
+    await b.configure({ peers: [a.baseUrl] })
     const ask = async (): Promise<unknown> => await a.ctx.tools.get('a2a_route')!.execute({ team: 'beta', message: 'ping' }, runContext())
     try {
       await a.configure({ originClaimUrl: b.baseUrl })

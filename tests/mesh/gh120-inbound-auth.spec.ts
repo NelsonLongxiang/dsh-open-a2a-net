@@ -97,16 +97,16 @@ describe('#114 S2 inbound authorization record (real host)', () => {
     const srv = createServer((_req, res) => { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(card)) })
     await new Promise<void>(resolve => srv.listen(0, '127.0.0.1', () => resolve()))
     const farUrl = `http://127.0.0.1:${String((srv.address() as { port: number }).port)}`
+    const marketServer = createServer((_req, res) => { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(marketCard)) })
+    await new Promise<void>(resolve => marketServer.listen(0, '127.0.0.1', resolve))
+    const marketUrl = `http://127.0.0.1:${String((marketServer.address() as { port: number }).port)}`
     // Several claim shapes land on ONE target to compare their auth records; the per-target queue cap (gh#224) is off here.
-    const a = await bootNode({ name: 'A', session: 'mesh-gh120-claim', team: 'dsh', sessionNodes: true, teamScope: true, targetQueueCap: 0, home: seedCanvasHistory(tmpHome(),[{name:'ops',members:['market/aaaaaaaa']}]) })
+    const a = await bootNode({ name: 'A', session: 'mesh-gh120-claim', team: 'dsh', sessionNodes: true, teamScope: true, targetQueueCap: 0, peers: [marketUrl, farUrl], home: seedCanvasHistory(tmpHome(),[{name:'ops',members:['market/aaaaaaaa']}]) })
     try {
       expect((await post(`${a.baseUrl}/__dsh_a2a/join`, { id: 'session-0123456789abcdef' })).status).toBe(200)
       // The operator links far/aaaaaaaa as a remote member (N3/N4).
       expect((await post(`${a.baseUrl}/__dsh_a2a/canvas`, { action: 'create', name: 'ops' })).body.ok).toBe(true)
       expect((await post(`${a.baseUrl}/__dsh_a2a/canvas`, { action: 'add-member', name: 'ops', id: 'market/aaaaaaaa' })).body.ok).toBe(true)
-      const marketServer = createServer((_req, res) => { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(marketCard)) })
-      await new Promise<void>(resolve => marketServer.listen(0, '127.0.0.1', resolve))
-      const marketUrl = `http://127.0.0.1:${String((marketServer.address() as { port: number }).port)}`
       const signed = (audience = a.baseUrl, claimCaller = 'market', callerUrl = marketUrl): Record<string, string> =>
         signOriginClaim({ url: `${audience}/a2a/direct`, method: 'POST' }, { caller: claimCaller, callerUrl, privateKey: marketKey, unbound: true, now: Date.now() })
       // Owed rows and settled ones alike (a receipt may settle a row before it is read).

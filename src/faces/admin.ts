@@ -49,6 +49,7 @@ import { HOME_FILES } from '../home-layer.ts'
 import { homeA2aWrittenSinceBoot, ownerSettingsRefusalNext, parseOwnerNetworkPeersOp, parseSeatNames, pinnedKeysSwitchOf, writeHomeA2a, type OwnerNetworkPeersOp, type OwnerSettings } from '../owner-settings.ts'
 import { Config as ConfigSchema } from '../config.ts'
 import { OWNER_DELEGATE_AUDIT_LIMIT_MAX, OWNER_DELEGATE_HEADER, readOwnerDelegateAudit, type OwnerDelegateAuditEntry } from '../superagent/host/owner-delegate.ts'
+import type { AddressShut } from '../peer-door.ts'
 import { browserOwnerProof, type DeferredOwnerProof } from '../superagent/host/owner-proof.ts'
 import type { CliHomeDecision } from '../cli-home.ts'
 import { addCanvasMember } from '../canvas-member-write.ts'
@@ -76,6 +77,11 @@ export interface AdminFaceDeps extends Pick<CanvasNotifyDeps, 'verifyOriginClaim
   /** index.ts's `import.meta.url` — the base the asset roots resolve against. */
   readonly indexUrl: string
   readonly controlRoute: (handler: (req: IncomingMessage, res: ServerResponse) => void) => (req: IncomingMessage, res: ServerResponse) => void
+  /** The two addresses a command-line identity asks of its home; `trusted`: the caller may drive the control routes. */
+  readonly clientRoute?: (handler: (req: IncomingMessage, res: ServerResponse, trusted: boolean) => void) => (req: IncomingMessage, res: ServerResponse) => void
+  /** The own port for other hosts, when one is set, and what they get at this host's own address if not its card. */
+  readonly peerDoor?: () => { readonly port: number; readonly host: string; readonly open: boolean; readonly why?: string } | undefined
+  readonly addressShut?: () => AddressShut | undefined
   readonly controlTrustedWithoutKey: (req: IncomingMessage) => boolean
   readonly readJsonBody: (req: IncomingMessage, res: ServerResponse, use: (body: { readonly id?: unknown; readonly name?: unknown; readonly action?: unknown }) => void, maxBytes?: number) => void
   readonly peerStore: PeerStore
@@ -427,7 +433,8 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
             })),
           },
           // #332: home-controlled aliases, never inferred from peer cards or a file reference.
-          host: { ...(lanIp !== '' ? { lanIp } : {}), originClaimAudiences: [...config.originClaimAudiences ?? []], originClaimByPeer: originClaimByPeerMap(normalizeOriginClaimByPeer(config.originClaimByPeer).rules) },
+          host: { ...(lanIp !== '' ? { lanIp } : {}), originClaimAudiences: [...config.originClaimAudiences ?? []], originClaimByPeer: originClaimByPeerMap(normalizeOriginClaimByPeer(config.originClaimByPeer).rules),
+            peerPort: d.peerDoor?.(), addressShut: d.addressShut?.() },
           // gh#20 W-C (host rail): each peer row also carries its display
           // name and version from the warm card (absent until a fetch),
           // and the last-contact timestamp for the health lamp. W-A's
@@ -436,6 +443,7 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
             const card = d.cardCache.get(url)?.card
             const lastContact = peerStore.lastContact(url)
             const lastContactOk = peerStore.lastContactOk(url)
+            const lastContactShut = peerStore.lastContactShut(url)
             return {
               url,
               score: peerStore.score(url),
@@ -443,6 +451,7 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
               ...(typeof card?.version === 'string' && card.version !== '' ? { version: card.version } : {}),
               ...(lastContact !== undefined ? { lastContactAt: lastContact } : {}),
               ...(lastContactOk !== undefined ? { lastContactOk } : {}),
+              ...(lastContactShut !== undefined ? { lastContactShut } : {}),
               ...peerLinkState(url),
             }
           }),
@@ -821,24 +830,36 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
   // gh#45 CLI 户口 control face (loopback/key gated like every write):
   // publish (deposit a signed CLI card, ≤4h by ruling), revoke, list,
   // and mailbox readout — the CLI polls this while alive.
+  const clientRoute: NonNullable<AdminFaceDeps['clientRoute']> = d.clientRoute ?? (handler => controlRoute((req, res) => { handler(req, res, true) }))
   ctx.effect(() => registerFace(webServer, {
     kind: 'exact',
     path: '/__dsh_a2a/cli-deposit',
-    handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
+    handler: clientRoute((req: IncomingMessage, res: ServerResponse, trusted: boolean) => {
       readJsonBody(req, res, async (body) => {
         const action = (body as { action?: unknown }).action
         let status = 200
         let payload: string
+        const unsigned = (): string => JSON.stringify({ ok: false, code: 'cli-signature-required', error: `cli-deposit ${String(action)} requires a handle signature — upgrade your a2a-net CLI`, next: adminRefusalNext('cli-signature-required') })
+        const badlySigned = (): string => JSON.stringify({ ok: false, code: 'cli-signature-invalid', error: `cli-deposit ${String(action)} handle signature verification failed`, next: adminRefusalNext('cli-signature-invalid') })
         if (action === 'publish') {
           const card = typeof (body as { card?: unknown }).card === 'string' ? (body as { card: string }).card : ''
           // Review of PR #135: a CLI may not be named after this host's zone —
           // its handle would read as one of the zone's own faces.
-          const name = (() => { try { const team = (JSON.parse(card) as { team?: unknown }).team; return typeof team === 'string' ? team.split('/')[0] : '' } catch { return '' } })()
-          const out = name === config.team ? { ok: false as const, error: `a CLI identity may not be named after this host's zone "${config.team}" — choose another agent name` } : cliDeposits.deposit(card)
-          const homeCleared = out.ok && canvasStore.clearCliHomeForLocal(out.handle)
-          payload = JSON.stringify(out.ok
-            ? { ok: true, handle: out.handle, expiresAt: out.expiresAt, ...(homeCleared ? { homeCleared: true } : {}), cardUrl: `${d.ownCardUrl}/a2a/cli/${encodeURIComponent(out.handle)}` }
-            : { ok: false, code: 'cli-publish', error: out.error, next: adminRefusalNext('cli-publish') })
+          const handle = (() => { try { const { team } = JSON.parse(card) as { team?: unknown }; return typeof team === 'string' ? team : '' } catch { return '' } })()
+          // At the own port a publish renews what this host holds, signed by that key as for the mailbox: a card proves nothing
+          // there, every deposited one is public.
+          const { ts, sig } = body as { ts?: unknown; sig?: unknown }
+          const held = trusted ? undefined : cliDepositPublicKey(cliDeposits, handle)
+          if (!trusted && held === undefined) payload = JSON.stringify({ ok: false, code: 'cli-first-publish', error: 'this host does not hold this identity yet, and its port for other hosts only renews what it holds', next: adminRefusalNext('cli-first-publish') })
+          else if (!trusted && (typeof ts !== 'number' || typeof sig !== 'string')) payload = unsigned()
+          else if (!trusted && (cliDeposits.publishedSince(handle, Number(ts)) || !verifyCliDepositAction(held, { action, handle, ts: Number(ts), sig: String(sig) }, Date.now()))) payload = badlySigned()
+          else {
+            const out = handle.split('/')[0] === config.team ? { ok: false as const, error: `a CLI identity may not be named after this host's zone "${config.team}" — choose another agent name` } : cliDeposits.deposit(card, typeof ts === 'number' ? ts : undefined)
+            const homeCleared = out.ok && canvasStore.clearCliHomeForLocal(out.handle)
+            payload = JSON.stringify(out.ok
+              ? { ok: true, handle: out.handle, expiresAt: out.expiresAt, ...(homeCleared ? { homeCleared: true } : {}), cardUrl: `${d.ownCardUrl}/a2a/cli/${encodeURIComponent(out.handle)}` }
+              : { ok: false, code: 'cli-publish', error: out.error, next: adminRefusalNext('cli-publish') })
+          }
         } else if (action === 'admission') {
           // superagent p1-mail-admission (M-2): how `caller` would be admitted to this identity NOW. Answered only to the
           // identity itself — the query is signed with its deposit's key (the control key alone is not enough) — and only
@@ -864,7 +885,7 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
           const badAudience = action === 'forward-check' && q.audience !== undefined && (typeof q.audience !== 'string' || q.audience === '')
           if (typeof q.ts !== 'number' || !Number.isFinite(q.ts) || typeof q.sig !== 'string' || q.sig === '') {
             if (action === 'forward-check') status = 403
-            payload = JSON.stringify({ ok: false, code: 'cli-signature-required', error: `cli-deposit ${action} requires a handle signature — upgrade your a2a-net CLI`, next: adminRefusalNext('cli-signature-required') })
+            payload = unsigned()
           } else if (action === 'forward-check' && (team === '' || team.length > 256 || badAudience)) {
             status = 400
             payload = JSON.stringify({ ok: false, code: 'cli-forward-check-input', error: 'cli-deposit forward-check requires a non-empty team (at most 256 chars)' })
@@ -873,10 +894,10 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
             const key = cliDepositPublicKey(cliDeposits, handle)
             const signed = handle !== '' && (action === 'forward-check'
               ? verifyForwardCheckQuery(key, { handle, team, ts: q.ts, sig: q.sig, ...(audience !== undefined ? { audience } : {}) }, Date.now())
-              : !badAfter && verifyCliDepositAction(key, { action, handle, ts: q.ts, sig: q.sig, ...(afterSeq !== undefined ? { afterSeq } : {}) }, Date.now()))
+              : !badAfter && !(action === 'revoke' && cliDeposits.publishedSince(handle, q.ts)) && verifyCliDepositAction(key, { action, handle, ts: q.ts, sig: q.sig, ...(afterSeq !== undefined ? { afterSeq } : {}) }, Date.now()))
             if (!signed) {
               if (action === 'forward-check') status = 403
-              payload = JSON.stringify({ ok: false, code: 'cli-signature-invalid', error: `cli-deposit ${action} handle signature verification failed`, next: adminRefusalNext('cli-signature-invalid') })
+              payload = badlySigned()
             } else if (action === 'forward-check') {
               if (d.forwardPreflight === undefined) {
                 status = 501
@@ -895,7 +916,9 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
             }
           }
         } else {
-          payload = JSON.stringify({ ok: true, deposits: cliDeposits.list().map(row => ({ handle: row.handle, name: row.name, depositedAt: row.depositedAt, expiresAt: row.expiresAt })) })
+          // At the own port nobody is told of the others: an identity asks for itself by its handle.
+          const rows = cliDeposits.list().filter(row => trusted || row.handle === (body as { handle?: unknown }).handle)
+          payload = JSON.stringify({ ok: true, deposits: rows.map(row => ({ handle: row.handle, name: row.name, depositedAt: row.depositedAt, expiresAt: row.expiresAt })) })
         }
         res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
         res.end(payload)
@@ -909,7 +932,7 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
   ctx.effect(() => registerFace(webServer, {
     kind: 'exact',
     path: '/__dsh_a2a/cli-receipt-read',
-    handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
+    handler: clientRoute((req: IncomingMessage, res: ServerResponse) => {
       readJsonBody(req, res, (body) => {
         const q = body as { handle?: unknown; from?: unknown; taskId?: unknown; contextId?: unknown; ts?: unknown; sig?: unknown }
         const text = (value: unknown): string => typeof value === 'string' ? value : ''
@@ -1359,7 +1382,8 @@ export function adminRefusalNext(code: string): string {
     case 'fleet-peer-not-json': return 'check that the URL reaches the peer itself; upgrade that peer, or change its teams on that host directly'
     case 'fleet-failed': return 'the operation may or may not have reached the peer: re-read that peer\'s canvas before sending it again'
     case 'cli-publish': return 'clear what the error names (agent name, card signature or handle; a handle held by another key must be revoked first), then publish a freshly signed card'
-    case 'cli-signature-required': return 'upgrade a2a-net CLI to a version that signs cli-deposit inbox and revoke requests with the handle key'
+    case 'cli-first-publish': return 'have the owner allow this client (`a2a-net user pair`) or bring the control key (`--key` / $A2A_KEY), then publish again; or publish this identity once at the host itself. After that the port for other hosts takes its renewals'
+    case 'cli-signature-required': return 'upgrade a2a-net CLI to a version that signs its cli-deposit requests (inbox, revoke, publish) with the handle key'
     case 'cli-signature-invalid': return 'sign the request with this handle\'s deposited key and a current timestamp (within 5 minutes), or publish this handle first with `a2a-net publish`'
     case 'cli-receipt-read-input': return 'send it as `a2a receipt-read <task_id> <context_id> <from>` does: handle, from, taskId and contextId as non-empty strings, ts in milliseconds and sig'
     case 'cli-receipt-read-signature': return 'sign with this handle\'s deposited key and a current timestamp (within 5 minutes) over the same task, context and sender, or publish this handle first with `a2a-net publish`'

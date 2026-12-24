@@ -11,6 +11,7 @@ import { parseCapacityRefusal, parseCapacityCount, deliveryEvidence, capacityRef
 import { ADMITTED_BOOKKEEPING_NOTE } from './admitted-bookkeeping.ts'
 import { RECEIPT_RETRYABLE, RECEIPT_NOT_INSERTED, RECEIPT_CONFIRMED, RECEIPT_PRECONNECT_REFUSED } from './receipt-retry.ts'
 import { verifyCard, type CardRejection } from './card.ts'
+import { shutBy, type Shut } from './peer-door.ts'
 import { MAX_ROUTE_BODY_BYTES, WIRE_ERROR_PAYLOAD_TOO_LARGE, withinRouteBodyCap } from './transport-caps.ts'
 import type { A2aPeerCard, A2aRouteResult } from './types.ts'
 import type { WireHandoffPayload } from './task-delegation.ts'
@@ -26,7 +27,7 @@ export type A2aFetch = (url: string, init: {
   readonly redirect?: 'follow' | 'error' | 'manual'
   readonly body?: string
   readonly signal?: AbortSignal
-}) => Promise<{ readonly ok: boolean; readonly status: number; readonly text: () => Promise<string> }>
+}) => Promise<{ readonly ok: boolean; readonly status: number; readonly headers?: { get(name: string): string | null }; readonly text: () => Promise<string> }>
 
 /** Constructor facts; every seam is explicit so tests inject doubles. */
 /** #1477 3b-3b-ii-c: where a request for B goes instead: the relay's address and its pairing here, the sender grant, B's pairing here and B's key as pinned. */
@@ -115,7 +116,7 @@ export function staleSocket(error: unknown): boolean {
  */
 export type CardFetchOutcome =
   | { readonly ok: true; readonly card: A2aPeerCard }
-  | { readonly ok: false; readonly stage: 'unreachable'; readonly detail: string }
+  | { readonly ok: false; readonly stage: 'unreachable'; readonly detail: string; /** The HTTP answer, when there was one. */ readonly shut?: Shut }
   | { readonly ok: false; readonly stage: 'rejected'; readonly reason: CardRejection }
 
 type WireRoute = {
@@ -223,6 +224,7 @@ export class A2aClient {
         // the prose of the message.
         const error = new Error(`A2A HTTP ${String(response.status)}: ${text.slice(0, 200)}`)
         ;(error as { statusCode?: number }).statusCode = response.status
+        ;(error as { shut?: Shut }).shut = shutBy(url, response.status, response.headers?.get('location'))
         ;(error as { bodyText?: string }).bodyText = text
         throw error
       }
@@ -305,7 +307,8 @@ export class A2aClient {
     } catch (error) {
       // An unreachable or malformed peer leaves discovery to the other peers;
       // the detail names what actually happened for the probe.
-      return { ok: false, stage: 'unreachable', detail: String(error).slice(0, 200) }
+      const shut = (error as { shut?: Shut } | null)?.shut
+      return { ok: false, stage: 'unreachable', detail: String(error).slice(0, 200), ...(shut !== undefined ? { shut } : {}) }
     }
   }
 

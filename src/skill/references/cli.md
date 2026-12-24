@@ -42,6 +42,14 @@ A team session must not initialize/borrow that identity, read its key, impersona
 - Keyed hosts: `--key` > `$A2A_KEY` (prefer the variable; a flag value stays
   in shell history). A host behind dsh-pocket also wants its session token as
   the `dsh_pocket_token` cookie: set `$A2A_POCKET_TOKEN` (or `$A2A_TOKEN`).
+- A host with a port of its own for A2A (`peerPort`, README "A login in
+  front of DSH") takes a client there without that cookie: make it
+  `$A2A_HOME`. `route`, `receipt`, `inbox`, `file` and every later `publish`
+  go by the identity's signature. The first `publish` and what reads or
+  steers the host (`status`, `teams`, `tasks`, `doctor`, `user …`) take the
+  owner's delegate (`a2a-net user pair`; the client brings the saved one by
+  itself). A keyed host wants `$A2A_KEY` there as well, except for `inbox`
+  and a later `publish`.
 
 ## Deposit (户口)
 
@@ -197,7 +205,8 @@ Files do not go through session messages: use the file channel below, never JPFI
   the CLI dials. It also prints `reject` rows from the host's
   `claimRejectsRecent`: envelopes that were present but failed verification,
   by claimed caller and reason. `bad-ts` means that sender's clock is off by
-  more than ±5 min (fix its NTP); the caller fields are the sender's own claim. Once the window is closed the route is refused as
+  more than ±5 min (fix its NTP); `unknown-host` means that the signature
+  holds and this host does not list the host that made it (`peers`); the caller fields are the sender's own claim. Once the window is closed the route is refused as
   `wrong-audience`: stderr names the dialled origin and the fix — the host
   operator adds it to `originClaimAudiences`, or `--home` / `$A2A_HOME`
   points at an address the host lists. `$A2A_CLAIM_AUDIENCE` (an origin)
@@ -607,7 +616,7 @@ A browser owner can enable observer decisions per team. With `a2a_ticket_read ki
 
 `user answer` (#929): plain text answers an open question that has no input options. A question that is a card with an option needing words or a file refuses plain text and names its card (`card`, `options`; without `--json` it prints the card id and the options numbered `o1`, `o2`, …); answer it with `--option` (its text, id `o2` or number `2`), optional words as text, and repeatable `--file PATH` / `--file-ref REF`, which decides that card exactly as `user decide <card id> --option O --note T --file PATH` does, or decide the card yourself. A ticket with no open question takes the text as a note for the holder, delivered as a new input marked by who sent it (#1248): `[属主留言]` from the browser owner's login, `[代理留言·<delegate name>]` from an owner delegate, which includes this command even when the owner types it (the reply's `author` says `owner` or `delegate`; on a blocked or failed ticket either one releases the wait and reaches the holder); `--option` on such a ticket is refused (`no-question`). Deciding a ticket's question card with filled-in words or staged files now reaches the ticket (before #929 the card's own answer step refused it). Who answered or decided (#1248): taken with an owner delegate, which includes these commands, the card's record reads `by: "delegate"` with the delegate's name, and the message the member and the router read is signed `代理（<name>）代属主作答`. It has the same effect as the owner's: its `human` field means an answer with a person's effect, not that the owner wrote it.
 
-`a2a-net user pair [--home URL] [--name N] [--days D] [--poll-ms MS]` gets a delegate for a node from this terminal without a shell on it or moving a token file (#933). The node answers a short code (`XXXX-XXXX`, valid 10 minutes) that the CLI shows on stderr; the owner checks it against the 终端配对请求 banner on that node's team page and allows or refuses it there, logged in to that node's browser (an owner delegate cannot allow it). The CLI polls (every 2 s; `--poll-ms` changes it) until then and saves the token to `~/.a2a/owner-delegates.json` for `--home`; the token is never printed and goes through no message channel. A refusal, an expiry, or a node that will not start a pairing (at most 3 wait at once; a few starts per address per 10 minutes) exits 1 with the reason. The delegate is issued only when the terminal collects it, so a pairing allowed but never collected (it expired, or the node restarted) leaves no credential behind. The pairing's start and poll route (`/__dsh_a2a/owner-delegates/pair`) is open by design — the terminal has no credential yet — so the owner matching the code is the gate; the token travels in the one poll answer that collects it, over the node's own HTTP like every `user` call.
+`a2a-net user pair [--home URL] [--name N] [--days D] [--poll-ms MS]` gets a delegate for a node from this terminal without a shell on it or moving a token file (#933). The node answers a short code (`XXXX-XXXX`, valid 10 minutes) that the CLI shows on stderr; the owner checks it against the 终端配对请求 banner in that node's workbench (on its 团队 page; on its 主机 page with `superagent: false`, since 0.8.26) and allows or refuses it there, logged in to that node's browser (an owner delegate cannot allow it). The CLI polls (every 2 s; `--poll-ms` changes it) until then and saves the token to `~/.a2a/owner-delegates.json` for `--home`; the token is never printed and goes through no message channel. A refusal, an expiry, or a node that will not start a pairing (at most 3 wait at once; a few starts per address per 10 minutes) exits 1 with the reason. The delegate is issued only when the terminal collects it, so a pairing allowed but never collected (it expired, or the node restarted) leaves no credential behind. The pairing's start and poll route (`/__dsh_a2a/owner-delegates/pair`) is open by design — the terminal has no credential yet — so the owner matching the code is the gate; the token travels in the one poll answer that collects it, over the node's own HTTP like every `user` call.
 
 `a2a-net user node …` runs node operations on `--home` (`/__dsh_a2a/node-ops`): `user node status [--all]` reads one node, or every saved home; `user node install <package.tgz> [--restart] [--force-deps]` replaces that node's copy of this plugin (sha256 checked by the node, previous copy kept as a backup); `user node rollback [backup id] [--restart]` puts a backup back; `user node restart` restarts the node. With a restart the command waits (`--timeout` seconds, default 120) until the node answers from a new process and prints its version. One node per call.
 

@@ -95,7 +95,8 @@ describe('#1477 3b-3a: a relayed result through the real wiring', () => {
   it('tells whoever asked, once, where a receipt sent straight would arrive: a session, also one that sleeps, the one a person wrote as from the workbench, a CLI in its mailbox, also while it is offline, and the team tab', async () => {
     const [LOADED, ASLEEP, CLI, OFFLINE] = ['session-0123456789abcdef', 'session-fedcba9876543210', 'ops-cli/00000000000000c1', 'ops-cli/00000000000000c2']
     const senders = {
-      't-session': { kind: 'session', id: 'a-zone/01234567' }, 't-asleep': { kind: 'session', id: 'a-zone/fedcba98' },
+      // t-session had not joined yet when it asked: it wrote under the host's name.
+      't-session': { kind: 'session', id: 'a-zone/01234567', face: 'a-zone' }, 't-asleep': { kind: 'session', id: 'a-zone/fedcba98' },
       't-workbench': { kind: 'host', id: 'sess-a', face: 'a-zone/01234567' }, 't-cli': { kind: 'cli', id: CLI },
       't-offline': { kind: 'cli', id: OFFLINE }, 't-tab': { kind: 'session', id: 'a-zone/01234567' },
     } as const satisfies Record<string, Sender>
@@ -113,7 +114,7 @@ describe('#1477 3b-3a: a relayed result through the real wiring', () => {
     new SidebarSends(file('sidebar-sends.json')).register({ taskId: 't-tab', session: LOADED, sender: 'a-zone/01234567', address: 'beta/canvas/ops', text: 'from the tab' })
     const receipt = (id: string): string => `[A2A receipt] task ${id} done\n{"outcome":"completed","disposition":"result"}\nThe answer to ${id}.\n`
     const said = (id: keyof typeof senders): string => {
-      const { id: own, face }: Sender = senders[id], to = face ?? own
+      const { kind, id: own, face }: Sender = senders[id], to = kind === 'host' ? String(face) : own
       return `[A2A direct] (task ${receiptTransportId(id, to, receipt(id))}) 已验证来源 https://host-2.example.invalid from "beta/canvas/ops" (routed to ${to}) sent:\n\n${receipt(id)}`
     }
     const node = await bootNode({ name: 'a', session: 'sess-a', team: 'a-zone', home, originClaimAudiences: [AUD], sessionNodes: true, silent: true })

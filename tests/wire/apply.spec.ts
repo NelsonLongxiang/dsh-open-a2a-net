@@ -2342,6 +2342,8 @@ describe('a2a plugin module surface', () => {
       receiptBypassAttentionMax: 20,
       agentName: 'DeepSeek Harness A2A node',
       peers: [],
+      peerPort: 0,
+      peerHost: '0.0.0.0',
       delegates: [],
       sessionNodes: true,
       wakeExcludeSessions: [],

@@ -156,6 +156,7 @@ import { A2aClient, RELAY_SEND_BUDGET_MS, type A2aFetch, type A2aSchedule, type 
 import { WIRE_ERROR_PAYLOAD_TOO_LARGE } from './transport-caps.ts'
 import { BoundedCardCache, CARD_CACHE_CAP, type CardCacheEntry, type InFlightRoute, type RouteActivityEntry } from './runtime.ts'
 import { registerAdminFaces } from './faces/admin.ts'
+import { cameByPeerDoor, isLoginAnswer, PeerDoor, shutBy, type AddressShut } from './peer-door.ts'
 import { scopeHints } from './scope-hints.ts'
 import { originClaimUnboundWindowReading, WindowMeasure } from './window-measure.ts'
 import { ToolCallCounts } from './tool-call-counts.ts'
@@ -189,7 +190,7 @@ import { TeamMcpTools } from './superagent/host/team-mcp-tools.ts'
 import { missingReceiptReturn, sameReceiptReturn } from './receipt-return-guard.ts'
 import { createProviderCacheUsageTracker, registerTeamRolePrompt, teamRoleResidentProbe, type TeamRolePromptResolver } from './superagent/host/team-role-prompt.ts'
 import { sessionEventAt, sessionEventCount, sessionEventsView, type IndexedEvents, type SessionEventSource } from './session-events.ts'
-import { browserOwnerProof, configureOwnerDelegates, configureOwnerHost, configureOwnerRefusalAudit, keepControlRefusal, scopedOwnerControl } from './superagent/host/owner-proof.ts'
+import { bringsDelegate, browserOwnerProof, configureOwnerDelegates, configureOwnerHost, configureOwnerRefusalAudit, delegateAlone, keepControlRefusal, keepDelegateUse, scopedOwnerControl } from './superagent/host/owner-proof.ts'
 import { OwnerRefusalAudit } from './superagent/host/owner-refusal-audit.ts'
 import { createOwnerDelegateVerifier } from './superagent/host/owner-delegate-verifier.ts'
 import { OwnerDelegates, readOwnerDelegateAudit } from './superagent/host/owner-delegate.ts'
@@ -210,7 +211,7 @@ import { MemberAcceptBook, MEMBER_ACCEPT_REFUSAL } from './member-accept.ts'
 import { readSessionLogTailBounded, TranscriptCache } from './session-log-page.ts'
 import { projectRecentTranscriptEvents, projectTranscriptEvents } from './session-transcript.ts'
 import { scopeRefusal } from './superagent/host/owner-delegate-scope.ts'
-import { controlRefusalNext, hostControlRouteRefusalNext } from './control-refusal.ts'
+import { controlRefusalNext, hostControlRouteRefusalNext, type ControlRefusalCode } from './control-refusal.ts'
 import { registerFileFaces } from './faces/files.ts'
 import { registerNetDoctorFaces } from './faces/net-doctor.ts'
 import { registerPairFaces } from './faces/pair.ts'
@@ -228,7 +229,7 @@ import { VerifiedUnadmittedRing } from './verified-unadmitted.ts'
 import { pairingInventory } from './pairing-inventory.ts'
 import { NET_CAPABILITY_BITS } from './peer-net-capability.ts'
 import { locateTeam } from './team-locator.ts'
-import { liveSeatCwds, registerSuperagentFaces, ticketDirTeams } from './faces/superagent.ts'
+import { liveSeatCwds, registerOwnerDelegateFaces, registerSuperagentFaces, ticketDirTeams } from './faces/superagent.ts'
 import { TICKET_DIR_RETIRE_EVERY_MS, TICKET_DIR_RETIRE_FIRST_MS, scheduleTicketIds, TicketDirRetirer, timerTicketIds } from './superagent/host/ticket-dir-retire.ts'
 import { ticketDirPurger } from './superagent/host/ticket-dir-purge.ts'
 import { ticketDirSources, ticketDirsView } from './superagent/host/ticket-dirs.ts'
@@ -307,39 +308,6 @@ export function controlFaceLeniencyWarning(apiKey: string, sessionNodes: boolean
     : undefined
 }
 
-/**
- * Exposure audit for unauthenticated direct deliveries (defect card F4, the
- * zero-risk slice). `/a2a/direct` carries no per-call caller identity yet
- * (docs/protocol/delivery-origin-auth.md stays best-effort until the
- * OriginClaim envelope lands), so with an empty `apiKey` every process that
- * can reach this host's ports can steer every joined session. A node that
- * only talks to loopback peers (same-host collaboration) is not exposed;
- * one seeded with non-loopback peers is, and the operator should either set
- * `apiKey` or accept the exposure deliberately.
- * @param peers - the configured seed peer URLs.
- * @param apiKey - the configured API key ('' disables header auth).
- * @returns the non-loopback seed peers and, when they coincide with an
- *   empty key, the boot warning to log.
- */
-export function directDeliveryExposure(
-  peers: readonly string[],
-  apiKey: string,
-): { nonLoopbackPeers: string[]; warning: string | undefined } {  const nonLoopbackPeers = peers.filter((peer) => {
-    try {
-      const { hostname } = new URL(peer)
-      const host = hostname.replace(/^\[|\]$/g, '').toLowerCase()
-      return !(host === 'localhost' || host.endsWith('.localhost') || host === '::1' || /^127\./.test(host))
-    } catch {
-      return false // a malformed seed URL says nothing about exposure
-    }
-  })
-  const warning =
-    nonLoopbackPeers.length > 0 && apiKey === ''
-      ? 'a2a: apiKey empty with non-loopback peers — the open posture is deliberate: /a2a/direct and /a2a/log admit by caller identity (N3 records), not by key, and any reachable peer can attempt delivery; set apiKey to require X-API-Key on BOTH the control routes and the peer faces (gh#7 V2 closed the delivery-face gap)'
-      : undefined
-  return { nonLoopbackPeers, warning }
-}
-
 /** The shortest node-card lifetime `apply()` accepts: the card is re-signed every TTL/4, so this keeps that at 25ms or more. */
 export const CARD_TTL_MIN_MS = 100
 /** The longest delay a Node timer keeps: 2^31 - 1 ms. A longer one is cut to 1 ms (TimeoutOverflowWarning). */
@@ -406,14 +374,10 @@ export function apply(ctx: Context, bootConfig: Config): void {
       '- **Boundaries**: an unjoined session can still route out (initiator face) and report (`a2a_report`), but has no presence — it is invisible to peer discovery and cannot be routed to. Membership is visible; leaving removes you from peer discovery too. Team-scoped admission (`teamScope`) applies to joined session callers, never to the originating face.',
     ].join('\n'),
   })
-  // F4 slice: say the quiet part at boot instead of leaving the exposure to
-  // be discovered from a ledger full of unexplained steering.
   const teamWarning = originClaimTeamWarning(config.team)
   if (teamWarning !== undefined) logger.warn(teamWarning)
   let originClaimByPeer = normalizeOriginClaimByPeer(config.originClaimByPeer)
   for (const row of originClaimByPeer.ignored) logger.warn(originClaimByPeerWarning(row))
-  const exposure = directDeliveryExposure(config.peers, config.apiKey)
-  if (exposure.warning !== undefined) logger.warn(exposure.warning)
   // gh#9 control-face norm (docs/protocol/delivery-origin-auth.md §10): on a
   // host that runs agent sessions WITHOUT an apiKey, the loopback leniency
   // is a speed bump, not a gate — a session with a shell reaches every
@@ -448,6 +412,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     return timingSafeEqual(digestA, digestB)
   }
 
+  const peerDoor = new PeerDoor(config.peerPort ?? 0, config.peerHost ?? '0.0.0.0', logger, req => bringsDelegate(req) || bringsControlKey(req))
   // #317 link keys (src/link-keys.ts): a per-peer X-API-Key on the peer faces, never on the control routes.
   const linkKeyMap = normalizeLinkKeys(config.linkKeys)
   /**
@@ -455,7 +420,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
    * from a host whose OriginClaim verifies here BOUND to this very request (audience-bound v2 — never a v1
    * envelope replayed onto another path; a POST also body-bound, Sig3), and only the key configured for that
    * signer's own origin (review of #318 R1, R3). A leaked link key cannot act without that peer's node key.
-   * An empty apiKey keeps the open posture.
+   * An empty apiKey asks for none: these faces then answer the hosts this one knows ({@link knownHost}).
    * @param req - the inbound peer request.
    * @param rawBody - the request body, for a POST.
    */
@@ -470,14 +435,14 @@ export function apply(ctx: Context, bootConfig: Config): void {
     return expected !== undefined && secretEqual(presented, expected)
   }
   /** #838 A: the address the web server bound, learned when the doctor face registers. */
-  let webBoundHost: '127.0.0.1' | '0.0.0.0' | undefined
+  let webBoundHost: string | undefined
   /** #838 A: this host's own effective network view and offline checks; no peer call, no credential. */
   function netDoctorReport(): Record<string, unknown> {
     const patchPath = join(home, 'cordis.patch.yml')
     const running = { peers: config.peers, originClaimUrl: config.originClaimUrl ?? '', originClaimAudiences: config.originClaimAudiences ?? [], originClaimByPeer: config.originClaimByPeer ?? {}, originClaimPinnedKeys: config.originClaimPinnedKeys === true }
     const view = effectiveNetView({ running, defaults: NET_KEY_DEFAULTS, home: readHomeBlock(takesFrom(patchPath)) })
     const unadmitted = verifiedUnadmitted.list()
-    return { ...view, pairing: pairingInventory({ peers: config.peers, originClaimByPeer: config.originClaimByPeer ?? {}, originClaimAudiences: config.originClaimAudiences ?? [], cards: [...cardCache.entries()].map(([url, entry]) => ({ url, card: entry.card, ...(entry.missAt !== undefined ? { miss: true } : {}) })), ownPublicKey: encodePublicKey(createPublicKey(nodePrivateKey)) }), pairedHosts: pairedHostsSummary(pairedPeersBook.list()), verifiedUnadmitted: unadmitted, pairedPinVerifiedInbound: pairedPinCounts.verified, pairedPinKeyConflict: pairedPinCounts.keyConflict, pairedPinRevokedRefused: pairedPinCounts.revokedRefused, findings: localFindings({ running, announce: config.announce === true, boundHost: webBoundHost, claimRejects: claimRejectsRecent, boundMisses: openMisses(), verifiedUnadmitted: unadmitted, pairedPinKeyConflict: pairedPinCounts.keyConflict }),
+    return { ...view, pairing: pairingInventory({ peers: config.peers, originClaimByPeer: config.originClaimByPeer ?? {}, originClaimAudiences: config.originClaimAudiences ?? [], cards: [...cardCache.entries()].map(([url, entry]) => ({ url, card: entry.card, ...(entry.missAt !== undefined ? { miss: true } : {}) })), ownPublicKey: encodePublicKey(createPublicKey(nodePrivateKey)) }), pairedHosts: pairedHostsSummary(pairedPeersBook.list()), verifiedUnadmitted: unadmitted, pairedPinVerifiedInbound: pairedPinCounts.verified, pairedPinKeyConflict: pairedPinCounts.keyConflict, pairedPinRevokedRefused: pairedPinCounts.revokedRefused, findings: localFindings({ running, announce: config.announce === true, boundHost: webBoundHost, peerDoor: peerDoor.report(), addressShut: ownAddressShut, claimRejects: claimRejectsRecent, boundMisses: openMisses(), verifiedUnadmitted: unadmitted, pairedPinKeyConflict: pairedPinCounts.keyConflict }),
       // #838 T1: a read-only fragment for what this host found about itself; never run here, never fed the peers' reject rows.
       ...((fix => fix === undefined ? {} : { suggestion: fix })(suggestFixes({ running, boundMisses: openMisses(), hostId: `${config.team}@${ownCanvasFingerprint}` }))) }
   }
@@ -546,6 +511,9 @@ export function apply(ctx: Context, bootConfig: Config): void {
       }
       if (response.status === 429) return { status: 'rate-limited', peer }
       if (route !== undefined) return { ...relayedCheckOutcome(response.status), peer }
+      const shut = shutBy(url, response.status, response.headers?.get('location'))
+      if (shut.moved !== undefined) return { status: 'refused', peer, httpStatus: response.status, note: `This address leads on to ${shut.moved}. Put that one in this host's peers in its place.` }
+      if (isLoginAnswer(shut)) return { status: 'refused', peer, httpStatus: response.status, note: 'This is not the peer\'s A2A answering: something in front of it, as a login in front of its DSH, turns this host away. Its owner gives A2A a port of its own there (peerPort).' }
       return { status: 'refused', peer, httpStatus: response.status, note: 'A refusal never says why. It means the peer does not accept us as a verified peer on this face: our key, our declared URL, our entry in its peers, or our signature. Read the peer host\'s own doctor for the reason.' }
     } catch (error) { return { status: 'unreachable', peer, error: error instanceof Error ? error.message : String(error) } }
   }
@@ -584,6 +552,9 @@ export function apply(ctx: Context, bootConfig: Config): void {
    * @returns whether the caller is trusted without a key.
    */
   function controlTrustedWithoutKey(req: IncomingMessage): boolean {
+    // At the own port nobody is trusted for where the request comes from: a tunnel may end on this machine. What counts is the
+    // owner's delegate.
+    if (cameByPeerDoor(req)) return delegateAlone(req)?.ok === true
     // gh#7 N1 (V1): header-only trust is NOT authentication — Sec-Fetch-Site
     // and Origin are attacker-written bytes. Without a key, only a loopback
     // socket is trusted (the local GUI and operator CLIs); a cross-site
@@ -640,11 +611,12 @@ export function apply(ctx: Context, bootConfig: Config): void {
    * @returns whether the request may drive the control routes.
    */
   function controlAuthorized(req: IncomingMessage): boolean {
-    if (config.apiKey !== '') {
-      const presented = String(req.headers['x-api-key'] ?? new URL(req.url ?? '/', 'http://x').searchParams.get('api_key') ?? '')
-      return secretEqual(presented, config.apiKey) || controlTrustedBrowserOwner(req)
-    }
-    return controlTrustedWithoutKey(req) || controlTrustedBrowserOwner(req)
+    return (config.apiKey !== '' ? bringsControlKey(req) : controlTrustedWithoutKey(req)) || controlTrustedBrowserOwner(req)
+  }
+
+  /** Whether a request presents this host's control key; without one set, none does. */
+  function bringsControlKey(req: IncomingMessage): boolean {
+    return config.apiKey !== '' && secretEqual(String(req.headers['x-api-key'] ?? new URL(req.url ?? '/', 'http://x').searchParams.get('api_key') ?? ''), config.apiKey)
   }
 
   /**
@@ -671,19 +643,43 @@ export function apply(ctx: Context, bootConfig: Config): void {
    */
   function controlRoute(handler: (req: IncomingMessage, res: ServerResponse) => void): (req: IncomingMessage, res: ServerResponse) => void {
     return (req: IncomingMessage, res: ServerResponse): void => {
+      const refuse = (why: { readonly status: number; readonly code: string }): void => {
+        res.writeHead(why.status, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ ...why, next: controlRefusalNext(why.code as ControlRefusalCode) }))
+      }
+      const alone = cameByPeerDoor(req) ? delegateAlone(req) : undefined
+      if (alone?.ok === false) { refuse(alone); return }
       const scoped = scopedOwnerControl(req)
       if (scoped === false) {
         keepControlRefusal(req, 403, 'owner-delegate-scope')
-        res.writeHead(403, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify({ ...scopeRefusal, next: controlRefusalNext('owner-delegate-scope') }))
+        refuse(scopeRefusal)
         return
       }
       if (scoped !== true && !controlAuthorized(req)) {
         rejectControl(req, res)
         return
       }
+      if (alone !== undefined && req.method !== 'GET' && req.method !== 'HEAD') {
+        // Kept with the answer: many a face refuses with a 200 and `ok: false`.
+        const end = res.end.bind(res) as (...args: unknown[]) => ServerResponse
+        res.end = ((...args: unknown[]) => {
+          const refused = ((): boolean => { try { return (JSON.parse(String(args[0])) as { ok?: unknown } | null)?.ok === false } catch { return false } })()
+          if (res.statusCode < 400 && !refused) keepDelegateUse(req, alone)
+          return end(...args)
+        }) as typeof res.end
+      }
       handler(req, res)
     }
+  }
+
+  /**
+   * A control address a command-line identity asks of its home (`forOtherHosts` in peer-door.ts). At the own port the
+   * request mostly comes without the control's trust, and then the handler takes only what the identity's own key signed.
+   * @param handler - `trusted` says whether the caller may drive the control routes.
+   */
+  function clientRoute(handler: (req: IncomingMessage, res: ServerResponse, trusted: boolean) => void): (req: IncomingMessage, res: ServerResponse) => void {
+    const guarded = controlRoute((req, res) => { handler(req, res, true) })
+    return (req, res) => { if (cameByPeerDoor(req) && !controlAuthorized(req)) handler(req, res, false); else guarded(req, res) }
   }
 
   /**
@@ -785,7 +781,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
   function whenWebServerSettled(use: (webServer: WebServer) => void, onAbsent?: () => void): void {
     const read = (): void => {
       const webServer = ctx.get('webServer')
-      if (webServer !== undefined) use(webServer)
+      if (webServer !== undefined) use(peerDoor.beside(webServer))
       else onAbsent?.()
     }
     const settled = ctx.get('loader')?.await()
@@ -960,18 +956,10 @@ export function apply(ctx: Context, bootConfig: Config): void {
     if (ownCardUrl === '') return
     if (signal?.aborted === true) return
     const at = ownCardUrl
-    const base = new URL(at)
-    base.pathname = `${base.pathname.replace(/\/+$/, '')}/.well-known/agent-card.json`
-    base.search = ''; base.hash = ''
     try {
-      // #1214 review: through the host's own door (fetchImpl), never the global fetch. A global call
-      // here is invisible to config.isolated, outlives disposal, and is counted by anything that
-      // stubs global fetch — tests/wire/apply.spec.ts counts every fetch a directory sweep makes.
-      const timeout = AbortSignal.timeout(5_000)
-      const response = await fetchImpl(base.toString(), { method: 'GET', headers: {}, signal: signal === undefined ? timeout : AbortSignal.any([signal, timeout]) })
-      if (!response.ok) { foreignCard = undefined; return }
-      const served = verifyCard(JSON.parse(await response.text()), Date.now())
-      if (!served.ok) { foreignCard = undefined; return }
+      const text = await cardServedAt(at, signal)
+      const served = text === undefined ? undefined : verifyCard(JSON.parse(text), Date.now())
+      if (served?.ok !== true) { foreignCard = undefined; return }
       const ours = encodePublicKey(createPublicKey(nodePrivateKey))
       foreignCard = served.card.publicKey === ours ? undefined : { at, message: originClaimForeignCard(at, served.card.session) }
     } catch {
@@ -980,6 +968,31 @@ export function apply(ctx: Context, bootConfig: Config): void {
       ownCardReadAt = Date.now()
     }
   }
+  /** What other hosts got at `ownCardUrl` when it was last read, if not a card. */
+  let ownAddressShut: AddressShut | undefined
+  /**
+   * Read the card another host gets at `at`, this host's own address. An answer that is none is kept: a login in front of
+   * DSH shows there, and nowhere else on this host. No answer at all says nothing: some networks do not lead a host back
+   * to itself.
+   * @returns the text; undefined when the answer was a refusal. Throws when there was no answer.
+   */
+  async function cardServedAt(at: string, signal?: AbortSignal): Promise<string | undefined> {
+    const base = new URL(at)
+    base.pathname = `${base.pathname.replace(/\/+$/, '')}/.well-known/agent-card.json`
+    base.search = ''; base.hash = ''
+    // #1214 review: through the host's own door (fetchImpl), never the global fetch. A global call
+    // here is invisible to config.isolated, outlives disposal, and is counted by anything that
+    // stubs global fetch — tests/wire/apply.spec.ts counts every fetch a directory sweep makes.
+    const timeout = AbortSignal.timeout(5_000)
+    const response = await fetchImpl(base.toString(), { method: 'GET', headers: {}, signal: signal === undefined ? timeout : AbortSignal.any([signal, timeout]) })
+    const text = await response.text()
+    const shut = response.ok ? undefined : { url: at, ...shutBy(base.toString(), response.status, response.headers?.get('location')) }
+    if (shut !== undefined && shut.status !== ownAddressShut?.status) logger.warn(`a2a: other hosts are turned away at ${at}, the address this host gives them (HTTP ${String(shut.status)}${shut.moved !== undefined ? `, leading on to ${shut.moved}` : isLoginAnswer(shut) ? ', as a login in front of DSH answers' : ''}); a2a-net doctor says what to do`)
+    ownAddressShut = shut
+    return response.ok ? text : undefined
+  }
+  /** Whether other hosts still get the card there: once a minute, and before the doctor reports. */
+  const readOwnAddress = async (): Promise<void> => { if (ownCardUrl !== '') await cardServedAt(ownCardUrl, AbortSignal.timeout(2_000)).catch(() => undefined) }
   /** Local card URLs this host recognizes when judging a specific peer (default + that peer's mapping only). */
   function ownClaimUrlsFor(peerUrl: string): string[] {
     return ownClaimUrlsForPeer(peerUrl, originClaimByPeer.rules, ownCardUrl)
@@ -1302,7 +1315,8 @@ export function apply(ctx: Context, bootConfig: Config): void {
    * @param text - the receipt text.
    */
   function tellAsker(row: TaskRecord, key: string, text: string): void {
-    const asker = row.sender?.face ?? row.sender?.id ?? ''
+    // A session is found by its own handle, also when it had not joined and wrote under the host's name.
+    const asker = (row.sender?.kind === 'host' ? row.sender.face : undefined) ?? row.sender?.id ?? ''
     if (sidebarSends.take(asker, text, row.team, true)) return
     const transportId = receiptTransportId(row.taskId, asker, text)
     const words = `[A2A direct] (task ${transportId}) 已验证来源 ${originOf(row.peer)} ${sanitizeFromClause(row.team)} (routed to ${asker}) sent:\n\n${text}`
@@ -2777,7 +2791,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
         nudgeEscalations:()=>nudgeObservations.snapshot(),
         sentFromPage: () => sidebarSends.of(''),
         ownerConsentWaiting: () => structuredConsent ? consentWaiting(consentGate.list().filter(record => deadConsent(record) === undefined), Date.now(), consentGate.loadError !== undefined) : undefined,
-        a2aDirPrivacy, ctx, config, logger, home, session, lanIp, PLUGIN_VERSION, controlRoute, controlTrustedWithoutKey, readJsonBody, peerFetch, peerStore, peerLinkState, originClaimHeaders, refreshRemoteRows, joinedSessions, exposureStore, cliDeposits, canvasStore, revokeCanvasMember, canvasMigrationState, canvasMemberForWrite, cliHomeForAdd, cliHomeOptions, layoutStore, taskLedger, idempotencyStore, inFlightRoutes, recentActivity, teamAuditRing, reportRing, sessionNodes, liveRoots, mountSessionNode, unloadedSessions, coldJoinedIds, asleepOf: id => { const known = asleepOf(id); return known?.since === undefined && asleepNow(id) ? { ...known, since: droppedAt.get(id) ?? bootStartedAt } : known }, awakeWhyOf: id => awakeWhy.get(id), openInPage: ids => { for (const id of ids) if (liveRoots.has(id)) openInPageAt.set(id, Date.now()) }, wakeGuard: () => wakeCoordinator.snapshot(), parkedFollowups: () => parkedFollowups.observe(queues()), ticketDirs: () => ticketDirRetirer?.state(), teamRolePrompt: () => { const metrics = teamRoleResolver?.metrics(); if (metrics === undefined) return undefined; const teamSessions: Array<{ readonly key: object; readonly events: IndexedEvents }> = []; for (const [id, agent] of liveRoots) if (superagentTeams?.ofSession(id) !== undefined) teamSessions.push({ key: agent, events: sessionEventsOf(agent) }); return { ...metrics, providerCache: providerCacheTracker.summarize(teamSessions) } }, superagentYgl: () => { if (superagentTeams === undefined) return undefined; const hasToolOn = (id: string, name: string): boolean => { try { const agent = ctx.get('agents')?.get(SessionId(id)) as RoleAgent | undefined; return agent?.ctx?.tools?.get(name, scopeKeyOf(agent.ctx)) !== undefined } catch { return false } }; return buildSuperagentYglState({ teams: superagentTeams.rows().flatMap(row => { const team = superagentTeams!.get(row.id); if (team === undefined) return []; const routerId = team.settings.router !== undefined && team.settings.router !== '' ? team.settings.router : null; const routerLoaded = routerId !== null && (liveRoots.has(routerId) || sessionNodes.has(routerId)); return [{ teamId: row.id === '' ? 'primary' : row.id, canvas: team.settings.canvas ?? null, routerSessionId: routerId, routerLoaded, routerPreset: routerId !== null ? (sessionPresetOf(routerId) ?? null) : null, routerRegisteredYglTools: routerId !== null ? YGL_WORK_TOOLS.filter(name => hasToolOn(routerId, name)) : [], routerExtraTools: team.settings.extraTools?.router ?? [], teamMcpServers: team.settings.mcp ?? [], teamMcpStatuses: team.mcp.status() }] }) }) }, id8, sessionLabelOf, sessionTeamOf, localSessionOfHandle, canvasTeamsOfSession, nodeMetadataOf, canvasTeamOf, archivedSessionFilter, syncJoinedFromDisk, pruneArchivedJoins, pruneCanvasMemberships, verifyOriginClaim, callerLinkedToThisHost, cachedCardFetch, authorizationView,
+        a2aDirPrivacy, ctx, config, logger, home, session, lanIp, PLUGIN_VERSION, controlRoute, clientRoute, peerDoor: () => peerDoor.report(), addressShut: () => ownAddressShut, controlTrustedWithoutKey, readJsonBody, peerFetch, peerStore, peerLinkState, originClaimHeaders, refreshRemoteRows, joinedSessions, exposureStore, cliDeposits, canvasStore, revokeCanvasMember, canvasMigrationState, canvasMemberForWrite, cliHomeForAdd, cliHomeOptions, layoutStore, taskLedger, idempotencyStore, inFlightRoutes, recentActivity, teamAuditRing, reportRing, sessionNodes, liveRoots, mountSessionNode, unloadedSessions, coldJoinedIds, asleepOf: id => { const known = asleepOf(id); return known?.since === undefined && asleepNow(id) ? { ...known, since: droppedAt.get(id) ?? bootStartedAt } : known }, awakeWhyOf: id => awakeWhy.get(id), openInPage: ids => { for (const id of ids) if (liveRoots.has(id)) openInPageAt.set(id, Date.now()) }, wakeGuard: () => wakeCoordinator.snapshot(), parkedFollowups: () => parkedFollowups.observe(queues()), ticketDirs: () => ticketDirRetirer?.state(), teamRolePrompt: () => { const metrics = teamRoleResolver?.metrics(); if (metrics === undefined) return undefined; const teamSessions: Array<{ readonly key: object; readonly events: IndexedEvents }> = []; for (const [id, agent] of liveRoots) if (superagentTeams?.ofSession(id) !== undefined) teamSessions.push({ key: agent, events: sessionEventsOf(agent) }); return { ...metrics, providerCache: providerCacheTracker.summarize(teamSessions) } }, superagentYgl: () => { if (superagentTeams === undefined) return undefined; const hasToolOn = (id: string, name: string): boolean => { try { const agent = ctx.get('agents')?.get(SessionId(id)) as RoleAgent | undefined; return agent?.ctx?.tools?.get(name, scopeKeyOf(agent.ctx)) !== undefined } catch { return false } }; return buildSuperagentYglState({ teams: superagentTeams.rows().flatMap(row => { const team = superagentTeams!.get(row.id); if (team === undefined) return []; const routerId = team.settings.router !== undefined && team.settings.router !== '' ? team.settings.router : null; const routerLoaded = routerId !== null && (liveRoots.has(routerId) || sessionNodes.has(routerId)); return [{ teamId: row.id === '' ? 'primary' : row.id, canvas: team.settings.canvas ?? null, routerSessionId: routerId, routerLoaded, routerPreset: routerId !== null ? (sessionPresetOf(routerId) ?? null) : null, routerRegisteredYglTools: routerId !== null ? YGL_WORK_TOOLS.filter(name => hasToolOn(routerId, name)) : [], routerExtraTools: team.settings.extraTools?.router ?? [], teamMcpServers: team.settings.mcp ?? [], teamMcpStatuses: team.mcp.status() }] }) }) }, id8, sessionLabelOf, sessionTeamOf, localSessionOfHandle, canvasTeamsOfSession, nodeMetadataOf, canvasTeamOf, archivedSessionFilter, syncJoinedFromDisk, pruneArchivedJoins, pruneCanvasMemberships, verifyOriginClaim, callerLinkedToThisHost, cachedCardFetch, authorizationView,
         indexUrl: import.meta.url, enforceRefused,
         teamCanvasRefusal: (canvas: string, member: string) => superagentTeams?.canvasMemberRefusal(canvas, member, sessionPresetOf),
         sessionPresetOf, memberAccepting: memberAcceptState,
@@ -2888,7 +2902,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
       // else the web server's own address.
       const bound = (webServer as { host?: '127.0.0.1' | '0.0.0.0' }).host
       const urlOverride = config.originClaimUrl ?? ''
-      ownCardUrlDefault = `http://${bound === '0.0.0.0' && lanIp !== '' ? lanIp : '127.0.0.1'}:${String((webServer as { port: number }).port)}`
+      ownCardUrlDefault = peerDoor.url(lanIp) ?? `http://${bound === '0.0.0.0' && lanIp !== '' ? lanIp : '127.0.0.1'}:${String((webServer as { port: number }).port)}`
       ownCardUrl = urlOverride !== '' ? urlOverride : ownCardUrlDefault
       const cardCore = (): CardCore => ({
         name: config.agentName,
@@ -4529,11 +4543,29 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     claimRejectsRecent.unshift({ ...row, count: row.count + 1, lastAt: Date.now() })
     claimRejectsRecent.length = Math.min(claimRejectsRecent.length, 16)
   }
-  /** Our configured seeds anchor origin claims; mounted claims require exact mount matching. */
-  function configuredSeedCaller(callerUrl: string): boolean {
-    return config.peers.some(peer => {
-      try { return isRootOriginUrl(callerUrl) ? new URL(peer).origin === new URL(callerUrl).origin : sameMountedUrl(peer, callerUrl) } catch { return false }
-    })
+  /** Whether a claim signed for `callerUrl` speaks for the host listed at `peer`: a root URL for its origin, a mounted card for its exact URL (#189). */
+  const speaksFor = (callerUrl: string, peer: string): boolean => {
+    try { return isRootOriginUrl(callerUrl) ? new URL(peer).origin === new URL(callerUrl).origin : sameMountedUrl(peer, callerUrl) } catch { return false }
+  }
+  /** Our configured seeds anchor origin claims. */
+  const configuredSeedCaller = (callerUrl: string): boolean => config.peers.some(peer => speaksFor(callerUrl, peer))
+  /**
+   * Whether this host knows the host that signed: itself, one its owner listed, paired with or gave a key, or one whose
+   * session the owner confirmed on a canvas under this key. A signature that holds proves the key of the card at that address, and a card
+   * certifies only itself (docs/protocol/delivery-origin-auth.md §3). So whatever a host's name opens (words into a session,
+   * session logs, files) asks this first.
+   *
+   * A host is known by its address as the owner wrote it, else by its key, read from the cards at the listed addresses: it may
+   * be listed under another of its own. Those the listed hosts merely name on their cards are not known: nobody here chose them.
+   * One that is not known is kept with the refused claims, where the owner sees it.
+   */
+  async function knownHost(req: IncomingMessage, claim: Extract<OriginClaimVerdict, { ok: true }>): Promise<boolean> {
+    // Where an `apiKey` is set, whoever comes this far has brought a key of the owner's ({@link peerKeyAdmits}).
+    if (config.apiKey !== '' || claim.verifiedVia === 'paired-pin') return true
+    const key = claim.card.publicKey, listed = resolutionPeers()
+    if (key === encodePublicKey(createPublicKey(nodePrivateKey)) || listed.some(peer => speaksFor(claim.callerUrl, peer)) || confirmedOnCanvas(key)) return true
+    const ofKey = async (peer: string): Promise<true> => { if ((await cachedCardFetch(peer))?.publicKey === key) return true; throw new Error('another host') }
+    return await Promise.any(listed.map(ofKey)).catch(() => { noteClaimReject(req, 'unknown-host'); return false })
   }
   // #312: topology-only callbacks must never replace a full session/roster card cache entry.
   const signedDiscoveryPeers = new Map<string, { at: number; expiresAt: number; key: string; peers: readonly string[] }>()
@@ -4765,15 +4797,8 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     // served-fresh field, exactly the self-description trust class
     // N3/V5 abolished. Our operator's own config anchors; the card
     // shadow only corroborates.
-    // #189: a ROOT claim URL speaks for its origin; a path-prefixed one only for the exact peer URL we seeded (a mounted card).
-    if (callerCard !== undefined && ownCardUrl !== '') {
-      const callerOrigin = new URL(callerUrl).origin
-      const weSeedThem = config.peers.some(peer => {
-        try { return isRootOriginUrl(callerUrl) ? new URL(peer).origin === callerOrigin : sameMountedUrl(peer, callerUrl) } catch { return false }
-      })
-      // #787: only the default ownCardUrl and the claim URL mapped for THIS caller count as us.
-      if (weSeedThem && cardListsOwnClaim(callerCard.peers, ownClaimUrlsFor(callerUrl))) return true
-    }
+    // #787: only the default ownCardUrl and the claim URL mapped for THIS caller count as us.
+    if (callerCard !== undefined && ownCardUrl !== '' && configuredSeedCaller(callerUrl) && cardListsOwnClaim(callerCard.peers, ownClaimUrlsFor(callerUrl))) return true
     // #1477 C-min (3b-1b-ii): with pinned keys on, an active pairing the owner reviewed is the bilateral gesture basis 3
     // stands for (both owners confirmed it, each on their own side), read from THIS host's book: the same team, the same
     // key and a confirmed address. A revoked or unreviewed pairing never links; with the switch off nothing changes.
@@ -4890,7 +4915,11 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
    * compatibility basis) is never a link here.
    */
   function intakeHostLinked(origin: string, key: string): boolean {
-    if (seededBothWays(origin, key) || relayPairedAs(origin, key)) return true
+    return seededBothWays(origin, key) || relayPairedAs(origin, key) || confirmedOnCanvas(key)
+  }
+
+  /** The owner confirmed a session of the host with this key on a canvas here. */
+  function confirmedOnCanvas(key: string): boolean {
     const ownKey = encodePublicKey(createPublicKey(nodePrivateKey))
     return canvasStore.list().some(name => canvasStore.remoteMembersOf(name).some(ref => splitQualifiedMember(ref) !== undefined && canvasStore.ownerKeyOf(ref) === key && memberProvenance(ref, key, ownKey) === 'confirmed-remote'))
   }
@@ -5145,7 +5174,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       },
       id8,
       diagnoseCanvas: (team, reason, caller) => diagnoseCanvas(team, reason, caller),
-      callerLinkedToThisHost, get ownCardUrl() { return ownCardUrl },
+      callerLinkedToThisHost, knownHost, get ownCardUrl() { return ownCardUrl },
       recordActivity,
       bumpLegacyInbound: (req, caller) => {
         legacyInboundCount += 1; windowMeasure.note('legacy')
@@ -5406,11 +5435,12 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       list: (): readonly string[] => { syncJoinedFromDisk(); return joinedSessions.list() },
     }
     armedRelease = registerUserSessionFaces(webServer, { ctx, transcriptCache, awaken, wake: wakeForHandover, memberAccept: { get: memberAcceptState, set: (id, accepting) => { memberAccept.set(id, accepting); for (const team of superagentTeams?.all() ?? []) team.pass() } }, releasePath: join(home, 'a2a', 'user-releases.json'), ownerDelegates, warn: message => logger.warn(message), controlRoute, readJsonBody, liveSessions: ownerFaceSeats, joinedSessions: ownerFaceJoined, archived: id => archivedSessionFilter()?.(id) === true, sessionLogRoots, scanSessionLogList, nameOf: agent => nodeMetadataOf(agent as Agent).name, teamOf: agent => sessionTeamOf(agent as Agent), asleepRow: id => { const asleep = asleepOf(id); return asleep?.since === undefined && !asleepNow(id) ? undefined : { name: asleep?.name, team: `${config.team}/${id8(id)}` } }, taint: id => markLineage(sessionNodes.get(id), 'relay'), ticketNotice: (id, text) => superagentTeams?.ofSession(id)?.proxyPromptNotice(id, text), prompted: (id, text) => { superagentTeams?.ofSession(id)?.notedProxyPrompt(id, text) }, roleOf: id => superagentTeams?.ofSession(id)?.roleOf(id) ?? (superagentTeams?.all().some(team => team.isObserver(id)) === true ? 'observer' : null) })
-    webBoundHost = (webServer as { host?: '127.0.0.1' | '0.0.0.0' }).host
+    webBoundHost = peerDoor.report()?.host ?? (webServer as { host?: '127.0.0.1' | '0.0.0.0' }).host
     registerNetDoctorFaces(webServer, {
       ctx, controlRoute, verifyOriginClaim, peerKeyAdmits, keyPrecheck: peerKeyPrecheck, peerConfigured: configuredSeedCaller,
       boundMisses: openMisses, pinnedCliHomes: () => canvasStore.pinnedCliHomes(),
       report: netDoctorReport,
+      readOwnAddress,
       linkCheck: (peer, opts) => linkCheckPeer(peer, opts),
       relayedCheck: (caller, relay) => {
         relayHopCounts.checks += 1
@@ -5515,7 +5545,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       privateKey: nodePrivateKey, audiences: () => [ownCardUrl, ...config.originClaimAudiences ?? []],
       fetch: peerFetch, counts: relayForwardCounts, resultCounts: relayResultForwardCounts, logger,
     })
-    registerFileFaces(webServer, { ctx, config, blobStore, ownOrigin: () => originOf(ownCardUrl), canvasStore, verifyOriginClaim, peerKeyAdmits, controlRoute, recordActivity })
+    registerFileFaces(webServer, { ctx, config, blobStore, ownOrigin: () => originOf(ownCardUrl), canvasStore, verifyOriginClaim, knownHost, peerKeyAdmits, controlRoute, recordActivity })
   })
 
   /**
@@ -5532,7 +5562,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     if (!outcome.ok) {
       // gh#193: a fetch the isolation switch refused says nothing about the
       // peer — scoring it would evict learned peers and rewrite peers.json.
-      if (!config.isolated) peerStore.noteFailure(peer)
+      if (!config.isolated) peerStore.noteFailure(peer, outcome.stage === 'unreachable' ? outcome.shut : undefined)
       return undefined
     }
     // A self-referral learned from a peer's card (the peer lists this node's
@@ -5635,7 +5665,6 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       seatCwds,
       signPeerStatus: (team, member, query, status) => signPeerStatus(team, member, query, status, nodePrivateKey),
       canvasLabel: name => canvasStore.labelOf(name),
-      ownerDelegatesPath: join(home, 'a2a', 'owner-delegates.json'),
       sidebarSends,
       ctx, config, superagentHost, superagentTeams, controlRoute, readJsonBody, recordActivity, routeTrunk,
       sessionNodes, awaken, sessionPresetOf, sessionTeamOf, joinedSessions, archivedSessionFilter, verifyOriginClaim, fetchPeerCard, peerStore, cardCache,
@@ -5643,9 +5672,13 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       linkRequester: (canvas: string, handle: string, home: unknown) => linkRootRequester({ store: canvasStore, deposited: h => cliDeposits.directoryRows().some(row => row.team === h), pinHome: cliHomeForAdd }, canvas, handle, home),
     })
   })
+  whenWebServerSettled(webServer => registerOwnerDelegateFaces(webServer, { ctx, controlRoute, readJsonBody, ownerDelegatesPath: join(home, 'a2a', 'owner-delegates.json') }))
   whenWebServerSettled(webServer=>registerRequestRecoveryFace(webServer,{ctx,controlRoute,readJsonBody,recovery:requestRecovery}))
   { const root = ownPackageRoot(fileURLToPath(import.meta.url)); if (root !== undefined) { const ops = new NodeOps({ root, dir: join(home, 'a2a', 'node-ops'), hostPackageDrift: readHostPackageDrift, sessionLogHealth: readSessionLogHealthReading, orphanSubprocess: readOrphanSubprocess }); whenWebServerSettled(webServer => registerNodeOpsFace(webServer, { ctx, controlRoute, readJsonBody, ops })) } }
   whenWebServerSettled(webServer=>registerReceiptCapacityFace(webServer,{ctx,controlRoute,readJsonBody:readJsonBody as never,ledger:taskLedger,logger}))
+  // Last: every face is registered by then.
+  whenWebServerSettled(() => { ctx.effect(() => peerDoor.open(), 'a2a: own port for other hosts') })
+  if (config.announce) ctx.timer.interval(() => { void readOwnAddress() }, 60_000)
   const cardCacheInFlight = new Map<string, Promise<A2aPeerCard | undefined>>()
   // #114 S6: the change hooks and the boot observation start only once every
   // record admission reads exists (the peer-org basis reads cardCache above).
@@ -6104,10 +6137,18 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
 const routeVerdict = (team: string, failures: readonly string[], candidateCount: number): { ok: false; error: string; code: number; next?: string } => {
     const ambiguous = failures.find(failure => failure.startsWith('ambiguous: '))
     if (candidateCount === 0 && ambiguous !== undefined) return { ok: false, error: ambiguous, code: -32004, next: ambiguousCanvasNext(team) }
+    // A login in front of a host's DSH shuts out the other hosts as well, and what is behind it does not show from outside.
+    const behindLogin = peerStore.list().filter(url => isLoginAnswer(peerStore.lastContactShut(url)))
+    const own = ownAddressShut
+    const logins = [
+      ...(own !== undefined && (own.moved !== undefined || isLoginAnswer(own)) ? [`this host is cut off: ${own.moved !== undefined ? `the address it gives the other hosts, ${own.url}, leads on to ${own.moved}` : `a login in front of its DSH turns the other hosts away at ${own.url}`}, so they cannot check what it signs; tell the human (a2a-net doctor says what to do)`] : []),
+      ...peerStore.list().flatMap(url => { const moved = peerStore.lastContactShut(url)?.moved; return moved === undefined ? [] : [`${url} leads on to ${moved}; tell the human (that address belongs in this host's peers in its place)`] }),
+      ...(behindLogin.length > 0 ? [`a login turns this host away at ${behindLogin.join(', ')}, so nothing gets through to there; tell the human (its owner gives A2A a port of its own, peerPort)`] : []),
+    ]
     if (candidateCount > 0) {
       return {
         ok: false,
-        error: `team "${team}" failed on every candidate: ${failures.join('; ')} — enumerate live alternatives with a2a_teams instead of retrying unchanged`,
+        error: [`team "${team}" failed on every candidate: ${failures.join('; ')}`, ...logins, 'enumerate live alternatives with a2a_teams instead of retrying unchanged'].join(' — '),
         code: -32004,
       }
     }
@@ -6129,6 +6170,7 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
     const lines = [
       `team "${team}" is not published by any configured peer${remote.length > 0 ? ` (unresolved delegations: ${remote.join('; ')})` : ''}`,
       ...failures.filter(entry => entry.startsWith('local: ')).map(entry => `local reason: ${entry.slice('local: '.length)}`),
+      ...logins,
       near.length > 0 ? `nearby advertised teams: ${near.join(', ')}` : undefined,
       'next: enumerate live alternatives with a2a_teams; do not retry unchanged; joining is the target session\'s own gesture (its sidebar) — relay that request to the human',
     ].filter((line): line is string => line !== undefined)
@@ -6578,11 +6620,12 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
       // #114 S3: the outbound row records who really sent it instead of
       // every row reading as "home". A session is always its own node team
       // (<zone>/<id8>) — joined or not, initiator or not — so one seat keeps
-      // one bucket. An agent-less call is the host process itself; the label
-      // it went out under (pageFaceFor) is kept apart as `face`, so a human's
+      // one bucket; one that has not joined goes out under the host's own name
+      // and is answered there. An agent-less call is the host process itself.
+      // The name it went out under is kept apart as `face`, so a human's
       // workbench gesture never lands in that session's seat.
       let sender: Sender = agent !== undefined
-        ? { kind: 'session', id: sessionTeamOf(agent) }
+        ? { kind: 'session', id: sessionTeamOf(agent), ...(callerSession === config.team ? { face: callerSession } : {}) }
         : { kind: 'host', id: session, ...(callerSession !== undefined && callerSession !== session ? { face: callerSession } : {}) }
       const fetch = memoizedCardFetch()
       // The task id is born at the caller (idempotency key semantics): both

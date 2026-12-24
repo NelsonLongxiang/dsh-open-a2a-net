@@ -99,11 +99,10 @@ export const ALLOWED_BINDINGS: readonly Allowed[] = [
   { file: 'src/index.ts', startsWith: 'let originClaimByPeer = normalizeOriginClaimByPeer(config.originClaimByPeer)', count: 1, reason: 'a derived map rebuilt by the hot-reload handler whenever originClaimByPeer changes' },
   { file: 'src/index.ts', startsWith: 'originClaimByPeer = normalizeOriginClaimByPeer(config.originClaimByPeer)', count: 1, reason: 'the hot-reload handler itself rebuilding the derived map from the new snapshot' },
   { file: 'src/index.ts', startsWith: "if (diff.changed.includes('originClaimUrl') && ownCardUrl !== '') ownCardUrl = config.originClaimUrl", count: 1, reason: 'the hot-reload handler itself recomputing ownCardUrl from the new snapshot' },
-  { file: 'src/index.ts', startsWith: 'const exposure = directDeliveryExposure(config.peers, config.apiKey)', count: 1, reason: 'only feeds one boot-time warning line; nothing else reads it (a peer added later does not repeat the warning)' },
   { file: 'src/index.ts', startsWith: 'const running = { peers: config.peers,', count: 1, reason: 'built per call inside netDoctorReport, then dropped' },
   { file: 'src/index.ts', startsWith: "const peerStore = new PeerStore(config.peers,", count: 1, reason: 'the seeds the store starts with; the hot-reload handler calls peerStore.setSeeds on every peers change' },
   { file: 'src/index.ts', startsWith: "const urlOverride = config.originClaimUrl ?? ''", count: 1, reason: 'computes the boot value of ownCardUrl once; the hot-reload handler recomputes ownCardUrl when originClaimUrl changes' },
-  { file: 'src/index.ts', startsWith: 'const weSeedThem = config.peers.some(', count: 2, reason: 'a boolean computed per call from the current peers' },
+  { file: 'src/index.ts', startsWith: 'const weSeedThem = config.peers.some(', count: 1, reason: 'a boolean computed per call from the current peers' },
   { file: 'src/index.ts', startsWith: 'const peerUrl = config.peers.find(sameOrigin) ?? origin', count: 1, reason: 'computed per call inside intakeHostLinked' },
 ]
 
