@@ -320,7 +320,7 @@ DSH 只听本机回环地址。前面加一层带密码的代理（开了局域�
 | `GET`/`POST /__dsh_a2a/owner-delegates` | 控制 API 的 user 范畴：属主代理凭证。GET 列出（不含令牌）。POST `{ action: 'issue', name, days }` 签发一个并只返回一次令牌（仅浏览器属主）；`{ action: 'revoke', id }` 吊销（浏览器属主或代理本身）。有效代理凭证放在 `X-DSH-Owner-Delegate` 头里、与控制密钥同发，可在决策卡、规则等只归属主的操作上代替浏览器属主；每次使用追加到 `a2a/owner-delegates-audit.jsonl`。#933：GET 另列出待处理的终端配对（不含密钥与令牌）；POST `{ action: 'pair-approve' | 'pair-deny', id }` 允许或拒绝一个配对（仅浏览器属主，属主代理不可代行），允许只作标记，代理凭证在终端凭密钥领取时才签发，令牌只交一次；允许后未领取（过期或节点重启）不留任何凭证。 |
 | `POST /__dsh_a2a/owner-delegates/pair` | #933 终端配对（`user pair`）：`{ action: 'start', name, days }` 返回短码、轮询密钥与 10 分钟有效期；`{ action: 'poll', id, secret }` 返回 waiting / approved（此时签发，只此一次带令牌）/ retry（签发失败，配对仍为已允许）/ denied / expired / not-found（未知 id 与错误密钥同答）。不经控制路由、不需凭证；限制为同时待处理至多 3 个、按来源地址限频、属主核对短码后在工作台允许。回复不缓存。 |
 | `GET /__dsh_a2a/user/sessions` | #951 S1，user 范畴的会话列表：本节点在线与已加入的会话，含 joined、live、archived、角色、状态与排队条数（`?team=` 只留一个画布团队）。需要控制密钥加上属主（`X-DSH-Owner-Delegate` 里的代理凭证，或浏览器登录）：只有密钥为 401，代理凭证无效为 403。回答前先写一行审计；审计写不进去为 503。 |
-| `GET /__dsh_a2a/user/session` | #951 S1：读一页会话转录，`?id=&before=&limit=&chars=`（条目带序号；`before` 向前翻页，`stale` 表示日志在游标下变过；`chars` 至多 4000）。属主证明与审计同列表。 |
+| `GET /__dsh_a2a/user/session` | #951 S1：读一页会话转录，`?id=&before=&limit=&chars=&lines=`（条目带序号；`before` 向前翻页，`stale` 表示日志在游标下变过；`chars` 至多 4000；带 `lines=keep` 时正文保留换行和缩进，这一页也写明 `lines: "keep"`，不带时每段正文压成一行）。属主证明与审计同列表。 |
 | `GET /__dsh_a2a/user/session/state` | 属主鉴权并审计的单席状态读取（`?id=`）。只返回可取得的运行状态、排队计数和来源种类计数，缺省字段表示未知。 |
 | `POST /__dsh_a2a/user/session/model` | 核验属主权限及在线、已加入目标后，返回 `501 no-model-api`。实际单席选模延期。 |
 | `POST /__dsh_a2a/user/member/accept` | #1472：属主认证后用 `{ id, action: "on" 或 "off" }` 修改本机 superagent 成员的持久接单状态，默认开启。 |

@@ -613,11 +613,12 @@ export function createInfoTools(deps: InfoToolsDeps) {
         // inbound log-face telemetry from its own supervisor; they pass.
         visibleTeams.add('log')
         const fetch = memoizedCardFetch()
-        const peerRows = await mapBounded(peerStore.list(), SWEEP_CONCURRENCY, async (url: string): Promise<{ url: string; score?: number } | undefined> => {
+        const serving = new Set(await mapBounded(peerStore.list(), SWEEP_CONCURRENCY, async (url: string) => {
           const card = await fetch(url)
-          return card !== undefined && cardServesJoined(card, joined, resolveLocal) ? { url, score: peerStore.score(url) } : undefined
-        })
-        const peers = peerRows.filter((row): row is { url: string; score?: number } => row !== undefined)
+          return card !== undefined && cardServesJoined(card, joined, resolveLocal) ? url : undefined
+        }))
+        // Reading the cards can show that two addresses are one host. The one given up is off the list now and has no score.
+        const peers = peerStore.list().filter(url => serving.has(url)).map(url => ({ url, score: peerStore.score(url) }))
         // S5 alignment: a remote session that shares a peer canvas with a joined session here is in the a2a_teams scope,
         // so its routing facts are too (the memoized fetch makes this a warm read).
         for (const { url } of peers) {

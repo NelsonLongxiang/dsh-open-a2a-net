@@ -57,6 +57,55 @@ function writeSessionLog(fileName: string, body: Buffer): string {
   return root
 }
 
+describe('a page with the line breaks of what was said', () => {
+  const texts = (...parts: string[]) => parts.map(text => ({ type: 'text', text }))
+  const asked = JSON.stringify({ type: 'user/message', time: 1, data: { content: texts('first:', '- x\n  - y') } })
+  const answer = JSON.stringify({ type: 'assistant/message', time: 2, data: { message: { content: texts('\r\n \n  | a | b |\r\n  |---|---|\r  | 1 |\t2 |\n', 'after it  \n') } } })
+  const kept = '  | a | b |\n  |---|---|\n  | 1 |\t2 |\n\nafter it', flat = '| a | b | |---|---| | 1 | 2 | after it'
+  const log = `${asked}\n${answer}\n`, packed = Buffer.concat([zstdCompressSync(`${asked}\n`), zstdCompressSync(`${answer}\n`)])
+  it.each([
+    ['the whole log', 'session.jsonl', Buffer.from(log), {}, {}],
+    ['the whole packed log', 'session.v4.jsonl.zstd', packed, {}, {}],
+    ['the tail of a large log', 'session.jsonl', Buffer.from(log), { tailDirectBytes: 16 }, {}],
+    ['the tail of a large packed log', 'session.v4.jsonl.zstd', packed, { tailDirectBytes: 16 }, {}],
+    ['the tail of a packed log in memory', 'session.v4.jsonl.zstd', packed, { tailDirectBytes: 16, readTail: readTranscriptTail }, {}],
+    ['the tail of a log that does not unpack whole', 'session.v4.jsonl.zstd', packed, { decodeFull: () => { throw Object.assign(new Error('Cannot create a Buffer larger than 8 bytes'), { code: 'ERR_BUFFER_TOO_LARGE' }) } }, {}],
+    ['the tail of a log that only its name calls packed', 'session.v4.jsonl.zstd', Buffer.from(log), { tailDirectBytes: 16 }, {}],
+    ['an older page', 'session.jsonl', Buffer.from(log), {}, { before: 2 }],
+  ] as const)('%s', (_what, file, body, on, page) => {
+    const root = writeSessionLog(file, body as Buffer), cache = new TranscriptCache()
+    const read = (more: object) => {
+      const got = readSessionPage({ roots: () => [root], cache, ...on }, ID, { limit: 5, entryCap: 200, ...page, ...more })
+      if (!got.ok) throw Error(got.error)
+      return got.entries.map(entry => entry.text)
+    }
+    // Asked for in turns: the two forms do not get into each other's way, whichever was read first.
+    for (let i = 0; i < 2; i += 1) {
+      expect(read({ lines: 'keep' })).toEqual(['first:\n- x\n  - y', kept])
+      expect(read({})).toEqual(['first: - x - y', flat])
+    }
+    expect(read({ lines: 'keep', entryCap: 12 })).toEqual(['first:\n- x\n ' + '…', '  | a | b |\n…'])
+  })
+
+  it('a text that begins with millions of empty lines', () => {
+    const root = writeSessionLog('session.jsonl', Buffer.from(`${userLine('\n'.repeat(4_000_000) + 'said\nat last')}\n`))
+    const read = (more: object) => { const got = readSessionPage({ roots: () => [root], cache: new TranscriptCache() }, ID, { limit: 1, ...more }); return got.ok ? got.entries.map(entry => entry.text) : got.error }
+    expect([read({ lines: 'keep' }), read({})]).toEqual([['said\nat last'], ['said at last']])
+  })
+
+  it('the window over a log that is too large to be read whole, and an older page in it', () => {
+    const root = writeSessionLog('session.jsonl', Buffer.alloc(0)), fd = openSync(join(root, 'b1', ID, 'session.jsonl'), 'w')
+    try { writeSync(fd, `\n${log}`, TRANSCRIPT_MAX_FILE_BYTES) } finally { closeSync(fd) }
+    const cache = new TranscriptCache()
+    const read = (more: object) => {
+      const got = readSessionPage({ roots: () => [root], cache }, ID, { limit: 5, ...more })
+      return got.ok ? got.entries.map(entry => entry.text) : got.error
+    }
+    expect([read({ lines: 'keep' }), read({}), read({ lines: 'keep', before: 1 }), read({ before: 1 })])
+      .toEqual([['first:\n- x\n  - y', kept], ['first: - x - y', flat], ['first:\n- x\n  - y'], ['first: - x - y']])
+  })
+})
+
 describe('#1014: bounded tail reading for large / long-trailing session logs', () => {
   it('reproduces ERR_BUFFER_TOO_LARGE on full decode, and returns truncated --limit 1 --chars 200 via reverse-tail decode', () => {
     // 5 older frames (~3 KB each = 15 KB) + 1 trailing frame with a 4 KB assistant reply (~19 KB total > 8 KB cap).
@@ -429,7 +478,7 @@ describe('#990: fd-based streaming zstd tail reads avoid full-file Buffer alloca
     const fillerFrame = zstdCompressSync(assistantLine('old-history-' + deterministicIncompressibleText(48 * 1024), 1) + '\n')
     expect(fillerFrame.length).toBeGreaterThan(45 * 1024)
     const repeatCount = Math.ceil((TRANSCRIPT_MAX_FILE_BYTES + 6 * 1024 * 1024) / fillerFrame.length)
-    const latestFrame = zstdCompressSync(assistantLine('LATEST_V4_990_TAIL_MARKER_' + 'z'.repeat(300), 999) + '\n')
+    const latestFrame = zstdCompressSync(assistantLine('LATEST_V4_990_TAIL_MARKER_\n' + 'z'.repeat(300), 999) + '\n')
 
     const fd = openSync(logPath, 'w')
     try {
@@ -479,6 +528,8 @@ describe('#990: fd-based streaming zstd tail reads avoid full-file Buffer alloca
     expect(pagedInWindow.tailOnly).toBe(true)
     expect(pagedInWindow.to).toBe(page.from)
     expect(pagedInWindow.entries).toHaveLength(2)
+    const kept = new TranscriptCache(), last = (more: object) => { const got = readSessionPage({ roots: () => [root], cache: kept, decodeFull }, ID, { limit: 1, ...more }); return got.ok ? got.entries[0]!.text.slice(0, 30) : got.error }
+    expect([last({ lines: 'keep' }), last({})]).toEqual(['LATEST_V4_990_TAIL_MARKER_\nzzz', 'LATEST_V4_990_TAIL_MARKER_ zzz'])
     expect(decodeFull).not.toHaveBeenCalled()
 
     const beyondStart = readSessionPage({ roots: () => [root], cache: new TranscriptCache(), decodeFull }, ID, { before: 0, limit: 2 })

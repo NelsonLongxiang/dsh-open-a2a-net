@@ -2567,9 +2567,11 @@ function listCapped(rows, cap, line) {
 }
 
 // #114 S3: a row's real sender rides the end of its line; rows from older
-// hosts (or inbound rows) carry none and print nothing extra. A host sender's
-// borrowed wire label (face) follows in parentheses. Control characters are
-// stripped — the ids come from the host's state face, not from this CLI.
+// hosts (or inbound rows) carry none and print nothing extra. The name it went
+// out under where that is another (face) follows in parentheses: the page's
+// work under a member's, a session's that had not joined under the host's.
+// Control characters are stripped — the ids come from the host's state face,
+// not from this CLI.
 function senderTail(row) {
   const s = row.sender
   if (s === null || typeof s !== 'object' || typeof s.kind !== 'string' || typeof s.id !== 'string') return ''

@@ -286,6 +286,12 @@ describe('sessions and read', () => {
     expect(wide.text.length).toBeGreaterThan(500)
     expect((await call('GET', `/__dsh_a2a/user/session?id=${LIVE}&limit=5&before=6`)).json.entries.find((e: { i: number }) => e.i === 3).text.length).toBe(501)
   })
+  it('read keeps the line breaks of the texts when asked to, and the page says so', async () => {
+    const said = '| a | b |\n|---|---|\n  - x', flat = '| a | b | |---|---| - x'
+    appendFileSync(join(dir, 'sessions', 'b1', LIVE, 'session.jsonl'), JSON.stringify({ type: 'user/message', time: 99, data: { content: [{ type: 'text', text: said }] } }) + '\n')
+    const newest = async (query: string) => { const page = (await call('GET', `/__dsh_a2a/user/session?id=${LIVE}&limit=1${query}`)).json; return [page.lines, page.entries[0].text] }
+    expect([await newest('&lines=keep'), await newest(''), await newest('&lines=1')]).toEqual([['keep', said], [undefined, flat], [undefined, flat]])
+  })
   it.each([['limit=0', 'limit'], ['limit=101', 'limit'], ['before=-1', 'before'], ['before=x', 'before'], ['chars=4001', 'chars'], ['chars=0', 'chars']])('read %s is a 400 and records a refused audit row', async (query, code) => {
     expect((await call('GET', `/__dsh_a2a/user/session?id=${LIVE}&${query}`)).status).toBe(400)
     expect(audit()).toEqual([expect.objectContaining({ action: 'read', target: LIVE, outcome: 'refused', code })])

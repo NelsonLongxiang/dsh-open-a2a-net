@@ -227,6 +227,18 @@ describe('S5 information-plane scoping (teamScope)', () => {
     await open.fiber.dispose()
   })
 
+  it('a2a_status scoped: a host that shows up under a second address is one row, at the first look too', async () => {
+    stubFleet({ 'http://peer-a': wireCards['http://peer-a']!, 'http://other-name': wireCards['http://peer-a']! })
+    const home = tmpHome()
+    declareScope(home)
+    writeFileSync(join(home, 'a2a', 'peers.json'), JSON.stringify({ peers: [{ url: 'http://other-name', score: 0, seed: false }] }))
+    const ctx = await mount({ teamScope: true, dshHome: home, peers: ['http://peer-a'] })
+    for (const look of ['the first look', 'the second']) {
+      expect((await ctx.tools.get('a2a_status')!.execute({}, runContext()) as { peers: unknown[] }).peers, look).toStrictEqual([{ url: 'http://peer-a', score: expect.any(Number) }])
+    }
+    await ctx.fiber.dispose()
+  })
+
   it('a2a_probe scoped sweeps serving peers only; the open plane probes the fleet', async () => {
     stubFleet()
     const home = tmpHome()
