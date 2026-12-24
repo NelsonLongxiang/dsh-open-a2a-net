@@ -156,6 +156,23 @@ describe('gh#141 cross-host receipts leave no unpayable rows (settlementAuth enf
   }, 60_000)
 
   // Scope-off: Settlement assertions have no operator team memberships.
+  it('a session that sends a message or a file to another host is told that it was sent: DSH takes the answers of both tools', async () => {
+    const { A, B } = await pair()
+    try {
+      silent(B)
+      const agent = A.agents.agent as any, cwd = join(A.home, 'ws')
+      mkdirSync(cwd); writeFileSync(join(cwd, 'count.txt'), 'three boxes'); agent.session.header = { cwd }
+      // The whole way of a model's call, with the host's own look at the answer.
+      const call = async (name: string, args: object): Promise<[boolean, string]> => {
+        const out = await (A.ctx.tools as any).execute({ callId: `call-${name}`, name, arguments: args, agent, signal: new AbortController().signal })
+        return [out.isError === true, out.content.map((part: { text?: string }) => part.text).join('\n')]
+      }
+      expect(await call('a2a_route', { team: 'dsh/bbbbbbbb', message: 'count the boxes', async: true })).toEqual([false, expect.stringContaining('Delivered to dsh/bbbbbbbb')])
+      expect(await call('a2a_file_send', { team: 'dsh/bbbbbbbb', paths: ['count.txt'] })).toEqual([false, expect.stringContaining('Sent 1 file(s) to dsh/bbbbbbbb')])
+      expect(((await state(B)).tasks ?? []).map((row: any) => row.brief)).toEqual([expect.stringContaining('name=count.txt'), 'count the boxes'])
+    } finally { await A.dispose(); await B.dispose() }
+  }, 60_000)
+
   it('the wire answers a receipt delivery receipt:"none" and books no inbound row for it', async () => {
     const { A, B } = await pair()
     try {

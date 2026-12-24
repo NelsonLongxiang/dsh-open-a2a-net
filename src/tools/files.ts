@@ -37,7 +37,7 @@ import type { Config } from '../index.ts'
 import { BLOB_FILE_MAX, BLOB_TASK_RE, formatFileRef, formatLocalFileRef, parseFileRef, parseLocalFileRef, sanitizeBlobName, type BlobGrant, type BlobStore } from '../blob-store.ts'
 import { splitTeamRef } from '../canvas-member.ts'
 import { fileRefusalNext, grantAdmits, grantView } from '../faces/files.ts'
-import { LOCAL_ROUTE } from '../node-self.ts'
+import { routeAnswer } from '../node-self.ts'
 import { originOf, type OriginClaimTarget } from '../origin-claim.ts'
 import { normalizeLinkKeys, outboundKeyFor } from '../link-keys.ts'
 import type { DescriptionAlias } from '../superagent/host/tool-manifest.ts'
@@ -243,13 +243,13 @@ export function createFileTools(d: FileToolsDeps): { registerFileSend: () => voi
         }
         const message = [...(note !== '' ? [note] : []), ...refs].join('\n')
         // The route's own trunk: admission, ledger and receipts are a2a_route's (the join gate already ran above).
-        const { [LOCAL_ROUTE]: local, ...routed } = await d.routeTrunk({ team, message, async: true }, agent, exec.signal) as Record<string, JsonValue> & { [LOCAL_ROUTE]?: true }
+        const { local, result: routed } = routeAnswer(await d.routeTrunk({ team, message, async: true }, agent, exec.signal))
         if (routed.ok !== true) {
           // A local-route refusal is host-deterministic: nothing left this host, so nothing was delivered.
           // #854 review B1: the trunk also marks an UNKNOWN acceptance as local (the reference may already sit in a local
           // session's queue). Only a refusal that proves nothing left this host rolls back; an unknown outcome stays live.
           const routedNext = typeof routed.next === 'string' && routed.next.trim() !== '' ? routed.next : undefined
-          if (local === true && routed.acceptance !== 'unknown') {
+          if (local && routed.acceptance !== 'unknown') {
             const r = rollBackFresh()
             return { ...routed, ok: false, team, files: staged, grants: 'rolled-back', rolled_back: r.rolled, kept_pre_existing: r.kept, kept_concurrent: r.concurrent, ...(routedNext === undefined ? { next: 'fix the routing refusal above (grants were rolled back) and retry a2a_file_send' } : {}), peer_content: false }
           }
@@ -259,7 +259,7 @@ export function createFileTools(d: FileToolsDeps): { registerFileSend: () => voi
         }
         // The grants remember the task they went out in (unless the caller named one).
         if (taskId === undefined && typeof routed.task_id === 'string') for (const f of staged) blobStore.tagTask(f.sha256, team, by, routed.task_id)
-        return { ...routed, ok: true, team, files: staged, peer_content: local !== true }
+        return { ...routed, ok: true, team, files: staged, peer_content: !local }
         } finally {
           for (const sha of mine.keys()) {
             const k = genKey(sha, team, by); const e = stageGens.get(k)
