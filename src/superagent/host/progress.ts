@@ -9,6 +9,7 @@ import { ticketStage, type Ticket } from '../upstream/dsh-superagent/src/core/in
 import type { JsonRepositories } from './store.ts'
 import type { A2aSource } from './a2a-source.ts'
 import type { ReceiptSeat } from '../a2a-watch.ts'
+import { thrown } from '../../unattended.ts'
 
 /** The fastest a task gets a new step, and the fastest a step that changes only its summary goes out. */
 export const PROGRESS_MIN_MS = 60_000
@@ -120,7 +121,7 @@ export class ProgressReceipts {
       }
       this.prune()
       this.d.save(this.sent)
-    })().finally(() => { this.sending = false })
+    })().finally(() => { this.sending = false }).catch((error: unknown) => { this.d.logger.warn('superagent: progress not kept: %s', thrown(error)) })
   }
 
   /** Keeps the newest records of tasks whose ticket is still open, at most PROGRESS_RECORD_CAP. */

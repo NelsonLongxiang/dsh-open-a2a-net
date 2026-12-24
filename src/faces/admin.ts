@@ -288,7 +288,7 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
             ({ at, id, name, method, path, action, target, caller, request_id, outcome }))
         }
       }
-      void (async () => {
+      return (async () => {
         const t0 = Date.now()
         // The panel polls this route: pruning here makes a mid-session
         // archive leave the network within one poll interval, no restart
@@ -758,7 +758,7 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
       if (req.method === 'GET') { unloaded().then(sessions => { answer(200, { sessions }) }, (error: unknown) => { answer(503, { code: 'join-list', error: String(error) }) }); return }
       readJsonBody(req, res, (body) => {
         const id = typeof body.id === 'string' ? body.id : ''
-        void (liveRoots.has(id) ? Promise.resolve([]) : unloaded().catch(() => [])).then(sessions => {
+        return (liveRoots.has(id) ? Promise.resolve([]) : unloaded().catch(() => [])).then(sessions => {
           const row = sessions.find(row => row.id === id)
           if (row === undefined && !liveRoots.has(id)) { answer(404, { code: 'join-session', error: 'no session with that id on this host', next: adminRefusalNext('join-session') }); return }
           try {

@@ -24,6 +24,7 @@ import { dirname, isAbsolute, join } from 'node:path'
 import { HeldDir, heldDirs } from './held-dir.ts'
 import { noteCardLine, noteInputLine, proxyOfTrigger, proxySignature, type NoteAuthor } from './note-author.ts'
 import { ticketStage, waitsForPerson, type Assignment, type Engine, type Executor, type PolicyEffect, type Ticket, type TicketInput } from '../upstream/dsh-superagent/src/core/index.ts'
+import { unattended } from '../../unattended.ts'
 
 export interface MemberExecutorDeps {
   readonly path: string
@@ -2385,7 +2386,7 @@ export class MemberExecutor implements Executor {
         // Record what the card carried before the queued delivery runs.
         if (cardSent !== undefined) this.carded(bound, cardSent)
         if (ended !== undefined && this.bindings.includes(bound)) this.memberIdle(member, ended.turn, runOf(bound))
-        if (preparing !== undefined) { this.beingPrepared.add(assignment.id); void this.prepareThenAssign(ticket.id, assignment.id, member, preparing) }
+        if (preparing !== undefined) { this.beingPrepared.add(assignment.id); unattended(this.d.logger, `superagent: preparing ticket ${ticket.id}`, () => this.prepareThenAssign(ticket.id, assignment.id, member, preparing)) }
         progressed = true
         // Re-evaluate orderedWaiting() after each launch so bounded priority quota applies across simultaneous free slots.
         break
@@ -2495,7 +2496,7 @@ export class MemberExecutor implements Executor {
   }
 
   deliver(ticket: Ticket, assignment: Assignment): void {
-    queueMicrotask(() => { void (async () => {
+    queueMicrotask(() => { unattended(this.d.logger, `superagent: the delivery for ticket ${ticket.id}`, async () => {
       if (this.d.paused?.() === true || this.hasPendingReconcile()) return
       // An Input that arrives during a delivery goes out right after it.
       if (this.delivering.has(assignment.id)) { this.deliverAgain.add(assignment.id); return }
@@ -2533,7 +2534,7 @@ export class MemberExecutor implements Executor {
         if (this.deliverAgain.delete(assignment.id)) this.deliver(ticket, assignment)
         else { this.chainSent.delete(assignment.id); this.replayIdle(assignment.id, chain) }
       }
-    })() })
+    }) })
   }
 
   /** Sends the Assignment's undelivered Inputs: the send's causal number, undefined when nothing was sent, or 'failed'. */

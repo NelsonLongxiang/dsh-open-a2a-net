@@ -37,7 +37,8 @@ describe('#918 pending reply retries', () => {
     const f = await fixture();f.queue('checkpoint-fail')
     const original=f.host.store.atomic.bind(f.host.store)
     f.host.store.atomic=()=>{throw Error('injected checkpoint failure')}
-    try{expect(()=>f.host.pass()).toThrow('injected checkpoint failure')}finally{f.host.store.atomic=original}
+    try{await f.flush()}finally{f.host.store.atomic=original}
+    expect(f.warnings).toContainEqual(['%s failed: %s','superagent: the pass',expect.stringContaining('injected checkpoint failure')])
     expect(f.sends()).toHaveLength(0)
     expect(f.host.store.messages.get('checkpoint-fail')?.status).toBe('pending')
     expect(f.host.store.messages.get('checkpoint-fail')?.retry).toBeUndefined()

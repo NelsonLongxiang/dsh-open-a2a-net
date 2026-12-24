@@ -4,6 +4,9 @@
  * @module @nelsonlongxiang/dsh-open-a2a-net/control-refusal
  */
 
+/** How many levels the body of a control request may have. Ours have fewer than ten. */
+export const BODY_LEVELS_MAX = 64
+
 export type ControlRefusalCode = 'unauthorized' | 'untrusted-origin' | 'owner-delegate-scope' | 'owner-delegate' | 'on-behalf-of' | 'too-large' | 'malformed-body' | 'text-corrupted' | 'internal-error'
 
 /**
@@ -20,9 +23,9 @@ export function controlRefusalNext(code: ControlRefusalCode, maxBytes?: number):
     case 'owner-delegate': return 'the owner delegate presented here is unknown, revoked or expired: have the owner allow a new one (`a2a-net user pair`), then retry with it'
     case 'on-behalf-of': return 'send the on-behalf-of header with a valid id and name, or drop it, then retry'
     case 'too-large': return `send a JSON body of at most ${maxBytes === undefined ? 'the route\'s' : String(maxBytes)} bytes; this one was not read`
-    case 'malformed-body': return 'send one JSON object as the body, not an array, a string or null'
+    case 'malformed-body': return `send one JSON object as the body, not an array, a string or null, and at most ${String(BODY_LEVELS_MAX)} levels deep`
     case 'text-corrupted': return 'send the text as intact UTF-8 (fix the sender\'s encoding), then send the request again; nothing was stored'
-    case 'internal-error': return 'read the host log line "control route failed" for the cause and check what the request already changed before sending it again'
+    case 'internal-error': return 'the host that answered has the cause in its log line "control route failed"; check what the request already changed before sending it again'
   }
 }
 

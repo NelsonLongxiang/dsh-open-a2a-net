@@ -211,7 +211,7 @@ import { MemberAcceptBook, MEMBER_ACCEPT_REFUSAL } from './member-accept.ts'
 import { readSessionLogTailBounded, TranscriptCache } from './session-log-page.ts'
 import { projectRecentTranscriptEvents, projectTranscriptEvents } from './session-transcript.ts'
 import { scopeRefusal } from './superagent/host/owner-delegate-scope.ts'
-import { controlRefusalNext, hostControlRouteRefusalNext, type ControlRefusalCode } from './control-refusal.ts'
+import { BODY_LEVELS_MAX, controlRefusalNext, hostControlRouteRefusalNext, type ControlRefusalCode } from './control-refusal.ts'
 import { registerFileFaces } from './faces/files.ts'
 import { registerNetDoctorFaces } from './faces/net-doctor.ts'
 import { registerPairFaces } from './faces/pair.ts'
@@ -280,7 +280,8 @@ import { Config, isWakeExcludedSession, legacyTeamScopeKeys } from './config.ts'
 import { ambiguousCanvasNext, canvasOwnerFingerprint, splitCanvasOwner, homeCanvasTeam } from './canvas-id.ts'
 import { forwardReceiptBasis, teamReceiptBasis } from './direct-forward.ts'
 import { NudgeObservability } from './nudge-observability.ts'
-import { registerFace } from './faces/route-policy.ts'
+import { attended, registerFace } from './faces/route-policy.ts'
+import { unattended } from './unattended.ts'
 import { shortSessionId } from './session-short-id.ts'
 export { Config }
 export type { DelegateConfig } from './config.ts'
@@ -668,7 +669,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
           return end(...args)
         }) as typeof res.end
       }
-      handler(req, res)
+      attended(res, ctx, () => handler(req, res))
     }
   }
 
@@ -699,14 +700,13 @@ export function apply(ctx: Context, bootConfig: Config): void {
    * guard): U+FFFD is produced by a lossy decoder upstream of us — the bytes
    * arrived already destroyed, so storing them would only immortalize
    * garbage names and excerpts.
+   * @throws when the body has more levels than any of ours.
    */
-  function anyReplacementChar(value: unknown): boolean {
+  function anyReplacementChar(value: unknown, levels = BODY_LEVELS_MAX): boolean {
     if (typeof value === 'string') return value.includes('\uFFFD')
-    if (Array.isArray(value)) return value.some(entry => anyReplacementChar(entry))
-    if (value !== null && typeof value === 'object') {
-      return Object.values(value).some(entry => anyReplacementChar(entry))
-    }
-    return false
+    if (value === null || typeof value !== 'object') return false
+    if (levels === 0) throw new RangeError('too many levels')
+    return Object.values(value).some(entry => anyReplacementChar(entry, levels - 1))
   }
 
   function readJsonBody(req: IncomingMessage, res: ServerResponse, use: (body: { readonly id?: unknown; readonly name?: unknown; readonly action?: unknown }) => void, maxBytes = 10_000): void {
@@ -734,7 +734,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
       size = next
       chunks.push(chunk)
     })
-    req.on('end', () => {
+    req.on('end', () => attended(res, ctx, () => {
       if (overflowed) {
         if (!res.writableEnded && !res.headersSent) {
           const payload = JSON.stringify({ error: 'payload too large', code: WIRE_ERROR_PAYLOAD_TOO_LARGE, next: controlRefusalNext('too-large', maxBytes) })
@@ -743,9 +743,10 @@ export function apply(ctx: Context, bootConfig: Config): void {
         }
         return
       }
-      let body: { readonly id?: unknown }
+      let body: { readonly id?: unknown }, garbled: boolean
       try {
         body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as typeof body; if (body === null || typeof body !== 'object' || Array.isArray(body)) throw new TypeError('control body must be a JSON object') // `null` crashed every route reading body.id
+        garbled = anyReplacementChar(body)
       } catch {
         const payload = JSON.stringify({ code: 'malformed-body', error: 'malformed body', next: controlRefusalNext('malformed-body') })
         res.writeHead(400, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
@@ -756,7 +757,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
       // sender's encoder destroyed the text BEFORE the wire. Persisting it
       // immortalizes the loss and re-displays garbage forever — refuse at
       // the boundary so corruption never reaches any store.
-      if (anyReplacementChar(body)) {
+      if (garbled) {
         const payload = JSON.stringify({
           error: 'text contains undecodable characters (U+FFFD) — fix the sender encoding and retry',
           code: WIRE_ERROR_TEXT_CORRUPTED,
@@ -766,8 +767,8 @@ export function apply(ctx: Context, bootConfig: Config): void {
         res.end(payload)
         return
       }
-      try { use(body) } catch (error) { logger.warn('control route failed: %s', String(error)); if (!res.headersSent) { res.writeHead(500, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ code: 'internal-error', error: 'internal error', next: controlRefusalNext('internal-error') })) } else if (!res.writableEnded) res.end() } // runs in the reader's 'end' callback, outside the web server's guard: a throw here would exit the host
-    })
+      return use(body)
+    }))
   }
 
   /**
@@ -2684,7 +2685,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
       const timer = setInterval(() => {
         if (running) return
         running = true
-        void runIdleUnloadOnce().finally(() => { running = false })
+        unattended(logger, 'a2a: the look for idle sessions', () => runIdleUnloadOnce().finally(() => { running = false }))
       }, IDLE_UNLOAD_SWEEP_INTERVAL_MS)
       timer.unref()
       return () => { clearInterval(timer) }
@@ -3225,7 +3226,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
       const text = JSON.stringify(body)
       const reply = await peerFetch(target, { method: 'POST', headers: { 'Content-Type': 'application/json', ...originClaimHeaders({ url: target, method: 'POST', body: text }) }, body: text, signal: AbortSignal.timeout(15_000) })
       if (!reply.ok) { void reply.body?.cancel().catch(() => {}); return { ok: false, status: reply.status, error: `HTTP ${String(reply.status)}` } }
-      try { return JSON.parse(await reply.text()) as Record<string, unknown> } catch { return { ok: false, error: 'not JSON' } }
+      try { const out: unknown = JSON.parse(await reply.text()); return out !== null && typeof out === 'object' ? out as Record<string, unknown> : { ok: false, error: 'not a JSON object' } } catch { return { ok: false, error: 'not JSON' } }
     },
     handleOf: id => `${config.team}/${id8(id)}`,
     localSessionOf: handle => localSessionOfHandle(handle),
@@ -3295,7 +3296,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     // /api/session/* answers 401 without a browser cookie, so the loopback call could never work (review of #566).
     // A session not loaded yet is skipped; the next start or pool change applies it.
     selectModel: (sessionId, pick) => selectSessionModel(sessionNodes.has(sessionId), ctx.get('sessionController' as never), sessionId, pick),
-    staffingDecided: (changeId, team, confirmed) => { const ref = staffingTeamRef(superagentTeams!, team); if (ref !== undefined) void staffing?.cardDecided(changeId, ref, confirmed) },
+    staffingDecided: (changeId, team, confirmed) => { const ref = staffingTeamRef(superagentTeams!, team); if (ref !== undefined) unattended(logger, 'superagent: acting on a decided staffing card', () => staffing?.cardDecided(changeId, ref, confirmed)) },
     blueprintCards: {
       claim: (blueprint, card) => blueprintCards?.claim(blueprint, card) ?? { ok: false, code: 'unavailable', error: 'blueprint cards are not ready on this host' },
       release: (blueprint, card) => { blueprintCards?.release(blueprint, card) },
@@ -3649,7 +3650,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       return undefined
     }
     ctx.on('agent/turn-stopping', ({ agent, turn }) => { const id = String(agent.id); superagentTeams!.ofSession(id)?.memberTurnStopping(id, turn) })
-    ctx.on('agent/status', payload => { superagentRoleTools.sync(payload.agent as unknown as RoleAgent); if (payload.status === 'idle') { const id = String(payload.agent.id); const team = superagentTeams!.ofSession(id); const rawTurn = (payload as { turn?: unknown }).turn; const turn = typeof rawTurn === 'number' ? rawTurn : endedTurnOf(payload.agent); team?.memberIdle(id, undefined, turn); if (team?.settings.serves?.members.includes(id)) void team.refreshPeerGrants(id) } })
+    ctx.on('agent/status', payload => { superagentRoleTools.sync(payload.agent as unknown as RoleAgent); if (payload.status === 'idle') { const id = String(payload.agent.id); const team = superagentTeams!.ofSession(id); const rawTurn = (payload as { turn?: unknown }).turn; const turn = typeof rawTurn === 'number' ? rawTurn : endedTurnOf(payload.agent); team?.memberIdle(id, undefined, turn); if (team?.settings.serves?.members.includes(id)) unattended(logger, 'superagent: reading what a member may write to', () => team.refreshPeerGrants(id)) } })
     // A failed turn is retried or fails the ticket for a person (upstream); bound strictly to the failing runtime turn (#965 T08).
     ctx.on('agent/error', ({ agent, turn, error }) => { const id = String(agent.id); superagentTeams!.ofSession(id)?.memberFailed(id, error, undefined, typeof turn === 'number' ? turn : undefined) })
     // PR-F: an Input counts as read once the member's session takes the host-issued message into a specific runtime turn.
@@ -3979,7 +3980,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     const spent = nudgeBudget.get(key)
     if (spent !== undefined && spent > 1) return
     nudgeBudget.set(key, spent ?? 0)
-    const timer = setTimeout(() => {
+    const nudge = (): void => {
       const currentDebt=taskLedger.find(taskId)
       if (!taskLedger.isPending(taskId)||currentDebt?.answeredAt!==undefined||currentDebt?.receiptDelivery==='receipt-undelivered') {
         nudgeBudget.delete(key)
@@ -4001,17 +4002,16 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
         return
       }
       nudgeBudget.delete(key)
-      // Re-resolve rather than reusing the delivered agent: a session-node
-      // entry captured at delivery may have been disposed since (a stale
-      // reference steers a dead object — no error, no log growth, exactly
-      // the stall this nudge exists to recover). The registry lookup returns
-      // the current live node, or the wake path materializes the session
-      // afresh.
-      const fresh = resolveAgentForTeam(team) ?? agent
+      // Re-resolve rather than reusing the delivered agent: it may be gone
+      // since, and takes nothing more then. A session that is not loaded any
+      // longer is not nudged: its row stays owed, and the reminders wake it.
+      const fresh = resolveAgentForTeam(team) ?? ctx.get('agents')?.get(agent.id)
+      if (fresh === undefined) return
       logger.info(`a2a: async nudge re-waking ${team} (task ${taskId}, ref ${nudgeRef(taskId)}, delivered but not consumed)`)
       idleReminders.noteNudge(String(fresh.id))
       steerRelay(fresh, `[A2A nudge] (ref ${nudgeRef(taskId)}) an earlier A2A delivery reached this session while it could not start a turn — please consume the inbox backlog now.`)
-    }, delayMs)
+    }
+    const timer = setTimeout(() => { unattended(logger, `a2a: the async nudge for ${taskId}`, nudge) }, delayMs)
     ctx.effect(() => () => clearTimeout(timer), `a2a: async nudge ${taskId}`)
   }
 

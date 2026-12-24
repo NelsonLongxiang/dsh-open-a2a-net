@@ -10,7 +10,8 @@ import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
 import type { Context } from '@deepseek-ai/cordis'
 import ToolRuntime, { defineTool } from '@deepseek-ai/dsh-tools'
 import { createScope } from '@deepseek-ai/dsh-scope'
-import { bootNode, postJson, reservePort, runContext, tmpHome, ToolsOf030, type MeshNode } from './harness.ts'
+import { bootNode, postJson, reservePort, runContext, tmpHome, ToolsOf030, warned, type MeshNode } from './harness.ts'
+import { SuperagentHost } from '../../src/superagent/host/index.ts'
 
 beforeEach(() => { vi.stubGlobal('WebSocket', function throwOnSocket() { throw new Error('no socket') }) })
 afterEach(() => { vi.unstubAllGlobals() })
@@ -23,6 +24,30 @@ const tool = async (n: MeshNode, name: string, args: Record<string, unknown>): P
 const texts = (n: MeshNode): string[] => n.steered.map(p => typeof p === 'string' ? p : JSON.stringify(p))
 
 describe('superagent members on other hosts', () => {
+  it.each(['null', '7'])('a member hears of an answer %s of the team\'s host as a refusal, and has nobody to write to by it', async answer => {
+    const [pA, pB] = await Promise.all([reservePort(), reservePort()])
+    const common = { sessionNodes: true, superagent: true, silent: true }
+    const A = await bootNode({ name: 'A', session: 'hostA', team: 'alpha', agentId: R_ID, port: pA, peers: [url(pB)], home: tmpHome(), ...common } as never)
+    const B = await bootNode({ name: 'B', session: 'hostB', team: 'bravo', agentId: B_ID, port: pB, peers: [url(pA)], home: tmpHome(), ...common } as never)
+    try {
+      for (const [n, id] of [[A, R_ID], [B, B_ID]] as const) expect((await postJson(n.baseUrl, '/__dsh_a2a/join', { id })).status).toBe(200)
+      for (const member of [{ id: R_ID }, { id: 'bravo/bbbbbbbb', peer: url(pB) }]) expect(await (await postJson(A.baseUrl, '/__dsh_a2a/canvas', { action: 'add-member', name: 'team', ...member })).json()).toMatchObject({ ok: true })
+      expect(await sa(A, { action: 'settings', settings: { canvas: 'team', router: R_ID } })).toMatchObject({ ok: true })
+      const team = ((await (await globalThis.fetch(`${A.baseUrl}/__dsh_a2a/state`)).json()) as any).canvas.teams.find((t: any) => t.name === 'team').id as string
+      expect(await sa(B, { action: 'serve', team, members: [B_ID] })).toMatchObject({ ok: true })
+      const real = globalThis.fetch
+      vi.stubGlobal('fetch', async (input: string | URL, init?: RequestInit) => String(input).endsWith('/a2a/superagent-team') ? new Response(answer) : await real(input, init))
+      expect(await tool(B, 'a2a_ticket_report', { ticket_id: 'tk-1', state: 'progress', summary: 'half of it' })).toMatchObject({ ok: false, error: 'not a JSON object' })
+      const lines = warned(B.ctx), read = vi.spyOn(SuperagentHost.prototype, 'refreshPeerGrants')
+      B.ctx.emit('agent/status', { agent: B.agents.agent, status: 'idle' } as never)
+      expect(read).toHaveBeenCalledExactlyOnceWith(B_ID)
+      expect(await read.mock.results[0]!.value).toEqual([])
+      read.mockRejectedValueOnce(new Error('disk full'))
+      B.ctx.emit('agent/status', { agent: B.agents.agent, status: 'idle' } as never)
+      await vi.waitFor(() => { expect(lines).toEqual([expect.stringMatching(/^superagent: reading what a member may write to failed: Error: disk full\n +at /)]) })
+    } finally { vi.restoreAllMocks(); await A.dispose(); await B.dispose() }
+  }, 60_000)
+
   for (const [sameZone, Tools] of [[true, ToolRuntime], [false, ToolsOf030]] as const) {
     it(`${sameZone ? 'one zone label (instances on one machine)' : 'distinct zones (physical nodes), A on DSH 0.3.0'}: assign A→B, report B→A, impostor refused`, async () => {
       const [pA, pB, pE] = await Promise.all([reservePort(), reservePort(), reservePort()])

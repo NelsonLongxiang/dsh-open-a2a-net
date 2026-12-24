@@ -57,7 +57,7 @@ describe('refreshPeerCard', () => {
 describe('change ping recipients', () => {
   afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals() })
 
-  async function harness(opts: { originClaimHeaders?: CanvasNotifyDeps['originClaimHeaders'] } = {}) {
+  async function harness(opts: { originClaimHeaders?: CanvasNotifyDeps['originClaimHeaders']; answer?: string } = {}) {
     vi.useFakeTimers()
     const pinged: string[] = []
     const debug: string[] = []
@@ -77,7 +77,7 @@ describe('change ping recipients', () => {
       verifyOriginClaim: async () => ({ ok: false, reason: 'absent' }),
       callerLinkedToThisHost: (_c: string, url: string) => linked.has(url),
       cachedCardFetch: async () => undefined,
-      peerFetch: async (url: string) => { pinged.push(url); return new Response('{"ok":true}') },
+      peerFetch: async (url: string) => { pinged.push(url); return new Response(opts.answer ?? '{"ok":true}') },
     } as unknown as CanvasNotifyDeps
     registerCanvasNotify({ register: () => () => {} } as never, d)
     const flush = async (): Promise<void> => { change(); await vi.advanceTimersByTimeAsync(CANVAS_NOTIFY_DEBOUNCE_MS + 10) }
@@ -116,6 +116,16 @@ describe('change ping recipients', () => {
     // The notifier keeps working: the next change still tries again, and still only logs.
     await expect(flush()).resolves.toBeUndefined()
     await vi.waitFor(() => { expect(debug.filter(line => line.includes(ORIGIN_CLAIM_CALLER_NOT_ASCII))).toHaveLength(2) })
+  })
+
+  it.each([
+    ['{"ok":false,"error":"busy"}', 'busy'],
+    ['{"ok":false,"error":{"toString":null}}', 'HTTP 200'],
+    ['{"ok":false}', 'HTTP 200'], ['null', 'HTTP 200'], ['not JSON', 'HTTP 200'],
+  ])('a peer that answers %s has not taken it, and the log says so: %s', async (answer, why) => {
+    const { flush, debug } = await harness({ answer })
+    await flush()
+    await vi.waitFor(() => { expect(debug).toEqual([`a2a: canvas-changed ping to ${URL_A} not taken: ${why}`]) })
   })
 
   it('#990 bounds lastRefresh at CANVAS_REFRESH_TRACK_CAP and clears it on teardown', async () => {

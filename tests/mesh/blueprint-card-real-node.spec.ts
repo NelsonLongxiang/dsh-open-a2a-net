@@ -32,7 +32,8 @@ import { issueOwnerDelegate } from '../../src/superagent/host/owner-delegate.ts'
 import { BUILDER_PRESET, MEMBER_PRESET, ROUTER_PRESET } from '../../src/superagent/host/role-tools.ts'
 import { BLUEPRINT_APPROVE, BLUEPRINT_DECLINE } from '../../src/superagent/host/blueprint-card.ts'
 import { BLUEPRINT_REVIEW_TTL_MS } from '../../src/superagent/host/builder-requests.ts'
-import { MockGuiConnection, mockGuiLogin, tmpHome } from './harness.ts'
+import { StaffingExecutor } from '../../src/superagent/host/staffing.ts'
+import { MockGuiConnection, mockGuiLogin, tmpHome, warned } from './harness.ts'
 
 const CONTROL_KEY = 'p1-real-node-control-key'
 const BUILDER_ID = 'session-b0000000bbbb0001'
@@ -463,6 +464,17 @@ describe('#903 (3): one approval of the P0 card also gives the touched teams\' c
       expect((await approve(n, d.p0, BLUEPRINT_APPROVE)).body.ok).toBe(false)
       expect(stored(n, d.id).state).toBe('refused')
     } finally { await n.ctx.fiber.dispose() }
+  })
+
+  it('a decided team card that cannot be acted on is a line in the log', async () => {
+    const n = await bootRealNode()
+    try {
+      await makeTeam(n)
+      const d = await draftRules(n, 'stuck'), lines = warned(n.ctx)
+      vi.spyOn(StaffingExecutor.prototype, 'cardDecided').mockRejectedValueOnce(new Error('disk full'))
+      expect((await decide(n, d.team, '不执行')).body).toMatchObject({ ok: true, confirmed: false })
+      await vi.waitFor(() => { expect(lines).toEqual([expect.stringMatching(/^superagent: acting on a decided staffing card failed: Error: disk full\n +at /)]) })
+    } finally { vi.restoreAllMocks(); await n.ctx.fiber.dispose() }
   })
 
   it('a card raised before it listed any team covers none: the approval waits for the team card, as it did', async () => {

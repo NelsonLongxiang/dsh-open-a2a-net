@@ -10,6 +10,7 @@ import { readFileSync, writeFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { format } from 'node:util'
 import { Context, Service } from '@deepseek-ai/cordis'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
@@ -210,7 +211,7 @@ function makeConfig(overrides: Partial<Config> = {}): Config {
   }
 }
 
-async function mount(overrides: Partial<Config> = {}, controller?: object): Promise<{ port: number; registry: FakeAgentsService; dispose: () => Promise<void> }> {
+async function mount(overrides: Partial<Config> = {}, controller?: object): Promise<{ ctx: Context; port: number; registry: FakeAgentsService; dispose: () => Promise<void> }> {
   const ctx = new Context()
   if (controller !== undefined) ctx.provide('sessionController', controller as never)
   await ctx.plugin(SystemPrompt)
@@ -235,6 +236,7 @@ async function mount(overrides: Partial<Config> = {}, controller?: object): Prom
   apply(ctx, makeConfig({ announce: true, session: 'peer-node', dshHome: mkdtempSync(join(tmpdir(), 'dsh-a2a-idem-host-')), ...overrides }))
   const port = (ctx as unknown as { webServer: WebServer }).webServer.port
   return {
+    ctx,
     port,
     registry,
     dispose: async () => {
@@ -739,6 +741,33 @@ describe('inbound ledger birth + unconditional nudge (F2 defect card)', () => {
       const nudgeCalls = agent.steer.mock.calls
         .filter(args => String((args[0] as { content?: ReadonlyArray<{ type?: string; text?: string }> })?.content?.[0]?.text ?? '').includes('[A2A nudge]'))
       expect(nudgeCalls.length).toBeGreaterThanOrEqual(1)
+    } finally {
+      await dispose()
+    }
+  })
+
+  it.each([
+    ['is gone by then hears nothing', true, []],
+    ['takes nothing any more is a line in the log', false, [expect.stringMatching(/^a2a: the async nudge for left-task failed: Error: this session is closed\n +at /)]],
+  ])('a nudge for a session that %s', async (_what, gone, told) => {
+    const { ctx, port, registry, dispose } = await mount({ asyncNudgeDelayMs: 60 })
+    const lines: string[] = []
+    ctx.logger.exporter({ colors: 0, levels: { default: 3 }, export: ({ type, args }: { type: string; args: unknown[] }) => { if (type === 'warn') lines.push(format(...args)) } } as never)
+    try {
+      const agent = registry.agent as unknown as { status?: string; steer: ReturnType<typeof vi.fn> }
+      agent.status = 'running'
+      const direct = await globalThis.fetch(`http://127.0.0.1:${String(port)}/a2a/direct`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ team: 'dsh', message: 'async work', caller_session: 'idem-runner', task_id: 'left-task', wait: false }),
+      })
+      expect(await direct.json()).toMatchObject({ delivered: true, consumed: false })
+      agent.status = 'idle'
+      agent.steer = vi.fn(() => { throw new Error('this session is closed') })
+      if (gone) registry.agent = undefined
+      await new Promise(resolve => setTimeout(resolve, 250))
+      expect(agent.steer).toHaveBeenCalledTimes(gone ? 0 : 1)
+      expect(lines.filter(line => line.includes('nudge'))).toEqual(told)
     } finally {
       await dispose()
     }

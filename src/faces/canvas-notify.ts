@@ -32,7 +32,7 @@ import type { CanvasStore } from '../canvas-store.ts'
 import type { PeerStore } from '../peer-store.ts'
 import type { CardCacheEntry } from '../runtime.ts'
 import type { OriginClaimTarget } from '../origin-claim.ts'
-import { registerFace } from './route-policy.ts'
+import { attended, registerFace } from './route-policy.ts'
 
 /** Coalesce a burst of store writes (a drag that adds three members) into one ping. */
 export const CANVAS_NOTIFY_DEBOUNCE_MS = 400
@@ -129,8 +129,8 @@ export function registerCanvasNotify(webServer: WebServer, d: CanvasNotifyDeps):
         signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
       })).then(async (reply) => {
         const out = await reply.json().catch(() => undefined) as { ok?: unknown; error?: unknown } | undefined
-        if (out?.ok !== true) logger.debug(`a2a: canvas-changed ping to ${url} not taken: ${String(out?.error ?? `HTTP ${String(reply.status)}`)}`)
-      }, (error: unknown) => {
+        if (out?.ok !== true) logger.debug(`a2a: canvas-changed ping to ${url} not taken: ${typeof out?.error === 'string' ? out.error : `HTTP ${String(reply.status)}`}`)
+      }).catch((error: unknown) => {
         // A down peer re-reads the card on its own TTL once it is back.
         logger.debug(`a2a: canvas-changed ping to ${url} failed: ${error instanceof Error ? error.message : String(error)}`)
       })
@@ -181,7 +181,7 @@ export function registerCanvasNotify(webServer: WebServer, d: CanvasNotifyDeps):
       const chunks: Buffer[] = []
       req.on('data', (chunk: Buffer) => { size += chunk.length; if (size > 4 * 1024) { req.destroy(); return } chunks.push(chunk) })
       req.on('end', () => {
-        void (async () => {
+        attended(res, ctx, async () => {
           if (req.method !== 'POST') { refuse('canvas-ping-method', 'POST required'); return }
           // Tracked first, from the claimed URL: it must BE a tracked peer URL
           // whose card is already cached, so verifying the claim never fetches
@@ -203,7 +203,7 @@ export function registerCanvasNotify(webServer: WebServer, d: CanvasNotifyDeps):
             if (!trailing.has(url)) trailing.set(url, setTimeout(() => { trailing.delete(url); refresh(url) }, wait))
           }
           send({ ok: true, refreshed, deferred })
-        })()
+        })
       })
     },
   }), 'a2a: canvas-changed peer route')
