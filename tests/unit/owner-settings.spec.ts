@@ -4,8 +4,21 @@
  * lines verbatim, flags restart when announce changes.
  */
 import { describe, expect, it, vi } from 'vitest'
-import { applyOwnerSettings, parseSeatNames, loadSeatNames } from '../../src/owner-settings.ts'
+import { mkdtempSync } from '../temp-dirs.ts'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { HOME_FILES } from '../../src/home-layer.ts'
+import { parseSeatNames, loadSeatNames, writeHomeA2a, type OwnerSettings } from '../../src/owner-settings.ts'
 import { Config } from '../../src/index.ts'
+
+/** What the writer makes of a settings file. */
+function applyOwnerSettings(yaml: string, changes: OwnerSettings): { yaml: string; restartNeeded: boolean } {
+  const home = mkdtempSync(join(tmpdir(), 'owner-settings-')), file = join(home, 'cordis.patch.yml'), config = Config({} as never) as unknown as Record<string, unknown>
+  HOME_FILES.write(file, yaml)
+  const out = writeHomeA2a(home, changes, config, config, HOME_FILES)
+  expect(out).toMatchObject({ ok: true })
+  return { yaml: HOME_FILES.read(file), restartNeeded: out.ok && out.restartNeeded }
+}
 
 const EXISTING = `# top comment
 - id: session-persistence-jsonl
@@ -17,7 +30,7 @@ const EXISTING = `# top comment
     peers: [ 'http://10.20.30.11:13080' ]
 `
 
-describe('applyOwnerSettings', () => {
+describe('owner settings', () => {
   it.each(['a\u0085b', 'a\u200bb', 'a\u202eb', 'a\u2028b', 'a\u2029b', '\u200b', '\u0301', '\u3000'])('refuses invisible/control-only or format-bearing labels %j', name => {
     expect(parseSeatNames({ 'session-0123456789abcdef': name })).toBeUndefined()
   })
@@ -65,7 +78,7 @@ describe('applyOwnerSettings', () => {
   })
 
   it('appends a canonical entry when the patch has no a2a block', () => {
-    const { yaml } = applyOwnerSettings('# empty patch\n[]\n', { announce: true, teamScope: true })
+    const { yaml } = applyOwnerSettings('# empty patch\n', { announce: true, teamScope: true })
     expect(yaml).toContain('- id: a2a')
     expect(yaml).toContain('  config:')
     expect(yaml).toContain('announce: true')

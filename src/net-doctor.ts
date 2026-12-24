@@ -15,63 +15,39 @@ import { splitQualifiedMember } from './canvas-member.ts'
 import { CLI_HANDLE_RE } from './cli-deposit.ts'
 import { cliHomeOrigin } from './cli-home.ts'
 import { normalizeOriginClaimByPeer, originClaimByPeerWarning } from './origin-claim-by-peer.ts'
-import { createsConfigBlock, NETWORK_KEYS, type NetworkKey } from './owner-settings.ts'
+import { NETWORK_KEYS, type NetworkKey, type Taken } from './owner-settings.ts'
 import type { PairedPeer } from './paired-peers.ts'
 import { BLUEPRINT_OPS_MAX, blueprintHttpUrl } from './superagent/host/staffing.ts'
 import { remoteCliBasis, type AdmissionRecords } from './task-auth.ts'
 import type { VerifiedUnadmittedRow } from './verified-unadmitted.ts'
 
-export type NetLayer = 'default' | 'profile' | 'home'
+/** `unknown`: the home file could not be read. */
+export type NetLayer = 'default' | 'profile' | 'home' | 'unknown'
 
 /** The schema defaults of the hot network keys (src/config.ts), for the layer reading. */
 export const NET_KEY_DEFAULTS: Readonly<Record<NetworkKey, unknown>> = { peers: [], originClaimUrl: '', originClaimAudiences: [], originClaimByPeer: {}, originClaimPinnedKeys: false }
 
-/** The a2a `config:` block of the home patch file, as far as it could be read. */
+/** The a2a settings of the home patch file. */
 export interface HomeBlock {
   readonly blockPresent: boolean
   readonly values: Partial<Record<NetworkKey, unknown>>
-  /** Keys present in the file whose value shape this reader does not parse: reported, never guessed. */
+  /** Keys whose value cannot be told from the file: one the host works out when it starts (`!!js`), or all of them. */
   readonly unparsed: readonly NetworkKey[]
+  /** Why nothing is known of the file. */
+  readonly unread?: string
 }
 
-const unquote = (text: string): string => { const t = text.trim(); return (t.startsWith('"') && t.endsWith('"')) || (t.startsWith("'") && t.endsWith("'")) ? t.slice(1, -1) : t }
-
-/** Read the four network keys out of the home patch's a2a block. The writer emits JSON (a YAML flow); hand-written block lists are read too. */
-export function readHomeBlock(patchYaml: string): HomeBlock {
-  if (createsConfigBlock(patchYaml)) return { blockPresent: false, values: {}, unparsed: [] }
-  const lines = patchYaml.split('\n')
-  const start = lines.findIndex(line => /^(\s*)-\s*id:\s*'?(a2a)'?\s*$/.test(line))
-  let at = start + 1
-  while (at < lines.length && !/^\s{2}config:\s*$/.test(lines[at] ?? '')) at += 1
-  const values: Partial<Record<NetworkKey, unknown>> = {}
-  const unparsed: NetworkKey[] = []
-  for (let i = at + 1; i < lines.length; i += 1) {
-    const line = lines[i] ?? ''
-    if (/^\S/.test(line)) break
-    for (const key of NETWORK_KEYS) {
-      const m = new RegExp(`^ {4}${key}:\\s*(.*)$`).exec(line)
-      if (m === null) continue
-      const rest = (m[1] ?? '').trim()
-      if (rest !== '') {
-        try { values[key] = JSON.parse(rest) } catch { key === 'originClaimUrl' ? (values[key] = unquote(rest)) : unparsed.push(key) }
-        continue
-      }
-      const items: string[] = []
-      let j = i + 1
-      let mapLike = false
-      for (; j < lines.length; j += 1) {
-        const next = lines[j] ?? ''
-        const item = /^ {4,}-\s+(.+)$/.exec(next)
-        if (item !== null) { items.push(unquote(item[1] ?? '')); continue }
-        if (/^ {5,}\S/.test(next)) { mapLike = true; continue }
-        if (/^\s*$/.test(next)) continue
-        break
-      }
-      if (mapLike) unparsed.push(key)
-      else values[key] = key === 'originClaimUrl' ? '' : key === 'originClaimByPeer' ? {} : items
-    }
-  }
-  return { blockPresent: true, values, unparsed }
+/**
+ * The network keys of the home patch file.
+ * @param read - what the host takes from that file (src/home-layer.ts `takesFrom`).
+ */
+export function readHomeBlock(read: Taken | Error | undefined): HomeBlock {
+  const nothing = (unread: string): HomeBlock => ({ blockPresent: false, values: {}, unparsed: NETWORK_KEYS, unread })
+  if (read instanceof Error) return nothing(`The host cannot read its home settings file as it is now${read.message === '' ? '' : ` (it stops at ${read.message}, line:column)`}, and will not start again before that is mended.`)
+  if (read === undefined) return nothing('The home settings file was not read: the host\'s own reader is not at hand. A standalone node (`a2a-net serve`) does not use that file: it has its settings in node.json.')
+  const config = (read.config ?? {}) as Record<string, unknown>, named = NETWORK_KEYS.filter(key => Object.hasOwn(config, key))
+  const unparsed = named.filter(key => JSON.stringify(config[key])?.includes('"__jsExpr"'))
+  return { blockPresent: read.config !== undefined, values: Object.fromEntries(named.filter(key => !unparsed.includes(key)).map(key => [key, config[key]])), unparsed }
 }
 
 export interface EffectiveRow {
@@ -92,7 +68,7 @@ export function effectiveNetView(args: { readonly running: Readonly<Record<Netwo
     const inFile = Object.hasOwn(home.values, key)
     const unparsed = home.unparsed.includes(key)
     // A home a2a block replaces the lower layers' a2a keys whole (#812/#814): a key it does not name is the schema default.
-    const source: NetLayer = inFile || unparsed ? 'home' : home.blockPresent ? 'default' : sameValue(running[key], defaults[key]) ? 'default' : 'profile'
+    const source: NetLayer = home.unread !== undefined ? 'unknown' : inFile || unparsed ? 'home' : home.blockPresent ? 'default' : sameValue(running[key], defaults[key]) ? 'default' : 'profile'
     return {
       key, running: running[key], source,
       ...(inFile ? { file: home.values[key] } : {}),
@@ -100,6 +76,7 @@ export function effectiveNetView(args: { readonly running: Readonly<Record<Netwo
     }
   })
   const notes: string[] = []
+  if (home.unread !== undefined) notes.push(home.unread)
   if (home.blockPresent) notes.push('The home layer sets an a2a config block: every a2a key it does not name falls back to the schema default, whatever the profile layer says (#812/#814). The profile layer itself is not visible from here.')
   if (rows.some(row => row.fileState === 'differs')) notes.push('A key whose file value differs from the running value was written but is not what runs: it takes effect on restart, or the hot reload ignored it as malformed (the log says which).')
   return { rows, notes }
@@ -164,8 +141,8 @@ export function localFindings(args: {
   }
   const claims = normalizeOriginClaimByPeer(byPeer)
   for (const row of claims.ignored) out.push({ code: 'by-peer-ignored', severity: 'warn', about: 'this-host', message: originClaimByPeerWarning(row) })
-  // The peer's address in place of ours: the peer refuses us and never says why, so only this host can tell. On loopback it
-  // can be right: a tunnel may end on the same local port at both ends.
+  // The peer's address in place of ours: all the peer can say is that our signature does not hold (`bad-sig`), so only this
+  // host can tell why. On loopback it can be right: a tunnel may end on the same local port at both ends.
   const named = new Set(Object.keys(byPeer).map(canonical))
   for (const { key, claimUrl } of claims.rules) {
     if (!named.has(claimUrl) || /^(?:(?:.+\.)?localhost|127\..*|\[::1\])$/.test(new URL(claimUrl).hostname)) continue

@@ -8,7 +8,7 @@ import { StaffingExecutor, applyNetworkOp, type NetworkSettings, type StaffingCh
 import { networkDeps } from '../../src/superagent/host/staffing-wiring.ts'
 import { writeHomeA2a } from '../../src/owner-settings.ts'
 import { Config } from '../../src/config.ts'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { HOME_FILES as fs } from '../../src/home-layer.ts'
 import { blueprintDiff } from '../../src/superagent/host/builder-tools.ts'
 
 const PEER = 'http://peer.example:13080', CLAIM = 'http://self.tailnet:3081'
@@ -73,7 +73,6 @@ describe('#808 P2 network ops', () => {
 
 describe('#817 review findings', () => {
   const cfg = (x: Record<string, unknown> = {}) => Config(x as never) as unknown as Record<string, unknown>
-  const fs = { exists: existsSync, read: (p: string) => readFileSync(p, 'utf8'), write: (p: string, s: string) => writeFileSync(p, s, 'utf8'), mkdir: (p: string) => { mkdirSync(p, { recursive: true }) } }
   const home = () => mkdtempSync(join(tmpdir(), 'net-home-'))
 
   it('R1: an unset teamScope reads as on (as the host reads it), so an undo never writes teamScope: false', () => {
@@ -88,6 +87,16 @@ describe('#817 review findings', () => {
     const read = networkDeps(h, cfg()).networkRead()
     expect(read.teamScope).toBe(false)
     expect(read.announce).toBe(true)
+  })
+
+  it('a settings file that takes no row is left alone, and the blueprint is told so', () => {
+    const h = home(), file = join(h, 'cordis.patch.yml'), deps = networkDeps(h, cfg())
+    fs.write(file, 'other:\n  disabled: true\n')
+    expect(deps.networkWrite({ peers: [PEER] })).toEqual({ ok: false, error: expect.stringContaining(file) })
+    expect(deps.networkRead().peers).toEqual([])
+    fs.write(file, '[]\n')
+    expect(deps.networkWrite({ peers: [PEER] })).toEqual({ ok: true })
+    expect(deps.networkRead().peers).toEqual([PEER])
   })
 
   it('R3: a per-peer claim that would name the same peer twice with different URLs is refused', () => {

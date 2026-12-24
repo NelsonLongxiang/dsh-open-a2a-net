@@ -11,7 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 // #782-era ledger (2026-11-22, contended Windows host): full-suite load exceeded the 5s default in these specs; raised ceiling only, assertions unchanged.
 vi.setConfig({ testTimeout: 25_000 })
 import { generateKeyPairSync } from 'node:crypto'
-import { writeFileSync } from 'node:fs'
+import { existsSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { spawn } from 'node:child_process'
@@ -50,6 +50,21 @@ describe('a2a-net serve: a standalone network node', () => {
     expect(nodeConfig({}, { port: '0' }).port).toBe(0)
     expect(installLine('0.6.39')).toContain('@nelsonlongxiang/dsh-open-a2a-net@0.6.39')
     for (const [name, version] of Object.entries(SERVE_DEPS)) expect(installLine('0')).toContain(`${name}@${version}`)
+  })
+
+  it('as its guide installs it, without the reader a host has, it knows where its settings come from, and sends a change of them to node.json', async () => {
+    vi.resetModules()
+    vi.doMock('@deepseek-ai/dsh-app-boot', () => { throw Error('Cannot find package') })
+    const home = mkdtempSync(join(tmpdir(), 'serve-bare-'))
+    const node = await startNode(nodeConfig({ team: 'alpha', announce: false, peers: ['http://127.0.0.1:9'] }, { port: '0', home }), async (what: string) => what.startsWith('file:') ? await import('../../src/index.ts') : await import(what))
+    try {
+      const check = await fetch(node.url + '/__dsh_a2a/net-doctor').then(async answer => await answer.json())
+      expect(check.rows.map((row: any) => [row.key, row.source, row.fileState])).toEqual([['peers', 'profile', 'none'], ...['originClaimUrl', 'originClaimAudiences', 'originClaimByPeer', 'originClaimPinnedKeys'].map(key => [key, 'default', 'none'])])
+      expect(check.notes).toEqual([])
+      const inNodeJson = expect.stringContaining('node.json')
+      expect(await post(node.url, '/__dsh_a2a/owner-settings', { teamScope: false })).toMatchObject({ ok: false, code: 'no-reader', error: inNodeJson, next: inNodeJson })
+      expect(existsSync(join(home, 'cordis.patch.yml'))).toBe(false)
+    } finally { vi.doUnmock('@deepseek-ai/dsh-app-boot'); await node.close() }
   })
 
   it('a CLI on the standalone node reaches a DSH session one hop away, gets its receipt, and keeps deposit and mail across a node restart', async () => {

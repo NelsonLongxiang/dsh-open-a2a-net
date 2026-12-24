@@ -1,6 +1,11 @@
 // @vitest-environment node
 /** #838 A: the effective network view and the offline checks. */
+import { writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
+import { mkdtempSync } from '../temp-dirs.ts'
+import { takesFrom } from '../../src/home-layer.ts'
 import {
   effectiveNetView,
   evaluateTargetCliChecks,
@@ -18,19 +23,27 @@ const running = (extra: Record<string, unknown> = {}) => ({ peers: [] as string[
 const base = { announce: true, claimRejects: [], boundMisses: [] }
 
 describe('readHomeBlock', () => {
-  it('reads what the home writer writes (JSON flow values) and says the block is present', () => {
-    const yaml = '- id: a2a\n  config:\n    peers: ["http://a.example:1"]\n    originClaimUrl: "http://self.example:3"\n    originClaimByPeer: {"http://a.example:1":"http://x.example:3"}\n    announce: true\n'
-    expect(readHomeBlock(yaml)).toEqual({ blockPresent: true, values: { peers: ['http://a.example:1'], originClaimUrl: 'http://self.example:3', originClaimByPeer: { 'http://a.example:1': 'http://x.example:3' } }, unparsed: [] })
+  const file = (yaml?: string): string => { const path = join(mkdtempSync(join(tmpdir(), 'net-doctor-')), 'cordis.patch.yml'); if (yaml !== undefined) writeFileSync(path, yaml); return path }
+  it('is what the host takes from the file, whatever else stands there, and only the network keys', () => {
+    const yaml = "- id: a2a\n  config: { originClaimUrl: 'http://old.example:3' }\n- id: a2a\n  config: { peers: ['http://a.example:1'], originClaimByPeer: { 'http://a.example:1': 'http://x.example:3' }, announce: true }\n"
+      + "- id: a2a\n  disabled: false\n- id: a2a\n  name: another-plugin\n  config: { originClaimUrl: 'http://x.example:3' }\n- id: other\n  config: { originClaimUrl: 'http://x.example:3' }\n"
+    expect(readHomeBlock(takesFrom(file(yaml)))).toStrictEqual({ blockPresent: true, values: { peers: ['http://a.example:1'], originClaimByPeer: { 'http://a.example:1': 'http://x.example:3' } }, unparsed: [] })
   })
-  it('reads a hand-written block list, and reports a block-style map as unparsed instead of guessing', () => {
-    const yaml = '- id: a2a\n  config:\n    peers:\n      - http://a.example:1\n      - "http://b.example:2"\n    originClaimByPeer:\n      http://a.example:1: http://x\n'
-    const block = readHomeBlock(yaml)
-    expect(block.values.peers).toEqual(['http://a.example:1', 'http://b.example:2'])
-    expect(block.unparsed).toEqual(['originClaimByPeer'])
+  it('a value the host works out when it starts is named, not guessed', () => {
+    expect(readHomeBlock(takesFrom(file('- id: a2a\n  config: { originClaimUrl: !!js process.env.URL, peers: [!!js process.env.PEER], originClaimPinnedKeys: true }\n'))))
+      .toStrictEqual({ blockPresent: true, values: { originClaimPinnedKeys: true }, unparsed: ['peers', 'originClaimUrl'] })
   })
-  it('no a2a entry, or an entry without config, is no block', () => {
-    expect(readHomeBlock('')).toMatchObject({ blockPresent: false, values: {} })
-    expect(readHomeBlock('- id: a2a\n')).toMatchObject({ blockPresent: false })
+  it('no file, no a2a entry, or an entry without config, is no block', () => {
+    for (const yaml of [undefined, '[]\n', '- id: a2a\n  disabled: false\n', '- id: other\n  config: { peers: [] }\n']) expect(readHomeBlock(takesFrom(file(yaml)))).toStrictEqual({ blockPresent: false, values: {}, unparsed: [] })
+  })
+  it.each([
+    [Error('3:13'), 'The host cannot read its home settings file as it is now (it stops at 3:13, line:column), and will not start again before that is mended.'],
+    [Error(''), 'The host cannot read its home settings file as it is now, and will not start again before that is mended.'],
+    [undefined, 'The home settings file was not read: the host\'s own reader is not at hand. A standalone node (`a2a-net serve`) does not use that file: it has its settings in node.json.'],
+  ])('a file that could not be read is said so in the notes, and no layer is named (%s)', (read, note) => {
+    const view = effectiveNetView({ running: running({ peers: ['http://a'] }), defaults: NET_KEY_DEFAULTS, home: readHomeBlock(read) })
+    expect(view.notes).toEqual([note])
+    expect(view.rows.map(row => [row.key, row.source, row.fileState])).toEqual(Object.keys(NET_KEY_DEFAULTS).map(key => [key, 'unknown', 'unparsed']))
   })
 })
 

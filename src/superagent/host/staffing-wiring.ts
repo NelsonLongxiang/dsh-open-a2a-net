@@ -11,7 +11,7 @@ import { isRemoteMemberRef, type CanvasStore } from '../../canvas-store.ts'
 import { addCanvasMember } from '../../canvas-member-write.ts'
 import { linkCanvasRequester } from '../../canvas-root.ts'
 import type { CliHomeDecision } from '../../cli-home.ts'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { HOME_FILES } from '../../home-layer.ts'
 import { homeA2aWrittenSinceBoot, writeHomeA2a } from '../../owner-settings.ts'
 import { Config as ConfigSchema } from '../../config.ts'
 import type { NetworkSettings } from './staffing.ts'
@@ -148,7 +148,7 @@ export function networkDeps(home: string, running: Readonly<Record<string, unkno
       try {
         const out = writeHomeA2a(home, { ...(announce !== undefined ? { announce } : {}), ...(teamScope !== undefined ? { teamScope } : {}), network },
           running, ConfigSchema({} as never) as unknown as Record<string, unknown>,
-          { exists: existsSync, read: p => readFileSync(p, 'utf8'), write: (p, s) => writeFileSync(p, s, 'utf8'), mkdir: p => { mkdirSync(p, { recursive: true }) } })
+          HOME_FILES)
         if (!out.ok) return { ok: false, error: out.error }
         return { ok: true }
       } catch (error) { return { ok: false, error: `home-layer write failed: ${error instanceof Error ? error.message : String(error)}` } }

@@ -116,6 +116,8 @@ npm i @nelsonlongxiang/dsh-open-a2a-net@0.6.39 @deepseek-ai/cordis@4.0.5 @deepse
 
 固定由 serve 设定、文件里改不了的键：`sessionNodes: true`（挂载控制面）；`announce` 默认 `true`。
 
+设置只在这份文件里：工作台上的属主设置和「主机」页在独立节点上改不了它（会答「没有写入」），改好文件后重启节点。
+
 ## 4. 前台试跑
 
 ```bash
