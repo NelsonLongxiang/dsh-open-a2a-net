@@ -5,6 +5,7 @@
  * direct message from the host's process face (`[A2A roster]`, task id `roster-<host fp8>-<epoch ms>`): no debt, no queue
  * slot, no receipt owed. It is information for people, never authority.
  */
+import { unattended } from '../../unattended.ts'
 
 /** How often a snapshot goes out anyway, how long a change settles before it goes, and how often the team is looked at. */
 export const ROSTER_EVERY_MS = 5 * 60_000
@@ -95,7 +96,7 @@ export class RosterReports {
 
   constructor(private readonly d: RosterDeps) {}
 
-  start(interval: (fn: () => void, ms: number) => () => void): void { this.stop ??= interval(() => { void this.tick() }, ROSTER_TICK_MS) }
+  start(interval: (fn: () => void, ms: number) => () => void): void { this.stop ??= interval(() => { unattended(this.d.logger, 'superagent: the team report', () => this.tick()) }, ROSTER_TICK_MS) }
   close(): void { this.stop?.(); this.stop = undefined }
 
   /** One look at the team: a snapshot goes out when it is due (5 minutes on, or a change settled for 30 seconds). */

@@ -17,6 +17,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
 import { cliEnv } from './harness.ts'
+import { BlobStore } from '../../src/blob-store.ts'
 import { DecisionBook } from '../../src/superagent/host/decisions.ts'
 vi.mock('../../src/superagent/host/ygl-home.ts', async importOriginal => {
   const actual = await importOriginal<typeof import('../../src/superagent/host/ygl-home.ts')>()
@@ -616,6 +617,16 @@ describe('#929 remaining user CLI items: minimal-delegate auth closure, attachme
       const bareAnswer = await m.post('/__dsh_a2a/superagent/decisions', { teamId: '', how: 'answer', ticketId: 'missing', text: 'bare' }, { 'X-API-Key': 'secret-control-key' })
       expect([401, 403]).toContain(bareAnswer.status)
       expect(bareAnswer.body).toMatchObject({ ok: false, code: 'owner-proof' })
+
+      // A file the disk does not take: the upload is answered.
+      const full = vi.spyOn(BlobStore.prototype, 'stage').mockImplementation(() => { throw new Error('disk full') })
+      const unkept = fetch(`${m.baseUrl}/__dsh_a2a/superagent/decisions/file?teamId=&id=${encodeURIComponent(cardId)}&name=a.txt`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/octet-stream', 'X-DSH-Owner-Delegate': m.minimalDelegate.token, Connection: 'close' },
+        body: 'x',
+      }).then(async res => ({ status: res.status, body: await res.json() }))
+      expect(await Promise.race([unkept, new Promise(done => { setTimeout(done, 2_000, 'no answer') })])).toMatchObject({ status: 500, body: { code: 'internal-error' } })
+      full.mockRestore()
 
       // 4. Minimal delegate withdraws the card via CLI (`user decide <id> --withdraw --reason`), persists cleanly, and allows re-proposal.
       const okWithdraw = await m.runCli(['user', 'decide', cardId, '--withdraw', '--reason', 'Superseded by newer plan', '--json'])

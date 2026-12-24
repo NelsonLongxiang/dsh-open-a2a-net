@@ -871,7 +871,7 @@ export function registerPairFaces(webServer: WebServer, d: PairFaceDeps): void {
     kind: 'exact',
     path: '/__dsh_a2a/pair',
     handler: d.controlRoute((req: IncomingMessage, res: ServerResponse) => {
-      void (async () => {
+      return (async () => {
         if (req.method !== 'GET' && req.method !== 'POST') {
           refuseControl(res, 405, 'method', 'GET or POST only')
           return

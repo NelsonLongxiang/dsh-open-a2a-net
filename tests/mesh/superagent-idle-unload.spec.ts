@@ -27,8 +27,8 @@ vi.mock('../../src/session-transcript.ts', async importOriginal => {
   const actual = await importOriginal<typeof import('../../src/session-transcript.ts')>()
   return { ...actual, projectRecentTranscriptEvents: (...[events, limits]: Parameters<typeof actual.projectRecentTranscriptEvents>) => { kept.push(events); return actual.projectRecentTranscriptEvents(events, limits) } }
 })
-/** Once stopped, the next sweep never ends, and no other begins. */
-const sweeps = vi.hoisted(() => ({ stopped: false }))
+/** Once stopped, the next sweep never ends, and no other begins. One that fails does so once. */
+const sweeps = vi.hoisted(() => ({ stopped: false, fails: false }))
 /** How long a sweep that unloaded somebody waits before it has their memory given back; the product's is a second. */
 const settle = vi.hoisted(() => ({ ms: 50 }))
 vi.mock('../../src/superagent/host/member-idle-unload.ts', async importOriginal => {
@@ -44,7 +44,7 @@ vi.mock('../../src/superagent/host/member-idle-unload.ts', async importOriginal 
     get IDLE_UNLOAD_SETTLE_MS() { return settle.ms },
     // A page's word that it holds a member open counts for three minutes; here for one second.
     OPEN_IN_PAGE_MS: 1_000,
-    runIdleUnloadSweep: (deps: Parameters<typeof actual.runIdleUnloadSweep>[0]) => sweeps.stopped ? new Promise(() => {}) : actual.runIdleUnloadSweep({ ...deps, release: async id => { const out = await deps.release(id); released.push(out); return out } }),
+    runIdleUnloadSweep: (deps: Parameters<typeof actual.runIdleUnloadSweep>[0]) => sweeps.fails ? (sweeps.fails = false, Promise.reject(new Error('disk full'))) : sweeps.stopped ? new Promise(() => {}) : actual.runIdleUnloadSweep({ ...deps, release: async id => { const out = await deps.release(id); released.push(out); return out } }),
   }
 })
 // The owner's releases are looked at once a minute; here every 50 ms.
@@ -67,7 +67,7 @@ import { SuperagentHost } from '../../src/superagent/host/index.ts'
 import { mkdtempSync } from '../temp-dirs.ts'
 import { templatesQueue } from '../templates-queue.ts'
 import { envelopeFor } from '../wire/envelope.ts'
-import { MockGuiConnection, bootWebServerContext, mockGuiLogin } from './harness.ts'
+import { MockGuiConnection, bootWebServerContext, mockGuiLogin, warned } from './harness.ts'
 
 class ManyAgents extends Service {
   map = new Map<string, Agent>()
@@ -297,7 +297,7 @@ async function mount(extra: Partial<Config> = {}, opts: MountOptions = {}) {
 
 const wait = async (ms: number): Promise<void> => { await new Promise(resolve => setTimeout(resolve, ms)) }
 
-beforeEach(() => { released.length = 0; sweeps.stopped = false; settle.ms = 50; Object.assign(collect, { times: 0, frees: () => {} }); vi.stubGlobal('WebSocket', function throwOnSocket() { throw new Error('no socket') }) })
+beforeEach(() => { released.length = 0; Object.assign(sweeps, { stopped: false, fails: false }); settle.ms = 50; Object.assign(collect, { times: 0, frees: () => {} }); vi.stubGlobal('WebSocket', function throwOnSocket() { throw new Error('no socket') }) })
 afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs() })
 /** From here on nothing is unloaded, and no sweep asks for a wake: what happens is what the session's load itself does. */
 const noMoreSweeps = (): void => { sweeps.stopped = true }
@@ -400,6 +400,17 @@ describe('a member the host unloaded for being idle (#1488)', () => {
       expect(m.resumed).toEqual(resumed)
     } finally { await m.dispose() }
   }, 30_000)
+
+  it('sleeps at the next look when one has failed, which is a line in the log', async () => {
+    const m = await mount()
+    try {
+      const lines = warned(m.ctx)
+      sweeps.fails = true
+      await vi.waitFor(() => { expect(lines).toEqual([expect.stringMatching(/^a2a: the look for idle sessions failed: Error: disk full\n +at /)]) })
+      m.idle()
+      await m.gone(m.M)
+    } finally { await m.dispose() }
+  })
 
   it('stays loaded on a host where nobody is to sleep', async () => {
     const m = await mount({ superagentIdleUnload: false })

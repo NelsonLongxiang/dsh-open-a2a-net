@@ -32,7 +32,7 @@ import { isRootOriginUrl, unknownHostText } from '../origin-claim.ts'
 import { claimCovers } from '../task-auth.ts'
 import { splitQualifiedMember } from '../canvas-member.ts'
 import type { OriginClaimResult } from './wire.ts'
-import { registerFace } from './route-policy.ts'
+import { attended, registerFace } from './route-policy.ts'
 
 /** Pulls per proven signer (host zone or CLI handle) in a sliding minute (design §8; the FloodGuard figure). */
 export const BLOB_PULLS_PER_MINUTE = 16
@@ -208,13 +208,13 @@ export function registerFileFaces(webServer: WebServer, d: FileFaceDeps): void {
         if (size > BLOB_FILE_MAX) { over = true; return }
         if (!over) chunks.push(chunk)
       })
-      req.on('end', () => {
+      req.on('end', () => attended(res, ctx, () => {
         if (over) { json(res, 413, { ok: false, code: 'too-large', error: `the file channel takes at most ${String(BLOB_FILE_MAX)} bytes`, next: fileRefusalNext('too-large') }); return }
         const staged = blobStore.stage(Buffer.concat(chunks), { name, to, by, ...(taskId !== undefined ? { taskId } : {}) })
         // The reference names this host as its card does, which a page reached by another address cannot know.
         const from = d.ownOrigin?.() ?? ''
         json(res, staged.ok ? 200 : staged.code === 'too-large' ? 413 : staged.code === 'full' ? 507 : 400, { ...staged, ...(!staged.ok ? { next: staged.code === 'full' ? 'ask the host operator to free blob store space, or wait for grants to expire before retrying' : fileRefusalNext(staged.code) } : from !== '' ? { ref: formatFileRef({ sha256: staged.sha256, size: staged.size, name: staged.name, from }) } : {}) })
-      })
+      }))
     }),
   }), 'a2a: file-channel stage face')
 

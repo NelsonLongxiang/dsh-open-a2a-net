@@ -5,6 +5,7 @@
 import { mkdtempSync } from '../temp-dirs.ts'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { format } from 'node:util'
 import { describe, expect, it } from 'vitest'
 import { TaskLedger } from '../../src/task-ledger.ts'
 import { formatReceipt, holdsRow, parseReceipt, receiptExtras, receiptTaskId } from '../../src/receipt.ts'
@@ -71,7 +72,7 @@ function ticket(id: string, triggerId: string, stage: 'queued' | 'working' | 'wa
     ...(stage === 'ended' ? { ended: { at: AT, by: 'executor', outcome: 'completed' } } : {}), ...(stage === 'blocked' ? { answers: [] } : {}) }
 }
 
-function sender(tickets: any[], options: { gone?: boolean; answered?: string[]; extraTriggers?: Record<string, any> } = {}) {
+function sender(tickets: any[], options: { gone?: boolean; answered?: string[]; extraTriggers?: Record<string, any>; full?: string[] } = {}) {
   let now = Date.parse(AT)
   const sent: Array<{ task: string; step: any }> = []
   let saved: Record<string, any> | undefined
@@ -89,7 +90,7 @@ function sender(tickets: any[], options: { gone?: boolean; answered?: string[]; 
     store,
     a2a: { progress: async (address: Record<string, string>, step: unknown) => { if (options.gone) return 'gone'; sent.push({ task: address.task!, step }); return 'sent' } } as never,
     on: () => true, nowMs: () => now, seatOf: id => ({ seat: `dsh/${id}` }), queueAhead: () => 2, answered: task => options.answered?.includes(task) ?? false,
-    load: () => undefined, save: value => { saved = value }, logger: { info: () => {}, warn: () => {} },
+    load: () => undefined, save: value => { if (options.full !== undefined) throw new Error('disk full'); saved = value }, logger: { info: () => {}, warn: (text, ...args) => { options.full?.push(format(text, ...args)) } },
   })
   const tick = async () => { syncTickets(); p.tick(); for (let i = 0; i < 5; i++) await new Promise(r => setTimeout(r, 1)) }
   return { p, store, sent, tick, advance: (ms: number) => { now += ms }, saved: () => saved }
@@ -102,6 +103,15 @@ describe('superagent sends progress', () => {
     expect(progressState(ticket('a', 't', 'waiting'))).toBe('waiting')
     expect(progressState(ticket('a', 't', 'ready'))).toBeUndefined()
     expect(progressState(ticket('a', 't', 'ended'))).toBeUndefined()
+  })
+
+  it('a step that cannot be written down is a line in the log, and the next one goes out', async () => {
+    const full: string[] = [], tickets = [ticket('tk1', 'tr1', 'queued')], s = sender(tickets, { full })
+    await s.tick()
+    expect(full).toEqual([expect.stringMatching(/^superagent: progress not kept: Error: disk full\n +at /)])
+    tickets[0] = ticket('tk1', 'tr1', 'blocked')
+    await s.tick()
+    expect(s.sent.map(({ step }) => step.n)).toEqual([1, 2])
   })
 
   it('a step when the view changes, numbered from 1, with who holds it, how many are ahead, and the tickets the request became', async () => {

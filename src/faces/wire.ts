@@ -46,7 +46,7 @@ import type {RequestRecoveryRuntime} from '../request-recovery-runtime.ts'
 import type {RecoveryBinding,RecoveryClaim} from '../request-recovery.ts'
 import { WIRE_ERROR_PAYLOAD_TOO_LARGE, withinRouteBodyCap } from '../transport-caps.ts'
 import { WakeBlockedError, wakeRefusalText } from '../wake-guard.ts'
-import { registerFace } from './route-policy.ts'
+import { attended, registerFace } from './route-policy.ts'
 import { shortSessionId } from '../session-short-id.ts'
 
 /**
@@ -643,7 +643,7 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
           res.end()
         }
       })
-      req.on('end', () => {
+      req.on('end', () => attended(res, ctx, () => {
         if (overflowed) {
           if (!res.writableEnded && !res.headersSent) {
             const payload = JSON.stringify({ error: 'payload too large', code: WIRE_ERROR_PAYLOAD_TOO_LARGE, next: wireFaceRefusalNext('too-large') })
@@ -725,7 +725,7 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
         )
         res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
         res.end(payload)
-      })
+      }))
     },
   }), 'a2a: query endpoint')
 
@@ -1532,7 +1532,7 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
             if (agent !== undefined) { await deliver(agent); return }
             if (wake?.kind === 'flight') {
               wakePending = true
-              void wake.flight.then(deliver, (error: unknown) => {
+              await wake.flight.then(deliver, (error: unknown) => {
                 journalSlot?.()
                 refuseNoWait(error instanceof WakeBlockedError
                   ? wakeRefusalText(error.reason, error.message)
@@ -1553,7 +1553,7 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
                       refuseNoWait(selfRouteText(team))
                       return
                     }
-                    deliver(live); return
+                    await deliver(live); return
                   }
                 }
                 if (wake?.kind === 'no-match' && verifiedHandoff === undefined) { await forwardMiss(noColdMatchText(team)); return }

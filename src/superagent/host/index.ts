@@ -178,6 +178,7 @@ import { teamYglHome, teamYglProject, teamYglScope, YGL_UNKNOWN } from './ygl-ho
 import { NamedDispatch, WAIT, SWAP } from './named-dispatch.ts'
 import { RootDispatch, childLabel, isChildTeam } from './root-dispatch.ts'
 import { splitTeamRef } from '../../canvas-member.ts'
+import { unattended } from '../../unattended.ts'
 
 /** superagent-root-team R7: the rule a child team on this instance gets for its root's requests. */
 function workbenchRequestError(body: string, thread?: string): string | undefined {
@@ -472,7 +473,7 @@ export class SuperagentHost {
     this.exclusionsPath = join(dir, 'credential-exclusions.json')
     try { const raw = JSON.parse(readFileSync(this.exclusionsPath, 'utf8')) as unknown; if (raw !== null && typeof raw === 'object' && !Array.isArray(raw)) for (const [trigger, session] of Object.entries(raw as Record<string, unknown>)) if (typeof session === 'string') this.credentialExclusions.set(trigger, session) } catch { /* none yet */ }
     const assessor: Assessor = {
-      request: candidate => { this.candidates.set(candidate.evalId, { candidate, delivered: false }); queueMicrotask(() => this.flushCandidates()) },
+      request: candidate => { this.candidates.set(candidate.evalId, { candidate, delivered: false }); queueMicrotask(() => { unattended(d.logger, 'superagent: handing the router a card', () => { this.flushCandidates() }) }) },
       release: evalId => { this.candidates.delete(evalId) },
     }
     this.splits = new SplitBook(join(dir, 'split.json'))
@@ -2586,7 +2587,7 @@ export class SuperagentHost {
   /** Whether cards that depend on the installed ygl-trees may go out yet (#739 review R1). */
   private yglReady(): boolean { return this.d.yglReady?.() !== false }
   /** Send what the ygl-trees barrier held: undelivered candidates and waiting launches. */
-  resumeHeld(): void { if (!this.yglReady()) return; this.flushCandidates(); this.executor.launch() }
+  resumeHeld(): void { if (this.yglReady()) unattended(this.d.logger, 'superagent: sending what waited', () => { this.flushCandidates(); this.executor.launch() }) }
   private ensureYglProject(): void { const project = this.yglProject(); if (project !== undefined) { try { this.d.ensureYglProject?.(project) } catch { /* best effort */ } } }
   private yglRouterLines(router: string): string[] {
     const project = this.yglProject()
@@ -5321,7 +5322,7 @@ export class SuperagentHost {
     const binding = local === undefined ? undefined : this.peerChannels.binding('served:' + local)
     if (!local || !binding || !served.members.includes(local)) return { ok: false, code: 'not-member' }
     if (op === 'peer-channel-binding') return { ok: true, binding }
-    if (op === 'peer-channel-refresh') { void this.refreshPeerGrants(local); return { ok: true } }
+    if (op === 'peer-channel-refresh') { unattended(this.d.logger, 'superagent: reading what a member may write to', () => this.refreshPeerGrants(local)); return { ok: true } }
     if (op === 'peer-channel-status') {
       const query = readPeerStatusQuery(raw)
       if (query === undefined || query.receivingBinding !== binding) return { ok: false, code: 'not-granted' }
@@ -7226,7 +7227,7 @@ export class SuperagentHost {
           return
         }
         this.d.logger.warn('superagent: workbench reply %s to remote member %s remains pending', row.message.id, proposer.target)
-      }, () => {
+      }).catch(() => {
         this.d.logger.warn('superagent: workbench reply %s to remote member %s failed; remains pending', row.message.id, proposer.target)
       }).finally(() => { this.sending.delete(row.message.id) })
       return
@@ -7520,9 +7521,9 @@ export class SuperagentHost {
     this.questionTick()
   }
 
-  /** One pass, timed (#1164): a slow one is logged. What the pass does is {@link runPass}. */
+  /** One pass, timed (#1164): a slow one is logged. What the pass does is {@link runPass}; what one that failed left is the next one's. */
   pass(): void {
-    this.store.meter.timePass(() => { this.runPass() }, line => { this.d.logger.warn('superagent: %s', line) })
+    unattended(this.d.logger, 'superagent: the pass', () => { this.store.meter.timePass(() => { this.runPass() }, line => { this.d.logger.warn('superagent: %s', line) }) })
   }
 
   private runPass(): void {

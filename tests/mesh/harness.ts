@@ -14,6 +14,7 @@ import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { tmpdir } from 'node:os'
 import * as net from 'node:net'
+import { format } from 'node:util'
 import { Context, Service } from '@deepseek-ai/cordis'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime, { validateJsonSchemaValue } from '@deepseek-ai/dsh-tools'
@@ -430,6 +431,13 @@ export async function bootNode(options: MeshNodeOptions): Promise<MeshNode> {
 }
 
 /** POST one JSON body to a node's route. */
+/** What the plugin warns of in its host's log from here on, a text each. */
+export function warned(ctx: Context): string[] {
+  const texts: string[] = []
+  ctx.logger.exporter({ colors: 0, levels: { default: 3 }, export: ({ name, type, args }: { name: string; type: string; args: unknown[] }) => { if (name === 'a2a' && type === 'warn') texts.push(format(...args)) } } as never)
+  return texts
+}
+
 export const postJson = (url: string, path: string, body: unknown): Promise<Response> =>
   globalThis.fetch(`${url}${path}`, { method: 'POST', body: JSON.stringify(body) })
 

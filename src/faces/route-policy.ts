@@ -21,7 +21,11 @@
  * this module rather than written into each route literal (which the older
  * declaration would reject as an excess property).
  */
+import type { ServerResponse } from 'node:http'
+import type { Context } from '@deepseek-ai/cordis'
 import type WebServer from '@deepseek-ai/dsh-host-webserver'
+import { controlRefusalNext } from '../control-refusal.ts'
+import { thrown } from '../unattended.ts'
 
 type Route = Parameters<WebServer['register']>[0]
 
@@ -54,4 +58,21 @@ export function withOwnAdmission(route: Route): OwnedRoute {
  */
 export function registerFace(webServer: WebServer, route: Route): () => void {
   return webServer.register(withOwnAdmission(route))
+}
+
+/**
+ * Do a face's work, and answer when it fails. The web server answers for what a handler throws or returns; what a listener of
+ * the request throws, and a promise nobody waits for, it does not see.
+ * @param res - the answer to give when the work gave none.
+ * @param ctx - its log is told the cause.
+ * @param work - the work; what it returns is waited for.
+ */
+export function attended(res: ServerResponse, ctx: Pick<Context, 'logger'>, work: () => unknown): void {
+  void (async () => { await work() })().catch((error: unknown) => {
+    ctx.logger('a2a').warn('control route failed: %s', thrown(error))
+    if (!res.headersSent) {
+      res.writeHead(500, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ code: 'internal-error', error: 'internal error', next: controlRefusalNext('internal-error') }))
+    } else if (!res.writableEnded) res.destroy() // An answer broken off is not to look like a whole one.
+  })
 }

@@ -1,7 +1,10 @@
 import { readFileSync, readdirSync } from 'node:fs'
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { join } from 'node:path'
+import { format } from 'node:util'
 import { describe, expect, it } from 'vitest'
-import { OWN_ADMISSION, registerFace, withOwnAdmission } from '../../src/faces/route-policy.ts'
+import { OWN_ADMISSION, attended, registerFace, withOwnAdmission } from '../../src/faces/route-policy.ts'
 
 /**
  * The host-side policy decision, restated from the 0.3.0 web server: a route
@@ -88,5 +91,26 @@ describe('#1450 every a2a HTTP face goes through the policy (no route bypasses i
       if (/\bauth:\s*['"]/.test(text)) writers.push(file.slice(SRC.length + 1))
     }
     expect(writers, 'a per-route policy written elsewhere would split the admission contract').toEqual([])
+  })
+})
+
+describe('attended: a face whose work fails', () => {
+  it('breaks off an answer that was begun, tells the log why and where, and leaves a finished one alone', async () => {
+    const told: string[] = [], ctx = { logger: () => ({ warn: (text: string, ...words: unknown[]) => { told.push(format(text, ...words)) } }) }
+    const server = createServer((req, res) => {
+      attended(res, ctx as never, async () => {
+        res.writeHead(200)
+        await new Promise(done => { res.write('half', done) })
+        if (req.url === '/whole') res.end(', whole')
+        throw new Error(`disk full at ${String(req.url)}`)
+      })
+    })
+    await new Promise<void>(done => { server.listen(0, '127.0.0.1', done) })
+    try {
+      const read = async (path: string): Promise<string> => await (await fetch(`http://127.0.0.1:${String((server.address() as AddressInfo).port)}${path}`, { signal: AbortSignal.timeout(2_000) })).text()
+      await expect(read('/half')).rejects.toThrow('terminated')
+      expect(await read('/whole')).toBe('half, whole')
+      expect(told).toEqual(['/half', '/whole'].map(path => expect.stringMatching(new RegExp(`^control route failed: Error: disk full at ${path}\\n +at `))))
+    } finally { server.close(); server.closeAllConnections() }
   })
 })

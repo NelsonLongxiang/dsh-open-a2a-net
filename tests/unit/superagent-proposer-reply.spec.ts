@@ -18,6 +18,7 @@ interface TeamFixtureOpts {
   loaded?: Set<string>
   signedPost?: (url: string, path: string, body: unknown) => Promise<Record<string, unknown>>
   remoteUrl?: string
+  warned?: string[]
 }
 
 function makeTeam(opts: TeamFixtureOpts = {}) {
@@ -35,7 +36,7 @@ function makeTeam(opts: TeamFixtureOpts = {}) {
   const h = new SuperagentHost({
     canvasTeam: (name: string) => name === 'team' ? { local: ['session-r', 'session-a', 'session-b', 'session-o'], remote: [remote] } : undefined,
     home,
-    logger: { info: () => {}, warn: () => {} },
+    logger: { info: () => {}, warn: (text: string) => { opts.warned?.push(text) } },
     deliverToSession: (id: string, text: string) => {
       if (!loaded.has(id)) return false
       sent.push([id, text])
@@ -291,6 +292,23 @@ describe('#1019 workbench proposer reply delivery', () => {
       ])
       expect(m.h.health().some(p => p.code === 'reply-undelivered')).toBe(false)
     } finally { await m.h.stop(); await memberHost.stop() }
+  })
+
+  it('a reply that a member on another host took, and that could not be noted, is a line in the log and goes out again', async () => {
+    const warned: string[] = [], m = makeTeam({ warned, signedPost: async () => ({ ok: true }) })
+    try {
+      const filed = m.h.remoteEvent('ticket-request', REMOTE.ref.replace(/@[0-9a-f]{8}$/, ''), REMOTE.key, { text: '远端成员提出的任务' }) as Record<string, any>
+      m.h.pass()
+      const accepted = m.route({ trigger_id: filed.trigger_id, kind: 'accept', title: '远端任务', scope: 's', reason: 'r', member: 'session-b' })
+      await vi.waitFor(() => { expect(m.h.executor.list().some(b => b.ticketId === accepted.ticket_id && b.member === 'session-b')).toBe(true) })
+      expect(m.h.report('session-b', { state: 'ready', summary: '远端任务已完成' }, accepted.ticket_id)).toMatchObject({ ok: true })
+      vi.spyOn(m.h as unknown as { recordReplySent(id: string): void }, 'recordReplySent').mockImplementationOnce(() => { throw new Error('disk full') })
+      const { reply } = await m.callTool('superagent_reply', 'session-r', { purpose: 'result', ticket_id: accepted.ticket_id, text: '远端任务已搞定。' })
+      await vi.waitFor(() => { expect(warned).toEqual(['superagent: workbench reply %s to remote member %s failed; remains pending']) })
+      expect(m.h.store.messages.get(reply.id)?.status).toBe('pending')
+      await m.flushAsync()
+      expect(m.h.store.messages.get(reply.id)?.status).toBe('sent')
+    } finally { await m.h.stop() }
   })
 
   it('acceptance 4b: host emits closeout receipt when member/observer ticket ends without a router reply', async () => {

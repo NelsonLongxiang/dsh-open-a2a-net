@@ -43,7 +43,7 @@ import type { StaffingExecutor, StaffingChange } from '../superagent/host/staffi
 import type { SidebarSends } from '../sidebar-sends.ts'
 import type { TranscriptCache } from '../session-log-page.ts'
 import { readPeerStatusQuery, type PeerStatusQuery } from '../superagent/host/peer-channel.ts'
-import { registerFace } from './route-policy.ts'
+import { attended, registerFace } from './route-policy.ts'
 
 /** What the superagent faces need from the host's closure. */
 export interface SuperagentFaceDeps {
@@ -1012,7 +1012,7 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
             if (size > BLOB_FILE_MAX) { over = true; return }
             if (!over) chunks.push(chunk)
           })
-          req.on('end', () => {
+          req.on('end', () => attended(res, ctx, () => {
             if (over) { send(413, { ok: false, code: 'too-large', error: `the file channel takes at most ${String(BLOB_FILE_MAX)} bytes` }); return }
             // Re-verify target card, ticket, canvas, and question generation right before persisting to disk so a card
             // that changed or closed during upload leaves zero staged blobs/grants.
@@ -1038,7 +1038,7 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
               ...(staged.ok && from !== '' ? { ref: formatFileRef({ sha256: staged.sha256, size: staged.size, name: staged.name, from }) } : {}),
               ...(staged.ok ? { cardId: freshCard.id, teamId, ...(freshVersion !== undefined ? { questionVersion: freshVersion } : {}) } : {}),
             })
-          })
+          }))
           return
         }
         if (req.method !== 'GET') { fail(405, 'GET or POST only'); return }
@@ -1067,7 +1067,7 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
         // In-process modelCatalog (review of #566): the HTTP face answers 401 without a browser cookie.
         const controller = (ctx as unknown as { get?(name: string): { modelCatalog?(request: unknown): Promise<unknown> } | undefined }).get?.('sessionController')
         if (controller?.modelCatalog === undefined) { send(200, { ok: false, code: 'no-service' }); return }
-        void controller.modelCatalog({}).then(catalog => { send(200, catalog as Record<string, unknown>) }, (error: unknown) => { send(200, { ok: false, code: 'catalog', error: String(error) }) })
+        return controller.modelCatalog({}).then(catalog => { send(200, catalog as Record<string, unknown>) }, (error: unknown) => { send(200, { ok: false, code: 'catalog', error: String(error) }) })
       }),
     }), 'a2a: superagent models face')
     // Design M3/M5: the instance's teams, and adding one.
