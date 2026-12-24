@@ -22,6 +22,7 @@ import type { ArchivedRow, DeadRow, PendingRow, RemoteRow, SentWork, StateBody }
 import { overHour, VERDICTS } from './wb-ledger'
 import { displayName } from './stage-name'
 import { asleep, sleepLine } from './sleep'
+import { isClient } from './harness-names'
 
 /** Chat target: a node picked on the board or in the directory. Session and
  *  log read the local transcript; remote rows and peers read through the
@@ -218,7 +219,7 @@ export function createChatDrawer(deps: ChatDrawerDeps): ChatDrawer {
   /** Which transcript a target reads (undefined: listing or no reader wired). */
   function transcriptKey(t: ChatTarget): string | undefined {
     if (t.kind === 'session' || t.kind === 'log') return deps.sessionLog !== undefined ? `local:${t.id}` : undefined
-    if (t.kind === 'remote') return deps.remoteSessionLog !== undefined ? `remote:${t.team}` : undefined
+    if (t.kind === 'remote') return deps.remoteSessionLog !== undefined && !isClient(t.team) ? `remote:${t.team}` : undefined
     if (t.picked !== undefined && t.url !== undefined && deps.remoteSessionLog !== undefined) return `peer:${t.url}:${t.picked}`
     return undefined
   }
@@ -236,7 +237,7 @@ export function createChatDrawer(deps: ChatDrawerDeps): ChatDrawer {
     const cold = t.kind === 'log' || t.kind === 'remote' || (t.kind === 'session' && t.live === false)
     dot.className = `wb-chat-dot ${t.kind === 'peer' ? 'is-peer' : cold ? 'is-cold' : 'is-live'}`
     const row = t.kind === 'session' ? last?.sessions?.find(s => s.id === t.id) : undefined
-    dot.title = t.kind === 'peer' ? '对端主机' : t.kind === 'log' ? '只读日志' : t.kind === 'remote' ? '远端会话' : row !== undefined && asleep(row) ? sleepLine(row) : t.live === false ? '冷会话' : '在线'
+    dot.title = t.kind === 'peer' ? '对端主机' : t.kind === 'log' ? '只读日志' : t.kind === 'remote' ? (isClient(t.team) ? '命令行客户端' : '远端会话') : row !== undefined && asleep(row) ? sleepLine(row) : t.live === false ? '冷会话' : '在线'
     title.textContent = t.kind === 'peer' && t.picked !== undefined ? `…${t.picked.slice(-12)}` : t.title
     sub.textContent = t.kind === 'peer' && t.picked !== undefined ? t.title : t.sub
     back.hidden = !(t.kind === 'peer' && t.picked !== undefined)
@@ -276,6 +277,7 @@ export function createChatDrawer(deps: ChatDrawerDeps): ChatDrawer {
   function noticeText(t: ChatTarget): string {
     if (t.kind === 'log') return '只读日志 —— 此会话当前不在网络目录（可能已归档或未入网）。'
     if (t.kind === 'remote') {
+      if (isClient(t.team)) return '命令行客户端 —— 它的对话记录在它自己那里；这里是从本页发给它的消息和它的回执。'
       return deps.remoteSessionLog !== undefined
         ? '远端会话 —— 经本机代理从对端 /a2a/log 读取最近对话。'
         : '远端节点的对话记录在对端机器上；本页的代理读取面未启用。'

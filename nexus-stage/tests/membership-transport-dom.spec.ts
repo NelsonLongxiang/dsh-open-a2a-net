@@ -67,6 +67,29 @@ describe('membership HTTP adapter: confirmed outcomes and visible failures', () 
   })
 })
 
+it('the board says which harness a member of another host runs in, and follows when it says another', async () => {
+  let harness: string | undefined
+  vi.stubGlobal('fetch', async (input: string | URL | Request) => {
+    const path = String(input)
+    if (path === '/__dsh_a2a/state') return Response.json({ ...state, peers: [{ url: 'http://peer.example', link: 'linked' }], remote: [{ team: 'seat/0123456789abcdef', name: 'seat', via: 'http://peer.example', harness }] })
+    if (path === '/__dsh_a2a/canvas-layout') return Response.json({ layout: { version: 1, nodes: {}, frames: {} } })
+    if (path === '/__dsh_a2a/session-log') return Response.json({ ok: true, sessions: [], count: 0 })
+    if (path === '/__dsh_a2a/nodes') return Response.json({ bindings: [] })
+    return new Response('{}', { status: 404 })
+  })
+  await import('../src/main')
+  const said = () => document.querySelector('.p-node[data-id="member-seat-0123456789abcdef"] .sub')?.textContent
+  await vi.waitFor(() => expect(said()).toBe('harness 未知\nseat/0123456789abcdef'))
+  harness = 'antigravity'
+  await vi.advanceTimersByTimeAsync(3100)
+  await vi.waitFor(() => expect(said()).toBe('Antigravity\nseat/0123456789abcdef'))
+  // The board's search finds it by that, and says it in the hit.
+  const box = document.querySelector<HTMLInputElement>('.p-search-input')!
+  box.value = 'antigrav'
+  box.dispatchEvent(new Event('input', { bubbles: true }))
+  expect([...document.querySelectorAll('.p-search-hit')].map(hit => hit.textContent)).toEqual(['seat · Antigravity · seat/0123456789abcdef'])
+})
+
 it('a new team of sessions the host has not loaded: answers from before the last write arrive after it, and it stays in one piece', async () => {
   const names: Record<string, string> = { 'session-x': '广告花费', 'session-y': '领星导表' }, joined: string[] = [], members: string[] = [], held: Array<() => void> = []
   let made = false, hold = false

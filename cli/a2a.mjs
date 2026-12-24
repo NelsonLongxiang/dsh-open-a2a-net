@@ -27,6 +27,7 @@ import { execFileSync } from 'node:child_process'
 import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, join, resolve } from 'node:path'
+import { harnessesIn, harnessId, HARNESS_IDS } from './harness.mjs'
 
 // The identity home: A2A_CLI_HOME overrides the base directory (the
 // testability anchor — os.homedir() reads USERPROFILE on Windows, so a
@@ -53,7 +54,7 @@ const USAGE = `a2a-net CLI — aligned with the plugin's model tools ('a2a tools
 
 usage: a2a <command> [args] [--home URL] [--key <apiKey>] [--json]
 
-户口制:   init <name> [--uuid 16hex] [--force] · publish [--owes] [--declare progressReceipts,directedSeats,reworkReturns,teamRoster] · inbox [--new|--wait|--hook] · thread <context_id> · receipt <task_id> <result…> · receipt-read <task_id> <context_id> <from> · admission <caller> [--local] · revoke
+户口制:   init <name> [--harness ID] [--uuid 16hex] [--force] · publish [--harness ID] [--owes] [--declare progressReceipts,directedSeats,reworkReturns,teamRoster] · inbox [--new|--wait|--hook] · thread <context_id> · receipt <task_id> <result…> · receipt-read <task_id> <context_id> <from> · admission <caller> [--local] · revoke
 对齐面:   whoami [--standby [DIR[,DIR…]] [--warn-minutes N] [--require-standby] [--check-team TEAM]] · teams [query] · route <team> (<msg…> [--sync] [--context ID] [--task ID] | --check) · status · tasks [--readiness | --task ID] · probe · tell-host <msg…> [--task ID]
 CLI 专有: skills [name] [--json] [--root DIR] · tools (this alignment table) · doctor [--peer URL] · help · version (also --version)
 独立节点: serve [--config node.json] [--host 127.0.0.1|0.0.0.0] [--port N] [--home DIR]   (the network layer without a DSH instance)
@@ -72,6 +73,9 @@ pi 席位:  publish --pi-seat · publish --renew (keeps the last publish's decla
 
 host:     --home > $A2A_HOME > the home saved by 'a2a init --home URL' > ${DEFAULT_HOME}
 key:      --key > $A2A_KEY (prefer the env var: a --key value stays in shell history)
+harness:  every identity says which harness it runs in, signed into its card. init: --harness > $A2A_HARNESS > the harness this
+          command runs under, when it can be told. publish: --harness > what the identity says already > those two (a Pi seat is always pi)
+          ids: ${HARNESS_IDS.join(', ')} (no harness), or another
 pocket:   $A2A_POCKET_TOKEN (or $A2A_TOKEN) rides as the dsh_pocket_token cookie, for a host behind dsh-pocket
 message:  everything after <team> that is not a flag; put a message that starts with '-' after '--'
 route:    async by default (delivered + task id; the receipt comes to 'a2a inbox');
@@ -134,7 +138,7 @@ admission: admission <caller> [--local] [--json]   how <caller> would be admitte
 /** The capabilities a CLI identity may declare on its card (superagent-root-team S5). */
 // piSeat: docs/design/superagent-pi-platform.md P1 — this identity is a Pi seat (it may join a superagent team as a member).
 const DECLARABLE = ['progressReceipts', 'teamRoster', 'directedSeats', 'reworkReturns', 'piSeat']
-const VALUE_FLAGS = new Set(['--expect', '--peer', '--when', '--expires-hours', '--only', '--summary-max', '--feedback', '--poll-ms', '--declare', '--note', '--out', '--home', '--key', '--uuid', '--root', '--timeout', '--interval', '--max-retries', '--focus', '--context', '--task', '--after', '--limit', '--before', '--chars', '--request-id', '--reason', '--to', '--outcome', '--by', '--by-name', '--by-team', '--by-role', '--by-seat-id', '--artifacts', '--question-id', '--question-version', '--qv', '--options', '--default', '--progress', '--state', '--ahead', '--tickets', '--ticket', '--question', '--answers', '--pull-request', '--trigger', '--text', '--dir', '--recommended', '--level', '--member', '--approval', '--event', '--run', '--name', '--days', '--dsh-home', '--team', '--option', '--file', '--file-ref', '--data', '--token-file', '--port', '--builder', '--scene', '--plan', '--operation-id', '--assignment', '--pr', '--head', '--base', '--tree', '--verdict', '--replacement', '--shared-ref', '--ended-reason', '--delegate', '--warn-minutes', '--check-team'])
+const VALUE_FLAGS = new Set(['--harness', '--expect', '--peer', '--when', '--expires-hours', '--only', '--summary-max', '--feedback', '--poll-ms', '--declare', '--note', '--out', '--home', '--key', '--uuid', '--root', '--timeout', '--interval', '--max-retries', '--focus', '--context', '--task', '--after', '--limit', '--before', '--chars', '--request-id', '--reason', '--to', '--outcome', '--by', '--by-name', '--by-team', '--by-role', '--by-seat-id', '--artifacts', '--question-id', '--question-version', '--qv', '--options', '--default', '--progress', '--state', '--ahead', '--tickets', '--ticket', '--question', '--answers', '--pull-request', '--trigger', '--text', '--dir', '--recommended', '--level', '--member', '--approval', '--event', '--run', '--name', '--days', '--dsh-home', '--team', '--option', '--file', '--file-ref', '--data', '--token-file', '--port', '--builder', '--scene', '--plan', '--operation-id', '--assignment', '--pr', '--head', '--base', '--tree', '--verdict', '--replacement', '--shared-ref', '--ended-reason', '--delegate', '--warn-minutes', '--check-team'])
 const SWITCHES = new Set(['--open-only', '--summary', '--json', '--wake', '--force', '--help', '-h', '--new', '--peek', '--wait', '--hook', '--renew', '--sync', '--check', '--standby', '--require-standby', '--attention', '--acknowledged', '--owes', '--local', '--exit-class', '--pi-seat', '--transient', '--approve', '--withdraw', '--confirm-current', '--restart', '--all', '--force-deps', '--steer', '--queue', '--clear', '--clear-member', '--cleanup', '--readiness'])
 
 
@@ -228,6 +232,15 @@ function identity() {
   const id = storedIdentity()
   if (id === undefined) die('no identity — run: a2a init <agent-name>')
   return id
+}
+
+/** The harness a text names, or undefined without a text; one that is no id is a usage error. */
+const harnessNamed = (text, by) => text === undefined ? undefined
+  : harnessId(text) ?? usage(`${by} must be an id of up to 32 letters, digits and -, for example ${HARNESS_IDS.join(', ')}`)
+/** What this shell says it is: A2A_HARNESS, or else the one harness whose marks stand in it. */
+function shellHarness() {
+  const around = harnessesIn(process.env)
+  return harnessNamed(envValue('A2A_HARNESS'), 'A2A_HARNESS') ?? (around.length === 1 ? around[0] : undefined)
 }
 
 /** An environment variable set to the empty string counts as unset (#490). */
@@ -1302,7 +1315,7 @@ async function cmdPi() {
   console.log(`[pi] extension installed: ${target}`)
   const id = storedIdentity()
   console.log(id === undefined
-    ? '[pi] next: a2a-net init <seat-name> --home <team host URL>, then a2a-net publish --pi-seat'
+    ? '[pi] next: a2a-net init <seat-name> --harness pi --home <team host URL>, then a2a-net publish --pi-seat'
     : `[pi] next: a2a-net publish --pi-seat   (identity ${String(id.handle)}; its deposit must be on the team host)`)
   console.log('[pi] then the team owner adds this handle to the team canvas (planning view 建队); installing does not join a team')
 }
@@ -2437,10 +2450,20 @@ async function publishDeposit({ renew = false } = {}) {
     ? kept.declare.filter(name => DECLARABLE.includes(name))
     : [...(flag('--declare') ?? process.env.A2A_DECLARE ?? '').split(','), ...(has('--pi-seat') ? ['piSeat'] : [])].map(name => name.trim()).filter(name => DECLARABLE.includes(name))
   const owes = kept !== undefined ? kept.owes === true : has('--owes')
-  if (!renew) {
-    try { writeFileSync(IDENTITY, JSON.stringify({ ...id, published: { declare: [...new Set(declared)], owes } }, null, 2), { mode: 0o600 }) } catch { /* the card still goes out; a later renewal then falls back to its own flags */ }
+  // A Pi seat is Pi's; else `--harness` decides. Without it the identity goes on saying what it said; one that never did, made
+  // by an older client, takes it from the shell. A renewal only says it again: another's session may be running it.
+  const named = harnessNamed(flag('--harness'), '--harness')
+  const shell = renew ? undefined : shellHarness()
+  const harness = declared.includes('piSeat') ? 'pi' : named ?? harnessId(id.harness) ?? shell
+  if (harness === undefined) console.error(`[publish] this identity does not say which harness it runs in; say it once: a2a-net publish --harness <id>  (${HARNESS_IDS.join(', ')}, or another; script: no harness)`)
+  else if (named !== undefined && named !== harness) console.error(`[publish] a Pi seat runs in pi: --harness ${named} is left out; an identity that is no Pi seat is published without --pi-seat`)
+  else if (harness !== id.harness) console.error(`[publish] this identity says from now on that it runs in ${harness}; if that is wrong: a2a-net publish --harness <id>`)
+  else if (named === undefined && shell !== undefined && shell !== harness) console.error(`[publish] this identity says it runs in ${harness}, and this shell is ${shell}'s; if that is where it runs: a2a-net publish --harness ${shell}`)
+  if (!renew || harness !== id.harness) {
+    const published = renew ? id.published : { declare: [...new Set(declared)], owes }
+    try { writeFileSync(IDENTITY, JSON.stringify({ ...id, harness, published }, null, 2), { mode: 0o600 }) } catch { /* the card still goes out; a later renewal then falls back to its own flags */ }
   }
-  const capabilities = { route: true, async: true, ...(owes ? { owes: true } : {}), ...Object.fromEntries(declared.map(name => [name, true])) }
+  const capabilities = { route: true, async: true, ...(harness !== undefined ? { harness } : {}), ...(owes ? { owes: true } : {}), ...Object.fromEntries(declared.map(name => [name, true])) }
   const card = signCard({ name: id.name, session: `cli-${id.name}`, team: id.handle, capabilities, expiresAt: Date.now() + 2 * 24 * 60 * 60 * 1000 }, privateKey)
   const ts = Date.now()
   const sig = edSign(null, Buffer.from(JSON.stringify(['a2a-cli-publish', id.handle, ts])), privateKey).toString('base64')
@@ -2977,7 +3000,7 @@ async function main() {
   }
   if (cmd === 'init') {
     const name = positionals()[0]
-    if (name === undefined || !/^[a-z0-9-]{1,32}$/.test(name)) usage('usage: a2a init <agent-name> [--uuid 16hex] [--home URL] [--force]  (name: [a-z0-9-]{1,32})')
+    if (name === undefined || !/^[a-z0-9-]{1,32}$/.test(name)) usage('usage: a2a init <agent-name> [--harness ID] [--uuid 16hex] [--home URL] [--force]  (name: [a-z0-9-]{1,32})')
     const existing = storedIdentity()
     if (existing !== undefined && !has('--force')) {
       die(`[init] an identity already exists: ${String(existing.handle)} (${IDENTITY}).\n       --force replaces its key; the old handle's deposit then no longer verifies.`)
@@ -2986,14 +3009,20 @@ async function main() {
     if (uuid === undefined) uuid = randomUUID().replace(/-/g, '').slice(0, 16)
     if (!/^[0-9a-f]{16}$/.test(uuid)) usage('--uuid must be 16 hex chars (8 bytes)')
     const savedHome = flag('--home')?.replace(/\/$/, '')
+    const harness = harnessNamed(flag('--harness'), '--harness') ?? shellHarness()
+    if (harness === undefined) {
+      const around = harnessesIn(process.env)
+      usage(`[init] every identity says which harness it runs in, and ${around.length === 0 ? 'this shell shows none' : `this shell shows ${around.join(' and ')}`}.\n` +
+        `[init] next: a2a-net init ${name} --harness <id>  (${HARNESS_IDS.join(', ')}, or another; script: no harness)`)
+    }
     const { privateKey } = generateKeyPairSync('ed25519')
     mkdirSync(IDENTITY_DIR, { recursive: true })
     writeFileSync(IDENTITY, JSON.stringify({
-      name, uuid, handle: `${name}/${uuid}`,
+      name, uuid, handle: `${name}/${uuid}`, harness,
       ...(savedHome !== undefined ? { home: savedHome } : {}),
       privateKeyPem: privateKey.export({ format: 'pem', type: 'pkcs8' }),
     }, null, 2), { mode: 0o600 })
-    console.log(`[init] ${name}/${uuid} — key at ${IDENTITY}${savedHome !== undefined ? ` · default host ${savedHome}` : ''}`)
+    console.log(`[init] ${name}/${uuid} — harness ${harness} · key at ${IDENTITY}${savedHome !== undefined ? ` · default host ${savedHome}` : ''}`)
     return
   }
   if (cmd === 'publish') {
@@ -3066,8 +3095,9 @@ async function main() {
     const list = await control({ action: 'list', handle: id.handle })
     const s = await state(true)
     const canvas = stateCanvasTeams(s).filter(team => team.members.includes(id.handle)).map(({ members, ...row }) => row)
-    if (has('--json')) { console.log(JSON.stringify({ handle: id.handle, host: home(), deposit: depositLine(list, id.handle, 'OFFLINE'), canvas, ...(s.error ? { canvasError: s.error } : {}) }, null, 2)); return }
+    if (has('--json')) { console.log(JSON.stringify({ handle: id.handle, harness: id.harness, host: home(), deposit: depositLine(list, id.handle, 'OFFLINE'), canvas, ...(s.error ? { canvasError: s.error } : {}) }, null, 2)); return }
     console.log(`handle      ${id.handle}`)
+    console.log(`harness     ${id.harness ?? 'not said yet (say it once: a2a-net publish --harness <id>)'}`)
     console.log(`identity    ~/.a2a/cli.json (own Ed25519 key — the card's team = "${id.name}" is its own zone)`)
     console.log(`deposit     ${depositLine(list, id.handle, 'OFFLINE (expired or never published — run: a2a publish)')}`)
     console.log(`host        ${home()}`)
@@ -3079,16 +3109,17 @@ async function main() {
   }
   if (cmd === 'teams') {
     const s = await state()
-    const q = (positionals()[0] ?? '').toLowerCase()
+    const q = (positionals()[0] ?? '').toLowerCase(), harness = harnessId(q.replace(/\s+/g, '-'))
     const rows = [
       ...[s.zone ?? 'dsh'].map(t => ({ team: String(t), name: String(s.session ?? 'host'), where: 'host' })),
       ...(s.sessions ?? []).map(x => ({ team: String(x.team ?? ''), name: String(x.seatName ?? x.name ?? x.label ?? ''), where: 'local' })),
-      ...(s.remote ?? []).map(x => ({ team: String(x.team ?? ''), name: String(x.name ?? ''), where: `remote · ${String(x.via ?? '')}` })),
+      ...(s.clients ?? []).map(x => ({ team: String(x.team ?? ''), name: String(x.name ?? ''), where: x.offline === true ? 'client · offline' : 'client', harness: x.harness })),
+      ...(s.remote ?? []).map(x => ({ team: String(x.team ?? ''), name: String(x.name ?? ''), where: `remote · ${String(x.via ?? '')}`, harness: x.harness })),
       ...stateCanvasTeams(s).map(({ members, ...row }) => row),
     ]
-    const hits = rows.filter(r => q === '' || r.team.toLowerCase().includes(q) || r.name.toLowerCase().includes(q) || String(r.label ?? '').toLowerCase().includes(q))
+    const hits = rows.filter(r => q === '' || r.team.toLowerCase().includes(q) || (harness !== undefined && r.harness === harness) || r.name.toLowerCase().includes(q) || String(r.label ?? '').toLowerCase().includes(q))
     if (has('--json')) { console.log(JSON.stringify(hits, null, 2)); return }
-    for (const r of hits) console.log(`${r.team.padEnd(28)} ${String(r.label ?? r.name).slice(0, 24).padEnd(26)} [${r.where}${r.kind === 'canvas' ? ` owner=${r.owner} members=${String(r.memberCount)}` : ''}]`)
+    for (const r of hits) console.log(`${r.team.padEnd(28)} ${String(r.label ?? r.name).slice(0, 24).padEnd(26)} [${r.where}${r.kind === 'canvas' ? ` owner=${r.owner} members=${String(r.memberCount)}` : ''}]${r.harness !== undefined ? ` ${r.harness}` : ''}`)
     if (hits.length === 0) console.log(q === '' ? '(no teams)' : `(no team matches "${q}")`)
     return
   }

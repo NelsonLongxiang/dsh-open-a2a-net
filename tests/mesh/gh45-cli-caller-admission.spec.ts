@@ -22,7 +22,7 @@ describe('gh#45 CLI caller admission (N3)', () => {
   it('a deposited handle passes the wire caller gate with a hand-stamped envelope', async () => {
     const a = await bootNode({ name: 'A', session: 'mesh-gh45-n3', team: 'dsh', sessionNodes: true })
     try {
-      const card = signCard({ name: 'ops-cli', session: 'cli-ops-cli', team: HANDLE, capabilities: { route: true, async: true }, expiresAt: Date.now() + 172_800_000 }, privateKey)
+      const card = signCard({ name: 'ops-cli', session: 'cli-ops-cli', team: HANDLE, capabilities: { harness: 'script', route: true, async: true }, expiresAt: Date.now() + 172_800_000 }, privateKey)
       const dep = await globalThis.fetch(`${a.baseUrl}/__dsh_a2a/cli-deposit`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'publish', card: JSON.stringify(card) }),
       }).then(async r => await r.json() as { ok: boolean })

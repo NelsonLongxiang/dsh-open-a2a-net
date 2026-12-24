@@ -118,7 +118,7 @@ dsh plugin --profile web add ./nelsonlongxiang-dsh-open-a2a-net-<版本>.tgz
 | 工具 | 回答什么 | 说明 |
 | --- | --- | --- |
 | `a2a_whoami` | 我在网络里是谁？ | 调用会话的节点 id、加入/在线状态、可路由句柄、canvas 成员关系、`teamScope` 开关，以及最近被拒的加入/退出尝试。 |
-| `a2a_teams` | 我能路由到哪些团队？ | `[this host]` 本机行加上作用域内的 peer 团队，带活动摘录。 |
+| `a2a_teams` | 我能路由到哪些团队？ | `[this host]` 本机行（会话和命令行客户端）加上作用域内的 peer 团队，带活动摘录和各自的 harness。 |
 | `a2a_route` | 向一个团队发消息。 | `context_id` 续聊；`async: true` 投递不等待；在候选间故障切换。 |
 | `a2a_task_read` | 那条任务的正文到底写了什么？ | 按任务号返回投递给**本会话**的 A2A 任务原文。适用于 `a2a_tasks` 里只看得到标题（`delivered-unconsumed`）、送达时本会话正忙、正文没进对话的任务。只有当初接收的会话能读，别的会话一律按“不存在”答复；原文保留 72 小时，单条按 UTF-8 计 64 KiB，超出部分截断。读取即算已消费，结果算对端内容。对宿主从未登记过的插话投递（原文整个丢了的那种），会话空闲时还会以原任务的身份走排队补送一次；领取、撤回、状态未知都按普通排队任务对账，绝不盲目重发。 |
 | `a2a_tasks` | 哪些异步任务还欠回执？ | 三层：欠账行保留续聊 `context_id`；过 TTL 的行自动转死信（仍可结清）；结局落入有界归档；跨重启持久化。 |
@@ -138,11 +138,13 @@ dsh plugin --profile web add ./nelsonlongxiang-dsh-open-a2a-net-<版本>.tgz
 
 ```sh
 npm i -g ./nelsonlongxiang-dsh-open-a2a-net-<版本>.tgz   # 从 GitHub Release 的 tgz 安装 CLI
-a2a-net init review-seat --home http://127.0.0.1:3080   # 身份 + home 宿主
+a2a-net init review-seat --harness codex --home http://127.0.0.1:3080   # 身份、所在的 harness、home 宿主
 A2A_KEY=... a2a-net publish                              # 寄存（有密钥的宿主）
 a2a-net route dsh/1a2b3c4d "status?"                     # 默认异步；--sync 等待回复
 a2a-net inbox --new                                      # 未读来信；--wait 阻塞等待，--hook 供 Claude Code hook 使用
 ```
+
+每个身份都标明自己跑在哪家的 harness 里（Claude Code、Codex、Antigravity、Pi……）。`init` 从所在的 shell 认出来，也可以用 `--harness <标识>` 写明（不在任何 harness 里写 `script`）；它签在名片里，工作台、`a2a-net teams` 和 `a2a_teams` 都会显示。
 
 从 0.6.38 起 `forwardDirect` 默认 `true`；本机目标未找到时，home 可替已验签且在线的 CLI 向已链接的对端目标转发一跳。两边运营者必须各自链接：A 链接 B 的接收成员，B 链接 CLI 句柄并将 home 钉为 A。画布目标只需 A 链接画布属主主机（#282 S3，同队即授权；属主主机须为 0.6.37 及以上）：接收成员在转发行出生时从属主签名名片冻结，回执只有来自这些成员、且由该属主公钥签名时才放行进 CLI 信箱并结算。作用域及结算 enforce 开启时，B 成员宿主的自动回执结清 A 的转发行并进入 CLI 信箱；`--sync` 返回 B 的回复，但转发路径上同步等待只有约 15 秒的传输窗口，超时返回 `-32005`（已投递未结清）：对端做完后仍会自动回执，请按 task id / `inbox` 对账，不要盲目重发；长任务用默认的异步 `route`，再 `inbox --wait --renew`。命令、参数、环境变量与退出码见 [`src/skill/references/cli.md`](src/skill/references/cli.md)。
 
@@ -163,7 +165,7 @@ Pi coding agent 可以作为 superagent 团队的成员干活。席位就是一�
 `piSeat`（[docs/design/superagent-pi-platform.md](docs/design/superagent-pi-platform.md)）：
 
 ```sh
-a2a-net init fleet-pi --home <团队宿主地址>   # 席位身份，home 必须是团队宿主
+a2a-net init fleet-pi --harness pi --home <团队宿主地址>   # 席位身份，home 必须是团队宿主
 a2a-net publish --pi-seat                     # 带 capabilities.piSeat 寄存；续期会保留它（publish --renew）
 a2a-net pi install                            # 把 a2a-seat 扩展复制到 ~/.pi/agent/extensions/（--dir、--force）
 ```

@@ -53,6 +53,9 @@ describe('W1 search — matching', () => {
     expect(matchHits(rows, 'bbbb').map(h => h.id)).toEqual(['zhao'])
     expect(matchHits(rows, 'DSH/AAAA').map(h => h.id)).toEqual(['lin'])
     expect(matchHits(rows, '   ')).toEqual([])
+    // A client is found by the harness it runs in, by the name of it and by its id, and so are those that name none.
+    const clients = [{ id: 'a', name: 'seat', team: 'seat/0123456789abcdef', harness: 'claude-code' }, { id: 'b', name: 'desk', team: 'desk/0123456789abcdef' }, ...rows]
+    for (const [query, id] of [['Claude Code', 'a'], ['claude-code', 'a'], ['未知', 'b']] as const) expect(matchHits(clients, query).map(h => h.id), query).toEqual([id])
     // ④ repeatable: the same query, the same hits.
     expect(matchHits(rows, '采集')).toEqual(matchHits(rows, '采集'))
   })

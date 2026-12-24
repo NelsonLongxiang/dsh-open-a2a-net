@@ -71,6 +71,8 @@ export interface A2aSessionTeamInfo {
   readonly description: string
   /** CLI deposit status, explicitly online/offline on full host cards; absent on ordinary sessions. */
   readonly offline?: boolean
+  /** The harness a deposited client says it runs in; a session's is its host's, on the signed card itself. */
+  readonly harness?: string
   /** The session's working directory, when the publishing node shares it. */
   readonly workspace?: string
 }

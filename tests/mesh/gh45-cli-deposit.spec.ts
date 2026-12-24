@@ -36,7 +36,7 @@ const post = async (url: string, body?: unknown): Promise<Record<string, any>> =
 const HANDLE = 'ops-cli/a1b2c3d4e5f60718'
 
 function cliCard(): string {
-  return JSON.stringify(signCard({ name: 'ops-cli', session: 'cli-ops-cli', team: HANDLE, capabilities: { route: true, async: true }, expiresAt: Date.now() + 172_800_000 }, privateKey))
+  return JSON.stringify(signCard({ name: 'ops-cli', session: 'cli-ops-cli', team: HANDLE, capabilities: { harness: 'script', route: true, async: true }, expiresAt: Date.now() + 172_800_000 }, privateKey))
 }
 
 describe('gh#45 CLI household registration (end-to-end)', () => {

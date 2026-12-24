@@ -43,7 +43,7 @@ describe('superagent p1: receipt <task_id> (real host)', () => {
     try {
       const homes: Record<string, string> = {}
       for (const id of [WORKER, ASKER]) {
-        const card = signCard({ name: id.name, session: `cli-${id.name}`, team: handleOf(id), capabilities: { route: true, async: true }, expiresAt: Date.now() + 172_800_000 }, id.key)
+        const card = signCard({ name: id.name, session: `cli-${id.name}`, team: handleOf(id), capabilities: { harness: 'script', route: true, async: true }, expiresAt: Date.now() + 172_800_000 }, id.key)
         const dep = await fetch(`${a.baseUrl}/__dsh_a2a/cli-deposit`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'publish', card: JSON.stringify(card) }) }).then(r => r.json() as Promise<{ ok?: boolean }>)
         expect(dep.ok).toBe(true)
         const home = mkdtempSync(join(tmpdir(), 'cli-receipt-'))

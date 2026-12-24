@@ -751,7 +751,7 @@ describe('#125 P2b cross-host explicit canvas delegation (two-host loopback)', (
         name: 'cli-sink',
         session: cliHandle,
         team: cliHandle,
-        capabilities: { route: true, async: true },
+        capabilities: { harness: 'script', route: true, async: true },
         expiresAt: Date.now() + 3_600_000,
       }, cliKeys.privateKey)
       expect((await hostB.post('/__dsh_a2a/cli-deposit', { action: 'publish', card: JSON.stringify(cliCard) })).body.ok).toBe(true)

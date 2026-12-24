@@ -75,6 +75,7 @@ export interface RemoteTeamRow {
   name?: string
   via?: string
   workspace?: string
+  harness?: string
   /** Publishing node's label + LAN IP — the host grouping dimension. */
   origin?: string
 }

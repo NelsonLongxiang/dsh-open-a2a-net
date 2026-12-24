@@ -149,7 +149,7 @@ describe('gh#36 work sent from the workbench', () => {
   /** A command-line client on the canvas 「books」. */
   async function client(m: Mounted, name: string, uuid: string, more: object = {}) {
     const { privateKey } = generateKeyPairSync('ed25519'), handle = `${name}/${uuid}`, home = mkdtempSync(join(tmpdir(), 'gh36-cli-'))
-    const card = signCard({ name, session: `cli-${name}`, team: handle, capabilities: { route: true, async: true, ...more }, expiresAt: Date.now() + 172_800_000 } as never, privateKey)
+    const card = signCard({ name, session: `cli-${name}`, team: handle, capabilities: { harness: 'script', route: true, async: true, ...more }, expiresAt: Date.now() + 172_800_000 } as never, privateKey)
     expect(await m.post('/__dsh_a2a/cli-deposit', { action: 'publish', card: JSON.stringify(card) })).toMatchObject({ ok: true })
     expect(await m.post('/__dsh_a2a/canvas', { action: 'add-member', name: 'books', id: handle })).toMatchObject({ ok: true })
     writeFileSync(join(home, 'cli.json'), JSON.stringify({ name, uuid, handle, home: m.base, privateKeyPem: privateKey.export({ format: 'pem', type: 'pkcs8' }) }), { mode: 0o600 })

@@ -85,7 +85,7 @@ async function setupHosts(opts: {
     name: 'accept57-cli',
     session: 'cli-gh57',
     team: cliHandle,
-    capabilities: { route: true, async: true },
+    capabilities: { harness: 'script', route: true, async: true },
     expiresAt: Date.now() + 172_800_000,
   }, cliKey))
   expect((await post(a, '/__dsh_a2a/cli-deposit', { action: 'publish', card })).ok).toBe(true)
@@ -479,7 +479,7 @@ describe('#57 E2 cross-host direct delivery acceptance (shipped CLI, Option A)',
         name: 'standby57-cli',
         session: 'cli-gh57-standby',
         team: standbyHandle,
-        capabilities: { route: true, async: true },
+        capabilities: { harness: 'script', route: true, async: true },
         expiresAt: Date.now() + 172_800_000,
       }, standbyKey))
       expect((await post(standby, '/__dsh_a2a/cli-deposit', { action: 'publish', card: standbyCard })).ok).toBe(true)

@@ -58,7 +58,7 @@ describe('#282 S2 a bare canvas name with two owners gives one next step', () =>
     try {
       await post(a, '/__dsh_a2a/join', { id: A_ID })
       await post(b, '/__dsh_a2a/join', { id: B_ID })
-      const card = JSON.stringify(signCard({ name: 'multi-cli', session: 'cli-multi', team: handle, capabilities: { route: true, async: true }, expiresAt: Date.now() + 120_000 }, cliKey.privateKey))
+      const card = JSON.stringify(signCard({ name: 'multi-cli', session: 'cli-multi', team: handle, capabilities: { harness: 'script', route: true, async: true }, expiresAt: Date.now() + 120_000 }, cliKey.privateKey))
       await post(a, '/__dsh_a2a/cli-deposit', { action: 'publish', card })
       await post(b, '/__dsh_a2a/canvas', { action: 'create', name: '跨机协作' })
       await post(b, '/__dsh_a2a/canvas', { action: 'add-member', name: '跨机协作', id: B_ID })

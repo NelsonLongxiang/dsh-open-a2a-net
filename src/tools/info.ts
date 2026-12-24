@@ -16,6 +16,8 @@ import type { Config } from '../index.ts'
 import type { CardCacheEntry, InFlightRoute, RouteActivityEntry } from '../runtime.ts'
 import type { A2aPeerCard } from '../types.ts'
 import { qualifiedSessionMember, splitQualifiedMember } from '../canvas-member.ts'
+import { CLI_HANDLE_RE } from '../cli-deposit.ts'
+import { meansHarness } from '../harness.ts'
 import { advertisedCanvasTeams, peerDirectoryRows } from '../peer-directory.ts'
 import { canvasMemberships, canvasOwners } from '../canvas-discovery.ts'
 import { peerContentMeta } from '../node-self.ts'
@@ -57,7 +59,7 @@ const probeSummary = (rows: readonly ProbeRow[]): string => {
   const slow = rows.filter(row => row.verdict === 'slow').length
   return `Fleet probe (${String(rows.length)}): ${String(up)} reachable${slow > 0 ? ` (${String(slow)} slow)` : ''}, ${String(rows.length - up)} down`
 }
-const PUBLIC_TEAM_ROW_KEYS = ['team', 'memberRef', 'session', 'name', 'seatName', 'kind', 'owner', 'memberCount', 'description', 'local', 'origin', 'via', 'workspace', 'legacy', 'unreachable', 'sharedVia'] as const
+const PUBLIC_TEAM_ROW_KEYS = ['team', 'memberRef', 'session', 'name', 'seatName', 'kind', 'owner', 'memberCount', 'description', 'local', 'origin', 'via', 'workspace', 'harness', 'legacy', 'unreachable', 'sharedVia'] as const
 
 /** A directory row as a2a_teams publishes it: the declared fields only. */
 export function publicTeamRow(row: DirectoryTeamRow): DirectoryTeamRow {
@@ -66,7 +68,7 @@ export function publicTeamRow(row: DirectoryTeamRow): DirectoryTeamRow {
   return out as DirectoryTeamRow
 }
 
-export type DirectoryTeamRow = { memberRef?: string; team: string; session: string; name: string; seatName?: string; kind?: 'canvas'; owner?: string; memberCount?: number; description: string; local?: boolean; origin?: string; workspace?: string; via?: string; legacy?: boolean; /** gh#106: the peer's last card fetch missed — this row is its kept card, not a live answer. */ unreachable?: boolean; /** The peer canvas this remote session shares with a joined session of this host (S5 scope by the owner's board). */ sharedVia?: string; /** Internal S5 scope hint, stripped before the tool's public output. */ canvasMembers?: readonly string[] }
+export type DirectoryTeamRow = { memberRef?: string; team: string; session: string; name: string; seatName?: string; kind?: 'canvas'; owner?: string; memberCount?: number; description: string; local?: boolean; origin?: string; workspace?: string; via?: string; /** The harness it says it runs in (src/harness.ts). */ harness?: string; legacy?: boolean; /** gh#106: the peer's last card fetch missed — this row is its kept card, not a live answer. */ unreachable?: boolean; /** The peer canvas this remote session shares with a joined session of this host (S5 scope by the owner's board). */ sharedVia?: string; /** Internal S5 scope hint, stripped before the tool's public output. */ canvasMembers?: readonly string[] }
 
 /** Everything the information-plane tools capture from apply(). */
 export interface InfoToolsDeps {
@@ -319,17 +321,17 @@ export function createInfoTools(deps: InfoToolsDeps) {
   function registerTeams(): void {
     ctx.tools.register(defineTool({
       name: 'a2a_teams',
-      description: alias('a2a_teams', 'List or search reachable A2A teams: this host\'s own process team and joined session nodes first (marked [this host], '
+      description: alias('a2a_teams', 'List or search reachable A2A teams: this host\'s own process team, joined session nodes and command-line clients first (marked [this host], '
         + 'routable over loopback — same-host collaboration needs no peers), then teams across the tracked peer network '
         + 'with owner label, a recent-activity excerpt, the publishing host (origin: node label + LAN IP — the natural '
         + 'grouping when a fleet spans machines), and the session\'s working directory when shared. Pass query to filter '
-        + 'by keyword (case-insensitive substring over team name, title, excerpt, origin, or workspace) — searching '
+        + 'by keyword (case-insensitive substring over team name, title, excerpt, origin, or workspace; or a harness, such as codex or claude code) — searching '
         + 'discovers one extra referral hop within the call. Canvas teams (<team>/canvas/<name>, user-composed multi-member groups) '
         + 'list as local rows and as remote rows when a peer publishes them (origin/via identify their owner). Local routing resolves '
         + 'the first live member or wakes the first cold one; the dispatching session itself is skipped on the local tiers '
         + '(issue #41: routing to its own group never loops home). Remote candidates still require the existing peer-link and '
         + 'receiver admission checks; a served-fresh canvasOrg is not itself a signature over membership. '
-        + 'While teamScope is on (default), the listing follows YOUR collaboration circle: remote canvas rows name a joined session of this host, remote roster rows serve a joined team, and [this host] session rows show only your own row, your canvas teams, and sessions sharing a team with you — an exposed node id invites mis-routing, so the directory does not advertise strangers. The owner\'s GUI panel keeps the full plane; teamScope: false opens it for tools too. '
+        + 'While teamScope is on (default), the listing follows YOUR collaboration circle: remote canvas rows name a joined session of this host, remote roster rows serve a joined team, and [this host] rows show only your own row, your canvas teams, and the sessions and clients sharing a team with you — an exposed node id invites mis-routing, so the directory does not advertise strangers. The owner\'s GUI panel keeps the full plane; teamScope: false opens it for tools too. '
         + 'Call this before a2a_route to pick a target team.'),
       parameters: {
         query: { type: 'string', description: 'Optional keyword filter (case-insensitive substring over team/name/description).' },
@@ -363,6 +365,7 @@ export function createInfoTools(deps: InfoToolsDeps) {
                   origin: { type: 'string', description: 'The publishing host (node session label, LAN IP when known) — the natural grouping for fleet rows.' },
                   via: { type: 'string', description: 'The peer URL this row was discovered through (host:port), when it came from a peer card.' },
                   workspace: { type: 'string', description: 'The session\'s working directory, when shared.' },
+                  harness: { type: 'string', description: 'The harness the agent runs in, as it says itself (dsh, claude-code, codex, antigravity, pi, …; script: none). Absent when it does not say.' },
                   legacy: { type: 'boolean', description: 'true when the publishing node advertises no roster capability bit (a node of 0.5.43 or older).' },
                   unreachable: { type: 'boolean', description: 'true when the peer\'s last card fetch missed: the row is its kept card, not a live answer (gh#106).' },
                   sharedVia: { type: 'string', description: 'The peer canvas team (on the row\'s own host) that holds both this session and one of this host\'s joined sessions — why the row is in scope although this host declares nothing about it.' },
@@ -376,7 +379,7 @@ export function createInfoTools(deps: InfoToolsDeps) {
           type: 'text',
           text: (value.teams.length === 0
             ? `No A2A teams${(value.query ?? '') === '' ? '' : ` matching "${String(args.query)}"`} are currently reachable.`
-            : value.teams.map(team => `- ${team.team}${team.local === true ? ' [this host]' : ''}${team.unreachable === true ? ' [unreachable: last card]' : ''}${typeof team.sharedVia === 'string' ? ` [shared via ${team.sharedVia}]` : ''}${team.name === '' ? '' : ` (${team.name})`}${team.kind === 'canvas' ? ` [canvas owner=${team.owner ?? '?'} members=${String(team.memberCount ?? '?')}]` : ''}${team.description === '' ? '' : ` — ${team.description}`}${typeof team.origin === 'string' && team.origin !== '' && team.local !== true ? ` @ ${team.origin}` : ''}${typeof team.workspace === 'string' && team.workspace !== '' ? ` [${team.workspace}]` : ''}`).join('\n'))
+            : value.teams.map(team => `- ${team.team}${team.local === true ? ' [this host]' : ''}${team.unreachable === true ? ' [unreachable: last card]' : ''}${typeof team.sharedVia === 'string' ? ` [shared via ${team.sharedVia}]` : ''}${team.harness !== undefined && team.harness !== 'dsh' ? ` [${team.harness}]` : ''}${team.name === '' ? '' : ` (${team.name})`}${team.kind === 'canvas' ? ` [canvas owner=${team.owner ?? '?'} members=${String(team.memberCount ?? '?')}]` : ''}${team.description === '' ? '' : ` — ${team.description}`}${typeof team.origin === 'string' && team.origin !== '' && team.local !== true ? ` @ ${team.origin}` : ''}${typeof team.workspace === 'string' && team.workspace !== '' ? ` [${team.workspace}]` : ''}`).join('\n'))
             + (value.note === undefined ? '' : `\n${value.note}`),
         }],
       },
@@ -427,10 +430,10 @@ export function createInfoTools(deps: InfoToolsDeps) {
               if (row.local !== true) return true
               if (row.team === config.team || row.team === ownHandle) return true
               if (row.team.startsWith(`${config.team}/canvas/`)) return myCanvas.has(row.name)
-              // Another session's team row: visible only when we share a
-              // canvas with that session.
+              // Another session's team row, or a client's (its handle is
+              // its id): visible only when we share a canvas with it.
               const targetId8 = row.team.slice(config.team.length + 1)
-              const targetId = joinedSessions.list().find(id => id8(id) === targetId8)
+              const targetId = CLI_HANDLE_RE.test(row.team) ? row.team : joinedSessions.list().find(id => id8(id) === targetId8)
               if (targetId === undefined) return true // unresolvable: keep (host fact)
               return [...canvasTeamsOfSession(targetId)].some(name => myCanvas.has(name))
             })
@@ -439,6 +442,8 @@ export function createInfoTools(deps: InfoToolsDeps) {
           const hidden = hiddenRemote + hiddenLocal
           note = `teamScope on: ${String(joined.size)} joined team${joined.size === 1 ? '' : 's'} on this host — ${String(hidden)} row${hidden === 1 ? '' : 's'} outside your collaboration circle withheld (${String(hiddenRemote)} remote, ${String(hiddenLocal)} local [this host] session rows; the process team, your own row, and your canvas teams always show). A remote session shows when this host declares it (a canvas member ref) or when its own host's canvas holds it beside one of this host's joined sessions [shared via]. ${SCOPE_WIDEN} The owner can also set teamScope: false for the open plane`
         }
+        // A client that moved here stays registered at its former home until that runs out. Words to it go to the one here.
+        teams = teams.filter(row => row.local === true || !CLI_HANDLE_RE.test(row.team) || !teams.some(one => one.local === true && one.team === row.team))
         // Canvas members are a private scope hint, not part of the tool schema.
         // Production feedback 2026-11-14: only the fields the output schema declares leave the tool (its additionalProperties is
         // false), so an internal or future row field can never fail the whole listing.
@@ -446,7 +451,7 @@ export function createInfoTools(deps: InfoToolsDeps) {
         if (query === '') return { ok: true, query: '', teams, ...(note !== undefined ? { note } : {}) }
         const matches = (team: DirectoryTeamRow): boolean =>
           team.team.toLowerCase().includes(query) || team.name.toLowerCase().includes(query) || team.description.toLowerCase().includes(query)
-          || team.session.toLowerCase().includes(query)
+          || team.session.toLowerCase().includes(query) || meansHarness(query, team.harness)
           || (team.owner ?? '').toLowerCase().includes(query) || (team.origin ?? '').toLowerCase().includes(query) || (team.workspace ?? '').toLowerCase().includes(query) || (team.via ?? '').toLowerCase().includes(query)
         return { ok: true, query, teams: teams.filter(matches), ...(note !== undefined ? { note } : {}) }
       },

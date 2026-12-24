@@ -29,7 +29,7 @@ async function forgedReceiptHost(settlementAuth: 'observe' | 'enforce') {
   const ids = ['ops-cli/aaaaaaaaaaaaaaaa', 'evil-cli/bbbbbbbbbbbbbbbb'] as const
   const keys = [generateKeyPairSync('ed25519').privateKey, generateKeyPairSync('ed25519').privateKey]
   for (const [i, handle] of ids.entries()) {
-    const card = signCard({ name: handle.split('/')[0]!, session: `cli-${String(i)}`, team: handle, capabilities: { route: true, async: true }, expiresAt: Date.now() + 172_800_000 }, keys[i]!)
+    const card = signCard({ name: handle.split('/')[0]!, session: `cli-${String(i)}`, team: handle, capabilities: { harness: 'script', route: true, async: true }, expiresAt: Date.now() + 172_800_000 }, keys[i]!)
     expect((await post(`${a.baseUrl}/__dsh_a2a/cli-deposit`, { action: 'publish', card: JSON.stringify(card) })).body.ok).toBe(true)
   }
   const envelope = (i: number): Record<string, string> => {

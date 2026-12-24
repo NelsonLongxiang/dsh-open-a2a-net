@@ -409,7 +409,7 @@ export default function a2aSeat(pi: ExtensionAPI): void {
     if (who === undefined) return
     let handle: unknown, home: unknown
     try { ({ handle, host: home } = JSON.parse(who.stdout) as { handle?: unknown; host?: unknown }) } catch { /* below */ }
-    if (who.code !== 0 || typeof handle !== 'string' || typeof home !== 'string') { warn(ctx, 'whoami', 'no a2a-net identity: run a2a-net init and a2a-net publish --pi-seat'); return }
+    if (who.code !== 0 || typeof handle !== 'string' || typeof home !== 'string') { warn(ctx, 'whoami', 'no a2a-net identity: run a2a-net init <name> --harness pi and a2a-net publish --pi-seat'); return }
     const path = seatStatePath(handle, home)
     const token = newId()
     const lock = takeSeatLock(path, token)

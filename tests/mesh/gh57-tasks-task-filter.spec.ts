@@ -161,7 +161,7 @@ describe('#57 a2a-net tasks --task <id>', () => {
       name: 'tasks57-cli',
       session: 'cli-gh57-tasks',
       team: cliHandle,
-      capabilities: { route: true, async: true },
+      capabilities: { harness: 'script', route: true, async: true },
       expiresAt: Date.now() + 172_800_000,
     }, cliKey))
     try {

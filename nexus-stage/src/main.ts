@@ -720,6 +720,7 @@ async function poll(): Promise<void> {
         name: r.name,
         via: r.via,
         workspace: r.workspace,
+        harness: r.harness,
         ...(r.unreachable === true ? { unreachable: true } : {}),
         ...(typeof r.origin === 'string' && r.origin !== '' ? { origin: r.origin } : {}),
       }))

@@ -29,7 +29,7 @@ const cli = (home: string, args: string[]) => new Promise<{ code: number | null;
   child.on('error', reject); child.on('close', code => resolve({ code, stdout, stderr }))
 })
 async function deposit(node: MeshNode, id: Id): Promise<string> {
-  const card = signCard({ name: id.name, session: `cli-${id.name}`, team: handleOf(id), capabilities: { route: true, async: true }, expiresAt: Date.now() + 172_800_000 }, id.key)
+  const card = signCard({ name: id.name, session: `cli-${id.name}`, team: handleOf(id), capabilities: { harness: 'script', route: true, async: true }, expiresAt: Date.now() + 172_800_000 }, id.key)
   expect(((await (await postJson(node.baseUrl, '/__dsh_a2a/cli-deposit', { action: 'publish', card: JSON.stringify(card) })).json()) as { ok?: boolean }).ok).toBe(true)
   mkdirSync(join(process.cwd(), 'tmp'), { recursive: true })
   const home = mkdtempSync(join(process.cwd(), 'tmp', 'exit-class-'))

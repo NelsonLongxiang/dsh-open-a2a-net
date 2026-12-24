@@ -34,6 +34,14 @@ describe('cardText', () => {
     expect(t.tip).toContain('10.20.30.11:13080')
   })
 
+  it('a member of another host says which harness it runs in, before its handle', () => {
+    const member = (over: Partial<WorldNode>) => cardText(node({ id: 'member-x', remote: true, team: 'seat/0123456789abcdef', name: 'seat', ...over }), [], undefined)
+    expect(member({ harness: 'claude-code' })).toEqual({ title: 'seat', sub: 'Claude Code\nseat/0123456789abcdef', tip: 'seat/0123456789abcdef\nClaude Code' })
+    expect(member({}).sub).toBe('harness 未知\nseat/0123456789abcdef')
+    // An older host says it for none of its sessions.
+    expect(member({ team: 'dsh/01234567' })).toEqual({ title: 'seat', sub: 'dsh/01234567', tip: 'dsh/01234567' })
+  })
+
   it('a peer with several (or unnamed) teams keeps the address as its title', () => {
     const peer = node({ id: 'peer-10.0.0.5:8787', remote: true, name: undefined })
     const rows = [{ team: '远端甲', name: 'alpha-team' }, { team: '远端乙' }]

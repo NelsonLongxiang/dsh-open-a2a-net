@@ -107,7 +107,7 @@ describe('#1477 C-min: pinned-key verification on a real host', () => {
     try {
       const cliKey = generateKeyPairSync('ed25519').privateKey
       const handle = 'ops-cli/a1b2c3d4e5f60718'
-      const card = JSON.stringify(signCard({ name: 'ops-cli', session: 'cli-ops', team: handle, capabilities: { route: true }, expiresAt: Date.now() + 3_600_000 }, cliKey))
+      const card = JSON.stringify(signCard({ name: 'ops-cli', session: 'cli-ops', team: handle, capabilities: { harness: 'script', route: true }, expiresAt: Date.now() + 3_600_000 }, cliKey))
       const published = await fetch(`${a.baseUrl}/__dsh_a2a/cli-deposit`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'publish', card }) })
       expect((await published.json() as { ok: boolean }).ok).toBe(true)
       const elsewhere = 'http://127.0.0.1:9'

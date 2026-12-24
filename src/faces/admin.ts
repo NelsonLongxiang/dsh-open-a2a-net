@@ -60,10 +60,11 @@ import { MAX_LAYOUT_BODY_BYTES } from '../transport-caps.ts'
 import type { OriginClaimTarget } from '../origin-claim.ts'
 import type { RelayResultCounts } from './relay-result.ts'
 import { queuedFor } from '../queue-guard.ts'
+import { harnessOf } from '../harness.ts'
 import { registerFace } from './route-policy.ts'
 
 /** Remote-team rows cached for the state face (see refreshRemoteRows). */
-export type RemoteRowsCache = { at: number; rows: { memberRef?: string; team: string; name: string; origin?: string; via?: string; workspace?: string; legacy?: boolean; unreachable?: boolean; teams?: readonly string[] }[] } | undefined
+export type RemoteRowsCache = { at: number; rows: { memberRef?: string; team: string; name: string; origin?: string; via?: string; workspace?: string; harness?: string; legacy?: boolean; unreachable?: boolean; teams?: readonly string[] }[] } | undefined
 
 /** Everything the admin faces used to capture from `apply()`. */
 export interface AdminFaceDeps extends Pick<CanvasNotifyDeps, 'verifyOriginClaim' | 'callerLinkedToThisHost' | 'cachedCardFetch' | 'peerFetch'> {
@@ -455,6 +456,8 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
               ...peerLinkState(url),
             }
           }),
+          // The command-line identities that have their home here; what other hosts list of theirs is in `remote`.
+          clients: cliDeposits.directoryRows().map(({ team, name, offline, harness }) => ({ team, name, offline, harness })),
           remote: (refreshRemoteRows(), (d.remoteRowsCache?.rows ?? []).map(row => {
             const canvasTeams = [...new Set([...canvasStore.teamsOf(row.team),...(row.memberRef?canvasStore.teamsOf(row.memberRef):[])])]
             return canvasTeams.length > 0 ? { ...row, canvasTeams: [...canvasTeams] } : row
@@ -845,7 +848,11 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
           const card = typeof (body as { card?: unknown }).card === 'string' ? (body as { card: string }).card : ''
           // Review of PR #135: a CLI may not be named after this host's zone —
           // its handle would read as one of the zone's own faces.
-          const handle = (() => { try { const { team } = JSON.parse(card) as { team?: unknown }; return typeof team === 'string' ? team : '' } catch { return '' } })()
+          const said = (() => { try { return JSON.parse(card) as { team?: unknown; capabilities?: unknown } | null } catch { return null } })()
+          const handle = typeof said?.team === 'string' ? said.team : ''
+          const zoned = handle.split('/')[0] === config.team
+          // Whose agent it is stands in the card of every new identity. One this host holds already goes on as it is.
+          const unmarked = handle !== '' && !zoned && harnessOf(said) === undefined && cliDeposits.heldKey(handle) === undefined
           // At the own port a publish renews what this host holds, signed by that key as for the mailbox: a card proves nothing
           // there, every deposited one is public.
           const { ts, sig } = body as { ts?: unknown; sig?: unknown }
@@ -854,11 +861,13 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
           else if (!trusted && (typeof ts !== 'number' || typeof sig !== 'string')) payload = unsigned()
           else if (!trusted && (cliDeposits.publishedSince(handle, Number(ts)) || !verifyCliDepositAction(held, { action, handle, ts: Number(ts), sig: String(sig) }, Date.now()))) payload = badlySigned()
           else {
-            const out = handle.split('/')[0] === config.team ? { ok: false as const, error: `a CLI identity may not be named after this host's zone "${config.team}" — choose another agent name` } : cliDeposits.deposit(card, typeof ts === 'number' ? ts : undefined)
+            const out = zoned ? { ok: false as const, error: `a CLI identity may not be named after this host's zone "${config.team}" — choose another agent name` }
+              : unmarked ? { ok: false as const, error: 'this identity does not say which harness it runs in' } : cliDeposits.deposit(card, typeof ts === 'number' ? ts : undefined)
             const homeCleared = out.ok && canvasStore.clearCliHomeForLocal(out.handle)
             payload = JSON.stringify(out.ok
               ? { ok: true, handle: out.handle, expiresAt: out.expiresAt, ...(homeCleared ? { homeCleared: true } : {}), cardUrl: `${d.ownCardUrl}/a2a/cli/${encodeURIComponent(out.handle)}` }
-              : { ok: false, code: 'cli-publish', error: out.error, next: adminRefusalNext('cli-publish') })
+              : unmarked ? { ok: false, code: 'cli-harness-required', error: out.error, next: adminRefusalNext('cli-harness-required') }
+                : { ok: false, code: 'cli-publish', error: out.error, next: adminRefusalNext('cli-publish') })
           }
         } else if (action === 'admission') {
           // superagent p1-mail-admission (M-2): how `caller` would be admitted to this identity NOW. Answered only to the
@@ -1381,6 +1390,7 @@ export function adminRefusalNext(code: string): string {
     case 'fleet-peer-http': return 'check that the peer is up and accepts this host (its link and keys), re-read its canvas to see what landed, then retry'
     case 'fleet-peer-not-json': return 'check that the URL reaches the peer itself; upgrade that peer, or change its teams on that host directly'
     case 'fleet-failed': return 'the operation may or may not have reached the peer: re-read that peer\'s canvas before sending it again'
+    case 'cli-harness-required': return 'publish it again with `a2a-net publish --harness <id>` (claude-code, codex, antigravity, pi, …; script: no harness). A client that does not know the flag is older than this host: install the a2a-net of the host\'s release first'
     case 'cli-publish': return 'clear what the error names (agent name, card signature or handle; a handle held by another key must be revoked first), then publish a freshly signed card'
     case 'cli-first-publish': return 'have the owner allow this client (`a2a-net user pair`) or bring the control key (`--key` / $A2A_KEY), then publish again; or publish this identity once at the host itself. After that the port for other hosts takes its renewals'
     case 'cli-signature-required': return 'upgrade a2a-net CLI to a version that signs its cli-deposit requests (inbox, revoke, publish) with the handle key'

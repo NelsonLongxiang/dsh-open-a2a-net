@@ -143,6 +143,28 @@ describe('目录 (wb-directory)', () => {
     expect(back.querySelector('.is-unreachable, .wb-unreachable-note')).toBeNull()
   })
 
+  it('says which harness an agent runs in; the command-line clients that have their home here have a group of their own', () => {
+    const remote = [
+      { team: 'peer/abc12345', name: '远端会话', origin: 'peer host', harness: 'dsh' },
+      { team: 'seat/0123456789abcdef', name: 'seat', origin: 'peer host', harness: 'codex' },
+      { team: 'unsaid/0123456789abcdef', name: 'unsaid', origin: 'peer host' },
+      { team: 'older/abc12345', name: '旧版宿主的会话', origin: 'older host' },
+    ]
+    const clients = [{ team: 'mine/aaaaaaaaaaaaaaaa', name: 'mine', offline: false, harness: 'claude-code' }, { team: 'away/bbbbbbbbbbbbbbbb', name: 'away', offline: true }]
+    const rows = (over: Partial<DirectoryContext>) => [...render({ state: { remote, clients }, ...over }).box.querySelectorAll('.wb-item')]
+      .map(row => `${text(row.querySelector('.wb-dot'))} ${text(row.querySelector('.wb-item-label'))} | ${text(row.querySelector('.wb-item-sub'))}`)
+    expect(rows({ filter: 'remote' })).toEqual(['◇ 远端会话 | DSH · peer host', '◇ seat | Codex · peer host', '◇ unsaid | harness 未知 · peer host', '◇ 旧版宿主的会话 | older host'])
+    expect(rows({ filter: 'local' })).toEqual(['● mine | Claude Code', '○ away | harness 未知 · 离线'])
+    // Found by the name people call it, and by its id.
+    expect(rows({ search: 'claude code' })).toEqual(['● mine | Claude Code'])
+    expect(rows({ search: 'claude-code' })).toEqual(['● mine | Claude Code'])
+    expect(rows({ search: 'codex' })).toEqual(['◇ seat | Codex · peer host'])
+    const { box, ctx } = render({ state: { clients } })
+    expect(text(box.querySelector('.wb-dir-head-label'))).toBe('命令行客户端 · 2')
+    box.querySelector<HTMLElement>('.wb-item')!.click()
+    expect(ctx.openChat).toHaveBeenCalledWith({ kind: 'remote', team: 'mine/aaaaaaaaaaaaaaaa', title: 'mine', sub: 'mine/aaaaaaaaaaaaaaaa' })
+  })
+
   it('#174: only a confirmed absent node section warns on the bound session row; restored view clears it', () => {
     const missing: StateBody = { sessions: [{ ...state.sessions![0]!, nodePromptMissing: true }] }
     const flagged = render({ state: missing }).box.querySelector<HTMLElement>('.wb-dir-group .wb-item')!

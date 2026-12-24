@@ -93,7 +93,7 @@ describe('#57 real host locate wiring for unlinked referral claims', () => {
     })
 
     try {
-      const cliCard = JSON.stringify(signCard({ name: 'ops-cli', session: 'cli-ops', team: CLI_HANDLE, capabilities: { route: true, async: true }, expiresAt: Date.now() + 172_800_000 }, cliKey))
+      const cliCard = JSON.stringify(signCard({ name: 'ops-cli', session: 'cli-ops', team: CLI_HANDLE, capabilities: { harness: 'script', route: true, async: true }, expiresAt: Date.now() + 172_800_000 }, cliKey))
       expect((await post(a, '/__dsh_a2a/cli-deposit', { action: 'publish', card: cliCard })).ok).toBe(true)
 
       // Open discovery learns rogueUrl from relay's referral list into peerStore and caches rogue's card.

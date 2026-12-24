@@ -11,6 +11,8 @@ import { CANVAS_MEMBER_CAP, CANVAS_NAME_MAX, CANVAS_TEAM_CAP } from './canvas-st
 import type { A2aPeerCard } from './types.ts'
 import type { DirectoryTeamRow } from './tools/info.ts'
 import { splitQualifiedMember, qualifiedSessionMember } from './canvas-member.ts'
+import { CLI_HANDLE_RE } from './cli-deposit.ts'
+import { harnessOf } from './harness.ts'
 
 type CanvasEntry = NonNullable<A2aPeerCard['canvasOrg']>[number]
 
@@ -107,14 +109,15 @@ export function peerDirectoryRows(card: A2aPeerCard, peer: string, includeCanvas
   // legacy: the publisher's card carries no `roster` capability bit — a
   // node of 0.5.43 or older. Rows from it are marked for the fleet audit.
   const legacy = (card.capabilities as { roster?: unknown } | undefined)?.roster !== true
+  const harness = harnessOf(card)
   const rows: DirectoryTeamRow[] = [
-    { team: card.team, session: card.session, name: card.name, description: '', origin, via: peer, ...(legacy ? { legacy } : {}) },
+    { team: card.team, session: card.session, name: card.name, description: '', origin, via: peer, harness, ...(legacy ? { legacy } : {}) },
   ]
   for (const entry of card.sessionTeams ?? []) {
     // A foreign canvas-shaped claim cannot masquerade as a session. A valid
     // own-zone session stays visible even if its zone ends in /canvas.
     if (!sessionAliasAllowed(card, entry.team)) continue
-    rows.push({ ...((card.capabilities as {canvasMemberProvenance?:unknown})?.canvasMemberProvenance===true && qualifiedSessionMember(entry.team,card.publicKey) ? {memberRef:qualifiedSessionMember(entry.team,card.publicKey)} : {}), team: entry.team, session: card.session, name: entry.name, description: entry.description, origin, via: peer, ...(entry.workspace !== undefined ? { workspace: entry.workspace } : {}), ...(legacy ? { legacy } : {}) })
+    rows.push({ ...((card.capabilities as {canvasMemberProvenance?:unknown})?.canvasMemberProvenance===true && qualifiedSessionMember(entry.team,card.publicKey) ? {memberRef:qualifiedSessionMember(entry.team,card.publicKey)} : {}), team: entry.team, session: card.session, name: entry.name, description: entry.description, origin, via: peer, /* a client says it of itself, a session runs in its host's */ harness: CLI_HANDLE_RE.test(entry.team) ? entry.harness : harness, ...(entry.workspace !== undefined ? { workspace: entry.workspace } : {}), ...(legacy ? { legacy } : {}) })
   }
   const publishedSessions = new Set((card.sessionTeams ?? []).map(entry => entry.team))
   if (includeCanvas) for (const entry of advertisedCanvasTeams(card)) {

@@ -494,8 +494,8 @@ describe('#838 S2a-4 cross-host pairing on two real hosts', () => {
       const cliHandleC = 'cli-gamma/fedcba9876543210'
       const cliKeyA = generateKeyPairSync('ed25519').privateKey
       const cliKeyC = generateKeyPairSync('ed25519').privateKey
-      const cliCardA = signCard({ name: 'cli-alpha', session: 'cli-alpha', team: cliHandleA, capabilities: {}, expiresAt: Date.now() + 3_600_000 }, cliKeyA)
-      const cliCardC = signCard({ name: 'cli-gamma', session: 'cli-gamma', team: cliHandleC, capabilities: {}, expiresAt: Date.now() + 3_600_000 }, cliKeyC)
+      const cliCardA = signCard({ name: 'cli-alpha', session: 'cli-alpha', team: cliHandleA, capabilities: { harness: 'script' }, expiresAt: Date.now() + 3_600_000 }, cliKeyA)
+      const cliCardC = signCard({ name: 'cli-gamma', session: 'cli-gamma', team: cliHandleC, capabilities: { harness: 'script' }, expiresAt: Date.now() + 3_600_000 }, cliKeyC)
       expect((await (await fetch(`${a.baseUrl}/__dsh_a2a/cli-deposit`, { method: 'POST', headers: ownerHeaders(), body: JSON.stringify({ action: 'publish', card: JSON.stringify(cliCardA) }) })).json()).ok).toBe(true)
       expect((await (await fetch(`${c.baseUrl}/__dsh_a2a/cli-deposit`, { method: 'POST', headers: ownerHeaders(), body: JSON.stringify({ action: 'publish', card: JSON.stringify(cliCardC) }) })).json()).ok).toBe(true)
 

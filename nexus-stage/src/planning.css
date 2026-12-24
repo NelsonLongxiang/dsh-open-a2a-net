@@ -252,8 +252,9 @@
 #dsh-plan .p-node.remote > .sa-role{max-width:100%}
 #dsh-plan .p-node.remote:not(.is-superagent-member) .sub-row{padding-right:58px}
 #dsh-plan .p-node.remote:not(.is-superagent-member) .prio{top:auto; bottom:6px}
-/* A peer has no role line: its summary takes two. */
+/* A peer has no role line: its summary takes two. A member's are its harness and its handle, neither broken at a hyphen. */
 #dsh-plan .p-node.remote:not(.is-superagent-member) .sub{white-space:normal; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; line-height:1.25}
+#dsh-plan .p-node.remote[data-id^="member-"]:not(.is-superagent-member) .sub{white-space:pre}
 #dsh-plan .p-node.remote .dot{background:var(--federal)}
 #dsh-plan .p-node.remote .prio{color:var(--ink)}
 /* gh#20 W-A link badge: linked green / stranger gray (fleet reserved);

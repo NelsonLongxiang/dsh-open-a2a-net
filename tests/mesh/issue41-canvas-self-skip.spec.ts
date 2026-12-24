@@ -105,7 +105,7 @@ describe('issue #41 canvas initiator self-skip', () => {
       // caller; its handle never equals a local member id, so the canvas
       // resolution on the INBOUND seam must keep hitting the live member.
       const { privateKey } = generateKeyPairSync('ed25519')
-      const card = signCard({ name: 'mesh-i41-cli', session: 'cli-mesh-i41', team: HANDLE, capabilities: { route: true, async: true }, expiresAt: Date.now() + 172_800_000 }, privateKey)
+      const card = signCard({ name: 'mesh-i41-cli', session: 'cli-mesh-i41', team: HANDLE, capabilities: { harness: 'script', route: true, async: true }, expiresAt: Date.now() + 172_800_000 }, privateKey)
       expect((await post(`${a.baseUrl}/__dsh_a2a/cli-deposit`, { action: 'publish', card: JSON.stringify(card) })).ok).toBe(true)
       const callerUrl = `${a.baseUrl}/a2a/cli/${encodeURIComponent(HANDLE)}`
       const ts = Date.now()

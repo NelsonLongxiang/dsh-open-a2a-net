@@ -19,7 +19,7 @@ afterEach(() => { vi.unstubAllGlobals() })
 
 function runCli(args: string[], env: Record<string, string>): Promise<{ code: number; stdout: string; stderr: string }> {
   return new Promise(resolve => {
-    const child = spawn(process.execPath, [CLI, ...args], { env: { PATH: process.env.PATH ?? '', ...env } })
+    const child = spawn(process.execPath, [CLI, ...args], { env: { PATH: process.env.PATH ?? '', A2A_HARNESS: 'script', ...env } })
     let stdout = '', stderr = ''
     child.stdout.on('data', c => { stdout += String(c) })
     child.stderr.on('data', c => { stderr += String(c) })
@@ -38,7 +38,7 @@ describe('inbound task bodies (real CLI, real node)', () => {
       const env = { HOME, A2A_CLI_HOME: HOME, A2A_HOME: a.baseUrl, A2A_RETRY_BASE_MS: '10' }
       expect((await runCli(['init', 'ops-cli', '--uuid', 'a1b2c3d4e5f60718'], env)).code).toBe(0)
       const id = JSON.parse(readFileSync(join(HOME, 'cli.json'), 'utf8')) as { privateKeyPem: string }
-      const card = signCard({ name: 'ops-cli', session: 'cli-ops-cli', team: 'ops-cli/a1b2c3d4e5f60718', capabilities: { route: true, async: true }, expiresAt: Date.now() + 172_800_000 }, createPrivateKey(id.privateKeyPem))
+      const card = signCard({ name: 'ops-cli', session: 'cli-ops-cli', team: 'ops-cli/a1b2c3d4e5f60718', capabilities: { harness: 'script', route: true, async: true }, expiresAt: Date.now() + 172_800_000 }, createPrivateKey(id.privateKeyPem))
       expect((await post(`${a.baseUrl}/__dsh_a2a/cli-deposit`, { action: 'publish', card: JSON.stringify(card) })).ok).toBe(true)
 
       const routed = await runCli(['route', 'dsh/01234567', '--task', 'direct-tb0000000001', '请把第 3 段镜像重新上传，完成后回执'], env)

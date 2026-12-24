@@ -40,7 +40,7 @@ async function fixture(){
  await b.ctx.plugin(MockGuiConnection)
  const post=(n:MeshNode,path:string,body:unknown,owner=false)=>freshJson(n.baseUrl+path,{method:'POST',headers:{'Content-Type':'application/json',Connection:'close',...(owner?mockGuiLogin():{})},body:JSON.stringify(body)})
  await post(b,'/__dsh_a2a/join',{id:receiverId})
- const cliKey=generateKeyPairSync('ed25519').privateKey,cliCard=signCard({name:'superagent-team',session:'cli-superagent-team',team:caller,capabilities:{route:true,async:true},expiresAt:Date.now()+3600000},cliKey)
+ const cliKey=generateKeyPairSync('ed25519').privateKey,cliCard=signCard({name:'superagent-team',session:'cli-superagent-team',team:caller,capabilities:{harness:'script',route:true,async:true},expiresAt:Date.now()+3600000},cliKey)
  const deposit=await post(a,'/__dsh_a2a/cli-deposit',{action:'publish',card:JSON.stringify(cliCard)});expect(deposit.data.ok,JSON.stringify(deposit)).toBe(true)
  const ac=(await freshJson(au+'/.well-known/agent-card.json')).data,bc=(await freshJson(bu+'/.well-known/agent-card.json')).data
  const senderKey=createPrivateKey(readFileSync(join(a.home,'a2a/node-key.pem'),'utf8'))

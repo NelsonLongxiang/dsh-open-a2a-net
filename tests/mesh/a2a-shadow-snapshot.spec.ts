@@ -42,7 +42,7 @@ describe('superagent p2: shadow collector on a real host overflow', () => {
     try {
       // The flood guard admits 16 fresh tasks per sender per minute: spread 73 mails over 5 deposited senders.
       const deposit = async (name: string, handle: string, key: typeof SOURCE.key) => {
-        const card = signCard({ name, session: `cli-${name}`, team: handle, capabilities: { route: true, async: true }, expiresAt: Date.now() + 172_800_000 }, key)
+        const card = signCard({ name, session: `cli-${name}`, team: handle, capabilities: { harness: 'script', route: true, async: true }, expiresAt: Date.now() + 172_800_000 }, key)
         const dep = await fetch(`${a.baseUrl}/__dsh_a2a/cli-deposit`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'publish', card: JSON.stringify(card) }) }).then(r => r.json() as Promise<{ ok?: boolean }>)
         expect(dep.ok).toBe(true)
       }

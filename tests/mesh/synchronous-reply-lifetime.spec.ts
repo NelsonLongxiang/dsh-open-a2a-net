@@ -15,7 +15,7 @@ async function fixture(ttl=60000){
  const b=await bootNode({name:'syncB',session:'syncB',team:'beta',port:pb,peers:[au],agentId:id,sessionNodes:true,teamScope: false, silent:true,flushTimeoutMs:80,taskStaleTtlMs:ttl,asyncNudgeDelayMs:86400000})
  for(const n of[a,b])await post(n,'/__dsh_a2a/join',{id:String(n.agents.agent!.id)})
  const key=generateKeyPairSync('ed25519').privateKey
- await post(a,'/__dsh_a2a/cli-deposit',{action:'publish',card:JSON.stringify(signCard({name:'sync-cli',session:'sync-cli',team:cli,capabilities:{route:true,async:true},expiresAt:Date.now()+3600000},key))})
+ await post(a,'/__dsh_a2a/cli-deposit',{action:'publish',card:JSON.stringify(signCard({name:'sync-cli',session:'sync-cli',team:cli,capabilities:{harness:'script',route:true,async:true},expiresAt:Date.now()+3600000},key))})
  await post(a,'/__dsh_a2a/canvas',{action:'add-member',name:'sync',id:cli});await post(a,'/__dsh_a2a/canvas',{action:'add-member',name:'sync',id:target,peer:bu});await post(b,'/__dsh_a2a/canvas',{action:'add-member',name:'sync',id:cli,home:au})
  const queued:any[]=[];b.agents.agent!.followup=m=>queued.push(m)
  const timeouts:Array<{delay:number;dispose:ReturnType<typeof vi.fn>;fire:()=>void}>=[],timeout=b.ctx.timer.timeout.bind(b.ctx.timer)

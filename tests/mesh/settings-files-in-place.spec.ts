@@ -112,7 +112,7 @@ describe('changed settings files reach a running plugin', () => {
       return await (await postJson(b.baseUrl, '/__dsh_a2a/cli-deposit', { action: 'admission', handle, caller, ingress: 'wire', ts, sig: sign(null, Buffer.from(admissionQueryPayload(handle, caller, 'wire', ts)), key).toString('base64') })).json()
     }
     try {
-      const card = signCard({ name: 'team-box', session: 'cli-team-box', team: handle, capabilities: { route: true, async: true }, expiresAt: Date.now() + 60_000 }, key)
+      const card = signCard({ name: 'team-box', session: 'cli-team-box', team: handle, capabilities: { harness: 'script', route: true, async: true }, expiresAt: Date.now() + 60_000 }, key)
       expect(await (await postJson(b.baseUrl, '/__dsh_a2a/cli-deposit', { action: 'publish', card: JSON.stringify(card) })).json()).toMatchObject({ ok: true })
       expect(await asked()).toEqual({ ok: true, admitted: true, rule: 'scope-off' })
       await b.configure({ teamScope: true })

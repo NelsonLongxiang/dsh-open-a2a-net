@@ -1,6 +1,6 @@
 /**
  * The 目录 tab (2026-10-23 rewrite): unified search + category chips over
- * four groups — 本机会话 (live first, then asleep, then cold), 画布队, 远端节点, 本机日志.
+ * its groups — 本机会话 (live first, then asleep, then cold), 命令行客户端, 画布队, 远端节点, 本机日志.
  * Peer hosts moved to the 主机 tab (the directory listed them twice).
  *
  * 本机日志 rows used to read `…arket-review · 48 KB`: the id's last 12
@@ -18,12 +18,13 @@ import { displayName } from './stage-name'
 import { makeSessionDraggable } from './session-drag'
 import { asleep, sleepLine, sleepNote } from './sleep'
 import { remoteSourceKey } from './remote-source'
+import { harnessName } from './harness-names'
 
 export type DirFilter = 'all' | 'local' | 'canvas' | 'remote' | 'logs'
 
 export const DIRECTORY_FILTERS: ReadonlyArray<{ key: DirFilter; label: string; hint: string }> = [
   { key: 'all', label: '全部', hint: '不过滤：目录全部条目' },
-  { key: 'local', label: '本机', hint: '本机会话节点，睡着的和冷的也在' },
+  { key: 'local', label: '本机', hint: '本机会话节点，睡着的和冷的也在；还有落户在本机的命令行客户端' },
   { key: 'canvas', label: '队', hint: '画布队（人类手工分配的组队）' },
   { key: 'remote', label: '远端', hint: '远端会话队（来自对端卡片）' },
   { key: 'logs', label: '日志', hint: '本机日志：不在网络目录里的会话档案' },
@@ -174,6 +175,17 @@ export function renderDirectory(box: HTMLElement, ctx: DirectoryContext): string
     }
   }
 
+  // ── 命令行客户端: the identities of other harnesses that have their home on this host ──
+  const clients = (state.clients ?? []).filter(c => admit('local', haystack(c.name, c.team, c.harness, harnessName(c))))
+  if (clients.length > 0) {
+    const g = group('命令行客户端', clients.length)
+    for (const c of clients) {
+      const away = c.offline === true
+      row(g, 'client:' + c.team, away ? 'wb-dot-cold' : 'wb-dot-live', away ? '○' : '●', c.name, `${harnessName(c)}${away ? ' · 离线' : ''}`,
+        () => ctx.openChat({ kind: 'remote', team: c.team, title: c.name, sub: c.team }), c.team)
+    }
+  }
+
   // ── 画布队 ──
   const canvases = (state.canvas?.teams ?? []).filter(t => admit('canvas', haystack(t.name, t.team, t.members.map(m => m.team ?? m.id))))
   if (canvases.length > 0) {
@@ -185,7 +197,7 @@ export function renderDirectory(box: HTMLElement, ctx: DirectoryContext): string
   }
 
   // ── 远端节点 ──
-  const remote = (state.remote ?? []).filter(r => admit('remote', haystack(displayName(r), r.team, r.origin, r.workspace, r.canvasTeams)))
+  const remote = (state.remote ?? []).filter(r => admit('remote', haystack(displayName(r), r.team, r.origin, r.workspace, r.harness, harnessName(r), r.canvasTeams)))
   if (remote.length > 0) {
     const g = group('远端节点', remote.length)
     const counts = new Map<string, number>()
@@ -194,7 +206,7 @@ export function renderDirectory(box: HTMLElement, ctx: DirectoryContext): string
     for (const r of remote) {
       const key = remoteSourceKey(r), index = occurrence.get(key) ?? 0
       occurrence.set(key, index + 1)
-      const item = row(g, 'remote:' + JSON.stringify([key, index]), 'wb-dot-remote', '◇', displayName(r), r.origin !== undefined && r.origin !== '' ? r.origin : r.team,
+      const item = row(g, 'remote:' + JSON.stringify([key, index]), 'wb-dot-remote', '◇', displayName(r), [harnessName(r), r.origin !== undefined && r.origin !== '' ? r.origin : r.team].filter(Boolean).join(' · '),
         () => ctx.openChat({ kind: 'remote', team: r.team, title: displayName(r), sub: r.team, row: r }), r.team)
       if (r.unreachable === true) {
         item.classList.add('is-unreachable')
@@ -235,7 +247,7 @@ export function renderDirectory(box: HTMLElement, ctx: DirectoryContext): string
     }
   }
 
-  if (sessions.length + canvases.length + remote.length + logs.length === 0) {
+  if (sessions.length + clients.length + canvases.length + remote.length + logs.length === 0) {
     let empty = box.querySelector<HTMLElement>(':scope > .wb-dir-empty')
     if (empty === null) {
       empty = el('div', 'wb-dir-empty')
