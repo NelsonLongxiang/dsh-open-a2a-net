@@ -1,0 +1,383 @@
+// @vitest-environment node
+/**
+ * The owner looks at one list to see which session works, which has stopped and which waits for a word. The sessions of a machine
+ * that runs no DSH are on it too: `a2a-net user report` there tells a host of them, and a session says itself what it waits for.
+ */
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
+import { appendFileSync, closeSync, mkdirSync, openSync, readFileSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
+import { tmpdir } from 'node:os'
+import { basename, join } from 'node:path'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { bootNode, bootWithRetry, MockGuiConnection, mockGuiLogin, postJson, reservePorts, tmpHome, type MeshNode } from './harness.ts'
+import { antigravitySessions, claudeCodeSessions } from '../../cli/report.mjs'
+import { MACHINE_FORGOTTEN_MS, MACHINE_LOST_MS } from '../../src/machine-reports.ts'
+import { issueOwnerDelegate } from '../../src/superagent/host/owner-delegate.ts'
+import type { OwnerAction } from '../../src/superagent/host/owner-delegate-scope.ts'
+import { mkdtempSync } from '../temp-dirs.ts'
+
+beforeEach(() => { vi.stubGlobal('WebSocket', function throwOnSocket() { throw new Error('no socket') }) })
+const open: Array<() => Promise<unknown>> = []
+afterEach(async () => { vi.useRealTimers(); vi.unstubAllGlobals(); for (const close of open.splice(0).reverse()) await close() })
+
+const MINUTE = 60_000, T0 = Date.parse('2026-01-05T08:00:00Z')
+type Line = Record<string, unknown>
+const said = (at: number, text: string, more: Line = {}): Line => ({ type: 'assistant', timestamp: new Date(at).toISOString(), message: { content: [{ type: 'text', text }] }, ...more })
+/** A made-up home of Claude Code: one file per running session, one log per session. */
+function machine(): { home: string; session(id: string, file: Line, lines: Line[]): void } {
+  const home = mkdtempSync(join(tmpdir(), 'a2a-machine-')), at = (...parts: string[]): string => join(home, '.claude', ...parts)
+  mkdirSync(at('sessions'), { recursive: true }); mkdirSync(at('projects', '-work'), { recursive: true })
+  let n = 0
+  return { home, session(id, file, lines) {
+    writeFileSync(at('sessions', `${String(++n)}.json`), JSON.stringify({ pid: process.pid, sessionId: id, name: id, cwd: '/work', status: 'idle', statusUpdatedAt: T0, ...file }))
+    writeFileSync(at('projects', '-work', `${id}.jsonl`), lines.map(line => `${JSON.stringify(line)}\n`).join(''))
+  } }
+}
+/** A made-up conversation of Antigravity's CLI. This process holds the lock of one that is open. */
+function conversation(home: string, id: string, steps: Line[], { title, isOpen = true }: { title?: string; isOpen?: boolean } = {}): void {
+  const at = (...parts: string[]): string => join(home, '.gemini', 'antigravity-cli', ...parts), logs = at('brain', id, '.system_generated', 'logs')
+  for (const dir of [at('presence'), at('annotations'), logs]) mkdirSync(dir, { recursive: true })
+  writeFileSync(join(logs, 'transcript_full.jsonl'), steps.map((step, n) => `${JSON.stringify({ step_index: n, status: 'DONE', created_at: new Date(T0 + n).toISOString(), ...step })}\n`).join(''))
+  if (title !== undefined) writeFileSync(at('annotations', `${id}.pbtxt`), `title: ${title} last_user_view_time:{seconds:1}`)
+  writeFileSync(at('presence', `${id}.lock`), '')
+  if (isOpen) { const lock = openSync(at('presence', `${id}.lock`), 'r'); open.push(async () => { closeSync(lock) }) }
+}
+/** The client in the shell of a session. */
+const run = (home: string, args: string[], env: Record<string, string> = {}): Promise<{ code: number; out: string }> => new Promise(resolve => {
+  const child = spawn(process.execPath, [join(process.cwd(), 'cli', 'a2a.mjs'), ...args], { env: { PATH: process.env.PATH ?? '', HOME: home, A2A_CLI_HOME: join(home, 'cli'), ...env } })
+  let out = ''
+  for (const stream of [child.stdout, child.stderr]) stream.on('data', chunk => { out += String(chunk) })
+  child.on('close', code => { resolve({ code: code ?? -1, out }) })
+})
+
+const host = async (home = tmpHome(), more: object = {}): Promise<MeshNode> => await bootWithRetry(async () => {
+  const [port] = await reservePorts(1), node = await bootNode({ name: 'H', session: 'report-host', team: 'dsh', agentId: 'session-aaaaaaaa11112222', sessionNodes: true, port, home, peers: [], ...more })
+  node.ctx.plugin(MockGuiConnection)
+  await postJson(node.baseUrl, '/__dsh_a2a/join', { id: 'session-aaaaaaaa11112222' })
+  open.push(() => node.dispose()); return node
+})
+let made = 0
+/** A token of the owner's; without a scope it may do what the owner may. */
+const token = (n: MeshNode, ...scope: OwnerAction[]): string => {
+  const id = `d${String(++made)}`, io = { read: (path: string) => { try { return readFileSync(path, 'utf8') } catch { return undefined } }, write: (path: string, text: string) => { writeFileSync(path, text) }, now: () => new Date(), random: () => ({ id, token: `dshod_fixture-${id}` }) }
+  return issueOwnerDelegate(join(n.home, 'a2a', 'owner-delegates.json'), id, 30, io, scope.length === 0 ? undefined : scope).token
+}
+const list = async (n: MeshNode, delegate: string, query = ''): Promise<Record<string, any>> => { const res = await fetch(`${n.baseUrl}/__dsh_a2a/user/sessions${query}`, { headers: { 'X-DSH-Owner-Delegate': delegate } }); return { status: res.status, ...await res.json() as object } }
+const ID = '0123456789ab', AT = { id: ID, name: 'a small box' }, HOME = 'ba9876543210'
+const send = async (n: MeshNode, delegate: string | undefined, sessions: unknown[], more: object = {}): Promise<Record<string, any>> => {
+  const res = await fetch(`${n.baseUrl}/__dsh_a2a/user/sessions`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...(delegate === undefined ? {} : { 'X-DSH-Owner-Delegate': delegate }) }, body: JSON.stringify({ machine: AT, home: HOME, sessions, ...more }) })
+  return { status: res.status, ...await res.json() as object }
+}
+const row = (id: string, more: object = {}): object => ({ id: `claude-code:${id}`, name: id, harness: 'claude-code', state: 'idle', ...more })
+
+it('a session is told of as it stands: at work, idle, or stopped and why', () => {
+  const m = machine(), limit = 'You have hit your limit, it resets at 6pm'
+  m.session('works', { status: 'busy' }, [said(T0, 'on it'), { type: 'user', timestamp: new Date(T0 + MINUTE).toISOString() }])
+  m.session('idle', {}, [said(T0, 'done'), said(T0 + 1, 'from a helper', { isSidechain: true, isApiErrorMessage: true, error: 'server_error' })])
+  m.session('asks', { status: 'waiting', waitingFor: 'dialog open' }, [said(T0, 'which one?')])
+  m.session('limit', {}, [said(T0, 'on it'), said(T0 + 1, limit, { isApiErrorMessage: true, error: 'rate_limit' })])
+  m.session('error', {}, [said(T0, 'on it', { isApiErrorMessage: true, error: 'server_error' })])
+  m.session('went on', { status: 'busy' }, [said(T0, limit, { isApiErrorMessage: true, error: 'rate_limit' })])
+  m.session('gone', { status: 'busy', pid: 99_999_999 }, [said(T0, 'on it')])
+  m.session('its number went to another', { status: 'busy', procStart: 'Mon Jan  5 08:00:00 2026' }, [said(T0, 'on it')])
+  const rows = claudeCodeSessions(m.home), of = (id: string): Line => { const { id: _, name: __, harness, ...rest } = rows.find(r => r.id === `claude-code:${id}`)!; expect(harness).toBe('claude-code'); return rest }
+  expect(of('works')).toEqual({ state: 'working', said: { text: 'on it', at: T0 }, mtimeMs: T0 + MINUTE })
+  expect(of('idle')).toEqual({ state: 'idle', said: { text: 'done', at: T0 }, mtimeMs: T0 + 1 })
+  expect(of('asks')).toMatchObject({ state: 'stopped', why: 'dialog' })
+  expect(of('limit')).toMatchObject({ state: 'stopped', why: 'limit', said: { text: limit } })
+  expect(of('error')).toMatchObject({ state: 'stopped', why: 'error' })
+  expect(of('went on')).toMatchObject({ state: 'working' })
+  for (const id of ['gone', 'its number went to another']) expect(of(id), id).toMatchObject({ state: 'stopped', why: 'exited' })
+})
+
+it('where the start of a process cannot be compared, only a process that is not there has ended its session', () => {
+  const m = machine(), states = (): unknown => Object.fromEntries(claudeCodeSessions(m.home).map(r => [r.name, r.state]))
+  m.session('counts in ticks', { procStart: '4711' }, []); m.session('ticks and gone', { procStart: '4711', pid: 99_999_999 }, [])
+  m.session('went to another', { procStart: 'Mon Jan  5 08:00:00 2026' }, []); m.session('gone', { pid: 99_999_999 }, []); m.session('of somebody else', { pid: 1 }, [])
+  expect(states()).toEqual({ 'of somebody else': 'idle', 'counts in ticks': 'idle', 'ticks and gone': 'stopped', 'went to another': 'stopped', gone: 'stopped' })
+  // No `ps` on this machine.
+  vi.stubEnv('PATH', join(m.home, 'nothing'))
+  try { expect(states()).toEqual({ 'of somebody else': 'idle', 'counts in ticks': 'idle', 'ticks and gone': 'stopped', 'went to another': 'idle', gone: 'stopped' }) } finally { vi.unstubAllEnvs() }
+})
+
+it('a line of a log that is no object, and a time that is no whole number, take nothing else off the list', () => {
+  const m = machine()
+  m.session('odd', { statusUpdatedAt: T0 + 0.5 }, [said(T0, 'on it'), null as never, 5 as never, [] as never]); m.session('odder', { statusUpdatedAt: 'now' }, [said(T0, 'done')])
+  expect(claudeCodeSessions(m.home)).toEqual([expect.objectContaining({ name: 'odd', said: { text: 'on it', at: T0 }, mtimeMs: T0 }), expect.objectContaining({ name: 'odder', mtimeMs: T0 })])
+  conversation(m.home, 'odd', [{ type: 'PLANNER_RESPONSE', content: 'on it' }]); appendFileSync(join(m.home, '.gemini', 'antigravity-cli', 'brain', 'odd', '.system_generated', 'logs', 'transcript_full.jsonl'), 'null\n')
+  expect(antigravitySessions(m.home)).toEqual([expect.objectContaining({ said: { text: 'on it', at: T0 } })])
+})
+
+it('the last words are found behind much else, a resumed session is one row, and what is missing is left out', () => {
+  const m = machine(), filler = Array.from({ length: 400 }, () => ({ type: 'attachment', data: 'x'.repeat(1000) }))
+  m.session('talks', { name: 'the talk' }, [said(T0, 'long '.repeat(1000)), ...filler])
+  m.session('again', { pid: 99_999_999, statusUpdatedAt: T0 + MINUTE }, [])
+  m.session('again', { status: 'busy', statusUpdatedAt: T0 }, [])
+  m.session('new', { name: undefined, statusUpdatedAt: undefined }, []); m.session('unnamed', { name: ' ', statusUpdatedAt: undefined }, [])
+  const rows = claudeCodeSessions(m.home)
+  expect(rows).toHaveLength(4)
+  expect(rows.find(r => r.name === 'the talk')!.said!.text).toHaveLength(2000)
+  expect(rows.find(r => r.id === 'claude-code:again')).toEqual({ id: 'claude-code:again', name: 'again', harness: 'claude-code', state: 'working', mtimeMs: T0 })
+  expect(rows.find(r => r.id === 'claude-code:new')).toEqual({ id: 'claude-code:new', name: 'work', harness: 'claude-code', state: 'idle' })
+  // The home takes no row without a name, nor the others that come with it.
+  expect(rows.find(r => r.id === 'claude-code:unnamed')!.name).toBe('unnamed')
+  expect(claudeCodeSessions(mkdtempSync(join(tmpdir(), 'a2a-bare-')))).toEqual([])
+})
+
+it('an open conversation of Antigravity\'s stands where its last step leaves it', () => {
+  const { home } = machine(), told: Line = { type: 'PLANNER_RESPONSE', content: 'on it' }, calls = (name: string): Line => ({ type: 'PLANNER_RESPONSE', tool_calls: [{ name }] }), now = new Date().toISOString()
+  conversation(home, 'idle', [{ type: 'USER_INPUT', content: 'go' }, told], { title: '"the \\"big\\" boxes\\n一"' })
+  conversation(home, 'calls', [told, calls('run_command')]); conversation(home, 'has the result', [told, calls('run_command'), { type: 'GENERIC', content: 'a' }])
+  conversation(home, 'asks', [told, calls('ask_question')]); conversation(home, 'was stopped', [told, { ...calls('run_command'), status: 'CANCELED' }])
+  conversation(home, 'tries again', [told, { type: 'ERROR_MESSAGE', error: 'no capacity', created_at: now }]); conversation(home, 'gave up', [told, { type: 'ERROR_MESSAGE', error: 'no capacity' }])
+  conversation(home, 'shut', [told], { isOpen: false }); conversation(home, 'new', [])
+  const rows = antigravitySessions(home), of = (id: string): Line => { const { id: _, harness, name, ...rest } = rows.find(r => r.id === `antigravity:${id}`)!; expect(harness).toBe('antigravity'); return rest }
+  expect(rows).toHaveLength(8)
+  expect(rows.find(r => r.id === 'antigravity:idle')!.name).toBe('the "big" boxes 一'); expect(rows.find(r => r.id === 'antigravity:calls')!.name).toBe(basename(process.cwd()))
+  expect(of('idle')).toEqual({ state: 'idle', said: { text: 'on it', at: T0 + 1 }, mtimeMs: T0 + 1 })
+  for (const id of ['calls', 'has the result', 'tries again']) expect(of(id), id).toMatchObject({ state: 'working', said: { text: 'on it' } })
+  expect(of('asks')).toMatchObject({ state: 'stopped', why: 'dialog' }); expect(of('gave up')).toMatchObject({ state: 'stopped', why: 'error' })
+  expect(of('was stopped')).toMatchObject({ state: 'idle' }); expect(of('new')).toEqual({ state: 'idle' })
+  expect(antigravitySessions(mkdtempSync(join(tmpdir(), 'a2a-bare-')))).toEqual([])
+})
+
+it('what a session waits for stays on its row until the session takes it off', async () => {
+  const m = machine(), shell = { CLAUDE_CODE_SESSION_ID: 'asks' }, waiting = (): unknown => claudeCodeSessions(m.home).find(r => r.id === 'claude-code:asks')!.waiting
+  m.session('asks', { status: 'busy' }, []); m.session('other', {}, [])
+  expect(await run(m.home, ['waiting', 'which', 'colour'], shell)).toMatchObject({ code: 0, out: expect.stringContaining('1. which colour') })
+  expect((await run(m.home, ['waiting', 'the order', '--by', '2026-01-09'], shell)).out).toContain('2. the order  (by 2026-01-09)')
+  expect(waiting()).toEqual([{ what: 'which colour', since: expect.any(Number) }, { what: 'the order', by: '2026-01-09', since: expect.any(Number) }])
+  // What the session says next is what the matter is about: the owner's page opens there.
+  const log = join(m.home, '.claude', 'projects', '-work', 'asks.jsonl'), step = `${JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Bash' }] } })}\n`
+  appendFileSync(log, `${JSON.stringify(said(T0, 'said before'))}\n`); await run(m.home, ['waiting', 'the size'], shell)
+  const place = readFileSync(log).length + Buffer.byteLength(step)
+  appendFileSync(log, `${step}${JSON.stringify(said(T0, '红的还是蓝的？'))}\n${JSON.stringify(said(T0, 'later'))}\n`)
+  expect(waiting()).toMatchObject([{ what: 'which colour', seq: 0 }, { what: 'the order', seq: 0 }, { what: 'the size', seq: place }])
+  await run(m.home, ['waiting', '--done', '3'], shell)
+  expect(claudeCodeSessions(m.home).find(r => r.id === 'claude-code:other')!.waiting).toBeUndefined()
+  expect(await run(m.home, ['waiting', '--done', '3'], shell)).toMatchObject({ code: 1 })
+  expect((await run(m.home, ['waiting', '--done', '1'], shell)).out).not.toContain('colour')
+  expect(waiting()).toEqual([expect.objectContaining({ what: 'the order' })])
+  expect((await run(m.home, ['waiting', '--done'], shell)).out).toContain('waits for nothing'); expect(waiting()).toBeUndefined()
+  for (const args of [['waiting', 'x', '--by', 'friday'], ['waiting', '--by', '2026-01-09'], ['waiting', 'x', '--done']]) expect(await run(m.home, args, shell), args.join(' ')).toMatchObject({ code: 2 })
+  expect(await run(m.home, ['waiting', 'x'])).toMatchObject({ code: 1, out: expect.stringContaining('Claude Code') })
+  // One harness started from the other's shell shows both: the session has to say which it is.
+  conversation(m.home, 'inner', [{ type: 'PLANNER_RESPONSE', content: 'before' }]); const both = { ...shell, ANTIGRAVITY_CONVERSATION_ID: 'inner' }
+  expect(await run(m.home, ['waiting', 'the lids'], both)).toMatchObject({ code: 1, out: expect.stringContaining('--harness claude-code|antigravity') })
+  expect(await run(m.home, ['waiting', 'the lids', '--harness', 'codex'], both)).toMatchObject({ code: 1, out: expect.stringContaining('--harness claude-code|antigravity') })
+  expect(await run(m.home, ['waiting', 'the lids', '--harness', 'antigravity'], both)).toMatchObject({ code: 0 })
+  expect(antigravitySessions(m.home)[0]!.waiting).toEqual([{ what: 'the lids', since: expect.any(Number) }]); expect(waiting()).toBeUndefined()
+})
+
+it('the command puts the machine on the owner\'s list, and the list says which machine the host itself is', async () => {
+  const n = await host(), m = machine()
+  m.session('asks', { status: 'waiting' }, [said(T0, 'which one?')])
+  await run(m.home, ['waiting', 'the order', '--by', '2026-01-09'], { CLAUDE_CODE_SESSION_ID: 'asks' })
+  const refused = await run(m.home, ['user', 'report', '--home', n.baseUrl]); expect(refused, refused.out).toMatchObject({ code: 1, out: expect.stringContaining('no owner delegate') })
+  // The machine asks for a delegate that can do this much; the owner sees that, and allows it.
+  const pairing = run(m.home, ['user', 'pair', '--scope', 'session.report,session.list', '--home', n.baseUrl, '--poll-ms', '200']), face = `${n.baseUrl}/__dsh_a2a/owner-delegates`, owner = { headers: { ...mockGuiLogin(), 'Content-Type': 'application/json' } }
+  const wanted = await vi.waitFor(async () => { const [first] = ((await (await fetch(face, owner)).json()) as { pairings: Array<{ id: string; scope: unknown }> }).pairings; expect(first).toBeDefined(); return first! }, 10_000)
+  expect(wanted.scope).toEqual(['session.report', 'session.list'])
+  await fetch(face, { ...owner, method: 'POST', body: JSON.stringify({ action: 'pair-approve', id: wanted.id }) })
+  expect(await pairing).toMatchObject({ code: 0, out: expect.stringContaining('only for session.report, session.list') })
+  expect(await run(m.home, ['user', 'session', 'read', 'session-aaaaaaaa11112222', '--home', n.baseUrl])).toMatchObject({ code: 1 })
+  const once = await run(m.home, ['user', 'report', '--home', n.baseUrl, '--name', 'a small box']); expect(once, once.out).toMatchObject({ code: 0, out: expect.stringContaining('1 sessions of a small box') })
+  m.session('no id', { name: 'odd' }, []); const odd = await run(m.home, ['user', 'report', '--home', n.baseUrl]); expect(odd, odd.out).toMatchObject({ code: 0, out: expect.stringMatching(/1 sessions of .*; not taken: claude-code:no id \(its id\)/) })
+  writeFileSync(join(m.home, '.claude', 'sessions', '2.json'), '')
+  // Where nobody can tell which conversations are open the command says so, and the other harness's sessions stay on the list.
+  conversation(m.home, 'unseen', [{ type: 'PLANNER_RESPONSE', content: 'before' }])
+  const blind = await run(m.home, ['user', 'report', '--home', n.baseUrl, '--name', 'a small box'], { PATH: join(m.home, 'nothing') }); expect(blind, blind.out).toMatchObject({ code: 0, out: expect.stringMatching(/1 sessions of a small box .*not read: antigravity \(.*lsof/) })
+  const find = async (id: string, ...scope: OwnerAction[]): Promise<any> => (await list(n, token(n, ...scope))).sessions.find((s: { id: string }) => s.id === id), asks = await find('claude-code:asks', 'session.list', 'session.read')
+  expect(asks).toMatchObject({ harness: 'claude-code', state: 'stopped', why: 'dialog', waiting: [{ what: 'the order', by: '2026-01-09' }], said: { text: 'which one?', at: T0 }, live: true, joined: false, team: null, machine: { name: 'a small box', id: expect.stringMatching(/^[0-9a-f]{12}$/) } })
+  await vi.waitFor(async () => { expect((await list(n, token(n))).machine).toMatchObject({ id: asks.machine.id }) }, 10_000)
+  for (const [status, state] of [['idle', 'idle'], ['running', 'working'], [undefined, undefined]]) {
+    (n.agents as any).agent.status = status
+    const own = await find('session-aaaaaaaa11112222')
+    expect(own).toMatchObject({ harness: 'dsh', live: true, machine: { id: asks.machine.id, name: expect.any(String) } }); expect(own.machine).not.toHaveProperty('seenAt'); expect(own.state, status).toBe(state)
+  }
+  // What a session said is for whoever may read it, not for whoever may only see which there are.
+  ;(n.agents as any).agent.session.events.push({ type: 'assistant/message', time: T0, data: { message: { content: [{ type: 'text', text: 'all packed' }] } } })
+  expect((await find('session-aaaaaaaa11112222', 'session.list', 'session.read')).said).toEqual({ text: 'all packed', at: T0 })
+  for (const id of ['claude-code:asks', 'session-aaaaaaaa11112222']) { const row = await find(id, 'session.list'); expect(row).toMatchObject({ id, name: expect.any(String), machine: { id: asks.machine.id } }); for (const words of ['said', 'waiting']) expect(row, words).not.toHaveProperty(words) }
+  const printed = async (): Promise<string> => (await run(m.home, ['user', 'sessions', '--home', n.baseUrl])).out
+  expect(await printed()).toMatch(/claude-code:asks  stopped \(dialog\)  asks · a small box\n/)
+  writeFileSync(join(m.home, 'cli', 'owner-delegates.json'), JSON.stringify({ homes: { [n.baseUrl]: { token: token(n), id: 'd-1', name: 'fixture' } } }))
+  expect(await printed()).toMatch(/claude-code:asks  stopped \(dialog\)  asks · a small box · waits for you: the order \(by 2026-01-09\)/); expect(await printed()).toMatch(/session-aaaaaaaa11112222  live/)
+})
+
+it('only the owner\'s delegate for it may report, and what was reported is on that one list alone', async () => {
+  const n = await host(), secret = 'a word for the owner', good = token(n, 'session.report')
+  expect(await send(n, undefined, [row('a')])).toMatchObject({ status: 401 })
+  expect(await send(n, token(n, 'session.list'), [row('a')])).toMatchObject({ status: 403, code: 'owner-delegate-scope' })
+  expect(await send(n, good, [row('a', { said: { text: secret, at: T0 }, waiting: [{ what: secret, since: T0 }] })])).toMatchObject({ status: 200, count: 1 })
+  expect(await list(n, good)).toMatchObject({ status: 403 })
+  expect(JSON.stringify(await list(n, token(n)))).toContain(secret)
+  expect((await list(n, token(n), '?team=dsh/canvas/ops')).sessions).toEqual([])
+  for (const path of ['/__dsh_a2a/state', '/.well-known/agent-card.json', '/__dsh_a2a/net-doctor']) expect(await (await fetch(`${n.baseUrl}${path}`)).text(), path).not.toContain(secret)
+  // Every minute a report: the audit keeps the first.
+  await send(n, good, [row('a')]); await send(n, good, [row('b')])
+  const lines = (): string[] => readFileSync(join(n.home, 'a2a', 'owner-delegates-audit.jsonl'), 'utf8').split('\n').filter(line => line.includes('session.report') && line.includes(ID))
+  expect(lines()).toHaveLength(1); expect(lines()[0]).not.toContain(secret)
+  expect((await list(n, token(n))).sessions.map((s: { id: string }) => s.id)).toEqual(expect.not.arrayContaining(['claude-code:a']))
+  // Another delegate that goes on with it leaves a line, and the first is asked for nothing any more.
+  const other = token(n, 'session.report')
+  await send(n, other, [row('b')]); await send(n, other, [row('b')]); expect(lines()).toHaveLength(2)
+  expect(await asked(n.baseUrl, good)).toMatchObject({ status: 409, code: 'machine' })
+})
+
+it('two home folders of one machine stand on the list beside each other, and each is asked for its own sessions', async () => {
+  const n = await host(), owner = token(n), report = token(n, 'session.report'), linux = 'cccccccccccc', told = async (): Promise<Array<[string, string, string[]]>> => (await list(n, owner)).sessions.filter((s: { harness: string }) => s.harness !== 'dsh').map((s: { id: string; machine: { name: string }; can: string[] }) => [s.id, s.machine.name, s.can]).sort()
+  for (let minute = 0; minute < 2; minute++) { await send(n, report, [row('a')]); await send(n, report, [row('b')], { home: linux, machine: { id: ID, name: 'the Linux in it' } }) }
+  expect(await told()).toEqual([['claude-code:a', 'a small box', []], ['claude-code:b', 'the Linux in it', []]])
+  const waits = asked(n.baseUrl, report, undefined, `?machine=${ID}&home=${linux}`)
+  await vi.waitFor(async () => { expect(await told()).toEqual([['claude-code:a', 'a small box', []], ['claude-code:b', 'the Linux in it', ['read']]]) })
+  expect(await page(n, owner, 'claude-code:a')).toMatchObject({ status: 404, code: 'not-readable' })
+  const read = page(n, owner, 'claude-code:b'), { ask } = await waits; expect(ask).toMatchObject({ session: 'claude-code:b' })
+  await asked(n.baseUrl, report, { ask: ask.id, page: { events: [] } }); expect(await read).toMatchObject({ status: 200 })
+  for (const at of ['', `?machine=${ID}`, `?machine=${ID}&home=000000000000`]) expect(await asked(n.baseUrl, report, undefined, at), at).toMatchObject({ status: 409, code: 'machine' })
+})
+
+it('a session that is not as it should be is left out and named, and the others are on the list', async () => {
+  const n = await host()
+  expect(await send(n, token(n), [row('a'), null, row('b', { state: 'On' }), row('c')])).toMatchObject({ status: 200, count: 2, left: [{ at: 1, field: 'harness' }, { at: 2, field: 'state' }] })
+  expect((await list(n, token(n))).sessions.map((s: { id: string }) => s.id)).toEqual(expect.arrayContaining(['claude-code:a', 'claude-code:c']))
+  expect(await send(n, token(n), [], { home: undefined })).toMatchObject({ status: 400, code: 'report', error: expect.stringContaining('home') })
+  // Text is taken as it stands there, but no more levels of it than anywhere else.
+  const deep = Array.from({ length: 64 }).reduce<unknown>(inner => [inner], 'x')
+  for (const refused of [await send(n, token(n), [], { more: deep }), await asked(n.baseUrl, token(n), { ask: 'x', page: deep })]) expect(refused).toMatchObject({ status: 400, code: 'malformed-body' })
+})
+
+it('a machine that says nothing for fifteen minutes is cut off, also over a restart of the host, and comes back with its next word', async () => {
+  const home = tmpHome(), n = await host(home), of = async (at: MeshNode): Promise<any> => (await list(at, token(at))).sessions.find((s: { id: string }) => s.id === 'claude-code:a')
+  await send(n, token(n), [row('a', { state: 'stopped', why: 'dialog', waiting: [{ what: 'the order', since: T0 }], mtimeMs: T0 })])
+  const seenAt = (await of(n)).machine.seenAt as number
+  await n.dispose(); open.splice(0)
+  const again = await host(home)
+  expect(await of(again)).toMatchObject({ state: 'stopped', why: 'dialog', live: true })
+  vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(seenAt + MACHINE_LOST_MS); expect(await of(again)).toMatchObject({ state: 'stopped' })
+  vi.setSystemTime(seenAt + MACHINE_LOST_MS + 1)
+  const lost = await of(again); expect(lost).toMatchObject({ state: 'lost', live: false, waiting: [{ what: 'the order' }], mtimeMs: T0, machine: { seenAt } }); expect(lost.why).toBeUndefined()
+  await send(again, token(again), [row('a')]); expect(await of(again)).toMatchObject({ state: 'idle', live: true })
+  vi.setSystemTime(seenAt + MACHINE_LOST_MS + 2 + MACHINE_FORGOTTEN_MS); expect(await of(again)).toBeUndefined()
+})
+
+type Page = { status: number; ok: boolean; events: Array<{ type: string; seq: number; steps?: number; data: Record<string, any> }>; next?: number; code?: string }
+const page = async (n: MeshNode, delegate: string, id: string, query = ''): Promise<Page> => {
+  const res = await fetch(`${n.baseUrl}/__dsh_a2a/user/session?id=${encodeURIComponent(id)}&format=events${query}`, { headers: { 'X-DSH-Owner-Delegate': delegate } })
+  return { status: res.status, ...await res.json() as object } as Page
+}
+/** Where a machine without a port waits for questions, and where it brings the answers. */
+const asked = async (base: string, delegate: string, body?: object, at = `?machine=${ID}&home=${HOME}`): Promise<Record<string, any>> => {
+  const res = await fetch(`${base}/__dsh_a2a/user/sessions/asked${body === undefined ? at : ''}`, { method: body === undefined ? 'GET' : 'POST', headers: { 'X-DSH-Owner-Delegate': delegate, 'Content-Type': 'application/json' }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) })
+  return { status: res.status, ...await res.json() as object }
+}
+const audit = (n: MeshNode): Array<Record<string, any>> => readFileSync(join(n.home, 'a2a', 'owner-delegates-audit.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line) as Record<string, any>)
+
+it('the owner opens a session of another machine: its report program reads the page there and brings it', async () => {
+  const n = await host(), m = machine(), cli = join(m.home, 'cli'), owner = token(n), at = new Date(T0).toISOString()
+  // Words in which a tool or a person put the sign of a broken character are taken as they stand.
+  m.session('counts', { status: 'busy', name: 'counts \uFFFD' }, [
+    { type: 'user', timestamp: at, message: { role: 'user', content: 'how many\n  boxes? \uFFFD' }, origin: { kind: 'human' } },
+    { type: 'assistant', timestamp: at, message: { content: [{ type: 'tool_use', id: 't1', name: 'Bash', input: { command: 'ls' } }] } },
+    { type: 'user', timestamp: at, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: 'a\nb' }] } }, said(T0, 'two')])
+  mkdirSync(cli, { recursive: true }); writeFileSync(join(cli, 'owner-delegates.json'), JSON.stringify({ homes: { [n.baseUrl]: { token: token(n, 'session.report'), id: 'd-1', name: 'fixture' } } }))
+  const program = spawn(process.execPath, [join(process.cwd(), 'cli', 'a2a.mjs'), 'user', 'report', '--interval', '10', '--home', n.baseUrl], { env: { PATH: process.env.PATH ?? '', HOME: m.home, A2A_CLI_HOME: cli } })
+  const ended = new Promise(resolve => { program.once('close', resolve) }); open.push(async () => { program.kill(); await ended })
+  const can = async (): Promise<unknown> => (await list(n, owner)).sessions.find((s: { id: string }) => s.id === 'claude-code:counts')?.can
+  await vi.waitFor(async () => { expect(await can()).toEqual(['read']) }, 15_000)
+  const whole = await page(n, owner, 'claude-code:counts')
+  expect(whole).toMatchObject({ status: 200, ok: true, id: 'claude-code:counts', format: 'events' })
+  expect(whole.events.map(e => [e.type, (e.data.message ?? e.data).content[0]])).toEqual([['user/message', { type: 'text', text: 'how many\n  boxes? \uFFFD' }], ['assistant/message', { type: 'tool-call', id: 't1', name: 'Bash', arguments: '{"command":"ls"}' }],
+    ['tool/result', { type: 'text', text: 'a\nb' }], ['assistant/message', { type: 'text', text: 'two' }]])
+  // Its words alone; and page by page, each request on its own.
+  expect((await page(n, owner, 'claude-code:counts', '&steps=none')).events.map(e => [(e.data.message ?? e.data).content[0].text, e.steps])).toEqual([['how many\n  boxes? \uFFFD', 1], ['two', undefined]])
+  const last = await page(n, owner, 'claude-code:counts', '&limit=3&chars=1')
+  expect(last.events[1]!.data.message.content).toEqual([{ type: 'text', text: 'a', cut: true }])
+  expect((await page(n, owner, 'claude-code:counts', `&before=${String(last.next)}`)).events).toEqual(whole.events.slice(0, 1))
+  // The audit says who read what, not what was read; the program's own questions are not in it.
+  const kept = audit(n)
+  expect(kept.filter(line => line.action === 'read')).toHaveLength(4)
+  expect(kept.find(line => line.action === 'read')).toMatchObject({ target: 'claude-code:counts', outcome: 'ok', entries: 4, from: 0 })
+  expect(JSON.stringify(kept)).not.toContain('boxes'); expect(kept.filter(line => String(line.url ?? line.path).includes('asked'))).toEqual([])
+  // Only sessions the machine tells of; and only for somebody who may read.
+  expect(await page(n, owner, 'claude-code:other')).toMatchObject({ status: 404, code: 'unknown-session' })
+  expect(await page(n, token(n, 'session.report'), 'claude-code:counts')).toMatchObject({ status: 403 })
+  // The log goes away: the machine says that it cannot read it.
+  writeFileSync(join(m.home, '.claude', 'projects', '-work', 'counts.jsonl'), ''); expect((await page(n, owner, 'claude-code:counts')).events).toEqual([])
+  program.kill(); await ended
+  vi.useFakeTimers({ toFake: ['Date'] })
+  await vi.waitFor(async () => { vi.setSystemTime(Date.now() + 31_000); expect(await can()).toEqual([]) })
+  expect(await page(n, owner, 'claude-code:counts')).toMatchObject({ status: 404, code: 'not-readable' })
+}, 40_000)
+
+it('the program goes on when the home lets nobody in for a while or drops its line, and reads the sessions it tells of and no other file, whatever the home asks for', async () => {
+  const m = machine(), brought: unknown[] = [], questions = ['claude-code:../-work/other', 'claude-code:other', 'claude-code:new', 'claude-code:told', 'claude-code:told']
+  let shut = true, drops = true, refuses = false, printed = ''
+  m.session('told', {}, [said(T0, 'told')]); writeFileSync(join(m.home, '.claude', 'sessions', 'new.json'), JSON.stringify({ pid: process.pid, sessionId: 'new', cwd: '/work', status: 'idle' })); writeFileSync(join(m.home, '.claude', 'projects', '-work', 'other.jsonl'), `${JSON.stringify(said(T0, 'not told'))}\n`)
+  const home = createServer((req, res) => {
+    let text = ''
+    req.on('data', chunk => { text += String(chunk) }).on('end', () => {
+      if (shut) { shut = false; res.writeHead(401).end(); return }
+      if (req.method === 'GET' && drops) { drops = false; req.socket.destroy(); return }
+      if (req.method === 'GET' && questions.length === 0) return
+      res.setHeader('Content-Type', 'application/json')
+      if (req.method === 'POST' && req.url!.endsWith('/asked')) { brought.push(JSON.parse(text)); refuses = questions.length === 0 && brought.length === 5; if (refuses) { res.writeHead(413).end('{"error":"payload too large"}'); return } }
+      res.end(JSON.stringify({ ok: true, count: 1, ...(req.method === 'GET' ? { ask: { id: `q${String(questions.length)}`, session: questions.shift(), limit: 5, chars: 100 } } : {}) }))
+    })
+  }).listen(0, '127.0.0.1')
+  await once(home, 'listening'); const base = `http://127.0.0.1:${String((home.address() as { port: number }).port)}`, cli = join(m.home, 'cli')
+  mkdirSync(cli, { recursive: true }); writeFileSync(join(cli, 'owner-delegates.json'), JSON.stringify({ homes: { [base]: { token: 'dshod_fixture', id: 'd-1', name: 'fixture' } } }))
+  const program = spawn(process.execPath, [join(process.cwd(), 'cli', 'a2a.mjs'), 'user', 'report', '--interval', '10', '--home', base], { env: { PATH: process.env.PATH ?? '', HOME: m.home, A2A_CLI_HOME: cli } }), ended = once(program, 'close')
+  program.stdout.on('data', chunk => { printed += String(chunk) })
+  open.push(async () => { program.kill(); await ended; home.closeAllConnections(); home.close() })
+  await vi.waitFor(() => { expect(printed).toMatch(/ not reported: .* answered 401 /) }, 10_000)
+  await vi.waitFor(() => { expect(brought, printed).toHaveLength(6) }, 30_000)
+  expect(printed).toMatch(/\n\S+ .* reports to .* every 10 s\n/)
+  const told = { events: [expect.objectContaining({ type: 'assistant/message' })] }
+  // One that has said nothing yet has no log. A page the home does not take is followed by the word that there is none, for the owner waits.
+  expect(brought).toEqual([{ ask: 'q5' }, { ask: 'q4' }, { ask: 'q3', page: { events: [] } }, { ask: 'q2', page: told }, { ask: 'q1', page: told }, { ask: 'q1' }])
+  expect(printed).toMatch(/ no page of claude-code:told: payload too large\n/); expect(printed.match(/no page of/g)).toHaveLength(1)
+}, 60_000)
+
+it('a machine that takes a question and brings nothing, or what is no page, leaves the owner with an answer all the same', async () => {
+  const n = await host(), owner = token(n), report = token(n, 'session.report'), can = async (): Promise<unknown> => (await list(n, owner)).sessions.find((s: { id: string }) => s.id === 'claude-code:a').can
+  expect(await asked(n.baseUrl, report)).toMatchObject({ status: 409, code: 'machine' })
+  await send(n, report, [row('a')])
+  // A wait ends with its connection: the machine went to sleep, or its network changed.
+  const cut = new AbortController(), gone = fetch(`${n.baseUrl}/__dsh_a2a/user/sessions/asked?machine=${ID}&home=${HOME}`, { headers: { 'X-DSH-Owner-Delegate': report }, signal: cut.signal }).catch(() => undefined)
+  await vi.waitFor(async () => { expect(await can()).toEqual(['read']) }); cut.abort(); await gone
+  vi.useFakeTimers({ toFake: ['Date'] })
+  await vi.waitFor(async () => { vi.setSystemTime(Date.now() + 31_000); expect(await can()).toEqual([]) }); vi.useRealTimers()
+  expect(await asked(n.baseUrl, token(n, 'session.read'))).toMatchObject({ status: 403 })
+  for (const bad of [undefined, {}, { events: 'x' }, { events: [{ type: 'other', seq: 1, data: {} }] }, { events: [{ type: 'user/message', seq: 'x', data: {} }] }, { events: [{ type: 'user/message', seq: 1 }] }, { events: [], next: -1 }]) {
+    const waits = asked(n.baseUrl, report)
+    await vi.waitFor(async () => { expect(await can()).toEqual(['read']) })
+    const answer = page(n, owner, 'claude-code:a', '&before=99999999999&limit=7'), { ask } = await waits
+    expect(ask).toEqual({ id: expect.any(String), session: 'claude-code:a', before: 99_999_999_999, limit: 7, chars: 500 })
+    expect(await asked(n.baseUrl, report, { ask: ask.id, page: bad })).toMatchObject({ status: 200, taken: true })
+    expect(await answer, JSON.stringify(bad)).toMatchObject({ status: 404, code: 'not-readable', error: expect.stringContaining('a small box') })
+  }
+  // Whatever else comes with a page, the owner gets a page.
+  for (const more of [{ code: 'x' }, { code: 'x', status: 99, error: { deep: [] } }, { ok: false, id: 'other', format: 'x', events: [], code: undefined }]) {
+    const waits = asked(n.baseUrl, report), read = page(n, owner, 'claude-code:a'), { ask } = await waits
+    await asked(n.baseUrl, report, { ask: ask.id, page: { events: [], ...more } })
+    expect(await read, JSON.stringify(more)).toEqual({ status: 200, ok: true, id: 'claude-code:a', format: 'events', events: [] })
+  }
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  const waits = asked(n.baseUrl, report), silent = page(n, owner, 'claude-code:a'), { ask } = await waits
+  vi.advanceTimersByTime(10_000)
+  expect(await silent).toMatchObject({ status: 504, code: 'machine-silent', error: expect.stringContaining('a small box') })
+  expect(await asked(n.baseUrl, report, { ask: ask.id, page: { events: [] } })).toMatchObject({ taken: false })
+})
+
+it('at the port of A2A\'s own the audit keeps no more of a machine that reports every minute', async () => {
+  const [peerPort] = await reservePorts(1), n = await host(undefined, { peerPort, peerHost: '127.0.0.1' }), own = `http://127.0.0.1:${String(peerPort)}`, owner = token(n), report = token(n, 'session.report')
+  await vi.waitFor(async () => { expect((await fetch(`${own}/.well-known/agent-card.json`)).status).toBe(200) }, 10_000)
+  const at = { ...n, baseUrl: own } as MeshNode
+  for (let minute = 0; minute < 3; minute++) expect(await send(at, report, [row('a')])).toMatchObject({ status: 200 })
+  const waits = asked(own, report), read = page(at, owner, 'claude-code:a'), { ask } = await waits
+  expect(await asked(own, report, { ask: ask.id, page: { events: [] } })).toMatchObject({ status: 200, taken: true })
+  expect(await read).toMatchObject({ status: 200, events: [] })
+  expect(audit(n).map(line => line.action)).toEqual(['session.report', 'read'])
+})

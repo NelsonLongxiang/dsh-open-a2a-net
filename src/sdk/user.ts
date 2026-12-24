@@ -1,6 +1,7 @@
 import { validOwnerScope, type OnBehalfOf, type OwnerAction } from '../superagent/host/owner-delegate-scope.ts'
 import type { StateQuery } from '../superagent/host/state-query.ts'
 import type { UserSessionRow } from '../user-sessions.ts'
+import type { Machine } from '../machine.ts'
 import type { TranscriptPage } from '../session-transcript.ts'
 
 export type { OnBehalfOf, OwnerAction, StateQuery }
@@ -139,7 +140,7 @@ export function createUserClient(options: UserClientOptions) {
 
   return {
     builder,
-    sessions: ({ team }: { team?: string } = {}) => send<{ sessions: readonly UserSessionRow[]; count: number; truncated: boolean }>('GET', 'user/sessions', team === undefined ? undefined : { team }),
+    sessions: ({ team }: { team?: string } = {}) => send<{ machine?: Machine; sessions: readonly UserSessionRow[]; count: number; truncated: boolean }>('GET', 'user/sessions', team === undefined ? undefined : { team }),
     read: (id: string, page: PageOptions = {}) => {
       const query: Record<string, string> = { id }
       if (page.before !== undefined) query.before = String(page.before)

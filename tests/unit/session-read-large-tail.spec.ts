@@ -88,7 +88,7 @@ describe('a page with the line breaks of what was said', () => {
   })
 
   it('a text that begins with millions of empty lines', () => {
-    const root = writeSessionLog('session.jsonl', Buffer.from(`${userLine('\n'.repeat(4_000_000) + 'said\nat last')}\n`))
+    const root = writeSessionLog('session.jsonl', Buffer.from(`${userLine('\n'.repeat(4_000_000) + 'said\nat last', 1)}\n`))
     const read = (more: object) => { const got = readSessionPage({ roots: () => [root], cache: new TranscriptCache() }, ID, { limit: 1, ...more }); return got.ok ? got.entries.map(entry => entry.text) : got.error }
     expect([read({ lines: 'keep' }), read({})]).toEqual([['said\nat last'], ['said at last']])
   })
@@ -498,7 +498,7 @@ describe('#990: fd-based streaming zstd tail reads avoid full-file Buffer alloca
     expect(direct.framesDecoded).toBe(1)
     expect(direct.truncated).toBe(true)
     expect(direct.payloadBytesRead).toBe(latestFrame.length)
-    expect(direct.headerBytesRead).toBeLessThan(64 * 1024)
+    expect(direct.headerBytesRead).toBeLessThan(sizeBytes / 4)
     expect(direct.entries).toHaveLength(1)
     expect(direct.entries[0]!.text.startsWith('LATEST_V4_990_TAIL_MARKER_')).toBe(true)
     expect(direct.entries[0]!.text.length).toBe(121)

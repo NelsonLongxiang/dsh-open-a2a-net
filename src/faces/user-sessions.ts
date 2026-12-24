@@ -10,19 +10,27 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Context } from '@deepseek-ai/cordis'
 import type WebServer from '@deepseek-ai/dsh-host-webserver'
-import { browserOwnerProof, type DeferredOwnerProof } from '../superagent/host/owner-proof.ts'
-import { readSessionPage, SESSION_ID_SHAPE, TranscriptCache, WINDOW_EXCEEDED_NEXT } from '../session-log-page.ts'
+import { browserOwnerProof, keepNoLine, type DeferredOwnerProof } from '../superagent/host/owner-proof.ts'
+import { findSessionLogPath, readSessionPage, SESSION_ID_SHAPE, TranscriptCache, WINDOW_EXCEEDED_NEXT } from '../session-log-page.ts'
+import { sessionEventsView, type SessionEventSource } from '../session-events.ts'
+import { dshEventsPage, dshSaid, readEventsPage, type EventsAsked, type EventsPage } from '../session-events-page.ts'
+import { ANSWER_BODY_MAX_BYTES, MachineAsks } from '../machine-asks.ts'
 import { OwnerReleases, releaseFile, RELEASE_POLL_MS } from '../user-session-release.ts'
 import { bindOwnerCancel, stopOwnerSession } from '../user-session-stop.ts'
 import type { OwnerDelegates } from '../superagent/host/owner-delegate.ts'
-import { TRANSCRIPT_DEFAULT_LIMIT, TRANSCRIPT_ENTRY_TEXT_CAP, TRANSCRIPT_MAX_LIMIT, TRANSCRIPT_PAGE_CHARS_MAX } from '../session-transcript.ts'
+import { isTranscriptBufferCapError, TRANSCRIPT_DEFAULT_LIMIT, TRANSCRIPT_ENTRY_TEXT_CAP, TRANSCRIPT_MAX_LIMIT, TRANSCRIPT_PAGE_CHARS_MAX } from '../session-transcript.ts'
 import { listUserSessions, newOwnerAuditRequestId, OWNER_PROMPT_BODY_MAX_BYTES, OWNER_REQUEST_ID, OWNER_REQUEST_ID_HEADER, PromptIdempotency, ownerLiveSeat, ownerSeatState, prepareOwnerPrompt, type PromptAgent, type SeatRole } from '../user-sessions.ts'
 import { registerFace } from './route-policy.ts'
+import { readMachineReport, REPORT_BODY_MAX_BYTES, REPORTED_ID_SHAPE, reporterOf, SAID_MAX, type MachineReports, type ReportedSession } from '../machine-reports.ts'
+import type { Machine } from '../machine.ts'
+
+/** How long one list may spend on reading logs for the last words in them. */
+const LISTEN_MS = 100
 
 export interface UserSessionFaceDeps {
   readonly ctx: Context
   readonly controlRoute: (handler: (req: IncomingMessage, res: ServerResponse) => void) => (req: IncomingMessage, res: ServerResponse) => void
-  readonly readJsonBody: (req: IncomingMessage, res: ServerResponse, use: (body: { readonly id?: unknown; readonly name?: unknown; readonly action?: unknown }) => void, maxBytes?: number) => void
+  readonly readJsonBody: (req: IncomingMessage, res: ServerResponse, use: (body: { readonly id?: unknown; readonly name?: unknown; readonly action?: unknown }) => void, maxBytes?: number, asWritten?: boolean) => void
   /** The host's live sessions. */
   readonly liveSessions: { has(id: string): boolean; get(id: string): unknown; keys(): Iterable<string> }
   readonly joinedSessions: { has(id: string): boolean; list(): readonly string[] }
@@ -49,6 +57,10 @@ export interface UserSessionFaceDeps {
   readonly releasePath?: string
   readonly ownerDelegates?: Pick<OwnerDelegates, 'scheduledDelegateActive' | 'auditReleaseTimer'>
   readonly warn?: (message: string) => void
+  /** What other machines tell of their sessions. */
+  readonly machineReports?: MachineReports
+  /** The machine this host runs on, once it is known. */
+  readonly machine?: () => Machine | undefined
 }
 
 /**
@@ -58,7 +70,17 @@ export interface UserSessionFaceDeps {
 export function userSessionRefusalNext(code: string): string {
   switch (code) {
     case 'method':
-      return 'use the documented HTTP method (GET for sessions/session/state/releases; POST for model/release/stop/prompt)'
+      return 'use the documented HTTP method (GET for sessions/session/state/releases; POST for a machine report to sessions and for model/release/stop/prompt)'
+    case 'report':
+      return 'send { machine: { id, name }, sessions: [...] } as a2a-net user report does, with the named field put right'
+    case 'machines-full':
+      return 'stop the report of a machine that is no longer needed; it is forgotten after seven days'
+    case 'machine':
+      return 'report the sessions of this machine first (POST /__dsh_a2a/user/sessions), as a2a-net user report --interval does'
+    case 'not-readable':
+      return 'keep `a2a-net user report --interval 60` of this version running on the machine of the session; GET /__dsh_a2a/user/sessions names the machine, and `can` says when its sessions can be read'
+    case 'machine-silent':
+      return 'try again; if it stays so, look at `a2a-net user report` on the machine of the session'
     case 'owner-auth-unavailable':
       return 'restore or upgrade the host DSH browser owner auth service, then retry'
     case 'owner-delegate':
@@ -74,7 +96,7 @@ export function userSessionRefusalNext(code: string): string {
     case 'member-accept':
       return 'check the host member acceptance store permissions and readability, then retry'
     case 'id':
-      return 'pass a valid session id (session-…) from GET /__dsh_a2a/user/sessions and retry'
+      return 'pass a valid session id (session-…) from GET /__dsh_a2a/user/sessions and retry; a session of another machine is read with format=events'
     case 'before':
       return 'pass before as a non-negative integer within range (or omit before) and retry'
     case 'limit':
@@ -188,7 +210,7 @@ function auditRefusal(
 ): void {
   proof.commit({
     action,
-    ...(typeof target === 'string' && SESSION_ID_SHAPE.test(target) ? { target } : {}),
+    ...(typeof target === 'string' && (SESSION_ID_SHAPE.test(target) || REPORTED_ID_SHAPE.test(target)) ? { target } : {}),
     request_id: requestId,
     outcome: 'refused',
     code,
@@ -198,7 +220,7 @@ function auditRefusal(
 /** A whole number in range from a query value; undefined when absent, null when present but wrong. */
 function intParam(value: string | null, min: number, max: number): number | undefined | null {
   if (value === null) return undefined
-  if (!/^\d{1,9}$/.test(value)) return null
+  if (!/^\d{1,16}$/.test(value)) return null
   const n = Number(value)
   return n >= min && n <= max ? n : null
 }
@@ -255,27 +277,104 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
     })
   }, maxBytes)
   const auditRefused = (res: ServerResponse): void => sendJson(res, 503, { ok: false, code: 'audit', error: '审计记录写不进去，未执行操作。' })
+  const asks = new MachineAsks()
+  d.ctx.effect(() => () => { asks.end() }, 'a2a: questions for the sessions of other machines')
+  /** A page of what a session did: from its log here, or from the machine that tells of it. */
+  const eventsOf = async (id: string, asked: EventsAsked): Promise<EventsPage | { readonly status: number; readonly code: string; readonly error: string }> => {
+    if (SESSION_ID_SHAPE.test(id)) {
+      try {
+        const path = findSessionLogPath(d.sessionLogRoots(), id)
+        return path === undefined ? { status: 404, code: 'no-log', error: 'no log artifact for this session' } : dshEventsPage(path, asked)
+      } catch (error) {
+        const large = isTranscriptBufferCapError(error) || (error as { code?: unknown }).code === 'too-large'
+        return large ? { status: 413, code: 'too-large', error: 'the session log is too large to read' } : { status: 500, code: 'unreadable', error: 'the session log could not be read' }
+      }
+    }
+    const { machine, reporter } = d.machineReports?.sessions().find(row => row.id === id) ?? {}
+    if (machine === undefined || reporter === undefined) return { status: 404, code: 'unknown-session', error: 'no machine tells of this session here' }
+    const page = asks.reads(reporter) ? await asks.ask(reporter, id, asked) : null
+    return page ?? (page === null ? { status: 404, code: 'not-readable', error: `${machine.name} cannot read this session for you now` } : { status: 504, code: 'machine-silent', error: `${machine.name} did not answer in time` })
+  }
+
+  /** What each session here said last. `at` is when the log that says so was last written; a loaded session has its events at hand. */
+  let heard: ReadonlyMap<string, { readonly at?: number; readonly said?: ReportedSession['said'] }> = new Map()
+  /** Read again what has changed, the newest first. What one list has no time for, a later one reads. */
+  const lastWords = (ids: readonly string[], mtimes: ReadonlyMap<string, number>): typeof heard => {
+    const until = Date.now() + LISTEN_MS, last = (id: string): number => mtimes.get(id) ?? 0
+    return heard = new Map([...ids].sort((a, b) => last(b) - last(a)).map((id): [string, { at?: number; said?: ReportedSession['said'] }] => {
+      const agent = d.liveSessions.get(id) as { readonly session?: SessionEventSource } | undefined, before = heard.get(id), at = mtimes.get(id)
+      if (agent !== undefined) return [id, { said: dshSaid(sessionEventsView(agent.session), SAID_MAX) }]
+      if (at === undefined || at === before?.at || Date.now() > until) return [id, before ?? {}]
+      try { const path = findSessionLogPath(d.sessionLogRoots(), id); return [id, { at, ...(path === undefined ? {} : { said: dshSaid(path, SAID_MAX) }) }] } catch { return [id, { at }] }
+    }))
+  }
 
   d.ctx.effect(() => registerFace(webServer, {
     kind: 'exact',
     path: '/__dsh_a2a/user/sessions',
     handler: d.controlRoute((req, res) => {
-      if (req.method !== 'GET') { sendJson(res, 405, { ok: false, code: 'method', error: 'GET only' }); return }
+      const reports = d.machineReports
+      if (req.method === 'POST' && reports !== undefined) {
+        const proof = prove(req, res); if (proof === undefined) return
+        d.readJsonBody(req, res, body => {
+          const read = readMachineReport(body)
+          if (typeof read === 'string') { sendJson(res, 400, { ok: false, code: 'report', error: `${read} is missing or not as it should be` }); return }
+          const { report, left } = read, by = proof.delegate?.id ?? ''
+          // A machine reports every minute: the audit keeps when it began to and when another delegate went on with it, not each time.
+          if (reports.hears(reporterOf(report.machine.id, report.home), by)) keepNoLine(req)
+          else if (!proof.commit({ action: 'session.report', machine: report.machine.id })) { auditRefused(res); return }
+          if (!reports.take(report, by)) { sendJson(res, 409, { ok: false, code: 'machines-full', error: 'too many machines report here' }); return }
+          sendJson(res, 200, { ok: true, machine: report.machine, count: report.sessions.length, ...(left.length > 0 ? { left } : {}) })
+        }, REPORT_BODY_MAX_BYTES, true)
+        return
+      }
+      if (req.method !== 'GET') { sendJson(res, 405, { ok: false, code: 'method', error: 'GET or POST only' }); return }
       const proof = prove(req, res); if (proof === undefined) return
       const team = new URL(req.url ?? '/', 'http://x').searchParams.get('team') ?? undefined
-      const mtimes = new Map(d.scanSessionLogList().map(row => [row.id, row.mtimeMs]))
+      const mtimes = new Map(d.scanSessionLogList().map(row => [row.id, row.mtimeMs])), ids = [...new Set([...d.liveSessions.keys(), ...d.joinedSessions.list()])]
+      const words = lastWords(ids, mtimes), machine = d.machine?.()
       const listed = listUserSessions({
         ...hostDeps,
         accepting: id => d.memberAccept?.get(id),
-        ids: () => [...new Set([...d.liveSessions.keys(), ...d.joinedSessions.list()])],
+        ids: () => ids,
+        said: id => words.get(id)?.said,
+        machine,
         name: id => { const agent = d.liveSessions.get(id); return agent === undefined ? d.asleepRow?.(id)?.name ?? id : d.nameOf(agent) },
         team: id => { const agent = d.liveSessions.get(id); return agent === undefined ? d.asleepRow?.(id)?.team ?? null : d.teamOf(agent) },
         mtimeMs: id => mtimes.get(id),
+        reported: () => reports?.sessions() ?? [],
+        reads: reporter => asks.reads(reporter),
       }, team === undefined ? {} : { team })
       if (!proof.commit({ action: 'sessions', ...(team !== undefined ? { target: team } : {}) })) { auditRefused(res); return }
-      sendJson(res, 200, { ok: true, count: listed.sessions.length, truncated: listed.truncated, sessions: listed.sessions })
+      // What a session said and what it asks of its owner is for whoever may read it. Who may only list sees which there are and how they stand.
+      const reads = proof.scope?.includes('session.read') !== false
+      sendJson(res, 200, { ok: true, ...(machine === undefined ? {} : { machine }), count: listed.sessions.length, truncated: listed.truncated, sessions: reads ? listed.sessions : listed.sessions.map(({ said, waiting, ...row }) => row) })
     }),
   }), 'a2a: user sessions route')
+
+  // A machine that opens no port waits here for the next question about its sessions (GET), and brings the answer (POST).
+  d.ctx.effect(() => registerFace(webServer, {
+    kind: 'exact',
+    path: '/__dsh_a2a/user/sessions/asked',
+    handler: d.controlRoute((req, res) => {
+      if (req.method !== 'GET' && req.method !== 'POST') { sendJson(res, 405, { ok: false, code: 'method', error: 'GET or POST only' }); return }
+      const proof = prove(req, res); if (proof === undefined) return
+      if (req.method === 'POST') {
+        d.readJsonBody(req, res, body => {
+          const { ask, page } = body as { readonly ask?: unknown; readonly page?: unknown }
+          // The audit keeps who read the session, not each page a machine brings for it.
+          keepNoLine(req)
+          sendJson(res, 200, { ok: true, taken: asks.answer(String(ask), readEventsPage(page) ?? null) })
+        }, ANSWER_BODY_MAX_BYTES, true)
+        return
+      }
+      const { searchParams: of } = new URL(req.url ?? '/', 'http://x'), reporter = reporterOf(of.get('machine') ?? '', of.get('home') ?? '')
+      if (d.machineReports?.hears(reporter, proof.delegate?.id ?? '') !== true) { sendJson(res, 409, { ok: false, code: 'machine', error: 'this machine has not reported its sessions here' }); return }
+      const gone = new AbortController()
+      res.once('close', () => { gone.abort() })
+      return asks.next(reporter, gone.signal).then(ask => { sendJson(res, 200, { ok: true, ...(ask === undefined ? {} : { ask }) }) })
+    }),
+  }), 'a2a: questions for the sessions of other machines route')
 
   d.ctx.effect(() => registerFace(webServer, {
     kind: 'exact',
@@ -318,13 +417,14 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
         sendJson(res, 400, { ok: false, code: 'request-id', error: 'request_id must be 1 to 64 of letters, digits, . _ : -' }, { 'X-DSH-Request-Id': reqId.auditRequestId })
         return
       }
-      const auditRequestId = reqId.auditRequestId
-      if (!SESSION_ID_SHAPE.test(id)) {
+      const auditRequestId = reqId.auditRequestId, asEvents = params.get('format') === 'events'
+      if (!SESSION_ID_SHAPE.test(id) && !(asEvents && REPORTED_ID_SHAPE.test(id))) {
         auditRefusal(proof, 'read', undefined, auditRequestId, 'id')
         sendJson(res, 400, { ok: false, code: 'id', error: 'id must be a session id (session-…)' }, { 'X-DSH-Request-Id': auditRequestId })
         return
       }
-      const before = intParam(params.get('before'), 0, 999_999_999)
+      // The place of an event is where it stands in a log, which may be far.
+      const before = intParam(params.get('before'), 0, asEvents ? Number.MAX_SAFE_INTEGER : 999_999_999)
       const limit = intParam(params.get('limit'), 1, TRANSCRIPT_MAX_LIMIT)
       const chars = intParam(params.get('chars'), 1, TRANSCRIPT_PAGE_CHARS_MAX)
       const wrong = before === null ? 'before' : limit === null ? 'limit' : chars === null ? 'chars' : undefined
@@ -332,6 +432,19 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
         auditRefusal(proof, 'read', id, auditRequestId, wrong)
         sendJson(res, 400, { ok: false, code: wrong, error: `${wrong} is out of range` }, { 'X-DSH-Request-Id': auditRequestId })
         return
+      }
+      if (asEvents) {
+        const asked = { ...(before !== undefined && before !== null ? { before } : {}), limit: limit ?? TRANSCRIPT_DEFAULT_LIMIT, chars: chars ?? TRANSCRIPT_ENTRY_TEXT_CAP, ...(params.get('steps') === 'none' ? { said: true } : {}) }
+        return eventsOf(id, asked).then(page => {
+          if ('code' in page) {
+            auditRefusal(proof, 'read', id, auditRequestId, page.code)
+            sendJson(res, page.status, { ok: false, code: page.code, error: page.error }, { 'X-DSH-Request-Id': auditRequestId })
+            return
+          }
+          const { events } = page
+          if (!proof.commit({ action: 'read', target: id, request_id: auditRequestId, outcome: 'ok', format: 'events', entries: events.length, from: events[0]?.seq, to: events.at(-1)?.seq })) { auditRefused(res); return }
+          sendJson(res, 200, { ok: true, id, format: 'events', ...page }, { 'X-DSH-Request-Id': auditRequestId })
+        })
       }
       const lines = params.get('lines') === 'keep' ? { lines: 'keep' as const } : {}
       const page = readSessionPage({ roots: d.sessionLogRoots, cache, onLargeLog }, id, { ...(before !== undefined && before !== null ? { before } : {}), limit: limit ?? TRANSCRIPT_DEFAULT_LIMIT, entryCap: chars ?? TRANSCRIPT_ENTRY_TEXT_CAP, ...lines })
