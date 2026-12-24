@@ -4,7 +4,8 @@
  */
 import { describe, expect, it } from 'vitest'
 import { NodeStore } from '../../src/node-store.ts'
-import { NodeReviewQueue, REVIEW_PER_NODE_MAX, REVIEW_QUEUE_MAX, SELF_UPDATE_DAILY_MAX, SessionTaint, TAINT_CAP, peerContentMeta, peerContentOf, selfUpdate, selfUpdateTool, sessionSource, toolTaint } from '../../src/node-self.ts'
+import { RECEIPT_CONFIRMED, RECEIPT_NOT_INSERTED, RECEIPT_PRECONNECT_REFUSED, RECEIPT_RETRYABLE } from '../../src/receipt-retry.ts'
+import { NodeReviewQueue, REVIEW_PER_NODE_MAX, REVIEW_QUEUE_MAX, SELF_UPDATE_DAILY_MAX, SessionTaint, TAINT_CAP, localRoute, peerContentMeta, peerContentOf, routeAnswer, selfUpdate, selfUpdateTool, sessionSource, toolTaint } from '../../src/node-self.ts'
 
 describe('toolTaint (gh#198, owner ruling 「按建议判据做」): only a result that carries content from outside this host taints', () => {
   it('a route taints unless the host wrote peer_content:false; task rows taint; a listing or status taints only with a remote row or peer', () => {
@@ -36,6 +37,14 @@ describe('toolTaint (gh#198, owner ruling 「按建议判据做」): only a resu
     expect(peerContentMeta('a2a_teams')({}, { ok: true, teams: [{ team: 'dsh', local: true }] })).toEqual({ a2aPeerContent: false })
     expect(peerContentMeta('a2a_route')({}, { ok: true })).toEqual({ a2aPeerContent: true })
     expect(peerContentOf('a2a_probe', { results: [{ url: 'u' }] })).toBe(true)
+  })
+  it('a route is handed on as plain JSON, whichever mark of ours it carries: DSH refuses an answer with a symbol key or an undefined value', () => {
+    for (const mark of [RECEIPT_CONFIRMED, RECEIPT_RETRYABLE, RECEIPT_NOT_INSERTED, RECEIPT_PRECONNECT_REFUSED]) {
+      const { local, result } = routeAnswer({ ok: false, error: 'fetch failed', code: undefined, [mark]: true })
+      expect([local, Reflect.ownKeys(result)]).toEqual([false, ['ok', 'error']])
+    }
+    const { local, result } = routeAnswer(localRoute({ ok: true, team: 'dsh/aaaaaaaa' }))
+    expect([local, Reflect.ownKeys(result)]).toEqual([true, ['ok', 'team']])
   })
 })
 

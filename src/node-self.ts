@@ -119,6 +119,14 @@ export interface SessionLookups {
 export const LOCAL_ROUTE: unique symbol = Symbol('a2a.localRoute')
 /** Mark a route result as built on this host alone (host refusals, host-built delivery notes, a clean local session's reply). */
 export function localRoute<T extends object>(value: T): T { return Object.assign(value, { [LOCAL_ROUTE]: true }) }
+/**
+ * A route's result as a tool hands it to the model, and whether this host alone built it. The marks this plugin's own code reads
+ * on such a result are symbols. DSH refuses a tool's whole answer for one of those (or for an undefined value), and a message that
+ * was delivered would read as an error.
+ */
+export function routeAnswer<T extends object>(value: T): { readonly local: boolean; readonly result: T } {
+  return { local: LOCAL_ROUTE in value, result: JSON.parse(JSON.stringify(value)) as T }
+}
 
 /**
  * gh#198 (owner ruling 2026-11-03 「按建议判据做」): whether one of this plugin's A2A tools just handed the

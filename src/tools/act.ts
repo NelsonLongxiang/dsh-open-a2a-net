@@ -14,7 +14,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { Config } from '../index.ts'
 import type { A2aRouteResult } from '../types.ts'
-import { LOCAL_ROUTE, peerContentMeta } from '../node-self.ts'
+import { peerContentMeta, routeAnswer } from '../node-self.ts'
 import type { ExposureStore } from '../exposure-store.ts'
 import type { JoinedSessions } from '../joined-store.ts'
 import type { DescriptionAlias } from '../superagent/host/tool-manifest.ts'
@@ -308,9 +308,9 @@ export function createActTools(deps: ActToolsDeps) {
       presentCall: args => ({ card: 'generic', title: `A2A route → ${args.team}`, kind: 'other', rawInput: args }),
       execute: async (args: { team: string; message: string; context_id?: string; async?: boolean; handoff_task_id?: string }, exec): Promise<Record<string, JsonValue>> => {
         // gh#198: the host's own flag, written last so a peer's reply fields cannot set it — a result
-        // routeTrunk built on this host alone carries the LOCAL_ROUTE symbol; everything else reached a peer.
-        const { [LOCAL_ROUTE]: local, ...result } = await routeTrunk(args, exec.agent, exec.signal) as Record<string, JsonValue> & { [LOCAL_ROUTE]?: true }
-        return { ...result, peer_content: local !== true }
+        // routeTrunk built on this host alone is `local`; everything else reached a peer.
+        const { local, result } = routeAnswer(await routeTrunk(args, exec.agent, exec.signal))
+        return { ...result, peer_content: !local }
       },
     }))
   }

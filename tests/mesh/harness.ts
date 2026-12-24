@@ -16,7 +16,7 @@ import { tmpdir } from 'node:os'
 import * as net from 'node:net'
 import { Context, Service } from '@deepseek-ai/cordis'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import ToolRuntime from '@deepseek-ai/dsh-tools'
+import ToolRuntime, { validateJsonSchemaValue } from '@deepseek-ai/dsh-tools'
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
 import TimerService from '@deepseek-ai/cordis-plugin-timer'
 import WebServer from '@deepseek-ai/dsh-host-webserver'
@@ -28,6 +28,17 @@ import type { A2aPeerCard } from '../../src/types.ts'
 import { scopeKeyOf, type ToolSource } from '../../src/superagent/host/role-tools.ts'
 import * as plugin from '../../src/index.ts'
 import { apply, type Config } from '../../src/index.ts'
+
+// DSH looks at every answer of a tool before the model gets it, and refuses it whole for a symbol key, an undefined value or
+// what the tool's own schema does not allow. The cases call `execute` themselves, so the same look is taken there.
+const { register } = ToolRuntime.prototype
+ToolRuntime.prototype.register = function (tool) {
+  return register.call(this, { ...tool, execute: async (args, exec) => {
+    const value = await tool.execute(args, exec), wrong = validateJsonSchemaValue(tool.output.schema, value)
+    if (wrong.length > 0) throw new Error(`DSH refuses this answer of ${tool.name}: ${wrong.join('; ')}`)
+    return value
+  } })
+}
 
 /** Fake agents registry: one recoverable root agent or none. */
 export class FakeAgentsService extends Service {
