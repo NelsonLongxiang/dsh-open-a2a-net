@@ -18,6 +18,7 @@ import {
   TRANSCRIPT_ZSTD_TAIL_MAX_WINDOW_BYTES,
   TRANSCRIPT_ZSTD_TAIL_WINDOW_BYTES,
   type TranscriptEntry,
+  type TranscriptLines,
   type TranscriptPage,
   type ZstdFileTailResult,
   type ZstdFileWindowResult,
@@ -69,10 +70,11 @@ export class TranscriptCache {
    * @param size - its size now.
    * @param mtimeMs - its mtime now.
    * @param parse - parses the file when no row matches (a changed size or mtime is a different key, so a grown log is parsed again).
+   * @param form - tells two forms of one transcript apart.
    * @returns the whole transcript.
    */
-  entries(path: string, size: number, mtimeMs: number, parse: () => { entries: readonly TranscriptEntry[]; decodedBytes: number }): readonly TranscriptEntry[] {
-    return this.window(path, size, mtimeMs, 'full', () => ({ ...parse(), truncated: false })).entries
+  entries(path: string, size: number, mtimeMs: number, parse: () => { entries: readonly TranscriptEntry[]; decodedBytes: number }, form = ''): readonly TranscriptEntry[] {
+    return this.window(path, size, mtimeMs, `full${form}`, () => ({ ...parse(), truncated: false })).entries
   }
 
   /**
@@ -179,11 +181,11 @@ export interface ReadSessionPageOptions {
   /** Test seam: bounded full-file decoder (defaults to decodeSessionLog). */
   readonly decodeFull?: (buffer: Buffer) => string
   /** Test seam: bounded reverse-tail reader used when full decode hits the decompressed-size cap (#1014) or buffer-based tests. */
-  readonly readTail?: (buffer: Buffer, options?: { limit?: number; entryCap?: number }) => TranscriptEntry[]
+  readonly readTail?: (buffer: Buffer, options?: { limit?: number; entryCap?: number; lines?: TranscriptLines }) => TranscriptEntry[]
   /** Test seam: bounded fd-based streaming zstd tail reader used for large `.jsonl.zstd` latest-page reads without full-file `readFileSync` (#990). */
-  readonly readZstdFileTail?: (path: string, fileSize: number, options?: { limit?: number; entryCap?: number }) => ZstdFileTailResult
+  readonly readZstdFileTail?: (path: string, fileSize: number, options?: { limit?: number; entryCap?: number; lines?: TranscriptLines }) => ZstdFileTailResult
   /** Test seam: bounded fd-based trailing-window reader for paginated reads of >64 MiB `.jsonl.zstd` logs (#1369). */
-  readonly readZstdFileWindow?: (path: string, fileSize: number, options?: { windowBytes?: number; maxWindowBytes?: number }) => ZstdFileWindowResult
+  readonly readZstdFileWindow?: (path: string, fileSize: number, options?: { windowBytes?: number; maxWindowBytes?: number; lines?: TranscriptLines }) => ZstdFileWindowResult
   /** Optional file-size threshold above which latest-page reads bypass full-file decode (#990; defaults to 4 MiB). */
   readonly tailDirectBytes?: number
   /** Optional initial trailing byte window read for large plain `.jsonl` logs (#990; defaults to 4 MiB). */
@@ -247,10 +249,13 @@ function pageFromWindow(
  * Read one page of a session's transcript.
  * @param on - the session roots and the cache.
  * @param id - the session (SESSION_ID_SHAPE already checked).
- * @param page - cursor, page size and per-entry text cap.
+ * @param page - cursor, page size, per-entry text cap, and `lines: 'keep'` for texts with their line breaks.
  * @returns the page, or why there is none.
  */
-export function readSessionPage(on: ReadSessionPageOptions, id: string, page: { before?: number; limit?: number; entryCap?: number }): SessionPageResult {
+export function readSessionPage(on: ReadSessionPageOptions, id: string, page: { before?: number; limit?: number; entryCap?: number; lines?: TranscriptLines }): SessionPageResult {
+  const { lines } = page, newest = { limit: page.limit, entryCap: page.entryCap, ...(lines !== undefined ? { lines } : {}) }
+  // The two forms of one transcript are kept side by side.
+  const form = lines === undefined ? '' : `:${lines}`
   try {
     const path = findSessionLogPath(on.roots(), id)
     if (path === undefined) return { ok: false, code: 'no-log', error: 'no log artifact for this session' }
@@ -264,12 +269,12 @@ export function readSessionPage(on: ReadSessionPageOptions, id: string, page: { 
 
     const readPlainWindowPage = (): SessionPageResult => {
       try {
-        const win = on.cache.window(path, stat.size, stat.mtimeMs, `plain-window:${String(plainWindow)}:${String(plainMaxWindow)}`, () => {
+        const win = on.cache.window(path, stat.size, stat.mtimeMs, `plain-window:${String(plainWindow)}:${String(plainMaxWindow)}${form}`, () => {
           const capWindow = Math.min(stat.size, plainMaxWindow)
           let windowBytes = Math.min(stat.size, plainWindow)
           while (true) {
             const slice = readPlainJsonlTailSlice(path, stat.size, windowBytes)
-            const entries = slice.buffer.length === 0 ? [] : parseTranscriptEntries(slice.buffer.toString('utf8'))
+            const entries = slice.buffer.length === 0 ? [] : parseTranscriptEntries(slice.buffer.toString('utf8'), lines)
             if (entries.length > 0 || slice.offset === 0) {
               return { entries, decodedBytes: slice.buffer.length, truncated: slice.offset > 0 }
             }
@@ -304,7 +309,7 @@ export function readSessionPage(on: ReadSessionPageOptions, id: string, page: { 
       if (page.before === undefined && on.readZstdFileTail !== undefined) {
         let tail: ZstdFileTailResult
         try {
-          tail = on.readZstdFileTail(path, stat.size, { limit: page.limit, entryCap: page.entryCap })
+          tail = on.readZstdFileTail(path, stat.size, newest)
         } catch (error) {
           if (isTooLargeScanError(error)) {
             on.onLargeLog?.({ id, sizeBytes: stat.size, thresholdBytes: tailDirect, mode: 'rejected' })
@@ -328,8 +333,8 @@ export function readSessionPage(on: ReadSessionPageOptions, id: string, page: { 
       }
       const readZstdWindow = on.readZstdFileWindow ?? readTranscriptZstdWindowFromFile
       try {
-        const win = on.cache.window(path, stat.size, stat.mtimeMs, `zstd-window:${String(zstdWindow)}:${String(zstdMaxWindow)}`, () => {
-          const decoded = readZstdWindow(path, stat.size, { windowBytes: zstdWindow, maxWindowBytes: zstdMaxWindow })
+        const win = on.cache.window(path, stat.size, stat.mtimeMs, `zstd-window:${String(zstdWindow)}:${String(zstdMaxWindow)}${form}`, () => {
+          const decoded = readZstdWindow(path, stat.size, { windowBytes: zstdWindow, maxWindowBytes: zstdMaxWindow, ...(lines !== undefined ? { lines } : {}) })
           if (!decoded.isZstd) throw new NotZstdWindowError()
           if (decoded.entries.length === 0 && decoded.truncated) throw new ZstdWindowEmptyError()
           return { entries: decoded.entries, decodedBytes: decoded.decompressedBytes, truncated: decoded.truncated }
@@ -366,7 +371,7 @@ export function readSessionPage(on: ReadSessionPageOptions, id: string, page: { 
       let windowBytes = Math.min(stat.size, plainWindow)
       while (true) {
         const slice = readPlainJsonlTailSlice(path, stat.size, windowBytes)
-        const tailEntries = slice.buffer.length === 0 ? [] : readTail(slice.buffer, { limit: page.limit, entryCap: page.entryCap })
+        const tailEntries = slice.buffer.length === 0 ? [] : readTail(slice.buffer, newest)
         if (tailEntries.length > 0) {
           on.onLargeLog?.({ id, sizeBytes: stat.size, thresholdBytes: tailDirect, mode: 'plain-window' })
           return {
@@ -398,7 +403,7 @@ export function readSessionPage(on: ReadSessionPageOptions, id: string, page: { 
         const readZstdTail = on.readZstdFileTail ?? readTranscriptZstdTailFromFile
         let tail: ZstdFileTailResult
         try {
-          tail = readZstdTail(path, stat.size, { limit: page.limit, entryCap: page.entryCap })
+          tail = readZstdTail(path, stat.size, newest)
         } catch (error) {
           if (isTooLargeScanError(error)) {
             on.onLargeLog?.({ id, sizeBytes: stat.size, thresholdBytes: tailDirect, mode: 'rejected' })
@@ -423,11 +428,11 @@ export function readSessionPage(on: ReadSessionPageOptions, id: string, page: { 
           return { ok: false, code: 'too-large', error: `session log exceeds the size cap (${STATE_FALLBACK_HINT})` }
         }
         const fallbackSlice = readPlainJsonlTailSlice(path, stat.size, Math.min(stat.size, plainWindow))
-        const fallbackEntries = fallbackSlice.buffer.length === 0 ? [] : readTail(fallbackSlice.buffer, { limit: page.limit, entryCap: page.entryCap })
+        const fallbackEntries = fallbackSlice.buffer.length === 0 ? [] : readTail(fallbackSlice.buffer, newest)
         on.onLargeLog?.({ id, sizeBytes: stat.size, thresholdBytes: tailDirect, mode: 'plain-window' })
         return { ok: true, id, ...pageTranscript(fallbackEntries, { limit: page.limit, entryCap: page.entryCap }), ...(fallbackSlice.offset > 0 ? { tailOnly: true } : {}) }
       }
-      const tailEntries = readTail(readFileSync(path), { limit: page.limit, entryCap: page.entryCap })
+      const tailEntries = readTail(readFileSync(path), newest)
       on.onLargeLog?.({ id, sizeBytes: stat.size, thresholdBytes: tailDirect, mode: 'zstd-tail' })
       return { ok: true, id, ...pageTranscript(tailEntries, { limit: page.limit, entryCap: page.entryCap }), tailOnly: true }
     }
@@ -436,8 +441,8 @@ export function readSessionPage(on: ReadSessionPageOptions, id: string, page: { 
       const entries = on.cache.entries(path, stat.size, stat.mtimeMs, () => {
         raw = readFileSync(path)
         const text = decodeFull(raw)
-        return { entries: parseTranscriptEntries(text), decodedBytes: Buffer.byteLength(text, 'utf8') }
-      })
+        return { entries: parseTranscriptEntries(text, lines), decodedBytes: Buffer.byteLength(text, 'utf8') }
+      }, form)
       return { ok: true, id, ...pageTranscript(entries, page) }
     } catch (error) {
       // #1014: when a long-lived log's cumulative decompressed size exceeds the full-decode cap
@@ -445,7 +450,7 @@ export function readSessionPage(on: ReadSessionPageOptions, id: string, page: { 
       // decode only the newest tail frames backwards for latest-page reads (no --before cursor).
       if (isTranscriptBufferCapError(error)) {
         if (page.before === undefined) {
-          const tailEntries = readTail(raw ?? readFileSync(path), { limit: page.limit, entryCap: page.entryCap })
+          const tailEntries = readTail(raw ?? readFileSync(path), newest)
           return { ok: true, id, ...pageTranscript(tailEntries, { limit: page.limit, entryCap: page.entryCap }), tailOnly: true }
         }
         const reason = error instanceof Error ? error.message : String(error)

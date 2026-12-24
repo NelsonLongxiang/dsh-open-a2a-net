@@ -333,7 +333,8 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
         sendJson(res, 400, { ok: false, code: wrong, error: `${wrong} is out of range` }, { 'X-DSH-Request-Id': auditRequestId })
         return
       }
-      const page = readSessionPage({ roots: d.sessionLogRoots, cache, onLargeLog }, id, { ...(before !== undefined && before !== null ? { before } : {}), limit: limit ?? TRANSCRIPT_DEFAULT_LIMIT, entryCap: chars ?? TRANSCRIPT_ENTRY_TEXT_CAP })
+      const lines = params.get('lines') === 'keep' ? { lines: 'keep' as const } : {}
+      const page = readSessionPage({ roots: d.sessionLogRoots, cache, onLargeLog }, id, { ...(before !== undefined && before !== null ? { before } : {}), limit: limit ?? TRANSCRIPT_DEFAULT_LIMIT, entryCap: chars ?? TRANSCRIPT_ENTRY_TEXT_CAP, ...lines })
       if (!page.ok) {
         const status = page.code === 'no-log' ? 404
           : page.code === 'too-large' ? 413
@@ -344,7 +345,8 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
         return
       }
       if (!proof.commit({ action: 'read', target: id, request_id: auditRequestId, outcome: 'ok', entries: page.entries.length, from: page.from, to: page.to, total: page.total, stale: page.stale })) { auditRefused(res); return }
-      sendJson(res, 200, page, { 'X-DSH-Request-Id': auditRequestId })
+      // The page says that its texts keep their line breaks: a host of an older version does not know `lines`.
+      sendJson(res, 200, { ...page, ...lines }, { 'X-DSH-Request-Id': auditRequestId })
     }),
   }), 'a2a: user session read route')
 

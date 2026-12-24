@@ -298,14 +298,14 @@ function parseEntryLine(line: string, shape: (text: string) => string): Transcri
     const text = (data?.content ?? [])
       .filter(seg => seg?.type === 'text' && typeof seg.text === 'string')
       .map(seg => seg.text as string)
-      .join(' ')
+      .join('\n')
     if (text.trim() !== '') return { role: 'user', text: shape(text), time }
   } else if (event.type === 'assistant/message') {
     const data = event.data as { message?: { content?: Array<{ type?: string; text?: unknown }> } } | undefined
     const text = (data?.message?.content ?? [])
       .filter(seg => seg?.type === 'text' && typeof seg.text === 'string')
       .map(seg => seg.text as string)
-      .join(' ')
+      .join('\n')
     if (text.trim() !== '') return { role: 'assistant', text: shape(text), time }
   }
   return undefined
@@ -540,7 +540,7 @@ export function projectRecentTranscriptEvents(
 export function createSessionLogTailReader(
   decoder: BoundedZstdDecoder | undefined = zstdDecompressSync,
   outputCap = TRANSCRIPT_MAX_DECOMPRESSED_BYTES,
-): (buffer: Buffer, options?: { limit?: number; entryCap?: number }) => TranscriptEntry[] {
+): (buffer: Buffer, options?: TailOptions) => TranscriptEntry[] {
   if (!Number.isSafeInteger(outputCap) || outputCap < 1 || outputCap > TRANSCRIPT_MAX_DECOMPRESSED_BYTES) throw Error('invalid decompressed-size cap')
   let limitSupported: boolean | undefined
   function requireOutputLimit(): void {
@@ -557,7 +557,7 @@ export function createSessionLogTailReader(
     if (buffer.length > TRANSCRIPT_MAX_FILE_BYTES) throw Error('session log exceeds the file-size cap')
     const limit = Math.max(1, Math.min(TRANSCRIPT_MAX_LIMIT, Math.floor(options.limit ?? TRANSCRIPT_DEFAULT_LIMIT)))
     const cap = Math.max(1, Math.min(TRANSCRIPT_PAGE_CHARS_MAX, Math.floor(options.entryCap ?? TRANSCRIPT_ENTRY_TEXT_CAP)))
-    const shape = (text: string): string => clampEntry(text, cap)
+    const shape = (text: string): string => clampEntry(text, cap, options.lines)
     const frames = scanZstdFrames(buffer)
     if (frames.length === 0) {
       // Plain JSONL: scan backwards by newline without decoding the whole file at once.
@@ -627,7 +627,7 @@ export function createSessionLogZstdFileTailReader(
     readonly maxScanFrames?: number
     readonly maxSingleFrameBytes?: number
   } = {},
-): (path: string, fileSize: number, options?: { limit?: number; entryCap?: number }) => ZstdFileTailResult {
+): (path: string, fileSize: number, options?: TailOptions) => ZstdFileTailResult {
   if (!Number.isSafeInteger(outputCap) || outputCap < 1 || outputCap > TRANSCRIPT_MAX_DECOMPRESSED_BYTES) throw Error('invalid decompressed-size cap')
   const maxFileBytes = Math.max(1, Math.min(TRANSCRIPT_MAX_STREAMING_TAIL_BYTES, Math.floor(limits.maxFileBytes ?? TRANSCRIPT_MAX_STREAMING_TAIL_BYTES)))
   const maxRetainedFrames = Math.max(1, Math.min(TRANSCRIPT_ZSTD_TAIL_MAX_FRAMES, Math.floor(limits.maxRetainedFrames ?? TRANSCRIPT_ZSTD_TAIL_MAX_FRAMES)))
@@ -648,7 +648,7 @@ export function createSessionLogZstdFileTailReader(
     if (fileSize > maxFileBytes) throw Error('session log exceeds the streaming file-size cap')
     const limit = Math.max(1, Math.min(TRANSCRIPT_MAX_LIMIT, Math.floor(options.limit ?? TRANSCRIPT_DEFAULT_LIMIT)))
     const cap = Math.max(1, Math.min(TRANSCRIPT_PAGE_CHARS_MAX, Math.floor(options.entryCap ?? TRANSCRIPT_ENTRY_TEXT_CAP)))
-    const shape = (text: string): string => clampEntry(text, cap)
+    const shape = (text: string): string => clampEntry(text, cap, options.lines)
     const fd = openSync(path, 'r')
     try {
       const scan = scanZstdFramesFromFd(fd, fileSize, maxRetainedFrames, maxScanFrames)
@@ -745,7 +745,7 @@ export function createSessionLogZstdFileWindowReader(
     readonly maxScanFrames?: number
     readonly maxSingleFrameBytes?: number
   } = {},
-): (path: string, fileSize: number, options?: { windowBytes?: number; maxWindowBytes?: number }) => ZstdFileWindowResult {
+): (path: string, fileSize: number, options?: { windowBytes?: number; maxWindowBytes?: number; lines?: TranscriptLines }) => ZstdFileWindowResult {
   if (!Number.isSafeInteger(outputCap) || outputCap < 1 || outputCap > TRANSCRIPT_MAX_DECOMPRESSED_BYTES) throw Error('invalid decompressed-size cap')
   const maxFileBytes = Math.max(1, Math.min(TRANSCRIPT_MAX_STREAMING_TAIL_BYTES, Math.floor(limits.maxFileBytes ?? TRANSCRIPT_MAX_STREAMING_TAIL_BYTES)))
   const maxRetainedFrames = Math.max(1, Math.min(TRANSCRIPT_ZSTD_TAIL_MAX_FRAMES, Math.floor(limits.maxRetainedFrames ?? TRANSCRIPT_ZSTD_TAIL_MAX_FRAMES)))
@@ -766,7 +766,7 @@ export function createSessionLogZstdFileWindowReader(
     if (fileSize > maxFileBytes) throw Error('session log exceeds the streaming file-size cap')
     const winBudget = Math.max(1, Math.min(outputCap, Math.floor(options.windowBytes ?? TRANSCRIPT_ZSTD_TAIL_WINDOW_BYTES)))
     const maxBudget = Math.max(winBudget, Math.min(outputCap, Math.floor(options.maxWindowBytes ?? TRANSCRIPT_ZSTD_TAIL_MAX_WINDOW_BYTES)))
-    const shape = (text: string): string => clampEntry(text, TRANSCRIPT_PAGE_CHARS_MAX)
+    const shape = (text: string): string => clampEntry(text, TRANSCRIPT_PAGE_CHARS_MAX, options.lines)
     const fd = openSync(path, 'r')
     try {
       const scan = scanZstdFramesFromFd(fd, fileSize, maxRetainedFrames, maxScanFrames)
@@ -849,9 +849,19 @@ export const readTranscriptZstdWindowFromFile = createSessionLogZstdFileWindowRe
 
 const flatten = (text: string): string => text.replace(/\s+/g, ' ').trim()
 
-function clampEntry(text: string, cap = TRANSCRIPT_ENTRY_TEXT_CAP): string {
-  const flat = flatten(text)
-  return flat.length > cap ? cutAt(flat, cap) + '…' : flat
+/** What a page does with line breaks: without it each text is one line, with `keep` it stands as it was written. */
+export type TranscriptLines = 'keep'
+interface TailOptions { readonly limit?: number; readonly entryCap?: number; readonly lines?: TranscriptLines }
+
+/** The text as it was written, without empty lines before it and blanks behind it. */
+function asWritten(text: string): string {
+  const whole = text.replace(/\r\n?/g, '\n').trimEnd()
+  return whole.slice(whole.lastIndexOf('\n', whole.search(/\S/)) + 1)
+}
+
+function clampEntry(text: string, cap = TRANSCRIPT_ENTRY_TEXT_CAP, lines?: TranscriptLines): string {
+  const whole = lines === 'keep' ? asWritten(text) : flatten(text)
+  return whole.length > cap ? cutAt(whole, cap) + '…' : whole
 }
 
 /** The first `cap` UTF-16 units, without leaving half of a surrogate pair at the end (#951 review N3). */
@@ -882,9 +892,9 @@ export function extractTranscript(logText: string, limit = TRANSCRIPT_DEFAULT_LI
   return collectEntries(logText, clampEntry).slice(-limit)
 }
 
-/** All turns with whitespace flattened and bounded to TRANSCRIPT_PAGE_CHARS_MAX (#990), so cached transcripts never retain multi-MB entries beyond what pageTranscript can emit. */
-export function parseTranscriptEntries(logText: string): TranscriptEntry[] {
-  return collectEntries(logText, text => clampEntry(text, TRANSCRIPT_PAGE_CHARS_MAX))
+/** All turns with whitespace flattened (kept with `lines`) and bounded to TRANSCRIPT_PAGE_CHARS_MAX (#990), so cached transcripts never retain multi-MB entries beyond what pageTranscript can emit. */
+export function parseTranscriptEntries(logText: string, lines?: TranscriptLines): TranscriptEntry[] {
+  return collectEntries(logText, text => clampEntry(text, TRANSCRIPT_PAGE_CHARS_MAX, lines))
 }
 
 /** The largest per-entry text a page may ask for (#951); the default stays the historical cap. */
