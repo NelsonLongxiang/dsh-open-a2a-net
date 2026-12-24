@@ -62,7 +62,7 @@ function makeCliHome(homeUrl: string): { cliHome: string; card: string } {
     name: 'next57-cli',
     session: 'cli-next57',
     team: cliHandle,
-    capabilities: { route: true, async: true },
+    capabilities: { harness: 'script', route: true, async: true },
     expiresAt: Date.now() + 172_800_000,
   }, cliKey))
   return { cliHome, card }

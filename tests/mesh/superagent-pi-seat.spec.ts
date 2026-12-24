@@ -19,7 +19,7 @@ const json = async (r: Response): Promise<Record<string, any>> => await r.json()
 
 function deposit(name: string, handle: string, capabilities: Record<string, unknown>): { card: string; key: KeyObject } {
   const { privateKey } = generateKeyPairSync('ed25519')
-  return { card: JSON.stringify(signCard({ name, session: `cli-${name}`, team: handle, capabilities, expiresAt: Date.now() + 3_600_000 }, privateKey)), key: privateKey }
+  return { card: JSON.stringify(signCard({ name, session: `cli-${name}`, team: handle, capabilities: { harness: 'pi', ...capabilities }, expiresAt: Date.now() + 3_600_000 }, privateKey)), key: privateKey }
 }
 
 async function teamOp(n: MeshNode, handle: string, name: string, key: KeyObject, body: Record<string, unknown>, sign: 'body' | 'bound' = 'body'): Promise<Record<string, any>> {

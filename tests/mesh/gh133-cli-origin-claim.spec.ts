@@ -27,7 +27,7 @@ afterEach(() => { vi.unstubAllGlobals() })
 
 function runCli(args: string[], env: Record<string, string>): Promise<{ code: number; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
-    const child = spawn(process.execPath, [CLI, ...args], { env: { PATH: process.env.PATH ?? '', ...env } })
+    const child = spawn(process.execPath, [CLI, ...args], { env: { PATH: process.env.PATH ?? '', A2A_HARNESS: 'script', ...env } })
     let stdout = ''
     let stderr = ''
     child.stdout.on('data', (c) => { stdout += String(c) })
@@ -54,7 +54,7 @@ describe('gh#133 CLI OriginClaim (real host)', () => {
       const env = { HOME, A2A_CLI_HOME: HOME, A2A_HOME: a.baseUrl, A2A_RETRY_BASE_MS: '10' }
       expect((await runCli(['init', 'ops-cli', '--uuid', 'a1b2c3d4e5f60718'], env)).code).toBe(0)
       const id = JSON.parse(readFileSync(join(HOME, 'cli.json'), 'utf8')) as { privateKeyPem: string }
-      const card = signCard({ name: 'ops-cli', session: 'cli-ops-cli', team: HANDLE, capabilities: { route: true, async: true }, expiresAt: Date.now() + 172_800_000 }, createPrivateKey(id.privateKeyPem))
+      const card = signCard({ name: 'ops-cli', session: 'cli-ops-cli', team: HANDLE, capabilities: { harness: 'script', route: true, async: true }, expiresAt: Date.now() + 172_800_000 }, createPrivateKey(id.privateKeyPem))
       expect((await post(`${a.baseUrl}/__dsh_a2a/cli-deposit`, { action: 'publish', card: JSON.stringify(card) })).body.ok).toBe(true)
       const legacyBefore = (await globalThis.fetch(`${a.baseUrl}/__dsh_a2a/state`).then(async r => await r.json()) as { legacyInbound: number }).legacyInbound
 
@@ -78,7 +78,7 @@ describe('gh#133 CLI OriginClaim (real host)', () => {
     try {
       expect((await post(`${a.baseUrl}/__dsh_a2a/join`, { id: 'session-0123456789abcdef' })).status).toBe(200)
       const { privateKey } = generateKeyPairSync('ed25519')
-      const card = signCard({ name: 'ops-cli', session: 'cli-ops-cli', team: HANDLE, capabilities: { route: true, async: true }, expiresAt: Date.now() + 172_800_000 }, privateKey)
+      const card = signCard({ name: 'ops-cli', session: 'cli-ops-cli', team: HANDLE, capabilities: { harness: 'script', route: true, async: true }, expiresAt: Date.now() + 172_800_000 }, privateKey)
       expect((await post(`${a.baseUrl}/__dsh_a2a/cli-deposit`, { action: 'publish', card: JSON.stringify(card) })).body.ok).toBe(true)
       const face = `${a.baseUrl}/a2a/cli/${encodeURIComponent(HANDLE)}`
       const deliver = async (headers: Record<string, string>, taskId: string) =>
@@ -93,7 +93,7 @@ describe('gh#133 CLI OriginClaim (real host)', () => {
       expect(String((await deliver(sign(privateKey, 'someone', face), 'direct-gh133-n')).error)).toMatch(/\(not-derivable\)/)
       // Another origin's look-alike face serving a card for the same handle under ANOTHER key: the host never
       // fetches it — the deposited card decides, so the other key's signature fails.
-      const lookalike = signCard({ name: 'ops-cli', session: 'cli-ops-cli', team: HANDLE, capabilities: { route: true, async: true }, expiresAt: Date.now() + 172_800_000 }, other)
+      const lookalike = signCard({ name: 'ops-cli', session: 'cli-ops-cli', team: HANDLE, capabilities: { harness: 'script', route: true, async: true }, expiresAt: Date.now() + 172_800_000 }, other)
       const mirror = createServer((_req, res) => { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(lookalike)) })
       await new Promise<void>(resolve => mirror.listen(0, '127.0.0.1', () => resolve()))
       try {
@@ -119,7 +119,7 @@ describe('gh#133 CLI OriginClaim (real host)', () => {
       const handleA = 'ops-cli/aaaaaaaaaaaaaaaa'
       const handleB = 'ops-cli/bbbbbbbbbbbbbbbb'
       for (const [handle, key] of [[handleA, keyA], [handleB, keyB]] as const) {
-        const card = signCard({ name: 'ops-cli', session: 'cli-ops-cli', team: handle, capabilities: { route: true, async: true }, expiresAt: Date.now() + 172_800_000 }, key)
+        const card = signCard({ name: 'ops-cli', session: 'cli-ops-cli', team: handle, capabilities: { harness: 'script', route: true, async: true }, expiresAt: Date.now() + 172_800_000 }, key)
         expect((await post(`${a.baseUrl}/__dsh_a2a/cli-deposit`, { action: 'publish', card: JSON.stringify(card) })).body.ok).toBe(true)
       }
       const rows = async (): Promise<Array<Record<string, any>>> => {

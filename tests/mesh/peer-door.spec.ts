@@ -54,7 +54,7 @@ const cardsOld = (): Promise<void> => new Promise(resolve => setTimeout(resolve,
 
 /** The command-line client as a program of its own. */
 const run = (args: string[], env: Record<string, string>): Promise<{ code: number; out: string }> => new Promise(resolve => {
-  const child = spawn(process.execPath, [join(process.cwd(), 'cli', 'a2a.mjs'), ...args], { env: { PATH: process.env.PATH ?? '', A2A_RETRY_BASE_MS: '10', ...env } })
+  const child = spawn(process.execPath, [join(process.cwd(), 'cli', 'a2a.mjs'), ...args], { env: { PATH: process.env.PATH ?? '', A2A_RETRY_BASE_MS: '10', A2A_HARNESS: 'script', ...env } })
   let out = ''
   for (const stream of [child.stdout, child.stderr]) stream.on('data', chunk => { out += String(chunk) })
   child.on('close', code => { resolve({ code: code ?? -1, out }) })
@@ -417,7 +417,7 @@ describe('a command-line client whose home host has a port of its own for A2A', 
 
   it('an old request of an identity, sent again after it published, does nothing', async () => {
     const { B, given } = await pair(true), key = generateKeyPairSync('ed25519').privateKey
-    const card = JSON.stringify(signCard({ name: 'ops-cli', session: 'cli-ops-cli', team: HANDLE, capabilities: { route: true, async: true }, expiresAt: Date.now() + 2 * 86_400_000 }, key))
+    const card = JSON.stringify(signCard({ name: 'ops-cli', session: 'cli-ops-cli', team: HANDLE, capabilities: { harness: 'script', route: true, async: true }, expiresAt: Date.now() + 2 * 86_400_000 }, key))
     const ask = async (body: unknown, at = given): Promise<any> => await (await fetch(`${at}/__dsh_a2a/cli-deposit`, { method: 'POST', body: JSON.stringify(body) })).json()
     const signed = (action: 'publish' | 'revoke', ts: number): Record<string, unknown> => ({ ...signedCliDepositAction(key, action, HANDLE, { ts }), ...(action === 'publish' ? { card } : {}) })
     const held = async (): Promise<number> => (await ask({ action: 'list' }, B.baseUrl)).deposits.length
@@ -449,7 +449,7 @@ describe('a command-line client whose home host has a port of its own for A2A', 
     expect((await run(['init', 'ops-cli', '--uuid', UUID], { HOME, A2A_CLI_HOME: HOME, A2A_HOME: B.baseUrl })).code).toBe(0)
     const key = createPrivateKey((JSON.parse(readFileSync(join(HOME, 'cli.json'), 'utf8')) as { privateKeyPem: string }).privateKeyPem)
     const stranger = generateKeyPairSync('ed25519').privateKey
-    const card = (days: number, signer = key): string => JSON.stringify(signCard({ name: 'ops-cli', session: 'cli-ops-cli', team: HANDLE, capabilities: { route: true, async: true }, expiresAt: Date.now() + days * 86_400_000 }, signer))
+    const card = (days: number, signer = key): string => JSON.stringify(signCard({ name: 'ops-cli', session: 'cli-ops-cli', team: HANDLE, capabilities: { harness: 'script', route: true, async: true }, expiresAt: Date.now() + days * 86_400_000 }, signer))
     const ask = async (body: unknown, at = given): Promise<{ status: number; body: any }> => {
       const answer = await fetch(`${at}/__dsh_a2a/cli-deposit`, { method: 'POST', body: JSON.stringify(body) })
       return { status: answer.status, body: await answer.json() }

@@ -20,7 +20,7 @@ const handleOf = (id: Id) => `${id.name}/${id.uuid}`
 const CALLER = ident('verdict-caller', 'b1b2c3d4e5f60801'), OWER = ident('verdict-ower', 'b1b2c3d4e5f60802'), STRANGER = ident('verdict-stranger', 'b1b2c3d4e5f60803')
 
 const deposit = async (node: MeshNode, id: Id, owes: boolean) => {
-  const card = signCard({ name: id.name, session: `cli-${id.name}`, team: handleOf(id), capabilities: { route: true, async: true, ...(owes ? { owes: true } : {}) }, expiresAt: Date.now() + 172_800_000 }, id.key)
+  const card = signCard({ name: id.name, session: `cli-${id.name}`, team: handleOf(id), capabilities: { harness: 'script', route: true, async: true, ...(owes ? { owes: true } : {}) }, expiresAt: Date.now() + 172_800_000 }, id.key)
   expect((await (await postJson(node.baseUrl, '/__dsh_a2a/cli-deposit', { action: 'publish', card: JSON.stringify(card) })).json() as { ok?: boolean }).ok).toBe(true)
 }
 const send = async (node: MeshNode, from: Id, team: string, taskId: string, message = `work ${taskId}`) => {

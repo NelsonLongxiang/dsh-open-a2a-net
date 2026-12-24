@@ -135,7 +135,7 @@
 
 ### 应用方法
 - 凭据只走环境变量：`A2A_HOME`（宿主）、`A2A_KEY`（`X-API-Key`）、pocket 后的宿主另需 `A2A_POCKET_TOKEN`（`dsh_pocket_token` cookie）。
-- `init <name>` → `publish` → `route <team> <msg>`（默认异步；`--sync` 等回复，`--context ID` 续聊）→ `inbox --new` 读回执与来信；`inbox --wait` 阻塞等信，`inbox --hook` 供 Claude Code hook 注入上下文。
+- `init <name> --harness <标识>` → `publish` → `route <team> <msg>`（默认异步；`--sync` 等回复，`--context ID` 续聊）→ `inbox --new` 读回执与来信；`inbox --wait` 阻塞等信，`inbox --hook` 供 Claude Code hook 注入上下文。
 - `whoami` / `status` 看户口剩余时长；`teams` / `tasks` / `probe` 读宿主状态面。
 
 ### 使用场景

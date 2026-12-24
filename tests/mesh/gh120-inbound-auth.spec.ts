@@ -33,7 +33,7 @@ describe('#114 S2 inbound authorization record (real host)', () => {
     let a = await bootNode({ name: 'A', session: 'mesh-gh120', team: 'dsh', sessionNodes: true, teamScope: true, silent: true, home })
     try {
       expect((await post(`${a.baseUrl}/__dsh_a2a/join`, { id: 'session-0123456789abcdef' })).status).toBe(200)
-      const card = signCard({ name: 'ops-cli', session: 'cli-ops-cli', team: HANDLE, capabilities: { route: true, async: true }, expiresAt: Date.now() + 172_800_000 }, privateKey)
+      const card = signCard({ name: 'ops-cli', session: 'cli-ops-cli', team: HANDLE, capabilities: { harness: 'script', route: true, async: true }, expiresAt: Date.now() + 172_800_000 }, privateKey)
       expect((await post(`${a.baseUrl}/__dsh_a2a/cli-deposit`, { action: 'publish', card: JSON.stringify(card) })).body.ok).toBe(true)
       // An envelope-less CLI-deposit delivery is intentionally legacy; valid CLI signatures are covered by gh133.
       const body = { team: TARGET, message: 'signed task', caller_session: HANDLE, wait: false, task_id: 'direct-aaaa00000001' }

@@ -37,7 +37,7 @@ async function setup(directLink = true, extraHome = false, replayAtHome = false,
   const b = await bootNode({ ...(historicalGamma?{home:seedCanvasHistory(tmpHome(),[{name:'ops',members:['gamma/cccccccc']}])}:{}), name: 'B', session: 'receipt-target', team: 'beta', agentId: targetId, port: pb, peers: [...(c === undefined ? [] : [c.baseUrl]), a.baseUrl], ...scoped })
   const home = mkdtempSync(join(tmpdir(), 'cli-receipt-'))
   writeFileSync(join(home, 'cli.json'), JSON.stringify({ name: 'receipt-cli', uuid: 'a1b2c3d4e5f60718', handle, home: a.baseUrl, privateKeyPem: privateKey.export({ type: 'pkcs8', format: 'pem' }) }), { mode: 0o600 })
-  const card = JSON.stringify(signCard({ name: 'receipt-cli', session: 'cli-receipt', team: handle, capabilities: { route: true, async: true, ...(owes ? { owes } : {}) }, expiresAt: Date.now() + 172800000 }, privateKey))
+  const card = JSON.stringify(signCard({ name: 'receipt-cli', session: 'cli-receipt', team: handle, capabilities: { harness: 'script', route: true, async: true, ...(owes ? { owes } : {}) }, expiresAt: Date.now() + 172800000 }, privateKey))
   if (!latePublish) expect((await post(a, '/__dsh_a2a/cli-deposit', { action: 'publish', card })).ok).toBe(true)
   if (c !== undefined) expect((await post(c, '/__dsh_a2a/cli-deposit', { action: 'publish', card })).ok).toBe(true)
   await post(b, '/__dsh_a2a/join', { id: targetId })
@@ -294,7 +294,7 @@ describe('#234 CLI forwarded receipt roundtrip with enforce and scope on both ho
   it('an expired local CLI tombstone also blocks automatic foreign home pins after restart', async () => {
     const pa = await reservePort(), pc = await reservePort()
     const home = mkdtempSync(join(tmpdir(), 'cli-offline-home-'))
-    const card = JSON.stringify(signCard({ name: 'receipt-cli', session: 'cli-receipt', team: handle, capabilities: { route: true, async: true }, expiresAt: Date.now() + 172800000 }, privateKey))
+    const card = JSON.stringify(signCard({ name: 'receipt-cli', session: 'cli-receipt', team: handle, capabilities: { harness: 'script', route: true, async: true }, expiresAt: Date.now() + 172800000 }, privateKey))
     mkdirSync(join(home, 'a2a'), { recursive: true })
     writeFileSync(join(home, 'a2a', 'cli-deposits.json'), JSON.stringify({ deposits: [{ handle, name: 'receipt-cli', cardJson: card, depositedAt: Date.now() - 18000000, expiresAt: Date.now() - 1000, expiredAt: Date.now() - 1000 }], mailbox: {} }))
     const c = await bootNode({ name: 'C', session: 'offline-replay', team: 'gamma', port: pc, peers: ['http://127.0.0.1:' + pa], sessionNodes: true, teamScope: true })
@@ -313,7 +313,7 @@ describe('#234 CLI forwarded receipt roundtrip with enforce and scope on both ho
   it('an offline local household uses its existing pinned foreign home for automatic receipts', async () => {
     const pa = await reservePort(), pc = await reservePort()
     const home = mkdtempSync(join(tmpdir(), 'cli-offline-pinned-'))
-    const card = JSON.stringify(signCard({ name: 'receipt-cli', session: 'cli-receipt', team: handle, capabilities: { route: true, async: true }, expiresAt: Date.now() + 172800000 }, privateKey))
+    const card = JSON.stringify(signCard({ name: 'receipt-cli', session: 'cli-receipt', team: handle, capabilities: { harness: 'script', route: true, async: true }, expiresAt: Date.now() + 172800000 }, privateKey))
     mkdirSync(join(home, 'a2a'), { recursive: true })
     writeFileSync(join(home, 'a2a', 'cli-deposits.json'), JSON.stringify({ deposits: [{ handle, name: 'receipt-cli', cardJson: card, depositedAt: Date.now() - 18000000, expiresAt: Date.now() - 1000, expiredAt: Date.now() - 1000 }], mailbox: {} }))
     const c = await bootNode({ name: 'C', session: 'offline-pin-home', team: 'gamma', port: pc, peers: ['http://127.0.0.1:' + pa], sessionNodes: true, teamScope: true, settlementAuth: 'enforce', forwardDirect: true })
@@ -368,7 +368,7 @@ describe('#234 CLI forwarded receipt roundtrip with enforce and scope on both ho
     const { a, b, home } = await setup()
     try {
       const peerKey = generateKeyPairSync('ed25519').privateKey, peerHandle = 'peer-cli/0123456789abcdef', task = 'cli2cli-' + String(sync)
-      const peerCard = JSON.stringify(signCard({ name: 'peer-cli', session: 'cli-peer', team: peerHandle, capabilities: { route: true, async: true }, expiresAt: Date.now() + 172800000 }, peerKey))
+      const peerCard = JSON.stringify(signCard({ name: 'peer-cli', session: 'cli-peer', team: peerHandle, capabilities: { harness: 'script', route: true, async: true }, expiresAt: Date.now() + 172800000 }, peerKey))
       expect((await post(b, '/__dsh_a2a/cli-deposit', { action: 'publish', card: peerCard })).ok).toBe(true)
       await post(a, '/__dsh_a2a/canvas', { action: 'add-member', name: 'ops', id: peerHandle, home: b.baseUrl })
       await post(b, '/__dsh_a2a/canvas', { action: 'add-member', name: 'ops', id: peerHandle })
@@ -486,7 +486,7 @@ describe('#234 CLI forwarded receipt roundtrip with enforce and scope on both ho
   for (const localDeposit of [false, true]) it(localDeposit ? 'B owner-established local CLI household takes precedence over a previous foreign pin' : 'automatic receipt ignores a higher-priority namesake CLI deposit and goes only to pinned A', async () => {
     const { a, b, c, home } = await setup(true, true)
     try {
-      const card = JSON.stringify(signCard({ name: 'receipt-cli', session: 'cli-receipt', team: handle, capabilities: { route: true, async: true }, expiresAt: Date.now() + 172800000 }, privateKey))
+      const card = JSON.stringify(signCard({ name: 'receipt-cli', session: 'cli-receipt', team: handle, capabilities: { harness: 'script', route: true, async: true }, expiresAt: Date.now() + 172800000 }, privateKey))
       // A local household requires B operator control, so it takes precedence over an old pin.
       if (localDeposit) expect((await post(b, '/__dsh_a2a/cli-deposit', { action: 'publish', card })).ok).toBe(true)
       const task = 'direct-receipt-pinned-home'

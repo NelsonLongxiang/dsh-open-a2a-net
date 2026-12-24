@@ -13,6 +13,7 @@
  * @module nexus-stage/planning-card-text
  */
 import { displayName } from './stage-name'
+import { harnessName } from './harness-names'
 import type { RemoteTeamRow } from './federation'
 import type { WorldNode } from './world'
 
@@ -51,7 +52,8 @@ export function cardText(n: WorldNode, remoteRows: ReadonlyArray<RemoteTeamRow>,
   // point is picking a person).
   if (n.id.startsWith('member-')) {
     const title = n.name !== undefined && n.name !== '' ? n.name : n.team
-    return { title, sub: n.team, tip: n.team }
+    const runs = harnessName(n)
+    return { title, sub: runs === undefined ? n.team : `${runs}\n${n.team}`, tip: runs === undefined ? n.team : `${n.team}\n${runs}` }
   }
   if (n.remote === true) {
     const host = n.id.slice('peer-'.length)

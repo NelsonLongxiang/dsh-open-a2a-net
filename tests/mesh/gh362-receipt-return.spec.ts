@@ -23,7 +23,7 @@ async function fixture(canvas=false){
  let b=await bootNode({name:'returnB',session:'returnB',team:'beta',agentId:id,port:pb,peers:[au],sessionNodes:true,teamScope: true, silent:true,settlementAuth:'enforce',asyncNudgeDelayMs:86400000})
  await post(b,'/__dsh_a2a/join',{id});let agent=b.agents.agent!;agent.followup=m=>b.steered.push(m)
  const key=generateKeyPairSync('ed25519').privateKey
- await post(a,'/__dsh_a2a/cli-deposit',{action:'publish',card:JSON.stringify(signCard({name:'return-cli',session:'return-cli',team:cli,capabilities:{route:true,async:true},expiresAt:Date.now()+3600000},key))})
+ await post(a,'/__dsh_a2a/cli-deposit',{action:'publish',card:JSON.stringify(signCard({name:'return-cli',session:'return-cli',team:cli,capabilities:{harness:'script',route:true,async:true},expiresAt:Date.now()+3600000},key))})
  await post(a,'/__dsh_a2a/canvas',{action:'add-member',name:'return',id:cli})
  await post(a,'/__dsh_a2a/canvas',{action:'add-member',name:'return',id:receiver,peer:bu})
  await post(b,'/__dsh_a2a/canvas',{action:'add-member',name:'cli-home',id:cli,home:au})
@@ -119,7 +119,7 @@ it('receipt target and completed signer identity remain bound to the frozen task
  try{
   await f.submit('return-bound')
   const otherCli='other-return/a1b2c3d4e5f60718',key=generateKeyPairSync('ed25519').privateKey
-  await post(f.a,'/__dsh_a2a/cli-deposit',{action:'publish',card:JSON.stringify(signCard({name:'other-return',session:'other-return',team:otherCli,capabilities:{route:true},expiresAt:Date.now()+3600000},key))})
+  await post(f.a,'/__dsh_a2a/cli-deposit',{action:'publish',card:JSON.stringify(signCard({name:'other-return',session:'other-return',team:otherCli,capabilities:{harness:'script',route:true},expiresAt:Date.now()+3600000},key))})
   expect((await f.raw('return-bound',otherCli)).routed).not.toBe(true)
   expect((await f.send('[A2A receipt] task return-bound complete',otherCli)).ok).toBe(false)
   expect((await f.raw('return-bound',cli,f.b,true)).routed).not.toBe(true)

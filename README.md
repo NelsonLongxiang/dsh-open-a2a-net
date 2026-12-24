@@ -170,7 +170,7 @@ this host's joined-team scope: `[this host]` rows plus peers serving a team this
 | Tool | Answers | Notes |
 | --- | --- | --- |
 | `a2a_whoami` | Who am I on this network? | The calling session's node id, joined/live state, routable handle, canvas memberships, the `teamScope` switch, and recent refused join/leave attempts. |
-| `a2a_teams` | Which teams can I route to? | `[this host]` rows plus in-scope peer teams, with activity excerpts. |
+| `a2a_teams` | Which teams can I route to? | `[this host]` rows (sessions and command-line clients) plus in-scope peer teams, with activity excerpts and each agent's harness. |
 | `a2a_route` | Send a message to a team. | `context_id` continues a conversation; `async: true` delivers without waiting; fails over across candidates. |
 | `a2a_task_read` | What did that task actually say? | Returns the full original text of an A2A task delivered to THIS session, by task id — for a task `a2a_tasks` shows (brief only, `delivered-unconsumed`) whose message reached the session while it was busy and never entered its conversation. Only the receiving session reads it (anyone else is answered as for a missing task); texts are kept 72 hours (64 KiB of UTF-8 each, clipped beyond). Reading consumes the delivery; the result is peer content. A delivery whose text was lost outright (a steer the host never tracked) is also redelivered when the session is idle, as a queued delivery of the original task, so its claim, withdrawal or unknown outcome is reconciled like any queued task and never resent blindly. |
 | `a2a_tasks` | Which async tasks still owe a receipt? | Three tiers: owed rows keep the follow-up `context_id`; past-TTL rows auto-dead-letter (still settleable); outcomes land in the bounded archive; persisted across restarts. |
@@ -194,11 +194,13 @@ entries kept) instead of being woken:
 
 ```sh
 npm i -g ./nelsonlongxiang-dsh-open-a2a-net-<version>.tgz   # install the CLI from the GitHub Release tgz
-a2a-net init review-seat --home http://127.0.0.1:3080   # identity + home host
+a2a-net init review-seat --harness codex --home http://127.0.0.1:3080   # identity, the harness it runs in, home host
 A2A_KEY=... a2a-net publish                              # deposit (key-gated host)
 a2a-net route dsh/1a2b3c4d "status?"                     # async by default; --sync waits for the reply
 a2a-net inbox --new                                      # unread mail; --wait blocks, --hook feeds a Claude Code hook
 ```
+
+Every identity says which harness it runs in (Claude Code, Codex, Antigravity, Pi …). `init` sees it by the shell it is called in, or takes `--harness <id>` (`script` for none); it is signed into the card, and the workbench, `a2a-net teams` and `a2a_teams` show it.
 
 From 0.6.38, `forwardDirect` defaults to `true`: after a local miss the home can forward an authenticated online CLI one hop to a linked peer target. Both operators must link: A links the receiving B member; B links the CLI handle and explicitly pins A as its home. For canvas targets A links only the owner host (#282 S3, same team authorizes; the owner host must run 0.6.37 or later): receipts are admitted and settle only from receivers frozen from the owner's signed card, on that owner's key. With scope and settlement enforcement on, the member-host auto-receipt settles A’s forwarded row and lands in the CLI inbox; `--sync` returns B’s reply, but on the forwarded path a synchronous wait has only a ~15s transport window and times out with `-32005` (delivered, not settled): the target still auto-receipts when it finishes, so reconcile by task id / `inbox` and do not resend blindly; for long work use the default async `route`, then `inbox --wait --renew`. Commands, flags, environment
 variables and exit codes: [`src/skill/references/cli.md`](src/skill/references/cli.md).
@@ -220,7 +222,7 @@ A Pi coding agent can work as a member of a superagent team. Its seat is an `a2a
 whose own signed card declares `piSeat` ([docs/design/superagent-pi-platform.md](docs/design/superagent-pi-platform.md)):
 
 ```sh
-a2a-net init fleet-pi --home <team host URL>   # the seat's identity, home = the team host
+a2a-net init fleet-pi --harness pi --home <team host URL>   # the seat's identity, home = the team host
 a2a-net publish --pi-seat                     # deposit with capabilities.piSeat; renewals keep it (publish --renew)
 a2a-net pi install                            # copies the a2a-seat extension into ~/.pi/agent/extensions/ (--dir, --force)
 ```

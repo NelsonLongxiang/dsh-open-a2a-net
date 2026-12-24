@@ -13,7 +13,7 @@ const handle = 'ops-cli/a1b2c3d4e5f60718'
 const key = generateKeyPairSync('ed25519').privateKey
 const post = async (base: string, path: string, body: unknown): Promise<Record<string, any>> =>
   await fetch(base + path, { method: 'POST', headers: { 'Content-Type': 'application/json', Connection: 'close' }, body: JSON.stringify(body) }).then(async r => await r.json() as Record<string, any>)
-const cliCard = (until = Date.now() + 4 * 60 * 60_000): string => JSON.stringify(signCard({ name: 'ops-cli', session: 'cli-ops', team: handle, capabilities: { route: true, async: true }, expiresAt: until }, key))
+const cliCard = (until = Date.now() + 4 * 60 * 60_000): string => JSON.stringify(signCard({ name: 'ops-cli', session: 'cli-ops', team: handle, capabilities: { harness: 'script', route: true, async: true }, expiresAt: until }, key))
 const deposit = async (home: MeshNode, until?: number): Promise<void> => { const row = await post(home.baseUrl, '/__dsh_a2a/cli-deposit', { action: 'publish', card: cliCard(until) }); expect(row.ok, JSON.stringify(row)).toBe(true) }
 async function pair(twoHomes = false): Promise<{ target: MeshNode; homes: MeshNode[] }> {
   const targetPort = await reservePort()

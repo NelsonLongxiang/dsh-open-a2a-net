@@ -130,7 +130,7 @@ describe('#282 S2 owner-qualified canvas discovery and diagnostics', () => {
       // 7. Qualified @fp8 missing-prerequisites diagnostics filter by owner fingerprint only (kills X6).
       const cliKey = generateKeyPairSync('ed25519')
       const cliHandle = 'cli1166x6/a1b2c3d4e5f60718'
-      const cliCard = signCard({ name: 'cli1166x6', session: 'cli-1166-x6', team: cliHandle, capabilities: { route: true, async: true }, expiresAt: Date.now() + 60_000 }, cliKey.privateKey)
+      const cliCard = signCard({ name: 'cli1166x6', session: 'cli-1166-x6', team: cliHandle, capabilities: { harness: 'script', route: true, async: true }, expiresAt: Date.now() + 60_000 }, cliKey.privateKey)
       const depRes = await nativeFetch(`${a.baseUrl}/__dsh_a2a/cli-deposit`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },

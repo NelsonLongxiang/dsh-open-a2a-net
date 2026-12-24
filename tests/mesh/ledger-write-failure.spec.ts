@@ -28,7 +28,7 @@ describe('ledger errors stay inside the real host event boundary',()=>{
   const post=async(base:string,path:string,body:unknown)=>fetch(base+path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}).then(r=>r.json())
   try{
    await post(bu,'/__dsh_a2a/join',{id:String(b.agents.agent!.id)})
-   expect((await post(au,'/__dsh_a2a/cli-deposit',{action:'publish',card:JSON.stringify(signCard({name:'query-cli',session:'query-cli',team:handle,capabilities:{route:true,async:true},expiresAt:Date.now()+86400000},cli))})).ok).toBe(true)
+   expect((await post(au,'/__dsh_a2a/cli-deposit',{action:'publish',card:JSON.stringify(signCard({name:'query-cli',session:'query-cli',team:handle,capabilities:{harness:'script',route:true,async:true},expiresAt:Date.now()+86400000},cli))})).ok).toBe(true)
    expect((await post(au,'/__dsh_a2a/canvas',{action:'add-member',name:'ops',id:handle})).ok).toBe(true)
    expect((await post(au,'/__dsh_a2a/canvas',{action:'add-member',name:'ops',id:'beta/01234567',peer:bu})).ok).toBe(true)
    expect((await post(bu,'/__dsh_a2a/canvas',{action:'add-member',name:'ops',id:handle,home:au})).ok).toBe(true)

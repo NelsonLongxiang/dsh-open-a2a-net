@@ -241,7 +241,7 @@ nssm start a2a-node
 ```bash
 export A2A_CLI_HOME=$HOME/.a2a          # 每次手动跑 CLI 都设置，避免覆盖别的身份
 export A2A_KEY=<节点 apiKey>
-a2a-net init <名字> --home http://<节点>:13090   # 首次：生成 Ed25519 身份，记住 home
+a2a-net init <名字> --harness <标识> --home http://<节点>:13090   # 首次：生成 Ed25519 身份，记住 home；标识写所在的 harness（claude-code、codex……，脚本写 script）
 a2a-net publish                                 # 落户，4 小时有效
 a2a-net whoami                                  # deposit ONLINE, 4.00h left
 a2a-net status                                  # host … version=0.6.39 peers=N
@@ -249,7 +249,7 @@ a2a-net route dsh/<会话 id8> "消息"            # 默认异步
 a2a-net inbox --wait --renew                    # 等回执，顺便续期
 ```
 
-已有身份只需换 home：`--home` 或 `$A2A_HOME` 指向节点，再 `publish`。
+已有身份只需换 home：`--home` 或 `$A2A_HOME` 指向节点，再 `publish`。原来那台上的户口到期前（最多 4 小时），那里的会话还往老信箱写：先在那台 `inbox` 把信读完，再 `a2a-net revoke --home <原来那台>`，没读的信会随撤销一起清掉。
 
 ## 8. 验证清单（部署后逐项打勾）
 

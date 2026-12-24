@@ -20,7 +20,7 @@ async function fixture(options: { enabled?: boolean; isolated?: boolean; linked?
   const pa = await reservePort(), pb = await reservePort()
   const a = await bootNode({ name: 'A', session: 'cli-forward-a', team: 'alpha', port: pa, peers: ['http://127.0.0.1:' + pb], sessionNodes: true, teamScope: true, forwardDirect: options.enabled !== false, isolated: options.isolated === true, cardCacheTtlMs: 0 })
   const b = await bootNode({ name: 'B', session: 'cli-forward-b', team: 'beta', port: pb, peers: [a.baseUrl], sessionNodes: true, teamScope: true, ...(options.longReply ? { flushTimeoutMs: 30000 } : {}) })
-  const card = JSON.stringify(signCard({ name: 'ops-cli', session: 'cli-ops', team: handle, capabilities: { route: true, async: true }, expiresAt: Date.now() + 172800000 }, cliKey))
+  const card = JSON.stringify(signCard({ name: 'ops-cli', session: 'cli-ops', team: handle, capabilities: { harness: 'script', route: true, async: true }, expiresAt: Date.now() + 172800000 }, cliKey))
   expect((await post(a, '/__dsh_a2a/cli-deposit', { action: 'publish', card })).ok).toBe(true)
   expect((await postJson(b.baseUrl, '/__dsh_a2a/join', { id: 'session-0123456789abcdef' })).status).toBe(200)
   if (options.linked !== false) {
@@ -191,7 +191,7 @@ describe('#230 home host forwards a deposited CLI one hop with scope on', () => 
     const b = await bootNode({ name: 'B', session: 'fwd-stale-b', team: 'beta', port: pb, peers: [a.baseUrl], sessionNodes: true, teamScope: true, forwardDirect: true })
     const c = await bootNode({ name: 'C', session: 'fwd-live-c', team: 'beta', port: pc, peers: [a.baseUrl], sessionNodes: true, teamScope: true })
     try {
-      const card = JSON.stringify(signCard({ name: 'ops-cli', session: 'cli-ops', team: handle, capabilities: { route: true, async: true }, expiresAt: Date.now() + 172800000 }, cliKey))
+      const card = JSON.stringify(signCard({ name: 'ops-cli', session: 'cli-ops', team: handle, capabilities: { harness: 'script', route: true, async: true }, expiresAt: Date.now() + 172800000 }, cliKey))
       expect((await post(a, '/__dsh_a2a/cli-deposit', { action: 'publish', card })).ok).toBe(true)
       for (const target of [b, c]) {
         await post(target, '/__dsh_a2a/join', { id: 'session-0123456789abcdef' })

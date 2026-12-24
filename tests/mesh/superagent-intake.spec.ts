@@ -95,7 +95,7 @@ describe('superagent intake from the workbench of the team\'s own host', () => {
     try {
       expect((await postJson(A.baseUrl, '/__dsh_a2a/join', { id: R_ID })).status).toBe(200)
       const { privateKey } = generateKeyPairSync('ed25519'), handle = 'desk-cli/aabbccddeeff0011'
-      const card = signCard({ name: 'desk-cli', session: 'cli-desk', team: handle, capabilities: { route: true, async: true, owes: true }, expiresAt: Date.now() + 172_800_000 } as never, privateKey)
+      const card = signCard({ name: 'desk-cli', session: 'cli-desk', team: handle, capabilities: { harness: 'script', route: true, async: true, owes: true }, expiresAt: Date.now() + 172_800_000 } as never, privateKey)
       expect(await post(A, '/__dsh_a2a/cli-deposit', { action: 'publish', card: JSON.stringify(card) })).toMatchObject({ ok: true })
       for (const id of [R_ID, handle]) expect(await post(A, '/__dsh_a2a/canvas', { action: 'add-member', name: 'finance', id })).toMatchObject({ ok: true })
       expect(await post(A, '/__dsh_a2a/superagent', { action: 'settings', settings: { canvas: 'finance', router: R_ID, sources: { a2a: true } } })).toMatchObject({ ok: true })

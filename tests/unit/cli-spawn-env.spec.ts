@@ -26,12 +26,13 @@ describe('#303 CLI spawn environment', () => {
     }).map(path => relative(process.cwd(), path))
     expect(offenders).toEqual([])
   })
-  it('cliEnv drops every A2A_* variable and sets the test home', () => {
+  it('cliEnv drops every A2A_* variable and sets the test home and a harness of its own', () => {
     const saved = Object.assign({}, process.env)
     try {
-      Object.assign(process.env, { A2A_HOME: 'http://real.example', A2A_KEY: 'real-key', A2A_TOKEN: 't', A2A_POCKET_TOKEN: 'p', A2A_CLI_HOME: '/real' })
+      Object.assign(process.env, { A2A_HOME: 'http://real.example', A2A_KEY: 'real-key', A2A_TOKEN: 't', A2A_POCKET_TOKEN: 'p', A2A_HARNESS: 'codex', A2A_CLI_HOME: '/real' })
       const env = cliEnv('/tmp/test-home')
-      expect(Object.keys(env).filter(name => name.startsWith('A2A_'))).toEqual(['A2A_CLI_HOME'])
+      expect(Object.keys(env).filter(name => name.startsWith('A2A_'))).toEqual(['A2A_HARNESS', 'A2A_CLI_HOME'])
+      expect(env.A2A_HARNESS).toBe('script')
       expect(env.A2A_CLI_HOME).toBe('/tmp/test-home')
       expect(env.PATH).toBe(process.env.PATH)
     } finally {

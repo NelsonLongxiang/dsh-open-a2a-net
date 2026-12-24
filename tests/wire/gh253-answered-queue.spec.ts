@@ -26,7 +26,7 @@ async function setup(extra: Record<string, unknown> = {}) {
   let store: CliDepositStore | undefined
   const capture = vi.spyOn(CliDepositStore.prototype, 'deposit').mockImplementation(function(this: CliDepositStore, card: string) { store = this; return original.call(this, card) })
   const { privateKey } = generateKeyPairSync('ed25519')
-  const card = JSON.stringify(signCard({ name: 'answer-cli', session: 'cli-answer', team: CLI, capabilities: { route: true, async: true }, expiresAt: Date.now() + 172800000 }, privateKey))
+  const card = JSON.stringify(signCard({ name: 'answer-cli', session: 'cli-answer', team: CLI, capabilities: { harness: 'script', route: true, async: true }, expiresAt: Date.now() + 172800000 }, privateKey))
   expect((await post(n, '/__dsh_a2a/cli-deposit', { action: 'publish', card })).ok).toBe(true)
   capture.mockRestore()
   const expire = () => { const row = store!.get(CLI)!; (row as { expiresAt: number }).expiresAt = Date.now() - 1; expect(store!.get(CLI)).toBeUndefined() }

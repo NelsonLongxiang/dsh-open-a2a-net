@@ -192,6 +192,8 @@ export interface WorldNode {
   /** gh#20 W-B: the peer's zone/id8 remote handle (its first remote team
    *  row) — the server's canvas member form for cross-host teams. */
   remoteHandle?: string
+  /** The harness a member of another host says it runs in (harness-names.ts). */
+  harness?: string
   /** Reachability score from a2a_probe (peers only). */
   score?: number
   memberships: ReadonlyArray<Membership>
@@ -335,6 +337,7 @@ export class WorldModel {
     existing.name = n.name
     existing.description = n.description
     existing.live = n.live
+    existing.harness = n.harness
     existing.memberships = n.memberships
     this.bump()
   }

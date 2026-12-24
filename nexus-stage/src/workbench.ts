@@ -128,6 +128,8 @@ export interface RemoteRow {
   readonly origin?: string
   readonly via?: string
   readonly workspace?: string
+  /** The harness it says it runs in (harness-names.ts). */
+  readonly harness?: string
   readonly legacy?: boolean
   /** Canvas teams on this host that carry this remote handle as a member. */
   readonly canvasTeams?: readonly string[]
@@ -210,6 +212,8 @@ export interface StateBody {
     readonly addressShut?: Shut & { readonly url: string }
   }
   readonly remote?: readonly RemoteRow[]
+  /** The command-line identities that have their home on this host. */
+  readonly clients?: ReadonlyArray<{ readonly team: string; readonly name: string; readonly offline?: boolean; readonly harness?: string }>
   readonly activity?: readonly ActivityRow[]
   readonly inFlight?: ReadonlyArray<{ team: string; peer: string; startedAt: number }>
   readonly tasks?: readonly PendingRow[]

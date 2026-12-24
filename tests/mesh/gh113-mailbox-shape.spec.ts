@@ -28,7 +28,7 @@ describe('gh#113 CLI mailbox shape (real host)', () => {
   it('seq, bounds, truncation and the state-face totals', async () => {
     const a = await bootNode({ name: 'A', session: 'mesh-gh113', team: 'dsh', sessionNodes: true })
     try {
-      const card = signCard({ name: 'ops-cli', session: 'cli-ops-cli', team: HANDLE, capabilities: { route: true, async: true }, expiresAt: Date.now() + 172_800_000 }, privateKey)
+      const card = signCard({ name: 'ops-cli', session: 'cli-ops-cli', team: HANDLE, capabilities: { harness: 'script', route: true, async: true }, expiresAt: Date.now() + 172_800_000 }, privateKey)
       expect((await json(`${a.baseUrl}/__dsh_a2a/cli-deposit`, { action: 'publish', card: JSON.stringify(card) })).ok).toBe(true)
       const callerUrl = `${a.baseUrl}/a2a/cli/${encodeURIComponent(HANDLE)}`
       const send = async (message: string) => {

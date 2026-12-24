@@ -135,7 +135,7 @@ describe('#856 host wiring: local CLI deposit guard through src/index.ts and sta
 
       // Deposit a real CLI handle locally on this host via the host's own /__dsh_a2a/cli-deposit route.
       const card = signCard(
-        { name: 'local-cli', session: 'local-cli', team: LOCAL_CLI, capabilities: { route: true, async: true }, expiresAt: Date.now() + 3_600_000 },
+        { name: 'local-cli', session: 'local-cli', team: LOCAL_CLI, capabilities: { harness: 'script', route: true, async: true }, expiresAt: Date.now() + 3_600_000 },
         generateKeyPairSync('ed25519').privateKey,
       )
       const depRes = await fetch(`${baseUrl}/__dsh_a2a/cli-deposit`, {

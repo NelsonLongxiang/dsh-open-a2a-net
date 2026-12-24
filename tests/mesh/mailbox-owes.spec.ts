@@ -28,7 +28,7 @@ const WRITERS = [0, 1, 2, 3, 4].map(i => ident(`owes-w${String(i)}`, `a1b2c3d4e5
 const OTHER = ident('owes-other', 'a1b2c3d4e5f60830')
 
 const deposit = async (node: MeshNode, id: Id, owes: boolean) => {
-  const card = signCard({ name: id.name, session: `cli-${id.name}`, team: handleOf(id), capabilities: { route: true, async: true, ...(owes ? { owes: true } : {}) }, expiresAt: Date.now() + 172_800_000 }, id.key)
+  const card = signCard({ name: id.name, session: `cli-${id.name}`, team: handleOf(id), capabilities: { harness: 'script', route: true, async: true, ...(owes ? { owes: true } : {}) }, expiresAt: Date.now() + 172_800_000 }, id.key)
   const out = await (await postJson(node.baseUrl, '/__dsh_a2a/cli-deposit', { action: 'publish', card: JSON.stringify(card) })).json() as { ok?: boolean }
   expect(out.ok).toBe(true)
 }
@@ -265,11 +265,11 @@ describe('superagent p1-mailbox-owes: a deposit that owes receipts', () => {
       const home = cliHome(a, OWER)
       const card = async () => (await (await globalThis.fetch(`${a.baseUrl}/a2a/cli/${encodeURIComponent(handleOf(OWER))}/.well-known/agent-card.json`)).json()) as { capabilities?: Record<string, unknown> }
       expect((await cli(home, ['publish', '--declare', 'progressReceipts,reworkReturns,admin'])).code).toBe(0)
-      expect((await card()).capabilities).toEqual({ route: true, async: true, progressReceipts: true, reworkReturns: true })
+      expect((await card()).capabilities).toEqual({ harness: 'script', route: true, async: true, progressReceipts: true, reworkReturns: true })
       expect((await cli(home, ['publish'], { A2A_DECLARE: 'directedSeats' })).code).toBe(0)
-      expect((await card()).capabilities).toEqual({ route: true, async: true, directedSeats: true })
+      expect((await card()).capabilities).toEqual({ harness: 'script', route: true, async: true, directedSeats: true })
       expect((await cli(home, ['publish'])).code).toBe(0)
-      expect((await card()).capabilities).toEqual({ route: true, async: true })
+      expect((await card()).capabilities).toEqual({ harness: 'script', route: true, async: true })
     } finally {
       await a.dispose()
     }

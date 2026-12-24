@@ -1,6 +1,6 @@
 /**
  * 画板全局搜索（属主令 W1）: a toolbar search box (Ctrl+K focuses) over the
- * board's node FACTS — display name, zone/id8 handle, and host spelling, in
+ * board's node FACTS — display name, zone/id8 handle, host spelling and harness, in
  * one substring match (case-insensitive). Picking a hit rides the existing
  * fitView flight chain (the caller frames ~100% and pulses the card);
  * Escape clears. Pure front end: no backend, no routing, no persistence.
@@ -8,6 +8,7 @@
  */
 import { fitView, type LayoutViewport } from './viewport'
 import { NODE_W, NODE_H } from './world'
+import { harnessName } from './harness-names'
 /** One searchable node fact row (already display-resolved by the caller). */
 export interface SearchHit {
   readonly id: string
@@ -17,15 +18,15 @@ export interface SearchHit {
   readonly team: string
   /** Optional host/owner token (peer cards carry the host spelling). */
   readonly host?: string
+  /** The harness it says it runs in: found by its id and by its name. */
+  readonly harness?: string
 }
 
-/** Case-insensitive substring match across name / team / host. */
+/** Case-insensitive substring match across name / team / host / harness. */
 export function matchHits(rows: ReadonlyArray<SearchHit>, query: string): SearchHit[] {
   const q = query.trim().toLowerCase()
   if (q === '') return []
-  return rows.filter(r =>
-    r.name.toLowerCase().includes(q) || r.team.toLowerCase().includes(q) || (r.host ?? '').toLowerCase().includes(q))
-    .slice(0, 8)
+  return rows.filter(r => [r.name, r.team, r.host, r.harness, harnessName(r)].some(said => said?.toLowerCase().includes(q))).slice(0, 8)
 }
 
 /**
@@ -33,13 +34,13 @@ export function matchHits(rows: ReadonlyArray<SearchHit>, query: string): Search
  * the cards render (member display name / peer host spelling / its handle),
  * so every hit is a card the user can see.
  */
-export function hitsFromModel(model: { allNodes(): ReadonlyArray<{ id: string; name?: string; team: string; remote?: boolean }> }, displayName: (n: never) => string): SearchHit[] {
+export function hitsFromModel(model: { allNodes(): ReadonlyArray<{ id: string; name?: string; team: string; remote?: boolean; harness?: string }> }, displayName: (n: never) => string): SearchHit[] {
   return model.allNodes().map(n => {
     const host = n.id.slice('peer-'.length)
     const name = n.id.startsWith('member-')
       ? (n.name !== undefined && n.name !== '' ? n.name : n.team)
       : n.remote === true ? host : displayName(n as never)
-    return { id: n.id, name, team: n.team, ...(n.remote === true ? { host } : {}) }
+    return { id: n.id, name, team: n.team, harness: n.harness, ...(n.remote === true ? { host } : {}) }
   })
 }
 
@@ -124,8 +125,8 @@ export function createPlanningSearch(opts: { onPick: (id: string) => void }): Pl
   // Short enough to read whole in the 170px box (review 2026-10-27); the
   // full scope rides the tooltip and the accessible name.
   input.placeholder = '🔍 搜索（Ctrl+K）'
-  input.title = '搜索名字 / 句柄 / 宿主（Ctrl+K 聚焦，Esc 清空）'
-  input.setAttribute('aria-label', '搜索画板节点：名字、句柄或宿主')
+  input.title = '搜索名字 / 句柄 / 宿主 / harness（Ctrl+K 聚焦，Esc 清空）'
+  input.setAttribute('aria-label', '搜索画板节点：名字、句柄、宿主或 harness')
   input.setAttribute('role', 'combobox')
   input.setAttribute('aria-autocomplete', 'list')
   input.setAttribute('aria-expanded', 'false')
@@ -167,7 +168,7 @@ export function createPlanningSearch(opts: { onPick: (id: string) => void }): Pl
       row.setAttribute('role', 'option')
       row.setAttribute('aria-selected', String(i === active))
       row.dataset.id = h.id
-      row.textContent = h.name === h.team ? h.name : `${h.name} · ${h.team}`
+      row.textContent = [h.name, harnessName(h), h.name === h.team ? undefined : h.team].filter(said => said !== undefined).join(' · ')
       row.addEventListener('mousedown', ev => { ev.preventDefault(); opts.onPick(h.id); clearBox() })
       list.appendChild(row)
     })

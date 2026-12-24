@@ -88,7 +88,7 @@ describe('a2a-net serve: a standalone network node', () => {
     const cliHome = mkdtempSync(join(tmpdir(), 'serve-cli-'))
     try {
       writeFileSync(join(cliHome, 'cli.json'), JSON.stringify({ name: 'serve-cli', uuid: 'a1b2c3d4e5f60718', handle, home: aUrl, privateKeyPem: privateKey.export({ type: 'pkcs8', format: 'pem' }) }), { mode: 0o600 })
-      const card = JSON.stringify(signCard({ name: 'serve-cli', session: 'cli-serve', team: handle, capabilities: { route: true, async: true }, expiresAt: Date.now() + 172800000 }, privateKey))
+      const card = JSON.stringify(signCard({ name: 'serve-cli', session: 'cli-serve', team: handle, capabilities: { harness: 'script', route: true, async: true }, expiresAt: Date.now() + 172800000 }, privateKey))
       expect((await post(aUrl, '/__dsh_a2a/cli-deposit', { action: 'publish', card })).ok).toBe(true)
       // Links: A puts the CLI and B's session in one canvas; B links the CLI and pins A as its home.
       await post(aUrl, '/__dsh_a2a/canvas', { action: 'add-member', name: 'ops', id: handle })

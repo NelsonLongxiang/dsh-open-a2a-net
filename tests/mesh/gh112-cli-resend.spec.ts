@@ -27,7 +27,7 @@ afterEach(() => { vi.unstubAllGlobals() })
 
 function runCli(args: string[], env: Record<string, string>): Promise<{ code: number; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
-    const child = spawn(process.execPath, [CLI, ...args], { env: { PATH: process.env.PATH ?? '', ...env } })
+    const child = spawn(process.execPath, [CLI, ...args], { env: { PATH: process.env.PATH ?? '', A2A_HARNESS: 'script', ...env } })
     let stdout = ''
     let stderr = ''
     child.stdout.on('data', (c) => { stdout += String(c) })
@@ -70,7 +70,7 @@ describe('gh#112 CLI resend through a lost reply (end-to-end)', () => {
       const env = { HOME, A2A_CLI_HOME: HOME, A2A_HOME: proxy.url, A2A_RETRY_BASE_MS: '10' }
       expect((await runCli(['init', 'ops-cli', '--uuid', 'a1b2c3d4e5f60718'], env)).code).toBe(0)
       const id = JSON.parse(readFileSync(join(HOME, 'cli.json'), 'utf8')) as { privateKeyPem: string }
-      const card = signCard({ name: 'ops-cli', session: 'cli-ops-cli', team: HANDLE, capabilities: { route: true, async: true }, expiresAt: Date.now() + 172_800_000 }, createPrivateKey(id.privateKeyPem))
+      const card = signCard({ name: 'ops-cli', session: 'cli-ops-cli', team: HANDLE, capabilities: { harness: 'script', route: true, async: true }, expiresAt: Date.now() + 172_800_000 }, createPrivateKey(id.privateKeyPem))
       const dep = await globalThis.fetch(`${a.baseUrl}/__dsh_a2a/cli-deposit`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'publish', card: JSON.stringify(card) }),
       }).then(async r => await r.json() as { ok: boolean })
@@ -111,7 +111,7 @@ describe('gh#112 CLI resend through a lost reply (end-to-end)', () => {
       const env = { HOME, A2A_CLI_HOME: HOME, A2A_HOME: proxy.url, A2A_RETRY_BASE_MS: '10' }
       expect((await runCli(['init', 'ops-cli', '--uuid', 'a1b2c3d4e5f60718'], env)).code).toBe(0)
       const id = JSON.parse(readFileSync(join(HOME, 'cli.json'), 'utf8')) as { privateKeyPem: string }
-      const card = signCard({ name: 'ops-cli', session: 'cli-ops-cli', team: HANDLE, capabilities: { route: true, async: true }, expiresAt: Date.now() + 172_800_000 }, createPrivateKey(id.privateKeyPem))
+      const card = signCard({ name: 'ops-cli', session: 'cli-ops-cli', team: HANDLE, capabilities: { harness: 'script', route: true, async: true }, expiresAt: Date.now() + 172_800_000 }, createPrivateKey(id.privateKeyPem))
       await globalThis.fetch(`${a.baseUrl}/__dsh_a2a/cli-deposit`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'publish', card: JSON.stringify(card) }),
       })

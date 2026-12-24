@@ -31,7 +31,7 @@ afterEach(() => { vi.unstubAllGlobals() })
 
 function runCli(args: string[], env: Record<string, string>): Promise<{ code: number; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
-    const child = spawn(process.execPath, [CLI, ...args], { env: { PATH: process.env.PATH ?? '', ...env } })
+    const child = spawn(process.execPath, [CLI, ...args], { env: { PATH: process.env.PATH ?? '', A2A_HARNESS: 'script', ...env } })
     let stdout = ''
     let stderr = ''
     child.stdout.on('data', (c) => { stdout += String(c) })
@@ -70,7 +70,7 @@ async function cliOn(n: MeshNode, uuid: string): Promise<{ env: (home: string) =
   const HOME = mkdtempSync(join(tmpdir(), 'a2a-bound-'))
   expect((await runCli(['init', 'ops-cli', '--uuid', uuid], { HOME, A2A_CLI_HOME: HOME })).code).toBe(0)
   const id = JSON.parse(readFileSync(join(HOME, 'cli.json'), 'utf8')) as { privateKeyPem: string }
-  const card = signCard({ name: 'ops-cli', session: 'cli-ops-cli', team: `ops-cli/${uuid}`, capabilities: { route: true, async: true }, expiresAt: Date.now() + 172_800_000 }, createPrivateKey(id.privateKeyPem))
+  const card = signCard({ name: 'ops-cli', session: 'cli-ops-cli', team: `ops-cli/${uuid}`, capabilities: { harness: 'script', route: true, async: true }, expiresAt: Date.now() + 172_800_000 }, createPrivateKey(id.privateKeyPem))
   expect((await post(`${n.baseUrl}/__dsh_a2a/cli-deposit`, { action: 'publish', card: JSON.stringify(card) })).ok).toBe(true)
   return { env: home => ({ HOME, A2A_CLI_HOME: HOME, A2A_HOME: home, A2A_RETRY_BASE_MS: '10' }) }
 }

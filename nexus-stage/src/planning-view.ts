@@ -1264,7 +1264,7 @@ export function createPlanningView(deps: PlanningDeps): PlanningView {
         model.upsertNode({
           id, x: pos.x, y: pos.y,
           label: row.team, team: row.team, name: row.name !== undefined && row.name !== '' ? row.name : row.team,
-          remoteHandle: row.memberRef ?? row.team,
+          remoteHandle: row.memberRef ?? row.team, harness: row.harness,
           live: true, remote: true, memberships: [],
         })
       }

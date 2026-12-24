@@ -51,7 +51,7 @@ async function setupHosts() {
   const b = await bootNode({ name: 'B', session: 'refuse57-target', team: 'beta', agentId: memberSessionId, port: portB, peers: [a.baseUrl], silent: true, ...common })
   const cliHome = mkdtempSync(join(tmpdir(), 'gh57-refuse-'))
   writeFileSync(join(cliHome, 'cli.json'), JSON.stringify({ name: 'refuse57-cli', uuid: '8877665544332211', handle: cliHandle, home: a.baseUrl, privateKeyPem: cliKey.export({ type: 'pkcs8', format: 'pem' }) }), { mode: 0o600 })
-  const card = JSON.stringify(signCard({ name: 'refuse57-cli', session: 'cli-refuse57', team: cliHandle, capabilities: { route: true, async: true }, expiresAt: Date.now() + 172_800_000 }, cliKey))
+  const card = JSON.stringify(signCard({ name: 'refuse57-cli', session: 'cli-refuse57', team: cliHandle, capabilities: { harness: 'script', route: true, async: true }, expiresAt: Date.now() + 172_800_000 }, cliKey))
   expect((await post(a, '/__dsh_a2a/cli-deposit', { action: 'publish', card })).ok).toBe(true)
   await post(b, '/__dsh_a2a/join', { id: memberSessionId })
   await post(b, '/__dsh_a2a/canvas', { action: 'add-member', name: 'ops', id: memberSessionId })

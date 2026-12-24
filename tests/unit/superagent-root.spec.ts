@@ -252,6 +252,6 @@ describe('the root identity\'s declarations (S5)', () => {
     a2a.syncDeclarations()
     expect(a2a.context.state.get(KV.renewedAt)).toBe(0)
     await a2a.context.commands.run('a2a-net', ['publish'])
-    expect(envs.at(-1)?.A2A_DECLARE).toBe('progressReceipts,directedSeats')
+    expect(envs.at(-1)).toMatchObject({ A2A_DECLARE: 'progressReceipts,directedSeats', A2A_HARNESS: 'dsh' })
   })
 })

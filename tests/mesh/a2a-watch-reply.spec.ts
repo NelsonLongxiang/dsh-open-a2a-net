@@ -60,7 +60,7 @@ function cliHome(node: MeshNode, id: Id): string {
 }
 const control = async (node: MeshNode, body: unknown) => await (await postJson(node.baseUrl, '/__dsh_a2a/cli-deposit', body)).json() as Record<string, unknown>
 const deposit = async (node: MeshNode, id: Id) => {
-  const card = signCard({ name: id.name, session: `cli-${id.name}`, team: handleOf(id), capabilities: { route: true, async: true }, expiresAt: Date.now() + 172_800_000 }, id.key)
+  const card = signCard({ name: id.name, session: `cli-${id.name}`, team: handleOf(id), capabilities: { harness: 'script', route: true, async: true }, expiresAt: Date.now() + 172_800_000 }, id.key)
   expect((await control(node, { action: 'publish', card: JSON.stringify(card) })).ok).toBe(true)
 }
 const mail = async (node: MeshNode, id: Id) => (await control(node, signedCliDepositAction(id.key, 'inbox', handleOf(id))) as { mail: Array<Record<string, unknown>> }).mail

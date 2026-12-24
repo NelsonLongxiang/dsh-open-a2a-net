@@ -122,7 +122,8 @@ export interface MeshNode {
 export function cliEnv(home: string, extra: Record<string, string> = {}): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {}
   for (const [name, value] of Object.entries(process.env)) if (!name.startsWith('A2A_')) env[name] = value
-  return { ...env, ...extra, A2A_CLI_HOME: home }
+  // Every identity names its harness; what the run of the tests itself was started from is not to count.
+  return { ...env, A2A_HARNESS: 'script', ...extra, A2A_CLI_HOME: home }
 }
 
 export function tmpHome(): string {

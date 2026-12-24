@@ -257,7 +257,7 @@ describe('a2a-net doctor on a real host', () => {
         name: handle.split('/')[0]!,
         session: `cli-${handle}`,
         team: handle,
-        capabilities: { route: true, async: true },
+        capabilities: { harness: 'script', route: true, async: true },
         expiresAt: Date.now() + 172_800_000,
       }, key))
       const out = await (await postJson(baseUrl, '/__dsh_a2a/cli-deposit', { action: 'publish', card })).json() as { ok?: boolean }
@@ -395,7 +395,7 @@ describe('a2a-net doctor on a real host', () => {
     try {
       const key = generateKeyPairSync('ed25519').privateKey
       const handle = 's3-oldpeer/abcdef0123456789'
-      const card = JSON.stringify(signCard({ name: 's3-oldpeer', session: 'cli-old', team: handle, capabilities: { route: true, async: true }, expiresAt: Date.now() + 172_800_000 }, key))
+      const card = JSON.stringify(signCard({ name: 's3-oldpeer', session: 'cli-old', team: handle, capabilities: { harness: 'script', route: true, async: true }, expiresAt: Date.now() + 172_800_000 }, key))
       expect(((await (await postJson(a.baseUrl, '/__dsh_a2a/cli-deposit', { action: 'publish', card })).json()) as { ok?: boolean }).ok).toBe(true)
 
       const jsonRes = await cli(['doctor', '--home', a.baseUrl, '--peer', oldPeerUrl, '--json'])

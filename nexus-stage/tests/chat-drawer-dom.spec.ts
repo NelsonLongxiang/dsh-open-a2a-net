@@ -43,6 +43,20 @@ function send(root: Element, message: string): void {
 }
 
 describe('chat drawer (wb-chat)', () => {
+  it('a command-line client keeps its conversation to itself: its log is not asked for, and it can be written to', () => {
+    const remoteSessionLog = vi.fn(async () => ({ ok: true, messages: [] }))
+    const { d, dispatchQuick } = drawer({ remoteSessionLog })
+    d.update(baseState)
+    d.open({ kind: 'remote', team: 'seat/0123456789abcdef', title: 'seat', sub: 'seat/0123456789abcdef' })
+    expect(remoteSessionLog).not.toHaveBeenCalled()
+    expect(d.root.textContent).toContain('命令行客户端 —— 它的对话记录在它自己那里')
+    expect(d.root.querySelector('.is-error')).toBeNull()
+    send(d.root, '到哪一步了')
+    expect(dispatchQuick).toHaveBeenCalledWith('seat/0123456789abcdef', '到哪一步了')
+    d.open({ kind: 'remote', team: 'peer/01234567', title: '远端会话', sub: 'peer/01234567' })
+    expect(remoteSessionLog).toHaveBeenCalledWith({ team: 'peer/01234567' })
+  })
+
   it('shows the conversation by default as bubbles, keeping line breaks, text only', async () => {
     const { d } = drawer({ sessionLog: vi.fn(async () => ({ ok: true, messages: [
       { role: 'user', text: '<img src=x onerror=alert(1)>' },

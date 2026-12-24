@@ -45,7 +45,7 @@ async function setup(forwardDirect = true) {
   const home = mkdtempSync(join(tmpdir(), 'owing-cli-'))
   writeFileSync(join(home, 'cli.json'), JSON.stringify({ name: 'owing-cli', uuid: 'a1b2c3d4e5f60911', handle, home: a.baseUrl, privateKeyPem: privateKey.export({ type: 'pkcs8', format: 'pem' }) }), { mode: 0o600 })
   // The identity owes receipts: a delivery to it books an inbound row on A until its own receipt settles it.
-  const card = JSON.stringify(signCard({ name: 'owing-cli', session: 'cli-owing', team: handle, capabilities: { route: true, async: true, owes: true }, expiresAt: Date.now() + 172_800_000 }, privateKey))
+  const card = JSON.stringify(signCard({ name: 'owing-cli', session: 'cli-owing', team: handle, capabilities: { harness: 'script', route: true, async: true, owes: true }, expiresAt: Date.now() + 172_800_000 }, privateKey))
   expect((await post(a, '/__dsh_a2a/cli-deposit', { action: 'publish', card })).ok).toBe(true)
   await post(b, '/__dsh_a2a/join', { id: targetId })
   for (const id of [handle, targetHandle]) await post(a, '/__dsh_a2a/canvas', { action: 'add-member', name: 'ops', id })

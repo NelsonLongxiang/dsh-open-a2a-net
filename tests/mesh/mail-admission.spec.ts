@@ -28,7 +28,7 @@ const SESSION_LABEL = 'dsh/01234567'
 
 const control = async (node: MeshNode, body: unknown) => await (await postJson(node.baseUrl, '/__dsh_a2a/cli-deposit', body)).json() as Record<string, unknown>
 const deposit = async (node: MeshNode, id: Id) => {
-  const card = signCard({ name: id.name, session: `cli-${id.name}`, team: handleOf(id), capabilities: { route: true, async: true }, expiresAt: Date.now() + 172_800_000 }, id.key)
+  const card = signCard({ name: id.name, session: `cli-${id.name}`, team: handleOf(id), capabilities: { harness: 'script', route: true, async: true }, expiresAt: Date.now() + 172_800_000 }, id.key)
   expect((await control(node, { action: 'publish', card: JSON.stringify(card) })).ok).toBe(true)
 }
 const send = async (node: MeshNode, from: Id, team: string, taskId: string) => {

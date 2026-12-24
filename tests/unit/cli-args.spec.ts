@@ -8,7 +8,7 @@
 import { mkdtempSync } from '../temp-dirs.ts'
 import { spawn } from 'node:child_process'
 import { createPrivateKey, createPublicKey, verify as edVerify } from 'node:crypto'
-import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer, type IncomingHttpHeaders, type Server } from 'node:http'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -24,7 +24,7 @@ interface Run { code: number; stdout: string; stderr: string }
 
 function runCli(args: string[], env: Record<string, string> = {}, cli = CLI, input?: string): Promise<Run> {
   return new Promise((resolve) => {
-    const child = spawn(process.execPath, [cli, ...args], { env: { PATH: process.env.PATH ?? '', ...env } })
+    const child = spawn(process.execPath, [cli, ...args], { env: { PATH: process.env.PATH ?? '', A2A_HARNESS: 'script', ...env } })
     if (input !== undefined) child.stdin.end(input)
     let stdout = ''
     let stderr = ''
@@ -476,8 +476,7 @@ describe('a2a-net CLI: read commands and errors', () => {
 
   it('without the built lib/, publish says to build instead of crashing; other commands still load', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'a2a-cli-nolib-'))
-    mkdirSync(join(dir, 'cli'))
-    copyFileSync(CLI, join(dir, 'cli', 'a2a.mjs'))
+    cpSync(join(CLI, '..'), join(dir, 'cli'), { recursive: true })
     const HOME = tmpHomeDir()
     const cli = join(dir, 'cli', 'a2a.mjs')
     expect((await runCli(['init', 'scout'], { HOME, A2A_CLI_HOME: HOME }, cli)).code).toBe(0)

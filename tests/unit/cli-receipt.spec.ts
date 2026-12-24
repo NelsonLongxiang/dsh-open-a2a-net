@@ -22,7 +22,7 @@ const SCOUT = 'scout/0123456789abcdef'
 interface Run { code: number; stdout: string; stderr: string }
 function runCli(args: string[], env: Record<string, string>): Promise<Run> {
   return new Promise((resolve) => {
-    const child = spawn(process.execPath, [CLI, ...args], { env: { PATH: process.env.PATH ?? '', ...env } })
+    const child = spawn(process.execPath, [CLI, ...args], { env: { PATH: process.env.PATH ?? '', A2A_HARNESS: 'script', ...env } })
     let stdout = '', stderr = ''
     child.stdout.on('data', (c) => { stdout += String(c) })
     child.stderr.on('data', (c) => { stderr += String(c) })

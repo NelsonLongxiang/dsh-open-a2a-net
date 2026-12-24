@@ -45,7 +45,7 @@ describe('superagent p1: inbox --after (real host)', () => {
       // The flood guard admits 16 fresh tasks per sender per minute, so the overflow below is spread over
       // several deposited senders (15 each); every one of them mails the reader's handle.
       const deposit = async (name: string, handle: string, key: typeof privateKey) => {
-        const card = signCard({ name, session: `cli-${name}`, team: handle, capabilities: { route: true, async: true }, expiresAt: Date.now() + 172_800_000 }, key)
+        const card = signCard({ name, session: `cli-${name}`, team: handle, capabilities: { harness: 'script', route: true, async: true }, expiresAt: Date.now() + 172_800_000 }, key)
         const dep = await fetch(`${a.baseUrl}/__dsh_a2a/cli-deposit`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'publish', card: JSON.stringify(card) }) }).then(r => r.json() as Promise<{ ok?: boolean }>)
         expect(dep.ok).toBe(true)
       }

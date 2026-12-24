@@ -7,6 +7,7 @@
  * @module @nelsonlongxiang/dsh-open-a2a-net/card
  */
 
+import { harnessId } from './harness.ts'
 import { parseDisplayLabel } from './owner-settings.ts'
 import { createPublicKey, sign as edSign, verify as edVerify, type KeyObject } from 'node:crypto'
 import type { A2aPeerCard, A2aSessionTeamInfo, ZoneRecord } from './types.ts'
@@ -135,6 +136,7 @@ function sessionTeams(wire: WireCard): readonly A2aSessionTeamInfo[] | undefined
       name: team.name,
       description: team.description ?? '',
       ...(team.offline !== undefined ? { offline: team.offline } : {}),
+      ...(harnessId(team.harness) !== undefined ? { harness: team.harness } : {}),
       ...(typeof team.workspace === 'string' && team.workspace !== '' ? { workspace: team.workspace } : {}),
     })
   }

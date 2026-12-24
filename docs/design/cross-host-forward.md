@@ -196,7 +196,7 @@ F1 不依赖 F2，可以先合入。F2 依赖 #218。F3 依赖 F1 和 F2。
 
 ### 原 home 不可达时，用独立 CLI 户口发送新任务
 
-提前在备用宿主建立专用 CLI 户口。为它分配独立的 `A2A_CLI_HOME`，在该 CLI 配置下执行 `a2a-net init <备用名> --home <备用 URL>` 和 `a2a-net publish --home <备用 URL>`。为备用宿主选配它自己的 API key 和 pocket token（如需），并单独维护 4 小时登记期限。按 [E1 前检](#e1-现场验收清单按需执行) 为备用 CLI 句柄及其 home 配好两端作用域与准入。
+提前在备用宿主建立专用 CLI 户口。为它分配独立的 `A2A_CLI_HOME`，在该 CLI 配置下执行 `a2a-net init <备用名> --harness <标识> --home <备用 URL>` 和 `a2a-net publish --home <备用 URL>`。为备用宿主选配它自己的 API key 和 pocket token（如需），并单独维护 4 小时登记期限。按 [E1 前检](#e1-现场验收清单按需执行) 为备用 CLI 句柄及其 home 配好两端作用域与准入。
 
 1. 主 home 失联后，人工选择备用 CLI 配置，同时指定备用 `A2A_CLI_HOME` 和 `--home`。日常可用只读巡检 `a2a-net whoami --standby <备用目录>[,<备用目录>…] [--warn-minutes 30] [--require-standby] [--check-team <目标队>] --json`（或配置逗号分隔的 `A2A_CLI_STANDBY_HOMES`）提前发现即将过期、离线、需鉴权或不可达的主/备户口；默认模式不读取其他目录私钥，也不向不同源备用宿主透传主进程的 `A2A_KEY` / `A2A_POCKET_TOKEN`。若备用 home 也不可达，停止发送，记录报错中的宿主地址，联系宿主运维恢复访问，再运行 `whoami`。
 2. 对**新的任务**使用新任务号，执行 `a2a-net route <远端队> --home <备用 URL> --sync --task <新任务号> <消息>`。回执在备用 CLI 配置下用 `a2a-net inbox --home <备用 URL> --task <新任务号> --json` 查收。对账使用备用宿主的转发行。

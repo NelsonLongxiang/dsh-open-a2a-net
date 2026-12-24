@@ -54,7 +54,7 @@ async function canvasPair(mode: 'observe' | 'enforce', extraA: Record<string, un
 async function depositCli(A: MeshNode, handle: string) {
   const key = generateKeyPairSync('ed25519').privateKey
   const name = handle.split('/')[0]!
-  const card = signCard({ name, session: `cli-${name}`, team: handle, capabilities: { route: true, async: true }, expiresAt: Date.now() + 172_800_000 }, key)
+  const card = signCard({ name, session: `cli-${name}`, team: handle, capabilities: { harness: 'script', route: true, async: true }, expiresAt: Date.now() + 172_800_000 }, key)
   expect((await (await postJson(A.baseUrl, '/__dsh_a2a/cli-deposit', { action: 'publish', card: JSON.stringify(card) })).json() as never).ok).toBe(true)
   // The claim URL may name ANY origin (cliDepositClaim reads only the /a2a/cli/<handle> path).
   const envelope = (origin: string): Record<string, string> => { const url = `${origin}/a2a/cli/${encodeURIComponent(handle)}`; const ts = Date.now(); return { 'X-A2A-Caller': name, 'X-A2A-Caller-Url': url, 'X-A2A-Caller-Ts': String(ts), 'X-A2A-Caller-Sig': edSign(undefined, Buffer.from(JSON.stringify([name, url, ts])), key).toString('base64') } }

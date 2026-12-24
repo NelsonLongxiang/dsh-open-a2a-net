@@ -1083,6 +1083,8 @@ export function apply(ctx: Context, bootConfig: Config): void {
    * exists (loopback-only deployments).
    */
   const lanIp = selectLanIPv4(networkInterfaces())
+  /** The harness the sessions here run in. A standalone node (`a2a-net serve`) has no sessions and no harness. */
+  const ownHarness = (): string => ctx.get('agents') === undefined ? 'a2a-net' : 'dsh'
 
   // Canvas teams: user-composed multi-member routing groups. A session node
   // may sit in many teams; routing to <team>/canvas/<name> resolves the
@@ -2615,7 +2617,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     // staying well inside a peer restart\x27s noticeability. Single-flight: a
     // refresh already in flight serves every poll that arrives before it
     // settles — no stacked sweeps.
-    let remoteRowsCache: { at: number; rows: { memberRef?: string; team: string; name: string; origin?: string; via?: string; workspace?: string; legacy?: boolean; unreachable?: boolean; teams?: readonly string[] }[] } | undefined
+    let remoteRowsCache: { at: number; rows: { memberRef?: string; team: string; name: string; origin?: string; via?: string; workspace?: string; harness?: string; legacy?: boolean; unreachable?: boolean; teams?: readonly string[] }[] } | undefined
     let remoteRowsInFlight: Promise<void> | undefined
     const refreshRemoteRows = (): void => {
       const now = Date.now()
@@ -2627,7 +2629,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
             at: now,
             rows: all
               .filter(row => row.local !== true)
-              .map(row => ({ team: row.team, name: row.name, ...(row.memberRef !== undefined ? {memberRef:row.memberRef} : {}), ...(row.origin !== undefined ? { origin: row.origin } : {}), ...(row.via !== undefined ? { via: row.via } : {}), ...(row.workspace !== undefined ? { workspace: row.workspace } : {}), ...(row.legacy === true ? { legacy: true } : {}), ...(row.unreachable === true ? { unreachable: true } : {}) })),
+              .map(row => ({ team: row.team, name: row.name, ...(row.memberRef !== undefined ? {memberRef:row.memberRef} : {}), ...(row.origin !== undefined ? { origin: row.origin } : {}), ...(row.via !== undefined ? { via: row.via } : {}), ...(row.workspace !== undefined ? { workspace: row.workspace } : {}), harness: row.harness, ...(row.legacy === true ? { legacy: true } : {}), ...(row.unreachable === true ? { unreachable: true } : {}) })),
           }
         })
         .catch(() => {})
@@ -2917,7 +2919,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
         // requester (the workbench market) writes one only to a host that declares it — the same names a requester declares.
         // relayHop, relayPair, relayCheck (#1477): this host takes business, a pairing proposal and a link check through a
         // relay; a relay forwards each only to a host that declares it (docs/design/1477-relay-first-contact.md §2).
-        capabilities: { route: true, async: true, roster: true, canvasMemberProvenance: true, sourcedFollowup: true, queuedTaskCancellation: true, taskHandoff: true, relayHop: true, relayPair: true, relayCheck: true, ...NET_CAPABILITY_BITS, ...(config.superagent === true ? { directedSeats: true, reworkReturns: true } : {}) },
+        capabilities: { harness: ownHarness(), route: true, async: true, roster: true, canvasMemberProvenance: true, sourcedFollowup: true, queuedTaskCancellation: true, taskHandoff: true, relayHop: true, relayPair: true, relayCheck: true, ...NET_CAPABILITY_BITS, ...(config.superagent === true ? { directedSeats: true, reworkReturns: true } : {}) },
         expiresAt: Date.now() + config.cardTtlMs,
         ...(records.length > 0 ? { records: [...records] } : {}),
       })
@@ -3016,7 +3018,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
             // deposit stays as an OFFLINE row (tombstone) so the board keeps
             // the member card grayed-but-present and canvas refs never
             // dangle silently; re-publish (same handle) un-tombstones.
-            ...cliDeposits.directoryRows().map(row => exposureRow(row.team, { name: row.name, description: row.description, offline: row.offline })),
+            ...cliDeposits.directoryRows().map(row => exposureRow(row.team, { name: row.name, description: row.description, offline: row.offline, harness: row.harness })),
           ]
           const body = JSON.stringify({
             ...currentCard,
@@ -5975,7 +5977,8 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
   /**
    * The directory's listing: this host's own teams lead (the loopback
    * candidates a2a_route dials first) — the process team, then every joined
-   * session, a live one with its title and activity facts; then every tracked
+   * session, a live one with its title and activity facts, then the clients
+   * registered here; then every tracked
    * peer card's own team plus its joined session teams. Delegated names are
    * not listed — only names a tracked zone publishes directly appear;
    * delegations resolve at route time (a resolvable delegation always
@@ -5992,15 +5995,17 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
   async function listDirectoryTeams(expand: boolean, includeCanvas = false): Promise<DirectoryTeamRow[]> {
     const localOrigin = lanIp === '' ? `${session} [this host]` : `${session} [this host, ${lanIp}]`
     const teams: DirectoryTeamRow[] = [
-      { team: config.team, session, name: config.agentName, description: '', local: true, origin: localOrigin },
+      { team: config.team, session, name: config.agentName, description: '', local: true, origin: localOrigin, harness: ownHarness() },
       ...[...sessionNodes.values()].map(agent => ({
         team: sessionTeamOf(agent),
         session,
         ...nodeMetadataOf(agent),
         local: true,
         origin: localOrigin,
+        harness: ownHarness(),
       })),
-      ...unloadedRows().map(row => ({ ...row, session, local: true, origin: localOrigin })),
+      ...unloadedRows().map(row => ({ ...row, session, local: true, origin: localOrigin, harness: ownHarness() })),
+      ...cliDeposits.directoryRows().filter(row => !row.offline).map(({ team, name, description, harness }) => ({ team, session, name, description, local: true, origin: localOrigin, harness })),
       // Canvas teams: user-composed multi-member rows. Member count and live
       // count are the facts a caller needs before routing — resolution picks
       // the first live member at route time.

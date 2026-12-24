@@ -17,6 +17,7 @@
 import { createPublicKey, randomUUID, verify } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { verifyCard } from './card.ts'
+import { harnessOf } from './harness.ts'
 import { writeTaskLedger } from './task-ledger-persistence.ts'
 import {parseReceiptMailbox,receiptMailboxHash,RECEIPT_MAILBOX_CAP,RECEIPT_MAILBOX_RETENTION_MS,type ReceiptMailboxCommit} from './receipt-mailbox.ts'
 import type { ReceiptDisposition } from './receipt.ts'
@@ -212,6 +213,9 @@ function sanitizeMail(m: CliMail): CliMail {
     ...(typeof settlementReason === 'string' && settlementReason !== '' ? { settlement_reason: settlementReason.slice(0, SETTLEMENT_REASON_MAX) } : {}),
   }
 }
+
+/** The harness a deposited card names; undefined when it names none. */
+const harnessIn = (cardJson: string): string | undefined => { try { return harnessOf(JSON.parse(cardJson) as { capabilities?: unknown } | null) } catch { return undefined } }
 
 /** The public key a stored card was published with ('' when it does not parse: never equal to a verified key, so fail-closed). */
 const publicKeyOf = (cardJson: string): string => {
@@ -483,7 +487,7 @@ export class CliDepositStore {
    * offline member cards grayed but PRESENT, so a canvas ref to an expired
    * CLI never dangles silently. Re-publish un-tombstones (same handle).
    */
-  directoryRows(): Array<{ team: string; name: string; description: string; offline: boolean }> {
+  directoryRows(): Array<{ team: string; name: string; description: string; offline: boolean; harness?: string }> {
     this.sweep()
     const rows = [...this.deposits.values()]
       .map(row => row.expiresAt <= this.now()
@@ -496,6 +500,7 @@ export class CliDepositStore {
         ? 'cli — offline (deposit expired; re-publish to return)'
         : 'cli — deposited identity (no wake; mailbox)',
       offline: row.expiredAt !== undefined,
+      harness: harnessIn(row.cardJson),
     }))
   }
 
