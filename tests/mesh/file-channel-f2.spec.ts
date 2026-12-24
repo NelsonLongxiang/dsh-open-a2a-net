@@ -11,7 +11,7 @@ import { createHash } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { bootNode, tmpHome, type MeshNode } from './harness.ts'
+import { bootNode, reservePort, tmpHome, type MeshNode } from './harness.ts'
 import { formatFileRef } from '../../src/blob-store.ts'
 
 const sha = (b: string): string => createHash('sha256').update(b).digest('hex')
@@ -26,8 +26,9 @@ const stage = async (a: MeshNode, text: string, to: string, name: string): Promi
   await (await globalThis.fetch(`${a.baseUrl}/__dsh_a2a/blob?to=${encodeURIComponent(to)}&name=${encodeURIComponent(name)}`, { method: 'POST', body: text })).json() as Record<string, any>
 
 async function pair(bExtra: Record<string, unknown> = {}): Promise<{ a: MeshNode; b: MeshNode; ws: string; fetchFile: (ref: string) => Promise<Record<string, any>>; dispose: () => Promise<void> }> {
-  const a = await bootNode({ name: 'A', session: 'mesh-f2-a', team: 'aa', announce: true, sessionNodes: true, home: tmpHome() })
-  const b = await bootNode({ name: 'B', session: 'mesh-f2-b', team: 'bb', announce: true, sessionNodes: true, home: tmpHome(), ...bExtra })
+  const port = await reservePort()
+  const a = await bootNode({ name: 'A', session: 'mesh-f2-a', team: 'aa', announce: true, sessionNodes: true, home: tmpHome(), peers: [`http://127.0.0.1:${String(port)}`] })
+  const b = await bootNode({ name: 'B', session: 'mesh-f2-b', team: 'bb', announce: true, sessionNodes: true, home: tmpHome(), port, ...bExtra })
   const ws = mkdtempSync(join(tmpdir(), 'f2-ws-'))
   const agent = b.agents.agent as unknown as { id: unknown; session: { header?: { cwd: string } } }
   agent.session.header = { cwd: ws }

@@ -171,6 +171,13 @@ export interface Config {
    */
   readonly originClaimUrl: string
   /**
+   * A port of A2A's own for other hosts and command-line clients, so that a login in front of DSH need not turn them away
+   * (src/peer-door.ts). 0, the default, opens none.
+   */
+  readonly peerPort: number
+  /** The interface `peerPort` opens on. */
+  readonly peerHost: string
+  /**
    * #787: per-peer OriginClaim callerUrl map. Keys are a target peer's
    * exact origin or exact mounted card URL; values are the local card URL
    * this host declares to that peer. Empty keeps the global originClaimUrl /
@@ -445,6 +452,9 @@ export const Config: s<Config> = s.object({
   linkKeys: s.dict(s.string()).default({}),
   /** OriginClaim callerUrl override for pocket-tunneled hosts; '' = auto. */
   originClaimUrl: s.string().default(''),
+  /** A port of A2A's own beside the host's web server; 0 = none. */
+  peerPort: s.number().step(1).min(0).max(65_535).default(0),
+  peerHost: s.string().default('0.0.0.0'),
   /** #787: target peer → local claim URL; ''/absent keeps the global callerUrl. */
   originClaimByPeer: s.dict(s.string()).default({}),
 

@@ -117,7 +117,8 @@ export function registerNodeOpsFace(server: WebServer, d: NodeOpsFaceDeps): void
       const proof = browserOwnerProof(connection, req)
       if (!proof.ok) { send(proof.status, { ...proof, next: nodeOpsRefusalNext(String(proof.code)) }); return }
       const who = req.headers[OWNER_DELEGATE_HEADER] !== undefined ? 'delegate' : 'owner'
-      const port = req.socket.localPort ?? 0
+      // Not where the request came in: at the own port for other hosts (src/peer-door.ts) there is no restart route.
+      const port = server.port ?? req.socket.localPort ?? 0
       d.readJsonBody(req, res, (body) => {
         const f = body as Record<string, unknown>
         const thenRestart = async (out: Record<string, unknown>): Promise<void> => {

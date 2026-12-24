@@ -16,7 +16,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import {FollowupAcceptanceUnknown,ACCEPTANCE_UNKNOWN_NOTE,ACCEPTANCE_INSERTED_NOTE} from '../followup-admission.ts'
 import type WebServer from '@deepseek-ai/dsh-host-webserver'
 import type { A2aPeerCard, A2aRouteResult } from '../types.ts'
-import type { ForwardRequest } from '../direct-forward.ts'
+import { answersOurs, type ForwardRequest } from '../direct-forward.ts'
 import { CanvasStore, isRemoteMemberRef, validRemoteMemberRef } from '../canvas-store.ts'
 import { homeCanvasTeam } from '../canvas-id.ts'
 import { splitQualifiedMember } from '../canvas-member.ts'
@@ -35,7 +35,7 @@ import { archivedBySameReceipt } from '../task-ledger-rows.ts'
 import { buildAuthorization, claimCovers, nextOf, refusalOf, type Admission, type AuthProof, type RemoteCliProof, type SettlementRefusal, type Settler } from '../task-auth.ts'
 import { AdmittedBookkeepingError, ADMITTED_BOOKKEEPING_NOTE } from '../admitted-bookkeeping.ts'
 import { capacityRefusalOf, capacityRefusalNote, type CapacityRefusal } from '../task-delivery-capacity.ts'
-import { isRootOriginUrl, type OriginClaimVerdict } from '../origin-claim.ts'
+import { isRootOriginUrl, unknownHostText, type OriginClaimVerdict } from '../origin-claim.ts'
 import { hasOriginClaimFields, completeInboundVerification, verifiedInboundAdmission, WIRE_ERROR_INBOUND_VERIFICATION } from '../inbound-verification.ts'
 import type { RelayGrantScope } from '../relay-grants.ts'
 import { carriesRelayHeader } from '../relay-hop.ts'
@@ -61,7 +61,7 @@ export type WireRefusalKey =
   | 'superagent-team' | 'canvas-create' | 'canvas-reserved' | 'canvas-member' | 'home-pin' | 'member-refused'
   | 'canvas-name' | 'canvas-op' | 'internal' | 'log-method' | 'unauthorized' | 'caller' | 'log-id'
   | 'session-unavailable' | 'team-message' | 'task-id' | 'recovery-consent' | 'recovery-fence' | 'router'
-  | 'acceptance-unknown' | 'cancel' | 'handoff'
+  | 'acceptance-unknown' | 'cancel' | 'handoff' | 'unknown-host'
 
 export function wireFaceRefusalNext(key: WireRefusalKey | (string & {})): string {
   switch (key) {
@@ -93,6 +93,7 @@ export function wireFaceRefusalNext(key: WireRefusalKey | (string & {})): string
     case 'acceptance-unknown': return 'do not resend yet; POST /a2a/query with task_id and fingerprint to learn whether it was accepted'
     case 'cancel': return 'send the cancellation from the original caller with a body-bound signed envelope'
     case 'handoff': return 'send the cross-host handoff from the current active holder with a body-bound OriginClaim (wait: false) to a verified member of the same canvas'
+    case 'unknown-host': return 'ask this host\'s owner to list your host in its `peers`, or to pair the two hosts, then retry'
     default: return 'read error, fix the request it names, then retry'
   }
 }
@@ -184,6 +185,8 @@ export interface WireDeps {
   readonly teamReceiptBasis?: (taskId: string, caller: string, target: string, onBehalfOf: string | undefined, claim: Extract<OriginClaimResult, { ok: true }>) => string | undefined
   readonly receiptReplayAllowed:(message:string,caller:string,team:string,claim:Extract<OriginClaimResult,{ok:true}>)=>boolean
   readonly callerLinkedToThisHost: (caller: string, callerUrl: string, callerCard: A2aPeerCard | undefined) => boolean
+  /** Whether this host knows the host that signed: a signature that holds is no more than that. */
+  readonly knownHost: (req: IncomingMessage, claim: Extract<OriginClaimResult, { ok: true }>) => Promise<boolean>
   /** This host's own card URL (read when a request lands; set once the web server settles). */
   readonly ownCardUrl: string
   readonly recordActivity: (dir: 'in' | 'out', team: string, peer: string, ok: boolean) => void
@@ -316,6 +319,7 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
     verifyOriginClaim,
     remoteCliProof,
     callerLinkedToThisHost,
+    knownHost,
     recordActivity,
     peerKeyAdmits,
     a2aCallerRefusal,
@@ -535,6 +539,16 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
           return
         }
         d.bumpLegacyInbound(req, caller)
+      } else {
+        // What sessions said is for the hosts this one knows, each under its own signature for this very request.
+        const proven = logClaim.bound && claimCovers(caller, logClaim.caller)
+        if (!proven || !await knownHost(req, logClaim)) {
+          recordActivity('in', 'log', caller, false)
+          send(200, proven
+            ? { ok: false, error: unknownHostText(caller, logClaim.callerUrl), code: -32000, next: wireFaceRefusalNext('unknown-host') }
+            : { ok: false, error: `untrusted-origin: the envelope does not prove "${caller}" for this request: that zone has to sign it for an address the receiving host lists as its own (its owner adds one to \`originClaimAudiences\`)`, code: -32000, next: wireFaceRefusalNext('untrusted-origin') })
+          return
+        }
       }
       recordActivity('in', 'log', caller, true)
       if (id.includes('/') || id.includes('\\') || id.includes('..')) {
@@ -784,7 +798,7 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
           // like the control face — a configured key without this header
           // used to let anyone reachable steer sessions while the control
           // routes demanded the key, making it decorative for delivery.
-          // Empty-key deployments keep the documented open posture.
+          // Without a key the signature decides, and whether this host knows the one that signed (`knownHost`, below).
           // #317: a link key admits only its own verified, body-bound peer.
           // #1477 3b-3b-ii-a: a relay forwards no key. A request through a relay is decided by its relayed claim below,
           // as on a host without an apiKey: B's owner confirmed the grant, and A's and R's keys are pinned here.
@@ -873,6 +887,11 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
           }
           const cliProof = !narrow && (foreignCli||CLI_HANDLE_RE.test(caller)&&cliDeposits.get(caller)===undefined) && earlyClaim?.ok ? await remoteCliProof(caller, earlyClaim).catch(() => undefined) : undefined
           let admission:Admission = narrow?{ok:true,via:'peer-org',rule:'request-recovery',basis:[narrow.binding.requestId]}:foreignCli ? a2aCallerAdmission(caller, mailTeam, cliProof, earlyClaim?.ok ? earlyClaim.card.publicKey : undefined) : gate.admission
+          // The rules above judge a name. Under a host's signature it counts only from a host this one knows, or for its answer to
+          // work it was given here, which waits for nothing said in return; the receipts and the intake below bring a key of their own.
+          const stranger = admission.ok && earlyClaim.ok && earlyClaim.cli !== true
+            && !(noWait && answersOurs(taskLedger.find(parseReceipt(message)?.taskId ?? ''), team, earlyClaim)) && !await knownHost(req, earlyClaim)
+          if (stranger) admission = { ok: false, refusal: unknownHostText(caller, earlyClaim.ok ? earlyClaim.callerUrl : ''), next: wireFaceRefusalNext('unknown-host') }
           // #282 S3 (same team authorizes): a receipt for this host's own forward, to the CLI that sent it, from a
           // receiver frozen at birth on the selected peer's key — the owner's signed canvas is the return path.
           const echoed = !admission.ok && cliDeposits.get(team) !== undefined ? parseReceipt(message) : null
@@ -901,7 +920,7 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
           const callerRefusal = refusalOf(admission)
           if (callerRefusal !== undefined || !admission.ok) {
             recordActivity('in', team, caller === '' ? 'anonymous' : caller, false)
-            if (earlyClaim.ok && typeof earlyClaim.card.publicKey === 'string' && earlyClaim.card.publicKey !== '') {
+            if (!stranger && earlyClaim.ok && typeof earlyClaim.card.publicKey === 'string' && earlyClaim.card.publicKey !== '') {
               d.recordVerifiedUnadmitted?.({
                 caller,
                 callerOrigin: originOf(earlyClaim.callerUrl),

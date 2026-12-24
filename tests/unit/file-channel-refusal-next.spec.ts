@@ -140,7 +140,7 @@ function toolHarness(over: Partial<FileToolsDeps> = {}) {
 
 describe('#282 fileRefusalNext catalog', () => {
   const codes = [
-    'unauthorized', 'untrusted-origin', 'not-granted', 'rate-limited', 'gone',
+    'unauthorized', 'untrusted-origin', 'unknown-host', 'not-granted', 'rate-limited', 'gone',
     'too-large', 'full', 'not-found', 'bad-ref', 'no-workspace', 'isolated',
     'file-origin-unreachable', 'size-mismatch', 'digest-mismatch', 'unsafe-path',
     'unsafe-inbox', 'exists', 'not-file', 'bad-path', 'read-failed', 'write-failed',

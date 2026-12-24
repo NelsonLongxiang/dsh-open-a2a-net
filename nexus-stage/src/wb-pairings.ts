@@ -1,7 +1,8 @@
 /**
- * #933: the team tab's terminal-pairing banner. A terminal ran `a2a-net user pair` against this node; the owner checks the
- * code the terminal shows and allows or refuses it here. Allowing needs the owner's own browser login — the host judges
- * that, an owner delegate cannot. Every text from the host is shown as text.
+ * #933: the terminal-pairing banner, on the team tab, or on the hosts tab of a node without superagent. A terminal ran
+ * `a2a-net user pair` against this node; the owner checks the code the terminal shows and allows or refuses it here.
+ * Allowing needs the owner's own browser login — the host judges that, an owner delegate cannot. Every text from the host
+ * is shown as text.
  * @module
  */
 type Json = Record<string, unknown>
@@ -13,6 +14,8 @@ export interface PairingsDeps {
   list(): Promise<Json>
   /** POST /__dsh_a2a/owner-delegates with pair-approve or pair-deny: the host's answer, with the HTTP status. */
   act(body: Json): Promise<{ status: number; body: Json }>
+  /** What is shown changed: `waiting()` may say another number. */
+  onChange?(): void
 }
 
 export interface PairingsBanner {
@@ -110,6 +113,7 @@ export function createPairingsBanner(deps: PairingsDeps): PairingsBanner {
       line.setAttribute('aria-live', 'polite')
       list.append(line)
     }
+    deps.onChange?.()
   }
 
   async function answer(r: PairingRow, action: 'pair-approve' | 'pair-deny'): Promise<void> {

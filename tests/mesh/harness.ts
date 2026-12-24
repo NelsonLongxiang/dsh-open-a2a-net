@@ -421,10 +421,10 @@ export async function bootNode(options: MeshNodeOptions): Promise<MeshNode> {
 export const postJson = (url: string, path: string, body: unknown): Promise<Response> =>
   globalThis.fetch(`${url}${path}`, { method: 'POST', body: JSON.stringify(body) })
 
-/** Sign a `cli-deposit` `inbox` or `revoke` request body with the handle's Ed25519 private key. */
+/** Sign a `cli-deposit` `inbox`, `revoke` or `publish` request body with the handle's Ed25519 private key. */
 export function signedCliDepositAction(
   key: KeyObject,
-  action: 'inbox' | 'revoke',
+  action: 'inbox' | 'revoke' | 'publish',
   handle: string,
   extra: { readonly after_seq?: number; readonly ts?: number } = {},
 ): Record<string, unknown> {

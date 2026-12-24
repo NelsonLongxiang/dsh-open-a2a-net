@@ -4,7 +4,7 @@
  * @module @nelsonlongxiang/dsh-open-a2a-net/control-refusal
  */
 
-export type ControlRefusalCode = 'unauthorized' | 'untrusted-origin' | 'owner-delegate-scope' | 'too-large' | 'malformed-body' | 'text-corrupted' | 'internal-error'
+export type ControlRefusalCode = 'unauthorized' | 'untrusted-origin' | 'owner-delegate-scope' | 'owner-delegate' | 'on-behalf-of' | 'too-large' | 'malformed-body' | 'text-corrupted' | 'internal-error'
 
 /**
  * The one next step of a control-gate refusal.
@@ -17,6 +17,8 @@ export function controlRefusalNext(code: ControlRefusalCode, maxBytes?: number):
     case 'unauthorized': return 'send this node\'s apiKey in the X-API-Key header, or use the page from the owner\'s logged-in browser'
     case 'untrusted-origin': return 'do not call from another site\'s page; a node without an apiKey takes only direct loopback calls (no proxy) or its owner\'s logged-in browser, so set an apiKey to call from elsewhere'
     case 'owner-delegate-scope': return 'use a delegate whose scope covers this action, or send the request without a delegate from the owner\'s logged-in browser'
+    case 'owner-delegate': return 'the owner delegate presented here is unknown, revoked or expired: have the owner allow a new one (`a2a-net user pair`), then retry with it'
+    case 'on-behalf-of': return 'send the on-behalf-of header with a valid id and name, or drop it, then retry'
     case 'too-large': return `send a JSON body of at most ${maxBytes === undefined ? 'the route\'s' : String(maxBytes)} bytes; this one was not read`
     case 'malformed-body': return 'send one JSON object as the body, not an array, a string or null'
     case 'text-corrupted': return 'send the text as intact UTF-8 (fix the sender\'s encoding), then send the request again; nothing was stored'

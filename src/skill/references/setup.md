@@ -69,7 +69,8 @@ Do section 1 on both hosts first. Then the **owner**, on BOTH hosts:
    peer it names, and never on the control routes.
 3. **Announce and seed each other.** Seeding BOTH ways is what makes the
    hosts linked: each side then reads the other's full card. One-sided
-   seeding does not link.
+   seeding does not link, and a host takes no words from one it does not
+   list, nor gives it a session's log or a file.
 
    ```yaml
    - id: a2a
@@ -175,6 +176,7 @@ a mailbox, no wake. The home can forward eligible requests one hop under section
 | `declares no team membership` / `shares no team` | §1.3 (same host) or §2.4 (cross-host canvas ref on the target) |
 | `caller_session is required` | the caller is not a joined session (§1.3) or an external client omitted it |
 | HTTP 401 `X-API-Key required` | §2.2: keys differ between the hosts |
+| `the receiving host does not know` | §2.3: the host that refused does not list the one that sent |
 | `a2a_probe` → `rejected` | §2.2 key, or §0 clock; also card signature/expiry |
 | `a2a_probe` → `unreachable` | §2.1 reachability (bind address, firewall, tunnel) |
 | peer reachable but its sessions never appear | §2.3: seeding is one-sided, or the peer did not `announce` |

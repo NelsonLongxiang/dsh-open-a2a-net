@@ -96,9 +96,10 @@ export interface Sender {
    */
   readonly id: string
   /**
-   * Host senders only: the label the call went out under when it differs
-   * from {@link id} (work from the workbench: the host's own name, or a
-   * session's handle), and that its answers come back to. Never a bucket key.
+   * The label the call went out under when it differs from {@link id}, and
+   * that its answers come back to: the host's own name or a session's handle
+   * for work from the workbench, the host's own name for a session that has
+   * not joined. Never a bucket key.
    */
   readonly face?: string
 }
@@ -121,8 +122,8 @@ export function parseSender(raw: unknown): Sender | undefined {
   if (typeof kind !== 'string' || !SENDER_KINDS.includes(kind)) return undefined
   if (typeof id !== 'string' || id === '' || id.length > SENDER_ID_CAP) return undefined
   if (face !== undefined && (typeof face !== 'string' || face === '' || face.length > SENDER_ID_CAP)) return undefined
-  // `face` belongs to host senders only; on any other kind it is dropped, the sender kept.
-  return { kind: kind as Sender['kind'], id, ...(face !== undefined && kind === 'host' ? { face } : {}) }
+  // `face` belongs to hosts and sessions; on any other kind it is dropped, the sender kept.
+  return { kind: kind as Sender['kind'], id, ...(face !== undefined && (kind === 'host' || kind === 'session') ? { face } : {}) }
 }
 
 /**

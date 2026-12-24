@@ -88,8 +88,6 @@ export interface SuperagentFaceDeps {
    * one, the only linked host that lists it. A locally deposited identity needs no link.
    */
   readonly linkRequester?: (canvas: string, handle: string, home: unknown) => Promise<{ ok: true; home?: string } | { ok: false; error: string }>
-  /** The owner-delegate store (`<dsh-home>/a2a/owner-delegates.json`): the browser owner issues and revokes there. */
-  readonly ownerDelegatesPath?: string
   /** #1420 slice 2b: the last pass over the ticket directories, shown beside the ticket-dirs view (absent when off). */
   readonly ticketDirRetire?: () => TicketDirRetireReport | undefined
   /** The working directory of every seat that is loaded or sleeps. */
@@ -166,6 +164,8 @@ export function superagentFaceRefusalNext(code: string): string {
       return 'open this host in the DSH browser as its logged-in owner and resend the request from that page'
     case 'owner-auth-unavailable':
       return 'wait for the DSH browser owner auth service to come back, then retry the same request'
+    case 'no-owner-login':
+      return 'on the machine of that node run `a2a-net user issue --dsh-home DIR`, and take its token over here with `a2a-net user import --token-file F`'
     case 'owner-delegate':
       return 'pass a valid, not-yet-revoked owner-delegate credential in the delegate header (issue one via POST /__dsh_a2a/owner-delegates) and retry'
     case 'owner-delegate-scope':
@@ -1189,12 +1189,12 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
       }),
     }), 'a2a: superagent teams face')
   }
-  if (d.ownerDelegatesPath !== undefined) registerOwnerDelegateFaces(webServer, { ctx, controlRoute, readJsonBody, ownerDelegatesPath: d.ownerDelegatesPath })
 }
 
 /**
- * The owner-delegate faces: list, issue and revoke on the control route, and (#933) terminal pairing — the owner allows or
- * refuses a pairing there, while the terminal starts and polls on its own open route.
+ * The owner-delegate faces, on every host, with superagent on or off: list, issue and revoke on the control route, and
+ * (#933) terminal pairing — the owner allows or refuses a pairing there, while the terminal starts and polls on its own
+ * open route.
  * @param webServer - the host's web server.
  * @param d - the context, the control-route guard, the body reader and the delegate store.
  */
@@ -1216,6 +1216,8 @@ export function registerOwnerDelegateFaces(webServer: WebServer, d: Pick<Superag
       return { token: out.token, id: out.record.id, scope: out.record.scope }
     }
     const sweepPairings = (): void => { pairings.sweep() }
+    /** A standalone node has no browser login: nobody could allow a pairing there. */
+    const hasLogin = (): boolean => { try { return ctx.get('connection') !== undefined } catch { return true } }
     ctx.effect(() => registerFace(webServer, {
       kind: 'exact',
       path: '/__dsh_a2a/owner-delegates',
@@ -1295,6 +1297,7 @@ export function registerOwnerDelegateFaces(webServer: WebServer, d: Pick<Superag
         readJsonBody(req, res, (body) => {
           const fields = body as { action?: unknown; name?: unknown; days?: unknown; id?: unknown; secret?: unknown; scope?: unknown }
           sweepPairings()
+          if (fields.action === 'start' && !hasLogin()) { send(503, { ok: false, code: 'no-owner-login', error: 'this node has no browser login, so nobody could allow a pairing here' }); return }
           if (fields.action === 'start') { const out = pairings.start(req.socket.remoteAddress ?? '', fields.name, fields.days, fields.scope); send(out.ok ? 200 : out.code === 'input' ? 400 : 429, out); return }
           if (fields.action === 'poll') { const answer = pairings.poll(fields.id, fields.secret, issueFor); send(answer.state === 'retry' ? 503 : 200, answer); return }
           send(400, { ok: false, error: 'action must be start or poll' })

@@ -53,6 +53,13 @@ export type OriginClaimRefusal = 'absent' | 'bad-caller-shape' | 'bad-ts' | 'no-
   /** #1477 3b-3b: a request through a relay that this host does not take; why stays in this host's log and counters. */
   | 'relay-hop'
 
+/**
+ * What a host that is not known here is told. Those who sent (a session's tool, the page, `a2a-net route`) read this sentence and
+ * nothing beside it, so it says which host is meant and who can do what.
+ */
+export const unknownHostText = (caller: string, callerUrl: string): string =>
+  `"${caller}" is signed by the host at ${callerUrl.slice(0, 256)}, which the receiving host does not know. Sending again changes nothing: the owner of the receiving host has to list that address in its \`peers\`, or to pair the two hosts`
+
 /** Only the canonical origin root can claim that origin's identity. */
 export function isRootOriginUrl(value: string): boolean {
   try {

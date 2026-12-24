@@ -111,11 +111,31 @@ describe('localFindings', () => {
     expect(rows[0]!.message).toContain(REJECT_HINTS['bad-sig']!)
     expect(REJECT_HINTS['bad-sig']).toContain('its originClaimByPeer giving this host an address that is not its own')
   })
+  it('a host that is not known here is a matter for this host: its signature held', () => {
+    const rows = localFindings({ ...base, running: running(), claimRejects: [{ caller: 'zone-b', callerUrl: 'http://b.example:1', reason: 'unknown-host', count: 2, lastAt: 1 }] })
+    expect(rows).toEqual([{ code: 'peer-rejected:unknown-host', severity: 'info', about: 'this-host', message: expect.stringMatching(/2x and got nothing: zone-b at http:\/\/b\.example:1\. Its signature holds, .*`peers` here or pair the two hosts\.$/) }])
+  })
   it('#1477 C-min O4: a key conflict on the pinned path is a warning about this host', () => {
     const rows = localFindings({ ...base, running: running(), pairedPinKeyConflict: 1 })
     expect(rows).toEqual([expect.objectContaining({ code: 'paired-key-conflict', severity: 'warn', about: 'this-host' })])
     expect(rows[0]!.message).toContain('1 request(s)')
     expect(localFindings({ ...base, running: running(), pairedPinKeyConflict: 0 })).toEqual([])
+  })
+  it('an own port that is not open, and an address that turns other hosts away, are faults of this host', () => {
+    const said = (more: object): string[] => localFindings({ ...base, running: running(), boundHost: '0.0.0.0', ...more }).map(f => `${f.code} ${f.severity} ${f.about}: ${f.message}`)
+    const own = { port: 7000, host: '0.0.0.0' }
+    expect(said({ peerDoor: { ...own, open: true } })).toEqual([])
+    expect(said({ peerDoor: { ...own, open: false, why: 'EADDRINUSE' } })).toEqual([expect.stringMatching(/^peer-port-shut warn this-host: .*peerPort 7000 on 0\.0\.0\.0\) is not open: EADDRINUSE, so nobody/)])
+    expect(said({ addressShut: { url: 'http://self.example', status: 401 } })).toEqual([expect.stringMatching(/^own-address-shut warn this-host: Other hosts are turned away at http:\/\/self\.example, .*HTTP 401, as a login in front of DSH does\. .*peerPort/)])
+    // One step for each: to give A2A a port, to have the login leave its number, to lead the address there, to follow a move, to look.
+    const step = (more: object, door?: object): string => said({ addressShut: { url: 'http://self.example:7000', status: 401, ...more }, ...(door !== undefined ? { peerDoor: door } : {}) }).map(line => line.split('cannot check its signature. ')[1]!).join('|')
+    expect(step({})).toMatch(/^Give A2A a port of its own \(peerPort\) and let that address lead to it/)
+    expect(step({}, { ...own, open: true })).toBe('The own port has that number as well (peerPort 7000), and at that address the login still holds it: give the login another one.')
+    expect(step({ url: 'http://self.example' }, { ...own, open: true })).toBe('The own port is 7000: let that address lead to it, or set originClaimUrl to the one they reach it at.')
+    expect(step({ status: 308, moved: 'https://self.example' })).toBe('Set originClaimUrl to that address, and have the other hosts name it in their peers.')
+    expect(said({ addressShut: { url: 'http://self.example', status: 308, moved: 'https://self.example' } })[0]).toContain('HTTP 308, leading on to https://self.example. They cannot')
+    expect(step({ status: 502 })).toBe('Look at what stands in front of this host there.')
+    expect(said({ addressShut: { url: 'http://self.example', status: 502 } })).toEqual([expect.not.stringContaining('as a login')])
   })
   it('every refusal code the verifier can give has a hint', () => {
     for (const code of ['absent', 'bad-caller-shape', 'bad-ts', 'no-card', 'bad-sig', 'not-derivable', 'wrong-audience', 'unbound-closed', 'body-mismatch', 'verification-timeout',

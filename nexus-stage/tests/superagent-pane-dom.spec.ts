@@ -558,6 +558,36 @@ describe('team tab', () => {
     bench.updateSuperagent(null)
     expect(pane.classList.contains('is-hidden')).toBe(true)
   })
+
+  it('a host without that tab has a terminal\'s pairing on its hosts page, counted on the tab', async () => {
+    let rows = [{ id: 'pair-1', code: 'ABCD-2345', name: 'laptop', days: 7, expiresAt: '2026-12-30T00:00:00Z', state: 'waiting' }]
+    const act = vi.fn(async (_body: unknown) => { rows = []; return { status: 200, body: { ok: true } } })
+    const bench = createWorkbench({
+      now: () => NOW, abandon: async () => true, canvasOp: async () => true, copy: async () => true,
+      superagent: { act: async () => ({ ok: true }), refresh: () => {}, pairings: { list: async () => ({ pairings: rows, delegates: [] }), act } },
+      board: { root: document.createElement('div'), activate: () => {}, deactivate: () => {}, available: () => true },
+    } as never)
+    document.body.replaceChildren(bench.root)
+    const asked = (): Element | null => bench.root.querySelector('#wb-panel-hosts .wb-sa-pairing')
+    const badge = (): string => bench.root.querySelector('#wb-tab-hosts .wb-tab-badge')!.textContent!
+    // With the tab, and before the host has said whether it has one, the question is not here.
+    for (const more of [() => {}, () => { bench.updateSuperagent(state()) }]) {
+      more(); bench.update({ sessions } as never); await flush()
+      expect([asked(), badge()]).toEqual([null, ''])
+    }
+    bench.updateSuperagent(null); bench.update({ sessions } as never); await flush()
+    expect(asked()!.textContent).toContain('ABCD-2345')
+    expect(badge()).toBe('待确认 1')
+    button(asked()!, '允许').click(); await flush()
+    expect(act).toHaveBeenCalledWith({ action: 'pair-approve', id: 'pair-1' })
+    expect([asked(), badge()]).toEqual([null, ''])
+    // Should the host get the tab later, the question goes there.
+    rows = [{ id: 'pair-2', code: 'EFGH-2345', name: 'laptop', days: 7, expiresAt: '2026-12-30T00:00:00Z', state: 'waiting' }]
+    bench.update({ sessions } as never); await flush()
+    expect(badge()).toBe('待确认 1')
+    bench.updateSuperagent(state()); bench.update({ sessions } as never); await flush()
+    expect([bench.root.querySelector('#wb-panel-hosts .wb-sa-pairings'), badge()]).toEqual([null, ''])
+  })
 })
 
 describe('the poll leaves the view alone unless it changed (0.8.0 live test: a 停止 click was lost to the 3 s rebuild)', () => {

@@ -323,6 +323,31 @@ describe('workbench panels', () => {
     expect(lampOf('10.0.0.1:13080').title).toContain('失败')
   })
 
+  it('a login that turns hosts away is named: under the host that has it, and above the list for this host', () => {
+    const { v } = bench()
+    const said = (): string[] => [...v.root.querySelectorAll('.wb-host-why')].map(node => `${node.previousElementSibling?.querySelector('.wb-host-name')?.textContent ?? '-'}: ${node.textContent!}`)
+    const peer = (name: string, more: object) => ({ url: `http://${name}:13080`, name, score: 100, lastContactAt: NOW - 5_000, lastContactOk: false, ...more })
+    v.update({ ...state, peers: [peer('shut', { lastContactShut: { status: 401 } }), peer('gone', {}), peer('moved', { lastContactShut: { status: 308, moved: 'https://moved' } }), peer('broken', { lastContactShut: { status: 502 } }), peer('open', { lastContactOk: true })] })
+    expect(said()).toEqual([expect.stringMatching(/^shut: 那边的 DSH 前面有登录（HTTP 401）.*peerPort/), 'moved: 这个地址转到 https://moved：把本机 peers 里的这一条改成它。'])
+    // About this host, also with no other host in the list.
+    const shut = { addressShut: { url: 'http://a.example', status: 401 } }
+    v.update({ ...state, peers: [], host: shut })
+    expect(said()).toEqual([expect.stringMatching(/http:\/\/a\.example .*HTTP 401。DSH 前面的登录.*peerPort/)])
+    // One thing to do at a time: first the port, then the address that leads to it.
+    v.update({ ...state, peers: [], host: { ...shut, peerPort: { port: 41243, open: false, why: 'EADDRINUSE' } } })
+    expect(said()).toEqual([expect.stringMatching(/端口 41243 没有开成（EADDRINUSE）/)])
+    v.update({ ...state, peers: [], host: { ...shut, peerPort: { port: 41243, open: true } } })
+    expect(said()).toEqual([expect.stringMatching(/HTTP 401。.*端口是 41243，把 originClaimUrl 改成它的地址/)])
+    v.update({ ...state, peers: [], host: { addressShut: { url: 'http://a.example:41243', status: 401 }, peerPort: { port: 41243, open: true } } })
+    expect(said()).toEqual([expect.stringMatching(/HTTP 401。那个地址上的 41243 还被 DSH 前面的登录占着：给登录换一个端口。$/)])
+    v.update({ ...state, peers: [], host: { addressShut: { url: 'http://a.example', status: 308, moved: 'https://a.example' }, peerPort: { port: 41243, open: true } } })
+    expect(said()).toEqual([expect.stringMatching(/HTTP 308。它转到 https:\/\/a\.example：把 originClaimUrl 改成那个地址，别的宿主的 peers 里也用它。$/)])
+    v.update({ ...state, peers: [], host: { peerPort: { port: 41243, open: true }, addressShut: { url: 'http://a.example', status: 502 } } })
+    expect(said()).toEqual(['-: 别的宿主进不来：它们在 http://a.example 读本机名片，得到的是 HTTP 502。'])
+    v.update({ ...state, peers: [], host: { peerPort: { port: 41243, open: true } } })
+    expect(said()).toEqual([])
+  })
+
   it('gh#24: the linked badge tooltip follows the verified mark', () => {
     const { v } = bench()
     v.update({

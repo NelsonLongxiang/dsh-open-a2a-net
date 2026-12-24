@@ -46,6 +46,8 @@ const CODES: ReadonlyArray<readonly [code: string, status: number]> = [
   ['outbound-unavailable', 503],
   ['unavailable', 503],
   ['diagnostics-unavailable', 503],
+  // #933: a terminal asks to be paired on a node without a browser login.
+  ['no-owner-login', 503],
   // #1420: the owner's ticket-directory view.
   ['ticket-dirs-limit', 400],
   ['ticket-dirs-unavailable', 503],

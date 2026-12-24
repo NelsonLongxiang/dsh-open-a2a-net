@@ -54,6 +54,8 @@ export interface NetDoctorFaceDeps {
   readonly controlRoute: (handler: (req: IncomingMessage, res: ServerResponse) => void) => (req: IncomingMessage, res: ServerResponse) => void
   /** This host's own report (built from live config, the home file and the recent-refusal rings). */
   readonly report: () => Record<string, unknown>
+  /** Try this host's own address as other hosts do, so that the report speaks of it as it is now. */
+  readonly readOwnAddress?: () => Promise<void>
   /** The double-sided half this host initiates: ask one configured peer how it sees us (src/index.ts linkCheckPeer). */
   readonly linkCheck?: (peer: string, options?: { readonly checkCli?: boolean; readonly withinMs?: number }) => Promise<Record<string, unknown>>
   /** #57 S3: read-only target-host evaluation of CLI handles owned by the verified caller peer (never mutates state). */
@@ -104,7 +106,7 @@ export function registerNetDoctorFaces(webServer: WebServer, d: NetDoctorFaceDep
     handler: d.controlRoute((req: IncomingMessage, res: ServerResponse) => {
       if (req.method !== 'GET') { refuse(res, 405, 'method', 'GET is the only method on this face'); return }
       const peer = new URL(req.url ?? '/', 'http://x').searchParams.get('peer') ?? ''
-      if (peer === '') { json(res, 200, { ok: true, ...d.report() }); return }
+      if (peer === '') { void Promise.resolve(d.readOwnAddress?.()).finally(() => json(res, 200, { ok: true, ...d.report() })); return }
       // Only a peer this host already has: the doctor is not a way to make this host call an arbitrary URL.
       if (d.linkCheck === undefined || !d.peerConfigured(peer)) { refuse(res, 400, 'peer-unknown', 'peer must be one of this host peers'); return }
       d.linkCheck(peer, { checkCli: true }).then(peerCheck => json(res, 200, { ok: true, ...d.report(), peerCheck }), (error: unknown) => json(res, 200, { ok: true, ...d.report(), peerCheck: { status: 'error', error: error instanceof Error ? error.message : String(error) } }))

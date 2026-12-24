@@ -255,7 +255,7 @@ allowlist_version = "al1:" + sha256(canonicalJSON(inputs)).slice(0, 16)
 
 ```ts
 type Sender =
-  | { kind: 'session'; id: string }   // <zone>/<id8>，routeTrunk 的 callerSession（有 agent）
+  | { kind: 'session'; id: string; face?: string }  // <zone>/<id8>，发话的会话（有 agent）；face = 没加入网络的会话发出时用的宿主本名
   | { kind: 'host'; id: string; face?: string }  // 无 agent 的宿主面：quick-dispatch / 宿主工具调用 → 宿主进程标签；
                                                   // face = 发出时用的名义（工作台派的活：宿主本名，或借的会话句柄），答复回到它
   | { kind: 'bridge'; id: string }    // native-teams 传输面提交（index.ts:4955），id = 提交方句柄

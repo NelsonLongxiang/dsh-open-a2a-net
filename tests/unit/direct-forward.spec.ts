@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { mkdtempSync } from '../temp-dirs.ts'
-import { admittedReceipt, createDirectForward, ForwardBirths, forwardReceiptBasis, receiptBypassLimitsFrom, RECEIPT_BYPASS_DEFAULTS, remoteCliRefusalNext, type ReceiptBypassLimits, teamReceiptBasis, type DirectForwardDeps, type ForwardRequest } from '../../src/direct-forward.ts'
+import { admittedReceipt, answersOurs, createDirectForward, ForwardBirths, forwardReceiptBasis, receiptBypassLimitsFrom, RECEIPT_BYPASS_DEFAULTS, remoteCliRefusalNext, type ReceiptBypassLimits, teamReceiptBasis, type DirectForwardDeps, type ForwardRequest } from '../../src/direct-forward.ts'
 import { TaskLedger } from '../../src/task-ledger.ts'
 import { formatReceipt } from '../../src/receipt.ts'
 import {receiptBirth,receiptPayloadHash,receiptTransportId,type ReceiptOutboxRecord} from '../../src/receipt-outbox.ts'
@@ -438,6 +438,23 @@ describe('one-hop CLI forwarding', () => {
     const page = { ...row, sender: { kind: 'host', id: 'hostC', face: 'charlie/cccccccc' } }
     expect(teamReceiptBasis(page, 'hostA', 'charlie/cccccccc', 'alpha/canvas/team', claim)).toBe('peer-org:alpha/canvas/team')
     for (const target of ['charlie/dddddddd', 'hostC']) expect(teamReceiptBasis(page, 'hostA', target, 'alpha/canvas/team', claim)).toBeUndefined()
+  })
+  it('the answer to work this host gave away is known by the key of the host that took it, and goes to the one who asked', () => {
+    const row: any = { taskId: 't', team: 'cargo', direction: 'outbound', status: 'pending', sender: { kind: 'session', id: 'delta/dddddddd' }, peerKey: 'K' }
+    const claim = { bound: true, bodyBound: true as const, card: { publicKey: 'K' } }, asker = 'delta/dddddddd'
+    for (const over of [{}, { status: 'dead' }, { sender: { kind: 'host', id: 'hostD', face: asker } }]) expect(answersOurs({ ...row, ...over }, asker, claim), JSON.stringify(over)).toBe(true)
+    for (const [over, target, c] of [
+      [{}, 'delta/eeeeeeee', claim],                                        // to someone else here
+      [{ sender: { kind: 'host', id: 'hostD', face: asker } }, 'hostD', claim],
+      [{}, 'delta', claim],                                                 // to the host itself, whose name it did not ask under
+      [{}, asker, { ...claim, card: { publicKey: 'E' } }],                  // another host's key
+      [{ peerKey: undefined }, asker, { ...claim, card: { publicKey: undefined } }],
+      [{}, asker, { bound: true, card: { publicKey: 'K' } }],               // signed, but not over these words
+      [{}, asker, { ...claim, bound: false }],
+    ] as const) expect(answersOurs({ ...row, ...over }, target, c as never), JSON.stringify([over, target, c])).toBe(false)
+    expect(answersOurs(undefined, asker, claim)).toBe(false)
+    // A session that has not joined asks under the host's name.
+    expect(answersOurs({ ...row, sender: { ...row.sender, face: 'delta' } }, 'delta', claim)).toBe(true)
   })
   it('#282 S3: a forward receipt is admissible only for that CLI, from a frozen receiver, on the frozen peer key', () => {
     const cli = request.caller

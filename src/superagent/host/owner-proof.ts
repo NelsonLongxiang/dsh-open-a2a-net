@@ -9,6 +9,7 @@
  * @module @nelsonlongxiang/dsh-open-a2a-net/superagent/host/owner-proof
  */
 import type { IncomingMessage } from 'node:http'
+import { cameByPeerDoor } from '../../peer-door.ts'
 import { OWNER_DELEGATE_CALLER_HEADER, OWNER_DELEGATE_HEADER, readOwnerDelegateCaller, type OwnerDelegates } from './owner-delegate.ts'
 import type { OwnerRefusalAudit } from './owner-refusal-audit.ts'
 import { ON_BEHALF_OF_HEADER, ownerRouteAction, ownerRouteActions, readOnBehalfOf, scopeRefusal, type OnBehalfOf, type OwnerAction } from './owner-delegate-scope.ts'
@@ -158,6 +159,8 @@ export type BrowserOwnerProof = { readonly ok: true } | {
 }
 
 const scopedControlRequests = new WeakSet<object>()
+/** Requests whose accepted delegate has its audit line. */
+const audited = new WeakSet<object>()
 
 /** Return a scoped token's decision for an explicitly mapped control route, with no audit side effect. */
 export function scopedOwnerControl(request: Pick<IncomingMessage, 'headers' | 'url' | 'method'>): boolean | undefined {
@@ -171,6 +174,22 @@ export function scopedOwnerControl(request: Pick<IncomingMessage, 'headers' | 'u
   if (allowed) scopedControlRequests.add(request)
   return allowed
 }
+
+/** Whether a request presents an owner delegate, a good one or not. */
+export const bringsDelegate = (request: Pick<IncomingMessage, 'headers'>): boolean => request.headers[OWNER_DELEGATE_HEADER] !== undefined
+
+/**
+ * The delegate as the one ground of a control request: at the own port for other hosts (src/peer-door.ts), where neither the
+ * place a request comes from nor a browser's login counts. One without a scope acts as the owner; one with a scope opens the
+ * routes its scope names and no other.
+ * @returns the proof, its audit still to be written, or what the delegate lacks; undefined when the request brings none.
+ */
+export function delegateAlone(request: Pick<IncomingMessage, 'headers'> & Partial<Pick<IncomingMessage, 'method' | 'url'>>): DeferredOwnerProof | Extract<BrowserOwnerProof, { ok: false }> | undefined {
+  return bringsDelegate(request) ? browserOwnerProof(undefined, request, { deferAudit: true }) : undefined
+}
+
+/** Keep what a delegate did by way of a face that asks for no proof itself. One that does wrote its line, with what was done. */
+export function keepDelegateUse(request: object, proof: DeferredOwnerProof): void { if (!audited.has(request)) proof.commit({}) }
 
 /** Scoped reads and reads with delegated attribution require and audit owner proof. */
 export function needsTeamDelegateProof(request: IncomingMessage): boolean {
@@ -218,7 +237,11 @@ export function browserOwnerProof(connection: unknown, request: Pick<IncomingMes
   const baseAudit = requestAuditFields(request, routeAction)
   const caller = typeof baseAudit.caller === 'string' ? baseAudit.caller : undefined
   const deferred = (who: { readonly id: string | null; readonly name: string }, delegate: DeferredOwnerProof['delegate'], onBehalfOf?: OnBehalfOf): DeferredOwnerProof =>
-    ({ ok: true, delegate, ...(onBehalfOf === undefined ? {} : { onBehalfOf }), commit: extra => delegates?.audit(who, { method: request.method, url: request.url }, { ...baseAudit, ...extra, ...(caller === undefined ? {} : { caller }), ...(onBehalfOf === undefined ? {} : { onBehalfOf }) }) === true })
+    ({ ok: true, delegate, ...(onBehalfOf === undefined ? {} : { onBehalfOf }), commit: extra => {
+      const kept = delegates?.audit(who, { method: request.method, url: request.url }, { ...baseAudit, ...extra, ...(caller === undefined ? {} : { caller }), ...(onBehalfOf === undefined ? {} : { onBehalfOf }) }) === true
+      if (kept) audited.add(request)
+      return kept
+    } })
   // Only a scoped delegate opens an explicitly mapped control route. An unknown, revoked or
   // expired token refuses outright instead of falling back to the browser login it was meant to replace.
   const presented = request.headers[OWNER_DELEGATE_HEADER]
@@ -237,7 +260,13 @@ export function browserOwnerProof(connection: unknown, request: Pick<IncomingMes
     if (options.deferAudit === true) return { ...deferred(found, { id: found.id, name: found.name }, onBehalfOf), ...(found.scope !== undefined ? { scope: found.scope } : {}) }
     const auditExtra = { ...baseAudit, ...(onBehalfOf === undefined ? {} : { onBehalfOf }) }
     if (delegates?.audit(found, { method: request.method, url: request.url }, Object.keys(auditExtra).length === 0 ? undefined : auditExtra) !== true) return { ok: false, status: 503, code: 'owner-delegate', error: '属主代理的审计记录写不进去，未执行操作。' }
+    audited.add(request)
     return { ok: true }
+  }
+  // No page is served at the own port for other hosts (src/peer-door.ts), so no browser has business there, whatever else the request brings.
+  if (cameByPeerDoor(request)) {
+    if (options.probe !== true) keepRefusal(request, 403, 'owner-proof', 'peer-port')
+    return { ok: false, status: 403, code: 'owner-proof', error: '这个端口不认浏览器登录，未执行操作；这件事请属主在本机 DSH 的页面里做。' }
   }
   try {
     const found = ownerHost?.connection ?? connection

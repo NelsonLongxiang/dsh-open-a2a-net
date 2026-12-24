@@ -142,12 +142,12 @@ describe('#91 F1b — stage face and pull face', () => {
 
 describe('#91 F1b — a peer HOST pulls with the audience-bound envelope only', () => {
   it('bound v2 from a root card URL: pulls its own grant and a canvas grant naming a member on its host; the unbound form alone, or a path card URL, does not prove it', async () => {
-    const { a } = await hostWithCli({home:seedCanvasHistory(tmpHome(),[{name:'ops',members:['market/aaaaaaaa']}])})
     const marketKey = generateKeyPairSync('ed25519').privateKey
     const marketCard = signCard({ name: 'market', session: 'market-s', team: 'market', capabilities: { route: true }, expiresAt: Date.now() + 3_600_000 }, marketKey)
     const srv = createServer((_req, res) => { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(marketCard)) })
     await new Promise<void>(resolve => srv.listen(0, '127.0.0.1', () => resolve()))
     const marketUrl = `http://127.0.0.1:${String((srv.address() as { port: number }).port)}`
+    const { a } = await hostWithCli({ home: seedCanvasHistory(tmpHome(), [{ name: 'ops', members: ['market/aaaaaaaa'] }]), peers: [marketUrl] })
     try {
       const envelope = (opts: { unbound?: boolean; bound?: boolean; callerUrl?: string } = {}): Record<string, string> => {
         const h = signOriginClaim({ url: `${a.baseUrl}/a2a/blob`, method: 'GET' }, { caller: 'market', callerUrl: opts.callerUrl ?? marketUrl, privateKey: marketKey, unbound: opts.unbound ?? false, now: Date.now() })
