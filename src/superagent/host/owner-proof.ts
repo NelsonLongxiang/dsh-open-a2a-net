@@ -188,6 +188,9 @@ export function delegateAlone(request: Pick<IncomingMessage, 'headers'> & Partia
   return bringsDelegate(request) ? browserOwnerProof(undefined, request, { deferAudit: true }) : undefined
 }
 
+/** A face that keeps no line of a request says so: one of many of a kind whose first was kept, or a part of one that is. */
+export function keepNoLine(request: object): void { audited.add(request) }
+
 /** Keep what a delegate did by way of a face that asks for no proof itself. One that does wrote its line, with what was done. */
 export function keepDelegateUse(request: object, proof: DeferredOwnerProof): void { if (!audited.has(request)) proof.commit({}) }
 

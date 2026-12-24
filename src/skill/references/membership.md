@@ -22,7 +22,7 @@ They answer different questions; none stands in for another.
   whether its node is mounted), and the joined sessions that are not running. Archived sessions are left out, and reading
   the state takes their nodes down. Canvas teams and their members are in `canvas`, not here.
 - `GET /__dsh_a2a/user/sessions` (`a2a-net user sessions`) — the **owner's list**: every running or joined session with
-  `joined`, `live` and `archived`. Archived sessions are listed, so this is where to look when a session seems to be gone.
+  `joined`, `live` and `archived`, and the sessions of machines that run no DSH, as `a2a-net user report` there tells of them. Archived sessions are listed, so this is where to look when a session seems to be gone.
 
 ## Archived sessions
 

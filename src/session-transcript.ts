@@ -127,26 +127,32 @@ export function scanZstdFramesFromFd(
 ): ZstdFdScanResult {
   const retainedCap = Math.max(1, Math.floor(maxRetained))
   const scanCap = Number.isFinite(maxScan) ? Math.max(1, Math.floor(maxScan)) : Number.POSITIVE_INFINITY
-  const scratch = Buffer.allocUnsafe(16)
   const ring: FrameRange[] = []
   let ringHead = 0
   let framesScanned = 0
   let droppedFrames = 0
   let headerBytesRead = 0
   let offset = 0
+  // Most frames of a session log are about a kilobyte long: one read brings the headers of several.
+  const held = Buffer.allocUnsafe(8 * 1024)
+  let heldFrom = 0, heldBytes = 0, at = 0
   const readHeader = (pos: number, len: number): boolean => {
     if (pos + len > fileSize) return false
-    const got = readExactFromFd(fd, scratch, len, pos)
-    headerBytesRead += got
-    return got === len
+    if (pos + len > heldFrom + heldBytes) {
+      heldFrom = pos
+      heldBytes = readExactFromFd(fd, held, Math.min(held.length, fileSize - pos), pos)
+      headerBytesRead += heldBytes
+    }
+    at = pos - heldFrom
+    return at + len <= heldBytes
   }
   while (offset + 4 <= fileSize && framesScanned < scanCap) {
     if (!readHeader(offset, 4)) break
-    if (scratch.readUInt32LE(0) !== ZSTD_MAGIC) break
+    if (held.readUInt32LE(at) !== ZSTD_MAGIC) break
     const start = offset
     offset += 4
     if (!readHeader(offset, 1)) break
-    const descriptor = scratch.readUInt8(0)
+    const descriptor = held.readUInt8(at)
     offset += 1
     const contentSizeFlag = descriptor >>> 6
     const singleSegment = (descriptor & 0x20) !== 0
@@ -159,7 +165,7 @@ export function scanZstdFramesFromFd(
     let reserved = false
     while (offset + 3 <= fileSize) {
       if (!readHeader(offset, 3)) break
-      const blockHeader = scratch.readUIntLE(0, 3)
+      const blockHeader = held.readUIntLE(at, 3)
       offset += 3
       const lastBlock = (blockHeader & 1) !== 0
       const blockType = (blockHeader >>> 1) & 0x03

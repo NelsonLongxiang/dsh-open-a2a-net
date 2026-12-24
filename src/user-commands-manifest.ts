@@ -34,6 +34,7 @@ export const USER_COMMAND_SPECS: readonly UserCommandSpec[] = [
   forbidden('pair', 'pair a device for an owner delegate'),
   forbidden('nodes', 'list the nodes this machine holds delegates for'),
   forbidden('serve', 'run a local proxy that uses the saved delegates'),
+  forbidden('report', 'tell a host what the sessions of this machine are doing, a long-running program'),
   forbidden('list', 'list owner delegates'),
   forbidden('delegates audit', 'read the owner delegate audit'),
   forbidden('revoke', 'revoke an owner delegate'),

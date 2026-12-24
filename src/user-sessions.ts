@@ -16,6 +16,8 @@ import { MessageId, type UserMessage } from '@deepseek-ai/dsh-llm'
 import { SESSION_ID_SHAPE } from './session-log-page.ts'
 import type { IndexedEvents } from './session-events.ts'
 import type { OnBehalfOf } from './superagent/host/owner-delegate-scope.ts'
+import type { Machine } from './machine.ts'
+import type { ReportedSession, SessionElsewhere } from './machine-reports.ts'
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
@@ -288,10 +290,8 @@ export function prepareOwnerPrompt(deps: UserSessionsDeps, input: OwnerPromptInp
   return { ok: true, audit, deliver }
 }
 
-/** One row of the session list. */
-export interface UserSessionRow {
-  readonly id: string
-  readonly name: string
+/** One row of the session list: a session of this host, or one that another machine tells of ({@link ReportedSession}). */
+export interface UserSessionRow extends Omit<ReportedSession, 'state'> {
   readonly team: string | null
   readonly joined: boolean
   readonly live: boolean
@@ -300,7 +300,12 @@ export interface UserSessionRow {
   readonly accepting?: boolean
   readonly status?: string
   readonly queued?: number
-  readonly mtimeMs?: number
+  /** `working` or `idle`; a reported session also `stopped` (with its `why`) or `lost`. Absent when the host cannot read it. */
+  readonly state?: string
+  /** The machine it runs on, and for one that another machine tells of when that was. */
+  readonly machine?: Machine & { readonly seenAt?: number }
+  /** What the owner can do with it from here: `read` a page of it, `say` something to it, `stop` its turn. */
+  readonly can: readonly string[]
 }
 
 /** What the list needs beyond UserSessionsDeps. */
@@ -312,13 +317,23 @@ export interface UserSessionListDeps extends UserSessionsDeps {
   team(id: string): string | null
   /** Last write of the session's log, when it has one. */
   mtimeMs(id: string): number | undefined
+  /** What it said last. */
+  said?(id: string): ReportedSession['said'] | undefined
+  /** The machine this host runs on. */
+  readonly machine?: Machine
+  /** The sessions other machines tell of. */
+  reported?(): readonly SessionElsewhere[]
+  /** Whether whoever tells of one waits here to be asked for a page. */
+  reads?(reporter: string): boolean
 }
 
-/** The most rows a list returns. */
+/** The most rows of this host's own sessions a list returns, and the most of those others tell of. */
 export const USER_SESSIONS_MAX = 200
 
 /**
- * The sessions of this host the owner may read or prompt, newest log first.
+ * The sessions of this host the owner may read or prompt, and those other machines tell of, newest first. Whatever others tell, it
+ * takes none of this host's own off the list. Where those told of have to be cut, the ones that wait for the owner or have stopped
+ * stay before all others: nobody has moved them for longest.
  * @param deps - the host.
  * @param filter - keep only one canvas team's sessions.
  * @returns the rows and whether the list was cut.
@@ -329,13 +344,21 @@ export function listUserSessions(deps: UserSessionListDeps, filter: { team?: str
     const team = deps.team(id)
     if (filter.team !== undefined && team !== filter.team) continue
     const live = deps.live(id)
-    const mtimeMs = deps.mtimeMs(id)
+    const mtimeMs = deps.mtimeMs(id), said = deps.said?.(id)
+    const seat = live ? seatState(deps.agent(id)) : { status: 'idle' }, joined = deps.joined(id), archived = deps.archived(id), hears = joined && !archived
     rows.push({
-      id, name: deps.name(id), team, joined: deps.joined(id), live, archived: deps.archived(id), role: deps.role(id),
+      id, name: deps.name(id), team, joined, live, archived, role: deps.role(id), harness: 'dsh', ...(deps.machine === undefined ? {} : { machine: deps.machine }),
+      can: ['read', ...(hears ? ['say'] : []), ...(hears && live ? ['stop'] : [])],
+      ...(seat.status !== undefined ? { state: seat.status === 'idle' ? 'idle' : 'working' } : {}),
       ...(deps.accepting?.(id) !== undefined ? { accepting: deps.accepting(id) } : {}),
-      ...(live ? seatState(deps.agent(id)) : {}), ...(mtimeMs !== undefined ? { mtimeMs } : {}),
+      ...(live ? seat : {}), ...(said !== undefined ? { said } : {}), ...(mtimeMs !== undefined ? { mtimeMs } : {}),
     })
   }
-  rows.sort((a, b) => (b.mtimeMs ?? 0) - (a.mtimeMs ?? 0) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
-  return { sessions: rows.slice(0, USER_SESSIONS_MAX), truncated: rows.length > USER_SESSIONS_MAX }
+  const told = (filter.team === undefined ? deps.reported?.() ?? [] : []).map(({ reporter, ...row }): UserSessionRow => ({
+    ...row, team: null, joined: false, live: row.state !== 'lost', archived: false, role: null, can: deps.reads?.(reporter) === true ? ['read'] : [],
+  }))
+  const newest = (a: UserSessionRow, b: UserSessionRow): number => (b.mtimeMs ?? 0) - (a.mtimeMs ?? 0) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+  const first = (row: UserSessionRow): number => row.waiting !== undefined || row.state === 'stopped' ? 0 : 1
+  const kept = [...rows.sort(newest).slice(0, USER_SESSIONS_MAX), ...told.sort((a, b) => first(a) - first(b) || newest(a, b)).slice(0, USER_SESSIONS_MAX)]
+  return { sessions: kept.sort(newest), truncated: kept.length < rows.length + told.length }
 }

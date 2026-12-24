@@ -207,6 +207,8 @@ import { registerHostQuiet } from './tools/host-quiet.ts'
 import { createInfoTools, type DirectoryTeamRow } from './tools/info.ts'
 import { registerSessionLogFaces } from './faces/session-log.ts'
 import { registerUserSessionFaces } from './faces/user-sessions.ts'
+import { MachineReports } from './machine-reports.ts'
+import { thisMachine, type Machine } from './machine.ts'
 import { MemberAcceptBook, MEMBER_ACCEPT_REFUSAL } from './member-accept.ts'
 import { readSessionLogTailBounded, TranscriptCache } from './session-log-page.ts'
 import { projectRecentTranscriptEvents, projectTranscriptEvents } from './session-transcript.ts'
@@ -699,17 +701,18 @@ export function apply(ctx: Context, bootConfig: Config): void {
    * Boundary guard for undecodable text (consumed by the readJsonBody
    * guard): U+FFFD is produced by a lossy decoder upstream of us — the bytes
    * arrived already destroyed, so storing them would only immortalize
-   * garbage names and excerpts.
+   * garbage names and excerpts. What was said in a session's log is taken
+   * `asWritten`: a tool that shows a broken file puts such a character there.
    * @throws when the body has more levels than any of ours.
    */
-  function anyReplacementChar(value: unknown, levels = BODY_LEVELS_MAX): boolean {
-    if (typeof value === 'string') return value.includes('\uFFFD')
+  function anyReplacementChar(value: unknown, asWritten: boolean, levels = BODY_LEVELS_MAX): boolean {
+    if (typeof value === 'string') return !asWritten && value.includes('\uFFFD')
     if (value === null || typeof value !== 'object') return false
     if (levels === 0) throw new RangeError('too many levels')
-    return Object.values(value).some(entry => anyReplacementChar(entry, levels - 1))
+    return Object.values(value).some(entry => anyReplacementChar(entry, asWritten, levels - 1))
   }
 
-  function readJsonBody(req: IncomingMessage, res: ServerResponse, use: (body: { readonly id?: unknown; readonly name?: unknown; readonly action?: unknown }) => void, maxBytes = 10_000): void {
+  function readJsonBody(req: IncomingMessage, res: ServerResponse, use: (body: { readonly id?: unknown; readonly name?: unknown; readonly action?: unknown }) => void, maxBytes = 10_000, asWritten = false): void {
     const chunks: Buffer[] = []
     let size = 0
     // Same contract as the direct endpoint's reader (B5 enforcement): an
@@ -746,7 +749,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
       let body: { readonly id?: unknown }, garbled: boolean
       try {
         body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as typeof body; if (body === null || typeof body !== 'object' || Array.isArray(body)) throw new TypeError('control body must be a JSON object') // `null` crashed every route reading body.id
-        garbled = anyReplacementChar(body)
+        garbled = anyReplacementChar(body, asWritten)
       } catch {
         const payload = JSON.stringify({ code: 'malformed-body', error: 'malformed body', next: controlRefusalNext('malformed-body') })
         res.writeHead(400, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
@@ -5436,7 +5439,9 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       has: (id: string): boolean => { syncJoinedFromDisk(); return joinedSessions.has(id) },
       list: (): readonly string[] => { syncJoinedFromDisk(); return joinedSessions.list() },
     }
-    armedRelease = registerUserSessionFaces(webServer, { ctx, transcriptCache, awaken, wake: wakeForHandover, memberAccept: { get: memberAcceptState, set: (id, accepting) => { memberAccept.set(id, accepting); for (const team of superagentTeams?.all() ?? []) team.pass() } }, releasePath: join(home, 'a2a', 'user-releases.json'), ownerDelegates, warn: message => logger.warn(message), controlRoute, readJsonBody, liveSessions: ownerFaceSeats, joinedSessions: ownerFaceJoined, archived: id => archivedSessionFilter()?.(id) === true, sessionLogRoots, scanSessionLogList, nameOf: agent => nodeMetadataOf(agent as Agent).name, teamOf: agent => sessionTeamOf(agent as Agent), asleepRow: id => { const asleep = asleepOf(id); return asleep?.since === undefined && !asleepNow(id) ? undefined : { name: asleep?.name, team: `${config.team}/${id8(id)}` } }, taint: id => markLineage(sessionNodes.get(id), 'relay'), ticketNotice: (id, text) => superagentTeams?.ofSession(id)?.proxyPromptNotice(id, text), prompted: (id, text) => { superagentTeams?.ofSession(id)?.notedProxyPrompt(id, text) }, roleOf: id => superagentTeams?.ofSession(id)?.roleOf(id) ?? (superagentTeams?.all().some(team => team.isObserver(id)) === true ? 'observer' : null) })
+    let machine: Machine | undefined
+    unattended(logger, 'a2a: which machine this is', async () => { machine = await thisMachine() })
+    armedRelease = registerUserSessionFaces(webServer, { ctx, machineReports: new MachineReports(join(home, 'a2a', 'machine-reports.json')), machine: () => machine, transcriptCache, awaken, wake: wakeForHandover, memberAccept: { get: memberAcceptState, set: (id, accepting) => { memberAccept.set(id, accepting); for (const team of superagentTeams?.all() ?? []) team.pass() } }, releasePath: join(home, 'a2a', 'user-releases.json'), ownerDelegates, warn: message => logger.warn(message), controlRoute, readJsonBody, liveSessions: ownerFaceSeats, joinedSessions: ownerFaceJoined, archived: id => archivedSessionFilter()?.(id) === true, sessionLogRoots, scanSessionLogList, nameOf: agent => nodeMetadataOf(agent as Agent).name, teamOf: agent => sessionTeamOf(agent as Agent), asleepRow: id => { const asleep = asleepOf(id); return asleep?.since === undefined && !asleepNow(id) ? undefined : { name: asleep?.name, team: `${config.team}/${id8(id)}` } }, taint: id => markLineage(sessionNodes.get(id), 'relay'), ticketNotice: (id, text) => superagentTeams?.ofSession(id)?.proxyPromptNotice(id, text), prompted: (id, text) => { superagentTeams?.ofSession(id)?.notedProxyPrompt(id, text) }, roleOf: id => superagentTeams?.ofSession(id)?.roleOf(id) ?? (superagentTeams?.all().some(team => team.isObserver(id)) === true ? 'observer' : null) })
     webBoundHost = peerDoor.report()?.host ?? (webServer as { host?: '127.0.0.1' | '0.0.0.0' }).host
     registerNetDoctorFaces(webServer, {
       ctx, controlRoute, verifyOriginClaim, peerKeyAdmits, keyPrecheck: peerKeyPrecheck, peerConfigured: configuredSeedCaller,

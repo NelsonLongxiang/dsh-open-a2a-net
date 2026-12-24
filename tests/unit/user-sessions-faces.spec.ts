@@ -15,13 +15,14 @@ import { OWNER_PROMPT_BODY_MAX_BYTES } from '../../src/user-sessions.ts'
 const LIVE = 'session-0123456789abcdef', COLD = 'session-aaaaaaaaaaaaaaaa', UNJOINED = 'session-bbbbbbbbbbbbbbbb', ARCHIVED = 'session-cccccccccccccccc', UNKNOWN = 'session-dddddddddddddddd'
 
 let server: Server, base = '', dir = '', auditPath = '', token = '', routes = new Map<string, (req: IncomingMessage, res: ServerResponse) => void>(), maxBytesSeen: number[] = []
-let agent: { steer: ReturnType<typeof vi.fn>; followup: ReturnType<typeof vi.fn>; status: string; inbox: { nextTurn: unknown[]; nextStep: unknown[] }; model?: { current: ReturnType<typeof vi.fn>; select: ReturnType<typeof vi.fn> } }
+let agent: { session?: { events: unknown[] }; steer: ReturnType<typeof vi.fn>; followup: ReturnType<typeof vi.fn>; status: string; inbox: { nextTurn: unknown[]; nextStep: unknown[] }; model?: { current: ReturnType<typeof vi.fn>; select: ReturnType<typeof vi.fn> } }
 let taint: ReturnType<typeof vi.fn>
 let catalog: unknown
 let controllerSelect: ReturnType<typeof vi.fn>
 let effects: Array<() => unknown>
 let acceptBook: MemberAcceptBook | undefined
 let live: string[]
+let logs: Map<string, number>
 let awaken: ReturnType<typeof vi.fn>
 let armed: (id: string) => boolean
 
@@ -37,6 +38,7 @@ beforeEach(async () => {
   effects = []
   acceptBook = undefined
   live = [LIVE, UNJOINED, ARCHIVED]
+  logs = new Map([[LIVE, 50]])
   awaken = vi.fn(async () => undefined)
   mkdirSync(join(dir, 'sessions', 'b1', LIVE), { recursive: true })
   writeFileSync(join(dir, 'sessions', 'b1', LIVE, 'session.jsonl'), Array.from({ length: 45 }, (_, i) => event(i)).join('\n') + '\n')
@@ -61,7 +63,7 @@ beforeEach(async () => {
     },
     liveSessions: { has: id => live.includes(id), get: id => (live.includes(id) ? agent : undefined), keys: () => live }, awaken: id => awaken(id) as Promise<void>,
     joinedSessions: { has: id => [LIVE, COLD, ARCHIVED].includes(id), list: () => [LIVE, COLD, ARCHIVED] },
-    archived: id => id === ARCHIVED, sessionLogRoots: () => [join(dir, 'sessions')], scanSessionLogList: () => [{ id: LIVE, mtimeMs: 50 }],
+    archived: id => id === ARCHIVED, sessionLogRoots: () => [join(dir, 'sessions')], scanSessionLogList: () => [...logs].map(([id, mtimeMs]) => ({ id, mtimeMs })),
     nameOf: () => '席位一', teamOf: () => 'ops', roleOf: id => (id === LIVE ? 'member' : null), taint,
   })
   server = createServer((req, res) => { const handler = routes.get(new URL(req.url ?? '/', 'http://x').pathname); if (handler === undefined) { res.writeHead(404); res.end(); return } handler(req, res) })
@@ -270,6 +272,32 @@ describe('sessions and read', () => {
     expect(JSON.stringify(res.json)).not.toContain('dshod_')
     expect(audit()).toEqual([expect.objectContaining({ id: 'd-1', name: '带教', method: 'GET', path: '/__dsh_a2a/user/sessions', action: 'sessions', target: 'ops' })])
   })
+  it('a row says what can be done with its session: only one that joined hears a word, only one that is loaded can be stopped', async () => {
+    const { json } = await call('GET', '/__dsh_a2a/user/sessions')
+    expect(Object.fromEntries((json.sessions as Array<{ id: string; can: string[] }>).map(row => [row.id, row.can]))).toEqual({ [LIVE]: ['read', 'say', 'stop'], [COLD]: ['read', 'say'], [UNJOINED]: ['read'], [ARCHIVED]: ['read'] })
+  })
+
+  it('says what each session said last: a loaded one from its events, another from its log, which is read again only when it was written to', async () => {
+    const says = (text: string): object => ({ type: 'assistant/message', time: 2000, data: { message: { content: [{ type: 'text', text }] } } })
+    const log = (id: string, text: string, at: number): void => { mkdirSync(join(dir, 'sessions', 'b1', id), { recursive: true }); writeFileSync(join(dir, 'sessions', 'b1', id, 'session.jsonl'), `${JSON.stringify(says(text))}\n`); logs.set(id, at) }
+    const last = async (): Promise<unknown> => { const { json } = await call('GET', '/__dsh_a2a/user/sessions'); return Object.fromEntries(json.sessions.map((row: { id: string; said?: { text: string; at: number } }) => [row.id, row.said === undefined ? undefined : row.said.text + String(row.said.at)])) }
+    live = [LIVE]; agent.session = { events: [says('at hand')] }
+    log(LIVE, 'behind', 50); log(COLD, 'one', 10)
+    expect(await last()).toEqual({ [LIVE]: 'at hand2000', [COLD]: 'one2000', [ARCHIVED]: undefined })
+    log(COLD, 'two', 10); expect(await last()).toMatchObject({ [COLD]: 'one2000' })
+    logs.set(COLD, 11); expect(await last()).toMatchObject({ [COLD]: 'two2000' })
+    // It goes to sleep, and what it says no more stands in its log. A log that cannot be read takes nothing from the others.
+    live = []; mkdirSync(join(dir, 'sessions', 'b1', ARCHIVED, 'session.jsonl'), { recursive: true }); logs.set(ARCHIVED, 60)
+    expect(await last()).toEqual({ [LIVE]: 'behind2000', [COLD]: 'two2000', [ARCHIVED]: undefined })
+    // Reading takes long: the newest first, and one more at each list. Until then a row has what was known.
+    log(LIVE, 'a', 70); log(COLD, 'b', 80); let clock = Date.now()
+    const slow = vi.spyOn(Date, 'now').mockImplementation(() => clock += 60)
+    try {
+      expect(await last()).toMatchObject({ [LIVE]: 'behind2000', [COLD]: 'b2000' }); expect(await last()).toMatchObject({ [LIVE]: 'a2000', [COLD]: 'b2000' })
+    } finally { slow.mockRestore() }
+    logs.clear(); expect(await last()).toMatchObject({ [LIVE]: 'a2000', [COLD]: 'b2000' })
+  })
+
   it('read pages backward without overlap or gap; before past the end is stale and gives the newest page; chars cuts each entry', async () => {
     const newest = (await call('GET', `/__dsh_a2a/user/session?id=${LIVE}&limit=20`)).json
     expect(newest).toMatchObject({ ok: true, total: 45, from: 25, to: 45, stale: false }); expect(newest.entries[0].i).toBe(25); expect(newest.entries.at(-1).i).toBe(44)
@@ -296,6 +324,26 @@ describe('sessions and read', () => {
     expect((await call('GET', `/__dsh_a2a/user/session?id=${LIVE}&${query}`)).status).toBe(400)
     expect(audit()).toEqual([expect.objectContaining({ action: 'read', target: LIVE, outcome: 'refused', code })])
   })
+  it('read shows the steps between the words as events, page by page, with one audit line each', async () => {
+    const log = (seq: number, type: string, data: object): string => `${JSON.stringify({ type, seq, time: seq, data })}\n`, text = (words: string): object => ({ type: 'text', text: words })
+    writeFileSync(join(dir, 'sessions', 'b1', LIVE, 'session.v4.jsonl'), log(1, 'user/message', { content: [text('数一下\n  箱子')], source: { kind: 'user' } }) + log(2, 'assistant/message', { message: { role: 'assistant', content: [{ type: 'tool-call', id: 'c1', name: 'count', arguments: '{}' }] } })
+      + log(3, 'tool/result', { message: { role: 'tool', toolCallId: 'c1', content: [text('three')] } }) + log(4_000_000_000, 'assistant/message', { message: { role: 'assistant', content: [text('三个')] } }))
+    const read = (query = ''): ReturnType<typeof call> => call('GET', `/__dsh_a2a/user/session?id=${LIVE}&format=events${query}`), first = await read('&limit=2')
+    expect(first).toMatchObject({ status: 200, json: { ok: true, id: LIVE, format: 'events', next: 3, events: [{ seq: 3, type: 'tool/result' }, { seq: 4_000_000_000 }] } })
+    expect((await read(`&before=${String(first.json.next)}`)).json).toEqual({ ok: true, id: LIVE, format: 'events', events: [
+      { type: 'user/message', seq: 1, time: 1, data: { content: [text('数一下\n  箱子')], source: { kind: 'user' } } },
+      { type: 'assistant/message', seq: 2, time: 2, data: { message: { role: 'assistant', content: [{ type: 'tool-call', id: 'c1', name: 'count', arguments: '{}' }] } } }] })
+    expect((await read('&before=4000000000&steps=none')).json.events).toEqual([expect.objectContaining({ seq: 1, steps: 1 })])
+    expect(audit().map(line => [line.action, line.entries, line.from, line.to])).toEqual([['read', 2, 3, 4_000_000_000], ['read', 2, 1, 2], ['read', 1, 1, 1]])
+    expect(await call('GET', `/__dsh_a2a/user/session?id=${UNKNOWN}&format=events`)).toMatchObject({ status: 404, json: { code: 'no-log' } })
+    expect(await read('&limit=101')).toMatchObject({ status: 400, json: { code: 'limit' } })
+    // Without the word for it a page is what it was; a session of another machine has events only.
+    expect((await call('GET', `/__dsh_a2a/user/session?id=${LIVE}`)).json).toMatchObject({ entries: [{ role: 'user' }, { role: 'assistant' }] })
+    expect(await call('GET', '/__dsh_a2a/user/session?id=claude-code:x')).toMatchObject({ status: 400, json: { code: 'id', next: expect.stringContaining('format=events') } })
+    expect(await call('GET', '/__dsh_a2a/user/session?id=claude-code:x&format=events')).toMatchObject({ status: 404, json: { code: 'unknown-session' } })
+    expect(audit().at(-1)).toMatchObject({ target: 'claude-code:x', outcome: 'refused', code: 'unknown-session' })
+  })
+
   it('read refuses a bad id 400 and an id with no log 404 with refused audit rows; a cold joined session with a log is readable', async () => {
     expect((await call('GET', '/__dsh_a2a/user/session?id=..%2Fsession-0123456789abcdef')).status).toBe(400)
     expect((await call('GET', `/__dsh_a2a/user/session?id=${UNKNOWN}`)).json).toMatchObject({ code: 'no-log' })

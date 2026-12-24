@@ -1,0 +1,101 @@
+// @vitest-environment node
+/** What another machine tells of its sessions: what of a report is taken, how it is kept, and who stays when the list is cut. */
+import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { describe, expect, it, vi } from 'vitest'
+import { homeNumber } from '../../src/machine.ts'
+import { MACHINE_FORGOTTEN_MS, MACHINE_LOST_MS, MachineReports, readMachineReport, reporterOf, REPORTS_MAX, type MachineReport } from '../../src/machine-reports.ts'
+import { listUserSessions, PromptIdempotency, USER_SESSIONS_MAX, type UserSessionListDeps } from '../../src/user-sessions.ts'
+import { mkdtempSync } from '../temp-dirs.ts'
+
+/** The number of the installation of Linux this machine seems to have. */
+const linux = vi.hoisted(() => ({ number: '' }))
+vi.mock('node:fs/promises', async original => { const fs = await original<typeof import('node:fs/promises')>(); return { ...fs, readFile: async (path: string, ...more: never[]) => { if (path !== '/etc/machine-id') return await fs.readFile(path, ...more); if (linux.number === '') throw new Error('no such file'); return linux.number } } })
+
+const ID = '0123456789ab', HOME = 'ba9876543210', T0 = 1_700_000_000_000
+const session = (more: object = {}): object => ({ id: 'claude-code:a', name: 'a', harness: 'claude-code', state: 'idle', ...more })
+const body = (sessions: unknown, more: object = {}): object => ({ machine: { id: ID, name: 'a small box' }, home: HOME, sessions, ...more })
+const taken = (...sessions: unknown[]): Exclude<ReturnType<typeof readMachineReport>, string> => { const read = readMachineReport(body(sessions)); if (typeof read === 'string') throw new Error(read); return read }
+const report = (home = HOME, ...sessions: object[]): MachineReport => { const read = readMachineReport(body(sessions, { home })); if (typeof read === 'string') throw new Error(read); return read.report }
+
+describe('a report', () => {
+  it('says whose it is, or is none', () => {
+    for (const [bad, field] of [[null, 'machine.id'], [[], 'machine.id'], [body([], { machine: { id: 'BOARD', name: 'x' } }), 'machine.id'], [body([], { machine: { id: ID, name: ' \n' } }), 'machine.name'],
+      [body([], { machine: { id: ID, name: 'x'.repeat(101) } }), 'machine.name'], [body([], { home: undefined }), 'home'], [body([], { home: '/home/me' }), 'home'], [body({}), 'sessions']] as const) expect(readMachineReport(bad), field).toBe(field)
+    expect(readMachineReport(body([], { machine: { id: ID, name: ' the\nbox' } }))).toMatchObject({ report: { machine: { name: 'the box' } } })
+    expect(readMachineReport(body([], { machine: { id: ID, name: 'x'.repeat(100), url: 'http://x' }, more: 1 }))).toEqual({ report: { machine: { id: ID, name: 'x'.repeat(100) }, home: HOME, sessions: [] }, left: [] })
+  })
+
+  it('keeps every session that is as it should be, and names the others with what is wrong with them', () => {
+    const bad: Array<[unknown, string]> = [[null, 'harness'], [session({ harness: 'Claude' }), 'harness'], [session({ id: 'antigravity:a' }), 'id'], [session({ id: 'claude-code:../a' }), 'id'], [session({ name: '\u0007' }), 'name'],
+      [session({ state: 'on the way' }), 'state'], [session({ why: 'A' }), 'why'], [session({ said: { text: 'x', at: 1.5 } }), 'said']]
+    const { report: { sessions }, left } = taken(...bad.map(([row]) => row), session())
+    expect(sessions).toEqual([session()])
+    expect(left).toEqual(bad.map(([, field], at) => ({ at, field })))
+    for (const [more, field] of [[{ said: { text: ' ', at: T0 } }, 'said'], [{ said: { text: 'x'.repeat(2001), at: T0 } }, 'said'], [{ name: 'x'.repeat(201) }, 'name'], [{ mtimeMs: 'now' }, 'mtimeMs'], [{ id: `claude-code:${'x'.repeat(129)}` }, 'id'],
+      [{ waiting: 'x' }, 'waiting'], [{ waiting: [{ what: 'x' }] }, 'waiting'], [{ waiting: [{ what: 'x'.repeat(501), since: T0 }] }, 'waiting'], [{ waiting: [{ what: 'x', since: T0, by: 'friday' }] }, 'waiting'],
+      [{ waiting: [{ what: 'x', since: T0, seq: -1 }] }, 'waiting'], [{ waiting: Array(17).fill({ what: 'x', since: T0 }) }, 'waiting']] as const) expect(taken(session(more)), JSON.stringify(more).slice(0, 80)).toEqual({ report: expect.objectContaining({ sessions: [] }), left: [{ at: 0, field }] })
+    // It names a few, not all of a long list; and no more than 200 sessions are taken, whichever they are.
+    const many = taken(...Array.from({ length: 30 }, () => null), ...Array.from({ length: 210 }, (_, n) => session({ id: `claude-code:${String(n)}` })))
+    expect(many.report.sessions).toHaveLength(200); expect(many.left).toHaveLength(8)
+    expect(taken(...Array.from({ length: 201 }, (_, n) => session({ id: `claude-code:${String(n)}` }))).left).toEqual([{ at: 200, field: 'number' }])
+  })
+
+  it('is built from the fields that are known, at their full length, with each name on one line', () => {
+    const full = { why: 'dialog', waiting: Array(16).fill({ what: '😀'.repeat(500), by: '2026-01-09', since: T0, seq: 0 }), said: { text: `${'😀'.repeat(1998)}\n�`, at: T0 }, mtimeMs: T0, name: '箱'.repeat(200) }
+    expect(taken(session({ ...full, can: ['stop'], machine: { id: 'x' }, reporter: 'x' })).report.sessions).toEqual([session(full)])
+    expect(taken(session({ name: 'the\nboxes \u001b[31m\u009bred\u2028', waiting: [{ what: 'which\r\none', since: T0 }] })).report.sessions).toEqual([session({ name: 'the boxes [31m red', waiting: [{ what: 'which one', since: T0 }] })])
+  })
+})
+
+it('a home folder is told from others by its path and by the installation it is in', async () => {
+  const number = async (path: string, of = ''): Promise<string> => { linux.number = of; return await homeNumber(path) }, numbers = [await number('/home/me'), await number('/home/you'), await number('/home/me', 'one\n'), await number('/home/me', 'two\n')]
+  for (const one of numbers) expect(one).toMatch(/^[0-9a-f]{12}$/)
+  expect(new Set(numbers).size).toBe(4); expect(await number('/home/me', 'one\n')).toBe(numbers[2])
+})
+
+describe('what was reported', () => {
+  const at = (): string => join(mkdtempSync(join(tmpdir(), 'a2a-reports-')), 'a2a', 'machine-reports.json')
+  it('stands until the next report from the same home folder on the same machine, also over a restart, in a file for the owner alone', () => {
+    const path = at(), reports = new MachineReports(path, () => T0), other = 'cccccccccccc'
+    expect(existsSync(path)).toBe(false)
+    expect([reports.take(report(HOME, session(), session({ id: 'claude-code:b' })), 'd1'), reports.take(report(other, session({ id: 'claude-code:c' })), 'd1'), reports.take(report(HOME, session()), 'd1')]).toEqual([true, true, true])
+    const rows = [HOME, other].map((home, n) => ({ ...session({ id: `claude-code:${'ac'[n]!}` }), machine: { id: ID, name: 'a small box', seenAt: T0 }, reporter: reporterOf(ID, home) }))
+    expect(reports.sessions()).toEqual(rows)
+    const again = new MachineReports(path, () => T0); expect(again.sessions()).toEqual(rows); expect([again.hears(reporterOf(ID, HOME), 'd1'), again.hears(reporterOf(ID, HOME), '')]).toEqual([true, false])
+    if (process.platform !== 'win32') expect(statSync(path).mode & 0o777).toBe(0o600)
+    // One row that cannot be read does not take the others with it, and a file that is none begins anew.
+    writeFileSync(path, JSON.stringify([{ machine: 1, seenAt: T0 }, null, ...JSON.parse(readFileSync(path, 'utf8')) as unknown[]])); expect(new MachineReports(path, () => T0).sessions()).toEqual(rows)
+    writeFileSync(path, '{'); const anew = new MachineReports(path, () => T0); expect(anew.sessions()).toEqual([]); expect(anew.take(report(), 'd1')).toBe(true)
+  })
+
+  it('comes from whom the owner let report: another delegate is a new reporter to the audit, and too many homes are not taken', () => {
+    let now = T0
+    const reports = new MachineReports('', () => now), own = reporterOf(ID, HOME), homes = Array.from({ length: REPORTS_MAX }, (_, n) => String(n).padStart(12, '0'))
+    expect(reports.hears(own, 'd1')).toBe(false)
+    reports.take(report(), 'd1'); expect([reports.hears(own, 'd1'), reports.hears(own, 'd2'), reports.hears(reporterOf(ID, homes[0]!), 'd1')]).toEqual([true, false, false])
+    now += MACHINE_LOST_MS; expect(reports.hears(own, 'd1')).toBe(true); now++; expect(reports.hears(own, 'd1')).toBe(false)
+    expect(homes.map(home => reports.take(report(home), 'd1'))).toEqual([...Array(REPORTS_MAX - 1).fill(true), false])
+    expect(reports.take(report(), 'd1')).toBe(true)
+    // Those nobody has heard of for a week make room.
+    now += MACHINE_FORGOTTEN_MS + 1; expect(reports.take(report(homes.at(-1)), 'd1')).toBe(true); expect(reports.sessions()).toEqual([])
+  })
+})
+
+it('of a list that is cut none of the host\'s own sessions goes for those told of, and of these the ones that wait or have stopped stay', () => {
+  const told = (id: string, more: object): ReturnType<NonNullable<UserSessionListDeps['reported']>>[number] => ({ ...session({ id: `claude-code:${id}`, mtimeMs: T0, ...more }), machine: { id: ID, name: 'x', seenAt: T0 }, reporter: 'r' }) as never
+  const deps = (own: number, reported: ReturnType<NonNullable<UserSessionListDeps['reported']>>): UserSessionListDeps => ({
+    live: () => false, joined: () => true, archived: () => false, agent: () => undefined, role: () => null, taint: () => {}, idem: new PromptIdempotency(),
+    ids: () => Array.from({ length: own }, (_, n) => `session-${String(n).padStart(8, '0')}`), name: id => id, team: () => null, mtimeMs: id => T0 - 1000 + Number(id.slice(8)), reported: () => reported, reads: reporter => reporter === 'r',
+  })
+  const quiet = Array.from({ length: USER_SESSIONS_MAX }, (_, n) => told(`q${String(n)}`, { mtimeMs: T0 + n })), needs = [told('stopped', { state: 'stopped', why: 'limit', mtimeMs: 1 }), told('waits', { waiting: [{ what: 'x', since: T0 }], mtimeMs: 2 })]
+  const { sessions, truncated } = listUserSessions(deps(3, [...quiet, ...needs])), ids = sessions.map(row => row.id)
+  expect(truncated).toBe(true); expect(ids).toHaveLength(USER_SESSIONS_MAX + 3)
+  expect(ids.slice(-5)).toEqual(['session-00000002', 'session-00000001', 'session-00000000', 'claude-code:waits', 'claude-code:stopped'])
+  // The two that were quiet for longest made room.
+  expect(ids).not.toContain('claude-code:q0'); expect(ids).not.toContain('claude-code:q1'); expect(ids).toContain('claude-code:q2')
+  expect(sessions[0]).toMatchObject({ can: ['read'] }); expect(sessions[0]).not.toHaveProperty('reporter')
+  expect(listUserSessions(deps(3, needs)).truncated).toBe(false)
+  const own = listUserSessions(deps(USER_SESSIONS_MAX + 1, needs)); expect(own.truncated).toBe(true); expect(own.sessions).toHaveLength(USER_SESSIONS_MAX + 2); expect(own.sessions.map(row => row.id)).not.toContain('session-00000000')
+})
