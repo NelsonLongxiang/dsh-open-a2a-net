@@ -45,6 +45,20 @@ describe('the team page search', () => {
     expect(located).toBeTruthy()
     expect(p.root.querySelector<HTMLElement>('.wb-sa-drop')!.hidden).toBe(true)
   })
+  it('the arrows go through the hits and back to the box', async () => {
+    const { p } = pane()
+    document.body.replaceChildren(p.root)
+    const box = p.root.querySelector<HTMLInputElement>('.wb-sa-search')!
+    const press = (key: string): boolean => { const ev = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }); document.activeElement!.dispatchEvent(ev); return ev.defaultPrevented }
+    box.focus()
+    expect(press('ArrowDown')).toBe(false) // nothing to go through yet
+    box.value = '部署'
+    box.dispatchEvent(new Event('input'))
+    await new Promise(r => setTimeout(r, 400))
+    const stops = [box, ...p.root.querySelectorAll<HTMLElement>('.wb-sa-hit')]
+    const at = (key: string): number => { press(key); return stops.indexOf(document.activeElement as HTMLElement) }
+    expect([...['ArrowDown', 'ArrowDown', 'ArrowDown', 'ArrowUp', 'ArrowUp', 'ArrowUp'].map(at)]).toEqual([1, 2, 0, 2, 1, 0])
+  })
   it('a short query searches nothing', async () => {
     const { p, calls } = pane()
     const box = p.root.querySelector<HTMLInputElement>('.wb-sa-search')!

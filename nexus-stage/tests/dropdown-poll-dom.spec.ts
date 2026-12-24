@@ -7,7 +7,7 @@ afterEach(() => { document.body.replaceChildren() })
 const sessions = [{ id: 'session-11111111-aaaa', label: 'dev', name: '开发席', team: 'dsh/11111111', joined: true, live: true }]
 const state: StateBody = { sessions, canvas: { teams: [{ name: '基础设施组', team: 'dsh/canvas/infra', members: [] }] } }
 function bench(extra: Partial<WorkbenchDeps> = {}) {
-  const v = createWorkbench({ now: () => 1700000000000, abandon: async () => true, copy() {}, canvasOp: vi.fn(async () => true), ...extra })
+  const v = createWorkbench({ now: () => 1700000000000, abandon: async () => true, copy: async () => true, canvasOp: vi.fn(async () => true), ...extra })
   document.body.appendChild(v.root)
   v.update(state)
   return v

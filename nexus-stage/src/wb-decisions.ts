@@ -266,7 +266,9 @@ export function createDecisionsGroup(deps: DecisionsDeps): DecisionsGroup {
     const node = el('div', 'wb-led-card wb-sa-decision-card')
     node.dataset.card = card.id
     const top = el('div', 'wb-sa-decision-head')
-    top.append(el('span', 'wb-sa-level', card.level), el('span', 'wb-sa-decision-team', card.team !== '' ? `团队 ${card.team}` : ''))
+    const level = el('span', 'wb-sa-level', card.level)
+    level.dataset.level = card.level
+    top.append(level, el('span', 'wb-sa-decision-team', card.team !== '' ? `团队 ${card.team}` : ''))
     if (card.title !== undefined) top.append(el('span', 'wb-sa-decision-ticket', `工单「${card.title}」`))
     node.append(top, el('div', 'wb-sa-decision-question', card.question))
     if (card.reason !== undefined) node.append(el('div', 'wb-sa-hint', `理由：${card.reason}`))
@@ -274,6 +276,7 @@ export function createDecisionsGroup(deps: DecisionsDeps): DecisionsGroup {
     if (card.autoApproved !== undefined) node.append(el('div', 'wb-sa-hint wb-sa-auto-approved', `已自动采纳「${card.recommended}」：${String(card.autoApproved.minutes)} 分钟没人处理，宿主于 ${card.autoApproved.at} 按你的设置采纳（不是你本人的决定），仍可改判`))
     const options = el('div', 'wb-sa-decision-options')
     options.setAttribute('role', 'radiogroup')
+    options.setAttribute('aria-label', '决策选项')
     for (const option of card.options) {
       const label = el('label', option === card.recommended ? 'wb-sa-option is-recommended' : 'wb-sa-option')
       const input = el('input')
@@ -303,7 +306,7 @@ export function createDecisionsGroup(deps: DecisionsDeps): DecisionsGroup {
     words.addEventListener('input', () => { notes.set(card.id, words.value); sync(card, node) })
     const actions = el('div', 'wb-sa-actions')
     if (oneClick(card)) {
-      const approve = el('button', 'wb-btn is-primary wb-sa-approve', `同意推荐：${card.recommended}`)
+      const approve = el('button', 'wb-btn wb-btn-primary wb-sa-approve', `同意推荐：${card.recommended}`)
       approve.type = 'button'
       approve.disabled = busy.has(card.id)
       approve.addEventListener('click', () => { void send(card, { how: 'approve' }) })
@@ -315,6 +318,12 @@ export function createDecisionsGroup(deps: DecisionsDeps): DecisionsGroup {
       const option = picks.get(card.id) ?? ''
       const note = (notes.get(card.id) ?? '').trim()
       void send(card, { how: 'choose', ...(option !== '' ? { option } : {}), ...(note !== '' ? { note } : {}) })
+    })
+    words.addEventListener('keydown', ev => {
+      if (ev.key === 'Enter' && (ev.metaKey || ev.ctrlKey) && !confirm.disabled) {
+        ev.preventDefault()
+        if (!ev.repeat) confirm.click()
+      }
     })
     actions.append(confirm)
     node.append(words)
@@ -357,7 +366,10 @@ export function createDecisionsGroup(deps: DecisionsDeps): DecisionsGroup {
     // Only a drag of files is taken; dragging selected text stays the browser's.
     const files = (event: DragEvent): boolean => Array.from(event.dataTransfer?.types ?? []).includes('Files')
     node.addEventListener('dragover', event => { if (!files(event) || busy.has(card.id)) return; event.preventDefault(); node.classList.add('is-dragging') })
-    node.addEventListener('dragleave', () => { node.classList.remove('is-dragging') })
+    node.addEventListener('dragleave', event => {
+      if (event.relatedTarget instanceof Node && node.contains(event.relatedTarget)) return
+      node.classList.remove('is-dragging')
+    })
     node.addEventListener('drop', event => { if (!files(event)) return; event.preventDefault(); node.classList.remove('is-dragging'); if (!busy.has(card.id)) attach(card, Array.from(event.dataTransfer?.files ?? [])) })
     return row
   }
@@ -431,29 +443,41 @@ export function createDecisionsGroup(deps: DecisionsDeps): DecisionsGroup {
 
   function observerResultNode(card: DecisionCard): HTMLElement {
     const result = card.observerResult!
-    const node = el('div', 'wb-sa-decision')
+    const node = el('div', 'wb-led-card wb-sa-decision-card wb-sa-decision')
     node.dataset.card = card.id
     const state = new Map([['pending', '待处理'], ['attempting', '执行中'], ['applied', '已应用'], ['failed', '未应用'], ['unknown', '结果未知']]).get(result.state) ?? '状态未知'
-    node.append(el('div', 'wb-sa-question', card.question), el('div', 'wb-sa-hint', (result.role === 'approver' ? '审批人代决 · ' : '观察者代决 · ') + result.name + ' · ' + result.at + ' · ' + result.option + ' · ' + state))
+    node.append(el('div', 'wb-sa-decision-question wb-sa-question', card.question), el('div', 'wb-sa-hint', (result.role === 'approver' ? '审批人代决 · ' : '观察者代决 · ') + result.name + ' · ' + result.at + ' · ' + result.option + ' · ' + state))
     if (result.reason !== '') node.append(el('div', 'wb-sa-hint', result.reason))
     if (result.correction !== undefined) node.append(el('div', 'wb-sa-hint', '属主改判：' + result.correction))
     if (result.canCorrect) {
+      const actions = el('div', 'wb-sa-actions')
       const choices = el('select', 'wb-sa-select')
       choices.setAttribute('aria-label', '选择改判选项')
       for (const choice of card.options.filter(option => option !== result.option)) choices.append(el('option', undefined, choice))
-      const correct = el('button', 'wb-btn', '记录改判，不撤回原动作')
+      const correct = el('button', 'wb-btn wb-btn-primary', '记录改判，不撤回原动作')
+      correct.type = 'button'
       correct.disabled = busy.has(card.id) || choices.options.length === 0
       correct.addEventListener('click', () => { void send(card, { how: 'observer-correct', generation: result.generation, option: choices.value }) })
-      node.append(choices, correct)
+      actions.append(choices, correct)
+      node.append(actions)
     }
-    for (const choice of result.controlOptions) {
-      const control = el('button', 'wb-btn', choice)
-      control.disabled = busy.has(card.id)
-      control.addEventListener('click', () => { void send(card, { how: 'credential-control', generation: result.generation, option: choice }) })
-      node.append(control)
+    if (result.controlOptions.length > 0) {
+      const actions = el('div', 'wb-sa-actions')
+      for (const choice of result.controlOptions) {
+        const control = el('button', 'wb-btn', choice)
+        control.type = 'button'
+        control.disabled = busy.has(card.id)
+        control.addEventListener('click', () => { void send(card, { how: 'credential-control', generation: result.generation, option: choice }) })
+        actions.append(control)
+      }
+      node.append(actions)
     }
     const status = said.get(card.id)
-    if (status !== undefined) node.append(el('div', 'wb-sa-hint', status))
+    if (status !== undefined) {
+      const line = el('div', 'wb-sa-hint', status)
+      line.setAttribute('role', 'status')
+      node.append(line)
+    }
     return node
   }
 

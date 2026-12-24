@@ -26,7 +26,7 @@ function drag(type: string, dataTransfer = transfer()) {
 }
 function workbench(overrides: Partial<WorkbenchDeps> = {}) {
   const canvasOp = vi.fn(async () => false)
-  const v = createWorkbench({ now: () => 1700000000000, abandon: async () => true, copy() {}, canvasOp, ...overrides })
+  const v = createWorkbench({ now: () => 1700000000000, abandon: async () => true, copy: async () => true, canvasOp, ...overrides })
   document.body.appendChild(v.root)
   const members = Array.from({ length: 12 }, (_, n) => ({ id: 'old-' + n, joined: true, live: true }))
   const state: StateBody = { sessions: [node], canvas: { teams: [{ name: '综合部门组', team: 'dsh/canvas/group', members }] } }

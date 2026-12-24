@@ -41,7 +41,8 @@ function area(root: HTMLElement, label: string, readOnly = false): HTMLTextAreaE
   root.append(node('label', label), el); return el
 }
 function check(root: HTMLElement, text: string): HTMLInputElement {
-  const wrap = node('label'), el = node('input'); el.type = 'checkbox'; el.setAttribute('aria-label', text); wrap.append(el, document.createTextNode(text)); root.append(wrap); return el
+  const wrap = node('label'); wrap.className = 'wb-sa-opt-check'
+  const el = node('input'); el.type = 'checkbox'; el.setAttribute('aria-label', text); wrap.append(el, document.createTextNode(text)); root.append(wrap); return el
 }
 function button(root: HTMLElement, text: string): HTMLButtonElement { const el = node('button', text); el.type = 'button'; el.className = 'wb-btn'; root.append(el); return el }
 function preview(root: HTMLElement, p: Proposal): void {
@@ -57,7 +58,7 @@ const hasAudit = (text: string): boolean => text.trim().length > 0 && text.lengt
 export function createSenderRecovery(input: {
   row: RecoveryOutbound; teamId: string; act(body: RecoveryJson): Promise<RecoveryJson>; current(): boolean; refresh(): void; closed?(): void
 }): { root: HTMLElement; sync(row: RecoveryOutbound): void; invalidate(): void } {
-  const root = node('details'); root.className = 'wb-sa-hint'; root.dataset.recovery = input.row.card
+  const root = node('details'); root.className = 'wb-sa-hint wb-recovery'; root.dataset.recovery = input.row.card
   root.append(node('summary', '旧失败原请求：主人窄恢复'))
   root.append(node('div', '准备会持久绑定原请求并生成提案，不发送；清空表单不会撤销已保存的绑定。先核原批准、身份、全部旧尝试及停止事实；空账本不等于未送达。不新卡、不改成员、不重批。'))
   const home = area(root, '固定接收主机 origin'), key = area(root, '固定接收主机完整公钥'), session = area(root, '固定接收完整 SessionId')
@@ -65,7 +66,7 @@ export function createSenderRecovery(input: {
   const prepare = button(root, '准备原请求草案（不发送）'), shown = node('div'); root.append(shown)
   const output = area(root, '原签名草案（交接至接收端主人页面）', true)
   const pasted = area(root, '接收端返回的原许可 JSON'), query = button(root, '核对固定续接（不发送）')
-  const send = button(root, '按原许可单次续接'), note = node('div'); note.setAttribute('role', 'status'); root.append(note)
+  const send = button(root, '按原许可单次续接'), note = node('div'); note.setAttribute('role', 'status'); note.setAttribute('aria-live', 'polite'); root.append(note)
   let p: Proposal | undefined, record = input.row, busy = false, preparationUnknown = false, maySend = false, sent = false, changed = false
   let epoch = 0
   const birthOrigin = window.location.origin
@@ -147,12 +148,12 @@ export function createSenderRecovery(input: {
 
 /** Local receiving owner only. Pasted values are data; they never choose a fetch URL. */
 export function createReceiverRecovery(act: (body: RecoveryJson) => Promise<RecoveryJson>, current: () => boolean = () => true): { root: HTMLElement; invalidate(): void; refresh(): void } {
-  const root = node('details'); root.className = 'wb-hint'; root.dataset.testid = 'request-recovery-owner'
+  const root = node('details'); root.className = 'wb-hint wb-recovery'; root.dataset.testid = 'request-recovery-owner'
   root.append(node('summary', '接收端：核对一个原请求的临时许可'), node('div', '仅当前已登录主人可签发。核验原未送达事实、原调用身份及完整接收会话；空账本或过期查询不是证明。不会改变成员、准入或转发其他请求。'))
   const raw = area(root, '发送端原签名草案 JSON'), inspect = button(root, '预览固定原请求'), shown = node('div'); root.append(shown)
   const audit = area(root, '接收端未接纳核对说明（单行，≤2000字符）'), checked = check(root, '我已核实全部原尝试未被接纳及原身份延续')
   const grant = button(root, '为这一个原请求签发临时许可'), output = area(root, '返回许可（交回发送端原卡）', true)
-  const revokeId = area(root, '待撤销的原 requestId'), revoke = button(root, '撤销这个原请求许可'), note = node('div'); note.setAttribute('role', 'status'); root.append(note)
+  const revokeId = area(root, '待撤销的原 requestId'), revoke = button(root, '撤销这个原请求许可'), note = node('div'); note.setAttribute('role', 'status'); note.setAttribute('aria-live', 'polite'); root.append(note)
   let viewed: Proposal | undefined, busy = false, grantAttempted = false, epoch = 0, displayedPermitId: string | undefined
   const birthOrigin = window.location.origin
   const active = (): boolean => current() && window.location.origin === birthOrigin && root.isConnected

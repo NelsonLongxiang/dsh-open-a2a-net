@@ -545,7 +545,7 @@ describe('team tab', () => {
 
   it('in the workbench the tab shows only while the host answers a superagent state', () => {
     const bench = createWorkbench({
-      now: () => NOW, abandon: async () => true, canvasOp: async () => true, copy: () => {},
+      now: () => NOW, abandon: async () => true, canvasOp: async () => true, copy: async () => true,
       superagent: { act: async () => ({ ok: true }), refresh: () => {} },
     } as never)
     document.body.replaceChildren(bench.root)

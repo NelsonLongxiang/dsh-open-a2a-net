@@ -48,13 +48,18 @@ describe('the request view', () => {
     await waitFor(() => { expect(posts(f)).toHaveLength(1) })
   })
 
-  it('keeps the text and shows why when the host refuses', async () => {
-    serve(bound, 200, () => ({ status: 200, body: { ok: false, error: 'text is required' } }))
+  it('keeps the text and shows why when the host refuses; a key still held down does not ask again', async () => {
+    const f = serve(bound, 200, () => ({ status: 200, body: { ok: false, error: 'text is required' } }))
     render(<TeamRequestTab t={t} />)
     fireEvent.change(await waitFor(box), { target: { value: '做' } })
     fireEvent.click(screen.getByRole('button', { name: en['team.send'] }))
     await waitFor(() => { expect(screen.getByRole('status').textContent).toContain('text is required') })
     expect(box().value).toBe('做')
+    fireEvent.keyDown(box(), { key: 'Enter', ctrlKey: true, repeat: true })
+    await new Promise(resolve => { setTimeout(resolve, 20) })
+    expect(posts(f)).toHaveLength(1)
+    fireEvent.keyDown(box(), { key: 'Enter', ctrlKey: true })
+    await waitFor(() => { expect(posts(f)).toHaveLength(2) })
   })
 
   it.each([
@@ -353,5 +358,27 @@ describe('registration', () => {
     expect(f.mock.calls.map(([url]) => url)).toEqual(['/__dsh_a2a/superagent/members'])
     await Promise.resolve()
     expect(c.inject).not.toHaveBeenCalled()
+  })
+})
+
+describe('a team of another instance, and a long request', () => {
+  const remote = { id: 'remote:z/canvas/far@abcd1234', canvas: 'far', address: 'z/canvas/far@abcd1234', open: true, remote: true, host: 'node-b' }
+
+  it('marks the team that is elsewhere, and counts the characters from 16,000 on', async () => {
+    serve({ teams: [row('', 'ops'), remote] })
+    render(<TeamRequestTab t={t} />)
+    const input = await waitFor(box)
+    expect(screen.queryByText(en['team.remoteBadge'])).toBeNull()
+    expect(screen.queryByText(/\/ 20000/)).toBeNull()
+
+    fireEvent.change(screen.getByRole('combobox'), { target: { value: remote.id } })
+    expect(screen.getByText(en['team.remoteBadge'])).toBeTruthy()
+
+    fireEvent.change(input, { target: { value: 'a'.repeat(16_000) } })
+    expect(screen.getByText('16000 / 20000')).toBeTruthy()
+
+    fireEvent.change(input, { target: { value: 'a'.repeat(19_500) } })
+    const counter = screen.getByText('19500 / 20000')
+    expect(counter.className).toMatch(/charCountWarn/)
   })
 })

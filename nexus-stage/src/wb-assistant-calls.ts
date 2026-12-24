@@ -76,9 +76,13 @@ export function createAssistantCallsGroup(deps: AssistantCallsDeps, words: { rea
     for (const row of rows.slice(0, ASSISTANT_CALLS_SHOWN)) {
       const card = el('div', 'wb-led-card wb-sa-call')
       card.dataset.command = row.command
-      card.append(el('span', 'wb-sa-call-when', words.ago(row.at)), document.createTextNode(' · '), el('span', 'wb-sa-call-seat', words.seat(row.session)), document.createTextNode(' · '), el('span', 'wb-sa-call-command', row.command))
+      const when = el('span', 'wb-sa-call-when', words.ago(row.at))
+      when.title = row.at
+      const digest = el('span', 'wb-sa-call-digest', `参数摘要 ${row.argsDigest.slice(0, 8)}`)
+      digest.title = row.argsDigest
+      card.append(when, document.createTextNode(' · '), el('span', 'wb-sa-call-seat', words.seat(row.session)), document.createTextNode(' · '), el('span', 'wb-sa-call-command', row.command))
       if (row.target !== '') card.append(document.createTextNode(' → '), el('span', 'wb-sa-call-target', row.target))
-      card.append(document.createTextNode(' · '), el('span', 'wb-sa-call-digest', `参数摘要 ${row.argsDigest.slice(0, 8)}`))
+      card.append(document.createTextNode(' · '), digest)
       root.appendChild(card)
     }
   }

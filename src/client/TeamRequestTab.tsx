@@ -23,6 +23,9 @@ export interface RequestTeam { /** '' is the instance's primary team. */ readonl
 export type LoadedTeams = { readonly state: 'ready'; readonly teams: readonly RequestTeam[] } | { readonly state: 'denied' | 'failed' }
 
 const TEAM_ROUTE = '/__dsh_a2a/superagent'
+const REQUEST_MAX = 20_000
+const REQUEST_WARN_AT = 16_000
+const REQUEST_NEAR_LIMIT = 19_000
 
 /**
  * This instance's teams that can take a request: bound to a canvas, with a router, and listening on the workbench Source.
@@ -169,7 +172,7 @@ export function TeamRequestTab({ t, sessionId }: TeamRequestTabProps) {
 
 
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>): void => {
-    if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) { event.preventDefault(); void send() }
+    if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) { event.preventDefault(); if (!event.repeat) void send() }
   }
 
   // The decisions are not gated on the request box (feedback 2026-11-12): a team list that cannot be read, or has no team to
@@ -183,22 +186,32 @@ export function TeamRequestTab({ t, sessionId }: TeamRequestTabProps) {
     <div className={`${styles.view} ${dragging ? styles.dragging : ''}`} {...dropProps}>
       {head}
       <label className={styles.field}>
-        <span className={styles.label}>{t('team.pick')}</span>
+        <span className={styles.fieldHead}>
+          <span className={styles.label}>{t('team.pick')}</span>
+          {chosen.host !== undefined && <span className={styles.remoteBadge}>{t('team.remoteBadge')}</span>}
+        </span>
         <select className={styles.input} value={chosen.id} onChange={(event) => { setTeam(event.target.value) }}>
           {teams.map(row => <option key={row.id} value={row.id}>{row.host !== undefined ? `${row.name}（${row.host}）` : row.name}</option>)}
         </select>
         {chosen.host !== undefined && <span className={styles.hint}>{t('team.remoteHint')}</span>}
       </label>
       <label className={styles.field}>
-        <span className={styles.label}>{t('team.request')}</span>
-        <textarea className={`${styles.input} ${styles.text}`} value={text} maxLength={20_000} placeholder={t('team.placeholder')} onChange={(event) => { setText(event.target.value) }} onKeyDown={onKeyDown} />
+        <span className={styles.fieldHead}>
+          <span className={styles.label}>{t('team.request')}</span>
+          {text.length >= REQUEST_WARN_AT && (
+            <span className={text.length >= REQUEST_NEAR_LIMIT ? styles.charCountWarn : styles.charCount}>
+              {t('team.charCount', { used: String(text.length), max: String(REQUEST_MAX) })}
+            </span>
+          )}
+        </span>
+        <textarea className={`${styles.input} ${styles.text}`} value={text} maxLength={REQUEST_MAX} placeholder={t('team.placeholder')} onChange={(event) => { setText(event.target.value) }} onKeyDown={onKeyDown} />
       </label>
       <AttachedFiles t={t} files={files} setFiles={setFiles} addFiles={addFiles} />
       <div className={styles.actions}>
         <button type="button" className={styles.send} disabled={!canSend} onClick={() => { void send() }}>{busy ? t('team.sending') : t('team.send')}</button>
         <a className={styles.link} href="/__dsh_a2a_nexus/" target="_blank" rel="noreferrer">{t('team.open')}</a>
       </div>
-      {note !== undefined && <p role="status" className={note.tone === 'ok' ? styles.ok : styles.error}>{note.text}</p>}
+      {note !== undefined && <p role="status" aria-live="polite" className={note.tone === 'ok' ? styles.ok : styles.error}>{note.text}</p>}
       <SentList t={t} sent={sent} />
     </div>
   )

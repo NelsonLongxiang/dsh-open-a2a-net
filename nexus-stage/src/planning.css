@@ -155,6 +155,7 @@
   background:var(--toolbar-bg); border:1px solid var(--card-line); border-radius:6px}
 #dsh-plan .p-search-hit{padding:5px 10px; font-size:12px; color:var(--ink); cursor:pointer; white-space:nowrap; overflow:hidden; text-overflow:ellipsis}
 #dsh-plan .p-search-hit:hover, #dsh-plan .p-search-hit.active{background:var(--uupm-wash-15)}
+#dsh-plan .p-search-empty{padding:7px 10px; font-size:12px; color:var(--ink-muted)}
 #dsh-plan .p-node .prio{position:absolute; top:6px; right:8px; font-size:10px; color:var(--ink-muted);
   border:1px solid var(--card-line); border-radius:4px; padding:0 5px}
 
@@ -204,6 +205,11 @@
 #dsh-plan .p-legend i{display:inline-block; width:18px; border-top:2px solid var(--uupm-edge-member);
   vertical-align:middle; margin-right:6px}
 #dsh-plan .p-legend i.dashed{border-top-style:dashed}
+#dsh-plan .p-legend-keys{display:flex; flex-wrap:wrap; gap:4px 10px; margin-top:6px; padding-top:6px;
+  border-top:1px solid var(--card-line)}
+#dsh-plan .p-legend-key{display:inline-flex; align-items:center; gap:3px; white-space:nowrap}
+#dsh-plan .p-legend-key kbd{font:10px/1.3 ui-monospace,Cascadia,Consolas,monospace; color:var(--ink);
+  border:1px solid var(--card-line); border-radius:4px; padding:0 4px; background:var(--uupm-bg-2)}
 
 /* ── narrow board (<680px): the HUD stacks instead of colliding ──
    The toolbar, status chip and legend are absolutely placed for a wide
@@ -252,7 +258,7 @@
 #dsh-plan .p-node.remote .prio{color:var(--ink)}
 /* gh#20 W-A link badge: linked green / stranger gray (fleet reserved);
    the ✓/✗ verified mark rides inside the same chip. */
-#dsh-plan .p-node .prio.lnk-linked{color:var(--live, #2e9e5b); border-color:var(--live, #2e9e5b)}
+#dsh-plan .p-node .prio.lnk-linked{color:var(--edge-live); border-color:var(--edge-live)}
 #dsh-plan .p-node .prio.lnk-stranger{color:var(--ink-muted); border-color:var(--card-line)}
 #dsh-plan .e-activity{stroke:var(--accent); stroke-width:2; stroke-dasharray:8 6; stroke-opacity:.9}
 #dsh-plan .e-federal{stroke:var(--federal); stroke-width:1.5; stroke-dasharray:6 5; stroke-opacity:.5}
@@ -268,8 +274,9 @@
 #dsh-plan .p-status:active{background:var(--uupm-wash-12)}
 #dsh-plan .p-status:focus-visible{outline:2px solid var(--accent); outline-offset:2px}
 
-#dsh-plan .p-menu{position:fixed; z-index:5; min-width:170px; display:grid; padding:4px; gap:2px;
-  background:var(--toolbar-bg); border:1px solid var(--card-line); border-radius:8px}
+/* Over the card on the right (20), under the conversation (22). */
+#dsh-plan .p-menu{position:fixed; z-index:21; min-width:170px; display:grid; padding:4px; gap:2px;
+  background:var(--surface); border:1px solid var(--card-line); border-radius:8px}
 #dsh-plan .p-menu [role=menuitem]{background:transparent; color:var(--ink); border:1px solid transparent;
   border-radius:6px; padding:6px 10px; font:inherit; text-align:left; cursor:pointer; white-space:nowrap}
 #dsh-plan .p-menu [role=menuitem]:hover{border-color:var(--card-line); background:var(--uupm-wash-8)}
@@ -277,7 +284,7 @@
 #dsh-plan .p-menu [role=menuitem]:focus-visible{outline:2px solid var(--accent); outline-offset:1px}
 #dsh-plan .p-menu [role=menuitem][aria-disabled=true]{color:var(--ink-muted); cursor:not-allowed}
 
-#dsh-plan .p-dialog{position:absolute; inset:0; z-index:6; display:grid; place-items:center;
+#dsh-plan .p-dialog{position:absolute; inset:0; z-index:21; display:grid; place-items:center;
   background:var(--scrim)}
 #dsh-plan .p-dialog-panel{min-width:300px; padding:14px 16px; display:grid; gap:10px;
   background:var(--uupm-bg-2); border:1px solid var(--card-line); border-radius:10px}
@@ -308,12 +315,12 @@
 /* Panel-slim migration: the unjoined-sessions join affordance on the toolbar. */
 #dsh-plan .p-netbtn{color:var(--ink-muted)}
 #dsh-plan .p-netbtn:not([disabled]){color:var(--ink)}
-#dsh-plan .p-netmenu{max-height:240px; overflow:auto}
+#dsh-plan .p-netmenu{max-height:min(240px, var(--room)); overflow:auto}
 
 /* ── Node list drawer (network-membership-display): teamed nodes hold the
    canvas; every other session is managed here, switched by host. ── */
 #dsh-plan .p-nodebtn{color:var(--ink)}
-#dsh-plan .p-nodelist{min-width:300px; max-width:340px; max-height:420px; overflow:auto; padding:6px;
+#dsh-plan .p-nodelist{min-width:300px; max-width:340px; max-height:min(420px, var(--room)); overflow:auto; padding:6px;
   /* .p-menu is a grid: an auto column grows to the rows' max-content and pushes the row buttons out of view. */
   grid-template-columns:minmax(0,1fr)}
 #dsh-plan .p-nodelist-head{display:flex; align-items:center; justify-content:space-between; gap:8px;
@@ -364,7 +371,7 @@
 #dsh-plan .p-frame.selected{outline:1px solid var(--frame-ink)}
 /* 协作提示 chip (scope-hints-chip.ts): peer canvases that hold a local session beside an undeclared peer session. */
 #dsh-plan .p-hintbtn{color:var(--accent)}
-#dsh-plan .p-hintmenu{max-height:320px; max-width:340px; overflow:auto}
+#dsh-plan .p-hintmenu{max-height:min(320px, var(--room)); max-width:340px; overflow:auto}
 #dsh-plan .p-hint{display:grid; gap:4px; padding:6px 4px; border-bottom:1px solid var(--card-line)}
 #dsh-plan .p-hint:last-child{border-bottom:none}
 #dsh-plan .p-hint p{margin:0; font-size:12px; line-height:1.5; color:var(--ink)}

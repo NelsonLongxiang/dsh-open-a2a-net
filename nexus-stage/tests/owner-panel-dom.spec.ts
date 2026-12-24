@@ -16,7 +16,7 @@ function bench(owner?: { read: ReturnType<typeof vi.fn>; write: ReturnType<typeo
   const v = createWorkbench({
     now: () => NOW,
     abandon: vi.fn(async () => true),
-    copy: vi.fn(),
+    copy: vi.fn(async () => true),
     canvasOp: vi.fn(async () => true),
     ownerSettingsRead: read,
     ownerSettingsWrite: write,
@@ -59,7 +59,7 @@ describe('gh#34 owner three-key panel', () => {
   })
 
   it('an absent owner face (old host) degrades with a note, no controls', async () => {
-    const v = createWorkbench({ now: () => NOW, abandon: vi.fn(async () => true), copy: vi.fn(), canvasOp: vi.fn(async () => true) })
+    const v = createWorkbench({ now: () => NOW, abandon: vi.fn(async () => true), copy: vi.fn(async () => true), canvasOp: vi.fn(async () => true) })
     document.body.appendChild(v.root)
     v.update(state)
     v.root.querySelector<HTMLElement>('[data-testid="wb-owner-btn"]')!.click()

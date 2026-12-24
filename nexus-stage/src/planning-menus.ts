@@ -55,6 +55,27 @@ export interface PlanningMenus {
   setUnjoined(sessions: ReadonlyArray<PlanningSession>): void
 }
 
+/** Puts a popover that is in the page at that place, moved as far as it takes to keep it inside the window. */
+export function place(el: HTMLElement, left: number, top: number): void {
+  el.style.left = `${String(Math.max(8, Math.min(left, window.innerWidth - el.offsetWidth - 8)))}px`
+  el.style.top = `${String(Math.max(8, Math.min(top, window.innerHeight - el.offsetHeight - 8)))}px`
+}
+
+/** Puts one under its button. What does not fit the window scrolls (`--room` in the style sheet): it must not cover the button that closes it. */
+export function placeUnder(el: HTMLElement, button: HTMLElement): void {
+  const { left, bottom } = button.getBoundingClientRect()
+  el.style.setProperty('--room', `${String(Math.max(120, window.innerHeight - bottom - 14))}px`)
+  place(el, left, bottom + 6)
+}
+
+/** Shuts what lies open on the board, the last one opened, in the way it does so itself: Escape is its key wherever the
+ *  focus is, for a press on its words puts the focus on the board. Says whether something was open. */
+export function shutTop(board: HTMLElement): boolean {
+  const top = Array.from(board.querySelectorAll(':scope > .p-menu, :scope > .p-dialog')).at(-1)
+  top?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }))
+  return top !== undefined
+}
+
 export function createPlanningMenus(d: MenusDeps): PlanningMenus {
   const { root, netBtn, signal, model } = d
 
@@ -215,7 +236,7 @@ export function createPlanningMenus(d: MenusDeps): PlanningMenus {
     cancelBtn.addEventListener('click', close)
     input.addEventListener('keydown', (ev) => {
       const e = ev as KeyboardEvent
-      if (e.key === 'Enter') { e.preventDefault(); void confirm() }
+      if (e.key === 'Enter') { e.preventDefault(); if (!e.repeat) void confirm() }
       if (e.key === 'Escape') { e.preventDefault(); close() }
     })
     // The board's own presses and wheel never see what happens in here: a press focuses a field, the wheel scrolls the list.
@@ -251,6 +272,15 @@ export function createPlanningMenus(d: MenusDeps): PlanningMenus {
     netMenu?.remove()
     netMenu = null
   }
+  // Outside-click dismissal: the dropdown lives at root level, so canvas presses never reach a menu-local handler, and
+  // focus leaves with the first outside click, killing the Escape path too (the stuck-dropdown defect the owner hit). The
+  // trigger button stays exempt so its click still toggles. One listener for all openings.
+  document.addEventListener('pointerdown', (ev) => {
+    if (netMenu === null) return
+    const t = ev.target as Element | null
+    if (t !== null && (t.closest('.p-netmenu') !== null || t === netBtn || netBtn.contains(t))) return
+    closeNetMenu()
+  }, signal)
   function toggleNetMenu(): void {
     if (netMenu !== null) { closeNetMenu(); return }
     if (lastUnjoined.length === 0) return
@@ -269,9 +299,7 @@ export function createPlanningMenus(d: MenusDeps): PlanningMenus {
     // #dsh-plan-scoped, and root has no transformed ancestor, so fixed
     // positioning stays viewport-relative.
     root.appendChild(el)
-    const rect = netBtn.getBoundingClientRect()
-    el.style.left = `${String(Math.min(rect.left, window.innerWidth - 220))}px`
-    el.style.top = `${String(Math.max(8, rect.top - (lastUnjoined.length * 30 + 10)))}px`
+    placeUnder(el, netBtn)
     el.addEventListener('keydown', (ev) => {
       if ((ev as KeyboardEvent).key === 'Escape') {
         ev.stopPropagation()
@@ -280,17 +308,6 @@ export function createPlanningMenus(d: MenusDeps): PlanningMenus {
       }
     })
     el.querySelector('button')?.focus()
-    // Outside-click dismissal: the dropdown lives at root level, so canvas
-    // presses never reach a menu-local handler — and focus leaves with the
-    // first outside click, killing the Escape path too (the stuck-dropdown
-    // defect the owner hit). The trigger button stays exempt so its click
-    // still toggles.
-    document.addEventListener('pointerdown', (ev) => {
-      if (netMenu === null) return
-      const t = ev.target as Element | null
-      if (t !== null && (t.closest('.p-netmenu') !== null || t === netBtn || netBtn.contains(t))) return
-      closeNetMenu()
-    }, signal)
   }
 
   function closeMenu(): void {

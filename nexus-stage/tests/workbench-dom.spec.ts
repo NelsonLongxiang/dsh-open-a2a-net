@@ -13,7 +13,7 @@ const NOW = 1_700_000_000_000
 
 function bench(extra: Partial<WorkbenchDeps> = {}) {
   const abandon = vi.fn(async () => true)
-  const copy = vi.fn()
+  const copy = vi.fn(async (_text: string) => true)
   const canvasOp = vi.fn(async () => true)
   const dispatchQuick = vi.fn(async () => ({ ok: true, task_id: 'direct-qqqq1111' }))
   const sessionLog = vi.fn(async () => ({ ok: true, messages: [
@@ -149,7 +149,7 @@ describe('workbench merged stage (canvas mode)', () => {
     const activate = vi.fn()
     const deactivate = vi.fn()
     const v = createWorkbench({
-      now: () => NOW, abandon: vi.fn(async () => true), copy: vi.fn(), canvasOp: vi.fn(async () => true),
+      now: () => NOW, abandon: vi.fn(async () => true), copy: vi.fn(async () => true), canvasOp: vi.fn(async () => true),
       board: { root: boardRoot, activate, deactivate, available: () => available },
     })
     document.body.appendChild(v.root)
@@ -178,7 +178,7 @@ describe('workbench merged stage (canvas mode)', () => {
     const activate = vi.fn()
     const deactivate = vi.fn()
     const v = createWorkbench({
-      now: () => NOW, abandon: vi.fn(async () => true), copy: vi.fn(), canvasOp: vi.fn(async () => true),
+      now: () => NOW, abandon: vi.fn(async () => true), copy: vi.fn(async () => true), canvasOp: vi.fn(async () => true),
       board: { root: boardRoot, activate, deactivate, available: () => available },
     })
     document.body.appendChild(v.root)
@@ -483,9 +483,15 @@ describe('workbench panels', () => {
     const area = pane.querySelector('.wb-textarea') as HTMLTextAreaElement
     select.value = 'dsh/11111111'
     area.value = '做点工作并回报'
-    v.update(state) // a poll must not wipe user input
+    document.body.append(v.root)
+    v.selectTab('plan')
+    area.focus()
+    v.update({ ...state, tasksDead: [] }) // a poll must not wipe user input, nor take the field away under it, also when the list above it changes
     const areaAfter = pane.querySelector('.wb-textarea') as HTMLTextAreaElement
     expect(areaAfter.value).toBe('做点工作并回报')
+    expect(document.activeElement).toBe(area)
+    expect(text(pane)).not.toContain('清账')
+    v.root.remove()
     const btn = [...pane.querySelectorAll('button')].find(b => text(b) === '复制任务书')!
     btn.click()
     expect(copy.mock.calls[0]![0]).toBe('a2a_route 派单 → dsh/11111111：\n做点工作并回报')
@@ -956,7 +962,7 @@ describe('quick dispatch form (0.6.9)', () => {
 
   it('a refused dispatch surfaces the reason in the note', async () => {
     const dispatchQuick = vi.fn(async () => ({ ok: false, error: 'rate limited: one quick dispatch per 5s per client' }))
-    const v = createWorkbench({ now: () => NOW, abandon: vi.fn(async () => true), copy: vi.fn(), canvasOp: vi.fn(async () => true), dispatchQuick })
+    const v = createWorkbench({ now: () => NOW, abandon: vi.fn(async () => true), copy: vi.fn(async () => true), canvasOp: vi.fn(async () => true), dispatchQuick })
     document.body.appendChild(v.root)
     v.update(state)
     const card = openTeam(v)
@@ -967,7 +973,7 @@ describe('quick dispatch form (0.6.9)', () => {
   })
 
   it('hides the form entirely when the dep is absent (graceful degradation)', () => {
-    const v = createWorkbench({ now: () => NOW, abandon: vi.fn(async () => true), copy: vi.fn(), canvasOp: vi.fn(async () => true) })
+    const v = createWorkbench({ now: () => NOW, abandon: vi.fn(async () => true), copy: vi.fn(async () => true), canvasOp: vi.fn(async () => true) })
     document.body.appendChild(v.root)
     v.update(state)
     openTeam(v)
@@ -1022,14 +1028,14 @@ describe('inline transcript (0.6.11)', () => {
 
   it('explains failure, and says so when the transcript dep is absent', async () => {
     const failing = vi.fn(async () => ({ ok: false, error: 'no log artifact for this session' }))
-    const v = createWorkbench({ now: () => NOW, abandon: vi.fn(async () => true), copy: vi.fn(), canvasOp: vi.fn(async () => true), sessionLog: failing })
+    const v = createWorkbench({ now: () => NOW, abandon: vi.fn(async () => true), copy: vi.fn(async () => true), canvasOp: vi.fn(async () => true), sessionLog: failing })
     document.body.appendChild(v.root)
     v.update(state)
     openSession(v)
     await vi.waitFor(() => expect(text(v.root.querySelector('.wb-chat-log'))).toContain('无法读取（no log artifact'))
     expect(v.root.querySelector('.wb-chat-log .wb-chat-empty.is-error')).not.toBeNull()
 
-    const bare = createWorkbench({ now: () => NOW, abandon: vi.fn(async () => true), copy: vi.fn(), canvasOp: vi.fn(async () => true) })
+    const bare = createWorkbench({ now: () => NOW, abandon: vi.fn(async () => true), copy: vi.fn(async () => true), canvasOp: vi.fn(async () => true) })
     document.body.appendChild(bare.root)
     bare.update(state)
     const item = [...bare.root.querySelectorAll('.wb-item-label')].find(n => text(n).includes('scout-01'))!
@@ -1043,7 +1049,7 @@ describe('inline transcript (0.6.11)', () => {
   it('remote rows without the proxy dep keep the honest note instead of a transcript', () => {
     // 0.6.15: the proxy read face is opt-in — without the dep the chat says
     // where the records live instead of guessing.
-    const v = createWorkbench({ now: () => NOW, abandon: vi.fn(async () => true), copy: vi.fn(), canvasOp: vi.fn(async () => true), sessionLog: vi.fn(async () => ({ ok: true, messages: [] })) })
+    const v = createWorkbench({ now: () => NOW, abandon: vi.fn(async () => true), copy: vi.fn(async () => true), canvasOp: vi.fn(async () => true), sessionLog: vi.fn(async () => ({ ok: true, messages: [] })) })
     document.body.appendChild(v.root)
     v.update(state)
     const item = [...v.root.querySelectorAll('.wb-item-label')].find(n => text(n).includes('remote-host'))!
@@ -1092,7 +1098,7 @@ describe('local log archive section (0.6.12)', () => {
     v.update(state)
     await vi.waitFor(() => expect(text(v.root.querySelector('.wb-directory')).includes('本机日志 · 1')).toBe(true))
     expect(text(v.root.querySelector('.wb-tab[data-sec="directory"] .wb-tab-badge'))).toBe('1/2')
-    const bare = createWorkbench({ now: () => NOW, abandon: vi.fn(async () => true), copy: vi.fn(), canvasOp: vi.fn(async () => true), sessionLog: vi.fn(async () => ({ ok: true, messages: [] })) })
+    const bare = createWorkbench({ now: () => NOW, abandon: vi.fn(async () => true), copy: vi.fn(async () => true), canvasOp: vi.fn(async () => true), sessionLog: vi.fn(async () => ({ ok: true, messages: [] })) })
     document.body.appendChild(bare.root)
     bare.update(state)
     await Promise.resolve()
@@ -1124,7 +1130,7 @@ describe('node chat drawer (0.6.13)', () => {
     // 0.6.15: with remoteSessionLog wired the peer face becomes a drill-down
     // (see the 0.6.15 describe); the honest note remains the no-dep fallback.
     const sessionLog = vi.fn(async () => ({ ok: true, messages: [] }))
-    const v = createWorkbench({ now: () => NOW, abandon: vi.fn(async () => true), copy: vi.fn(), canvasOp: vi.fn(async () => true), sessionLog })
+    const v = createWorkbench({ now: () => NOW, abandon: vi.fn(async () => true), copy: vi.fn(async () => true), canvasOp: vi.fn(async () => true), sessionLog })
     document.body.appendChild(v.root)
     v.update(state)
     v.openNodeChat('peer-10.20.30.11:13080')
@@ -1197,7 +1203,7 @@ describe('remote chat through the proxy (0.6.15)', () => {
 
   it('a peer listing failure surfaces the proxy error inline', async () => {
     const failing = vi.fn(async () => ({ ok: false, error: 'remote log unavailable — http://10.20.30.11:13080' }))
-    const v = createWorkbench({ now: () => NOW, abandon: vi.fn(async () => true), copy: vi.fn(), canvasOp: vi.fn(async () => true), remoteSessionLog: failing })
+    const v = createWorkbench({ now: () => NOW, abandon: vi.fn(async () => true), copy: vi.fn(async () => true), canvasOp: vi.fn(async () => true), remoteSessionLog: failing })
     document.body.appendChild(v.root)
     v.update(state)
     v.openNodeChat('peer-10.20.30.11:13080')
@@ -1258,6 +1264,15 @@ describe('chat UI conventions (0.6.17)', () => {
     const areaThird = v.root.querySelector('.wb-dispatch-text') as HTMLTextAreaElement
     expect(document.activeElement).toBe(areaThird)
     expect(areaThird.selectionStart).toBe(4)
+  })
+
+  it('Escape that drops a word being typed with an input method leaves the conversation open', () => {
+    const { v } = bench()
+    v.update(state)
+    const chat = openScoutChat(v)
+    const composing = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true, isComposing: true })
+    chat.querySelector('.wb-dispatch-text')!.dispatchEvent(composing)
+    expect([chat.classList.contains('is-open'), composing.defaultPrevented]).toEqual([true, false])
   })
 
   it('Escape closes the drawer; focus lands in the composer on open only', () => {

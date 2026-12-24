@@ -48,7 +48,7 @@ import { boardBounds, fitBelowHud, hudBottomOf } from './planning-fit'
 import { WorldModel, nodeRect, deriveInitialFrame, homeTeams, planSeatClear, planTeamClusters, NODE_W, NODE_H } from './world'
 import { applyAction, settleAction, actionTeam, innermostFrameAt, reorderOps, yOrderedMembers, type CanvasAction } from './canvas-ops'
 import { frameHue } from './planning-frame-hue'
-import { createPlanningMenus } from './planning-menus'
+import { createPlanningMenus, shutTop } from './planning-menus'
 import { createNodeFlyer, mountBoardSearch } from './planning-search'
 import { applyBoardRelayout } from './planning-relayout'
 import { createDissolveGuard, mirrorRoute } from './planning-mirror'
@@ -393,7 +393,7 @@ export function createPlanningView(deps: PlanningDeps): PlanningView {
         const seen = new Set<string>()
         for (const child of team.children ?? []) {
           seen.add(child.ref)
-          let chip = chipBox.querySelector<HTMLElement>(`[data-ref="${CSS.escape(child.ref)}"]`)
+          let chip = Array.from(chipBox.children).find((e): e is HTMLElement => (e as HTMLElement).dataset.ref === child.ref) ?? null
           if (chip === null) {
             chip = buildChildChip(document, child, () => { notice('info', `${child.label}：只读席位请到该团队自己的页面`) })
             // S3 review F1/F3: the stepper buttons read the CURRENT slots from dataset each click (a re-render updates
@@ -703,7 +703,8 @@ export function createPlanningView(deps: PlanningDeps): PlanningView {
       ev.preventDefault()
       return
     }
-    if (target !== null && target.closest('button, input, textarea, select, .p-toolbar, .p-search, .p-lamp, .p-status, .p-legend, .p-nodelist, .p-menu') !== null) return // HUD chrome owns its presses (no marquee / preventDefault: that stole the search box's focus — and, first, its native right-click menu)
+    if (target !== null && (target.closest('button, input, textarea, select, .p-toolbar, .p-search, .p-lamp, .p-status, .p-legend, .p-nodelist, .p-menu') !== null || (ev.button === 0 && !spaceDown && target.closest('.planning-root-chip') !== null))) return // HUD chrome owns its presses (no marquee / preventDefault: that stole the search box's focus — and, first, its native right-click menu)
+    search.leave() // a press the board cancels leaves the focus where it was
     undoBefore = layoutUndo.capture() // committed at pointerUp only if this press moved something
     const p = localXY(root, ev)
     // 右键按下：按住拖动 = 平移（Figma 惯例），原地抬起 = 上下文菜单。
@@ -979,16 +980,12 @@ export function createPlanningView(deps: PlanningDeps): PlanningView {
   }
 
   function key(ev: SeamKey): void {
+    if (ev.key === 'Escape' && shutTop(root)) { ev.preventDefault(); return }
     if (menus.isDialogOpen() || (ev.target as Element | null)?.closest?.('.p-search') !== null) return // modal / search box own their keys
     if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'k') { ev.preventDefault(); search.focus(); return } // W1 Ctrl+K
     if ((ev.ctrlKey || ev.metaKey) && !ev.shiftKey && ev.key.toLowerCase() === 'z') { ev.preventDefault(); undoLayout(); return }
     if (ev.ctrlKey || ev.metaKey) return // browser/OS chords stay browser/OS
-    if (menus.isMenuOpen()) {
-      // The menu owns most keys (its own handler navigates); Escape still
-      // closes from here so a seam/keyboard Esc never gets lost.
-      if (ev.key === 'Escape') { menus.closeMenu(); ev.preventDefault() }
-      return
-    }
+    if (menus.isMenuOpen()) return // its own handler navigates
     if (ev.key === ' ' && ev.target === root) { spaceDown = true; ev.preventDefault(); return }
     // 键盘全等路径（WCAG 2.2 Dragging Movements）：
     if (frameSelection.keyboard(ev)) return
@@ -1023,7 +1020,7 @@ export function createPlanningView(deps: PlanningDeps): PlanningView {
     if (ev.key === '=' || ev.key === '+') { zoomCenter(1.2); return }
     if (ev.key === '-') { zoomCenter(1 / 1.2); return }
     if (ev.key === 'Escape') {
-      if (menus.isMenuOpen()) { menus.closeMenu(); render(); return } // menu > clear selection
+      if (model.selectedIds().length > 0 || frameSelection.names().length > 0) ev.preventDefault() // one Escape, one thing: a card stays open
       model.setSelection([]); frameSelection.clear()
       render()
       return

@@ -223,6 +223,34 @@ describe('A2aControl (activity feed)', () => {
     expect(screen.queryByText('Canvas teams')).toBeNull()
   })
 
+  it('supports keyboard jump (Enter / Space) on jumpable activity rows and closes the popover on Escape', async () => {
+    stateActivity = [{ ts: Date.now(), dir: 'in', team: 'dsh/agent-1', peer: '', ok: true }]
+    mountControl()
+    const trigger = screen.getByRole('button', { name: 'A2A network' })
+    fireEvent.click(trigger)
+    const rowText = await screen.findByText('dsh/agent-1')
+    const jumpRow = rowText.closest('[role="button"]') as HTMLElement
+    expect(jumpRow).not.toBeNull()
+    expect(jumpRow.tabIndex).toBe(0)
+    fireEvent.keyDown(jumpRow, { key: 'Enter' })
+    fireEvent.keyDown(jumpRow, { key: ' ' })
+    expect(openSession).toHaveBeenCalledTimes(2)
+    expect(openSession).toHaveBeenCalledWith('agent-1')
+
+    // Opening it put the focus into the host's own box: there Escape drops a word being typed, or stops a reply.
+    const box = document.body.appendChild(document.createElement('textarea'))
+    box.focus()
+    expect(fireEvent.keyDown(box, { key: 'Escape' })).toBe(true)
+    expect(screen.queryByRole('dialog')).not.toBeNull()
+    expect(document.activeElement).toBe(box)
+    box.remove()
+
+    expect(fireEvent.keyDown(jumpRow, { key: 'Escape' })).toBe(false)
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(document.activeElement).toBe(trigger)
+    expect(fireEvent.keyDown(trigger, { key: 'Escape' })).toBe(true) // shut, it leaves the key alone
+  })
+
   // 0.6.10: the click-to-reach receive face (0.6.7 BroadcastChannel, 0.6.8
   // ?dsh-a2a-open deep link) is removed by ruling — 禁止任何跳转，全部使用
   // 响应式布局. The workbench's inline 快派 form is the only cross-surface

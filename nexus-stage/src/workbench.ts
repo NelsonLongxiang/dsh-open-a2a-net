@@ -24,6 +24,7 @@ import { createSeatNameEditor } from './seat-name-editor'
 import { createCliHomePicker, type CliHomeOptions } from './cli-home-picker'
 import { createMemberProvenancePicker, type ProvenanceChoice } from './member-provenance-picker'
 import { createRailTabs } from './wb-rail'
+import { shutTop } from './planning-menus'
 import { createSuperagentPane, type SaState, type SuperagentPaneDeps } from './wb-superagent'
 import { createHostPairingsPanel, type HostPairingsDeps, type HostPairingsPanel } from './wb-host-pairings'
 import { createReceiverRecovery, type RecoveryJson } from './request-recovery-panel'
@@ -250,8 +251,8 @@ export interface WorkbenchDeps {
    *  readable-session listing. Optional — without it remote/peer chat
    *  shows the honest where-the-records-live note. */
   remoteSessionLog?(query: { team?: string; peer?: string; id?: string; limit?: number }): Promise<{ ok: boolean; messages?: Array<{ role: string; text: string }>; sessions?: Array<{ id: string; mtimeMs: number; sizeBytes: number }>; error?: string; via?: string }>
-  /** Copy text to the clipboard; drafts are pasteable task briefs. */
-  copy(text: string): void
+  /** Copy text to the clipboard; drafts are pasteable task briefs. Says whether it is there now: the browser may refuse. */
+  copy(text: string): Promise<boolean>
   // 0.6.10: openLocal/openRemote (0.6.7/0.6.8 jump affordances) removed by
   // ruling — 禁止任何跳转，全部使用响应式布局. dispatchQuick is the only
   // reach primitive and it stays on this page.
@@ -355,6 +356,23 @@ const SECTION_DEFS: ReadonlyArray<{ key: WorkbenchSection; label: string }> = [
   { key: 'team', label: '团队' },
 ]
 
+const inField = (at: EventTarget | null): boolean => at instanceof HTMLTextAreaElement || at instanceof HTMLInputElement || at instanceof HTMLSelectElement
+
+/** What a space presses. Anywhere else it writes, or turns the pages of what scrolls. */
+const PRESSED = 'button, [role="button"], .p-node'
+
+/**
+ * A key held down does the same thing over and over, each time a request of its own: within `page` Enter, a space and Delete
+ * act once. They go on where they write or take away what is written, and a space where it turns pages.
+ */
+export function pressOnce(page: HTMLElement): void {
+  page.addEventListener('keydown', ev => {
+    const at = ev.target as Element
+    const acts = ev.key === 'Enter' ? !(at instanceof HTMLTextAreaElement) : ev.key === ' ' ? at.matches(PRESSED) : (ev.key === 'Delete' || ev.key === 'Backspace') && !inField(at)
+    if (ev.repeat && acts) { ev.preventDefault(); ev.stopPropagation() }
+  }, true)
+}
+
 export function createWorkbench(deps: WorkbenchDeps): Workbench {
   const board = deps.board
   let mode: WorkbenchMode = 'data'
@@ -372,7 +390,8 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
   const memberAddRequests = new Map<string, { busy: boolean; message: string; failed: boolean }>()
   // Quick-dispatch form (0.6.9), cached per target routing team the same
   // draftForm way: a textarea's draft must survive the 3s poll remount.
-  let dispatchForm: { team: string; form: HTMLFormElement; text: HTMLTextAreaElement; note: HTMLElement } | null = null
+  /** By team: what was not sent yet is still there when its card opens again. */
+  const dispatchForms = new Map<string, { form: HTMLFormElement; text: HTMLTextAreaElement; note: HTMLElement }>()
   // 0.6.12: readable local logs (host-scope list, newest first). Refreshed
   // opportunistically per poll; rows render in the directory's 本机日志 section.
   let logRows: Array<{ id: string; mtimeMs: number; sizeBytes: number }> = []
@@ -393,8 +412,20 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
   menuBtn.type = 'button'
   menuBtn.dataset.testid = 'wb-menu'
   menuBtn.setAttribute('aria-label', '打开目录抽屉')
+  menuBtn.setAttribute('aria-expanded', 'false')
   menuBtn.textContent = '☰'
-  menuBtn.addEventListener('click', () => { root.classList.toggle('is-rail-open'); syncRecoveryView() })
+  const setRailOpen = (open: boolean, restoreFocus = false): void => {
+    root.classList.toggle('is-rail-open', open)
+    menuBtn.setAttribute('aria-expanded', String(open))
+    syncRecoveryView()
+    if (!open && restoreFocus) menuBtn.focus()
+  }
+  /** Whether the rail lies over the page as a drawer right now: on a wide screen it never does (workbench.css). */
+  const isDrawer = (): boolean => root.classList.contains('is-rail-open') && window.innerWidth < 1024
+  menuBtn.addEventListener('click', () => {
+    setRailOpen(!root.classList.contains('is-rail-open'))
+    if (isDrawer()) railCloseBtn.focus() // the drawer lies over the button that opened it
+  })
   header.appendChild(menuBtn)
   const title = el('div', 'wb-title')
   title.appendChild(el('span', 'wb-title-main')).textContent = 'A2A 工作台'
@@ -407,9 +438,22 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
   ownerBtn.type = 'button'
   ownerBtn.dataset.testid = 'wb-owner-btn'
   ownerBtn.setAttribute('aria-label', '主人设置')
+  ownerBtn.setAttribute('aria-expanded', 'false')
   ownerBtn.title = '主人设置：席位名 / 可见性 / 发布'
   ownerBtn.textContent = '⚙'
-  ownerBtn.addEventListener('click', () => { ownerPanelOpen = !ownerPanelOpen; if (!ownerPanelOpen) recoveryOwner?.invalidate(); renderOwnerPanel() })
+  ownerBtn.addEventListener('click', () => {
+    if (ownerPanelOpen) { shutOwnerPanel(); renderInspector(); return }
+    ownerPanelOpen = true
+    ownerBtn.setAttribute('aria-expanded', 'true')
+    renderOwnerPanel()
+  })
+  const shutOwnerPanel = (): void => {
+    ownerPanelOpen = false
+    ownerBtn.setAttribute('aria-expanded', 'false')
+    recoveryOwner?.invalidate()
+  }
+  /** Back to what lay below it: the card that was open, or nothing. */
+  const leaveOwnerPanel = (): void => { shutOwnerPanel(); renderInspector(); ownerBtn.focus() }
   header.appendChild(ownerBtn)
   const headerStats = el('div', 'wb-header-stats')
   header.appendChild(headerStats)
@@ -417,9 +461,11 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
   railToggle.type = 'button'
   railToggle.dataset.testid = 'wb-rail-toggle'
   railToggle.setAttribute('aria-label', '折叠/展开侧栏')
+  railToggle.setAttribute('aria-expanded', 'true')
   railToggle.textContent = '◧'
   railToggle.addEventListener('click', () => {
-    root.classList.toggle('is-rail-collapsed')
+    const collapsed = root.classList.toggle('is-rail-collapsed')
+    railToggle.setAttribute('aria-expanded', String(!collapsed))
     syncRecoveryView()
     // The stage width changed while the board fills it → re-sync its view
     // size (idempotent; focus side effect is harmless in a shell toggle).
@@ -438,6 +484,20 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
     },
   })
   const rail = railTabs.root
+  // Narrow screens (<1024px): the fixed drawer covers the header ☰ trigger,
+  // so give the drawer its own close header and a tap-outside backdrop scrim.
+  const railDrawerHead = el('div', 'wb-rail-head')
+  railDrawerHead.appendChild(el('span', 'wb-rail-head-title')).textContent = '工作台侧栏'
+  const railCloseBtn = el('button', 'wb-icon-btn wb-rail-close')
+  railCloseBtn.type = 'button'
+  railCloseBtn.setAttribute('aria-label', '关闭侧栏')
+  railCloseBtn.textContent = '✕'
+  railCloseBtn.addEventListener('click', () => setRailOpen(false, true))
+  railDrawerHead.appendChild(railCloseBtn)
+  rail.prepend(railDrawerHead)
+  const railScrim = el('div', 'wb-rail-scrim')
+  railScrim.setAttribute('aria-hidden', 'true')
+  railScrim.addEventListener('click', () => setRailOpen(false, true))
 
   const directoryBody = el('div', 'wb-directory')
   directoryBody.addEventListener('dragstart', event => {
@@ -460,6 +520,15 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
   searchInput.addEventListener('input', () => {
     searchText = searchInput.value.trim().toLowerCase()
     renderSidebar()
+  })
+  searchInput.addEventListener('keydown', ev => {
+    if (ev.key === 'Escape' && searchInput.value !== '') {
+      ev.preventDefault()
+      ev.stopPropagation()
+      searchInput.value = ''
+      searchText = ''
+      renderSidebar()
+    }
   })
   directoryTools.appendChild(searchInput)
   const filterRow = el('div', 'wb-filters')
@@ -527,11 +596,29 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
   inspectorClose.type = 'button'
   inspectorClose.setAttribute('aria-label', '关闭详情')
   inspectorClose.textContent = '✕'
-  inspectorClose.addEventListener('click', () => { ownerPanelOpen = false; recoveryOwner?.invalidate(); select(undefined) })
+  inspectorClose.addEventListener('click', () => select(undefined))
   inspectorHead.appendChild(inspectorClose)
   inspector.appendChild(inspectorHead)
   const inspectorBody = el('div', 'wb-inspector-body')
   inspector.appendChild(inspectorBody)
+
+  pressOnce(root)
+
+  // Escape closes what lies on top, one thing at a time: a narrow screen's side drawer, the conversation (its own listener
+  // comes after this one), what is open on the board, the owner's settings, the card. In a field the key is the field's:
+  // there it clears a search and, with an input method, drops the word being typed.
+  const onShellKeyDown = (ev: KeyboardEvent): void => {
+    if (ev.key !== 'Escape' || ev.defaultPrevented || !root.isConnected || (chat.isOpen() && !isDrawer())) return
+    if (inField(ev.target)) return
+    if (isDrawer()) setRailOpen(false, true)
+    else if (board === undefined || !shutTop(board.root)) {
+      if (ownerPanelOpen) leaveOwnerPanel()
+      else if (selection !== undefined) select(undefined)
+      else return
+    }
+    ev.preventDefault()
+  }
+  document.addEventListener('keydown', onShellKeyDown)
 
   // ── Node chat drawer (0.6.13; rewritten 2026-10-23 as wb-chat) ──
   // Clicking a node — on the planning board or a directory row — opens the
@@ -548,6 +635,7 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
   })
 
   stage.appendChild(dataStack)
+  body.appendChild(railScrim)
   body.appendChild(rail)
   body.appendChild(stage)
   body.appendChild(inspector)
@@ -601,20 +689,25 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
     return node
   }
 
+  /** What had the focus when the card opened: it gets it back when the card goes. */
+  let cardFrom: Element | null = null
   function select(next: Selection): void {
-    if (ownerPanelOpen) { ownerPanelOpen = false; recoveryOwner?.invalidate() }
+    if (ownerPanelOpen) shutOwnerPanel()
+    leaveRail()
+    const inCard = inspector.contains(document.activeElement)
+    if (next !== undefined && !inCard) cardFrom = document.activeElement
     selection = next
     // Canvas add-member form is cached per team name (draftForm trick):
     // drop it whenever the selection moves off its team.
     if (next?.kind !== 'canvas' || canvasForm?.name !== next.row.name) canvasForm = null
-    // Same for the quick-dispatch form: it is cached per target team
-    // (0.6.15: remote dispatch moved to the chat drawer's own form).
-    if (next?.kind !== 'canvas') dispatchForm = null
+    // Of the quick-dispatch forms, those with something not sent yet stay.
+    for (const [team, { text }] of dispatchForms) if (text.value.trim() === '') dispatchForms.delete(team)
     renderInspector()
-    // Narrow screens: picking from the drawer closes it so the stage shows.
-    root.classList.remove('is-rail-open')
-    syncRecoveryView()
+    if (next === undefined && inCard && cardFrom instanceof HTMLElement) cardFrom.focus({ preventScroll: true })
   }
+
+  /** Narrow screens: picking from the drawer closes it so the stage shows. The row cannot be seen any more: ☰ takes the focus. */
+  function leaveRail(): void { setRailOpen(false, isDrawer()) }
 
   // ── Directory section ──
   function renderSidebar(): void {
@@ -623,7 +716,9 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
     // Filter chips reflect the live view state (built once, toggled here).
     for (let i = 0; i < filterRow.children.length; i++) {
       const node = filterRow.children[i] as HTMLElement
-      node.classList.toggle('is-active', node.dataset.filter === dirFilter)
+      const active = node.dataset.filter === dirFilter
+      node.classList.toggle('is-active', active)
+      node.setAttribute('aria-pressed', String(active))
     }
     if (last === null) {
       directoryBody.replaceChildren(el('div', 'wb-muted'))
@@ -641,6 +736,13 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
       now: deps.now(),
       openChat,
       selectCanvas: (row) => select({ kind: 'canvas', row }),
+      resetFilter: () => {
+        searchInput.value = ''
+        searchText = ''
+        dirFilter = 'all'
+        renderSidebar()
+        searchInput.focus()
+      },
     })
     railTabs.setBadge('directory', badge)
   }
@@ -819,14 +921,14 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
   }
 
   // ── Plan pane: derived actions + dispatch drafting ──
-  function planActions(state: StateBody): Array<{ severity: 'high' | 'normal'; text: string; brief?: string }> {
+  function planActions(state: StateBody): Array<{ severity: 'high' | 'normal'; text: string; brief?: string; ledgerGroup?: string; ledgerLabel?: string }> {
     const now = deps.now()
-    const actions: Array<{ severity: 'high' | 'normal'; text: string; brief?: string }> = []
+    const actions: Array<{ severity: 'high' | 'normal'; text: string; brief?: string; ledgerGroup?: string; ledgerLabel?: string }> = []
     // One definition with the 台账 tab: fire-forget expiries are bookkeeping,
     // not dead letters (review L1), and only OUR stale sends are nudgeable.
     const facts = ledgerFacts(state, now)
     if (facts.deadLetters.length > 0) {
-      actions.push({ severity: 'high', text: `清账 ${facts.deadLetters.length} 条死信（目标早已离开或死信化，无回执可期）` })
+      actions.push({ severity: 'high', text: `清账 ${facts.deadLetters.length} 条死信（目标早已离开或死信化，无回执可期）`, ledgerGroup: '死信', ledgerLabel: '去台账' })
     }
     // (The old `age > 1h && settleable === true` never fired against a real
     // host — the server's settleable means receipt-expected AND age < 1h.)
@@ -851,58 +953,95 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
     }
     const conflicts = state.idempotency?.conflicts ?? 0
     if (conflicts > 0) {
-      actions.push({ severity: 'high', text: `幂等冲突 ${conflicts} 例：人工核查 UNIQUE-ization 流量` })
+      actions.push({ severity: 'high', text: `幂等冲突 ${conflicts} 例：人工核查 UNIQUE-ization 流量`, ledgerGroup: '取证', ledgerLabel: '查看取证' })
     }
     return actions
   }
 
+  let planShown = ''
   function renderPlan(): void {
-    const pane = clear(planPane)
-    if (last === null) return
-    const actions = planActions(last)
+    const actions = last === null ? null : planActions(last), facts = JSON.stringify(actions)
+    if (facts === planShown) return // a poll that changes nothing leaves the buttons alone, and what one of them just said
+    planShown = facts
+    if (actions === null) { clear(planPane); return }
     railTabs.setBadge('plan', actions.length > 0 ? String(actions.length) : '', actions.some(a => a.severity === 'high') ? 'danger' : undefined)
     const head = el('div', 'wb-pane-head')
     head.textContent = actions.length === 0 ? '网络健康——无待办行动' : `待办行动 ${actions.length}`
-    pane.appendChild(head)
+    const rows = [head]
     for (const action of actions) {
       const line = el('div', `wb-action${action.severity === 'high' ? ' wb-action-high' : ''}`)
       line.appendChild(el('span', 'wb-action-text')).textContent = action.text
+      if (action.ledgerGroup !== undefined) {
+        const go = el('button', 'wb-btn')
+        go.type = 'button'
+        go.textContent = action.ledgerLabel ?? '查看'
+        go.addEventListener('click', () => openLedger(action.ledgerGroup!))
+        line.appendChild(go)
+      }
       if (action.brief !== undefined) {
         const btn = el('button', 'wb-btn')
         btn.type = 'button'
         btn.textContent = '复制催办'
-        btn.addEventListener('click', () => deps.copy(action.brief ?? ''))
+        let timer: ReturnType<typeof setTimeout> | undefined
+        btn.addEventListener('click', () => {
+          void deps.copy(action.brief!).then(done => {
+            btn.textContent = done ? '已复制' : '没复制成'
+            clearTimeout(timer)
+            timer = setTimeout(() => { btn.textContent = '复制催办' }, 1600)
+          })
+        })
         line.appendChild(btn)
       }
-      pane.appendChild(line)
+      rows.push(line)
     }
-    // Dispatch drafting — static inner form so textarea survives updates.
-    const draftHead = el('div', 'wb-pane-subhead')
-    draftHead.textContent = '派单起草（复制后在任一会话粘贴执行）'
-    pane.appendChild(draftHead)
-    pane.appendChild(draftForm)
+    // The draft stays where it is: a field taken out, even for a moment, loses its focus.
+    if (draftForm.parentNode !== planPane) planPane.append(draftHead, draftForm)
+    while (planPane.firstChild !== draftHead) planPane.firstChild!.remove()
+    planPane.prepend(...rows)
   }
 
-  // Dispatch draft form: created ONCE; renderPlan re-attaches the same node.
+  // Dispatch drafting: made once.
+  const draftHead = el('div', 'wb-pane-subhead')
+  draftHead.textContent = '派单起草（复制后在任一会话粘贴执行）'
   const draftForm = el('div', 'wb-draft')
   const draftTarget = document.createElement('select')
   draftTarget.className = 'wb-select'
+  draftTarget.setAttribute('aria-label', '选择派单目标队')
   const draftInput = document.createElement('textarea')
   draftInput.className = 'wb-textarea'
   draftInput.rows = 3
   draftInput.placeholder = '任务正文：目标、验收、期限…'
+  draftInput.setAttribute('aria-label', '派单任务正文')
+  const draftFoot = el('div', 'wb-draft-foot')
+  const draftNote = el('span', 'wb-draft-note')
+  draftNote.setAttribute('role', 'status')
+  draftNote.setAttribute('aria-live', 'polite')
   const draftBtn = el('button', 'wb-btn wb-btn-primary')
   draftBtn.type = 'button'
   draftBtn.textContent = '复制任务书'
+  let draftFeedbackTimer: ReturnType<typeof setTimeout> | undefined
+  const setDraftNote = (text: string, tone: 'ok' | 'warn' | '' = ''): void => {
+    draftNote.textContent = text
+    draftNote.className = `wb-draft-note${tone !== '' ? ` is-${tone}` : ''}`
+  }
+  draftTarget.addEventListener('change', () => setDraftNote(''))
+  draftInput.addEventListener('input', () => setDraftNote(''))
   draftBtn.addEventListener('click', () => {
     const target = draftTarget.value
     const message = draftInput.value.trim()
-    if (target === '' || message === '') return
-    deps.copy(`a2a_route 派单 → ${target}：\n${message}`)
+    if (target === '') { setDraftNote('请先选择目标队', 'warn'); draftTarget.focus(); return }
+    if (message === '') { setDraftNote('请先填写任务正文', 'warn'); draftInput.focus(); return }
+    void deps.copy(`a2a_route 派单 → ${target}：\n${message}`).then(done => {
+      if (done) setDraftNote('已复制任务书，可粘贴到任一会话执行', 'ok')
+      else setDraftNote('没复制成：请手动选中正文复制', 'warn')
+      clearTimeout(draftFeedbackTimer)
+      draftFeedbackTimer = setTimeout(() => { if (draftNote.classList.contains('is-ok')) setDraftNote('') }, 2500)
+    })
   })
+  draftFoot.append(draftNote, draftBtn)
   draftForm.appendChild(draftTarget)
   draftForm.appendChild(draftInput)
-  draftForm.appendChild(draftBtn)
+  draftForm.appendChild(draftFoot)
 
   function renderDraftTargets(): void {
     // #802: an open dropdown closes when its options are replaced; rebuild only when the list changed and it is not in use.
@@ -960,7 +1099,7 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
     closeBtn.type = 'button'
     closeBtn.setAttribute('aria-label', '关闭主人设置')
     closeBtn.textContent = '✕'
-    closeBtn.addEventListener('click', () => { ownerPanelOpen = false; recoveryOwner?.invalidate(); renderInspector() })
+    closeBtn.addEventListener('click', leaveOwnerPanel)
     head.appendChild(closeBtn)
     card.appendChild(head)
     if (recoveryOwner) { recoveryOwner.refresh(); card.appendChild(recoveryOwner.root) }
@@ -1309,7 +1448,7 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
       if (ev.key !== 'Enter' || ev.shiftKey || ev.ctrlKey || ev.altKey || ev.metaKey) return
       if (ev.isComposing) return
       ev.preventDefault()
-      if (!submit.disabled) form.requestSubmit()
+      if (!ev.repeat && !submit.disabled) form.requestSubmit() // held down it sends once, also when it is refused
     })
     form.addEventListener('submit', async ev => {
       ev.preventDefault()
@@ -1342,15 +1481,15 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
     const head = el('div', 'wb-side-head')
     head.textContent = '快派'
     wrap.appendChild(head)
-    if (dispatchForm?.team !== target) dispatchForm = { team: target, ...buildDispatchForm(target) }
-    wrap.appendChild(dispatchForm.form)
+    const kept = dispatchForms.get(target) ?? buildDispatchForm(target)
+    dispatchForms.set(target, kept)
+    wrap.appendChild(kept.form)
     return wrap
   }
 
   function openChat(target: ChatTarget): void {
+    leaveRail() // first: closing the conversation gives the focus back to what has it now
     chat.open(target)
-    root.classList.remove('is-rail-open')
-    syncRecoveryView()
   }
 
   /** Board picks (0.6.13): resolve a node id against the latest state. */
@@ -1416,8 +1555,9 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
   function openLedger(group: string): void {
     const pane = dataPanes.find(([k]) => k === 'ledger')![1]
     if (mode === 'canvas') {
-      root.classList.add('is-rail-open')
-      railTabs.select('ledger', { focus: false })
+      const fromRail = rail.contains(document.activeElement) // on a tab that goes out of sight now
+      setRailOpen(true)
+      railTabs.select('ledger', { focus: fromRail || isDrawer() })
     }
     const target = group === '取证' ? pane.querySelector<HTMLDetailsElement>('details.wb-led-forensics')
       : Array.from(pane.querySelectorAll<HTMLElement>('.wb-led-group')).find(g => g.dataset.group === group) ?? null
@@ -1482,6 +1622,7 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
     if (recoveryDisposed) return
     recoveryDisposed = true
     window.removeEventListener('resize', onRecoveryResize)
+    document.removeEventListener('keydown', onShellKeyDown)
     superagentPane?.setRecoveryVisible(false)
     recoveryOwner?.invalidate()
   }

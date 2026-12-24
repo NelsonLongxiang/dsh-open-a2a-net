@@ -179,6 +179,7 @@ export function createAssistantScopeSection(deps: AssistantScopeDeps): Assistant
     if (note === undefined) return
     const line = el('div', `wb-sa-hint wb-sa-scope-note${note.bad ? ' is-danger' : ''}`, note.text)
     line.setAttribute('role', 'status')
+    line.setAttribute('aria-live', 'polite')
     root.appendChild(line)
   }
 

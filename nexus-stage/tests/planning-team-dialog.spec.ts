@@ -53,6 +53,8 @@ it('a session the host does not let in: no team, the dialog names it and keeps t
   const b = board([false]); b.press('建队'); b.tick('甲', '乙'); b.make('核对组'); await settled()
   expect(b.actions).toEqual([{ type: 'join-network', id: 'b' }])
   expect(b.wrong()).toBe('「乙」没能入网，团队没有建'); expect(b.field().value).toBe('核对组')
+  b.field().dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', repeat: true, bubbles: true, cancelable: true })); await settled()
+  expect(b.actions).toHaveLength(1) // Enter is still down: the host is not asked again
   b.tick('乙'); b.press('组建', '.p-dialog'); await settled()
   expect(b.actions.slice(1)).toEqual([{ type: 'create-team', name: '核对组', ids: ['a'], created: true }])
 })

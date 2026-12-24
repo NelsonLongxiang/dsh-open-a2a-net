@@ -8,7 +8,7 @@
  * on a host that serves it). While open, the feed polls so it visibly
  * follows each turn; the closed trigger's unread badge rides a slow poll.
  */
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from 'react'
 import clsx from 'clsx'
 import { Button, IconGlobeOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
@@ -111,6 +111,13 @@ function FeedRow({ dir, team, peer, ts, ok, target, openSession, t }: {
       data-jump={target !== undefined}
       title={target !== undefined ? t('a2a.jump') : undefined}
       onClick={() => { if (target !== undefined) openSession(target.id) }}
+      onKeyDown={target !== undefined ? (event) => {
+        if (event.key === 'Enter' || event.key === ' ') {
+          event.preventDefault()
+          openSession(target.id)
+        }
+      } : undefined}
+      tabIndex={target !== undefined ? 0 : undefined}
       role={target !== undefined ? 'button' : undefined}
     >
       <span className={clsx(css.activityDir, dir)} aria-label={dir === 'fwd' ? 'forwarded' : dir === 'in' ? 'inbound' : 'outbound'}>{dir === 'fwd' ? '⇢' : dir === 'in' ? '←' : '→'}</span>
@@ -191,6 +198,13 @@ export function A2aControl({ wide, t, openSession }: A2aControlProps) {
     document.addEventListener('pointerdown', onPointerDown)
     return () => { document.removeEventListener('pointerdown', onPointerDown) }
   }, [open])
+  /** Heard on the panel and its button alone. Elsewhere Escape is the host's: it drops a word being typed, or stops a reply. */
+  const onKeyDown = (event: KeyboardEvent): void => {
+    if (!open || event.key !== 'Escape') return
+    event.preventDefault()
+    setOpen(false)
+    wrap.current?.querySelector<HTMLButtonElement>('button')?.focus()
+  }
 
   // 0.6.10: the receive face of click-to-reach (0.6.7 BroadcastChannel,
   // 0.6.8 ?dsh-a2a-open deep link) is removed by ruling — 禁止任何跳转，
@@ -202,7 +216,7 @@ export function A2aControl({ wide, t, openSession }: A2aControlProps) {
   const { sessions, activity, inFlight, tasks } = state
 
   return (
-    <div ref={wrap} className={clsx(css.wrap, wide ? css.wide : css.rail)}>
+    <div ref={wrap} className={clsx(css.wrap, wide ? css.wide : css.rail)} onKeyDown={onKeyDown}>
       <Button
         variant="ghost"
         size="sm"

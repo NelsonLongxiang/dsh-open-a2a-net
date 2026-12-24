@@ -157,9 +157,9 @@ export function buildTeamFields(s: TeamFieldValues, memberName: (id: string) => 
   const githubBox = section('GitHub', '下面这些账号算人：工单跟随的 PR 上他们的评论、列出的仓库里他们开的 Issue。打开 Issue 接收后，点名 @superagent 或打 superagent 标签的新 Issue 会作为需求交给总工，回复写回 Issue。这一块的修改需要在已登录的界面里保存。')
   const issuesOn = el('input', '') as HTMLInputElement; issuesOn.type = 'checkbox'; issuesOn.checked = s.sources?.github === true
   issuesOn.setAttribute('aria-label', '接收 GitHub Issue 作为需求'); issuesOn.addEventListener('change', mark)
-  const onRow = el('label', 'wb-sa-hint'); onRow.append(issuesOn, document.createTextNode(' 接收 GitHub Issue 作为需求'))
+  const onRow = el('label', 'wb-sa-opt-check'); onRow.append(issuesOn, document.createTextNode(' 接收 GitHub Issue 作为需求'))
   const issueRepos = area('接收 Issue 的仓库', (s.github?.repos ?? []).join('\n'), 2, '一行一个 owner/name，最多 10 个')
-  const intake = el('select', 'wb-sa-input') as HTMLSelectElement; intake.setAttribute('aria-label', '哪些 Issue 算需求')
+  const intake = el('select', 'wb-sa-select') as HTMLSelectElement; intake.setAttribute('aria-label', '哪些 Issue 算需求')
   for (const [value, text] of [['mention', '只收点名 @superagent 或打 superagent 标签的'], ['all', '仓库里所有新 Issue']] as const) { const option = el('option', '', text); option.value = value; intake.appendChild(option) }
   intake.value = s.github?.intake ?? 'mention'; intake.addEventListener('change', mark)
   const github = area('算人的 GitHub 账号', (s.allowed?.github ?? []).join('\n'), 2)
@@ -173,24 +173,28 @@ export function buildTeamFields(s: TeamFieldValues, memberName: (id: string) => 
   const execBox = section('执行', '准备命令在成员拿到工单前，在成员的工作区里用 sh 跑一次，可用变量 $SUPERAGENT_TICKET_ID、$SUPERAGENT_TICKET_NAME、$SUPERAGENT_REPO、$SUPERAGENT_MEMBER。它以本机用户身份运行，不在沙箱里，保存需要界面登录。上限为 0 表示不限，每个成员同时只接一张。')
   const prepareBox = area('准备命令', s.prepare?.command ?? '', 3, '例如：git worktree add .worktrees/$SUPERAGENT_TICKET_NAME')
   const capBox = input('同时进行的工单上限', String(s.maxConcurrent ?? 0), '0')
+  capBox.inputMode = 'numeric'
   execBox.append(prepareBox, capBox)
 
   const toolsBox = section('工具', '成员和观察者默认可以用这台主机上的全部工具（包括你接入的 MCP 服务），只拦跨出团队的那几类：开会话和子代理、改插件、对外发 A2A、在界面里等人回答。想再收紧，就在「禁用的工具」里写上工具名。总工只用它自己的那组工具；它用到别的工具时会给你提一张 P0 决策卡，批准后出现在「总工额外放行的工具」里。这一块的修改需要在已登录的界面里保存。')
   const routerTools = area('总工额外放行的工具', (s.extraTools?.router ?? []).join('\n'), 2, '一行一个工具名')
   const blockedTools = area('成员和观察者禁用的工具', (s.blockedTools ?? []).join('\n'), 2, '一行一个工具名，例如 mcp__market__publish')
   const credentialAck = input('凭据访问提醒：多少分钟没人处理就自动按「知道了」结卡（0 表示不自动）', String(s.credentialAckMinutes ?? 15), '15')
+  credentialAck.inputMode = 'numeric'
   toolsBox.append(routerTools, blockedTools, credentialAck)
 
   // #888 D5: owner 2026-11-24 — off by default; when turned on, P3 only, 30 minutes, no sources until the owner adds them.
   const aa = s.autoApprove ?? { enabled: false, levels: ['P3'], sources: [], afterMinutes: 30, perHour: 10 }
   const autoBox = section('决策卡自动采纳', '打开后，总工、观察者或工单上的成员提的决策卡在下面选定的级别和来源里，等够时间仍没人处理，宿主会自动采纳推荐项，并告诉提卡方这不是你本人的决定；你仍可改判。P0、P1，有需要填写的选项的卡，以及工具、对外请求等宿主卡永远不自动采纳。打开或放宽时从那一刻重新计时，已积压的卡不会马上被批。这一块的修改需要在已登录的界面里保存。')
   const check = (label: string, checked: boolean): HTMLInputElement => { const box = el('input', '') as HTMLInputElement; box.type = 'checkbox'; box.checked = checked; box.setAttribute('aria-label', label); box.addEventListener('change', mark); return box }
-  const row = (box: HTMLInputElement, label: string): HTMLElement => { const r = el('label', 'wb-sa-hint'); r.append(box, document.createTextNode(` ${label}`)); return r }
+  const row = (box: HTMLInputElement, label: string): HTMLElement => { const r = el('label', 'wb-sa-opt-check'); r.append(box, document.createTextNode(` ${label}`)); return r }
   const autoOn = check('打开决策卡自动采纳', aa.enabled)
   const autoP2 = check('包括 P2', aa.levels.includes('P2')), autoP3 = check('包括 P3', aa.levels.includes('P3'))
   const autoRouter = check('总工提的卡', aa.sources.includes('router')), autoObserver = check('观察者提的卡', aa.sources.includes('observer')), autoTicket = check('工单提问的卡', aa.sources.includes('ticket'))
   const autoMinutes = input('等多少分钟没人处理再自动采纳（15–1440）', String(aa.afterMinutes), '30')
+  autoMinutes.inputMode = 'numeric'
   const autoPerHour = input('每小时最多自动采纳几张（1–60）', String(aa.perHour), '10')
+  autoPerHour.inputMode = 'numeric'
   autoBox.append(row(autoOn, '打开自动采纳'), row(autoP3, 'P3'), row(autoP2, 'P2'), row(autoRouter, '总工提的卡'), row(autoObserver, '观察者提的卡'), row(autoTicket, '工单提问的卡（成员在工单上向你提的问题）'), autoMinutes, autoPerHour)
 
   const observerBox = section('规则内代决（观察者与审批人）', 'observerDecides 默认关闭。开启后，观察者保留原有合规卡范围；审批人名单中的本机成员或观察者可代决其他观察者自提的新卡。禁止批自己的卡或同一已知席位的卡，共用本团队级别与小时配额；P0、敏感处置、无绑定和需填写的卡仍由属主处理。最高级别须明确选择。')
@@ -205,6 +209,7 @@ export function buildTeamFields(s: TeamFieldValues, memberName: (id: string) => 
   observerLevel.value = s.observerDecides?.maxLevel ?? 'P1'
   observerLevel.addEventListener('change', mark)
   const observerCap = input('每小时观察者代决上限（1–60）', String(s.observerDecides?.perHour ?? 10), '10')
+  observerCap.inputMode = 'numeric'
   observerBox.append(row(observerOn, '开启规则内代决'), observerLevel, observerCap)
 
   const approverBox = section('审批人', '这里列出的本机成员或观察者可审批其他人发起的对外请求；开启 observerDecides 后，也可按该规则处理其他观察者自提的卡，不包含编制确认等属主专有卡。必须写理由，禁止自批；总工和远端成员不能当审批人。填完整 session-… id（一行一个），可从 a2a_whoami 的 node.id 复制并用 approval.approver 自查；名称和显示席位不是授权标识。修改须在已登录的属主界面保存。')

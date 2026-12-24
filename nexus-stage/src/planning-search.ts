@@ -107,10 +107,15 @@ export interface PlanningSearch {
   focus(): void
   /** Clear the query and the dropdown (Escape elsewhere). */
   clear(): void
+  /** The board was pressed: the list shuts, what was typed stays. */
+  leave(): void
 }
+
+let searchSeq = 0
 
 /** Build the search box widget (input + hit list + keyboard handling). */
 export function createPlanningSearch(opts: { onPick: (id: string) => void }): PlanningSearch {
+  const listId = `p-search-list-${String(++searchSeq)}`
   const root = document.createElement('div')
   root.className = 'p-search'
   const input = document.createElement('input')
@@ -121,28 +126,60 @@ export function createPlanningSearch(opts: { onPick: (id: string) => void }): Pl
   input.placeholder = '🔍 搜索（Ctrl+K）'
   input.title = '搜索名字 / 句柄 / 宿主（Ctrl+K 聚焦，Esc 清空）'
   input.setAttribute('aria-label', '搜索画板节点：名字、句柄或宿主')
+  input.setAttribute('role', 'combobox')
+  input.setAttribute('aria-autocomplete', 'list')
+  input.setAttribute('aria-expanded', 'false')
+  input.setAttribute('aria-controls', listId)
   const list = document.createElement('div')
+  list.id = listId
   list.className = 'p-search-list'
+  list.setAttribute('role', 'listbox')
+  list.setAttribute('aria-label', '搜索结果')
   let rows: ReadonlyArray<SearchHit> = []
   let hits: SearchHit[] = []
   let active = 0
-  const close = (): void => { list.style.display = 'none'; list.textContent = '' }
+  const close = (): void => {
+    list.style.display = 'none'
+    list.textContent = ''
+    input.setAttribute('aria-expanded', 'false')
+    input.removeAttribute('aria-activedescendant')
+  }
   const paint = (): void => {
     list.textContent = ''
-    if (hits.length === 0) { close(); return }
+    const q = input.value.trim()
+    if (q === '') { close(); return }
+    if (hits.length === 0) {
+      const empty = document.createElement('div')
+      empty.className = 'p-search-empty'
+      empty.setAttribute('role', 'status')
+      empty.textContent = '无匹配节点'
+      list.appendChild(empty)
+      list.style.display = 'block'
+      input.setAttribute('aria-expanded', 'true')
+      input.removeAttribute('aria-activedescendant')
+      return
+    }
     hits.forEach((h, i) => {
       const row = document.createElement('div')
+      const optId = `${listId}-opt-${String(i)}`
+      row.id = optId
       row.className = 'p-search-hit' + (i === active ? ' active' : '')
+      row.setAttribute('role', 'option')
+      row.setAttribute('aria-selected', String(i === active))
       row.dataset.id = h.id
       row.textContent = h.name === h.team ? h.name : `${h.name} · ${h.team}`
       row.addEventListener('mousedown', ev => { ev.preventDefault(); opts.onPick(h.id); clearBox() })
       list.appendChild(row)
     })
     list.style.display = 'block'
+    input.setAttribute('aria-expanded', 'true')
+    input.setAttribute('aria-activedescendant', `${listId}-opt-${String(active)}`)
   }
   const clearBox = (): void => { input.value = ''; hits = []; close() }
   const refresh = (): void => { hits = matchHits(rows, input.value); active = 0; paint() }
   input.addEventListener('input', refresh)
+  input.addEventListener('blur', () => { close() })
+  input.addEventListener('focus', () => { if (input.value.trim() !== '') refresh() })
   input.addEventListener('keydown', ev => {
     if (ev.key === 'Escape') { clearBox(); input.blur(); ev.stopPropagation(); return }
     if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
@@ -161,8 +198,16 @@ export function createPlanningSearch(opts: { onPick: (id: string) => void }): Pl
   root.append(input, list)
   return {
     root,
-    setIndex(next) { rows = next; if (input.value !== '') refresh() },
+    setIndex(next) {
+      rows = next
+      if (input.value === '' || document.activeElement !== input) return // shut once the box is left
+      const at = hits[active]?.id
+      hits = matchHits(rows, input.value)
+      active = Math.max(0, hits.findIndex(h => h.id === at))
+      paint()
+    },
     focus() { input.focus(); input.select() },
     clear() { clearBox() },
+    leave() { input.blur() },
   }
 }

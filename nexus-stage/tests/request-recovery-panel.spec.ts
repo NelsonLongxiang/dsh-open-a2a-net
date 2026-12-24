@@ -117,7 +117,7 @@ describe('receiver owner consent form', () => {
     expect(f.act).toHaveBeenCalledWith({ action: 'revoke', request_id: 'rr-request-one' })
   })
   it('the workbench owner panel exposes receiver consent without requiring a local team', () => {
-    const v = createWorkbench({ now: () => Date.now(), abandon: async () => false, canvasOp: async () => false, copy: () => {}, requestRecovery: async () => ({ ok: false, code: 'owner-proof' }) }); document.body.append(v.root); v.update({ version: 'candidate' }); v.root.querySelector<HTMLElement>('[data-testid="wb-owner-btn"]')!.click(); expect(v.root.querySelector('[data-testid="request-recovery-owner"]')).not.toBeNull()
+    const v = createWorkbench({ now: () => Date.now(), abandon: async () => false, canvasOp: async () => false, copy: async () => true, requestRecovery: async () => ({ ok: false, code: 'owner-proof' }) }); document.body.append(v.root); v.update({ version: 'candidate' }); v.root.querySelector<HTMLElement>('[data-testid="wb-owner-btn"]')!.click(); expect(v.root.querySelector('[data-testid="request-recovery-owner"]')).not.toBeNull()
   })
   it('old detached sender controls cannot act after switching teams', () => {
     const act = vi.fn(async () => ({ ok: true })); const p = createSuperagentPane({ act, refresh: () => {}, selectTeam: () => {} }); document.body.append(p.root)
@@ -185,7 +185,7 @@ describe('recovery owner explicit close and expiry', () => {
 describe('review R1 real outer workbench navigation', () => {
   function integrated(action: (body: RecoveryJson) => Promise<RecoveryJson>, prepared = true) {
     const act = vi.fn(action), refresh = vi.fn(); let canvasUp = true
-    const wb = createWorkbench({ now: () => Date.now(), abandon: async () => false, canvasOp: async () => false, copy: () => {}, superagent: { act, refresh }, board: { root: document.createElement('div'), available: () => canvasUp, activate: () => {}, deactivate: () => {} } })
+    const wb = createWorkbench({ now: () => Date.now(), abandon: async () => false, canvasOp: async () => false, copy: async () => true, superagent: { act, refresh }, board: { root: document.createElement('div'), available: () => canvasUp, activate: () => {}, deactivate: () => {} } })
     workbenches.push(wb)
     document.body.append(wb.root)
     const selectedRow = prepared ? { ...row, narrowRecovery: { proposal: proposal(), phase: 'prepared' } } : row

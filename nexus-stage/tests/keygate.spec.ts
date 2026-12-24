@@ -33,10 +33,14 @@ describe('gh#40 key entry', () => {
     await import('../src/main.ts')
     await vi.waitFor(() => expect(document.querySelector('.nexus-keygate')).not.toBeNull())
     const input = document.querySelector<HTMLInputElement>('.nexus-keygate input')!
+    expect(document.getElementById('app')!.inert).toBe(true) // no Tab reaches what lies behind
     const submit = [...document.querySelectorAll<HTMLButtonElement>('.nexus-keygate button')].find(b => b.textContent === '进入面板')!
     input.value = 'wrong'
     submit.click()
     await vi.waitFor(() => expect(document.querySelector('.nexus-keygate')?.textContent).toContain('密钥不对'))
+    const asked = calls.length
+    const held = [input, submit].map(at => !at.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', repeat: true, bubbles: true, cancelable: true })))
+    expect([held, calls.length]).toEqual([[true, true], asked]) // Enter is still down: the wrong key is not tried again, from the field or by the button
     input.value = 'test-3081-key'
     submit.click()
     await vi.waitFor(() => {

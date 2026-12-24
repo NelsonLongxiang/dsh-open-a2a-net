@@ -56,9 +56,16 @@ export function buildChildChip(doc: Document, child: RootChildRow, onOpenSeats: 
   const label = doc.createElement('span')
   label.className = 'planning-root-chip-label'
   label.setAttribute('role', 'button')
+  label.tabIndex = 0
   label.setAttribute('aria-label', childChipTitle(child))
   label.textContent = childChipTitle(child)
   label.addEventListener('click', onOpenSeats)
+  label.addEventListener('keydown', ev => {
+    if (ev.key === 'Enter' || ev.key === ' ') {
+      ev.preventDefault()
+      onOpenSeats()
+    }
+  })
   chip.append(label)
   return chip
 }
