@@ -88,13 +88,13 @@ export function sessionEventsView<T = unknown>(session: SessionEventSource | und
   return sessionEventsArrayFallback<T>(session)
 }
 
-/** Whether somebody stopped its last turn: it rests until something new is said to it. */
-export function stoppedByHand(session: SessionEventSource | undefined): boolean {
-  const events = sessionEventsView<{ readonly type?: string; readonly data?: { readonly reason?: { readonly kind?: string; readonly reason?: { readonly kind?: string } } } }>(session)
+/** Whether somebody stopped its last turn, or no turn began since `rested`, up to when it is known to have rested: it does so until something new is said to it. */
+export function stoppedByHand(session: SessionEventSource | undefined, rested = -Infinity): boolean {
+  const events = sessionEventsView<{ readonly type?: string; readonly time?: number; readonly data?: { readonly reason?: { readonly kind?: string; readonly reason?: { readonly kind?: string } } } }>(session)
   for (let index = events.length - 1; index >= 0; index -= 1) {
     const event = events.at(index)
-    if (event?.type === 'turn/start') return false
-    if (event?.type === 'turn/end') return event.data?.reason?.kind === 'aborted' && event.data.reason.reason?.kind === 'user'
+    if (event?.type !== 'turn/start' && event?.type !== 'turn/end') continue
+    return Number(event.time) <= rested || (event.type === 'turn/end' && event.data?.reason?.kind === 'aborted' && event.data.reason.reason?.kind === 'user')
   }
   return false
 }

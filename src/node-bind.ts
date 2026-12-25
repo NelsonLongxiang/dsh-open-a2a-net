@@ -293,8 +293,8 @@ export interface NodeBinderDeps {
   readonly live: (session: string) => BindableAgent | undefined
   /** The node's task context text, read at each assembly ('' = none). */
   readonly tasksText?: (node: string) => string
-  /** Reminders owed to the node (finished while no session carried it); taken — and cleared — at mount. */
-  readonly pendingReminders?: (node: string) => string[]
+  /** Reminders owed to the node (finished while no session carried it), to be said to this session; taken — and cleared — at mount. */
+  readonly pendingReminders?: (node: string, session: string) => string[]
   /** N4: what `node_update_self` needs (absent = no tool). */
   readonly selfUpdate?: Omit<SelfUpdateDeps, 'onWritten'>
 }
@@ -442,7 +442,7 @@ export function createNodeBinder(d: NodeBinderDeps): NodeBinder {
     // Owed reminders ride the session's next turn; handing them out must never fail the mount.
     if (d.pendingReminders !== undefined) {
       try {
-        for (const text of d.pendingReminders(name)) {
+        for (const text of d.pendingReminders(name, session)) {
           const message = reminderMessage(name, text)
           if (agent.send !== undefined) agent.send(message, 'next-turn', false)
           else agent.followup?.(message)

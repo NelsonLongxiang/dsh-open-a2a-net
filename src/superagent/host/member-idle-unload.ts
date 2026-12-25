@@ -319,7 +319,7 @@ export function deliverToMember<T>(deps: DeliverToMemberDeps<T>, id: string, tex
 }
 
 /** What `work` comes to, or undefined when that takes longer than `ms`. The work itself goes on. */
-function within<T>(work: Promise<T>, ms: number): Promise<T | undefined> {
+export function within<T>(work: Promise<T>, ms: number): Promise<T | undefined> {
   return Promise.race([work, new Promise<undefined>(resolve => { setTimeout(() => { resolve(undefined) }, ms).unref() })])
 }
 

@@ -95,10 +95,11 @@ const ROUTER_ID = 'session-a0000000aaaa0001'
 const MEMBER_ID = 'session-c0000000cccc0001'
 const CLI_PATH = resolve(process.cwd(), 'cli/a2a.mjs')
 
-async function bootBuilderFixture() {
+async function bootBuilderFixture(prepare: (home: string) => void = () => {}) {
   const home = tmpHome()
   const cliHome = tmpHome()
   mkdirSync(join(home, 'a2a'), { recursive: true })
+  prepare(home)
   const storePath = join(home, 'a2a', 'owner-delegates.json')
   const auditPath = join(home, 'a2a', 'owner-delegates-audit.jsonl')
   let seq = 0
@@ -329,6 +330,22 @@ describe('#903 S2: user-scope builder request, thread, answer, and TB4 consent b
       expect(thOut.thread.replies).toHaveLength(1)
       expect(thOut.thread.replies[0].text).toContain(bpId)
       expect(thOut.thread.blueprints.map((b: { id: string }) => b.id)).toContain(bpId)
+    } finally {
+      await f.dispose()
+    }
+  })
+
+  it('hands nothing to a builder whose reset stands halfway, and says so before anything counts as accepted', async () => {
+    const f = await bootBuilderFixture(home => { writeFileSync(join(home, 'a2a', 'session-resets.json'), JSON.stringify({ [BUILDER_ID]: { operation: 'o1', at: 1, step: 'failed', shut: true } })) })
+    try {
+      const res = await f.api('POST', '/__dsh_a2a/superagent/builder', { action: 'request', builder: BUILDER_ID, scene: 'new-ops-team', text: 'Draft a new ops team' })
+      expect(res.status).toBe(409)
+      expect(await res.json()).toMatchObject({ ok: false, code: 'not-live' })
+      expect(f.builder.received).toEqual([])
+      expect(f.auditText()).not.toContain('builder.request')
+      // It is loaded, and kept from what is said to it as one that sleeps is: still one builder.
+      const { builders } = await (await f.api('GET', '/__dsh_a2a/superagent/builder?view=builders')).json() as { builders: Array<{ session: string }> }
+      expect(builders.map(({ session }) => session)).toEqual([BUILDER_ID])
     } finally {
       await f.dispose()
     }
