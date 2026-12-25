@@ -35,6 +35,15 @@ describe('owner delegate', () => {
     expect(line).toMatchObject({ id: record.id, name: 'coordinator', method: 'POST', path: '/__dsh_a2a/superagent/decisions' })
   })
 
+  it('one that a newer version allowed is refused here, and is still there when the host is brought up again', () => {
+    const { token, record } = issueOwnerDelegate(store, 'from a newer one', 30, io(), ['session.read']), rows = (): Array<Record<string, unknown>> => (JSON.parse(readFileSync(store, 'utf8')) as { delegates: Array<Record<string, unknown>> }).delegates
+    const newer = { ...rows()[0], scope: ['session.read', 'session.of-later'], since: 'a later version' }; writeFileSync(store, JSON.stringify({ delegates: [newer, { id: 'half a row', expiresAt: null, revokedAt: null }] }))
+    expect(browserOwnerProof(refusingHost, req(token))).toMatchObject({ ok: false, status: 403, code: 'owner-delegate' })
+    const other = issueOwnerDelegate(store, 'issued meanwhile', 30, io()).record; expect(rows()).toEqual([newer, other]); revokeOwnerDelegate(store, other.id, io()); expect(rows()).toEqual([newer, { ...other, revokedAt: expect.any(String) }])
+    // It can be taken back here too, and stays taken back.
+    expect(revokeOwnerDelegate(store, record.id, io())).toBe(true); expect(rows()[0]).toEqual({ ...newer, revokedAt: expect.any(String) })
+  })
+
   it('the store keeps no token, only its digest', () => {
     const { token } = issueOwnerDelegate(store, 'coordinator', 30, io())
     expect(readFileSync(store, 'utf8')).not.toContain(token)

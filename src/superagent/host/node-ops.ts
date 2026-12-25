@@ -49,7 +49,7 @@ export interface NodeOpsPaths {
   readonly dir: string
   /** #936: the profile whose package.json and lockfile declare the package; by default the directory above node_modules. */
   readonly profile?: string
-  /** #1442: read-only check comparing the running `@deepseek-ai/dsh` host against the global package on disk. */
+  /** #1442: read-only check comparing the running `@deepseek-ai/dsh` host against the package on disk at its launch path. */
   readonly hostPackageDrift?: () => HostPackageDriftReading
   /** #990: read-only session log size & RSS summary (`statSync` only) reported by `NodeOps.status()`. */
   readonly sessionLogHealth?: () => SessionLogHealthReading

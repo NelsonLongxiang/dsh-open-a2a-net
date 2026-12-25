@@ -177,7 +177,7 @@ export interface AdminFaceDeps extends Pick<CanvasNotifyDeps, 'verifyOriginClaim
   readonly toolCallCounts?: () => import('../tool-call-counts.ts').ToolCallCountsView & { readonly progressiveDisclosureEnabled: boolean }
   /** #64 step 2 pre-close: unified hit counter & health reading for `originClaimUnboundWindow`. */
   readonly originClaimUnboundWindow?: () => OriginClaimUnboundWindowReading
-  /** #1442: read-only check comparing the running `@deepseek-ai/dsh` host against the global package on disk. */
+  /** #1442: read-only check comparing the running `@deepseek-ai/dsh` host against the package on disk at its launch path. */
   readonly hostPackageDrift?: () => HostPackageDriftReading
   /** #990: read-only session log size & RSS health summary (`statSync` metadata only). */
   readonly sessionLogHealth?: () => SessionLogHealthReading
@@ -641,7 +641,7 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
           ...(d.originClaimWindowMeasure !== undefined ? { originClaimWindow: d.originClaimWindowMeasure() } : {}),
           // #64 step 2 pre-close: unified hit counter and health reading for closing originClaimUnboundWindow.
           ...(d.originClaimUnboundWindow !== undefined ? { originClaimUnboundWindow: d.originClaimUnboundWindow() } : {}),
-          // #1442: read-only check comparing the running `@deepseek-ai/dsh` host against the global package on disk.
+          // #1442: read-only check comparing the running `@deepseek-ai/dsh` host against the package on disk at its launch path.
           ...(d.hostPackageDrift !== undefined ? { hostPackage: d.hostPackageDrift() } : {}),
           // #990: read-only session log size & RSS health summary (never breaks /state).
           ...(d.sessionLogHealth !== undefined ? { sessionLogs: (() => { try { return d.sessionLogHealth!() } catch { return undefined } })() } : {}),

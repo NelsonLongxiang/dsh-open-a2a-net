@@ -100,7 +100,7 @@ export interface SuperagentHostDeps {
   readonly originClaimSources?: () => import('../../origin-claim-meter.ts').OriginClaimReading
   /** #64 step 2 pre-close: unified `originClaimUnboundWindow` hit counter & health reading written into state and health(). */
   readonly originClaimUnboundWindow?: () => import('../../window-measure.ts').OriginClaimUnboundWindowReading
-  /** #1442: read-only check comparing the running `@deepseek-ai/dsh` host against the global package on disk. */
+  /** #1442: read-only check comparing the running `@deepseek-ai/dsh` host against the package on disk at its launch path. */
   readonly hostPackageDrift?: () => import('./host-package-drift.ts').HostPackageDriftReading
   /** #990: read-only session log size health snapshot (`statSync` only) for oversized-log alerts and wake-block visibility. */
   readonly sessionLogHealth?: () => import('./session-log-health.ts').SessionLogHealthSnapshot

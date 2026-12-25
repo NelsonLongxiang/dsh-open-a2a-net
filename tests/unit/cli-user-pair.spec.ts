@@ -71,6 +71,14 @@ describe('#933 user pair', () => {
       expect(n.seen.slice(1).every(line => line === '/__dsh_a2a/owner-delegates/pair poll secret=s3cret')).toBe(true)
     } finally { rmSync(home, { recursive: true, force: true }); await n.close() }
   })
+  it('says that the node is older when it does not know an action this program knows, and passes on what it says of any other', async () => {
+    const n = await node([], { ok: false, code: 'input', error: 'scope must be an array of supported owner actions' }), home = mkdtempSync(join(tmpdir(), 'cli-pair-'))
+    try {
+      for (const [scope, says] of [['session.list,session.owner-voice', 'is older than this program and does not know all of session.list, session.owner-voice: upgrade it first'], ['session.list,sesion.read', 'did not start a pairing: scope must be an array of supported owner actions']] as const) {
+        const out = await run(home, ['user', 'pair', '--home', n.url, '--scope', scope]); expectExit(out, 1, scope); expect(out.stderr, scope).toContain(`${n.url} ${says}`)
+      }
+    } finally { rmSync(home, { recursive: true, force: true }); await n.close() }
+  })
   it('says before it waits that the new one takes the place of the one kept for this node, and of no other', async () => {
     const n = await node([{ state: 'approved', token: TOKEN, delegateId: 'd-9' }]), other = await node([{ state: 'approved', token: TOKEN, delegateId: 'd-1' }])
     const home = mkdtempSync(join(tmpdir(), 'cli-pair-')), kept = (): Record<string, { id: string }> => (JSON.parse(readFileSync(join(home, 'owner-delegates.json'), 'utf8')) as { homes: Record<string, { id: string }> }).homes

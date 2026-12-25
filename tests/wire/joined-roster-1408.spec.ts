@@ -97,6 +97,7 @@ import WebServer from '@deepseek-ai/dsh-host-webserver'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { apply, type Config } from '../../src/index.ts'
+import { JoinedSessions } from '../../src/joined-store.ts'
 import { MockGuiConnection, mockGuiLogin } from '../mesh/harness.ts'
 import { envelopeFor } from './envelope.ts'
 
@@ -736,6 +737,23 @@ describe('#1408 joined roster at the host', () => {
     const sessions = (await getState(m.port)).sessions as Array<{ id: string; joined?: boolean }>
     expect(sessions.find(r => r.id === 'session-aaaa5555')?.joined).toBe(false)
     expect(sessions.find(r => r.id === 'session-bbbb5555')?.joined).toBe(false)
+  })
+
+  it('joined.json is read once for the owner\'s whole list, however many sessions stand in it, and anew for the next one', async () => {
+    const m = await mount({}, true), ids = ['session-aaaa5555', 'session-bbbb5555', 'session-cccc5555'], read = vi.spyOn(JoinedSessions.prototype, 'reload')
+    mounted.push(async () => { read.mockRestore(); await m.dispose() })
+    for (const id of ids) {
+      const agent = makeAgent(id); m.agents.agents.push(agent); m.ctx.emit('agent/created', { agent })
+      expect((await postJson(m.port, '/__dsh_a2a/join', { id })).status).toBe(200)
+    }
+    const list = async (): Promise<{ ids: string[]; reads: number }> => {
+      read.mockClear()
+      const { sessions } = await (await fetch(`http://127.0.0.1:${String(m.port)}/__dsh_a2a/user/sessions`, { headers: mockGuiLogin() })).json() as { sessions: Array<{ id: string }> }
+      return { ids: sessions.map(row => row.id).sort(), reads: read.mock.calls.length }
+    }
+    expect(await list()).toEqual({ ids, reads: 1 })
+    writeFileSync(join(m.home, 'a2a', 'joined.json'), JSON.stringify({ sessions: ids.slice(1) }), 'utf8')
+    expect(await list()).toEqual({ ids: ids.slice(1), reads: 1 })
   })
 
   it('reverse divergence boundaries: absent or corrupt joined.json preserves in-memory intents and mounted seats', async () => {

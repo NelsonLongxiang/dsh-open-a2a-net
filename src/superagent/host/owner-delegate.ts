@@ -108,22 +108,29 @@ export type OwnerDelegateCheck =
   | { readonly ok: false; readonly reason: 'absent' | 'unknown' | 'revoked' | 'expired' | 'store' }
 
 /**
- * Parse the store file's text; anything malformed reads as no delegates (fail closed).
- * @param text - the file's contents.
- * @returns the records.
+ * The records as the store file has them, those included whose scope names what this version does not know: a host that went
+ * back to an older version keeps them for when it is brought up again. They are for writing the file anew, not for judging by.
  */
-export function parseOwnerDelegates(text: string): OwnerDelegateRecord[] {
+function storedDelegates(text: string | undefined): Array<Omit<OwnerDelegateRecord, 'scope'> & { readonly scope?: unknown }> {
   let value: unknown
-  try { value = JSON.parse(text) } catch { return [] }
+  try { value = JSON.parse(text ?? '') } catch { return [] }
   const rows = (value as { delegates?: unknown } | null)?.delegates
   if (!Array.isArray(rows)) return []
   return rows.filter((row): row is OwnerDelegateRecord => {
     const r = row as Record<string, unknown> | null
     return r !== null && typeof r === 'object' && typeof r.id === 'string' && typeof r.name === 'string'
       && typeof r.sha256 === 'string' && /^[0-9a-f]{64}$/.test(r.sha256) && typeof r.createdAt === 'string'
-      && (!Object.hasOwn(r, 'scope') || validOwnerScope(r.scope))
       && (r.expiresAt === null || typeof r.expiresAt === 'string') && (r.revokedAt === null || typeof r.revokedAt === 'string')
   })
+}
+
+/**
+ * Parse the store file's text; anything malformed reads as no delegates (fail closed).
+ * @param text - the file's contents.
+ * @returns the records.
+ */
+export function parseOwnerDelegates(text: string): OwnerDelegateRecord[] {
+  return storedDelegates(text).filter((row): row is OwnerDelegateRecord => !Object.hasOwn(row, 'scope') || validOwnerScope(row.scope))
 }
 
 /** The host's delegate book: reads the store on every check, appends the audit line on every accepted use. */
@@ -215,8 +222,7 @@ export function issueOwnerDelegate(storePath: string, name: string, days: number
   readonly now: () => Date
 }, scope?: readonly OwnerAction[]): { readonly record: OwnerDelegateRecord; readonly token: string } {
   if (scope !== undefined && !validOwnerScope(scope)) throw new Error('invalid owner delegate scope')
-  const text = io.read(storePath)
-  const rows = text === undefined ? [] : parseOwnerDelegates(text)
+  const rows = storedDelegates(io.read(storePath))
   const { token, id } = io.random()
   const at = io.now()
   const record: OwnerDelegateRecord = {
@@ -243,8 +249,7 @@ export function revokeOwnerDelegate(storePath: string, id: string, io: {
   readonly write: (path: string, text: string) => void
   readonly now: () => Date
 }): boolean {
-  const text = io.read(storePath)
-  const rows = text === undefined ? [] : parseOwnerDelegates(text)
+  const rows = storedDelegates(io.read(storePath))
   let hit = false
   const next = rows.map(row => { if (row.id !== id || row.revokedAt !== null) return row; hit = true; return { ...row, revokedAt: io.now().toISOString() } })
   if (hit) io.write(storePath, `${JSON.stringify({ delegates: next }, null, 2)}\n`)
