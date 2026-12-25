@@ -33,6 +33,10 @@ describe('the scope table (#903 S1)', () => {
     expect(ownerRouteActions({ method: 'POST', url: '/__dsh_a2a/superagent/builder/other' })).toEqual([])
     expect(ownerRouteActions({ method: 'DELETE', url: '/__dsh_a2a/superagent/builder' })).toEqual([])
   })
+  it('opens the prompt to whoever may bring an agent\'s words or the owner\'s own', () => {
+    expect(ownerRouteActions({ method: 'POST', url: '/__dsh_a2a/user/session/prompt' })).toEqual(['session.prompt', 'session.owner-voice'])
+    expect(ownerRouteActions({ method: 'GET', url: '/__dsh_a2a/user/session/prompt' })).toEqual([])
+  })
   it('maps a body action to the one scope it needs, and an unknown one to none', () => {
     expect(['request', 'answer', 'review', 'withdraw'].map(builderBodyAction)).toEqual(['builder.request', 'builder.request', 'builder.review', 'builder.withdraw'])
     for (const other of ['approve', 'apply', 'toString', '', undefined, null, 1, ['review']]) expect(builderBodyAction(other), String(other)).toBeUndefined()

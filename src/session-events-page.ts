@@ -9,6 +9,7 @@
 import { closeSync, fstatSync, openSync, readSync } from 'node:fs'
 import { zstdDecompressSync } from 'node:zlib'
 import type { IndexedEvents } from './session-events.ts'
+import { readSpeaker, type Speaker } from './superagent/host/owner-delegate-scope.ts'
 import { scanZstdFramesFromFd, TRANSCRIPT_MAX_DECOMPRESSED_BYTES, TRANSCRIPT_MAX_STREAMING_TAIL_BYTES } from './session-transcript.ts'
 
 /** How much of a log one page may cost to read, and how much text it may hold. A page that ends for it says where to go on. */
@@ -209,14 +210,19 @@ export function readEventsPage(value: unknown): EventsPage | undefined {
   } catch { return undefined }
 }
 
+/** Whose words a DSH message is: the kind of its source, and who spoke when they came from outside and that was said. */
+export function sourceShown(source: unknown): { readonly kind: string; readonly speaker?: Speaker } | undefined {
+  const { kind, speaker } = object(source), who = readSpeaker(speaker)
+  return typeof kind !== 'string' ? undefined : who ? { kind, speaker: who } : { kind }
+}
 const dshLine: LogReader = line => {
   const event = rowOf(line), { type, seq, time } = event, data = object(event.data), message = object(data.message)
   if (typeof seq !== 'number') return { events: [] }
   if (type !== 'user/message' && type !== 'assistant/message' && type !== 'tool/result') return { place: seq, events: [] }
-  const content = blocks(type === 'user/message' ? data.content : message.content), { kind } = object(data.source)
+  const content = blocks(type === 'user/message' ? data.content : message.content), source = sourceShown(data.source)
   return { place: seq, events: content.length === 0 && type !== 'tool/result' ? [] : [{
     type, seq, ...(typeof time === 'number' ? { time } : {}),
-    data: type === 'user/message' ? { content, ...(typeof kind === 'string' ? { source: { kind } } : {}) }
+    data: type === 'user/message' ? { content, ...(source === undefined ? {} : { source }) }
       : { message: type === 'assistant/message' ? { role: 'assistant', content } : { role: 'tool', toolCallId: String(message.toolCallId), ...(message.isError === true ? { isError: true } : {}), content } },
   }] }
 }

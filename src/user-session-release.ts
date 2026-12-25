@@ -142,6 +142,8 @@ export class OwnerReleases {
     if (this.unavailable) return refused(503, 'not-saved', 'release store is unavailable')
     const target = ownerLiveSeat(this.host.deps, fields.id)
     if (!target.ok) return target
+    // What is said later is said by whoever armed it, and never passes for the owner's own words.
+    if (fields.speaker !== undefined) return refused(400, 'speaker', 'a release speaks as whoever armed it: it takes no speaker')
     const checked = validateOwnerPromptFields({ text: fields.text, mode: fields.then, requestId: fields.request_id })
     if (!checked.ok) return checked.code === 'mode' ? { ...checked, code: 'then' } : checked
     const hours = fields.expires_hours === undefined ? 24 : fields.expires_hours

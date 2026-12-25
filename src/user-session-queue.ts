@@ -7,6 +7,7 @@
 import { createHash } from 'node:crypto'
 import type { KeptWord } from './kept-words.ts'
 import { sessionEventsView, type IndexedEvents, type SessionEventSource } from './session-events.ts'
+import { sourceShown } from './session-events-page.ts'
 import { SESSION_ID_SHAPE } from './session-log-page.ts'
 import { TRANSCRIPT_PAGE_CHARS_MAX, within } from './session-transcript.ts'
 import { inboxQueue, type PromptIdempotency } from './user-sessions.ts'
@@ -22,7 +23,7 @@ export interface QueuedWords {
   /** The text is longer. */
   readonly cut?: true
   /** Whose they are, as on a page of events. */
-  readonly source?: { readonly kind: string }
+  readonly source?: ReturnType<typeof sourceShown>
   /** When they were put there. Not known of a session that is not loaded. */
   readonly at?: number
   /** The ticket of a superagent team they are about, or the request its router is to decide on. The team counts on the session to have them: they are not taken back alone. */
@@ -37,8 +38,8 @@ const eventsOf = (agent: unknown): IndexedEvents => sessionEventsView(object(age
 
 function row(key: string, when: QueuedWords['when'], { content, source }: Record<string, unknown>, at?: number): QueuedWords {
   // Of a picture or a file only that there is one.
-  const text = list(content).map(block => typeof block.text === 'string' ? block.text : `[${String(block.type)}]`).join('\n'), { kind } = object(source), ticket = kind === 'user' ? undefined : ABOUT.exec(text)?.[1]
-  return { key, when, ...within(text, TRANSCRIPT_PAGE_CHARS_MAX), ...(typeof kind === 'string' ? { source: { kind } } : {}), ...(at !== undefined ? { at } : {}), ...(ticket !== undefined ? { ticket } : {}) }
+  const text = list(content).map(block => typeof block.text === 'string' ? block.text : `[${String(block.type)}]`).join('\n'), whose = sourceShown(source), ticket = whose?.kind === 'user' ? undefined : ABOUT.exec(text)?.[1]
+  return { key, when, ...within(text, TRANSCRIPT_PAGE_CHARS_MAX), ...(whose === undefined ? {} : { source: whose }), ...(at !== undefined ? { at } : {}), ...(ticket !== undefined ? { ticket } : {}) }
 }
 
 /** When each of these messages came into the session's inbox, by its events. One that a turn took and put back came when it came first. */

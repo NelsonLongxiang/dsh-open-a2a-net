@@ -20,7 +20,7 @@ import { bindOwnerCancel, stopOwnerSession } from '../user-session-stop.ts'
 import { ownerQueue, takeOwnerWordsBack, wordsFor, type QueueDeps } from '../user-session-queue.ts'
 import type { OwnerDelegates } from '../superagent/host/owner-delegate.ts'
 import { isTranscriptBufferCapError, TRANSCRIPT_DEFAULT_LIMIT, TRANSCRIPT_ENTRY_TEXT_CAP, TRANSCRIPT_MAX_LIMIT, TRANSCRIPT_PAGE_CHARS_MAX } from '../session-transcript.ts'
-import { listUserSessions, newOwnerAuditRequestId, OWNER_PROMPT_BODY_MAX_BYTES, OWNER_REQUEST_ID, OWNER_REQUEST_ID_HEADER, PromptIdempotency, ownerLiveSeat, ownerSeatState, prepareOwnerPrompt, type PromptAgent, type SeatRole } from '../user-sessions.ts'
+import { listUserSessions, newOwnerAuditRequestId, OWNER_PROMPT_BODY_MAX_BYTES, OWNER_REQUEST_ID, OWNER_REQUEST_ID_HEADER, PromptIdempotency, ownerLiveSeat, ownerSeatState, goalCommand, prepareOwnerPrompt, type HostCommands, type PromptAgent, type SeatRole } from '../user-sessions.ts'
 import { registerFace } from './route-policy.ts'
 import { readMachineReport, REPORT_BODY_MAX_BYTES, REPORTED_ID_SHAPE, reporterOf, SAID_MAX, type MachineReports, type ReportedSession } from '../machine-reports.ts'
 import type { Machine } from '../machine.ts'
@@ -158,6 +158,14 @@ export function userSessionRefusalNext(code: string): string {
       return 'pass a non-empty text string in the JSON body and retry'
     case 'text-too-long':
       return 'shorten text to stay within the owner prompt character cap and retry'
+    case 'time-zone':
+      return 'pass time_zone as the browser has it (Intl.DateTimeFormat().resolvedOptions().timeZone), or leave it out, and retry'
+    case 'speaker':
+      return 'leave speaker out; or, with words sent now (POST /__dsh_a2a/user/session/prompt), pass speaker: { kind: "owner" or "agent", id, name }'
+    case 'speaker-not-open':
+      return 'have an agent say it for the colleague (speaker.kind "agent", or no speaker); the seat then sees that an agent speaks'
+    case 'owner-voice-required':
+      return 'leave speaker out unless the owner typed these words on your page; such a page sends them with a delegate for that alone (a2a-net user pair --scope session.owner-voice, which the owner allows in the workbench) or from the owner\'s own browser login'
     case 'request-id':
       return 'pass request_id matching 1..64 characters of letters, digits, or . _ : - (or omit request_id)'
     case 'request-id-conflict':
@@ -272,6 +280,7 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
     taint: d.taint,
     ticketNotice: (id: string, text: string) => d.ticketNotice?.(id, text),
     prompted: (id: string, text: string) => { d.prompted?.(id, text) },
+    command: (id: string, text: string) => goalCommand(() => d.ctx.get('commands' as never) as unknown as HostCommands | undefined, d.liveSessions.get(id), text),
     idem,
   }
   const stopDeps = { ...hostDeps, idem: new PromptIdempotency() }
@@ -300,8 +309,8 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
   }
   /** Read the body of a request that says something to one seat; a seat that sleeps is loaded before `use` runs, and as that may take half a minute, the owner is proved again. */
   const readSeatBody: UserSessionFaceDeps['readJsonBody'] = (req, res, use, maxBytes) => d.readJsonBody(req, res, body => {
-    if (typeof body.id !== 'string' || d.awaken === undefined) { use(body); return }
-    void d.awaken(body.id).then(() => { if (prove(req, res) !== undefined) use(body) }).catch((error: unknown) => {
+    if (typeof body.id !== 'string' || d.awaken === undefined) return use(body)
+    return d.awaken(body.id).then(() => prove(req, res) === undefined ? undefined : use(body)).catch((error: unknown) => {
       d.warn?.(`a2a: a session request failed: ${String(error)}`)
       if (!res.headersSent) sendJson(res, 500, { ok: false, code: 'deliver-failed', error: 'the request failed on this host' })
     })
@@ -629,7 +638,7 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
       // The owner is proved before the body is read: nothing is buffered for a caller that is not the owner.
       const proof = prove(req, res); if (proof === undefined) return
       const read = unlessRead(req, res, proof, 'prompt')
-      readSeatBody(req, res, (body) => {
+      readSeatBody(req, res, async (body) => {
         read()
         const fields = body as Record<string, unknown>
         const action = fields.mode === 'queue' ? 'prompt-queue' : fields.mode === 'steer' ? 'prompt-steer' : fields.mode === 'trigger' ? 'prompt-trigger' : 'prompt'
@@ -640,8 +649,8 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
           return
         }
         const prepared = prepareOwnerPrompt(hostDeps, {
-          id: fields.id, mode: fields.mode, text: fields.text, requestId: reqId.clientRequestId,
-          callerTaint: '', delegate: proof.delegate ?? { id: null, name: 'browser-owner' }, onBehalfOf: proof.onBehalfOf,
+          id: fields.id, mode: fields.mode, text: fields.text, requestId: reqId.clientRequestId, speaker: fields.speaker, timeZone: fields.time_zone,
+          callerTaint: '', delegate: proof.delegate ?? { id: null, name: 'browser-owner' }, scope: proof.scope, onBehalfOf: proof.onBehalfOf,
         })
         if (!prepared.ok) {
           auditRefusal(proof, action, fields.id, reqId.auditRequestId, prepared.code)
@@ -650,7 +659,7 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
         }
         if (prepared.replay !== undefined) { sendJson(res, 200, prepared.replay, { 'X-DSH-Request-Id': reqId.auditRequestId }); return }
         if (!proof.commit(prepared.audit)) { auditRefused(res); return }
-        const done = prepared.deliver()
+        const done = prepared.run === undefined ? prepared.deliver() : await prepared.run()
         if (!done.ok) {
           proof.commit({ ...prepared.audit, phase: 'delivery-failed', outcome: 'delivery-failed', code: done.code })
           sendJson(res, done.status, done, { 'X-DSH-Request-Id': String(prepared.audit.request_id) })

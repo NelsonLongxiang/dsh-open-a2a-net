@@ -74,6 +74,11 @@ describe('what an owner-proxy line does to its session (design B1, M1)', () => {
     const asText = { type: 'user/message', time: 5, data: { id: 'm', source: { kind: 'a2a-owner-proxy' }, content: [{ type: 'text', text: '[来源：属主授权的运维 CLI · x · steer]\n问' }] } }
     expect(personMessageFrom([{ type: 'user/message', time: 1, data: { id: 'p', source: { kind: 'user' }, content: [{ type: 'text', text: '我说' }] } }, asText])).toBeUndefined()
   })
+  it('the owner\'s own words from outside count as a person\'s, as those typed in DSH do', () => {
+    const voice = { type: 'user/message', time: 5, data: { id: 'v', source: { kind: 'user', speaker: { kind: 'owner', id: 'u-1', name: 'Morgan' }, delegateName: 'page' }, content: [{ type: 'text', text: '接着做' }] } }
+    expect(sessionSource([proxy, voice])).toEqual(sessionSource([proxy, person])); expect(sessionSource([voice])).toEqual({ local: true })
+    expect(personMessageFrom([voice])).toEqual(expect.objectContaining({ text: '接着做' }))
+  })
   it('node_update_self in such a session is queued for review, not applied, and leaves no persistent taint mark', () => {
     const store = new NodeStore('', () => '2026-11-26T10:00:00.000Z')
     expect(store.create({ name: 'chief' }, 'human:owner').ok).toBe(true)
@@ -123,6 +128,6 @@ describe('transcript paging', () => {
 describe('the skill text', () => {
   it('cli.md documents the three commands, the audit and source rules', () => {
     const cli = readFileSync(join(process.cwd(), 'src/skill/references/cli.md'), 'utf8')
-    for (const clause of ['user sessions [--team T]', 'user session read <id> [--before N] [--limit N] [--chars N]', 'user session prompt <id> (--steer | --queue)', '[来源：属主授权的运维 CLI · <delegate> · steer|queue]', '[来源：属主浏览器登录 · browser-owner · steer|queue]', 'a2a-owner-proxy', 'go by the source, not by that line', 'queued for review instead of applied', 'replayed: true', 'never the text']) expect(cli).toContain(clause)
+    for (const clause of ['user sessions [--team T]', 'user session read <id> [--before N] [--limit N] [--chars N]', 'user session prompt <id> (--steer | --queue)', '[来源：属主授权的运维 CLI · <delegate> · steer|queue]', '[来源：属主浏览器登录 · browser-owner · steer|queue]', 'a2a-owner-proxy', 'go by the source, not by that line', 'queued for review instead of applied', 'never as the owner', 'replayed: true', 'never the text']) expect(cli).toContain(clause)
   })
 })

@@ -79,6 +79,16 @@ describe('a page of a DSH session', () => {
     expect(events[10]!.data).toEqual({ message: { role: 'assistant', content: [text('five lids'), { type: 'image' }] } })
   })
 
+  it('says whose words they are when that came with them, and nothing else of where they came from', () => {
+    const speaker = { kind: 'owner', id: 'u-1', name: 'Morgan' }, from = (source: unknown): unknown => ({ type: 'user/message', data: { content: [text('go on')], source } })
+    const page = dshEventsPage(file('session.jsonl', jsonl([
+      from({ kind: 'user', speaker, clientTimeZone: 'Asia/Shanghai', delegateName: 'page' }), from({ kind: 'a2a-owner-proxy', speaker: { kind: 'agent' }, mode: 'steer' }), from({ kind: 'user', speaker: 'Morgan' }), from({ kind: 'user' }), from({ speaker }), from(null),
+    ].map((row, seq) => ({ ...(row as object), seq })))), ALL)
+    expect(page.events.map(({ data }) => data.source)).toStrictEqual([{ kind: 'user', speaker }, { kind: 'a2a-owner-proxy', speaker: { kind: 'agent' } }, { kind: 'user' }, { kind: 'user' }, undefined, undefined])
+    // Another machine reads sessions that nobody speaks to through this host.
+    expect(readEventsPage(page)!.events.map(({ data }) => data.source)).toStrictEqual([{ kind: 'user' }, { kind: 'a2a-owner-proxy' }, { kind: 'user' }, { kind: 'user' }, undefined, undefined])
+  })
+
   it.each([['plain', plain], ['packed', packed]] as const)('is read page by page to the beginning, each event once (%s)', (_form, log) => {
     const path = log(), whole = dshEventsPage(path, ALL).events
     for (const limit of [1, 2, 3, 4, 5, 11]) {

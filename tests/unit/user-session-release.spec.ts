@@ -185,6 +185,12 @@ describe('owner releases', () => {
     expect(f.audits.at(-1)).toMatchObject({ action: 'withdraw-failed' })
   })
 
+  it('takes no speaker: what it says later is not the owner\'s own word', () => {
+    const f = fixture()
+    for (const speaker of [{ kind: 'owner', id: 'u-1', name: 'Morgan' }, { kind: 'agent' }, null]) expect(f.arm({ speaker })).toMatchObject({ status: 400, code: 'speaker' })
+    expect(f.store.list()).toMatchObject({ releases: [] }); expect(f.audits).toEqual([])
+  })
+
   it('enforces idle, absolute time, expiry and active count boundaries', () => {
     const f = fixture()
     for (const when of ['idle:9', 'idle:1441', 'at:2026-01-01T00:04:00Z', 'at:2026-01-08T00:00:01Z']) {

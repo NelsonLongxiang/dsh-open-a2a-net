@@ -45,6 +45,7 @@ describe('userSessionRefusalNext (#282 S1)', () => {
       'no-idle-signal', 'state-unavailable', 'no-cancel-api', 'stop-unconfirmed', 'deliver-failed',
       'report', 'machines-full', 'machine', 'not-readable', 'machine-silent',
       'skip', 'key', 'taken', 'ticket', 'no-queue-api', 'withdraw-failed',
+      'speaker', 'speaker-not-open', 'owner-voice-required', 'time-zone',
     ]
     const fallback = userSessionRefusalNext('some-future-code')
     expect(fallback.length).toBeGreaterThan(10)
