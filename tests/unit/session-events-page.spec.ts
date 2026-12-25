@@ -1,12 +1,12 @@
 // @vitest-environment node
-/** A page of what a session did (`format=events`): the three events of a DSH log, read from the end of the log of either harness. */
+/** A page of what a session did (`format=events`): the events of a DSH log, read from the end of the log of either harness. */
 import { mkdtempSync } from '../temp-dirs.ts'
 import { closeSync, openSync, statSync, truncateSync, writeFileSync, writeSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { zstdCompressSync } from 'node:zlib'
 import { describe, expect, it, vi } from 'vitest'
-import { dshEventsPage, dshSaid, eventsPage, eventsPageOf, readEventsPage, type EventsAsked, type EventsPage, type PageEvent } from '../../src/session-events-page.ts'
+import { dshEventsPage, dshLast, eventsPage, eventsPageOf, readEventsPage, type EventsAsked, type EventsPage, type PageEvent } from '../../src/session-events-page.ts'
 
 /** How many packed pieces of a log were opened. */
 const opened = vi.hoisted(() => ({ pieces: 0, takes: 0 }))
@@ -41,18 +41,18 @@ const packed = (): string => file('session.v4.jsonl.zstd', Buffer.concat([[0, 3]
 
 describe('what a DSH session said last', () => {
   const after = [...DSH, answered(text('  six 😀😀'), called('c4'), text('of them\n')), result('c4', 'six'), answered({ type: 'reasoning', text: 'so many' }, called('c5')), answered(text(' \n')), said('user', 'thanks')].map((row, seq) => ({ ...(row as object), seq, time: 1000 + seq }))
-  const odd = [...after, { ...(answered(text('when?')) as object), seq: 18 }, null]
-  it.each([['the events of a loaded one', odd], ['a plain log', file('session.jsonl', `${jsonl(odd)}{"seq":`)], ['a packed log', file('session.jsonl.zstd', Buffer.concat([after.slice(0, 14), after.slice(14), odd.slice(-2)].map(rows => zstdCompressSync(Buffer.from(jsonl(rows))))))]] as const)('stands before the steps, the thoughts and the words of others that came later (%s)', (_where, from) => {
-    expect(dshSaid(from, 2000)).toEqual({ text: 'six 😀😀\nof them', at: 1013 })
-    expect(dshSaid(from, 5)).toEqual({ text: 'six 😀', at: 1013 })
+  const odd = [...after, { ...(answered(text('when?')) as object), seq: 18 }, { type: 'turn/end', data: { reason: { kind: 'completed' } }, seq: 19, time: 1019 }, null]
+  it.each([['the events of a loaded one', odd], ['a plain log', file('session.jsonl', `${jsonl(odd)}{"seq":`)], ['a packed log', file('session.jsonl.zstd', Buffer.concat([after.slice(0, 14), after.slice(14), odd.slice(-3)].map(rows => zstdCompressSync(Buffer.from(jsonl(rows))))))]] as const)('stands before the steps, the thoughts and the words of others that came later (%s)', (_where, from) => {
+    expect(dshLast(from, 2000)).toEqual({ said: { text: 'six 😀😀\nof them', at: 1013 } })
+    expect(dshLast(from, 5)).toEqual({ said: { text: 'six 😀', at: 1013 } }); expect(dshLast(from, 0)).toEqual({})
   })
 
   it('is not there when nothing was said, nor when a log would have to be read further back for it than one page may go', () => {
-    for (const nothing of [[], file('session.jsonl', ''), file('session.jsonl', jsonl([said('user', 'hello')]))]) expect(dshSaid(nothing, 9)).toBeUndefined()
+    for (const nothing of [[], file('session.jsonl', ''), file('session.jsonl', jsonl([said('user', 'hello')]))]) expect(dshLast(nothing, 9)).toEqual({})
     const much = 'x'.repeat(1024 * 1024), rows = [answered(text('long ago')), ...Array.from({ length: 24 }, () => result('c1', much))].map((row, seq) => ({ ...(row as object), seq, time: 1000 + seq }))
     const log = file('session.jsonl.zstd', Buffer.concat(rows.map(row => zstdCompressSync(Buffer.from(jsonl([row]))))))
-    opened.pieces = 0; expect(dshSaid(log, 9)).toBeUndefined(); expect(opened.pieces).toBeLessThan(20)
-    expect(dshSaid(rows, 9)).toEqual({ text: 'long ago'.slice(0, 9), at: 1000 })
+    opened.pieces = 0; expect(dshLast(log, 9)).toEqual({}); expect(opened.pieces).toBeLessThan(20)
+    expect(dshLast(rows, 9)).toEqual({ said: { text: 'long ago'.slice(0, 9), at: 1000 } })
   })
 })
 
@@ -61,15 +61,56 @@ it('what a DSH session said last is looked for no longer than allowed, however m
   const log = file('session.jsonl.zstd', Buffer.concat(rows.map(row => zstdCompressSync(Buffer.from(jsonl([row]))))))
   vi.useFakeTimers({ toFake: ['Date'] }); opened.takes = 10
   try {
-    opened.pieces = 0; expect(dshSaid(log, 9, 100)).toBeUndefined(); expect(opened.pieces).toBeLessThan(15)
-    expect(dshSaid(log, 9, 400)).toEqual({ text: 'long ago', at: 1000 }); expect(dshSaid(log, 9)).toEqual({ text: 'long ago', at: 1000 })
+    opened.pieces = 0; expect(dshLast(log, 9, 100)).toEqual({}); expect(opened.pieces).toBeLessThan(15)
+    for (const ms of [400, undefined]) expect(dshLast(log, 9, ms)).toEqual({ said: { text: 'long ago', at: 1000 } })
   } finally { opened.takes = 0; vi.useRealTimers() }
+})
+
+describe('how the last turn of a DSH session broke off', () => {
+  const begins = { type: 'turn/start', data: { turn: 1 } }, ends = (reason?: object): object => ({ type: 'turn/end', data: { turn: 1, ...(reason ? { reason } : {}) } })
+  const numbered = (...rows: unknown[]): object[] => rows.map((row, seq) => ({ ...(row as object), seq, time: 1000 + seq }))
+  /** The same events as a loaded session has them at hand, and as either form of its log says them. */
+  const forms = (rows: object[]): Array<[string, object[] | string]> => [['at hand', rows], ['a plain log', file('session.jsonl', jsonl(rows))], ['a packed log', file('session.jsonl.zstd', zstdCompressSync(Buffer.from(jsonl(rows))))]]
+  it.each([
+    ['a failure, by the code the host has for it', { kind: 'error', error: { code: 'QUOTA', message: 'the key 1234 was refused' } }, 'QUOTA'], ['one the host has no code for', { kind: 'error', error: { message: 'the key 1234 was refused' } }, 'error'],
+    ['one whose code is more than a word', { kind: 'error', error: { code: 'the key 1234' } }, 'error'], ['the model had said as much as it may', { kind: 'max-tokens' }, 'max-tokens'],
+    ['the host went down', { kind: 'interrupted' }, 'interrupted'], ['the host was stopped', { kind: 'aborted', reason: { kind: 'disposed' } }, 'interrupted'],
+    ['it ended', { kind: 'completed' }, undefined], ['a person stopped it', { kind: 'aborted', reason: { kind: 'user' } }, undefined], ['it was not let begin', { kind: 'blocked' }, undefined], ['a copy was made of it', { kind: 'forked' }, undefined], ['nobody knows', undefined, undefined],
+  ])('%s', (_what, reason, code) => {
+    for (const [form, from] of forms(numbered(begins, said('user', 'count'), answered(called('c1')), result('c1', 'three'), said('time-context', 'it is noon'), ends(reason)))) expect(dshLast(from, 0), form).toEqual(code === undefined ? {} : { failed: { code, at: 1005, after: 1 } })
+  })
+
+  it('is told until another turn begins, with what was said last beside it', () => {
+    const broke = [begins, said('user', 'count'), answered(text('three')), said('a2a-relay', 'and the lids?'), ends({ kind: 'max-tokens' })]
+    for (const [form, from] of forms(numbered(...broke))) {
+      expect(dshLast(from, 9), form).toEqual({ said: { text: 'three', at: 1002 }, failed: { code: 'max-tokens', at: 1004, after: 3 } })
+      expect(dshLast(from, 0), form).toEqual({ failed: { code: 'max-tokens', at: 1004, after: 3 } })
+    }
+    // A turn that nobody's words began, and one that ended well after it.
+    for (const [form, from] of forms(numbered(...broke, begins, ends({ kind: 'error', error: { code: 'SERVER' } })))) expect(dshLast(from, 0), form).toEqual({ failed: { code: 'SERVER', at: 1006 } })
+    for (const [form, from] of forms(numbered(...broke, begins, ends({ kind: 'completed' })))) expect(dshLast(from, 9), form).toEqual({ said: { text: 'three', at: 1002 } })
+    // One that has begun and not ended: a loaded session is at it, one that is not was cut off in the middle, when its log was last written to.
+    for (const [form, from] of forms(numbered(...broke, begins, said('user', 'go on'), answered(called('c1'))))) expect(dshLast(from, 0), form).toEqual(form === 'at hand' ? {} : { failed: { code: 'interrupted', at: 1007, after: 6 } })
+  })
+
+  it.each(['step/start', 'tool/call', 'tool/ptc-dispatch-start', 'tool/ptc-dispatch'])('is seen of one that never ended by what stands only within a turn, however long ago that began: %s', sign => {
+    const much = (from: number): object[] => Array.from({ length: 17 }, (_, n) => ({ type: 'assistant/attempt', data: 'x'.repeat(1024 * 1024), seq: from + n, time: 1000 + from + n }))
+    const cut = (last: object): object[] => [{ ...begins, seq: 0, time: 1000 }, { ...(said('user', 'count') as object), seq: 1, time: 1001 }, ...much(2), { ...last, seq: 19, time: 1019 }, { type: 'x', data: {}, seq: 20, time: 1020 }]
+    for (const [form, from] of forms(cut({ type: sign, data: {} }))) expect(dshLast(from, 0), form).toEqual(form === 'at hand' ? {} : { failed: { code: 'interrupted', at: 1020 } })
+    // The host may write a result down again at any time, shorter: that says nothing of a turn.
+    expect(dshLast(file('session.jsonl', jsonl(cut({ ...(result('c1', 'th') as object), surfaceOp: { op: 'replace', startSeq: 1, endSeq: 1 } }))), 0)).toEqual({})
+  })
+
+  it('is looked for no further back than it stands, however long the log is', () => {
+    const rows = numbered(...Array.from({ length: 500 }, () => said('user', 'before')), begins, said('user', 'count'), answered(text('three')), ends({ kind: 'max-tokens' })); let seen = 0
+    for (const most of [9, 0]) { seen = 0; expect(dshLast({ length: rows.length, at: at => { seen++; return rows[at] } }, most).failed, String(most)).toMatchObject({ code: 'max-tokens' }); expect(seen, String(most)).toBeLessThan(10) }
+  })
 })
 
 describe('a page of a DSH session', () => {
   it.each([['plain', plain], ['packed', packed]] as const)('shows the words of both sides, the thoughts, the calls and their results as they stand in the log (%s)', (_form, log) => {
     const { events, ...rest } = dshEventsPage(log(), ALL)
-    expect(rest).toEqual({})
+    expect(rest).toEqual({ now: {} })
     expect(events.map(({ seq, type }) => [seq, type])).toEqual([[1, 'user/message'], [2, 'assistant/message'], [4, 'tool/result'], [5, 'assistant/message'], [6, 'tool/result'], [7, 'assistant/message'],
       [8, 'user/message'], [9, 'user/message'], [10, 'assistant/message'], [11, 'tool/result'], [12, 'assistant/message']])
     expect(events[0]).toEqual({ type: 'user/message', seq: 1, time: 1001, data: { content: [text('count\n  the boxes')], source: { kind: 'user' } } })
@@ -147,6 +188,112 @@ describe('a page of a DSH session', () => {
   it('leaves out lines it cannot read and what is no event', () => {
     const path = file('session.jsonl', `not json\n${jsonl([{ type: 'user/message', data: { content: [text('no number')] } }, { ...(said('user', '  ') as object), seq: 1 }, { ...(said('user', 'heard') as object), seq: 2 }, null])}{"type":"user/mess`)
     expect(dshEventsPage(path, ALL).events.map(words)).toEqual(['heard'])
+  })
+
+  const numbered = (rows: readonly unknown[]): string => file('session.jsonl', jsonl(rows.map((row, seq) => ({ ...(row as object), seq, time: 1000 + seq }))))
+  const turn = (n: number, reason?: object): unknown => reason === undefined ? { type: 'turn/start', data: { turn: n } } : { type: 'turn/end', data: { turn: n, reason } }
+
+  it('says where a turn begins, how it ended, who stopped it or the code of its failure; in what words it failed stays in the log', () => {
+    const path = numbered([turn(0), said('user', 'count'), answered(text('three')), turn(0, { kind: 'completed' }), turn(1), said('user', 'and the lids?'), turn(1, { kind: 'aborted', reason: { kind: 'user' } }),
+      { type: 'turn/start', data: {} }, { type: 'turn/end', data: { reason: { kind: 'error', error: { message: 'the key was refused', code: 'QUOTA' } } } }, turn(3, { kind: 'interrupted' })])
+    const { events } = dshEventsPage(path, ALL)
+    expect(events.map(({ type, seq, time, data }) => type.startsWith('turn/') ? [type, seq, time, data] : seq)).toEqual([
+      ['turn/start', 0, 1000, { turn: 0 }], 1, 2, ['turn/end', 3, 1003, { turn: 0, reason: { kind: 'completed' } }],
+      ['turn/start', 4, 1004, { turn: 1 }], 5, ['turn/end', 6, 1006, { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } }],
+      ['turn/start', 7, 1007, {}], ['turn/end', 8, 1008, { reason: { kind: 'error', code: 'QUOTA' } }], ['turn/end', 9, 1009, { turn: 3, reason: { kind: 'interrupted' } }],
+    ])
+    for (const limit of [1, 2, 3]) expect(walk(asked => dshEventsPage(path, asked), { limit, chars: 4000 }).map(page => page.events).reverse().flat(), String(limit)).toEqual(events)
+    // Nobody says them.
+    expect(dshEventsPage(path, { ...ALL, said: true }).events.map(words)).toEqual(['count', 'three', 'and the lids?'])
+  })
+
+  /** Where a tool began: right before what it calls. */
+  const began = (id: string): unknown => ({ type: 'tool/call', data: { callId: id, name: 'run_code', arguments: '{}' } })
+  const inner = (tool: string, id: string, args: unknown, isError = false): unknown => ({ type: 'tool/ptc-dispatch', data: { rootCallId: tool, parentCallId: tool, subCallId: id, name: 'read_file', arguments: args, isError, content: [text('what was in it')] } })
+  it('has with the result of a run of code what was called in it, wherever the page ends', () => {
+    // Two runs at the same time, one of which failed, and one that never began.
+    const path = numbered([turn(0), answered(called('r1'), called('r2'), called('c3')), began('r1'), { type: 'tool/ptc-dispatch-start', data: { rootCallId: 'r1', subCallId: 'a' } }, inner('r1', 'a', { path: 'one' }), began('r2'), inner('r2', 'b', { path: 'two' }),
+      inner('r1', 'c', undefined, true), result('r1', 'it threw', true), inner('r2', 'd', { path: 'four' }), result('c3', 'counted'), result('r2', 'read too'), answered(text('done')), turn(0, { kind: 'completed' })])
+    const { events } = dshEventsPage(path, ALL), call = (id: string, args: string): object => ({ id, name: 'read_file', arguments: args })
+    expect(events.filter(event => event.type === 'tool/result').map(({ seq, data }) => [seq, data.calls])).toEqual([
+      [8, [call('a', '{"path":"one"}'), { ...call('c', '{}'), isError: true }]], [10, undefined], [11, [call('b', '{"path":"two"}'), call('d', '{"path":"four"}')]],
+    ])
+    expect(JSON.stringify(events)).not.toContain('what was in it')
+    for (let limit = 1; limit < 9; limit++) {
+      const pages = walk(asked => dshEventsPage(path, asked), { limit, chars: 4000 })
+      expect(pages.map(page => page.events).reverse().flat(), String(limit)).toEqual(events)
+      expect(pages.slice(0, -1).every(page => page.events.length === limit), String(limit)).toBe(true)
+    }
+    // Behind the last result the log is read as far as the words that called for it, and no further.
+    let read = 0
+    const back = function* (): Generator<{ text: string; at: number }> { for (let seq = 99; seq >= 0; seq--) { read++; yield { text: '', at: seq } } }
+    eventsPage(back(), (_line, seq) => ({ place: seq, ...(seq % 10 === 0 ? {} : { within: { tool: String(seq) } }), events: [{ type: seq % 10 === 0 ? 'assistant/message' : 'tool/result', seq, data: { message: { toolCallId: String(seq), content: [] } } }] }), { limit: 5, chars: 1 })
+    expect(read).toBe(10)
+  })
+
+  it('carries no more of what a run of code called with than asked for, and names every call however many there were', () => {
+    const path = numbered([answered(called('r1')), inner('r1', 'a', { path: 'one' }), result('r1', 'read')]), at = (asked: object): unknown => dshEventsPage(path, { ...ALL, limit: 1, ...asked }).events[0]!.data.calls
+    expect(at({ chars: 5 })).toEqual([{ id: 'a', name: 'read_file', arguments: '{"pat', total: 14, cut: true }])
+    expect(at({ chars: 9, skip: 5 })).toEqual([{ id: 'a', name: 'read_file', arguments: 'h":"one"}', total: 14, skip: 5 }])
+    const many = numbered([said('user', 'read all'), answered(called('r1')), ...Array.from({ length: 600 }, (_, n) => inner('r1', `n${String(n)}`, { path: 'x'.repeat(3900) })), result('r1', 'read')])
+    const page = dshEventsPage(many, ALL), calls = page.events.at(-1)!.data.calls as Array<{ id: string; arguments: string; total?: number; cut?: true }>
+    expect(calls.map(({ id }) => id)).toEqual(Array.from({ length: 600 }, (_, n) => `n${String(n)}`))
+    expect(calls.at(-1)!.arguments).toHaveLength(3911); expect(calls[0]).toEqual({ id: 'n0', name: 'read_file', arguments: '', total: 3911, cut: true })
+    expect(JSON.stringify(page).length).toBeLessThan(1.2 * 1024 * 1024); expect(page.next).toBe(1)
+  })
+
+  /** A call that takes a hundred kilobytes: a page may read some hundred and sixty of them. */
+  const big = (tool: string, id: string): unknown => ({ type: 'tool/ptc-dispatch', data: { rootCallId: tool, subCallId: id, name: 'read', arguments: { id }, content: 'x'.repeat(100_000) } })
+  const goes = (tool: string, calls: number): unknown[] => [began(tool), ...Array.from({ length: calls }, (_, n) => big(tool, `${tool}-${String(n)}`)), result(tool, `${tool} is done`)]
+  /** The results on the pages of a log, from its end: whose each is, how many calls it has, and whether there may be more. */
+  const results = (path: string, limit = 100): unknown[] => walk(asked => dshEventsPage(path, asked), { limit, chars: 100 }).map(({ events }) => events.flatMap(({ type, data }) => type === 'tool/result' ? [[(data.message as { toolCallId: string }).toolCallId, (data.calls as unknown[] | undefined)?.length ?? 0, data.callsCut]] : [])).filter(page => page.length > 0)
+  it('never has a part of the calls alone: a page that has read enough ends before the result they belong to, and one that has nothing else says that there may be more', () => {
+    const run = (tool: string, calls: number): unknown[] => [answered(called(tool)), ...goes(tool, calls)]
+    const calls = (page: EventsPage): unknown[] => page.events.filter(({ type }) => type === 'tool/result').map(({ data }) => [((data.message as { toolCallId: string }).toolCallId), (data.calls as unknown[]).length, data.callsCut])
+    // Three runs of some seven megabytes each: a page has room for two.
+    const path = numbered([said('user', 'read all'), ...run('r1', 70), ...run('r2', 70), ...run('r3', 70), answered(text('read'))]), pages = walk(asked => dshEventsPage(path, asked), ALL)
+    expect(pages.map(calls)).toEqual([[['r2', 70, undefined], ['r3', 70, undefined]], [['r1', 70, undefined]]]); expect(pages.flatMap(({ events }) => events)).toHaveLength(8)
+    // One run that alone is more than a page may read.
+    const long = numbered([said('user', 'read all'), ...run('r4', 200), answered(text('read'))]), [last, only, rest] = walk(asked => dshEventsPage(long, asked), ALL)
+    expect(last!.events).toHaveLength(1); expect(calls(only!)).toEqual([['r4', expect.any(Number), true]]); expect((only!.events[0]!.data.calls as Array<{ id: string }>).at(-1)!.id).toBe('r4-199'); expect(rest!.events.map(({ type }) => type)).toEqual(['user/message', 'assistant/message'])
+  })
+
+  it('has each run of a step whole, however much the step called for: what does not go on a page goes on the next', () => {
+    const step = (...runs: ReadonlyArray<readonly [string, number]>): string => numbered([said('user', 'do it'), answered(...runs.map(([tool]) => called(tool))), ...runs.flatMap(([tool, calls]) => goes(tool, calls))])
+    // Ten megabytes each, of the sixteen a page may read: also when the page before ended at the later one. Seven each.
+    for (const limit of [100, 3, 2, 1]) expect(results(step(['a', 100], ['b', 100]), limit), String(limit)).toEqual([[['b', 100, undefined]], [['a', 100, undefined]]])
+    expect(results(step(['a', 70], ['b', 70], ['c', 70]))).toEqual([[['b', 70, undefined], ['c', 70, undefined]], [['a', 70, undefined]]])
+    // Twenty, between two that called nothing.
+    for (const limit of [100, 1]) expect(results(step(['r1', 0], ['a', 200], ['r2', 0]), limit), String(limit)).toEqual([[['r2', 0, undefined]], [['a', expect.any(Number), true]], [['r1', 0, undefined]]])
+    // Ten, after one of twenty-eight of which a page leaves twelve unread.
+    for (const limit of [100, 1]) expect(results(step(['a', 100], ['b', 280]), limit), String(limit)).toEqual([[['b', expect.any(Number), true]], [['a', 100, undefined]]])
+  })
+
+  it('passes over no tool that ended while another still called, wherever the reading stops', () => {
+    const over = (limit: number, calls: number, ...before: unknown[]): unknown[] => results(numbered([...before, began('a'), began('r1'), ...Array.from({ length: calls }, (_, n) => big('a', String(n))), result('r1', 'counted'), big('a', 'last'), result('a', 'done')]), limit)
+    const asked = [said('user', 'do it'), answered(called('a'), called('r1'))]
+    // Among the calls: where the other one began is not reached either.
+    for (const limit of [1, 100]) expect(over(limit, 200, ...asked), String(limit)).toEqual([[['a', expect.any(Number), true]], [['r1', 0, true]]])
+    // Before both began, and at the log's beginning.
+    for (const before of [[...asked, { type: 'x', data: 'x'.repeat(17 * 1024 * 1024) }], []]) {
+      expect(over(1, 2, ...before)).toEqual([[['a', 3, undefined]], [['r1', 0, undefined]]])
+      expect(over(100, 2, ...before)).toEqual([[['r1', 0, undefined], ['a', 3, undefined]]])
+    }
+  })
+
+  it('has the calls of a run with that run, also when a later one was given the same number', () => {
+    // The last of them was called by the one before it, not by the run itself.
+    const deeper = { type: 'tool/ptc-dispatch', data: { rootCallId: 'r1', parentCallId: 'b', subCallId: 'c', name: 'read_file', arguments: {} } }
+    const path = numbered([answered(called('r1')), began('r1'), inner('r1', 'a', {}), result('r1', 'first'), answered(called('r1')), began('r1'), inner('r1', 'b', {}), deeper, result('r1', 'second')])
+    expect(dshEventsPage(path, ALL).events.filter(({ type }) => type === 'tool/result').map(({ data }) => (data.calls as Array<{ id: string }>).map(({ id }) => id))).toEqual([['a'], ['b', 'c']])
+  })
+
+  it('leaves out the copies the host made for the model: a result cut short, a summary in place of what was said', () => {
+    const real = (row: unknown): unknown => ({ ...(row as object), surfaceOp: 'append' }), copy = (row: unknown): unknown => ({ ...(row as object), surfaceOp: { op: 'replace', startSeq: 1, endSeq: 2 } })
+    const path = numbered([real(said('user', 'count')), real(answered(called('c1'))), real(result('c1', 'three on the left')), copy(result('c1', 'three')), copy(said('user', 'they counted')), copy(said('compact-checkpoint', 'boxes were counted')), real(answered(text('three')))])
+    expect(dshEventsPage(path, ALL).events.map(event => event.seq)).toEqual([0, 1, 2, 6])
+    expect(walk(asked => dshEventsPage(path, asked), { limit: 2, chars: 10 }).map(page => page.events.map(event => event.seq))).toEqual([[2, 6], [0, 1], []])
+    expect(dshEventsPage(path, { ...ALL, said: true }).events.map(words)).toEqual(['count', 'three'])
   })
 })
 
@@ -257,6 +404,48 @@ it('a page of an Antigravity session has the same three events; the results of a
   expect(antigravityEventsPage(path, { ...ALL, said: true }).events.map(event => [words(event), event.steps])).toEqual([['count\nthe boxes', undefined], ['two sides', 2], ['三个箱子', undefined]])
 })
 
+describe('how a session stands, beside its newest page', () => {
+  const TODOS = [{ content: 'the left', status: 'completed' }, { content: 'the right', status: 'in_progress' }]
+  const from = (model: string, reasoningEffort?: string, byItself?: true): object => ({ type: 'request/header', data: { header: { config: { provider: 'p', model, reasoningEffort }, ...(byItself ? { adapterDefaults: { reasoningEffort: true } } : {}) } } })
+  const room = (contextWindow: number): object => ({ type: 'request/context', data: { provider: 'p', model: 'm', contextWindow } }), chosen = (model: string, reasoningEffort?: string): object => ({ type: 'model/selection', data: { provider: 'p', model, reasoningEffort } })
+  const took = (words: string, inputTokens: number): object => { const { type, data } = answered(text(words)) as { type: string; data: object }; return { type, data: { ...data, usage: { inputTokens, cacheReadTokens: 100, cacheWriteTokens: 10, outputTokens: 5 } } } }
+  const todo = (todos: unknown): object => ({ type: 'todo/write', data: { todos } }), turn = { type: 'turn/start', data: {} }
+  const numbered = (rows: readonly unknown[]): object[] => rows.map((row, seq) => ({ ...(row as object), seq, time: 1000 + seq }))
+  const now = (rows: readonly unknown[], more: Partial<EventsAsked> = {}): unknown => dshEventsPage(file('session.jsonl', jsonl(numbered(rows))), { ...ALL, ...more }).now
+  const WORKED = [turn, from('old', 'low'), room(500), took('one', 1), from('m', 'high'), room(1000), todo(TODOS), took('two', 50), said('user', 'go on')]
+
+  it('says of a DSH session its model and effort, what the conversation takes and what there is to do, each as the log said it last', () => {
+    const stands = { model: 'm', effort: 'high', context: { used: 165, window: 1000 }, todos: TODOS }, packedLog = file('session.jsonl.zstd', Buffer.concat(numbered(WORKED).map(row => zstdCompressSync(Buffer.from(jsonl([row]))))))
+    expect(now(WORKED)).toStrictEqual(stands); expect(dshEventsPage(packedLog, ALL).now).toStrictEqual(stands)
+    // An older page is no place for it.
+    expect(dshEventsPage(packedLog, { ...ALL, before: 99 })).not.toHaveProperty('now')
+    // What was chosen since stands, also before a request used it; its effort is its own.
+    expect(now([...WORKED, chosen('new', 'max')])).toMatchObject({ model: 'new', effort: 'max' }); expect(now([...WORKED, chosen('new')])).toStrictEqual({ model: 'new', context: stands.context, todos: TODOS })
+    // Nobody chose this effort: the model thinks as it does by itself.
+    expect(now([from('m', 'high', true)])).toStrictEqual({ model: 'm' })
+    // A new turn begins without to-dos, and so does a list that was emptied.
+    expect(now([...WORKED, turn])).not.toHaveProperty('todos'); expect(now([...WORKED, todo([])])).not.toHaveProperty('todos'); expect(now([...WORKED, turn, todo([TODOS[1]])])).toMatchObject({ todos: [TODOS[1]] })
+    // It goes no further back for it than the page does.
+    expect(now(WORKED, { limit: 1 })).toStrictEqual({}); expect(now(WORKED, { limit: 2 })).toStrictEqual({ context: { used: 165 } })
+  })
+
+  it('says the same of a Claude Code session, whose log does not say how much room the model has', () => {
+    const answer = (content: unknown[], usage: object, more: object = {}, model = 'c-1'): unknown => ({ type: 'assistant', timestamp: at, effort: 'high', message: { role: 'assistant', model, content, usage }, ...more })
+    const path = file('s.jsonl', jsonl([answer([text('old')], { input_tokens: 9 }, { effort: 'low' }, 'c-0'), answer([{ type: 'tool_use', id: 't', name: 'TodoWrite', input: { todos: TODOS } }], { input_tokens: 1, cache_read_input_tokens: 1000, cache_creation_input_tokens: 50, output_tokens: 9 }),
+      answer([text('two')], { input_tokens: 2, cache_read_input_tokens: 2000, cache_creation_input_tokens: 30, output_tokens: 4 }), answer([text('of a helper')], { input_tokens: 7 }, { isSidechain: true, effort: 'low' }, 'small'),
+      answer([text('put in its mouth')], { input_tokens: 0, output_tokens: 0 }, { effort: undefined }, '<synthetic>'), row('user', 'thanks')]))
+    expect(claudeCodeEventsPage(path, ALL).now).toStrictEqual({ model: 'c-1', effort: 'high', context: { used: 2036 }, todos: TODOS })
+    expect(claudeCodeEventsPage(path, { ...ALL, before: 9_999_999 })).not.toHaveProperty('now')
+  })
+
+  it('says the same of an Antigravity session, whose models have the effort in their name', () => {
+    const steps = [['the left', 'done'], ['the right', 'in_progress'], ['the lids', 'pending']].map(([title, status]) => ({ title, status }))
+    const path = file('transcript_full.jsonl', jsonl([step(0, 'USER_INPUT', { content: 'count' }), step(1, 'PLANNER_RESPONSE', { model: 'a-high', input_tokens: 10, cache_read_tokens: 300, output_tokens: 7, tool_calls: [{ name: 'run_command' }, { name: 'update_steps', args: { steps } }] }),
+      step(2, 'GENERIC', { content: 'ok' }), step(3, 'PLANNER_RESPONSE', { status: 'ERROR', error: 'broke off' })]))
+    expect(antigravityEventsPage(path, ALL).now).toStrictEqual({ model: 'a-high', context: { used: 317 }, todos: [...TODOS, { content: 'the lids', status: 'pending' }] })
+  })
+})
+
 describe('a page that would cost too much to fill', () => {
   it('ends where it has read enough, says where to go on and which steps it has counted', () => {
     const step = JSON.stringify({ kind: 'step', pad: 'x'.repeat(1024 * 1024) })
@@ -268,7 +457,7 @@ describe('a page that would cost too much to fill', () => {
   })
 
   it.each(['session.jsonl', 'session.jsonl.zstd'])('goes on to the older ones, however much stands after the place asked for (%s)', name => {
-    const rows = Array.from({ length: 24 }, (_, seq) => ({ ...(result(`c${String(seq)}`, 'x'.repeat(1024 * 1024)) as object), seq })), body = Buffer.from(jsonl(rows))
+    const rows = Array.from({ length: 24 }, (_, seq) => ({ ...(answered(text('x'.repeat(1024 * 1024))) as object), seq })), body = Buffer.from(jsonl(rows))
     const path = file(name, name.endsWith('.zstd') ? zstdCompressSync(body) : body)
     expect(walk(asked => dshEventsPage(path, asked), { limit: 5, chars: 10 }).map(page => page.events.map(event => event.seq))).toEqual([[19, 20, 21, 22, 23], [14, 15, 16, 17, 18], [9, 10, 11, 12, 13], [4, 5, 6, 7, 8], [0, 1, 2, 3]])
   })
@@ -290,6 +479,15 @@ describe('a page that another machine brings', () => {
       { type: 'tool/result', seq: 2, data: { message: { toolCallId: 'c1', isError: 'x', content: [] } } }, { type: 'user/message', seq: 3, data: { content: [], source: { kind: 'user', delegateId: 'x' } } }] })).toEqual({ events: [
       { type: 'assistant/message', seq: 1, data: { message: { role: 'assistant', content: [{ type: 'text', text: 'a' }, { type: 'image' }] } } },
       { type: 'tool/result', seq: 2, data: { message: { role: 'tool', toolCallId: 'c1', content: [] } } }, { type: 'user/message', seq: 3, data: { content: [], source: { kind: 'user' } } }] })
+  })
+
+  it('says how its session stands in the fields there are for it; one of another form is left out and takes nothing else with it', () => {
+    const todos = [{ content: 'the left', status: 'pending' }], now = { state: 'working', why: 'error', since: 5, activeAt: 6, model: 'm', effort: 'high', context: { used: 0, window: 2 }, todos }
+    expect(brought({ events: [], now })).toStrictEqual({ events: [], now })
+    for (const [odd, taken] of [[null, {}], ['x', {}], [[], {}], [{ token: 'x', state: 5, why: '', since: 'x', activeAt: 'x', model: ['m'], effort: {}, context: 'x', todos: 'x' }, {}], [{ since: 1.5, context: { used: -1, window: 5 }, todos: [] }, {}], [{ state: 'idle', context: { used: 1, window: 'x', by: 'x' } }, { state: 'idle', context: { used: 1 } }],
+      [{ todos: [null, { content: 5, status: 'pending' }, { content: 'a', status: 'lost' }, { content: 'b', status: 'pending', by: 'x' }] }, { todos: [{ content: 'b', status: 'pending' }] }]] as const) expect(brought({ events: [], now: odd }), JSON.stringify(odd)).toStrictEqual({ events: [], now: taken })
+    const long = brought({ events: [], now: { state: 's'.repeat(99), why: 'w'.repeat(99), model: 'm'.repeat(999), effort: 'e'.repeat(99), todos: Array.from({ length: 300 }, () => ({ content: 'c'.repeat(9999), status: 'pending' })) } })!.now!
+    expect([long.state!.length, long.why!.length, long.model!.length, long.effort!.length, long.todos!.length, long.todos![0]!.content.length]).toEqual([32, 32, 200, 32, 200, 1000])
   })
 
   it('is none when anything it needs is missing or of another form', () => {

@@ -99,6 +99,16 @@ export function stoppedByHand(session: SessionEventSource | undefined, rested = 
   return false
 }
 
+/** When the turn under way began. Undefined between turns. */
+export function turnBegan(session: SessionEventSource | undefined): number | undefined {
+  const events = sessionEventsView<{ readonly type?: string; readonly time?: number }>(session)
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events.at(index)
+    if (event?.type === 'turn/start' || event?.type === 'turn/end') return event.type === 'turn/start' && Number.isSafeInteger(event.time) ? event.time : undefined
+  }
+  return undefined
+}
+
 /**
  * Strict readability check for callers that must fail closed when a host exposes no readable history
  * (e.g. `ReconciliationInbox.noticeState`). Returns an `IndexedEvents` view or `undefined`.

@@ -19,10 +19,11 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { MessageId, type UserMessage } from '@deepseek-ai/dsh-llm'
 import { SESSION_ID_SHAPE } from './session-log-page.ts'
-import type { IndexedEvents } from './session-events.ts'
+import { sessionEventsView, turnBegan, type IndexedEvents, type SessionEventSource } from './session-events.ts'
 import { readSpeaker, scopeRefusal, type OnBehalfOf, type OwnerAction, type Speaker } from './superagent/host/owner-delegate-scope.ts'
 import type { Machine } from './machine.ts'
-import type { ReportedSession, SessionElsewhere } from './machine-reports.ts'
+import type { OwnerMatter, ReportedSession, SessionElsewhere } from './machine-reports.ts'
+import type { BrokenOff } from './session-events-page.ts'
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
@@ -132,6 +133,25 @@ export function seatState(agent: unknown): { status?: string; queued?: number } 
   const queued = nextTurn !== undefined && nextStep !== undefined ? nextTurn.length + nextStep.length : undefined
   const status = readSeatStatus(agent)
   return { ...(status !== undefined ? { status } : {}), ...(queued !== undefined ? { queued } : {}) }
+}
+
+/** Whether a loaded session is at work, since when, and when it last did something: `heardAt` is when a piece of an answer last came in. Nothing when the host cannot tell. */
+export function atWork(agent: unknown, heardAt = 0): { readonly state?: 'working' | 'idle'; readonly since?: number; readonly activeAt?: number } {
+  const status = readSeatStatus(agent)
+  if (status === undefined || status === 'idle') return status === undefined ? {} : { state: 'idle' }
+  const { session } = agent as { readonly session?: SessionEventSource }, since = turnBegan(session), events = sessionEventsView<{ readonly time?: number }>(session)
+  const activeAt = Math.max(heardAt, Number(events.at(events.length - 1)?.time) || 0)
+  return { state: 'working', ...(since !== undefined ? { since } : {}), ...(activeAt > 0 ? { activeAt } : {}) }
+}
+
+/**
+ * How a session of this host stands: as `atWork` says, unless its turn stands still until somebody answers on DSH's page (`dialog`), or its last turn broke off
+ * and no other has begun (`error`, with `failed` for how).
+ */
+export function standsNow(works: ReturnType<typeof atWork>, asks: boolean, broke: () => BrokenOff | undefined): Pick<UserSessionRow, 'state' | 'why' | 'since' | 'activeAt' | 'failed'> {
+  if (works.state === 'working') return asks ? { state: 'stopped', why: 'dialog' } : works
+  const failed = broke()
+  return failed === undefined ? works : { state: 'stopped', why: 'error', failed }
 }
 
 export function readSeatStatus(agent: unknown): string | undefined {
@@ -374,8 +394,12 @@ export interface UserSessionRow extends Omit<ReportedSession, 'state'> {
   readonly accepting?: boolean
   readonly status?: string
   readonly queued?: number
-  /** `working` or `idle`; a reported session also `stopped` (with its `why`) or `lost`. Absent when the host cannot read it. */
+  /** `working`, `idle` or `stopped` (with its `why`); a reported session also `lost`. Absent when the host cannot read it. */
   readonly state?: string
+  /** Of a session of this host that has stopped with an `error`: how its last turn broke off. */
+  readonly failed?: BrokenOff
+  /** When a session of this host that is at work last did something: a line in its log, or a piece of an answer that came in. */
+  readonly activeAt?: number
   /** The machine it runs on, and for one that another machine tells of when that was. */
   readonly machine?: Machine & { readonly seenAt?: number }
   /** What the owner can do with it from here: `read` a page of it, `say` something to it, `stop` its turn. */
@@ -391,10 +415,16 @@ export interface UserSessionListDeps extends UserSessionsDeps {
   team(id: string): string | null
   /** Last write of the session's log, when it has one. */
   mtimeMs(id: string): number | undefined
+  /** When a piece of an answer last came in. */
+  heardAt?(id: string): number | undefined
   /** How many words wait for one that is not loaded. */
   waiting?(id: string): number
   /** What it said last. */
   said?(id: string): ReportedSession['said'] | undefined
+  /** How its last turn broke off, when no other has begun. */
+  failed?(id: string): BrokenOff | undefined
+  /** What it asks of a person and nobody has answered yet. */
+  asked?(id: string): readonly OwnerMatter[]
   /** The machine this host runs on. */
   readonly machine?: Machine
   /** The sessions other machines tell of. */
@@ -420,12 +450,12 @@ export function listUserSessions(deps: UserSessionListDeps, filter: { team?: str
     const team = deps.team(id)
     if (filter.team !== undefined && team !== filter.team) continue
     const live = deps.live(id)
-    const mtimeMs = deps.mtimeMs(id), said = deps.said?.(id)
-    const seat = live ? seatState(deps.agent(id)) : { status: 'idle' }, queued = live ? 0 : deps.waiting?.(id) ?? 0, joined = deps.joined(id), archived = deps.archived(id), hears = joined && !archived
+    const mtimeMs = deps.mtimeMs(id), said = deps.said?.(id), asked = deps.asked?.(id) ?? []
+    const seat = live ? seatState(deps.agent(id)) : {}, queued = live ? 0 : deps.waiting?.(id) ?? 0, joined = deps.joined(id), archived = deps.archived(id), hears = joined && !archived
     rows.push({
       id, name: deps.name(id), team, joined, live, archived, role: deps.role(id), harness: 'dsh', ...(deps.machine === undefined ? {} : { machine: deps.machine }),
       can: [...(mtimeMs !== undefined ? ['read'] : []), ...(hears ? ['say'] : []), ...(hears && live ? ['stop'] : [])],
-      ...(seat.status !== undefined ? { state: seat.status === 'idle' ? 'idle' : 'working' } : {}),
+      ...standsNow(live ? atWork(deps.agent(id), deps.heardAt?.(id)) : { state: 'idle' }, asked.length > 0, () => deps.failed?.(id)), ...(asked.length > 0 ? { waiting: asked } : {}),
       ...(deps.accepting?.(id) !== undefined ? { accepting: deps.accepting(id) } : {}),
       ...(live ? seat : queued > 0 ? { queued } : {}), ...(said !== undefined ? { said } : {}), ...(mtimeMs !== undefined ? { mtimeMs } : {}),
     })

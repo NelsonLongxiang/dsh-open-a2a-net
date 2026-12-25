@@ -815,6 +815,20 @@ describe('any session that joined sleeps, and is woken by what comes for it (#99
     } finally { await m.dispose() }
   }, 30_000)
 
+  it('one that waits for a person\'s answer stays loaded, however long that takes, and goes on with it', async () => {
+    const m = await mount({}, { pair: true })
+    try {
+      let answer!: (value: unknown) => void
+      const asking = m.X as TestAgent; asking.status = 'running'; m.idle(asking, m.Y as TestAgent)
+      const asked = (m.ctx as unknown as { waterfall(...args: unknown[]): Promise<unknown> }).waterfall('user-questions/request', { agent: asking, questions: [{ id: 'q', question: 'which side first?' }] }, () => new Promise(go => { answer = go }))
+      // Another that has rested as long is gone by then.
+      await m.gone(m.Y as TestAgent); await wait(200)
+      expect(m.agents.map.get(String(asking.id))).toBe(asking)
+      expect((await m.read('/__dsh_a2a/user/sessions')).sessions.find((row: { id: string }) => row.id === String(asking.id))).toMatchObject({ live: true, state: 'stopped', why: 'dialog', waiting: [{ what: 'which side first?' }] })
+      const left = { answers: [{ id: 'q', selected: ['left'] }] }; answer(left); expect(await asked).toBe(left)
+    } finally { await m.dispose() }
+  }, 30_000)
+
   it('while the router is being loaded, what comes for the team waits for that: each card names the team memory, whose server comes up last', async () => {
     const m = await mount({}, { slowStart: true })
     try {

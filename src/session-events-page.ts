@@ -1,7 +1,8 @@
 /**
  * A page of what a session did: the words of both sides, the model's thoughts, its tool calls and their results, as they were
  * written (`GET /__dsh_a2a/user/session` with `format=events`). Each harness keeps a log of its own form. Its reader turns a line
- * into the three events a DSH log has for the same things, so whoever shows a page needs to know one form only.
+ * into the events a DSH log has for the same things, so whoever shows a page needs to know one form only. Where a turn begins and
+ * how it ended only DSH writes down.
  *
  * A log is read backwards piece by piece, from the place asked for where that can be found without the rest, and nothing of it is kept.
  * @module @nelsonlongxiang/dsh-open-a2a-net/session-events-page
@@ -12,7 +13,7 @@ import type { IndexedEvents } from './session-events.ts'
 import { readSpeaker, type Speaker } from './superagent/host/owner-delegate-scope.ts'
 import { scanZstdFramesFromFd, TRANSCRIPT_MAX_DECOMPRESSED_BYTES, TRANSCRIPT_MAX_STREAMING_TAIL_BYTES } from './session-transcript.ts'
 
-/** How much of a log one page may cost to read, and how much text it may hold. A page that ends for it says where to go on. */
+/** How much of a log one page may cost to read, up to its first event and from there on, and how much text it may hold. A page that ends for it says where to go on. */
 const READ_MOST = 16 * 1024 * 1024
 const PAGE_MOST = 1024 * 1024
 const PIECE = 1024 * 1024
@@ -20,7 +21,7 @@ const FRAMES_MOST = 1_000_000
 
 /** One thing that happened, in the form a DSH log has for it. */
 export interface PageEvent {
-  readonly type: 'user/message' | 'assistant/message' | 'tool/result'
+  readonly type: 'user/message' | 'assistant/message' | 'tool/result' | 'turn/start' | 'turn/end'
   /** Its place in the log. It grows from the older to the newer and never changes; it is no count. */
   readonly seq: number
   readonly time?: number
@@ -39,9 +40,27 @@ export interface EventsAsked {
   /** Only what was said, with the number of steps between. */
   readonly said?: boolean
 }
+/** How a session stands at the moment its newest page is read. What is not known is left out. */
+export interface Standing {
+  /** As on the owner's list, with the reason when it has stopped. */
+  readonly state?: string
+  readonly why?: string
+  /** Since when it has been at work. */
+  readonly since?: number
+  /** When it last did something there: a line in its log, or a piece of an answer that came in. Only of one that is at work, by the host that has it loaded. */
+  readonly activeAt?: number
+  /** The model it uses, by the id its maker gives it, and how hard it was told to think. Without `effort` the model thinks as it does by itself, or its log does not say. */
+  readonly model?: string
+  readonly effort?: string
+  /** How many tokens the conversation takes, and for how many the model has room. */
+  readonly context?: { readonly used: number; readonly window?: number }
+  readonly todos?: ReadonlyArray<{ readonly content: string; readonly status: string }>
+}
 export interface EventsPage {
   /** From the older to the newer. */
   readonly events: readonly PageEvent[]
+  /** On the newest page only. */
+  readonly now?: Standing
   /** The `before` to go on with. Absent when the log's beginning was reached; a page that was full just there still has it. */
   readonly next?: number
   /** Steps read already that belong to the last words on the page before this one. */
@@ -61,16 +80,36 @@ export type LogReader = (line: string, at: number) => {
   readonly place?: number
   /** What it says happened, from the older to the newer; nothing for a line that says something else. */
   readonly events: readonly PageEvent[]
+  /** What it says of how the session stands. */
+  readonly tells?: Tells
+  /** A tool's result; before it in the log the calls the tool made while it ran, as a run of code does; and where it `began`: all by the tool's own call. */
+  readonly within?: { readonly tool: unknown; readonly call?: Block; readonly began?: true }
 }
+/** `choice`: the model with its effort, which are chosen together. */
+type Tells = { readonly choice?: { readonly model: unknown; readonly effort?: unknown } | undefined; readonly used?: unknown; readonly window?: unknown; readonly todos?: unknown }
 /** The lines of a log from the last to the first, each with the place it begins at. */
 export type LinesBack = Iterable<{ readonly text: string; readonly at: number }>
 
 const object = (value: unknown): Record<string, unknown> => value !== null && typeof value === 'object' ? value as Record<string, unknown> : {}
 /** What a line of a log holds; nothing when it cannot be read. */
 const rowOf = (line: string): Record<string, unknown> => { try { return object(JSON.parse(line)) } catch { return {} } }
+const turns = (event: PageEvent): boolean => event.type === 'turn/start' || event.type === 'turn/end'
 const blocksOf = (event: PageEvent): readonly Block[] => {
   const message = event.type === 'user/message' ? event.data : object(event.data.message)
   return Array.isArray(message.content) ? message.content as Block[] : []
+}
+const count = (n: unknown): n is number => Number.isSafeInteger(n) && (n as number) >= 0
+const sum = (from: Record<string, unknown>, ...names: readonly string[]): number | undefined => names.some(name => count(from[name])) ? names.reduce((all, name) => all + (count(from[name]) ? from[name] : 0), 0) : undefined
+const TODO: ReadonlySet<unknown> = new Set(['pending', 'in_progress', 'completed'])
+/** How a session stands, built anew from the fields that are known and as they should be: some of it is told by another machine. */
+export function standing(value: unknown): Standing {
+  const { state, why, since, activeAt, model, effort, context, todos } = object(value), { used, window } = object(context)
+  const word = (name: string, said: unknown, most: number): object => typeof said === 'string' && said !== '' ? { [name]: said.slice(0, most) } : {}
+  const list = (Array.isArray(todos) ? todos : []).slice(0, 200).map(object).flatMap(({ content, status }) => typeof content === 'string' && TODO.has(status) ? [{ content: content.slice(0, 1000), status: status as string }] : [])
+  return {
+    ...word('state', state, 32), ...word('why', why, 32), ...(count(since) ? { since } : {}), ...(count(activeAt) ? { activeAt } : {}), ...word('model', model, 200), ...word('effort', effort, 32),
+    ...(count(used) ? { context: { used, ...(count(window) ? { window } : {}) } } : {}), ...(list.length > 0 ? { todos: list } : {}),
+  }
 }
 const withBlocks = (event: PageEvent, content: readonly Block[]): PageEvent => ({
   ...event, data: event.type === 'user/message' ? { ...event.data, content } : { ...event.data, message: { ...object(event.data.message), content } },
@@ -87,31 +126,66 @@ function cutBlock(block: Block, { chars, skip }: EventsAsked): Block {
 /** Whether the texts of a page begin where they were asked to. A program of a release that does not know `skip` gives their beginning each time. */
 export const readsOn = ({ events }: EventsPage): boolean => events.every(event => blocksOf(event).every(({ text, arguments: args, skip }) => (text ?? args) === undefined || skip !== undefined))
 
+/** An event on a page, with what its tool called while it ran, the last call first. `short`: the page ends before the first of them. */
+interface Row { readonly event: PageEvent; readonly calls: Block[]; short?: true }
+
 /** Make a page of a log's lines. */
 export function eventsPage(lines: LinesBack, read: LogReader, asked: EventsAsked): EventsPage {
-  const back: PageEvent[] = []
-  let steps = 0, cost = 0, size = 0
-  const page = (next?: number): EventsPage => ({ events: back.reverse(), ...(next !== undefined ? { next } : {}), ...(steps > 0 ? { steps } : {}) })
+  const back: Row[] = []
+  const told: Record<string, unknown> = {}
+  /** The results on the page whose calls are still being read, by the tool's own call: until the line where the tool began, or the words that called it. */
+  const open = new Map<unknown, Row>()
+  let steps = 0, cost = 0, size = 0, full: number | undefined
+  const page = (next?: number): EventsPage => ({
+    events: back.reverse().map(({ event, calls, short }) => calls.length === 0 && short === undefined ? event : { ...event, data: { ...event.data, calls: calls.reverse(), ...(short ? { callsCut: true } : {}) } }),
+    ...(next !== undefined ? { next } : {}), ...(steps > 0 ? { steps } : {}),
+    ...(asked.before === undefined ? { now: standing({ ...object(told.choice), context: told, todos: told.todos }) } : {}),
+  })
   for (const { text, at } of lines) {
-    const { place, events } = read(text, at)
+    const { place, events, tells = {}, within: inner } = read(text, at)
+    // What the last line says of it stands.
+    for (const [what, said] of Object.entries(tells)) told[what] ??= said
     // What stands at the place asked for or after it was read only to get there: it is not what this page costs.
     if (asked.before !== undefined && place !== undefined && place >= asked.before) continue
+    if (inner?.began === true) open.delete(inner.tool)
+    const ran = inner?.call !== undefined ? open.get(inner.tool) : undefined
+    if (ran !== undefined) {
+      // On a page that holds enough already, a call is still named.
+      const call = cutBlock(inner!.call!, size > PAGE_MOST ? { ...asked, chars: 0 } : asked)
+      ran.calls.push(call); size += JSON.stringify(call).length
+    }
     for (const event of [...events].reverse()) {
       if (asked.before !== undefined && event.seq >= asked.before) continue
+      if (event.type === 'assistant/message') open.clear()
+      if (full !== undefined) { if (open.size === 0) return page(full); continue }
       const blocks = blocksOf(event), words = blocks.filter(block => block.type === 'text')
       if (asked.said === true) {
         steps += blocks.filter(block => block.type === 'tool-call').length
         if (event.type === 'tool/result' || words.length === 0 || (event.type === 'user/message' && !SPEAKS.has(object(event.data.source).kind ?? 'user'))) continue
       }
-      const shown = withBlocks(event, (asked.said === true ? words : blocks).map(block => cutBlock(block, asked)))
-      back.push(asked.said === true && steps > 0 ? { ...shown, steps } : shown); steps = 0
+      const shown = turns(event) ? event : withBlocks(event, (asked.said === true ? words : blocks).map(block => cutBlock(block, asked)))
+      const row: Row = { event: asked.said === true && steps > 0 ? { ...shown, steps } : shown, calls: [] }
+      // The rest of a run that ended the page before this one is not what the first event here costs.
+      if (back.length === 0) cost = 0
+      back.push(row); steps = 0
       size += JSON.stringify(shown).length
-      if (back.length === asked.limit || size > PAGE_MOST) return page(event.seq)
+      if (inner !== undefined) open.set(inner.tool, row)
+      if (back.length < asked.limit && size <= PAGE_MOST) continue
+      // What was called within a tool stands between its result and the words that called the tool: the page is read on to there.
+      if (open.size === 0) return page(event.seq)
+      full = event.seq
     }
     cost += text.length
-    if (cost > READ_MOST && place !== undefined) return page(place)
+    if (cost <= READ_MOST || place === undefined) continue
+    // It has read enough. A result whose calls are not all read yet goes to the next page; with nothing newer on this one it has it to itself, and says that there may be more.
+    const [first] = open.values()
+    if (first === undefined) return page(full ?? place)
+    const from = back.indexOf(first)
+    if (from === 0) first.short = true
+    const [next] = back.splice(from || 1)
+    return page(next !== undefined ? next.event.seq + 1 : full ?? place)
   }
-  return page()
+  return page(full)
 }
 
 /** The lines of a plain log. One that `before` falls into is read whole. */
@@ -157,7 +231,7 @@ function piecesOf(path: string, file: number, size: number): readonly number[] {
     return bytes.subarray(0, readSync(file, bytes, 0, bytes.length, end - bytes.length))
   }
   const known = walked.get(path), end = known?.cuts.at(-1)
-  let cuts = known !== undefined && end !== undefined && before(end).equals(known.last) ? known.cuts : []
+  let cuts = known !== undefined && end !== undefined && end <= size && before(end).equals(known.last) ? known.cuts : []
   const { frames } = scanZstdFramesFromFd(file, size, FRAMES_MOST, undefined, cuts.at(-1))
   if (frames[0] !== undefined && frames[0].start !== cuts.at(-1)) cuts = [frames[0].start]
   for (const frame of frames) cuts.push(frame.end)
@@ -207,7 +281,6 @@ function blocks(content: unknown): Block[] {
  * @returns undefined when it is no page.
  */
 export function readEventsPage(value: unknown): EventsPage | undefined {
-  const count = (n: unknown): n is number => Number.isSafeInteger(n) && (n as number) >= 0
   const counts = (from: Record<string, unknown>, ...names: readonly string[]): Record<string, number> => {
     const given = names.filter(name => from[name] !== undefined)
     if (!given.every(name => count(from[name]))) throw new TypeError('no count')
@@ -231,7 +304,7 @@ export function readEventsPage(value: unknown): EventsPage | undefined {
       if (type === 'assistant/message') return { type, ...at, data: { message: { role: 'assistant', content: content(message.content) } } }
       if (type === 'tool/result') return { type, ...at, data: { message: { role: 'tool', ...words(message, 'toolCallId'), ...(message.isError === true ? { isError: true } : {}), content: content(message.content) } } }
       throw new TypeError('no event')
-    }), ...counts(page, 'next', 'steps') }
+    }), ...counts(page, 'next', 'steps'), ...(page.now !== undefined ? { now: standing(page.now) } : {}) }
   } catch { return undefined }
 }
 
@@ -240,13 +313,45 @@ export function sourceShown(source: unknown): { readonly kind: string; readonly 
   const { kind, speaker } = object(source), who = readSpeaker(speaker)
   return typeof kind !== 'string' ? undefined : who ? { kind, speaker: who } : { kind }
 }
+
+/** The same as the host says of a session it has loaded. An effort that nobody chose is not told, and a new turn begins without to-dos. */
+const dshTells = (type: unknown, data: Record<string, unknown>): Tells => {
+  if (type === 'assistant/message') return { used: sum(object(data.usage), 'inputTokens', 'cacheReadTokens', 'cacheWriteTokens', 'outputTokens') }
+  if (type === 'request/context') return { window: data.contextWindow }
+  if (type === 'todo/write' || type === 'turn/start') return { todos: data.todos ?? [] }
+  if (type !== 'model/selection' && type !== 'request/header') return {}
+  const header = object(data.header), { model, reasoningEffort } = type === 'request/header' ? object(header.config) : data
+  return { choice: { model, effort: object(header.adapterDefaults).reasoningEffort === true ? undefined : reasoningEffort } }
+}
+/**
+ * How a turn broke off: the host's own code for what failed, `max-tokens` when the model had said as much as it may, `interrupted` when the host went down in
+ * the middle of it. Nothing of one that ended by itself or was stopped.
+ */
+function brokeOff(reason: unknown): string | undefined {
+  const { kind, error, reason: by } = object(reason), { code } = object(error)
+  if (kind === 'error') return typeof code === 'string' && /^[\w.-]{1,64}$/.test(code) ? code : 'error'
+  if (kind === 'interrupted' || (kind === 'aborted' && object(by).kind === 'disposed')) return 'interrupted'
+  return kind === 'max-tokens' ? kind : undefined
+}
 const dshLine: LogReader = line => {
-  const event = rowOf(line), { type, seq, time } = event, data = object(event.data), message = object(data.message)
+  const event = rowOf(line), { type, seq, time, surfaceOp } = event, data = object(event.data), message = object(data.message)
   if (typeof seq !== 'number') return { events: [] }
-  if (type !== 'user/message' && type !== 'assistant/message' && type !== 'tool/result') return { place: seq, events: [] }
+  const tells = dshTells(type, data), at = { seq, ...(typeof time === 'number' ? { time } : {}) }
+  if (type === 'tool/ptc-dispatch') return { place: seq, events: [], within: { tool: data.rootCallId, call: {
+    id: String(data.subCallId), name: String(data.name), arguments: JSON.stringify(data.arguments ?? {}), ...(data.isError === true ? { isError: true } : {}),
+  } } }
+  if (type === 'tool/call') return { place: seq, events: [], within: { tool: data.callId, began: true } }
+  if (type === 'turn/start') return { place: seq, tells, events: [{ type, ...at, data: count(data.turn) ? { turn: data.turn } : {} }] }
+  if (type === 'turn/end') {
+    // Why it ended, of one that was stopped by whom, and of one that failed the host's code for it. What a failure says in words stays in the log.
+    const { kind, reason } = object(data.reason), by = object(reason).kind
+    return { place: seq, tells, events: [{ type, ...at, data: { ...(count(data.turn) ? { turn: data.turn } : {}), reason: { kind: String(kind), ...(typeof by === 'string' ? { reason: { kind: by } } : {}), ...(kind === 'error' ? { code: brokeOff(data.reason) } : {}) } } }] }
+  }
+  // Besides what was said and done, a log has copies of it that the host made for the model: shorter, or many in one.
+  if ((type !== 'user/message' && type !== 'assistant/message' && type !== 'tool/result') || (surfaceOp !== undefined && surfaceOp !== 'append')) return { place: seq, events: [], tells }
   const content = blocks(type === 'user/message' ? data.content : message.content), source = sourceShown(data.source)
-  return { place: seq, events: content.length === 0 && type !== 'tool/result' ? [] : [{
-    type, seq, ...(typeof time === 'number' ? { time } : {}),
+  return { place: seq, tells, ...(type === 'tool/result' ? { within: { tool: message.toolCallId } } : {}), events: content.length === 0 && type !== 'tool/result' ? [] : [{
+    type, ...at,
     data: type === 'user/message' ? { content, ...(source === undefined ? {} : { source }) }
       : { message: type === 'assistant/message' ? { role: 'assistant', content } : { role: 'tool', toolCallId: String(message.toolCallId), ...(message.isError === true ? { isError: true } : {}), content } },
   }] }
@@ -264,19 +369,37 @@ function* dshEventsBack(from: IndexedEvents | string, ms: number): Generator<Rec
   let read = 0
   for (const { text } of dshLinesBack(from)) { yield rowOf(text); if ((read += text.length) > READ_MOST || Date.now() > until) return }
 }
-/** What a DSH session itself said last, no more than `most` characters of it. A log is not looked through for longer than `ms`. */
-export function dshSaid(from: IndexedEvents | string, most: number, ms = Infinity): { readonly text: string; readonly at: number } | undefined {
-  for (const { type, time, data } of dshEventsBack(from, ms)) {
-    if (type !== 'assistant/message' || typeof time !== 'number') continue
-    const text = blocks(object(object(data).message).content).flatMap(block => block.type === 'text' ? [block.text] : []).join('\n').trim()
-    if (text !== '') return { text: [...text].slice(0, most).join(''), at: time }
+/** What a host writes down only while a turn goes on. (A result it may write down again between two, cut short for the model.) */
+const GOES_ON: ReadonlySet<unknown> = new Set(['turn/start', 'step/start', 'tool/call', 'tool/ptc-dispatch-start', 'tool/ptc-dispatch'])
+/** How the last turn of a DSH session broke off (`brokeOff`), when, and after which words to it: their `seq`, when they stand no further back than a log is read. */
+export interface BrokenOff { readonly code: string; readonly at: number; readonly after?: number }
+/**
+ * What a DSH session itself said last, no more than `most` characters of it (none are looked for with 0), and how its last turn broke off, when it did and no
+ * other has begun. A log is not looked through for longer than `ms`. It is read of a session that is not loaded: a turn without an end is one in whose middle
+ * the host went down.
+ */
+export function dshLast(from: IndexedEvents | string, most: number, ms = Infinity): { readonly said?: { readonly text: string; readonly at: number }; readonly failed?: BrokenOff } {
+  let said: { text: string; at: number } | undefined, code: string | undefined, at = 0, after: number | undefined, newest = 0, over = false
+  for (const { type, seq, time, data } of dshEventsBack(from, ms)) {
+    const { message, reason, source } = object(data), when = count(time) ? time : 0
+    newest ||= when
+    if (most > 0 && said === undefined && type === 'assistant/message' && when > 0) {
+      const text = blocks(object(message).content).flatMap(block => block.type === 'text' ? [block.text] : []).join('\n').trim()
+      if (text !== '') said = { text: [...text].slice(0, most).join(''), at: when }
+    }
+    if (!over) {
+      if (type === 'turn/end') { code = brokeOff(reason); at = when; over = code === undefined }
+      else if (code === undefined && typeof from === 'string' && GOES_ON.has(type)) { code = 'interrupted'; at = newest }
+      if (type === 'turn/start') over = true
+      else if (type === 'user/message' && after === undefined && count(seq) && SPEAKS.has(object(source).kind ?? 'user')) after = seq
+    }
+    if (over && (said !== undefined || most === 0)) break
   }
-  return undefined
+  return { ...(said === undefined ? {} : { said }), ...(code === undefined ? {} : { failed: { code, at, ...(after === undefined ? {} : { after }) } }) }
 }
 
-type EventsOf = (line: string, at: number) => readonly PageEvent[]
-const claudeCodeEvents: EventsOf = (line, at) => {
-  const row = rowOf(line)
+type EventsOf = (row: Record<string, unknown>, at: number) => readonly PageEvent[]
+const claudeCodeEvents: EventsOf = (row, at) => {
   // What comes while the session is at work waits for it, and stands in the log in a form of its own.
   const waited = row.type === 'attachment' && object(row.attachment).type === 'queued_command' ? object(row.attachment) : undefined
   // What a session's helpers did is in the log as well.
@@ -300,8 +423,8 @@ const claudeCodeEvents: EventsOf = (line, at) => {
 }
 
 /** Antigravity writes a step to a line and numbers them: the results of a step's calls are the steps right after it, in their order. */
-const antigravityEvents: EventsOf = (line, at) => {
-  const row = rowOf(line), { step_index: step, type } = row, text = [row.content, type === 'PLANNER_RESPONSE' ? undefined : row.error].find(words => typeof words === 'string' && words !== '') as string | undefined ?? ''
+const antigravityEvents: EventsOf = (row, at) => {
+  const { step_index: step, type } = row, text = [row.content, type === 'PLANNER_RESPONSE' ? undefined : row.error].find(words => typeof words === 'string' && words !== '') as string | undefined ?? ''
   if (typeof step !== 'number') return []
   const when = Date.parse(String(row.created_at)), event = { seq: at, ...(Number.isNaN(when) ? {} : { time: when }) }
   if (type === 'GENERIC') return [{ type: 'tool/result', ...event, data: { message: { role: 'tool', toolCallId: String(step), ...(row.status === 'ERROR' || row.status === 'INVALID' ? { isError: true } : {}), content: blocks([{ type: 'text', text }]) } } }]
@@ -316,10 +439,27 @@ const antigravityEvents: EventsOf = (line, at) => {
   return content.length === 0 ? [] : [{ type: 'user/message', ...event, data: { content, source: { kind: typed === undefined ? 'host' : 'user' } } }]
 }
 
+/** An answer names its model and says what the conversation takes. Words the program itself puts in the session's mouth name none. */
+const claudeCodeTells = (row: Record<string, unknown>): Tells => {
+  const { model, usage, content } = object(row.message)
+  if (row.type !== 'assistant' || row.isSidechain === true || model === '<synthetic>') return {}
+  const list = (Array.isArray(content) ? content : []).map(object).find(part => part.name === 'TodoWrite')
+  return { choice: { model, effort: row.effort }, used: sum(object(usage), 'input_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens', 'output_tokens'), todos: object(list?.input).todos }
+}
+/** Its models have the effort in their name. */
+const antigravityTells = (row: Record<string, unknown>): Tells => {
+  if (row.type !== 'PLANNER_RESPONSE') return {}
+  const { steps } = object((Array.isArray(row.tool_calls) ? row.tool_calls : []).map(object).find(call => call.name === 'update_steps')?.args)
+  return {
+    choice: typeof row.model === 'string' ? { model: row.model } : undefined, used: sum(row, 'input_tokens', 'cache_read_tokens', 'output_tokens'),
+    todos: Array.isArray(steps) ? steps.map(object).map(({ title, status }) => ({ content: title, status: status === 'done' ? 'completed' : status })) : undefined,
+  }
+}
+
 /** A page of a log whose lines have no number of their own that lasts: where a line begins in the file is its number. */
-const byPlace = (events: EventsOf) => (path: string, asked: EventsAsked): EventsPage =>
-  eventsPage(plainLinesBack(path, asked.before), (line, at) => ({ place: at, events: events(line, at) }), asked)
+const byPlace = (events: EventsOf, tells: (row: Record<string, unknown>) => Tells) => (path: string, asked: EventsAsked): EventsPage =>
+  eventsPage(plainLinesBack(path, asked.before), (line, at) => { const row = rowOf(line); return { place: at, events: events(row, at), tells: tells(row) } }, asked)
 /** A page of the log of another harness's session, by the harness. */
 export const eventsPageOf: Readonly<Record<string, (path: string, asked: EventsAsked) => EventsPage>> = {
-  'claude-code': byPlace(claudeCodeEvents), antigravity: byPlace(antigravityEvents),
+  'claude-code': byPlace(claudeCodeEvents, claudeCodeTells), antigravity: byPlace(antigravityEvents, antigravityTells),
 }

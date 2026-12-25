@@ -5,7 +5,7 @@
  */
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { appendFileSync, closeSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, closeSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
@@ -82,7 +82,7 @@ it('a session is told of as it stands: at work, idle, or stopped and why', () =>
   m.session('gone', { status: 'busy', pid: 99_999_999 }, [said(T0, 'on it')])
   m.session('its number went to another', { status: 'busy', procStart: 'Mon Jan  5 08:00:00 2026' }, [said(T0, 'on it')])
   const rows = claudeCodeSessions(m.home), of = (id: string): Line => { const { id: _, name: __, harness, ...rest } = rows.find(r => r.id === `claude-code:${id}`)!; expect(harness).toBe('claude-code'); return rest }
-  expect(of('works')).toEqual({ state: 'working', said: { text: 'on it', at: T0 }, mtimeMs: T0 + MINUTE })
+  expect(of('works')).toEqual({ state: 'working', since: T0, said: { text: 'on it', at: T0 }, mtimeMs: T0 + MINUTE })
   expect(of('idle')).toEqual({ state: 'idle', said: { text: 'done', at: T0 }, mtimeMs: T0 + 1 })
   expect(of('asks')).toMatchObject({ state: 'stopped', why: 'dialog' })
   expect(of('limit')).toMatchObject({ state: 'stopped', why: 'limit', said: { text: limit } })
@@ -103,8 +103,9 @@ it('where the start of a process cannot be compared, only a process that is not 
 
 it('a line of a log that is no object, and a time that is no whole number, take nothing else off the list', () => {
   const m = machine()
-  m.session('odd', { statusUpdatedAt: T0 + 0.5 }, [said(T0, 'on it'), null as never, 5 as never, [] as never]); m.session('odder', { statusUpdatedAt: 'now' }, [said(T0, 'done')])
-  expect(claudeCodeSessions(m.home)).toEqual([expect.objectContaining({ name: 'odd', said: { text: 'on it', at: T0 }, mtimeMs: T0 }), expect.objectContaining({ name: 'odder', mtimeMs: T0 })])
+  m.session('odd', { statusUpdatedAt: T0 + 0.5, status: 'busy' }, [said(T0, 'on it'), null as never, 5 as never, [] as never]); m.session('odder', { statusUpdatedAt: 'now', status: 'busy' }, [said(T0, 'done')])
+  expect(claudeCodeSessions(m.home)).toEqual([expect.objectContaining({ name: 'odd', since: T0, said: { text: 'on it', at: T0 }, mtimeMs: T0 }), expect.objectContaining({ name: 'odder', mtimeMs: T0 })]); expect(claudeCodeSessions(m.home)[1]).not.toHaveProperty('since')
+  conversation(m.home, 'timeless', [{ type: 'USER_INPUT', content: 'go', created_at: 'now' }]); expect(antigravitySessions(m.home)).toEqual([{ id: 'antigravity:timeless', name: expect.any(String), harness: 'antigravity', state: 'working' }]); rmSync(join(m.home, '.gemini'), { recursive: true })
   conversation(m.home, 'odd', [{ type: 'PLANNER_RESPONSE', content: 'on it' }]); appendFileSync(join(m.home, '.gemini', 'antigravity-cli', 'brain', 'odd', '.system_generated', 'logs', 'transcript_full.jsonl'), 'null\n')
   expect(antigravitySessions(m.home)).toEqual([expect.objectContaining({ said: { text: 'on it', at: T0 } })])
 })
@@ -127,7 +128,7 @@ it('the last words are found behind much else, a resumed session is one row, and
   const rows = claudeCodeSessions(m.home)
   expect(rows).toHaveLength(4)
   expect(rows.find(r => r.name === 'the talk')!.said!.text).toHaveLength(2000)
-  expect(rows.find(r => r.id === 'claude-code:again')).toEqual({ id: 'claude-code:again', name: 'again', harness: 'claude-code', state: 'working', mtimeMs: T0 })
+  expect(rows.find(r => r.id === 'claude-code:again')).toEqual({ id: 'claude-code:again', name: 'again', harness: 'claude-code', state: 'working', since: T0, mtimeMs: T0 })
   expect(rows.find(r => r.id === 'claude-code:new')).toEqual({ id: 'claude-code:new', name: 'work', harness: 'claude-code', state: 'idle' })
   // The home takes no row without a name, nor the others that come with it.
   expect(rows.find(r => r.id === 'claude-code:unnamed')!.name).toBe('unnamed')
@@ -137,18 +138,21 @@ it('the last words are found behind much else, a resumed session is one row, and
 it('an open conversation of Antigravity\'s stands where its last step leaves it', () => {
   const { home } = machine(), told: Line = { type: 'PLANNER_RESPONSE', content: 'on it' }, calls = (name: string): Line => ({ type: 'PLANNER_RESPONSE', tool_calls: [{ name }] }), now = new Date().toISOString()
   conversation(home, 'idle', [{ type: 'USER_INPUT', content: 'go' }, told], { title: '"the \\"big\\" boxes\\n一"' })
-  conversation(home, 'calls', [told, calls('run_command')]); conversation(home, 'has the result', [told, calls('run_command'), { type: 'GENERIC', content: 'a' }])
+  conversation(home, 'calls', [{ type: 'USER_INPUT', content: 'go' }, told, { type: 'USER_INPUT', content: 'on' }, calls('run_command')]); conversation(home, 'has the result', [told, calls('run_command'), { type: 'GENERIC', content: 'a' }])
   conversation(home, 'asks', [told, calls('ask_question')]); conversation(home, 'was stopped', [told, { ...calls('run_command'), status: 'CANCELED' }])
   conversation(home, 'tries again', [told, { type: 'ERROR_MESSAGE', error: 'no capacity', created_at: now }]); conversation(home, 'gave up', [told, { type: 'ERROR_MESSAGE', error: 'no capacity' }])
   // It tries again within seconds, mostly; two minutes later it has given up.
   const ago = (s: number): Line[] => [told, { type: 'ERROR_MESSAGE', error: 'no capacity', created_at: new Date(Date.now() - s * 1000).toISOString() }]
   conversation(home, 'may yet', ago(100)); conversation(home, 'has not', ago(130))
   conversation(home, 'shut', [told], { isOpen: false }); conversation(home, 'new', [])
+  conversation(home, 'asked at no time', [{ type: 'USER_INPUT', content: 'go' }, told, { type: 'USER_INPUT', content: 'on', created_at: 'x' }, calls('run_command')])
   const rows = antigravitySessions(home), of = (id: string): Line => { const { id: _, harness, name, ...rest } = rows.find(r => r.id === `antigravity:${id}`)!; expect(harness).toBe('antigravity'); return rest }
-  expect(rows).toHaveLength(10)
+  expect(rows).toHaveLength(11)
   expect(rows.find(r => r.id === 'antigravity:idle')!.name).toBe('the "big" boxes 一'); expect(rows.find(r => r.id === 'antigravity:calls')!.name).toBe(basename(process.cwd()))
   expect(of('idle')).toEqual({ state: 'idle', said: { text: 'on it', at: T0 + 1 }, mtimeMs: T0 + 1 })
   for (const id of ['calls', 'has the result', 'tries again', 'may yet']) expect(of(id), id).toMatchObject({ state: 'working', said: { text: 'on it' } })
+  // Since it was asked for what it does; not known when that stands further back than was read.
+  expect(of('calls')).toMatchObject({ since: T0 + 2 }); for (const id of ['has the result', 'asked at no time', 'idle']) expect(of(id), id).not.toHaveProperty('since')
   expect(of('asks')).toMatchObject({ state: 'stopped', why: 'dialog' }); for (const id of ['gave up', 'has not']) expect(of(id), id).toMatchObject({ state: 'stopped', why: 'error' })
   expect(of('was stopped')).toMatchObject({ state: 'idle' }); expect(of('new')).toEqual({ state: 'idle' })
   expect(antigravitySessions(mkdtempSync(join(tmpdir(), 'a2a-bare-')))).toEqual([])
@@ -218,6 +222,19 @@ it('the command puts the machine on the owner\'s list, and the list says which m
   expect(await printed()).toMatch(/claude-code:asks  stopped \(dialog\)  asks · a small box · waits for you: the order \(by 2026-01-09\)/); expect(await printed()).toMatch(/session-aaaaaaaa11112222  live/)
 })
 
+it('the program\'s list says of a session of this host too what it waits for, or how its last turn broke off', async () => {
+  const m = machine(), n = await host(), { agent } = n.agents as any; mkdirSync(join(m.home, 'cli'), { recursive: true })
+  const printed = async (...scope: OwnerAction[]): Promise<string | undefined> => {
+    writeFileSync(join(m.home, 'cli', 'owner-delegates.json'), JSON.stringify({ homes: { [n.baseUrl]: { token: token(n, ...scope), id: 'd-1', name: 'fixture' } } }))
+    return (await run(m.home, ['user', 'sessions', '--home', n.baseUrl])).out.split('\n').find(line => line.includes('session-aaaaaaaa11112222'))
+  }
+  agent.status = 'idle'; agent.session.events.push({ type: 'turn/start', seq: 0, time: T0 }, { type: 'turn/end', seq: 1, time: T0, data: { reason: { kind: 'error', error: { code: 'QUOTA' } } } })
+  expect(await printed()).toMatch(/ live .* · stopped \(error QUOTA\)$/)
+  agent.session.events.push({ type: 'turn/start', seq: 2, time: T0 }); agent.status = 'running'
+  void (n.ctx as any).waterfall('approval/request', { agent, toolName: 'bash', reason: 'to use the net' }, () => new Promise(() => {}))
+  expect(await printed()).toMatch(/ live .* · stopped \(dialog\) · waits for you: bash: to use the net$/); expect(await printed('session.list')).toMatch(/ · stopped \(dialog\)$/)
+})
+
 it('only the owner\'s delegate for it may report, and what was reported is on that one list alone', async () => {
   const n = await host(), secret = 'a word for the owner', good = token(n, 'session.report')
   expect(await send(n, undefined, [row('a')])).toMatchObject({ status: 401 })
@@ -261,20 +278,21 @@ it('a session that is not as it should be is left out and named, and the others 
 })
 
 it('a machine that says nothing for fifteen minutes is cut off, also over a restart of the host, and comes back with its next word', async () => {
-  const home = tmpHome(), n = await host(home), of = async (at: MeshNode): Promise<any> => (await list(at, token(at))).sessions.find((s: { id: string }) => s.id === 'claude-code:a')
-  await send(n, token(n), [row('a', { state: 'stopped', why: 'dialog', waiting: [{ what: 'the order', since: T0 }], mtimeMs: T0 })])
+  const home = tmpHome(), n = await host(home), of = async (at: MeshNode, id = 'a'): Promise<any> => (await list(at, token(at))).sessions.find((s: { id: string }) => s.id === `claude-code:${id}`)
+  await send(n, token(n), [row('a', { state: 'stopped', why: 'dialog', waiting: [{ what: 'the order', since: T0 }], mtimeMs: T0 }), row('b', { state: 'working', since: T0 })])
   const seenAt = (await of(n)).machine.seenAt as number
   await n.dispose(); open.splice(0)
   const again = await host(home)
   expect(await of(again)).toMatchObject({ state: 'stopped', why: 'dialog', live: true })
-  vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(seenAt + MACHINE_LOST_MS); expect(await of(again)).toMatchObject({ state: 'stopped' })
+  vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(seenAt + MACHINE_LOST_MS); expect(await of(again)).toMatchObject({ state: 'stopped' }); expect(await of(again, 'b')).toMatchObject({ state: 'working', since: T0 })
   vi.setSystemTime(seenAt + MACHINE_LOST_MS + 1)
   const lost = await of(again); expect(lost).toMatchObject({ state: 'lost', live: false, waiting: [{ what: 'the order' }], mtimeMs: T0, machine: { seenAt } }); expect(lost.why).toBeUndefined()
+  const other = await of(again, 'b'); expect(other.state).toBe('lost'); expect(other.since).toBeUndefined()
   await send(again, token(again), [row('a')]); expect(await of(again)).toMatchObject({ state: 'idle', live: true })
   vi.setSystemTime(seenAt + MACHINE_LOST_MS + 2 + MACHINE_FORGOTTEN_MS); expect(await of(again)).toBeUndefined()
 })
 
-type Page = { status: number; ok: boolean; events: Array<{ type: string; seq: number; steps?: number; data: Record<string, any> }>; next?: number; code?: string }
+type Page = { status: number; ok: boolean; events: Array<{ type: string; seq: number; steps?: number; data: Record<string, any> }>; now?: Record<string, unknown>; next?: number; code?: string }
 const page = async (n: MeshNode, delegate: string, id: string, query = ''): Promise<Page> => {
   const res = await fetch(`${n.baseUrl}/__dsh_a2a/user/session?id=${encodeURIComponent(id)}&format=events${query}`, { headers: { 'X-DSH-Owner-Delegate': delegate } })
   return { status: res.status, ...await res.json() as object } as Page
@@ -317,6 +335,10 @@ it('the owner opens a session of another machine: its report program reads the p
   // Only sessions the machine tells of; and only for somebody who may read.
   expect(await page(n, owner, 'claude-code:other')).toMatchObject({ status: 404, code: 'unknown-session' })
   expect(await page(n, token(n, 'session.report'), 'claude-code:counts')).toMatchObject({ status: 403 })
+  // The newest page says how it stands at that moment; its row on the list has what was reported last.
+  expect(whole.now).toEqual({ state: 'working', since: T0 }); expect(last).toHaveProperty('now'); expect(await page(n, owner, 'claude-code:counts', '&before=9')).not.toHaveProperty('now')
+  m.session('counts', { status: 'waiting', statusUpdatedAt: T0 + 1 }, [{ ...said(T0, ''), effort: 'high', message: { model: 'c-1', content: [{ type: 'text', text: 'red or blue?' }], usage: { input_tokens: 5, output_tokens: 1 } } }])
+  expect((await page(n, owner, 'claude-code:counts')).now).toEqual({ state: 'stopped', why: 'dialog', model: 'c-1', effort: 'high', context: { used: 6 } })
   // The log goes away: the machine says that it cannot read it.
   writeFileSync(join(m.home, '.claude', 'projects', '-work', 'counts.jsonl'), ''); expect((await page(n, owner, 'claude-code:counts')).events).toEqual([])
   program.kill(); await ended
@@ -334,7 +356,7 @@ it('a home of a release that has the list for reading only is named as what has 
 
 it('the program goes on when the home lets nobody in for a while, drops its line or says at once that it asks nothing, and reads the sessions it tells of and no other file, whatever the home asks for', async () => {
   const m = machine(), brought: unknown[] = [], questions = ['claude-code:../-work/other', 'claude-code:other', 'claude-code:new', 'claude-code:told', 'claude-code:told']
-  let shut = true, dropped = 0, refuses = false, printed = ''; const nothing: number[] = []
+  let shut = true, dropped = 0, refuses = false, printed = '', quiet = 0; const nothing: number[] = []
   m.session('told', {}, [said(T0, 'told')]); writeFileSync(join(m.home, '.claude', 'sessions', 'new.json'), JSON.stringify({ pid: process.pid, sessionId: 'new', cwd: '/work', status: 'idle' })); writeFileSync(join(m.home, '.claude', 'projects', '-work', 'other.jsonl'), `${JSON.stringify(said(T0, 'not told'))}\n`)
   const home = createServer((req, res) => {
     let text = ''
@@ -342,8 +364,12 @@ it('the program goes on when the home lets nobody in for a while, drops its line
       if (shut) { shut = false; res.writeHead(401).end(); return }
       if (req.method === 'GET' && dropped === 0) { dropped = Date.now(); req.socket.destroy(); return }
       if (req.method === 'GET' && questions.length === 0) return
+      // From the last question on, the program cannot read how its sessions stand.
+      if (req.method === 'GET' && questions.length === 1) chmodSync(join(m.home, '.claude', 'sessions'), 0)
       res.setHeader('Content-Type', 'application/json')
-      if (req.method === 'GET' && nothing.length < 3) { nothing.push(Date.now()); res.end('{"ok":true}'); return }
+      // The third time it takes a while to say that it asks nothing, as a home does that has waited for a question.
+      if (req.method === 'GET' && nothing.length < 3) { nothing.push(Date.now()); setTimeout(() => { quiet = Date.now(); res.end('{"ok":true}') }, nothing.length === 3 ? 1_200 : 0); return }
+      if (req.method === 'GET' && nothing.length === 3) nothing.push(Date.now())
       if (req.method === 'POST' && req.url!.endsWith('/asked')) { brought.push(JSON.parse(text)); refuses = questions.length === 0 && brought.length === 5; if (refuses) { res.writeHead(413).end('{"error":"payload too large"}'); return } }
       res.end(JSON.stringify({ ok: true, count: 1, ...(req.method === 'GET' ? { ask: { id: `q${String(questions.length)}`, session: questions.shift(), limit: 5, chars: 100 } } : {}) }))
     })
@@ -352,13 +378,13 @@ it('the program goes on when the home lets nobody in for a while, drops its line
   mkdirSync(cli, { recursive: true }); writeFileSync(join(cli, 'owner-delegates.json'), JSON.stringify({ homes: { [base]: { token: 'dshod_fixture', id: 'd-1', name: 'fixture' } } }))
   const program = spawn(process.execPath, [join(process.cwd(), 'cli', 'a2a.mjs'), 'user', 'report', '--interval', '10', '--home', base], { env: { PATH: process.env.PATH ?? '', HOME: m.home, A2A_CLI_HOME: cli } }), ended = once(program, 'close')
   program.stdout.on('data', chunk => { printed += String(chunk) })
-  open.push(async () => { program.kill(); await ended; home.closeAllConnections(); home.close() })
+  open.push(async () => { program.kill(); await ended; home.closeAllConnections(); home.close(); chmodSync(join(m.home, '.claude', 'sessions'), 0o700) })
   await vi.waitFor(() => { expect(printed).toMatch(/ not reported: .* answered 401 /) }, 10_000)
   await vi.waitFor(() => { expect(brought, printed).toHaveLength(6) }, 30_000)
-  expect(printed).toMatch(/\n\S+ .* reports to .* every 10 s\n/); expect(nothing[0]! - dropped).toBeGreaterThan(9_900); expect(nothing[2]! - nothing[0]!).toBeGreaterThan(1_900)
-  const told = { events: [expect.objectContaining({ type: 'assistant/message' })] }
+  expect(printed).toMatch(/\n\S+ .* reports to .* every 10 s\n/); expect(nothing[0]! - dropped).toBeGreaterThan(9_900); expect(nothing[2]! - nothing[0]!).toBeGreaterThan(1_900); expect(nothing[3]! - quiet).toBeLessThan(900)
+  const told = { events: [expect.objectContaining({ type: 'assistant/message' })], now: { state: 'idle' } }
   // One that has said nothing yet has no log. A page the home does not take is followed by the word that there is none, for the owner waits.
-  expect(brought).toEqual([{ ask: 'q5' }, { ask: 'q4' }, { ask: 'q3', page: { events: [] } }, { ask: 'q2', page: told }, { ask: 'q1', page: told }, { ask: 'q1' }])
+  expect(brought).toEqual([{ ask: 'q5' }, { ask: 'q4' }, { ask: 'q3', page: { events: [], now: { state: 'idle' } } }, { ask: 'q2', page: told }, { ask: 'q1', page: { ...told, now: {} } }, { ask: 'q1' }])
   expect(printed).toMatch(/ no page of claude-code:told: payload too large\n/); expect(printed.match(/no page of/g)).toHaveLength(1)
 }, 60_000)
 
@@ -380,11 +406,11 @@ it('a machine that takes a question and brings nothing, or what is no page, leav
     expect(await asked(n.baseUrl, report, { ask: ask.id, page: bad })).toMatchObject({ status: 200, taken: true })
     expect(await answer, JSON.stringify(bad)).toMatchObject({ status: 404, code: 'not-readable', error: expect.stringContaining('a small box') })
   }
-  // Whatever else comes with a page, the owner gets a page.
-  for (const more of [{ code: 'x' }, { code: 'x', status: 99, error: { deep: [] } }, { ok: false, id: 'other', format: 'x', events: [], code: undefined }]) {
+  // Whatever else comes with a page, the owner gets a page. An older program does not say how the session stands: its last report does.
+  for (const more of [{ code: 'x' }, { code: 'x', status: 99, error: { deep: [] } }, { ok: false, id: 'other', format: 'x', events: [], code: undefined }, { now: { model: 'm-1' } }]) {
     const waits = asked(n.baseUrl, report), read = page(n, owner, 'claude-code:a'), { ask } = await waits
     await asked(n.baseUrl, report, { ask: ask.id, page: { events: [], ...more } })
-    expect(await read, JSON.stringify(more)).toEqual({ status: 200, ok: true, id: 'claude-code:a', format: 'events', events: [] })
+    expect(await read, JSON.stringify(more)).toEqual({ status: 200, ok: true, id: 'claude-code:a', format: 'events', events: [], now: { state: 'idle', ...('now' in more ? more.now : {}) } })
   }
   // A program of a release that cannot read on in a text brings its beginning again: that is not what comes next.
   for (const block of [{ type: 'text', text: 'whol', cut: true }, { type: 'tool-call', id: 't1', name: 'Bash', arguments: '{"co', cut: true }]) {

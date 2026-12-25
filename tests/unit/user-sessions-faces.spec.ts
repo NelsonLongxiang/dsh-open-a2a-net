@@ -25,7 +25,15 @@ let acceptBook: MemberAcceptBook | undefined
 let live: string[]
 let logs: Map<string, number>
 let awaken: ReturnType<typeof vi.fn>
+/** What the host holds of a loaded session, and what its list says of one that rests. */
+let held: Record<string, unknown> | undefined
+let rests: Map<string, { team: string; choice?: { provider: string; model: string; reasoningEffort?: string } | null }>
 let armed: (id: string) => boolean
+/** When a piece of an answer last came in for the loaded one. */
+let heardAt: number | undefined
+let asked: Array<{ what: string; since: number; call?: string }> = []
+/** One the host has loaded, although nothing may be said to it now. */
+let apart: string | undefined
 
 const event = (i: number): string => JSON.stringify(i % 2 === 0 ? { type: 'user/message', time: 1000 + i, data: { content: [{ type: 'text', text: `问 ${String(i)}` }] } } : { type: 'assistant/message', time: 1000 + i, data: { message: { content: [{ type: 'text', text: `答 ${String(i)} ${'长'.repeat(i === 3 ? 900 : 1)}` }] } } })
 
@@ -40,7 +48,7 @@ beforeEach(async () => {
   acceptBook = undefined
   live = [LIVE, UNJOINED, ARCHIVED]
   logs = new Map([[LIVE, 50]])
-  awaken = vi.fn(async () => undefined)
+  awaken = vi.fn(async () => undefined); held = undefined; rests = new Map(); heardAt = undefined; asked = []; apart = undefined
   mkdirSync(join(dir, 'sessions', 'b1', LIVE), { recursive: true })
   writeFileSync(join(dir, 'sessions', 'b1', LIVE, 'session.jsonl'), Array.from({ length: 45 }, (_, i) => event(i)).join('\n') + '\n')
   agent = { steer: vi.fn(), followup: vi.fn(), status: 'running', inbox: { nextTurn: [1], nextStep: [] } }
@@ -52,7 +60,7 @@ beforeEach(async () => {
   const connection = { browserPeer: { id: 'owner' }, admit: (req: Pick<IncomingMessage, 'headers'>) => (req.headers.cookie === 'login=ok' ? { peer: { id: 'owner' } } : { rejection: 401 as const }) }
   armed = registerUserSessionFaces(webServer as never, {
     ctx: { effect: (fn: () => () => unknown) => effects.push(fn()), on: () => undefined, get: (key: string) => key === 'connection'
-      ? connection : { modelCatalog: async () => catalog, selectModel: controllerSelect } } as never,
+      ? connection : key === 'sessionProjections' ? held && { snapshot: (session: unknown, keys: string[]) => ({ values: session === agent.session ? Object.fromEntries(keys.map(name => [name, held![name]])) : {} }) } : key === 'agents' ? { get: (id: string) => live.includes(id) || id === apart ? agent : undefined } : { modelCatalog: async () => catalog, selectModel: controllerSelect } } as never,
     memberAccept: { get: id => id === LIVE ? acceptBook?.accepting(id) : undefined, set: (id, accepting) => acceptBook!.set(id, accepting) },
     ownerDelegates: delegates, releasePath: join(dir, 'releases.json'),
     controlRoute: handler => handler,
@@ -62,10 +70,10 @@ beforeEach(async () => {
       req.on('data', (c: Buffer) => { size += c.length; if (size > (maxBytes ?? 10_000)) over = true; else chunks.push(c) })
       req.on('end', () => { if (over) { res.writeHead(413); res.end('{}'); return } use(JSON.parse(Buffer.concat(chunks).toString('utf8'))) })
     },
-    liveSessions: { has: id => live.includes(id), get: id => (live.includes(id) ? agent : undefined), keys: () => live }, awaken: id => awaken(id) as Promise<void>,
+    liveSessions: { has: id => live.includes(id), get: id => (live.includes(id) ? agent : undefined), keys: () => live }, awaken: id => awaken(id) as Promise<void>, asleepRow: id => rests.get(id),
     joinedSessions: { has: id => [LIVE, COLD, ARCHIVED].includes(id), list: () => [LIVE, COLD, ARCHIVED] },
     archived: id => id === ARCHIVED, sessionLogRoots: () => [join(dir, 'sessions')], scanSessionLogList: () => [...logs].map(([id, mtimeMs]) => ({ id, mtimeMs })),
-    nameOf: () => '席位一', teamOf: () => 'ops', roleOf: id => (id === LIVE ? 'member' : null), taint,
+    nameOf: () => '席位一', teamOf: () => 'ops', roleOf: id => (id === LIVE ? 'member' : null), taint, heardAt: id => id === LIVE ? heardAt : undefined, asked: id => id === LIVE ? asked : [],
   })
   server = createServer((req, res) => { const handler = routes.get(new URL(req.url ?? '/', 'http://x').pathname); if (handler === undefined) { res.writeHead(404); res.end(); return } handler(req, res) })
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
@@ -366,6 +374,58 @@ describe('sessions and read', () => {
     expect(await call('GET', '/__dsh_a2a/user/session?id=claude-code:x')).toMatchObject({ status: 400, json: { code: 'id', next: expect.stringContaining('format=events') } })
     expect(await call('GET', '/__dsh_a2a/user/session?id=claude-code:x&format=events')).toMatchObject({ status: 404, json: { code: 'unknown-session' } })
     expect(audit().at(-1)).toMatchObject({ target: 'claude-code:x', outcome: 'refused', code: 'unknown-session' })
+  })
+
+  it('the newest page of events says how the session stands, and the list since when one is at work: a loaded one as the host holds it, one that rests by its log and by the host\'s list', async () => {
+    const TODO = { content: '左边', status: 'pending' }, choice = { provider: 'p', model: 'm-1', reasoningEffort: 'high' }
+    const log = (id: string, ...rows: Array<[string, object]>): void => { mkdirSync(join(dir, 'sessions', 'b1', id), { recursive: true }); logs.set(id, 60); writeFileSync(join(dir, 'sessions', 'b1', id, 'session.v4.jsonl'), rows.map(([type, data], seq) => `${JSON.stringify({ type, seq, time: 100 + seq, data })}\n`).join('')) }
+    const now = async (id: string, query = ''): Promise<unknown> => (await call('GET', `/__dsh_a2a/user/session?id=${id}&format=events${query}`)).json.now, row = async (id: string): Promise<Record<string, unknown>> => (await call('GET', '/__dsh_a2a/user/sessions')).json.sessions.find((s: { id: string }) => s.id === id)
+    const said = (text: string): object => ({ message: { role: 'assistant', content: [{ type: 'text', text }] }, usage: { inputTokens: 40, outputTokens: 2 } }), behind: Array<[string, object]> = [['model/selection', { provider: 'p', model: 'm-0', reasoningEffort: 'low' }], ['request/context', { contextWindow: 90 }], ['todo/write', { todos: [TODO] }], ['assistant/message', said('三个')]]
+    log(LIVE, ...behind); log(COLD, ...behind)
+    // What it is at began with its last turn. Its host's word counts, not its log's: nothing is left to do, and the model was changed.
+    agent.session = { events: [{ type: 'turn/start', time: 5 }, { type: 'turn/end', time: 6 }, { type: 'turn/start', time: 7 }, { type: 'user/message', time: 8 }] }; agent.model = { current: () => choice }
+    held = { contextPressure: { pressureTokens: 50, projectedTokens: 60, contextWindow: 100 }, todos: null }
+    expect(await now(LIVE)).toEqual({ state: 'working', since: 7, activeAt: 8, model: 'm-1', effort: 'high', context: { used: 60, window: 100 } }); expect(await row(LIVE)).toMatchObject({ state: 'working', since: 7, activeAt: 8 })
+    // Its log has an answer when it is whole. Until then the pieces that come in say that it is not stuck.
+    heardAt = 20; expect(await now(LIVE)).toMatchObject({ since: 7, activeAt: 20 }); expect(await row(LIVE)).toMatchObject({ since: 7, activeAt: 20 }); heardAt = 3; expect(await now(LIVE)).toMatchObject({ activeAt: 8 })
+    held = { contextPressure: { pressureTokens: 50 }, todos: [TODO] }; agent.model = { current: () => ({ provider: 'p', model: 'm-2' }) }; expect(await now(LIVE)).toEqual({ state: 'working', since: 7, activeAt: 8, model: 'm-2', context: { used: 50 }, todos: [TODO] })
+    // Before its first request nothing is known of the conversation's size.
+    held = { contextPressure: {}, todos: null }; expect(await now(LIVE)).toEqual({ state: 'working', since: 7, activeAt: 8, model: 'm-2' })
+    agent.status = 'idle'; agent.session.events.push({ type: 'turn/end', time: 9 }); expect(await now(LIVE)).toEqual({ state: 'idle', model: 'm-2' }); for (const at of ['since', 'activeAt']) expect(await row(LIVE)).not.toHaveProperty(at)
+    // At work between two turns: since when is not known. An older page says nothing of it.
+    agent.status = 'running'; expect(await now(LIVE)).toEqual({ state: 'working', activeAt: 9, model: 'm-2' }); expect(await now(LIVE, '&before=99')).toBeUndefined()
+    // A host without the service and the name for the model: the log says what it can.
+    held = undefined; agent.model = undefined; const told = { model: 'm-0', effort: 'low', context: { used: 42, window: 90 }, todos: [TODO] }, plain = { state: 'working', activeAt: 9, ...told }; expect(await now(LIVE)).toEqual(plain)
+    // The same when it has them and they fail: the page is there all the same.
+    held = { get todos() { throw new Error('not now') } }; agent.model = { current: () => { throw new Error('not now') } }; expect(await now(LIVE)).toEqual(plain); held = undefined
+    // One that rests. The host's list names the model where the page does not go back far enough, with its own effort.
+    rests.set(COLD, { team: 'ops', choice }); expect(await now(COLD)).toEqual({ state: 'idle', ...told }); expect(await now(COLD, '&limit=1')).toEqual({ state: 'idle', model: 'm-1', effort: 'high', context: { used: 42 } })
+    rests.set(COLD, { team: 'ops', choice: null }); expect(await now(COLD, '&limit=1')).toEqual({ state: 'idle', context: { used: 42 } }); expect(await row(COLD)).toMatchObject({ state: 'idle' })
+  })
+
+  it('one whose turn waits for a person has stopped, and one whose last turn broke off too: the list says for what and how, and neither says since when it was at work', async () => {
+    const log = (id: string, ...rows: Array<[string, object]>): void => { mkdirSync(join(dir, 'sessions', 'b1', id), { recursive: true }); logs.set(id, (logs.get(id) ?? 50) + 1); writeFileSync(join(dir, 'sessions', 'b1', id, 'session.v4.jsonl'), rows.map(([type, data], seq) => `${JSON.stringify({ type, seq, time: 100 + seq, data })}\n`).join('')) }
+    /** What the list says of it, and the newest page. */
+    const stands = async (id: string): Promise<unknown[]> => {
+      const { state, why, since, activeAt, waiting, failed } = (await call('GET', '/__dsh_a2a/user/sessions')).json.sessions.find((s: { id: string }) => s.id === id)
+      return [{ state, why, since, activeAt, waiting, failed }, (await call('GET', `/__dsh_a2a/user/session?id=${id}&format=events`)).json.now]
+    }
+    log(LIVE); agent.status = 'running'; agent.session = { events: [{ type: 'turn/start', seq: 0, time: 7 }, { type: 'user/message', seq: 1, time: 8 }] }
+    const works = { state: 'working', since: 7, activeAt: 8 }; expect(await stands(LIVE)).toEqual([works, works])
+    asked = [{ what: '左边还是右边？', since: 9 }]; expect(await stands(LIVE)).toEqual([{ state: 'stopped', why: 'dialog', waiting: asked }, { state: 'stopped', why: 'dialog' }])
+    asked = []; expect(await stands(LIVE)).toEqual([works, works])
+    // It went on and broke off. A question it had asked may stay open for an answer that comes later: it has stopped all the same, and not for that.
+    agent.status = 'idle'; agent.session.events.push({ type: 'turn/end', seq: 2, time: 9, data: { reason: { kind: 'error', error: { code: 'QUOTA', message: 'the key 1234 was refused' } } } })
+    const failed = { code: 'QUOTA', at: 9, after: 1 }; expect(await stands(LIVE)).toEqual([{ state: 'stopped', why: 'error', failed }, { state: 'stopped', why: 'error' }])
+    asked = [{ what: '左边还是右边？', since: 9 }]; expect(await stands(LIVE)).toEqual([{ state: 'stopped', why: 'error', failed, waiting: asked }, { state: 'stopped', why: 'error' }])
+    agent.session.events.push({ type: 'turn/start', seq: 3, time: 10 }, { type: 'turn/end', seq: 4, time: 11, data: { reason: { kind: 'completed' } } }); expect(await stands(LIVE)).toEqual([{ state: 'idle', waiting: asked }, { state: 'idle' }])
+    // One that is not loaded, by its log: it was in the middle of a turn when the host went down. The list reads the log again only when it was written to.
+    const cut: Array<[string, object]> = [['turn/start', {}], ['user/message', { content: [{ type: 'text', text: '数一数' }], source: { kind: 'user' } }]]
+    log(COLD, ...cut); const interrupted = [{ state: 'stopped', why: 'error', failed: { code: 'interrupted', at: 101, after: 1 } }, { state: 'stopped', why: 'error' }]
+    for (const time of ['first', 'second']) expect(await stands(COLD), time).toEqual(interrupted)
+    // The host has it loaded, although nothing may be said to it now, and it goes on there: nothing was broken off.
+    apart = COLD; agent.status = 'running'; agent.session = { events: [{ type: 'turn/start', seq: 0, time: 100 }] }; log(COLD, ...cut); expect(await stands(COLD)).toEqual([{ state: 'idle' }, { state: 'working', since: 100, activeAt: 100 }]); apart = undefined
+    log(COLD, ...cut, ['turn/end', { reason: { kind: 'completed' } }]); expect(await stands(COLD)).toEqual([{ state: 'idle' }, { state: 'idle' }])
   })
 
   it('read refuses a bad id 400 and an id with no log 404 with refused audit rows; a cold joined session with a log is readable', async () => {
