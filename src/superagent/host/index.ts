@@ -496,6 +496,7 @@ export class SuperagentHost {
       paused: () => this.settingsValue.paused,
       ready: () => this.yglReady(),
       cancelTurn: member => this.d.cancelTurn?.(member) === true,
+      stopped: member => this.d.memberTurn?.(member)?.stopped === true,
       reportFor: (ticketId, member, state, summary) => { this.engine.report(ticketId, { state, summary: clip(summary, 2_000) }); this.relayReport(ticketId, state, summary); this.pass(); void member },
       ticket: id => this.store.tickets.get(id), trigger: id => this.store.triggers.get(id), logger: d.logger,
       prepare: () => this.settingsValue.prepare, workspaceOf: member => this.d.workspaceOf?.(member), team: d.decisionTeamId ?? '', maxConcurrent: () => this.settingsValue.maxConcurrent ?? 0, capacity: member => this.childSlots(member) ?? 1, outlivesRestart: isChildTeam,
@@ -2080,7 +2081,7 @@ export class SuperagentHost {
     if (op === 'idle') {
       const turn = (report ?? {}) as Record<string, unknown>
       const runId = typeof turn.run_id === 'string' && turn.run_id.trim() !== '' ? turn.run_id.trim() : undefined
-      this.executor.memberIdle(entry.ref, { quiet: turn.quiet !== false, text: typeof turn.text === 'string' ? clip(turn.text, 2_000) : '', ...(turn.person === true && !pi ? { person: true } : {}) }, runId)
+      this.executor.memberIdle(entry.ref, { quiet: turn.quiet !== false, text: typeof turn.text === 'string' ? clip(turn.text, 2_000) : '', ...(turn.person === true && !pi ? { person: true } : {}), ...(turn.stopped === true ? { stopped: true } : {}) }, runId)
       return { ok: true }
     }
     if (op === 'error') {

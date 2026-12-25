@@ -11,6 +11,8 @@ export interface ReminderDeps {
   agents: () => readonly ReminderAgent[]
   resolve: (row: TaskRecord) => ReminderAgent | undefined
   sender: (row: TaskRecord) => ReminderAgent | undefined
+  /** Whether it rests because somebody stopped it: neither a reminder nor a nudge sets it going again. */
+  rests?: (id: string) => boolean
   /** Read/invalidate the host-owned pending summary; false means the shared slot is occupied. */
   available: (agent: ReminderAgent) => boolean
   followup: (agent: ReminderAgent, text: string, scope: ReconciliationScope) => boolean | void
@@ -43,7 +45,7 @@ export class ReconciliationReminders {
   constructor(private readonly d: ReminderDeps) {}
   stop():void { this.stopped=true }
   /** Shared session gate with the existing unread nudge; no budget/consumption changes. */
-  nudgeAllowed(id:string):boolean { const at=this.d.ledger.reminderSessionAt(id);return at===undefined||this.now()-at>=REMINDER_MIN_MS }
+  nudgeAllowed(id:string):boolean { const at=this.d.ledger.reminderSessionAt(id);return this.d.rests?.(id)!==true&&(at===undefined||this.now()-at>=REMINDER_MIN_MS) }
   noteNudge(id:string):void {const now=this.now();this.nudgeAt.delete(id);this.nudgeAt.set(id,now);this.pruneTrackers(now)}
   /** #990: read-only sizes of per-session throttle maps (diagnostics and memory-bound regressions). */
   inMemoryCacheSizes(): { readonly failedUntil: number; readonly nudgeAt: number } {
@@ -72,7 +74,7 @@ export class ReconciliationReminders {
     }
   }
   private now():number {return this.d.now?.()??Date.now()}
-  private idle(agent:ReminderAgent):boolean {return !this.stopped && agent.status==='idle' && this.d.agents().includes(agent)}
+  private idle(agent:ReminderAgent):boolean {return !this.stopped && agent.status==='idle' && this.d.agents().includes(agent) && this.d.rests?.(String(agent.id))!==true}
   private throttled(id:string,now:number):boolean {
     const at=Math.max(this.d.ledger.reminderSessionAt(id)??-Infinity,this.nudgeAt.get(id)??-Infinity)
     return now<at || now-at<REMINDER_MIN_MS || now<(this.failedUntil.get(id)??0)

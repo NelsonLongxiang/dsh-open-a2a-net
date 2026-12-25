@@ -60,6 +60,8 @@ export interface MemberExecutorDeps {
   readonly ready?: () => boolean
   /** Stop a member's running turn (upstream cancels the worker on stop). True when a turn was running, and an idle event will follow. */
   readonly cancelTurn?: (member: string) => boolean
+  /** Whether somebody stopped a member of this host, and nothing new was said to it since. */
+  readonly stopped?: (member: string) => boolean
   /** The ticket's report made on the member's behalf (a turn that ended silently, or failed), told to the router as a report is. */
   readonly reportFor: (ticketId: string, member: string, state: 'waiting' | 'failed', summary: string) => void
   /** A stored ticket (the engine's repositories). */
@@ -110,7 +112,7 @@ export const defaultPrepare: PrepareRunner = (command, cwd, env, timeoutMs) => n
 })
 
 /** What a member's turn left when it ended: whether nothing of it still runs (shell jobs), and its last words. */
-export interface MemberTurn { readonly quiet: boolean; readonly text: string; /** The turn answered the owner talking to this session directly. */ readonly person?: boolean }
+export interface MemberTurn { readonly quiet: boolean; readonly text: string; /** The turn answered the owner talking to this session directly. */ readonly person?: boolean; /** Somebody stopped it: the member rests until something new is said to it. */ readonly stopped?: boolean }
 
 /** One binding: which member runs which ticket's Assignment. */
 /** `run`: this binding's own id (#688 R2) — a new one each time a ticket is bound, so a fact from an earlier run is told apart. */
@@ -2697,8 +2699,9 @@ export class MemberExecutor implements Executor {
       return // A turn cannot settle an unconfirmed card, including a restored unknown send.
     }
     this.markRead(member)
-    // The owner talked to this session directly: that turn says nothing about the ticket, and the ticket goes on after it.
-    if (turn.person === true && turn.quiet && !this.resuming.has(binding.assignmentId)) {
+    // The owner talked to this session directly: that turn says nothing about the ticket, and the ticket goes on after it. One
+    // that they stopped as well ends as any other.
+    if (turn.person === true && turn.stopped !== true && turn.quiet && !this.resuming.has(binding.assignmentId)) {
       this.background.delete(member)
       void this.tryDeliver(member, `[superagent] ticket ${binding.ticketId}: your conversation with the owner is separate from this ticket. Go on with the assignment where it stopped, and report on it as usual.`, 'input', binding.ticketId, runOf(binding))
       return
@@ -2752,11 +2755,13 @@ export class MemberExecutor implements Executor {
     if (transientError(error) && tries < TRANSIENT_TRIES) {
       this.retries.set(assignmentId, tries + 1)
       this.resuming.add(assignmentId)
-      const timer = setTimeout(() => {
+      const timer = setTimeout(() => { unattended(this.d.logger, `superagent: going on with ticket ${ticketId}`, async () => {
         this.resuming.delete(assignmentId)
         const still = this.bindings.find(b => b.assignmentId === assignmentId)
-        if (still !== undefined) void this.tryDeliver(member, `[superagent] ticket ${ticketId}: your last turn failed for a passing reason (${String(error).slice(0, 200)}). Continue the assignment where it stopped.`, 'input', ticketId, runOf(still))
-      }, TRANSIENT_BACKOFF_MS * 2 ** tries)
+        if (still === undefined) return
+        if (this.d.stopped?.(member) === true) this.settle(still, 'Its turn failed for a passing reason, and somebody stopped the session before it could go on.')
+        else await this.tryDeliver(member, `[superagent] ticket ${ticketId}: your last turn failed for a passing reason (${String(error).slice(0, 200)}). Continue the assignment where it stopped.`, 'input', ticketId, runOf(still))
+      }) }, TRANSIENT_BACKOFF_MS * 2 ** tries)
       timer.unref?.()
       return
     }

@@ -845,6 +845,19 @@ describe('a member\'s turn: silent ends, failures, handoffs and stale reports', 
       expect(m.toRouter().some(t => t.includes('invalid tool schema'))).toBe(true)
     } finally { vi.useRealTimers(); await m.h.stop() }
   })
+
+  it('after a passing failure a member that somebody stopped meanwhile stays at rest, and its ticket waits', async () => {
+    const m = await team({ memberTurn: () => ({ quiet: true, text: '', stopped: true }) })
+    try {
+      const one = m.accept('第一', '一'), toMember = () => m.sent.filter(([id]) => id === 'session-a')
+      await vi.waitFor(() => { expect(toMember()).toHaveLength(1) })
+      vi.useFakeTimers({ toFake: ['setTimeout'] })
+      m.h.memberFailed('session-a', new Error('429 rate limit'))
+      await vi.advanceTimersByTimeAsync(15_000)
+      expect(m.h.store.tickets.get(one.ticket)!.assignments.at(-1)!.report).toMatchObject({ state: 'waiting', summary: expect.stringContaining('somebody stopped the session') })
+      expect(toMember()).toHaveLength(1)
+    } finally { vi.useRealTimers(); await m.h.stop() }
+  })
 })
 
 describe('ops loop: members work in repositories; a ticket accepted for one runs only on its members', () => {

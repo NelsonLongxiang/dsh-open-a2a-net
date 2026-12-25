@@ -113,7 +113,7 @@ export function readSeatStatus(agent: unknown): string | undefined {
 }
 
 /** Read one queue independently so an unavailable field never looks like an empty queue. */
-function inboxQueue(agent: unknown, key: 'nextTurn' | 'nextStep'): readonly unknown[] | undefined {
+export function inboxQueue(agent: unknown, key: 'nextTurn' | 'nextStep'): readonly unknown[] | undefined {
   try {
     const queue = (agent as { inbox?: Partial<Record<typeof key, unknown>> } | undefined)?.inbox?.[key]
     return Array.isArray(queue) ? queue : undefined
@@ -317,6 +317,8 @@ export interface UserSessionListDeps extends UserSessionsDeps {
   team(id: string): string | null
   /** Last write of the session's log, when it has one. */
   mtimeMs(id: string): number | undefined
+  /** How many words wait for one that is not loaded. */
+  waiting?(id: string): number
   /** What it said last. */
   said?(id: string): ReportedSession['said'] | undefined
   /** The machine this host runs on. */
@@ -345,13 +347,13 @@ export function listUserSessions(deps: UserSessionListDeps, filter: { team?: str
     if (filter.team !== undefined && team !== filter.team) continue
     const live = deps.live(id)
     const mtimeMs = deps.mtimeMs(id), said = deps.said?.(id)
-    const seat = live ? seatState(deps.agent(id)) : { status: 'idle' }, joined = deps.joined(id), archived = deps.archived(id), hears = joined && !archived
+    const seat = live ? seatState(deps.agent(id)) : { status: 'idle' }, queued = live ? 0 : deps.waiting?.(id) ?? 0, joined = deps.joined(id), archived = deps.archived(id), hears = joined && !archived
     rows.push({
       id, name: deps.name(id), team, joined, live, archived, role: deps.role(id), harness: 'dsh', ...(deps.machine === undefined ? {} : { machine: deps.machine }),
-      can: ['read', ...(hears ? ['say'] : []), ...(hears && live ? ['stop'] : [])],
+      can: [...(mtimeMs !== undefined ? ['read'] : []), ...(hears ? ['say'] : []), ...(hears && live ? ['stop'] : [])],
       ...(seat.status !== undefined ? { state: seat.status === 'idle' ? 'idle' : 'working' } : {}),
       ...(deps.accepting?.(id) !== undefined ? { accepting: deps.accepting(id) } : {}),
-      ...(live ? seat : {}), ...(said !== undefined ? { said } : {}), ...(mtimeMs !== undefined ? { mtimeMs } : {}),
+      ...(live ? seat : queued > 0 ? { queued } : {}), ...(said !== undefined ? { said } : {}), ...(mtimeMs !== undefined ? { mtimeMs } : {}),
     })
   }
   const told = (filter.team === undefined ? deps.reported?.() ?? [] : []).map(({ reporter, ...row }): UserSessionRow => ({

@@ -33,6 +33,8 @@ export interface EventsAsked {
   readonly limit: number
   /** How much of each text, and of each tool's arguments, the page carries. */
   readonly chars: number
+  /** From which character on: to read on in a text that a page had to shorten. */
+  readonly skip?: number
   /** Only what was said, with the number of steps between. */
   readonly said?: boolean
 }
@@ -73,12 +75,16 @@ const withBlocks = (event: PageEvent, content: readonly Block[]): PageEvent => (
   ...event, data: event.type === 'user/message' ? { ...event.data, content } : { ...event.data, message: { ...object(event.data.message), content } },
 })
 
-/** A block with its text no longer than asked for. Half of a character made of two is not left at the end. */
-function cutBlock(block: Block, chars: number): Block {
+/** A block with its text no longer than asked for. Half of a character made of two is not left at the end, except of a piece: with the next one it is whole again. */
+function cutBlock(block: Block, { chars, skip }: EventsAsked): Block {
   const key = typeof block.text === 'string' ? 'text' : typeof block.arguments === 'string' ? 'arguments' : undefined
-  if (key === undefined || (block[key] as string).length <= chars) return block
-  return { ...block, [key]: (block[key] as string).slice(0, chars).replace(/[\uD800-\uDBFF]$/, ''), cut: true }
+  if (key === undefined || (skip === undefined && (block[key] as string).length <= chars)) return block
+  const whole = block[key] as string, end = (skip ?? 0) + chars, piece = whole.slice(skip, end)
+  return { ...block, ...(skip === undefined ? { [key]: piece.replace(/[\uD800-\uDBFF]$/, '') } : { [key]: piece, skip }), total: whole.length, ...(end < whole.length ? { cut: true } : {}) }
 }
+
+/** Whether the texts of a page begin where they were asked to. A program of a release that does not know `skip` gives their beginning each time. */
+export const readsOn = ({ events }: EventsPage): boolean => events.every(event => blocksOf(event).every(({ text, arguments: args, skip }) => (text ?? args) === undefined || skip !== undefined))
 
 /** Make a page of a log's lines. */
 export function eventsPage(lines: LinesBack, read: LogReader, asked: EventsAsked): EventsPage {
@@ -96,7 +102,7 @@ export function eventsPage(lines: LinesBack, read: LogReader, asked: EventsAsked
         steps += blocks.filter(block => block.type === 'tool-call').length
         if (event.type === 'tool/result' || words.length === 0 || (event.type === 'user/message' && !SPEAKS.has(object(event.data.source).kind ?? 'user'))) continue
       }
-      const shown = withBlocks(event, (asked.said === true ? words : blocks).map(block => cutBlock(block, asked.chars)))
+      const shown = withBlocks(event, (asked.said === true ? words : blocks).map(block => cutBlock(block, asked)))
       back.push(asked.said === true && steps > 0 ? { ...shown, steps } : shown); steps = 0
       size += JSON.stringify(shown).length
       if (back.length === asked.limit || size > PAGE_MOST) return page(event.seq)
@@ -187,7 +193,7 @@ export function readEventsPage(value: unknown): EventsPage | undefined {
   }
   const list = (from: unknown): Array<Record<string, unknown>> => { if (!Array.isArray(from)) throw new TypeError('no list'); return from.map(object) }
   const content = (from: unknown): Block[] => list(from).map(block => ({
-    ...words(block, 'type', ...(block.type === 'text' || block.type === 'reasoning' ? ['text'] : block.type === 'tool-call' ? ['id', 'name', 'arguments'] : [])), ...(block.cut === true ? { cut: true } : {}),
+    ...words(block, 'type', ...(block.type === 'text' || block.type === 'reasoning' ? ['text'] : block.type === 'tool-call' ? ['id', 'name', 'arguments'] : [])), ...counts(block, 'skip', 'total'), ...(block.cut === true ? { cut: true } : {}),
   }))
   try {
     const page = object(value)
@@ -220,15 +226,16 @@ const dshLinesBack = (path: string, before?: number): LinesBack => path.endsWith
 /** A page of a DSH session's log, whose lines are numbered. */
 export const dshEventsPage = (path: string, asked: EventsAsked): EventsPage => eventsPage(dshLinesBack(path, asked.before), dshLine, asked)
 
-/** The events of a DSH session from the last to the first: those a loaded one holds, or those of a log as far back as one page may go. */
-function* dshEventsBack(from: IndexedEvents | string): Generator<Record<string, unknown>> {
+/** The events of a DSH session from the last to the first: those a loaded one holds, or those of a log as far back as one page may go and as `ms` allow. */
+function* dshEventsBack(from: IndexedEvents | string, ms: number): Generator<Record<string, unknown>> {
   if (typeof from !== 'string') { for (let at = from.length - 1; at >= 0; at--) yield object(from.at(at)); return }
+  const until = Date.now() + ms
   let read = 0
-  for (const { text } of dshLinesBack(from)) { yield rowOf(text); if ((read += text.length) > READ_MOST) return }
+  for (const { text } of dshLinesBack(from)) { yield rowOf(text); if ((read += text.length) > READ_MOST || Date.now() > until) return }
 }
-/** What a DSH session itself said last, no more than `most` characters of it. */
-export function dshSaid(from: IndexedEvents | string, most: number): { readonly text: string; readonly at: number } | undefined {
-  for (const { type, time, data } of dshEventsBack(from)) {
+/** What a DSH session itself said last, no more than `most` characters of it. A log is not looked through for longer than `ms`. */
+export function dshSaid(from: IndexedEvents | string, most: number, ms = Infinity): { readonly text: string; readonly at: number } | undefined {
+  for (const { type, time, data } of dshEventsBack(from, ms)) {
     if (type !== 'assistant/message' || typeof time !== 'number') continue
     const text = blocks(object(object(data).message).content).flatMap(block => block.type === 'text' ? [block.text] : []).join('\n').trim()
     if (text !== '') return { text: [...text].slice(0, most).join(''), at: time }

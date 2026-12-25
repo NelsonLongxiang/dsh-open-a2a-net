@@ -1430,4 +1430,50 @@ describe('superagent engine in the a2a host', () => {
       expect(candidates.some(t => t.includes(unread))).toBe(true)
     } finally { await m.dispose() }
   }, 30_000)
+
+  /** From here the member has its turns as DSH has them: what is said to it waits while one is under way, and opens one when it is idle. */
+  function asDsh(m: Awaited<ReturnType<typeof mount>>) {
+    const M = m.M as any, waiting: any[] = [], log = (type: string, data: object): void => { M.session.events.push({ type, time: Date.now(), data }) }
+    let turn = 0
+    const have = (message: any): void => { m.ctx.emit('agent/inbox/claimed', { agent: M, message, turn } as never); log('user/message', message); M.steered.push(message.content[0].text) }
+    const next = (): void => { const message = waiting.shift(); if (message !== undefined) { turn += 1; M.status = 'running'; log('turn/start', { turn }); have(message) } }
+    M.status = 'idle'; M.inbox = { nextTurn: waiting, nextStep: [] }; M.steered.length = 0
+    M.followup = M.steer = (message: unknown) => { waiting.push(message); if (M.status === 'idle') next() }
+    m.ctx.provide('sessionController' as never, { updateQueue: async ({ itemId }: { itemId: string }) => { waiting.splice(waiting.findIndex(message => message.id === itemId), 1); return { accepted: true } } } as never)
+    const says = (id: string, text: string) => ({ id, role: 'user', content: [{ type: 'text', text }], source: { kind: 'user' } })
+    return {
+      heard: M.steered as string[],
+      /** Its owner says something to it: in a turn of its own, or into the one under way. */
+      owner: (id: string, text: string) => { M.followup(says(id, text)) }, into: (id: string, text: string) => { have(says(id, text)) },
+      end: (reason: object) => { log('turn/end', { turn, reason }); M.status = 'idle'; m.ctx.emit('agent/status', { agent: M, status: 'idle' } as never); if (reason instanceof Object && 'kind' in reason && reason.kind === 'completed') next() },
+    }
+  }
+
+  it('the words of a ticket that wait for a busy member are named as such, and are not taken back alone (#951)', async () => {
+    const m = await mount(mkdtempSync(join(tmpdir(), 'sa-queue-')))
+    try {
+      const dsh = asDsh(m), path = '/__dsh_a2a/user/session/queue', queue = async () => (await (await globalThis.fetch(`http://127.0.0.1:${m.port}${path}?id=${M_ID}`, { headers: { Connection: 'close', ...mockGuiLogin() } })).json() as any).items
+      dsh.owner('o1', '在吗')
+      const { ticketId } = await accepted(m, '加一个导出按钮')
+      await vi.waitFor(async () => { expect(await queue()).toHaveLength(1) }, { timeout: 8000 })
+      dsh.owner('o2', '还有一句')
+      const [card, own] = await queue()
+      expect(card).toMatchObject({ ticket: ticketId, when: 'next', text: expect.stringMatching(/^\[superagent assignment\]/) }); expect(own).toMatchObject({ key: 'o2' }); expect(own).not.toHaveProperty('ticket')
+      expect(await m.post(path, { id: M_ID, action: 'withdraw', key: card.key })).toMatchObject({ ok: false, code: 'ticket', error: expect.stringContaining(ticketId), next: expect.any(String) })
+      expect(await m.post(path, { id: M_ID, action: 'withdraw', key: 'o2' })).toMatchObject({ ok: true, withdrawn: true })
+      expect(await queue()).toEqual([card])
+      dsh.end({ kind: 'completed' }); expect(dsh.heard).toEqual(['在吗', expect.stringMatching(/^\[superagent assignment\]/)])
+    } finally { await m.dispose() }
+  }, 30_000)
+
+  it('a member whose owner stops the ticket\'s turn is left at rest, whatever they said into it before, and the ticket waits', async () => {
+    const m = await mount(mkdtempSync(join(tmpdir(), 'sa-stopped-')))
+    try {
+      const dsh = asDsh(m), { ticketId } = await accepted(m, '加一个导出按钮')
+      await vi.waitFor(() => { expect(dsh.heard).toEqual([expect.stringMatching(/^\[superagent assignment\]/)]) }, { timeout: 8000 })
+      dsh.into('o1', '先停一下'); dsh.end({ kind: 'aborted', reason: { kind: 'user' } })
+      await vi.waitFor(async () => { expect((await m.state()).tickets.find((t: any) => t.id === ticketId).assignments.at(-1).report).toMatchObject({ state: 'waiting' }) }, { timeout: 8000 })
+      expect(dsh.heard).toEqual([expect.stringMatching(/^\[superagent assignment\]/), '先停一下'])
+    } finally { await m.dispose() }
+  }, 30_000)
 })

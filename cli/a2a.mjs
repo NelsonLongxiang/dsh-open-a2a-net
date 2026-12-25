@@ -1701,6 +1701,7 @@ async function cmdUser() {
       die(`[user] ${homeKey()} did not start a pairing: ${String(started.error ?? started.code ?? 'no answer')}${n !== '' ? n : `\n[user] next: verify ${homeKey()} is reachable and supports pairing, then retry 'a2a-net user pair --home ${homeKey()}'.`}`)
     }
     console.error(`[user] pairing with ${homeKey()} as "${name}": code ${String(started.code)}, valid until ${String(started.expiresAt)}.`)
+    if (readDelegates().homes[homeKey()]?.token !== undefined) console.error(`[user] this terminal keeps one delegate for a node: the new one takes the place of the one it has for ${homeKey()}. To keep both, stop here and pair with A2A_CLI_HOME set to a folder of its own and --home ${homeKey()}.`)
     console.error('[user] open that node\'s workbench, its 团队 page or, where there is none, its 主机 page; check the code matches, and allow it there. Waiting…')
     const until = Date.parse(String(started.expiresAt)) + 5000
     while (Date.now() < until) {
@@ -2166,6 +2167,8 @@ async function stageUserDecisionFiles(base, target, filePaths, fileRefs) {
       const sessions = Object.entries(HARNESSES).flatMap(([harness, { sessions: rows }]) => { try { return rows(homedir()) } catch (error) { except += `; not read: ${harness} (${error.message})`; return [] } })
       told = new Set(sessions.map(row => row.id))
       const out = await userCall('POST', '/__dsh_a2a/user/sessions', { machine, home, sessions }, homeKey(), AbortSignal.timeout(30_000), refused)
+      // A host from before there were reports has the list for reading only.
+      if (out.code === 'method') refused(`the host at ${homeKey()} is older than this program and takes no reports: upgrade it first`)
       for (const { at, field } of out.left ?? []) except += `; not taken: ${String(sessions[at]?.id)} (its ${field})`
       return out
     }
@@ -3020,7 +3023,7 @@ function printDelivery(verb, res, out) {
   if (out.routed === true && typeof out.result?.text === 'string') {
     console.log(`[${verb}] reply from ${String(out.team)} · task ${String(out.task_id)}${typeof out.context_id === 'string' && out.context_id !== '' ? ` · context ${out.context_id}` : ''}`)
     console.log(out.result.text)
-    if (out.task_status !== undefined && out.task_status !== 'TASK_STATE_COMPLETED') console.error(`[${verb}] status ${String(out.task_status)} — the round has not settled; reconcile by task id before re-sending`)
+    if (![undefined, 'TASK_STATE_COMPLETED', 'TASK_STATE_REJECTED'].includes(out.task_status)) console.error(`[${verb}] status ${String(out.task_status)} — the round has not settled; reconcile by task id before re-sending`)
     return
   }
   // #282 S1: one actionable next step under the reason, when the host knows one.

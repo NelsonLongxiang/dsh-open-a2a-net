@@ -1594,6 +1594,9 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
                 // placeholder prose never enters the ledger
               } else if (outcome.status === undefined || outcome.status === 'TASK_STATE_COMPLETED') {
                 idempotencyStore.recordOutcome(taskId, { status: 'completed', reply: outcome.reply })
+              } else if (outcome.status === 'TASK_STATE_REJECTED') {
+                // Its caller may have stopped waiting by now, and asks for the outcome later.
+                idempotencyStore.recordOutcome(taskId, { status: 'failed', error: outcome.reply })
               }
             }
             const payload = outcome.ok

@@ -38,7 +38,10 @@ describe('questions for a machine', () => {
     const again = asks.next('m1', HERE, 1_000)
     await vi.advanceTimersByTimeAsync(1_000)
     expect(await again).toBeUndefined()
-    await vi.advanceTimersByTimeAsync(30_000)
+    // Between two waits it reads a page, which may take a while.
+    await vi.advanceTimersByTimeAsync(29_000)
+    expect(asks.reads('m1')).toBe(true)
+    await vi.advanceTimersByTimeAsync(1_000)
     expect(asks.reads('m1')).toBe(false)
     expect(await asks.ask('m1', 's1', PAGE)).toBeUndefined()
   })

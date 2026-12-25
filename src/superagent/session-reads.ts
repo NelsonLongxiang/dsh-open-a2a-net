@@ -82,14 +82,14 @@ export function memberTurnFrom(id: string, events: IndexedEvents, jobs: unknown,
 }
 
 /**
- * Stop a session's running turn, as the person's stop does.
+ * End a session's running turn, whose work is over. Nobody stopped the session itself: what else it owes goes on being asked for.
  * @param agent - the session's agent, if loaded.
  * @returns true when a turn was running and is being cancelled.
  */
 export function cancelAgentTurn(agent: unknown): boolean {
-  const a = agent as { status?: string; cancel?: (reason: { kind: 'user' }, options: { keepInbox: boolean }) => unknown } | undefined
+  const a = agent as { status?: string; cancel?: (reason: { kind: 'hook'; reason: string }, options: { keepInbox: boolean }) => unknown } | undefined
   if (a === undefined || a.status === 'idle' || typeof a.cancel !== 'function') return false
-  a.cancel({ kind: 'user' }, { keepInbox: false })
+  a.cancel({ kind: 'hook', reason: 'a2a: its work on a ticket is over' }, { keepInbox: false })
   return true
 }
 

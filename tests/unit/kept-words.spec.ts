@@ -26,6 +26,18 @@ describe('KeptWords', () => {
     expect([...first.warned, ...again.warned]).toEqual([])
   })
 
+  it('shows what is kept without taking it, and lets go of one word alone, after a restart too', () => {
+    const { path, words } = open()
+    expect([words.of(A), words.drop(A, () => true), existsSync(path)]).toEqual([[], false, false])
+    for (const word of ['一', '二', '一']) words.keep(A, word)
+    words.keep(B, '另一席的')
+    expect([words.of(A), words.drop(A, word => word === '三'), words.drop(A, word => word === '一')]).toEqual([['一', '二', '一'], false, true])
+    const again = open(path).words
+    expect([again.of(A), again.of(A), again.of(B)]).toEqual([['二', '一'], ['二', '一'], ['另一席的']])
+    for (const word of ['二', '一']) again.drop(A, kept => kept === word)
+    expect([again.sessions(), again.has(A), open(path).words.sessions()]).toEqual([[B], false, [B]])
+  })
+
   it('keeps nothing any longer once it is taken, after a restart either', () => {
     const { path, words } = open()
     words.keep(A, '第一句')

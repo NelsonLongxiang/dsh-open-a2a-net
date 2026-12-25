@@ -71,6 +71,18 @@ describe('#933 user pair', () => {
       expect(n.seen.slice(1).every(line => line === '/__dsh_a2a/owner-delegates/pair poll secret=s3cret')).toBe(true)
     } finally { rmSync(home, { recursive: true, force: true }); await n.close() }
   })
+  it('says before it waits that the new one takes the place of the one kept for this node, and of no other', async () => {
+    const n = await node([{ state: 'approved', token: TOKEN, delegateId: 'd-9' }]), other = await node([{ state: 'approved', token: TOKEN, delegateId: 'd-1' }])
+    const home = mkdtempSync(join(tmpdir(), 'cli-pair-')), kept = (): Record<string, { id: string }> => (JSON.parse(readFileSync(join(home, 'owner-delegates.json'), 'utf8')) as { homes: Record<string, { id: string }> }).homes
+    try {
+      for (const [at, has] of [[other, false], [n, false], [n, true]] as const) {
+        const out = await run(home, ['user', 'pair', '--home', at.url, '--poll-ms', '200'])
+        expectExit(out, 0, 'approval')
+        expect(/takes the place of the one it has for (\S+)\. .*A2A_CLI_HOME.* --home (\S+)\.\n.*Waiting/.exec(out.stderr)?.slice(1)).toEqual(has ? [at.url, at.url] : undefined)
+      }
+      expect(Object.entries(kept()).map(([url, { id }]) => [url, id])).toEqual([[other.url, 'd-1'], [n.url, 'd-9']])
+    } finally { rmSync(home, { recursive: true, force: true }); await n.close(); await other.close() }
+  })
   it('a refusal on the node exits 1 with the reason and saves nothing', async () => {
     const n = await node([{ state: 'denied' }])
     const home = mkdtempSync(join(tmpdir(), 'cli-pair-'))

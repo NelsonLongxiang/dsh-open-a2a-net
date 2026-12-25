@@ -2,7 +2,7 @@
 /** #951 S1: the three user routes over real HTTP, with a real delegate book and audit file. */
 import { mkdtempSync } from '../temp-dirs.ts'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
-import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdirSync, readFileSync, truncateSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -11,6 +11,7 @@ import { OWNER_DELEGATE_HEADER, OwnerDelegates, issueOwnerDelegate } from '../..
 import { configureOwnerDelegates } from '../../src/superagent/host/owner-proof.ts'
 import { MemberAcceptBook } from '../../src/member-accept.ts'
 import { OWNER_PROMPT_BODY_MAX_BYTES } from '../../src/user-sessions.ts'
+import { TRANSCRIPT_MAX_STREAMING_TAIL_BYTES } from '../../src/session-transcript.ts'
 
 const LIVE = 'session-0123456789abcdef', COLD = 'session-aaaaaaaaaaaaaaaa', UNJOINED = 'session-bbbbbbbbbbbbbbbb', ARCHIVED = 'session-cccccccccccccccc', UNKNOWN = 'session-dddddddddddddddd'
 
@@ -272,9 +273,11 @@ describe('sessions and read', () => {
     expect(JSON.stringify(res.json)).not.toContain('dshod_')
     expect(audit()).toEqual([expect.objectContaining({ id: 'd-1', name: '带教', method: 'GET', path: '/__dsh_a2a/user/sessions', action: 'sessions', target: 'ops' })])
   })
-  it('a row says what can be done with its session: only one that joined hears a word, only one that is loaded can be stopped', async () => {
-    const { json } = await call('GET', '/__dsh_a2a/user/sessions')
-    expect(Object.fromEntries((json.sessions as Array<{ id: string; can: string[] }>).map(row => [row.id, row.can]))).toEqual({ [LIVE]: ['read', 'say', 'stop'], [COLD]: ['read', 'say'], [UNJOINED]: ['read'], [ARCHIVED]: ['read'] })
+  it('a row says what can be done with its session: only one with a log can be read, only one that joined hears a word, only one that is loaded can be stopped', async () => {
+    const can = async (): Promise<unknown> => { const { json } = await call('GET', '/__dsh_a2a/user/sessions'); return Object.fromEntries((json.sessions as Array<{ id: string; can: string[] }>).map(row => [row.id, row.can])) }
+    expect(await can()).toEqual({ [LIVE]: ['read', 'say', 'stop'], [COLD]: ['say'], [UNJOINED]: [], [ARCHIVED]: [] })
+    for (const id of [COLD, UNJOINED, ARCHIVED]) logs.set(id, 5)
+    expect(await can()).toEqual({ [LIVE]: ['read', 'say', 'stop'], [COLD]: ['read', 'say'], [UNJOINED]: ['read'], [ARCHIVED]: ['read'] })
   })
 
   it('says what each session said last: a loaded one from its events, another from its log, which is read again only when it was written to', async () => {
@@ -294,6 +297,9 @@ describe('sessions and read', () => {
     const slow = vi.spyOn(Date, 'now').mockImplementation(() => clock += 60)
     try {
       expect(await last()).toMatchObject({ [LIVE]: 'behind2000', [COLD]: 'b2000' }); expect(await last()).toMatchObject({ [LIVE]: 'a2000', [COLD]: 'b2000' })
+      // One log is not looked through for long either: its row has no last words then, until it is written to again.
+      log(COLD, 'far back', 90); appendFileSync(join(dir, 'sessions', 'b1', COLD, 'session.jsonl'), '{}\n'.repeat(20)); expect(await last()).toMatchObject({ [COLD]: undefined })
+      log(COLD, 'b', 91); expect(await last()).toMatchObject({ [COLD]: 'b2000' })
     } finally { slow.mockRestore() }
     logs.clear(); expect(await last()).toMatchObject({ [LIVE]: 'a2000', [COLD]: 'b2000' })
   })
@@ -309,9 +315,9 @@ describe('sessions and read', () => {
     expect(all).toEqual(Array.from({ length: 45 }, (_, i) => i))
     expect((await call('GET', `/__dsh_a2a/user/session?id=${LIVE}&limit=5&before=9999`)).json).toMatchObject({ stale: true, to: 45, from: 40 })
     const long = (await call('GET', `/__dsh_a2a/user/session?id=${LIVE}&limit=5&before=6&chars=50`)).json.entries.find((e: { i: number }) => e.i === 3)
-    expect(long.text.length).toBe(51)
+    expect([long.text.length, long.cut]).toEqual([51, true])
     const wide = (await call('GET', `/__dsh_a2a/user/session?id=${LIVE}&limit=5&before=6&chars=4000`)).json.entries.find((e: { i: number }) => e.i === 3)
-    expect(wide.text.length).toBeGreaterThan(500)
+    expect(wide.text.length).toBeGreaterThan(500); expect(wide).not.toHaveProperty('cut')
     expect((await call('GET', `/__dsh_a2a/user/session?id=${LIVE}&limit=5&before=6`)).json.entries.find((e: { i: number }) => e.i === 3).text.length).toBe(501)
   })
   it('read keeps the line breaks of the texts when asked to, and the page says so', async () => {
@@ -319,6 +325,22 @@ describe('sessions and read', () => {
     appendFileSync(join(dir, 'sessions', 'b1', LIVE, 'session.jsonl'), JSON.stringify({ type: 'user/message', time: 99, data: { content: [{ type: 'text', text: said }] } }) + '\n')
     const newest = async (query: string) => { const page = (await call('GET', `/__dsh_a2a/user/session?id=${LIVE}&limit=1${query}`)).json; return [page.lines, page.entries[0].text] }
     expect([await newest('&lines=keep'), await newest(''), await newest('&lines=1')]).toEqual([['keep', said], [undefined, flat], [undefined, flat]])
+  })
+  it('read says which text it cut and where that stands, and goes on in it', async () => {
+    const said = `第一行\n${'字'.repeat(5000)}😀完`, line = (seq: number, type: string, data: object): string => `${JSON.stringify({ type, seq, data })}\n`, words = [{ type: 'text', text: said }]
+    writeFileSync(join(dir, 'sessions', 'b1', LIVE, 'session.v4.jsonl'), line(7, 'user/message', { content: [{ type: 'text', text: '说全' }] }) + line(8, 'assistant/message', { message: { role: 'assistant', content: words } }) + line(9, 'user/message', { content: [{ type: 'text', text: '好' }] }))
+    const { entries } = (await call('GET', `/__dsh_a2a/user/session?id=${LIVE}&lines=keep&chars=4000`)).json
+    expect(entries.map((entry: Record<string, unknown>) => [entry.seq, entry.cut])).toEqual([[7, undefined], [8, true], [9, undefined]])
+    const read = (query: string): ReturnType<typeof call> => call('GET', `/__dsh_a2a/user/session?id=${LIVE}${query}`)
+    let whole = ''
+    for (let more = true; more;) {
+      const [piece] = (await read(`&format=events&before=${String(entries[1].seq + 1)}&limit=1&skip=${String(whole.length)}&chars=4000`)).json.events[0].data.message.content
+      expect([piece.skip, piece.total]).toEqual([whole.length, said.length]); whole += piece.text; more = piece.cut === true
+    }
+    expect(whole).toBe(said)
+    expect(audit().map(row => [row.action, row.entries])).toEqual([['read', 3], ['read', 1], ['read', 1]])
+    // The text page has no pieces: it says so in place of beginning anew.
+    for (const query of ['&skip=0', '&format=events&skip=-1', '&format=events&skip=x']) expect(await read(query), query).toMatchObject({ status: 400, json: { code: 'skip', next: expect.stringContaining('format=events') } })
   })
   it.each([['limit=0', 'limit'], ['limit=101', 'limit'], ['before=-1', 'before'], ['before=x', 'before'], ['chars=4001', 'chars'], ['chars=0', 'chars']])('read %s is a 400 and records a refused audit row', async (query, code) => {
     expect((await call('GET', `/__dsh_a2a/user/session?id=${LIVE}&${query}`)).status).toBe(400)
@@ -337,6 +359,8 @@ describe('sessions and read', () => {
     expect(audit().map(line => [line.action, line.entries, line.from, line.to])).toEqual([['read', 2, 3, 4_000_000_000], ['read', 2, 1, 2], ['read', 1, 1, 1]])
     expect(await call('GET', `/__dsh_a2a/user/session?id=${UNKNOWN}&format=events`)).toMatchObject({ status: 404, json: { code: 'no-log' } })
     expect(await read('&limit=101')).toMatchObject({ status: 400, json: { code: 'limit' } })
+    const large = join(dir, 'sessions', 'b1', COLD, 'session.jsonl.zstd'); mkdirSync(join(large, '..'), { recursive: true }); writeFileSync(large, ''); truncateSync(large, TRANSCRIPT_MAX_STREAMING_TAIL_BYTES + 1)
+    expect(await call('GET', `/__dsh_a2a/user/session?id=${COLD}&format=events`)).toMatchObject({ status: 413, json: { code: 'too-large' } })
     // Without the word for it a page is what it was; a session of another machine has events only.
     expect((await call('GET', `/__dsh_a2a/user/session?id=${LIVE}`)).json).toMatchObject({ entries: [{ role: 'user' }, { role: 'assistant' }] })
     expect(await call('GET', '/__dsh_a2a/user/session?id=claude-code:x')).toMatchObject({ status: 400, json: { code: 'id', next: expect.stringContaining('format=events') } })
