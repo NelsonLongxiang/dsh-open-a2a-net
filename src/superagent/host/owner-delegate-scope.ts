@@ -1,11 +1,13 @@
 import type { IncomingMessage } from 'node:http'
 
-const ACTIONS = ['session.list', 'session.report', 'session.read', 'session.prompt', 'session.stop', 'session.queue', 'member.accept', 'team.read', 'decision.decide', 'deliverable.score', 'lesson.read', 'builder.read', 'builder.request', 'builder.review', 'builder.withdraw'] as const
+const ACTIONS = ['session.list', 'session.report', 'session.read', 'session.prompt', 'session.owner-voice', 'session.stop', 'session.queue', 'member.accept', 'team.read', 'decision.decide', 'deliverable.score', 'lesson.read', 'builder.read', 'builder.request', 'builder.review', 'builder.withdraw'] as const
 export type OwnerAction = typeof ACTIONS[number]
 
 // #903 (decision 903-1a): the team builder has four separate actions. 'builder.read' opens its read views (inventory, builders,
 // thread, blueprint), 'builder.request' its request and answer posts, 'builder.review' a blueprint review and 'builder.withdraw'
 // a withdrawal. None implies another, and an unscoped legacy delegate keeps its authority.
+// 'session.owner-voice' lets a delegate bring the owner's own words, for a page the owner signs in to. It is never inherited: neither
+// 'session.prompt' nor an unscoped delegate brings it. It opens the prompt's door as well, and the prompt then looks whose words come.
 // 'lesson.read' (#951 S6) has no route here: dsh-prompt-templates serves /lessons/summary and asks the host's
 // a2aOwnerDelegate service (owner-delegate-verifier.ts) to verify the delegate for that one action and seat.
 
@@ -41,12 +43,14 @@ export function validOwnerScope(value: unknown): value is readonly OwnerAction[]
 // One POST path carries all the builder's writes, named by the body's `action`, which a path table cannot see. The door therefore
 // admits a delegate holding any of them, and the builder face then requires exactly the one its body names (builderBodyAction).
 const BUILDER_POST_ACTIONS: readonly OwnerAction[] = ['builder.request', 'builder.review', 'builder.withdraw']
+/** A prompt's body says likewise whose words it brings (prepareOwnerPrompt). */
+const PROMPT_ACTIONS: readonly OwnerAction[] = ['session.prompt', 'session.owner-voice']
 
-/** The actions that open a route's door: one, or for the builder POST any of its write actions; none for an unmapped route. */
+/** The actions that open a route's door: one, or any of those the body may ask for; none for an unmapped route. */
 export function ownerRouteActions(req: Partial<Pick<IncomingMessage, 'method' | 'url'>>): readonly OwnerAction[] {
   if (req.method === 'POST' && req.url?.split('?')[0] === '/__dsh_a2a/superagent/builder') return BUILDER_POST_ACTIONS
   const action = ownerRouteAction(req)
-  return action === undefined ? [] : [action]
+  return action === undefined ? [] : action === 'session.prompt' ? PROMPT_ACTIONS : [action]
 }
 
 /** The action a builder POST body asks for; undefined for an action the face does not serve (it answers 400). */
@@ -66,16 +70,31 @@ export const scopeRefusal = { ok: false, status: 403, code: 'owner-delegate-scop
 export const ON_BEHALF_OF_HEADER = 'x-dsh-on-behalf-of'
 export interface OnBehalfOf { readonly id: string; readonly name: string }
 
+/** Somebody's number and name, without what would not show in them; null when one of them is missing or too long. */
+function personIn(value: Partial<Record<keyof OnBehalfOf, unknown>> | null): OnBehalfOf | null {
+  if (typeof value?.id !== 'string' || typeof value.name !== 'string' || [...value.id].length > 64 || [...value.name].length > 32) return null
+  const scrub = (text: string) => text.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\[\]]/gu, '').trim()
+  const id = scrub(value.id)
+  const name = scrub(value.name)
+  return id !== '' && name !== '' ? { id, name } : null
+}
+
 /** Decode a delegate's declared attribution. This value has no authorization effect. */
 export function readOnBehalfOf(raw: string | string[] | undefined): OnBehalfOf | undefined | null {
   if (raw === undefined) return undefined
   if (typeof raw !== 'string') return null
-  try {
-    const value = JSON.parse(raw) as Partial<OnBehalfOf> | null
-    if (typeof value?.id !== 'string' || typeof value.name !== 'string' || [...value.id].length > 64 || [...value.name].length > 32) return null
-    const scrub = (text: string) => text.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\[\]]/gu, '').trim()
-    const id = scrub(value.id)
-    const name = scrub(value.name)
-    return id !== '' && name !== '' ? { id, name } : null
-  } catch { return null }
+  try { return personIn(JSON.parse(raw) as Partial<OnBehalfOf> | null) } catch { return null }
+}
+
+/** Whose words a prompt brings: the owner's own, those of a colleague of theirs, or an agent's that speaks for somebody. */
+export interface Speaker extends Partial<OnBehalfOf> { readonly kind: 'owner' | 'colleague' | 'agent' }
+
+/** Who speaks, as a request or a message's source says it. An agent may stay without a number and a name, a person may not. Undefined when nobody is named, null when it cannot be read. */
+export function readSpeaker(raw: unknown): Speaker | undefined | null {
+  if (raw === undefined) return undefined
+  const { kind, id, name } = (raw ?? {}) as Partial<Record<keyof Speaker, unknown>>
+  if (kind !== 'owner' && kind !== 'colleague' && kind !== 'agent') return null
+  if (kind === 'agent' && id === undefined && name === undefined) return { kind }
+  const who = personIn({ id, name })
+  return who === null ? null : { kind, ...who }
 }

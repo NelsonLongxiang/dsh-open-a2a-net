@@ -138,6 +138,14 @@ describe('prepareOwnerPrompt: what is delivered and what is audited', () => {
     const missing: OwnerPromptInput = { id: LIVE, mode: 'steer', text: 'x', delegate: who }
     expect(missing).toBeDefined()
   })
+  it('the owner\'s own words go in alone and set off no question about them; what a session that was spoken to passes on is not theirs', () => {
+    const speaker = { kind: 'owner', id: 'u-1', name: 'Morgan' }, ticketNotice = vi.fn(() => '[superagent] about a ticket'), prompted = vi.fn(), { deps, agent } = host({ ticketNotice, prompted })
+    const deliver = (over: Partial<OwnerPromptInput>): void => { const prepared = prepareOwnerPrompt(deps, ask(over)); if (!prepared.ok || prepared.replay !== undefined) throw new Error('prepared'); prepared.deliver() }
+    deliver({ speaker, scope: ['session.owner-voice'] })
+    expect(agent.steer.mock.calls[0]![0].content).toEqual([{ type: 'text', text: '看一下 #12' }]); expect(ticketNotice).not.toHaveBeenCalled(); expect(prompted).not.toHaveBeenCalled()
+    deliver({}); expect(agent.steer.mock.calls[1]![0].content[0].text).toContain('\n[superagent] about a ticket\n'); expect(prompted).toHaveBeenCalledOnce()
+    for (const callerTaint of ['a2a-route', undefined as unknown as string]) expect(prepareOwnerPrompt(deps, ask({ speaker, delegate: { id: null, name: 'browser-owner' }, callerTaint }))).toMatchObject({ status: 403, code: 'owner-voice-required' })
+  })
   it('prepare writes and delivers nothing; only deliver() does; a delivery throw is a 500 and a retry of the same request id works', () => {
     const { deps, agent } = host()
     agent.steer.mockImplementationOnce(() => { throw new Error('host refused') })

@@ -4,25 +4,32 @@
  * these, so there is one rule set. A caller first prepares (validation only, nothing written), then commits its audit
  * line, then delivers.
  *
- * What reaches the seat is marked twice: the host sets `source.kind = 'a2a-owner-proxy'` (the request body cannot say it),
+ * What an agent brings is marked twice: the host sets `source.kind = 'a2a-owner-proxy'` (the request body cannot say it),
  * and the text opens with a marker line naming the delegate. The marker is for the eye; a seat must go by the source.
  * The kind joins none of node-self's source sets, so a session that holds one has its `node_update_self` queued for review
  * instead of applied (fail closed: someone with a delegate cannot make the seat rewrite its own node prompt unreviewed).
  * It is not a person's message either (personMessageFrom looks at kind user), so the latest-person-message read ends at it.
+ *
+ * The owner's own words (`speaker.kind` `owner`) go in as DSH's page would put them in: `source.kind = 'user'` and the text as it
+ * was typed. They count wherever words typed in DSH count, for the host's goals and for this plugin, and nowhere else: a consent
+ * that is asked for on a page is still given there (consent-gate.ts). Whoever brings them must be allowed to, and is not taken for
+ * a proxy when they are not.
  * @module @nelsonlongxiang/dsh-open-a2a-net/user-sessions
  */
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { MessageId, type UserMessage } from '@deepseek-ai/dsh-llm'
 import { SESSION_ID_SHAPE } from './session-log-page.ts'
 import type { IndexedEvents } from './session-events.ts'
-import type { OnBehalfOf } from './superagent/host/owner-delegate-scope.ts'
+import { readSpeaker, scopeRefusal, type OnBehalfOf, type OwnerAction, type Speaker } from './superagent/host/owner-delegate-scope.ts'
 import type { Machine } from './machine.ts'
 import type { ReportedSession, SessionElsewhere } from './machine-reports.ts'
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
     /** An owner's delegate (or the owner at the control API) putting a line into a seat; set by the host only (#951). */
-    'a2a-owner-proxy': { kind: 'a2a-owner-proxy'; delegateId?: string; delegateName: string; mode: OwnerPromptMode; onBehalfOf?: OnBehalfOf }
+    'a2a-owner-proxy': { kind: 'a2a-owner-proxy'; delegateId?: string; delegateName: string; mode: OwnerPromptMode; onBehalfOf?: OnBehalfOf; speaker?: Speaker }
+    /** What the owner said outside DSH, as if they had typed it there. Who brought it is for whoever shows it. */
+    'a2a-owner-voice': { kind: 'user'; clientTimeZone?: string; speaker: Speaker; delegateId?: string; delegateName: string }
   }
 }
 
@@ -93,7 +100,29 @@ export interface UserSessionsDeps {
   ticketNotice?(id: string, text: string): string | undefined
   /** #1281: such a prompt was delivered. */
   prompted?(id: string, text: string): void
+  /** What the host itself does with a line the owner typed ({@link goalCommand}); undefined for words. */
+  command?(id: string, text: string): (() => Promise<CommandResult>) | undefined
   readonly idem: PromptIdempotency
+}
+
+/** What the host says of a command it was given. */
+export interface CommandResult { readonly kind: string; readonly text?: string }
+/** The host's own commands, as far as they are used here. */
+export interface HostCommands {
+  find(agent: unknown, name: string): unknown
+  execute(agent: unknown, line: string, attachments: readonly never[], signal: AbortSignal): Promise<{ readonly result: CommandResult } | undefined>
+}
+
+/**
+ * `/goal …` as the host's own page takes it. A goal that is paused is resumed by a person's command alone: the host refuses it to the
+ * model, whoever spoke to it. Of the host's commands only this one, as others give a session more than the owner's word does.
+ * @returns what runs it; undefined for any other text, and on a host without the command.
+ */
+export function goalCommand(commands: () => HostCommands | undefined, agent: unknown, text: string): (() => Promise<CommandResult>) | undefined {
+  const asked = /^\/(?:goal|目标)(?=$|\s)(.*)$/s.exec(text.trim())?.[1]?.trim()
+  const host = asked === undefined || agent === undefined ? undefined : commands()
+  if (host?.find(agent, 'goal') === undefined) return undefined
+  return async () => (await host.execute(agent, `/goal ${asked}`, [], new AbortController().signal))?.result ?? { kind: 'error', text: 'this host has no /goal any more' }
 }
 
 /** Whether and how busy a live seat is: its status and the messages waiting in its inbox (best effort: undefined when the host hides them). */
@@ -182,6 +211,10 @@ export interface OwnerPromptInput {
   readonly mode: unknown
   readonly text: unknown
   readonly requestId?: unknown
+  /** Whose words these are ({@link readSpeaker}). Left out they are the delegate's. */
+  readonly speaker?: unknown
+  /** Where the owner is, for their own words: the host reads a time of day in them as the time there. */
+  readonly timeZone?: unknown
   readonly onBehalfOf?: OnBehalfOf
   /**
    * The calling session's taint: '' when clean. Required with no default, so a caller that forgets it does not compile; a
@@ -191,6 +224,8 @@ export interface OwnerPromptInput {
   readonly callerTaint: string
   /** Who was verified: the delegate record, or the browser owner (id null). */
   readonly delegate: { readonly id: string | null; readonly name: string }
+  /** What the delegate's scope names; absent for one without a scope. */
+  readonly scope?: readonly OwnerAction[]
 }
 
 export interface PreparedOwnerPrompt {
@@ -199,8 +234,11 @@ export interface PreparedOwnerPrompt {
   /** The audit fields of an accepted delivery. */
   readonly audit: Readonly<Record<string, unknown>>
   /** Deliver it. Call only after the audit line was written. */
-  readonly deliver: () => { readonly ok: true; readonly response: Record<string, unknown> } | UserRefusal
+  readonly deliver: () => OwnerPromptOutcome
+  /** In place of `deliver` where the host itself does what the owner typed. */
+  readonly run?: () => Promise<OwnerPromptOutcome>
 }
+export type OwnerPromptOutcome = { readonly ok: true; readonly response: Record<string, unknown> } | UserRefusal
 export interface ReplayedOwnerPrompt { readonly ok: true; readonly replay: Record<string, unknown> }
 
 /** Validate the target for owner operations that require a live, joined seat. */
@@ -228,51 +266,85 @@ export function validateOwnerPromptFields(input: Pick<OwnerPromptInput, 'mode' |
   return { ok: true as const, mode: mode as OwnerPromptMode, text, requestId, chars, digest: sha256(text) }
 }
 
+/** A time zone under the one name the host takes: any other would fail the session's next request to a model. Undefined for what is none. */
+function hostZone(value: unknown): string | undefined {
+  try {
+    const zone = typeof value === 'string' ? new Intl.DateTimeFormat('en-US', { timeZone: value }).resolvedOptions().timeZone : ''
+    return /^(?:UTC|[A-Za-z][\w+.-]*(?:\/[\w+.-]+)+)$/.test(zone) ? zone : undefined
+  } catch { return undefined }
+}
+
+/** Whether these words may come from whoever brings them. The owner's own never come from a delegate that is not expressly given that right, nor from a session. */
+function speakerRefusal(speaker: Speaker | undefined | null, { delegate, scope, callerTaint }: OwnerPromptInput): UserRefusal | undefined {
+  const brings = (action: OwnerAction): boolean => delegate.id === null || (scope?.includes(action) ?? action === 'session.prompt')
+  if (speaker === null) return refuse(400, 'speaker', "speaker must be { kind: 'owner' | 'colleague' | 'agent', id, name }, with an id of at most 64 and a name of at most 32 characters")
+  if (speaker?.kind === 'colleague') return refuse(403, 'speaker-not-open', 'a colleague cannot speak to a session from outside yet; nothing was delivered')
+  if (speaker?.kind !== 'owner') return brings('session.prompt') ? undefined : scopeRefusal
+  return brings('session.owner-voice') && callerTaint === '' ? undefined : refuse(403, 'owner-voice-required', "whoever asks may not bring the owner's own words; nothing was delivered")
+}
+
 /**
- * Check an owner prompt; write nothing. The cases, one status and code each: id spelled wrong 400 id; neither live nor
+ * Check an owner prompt; write nothing. The cases, one status and code each: words that may not come from whoever brings them
+ * ({@link speakerRefusal}); id spelled wrong 400 id; neither live nor
  * joined 404 unknown-session; archived 409 archived; live but not joined 409 not-joined; joined but not live 409 not-live;
  * mode 400 mode; text empty or not text 400 text; over 8000 code points 400 text-too-long; request id spelled wrong 400
- * request-id; the request id used before with other content 409 request-id-conflict; the same again is a replay.
+ * request-id; a time zone the host does not know 400 time-zone; the request id used before with other content 409
+ * request-id-conflict; the same again is a replay.
  * @param deps - the host.
  * @param input - the request and who was verified.
  * @returns a refusal, a replay of the earlier answer, or the audit fields and the delivery to run after the audit is written.
  */
 export function prepareOwnerPrompt(deps: UserSessionsDeps, input: OwnerPromptInput): UserRefusal | PreparedOwnerPrompt | ReplayedOwnerPrompt {
+  const speaker = readSpeaker(input.speaker), notTheirs = speakerRefusal(speaker, input)
+  if (notTheirs !== undefined) return notTheirs
   const target = ownerLiveSeat(deps, input.id)
   if (!target.ok) return target
   const { id } = target
   const validated = validateOwnerPromptFields(input)
   if (!validated.ok) return validated
   const { mode, text, requestId, chars, digest } = validated
-  const identity = input.onBehalfOf === undefined ? [] : [input.onBehalfOf.id, input.onBehalfOf.name]
-  const key = sha256(JSON.stringify([input.delegate.id ?? 'browser-owner', id, mode, digest, ...identity]))
+  const zone = hostZone(input.timeZone), said = speaker ? { speaker } : {}
+  if (input.timeZone !== undefined && zone === undefined) return refuse(400, 'time-zone', 'time_zone must be UTC or an IANA name such as Asia/Shanghai')
+  const key = sha256(JSON.stringify([input.delegate.id ?? 'browser-owner', id, mode, digest, input.onBehalfOf, speaker, zone]))
   if (typeof requestId === 'string') {
     const earlier = deps.idem.lookup(requestId)
     if (earlier !== undefined) return earlier.key === key ? { ok: true, replay: { ...earlier.response, replayed: true } } : refuse(409, 'request-id-conflict', 'this request_id was used for different content')
   }
-  const seat = seatState(deps.agent(id))
-  if (mode === 'trigger') {
+  const seat = seatState(deps.agent(id)), command = speaker?.kind === 'owner' ? deps.command?.(id, text) : undefined
+  if (mode === 'trigger' && command === undefined) {
     if (seat.status === 'running') return refuse(409, 'busy', 'trigger requires an idle session')
     if (seat.status !== 'idle') return refuse(409, 'no-idle-signal', 'this host cannot confirm that the session is idle')
   }
-  const delivered = mode === 'queue' ? 'queued' : 'steered'
+  const delivered = command !== undefined ? 'command' : mode === 'queue' ? 'queued' : 'steered'
   const auditRequestId = typeof requestId === 'string' ? requestId : newOwnerAuditRequestId()
   const response: Record<string, unknown> = {
     ok: true, id, mode, delivered, role: deps.role(id),
-    ...seat, ...(typeof requestId === 'string' ? { request_id: requestId } : {}),
+    ...said, ...seat, ...(typeof requestId === 'string' ? { request_id: requestId } : {}),
   }
-  const audit = { action: `prompt-${mode}`, target: id, phase: 'accepted', outcome: delivered, chars, bytes: Buffer.byteLength(text, 'utf8'), sha256: digest, request_id: auditRequestId }
-  const deliver = (): { ok: true; response: Record<string, unknown> } | UserRefusal => {
+  const audit = { action: `prompt-${mode}`, target: id, phase: 'accepted', outcome: delivered, chars, bytes: Buffer.byteLength(text, 'utf8'), sha256: digest, ...said, request_id: auditRequestId }
+  const failed = (error: unknown): UserRefusal => {
+    if (typeof requestId === 'string') deps.idem.revoke(requestId)
+    return refuse(500, 'deliver-failed', `delivery failed: ${error instanceof Error ? error.message : String(error)}`)
+  }
+  const run = command === undefined ? undefined : async (): Promise<OwnerPromptOutcome> => {
+    if (typeof requestId === 'string') deps.idem.register(requestId, key, response)
+    try { response.result = await command(); return { ok: true, response } } catch (error) { return failed(error) }
+  }
+  const deliver = (): OwnerPromptOutcome => {
     const agent = deps.agent(id)
     if (agent === undefined) return refuse(409, 'not-live', 'the session stopped before the line was delivered')
+    const own = speaker?.kind === 'owner', by = { delegateName: input.delegate.name, ...(input.delegate.id !== null ? { delegateId: input.delegate.id } : {}) }
     // A notice that cannot be made never stops the owner's line.
     let notice: string | undefined
-    try { notice = deps.ticketNotice?.(id, text) } catch { /* delivered without it */ }
+    if (!own) try { notice = deps.ticketNotice?.(id, text) } catch { /* delivered without it */ }
     const channel: OwnerPromptChannel = input.delegate.id === null ? 'browser' : 'delegate'
-    const message: UserMessage = {
+    const message: UserMessage = own ? {
+      id: MessageId(`a2a-owner-voice-${randomUUID()}`), role: 'user', content: [{ type: 'text', text }],
+      source: { kind: 'user', ...(zone === undefined ? {} : { clientTimeZone: zone }), speaker, ...by },
+    } : {
       id: MessageId(`a2a-owner-proxy-${randomUUID()}`), role: 'user',
       content: [{ type: 'text', text: `${ownerPromptMarker(input.delegate.name, mode, input.onBehalfOf, channel)}\n${notice === undefined ? '' : `${notice}\n`}${text}` }],
-      source: { kind: 'a2a-owner-proxy', delegateName: input.delegate.name, ...(input.delegate.id !== null ? { delegateId: input.delegate.id } : {}), mode, ...(input.onBehalfOf === undefined ? {} : { onBehalfOf: input.onBehalfOf }) },
+      source: { kind: 'a2a-owner-proxy', ...by, mode, ...(input.onBehalfOf === undefined ? {} : { onBehalfOf: input.onBehalfOf }), ...said },
     }
     // Registered after the audit line and before the delivery, in one synchronous stretch: a concurrent retry sees it, a throw below undoes it.
     if (typeof requestId === 'string') deps.idem.register(requestId, key, response)
@@ -280,14 +352,11 @@ export function prepareOwnerPrompt(deps: UserSessionsDeps, input: OwnerPromptInp
       if (typeof input.callerTaint !== 'string' || input.callerTaint !== '') deps.taint(id)
       if (mode === 'queue') agent.followup(message); else agent.steer(message)
       if (mode === 'trigger') response.woken = readSeatStatus(deps.agent(id)) === 'running'
-      try { deps.prompted?.(id, text) } catch { /* the line is delivered; only the later question is lost */ }
-    } catch (error) {
-      if (typeof requestId === 'string') deps.idem.revoke(requestId)
-      return refuse(500, 'deliver-failed', `delivery failed: ${error instanceof Error ? error.message : String(error)}`)
-    }
+      if (!own) try { deps.prompted?.(id, text) } catch { /* the line is delivered; only the later question is lost */ }
+    } catch (error) { return failed(error) }
     return { ok: true, response }
   }
-  return { ok: true, audit, deliver }
+  return { ok: true, audit, deliver, ...(run === undefined ? {} : { run }) }
 }
 
 /** One row of the session list: a session of this host, or one that another machine tells of ({@link ReportedSession}). */
