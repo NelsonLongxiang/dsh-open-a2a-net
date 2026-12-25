@@ -747,9 +747,10 @@ describe('inbound ledger birth + unconditional nudge (F2 defect card)', () => {
   })
 
   it.each([
-    ['is gone by then hears nothing', true, []],
-    ['takes nothing any more is a line in the log', false, [expect.stringMatching(/^a2a: the async nudge for left-task failed: Error: this session is closed\n +at /)]],
-  ])('a nudge for a session that %s', async (_what, gone, told) => {
+    ['is gone by then hears nothing', 'gone', []],
+    ['somebody stopped hears nothing', 'stopped', []],
+    ['takes nothing any more is a line in the log', 'closed', [expect.stringMatching(/^a2a: the async nudge for left-task failed: Error: this session is closed\n +at /)]],
+  ])('a nudge for a session that %s', async (_what, how, told) => {
     const { ctx, port, registry, dispose } = await mount({ asyncNudgeDelayMs: 60 })
     const lines: string[] = []
     ctx.logger.exporter({ colors: 0, levels: { default: 3 }, export: ({ type, args }: { type: string; args: unknown[] }) => { if (type === 'warn') lines.push(format(...args)) } } as never)
@@ -764,9 +765,10 @@ describe('inbound ledger birth + unconditional nudge (F2 defect card)', () => {
       expect(await direct.json()).toMatchObject({ delivered: true, consumed: false })
       agent.status = 'idle'
       agent.steer = vi.fn(() => { throw new Error('this session is closed') })
-      if (gone) registry.agent = undefined
+      if (how === 'stopped') (registry.agent as unknown as { session: { events: unknown[] } }).session.events.push({ type: 'turn/end', data: { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } } })
+      if (how === 'gone') registry.agent = undefined
       await new Promise(resolve => setTimeout(resolve, 250))
-      expect(agent.steer).toHaveBeenCalledTimes(gone ? 0 : 1)
+      expect(agent.steer).toHaveBeenCalledTimes(how === 'closed' ? 1 : 0)
       expect(lines.filter(line => line.includes('nudge'))).toEqual(told)
     } finally {
       await dispose()
@@ -813,9 +815,10 @@ describe('inbound ledger birth + unconditional nudge (F2 defect card)', () => {
     const { port, registry, dispose } = await mount({ asyncNudgeDelayMs: 40 }, { prompt })
     try {
       const agent = registry.agent as unknown as { status?: string; steer: ReturnType<typeof vi.fn> }
-      // Busy through both delays: the nudge climbs to the queue-mode prompt.
+      // Busy through both delays: the nudge climbs to the queue-mode prompt. That somebody stopped an earlier turn is over.
       agent.steer = vi.fn()
       agent.status = 'running'
+      ;(registry.agent as unknown as { session: { events: unknown[] } }).session.events.push({ type: 'turn/end', data: { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } } }, { type: 'turn/start', data: { turn: 2 } })
       const direct = await globalThis.fetch(`http://127.0.0.1:${String(port)}/a2a/direct`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },

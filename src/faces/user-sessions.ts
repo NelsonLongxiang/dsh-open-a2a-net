@@ -13,10 +13,11 @@ import type WebServer from '@deepseek-ai/dsh-host-webserver'
 import { browserOwnerProof, keepNoLine, type DeferredOwnerProof } from '../superagent/host/owner-proof.ts'
 import { findSessionLogPath, readSessionPage, SESSION_ID_SHAPE, TranscriptCache, WINDOW_EXCEEDED_NEXT } from '../session-log-page.ts'
 import { sessionEventsView, type SessionEventSource } from '../session-events.ts'
-import { dshEventsPage, dshSaid, readEventsPage, type EventsAsked, type EventsPage } from '../session-events-page.ts'
+import { dshEventsPage, dshSaid, readEventsPage, readsOn, type EventsAsked, type EventsPage } from '../session-events-page.ts'
 import { ANSWER_BODY_MAX_BYTES, MachineAsks } from '../machine-asks.ts'
 import { OwnerReleases, releaseFile, RELEASE_POLL_MS } from '../user-session-release.ts'
 import { bindOwnerCancel, stopOwnerSession } from '../user-session-stop.ts'
+import { ownerQueue, takeOwnerWordsBack, wordsFor, type QueueDeps } from '../user-session-queue.ts'
 import type { OwnerDelegates } from '../superagent/host/owner-delegate.ts'
 import { isTranscriptBufferCapError, TRANSCRIPT_DEFAULT_LIMIT, TRANSCRIPT_ENTRY_TEXT_CAP, TRANSCRIPT_MAX_LIMIT, TRANSCRIPT_PAGE_CHARS_MAX } from '../session-transcript.ts'
 import { listUserSessions, newOwnerAuditRequestId, OWNER_PROMPT_BODY_MAX_BYTES, OWNER_REQUEST_ID, OWNER_REQUEST_ID_HEADER, PromptIdempotency, ownerLiveSeat, ownerSeatState, prepareOwnerPrompt, type PromptAgent, type SeatRole } from '../user-sessions.ts'
@@ -24,8 +25,8 @@ import { registerFace } from './route-policy.ts'
 import { readMachineReport, REPORT_BODY_MAX_BYTES, REPORTED_ID_SHAPE, reporterOf, SAID_MAX, type MachineReports, type ReportedSession } from '../machine-reports.ts'
 import type { Machine } from '../machine.ts'
 
-/** How long one list may spend on reading logs for the last words in them. */
-const LISTEN_MS = 100
+/** How long one list may spend on reading logs for the last words in them before it begins another, and how long on one log. */
+const LISTEN_MS = 100, LOG_MS = 250
 
 export interface UserSessionFaceDeps {
   readonly ctx: Context
@@ -57,6 +58,8 @@ export interface UserSessionFaceDeps {
   readonly releasePath?: string
   readonly ownerDelegates?: Pick<OwnerDelegates, 'scheduledDelegateActive' | 'auditReleaseTimer'>
   readonly warn?: (message: string) => void
+  /** The words that wait for a session. */
+  readonly queue?: Pick<QueueDeps, 'stored' | 'kept' | 'takeBack'>
   /** What other machines tell of their sessions. */
   readonly machineReports?: MachineReports
   /** The machine this host runs on, once it is known. */
@@ -72,7 +75,7 @@ export function userSessionRefusalNext(code: string): string {
     case 'method':
       return 'use the documented HTTP method (GET for sessions/session/state/releases; POST for a machine report to sessions and for model/release/stop/prompt)'
     case 'report':
-      return 'send { machine: { id, name }, sessions: [...] } as a2a-net user report does, with the named field put right'
+      return 'send { machine: { id, name }, home, sessions: [...] } as a2a-net user report does, with the named field put right'
     case 'machines-full':
       return 'stop the report of a machine that is no longer needed; it is forgotten after seven days'
     case 'machine':
@@ -103,6 +106,8 @@ export function userSessionRefusalNext(code: string): string {
       return `pass limit as an integer between 1 and ${String(TRANSCRIPT_MAX_LIMIT)} and retry`
     case 'chars':
       return `pass chars as an integer between 1 and ${String(TRANSCRIPT_PAGE_CHARS_MAX)} and retry`
+    case 'skip':
+      return 'to read on in one text pass format=events&before=<its seq + 1>&limit=1&skip=<how many characters of it to pass over>'
     case 'no-log':
       return 'verify the session id with GET /__dsh_a2a/user/sessions or check live state via GET /__dsh_a2a/user/session/state?id=<id>'
     case 'too-large':
@@ -124,7 +129,17 @@ export function userSessionRefusalNext(code: string): string {
     case 'not-saved':
       return 'configure and check write permissions for the host release store, then retry'
     case 'action':
-      return 'pass action: "arm" or "withdraw" in the POST /__dsh_a2a/user/session/release JSON body'
+      return 'pass action: "arm" or "withdraw" in the POST /__dsh_a2a/user/session/release JSON body; POST /__dsh_a2a/user/session/queue knows "withdraw" alone'
+    case 'key':
+      return 'pass the key of one of the items of GET /__dsh_a2a/user/session/queue?id=<id>'
+    case 'ticket':
+      return 'say on the team page what becomes of the ticket; what is said to its member goes along with it'
+    case 'taken':
+      return 'read GET /__dsh_a2a/user/session/queue?id=<id> for what still waits; POST /__dsh_a2a/user/session/stop ends the turn under way'
+    case 'no-queue-api':
+      return 'look at the session in the DSH host UI; this host does not show its plugins what waits for a session'
+    case 'withdraw-failed':
+      return 'read GET /__dsh_a2a/user/session/queue?id=<id> to see whether the words still wait, then retry with a fresh request_id'
     case 'then':
       return 'pass then: "steer", "queue", or "trigger" when arming a release'
     case 'expires':
@@ -217,6 +232,20 @@ function auditRefusal(
   })
 }
 
+/** Answer a request. One that was refused before anything was done leaves a line too. */
+function answer(res: ServerResponse, proof: DeferredOwnerProof, action: string, target: unknown, { status, response }: { readonly status: number; readonly response: Record<string, unknown> }, requestId: string, begun: boolean): void {
+  if (status >= 400 && !begun) auditRefusal(proof, action, target, requestId, String(response.code))
+  sendJson(res, status, response, { 'X-DSH-Request-Id': requestId })
+}
+
+/** What a request with a broken body leaves in the audit: that one came. @returns to be called once the body was read. */
+function unlessRead(req: IncomingMessage, res: ServerResponse, proof: DeferredOwnerProof, action: string): () => void {
+  const given = resolveHeaderRequestId(req.headers[OWNER_REQUEST_ID_HEADER]), requestId = given.ok && given.value !== undefined ? given.value : newOwnerAuditRequestId()
+  let read = false
+  res.once('finish', () => { if (!read) auditRefusal(proof, action, undefined, requestId, res.statusCode === 413 ? 'body-too-large' : res.statusCode === 500 ? 'deliver-failed' : [401, 403, 503].includes(res.statusCode) ? 'owner-proof' : 'bad-body') })
+  return () => { read = true }
+}
+
 /** A whole number in range from a query value; undefined when absent, null when present but wrong. */
 function intParam(value: string | null, min: number, max: number): number | undefined | null {
   if (value === null) return undefined
@@ -246,6 +275,7 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
     idem,
   }
   const stopDeps = { ...hostDeps, idem: new PromptIdempotency() }
+  const queue: QueueDeps | undefined = d.queue === undefined ? undefined : { ...d.queue, agent: hostDeps.agent, joined: hostDeps.joined }, takenBack = new PromptIdempotency()
   const releases = d.releasePath === undefined ? undefined : new OwnerReleases(releaseFile(d.releasePath), {
     deps: hostDeps,
     delegateActive: id => d.ownerDelegates?.scheduledDelegateActive(id) === true,
@@ -293,6 +323,7 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
     const { machine, reporter } = d.machineReports?.sessions().find(row => row.id === id) ?? {}
     if (machine === undefined || reporter === undefined) return { status: 404, code: 'unknown-session', error: 'no machine tells of this session here' }
     const page = asks.reads(reporter) ? await asks.ask(reporter, id, asked) : null
+    if (page && asked.skip !== undefined && !readsOn(page)) return { status: 404, code: 'not-readable', error: `the a2a-net on ${machine.name} is too old to read on in a text: upgrade it there` }
     return page ?? (page === null ? { status: 404, code: 'not-readable', error: `${machine.name} cannot read this session for you now` } : { status: 504, code: 'machine-silent', error: `${machine.name} did not answer in time` })
   }
 
@@ -305,7 +336,7 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
       const agent = d.liveSessions.get(id) as { readonly session?: SessionEventSource } | undefined, before = heard.get(id), at = mtimes.get(id)
       if (agent !== undefined) return [id, { said: dshSaid(sessionEventsView(agent.session), SAID_MAX) }]
       if (at === undefined || at === before?.at || Date.now() > until) return [id, before ?? {}]
-      try { const path = findSessionLogPath(d.sessionLogRoots(), id); return [id, { at, ...(path === undefined ? {} : { said: dshSaid(path, SAID_MAX) }) }] } catch { return [id, { at }] }
+      try { const path = findSessionLogPath(d.sessionLogRoots(), id); return [id, { at, ...(path === undefined ? {} : { said: dshSaid(path, SAID_MAX, LOG_MS) }) }] } catch { return [id, { at }] }
     }))
   }
 
@@ -342,6 +373,7 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
         name: id => { const agent = d.liveSessions.get(id); return agent === undefined ? d.asleepRow?.(id)?.name ?? id : d.nameOf(agent) },
         team: id => { const agent = d.liveSessions.get(id); return agent === undefined ? d.asleepRow?.(id)?.team ?? null : d.teamOf(agent) },
         mtimeMs: id => mtimes.get(id),
+        waiting: id => queue === undefined ? 0 : wordsFor(queue, id)?.length ?? 0,
         reported: () => reports?.sessions() ?? [],
         reads: reporter => asks.reads(reporter),
       }, team === undefined ? {} : { team })
@@ -427,14 +459,15 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
       const before = intParam(params.get('before'), 0, asEvents ? Number.MAX_SAFE_INTEGER : 999_999_999)
       const limit = intParam(params.get('limit'), 1, TRANSCRIPT_MAX_LIMIT)
       const chars = intParam(params.get('chars'), 1, TRANSCRIPT_PAGE_CHARS_MAX)
-      const wrong = before === null ? 'before' : limit === null ? 'limit' : chars === null ? 'chars' : undefined
+      const skip = intParam(params.get('skip'), 0, Number.MAX_SAFE_INTEGER)
+      const wrong = before === null ? 'before' : limit === null ? 'limit' : chars === null ? 'chars' : skip === null || (skip !== undefined && !asEvents) ? 'skip' : undefined
       if (wrong !== undefined) {
         auditRefusal(proof, 'read', id, auditRequestId, wrong)
         sendJson(res, 400, { ok: false, code: wrong, error: `${wrong} is out of range` }, { 'X-DSH-Request-Id': auditRequestId })
         return
       }
       if (asEvents) {
-        const asked = { ...(before !== undefined && before !== null ? { before } : {}), limit: limit ?? TRANSCRIPT_DEFAULT_LIMIT, chars: chars ?? TRANSCRIPT_ENTRY_TEXT_CAP, ...(params.get('steps') === 'none' ? { said: true } : {}) }
+        const asked = { ...(before !== undefined && before !== null ? { before } : {}), limit: limit ?? TRANSCRIPT_DEFAULT_LIMIT, chars: chars ?? TRANSCRIPT_ENTRY_TEXT_CAP, ...(skip !== undefined && skip !== null ? { skip } : {}), ...(params.get('steps') === 'none' ? { said: true } : {}) }
         return eventsOf(id, asked).then(page => {
           if ('code' in page) {
             auditRefusal(proof, 'read', id, auditRequestId, page.code)
@@ -534,15 +567,9 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
     handler: d.controlRoute((req, res) => {
       if (req.method !== 'POST') { sendJson(res, 405, { ok: false, code: 'method', error: 'POST only' }); return }
       const proof = prove(req, res); if (proof === undefined) return
-      const preBodyHdr = resolveHeaderRequestId(req.headers[OWNER_REQUEST_ID_HEADER])
-      const preBodyReqId = preBodyHdr.ok && preBodyHdr.value !== undefined ? preBodyHdr.value : newOwnerAuditRequestId()
-      let bodyReached = false
-      res.once('finish', () => {
-        if (bodyReached) return
-        auditRefusal(proof, 'stop', undefined, preBodyReqId, res.statusCode === 413 ? 'body-too-large' : 'bad-body')
-      })
+      const read = unlessRead(req, res, proof, 'stop')
       d.readJsonBody(req, res, body => {
-        bodyReached = true
+        read()
         const fields = body as Record<string, unknown>
         const reqId = resolveRequestIdForAction(fields.request_id, req.headers[OWNER_REQUEST_ID_HEADER])
         if (!reqId.ok) {
@@ -569,6 +596,31 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
     }),
   }), 'a2a: user session stop route')
 
+  if (queue !== undefined) d.ctx.effect(() => registerFace(webServer, {
+    kind: 'exact',
+    path: '/__dsh_a2a/user/session/queue',
+    handler: d.controlRoute((req, res) => {
+      if (req.method !== 'GET' && req.method !== 'POST') { sendJson(res, 405, { ok: false, code: 'method', error: 'GET or POST only' }); return }
+      const proof = prove(req, res); if (proof === undefined) return
+      if (req.method === 'GET') {
+        const id = new URL(req.url ?? '/', 'http://x').searchParams.get('id') ?? '', { items, ...found } = ownerQueue(queue, id)
+        if (items !== undefined && !proof.commit({ action: 'queue', target: id, entries: items.length })) { auditRefused(res); return }
+        answer(res, proof, 'queue', id, found, newOwnerAuditRequestId(), items !== undefined)
+        return
+      }
+      const read = unlessRead(req, res, proof, 'queue-withdraw')
+      d.readJsonBody(req, res, async body => {
+        read()
+        const { id, key, action, request_id } = body as Record<string, unknown>, asked = resolveRequestIdForAction(request_id, req.headers[OWNER_REQUEST_ID_HEADER])
+        let begun = false
+        const done = !asked.ok ? { status: 400, response: { ok: false, code: 'request-id', error: 'request_id must be 1 to 64 of letters, digits, . _ : -' } }
+          : action !== 'withdraw' ? { status: 400, response: { ok: false, code: 'action', error: 'use withdraw' } }
+            : await takeOwnerWordsBack(queue, takenBack, { id, key, requestId: asked.clientRequestId, auditRequestId: asked.auditRequestId, delegateId: proof.delegate?.id ?? null, onBehalfOf: proof.onBehalfOf }, fields => { begun = true; return proof.commit(fields) })
+        answer(res, proof, 'queue-withdraw', id, done, asked.auditRequestId, begun)
+      })
+    }),
+  }), 'a2a: user session queue route')
+
   d.ctx.effect(() => registerFace(webServer, {
     kind: 'exact',
     path: '/__dsh_a2a/user/session/prompt',
@@ -576,15 +628,9 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
       if (req.method !== 'POST') { sendJson(res, 405, { ok: false, code: 'method', error: 'POST only' }); return }
       // The owner is proved before the body is read: nothing is buffered for a caller that is not the owner.
       const proof = prove(req, res); if (proof === undefined) return
-      const preBodyHdr = resolveHeaderRequestId(req.headers[OWNER_REQUEST_ID_HEADER])
-      const preBodyReqId = preBodyHdr.ok && preBodyHdr.value !== undefined ? preBodyHdr.value : newOwnerAuditRequestId()
-      let bodyReached = false
-      res.once('finish', () => {
-        if (bodyReached) return
-        auditRefusal(proof, 'prompt', undefined, preBodyReqId, res.statusCode === 413 ? 'body-too-large' : res.statusCode === 500 ? 'deliver-failed' : [401, 403, 503].includes(res.statusCode) ? 'owner-proof' : 'bad-body')
-      })
+      const read = unlessRead(req, res, proof, 'prompt')
       readSeatBody(req, res, (body) => {
-        bodyReached = true
+        read()
         const fields = body as Record<string, unknown>
         const action = fields.mode === 'queue' ? 'prompt-queue' : fields.mode === 'steer' ? 'prompt-steer' : fields.mode === 'trigger' ? 'prompt-trigger' : 'prompt'
         const reqId = resolveRequestIdForAction(fields.request_id, req.headers[OWNER_REQUEST_ID_HEADER])

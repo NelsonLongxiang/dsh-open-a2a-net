@@ -4,7 +4,8 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { readFileSync } from 'node:fs'
 import { mkdtempSync, cleanupBeforeTempDirs } from '../temp-dirs.ts'
-import { memberTurnFrom } from '../../src/superagent/session-reads.ts'
+import { stoppedByHand } from '../../src/session-events.ts'
+import { cancelAgentTurn, memberTurnFrom } from '../../src/superagent/session-reads.ts'
 import { SuperagentHost } from '../../src/superagent/host/index.ts'
 import { routeItem } from '../../src/superagent/host/tools.ts'
 
@@ -43,6 +44,15 @@ describe('memberTurnFrom job service receiver', () => {
     expect(warned[0]).toContain('registry unavailable')
     expect(memberTurnFrom('member', [], { list() { throw new Error('registry unavailable') } })).toMatchObject({ quiet: false })
   })
+})
+
+it('ends the turn of a member whose ticket is over without counting as somebody\'s stop of the session', () => {
+  const agent = { status: 'running', cancel: vi.fn() }
+  expect(cancelAgentTurn(agent)).toBe(true); expect(agent.cancel).toHaveBeenCalledExactlyOnceWith(expect.anything(), { keepInbox: false })
+  // The reason stands in the session's log as the host was given it.
+  const ended = (reason: unknown) => stoppedByHand({ events: [{ type: 'turn/start', data: { turn: 1 } }, { type: 'turn/end', data: { turn: 1, reason: { kind: 'aborted', reason } } }] } as never)
+  expect(ended(agent.cancel.mock.calls[0]![0])).toBe(false); expect(ended({ kind: 'user' })).toBe(true)
+  expect(cancelAgentTurn({ ...agent, status: 'idle' })).toBe(false); expect(cancelAgentTurn(undefined)).toBe(false)
 })
 
 it('waiting with a receiver-dependent jobs service parks the original assignment and releases the one execution slot', async () => {

@@ -88,6 +88,17 @@ export function sessionEventsView<T = unknown>(session: SessionEventSource | und
   return sessionEventsArrayFallback<T>(session)
 }
 
+/** Whether somebody stopped its last turn: it rests until something new is said to it. */
+export function stoppedByHand(session: SessionEventSource | undefined): boolean {
+  const events = sessionEventsView<{ readonly type?: string; readonly data?: { readonly reason?: { readonly kind?: string; readonly reason?: { readonly kind?: string } } } }>(session)
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events.at(index)
+    if (event?.type === 'turn/start') return false
+    if (event?.type === 'turn/end') return event.data?.reason?.kind === 'aborted' && event.data.reason.reason?.kind === 'user'
+  }
+  return false
+}
+
 /**
  * Strict readability check for callers that must fail closed when a host exposes no readable history
  * (e.g. `ReconciliationInbox.noticeState`). Returns an `IndexedEvents` view or `undefined`.

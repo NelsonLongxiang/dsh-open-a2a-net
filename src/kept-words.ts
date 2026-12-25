@@ -33,6 +33,21 @@ export class KeptWords {
     this.words.set(id, [...this.words.get(id) ?? [], word].slice(-KEPT_WORDS_CAP))
   }
 
+  /** What is kept for the session, in order. It stays kept. */
+  of(id: string): readonly KeptWord[] { return this.words.get(id) ?? [] }
+
+  /**
+   * Keep the first word that `is` this one no longer.
+   * @returns whether there was one.
+   */
+  drop(id: string, is: (word: KeptWord) => boolean): boolean {
+    const words = this.of(id), at = words.findIndex(is)
+    if (at < 0) return false
+    const rest = words.toSpliced(at, 1)
+    if (rest.length > 0) this.words.set(id, rest); else this.words.delete(id)
+    return true
+  }
+
   /** What is kept for the session, in order; it is not kept any longer. */
   take(id: string): readonly KeptWord[] {
     const words = this.words.get(id) ?? []

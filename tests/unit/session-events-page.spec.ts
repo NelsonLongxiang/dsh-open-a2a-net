@@ -9,8 +9,8 @@ import { describe, expect, it, vi } from 'vitest'
 import { dshEventsPage, dshSaid, eventsPage, eventsPageOf, readEventsPage, type EventsAsked, type EventsPage, type PageEvent } from '../../src/session-events-page.ts'
 
 /** How many packed pieces of a log were opened. */
-const opened = vi.hoisted(() => ({ pieces: 0 }))
-vi.mock('node:zlib', async original => { const zlib = await original<typeof import('node:zlib')>(); return { ...zlib, zstdDecompressSync: (...args: Parameters<typeof zlib.zstdDecompressSync>) => { opened.pieces++; return zlib.zstdDecompressSync(...args) } } })
+const opened = vi.hoisted(() => ({ pieces: 0, takes: 0 }))
+vi.mock('node:zlib', async original => { const zlib = await original<typeof import('node:zlib')>(); return { ...zlib, zstdDecompressSync: (...args: Parameters<typeof zlib.zstdDecompressSync>) => { opened.pieces++; if (opened.takes > 0) vi.setSystemTime(Date.now() + opened.takes); return zlib.zstdDecompressSync(...args) } } })
 
 const ALL: EventsAsked = { limit: 200, chars: 4000 }
 const claudeCodeEventsPage = eventsPageOf['claude-code']!, antigravityEventsPage = eventsPageOf.antigravity!
@@ -56,6 +56,16 @@ describe('what a DSH session said last', () => {
   })
 })
 
+it('what a DSH session said last is looked for no longer than allowed, however much of its log is left', () => {
+  const rows = [answered(text('long ago')), ...Array.from({ length: 30 }, (_, n) => result(`c${String(n)}`, 'x'))].map((row, seq) => ({ ...(row as object), seq, time: 1000 + seq }))
+  const log = file('session.jsonl.zstd', Buffer.concat(rows.map(row => zstdCompressSync(Buffer.from(jsonl([row]))))))
+  vi.useFakeTimers({ toFake: ['Date'] }); opened.takes = 10
+  try {
+    opened.pieces = 0; expect(dshSaid(log, 9, 100)).toBeUndefined(); expect(opened.pieces).toBeLessThan(15)
+    expect(dshSaid(log, 9, 400)).toEqual({ text: 'long ago', at: 1000 }); expect(dshSaid(log, 9)).toEqual({ text: 'long ago', at: 1000 })
+  } finally { opened.takes = 0; vi.useRealTimers() }
+})
+
 describe('a page of a DSH session', () => {
   it.each([['plain', plain], ['packed', packed]] as const)('shows the words of both sides, the thoughts, the calls and their results as they stand in the log (%s)', (_form, log) => {
     const { events, ...rest } = dshEventsPage(log(), ALL)
@@ -81,8 +91,27 @@ describe('a page of a DSH session', () => {
   it('carries no more of a text and of a call than asked for, and says where it was cut', () => {
     const path = file('session.jsonl', jsonl([answered(text('ab😀cd'), text('abc'), called('c1', '{"a":"b"}')), result('c1', 'a long answer')].map((row, seq) => ({ ...(row as object), seq }))))
     expect(dshEventsPage(path, { limit: 9, chars: 3 }).events.map(({ data }) => (data.message as { content: unknown }).content)).toEqual([
-      [{ ...(text('ab') as object), cut: true }, text('abc'), { ...(called('c1', '{"a') as object), cut: true }], [{ ...(text('a l') as object), cut: true }],
+      [{ ...(text('ab') as object), cut: true, total: 6 }, text('abc'), { ...(called('c1', '{"a') as object), cut: true, total: 9 }], [{ ...(text('a l') as object), cut: true, total: 13 }],
     ])
+  })
+
+  it('goes on in a text that was cut, from any character of it, to its end', () => {
+    // The emoji is two characters long, and pieces of 5000 end between them.
+    const texts = [`${'a'.repeat(4999)}😀${'b\n'.repeat(2500)}`, 'short', JSON.stringify({ note: 'x'.repeat(6000) })] as const
+    const path = file('session.jsonl', jsonl([said('user', 'how long?'), answered(text(texts[0]), text(texts[1]), called('c1', texts[2])), said('user', 'thanks')].map((row, seq) => ({ ...(row as object), seq }))))
+    const read = (chars: number, skip: number): Array<Record<string, unknown>> => (dshEventsPage(path, { limit: 1, before: 2, chars, skip }).events[0]!.data.message as { content: Array<Record<string, unknown>> }).content
+    for (const chars of [2500, 4000, 5000, 5001, 20_000]) {
+      const whole = ['', '', '']
+      for (let skip = 0, more = true; more && skip <= 20_000; skip += chars) {
+        const pieces = read(chars, skip)
+        pieces.forEach((piece, i) => { whole[i] += String(piece.text ?? piece.arguments); expect([piece.skip, piece.total]).toEqual([skip, texts[i]!.length]) })
+        more = pieces.some(piece => piece.cut === true)
+      }
+      expect(whole, String(chars)).toEqual(texts)
+    }
+    expect(read(10, 4999)[0]).toEqual({ type: 'text', text: '😀b\nb\nb\nb\n', skip: 4999, total: 10_001, cut: true })
+    expect(read(10, 9991)[0]).toEqual({ type: 'text', text: 'b\nb\nb\nb\nb\n', skip: 9991, total: 10_001 })
+    expect(read(10, 99_999)[0]).toEqual({ type: 'text', text: '', skip: 99_999, total: 10_001 })
   })
 
   it('shows on request only what was said, with the number of steps to the next words; what the host puts in is not said by anybody', () => {
@@ -214,6 +243,7 @@ it('a page of an Antigravity session has the same three events; the results of a
     { type: 'assistant/message', seq: begins(7), time, data: { message: { role: 'assistant', content: [text('三个箱子')] } } },
   ])
   for (const limit of [1, 2, 3]) expect(walk(asked => antigravityEventsPage(path, asked), { limit, chars: 4000 }).map(page => page.events).reverse().flat(), String(limit)).toEqual(events)
+  expect(antigravityEventsPage(file('transcript_full.jsonl', jsonl([step(1, 'GENERIC', { status: 'INVALID', content: 'no such tool' })])), ALL).events).toMatchObject([{ data: { message: { isError: true } } }])
   expect(antigravityEventsPage(path, { ...ALL, said: true }).events.map(event => [words(event), event.steps])).toEqual([['count\nthe boxes', undefined], ['two sides', 2], ['三个箱子', undefined]])
 })
 
@@ -238,8 +268,8 @@ describe('a page that another machine brings', () => {
   const brought = (value: unknown): EventsPage | undefined => readEventsPage(JSON.parse(JSON.stringify(value)))
   it('arrives as it was read there, whichever harness and however little of each text was asked for', () => {
     const claude = file('s.jsonl', jsonl(CLAUDE))
-    for (const chars of [1, 4000]) for (const said of [true, false]) for (const limit of [2, 200]) {
-      for (const page of [dshEventsPage(plain(), { limit, chars, said }), claudeCodeEventsPage(claude, { limit, chars, said })]) { expect(page.events.length).toBeGreaterThan(1); expect(brought(page)).toEqual(page) }
+    for (const more of [{ chars: 1 }, { chars: 4000 }, { chars: 2, skip: 1 }]) for (const said of [true, false]) for (const limit of [2, 200]) {
+      for (const page of [dshEventsPage(plain(), { limit, said, ...more }), claudeCodeEventsPage(claude, { limit, said, ...more })]) { expect(page.events.length).toBeGreaterThan(1); expect(brought(page)).toEqual(page) }
     }
     const blank = { events: [{ type: 'user/message', seq: 0, data: { content: [{ type: 'text', text: '\n', cut: true }] } }], steps: 0 }; expect(brought(blank)).toEqual(blank)
   })
@@ -256,7 +286,7 @@ describe('a page that another machine brings', () => {
     const event = (more: object): object => ({ events: [{ type: 'user/message', seq: 1, data: { content: [] }, ...more }] }), block = (one: unknown): object => event({ data: { content: [one] } }), answer = (message: unknown): object => event({ type: 'tool/result', data: { message } })
     expect(brought(event({}))).toBeDefined(); expect(brought(answer({ toolCallId: 'c', content: [] }))).toBeDefined()
     for (const bad of [null, 'x', [], {}, { events: 'x' }, { events: [], next: -1 }, { events: [], next: null }, { events: [], steps: 1.5 }, { events: [null] }, event({ type: 'other' }), event({ type: undefined }), event({ seq: undefined }), event({ seq: 'x' }), event({ time: 'now' }), event({ steps: -1 }),
-      event({ data: undefined }), event({ data: { content: 'x' } }), event({ data: { content: [], source: { kind: 5 } } }), block(null), block({ type: 5 }), block({ type: 'text' }), block({ type: 'reasoning', text: 5 }), block({ type: 'tool-call', id: 'c', name: 'n' }),
+      event({ data: undefined }), event({ data: { content: 'x' } }), event({ data: { content: [], source: { kind: 5 } } }), block(null), block({ type: 5 }), block({ type: 'text' }), block({ type: 'text', text: 'a', skip: 'x' }), block({ type: 'text', text: 'a', total: -1 }), block({ type: 'reasoning', text: 5 }), block({ type: 'tool-call', id: 'c', name: 'n' }),
       block({ type: 'tool-call', id: { deep: [[]] }, name: 'n', arguments: '' }), answer(null), answer({ content: [] }), answer({ toolCallId: 5, content: [] }), answer({ toolCallId: 'c' })]) expect(brought(bad), JSON.stringify(bad)).toBeUndefined()
   })
 })

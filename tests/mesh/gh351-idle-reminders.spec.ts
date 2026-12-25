@@ -88,6 +88,16 @@ describe('#351 real HTTP persistent idle reminders',()=>{
   }finally{clock.mockRestore();await n.dispose()}
  },MESH_TEST_TIMEOUT_MS)
 
+ it.each([['somebody',true],['its parent',false],['a hook',false],['nobody',false]] as const)('a session whose turn was broken off by %s: is it left alone until something new was said to it (%s)',async(who,rests)=>{
+  const n=await fixture(),events=(n.agents.agent as any).session.events as any[],turn=(reason:object)=>events.push({type:'turn/start',data:{turn:1}},{type:'turn/end',data:{turn:1,reason}})
+  try{
+   (n.agents.agent as any).status='running';await deliver(n,'broken-off')
+   turn(who==='nobody'?{kind:'completed'}:{kind:'aborted',reason:{kind:{somebody:'user','its parent':'parent','a hook':'hook'}[who]}});events.push({type:'agent/inbox/spliced',data:{}})
+   await idle(n);await idle(n);expect(reminders(n)).toHaveLength(rests?0:1);expect((await state(n)).tasks[0].reminderAttempts).toBe(rests?undefined:1)
+   turn({kind:'completed'});await idle(n);await vi.waitFor(()=>expect(reminders(n)).toHaveLength(1),WAIT)
+  }finally{await n.dispose()}
+ },MESH_TEST_TIMEOUT_MS)
+
  it('idle injects one sourced merged reminder without acknowledging or releasing capacity; busy never injects or counts',async()=>{
   const n=await fixture();try{
    (n.agents.agent as any).status='running';await deliver(n,'remind-1','sender original "quoted" '+ 'x'.repeat(200));await deliver(n,'remind-2')

@@ -5,13 +5,13 @@
  */
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { appendFileSync, closeSync, mkdirSync, openSync, readFileSync, writeFileSync } from 'node:fs'
+import { appendFileSync, closeSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { bootNode, bootWithRetry, MockGuiConnection, mockGuiLogin, postJson, reservePorts, tmpHome, type MeshNode } from './harness.ts'
-import { antigravitySessions, claudeCodeSessions } from '../../cli/report.mjs'
+import { antigravitySessions, claudeCodeSessions, keepWaiting } from '../../cli/report.mjs'
 import { MACHINE_FORGOTTEN_MS, MACHINE_LOST_MS } from '../../src/machine-reports.ts'
 import { issueOwnerDelegate } from '../../src/superagent/host/owner-delegate.ts'
 import type { OwnerAction } from '../../src/superagent/host/owner-delegate-scope.ts'
@@ -109,6 +109,15 @@ it('a line of a log that is no object, and a time that is no whole number, take 
   expect(antigravitySessions(m.home)).toEqual([expect.objectContaining({ said: { text: 'on it', at: T0 } })])
 })
 
+it('a log that cannot be read leaves its session on the list, and the others as they are', () => {
+  const m = machine(), logs = join(m.home, '.claude', 'projects', '-work'), steps = join(m.home, '.gemini', 'antigravity-cli', 'brain', 'odd', '.system_generated', 'logs', 'transcript_full.jsonl')
+  m.session('odd', { status: 'waiting' }, []); m.session('good', {}, [said(T0, 'done')]); conversation(m.home, 'odd', []); conversation(m.home, 'good', [{ type: 'PLANNER_RESPONSE', content: 'done' }])
+  for (const log of [join(logs, 'odd.jsonl'), steps]) { rmSync(log); mkdirSync(log) }
+  keepWaiting(m.home, 'claude-code:odd', [{ what: 'which box', since: T0, from: 0 }])
+  expect(claudeCodeSessions(m.home)).toEqual([{ id: 'claude-code:odd', name: 'odd', harness: 'claude-code', state: 'stopped', why: 'dialog', waiting: [{ what: 'which box', since: T0 }], mtimeMs: T0 }, expect.objectContaining({ name: 'good', said: { text: 'done', at: T0 } })])
+  expect(antigravitySessions(m.home).sort((a, b) => a.id < b.id ? -1 : 1)).toEqual([expect.objectContaining({ said: { text: 'done', at: T0 } }), { id: 'antigravity:odd', name: expect.any(String), harness: 'antigravity', state: 'idle' }])
+})
+
 it('the last words are found behind much else, a resumed session is one row, and what is missing is left out', () => {
   const m = machine(), filler = Array.from({ length: 400 }, () => ({ type: 'attachment', data: 'x'.repeat(1000) }))
   m.session('talks', { name: 'the talk' }, [said(T0, 'long '.repeat(1000)), ...filler])
@@ -131,13 +140,16 @@ it('an open conversation of Antigravity\'s stands where its last step leaves it'
   conversation(home, 'calls', [told, calls('run_command')]); conversation(home, 'has the result', [told, calls('run_command'), { type: 'GENERIC', content: 'a' }])
   conversation(home, 'asks', [told, calls('ask_question')]); conversation(home, 'was stopped', [told, { ...calls('run_command'), status: 'CANCELED' }])
   conversation(home, 'tries again', [told, { type: 'ERROR_MESSAGE', error: 'no capacity', created_at: now }]); conversation(home, 'gave up', [told, { type: 'ERROR_MESSAGE', error: 'no capacity' }])
+  // It tries again within seconds, mostly; two minutes later it has given up.
+  const ago = (s: number): Line[] => [told, { type: 'ERROR_MESSAGE', error: 'no capacity', created_at: new Date(Date.now() - s * 1000).toISOString() }]
+  conversation(home, 'may yet', ago(100)); conversation(home, 'has not', ago(130))
   conversation(home, 'shut', [told], { isOpen: false }); conversation(home, 'new', [])
   const rows = antigravitySessions(home), of = (id: string): Line => { const { id: _, harness, name, ...rest } = rows.find(r => r.id === `antigravity:${id}`)!; expect(harness).toBe('antigravity'); return rest }
-  expect(rows).toHaveLength(8)
+  expect(rows).toHaveLength(10)
   expect(rows.find(r => r.id === 'antigravity:idle')!.name).toBe('the "big" boxes 一'); expect(rows.find(r => r.id === 'antigravity:calls')!.name).toBe(basename(process.cwd()))
   expect(of('idle')).toEqual({ state: 'idle', said: { text: 'on it', at: T0 + 1 }, mtimeMs: T0 + 1 })
-  for (const id of ['calls', 'has the result', 'tries again']) expect(of(id), id).toMatchObject({ state: 'working', said: { text: 'on it' } })
-  expect(of('asks')).toMatchObject({ state: 'stopped', why: 'dialog' }); expect(of('gave up')).toMatchObject({ state: 'stopped', why: 'error' })
+  for (const id of ['calls', 'has the result', 'tries again', 'may yet']) expect(of(id), id).toMatchObject({ state: 'working', said: { text: 'on it' } })
+  expect(of('asks')).toMatchObject({ state: 'stopped', why: 'dialog' }); for (const id of ['gave up', 'has not']) expect(of(id), id).toMatchObject({ state: 'stopped', why: 'error' })
   expect(of('was stopped')).toMatchObject({ state: 'idle' }); expect(of('new')).toEqual({ state: 'idle' })
   expect(antigravitySessions(mkdtempSync(join(tmpdir(), 'a2a-bare-')))).toEqual([])
 })
@@ -242,7 +254,7 @@ it('a session that is not as it should be is left out and named, and the others 
   const n = await host()
   expect(await send(n, token(n), [row('a'), null, row('b', { state: 'On' }), row('c')])).toMatchObject({ status: 200, count: 2, left: [{ at: 1, field: 'harness' }, { at: 2, field: 'state' }] })
   expect((await list(n, token(n))).sessions.map((s: { id: string }) => s.id)).toEqual(expect.arrayContaining(['claude-code:a', 'claude-code:c']))
-  expect(await send(n, token(n), [], { home: undefined })).toMatchObject({ status: 400, code: 'report', error: expect.stringContaining('home') })
+  expect(await send(n, token(n), [], { home: undefined })).toMatchObject({ status: 400, code: 'report', error: expect.stringContaining('home'), next: expect.stringContaining('home') })
   // Text is taken as it stands there, but no more levels of it than anywhere else.
   const deep = Array.from({ length: 64 }).reduce<unknown>(inner => [inner], 'x')
   for (const refused of [await send(n, token(n), [], { more: deep }), await asked(n.baseUrl, token(n), { ask: 'x', page: deep })]) expect(refused).toMatchObject({ status: 400, code: 'malformed-body' })
@@ -293,11 +305,13 @@ it('the owner opens a session of another machine: its report program reads the p
   // Its words alone; and page by page, each request on its own.
   expect((await page(n, owner, 'claude-code:counts', '&steps=none')).events.map(e => [(e.data.message ?? e.data).content[0].text, e.steps])).toEqual([['how many\n  boxes? \uFFFD', 1], ['two', undefined]])
   const last = await page(n, owner, 'claude-code:counts', '&limit=3&chars=1')
-  expect(last.events[1]!.data.message.content).toEqual([{ type: 'text', text: 'a', cut: true }])
+  expect(last.events[1]!.data.message.content).toEqual([{ type: 'text', text: 'a', cut: true, total: 3 }])
+  // It goes on in a text that was cut.
+  expect((await page(n, owner, 'claude-code:counts', `&before=${String(last.events[1]!.seq + 1)}&limit=1&skip=1`)).events[0]!.data.message.content).toEqual([{ type: 'text', text: '\nb', skip: 1, total: 3 }])
   expect((await page(n, owner, 'claude-code:counts', `&before=${String(last.next)}`)).events).toEqual(whole.events.slice(0, 1))
   // The audit says who read what, not what was read; the program's own questions are not in it.
   const kept = audit(n)
-  expect(kept.filter(line => line.action === 'read')).toHaveLength(4)
+  expect(kept.filter(line => line.action === 'read')).toHaveLength(5)
   expect(kept.find(line => line.action === 'read')).toMatchObject({ target: 'claude-code:counts', outcome: 'ok', entries: 4, from: 0 })
   expect(JSON.stringify(kept)).not.toContain('boxes'); expect(kept.filter(line => String(line.url ?? line.path).includes('asked'))).toEqual([])
   // Only sessions the machine tells of; and only for somebody who may read.
@@ -310,6 +324,13 @@ it('the owner opens a session of another machine: its report program reads the p
   await vi.waitFor(async () => { vi.setSystemTime(Date.now() + 31_000); expect(await can()).toEqual([]) })
   expect(await page(n, owner, 'claude-code:counts')).toMatchObject({ status: 404, code: 'not-readable' })
 }, 40_000)
+
+it('a home of a release that has the list for reading only is named as what has to be upgraded', async () => {
+  const { home } = machine(), old = createServer((_req, res) => { res.writeHead(405, { 'Content-Type': 'application/json' }).end('{"ok":false,"code":"method","error":"GET only"}') }).listen(0, '127.0.0.1')
+  open.push(async () => { old.closeAllConnections(); old.close() }); await once(old, 'listening')
+  const base = `http://127.0.0.1:${String((old.address() as { port: number }).port)}`; mkdirSync(join(home, 'cli')); writeFileSync(join(home, 'cli', 'owner-delegates.json'), JSON.stringify({ homes: { [base]: { token: 'dshod_fixture', id: 'd-1', name: 'fixture' } } }))
+  const tried = await run(home, ['user', 'report', '--home', base]); expect(tried, tried.out).toMatchObject({ code: 1, out: expect.stringMatching(new RegExp(`^the host at ${base} is older than this program .* upgrade it first\\n$`)) })
+})
 
 it('the program goes on when the home lets nobody in for a while or drops its line, and reads the sessions it tells of and no other file, whatever the home asks for', async () => {
   const m = machine(), brought: unknown[] = [], questions = ['claude-code:../-work/other', 'claude-code:other', 'claude-code:new', 'claude-code:told', 'claude-code:told']
@@ -363,6 +384,12 @@ it('a machine that takes a question and brings nothing, or what is no page, leav
     const waits = asked(n.baseUrl, report), read = page(n, owner, 'claude-code:a'), { ask } = await waits
     await asked(n.baseUrl, report, { ask: ask.id, page: { events: [], ...more } })
     expect(await read, JSON.stringify(more)).toEqual({ status: 200, ok: true, id: 'claude-code:a', format: 'events', events: [] })
+  }
+  // A program of a release that cannot read on in a text brings its beginning again: that is not what comes next.
+  for (const block of [{ type: 'text', text: 'whol', cut: true }, { type: 'tool-call', id: 't1', name: 'Bash', arguments: '{"co', cut: true }]) {
+    const waits = asked(n.baseUrl, report), read = page(n, owner, 'claude-code:a', '&chars=4&skip=4'), { ask } = await waits; expect(ask).toMatchObject({ chars: 4, skip: 4 })
+    await asked(n.baseUrl, report, { ask: ask.id, page: { events: [{ type: 'assistant/message', seq: 1, data: { message: { content: [{ type: 'image' }, block] } } }] } })
+    expect(await read, block.type).toMatchObject({ status: 404, code: 'not-readable', error: expect.stringMatching(/a small box is too old .* upgrade it there/) })
   }
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
   const waits = asked(n.baseUrl, report), silent = page(n, owner, 'claude-code:a'), { ask } = await waits

@@ -28,8 +28,14 @@ import type { IndexedEvents } from './session-events.ts'
 export interface TranscriptEntry {
   role: 'user' | 'assistant'
   text: string
+  /** The text goes on where this one ends in an ellipsis. */
+  cut?: true
+  /** The number of its line in the log: the place a page of events has for it (src/session-events-page.ts). */
+  seq?: number
   time?: number
 }
+/** What becomes of a text on its way to a page. */
+type Shape = (text: string) => Pick<TranscriptEntry, 'text' | 'cut'>
 
 /**
  * Where a transcript line came from, as far as the host log itself proves (#931 R1a).
@@ -292,27 +298,27 @@ export function isTranscriptBufferCapError(error: unknown): boolean {
   return msg.includes('decompressed-size cap') || msg.includes('Cannot create a Buffer larger than')
 }
 
-function parseEntryLine(line: string, shape: (text: string) => string): TranscriptEntry | undefined {
+function parseEntryLine(line: string, shape: Shape): TranscriptEntry | undefined {
   if (line.trim() === '') return undefined
   let record: unknown
   try { record = JSON.parse(line) } catch { return undefined }
   if (typeof record !== 'object' || record === null) return undefined
-  const event = record as { type?: unknown; data?: unknown; time?: unknown }
-  const time = typeof event.time === 'number' ? event.time : undefined
+  const event = record as { type?: unknown; data?: unknown; seq?: unknown; time?: unknown }
+  const at = { ...(typeof event.seq === 'number' ? { seq: event.seq } : {}), time: typeof event.time === 'number' ? event.time : undefined }
   if (event.type === 'user/message') {
     const data = event.data as { content?: Array<{ type?: string; text?: unknown }> } | undefined
     const text = (data?.content ?? [])
       .filter(seg => seg?.type === 'text' && typeof seg.text === 'string')
       .map(seg => seg.text as string)
       .join('\n')
-    if (text.trim() !== '') return { role: 'user', text: shape(text), time }
+    if (text.trim() !== '') return { role: 'user', ...shape(text), ...at }
   } else if (event.type === 'assistant/message') {
     const data = event.data as { message?: { content?: Array<{ type?: string; text?: unknown }> } } | undefined
     const text = (data?.message?.content ?? [])
       .filter(seg => seg?.type === 'text' && typeof seg.text === 'string')
       .map(seg => seg.text as string)
       .join('\n')
-    if (text.trim() !== '') return { role: 'assistant', text: shape(text), time }
+    if (text.trim() !== '') return { role: 'assistant', ...shape(text), ...at }
   }
   return undefined
 }
@@ -563,7 +569,7 @@ export function createSessionLogTailReader(
     if (buffer.length > TRANSCRIPT_MAX_FILE_BYTES) throw Error('session log exceeds the file-size cap')
     const limit = Math.max(1, Math.min(TRANSCRIPT_MAX_LIMIT, Math.floor(options.limit ?? TRANSCRIPT_DEFAULT_LIMIT)))
     const cap = Math.max(1, Math.min(TRANSCRIPT_PAGE_CHARS_MAX, Math.floor(options.entryCap ?? TRANSCRIPT_ENTRY_TEXT_CAP)))
-    const shape = (text: string): string => clampEntry(text, cap, options.lines)
+    const shape: Shape = text => clampEntry(text, cap, options.lines)
     const frames = scanZstdFrames(buffer)
     if (frames.length === 0) {
       // Plain JSONL: scan backwards by newline without decoding the whole file at once.
@@ -654,7 +660,7 @@ export function createSessionLogZstdFileTailReader(
     if (fileSize > maxFileBytes) throw Error('session log exceeds the streaming file-size cap')
     const limit = Math.max(1, Math.min(TRANSCRIPT_MAX_LIMIT, Math.floor(options.limit ?? TRANSCRIPT_DEFAULT_LIMIT)))
     const cap = Math.max(1, Math.min(TRANSCRIPT_PAGE_CHARS_MAX, Math.floor(options.entryCap ?? TRANSCRIPT_ENTRY_TEXT_CAP)))
-    const shape = (text: string): string => clampEntry(text, cap, options.lines)
+    const shape: Shape = text => clampEntry(text, cap, options.lines)
     const fd = openSync(path, 'r')
     try {
       const scan = scanZstdFramesFromFd(fd, fileSize, maxRetainedFrames, maxScanFrames)
@@ -772,7 +778,7 @@ export function createSessionLogZstdFileWindowReader(
     if (fileSize > maxFileBytes) throw Error('session log exceeds the streaming file-size cap')
     const winBudget = Math.max(1, Math.min(outputCap, Math.floor(options.windowBytes ?? TRANSCRIPT_ZSTD_TAIL_WINDOW_BYTES)))
     const maxBudget = Math.max(winBudget, Math.min(outputCap, Math.floor(options.maxWindowBytes ?? TRANSCRIPT_ZSTD_TAIL_MAX_WINDOW_BYTES)))
-    const shape = (text: string): string => clampEntry(text, TRANSCRIPT_PAGE_CHARS_MAX, options.lines)
+    const shape: Shape = text => clampEntry(text, TRANSCRIPT_PAGE_CHARS_MAX, options.lines)
     const fd = openSync(path, 'r')
     try {
       const scan = scanZstdFramesFromFd(fd, fileSize, maxRetainedFrames, maxScanFrames)
@@ -865,10 +871,11 @@ function asWritten(text: string): string {
   return whole.slice(whole.lastIndexOf('\n', whole.search(/\S/)) + 1)
 }
 
-function clampEntry(text: string, cap = TRANSCRIPT_ENTRY_TEXT_CAP, lines?: TranscriptLines): string {
-  const whole = lines === 'keep' ? asWritten(text) : flatten(text)
-  return whole.length > cap ? cutAt(whole, cap) + '…' : whole
+function clampEntry(text: string, cap = TRANSCRIPT_ENTRY_TEXT_CAP, lines?: TranscriptLines): ReturnType<Shape> {
+  return within(lines === 'keep' ? asWritten(text) : flatten(text), cap)
 }
+
+export const within = (text: string, cap: number): ReturnType<Shape> => text.length > cap ? { text: cutAt(text, cap) + '…', cut: true } : { text }
 
 /** The first `cap` UTF-16 units, without leaving half of a surrogate pair at the end (#951 review N3). */
 function cutAt(text: string, cap: number): string {
@@ -882,7 +889,7 @@ function cutAt(text: string, cap: number): string {
  * assistant/message data.message.content[] segments of type "text" (reasoning
  * and tool calls are working detail, not transcript).
  */
-function collectEntries(logText: string, shape: (text: string) => string): TranscriptEntry[] {
+function collectEntries(logText: string, shape: Shape): TranscriptEntry[] {
   const entries: TranscriptEntry[] = []
   for (const line of logText.split('\n')) {
     const entry = parseEntryLine(line, shape)
@@ -895,7 +902,7 @@ function collectEntries(logText: string, shape: (text: string) => string): Trans
  * Extract the last `limit` human-visible turns from a decoded session log.
  */
 export function extractTranscript(logText: string, limit = TRANSCRIPT_DEFAULT_LIMIT): TranscriptEntry[] {
-  return collectEntries(logText, clampEntry).slice(-limit)
+  return collectEntries(logText, text => clampEntry(text)).slice(-limit)
 }
 
 /** All turns with whitespace flattened (kept with `lines`) and bounded to TRANSCRIPT_PAGE_CHARS_MAX (#990), so cached transcripts never retain multi-MB entries beyond what pageTranscript can emit. */
@@ -932,6 +939,6 @@ export function pageTranscript(entries: readonly TranscriptEntry[], page: { befo
   const stale = page.before !== undefined && page.before > total
   const to = page.before === undefined ? total : Math.min(Math.max(0, Math.floor(page.before)), total)
   const from = Math.max(0, to - limit)
-  const shown = entries.slice(from, to).map((entry, k) => ({ ...entry, text: entry.text.length > cap ? cutAt(entry.text, cap) + '…' : entry.text, i: from + k }))
+  const shown = entries.slice(from, to).map((entry, k) => ({ ...entry, ...within(entry.text, cap), i: from + k }))
   return { total, from, to, stale, entries: shown }
 }

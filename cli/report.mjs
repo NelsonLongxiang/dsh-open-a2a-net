@@ -92,6 +92,9 @@ function endOfLog(path, tells) {
   return found
 }
 
+/** The end of a log, with the way to it. One that is not there or cannot be read tells nothing, and its session is on the list all the same. */
+const endOf = (path, tells) => { try { return { path, ...endOfLog(path, tells) } } catch { return {} } }
+
 /** Where a session stands, in the words of the owner's list. */
 function stateOf(file, runs, stands = 'said') {
   if (!runs) return { state: 'stopped', why: 'exited' }
@@ -102,9 +105,9 @@ function stateOf(file, runs, stands = 'said') {
 }
 
 /** One row of the owner's list. */
-function rowOf(home, harness, sessionId, { name, state, path, log, tells, at = 0 }) {
+function rowOf(home, harness, sessionId, { name, state, log, tells, at = 0 }) {
   const id = `${harness}:${sessionId}`, last = Math.max(log.at ?? 0, Math.trunc(Number(at)) || 0)
-  const waiting = waitingOf(home, id).map(({ from, ...matter }) => ({ ...matter, seq: path === undefined || from === undefined ? undefined : wordsFrom(path, from, tells) }))
+  const waiting = waitingOf(home, id).map(({ from, ...matter }) => ({ ...matter, seq: log.path === undefined || from === undefined ? undefined : wordsFrom(log.path, from, tells) }))
   return {
     id, name: cut(name.trim() || sessionId, 200), harness, ...state,
     ...(waiting.length > 0 ? { waiting } : {}), ...(log.said !== undefined ? { said: log.said } : {}), ...(last > 0 ? { mtimeMs: last } : {}),
@@ -125,9 +128,9 @@ export function claudeCodeSessions(home) {
   const one = new Map()
   for (const file of files.sort((a, b) => Number(runs(a)) - Number(runs(b)) || (a.statusUpdatedAt ?? 0) - (b.statusUpdatedAt ?? 0))) one.set(file.sessionId, file)
   return [...one.values()].map(file => {
-    const path = claudeCodeLog(home, file.sessionId), log = path === undefined ? {} : endOfLog(path, claudeCodeTells)
+    const log = endOf(claudeCodeLog(home, file.sessionId), claudeCodeTells)
     return rowOf(home, 'claude-code', file.sessionId, {
-      name: String(file.name ?? basename(String(file.cwd ?? file.sessionId))), state: stateOf(file, runs(file), log.stands), path, log, tells: claudeCodeTells, at: file.statusUpdatedAt,
+      name: String(file.name ?? basename(String(file.cwd ?? file.sessionId))), state: stateOf(file, runs(file), log.stands), log, tells: claudeCodeTells, at: file.statusUpdatedAt,
     })
   })
 }
@@ -165,9 +168,9 @@ export function antigravitySessions(home) {
     else if (line.startsWith('n')) held.set(basename(line, '.lock'), pid)
   }
   return [...held].map(([id, by]) => {
-    const path = antigravityLog(home, id), log = path === undefined ? {} : endOfLog(path, antigravityTells), stands = log.stands === 'error' && Date.now() - log.at < TRIES_AGAIN_MS ? 'working' : log.stands ?? 'idle'
+    const log = endOf(antigravityLog(home, id), antigravityTells), stands = log.stands === 'error' && Date.now() - log.at < TRIES_AGAIN_MS ? 'working' : log.stands ?? 'idle'
     const state = stands === 'dialog' || stands === 'error' ? { state: 'stopped', why: stands } : { state: stands }
-    return rowOf(home, 'antigravity', id, { name: antigravityName(home, id, by), state, path, log, tells: antigravityTells })
+    return rowOf(home, 'antigravity', id, { name: antigravityName(home, id, by), state, log, tells: antigravityTells })
   })
 }
 

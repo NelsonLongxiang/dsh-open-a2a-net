@@ -12,6 +12,19 @@ export interface FollowupDeps {
   taint: (target: Agent, localFrom?: string) => void
   warn: (code: string) => void
 }
+/** What takes a message out of a session's queue: the host's own controller. It loads the session when it is not loaded. */
+export interface QueueController { updateQueue(request: { sessionId: Agent['id']; itemId: MessageId; action: { kind: 'remove' } }): Promise<unknown> }
+/** Take one out. @returns false when it is not there any more: the session has it. */
+export async function takeOutOfQueue(controller: QueueController | undefined, sessionId: string, messageId: string): Promise<boolean> {
+  if (typeof controller?.updateQueue !== 'function') throw Error('SessionController.updateQueue unavailable; queued cancellation refused')
+  try {
+    await controller.updateQueue({ sessionId: SessionId(sessionId), itemId: MessageId(messageId), action: { kind: 'remove' } })
+    return true
+  } catch (error) {
+    if ((error as { code?: unknown })?.code === 'session/queue-item-not-found') return false
+    throw error
+  }
+}
 export class FollowupDelivery {
   constructor(private readonly d: FollowupDeps) {}
   deliver(agent: Agent, text: string, sender?: string, localFrom?: string, taskId?: string, callerKey?: string, taskExpected=false, onMessageId?: (messageId: string) => void, oncePending=false): 'inserted'|void {
@@ -54,21 +67,14 @@ export class FollowupDelivery {
     if(taskId)try{if(this.d.ledger.deliveryFor(taskId)?.state==='reserved')this.d.ledger.updateDelivery(taskId,'enqueued')}catch{this.d.warn('FOLLOWUP_ACCEPTED_COMMIT_FAILED')}
   }
   /** Only called after the existing cancel authorization has identified the original task. */
-  async withdraw(taskId:string, controller: {updateQueue:(request:{sessionId:Agent['id'];itemId:MessageId;action:{kind:'remove'}})=>Promise<unknown>} | undefined, resolve:(id:string)=>Agent|undefined): Promise<'removed'|'claimed'|'legacy'> {
+  async withdraw(taskId:string, controller: QueueController | undefined, resolve:(id:string)=>Agent|undefined): Promise<'removed'|'claimed'|'legacy'> {
     const record=this.d.ledger.deliveryFor(taskId)
     if(!record)return 'legacy'
     if(record.state==='cancelled')return 'removed'
     if(record.state==='claimed')return 'claimed'
-    if(typeof controller?.updateQueue!=='function')throw Error('SessionController.updateQueue unavailable; queued cancellation refused')
-    try {
-      await controller.updateQueue({sessionId:SessionId(record.sessionId),itemId:MessageId(record.messageId),action:{kind:'remove'}})
-      this.d.ledger.updateDelivery(taskId,'cancelled')
-      return 'removed'
-    } catch(error) {
-      const code=(error as {code?:unknown})?.code
-      if(code==='session/queue-item-not-found') {this.d.ledger.updateDelivery(taskId,'claimed');return 'claimed'}
-      throw error
-    }
+    const removed=await takeOutOfQueue(controller,record.sessionId,record.messageId)
+    this.d.ledger.updateDelivery(taskId,removed?'cancelled':'claimed')
+    return removed?'removed':'claimed'
   }
   claimed(agent: Agent, messageId: string): void {
     // Called by the owned event boundary; failure must not exit the host.

@@ -127,7 +127,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 // inlining removes the cross-package resolution race surface entirely.
 type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue }
 import { MessageId } from '@deepseek-ai/dsh-llm'
-import { FollowupDelivery } from './followup-delivery.ts'
+import { FollowupDelivery, takeOutOfQueue } from './followup-delivery.ts'
 import { ParkedFollowups, resumeParkedFollowups } from './parked-followups.ts'
 
 // The a2a relay producer's own message-source kind: upstream 0.1.7 removed the
@@ -189,7 +189,7 @@ import type { StaffingExecutor } from './superagent/host/staffing.ts'
 import { TeamMcpTools } from './superagent/host/team-mcp-tools.ts'
 import { missingReceiptReturn, sameReceiptReturn } from './receipt-return-guard.ts'
 import { createProviderCacheUsageTracker, registerTeamRolePrompt, teamRoleResidentProbe, type TeamRolePromptResolver } from './superagent/host/team-role-prompt.ts'
-import { sessionEventAt, sessionEventCount, sessionEventsView, type IndexedEvents, type SessionEventSource } from './session-events.ts'
+import { sessionEventAt, sessionEventCount, sessionEventsView, stoppedByHand, type IndexedEvents, type SessionEventSource } from './session-events.ts'
 import { bringsDelegate, browserOwnerProof, configureOwnerDelegates, configureOwnerHost, configureOwnerRefusalAudit, delegateAlone, keepControlRefusal, keepDelegateUse, scopedOwnerControl } from './superagent/host/owner-proof.ts'
 import { OwnerRefusalAudit } from './superagent/host/owner-refusal-audit.ts'
 import { createOwnerDelegateVerifier } from './superagent/host/owner-delegate-verifier.ts'
@@ -247,6 +247,7 @@ import { NodeOps, ownPackageRoot } from './superagent/host/node-ops.ts'
 import {registerReceiptCapacityFace} from './faces/receipt-capacity.ts'
 import { cut, SidebarSends, type SidebarSend } from './sidebar-sends.ts'
 import { KeptWords, type KeptWord } from './kept-words.ts'
+import { keptKey, type QueueDeps } from './user-session-queue.ts'
 import { SessionFile } from './session-file.ts'
 import { PI_PLATFORM, piDeliverable, piSeatAdmission } from './superagent/platforms/pi.ts'
 import { cancelAgentTurn, memberTurnFrom, personMessageFrom, selectSessionModel, stageCardFiles } from './superagent/session-reads.ts'
@@ -2110,15 +2111,15 @@ export function apply(ctx: Context, bootConfig: Config): void {
    * What the host's own list says of its sessions: how one is named that was not loaded since the host started, and what is
    * queued in it. Read when a joined one is missing, and again for one that has been loaded since.
    */
-  type Stored = Omit<Asleep, 'since'> & { readonly queued?: unknown; readonly old?: boolean }
+  type Stored = Omit<Asleep, 'since'> & { readonly queued?: unknown; readonly steered?: unknown; readonly old?: boolean }
   const stored = new Map<string, Stored>()
   let storedAskedAt = 0
   const readStored = async (): ReturnType<typeof storedSessions> => {
     storedAskedAt = Date.now()
     const found = await storedSessions(ctx.get('sessionController'))
     for (const id of new Set([...found.keys(), ...joinedSessions.list()])) {
-      const { title, workspace, preset, queued } = found.get(id) ?? {}
-      stored.set(id, { name: shownTitle(title), workspace, preset: typeof preset === 'string' ? preset : undefined, queued })
+      const { title, workspace, preset, queued, steered } = found.get(id) ?? {}
+      stored.set(id, { name: shownTitle(title), workspace, preset: typeof preset === 'string' ? preset : undefined, queued, steered })
     }
     return found
   }
@@ -2542,7 +2543,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
       if (joinedSessions.has(String(agent.id))) droppedAt.set(String(agent.id), Date.now())
       // It may have been renamed while it was loaded: the host's list is read again, and until then says what it said last.
       const said = stored.get(String(agent.id))
-      if (said !== undefined) { stored.set(String(agent.id), { ...said, queued: undefined, old: true }); storedAskedAt = 0 }
+      if (said !== undefined) { stored.set(String(agent.id), { ...said, queued: undefined, steered: undefined, old: true }); storedAskedAt = 0 }
       nodeBinder.forget(String(agent.id))
       // Disposal unmounts the runtime node; the persisted intent stays for
       // the remount above (leave is the only intent remover).
@@ -3359,7 +3360,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
       return agent === undefined ? asleepOf(id)?.stopReason : lastTurnReason(sessionEventsOf(agent))
     },
     seatNotes: id => readSeatNotes(ctx.get('promptTemplates' as never), id),
-    memberTurn: id => { const agent = sessionNodes.get(id); return agent === undefined ? undefined : memberTurnFrom(id, sessionEventsOf(agent), ctx.get('jobs' as never), message => logger.warn(message)) },
+    memberTurn: id => { const agent = sessionNodes.get(id); return agent === undefined ? undefined : { ...memberTurnFrom(id, sessionEventsOf(agent), ctx.get('jobs' as never), message => logger.warn(message)), stopped: rests(id) } },
     teamSend: teamCanvasSend,
     // #888 D3: a file input must still be on the file channel when the owner decides.
     blobExists: sha256 => blobStore.list().some(grant => grant.sha256 === sha256),
@@ -3875,6 +3876,9 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     return {removed:false,steered:true,withdrawalResult}
   }
 
+  /** Whether somebody stopped a session, and nothing new was said to it since. */
+  function rests(id: string): boolean { return stoppedByHand(ctx.get('agents')?.get(SessionId(id))?.session as unknown as SessionEventSource | undefined) }
+
   function steerRelay(agent: Agent, text: string, sender?: string, localFrom?: string): void {
     // N4/gh#198: a relay steer carries content from outside this host — unless it is an in-process delivery from a clean local session (localFrom), whose taint the target then takes.
     if (localFrom === undefined || nodeTaint.of(localFrom) !== '') markLineage(agent, 'relay')
@@ -4046,7 +4050,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
   }
   const reconciliationInbox = new ReconciliationInbox({sender:config.team,rows:()=>taskLedger.list(),taint:agent=>markLineage(agent,'relay')})
   const idleReminders = new ReconciliationReminders({
-    ledger:taskLedger,agents:reminderAgents,
+    ledger:taskLedger,agents:reminderAgents,rests,
     resolve:row=>{
       const owes=exactReminderTarget(row),holder=activeDelegationHolder(row).sessionId
       // Who owes an answer stays loaded, but a restart loads nobody: it is woken, and told at the next look.
@@ -4286,6 +4290,31 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     return deliverRetainedReceipt(record)
   }
 
+  /**
+   * Answer for a session: what it ended with, or that its owner took the work back before it had it.
+   * v2 envelope projection: header stays byte-compatible for every legacy correlator; the machine JSON rides exactly one
+   * following line. #114 S5 binding: onBehalfOf names the session that did the work (the host is only its courier); authRef pins
+   * the inbound authorization record the delivery was born with — recorded for audit, judged by S4.
+   */
+  function answerFor(target: Agent, row: TaskRecord, to: string, summary: string, outcome: 'completed' | 'rejected'): void {
+    const receipt = formatReceipt(row.taskId, `${summary} (auto)`, {
+      outcome,
+      idempotencyKey: row.taskId,
+      onBehalfOf: sessionTeamOf(target),
+      ...(row.auth !== undefined ? { authRef: authorizationRef(row.auth) } : {}),
+    })
+    if (toPage(to, receipt, sessionTeamOf(target))) return
+    void deliverRetainedReceipt(reserveAuthoredReceipt(target, row, to, receipt, true)) // what the first throws is the caller's
+  }
+
+  /** Whoever gave a session this work hears that it will not do it: one that holds a call open for the answer by that call, one that is owed a receipt by a receipt. */
+  function notTakenUp(target: Agent, taskId: string): void {
+    const id = String(target.id), why = 'not taken up: the owner of this session took it back before the session had it'
+    for (const waiter of pendingFinals.get(id) ?? []) if (waiter.taskId === taskId) { removeFinalWaiter(id, waiter); waiter.rejected?.(why) }
+    const row = taskLedger.find(taskId), to = row?.auth?.receipt_target
+    if (row !== undefined && reconciliationDue(row) && to !== undefined && activeDelegationHolder(row).holder === sessionTeamOf(target)) answerFor(target, row, to, why, 'rejected')
+  }
+
   function armReceiptAutosend(target: Agent, taskId: string, callerTeam: string | undefined, deliveredText: string, steerFloor: number): void {
     if (!callerTeam || callerTeam === '') return
     // Never synthesize a receipt for a receipt: answering an envelope by mail
@@ -4318,24 +4347,8 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       // route the caller tracks on ITS node) has no local row — the final
       // waiter itself fires at most once per armed task, which is the dedup.
       const row = taskLedger.list().find(entry => entry.taskId === taskId)
-      if (row !== undefined && (row.status !== 'pending' || activeDelegationHolder(row).holder !== sessionTeamOf(target))) return
-      const summary = `${cut(collapseSummary(finalText, SUMMARY_CAP + 1), SUMMARY_CAP) || 'done'} (auto)`
-      // v2 envelope projection: header stays byte-compatible for every
-      // legacy correlator; the machine JSON rides exactly one following line.
-      // #114 S5 binding: onBehalfOf names the session that did the work (the
-      // host is only its courier); authRef pins the inbound authorization
-      // record the delivery was born with — recorded for audit, judged by S4.
-      const receipt = formatReceipt(taskId, summary, {
-        outcome: 'completed',
-        idempotencyKey: taskId,
-        onBehalfOf: sessionTeamOf(target),
-        ...(row?.auth !== undefined ? { authRef: authorizationRef(row.auth) } : {}),
-      })
-      if(row!==undefined) {
-        if(toPage(callerTeam,receipt,sessionTeamOf(target)))return
-        const retained=reserveAuthoredReceipt(target,row,callerTeam,receipt,true) // throws synchronously: the final waiter remains for a later idle
-        void deliverRetainedReceipt(retained)
-      }
+      if (row === undefined || row.status !== 'pending' || activeDelegationHolder(row).holder !== sessionTeamOf(target)) return
+      answerFor(target, row, callerTeam, cut(collapseSummary(finalText, SUMMARY_CAP + 1), SUMMARY_CAP) || 'done', 'completed') // throws synchronously: the final waiter remains for a later idle
     }, { taskId, steerFloor }, 'receipt')
   }
 
@@ -4425,7 +4438,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
    * @returns the agent's final reply, or the explicit failure.
    */
   function routeIntoAgentFor(agent: Agent, team: string, message: string, caller: string, taskId?: string, proofClause?: string, buildHeader?: (from: string) => string, localFrom?: string, onSteered?: (target: Agent, floor: number,acceptance?:'inserted'|void) => void, callerKey?: string): Promise<
-    { ok: true; reply: string; acceptance?:'inserted'; receiverBookkeeping?:'failed'; placeholder?: boolean; ownTurn?: true } | { ok: false; error: string; acceptance?:'unknown'; refusal?: CapacityRefusal }
+    { ok: true; reply: string; acceptance?:'inserted'; receiverBookkeeping?:'failed'; status?: string; placeholder?: boolean; ownTurn?: true } | { ok: false; error: string; acceptance?:'unknown'; refusal?: CapacityRefusal }
   > {
     // superagent v4: whatever address resolved to it (a canvas team, the node team), the router takes no A2A work.
     if (superagentTeams?.ofSession(String(agent.id)) !== undefined) {
@@ -4449,6 +4462,8 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
         const result={ok:true as const,reply:text,...(placeholder===true?{placeholder:true}:{}),...(ownTurn?{ownTurn:true as const}:{})}
         if(admissionFinished)resolve(result);else earlyReply=result
       }, taskId !== undefined && taskId !== '' ? { taskId, steerFloor: floorAtRegistration } : undefined)
+      // Not a failure: after one the work would be offered to whoever else can take it.
+      waiter.rejected = why => { resolve({ ok: true, reply: why, status: 'TASK_STATE_REJECTED' }) }
       // The header names the sender first: `caller` is the routing node's
       // own label (the session that issued the route), while `team` is this
       // request's target — showing the target as "remote team" hid the
@@ -5439,9 +5454,25 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       has: (id: string): boolean => { syncJoinedFromDisk(); return joinedSessions.has(id) },
       list: (): readonly string[] => { syncJoinedFromDisk(); return joinedSessions.list() },
     }
+    const waiting: Pick<QueueDeps, 'stored' | 'kept' | 'takeBack'> = {
+      stored: id => { const { queued, steered } = storedOf(id) ?? {}; return { nextTurn: queued, nextStep: steered } },
+      kept: id => kept.of(id),
+      takeBack: async (id, { key, text }) => {
+        if (kept.drop(id, word => keptKey(word) === key)) return true
+        await awaken(id)
+        const agent = deliverableNode(id), delivery = taskLedger.deliveryByMessage(id, key)?.taskId
+        if (agent === undefined) throw new Error('the session could not be loaded')
+        if (delivery === undefined) return takeOutOfQueue(ctx.get('sessionController'), id, key)
+        if (await withdrawQueuedTask(delivery) !== 'removed') return false
+        // Work that was handed on is delivered under an id of its own: its header names the task.
+        const taskId = STEER_HEADER.exec(text)?.[1] ?? delivery
+        unattended(logger, `a2a: the answer that ${taskId} was taken back`, () => { notTakenUp(agent, taskId) })
+        return true
+      },
+    }
     let machine: Machine | undefined
     unattended(logger, 'a2a: which machine this is', async () => { machine = await thisMachine() })
-    armedRelease = registerUserSessionFaces(webServer, { ctx, machineReports: new MachineReports(join(home, 'a2a', 'machine-reports.json')), machine: () => machine, transcriptCache, awaken, wake: wakeForHandover, memberAccept: { get: memberAcceptState, set: (id, accepting) => { memberAccept.set(id, accepting); for (const team of superagentTeams?.all() ?? []) team.pass() } }, releasePath: join(home, 'a2a', 'user-releases.json'), ownerDelegates, warn: message => logger.warn(message), controlRoute, readJsonBody, liveSessions: ownerFaceSeats, joinedSessions: ownerFaceJoined, archived: id => archivedSessionFilter()?.(id) === true, sessionLogRoots, scanSessionLogList, nameOf: agent => nodeMetadataOf(agent as Agent).name, teamOf: agent => sessionTeamOf(agent as Agent), asleepRow: id => { const asleep = asleepOf(id); return asleep?.since === undefined && !asleepNow(id) ? undefined : { name: asleep?.name, team: `${config.team}/${id8(id)}` } }, taint: id => markLineage(sessionNodes.get(id), 'relay'), ticketNotice: (id, text) => superagentTeams?.ofSession(id)?.proxyPromptNotice(id, text), prompted: (id, text) => { superagentTeams?.ofSession(id)?.notedProxyPrompt(id, text) }, roleOf: id => superagentTeams?.ofSession(id)?.roleOf(id) ?? (superagentTeams?.all().some(team => team.isObserver(id)) === true ? 'observer' : null) })
+    armedRelease = registerUserSessionFaces(webServer, { ctx, machineReports: new MachineReports(join(home, 'a2a', 'machine-reports.json')), machine: () => machine, transcriptCache, queue: waiting, awaken, wake: wakeForHandover, memberAccept: { get: memberAcceptState, set: (id, accepting) => { memberAccept.set(id, accepting); for (const team of superagentTeams?.all() ?? []) team.pass() } }, releasePath: join(home, 'a2a', 'user-releases.json'), ownerDelegates, warn: message => logger.warn(message), controlRoute, readJsonBody, liveSessions: ownerFaceSeats, joinedSessions: ownerFaceJoined, archived: id => archivedSessionFilter()?.(id) === true, sessionLogRoots, scanSessionLogList, nameOf: agent => nodeMetadataOf(agent as Agent).name, teamOf: agent => sessionTeamOf(agent as Agent), asleepRow: id => { const asleep = asleepOf(id); return asleep?.since === undefined && !asleepNow(id) ? undefined : { name: asleep?.name, team: `${config.team}/${id8(id)}` } }, taint: id => markLineage(sessionNodes.get(id), 'relay'), ticketNotice: (id, text) => superagentTeams?.ofSession(id)?.proxyPromptNotice(id, text), prompted: (id, text) => { superagentTeams?.ofSession(id)?.notedProxyPrompt(id, text) }, roleOf: id => superagentTeams?.ofSession(id)?.roleOf(id) ?? (superagentTeams?.all().some(team => team.isObserver(id)) === true ? 'observer' : null) })
     webBoundHost = peerDoor.report()?.host ?? (webServer as { host?: '127.0.0.1' | '0.0.0.0' }).host
     registerNetDoctorFaces(webServer, {
       ctx, controlRoute, verifyOriginClaim, peerKeyAdmits, keyPrecheck: peerKeyPrecheck, peerConfigured: configuredSeedCaller,
@@ -6856,6 +6887,20 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
     settleAndAnnounce(message, localSettler)
     const taskId = taskIdFromCaller ?? `direct-${Math.random().toString(16).slice(2, 10)}`
     const flight = beginRoute(team, 'local')
+    // N1 (review seat 7e4cf94a): dashed composite labels are NOT routable;
+    // accept only <zone>/<short-id> shapes so envelopes stop bouncing -32004.
+    // An explicit callback address (P2) wins over the caller-label
+    // derivation: it is the submitting session's own node team.
+    const callerTeam = callbackAddress !== undefined && callbackAddress !== ''
+      ? callbackAddress
+      : routableCallerLabel(callerSession) ? callerSession : undefined
+    /** #139: the caller's outbound row is born with this admission and the member that received it. */
+    const born = (receiver: string): void => {
+      if (taskIdFromCaller === undefined || handoffDeliveryId !== undefined) return
+      localBirths.delete(taskIdFromCaller)
+      localBirths.set(taskIdFromCaller, localBirthOf(team, callerSession, callerTeam, `${config.team}/${id8(receiver)}`, receiver))
+      while (localBirths.size > 1_024) localBirths.delete(localBirths.keys().next().value!)
+    }
     if (asyncMode) {
       // Delivery means the message is IN, not merely enqueued: a cold team
       // materializes first (the wake settles, or fails honestly), then the
@@ -6893,13 +6938,6 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
           recordActivity('out', team, callerSession ?? 'local', false)
           return { ok: false, error: superagentRouterRefusal(undefined, String(target.id)) ?? 'superagent team sessions take no A2A work', code: -32000 }
         }
-        // N1 (review seat 7e4cf94a): dashed composite labels are NOT routable;
-        // accept only <zone>/<short-id> shapes so envelopes stop bouncing -32004.
-        // An explicit callback address (P2) wins over the caller-label
-        // derivation: it is the submitting session's own node team.
-        const callerTeam = callbackAddress !== undefined && callbackAddress !== ''
-          ? callbackAddress
-          : routableCallerLabel(callerSession) ? callerSession : undefined
         const receiptHint = callerTeam === undefined ? '' : `\n\n(When done, route your outcome back with one call — a2a_route { team: "${callerTeam}", message: "[A2A receipt] task ${taskId} <one-line outcome>" }.)`
         // #114 S5: the consumption search starts at the pre-steer log length.
         const steerFloor = sessionEventCountOf(target)
@@ -6907,12 +6945,7 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
         const deliveryKey = handoffDeliveryId ?? taskId
         const acceptance=followupRelay(target, `[A2A direct] (task ${taskId}) 未验证（in-process） ${sanitizeFromClause(callerSession ?? session)} (routed to ${team}) sent:\n\n${message}${receiptHint}`, callerTeam, originAgentId, deliveryKey, undefined, handoffDeliveryId === undefined && parseReceipt(message)===null)
         if(acceptance!=='inserted')armReceiptAutosend(target, taskId, callerTeam, message, steerFloor)
-        // #139: the caller's outbound row is born with this admission and the member that received it.
-        if (taskIdFromCaller !== undefined && handoffDeliveryId === undefined) {
-          localBirths.delete(taskIdFromCaller)
-          localBirths.set(taskIdFromCaller, localBirthOf(team, callerSession, callerTeam, sessionTeamOf(target), String(target.id)))
-          while (localBirths.size > 1_024) localBirths.delete(localBirths.keys().next().value!)
-        }
+        born(String(target.id))
         endRoute(flight)
         recordActivity('out', team, 'local', true)
         return {
@@ -6958,6 +6991,9 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
       outcome = await Promise.race([wait, aborted, expired])
     } catch (error) {
       if (String(error).includes('reply-wait-timeout')) {
+        // From here on the answer is owed by a receipt, as when nobody waits for it: the row says to whom.
+        const receiver = wentInto(taskId)
+        if (receiver !== undefined) born(receiver)
         endRoute(flight)
         recordActivity('out', team, 'local', true)
         return {
@@ -7216,6 +7252,8 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
      * stand-in (flush timeout, dead session), NOT the session's product. */
     readonly purpose:'http'|'receipt'
     readonly answer: (text: string, placeholder?: boolean) => void
+    /** Set for one that holds a call open: ends it when the work is not taken up. */
+    rejected?: (why: string) => void
     readonly sinceEvents: number
     /** #114 S5: set ⇒ attributed by the consumption of this task's steer, not by {@link sinceEvents}. */
     readonly taskId?: string
