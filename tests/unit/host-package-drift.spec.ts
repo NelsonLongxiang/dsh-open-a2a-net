@@ -1,7 +1,8 @@
 // @vitest-environment node
 /**
- * #1442: Read-only detection of global `@deepseek-ai/dsh` host package version drift against the
- * running host process, preventing silent `bootstrap protocol mismatch` failures across `run_code`.
+ * #1442: Read-only detection of version drift at the running `@deepseek-ai/dsh` host's own launch
+ * location on disk, preventing silent `bootstrap protocol mismatch` failures across `run_code`
+ * without false-alarming when another version happens to be installed elsewhere on the machine.
  */
 import { describe, expect, it } from 'vitest'
 import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
@@ -37,7 +38,50 @@ function makeTranslator(dict: Record<A2aNetKey, string>) {
 }
 
 describe('#1442 host-package-drift read-only detection', () => {
-  it('detects in-place npm global overwrite and clears once disk aligns back to running version (strictly read-only)', () => {
+  it('returns ok when another version exists elsewhere on PATH, NPM_CONFIG_PREFIX, or PNPM_HOME', () => {
+    const base = mkdtempSync(join(tmpdir(), 'host-drift-elsewhere-'))
+    const runningDir = writePkg(join(base, 'running', 'node_modules', '@deepseek-ai', 'dsh'), HOST_PACKAGE, '0.3.0-rc.5')
+    mkdirSync(join(runningDir, 'lib'), { recursive: true })
+    const entry = join(runningDir, 'lib', 'bin.js')
+    writeFileSync(entry, '// running\n', 'utf8')
+
+    // Put an older global installation in NPM_CONFIG_PREFIX, PNPM_HOME, and PATH.
+    const npmPrefix = join(base, 'other-npm')
+    const otherNpmPkg = writePkg(join(npmPrefix, 'lib', 'node_modules', '@deepseek-ai', 'dsh'), HOST_PACKAGE, '0.2.2-rc.5')
+    mkdirSync(join(otherNpmPkg, 'lib'), { recursive: true })
+    writeFileSync(join(otherNpmPkg, 'lib', 'bin.js'), '// old\n', 'utf8')
+    const pathBinDir = join(base, 'other-bin')
+    mkdirSync(pathBinDir, { recursive: true })
+    symlinkSync(join(otherNpmPkg, 'lib', 'bin.js'), join(pathBinDir, 'dsh'))
+    const pnpmHome = join(base, 'other-pnpm')
+    writePkg(join(pnpmHome, 'global', '5', 'node_modules', '@deepseek-ai', 'dsh'), HOST_PACKAGE, '0.2.2-rc.5')
+
+    const snapshot = captureRunningHost({ argv1: entry })
+    expect(snapshot?.version).toBe('0.3.0-rc.5')
+
+    const prev = { PATH: process.env.PATH, NPM_CONFIG_PREFIX: process.env.NPM_CONFIG_PREFIX, PNPM_HOME: process.env.PNPM_HOME }
+    try {
+      process.env.PATH = pathBinDir
+      process.env.NPM_CONFIG_PREFIX = npmPrefix
+      process.env.PNPM_HOME = pnpmHome
+      const reading = checkHostPackageDrift(snapshot)
+      expect(reading).toMatchObject({
+        ok: true,
+        status: 'ok',
+        drift: false,
+        package: HOST_PACKAGE,
+        runningVersion: '0.3.0-rc.5',
+        diskVersion: '0.3.0-rc.5',
+      })
+      expect(reading.reinstallCommand).toBeUndefined()
+    } finally {
+      if (prev.PATH === undefined) delete process.env.PATH; else process.env.PATH = prev.PATH
+      if (prev.NPM_CONFIG_PREFIX === undefined) delete process.env.NPM_CONFIG_PREFIX; else process.env.NPM_CONFIG_PREFIX = prev.NPM_CONFIG_PREFIX
+      if (prev.PNPM_HOME === undefined) delete process.env.PNPM_HOME; else process.env.PNPM_HOME = prev.PNPM_HOME
+    }
+  })
+
+  it('detects in-place overwrite at the running host root and clears once disk aligns back (strictly read-only)', () => {
     const base = mkdtempSync(join(tmpdir(), 'host-drift-npm-'))
     const pkgDir = writePkg(join(base, 'lib', 'node_modules', '@deepseek-ai', 'dsh'), HOST_PACKAGE, '0.2.2-rc.5')
     const binFile = join(pkgDir, 'lib', 'bin.js')
@@ -47,8 +91,7 @@ describe('#1442 host-package-drift read-only detection', () => {
     const snapshot = captureRunningHost({ argv1: binFile })
     expect(snapshot).toMatchObject({ package: HOST_PACKAGE, version: '0.2.2-rc.5' })
 
-    const isolatedOpts = { execPath: join(base, 'bin', 'node'), platform: 'linux' as const, env: { PATH: '' }, homedir: base }
-    const aligned = checkHostPackageDrift(snapshot, isolatedOpts)
+    const aligned = checkHostPackageDrift(snapshot)
     expect(aligned).toMatchObject({
       ok: true,
       status: 'ok',
@@ -60,11 +103,11 @@ describe('#1442 host-package-drift read-only detection', () => {
     })
     expect(aligned.reinstallCommand).toBeUndefined()
 
-    // Simulate unpinned `npm install -g @deepseek-ai/dsh` overwriting the global directory in place.
+    // Simulate unpinned `npm install -g @deepseek-ai/dsh` overwriting the directory in place.
     const overwrittenJson = JSON.stringify({ name: HOST_PACKAGE, version: '0.3.0-rc.3' })
     writeFileSync(join(pkgDir, 'package.json'), overwrittenJson, 'utf8')
 
-    const drifted = checkHostPackageDrift(snapshot, isolatedOpts)
+    const drifted = checkHostPackageDrift(snapshot)
     expect(drifted).toMatchObject({
       ok: false,
       status: 'mismatch',
@@ -77,13 +120,17 @@ describe('#1442 host-package-drift read-only detection', () => {
     })
     // Strictly read-only: disk file was NOT modified.
     expect(readFileSync(join(pkgDir, 'package.json'), 'utf8')).toBe(overwrittenJson)
+    // Even without entryPath, in-place overwrite at running.root alone is detected.
+    expect(checkHostPackageDrift({ package: HOST_PACKAGE, version: '0.2.2-rc.5', root: pkgDir })).toMatchObject({
+      ok: false, status: 'mismatch', drift: true, diskVersion: '0.3.0-rc.3',
+    })
 
     // Operator manually reinstalls pinned version -> drift clears automatically.
     writeFileSync(join(pkgDir, 'package.json'), JSON.stringify({ name: HOST_PACKAGE, version: '0.2.2-rc.5' }), 'utf8')
-    expect(checkHostPackageDrift(snapshot, isolatedOpts)).toMatchObject({ ok: true, status: 'ok', drift: false })
+    expect(checkHostPackageDrift(snapshot)).toMatchObject({ ok: true, status: 'ok', drift: false })
   })
 
-  it('detects pnpm global symlink retargeting and recommends pnpm add -g', () => {
+  it('detects entrypoint symlink retargeting to another version and recommends pnpm add -g', () => {
     const base = mkdtempSync(join(tmpdir(), 'host-drift-pnpm-'))
     const pnpmHome = join(base, 'pnpm')
     const storeOld = writePkg(join(pnpmHome, 'global', '5', '.pnpm', '@deepseek-ai+dsh@0.2.2-rc.5', 'node_modules', '@deepseek-ai', 'dsh'), HOST_PACKAGE, '0.2.2-rc.5')
@@ -107,12 +154,7 @@ describe('#1442 host-package-drift read-only detection', () => {
     rmSync(linkPkg, { force: true })
     symlinkSync(storeNew, linkPkg)
 
-    const reading = checkHostPackageDrift(snapshot, {
-      execPath: join(base, 'bin', 'node'),
-      platform: 'linux',
-      env: { PATH: '', PNPM_HOME: pnpmHome },
-      homedir: base,
-    })
+    const reading = checkHostPackageDrift(snapshot)
     expect(reading).toMatchObject({
       ok: false,
       status: 'mismatch',
@@ -124,33 +166,38 @@ describe('#1442 host-package-drift read-only detection', () => {
     })
   })
 
-  it('detects global prefix drift even when running from @deepseek-ai/dsh-desktop-host bundle', () => {
+  it('compares a host that the desktop program brings along with that very copy', () => {
     const base = mkdtempSync(join(tmpdir(), 'host-drift-desktop-'))
     const desktopRoot = writePkg(join(base, 'runtime', 'node_modules', '@deepseek-ai', 'dsh-desktop-host'), '@deepseek-ai/dsh-desktop-host', '0.2.2-rc.5')
-    writePkg(join(base, 'runtime', 'node_modules', '@deepseek-ai', 'dsh'), HOST_PACKAGE, '0.2.2-rc.5')
+    const own = writePkg(join(base, 'runtime', 'node_modules', '@deepseek-ai', 'dsh'), HOST_PACKAGE, '0.2.2-rc.5')
     mkdirSync(join(desktopRoot, 'lib'), { recursive: true })
     const entry = join(desktopRoot, 'lib', 'index.js')
     writeFileSync(entry, '// desktop\n', 'utf8')
 
-    const npmPrefix = join(base, 'global-npm')
-    writePkg(join(npmPrefix, 'lib', 'node_modules', '@deepseek-ai', 'dsh'), HOST_PACKAGE, '0.3.0-rc.3')
-
     const snapshot = captureRunningHost({ argv1: entry })
-    expect(snapshot?.version).toBe('0.2.2-rc.5')
+    expect(checkHostPackageDrift(snapshot)).toMatchObject({ ok: true, runningVersion: '0.2.2-rc.5', diskVersion: '0.2.2-rc.5' })
+    writePkg(own, HOST_PACKAGE, '0.3.0-rc.3')
+    expect(checkHostPackageDrift(snapshot)).toMatchObject({ ok: false, status: 'mismatch', diskVersion: '0.3.0-rc.3' })
+  })
 
-    const reading = checkHostPackageDrift(snapshot, {
-      execPath: join(base, 'bin', 'node'),
-      platform: 'linux',
-      env: { PATH: '', NPM_CONFIG_PREFIX: npmPrefix },
-      homedir: base,
-    })
-    expect(reading).toMatchObject({
-      ok: false,
-      status: 'mismatch',
-      drift: true,
-      runningVersion: '0.2.2-rc.5',
-      diskVersion: '0.3.0-rc.3',
-      reinstallCommand: 'npm install -g @deepseek-ai/dsh@0.2.2-rc.5',
+  it('returns unavailable when the running host root is no longer readable on disk', () => {
+    const base = mkdtempSync(join(tmpdir(), 'host-drift-gone-'))
+    const pkgDir = writePkg(join(base, 'lib', 'node_modules', '@deepseek-ai', 'dsh'), HOST_PACKAGE, '0.3.0-rc.5')
+    mkdirSync(join(pkgDir, 'lib'), { recursive: true })
+    const binFile = join(pkgDir, 'lib', 'bin.js')
+    writeFileSync(binFile, '// entry\n', 'utf8')
+
+    const snapshot = captureRunningHost({ argv1: binFile })
+    expect(snapshot?.version).toBe('0.3.0-rc.5')
+
+    rmSync(pkgDir, { recursive: true, force: true })
+    expect(checkHostPackageDrift(snapshot)).toEqual({
+      ok: true,
+      status: 'unavailable',
+      drift: false,
+      package: HOST_PACKAGE,
+      runningVersion: '0.3.0-rc.5',
+      diskVersion: null,
     })
   })
 
@@ -227,6 +274,7 @@ describe('#1442 host-package-drift read-only detection', () => {
     expect(driftProblem).toBeDefined()
     expect(driftProblem?.reason).toBe('0.2.2-rc.5->0.3.0-rc.3')
     expect(driftProblem?.detail).toBe(hostPackageDriftDetail(reading))
+    expect(driftProblem?.detail).not.toContain('全局包')
     expect(driftProblem?.detail).toContain('0.2.2-rc.5')
     expect(driftProblem?.detail).toContain('0.3.0-rc.3')
     expect(driftProblem?.detail).toContain('npm install -g @deepseek-ai/dsh@0.2.2-rc.5')
@@ -252,6 +300,7 @@ describe('#1442 host-package-drift read-only detection', () => {
     const key = problemKey(driftProblem!)
     expect(key).toBe('host-package-version-mismatch:0.2.2-rc.5->0.3.0-rc.3')
     const text = problemText(driftProblem!)
+    expect(text).not.toContain('全局')
     expect(text).toContain('0.2.2-rc.5')
     expect(text).toContain('0.3.0-rc.3')
     expect(text).toContain('npm install -g @deepseek-ai/dsh@0.2.2-rc.5')
@@ -269,6 +318,8 @@ describe('#1442 host-package-drift read-only detection', () => {
     // TeamHealthBanner formats both zh-CN and en-US with both versions + reinstall command.
     const zhLine = healthLine({ ...driftProblem!, team: 'ops' }, makeTranslator(zh) as never)
     const enLine = healthLine({ ...driftProblem!, team: 'ops' }, makeTranslator(en) as never)
+    expect(zhLine).not.toContain('全局')
+    expect(enLine).not.toMatch(/\bGlobal\b/i)
     for (const line of [zhLine, enLine]) {
       expect(line).toContain('@deepseek-ai/dsh')
       expect(line).toContain('0.2.2-rc.5')

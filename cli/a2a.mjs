@@ -1697,6 +1697,8 @@ async function cmdUser() {
     const post = async (body) => replyOf(await homeFetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }))
     const started = await post({ action: 'start', name, days, ...(scope !== undefined ? { scope } : {}) })
     if (started.ok !== true || typeof started.id !== 'string' || typeof started.secret !== 'string') {
+      // A node of an older version names no action it does not know: this program knows whether it is a slip of the pen.
+      if (scope !== undefined && started.error === 'scope must be an array of supported owner actions' && (await import('../lib/superagent/host/owner-delegate-scope.js')).validOwnerScope(scope)) die(`[user] the host at ${homeKey()} is older than this program and does not know all of ${scope.join(', ')}: upgrade it first`)
       const n = nextLine('user', started)
       die(`[user] ${homeKey()} did not start a pairing: ${String(started.error ?? started.code ?? 'no answer')}${n !== '' ? n : `\n[user] next: verify ${homeKey()} is reachable and supports pairing, then retry 'a2a-net user pair --home ${homeKey()}'.`}`)
     }
@@ -2174,14 +2176,16 @@ async function stageUserDecisionFiles(base, target, filePaths, fileRefs) {
     }
     const line = out => `${String(out.count)} sessions of ${machine.name} (${machine.id}) are on the owner's list at ${homeKey()}${except}`
     if (every === undefined) { printOut(await report(), out => { console.log(`[user] ${line(out)}`) }); return }
-    const pause = () => new Promise(go => { setTimeout(go, every * 1000) })
+    const pause = (ms = every * 1000) => new Promise(go => { setTimeout(go, ms) })
     // When the owner opens one of these sessions, the page is read here and brought to the home. An older home does not ask.
     const bring = async () => {
       const asked = '/__dsh_a2a/user/sessions/asked'
       for (;;) {
+        const since = Date.now()
         const { ok, ask } = await userCall('GET', `${asked}?machine=${machine.id}&home=${home}`, undefined, homeKey(), AbortSignal.timeout(60_000), refused).catch(() => ({}))
         if (ok !== true) { await pause(); continue }
-        if (ask === undefined) continue
+        // A home answers when there is a question, or after a while without one. If it says at once that there is none, it is not asked again at that speed.
+        if (ask === undefined) { if (Date.now() - since < 1_000) await pause(1_000); continue }
         const { id, session, ...page } = ask
         const [harness, own] = String(session).split(':')
         // A session that has said nothing yet has no log.

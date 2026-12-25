@@ -1,23 +1,22 @@
 /**
  * #1442: Read-only detection of version drift between the running `@deepseek-ai/dsh` host process
- * and the global `@deepseek-ai/dsh` package on disk.
+ * and the `@deepseek-ai/dsh` package on disk at its own launch path.
  *
- * When a host is running e.g. `0.2.2-rc.5` and an unpinned global install overwrites the global
- * `@deepseek-ai/dsh` package on disk with `0.3.0-rc.3`, subsequent `run_code` workers launch the
- * newer on-disk bootstrap against the older in-memory PTC Host and fail with
- * `bootstrap protocol mismatch`.
+ * When a host is running e.g. `0.2.2-rc.5` and an install overwrites that launch directory or
+ * retargets its boot symlink to `0.3.0-rc.3`, subsequent `run_code` workers launch the newer
+ * on-disk bootstrap against the older in-memory PTC Host and fail with
+ * `bootstrap protocol mismatch`. Unrelated installations elsewhere on the machine are ignored.
  *
  * Strictly read-only: never installs, uninstalls, rewrites files, spawns package managers, or
  * restarts the host. Captures the running host version once at startup and compares it against
- * on-disk global installations on demand.
+ * its own launch location on disk on demand.
  * @module @nelsonlongxiang/dsh-open-a2a-net/superagent/host/host-package-drift
  */
 
-import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
-import { homedir as osHomedir } from 'node:os'
-import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path'
+import { existsSync, readFileSync, realpathSync } from 'node:fs'
+import { dirname, isAbsolute, join, resolve } from 'node:path'
 
-/** The global host package whose version must match the running host process. */
+/** The host package whose on-disk version at the launch path must match the running host process. */
 export const HOST_PACKAGE = '@deepseek-ai/dsh'
 
 /** The desktop host wrapper package that boots a bundled `@deepseek-ai/dsh` sibling. */
@@ -54,15 +53,6 @@ export interface HostPackageDriftReading {
 
 export interface CaptureRunningHostOptions {
   readonly argv1?: string | undefined
-}
-
-export interface CheckHostPackageDriftOptions {
-  readonly execPath?: string
-  readonly platform?: NodeJS.Platform
-  readonly env?: Readonly<Record<string, string | undefined>>
-  readonly homedir?: string
-  /** Optional extra global `node_modules` directories (for deterministic tests). */
-  readonly extraGlobalNodeModules?: readonly string[]
 }
 
 const isSafeVersion = (version: string): boolean => SAFE_HOST_VERSION.test(version) && !version.includes('..')
@@ -125,7 +115,7 @@ function findHostPackageUpward(startPath: string): { readonly root: string; read
   }
 }
 
-/** Infer whether a global installation directory is managed by pnpm or npm. */
+/** Infer whether an installation directory is managed by pnpm or npm. */
 export function detectHostPackageManager(pkgRoot: string): HostPackageManager {
   const normalized = pkgRoot.replace(/\\/g, '/').toLowerCase()
   if (
@@ -140,7 +130,7 @@ export function detectHostPackageManager(pkgRoot: string): HostPackageManager {
   return 'npm'
 }
 
-/** Build a version-pinned global reinstall command for the running host version, or undefined if unsafe. */
+/** Build a version-pinned reinstall command for the running host version, or undefined if unsafe. */
 export function hostReinstallCommand(runningVersion: string, packageManager: HostPackageManager): string | undefined {
   if (!isSafeVersion(runningVersion)) return undefined
   return packageManager === 'pnpm'
@@ -168,53 +158,9 @@ export function captureRunningHost(options: CaptureRunningHostOptions = {}): Run
   }
 }
 
-function pnpmGlobalNodeModulesDirs(env: Readonly<Record<string, string | undefined>>, home: string, platform: NodeJS.Platform): string[] {
-  const roots: string[] = []
-  const addPnpmRoot = (dir: string | undefined): void => {
-    if (typeof dir !== 'string' || dir.trim() === '') return
-    roots.push(join(dir, 'node_modules'))
-    const globalDir = join(dir, 'global')
-    try {
-      for (const entry of readdirSync(globalDir)) {
-        roots.push(join(globalDir, entry, 'node_modules'))
-      }
-    } catch { /* no pnpm global dir here */ }
-  }
-  addPnpmRoot(env.PNPM_HOME)
-  if (platform === 'darwin') addPnpmRoot(join(home, 'Library', 'pnpm'))
-  else if (platform === 'win32') addPnpmRoot(env.LOCALAPPDATA !== undefined ? join(env.LOCALAPPDATA, 'pnpm') : undefined)
-  else {
-    addPnpmRoot(env.XDG_DATA_HOME !== undefined ? join(env.XDG_DATA_HOME, 'pnpm') : join(home, '.local', 'share', 'pnpm'))
-  }
-  return roots
-}
-
-function dshBinsInPath(env: Readonly<Record<string, string | undefined>>, platform: NodeJS.Platform): string[] {
-  const rawPath = env.PATH ?? env.Path ?? ''
-  if (rawPath === '') return []
-  const names = platform === 'win32' ? ['dsh.cmd', 'dsh.ps1', 'dsh'] : ['dsh']
-  const found: string[] = []
-  for (const dir of rawPath.split(delimiter)) {
-    const trimmed = dir.trim()
-    if (trimmed === '') continue
-    for (const name of names) {
-      const candidate = join(trimmed, name)
-      try {
-        if (existsSync(candidate)) found.push(candidate)
-      } catch { /* skip unreadable PATH dir */ }
-    }
-  }
-  return found
-}
-
 function collectDiskInstallations(
   running: RunningHostSnapshot,
-  options: CheckHostPackageDriftOptions,
 ): Array<{ readonly root: string; readonly version: string; readonly sourcePath: string }> {
-  const platform = options.platform ?? process.platform
-  const execPath = options.execPath ?? process.execPath
-  const env = options.env ?? process.env
-  const home = options.homedir ?? osHomedir()
   const out: Array<{ readonly root: string; readonly version: string; readonly sourcePath: string }> = []
   const seen = new Set<string>()
 
@@ -226,56 +172,24 @@ function collectDiskInstallations(
     out.push({ root: pkg.root, version: pkg.version, sourcePath })
   }
 
-  // 1. In-place overwrite at the running host's own package root (exact npm -g overwrite case).
+  // 1. In-place overwrite at the running host's own package root.
   record(readHostPackageAt(running.root), running.root)
 
-  // 2. Symlink retargeting at the boot entrypoint (exact pnpm -g / bin symlink swap case).
+  // 2. Symlink retargeting at the boot entrypoint.
   if (running.entryPath !== undefined) {
     const resolved = safeRealpath(running.entryPath)
     if (resolved !== undefined) record(findHostPackageUpward(resolved), running.entryPath)
-  }
-
-  // 3. Global node_modules roots (extra test roots, Node's own prefix, NPM_CONFIG_PREFIX, PNPM_HOME).
-  const globalNodeModules: string[] = []
-  if (options.extraGlobalNodeModules !== undefined) globalNodeModules.push(...options.extraGlobalNodeModules)
-  if (execPath !== '') {
-    const binDir = dirname(execPath)
-    globalNodeModules.push(
-      platform === 'win32' ? join(binDir, 'node_modules') : resolve(binDir, '..', 'lib', 'node_modules'),
-    )
-  }
-  const npmPrefix = env.NPM_CONFIG_PREFIX ?? env.npm_config_prefix
-  if (typeof npmPrefix === 'string' && npmPrefix.trim() !== '') {
-    globalNodeModules.push(join(npmPrefix, 'lib', 'node_modules'), join(npmPrefix, 'node_modules'))
-  }
-  globalNodeModules.push(...pnpmGlobalNodeModulesDirs(env, home, platform))
-
-  for (const nm of globalNodeModules) {
-    const pkgDir = join(nm, '@deepseek-ai', 'dsh')
-    record(readHostPackageAt(pkgDir), pkgDir)
-  }
-
-  // 4. Active `dsh` executables on PATH (symlink or Windows shim sibling node_modules).
-  for (const binPath of dshBinsInPath(env, platform)) {
-    const resolved = safeRealpath(binPath)
-    if (resolved !== undefined) {
-      const fromBin = findHostPackageUpward(resolved)
-      if (fromBin !== undefined) record(fromBin, binPath)
-    }
-    const siblingDir = join(dirname(binPath), 'node_modules', '@deepseek-ai', 'dsh')
-    record(readHostPackageAt(siblingDir), siblingDir)
   }
 
   return out
 }
 
 /**
- * Compare the running host snapshot against global `@deepseek-ai/dsh` installations on disk.
+ * Compare the running host snapshot against the `@deepseek-ai/dsh` installation at its own launch path on disk.
  * Strictly read-only; never throws and never modifies disk state.
  */
 export function checkHostPackageDrift(
   running: RunningHostSnapshot | undefined,
-  options: CheckHostPackageDriftOptions = {},
 ): HostPackageDriftReading {
   if (running === undefined) {
     return {
@@ -288,7 +202,7 @@ export function checkHostPackageDrift(
     }
   }
   try {
-    const found = collectDiskInstallations(running, options)
+    const found = collectDiskInstallations(running)
     const mismatch = found.find(item => item.version !== running.version)
     if (mismatch !== undefined) {
       const packageManager = detectHostPackageManager(mismatch.sourcePath) === 'pnpm' || detectHostPackageManager(mismatch.root) === 'pnpm'
@@ -345,7 +259,7 @@ export function checkHostPackageDrift(
 
 /** Concise Chinese detail string shared by health() problems and health reminders. */
 export function hostPackageDriftDetail(reading: HostPackageDriftReading): string {
-  const parts = [`运行中 ${reading.runningVersion ?? '未知'}，磁盘全局包 ${reading.diskVersion ?? '未知'}`]
+  const parts = [`运行中 ${reading.runningVersion ?? '未知'}，启动位置磁盘版本 ${reading.diskVersion ?? '未知'}`]
   if (reading.reinstallCommand !== undefined) parts.push(`回装命令：${reading.reinstallCommand}`)
   return parts.join('；')
 }

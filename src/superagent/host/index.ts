@@ -8920,7 +8920,7 @@ export class SuperagentHost {
     if (wanted?.has('originClaim') === true && this.d.originClaimSources !== undefined) put('originClaim', () => this.d.originClaimSources!())
     // #64 step 2 pre-close: unified `originClaimUnboundWindow` hit counter, persisted zero-streak, and health reading.
     if (this.d.originClaimUnboundWindow !== undefined) put('originClaimUnboundWindow', () => this.d.originClaimUnboundWindow!())
-    // #1442: read-only check comparing the running `@deepseek-ai/dsh` host against the global package on disk.
+    // #1442: read-only check comparing the running `@deepseek-ai/dsh` host against the package on disk at its launch path.
     if (this.d.hostPackageDrift !== undefined) put('hostPackage', () => this.d.hostPackageDrift!())
     // #990: read-only session log size health reading (`statSync` metadata only).
     if (this.d.sessionLogHealth !== undefined) put('sessionLogs', () => this.d.sessionLogHealth!().reading)

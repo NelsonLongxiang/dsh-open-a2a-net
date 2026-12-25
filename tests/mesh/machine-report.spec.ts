@@ -332,17 +332,18 @@ it('a home of a release that has the list for reading only is named as what has 
   const tried = await run(home, ['user', 'report', '--home', base]); expect(tried, tried.out).toMatchObject({ code: 1, out: expect.stringMatching(new RegExp(`^the host at ${base} is older than this program .* upgrade it first\\n$`)) })
 })
 
-it('the program goes on when the home lets nobody in for a while or drops its line, and reads the sessions it tells of and no other file, whatever the home asks for', async () => {
+it('the program goes on when the home lets nobody in for a while, drops its line or says at once that it asks nothing, and reads the sessions it tells of and no other file, whatever the home asks for', async () => {
   const m = machine(), brought: unknown[] = [], questions = ['claude-code:../-work/other', 'claude-code:other', 'claude-code:new', 'claude-code:told', 'claude-code:told']
-  let shut = true, drops = true, refuses = false, printed = ''
+  let shut = true, dropped = 0, refuses = false, printed = ''; const nothing: number[] = []
   m.session('told', {}, [said(T0, 'told')]); writeFileSync(join(m.home, '.claude', 'sessions', 'new.json'), JSON.stringify({ pid: process.pid, sessionId: 'new', cwd: '/work', status: 'idle' })); writeFileSync(join(m.home, '.claude', 'projects', '-work', 'other.jsonl'), `${JSON.stringify(said(T0, 'not told'))}\n`)
   const home = createServer((req, res) => {
     let text = ''
     req.on('data', chunk => { text += String(chunk) }).on('end', () => {
       if (shut) { shut = false; res.writeHead(401).end(); return }
-      if (req.method === 'GET' && drops) { drops = false; req.socket.destroy(); return }
+      if (req.method === 'GET' && dropped === 0) { dropped = Date.now(); req.socket.destroy(); return }
       if (req.method === 'GET' && questions.length === 0) return
       res.setHeader('Content-Type', 'application/json')
+      if (req.method === 'GET' && nothing.length < 3) { nothing.push(Date.now()); res.end('{"ok":true}'); return }
       if (req.method === 'POST' && req.url!.endsWith('/asked')) { brought.push(JSON.parse(text)); refuses = questions.length === 0 && brought.length === 5; if (refuses) { res.writeHead(413).end('{"error":"payload too large"}'); return } }
       res.end(JSON.stringify({ ok: true, count: 1, ...(req.method === 'GET' ? { ask: { id: `q${String(questions.length)}`, session: questions.shift(), limit: 5, chars: 100 } } : {}) }))
     })
@@ -354,7 +355,7 @@ it('the program goes on when the home lets nobody in for a while or drops its li
   open.push(async () => { program.kill(); await ended; home.closeAllConnections(); home.close() })
   await vi.waitFor(() => { expect(printed).toMatch(/ not reported: .* answered 401 /) }, 10_000)
   await vi.waitFor(() => { expect(brought, printed).toHaveLength(6) }, 30_000)
-  expect(printed).toMatch(/\n\S+ .* reports to .* every 10 s\n/)
+  expect(printed).toMatch(/\n\S+ .* reports to .* every 10 s\n/); expect(nothing[0]! - dropped).toBeGreaterThan(9_900); expect(nothing[2]! - nothing[0]!).toBeGreaterThan(1_900)
   const told = { events: [expect.objectContaining({ type: 'assistant/message' })] }
   // One that has said nothing yet has no log. A page the home does not take is followed by the word that there is none, for the owner waits.
   expect(brought).toEqual([{ ask: 'q5' }, { ask: 'q4' }, { ask: 'q3', page: { events: [] } }, { ask: 'q2', page: told }, { ask: 'q1', page: told }, { ask: 'q1' }])

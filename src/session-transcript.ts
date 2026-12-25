@@ -123,13 +123,14 @@ function readExactFromFd(fd: number, target: Buffer, length: number, position: n
 
 /**
  * Walk concatenated zstd frame headers directly over an open fd without loading block payloads into RAM (#990).
- * Retains at most the newest `maxRetained` complete frame ranges in a bounded ring buffer.
+ * Retains at most the newest `maxRetained` complete frame ranges in a bounded ring buffer. `from`: where a frame begins.
  */
 export function scanZstdFramesFromFd(
   fd: number,
   fileSize: number,
   maxRetained = TRANSCRIPT_ZSTD_TAIL_MAX_FRAMES,
   maxScan = Number.POSITIVE_INFINITY,
+  from = 0,
 ): ZstdFdScanResult {
   const retainedCap = Math.max(1, Math.floor(maxRetained))
   const scanCap = Number.isFinite(maxScan) ? Math.max(1, Math.floor(maxScan)) : Number.POSITIVE_INFINITY
@@ -138,7 +139,7 @@ export function scanZstdFramesFromFd(
   let framesScanned = 0
   let droppedFrames = 0
   let headerBytesRead = 0
-  let offset = 0
+  let offset = from
   // Most frames of a session log are about a kilobyte long: one read brings the headers of several.
   const held = Buffer.allocUnsafe(8 * 1024)
   let heldFrom = 0, heldBytes = 0, at = 0

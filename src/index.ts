@@ -1712,8 +1712,12 @@ export function apply(ctx: Context, bootConfig: Config): void {
    *   `sessionNodes` unchanged (for corrupt files, `joinedSessions.isCorrupt()` stays true
    *   and `pruneCanvasMemberships()` holds).
    */
+  // Within one run of code the file is read once: the owner's list asks this again for each session, several times over.
+  let joinedAsOnDisk: JoinedReloadResult | undefined
   const syncJoinedFromDisk = (): JoinedReloadResult => {
-    const status = joinedSessions.reload()
+    if (joinedAsOnDisk !== undefined) return joinedAsOnDisk
+    queueMicrotask(() => { joinedAsOnDisk = undefined })
+    const status = joinedAsOnDisk = joinedSessions.reload()
     if (status === 'valid') {
       for (const mountedId of [...sessionNodes.keys()]) {
         if (!joinedSessions.has(mountedId)) {

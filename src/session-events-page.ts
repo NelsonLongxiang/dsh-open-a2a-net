@@ -142,19 +142,44 @@ export function* plainLinesBack(path: string, before?: number): Generator<{ text
   } finally { closeSync(file) }
 }
 
+/** Where the pieces of the logs asked for last begin and the last one ends, and the bytes before that end. */
+const walked = new Map<string, { readonly cuts: number[]; readonly last: Buffer }>()
+const WALKED_MOST = 8
+
+/**
+ * Where the pieces of a packed log begin, and at the end of the row where the last whole one ends. A page is asked for
+ * again every few seconds, and a log is only ever written on to: what was walked through before is not walked through
+ * again, unless the bytes there are not what they were (the log was made anew, or cut).
+ */
+function piecesOf(path: string, file: number, size: number): readonly number[] {
+  const before = (end: number): Buffer => {
+    const bytes = Buffer.alloc(Math.min(32, end))
+    return bytes.subarray(0, readSync(file, bytes, 0, bytes.length, end - bytes.length))
+  }
+  const known = walked.get(path), end = known?.cuts.at(-1)
+  let cuts = known !== undefined && end !== undefined && before(end).equals(known.last) ? known.cuts : []
+  const { frames } = scanZstdFramesFromFd(file, size, FRAMES_MOST, undefined, cuts.at(-1))
+  if (frames[0] !== undefined && frames[0].start !== cuts.at(-1)) cuts = [frames[0].start]
+  for (const frame of frames) cuts.push(frame.end)
+  walked.delete(path)
+  if (cuts.length > 0) walked.set(path, { cuts, last: before(cuts.at(-1)!) })
+  if (walked.size > WALKED_MOST) for (const [oldest] of walked) { walked.delete(oldest); break }
+  return cuts
+}
+
 /** The host's log is a row of packed pieces, each of whole lines. The one to begin with is looked for by the places in it. */
 function* packedLinesBack(path: string, before?: number): Generator<{ text: string; at: number }> {
   const file = openSync(path, 'r')
   try {
     const { size } = fstatSync(file)
     if (size > TRANSCRIPT_MAX_STREAMING_TAIL_BYTES) throw Object.assign(new Error('session log exceeds the size cap'), { code: 'too-large' })
-    const { frames } = scanZstdFramesFromFd(file, size, FRAMES_MOST)
+    const cuts = piecesOf(path, file, size)
     const linesOf = (index: number): string[] => {
-      const { start, end } = frames[index]!, packed = Buffer.allocUnsafe(end - start)
+      const start = cuts[index]!, packed = Buffer.allocUnsafe(cuts[index + 1]! - start)
       readSync(file, packed, 0, packed.length, start)
       return zstdDecompressSync(packed, { maxOutputLength: TRANSCRIPT_MAX_DECOMPRESSED_BYTES }).toString('utf8').split('\n')
     }
-    let last = frames.length - 1
+    let last = cuts.length - 2
     if (before !== undefined) {
       // The last piece that begins before the place asked for.
       for (let low = 0; low < last;) {
