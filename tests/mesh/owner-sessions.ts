@@ -23,7 +23,9 @@ export function busy(id: string) {
     queueOf(target).splice(start, removedCount, ...inserted); events.push({ type: 'agent/inbox/spliced', time: 1000 + events.length, data: { target, start, ...(removedCount > 0 ? { removedCount } : {}), inserted } })
   }
   const put = (target: Queue, message: Words): void => { splice(target, queueOf(target).length, 0, message) }
-  const agent = { id, status: 'running', inbox, session: { events, header: { cwd: '/work' } }, followup: (message: Words) => { put('next-turn', message) }, steer: (message: Words) => { put('next-step', message) }, inject: (message: Words) => { put('next-step', message) } }
+  // What a node gives a session goes into the session's own scope.
+  const adds = () => () => {}, ctx = { get: () => ({ section: adds, context: adds, variable: adds, register: adds }) }
+  const agent = { id, status: 'running', ctx, inbox, session: { events, header: { cwd: '/work' } }, followup: (message: Words) => { put('next-turn', message) }, steer: (message: Words) => { put('next-step', message) }, inject: (message: Words) => { put('next-step', message) }, send: (message: Words, target: Queue) => { put(target, message) } }
   const remove = (itemId: string): boolean => (['next-turn', 'next-step'] as const).some(target => { const at = queueOf(target).findIndex(message => message.id === itemId); if (at >= 0) splice(target, at, 1); return at >= 0 })
   return { agent, splice, put, remove, heard: () => [...inbox.nextStep, ...inbox.nextTurn].map(({ content }) => content[0]!.text) }
 }
@@ -35,7 +37,8 @@ export async function host({ home = tmpHome(), stored, ...more }: { home?: strin
   open.push(node)
   const agents = node.agents as unknown as { roots(): unknown[]; get(id: string): unknown }, all = new Map([[ASKS, asks], [HAS, has]]), live = new Map<string, unknown>([[ASKS, asks.agent], ...(stored === undefined ? [[HAS, has.agent] as const] : [])])
   agents.roots = () => [...live.values()]; agents.get = id => live.get(String(id))
-  const load = (): void => { live.set(HAS, has.agent); node.ctx.emit('agent/created', { agent: has.agent } as never) }
+  // One that is loaded is not loaded anew; one that is not comes as another object.
+  const load = (): void => { if (live.get(HAS) === has.agent) return; has.agent = new Proxy(has.agent, {}); live.set(HAS, has.agent); node.ctx.emit('agent/created', { agent: has.agent } as never) }
   const unload = (): void => { live.delete(HAS); node.ctx.emit('agent/disposed', { agent: has.agent } as never) }
   for (const agent of live.values()) node.ctx.emit('agent/created', { agent } as never)
   /** What the host itself offers: a session's queue, loading one, and the list of those it has stored. */

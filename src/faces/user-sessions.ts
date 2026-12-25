@@ -18,9 +18,10 @@ import { ANSWER_BODY_MAX_BYTES, MachineAsks } from '../machine-asks.ts'
 import { OwnerReleases, releaseFile, RELEASE_POLL_MS } from '../user-session-release.ts'
 import { bindOwnerCancel, stopOwnerSession } from '../user-session-stop.ts'
 import { ownerQueue, takeOwnerWordsBack, wordsFor, type QueueDeps } from '../user-session-queue.ts'
+import type { SessionResets } from '../user-session-reset.ts'
 import type { OwnerDelegates } from '../superagent/host/owner-delegate.ts'
 import { isTranscriptBufferCapError, TRANSCRIPT_DEFAULT_LIMIT, TRANSCRIPT_ENTRY_TEXT_CAP, TRANSCRIPT_MAX_LIMIT, TRANSCRIPT_PAGE_CHARS_MAX } from '../session-transcript.ts'
-import { listUserSessions, newOwnerAuditRequestId, OWNER_PROMPT_BODY_MAX_BYTES, OWNER_REQUEST_ID, OWNER_REQUEST_ID_HEADER, PromptIdempotency, ownerLiveSeat, ownerSeatState, goalCommand, prepareOwnerPrompt, type HostCommands, type PromptAgent, type SeatRole } from '../user-sessions.ts'
+import { listUserSessions, newOwnerAuditRequestId, OWNER_PROMPT_BODY_MAX_BYTES, OWNER_REQUEST_ID, OWNER_REQUEST_ID_HEADER, PromptIdempotency, ownerSeat, ownerLiveSeat, ownerSeatState, goalCommand, prepareOwnerPrompt, type HostCommands, type PromptAgent, type SeatRole } from '../user-sessions.ts'
 import { registerFace } from './route-policy.ts'
 import { readMachineReport, REPORT_BODY_MAX_BYTES, REPORTED_ID_SHAPE, reporterOf, SAID_MAX, type MachineReports, type ReportedSession } from '../machine-reports.ts'
 import type { Machine } from '../machine.ts'
@@ -60,6 +61,8 @@ export interface UserSessionFaceDeps {
   readonly warn?: (message: string) => void
   /** The words that wait for a session. */
   readonly queue?: Pick<QueueDeps, 'stored' | 'kept' | 'takeBack'>
+  /** Emptying a session in place. */
+  readonly resets?: SessionResets
   /** What other machines tell of their sessions. */
   readonly machineReports?: MachineReports
   /** The machine this host runs on, once it is known. */
@@ -133,13 +136,25 @@ export function userSessionRefusalNext(code: string): string {
     case 'key':
       return 'pass the key of one of the items of GET /__dsh_a2a/user/session/queue?id=<id>'
     case 'ticket':
-      return 'say on the team page what becomes of the ticket; what is said to its member goes along with it'
+      return 'say on the team page what becomes of the ticket, or under the request what to do with it; what is said to the member of a ticket goes along with the ticket'
     case 'taken':
       return 'read GET /__dsh_a2a/user/session/queue?id=<id> for what still waits; POST /__dsh_a2a/user/session/stop ends the turn under way'
     case 'no-queue-api':
       return 'look at the session in the DSH host UI; this host does not show its plugins what waits for a session'
     case 'withdraw-failed':
       return 'read GET /__dsh_a2a/user/session/queue?id=<id> to see whether the words still wait, then retry with a fresh request_id'
+    case 'queue':
+      return 'pass queue: "keep" or "drop" in the POST /__dsh_a2a/user/session/reset JSON body, or leave it out when nothing waits'
+    case 'queued':
+      return 'read GET /__dsh_a2a/user/session/queue?id=<id> for what waits, then send the reset again with queue: "keep" or "drop"'
+    case 'resetting':
+      return 'read GET /__dsh_a2a/user/session/reset?id=<id>: last says how far it is'
+    case 'unfinished':
+      return 'end the earlier reset with the reset plugin in the DSH host UI (it lists what it did not finish), then look again'
+    case 'not-resettable':
+      return 'this session is not reset here: error has the reason'
+    case 'no-reset-plugin':
+      return 'install or upgrade the plugin dsh-session-inplace-reset on this host; until then start a new session in the DSH host UI'
     case 'then':
       return 'pass then: "steer", "queue", or "trigger" when arming a release'
     case 'expires':
@@ -171,7 +186,7 @@ export function userSessionRefusalNext(code: string): string {
     case 'request-id-conflict':
       return 'generate a fresh request_id for new payload content (or resend the identical request to replay)'
     case 'busy':
-      return 'wait for the session to become idle (check GET /__dsh_a2a/user/session/state?id=<id>) or use mode "steer"/"queue"'
+      return 'wait for the session to become idle (check GET /__dsh_a2a/user/session/state?id=<id>) or end its turn with POST /__dsh_a2a/user/session/stop; a prompt may go in meanwhile with mode "steer"/"queue"'
     case 'no-idle-signal':
       return 'check GET /__dsh_a2a/user/session/state?id=<id> or use mode "steer"/"queue" instead of "trigger"'
     case 'state-unavailable':
@@ -608,11 +623,14 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
   if (queue !== undefined) d.ctx.effect(() => registerFace(webServer, {
     kind: 'exact',
     path: '/__dsh_a2a/user/session/queue',
-    handler: d.controlRoute((req, res) => {
+    // A reset under way holds in its hands what waits: both see how it is after that.
+    handler: d.controlRoute(async (req, res) => {
       if (req.method !== 'GET' && req.method !== 'POST') { sendJson(res, 405, { ok: false, code: 'method', error: 'GET or POST only' }); return }
       const proof = prove(req, res); if (proof === undefined) return
       if (req.method === 'GET') {
-        const id = new URL(req.url ?? '/', 'http://x').searchParams.get('id') ?? '', { items, ...found } = ownerQueue(queue, id)
+        const id = new URL(req.url ?? '/', 'http://x').searchParams.get('id') ?? ''
+        await d.resets?.over(id)
+        const { items, ...found } = ownerQueue(queue, id)
         if (items !== undefined && !proof.commit({ action: 'queue', target: id, entries: items.length })) { auditRefused(res); return }
         answer(res, proof, 'queue', id, found, newOwnerAuditRequestId(), items !== undefined)
         return
@@ -621,6 +639,7 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
       d.readJsonBody(req, res, async body => {
         read()
         const { id, key, action, request_id } = body as Record<string, unknown>, asked = resolveRequestIdForAction(request_id, req.headers[OWNER_REQUEST_ID_HEADER])
+        await d.resets?.over(String(id))
         let begun = false
         const done = !asked.ok ? { status: 400, response: { ok: false, code: 'request-id', error: 'request_id must be 1 to 64 of letters, digits, . _ : -' } }
           : action !== 'withdraw' ? { status: 400, response: { ok: false, code: 'action', error: 'use withdraw' } }
@@ -629,6 +648,42 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
       })
     }),
   }), 'a2a: user session queue route')
+
+  const { resets } = d, begun = new PromptIdempotency()
+  if (resets !== undefined) d.ctx.effect(() => registerFace(webServer, {
+    kind: 'exact',
+    path: '/__dsh_a2a/user/session/reset',
+    handler: d.controlRoute((req, res) => {
+      if (req.method !== 'GET' && req.method !== 'POST') { sendJson(res, 405, { ok: false, code: 'method', error: 'GET or POST only' }); return }
+      const proof = prove(req, res); if (proof === undefined) return
+      if (req.method === 'GET') {
+        const id = new URL(req.url ?? '/', 'http://x').searchParams.get('id'), seat = ownerSeat(hostDeps, id)
+        if (!seat.ok) { answer(res, proof, 'reset-look', id, { status: seat.status, response: { ok: false, code: seat.code, error: seat.error } }, newOwnerAuditRequestId(), false); return }
+        if (!proof.commit({ action: 'reset-look', target: seat.id })) { auditRefused(res); return }
+        return resets.look(seat.id).then(look => { sendJson(res, 200, { ok: true, id: seat.id, ...look, ...(look.code !== undefined ? { next: userSessionRefusalNext(look.code) } : {}) }) })
+      }
+      const read = unlessRead(req, res, proof, 'reset')
+      d.readJsonBody(req, res, body => {
+        read()
+        const { id, queue: words, request_id } = body as Record<string, unknown>, asked = resolveRequestIdForAction(request_id, req.headers[OWNER_REQUEST_ID_HEADER]), seat = ownerSeat(hostDeps, id)
+        const done = !asked.ok ? { status: 400, response: { ok: false, code: 'request-id', error: 'request_id must be 1 to 64 of letters, digits, . _ : -' } }
+          : !seat.ok ? { status: seat.status, response: { ok: false, code: seat.code, error: seat.error } }
+            : words !== undefined && words !== 'keep' && words !== 'drop' ? { status: 400, response: { ok: false, code: 'queue', error: 'queue must be keep or drop' } }
+              : beginReset(resets, seat.id, words, asked, proof)
+        answer(res, proof, 'reset', id, done, asked.auditRequestId, false)
+      })
+    }),
+  }), 'a2a: user session reset route')
+  /** Begin a reset, once for a request_id. */
+  const beginReset = (from: SessionResets, id: string, words: 'keep' | 'drop' | undefined, asked: { readonly clientRequestId?: string | undefined; readonly auditRequestId: string }, proof: DeferredOwnerProof): { readonly status: number; readonly response: Record<string, unknown> } => {
+    const use = JSON.stringify([id, words, proof.delegate?.id, proof.onBehalfOf?.id, proof.onBehalfOf?.name]), before = asked.clientRequestId === undefined ? undefined : begun.lookup(asked.clientRequestId)
+    if (before !== undefined) return before.key === use ? { status: 202, response: { ...before.response, replayed: true } } : { status: 409, response: { ok: false, code: 'request-id-conflict', error: 'this request_id was used for another reset' } }
+    const reset = from.begin(id, words, operation => proof.commit({ action: 'reset', target: id, request_id: asked.auditRequestId, operation, ...(words !== undefined ? { queue: words } : {}), phase: 'accepted', outcome: 'started' }))
+    if ('status' in reset) return { status: reset.status, response: { ok: false, code: reset.code, error: reset.error } }
+    const response = { ok: true, id, operation: reset.operation }
+    if (asked.clientRequestId !== undefined) begun.register(asked.clientRequestId, use, response)
+    return { status: 202, response }
+  }
 
   d.ctx.effect(() => registerFace(webServer, {
     kind: 'exact',

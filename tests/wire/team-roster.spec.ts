@@ -28,6 +28,10 @@ class FakeAgentsService extends Service {
     throw new Error('no initiator in this fiber')
   }
 
+  get(id: string): Agent | undefined {
+    return this.agent?.id === id ? this.agent : undefined
+  }
+
   roots(): Agent[] {
     return this.agent === undefined ? [] : [this.agent]
   }

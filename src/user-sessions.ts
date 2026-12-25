@@ -241,16 +241,21 @@ export interface PreparedOwnerPrompt {
 export type OwnerPromptOutcome = { readonly ok: true; readonly response: Record<string, unknown> } | UserRefusal
 export interface ReplayedOwnerPrompt { readonly ok: true; readonly replay: Record<string, unknown> }
 
-/** Validate the target for owner operations that require a live, joined seat. */
-export function ownerLiveSeat(deps: Pick<UserSessionsDeps, 'live' | 'joined' | 'archived'>, id: unknown): { ok: true; id: string } | UserRefusal {
+/** Validate the target for owner operations on a joined seat, loaded or not. */
+export function ownerSeat(deps: Pick<UserSessionsDeps, 'live' | 'joined' | 'archived'>, id: unknown): { ok: true; id: string } | UserRefusal {
   if (typeof id !== 'string' || !SESSION_ID_SHAPE.test(id)) return refuse(400, 'id', 'id must be a session id (session-…)')
   const live = deps.live(id)
   const joined = deps.joined(id)
   if (!live && !joined) return refuse(404, 'unknown-session', 'no such session on this host')
   if (deps.archived(id)) return refuse(409, 'archived', 'the session is archived: it takes no turns until it is restored from the workspace archive')
   if (live && !joined) return refuse(409, 'not-joined', 'the session is running but has not joined the network; a prompt goes only to joined sessions')
-  if (!live) return refuse(409, 'not-live', 'the session is joined but not running')
   return { ok: true, id }
+}
+
+/** Validate the target for owner operations that require a live, joined seat. */
+export function ownerLiveSeat(deps: Pick<UserSessionsDeps, 'live' | 'joined' | 'archived'>, id: unknown): { ok: true; id: string } | UserRefusal {
+  const seat = ownerSeat(deps, id)
+  return seat.ok && !deps.live(seat.id) ? refuse(409, 'not-live', 'the session is joined but not running') : seat
 }
 
 const sha256 = (text: string): string => createHash('sha256').update(text, 'utf8').digest('hex')

@@ -171,8 +171,8 @@ import { registerBuilderIssueTools, registerBuilderTools, type InventoryInput } 
 import { hostDiffWiring } from './superagent/host/builder-diff-state.ts'
 import { BuilderRegistry } from './superagent/host/builder-registry.ts'; import { BLUEPRINT_REVIEW_TTL_MS, BuilderRequestStore, buildBlueprintView, delegateRequestIdFrom } from './superagent/host/builder-requests.ts'; import { BlueprintCardLedger, BlueprintCards } from './superagent/host/blueprint-card.ts'
 import { formatBlueprintCardState } from './superagent/host/blueprint-audit.ts'; import { readSeatStatus, lastTurnReason, seatQueuesOf } from './user-sessions.ts'
-import { collectMemberSessionResetReading, createCachedMemberSessionResetReader, INPLACE_RESET_PACKAGE, INPLACE_RESET_SERVICE, MEMBER_SESSION_RESET_SWEEP_INTERVAL_MS, MemberSessionResetRunner } from './superagent/host/member-session-reset.ts'
-import { collectIdleUnloadMembers, deliverToMember, dropSessionsRead, IDLE_UNLOAD_RELEASE_TIMEOUT_MS, IDLE_UNLOAD_RESUME_TIMEOUT_MS, IDLE_UNLOAD_SETTLE_MS, IDLE_UNLOAD_SWEEP_INTERVAL_MS,
+import { collectMemberSessionResetReading, createCachedMemberSessionResetReader, INPLACE_RESET_PACKAGE, probeInplaceResetCapability, readInstalledPackageVersion, INPLACE_RESET_SERVICE, MEMBER_SESSION_RESET_SWEEP_INTERVAL_MS, MemberSessionResetRunner } from './superagent/host/member-session-reset.ts'
+import { collectIdleUnloadMembers, deliverToMember, dropSessionsRead, within, IDLE_UNLOAD_RELEASE_TIMEOUT_MS, IDLE_UNLOAD_RESUME_TIMEOUT_MS, IDLE_UNLOAD_SETTLE_MS, IDLE_UNLOAD_SWEEP_INTERVAL_MS,
   releaseMemberRuntime, resumeReleasedMember, idleUnloadEnabled, releaseIdleRuntime, runIdleUnloadSweep, storedSessions, OPEN_IN_PAGE_MS, type Asleep, type SessionTitle } from './superagent/host/member-idle-unload.ts'
 import { symbols as cordisSymbols } from '@deepseek-ai/cordis'
 import { logFile } from './log-file.ts'
@@ -247,7 +247,8 @@ import { NodeOps, ownPackageRoot } from './superagent/host/node-ops.ts'
 import {registerReceiptCapacityFace} from './faces/receipt-capacity.ts'
 import { cut, SidebarSends, type SidebarSend } from './sidebar-sends.ts'
 import { KeptWords, type KeptWord } from './kept-words.ts'
-import { keptKey, type QueueDeps } from './user-session-queue.ts'
+import { keptKey, wordsFor, type QueueDeps, type QueuedWords } from './user-session-queue.ts'
+import { SessionResets, type ResetAgent, type ResetGoals, type ResetPlugin, type SessionReset } from './user-session-reset.ts'
 import { SessionFile } from './session-file.ts'
 import { PI_PLATFORM, piDeliverable, piSeatAdmission } from './superagent/platforms/pi.ts'
 import { cancelAgentTurn, memberTurnFrom, personMessageFrom, selectSessionModel, stageCardFiles } from './superagent/session-reads.ts'
@@ -818,8 +819,20 @@ export function apply(ctx: Context, bootConfig: Config): void {
   const onScheduleResolve = ctx.on.bind(ctx) as (name: 'schedule/resolve-agent', handler: (id: string, next: () => Promise<Agent>) => Promise<Agent>) => unknown
   onScheduleResolve('schedule/resolve-agent', async (id, next) => {
     if (memberAcceptState(String(id)) === false) throw Error(MEMBER_ACCEPT_REFUSAL)
+    // A reminder that comes due while its session is being reset goes to it afterwards; as long as nothing may be said to the session it stays due.
+    await resets?.over(String(id))
+    if (resets?.shut(String(id)) === true) await materializeOnce(String(id))
     return await next()
   })
+  /** The owner's resets of sessions. */
+  let resets: SessionResets | undefined
+  // A session whose schedules stay as they are may be reset: the plugin that does it takes every schedule for an obstacle.
+  type Activity = { readonly kind: string; readonly items: ReadonlyArray<{ readonly label?: string }> }
+  const onSessionActivity = ctx.on.bind(ctx) as (name: 'workspace/session-activity', handler: (of: { readonly sessionId: string }, next: () => Promise<readonly Activity[]>) => Promise<readonly Activity[]>, options: { readonly prepend: true }) => unknown
+  onSessionActivity('workspace/session-activity', async ({ sessionId }, next) => {
+    const all = await next()
+    return resets?.asks(String(sessionId)) === true ? all.filter(({ kind }) => kind !== 'schedule') : all
+  }, { prepend: true })
   // #1442: freeze the running `@deepseek-ai/dsh` host version once at boot; every status/health read compares it read-only against disk.
   const runningHostSnapshot = captureRunningHost()
   const readHostPackageDrift = () => checkHostPackageDrift(runningHostSnapshot)
@@ -1499,7 +1512,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     return reached + asleep.length
   } })
   nodeTasks.schedule(ctx)
-  const nodeBinder = createNodeBinder({ store: nodeStore, bindings: nodeBindings, logger, joined: id => joinedSessions.has(id), joinedList: () => joinedSessions.list(), archived: id => archivedSessionFilter()?.(id) === true, live: id => unloading.has(id) ? undefined : liveRoots.get(id), tasksText: node => nodeTasks.render(node), pendingReminders: node => nodeTasks.takePending(node).map(settledReminder), selfUpdate: { store: nodeStore, queue: nodeReviews, taint: nodeTaint, events: agent => sessionEventsOf(agent as Agent), localSession: id => liveRoots.has(id) || joinedSessions.has(id), journal: actionJournal, sessionChain: (agent, session) => sessionJournalChainOf(agent, session) } })
+  const nodeBinder = createNodeBinder({ store: nodeStore, bindings: nodeBindings, logger, joined: id => joinedSessions.has(id), joinedList: () => joinedSessions.list(), archived: id => archivedSessionFilter()?.(id) === true, live: id => away(id) ? undefined : liveRoots.get(id), tasksText: node => nodeTasks.render(node), pendingReminders: (node, id) => { const owed = nodeTasks.takePending(node).map(settledReminder); if (!away(id)) return owed; for (const text of owed) kept.keep(id, reminderMessage(node, text)); return [] }, selfUpdate: { store: nodeStore, queue: nodeReviews, taint: nodeTaint, events: agent => sessionEventsOf(agent as Agent), localSession: id => liveRoots.has(id) || joinedSessions.has(id), journal: actionJournal, sessionChain: (agent, session) => sessionJournalChainOf(agent, session) } })
   // No boot reconcile: a joined.json that failed to parse reads as empty, and ending every binding on that
   // reading would destroy them (the 3081 lesson). A stale row is harmless — mount checks joined itself.
   ctx.effect(() => joinedSessions.onChange(() => { nodeBinder.reconcile() }), 'a2a: node bindings follow join')
@@ -1609,8 +1622,9 @@ export function apply(ctx: Context, bootConfig: Config): void {
     readHeapStats: readWakeHeapStats,
     readLogSizeBytes: sessionLogSizeBytes,
     startMaterialize: id => {
-      const live = liveRoots.get(id)
-      return live === undefined ? materialize(id) : Promise.resolve(live)
+      const load = (): Promise<Agent> | undefined => { const live = liveRoots.get(id); return live === undefined ? materialize(id) : Promise.resolve(live) }
+      // One that a reset left so that nothing is said to it is made whole first, and hears what was kept for it.
+      return resets?.shut(id) === true ? resets.whole(id).then(load).then(agent => { if (agent === undefined) throw new Error('the host has no way to load a session now'); sayKept(id); return agent }) : load()
     },
     canStartQueued: id => archivedSessionFilter()?.(id) !== true,
     giveBack: share => giveBack(share),
@@ -2090,7 +2104,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     const found = [...sessionNodes.values()].find(agent => agentId8(agent) === suffix && isArchived?.(String(agent.id)) !== true)
     // #1488: a session whose runtime is being unloaded is handed to nobody: the route takes the cold
     // path, which waits for the unload and takes the runtime loaded after it.
-    return found !== undefined && unloading.has(String(found.id)) ? undefined : found
+    return found !== undefined && away(String(found.id)) ? undefined : found
   }
 
   /**
@@ -2098,8 +2112,16 @@ export function apply(ctx: Context, bootConfig: Config): void {
    * for them: the host still answers with the disposing agent and drops its inbox.
    */
   const unloading = new Set<string>()
+  /** Whether a session is out of reach although the host may have it loaded: it is just being unloaded, or a reset left it so that nothing is said to it. What comes for it is kept, or waits for its wake. */
+  const away = (id: string): boolean => unloading.has(id) || resets?.shut(id) === true
+  /** Where the plugin that resets a session in place is installed: its version stands there. */
+  const memberResetPackagePaths = (): readonly string[] => {
+    const rawProfile = (() => { try { return (ctx.get('profileContext' as never) as { name?: unknown } | undefined)?.name } catch { return undefined } })()
+    const profileName = typeof rawProfile === 'string' && /^[A-Za-z0-9._-]+$/.test(rawProfile) ? rawProfile : 'default'
+    return [join(resolveDshHome(), 'profiles', profileName, 'node_modules', ...INPLACE_RESET_PACKAGE.split('/'), 'package.json')]
+  }
   /** Whether a route to the session loads it first; one being unloaded counts, as its wake waits for that. */
-  const notLoaded = (id: string): boolean => !liveRoots.has(id) || unloading.has(id)
+  const notLoaded = (id: string): boolean => !liveRoots.has(id) || away(id)
   /**
    * #1488: sessions this host unloaded for being idle and nothing has loaded since. Loading one again clears the mark.
    *
@@ -2162,7 +2184,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
    * unloading, and just as well one it has not loaded since it started, if this host can load it: it has a way to, the
    * session still has its log, and the wake guard lets it.
    */
-  const asleepNow = (id: string): boolean => (idleReleased.has(id) || unloading.has(id)
+  const asleepNow = (id: string): boolean => (idleReleased.has(id) || away(id)
     || (joinedSessions.has(id) && !liveRoots.has(id) && canLoad() && sessionLogSizeBytes(id) !== undefined && wakeCoordinator.lastingRefusal(id) === undefined)) && archivedSessionFilter()?.(id) !== true
   const sleepers = (): string[] => joinedSessions.list().filter(asleepNow)
   /** Whose queue may hold a message with no turn to take it: every loaded session, and one that has not been loaded since the host went down. */
@@ -2195,7 +2217,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     // #1488: while the runtime is being unloaded the registry still answers with the disposing
     // agent, whose inbox is dropped — it may not be handed anything. `undefined` sends every caller
     // down its own cold path, which waits on the held slot and takes the resumed runtime instead.
-    if (unloading.has(id)) return undefined
+    if (away(id)) return undefined
     // #1408: a joined seat that is running without its node takes the handover too.
     if (!sessionNodes.has(id) && liveRoots.has(id)) syncJoinedLiveRoots(id)
     return archivedSessionFilter()?.(id) === true ? undefined : sessionNodes.get(id)
@@ -2522,9 +2544,90 @@ export function apply(ctx: Context, bootConfig: Config): void {
     idleReleased.delete(id)
     if (joinedSessions.has(id)) mountSessionNode(agent)
     nodeBinder.mount(agent)
-    const wake = wakeCoordinator.arrived(id, agent)
+    // A wake for one that nothing may be said to yet has to make it whole first.
+    const wake = resets?.shut(id) === true ? undefined : wakeCoordinator.arrived(id, agent)
     if (wake !== undefined) early.add(wake)
   }
+
+  /** Take these words out of where they wait for a session; `loaded` gives it as it has them in its queue. @returns false when they do not wait any more. */
+  const takeOut = async (id: string, { key, text }: QueuedWords, loaded: () => Promise<Agent | undefined>): Promise<boolean> => {
+    if (kept.drop(id, word => keptKey(word) === key)) return true
+    const agent = await loaded(), delivery = taskLedger.deliveryByMessage(id, key)?.taskId
+    if (agent === undefined) throw new Error('the session could not be loaded')
+    if (delivery === undefined) return takeOutOfQueue(ctx.get('sessionController'), id, key)
+    if (await withdrawQueuedTask(delivery) !== 'removed') return false
+    // Work that was handed on is delivered under an id of its own: its header names the task.
+    const taskId = STEER_HEADER.exec(text)?.[1] ?? delivery
+    unattended(logger, `a2a: the answer that ${taskId} was taken back`, () => { notTakenUp(agent, taskId) })
+    return true
+  }
+  const waiting: Pick<QueueDeps, 'stored' | 'kept' | 'takeBack'> = {
+    stored: id => { const { queued, steered } = storedOf(id) ?? {}; return { nextTurn: queued, nextStep: steered } },
+    kept: id => kept.of(id),
+    takeBack: (id, words) => takeOut(id, words, async () => { await awaken(id); return deliverableNode(id) }),
+  }
+  /** The sessions the host is at taking out of memory at a reset's word. */
+  const leaving = new WeakSet<Agent>()
+  const loadAnew = async (id: string): Promise<Agent> => { await resets?.whole(id); return await resumeReleasedMember(wakeFace(), SessionId(id), IDLE_UNLOAD_RESUME_TIMEOUT_MS) }
+  resets = new SessionResets({
+    plugin: () => {
+      const service = ctx.get(INPLACE_RESET_SERVICE as never) as unknown, found = probeInplaceResetCapability({ service, packageVersion: readInstalledPackageVersion(memberResetPackagePaths()) })
+      return found.available ? service as ResetPlugin : `this host has no plugin for resets that can be used (${found.reason}; ${found.minVersion} or later)`
+    },
+    agent: id => ctx.get('agents')?.get(SessionId(id)) as unknown as ResetAgent | undefined,
+    moving: id => wakeCoordinator.hasInFlight(id),
+    mayNotLoad: id => { const admission = wakeCoordinator.check(id); return admission.allow ? undefined : admission.detail },
+    activity: async id => await (ctx.waterfall.bind(ctx) as unknown as (name: 'workspace/session-activity', of: { readonly sessionId: string }, last: () => Promise<readonly Activity[]>) => Promise<readonly Activity[]>)('workspace/session-activity', { sessionId: id }, async () => []),
+    projections: async id => {
+      const read = await (ctx.get('sessionQuery') as unknown as { observeSession(id: string): Promise<{ readonly projections: { readonly values: Readonly<Record<string, unknown>> } } & SessionEventSource & Disposable> }).observeSession(id)
+      try { const { goal, modelSelection, inbox, permissions, plan } = read.projections.values; return { goal, modelSelection, inbox, permissions, plan, stopped: stoppedByHand(read, resets?.restsSince(id)) } } finally { read[Symbol.dispose]() }
+    },
+    goals: () => ctx.get('goals' as never) as ResetGoals | undefined,
+    hasModel: async choice => await (ctx.get('llm') as unknown as { resolveCallConfig(choice: unknown): Promise<unknown> }).resolveCallConfig(choice),
+    may: permission => (ctx.get('permissionPresets' as never) as unknown as { readonly names: readonly string[] } | undefined)?.names.includes(permission) === true,
+    permit: ({ session }, permission) => {
+      const presets = ctx.get('permissionPresets' as never) as unknown as { set(session: unknown, name: string): void; current(session: unknown): string }
+      presets.set(session, permission)
+      if (presets.current(session) !== permission) throw new Error('the host kept another one')
+    },
+    // The plan mode belongs to the session's preset: only its command is there for everybody.
+    plan: async agent => {
+      const commands = ctx.get('commands' as never) as { execute(agent: unknown, line: string, attachments: readonly never[], signal: AbortSignal): Promise<{ readonly result: { readonly kind: string; readonly text?: string } } | undefined> } | undefined
+      const ran = await commands?.execute(agent, '/plan', [], new AbortController().signal)
+      if (ran?.result.kind !== 'success') throw new Error(ran?.result.text ?? 'the session has no plan mode now')
+    },
+    // As when a session is unloaded: whoever wants it awake waits, and what is said to it is kept (#1488).
+    alone: async (id, work) => {
+      let over = false
+      try {
+        await wakeCoordinator.holdDuring(id, async () => {
+          unloading.add(id)
+          try { await work() } finally { unloading.delete(id) }
+          return over = true
+        }, async () => await loadAnew(id))
+      } catch (error) { if (!over) throw error } // else whoever waited for the session hears by itself that it could not be loaded
+      finally { sayKept(id) }
+    },
+    load: async id => await loadAnew(id) as unknown as ResetAgent,
+    letGo: async id => {
+      const agent = ctx.get('agents')?.get(SessionId(id))
+      if (agent === undefined) return true
+      // The host may be at it for longer than anybody waits: it is not asked once more meanwhile, nor waited for again.
+      if (!leaving.has(agent)) {
+        leaving.add(agent)
+        // When something goes wrong with it the host has often taken it off its lists before.
+        await within(releaseIdleRuntime(ctx, cordisSymbols, id).catch((error: unknown) => { logger.warn(`a2a: taking a session that a reset had built out of memory: ${String(error)}`) }).finally(() => { leaving.delete(agent) }), IDLE_UNLOAD_RELEASE_TIMEOUT_MS)
+      }
+      return ctx.get('agents')?.get(agent.id) !== agent
+    },
+    // Work that waited is answered for by what the session says after it read it: that is looked for from the new beginning.
+    emptied: id => { for (const entry of pendingFinals.get(id) ?? []) Object.assign(entry, { sinceEvents: 0, scannedTo: 0, consumedAt: undefined }) },
+    waiting: id => wordsFor({ ...waiting, agent: deliverableNode }, id)?.length ?? 0,
+    takeBack: (id, words) => takeOut(id, words, async () => ctx.get('agents')?.get(SessionId(id)) ?? await loadAnew(id)),
+    kept, say: (agent, word) => { sayWord(agent as unknown as Agent, word) },
+    last: new SessionFile<SessionReset>({ path: join(home, 'a2a', 'session-resets.json'), what: 'the resets of sessions', warn: message => { logger.warn(message) } }),
+    warn: message => { logger.warn(message) },
+  })
 
   /** For the first two minutes a session that is not loaded is not a problem: the host may still be putting itself together. */
   const bootStartedAt = Date.now()
@@ -2647,11 +2750,6 @@ export function apply(ctx: Context, bootConfig: Config): void {
         })
     }
     // #990 Slice 1/2: opt-in member session reset candidate reader (30s cache) + Slice 2 execution runner (both default off).
-    const memberResetPackagePaths = (): readonly string[] => {
-      const rawProfile = (() => { try { return (ctx.get('profileContext' as never) as { name?: unknown } | undefined)?.name } catch { return undefined } })()
-      const profileName = typeof rawProfile === 'string' && /^[A-Za-z0-9._-]+$/.test(rawProfile) ? rawProfile : 'default'
-      return [join(resolveDshHome(), 'profiles', profileName, 'node_modules', ...INPLACE_RESET_PACKAGE.split('/'), 'package.json')]
-    }
     const memberResetLiveSessionOf = (id: string): unknown => sessionNodes.get(id) ?? (() => { try { return ctx.get('agents')?.get(SessionId(id)) } catch { return undefined } })()
     let memberResetCacheVersion = 0
     const memberSessionResetRunner = new MemberSessionResetRunner({
@@ -2756,7 +2854,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
             // The list of stored sessions may be older than the session is.
             forget: memberId => { sessionNodes.delete(memberId); liveRoots.delete(memberId); idleReleased.set(memberId, { since: Date.now(), ...shown }); coldRowsCache?.ids.add(memberId) },
             releaseIdleRuntime: memberId => releaseIdleRuntime(ctx, cordisSymbols, memberId),
-            resume: memberId => resumeReleasedMember(wakeFace(), SessionId(memberId), IDLE_UNLOAD_RESUME_TIMEOUT_MS),
+            resume: loadAnew,
             log: message => logger.info('a2a: %s', message),
           }, id)
           stopReading()
@@ -3060,7 +3158,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
   }
   /**
    * Resolve the live agent for inbound steering: the initiator when
-   * recoverable, else the first root.
+   * recoverable, else the first root that can be told something.
    * @returns the agent, or undefined when no agent is live.
    */
   function liveAgent(): Agent | undefined {
@@ -3069,8 +3167,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     try {
       return agents.requireInitiator()
     } catch {
-      const roots = liveRootAgents(agents)
-      return roots.length > 0 ? roots[0] : undefined
+      return liveRootAgents(agents).find(root => !away(String(root.id)))
     }
   }
 
@@ -3141,7 +3238,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
   const wakeForHandover = createHandoverWake({
     joined: id => { syncJoinedFromDisk(); return joinedSessions.has(id) },
     archived: id => archivedSessionFilter()?.(id) === true,
-    live: id => liveRoots.has(id),
+    live: id => liveRoots.has(id) && (unloading.has(id) || resets?.shut(id) !== true),
     materialize: materializeOnce,
     woken: id => { logger.info(`a2a: seat ${id8(id)} woke for a team handover`) },
     warn: message => { logger.warn(message) },
@@ -3161,12 +3258,14 @@ export function apply(ctx: Context, bootConfig: Config): void {
       wakeForHandover,
     }, id, text)
   }
+  /** Say to a session what was kept for it. */
+  const sayWord = (agent: Agent, word: KeptWord): void => { if (typeof word === 'string') followupDelivery.deliver(agent, word, config.team, undefined, undefined, undefined, true); else agent.followup(word) }
   sayKept = id => {
     if (!kept.has(id)) return
     const agent = deliverableNode(id)
     if (agent === undefined) { wakeForHandover(id); return }
     for (const word of kept.take(id)) {
-      try { if (typeof word === 'string') deliverToSession(id, word); else agent.followup(word) } catch (error) { logger.warn(`a2a: what ${id8(id)} was told while it slept was lost: ${String(error)}`) }
+      try { sayWord(agent, word) } catch (error) { logger.warn(`a2a: what ${id8(id)} was told while it slept was lost: ${String(error)}`) }
     }
   }
   for (const id of kept.sessions()) if (liveRoots.has(id)) sayKept(id)
@@ -3631,7 +3730,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
       withdraw: card => { superagentTeams!.get(undefined)?.withdrawBlueprintCard(card) },
       log: message => { logger.warn('a2a: blueprint card: %s', message) },
     }, new BlueprintCardLedger(join(home, 'a2a', 'blueprint-cards.json')))
-    whenWebServerSettled(webServer => registerBuilderFace(webServer, { ctx, controlRoute, readJsonBody: readJsonBody as never, inventory: builderInventory, roster: () => builderRegistry.roster({ loaded: [...liveRoots.keys(), ...sleepers()].map(id => ({ id, preset: sessionPresetOf(id) })), builderPreset: BUILDER_PRESET, onTeam: id => superagentTeams!.ofSession(id) !== undefined, now: new Date().toISOString() }).map(row => ({ ...row, joined: joinedSessions.has(row.id) })), requests: { store: builderRequests, isBuilder: id => (liveRoots.has(id) || asleepNow(id)) && isBuilderSession(id), awaken, deliver: (id, message) => { const agent = unloading.has(id) ? undefined : liveRoots.get(id); if (agent === undefined) return { ok: false, status: 409, code: 'not-live', error: 'builder session is not loaded' }; try { agent.followup(message); return { ok: true } } catch (error) { return { ok: false, status: 500, code: 'deliver-failed', error: error instanceof Error ? error.message : String(error) } } }, eventsOf: id => { const agent = liveRoots.get(id); return agent === undefined ? [] : sessionEventsOf(agent) }, statusOf: id => { const agent = liveRoots.get(id); if (agent === undefined) return 'offline'; return readSeatStatus(agent) === 'running' ? 'running' : 'idle' } }, blueprints: { getEntry: id => staffing?.get(id), listEntries: () => staffing?.list() ?? [], hostIdentity: () => ({ id: `${config.team}@${ownCanvasFingerprint}` }), ...combinedBuilderDiff, ruleRevision: (teamId, scope) => superagentTeams!.get(teamId === 'primary' ? '' : teamId)?.ruleChanges.revision(scope as never), 
+    whenWebServerSettled(webServer => registerBuilderFace(webServer, { ctx, controlRoute, readJsonBody: readJsonBody as never, inventory: builderInventory, roster: () => builderRegistry.roster({ loaded: [...new Set([...liveRoots.keys(), ...sleepers()])].map(id => ({ id, preset: sessionPresetOf(id) })), builderPreset: BUILDER_PRESET, onTeam: id => superagentTeams!.ofSession(id) !== undefined, now: new Date().toISOString() }).map(row => ({ ...row, joined: joinedSessions.has(row.id) })), requests: { store: builderRequests, isBuilder: id => (liveRoots.has(id) || asleepNow(id)) && isBuilderSession(id), awaken, deliver: (id, message) => { const agent = liveRoots.get(id); if (agent === undefined) return { ok: false, status: 409, code: 'not-live', error: 'builder session is not loaded' }; try { agent.followup(message); return { ok: true } } catch (error) { return { ok: false, status: 500, code: 'deliver-failed', error: error instanceof Error ? error.message : String(error) } } }, eventsOf: id => { const agent = liveRoots.get(id); return agent === undefined ? [] : sessionEventsOf(agent) }, statusOf: id => { const agent = away(id) ? undefined : liveRoots.get(id); if (agent === undefined) return 'offline'; return readSeatStatus(agent) === 'running' ? 'running' : 'idle' } }, blueprints: { getEntry: id => staffing?.get(id), listEntries: () => staffing?.list() ?? [], hostIdentity: () => ({ id: `${config.team}@${ownCanvasFingerprint}` }), ...combinedBuilderDiff, ruleRevision: (teamId, scope) => superagentTeams!.get(teamId === 'primary' ? '' : teamId)?.ruleChanges.revision(scope as never), 
 withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: 'unavailable', error: 'staffing executor is not ready' } : staffing.withdrawByOwner(id, reason), raiseCard: id => blueprintCards?.raise(id) ?? { ok: false as const, code: 'unavailable', error: 'blueprint cards are not ready on this host' }, cardOf: id => { const row = blueprintCards?.ledger.get(id); return row === undefined ? undefined : formatBlueprintCardState(row) } } }))
     whenWebServerSettled(webServer => registerConsentFace(webServer, { ctx, controlRoute, readJsonBody: readJsonBody as never, enabled: () => structuredConsent, gate: consentGate, closeDead: closeDeadConsents, onDecided: (record, decision) => { const id = record.session; if (notLoaded(id) && joinedSessions.has(id) && archivedSessionFilter()?.(id) !== true) keepFor(id, buildConsentNotice(record, decision)); else deliverConsentNotice(id => ctx.get('agents')?.get(SessionId(id)) as Agent | undefined, record, decision, message => { logger.warn('a2a: %s', message) }) } }))
     registerBuilderTools(ctx, isBuilderSession, builderInventory, { netDoctor: async peer => { const own = netDoctorReport(); return peer === undefined || peer === '' ? own : config.peers.includes(peer) ? { ...own, peerCheck: await linkCheckPeer(peer, { checkCli: true }) } : { ...own, peerCheck: { status: 'not-a-peer', peer } } }, staffing: () => staffing, personMessage: id => { const agent = ctx.get('agents')?.get(SessionId(id)) as Agent | undefined; return agent === undefined ? undefined : personMessageFrom(sessionEventsOf(agent)) },
@@ -3862,6 +3961,8 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     let record:import('./task-delivery.ts').TaskDelivery|undefined,withdrawFailed=false,removed=false
     try {
       record=taskLedger.deliveryFor(taskId)
+      // A reset of the session that has it holds in its hands what waits: it is over first.
+      if(record!==undefined)await resets?.over(record.sessionId)
       removed=await withdrawQueuedTask(taskId)==='removed'
     } catch(error) {
       withdrawFailed=true
@@ -3870,7 +3971,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     if(removed) {taskLedger.recordWithdrawalResult(taskId,'removed');return {removed:true,steered:false,withdrawalResult:'removed'}}
     const row=original??taskLedger.find(taskId)
     const receiverId=record?.sessionId??row?.receiverSessionId
-    const agent=receiverId ? ctx.get('agents')?.get(SessionId(receiverId)) : row ? (resolveAgentForTeam(row.deliveredTo??row.team)??canvasLiveAgent(parseCanvasTeamName(row.team))) : undefined
+    const agent=receiverId ? (away(receiverId) ? undefined : ctx.get('agents')?.get(SessionId(receiverId))) : row ? (resolveAgentForTeam(row.deliveredTo??row.team)??canvasLiveAgent(parseCanvasTeamName(row.team))) : undefined
     if(!agent) {taskLedger.recordWithdrawalResult(taskId,'no-agent');return {removed:false,steered:false,withdrawalResult:'no-agent'}}
     const notice=cancelNoticeText(taskId)
     // #733 review R1: a stop notice that carries a retired file chunk is replaced by the host's own notice; the stop itself still lands.
@@ -3881,7 +3982,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
   }
 
   /** Whether somebody stopped a session, and nothing new was said to it since. */
-  function rests(id: string): boolean { return stoppedByHand(ctx.get('agents')?.get(SessionId(id))?.session as unknown as SessionEventSource | undefined) }
+  function rests(id: string): boolean { return stoppedByHand(ctx.get('agents')?.get(SessionId(id))?.session as unknown as SessionEventSource | undefined, resets?.restsSince(id)) }
 
   function steerRelay(agent: Agent, text: string, sender?: string, localFrom?: string): void {
     // N4/gh#198: a relay steer carries content from outside this host — unless it is an in-process delivery from a clean local session (localFrom), whose taint the target then takes.
@@ -3997,7 +4098,8 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
         nudgeBudget.delete(key)
         return
       }
-      if (!idleReminders.nudgeAllowed(key)) { armAsyncNudge(agent,team,taskId,Math.max(delayMs,120_000)); return }
+      // One that is just being unloaded, or emptied, takes nothing.
+      if (!idleReminders.nudgeAllowed(key) || away(key)) { armAsyncNudge(agent,team,taskId,Math.max(delayMs,120_000)); return }
       if (agent.status !== 'idle') {
         // Busy on its own turn (or wedged): spend the bounded re-arm, then
         // climb to the queue-mode seam. Re-resolve on the steer path below
@@ -4040,7 +4142,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
    */
   // One that is being unloaded is told once it is loaded again: the host drops its inbox.
   const reminderAgents = (): Agent[] => {
-    const service=ctx.get('agents');return service ? liveRootAgents(service).filter(a=>!unloading.has(String(a.id))&&archivedSessionFilter()?.(String(a.id))!==true) : []
+    const service=ctx.get('agents');return service ? liveRootAgents(service).filter(a=>!away(String(a.id))&&archivedSessionFilter()?.(String(a.id))!==true) : []
   }
   const exactReminderTarget = (row: import('./task-ledger.ts').TaskRecord): Agent | undefined => {
     // Whoever holds the task now owes its answer: once it was handed on, that is not who first received it, and on another host it is nobody here.
@@ -4458,8 +4560,9 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
         // Preserve #305's reply_final contract: only this task's own completed reading turn qualifies.
         let ownTurn = false
         if (placeholder !== true && taskId !== undefined && taskId !== '') {
-          const events = sessionEventsOf(agent)
-          const read = consumptionIndex(events, taskId, floorAtRegistration)
+          // The session may have been emptied and loaded anew since, and its log with it.
+          const events = sessionEventsOf(ctx.get('agents')?.get(agent.id) ?? agent)
+          const read = consumptionIndex(events, taskId, waiter.sinceEvents)
           const window = read === undefined ? undefined : readingTurnReply(events, read)
           ownTurn = window !== undefined && window.completed && window.reply !== '' && window.reply === text
         }
@@ -5347,7 +5450,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
             return
           }
           void (async () => {
-            let agent = liveRoots.get(id)
+            let agent = away(id) ? undefined : liveRoots.get(id)
             if (agent === undefined) {
               const flight = materializeOnce(id)
               if (flight === undefined) {
@@ -5445,7 +5548,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     // touch instead of reading as not live.
     const ownerFaceSeat = (id: string): Agent | undefined => {
       syncJoinedFromDisk()
-      if (unloading.has(id)) return undefined
+      if (away(id)) return undefined
       if (!sessionNodes.has(id) && liveRoots.has(id)) syncJoinedLiveRoots(id)
       return sessionNodes.get(id)
     }
@@ -5458,25 +5561,9 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       has: (id: string): boolean => { syncJoinedFromDisk(); return joinedSessions.has(id) },
       list: (): readonly string[] => { syncJoinedFromDisk(); return joinedSessions.list() },
     }
-    const waiting: Pick<QueueDeps, 'stored' | 'kept' | 'takeBack'> = {
-      stored: id => { const { queued, steered } = storedOf(id) ?? {}; return { nextTurn: queued, nextStep: steered } },
-      kept: id => kept.of(id),
-      takeBack: async (id, { key, text }) => {
-        if (kept.drop(id, word => keptKey(word) === key)) return true
-        await awaken(id)
-        const agent = deliverableNode(id), delivery = taskLedger.deliveryByMessage(id, key)?.taskId
-        if (agent === undefined) throw new Error('the session could not be loaded')
-        if (delivery === undefined) return takeOutOfQueue(ctx.get('sessionController'), id, key)
-        if (await withdrawQueuedTask(delivery) !== 'removed') return false
-        // Work that was handed on is delivered under an id of its own: its header names the task.
-        const taskId = STEER_HEADER.exec(text)?.[1] ?? delivery
-        unattended(logger, `a2a: the answer that ${taskId} was taken back`, () => { notTakenUp(agent, taskId) })
-        return true
-      },
-    }
     let machine: Machine | undefined
     unattended(logger, 'a2a: which machine this is', async () => { machine = await thisMachine() })
-    armedRelease = registerUserSessionFaces(webServer, { ctx, machineReports: new MachineReports(join(home, 'a2a', 'machine-reports.json')), machine: () => machine, transcriptCache, queue: waiting, awaken, wake: wakeForHandover, memberAccept: { get: memberAcceptState, set: (id, accepting) => { memberAccept.set(id, accepting); for (const team of superagentTeams?.all() ?? []) team.pass() } }, releasePath: join(home, 'a2a', 'user-releases.json'), ownerDelegates, warn: message => logger.warn(message), controlRoute, readJsonBody, liveSessions: ownerFaceSeats, joinedSessions: ownerFaceJoined, archived: id => archivedSessionFilter()?.(id) === true, sessionLogRoots, scanSessionLogList, nameOf: agent => nodeMetadataOf(agent as Agent).name, teamOf: agent => sessionTeamOf(agent as Agent), asleepRow: id => { const asleep = asleepOf(id); return asleep?.since === undefined && !asleepNow(id) ? undefined : { name: asleep?.name, team: `${config.team}/${id8(id)}` } }, taint: id => markLineage(sessionNodes.get(id), 'relay'), ticketNotice: (id, text) => superagentTeams?.ofSession(id)?.proxyPromptNotice(id, text), prompted: (id, text) => { superagentTeams?.ofSession(id)?.notedProxyPrompt(id, text) }, roleOf: id => superagentTeams?.ofSession(id)?.roleOf(id) ?? (superagentTeams?.all().some(team => team.isObserver(id)) === true ? 'observer' : null) })
+    armedRelease = registerUserSessionFaces(webServer, { ctx, machineReports: new MachineReports(join(home, 'a2a', 'machine-reports.json')), machine: () => machine, transcriptCache, queue: waiting, resets, awaken, wake: wakeForHandover, memberAccept: { get: memberAcceptState, set: (id, accepting) => { memberAccept.set(id, accepting); for (const team of superagentTeams?.all() ?? []) team.pass() } }, releasePath: join(home, 'a2a', 'user-releases.json'), ownerDelegates, warn: message => logger.warn(message), controlRoute, readJsonBody, liveSessions: ownerFaceSeats, joinedSessions: ownerFaceJoined, archived: id => archivedSessionFilter()?.(id) === true, sessionLogRoots, scanSessionLogList, nameOf: agent => nodeMetadataOf(agent as Agent).name, teamOf: agent => sessionTeamOf(agent as Agent), asleepRow: id => { const asleep = asleepOf(id); return asleep?.since === undefined && !asleepNow(id) ? undefined : { name: asleep?.name, team: `${config.team}/${id8(id)}` } }, taint: id => markLineage(sessionNodes.get(id), 'relay'), ticketNotice: (id, text) => superagentTeams?.ofSession(id)?.proxyPromptNotice(id, text), prompted: (id, text) => { superagentTeams?.ofSession(id)?.notedProxyPrompt(id, text) }, roleOf: id => superagentTeams?.ofSession(id)?.roleOf(id) ?? (superagentTeams?.all().some(team => team.isObserver(id)) === true ? 'observer' : null) })
     webBoundHost = peerDoor.report()?.host ?? (webServer as { host?: '127.0.0.1' | '0.0.0.0' }).host
     registerNetDoctorFaces(webServer, {
       ctx, controlRoute, verifyOriginClaim, peerKeyAdmits, keyPrecheck: peerKeyPrecheck, peerConfigured: configuredSeedCaller,
@@ -7258,7 +7345,8 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
     readonly answer: (text: string, placeholder?: boolean) => void
     /** Set for one that holds a call open: ends it when the work is not taken up. */
     rejected?: (why: string) => void
-    readonly sinceEvents: number
+    /** The length of the log then. A reset of the session begins the log anew, and this with it. */
+    sinceEvents: number
     /** #114 S5: set ⇒ attributed by the consumption of this task's steer, not by {@link sinceEvents}. */
     readonly taskId?: string
     /** #114 S5: index of the user/message that consumed the steer, once seen. */

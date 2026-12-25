@@ -36,9 +36,11 @@ const object = (value: unknown): Record<string, unknown> => value !== null && ty
 const list = (value: unknown): Array<Record<string, unknown>> => (Array.isArray(value) ? value : []).map(object)
 const eventsOf = (agent: unknown): IndexedEvents => sessionEventsView(object(agent).session as SessionEventSource | undefined)
 
-function row(key: string, when: QueuedWords['when'], { content, source }: Record<string, unknown>, at?: number): QueuedWords {
-  // Of a picture or a file only that there is one.
-  const text = list(content).map(block => typeof block.text === 'string' ? block.text : `[${String(block.type)}]`).join('\n'), whose = sourceShown(source), ticket = whose?.kind === 'user' ? undefined : ABOUT.exec(text)?.[1]
+/** The text of a message, as a person is shown it: of a picture or a file only that there is one. */
+export const shownText = ({ content }: Readonly<Record<string, unknown>>): string => list(content).map(block => typeof block.text === 'string' ? block.text : `[${String(block.type)}]`).join('\n')
+
+function row(key: string, when: QueuedWords['when'], message: Record<string, unknown>, at?: number): QueuedWords {
+  const text = shownText(message), whose = sourceShown(message.source), ticket = whose?.kind === 'user' ? undefined : ABOUT.exec(text)?.[1]
   return { key, when, ...within(text, TRANSCRIPT_PAGE_CHARS_MAX), ...(whose === undefined ? {} : { source: whose }), ...(at !== undefined ? { at } : {}), ...(ticket !== undefined ? { ticket } : {}) }
 }
 
