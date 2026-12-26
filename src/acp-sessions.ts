@@ -1,0 +1,625 @@
+/**
+ * Machine-local ACP sessions for Antigravity and Claude Code: opens, talks, queues, pauses for consent, switches models, and resumes.
+ * @module @nelsonlongxiang/dsh-open-a2a-net/acp-sessions
+ */
+import { execFileSync } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { existsSync, mkdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
+import type { DatabaseSync } from 'node:sqlite'
+import { ACP_HARNESSES, type AcpHarness } from './acp-harnesses.ts'
+import { AcpProcess, AcpRpcError, clip } from './acp-process.ts'
+import type { BrokenOff } from './session-events-page.ts'
+import { SessionFile } from './session-file.ts'
+import { unattended } from './unattended.ts'
+
+export interface AcpAsk {
+  /** Names this question within its session. */
+  readonly key: string; readonly at: number
+  /** The protocol's word for the step: `edit`, `execute`, `delete` … `other`. */
+  readonly kind: string; readonly title: string
+  /** The command as it would run. */
+  readonly command?: string
+  /** What it would write; `before` is left out for a new file. */
+  readonly changes?: readonly { readonly path: string; readonly before?: string; readonly after: string }[]
+  readonly options: readonly { readonly key: string; readonly kind: string; readonly name: string }[]
+}
+export interface AcpSession {
+  /** `<harness>:<the harness's own session id>`. */
+  readonly id: string; readonly harness: string; readonly folder: string
+  /** The name it was opened with, else the harness's own title for it (`session_info_update`), else the folder's name. */
+  readonly name: string
+  /** `stopped` has a `why`: it asks, it failed, or its process ended in the middle of a turn, also because this program did. */
+  readonly state: 'working' | 'idle' | 'stopped'; readonly why?: 'dialog' | 'error' | 'exited'
+  /** What went wrong, in the harness's own words. */
+  readonly error?: string
+  /** Since when it has been at work (only while `state === 'working'`). */
+  readonly since?: number
+  /** When it last emitted a chunk or tool event while at work (only while `state === 'working'`). */
+  readonly activeAt?: number
+  /** How its last turn broke off, when it did and no other has begun. */
+  readonly failed?: BrokenOff
+  readonly asks: readonly AcpAsk[]
+  /** Whether a person is asked before a step that needs consent; otherwise this program says yes to each. */
+  readonly asksFirst: boolean
+  /** Words that wait for the end of the turn. */
+  readonly waits: readonly { readonly key: string; readonly text: string; readonly at: number }[]
+  /** The last thing it said: the first 2,000 characters, and when. Kept in the file too. */
+  readonly said?: { readonly text: string; readonly at: number }
+  readonly model?: string; readonly effort?: string
+  readonly context?: { readonly used: number; readonly window: number }
+  /** Whether its process runs. */
+  readonly running: boolean
+  /** When something last happened in it. */
+  readonly mtimeMs: number
+}
+export class AcpRefusal extends Error {
+  constructor(readonly code: 'harness' | 'folder' | 'not-signed-in' | 'unknown-session' | 'busy' | 'model' | 'option' | 'failed', message: string) {
+    super(message); this.name = 'AcpRefusal'
+  }
+}
+
+export interface AcpSessionsOptions {
+  readonly dir: string; readonly home: string; readonly log: { warn(format: string, ...args: unknown[]): void }
+  readonly changed?: (id: string) => void; readonly now?: () => number
+  readonly idleMs?: number; readonly most?: number; readonly handshakeMs?: number
+  readonly stopMs?: number; readonly closeMs?: number; readonly harnesses?: readonly AcpHarness[]
+  /** Optional allowlist validator called on both `open` and idle `resume` (guards against directory-swap TOCTOU). */
+  readonly validateFolder?: (folder: string) => string | undefined
+}
+
+interface RawOpt { readonly id: string; readonly category?: string; readonly currentValue?: string; readonly options: readonly { readonly value: string; readonly name: string; readonly description?: string }[] }
+interface Stored {
+  readonly harness: string; readonly folder: string; readonly cliHome: string; name: string; customName?: boolean
+  asksFirst: boolean; model?: string; effort?: string; said?: { readonly text: string; readonly at: number }; pgid?: number
+  stoppedByHuman?: boolean; mtimeMs: number; config?: readonly RawOpt[]
+  /** What is said of it after a restart when it was not at rest: it failed, or was at work. */
+  left?: { readonly why: 'error' | 'exited'; readonly error?: string; readonly failed?: BrokenOff }; waits: { readonly key: string; readonly text: string; readonly at: number }[]
+}
+interface Turn { stopping: boolean; readonly done: Promise<void>; readonly resolveDone: () => void }
+interface Live {
+  state: 'working' | 'idle' | 'stopped'; why?: 'dialog' | 'error' | 'exited'; error?: string; since?: number; activeAt?: number; failed?: BrokenOff
+  context?: { readonly used: number; readonly window: number }
+  asks: { readonly ask: AcpAsk; readonly resolve: (reply: unknown) => void }[]
+  proc?: AcpProcess; closingProc?: AcpProcess; spawningProc?: AcpProcess
+  procChain: Promise<void>; turn?: Turn; idleAt: number
+  replyBuf: string; replyOpen: boolean
+}
+
+const STOP_MS = 10_000, CLOSE_MS = 5_000, SAID_CAP = 2_000, RESUME_STALE_MS = 3_600_000
+const INIT = { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'a2a-net', version: '0.1.0' } }
+const endingByDir = new Map<string, Promise<void>>()
+const optOf = (opts: readonly RawOpt[] | undefined, cat: string) => opts?.find(o => o.category === cat)
+const msgOf = (err: unknown) => err instanceof Error ? err.message : String(err)
+const isDir = (p: string) => { try { return statSync(p).isDirectory() } catch { return false } }
+const rawIdOf = (id: string, harness: string) => id.slice(harness.length + 1)
+
+function isStored(value: unknown): value is Stored {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const r = value as Record<string, unknown>
+  if (typeof r.harness !== 'string' || !r.harness || typeof r.folder !== 'string' || !r.folder || typeof r.cliHome !== 'string' || !r.cliHome) return false
+  if (typeof r.name !== 'string' || typeof r.asksFirst !== 'boolean' || typeof r.mtimeMs !== 'number' || !Number.isFinite(r.mtimeMs)) return false
+  if (!Array.isArray(r.waits)) return false
+  for (const w of r.waits) {
+    if (!w || typeof w !== 'object' || Array.isArray(w)) return false
+    const wi = w as Record<string, unknown>
+    if (typeof wi.key !== 'string' || typeof wi.text !== 'string' || typeof wi.at !== 'number' || !Number.isFinite(wi.at)) return false
+  }
+  if (r.said !== undefined) {
+    if (!r.said || typeof r.said !== 'object' || Array.isArray(r.said)) return false
+    const s = r.said as Record<string, unknown>
+    if (typeof s.text !== 'string' || typeof s.at !== 'number' || !Number.isFinite(s.at)) return false
+  }
+  if (r.pgid !== undefined && (typeof r.pgid !== 'number' || !Number.isFinite(r.pgid))) return false
+  if (r.model !== undefined && typeof r.model !== 'string') return false
+  if (r.effort !== undefined && typeof r.effort !== 'string') return false
+  if (r.customName !== undefined && typeof r.customName !== 'boolean') return false
+  if (r.stoppedByHuman !== undefined && typeof r.stoppedByHuman !== 'boolean') return false
+  if (r.left !== undefined && !['error', 'exited'].includes((r.left as { why?: unknown } | null)?.why as string)) return false
+  return true
+}
+
+function parseConfigOptions(raw: unknown): RawOpt[] {
+  const out: RawOpt[] = []
+  for (const item of Array.isArray(raw) ? raw : []) {
+    const o = item && typeof item === 'object' ? item as Record<string, unknown> : undefined
+    if (!o || typeof o.id !== 'string' || !o.id) continue
+    const options: { readonly value: string; readonly name: string; readonly description?: string }[] = []
+    const collect = (list: unknown) => {
+      for (const entry of Array.isArray(list) ? list : []) {
+        const e = entry && typeof entry === 'object' ? entry as Record<string, unknown> : undefined
+        if (!e) continue
+        if (Array.isArray(e.options)) { collect(e.options); continue }
+        if (typeof e.value === 'string') options.push({ value: e.value, name: typeof e.name === 'string' ? e.name : e.value, ...(typeof e.description === 'string' ? { description: e.description } : {}) })
+      }
+    }
+    collect(o.options)
+    out.push({ id: o.id, ...(typeof o.category === 'string' ? { category: o.category } : {}), ...(typeof o.currentValue === 'string' ? { currentValue: o.currentValue } : {}), options })
+  }
+  return out
+}
+function currentChoices(opts: readonly RawOpt[] | undefined): { readonly model?: string; readonly effort?: string } {
+  const m = optOf(opts, 'model'), e = optOf(opts, 'thought_level')
+  return { ...(m?.currentValue !== undefined ? { model: m.currentValue } : {}), ...(e?.currentValue !== undefined ? { effort: e.currentValue } : {}) }
+}
+function parseAsk(key: string, at: number, params: unknown): AcpAsk {
+  const p = (params && typeof params === 'object' ? params : {}) as Record<string, unknown>
+  const tc = (p.toolCall && typeof p.toolCall === 'object' ? p.toolCall : {}) as Record<string, unknown>
+  const input = (tc.rawInput && typeof tc.rawInput === 'object' ? tc.rawInput : {}) as Record<string, unknown>
+  const command = typeof input.command === 'string' ? input.command : typeof input.CommandLine === 'string' ? input.CommandLine : typeof input.commandLine === 'string' ? input.commandLine : typeof input.cmd === 'string' ? input.cmd : undefined
+  const changes: { readonly path: string; readonly before?: string; readonly after: string }[] = []
+  for (const item of Array.isArray(tc.content) ? tc.content : []) {
+    const c = item && typeof item === 'object' ? item as Record<string, unknown> : undefined
+    if (c?.type === 'diff' && typeof c.path === 'string' && typeof c.newText === 'string') changes.push({ path: c.path, ...(typeof c.oldText === 'string' ? { before: c.oldText } : {}), after: c.newText })
+  }
+  const options = (Array.isArray(p.options) ? p.options : []).filter((o): o is Record<string, unknown> => Boolean(o && typeof o === 'object')).map(o => ({ key: String(o.optionId ?? ''), kind: String(o.kind ?? ''), name: String(o.name ?? o.optionId ?? '') }))
+  return { key, at, kind: typeof tc.kind === 'string' ? tc.kind : 'other', title: typeof tc.title === 'string' ? tc.title : typeof tc.name === 'string' ? tc.name : '', ...(command !== undefined ? { command } : {}), ...(changes.length ? { changes } : {}), options }
+}
+function asRefusal(error: unknown, fallback: AcpRefusal['code'] = 'failed'): AcpRefusal {
+  if (error instanceof AcpRefusal) return error
+  if (error instanceof AcpRpcError) {
+    if (error.code === -32000) return new AcpRefusal('not-signed-in', error.message)
+    if (error.code === -32002) return new AcpRefusal('unknown-session', error.message)
+  }
+  return new AcpRefusal(fallback, msgOf(error))
+}
+function failureCodeOf(error: unknown): string {
+  const m = msgOf(error)
+  if (/rate.?limit|too many requests|\b429\b/i.test(m)) return 'RATE_LIMIT'
+  if (/timed?\s*out|timeout/i.test(m)) return 'TIMEOUT'
+  if (/\bunauthori[sz]ed\b|\bnot[\s_-]?signed[\s_-]?in\b|\bauth(?:entication|orization)?\b/i.test(m)) return 'AUTH'
+  return 'SERVER'
+}
+function reapOrphanGroups(store: SessionFile<Stored>): void {
+  if (process.platform === 'win32') return
+  const targets = [...store.entries()].filter(([, r]) => typeof r.pgid === 'number' && r.pgid > 0 && r.cliHome)
+  if (!targets.length) return
+  let rows: { pid: number; pgid: number }[] = []
+  try { rows = execFileSync('ps', ['-axo', 'pid=,pgid='], { encoding: 'utf8' }).trim().split('\n').map(l => l.trim().split(/\s+/)).filter(p => p.length >= 2).map(p => ({ pid: Number(p[0]), pgid: Number(p[1]) })) } catch { /* ps unavailable */ }
+  for (const [id, rec] of targets) {
+    const marker = `A2A_CLI_HOME=${rec.cliHome}`
+    for (const m of rows.filter(r => r.pgid === rec.pgid && r.pid > 0)) {
+      try {
+        // Inspect environment without logging or retaining command text.
+        const line = execFileSync('ps', ['eww', '-o', 'command=', '-p', String(m.pid)], { encoding: 'utf8' })
+        if (line.includes(`${marker} `) || line.endsWith(`${marker}\n`) || line.endsWith(marker)) {
+          try { process.kill(m.pid, 'SIGTERM') } catch { /* gone */ }
+          setTimeout(() => { try { process.kill(m.pid, 'SIGKILL') } catch { /* gone */ } }, 400).unref()
+        }
+      } catch { /* exited */ }
+    }
+    rec.pgid = undefined; store.set(id, rec)
+  }
+}
+
+/**
+ * One program at a time holds a folder: whoever starts here ends what an earlier one left running, and would end the sessions of one
+ * that still runs. The system lets go of the lock when its holder dies, however that happens.
+ */
+async function hold(dir: string): Promise<DatabaseSync> {
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  const { DatabaseSync } = await import('node:sqlite')
+  const lock = new DatabaseSync(join(dir, 'held.lock'))
+  try { lock.exec('BEGIN EXCLUSIVE') } catch (error) {
+    lock.close()
+    throw (error as { errcode?: number }).errcode === 5 ? new Error(`another program holds the sessions in ${dir}`) : error
+  }
+  return lock
+}
+
+export class AcpSessions {
+  private readonly store: SessionFile<Stored>
+  private readonly live = new Map<string, Live>()
+  private readonly procs = new Set<AcpProcess>()
+  private readonly closing = new Set<Promise<void>>()
+  private readonly sweepTimer: NodeJS.Timeout
+  private readonly now: () => number; private readonly idleMs: number; private readonly most: number
+  private readonly handshakeMs: number; private readonly stopMs: number; private readonly closeMs: number
+  private readonly harnesses: readonly AcpHarness[]
+  private readonly endedSignal: Promise<void>; private resolveEnded!: () => void
+  private reserved = 0; private ended = false; private endOp?: Promise<void>
+
+  static async at(options: AcpSessionsOptions): Promise<AcpSessions> {
+    const key = resolve(options.dir)
+    while (endingByDir.has(key)) await endingByDir.get(key)
+    const inst = new AcpSessions(options, key, await hold(options.dir))
+    inst.resumeQueued()
+    return inst
+  }
+
+  private constructor(private readonly opt: AcpSessionsOptions, private readonly dirKey: string, private readonly lock: DatabaseSync) {
+    this.now = opt.now ?? (() => Date.now()); this.idleMs = opt.idleMs ?? 15 * 60_000
+    this.most = opt.most ?? 8; this.handshakeMs = opt.handshakeMs ?? 60_000
+    this.stopMs = opt.stopMs ?? STOP_MS; this.closeMs = opt.closeMs ?? CLOSE_MS
+    this.harnesses = opt.harnesses ?? ACP_HARNESSES
+    this.endedSignal = new Promise<void>(r => { this.resolveEnded = r })
+    this.store = new SessionFile<Stored>({ path: join(opt.dir, 'sessions.json'), what: 'acp sessions', warn: m => opt.log.warn('%s', m) })
+    for (const [id, raw] of [...this.store.entries()]) {
+      if (!isStored(raw)) { opt.log.warn('acp sessions: skipping malformed entry %s', id); this.store.delete(id) }
+    }
+    reapOrphanGroups(this.store)
+    for (const [id, rec] of this.store.entries()) {
+      rec.config = rec.config && parseConfigOptions(rec.config)
+      this.live.set(id, Object.assign(this.freshLive(), rec.left && { state: 'stopped' as const, ...rec.left }))
+    }
+    this.sweepTimer = setInterval(() => { this.sweepIdle() }, Math.max(10, Math.min(Math.floor(this.idleMs / 2), 30_000)))
+    this.sweepTimer.unref()
+  }
+
+  installed(): string[] { return this.harnesses.filter(h => h.file(this.opt.home) !== undefined).map(h => h.id) }
+  logOf(id: string): string | undefined {
+    const rec = this.store.get(id)
+    if (!rec) return undefined
+    return this.harnesses.find(h => h.id === rec.harness)?.log?.(this.opt.home, join(this.opt.dir, 'harnesses', rec.harness), rawIdOf(id, rec.harness))
+  }
+  list(): AcpSession[] {
+    return [...this.store.entries()].map(([id, r]) => {
+      const l = this.liveFor(id)
+      const working = l.state === 'working'
+      return { id, harness: r.harness, folder: r.folder, name: r.name, state: l.state, ...(l.why !== undefined ? { why: l.why } : {}), ...(l.error !== undefined ? { error: l.error } : {}), ...(working && l.since !== undefined ? { since: l.since } : {}), ...(working && l.activeAt !== undefined ? { activeAt: l.activeAt } : {}), ...(l.failed !== undefined ? { failed: l.failed } : {}), asks: l.asks.map(a => a.ask), asksFirst: r.asksFirst, waits: [...r.waits], ...(r.said ? { said: r.said } : {}), ...(r.model !== undefined ? { model: r.model } : {}), ...(r.effort !== undefined ? { effort: r.effort } : {}), ...(l.context !== undefined ? { context: l.context } : {}), running: Boolean(l.proc?.alive), mtimeMs: r.mtimeMs }
+    })
+  }
+  async open(ask: { harness: string; folder: string; name?: string; asksFirst: boolean; model?: string; effort?: string }): Promise<string> {
+    this.notEnded()
+    const folder = this.resolveFolder(ask.folder)
+    const harness = this.harness(ask.harness), cliHome = join(this.opt.dir, 'cli-homes', randomUUID())
+    let boundId: string | undefined, proc: AcpProcess | undefined
+    try {
+      const booted = await this.bootProcess(harness, folder, cliHome, `${harness.id}:new`,
+        (m, p) => boundId ? this.onRequest(boundId, m, p) : undefined, (m, p) => { if (boundId) this.onNotify(boundId, m, p) }, () => { if (boundId && proc) this.onExit(boundId, proc) })
+      proc = booted.proc
+      if (booted.authStatus && ((await proc.request('auth/status', undefined, this.handshakeMs)) as { state?: string } | undefined)?.state === 'unauthenticated') throw new AcpRefusal('not-signed-in', 'Authentication required')
+      const begun = await this.begin(proc, harness, folder)
+      let opts = begun.options
+      if (ask.model !== undefined || ask.effort !== undefined) opts = await this.applyOptions(proc, begun.rawId, opts, ask)
+      this.notEnded()
+      const parsed = currentChoices(opts), now = this.now(), id = `${harness.id}:${begun.rawId}`
+      const rec: Stored = { harness: harness.id, folder, name: ask.name ?? basename(folder), customName: ask.name !== undefined, asksFirst: ask.asksFirst, waits: [], cliHome, pgid: proc.pid, mtimeMs: now, ...(parsed.model !== undefined ? { model: parsed.model } : {}), ...(parsed.effort !== undefined ? { effort: parsed.effort } : {}) }
+      rec.config = opts; boundId = id
+      this.live.set(id, Object.assign(this.freshLive(), { proc, idleAt: now })); this.store.set(id, rec); this.emitChanged(id)
+      return id
+    } catch (error) {
+      if (proc) await proc.kill()
+      try { rmSync(cliHome, { recursive: true, force: true }) } catch { /* cleanup best-effort */ }
+      throw asRefusal(error)
+    }
+  }
+  /** The word stands in line before this waits for anything: words said one after the other stay in that order. */
+  async say(id: string, text: string): Promise<'said' | 'waits'> {
+    this.notEnded()
+    const rec = this.requireRecord(id), live = this.liveFor(id), entry = { key: randomUUID(), text, at: this.now() }
+    rec.stoppedByHuman = undefined
+    rec.waits.push(entry); this.touch(id, rec, entry.at)
+    while (live.turn?.stopping) await live.turn.done
+    if (this.ended) {
+      const i = rec.waits.findIndex(w => w.key === entry.key)
+      if (i !== -1) { rec.waits.splice(i, 1); this.save(id, rec) }
+      throw new AcpRefusal('failed', 'Session is no longer active')
+    }
+    return live.turn ? 'waits' : await this.startTurn(id, rec, live, entry.key)
+  }
+  async stop(id: string): Promise<boolean> {
+    const rec = this.store.get(id), live = this.live.get(id), turn = live?.turn
+    if (!rec || !live || !turn) return false
+    turn.stopping = true
+    rec.stoppedByHuman = true; this.save(id, rec)
+    this.dropAsks(live)
+    if (live.proc?.alive) live.proc.notify('session/cancel', { sessionId: rawIdOf(id, rec.harness) })
+    let timer: NodeJS.Timeout | undefined
+    const timedOut = await Promise.race([turn.done.then(() => false), new Promise<boolean>(r => { timer = setTimeout(() => r(true), this.stopMs) })])
+    if (timer) clearTimeout(timer)
+    if (timedOut) {
+      if (live.spawningProc?.alive) await live.spawningProc.kill()
+      if (live.proc?.alive) await this.closeProc(id, true)
+    }
+    await turn.done; return true
+  }
+  answer(id: string, key: string, option: string): boolean {
+    this.notEnded()
+    const rec = this.store.get(id), live = this.live.get(id), i = live ? live.asks.findIndex(a => a.ask.key === key) : -1
+    if (!rec || !live || i === -1) return false
+    if (!live.asks[i]!.ask.options.some(o => o.key === option)) throw new AcpRefusal('option', `Unknown permission option: ${option}`)
+    live.asks.splice(i, 1)[0]!.resolve({ outcome: { outcome: 'selected', optionId: option } })
+    this.clearDialog(live)
+    this.touch(id, rec); return true
+  }
+  end(): Promise<void> {
+    if (this.endOp) return this.endOp
+    this.ended = true; this.resolveEnded(); clearInterval(this.sweepTimer)
+    const op = (async () => {
+      for (const l of this.live.values()) { if (l.turn) l.turn.stopping = true; if (l.spawningProc?.alive) unattended(this.opt.log, 'acp kill spawning', () => l.spawningProc!.kill()) }
+      await Promise.all([...this.live.keys()].map(id => this.closeProc(id, false)))
+      await Promise.all([...this.live.values()].map(l => l.procChain))
+      await Promise.all([...this.live.values()].map(l => l.turn?.done))
+      while (this.procs.size > 0) await Promise.all([...this.procs].map(p => p.kill()))
+    })().finally(() => { this.lock.close() })
+    this.endOp = op; endingByDir.set(this.dirKey, op)
+    const drop = () => { if (endingByDir.get(this.dirKey) === op) endingByDir.delete(this.dirKey) }
+    op.then(drop, drop)
+    return op
+  }
+
+  private resumeQueued(): void {
+    const now = this.now()
+    for (const [id, rec] of this.store.entries()) {
+      if (rec.waits.length === 0 || rec.stoppedByHuman) continue
+      const front = rec.waits[0]!
+      if (now - front.at >= RESUME_STALE_MS) continue
+      const live = this.liveFor(id)
+      if (live.turn) continue
+      unattended(this.opt.log, `acp ${id} resume queued`, async () => {
+        try { await this.startTurn(id, rec, live) }
+        catch (err) {
+          if (err instanceof AcpRefusal && err.code === 'busy') this.opt.log.warn('acp %s queued waits kept (%s)', id, err.message)
+          else if (!this.ended) this.opt.log.warn('acp %s resume queued failed: %s', id, clip(msgOf(err)))
+        }
+      })
+    }
+  }
+
+  private async startTurn(id: string, rec: Stored, live: Live, myKey?: string): Promise<'said' | 'waits'> {
+    let resolveDone!: () => void
+    const turn: Turn = { stopping: false, done: new Promise<void>(r => { resolveDone = r }), resolveDone }
+    const prev = { state: live.state, why: live.why, error: live.error, failed: live.failed }
+    const began = this.now()
+    live.turn = turn; live.state = 'working'; live.why = undefined; live.error = undefined; live.failed = undefined; live.since = began; live.activeAt = began; this.emitChanged(id)
+    let proc: AcpProcess
+    try { proc = await this.ensureProcess(id) } catch (error) {
+      if (turn.stopping && !this.ended) {
+        live.turn = undefined; this.setIdle(id, rec, live); resolveDone(); return 'waits'
+      }
+      if (myKey !== undefined) { const i = rec.waits.findIndex(w => w.key === myKey); if (i !== -1) rec.waits.splice(i, 1) }
+      live.turn = undefined; live.since = undefined; live.activeAt = undefined
+      if (this.ended || (error instanceof AcpRefusal && error.code === 'busy')) Object.assign(live, prev)
+      else { const at = this.now(); live.state = 'stopped'; live.why = 'error'; live.error = msgOf(error); live.failed = { code: failureCodeOf(error), at } }
+      this.touch(id, rec); resolveDone(); throw error
+    }
+    const first = !turn.stopping && !this.ended ? rec.waits.shift() : undefined
+    if (!first) { live.turn = undefined; this.setIdle(id, rec, live); resolveDone(); return 'waits' }
+    this.touch(id, rec)
+    unattended(this.opt.log, `acp ${id} turn`, () => this.runTurn(id, rec, live, turn, proc, first.text))
+    return first.key === myKey ? 'said' : 'waits'
+  }
+
+  private async runTurn(id: string, rec: Stored, live: Live, turn: Turn, proc: AcpProcess, firstText: string): Promise<void> {
+    const rawId = rawIdOf(id, rec.harness)
+    let text: string | undefined = firstText, ended: unknown
+    /** At rest again; when the end of this program broke the turn off, the session says so after the restart. */
+    const over = (): void => {
+      const at = this.now()
+      if (!turn.stopping && ended === 'max_tokens') {
+        live.state = 'stopped'; live.why = 'error'; live.error = undefined; live.since = undefined; live.activeAt = undefined
+        live.failed = { code: 'max-tokens', at }; live.idleAt = at; this.touch(id, rec, at)
+        return
+      }
+      this.setIdle(id, rec, live)
+      if (this.ended && rec.stoppedByHuman !== true && ended !== 'end_turn') {
+        live.state = 'stopped'; live.why = 'exited'; live.failed = { code: 'interrupted', at }; this.save(id, rec)
+      }
+    }
+    try {
+      while (text !== undefined && !turn.stopping && live.proc === proc) {
+        live.replyOpen = false
+        ended = ((await proc.request('session/prompt', { sessionId: rawId, prompt: [{ type: 'text', text }] })) as { stopReason?: unknown } | undefined)?.stopReason
+        this.dropAsks(live)
+        if (turn.stopping || live.proc !== proc) break
+        const next = rec.waits.shift(); if (!next) break
+        text = next.text; ended = undefined; this.touch(id, rec)
+      }
+      if (live.turn === turn) { live.turn = undefined; if (live.proc === proc || turn.stopping) over(); else this.touch(id, rec) }
+    } catch (error) {
+      this.dropAsks(live)
+      if (live.turn === turn) {
+        live.turn = undefined
+        if (turn.stopping) over()
+        else if (live.proc !== proc) this.touch(id, rec)
+        else { const at = this.now(); live.since = undefined; live.activeAt = undefined; live.state = 'stopped'; live.why = 'error'; live.error = msgOf(error); live.failed = { code: failureCodeOf(error), at }; live.idleAt = at; this.opt.log.warn('acp %s turn failed: %s', id, clip(live.error)); this.touch(id, rec, at) }
+      }
+    } finally { turn.resolveDone() }
+  }
+
+  private runProcOp<T>(live: Live, work: () => Promise<T>): Promise<T> {
+    const next = live.procChain.then(work, work); live.procChain = next.then(() => undefined, () => undefined); return next
+  }
+
+  private async bootProcess(
+    harness: AcpHarness, folder: string, cliHome: string, label: string,
+    onRequest: (m: string, p: unknown) => Promise<unknown> | unknown, onNotify: (m: string, p: unknown) => void, onExit: (err?: Error) => void,
+    excluding?: string, onSpawn?: (proc: AcpProcess) => void,
+  ): Promise<{ proc: AcpProcess; authStatus: boolean }> {
+    await this.reserveSlot(excluding)
+    let proc: AcpProcess | undefined
+    try {
+      mkdirSync(cliHome, { recursive: true, mode: 0o700 })
+      const file = harness.file(this.opt.home)
+      if (!file) throw new AcpRefusal('harness', `Harness is not installed: ${harness.id}`)
+      const own = join(this.opt.dir, 'harnesses', harness.id)
+      mkdirSync(own, { recursive: true, mode: 0o700 })
+      if (harness.settings) {
+        const target = join(own, harness.settings.path)
+        if (!existsSync(target)) { mkdirSync(dirname(target), { recursive: true, mode: 0o700 }); writeFileSync(target, JSON.stringify(harness.settings.value, null, 2), { mode: 0o600 }) }
+      }
+      proc = new AcpProcess({ file, args: harness.args(own), cwd: folder, home: this.opt.home, cliHome, label, log: this.opt.log, onRequest, onNotify, onExit: err => { this.procs.delete(proc!); onExit(err) } })
+      this.procs.add(proc); this.reserved--; onSpawn?.(proc)
+      const init = (await proc.request('initialize', INIT, this.handshakeMs)) as { agentCapabilities?: { auth?: { status?: unknown } } } | undefined
+      return { proc, authStatus: Boolean(init?.agentCapabilities?.auth?.status) }
+    } catch (error) {
+      if (!proc) this.reserved--; else await proc.kill()
+      throw error
+    }
+  }
+
+  /** Begins a session, or takes up the one named, in the mode that asks. Without that mode there is no session: it would do things unasked. */
+  private async begin(proc: AcpProcess, harness: AcpHarness, folder: string, known?: string): Promise<{ readonly rawId: string; readonly options: readonly RawOpt[] }> {
+    const res = (await proc.request(known === undefined ? 'session/new' : 'session/resume', { ...(known !== undefined ? { sessionId: known } : {}), cwd: folder, mcpServers: [], ...(harness.meta ? { _meta: harness.meta } : {}) }, this.handshakeMs)) as { sessionId?: string; configOptions?: unknown } | undefined
+    const rawId = known ?? res?.sessionId
+    if (!rawId) throw new AcpRefusal('failed', 'session/new did not return sessionId')
+    if (harness.asksIn !== undefined) await proc.request('session/set_mode', { sessionId: rawId, modeId: harness.asksIn }, this.handshakeMs)
+    return { rawId, options: parseConfigOptions(res?.configOptions) }
+  }
+
+  private ensureProcess(id: string): Promise<AcpProcess> {
+    const live = this.liveFor(id)
+    if (live.proc?.alive) { live.idleAt = this.now(); return Promise.resolve(live.proc) }
+    return this.runProcOp(live, async () => {
+      if (live.proc?.alive) return live.proc
+      if (this.ended) throw new AcpRefusal('failed', 'Session is no longer active')
+      const rec = this.requireRecord(id)
+      const folder = this.resolveFolder(rec.folder)
+      const harness = this.harness(rec.harness)
+      let proc: AcpProcess | undefined
+      try {
+        const booted = await this.bootProcess(harness, folder, rec.cliHome, id,
+          (m, p) => this.onRequest(id, m, p), (m, p) => this.onNotify(id, m, p), () => { if (proc) this.onExit(id, proc) },
+          id, p => { proc = p; live.spawningProc = p; rec.pgid = p.pid; this.save(id, rec) })
+        proc = booted.proc
+        const wantModel = rec.model, wantEffort = rec.effort
+        const rawId = rawIdOf(id, rec.harness)
+        let opts = (await this.begin(proc, harness, folder, rawId)).options
+        for (const [cat, saved] of [['model', wantModel], ['thought_level', wantEffort]] as const) {
+          if (saved === undefined) continue
+          const opt = optOf(opts, cat)
+          if (!opt || opt.currentValue === saved) continue
+          try {
+            const next = await this.setConfigOption(proc, rawId, opt.id, saved)
+            if (next) opts = next
+          } catch (error) { this.opt.log.warn('acp %s replay %s refused: %s', id, cat, clip(msgOf(error))) }
+        }
+        if (this.ended) throw new AcpRefusal('failed', 'Session is no longer active')
+        const truth = currentChoices(opts)
+        rec.model = truth.model; rec.effort = truth.effort; rec.config = opts; this.save(id, rec)
+        live.spawningProc = undefined; live.proc = proc; live.idleAt = this.now(); this.emitChanged(id)
+        return proc
+      } catch (error) {
+        if (proc) { if (live.spawningProc === proc) live.spawningProc = undefined; await proc.kill() }
+        rec.pgid = undefined; this.save(id, rec)
+        throw asRefusal(error)
+      }
+    })
+  }
+
+  private async setConfigOption(proc: AcpProcess, rawId: string, configId: string, value: string): Promise<readonly RawOpt[] | undefined> {
+    const res = (await proc.request('session/set_config_option', { sessionId: rawId, configId, value }, this.handshakeMs)) as { configOptions?: unknown } | undefined
+    return res?.configOptions ? parseConfigOptions(res.configOptions) : undefined
+  }
+
+  /** Chooses the model and the thinking level of a new session. One that cannot be chosen ends the opening, and its process with it. */
+  private async applyOptions(proc: AcpProcess, rawId: string, current: readonly RawOpt[], to: { model?: string; effort?: string }): Promise<readonly RawOpt[]> {
+    let opts = current
+    for (const [cat, value] of [['model', to.model], ['thought_level', to.effort]] as const) {
+      if (value === undefined) continue
+      const opt = optOf(opts, cat)
+      if (!opt) throw new AcpRefusal('model', `Option not available: ${cat}`)
+      try { opts = await this.setConfigOption(proc, rawId, opt.id, value) ?? opts } catch (error) { throw asRefusal(error, error instanceof AcpRpcError ? 'model' : 'failed') }
+    }
+    return opts
+  }
+
+  private onRequest(id: string, method: string, params: unknown): Promise<unknown> | unknown {
+    if (method !== 'session/request_permission') return undefined
+    const rec = this.store.get(id), live = this.live.get(id)
+    if (!rec || !live || live.turn?.stopping || this.ended) return { outcome: { outcome: 'cancelled' } }
+    const ask = parseAsk(randomUUID(), this.now(), params)
+    if (!rec.asksFirst) { const allow = ask.options.find(o => o.kind === 'allow_once'); if (allow) return { outcome: { outcome: 'selected', optionId: allow.key } } }
+    return new Promise<unknown>(resolve => { live.asks.push({ ask, resolve }); live.state = 'stopped'; live.why = 'dialog'; this.touch(id, rec, ask.at) })
+  }
+
+  private onNotify(id: string, method: string, params: unknown): void {
+    if (method !== 'session/update' || !params || typeof params !== 'object') return
+    const u = (params as { update?: unknown }).update, live = this.live.get(id), rec = this.store.get(id)
+    if (!live || !rec || !u || typeof u !== 'object') return
+    const body = u as Record<string, unknown>
+    rec.mtimeMs = this.now()
+    if (live.state === 'working') live.activeAt = rec.mtimeMs
+    if (body.sessionUpdate === 'usage_update' && typeof body.used === 'number' && typeof body.size === 'number') { live.context = { used: body.used, window: body.size }; this.emitChanged(id) }
+    else if (body.sessionUpdate === 'config_option_update' && Array.isArray(body.configOptions)) { rec.config = parseConfigOptions(body.configOptions); const p = currentChoices(rec.config); rec.model = p.model; rec.effort = p.effort; this.touch(id, rec) }
+    else if (body.sessionUpdate === 'session_info_update' && !rec.customName && typeof body.title === 'string' && body.title.trim()) { rec.name = body.title.trim(); this.touch(id, rec) }
+    else if (body.sessionUpdate === 'tool_call' || body.sessionUpdate === 'tool_call_update') live.replyOpen = false
+    else if (body.sessionUpdate === 'agent_message_chunk') {
+      const text = body.content && typeof body.content === 'object' ? (body.content as { text?: unknown }).text : undefined
+      if (typeof text === 'string' && text.length > 0) {
+        if (!live.replyOpen) { live.replyBuf = ''; live.replyOpen = true }
+        if (live.replyBuf.length < SAID_CAP) live.replyBuf += text.slice(0, SAID_CAP - live.replyBuf.length)
+        rec.said = { text: live.replyBuf, at: rec.mtimeMs }; this.emitChanged(id)
+      }
+    }
+  }
+
+  private onExit(id: string, proc: AcpProcess): void {
+    const live = this.live.get(id), rec = this.store.get(id)
+    if (!live || !rec || live.closingProc === proc || live.proc !== proc) return
+    live.proc = undefined; rec.pgid = undefined
+    this.dropAsks(live)
+    if (live.turn && !live.turn.stopping) { const at = this.now(); live.state = 'stopped'; live.why = 'exited'; live.error = undefined; live.since = undefined; live.activeAt = undefined; live.failed = { code: 'interrupted', at } }
+    this.touch(id, rec)
+  }
+
+  private sweepIdle(): void { const now = this.now(); for (const [id, live] of this.live) if (live.proc?.alive && now - live.idleAt >= this.idleMs) unattended(this.opt.log, `acp idle close ${id}`, () => this.closeProc(id, false, true)) }
+  private async reserveSlot(excluding?: string): Promise<void> {
+    while (true) {
+      if (this.ended) throw new AcpRefusal('failed', 'Session is no longer active')
+      if (this.procs.size + this.reserved < this.most) { this.reserved++; return }
+      if (this.closing.size > 0) { await Promise.race([...this.closing, this.endedSignal]); continue }
+      let victim: { id: string; idleAt: number } | undefined
+      for (const [id, l] of this.live) if (id !== excluding && l.proc?.alive && !l.turn && (!victim || l.idleAt < victim.idleAt)) victim = { id, idleAt: l.idleAt }
+      if (!victim) throw new AcpRefusal('busy', `Limit of ${this.most} active ACP processes reached`)
+      await Promise.race([this.closeProc(victim.id, false, true), this.endedSignal])
+    }
+  }
+  private closeProc(id: string, immediate: boolean, idleOnly = false): Promise<void> {
+    const live = this.live.get(id)
+    if (!live) return Promise.resolve()
+    const op = this.runProcOp(live, async () => {
+      if (idleOnly && live.turn) return
+      const rec = this.store.get(id), proc = live.proc
+      if (!proc) return
+      live.closingProc = proc; live.proc = undefined
+      this.dropAsks(live)
+      const activeTurn = Boolean(live.turn)
+      if (live.turn && !immediate) { live.turn.stopping = true; if (rec && proc.alive) proc.notify('session/cancel', { sessionId: rawIdOf(id, rec.harness) }) }
+      this.emitChanged(id)
+      if (rec && proc.alive && !immediate && !activeTurn) await Promise.race([proc.request('session/close', { sessionId: rawIdOf(id, rec.harness) }).catch(() => undefined), new Promise<void>(r => setTimeout(r, 1_000))])
+      await (immediate ? proc.kill() : proc.close(this.closeMs))
+      if (live.closingProc === proc) live.closingProc = undefined
+      if (rec) { rec.pgid = undefined; this.save(id, rec) }
+    })
+    this.closing.add(op)
+    const drop = () => { this.closing.delete(op) }
+    op.then(drop, drop)
+    return op
+  }
+
+  private clearDialog(live: Live): void {
+    if (live.asks.length > 0 || live.why !== 'dialog') return
+    if (live.turn) { live.state = 'working'; live.why = undefined; live.activeAt = this.now() }
+    else { live.state = 'idle'; live.why = undefined; live.error = undefined; live.since = undefined; live.activeAt = undefined; live.failed = undefined; live.idleAt = this.now() }
+  }
+  private dropAsks(live: Live): void {
+    for (const p of live.asks.splice(0)) p.resolve({ outcome: { outcome: 'cancelled' } })
+    this.clearDialog(live)
+  }
+  private setIdle(id: string, rec: Stored, live: Live): void { live.state = 'idle'; live.why = undefined; live.error = undefined; live.since = undefined; live.activeAt = undefined; live.failed = undefined; live.idleAt = this.now(); this.touch(id, rec, live.idleAt) }
+  /** Write it down, with how it stands. One that was forgotten is not written again. */
+  private save(id: string, rec: Stored): void {
+    const live = this.live.get(id)
+    if (live === undefined || !this.store.has(id)) return
+    rec.left = live.turn ? { why: 'exited', failed: { code: 'interrupted', at: this.now() } } : live.why === 'error' || live.why === 'exited' ? { why: live.why, ...(live.error !== undefined ? { error: live.error } : {}), ...(live.failed !== undefined ? { failed: live.failed } : {}) } : undefined
+    this.store.set(id, rec)
+  }
+  private touch(id: string, rec: Stored, at = this.now()): void { rec.mtimeMs = at; this.save(id, rec); this.emitChanged(id) }
+  private notEnded(): void { if (this.ended) throw new AcpRefusal('failed', 'AcpSessions has ended') }
+  private resolveFolder(folder: string): string {
+    if (!isAbsolute(folder) || !isDir(folder)) throw new AcpRefusal('folder', `Not an existing absolute folder: ${folder}`)
+    if (this.opt.validateFolder === undefined) return folder
+    const real = this.opt.validateFolder(folder)
+    if (real === undefined) throw new AcpRefusal('folder', `Folder is outside allowed --open folders: ${folder}`)
+    return real
+  }
+  private harness(id: string): AcpHarness { const h = this.harnesses.find(x => x.id === id); if (!h || !h.file(this.opt.home)) throw new AcpRefusal('harness', `Harness is not installed: ${id}`); return h }
+  private requireRecord(id: string): Stored { const r = this.store.get(id); if (!r) throw new AcpRefusal('unknown-session', `Unknown session: ${id}`); return r }
+  private liveFor(id: string): Live { let l = this.live.get(id); if (!l) { l = this.freshLive(); this.live.set(id, l) }; return l }
+  private freshLive(): Live {
+    return { state: 'idle', asks: [], procChain: Promise.resolve(), idleAt: this.now(), replyBuf: '', replyOpen: false }
+  }
+  private emitChanged(id: string): void { if (!this.opt.changed) return; try { this.opt.changed(id) } catch (err) { this.opt.log.warn('acp changed listener %s failed: %s', id, clip(msgOf(err))) } }
+}

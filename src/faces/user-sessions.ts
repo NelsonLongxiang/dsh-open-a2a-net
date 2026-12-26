@@ -16,6 +16,8 @@ import { findSessionLogPath, readSessionPage, SESSION_ID_SHAPE, TranscriptCache,
 import { sessionEventsView, type SessionEventSource } from '../session-events.ts'
 import { dshEventsPage, dshLast, readEventsPage, readsOn, standing, type EventsAsked, type EventsPage, type Standing } from '../session-events-page.ts'
 import { ANSWER_BODY_MAX_BYTES, MachineAsks } from '../machine-asks.ts'
+import { dshOpenInfo, type DshOpenDeps } from '../dsh-open.ts'
+import { heldAnswer, heldOpen, heldStop, type HeldDeps, type HeldOutcome } from '../held-session-control.ts'
 import { sayInWindow } from '../machine-say.ts'
 import { OwnerReleases, releaseFile, RELEASE_POLL_MS } from '../user-session-release.ts'
 import { bindOwnerCancel, stopOwnerSession } from '../user-session-stop.ts'
@@ -30,6 +32,7 @@ import { answerOwnerAsk } from '../user-session-answer.ts'
 import { askOwnHost } from '../own-request.ts'
 import type { OwnerClicks } from '../owner-clicks.ts'
 import { sessionTemplates } from '../session-templates.ts'
+import { thrown } from '../unattended.ts'
 import { registerFace } from './route-policy.ts'
 import { readMachineReport, REPORT_BODY_MAX_BYTES, REPORTED_ID_SHAPE, reporterOf, SAID_MAX, type MachineReports, type OwnerMatter } from '../machine-reports.ts'
 import type { Machine } from '../machine.ts'
@@ -99,6 +102,8 @@ export interface UserSessionFaceDeps {
   readonly machineReports?: MachineReports
   /** The machine this host runs on, once it is known. */
   readonly machine?: () => Machine | undefined
+  /** Local DSH session opening: join newly created session, read session presets, and check wake memory budget. */
+  readonly dshOpen?: Pick<DshOpenDeps, 'presetOf' | 'checkMemory' | 'join'>
   /** The folder a session of this host works in, loaded or not; empty when none is known, undefined when there is no such session. */
   readonly folderOf?: (id: string) => Promise<string | undefined>
 }
@@ -293,6 +298,17 @@ export function userSessionRefusalNext(code: string, why?: unknown): string {
       return 'look at the window of the session on its machine (why says what stands in the way), then send again'
     case 'answers':
       return 'send answers matching every question id of the waiting ask, with selected option labels from its options and optional custom text'
+    case 'not-held': return 'this session was not opened by a2a-net and is read-only here; speak to it in its own window or open a session with a2a-net user report --open'
+    case 'option': return 'pass one of the option keys listed in asks[].options on GET /__dsh_a2a/user/sessions and retry'
+    case 'unknown-machine': return 'choose an online machine listed in machines on GET /__dsh_a2a/user/session/open (running a2a-net user report --open) and retry'
+    case 'harness': return 'choose a harness installed on that machine as listed in machines[].opens on GET /__dsh_a2a/user/session/open'
+    case 'not-signed-in': return 'sign in to that harness CLI on the target machine first, then retry opening a session'
+    case 'folder': return 'choose one of the allowed directories listed in machines[].folders on GET /__dsh_a2a/user/session/open'
+    case 'workspace': return 'choose one of the existing DSH workspaces listed in here.workspaces on GET /__dsh_a2a/user/session/open'
+    case 'preset': return 'choose one of the installed presets listed in here.presets on GET /__dsh_a2a/user/session/open, or omit preset'
+    case 'open-failed': return 'check a2a/plugin.log on this DSH host for why the session could not be opened, then retry'
+    case 'no-open-api': return 'upgrade DSH on this host to a release that exposes sessionController.create and workspaceRegistry'
+    case 'failed': return 'check the reporting machine log (a2a-net user report --open) and retry'
     case 'gone':
       return 'check GET /__dsh_a2a/user/sessions for what this session is asking now'
     default:
@@ -407,6 +423,7 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
   /** A turn is stopped wherever the host runs it: also in a session that a reset left so that nothing is said to it. */
   const atWorkHere = (id: string): PromptAgent | undefined => hostDeps.agent(id) ?? loaded(id) as PromptAgent | undefined
   const stopDeps = { ...hostDeps, live: (id: string) => atWorkHere(id) !== undefined, agent: atWorkHere, idem: new PromptIdempotency() }
+  const answerIdem = new PromptIdempotency(), openIdem = new PromptIdempotency()
   const queue: QueueDeps | undefined = d.queue === undefined ? undefined : { ...d.queue, agent: hostDeps.agent, joined: hostDeps.joined }, takenBack = new PromptIdempotency()
   /** One of the host's services; undefined also while its provider is inactive. */
   const service = (name: string): unknown => { try { return d.ctx.get(name as never) } catch { return undefined } }
@@ -433,7 +450,7 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
   }
   /** Read the body of a request that says something to one seat; a seat that sleeps is loaded before `use` runs, and as that may take half a minute, the owner is proved again. */
   const readSeatBody = (req: IncomingMessage, res: ServerResponse, use: (body: Body, asleep?: NotWoken) => void, maxBytes: number, loads: (body: Body) => boolean = () => true): void => d.readJsonBody(req, res, body => {
-    if (typeof body.id !== 'string' || d.awaken === undefined || !loads(body)) return use(body)
+    if (typeof body.id !== 'string' || !SESSION_ID_SHAPE.test(body.id) || d.awaken === undefined || !loads(body)) return use(body)
     return d.awaken(body.id).then(asleep => prove(req, res) === undefined ? undefined : use(body, asleep)).catch((error: unknown) => {
       d.warn?.(`a2a: a session request failed: ${String(error)}`)
       if (!res.headersSent) sendJson(res, 500, { ok: false, code: 'deliver-failed', error: 'the request failed on this host' })
@@ -467,6 +484,14 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
     const { pressureTokens, projectedTokens = pressureTokens, contextWindow } = (held.contextPressure ?? {}) as Readonly<Record<string, unknown>>
     return standing({ ...stands, context: { used: projectedTokens, window: contextWindow }, todos: held.todos })
   }
+  const dshOpen: DshOpenDeps | undefined = d.dshOpen === undefined ? undefined : {
+    service,
+    ...d.dshOpen,
+    mtimes: () => new Map(d.scanSessionLogList().map(row => [row.id, row.mtimeMs])),
+    warn: message => d.warn?.(message),
+  }
+  const heldDeps: HeldDeps = { reports: d.machineReports, asks, stopIdem: stopDeps.idem, answerIdem, openIdem, ...(dshOpen !== undefined ? { dshOpen } : {}), warn: message => d.warn?.(message), auditRefusal }
+  const sendHeld = (res: ServerResponse, out: HeldOutcome, reqId: string): void => { if (out.auditRefused) auditRefused(res); else sendJson(res, out.status, out.response, { 'X-DSH-Request-Id': reqId }) }
   /** A page of what a session did: from its log here, or from the machine that tells of it. The newest says how it stands. */
   const eventsOf = async (id: string, asked: EventsAsked): Promise<EventsPage | { readonly status: number; readonly code: string; readonly error: string }> => {
     if (SESSION_ID_SHAPE.test(id)) {
@@ -480,12 +505,12 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
         return large ? { status: 413, code: 'too-large', error: 'the session log is too large to read' } : { status: 500, code: 'unreadable', error: 'the session log could not be read' }
       }
     }
-    const { machine, reporter, state, why, since } = d.machineReports?.sessions().find(row => row.id === id) ?? {}
+    const { machine, reporter, state, why, since, activeAt } = d.machineReports?.sessions().find(row => row.id === id) ?? {}
     if (machine === undefined || reporter === undefined) return { status: 404, code: 'unknown-session', error: 'no machine tells of this session here' }
     const brought = asks.hears(reporter) ? await asks.ask(reporter, id, asked) : {}, page = brought === undefined ? undefined : readEventsPage((brought as { readonly page?: unknown }).page) ?? null
     if (page && asked.skip !== undefined && !readsOn(page)) return { status: 404, code: 'not-readable', error: `the a2a-net on ${machine.name} is too old to read on in a text: upgrade it there` }
     // An older program brings the page alone: how the session stood at its last report has to do.
-    if (page) return asked.before === undefined ? { ...page, now: page.now?.state === undefined ? { ...standing({ state, why, since }), ...page.now } : page.now } : page
+    if (page) return asked.before === undefined ? { ...page, now: page.now?.state === undefined ? { ...standing({ state, why, since, activeAt }), ...page.now } : page.now } : page
     return page === null ? { status: 404, code: 'not-readable', error: `${machine.name} cannot read this session for you now` } : { status: 504, code: 'machine-silent', error: `${machine.name} did not answer in time` }
   }
 
@@ -540,13 +565,13 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
         deputy: proof.scope?.includes('session.owner-deputy') === true,
         waiting: id => queue === undefined ? 0 : wordsFor(queue, id)?.length ?? 0,
         reported: () => reports?.sessions() ?? [],
-        reads: reporter => asks.hears(reporter), says: reporter => asks.hears(reporter, 'say'),
+        reads: reporter => asks.hears(reporter), says: reporter => asks.hears(reporter, 'say'), does: reporter => asks.hears(reporter, 'does'),
       }, team === undefined ? {} : { team })
       if (!proof.commit({ action: 'sessions', ...(team !== undefined ? { target: team } : {}) })) { auditRefused(res); return }
       // What a session said, what it asks of its owner, which sessions stand outside the network, and what waits for the owner's press is for whoever may read them. Who may only list sees which have joined and how they stand.
       const reads = proof.scope?.includes('session.read') !== false
       const outside = reads && team === undefined ? d.outside?.() : undefined
-      sendJson(res, 200, { ok: true, ...(machine === undefined ? {} : { machine }), count: listed.sessions.length, truncated: listed.truncated, ...(outside !== undefined ? { outside } : {}), ...(reads && team === undefined && d.clicks !== undefined ? { clicks: d.clicks.flatMap(ask => ask()) } : {}), sessions: reads ? listed.sessions : listed.sessions.map(({ said, waiting, unanswered, ...row }) => row) })
+      sendJson(res, 200, { ok: true, ...(machine === undefined ? {} : { machine }), count: listed.sessions.length, truncated: listed.truncated, ...(outside !== undefined ? { outside } : {}), ...(reads && team === undefined && d.clicks !== undefined ? { clicks: d.clicks.flatMap(ask => ask()) } : {}), sessions: reads ? listed.sessions : listed.sessions.map(({ said, waiting, unanswered, asks: _asks, folder: _folder, ...row }) => row) })
     }),
   }), 'a2a: user sessions route')
 
@@ -569,7 +594,8 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
       if (d.machineReports?.hears(reporter, proof.delegate?.id ?? '') !== true) { sendJson(res, 409, { ok: false, code: 'machine', error: 'this machine has not reported its sessions here' }); return }
       const gone = new AbortController()
       res.once('close', () => { gone.abort() })
-      return asks.next(reporter, gone.signal, of.get('for') === 'say' ? 'say' : 'page').then(ask => { sendJson(res, 200, { ok: true, ...(ask === undefined ? {} : { ask }) }) })
+      const askFor = of.get('for') === 'say' ? 'say' : of.get('for') === 'does' ? 'does' : 'page'
+      return asks.next(reporter, gone.signal, askFor).then(ask => { sendJson(res, 200, { ok: true, ...(ask === undefined ? {} : { ask }) }) })
     }),
   }), 'a2a: questions for the sessions of other machines route')
 
@@ -748,7 +774,7 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
       if (req.method !== 'POST') { sendJson(res, 405, { ok: false, code: 'method', error: 'POST only' }); return }
       const proof = prove(req, res); if (proof === undefined) return
       const read = unlessRead(req, res, proof, 'stop')
-      d.readJsonBody(req, res, body => {
+      d.readJsonBody(req, res, async body => {
         read()
         const fields = body as Record<string, unknown>
         const reqId = resolveRequestIdForAction(fields.request_id, req.headers[OWNER_REQUEST_ID_HEADER])
@@ -757,6 +783,7 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
           sendJson(res, 400, { ok: false, code: 'request-id', error: 'request_id must be 1 to 64 of letters, digits, . _ : -' }, { 'X-DSH-Request-Id': reqId.auditRequestId })
           return
         }
+        if (typeof fields.id === 'string' && REPORTED_ID_SHAPE.test(fields.id)) { sendHeld(res, await heldStop(heldDeps, proof, fields.id, reqId), reqId.auditRequestId); return }
         const cancel = bindOwnerCancel(service('sessionController'))
         let auditedRequestId: string | undefined
         let stopCommitted = false
@@ -847,15 +874,55 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
       if (req.method !== 'POST') { sendJson(res, 405, { ok: false, code: 'method', error: 'POST only' }); return }
       const proof = prove(req, res); if (proof === undefined) return
       const read = unlessRead(req, res, proof, 'answer')
-      d.readJsonBody(req, res, body => {
+      d.readJsonBody(req, res, async body => {
         read()
-        const { id, key, answers: given, speaker, request_id } = body as Record<string, unknown>, asked = resolveRequestIdForAction(request_id, req.headers[OWNER_REQUEST_ID_HEADER])
+        const f = body as Record<string, unknown>, asked = resolveRequestIdForAction(f.request_id, req.headers[OWNER_REQUEST_ID_HEADER])
+        if (!asked.ok) { answer(res, proof, 'answer', f.id, NO_REQUEST_ID, asked.auditRequestId, false); return }
+        const hasOption = f.option !== undefined, hasAnswers = f.answers !== undefined
+        if (hasOption && hasAnswers) {
+          answer(res, proof, 'answer', f.id, { status: 400, response: { ok: false, code: 'answers', error: 'pass either answers or option, not both' } }, asked.auditRequestId, false)
+          return
+        }
+        if (hasOption) {
+          sendHeld(res, await heldAnswer(heldDeps, proof, f, asked), asked.auditRequestId)
+          return
+        }
         let begun = false
-        const done = !asked.ok ? NO_REQUEST_ID : answerOwnerAsk({ ...hostDeps, asked: sid => d.asked?.(sid) ?? [], deliver: (sid, k, list) => d.answerAsk?.(sid, k, list) }, answered, { id, key, answers: given, speaker, requestId: asked.clientRequestId, auditRequestId: asked.auditRequestId, delegate: proof.delegate ?? { id: null, name: 'browser-owner' }, scope: proof.scope, onBehalfOf: proof.onBehalfOf }, fields => { begun = true; return proof.commit(fields) })
-        answer(res, proof, 'answer', id, done, asked.auditRequestId, begun)
+        const done = answerOwnerAsk({ ...hostDeps, asked: sid => d.asked?.(sid) ?? [], deliver: (sid, k, list) => d.answerAsk?.(sid, k, list) }, answered, { id: f.id, key: f.key, answers: f.answers, speaker: f.speaker, requestId: asked.clientRequestId, auditRequestId: asked.auditRequestId, delegate: proof.delegate ?? { id: null, name: 'browser-owner' }, scope: proof.scope, onBehalfOf: proof.onBehalfOf }, fields => { begun = true; return proof.commit(fields) })
+        answer(res, proof, 'answer', f.id, done, asked.auditRequestId, begun)
       }, OWNER_PROMPT_BODY_MAX_BYTES)
     }),
   }), 'a2a: user session answer route')
+
+  d.ctx.effect(() => registerFace(webServer, {
+    kind: 'exact',
+    path: '/__dsh_a2a/user/session/open',
+    handler: d.controlRoute((req, res) => {
+      if (req.method !== 'GET' && req.method !== 'POST') { sendJson(res, 405, { ok: false, code: 'method', error: 'GET or POST only' }); return }
+      const proof = prove(req, res); if (proof === undefined) return
+      if (req.method === 'GET') {
+        if (proof.delegate !== undefined && proof.scope?.includes('session.owner-voice') !== true) {
+          auditRefusal(proof, 'open', undefined, newOwnerAuditRequestId(), 'owner-voice-required')
+          sendJson(res, 403, { ok: false, code: 'owner-voice-required', error: "whoever asks may not bring the owner's own words; nothing was delivered" })
+          return
+        }
+        // What this host cannot say of itself does not hide the other machines.
+        const own = dshOpen === undefined ? Promise.resolve(undefined) : dshOpenInfo(dshOpen).catch((error: unknown) => { d.warn?.(`a2a: what can be opened on this host could not be read: ${thrown(error)}`); return undefined })
+        return own.then(here => {
+          if (!proof.commit({ action: 'open-list' })) { auditRefused(res); return }
+          const machines = (d.machineReports?.openers(reporter => asks.hears(reporter, 'does')) ?? []).map(({ reporter: _r, ...o }) => o)
+          sendJson(res, 200, { ok: true, ...(here !== undefined ? { here } : {}), machines })
+        })
+      }
+      const read = unlessRead(req, res, proof, 'open')
+      d.readJsonBody(req, res, async body => {
+        read()
+        const f = body as Record<string, unknown>, reqId = resolveRequestIdForAction(f.request_id, req.headers[OWNER_REQUEST_ID_HEADER])
+        if (!reqId.ok) { auditRefusal(proof, 'open', undefined, reqId.auditRequestId, 'request-id'); sendJson(res, 400, { ok: false, code: 'request-id', error: 'request_id must be 1 to 64 of letters, digits, . _ : -' }, { 'X-DSH-Request-Id': reqId.auditRequestId }); return }
+        sendHeld(res, await heldOpen(heldDeps, proof, f, reqId), reqId.auditRequestId)
+      }, OWNER_PROMPT_BODY_MAX_BYTES)
+    }),
+  }), 'a2a: user session open route')
 
   d.ctx.effect(() => registerFace(webServer, {
     kind: 'exact',

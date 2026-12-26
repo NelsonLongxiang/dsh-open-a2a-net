@@ -152,38 +152,56 @@ function since(path, size) {
   } finally { closeSync(file) }
 }
 
+/** Append one structured audit line to `said.jsonl` (0600, never prompt/command/folder text). */
+export function noteSaid(folder, row) {
+  appendFileSync(join(folder, 'said.jsonl'), `${JSON.stringify({ at: new Date().toISOString(), ...row })}\n`, { mode: 0o600 })
+}
+
 /**
- * Who types the owner's words here.
- * @param home - the home folder of the harnesses.
- * @param folder - where this client keeps what is its own: `browsers.json` (which browsers were let in; taken away, each is asked about anew) and `said.jsonl`.
- * @param log - says a line to whoever looks after this program.
+ * Shared browser allowlist (`browsers.json`) and macOS confirmation dialog for both window typing (`--say`) and ACP
+ * session actions (`--open`). When `opens` is true, browsers previously allowed without `--open` are asked again with
+ * the fuller prompt and recorded with `opens: true`. One dialog is shown at a time; decisions are appended to `said.jsonl`.
  */
-export function sayer(home, folder, log) {
-  const BROWSERS = join(folder, 'browsers.json'), SAID = join(folder, 'said.jsonl')
+export function browserGate(folder, log, opens = false) {
+  const BROWSERS = join(folder, 'browsers.json')
   const browsers = () => { try { return JSON.parse(readFileSync(BROWSERS, 'utf8')) } catch { return {} } }
-  const write = row => { appendFileSync(SAID, `${JSON.stringify({ at: new Date().toISOString(), ...row })}\n`, { mode: 0o600 }) }
-  /** What came of the sayings so far. One that has no outcome was cut off while it was typed. */
+  let asked
+  return browser => {
+    const mark = browser?.mark, name = browser?.name
+    if (typeof mark !== 'string' || !/^[0-9a-f]{64}$/.test(mark) || typeof name !== 'string' || name.trim() === '') return { code: 'browser' }
+    const entry = browsers()[mark] ?? {}
+    if (entry.allowed === true && (!opens || entry.opens === true)) return undefined
+    if (entry.allowed === false && Date.now() - entry.at < REFUSED_MS) return { code: 'browser-refused' }
+    const letters = [...createHash('sha256').update(mark).digest().subarray(0, 4)].map(byte => 'ABCDEFGHJKLMNPQRSTUVWXYZ'[byte % 24]).join('')
+    asked ??= box(name, letters, opens).then(pressed => {
+      if (pressed === undefined) return
+      const rec = { name, allowed: pressed, ...(pressed && opens ? { opens: true } : {}), at: Date.now() }
+      writeFileSync(`${BROWSERS}.tmp`, `${JSON.stringify({ ...browsers(), [mark]: rec }, null, 2)}\n`, { mode: 0o600 }); renameSync(`${BROWSERS}.tmp`, BROWSERS)
+      noteSaid(folder, { browser: { name, mark: mark.slice(0, 8) }, outcome: pressed ? 'let in' : 'refused', ...(opens ? { opens: true } : {}) })
+    }).catch(error => { log(`the box for a new browser did not come up: ${error.message}`) }).finally(() => { asked = undefined })
+    return { code: 'browser-asks', confirm: letters }
+  }
+}
+
+/**
+ * Who sends the owner's words here: into a held ACP session via `acp.say()`, or typed into a terminal/tmux window (`--say`).
+ * @param home - the home folder of the harnesses.
+ * @param folder - where this client keeps what is its own: `browsers.json` and `said.jsonl`.
+ * @param log - says a line to whoever looks after this program.
+ * @param opts - optional `{ letIn, says, acp }` wiring shared with `reporter.mjs`.
+ */
+export function sayer(home, folder, log, { letIn = browserGate(folder, log), says = true, acp } = {}) {
+  const SAID = join(folder, 'said.jsonl')
+  const write = row => noteSaid(folder, row)
+  /** What came of the sayings so far. One that has no outcome was cut off while it was delivered. */
   const outcomes = new Map()
   const remember = ({ request_id: id, words, delivered, code, why }) => {
     outcomes.delete(id); outcomes.set(id, { words, answer: delivered !== undefined ? { delivered } : code !== undefined ? { code, why } : {} })
     if (outcomes.size > REMEMBERED) outcomes.delete(outcomes.keys().next().value)
   }
-  if (existsSync(SAID)) for (const row of since(SAID, Math.max(0, statSync(SAID).size - 1024 * 1024))) if (row.typed === true) remember(row); else outcomes.delete(row.request_id)
+  if (existsSync(SAID)) for (const row of since(SAID, Math.max(0, statSync(SAID).size - 1024 * 1024))) if (row.do === undefined) { if (row.typed === true) remember(row); else outcomes.delete(row.request_id) }
 
-  let asked, may = false
-  /** Whether a browser may speak here. For one that is not known yet a box comes up on this screen; one at a time. */
-  const letIn = ({ mark, name }) => {
-    const { allowed, at } = browsers()[mark] ?? {}
-    if (allowed === true) return undefined
-    if (allowed === false && Date.now() - at < REFUSED_MS) return { code: 'browser-refused' }
-    const letters = [...createHash('sha256').update(mark).digest().subarray(0, 4)].map(byte => 'ABCDEFGHJKLMNPQRSTUVWXYZ'[byte % 24]).join('')
-    asked ??= box(name, letters).then(pressed => {
-      if (pressed === undefined) return
-      writeFileSync(`${BROWSERS}.tmp`, `${JSON.stringify({ ...browsers(), [mark]: { name, allowed: pressed, at: Date.now() } }, null, 2)}\n`, { mode: 0o600 }); renameSync(`${BROWSERS}.tmp`, BROWSERS)
-      write({ browser: { name, mark: mark.slice(0, 8) }, outcome: pressed ? 'let in' : 'refused' })
-    }).catch(error => { log(`the box for a new browser did not come up: ${error.message}`) }).finally(() => { asked = undefined })
-    return { code: 'browser-asks', confirm: letters }
-  }
+  let may = false
 
   /** Types words into the window of a session, and sees whether it took them. */
   const typeInto = async (session, text, begun) => {
@@ -238,15 +256,31 @@ export function sayer(home, folder, log) {
     return await took(5_000) ? { delivered } : { code: 'window', why: 'unsent' }
   }
 
-  /** Type one saying of the owner's: gives what the home is to be told of it. */
+  /** Deliver one saying of the owner's (held ACP session or terminal window): gives what the home is to be told of it. */
   return async ({ session, text: said, request_id: id, browser }) => {
     const text = plain(String(said)), words = createHash('sha256').update(`${session}\n${text}`).digest('hex'), earlier = outcomes.get(id)
     if (earlier !== undefined) return earlier.words === words ? { ...earlier.answer, replayed: true } : { code: 'request-id-conflict' }
     if (text === '') return { code: 'text' }
-    if (/^[/!]/.test(text)) return { code: 'command' }
+    const currentAcp = acp?.(), held = currentAcp?.list().some(row => row.id === session) === true
+    if (!held && !says) return { code: 'window', why: 'off' }
+    if (!held && /^[/!]/.test(text)) return { code: 'command' }
     const closed = letIn(browser)
     if (closed !== undefined) return closed
     const line = { request_id: id, session, browser: { name: browser.name, mark: browser.mark.slice(0, 8) }, characters: [...text].length, words }
+    if (held) {
+      remember(line); write({ ...line, typed: true })
+      try {
+        const out = await currentAcp.say(session, text)
+        const delivered = out === 'waits' ? 'queued' : 'steered'
+        remember({ ...line, delivered }); write({ ...line, typed: true, delivered })
+        return { delivered }
+      } catch (error) {
+        const code = error?.name === 'AcpRefusal' && typeof error.code === 'string' ? error.code : 'failed'
+        log(`no words for ${session}: ${error instanceof Error ? error.message : String(error)}`)
+        outcomes.delete(id); write({ ...line, typed: false, code })
+        return { code }
+      }
+    }
     let window
     // Written down before the first key: cut off after this, it is not typed a second time.
     const { untouched, ...told } = await typeInto(session, text, name => { window = name; remember(line); write({ ...line, window, typed: true }) })
@@ -258,9 +292,12 @@ export function sayer(home, folder, log) {
 }
 
 /** The box on this machine's screen that lets a browser in: true, false, or undefined when nobody pressed anything. Enter presses none of its buttons: somebody may be typing when it comes up. */
-const box = (name, letters) => ran('osascript', ['-l', 'JavaScript', '-e', `
-function run([name, letters]) {
+const box = (name, letters, opens = false) => ran('osascript', ['-l', 'JavaScript', '-e', `
+function run([name, letters, opens]) {
   const me = Application.currentApplication(); me.includeStandardAdditions = true; me.activate()
-  const { buttonReturned, gaveUp } = me.displayDialog('「' + name + '」要往这台电脑的会话窗口里送话，会当成你本人打的字。\\n\\n短码 ' + letters + '\\n\\n和你眼前网页上的短码一样，才点「允许」，以后这个浏览器不再问。公司里几个人共用的浏览器，请点「不允许」。', { withTitle: 'A2A-NET', buttons: ['不允许', '允许'], withIcon: 'caution', givingUpAfter: ${String(BOX_S)} })
+  const lead = opens === '1'
+    ? '「' + name + '」要往这台电脑的会话里送话，会当成你本人打的字；也能在这台电脑上开新会话、替你答应会话要做的事。'
+    : '「' + name + '」要往这台电脑的会话窗口里送话，会当成你本人打的字。'
+  const { buttonReturned, gaveUp } = me.displayDialog(lead + '\\n\\n短码 ' + letters + '\\n\\n和你眼前网页上的短码一样，才点「允许」，以后这个浏览器不再问。公司里几个人共用的浏览器，请点「不允许」。', { withTitle: 'A2A-NET', buttons: ['不允许', '允许'], withIcon: 'caution', givingUpAfter: ${String(BOX_S)} })
   return gaveUp ? '' : buttonReturned
-}`, name, letters], (BOX_S + 30) * 1000).then(out => out.trim() === '' ? undefined : out.trim() === '允许')
+}`, name, letters, opens ? '1' : '0'], (BOX_S + 30) * 1000).then(out => out.trim() === '' ? undefined : out.trim() === '允许')

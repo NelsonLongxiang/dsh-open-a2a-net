@@ -1,0 +1,457 @@
+// @vitest-environment node
+/**
+ * Host tests for held remote ACP sessions (open/answer/stop + unified prompt via sayInWindow):
+ * - Speaking to held sessions goes through sayInWindow (for=say) with owner-voice + browser + request_id
+ * - open & answer go through the same browser gate (browserIn + request_id), stop is exempt
+ * - Machine refusals map to host-owned NOT_SAID wording (raw machine text never leaks; unknown code -> 502 failed; gone -> 409 gone)
+ * - Unified 504 machine-silent releasing host idempotency so retries ask the machine again
+ * - List-only redaction (folder/asks/openers[].folders), lost drops asks+queued, and 8 full-asks payload cap.
+ */
+import { createHash } from 'node:crypto'
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
+import { readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { registerUserSessionFaces, userSessionRefusalNext } from '../../src/faces/user-sessions.ts'
+import { heldOpen } from '../../src/held-session-control.ts'
+import { heldRow } from '../../src/harness-sessions.ts'
+import { MACHINE_LOST_MS, MachineReports, readMachineReport, REPORT_BODY_MAX_BYTES } from '../../src/machine-reports.ts'
+import { ownerOnlySpeaker, PromptIdempotency } from '../../src/user-sessions.ts'
+import { parseAssistantScope } from '../../src/superagent/host/assistant-scope.ts'
+import { OWNER_DELEGATE_HEADER, OwnerDelegates, issueOwnerDelegate } from '../../src/superagent/host/owner-delegate.ts'
+import { ON_BEHALF_OF_HEADER, type OwnerAction } from '../../src/superagent/host/owner-delegate-scope.ts'
+import { configureOwnerDelegates } from '../../src/superagent/host/owner-proof.ts'
+import { mkdtempSync } from '../temp-dirs.ts'
+
+const OWNER_SPEAKER = { kind: 'owner' as const, id: 'user:owner-1', name: 'Owner' }
+const DEPUTY_SPEAKER = { ...OWNER_SPEAKER, via: { id: 'dep-1', name: 'Deputy' } }
+const BROWSER = { id: 'k'.repeat(43), name: 'Chrome · Desk' }
+const BROWSER_MARK = createHash('sha256').update(BROWSER.id).digest('hex')
+const cleanups: Array<() => Promise<void> | void> = []
+afterEach(async () => { while (cleanups.length) await cleanups.pop()!() })
+
+function issue(store: string, name: string, id: string, scope?: readonly OwnerAction[]): string {
+  return issueOwnerDelegate(store, name, 30, {
+    read: p => { try { return readFileSync(p, 'utf8') } catch { return undefined } },
+    write: (p, t) => writeFileSync(p, t),
+    random: () => ({ token: `dshod_${id.padEnd(32, 'x')}`, id }),
+    now: () => new Date(1_760_000_000_000),
+  }, scope).token
+}
+
+async function startHost() {
+  const dir = mkdtempSync(join(tmpdir(), 'held-ctl-'))
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }))
+  const store = join(dir, 'delegates.json'), auditPath = join(dir, 'audit.jsonl')
+  const tokLegacy = issue(store, 'legacy', 'leg1')
+  const tokPrompt = issue(store, 'prompt', 'prm1', ['session.list', 'session.read', 'session.prompt', 'session.stop'])
+  const tokVoice = issue(store, 'voice', 'voc1', ['session.list', 'session.read', 'session.owner-voice'])
+  const tokDeputy = issue(store, 'deputy', 'dep1', ['session.owner-deputy'])
+  const tokBoth = issue(store, 'both', 'bth1', ['session.owner-voice', 'session.owner-deputy'])
+  const tokList = issue(store, 'list', 'lst1', ['session.list'])
+  const tokRep = issue(store, 'rep', 'rep1', ['session.report'])
+  configureOwnerDelegates(new OwnerDelegates(store, auditPath, () => new Date(1_760_000_000_000)))
+
+  const reports = new MachineReports('', () => 1_760_000_000_000)
+  const dshId = 'session-0000000000000002'
+  const dshAnswered: Array<{ id: string; key: string; answers: unknown }> = []
+  const dshWaiting = [{
+    what: 'Choose one?', since: 1_760_000_000_000, key: 'dsh-q-1',
+    questions: [{ id: 'q1', question: 'Choose one?', options: [{ label: 'Alpha' }, { label: 'Beta' }] }],
+  }]
+  const routes = new Map<string, (req: IncomingMessage, res: ServerResponse) => void>()
+  const effects: Array<() => unknown> = []
+  registerUserSessionFaces(
+    { register: (r: { path: string; handler: (req: IncomingMessage, res: ServerResponse) => void }) => { routes.set(r.path, r.handler); return () => {} } } as never,
+    {
+      ctx: {
+        effect: (fn: () => unknown) => { const d = fn(); if (typeof d === 'function') effects.push(d as () => unknown) },
+        on: () => () => {},
+        get: () => ({ browserPeer: { id: 'owner' }, admit: () => ({ rejection: 401 as const }) }),
+      } as never,
+      machineReports: reports,
+      controlRoute: fn => fn,
+      readJsonBody: (req, res, use) => {
+        const chunks: Buffer[] = []
+        req.on('data', c => chunks.push(Buffer.from(c)))
+        req.on('end', () => {
+          try { use(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')) }
+          catch { res.writeHead(400).end('{}') }
+        })
+      },
+      liveSessions: {
+        has: id => id === dshId,
+        get: id => id === dshId ? { status: 'running', followup() {}, steer() {} } : undefined,
+        keys: () => [dshId][Symbol.iterator](),
+      },
+      joinedSessions: { has: id => id === dshId, list: () => [dshId] },
+      asked: id => id === dshId ? dshWaiting : [],
+      answerAsk: (id, key, answers) => {
+        if (id !== dshId || key !== 'dsh-q-1') return false
+        dshAnswered.push({ id, key, answers })
+        return true
+      },
+      archived: () => false,
+      sessionLogRoots: () => [],
+      scanSessionLogList: () => [],
+      nameOf: () => 'x', teamOf: () => null, roleOf: () => null,
+      taint: () => {},
+    },
+  )
+
+  const server: Server = createServer((req, res) => {
+    const h = routes.get((req.url ?? '/').split('?')[0]!)
+    if (!h) { res.writeHead(404).end('{}'); return }
+    h(req, res)
+  })
+  await new Promise<void>(r => server.listen(0, '127.0.0.1', r))
+  const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+
+  const call = async (method: string, path: string, token: string, body?: unknown, extraHeaders: Record<string, string> = {}) => {
+    const res = await fetch(base + path, {
+      method,
+      headers: { [OWNER_DELEGATE_HEADER]: token, ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}), ...extraHeaders },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    })
+    return { status: res.status, json: JSON.parse(await res.text()) as Record<string, unknown> }
+  }
+
+  const machine = { id: '112233445566', name: 'laptop' }, home = 'aabbccddeeff'
+  const parsed = readMachineReport({
+    machine, home,
+    opens: ['antigravity', 'claude-code'],
+    folders: ['/tmp/work'],
+    sessions: [
+      {
+        id: 'antigravity:held-1', harness: 'antigravity', name: 'Held Busy', state: 'working', say: true, folder: '/tmp/work', asksFirst: true,
+        said: { text: 'secret last words', at: 1_760_000_000_000 },
+        waiting: [{ what: 'secret owner matter', since: 1_760_000_000_000, key: 'k1' }],
+        asks: [{ key: 'k1', at: 1_760_000_000_000, kind: 'execute', title: 'Run', command: 'echo ok', options: [{ key: 'once', kind: 'allow_once', name: 'Allow once' }] }],
+      },
+      { id: 'claude-code:scan-1', harness: 'claude-code', name: 'Scanned', state: 'idle' },
+    ],
+  })
+  reports.take((parsed as { report: Parameters<MachineReports['take']>[0] }).report, 'rep1')
+
+  type Asked = { id: string; does?: Record<string, unknown>; request?: string; request_id?: string; text?: string; browser?: { mark: string; name: string }; session?: string }
+  let doesResponder: (ask: Asked) => Promise<Record<string, unknown> | null> = async () => ({ did: { ok: true } })
+  let sayResponder: (ask: Asked) => Promise<Record<string, unknown> | null> = async () => ({ said: { delivered: 'queued' } })
+  const stop = new AbortController()
+  const pollLane = (lane: '' | '&for=say' | '&for=does', fn: () => typeof doesResponder) => (async () => {
+    while (!stop.signal.aborted) {
+      const res = await fetch(`${base}/__dsh_a2a/user/sessions/asked?machine=${machine.id}&home=${home}${lane}`, {
+        headers: { [OWNER_DELEGATE_HEADER]: tokRep },
+        signal: stop.signal,
+      }).catch(() => undefined)
+      if (!res || stop.signal.aborted) break
+      const text = await res.text().catch(() => '')
+      if (!text || stop.signal.aborted) break
+      const data = JSON.parse(text) as { ask?: Asked }
+      if (!data.ask) continue
+      const reply = await fn()(data.ask)
+      if (reply !== null && !stop.signal.aborted) await call('POST', '/__dsh_a2a/user/sessions/asked', tokRep, { ask: data.ask.id, ...reply }).catch(() => undefined)
+    }
+  })()
+  const pollers = [pollLane('', () => async () => ({})), pollLane('&for=say', () => sayResponder), pollLane('&for=does', () => doesResponder)]
+  cleanups.push(async () => {
+    stop.abort()
+    for (const d of effects.splice(0)) d()
+    server.closeAllConnections?.()
+    await Promise.allSettled(pollers)
+    await new Promise<void>(r => server.close(() => r()))
+  })
+  await new Promise(r => setTimeout(r, 40))
+
+  return {
+    call, machine, home, auditPath, dshId, dshAnswered,
+    tokens: { tokLegacy, tokPrompt, tokVoice, tokDeputy, tokBoth, tokList, tokRep },
+    setResponder: (fn: typeof doesResponder) => { doesResponder = fn },
+    setSayResponder: (fn: typeof sayResponder) => { sayResponder = fn },
+  }
+}
+
+describe('held remote session control, unified sayInWindow path, host-owned errors, and idempotency', () => {
+  it('routes held prompt through sayInWindow (for=say), enforces browser + request_id + via on open/prompt/answer, and exempts stop', async () => {
+    const h = await startHost()
+    const seenDoes: Array<{ does?: Record<string, unknown>; browser?: { mark: string; name: string } }> = []
+    const seenSays: Array<{ session?: string; text?: string; browser?: { mark: string; name: string } }> = []
+    h.setResponder(async ask => {
+      seenDoes.push(ask)
+      if (ask.does?.do === 'open') return { did: { ok: true, id: 'antigravity:new-1' } }
+      if (ask.does?.do === 'answer') return { did: { ok: true, taken: true } }
+      return { did: { ok: true, stopped: true } }
+    })
+    h.setSayResponder(async ask => {
+      seenSays.push(ask)
+      return { said: { delivered: 'queued' } }
+    })
+
+    const baseOpen = { machine: h.machine.id, home: h.home, harness: 'antigravity', folder: '/tmp/work', speaker: OWNER_SPEAKER, request_id: 'o-1', browser: BROWSER }
+    const basePrompt = { id: 'antigravity:held-1', mode: 'steer', text: '/status', speaker: OWNER_SPEAKER, request_id: 'p-1', browser: BROWSER }
+    const baseAns = { id: 'antigravity:held-1', key: 'k1', option: 'once', speaker: OWNER_SPEAKER, request_id: 'a-1', browser: BROWSER }
+
+    // Missing/bad browser -> 400 browser; missing request_id -> 400 request-id; agent speaker on held prompt -> 403 owner-voice-required
+    for (const [path, body] of [
+      ['/__dsh_a2a/user/session/open', baseOpen],
+      ['/__dsh_a2a/user/session/prompt', basePrompt],
+      ['/__dsh_a2a/user/session/answer', baseAns],
+    ] as const) {
+      expect(await h.call('POST', path, h.tokens.tokVoice, { ...body, browser: undefined }), `${path} no browser`).toMatchObject({ status: 400, json: { code: 'browser' } })
+      expect(await h.call('POST', path, h.tokens.tokVoice, { ...body, browser: { id: 'short', name: 'x' } }), `${path} bad browser`).toMatchObject({ status: 400, json: { code: 'browser' } })
+      expect(await h.call('POST', path, h.tokens.tokVoice, { ...body, request_id: undefined }), `${path} no reqId`).toMatchObject({ status: 400, json: { code: 'request-id' } })
+    }
+    expect(await h.call('POST', '/__dsh_a2a/user/session/prompt', h.tokens.tokPrompt, { ...basePrompt, speaker: undefined })).toMatchObject({ status: 403, json: { code: 'owner-voice-required' } })
+
+    // speaker.via -> 403 owner-voice-required on open & answer; 403 owner-deputy-not-open on remote window prompt
+    expect(await h.call('POST', '/__dsh_a2a/user/session/open', h.tokens.tokBoth, { ...baseOpen, speaker: DEPUTY_SPEAKER })).toMatchObject({ status: 403, json: { code: 'owner-voice-required' } })
+    expect(await h.call('POST', '/__dsh_a2a/user/session/answer', h.tokens.tokBoth, { ...baseAns, speaker: DEPUTY_SPEAKER })).toMatchObject({ status: 403, json: { code: 'owner-voice-required' } })
+    expect(await h.call('POST', '/__dsh_a2a/user/session/prompt', h.tokens.tokDeputy, { ...basePrompt, speaker: DEPUTY_SPEAKER })).toMatchObject({ status: 403, json: { code: 'owner-deputy-not-open' } })
+    expect(seenDoes).toHaveLength(0)
+    expect(seenSays).toHaveLength(0)
+
+    // Valid open (does), prompt (sayInWindow -> for=say), answer (does) pass only { mark, name }
+    expect(await h.call('POST', '/__dsh_a2a/user/session/open', h.tokens.tokVoice, baseOpen)).toMatchObject({ status: 200, json: { ok: true, id: 'antigravity:new-1' } })
+    expect(await h.call('POST', '/__dsh_a2a/user/session/prompt', h.tokens.tokVoice, basePrompt)).toMatchObject({ status: 200, json: { ok: true, delivered: 'queued' } })
+    expect(await h.call('POST', '/__dsh_a2a/user/session/answer', h.tokens.tokVoice, baseAns)).toMatchObject({ status: 200, json: { ok: true, taken: true } })
+    expect(seenSays).toEqual([expect.objectContaining({ session: 'antigravity:held-1', text: '/status', browser: { mark: BROWSER_MARK, name: BROWSER.name } })])
+    expect(seenDoes.map(a => a.browser)).toEqual([
+      { mark: BROWSER_MARK, name: BROWSER.name },
+      { mark: BROWSER_MARK, name: BROWSER.name },
+    ])
+    // Stop is exempt from browser & request_id
+    expect(await h.call('POST', '/__dsh_a2a/user/session/stop', h.tokens.tokPrompt, { id: 'antigravity:held-1' })).toMatchObject({ status: 200, json: { ok: true, stopped: true } })
+    expect(seenDoes.at(-1)?.browser).toBeUndefined()
+    expect(readFileSync(h.auditPath, 'utf8')).not.toContain(BROWSER.id)
+
+    // Machine refusals use host-owned NOT_SAID wording (raw machine error never leaks), unknown code -> 502 failed, gone -> 409 gone
+    h.setResponder(async () => ({ did: { ok: false, code: 'browser-asks', confirm: 'ABCD', error: 'MACHINE_SECRET_1' } }))
+    const askRes = await h.call('POST', '/__dsh_a2a/user/session/open', h.tokens.tokVoice, { ...baseOpen, request_id: 'o-ask' })
+    expect(askRes).toMatchObject({ status: 409, json: { ok: false, code: 'browser-asks', confirm: 'ABCD' } })
+    expect(JSON.stringify(askRes)).not.toContain('MACHINE_SECRET_1')
+
+    h.setResponder(async () => ({ did: { ok: false, code: 'browser-asks', confirm: '<b>' } }))
+    const badConfirm = await h.call('POST', '/__dsh_a2a/user/session/open', h.tokens.tokVoice, { ...baseOpen, request_id: 'o-ask2' })
+    expect(badConfirm).toMatchObject({ status: 409, json: { ok: false, code: 'browser-asks' } })
+    expect(badConfirm.json.confirm).toBeUndefined()
+
+    h.setResponder(async () => ({ did: { ok: false, code: 'browser-refused' } }))
+    expect(await h.call('POST', '/__dsh_a2a/user/session/answer', h.tokens.tokVoice, { ...baseAns, request_id: 'a-ref' })).toMatchObject({ status: 403, json: { ok: false, code: 'browser-refused' } })
+
+    h.setResponder(async () => ({ did: { ok: false, code: 'gone', error: 'LEAK_GONE' } }))
+    const goneRes = await h.call('POST', '/__dsh_a2a/user/session/answer', h.tokens.tokVoice, { ...baseAns, request_id: 'a-gone' })
+    expect(goneRes).toMatchObject({ status: 409, json: { ok: false, code: 'gone' } })
+    expect(JSON.stringify(goneRes)).not.toContain('LEAK_GONE')
+
+    h.setResponder(async () => ({ did: { ok: false, code: 'weird-new-code', error: 'LEAK_PATH_/Users/x' } }))
+    const unknownRes = await h.call('POST', '/__dsh_a2a/user/session/open', h.tokens.tokVoice, { ...baseOpen, request_id: 'o-unk' })
+    expect(unknownRes).toMatchObject({ status: 502, json: { ok: false, code: 'failed' } })
+    expect(JSON.stringify(unknownRes)).not.toContain('LEAK_PATH')
+
+    // sayInWindow also maps ACP refusal codes (e.g. folder) via shared NOT_SAID without leaking raw error
+    h.setSayResponder(async () => ({ said: { code: 'folder', error: 'LEAK_SAY_PATH' } }))
+    const sayFolder = await h.call('POST', '/__dsh_a2a/user/session/prompt', h.tokens.tokVoice, { ...basePrompt, request_id: 'p-fold' })
+    expect(sayFolder).toMatchObject({ status: 409, json: { ok: false, code: 'folder' } })
+    expect(JSON.stringify(sayFolder)).not.toContain('LEAK_SAY_PATH')
+  })
+
+  it('enforces list-only redaction, DSH/ACP boundaries, owner-voice gates, and in-flight coalescing', async () => {
+    const h = await startHost()
+
+    // session.list-only delegate strips folder and asks; GET /user/sessions has no openers; GET /user/session/open requires session.owner-voice and returns machines (no here when dshOpen absent)
+    const full = await h.call('GET', '/__dsh_a2a/user/sessions', h.tokens.tokVoice)
+    const heldFull = (full.json.sessions as Array<Record<string, unknown>>).find(s => s.id === 'antigravity:held-1')!
+    expect(heldFull).toMatchObject({ can: ['read', 'say', 'stop'], folder: '/tmp/work' })
+    expect(heldFull.canSteer).toBeUndefined()
+    expect(heldFull.cannotSay).toBeUndefined()
+    expect((heldFull.waiting as Array<Record<string, unknown>>)[0]?.key).toBe('k1')
+    expect(full.json.openers).toBeUndefined()
+
+    const listOnly = await h.call('GET', '/__dsh_a2a/user/sessions', h.tokens.tokList)
+    const heldRedacted = (listOnly.json.sessions as Array<Record<string, unknown>>).find(s => s.id === 'antigravity:held-1')!
+    expect(heldRedacted.said).toBeUndefined()
+    expect(heldRedacted.waiting).toBeUndefined()
+    expect(heldRedacted.folder).toBeUndefined()
+    expect(heldRedacted.asks).toBeUndefined()
+    expect(listOnly.json.openers).toBeUndefined()
+
+    const canOpen = await h.call('GET', '/__dsh_a2a/user/session/open', h.tokens.tokVoice)
+    expect(canOpen).toMatchObject({ status: 200, json: { ok: true, machines: [{ machine: h.machine, home: h.home, opens: ['antigravity', 'claude-code'], folders: ['/tmp/work'] }] } })
+    expect(canOpen.json.here).toBeUndefined()
+    expect(await h.call('GET', '/__dsh_a2a/user/session/open', h.tokens.tokList)).toMatchObject({ status: 403, json: { code: 'owner-delegate-scope' } })
+    expect(await h.call('GET', '/__dsh_a2a/user/session/open', h.tokens.tokPrompt)).toMatchObject({ status: 403, json: { code: 'owner-voice-required' } })
+    expect(await h.call('GET', '/__dsh_a2a/user/session/open', h.tokens.tokLegacy)).toMatchObject({ status: 403, json: { code: 'owner-voice-required' } })
+
+    // Non-held scanned session: prompt stays on sayInWindow (504 machine-silent), stop/answer(option) return 409 not-held
+    expect(await h.call('POST', '/__dsh_a2a/user/session/prompt', h.tokens.tokVoice, { id: 'claude-code:scan-1', mode: 'queue', text: 'hi', speaker: OWNER_SPEAKER, request_id: 'w-scan', browser: BROWSER })).toMatchObject({ status: 504, json: { code: 'machine-silent' } })
+    expect(await h.call('POST', '/__dsh_a2a/user/session/stop', h.tokens.tokPrompt, { id: 'claude-code:scan-1' })).toMatchObject({ status: 409, json: { code: 'not-held' } })
+    expect(await h.call('POST', '/__dsh_a2a/user/session/answer', h.tokens.tokVoice, { id: 'claude-code:scan-1', key: 'k1', option: 'once', speaker: OWNER_SPEAKER, request_id: 'a-scan', browser: BROWSER })).toMatchObject({ status: 409, json: { code: 'not-held' } })
+
+    // Reusing stop request_id across held and DSH sessions conflicts 409
+    h.setResponder(async () => ({ did: { ok: true, stopped: true } }))
+    expect(await h.call('POST', '/__dsh_a2a/user/session/stop', h.tokens.tokPrompt, { id: 'antigravity:held-1', request_id: 's-1' })).toMatchObject({ status: 200, json: { ok: true, stopped: true } })
+    expect(await h.call('POST', '/__dsh_a2a/user/session/stop', h.tokens.tokPrompt, { id: h.dshId, request_id: 's-1' })).toMatchObject({ status: 409, json: { code: 'request-id-conflict' } })
+
+    // Shared ownerOnlySpeaker checks + DSH option -> 400 option + harness: 'dsh' -> 409 harness
+    expect(ownerOnlySpeaker({ kind: 'bad', id: 'x', name: 'x' }, { delegate: { id: null, name: 'browser-owner' }, callerTaint: '' })).toMatchObject({ status: 400, code: 'speaker' })
+    expect(ownerOnlySpeaker({ kind: 'agent', id: 'a1', name: 'bot' }, { delegate: { id: null, name: 'browser-owner' }, callerTaint: '' })).toMatchObject({ status: 403, code: 'owner-voice-required' })
+    expect(ownerOnlySpeaker(OWNER_SPEAKER, { delegate: { id: null, name: 'browser-owner' }, callerTaint: '' })).toEqual({ ok: true, speaker: OWNER_SPEAKER })
+    const ansReq = { id: 'antigravity:held-1', key: 'k1', option: 'once', speaker: OWNER_SPEAKER, request_id: 'ans-g', browser: BROWSER }
+    for (const tok of [h.tokens.tokLegacy, h.tokens.tokPrompt]) {
+      expect(await h.call('POST', '/__dsh_a2a/user/session/answer', tok, ansReq)).toMatchObject({ status: 403, json: { code: 'owner-voice-required' } })
+    }
+    expect(await h.call('POST', '/__dsh_a2a/user/session/answer', h.tokens.tokVoice, { ...ansReq, speaker: undefined })).toMatchObject({ status: 403, json: { code: 'owner-voice-required' } })
+    expect(await h.call('POST', '/__dsh_a2a/user/session/answer', h.tokens.tokVoice, { ...ansReq, id: 'session-0000000000000001' })).toMatchObject({ status: 400, json: { code: 'option' } })
+    expect(await h.call('POST', '/__dsh_a2a/user/session/answer', h.tokens.tokVoice, { ...ansReq, answers: [{ id: 'q1', selected: ['Alpha'] }] })).toMatchObject({ status: 400, json: { code: 'answers' } })
+    const dshAns = await h.call('POST', '/__dsh_a2a/user/session/answer', h.tokens.tokVoice, { id: h.dshId, key: 'dsh-q-1', answers: [{ id: 'q1', selected: ['Alpha'] }], speaker: OWNER_SPEAKER })
+    expect(dshAns).toMatchObject({ status: 200, json: { ok: true, id: h.dshId, key: 'dsh-q-1', taken: true } })
+    expect(h.dshAnswered).toEqual([{ id: h.dshId, key: 'dsh-q-1', answers: [{ id: 'q1', selected: ['Alpha'] }] }])
+
+    // Concurrent in-flight identical request_id coalesces to 1 remote call, in-flight conflict returns 409, settled replay returns 200
+    let ansCount = 0
+    h.setResponder(async () => { ansCount++; await new Promise(r => setTimeout(r, 80)); return { did: { ok: true, taken: true } } })
+    const [a1, a2, aConflictInFlight] = await Promise.all([
+      h.call('POST', '/__dsh_a2a/user/session/answer', h.tokens.tokVoice, { ...ansReq, request_id: 'ans-coal' }),
+      h.call('POST', '/__dsh_a2a/user/session/answer', h.tokens.tokVoice, { ...ansReq, request_id: 'ans-coal' }),
+      h.call('POST', '/__dsh_a2a/user/session/answer', h.tokens.tokVoice, { ...ansReq, option: 'deny', request_id: 'ans-coal' }),
+    ])
+    expect(ansCount).toBe(1)
+    expect([a1.status, a2.status]).toEqual([200, 200])
+    expect(a2.json.replayed).toBe(true)
+    expect(aConflictInFlight).toMatchObject({ status: 409, json: { code: 'request-id-conflict' } })
+    expect(await h.call('POST', '/__dsh_a2a/user/session/answer', h.tokens.tokVoice, { ...ansReq, request_id: 'ans-coal' })).toMatchObject({ status: 200, json: { ok: true, taken: true, replayed: true } })
+    expect(ansCount).toBe(1)
+
+    // Open: owner-voice refusals, unsupported harness -> 409 harness, harness: 'dsh' without dshOpen -> 501 no-open-api, allowlist folder, onBehalfOf isolation, audit privacy
+    const openReq = { machine: h.machine.id, home: h.home, harness: 'antigravity', folder: '/tmp/work', speaker: OWNER_SPEAKER, request_id: 'op-base', browser: BROWSER }
+    expect(await h.call('POST', '/__dsh_a2a/user/session/open', h.tokens.tokPrompt, openReq)).toMatchObject({ status: 403, json: { code: 'owner-voice-required' } })
+    expect(await h.call('POST', '/__dsh_a2a/user/session/open', h.tokens.tokVoice, { ...openReq, harness: 'codex', request_id: 'op-codex' })).toMatchObject({ status: 409, json: { code: 'harness' } })
+    expect(await h.call('POST', '/__dsh_a2a/user/session/open', h.tokens.tokVoice, { harness: 'dsh', workspace: 'ws-1', speaker: OWNER_SPEAKER, request_id: 'op-dsh' })).toMatchObject({ status: 501, json: { code: 'no-open-api' } })
+    expect(await h.call('POST', '/__dsh_a2a/user/session/open', h.tokens.tokVoice, { ...openReq, folder: '/etc', request_id: 'op-etc' })).toMatchObject({ status: 400, json: { code: 'folder' } })
+    // One machine may have the sessions of two people: it is named with the home folder it told of.
+    for (const [i, home] of [undefined, '665544332211'].entries()) expect(await h.call('POST', '/__dsh_a2a/user/session/open', h.tokens.tokVoice, { ...openReq, home, request_id: `op-home-${i}` })).toMatchObject({ status: 404, json: { code: 'unknown-machine' } })
+    h.setResponder(async () => ({ did: { ok: true, id: 'antigravity:new-1' } }))
+    const o1 = await h.call('POST', '/__dsh_a2a/user/session/open', h.tokens.tokVoice, { ...openReq, request_id: 'op-1' }, { [ON_BEHALF_OF_HEADER]: JSON.stringify({ id: 'u1', name: 'A' }) })
+    expect(o1).toMatchObject({ status: 200, json: { ok: true, id: 'antigravity:new-1' } })
+    expect(readFileSync(h.auditPath, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l) as Record<string, unknown>).filter(r => r.action === 'open').slice(-2).map(r => [r.phase, r.target, r.harness])).toEqual([['accepted', undefined, 'antigravity'], ['delivered', 'antigravity:new-1', 'antigravity']])
+    const oConflict = await h.call('POST', '/__dsh_a2a/user/session/open', h.tokens.tokVoice, { ...openReq, request_id: 'op-1' }, { [ON_BEHALF_OF_HEADER]: JSON.stringify({ id: 'u2', name: 'B' }) })
+    expect(oConflict).toMatchObject({ status: 409, json: { code: 'request-id-conflict' } })
+    expect(readFileSync(h.auditPath, 'utf8')).not.toContain(BROWSER.id)
+
+    // Closed default assistant write allowlist refuses /open; all new refusal codes have non-fallback next steps
+    expect(typeof parseAssistantScope({ enabled: true, allow: ['api'], apiWriteAllow: ['/__dsh_a2a/user/session/open'] })).toBe('string')
+    const fb = userSessionRefusalNext('__unknown__')
+    for (const c of ['not-held', 'option', 'unknown-machine', 'harness', 'not-signed-in', 'folder', 'failed']) {
+      expect(userSessionRefusalNext(c)).not.toBe(fb)
+    }
+  })
+
+  it('returns unified 504 machine-silent on offline/timeout and releases request_id so retry asks the machine again', async () => {
+    const reports = new MachineReports('', () => 1_760_000_000_000)
+    const parsedRep = readMachineReport({ machine: { id: '112233445566', name: 'laptop' }, home: 'aabbccddeeff', opens: ['antigravity'], folders: ['/tmp/work'], sessions: [] })
+    if (typeof parsedRep === 'string') throw new Error(parsedRep)
+    reports.take(parsedRep.report, 'rep1')
+    const stubProof = { ok: true, delegate: { id: 'voc1', name: 'voice' }, scope: ['session.owner-voice'], commit: () => true } as never
+    const baseOpen = { machine: '112233445566', home: 'aabbccddeeff', harness: 'antigravity', folder: '/tmp/work', speaker: OWNER_SPEAKER, browser: BROWSER }
+    const offline = await heldOpen({
+      reports, asks: { hears: () => false, does: async () => undefined } as never,
+      stopIdem: new PromptIdempotency(), answerIdem: new PromptIdempotency(), openIdem: new PromptIdempotency(),
+      auditRefusal: () => {},
+    }, stubProof, baseOpen, { auditRequestId: 'aud-off', clientRequestId: 'open-off-1' })
+    expect(offline).toMatchObject({ status: 504, response: { ok: false, code: 'machine-silent', error: 'laptop did not answer in time', next: expect.stringContaining('same request_id') } })
+
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    try {
+      const h = await startHost()
+      let calls = 0
+      let markPickedUp!: () => void
+      const pickedUp = new Promise<void>(r => { markPickedUp = r })
+      h.setResponder(async () => {
+        calls++
+        if (calls === 1) { markPickedUp(); return null }
+        return { did: { ok: true, id: 'antigravity:retried-1' } }
+      })
+      const body = { machine: h.machine.id, home: h.home, harness: 'antigravity', folder: '/tmp/work', speaker: OWNER_SPEAKER, request_id: 'open-timeout-1', browser: BROWSER }
+      const p1 = h.call('POST', '/__dsh_a2a/user/session/open', h.tokens.tokVoice, body)
+      await pickedUp
+      await vi.advanceTimersByTimeAsync(31_000)
+      expect(await p1).toMatchObject({ status: 504, json: { code: 'machine-silent', next: expect.stringContaining('same request_id') } })
+      const p2 = await h.call('POST', '/__dsh_a2a/user/session/open', h.tokens.tokVoice, body)
+      expect(p2).toMatchObject({ status: 200, json: { ok: true, id: 'antigravity:retried-1' } })
+      expect(calls).toBe(2)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('handles does throw without unhandledRejection, drops asks+queued when lost, and accepts 8 full-asks sessions under 2 MiB', async () => {
+    const unhandled: unknown[] = [], logged: string[] = []
+    const onUnhandled = (e: unknown) => { unhandled.push(e) }
+    process.on('unhandledRejection', onUnhandled)
+    try {
+      let now = 1_760_000_000_000
+      const reports = new MachineReports('', () => now)
+      const parsed = readMachineReport({
+        machine: { id: 'aabbccddeeff', name: 'mac-err' }, home: '112233445566',
+        opens: ['antigravity'], folders: ['/tmp/w'],
+        sessions: [{
+          id: 'antigravity:s1', name: 's1', harness: 'antigravity', state: 'idle', say: true, folder: '/tmp/w', asksFirst: true, queued: 2,
+          asks: [{ key: 'k1', at: now, kind: 'execute', title: 'run', command: 'echo 1', options: [{ key: 'o1', kind: 'allow_once', name: 'Allow' }] }],
+        }],
+      })
+      if (typeof parsed === 'string') throw new Error(parsed)
+      reports.take(parsed.report, 'rep1')
+
+      now += MACHINE_LOST_MS + 1_000
+      const lostRow = reports.sessions().find(s => s.id === 'antigravity:s1')
+      expect(lostRow?.state).toBe('lost')
+      expect(lostRow?.asks).toBeUndefined()
+      expect(lostRow?.queued).toBeUndefined()
+
+      now -= MACHINE_LOST_MS + 1_000
+      const out = await heldOpen({
+        reports,
+        asks: { hears: () => true, does: async () => { throw new Error('boom-does') } } as never,
+        stopIdem: new PromptIdempotency(), answerIdem: new PromptIdempotency(), openIdem: new PromptIdempotency(),
+        auditRefusal: () => {},
+      }, { ok: true, delegate: { id: 'voc1', name: 'voice' }, scope: ['session.owner-voice'], commit: () => true } as never, {
+        machine: 'aabbccddeeff', home: '112233445566', harness: 'antigravity', folder: '/tmp/w', speaker: OWNER_SPEAKER, browser: BROWSER,
+      }, { auditRequestId: 'aud-1', clientRequestId: 'req-throw-1' })
+      await new Promise(r => setImmediate(r))
+      expect(out).toMatchObject({ status: 500, response: { ok: false, code: 'deliver-failed' } })
+      // What breaks before a machine is asked is told to the log, and the same request may be sent again.
+      const openIdem = new PromptIdempotency()
+      const broken = await heldOpen({
+        reports, asks: { hears: () => true } as never, stopIdem: new PromptIdempotency(), answerIdem: new PromptIdempotency(), openIdem, auditRefusal: () => {}, warn: m => { logged.push(m) },
+        dshOpen: { service: () => { throw new Error('boom-host') } } as never,
+      }, { ok: true, delegate: { id: 'voc1', name: 'voice' }, scope: ['session.owner-voice'], commit: () => true } as never, { harness: 'dsh', workspace: 'ws-1', speaker: OWNER_SPEAKER }, { auditRequestId: 'aud-2', clientRequestId: 'req-throw-2' })
+      expect(broken).toMatchObject({ status: 500, response: { ok: false, code: 'deliver-failed' } })
+      expect(JSON.stringify(broken)).not.toContain('boom-host')
+      expect([logged.length, logged[0]?.includes('boom-host'), openIdem.lookup('req-throw-2')]).toEqual([1, true, undefined])
+      expect(unhandled).toEqual([])
+    } finally {
+      process.off('unhandledRejection', onUnhandled)
+    }
+
+    const h = await startHost()
+    const payload = {
+      machine: { id: 'ccddee112233', name: 'mac-8full' },
+      home: '665544332211',
+      sessions: Array.from({ length: 8 }, (_, s) => ({
+        id: `antigravity:full-${s}`, name: `满载会话${s}`, harness: 'antigravity', state: 'stopped', why: 'dialog',
+        ...heldRow({
+          id: `antigravity:full-${s}`, harness: 'antigravity', folder: '/tmp/work', name: `满载会话${s}`, state: 'stopped', why: 'dialog',
+          asksFirst: true, running: true, mtimeMs: 100, waits: [],
+          asks: Array.from({ length: 10 }, (_, k) => ({
+            key: `k-${s}-${k}`, at: 1000 + k, kind: 'edit', title: '确认修改'.repeat(60), command: '令'.repeat(4_500),
+            changes: Array.from({ length: 10 }, (_, c) => ({ path: `/tmp/work/f${c}.ts`, before: '旧'.repeat(4_000), after: '新'.repeat(4_000) })),
+            options: [{ key: 'o1', kind: 'allow_once', name: 'Allow' }],
+          })),
+        }),
+      })),
+    }
+    expect(Buffer.byteLength(JSON.stringify(payload), 'utf8')).toBeLessThan(REPORT_BODY_MAX_BYTES)
+    const rep = await h.call('POST', '/__dsh_a2a/user/sessions', h.tokens.tokRep, payload)
+    expect(rep).toMatchObject({ status: 200, json: { ok: true, count: 8 } })
+  })
+})
