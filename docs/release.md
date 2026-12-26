@@ -9,6 +9,83 @@
 
 本节在发版前由发版 PR 补全；有不能漏的升级注意时先记在这里。
 
+## 0.8.30（正式版，发布为 GitHub Release）
+
+- 发布方式：同 0.8.29，只发 GitHub Release，包括附注标签、说明和 `npm pack` 的 tgz 附件，不发 npm。npm 上 `latest` 是 0.8.24，`preview` 是 0.8.10-hotfix.8。
+- 截点与发布：
+  - 发版 PR 以分支名 `next/0.8` 为基线。
+  - 合入后，在合并提交上打附注标签 `v0.8.30`，在该提交的干净检出上 `npm pack`，tgz 作为 Release 附件，Release 标为 Latest。
+  - tgz 的字节数、SHA-256 与 SHA-1 写在 Release 页面上。
+- 范围：`v0.8.29`（`56254e05`）之后合入 `next/0.8` 的 9 个 PR，用 `git log --first-parent v0.8.29..<截点>` 逐个核对。
+- 本次发布不含节点装版。
+
+### 升级注意
+
+- 账本和配置的格式都没变，直接装上就行，退回 0.8.29 也是直接换包。退回以后，范围里写着 `session.reset`、`session.files`、`session.model` 的委托 0.8.29 不认，在它上面再签发或吊销任何一份委托，这些就没了，升回来要重新配对。以后退回 0.8.30 不再这样：它不认识的委托原样留着（那时页面上不列，要吊销得写编号：`a2a-net user revoke <编号>`）。
+- 新的委托范围要在配对时写明，旧委托不会自己多出来：原地清空会话要 `session.reset`，换模型要 `session.model`（没有范围的完整委托本来就能）；看会话的文件要 `session.files`，**没有范围的完整委托也不含它**。
+- 原地清空要宿主上装着插件 `dsh-session-inplace-reset`（0.13.8 起），没装时写明没有。
+- 属主在网页上给会话换模型，和在 DSH 自己的页面上换一样：换成哪个，这台宿主之后新开的会话也用哪个。
+- 只发给宿主本机名、没说给哪个会话的活（`a2a-net tell-host`），不再交给正在卸下去睡觉的会话，由别的已加载会话接，没有就当场拒掉。
+
+### 新增
+
+- #1683：**属主把一个会话原地清空**（`/__dsh_a2a/user/session/reset`）：会话号不变，日志换成最近几轮的简短交接，原来的日志另存。先看再做：能不能清、会放回去什么、不能时为什么。定时任务不动，模型、权限、计划模式、目标、排着的话放回去，放不回去的写明。没办成时会话照旧；停在半路的写明没办完，收了尾才再有话说给它。
+- #1684：**看得出一个会话此刻怎么样**：最新一页事件旁边写 `now`：在干活还是停着、从什么时候开始、最近一次有动静是什么时候、用哪个模型和思考等级、上下文用了多少、它自己列的待办；一轮从哪开始、怎么结束的也在事件里，运行代码时又调了哪些工具写在结果那条上。
+- #1684：**名单上看得出谁在等属主、谁的最后一轮断了**：会话问了话、等人看计划、要人批准用工具时，写它在等什么、从什么时候等起（`waiting`，要 `session.read`）；最后一轮出错、被截断、做到一半宿主停了，写怎么断的（`failed`）。
+- #1689：**属主看会话做出来的文件**（`/__dsh_a2a/user/session/files`、`…/file`）：只看，不能改也不能删；只到那个会话此刻干活的文件夹，睡着的也看得到；名字像密钥、口令的（`.env`、`密码.txt`、`clientSecret.json` 这类），和 `.ssh`、`.git` 这类文件夹里的，名单上写着、内容不给，只看名字，不看文件里写了什么；看了哪个文件，那台机器记一笔。
+- #1690：**属主给会话换模型和思考等级**（`/__dsh_a2a/user/session/model`）：列出能换的和每个有哪几档，从会话的下一步起生效。
+- #1687：**地址里带上会话编号，DSH 的页面直接打开那个会话**：`http://<节点>/#a2a-session=<会话编号>`，给别处的会话名单做链接用。
+- #1687：**宿主自己去取发布包**：`a2a-net user node install <包.tgz> --from-release` 只发版本号和校验和，节点自己从 GitHub 取那一版，核对过再装。线路慢、五分钟传不完整个包的宿主也能升级；对面要先装上这一版。
+- #1686：**配对页用大白话写明一份委托能做什么**、有效到哪天，已签发的能在页面上吊销。
+
+### 修复
+
+- #1685：属主对一个睡着的会话说话、叫不醒它时，写明为什么：内存不够、这台设了不加载它、还在加载、上次清空没收尾、加载出错；以前只说「没在运行」。加载着、但此刻不接话的会话，停止也管用了。
+- #1682：健康提醒和团队页里「宿主包的磁盘版本与运行中不一致」只看宿主自己那一份，不再把别处装的另一个版本算进来。
+- #1682：会话页一直开着时，宿主少做重复的事：大的打包日志从上次走到的地方接着读，名单一次只读一遍 `joined.json`。
+- #1682：`a2a-net user report --interval` 对着一问就答「没有」的宿主，歇一秒再问；`user pair` 要的范围宿主还不认识时，直说先升级宿主。
+- #1688：后台没人等结果的几件活，出了错写进日志，别的照做；插件在宿主启动途中重新加载过的，网页地址由新的那份登记；已归档的会话不再被催办。
+
+### 已知限制
+
+- 经中继首接与只经中继可达的对端（#1477 3b-5）：
+  - CLI 名片（`/a2a/cli/<handle>`）R 不转。家在只经 R 可达的主机上的 CLI 客户端，本机读不到它的 CLI 名片：回执回送与在线核对、体检里核调用方 CLI 的家、画布准入、请求恢复都用不上它（3b-6 之后再做）。
+  - 经 R 读到的名片如果带着 `peers` 推荐表，推荐的地址照样进本机的对端列表。它们多半在对端那一侧，本机随后直连去探，探不通由淘汰和冷却收住。
+  - 中继带消息、回执、名片和体检。团队的派活、CLI 身份、请求恢复、取文件、读会话日志都要两台直连。
+  - 经中继的待定项不收 `admit`。
+  - A 留着的提出只在内存里，留到邀请过期，至多 15 分钟。提出已送到 B、A 还没写下自己一半时 A 重启，再用同一份邀请提出会被 B 拒（邀请已花掉），要请 B 的属主另发一份。B 上那条待定项由 B 的属主拒掉，或 24 小时后过期。
+  - 本机名片连同蓝图超过 32 KiB 时提不出（`card-too-large`），要先减本机的 zone 记录。
+  - 还没在在用节点上验收（3b-6）。
+- 开关 `originClaimPinnedKeys` 开着时，钉选验过的已配对主机若在本机缓存里没有未过期的名片，宿主用配对记录拼一张不签名的身份卡。要签名名片的面（如画布写入）用不上它，这类请求仍要本机缓存里有对方的名片（#1580）。
+- 升级前已经被归档掉子单的分单父单不会自动恢复，仍停在未结。被归档的子单可以在 `<team>/archive/state-<日>.jsonl` 里读回（#1505）。
+- `run_code` 程序里，`${…}` 中出现反引号（嵌套模板串，或那里的字符串、正则、注释里的反引号）时，后面的模板串仍会配错；`${…}` 里写的字符串不单独读出，它拼出的调用单独出卡。两者都是多出卡的方向（#1513）。
+- 路由席到保留期满还没整合的拆分冲突，仍随父单归档离开，冲突记录不进归档；在这之前团队健康一直报着它（#1510 第 3 项，#1534）。拆分清理时子单停不下来、它的请求又已离开时，这条清理会一直留着；手动停掉那个子单，下一次归档就会收掉（#1514 评审）。
+- 一轮派单里有多名成员拒收同一张工单时，只记最后一名：之前拒收的成员不算它手上的工作，仍可能赶在团队重试之前被空闲卸载（#1569 评审 N2）。
+- 各子单声明不一致、没有整合而正式结果已经结算的拆分，声明仍留在交付账本里，等保留期归档拆分才离开；保留期关着时一直占着待定名额（#1550 PE3）。
+- 宿主读不到承办队列的成员（远端成员、Pi 成员、已卸载的成员）仍按认领放行压住的输入：认领对不上的，之后的输入照旧压着（#1565）。
+- 席位处在维护阶段时（属主发 `/compact`，或席位加载时初始化），宿主读到它空闲，这期间到达的每条输入各发一张卡，不合成一张。维护结束后席位照常按顺序取走，输入不丢也不卡（#1577 复评应改）。
+- `a2a-net serve` 缺运行时包时打印的安装行是 `npm i @nelsonlongxiang/dsh-open-a2a-net@0.8.30 …`，npm 上可能还没有这个版本：把第一个包换成 Release 的 tgz 路径，其余照抄。
+- 宿主重启后，远端会话成员和 Pi 席位上保留的运行中派单也按回合结束结清（#1591）。它们的回合跑在自己的主机上，本机重启时可能还没跑完：这时让出的执行槽可能先派给别的单，卡片排进或插进那个还在跑的回合；之后迟到的回合结束被忽略，不丢单（#1591 评审 A1）。
+- 中继：不结清的回执（`acknowledged`、`progress`、带 `question` 的 `attention`）、经中继的跨主机交接、经中继发到 B 上 CLI 信箱的任务和 B 没验明调用方的任务，B 的结果仍走对端通道，B 连不到 A 时送不到。授权在 B 收下任务后被撤销或过期时，这个任务的结果停在 B 的回执外发箱里，等属主处理。按任务号查结果、请求恢复等其他请求仍直连 B；读名片自 0.8.18 起经 R（`docs/design/1477-relay-back.md` §8，`docs/design/1477-relay-send.md` §6，`docs/design/1477-relay-first-contact.md` §13 第 6 项）。
+- 钉选开关关掉时（#1599）：经中继收进 CLI 信箱、跨主机交接和请求恢复的在办任务不进 `relay-rollback.json` 的清单（`docs/design/1477-relay-back.md` §10、`docs/design/1477-wire-options.md` §8）。清单只在热更新把开关改成关时写；改启动配置后重启关掉的，不写清单，`relayRollback` 为 null。
+- DSH 0.3.0 的宿主上，桌面应用自己的登录不算属主，属主操作回 403：从浏览器登录后再做（#1635）。
+- 工作台上「没睡」的原因是最近一次检查（每五分钟一次）看到的，之后有变化要等下一次检查才更新。
+- 没有一个会话加载着时，发到宿主裸团队名（只写团队，不写会话或画布）的请求会被拒，答「No live DSH agent is available to accept this message.」。所有会话都睡着的宿主更容易遇到。写明会话或画布，就会叫醒它（#1632）。
+- 会话在自己的回合里换到一个还没有会话用过的目录，或者在自己的目录里写下第一个技能就接着走下一步，睡下后仍留在内存里，一般到宿主重启才放掉（#1633 评审）。
+- superagent 团队里，睡着时才编进来的会话，观察者要等它再载入过一次，才读得到它最近的对话；0.8.24 读得到（#1665）。
+
+### 本版全部 PR（新到旧，共 9 个）
+
+- feat(user): the owner chooses a session's model and how hard it thinks [#1690](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1690)
+- feat(user): the owner looks at the files a session made [#1689](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1689)
+- fix: more of the work nobody waits for is told to the log when it fails [#1688](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1688)
+- feat: an address opens one session in the host's page; a node fetches the release it is to install [#1687](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1687)
+- feat(pages): the pairing page says in plain words what a program may do, and can take it back [#1686](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1686)
+- feat(user): whoever speaks to a session that could not be loaded hears why [#1685](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1685)
+- feat(user): a page of events and the owner's list say how a session stands, that it waits, and how its turns ended [#1684](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1684)
+- feat(user): the owner empties a session in place, and what hangs on it stays [#1683](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1683)
+- fix: a newer version's delegates are kept, and a session page left open costs its host little [#1682](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1682)
+
 ## 0.8.29（正式版，发布为 GitHub Release）
 
 - 发布方式：同 0.8.28，只发 GitHub Release，包括附注标签、说明和 `npm pack` 的 tgz 附件，不发 npm。npm 上 `latest` 是 0.8.24，`preview` 是 0.8.10-hotfix.8。
