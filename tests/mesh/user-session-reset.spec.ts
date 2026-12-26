@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { expect, it, onTestFinished, vi } from 'vitest'
 import { symbols, type Context } from '@deepseek-ai/cordis'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
-import { postJson, runContext, tmpHome } from './harness.ts'
+import { postJson, runContext, tmpHome, warned } from './harness.ts'
 import { NodeStore } from '../../src/node-store.ts'
 import { ASKS, HAS, host, known, words, type Words } from './owner-sessions.ts'
 
@@ -115,6 +115,8 @@ function takesTurns({ has: { agent }, rules }: Resettable) {
 }
 
 const SLEPT = 'said while it slept', REMINDED = expect.stringContaining('o/r#172')
+/** What whoever speaks to it hears as long as a reset leaves it so. */
+const SHUT = { code: 'not-live', why: 'reset', error: 'nothing is said to the session as its last reset left it; a2a/plugin.log on the host says why', next: expect.stringContaining('its last reset is over') }
 const SINCE = '2026-12-01T00:00:00.000Z', OWED = { state: 'closed', remind_pending: true }, UNFINISHED = async () => ({ operations: [{ operationId: 'o1' }], issues: [] })
 const file = (home: string, name: string, content: object): void => { writeFileSync(join(home, 'a2a', name), JSON.stringify(content)) }
 /** The session carries a node, which waits for this on GitHub, or has something to tell about it. */
@@ -279,6 +281,19 @@ it('gives one that did not get its permission back nothing of what waited, and n
   await h.route('count the boxes'); expect(read).toEqual([['count the boxes', 'the default']])
 })
 
+it.each(['when the reset of it stands halfway', 'when the host did not let go of it'] as const)('stops one that nothing is said to when it is at work all the same, on the page of the host: %s', async when => {
+  const home = known(), cancel = vi.fn(({ sessionId }: { sessionId: string }) => ({ accepted: sessionId === HAS })), stop = (h: Resettable) => h.call('POST', 'user/session/stop', { id: HAS }); if (when.includes('halfway')) halfway(home)
+  const h = await resettable(when.includes('halfway') ? { home, stored: {} } : {}); Object.assign(h.controller, { cancel })
+  if (when.includes('halfway')) { h.plugin.sessionResetRecoveryStatus = UNFINISHED; expect(await stop(h)).toMatchObject({ status: 409, code: 'not-live', next: expect.stringContaining('nothing to stop') }); h.load() } else { const plugin = held(h, 'after', true); await h.reset(); await plugin.there; plugin.go(); expect(await h.over()).toMatchObject({ shut: true }) }
+  expect(await stop(h)).toMatchObject({ ok: true, stopped: false }); expect(cancel).not.toHaveBeenCalled()
+  h.has.agent.status = 'running'; expect(await stop(h)).toMatchObject({ ok: true, stopped: true }); expect(cancel).toHaveBeenCalledTimes(1); expect(await says(h, 'go on')).toMatchObject({ status: 409, code: 'not-live' })
+})
+
+it('keeps what the plugin says of itself in the log of the host', async () => {
+  const home = known(); halfway(home); const h = await resettable({ home, stored: {} }), log = warned(h.node.ctx); h.plugin.sessionResetRecoveryStatus = async () => { throw new Error('cannot read /made/up/place') }
+  expect(await says(h, 'go on')).toEqual({ status: 409, ok: false, ...SHUT }); expect(log).toEqual([expect.stringContaining('/made/up/place')])
+})
+
 it('empties none whose permission the host has no name for', async () => {
   const h = await resettable(); h.presets.names.splice(0, 1)
   expect(await h.look()).toMatchObject({ can: false, code: 'not-resettable', error: expect.stringContaining('(read-only)') })
@@ -290,7 +305,7 @@ it('says nothing to one that the host did not let go of, and names what waited; 
   const home = known([SLEPT]), done = waitsForGitHub(home), again = looks(), h = await sleeps(home), read = takesTurns(h), plugin = held(h, 'after', true)
   await h.reset({ queue: 'keep' }); await plugin.there; const work = h.route('count the boxes'), word = says(h, 'hello'); done(); await until(() => { expect(h.keeps()).toEqual([SLEPT, expect.anything()]) }); plugin.go()
   const { step, error, shut, missing } = await h.over(); expect([step, error, shut, missing.map(({ was }: { was: string }) => was)]).toEqual(['failed', expect.stringContaining(STAYS), true, ['p large', 'read-only', 'on', 'left over', SLEPT]])
-  expect(await work).toMatchObject({ ok: false, error: expect.stringContaining(STAYS) }); expect(await word).toMatchObject({ status: 409, code: 'not-live' })
+  expect(await work).toMatchObject({ ok: false, error: expect.stringContaining(STAYS) }); expect(await word).toMatchObject({ status: 409, ...SHUT })
   await again(); expect([read, h.said(), h.keeps()]).toEqual([[], [], [expect.objectContaining({ content: [{ type: 'text', text: REMINDED }] })]])
   // Whoever has something to say to it asks for that once more.
   const down = takesDown(h, () => { h.unload() }); expect(await says(h, 'go on')).toMatchObject({ ok: true }); expect(down).toHaveBeenCalledTimes(1)
@@ -383,7 +398,7 @@ it.each([['loaded anew', false], ['as the host has it loaded', true]])('leaves o
   h.plugin.sessionResetExecute.mockImplementationOnce(async () => { operations.push({ operationId: 'o1' }); throw new Error('halfway') })
   await h.reset({ queue: 'keep' }); const { missing, ...last } = await h.over(); expect(last).toMatchObject({ step: 'failed', error: 'cannot go back', shut: true }); expect(missing.map(({ was }: { was: string }) => was)).toEqual(['p large', 'read-only', 'on', 'left over'])
   // Its log may be elsewhere: nobody has it loaded. What was kept for it still is, and not named.
-  expect(await h.route('count the boxes')).toMatchObject({ ok: false, error: expect.stringContaining('not over') }); expect(await says(h, 'go on')).toMatchObject({ status: 409, code: 'not-live' }); await expect(due(h)).rejects.toThrow('not over'); await again()
+  expect(await h.route('count the boxes')).toMatchObject({ ok: false, error: expect.stringContaining('not over') }); expect(await says(h, 'go on')).toMatchObject({ status: 409, ...SHUT }); await expect(due(h)).rejects.toThrow('not over'); await again()
   expect(h.controller.resolveAgent).not.toHaveBeenCalled(); expect(h.keeps()).toEqual([SLEPT])
   // The host has it loaded all the same, for a page that opens it.
   h.load(); await again(); expect(await h.route('count the boxes')).toMatchObject({ ok: false }); expect(h.said()).toEqual(['left over']); if (!stays) h.unload()
@@ -397,7 +412,7 @@ it('does not hand one whose reset stands halfway to what waits in line for it, w
   h.controller.resolveAgent.mockImplementationOnce(async () => { await new Promise<void>(open => { no = open }); throw new Error('no room for it now') })
   const other = h.call('POST', 'user/session/prompt', { id: OTHER, text: 'hello', mode: 'queue' }); await until(() => { expect(h.controller.resolveAgent).toHaveBeenCalledTimes(1) })
   const work = h.route('count the boxes'); await pause(); h.load(); await pause(); no()
-  expect(await work).toMatchObject({ ok: false, error: expect.stringContaining('not over') }); expect(await other).toMatchObject({ status: 409, code: 'not-live' }); expect([read, h.said()]).toEqual([[], []])
+  expect(await work).toMatchObject({ ok: false, error: expect.stringContaining('not over') }); expect(await other).toMatchObject({ status: 409, code: 'not-live', why: 'failed', error: 'the host could not load the session; a2a/plugin.log on it says why' }); expect([read, h.said()]).toEqual([[], []])
 })
 
 it('is done, although whoever waited for it could not have it loaded', async () => {
@@ -453,11 +468,16 @@ it('passes over the schedules of a host whose own look at them was there first',
   await h.reset(); expect(await h.over()).toMatchObject({ step: 'done' })
 })
 
+it('leaves one that sleeps alone when the host is set never to load it, and so does whoever speaks to it', async () => {
+  const h = await resettable({ home: known(), stored: {}, wakeExcludeSessions: [HAS] }), no = { code: 'not-live', why: 'excluded', next: expect.stringMatching(/wakeExcludeSessions.*runs out of memory/) }
+  expect(await h.look()).toMatchObject({ can: false, ...no }); expect(await says(h, 'go on')).toMatchObject({ status: 409, ...no }); expect(h.controller.resolveAgent).not.toHaveBeenCalled()
+})
+
 it('leaves one that sleeps alone when there is no room to load it: that takes what loading it does', async () => {
   const h = await resettable({ home: known(), stored: {}, wakeMemoryBudgetMiB: 3_000 }), MiB = 2 ** 20
   h.node.ctx.provide('a2aWakeMemoryReader' as never, (() => ({ rss: 900 * MiB, heapUsed: 4_200 * MiB, heapSizeLimit: 4_288 * MiB })) as never); h.controller.resolveAgent.mockClear()
-  expect(await h.look()).toEqual({ status: 200, ok: true, id: HAS, can: false, code: 'not-live', error: expect.stringContaining('4200.0 MiB'), next: expect.stringContaining('open the session') })
-  expect(await h.reset()).toMatchObject({ status: 409, code: 'not-live' })
+  const no = { code: 'not-live', why: 'memory', error: expect.stringContaining('4200.0 MiB'), next: expect.stringMatching(/have gone to sleep.*runs out of memory/) }
+  expect(await h.look()).toEqual({ status: 200, ok: true, id: HAS, can: false, ...no }); expect(await h.reset()).toEqual({ status: 409, ok: false, ...no })
   for (const never of [h.observeSession, h.controller.resolveAgent, h.plugin.sessionResetExecute]) expect(never).not.toHaveBeenCalled()
   // The one that is loaded needs no more of it.
   h.load(); expect(await h.look()).toMatchObject({ can: true })

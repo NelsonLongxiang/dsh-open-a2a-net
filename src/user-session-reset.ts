@@ -10,6 +10,7 @@ import { randomUUID } from 'node:crypto'
 import type { KeptWord, KeptWords } from './kept-words.ts'
 import { TRANSCRIPT_PAGE_CHARS_MAX, within } from './session-transcript.ts'
 import { keptKey, shownText, wordsFor, type QueuedWords } from './user-session-queue.ts'
+import type { NotWoken } from './wake-guard.ts'
 
 export interface ModelChoice { readonly provider: string; readonly model: string; readonly reasoningEffort?: string }
 interface Goal { readonly objective: string; readonly phase: string; readonly maxGoalRounds: number; readonly blockedReason?: unknown }
@@ -88,7 +89,7 @@ export interface SessionResetDeps {
   /** Whether it is being loaded or unloaded. */
   moving(id: string): boolean
   /** Why one that is not loaded may not be now: to say what hangs on it takes its whole log, as loading it does. */
-  mayNotLoad(id: string): string | undefined
+  mayNotLoad(id: string): NotWoken | undefined
   /** What the host says goes on in a session, the schedules that will wake it among it. */
   activity(id: string): Promise<ReadonlyArray<{ readonly kind: string; readonly items: ReadonlyArray<{ readonly label?: string }> }>>
   /** What the host derives from a session's log, loaded or not, and whether somebody stopped it (`stopped`). */
@@ -125,6 +126,7 @@ export interface ResetLook {
   /** Why not. */
   readonly code?: string
   readonly error?: string
+  readonly why?: NotWoken['why']
   /** The turns in its log; null when it is too large to count them. This and what follows is said when there can be one. */
   readonly turns?: number | null
   /** What the account will have: so many messages, of so many of the last turns at most. */
@@ -139,7 +141,7 @@ export interface ResetLook {
   readonly stopped?: true
   readonly last?: SessionReset
 }
-export type ResetRefusal = { readonly status: number; readonly code: string; readonly error: string }
+export type ResetRefusal = { readonly status: number; readonly code: string; readonly error: string; readonly why?: NotWoken['why'] }
 
 const reason = (error: unknown): string => error instanceof Error ? error.message : String(error)
 const RUNNING: ReadonlySet<SessionReset['step']> = new Set(['words', 'log', 'back'])
@@ -190,10 +192,10 @@ export class SessionResets {
   /** What a reset would do to a session, and whether there can be one now. Changes nothing. */
   async look(id: string): Promise<ResetLook> {
     const { d } = this, told = (): Pick<ResetLook, 'last'> => { const last = d.last.get(id); return last === undefined ? {} : { last: this.shut(id) ? { ...last, shut: true } : last } }
-    const not = async ({ code, error }: { readonly code: string; readonly error: string }): Promise<ResetLook> => {
+    const not = async ({ code, error, why }: Omit<ResetRefusal, 'status'>): Promise<ResetLook> => {
       // What is back is not missing, whatever stands in the way now. Of one that is not loaded that takes its whole log: there it is told as it was.
       if (d.agent(id) !== undefined && (d.last.get(id)?.missing ?? []).length > 0) await this.looked(id).catch(() => { /* nor when it cannot be read */ })
-      return { can: false, code, error, ...told() }
+      return { can: false, code, error, ...(why !== undefined ? { why } : {}), ...told() }
     }
     const before = this.running.has(id) ? undefined : await this.unfinished(id), no = this.obstacle(id) ?? before
     if (no !== undefined) return await not(no)
@@ -245,8 +247,8 @@ export class SessionResets {
     if (typeof plugin === 'string') return { status: 501, code: 'no-reset-plugin', error: plugin }
     if (this.running.has(id)) return RESETTING
     if (d.moving(id) || (agent !== undefined && agent.status !== 'idle')) return BUSY
-    const why = agent === undefined ? d.mayNotLoad(id) : undefined
-    return why === undefined ? undefined : { status: 409, code: 'not-live', error: `the session is not loaded, and may not be now: ${why}` }
+    const asleep = agent === undefined ? d.mayNotLoad(id) : undefined
+    return asleep === undefined ? undefined : { status: 409, code: 'not-live', ...asleep }
   }
 
   /**

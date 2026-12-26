@@ -327,7 +327,12 @@ export function within<T>(work: Promise<T>, ms: number): Promise<T | undefined> 
 /** The slice of the host's session controller the resume needs. */
 export interface ResumeFace<T> {
   /** resolve-or-resume: answers the live agent, or a result carrying an error. */
-  resolveAgent(id: unknown): Promise<{ agent?: T; error?: { message?: string } } | undefined>
+  resolveAgent(id: unknown): Promise<{ agent?: T; error?: { message?: string } }>
+}
+
+/** Loading a session takes longer than whoever waits for it does: the host goes on with it. */
+export class StillLoading extends Error {
+  constructor(waitedMs: number) { super(`the session was not loaded within ${String(waitedMs / 1000)} s; the host goes on with it`) }
 }
 
 /**
@@ -338,7 +343,8 @@ export interface ResumeFace<T> {
 export async function resumeReleasedMember<T>(face: ResumeFace<T> | undefined, id: unknown, timeoutMs: number): Promise<T> {
   if (face === undefined) throw new Error('sessionController unavailable')
   const result = await within(face.resolveAgent(id), timeoutMs)
-  if (result?.agent === undefined) throw new Error(result?.error?.message ?? 'resume after idle unload did not return an agent')
+  if (result === undefined) throw new StillLoading(timeoutMs)
+  if (result.agent === undefined) throw new Error(result.error?.message ?? 'resume after idle unload did not return an agent')
   return result.agent
 }
 

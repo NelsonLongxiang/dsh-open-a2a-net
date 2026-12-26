@@ -70,7 +70,7 @@ beforeEach(async () => {
       req.on('data', (c: Buffer) => { size += c.length; if (size > (maxBytes ?? 10_000)) over = true; else chunks.push(c) })
       req.on('end', () => { if (over) { res.writeHead(413); res.end('{}'); return } use(JSON.parse(Buffer.concat(chunks).toString('utf8'))) })
     },
-    liveSessions: { has: id => live.includes(id), get: id => (live.includes(id) ? agent : undefined), keys: () => live }, awaken: id => awaken(id) as Promise<void>, asleepRow: id => rests.get(id),
+    liveSessions: { has: id => live.includes(id), get: id => (live.includes(id) ? agent : undefined), keys: () => live }, awaken: id => awaken(id), asleepRow: id => rests.get(id),
     joinedSessions: { has: id => [LIVE, COLD, ARCHIVED].includes(id), list: () => [LIVE, COLD, ARCHIVED] },
     archived: id => id === ARCHIVED, sessionLogRoots: () => [join(dir, 'sessions')], scanSessionLogList: () => [...logs].map(([id, mtimeMs]) => ({ id, mtimeMs })),
     nameOf: () => '席位一', teamOf: () => 'ops', roleOf: id => (id === LIVE ? 'member' : null), taint, heardAt: id => id === LIVE ? heardAt : undefined, asked: id => id === LIVE ? asked : [],
@@ -247,6 +247,37 @@ describe('a seat that sleeps', () => {
     await call('POST', path, owner(), { action: 'withdraw', release: done.json.release })
     expect(awaken).toHaveBeenCalledTimes(1)
     expect(armed(COLD)).toBe(false)
+  })
+  it('gets nothing when it could not be loaded: whoever spoke hears why, and what to do about that', async () => {
+    const arm = { action: 'arm', id: COLD, then: 'queue', when: 'idle:10', text: '稍后看' }, nexts = new Set<string>()
+    for (const why of ['memory', 'excluded', 'loading', 'reset', 'failed']) {
+      awaken.mockResolvedValue({ why, error: `this is ${why}` })
+      const { status, json } = await prompt({ id: COLD })
+      expect([status, json]).toEqual([409, { ok: false, status: 409, code: 'not-live', why, error: `this is ${why}`, next: expect.any(String) }])
+      expect(await call('POST', '/__dsh_a2a/user/session/release', owner(), arm)).toEqual({ status, json })
+      nexts.add(json.next as string)
+    }
+    // Nobody is sent to open one in order to stop it.
+    const stop = async (id: string): Promise<unknown> => (await call('POST', '/__dsh_a2a/user/session/stop', owner(), { id })).json.next
+    expect([await stop(COLD), await stop(ARCHIVED)]).toEqual([expect.stringContaining('nothing to stop'), expect.stringContaining('restore')])
+    // This plugin may not speak to it now, and the host has it loaded: its turn is one to stop.
+    apart = COLD; expect((await call('POST', '/__dsh_a2a/user/session/stop', owner(), { id: COLD })).json.code).toBe('no-cancel-api')
+    // Where nothing is known of a wake there is nothing to tell of it.
+    awaken.mockResolvedValue(undefined)
+    const { json } = await prompt({ id: COLD })
+    expect(json).toEqual({ ok: false, status: 409, code: 'not-live', error: expect.any(String), next: expect.any(String) })
+    expect(nexts.add(json.next as string).size).toBe(6)
+    expect(agent.steer).not.toHaveBeenCalled()
+  })
+  it('gets what was said once it is there, under the same request id; another refusal says nothing of the wake', async () => {
+    awaken.mockResolvedValue({ why: 'loading', error: 'not there yet' })
+    const again = { id: COLD, request_id: 'r1' }
+    expect(await prompt(again)).toMatchObject({ status: 409, json: { why: 'loading' } })
+    live.push(COLD)
+    const { status, json } = await prompt({ ...again, mode: 'shout' })
+    expect([status, json.code, json.why]).toEqual([400, 'mode', undefined])
+    expect((await prompt(again)).json).toMatchObject({ ok: true, delivered: 'steered' })
+    expect(agent.steer).toHaveBeenCalledTimes(1)
   })
   it('gets nothing when the wake breaks: a 500, and the audit line says why', async () => {
     awaken.mockRejectedValueOnce(new Error('no wake'))

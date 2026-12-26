@@ -51,7 +51,7 @@ import { HOME_FILES, takesFrom } from './home-layer.ts'
 import { homeA2aBrought, loadSeatNames, onHomeA2aWritten, writeHomeA2a } from './owner-settings.ts'
 import { createLiveNetConfig, forgetPeerEntries, liveChange } from './live-net-config.ts'
 import { CLI_HANDLE_RE, CliDepositStore, markReturnedReceipt, remoteCliTarget, type ReceiptSettlement } from './cli-deposit.ts'
-import { WakeBlockedError, WakeCoordinator, collectGarbage, estimateWakeHeapExpansionBytes, heapPressureWarning, readProcessSwapBytes, wakeRefusalText, type WakeBlockReason } from './wake-guard.ts'
+import { WakeBlockedError, WakeCoordinator, collectGarbage, estimateWakeHeapExpansionBytes, heapPressureWarning, readProcessSwapBytes, refusedWake, wakeRefusalText, type NotWoken, type WakeBlockReason } from './wake-guard.ts'
 import { archivedBySameReceipt, relayPair } from './task-ledger-rows.ts'
 import { relayedCheckOutcome, relayedResultOf, relayPairedHosts, relayResultAttempt, relayRouteFor } from './relay-send.ts'
 import { relayCardPinned } from './faces/relay-contact.ts'
@@ -173,7 +173,7 @@ import { BuilderRegistry } from './superagent/host/builder-registry.ts'; import 
 import { formatBlueprintCardState } from './superagent/host/blueprint-audit.ts'; import { readSeatStatus, lastTurnReason, seatQueuesOf } from './user-sessions.ts'
 import { collectMemberSessionResetReading, createCachedMemberSessionResetReader, INPLACE_RESET_PACKAGE, probeInplaceResetCapability, readInstalledPackageVersion, INPLACE_RESET_SERVICE, MEMBER_SESSION_RESET_SWEEP_INTERVAL_MS, MemberSessionResetRunner } from './superagent/host/member-session-reset.ts'
 import { collectIdleUnloadMembers, deliverToMember, dropSessionsRead, within, IDLE_UNLOAD_RELEASE_TIMEOUT_MS, IDLE_UNLOAD_RESUME_TIMEOUT_MS, IDLE_UNLOAD_SETTLE_MS, IDLE_UNLOAD_SWEEP_INTERVAL_MS,
-  releaseMemberRuntime, resumeReleasedMember, idleUnloadEnabled, releaseIdleRuntime, runIdleUnloadSweep, storedSessions, OPEN_IN_PAGE_MS, type Asleep, type SessionTitle } from './superagent/host/member-idle-unload.ts'
+  releaseMemberRuntime, resumeReleasedMember, StillLoading, idleUnloadEnabled, releaseIdleRuntime, runIdleUnloadSweep, storedSessions, OPEN_IN_PAGE_MS, type Asleep, type SessionTitle } from './superagent/host/member-idle-unload.ts'
 import { symbols as cordisSymbols } from '@deepseek-ai/cordis'
 import { logFile } from './log-file.ts'
 import { registerBuilderFace } from './faces/builder.ts'
@@ -2236,14 +2236,24 @@ export function apply(ctx: Context, bootConfig: Config): void {
    * Load a joined seat that is not running before something is said to it, and wait for it: the wake a route to it pays,
    * under the same wake guard, for at most `limitMs`. A seat that runs is left alone. When the wake fails or takes longer,
    * the caller's own check answers as it does for any seat that is not running.
+   * @returns why it is not there, when the wake failed or takes longer.
    */
-  const awaken = async (id: string, limitMs = IDLE_UNLOAD_RESUME_TIMEOUT_MS): Promise<void> => {
-    if (deliverableNode(id) !== undefined || !joinedSessions.has(id) || archivedSessionFilter()?.(id) === true) return
-    const loaded = Promise.resolve(materializeOnce(id)).then(() => {}, (error: unknown) => {
-      logger.warn(`a2a: seat ${id8(id)} could not be woken for a message: ${error instanceof Error ? error.message : String(error)}`)
+  const woken = async (id: string, limitMs = IDLE_UNLOAD_RESUME_TIMEOUT_MS): Promise<NotWoken | undefined> => {
+    if (deliverableNode(id) !== undefined || !joinedSessions.has(id) || archivedSessionFilter()?.(id) === true) return undefined
+    const wake = materializeOnce(id)
+    if (wake === undefined) return { why: 'failed', error: 'this host has no way to load a session' }
+    const loaded = wake.then(() => undefined, (failure: unknown): NotWoken => {
+      const error = failure instanceof Error ? failure.message : String(failure)
+      logger.warn(`a2a: seat ${id8(id)} could not be woken for a message: ${error}`)
+      if (failure instanceof WakeBlockedError) return refusedWake(failure.reason, error)
+      if (failure instanceof StillLoading) return { why: 'loading', error }
+      // What the host says, or its plugin for resets, may quote the session's log or name a file: it stays in this plugin's log.
+      return resets?.shut(id) === true ? { why: 'reset', error: 'nothing is said to the session as its last reset left it; a2a/plugin.log on the host says why' }
+        : { why: 'failed', error: 'the host could not load the session; a2a/plugin.log on it says why' }
     })
-    await Promise.race([loaded, new Promise<void>(resolve => { setTimeout(resolve, limitMs).unref() })])
+    return await Promise.race([loaded, new Promise<NotWoken>(resolve => { setTimeout(() => { resolve({ why: 'loading', error: new StillLoading(limitMs).message }) }, limitMs).unref() })])
   }
+  const awaken = async (id: string, limitMs?: number): Promise<void> => { await woken(id, limitMs) }
 
   /**
    * The subagent runs under way, each with the session at the top of its tree, as the host says when a run starts and when
@@ -2585,7 +2595,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     },
     agent: id => ctx.get('agents')?.get(SessionId(id)) as unknown as ResetAgent | undefined,
     moving: id => wakeCoordinator.hasInFlight(id),
-    mayNotLoad: id => { const admission = wakeCoordinator.check(id); return admission.allow ? undefined : admission.detail },
+    mayNotLoad: id => { const admission = wakeCoordinator.check(id); return admission.allow ? undefined : refusedWake(admission.reason, admission.detail) },
     activity: async id => await (ctx.waterfall.bind(ctx) as unknown as (name: 'workspace/session-activity', of: { readonly sessionId: string }, last: () => Promise<readonly Activity[]>) => Promise<readonly Activity[]>)('workspace/session-activity', { sessionId: id }, async () => []),
     projections: async id => {
       const read = await (ctx.get('sessionQuery') as unknown as { observeSession(id: string): Promise<{ readonly projections: { readonly values: Readonly<Record<string, unknown>> } } & SessionEventSource & Disposable> }).observeSession(id)
@@ -5572,7 +5582,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     }
     let machine: Machine | undefined
     unattended(logger, 'a2a: which machine this is', async () => { machine = await thisMachine() })
-    armedRelease = registerUserSessionFaces(webServer, { ctx, machineReports: new MachineReports(join(home, 'a2a', 'machine-reports.json')), machine: () => machine, transcriptCache, queue: waiting, resets, awaken, wake: wakeForHandover, memberAccept: { get: memberAcceptState, set: (id, accepting) => { memberAccept.set(id, accepting); for (const team of superagentTeams?.all() ?? []) team.pass() } }, releasePath: join(home, 'a2a', 'user-releases.json'), ownerDelegates, warn: message => logger.warn(message), controlRoute, readJsonBody, liveSessions: ownerFaceSeats, joinedSessions: ownerFaceJoined, archived: id => archivedSessionFilter()?.(id) === true, sessionLogRoots, scanSessionLogList, nameOf: agent => nodeMetadataOf(agent as Agent).name, teamOf: agent => sessionTeamOf(agent as Agent), asleepRow: id => { const asleep = asleepOf(id); return asleep?.since === undefined && !asleepNow(id) ? undefined : { name: asleep?.name, team: `${config.team}/${id8(id)}`, choice: storedOf(id)?.old === true ? undefined : storedOf(id)?.choice } }, heardAt: id => heardAt.get(id), asked: id => ownerAsks.of(id), taint: id => markLineage(sessionNodes.get(id), 'relay'), ticketNotice: (id, text) => superagentTeams?.ofSession(id)?.proxyPromptNotice(id, text), prompted: (id, text) => { superagentTeams?.ofSession(id)?.notedProxyPrompt(id, text) }, roleOf: id => superagentTeams?.ofSession(id)?.roleOf(id) ?? (superagentTeams?.all().some(team => team.isObserver(id)) === true ? 'observer' : null) })
+    armedRelease = registerUserSessionFaces(webServer, { ctx, machineReports: new MachineReports(join(home, 'a2a', 'machine-reports.json')), machine: () => machine, transcriptCache, queue: waiting, resets, awaken: woken, wake: wakeForHandover, memberAccept: { get: memberAcceptState, set: (id, accepting) => { memberAccept.set(id, accepting); for (const team of superagentTeams?.all() ?? []) team.pass() } }, releasePath: join(home, 'a2a', 'user-releases.json'), ownerDelegates, warn: message => logger.warn(message), controlRoute, readJsonBody, liveSessions: ownerFaceSeats, joinedSessions: ownerFaceJoined, archived: id => archivedSessionFilter()?.(id) === true, sessionLogRoots, scanSessionLogList, nameOf: agent => nodeMetadataOf(agent as Agent).name, teamOf: agent => sessionTeamOf(agent as Agent), asleepRow: id => { const asleep = asleepOf(id); return asleep?.since === undefined && !asleepNow(id) ? undefined : { name: asleep?.name, team: `${config.team}/${id8(id)}`, choice: storedOf(id)?.old === true ? undefined : storedOf(id)?.choice } }, heardAt: id => heardAt.get(id), asked: id => ownerAsks.of(id), taint: id => markLineage(sessionNodes.get(id), 'relay'), ticketNotice: (id, text) => superagentTeams?.ofSession(id)?.proxyPromptNotice(id, text), prompted: (id, text) => { superagentTeams?.ofSession(id)?.notedProxyPrompt(id, text) }, roleOf: id => superagentTeams?.ofSession(id)?.roleOf(id) ?? (superagentTeams?.all().some(team => team.isObserver(id)) === true ? 'observer' : null) })
     webBoundHost = peerDoor.report()?.host ?? (webServer as { host?: '127.0.0.1' | '0.0.0.0' }).host
     registerNetDoctorFaces(webServer, {
       ctx, controlRoute, verifyOriginClaim, peerKeyAdmits, keyPrecheck: peerKeyPrecheck, peerConfigured: configuredSeedCaller,

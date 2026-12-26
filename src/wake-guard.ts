@@ -157,6 +157,15 @@ export class WakeBlockedError extends Error {
   }
 }
 
+/**
+ * Why a session that sleeps could not be loaded for what was to be said to it: there is too little memory for it now, this host
+ * is set never to, it is not there yet, its last reset left it so that nothing is said to it, or loading it failed.
+ */
+export interface NotWoken { readonly why: 'memory' | 'excluded' | 'loading' | 'reset' | 'failed'; readonly error: string }
+
+/** That of a wake the guard refused. */
+export const refusedWake = (reason: WakeBlockReason, detail: string): NotWoken => ({ why: reason === 'excluded' ? 'excluded' : 'memory', error: detail })
+
 /** Recovery guidance shared by all route entrypoints. */
 export function wakeRefusalText(reason: WakeBlockReason, detail: string): string {
   const retry = 'Then retry the route once the session is live.'

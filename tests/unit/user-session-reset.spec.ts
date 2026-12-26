@@ -71,14 +71,14 @@ it('has one that somebody stopped rest afterwards too, and says so', async () =>
 })
 
 it('says why there cannot be one now, and reads no log to say so', async () => {
-  const code = async (more: Parameters<typeof bench>[0], read = false): Promise<unknown> => { const b = bench(more), { can, code: why, error, ...rest } = await b.resets.look(ID); expect(can).toBe(false); expect(rest).toEqual({}); expect(b.read.mock.calls.length > 0).toBe(read); return [why, error] }
+  const code = async (more: Parameters<typeof bench>[0], read = false): Promise<unknown> => { const b = bench(more), { can, code: named, error, why, ...rest } = await b.resets.look(ID); expect(can).toBe(false); expect(rest).toEqual({}); expect(b.read.mock.calls.length > 0).toBe(read); return [named, error, ...why === undefined ? [] : [why]] }
   expect(await code({ deps: { plugin: () => 'there is none' } })).toEqual(['no-reset-plugin', 'there is none'])
   expect(await code({ deps: { moving: () => true } })).toEqual(['busy', expect.stringContaining('at work')])
   expect(await code({ deps: { agent: () => ({ status: 'running' }) as never } })).toEqual(['busy', expect.stringContaining('at work')])
   expect(await code({ deps: { activity: async () => [{ kind: 'job', items: [{ label: 'build' }] }] } })).toEqual(['busy', expect.stringContaining('at work')])
   expect(await code({ plugin: { sessionResetRecoveryStatus: async () => ({ operations: [{ operationId: 'o1' }] }) } })).toEqual(['unfinished', expect.any(String)])
   expect(await code({ plugin: { sessionResetRecoveryStatus: async () => ({ issues: ['unreadable'] }) } })).toEqual(['unfinished', expect.any(String)])
-  expect(await code({ loaded: false, deps: { mayNotLoad: () => 'the heap is full' } })).toEqual(['not-live', expect.stringContaining('the heap is full')]); expect(await bench({ deps: { mayNotLoad: () => 'the heap is full' } }).resets.look(ID)).toMatchObject({ can: true })
+  expect(await code({ loaded: false, deps: { mayNotLoad: () => ({ why: 'memory', error: 'the heap is full' }) } })).toEqual(['not-live', 'the heap is full', 'memory']); expect(await bench({ deps: { mayNotLoad: () => ({ why: 'memory', error: 'the heap is full' }) } }).resets.look(ID)).toMatchObject({ can: true })
   // The plugin refuses, or cannot say; or the log cannot be read.
   expect(await code({ plugin: { sessionResetDryRun: async () => ({ canReset: false, blockedReason: 'nothing was said yet' }) } }, true)).toEqual(['not-resettable', 'nothing was said yet'])
   expect(await code({ plugin: { sessionResetDryRun: async () => { throw new Error('its last words do not fit') } } }, true)).toEqual(['not-resettable', 'its last words do not fit'])
@@ -86,7 +86,7 @@ it('says why there cannot be one now, and reads no log to say so', async () => {
 })
 
 it('begins none on a session that may not be loaded, nor before an earlier one is over', async () => {
-  const large = bench({ loaded: false, next: ['w1'], deps: { mayNotLoad: () => 'the heap is full' } }); expect(await large.run('drop')).toEqual({ status: 409, code: 'not-live', error: expect.stringContaining('the heap is full') }); expect(large.last.size).toBe(0)
+  const large = bench({ loaded: false, next: ['w1'], deps: { mayNotLoad: () => ({ why: 'memory', error: 'the heap is full' }) } }); expect(await large.run('drop')).toEqual({ status: 409, code: 'not-live', why: 'memory', error: 'the heap is full' }); expect(large.last.size).toBe(0)
   // That one may have the session's log elsewhere: it is not ours to put it back.
   const left = bench({ next: ['w1'], plugin: { sessionResetRecoveryStatus: () => ({ operations: [{ operationId: 'o0' }] }) } }); expect(await left.run('drop')).toMatchObject({ step: 'failed', error: expect.stringContaining('not over') })
   expect(large.did).toEqual([]); expect(left.did).toEqual(['alone', 'no longer alone']); for (const b of [large, left]) expect(b.read).not.toHaveBeenCalled()
@@ -296,7 +296,7 @@ it('calls nothing missing that is seen there: how far it came when the host stop
   // Whatever stands in the way of another one: a loaded session is asked all the same. One that is not would have to be read whole.
   const job = async () => [{ kind: 'job', items: [] }], rest = [missing[1], missing[4]], look = async (more: Parameters<typeof bench>[0]): Promise<unknown> => { const c = bench({ next: ['w1'], kept: ['k1'], last: [[ID, left]], ...more }), { can, last } = await c.resets.look(ID); expect(can).toBe(false); return last!.missing }
   for (const more of [{ deps: { moving: () => true } }, { deps: { activity: job } }, { deps: { plugin: () => 'there is none' } }, { plugin: { sessionResetRecoveryStatus: () => ({ operations: [{ operationId: 'o0' }] }) } }, { plugin: { sessionResetDryRun: async () => ({ canReset: false }) } }]) expect(await look(more)).toEqual(rest)
-  expect(await look({ loaded: false, deps: { mayNotLoad: () => 'the heap is full' } })).toEqual(missing); expect(await look({ deps: { activity: job, projections: async () => { throw new Error('the log is damaged') } } })).toEqual(missing)
+  expect(await look({ loaded: false, deps: { mayNotLoad: () => ({ why: 'memory', error: 'the heap is full' }) } })).toEqual(missing); expect(await look({ deps: { activity: job, projections: async () => { throw new Error('the log is damaged') } } })).toEqual(missing)
 })
 
 it('names what it could not put back whoever looks at the log as it was before, and is at it until this is over', async () => {
