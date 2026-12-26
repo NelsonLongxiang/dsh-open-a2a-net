@@ -330,6 +330,13 @@ describe('the own port of one host', () => {
     for (const [path, body] of [['state'], ['net-doctor'], ['owner-settings'], ['canvas', { action: 'create', name: 'made-there' }], ['dispatch', { team: TO_A, text: 'work' }], ['user/session/prompt', { id: A_ID, mode: 'steer', text: 'words' }]] as Array<[string, unknown?]>)
       expect(await ask(own, path, headers, body), path).toEqual({ status: 403, body: { ok: false, status: 403, code: 'owner-delegate-scope', error: '此操作不在属主委托的动作范围内。', next: expect.stringContaining('delegate whose scope covers') } })
     expect(JSON.stringify([(await state(n)).canvas, n.steered])).not.toMatch(/made-there|words|work/)
+    // One that watches the host reads its state there and changes nothing.
+    const watcher = { 'x-dsh-owner-delegate': delegate(n, ['state.read']).token }
+    for (const path of ['state', 'net-doctor', 'node-ops']) expect((await ask(own, path, watcher)).status, path).toBe(200)
+    expect(await ask(own, 'canvas', watcher, { action: 'create', name: 'made-there' })).toMatchObject({ status: 403, body: { code: 'owner-delegate-scope' } })
+    const HOME = mkdtempSync(join(tmpdir(), 'a2a-door-')), at = `http://127.0.0.1:${String(own)}`
+    writeFileSync(join(HOME, 'owner-delegates.json'), JSON.stringify({ homes: { [at]: { token: watcher['x-dsh-owner-delegate'], id: 'd', name: 'watcher' } } }))
+    for (const words of [['init', 'watcher'], ['teams'], ['tasks'], ['status'], ['doctor'], ['user', 'node', 'status']]) expect(await run(words, { HOME, A2A_CLI_HOME: HOME, A2A_HOME: at }), words.join(' ')).toMatchObject({ code: 0 })
     // Nor does it speak for the command-line clients kept here.
     expect((await ask(own, 'cli-deposit', headers, { action: 'list' })).body).toEqual({ ok: true, deposits: [] })
   }, 40_000)

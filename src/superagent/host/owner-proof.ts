@@ -55,10 +55,11 @@ function keepRefusal(request: Pick<IncomingMessage, 'headers'> & Partial<Pick<In
 
 /**
  * #1213: whether a request is on the owner-delegate surface: it presents an owner-delegate token, or its route is one the
- * delegate scopes name. A control route outside that surface is not this trace's business.
+ * delegate scopes name. A control route outside that surface is not this trace's business, nor are the reads the control's
+ * trust opens by itself (`state.read`).
  */
 export function onOwnerSurface(request: Pick<IncomingMessage, 'headers'> & Partial<Pick<IncomingMessage, 'method' | 'url'>>): boolean {
-  return request.headers[OWNER_DELEGATE_HEADER] !== undefined || ownerRouteAction(request) !== undefined
+  return request.headers[OWNER_DELEGATE_HEADER] !== undefined || !['state.read', undefined].includes(ownerRouteAction(request))
 }
 
 /**
@@ -172,7 +173,8 @@ export function scopedOwnerControl(request: Pick<IncomingMessage, 'headers' | 'u
   if (scope === undefined) return undefined
   const allowed = actions.some(action => scope.includes(action))
   if (allowed) scopedControlRequests.add(request)
-  return allowed
+  // Who may read the state without a delegate may do so with one that is for something else.
+  return allowed || (actions[0] === 'state.read' ? undefined : false)
 }
 
 /** Whether a request presents an owner delegate, a good one or not. */

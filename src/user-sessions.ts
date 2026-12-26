@@ -420,6 +420,12 @@ export interface OutsideSessions {
   readonly goals: ReadonlyArray<{ readonly id: string; readonly name: string; readonly state: string; readonly goal: SessionGoal }>
 }
 
+/** What loading a session takes, and what this host lets its sessions take in all, in MiB. One that sleeps and takes as much as that can neither be loaded here nor reset, which loads it too. */
+export interface SessionWake {
+  readonly takes: number
+  readonly limit: number
+}
+
 /** One row of the session list: a session of this host, or one that another machine tells of ({@link ReportedSession}). */
 export interface UserSessionRow extends Omit<ReportedSession, 'state'> {
   readonly team: string | null
@@ -436,6 +442,8 @@ export interface UserSessionRow extends Omit<ReportedSession, 'state'> {
   readonly failed?: BrokenOff
   /** Current goal status of a session of this host, absent when no goal is set. */
   readonly goal?: SessionGoal
+  /** Of a session of this host with a large log, once that was counted. */
+  readonly wake?: SessionWake
   readonly unanswered?: { readonly what: string; readonly at: number }
   /** When a session of this host that is at work last did something: a line in its log, or a piece of an answer that came in. */
   readonly activeAt?: number
@@ -466,6 +474,8 @@ export interface UserSessionListDeps extends UserSessionsDeps {
   failed?(id: string): BrokenOff | undefined
   /** Current goal status of a session of this host, without loading it. */
   goal?(id: string): SessionGoal | undefined
+  /** What loading it takes, when its log is large and was counted. */
+  wake?(id: string): SessionWake | undefined
   unanswered?(id: string): { readonly what: string; readonly at: number } | undefined
   /** What it asks of a person and nobody has answered yet. */
   asked?(id: string): readonly OwnerMatter[]
@@ -494,12 +504,12 @@ export function listUserSessions(deps: UserSessionListDeps, filter: { team?: str
     const team = deps.team(id)
     if (filter.team !== undefined && team !== filter.team) continue
     const live = deps.live(id)
-    const mtimeMs = deps.mtimeMs(id), said = deps.said?.(id), asked = deps.asked?.(id) ?? [], unanswered = deps.unanswered?.(id), goal = deps.goal?.(id)
+    const mtimeMs = deps.mtimeMs(id), said = deps.said?.(id), asked = deps.asked?.(id) ?? [], unanswered = deps.unanswered?.(id), goal = deps.goal?.(id), wake = deps.wake?.(id)
     const seat = live ? seatState(deps.agent(id)) : {}, queued = live ? 0 : deps.waiting?.(id) ?? 0, joined = deps.joined(id), archived = deps.archived(id), hears = joined && !archived
     rows.push({
       id, name: deps.name(id), team, joined, live, archived, role: deps.role(id), harness: 'dsh', ...(deps.machine === undefined ? {} : { machine: deps.machine }),
       can: [...(mtimeMs !== undefined ? ['read'] : []), ...(hears ? ['say'] : []), ...(hears && live ? ['stop'] : []), ...(hears && deps.chooses === true ? ['model'] : [])],
-      ...standsNow(live ? atWork(deps.agent(id), deps.heardAt?.(id)) : { state: 'idle' }, asked.length > 0, () => deps.failed?.(id)), ...(asked.length > 0 ? { waiting: asked } : {}), ...(unanswered !== undefined ? { unanswered } : {}), ...(goal !== undefined ? { goal } : {}),
+      ...standsNow(live ? atWork(deps.agent(id), deps.heardAt?.(id)) : { state: 'idle' }, asked.length > 0, () => deps.failed?.(id)), ...(asked.length > 0 ? { waiting: asked } : {}), ...(unanswered !== undefined ? { unanswered } : {}), ...(goal !== undefined ? { goal } : {}), ...(wake !== undefined ? { wake } : {}),
       ...(deps.accepting?.(id) !== undefined ? { accepting: deps.accepting(id) } : {}),
       ...(live ? seat : queued > 0 ? { queued } : {}), ...(said !== undefined ? { said } : {}), ...(mtimeMs !== undefined ? { mtimeMs } : {}),
     })

@@ -65,6 +65,21 @@ describe('scoped owner delegate', () => {
     } finally { await f.n.dispose() }
   })
 
+  it('one that watches a host reads its state, its network check and its version, and takes them from nobody who may read them anyway', async () => {
+    const f = await fixture()
+    try {
+      const watcher = f.issue(['state.read']), other = f.issue(['session.read'])
+      for (const path of ['/__dsh_a2a/state', '/__dsh_a2a/net-doctor', '/__dsh_a2a/node-ops']) {
+        expect((await f.send(path, { token: watcher.token })).status, path).toBe(200)
+        expect((await f.send(path, { token: other.token })).status, path).toBe(401)
+        expect((await f.send(path, { token: other.token, key: true })).status, path).toBe(200)
+      }
+      for (const path of ['/__dsh_a2a/canvas', '/__dsh_a2a/dispatch', '/__dsh_a2a/node-ops']) expect((await f.send(path, { token: watcher.token, method: 'POST', body: {} })).status, path).toBe(401)
+      expect((await f.send(read, { token: watcher.token })).status).toBe(403)
+      expect(f.audit()).toBe('')
+    } finally { await f.n.dispose() }
+  })
+
   it('keeps the observer decision board on the browser-owner view', async () => {
     const f = await fixture()
     try {
