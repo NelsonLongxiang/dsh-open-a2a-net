@@ -48,6 +48,7 @@ describe('userSessionRefusalNext (#282 S1)', () => {
       'speaker', 'speaker-not-open', 'owner-voice-required', 'time-zone',
       'queue', 'queued', 'resetting', 'unfinished', 'not-resettable', 'no-reset-plugin',
       'path', 'no-folder', 'not-found', 'outside', 'sealed', 'not-a-file', 'range',
+      'model', 'effort', 'models', 'model-unavailable', 'model-failed',
     ]
     const fallback = userSessionRefusalNext('some-future-code')
     expect(fallback.length).toBeGreaterThan(10)
@@ -175,7 +176,7 @@ describe('/__dsh_a2a/user/session* refusal next coverage (#282 S1)', () => {
     expectRefusal(await call('POST', '/__dsh_a2a/user/sessions'), 405, 'method')
     expectRefusal(await call('POST', `/__dsh_a2a/user/session?id=${LIVE}`), 405, 'method')
     expectRefusal(await call('POST', `/__dsh_a2a/user/session/state?id=${LIVE}`), 405, 'method')
-    expectRefusal(await call('GET', '/__dsh_a2a/user/session/model'), 405, 'method')
+    expectRefusal(await call('PUT', '/__dsh_a2a/user/session/model'), 405, 'method')
     expectRefusal(await call('POST', '/__dsh_a2a/user/session/releases'), 405, 'method')
     expectRefusal(await call('GET', '/__dsh_a2a/user/session/release'), 405, 'method')
     expectRefusal(await call('GET', '/__dsh_a2a/user/session/stop'), 405, 'method')
@@ -228,8 +229,10 @@ describe('/__dsh_a2a/user/session* refusal next coverage (#282 S1)', () => {
 
   it('adds next to POST model, release, stop, and prompt refusals', async () => {
     // POST /session/model
-    expectRefusal(await call('POST', '/__dsh_a2a/user/session/model', undefined, { id: UNKNOWN }), 404, 'unknown-session')
-    expectRefusal(await call('POST', '/__dsh_a2a/user/session/model', undefined, { id: LIVE }), 501, 'no-model-api')
+    expectRefusal(await call('POST', '/__dsh_a2a/user/session/model', undefined, { id: LIVE }), 400, 'model')
+    expectRefusal(await call('POST', '/__dsh_a2a/user/session/model', undefined, { id: LIVE, provider: 'p', model: 'm', effort: '' }), 400, 'effort')
+    expectRefusal(await call('POST', '/__dsh_a2a/user/session/model', undefined, { id: UNKNOWN, provider: 'p', model: 'm' }), 404, 'unknown-session')
+    expectRefusal(await call('POST', '/__dsh_a2a/user/session/model', undefined, { id: LIVE, provider: 'p', model: 'm' }), 501, 'no-model-api')
 
     // POST /session/release
     expectRefusal(await call('POST', '/__dsh_a2a/user/session/release', undefined, { action: 'bogus' }), 400, 'action')

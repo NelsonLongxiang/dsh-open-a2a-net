@@ -30,6 +30,7 @@ import { TICKET_DIRS_LIMIT_DEFAULT, TICKET_DIRS_LIMIT_MAX, ticketDirSources, tic
 import type { TicketDirRetireReport } from '../superagent/host/ticket-dir-retire.ts'
 import { verifyCard } from '../card.ts'
 import { claimCovers } from '../task-auth.ts'
+import { hostModels } from '../user-session-model.ts'
 import { browserOwnerProof, deliverableScoreProof, keepControlRefusal, needsBrowserOwnerAlone, needsTeamDelegateProof, touchesRules } from '../superagent/host/owner-proof.ts'
 import { OWNER_DELEGATE_AUDIT_LIMIT_MAX, OWNER_DELEGATE_HEADER, issueOwnerDelegate, parseOwnerDelegates, readOwnerDelegateAudit, revokeOwnerDelegate } from '../superagent/host/owner-delegate.ts'
 import { OwnerPairings } from '../superagent/host/owner-pairing.ts'
@@ -1065,9 +1066,9 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
       handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
         const send = (status: number, value: unknown): void => { const payload = JSON.stringify(superagentRefusal(status, value)); res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) }); res.end(payload) }
         // In-process modelCatalog (review of #566): the HTTP face answers 401 without a browser cookie.
-        const controller = (ctx as unknown as { get?(name: string): { modelCatalog?(request: unknown): Promise<unknown> } | undefined }).get?.('sessionController')
-        if (controller?.modelCatalog === undefined) { send(200, { ok: false, code: 'no-service' }); return }
-        return controller.modelCatalog({}).then(catalog => { send(200, catalog as Record<string, unknown>) }, (error: unknown) => { send(200, { ok: false, code: 'catalog', error: String(error) }) })
+        const { catalog: listed } = hostModels(name => ctx.get(name as never))
+        if (listed === undefined) { send(200, { ok: false, code: 'no-service' }); return }
+        return listed().then(catalog => { send(200, catalog as Record<string, unknown>) }, (error: unknown) => { send(200, { ok: false, code: 'catalog', error: String(error) }) })
       }),
     }), 'a2a: superagent models face')
     // Design M3/M5: the instance's teams, and adding one.

@@ -187,6 +187,26 @@ it('has what comes for the session meanwhile wait, and a reminder that is due', 
   expect(h.has.heard()).toEqual(['then this', expect.stringContaining('count the boxes'), expect.stringContaining('and the lids')])
 })
 
+it('is given the model that is chosen for it meanwhile', async () => {
+  const h = await resettable(), empty = h.plugin.sessionResetExecute.getMockImplementation()!, chosen = { provider: 'p', model: 'small' }
+  Object.assign(h.controller, { selectModel: vi.fn(async ({ sessionId: _, ...choice }: { sessionId: string }) => { (h.has.agent as unknown as { model: { select(choice: object): void } }).model.select(choice) }) })
+  let go = (): void => {}
+  h.plugin.sessionResetExecute.mockImplementationOnce(async asked => { await new Promise<void>(open => { go = open }); return await empty(asked) })
+  await h.reset(); await vi.waitFor(() => { expect(h.plugin.sessionResetExecute).toHaveBeenCalled() })
+  const answer = h.call('POST', 'user/session/model', { id: HAS, ...chosen }); await new Promise(done => { setTimeout(done, 50) }); expect(h.model()).toEqual(MODEL)
+  go(); expect(await answer).toMatchObject({ status: 200, was: MODEL, current: chosen }); expect(await h.over()).toMatchObject({ step: 'done', missing: [] }); expect(h.model()).toEqual(chosen)
+})
+
+it('is not said to have the model that was being chosen when the reset began; chosen again, it has it', async () => {
+  const h = await resettable(), chosen = { provider: 'p', model: 'small' }, plugin = held(h, 'before'), choose = () => h.call('POST', 'user/session/model', { id: HAS, ...chosen, request_id: 'm-1' })
+  let go = (): void => {}
+  const takes = ({ sessionId: _, ...choice }: { sessionId: string }): void => { (h.has.agent as unknown as { model: { select(choice: object): void } }).model.select(choice) }
+  const selectModel = vi.fn(async (asked: { sessionId: string }) => { takes(asked) }).mockImplementationOnce(async asked => { await new Promise<void>(open => { go = open }); takes(asked) }); Object.assign(h.controller, { selectModel })
+  const first = choose(); await until(() => { expect(selectModel).toHaveBeenCalled() }); await h.reset(); await plugin.there
+  go(); expect(await first).toMatchObject({ status: 500, code: 'model-failed', next: expect.stringMatching(/^choose again, the same request_id will do/) })
+  const again = choose(); await pause(); plugin.go(); expect(await h.over()).toMatchObject({ step: 'done', missing: [] }); expect(await again).toMatchObject({ status: 200, was: MODEL, current: chosen }); expect(h.model()).toEqual(chosen)
+})
+
 it('hears of work that waited over the reset when the session has done it', async () => {
   const h = await resettable(), said = (type: string, data: object): void => { h.has.agent.session.events.push({ type, time: 1, data }) }
   for (let n = 0; n < 40; n++) said('assistant/message', { message: { content: [{ type: 'text', text: 'long ago' }] } })
