@@ -79,10 +79,10 @@ export interface ArchivedRow {
   readonly summary?: string
   readonly peer?: string
   readonly startedAt?: number
-  /** How the row left the book: a receipt, a content echo, or the caller
-   *  (abandon / cancel — both archive with outcome 'abandoned'). */
-  readonly endedBy?: 'receipt' | 'echo' | 'abandoned' | 'cancelled'
-  /** A receipt arrived after the caller had already ended the row. */
+  /** How the row left the book: a receipt, a content echo, the caller
+   *  (abandon / cancel — both archive with outcome 'abandoned'), or evicted: nobody answered. */
+  readonly endedBy?: 'receipt' | 'echo' | 'abandoned' | 'cancelled' | 'evicted'
+  /** A receipt arrived after the row had already left the book. */
   readonly late?: boolean
   /** gh#68: present (false) only when the row never expected a receipt — a
    *  fire-forget send; absent on receipt-expected rows and older hosts. */
@@ -484,6 +484,7 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
   const leaveOwnerPanel = (): void => { shutOwnerPanel(); renderInspector(); ownerBtn.focus() }
   header.appendChild(ownerBtn)
   const headerStats = el('div', 'wb-header-stats')
+  headerStats.setAttribute('aria-live', 'polite')
   header.appendChild(headerStats)
   const railToggle = el('button', 'wb-icon-btn wb-rail-toggle')
   railToggle.type = 'button'
@@ -895,16 +896,16 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
   // ── Ledger pane (wb-ledger) ──
   function renderLedger(): void {
     if (last === null) { ledgerPane.replaceChildren(); railTabs.setBadge('ledger', ''); return }
-    const state = last
+    // A card outlives the poll it was made in: it opens what is known when it is pressed.
     const resolve = (team: string): ChatTarget | undefined => {
-      const session = (state.sessions ?? []).find(row => row.team === team)
+      const session = (last?.sessions ?? []).find(row => row.team === team)
       if (session !== undefined) return { kind: 'session', id: session.id, title: displayName(session), sub: session.team, team: session.team, live: session.live }
-      const remote = (state.remote ?? []).find(row => row.team === team)
+      const remote = (last?.remote ?? []).find(row => row.team === team)
       if (remote !== undefined) return { kind: 'remote', team: remote.team, title: displayName(remote), sub: remote.team, row: remote }
       return undefined
     }
     const out = paintLedger(ledgerPane, {
-      state,
+      state: last,
       now: deps.now(),
       abandon: (taskId, reason) => deps.abandon(taskId, reason),
       canOpenTeam: (team) => resolve(team) !== undefined,
@@ -974,7 +975,7 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
     // not dead letters (review L1), and only OUR stale sends are nudgeable.
     const facts = ledgerFacts(state, now)
     if (facts.deadLetters.length > 0) {
-      actions.push({ severity: 'high', text: `清账 ${facts.deadLetters.length} 条死信（目标早已离开或死信化，无回执可期）`, ledgerGroup: '死信', ledgerLabel: '去台账' })
+      actions.push({ severity: 'high', text: `${facts.deadLetters.length} 件活过了一天没等到回执：看看要不要重派（一周后自己归档）`, ledgerGroup: '死信', ledgerLabel: '去台账' })
     }
     // (The old `age > 1h && settleable === true` never fired against a real
     // host — the server's settleable means receipt-expected AND age < 1h.)
@@ -996,10 +997,6 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
     if (cold.length > 0) {
       const names = cold.slice(0, 3).join('、') + (cold.length > 3 ? ` 等 ${cold.length} 个` : '')
       actions.push({ severity: 'normal', text: `冷会话 ${cold.length} 个（${names}）：在 GUI 打开即可唤醒加入面` })
-    }
-    const conflicts = state.idempotency?.conflicts ?? 0
-    if (conflicts > 0) {
-      actions.push({ severity: 'high', text: `幂等冲突 ${conflicts} 例：人工核查 UNIQUE-ization 流量`, ledgerGroup: '取证', ledgerLabel: '查看取证' })
     }
     return actions
   }
@@ -1566,8 +1563,7 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
     // An unknown version says nothing: hide the badge rather than print 'v?'.
     versionBadge.textContent = last?.version !== undefined ? `v${last.version}` : ''
     versionBadge.hidden = last?.version === undefined
-    const box = clear(headerStats)
-    if (last === null) return
+    if (last === null) { delete clear(headerStats).dataset.shown; return }
     // Each pill is a way in: it opens the ledger group that holds the rows
     // behind its count.
     const alerts: Array<{ text: string; tone: 'warn' | 'danger'; title: string; group: string }> = []
@@ -1575,13 +1571,16 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
     // expiries are not dead letters, receiptless rows are never stale.
     const facts = ledgerFacts(last, deps.now())
     const dead = facts.deadLetters.length
-    if (dead > 0) alerts.push({ text: `死信 ${dead}`, tone: 'danger', title: '超过 24h TTL 仍未结算的任务（unconsumed），需在台账清账', group: '死信' })
+    if (dead > 0) alerts.push({ text: `死信 ${dead}`, tone: 'danger', title: '过了一天没等到回执的任务；一周后自己归档', group: '死信' })
     const stale = facts.stale.length
     if (stale > 0) alerts.push({ text: `陈旧 ${stale}`, tone: 'warn', title: '我方派发、要回执、已等待 ≥1h 仍未回执（可催办；免回执行不算）', group: '陈旧' })
     const owed = facts.owedOverdue.length
     if (owed > 0) alerts.push({ text: `欠回执 ${owed}`, tone: 'warn', title: '对方投递给本机、已等待本机回执超过 1 小时', group: '待本机回执' })
-    const conflicts = last.idempotency?.conflicts ?? 0
-    if (conflicts > 0) alerts.push({ text: `幂等冲突 ${conflicts}`, tone: 'danger', title: '同一幂等键对应了不同载荷，需人工核查', group: '取证' })
+    // Every poll comes through here. The same pills stay: a press that spans a poll counts, and a screen reader hears what changed.
+    const shown = JSON.stringify(alerts.map(a => a.text))
+    if (headerStats.dataset.shown === shown) return
+    const box = clear(headerStats)
+    headerStats.dataset.shown = shown
     if (alerts.length === 0) {
       box.appendChild(el('span', 'wb-header-ok')).textContent = '● 无异常'
       return
@@ -1598,7 +1597,7 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
 
   /** Open the ledger group behind a header pill. With the board up the panes
    *  are rail tabs (on a narrow screen the rail slides in first); without it
-   *  they sit on the stage. The group (or the 取证 fold) scrolls into view. */
+   *  they sit on the stage. The group scrolls into view. */
   function openLedger(group: string): void {
     const pane = dataPanes.find(([k]) => k === 'ledger')![1]
     if (mode === 'canvas') {
@@ -1606,11 +1605,7 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
       setRailOpen(true)
       railTabs.select('ledger', { focus: fromRail || isDrawer() })
     }
-    const target = group === '取证' ? pane.querySelector<HTMLDetailsElement>('details.wb-led-forensics')
-      : Array.from(pane.querySelectorAll<HTMLElement>('.wb-led-group')).find(g => g.dataset.group === group) ?? null
-    if (target === null) return
-    if (target instanceof HTMLDetailsElement) target.open = true
-    target.scrollIntoView?.({ block: 'start', behavior: 'smooth' })
+    Array.from(pane.querySelectorAll<HTMLElement>('.wb-led-group')).find(g => g.dataset.group === group)?.scrollIntoView?.({ block: 'start', behavior: 'smooth' })
   }
 
   function update(state: StateBody | null): void {

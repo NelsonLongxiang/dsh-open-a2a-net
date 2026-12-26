@@ -15,6 +15,7 @@
 import type { CanvasTeamRow, StateBody } from './workbench'
 import type { ChatTarget } from './wb-chat'
 import { displayName } from './stage-name'
+import { inPlace } from './wb-names'
 import { makeSessionDraggable } from './session-drag'
 import { asleep, sleepLine, sleepNote } from './sleep'
 import { remoteSourceKey } from './remote-source'
@@ -95,15 +96,7 @@ export function renderDirectory(box: HTMLElement, ctx: DirectoryContext): string
   // Reuse keyed groups/rows: a poll must not detach a button under a pointer or native drag.
   const oldGroups = new Map(Array.from(box.querySelectorAll<HTMLElement>(':scope > .wb-dir-group')).map(g => [g.dataset.directoryGroup, g]))
   const oldRows = new Map(Array.from(box.querySelectorAll<HTMLButtonElement>('.wb-item[data-directory-key]')).map(row => [row.dataset.directoryKey, row]))
-  const wanted = new Map<HTMLElement, Set<Node>>([[box, new Set<Node>()]])
-  const offsets = new Map<HTMLElement, number>()
-  const place = (parent: HTMLElement, node: HTMLElement): void => {
-    const keep = wanted.get(parent) ?? new Set<Node>(); keep.add(node); wanted.set(parent, keep)
-    const offset = offsets.get(parent) ?? 0
-    if (parent.children[offset] !== node) parent.insertBefore(node, parent.children[offset] ?? null)
-    offsets.set(parent, offset + 1)
-  }
-  const text = (node: HTMLElement, value: string): void => { if (node.textContent !== value) node.textContent = value }
+  const { place, text, settle } = inPlace(box)
   const { state, search, filter } = ctx
   const filtering = search !== '' || filter !== 'all'
   const admit = (cat: DirFilter, hay: string): boolean => (filter === 'all' || filter === cat) && (search === '' || hay.includes(search))
@@ -261,7 +254,7 @@ export function renderDirectory(box: HTMLElement, ctx: DirectoryContext): string
     empty.querySelector('button')!.hidden = !filtering
     place(box, empty)
   }
-  for (const [parent, keep] of wanted) for (const node of Array.from(parent.childNodes)) if (!keep.has(node)) node.remove()
+  settle()
   const allSessions = state.sessions ?? []
   const liveAll = allSessions.filter(s => s.live === true).length
   return `${liveAll}/${allSessions.length}`

@@ -214,6 +214,11 @@
   border: 1px dashed var(--dsw-alias-border-l2);
 }
 
+.inFlightRow > .activityRow {
+  flex: 1;
+  min-width: 0;
+}
+
 .inFlightPulse {
   flex: none;
   width: 7px;

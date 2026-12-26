@@ -50,4 +50,22 @@ describe('gh#40 key entry', () => {
     // The reload path: on the next load, storage stamps the header.
     expect(calls).toContain('test-3081-key')
   }, 15_000)
+  it('what is wrong is said, taken back when it is over, and said anew when the same comes again', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    try {
+      window.__DSH_A2A_KEY__ = 'k'
+      let status = 503
+      vi.stubGlobal('fetch', vi.fn(async () => new Response('{}', { status })))
+      document.body.innerHTML = '<div id="app"></div>'
+      await import('../src/main.ts')
+      const says = (): string => document.querySelector('.nexus-fault')!.textContent!
+      await vi.waitFor(() => expect(says()).toContain('503'))
+      const told = says()
+      for (const [now, words] of [[200, ''], [503, told]] as const) {
+        status = now
+        await vi.advanceTimersByTimeAsync(3_000)
+        await vi.waitFor(() => expect(says()).toBe(words))
+      }
+    } finally { vi.useRealTimers(); window.__DSH_A2A_KEY__ = undefined }
+  }, 15_000)
 })

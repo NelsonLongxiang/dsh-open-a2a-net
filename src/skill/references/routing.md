@@ -57,12 +57,13 @@ On the receiving side a receipt is settled only after it is in its destination: 
 - **`tasksDead`** — past the stale TTL (`taskStaleTtlMs`, 24h), auto-dead-
   lettered, with `reason` and `direction` when known. A dead task that
   actually completed at the peer is a reconciliation candidate, not a rerun;
-  a late receipt still settles it.
+  a late receipt still settles it. After a week it goes to the archive.
 - **`archived`** — rows that left the ledger, newest 64, newest first. Each
   has `outcome` and `endedBy`: `receipt` (a correlated receipt), `echo`,
   `abandoned` or `cancelled` (the caller ended it through
-  `/__dsh_a2a/tasks/abandon` or `/tasks/cancel`). `late: true` marks a
-  receipt that arrived after the caller ended the row; `direction` appears
+  `/__dsh_a2a/tasks/abandon` or `/tasks/cancel`), or `evicted` (nobody
+  answered). `late: true` marks a receipt that arrived after the row had
+  ended in one of the last three ways; `direction` appears
   when known. `archivedCount` and `archivedSplit` (count per outcome) cover
   the whole archive.
 

@@ -482,7 +482,7 @@ describe('workbench panels', () => {
     const panes = [...v.root.querySelectorAll('.wb-pane')]
     const pane = panes.find(p => text(p).includes('待办行动'))!
     const actions = [...pane.querySelectorAll('.wb-action-text')].map(n => text(n))
-    expect(actions.some(t => t.includes('清账 1 条死信'))).toBe(true)
+    expect(actions).toContain('1 件活过了一天没等到回执：看看要不要重派（一周后自己归档）')
     expect(actions.some(t => t.includes('催办 direct-aaaaaaaa'))).toBe(true)
     expect(actions.some(t => t.includes('冷会话 1 个（cold-02）'))).toBe(true)
     // The nudge names its target.
@@ -515,7 +515,7 @@ describe('workbench panels', () => {
     const areaAfter = pane.querySelector('.wb-textarea') as HTMLTextAreaElement
     expect(areaAfter.value).toBe('做点工作并回报')
     expect(document.activeElement).toBe(area)
-    expect(text(pane)).not.toContain('清账')
+    expect(text(pane)).not.toContain('没等到回执')
     v.root.remove()
     const btn = [...pane.querySelectorAll('button')].find(b => text(b) === '复制任务书')!
     btn.click()
@@ -572,6 +572,26 @@ describe('workbench panels', () => {
     expect(groups).toContain('陈旧')
   })
 
+  it('the header pills stay over a poll that brings the same counts, and follow one that brings others', () => {
+    const { v } = bench()
+    const pills = () => [...v.root.querySelectorAll<HTMLElement>('.wb-header-stats .wb-alert')]
+    v.update(state)
+    const before = pills()
+    expect(before.map(p => text(p))).toEqual(['死信 1', '陈旧 1'])
+    v.update({ ...state })
+    expect(pills()).toEqual(before)
+    expect(pills()[0]).toBe(before[0])
+    v.update({ ...state, tasksDead: [] })
+    expect(pills().map(p => text(p))).toEqual(['陈旧 1'])
+    v.update({ ...state, tasks: [], tasksDead: [] })
+    expect(text(v.root.querySelector('.wb-header-stats'))).toBe('● 无异常')
+    // Without a state nothing is said, and the same counts are said again after it.
+    v.update(state); v.update(null)
+    expect(text(v.root.querySelector('.wb-header-stats'))).toBe('')
+    v.update(state)
+    expect(pills().map(p => text(p))).toEqual(['死信 1', '陈旧 1'])
+  })
+
   it('header carries the verdict: exceptions only, forensics on the ledger', () => {
     const { v } = bench()
     v.update(state)
@@ -619,13 +639,23 @@ describe('workbench panels', () => {
     const pane = [...v.root.querySelectorAll('.wb-pane')].find(p => text(p).includes('待办行动'))!
     const actions = [...pane.querySelectorAll('.wb-action-text')].map(n => text(n))
     expect(actions.some(t => t.includes('催办'))).toBe(false)
-    expect(actions.some(t => t.includes('清账'))).toBe(false)
+    expect(actions.some(t => t.includes('没等到回执'))).toBe(false)
   })
 
-  it('idempotency conflicts escalate to the header', () => {
+  it('a card of the ledger opens the conversation as it is now, not as it was when the card was made', () => {
+    const { v } = bench(), row = { id: 's-now', label: 'dsh-1', name: '小甲', team: 'dsh/11111111' }
+    const s = (live: boolean): StateBody => ({ sessions: [{ ...row, live }], tasksDead: [{ taskId: 'direct-now', team: row.team, startedAt: NOW - 90_000_000, deadAt: NOW - 3_600_000, reason: 'unconsumed', brief: '核价' }] })
+    v.update(s(true)); const card = v.root.querySelector<HTMLElement>('.wb-led-card.is-link')!
+    v.update(s(false)); expect(card.isConnected).toBe(true); card.click()
+    expect(v.root.querySelector('.wb-chat-dot')!.classList.contains('is-cold')).toBe(true)
+  })
+
+  it('a count since the first start raises no alarm: conflicts of idempotency keys are read on the ledger, under 取证', () => {
     const { v } = bench()
-    v.update({ ...state, idempotency: { claimsFresh: 1, replays: 0, conflicts: 2 } })
-    expect([...v.root.querySelectorAll('.wb-header-stats .wb-alert')].map(p => text(p))).toContain('幂等冲突 2')
+    v.update({ ...state, tasks: [], tasksDead: [], idempotency: { claimsFresh: 1, replays: 0, conflicts: 2 } })
+    expect(text(v.root.querySelector('.wb-header-stats'))).toBe('● 无异常')
+    expect([...v.root.querySelectorAll('.wb-action-text')].map(n => text(n)).filter(t => t.includes('幂等'))).toEqual([])
+    expect(text(v.root.querySelector('.wb-forensics'))).toContain('conflicts 2')
   })
 })
 

@@ -389,3 +389,17 @@
 #dsh-plan .p-root-compose-err button:focus-visible{outline:2px solid var(--accent); outline-offset:1px}
 /* #735: the target's preview/refusal is real accessible text, not only a dataset or toast. */
 #dsh-plan .p-root-drop-preview{position:absolute; left:6px; right:6px; top:20px; padding:4px 6px; border:1px solid var(--accent); border-radius:6px; background:var(--uupm-bg-0); color:var(--ink); font-size:11px; overflow-wrap:anywhere; pointer-events:none}
+
+/* Shown while there is no team on the board. */
+#dsh-plan .p-empty{position:absolute; inset:0; z-index:2; display:grid; place-items:center; padding:24px; pointer-events:none}
+@media (max-height:560px){#dsh-plan .p-empty{place-items:end center}} /* a low window: clear of the toolbar */
+#dsh-plan .p-empty-card{pointer-events:auto; max-width:380px; padding:18px 20px; display:flex; flex-direction:column; gap:10px;
+  background:var(--toolbar-bg); border:1px solid var(--card-line); border-radius:10px; text-align:center}
+#dsh-plan .p-empty-title{font-weight:600; font-size:14px; color:var(--ink)}
+#dsh-plan .p-empty-desc{margin:0; font-size:12px; line-height:1.55; color:var(--ink-muted)}
+#dsh-plan .p-empty-actions{display:flex; justify-content:center; flex-wrap:wrap; gap:8px; margin-top:2px}
+#dsh-plan .p-empty-actions button{background:transparent; color:var(--ink); border:1px solid var(--card-line);
+  border-radius:6px; padding:5px 12px; font:inherit; font-size:12px; cursor:pointer}
+#dsh-plan .p-empty-actions button:hover{border-color:var(--accent)}
+#dsh-plan .p-empty-actions button:focus-visible{outline:2px solid var(--accent); outline-offset:1px}
+#dsh-plan .p-empty-actions .p-empty-primary{border-color:var(--accent); background:var(--uupm-wash-12)}

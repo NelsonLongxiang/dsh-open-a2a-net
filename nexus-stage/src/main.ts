@@ -111,15 +111,17 @@ if (CONTROL_KEY === '') {
 
 const faultBadge = document.createElement('div')
 faultBadge.className = 'nexus-fault'
+faultBadge.setAttribute('role', 'alert')
 app.appendChild(faultBadge)
 const { fault, clear: clearFault } = createFaultReporter(
   {
     show(message) {
-      faultBadge.textContent = message
+      if (faultBadge.textContent !== message) faultBadge.textContent = message // written anew, it is read out again: every poll that fails comes here
       faultBadge.style.display = 'block'
     },
     hide() {
       faultBadge.style.display = 'none'
+      faultBadge.textContent = '' // the same words are news again the next time
     },
   },
   message => console.error(message),

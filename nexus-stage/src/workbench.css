@@ -145,7 +145,7 @@ body{background:var(--n-bg);color:var(--n-ink);font:13px/1.45 system-ui,"Segoe U
 .wb-row{font-family:ui-monospace,Consolas,monospace;font-size:12px;background:color-mix(in srgb,var(--n-panel) 55%,transparent);
   border:1px solid var(--n-border);border-radius:6px;padding:3px 8px;flex-wrap:wrap}
 .wb-row-team{color:var(--n-accent);min-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.wb-row-meta{color:var(--n-ink-muted)}
+.wb-row-meta{color:var(--n-ink-muted);min-width:0;overflow-wrap:anywhere}
 .wb-row-badges{color:var(--n-live)}
 .wb-row-dir{min-width:16px}
 .wb-row-dir.is-fail{color:var(--n-danger)}
@@ -154,10 +154,11 @@ body{background:var(--n-bg);color:var(--n-ink);font:13px/1.45 system-ui,"Segoe U
 .wb-btn:hover:not(:disabled){border-color:var(--n-accent)}
 .wb-btn:disabled{opacity:.5;cursor:default}
 .wb-btn-primary{border-color:var(--n-accent);color:var(--n-ink)}
+.wb-btn.is-active{border-color:var(--n-accent);background:color-mix(in srgb,var(--n-accent) 18%,transparent);font-weight:600}
 .wb-action{display:flex;gap:10px;align-items:baseline;font-size:12.5px;padding:5px 8px;border-radius:6px;
   border:1px solid var(--n-border);margin-bottom:4px}
 .wb-action-high{border-color:var(--n-danger)}
-.wb-action-text{flex:1}
+.wb-action-text{flex:1;min-width:0;overflow-wrap:anywhere}
 .wb-draft{display:flex;flex-direction:column;gap:8px;max-width:560px;margin-top:6px}
 .wb-draft-foot{display:flex;align-items:center;gap:8px}
 .wb-draft-foot .wb-btn{flex:none}
@@ -467,6 +468,8 @@ body{background:var(--n-bg);color:var(--n-ink);font:13px/1.45 system-ui,"Segoe U
 .wb-sa-text{flex:1;white-space:pre-wrap;overflow-wrap:anywhere}
 .wb-sa-when{flex:none;font-size:10.5px;color:var(--n-ink-muted)}
 .wb-sa-decision{font-size:11.5px;color:var(--n-ink-muted);overflow-wrap:anywhere}
+.wb-sa .wb-sa-reevaluate{margin-left:6px}
+.wb-sa-unsaved{margin-right:auto;align-self:center;font-size:11.5px;color:var(--n-act)}
 
 .wb-sa-teambar{display:flex;align-items:center;gap:8px;padding:0 0 8px}
 .wb-sa-teambar .wb-sa-select{flex:1;min-width:0}

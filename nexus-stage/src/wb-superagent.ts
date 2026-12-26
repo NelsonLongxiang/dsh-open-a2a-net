@@ -516,31 +516,29 @@ export function createSuperagentPane(deps: SuperagentPaneDeps): SuperagentPane {
     navButtons.get(next)?.focus()
   })
 
+  /** Ctrl/⌘ + Enter in a box does what the button under it does; held down it does so once, also when that is refused. */
+  const submitsWith = (box: HTMLTextAreaElement, submit: () => void): void => {
+    box.onkeydown = ev => {
+      if (ev.key !== 'Enter' || ev.isComposing || !(ev.metaKey || ev.ctrlKey) || box.value.trim() === '') return
+      ev.preventDefault()
+      if (!ev.repeat) submit()
+    }
+  }
   // Inputs that survive the poll.
   const requestBox = el('textarea', 'wb-sa-input')
   requestBox.rows = 3
   requestBox.placeholder = '向团队提一个需求：说清楚要什么、范围多大（Ctrl/⌘ + Enter 提交）'
   requestBox.setAttribute('aria-label', '需求内容')
-  let submitting = false // a second click sends nothing more
-  const submitRequest = (): void => {
-    if (submitting) return
-    submitting = true
-    void send({ action: 'request', text: requestBox.value }, () => { clearDraft(requestBox) }, '需求已提交，等总工决定').finally(() => { submitting = false })
-  }
+  const submitRequest = (): void => { void send({ action: 'request', text: requestBox.value }, () => { clearDraft(requestBox) }, '需求已提交，等总工决定') }
   const requestSend = el('button', 'wb-btn wb-btn-primary', '提交需求')
   requestSend.type = 'button'
   requestSend.addEventListener('click', submitRequest)
-  requestBox.addEventListener('keydown', ev => {
-    if (ev.key === 'Enter' && (ev.metaKey || ev.ctrlKey) && requestBox.value.trim() !== '') {
-      ev.preventDefault()
-      if (!ev.repeat) submitRequest() // held down it sends once, also when it is refused
-    }
-  })
+  submitsWith(requestBox, submitRequest)
   requestBox.addEventListener('input', () => { keepDraft(requestBox) })
   /** Follow-up / answer drafts by team and thread; their text also outlives a reload (per-viewer, in localStorage). */
   const drafts = new Map<string, HTMLTextAreaElement>()
   const draftKey = (thread: string): string => `${last?.selectedTeam ?? ''}|${thread}`
-  const draftFor = (thread: string, placeholder: string): HTMLTextAreaElement => {
+  const draftFor = (thread: string, label: string, placeholder: string, submit: () => void): HTMLTextAreaElement => {
     const key = draftKey(thread)
     let box = drafts.get(key)
     if (box === undefined) {
@@ -553,22 +551,30 @@ export function createSuperagentPane(deps: SuperagentPaneDeps): SuperagentPane {
       drafts.set(key, box)
     }
     box.placeholder = placeholder
+    box.setAttribute('aria-label', label)
+    submitsWith(box, submit)
     return box
   }
+  /** The settings as they stand on the page, of which team they are, and whether something in them is not saved. */
   let settingsForm: HTMLElement | undefined
-  let settingsDirty = false
+  let settingsTeam = '', settingsDirty = false
 
   function say(text: string, tone?: 'danger'): void {
     note.textContent = text
     note.classList.toggle('is-danger', tone === 'danger')
   }
 
+  const onTheWay = new Set<string>()
+  /** One request. The same one again while it is on its way (a key held down, a second click) is not sent. */
   async function send(body: Json, done?: () => void, okText = '已提交'): Promise<boolean> {
+    const same = JSON.stringify([last?.selectedTeam, body])
+    if (onTheWay.has(same)) return false
+    onTheWay.add(same)
     try {
       const result = await deps.act(body)
       if (result.ok === true) { done?.(); say(okText); deps.refresh(); return true }
       say(`没有成功：${String(result.error ?? result.code ?? '未知原因')}`, 'danger')
-    } catch (error) { say(`没有成功：${String(error)}`, 'danger') }
+    } catch (error) { say(`没有成功：${String(error)}`, 'danger') } finally { onTheWay.delete(same) }
     return false
   }
 
@@ -706,18 +712,20 @@ export function createSuperagentPane(deps: SuperagentPaneDeps): SuperagentPane {
         card.appendChild(el('div', 'wb-sa-hint wb-sa-needs-input', '这个问题有需要你填写的选项，请到「等你拍板」作答'))
       } else if (opts.answer === true && ticket.stage?.action === 'answer') {
         if (thread !== undefined) {
-          const box = draftFor(thread, '回答这个问题（会作为这条需求的后续消息送给成员）')
+          const sendAnswer = (): void => { void send({ action: 'request', text: box.value, thread }, () => { clearDraft(box) }, '回答已送出') }
+          const box = draftFor(thread, '回答这个问题', '回答这个问题（会作为这条需求的后续消息送给成员；Ctrl/⌘ + Enter 发送）', sendAnswer)
           const answer = el('button', 'wb-btn wb-btn-primary', '回答')
           answer.type = 'button'
-          answer.addEventListener('click', () => { void send({ action: 'request', text: box.value, thread }, () => { clearDraft(box) }, '回答已送出') })
+          answer.addEventListener('click', sendAnswer)
           card.appendChild(box)
           actions.appendChild(answer)
         } else {
           // Its requester is an agent, so the question is the owner's to answer here.
-          const box = draftFor(`ticket:${ticket.id}`, '回答这个问题（请求方是 agent，由你来答，答复会送给成员）')
+          const sendAnswer = (): void => { void send({ action: 'answer', ticket_id: ticket.id, text: box.value }, () => { clearDraft(box) }, '回答已送出') }
+          const box = draftFor(`ticket:${ticket.id}`, '回答这个问题', '回答这个问题（请求方是 agent，由你来答，答复会送给成员；Ctrl/⌘ + Enter 发送）', sendAnswer)
           const answer = el('button', 'wb-btn wb-btn-primary', '回答')
           answer.type = 'button'
-          answer.addEventListener('click', () => { void send({ action: 'answer', ticket_id: ticket.id, text: box.value }, () => { clearDraft(box) }, '回答已送出') })
+          answer.addEventListener('click', sendAnswer)
           card.appendChild(box)
           actions.appendChild(answer)
         }
@@ -795,10 +803,11 @@ export function createSuperagentPane(deps: SuperagentPaneDeps): SuperagentPane {
         line.append(el('span', 'wb-sa-who', '团队'), el('span', 'wb-sa-text', r.message.text), el('span', 'wb-sa-when', r.status === 'sent' ? '' : r.status))
         card.appendChild(line)
       }
-      const box = draftFor(thread.ref.id, '在这条需求下追加（补充、回答、或要求停止）')
+      const sendMore = (): void => { void send({ action: 'request', text: box.value, thread: thread.ref.id }, () => { clearDraft(box) }, '已追加') }
+      const box = draftFor(thread.ref.id, '在这条需求下追加', '在这条需求下追加（补充、回答、或要求停止；Ctrl/⌘ + Enter 发送）', sendMore)
       const more = el('button', 'wb-btn', '追加')
       more.type = 'button'
-      more.addEventListener('click', () => { void send({ action: 'request', text: box.value, thread: thread.ref.id }, () => { clearDraft(box) }, '已追加') })
+      more.addEventListener('click', sendMore)
       const actions = el('div', 'wb-sa-actions')
       actions.appendChild(more)
       card.append(box, actions)
@@ -956,7 +965,8 @@ export function createSuperagentPane(deps: SuperagentPaneDeps): SuperagentPane {
   }
 
   function renderSettings(state: SaState): void {
-    if (settingsForm === undefined || !settingsDirty) settingsForm = buildSettings(state.settings, state.canvases ?? [])
+    const team = state.selectedTeam ?? ''
+    if (settingsForm === undefined || !settingsDirty || settingsTeam !== team) { settingsTeam = team; settingsForm = buildSettings(state.settings, state.canvases ?? []) }
     body.appendChild(settingsForm)
     if (scopeSection !== undefined) body.appendChild(scopeSection.root)
     // The team's recent settings saves: who, when, and what moved (rules keep their own 最近修改; this is the rest).
@@ -977,7 +987,10 @@ export function createSuperagentPane(deps: SuperagentPaneDeps): SuperagentPane {
   function buildSettings(s: SaSettings, canvases: readonly string[]): HTMLElement {
     const form = el('div', 'wb-sa-form wb-sa-settings')
     const joined = sessions.filter(x => x.joined === true)
-    const mark = (): void => { settingsDirty = true }
+    const unsaved = el('span', 'wb-sa-unsaved', '有未保存的修改')
+    const dirty = (on: boolean): void => { settingsDirty = on; unsaved.hidden = !on }
+    dirty(false)
+    const mark = (): void => { dirty(true) }
     const label = (text: string, input: HTMLElement): HTMLElement => { const l = el('label', 'wb-sa-field'); l.append(el('span', 'wb-kv-k', text), input); return l }
 
     // Design v5: the team is a canvas team; composing it happens on the canvas, binding it here.
@@ -1047,7 +1060,7 @@ export function createSuperagentPane(deps: SuperagentPaneDeps): SuperagentPane {
     const wb = flag('工作台 Source', s.sources.workbench)
     const a2a = flag('A2A Source', s.sources.a2a)
     const paused = flag('暂停执行', s.paused)
-    const fields = buildTeamFields(s, sessionName, mark, () => { void send({ action: 'sync-github-allowed' }, () => { settingsDirty = false }, 'GitHub 账号已同步') })
+    const fields = buildTeamFields(s, sessionName, mark, () => { void send({ action: 'sync-github-allowed' }, () => { dirty(false) }, 'GitHub 账号已同步') })
     form.append(...fields.nodes)
 
     // The owner's prompt supplements (owner 2026-11-10, 对照上游): how the team talks, and what delivery looks like.
@@ -1103,13 +1116,13 @@ export function createSuperagentPane(deps: SuperagentPaneDeps): SuperagentPane {
         const prompts: Json = { ...(communicationChanged ? { communication: nextCommunication } : {}), ...(deliveryChanged ? { delivery: nextDelivery } : {}) }
         Object.assign(patch, { prompts })
       }
-      void send({ action: 'settings', settings: patch }, () => { settingsDirty = false }, '设置已保存')
+      void send({ action: 'settings', settings: patch }, () => { dirty(false) }, '设置已保存')
     })
     const reset = el('button', 'wb-btn', '放弃修改')
     reset.type = 'button'
-    reset.addEventListener('click', () => { settingsDirty = false; render() })
+    reset.addEventListener('click', () => { dirty(false); render() })
     const actions = el('div', 'wb-sa-actions')
-    actions.append(save, reset)
+    actions.append(unsaved, save, reset)
     form.append(actions, el('div', 'wb-sa-hint', '团队就是一支画布团队：在画布上建队、增删成员（含远端成员），这里只绑定画布并从中指定总工。总工用 superagent-router 预设，本机成员用 superagent-member 预设，能自己开工单的观察者用 superagent-observer 预设（成员也能提议新工作，由总工决定接不接、派给谁）；团队里的会话不再加入别的画布。'))
     return form
   }

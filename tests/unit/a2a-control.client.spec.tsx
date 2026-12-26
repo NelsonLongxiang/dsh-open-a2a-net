@@ -251,6 +251,31 @@ describe('A2aControl (activity feed)', () => {
     expect(fireEvent.keyDown(trigger, { key: 'Escape' })).toBe(true) // shut, it leaves the key alone
   })
 
+  it('recomputes the fixed popover anchor on window resize while open', async () => {
+    const origW = window.innerWidth
+    Object.defineProperty(window, 'innerWidth', { value: 1024, configurable: true })
+    try {
+      mountControl()
+      const trigger = screen.getByRole('button', { name: 'A2A network' })
+      const wrapEl = trigger.parentElement!
+      vi.spyOn(wrapEl, 'getBoundingClientRect').mockReturnValue({
+        top: 600, bottom: 628, left: 400, right: 480, width: 80, height: 28, x: 400, y: 600, toJSON: () => ({}),
+      })
+      fireEvent.click(trigger)
+      const dialog = await screen.findByRole('dialog')
+      expect(dialog.style.left).toBe('400px')
+
+      Object.defineProperty(window, 'innerWidth', { value: 360, configurable: true })
+      fireEvent(window, new Event('resize'))
+      await waitFor(() => {
+        expect(parseFloat(dialog.style.left)).toBeLessThanOrEqual(24)
+        expect(parseFloat(dialog.style.left)).toBeGreaterThanOrEqual(8)
+      })
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { value: origW, configurable: true })
+    }
+  })
+
   // 0.6.10: the click-to-reach receive face (0.6.7 BroadcastChannel, 0.6.8
   // ?dsh-a2a-open deep link) is removed by ruling — 禁止任何跳转，全部使用
   // 响应式布局. The workbench's inline 快派 form is the only cross-surface

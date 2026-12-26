@@ -59,6 +59,7 @@ import { cardText } from './planning-card-text'
 import { createCardElement, paintPrio, workLabel } from './planning-card'
 import { asleep, sleepLine } from './sleep'
 import { createLegend } from './planning-legend'
+import { createEmptyBoardHint } from './planning-empty'
 import { UNREACHABLE_HINT, showFrameReachability, unreachableRefs } from './planning-reachability'
 import { viewportBucket, type Gesture, type PlanningDeps, type PlanningInput, type PlanningSession, type PlanningTeam, type PlanningView, type SeamKey, type SeamPointer, type ViewportBucket } from './planning-types'
 import './planning.css'
@@ -227,6 +228,8 @@ export function createPlanningView(deps: PlanningDeps): PlanningView {
 
   // Edge key: a closed-by-default fold (planning-legend), not a fixed panel.
   const legend = createLegend()
+  const emptyHint = createEmptyBoardHint({ onBuildTeam: () => buildTeam(), onOpenNodes: () => nodes.toggle() })
+  let polled = false
 
   const noticeStack = document.createElement('div')
   noticeStack.className = 'p-notice-stack'
@@ -237,7 +240,7 @@ export function createPlanningView(deps: PlanningDeps): PlanningView {
   const hud = document.createElement('div')
   hud.className = 'p-hud'
   hud.append(toolbar, status)
-  root.append(grid, world, marquee, hud, legend, noticeStack)
+  root.append(grid, world, marquee, emptyHint, hud, legend, noticeStack)
 
   // ── viewport application ──
   let viewW = 0
@@ -307,6 +310,7 @@ export function createPlanningView(deps: PlanningDeps): PlanningView {
       }
     }
     renderFederation()
+    emptyHint.hidden = !polled || model.allNodes().length > 0 || model.allFrames().length > 0
   }
 
   // ── keyed diff: frames ──
@@ -703,7 +707,7 @@ export function createPlanningView(deps: PlanningDeps): PlanningView {
       ev.preventDefault()
       return
     }
-    if (target !== null && (target.closest('button, input, textarea, select, .p-toolbar, .p-search, .p-lamp, .p-status, .p-legend, .p-nodelist, .p-menu') !== null || (ev.button === 0 && !spaceDown && target.closest('.planning-root-chip') !== null))) return // HUD chrome owns its presses (no marquee / preventDefault: that stole the search box's focus — and, first, its native right-click menu)
+    if (target !== null && (target.closest('button, input, textarea, select, .p-toolbar, .p-search, .p-lamp, .p-status, .p-legend, .p-empty, .p-nodelist, .p-menu') !== null || (ev.button === 0 && !spaceDown && target.closest('.planning-root-chip') !== null))) return // HUD chrome owns its presses (no marquee / preventDefault: that stole the search box's focus — and, first, its native right-click menu)
     search.leave() // a press the board cancels leaves the focus where it was
     undoBefore = layoutUndo.capture() // committed at pointerUp only if this press moved something
     const p = localXY(root, ev)
@@ -1373,6 +1377,7 @@ export function createPlanningView(deps: PlanningDeps): PlanningView {
     // An open node panel follows the poll: facts (joins, leaves, team
     // declarations, peer arrivals) land within one cadence.
     nodes.refresh()
+    polled = true
     renderStatus(input)
     // First-run framing: with no saved layout the ring seats are centered on
     // world (0,0) while the viewport origin is the board's top-left corner,

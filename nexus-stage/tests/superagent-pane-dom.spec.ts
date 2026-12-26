@@ -169,6 +169,59 @@ describe('team tab', () => {
     expect(box.value).toBe('')
   })
 
+  it.each([
+    ['an answer on the request it belongs to', 'person', '[data-ticket="t-ask"] textarea', { action: 'request', text: '一句话', thread: 'th-ask' }],
+    ['an answer to an agent', 'person', '[data-ticket="t-bot"] textarea', { action: 'answer', ticket_id: 't-bot', text: '一句话' }],
+    ['an addition to a request', 'request', '.wb-sa-thread textarea', { action: 'request', text: '一句话', thread: 'th-ask' }],
+    ['a new request', 'request', '.wb-sa-form textarea', { action: 'request', text: '一句话' }],
+  ] as const)('Ctrl or ⌘ + Enter sends %s, once however long it is held, and again when it was refused', async (_, view, where, body) => {
+    let answer: (result: { ok: boolean; error?: string }) => void = () => undefined
+    const { pane, act } = mount(vi.fn((_body: Record<string, unknown>) => new Promise<{ ok: boolean }>(done => { answer = done })))
+    const tickets = [...state().tickets, ticket('t-bot', { attention: { question: '用哪种格式？' }, stage: { stage: 'person', action: 'answer' }, channels: [{ source: 'a2a', thread: 'a2a:ctx' }] })]
+    pane.update(state({ tickets }), sessions, NOW)
+    pane.select(view)
+    const box = pane.root.querySelector<HTMLTextAreaElement>(where)!
+    const press = (held: Partial<KeyboardEventInit>): boolean => box.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, ...held }))
+    expect(box.getAttribute('aria-label')).toBeTruthy()
+    press({ ctrlKey: true }) // nothing is written yet
+    box.value = '一句话'
+    expect(press({})).toBe(true) // a new line
+    expect(press({ ctrlKey: true, isComposing: true })).toBe(true) // the input method's own
+    expect(act).not.toHaveBeenCalled()
+    for (const repeat of [false, true, true, false]) expect(press({ ctrlKey: true, repeat })).toBe(false) // held, then pressed again
+    expect(act.mock.calls).toEqual([[body]])
+    answer({ ok: false, error: '队伍正忙' })
+    await flush()
+    expect([box.value, text(pane.root)]).toEqual(['一句话', expect.stringContaining('没有成功：队伍正忙')])
+    expect(press({ ctrlKey: true, repeat: true })).toBe(false) // the same press still
+    expect(act).toHaveBeenCalledTimes(1)
+    press({ metaKey: true })
+    expect(act.mock.calls).toEqual([[body], [body]])
+    answer({ ok: true })
+    await flush()
+    expect(box.value).toBe('')
+  })
+
+  it('a request on its way to one team does not hold up the same words to another', () => {
+    const { pane, act } = mount(vi.fn(() => new Promise<{ ok: boolean }>(() => undefined)))
+    for (const [team, sent] of [['', 1], ['', 1], ['bbbbbbbb', 2]] as const) {
+      pane.update(state({ selectedTeam: team }), sessions, NOW)
+      pane.select('request')
+      const box = pane.root.querySelector<HTMLTextAreaElement>('.wb-sa-form textarea')!
+      box.value = '一句话'
+      box.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true }))
+      expect(act).toHaveBeenCalledTimes(sent)
+    }
+  })
+
+  it('a request on its way holds up no other one', () => {
+    const { pane, act } = mount(vi.fn(() => new Promise<{ ok: boolean }>(() => undefined)))
+    pane.update(state({ tickets: ['t-1', 't-2'].map(id => ticket(id, { attention: { question: '用哪种格式？' }, stage: { stage: 'person', action: 'answer' }, channels: [{ source: 'a2a', thread: id }] })) }), sessions, NOW)
+    pane.select('person')
+    for (const box of pane.root.querySelectorAll<HTMLTextAreaElement>('[data-ticket] textarea')) { box.value = 'CSV'; box.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true })) }
+    expect(act.mock.calls).toEqual(['t-1', 't-2'].map(id => [{ action: 'answer', ticket_id: id, text: 'CSV' }]))
+  })
+
   it('the request box is the workbench Source; a thread shows the request, the decision and the reply as text', async () => {
     const { pane, act } = mount()
     pane.update(state(), sessions, NOW)
@@ -363,6 +416,20 @@ describe('team tab', () => {
       expect(pane.root.querySelector<HTMLSelectElement>('select[aria-label="接单模式"]')!.value).toBe('observe')
     })
 
+    it('drops them too when the page comes to show another team by itself, also after it had none to show', () => {
+      for (const between of [[], [null]]) {
+        const { pane } = open(), mode = () => pane.root.querySelector<HTMLSelectElement>('select[aria-label="接单模式"]')!.value
+        editSettings(pane)
+        expect(mode()).toBe('auto')
+        for (const none of between) pane.update(none, sessions, NOW)
+        pane.update({ ...state(), teams, selectedTeam: 'aaaaaaaa', canvases: ['ops', 'docs', 'new'] }, sessions, NOW)
+        expect(mode()).toBe('auto') // the same team: what was edited stays
+        for (const none of between) pane.update(none, sessions, NOW)
+        pane.update({ ...state(), teams, selectedTeam: '', canvases: ['ops', 'docs', 'new'] }, sessions, NOW)
+        expect([mode(), pane.root.querySelector<HTMLElement>('.wb-sa-unsaved')!.hidden]).toEqual(['observe', true])
+      }
+    })
+
     it('ignores the old team\'s state arriving after a switch', () => {
       const { pane, picker } = open()
       pane.select('settings')
@@ -435,6 +502,30 @@ describe('team tab', () => {
     button(pane.root, '保存').click()
     await flush()
     expect(act).toHaveBeenCalledWith({ action: 'settings', settings: { canvas: 'other', router: R, acceptMode: 'observe', sources: { workbench: true, a2a: false }, paused: false } })
+  })
+
+  it('the settings say when something is not saved, until it is or is let go of; every field for text looks like one', async () => {
+    const { pane, act } = mount()
+    pane.update(state(), sessions, NOW)
+    pane.select('settings')
+    const unsaved = (): boolean => !pane.root.querySelector<HTMLElement>('.wb-sa-unsaved')!.hidden
+    const fields = Array.from(pane.root.querySelectorAll<HTMLElement>('.wb-sa-settings textarea, .wb-sa-settings input:not([type="checkbox"])'))
+    expect(fields.filter(field => !field.classList.contains('wb-sa-input'))).toEqual([])
+    const write = (): void => { const box = pane.root.querySelector('textarea.wb-sa-prompt')!; box.dispatchEvent(new Event('input')) }
+    expect(unsaved()).toBe(false)
+    write()
+    pane.update(state(), sessions, NOW + 3000)
+    expect(unsaved()).toBe(true)
+    button(pane.root, '放弃修改').click()
+    expect(unsaved()).toBe(false)
+    write()
+    act.mockResolvedValueOnce({ ok: false })
+    button(pane.root, '保存').click()
+    await flush()
+    expect(unsaved()).toBe(true)
+    button(pane.root, '保存').click()
+    await flush()
+    expect(unsaved()).toBe(false)
   })
 
   describe('the settings that are lists', () => {

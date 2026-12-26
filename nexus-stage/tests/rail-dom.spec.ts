@@ -14,6 +14,12 @@ import type { StateBody } from '../src/workbench.ts'
 const NOW = new Date(2026, 9, 23, 12, 0, 0).getTime()
 const HOUR = 3_600_000
 const text = (n: Element | null | undefined): string => n?.textContent ?? ''
+/** The elements that `change` takes out of `box` or puts into it, also those it only moves. */
+function touched(box: Element, change: () => void): string[] {
+  const watch = new MutationObserver(() => undefined); watch.observe(box, { childList: true, subtree: true }); change()
+  const nodes = watch.takeRecords().flatMap(r => [...r.removedNodes, ...r.addedNodes]).filter(n => n instanceof Element); watch.disconnect()
+  return nodes.map(n => (n as Element).className)
+}
 
 // jsdom here runs on an opaque origin with no localStorage at all — the
 // modules must work without it (guarded), and tests that pin persistence
@@ -130,6 +136,13 @@ describe('目录 (wb-directory)', () => {
     expect(rows.map(r => text(r.querySelector('.wb-item-sub')))).toEqual(['2 小时前 · 48 KB', '20 小时前 · 1.2 MB', '3 天前 · 400 B'])
     // The network row is not repeated as a log.
     expect(text(box).includes('1111-aaaa · ')).toBe(false)
+  })
+
+  it('a poll moves no row that stays, also when one above it leaves', () => {
+    const { box, ctx } = render({ state: { sessions: [{ ...state.sessions![0]!, id: 'session-2222', name: 'scout-02' }, state.sessions![0]!] } })
+    const rows = (next: DirectoryContext) => touched(box, () => { renderDirectory(box, next) }).filter(name => name.includes('wb-item'))
+    expect(rows(ctx)).toEqual([]); expect(rows({ ...ctx, state })).toHaveLength(1)
+    expect([...box.querySelectorAll('.wb-item-label')].map(text)).toEqual(['scout-01', '会话 …aa0000-today', '会话 …bbb0000-yday', '会话 …cc0000-older'])
   })
 
   it('#197: an unreachable remote stays in the directory with a visible last-known warning, then recovers', () => {
@@ -387,6 +400,27 @@ describe('台账 (wb-ledger)', () => {
     await vi.waitFor(() => expect(btn.textContent).toBe('已清'))
     expect(ctx.abandon).toHaveBeenCalledWith('direct-dead0001', 'workbench dead-letter cleanup')
     expect(ctx.openTeam).not.toHaveBeenCalled()
+  })
+
+  it('a poll does not touch what stays: a button keeps the focus and what it said, 取证 stays open, the ages go on', async () => {
+    const dead = (id: string, hours: number) => ({ taskId: id, team: 'dsh/11111111', startedAt: NOW - (hours + 24) * HOUR, deadAt: NOW - hours * HOUR, reason: 'unconsumed', brief: id })
+    const [a, b] = [dead('direct-a', 50), dead('direct-b', 60)], s: StateBody = { ...state, tasksDead: [a, b], archivedCount: 3, archivedSplit: { completed: 3 }, idempotency: { claimsFresh: 1 } }
+    const { pane, ctx } = render({ abandon: vi.fn(async () => false) }, s)
+    const poll = (minutes: number, next: StateBody) => touched(pane, () => { renderLedger(pane, { ...ctx, state: next, now: NOW + minutes * 60_000 }) })
+    const card = (id: string) => [...pane.querySelectorAll<HTMLElement>('.wb-led-card')].find(c => text(c).includes(id))!
+    const button = card('direct-b').querySelector('button')!, forensics = pane.querySelector('details')!
+    forensics.open = true; button.click(); await vi.waitFor(() => expect(text(button)).toBe('失败')); button.focus()
+    expect(poll(5, { ...s, idempotency: { claimsFresh: 2 } })).toEqual([])
+    expect(text(card('刚派的活'))).toContain('10m 前派发'); expect(text(forensics)).toContain('claims 2')
+    // The first one leaves: the second does not have to move for it. What its going changes is written anew.
+    expect(poll(6, { ...s, tasksDead: [b] })).toEqual(expect.arrayContaining(['wb-led-card is-danger is-link']))
+    expect([...pane.querySelectorAll('.wb-led-abandon')]).toEqual([button]); expect([document.activeElement, text(button), forensics.open]).toEqual([button, '失败', true])
+    // One comes in above it.
+    poll(7, { ...s, tasksDead: [dead('direct-c', 1), b] })
+    expect([...pane.querySelectorAll('.wb-led-group[data-group="死信"] .wb-led-task')].map(text)).toEqual(['direct-c', 'direct-b']); expect(document.activeElement).toBe(button)
+    // A card that says something else is another card.
+    poll(8, { ...s, tasksDead: [{ ...b, brief: '改过的' }] }); expect(button.isConnected).toBe(false); expect(text(card('direct-b'))).toContain('改过的')
+    expect(poll(8, {})).not.toEqual([]); expect(pane.children).toHaveLength(2) // the counts, and that it is empty
   })
 
   it('an empty ledger says so, and the badge goes quiet', () => {

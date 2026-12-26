@@ -139,6 +139,16 @@ it('the name of a team that exists: who is ticked joins it', async () => {
   expect(b.actions).toEqual([{ type: 'join-network', id: 'b' }, { type: 'add-member', team: '老队', ids: ['a', 'b'] }])
 })
 
+it('the title says how many are ticked; what was wrong goes with the next change', () => {
+  const b = board(), title = (of = b) => of.v.root.querySelector('.p-dialog-title')!.textContent; b.press('建队')
+  b.make('核对组'); expect([title(), b.wrong()]).toEqual(['组建团队', '先勾上要进队的会话'])
+  b.tick('甲', '乙'); expect([title(), b.wrong()]).toEqual(['组建团队（已选 2 个会话）', ''])
+  b.make('123'); expect(b.wrong()).toContain('纯数字')
+  b.field().dispatchEvent(new Event('input')); expect(b.wrong()).toBe('')
+  b.tick('甲', '乙'); expect(title()).toBe('组建团队')
+  expect(title(withFar())).toBe('组建团队（已选 1 个会话）') // picked on the board
+})
+
 it('nobody ticked, or a name the host would refuse: it says so and keeps the draft', async () => {
   const b = board(); b.press('建队'); b.make('核对组')
   expect(b.wrong()).toBe('先勾上要进队的会话'); expect(b.field().value).toBe('核对组')
