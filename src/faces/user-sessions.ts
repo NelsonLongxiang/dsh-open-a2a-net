@@ -16,6 +16,7 @@ import { findSessionLogPath, readSessionPage, SESSION_ID_SHAPE, TranscriptCache,
 import { sessionEventsView, type SessionEventSource } from '../session-events.ts'
 import { dshEventsPage, dshLast, readEventsPage, readsOn, standing, type EventsAsked, type EventsPage, type Standing } from '../session-events-page.ts'
 import { ANSWER_BODY_MAX_BYTES, MachineAsks } from '../machine-asks.ts'
+import { sayInWindow } from '../machine-say.ts'
 import { OwnerReleases, releaseFile, RELEASE_POLL_MS } from '../user-session-release.ts'
 import { bindOwnerCancel, stopOwnerSession } from '../user-session-stop.ts'
 import { ownerQueue, takeOwnerWordsBack, wordsFor, type QueueDeps } from '../user-session-queue.ts'
@@ -139,6 +140,8 @@ export function userSessionRefusalNext(code: string, why?: unknown): string {
       return 'pass a valid session id (session-…) from GET /__dsh_a2a/user/sessions and retry; a session of another machine is read with format=events'
     case 'before':
       return 'pass before as a non-negative integer within range (or omit before) and retry'
+    case 'after':
+      return 'pass after with format=events and without before, as the seq of the newest event you have, or leave it out for a whole page'
     case 'limit':
       return `pass limit as an integer between 1 and ${String(TRANSCRIPT_MAX_LIMIT)} and retry`
     case 'chars':
@@ -270,6 +273,16 @@ export function userSessionRefusalNext(code: string, why?: unknown): string {
       return 'ask for one part within the size of the file, which is in bytes'
     case 'no-template-plugin':
       return 'install the plugin dsh-prompt-templates on this host; prompt templates are kept there'
+    case 'browser':
+      return 'pass browser: { id, name }: a random id that this one browser keeps, and a name its owner knows it by'
+    case 'browser-asks':
+      return 'the owner presses 「允许」 in the box on that machine when the code in it is the one in confirm; send the same again every few seconds meanwhile'
+    case 'browser-refused':
+      return 'use a browser the owner has let in at that machine; this one may ask again ten minutes after it was refused'
+    case 'command':
+      return 'type a command in the window of the session itself'
+    case 'window':
+      return 'look at the window of the session on its machine (why says what stands in the way), then send again'
     case 'answers':
       return 'send answers matching every question id of the waiting ask, with selected option labels from its options and optional custom text'
     case 'gone':
@@ -325,7 +338,7 @@ function auditRefusal(
 ): void {
   proof.commit({
     action,
-    ...(typeof target === 'string' && (SESSION_ID_SHAPE.test(target) || REPORTED_ID_SHAPE.test(target)) ? { target } : {}),
+    ...(isReported(target) || (typeof target === 'string' && SESSION_ID_SHAPE.test(target)) ? { target } : {}),
     request_id: requestId,
     outcome: 'refused',
     code,
@@ -349,6 +362,9 @@ function unlessRead(req: IncomingMessage, res: ServerResponse, proof: DeferredOw
 const NO_REQUEST_ID = { status: 400, response: { ok: false, code: 'request-id', error: 'request_id must be 1 to 64 of letters, digits, . _ : -' } }
 /** @param asleep - why the session is not loaded. */
 const seatRefusal = ({ status, code, error }: UserRefusal, asleep?: NotWoken): { status: number; response: Record<string, unknown> } => ({ status, response: { ok: false, code, error, ...(code === 'not-live' ? asleep : {}) } })
+
+/** Whether an id is that of a session another machine tells of. */
+const isReported = (id: unknown): boolean => typeof id === 'string' && REPORTED_ID_SHAPE.test(id)
 
 /** A whole number in range from a query value; undefined when absent, null when present but wrong. */
 function intParam(value: string | null, min: number, max: number): number | undefined | null {
@@ -457,7 +473,7 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
     }
     const { machine, reporter, state, why, since } = d.machineReports?.sessions().find(row => row.id === id) ?? {}
     if (machine === undefined || reporter === undefined) return { status: 404, code: 'unknown-session', error: 'no machine tells of this session here' }
-    const page = asks.reads(reporter) ? await asks.ask(reporter, id, asked) : null
+    const brought = asks.hears(reporter) ? await asks.ask(reporter, id, asked) : {}, page = brought === undefined ? undefined : readEventsPage((brought as { readonly page?: unknown }).page) ?? null
     if (page && asked.skip !== undefined && !readsOn(page)) return { status: 404, code: 'not-readable', error: `the a2a-net on ${machine.name} is too old to read on in a text: upgrade it there` }
     // An older program brings the page alone: how the session stood at its last report has to do.
     if (page) return asked.before === undefined ? { ...page, now: page.now?.state === undefined ? { ...standing({ state, why, since }), ...page.now } : page.now } : page
@@ -514,7 +530,7 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
         chooses: models().select !== undefined,
         waiting: id => queue === undefined ? 0 : wordsFor(queue, id)?.length ?? 0,
         reported: () => reports?.sessions() ?? [],
-        reads: reporter => asks.reads(reporter),
+        reads: reporter => asks.hears(reporter), says: reporter => asks.hears(reporter, 'say'),
       }, team === undefined ? {} : { team })
       if (!proof.commit({ action: 'sessions', ...(team !== undefined ? { target: team } : {}) })) { auditRefused(res); return }
       // What a session said, what it asks of its owner, which sessions stand outside the network, and what waits for the owner's press is for whoever may read them. Who may only list sees which have joined and how they stand.
@@ -533,10 +549,9 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
       const proof = prove(req, res); if (proof === undefined) return
       if (req.method === 'POST') {
         d.readJsonBody(req, res, body => {
-          const { ask, page } = body as { readonly ask?: unknown; readonly page?: unknown }
-          // The audit keeps who read the session, not each page a machine brings for it.
+          // The audit keeps who read the session or spoke to it, not each answer a machine brings for it.
           keepNoLine(req)
-          sendJson(res, 200, { ok: true, taken: asks.answer(String(ask), readEventsPage(page) ?? null) })
+          sendJson(res, 200, { ok: true, taken: asks.answer(String((body as { readonly ask?: unknown }).ask), body) })
         }, ANSWER_BODY_MAX_BYTES, true)
         return
       }
@@ -544,7 +559,7 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
       if (d.machineReports?.hears(reporter, proof.delegate?.id ?? '') !== true) { sendJson(res, 409, { ok: false, code: 'machine', error: 'this machine has not reported its sessions here' }); return }
       const gone = new AbortController()
       res.once('close', () => { gone.abort() })
-      return asks.next(reporter, gone.signal).then(ask => { sendJson(res, 200, { ok: true, ...(ask === undefined ? {} : { ask }) }) })
+      return asks.next(reporter, gone.signal, of.get('for') === 'say' ? 'say' : 'page').then(ask => { sendJson(res, 200, { ok: true, ...(ask === undefined ? {} : { ask }) }) })
     }),
   }), 'a2a: questions for the sessions of other machines route')
 
@@ -597,17 +612,18 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
       }
       // The place of an event is where it stands in a log, which may be far.
       const before = intParam(params.get('before'), 0, asEvents ? Number.MAX_SAFE_INTEGER : 999_999_999)
+      const after = intParam(params.get('after'), 0, Number.MAX_SAFE_INTEGER)
       const limit = intParam(params.get('limit'), 1, TRANSCRIPT_MAX_LIMIT)
       const chars = intParam(params.get('chars'), 1, TRANSCRIPT_PAGE_CHARS_MAX)
       const skip = intParam(params.get('skip'), 0, Number.MAX_SAFE_INTEGER)
-      const wrong = before === null ? 'before' : limit === null ? 'limit' : chars === null ? 'chars' : skip === null || (skip !== undefined && !asEvents) ? 'skip' : undefined
+      const wrong = before === null ? 'before' : after === null || (after !== undefined && (!asEvents || before !== undefined)) ? 'after' : limit === null ? 'limit' : chars === null ? 'chars' : skip === null || (skip !== undefined && !asEvents) ? 'skip' : undefined
       if (wrong !== undefined) {
         auditRefusal(proof, 'read', id, auditRequestId, wrong)
         sendJson(res, 400, { ok: false, code: wrong, error: `${wrong} is out of range` }, { 'X-DSH-Request-Id': auditRequestId })
         return
       }
       if (asEvents) {
-        const asked = { ...(before !== undefined && before !== null ? { before } : {}), limit: limit ?? TRANSCRIPT_DEFAULT_LIMIT, chars: chars ?? TRANSCRIPT_ENTRY_TEXT_CAP, ...(skip !== undefined && skip !== null ? { skip } : {}), ...(params.get('steps') === 'none' ? { said: true } : {}) }
+        const asked = { ...(before !== undefined && before !== null ? { before } : {}), ...(after !== undefined && after !== null ? { after } : {}), limit: limit ?? TRANSCRIPT_DEFAULT_LIMIT, chars: chars ?? TRANSCRIPT_ENTRY_TEXT_CAP, ...(skip !== undefined && skip !== null ? { skip } : {}), ...(params.get('steps') === 'none' ? { said: true } : {}) }
         return eventsOf(id, asked).then(page => {
           if ('code' in page) {
             auditRefusal(proof, 'read', id, auditRequestId, page.code)
@@ -842,17 +858,27 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
       readSeatBody(req, res, async (body, asleep) => {
         read()
         const fields = body as Record<string, unknown>
-        const action = fields.mode === 'queue' ? 'prompt-queue' : fields.mode === 'steer' ? 'prompt-steer' : fields.mode === 'trigger' ? 'prompt-trigger' : 'prompt'
+        const window = isReported(fields.id), action = window ? 'prompt-window' : fields.mode === 'queue' ? 'prompt-queue' : fields.mode === 'steer' ? 'prompt-steer' : fields.mode === 'trigger' ? 'prompt-trigger' : 'prompt'
         const reqId = resolveRequestIdForAction(fields.request_id, req.headers[OWNER_REQUEST_ID_HEADER])
         if (!reqId.ok) {
           auditRefusal(proof, action, fields.id, reqId.auditRequestId, 'request-id')
           sendJson(res, 400, { ok: false, code: 'request-id', error: 'request_id must be 1 to 64 of letters, digits, . _ : -' }, { 'X-DSH-Request-Id': reqId.auditRequestId })
           return
         }
-        const prepared = prepareOwnerPrompt(hostDeps, {
+        const words = {
           id: fields.id, mode: fields.mode, text: fields.text, requestId: reqId.clientRequestId, speaker: fields.speaker, timeZone: fields.time_zone,
           callerTaint: '', delegate: proof.delegate ?? { id: null, name: 'browser-owner' }, scope: proof.scope, onBehalfOf: proof.onBehalfOf,
-        })
+        }
+        if (window) {
+          let begun = false
+          const done = await sayInWindow({
+            row: id => d.machineReports?.sessions().find(row => row.id === id), hears: reporter => asks.hears(reporter, 'say'), ask: (reporter, id, said, ms) => asks.ask(reporter, id, said, 'say', ms),
+            commit: line => { begun = true; return proof.commit(line) },
+          }, { ...words, id: fields.id as string, requestId: reqId.clientRequestId, browser: fields.browser })
+          answer(res, proof, action, fields.id, done, reqId.auditRequestId, begun)
+          return
+        }
+        const prepared = prepareOwnerPrompt(hostDeps, words)
         if (!prepared.ok) {
           auditRefusal(proof, action, fields.id, reqId.auditRequestId, prepared.code)
           sendJson(res, prepared.status, withWhy(prepared, asleep), { 'X-DSH-Request-Id': reqId.auditRequestId })
@@ -867,7 +893,7 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
           return
         }
         sendJson(res, 200, done.response, { 'X-DSH-Request-Id': String(prepared.audit.request_id) })
-      }, OWNER_PROMPT_BODY_MAX_BYTES)
+      }, OWNER_PROMPT_BODY_MAX_BYTES, body => !isReported(body.id))
     }),
   }), 'a2a: user session prompt route')
 

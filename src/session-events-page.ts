@@ -33,6 +33,8 @@ export interface PageEvent {
 export interface EventsAsked {
   /** Only what stands before this place. */
   readonly before?: number
+  /** Of the newest page only what came after this event, the newest that whoever asks has. */
+  readonly after?: number
   readonly limit: number
   /** How much of each text, and of each tool's arguments, the page carries. */
   readonly chars: number
@@ -66,6 +68,8 @@ export interface EventsPage {
   readonly next?: number
   /** Steps read already that belong to the last words on the page before this one. */
   readonly steps?: number
+  /** The event whoever asks has is not there any more: the log was begun anew, and this page takes the place of all that was shown. */
+  readonly anew?: true
 }
 
 type Block = Readonly<Record<string, unknown>>
@@ -130,8 +134,20 @@ export const readsOn = ({ events }: EventsPage): boolean => events.every(event =
 /** An event on a page, with what its tool called while it ran, the last call first. `short`: the page ends before the first of them. */
 interface Row { readonly event: PageEvent; readonly calls: Block[]; short?: true }
 
+/**
+ * A page without what whoever asks has already. One that does not reach back to that stays whole, and says with `next` where to go on.
+ * On a page of words the last ones at hand come again: more steps may have followed them.
+ */
+function sinceThen({ next, steps, ...page }: EventsPage, { after, said }: EventsAsked): EventsPage {
+  const whole = { ...page, ...(next !== undefined ? { next } : {}), ...(steps !== undefined ? { steps } : {}) }
+  if (after === undefined || (next ?? 0) > after) return whole
+  const at = page.events.findIndex(event => event.seq === after)
+  return at < 0 ? { ...whole, anew: true } : { ...page, events: page.events.slice(said === true ? at : at + 1) }
+}
+
 /** Make a page of a log's lines. */
-export function eventsPage(lines: LinesBack, read: LogReader, asked: EventsAsked): EventsPage {
+export const eventsPage = (lines: LinesBack, read: LogReader, asked: EventsAsked): EventsPage => sinceThen(wholePage(lines, read, asked), asked)
+function wholePage(lines: LinesBack, read: LogReader, asked: EventsAsked): EventsPage {
   const back: Row[] = []
   const told: Record<string, unknown> = {}
   /** The results on the page whose calls are still being read, by the tool's own call: until the line where the tool began, or the words that called it. */
@@ -305,7 +321,7 @@ export function readEventsPage(value: unknown): EventsPage | undefined {
       if (type === 'assistant/message') return { type, ...at, data: { message: { role: 'assistant', content: content(message.content) } } }
       if (type === 'tool/result') return { type, ...at, data: { message: { role: 'tool', ...words(message, 'toolCallId'), ...(message.isError === true ? { isError: true } : {}), content: content(message.content) } } }
       throw new TypeError('no event')
-    }), ...counts(page, 'next', 'steps'), ...(page.now !== undefined ? { now: standing(page.now) } : {}) }
+    }), ...counts(page, 'next', 'steps'), ...(page.anew === true ? { anew: true } : {}), ...(page.now !== undefined ? { now: standing(page.now) } : {}) }
   } catch { return undefined }
 }
 

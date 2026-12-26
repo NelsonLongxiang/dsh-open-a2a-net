@@ -1,0 +1,125 @@
+/**
+ * A made-up desk: one session of Claude Code or of Antigravity's CLI in a window, which the Mac's Terminal or tmux shows. The programs by
+ * which such a window is found, looked at and typed into (`ps`, `lsof`, `osascript`, `tmux`) are scripts of ours, to be put first on PATH.
+ * They read from `desk.json` how the window stands, write down what is typed, and let the session take it as the real ones do.
+ */
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { mkdtempSync } from './temp-dirs.ts'
+
+export interface Desk {
+  by: 'Terminal' | 'tmux' | 'sshd'
+  harness: 'claude-code' | 'antigravity'
+  tty: string
+  pid: number
+  screen: string
+  /** What the window shows while somebody has scrolled up in it. */
+  seen?: string
+  /** Its program has the screen to itself: nothing of it stands in what the window keeps. */
+  alone?: boolean
+  /** What the window has in front: its session's process, or another. */
+  front: number
+  /** The terminal that has the process when it is looked at once more; the same one when nothing is said. */
+  moved?: string
+  /** Whether macOS lets the program control the Terminal; `asked`: its question stands open, and nothing is answered. */
+  allowed: boolean | 'asked'
+  /** What is pressed in the box; nothing is pressed when it is empty. */
+  press: string
+  /**
+   * What becomes of what is typed: the session goes to work, writes it down while it works (with its words or without them), leaves it in its box (once or
+   * for good; `box noted`: while something else is written down as waiting), lists it over its box until it takes it up later, or it is lost.
+   */
+  takes: 'works' | 'log' | 'noted' | 'box once' | 'box' | 'box noted' | 'later' | 'lost'
+  /** The program that types ends with an error, before it has typed or after it, and quotes what it was given. */
+  breaks: false | 'before' | 'after'
+}
+const RULE = '─'.repeat(100), BETWEEN = '─'.repeat(60)
+/** What Antigravity's CLI writes behind the last line of what waits. */
+const SENDS = ' (alt+m to send immediately)'
+export const SCREENS = {
+  'claude-code': (box = '', { above = '◐ medium · /effort', foot = '  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents' } = {}): string => `❯ earlier\n\n⏺ an answer\n\n${' '.repeat(20)}${above}\n${RULE}\n❯\u00a0${box}\n${RULE}\n${foot}\n\n\n`,
+  antigravity: (box = '', { foot = '? for shortcuts                 Gemini Neon · high', beside = '', waits = [] as readonly string[] } = {}): string => `${BETWEEN}\n> earlier\n\n  an answer\n\n${waits.map((line, n) => `▸ ${line}${n === waits.length - 1 ? SENDS : ''}\n`).join('')}${RULE}\n> ${box}\n${RULE}\n${beside === '' ? '' : `${beside}\n${RULE}\n`}${foot}\n\n`,
+}
+
+const PROGRAMS: Record<string, string> = {
+  ps: `
+const [all, one] = [args.includes('-ax'), args.at(-1)]
+if (args.join(' ').includes('lstart')) process.exit(0)
+if (!all) { if (Number(one) === d.pid && d.front !== 0) console.log(' ' + d.pid + ' ' + d.front + ' ' + (d.moved || d.tty)); else process.exitCode = 1 }
+else console.log([
+  [1, 0, 1, -1, '??', '/sbin/launchd'],
+  [900, 1, 900, -1, '??', d.by === 'Terminal' ? '/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal' : d.by === 'tmux' ? join(bin, 'other-mux') : '/usr/sbin/sshd'],
+  [901, 900, 901, d.front, d.tty, '-zsh'], [d.pid, 901, d.pid, d.front, d.tty, 'claude'], [902, 900, 902, 902, 'ttys902', '-zsh'],
+].map(row => row.join(' ')).join('\\n'))`,
+  lsof: `
+if (args.includes('-w')) console.log(['p900', 'fcwd', 'tDIR', 'n/', 'ftxt', 'tREG', 'n' + join(bin, 'other-mux'), 'f5', 'tunix', 'n->0x1', 'f6', 'tunix', 'n' + join(bin, 'mux.sock')].join('\\n'))
+else if (args.includes('cwd')) console.log('p' + d.pid + '\\nfcwd\\nn/work')
+else console.log('p' + d.pid + '\\n' + args.slice(args.indexOf('--') + 1).map(path => 'n' + path).join('\\n'))`,
+  osascript: `
+const at = args.indexOf('-e'), { execFileSync } = require('node:child_process'), tab = tty => ({
+  tty: () => '/dev/' + tty, contents: () => tty === d.tty ? d.seen || d.screen : '$ ', history: () => 'further up\\n' + (tty === d.tty && !d.alone ? d.screen : '$ '), numberOfRows: () => 24,
+}), tabs = [tab('ttys902'), tab(d.tty)], me = {
+  activate() {},
+  doShellScript: line => execFileSync('sh', ['-c', line.replace('/bin/ps', join(bin, 'ps'))], { encoding: 'utf8' }).trimEnd().replace(/\\n/g, '\\r'),
+  displayDialog(text, options) { put('boxes.jsonl', { text, buttons: options.buttons, defaultButton: options.defaultButton, seconds: options.givingUpAfter }); return { buttonReturned: d.press, gaveUp: d.press === '' } },
+}, app = {
+  windows: Object.defineProperty(() => [{ tabs() { throw new Error('a window without tabs') } }, ...tabs.map(one => ({ tabs: () => [one] }))], 'length', { value: 3 }),
+  doScript(text, { in: to }) { if (d.breaks !== 'before') typed(text + '\\r', to.tty().slice(5)); if (d.breaks) { console.error('execution error: ' + args.join(' ') + '\\nsomething went wrong'); process.exit(1) } },
+}
+const Application = Object.assign(() => { if (d.allowed === 'asked') Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60_000); if (!d.allowed) { console.error('execution error: Error: Not authorized to send Apple events to Terminal. (-1743)'); process.exit(1) } return app }, { currentApplication: () => me })
+console.log(String(new Function('Application', args[at + 1] + '\\nreturn run')(Application)(args.slice(at + 2))))`,
+  'other-mux': `
+if (args[0] !== '-S' || args[1] !== join(bin, 'mux.sock')) { console.error('no server there'); process.exit(1) }
+const fs = require('node:fs'), what = args[2]
+if (what === 'list-panes') console.log('/dev/ttys902 %1\\n/dev/' + d.tty + ' %2')
+else if (what === 'capture-pane') process.stdout.write(args.at(-1) === '%2' ? d.screen : '$ ')
+else if (what === 'load-buffer' && d.breaks === 'before') { console.error('something went wrong'); process.exit(1) }
+else if (what === 'load-buffer') fs.writeFileSync(join(bin, 'buffer'), fs.readFileSync(0))
+else if (what === 'paste-buffer') typed(fs.readFileSync(join(bin, 'buffer'), 'utf8'), args.at(-1) === '%2' ? d.tty : 'ttys902')`,
+}
+/** What every one of them begins with. */
+const SHARED = (folder: string): string => `#!${process.execPath}
+const { appendFileSync, readFileSync, writeFileSync } = require('node:fs'), { join } = require('node:path')
+const folder = ${JSON.stringify(folder)}, bin = join(folder, 'bin'), args = process.argv.slice(2), d = JSON.parse(readFileSync(join(folder, 'desk.json'), 'utf8'))
+const put = (file, row) => { appendFileSync(join(folder, file), JSON.stringify(row) + '\\n') }
+function typed(text, tty) {
+  put('typed.jsonl', { text, tty })
+  if (tty !== d.tty) return
+  const enter = text.endsWith('\\r'), words = text.replace(/\\u001b\\[20[01]~|[\\u0013\\r]/g, ''), claude = d.harness === 'claude-code'
+  const log = row => { appendFileSync(d.log, JSON.stringify({ timestamp: new Date().toISOString(), created_at: new Date().toISOString(), ...row }) + '\\n') }
+  const heard = words || d.stands
+  const works = () => { if (claude) writeFileSync(d.file, JSON.stringify({ ...JSON.parse(readFileSync(d.file, 'utf8')), status: 'busy', statusUpdatedAt: Date.now() })); log(claude ? { type: 'user', message: { content: heard } } : { type: 'USER_INPUT', content: heard }) }
+  if (d.takes === 'works' || (d.takes === 'box once' && words === '' && enter)) works()
+  if (d.takes === 'log') log({ type: 'queue-operation', operation: 'enqueue', content: words })
+  if (d.takes.endsWith('noted')) log({ type: 'queue-operation', operation: 'enqueue' })
+  if (d.takes === 'later') {
+    const [first, ...more] = words.split('\\n'), line = '▸ ' + first.slice(0, 20) + (more.length > 0 || first.length > 20 ? '...' : '') + ${JSON.stringify(SENDS)}
+    d.screen = d.screen.replace(${JSON.stringify(SENDS)}, '').replace(/\\n(─+\\n> ?\\n─)/, '\\n' + line + '\\n$1'); writeFileSync(join(folder, 'desk.json'), JSON.stringify(d))
+  }
+  if (d.takes.startsWith('box') && words !== '') { d.stands = words; d.screen = d.screen.replace(/\\n([❯>])\\s*\\n(─+\\n[^─]*)$/, '\\n$1 ' + words + '\\n$2'); writeFileSync(join(folder, 'desk.json'), JSON.stringify(d)) }
+}
+`
+
+/** Set up a desk with a session at rest. `set` changes how it stands; `typed` is what went into which window, `boxes` what came up on the screen. */
+export function deskWith(first: Partial<Desk> = {}) {
+  const folder = mkdtempSync(join(tmpdir(), 'a2a-desk-')), home = join(folder, 'home'), bin = join(folder, 'bin'), harness = first.harness ?? 'claude-code'
+  const file = join(home, '.claude', 'sessions', '1.json'), agy = (...parts: string[]): string => join(home, '.gemini', 'antigravity-cli', ...parts)
+  const log = harness === 'claude-code' ? join(home, '.claude', 'projects', '-work', 'one.jsonl') : agy('brain', 'one', '.system_generated', 'logs', 'transcript_full.jsonl')
+  for (const path of [bin, dirname(file), dirname(log), agy('presence')]) mkdirSync(path, { recursive: true })
+  writeFileSync(join(bin, 'package.json'), '{"type":"commonjs"}')
+  for (const [name, body] of Object.entries(PROGRAMS)) { writeFileSync(join(bin, name), SHARED(folder) + body); chmodSync(join(bin, name), 0o755) }
+  const rows = (name: string): Array<Record<string, any>> => existsSync(join(folder, name)) ? readFileSync(join(folder, name), 'utf8').trim().split('\n').map(line => JSON.parse(line) as Record<string, any>) : []
+  const session = (more: object = {}): void => {
+    if (harness === 'claude-code') writeFileSync(file, JSON.stringify({ pid: process.pid, sessionId: 'one', name: 'one', cwd: '/work', status: 'idle', statusUpdatedAt: 1, ...more }))
+    else writeFileSync(agy('presence', 'one.lock'), '')
+  }
+  let desk: Desk & { log: string; file: string } = { by: 'Terminal', harness, tty: 'ttys901', pid: process.pid, front: process.pid, screen: SCREENS[harness](), allowed: true, press: '', takes: 'works', breaks: false, ...first, log, file }
+  const set = (more: Partial<Desk>): void => { desk = { ...desk, ...more }; writeFileSync(join(folder, 'desk.json'), JSON.stringify(desk)) }
+  writeFileSync(log, ''); session(); set({})
+  return {
+    home, bin, id: `${harness}:one`, set, session, log: (row: object) => { appendFileSync(log, `${JSON.stringify(row)}\n`) },
+    typed: () => rows('typed.jsonl').map(row => { if (row.tty !== 'ttys901') throw new Error(`typed into another window: ${String(row.tty)}`); return row.text as string }), boxes: () => rows('boxes.jsonl'),
+    path: `${bin}:${process.env.PATH ?? ''}`,
+  }
+}

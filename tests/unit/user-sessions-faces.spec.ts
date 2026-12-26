@@ -500,6 +500,10 @@ describe('sessions and read', () => {
       { type: 'assistant/message', seq: 2, time: 2, data: { message: { role: 'assistant', content: [{ type: 'tool-call', id: 'c1', name: 'count', arguments: '{}' }] } } }] })
     expect((await read('&before=4000000000&steps=none')).json.events).toEqual([expect.objectContaining({ seq: 1, steps: 1 })])
     expect(audit().map(line => [line.action, line.entries, line.from, line.to])).toEqual([['read', 2, 3, 4_000_000_000], ['read', 2, 1, 2], ['read', 1, 1, 1]])
+    // Whoever has the newest events already gets what came after them.
+    expect((await read('&after=3')).json.events).toEqual(first.json.events.slice(1)); expect((await read('&after=4000000000')).json).toEqual({ ...first.json, events: [], next: undefined }); expect((await read('&after=7')).json).toMatchObject({ anew: true, events: [{ seq: 1 }, {}, {}, {}] })
+    for (const query of ['&after=x', '&after=-1', '&after=3&before=9']) expect(await read(query), query).toMatchObject({ status: 400, json: { code: 'after', next: expect.stringMatching(/^pass after with format=events and without before/) } })
+    expect(await call('GET', `/__dsh_a2a/user/session?id=${LIVE}&after=3`)).toMatchObject({ status: 400, json: { code: 'after' } })
     expect(await call('GET', `/__dsh_a2a/user/session?id=${UNKNOWN}&format=events`)).toMatchObject({ status: 404, json: { code: 'no-log' } })
     expect(await read('&limit=101')).toMatchObject({ status: 400, json: { code: 'limit' } })
     const large = join(dir, 'sessions', 'b1', COLD, 'session.jsonl.zstd'); mkdirSync(join(large, '..'), { recursive: true }); writeFileSync(large, ''); truncateSync(large, TRANSCRIPT_MAX_STREAMING_TAIL_BYTES + 1)

@@ -1,11 +1,10 @@
 /**
- * Questions for the sessions of a machine that opens no port. The report program there (`a2a-net user report --interval`) waits here for
- * the next question, reads the page from the log on its own disk and brings it back. A page passes through this host's memory and is
- * kept nowhere.
+ * What this host asks a machine that opens no port. The report program there (`a2a-net user report --interval`) waits here for the next
+ * question and brings what came of it: a page of a session, read from the log on its own disk, or how it went to type the owner's words
+ * into a session's window (`--say`). Both pass through this host's memory and are kept nowhere.
  * @module @nelsonlongxiang/dsh-open-a2a-net/machine-asks
  */
 import { randomUUID } from 'node:crypto'
-import type { EventsAsked, EventsPage } from './session-events-page.ts'
 
 /** How long a machine waits here before it asks anew. */
 export const MACHINE_WAIT_MS = 25_000
@@ -15,26 +14,27 @@ export const MACHINE_ANSWER_MS = 10_000
 export const ANSWER_BODY_MAX_BYTES = 4 * 1024 * 1024
 /** A machine that waited here this long ago is taken to come back at once: between two waits it reads a page. */
 const AWAY_MS = 30_000
-/** Questions that may stand in line for one reporter. */
+/** Questions that may stand in one line. */
 const LINE_MOST = 16
 
-export interface MachineAsk extends EventsAsked {
+/** What is asked for. Each has a line of its own: pages that are long on their way do not hold up the owner's words. */
+export type AskedFor = 'page' | 'say'
+/** A question about one session, with what whoever asked put into it. */
+export interface MachineAsk {
   readonly id: string
   readonly session: string
 }
-/** A page, or null when the machine cannot read the session. */
-export type MachineAnswer = EventsPage | null
 interface Line { readonly asks: MachineAsk[]; readonly waits: Array<(ask: MachineAsk | undefined) => void>; at: number }
 
 export class MachineAsks {
   private readonly lines = new Map<string, Line>()
-  private readonly open = new Map<string, (answer: MachineAnswer | undefined) => void>()
+  private readonly open = new Map<string, (answer: object | undefined) => void>()
   constructor(private readonly now: () => number = () => Date.now()) {}
 
   /** The next question for a reporter (`reporterOf`); undefined when none came in `ms`, or when whoever waits has gone. */
-  async next(reporter: string, gone: AbortSignal, ms = MACHINE_WAIT_MS): Promise<MachineAsk | undefined> {
-    const line: Line = this.lines.get(reporter) ?? { asks: [], waits: [], at: 0 }
-    this.lines.set(reporter, line)
+  async next(reporter: string, gone: AbortSignal, what: AskedFor = 'page', ms = MACHINE_WAIT_MS): Promise<MachineAsk | undefined> {
+    const line: Line = this.lines.get(`${reporter} ${what}`) ?? { asks: [], waits: [], at: 0 }
+    this.lines.set(`${reporter} ${what}`, line)
     line.at = this.now()
     const ready = line.asks.shift()
     if (ready !== undefined) return ready
@@ -50,19 +50,19 @@ export class MachineAsks {
     })
   }
 
-  /** Whether the sessions a reporter tells of can be read from here now. */
-  reads(reporter: string): boolean {
-    const line = this.lines.get(reporter)
+  /** Whether a reporter can be asked for this now. */
+  hears(reporter: string, what: AskedFor = 'page'): boolean {
+    const line = this.lines.get(`${reporter} ${what}`)
     return line !== undefined && (line.waits.length > 0 || this.now() - line.at < AWAY_MS)
   }
 
-  /** Put a question to a reporter. Undefined when no answer came in time. */
-  async ask(reporter: string, session: string, asked: EventsAsked, ms = MACHINE_ANSWER_MS): Promise<MachineAnswer | undefined> {
-    const line = this.lines.get(reporter)
-    if (line === undefined || !this.reads(reporter) || line.asks.length >= LINE_MOST) return undefined
+  /** Put a question to a reporter: what it brings back, as it brings it. Undefined when that did not come in time. */
+  async ask(reporter: string, session: string, asked: object, what: AskedFor = 'page', ms = MACHINE_ANSWER_MS): Promise<object | undefined> {
+    const line = this.lines.get(`${reporter} ${what}`)
+    if (line === undefined || !this.hears(reporter, what) || line.asks.length >= LINE_MOST) return undefined
     const question: MachineAsk = { ...asked, id: randomUUID(), session }
     return await new Promise(resolve => {
-      const done = (answer: MachineAnswer | undefined): void => {
+      const done = (answer: object | undefined): void => {
         clearTimeout(timer); this.open.delete(question.id)
         const at = line.asks.indexOf(question); if (at >= 0) line.asks.splice(at, 1)
         resolve(answer)
@@ -74,7 +74,7 @@ export class MachineAsks {
   }
 
   /** The answer a machine brings. False when nobody waits for it any more. */
-  answer(id: string, answer: MachineAnswer): boolean {
+  answer(id: string, answer: object): boolean {
     const done = this.open.get(id)
     done?.(answer)
     return done !== undefined

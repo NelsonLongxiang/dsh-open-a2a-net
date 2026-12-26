@@ -43,6 +43,7 @@ import { LayoutStore } from './layout-store.ts'
 import { peerLinkDisplay } from './peer-link-display.ts'
 import { canvasOwners, canvasFailure } from './canvas-discovery.ts'
 import { fileURLToPath } from 'node:url'
+import { gunzipSync } from 'node:zlib'
 import { JoinedSessions, type JoinedReloadResult } from './joined-store.ts'
 import { createHandoverWake } from './handover-wake.ts'
 import { ExposureStore } from './exposure-store.ts'
@@ -753,7 +754,8 @@ export function apply(ctx: Context, bootConfig: Config): void {
       }
       let body: { readonly id?: unknown }, garbled: boolean
       try {
-        body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as typeof body; if (body === null || typeof body !== 'object' || Array.isArray(body)) throw new TypeError('control body must be a JSON object') // `null` crashed every route reading body.id
+        const sent = Buffer.concat(chunks) // `a2a-net user report` packs what it sends: the line it has is often a slow one
+        body = JSON.parse((req.headers['content-encoding'] === 'gzip' ? gunzipSync(sent, { maxOutputLength: maxBytes }) : sent).toString('utf8')) as typeof body; if (body === null || typeof body !== 'object' || Array.isArray(body)) throw new TypeError('control body must be a JSON object') // `null` crashed every route reading body.id
         garbled = anyReplacementChar(body, asWritten)
       } catch {
         const payload = JSON.stringify({ code: 'malformed-body', error: 'malformed body', next: controlRefusalNext('malformed-body') })

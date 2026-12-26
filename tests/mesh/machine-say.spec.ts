@@ -1,0 +1,139 @@
+// @vitest-environment node
+/**
+ * The owner speaks to a session in a window of another machine: the words wait at the host until the report program there fetches them and
+ * types them (`a2a-net user report --say`), and what became of them comes back. The machine is played here; at the end the program itself runs.
+ */
+import { spawn, spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { once } from 'node:events'
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { gzipSync } from 'node:zlib'
+import { describe, expect, it, onTestFinished, vi } from 'vitest'
+import { MACHINE_LOST_MS } from '../../src/machine-reports.ts'
+import { deskWith } from '../desk.ts'
+import { HAS, host } from './owner-sessions.ts'
+
+const ID = '0123456789ab', HOME = 'ba9876543210', AT = `machine=${ID}&home=${HOME}`, A = 'claude-code:a'
+const OWNER = { kind: 'owner', id: 'u-1', name: 'Morgan' }, BROWSER = { id: 'k'.repeat(43), name: 'Chrome · 10.0.0.1' }, MARK = createHash('sha256').update(BROWSER.id).digest('hex'), TEXT = 'go on\nwith the secret list'
+/** A host, and a machine that tells it of its sessions. */
+async function between(...rows: object[]) {
+  const h = await host(), voice = h.token('session.owner-voice'), reports = h.token('session.report')
+  const row = (id: string, more: object = { say: true }): object => ({ id: `claude-code:${id}`, name: id, harness: 'claude-code', state: 'idle', ...more })
+  const report = (...all: object[]) => h.call('POST', 'user/sessions', { machine: { id: ID, name: 'a small box' }, home: HOME, sessions: all }, reports)
+  expect(await report(...rows.length > 0 ? rows : [row('a')])).toMatchObject({ ok: true })
+  const list = async (): Promise<Array<Record<string, any>>> => (await h.call('GET', 'user/sessions')).sessions, of = async (id: string): Promise<Record<string, any>> => (await list()).find(one => one.id === id)!
+  return {
+    ...h, voice, reports, row, report, of,
+    /** The machine comes for words; it stands there when this is over. */
+    waits: async (kind = '&for=say') => { const next = h.call('GET', `user/sessions/asked?${AT}${kind}`, undefined, reports); next.catch(() => undefined); await vi.waitFor(async () => { expect((await of(A)).can).toContain(kind === '' ? 'read' : 'say') }); return { next } },
+    brings: (ask: { id: string }, more: object = {}) => h.call('POST', 'user/sessions/asked', { ask: ask.id, ...more }, reports),
+    say: (more: object = {}, delegate = voice) => h.call('POST', 'user/session/prompt', { id: A, mode: 'steer', text: TEXT, speaker: OWNER, request_id: 'r-1', browser: BROWSER, ...more }, delegate),
+    lines: () => h.audit().filter(line => line.action === 'prompt-window' && line.outcome !== 'refused'), refused: () => h.audit().filter(line => line.action === 'prompt-window' && line.outcome === 'refused').map(line => line.code as string),
+  }
+}
+
+describe('the owner\'s words for a session in a window of another machine', () => {
+  it('reach the machine that waits for them, and what became of them comes back; the audit has everything but the words', async () => {
+    const b = await between(), { next } = await b.waits(), answer = b.say(), { ask } = await next
+    expect(ask).toEqual({ id: expect.any(String), session: A, text: TEXT, request_id: 'r-1', browser: { mark: MARK, name: BROWSER.name } })
+    expect(await b.brings(ask, { said: { delivered: 'steered' } })).toMatchObject({ ok: true, taken: true }); expect(await answer).toEqual({ status: 200, ok: true, id: A, delivered: 'steered', request_id: 'r-1' })
+    const line = { action: 'prompt-window', target: A, chars: 26, bytes: 26, sha256: createHash('sha256').update(TEXT).digest('hex'), speaker: OWNER, browser: { name: BROWSER.name, mark: MARK.slice(0, 8) }, request_id: 'r-1' }
+    expect(b.lines()).toMatchObject([{ ...line, phase: 'accepted', outcome: 'handed-over' }, { ...line, phase: 'delivered', outcome: 'steered' }]); expect(JSON.stringify(b.audit())).not.toMatch(/secret|kkkk/)
+    const again = await b.waits(), second = b.say(); await b.brings((await again.next).ask, { said: { delivered: 'queued', replayed: true, more: 'x' } })
+    expect(await second).toEqual({ status: 200, ok: true, id: A, delivered: 'queued', request_id: 'r-1', replayed: true }); expect(b.lines().at(-1)).toMatchObject({ outcome: 'queued', replayed: true })
+  })
+
+  it('are answered in words of this host\'s own when the machine typed nothing, or does not say what it did', async () => {
+    const b = await between(), why = (reason: string) => ({ status: 409, code: 'window', why: reason })
+    for (const [said, answer] of [
+      ...['exited', 'dialog', 'draft', 'view', 'closed', 'access', 'unsent', 'window'].map(reason => [{ code: 'window', why: reason, error: 'theirs' }, why(reason)] as const),
+      [{ code: 'browser-asks', confirm: 'ABCD' }, { status: 409, code: 'browser-asks', confirm: 'ABCD' }], [{ code: 'browser-asks', confirm: '<b>' }, { status: 409, code: 'browser-asks' }], [{ code: 'browser-refused' }, { status: 403, code: 'browser-refused' }],
+      [{ code: 'command' }, { status: 422, code: 'command' }], [{ code: 'text' }, { status: 400, code: 'text' }], [{ code: 'request-id-conflict' }, { status: 409, code: 'request-id-conflict' }],
+      ...[undefined, 'steered', { delivered: 'yes' }, { replayed: true }, { code: 'window', why: 'toString' }, { code: 'constructor' }].map(odd => [odd, { status: 504, code: 'machine-silent', next: expect.stringContaining('the same request_id') }] as const),
+    ] as ReadonlyArray<readonly [unknown, Record<string, unknown>]>) {
+      const { next } = await b.waits(), told = b.say(); await b.brings((await next).ask, { said }); const got = await told
+      expect(got, JSON.stringify(said)).toMatchObject({ ok: false, ...answer }); expect(JSON.stringify(got), JSON.stringify(said)).not.toMatch(/theirs|<b>/); expect(b.lines().at(-1)).toMatchObject({ phase: 'delivery-failed', code: answer.code, ...(answer.why === undefined ? {} : { why: answer.why }) })
+    }
+  })
+
+  it('come from the owner alone, whole, with a number and from a browser that has one: the machine hears of nothing else', async () => {
+    const b = await between(), { next } = await b.waits(), both = b.token('session.prompt', 'session.owner-voice'), agent = { kind: 'agent', id: 'a-1', name: 'helper' }
+    for (const [more, delegate, status, code] of [
+      [{}, b.token(), 403, 'owner-voice-required'], [{}, b.token('session.prompt'), 403, 'owner-voice-required'], [{}, b.token('session.read'), 403, 'owner-delegate-scope'],
+      [{ speaker: agent }, both, 403, 'owner-voice-required'], [{ speaker: undefined }, both, 403, 'owner-voice-required'], [{ speaker: { ...OWNER, kind: 'colleague' } }, both, 403, 'speaker-not-open'], [{ speaker: 'owner' }, both, 400, 'speaker'],
+      [{ text: ' ' }, both, 400, 'text'], [{ text: 'x'.repeat(8_001) }, both, 400, 'text-too-long'], [{ mode: 'shout' }, both, 400, 'mode'], [{ request_id: undefined }, both, 400, 'request-id'],
+      ...[undefined, 'x', { name: 'x' }, { ...BROWSER, id: 'k'.repeat(31) }, { ...BROWSER, id: `${'k'.repeat(40)}/..` }, { ...BROWSER, name: ' ' }, { ...BROWSER, name: 'a\nb' }, { ...BROWSER, name: 'x'.repeat(81) }].map(browser => [{ browser }, both, 400, 'browser'] as const),
+      [{ id: 'claude-code:b' }, both, 404, 'unknown-session'],
+    ] as ReadonlyArray<readonly [object, string, number, string]>) { expect(await b.say(more, delegate), JSON.stringify(more)).toMatchObject({ status, ok: false, code }); if (code !== 'owner-delegate-scope') expect(b.refused().at(-1)).toBe(code) }
+    expect(b.lines()).toEqual([]); expect(JSON.stringify(b.audit())).not.toMatch(/secret|kkkk/)
+    const last = b.say({ request_id: 'r-9' }), { ask } = await next; expect(ask.request_id).toBe('r-9'); await b.brings(ask, { said: { delivered: 'steered' } }); expect(await last).toMatchObject({ ok: true })
+  })
+
+  it('are refused at once where the list says that nothing can be said, with the reason it gives; nothing is loaded for them', async () => {
+    const mutes = ['off', 'window', 'exited'], b = await between({ id: A, name: 'a', harness: 'claude-code', state: 'idle', say: true }, ...mutes.map(mute => ({ id: `claude-code:${mute}`, name: mute, harness: 'claude-code', state: 'idle', mute })), { id: 'claude-code:older', name: 'older', harness: 'claude-code', state: 'idle' }, { id: 'claude-code:odd', name: 'odd', harness: 'claude-code', state: 'idle', mute: 7 })
+    const { next } = await b.waits(); for (const mute of mutes) { expect(await b.of(`claude-code:${mute}`)).toMatchObject({ mute, can: [] }); expect(await b.say({ id: `claude-code:${mute}` })).toMatchObject({ status: 409, code: 'window', why: mute }) }
+    for (const id of ['claude-code:older', 'claude-code:odd']) { const row = await b.of(id); expect(row).not.toHaveProperty('mute'); expect(row.can).toEqual([]); expect(await b.say({ id })).toMatchObject({ status: 504, code: 'machine-silent' }) }
+    void next; expect(b.lines()).toEqual([]); expect(b.controller.resolveAgent).not.toHaveBeenCalled(); expect(b.has.heard()).toEqual([])
+  })
+
+  it('are not kept for a machine that is not there: nothing can be said to it until it comes for words again', async () => {
+    const b = await between(); expect((await b.of(A)).can).toEqual([]); expect(await b.say()).toMatchObject({ status: 504, code: 'machine-silent' })
+    // It comes for pages alone: the typing is switched off there.
+    const { next } = await b.waits(''); expect((await b.of(A)).can).toEqual(['read']); expect(await b.say()).toMatchObject({ status: 504, code: 'machine-silent' }); expect(b.lines()).toEqual([]); void next
+    vi.useFakeTimers({ toFake: ['Date'] }); onTestFinished(() => { vi.useRealTimers() }); vi.setSystemTime(Date.now() + MACHINE_LOST_MS + 1); const lost = await b.of(A); expect(lost).toMatchObject({ state: 'lost', can: ['read'] }); expect(lost).not.toHaveProperty('say')
+  })
+
+  it('are handed to nobody when the audit cannot be written', async () => {
+    const b = await between(), { next } = await b.waits(), path = join(b.home, 'a2a', 'owner-delegates-audit.jsonl'); renameSync(path, `${path}.kept`); mkdirSync(path)
+    expect(await b.say()).toMatchObject({ status: 503, code: 'audit' }); rmSync(path, { recursive: true }); renameSync(`${path}.kept`, path); expect(b.lines()).toEqual([])
+    const told = b.say({ request_id: 'r-2' }), { ask } = await next; expect(ask.request_id).toBe('r-2'); await b.brings(ask, { said: { delivered: 'steered' } }); expect(await told).toMatchObject({ ok: true })
+  })
+
+  it('wait fifteen seconds for the machine, and are not handed out after that', async () => {
+    const b = await between(); await b.brings({ id: 'none' }); vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] }); onTestFinished(() => { vi.useRealTimers() })
+    const { next } = await b.waits(), told = b.say(), { ask } = await next; let over = false; void told.then(() => { over = true })
+    await vi.advanceTimersByTimeAsync(14_900); await b.of(A); expect(over).toBe(false); await vi.advanceTimersByTimeAsync(100)
+    expect(await told).toMatchObject({ status: 504, code: 'machine-silent', error: expect.stringContaining('a small box') }); expect(await b.brings(ask, { said: { delivered: 'steered' } })).toMatchObject({ taken: false }); expect(b.lines().at(-1)).toMatchObject({ phase: 'delivery-failed', code: 'machine-silent' })
+  })
+})
+
+it('a session of this host is spoken to as before, whatever is said of a browser', async () => {
+  const b = await between(); expect(await b.say({ id: HAS })).toMatchObject({ ok: true, id: HAS, delivered: 'steered' }); expect(b.has.heard()).toEqual([TEXT]); expect(b.lines()).toEqual([])
+})
+
+it('what a machine sends may come packed: whole, or it is refused as any other that cannot be read', async () => {
+  const b = await between(), send = async (body: Buffer): Promise<Record<string, any>> => { const res = await fetch(`${b.node.baseUrl}/__dsh_a2a/user/sessions`, { method: 'POST', headers: { 'X-DSH-Owner-Delegate': b.reports, 'Content-Type': 'application/json', 'Content-Encoding': 'gzip' }, body }); return { status: res.status, ...await res.json() as object } }
+  const told = (name: string): string => JSON.stringify({ machine: { id: ID, name: 'a small box' }, home: HOME, sessions: [b.row('a', { name })] }), whole = gzipSync(told('packed'))
+  expect(await send(whole)).toMatchObject({ status: 200, count: 1 }); expect((await b.of(A)).name).toBe('packed')
+  // Cut off, not packed at all, and so much that it would fill the memory once it is unpacked.
+  for (const bad of [whole.subarray(0, whole.length - 9), Buffer.from(told('plain')), gzipSync(told('huge').padEnd(64 * 1024 * 1024))]) expect(await send(bad)).toMatchObject({ status: 400, code: 'malformed-body' })
+  expect((await b.of(A)).name).toBe('packed')
+})
+
+describe('the program itself', () => {
+  /** It runs at a made-up desk and reports to a real host. */
+  async function runs(...more: string[]) {
+    const b = await between(), desk = deskWith(), cli = join(desk.home, 'cli'); mkdirSync(cli); writeFileSync(join(cli, 'owner-delegates.json'), JSON.stringify({ homes: { [b.node.baseUrl]: { token: b.reports, id: 'd-1', name: 'fixture' } } }))
+    const allow = (allowed: boolean): void => { writeFileSync(join(cli, 'browsers.json'), JSON.stringify({ [MARK]: { name: BROWSER.name, allowed, at: Date.now() } })) }; let printed = ''; allow(true)
+    const program = spawn(process.execPath, [join(process.cwd(), 'cli', 'a2a.mjs'), 'user', 'report', '--interval', '10', '--home', b.node.baseUrl, ...more], { env: { PATH: desk.path, HOME: desk.home, A2A_CLI_HOME: cli } }), ended = once(program, 'close')
+    for (const stream of [program.stdout, program.stderr]) stream.on('data', chunk => { printed += String(chunk) })
+    onTestFinished(async () => { program.kill(); await ended })
+    const row = async (what: string): Promise<Record<string, any>> => { let found!: Record<string, any>; await vi.waitFor(async () => { found = await b.of('claude-code:one'); expect(found?.can, printed).toContain(what) }, { timeout: 15_000, interval: 100 }); return found }
+    return { b, desk, cli, allow, row, printed: () => printed }
+  }
+
+  it('types what the owner says into the window, once, and tells what became of it; whether it does is on the list', async () => {
+    const { b, desk, cli, row, printed } = await runs('--say'); expect(await row('say')).toMatchObject({ can: ['read', 'say'] })
+    const say = (more: object = {}): Promise<Record<string, any>> => b.say({ id: 'claude-code:one', ...more })
+    expect([await say(), await say()]).toMatchObject([{ status: 200, delivered: 'steered' }, { status: 200, delivered: 'steered', replayed: true }]); expect(desk.typed()).toEqual(['\u001b[200~go on\u001b[201~\n\u001b[200~with the secret list\u001b[201~\r'])
+    expect(await say({ request_id: 'r-2', text: '/clear' })).toMatchObject({ status: 422, code: 'command' }); expect(await say({ request_id: 'r-3', browser: { ...BROWSER, id: 'z'.repeat(40) } })).toMatchObject({ status: 409, code: 'browser-asks', confirm: expect.stringMatching(/^[A-Z]{4}$/) })
+    expect(desk.typed()).toHaveLength(1); expect(printed()).toMatch(/ and types what the owner says\n/); expect(printed() + readFileSync(join(cli, 'said.jsonl'), 'utf8')).not.toMatch(/secret|kkkk|zzzz/)
+  }, 40_000)
+
+  it('without the word for it types nothing, and its sessions say that it is off', async () => {
+    const { b, desk, cli, row } = await runs(); expect(await row('read')).toMatchObject({ mute: 'off', can: ['read'] }); expect(await b.say({ id: 'claude-code:one' })).toMatchObject({ status: 409, code: 'window', why: 'off' }); expect(desk.typed()).toEqual([])
+    // The word goes with a program that stays: one that tells of the sessions once does not take it.
+    expect(spawnSync(process.execPath, [join(process.cwd(), 'cli', 'a2a.mjs'), 'user', 'report', '--say', '--home', b.node.baseUrl], { encoding: 'utf8', env: { PATH: desk.path, HOME: desk.home, A2A_CLI_HOME: cli } }).stderr).toContain('usage: a2a user report [--interval SECONDS (10..600) [--say]]')
+  }, 40_000)
+})

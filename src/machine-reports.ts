@@ -52,6 +52,9 @@ export interface ReportedSession {
   readonly said?: { readonly text: string; readonly at: number }
   /** When something last happened in it. */
   readonly mtimeMs?: number
+  /** Its machine types the owner's words into the window it runs in; or why not: `off` (not switched on there), `window` (it runs in none that this can be done in), `exited`. */
+  readonly say?: true
+  readonly mute?: string
 }
 /** A reported session as the list takes it. `reporter` is for this host alone: who can be asked for a page of it. */
 export interface SessionElsewhere extends ReportedSession { readonly machine: Machine & { readonly seenAt: number }; readonly reporter: string }
@@ -89,6 +92,7 @@ function readSession(value: unknown): ReportedSession | string {
     id: s.id, name, harness: s.harness, state: s.state, ...(s.why !== undefined ? { why: s.why } : {}), ...(s.since !== undefined ? { since: s.since as number } : {}),
     ...(waiting.length > 0 ? { waiting: waiting.map(m => ({ what: m.what as string, ...(m.by !== undefined ? { by: m.by as string } : {}), since: m.since as number, ...(m.seq !== undefined ? { seq: m.seq as number } : {}) })) } : {}),
     ...(s.said !== undefined ? { said: { text: said.text as string, at: said.at as number } } : {}), ...(s.mtimeMs !== undefined ? { mtimeMs: s.mtimeMs as number } : {}),
+    ...(s.say === true ? { say: true } : typeof s.mute === 'string' && WORD.test(s.mute) ? { mute: s.mute } : {}),
   }
 }
 
