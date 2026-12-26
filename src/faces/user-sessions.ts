@@ -452,7 +452,7 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
   /** The model a session of this host has: a loaded one says it, of any other the host's list. */
   const choiceOf = (id: string): ModelChoice | null | undefined => { const agent = loaded(id); return agent === undefined ? d.asleepRow?.(id)?.choice : hostSays(() => agent.model?.current?.()) }
   /** How the goal of a session of this host stands: a loaded one is asked, of any other the host's list says it. */
-  const goalOf = (id: string): SessionGoal | undefined => { const agent = loaded(id), goal = agent === undefined ? d.asleepRow?.(id)?.goal : sessionGoalFrom(hostSays(() => (service('goals') as { get?(of: unknown): unknown } | undefined)?.get?.(agent)), true), pickup = agent === undefined ? undefined : d.pickup?.(id); return goal !== undefined && pickup !== undefined ? { ...goal, pickup } : goal }
+  const goalOf = (id: string): SessionGoal | undefined => { const agent = loaded(id), goal = agent === undefined ? d.asleepRow?.(id)?.goal : sessionGoalFrom(hostSays(() => (service('goals') as { get?(of: unknown): unknown } | undefined)?.get?.(agent)), true), pickup = d.pickup?.(id); return goal !== undefined && pickup !== undefined ? { ...goal, pickup } : goal }
   /**
    * How a session of this host stands: as a loaded one holds it, or as the log of one that rests says, and the host's list where the newest page of it
    * names no model. A page is read of any session here, so this asks the host for the session too, not the network: one that has not joined is loaded as well.

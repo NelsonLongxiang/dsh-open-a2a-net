@@ -94,8 +94,10 @@ export interface Config {
   readonly superagentIdleUnload: boolean
   /** #990: minutes a session that joined must be idle, with no work under way, before its runtime is unloaded. Default 15. */
   readonly superagentIdleUnloadMinutes: number
-  /** Whether a goal that a passing failure of the model broke off is taken up again, after 2, 5 and 15 minutes. Default true. */
+  /** Whether a goal that a passing failure of the model broke off is taken up again. Default true. */
   readonly goalPickup: boolean
+  /** Whether a goal that was going on when the host stopped goes on after its restart; `goalPickup` has to be on. Default false. */
+  readonly goalPickupOnRestart: boolean
   /** Actions a deputy (`speaker.via`) cannot authorise without the owner's own approval; listed in the host-written lead before the prompt body. Empty omits the clause. */
   readonly ownerDeputyNeedsOwner: string[]
   /**
@@ -370,6 +372,7 @@ export const Config: s<Config> = s.object({
   superagentIdleUnload: s.boolean().default(true),
   superagentIdleUnloadMinutes: s.number().min(1).max(10_080).default(15),
   goalPickup: s.boolean().default(true),
+  goalPickupOnRestart: s.boolean().default(false),
   ownerDeputyNeedsOwner: s.array(s.string()).default([]),
   // #967 S1: on by default; an explicit false keeps the old timestamp gate for one more version.
   superagentStructuredConsent: s.boolean().default(true),

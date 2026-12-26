@@ -525,3 +525,13 @@ it('does not say after a restart that something is gone which is there', async (
   expect(await h.look()).toMatchObject({ can: false, code: 'busy', last: { step: 'failed', error: expect.stringContaining('the host stopped'), missing: [] } }); h.has.agent.status = 'idle'
   expect(await h.look()).toMatchObject({ permission: 'read-only', plan: true, queued: 1, last: { missing: [] } })
 })
+
+it('what is kept about its goal for a restart goes with the log', async () => {
+  const h = await resettable({ goalPickupOnRestart: true } as never), kept = (): string[] => { try { return Object.keys(JSON.parse(readFileSync(join(h.home, 'a2a', 'goal-pickup.json'), 'utf8')) as object) } catch { return [] } }
+  Object.assign(h.node.ctx.get('goals' as never) as object, { get: () => ({ id: 'g1', revision: 1, phase: 'active', activation: 'armed' }) }); Object.assign(h.has.agent.session, { id: HAS })
+  h.node.ctx.emit('session/event', h.has.agent.session as never, { type: 'turn/start', seq: 1, time: Date.now(), data: { turn: 1 } } as never)
+  expect(kept()).toEqual([HAS])
+  Object.assign(h.node.ctx.get('goals' as never) as object, { get: () => undefined })
+  await h.reset(); expect(await h.over()).toMatchObject({ step: 'done' })
+  expect(kept()).toEqual([])
+})
