@@ -432,6 +432,8 @@ export interface IdleUnloadCollectDeps {
   readonly loadedAtMs: (agent: unknown) => number | undefined
   /** #1488: the reason the wake guard would refuse to load the member again whatever memory does; `undefined` when it would not. */
   readonly wakeRefusal?: (sessionId: string) => string | undefined
+  /** Whether its goal is about to be taken up again: only a loaded session's can be. */
+  readonly goalPickup?: (sessionId: string) => boolean
 }
 
 export function readShellJobsQuiet(jobsService: unknown, sessionId: string): boolean | undefined {
@@ -502,7 +504,7 @@ export function collectIdleUnloadMembers(deps: IdleUnloadCollectDeps): IdleUnloa
       subagentRunning: deps.subagentRunning(sessionId),
       armedRelease: deps.armedRelease(sessionId),
       openInPage: deps.openInPage(sessionId),
-      goalRunning: loaded ? readGoalRunning(deps.goalsService, agent) : undefined,
+      goalRunning: loaded ? (deps.goalPickup?.(sessionId) === true ? true : readGoalRunning(deps.goalsService, agent)) : undefined,
       wakeRefusal: deps.wakeRefusal?.(sessionId),
     }
   })

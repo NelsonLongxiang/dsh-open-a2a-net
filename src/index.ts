@@ -259,6 +259,7 @@ import { BlobStore, parseFileRef } from './blob-store.ts'
 import { DECISION_PENDING_BY, decisionPendingAudience } from './superagent/host/decisions.ts'
 import { canvasCandidateMatches, canvasTargetAmbiguous, peerDirectoryRows, routableCallerLabel, sessionCandidateMatches, unroutableCallerNote } from './peer-directory.ts'
 import { createActTools } from './tools/act.ts'
+import { GoalPickup, type GoalState } from './goal-pickup.ts'
 import type { A2aPeerCard, A2aRouteResult, ZoneRecord } from './types.ts'
 
 export type * from './types.ts'
@@ -1925,6 +1926,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
       if (!isArchived(id)) continue
       try { revokeCanvasMember(id, 'archive') } catch (error) { logger.error('canvas archive suspension failed: %s', String(error)); continue }
       if (sessionNodes.delete(id)) archivePruned.add(id)
+      goalPickup?.forget(id)
       // Sections come back at the next mount (re-publish) if this archived reading was transient; the row stays.
       nodeBinder.suspend(id)
       // The archived session's JOIN INTENT is retained: deleting it was the
@@ -2147,6 +2149,24 @@ export function apply(ctx: Context, bootConfig: Config): void {
   const unloading = new Set<string>()
   /** Whether a session is out of reach although the host may have it loaded: it is just being unloaded, or a reset left it so that nothing is said to it. What comes for it is kept, or waits for its wake. */
   const away = (id: string): boolean => unloading.has(id) || resets?.shut(id) === true
+  const goalsApi = () => ctx.get('goals' as never) as { get?(agent: unknown): GoalState | undefined; resume?(agent: unknown, ref: { readonly id: string; readonly revision: number }): unknown } | undefined
+  const goalPickup = config.goalPickup === false ? undefined : new GoalPickup({
+    read: id => { try { const agent = ctx.get('agents')?.get(SessionId(id)), q = agent === undefined ? undefined : seatQueuesOf(agent); return agent === undefined || archivedSessionFilter()?.(id) === true || away(id) ? undefined : { idle: agent.status === 'idle' && (q?.queued ?? 0) + (q?.steered ?? 0) === 0, goal: goalsApi()?.get?.(agent), events: sessionEventsOf(agent) as IndexedEvents<{ readonly type?: string; readonly seq?: number }> } } catch { return undefined } },
+    resume: (id, ref) => { const agent = ctx.get('agents')?.get(SessionId(id)), goals = goalsApi(); if (agent === undefined || typeof goals?.resume !== 'function') throw new Error('goals service unavailable'); goals.resume(agent, ref) },
+    audit: row => { ownerDelegates.audit({ id: null, name: 'a2a-net' }, { method: 'TIMER', url: '/__dsh_a2a/goal-pickup' }, row) },
+    run: (what, work) => unattended(logger, what, work),
+  })
+  if (goalPickup !== undefined) {
+    ctx.on('session/event', (session, event) => {
+      if (event.type !== 'turn/start' && event.type !== 'turn/end') return
+      unattended(logger, 'a2a: goal pickup', () => {
+        const agent = ctx.get('agents')?.get(session.id)
+        if (agent?.session !== session) return
+        if (event.type === 'turn/start') goalPickup.began(String(session.id)); else goalPickup.ended(String(session.id), event.seq, event.data.reason)
+      })
+    })
+    ctx.effect(() => () => { goalPickup.end() }, 'a2a: goal pickup')
+  }
   /** Where the plugin that resets a session in place is installed: its version stands there. */
   const memberResetPackagePaths = (): readonly string[] => {
     const rawProfile = (() => { try { return (ctx.get('profileContext' as never) as { name?: unknown } | undefined)?.name } catch { return undefined } })()
@@ -2188,7 +2208,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
   const outside = (): OutsideSessions => {
     if (Date.now() - storedAskedAt >= 60_000 && ctx.get('sessionController') !== undefined) void readStored().catch(() => { /* asked again after a minute */ })
     const isArchived = archivedSessionFilter()
-    const goalNow = (agent: Agent): SessionGoal | undefined => { try { return sessionGoalFrom((ctx.get('goals' as never) as { get?(of: unknown): unknown } | undefined)?.get?.(agent), true) } catch { return undefined } }
+    const goalNow = (agent: Agent): SessionGoal | undefined => { try { const goal = sessionGoalFrom(goalsApi()?.get?.(agent), true), pickup = goalPickup?.told(String(agent.id)); return goal !== undefined && pickup !== undefined ? { ...goal, pickup } : goal } catch { return undefined } }
     const ids = [...new Set([...liveRoots.keys(), ...stored.keys()])].filter(id => !joinedSessions.has(id) && isArchived?.(id) !== true && (stored.get(id)?.talk ?? liveRoots.has(id)))
     return {
       total: ids.length,
@@ -2207,7 +2227,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
   /** When a piece of an answer last came in, of the sessions that are loaded: their logs have an answer only when it is whole. */
   const heardAt = new Map<string, number>()
   ctx.on('agent/assistant-stream', ({ agent }) => { heardAt.set(String(agent.id), Date.now()) })
-  ctx.on('agent/disposed', ({ agent }) => { heardAt.delete(String(agent.id)) })
+  ctx.on('agent/disposed', ({ agent }) => { heardAt.delete(String(agent.id)); goalPickup?.forget(String(agent.id)) })
   // What a session asks of a person stands on DSH's own page; the owner's list says so too, as long as nobody has answered.
   const ownerAsks = new OwnerAsks(() => { try { return (ctx.get('ptcRuntime' as never) as { readonly timeout?: { readonly defaultMs: number; readonly maxMs: number } } | undefined)?.timeout } catch { return undefined } })
   const onAsking = ctx.on.bind(ctx) as (name: string, handler: (asking: Asking, answer: () => Promise<unknown>) => Promise<unknown>, options: { readonly prepend: true }) => unknown
@@ -2706,7 +2726,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
       return ctx.get('agents')?.get(agent.id) !== agent
     },
     // Work that waited is answered for by what the session says after it read it: that is looked for from the new beginning.
-    emptied: id => { for (const entry of pendingFinals.get(id) ?? []) Object.assign(entry, { sinceEvents: 0, scannedTo: 0, consumedAt: undefined }) },
+    emptied: id => { goalPickup?.forget(id); for (const entry of pendingFinals.get(id) ?? []) Object.assign(entry, { sinceEvents: 0, scannedTo: 0, consumedAt: undefined }) },
     waiting: id => wordsFor({ ...waiting, agent: deliverableNode }, id)?.length ?? 0,
     takeBack: (id, words) => takeOut(id, words, async () => ctx.get('agents')?.get(SessionId(id)) ?? await loadAnew(id)),
     kept, say: (agent, word) => { sayWord(agent as unknown as Agent, word) },
@@ -2915,6 +2935,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
           armedRelease: id => armedRelease(id),
           openInPage: id => Date.now() - (openInPageAt.get(id) ?? 0) < OPEN_IN_PAGE_MS,
           loadedAtMs: agent => loadedAt.get(agent as object),
+          goalPickup: id => goalPickup?.told(id)?.next !== undefined,
         }),
         // #1488: the wake slot is held for the whole release, and the resume is owed only to a wake
         // that actually waited — with nobody waiting the member stays released, and marked as asleep.
@@ -2938,7 +2959,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
             seatQueues: id => { const agent = memberResetLiveSessionOf(id) as Agent | undefined; return agent === undefined ? undefined : seatQueuesOf(agent) },
             unloading,
             // The list of stored sessions may be older than the session is.
-            forget: memberId => { sessionNodes.delete(memberId); liveRoots.delete(memberId); idleReleased.set(memberId, { since: Date.now(), ...shown }); coldRowsCache?.ids.add(memberId) },
+            forget: memberId => { goalPickup?.forget(memberId); sessionNodes.delete(memberId); liveRoots.delete(memberId); idleReleased.set(memberId, { since: Date.now(), ...shown }); coldRowsCache?.ids.add(memberId) },
             releaseIdleRuntime: memberId => releaseIdleRuntime(ctx, cordisSymbols, memberId),
             resume: loadAnew,
             log: message => logger.info('a2a: %s', message),
@@ -5649,7 +5670,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     }
     let machine: Machine | undefined
     unattended(logger, 'a2a: which machine this is', async () => { machine = await thisMachine() })
-    armedRelease = registerUserSessionFaces(webServer, { ctx, machineReports: new MachineReports(join(home, 'a2a', 'machine-reports.json')), machine: () => machine, transcriptCache, queue: waiting, resets, awaken: woken, wake: wakeForHandover, wakes, memberAccept: { get: memberAcceptState, set: (id, accepting) => { memberAccept.set(id, accepting); for (const team of superagentTeams?.all() ?? []) team.pass() } }, releasePath: join(home, 'a2a', 'user-releases.json'), ownerDelegates, warn: message => logger.warn(message), controlRoute, readJsonBody, liveSessions: ownerFaceSeats, joinedSessions: ownerFaceJoined, archived: id => archivedSessionFilter()?.(id) === true, sessionLogRoots, scanSessionLogList, nameOf: agent => nodeMetadataOf(agent as Agent).name, teamOf: agent => sessionTeamOf(agent as Agent), asleepRow: id => { const asleep = asleepOf(id), saved = storedOf(id); return asleep?.since === undefined && !asleepNow(id) ? undefined : { name: asleep?.name, team: `${config.team}/${id8(id)}`, choice: saved?.old === true ? undefined : saved?.choice, goal: saved?.old === true ? undefined : saved?.goal } }, heardAt: id => heardAt.get(id), asked: id => ownerAsks.of(id), answerAsk: (id, key, answers) => ownerAsks.answer(id, key, answers), folderOf, readStored: async () => { await readStored().catch(() => {}) }, outside, clicks, taint: id => markLineage(sessionNodes.get(id), 'relay'), ticketNotice: (id, text) => superagentTeams?.ofSession(id)?.proxyPromptNotice(id, text), prompted: (id, text) => { superagentTeams?.ofSession(id)?.notedProxyPrompt(id, text) }, roleOf: id => superagentTeams?.ofSession(id)?.roleOf(id) ?? (superagentTeams?.all().some(team => team.isObserver(id)) === true ? 'observer' : null) })
+    armedRelease = registerUserSessionFaces(webServer, { ctx, machineReports: new MachineReports(join(home, 'a2a', 'machine-reports.json')), machine: () => machine, transcriptCache, queue: waiting, resets, awaken: woken, wake: wakeForHandover, wakes, memberAccept: { get: memberAcceptState, set: (id, accepting) => { memberAccept.set(id, accepting); for (const team of superagentTeams?.all() ?? []) team.pass() } }, releasePath: join(home, 'a2a', 'user-releases.json'), ownerDelegates, warn: message => logger.warn(message), controlRoute, readJsonBody, liveSessions: ownerFaceSeats, joinedSessions: ownerFaceJoined, archived: id => archivedSessionFilter()?.(id) === true, sessionLogRoots, scanSessionLogList, nameOf: agent => nodeMetadataOf(agent as Agent).name, teamOf: agent => sessionTeamOf(agent as Agent), asleepRow: id => { const asleep = asleepOf(id), saved = storedOf(id); return asleep?.since === undefined && !asleepNow(id) ? undefined : { name: asleep?.name, team: `${config.team}/${id8(id)}`, choice: saved?.old === true ? undefined : saved?.choice, goal: saved?.old === true ? undefined : saved?.goal } }, heardAt: id => heardAt.get(id), asked: id => ownerAsks.of(id), answerAsk: (id, key, answers) => ownerAsks.answer(id, key, answers), folderOf, readStored: async () => { await readStored().catch(() => {}) }, outside, clicks, pickup: id => goalPickup?.told(id), taint: id => markLineage(sessionNodes.get(id), 'relay'), ticketNotice: (id, text) => superagentTeams?.ofSession(id)?.proxyPromptNotice(id, text), prompted: (id, text) => { superagentTeams?.ofSession(id)?.notedProxyPrompt(id, text) }, roleOf: id => superagentTeams?.ofSession(id)?.roleOf(id) ?? (superagentTeams?.all().some(team => team.isObserver(id)) === true ? 'observer' : null) })
     webBoundHost = peerDoor.report()?.host ?? (webServer as { host?: '127.0.0.1' | '0.0.0.0' }).host
     registerNetDoctorFaces(webServer, {
       ctx, controlRoute, verifyOriginClaim, peerKeyAdmits, keyPrecheck: peerKeyPrecheck, peerConfigured: configuredSeedCaller,

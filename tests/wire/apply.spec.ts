@@ -2472,6 +2472,7 @@ describe('a2a plugin module surface', () => {
       superagentMemberSessionResetMaxAgeHours: 0,
       superagentIdleUnload: true,
       superagentIdleUnloadMinutes: 15,
+      goalPickup: true,
     })
   })
 })
