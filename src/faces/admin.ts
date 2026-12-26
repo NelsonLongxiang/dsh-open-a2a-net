@@ -138,6 +138,8 @@ export interface AdminFaceDeps extends Pick<CanvasNotifyDeps, 'verifyOriginClaim
   readonly coldJoinedIds: () => Promise<Set<string>>
   /** The sessions of this host that are not loaded and could join. */
   readonly unloadedSessions?: () => Promise<Array<{ id: string; label: string; name?: string | undefined; workspace?: string | undefined }>>
+  /** One of them has joined. */
+  readonly joinedUnloaded?: (id: string) => void
   /** #990: a session unloaded for being idle: since when, and what it showed. The work or the message that comes for it wakes it. */
   readonly asleepOf?: (id: string) => Partial<Pick<Asleep, 'since' | 'name' | 'workspace' | 'preset'>> | undefined
   /** #990: why the last idle sweep left a loaded member loaded; undefined for a session it does not look at. */
@@ -767,6 +769,7 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
           } catch (error) { answer(503, { ok: false, code: 'join-failed', error: String(error), next: adminRefusalNext('join-failed') }); return }
           const agent = liveRoots.get(id)
           if (agent !== undefined) mountSessionNode(agent)
+          else d.joinedUnloaded?.(id)
           answer(200, { id, label: agent !== undefined ? sessionLabelOf(agent) : row!.label, team: `${config.team}/${id8(id)}` })
         })
       })
