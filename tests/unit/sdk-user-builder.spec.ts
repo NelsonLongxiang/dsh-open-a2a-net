@@ -33,8 +33,8 @@ describe('the scope table (#903 S1)', () => {
     expect(ownerRouteActions({ method: 'POST', url: '/__dsh_a2a/superagent/builder/other' })).toEqual([])
     expect(ownerRouteActions({ method: 'DELETE', url: '/__dsh_a2a/superagent/builder' })).toEqual([])
   })
-  it('opens the prompt to whoever may bring an agent\'s words or the owner\'s own', () => {
-    expect(ownerRouteActions({ method: 'POST', url: '/__dsh_a2a/user/session/prompt' })).toEqual(['session.prompt', 'session.owner-voice'])
+  it('opens the prompt to whoever may bring an agent\'s words, the owner\'s own or a deputy\'s', () => {
+    expect(ownerRouteActions({ method: 'POST', url: '/__dsh_a2a/user/session/prompt' })).toEqual(['session.prompt', 'session.owner-voice', 'session.owner-deputy'])
     expect(ownerRouteActions({ method: 'GET', url: '/__dsh_a2a/user/session/prompt' })).toEqual([])
   })
   it('maps a body action to the one scope it needs, and an unknown one to none', () => {

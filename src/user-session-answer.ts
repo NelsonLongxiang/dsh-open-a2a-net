@@ -37,7 +37,7 @@ const refuse = (status: number, code: string, error: string, next?: string) => (
 /** Validate, audit, and deliver an owner's answers to an open `ask_user_question` (`POST /__dsh_a2a/user/session/answer`). */
 export function answerOwnerAsk(deps: AnswerSeatDeps, idem: PromptIdempotency, input: AnswerAskInput, commit: (fields: Readonly<Record<string, unknown>>) => boolean): { readonly status: number; readonly response: Record<string, unknown> } {
   const speaker = readSpeaker(input.speaker), actor = { delegate: input.delegate, scope: input.scope, callerTaint: '' }
-  const denied = speaker === null ? speakerRefusal(speaker, actor) : speaker?.kind !== 'owner' ? { ok: false as const, status: 403, code: 'owner-voice-required', error: "whoever asks may not bring the owner's own words; nothing was delivered" } : speakerRefusal(speaker, actor)
+  const denied = speaker === null ? speakerRefusal(speaker, actor) : speaker?.kind !== 'owner' || speaker.via !== undefined ? { ok: false as const, status: 403, code: 'owner-voice-required', error: "whoever asks may not bring the owner's own words; nothing was delivered" } : speakerRefusal(speaker, actor)
   if (denied !== undefined) return refuse(denied.status, denied.code, denied.error, denied.code === 'owner-voice-required' ? VOICE_NEXT : undefined)
   const seat = ownerSeat(deps, input.id)
   if (!seat.ok) return refuse(seat.status, seat.code, seat.error)

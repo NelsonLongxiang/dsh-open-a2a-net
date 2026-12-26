@@ -45,7 +45,7 @@ describe('userSessionRefusalNext (#282 S1)', () => {
       'no-idle-signal', 'state-unavailable', 'no-cancel-api', 'stop-unconfirmed', 'deliver-failed',
       'report', 'machines-full', 'machine', 'not-readable', 'machine-silent',
       'skip', 'key', 'taken', 'ticket', 'no-queue-api', 'withdraw-failed',
-      'speaker', 'speaker-not-open', 'owner-voice-required', 'time-zone',
+      'speaker', 'speaker-not-open', 'owner-voice-required', 'owner-deputy-required', 'owner-deputy-not-open', 'deputy-goal', 'time-zone',
       'queue', 'queued', 'resetting', 'unfinished', 'not-resettable', 'no-reset-plugin',
       'path', 'no-folder', 'not-found', 'outside', 'sealed', 'not-a-file', 'range',
       'model', 'effort', 'models', 'model-unavailable', 'model-failed',
@@ -255,6 +255,8 @@ describe('/__dsh_a2a/user/session* refusal next coverage (#282 S1)', () => {
     expectRefusal(await call('POST', '/__dsh_a2a/user/session/prompt', undefined, { id: LIVE, mode: 'bad', text: 'hi' }), 400, 'mode')
     expectRefusal(await call('POST', '/__dsh_a2a/user/session/prompt', undefined, { id: LIVE, mode: 'steer', text: '   ' }), 400, 'text')
     expectRefusal(await call('POST', '/__dsh_a2a/user/session/prompt', undefined, { id: LIVE, mode: 'trigger', text: 'hi' }), 409, 'busy')
+    expectRefusal(await call('POST', '/__dsh_a2a/user/session/prompt', undefined, { id: LIVE, mode: 'steer', text: 'hi', speaker: { kind: 'owner', id: 'u-1', name: 'Owner', via: { id: 'd-1', name: 'Deputy' } } }), 403, 'owner-deputy-required')
+    expect(userSessionRefusalNext('owner-deputy-not-open')).not.toBe(userSessionRefusalNext('__unknown_fallback__'))
 
     // Delivery failure on prompt
     agent.steer.mockImplementationOnce(() => { throw new Error('boom') })

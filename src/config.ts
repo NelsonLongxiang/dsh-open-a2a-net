@@ -96,6 +96,8 @@ export interface Config {
   readonly superagentIdleUnloadMinutes: number
   /** Whether a goal that a passing failure of the model broke off is taken up again, after 2, 5 and 15 minutes. Default true. */
   readonly goalPickup: boolean
+  /** Actions a deputy (`speaker.via`) cannot authorise without the owner's own approval; listed in the host-written lead before the prompt body. Empty omits the clause. */
+  readonly ownerDeputyNeedsOwner: string[]
   /**
    * #967 G2/G3: require explicit browser owner UI confirmation bound to the proposal content hash before
    * `superagent_blueprint_apply`, `superagent_issue_file`, `superagent_rules_apply`, or `a2a_member_rules_apply` runs.
@@ -368,6 +370,7 @@ export const Config: s<Config> = s.object({
   superagentIdleUnload: s.boolean().default(true),
   superagentIdleUnloadMinutes: s.number().min(1).max(10_080).default(15),
   goalPickup: s.boolean().default(true),
+  ownerDeputyNeedsOwner: s.array(s.string()).default([]),
   // #967 S1: on by default; an explicit false keeps the old timestamp gate for one more version.
   superagentStructuredConsent: s.boolean().default(true),
   superagentProgressiveDisclosure: s.boolean().default(false),

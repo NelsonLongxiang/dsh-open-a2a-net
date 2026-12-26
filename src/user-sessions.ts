@@ -104,6 +104,8 @@ export interface UserSessionsDeps {
   prompted?(id: string, text: string): void
   /** What the host itself does with a line the owner typed ({@link goalCommand}); undefined for words. */
   command?(id: string, text: string): (() => Promise<CommandResult>) | undefined
+  /** Actions that still need the owner's own approval when a deputy speaks (`speaker.via`). */
+  deputyConfirm?(): readonly string[]
   readonly idem: PromptIdempotency
 }
 
@@ -115,13 +117,16 @@ export interface HostCommands {
   execute(agent: unknown, line: string, attachments: readonly never[], signal: AbortSignal): Promise<{ readonly result: CommandResult } | undefined>
 }
 
+/** What follows `/goal`, trimmed; undefined for any other text. */
+const goalAsked = (text: string): string | undefined => /^\/(?:goal|目标)(?=$|\s)(.*)$/s.exec(text.trim())?.[1]?.trim()
+
 /**
  * `/goal …` as the host's own page takes it. A goal that is paused is resumed by a person's command alone: the host refuses it to the
  * model, whoever spoke to it. Of the host's commands only this one, as others give a session more than the owner's word does.
  * @returns what runs it; undefined for any other text, and on a host without the command.
  */
 export function goalCommand(commands: () => HostCommands | undefined, agent: unknown, text: string): (() => Promise<CommandResult>) | undefined {
-  const asked = /^\/(?:goal|目标)(?=$|\s)(.*)$/s.exec(text.trim())?.[1]?.trim()
+  const asked = goalAsked(text)
   const host = asked === undefined || agent === undefined ? undefined : commands()
   if (host?.find(agent, 'goal') === undefined) return undefined
   return async () => (await host.execute(agent, `/goal ${asked}`, [], new AbortController().signal))?.result ?? { kind: 'error', text: 'this host has no /goal any more' }
@@ -227,6 +232,13 @@ export function ownerPromptMarker(name: string, mode: OwnerPromptMode, onBehalfO
   return `[来源：${origin} · ${who} · ${behalf}${mode}]`
 }
 
+/** Host-written lead block prepended before a deputy's (`speaker.via`) untouched prompt body. */
+export function ownerDeputyLead(name: string, confirm: readonly string[] = []): string {
+  const who = sanitizeMarkerPart(name)
+  const items = confirm.map(item => sanitizeMarkerPart(item)).filter(item => item !== '')
+  return `下一段由 ${who} 替属主发出。可以照它开工、建目标、恢复目标${items.length > 0 ? `；${items.join('、')}，要属主本人另外点头。` : '。'}`
+}
+
 export interface OwnerPromptInput {
   readonly id: unknown
   readonly mode: unknown
@@ -300,12 +312,13 @@ function hostZone(value: unknown): string | undefined {
   } catch { return undefined }
 }
 
-/** Whether these words may come from whoever brings them. The owner's own never come from a delegate that is not expressly given that right, nor from a session. */
+/** Whether these words may come from whoever brings them. The owner's own never come from a delegate that is not expressly given that right, nor from a session; `speaker.via` comes only from a delegate scoped to `session.owner-deputy`. */
 export function speakerRefusal(speaker: Speaker | undefined | null, { delegate, scope, callerTaint }: Pick<OwnerPromptInput, 'delegate' | 'scope' | 'callerTaint'>): UserRefusal | undefined {
   const brings = (action: OwnerAction): boolean => delegate.id === null || (scope?.includes(action) ?? action === 'session.prompt')
-  if (speaker === null) return refuse(400, 'speaker', "speaker must be { kind: 'owner' | 'colleague' | 'agent', id, name }, with an id of at most 64 and a name of at most 32 characters")
+  if (speaker === null) return refuse(400, 'speaker', "speaker must be { kind: 'owner' | 'colleague' | 'agent', id, name }, with optional via: { id, name } on 'owner', ids up to 64 and names up to 32 characters")
   if (speaker?.kind === 'colleague') return refuse(403, 'speaker-not-open', 'a colleague cannot speak to a session from outside yet; nothing was delivered')
   if (speaker?.kind !== 'owner') return brings('session.prompt') ? undefined : scopeRefusal
+  if (speaker.via !== undefined) return delegate.id !== null && scope?.includes('session.owner-deputy') === true && callerTaint === '' ? undefined : refuse(403, 'owner-deputy-required', 'only a delegate scoped to session.owner-deputy may send speaker.via; nothing was delivered')
   return brings('session.owner-voice') && callerTaint === '' ? undefined : refuse(403, 'owner-voice-required', "whoever asks may not bring the owner's own words; nothing was delivered")
 }
 
@@ -337,6 +350,8 @@ export function prepareOwnerPrompt(deps: UserSessionsDeps, input: OwnerPromptInp
     if (earlier !== undefined) return earlier.key === key ? { ok: true, replay: { ...earlier.response, replayed: true } } : refuse(409, 'request-id-conflict', 'this request_id was used for different content')
   }
   const seat = seatState(deps.agent(id)), command = speaker?.kind === 'owner' ? deps.command?.(id, text) : undefined
+  // A goal is read out at each of its rounds as the owner's own, without the line that names the deputy.
+  if (command !== undefined && speaker?.via !== undefined && !['', 'resume', 'pause'].includes(goalAsked(text) ?? '')) return refuse(422, 'deputy-goal', 'a deputy can look at a goal, pause and resume it, not write or clear one; nothing was delivered')
   if (mode === 'trigger' && command === undefined) {
     if (seat.status === 'running') return refuse(409, 'busy', 'trigger requires an idle session')
     if (seat.status !== 'idle') return refuse(409, 'no-idle-signal', 'this host cannot confirm that the session is idle')
@@ -364,8 +379,10 @@ export function prepareOwnerPrompt(deps: UserSessionsDeps, input: OwnerPromptInp
     let notice: string | undefined
     if (!own) try { notice = deps.ticketNotice?.(id, text) } catch { /* delivered without it */ }
     const channel: OwnerPromptChannel = input.delegate.id === null ? 'browser' : 'delegate'
+    const lead = speaker?.via === undefined ? undefined : `${ownerDeputyLead(speaker.via.name, deps.deputyConfirm?.())}\n\n`
     const message: UserMessage = own ? {
-      id: MessageId(`a2a-owner-voice-${randomUUID()}`), role: 'user', content: [{ type: 'text', text }],
+      id: MessageId(`a2a-owner-voice-${randomUUID()}`), role: 'user',
+      content: lead === undefined ? [{ type: 'text', text }] : [{ type: 'text', text: lead }, { type: 'text', text }],
       source: { kind: 'user', ...(zone === undefined ? {} : { clientTimeZone: zone }), speaker, ...by },
     } : {
       id: MessageId(`a2a-owner-proxy-${randomUUID()}`), role: 'user',
@@ -452,7 +469,7 @@ export interface UserSessionRow extends Omit<ReportedSession, 'state'> {
   readonly activeAt?: number
   /** The machine it runs on, and for one that another machine tells of when that was. */
   readonly machine?: Machine & { readonly seenAt?: number }
-  /** What the owner can do with it from here: `read` a page of it, `say` something to it, `stop` its turn, choose its `model`. */
+  /** What the owner can do with it from here: `read` a page of it, `say` something to it, `via` speak as a deputy, `stop` its turn, choose its `model`. */
   readonly can: readonly string[]
 }
 
@@ -469,6 +486,8 @@ export interface UserSessionListDeps extends UserSessionsDeps {
   heardAt?(id: string): number | undefined
   /** Whether this host lets the owner choose a session's model from here. */
   readonly chooses?: boolean
+  /** Whether the caller holds `session.owner-deputy` and may send `speaker.via` to this host's sessions. */
+  readonly deputy?: boolean
   /** How many words wait for one that is not loaded. */
   waiting?(id: string): number
   /** What it said last. */
@@ -512,7 +531,7 @@ export function listUserSessions(deps: UserSessionListDeps, filter: { team?: str
     const seat = live ? seatState(deps.agent(id)) : {}, queued = live ? 0 : deps.waiting?.(id) ?? 0, joined = deps.joined(id), archived = deps.archived(id), hears = joined && !archived
     rows.push({
       id, name: deps.name(id), team, joined, live, archived, role: deps.role(id), harness: 'dsh', ...(deps.machine === undefined ? {} : { machine: deps.machine }),
-      can: [...(mtimeMs !== undefined ? ['read'] : []), ...(hears ? ['say'] : []), ...(hears && live ? ['stop'] : []), ...(hears && deps.chooses === true ? ['model'] : [])],
+      can: [...(mtimeMs !== undefined ? ['read'] : []), ...(hears ? ['say'] : []), ...(hears && deps.deputy === true ? ['via'] : []), ...(hears && live ? ['stop'] : []), ...(hears && deps.chooses === true ? ['model'] : [])],
       ...standsNow(live ? atWork(deps.agent(id), deps.heardAt?.(id)) : { state: 'idle' }, asked.length > 0, () => deps.failed?.(id)), ...(asked.length > 0 ? { waiting: asked } : {}), ...(unanswered !== undefined ? { unanswered } : {}), ...(goal !== undefined ? { goal } : {}), ...(wake !== undefined ? { wake } : {}),
       ...(deps.accepting?.(id) !== undefined ? { accepting: deps.accepting(id) } : {}),
       ...(live ? seat : queued > 0 ? { queued } : {}), ...(said !== undefined ? { said } : {}), ...(mtimeMs !== undefined ? { mtimeMs } : {}),
