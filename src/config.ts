@@ -94,6 +94,8 @@ export interface Config {
   readonly superagentIdleUnload: boolean
   /** #990: minutes a session that joined must be idle, with no work under way, before its runtime is unloaded. Default 15. */
   readonly superagentIdleUnloadMinutes: number
+  /** Whether a goal that a passing failure of the model broke off is taken up again, after 2, 5 and 15 minutes. Default true. */
+  readonly goalPickup: boolean
   /**
    * #967 G2/G3: require explicit browser owner UI confirmation bound to the proposal content hash before
    * `superagent_blueprint_apply`, `superagent_issue_file`, `superagent_rules_apply`, or `a2a_member_rules_apply` runs.
@@ -365,6 +367,7 @@ export const Config: s<Config> = s.object({
   // #990: unload the runtime of an idle session that joined. false is the rollback switch.
   superagentIdleUnload: s.boolean().default(true),
   superagentIdleUnloadMinutes: s.number().min(1).max(10_080).default(15),
+  goalPickup: s.boolean().default(true),
   // #967 S1: on by default; an explicit false keeps the old timestamp gate for one more version.
   superagentStructuredConsent: s.boolean().default(true),
   superagentProgressiveDisclosure: s.boolean().default(false),

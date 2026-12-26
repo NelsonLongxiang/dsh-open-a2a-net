@@ -328,7 +328,7 @@ const dshTells = (type: unknown, data: Record<string, unknown>): Tells => {
  * How a turn broke off: the host's own code for what failed, `max-tokens` when the model had said as much as it may, `interrupted` when the host went down in
  * the middle of it. Nothing of one that ended by itself or was stopped.
  */
-function brokeOff(reason: unknown): string | undefined {
+export function brokeOff(reason: unknown): string | undefined {
   const { kind, error, reason: by } = object(reason), { code } = object(error)
   if (kind === 'error') return typeof code === 'string' && /^[\w.-]{1,64}$/.test(code) ? code : 'error'
   if (kind === 'interrupted' || (kind === 'aborted' && object(by).kind === 'disposed')) return 'interrupted'

@@ -34,6 +34,7 @@ import { readMachineReport, REPORT_BODY_MAX_BYTES, REPORTED_ID_SHAPE, reporterOf
 import type { Machine } from '../machine.ts'
 import type { NotWoken } from '../wake-guard.ts'
 import { BYTES_MOST, FileRefusal, lookInto, openFile, partOf, sendPart, type OpenFile } from '../workspace-files.ts'
+import type { Pickup } from '../goal-pickup.ts'
 
 /** The body of a request, as it was read. */
 type Body = { readonly id?: unknown; readonly name?: unknown; readonly action?: unknown }
@@ -68,6 +69,8 @@ export interface UserSessionFaceDeps {
   readonly readStored?: () => Promise<void>
   /** The sessions of this host that have not joined: how many there are, and those whose goal is not finished. */
   readonly outside?: () => OutsideSessions
+  /** How this plugin takes up the goal of a loaded session again after the model broke it off. */
+  readonly pickup?: (id: string) => Pickup | undefined
   /** What waits on this host for a press of its owner. */
   readonly clicks?: OwnerClicks
   readonly roleOf: (id: string) => SeatRole
@@ -424,7 +427,7 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
   /** The model a session of this host has: a loaded one says it, of any other the host's list. */
   const choiceOf = (id: string): ModelChoice | null | undefined => { const agent = loaded(id); return agent === undefined ? d.asleepRow?.(id)?.choice : hostSays(() => agent.model?.current?.()) }
   /** How the goal of a session of this host stands: a loaded one is asked, of any other the host's list says it. */
-  const goalOf = (id: string): SessionGoal | undefined => { const agent = loaded(id); return agent === undefined ? d.asleepRow?.(id)?.goal : sessionGoalFrom(hostSays(() => (service('goals') as { get?(of: unknown): unknown } | undefined)?.get?.(agent)), true) }
+  const goalOf = (id: string): SessionGoal | undefined => { const agent = loaded(id), goal = agent === undefined ? d.asleepRow?.(id)?.goal : sessionGoalFrom(hostSays(() => (service('goals') as { get?(of: unknown): unknown } | undefined)?.get?.(agent)), true), pickup = agent === undefined ? undefined : d.pickup?.(id); return goal !== undefined && pickup !== undefined ? { ...goal, pickup } : goal }
   /**
    * How a session of this host stands: as a loaded one holds it, or as the log of one that rests says, and the host's list where the newest page of it
    * names no model. A page is read of any session here, so this asks the host for the session too, not the network: one that has not joined is loaded as well.

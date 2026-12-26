@@ -24,6 +24,7 @@ import { readSpeaker, scopeRefusal, type OnBehalfOf, type OwnerAction, type Spea
 import type { Machine } from './machine.ts'
 import type { OwnerMatter, ReportedSession, SessionElsewhere } from './machine-reports.ts'
 import type { BrokenOff } from './session-events-page.ts'
+import type { Pickup } from './goal-pickup.ts'
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
@@ -394,6 +395,8 @@ export interface SessionGoal {
   readonly why?: SessionGoalWhy
   readonly rounds: number
   readonly maxRounds: number
+  /** Broken off by a failure of the model that may pass: how often it was taken up again, and when that is tried next. */
+  readonly pickup?: Pickup
 }
 
 /** Normalize either a live `GoalView` or a stored `GoalProjection` into a row's `goal` summary (never includes objective or blocker text). */
