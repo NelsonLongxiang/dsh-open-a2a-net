@@ -2473,6 +2473,7 @@ describe('a2a plugin module surface', () => {
       superagentIdleUnload: true,
       superagentIdleUnloadMinutes: 15,
       goalPickup: true,
+      goalPickupOnRestart: false,
       ownerDeputyNeedsOwner: [],
     })
   })

@@ -260,7 +260,7 @@ import { BlobStore, parseFileRef } from './blob-store.ts'
 import { DECISION_PENDING_BY, decisionPendingAudience } from './superagent/host/decisions.ts'
 import { canvasCandidateMatches, canvasTargetAmbiguous, peerDirectoryRows, routableCallerLabel, sessionCandidateMatches, unroutableCallerNote } from './peer-directory.ts'
 import { createActTools } from './tools/act.ts'
-import { GoalPickup, type GoalState } from './goal-pickup.ts'
+import { GoalPickup, isOwnerSpoke, type GoalPickupRecord, type GoalState } from './goal-pickup.ts'
 import type { A2aPeerCard, A2aRouteResult, ZoneRecord } from './types.ts'
 
 export type * from './types.ts'
@@ -1928,7 +1928,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
       if (!isArchived(id)) continue
       try { revokeCanvasMember(id, 'archive') } catch (error) { logger.error('canvas archive suspension failed: %s', String(error)); continue }
       if (sessionNodes.delete(id)) archivePruned.add(id)
-      goalPickup?.forget(id)
+      goalPickup?.forget(id, true)
       // Sections come back at the next mount (re-publish) if this archived reading was transient; the row stays.
       nodeBinder.suspend(id)
       // The archived session's JOIN INTENT is retained: deleting it was the
@@ -2152,21 +2152,36 @@ export function apply(ctx: Context, bootConfig: Config): void {
   /** Whether a session is out of reach although the host may have it loaded: it is just being unloaded, or a reset left it so that nothing is said to it. What comes for it is kept, or waits for its wake. */
   const away = (id: string): boolean => unloading.has(id) || resets?.shut(id) === true
   const goalsApi = () => ctx.get('goals' as never) as { get?(agent: unknown): GoalState | undefined; resume?(agent: unknown, ref: { readonly id: string; readonly revision: number }): unknown } | undefined
+  const goalStore = config.goalPickup !== false && config.goalPickupOnRestart === true ? new SessionFile<GoalPickupRecord>({ path: join(home, 'a2a', 'goal-pickup.json'), what: 'goals to pick up', warn: message => { logger.warn(message) } }) : undefined
+  const wakeForGoal = async (id: string): Promise<string | undefined> => {
+    if (archivedSessionFilter()?.(id) === true || (ctx.get('agents')?.get(SessionId(id)) !== undefined && !away(id))) return undefined
+    const wake = materializeOnce(id)
+    if (wake === undefined) { logger.warn(`a2a: goal pickup could not load ${id8(id)}: host has no session loader`); return 'load-failed' }
+    try { await wake; return undefined } catch (error) { logger.warn(`a2a: goal pickup could not load ${id8(id)}: ${error instanceof Error ? error.message : String(error)}`); return error instanceof WakeBlockedError ? error.reason : 'load-failed' }
+  }
   const goalPickup = config.goalPickup === false ? undefined : new GoalPickup({
-    read: id => { try { const agent = ctx.get('agents')?.get(SessionId(id)), q = agent === undefined ? undefined : seatQueuesOf(agent); return agent === undefined || archivedSessionFilter()?.(id) === true || away(id) ? undefined : { idle: agent.status === 'idle' && (q?.queued ?? 0) + (q?.steered ?? 0) === 0, goal: goalsApi()?.get?.(agent), events: sessionEventsOf(agent) as IndexedEvents<{ readonly type?: string; readonly seq?: number }> } } catch { return undefined } },
+    read: id => { try { const agent = ctx.get('agents')?.get(SessionId(id)); return agent === undefined || archivedSessionFilter()?.(id) === true || away(id) ? undefined : { idle: agent.status === 'idle', goal: goalsApi()?.get?.(agent) } } catch { return undefined } },
     resume: (id, ref) => { const agent = ctx.get('agents')?.get(SessionId(id)), goals = goalsApi(); if (agent === undefined || typeof goals?.resume !== 'function') throw new Error('goals service unavailable'); goals.resume(agent, ref) },
     audit: row => { ownerDelegates.audit({ id: null, name: 'a2a-net' }, { method: 'TIMER', url: '/__dsh_a2a/goal-pickup' }, row) },
+    ...(goalStore !== undefined ? { store: goalStore, wake: wakeForGoal } : {}),
     run: (what, work) => unattended(logger, what, work),
   })
   if (goalPickup !== undefined) {
     ctx.on('session/event', (session, event) => {
-      if (event.type !== 'turn/start' && event.type !== 'turn/end') return
+      if (event.type !== 'turn/start' && event.type !== 'turn/end' && event.type !== 'user/message') return
       unattended(logger, 'a2a: goal pickup', () => {
         const agent = ctx.get('agents')?.get(session.id)
         if (agent?.session !== session) return
-        if (event.type === 'turn/start') goalPickup.began(String(session.id)); else goalPickup.ended(String(session.id), event.seq, event.data.reason)
+        if (event.type === 'turn/start') goalPickup.began(String(session.id))
+        else if (event.type === 'turn/end') goalPickup.ended(String(session.id), event.data.reason)
+        else if (isOwnerSpoke((event.data as { readonly source?: unknown } | undefined)?.source)) goalPickup.spoke(String(session.id))
       })
     })
+    ;(ctx.on.bind(ctx) as (name: string, fn: (payload: { agent: Agent }) => void) => void)('goal/changed', ({ agent }) => { unattended(logger, 'a2a: goal pickup', () => { goalPickup.changed(String(agent.id)) }) })
+    if (goalStore !== undefined) {
+      const settled = ctx.get('loader')?.await(), start = () => { if (!wakeCoordinator.disposed) unattended(logger, 'a2a: goal pickup boot', () => { goalPickup.boot() }) }
+      if (settled === undefined) start(); else void settled.then(start, () => {})
+    }
     ctx.effect(() => () => { goalPickup.end() }, 'a2a: goal pickup')
   }
   /** Where the plugin that resets a session in place is installed: its version stands there. */
@@ -2216,7 +2231,9 @@ export function apply(ctx: Context, bootConfig: Config): void {
       total: ids.length,
       goals: ids.flatMap(id => {
         const agent = liveRoots.get(id), saved = stored.get(id)
-        const goal = agent !== undefined ? goalNow(agent) : saved?.old === true ? undefined : saved?.goal
+        const base = agent !== undefined ? goalNow(agent) : saved?.old === true ? undefined : saved?.goal
+        const pickup = agent === undefined && base !== undefined ? goalPickup?.told(id) : undefined
+        const goal = pickup !== undefined && base !== undefined ? { ...base, pickup } : base
         return goal === undefined || goal.why === 'complete' ? [] : [{
           id,
           name: agent !== undefined ? nodeMetadataOf(agent).name : (ownerSeatNames[id] ?? saved?.name ?? id),
@@ -2728,7 +2745,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
       return ctx.get('agents')?.get(agent.id) !== agent
     },
     // Work that waited is answered for by what the session says after it read it: that is looked for from the new beginning.
-    emptied: id => { goalPickup?.forget(id); for (const entry of pendingFinals.get(id) ?? []) Object.assign(entry, { sinceEvents: 0, scannedTo: 0, consumedAt: undefined }) },
+    emptied: id => { goalPickup?.forget(id, true); for (const entry of pendingFinals.get(id) ?? []) Object.assign(entry, { sinceEvents: 0, scannedTo: 0, consumedAt: undefined }) },
     waiting: id => wordsFor({ ...waiting, agent: deliverableNode }, id)?.length ?? 0,
     takeBack: (id, words) => takeOut(id, words, async () => ctx.get('agents')?.get(SessionId(id)) ?? await loadAnew(id)),
     kept, say: (agent, word) => { sayWord(agent as unknown as Agent, word) },

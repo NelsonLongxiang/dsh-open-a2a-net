@@ -1,14 +1,19 @@
 // @vitest-environment node
 /**
- * Real-host mesh test for automatic goal pickup on transient model errors:
- * - Model fails with SERVER twice, then completes on round 3 -> plugin resumes via ctx.goals.resume,
- *   writes audit lines, surfaces sessions[].goal.pickup & outside.goals[].goal.pickup, staggers 30s,
- *   and resets the counter on completion.
- * - `goalPickup: false` disables automatic pickup.
+ * Real-host mesh tests for automatic goal pickup on transient model errors and host restarts:
+ * - Transient error retries, stagger, reset on completion, queued words still picked up, mid-turn goal/changed.
+ * - Direct owner words cancel pickup and drop store, while via/scheduled/deputy/tool-jobs still resume.
+ * - Restart pickup (opt-in `goalPickupOnRestart: true`, default off with zero disk write):
+ *   cold joined + unjoined sessions woken via `materializeOnce`, `turn/end (interrupted)` ignored,
+ *   clean shutdown (`aborted` + `disposed`) keeps store, wake guard refusal & load failure audit single-word error
+ *   while logging raw host text to plugin.log.
  */
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
-import { AFTER, APART_MS } from '../../src/goal-pickup.ts'
-import { HAS, host, words } from './owner-sessions.ts'
+import { AFTER, AFTER_TURN_MS, APART_MS } from '../../src/goal-pickup.ts'
+import { tmpHome } from './harness.ts'
+import { HAS, host, known, words } from './owner-sessions.ts'
 
 describe('goal pickup on a real host', () => {
   it('picks up a disarmed goal after two SERVER failures, completes on the third, and resets count to 0', async () => {
@@ -55,7 +60,6 @@ describe('goal pickup on a real host', () => {
         resumeCalls.push({ session: agent.id, id: ref.id, revision: ref.revision })
         g.revision += 1
         g.activation = 'armed'
-        // Simulate host goal-round-driver starting the next round with no prompt injected into inbox
         if (agent === h.has.agent) {
           roundsRun += 1
           const nextOutcome = modelOutcomes.shift()
@@ -67,10 +71,12 @@ describe('goal pickup on a real host', () => {
     const sessions = async () => await h.call('GET', 'user/sessions')
     const mainRow = async () => (await sessions()).sessions.find((r: { id: string }) => r.id === HAS)
 
-    // Both joined and outside sessions break with SERVER at the same instant
     const t0 = Date.now()
     runRound(h.has.agent as never, modelOutcomes.shift()!)
     runRound(out.agent as never, 'SERVER')
+
+    // Default goalPickupOnRestart is false -> no goal-pickup.json written to disk
+    expect(existsSync(join(h.home, 'a2a', 'goal-pickup.json'))).toBe(false)
 
     const snap1 = await sessions()
     const row1 = snap1.sessions.find((r: { id: string }) => r.id === HAS)
@@ -79,19 +85,16 @@ describe('goal pickup on a real host', () => {
     expect(out1.goal).toMatchObject({ id: 'g-out', state: 'stopped', why: 'disarmed', pickup: { times: 0, next: t0 + AFTER[0]! + APART_MS } })
     expect(h.has.heard()).toEqual([])
 
-    // Advance 2 minutes -> try #1 fires for main (fails SERVER again -> schedules try #2 in 5 min)
     await vi.advanceTimersByTimeAsync(AFTER[0]!)
     expect(roundsRun).toBe(1)
     expect(resumeCalls).toEqual([{ session: HAS, id: 'g-main', revision: 1 }])
     const row2 = await mainRow()
     expect(row2.goal).toMatchObject({ id: 'g-main', state: 'stopped', why: 'disarmed', pickup: { times: 1, at: t0 + AFTER[0]!, next: t0 + AFTER[0]! + AFTER[1]! } })
 
-    // Advance 30s -> outside session picked up (staggered 30s apart)
     await vi.advanceTimersByTimeAsync(APART_MS)
     expect(resumeCalls).toHaveLength(2)
     expect(resumeCalls[1]).toEqual({ session: OUTSIDE, id: 'g-out', revision: 1 })
 
-    // Advance remaining of 5 minutes -> try #2 fires for main, model succeeds -> count resets to 0
     await vi.advanceTimersByTimeAsync(AFTER[1]! - APART_MS)
     expect(roundsRun).toBe(2)
     expect(resumeCalls[2]).toEqual({ session: HAS, id: 'g-main', revision: 2 })
@@ -108,11 +111,12 @@ describe('goal pickup on a real host', () => {
     expect(pickupAudits[2]).toMatchObject({ action: 'goal-resume', by: 'a2a-net', session: HAS, goal: 'g-main', attempt: 2, ok: true })
   })
 
-  it('does nothing when config goalPickup is false', async () => {
+  it('goalPickup: false disables everything even when goalPickupOnRestart: true (no restart pickup, no file written)', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
     onTestFinished(() => { vi.useRealTimers() })
 
-    const h = await host({ goalPickup: false } as never)
+    const home = tmpHome()
+    const h = await host({ home, goalPickup: false, goalPickupOnRestart: true } as never)
     const g = { id: 'g-off', revision: 1, objective: 'off', phase: 'active', activation: 'armed', roundsStarted: 1, maxGoalRounds: 10 }
     ;(h.has.agent.session as unknown as { id: string }).id = HAS
     const resume = vi.fn()
@@ -121,6 +125,7 @@ describe('goal pickup on a real host', () => {
     const sEv = { type: 'turn/start', seq: 0, time: Date.now(), data: { turn: 1 } }
     h.has.agent.session.events.push(sEv)
     h.node.ctx.emit('session/event', h.has.agent.session as never, sEv as never)
+    expect(existsSync(join(home, 'a2a', 'goal-pickup.json'))).toBe(false)
     g.activation = 'disarmed'
     const eEv = { type: 'turn/end', seq: 1, time: Date.now(), data: { turn: 1, reason: { kind: 'error', error: { code: 'SERVER' } } } }
     h.has.agent.session.events.push(eEv)
@@ -129,11 +134,23 @@ describe('goal pickup on a real host', () => {
 
     const row = (await h.call('GET', 'user/sessions')).sessions.find((r: { id: string }) => r.id === HAS)
     expect(row.goal).toEqual({ id: 'g-off', state: 'stopped', why: 'disarmed', rounds: 1, maxRounds: 10 })
+    expect(existsSync(join(home, 'a2a', 'goal-pickup.json'))).toBe(false)
     await vi.advanceTimersByTimeAsync(10 * 60_000)
     expect(resume).not.toHaveBeenCalled()
+
+    // Also pre-existing goal-pickup.json must NOT trigger restart pickup when goalPickup is false
+    const home2 = known()
+    writeFileSync(join(home2, 'a2a', 'goal-pickup.json'), JSON.stringify({ [HAS]: { goal: 'g-pre', at: Date.now() - 10_000 } }))
+    const h2 = await host({ home: home2, stored: {}, goalPickup: false, goalPickupOnRestart: true } as never)
+    const resume2 = vi.fn()
+    h2.controller.resolveAgent = vi.fn(async () => ({ agent: h2.has.agent })) as never
+    h2.node.ctx.provide('goals' as never, { get: () => ({ id: 'g-pre', revision: 1, phase: 'active', activation: 'disarmed' }), resume: resume2 } as never)
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(h2.controller.resolveAgent).not.toHaveBeenCalled()
+    expect(resume2).not.toHaveBeenCalled()
   })
 
-  it.each(['nothing happened', 'words wait in its queue', 'it was archived'])('looks at the session again right before a try: %s', async what => {
+  it.each(['nothing happened', 'words wait in its queue', 'it was archived'])('picks up even when words wait in queue, but skips archived: %s', async what => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
     onTestFinished(() => { vi.useRealTimers() })
     const h = await host({}), id = 'session-cccccccc11112222', out = h.begin(id), archived: string[] = [], resume = vi.fn()
@@ -146,7 +163,27 @@ describe('goal pickup on a real host', () => {
     if (what === 'words wait in its queue') out.put('next-turn', words('m-1', 'one more thing', 'user'))
     if (what === 'it was archived') archived.push(id)
     await vi.advanceTimersByTimeAsync(AFTER[0]!)
-    expect(resume).toHaveBeenCalledTimes(what === 'nothing happened' ? 1 : 0)
+    expect(resume).toHaveBeenCalledTimes(what === 'it was archived' ? 0 : 1)
+  })
+
+  it('picks up a goal armed mid-turn via goal/changed event', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+    onTestFinished(() => { vi.useRealTimers() })
+    const h = await host({}), resume = vi.fn()
+    let g: { id: string; revision: number; objective: string; phase: string; activation: string; roundsStarted: number; maxGoalRounds: number } | undefined
+    ;(h.has.agent.session as unknown as { id: string }).id = HAS
+    h.node.ctx.provide('goals' as never, { get: (agent: unknown) => agent === h.has.agent ? g : undefined, resume } as never)
+    const tell = (type: string, data: object): void => { const ev = { type, seq: h.has.agent.session.events.length, time: Date.now(), data }; h.has.agent.session.events.push(ev); h.node.ctx.emit('session/event', h.has.agent.session as never, ev as never) }
+
+    tell('turn/start', { turn: 1 })
+    g = { id: 'g-mid', revision: 1, objective: 'mid', phase: 'active', activation: 'armed', roundsStarted: 1, maxGoalRounds: 10 }
+    h.node.ctx.emit('goal/changed' as never, { agent: h.has.agent } as never)
+    g.activation = 'disarmed'
+    h.has.agent.status = 'idle'
+    tell('turn/end', { turn: 1, reason: { kind: 'error', error: { code: 'SERVER' } } })
+
+    await vi.advanceTimersByTimeAsync(AFTER[0]!)
+    expect(resume).toHaveBeenCalledWith(h.has.agent, { id: 'g-mid', revision: 1 })
   })
 
   it('forgets a waiting pickup when the session is unloaded/disposed', async () => {
@@ -171,12 +208,209 @@ describe('goal pickup on a real host', () => {
     const before = (await h.call('GET', 'user/sessions')).sessions.find((r: { id: string }) => r.id === HAS)
     expect(before.goal?.pickup?.next).toBeDefined()
 
-    // Unload (disposed) then reload on the same session id: old waiting timer must already be forgotten
     h.unload()
     h.load()
     const reloaded = (await h.call('GET', 'user/sessions')).sessions.find((r: { id: string }) => r.id === HAS)
     expect(reloaded.goal).not.toHaveProperty('pickup')
     await vi.advanceTimersByTimeAsync(AFTER[0]! + 10_000)
     expect(resume).not.toHaveBeenCalled()
+  })
+
+  it('resumes cold joined and unjoined sessions after restart, ignores interrupted during wake, and keeps store on clean shutdown', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+    onTestFinished(() => { vi.useRealTimers() })
+
+    const OUTSIDE = 'session-dddddddd44445555'
+    const home = known()
+    const t0 = Date.now()
+    writeFileSync(join(home, 'a2a', 'goal-pickup.json'), JSON.stringify({
+      [HAS]: { goal: 'g-joined', at: t0 - 30_000 },
+      [OUTSIDE]: { goal: 'g-outside', at: t0 - 20_000 },
+    }))
+
+    const h = await host({ home, stored: {}, goalPickupOnRestart: true } as never)
+
+    const goalsByAgent = new Map<unknown, { id: string; revision: number; objective: string; phase: string; activation: string; roundsStarted: number; maxGoalRounds: number }>()
+    const resumeCalls: Array<{ session: string; id: string; revision: number }> = []
+    h.node.ctx.provide('goals' as never, {
+      get: (agent: unknown) => goalsByAgent.get(agent),
+      resume: (agent: { id: string }, ref: { id: string; revision: number }) => {
+        resumeCalls.push({ session: agent.id, id: ref.id, revision: ref.revision })
+        const g = goalsByAgent.get(agent)
+        if (g !== undefined) { g.revision += 1; g.activation = 'armed' }
+      },
+    } as never)
+
+    const woken: string[] = []
+    h.controller.list = async () => ({
+      items: [
+        { sessionId: HAS, projections: { values: { title: 'joined', goal: { id: 'g-joined', revision: 2, objective: 'j', phase: 'active', activation: 'disarmed', roundsStarted: 1, maxGoalRounds: 10 } } } },
+        { sessionId: OUTSIDE, projections: { values: { title: 'unjoined', goal: { id: 'g-outside', revision: 5, objective: 'u', phase: 'active', activation: 'disarmed', roundsStarted: 2, maxGoalRounds: 10 } } } },
+      ],
+    }) as never
+    h.controller.resolveAgent = vi.fn(async (sid: unknown) => {
+      const id = String(sid)
+      woken.push(id)
+      const s = id === HAS ? (h.load(), h.has) : h.begin(id)
+      s.agent.status = 'idle'
+      ;(s.agent.session as unknown as { id: string }).id = id
+      const g = id === HAS
+        ? { id: 'g-joined', revision: 2, objective: 'j', phase: 'active', activation: 'disarmed', roundsStarted: 1, maxGoalRounds: 10 }
+        : { id: 'g-outside', revision: 5, objective: 'u', phase: 'active', activation: 'disarmed', roundsStarted: 2, maxGoalRounds: 10 }
+      goalsByAgent.set(s.agent, g)
+      // Host emits turn/end (interrupted) while loading the session
+      const ev = { type: 'turn/end', seq: 0, time: Date.now(), data: { turn: 1, reason: { kind: 'interrupted' } } }
+      s.agent.session.events.push(ev)
+      h.node.ctx.emit('session/event', s.agent.session as never, ev as never)
+      return { agent: s.agent }
+    }) as never
+
+    // Cold joined + unjoined sessions surface pickup while waiting (GET /__dsh_a2a/join refreshes stored list)
+    await fetch(`${h.node.baseUrl}/__dsh_a2a/join`)
+    const snapCold = await h.call('GET', 'user/sessions')
+    const coldJoined = snapCold.sessions.find((r: { id: string }) => r.id === HAS)
+    const coldOut = snapCold.outside.goals.find((r: { id: string }) => r.id === OUTSIDE)
+    expect(coldJoined?.goal?.pickup).toMatchObject({ times: 0, why: 'restart' })
+    expect(coldOut?.goal?.pickup).toMatchObject({ times: 0, why: 'restart' })
+
+    // First session wakes and resumes at +0ms
+    await vi.advanceTimersByTimeAsync(0)
+    expect(woken).toEqual([HAS])
+    expect(resumeCalls).toEqual([{ session: HAS, id: 'g-joined', revision: 2 }])
+
+    // Second (unjoined) session wakes 30s later and resumes
+    await vi.advanceTimersByTimeAsync(APART_MS)
+    expect(woken).toEqual([HAS, OUTSIDE])
+    expect(resumeCalls).toEqual([
+      { session: HAS, id: 'g-joined', revision: 2 },
+      { session: OUTSIDE, id: 'g-outside', revision: 5 },
+    ])
+
+    // clean shutdown (aborted + disposed) keeps goal-pickup.json record intact
+    const sEv = { type: 'turn/start', seq: 1, time: Date.now(), data: { turn: 2 } }
+    h.has.agent.session.events.push(sEv)
+    h.node.ctx.emit('session/event', h.has.agent.session as never, sEv as never)
+    const dEv = { type: 'turn/end', seq: 2, time: Date.now(), data: { turn: 2, reason: { kind: 'aborted', reason: { kind: 'disposed' } } } }
+    h.has.agent.session.events.push(dEv)
+    h.node.ctx.emit('session/event', h.has.agent.session as never, dEv as never)
+    h.unload()
+
+    const persisted = JSON.parse(readFileSync(join(h.home, 'a2a', 'goal-pickup.json'), 'utf8')) as Record<string, { goal: string; resumes?: number[] }>
+    expect(persisted[HAS]?.goal).toBe('g-joined')
+    expect(persisted[OUTSIDE]?.goal).toBe('g-outside')
+    expect(persisted[HAS]?.resumes).toHaveLength(1)
+  })
+
+  it('audits single-word guard reason or load-failed on wake refusal and logs raw host error to plugin.log', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+    onTestFinished(() => { vi.useRealTimers() })
+
+    const EXCLUDED = 'session-eeeeeeee55556666'
+    const BROKEN = 'session-ffffffff66667777'
+    const home = tmpHome()
+    const t0 = Date.now()
+    mkdirSync(join(home, 'a2a'), { recursive: true })
+    writeFileSync(join(home, 'a2a', 'goal-pickup.json'), JSON.stringify({
+      [EXCLUDED]: { goal: 'g-ex', at: t0 - 10_000 },
+      [BROKEN]: { goal: 'g-br', at: t0 - 10_000 },
+    }))
+
+    const h = await host({ home, goalPickupOnRestart: true, wakeExcludeSessions: [EXCLUDED] } as never)
+    h.controller.resolveAgent = vi.fn(async () => ({ error: { message: 'corrupt jsonl at byte 4096' } })) as never
+
+    await vi.advanceTimersByTimeAsync(APART_MS + 1_000)
+
+    const audits = h.audit().filter(r => r.action === 'goal-resume')
+    expect(audits).toHaveLength(2)
+    const exAudit = audits.find(r => r.session === EXCLUDED)
+    const brAudit = audits.find(r => r.session === BROKEN)
+    expect(exAudit).toMatchObject({ goal: 'g-ex', ok: false, why: 'restart', error: 'excluded' })
+    expect(brAudit).toMatchObject({ goal: 'g-br', ok: false, why: 'restart', error: 'load-failed' })
+    const pluginLog = readFileSync(join(home, 'a2a', 'plugin.log'), 'utf8')
+    expect(pluginLog).toContain('excluded')
+    expect(pluginLog).toContain('corrupt jsonl at byte 4096')
+  })
+
+  it('resumes in 1s after a followup or deputy turn completes', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+    onTestFinished(() => { vi.useRealTimers() })
+
+    const h = await host({})
+    const g = { id: 'g-f', revision: 1, objective: 'work', phase: 'active', activation: 'armed', roundsStarted: 1, maxGoalRounds: 10 }
+    ;(h.has.agent.session as unknown as { id: string }).id = HAS
+    const resume = vi.fn()
+    h.node.ctx.provide('goals' as never, { get: (agent: unknown) => agent === h.has.agent ? g : undefined, resume } as never)
+    const tell = (type: string, data: object): void => { const ev = { type, seq: h.has.agent.session.events.length, time: Date.now(), data }; h.has.agent.session.events.push(ev); h.node.ctx.emit('session/event', h.has.agent.session as never, ev as never) }
+
+    tell('turn/start', { turn: 1 })
+    g.activation = 'disarmed'; h.has.agent.status = 'idle'
+    tell('turn/end', { turn: 1, reason: { kind: 'error', error: { code: 'SERVER' } } })
+
+    h.has.agent.status = 'running'
+    tell('turn/start', { turn: 2 })
+    tell('user/message', { content: [{ type: 'text', text: 'job done' }], source: { kind: 'tool-jobs' } })
+    h.has.agent.status = 'idle'
+    tell('turn/end', { turn: 2, reason: { kind: 'completed' } })
+
+    await vi.advanceTimersByTimeAsync(AFTER_TURN_MS)
+    expect(resume).toHaveBeenCalledTimes(1)
+    expect(resume).toHaveBeenCalledWith(h.has.agent, { id: 'g-f', revision: 1 })
+  })
+
+  it('direct owner user/message cancels pickup & drops store, while via/scheduled/deputy still resume', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+    onTestFinished(() => { vi.useRealTimers() })
+
+    const home = tmpHome()
+    const h = await host({ home, goalPickupOnRestart: true } as never)
+    const g = { id: 'g-49', revision: 1, objective: 'work', phase: 'active', activation: 'armed', roundsStarted: 1, maxGoalRounds: 10 }
+    ;(h.has.agent.session as unknown as { id: string }).id = HAS
+    const resume = vi.fn(() => { g.revision += 1; g.activation = 'armed' })
+    h.node.ctx.provide('goals' as never, { get: (agent: unknown) => agent === h.has.agent ? g : undefined, resume } as never)
+    const tell = (type: string, data: object): void => { const ev = { type, seq: h.has.agent.session.events.length, time: Date.now(), data }; h.has.agent.session.events.push(ev); h.node.ctx.emit('session/event', h.has.agent.session as never, ev as never) }
+
+    // Break #1 -> deputy via message -> resumes after turn completes
+    tell('turn/start', { turn: 1 })
+    g.activation = 'disarmed'; h.has.agent.status = 'idle'
+    tell('turn/end', { turn: 1, reason: { kind: 'error', error: { code: 'SERVER' } } })
+
+    h.has.agent.status = 'running'
+    tell('turn/start', { turn: 2 })
+    tell('user/message', { content: [{ type: 'text', text: 'go on' }], source: { kind: 'user', speaker: { via: 'deputy' } } })
+    h.has.agent.status = 'idle'
+    tell('turn/end', { turn: 2, reason: { kind: 'completed' } })
+    await vi.advanceTimersByTimeAsync(AFTER_TURN_MS)
+    expect(resume).toHaveBeenCalledTimes(1)
+
+    // Break #2 -> scheduled user prompt -> resumes after turn completes
+    tell('turn/start', { turn: 3 })
+    g.activation = 'disarmed'; h.has.agent.status = 'idle'
+    tell('turn/end', { turn: 3, reason: { kind: 'error', error: { code: 'SERVER' } } })
+
+    h.has.agent.status = 'running'
+    tell('turn/start', { turn: 4 })
+    tell('user/message', { content: [{ type: 'text', text: 'tick' }], source: { kind: 'user', scheduled: { id: 's1' } } })
+    h.has.agent.status = 'idle'
+    tell('turn/end', { turn: 4, reason: { kind: 'completed' } })
+    await vi.advanceTimersByTimeAsync(AFTER_TURN_MS)
+    expect(resume).toHaveBeenCalledTimes(2)
+
+    // Break #3 -> owner direct user/message -> stops pickup AND deletes store
+    tell('turn/start', { turn: 5 })
+    g.activation = 'disarmed'; h.has.agent.status = 'idle'
+    tell('turn/end', { turn: 5, reason: { kind: 'error', error: { code: 'SERVER' } } })
+    expect(JSON.parse(readFileSync(join(home, 'a2a', 'goal-pickup.json'), 'utf8'))).toHaveProperty(HAS)
+
+    h.has.agent.status = 'running'
+    tell('turn/start', { turn: 6 })
+    tell('user/message', { content: [{ type: 'text', text: 'hold on' }], source: { kind: 'user' } })
+    h.has.agent.status = 'idle'
+    tell('turn/end', { turn: 6, reason: { kind: 'completed' } })
+
+    const row = (await h.call('GET', 'user/sessions')).sessions.find((r: { id: string }) => r.id === HAS)
+    expect(row.goal).not.toHaveProperty('pickup')
+    expect(JSON.parse(readFileSync(join(home, 'a2a', 'goal-pickup.json'), 'utf8'))).not.toHaveProperty(HAS)
+    await vi.advanceTimersByTimeAsync(AFTER[0]! + AFTER_TURN_MS)
+    expect(resume).toHaveBeenCalledTimes(2)
   })
 })
