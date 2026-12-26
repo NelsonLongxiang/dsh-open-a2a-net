@@ -1,11 +1,15 @@
 // @vitest-environment node
 /** Node operations: replace this plugin's own directory from a tarball, keep backups, roll back, restart through the owner. */
 import { execFileSync } from 'node:child_process'
+import { once } from 'node:events'
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { createHash } from 'node:crypto'
 import { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, parse } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { Context } from '@deepseek-ai/cordis'
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { KEEP_BACKUPS, NodeOps, OWN_PACKAGE, ownPackageRoot, tarballListingRefusal } from '../../src/superagent/host/node-ops.ts'
 import { nodeOpsRefusalNext, registerNodeOpsFace } from '../../src/faces/node-ops.ts'
 import { OWNER_DELEGATE_HEADER, OwnerDelegates, issueOwnerDelegate } from '../../src/superagent/host/owner-delegate.ts'
@@ -207,15 +211,16 @@ describe('node operations', () => {
 
 describe('node operations face', () => {
   type Handler = (req: unknown, res: unknown) => void
-  const mount = (restart = vi.fn(async () => ({ ok: true, status: 202, mode: 'helper' }))) => {
+  const mount = (restart = vi.fn(async () => ({ ok: true, status: 202, mode: 'helper' })), host: Record<string, unknown> = {}) => {
     let handler: Handler = () => {}
     const ops = new NodeOps({ root, dir }, clock)
-    registerNodeOpsFace({ register: (row: { handler: Handler }) => { handler = row.handler; return () => {} } } as never, {
+    registerNodeOpsFace({ port: host.port, register: (row: { handler: Handler }) => { handler = row.handler; return () => {} } } as never, {
       ctx: { effect: (fn: () => unknown) => fn(), get: () => ({ browserPeer: { id: 'owner' }, admit: () => ({ rejection: 401 }) }) } as never,
       controlRoute: fn => fn,
       readJsonBody: (req, _res, use) => { use((req as { body: Record<string, unknown> }).body) },
       ops,
       restart,
+      ...host,
     })
     const call = (method: string, body?: Record<string, unknown>, headers: Record<string, string> = {}) => new Promise<{ status: number; body: Record<string, unknown> }>((resolve) => {
       let status = 0
@@ -371,6 +376,30 @@ describe('node operations face', () => {
       }
       expect(version()).toBe('1.0.0'); expect(restart).not.toHaveBeenCalled()
     })
+  })
+
+  // DSH up to 0.2.2 asks nobody; from 0.3.0 on nobody comes to a plugin's route without a decision, nor to one that wants a login without a peer.
+  it.each([['0.2.2', false], ['0.3.0', true]])('the restart comes to the route of the restart plugin, and nothing else does with it: DSH %s', async (_, asks) => {
+    const ctx = new Context(), owner = { id: 'owner' }, came: unknown[] = []
+    ctx.provide('connection', { browserPeer: owner, admit: () => ({ rejection: 401 }) } as never)
+    const on = ctx.on.bind(ctx) as (name: string, decide: () => unknown) => void, bail = ctx.bail.bind(ctx) as (name: string, request: unknown, policy: string) => { kind: string; status?: number; peer?: unknown } | undefined
+    on('webserver/authorize', () => ({ kind: 'deny', status: 401 }))
+    const web = createServer((req, res) => {
+      const decided = asks ? bail('webserver/authorize', { headers: req.headers }, 'required') ?? { kind: 'deny', status: 503 } : { kind: 'allow', peer: owner }
+      const refused = decided.kind === 'deny' ? decided.status! : decided.peer === undefined ? 503 : undefined
+      if (refused !== undefined) { res.writeHead(refused).end('unauthorized'); return }
+      came.push([req.method, req.url, req.headers.origin === `http://127.0.0.1:${String(port)}`, decided.peer === owner])
+      // While it is on its way somebody else asks as well.
+      void (asks ? fetch(req.headers.origin!, { method: 'POST' }).then(other => { came.push(other.status) }) : Promise.resolve()).then(() => { res.writeHead(202, { 'Content-Type': 'application/json' }).end('{"ok":true,"mode":"helper"}') })
+      headers = Object.fromEntries(Object.entries(req.headers).filter(([name]) => name.startsWith('x-')) as [string, string][])
+    })
+    let headers: Record<string, string> = {}
+    web.listen(0, '127.0.0.1'); await once(web, 'listening'); onTestFinished(() => { web.closeAllConnections(); web.close() })
+    const { port } = web.address() as AddressInfo, { call } = mount(undefined, { ctx, port, restart: undefined })
+    expect(await call('POST', { action: 'restart' }, { [OWNER_DELEGATE_HEADER]: delegate() })).toEqual({ status: 200, body: { ok: true, status: 202, mode: 'helper' } })
+    expect(came).toEqual([['POST', '/dsh-simple-restart/api/restart', true, true], ...(asks ? [401] : [])])
+    // What let it in is of no use afterwards.
+    if (asks) expect((await fetch(`http://127.0.0.1:${String(port)}/`, { method: 'POST', headers })).status).toBe(401)
   })
 
   it('a failed install never restarts', async () => {

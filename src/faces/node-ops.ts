@@ -8,6 +8,7 @@
  */
 import type { Context } from '@deepseek-ai/cordis'
 import type WebServer from '@deepseek-ai/dsh-host-webserver'
+import { randomUUID } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { browserOwnerProof } from '../superagent/host/owner-proof.ts'
 import { OWNER_DELEGATE_HEADER } from '../superagent/host/owner-delegate.ts'
@@ -82,22 +83,31 @@ interface NodeOpsFaceDeps {
   readonly restart?: (port: number) => Promise<Record<string, unknown>>
 }
 
+/** Marks the one request {@link loopbackRestart} makes. */
+const OWN_REQUEST = 'x-a2a-own-request'
+
 /**
- * Ask this node's dsh-simple-restart route to restart it, the way a same-origin browser on this machine would.
+ * Ask this node's dsh-simple-restart route to restart it, the way a same-origin browser on this machine would. From 0.3.0 on
+ * DSH lets nobody through to a plugin's route without a login: whoever asks for a restart has shown to be the owner, so this
+ * one request goes through as the owner's.
  * @param port - the port this host serves on.
+ * @param ctx - the plugin's context.
  * @returns the route's answer, with its HTTP status.
  */
-export async function loopbackRestart(port: number): Promise<Record<string, unknown>> {
-  const origin = `http://127.0.0.1:${String(port)}`
+export async function loopbackRestart(port: number, ctx: Context): Promise<Record<string, unknown>> {
+  const origin = `http://127.0.0.1:${String(port)}`, own = randomUUID()
+  const onAuthorize = ctx.on.bind(ctx) as (name: string, decide: (request: { readonly headers: Readonly<Record<string, unknown>> }) => unknown, options: { readonly prepend: true }) => () => unknown
+  const done = onAuthorize('webserver/authorize', request => request.headers[OWN_REQUEST] === own
+    ? { kind: 'allow', peer: (ctx.get('connection') as unknown as { readonly browserPeer?: unknown } | undefined)?.browserPeer } : undefined, { prepend: true })
   try {
-    const res = await fetch(`${origin}/dsh-simple-restart/api/restart`, { method: 'POST', headers: { origin } })
+    const res = await fetch(`${origin}/dsh-simple-restart/api/restart`, { method: 'POST', headers: { origin, [OWN_REQUEST]: own } })
     if (res.status === 404) return { ok: false, status: 404, code: 'restart-unavailable', error: 'this node has no dsh-simple-restart plugin' }
     let body: Record<string, unknown> = {}
     try { body = await res.json() as Record<string, unknown> } catch { /* answered without JSON */ }
     return { ...body, ok: res.status === 202, status: res.status }
   } catch (error) {
     return { ok: false, code: 'restart-unreachable', error: `the restart route did not answer on ${origin}: ${String(error)}` }
-  }
+  } finally { done() }
 }
 
 /**
@@ -106,7 +116,7 @@ export async function loopbackRestart(port: number): Promise<Record<string, unkn
  * @param d - what the face needs.
  */
 export function registerNodeOpsFace(server: WebServer, d: NodeOpsFaceDeps): void {
-  const restart = d.restart ?? loopbackRestart
+  const restart = d.restart ?? ((port: number) => loopbackRestart(port, d.ctx))
   d.ctx.effect(() => registerFace(server, {
     kind: 'exact',
     path: '/__dsh_a2a/node-ops',

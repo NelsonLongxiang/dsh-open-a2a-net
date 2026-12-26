@@ -72,6 +72,15 @@ describe('#936 ordinary CLI declaration display', () => {
       expect(out.seen[1]!.body).toMatchObject({ action: 'install', restart: false, forceDeps: false, declare: 'file' })
     })
   }
+  it('says why the profile does not name what is installed, after an installation and in the status, and nothing when it does', () => {
+    const updated = { updated: false, why: 'the lockfile is not version 9' }, drift = { drift: true, why: ['the lockfile pins 0.8.24, node_modules holds 1.0.1', 'a second reason'] }
+    const says = '\n  [declaration] the lockfile is not version 9\n', differs = '\n  [declaration] the lockfile pins 0.8.24, node_modules holds 1.0.1; a second reason\n'
+    expect(run(['user', 'node', 'install', '<tgz>'], [status, { ...installed, declaration: updated }]).stdout).toContain(says)
+    expect(run(['user', 'node', 'install', '<tgz>', '--restart'], [status, { ...installed, declaration: updated, restart: { ok: false, error: 'synthetic refusal' } }]).stdout).toContain(says)
+    expect(run(['user', 'node', 'install', '<tgz>', '--restart'], [status, { ...installed, declaration: updated, restart: { ok: true } }, { ...status, pid: 8, declaration: drift }]).stdout).toContain(differs)
+    expect(run(['user', 'node', 'status'], [{ ...status, declaration: drift }]).stdout).toContain(differs)
+    for (const declaration of [{ drift: false }, { updated: true }]) expect(run(['user', 'node', 'status'], [{ ...status, declaration }]).stdout).not.toContain('[declaration]')
+  })
   it('old replies with no declaration remain UNKNOWN, never false', () => {
     expect(run(['user', 'node', 'status'], [status]).stdout).toContain('drift=UNKNOWN')
     expect(run(['user', 'node', 'install', '<tgz>'], [status, installed]).stdout).toContain('declaration.updated=UNKNOWN')

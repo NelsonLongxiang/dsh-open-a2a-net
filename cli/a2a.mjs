@@ -1365,6 +1365,8 @@ async function cmdUserNode(words) {
   // #936: preserve false; an older/malformed reply is unknown, never a clean declaration.
   const shownBoolean = value => typeof value === 'boolean' ? String(value) : 'UNKNOWN'
   const installSummary = out => op === 'install' ? `; declaration.updated=${shownBoolean(out.declaration?.updated)}` : ''
+  /** Why the profile does not name what is installed. An installation made anew from it brings the other package back. */
+  const declarationNote = ({ declaration: d }) => { if (d?.updated === false || d?.drift === true) console.log(`  [declaration] ${[d.why].flat().filter(why => typeof why === 'string').join('; ') || 'no reason given'}`) }
   const hostTag = s => {
     const h = s.hostPackage
     if (h === undefined || h === null || typeof h !== 'object') return ''
@@ -1407,12 +1409,13 @@ async function cmdUserNode(words) {
     return undefined
   }
   const finish = async (out, before) => {
-    if (out.restart === undefined && op !== 'restart') { printOut(out, o => console.log(`[node] ${homeKey()}: ${String(o.from)} → ${String(o.to)}${o.backup ? ` (backup ${String(o.backup)})` : ''}${installSummary(o)}; restart to load it`)); return }
+    if (out.restart === undefined && op !== 'restart') { printOut(out, o => { console.log(`[node] ${homeKey()}: ${String(o.from)} → ${String(o.to)}${o.backup ? ` (backup ${String(o.backup)})` : ''}${installSummary(o)}; restart to load it`); declarationNote(o) }); return }
     const answer = op === 'restart' ? out : out.restart
-    if (answer.ok !== true) { if (op !== 'restart') console.log(`[node] ${homeKey()}: ${String(out.from)} → ${String(out.to)} swapped${installSummary(out)}`); die(`[node] restart refused: ${String(answer.error ?? answer.code ?? answer.status)}${nextLine('node', answer)}`) }
+    if (answer.ok !== true) { if (op !== 'restart') { console.log(`[node] ${homeKey()}: ${String(out.from)} → ${String(out.to)} swapped${installSummary(out)}`); declarationNote(out) } die(`[node] restart refused: ${String(answer.error ?? answer.code ?? answer.status)}${nextLine('node', answer)}`) }
     const after = await waitRestarted(before.pid)
     if (after === undefined) die(`[node] ${homeKey()} did not come back within the timeout (old pid ${String(before.pid)})\n[node] next: check the host process logs and run 'a2a-net status --home ${homeKey()}' once it is back up.`)
     console.log(`[node] ${line(homeKey(), after)}${installSummary(out)}`)
+    declarationNote(after)
     const note = hostDriftNote(after)
     if (note !== undefined) console.log(note)
   }
@@ -1424,6 +1427,7 @@ async function cmdUserNode(words) {
         if (has('--json')) { console.log(JSON.stringify({ home: base, ...s })); continue }
         if (s.ok === true) {
           console.log(line(base, s))
+          declarationNote(s)
           const note = hostDriftNote(s)
           if (note !== undefined) console.log(note)
           const logNote = sessionLogNote(s)
