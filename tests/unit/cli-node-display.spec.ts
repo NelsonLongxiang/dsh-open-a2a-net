@@ -2,6 +2,7 @@
 /** #936: execute the real CLI with synthetic replies, never a real node, installer or registry. */
 import { describe, expect, it } from 'vitest'
 import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { writeFileSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -88,6 +89,11 @@ describe('#936 ordinary CLI declaration display', () => {
     expect(out.code).toBe(0)
     expect(JSON.parse(out.stdout)).toEqual(reply)
     expect(out.stdout).not.toContain('declaration.updated=')
+  })
+  it('--from-release names the release to the node in place of sending it the package', () => {
+    const asked = { action: 'install', sha256: createHash('sha256').update('synthetic-display-fixture').digest('hex'), restart: false, forceDeps: false, declare: 'file' }
+    expect(run(['user', 'node', 'install', '<tgz>', '--from-release'], [status, installed]).seen[1]!.body).toStrictEqual({ ...asked, release: '1.0.1' })
+    expect(run(['user', 'node', 'install', '<tgz>'], [status, installed]).seen[1]!.body).toStrictEqual({ ...asked, tgz: Buffer.from('synthetic-display-fixture').toString('base64') })
   })
   it('restart success keeps install result updated=false distinct from later status drift=true', () => {
     const out = run(['user', 'node', 'install', '<tgz>', '--restart'], [status, { ...installed, declaration: { updated: false }, restart: { ok: true } }, { ...status, pid: 8, declaration: { drift: true } }])

@@ -239,7 +239,7 @@ describe('node operations face', () => {
 
   describe('#282 S1: every refusal carries one next step', () => {
     const KNOWN = ['method', 'input-install', 'input-declare', 'input-rollback', 'input-action', 'owner-proof', 'owner-delegate', 'owner-delegate-scope',
-      'owner-auth-unavailable', 'on-behalf-of', 'not-installed', 'busy', 'tarball', 'deps-changed', 'no-backup', 'restart-unavailable', 'restart-unreachable', 'failed']
+      'owner-auth-unavailable', 'on-behalf-of', 'not-installed', 'busy', 'tarball', 'fetch', 'deps-changed', 'no-backup', 'restart-unavailable', 'restart-unreachable', 'failed']
     const safe = (next: unknown) => { expect(typeof next).toBe('string'); expect(String(next).length).toBeGreaterThan(10); expect(String(next)).not.toMatch(/dshod_|\/Users\/|C:\\|SECRET/i) }
     it('the mapper gives a distinct step for every code it names, and a safe fallback', () => {
       const fallback = nodeOpsRefusalNext('some-future-code')
@@ -263,6 +263,12 @@ describe('node operations face', () => {
       const tgz = tarball(pkg('1.1.0'))
       for (const [body, key] of [
         [{ action: 'install', tgz: tgz.toString('base64'), sha256: 'nothex' }, 'input-install'],
+        [{ action: 'install', sha256: sha(tgz) }, 'input-install'],
+        [{ action: 'install', release: '../1.1.0', sha256: sha(tgz) }, 'input-install'],
+        [{ action: 'install', release: '1.1.0', tgz: tgz.toString('base64'), sha256: sha(tgz) }, 'input-install'],
+        [{ action: 'install', release: 'the last one', tgz: tgz.toString('base64'), sha256: sha(tgz) }, 'input-install'],
+        [{ action: 'install', release: 7, sha256: sha(tgz) }, 'input-install'],
+        [{ action: 'install', release: '1.1.0', tgz: 7, sha256: sha(tgz) }, 'input-install'],
         [{ action: 'install', tgz: tgz.toString('base64'), sha256: sha(tgz), declare: 'git' }, 'input-declare'],
         [{ action: 'rollback', id: 7 }, 'input-rollback'],
         [{ action: 'reboot' }, 'input-action'],
@@ -323,6 +329,48 @@ describe('node operations face', () => {
     expect(restart).toHaveBeenCalledWith(3080)
     const log = readFileSync(join(dir, 'log.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l) as Record<string, unknown>)
     expect(log.map(l => l.op)).toEqual(['install', 'restart'])
+  })
+
+  describe('the package of a release, which the node fetches', () => {
+    afterEach(() => { vi.unstubAllGlobals() })
+    it('is installed like one that was sent, when it is the one the caller knows', async () => {
+      const { call, restart } = mount(), h = { [OWNER_DELEGATE_HEADER]: delegate() }, tgz = tarball(pkg('1.1.0-rc.1'))
+      writeFileSync(join(base, 'profile', 'package.json'), JSON.stringify({ dependencies: { [OWN_PACKAGE]: '1.0.0' } }))
+      const asked = vi.fn(async (_url: string, _init: { signal: AbortSignal }) => new Response(new Uint8Array(tgz))), limit = vi.spyOn(AbortSignal, 'timeout'); vi.stubGlobal('fetch', asked)
+      expect(await call('POST', { action: 'install', release: '1.1.0-rc.1', sha256: 'b'.repeat(64), restart: true }, h)).toMatchObject({ status: 200, body: { ok: false, code: 'sha256' } })
+      expect(version()).toBe('1.0.0'); expect(restart).not.toHaveBeenCalled()
+      expect(await call('POST', { action: 'install', release: '1.1.0-rc.1', sha256: sha(tgz), restart: true, declare: 'npm' }, h)).toMatchObject({ status: 200, body: { ok: true, from: '1.0.0', to: '1.1.0-rc.1', declaration: { updated: true, spec: '1.1.0-rc.1' }, restart: { ok: true } } })
+      expect(version()).toBe('1.1.0-rc.1'); expect(restart).toHaveBeenCalledTimes(1)
+      const from = 'https://github.com/NelsonLongxiang/dsh-open-a2a-net/releases/download/v1.1.0-rc.1/nelsonlongxiang-dsh-open-a2a-net-1.1.0-rc.1.tgz'
+      expect(asked.mock.calls).toEqual([[from, { signal: limit.mock.results[0]!.value }], [from, { signal: limit.mock.results[1]!.value }]])
+      // Whoever asked waits five minutes for the answer.
+      expect(limit.mock.calls.map(([ms]) => ms < 300_000)).toEqual([true, true]); limit.mockRestore()
+    })
+    it('keeps every other operation out from the moment it is fetched', async () => {
+      const { call } = mount(), h = { [OWNER_DELEGATE_HEADER]: delegate() }, tgz = tarball(pkg('1.1.0')), other = tarball(pkg('1.2.0')), busy = { body: { ok: false, code: 'busy', next: nodeOpsRefusalNext('busy') } }; let come = (): void => {}
+      const asked = vi.fn(async () => { await new Promise<void>(open => { come = open }); return new Response(new Uint8Array(tgz)) }); vi.stubGlobal('fetch', asked)
+      const first = call('POST', { action: 'install', release: '1.1.0', sha256: sha(tgz) }, h); await vi.waitFor(() => { expect(asked).toHaveBeenCalledTimes(1) })
+      for (const other_ of [{ action: 'install', release: '1.1.0', sha256: sha(tgz) }, { action: 'install', tgz: other.toString('base64'), sha256: sha(other) }, { action: 'rollback' }]) expect(await call('POST', other_, h), other_.action).toMatchObject(busy)
+      expect((await call('GET')).body).toMatchObject({ busy: true, version: '1.0.0' }); come(); expect(await first).toMatchObject({ body: { ok: true, to: '1.1.0' } }); expect(asked).toHaveBeenCalledTimes(1)
+      // It is over, also when nothing came.
+      asked.mockRejectedValueOnce(new Error('cut off')); expect(await call('POST', { action: 'install', release: '1.2.0', sha256: sha(other) }, h)).toMatchObject({ body: { code: 'fetch' } }); expect((await call('GET')).body).toMatchObject({ busy: false })
+      expect(await call('POST', { action: 'install', tgz: other.toString('base64'), sha256: sha(other) }, h)).toMatchObject({ body: { ok: true, from: '1.1.0', to: '1.2.0' } })
+    })
+    it('is held against the dependencies it runs with, unless the caller says otherwise', async () => {
+      const { call } = mount(), h = { [OWNER_DELEGATE_HEADER]: delegate() }, tgz = tarball(pkg('1.1.0', { left: '^2.0.0' })); vi.stubGlobal('fetch', async () => new Response(new Uint8Array(tgz)))
+      const install = async (more = {}): Promise<unknown> => (await call('POST', { action: 'install', release: '1.1.0', sha256: sha(tgz), ...more }, h)).body
+      expect(await install()).toMatchObject({ ok: false, code: 'deps-changed' }); expect(await install({ forceDeps: true })).toMatchObject({ ok: true, to: '1.1.0' })
+    })
+    it('changes nothing when it cannot be had, and says why, in its log too', async () => {
+      const { call, restart } = mount(), h = { [OWNER_DELEGATE_HEADER]: delegate() }, asked = vi.fn(); vi.stubGlobal('fetch', asked)
+      asked.mockResolvedValueOnce(new Response('Not Found', { status: 404 })).mockRejectedValueOnce(Object.assign(new TypeError('fetch failed'), { cause: { code: 'ENOTFOUND' } })).mockRejectedValueOnce(new Error('it took too long'))
+      for (const why of ['HTTP 404', 'ENOTFOUND', 'it took too long']) {
+        const error = `release 1.1.0 could not be fetched from github.com: ${why}`
+        expect(await call('POST', { action: 'install', release: '1.1.0', sha256: 'b'.repeat(64), restart: true }, h)).toStrictEqual({ status: 200, body: { ok: false, code: 'fetch', error, next: nodeOpsRefusalNext('fetch') } })
+        expect(JSON.parse(readFileSync(join(dir, 'log.jsonl'), 'utf8').trim().split('\n').at(-1)!)).toMatchObject({ op: 'install', who: 'delegate', ok: false, code: 'fetch', error })
+      }
+      expect(version()).toBe('1.0.0'); expect(restart).not.toHaveBeenCalled()
+    })
   })
 
   it('a failed install never restarts', async () => {

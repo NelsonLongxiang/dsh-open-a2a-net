@@ -65,7 +65,7 @@ user:     user issue [--name N] [--days D] [--dsh-home DIR] · user import --tok
           · user score <number> <1-5|skip> "<reason>" [--feedback TEXT] [--team ID]
           · user teams · user state --team ID [--only SECTIONS] [--open-only] [--summary] [--summary-max N] · user watch --team ID [--focus REGEX] [--interval 60] [--max-retries 3] [--json] · user decisions · user decide <card id> (--approve | --option TEXT|o2|2 [--note T] [--file PATH] [--file-ref REF] | --withdraw --reason TEXT [--question-version QV | --confirm-current]) · user withdraw <card id> --reason TEXT [--team ID] [--question-version QV | --confirm-current]
           · user canvas label <name> (<label…> | --clear) · user request --team ID <text…> · user request status --team ID <trigger id> · user request status --team ID --ticket ID <input id> · user sessions [--team T] · user report [--interval SECONDS] [--name TEXT] · user member accept on|off <session id> · user session read <id> [--before N] [--limit N] [--chars N] · user session state <id> · user session prompt <id> (--steer|--queue|--wake) [--request-id R] -- <text…> · user session stop <id> [--request-id R] · user session release arm <id> (--steer|--queue|--wake) --when idle:N|at:ISO [--expires-hours H] [--request-id R] -- <text…> · user session release withdraw <release id> · user session release list [<id>] · user answer --team ID <ticket id> [<text…>] [--option O] [--file PATH] [--file-ref REF] · user ticket priority --team ID <ticket id> [--level priority|normal] [--member SEAT|--clear-member] --reason TEXT [--approval REF] · user ticket stop --team ID <ticket id> --reason TEXT · user ticket release-slot --team ID <ticket id> --operation-id ID --assignment ID --run RUN --pr REF --head SHA --base SHA --tree SHA --verdict PASS|FAIL|MERGED --cleanup --reason TEXT [--approval REF] · user ticket supersede --team ID <old ticket id> --replacement <ticket id> --operation-id ID --run RUN --shared-ref REF --reason TEXT [--approval REF] [--member SEAT] [--level priority|normal] · user ticket unbind-blocked --team ID <ticket id> [--note TEXT] [--approval REF] · user ticket end-stale-assignment --team ID <ticket id> --operation-id ID --run RUN --reason TEXT [--ended-reason stale|superseded] [--force] [--approval REF] · user api <GET|POST> <path> [--data JSON|@file]
-          · user node status [--all] · user node install <tgz> [--restart] [--force-deps] · user node rollback [backup id] [--restart] · user node restart
+          · user node status [--all] · user node install <tgz> [--from-release] [--restart] [--force-deps] · user node rollback [backup id] [--restart] · user node restart
           · user builder inventory [--all] · list [--all] · plan · request · thread · answer · show · review · withdraw   (the team builders)
           · user window [--all] [--expect <file>] [--json]   (read-only evidence pack for closing the OriginClaim unbound window, #64)
           (the control API's user scope: acts as the owner on --home, with the owner delegate saved for that home)
@@ -140,7 +140,7 @@ admission: admission <caller> [--local] [--json]   how <caller> would be admitte
 // piSeat: docs/design/superagent-pi-platform.md P1 — this identity is a Pi seat (it may join a superagent team as a member).
 const DECLARABLE = ['progressReceipts', 'teamRoster', 'directedSeats', 'reworkReturns', 'piSeat']
 const VALUE_FLAGS = new Set(['--harness', '--scope', '--expect', '--peer', '--when', '--expires-hours', '--only', '--summary-max', '--feedback', '--poll-ms', '--declare', '--note', '--out', '--home', '--key', '--uuid', '--root', '--timeout', '--interval', '--max-retries', '--focus', '--context', '--task', '--after', '--limit', '--before', '--chars', '--request-id', '--reason', '--to', '--outcome', '--by', '--by-name', '--by-team', '--by-role', '--by-seat-id', '--artifacts', '--question-id', '--question-version', '--qv', '--options', '--default', '--progress', '--state', '--ahead', '--tickets', '--ticket', '--question', '--answers', '--pull-request', '--trigger', '--text', '--dir', '--recommended', '--level', '--member', '--approval', '--event', '--run', '--name', '--days', '--dsh-home', '--team', '--option', '--file', '--file-ref', '--data', '--token-file', '--port', '--builder', '--scene', '--plan', '--operation-id', '--assignment', '--pr', '--head', '--base', '--tree', '--verdict', '--replacement', '--shared-ref', '--ended-reason', '--delegate', '--warn-minutes', '--check-team'])
-const SWITCHES = new Set(['--open-only', '--summary', '--json', '--wake', '--force', '--help', '-h', '--new', '--peek', '--wait', '--hook', '--renew', '--sync', '--check', '--standby', '--require-standby', '--attention', '--acknowledged', '--owes', '--local', '--exit-class', '--pi-seat', '--transient', '--approve', '--withdraw', '--confirm-current', '--restart', '--all', '--force-deps', '--steer', '--queue', '--clear', '--clear-member', '--cleanup', '--readiness', '--done'])
+const SWITCHES = new Set(['--open-only', '--summary', '--json', '--wake', '--force', '--help', '-h', '--new', '--peek', '--wait', '--hook', '--renew', '--sync', '--check', '--standby', '--require-standby', '--attention', '--acknowledged', '--owes', '--local', '--exit-class', '--pi-seat', '--transient', '--approve', '--withdraw', '--confirm-current', '--restart', '--all', '--force-deps', '--from-release', '--steer', '--queue', '--clear', '--clear-member', '--cleanup', '--readiness', '--done'])
 
 
 /** A hook must never break the session it runs in: in --hook mode every failure is silent. */
@@ -1438,18 +1438,23 @@ async function cmdUserNode(words) {
   const before = await userCall('GET', PATH)
   if (before.ok !== true) die(`[node] ${homeKey()} has no node operations: ${String(before.error ?? 'older plugin')}${nextLine('node', before)}`)
   if (op === 'install') {
-    if (arg === undefined) usage('usage: a2a user node install <package.tgz> [--restart] [--force-deps]')
+    if (arg === undefined) usage('usage: a2a user node install <package.tgz> [--from-release] [--restart] [--force-deps]')
     const tgz = readFileSync(arg)
     const sha256 = createHash('sha256').update(tgz).digest('hex')
     const declare = npmDeclaration(arg, tgz)
-    console.error(`[node] ${homeKey()}: installing ${basename(arg)} sha256 ${sha256} over ${String(before.version)}; the profile will declare it ${declare === 'npm' ? 'by its npm version' : 'as file: the kept tarball'}`)
-    await finish(await userCall('POST', PATH, { action: 'install', sha256, tgz: tgz.toString('base64'), restart: has('--restart'), forceDeps: has('--force-deps'), declare }), before)
+    // The whole request has to be in at the node within five minutes. The node can fetch the same file from GitHub instead.
+    const file = has('--from-release') ? { release: String(manifestOf(arg).version) } : { tgz: tgz.toString('base64') }
+    console.error(`[node] ${homeKey()}: installing ${basename(arg)}${file.release === undefined ? '' : ', which the node fetches from its release,'} sha256 ${sha256} over ${String(before.version)}; the profile will declare it ${declare === 'npm' ? 'by its npm version' : 'as file: the kept tarball'}`)
+    await finish(await userCall('POST', PATH, { action: 'install', sha256, ...file, restart: has('--restart'), forceDeps: has('--force-deps'), declare }), before)
     return
   }
   if (op === 'rollback') { await finish(await userCall('POST', PATH, { action: 'rollback', ...(arg !== undefined ? { id: arg } : {}), restart: has('--restart') }), before); return }
   if (op === 'restart') { await finish(await userCall('POST', PATH, { action: 'restart' }), before); return }
-  usage('usage: a2a user node status [--all] · node install <tgz> [--restart] [--force-deps] · node rollback [backup id] [--restart] · node restart')
+  usage('usage: a2a user node status [--all] · node install <tgz> [--from-release] [--restart] [--force-deps] · node rollback [backup id] [--restart] · node restart')
 }
+
+/** The package.json inside a tarball. */
+const manifestOf = path => JSON.parse(execFileSync('tar', ['-xzOf', path, 'package/package.json'], { encoding: 'utf8', timeout: 30_000, stdio: ['ignore', 'pipe', 'ignore'] }))
 
 /**
  * #936: how the node's profile should declare a tarball being installed: `npm` when it is byte for byte the registry's
@@ -1458,7 +1463,7 @@ async function cmdUserNode(words) {
  */
 function npmDeclaration(path, tgz) {
   try {
-    const manifest = JSON.parse(execFileSync('tar', ['-xzOf', path, 'package/package.json'], { encoding: 'utf8', timeout: 30_000, stdio: ['ignore', 'pipe', 'ignore'] }))
+    const manifest = manifestOf(path)
     if (manifest.name !== '@nelsonlongxiang/dsh-open-a2a-net' || typeof manifest.version !== 'string' || !/^[0-9A-Za-z][0-9A-Za-z._+-]{0,63}$/.test(manifest.version)) return 'file'
     const published = execFileSync('npm', ['view', `${manifest.name}@${manifest.version}`, 'dist.integrity'], { encoding: 'utf8', timeout: 30_000, stdio: ['ignore', 'pipe', 'ignore'] }).trim()
     return published === `sha512-${createHash('sha512').update(tgz).digest('base64')}` ? 'npm' : 'file'

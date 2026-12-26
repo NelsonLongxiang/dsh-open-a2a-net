@@ -13,14 +13,8 @@ function fakeContext(nodes = true) {
   const injectSlot = vi.fn((_name: string, build: () => () => void) => build())
   const rightTabs = vi.fn(() => () => {})
   const effect = vi.fn((run: () => () => void) => run())
-  const lateInject = vi.fn((_services: string[], run: (scope: unknown) => void) => {
-    run({
-      sidebarRightTabs: { register: rightTabs },
-      slots: { inject: injectSlot, register },
-      locale: { bind: () => (key: string) => key },
-      effect,
-    })
-  })
+  const services: Record<string, unknown> = { sidebarRightTabs: { register: rightTabs }, slots: { inject: injectSlot, register }, locale: { bind: () => (key: string) => key } }
+  const lateInject = vi.fn((names: string[], run: (scope: unknown) => void) => { if (names.every(name => name in services)) run({ ...services, effect }) })
   const localeRegister = vi.fn()
   const ctx = {
     locale: { register: localeRegister },
@@ -53,6 +47,7 @@ describe('browser entry apply()', () => {
     expect(options).toMatchObject({ name: 'sidebar.footer.action', id: 'a2a', order: 10, locale: 'a2aNet' })
     options.inject().openSession(SESSION_ID)
     expect(f.open).toHaveBeenCalledWith(SESSION_ID)
+    expect(f.lateInject).toHaveBeenCalledWith(['uiWorkspace', 'sessions', 'workspaces', 'slots', 'locale'], expect.any(Function))
   })
 
   it('registers both right-bar tab types and bodies through the late sidebarRightTabs service', async () => {

@@ -14,6 +14,7 @@ import type {} from '@deepseek-ai/dsh-client-locale/client'
 // Type-only: pulls ui-sidebar's SlotMap merge so PropsRuntime<
 // 'sidebar.footer.action'> resolves (the owner props the shell injects).
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar/client'
+import { registerSessionLink } from './session-link.tsx'
 import { registerTeamRequest } from './team-request.ts'
 import type { SessionIdOf } from '@deepseek-ai/dsh-client-ui-slots'
 import { A2aControl, type A2aControlInjected } from './A2aControl.tsx'
@@ -87,6 +88,7 @@ function sayOpenInPage(sessions: A2aBrowserServices['sessions']): () => void {
 export function apply(ctx: Context): void {
   ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'a2a-net: dictionaries')
   registerTeamRequest(ctx, NS)
+  registerSessionLink(ctx, NS)
 
   // The network control renders only on a host that serves the session-node
   // state route (a2a host half + session nodes composed); the probe keeps

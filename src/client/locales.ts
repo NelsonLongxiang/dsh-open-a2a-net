@@ -14,6 +14,8 @@ export type A2aNetKey =
   | 'a2a.jump'
   | 'a2a.stageTitle'
   | 'a2a.stageWorkbench'
+  | 'link.archived'
+  | 'link.missing'
   | 'team.addFiles'
   | 'team.removeFile'
   | 'team.fileTooBig'
@@ -259,6 +261,8 @@ export const zh: Record<A2aNetKey, string> = {
   'a2a.jump': '点击跳转到该会话',
   'a2a.stageTitle': 'A2A 工作台（目录 · 台账 · 活动 · 规划）',
   'a2a.stageWorkbench': '打开工作台',
+  'link.archived': '这个会话已归档：在会话列表里筛选已归档会话，可以找到它',
+  'link.missing': '这台宿主上没有这个会话',
 }
 
 /** English dictionary. */
@@ -390,4 +394,6 @@ export const en: Record<A2aNetKey, string> = {
   'a2a.jump': 'Click to open this session',
   'a2a.stageTitle': 'A2A workbench (directory · ledger · activity · plan)',
   'a2a.stageWorkbench': 'Open workbench',
+  'link.archived': 'This session is archived: filter the list of sessions for archived ones to find it',
+  'link.missing': 'There is no such session on this host',
 }
