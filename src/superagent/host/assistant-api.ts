@@ -56,6 +56,7 @@ export const ASSISTANT_API_NEVER_GET_ROUTES = [
   '/__dsh_a2a/superagent/peer-channels',
   '/__dsh_a2a/user/session/stop',
   '/__dsh_a2a/user/session/release',
+  '/__dsh_a2a/user/session/answer',
   '/__dsh_a2a/user/session/state',
   '/__dsh_a2a/user/session/model',
   '/__dsh_a2a/state',

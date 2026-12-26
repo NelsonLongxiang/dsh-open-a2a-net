@@ -98,14 +98,14 @@ describe('what a program may do, and taking that back', () => {
     expect(actions.length).toBeGreaterThan(15); expect(actions.filter(action => !(action in MAY))).toEqual([]); expect(new Set(Object.values(MAY)).size).toBe(Object.keys(MAY).length)
     const h = beside([given('aaaa1111', { scope: ['session.list', 'session.owner-voice', 'later.on'] }), given('bbbb2222', { scope: ['session.owner-voice'] }), given('cccc3333', { scope: [] }), given('dddd4444', { scope: undefined }), given('eeee5555', { createdAt: undefined }), given('ffff6666', { createdAt: 'then', expiresAt: undefined }), given('abab7777', { scope: ['session.prompt', 'session.owner-voice'] }), given('caca8888', { scope: ['session.prompt'] })])
     h.host.pairings = [row({ scope: ['session.read', 'session.owner-voice'], expiresAt: new Date(2026, 11, 25, 12, 9).toISOString() }), row({ id: 'pair-2', scope: undefined }), row({ id: 'pair-3', scope: ['session.owner-voice', 'session.prompt', 'session.stop'] })]; await h.banner.refresh()
-    expect(h.shows('pair-1').slice(2, 5)).toEqual(['有效 7 天的凭据 · 请求在 12:09 前有效', '它发的话，算你本人说的', '它要能：看会话的记录']); expect(h.shows('pair-2')[3]).toBe('它要能：没有限定，大多数事都能替你做；这台设了控制密钥的话，它还要带上密钥')
-    expect(h.shows('aaaa1111')).toEqual(['program aaaa1111 aaaa1111', '签发 2026-12-01 · 到期 2027-01-09', '它发的话，算你本人说的', '能：看会话名单 · later.on', '吊销'])
-    expect(h.shows('bbbb2222').slice(2, -1)).toEqual(['它发的话，算你本人说的']); expect(h.shows('cccc3333').slice(2, -1)).toEqual(['能：什么也不能做']); expect(h.shows('dddd4444')[2]).toMatch(/^能：没有限定/)
+    expect(h.shows('pair-1').slice(2, 5)).toEqual(['有效 7 天的凭据 · 请求在 12:09 前有效', '它发的话、它答的提问，都算你本人的', '它要能：看会话的记录']); expect(h.shows('pair-2')[3]).toBe('它要能：没有限定，大多数事都能替你做；这台设了控制密钥的话，它还要带上密钥')
+    expect(h.shows('aaaa1111')).toEqual(['program aaaa1111 aaaa1111', '签发 2026-12-01 · 到期 2027-01-09', '它发的话、它答的提问，都算你本人的', '能：看会话名单 · later.on', '吊销'])
+    expect(h.shows('bbbb2222').slice(2, -1)).toEqual(['它发的话、它答的提问，都算你本人的']); expect(h.shows('cccc3333').slice(2, -1)).toEqual(['能：什么也不能做']); expect(h.shows('dddd4444')[2]).toMatch(/^能：没有限定/)
     expect(h.shows('eeee5555')).toEqual(['program eeee5555 eeee5555', '到期 2027-01-09', '能：看会话名单', '吊销']); expect(h.shows('ffff6666')).toEqual(['program ffff6666 ffff6666', '能：看会话名单', '吊销'])
-    for (const id of ['pair-1', 'aaaa1111']) expect(h.at(id).querySelector('.wb-sa-own-voice')!.textContent, id).toBe('它发的话，算你本人说的')
+    for (const id of ['pair-1', 'aaaa1111']) expect(h.at(id).querySelector('.wb-sa-own-voice')!.textContent, id).toBe('它发的话、它答的提问，都算你本人的')
     expect(h.shows('caca8888').slice(2, -1)).toEqual(['能：给会话发话，算代办的，不算你本人说的'])
     // It may speak both ways: neither of the two lines says that the other is not so.
-    expect(h.shows('pair-3').slice(3, 5)).toEqual(['它发的话，算你本人说的', '它要能：也能以代办的名义发话 · 停下会话正在做的这一轮']); expect(h.shows('abab7777').slice(2, -1)).toEqual(['它发的话，算你本人说的', '能：也能以代办的名义发话'])
+    expect(h.shows('pair-3').slice(3, 5)).toEqual(['它发的话、它答的提问，都算你本人的', '它要能：也能以代办的名义发话 · 停下会话正在做的这一轮']); expect(h.shows('abab7777').slice(2, -1)).toEqual(['它发的话、它答的提问，都算你本人的', '能：也能以代办的名义发话'])
   })
 
   it('counts those in force, and has the others after them without a button', async () => {

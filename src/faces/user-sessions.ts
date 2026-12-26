@@ -24,6 +24,8 @@ import { chooseModel, choiceIn, hostModels, modelNow, ownerModels, type HostMode
 import type { OwnerDelegates } from '../superagent/host/owner-delegate.ts'
 import { isTranscriptBufferCapError, TRANSCRIPT_DEFAULT_LIMIT, TRANSCRIPT_ENTRY_TEXT_CAP, TRANSCRIPT_MAX_LIMIT, TRANSCRIPT_PAGE_CHARS_MAX } from '../session-transcript.ts'
 import { atWork, listUserSessions, newOwnerAuditRequestId, standsNow, OWNER_PROMPT_BODY_MAX_BYTES, OWNER_REQUEST_ID, OWNER_REQUEST_ID_HEADER, PromptIdempotency, ownerSeat, ownerLiveSeat, ownerSeatState, goalCommand, prepareOwnerPrompt, type HostCommands, type PromptAgent, type SeatRole, type UserRefusal } from '../user-sessions.ts'
+import type { Answered } from '../owner-asks.ts'
+import { answerOwnerAsk } from '../user-session-answer.ts'
 import { registerFace } from './route-policy.ts'
 import { readMachineReport, REPORT_BODY_MAX_BYTES, REPORTED_ID_SHAPE, reporterOf, SAID_MAX, type MachineReports, type OwnerMatter } from '../machine-reports.ts'
 import type { Machine } from '../machine.ts'
@@ -46,6 +48,8 @@ export interface UserSessionFaceDeps {
   readonly heardAt?: (id: string) => number | undefined
   /** What a loaded session asks of a person and nobody has answered yet. */
   readonly asked?: (id: string) => readonly OwnerMatter[]
+  /** Answer an open question waiting on a loaded session (`POST /__dsh_a2a/user/session/answer`). */
+  readonly answerAsk?: (id: string, key: string, answers: readonly Answered[]) => boolean
   readonly joinedSessions: { has(id: string): boolean; list(): readonly string[] }
   readonly archived: (id: string) => boolean
   readonly sessionLogRoots: () => readonly string[]
@@ -252,6 +256,10 @@ export function userSessionRefusalNext(code: string, why?: unknown): string {
       return 'for a folder ask GET /__dsh_a2a/user/session/files?id=<id>&path=<folder>, which lists its names'
     case 'range':
       return 'ask for one part within the size of the file, which is in bytes'
+    case 'answers':
+      return 'send answers matching every question id of the waiting ask, with selected option labels from its options and optional custom text'
+    case 'gone':
+      return 'check GET /__dsh_a2a/user/sessions for what this session is asking now'
     default:
       return 'inspect the error above and retry with valid user-session parameters'
   }
@@ -482,7 +490,7 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
         ...hostDeps,
         accepting: id => d.memberAccept?.get(id),
         ids: () => ids,
-        said: id => words.get(id)?.said, failed: id => words.get(id)?.failed, asked: id => d.asked?.(id) ?? [],
+        said: id => words.get(id)?.said, failed: id => words.get(id)?.failed, unanswered: id => words.get(id)?.unanswered, asked: id => d.asked?.(id) ?? [],
         machine,
         name: id => { const agent = d.liveSessions.get(id); return agent === undefined ? d.asleepRow?.(id)?.name ?? id : d.nameOf(agent) },
         team: id => { const agent = d.liveSessions.get(id); return agent === undefined ? d.asleepRow?.(id)?.team ?? null : d.teamOf(agent) },
@@ -495,7 +503,7 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
       if (!proof.commit({ action: 'sessions', ...(team !== undefined ? { target: team } : {}) })) { auditRefused(res); return }
       // What a session said and what it asks of its owner is for whoever may read it. Who may only list sees which there are and how they stand.
       const reads = proof.scope?.includes('session.read') !== false
-      sendJson(res, 200, { ok: true, ...(machine === undefined ? {} : { machine }), count: listed.sessions.length, truncated: listed.truncated, sessions: reads ? listed.sessions : listed.sessions.map(({ said, waiting, ...row }) => row) })
+      sendJson(res, 200, { ok: true, ...(machine === undefined ? {} : { machine }), count: listed.sessions.length, truncated: listed.truncated, sessions: reads ? listed.sessions : listed.sessions.map(({ said, waiting, unanswered, ...row }) => row) })
     }),
   }), 'a2a: user sessions route')
 
@@ -788,6 +796,23 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
     if (asked.clientRequestId !== undefined) begun.register(asked.clientRequestId, use, response)
     return { status: 202, response }
   }
+
+  const answered = new PromptIdempotency()
+  d.ctx.effect(() => registerFace(webServer, {
+    kind: 'exact', path: '/__dsh_a2a/user/session/answer',
+    handler: d.controlRoute((req, res) => {
+      if (req.method !== 'POST') { sendJson(res, 405, { ok: false, code: 'method', error: 'POST only' }); return }
+      const proof = prove(req, res); if (proof === undefined) return
+      const read = unlessRead(req, res, proof, 'answer')
+      d.readJsonBody(req, res, body => {
+        read()
+        const { id, key, answers: given, speaker, request_id } = body as Record<string, unknown>, asked = resolveRequestIdForAction(request_id, req.headers[OWNER_REQUEST_ID_HEADER])
+        let begun = false
+        const done = !asked.ok ? NO_REQUEST_ID : answerOwnerAsk({ ...hostDeps, asked: sid => d.asked?.(sid) ?? [], deliver: (sid, k, list) => d.answerAsk?.(sid, k, list) }, answered, { id, key, answers: given, speaker, requestId: asked.clientRequestId, auditRequestId: asked.auditRequestId, delegate: proof.delegate ?? { id: null, name: 'browser-owner' }, scope: proof.scope, onBehalfOf: proof.onBehalfOf }, fields => { begun = true; return proof.commit(fields) })
+        answer(res, proof, 'answer', id, done, asked.auditRequestId, begun)
+      }, OWNER_PROMPT_BODY_MAX_BYTES)
+    }),
+  }), 'a2a: user session answer route')
 
   d.ctx.effect(() => registerFace(webServer, {
     kind: 'exact',

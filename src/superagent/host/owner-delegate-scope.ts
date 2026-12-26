@@ -6,7 +6,7 @@ export type OwnerAction = typeof ACTIONS[number]
 // #903 (decision 903-1a): the team builder has four separate actions. 'builder.read' opens its read views (inventory, builders,
 // thread, blueprint), 'builder.request' its request and answer posts, 'builder.review' a blueprint review and 'builder.withdraw'
 // a withdrawal. None implies another, and an unscoped legacy delegate keeps its authority.
-// 'session.owner-voice' lets a delegate bring the owner's own words, for a page the owner signs in to. It is never inherited: neither
+// 'session.owner-voice' lets a delegate bring the owner's own words and answer a session's questions for the owner, for a page the owner signs in to. It is never inherited: neither
 // 'session.prompt' nor an unscoped delegate brings it. It opens the prompt's door as well, and the prompt then looks whose words come.
 // 'lesson.read' (#951 S6) has no route here: dsh-prompt-templates serves /lessons/summary and asks the host's
 // a2aOwnerDelegate service (owner-delegate-verifier.ts) to verify the delegate for that one action and seat.
@@ -20,6 +20,7 @@ const routes = new Map<string, OwnerAction>([
   ['GET /__dsh_a2a/user/session/files', 'session.files'],
   ['GET /__dsh_a2a/user/session/file', 'session.files'],
   ['POST /__dsh_a2a/user/session/prompt', 'session.prompt'],
+  ['POST /__dsh_a2a/user/session/answer', 'session.owner-voice'],
   ['POST /__dsh_a2a/user/session/stop', 'session.stop'],
   ['GET /__dsh_a2a/user/session/queue', 'session.queue'],
   ['POST /__dsh_a2a/user/session/queue', 'session.queue'],
@@ -56,7 +57,7 @@ const PROMPT_ACTIONS: readonly OwnerAction[] = ['session.prompt', 'session.owner
 export function ownerRouteActions(req: Partial<Pick<IncomingMessage, 'method' | 'url'>>): readonly OwnerAction[] {
   if (req.method === 'POST' && req.url?.split('?')[0] === '/__dsh_a2a/superagent/builder') return BUILDER_POST_ACTIONS
   const action = ownerRouteAction(req)
-  return action === undefined ? [] : action === 'session.prompt' ? PROMPT_ACTIONS : [action]
+  return action === undefined ? [] : action === 'session.prompt' || action === 'session.owner-voice' ? PROMPT_ACTIONS : [action]
 }
 
 /** The action a builder POST body asks for; undefined for an action the face does not serve (it answers 400). */

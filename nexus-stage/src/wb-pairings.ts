@@ -35,7 +35,7 @@ export const MAY: Readonly<Record<string, string>> = {
   'session.read': '看会话的记录',
   'session.files': '看会话文件夹里的文件',
   'session.prompt': '给会话发话，算代办的，不算你本人说的',
-  'session.owner-voice': '它发的话，算你本人说的',
+  'session.owner-voice': '它发的话、它答的提问，都算你本人的',
   'session.stop': '停下会话正在做的这一轮',
   'session.queue': '看和撤回会话排着的话',
   'session.reset': '把会话原地清空',

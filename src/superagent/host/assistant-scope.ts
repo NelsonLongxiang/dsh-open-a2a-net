@@ -33,7 +33,7 @@ export const ASSISTANT_API_WRITE_ROUTES: readonly string[] = []
  * under `superagent`) and a seat's stop or release. A prefix, not a path segment: `canvas-layout` and `admin-x` begin with one.
  */
 export const ASSISTANT_API_NEVER_WRITE_ROUTES = ['/__dsh_a2a/owner-delegates', '/__dsh_a2a/owner-settings', '/__dsh_a2a/node-ops', '/__dsh_a2a/admin', '/__dsh_a2a/canvas', '/__dsh_a2a/fleet-canvas-op', '/__dsh_a2a/superagent',
-  '/__dsh_a2a/user/session/stop', '/__dsh_a2a/user/session/release'] as const
+  '/__dsh_a2a/user/session/stop', '/__dsh_a2a/user/session/release', '/__dsh_a2a/user/session/answer'] as const
 
 const LISTED = new Map(USER_COMMAND_SPECS.map(spec => [spec.command, spec]))
 
