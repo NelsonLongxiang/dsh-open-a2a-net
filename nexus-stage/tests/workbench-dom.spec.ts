@@ -1408,4 +1408,26 @@ describe('chat UI conventions (0.6.17)', () => {
     expect(v.root.querySelector('.wb-chat .wb-chat-thread')).toBe(thread)
     expect(thread.scrollTop).toBe(120)
   })
+
+  it('shows why owner settings could not be read instead of hanging on reading, and updates hosts list in place without losing focus', async () => {
+    const ownerSettingsRead = vi.fn(async () => ({ ok: false, error: '答复读不出来（HTTP 502）' }))
+    const ownerSettingsWrite = vi.fn(async () => ({ ok: true }))
+    const { v } = bench({ ownerSettingsRead, ownerSettingsWrite })
+    v.update(state)
+    // Open owner settings drawer via its gear button
+    const btn = [...v.root.querySelectorAll('button')].find(b => b.textContent?.includes('⚙') || b.title.includes('设置') || b.getAttribute('aria-label')?.includes('设置'))!
+    btn.click()
+    await vi.waitFor(() => expect(v.root.textContent).toContain('没读到：答复读不出来（HTTP 502）'))
+    // Switch to hosts tab and verify in-place update preserves row DOM identity & focus
+    const hostsTab = [...v.root.querySelectorAll('button')].find(b => b.textContent?.includes('主机'))!
+    hostsTab.click()
+    const row = v.root.querySelector<HTMLElement>('.wb-host-row')!, parts = [...row.children], listens = vi.spyOn(row, 'addEventListener')
+    row.focus()
+    expect(document.activeElement).toBe(row)
+    v.update({ ...state, peers: [...state.peers] })
+    expect(v.root.querySelector('.wb-host-row')).toBe(row)
+    expect(document.activeElement).toBe(row)
+    expect([...row.children].filter((part, at) => part === parts[at])).toHaveLength(parts.length) // text marked in it stays marked
+    expect(listens).not.toHaveBeenCalled() // a page that is open all day does not gather listeners
+  })
 })

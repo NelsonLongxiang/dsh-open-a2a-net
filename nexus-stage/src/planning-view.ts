@@ -696,7 +696,7 @@ export function createPlanningView(deps: PlanningDeps): PlanningView {
   // ── gestures ──
   function pointerDown(ev: SeamPointer): void {
     if (viewW === 0) syncViewSize()
-    if (menus.isDialogOpen()) { ev.preventDefault(); return } // modal: no gestures behind the dialog
+    if (menus.isDialogOpen() || compose.isOpen()) { ev.preventDefault(); return } // modal: no gestures behind the dialog
     const target = ev.target as Element | null
     // Context-menu dismissal: the first pointerdown outside an open menu
     // closes it and is swallowed; a press on the menu's own chrome is
@@ -985,7 +985,7 @@ export function createPlanningView(deps: PlanningDeps): PlanningView {
 
   function key(ev: SeamKey): void {
     if (ev.key === 'Escape' && shutTop(root)) { ev.preventDefault(); return }
-    if (menus.isDialogOpen() || (ev.target as Element | null)?.closest?.('.p-search') !== null) return // modal / search box own their keys
+    if (menus.isDialogOpen() || compose.isOpen() || (ev.target as Element | null)?.closest?.('.p-search') !== null) return // modal / search box own their keys
     if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'k') { ev.preventDefault(); search.focus(); return } // W1 Ctrl+K
     if ((ev.ctrlKey || ev.metaKey) && !ev.shiftKey && ev.key.toLowerCase() === 'z') { ev.preventDefault(); undoLayout(); return }
     if (ev.ctrlKey || ev.metaKey) return // browser/OS chords stay browser/OS
@@ -1097,7 +1097,10 @@ export function createPlanningView(deps: PlanningDeps): PlanningView {
   root.addEventListener('pointermove', (ev) => pointerMove(ev as unknown as SeamPointer), signal)
   root.addEventListener('pointerup', (ev) => pointerUp(ev as unknown as SeamPointer), signal)
   root.addEventListener('pointercancel', (ev) => pointerCancel(ev as unknown as SeamPointer), signal)
-  root.addEventListener('wheel', (ev) => wheel(ev as unknown as SeamPointer), { ...signal, passive: false })
+  // What lies on the board (a menu, the node list, a dialog, what a search found) scrolls by itself.
+  root.addEventListener('wheel', (ev) => {
+    if (!(ev.target as Element).closest('.p-menu, .p-dialog, .p-search-list')) wheel(ev as unknown as SeamPointer)
+  }, { ...signal, passive: false })
   root.addEventListener('keydown', (ev) => key(ev as unknown as SeamKey), signal)
   window.addEventListener('keyup', (ev) => keyUp(ev as unknown as SeamKey), signal) // wherever the focus has gone meanwhile
   window.addEventListener('blur', () => { spaceDown = false }, signal) // let go of in another window, it is not heard here

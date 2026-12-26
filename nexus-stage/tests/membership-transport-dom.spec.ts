@@ -56,7 +56,7 @@ describe('membership HTTP adapter: confirmed outcomes and visible failures', () 
       expect(form.querySelector('[role=status]')?.textContent).toContain('添加请求已确认')
       expect(manual.value).toBe('')
     } else {
-      const expected = kind === 'denied' ? 'test source denied <b>text only</b>' : kind === 'network' ? 'synthetic network offline' : '主机未确认'
+      const expected = kind === 'denied' ? 'test source denied <b>text only</b>' : kind === 'network' ? '连不上宿主：它停了，或者网络断了' : '主机未确认'
       expect(form.querySelector('[role=alert]')?.textContent).toContain(expected)
       expect(manual.value).toBe('remote/seat')
       expect(form.querySelector('b')).toBeNull()
@@ -206,4 +206,11 @@ it.each([
   expect(asked[before]).toEqual(['/__dsh_a2a/user/member/accept', { id: seat.id, action: 'off' }])
   expect(press.parentElement!.nextElementSibling?.matches('[role=alert]') === true ? press.parentElement!.nextElementSibling.textContent : undefined).toBe(words)
   expect(asked.slice(before + 1).some(([path]) => path === '/__dsh_a2a/state')).toBe(words === undefined) // taken: read back at once
+})
+
+it('what stands in front of the host and answers with a page of its own is told in words', async () => {
+  vi.stubGlobal('fetch', vi.fn(async (path: string) => path === '/__dsh_a2a/state' ? new Response('<html>please sign in', { status: 200 }) : Response.json({ ok: true, layout: null, bindings: [], teams: [] })))
+  await import('../src/main')
+  const badge = () => [...document.querySelectorAll<HTMLElement>('[role=alert]')].find(e => e.style.display === 'block')?.textContent
+  await vi.waitFor(() => expect(badge()).toBe('state 轮询失败：答复读不出来（HTTP 200）'))
 })

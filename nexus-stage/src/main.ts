@@ -35,7 +35,17 @@ const app = document.getElementById('app')!
 const storedKey = (() => { try { return window.sessionStorage.getItem('dsh_a2a_key') ?? '' } catch { return '' } })()
 const CONTROL_KEY = (window as unknown as { __DSH_A2A_KEY__?: string }).__DSH_A2A_KEY__ ?? storedKey
 const controlFetch = (path: string, init: RequestInit = {}): Promise<Response> =>
-  fetch(path, { ...init, headers: { ...(init.headers as Record<string, string> | undefined ?? {}), ...(CONTROL_KEY !== '' ? { 'X-API-Key': CONTROL_KEY } : {}) } })
+  fetch(path, { ...init, headers: { ...(init.headers as Record<string, string> | undefined ?? {}), ...(CONTROL_KEY !== '' ? { 'X-API-Key': CONTROL_KEY } : {}) } }).catch(noAnswer)
+
+/** The JSON of an answer. What stands in front of the host (a proxy, a login) may answer with a page of its own. */
+const answerOf = <T>(res: Response): Promise<T> => (res.json() as Promise<T>).catch((err: unknown) => noAnswer(err, res.status))
+
+/** Why there is no answer, in words for the person at the page: shown as they are, without the name of an error's kind. */
+function noAnswer(err: unknown, status = 0): never {
+  const kind = (err as Error | undefined)?.name
+  throw Object.assign(new Error(kind === 'TimeoutError' ? `宿主 ${ANSWER_WITHIN_S} 秒没有回应`
+    : kind === 'SyntaxError' ? `答复读不出来（HTTP ${status}）` : '连不上宿主：它停了，或者网络断了'), { name: '' })
+}
 
 /** A face of this host that answers its browser owner only. */
 const ownerFace = (path: string): OwnerFace => ({
@@ -219,7 +229,7 @@ const saveLoop = createSaveLoop({
     body: JSON.stringify({ action: 'save', layout: doc }),
     cache: 'no-store',
     keepalive: opts.keepalive,
-  }).then(async (r) => await r.json() as { ok: boolean; layout?: unknown; error?: string }),
+  }).then(r => answerOf<{ ok: boolean; layout?: unknown; error?: string }>(r)),
   schedule: (fn, ms) => { const t = setTimeout(fn, ms); return () => { clearTimeout(t) } },
   now: Date.now,
   onLamp: (state) => {
@@ -241,7 +251,7 @@ const canvasWire = createCanvasWire({
       body: JSON.stringify(body),
       cache: 'no-store',
     })
-    return { status: r.status, body: await r.json() as { ok?: boolean; error?: string } }
+    return { status: r.status, body: await answerOf<{ ok?: boolean; error?: string }>(r) }
   },
   onNotice: (kind, text) => planning.notice(kind, text),
 })
@@ -328,7 +338,7 @@ let layoutSeen = false
 async function fetchLayout(): Promise<unknown> {
   const res = await ask('/__dsh_a2a/canvas-layout')
   if (!res.ok) throw new Error(`/__dsh_a2a/canvas-layout ${res.status}`)
-  return ((await res.json()) as { layout?: unknown }).layout ?? null
+  return (await answerOf<{ layout?: unknown }>(res)).layout ?? null
 }
 
 /** The team the 团队 tab shows; '' is the instance's primary team. Kept across reloads per viewer (guarded). */
@@ -443,10 +453,9 @@ const bench = createWorkbench({
   // gh#34: the owner three-key panel rides the control face.
   async ownerSettingsRead() {
     try {
-      const res = await controlFetch('/__dsh_a2a/owner-settings')
-      return await res.json()
-    } catch {
-      return { ok: false, error: 'unreachable' }
+      return await answerOf(await controlFetch('/__dsh_a2a/owner-settings'))
+    } catch (error) {
+      return { ok: false, error: String(error) }
     }
   },
   async ownerSettingsWrite(changes) {
@@ -456,9 +465,9 @@ const bench = createWorkbench({
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(changes),
       })
-      return await res.json()
-    } catch {
-      return { ok: false, error: 'unreachable' }
+      return await answerOf(res)
+    } catch (error) {
+      return { ok: false, error: String(error) }
     }
   },
   async abandon(taskId, reason) {
@@ -494,21 +503,21 @@ const bench = createWorkbench({
   async cliHomeOptions(name, id) {
     try {
       const res = await controlFetch('/__dsh_a2a/canvas', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action: 'cli-home-options', name, id }) })
-      const body = await res.json() as { ok: boolean; homes?: string[]; unreadable?: number; held?: boolean; error?: string }
+      const body = await answerOf<{ ok: boolean; homes?: string[]; unreadable?: number; held?: boolean; error?: string }>(res)
       return { ...body, ok: res.ok && body.ok === true }
     } catch (error) { return { ok: false, error: String(error) } }
   },
   async confirmMember(name, id, replacement, revision, expectedOwner, peer) {
     try {
       const response=await controlFetch('/__dsh_a2a/canvas',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({action:'confirm-member',name,id,replacement,revision,expectedOwner,...(peer?{peer}:{})})})
-      const body=await response.json() as {ok?:boolean;error?:string}
+      const body=await answerOf<{ok?:boolean;error?:string}>(response)
       return {ok:response.ok&&body.ok===true,error:body.error}
     }catch(error){return{ok:false,error:String(error)}}
   },
   async regulateSuspended(action, name, id, revision, expected) {
     try {
       const response = await controlFetch('/__dsh_a2a/canvas', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action, name, id, revision, expected }) })
-      const body = await response.json() as { ok?: boolean; error?: string }
+      const body = await answerOf<{ ok?: boolean; error?: string }>(response)
       return { ok: response.ok && body.ok === true, error: body.error }
     } catch (error) { return { ok: false, error: String(error) } }
   },
@@ -687,14 +696,13 @@ let polls = 0
 let turns = 0, shownTurn = 0
 /** What a poll reads. It gives up on a host that leaves it without an answer, so that the next one can ask. */
 const ask = (path: string): Promise<Response> => controlFetch(path, { cache: 'no-store', signal: AbortSignal.timeout(ANSWER_WITHIN_S * 1000) })
-const whyNot = (err: unknown): string => (err as Error | undefined)?.name === 'TimeoutError' ? `宿主 ${ANSWER_WITHIN_S} 秒没有回应` : String(err)
 async function poll(): Promise<void> {
   const asked = settledActions, turn = ++turns
   polls++
   try {
     const res = await ask('/__dsh_a2a/state')
     if (!res.ok) throw new Error(`/__dsh_a2a/state ${res.status}`)
-    const body = (await res.json()) as StateBody
+    const body = await answerOf<StateBody>(res)
     if (Date.now() - nodePromptCheckedAt >= 15_000) {
       nodePromptCheckedAt = Date.now()
       try {
@@ -744,7 +752,7 @@ async function poll(): Promise<void> {
       } catch (err) {
         if (turn < shownTurn) return
         if (!layoutSeen) {
-          fault(`canvas layout 获取失败：${whyNot(err)}`)
+          fault(`canvas layout 获取失败：${String(err)}`)
           return
         }
       }
@@ -789,7 +797,7 @@ async function poll(): Promise<void> {
     planning.reconcile({ sessions: allSessions, teams, peerCount: peers.length, peers, inFlight, remoteTeams, peerOrg })
     mountScopeHints().update(parseScopeHints(body.scopeHints))
   } catch (err) {
-    if (turn > shownTurn) fault(`state 轮询失败：${whyNot(err)}`)
+    if (turn > shownTurn) fault(`state 轮询失败：${String(err)}`)
   } finally { polls-- }
 }
 

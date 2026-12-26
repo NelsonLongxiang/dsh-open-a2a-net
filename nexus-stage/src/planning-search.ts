@@ -34,13 +34,14 @@ export function matchHits(rows: ReadonlyArray<SearchHit>, query: string): Search
  * the cards render (member display name / peer host spelling / its handle),
  * so every hit is a card the user can see.
  */
-export function hitsFromModel(model: { allNodes(): ReadonlyArray<{ id: string; name?: string; team: string; remote?: boolean; harness?: string }> }, displayName: (n: never) => string): SearchHit[] {
+export function hitsFromModel(model: { allNodes(): ReadonlyArray<{ id: string; name?: string; team: string; remote?: boolean; remoteHandle?: string; harness?: string }> }, displayName: (n: never) => string): SearchHit[] {
   return model.allNodes().map(n => {
-    const host = n.id.slice('peer-'.length)
-    const name = n.id.startsWith('member-')
+    const member = n.id.startsWith('member-'), host = n.id.slice('peer-'.length)
+    const name = member
       ? (n.name !== undefined && n.name !== '' ? n.name : n.team)
       : n.remote === true ? host : displayName(n as never)
-    return { id: n.id, name, team: n.team, harness: n.harness, ...(n.remote === true ? { host } : {}) }
+    // A member is found by its exact handle too: with the mark of its host's key, where it has one.
+    return { id: n.id, name, team: n.team, harness: n.harness, ...(n.remote === true ? { host: member ? n.remoteHandle : host } : {}) }
   })
 }
 

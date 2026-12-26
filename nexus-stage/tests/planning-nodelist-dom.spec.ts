@@ -175,6 +175,22 @@ describe('teamed-only canvas + node list drawer', () => {
     expect(panel.querySelector('.p-listbtn')).toBeNull()
   })
 
+  it('the wheel scrolls the list that lies on the board, and zooms the board beside it', () => {
+    const { v } = view(); v.reconcile(input)
+    const panel = openPanel(v), zoom = () => /\d+%/.exec(v.root.querySelector('.p-toolbar')!.textContent!)![0], before = zoom()
+    const turn = (at: Element) => { const event = new WheelEvent('wheel', { deltaY: 400, bubbles: true, cancelable: true }); at.dispatchEvent(event); return event.defaultPrevented }
+    expect([turn(panel.querySelector('.p-noderow')!), zoom(), v.root.contains(panel)]).toEqual([false, before, true])
+    expect(turn(v.root)).toBe(true); expect(zoom()).not.toBe(before)
+  })
+
+  it('sessions of a host that does not answer are not shown as live', () => {
+    const { v } = view(); v.reconcile({ ...input, remoteTeams: [input.remoteTeams![0]!, { ...input.remoteTeams![1]!, unreachable: true }] })
+    const panel = openPanel(v), sel = panel.querySelector<HTMLSelectElement>('.p-nodesel')!
+    sel.value = '10.20.30.10:13080'; sel.dispatchEvent(new Event('change'))
+    const dots = [...panel.querySelectorAll('.p-noderow')].map(row => { const dot = row.firstElementChild as HTMLElement; return [row.querySelector('.p-nodename')!.textContent, dot.className, dot.title] })
+    expect(dots).toEqual([['remote-teamed', 'p-nodedot', ''], ['remote-teameless', 'p-nodedot cold', '对端未应答（显示的是最后已知状态）']])
+  })
+
   it('an open panel follows the poll: a fresh join moves the row between groups', () => {
     const { v } = view()
     v.reconcile(input)

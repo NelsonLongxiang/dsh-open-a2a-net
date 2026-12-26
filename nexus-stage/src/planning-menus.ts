@@ -142,7 +142,7 @@ export function createPlanningMenus(d: MenusDeps): PlanningMenus {
     find.type = 'search'
     find.className = 'p-dialog-input'
     find.setAttribute('aria-label', '找会话')
-    find.placeholder = '按名字或目录找会话'
+    find.placeholder = '按名字、目录或号找会话'
     const list = document.createElement('div')
     list.className = 'p-dialog-list'
     list.setAttribute('role', 'group')
@@ -171,7 +171,7 @@ export function createPlanningMenus(d: MenusDeps): PlanningMenus {
       tag.textContent = note
       if (note !== '') row.appendChild(tag)
       const r = {
-        id, text, joined, box, row, tag, session: { label: text, ...session, id }, words: `${text} ${session?.workspace ?? ''}`.toLowerCase(),
+        id, text, joined, box, row, tag, session: { label: text, ...session, id }, words: [text, session?.workspace, session?.team, id].join(' ').toLowerCase(),
         // One that was in the network, or was let in from here, and is not any more. Of the others the host says so when they are to join.
         gone: (): boolean => (local ? r.joined && !d.sessions().some(s => s.id === id && s.joined === true) : (model.getNode(id)?.remoteHandle ?? '') === ''),
       }
@@ -260,8 +260,8 @@ export function createPlanningMenus(d: MenusDeps): PlanningMenus {
       if (e.key === 'Enter') { e.preventDefault(); if (!e.repeat) void confirm() }
       if (e.key === 'Escape') { e.preventDefault(); close() }
     })
-    // The board's own presses and wheel never see what happens in here: a press focuses a field, the wheel scrolls the list.
-    for (const type of ['pointerdown', 'contextmenu', 'wheel'] as const) wrap.addEventListener(type, ev => ev.stopPropagation(), signal)
+    // The board's own presses never see what happens in here: a press focuses a field.
+    for (const type of ['pointerdown', 'contextmenu'] as const) wrap.addEventListener(type, ev => ev.stopPropagation(), signal)
     // Focus trap (aria-modal must not be a false promise): Tab cycles what
     // can be focused; Esc anywhere in the panel cancels.
     wrap.addEventListener('keydown', (ev) => {

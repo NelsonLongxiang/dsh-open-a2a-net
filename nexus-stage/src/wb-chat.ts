@@ -364,7 +364,7 @@ export function createChatDrawer(deps: ChatDrawerDeps): ChatDrawer {
       if (t.url === undefined || deps.remoteSessionLog === undefined) { log.replaceChildren(); return }
       const url = t.url
       const key = `peer:${url}`
-      if (!force && peerLists.has(key)) { paintPeerList(url, peerLists.get(key)); return }
+      if (!force && peerLists.has(key) && peerLists.get(key)?.ok !== false) { paintPeerList(url, peerLists.get(key)); return }
       peerLists.set(key, undefined)
       paintPeerList(url, undefined)
       void deps.remoteSessionLog({ peer: url }).then(result => {
@@ -387,7 +387,7 @@ export function createChatDrawer(deps: ChatDrawerDeps): ChatDrawer {
         requestAnimationFrame(() => { if (target !== null && transcriptKey(target) === key) thread.scrollTop = saved })
       }
     }
-    if (!force && transcripts.has(key) && transcripts.get(key) !== undefined) {
+    if (!force && transcripts.get(key)?.ok === true) { // a read that failed is tried again
       paintLog(transcripts.get(key))
       paintSent(true)
       restore()

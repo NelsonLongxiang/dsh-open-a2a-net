@@ -322,8 +322,8 @@ export function createRootCompose(d: RootComposeDeps): RootCompose {
     cancelBtn.addEventListener('click', close)
     input.addEventListener('input', () => { if (check.ok) err.textContent = '' })
     router.addEventListener('change', () => { if (check.ok) err.textContent = '' })
-    // A modal: the board's own keys, presses and wheel never see what happens inside it.
-    for (const type of ['pointerdown', 'contextmenu', 'wheel'] as const) wrap.addEventListener(type, ev => ev.stopPropagation(), d.signal)
+    // A modal: the board's own keys and presses never see what happens inside it.
+    for (const type of ['pointerdown', 'contextmenu'] as const) wrap.addEventListener(type, ev => ev.stopPropagation(), d.signal)
     wrap.addEventListener('keydown', (ev) => {
       const e = ev as KeyboardEvent
       e.stopPropagation()

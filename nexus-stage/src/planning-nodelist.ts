@@ -299,7 +299,9 @@ export function createNodeList(d: NodeListDeps): PlanningNodeList {
       name.className = 'p-nodename'
       name.textContent = r.name !== undefined && r.name !== '' ? r.name : r.team
       name.title = r.team
-      row.append(nodeRowDot({}, true), name)
+      const dot = nodeRowDot(r.unreachable === true ? { live: false } : {}, true)
+      if (r.unreachable === true) dot.title = '对端未应答（显示的是最后已知状态）'
+      row.append(dot, name)
       body.appendChild(row)
     }
     if (rows.length === 0) {

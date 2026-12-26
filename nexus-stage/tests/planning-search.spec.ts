@@ -59,6 +59,23 @@ describe('W1 search — matching', () => {
     // ④ repeatable: the same query, the same hits.
     expect(matchHits(rows, '采集')).toEqual(matchHits(rows, '采集'))
   })
+
+  it('a member of another host is found by its handle, also with the mark of its host, and by nothing it is not called', () => {
+    const v = bench({ ...INPUT, remoteTeams: [{ team: 'r/cc22dd33', memberRef: 'r/cc22dd33@a1b2c3d4', name: '远端席', via: 'https://10.0.0.5:8787' }] })
+    const box = v.root.querySelector<HTMLInputElement>('.p-search-input')!
+    const found = (words: string) => { box.value = words; box.dispatchEvent(new Event('input', { bubbles: true })); return [...v.root.querySelectorAll('.p-search-hit')].map(hit => hit.textContent) }
+    for (const words of ['远端席', 'r/cc22dd33', 'r/cc22dd33@a1b2c3d4', '@A1B2']) expect(found(words), words).toEqual([expect.stringMatching(/^远端席.*r\/cc22dd33$/)])
+    expect(found('r-cc22')).toEqual([])
+  })
+
+  it('the wheel scrolls what was found, and the board behind stays as it is', () => {
+    const v = bench(INPUT), box = v.root.querySelector<HTMLInputElement>('.p-search-input')!
+    box.value = 'dsh'; box.dispatchEvent(new Event('input', { bubbles: true }))
+    const zoom = () => /\d+%/.exec(v.root.querySelector('.p-toolbar')!.textContent!)![0], before = zoom()
+    const turn = (at: Element) => { const event = new WheelEvent('wheel', { deltaY: 400, bubbles: true, cancelable: true }); at.dispatchEvent(event); return event.defaultPrevented }
+    expect([turn(v.root.querySelector('.p-search-hit')!), zoom()]).toEqual([false, before])
+    expect(turn(v.root)).toBe(true); expect(zoom()).not.toBe(before)
+  })
 })
 
 describe('W1 search — the board widget', () => {
