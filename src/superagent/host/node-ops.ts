@@ -41,6 +41,8 @@ export type NodeOpsResult =
   | { readonly ok: true; readonly from: string; readonly to: string; readonly backup?: string; readonly declaration?: Record<string, unknown> }
   | { readonly ok: false; readonly code: string; readonly error: string }
 
+const BUSY = { ok: false, code: 'busy', error: 'another node operation is running' } as const
+
 /** Everything node operations touch, so the tests can point them at a scratch tree. */
 export interface NodeOpsPaths {
   /** The running package's root directory. */
@@ -74,6 +76,10 @@ export function ownPackageRoot(from: string): string | undefined {
 
 /** #898 review: a version is one safe path segment (it names a backup directory). */
 export const SAFE_VERSION = /^[0-9A-Za-z][0-9A-Za-z._+-]{0,63}$/
+/** Where the packages of this project's releases are. */
+const RELEASES = 'https://github.com/NelsonLongxiang/dsh-open-a2a-net/releases/download'
+/** How long a node takes at most to fetch one: whoever asked for it waits five minutes for the answer. */
+const FETCH_MS = 240_000
 
 const readPackage = (root: string): { version: string; dependencies: string } => {
   const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')) as { name?: unknown; version?: unknown; dependencies?: unknown }
@@ -260,7 +266,7 @@ export class NodeOps {
   }
 
   private exclusive(op: string, who: string, run: () => NodeOpsResult): NodeOpsResult {
-    if (this.busy) return { ok: false, code: 'busy', error: 'another node operation is running' }
+    if (this.busy) return BUSY
     this.busy = true
     let out: NodeOpsResult
     try { out = run() } catch (error) { out = { ok: false, code: 'failed', error: String((error as Error).message ?? error) } } finally { this.busy = false }
@@ -372,6 +378,32 @@ export class NodeOps {
     } catch (error) {
       return { updated: false, why: String((error as Error).message ?? error) }
     }
+  }
+
+  /**
+   * Install the package of a release, which the node fetches itself: over a slow line the caller sends a few words then, not the package.
+   * @param version - the release's version.
+   * @param sha256 - what the package has to hash to, as the caller knows it.
+   * @param who - the caller.
+   * @param forceDeps - as for `install`.
+   * @param declare - as for `install`.
+   * @returns what happened.
+   */
+  async installRelease(version: string, sha256: string, who: string, forceDeps = false, declare: DeclareAs = 'file'): Promise<NodeOpsResult> {
+    if (this.busy) return BUSY
+    // Nothing else is done to the node while it fetches: the one asked for last would be replaced by this one.
+    this.busy = true
+    let tgz: Buffer
+    try {
+      const release = await fetch(`${RELEASES}/v${version}/nelsonlongxiang-dsh-open-a2a-net-${version}.tgz`, { signal: AbortSignal.timeout(FETCH_MS) })
+      if (!release.ok) throw new Error(`HTTP ${String(release.status)}`)
+      tgz = Buffer.from(await release.arrayBuffer())
+    } catch (error) {
+      const why = (error as { cause?: { code?: unknown } }).cause?.code ?? (error as Error).message, out = { ok: false, code: 'fetch', error: `release ${version} could not be fetched from github.com: ${String(why)}` } as const
+      this.log({ op: 'install', who, ...out })
+      return out
+    } finally { this.busy = false }
+    return this.install(tgz, sha256, who, forceDeps, declare)
   }
 
   /**

@@ -1,7 +1,7 @@
 /**
  * `/__dsh_a2a/node-ops`: the control API's node operations (superagent/host/node-ops.ts). GET reads the status with the
  * control key; every POST also needs the browser owner or a live owner delegate, like the other owner-only routes.
- * POST actions: `install` (base64 tarball + sha256), `rollback` (optional backup id), `restart`; `install` and
+ * POST actions: `install` (base64 tarball, or the release the node is to fetch, + sha256), `rollback` (optional backup id), `restart`; `install` and
  * `rollback` take `restart: true` to restart once the swap succeeded. A restart asks this node's own
  * `/dsh-simple-restart/api/restart` over loopback, so it inherits that plugin's supervisor checks.
  * @module @nelsonlongxiang/dsh-open-a2a-net/faces/node-ops
@@ -11,7 +11,7 @@ import type WebServer from '@deepseek-ai/dsh-host-webserver'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { browserOwnerProof } from '../superagent/host/owner-proof.ts'
 import { OWNER_DELEGATE_HEADER } from '../superagent/host/owner-delegate.ts'
-import type { NodeOps } from '../superagent/host/node-ops.ts'
+import { SAFE_VERSION, type NodeOps } from '../superagent/host/node-ops.ts'
 import { registerFace } from './route-policy.ts'
 
 /**
@@ -25,7 +25,7 @@ export function nodeOpsRefusalNext(code: string): string {
     case 'method':
       return 'use GET /__dsh_a2a/node-ops to read the status, or POST the same path with { action } to run an operation'
     case 'input-install':
-      return 'install takes the tarball as base64 in tgz and its sha256 as 64 hex characters; send both and retry'
+      return 'install takes the tarball as base64 in tgz, or in release the version of the release that the node is to fetch, and with it the tarball\'s sha256 as 64 hex characters; send these and retry'
     case 'input-declare':
       return 'pass declare as npm (the tarball is the registry\'s own for that version) or file, or leave it out, and retry'
     case 'input-rollback':
@@ -48,6 +48,8 @@ export function nodeOpsRefusalNext(code: string): string {
       return 'another node operation is running: read GET /__dsh_a2a/node-ops until it has finished, then retry'
     case 'tarball':
       return 'build the plugin tarball again (pnpm pack) and send that file; this one could not be unpacked as the plugin package'
+    case 'fetch':
+      return 'see that this version has a release and that the node reaches github.com, and send the same again; or send the tarball itself in tgz'
     case 'deps-changed':
       return 'this tarball changes the plugin\'s dependencies, which an unpack-only install cannot add: update the node through its package manager, or pass forceDeps if you know the new dependencies are already present'
     case 'no-backup':
@@ -130,10 +132,13 @@ export function registerNodeOpsFace(server: WebServer, d: NodeOpsFaceDeps): void
         // #898 review P2: an unexpected failure still answers the request instead of leaving it hanging.
         const failed = (error: unknown): void => { try { send(500, { ok: false, code: 'failed', error: String((error as Error)?.message ?? error), next: nodeOpsRefusalNext('failed') }) } catch { /* already answered */ } }
         if (f.action === 'install') {
-          if (typeof f.tgz !== 'string' || typeof f.sha256 !== 'string' || !/^[0-9a-fA-F]{64}$/.test(f.sha256)) { send(400, { ok: false, code: 'input', error: 'install takes tgz (base64) and sha256 (hex)', next: nodeOpsRefusalNext('input-install') }); return }
+          const { tgz, release } = f, named = typeof release === 'string' && SAFE_VERSION.test(release)
+          if ((release === undefined ? typeof tgz !== 'string' : tgz !== undefined || !named) || typeof f.sha256 !== 'string' || !/^[0-9a-fA-F]{64}$/.test(f.sha256)) { send(400, { ok: false, code: 'input', error: 'install takes tgz (base64) or release (a version), and sha256 (hex)', next: nodeOpsRefusalNext('input-install') }); return }
           // #936: how the profile declares it; the CLI says npm when the tarball is the registry's own for that version.
           if (f.declare !== undefined && f.declare !== 'npm' && f.declare !== 'file') { send(400, { ok: false, code: 'input', error: 'declare is npm or file', next: nodeOpsRefusalNext('input-declare') }); return }
-          void thenRestart(d.ops.install(Buffer.from(f.tgz, 'base64'), f.sha256, who, f.forceDeps === true, f.declare === 'npm' ? 'npm' : 'file')).catch(failed)
+          const how = [f.sha256, who, f.forceDeps === true, f.declare === 'npm' ? 'npm' : 'file'] as const
+          if (named) { void d.ops.installRelease(release, ...how).then(thenRestart).catch(failed); return }
+          void thenRestart(d.ops.install(Buffer.from(tgz as string, 'base64'), ...how)).catch(failed)
           return
         }
         if (f.action === 'rollback') {
