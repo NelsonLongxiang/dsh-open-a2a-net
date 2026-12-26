@@ -1,6 +1,6 @@
 import type { IncomingMessage } from 'node:http'
 
-const ACTIONS = ['session.list', 'session.report', 'session.read', 'session.prompt', 'session.owner-voice', 'session.stop', 'session.queue', 'session.reset', 'member.accept', 'team.read', 'decision.decide', 'deliverable.score', 'lesson.read', 'builder.read', 'builder.request', 'builder.review', 'builder.withdraw'] as const
+const ACTIONS = ['session.list', 'session.report', 'session.read', 'session.files', 'session.prompt', 'session.owner-voice', 'session.stop', 'session.queue', 'session.reset', 'member.accept', 'team.read', 'decision.decide', 'deliverable.score', 'lesson.read', 'builder.read', 'builder.request', 'builder.review', 'builder.withdraw'] as const
 export type OwnerAction = typeof ACTIONS[number]
 
 // #903 (decision 903-1a): the team builder has four separate actions. 'builder.read' opens its read views (inventory, builders,
@@ -17,6 +17,8 @@ const routes = new Map<string, OwnerAction>([
   ['GET /__dsh_a2a/user/sessions/asked', 'session.report'],
   ['POST /__dsh_a2a/user/sessions/asked', 'session.report'],
   ['GET /__dsh_a2a/user/session', 'session.read'],
+  ['GET /__dsh_a2a/user/session/files', 'session.files'],
+  ['GET /__dsh_a2a/user/session/file', 'session.files'],
   ['POST /__dsh_a2a/user/session/prompt', 'session.prompt'],
   ['POST /__dsh_a2a/user/session/stop', 'session.stop'],
   ['GET /__dsh_a2a/user/session/queue', 'session.queue'],

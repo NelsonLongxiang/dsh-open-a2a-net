@@ -2133,15 +2133,15 @@ export function apply(ctx: Context, bootConfig: Config): void {
    * What the host's own list says of its sessions: how one is named that was not loaded since the host started, and what is
    * queued in it. Read when a joined one is missing, and again for one that has been loaded since.
    */
-  type Stored = Omit<Asleep, 'since'> & { readonly choice?: ModelChoice | null | undefined; readonly queued?: unknown; readonly steered?: unknown; readonly old?: boolean }
+  type Stored = Omit<Asleep, 'since'> & { readonly folder?: string | undefined; readonly choice?: ModelChoice | null | undefined; readonly queued?: unknown; readonly steered?: unknown; readonly old?: boolean }
   const stored = new Map<string, Stored>()
   let storedAskedAt = 0
   const readStored = async (): ReturnType<typeof storedSessions> => {
     storedAskedAt = Date.now()
     const found = await storedSessions(ctx.get('sessionController'))
     for (const id of new Set([...found.keys(), ...joinedSessions.list()])) {
-      const { title, workspace, preset, choice, queued, steered } = found.get(id) ?? {}
-      stored.set(id, { name: shownTitle(title), workspace, preset: typeof preset === 'string' ? preset : undefined, choice, queued, steered })
+      const { title, workspace, folder, preset, choice, queued, steered } = found.get(id) ?? {}
+      stored.set(id, { name: shownTitle(title), workspace, folder, preset: typeof preset === 'string' ? preset : undefined, choice, queued, steered })
     }
     return found
   }
@@ -2169,6 +2169,18 @@ export function apply(ctx: Context, bootConfig: Config): void {
   const asleepOf = (id: string): Partial<Asleep> | undefined => {
     const asleep = idleReleased.get(id) ?? storedOf(id)
     return asleep === undefined || ownerSeatNames[id] === undefined ? asleep : { ...asleep, name: ownerSeatNames[id] }
+  }
+  /** The folder a session of this host works in now, loaded or not: it may be another than the one it began in. Empty when it has none, undefined when there is no such session. */
+  const folderOf = async (id: string): Promise<string | undefined> => {
+    // The host's own registry: it has the subagents too.
+    const session = ctx.get('agents')?.get(SessionId(id))?.session as { readonly header?: { readonly cwd?: string } } | undefined
+    if (session === undefined) {
+      if (stored.get(id)?.folder === undefined || stored.get(id)?.old === true) await readStored()
+      const known = stored.get(id)
+      return known === undefined ? undefined : known.folder ?? ''
+    }
+    const now = (ctx.get('sessionProjections' as never) as { snapshot?(of: unknown, keys: readonly string[]): { readonly values: { readonly workingDirectory?: string | null } } } | undefined)?.snapshot?.(session, ['workingDirectory'])
+    return now?.values.workingDirectory ?? session.header?.cwd ?? ''
   }
   /** The title of a session that is loaded or sleeps; undefined for any other. The host's list does not say whether a person set it. */
   const titleOf = (id: string): SessionTitle | undefined => {
@@ -5577,7 +5589,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     }
     let machine: Machine | undefined
     unattended(logger, 'a2a: which machine this is', async () => { machine = await thisMachine() })
-    armedRelease = registerUserSessionFaces(webServer, { ctx, machineReports: new MachineReports(join(home, 'a2a', 'machine-reports.json')), machine: () => machine, transcriptCache, queue: waiting, resets, awaken: woken, wake: wakeForHandover, memberAccept: { get: memberAcceptState, set: (id, accepting) => { memberAccept.set(id, accepting); for (const team of superagentTeams?.all() ?? []) team.pass() } }, releasePath: join(home, 'a2a', 'user-releases.json'), ownerDelegates, warn: message => logger.warn(message), controlRoute, readJsonBody, liveSessions: ownerFaceSeats, joinedSessions: ownerFaceJoined, archived: id => archivedSessionFilter()?.(id) === true, sessionLogRoots, scanSessionLogList, nameOf: agent => nodeMetadataOf(agent as Agent).name, teamOf: agent => sessionTeamOf(agent as Agent), asleepRow: id => { const asleep = asleepOf(id); return asleep?.since === undefined && !asleepNow(id) ? undefined : { name: asleep?.name, team: `${config.team}/${id8(id)}`, choice: storedOf(id)?.old === true ? undefined : storedOf(id)?.choice } }, heardAt: id => heardAt.get(id), asked: id => ownerAsks.of(id), taint: id => markLineage(sessionNodes.get(id), 'relay'), ticketNotice: (id, text) => superagentTeams?.ofSession(id)?.proxyPromptNotice(id, text), prompted: (id, text) => { superagentTeams?.ofSession(id)?.notedProxyPrompt(id, text) }, roleOf: id => superagentTeams?.ofSession(id)?.roleOf(id) ?? (superagentTeams?.all().some(team => team.isObserver(id)) === true ? 'observer' : null) })
+    armedRelease = registerUserSessionFaces(webServer, { ctx, machineReports: new MachineReports(join(home, 'a2a', 'machine-reports.json')), machine: () => machine, transcriptCache, queue: waiting, resets, awaken: woken, wake: wakeForHandover, memberAccept: { get: memberAcceptState, set: (id, accepting) => { memberAccept.set(id, accepting); for (const team of superagentTeams?.all() ?? []) team.pass() } }, releasePath: join(home, 'a2a', 'user-releases.json'), ownerDelegates, warn: message => logger.warn(message), controlRoute, readJsonBody, liveSessions: ownerFaceSeats, joinedSessions: ownerFaceJoined, archived: id => archivedSessionFilter()?.(id) === true, sessionLogRoots, scanSessionLogList, nameOf: agent => nodeMetadataOf(agent as Agent).name, teamOf: agent => sessionTeamOf(agent as Agent), asleepRow: id => { const asleep = asleepOf(id); return asleep?.since === undefined && !asleepNow(id) ? undefined : { name: asleep?.name, team: `${config.team}/${id8(id)}`, choice: storedOf(id)?.old === true ? undefined : storedOf(id)?.choice } }, heardAt: id => heardAt.get(id), asked: id => ownerAsks.of(id), folderOf, taint: id => markLineage(sessionNodes.get(id), 'relay'), ticketNotice: (id, text) => superagentTeams?.ofSession(id)?.proxyPromptNotice(id, text), prompted: (id, text) => { superagentTeams?.ofSession(id)?.notedProxyPrompt(id, text) }, roleOf: id => superagentTeams?.ofSession(id)?.roleOf(id) ?? (superagentTeams?.all().some(team => team.isObserver(id)) === true ? 'observer' : null) })
     webBoundHost = peerDoor.report()?.host ?? (webServer as { host?: '127.0.0.1' | '0.0.0.0' }).host
     registerNetDoctorFaces(webServer, {
       ctx, controlRoute, verifyOriginClaim, peerKeyAdmits, keyPrecheck: peerKeyPrecheck, peerConfigured: configuredSeedCaller,

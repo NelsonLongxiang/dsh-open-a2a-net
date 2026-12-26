@@ -256,7 +256,8 @@ export function browserOwnerProof(connection: unknown, request: Pick<IncomingMes
     const action = routeAction
     // Scoring a delivery is the owner's judgement of the team's work, so it is never inherited: an unscoped (legacy) token
     // that is held by an agent must not be able to grade that agent's own team. Only an explicit 'deliverable.score' scope opens it.
-    if (action === 'deliverable.score') { if (found.scope?.includes('deliverable.score') !== true) { keepRefusal(request, 403, 'owner-delegate-scope', 'deliverable.score'); return scopeRefusal } }
+    // The files of a session's folder are the same: such a token was allowed before there was a way to read them.
+    if (action === 'deliverable.score' || action === 'session.files') { if (found.scope?.includes(action) !== true) { keepRefusal(request, 403, 'owner-delegate-scope', action); return scopeRefusal } }
     else if (found.scope !== undefined && !ownerRouteActions(request).some(each => found.scope?.includes(each) === true)) { keepRefusal(request, 403, 'owner-delegate-scope', action === undefined ? 'unmapped-route' : 'action-not-in-scope'); return scopeRefusal }
     const onBehalfOf = readOnBehalfOf(request.headers[ON_BEHALF_OF_HEADER])
     if (onBehalfOf === null) return { ok: false, status: 400, code: 'on-behalf-of', error: '代办人请求头必须包含有效的 id 和 name。' }

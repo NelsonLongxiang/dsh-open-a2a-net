@@ -1,0 +1,138 @@
+// @vitest-environment node
+/** The files of a session's folder: what is told of them, which are not read, and how their bytes go out. */
+import { execFileSync } from 'node:child_process'
+import { once } from 'node:events'
+import * as fs from 'node:fs'
+import { lstat } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { PassThrough } from 'node:stream'
+import { describe, expect, it, vi } from 'vitest'
+import { mkdtempSync } from '../temp-dirs.ts'
+import { FileRefusal, lookInto, openFile, partOf, sealed, sendPart } from '../../src/workspace-files.ts'
+
+vi.mock('node:fs', async original => { const real = await original<typeof fs>(); return { ...real, lstatSync: vi.fn(real.lstatSync), openSync: vi.fn(real.openSync), fstatSync: vi.fn(real.fstatSync), realpathSync: Object.assign(vi.fn(), { native: vi.fn(real.realpathSync.native) }) } })
+vi.mock('node:fs/promises', async original => { const real = await original<typeof import('node:fs/promises')>(); return { ...real, lstat: vi.fn(real.lstat) } })
+const { linkSync, mkdirSync, symlinkSync, truncateSync, writeFileSync } = fs
+/** Something happens right before the next call of one of the functions of `node:fs`. */
+function before(mocked: unknown, happens: () => void): void { const call = vi.mocked(mocked as (...args: unknown[]) => unknown), real = call.getMockImplementation()!; call.mockImplementationOnce((...args) => { happens(); return real(...args) }) }
+
+/** A home folder with a session's folder in it, and one beside that. */
+function laid() {
+  const base = fs.realpathSync.native(mkdtempSync(join(tmpdir(), 'files-'))), home = join(base, 'home'), folder = join(home, 'work'), beside = join(home, 'beside')
+  mkdirSync(join(folder, 'pages'), { recursive: true }); mkdirSync(beside)
+  writeFileSync(join(folder, 'pages', 'one.html'), '<h1>one</h1>'); writeFileSync(join(folder, '周报.md'), '# 周报'); writeFileSync(join(folder, '.env'), 'KEY=1'); writeFileSync(join(beside, 'other.txt'), 'not yours')
+  return { base, home, folder, beside }
+}
+const refused = async (work: () => unknown): Promise<unknown> => { try { await work() } catch (error) { if (error instanceof FileRefusal) return [error.status, error.code]; throw error } return 'let in' }
+
+describe('a path in the folder of a session', () => {
+  it('may stand as the session wrote it, also when the folder lies behind a link', async () => {
+    const { base, home, folder } = laid(); symlinkSync(folder, join(base, 'link'))
+    for (const path of ['pages/one.html', './pages/../pages/one.html', join(folder, 'pages', 'one.html'), '~/work/pages/one.html']) expect(await lookInto(folder, path, { home }), path).toMatchObject({ folder, path: 'pages/one.html', kind: 'file', bytes: 12, type: 'text/html; charset=utf-8' })
+    for (const path of ['pages/one.html', join(base, 'link', 'pages', 'one.html'), join(folder, 'pages', 'one.html')]) expect(await lookInto(join(base, 'link'), path), path).toMatchObject({ folder, path: 'pages/one.html' })
+    for (const [name, type] of [['..notes', 'application/octet-stream'], ['10:30.md', 'text/markdown; charset=utf-8'], ['a.SVG', 'image/svg+xml'], ['a.json', 'application/json; charset=utf-8'], ['a.pdf', 'application/pdf']] as const) { writeFileSync(join(folder, name), 'x'); expect(await lookInto(folder, name)).toMatchObject({ path: name, type }) }
+  })
+
+  it('leads nowhere else, by no link either', async () => {
+    const { home, folder, beside } = laid(), other = join(beside, 'other.txt')
+    symlinkSync(join(folder, 'pages', 'one.html'), join(folder, 'in.html')); symlinkSync(other, join(folder, 'out.txt')); symlinkSync(beside, join(folder, 'away'))
+    for (const path of ['../beside/other.txt', other, '~/beside/other.txt', '~', '..', 'in.html', 'out.txt', 'away/other.txt', 'away']) for (const way of [lookInto, openFile]) expect(await refused(() => way(folder, path, { home })), path).toEqual([403, 'outside'])
+    expect(await refused(() => lookInto(folder, 'none.txt'))).toEqual([404, 'not-found']); expect(await refused(() => lookInto(folder, 'pages/one.html/more'))).toEqual([404, 'not-found']); for (const none of [join(folder, 'gone'), '']) expect(await refused(() => lookInto(none, ''))).toEqual([404, 'no-folder'])
+    expect(await refused(() => lookInto(folder, 'pages/one.html\0.txt'))).toEqual([400, 'path'])
+    // On Windows more than one file has a name: what stands behind a colon is another.
+    expect(await refused(() => lookInto(folder, 'pages/one.html::$DATA', { platform: 'win32' }))).toEqual([400, 'path']); expect(await refused(() => lookInto(folder, 'C:\\none.txt', { platform: 'win32' }))).toEqual([404, 'not-found'])
+  })
+
+  it('is not read when it is named like keys or passwords, or lies in a folder that is', async () => {
+    for (const path of [
+      '.env', '.env.local', 'a/.ENV.prod', 'k.pem', 'tls.key', 'a.p12', 'a.pfx', 'a.jks', 'a.keystore', 'a.ppk', 'a.kdbx', 'id_rsa', 'id_ed25519', 'id_rsa.old', '.npmrc', '.netrc', '.pypirc', '.dockercfg',
+      'cli.json', 'auth.json', 'oauth_creds.json', 'owner-delegates.json', 'service-account-prod.json', '.git/config', 'a/.ssh/config', '.aws/config', '.gnupg/pubring.kbx', '.docker/config.json', '.kube/config',
+      'api-secret.txt', 'user_tokens.json', 'db-password.yaml', 'session-cookie.txt', 'Credentials.yml', 'secrets/prod.yaml', 'a/db-passwords/page.html', '.git/', 'secrets/',
+      // As people name them: in Chinese, words joined, one or many, a number after them.
+      '密码.txt', '账号密码.xlsx', '口令.md', 'API密钥.txt', '秘钥.txt', '私钥.txt', '登录凭据.docx', '令牌.txt', '各站密码/amazon.md', 'clientSecret.json', 'accessToken.json', 'dbPassword.txt', 'Password1.txt', 'passwords2026.xlsx', 'secrets2.yaml', 'passwd', '.htpasswd', 'wifi-pwd.txt', 'dbPwd.txt', 'passcodes.txt', 'passphrase.txt', 'github-recovery-codes.txt',
+      'api_key.txt', 'api-keys.json', 'APIKey.txt', 'private_key.txt', 'privkey.txt', 'accessKeys.csv', 'rootkey.csv', 'auth-key.txt', 'signing-key.txt', 'signkey.txt', 'encryptionKey.txt', 'master.key', 'master-key.txt', 'deploy_key', 'ssh-key', 'key.txt', 'keys.json', 'AuthKey_ABC123.p8',
+      'prod.env', '.pgpass', '.my.cnf', 'kubeconfig', 'kubeconfig-prod.yaml', 'office.ovpn', 'terraform.tfstate', 'prod.tfvars',
+      // And a copy of one, under a name behind its own.
+      'terraform.tfstate.backup', 'prod.env.bak', 'app.env.local', 'server.pem.old', 'creds.json', 'aws-creds.txt', 'keys.xlsx', 'Backup-codes-mail.txt', '登录凭证.txt', '授权码.txt', '助记词.txt',
+    ]) expect(sealed(path), path).toBe(true)
+    for (const path of ['design-tokens.css', 'tokens.html', 'auth-tokens.js', 'token-helper.mjs', 'password-icon.svg', 'secret-banner.png', 'tokens-font.woff2', 'design-tokens/colors.json', 'server.crt', 'ca.cer', 'id_rsa.pub', 'secretary.txt', 'environment.md', 'deploy-key.pub', 'keyboard.md', 'keynote.txt', 'design-keys.md', 'monkeys.csv', 'master-keynote.md', 'key-results.md', 'primary_key.sql', 'tokenizer.json', 'tokenization.md', 'compass.md', 'passport.md', '记账凭证.xlsx', '关键词.csv', '密封件.xlsx', 'password-reset.tsx', '密码页.png', 'vite.env.d.ts', 'query.key.ts', '周报.md', 'a.xlsx', '.github/x.yml', 'pages/'])
+      expect(sealed(path), path).toBe(false)
+    const { folder } = laid(); for (const name of ['.git', 'design-tokens', 'secrets']) mkdirSync(join(folder, name)); writeFileSync(join(folder, 'secrets', 'prod.yaml'), 'x')
+    expect(await lookInto(folder, '')).toMatchObject({ entries: [{ name: '.git', kind: 'folder', sealed: true }, { name: 'design-tokens' }, { name: 'pages' }, { name: 'secrets', kind: 'folder', sealed: true }, { name: '.env', kind: 'file', bytes: 5, sealed: true }, { name: '周报.md' }] })
+    expect(JSON.stringify(await lookInto(folder, '')).match(/sealed/g)).toHaveLength(3); expect(await lookInto(folder, 'secrets')).toMatchObject({ entries: [{ name: 'prod.yaml', sealed: true }] })
+    for (const path of ['.env', 'secrets/prod.yaml']) { expect(await lookInto(folder, path), path).toMatchObject({ kind: 'file', sealed: true }); expect(await refused(() => openFile(folder, path)), path).toEqual([403, 'sealed']) }
+  })
+
+  it('is not read either when the session itself works in a folder such as .ssh, or below one', async () => {
+    const { folder } = laid(), keys = join(folder, '.ssh', 'work'); mkdirSync(keys, { recursive: true }); for (const at of [join(folder, '.ssh', 'github'), join(keys, 'config')]) writeFileSync(at, 'x')
+    for (const [at, path] of [[join(folder, '.ssh'), 'github'], [keys, 'config']] as const) {
+      expect(await refused(() => openFile(at, path)), path).toEqual([403, 'sealed']); expect(await lookInto(at, path), path).toMatchObject({ kind: 'file', sealed: true })
+      const { entries } = await lookInto(at, '') as { entries: { sealed?: true }[] }; expect(entries.length).toBeGreaterThan(0); expect(entries.every(entry => entry.sealed === true)).toBe(true)
+    }
+    // A project may be named after passwords: such a word counts from the session's folder on.
+    const named = join(folder, 'password-manager'); mkdirSync(named); writeFileSync(join(named, 'plan.md'), 'x'); expect(await lookInto(named, 'plan.md')).toEqual({ folder: named, path: 'plan.md', kind: 'file', bytes: 1, mtimeMs: expect.any(Number), type: 'text/markdown; charset=utf-8' })
+    expect(await refused(() => openFile(folder, 'password-manager/plan.md'))).toEqual([403, 'sealed'])
+  })
+
+  it('goes by its name on the disk, which may be another than the one it was asked for by', async () => {
+    // As on Windows, where a file has a short name too, and on a disk that takes one letter for another.
+    const { folder } = laid(); linkSync(join(folder, '.env'), join(folder, 'ENV~1'))
+    const real = vi.mocked(fs.realpathSync.native), found = real.getMockImplementation()!, short = (): void => { real.mockImplementationOnce(found).mockImplementationOnce((() => join(folder, '.env')) as never) }
+    short(); expect(await lookInto(folder, 'ENV~1')).toMatchObject({ path: '.env', sealed: true }); short(); expect(await refused(() => openFile(folder, 'ENV~1'))).toEqual([403, 'sealed'])
+  })
+})
+
+describe('what is told of a folder and of a file', () => {
+  it('has the names, the folders first, and asks the disk about no more than it names', async () => {
+    const { folder } = laid(), many = join(folder, 'many'); mkdirSync(many); for (const name of ['z', 'b']) mkdirSync(join(many, name)); symlinkSync(folder, join(many, 'a-link'))
+    for (let n = 0; n < 700; n++) writeFileSync(join(many, `f${String(n).padStart(4, '0')}`), 'x')
+    vi.mocked(lstat).mockClear(); const shown = await lookInto(folder, 'many'); expect(lstat).toHaveBeenCalledTimes(499)
+    expect(shown).toMatchObject({ path: 'many', kind: 'folder', cut: true }); const { entries } = shown as Extract<typeof shown, { kind: 'folder' }>
+    expect(entries).toHaveLength(500); expect(entries.slice(0, 4)).toEqual([{ name: 'b', kind: 'folder', mtimeMs: expect.any(Number) }, { name: 'z', kind: 'folder', mtimeMs: expect.any(Number) }, { name: 'a-link', kind: 'other' }, { name: 'f0000', kind: 'file', bytes: 1, mtimeMs: expect.any(Number) }])
+    expect(await lookInto(folder, 'pages')).toEqual({ folder, path: 'pages', kind: 'folder', entries: [{ name: 'one.html', kind: 'file', bytes: 12, mtimeMs: expect.any(Number) }] })
+    // One that went away meanwhile does not take the others with it.
+    vi.mocked(lstat).mockRejectedValueOnce(new Error('gone')); expect(await lookInto(folder, 'pages')).toMatchObject({ entries: [{ name: 'one.html', kind: 'file' }] })
+  })
+
+  it('opens nothing but a file: no folder, no pipe', async () => {
+    const { folder } = laid(); execFileSync('mkfifo', [join(folder, 'pipe')])
+    expect(await lookInto(folder, 'pipe')).toEqual({ folder, path: 'pipe', kind: 'other' }); for (const path of ['pages', '', 'pipe']) expect(await refused(() => openFile(folder, path)), path).toEqual([409, 'not-a-file'])
+  })
+
+  it('does not take what was put in the place of the one it looked at', async () => {
+    const { folder, beside } = laid(), swap = join(folder, 'swap'), path = 'swap/other.txt', away = (): void => { fs.rmSync(swap, { recursive: true }); symlinkSync(beside, swap) }, again = (): void => { fs.rmSync(swap, { recursive: true, force: true }); mkdirSync(swap); writeFileSync(join(folder, path), 'mine') }
+    again(); const { fd, ...about } = openFile(folder, path); fs.closeSync(fd); expect(about).toEqual({ path, name: 'other.txt', bytes: 4, mtimeMs: expect.any(Number), type: 'text/plain; charset=utf-8' })
+    before(fs.openSync, away); expect(await refused(() => openFile(folder, path))).toEqual([404, 'not-found']); expect(() => fs.fstatSync(vi.mocked(fs.openSync).mock.results.at(-1)!.value as number)).toThrow('EBADF')
+    // The same number on another volume is another file. Some versions of Node on Windows know no volume of what is looked at by its path: then the number has to do.
+    const seen = vi.mocked(fs.fstatSync), real = seen.getMockImplementation()!, on = (volume: number): void => { seen.mockImplementationOnce(((fd: number) => Object.assign(real(fd) as fs.Stats, { dev: volume })) as never) }
+    again(); on(7); expect(await refused(() => openFile(folder, path))).toEqual([404, 'not-found'])
+    const look = vi.mocked(fs.lstatSync), plain = look.getMockImplementation()!; look.mockImplementation(((at: string) => Object.assign(plain(at) as fs.Stats, { dev: 0 })) as never); on(7); const known = openFile(folder, path); look.mockImplementation(plain); fs.closeSync(known.fd); expect(known.path).toBe(path)
+    // Nor what lies elsewhere by the time its real place is asked for: the folder of the session is asked first.
+    again(); before(fs.realpathSync.native, () => { before(fs.realpathSync.native, away) }); expect(await refused(() => openFile(folder, path))).toEqual([403, 'outside'])
+    // Nobody writes into this pipe: whoever waited for that would wait for good.
+    again(); before(fs.openSync, () => { fs.rmSync(join(folder, path)); execFileSync('mkfifo', [join(folder, path)]) }); expect(await refused(() => openFile(folder, path))).toEqual([404, 'not-found'])
+  })
+})
+
+describe('the bytes of a file', () => {
+  it.each([
+    [undefined, [0, 10, false]], ['bytes=0-3', [0, 4, true]], ['bytes=4-', [4, 10, true]], ['bytes=-4', [6, 10, true]], ['bytes=0-99', [0, 10, true]], ['bytes=-99', [0, 10, true]],
+    ['bytes=10-12', undefined], ['bytes=-0', undefined], [`bytes=${'9'.repeat(400)}-`, undefined], ['bytes=0-1,2-3', [0, 10, false]], ['bytes=5-2', [0, 10, false]], ['bytes=-', [0, 10, false]], ['lines=1-2', [0, 10, false]],
+  ])('are those a header asks for: %s', (range, wanted) => {
+    const part = partOf(range, 10); expect(part && [part.from, part.to, part.part]).toEqual(wanted)
+  })
+
+  it('all go out, or the connection is cut', async () => {
+    const { folder } = laid(), path = join(folder, 'long.bin'), all = Buffer.from(Array.from({ length: 200_000 }, (_, n) => n % 251)); writeFileSync(path, all)
+    const sent = async (part: { from: number; to: number }, meanwhile = (): void => {}): Promise<Buffer | string> => {
+      const { fd } = openFile(folder, 'long.bin'), res = new PassThrough(), came: Buffer[] = []; meanwhile(); sendPart(fd, part, res as never)
+      try { for await (const piece of res) came.push(piece as Buffer) } catch (error) { expect(() => fs.fstatSync(fd)).toThrow('EBADF'); return (error as Error).message }
+      await vi.waitFor(() => { expect(() => fs.fstatSync(fd)).toThrow('EBADF') }); return Buffer.concat(came)
+    }
+    expect(await sent({ from: 0, to: all.length })).toEqual(all); expect(await sent({ from: 70_000, to: 140_001 })).toEqual(all.subarray(70_000, 140_001)); expect(await sent({ from: 7, to: 7 })).toEqual(Buffer.alloc(0))
+    expect(await sent({ from: 0, to: all.length }, () => { truncateSync(path, 100) })).toContain('shorter')
+    // Whoever asked goes away in the middle: the file is not left open.
+    writeFileSync(path, all); const { fd } = openFile(folder, 'long.bin'), res = new PassThrough({ highWaterMark: 1 }); sendPart(fd, { from: 0, to: all.length }, res as never); await once(res, 'readable'); res.destroy(); await vi.waitFor(() => { expect(() => fs.fstatSync(fd)).toThrow('EBADF') })
+  })
+})
