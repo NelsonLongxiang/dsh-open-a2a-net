@@ -498,3 +498,48 @@ describe('a page that another machine brings', () => {
       block({ type: 'tool-call', id: { deep: [[]] }, name: 'n', arguments: '' }), answer(null), answer({ content: [] }), answer({ toolCallId: 5, content: [] }), answer({ toolCallId: 'c' })]) expect(brought(bad), JSON.stringify(bad)).toBeUndefined()
   })
 })
+
+describe('unanswered ask_user_question detection in dshLast', () => {
+  const userLine = (kind?: string, text = 'go') => ({ type: 'user/message', data: { content: [{ type: 'text', text }], ...(kind === undefined ? {} : { source: { kind } }) } })
+  const asst = (text = 'continuing') => ({ type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text }] } } })
+  const ptc = (q: string, isError: boolean, code?: string) => ({
+    type: 'tool/ptc-dispatch',
+    data: { rootCallId: 'rc1', parentCallId: 'rc1', subCallId: 'rc1:ptc:1', name: 'ask_user_question', arguments: { questions: [{ id: 'q1', question: q }] }, isError, ...(code ? { error: { name: 'UserQuestionError', code } } : {}), content: [{ type: 'text', text: isError ? 'aborted' : '{"answers":[]}' }] },
+  })
+  const seqd = (...items: object[]) => items.map((e, i) => ({ ...e, seq: i, time: 1000 + i * 10 }))
+
+  it('detects timed-out run_code ask_user_question (ASK_ABORTED), ignores answered/other errors/direct calls, and clears on person message', () => {
+    const base = seqd(userLine('user'), { type: 'turn/start', data: {} }, ptc('Ship v1?', true, 'ASK_ABORTED'), asst('Proceeding'), { type: 'turn/end', data: { reason: { kind: 'completed' } } })
+    expect(dshLast(base, 200).unanswered).toEqual({ what: 'Ship v1?', at: 1020 })
+
+    // Cleared by user, user-question-reply, and a2a-owner-proxy; NOT cleared by schedule or a2a-relay
+    for (const spoke of ['user', 'user-question-reply', 'a2a-owner-proxy']) {
+      expect(dshLast(seqd(...base, userLine(spoke, 'ok')), 200).unanswered, spoke).toBeUndefined()
+    }
+    for (const nonPerson of ['schedule', 'a2a-relay', 'peer']) {
+      expect(dshLast(seqd(...base, userLine(nonPerson, 'tick'), asst('done')), 200).unanswered, nonPerson).toEqual({ what: 'Ship v1?', at: 1020 })
+    }
+
+    // Answered (isError: false) or non-ASK_ABORTED error -> undefined
+    expect(dshLast(seqd(userLine('user'), ptc('Answered?', false), asst('ok')), 200).unanswered).toBeUndefined()
+    expect(dshLast(seqd(userLine('user'), ptc('Cancelled?', true, 'ASK_CANCELLED'), asst('ok')), 200).unanswered).toBeUndefined()
+  })
+
+  it('ignores asks in a turn stopped by the owner, and stops walking after 2000 events', () => {
+    const stopped = seqd(userLine('user'), { type: 'turn/start', data: {} }, ptc('Stopped?', true, 'ASK_ABORTED'), { type: 'turn/end', data: { reason: { kind: 'aborted', reason: { kind: 'user' } } } })
+    expect(dshLast(stopped, 200).unanswered).toBeUndefined()
+
+    const far = seqd(ptc('Too far back?', true, 'ASK_ABORTED'), ...Array.from({ length: 2005 }, () => ({ type: 'step/start', data: {} })), asst('recent'))
+    expect(dshLast(far, 200).unanswered).toBeUndefined()
+  })
+
+  it('lets the latest ask_user_question decide: later answered in run_code, later direct call, or a newer open ask all clear unanswered', () => {
+    const timedOut = [userLine('user'), { type: 'turn/start', data: {} }, ptc('Old timed out?', true, 'ASK_ABORTED'), asst('going on')]
+    // 1. Later answered inside run_code
+    expect(dshLast(seqd(...timedOut, ptc('New answered in run_code?', false), asst('ok')), 200).unanswered).toBeUndefined()
+    // 2. Later direct ask_user_question asked & answered
+    expect(dshLast(seqd(...timedOut, { type: 'tool/call', data: { callId: 'c-direct', name: 'ask_user_question', arguments: '{}' } }, { type: 'tool/result', data: { message: { role: 'tool', toolCallId: 'c-direct', content: [] } } }, asst('ok')), 200).unanswered).toBeUndefined()
+    // 3. Newer ask_user_question currently open (in run_code)
+    expect(dshLast(seqd(...timedOut, { type: 'tool/ptc-dispatch-start', data: { rootCallId: 'rc2', parentCallId: 'rc2', subCallId: 'rc2:ptc:1', name: 'ask_user_question' } }), 200).unanswered).toBeUndefined()
+  })
+})

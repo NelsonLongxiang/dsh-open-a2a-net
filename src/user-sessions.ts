@@ -300,7 +300,7 @@ function hostZone(value: unknown): string | undefined {
 }
 
 /** Whether these words may come from whoever brings them. The owner's own never come from a delegate that is not expressly given that right, nor from a session. */
-function speakerRefusal(speaker: Speaker | undefined | null, { delegate, scope, callerTaint }: OwnerPromptInput): UserRefusal | undefined {
+export function speakerRefusal(speaker: Speaker | undefined | null, { delegate, scope, callerTaint }: Pick<OwnerPromptInput, 'delegate' | 'scope' | 'callerTaint'>): UserRefusal | undefined {
   const brings = (action: OwnerAction): boolean => delegate.id === null || (scope?.includes(action) ?? action === 'session.prompt')
   if (speaker === null) return refuse(400, 'speaker', "speaker must be { kind: 'owner' | 'colleague' | 'agent', id, name }, with an id of at most 64 and a name of at most 32 characters")
   if (speaker?.kind === 'colleague') return refuse(403, 'speaker-not-open', 'a colleague cannot speak to a session from outside yet; nothing was delivered')
@@ -398,6 +398,7 @@ export interface UserSessionRow extends Omit<ReportedSession, 'state'> {
   readonly state?: string
   /** Of a session of this host that has stopped with an `error`: how its last turn broke off. */
   readonly failed?: BrokenOff
+  readonly unanswered?: { readonly what: string; readonly at: number }
   /** When a session of this host that is at work last did something: a line in its log, or a piece of an answer that came in. */
   readonly activeAt?: number
   /** The machine it runs on, and for one that another machine tells of when that was. */
@@ -425,6 +426,7 @@ export interface UserSessionListDeps extends UserSessionsDeps {
   said?(id: string): ReportedSession['said'] | undefined
   /** How its last turn broke off, when no other has begun. */
   failed?(id: string): BrokenOff | undefined
+  unanswered?(id: string): { readonly what: string; readonly at: number } | undefined
   /** What it asks of a person and nobody has answered yet. */
   asked?(id: string): readonly OwnerMatter[]
   /** The machine this host runs on. */
@@ -452,12 +454,12 @@ export function listUserSessions(deps: UserSessionListDeps, filter: { team?: str
     const team = deps.team(id)
     if (filter.team !== undefined && team !== filter.team) continue
     const live = deps.live(id)
-    const mtimeMs = deps.mtimeMs(id), said = deps.said?.(id), asked = deps.asked?.(id) ?? []
+    const mtimeMs = deps.mtimeMs(id), said = deps.said?.(id), asked = deps.asked?.(id) ?? [], unanswered = deps.unanswered?.(id)
     const seat = live ? seatState(deps.agent(id)) : {}, queued = live ? 0 : deps.waiting?.(id) ?? 0, joined = deps.joined(id), archived = deps.archived(id), hears = joined && !archived
     rows.push({
       id, name: deps.name(id), team, joined, live, archived, role: deps.role(id), harness: 'dsh', ...(deps.machine === undefined ? {} : { machine: deps.machine }),
       can: [...(mtimeMs !== undefined ? ['read'] : []), ...(hears ? ['say'] : []), ...(hears && live ? ['stop'] : []), ...(hears && deps.chooses === true ? ['model'] : [])],
-      ...standsNow(live ? atWork(deps.agent(id), deps.heardAt?.(id)) : { state: 'idle' }, asked.length > 0, () => deps.failed?.(id)), ...(asked.length > 0 ? { waiting: asked } : {}),
+      ...standsNow(live ? atWork(deps.agent(id), deps.heardAt?.(id)) : { state: 'idle' }, asked.length > 0, () => deps.failed?.(id)), ...(asked.length > 0 ? { waiting: asked } : {}), ...(unanswered !== undefined ? { unanswered } : {}),
       ...(deps.accepting?.(id) !== undefined ? { accepting: deps.accepting(id) } : {}),
       ...(live ? seat : queued > 0 ? { queued } : {}), ...(said !== undefined ? { said } : {}), ...(mtimeMs !== undefined ? { mtimeMs } : {}),
     })

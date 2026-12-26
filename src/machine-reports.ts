@@ -21,6 +21,9 @@ const SESSIONS_MAX = 200
 /** How much a row says of a session's last words. */
 export const SAID_MAX = 2000
 
+/** One question a session asks of a person, rebuilt field-by-field for the owner's list. */
+export interface AskedQuestion { readonly id: string; readonly question: string; readonly header?: string; readonly detail?: string; readonly options?: ReadonlyArray<{ readonly label: string; readonly description?: string }>; readonly multiSelect?: boolean; readonly cut?: true }
+
 /** One thing a session waits for its owner to decide. It stands until the session takes it off, whatever the session does meanwhile. */
 export interface OwnerMatter {
   readonly what: string
@@ -30,6 +33,8 @@ export interface OwnerMatter {
   readonly seq?: number
   /** Of a session of this host: the tool call that asks, when DSH names it. */
   readonly call?: string
+  /** Issued by this plugin when the question can be answered through POST /__dsh_a2a/user/session/answer. */
+  readonly key?: string; readonly questions?: readonly AskedQuestion[]; readonly until?: number
 }
 
 /** One session of a harness, as its machine tells of it. */

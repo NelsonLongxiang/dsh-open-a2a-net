@@ -10,6 +10,7 @@
 import { closeSync, fstatSync, openSync, readSync } from 'node:fs'
 import { zstdDecompressSync } from 'node:zlib'
 import type { IndexedEvents } from './session-events.ts'
+import { questionLine } from './owner-asks.ts'
 import { readSpeaker, type Speaker } from './superagent/host/owner-delegate-scope.ts'
 import { scanZstdFramesFromFd, TRANSCRIPT_MAX_DECOMPRESSED_BYTES, TRANSCRIPT_MAX_STREAMING_TAIL_BYTES } from './session-transcript.ts'
 
@@ -373,15 +374,20 @@ function* dshEventsBack(from: IndexedEvents | string, ms: number): Generator<Rec
 const GOES_ON: ReadonlySet<unknown> = new Set(['turn/start', 'step/start', 'tool/call', 'tool/ptc-dispatch-start', 'tool/ptc-dispatch'])
 /** How the last turn of a DSH session broke off (`brokeOff`), when, and after which words to it: their `seq`, when they stand no further back than a log is read. */
 export interface BrokenOff { readonly code: string; readonly at: number; readonly after?: number }
+/** Message sources that count as a person speaking (clearing a prior unanswered `ask_user_question`). */
+const PERSON_SPOKE: ReadonlySet<unknown> = new Set(['user', 'user-question-reply', 'a2a-owner-proxy'])
+/** Log events that represent an `ask_user_question` call; the newest one decides whether the last ask went unanswered. */
+const ASK_EVENTS: ReadonlySet<unknown> = new Set(['tool/call', 'tool/ptc-dispatch-start', 'tool/ptc-dispatch'])
 /**
  * What a DSH session itself said last, no more than `most` characters of it (none are looked for with 0), and how its last turn broke off, when it did and no
  * other has begun. A log is not looked through for longer than `ms`. It is read of a session that is not loaded: a turn without an end is one in whose middle
  * the host went down.
  */
-export function dshLast(from: IndexedEvents | string, most: number, ms = Infinity): { readonly said?: { readonly text: string; readonly at: number }; readonly failed?: BrokenOff } {
+export function dshLast(from: IndexedEvents | string, most: number, ms = Infinity): { readonly said?: { readonly text: string; readonly at: number }; readonly failed?: BrokenOff; readonly unanswered?: { readonly what: string; readonly at: number } } {
   let said: { text: string; at: number } | undefined, code: string | undefined, at = 0, after: number | undefined, newest = 0, over = false
+  let unanswered: { what: string; at: number } | undefined, askOver = most === 0, seen = 0
   for (const { type, seq, time, data } of dshEventsBack(from, ms)) {
-    const { message, reason, source } = object(data), when = count(time) ? time : 0
+    const rec = object(data), { message, reason, source } = rec, when = count(time) ? time : 0
     newest ||= when
     if (most > 0 && said === undefined && type === 'assistant/message' && when > 0) {
       const text = blocks(object(message).content).flatMap(block => block.type === 'text' ? [block.text] : []).join('\n').trim()
@@ -393,9 +399,19 @@ export function dshLast(from: IndexedEvents | string, most: number, ms = Infinit
       if (type === 'turn/start') over = true
       else if (type === 'user/message' && after === undefined && count(seq) && SPEAKS.has(object(source).kind ?? 'user')) after = seq
     }
-    if (over && (said !== undefined || most === 0)) break
+    if (!askOver) {
+      if (++seen > 2000 || (type === 'user/message' && PERSON_SPOKE.has(object(source).kind ?? 'user')) || (type === 'turn/end' && object(reason).kind === 'aborted' && object(object(reason).reason).kind === 'user')) askOver = true
+      else if (ASK_EVENTS.has(type) && rec.name === 'ask_user_question') {
+        askOver = true
+        if (type === 'tool/ptc-dispatch' && rec.isError === true && object(rec.error).code === 'ASK_ABORTED') {
+          const what = questionLine(Array.isArray(object(rec.arguments).questions) ? object(rec.arguments).questions as ReadonlyArray<{ readonly question?: unknown }> : [])
+          if (what !== '' && (when || newest) > 0) unanswered = { what, at: when || newest }
+        }
+      }
+    }
+    if (over && askOver && (said !== undefined || most === 0)) break
   }
-  return { ...(said === undefined ? {} : { said }), ...(code === undefined ? {} : { failed: { code, at, ...(after === undefined ? {} : { after }) } }) }
+  return { ...(said === undefined ? {} : { said }), ...(code === undefined ? {} : { failed: { code, at, ...(after === undefined ? {} : { after }) } }), ...(unanswered === undefined ? {} : { unanswered }) }
 }
 
 type EventsOf = (row: Record<string, unknown>, at: number) => readonly PageEvent[]
