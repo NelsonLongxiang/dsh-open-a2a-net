@@ -217,6 +217,29 @@ describe('#739 rereview R1: no card goes out before the version read settles, on
   })
 })
 
+it('a ticket accepted while the version read is pending goes to its member once it settles, not before', async () => {
+  const { SuperagentHost } = await import('../../src/superagent/host/index.ts')
+  const { routeItem } = await import('../../src/superagent/host/tools.ts')
+  const sent: string[] = []
+  let known = false
+  const h = new SuperagentHost({
+    canvasTeam: (name: string) => name === 'team' ? { local: ['session-r', 'session-m'], remote: [] } : undefined, home: mkdtempSync(join(tmpdir(), 'sa-ygl-')), logger: { info: () => {}, warn: () => {} },
+    deliverToSession: (id: string, text: string) => { if (id === 'session-m') sent.push(text); return true }, interval: () => () => {}, memberTurn: () => ({ quiet: true, text: '' }), sessionName: (id: string) => id, yglReady: () => known,
+  } as never)
+  expect(h.saveSettings({ canvas: 'team', router: 'session-r' }, () => true)).toMatchObject({ ok: true })
+  h.start()
+  const { triggerId } = h.request('数一数') as { triggerId: string }
+  expect(routeItem(h, { trigger_id: triggerId, kind: 'accept', title: '数数', scope: 's', reason: 'r' } as never)).toMatchObject({ ok: true })
+  await new Promise(r => setTimeout(r, 10))
+  h.resumeHeld()
+  await new Promise(r => setTimeout(r, 10))
+  expect(sent).toEqual([])
+  known = true
+  h.resumeHeld()
+  await vi.waitFor(() => { expect(sent).toEqual([expect.stringMatching(/^\[superagent assignment\]/)]) })
+  await h.stop()
+})
+
 describe('ygl-trees single tool (Y1f): sessions that have mcp__ygl__trees', () => {
   const treesOnly = (id: string, name: string) => name === 'mcp__ygl__trees' && (id === 'session-m' || id === 'session-r')
   it('a member with only trees gets the steps named for trees; the router with only trees is told the project; ready is reminded', async () => {

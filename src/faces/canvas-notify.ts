@@ -33,6 +33,7 @@ import type { PeerStore } from '../peer-store.ts'
 import type { CardCacheEntry } from '../runtime.ts'
 import type { OriginClaimTarget } from '../origin-claim.ts'
 import { attended, registerFace } from './route-policy.ts'
+import { unattended } from '../unattended.ts'
 
 /** Coalesce a burst of store writes (a drag that adds three members) into one ping. */
 export const CANVAS_NOTIFY_DEBOUNCE_MS = 400
@@ -157,7 +158,7 @@ export function registerCanvasNotify(webServer: WebServer, d: CanvasNotifyDeps):
     while (lastRefresh.size > CANVAS_REFRESH_TRACK_CAP) {
       lastRefresh.delete(lastRefresh.keys().next().value!)
     }
-    void refreshPeerCard(d, url)
+    unattended(d.logger, `a2a: reading the card of ${url} again`, () => refreshPeerCard(d, url))
   }
   let disposed = false
   ctx.effect(() => () => {

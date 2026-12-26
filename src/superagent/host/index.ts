@@ -2588,7 +2588,7 @@ export class SuperagentHost {
   /** Whether cards that depend on the installed ygl-trees may go out yet (#739 review R1). */
   private yglReady(): boolean { return this.d.yglReady?.() !== false }
   /** Send what the ygl-trees barrier held: undelivered candidates and waiting launches. */
-  resumeHeld(): void { if (this.yglReady()) unattended(this.d.logger, 'superagent: sending what waited', () => { this.flushCandidates(); this.executor.launch() }) }
+  resumeHeld(): void { unattended(this.d.logger, 'superagent: sending what waited', () => { this.flushCandidates(); this.executor.launch() }) }
   private ensureYglProject(): void { const project = this.yglProject(); if (project !== undefined) { try { this.d.ensureYglProject?.(project) } catch { /* best effort */ } } }
   private yglRouterLines(router: string): string[] {
     const project = this.yglProject()
@@ -4373,7 +4373,7 @@ export class SuperagentHost {
     for (const { ticketId, why } of moved) {
       const ticket = this.store.tickets.get(ticketId)
       if (ticket === undefined) continue
-      this.relayReport(ticketId, 'waiting', `${words[why] ?? why}，问题按原路交给人。`)
+      unattended(this.d.logger, `superagent: passing on the question of ticket ${ticketId}`, () => { this.relayReport(ticketId, 'waiting', `${words[why] ?? why}，问题按原路交给人。`) })
     }
     if (moved.length > 0) this.pass()
   }
@@ -6130,7 +6130,7 @@ export class SuperagentHost {
       const claimed = cards.claim(card.by, card.id)
       if (!claimed.ok) return reject({ ok: false, code: claimed.code, error: claimed.error })
       try { this.decisions.decide(card.id, { ...decider, at, text: answer, ...choice }, stored) } catch { cards.release(card.by, card.id); return { ok: false, code: 'storage', error: 'the decision could not be saved; nothing ran' } }
-      void cards.run(card.by, card.id, `owner browser P0 card ${card.id} hash ${claimed.entry.hash.slice(0, 12)}`)
+      unattended(this.d.logger, `superagent: the blueprint of card ${card.id}`, () => cards.run(card.by, card.id, `owner browser P0 card ${card.id} hash ${claimed.entry.hash.slice(0, 12)}`))
       return { ok: true, approved: true, claimed: true }
     }
     if (card.source === 'health' && card.orphanStop !== undefined) {

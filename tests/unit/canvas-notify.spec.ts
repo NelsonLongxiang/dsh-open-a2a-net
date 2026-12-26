@@ -3,6 +3,7 @@
  * after a change ping or a relayed edit.
  */
 import { EventEmitter } from 'node:events'
+import { format } from 'node:util'
 import { generateKeyPairSync } from 'node:crypto'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ORIGIN_CLAIM_CALLER_NOT_ASCII, signOriginClaim } from '../../src/origin-claim.ts'
@@ -28,6 +29,15 @@ function deps(answers: Array<A2aPeerCard | undefined>, start?: A2aPeerCard) {
       return next
     },
   }
+}
+
+/** Tell the face that a canvas of the host at `url` changed. */
+const pings = (face: (req: any, res: any) => void) => async (url: string): Promise<{ ok: boolean; refreshed?: number; deferred?: number }> => {
+  const req = Object.assign(new EventEmitter(), { method: 'POST', headers: { 'x-a2a-caller-url': url }, destroy: () => {} })
+  const answer = new Promise<string>(done => { face(req, { writeHead: () => {}, end: done }) })
+  req.emit('data', Buffer.from('{}'))
+  req.emit('end')
+  return JSON.parse(await answer) as { ok: boolean; refreshed?: number; deferred?: number }
 }
 
 describe('refreshPeerCard', () => {
@@ -57,10 +67,10 @@ describe('refreshPeerCard', () => {
 describe('change ping recipients', () => {
   afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals() })
 
-  async function harness(opts: { originClaimHeaders?: CanvasNotifyDeps['originClaimHeaders']; answer?: string } = {}) {
+  async function harness(opts: { originClaimHeaders?: CanvasNotifyDeps['originClaimHeaders']; answer?: string; cachedCardFetch?: CanvasNotifyDeps['cachedCardFetch'] } = {}) {
     vi.useFakeTimers()
     const pinged: string[] = []
-    const debug: string[] = []
+    const debug: string[] = [], warned: string[] = []
     // gh#193: pings go through the host's guarded peer fetch, never the global one.
     vi.stubGlobal('fetch', async () => { throw new Error('canvas pings must use d.peerFetch') })
     const linked = new Set([URL_A])
@@ -69,20 +79,27 @@ describe('change ping recipients', () => {
     const cardCache = new Map<string, CardCacheEntry>([[URL_A, { at: Date.now(), card: card('A') }]])
     const d = {
       ctx: { effect: (fn: () => unknown) => { fn() } },
-      logger: { debug: (line: string) => { debug.push(line) } },
+      logger: { debug: (line: string) => { debug.push(line) }, warn: (line: string, ...args: unknown[]) => { warned.push(format(line, ...args)) } },
       peerStore: { list: () => tracked },
       canvasStore: { onChange: (fn: () => void) => { change = fn; return () => {} } },
       cardCache,
       originClaimHeaders: opts.originClaimHeaders ?? (() => ({})),
-      verifyOriginClaim: async () => ({ ok: false, reason: 'absent' }),
+      verifyOriginClaim: async () => ({ ok: true, caller: 'A', callerUrl: URL_A, card: card('A') }),
       callerLinkedToThisHost: (_c: string, url: string) => linked.has(url),
-      cachedCardFetch: async () => undefined,
+      cachedCardFetch: opts.cachedCardFetch ?? (async () => undefined),
       peerFetch: async (url: string) => { pinged.push(url); return new Response(opts.answer ?? '{"ok":true}') },
     } as unknown as CanvasNotifyDeps
-    registerCanvasNotify({ register: () => () => {} } as never, d)
+    let face!: (req: any, res: any) => void
+    registerCanvasNotify({ register: (route: { handler: typeof face }) => { face = route.handler; return () => {} } } as never, d)
     const flush = async (): Promise<void> => { change(); await vi.advanceTimersByTimeAsync(CANVAS_NOTIFY_DEBOUNCE_MS + 10) }
-    return { pinged, linked, tracked, flush, debug }
+    return { pinged, linked, tracked, flush, debug, warned, ping: pings(face) }
   }
+
+  it('a card that cannot be read again after a change over there is a line in the log', async () => {
+    const { ping, warned } = await harness({ cachedCardFetch: async () => { throw new Error('no file left') } })
+    expect(await ping(URL_A)).toEqual({ ok: true, refreshed: 1, deferred: 0 })
+    await vi.waitFor(() => { expect(warned).toEqual([expect.stringMatching(new RegExp(`^a2a: reading the card of ${URL_A} again failed: Error: no file left\\n +at `))]) })
+  })
 
   it('a peer whose link the change just ended still hears about that change, once', async () => {
     const { pinged, linked, flush } = await harness()
@@ -149,18 +166,7 @@ describe('change ping recipients', () => {
     } as unknown as CanvasNotifyDeps
     registerCanvasNotify({ register: (route: { handler: (req: any, res: any) => void }) => { handler = route.handler; return () => {} } } as never, d)
 
-    const ping = async (url: string): Promise<{ ok: boolean; refreshed?: number; deferred?: number }> => {
-      const req = Object.assign(new EventEmitter(), { method: 'POST', headers: { 'x-a2a-caller-url': url }, destroy: () => {} })
-      let body = ''
-      let resolve!: () => void
-      const done = new Promise<void>(r => { resolve = r })
-      const res = { writeHead: () => {}, end: (text: string) => { body = text; resolve() } }
-      handler(req, res)
-      req.emit('data', Buffer.from('{}'))
-      req.emit('end')
-      await done
-      return JSON.parse(body) as { ok: boolean; refreshed?: number; deferred?: number }
-    }
+    const ping = pings((req, res) => { handler(req, res) })
 
     for (const url of urls) {
       expect(await ping(url)).toEqual({ ok: true, refreshed: 1, deferred: 0 })

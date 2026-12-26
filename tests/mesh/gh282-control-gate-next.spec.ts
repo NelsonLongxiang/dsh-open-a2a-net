@@ -17,7 +17,7 @@ import { SuperagentTeams } from '../../src/superagent/host/teams.ts'
 import { TaskLedger } from '../../src/task-ledger.ts'
 import { MAX_LAYOUT_BODY_BYTES } from '../../src/transport-caps.ts'
 import { VerifiedUnadmittedRing } from '../../src/verified-unadmitted.ts'
-import { bootNode, MockGuiConnection, mockGuiLogin, reservePort, tmpHome } from './harness.ts'
+import { bootNode, MockGuiConnection, mockGuiLogin, reservePort, tmpHome, warned } from './harness.ts'
 
 // This fixture reads HTTP refusals only: no node here starts the machine's ygl-trees (its bootstrap can outlive the node).
 vi.mock('../../src/superagent/host/ygl-home.ts', async importOriginal => ({
@@ -162,7 +162,7 @@ describe('#282 S1 R5 control gate refusals', () => {
       const agent = a!.agents.agent!, session = `alpha/${String(agent.id).slice(8, 16)}`
       expect((await fetch(`${a!.baseUrl}/__dsh_a2a/join`, { method: 'POST', body: JSON.stringify({ id: agent.id }) })).status).toBe(200)
       await vi.waitFor(async () => { expect(await says('alpha')).toMatchObject({ status: 200, delivered: true }) })
-      const recorded = vi.spyOn(IdempotencyStore.prototype, 'recordOutcome').mockImplementation(refuses)
+      const recorded = vi.spyOn(IdempotencyStore.prototype, 'recordOutcome').mockImplementation(refuses), told = warned(a!.ctx)
       try {
         Object.defineProperty(agent.session, 'events', { get: refuses, configurable: true })
         expect(await within2s(says('alpha'))).toMatchObject({ status: 500, acceptance: 'unknown' })
@@ -170,6 +170,7 @@ describe('#282 S1 R5 control gate refusals', () => {
         a!.ctx.emit('agent/disposed', { agent } as never)
         a!.agents.agent = undefined
         expect(await within2s(says(session))).toMatchObject({ status: 500, acceptance: 'unknown' })
+        expect(told).toEqual(Array(2).fill(expect.stringMatching(/^a2a: direct request callback failed: Error: not now\n +at /)))
         expect(recorded.mock.calls.map(call => (call[1] as { error?: string }).error)).toEqual([expect.stringContaining('rejected the message'), expect.stringContaining('waking the session')])
       } finally { recorded.mockRestore() }
       const report = vi.spyOn(VerifiedUnadmittedRing.prototype, 'list').mockImplementation(refuses)

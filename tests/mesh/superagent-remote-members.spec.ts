@@ -24,7 +24,7 @@ const tool = async (n: MeshNode, name: string, args: Record<string, unknown>): P
 const texts = (n: MeshNode): string[] => n.steered.map(p => typeof p === 'string' ? p : JSON.stringify(p))
 
 describe('superagent members on other hosts', () => {
-  it.each(['null', '7'])('a member hears of an answer %s of the team\'s host as a refusal, and has nobody to write to by it', async answer => {
+  it.each(['null', '7', '[]'])('a member hears of an answer %s of the team\'s host as a refusal, and has nobody to write to by it', async answer => {
     const [pA, pB] = await Promise.all([reservePort(), reservePort()])
     const common = { sessionNodes: true, superagent: true, silent: true }
     const A = await bootNode({ name: 'A', session: 'hostA', team: 'alpha', agentId: R_ID, port: pA, peers: [url(pB)], home: tmpHome(), ...common } as never)
