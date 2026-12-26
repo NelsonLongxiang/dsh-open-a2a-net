@@ -502,20 +502,43 @@ describe('a member the host unloaded for being idle (#1488)', () => {
   }, 30_000)
 
   it.each([
-    ['its teardown takes too long', {}, { holdTeardown: true }, []],
-    ['its wake takes too long', {}, { holdWake: true }, [M_ID]],
-    ['its wake is refused', { wakeMemoryBudgetMiB: 100 }, {}, []],
-  ] as const)('is told nothing, then or later, when %s: the owner hears that it is not running', async (_case, config, opts, resumed) => {
+    ['its teardown takes too long', {}, { holdTeardown: true }, [], { why: 'loading', error: expect.stringContaining('within 1 s;') }],
+    ['its wake takes too long', {}, { holdWake: true }, [M_ID], { why: 'loading', error: expect.stringContaining('within 1 s') }],
+    ['its wake is refused', { wakeMemoryBudgetMiB: 100 }, {}, [], { why: 'memory', error: expect.stringContaining('wakeMemoryBudgetMiB (100 MiB)') }],
+  ] as const)('is told nothing, then or later, when %s: the owner hears that it is not running, and why', async (_case, config, opts, resumed, told) => {
     const m = await mount({ ...config } as Partial<Config>, opts)
     try {
       m.idle()
       await vi.waitFor(() => { expect('holdTeardown' in opts ? m.tearingDown() : !m.agents.map.has(M_ID)).toBe(true) }, { timeout: 5_000 })
-      expect(await m.owner('/__dsh_a2a/user/session/prompt', { id: M_ID, mode: 'queue', text: '看一下清单' })).toMatchObject({ ok: false, code: 'not-live' })
+      expect(await m.owner('/__dsh_a2a/user/session/prompt', { id: M_ID, mode: 'queue', text: '看一下清单' })).toMatchObject({ ok: false, code: 'not-live', ...told })
       expect(m.resumed).toEqual(resumed)
       m.finishTeardown()
       m.openWake()
       await wait(300)
       expect(m.M.steered).toEqual([])
+    } finally { await m.dispose() }
+  }, 30_000)
+
+  it('is still being loaded for whoever speaks to it, however long that takes after an unload; then it is told what was said', async () => {
+    const m = await mount({}, { holdTeardown: true, holdWake: true })
+    try {
+      const say = async () => await m.owner('/__dsh_a2a/user/session/prompt', { id: M_ID, mode: 'queue', text: '看一下清单', request_id: 'r1' }), loading = { ok: false, code: 'not-live', why: 'loading', error: expect.stringContaining('within 1 s;') }
+      m.idle()
+      await vi.waitFor(() => { expect(m.tearingDown()).toBe(true) }, { timeout: 5_000 })
+      // The host begins to load it when the first has waited for a while: the second hears how long that took, not how long it waited itself.
+      const first = say(); await wait(600); m.finishTeardown()
+      expect(await first).toMatchObject(loading); expect(await say()).toMatchObject(loading); expect(m.resumed).toEqual([M_ID])
+      m.openWake()
+      await vi.waitFor(() => { expect(m.agents.map.has(M_ID)).toBe(true) }, { timeout: 5_000 })
+      expect(await say()).toMatchObject({ ok: true }); expect(m.M.steered.filter(text => text.includes('看一下清单'))).toHaveLength(1)
+    } finally { m.openWake(); await m.dispose() }
+  }, 30_000)
+
+  it('is not loaded by a host that has no way to: whoever speaks to it hears that', async () => {
+    const m = await mount({}, { noWakeFace: true })
+    try {
+      m.drop(m.M)
+      expect(await m.owner('/__dsh_a2a/user/session/prompt', { id: M_ID, mode: 'queue', text: '看一下清单' })).toMatchObject({ ok: false, code: 'not-live', why: 'failed', error: 'this host has no way to load a session' })
     } finally { await m.dispose() }
   }, 30_000)
 

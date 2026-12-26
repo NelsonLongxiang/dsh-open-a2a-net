@@ -25,6 +25,10 @@ import { atWork, listUserSessions, newOwnerAuditRequestId, standsNow, OWNER_PROM
 import { registerFace } from './route-policy.ts'
 import { readMachineReport, REPORT_BODY_MAX_BYTES, REPORTED_ID_SHAPE, reporterOf, SAID_MAX, type MachineReports, type OwnerMatter } from '../machine-reports.ts'
 import type { Machine } from '../machine.ts'
+import type { NotWoken } from '../wake-guard.ts'
+
+/** The body of a request, as it was read. */
+type Body = { readonly id?: unknown; readonly name?: unknown; readonly action?: unknown }
 
 /** How long one list may spend on reading logs for the last words in them before it begins another, and how long on one log. */
 const LISTEN_MS = 100, LOG_MS = 250
@@ -32,7 +36,7 @@ const LISTEN_MS = 100, LOG_MS = 250
 export interface UserSessionFaceDeps {
   readonly ctx: Context
   readonly controlRoute: (handler: (req: IncomingMessage, res: ServerResponse) => void) => (req: IncomingMessage, res: ServerResponse) => void
-  readonly readJsonBody: (req: IncomingMessage, res: ServerResponse, use: (body: { readonly id?: unknown; readonly name?: unknown; readonly action?: unknown }) => void, maxBytes?: number, asWritten?: boolean) => void
+  readonly readJsonBody: (req: IncomingMessage, res: ServerResponse, use: (body: Body) => void, maxBytes?: number, asWritten?: boolean) => void
   /** The host's live sessions. */
   readonly liveSessions: { has(id: string): boolean; get(id: string): unknown; keys(): Iterable<string> }
   /** When a piece of an answer last came in for a session that is loaded. */
@@ -56,8 +60,8 @@ export interface UserSessionFaceDeps {
   readonly ticketNotice?: (id: string, text: string) => string | undefined
   readonly prompted?: (id: string, text: string) => void
   readonly idem?: PromptIdempotency
-  /** Load the seat first when it is joined and not running. */
-  readonly awaken?: (id: string) => Promise<void>
+  /** Load the seat first when it is joined and not running; says why it is not there when that failed. */
+  readonly awaken?: (id: string) => Promise<NotWoken | undefined>
   /** Ask a joined seat awake without waiting for it. */
   readonly wake?: (id: string) => void
   readonly releasePath?: string
@@ -73,11 +77,14 @@ export interface UserSessionFaceDeps {
   readonly machine?: () => Machine | undefined
 }
 
+/** Goes with every hint that may have somebody open a large session there. */
+const PAGE_LOADS_ANY = 'The host\'s own page loads a session whatever room there is for it, and a host that runs out of memory ends, with every session on it'
+
 /**
  * #282 S1: map a user-session control-face refusal code to one concrete next step the caller can take.
  * Never leaks tokens, credentials, or internal file paths.
  */
-export function userSessionRefusalNext(code: string): string {
+export function userSessionRefusalNext(code: string, why?: unknown): string {
   switch (code) {
     case 'method':
       return 'use the documented HTTP method (GET for sessions/session/state/releases; POST for a machine report to sessions and for model/release/stop/prompt)'
@@ -130,7 +137,20 @@ export function userSessionRefusalNext(code: string): string {
     case 'not-joined':
       return 'have the session join the A2A network before sending an owner prompt or stop'
     case 'not-live':
-      return 'open the session in the host, then retry; when this host could not wake it, its log says why'
+      switch (why) {
+        case 'memory':
+          return `retry when sessions at work on the host have gone to sleep; one whose log alone is over the limit named in error needs a higher wakeMemoryBudgetMiB or a larger heap for the host. ${PAGE_LOADS_ANY}`
+        case 'excluded':
+          return `the host is set never to load this session by itself (wakeExcludeSessions): open it there when there is room for it, then retry. ${PAGE_LOADS_ANY}`
+        case 'loading':
+          return 'retry in a little while, with the same request_id if it had one: the host goes on loading the session'
+        case 'reset':
+          return 'have the owner look in the host whether its last reset is over: one that is not is ended in the dialog of the reset plugin there; else retry. GET /__dsh_a2a/user/session/reset?id=<id> says it too, to a delegate that may reset (session.reset)'
+        case 'failed':
+          return 'open the session in the host, where what kept it from being loaded shows too, then retry'
+        default:
+          return 'open the session in the host, then retry'
+      }
     case 'no-model-api':
       return 'change the session model in the DSH host UI until per-session model selection is exposed on this host'
     case 'not-saved':
@@ -212,7 +232,7 @@ function withRefusalNext(value: unknown): unknown {
   if (record.ok !== false) return value
   if (typeof record.next === 'string' && record.next.trim() !== '') return value
   const code = typeof record.code === 'string' ? record.code : ''
-  return { ...record, next: userSessionRefusalNext(code) }
+  return { ...record, next: userSessionRefusalNext(code, record.why) }
 }
 
 const sendJson = (res: ServerResponse, status: number, value: unknown, extraHeaders?: Record<string, string>): void => {
@@ -302,7 +322,9 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
     command: (id: string, text: string) => goalCommand(() => d.ctx.get('commands' as never) as unknown as HostCommands | undefined, d.liveSessions.get(id), text),
     idem,
   }
-  const stopDeps = { ...hostDeps, idem: new PromptIdempotency() }
+  /** A turn is stopped wherever the host runs it: also in a session that a reset left so that nothing is said to it. */
+  const atWorkHere = (id: string): PromptAgent | undefined => hostDeps.agent(id) ?? loaded(id) as PromptAgent | undefined
+  const stopDeps = { ...hostDeps, live: (id: string) => atWorkHere(id) !== undefined, agent: atWorkHere, idem: new PromptIdempotency() }
   const queue: QueueDeps | undefined = d.queue === undefined ? undefined : { ...d.queue, agent: hostDeps.agent, joined: hostDeps.joined }, takenBack = new PromptIdempotency()
   const releases = d.releasePath === undefined ? undefined : new OwnerReleases(releaseFile(d.releasePath), {
     deps: hostDeps,
@@ -327,13 +349,15 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
     return proof
   }
   /** Read the body of a request that says something to one seat; a seat that sleeps is loaded before `use` runs, and as that may take half a minute, the owner is proved again. */
-  const readSeatBody: UserSessionFaceDeps['readJsonBody'] = (req, res, use, maxBytes) => d.readJsonBody(req, res, body => {
+  const readSeatBody = (req: IncomingMessage, res: ServerResponse, use: (body: Body, asleep?: NotWoken) => void, maxBytes: number): void => d.readJsonBody(req, res, body => {
     if (typeof body.id !== 'string' || d.awaken === undefined) return use(body)
-    return d.awaken(body.id).then(() => prove(req, res) === undefined ? undefined : use(body)).catch((error: unknown) => {
+    return d.awaken(body.id).then(asleep => prove(req, res) === undefined ? undefined : use(body, asleep)).catch((error: unknown) => {
       d.warn?.(`a2a: a session request failed: ${String(error)}`)
       if (!res.headersSent) sendJson(res, 500, { ok: false, code: 'deliver-failed', error: 'the request failed on this host' })
     })
   }, maxBytes)
+  /** The answer to that request: of a seat that is not loaded it says why. */
+  const withWhy = (answer: { readonly ok: boolean; readonly code?: unknown }, asleep: NotWoken | undefined): object => answer.code === 'not-live' ? { ...answer, ...asleep } : answer
   const auditRefused = (res: ServerResponse): void => sendJson(res, 503, { ok: false, code: 'audit', error: '审计记录写不进去，未执行操作。' })
   const asks = new MachineAsks()
   d.ctx.effect(() => () => { asks.end() }, 'a2a: questions for the sessions of other machines')
@@ -603,13 +627,13 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
       if (req.method !== 'POST') { sendJson(res, 405, { ok: false, code: 'method', error: 'POST only' }); return }
       const proof = prove(req, res); if (proof === undefined) return
       if (releases === undefined) { sendJson(res, 503, { ok: false, code: 'not-saved', error: 'release store is unavailable' }); return }
-      readSeatBody(req, res, body => {
+      readSeatBody(req, res, (body, asleep) => {
         const fields = body as Record<string, unknown>
         const actor = proof.delegate ?? { id: null, name: 'browser-owner' }
         const result = fields.action === 'arm' ? releases.arm(fields, actor, '', proof.commit)
           : fields.action === 'withdraw' ? releases.withdraw(fields.release, actor, proof.commit) : undefined
         if (result === undefined) { sendJson(res, 400, { ok: false, code: 'action', error: 'use arm or withdraw' }); return }
-        sendJson(res, result.ok ? 200 : result.status, result)
+        sendJson(res, result.ok ? 200 : result.status, withWhy(result, asleep))
       }, OWNER_PROMPT_BODY_MAX_BYTES)
     }),
   }), 'a2a: user session release route')
@@ -689,7 +713,7 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
         const id = new URL(req.url ?? '/', 'http://x').searchParams.get('id'), seat = ownerSeat(hostDeps, id)
         if (!seat.ok) { answer(res, proof, 'reset-look', id, { status: seat.status, response: { ok: false, code: seat.code, error: seat.error } }, newOwnerAuditRequestId(), false); return }
         if (!proof.commit({ action: 'reset-look', target: seat.id })) { auditRefused(res); return }
-        return resets.look(seat.id).then(look => { sendJson(res, 200, { ok: true, id: seat.id, ...look, ...(look.code !== undefined ? { next: userSessionRefusalNext(look.code) } : {}) }) })
+        return resets.look(seat.id).then(look => { sendJson(res, 200, { ok: true, id: seat.id, ...look, ...(look.code !== undefined ? { next: userSessionRefusalNext(look.code, look.why) } : {}) }) })
       }
       const read = unlessRead(req, res, proof, 'reset')
       d.readJsonBody(req, res, body => {
@@ -708,7 +732,7 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
     const use = JSON.stringify([id, words, proof.delegate?.id, proof.onBehalfOf?.id, proof.onBehalfOf?.name]), before = asked.clientRequestId === undefined ? undefined : begun.lookup(asked.clientRequestId)
     if (before !== undefined) return before.key === use ? { status: 202, response: { ...before.response, replayed: true } } : { status: 409, response: { ok: false, code: 'request-id-conflict', error: 'this request_id was used for another reset' } }
     const reset = from.begin(id, words, operation => proof.commit({ action: 'reset', target: id, request_id: asked.auditRequestId, operation, ...(words !== undefined ? { queue: words } : {}), phase: 'accepted', outcome: 'started' }))
-    if ('status' in reset) return { status: reset.status, response: { ok: false, code: reset.code, error: reset.error } }
+    if ('status' in reset) { const { status, ...refused } = reset; return { status, response: { ok: false, ...refused } } }
     const response = { ok: true, id, operation: reset.operation }
     if (asked.clientRequestId !== undefined) begun.register(asked.clientRequestId, use, response)
     return { status: 202, response }
@@ -722,7 +746,7 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
       // The owner is proved before the body is read: nothing is buffered for a caller that is not the owner.
       const proof = prove(req, res); if (proof === undefined) return
       const read = unlessRead(req, res, proof, 'prompt')
-      readSeatBody(req, res, async (body) => {
+      readSeatBody(req, res, async (body, asleep) => {
         read()
         const fields = body as Record<string, unknown>
         const action = fields.mode === 'queue' ? 'prompt-queue' : fields.mode === 'steer' ? 'prompt-steer' : fields.mode === 'trigger' ? 'prompt-trigger' : 'prompt'
@@ -738,7 +762,7 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
         })
         if (!prepared.ok) {
           auditRefusal(proof, action, fields.id, reqId.auditRequestId, prepared.code)
-          sendJson(res, prepared.status, prepared, { 'X-DSH-Request-Id': reqId.auditRequestId })
+          sendJson(res, prepared.status, withWhy(prepared, asleep), { 'X-DSH-Request-Id': reqId.auditRequestId })
           return
         }
         if (prepared.replay !== undefined) { sendJson(res, 200, prepared.replay, { 'X-DSH-Request-Id': reqId.auditRequestId }); return }

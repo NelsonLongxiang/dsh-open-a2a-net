@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import {
   IDLE_UNLOAD_RELEASE_TIMEOUT_MS, collectIdleUnloadMembers, dropSessionsRead, findLifecycleDispose, idleUnloadEnabled,
-  lastActivityMs, releaseIdleRuntime, releaseMemberRuntime, deliverToMember, resumeReleasedMember, runIdleUnloadSweep,
+  lastActivityMs, releaseIdleRuntime, releaseMemberRuntime, deliverToMember, resumeReleasedMember, StillLoading, runIdleUnloadSweep,
   unloadBlockers, type IdleUnloadCollectDeps, type IdleUnloadMember,
 } from '../../src/superagent/host/member-idle-unload.ts'
 import { WakeCoordinator } from '../../src/wake-guard.ts'
@@ -404,7 +404,8 @@ describe('#1488 idle unload: the member delivery path during and after a release
   it('the resume is bounded and reports the host failure instead of hanging a waiter', async () => {
     await expect(resumeReleasedMember(undefined, 'm', 10)).rejects.toThrow('sessionController unavailable')
     await expect(resumeReleasedMember({ resolveAgent: async () => ({ error: { message: 'resume refused' } }) }, 'm', 1_000)).rejects.toThrow('resume refused')
-    await expect(resumeReleasedMember({ resolveAgent: () => new Promise(() => {}) }, 'm', 10)).rejects.toThrow('did not return an agent')
+    await expect(resumeReleasedMember({ resolveAgent: async () => ({}) }, 'm', 1_000)).rejects.toThrow('did not return an agent')
+    await expect(resumeReleasedMember({ resolveAgent: () => new Promise(() => {}) }, 'm', 10)).rejects.toThrow(new StillLoading(10))
     await expect(resumeReleasedMember({ resolveAgent: async () => ({ agent: { name: 'live' } }) }, 'm', 1_000)).resolves.toEqual({ name: 'live' })
   })
 })

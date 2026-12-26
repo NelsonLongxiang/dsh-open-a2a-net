@@ -20,7 +20,7 @@ export function stopOwnerSession(
 ): { readonly status: number; readonly response: Record<string, unknown> } {
   const reject = (status: number, code: string, error: string) => ({ status, response: { ...refusal(status, code, error) } })
   const target = ownerLiveSeat(deps, input.id)
-  if (!target.ok) return { status: target.status, response: { ...target } }
+  if (!target.ok) return { status: target.status, response: { ...target, ...(target.code === 'not-live' ? { next: 'nothing of it runs now, so there is nothing to stop' } : {}) } }
   const { id } = target
   const { requestId } = input
   if (requestId !== undefined && (typeof requestId !== 'string' || !OWNER_REQUEST_ID.test(requestId))) return reject(400, 'request-id', 'request_id must be 1 to 64 of letters, digits, . _ : -')
