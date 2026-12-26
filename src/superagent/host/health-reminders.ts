@@ -180,7 +180,7 @@ export const problemText = (problem: HealthProblem): string =>
     : `extraTools 中的工具 ${problem.title ?? ''} 未在宿主注册（${problem.detail ?? ''}）；请核对已注册的工具公开名`
   )
   : problem.code === 'member-not-loaded' ? `成员会话 ${whoOf(problem)} 没有加载，也叫不醒（例如已离开网络、会话记录不在了，或日志太大），工单派不给它：让它重新入网，或请总工改派`
-  : problem.code === 'member-wake-refused' ? `会话 ${whoOf(problem)} 睡着，来活时唤醒失败（${problem.detail ?? ''}），它的活可能还在等。失败 10 分钟后的下一次交接会再试：内存类原因要等宿主内存回落，日志太大无法回放（heap-expansion）要先轮转它的日志；派给成员的活，也可以请总工改派给已加载的成员`
+  : problem.code === 'member-wake-refused' ? `会话 ${whoOf(problem)} 睡着，来活时唤醒失败（${problem.detail ?? ''}），它的活可能还在等。失败 10 分钟后的下一次交接会再试：内存类原因要等宿主内存回落，单是它的日志就超过上限的，要请属主调大 wakeMemoryBudgetMiB 或宿主的堆；派给成员的活，也可以请总工改派给已加载的成员`
   : problem.code === 'ticket-orphaned' ? `工单「${problem.title ?? problem.ticketId ?? ''}」没有持票席：最近一次派单还在进行，却没有成员在做`
   : problem.code === 'ticket-quiet' ? `工单「${problem.title ?? problem.ticketId ?? ''}」已经 ${String(problem.minutes ?? 0)} 分钟没有动静`
   : problem.code === 'tickets-queued' ? queuedText(problem, session => cleanName(problem.name) ?? session)

@@ -44,7 +44,8 @@ export const WAKE_HEAP_BUDGET_RATIO = 0.75
 export const WAKE_HEAP_HEADROOM_RATIO = 0.85
 /**
  * How many times its size on disk a log takes in V8's heap once its session is loaded. The log is compressed: talk takes about
- * 5 times its size, browser pages took 19 times on a host in use (178 MiB on disk, 3.3 GiB loaded). The guard counts with the most.
+ * 5 times its size, browser pages took 19 times on a host in use (178 MiB on disk, 3.3 GiB loaded). The guard counts with the most,
+ * and, before it refuses a session for that, with what was counted over the log itself (`countLogHeapBytes`).
  */
 export const WAKE_LOG_EXPANSION_FACTOR = 20
 
@@ -64,13 +65,9 @@ export function computeDefaultWakeMemoryBudgetMiB(totalMemBytes: number, heapSiz
 }
 
 /** #990 P1: estimate V8 heap expansion bytes for waking a session whose on-disk log is `logSizeBytes`. */
-export function estimateWakeHeapExpansionBytes(
-  logSizeBytes: number | undefined,
-  expansionFactor: number = WAKE_LOG_EXPANSION_FACTOR,
-): number {
+export function estimateWakeHeapExpansionBytes(logSizeBytes: number | undefined): number {
   if (typeof logSizeBytes !== 'number' || !Number.isFinite(logSizeBytes) || logSizeBytes <= 0) return 0
-  const factor = Number.isFinite(expansionFactor) && expansionFactor > 0 ? expansionFactor : WAKE_LOG_EXPANSION_FACTOR
-  return Math.round(logSizeBytes * factor)
+  return Math.round(logSizeBytes * WAKE_LOG_EXPANSION_FACTOR)
 }
 
 /**
@@ -171,7 +168,7 @@ export function wakeRefusalText(reason: WakeBlockReason, detail: string): string
   const retry = 'Then retry the route once the session is live.'
   if (reason === 'memory-budget') return `${detail}. Let host RSS fall below the budget (including process swap where available) before asking the owner to open the target from DSH Sessions. ${retry}`
   if (reason === 'heap-budget') return `${detail}. Wait for V8 heap usage to fall below the ceiling, or ask the owner to restart the host in a maintenance window to release heap memory. ${retry}`
-  if (reason === 'heap-expansion') return `${detail}. Ask the owner to rotate the log or, if the host has enough memory for full replay, open the target from DSH Sessions. ${retry}`
+  if (reason === 'heap-expansion') return `${detail}. Wait until sessions at work on the host have gone to sleep, then retry the route; when this log alone is over the limit, ask the owner for a higher wakeMemoryBudgetMiB or a larger heap for the host.`
   return `${detail}. Ask the owner to open the target from DSH Sessions. ${retry}`
 }
 
@@ -216,9 +213,10 @@ export function checkWakeAdmission(input: {
   readonly swapBytes?: number
   readonly heapUsedBytes?: number
   readonly heapSizeLimitBytes?: number
-  readonly expansionFactor?: number
+  /** What was counted over the log; without it, the most a log of its size may take. */
+  readonly expansionBytes?: number
 }): WakeAdmission {
-  const { sessionId, config, logSizeBytes, rssBytes, heapUsedBytes, heapSizeLimitBytes, expansionFactor } = input
+  const { sessionId, config, logSizeBytes, rssBytes, heapUsedBytes, heapSizeLimitBytes, expansionBytes } = input
   if (isSessionWakeExcluded(sessionId, config.excludeSessions)) {
     return {
       allow: false,
@@ -243,7 +241,7 @@ export function checkWakeAdmission(input: {
   }
   const hasHeapUsed = typeof heapUsedBytes === 'number' && Number.isFinite(heapUsedBytes) && heapUsedBytes >= 0
   if (budgetMiB > 0 && hasHeapUsed) {
-    const estimatedExpansionBytes = estimateWakeHeapExpansionBytes(logSizeBytes, expansionFactor)
+    const estimatedExpansionBytes = expansionBytes ?? estimateWakeHeapExpansionBytes(logSizeBytes)
     const projectedHeapBytes = heapUsedBytes + estimatedExpansionBytes
     const validHeapLimit = typeof heapSizeLimitBytes === 'number' && Number.isFinite(heapSizeLimitBytes) && heapSizeLimitBytes > 0
       ? heapSizeLimitBytes
@@ -311,6 +309,8 @@ export class WakeCoordinator<T> {
     readonly readSwapBytes?: () => number | undefined
     readonly readHeapStats?: () => WakeHeapStats
     readonly readLogSizeBytes: (id: string) => number | undefined
+    /** What was counted over its log, when it has been. */
+    readonly readLogHeapBytes?: (id: string) => number | undefined
     readonly startMaterialize: (id: string) => Promise<T> | undefined
     readonly canStartQueued?: (id: string) => boolean
     /** Gives back the memory of sessions that are not loaded when it is likely to be this share of the heap, and says how much that was. */
@@ -422,13 +422,20 @@ export class WakeCoordinator<T> {
   lastingRefusal(id: string): Extract<WakeAdmission, { allow: false }> | undefined {
     const config = this.deps.config()
     const heapStats = this.budgeted(config) ? this.deps.readHeapStats?.() : undefined
-    const admission = checkWakeAdmission({
+    const admission = this.admit({
       sessionId: id,
       config,
       rssBytes: 0,
       ...(heapStats !== undefined ? { logSizeBytes: this.deps.readLogSizeBytes(id), heapUsedBytes: 0, heapSizeLimitBytes: heapStats.heapSizeLimit } : {}),
     })
     return admission.allow ? undefined : admission
+  }
+
+  /** The size of a log says the most it may take. When that does not fit, what was counted over it decides. */
+  private admit(input: Parameters<typeof checkWakeAdmission>[0]): WakeAdmission {
+    const admission = checkWakeAdmission(input)
+    const expansionBytes = admission.allow ? undefined : this.deps.readLogHeapBytes?.(input.sessionId)
+    return expansionBytes === undefined ? admission : checkWakeAdmission({ ...input, expansionBytes })
   }
 
   private budgeted(config: WakeGuardConfig): boolean {
@@ -463,7 +470,7 @@ export class WakeCoordinator<T> {
     const rssBytes = this.readRss()
     const swapBytes = validSwapBytes(this.deps.readSwapBytes?.())
     const heapStats = this.deps.readHeapStats?.()
-    return checkWakeAdmission({
+    return this.admit({
       sessionId: id,
       config,
       rssBytes,

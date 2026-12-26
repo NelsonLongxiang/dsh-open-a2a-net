@@ -4,11 +4,13 @@
  */
 import { mkdtempSync } from '../temp-dirs.ts'
 import { describe, expect, it, vi } from 'vitest'
-import { mkdirSync, truncateSync, writeFileSync } from 'node:fs'
+import { randomBytes } from 'node:crypto'
+import { appendFileSync, mkdirSync, statSync, truncateSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { isWakeExcludedSession } from '../../src/config.ts'
 import { getHeapStatistics } from 'node:v8'
+import { zstdCompressSync } from 'node:zlib'
 import { runInNewContext } from 'node:vm'
 import { Context, Service } from '@deepseek-ai/cordis'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
@@ -18,6 +20,7 @@ import WebServer from '@deepseek-ai/dsh-host-webserver'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { apply, Config as ConfigSchema, type Config } from '../../src/index.ts'
+import { countLogHeapBytes } from '../../src/log-heap-estimate.ts'
 import {
   WAKE_HEAP_BUDGET_RATIO,
   WAKE_HEAP_HEADROOM_RATIO,
@@ -32,6 +35,8 @@ import {
   isSessionWakeExcluded,
   wakeRefusalText,
 } from '../../src/wake-guard.ts'
+
+vi.mock('../../src/log-heap-estimate.ts', { spy: true })
 
 const MIB = 1024 * 1024
 
@@ -281,6 +286,27 @@ describe('#990 wake-guard pure admission & WakeCoordinator', () => {
     coord.dispose()
   })
 
+  it('goes by what was counted over a log before it refuses a session for it, and only when the most a log of its size may take does not fit', () => {
+    const readLogHeapBytes = vi.fn((id: string) => id === 'talk' ? 900 * MIB : id === 'tables' ? 3_300 * MIB : undefined)
+    const coord = new WakeCoordinator<string>({
+      config: () => ({ memoryBudgetMiB: 3_216 }),
+      readRssBytes: () => 600 * MIB,
+      readHeapStats: () => ({ heapUsed: 500 * MIB, heapSizeLimit: 4_288 * MIB }),
+      readLogSizeBytes: id => (id === 'small' ? 20 : 200) * MIB,
+      readLogHeapBytes,
+      startMaterialize: id => Promise.resolve(id),
+    })
+    expect([coord.check('small'), coord.lastingRefusal('small')]).toEqual([{ allow: true }, undefined])
+    expect(readLogHeapBytes).not.toHaveBeenCalled()
+    // 200 MiB may take 4,000 in the heap. This one takes 900.
+    expect([coord.check('talk'), coord.lastingRefusal('talk')]).toEqual([{ allow: true }, undefined])
+    for (const [id, bytes] of [['tables', 3_300], ['not counted', 4_000]] as const) {
+      const refused = { allow: false, reason: 'heap-expansion', logSizeBytes: 200 * MIB, estimatedExpansionBytes: bytes * MIB, detail: expect.stringContaining(`${String(bytes)}.0 MiB est. wake expansion`) }
+      expect([coord.check(id), coord.lastingRefusal(id)]).toMatchObject([refused, refused])
+    }
+    coord.dispose()
+  })
+
   it('refuses a wake at once when its log would not fit, also one that waited for its turn, and goes on with the next', async () => {
     let release!: (id: string) => void
     const startMaterialize = vi.fn((id: string) => id === 'held'
@@ -345,15 +371,15 @@ describe('#990 wake-guard pure admission & WakeCoordinator', () => {
       if (admission.allow) throw new Error('expected a refused admission')
       const message = wakeRefusalText(admission.reason, admission.detail)
       expect(message).toContain(guidance)
-      expect(message).toContain('Then retry the route once the session is live')
+      expect(message).toContain('hen retry the route')
     }
     expectRefusal(checkWakeAdmission({ ...base, rssBytes: 3216 * MIB }), 'memory-budget', 'Let host RSS fall below the budget')
     expectRefusal(checkWakeAdmission({ ...base, heapUsedBytes: 3216 * MIB }), 'heap-budget', 'Wait for V8 heap usage to fall below the ceiling')
-    expectRefusal(checkWakeAdmission({ ...base, heapUsedBytes: (3216 - WAKE_LOG_EXPANSION_FACTOR) * MIB, logSizeBytes: MIB }), 'heap-expansion', 'Ask the owner to rotate the log')
+    expectRefusal(checkWakeAdmission({ ...base, heapUsedBytes: (3216 - WAKE_LOG_EXPANSION_FACTOR) * MIB, logSizeBytes: MIB }), 'heap-expansion', 'ask the owner for a higher wakeMemoryBudgetMiB')
     const heapCeiling = Math.floor(4288 * MIB * WAKE_HEAP_HEADROOM_RATIO)
     const highBudget = { ...base, config: { memoryBudgetMiB: 6553 } }
     expectRefusal(checkWakeAdmission({ ...highBudget, heapUsedBytes: heapCeiling }), 'heap-budget', 'restart the host in a maintenance window')
-    expectRefusal(checkWakeAdmission({ ...highBudget, heapUsedBytes: heapCeiling - WAKE_LOG_EXPANSION_FACTOR * MIB, logSizeBytes: MIB }), 'heap-expansion', 'Ask the owner to rotate the log')
+    expectRefusal(checkWakeAdmission({ ...highBudget, heapUsedBytes: heapCeiling - WAKE_LOG_EXPANSION_FACTOR * MIB, logSizeBytes: MIB }), 'heap-expansion', 'Wait until sessions at work on the host have gone to sleep')
     expect(checkWakeAdmission({ ...highBudget, heapUsedBytes: heapCeiling - WAKE_LOG_EXPANSION_FACTOR * MIB - 1, logSizeBytes: MIB })).toMatchObject({ allow: true })
   })
 
@@ -713,13 +739,38 @@ describe('#990 the wake guard on a host', () => {
     })
   })
 
+  it('counts one log after the other, and none any more once the plugin is gone', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'a2a-wake-counts-'))
+    const ids = [1, 2, 3].map(n => `77777777-0000-4000-8000-00000000007${String(n)}`)
+    writeJoined(home, ids)
+    const paths = ids.map(id => { const path = writeSessionLog(home, id, 0); writeFileSync(path, '{}\n'); return path })
+    const counts = () => vi.mocked(countLogHeapBytes).mock.calls.filter(([path]) => paths.includes(path))
+    const host = await createHost(home)
+    host.start()
+    await host.dispose()
+    await new Promise(resolve => setTimeout(resolve, 100))
+    expect(counts()).toHaveLength(1)
+    const next = await createHost(home)
+    next.start()
+    await vi.waitFor(() => { expect(counts()).toHaveLength(4) }, 5_000)
+    await next.dispose()
+  })
+
   it('#990 P1 host integration: blocks 48 MiB cold wake when heapUsed + expansion exceeds headroom, allows 1 MiB wake, and reports heap stats in state', async () => {
     const home = mkdtempSync(join(tmpdir(), 'a2a-wake-heap-p1-'))
     const bigId = '44444444-0000-4000-8000-000000000061'
     const tinyId = '55555555-0000-4000-8000-000000000062'
-    writeJoined(home, [bigId, tinyId])
+    const talkId = '66666666-0000-4000-8000-000000000063'
+    writeJoined(home, [bigId, tinyId, talkId])
     writeSessionLog(home, bigId, 48 * MIB, true)
     writeSessionLog(home, tinyId, 1 * MIB, true)
+    const lateId = '88888888-0000-4000-8000-000000000081'
+    const late = writeSessionLog(home, lateId, 0)
+    writeFileSync(late, '{}\n')
+    // 1.4 MiB on disk: by its size it may take 27 in the heap; what is in it takes 8.
+    const talk = writeSessionLog(home, talkId, 0, true)
+    const said = () => `${randomBytes(4 * 1024).toString('hex')}\n`.repeat(2)
+    writeFileSync(talk, Buffer.concat(Array.from({ length: 8 }, () => zstdCompressSync(Array.from({ length: 40 }, said).join('')))))
 
     const host = await createHost(home, {
       wakeMaxConcurrent: 1,
@@ -728,14 +779,15 @@ describe('#990 the wake guard on a host', () => {
       originClaimWindow: true,
     })
     const woken: string[] = []
-    let swapBytes = 200 * MIB
+    let swapBytes = 200 * MIB, heapUsed = 2_950 * MIB
     host.ctx.provide('a2aWakeMemoryReader' as never, (() => ({
       rss: 3_050 * MIB,
       swapBytes,
-      heapUsed: 2_950 * MIB, // + 48*20 (960 MiB) = 3910 MiB >= 3216 MiB; + 1*20 (20 MiB) = 2970 MiB < 3216 MiB
+      heapUsed, // + 48*20 (960 MiB) = 3910 MiB >= 3216 MiB; + 1*20 (20 MiB) = 2970 MiB < 3216 MiB
       heapSizeLimit: 4_288 * MIB,
     })) as never)
     host.ctx.provide('sessionController', {
+      list: async () => ({ items: [{ sessionId: lateId, projections: { values: {} } }] }),
       resolveAgent: async (id: string) => {
         woken.push(id)
         const ag = fakeAgent(id)
@@ -761,13 +813,39 @@ describe('#990 the wake guard on a host', () => {
       const blocked = await postDirect(bigId)
       expect(blocked.error).toContain('wakeMemoryBudgetMiB')
       expect(blocked.error).toContain('est. wake expansion')
-      expect(blocked.error).toContain('Ask the owner to rotate the log')
-      expect(blocked.error).toContain('Then retry the route once the session is live')
+      expect(blocked.error).toContain('ask the owner for a higher wakeMemoryBudgetMiB')
       expect(woken).toEqual([])
 
       const allowed = await postDirect(tinyId)
       expect(allowed.error).toBeUndefined()
       expect(woken).toEqual([tinyId])
+
+      // It was counted when the host started, and is not again as long as it stays as it is, however often somebody asks for the session.
+      const counts = (log = talk) => vi.mocked(countLogHeapBytes).mock.settledResults.filter((_, n) => vi.mocked(countLogHeapBytes).mock.calls[n]![0] === log)
+      await vi.waitFor(() => { expect(counts()).toEqual([{ type: 'fulfilled', value: expect.any(Number) }]) }, 5_000)
+      heapUsed = 3_212 * MIB
+      for (const asked of [1, 2]) expect((await postDirect(talkId)).error, `asked ${String(asked)}`).toMatch(/ [78]\.\d MiB est\. wake expansion/)
+      heapUsed = 3_200 * MIB
+      expect((await postDirect(talkId)).error).toBeUndefined()
+      expect([woken, counts().length]).toEqual([[tinyId, talkId], 1])
+      // However odd a log is, counting it ends where its size says enough.
+      expect(vi.mocked(countLogHeapBytes)).toHaveBeenCalledWith(talk, 20 * statSync(talk).size)
+      // What was said meanwhile counts once it is no longer loaded. Something else holds the file just then: a wake goes by its size, and has it counted again.
+      vi.mocked(countLogHeapBytes).mockResolvedValueOnce(undefined)
+      appendFileSync(talk, zstdCompressSync('{}\n'))
+      const agent = host.agents.map.get(talkId)!
+      host.agents.map.delete(talkId)
+      host.ctx.emit('agent/disposed', { agent })
+      const [number, nothing] = [expect.any(Number), undefined].map(value => ({ type: 'fulfilled', value }))
+      await vi.waitFor(() => { expect(counts()).toEqual([number, nothing]) }, 5_000)
+      heapUsed = 3_212 * MIB
+      expect((await postDirect(talkId)).error).toMatch(/ 2\d\.\d MiB est\. wake expansion/)
+      await vi.waitFor(() => { expect(counts()).toEqual([number, nothing, number]) }, 5_000)
+
+      // One that joins while it is not loaded is counted then.
+      expect(counts(late)).toEqual([])
+      expect((await fetch(`${host.url}/__dsh_a2a/join`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: lateId }) })).status).toBe(200)
+      await vi.waitFor(() => { expect(counts(late)).toEqual([{ type: 'fulfilled', value: expect.any(Number) }]) }, 5_000)
 
       const state = await (await fetch(`${host.url}/__dsh_a2a/state`)).json() as {
         wakeGuard: { rssMiB: number; swapMiB?: number; heapUsedMiB?: number; heapSizeLimitMiB?: number; recentBlocked: Array<{ id: string; reason: string; estimatedExpansionBytes?: number; swapBytes?: number }> }
@@ -775,7 +853,7 @@ describe('#990 the wake guard on a host', () => {
       expect(state.wakeGuard.rssMiB).toBe(3050)
       expect(state.wakeGuard.swapMiB).toBe(0)
       expect(state.wakeGuard.recentBlocked.some(b => b.id === tinyId && b.reason === 'memory-budget' && b.swapBytes === 200 * MIB)).toBe(true)
-      expect(state.wakeGuard.heapUsedMiB).toBe(2950)
+      expect(state.wakeGuard.heapUsedMiB).toBe(3212)
       expect(state.wakeGuard.heapSizeLimitMiB).toBe(4288)
       expect(state.wakeGuard.recentBlocked.some(b => b.id === bigId && b.reason === 'heap-expansion' && b.estimatedExpansionBytes === 960 * MIB)).toBe(true)
     } finally {

@@ -50,6 +50,7 @@ import { HOME_FILES, takesFrom } from './home-layer.ts'
 import { homeA2aBrought, loadSeatNames, onHomeA2aWritten, writeHomeA2a } from './owner-settings.ts'
 import { createLiveNetConfig, forgetPeerEntries, liveChange } from './live-net-config.ts'
 import { CLI_HANDLE_RE, CliDepositStore, markReturnedReceipt, remoteCliTarget, type ReceiptSettlement } from './cli-deposit.ts'
+import { countLogHeapBytes } from './log-heap-estimate.ts'
 import { WakeBlockedError, WakeCoordinator, collectGarbage, estimateWakeHeapExpansionBytes, heapPressureWarning, readProcessSwapBytes, refusedWake, wakeRefusalText, type NotWoken, type WakeBlockReason } from './wake-guard.ts'
 import { archivedBySameReceipt, relayPair } from './task-ledger-rows.ts'
 import { relayedCheckOutcome, relayedResultOf, relayPairedHosts, relayResultAttempt, relayRouteFor } from './relay-send.ts'
@@ -1549,9 +1550,9 @@ export function apply(ctx: Context, bootConfig: Config): void {
     })
   }
 
-  // #990: single-session on-disk log size lookup (mirrors scanSessionLogList's newest session.*.jsonl[.zstd] stat)
+  // #990: single-session on-disk log lookup (mirrors scanSessionLogList's newest session.*.jsonl[.zstd] stat)
   // without scanning unrelated sessions on every wake admission check.
-  const sessionLogSizeBytes = (id: string): number | undefined => {
+  const sessionLogOnDisk = (id: string): { readonly path: string; readonly mtimeMs: number; readonly sizeBytes: number } | undefined => {
     try {
       for (const sessionsRoot of sessionLogRoots()) {
         for (const bucket of readdirSync(sessionsRoot, { withFileTypes: true })) {
@@ -1559,15 +1560,35 @@ export function apply(ctx: Context, bootConfig: Config): void {
           const dir = join(sessionsRoot, bucket.name, id)
           if (!existsSync(dir)) continue
           const files = readdirSync(dir).filter(name => name.startsWith('session.') && (name.endsWith('.jsonl.zstd') || name.endsWith('.jsonl')))
-          let newest: { mtimeMs: number; sizeBytes: number } | undefined
+          let newest: { path: string; mtimeMs: number; sizeBytes: number } | undefined
           for (const name of files) {
-            const st = statSync(join(dir, name))
-            if (newest === undefined || st.mtimeMs > newest.mtimeMs) newest = { mtimeMs: st.mtimeMs, sizeBytes: st.size }
+            const path = join(dir, name), st = statSync(path)
+            if (newest === undefined || st.mtimeMs > newest.mtimeMs) newest = { path, mtimeMs: st.mtimeMs, sizeBytes: st.size }
           }
-          if (newest !== undefined) return newest.sizeBytes
+          if (newest !== undefined) return newest
         }
       }
     } catch { /* unreadable dir: treat size as unknown so wake admission falls back safely */ }
+    return undefined
+  }
+  const sessionLogSizeBytes = (id: string): number | undefined => sessionLogOnDisk(id)?.sizeBytes
+  /** What each session's log was last found to take in the heap, for the log as it was then. */
+  const counted = new Map<string, { readonly log: string; bytes?: number | undefined }>()
+  let counting: Promise<unknown> = Promise.resolve()
+  /** What a session's log takes in the heap. One that was not counted as it is now is counted in the background, after those before it: until then nothing is known. */
+  const sessionLogHeapBytes = (id: string): number | undefined => {
+    const newest = sessionLogOnDisk(id)
+    if (newest === undefined) return undefined
+    const log = JSON.stringify(newest), known = counted.get(id)
+    if (known?.log === log) return known.bytes
+    const now: { readonly log: string; bytes?: number | undefined } = { log }
+    counted.set(id, now)
+    counting = counting.then(async () => {
+      if (wakeCoordinator.disposed) return
+      now.bytes = await countLogHeapBytes(newest.path, estimateWakeHeapExpansionBytes(newest.sizeBytes))
+      // It may be that something else held the file just then: whoever asks next has it counted again.
+      if (now.bytes === undefined) counted.delete(id)
+    })
     return undefined
   }
   const readWakeMemorySample = (): { readonly rss: number; readonly heapUsed: number; readonly heapSizeLimit: number; readonly swapBytes?: number } => {
@@ -1617,6 +1638,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     readSwapBytes: () => readWakeMemorySample().swapBytes,
     readHeapStats: readWakeHeapStats,
     readLogSizeBytes: sessionLogSizeBytes,
+    readLogHeapBytes: sessionLogHeapBytes,
     startMaterialize: id => {
       const load = (): Promise<Agent> | undefined => { const live = liveRoots.get(id); return live === undefined ? materialize(id) : Promise.resolve(live) }
       // One that a reset left so that nothing is said to it is made whole first, and hears what was kept for it.
@@ -2673,7 +2695,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     ctx.on('agent/created', ({ agent }) => { void openSkillWatchers(agent).catch(() => {}); return undefined })
     ctx.on('agent/disposed', ({ agent }) => {
       liveRoots.delete(String(agent.id))
-      if (joinedSessions.has(String(agent.id))) droppedAt.set(String(agent.id), Date.now())
+      if (joinedSessions.has(String(agent.id))) { droppedAt.set(String(agent.id), Date.now()); sessionLogHeapBytes(String(agent.id)) }
       // It may have been renamed while it was loaded: the host's list is read again, and until then says what it said last.
       const said = stored.get(String(agent.id))
       if (said !== undefined) { stored.set(String(agent.id), { ...said, queued: undefined, steered: undefined, old: true }); storedAskedAt = 0 }
@@ -2698,8 +2720,8 @@ export function apply(ctx: Context, bootConfig: Config): void {
       const prune = (): void => {
         pruneArchivedJoins()
         pruneCanvasMemberships()
-        // What the host has stored of them is asked for now: a name, a preset or a folder is known before anybody needs it.
-        for (const id of joinedSessions.list()) storedOf(id)
+        // What the host has stored of them is asked for now: a name, a preset or a folder is known before anybody needs it. So is what their logs take.
+        for (const id of joinedSessions.list()) { storedOf(id); sessionLogHeapBytes(id) }
       }
       const settled = ctx.get('loader')?.await()
       if (settled === undefined) prune()
@@ -2926,7 +2948,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
         nudgeEscalations:()=>nudgeObservations.snapshot(),
         sentFromPage: () => sidebarSends.of(''),
         ownerConsentWaiting: () => structuredConsent ? consentWaiting(consentGate.list().filter(record => deadConsent(record) === undefined), Date.now(), consentGate.loadError !== undefined) : undefined,
-        a2aDirPrivacy, ctx, config, logger, home, session, lanIp, PLUGIN_VERSION, controlRoute, clientRoute, peerDoor: () => peerDoor.report(), addressShut: () => ownAddressShut, controlTrustedWithoutKey, readJsonBody, peerFetch, peerStore, peerLinkState, originClaimHeaders, refreshRemoteRows, joinedSessions, exposureStore, cliDeposits, canvasStore, revokeCanvasMember, canvasMigrationState, canvasMemberForWrite, cliHomeForAdd, cliHomeOptions, layoutStore, taskLedger, idempotencyStore, inFlightRoutes, recentActivity, teamAuditRing, reportRing, sessionNodes, liveRoots, mountSessionNode, unloadedSessions, coldJoinedIds, asleepOf: id => { const known = asleepOf(id); return known?.since === undefined && asleepNow(id) ? { ...known, since: droppedAt.get(id) ?? bootStartedAt } : known }, awakeWhyOf: id => awakeWhy.get(id), openInPage: ids => { for (const id of ids) if (liveRoots.has(id)) openInPageAt.set(id, Date.now()) }, wakeGuard: () => wakeCoordinator.snapshot(), parkedFollowups: () => parkedFollowups.observe(queues()), ticketDirs: () => ticketDirRetirer?.state(), teamRolePrompt: () => { const metrics = teamRoleResolver?.metrics(); if (metrics === undefined) return undefined; const teamSessions: Array<{ readonly key: object; readonly events: IndexedEvents }> = []; for (const [id, agent] of liveRoots) if (superagentTeams?.ofSession(id) !== undefined) teamSessions.push({ key: agent, events: sessionEventsOf(agent) }); return { ...metrics, providerCache: providerCacheTracker.summarize(teamSessions) } }, superagentYgl: () => { if (superagentTeams === undefined) return undefined; const hasToolOn = (id: string, name: string): boolean => { try { const agent = ctx.get('agents')?.get(SessionId(id)) as RoleAgent | undefined; return agent?.ctx?.tools?.get(name, scopeKeyOf(agent.ctx)) !== undefined } catch { return false } }; return buildSuperagentYglState({ teams: superagentTeams.rows().flatMap(row => { const team = superagentTeams!.get(row.id); if (team === undefined) return []; const routerId = team.settings.router !== undefined && team.settings.router !== '' ? team.settings.router : null; const routerLoaded = routerId !== null && (liveRoots.has(routerId) || sessionNodes.has(routerId)); return [{ teamId: row.id === '' ? 'primary' : row.id, canvas: team.settings.canvas ?? null, routerSessionId: routerId, routerLoaded, routerPreset: routerId !== null ? (sessionPresetOf(routerId) ?? null) : null, routerRegisteredYglTools: routerId !== null ? YGL_WORK_TOOLS.filter(name => hasToolOn(routerId, name)) : [], routerExtraTools: team.settings.extraTools?.router ?? [], teamMcpServers: team.settings.mcp ?? [], teamMcpStatuses: team.mcp.status() }] }) }) }, id8, sessionLabelOf, sessionTeamOf, localSessionOfHandle, canvasTeamsOfSession, nodeMetadataOf, canvasTeamOf, archivedSessionFilter, syncJoinedFromDisk, pruneArchivedJoins, pruneCanvasMemberships, verifyOriginClaim, callerLinkedToThisHost, cachedCardFetch, authorizationView,
+        a2aDirPrivacy, ctx, config, logger, home, session, lanIp, PLUGIN_VERSION, controlRoute, clientRoute, peerDoor: () => peerDoor.report(), addressShut: () => ownAddressShut, controlTrustedWithoutKey, readJsonBody, peerFetch, peerStore, peerLinkState, originClaimHeaders, refreshRemoteRows, joinedSessions, exposureStore, cliDeposits, canvasStore, revokeCanvasMember, canvasMigrationState, canvasMemberForWrite, cliHomeForAdd, cliHomeOptions, layoutStore, taskLedger, idempotencyStore, inFlightRoutes, recentActivity, teamAuditRing, reportRing, sessionNodes, liveRoots, mountSessionNode, unloadedSessions, joinedUnloaded: sessionLogHeapBytes, coldJoinedIds, asleepOf: id => { const known = asleepOf(id); return known?.since === undefined && asleepNow(id) ? { ...known, since: droppedAt.get(id) ?? bootStartedAt } : known }, awakeWhyOf: id => awakeWhy.get(id), openInPage: ids => { for (const id of ids) if (liveRoots.has(id)) openInPageAt.set(id, Date.now()) }, wakeGuard: () => wakeCoordinator.snapshot(), parkedFollowups: () => parkedFollowups.observe(queues()), ticketDirs: () => ticketDirRetirer?.state(), teamRolePrompt: () => { const metrics = teamRoleResolver?.metrics(); if (metrics === undefined) return undefined; const teamSessions: Array<{ readonly key: object; readonly events: IndexedEvents }> = []; for (const [id, agent] of liveRoots) if (superagentTeams?.ofSession(id) !== undefined) teamSessions.push({ key: agent, events: sessionEventsOf(agent) }); return { ...metrics, providerCache: providerCacheTracker.summarize(teamSessions) } }, superagentYgl: () => { if (superagentTeams === undefined) return undefined; const hasToolOn = (id: string, name: string): boolean => { try { const agent = ctx.get('agents')?.get(SessionId(id)) as RoleAgent | undefined; return agent?.ctx?.tools?.get(name, scopeKeyOf(agent.ctx)) !== undefined } catch { return false } }; return buildSuperagentYglState({ teams: superagentTeams.rows().flatMap(row => { const team = superagentTeams!.get(row.id); if (team === undefined) return []; const routerId = team.settings.router !== undefined && team.settings.router !== '' ? team.settings.router : null; const routerLoaded = routerId !== null && (liveRoots.has(routerId) || sessionNodes.has(routerId)); return [{ teamId: row.id === '' ? 'primary' : row.id, canvas: team.settings.canvas ?? null, routerSessionId: routerId, routerLoaded, routerPreset: routerId !== null ? (sessionPresetOf(routerId) ?? null) : null, routerRegisteredYglTools: routerId !== null ? YGL_WORK_TOOLS.filter(name => hasToolOn(routerId, name)) : [], routerExtraTools: team.settings.extraTools?.router ?? [], teamMcpServers: team.settings.mcp ?? [], teamMcpStatuses: team.mcp.status() }] }) }) }, id8, sessionLabelOf, sessionTeamOf, localSessionOfHandle, canvasTeamsOfSession, nodeMetadataOf, canvasTeamOf, archivedSessionFilter, syncJoinedFromDisk, pruneArchivedJoins, pruneCanvasMemberships, verifyOriginClaim, callerLinkedToThisHost, cachedCardFetch, authorizationView,
         indexUrl: import.meta.url, enforceRefused,
         teamCanvasRefusal: (canvas: string, member: string) => superagentTeams?.canvasMemberRefusal(canvas, member, sessionPresetOf),
         sessionPresetOf, memberAccepting: memberAcceptState,
