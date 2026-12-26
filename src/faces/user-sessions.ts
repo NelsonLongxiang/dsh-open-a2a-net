@@ -7,6 +7,7 @@
  * audit line before serving or delivering and refuses 503 if the audit cannot be written.
  * @module @nelsonlongxiang/dsh-open-a2a-net/faces/user-sessions
  */
+import { closeSync } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Context } from '@deepseek-ai/cordis'
 import type WebServer from '@deepseek-ai/dsh-host-webserver'
@@ -26,6 +27,7 @@ import { registerFace } from './route-policy.ts'
 import { readMachineReport, REPORT_BODY_MAX_BYTES, REPORTED_ID_SHAPE, reporterOf, SAID_MAX, type MachineReports, type OwnerMatter } from '../machine-reports.ts'
 import type { Machine } from '../machine.ts'
 import type { NotWoken } from '../wake-guard.ts'
+import { BYTES_MOST, FileRefusal, lookInto, openFile, partOf, sendPart, type OpenFile } from '../workspace-files.ts'
 
 /** The body of a request, as it was read. */
 type Body = { readonly id?: unknown; readonly name?: unknown; readonly action?: unknown }
@@ -75,6 +77,8 @@ export interface UserSessionFaceDeps {
   readonly machineReports?: MachineReports
   /** The machine this host runs on, once it is known. */
   readonly machine?: () => Machine | undefined
+  /** The folder a session of this host works in, loaded or not; empty when none is known, undefined when there is no such session. */
+  readonly folderOf?: (id: string) => Promise<string | undefined>
 }
 
 /** Goes with every hint that may have somebody open a large session there. */
@@ -221,6 +225,20 @@ export function userSessionRefusalNext(code: string, why?: unknown): string {
       return 'check GET /__dsh_a2a/user/session/state?id=<id> to verify whether the session stopped before retrying with a new request_id'
     case 'deliver-failed':
       return 'inspect GET /__dsh_a2a/user/session/state?id=<id> and retry with a fresh request_id once the session is healthy'
+    case 'path':
+      return 'pass path as it stands in GET /__dsh_a2a/user/session/files?id=<id>, from the session\'s folder on with / between the names'
+    case 'no-folder':
+      return 'see on the host whether the folder the session works in is still there'
+    case 'not-found':
+      return 'see what there is with GET /__dsh_a2a/user/session/files?id=<id>&path=<folder>, then retry'
+    case 'outside':
+      return 'only what lies in the folder the session works in is shown, without following links: have the session put a copy there'
+    case 'sealed':
+      return 'look at it on the machine itself: files named like keys or passwords do not leave it this way'
+    case 'not-a-file':
+      return 'for a folder ask GET /__dsh_a2a/user/session/files?id=<id>&path=<folder>, which lists its names'
+    case 'range':
+      return 'ask for one part within the size of the file, which is in bytes'
     default:
       return 'inspect the error above and retry with valid user-session parameters'
   }
@@ -777,5 +795,42 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
       }, OWNER_PROMPT_BODY_MAX_BYTES)
     }),
   }), 'a2a: user session prompt route')
+
+  /** The files of a session's working folder: what there is (`files`), and the bytes of one (`file`). */
+  const filesRoute = (action: 'files' | 'file') => d.controlRoute(async (req, res) => {
+    if (req.method !== 'GET') { sendJson(res, 405, { ok: false, code: 'method', error: 'GET only' }); return }
+    const proof = prove(req, res); if (proof === undefined) return
+    const params = new URL(req.url ?? '/', 'http://x').searchParams, id = params.get('id') ?? '', path = params.get('path') ?? '', given = resolveRequestIdForAction(params.get('request_id'), req.headers[OWNER_REQUEST_ID_HEADER])
+    const requestId = given.auditRequestId, told = { 'X-DSH-Request-Id': requestId }, known = SESSION_ID_SHAPE.test(id)
+    const refuse = (status: number, code: string, error: string, more: object = {}, headers: Record<string, string> = {}): void => { auditRefusal(proof, action, known ? id : undefined, requestId, code); sendJson(res, status, { ok: false, code, error, ...more }, { ...told, ...headers }) }
+    if (!given.ok) { refuse(400, 'request-id', 'request_id must be 1 to 64 of letters, digits, . _ : -'); return }
+    if (!known) { refuse(REPORTED_ID_SHAPE.test(id) ? 404 : 400, REPORTED_ID_SHAPE.test(id) ? 'unknown-session' : 'id', 'id must be a session of this host (session-…)'); return }
+    let file: OpenFile | undefined
+    try {
+      const folder = await d.folderOf?.(id)
+      if (folder === undefined) { refuse(404, 'unknown-session', 'this host has no such session'); return }
+      const begun = (at: string): boolean => proof.commit({ action, target: id, file: at, request_id: requestId, outcome: 'ok' }) || (auditRefused(res), false)
+      if (action === 'files') { const shown = await lookInto(folder, path); if (begun(shown.path)) sendJson(res, 200, { ok: true, id, ...shown }, told); return }
+      file = openFile(folder, path)
+      const { bytes, mtimeMs, name, type } = file, changed = new Date(mtimeMs).toUTCString(), had = req.headers['if-range']
+      // Whoever goes on with one that was changed since gets all of the new one.
+      const part = partOf(had === undefined || had === changed ? req.headers.range : undefined, bytes)
+      if (part === undefined) { refuse(416, 'range', 'the file has none of these bytes', { bytes }, { 'Content-Range': `bytes */${String(bytes)}` }); return }
+      if (part.to - part.from > BYTES_MOST) { refuse(413, 'too-large', 'this is more than goes out at a time', { bytes, most: BYTES_MOST, next: 'ask for a part of it with a header Range: bytes=<first>-<last>, and for the next one after that' }); return }
+      if (!begun(file.path)) return
+      res.writeHead(part.part ? 206 : 200, {
+        ...told, 'Content-Type': type, 'Content-Length': part.to - part.from, 'Last-Modified': changed, 'Accept-Ranges': 'bytes', ...(part.part ? { 'Content-Range': `bytes ${String(part.from)}-${String(part.to - 1)}/${String(bytes)}` } : {}),
+        // It is what a session wrote: opened here it runs nothing, and it is kept nowhere.
+        'X-Content-Type-Options': 'nosniff', 'Content-Security-Policy': 'sandbox', 'Cache-Control': 'private, no-store', 'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(name).replace(/['()*]/g, sign => `%${sign.charCodeAt(0).toString(16).toUpperCase()}`)}`,
+      })
+      const { fd } = file; file = undefined
+      sendPart(fd, part, res)
+    } catch (error) {
+      if (error instanceof FileRefusal) refuse(error.status, error.code, error.message)
+      else refuse(500, 'unreadable', 'the host could not read it', { next: 'try again; if it stays so, see on the host whether the program it runs as may read this file or folder' })
+    } finally { if (file !== undefined) closeSync(file.fd) }
+  })
+  d.ctx.effect(() => registerFace(webServer, { kind: 'exact', path: '/__dsh_a2a/user/session/files', handler: filesRoute('files') }), 'a2a: user session files route')
+  d.ctx.effect(() => registerFace(webServer, { kind: 'exact', path: '/__dsh_a2a/user/session/file', handler: filesRoute('file') }), 'a2a: user session file route')
   return id => releases?.armed(id) === true
 }

@@ -116,7 +116,7 @@ function takesTurns({ has: { agent }, rules }: Resettable) {
 
 const SLEPT = 'said while it slept', REMINDED = expect.stringContaining('o/r#172')
 /** What whoever speaks to it hears as long as a reset leaves it so. */
-const SHUT = { code: 'not-live', why: 'reset', error: 'nothing is said to the session as its last reset left it; a2a/plugin.log on the host says why', next: expect.stringContaining('its last reset is over') }
+const SHUT = { code: 'not-live', why: 'reset', error: 'nothing is said to the session as its last reset left it; a2a/plugin.log on the host says why', next: 'have the owner look in the host whether its last reset is over: one that is not is ended in the dialog of the reset plugin there; else retry. GET /__dsh_a2a/user/session/reset?id=<id> says it too, to a delegate that may reset (session.reset)' }
 const SINCE = '2026-12-01T00:00:00.000Z', OWED = { state: 'closed', remind_pending: true }, UNFINISHED = async () => ({ operations: [{ operationId: 'o1' }], issues: [] })
 const file = (home: string, name: string, content: object): void => { writeFileSync(join(home, 'a2a', name), JSON.stringify(content)) }
 /** The session carries a node, which waits for this on GitHub, or has something to tell about it. */
