@@ -33,7 +33,7 @@ describe('a report', () => {
     const { report: { sessions }, left } = taken(...bad.map(([row]) => row), session())
     expect(sessions).toEqual([session()])
     expect(left).toEqual(bad.map(([, field], at) => ({ at, field })))
-    for (const [more, field] of [[{ said: { text: ' ', at: T0 } }, 'said'], [{ said: { text: 'x'.repeat(2001), at: T0 } }, 'said'], [{ name: 'x'.repeat(201) }, 'name'], [{ mtimeMs: 'now' }, 'mtimeMs'], [{ id: `claude-code:${'x'.repeat(129)}` }, 'id'],
+    for (const [more, field] of [[{ said: { text: ' ', at: T0 } }, 'said'], [{ said: { text: 'x'.repeat(2001), at: T0 } }, 'said'], [{ name: 'x'.repeat(201) }, 'name'], [{ mtimeMs: 'now' }, 'mtimeMs'], [{ since: 1.5 }, 'since'], [{ since: 0 }, 'since'], [{ id: `claude-code:${'x'.repeat(129)}` }, 'id'],
       [{ waiting: 'x' }, 'waiting'], [{ waiting: [{ what: 'x' }] }, 'waiting'], [{ waiting: [{ what: 'x'.repeat(501), since: T0 }] }, 'waiting'], [{ waiting: [{ what: 'x', since: T0, by: 'friday' }] }, 'waiting'],
       [{ waiting: [{ what: 'x', since: T0, seq: -1 }] }, 'waiting'], [{ waiting: Array(17).fill({ what: 'x', since: T0 }) }, 'waiting']] as const) expect(taken(session(more)), JSON.stringify(more).slice(0, 80)).toEqual({ report: expect.objectContaining({ sessions: [] }), left: [{ at: 0, field }] })
     // It names a few, not all of a long list; and no more than 200 sessions are taken, whichever they are.
@@ -43,7 +43,7 @@ describe('a report', () => {
   })
 
   it('is built from the fields that are known, at their full length, with each name on one line', () => {
-    const full = { why: 'dialog', waiting: Array(16).fill({ what: '😀'.repeat(500), by: '2026-01-09', since: T0, seq: 0 }), said: { text: `${'😀'.repeat(1998)}\n�`, at: T0 }, mtimeMs: T0, name: '箱'.repeat(200) }
+    const full = { why: 'dialog', since: T0, waiting: Array(16).fill({ what: '😀'.repeat(500), by: '2026-01-09', since: T0, seq: 0 }), said: { text: `${'😀'.repeat(1998)}\n�`, at: T0 }, mtimeMs: T0, name: '箱'.repeat(200) }
     expect(taken(session({ ...full, can: ['stop'], machine: { id: 'x' }, reporter: 'x' })).report.sessions).toEqual([session(full)])
     expect(taken(session({ name: 'the\nboxes \u001b[31m\u009bred\u2028', waiting: [{ what: 'which\r\none', since: T0 }] })).report.sessions).toEqual([session({ name: 'the boxes [31m red', waiting: [{ what: 'which one', since: T0 }] })])
   })

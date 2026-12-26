@@ -2,17 +2,17 @@
 /** A packed log that is looked at again and again, as a page does that stays open: what was walked through once is not walked through again, and what is told is always what stands in the log. */
 import { mkdtempSync } from '../temp-dirs.ts'
 import { randomBytes } from 'node:crypto'
-import { appendFileSync, copyFileSync, renameSync, truncateSync, writeFileSync } from 'node:fs'
+import { appendFileSync, copyFileSync, readFileSync, renameSync, truncateSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { constants, zstdCompressSync } from 'node:zlib'
 import { expect, it, vi } from 'vitest'
 import { dshEventsPage, type EventsPage } from '../../src/session-events-page.ts'
 
-const read = vi.hoisted(() => ({ bytes: 0 }))
+const read = vi.hoisted(() => ({ bytes: 0, about: undefined as ((length: number, from: number) => void) | undefined }))
 vi.mock('node:fs', async original => {
   const fs = await original<typeof import('node:fs')>()
-  return { ...fs, readSync: (...args: Parameters<typeof fs.readSync>) => { const got = fs.readSync(...args); read.bytes += got; return got } }
+  return { ...fs, readSync: (...args: Parameters<typeof fs.readSync>) => { read.about?.(args[3] as number, args[4] as number); const got = fs.readSync(...args); read.bytes += got; return got } }
 })
 
 /** One piece as the host writes it: a line, about a kilobyte that does not pack well. */
@@ -59,6 +59,15 @@ it('a log that is being written, was cut or was made anew is told as it stands',
     const { page } = look(path); expect(page, what).toEqual(anew(path))
     if (what !== 'cut within a piece') expect(seqs(page), what).toEqual(now)
   }
+})
+
+it('one that the host cuts back just as it was walked through is told as it stands the next time', () => {
+  const path = log(30), whole = readFileSync(path).length; appendFileSync(path, pieces(30, 40)); const size = readFileSync(path).length
+  let cut = 0; read.about = (length, from) => { if (from + length === size && length === 32) { cut++; truncateSync(path, whole) } }
+  // What this one tells is of no matter: the log was cut under its hands.
+  try { look(path) } catch { /* it cannot be read any more */ } finally { read.about = undefined }
+  const tells = (): unknown => { try { return look(path).page } catch (error) { return error } }
+  expect(cut).toBe(1); expect(tells()).toEqual(anew(path)); expect(seqs(look(path).page)).toEqual([25, 26, 27, 28, 29])
 })
 
 it('the eight logs looked at last are known, and no more', () => {

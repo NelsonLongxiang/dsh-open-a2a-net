@@ -32,7 +32,7 @@ export function busy(id: string) {
 
 let made = 0
 /** One host with a session that asks and one that has work. What else is given is set as `bootNode` sets it. */
-export async function host({ home = tmpHome(), stored, ...more }: { home?: string; stored?: object } & Partial<Parameters<typeof bootNode>[0]> = {}) {
+export async function host({ home = tmpHome(), stored, values, ...more }: { home?: string; stored?: object; values?: object } & Partial<Parameters<typeof bootNode>[0]> = {}) {
   const asks = busy(ASKS), has = busy(HAS), node = await bootNode({ name: 'H', session: 'queue-host', team: 'dsh', agentId: ASKS, silent: true, sessionNodes: true, home, asyncNudgeDelayMs: 86_400_000, ...more })
   open.push(node)
   const agents = node.agents as unknown as { roots(): unknown[]; get(id: string): unknown }, all = new Map([[ASKS, asks], [HAS, has]]), live = new Map<string, unknown>([[ASKS, asks.agent], ...(stored === undefined ? [[HAS, has.agent] as const] : [])])
@@ -49,13 +49,14 @@ export async function host({ home = tmpHome(), stored, ...more }: { home?: strin
       return { accepted: true }
     }),
     resolveAgent: vi.fn(async (): Promise<unknown> => { load(); return { agent: has.agent } }),
-    list: async () => ({ items: [{ sessionId: HAS, projections: { values: { inbox: stored } } }] }),
+    list: async () => ({ items: [{ sessionId: HAS, projections: { values: { inbox: stored, ...values } } }] }),
   }
   node.ctx.provide('sessionController' as never, controller as never)
   const enter = async (id: string): Promise<void> => { await postJson(node.baseUrl, '/__dsh_a2a/join', { id }); await postJson(node.baseUrl, '/__dsh_a2a/canvas', { action: 'add-member', name: 'team', id }) }
   for (const id of [ASKS, HAS]) await enter(id)
-  /** One more session, on the same canvas. */
-  const add = async (id: string): Promise<ReturnType<typeof busy>> => { const one = busy(id); all.set(id, one); live.set(id, one.agent); node.ctx.emit('agent/created', { agent: one.agent } as never); await enter(id); return one }
+  /** One more session that the host has loaded; and one that has joined, on the same canvas. */
+  const begin = (id: string): ReturnType<typeof busy> => { const one = busy(id); all.set(id, one); live.set(id, one.agent); node.ctx.emit('agent/created', { agent: one.agent } as never); return one }
+  const add = async (id: string): Promise<ReturnType<typeof busy>> => { const one = begin(id); await enter(id); return one }
   const token = (...scope: OwnerAction[]): string => {
     const id = `d${String(++made)}`, io = { read: (path: string) => { try { return readFileSync(path, 'utf8') } catch { return undefined } }, write: (path: string, text: string) => { writeFileSync(path, text) }, now: () => new Date(), random: () => ({ id, token: `dshod_queue-${id}` }) }
     return issueOwnerDelegate(join(home, 'a2a', 'owner-delegates.json'), id, 30, io, scope.length === 0 ? undefined : scope).token
@@ -65,7 +66,7 @@ export async function host({ home = tmpHome(), stored, ...more }: { home?: strin
     return { status: res.status, ...await res.json() as object }
   }
   return {
-    node, home, asks, has, controller, load, unload, add, token, call,
+    node, home, asks, has, controller, load, unload, begin, add, token, call,
     queue: (id = HAS, delegate?: string) => call('GET', `user/session/queue?id=${id}`, undefined, delegate),
     takeBack: (key: unknown, more: object = {}, delegate?: string) => call('POST', 'user/session/queue', { id: HAS, action: 'withdraw', key, ...more }, delegate),
     state: async () => await (await fetch(`${node.baseUrl}/__dsh_a2a/state`)).json() as { tasks: Array<Record<string, any>>; archived: Array<Record<string, any>>; sent: Array<Record<string, any>> },
@@ -81,9 +82,9 @@ export function known(kept?: unknown[]): string {
   return home
 }
 
-/** A host that has not loaded one of its sessions since it started. */
-export async function asleep({ kept, stored = {} }: { kept?: unknown[]; stored?: Partial<Record<Queue, Words[]>> }) {
-  const home = known(kept), h = await host({ home, stored })
+/** A host that has not loaded one of its sessions since it started; `values` is what else its own list says of it. */
+export async function asleep({ kept, stored = {}, values }: { kept?: unknown[]; stored?: Partial<Record<Queue, Words[]>>; values?: object }) {
+  const home = known(kept), h = await host({ home, stored, values })
   h.controller.resolveAgent.mockRejectedValue(new Error('no room for it now'))
   return { ...h, row: async () => (await h.call('GET', 'user/sessions')).sessions.find((row: { id: string }) => row.id === HAS), kept: () => (JSON.parse(readFileSync(join(home, 'a2a', 'kept-words.json'), 'utf8')) as Record<string, unknown[]>)[HAS] }
 }

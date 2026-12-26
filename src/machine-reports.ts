@@ -28,6 +28,8 @@ export interface OwnerMatter {
   readonly since: number
   /** Where in its log the session said next what it is about, as a page of events counts it (`seq`). */
   readonly seq?: number
+  /** Of a session of this host: the tool call that asks, when DSH names it. */
+  readonly call?: string
 }
 
 /** One session of a harness, as its machine tells of it. */
@@ -39,6 +41,8 @@ export interface ReportedSession {
   /** `working`, `idle`, or `stopped` with a `why`: `limit`, `error`, `dialog`, `exited`. */
   readonly state: string
   readonly why?: string
+  /** Since when it has been at work. */
+  readonly since?: number
   readonly waiting?: readonly OwnerMatter[]
   readonly said?: { readonly text: string; readonly at: number }
   /** When something last happened in it. */
@@ -71,12 +75,13 @@ function readSession(value: unknown): ReportedSession | string {
   if (!text(name, 200)) return 'name'
   if (typeof s.state !== 'string' || !WORD.test(s.state)) return 'state'
   if (s.why !== undefined && (typeof s.why !== 'string' || !WORD.test(s.why))) return 'why'
+  if (s.since !== undefined && !time(s.since)) return 'since'
   if (s.said !== undefined && !(text(said.text, SAID_MAX) && time(said.at))) return 'said'
   if (s.mtimeMs !== undefined && !time(s.mtimeMs)) return 'mtimeMs'
   const waiting = s.waiting === undefined ? [] : Array.isArray(s.waiting) && s.waiting.length <= 16 ? s.waiting.map(object).map((m): Record<string, unknown> => ({ ...m, what: line(m.what) })) : undefined
   if (waiting === undefined || !waiting.every(m => text(m.what, 500) && time(m.since) && (m.seq === undefined || (Number.isSafeInteger(m.seq) && (m.seq as number) >= 0)) && (m.by === undefined || (typeof m.by === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(m.by))))) return 'waiting'
   return {
-    id: s.id, name, harness: s.harness, state: s.state, ...(s.why !== undefined ? { why: s.why } : {}),
+    id: s.id, name, harness: s.harness, state: s.state, ...(s.why !== undefined ? { why: s.why } : {}), ...(s.since !== undefined ? { since: s.since as number } : {}),
     ...(waiting.length > 0 ? { waiting: waiting.map(m => ({ what: m.what as string, ...(m.by !== undefined ? { by: m.by as string } : {}), since: m.since as number, ...(m.seq !== undefined ? { seq: m.seq as number } : {}) })) } : {}),
     ...(s.said !== undefined ? { said: { text: said.text as string, at: said.at as number } } : {}), ...(s.mtimeMs !== undefined ? { mtimeMs: s.mtimeMs as number } : {}),
   }
@@ -150,8 +155,8 @@ export class MachineReports {
   /** Every reported session with its machine and who told of it; those nobody has told of for too long are `lost`. */
   sessions(): readonly SessionElsewhere[] {
     const now = this.now()
-    return [...this.last].filter(([, row]) => now - row.seenAt <= MACHINE_FORGOTTEN_MS).flatMap(([reporter, { machine, seenAt, sessions }]) => sessions.map(({ why, ...session }) => ({
-      ...session, ...(now - seenAt > MACHINE_LOST_MS ? { state: 'lost' } : why === undefined ? {} : { why }), machine: { ...machine, seenAt }, reporter,
+    return [...this.last].filter(([, row]) => now - row.seenAt <= MACHINE_FORGOTTEN_MS).flatMap(([reporter, { machine, seenAt, sessions }]) => sessions.map(({ why, since, ...session }) => ({
+      ...session, ...(now - seenAt > MACHINE_LOST_MS ? { state: 'lost' } : { ...(why === undefined ? {} : { why }), ...(since === undefined ? {} : { since }) }), machine: { ...machine, seenAt }, reporter,
     })))
   }
 }

@@ -13,17 +13,17 @@ import type WebServer from '@deepseek-ai/dsh-host-webserver'
 import { browserOwnerProof, keepNoLine, type DeferredOwnerProof } from '../superagent/host/owner-proof.ts'
 import { findSessionLogPath, readSessionPage, SESSION_ID_SHAPE, TranscriptCache, WINDOW_EXCEEDED_NEXT } from '../session-log-page.ts'
 import { sessionEventsView, type SessionEventSource } from '../session-events.ts'
-import { dshEventsPage, dshSaid, readEventsPage, readsOn, type EventsAsked, type EventsPage } from '../session-events-page.ts'
+import { dshEventsPage, dshLast, readEventsPage, readsOn, standing, type EventsAsked, type EventsPage, type Standing } from '../session-events-page.ts'
 import { ANSWER_BODY_MAX_BYTES, MachineAsks } from '../machine-asks.ts'
 import { OwnerReleases, releaseFile, RELEASE_POLL_MS } from '../user-session-release.ts'
 import { bindOwnerCancel, stopOwnerSession } from '../user-session-stop.ts'
 import { ownerQueue, takeOwnerWordsBack, wordsFor, type QueueDeps } from '../user-session-queue.ts'
-import type { SessionResets } from '../user-session-reset.ts'
+import type { ModelChoice, SessionResets } from '../user-session-reset.ts'
 import type { OwnerDelegates } from '../superagent/host/owner-delegate.ts'
 import { isTranscriptBufferCapError, TRANSCRIPT_DEFAULT_LIMIT, TRANSCRIPT_ENTRY_TEXT_CAP, TRANSCRIPT_MAX_LIMIT, TRANSCRIPT_PAGE_CHARS_MAX } from '../session-transcript.ts'
-import { listUserSessions, newOwnerAuditRequestId, OWNER_PROMPT_BODY_MAX_BYTES, OWNER_REQUEST_ID, OWNER_REQUEST_ID_HEADER, PromptIdempotency, ownerSeat, ownerLiveSeat, ownerSeatState, goalCommand, prepareOwnerPrompt, type HostCommands, type PromptAgent, type SeatRole } from '../user-sessions.ts'
+import { atWork, listUserSessions, newOwnerAuditRequestId, standsNow, OWNER_PROMPT_BODY_MAX_BYTES, OWNER_REQUEST_ID, OWNER_REQUEST_ID_HEADER, PromptIdempotency, ownerSeat, ownerLiveSeat, ownerSeatState, goalCommand, prepareOwnerPrompt, type HostCommands, type PromptAgent, type SeatRole } from '../user-sessions.ts'
 import { registerFace } from './route-policy.ts'
-import { readMachineReport, REPORT_BODY_MAX_BYTES, REPORTED_ID_SHAPE, reporterOf, SAID_MAX, type MachineReports, type ReportedSession } from '../machine-reports.ts'
+import { readMachineReport, REPORT_BODY_MAX_BYTES, REPORTED_ID_SHAPE, reporterOf, SAID_MAX, type MachineReports, type OwnerMatter } from '../machine-reports.ts'
 import type { Machine } from '../machine.ts'
 
 /** How long one list may spend on reading logs for the last words in them before it begins another, and how long on one log. */
@@ -35,6 +35,10 @@ export interface UserSessionFaceDeps {
   readonly readJsonBody: (req: IncomingMessage, res: ServerResponse, use: (body: { readonly id?: unknown; readonly name?: unknown; readonly action?: unknown }) => void, maxBytes?: number, asWritten?: boolean) => void
   /** The host's live sessions. */
   readonly liveSessions: { has(id: string): boolean; get(id: string): unknown; keys(): Iterable<string> }
+  /** When a piece of an answer last came in for a session that is loaded. */
+  readonly heardAt?: (id: string) => number | undefined
+  /** What a loaded session asks of a person and nobody has answered yet. */
+  readonly asked?: (id: string) => readonly OwnerMatter[]
   readonly joinedSessions: { has(id: string): boolean; list(): readonly string[] }
   readonly archived: (id: string) => boolean
   readonly sessionLogRoots: () => readonly string[]
@@ -43,7 +47,7 @@ export interface UserSessionFaceDeps {
   readonly nameOf: (agent: unknown) => string
   readonly teamOf: (agent: unknown) => string
   /** The name and team of a session the host unloaded for being idle. */
-  readonly asleepRow?: (id: string) => { readonly name?: string | undefined; readonly team: string } | undefined
+  readonly asleepRow?: (id: string) => { readonly name?: string | undefined; readonly team: string; readonly choice?: ModelChoice | null | undefined } | undefined
   readonly roleOf: (id: string) => SeatRole
   readonly memberAccept?: { get(id: string): boolean | undefined; set(id: string, accepting: boolean): void }
   /** Mark a live session as holding text from beyond this host. */
@@ -333,34 +337,59 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
   const auditRefused = (res: ServerResponse): void => sendJson(res, 503, { ok: false, code: 'audit', error: '审计记录写不进去，未执行操作。' })
   const asks = new MachineAsks()
   d.ctx.effect(() => () => { asks.end() }, 'a2a: questions for the sessions of other machines')
-  /** A page of what a session did: from its log here, or from the machine that tells of it. */
+  /** What the host says when it is asked; nothing when it cannot. */
+  const hostSays = <T>(asked: () => T): T | undefined => { try { return asked() } catch { return undefined } }
+  /** A session as the host has it in memory, whether this plugin may speak to it now or not. */
+  const loaded = (id: string): { readonly session?: SessionEventSource; readonly model?: { current?(): ModelChoice | undefined } } | undefined =>
+    (d.ctx.get('agents' as never) as { get?(id: string): never } | undefined)?.get?.(id)
+  /**
+   * How a session of this host stands: as a loaded one holds it, or as the log of one that rests says, and the host's list where the newest page of it
+   * names no model. A page is read of any session here, so this asks the host for the session too, not the network: one that has not joined is loaded as well.
+   */
+  const standsHere = (id: string, path: string, told: Standing = {}): Standing => {
+    const agent = loaded(id)
+    const choice = agent !== undefined ? hostSays(() => agent.model?.current?.()) : told.model === undefined ? d.asleepRow?.(id)?.choice : undefined
+    const works = agent === undefined ? { state: 'idle' as const } : atWork(agent, d.heardAt?.(id)), from = agent === undefined ? path : sessionEventsView(agent.session)
+    const stands = { ...told, ...standsNow(works, (d.asked?.(id) ?? []).length > 0, () => dshLast(from, 0, LOG_MS).failed), ...(choice ? { model: choice.model, effort: choice.reasoningEffort } : {}) }
+    const host = d.ctx.get('sessionProjections' as never) as { snapshot?(session: unknown, keys: readonly string[]): { readonly values: Readonly<Record<string, unknown>> } } | undefined
+    const held = agent === undefined ? undefined : hostSays(() => host?.snapshot?.(agent.session, ['contextPressure', 'todos']).values)
+    if (held === undefined) return standing(stands)
+    const { pressureTokens, projectedTokens = pressureTokens, contextWindow } = (held.contextPressure ?? {}) as Readonly<Record<string, unknown>>
+    return standing({ ...stands, context: { used: projectedTokens, window: contextWindow }, todos: held.todos })
+  }
+  /** A page of what a session did: from its log here, or from the machine that tells of it. The newest says how it stands. */
   const eventsOf = async (id: string, asked: EventsAsked): Promise<EventsPage | { readonly status: number; readonly code: string; readonly error: string }> => {
     if (SESSION_ID_SHAPE.test(id)) {
       try {
         const path = findSessionLogPath(d.sessionLogRoots(), id)
-        return path === undefined ? { status: 404, code: 'no-log', error: 'no log artifact for this session' } : dshEventsPage(path, asked)
+        if (path === undefined) return { status: 404, code: 'no-log', error: 'no log artifact for this session' }
+        const page = dshEventsPage(path, asked)
+        return asked.before === undefined ? { ...page, now: standsHere(id, path, page.now) } : page
       } catch (error) {
         const large = isTranscriptBufferCapError(error) || (error as { code?: unknown }).code === 'too-large'
         return large ? { status: 413, code: 'too-large', error: 'the session log is too large to read' } : { status: 500, code: 'unreadable', error: 'the session log could not be read' }
       }
     }
-    const { machine, reporter } = d.machineReports?.sessions().find(row => row.id === id) ?? {}
+    const { machine, reporter, state, why, since } = d.machineReports?.sessions().find(row => row.id === id) ?? {}
     if (machine === undefined || reporter === undefined) return { status: 404, code: 'unknown-session', error: 'no machine tells of this session here' }
     const page = asks.reads(reporter) ? await asks.ask(reporter, id, asked) : null
     if (page && asked.skip !== undefined && !readsOn(page)) return { status: 404, code: 'not-readable', error: `the a2a-net on ${machine.name} is too old to read on in a text: upgrade it there` }
-    return page ?? (page === null ? { status: 404, code: 'not-readable', error: `${machine.name} cannot read this session for you now` } : { status: 504, code: 'machine-silent', error: `${machine.name} did not answer in time` })
+    // An older program brings the page alone: how the session stood at its last report has to do.
+    if (page) return asked.before === undefined ? { ...page, now: page.now?.state === undefined ? { ...standing({ state, why, since }), ...page.now } : page.now } : page
+    return page === null ? { status: 404, code: 'not-readable', error: `${machine.name} cannot read this session for you now` } : { status: 504, code: 'machine-silent', error: `${machine.name} did not answer in time` }
   }
 
-  /** What each session here said last. `at` is when the log that says so was last written; a loaded session has its events at hand. */
-  let heard: ReadonlyMap<string, { readonly at?: number; readonly said?: ReportedSession['said'] }> = new Map()
+  /** What each session here said last, and how its last turn broke off. `at` is when the log that says so was last written; a loaded session has its events at hand. */
+  type Heard = ReturnType<typeof dshLast> & { readonly at?: number }
+  let heard: ReadonlyMap<string, Heard> = new Map()
   /** Read again what has changed, the newest first. What one list has no time for, a later one reads. */
   const lastWords = (ids: readonly string[], mtimes: ReadonlyMap<string, number>): typeof heard => {
     const until = Date.now() + LISTEN_MS, last = (id: string): number => mtimes.get(id) ?? 0
-    return heard = new Map([...ids].sort((a, b) => last(b) - last(a)).map((id): [string, { at?: number; said?: ReportedSession['said'] }] => {
-      const agent = d.liveSessions.get(id) as { readonly session?: SessionEventSource } | undefined, before = heard.get(id), at = mtimes.get(id)
-      if (agent !== undefined) return [id, { said: dshSaid(sessionEventsView(agent.session), SAID_MAX) }]
+    return heard = new Map([...ids].sort((a, b) => last(b) - last(a)).map((id): [string, Heard] => {
+      const agent = (d.liveSessions.get(id) ?? loaded(id)) as { readonly session?: SessionEventSource } | undefined, before = heard.get(id), at = mtimes.get(id)
+      if (agent !== undefined) return [id, dshLast(sessionEventsView(agent.session), SAID_MAX)]
       if (at === undefined || at === before?.at || Date.now() > until) return [id, before ?? {}]
-      try { const path = findSessionLogPath(d.sessionLogRoots(), id); return [id, { at, ...(path === undefined ? {} : { said: dshSaid(path, SAID_MAX, LOG_MS) }) }] } catch { return [id, { at }] }
+      try { const path = findSessionLogPath(d.sessionLogRoots(), id); return [id, { at, ...(path === undefined ? {} : dshLast(path, SAID_MAX, LOG_MS)) }] } catch { return [id, { at }] }
     }))
   }
 
@@ -392,11 +421,11 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
         ...hostDeps,
         accepting: id => d.memberAccept?.get(id),
         ids: () => ids,
-        said: id => words.get(id)?.said,
+        said: id => words.get(id)?.said, failed: id => words.get(id)?.failed, asked: id => d.asked?.(id) ?? [],
         machine,
         name: id => { const agent = d.liveSessions.get(id); return agent === undefined ? d.asleepRow?.(id)?.name ?? id : d.nameOf(agent) },
         team: id => { const agent = d.liveSessions.get(id); return agent === undefined ? d.asleepRow?.(id)?.team ?? null : d.teamOf(agent) },
-        mtimeMs: id => mtimes.get(id),
+        mtimeMs: id => mtimes.get(id), heardAt: id => d.heardAt?.(id),
         waiting: id => queue === undefined ? 0 : wordsFor(queue, id)?.length ?? 0,
         reported: () => reports?.sessions() ?? [],
         reads: reporter => asks.reads(reporter),

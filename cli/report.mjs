@@ -68,7 +68,7 @@ function wordsFrom(path, from, tells) {
   } finally { closeSync(file) }
 }
 
-/** From the end of a session's log: when something last happened, what was said last, and how the session stands. */
+/** From the end of a session's log: when something last happened, what was said last, how the session stands, and when what it does was asked for. */
 function endOfLog(path, tells) {
   const found = {}
   const { size } = statSync(path), file = openSync(path, 'r')
@@ -81,8 +81,9 @@ function endOfLog(path, tells) {
       for (const line of lines) {
         const row = json(line)
         if (row === undefined) continue
-        const { at, text, stands } = tells(row)
+        const { at, text, stands, begins } = tells(row)
         if (at > 0) found.at ??= at
+        if (begins) found.began ??= at
         found.stands ??= stands
         if (text !== '' && at > 0) found.said ??= { text: cut(text, SAID_MAX), at }
       }
@@ -99,17 +100,17 @@ const endOf = (path, tells) => { try { return { path, ...endOfLog(path, tells) }
 function stateOf(file, runs, stands = 'said') {
   if (!runs) return { state: 'stopped', why: 'exited' }
   if (file.status === 'waiting') return { state: 'stopped', why: 'dialog' }
-  if (file.status === 'busy') return { state: 'working' }
+  if (file.status === 'busy') return { state: 'working', since: file.statusUpdatedAt }
   if (stands !== 'said') return { state: 'stopped', why: stands === 'rate_limit' ? 'limit' : 'error' }
   return { state: 'idle' }
 }
 
 /** One row of the owner's list. */
-function rowOf(home, harness, sessionId, { name, state, log, tells, at = 0 }) {
+function rowOf(home, harness, sessionId, { name, state: { since, ...state }, log, tells, at = 0 }) {
   const id = `${harness}:${sessionId}`, last = Math.max(log.at ?? 0, Math.trunc(Number(at)) || 0)
   const waiting = waitingOf(home, id).map(({ from, ...matter }) => ({ ...matter, seq: log.path === undefined || from === undefined ? undefined : wordsFrom(log.path, from, tells) }))
   return {
-    id, name: cut(name.trim() || sessionId, 200), harness, ...state,
+    id, name: cut(name.trim() || sessionId, 200), harness, ...state, ...(since > 0 ? { since: Math.trunc(since) } : {}),
     ...(waiting.length > 0 ? { waiting } : {}), ...(log.said !== undefined ? { said: log.said } : {}), ...(last > 0 ? { mtimeMs: last } : {}),
   }
 }
@@ -144,7 +145,7 @@ export function antigravityLog(home, id) {
 const antigravityTells = ({ type, status, created_at: at, content, tool_calls: calls }) => {
   const asks = Array.isArray(calls) ? calls.map(call => call?.name) : []
   return {
-    at: Date.parse(at), text: type === 'PLANNER_RESPONSE' && typeof content === 'string' ? content.trim() : '',
+    at: Date.parse(at), begins: type === 'USER_INPUT', text: type === 'PLANNER_RESPONSE' && typeof content === 'string' ? content.trim() : '',
     stands: status === 'CANCELED' ? 'idle' : type === 'ERROR_MESSAGE' ? 'error' : type !== 'PLANNER_RESPONSE' ? 'working' : asks.includes('ask_question') ? 'dialog' : asks.length > 0 ? 'working' : 'idle',
   }
 }
@@ -169,7 +170,7 @@ export function antigravitySessions(home) {
   }
   return [...held].map(([id, by]) => {
     const log = endOf(antigravityLog(home, id), antigravityTells), stands = log.stands === 'error' && Date.now() - log.at < TRIES_AGAIN_MS ? 'working' : log.stands ?? 'idle'
-    const state = stands === 'dialog' || stands === 'error' ? { state: 'stopped', why: stands } : { state: stands }
+    const state = stands === 'dialog' || stands === 'error' ? { state: 'stopped', why: stands } : { state: stands, ...(stands === 'working' ? { since: log.began } : {}) }
     return rowOf(home, 'antigravity', id, { name: antigravityName(home, id, by), state, log, tells: antigravityTells })
   })
 }

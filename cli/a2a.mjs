@@ -2146,9 +2146,10 @@ async function stageUserDecisionFiles(base, target, filePaths, fileRefs) {
   if (sub === 'sessions') {
     printOut(await userCall('GET', `/__dsh_a2a/user/sessions${team !== undefined ? `?team=${encodeURIComponent(team)}` : ''}`), out => {
       console.log(`[user] ${String(out.count)} sessions${out.truncated === true ? ' (list cut)' : ''}`)
+      const waits = s => (s.waiting ?? []).map(m => ` · waits for you: ${String(m.what)}${m.by === undefined ? '' : ` (by ${String(m.by)})`}`).join('')
       for (const s of out.sessions ?? []) console.log(s.machine?.seenAt !== undefined
-        ? `  ${String(s.id)}  ${String(s.state)}${s.why === undefined ? '' : ` (${String(s.why)})`}  ${String(s.name)} · ${String(s.machine.name)}${(s.waiting ?? []).map(m => ` · waits for you: ${String(m.what)}${m.by === undefined ? '' : ` (by ${String(m.by)})`}`).join('')}`
-        : `  ${String(s.id)}  ${s.live ? 'live' : s.joined ? 'cold' : '-'}${s.joined ? '' : ' (not joined)'}${s.archived ? ' archived' : ''}  ${String(s.status ?? '-')} q${String(s.queued ?? '-')}  ${String(s.role ?? '-')}  ${String(s.name)}${s.accepting === true ? ' · accept on' : s.accepting === false ? ' · accept off' : ''}`)
+        ? `  ${String(s.id)}  ${String(s.state)}${s.why === undefined ? '' : ` (${String(s.why)})`}  ${String(s.name)} · ${String(s.machine.name)}${waits(s)}`
+        : `  ${String(s.id)}  ${s.live ? 'live' : s.joined ? 'cold' : '-'}${s.joined ? '' : ' (not joined)'}${s.archived ? ' archived' : ''}  ${String(s.status ?? '-')} q${String(s.queued ?? '-')}  ${String(s.role ?? '-')}  ${String(s.name)}${s.accepting === true ? ' · accept on' : s.accepting === false ? ' · accept off' : ''}${s.why === undefined ? '' : ` · stopped (${[s.why, s.failed?.code].filter(Boolean).join(' ')})`}${waits(s)}`)
     })
     return
   }
@@ -2188,8 +2189,14 @@ async function stageUserDecisionFiles(base, target, filePaths, fileRefs) {
         if (ask === undefined) { if (Date.now() - since < 1_000) await pause(1_000); continue }
         const { id, session, ...page } = ask
         const [harness, own] = String(session).split(':')
-        // A session that has said nothing yet has no log.
-        const read = () => { const log = HARNESSES[harness].log(homedir(), own); return log === undefined ? { events: [] } : eventsPageOf[harness](log, page) }
+        // The newest page says how the session stands at this moment. Where that cannot be read, what the home was told last stands.
+        const stands = () => { try { return HARNESSES[harness].sessions(homedir()).find(row => row.id === session) } catch { return undefined } }
+        const read = () => {
+          // A session that has said nothing yet has no log.
+          const log = HARNESSES[harness].log(homedir(), own), found = log === undefined ? { events: [] } : eventsPageOf[harness](log, page)
+          const { state, why, since } = (page.before === undefined ? stands() : undefined) ?? {}
+          return state === undefined ? found : { ...found, now: { ...found.now, state, why, since } }
+        }
         const send = body => userCall('POST', asked, { ask: id, ...body }, homeKey(), AbortSignal.timeout(30_000), refused).then(out => { if (out.ok !== true) throw new Error(String(out.error ?? out.code)) })
         try { await send(told.has(session) ? { page: read() } : {}) } catch (error) {
           // The owner is told at once that there is no page, and whoever looks after this program why.
