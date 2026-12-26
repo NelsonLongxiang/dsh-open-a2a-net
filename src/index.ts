@@ -170,7 +170,7 @@ import { NodeReviewQueue, SessionTaint, localRoute, toolTaint } from './node-sel
 import { registerBuilderIssueTools, registerBuilderTools, type InventoryInput } from './superagent/host/builder-tools.ts'
 import { hostDiffWiring } from './superagent/host/builder-diff-state.ts'
 import { BuilderRegistry } from './superagent/host/builder-registry.ts'; import { BLUEPRINT_REVIEW_TTL_MS, BuilderRequestStore, buildBlueprintView, delegateRequestIdFrom } from './superagent/host/builder-requests.ts'; import { BlueprintCardLedger, BlueprintCards } from './superagent/host/blueprint-card.ts'
-import { formatBlueprintCardState } from './superagent/host/blueprint-audit.ts'; import { readSeatStatus, lastTurnReason, seatQueuesOf } from './user-sessions.ts'
+import { formatBlueprintCardState } from './superagent/host/blueprint-audit.ts'; import { atWork, readSeatStatus, lastTurnReason, seatQueuesOf, sessionGoalFrom, type OutsideSessions, type SessionGoal } from './user-sessions.ts'
 import { collectMemberSessionResetReading, createCachedMemberSessionResetReader, INPLACE_RESET_PACKAGE, probeInplaceResetCapability, readInstalledPackageVersion, INPLACE_RESET_SERVICE, MEMBER_SESSION_RESET_SWEEP_INTERVAL_MS, MemberSessionResetRunner } from './superagent/host/member-session-reset.ts'
 import { collectIdleUnloadMembers, deliverToMember, dropSessionsRead, within, IDLE_UNLOAD_RELEASE_TIMEOUT_MS, IDLE_UNLOAD_RESUME_TIMEOUT_MS, IDLE_UNLOAD_SETTLE_MS, IDLE_UNLOAD_SWEEP_INTERVAL_MS,
   releaseMemberRuntime, resumeReleasedMember, StillLoading, idleUnloadEnabled, releaseIdleRuntime, runIdleUnloadSweep, storedSessions, OPEN_IN_PAGE_MS, type Asleep, type SessionTitle } from './superagent/host/member-idle-unload.ts'
@@ -2155,17 +2155,38 @@ export function apply(ctx: Context, bootConfig: Config): void {
    * What the host's own list says of its sessions: how one is named that was not loaded since the host started, and what is
    * queued in it. Read when a joined one is missing, and again for one that has been loaded since.
    */
-  type Stored = Omit<Asleep, 'since'> & { readonly folder?: string | undefined; readonly choice?: ModelChoice | null | undefined; readonly queued?: unknown; readonly steered?: unknown; readonly old?: boolean }
+  type Stored = Omit<Asleep, 'since'> & { readonly folder?: string | undefined; readonly choice?: ModelChoice | null | undefined; readonly queued?: unknown; readonly steered?: unknown; readonly goal?: SessionGoal | undefined; readonly talk?: boolean | undefined; readonly old?: boolean }
   const stored = new Map<string, Stored>()
   let storedAskedAt = 0
   const readStored = async (): ReturnType<typeof storedSessions> => {
     storedAskedAt = Date.now()
     const found = await storedSessions(ctx.get('sessionController'))
+    for (const id of [...stored.keys()]) if (!found.has(id) && !joinedSessions.has(id)) stored.delete(id)
     for (const id of new Set([...found.keys(), ...joinedSessions.list()])) {
-      const { title, workspace, folder, preset, choice, queued, steered } = found.get(id) ?? {}
-      stored.set(id, { name: shownTitle(title), workspace, folder, preset: typeof preset === 'string' ? preset : undefined, choice, queued, steered })
+      const { title, workspace, folder, preset, choice, queued, steered, goal, talk } = found.get(id) ?? {}
+      stored.set(id, { name: shownTitle(title), workspace, folder, preset: typeof preset === 'string' ? preset : undefined, choice, queued, steered, goal: sessionGoalFrom(goal, false), talk })
     }
     return found
+  }
+  /** The owner's list has the sessions that joined. Of the others it says how many there are, and which of them have a goal that is not finished: a loaded one is asked, of any other the host's own list says it, read again in the background once a minute. Nothing is loaded for it, and nobody waits. */
+  const outside = (): OutsideSessions => {
+    if (Date.now() - storedAskedAt >= 60_000 && ctx.get('sessionController') !== undefined) void readStored().catch(() => { /* asked again after a minute */ })
+    const isArchived = archivedSessionFilter()
+    const goalNow = (agent: Agent): SessionGoal | undefined => { try { return sessionGoalFrom((ctx.get('goals' as never) as { get?(of: unknown): unknown } | undefined)?.get?.(agent), true) } catch { return undefined } }
+    const ids = [...new Set([...liveRoots.keys(), ...stored.keys()])].filter(id => !joinedSessions.has(id) && isArchived?.(id) !== true && (stored.get(id)?.talk ?? liveRoots.has(id)))
+    return {
+      total: ids.length,
+      goals: ids.flatMap(id => {
+        const agent = liveRoots.get(id), saved = stored.get(id)
+        const goal = agent !== undefined ? goalNow(agent) : saved?.old === true ? undefined : saved?.goal
+        return goal === undefined || goal.why === 'complete' ? [] : [{
+          id,
+          name: agent !== undefined ? nodeMetadataOf(agent).name : (ownerSeatNames[id] ?? saved?.name ?? id),
+          state: agent !== undefined ? (atWork(agent, heardAt.get(id)).state ?? 'idle') : 'idle',
+          goal,
+        }]
+      }),
+    }
   }
   /** When a piece of an answer last came in, of the sessions that are loaded: their logs have an answer only when it is whole. */
   const heardAt = new Map<string, number>()
@@ -2694,11 +2715,12 @@ export function apply(ctx: Context, bootConfig: Config): void {
     }
     ctx.on('agent/created', ({ agent }) => { void openSkillWatchers(agent).catch(() => {}); return undefined })
     ctx.on('agent/disposed', ({ agent }) => {
-      liveRoots.delete(String(agent.id))
+      const root = liveRoots.delete(String(agent.id))
       if (joinedSessions.has(String(agent.id))) { droppedAt.set(String(agent.id), Date.now()); sessionLogHeapBytes(String(agent.id)) }
-      // It may have been renamed while it was loaded: the host's list is read again, and until then says what it said last.
+      // It may have been renamed while it was loaded, or be younger than the last look at the host's list: that is read again, and until then says what it said last.
       const said = stored.get(String(agent.id))
-      if (said !== undefined) { stored.set(String(agent.id), { ...said, queued: undefined, steered: undefined, old: true }); storedAskedAt = 0 }
+      if (said !== undefined) stored.set(String(agent.id), { ...said, queued: undefined, steered: undefined, old: true })
+      if (root) storedAskedAt = 0
       nodeBinder.forget(String(agent.id))
       // Disposal unmounts the runtime node; the persisted intent stays for
       // the remount above (leave is the only intent remover).
@@ -5611,7 +5633,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     }
     let machine: Machine | undefined
     unattended(logger, 'a2a: which machine this is', async () => { machine = await thisMachine() })
-    armedRelease = registerUserSessionFaces(webServer, { ctx, machineReports: new MachineReports(join(home, 'a2a', 'machine-reports.json')), machine: () => machine, transcriptCache, queue: waiting, resets, awaken: woken, wake: wakeForHandover, memberAccept: { get: memberAcceptState, set: (id, accepting) => { memberAccept.set(id, accepting); for (const team of superagentTeams?.all() ?? []) team.pass() } }, releasePath: join(home, 'a2a', 'user-releases.json'), ownerDelegates, warn: message => logger.warn(message), controlRoute, readJsonBody, liveSessions: ownerFaceSeats, joinedSessions: ownerFaceJoined, archived: id => archivedSessionFilter()?.(id) === true, sessionLogRoots, scanSessionLogList, nameOf: agent => nodeMetadataOf(agent as Agent).name, teamOf: agent => sessionTeamOf(agent as Agent), asleepRow: id => { const asleep = asleepOf(id); return asleep?.since === undefined && !asleepNow(id) ? undefined : { name: asleep?.name, team: `${config.team}/${id8(id)}`, choice: storedOf(id)?.old === true ? undefined : storedOf(id)?.choice } }, heardAt: id => heardAt.get(id), asked: id => ownerAsks.of(id), answerAsk: (id, key, answers) => ownerAsks.answer(id, key, answers), folderOf, readStored: async () => { await readStored().catch(() => {}) }, taint: id => markLineage(sessionNodes.get(id), 'relay'), ticketNotice: (id, text) => superagentTeams?.ofSession(id)?.proxyPromptNotice(id, text), prompted: (id, text) => { superagentTeams?.ofSession(id)?.notedProxyPrompt(id, text) }, roleOf: id => superagentTeams?.ofSession(id)?.roleOf(id) ?? (superagentTeams?.all().some(team => team.isObserver(id)) === true ? 'observer' : null) })
+    armedRelease = registerUserSessionFaces(webServer, { ctx, machineReports: new MachineReports(join(home, 'a2a', 'machine-reports.json')), machine: () => machine, transcriptCache, queue: waiting, resets, awaken: woken, wake: wakeForHandover, memberAccept: { get: memberAcceptState, set: (id, accepting) => { memberAccept.set(id, accepting); for (const team of superagentTeams?.all() ?? []) team.pass() } }, releasePath: join(home, 'a2a', 'user-releases.json'), ownerDelegates, warn: message => logger.warn(message), controlRoute, readJsonBody, liveSessions: ownerFaceSeats, joinedSessions: ownerFaceJoined, archived: id => archivedSessionFilter()?.(id) === true, sessionLogRoots, scanSessionLogList, nameOf: agent => nodeMetadataOf(agent as Agent).name, teamOf: agent => sessionTeamOf(agent as Agent), asleepRow: id => { const asleep = asleepOf(id), saved = storedOf(id); return asleep?.since === undefined && !asleepNow(id) ? undefined : { name: asleep?.name, team: `${config.team}/${id8(id)}`, choice: saved?.old === true ? undefined : saved?.choice, goal: saved?.old === true ? undefined : saved?.goal } }, heardAt: id => heardAt.get(id), asked: id => ownerAsks.of(id), answerAsk: (id, key, answers) => ownerAsks.answer(id, key, answers), folderOf, readStored: async () => { await readStored().catch(() => {}) }, outside, taint: id => markLineage(sessionNodes.get(id), 'relay'), ticketNotice: (id, text) => superagentTeams?.ofSession(id)?.proxyPromptNotice(id, text), prompted: (id, text) => { superagentTeams?.ofSession(id)?.notedProxyPrompt(id, text) }, roleOf: id => superagentTeams?.ofSession(id)?.roleOf(id) ?? (superagentTeams?.all().some(team => team.isObserver(id)) === true ? 'observer' : null) })
     webBoundHost = peerDoor.report()?.host ?? (webServer as { host?: '127.0.0.1' | '0.0.0.0' }).host
     registerNetDoctorFaces(webServer, {
       ctx, controlRoute, verifyOriginClaim, peerKeyAdmits, keyPrecheck: peerKeyPrecheck, peerConfigured: configuredSeedCaller,
