@@ -12,15 +12,17 @@ const page = (next: number): EventsPage => ({ events: [], next })
 describe('questions for a machine', () => {
   it('reach it where it waits, or as soon as it waits again, and its answers go to whoever asked', async () => {
     const asks = new MachineAsks(), waits = asks.next('m1', HERE)
-    expect([asks.reads('m1'), asks.reads('m2')]).toEqual([true, false])
+    expect([asks.hears('m1'), asks.hears('m2')]).toEqual([true, false])
+    // A line of its own for each kind: what waits for a page is given no words.
+    expect([asks.hears('m1', 'say'), await asks.ask('m1', 's1', { text: 'hello' }, 'say')]).toEqual([false, undefined])
     const one = asks.ask('m1', 's1', { ...PAGE, before: 7, said: true }), two = asks.ask('m1', 's2', PAGE)
     const first = await waits
     expect(first).toEqual({ id: expect.any(String), session: 's1', limit: 5, chars: 100, before: 7, said: true })
     const second = await asks.next('m1', HERE)
     expect(second).toMatchObject({ session: 's2' })
-    expect([asks.answer(second!.id, page(2)), asks.answer(first!.id, null), asks.answer(first!.id, page(1)), asks.answer('made up', page(3))]).toEqual([true, true, false, false])
+    expect([asks.answer(second!.id, page(2)), asks.answer(first!.id, {}), asks.answer(first!.id, page(1)), asks.answer('made up', page(3))]).toEqual([true, true, false, false])
     // The machine could not read the first.
-    expect(await Promise.all([one, two])).toEqual([null, page(2)])
+    expect(await Promise.all([one, two])).toEqual([{}, page(2)])
   })
 
   it('get no answer from a machine that is not there, that has gone, or that does not answer in time', async () => {
@@ -30,19 +32,19 @@ describe('questions for a machine', () => {
     const waits = asks.next('m1', HERE)
     await vi.advanceTimersByTimeAsync(MACHINE_WAIT_MS)
     expect(await waits).toBeUndefined()
-    expect(asks.reads('m1')).toBe(true)
+    expect(asks.hears('m1')).toBe(true)
     const late = asks.ask('m1', 's1', PAGE)
     await vi.advanceTimersByTimeAsync(MACHINE_ANSWER_MS)
     expect(await late).toBeUndefined()
     // What nobody waits for any more is not handed out.
-    const again = asks.next('m1', HERE, 1_000)
+    const again = asks.next('m1', HERE, 'page', 1_000)
     await vi.advanceTimersByTimeAsync(1_000)
     expect(await again).toBeUndefined()
     // Between two waits it reads a page, which may take a while.
     await vi.advanceTimersByTimeAsync(29_000)
-    expect(asks.reads('m1')).toBe(true)
+    expect(asks.hears('m1')).toBe(true)
     await vi.advanceTimersByTimeAsync(1_000)
-    expect(asks.reads('m1')).toBe(false)
+    expect(asks.hears('m1')).toBe(false)
     expect(await asks.ask('m1', 's1', PAGE)).toBeUndefined()
   })
 
@@ -71,7 +73,7 @@ describe('questions for a machine', () => {
   })
 
   it('stand in line only so long', async () => {
-    const asks = new MachineAsks(), waits = asks.next('m1', HERE, 1)
+    const asks = new MachineAsks(), waits = asks.next('m1', HERE, 'page', 1)
     await vi.advanceTimersByTimeAsync(1); await waits
     const all = Array.from({ length: 20 }, (_, n) => asks.ask('m1', `s${String(n)}`, PAGE))
     expect(await Promise.all(all.slice(16))).toEqual([undefined, undefined, undefined, undefined])

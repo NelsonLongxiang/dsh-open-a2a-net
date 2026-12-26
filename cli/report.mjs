@@ -105,12 +105,12 @@ function stateOf(file, runs, stands = 'said') {
   return { state: 'idle' }
 }
 
-/** One row of the owner's list. */
-function rowOf(home, harness, sessionId, { name, state: { since, ...state }, log, tells, at = 0 }) {
+/** One row of the owner's list. `pid`, the process in whose window the session is, is for this machine alone. */
+function rowOf(home, harness, sessionId, { pid, name, state: { since, ...state }, log, tells, at = 0 }) {
   const id = `${harness}:${sessionId}`, last = Math.max(log.at ?? 0, Math.trunc(Number(at)) || 0)
   const waiting = waitingOf(home, id).map(({ from, ...matter }) => ({ ...matter, seq: log.path === undefined || from === undefined ? undefined : wordsFrom(log.path, from, tells) }))
   return {
-    id, name: cut(name.trim() || sessionId, 200), harness, ...state, ...(since > 0 ? { since: Math.trunc(since) } : {}),
+    pid, id, name: cut(name.trim() || sessionId, 200), harness, ...state, ...(since > 0 ? { since: Math.trunc(since) } : {}),
     ...(waiting.length > 0 ? { waiting } : {}), ...(log.said !== undefined ? { said: log.said } : {}), ...(last > 0 ? { mtimeMs: last } : {}),
   }
 }
@@ -131,6 +131,8 @@ export function claudeCodeSessions(home) {
   return [...one.values()].map(file => {
     const log = endOf(claudeCodeLog(home, file.sessionId), claudeCodeTells)
     return rowOf(home, 'claude-code', file.sessionId, {
+      // Once its list of sessions was opened Claude Code has moved this one into the background: whatever the window shows from then on is another.
+      pid: file.parkedJobId === undefined ? file.pid : undefined,
       name: String(file.name ?? basename(String(file.cwd ?? file.sessionId))), state: stateOf(file, runs(file), log.stands), log, tells: claudeCodeTells, at: file.statusUpdatedAt,
     })
   })
@@ -171,7 +173,7 @@ export function antigravitySessions(home) {
   return [...held].map(([id, by]) => {
     const log = endOf(antigravityLog(home, id), antigravityTells), stands = log.stands === 'error' && Date.now() - log.at < TRIES_AGAIN_MS ? 'working' : log.stands ?? 'idle'
     const state = stands === 'dialog' || stands === 'error' ? { state: 'stopped', why: stands } : { state: stands, ...(stands === 'working' ? { since: log.began } : {}) }
-    return rowOf(home, 'antigravity', id, { name: antigravityName(home, id, by), state, log, tells: antigravityTells })
+    return rowOf(home, 'antigravity', id, { pid: Number(by), name: antigravityName(home, id, by), state, log, tells: antigravityTells })
   })
 }
 

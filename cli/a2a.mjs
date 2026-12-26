@@ -64,7 +64,7 @@ superagent: superagent request <text…> [--thread ID] · superagent reevaluate 
 user:     user issue [--name N] [--days D] [--dsh-home DIR] · user import --token-file F · user pair [--name N] [--days D] [--scope A,B] · user list · user delegates audit [--delegate ID] [--limit N] · user revoke <id> · user nodes
           · user score <number> <1-5|skip> "<reason>" [--feedback TEXT] [--team ID]
           · user teams · user state --team ID [--only SECTIONS] [--open-only] [--summary] [--summary-max N] · user watch --team ID [--focus REGEX] [--interval 60] [--max-retries 3] [--json] · user decisions · user decide <card id> (--approve | --option TEXT|o2|2 [--note T] [--file PATH] [--file-ref REF] | --withdraw --reason TEXT [--question-version QV | --confirm-current]) · user withdraw <card id> --reason TEXT [--team ID] [--question-version QV | --confirm-current]
-          · user canvas label <name> (<label…> | --clear) · user request --team ID <text…> · user request status --team ID <trigger id> · user request status --team ID --ticket ID <input id> · user sessions [--team T] · user report [--interval SECONDS] [--name TEXT] · user member accept on|off <session id> · user session read <id> [--before N] [--limit N] [--chars N] · user session state <id> · user session prompt <id> (--steer|--queue|--wake) [--request-id R] -- <text…> · user session stop <id> [--request-id R] · user session release arm <id> (--steer|--queue|--wake) --when idle:N|at:ISO [--expires-hours H] [--request-id R] -- <text…> · user session release withdraw <release id> · user session release list [<id>] · user answer --team ID <ticket id> [<text…>] [--option O] [--file PATH] [--file-ref REF] · user ticket priority --team ID <ticket id> [--level priority|normal] [--member SEAT|--clear-member] --reason TEXT [--approval REF] · user ticket stop --team ID <ticket id> --reason TEXT · user ticket release-slot --team ID <ticket id> --operation-id ID --assignment ID --run RUN --pr REF --head SHA --base SHA --tree SHA --verdict PASS|FAIL|MERGED --cleanup --reason TEXT [--approval REF] · user ticket supersede --team ID <old ticket id> --replacement <ticket id> --operation-id ID --run RUN --shared-ref REF --reason TEXT [--approval REF] [--member SEAT] [--level priority|normal] · user ticket unbind-blocked --team ID <ticket id> [--note TEXT] [--approval REF] · user ticket end-stale-assignment --team ID <ticket id> --operation-id ID --run RUN --reason TEXT [--ended-reason stale|superseded] [--force] [--approval REF] · user api <GET|POST> <path> [--data JSON|@file]
+          · user canvas label <name> (<label…> | --clear) · user request --team ID <text…> · user request status --team ID <trigger id> · user request status --team ID --ticket ID <input id> · user sessions [--team T] · user report [--interval SECONDS [--say]] [--name TEXT] · user member accept on|off <session id> · user session read <id> [--before N] [--limit N] [--chars N] · user session state <id> · user session prompt <id> (--steer|--queue|--wake) [--request-id R] -- <text…> · user session stop <id> [--request-id R] · user session release arm <id> (--steer|--queue|--wake) --when idle:N|at:ISO [--expires-hours H] [--request-id R] -- <text…> · user session release withdraw <release id> · user session release list [<id>] · user answer --team ID <ticket id> [<text…>] [--option O] [--file PATH] [--file-ref REF] · user ticket priority --team ID <ticket id> [--level priority|normal] [--member SEAT|--clear-member] --reason TEXT [--approval REF] · user ticket stop --team ID <ticket id> --reason TEXT · user ticket release-slot --team ID <ticket id> --operation-id ID --assignment ID --run RUN --pr REF --head SHA --base SHA --tree SHA --verdict PASS|FAIL|MERGED --cleanup --reason TEXT [--approval REF] · user ticket supersede --team ID <old ticket id> --replacement <ticket id> --operation-id ID --run RUN --shared-ref REF --reason TEXT [--approval REF] [--member SEAT] [--level priority|normal] · user ticket unbind-blocked --team ID <ticket id> [--note TEXT] [--approval REF] · user ticket end-stale-assignment --team ID <ticket id> --operation-id ID --run RUN --reason TEXT [--ended-reason stale|superseded] [--force] [--approval REF] · user api <GET|POST> <path> [--data JSON|@file]
           · user node status [--all] · user node install <tgz> [--from-release] [--restart] [--force-deps] · user node rollback [backup id] [--restart] · user node restart
           · user builder inventory [--all] · list [--all] · plan · request · thread · answer · show · review · withdraw   (the team builders)
           · user window [--all] [--expect <file>] [--json]   (read-only evidence pack for closing the OriginClaim unbound window, #64)
@@ -140,7 +140,7 @@ admission: admission <caller> [--local] [--json]   how <caller> would be admitte
 // piSeat: docs/design/superagent-pi-platform.md P1 — this identity is a Pi seat (it may join a superagent team as a member).
 const DECLARABLE = ['progressReceipts', 'teamRoster', 'directedSeats', 'reworkReturns', 'piSeat']
 const VALUE_FLAGS = new Set(['--harness', '--scope', '--expect', '--peer', '--when', '--expires-hours', '--only', '--summary-max', '--feedback', '--poll-ms', '--declare', '--note', '--out', '--home', '--key', '--uuid', '--root', '--timeout', '--interval', '--max-retries', '--focus', '--context', '--task', '--after', '--limit', '--before', '--chars', '--request-id', '--reason', '--to', '--outcome', '--by', '--by-name', '--by-team', '--by-role', '--by-seat-id', '--artifacts', '--question-id', '--question-version', '--qv', '--options', '--default', '--progress', '--state', '--ahead', '--tickets', '--ticket', '--question', '--answers', '--pull-request', '--trigger', '--text', '--dir', '--recommended', '--level', '--member', '--approval', '--event', '--run', '--name', '--days', '--dsh-home', '--team', '--option', '--file', '--file-ref', '--data', '--token-file', '--port', '--builder', '--scene', '--plan', '--operation-id', '--assignment', '--pr', '--head', '--base', '--tree', '--verdict', '--replacement', '--shared-ref', '--ended-reason', '--delegate', '--warn-minutes', '--check-team'])
-const SWITCHES = new Set(['--open-only', '--summary', '--json', '--wake', '--force', '--help', '-h', '--new', '--peek', '--wait', '--hook', '--renew', '--sync', '--check', '--standby', '--require-standby', '--attention', '--acknowledged', '--owes', '--local', '--exit-class', '--pi-seat', '--transient', '--approve', '--withdraw', '--confirm-current', '--restart', '--all', '--force-deps', '--from-release', '--steer', '--queue', '--clear', '--clear-member', '--cleanup', '--readiness', '--done'])
+const SWITCHES = new Set(['--open-only', '--summary', '--json', '--wake', '--force', '--help', '-h', '--new', '--peek', '--wait', '--hook', '--renew', '--sync', '--check', '--standby', '--require-standby', '--attention', '--acknowledged', '--owes', '--local', '--exit-class', '--pi-seat', '--transient', '--approve', '--withdraw', '--confirm-current', '--restart', '--all', '--force-deps', '--from-release', '--steer', '--queue', '--clear', '--clear-member', '--cleanup', '--readiness', '--done', '--say'])
 
 
 /** A hook must never break the session it runs in: in --hook mode every failure is silent. */
@@ -1337,8 +1337,9 @@ const userHeaders = (base = homeKey()) => {
 }
 const dshHome = () => flag('--dsh-home') ?? envValue('DSH_HOME') ?? join(homedir(), '.dsh')
 
-async function userCall(method, path, body, base = homeKey(), signal, refused = die) {
-  const res = await homeFetch(`${base}${path}`, { method, signal, headers: { ...userHeaders(base), ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) })
+/** @param body - what is sent as JSON; a text or bytes that are JSON already go as they are. */
+async function userCall(method, path, body, base = homeKey(), signal, refused = die, headers = {}) {
+  const res = await homeFetch(`${base}${path}`, { method, signal, headers: { ...userHeaders(base), ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}), ...headers }, ...(body !== undefined ? { body: typeof body === 'string' || Buffer.isBuffer(body) ? body : JSON.stringify(body) } : {}) })
   const out = await replyOf(res)
   if (res.status === 401) refused(keyHint(401))
   return out
@@ -2166,62 +2167,19 @@ async function stageUserDecisionFiles(base, target, filePaths, fileRefs) {
   // The sessions of this machine's other harnesses, for the owner's list at the home: once, or again every so many seconds until it is stopped.
   if (sub === 'report') {
     const every = flag('--interval') === undefined ? undefined : Number(flag('--interval')), name = flag('--name')
-    if (words.length !== 0 || (every !== undefined && !(every >= 10 && every <= 600)) || name?.trim() === '') usage('usage: a2a user report [--interval SECONDS (10..600)] [--name TEXT] [--json]')
-    const { HARNESSES } = await import('./report.mjs'), { homeNumber, thisMachine } = await import('../lib/machine.js'), { eventsPageOf } = await import('../lib/session-events-page.js')
+    if (words.length !== 0 || (every !== undefined && !(every >= 10 && every <= 600)) || name?.trim() === '' || (has('--say') && every === undefined)) usage('usage: a2a user report [--interval SECONDS (10..600) [--say]] [--name TEXT] [--json]')
+    const { reporter } = await import('./reporter.mjs'), { homeNumber, thisMachine } = await import('../lib/machine.js')
     const found = await thisMachine()
     if (found === undefined) die('[user] this machine tells no number of its own, so its sessions cannot be told from those of another')
-    const machine = name === undefined ? found : { ...found, name }, home = await homeNumber(homedir())
-    let told = new Set(), except = ''
+    const machine = name === undefined ? found : { ...found, name }
     // Once, a home that lets nobody in ends the command. Again and again, it may let us in the next time.
     const refused = every === undefined ? die : why => { throw new Error(why) }
-    const report = async () => {
-      // One harness whose files cannot be read does not take the sessions of the others off the list.
-      except = ''
-      const sessions = Object.entries(HARNESSES).flatMap(([harness, { sessions: rows }]) => { try { return rows(homedir()) } catch (error) { except += `; not read: ${harness} (${error.message})`; return [] } })
-      told = new Set(sessions.map(row => row.id))
-      const out = await userCall('POST', '/__dsh_a2a/user/sessions', { machine, home, sessions }, homeKey(), AbortSignal.timeout(30_000), refused)
-      // A host from before there were reports has the list for reading only.
-      if (out.code === 'method') refused(`the host at ${homeKey()} is older than this program and takes no reports: upgrade it first`)
-      for (const { at, field } of out.left ?? []) except += `; not taken: ${String(sessions[at]?.id)} (its ${field})`
-      return out
-    }
-    const line = out => `${String(out.count)} sessions of ${machine.name} (${machine.id}) are on the owner's list at ${homeKey()}${except}`
-    if (every === undefined) { printOut(await report(), out => { console.log(`[user] ${line(out)}`) }); return }
-    const pause = (ms = every * 1000) => new Promise(go => { setTimeout(go, ms) })
-    // When the owner opens one of these sessions, the page is read here and brought to the home. An older home does not ask.
-    const bring = async () => {
-      const asked = '/__dsh_a2a/user/sessions/asked'
-      for (;;) {
-        const since = Date.now()
-        const { ok, ask } = await userCall('GET', `${asked}?machine=${machine.id}&home=${home}`, undefined, homeKey(), AbortSignal.timeout(60_000), refused).catch(() => ({}))
-        if (ok !== true) { await pause(); continue }
-        // A home answers when there is a question, or after a while without one. If it says at once that there is none, it is not asked again at that speed.
-        if (ask === undefined) { if (Date.now() - since < 1_000) await pause(1_000); continue }
-        const { id, session, ...page } = ask
-        const [harness, own] = String(session).split(':')
-        // The newest page says how the session stands at this moment. Where that cannot be read, what the home was told last stands.
-        const stands = () => { try { return HARNESSES[harness].sessions(homedir()).find(row => row.id === session) } catch { return undefined } }
-        const read = () => {
-          // A session that has said nothing yet has no log.
-          const log = HARNESSES[harness].log(homedir(), own), found = log === undefined ? { events: [] } : eventsPageOf[harness](log, page)
-          const { state, why, since } = (page.before === undefined ? stands() : undefined) ?? {}
-          return state === undefined ? found : { ...found, now: { ...found.now, state, why, since } }
-        }
-        const send = body => userCall('POST', asked, { ask: id, ...body }, homeKey(), AbortSignal.timeout(30_000), refused).then(out => { if (out.ok !== true) throw new Error(String(out.error ?? out.code)) })
-        try { await send(told.has(session) ? { page: read() } : {}) } catch (error) {
-          // The owner is told at once that there is no page, and whoever looks after this program why.
-          console.log(`${new Date().toISOString()} no page of ${session}: ${error.message}`)
-          await send({}).catch(() => undefined)
-        }
-      }
-    }
-    // It says something when the outcome changes, not every time.
-    for (let last, asks; ; await pause()) {
-      const now = await report().then(out => out.ok === true ? `${machine.name} (${machine.id}) reports to ${homeKey()} every ${String(every)} s${except}` : `not reported: ${String(out.error ?? out.code)}`, error => `not reported: ${String(error.cause?.code ?? error.message)}`)
-      if (now !== last) console.log(`${new Date().toISOString()} ${now}`)
-      last = now
-      if (!now.startsWith('not reported')) asks ??= bring()
-    }
+    const call = (method, path, body, ms, headers) => userCall(method, path, body, homeKey(), AbortSignal.timeout(ms), refused, headers)
+    const reports = reporter({ call, fails: refused, homeName: homeKey(), machine, home: await homeNumber(homedir()), files: homedir(), folder: IDENTITY_DIR, says: has('--say') })
+    if (every !== undefined) await reports.on(every)
+    const { out, except } = await reports.once()
+    printOut(out, () => { console.log(`[user] ${String(out.count)} sessions of ${machine.name} (${machine.id}) are on the owner's list at ${homeKey()}${except}`) })
+    return
   }
   if (sub === 'session') {
     const [op, id, ...rest] = words

@@ -404,6 +404,35 @@ it('a page of an Antigravity session has the same three events; the results of a
   expect(antigravityEventsPage(path, { ...ALL, said: true }).events.map(event => [words(event), event.steps])).toEqual([['count\nthe boxes', undefined], ['two sides', 2], ['三个箱子', undefined]])
 })
 
+describe('the newest page after an event that is at hand', () => {
+  const LOGS = [['DSH', plain, dshEventsPage], ['DSH, packed', packed, dshEventsPage], ['Claude Code', () => file('s.jsonl', jsonl(CLAUDE)), claudeCodeEventsPage], ['Antigravity', () => file('transcript_full.jsonl', jsonl(AGY)), antigravityEventsPage]] as const
+  it.each(LOGS)('has what came after it and how the session stands (%s)', (_name, log, read) => {
+    const path = log(), whole = read(path, ALL)
+    for (const [i, { seq }] of whole.events.entries()) expect(read(path, { ...ALL, after: seq }), String(seq)).toStrictEqual({ ...whole, events: whole.events.slice(i + 1) })
+  })
+
+  it.each(LOGS)('is whole when it does not reach back to that, and says where to go on: nothing in between is passed over (%s)', (_name, log, read) => {
+    const path = log(), all = read(path, ALL).events, ends = new Set<string>()
+    for (const limit of [1, 2, 3, 5]) for (const [i, { seq }] of all.entries()) {
+      let page = read(path, { limit, chars: 4000, after: seq }), got = page.events; expect(page).not.toHaveProperty('anew'); ends.add(page.next === undefined ? 'all' : 'more')
+      if (page.next !== undefined) expect(page).toEqual(read(path, { limit, chars: 4000 }))
+      while (page.next !== undefined && page.next > seq) { page = read(path, { limit, chars: 4000, before: page.next }); got = [...page.events, ...got] }
+      expect(got.filter(event => event.seq > seq), `${String(limit)} after ${String(seq)}`).toEqual(all.slice(i + 1))
+    }
+    expect([...ends].sort()).toEqual(['all', 'more'])
+  })
+
+  it.each(LOGS)('takes the place of everything when that event is not there any more (%s)', (_name, log, read) => {
+    const path = log(), whole = read(path, ALL), few = read(path, { ...ALL, limit: 2 }); expect(few.next).toBeDefined()
+    expect(read(path, { ...ALL, after: 9_999_999 })).toStrictEqual({ ...whole, anew: true }); expect(read(path, { ...ALL, limit: 2, after: 9_999_999 })).toStrictEqual({ ...few, anew: true })
+  })
+
+  it('of words only has those at hand once more, for steps may have followed them', () => {
+    const read = (lines: number, after?: number): unknown => dshEventsPage(file('session.jsonl', jsonl(DSH.slice(0, lines))), { ...ALL, said: true, ...(after === undefined ? {} : { after }) }).events.map(event => [event.seq, event.steps])
+    expect(read(10)).toEqual([[1, 1], [5, 1], [7, undefined], [9, undefined]]); expect(read(10, 9)).toEqual([[9, undefined]]); expect(read(13, 9)).toEqual([[9, 1], [12, undefined]])
+  })
+})
+
 describe('how a session stands, beside its newest page', () => {
   const TODOS = [{ content: 'the left', status: 'completed' }, { content: 'the right', status: 'in_progress' }]
   const from = (model: string, reasoningEffort?: string, byItself?: true): object => ({ type: 'request/header', data: { header: { config: { provider: 'p', model, reasoningEffort }, ...(byItself ? { adapterDefaults: { reasoningEffort: true } } : {}) } } })
@@ -474,7 +503,7 @@ describe('a page that another machine brings', () => {
   })
 
   it('holds nothing but what a page has', () => {
-    expect(brought({ events: [], code: 'x', status: 99, ok: false, id: 'other', format: 'x', next: 5 })).toEqual({ events: [], next: 5 })
+    expect(brought({ events: [], code: 'x', status: 99, ok: false, id: 'other', format: 'x', next: 5, anew: 'x' })).toEqual({ events: [], next: 5 }); expect(brought({ events: [], anew: true })).toEqual({ events: [], anew: true })
     expect(brought({ events: [{ type: 'assistant/message', seq: 1, code: 'x', data: { code: 'x', message: { role: 'user', code: 'x', content: [{ type: 'text', text: 'a', code: 'x', cut: 1 }, { type: 'image', data: 'x' }] } } },
       { type: 'tool/result', seq: 2, data: { message: { toolCallId: 'c1', isError: 'x', content: [] } } }, { type: 'user/message', seq: 3, data: { content: [], source: { kind: 'user', delegateId: 'x' } } }] })).toEqual({ events: [
       { type: 'assistant/message', seq: 1, data: { message: { role: 'assistant', content: [{ type: 'text', text: 'a' }, { type: 'image' }] } } },

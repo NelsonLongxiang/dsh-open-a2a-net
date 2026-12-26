@@ -1,0 +1,266 @@
+/**
+ * The owner's words for a session in a window of this machine (`a2a-net user report --interval … --say`): they are typed there, as the
+ * owner would at its keyboard, so to the session they are its user's own. What guards them stands here, at the machine:
+ *
+ * - Each browser they come from is let in once, by a press in a box on this machine's screen.
+ * - Right before the typing it is looked at again that the session's own process is in front of its window, and that its input box is
+ *   there. Anywhere else words could run as commands.
+ * - They go in as text, with one Enter at the end. What begins as a command does is not typed, and what stands half typed in the window
+ *   is neither lost nor sent along.
+ * - Each saying is noted in `said.jsonl`, before the first key and once it is known what came of it: when, from which browser, into which
+ *   window, how many characters.
+ *
+ * The windows of the Mac's Terminal and of tmux are known. Every look at one is a program run beside this one, with a limit of time.
+ */
+import { execFile, execFileSync, spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { appendFileSync, closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import { basename, join } from 'node:path'
+import { HARNESSES } from './report.mjs'
+
+const pause = ms => new Promise(go => { setTimeout(go, ms) })
+/** A session that has words from us stands so long in the box on this screen, and so long is a browser refused after a press on 不允许. */
+const BOX_S = 300, REFUSED_MS = 10 * 60_000
+/** Sayings that are remembered: the same request again is told what came of the first. */
+const REMEMBERED = 500
+
+// ── What goes in ──
+
+/** Words as text: their lines, and no character that a terminal takes for a key. */
+export const plain = text => text.replace(/\r\n?/g, '\n').replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, '').trim()
+const pasted = text => `\u001b[200~${text}\u001b[201~`
+/** Claude Code takes a long paste for something from elsewhere, not for its user's words. Line by line, in pieces, they stand there like typed ones. */
+const inPieces = text => text.split('\n').map(line => Array.from({ length: Math.ceil([...line].length / 200) }, (_, n) => pasted([...line].slice(n * 200, n * 200 + 200).join(''))).join('')).join('\n')
+/** Ctrl+S in Claude Code puts aside what is half typed, and it comes back by itself. Somebody may have given the key another meaning. */
+const ASIDE = home => { try { return /"ctrl\+s"/i.test(readFileSync(join(home, '.claude', 'keybindings.json'), 'utf8')) ? '' : '\u0013' } catch { return '\u0013' } }
+const PROGRAMS = {
+  'claude-code': { typed: inPieces, aside: ASIDE },
+  antigravity: { typed: pasted, aside: () => '' },
+}
+
+// ── What a window shows ──
+// The next two run within `osascript` too, by their text: nothing from outside of them is there.
+
+/**
+ * The input box at the end of what a window shows: what stands in it, whether Claude Code has put something aside, and what Antigravity's CLI lists over it as
+ * waiting. Undefined when none is there, or when what is typed would go elsewhere; the lines under the box tell that.
+ */
+export function boxOf(harness, screen) {
+  const lines = screen.replace(/\s+$/, '').split('\n').map(line => line.replace(/\s+$/, '')), rules = lines.flatMap((line, at) => /^──.*─$/.test(line) ? [at] : [])
+  const under = lines.slice(rules[rules.length - 1] + 1).filter(line => line !== ''), agy = harness === 'antigravity'
+  // What runs beside the talk Antigravity's CLI lists between its box and one more rule.
+  if (agy && rules.length > 2 && lines.slice(rules[rules.length - 2] + 1, rules[rules.length - 1]).every(line => /^ +\S/.test(line))) rules.pop()
+  const [above, below] = rules.slice(-2)
+  if (below === undefined || lines[above + 1][0] !== (agy ? '>' : '❯')) return undefined
+  if (agy) {
+    // One line is all that stands at its end, unless a question, a list or a page has the keys. A line of what runs may have them, too.
+    if (under.length !== 1 || /^> ●/.test(lines[above + 1])) return undefined
+    // Claude Code: Enter does something else in its list of sessions; a line of its helpers is pointed at; or the window shows one of them, not the session itself.
+  } else if (under.length > 10 || under.some(line => /\benter to\b|^❯ |^ *◯ main\b/i.test(line))) return undefined
+  const text = lines.slice(above + 1, below).map((line, n) => n === 0 ? line.slice(1) : line).join('\n').trim()
+  let first = above; while (agy && /^▸ /.test(lines[first - 1])) first--
+  // Grey hints are none of its owner's words. A narrow window cuts them short.
+  return { text: /^(Try ".*"|Press up to edit queued messages|(Auto|Plan|Accept-edits) mode: .*(\(shift\+tab to cycle\)|\.\.\.))$/.test(text) ? '' : text, aside: /draft stashed/.test(lines[above - 1]), waits: lines.slice(first, above) }
+}
+/** Types into a window that shows an input box of its session's own process. Otherwise it says why not. */
+export function typeIn(boxOf, window, harness, words, aside) {
+  const box = boxOf(harness, window.screen())
+  if (box === undefined) return 'view'
+  // Only one thing can be put aside at a time, and a command does not come back by itself.
+  if (box.text !== '' && (aside === '' || box.aside || box.text[0] === '/')) return 'draft'
+  if (!window.isIts()) return 'closed'
+  window.type((box.text === '' ? '' : aside) + words)
+  return 'typed'
+}
+
+// ── Windows ──
+
+const ENV = { ...process.env, LC_ALL: 'en_US.UTF-8' }
+/** A program that is waited for only so long. */
+const ran = (file, args, ms) => new Promise((done, failed) => {
+  // What it was given stands in the error's own words, and those are the owner's.
+  execFile(file, args, { encoding: 'utf8', timeout: ms, maxBuffer: 64 * 1024 * 1024, env: ENV }, (error, out, says) => { if (error) failed(new Error(error.killed ? 'no answer in time' : says.trim().split('\n').pop().slice(0, 200))); else done(out) }).stdin.end()
+})
+const PS = ['-o', 'pid=,ppid=,pgid=,tpgid=,tty=,comm=']
+const processIn = line => { const [, pid, parent, group, front, tty, name] = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(-?\d+)\s+(\S+)\s+(.*)$/.exec(line) ?? []; return pid === undefined ? undefined : { pid: Number(pid), parent: Number(parent), group, front, tty, name: basename(name) } }
+/** The processes of this machine by their number. */
+export const processes = () => new Map(execFileSync('ps', ['-ax', ...PS], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, env: ENV }).split('\n').flatMap(line => { const one = processIn(line); return one === undefined ? [] : [[one.pid, one]] }))
+/** What shows the terminal a process runs in: the program and its process. tmux also comes under other names that end so. */
+export function shownBy(pid, all) {
+  for (let at = all.get(pid), n = 0; at !== undefined && n < 64; at = all.get(at.parent), n++) if (at.name === 'Terminal' || /^tmux|mux$/.test(at.name)) return at
+  return undefined
+}
+
+/** The Mac's Terminal, by its own scripting. */
+const TERMINAL = `
+function run([what, tty, pid, harness, words, aside]) {
+  const app = Application('Terminal'), me = Application.currentApplication(); me.includeStandardAdditions = true
+  if (what === 'ask') return String(app.windows.length)
+  for (const w of app.windows()) {
+    let tabs; try { tabs = w.tabs() } catch (error) { continue }
+    for (const tab of tabs) if (tab.tty() === '/dev/' + tty) {
+      // What is seen may be further up: the end of the whole is what the window shows now, unless a program has the screen to itself.
+      const screen = () => { const seen = tab.contents().trimEnd(), all = tab.history().trimEnd(); return all.includes(seen) ? all.split('\\n').slice(-tab.numberOfRows()).join('\\n') : seen }
+      if (what === 'screen') return screen()
+      if (what === 'enter') { app.doScript('', { in: tab }); return 'typed' }
+      const isIts = () => (${String(inFront)})(me.doShellScript('/bin/ps -o pgid=,tpgid=,tty= -p ' + pid + ' || :'), tty)
+      return (${String(typeIn)})(${String(boxOf)}, { screen, isIts, type: text => app.doScript(text, { in: tab }) }, harness, words, aside)
+    }
+  }
+  return 'closed'
+}`
+/** Whether \`ps\` says of a process that its terminal is this one and that it is in front there. */
+function inFront(line, tty) { const [group, front, its] = line.trim().split(/\s+/); return its === tty && group === front }
+const terminal = (...args) => ran('osascript', ['-l', 'JavaScript', '-e', TERMINAL, ...args.map(String)], 6_000)
+/** Asks the Terminal something harmless: on a Mac that has not said yet whether this program may control it, its question comes now and not at the owner's first words. */
+export const askForTerminal = () => terminal('ask').then(() => true, () => false)
+
+function terminalWindow({ tty, pid }) {
+  return {
+    name: `Terminal ${tty}`, screen: () => terminal('screen', tty, pid), enter: () => terminal('enter', tty, pid),
+    type: (harness, words, aside) => terminal('type', tty, pid, harness, words, aside).then(out => out.trim()),
+  }
+}
+/** A pane of tmux. Which program and which socket it is stands in what the server has open. */
+function tmuxWindow({ tty, pid }, server) {
+  const open = execFileSync('lsof', ['-w', '-p', String(server.pid), '-F', 'ftn'], { encoding: 'utf8', timeout: 5_000 }).split('\nf')
+  const nameOf = (what, is) => open.map(entry => entry.split('\n')).find(entry => is(entry) && entry.some(line => line.startsWith('n/')))?.find(line => line.startsWith('n/')).slice(1)
+  const tmux = nameOf('txt', entry => entry[0] === 'txt'), socket = nameOf('unix', entry => entry.includes('tunix'))
+  if (tmux === undefined || socket === undefined) return undefined
+  const mux = (args, input) => execFileSync(tmux, ['-S', socket, ...args], { encoding: 'utf8', timeout: 5_000, input, env: ENV })
+  const pane = mux(['list-panes', '-a', '-F', '#{pane_tty} #{pane_id}']).split('\n').map(line => line.split(' ')).find(([at]) => at === `/dev/${tty}`)?.[1]
+  if (pane === undefined) return undefined
+  const write = text => { mux(['load-buffer', '-b', 'a2a-net', '-'], text); mux(['paste-buffer', '-r', '-d', '-b', 'a2a-net', '-t', pane]) }
+  const screen = () => mux(['capture-pane', '-p', '-t', pane]), isIts = () => inFront(spawnSync('ps', ['-o', 'pgid=,tpgid=,tty=', '-p', String(pid)], { encoding: 'utf8', env: ENV }).stdout, tty)
+  return {
+    name: `tmux ${tty}`, screen: async () => screen(), enter: async () => { write('\r') },
+    type: async (harness, words, aside) => typeIn(boxOf, { screen, isIts, type: text => { write(`${text}\r`) } }, harness, words, aside),
+  }
+}
+
+// ── Whether the session took them ──
+
+const bare = text => String(text).replace(/\s+/g, '')
+/** What was written into a log after it was so long. */
+function since(path, size) {
+  if (path === undefined || !existsSync(path)) return []
+  const file = openSync(path, 'r')
+  try {
+    const bytes = Buffer.alloc(Math.max(0, Math.min(fstatSync(file).size - size, 8 * 1024 * 1024)))
+    readSync(file, bytes, 0, bytes.length, size)
+    return bytes.toString('utf8').split('\n').flatMap(line => { try { return [JSON.parse(line)] } catch { return [] } })
+  } finally { closeSync(file) }
+}
+
+/**
+ * Who types the owner's words here.
+ * @param home - the home folder of the harnesses.
+ * @param folder - where this client keeps what is its own: `browsers.json` (which browsers were let in; taken away, each is asked about anew) and `said.jsonl`.
+ * @param log - says a line to whoever looks after this program.
+ */
+export function sayer(home, folder, log) {
+  const BROWSERS = join(folder, 'browsers.json'), SAID = join(folder, 'said.jsonl')
+  const browsers = () => { try { return JSON.parse(readFileSync(BROWSERS, 'utf8')) } catch { return {} } }
+  const write = row => { appendFileSync(SAID, `${JSON.stringify({ at: new Date().toISOString(), ...row })}\n`, { mode: 0o600 }) }
+  /** What came of the sayings so far. One that has no outcome was cut off while it was typed. */
+  const outcomes = new Map()
+  const remember = ({ request_id: id, words, delivered, code, why }) => {
+    outcomes.delete(id); outcomes.set(id, { words, answer: delivered !== undefined ? { delivered } : code !== undefined ? { code, why } : {} })
+    if (outcomes.size > REMEMBERED) outcomes.delete(outcomes.keys().next().value)
+  }
+  if (existsSync(SAID)) for (const row of since(SAID, Math.max(0, statSync(SAID).size - 1024 * 1024))) if (row.typed === true) remember(row); else outcomes.delete(row.request_id)
+
+  let asked, may = false
+  /** Whether a browser may speak here. For one that is not known yet a box comes up on this screen; one at a time. */
+  const letIn = ({ mark, name }) => {
+    const { allowed, at } = browsers()[mark] ?? {}
+    if (allowed === true) return undefined
+    if (allowed === false && Date.now() - at < REFUSED_MS) return { code: 'browser-refused' }
+    const letters = [...createHash('sha256').update(mark).digest().subarray(0, 4)].map(byte => 'ABCDEFGHJKLMNPQRSTUVWXYZ'[byte % 24]).join('')
+    asked ??= box(name, letters).then(pressed => {
+      if (pressed === undefined) return
+      writeFileSync(`${BROWSERS}.tmp`, `${JSON.stringify({ ...browsers(), [mark]: { name, allowed: pressed, at: Date.now() } }, null, 2)}\n`, { mode: 0o600 }); renameSync(`${BROWSERS}.tmp`, BROWSERS)
+      write({ browser: { name, mark: mark.slice(0, 8) }, outcome: pressed ? 'let in' : 'refused' })
+    }).catch(error => { log(`the box for a new browser did not come up: ${error.message}`) }).finally(() => { asked = undefined })
+    return { code: 'browser-asks', confirm: letters }
+  }
+
+  /** Types words into the window of a session, and sees whether it took them. */
+  const typeInto = async (session, text, begun) => {
+    const [harness, own] = session.split(':'), program = PROGRAMS[harness], rows = () => HARNESSES[harness].sessions(home).find(row => row.id === session)
+    const row = program === undefined ? undefined : rows()
+    if (row === undefined) return { code: 'window', why: 'closed' }
+    if (row.why === 'exited' || row.why === 'dialog') return { code: 'window', why: row.why }
+    const all = processes(), its = all.get(row.pid), by = shownBy(row.pid, all)
+    if (its === undefined || by === undefined) return { code: 'window', why: 'window' }
+    // Until macOS has been told that this program may control the Terminal it answers nothing: found out here, before anything is typed.
+    if (by.name === 'Terminal' && !(may ||= await askForTerminal())) return { code: 'window', why: 'access' }
+    const window = by.name === 'Terminal' ? terminalWindow(its) : tmuxWindow(its, by)
+    if (window === undefined) return { code: 'window', why: 'window' }
+    const path = HARNESSES[harness].log(home, own), size = path === undefined ? 0 : statSync(path).size, works = row.state === 'working', from = Date.now(), delivered = works ? 'queued' : 'steered'
+    const look = async () => boxOf(harness, await window.screen())
+    // What waits there before ours does. At rest nothing waits.
+    const before = works && harness === 'antigravity' ? (await look())?.waits ?? [] : undefined
+    let broke = false
+    begun(window.name)
+    // A line break behind a backslash is none for these programs, and Enter is one.
+    const typed = await window.type(harness, program.typed(text) + (text.endsWith('\\') ? ' ' : ''), program.aside(home)).catch(error => {
+      log(`typing for ${session} went wrong: ${error.message.split('\n')[0]}`)
+      // Any other failure may have come after the keys: whether they arrived is looked for below.
+      broke = true
+      return /-1743/.test(error.message) ? 'access' : 'typed'
+    })
+    if (typed !== 'typed') return { code: 'window', why: typed, untouched: true }
+    const mark = bare(text).slice(0, 200)
+    /** Whether something new waits: one more than before, or another at the end, as what waited may have been taken up in the meantime. */
+    const isNew = waits => waits.length > before.length || (waits.length > 0 && waits.at(-1) !== before.at(-1))
+    /**
+     * Its own records say it: the words stand in its log, or it began to work. What waits Antigravity's CLI writes down only when it takes it up, and lists it
+     * over its box until then. Claude Code writes down at once that something waits, at times without the words: then they are also gone from the box, once the
+     * window has had the time to show them there.
+     */
+    const took = async ms => {
+      for (const began = Date.now(); Date.now() < began + ms; await pause(200)) {
+        const now = rows(), written = since(HARNESSES[harness].log(home, own), size)
+        if (written.some(row => bare(row.message?.content ?? row.content ?? '').includes(mark))) return true
+        // Where the typing itself went wrong the words may not have arrived, and something else have set it to work or be waiting.
+        if (!broke && now?.state === 'working' && now.since >= from) return true
+        const noted = !broke && Date.now() > began + 800 && written.some(row => row.operation === 'enqueue' && row.content === undefined)
+        if (before === undefined && !noted) continue
+        const box = await look()
+        if (box?.text === '' && (before === undefined || isNew(box.waits))) return true
+      }
+      return false
+    }
+    if (await took(3_000)) return { delivered }
+    // A list that had opened over the box may have taken the Enter. Otherwise it may only be slow to begin.
+    if (bare((await look())?.text ?? '').includes(bare(text).slice(-20))) await window.enter()
+    return await took(5_000) ? { delivered } : { code: 'window', why: 'unsent' }
+  }
+
+  /** Type one saying of the owner's: gives what the home is to be told of it. */
+  return async ({ session, text: said, request_id: id, browser }) => {
+    const text = plain(String(said)), words = createHash('sha256').update(`${session}\n${text}`).digest('hex'), earlier = outcomes.get(id)
+    if (earlier !== undefined) return earlier.words === words ? { ...earlier.answer, replayed: true } : { code: 'request-id-conflict' }
+    if (text === '') return { code: 'text' }
+    if (/^[/!]/.test(text)) return { code: 'command' }
+    const closed = letIn(browser)
+    if (closed !== undefined) return closed
+    const line = { request_id: id, session, browser: { name: browser.name, mark: browser.mark.slice(0, 8) }, characters: [...text].length, words }
+    let window
+    // Written down before the first key: cut off after this, it is not typed a second time.
+    const { untouched, ...told } = await typeInto(session, text, name => { window = name; remember(line); write({ ...line, window, typed: true }) })
+    // Where nothing was typed the same words may come again.
+    if (window === undefined || untouched) outcomes.delete(id); else remember({ ...line, ...told })
+    write({ ...line, ...(window === undefined ? {} : { window }), typed: window !== undefined && !untouched, ...told })
+    return told
+  }
+}
+
+/** The box on this machine's screen that lets a browser in: true, false, or undefined when nobody pressed anything. Enter presses none of its buttons: somebody may be typing when it comes up. */
+const box = (name, letters) => ran('osascript', ['-l', 'JavaScript', '-e', `
+function run([name, letters]) {
+  const me = Application.currentApplication(); me.includeStandardAdditions = true; me.activate()
+  const { buttonReturned, gaveUp } = me.displayDialog('「' + name + '」要往这台电脑的会话窗口里送话，会当成你本人打的字。\\n\\n短码 ' + letters + '\\n\\n和你眼前网页上的短码一样，才点「允许」，以后这个浏览器不再问。公司里几个人共用的浏览器，请点「不允许」。', { withTitle: 'A2A-NET', buttons: ['不允许', '允许'], withIcon: 'caution', givingUpAfter: ${String(BOX_S)} })
+  return gaveUp ? '' : buttonReturned
+}`, name, letters], (BOX_S + 30) * 1000).then(out => out.trim() === '' ? undefined : out.trim() === '允许')

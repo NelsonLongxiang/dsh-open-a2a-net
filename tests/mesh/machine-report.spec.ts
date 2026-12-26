@@ -81,7 +81,7 @@ it('a session is told of as it stands: at work, idle, or stopped and why', () =>
   m.session('went on', { status: 'busy' }, [said(T0, limit, { isApiErrorMessage: true, error: 'rate_limit' })])
   m.session('gone', { status: 'busy', pid: 99_999_999 }, [said(T0, 'on it')])
   m.session('its number went to another', { status: 'busy', procStart: 'Mon Jan  5 08:00:00 2026' }, [said(T0, 'on it')])
-  const rows = claudeCodeSessions(m.home), of = (id: string): Line => { const { id: _, name: __, harness, ...rest } = rows.find(r => r.id === `claude-code:${id}`)!; expect(harness).toBe('claude-code'); return rest }
+  const rows = claudeCodeSessions(m.home), of = (id: string): Line => { const { id: _, name: __, pid: ___, harness, ...rest } = rows.find(r => r.id === `claude-code:${id}`)!; expect(harness).toBe('claude-code'); return rest }
   expect(of('works')).toEqual({ state: 'working', since: T0, said: { text: 'on it', at: T0 }, mtimeMs: T0 + MINUTE })
   expect(of('idle')).toEqual({ state: 'idle', said: { text: 'done', at: T0 }, mtimeMs: T0 + 1 })
   expect(of('asks')).toMatchObject({ state: 'stopped', why: 'dialog' })
@@ -105,7 +105,7 @@ it('a line of a log that is no object, and a time that is no whole number, take 
   const m = machine()
   m.session('odd', { statusUpdatedAt: T0 + 0.5, status: 'busy' }, [said(T0, 'on it'), null as never, 5 as never, [] as never]); m.session('odder', { statusUpdatedAt: 'now', status: 'busy' }, [said(T0, 'done')])
   expect(claudeCodeSessions(m.home)).toEqual([expect.objectContaining({ name: 'odd', since: T0, said: { text: 'on it', at: T0 }, mtimeMs: T0 }), expect.objectContaining({ name: 'odder', mtimeMs: T0 })]); expect(claudeCodeSessions(m.home)[1]).not.toHaveProperty('since')
-  conversation(m.home, 'timeless', [{ type: 'USER_INPUT', content: 'go', created_at: 'now' }]); expect(antigravitySessions(m.home)).toEqual([{ id: 'antigravity:timeless', name: expect.any(String), harness: 'antigravity', state: 'working' }]); rmSync(join(m.home, '.gemini'), { recursive: true })
+  conversation(m.home, 'timeless', [{ type: 'USER_INPUT', content: 'go', created_at: 'now' }]); expect(antigravitySessions(m.home)).toEqual([{ pid: process.pid, id: 'antigravity:timeless', name: expect.any(String), harness: 'antigravity', state: 'working' }]); rmSync(join(m.home, '.gemini'), { recursive: true })
   conversation(m.home, 'odd', [{ type: 'PLANNER_RESPONSE', content: 'on it' }]); appendFileSync(join(m.home, '.gemini', 'antigravity-cli', 'brain', 'odd', '.system_generated', 'logs', 'transcript_full.jsonl'), 'null\n')
   expect(antigravitySessions(m.home)).toEqual([expect.objectContaining({ said: { text: 'on it', at: T0 } })])
 })
@@ -115,8 +115,8 @@ it('a log that cannot be read leaves its session on the list, and the others as 
   m.session('odd', { status: 'waiting' }, []); m.session('good', {}, [said(T0, 'done')]); conversation(m.home, 'odd', []); conversation(m.home, 'good', [{ type: 'PLANNER_RESPONSE', content: 'done' }])
   for (const log of [join(logs, 'odd.jsonl'), steps]) { rmSync(log); mkdirSync(log) }
   keepWaiting(m.home, 'claude-code:odd', [{ what: 'which box', since: T0, from: 0 }])
-  expect(claudeCodeSessions(m.home)).toEqual([{ id: 'claude-code:odd', name: 'odd', harness: 'claude-code', state: 'stopped', why: 'dialog', waiting: [{ what: 'which box', since: T0 }], mtimeMs: T0 }, expect.objectContaining({ name: 'good', said: { text: 'done', at: T0 } })])
-  expect(antigravitySessions(m.home).sort((a, b) => a.id < b.id ? -1 : 1)).toEqual([expect.objectContaining({ said: { text: 'done', at: T0 } }), { id: 'antigravity:odd', name: expect.any(String), harness: 'antigravity', state: 'idle' }])
+  expect(claudeCodeSessions(m.home)).toEqual([{ pid: process.pid, id: 'claude-code:odd', name: 'odd', harness: 'claude-code', state: 'stopped', why: 'dialog', waiting: [{ what: 'which box', since: T0 }], mtimeMs: T0 }, expect.objectContaining({ name: 'good', said: { text: 'done', at: T0 } })])
+  expect(antigravitySessions(m.home).sort((a, b) => a.id < b.id ? -1 : 1)).toEqual([expect.objectContaining({ said: { text: 'done', at: T0 } }), { pid: process.pid, id: 'antigravity:odd', name: expect.any(String), harness: 'antigravity', state: 'idle' }])
 })
 
 it('the last words are found behind much else, a resumed session is one row, and what is missing is left out', () => {
@@ -128,8 +128,8 @@ it('the last words are found behind much else, a resumed session is one row, and
   const rows = claudeCodeSessions(m.home)
   expect(rows).toHaveLength(4)
   expect(rows.find(r => r.name === 'the talk')!.said!.text).toHaveLength(2000)
-  expect(rows.find(r => r.id === 'claude-code:again')).toEqual({ id: 'claude-code:again', name: 'again', harness: 'claude-code', state: 'working', since: T0, mtimeMs: T0 })
-  expect(rows.find(r => r.id === 'claude-code:new')).toEqual({ id: 'claude-code:new', name: 'work', harness: 'claude-code', state: 'idle' })
+  expect(rows.find(r => r.id === 'claude-code:again')).toEqual({ pid: process.pid, id: 'claude-code:again', name: 'again', harness: 'claude-code', state: 'working', since: T0, mtimeMs: T0 })
+  expect(rows.find(r => r.id === 'claude-code:new')).toEqual({ pid: process.pid, id: 'claude-code:new', name: 'work', harness: 'claude-code', state: 'idle' })
   // The home takes no row without a name, nor the others that come with it.
   expect(rows.find(r => r.id === 'claude-code:unnamed')!.name).toBe('unnamed')
   expect(claudeCodeSessions(mkdtempSync(join(tmpdir(), 'a2a-bare-')))).toEqual([])
@@ -146,7 +146,7 @@ it('an open conversation of Antigravity\'s stands where its last step leaves it'
   conversation(home, 'may yet', ago(100)); conversation(home, 'has not', ago(130))
   conversation(home, 'shut', [told], { isOpen: false }); conversation(home, 'new', [])
   conversation(home, 'asked at no time', [{ type: 'USER_INPUT', content: 'go' }, told, { type: 'USER_INPUT', content: 'on', created_at: 'x' }, calls('run_command')])
-  const rows = antigravitySessions(home), of = (id: string): Line => { const { id: _, harness, name, ...rest } = rows.find(r => r.id === `antigravity:${id}`)!; expect(harness).toBe('antigravity'); return rest }
+  const rows = antigravitySessions(home), of = (id: string): Line => { const { id: _, pid: __, harness, name, ...rest } = rows.find(r => r.id === `antigravity:${id}`)!; expect(harness).toBe('antigravity'); return rest }
   expect(rows).toHaveLength(11)
   expect(rows.find(r => r.id === 'antigravity:idle')!.name).toBe('the "big" boxes 一'); expect(rows.find(r => r.id === 'antigravity:calls')!.name).toBe(basename(process.cwd()))
   expect(of('idle')).toEqual({ state: 'idle', said: { text: 'on it', at: T0 + 1 }, mtimeMs: T0 + 1 })
@@ -332,6 +332,8 @@ it('the owner opens a session of another machine: its report program reads the p
   expect(kept.filter(line => line.action === 'read')).toHaveLength(5)
   expect(kept.find(line => line.action === 'read')).toMatchObject({ target: 'claude-code:counts', outcome: 'ok', entries: 4, from: 0 })
   expect(JSON.stringify(kept)).not.toContain('boxes'); expect(kept.filter(line => String(line.url ?? line.path).includes('asked'))).toEqual([])
+  // It does not bring again what the owner has.
+  const after = async (event: number): Promise<Page> => page(n, owner, 'claude-code:counts', `&after=${String(whole.events[event]!.seq)}`); expect(await after(1)).toStrictEqual({ ...whole, events: whole.events.slice(2) }); expect(await after(3)).toStrictEqual({ ...whole, events: [] })
   // Only sessions the machine tells of; and only for somebody who may read.
   expect(await page(n, owner, 'claude-code:other')).toMatchObject({ status: 404, code: 'unknown-session' })
   expect(await page(n, token(n, 'session.report'), 'claude-code:counts')).toMatchObject({ status: 403 })
@@ -355,13 +357,17 @@ it('a home of a release that has the list for reading only is named as what has 
 })
 
 it('the program goes on when the home lets nobody in for a while, drops its line or says at once that it asks nothing, and reads the sessions it tells of and no other file, whatever the home asks for', async () => {
-  const m = machine(), brought: unknown[] = [], questions = ['claude-code:../-work/other', 'claude-code:other', 'claude-code:new', 'claude-code:told', 'claude-code:told']
-  let shut = true, dropped = 0, refuses = false, printed = '', quiet = 0; const nothing: number[] = []
+  const m = machine(), brought: unknown[] = [], fields = new Set<string>(), questions = ['claude-code:../-work/other', 'claude-code:other', 'claude-code:new', 'claude-code:told', 'claude-code:told']
+  let shut = true, dropped = 0, refuses = false, printed = '', quiet = 0, waiting = 0, packed = 0; const nothing: number[] = []
   m.session('told', {}, [said(T0, 'told')]); writeFileSync(join(m.home, '.claude', 'sessions', 'new.json'), JSON.stringify({ pid: process.pid, sessionId: 'new', cwd: '/work', status: 'idle' })); writeFileSync(join(m.home, '.claude', 'projects', '-work', 'other.jsonl'), `${JSON.stringify(said(T0, 'not told'))}\n`)
   const home = createServer((req, res) => {
     let text = ''
     req.on('data', chunk => { text += String(chunk) }).on('end', () => {
       if (shut) { shut = false; res.writeHead(401).end(); return }
+      // It is of a release that cannot read what comes packed.
+      if (req.headers['content-encoding'] !== undefined) { packed++; res.writeHead(400).end('{"code":"malformed-body","error":"malformed body"}'); return }
+      // The program waits here for three questions at a time. Two of the three wait in vain, so that what becomes of one can be told.
+      if (req.method === 'GET' && waiting < 2) { waiting++; return }
       if (req.method === 'GET' && dropped === 0) { dropped = Date.now(); req.socket.destroy(); return }
       if (req.method === 'GET' && questions.length === 0) return
       // From the last question on, the program cannot read how its sessions stand.
@@ -370,6 +376,7 @@ it('the program goes on when the home lets nobody in for a while, drops its line
       // The third time it takes a while to say that it asks nothing, as a home does that has waited for a question.
       if (req.method === 'GET' && nothing.length < 3) { nothing.push(Date.now()); setTimeout(() => { quiet = Date.now(); res.end('{"ok":true}') }, nothing.length === 3 ? 1_200 : 0); return }
       if (req.method === 'GET' && nothing.length === 3) nothing.push(Date.now())
+      if (req.method === 'POST' && !req.url!.endsWith('/asked')) for (const row of (JSON.parse(text) as { sessions: object[] }).sessions) Object.keys(row).forEach(key => { fields.add(key) })
       if (req.method === 'POST' && req.url!.endsWith('/asked')) { brought.push(JSON.parse(text)); refuses = questions.length === 0 && brought.length === 5; if (refuses) { res.writeHead(413).end('{"error":"payload too large"}'); return } }
       res.end(JSON.stringify({ ok: true, count: 1, ...(req.method === 'GET' ? { ask: { id: `q${String(questions.length)}`, session: questions.shift(), limit: 5, chars: 100 } } : {}) }))
     })
@@ -382,6 +389,7 @@ it('the program goes on when the home lets nobody in for a while, drops its line
   await vi.waitFor(() => { expect(printed).toMatch(/ not reported: .* answered 401 /) }, 10_000)
   await vi.waitFor(() => { expect(brought, printed).toHaveLength(6) }, 30_000)
   expect(printed).toMatch(/\n\S+ .* reports to .* every 10 s\n/); expect(nothing[0]! - dropped).toBeGreaterThan(9_900); expect(nothing[2]! - nothing[0]!).toBeGreaterThan(1_900); expect(nothing[3]! - quiet).toBeLessThan(900)
+  expect(packed).toBe(1); expect([...fields].sort()).toEqual(['harness', 'id', 'mtimeMs', 'mute', 'name', 'said', 'state'])
   const told = { events: [expect.objectContaining({ type: 'assistant/message' })], now: { state: 'idle' } }
   // One that has said nothing yet has no log. A page the home does not take is followed by the word that there is none, for the owner waits.
   expect(brought).toEqual([{ ask: 'q5' }, { ask: 'q4' }, { ask: 'q3', page: { events: [], now: { state: 'idle' } } }, { ask: 'q2', page: told }, { ask: 'q1', page: { ...told, now: {} } }, { ask: 'q1' }])

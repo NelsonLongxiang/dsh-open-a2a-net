@@ -486,8 +486,9 @@ export interface UserSessionListDeps extends UserSessionsDeps {
   readonly machine?: Machine
   /** The sessions other machines tell of. */
   reported?(): readonly SessionElsewhere[]
-  /** Whether whoever tells of one waits here to be asked for a page. */
+  /** Whether whoever tells of one waits here to be asked for a page, and for the owner's words. */
   reads?(reporter: string): boolean
+  says?(reporter: string): boolean
 }
 
 /** The most rows of this host's own sessions a list returns, and the most of those others tell of. */
@@ -517,8 +518,8 @@ export function listUserSessions(deps: UserSessionListDeps, filter: { team?: str
       ...(live ? seat : queued > 0 ? { queued } : {}), ...(said !== undefined ? { said } : {}), ...(mtimeMs !== undefined ? { mtimeMs } : {}),
     })
   }
-  const told = (filter.team === undefined ? deps.reported?.() ?? [] : []).map(({ reporter, ...row }): UserSessionRow => ({
-    ...row, team: null, joined: false, live: row.state !== 'lost', archived: false, role: null, can: deps.reads?.(reporter) === true ? ['read'] : [],
+  const told = (filter.team === undefined ? deps.reported?.() ?? [] : []).map(({ reporter, say, ...row }): UserSessionRow => ({
+    ...row, team: null, joined: false, live: row.state !== 'lost', archived: false, role: null, can: [...(deps.reads?.(reporter) === true ? ['read'] : []), ...(say === true && deps.says?.(reporter) === true ? ['say'] : [])],
   }))
   const newest = (a: UserSessionRow, b: UserSessionRow): number => (b.mtimeMs ?? 0) - (a.mtimeMs ?? 0) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
   const first = (row: UserSessionRow): number => row.waiting !== undefined || row.state === 'stopped' ? 0 : 1
