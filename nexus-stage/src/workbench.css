@@ -548,6 +548,13 @@ body{background:var(--n-bg);color:var(--n-ink);font:13px/1.45 system-ui,"Segoe U
 .wb-sa-pairing-code{font:600 13px/1.4 ui-monospace,Consolas,monospace;color:var(--n-accent);letter-spacing:.04em}
 .wb-sa-pairing-actions{display:flex;flex-wrap:wrap;gap:6px;margin-top:4px}
 .wb-sa-pairing-actions .wb-btn{margin-left:0}
+.wb-sa-pairings [aria-busy="true"]{opacity:.55;cursor:wait}
+.wb-sa-pairings .wb-sa-hint{overflow-wrap:anywhere}
+.wb-sa-pairings .is-danger{color:var(--n-danger)}
+.wb-sa-pairings>summary{cursor:pointer;font-size:12px;font-weight:600}
+.wb-sa-pairings>summary+.wb-sa-pairings-list{margin-top:6px}
+.wb-sa-own-voice{align-self:flex-start;font-size:12px;font-weight:600;color:var(--n-act);padding:2px 7px;border:1px solid currentColor;border-radius:6px}
+.wb-sa-delegate-id{font:11px/1.3 ui-monospace,Consolas,monospace;color:var(--n-ink-muted)}
 .wb-recovery{margin:6px 0;padding:8px;border:1px solid var(--n-border);border-radius:8px}
 .wb-recovery>*+*{margin-top:6px}
 .wb-recovery>label{display:block;font-size:11.5px;color:var(--n-ink-muted)}
