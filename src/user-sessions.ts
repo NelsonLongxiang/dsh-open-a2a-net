@@ -384,6 +384,42 @@ export function prepareOwnerPrompt(deps: UserSessionsDeps, input: OwnerPromptInp
   return { ok: true, audit, deliver, ...(run === undefined ? {} : { run }) }
 }
 
+/** Why a session's goal is stopped and not continuing on its own. */
+export type SessionGoalWhy = 'paused' | 'disarmed' | 'blocked' | 'round-limit' | 'complete'
+
+/** Current goal status of a DSH session on this host, read from in-memory goal state or stored projections without loading the session. */
+export interface SessionGoal {
+  readonly id?: string
+  readonly state: 'active' | 'stopped'
+  readonly why?: SessionGoalWhy
+  readonly rounds: number
+  readonly maxRounds: number
+}
+
+/** Normalize either a live `GoalView` or a stored `GoalProjection` into a row's `goal` summary (never includes objective or blocker text). */
+export function sessionGoalFrom(raw: unknown, live: boolean): SessionGoal | undefined {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const rec = raw as Record<string, unknown>
+  const snap = rec.goal !== null && typeof rec.goal === 'object' && !Array.isArray(rec.goal) ? rec.goal as Record<string, unknown> : rec
+  const phase = snap.phase, rounds = rec.roundsStarted, maxRounds = snap.maxGoalRounds
+  if (typeof rounds !== 'number' || !Number.isSafeInteger(rounds) || rounds < 0) return undefined
+  if (typeof maxRounds !== 'number' || !Number.isSafeInteger(maxRounds) || maxRounds < 1) return undefined
+  const id = typeof snap.id === 'string' && snap.id !== '' ? snap.id : undefined
+  const blocked = snap.blockedReason !== null && typeof snap.blockedReason === 'object' ? (snap.blockedReason as Record<string, unknown>).code : undefined
+  const base = { ...(id !== undefined ? { id } : {}), rounds, maxRounds }
+  if (phase === 'active') return live && rec.activation !== 'disarmed' ? { ...base, state: 'active' } : { ...base, state: 'stopped', why: 'disarmed' }
+  if (phase === 'paused') return { ...base, state: 'stopped', why: 'paused' }
+  if (phase === 'blocked') return { ...base, state: 'stopped', why: blocked === 'round-limit' ? 'round-limit' : 'blocked' }
+  if (phase === 'complete') return { ...base, state: 'stopped', why: 'complete' }
+  return undefined
+}
+
+/** The sessions of this host that have neither joined nor been archived: how many there are, and those whose goal is not finished. */
+export interface OutsideSessions {
+  readonly total: number
+  readonly goals: ReadonlyArray<{ readonly id: string; readonly name: string; readonly state: string; readonly goal: SessionGoal }>
+}
+
 /** One row of the session list: a session of this host, or one that another machine tells of ({@link ReportedSession}). */
 export interface UserSessionRow extends Omit<ReportedSession, 'state'> {
   readonly team: string | null
@@ -398,6 +434,8 @@ export interface UserSessionRow extends Omit<ReportedSession, 'state'> {
   readonly state?: string
   /** Of a session of this host that has stopped with an `error`: how its last turn broke off. */
   readonly failed?: BrokenOff
+  /** Current goal status of a session of this host, absent when no goal is set. */
+  readonly goal?: SessionGoal
   readonly unanswered?: { readonly what: string; readonly at: number }
   /** When a session of this host that is at work last did something: a line in its log, or a piece of an answer that came in. */
   readonly activeAt?: number
@@ -426,6 +464,8 @@ export interface UserSessionListDeps extends UserSessionsDeps {
   said?(id: string): ReportedSession['said'] | undefined
   /** How its last turn broke off, when no other has begun. */
   failed?(id: string): BrokenOff | undefined
+  /** Current goal status of a session of this host, without loading it. */
+  goal?(id: string): SessionGoal | undefined
   unanswered?(id: string): { readonly what: string; readonly at: number } | undefined
   /** What it asks of a person and nobody has answered yet. */
   asked?(id: string): readonly OwnerMatter[]
@@ -454,12 +494,12 @@ export function listUserSessions(deps: UserSessionListDeps, filter: { team?: str
     const team = deps.team(id)
     if (filter.team !== undefined && team !== filter.team) continue
     const live = deps.live(id)
-    const mtimeMs = deps.mtimeMs(id), said = deps.said?.(id), asked = deps.asked?.(id) ?? [], unanswered = deps.unanswered?.(id)
+    const mtimeMs = deps.mtimeMs(id), said = deps.said?.(id), asked = deps.asked?.(id) ?? [], unanswered = deps.unanswered?.(id), goal = deps.goal?.(id)
     const seat = live ? seatState(deps.agent(id)) : {}, queued = live ? 0 : deps.waiting?.(id) ?? 0, joined = deps.joined(id), archived = deps.archived(id), hears = joined && !archived
     rows.push({
       id, name: deps.name(id), team, joined, live, archived, role: deps.role(id), harness: 'dsh', ...(deps.machine === undefined ? {} : { machine: deps.machine }),
       can: [...(mtimeMs !== undefined ? ['read'] : []), ...(hears ? ['say'] : []), ...(hears && live ? ['stop'] : []), ...(hears && deps.chooses === true ? ['model'] : [])],
-      ...standsNow(live ? atWork(deps.agent(id), deps.heardAt?.(id)) : { state: 'idle' }, asked.length > 0, () => deps.failed?.(id)), ...(asked.length > 0 ? { waiting: asked } : {}), ...(unanswered !== undefined ? { unanswered } : {}),
+      ...standsNow(live ? atWork(deps.agent(id), deps.heardAt?.(id)) : { state: 'idle' }, asked.length > 0, () => deps.failed?.(id)), ...(asked.length > 0 ? { waiting: asked } : {}), ...(unanswered !== undefined ? { unanswered } : {}), ...(goal !== undefined ? { goal } : {}),
       ...(deps.accepting?.(id) !== undefined ? { accepting: deps.accepting(id) } : {}),
       ...(live ? seat : queued > 0 ? { queued } : {}), ...(said !== undefined ? { said } : {}), ...(mtimeMs !== undefined ? { mtimeMs } : {}),
     })

@@ -23,7 +23,7 @@ import type { ModelChoice, SessionResets } from '../user-session-reset.ts'
 import { chooseModel, choiceIn, hostModels, modelNow, ownerModels, type HostModels } from '../user-session-model.ts'
 import type { OwnerDelegates } from '../superagent/host/owner-delegate.ts'
 import { isTranscriptBufferCapError, TRANSCRIPT_DEFAULT_LIMIT, TRANSCRIPT_ENTRY_TEXT_CAP, TRANSCRIPT_MAX_LIMIT, TRANSCRIPT_PAGE_CHARS_MAX } from '../session-transcript.ts'
-import { atWork, listUserSessions, newOwnerAuditRequestId, standsNow, OWNER_PROMPT_BODY_MAX_BYTES, OWNER_REQUEST_ID, OWNER_REQUEST_ID_HEADER, PromptIdempotency, ownerSeat, ownerLiveSeat, ownerSeatState, goalCommand, prepareOwnerPrompt, type HostCommands, type PromptAgent, type SeatRole, type UserRefusal } from '../user-sessions.ts'
+import { atWork, listUserSessions, newOwnerAuditRequestId, sessionGoalFrom, standsNow, OWNER_PROMPT_BODY_MAX_BYTES, OWNER_REQUEST_ID, OWNER_REQUEST_ID_HEADER, PromptIdempotency, ownerSeat, ownerLiveSeat, ownerSeatState, goalCommand, prepareOwnerPrompt, type HostCommands, type OutsideSessions, type PromptAgent, type SeatRole, type SessionGoal, type UserRefusal } from '../user-sessions.ts'
 import type { Answered } from '../owner-asks.ts'
 import { answerOwnerAsk } from '../user-session-answer.ts'
 import { registerFace } from './route-policy.ts'
@@ -57,10 +57,12 @@ export interface UserSessionFaceDeps {
   readonly scanSessionLogList: () => Array<{ id: string; mtimeMs: number }>
   readonly nameOf: (agent: unknown) => string
   readonly teamOf: (agent: unknown) => string
-  /** The name and team of a session the host unloaded for being idle. */
-  readonly asleepRow?: (id: string) => { readonly name?: string | undefined; readonly team: string; readonly choice?: ModelChoice | null | undefined } | undefined
+  /** What is known of a session the host unloaded or has not loaded: its name and team, the model it goes on with, how its goal stands. */
+  readonly asleepRow?: (id: string) => { readonly name?: string | undefined; readonly team: string; readonly choice?: ModelChoice | null | undefined; readonly goal?: SessionGoal | undefined } | undefined
   /** Reads the host's list of its stored sessions again. Until then `asleepRow` leaves out the model of one that was loaded since it was read last. */
   readonly readStored?: () => Promise<void>
+  /** The sessions of this host that have not joined: how many there are, and those whose goal is not finished. */
+  readonly outside?: () => OutsideSessions
   readonly roleOf: (id: string) => SeatRole
   readonly memberAccept?: { get(id: string): boolean | undefined; set(id: string, accepting: boolean): void }
   /** Mark a live session as holding text from beyond this host. */
@@ -412,6 +414,8 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
     (service('agents') as { get?(id: string): never } | undefined)?.get?.(id)
   /** The model a session of this host has: a loaded one says it, of any other the host's list. */
   const choiceOf = (id: string): ModelChoice | null | undefined => { const agent = loaded(id); return agent === undefined ? d.asleepRow?.(id)?.choice : hostSays(() => agent.model?.current?.()) }
+  /** How the goal of a session of this host stands: a loaded one is asked, of any other the host's list says it. */
+  const goalOf = (id: string): SessionGoal | undefined => { const agent = loaded(id); return agent === undefined ? d.asleepRow?.(id)?.goal : sessionGoalFrom(hostSays(() => (service('goals') as { get?(of: unknown): unknown } | undefined)?.get?.(agent)), true) }
   /**
    * How a session of this host stands: as a loaded one holds it, or as the log of one that rests says, and the host's list where the newest page of it
    * names no model. A page is read of any session here, so this asks the host for the session too, not the network: one that has not joined is loaded as well.
@@ -490,7 +494,7 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
         ...hostDeps,
         accepting: id => d.memberAccept?.get(id),
         ids: () => ids,
-        said: id => words.get(id)?.said, failed: id => words.get(id)?.failed, unanswered: id => words.get(id)?.unanswered, asked: id => d.asked?.(id) ?? [],
+        said: id => words.get(id)?.said, failed: id => words.get(id)?.failed, unanswered: id => words.get(id)?.unanswered, goal: goalOf, asked: id => d.asked?.(id) ?? [],
         machine,
         name: id => { const agent = d.liveSessions.get(id); return agent === undefined ? d.asleepRow?.(id)?.name ?? id : d.nameOf(agent) },
         team: id => { const agent = d.liveSessions.get(id); return agent === undefined ? d.asleepRow?.(id)?.team ?? null : d.teamOf(agent) },
@@ -501,9 +505,10 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
         reads: reporter => asks.reads(reporter),
       }, team === undefined ? {} : { team })
       if (!proof.commit({ action: 'sessions', ...(team !== undefined ? { target: team } : {}) })) { auditRefused(res); return }
-      // What a session said and what it asks of its owner is for whoever may read it. Who may only list sees which there are and how they stand.
+      // What a session said, what it asks of its owner, and which sessions stand outside the network is for whoever may read them. Who may only list sees which have joined and how they stand.
       const reads = proof.scope?.includes('session.read') !== false
-      sendJson(res, 200, { ok: true, ...(machine === undefined ? {} : { machine }), count: listed.sessions.length, truncated: listed.truncated, sessions: reads ? listed.sessions : listed.sessions.map(({ said, waiting, unanswered, ...row }) => row) })
+      const outside = reads && team === undefined ? d.outside?.() : undefined
+      sendJson(res, 200, { ok: true, ...(machine === undefined ? {} : { machine }), count: listed.sessions.length, truncated: listed.truncated, ...(outside !== undefined ? { outside } : {}), sessions: reads ? listed.sessions : listed.sessions.map(({ said, waiting, unanswered, ...row }) => row) })
     }),
   }), 'a2a: user sessions route')
 

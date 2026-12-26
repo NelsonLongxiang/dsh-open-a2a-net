@@ -42,12 +42,12 @@ export interface Asleep {
 
 type StoredChoice = import('../../user-session-reset.ts').ModelChoice | null | undefined
 /** What the host's own list says of each session it has stored, read without loading any, the last used first. */
-export async function storedSessions(controller: unknown): Promise<Map<string, { title?: unknown; workspace?: string; folder?: string | undefined; preset?: unknown; choice?: StoredChoice; queued?: unknown; steered?: unknown; talk: boolean }>> {
-  const host = controller as { list?(request: object, signal: AbortSignal): Promise<{ items: ReadonlyArray<{ sessionId: string; origin?: string; blank?: boolean; cwd?: string; projections?: { values?: { title?: unknown; workingDirectory?: string | null; agentPreset?: unknown; modelSelection?: { next?: StoredChoice }; inbox?: { 'next-turn'?: unknown; 'next-step'?: unknown } } } }> }> } | undefined
+export async function storedSessions(controller: unknown): Promise<Map<string, { title?: unknown; workspace?: string; folder?: string | undefined; preset?: unknown; choice?: StoredChoice; queued?: unknown; steered?: unknown; goal?: unknown; talk: boolean }>> {
+  const host = controller as { list?(request: object, signal: AbortSignal): Promise<{ items: ReadonlyArray<{ sessionId: string; origin?: string; blank?: boolean; cwd?: string; projections?: { values?: { title?: unknown; workingDirectory?: string | null; agentPreset?: unknown; modelSelection?: { next?: StoredChoice }; inbox?: { 'next-turn'?: unknown; 'next-step'?: unknown }; goal?: unknown } } }> }> } | undefined
   if (typeof host?.list !== 'function') throw new Error('this host does not list its sessions')
   const { items } = await host.list({}, AbortSignal.timeout(60_000))
   // `folder`: where it works now, which may be another than the one it began in. `talk`: one a person talks to. A subagent's belongs to another session, and nothing was said yet in a blank one.
-  return new Map(items.map(({ sessionId, origin, blank, cwd, projections }) => [String(sessionId), { title: projections?.values?.title, ...(cwd !== undefined ? { workspace: cwd } : {}), folder: projections?.values?.workingDirectory ?? cwd, preset: projections?.values?.agentPreset, choice: projections?.values?.modelSelection?.next, queued: projections?.values?.inbox?.['next-turn'], steered: projections?.values?.inbox?.['next-step'], talk: origin !== 'subagent' && blank !== true }]))
+  return new Map(items.map(({ sessionId, origin, blank, cwd, projections }) => [String(sessionId), { title: projections?.values?.title, ...(cwd !== undefined ? { workspace: cwd } : {}), folder: projections?.values?.workingDirectory ?? cwd, preset: projections?.values?.agentPreset, choice: projections?.values?.modelSelection?.next, queued: projections?.values?.inbox?.['next-turn'], steered: projections?.values?.inbox?.['next-step'], goal: projections?.values?.goal, talk: origin !== 'subagent' && blank !== true }]))
 }
 
 /** A session's title in the host's list, when it has one, and whether a person set it, when that is known. */
