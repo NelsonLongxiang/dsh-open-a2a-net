@@ -23,6 +23,10 @@ describe('the prompt templates of a session', () => {
   it.each([
     ['登录用 dshod_abcDEF012345678 就行', `登录用 ${HIDDEN} 就行`],
     ['git: ghp_0123456789abcdefABCD', `git: ${HIDDEN}`],
+    ['STRIPE=sk_live_abcDEFghiJKLmno', `STRIPE=${HIDDEN}`],
+    ['用 ASIAABCDEFGHIJKLMNOP 这一把', `用 ${HIDDEN} 这一把`],
+    [`npm_${'aB'.repeat(18)}`, HIDDEN],
+    [`hf_${'aB'.repeat(17)}`, HIDDEN],
     ['curl -H "Authorization: Bearer abc.def-12345"', `curl -H "Authorization: Bearer ${HIDDEN}"`],
     ['连 postgres://app:hunter2@10.20.30.10/db', `连 postgres://app:${HIDDEN}@10.20.30.10/db`],
     ['密码：abc12345，别外传', `密码：${HIDDEN}，别外传`],
@@ -44,7 +48,7 @@ describe('the prompt templates of a session', () => {
 
   it.each([
     '密码是由属主给的，第 3 条写了怎么要', '密钥：见附件 2', '不要把 token、口令写进日志', 'token：1200000 以内', 'tokens_per_min_2000', 'password=$PASSWORD1', 'Authorization: Bearer <token1>',
-    'password: required', '走 Bearer authentication', 'api_key: ${KEY_1}', '打开 http://127.0.0.1:3080/a@b', 'task-force-coordination-2026', 'basic 2026 plan', 'the secretary: room 1234567',
+    'password: required', '走 Bearer authentication', 'api_key: ${KEY_1}', '打开 http://127.0.0.1:3080/a@b', 'http://127.0.0.1:3080?mail=ops@example.com', 'http://127.0.0.1:3080#to=ops@example.com', 'npm_config_verify_deps_before_run', 'ASIA-PACIFIC-REGION-2026', 'task-force-coordination-2026', 'basic 2026 plan', 'the secretary: room 1234567',
   ])('are whole when they only speak of such things: %s', text => {
     expect(shown(text)).toStrictEqual([text, undefined])
   })

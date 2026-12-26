@@ -1,6 +1,6 @@
 import type { IncomingMessage } from 'node:http'
 
-const ACTIONS = ['session.list', 'session.report', 'session.read', 'session.files', 'session.prompt', 'session.owner-voice', 'session.stop', 'session.queue', 'session.reset', 'session.model', 'member.accept', 'team.read', 'decision.decide', 'deliverable.score', 'lesson.read', 'builder.read', 'builder.request', 'builder.review', 'builder.withdraw'] as const
+const ACTIONS = ['state.read', 'session.list', 'session.report', 'session.read', 'session.files', 'session.prompt', 'session.owner-voice', 'session.stop', 'session.queue', 'session.reset', 'session.model', 'member.accept', 'team.read', 'decision.decide', 'deliverable.score', 'lesson.read', 'builder.read', 'builder.request', 'builder.review', 'builder.withdraw'] as const
 export type OwnerAction = typeof ACTIONS[number]
 
 // #903 (decision 903-1a): the team builder has four separate actions. 'builder.read' opens its read views (inventory, builders,
@@ -12,6 +12,10 @@ export type OwnerAction = typeof ACTIONS[number]
 // a2aOwnerDelegate service (owner-delegate-verifier.ts) to verify the delegate for that one action and seat.
 
 const routes = new Map<string, OwnerAction>([
+  // These three are the control's: whoever has its trust reads them without a delegate, and the scope is one more way in.
+  ['GET /__dsh_a2a/state', 'state.read'],
+  ['GET /__dsh_a2a/net-doctor', 'state.read'],
+  ['GET /__dsh_a2a/node-ops', 'state.read'],
   ['GET /__dsh_a2a/user/sessions', 'session.list'],
   ['POST /__dsh_a2a/user/sessions', 'session.report'],
   ['GET /__dsh_a2a/user/sessions/asked', 'session.report'],

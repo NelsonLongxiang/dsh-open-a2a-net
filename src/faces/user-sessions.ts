@@ -23,7 +23,7 @@ import type { ModelChoice, SessionResets } from '../user-session-reset.ts'
 import { chooseModel, choiceIn, hostModels, modelNow, ownerModels, type HostModels } from '../user-session-model.ts'
 import type { OwnerDelegates } from '../superagent/host/owner-delegate.ts'
 import { isTranscriptBufferCapError, TRANSCRIPT_DEFAULT_LIMIT, TRANSCRIPT_ENTRY_TEXT_CAP, TRANSCRIPT_MAX_LIMIT, TRANSCRIPT_PAGE_CHARS_MAX } from '../session-transcript.ts'
-import { atWork, listUserSessions, newOwnerAuditRequestId, sessionGoalFrom, standsNow, OWNER_PROMPT_BODY_MAX_BYTES, OWNER_REQUEST_ID, OWNER_REQUEST_ID_HEADER, PromptIdempotency, ownerSeat, ownerLiveSeat, ownerSeatState, goalCommand, prepareOwnerPrompt, type HostCommands, type OutsideSessions, type PromptAgent, type SeatRole, type SessionGoal, type UserRefusal } from '../user-sessions.ts'
+import { atWork, listUserSessions, newOwnerAuditRequestId, sessionGoalFrom, standsNow, OWNER_PROMPT_BODY_MAX_BYTES, OWNER_REQUEST_ID, OWNER_REQUEST_ID_HEADER, PromptIdempotency, ownerSeat, ownerLiveSeat, ownerSeatState, goalCommand, prepareOwnerPrompt, type HostCommands, type OutsideSessions, type PromptAgent, type SeatRole, type SessionGoal, type SessionWake, type UserRefusal } from '../user-sessions.ts'
 import type { Answered } from '../owner-asks.ts'
 import { answerOwnerAsk } from '../user-session-answer.ts'
 import { askOwnHost } from '../own-request.ts'
@@ -56,7 +56,9 @@ export interface UserSessionFaceDeps {
   readonly archived: (id: string) => boolean
   readonly sessionLogRoots: () => readonly string[]
   readonly transcriptCache?: TranscriptCache
-  readonly scanSessionLogList: () => Array<{ id: string; mtimeMs: number }>
+  readonly scanSessionLogList: () => Array<{ id: string; mtimeMs: number; sizeBytes?: number }>
+  /** What loading each large session of this host takes; the host's limit is asked for once for a whole list. */
+  readonly wakes?: () => (id: string, size?: number) => SessionWake | undefined
   readonly nameOf: (agent: unknown) => string
   readonly teamOf: (agent: unknown) => string
   /** What is known of a session the host unloaded or has not loaded: its name and team, the model it goes on with, how its goal stands. */
@@ -492,13 +494,13 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
       if (req.method !== 'GET') { sendJson(res, 405, { ok: false, code: 'method', error: 'GET or POST only' }); return }
       const proof = prove(req, res); if (proof === undefined) return
       const team = new URL(req.url ?? '/', 'http://x').searchParams.get('team') ?? undefined
-      const mtimes = new Map(d.scanSessionLogList().map(row => [row.id, row.mtimeMs])), ids = [...new Set([...d.liveSessions.keys(), ...d.joinedSessions.list()])]
-      const words = lastWords(ids, mtimes), machine = d.machine?.()
+      const logs = d.scanSessionLogList(), mtimes = new Map(logs.map(row => [row.id, row.mtimeMs])), sizes = new Map(logs.map(row => [row.id, row.sizeBytes])), ids = [...new Set([...d.liveSessions.keys(), ...d.joinedSessions.list()])]
+      const words = lastWords(ids, mtimes), machine = d.machine?.(), wake = d.wakes?.()
       const listed = listUserSessions({
         ...hostDeps,
         accepting: id => d.memberAccept?.get(id),
         ids: () => ids,
-        said: id => words.get(id)?.said, failed: id => words.get(id)?.failed, unanswered: id => words.get(id)?.unanswered, goal: goalOf, asked: id => d.asked?.(id) ?? [],
+        said: id => words.get(id)?.said, failed: id => words.get(id)?.failed, unanswered: id => words.get(id)?.unanswered, goal: goalOf, wake: id => wake?.(id, sizes.get(id)), asked: id => d.asked?.(id) ?? [],
         machine,
         name: id => { const agent = d.liveSessions.get(id); return agent === undefined ? d.asleepRow?.(id)?.name ?? id : d.nameOf(agent) },
         team: id => { const agent = d.liveSessions.get(id); return agent === undefined ? d.asleepRow?.(id)?.team ?? null : d.teamOf(agent) },

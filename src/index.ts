@@ -51,7 +51,7 @@ import { homeA2aBrought, loadSeatNames, onHomeA2aWritten, writeHomeA2a } from '.
 import { createLiveNetConfig, forgetPeerEntries, liveChange } from './live-net-config.ts'
 import { CLI_HANDLE_RE, CliDepositStore, markReturnedReceipt, remoteCliTarget, type ReceiptSettlement } from './cli-deposit.ts'
 import { countLogHeapBytes } from './log-heap-estimate.ts'
-import { WakeBlockedError, WakeCoordinator, collectGarbage, estimateWakeHeapExpansionBytes, heapPressureWarning, readProcessSwapBytes, refusedWake, wakeRefusalText, type NotWoken, type WakeBlockReason } from './wake-guard.ts'
+import { WAKE_HEAP_HEADROOM_RATIO, WakeBlockedError, WakeCoordinator, collectGarbage, estimateWakeHeapExpansionBytes, heapPressureWarning, readProcessSwapBytes, refusedWake, wakeRefusalText, type NotWoken, type WakeBlockReason } from './wake-guard.ts'
 import { archivedBySameReceipt, relayPair } from './task-ledger-rows.ts'
 import { relayedCheckOutcome, relayedResultOf, relayPairedHosts, relayResultAttempt, relayRouteFor } from './relay-send.ts'
 import { relayCardPinned } from './faces/relay-contact.ts'
@@ -1573,7 +1573,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
   }
   const sessionLogSizeBytes = (id: string): number | undefined => sessionLogOnDisk(id)?.sizeBytes
   /** What each session's log was last found to take in the heap, for the log as it was then. */
-  const counted = new Map<string, { readonly log: string; bytes?: number | undefined }>()
+  const counted = new Map<string, { readonly log: string; readonly size: number; bytes?: number | undefined }>()
   let counting: Promise<unknown> = Promise.resolve()
   /** What a session's log takes in the heap. One that was not counted as it is now is counted in the background, after those before it: until then nothing is known. */
   const sessionLogHeapBytes = (id: string): number | undefined => {
@@ -1581,7 +1581,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     if (newest === undefined) return undefined
     const log = JSON.stringify(newest), known = counted.get(id)
     if (known?.log === log) return known.bytes
-    const now: { readonly log: string; bytes?: number | undefined } = { log }
+    const now: { readonly log: string; readonly size: number; bytes?: number | undefined } = { log, size: newest.sizeBytes }
     counted.set(id, now)
     counting = counting.then(async () => {
       if (wakeCoordinator.disposed) return
@@ -1590,6 +1590,18 @@ export function apply(ctx: Context, bootConfig: Config): void {
       if (now.bytes === undefined) counted.delete(id)
     })
     return undefined
+  }
+  /** What loading each session takes of the memory this host has for that, for the owner's list: of one whose log is large, once it was counted. That grows with the log, which is counted anew only when it is larger by a quarter: a session at work writes all the time. */
+  const wakes = () => {
+    const MIB = 1024 * 1024, { memoryBudgetMiB: budget, heapSizeLimitMiB = Infinity } = wakeCoordinator.snapshot(), limit = Math.min(budget, heapSizeLimitMiB * WAKE_HEAP_HEADROOM_RATIO)
+    return (id: string, size = 0) => {
+      if (budget === 0 || estimateWakeHeapExpansionBytes(size) < limit * MIB / 2) return undefined
+      const known = counted.get(id), grown = size / (known?.size || Infinity)
+      // One that is being counted is waited for.
+      if (known === undefined || (known.bytes !== undefined && (grown < 1 || grown >= 1.25))) sessionLogHeapBytes(id)
+      // A log that is smaller than it was is another one: the session was made empty in place.
+      return known?.bytes === undefined || grown < 1 ? undefined : { takes: Math.round(known.bytes * grown / MIB), limit: Math.round(limit) }
+    }
   }
   const readWakeMemorySample = (): { readonly rss: number; readonly heapUsed: number; readonly heapSizeLimit: number; readonly swapBytes?: number } => {
     const defaultHeapLimit = getHeapStatistics().heap_size_limit
@@ -5633,7 +5645,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     }
     let machine: Machine | undefined
     unattended(logger, 'a2a: which machine this is', async () => { machine = await thisMachine() })
-    armedRelease = registerUserSessionFaces(webServer, { ctx, machineReports: new MachineReports(join(home, 'a2a', 'machine-reports.json')), machine: () => machine, transcriptCache, queue: waiting, resets, awaken: woken, wake: wakeForHandover, memberAccept: { get: memberAcceptState, set: (id, accepting) => { memberAccept.set(id, accepting); for (const team of superagentTeams?.all() ?? []) team.pass() } }, releasePath: join(home, 'a2a', 'user-releases.json'), ownerDelegates, warn: message => logger.warn(message), controlRoute, readJsonBody, liveSessions: ownerFaceSeats, joinedSessions: ownerFaceJoined, archived: id => archivedSessionFilter()?.(id) === true, sessionLogRoots, scanSessionLogList, nameOf: agent => nodeMetadataOf(agent as Agent).name, teamOf: agent => sessionTeamOf(agent as Agent), asleepRow: id => { const asleep = asleepOf(id), saved = storedOf(id); return asleep?.since === undefined && !asleepNow(id) ? undefined : { name: asleep?.name, team: `${config.team}/${id8(id)}`, choice: saved?.old === true ? undefined : saved?.choice, goal: saved?.old === true ? undefined : saved?.goal } }, heardAt: id => heardAt.get(id), asked: id => ownerAsks.of(id), answerAsk: (id, key, answers) => ownerAsks.answer(id, key, answers), folderOf, readStored: async () => { await readStored().catch(() => {}) }, outside, taint: id => markLineage(sessionNodes.get(id), 'relay'), ticketNotice: (id, text) => superagentTeams?.ofSession(id)?.proxyPromptNotice(id, text), prompted: (id, text) => { superagentTeams?.ofSession(id)?.notedProxyPrompt(id, text) }, roleOf: id => superagentTeams?.ofSession(id)?.roleOf(id) ?? (superagentTeams?.all().some(team => team.isObserver(id)) === true ? 'observer' : null) })
+    armedRelease = registerUserSessionFaces(webServer, { ctx, machineReports: new MachineReports(join(home, 'a2a', 'machine-reports.json')), machine: () => machine, transcriptCache, queue: waiting, resets, awaken: woken, wake: wakeForHandover, wakes, memberAccept: { get: memberAcceptState, set: (id, accepting) => { memberAccept.set(id, accepting); for (const team of superagentTeams?.all() ?? []) team.pass() } }, releasePath: join(home, 'a2a', 'user-releases.json'), ownerDelegates, warn: message => logger.warn(message), controlRoute, readJsonBody, liveSessions: ownerFaceSeats, joinedSessions: ownerFaceJoined, archived: id => archivedSessionFilter()?.(id) === true, sessionLogRoots, scanSessionLogList, nameOf: agent => nodeMetadataOf(agent as Agent).name, teamOf: agent => sessionTeamOf(agent as Agent), asleepRow: id => { const asleep = asleepOf(id), saved = storedOf(id); return asleep?.since === undefined && !asleepNow(id) ? undefined : { name: asleep?.name, team: `${config.team}/${id8(id)}`, choice: saved?.old === true ? undefined : saved?.choice, goal: saved?.old === true ? undefined : saved?.goal } }, heardAt: id => heardAt.get(id), asked: id => ownerAsks.of(id), answerAsk: (id, key, answers) => ownerAsks.answer(id, key, answers), folderOf, readStored: async () => { await readStored().catch(() => {}) }, outside, taint: id => markLineage(sessionNodes.get(id), 'relay'), ticketNotice: (id, text) => superagentTeams?.ofSession(id)?.proxyPromptNotice(id, text), prompted: (id, text) => { superagentTeams?.ofSession(id)?.notedProxyPrompt(id, text) }, roleOf: id => superagentTeams?.ofSession(id)?.roleOf(id) ?? (superagentTeams?.all().some(team => team.isObserver(id)) === true ? 'observer' : null) })
     webBoundHost = peerDoor.report()?.host ?? (webServer as { host?: '127.0.0.1' | '0.0.0.0' }).host
     registerNetDoctorFaces(webServer, {
       ctx, controlRoute, verifyOriginClaim, peerKeyAdmits, keyPrecheck: peerKeyPrecheck, peerConfigured: configuredSeedCaller,

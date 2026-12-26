@@ -30,6 +30,7 @@ const CODE = /^[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$/
 
 /** What each action lets a program do, in plain words. One that is not here is shown by its name. */
 export const MAY: Readonly<Record<string, string>> = {
+  'state.read': '看这台宿主的状态（会话、团队、来往的活、网络和版本），什么都改不了',
   'session.list': '看会话名单',
   'session.report': '报告它那台机器上的会话在做什么',
   'session.read': '看会话的记录，和它能用的提示词模板',
