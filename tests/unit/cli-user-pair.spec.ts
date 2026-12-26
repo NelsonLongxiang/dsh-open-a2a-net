@@ -63,6 +63,7 @@ describe('#933 user pair', () => {
       const out = await run(home, ['user', 'pair', '--home', n.url, '--name', 'laptop', '--days', '7', '--poll-ms', '200'])
       expectExit(out, 0, 'approval')
       expect(out.stderr).toContain('ABCD-EFGH')
+      expect(out.stderr).toContain(`open ${n.url}/__dsh_a2a_nexus/?pairing=pair-1 in a browser`)
       expect(out.stdout).toContain('paired with')
       for (const text of [out.stdout, out.stderr]) { expect(text).not.toContain(TOKEN); expect(text).not.toContain('s3cret') }
       const book = JSON.parse(readFileSync(join(home, 'owner-delegates.json'), 'utf8')) as { homes: Record<string, { token: string; id: string; name: string }> }

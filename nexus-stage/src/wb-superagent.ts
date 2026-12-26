@@ -313,6 +313,8 @@ export interface SuperagentPane {
   select(view: SaView): void
   /** T8 deep link: open 待你处理 at this decision card. */
   focusDecision(cardId: string): void
+  /** Open 待你处理 at this terminal pairing. */
+  focusPairing(id: string): void
 }
 
 export { shortSessionId }
@@ -1238,7 +1240,7 @@ export function createSuperagentPane(deps: SuperagentPaneDeps): SuperagentPane {
   root.addEventListener('pointerdown', () => { pressing = true })
   for (const type of ['pointerup', 'pointercancel']) document.addEventListener(type, () => { pressing = false })
   render()
-  return { root, update, select, setRecoveryVisible, focusDecision: (cardId: string) => { select('person'); decisionsGroup?.focus(cardId) } }
+  return { root, update, select, setRecoveryVisible, focusDecision: (cardId: string) => { select('person'); decisionsGroup?.focus(cardId) }, focusPairing: (id: string) => { select('person'); pairingsBanner?.focus(id) } }
 }
 
 const REPORT: Readonly<Record<string, string>> = { progress: '进展', waiting: '等待', ready: '已就绪', blocked: '受阻', failed: '失败', dropped: '无需做' }

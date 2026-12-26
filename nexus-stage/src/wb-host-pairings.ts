@@ -10,6 +10,8 @@
  * back (`/__dsh_a2a/relay-grants`, #1477). Every string from the host is rendered strictly via `textContent`.
  * @module
  */
+import { inPlace } from './wb-names'
+import { bringIntoSight } from './wb-pairings'
 
 type Json = Record<string, unknown>
 
@@ -168,6 +170,8 @@ export interface HostPairingsPanel {
   refresh(): Promise<void>
   /** How many inbound host-pairing proposals wait for the browser owner. */
   waiting(): number
+  /** Bring the proposal an address leads to into sight, or say that it does not wait any more. */
+  focus(pairId: string): void
 }
 
 function isRecord(value: unknown): value is Json {
@@ -750,20 +754,20 @@ export function createHostPairingsPanel(deps: HostPairingsDeps): HostPairingsPan
     })
   })
 
+  /** The proposal an address leads to, until it was brought into sight, and the first read that can tell of it: one on its way may have begun before it was made. */
+  let led: { readonly id: string; readonly from: number } | undefined
+  /** How many reads have begun, and which of them is shown: an older one that comes in after it has nothing to say. */
+  let reads = 0, shown = 0
   // A proposal that reads as before keeps its card, with what the owner has filled in.
   let pendingCards = new Map<string, { readonly of: string; readonly card: HTMLElement }>()
   function renderPending(state: HostPairState): void {
-    const before = pendingCards
+    const before = pendingCards, section = inPlace(pendingSection), place = (node: HTMLElement): void => { section.place(pendingSection, node) }
     pendingCards = new Map()
-    pendingSection.replaceChildren()
-    pendingSection.append(el('div', 'wb-host-pair-subhead', `待确认配对提议（${String(state.pending.length)}）`))
-    if (state.pending.length === 0) {
-      pendingSection.append(el('div', 'wb-sa-empty', '当前无待确认的跨主机配对提议。'))
-      return
-    }
+    place(el('div', 'wb-host-pair-subhead', `待确认配对提议（${String(state.pending.length)}）`))
+    if (state.pending.length === 0) place(el('div', 'wb-sa-empty', '当前无待确认的跨主机配对提议。'))
     for (const item of state.pending) {
       const known = before.get(item.pairId), of = JSON.stringify([item, state.canLinkCheck])
-      if (known?.of === of) { pendingCards.set(item.pairId, known); pendingSection.append(known.card); continue }
+      if (known?.of === of) { pendingCards.set(item.pairId, known); place(known.card); continue }
       const card = el('div', 'wb-host-pair-card')
       pendingCards.set(item.pairId, { of, card })
       card.dataset.pairId = item.pairId
@@ -830,8 +834,9 @@ export function createHostPairingsPanel(deps: HostPairingsDeps): HostPairingsPan
       })
       actions.append(acceptBtn, rejectBtn)
       card.append(actions)
-      pendingSection.append(card)
+      place(card)
     }
+    section.settle()
   }
 
   function renderPaired(state: HostPairState): void {
@@ -992,8 +997,11 @@ export function createHostPairingsPanel(deps: HostPairingsDeps): HostPairingsPan
   })
 
   async function refresh(): Promise<void> {
+    const read = ++reads
     try {
       const [res, grants, settings] = await Promise.all([deps.read(), deps.relayGrants?.read(), deps.settings?.read()])
+      if (read < shown) return
+      shown = read
       if (!took(res)) {
         waitingCount = 0
         ownBox.replaceChildren()
@@ -1016,12 +1024,18 @@ export function createHostPairingsPanel(deps: HostPairingsDeps): HostPairingsPan
         el('div', 'wb-host-pair-own-addr', `已确认地址：${state.own.addresses.length > 0 ? state.own.addresses.join(', ') : '（无）'} · 自动准入：${state.autoAdmit ? '开' : '关'}`),
       )
       renderPending(state)
+      if (led !== undefined && read >= led.from) {
+        const card = pendingCards.get(led.id)?.card
+        led = undefined
+        if (card === undefined) say('没有这个配对提议了：已经处理过，或者过期了。', true); else bringIntoSight(card)
+      }
       renderPaired(state)
       renderRoutes(state)
       renderSwitch(settings)
       renderRelays(state, grants)
       syncInviteControls()
     } catch (error) {
+      if (read < shown) return
       waitingCount = 0
       say(`读取配对状态失败：${error instanceof Error ? error.message : String(error)}`, true)
     } finally {
@@ -1029,5 +1043,5 @@ export function createHostPairingsPanel(deps: HostPairingsDeps): HostPairingsPan
     }
   }
 
-  return { root, refresh, waiting: () => waitingCount }
+  return { root, refresh, waiting: () => waitingCount, focus: pairId => { led = { id: pairId, from: reads + 1 }; void refresh() } }
 }

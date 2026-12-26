@@ -43,6 +43,7 @@ import {
   hostKeyFingerprint, INVITE_ADDRESSES_MAX, INVITE_VERSION, inviteMatchesKey,
   PairInviteBook, PairRateLimit, PendingPairs, type PairInvite,
 } from '../pair-intake.ts'
+import { clickLink, type OwnerClicks } from '../owner-clicks.ts'
 import {
   computePairedNetworkDelta, PAIRED_AUDIENCES_MAX, PAIRED_PEERS_MAX, PAIRED_REVIEW_NOTE_MAX, PAIRED_REVIEW_PAIR_BASES, PAIRED_TEXT_MAX, PairedPeers,
   planPairedNetworkRollback, reviewMismatch, validReviewNote, type PairedInput, type PairedNetworkRollbackPlan, type PairedPeer, type PairedRefusal,
@@ -96,6 +97,7 @@ export type WritePairNetwork = (
 
 export interface PairFaceDeps {
   readonly ctx: Context
+  readonly clicks?: OwnerClicks
   readonly controlRoute: (handler: (req: IncomingMessage, res: ServerResponse) => void) => (req: IncomingMessage, res: ServerResponse) => void
   readonly nodePrivateKey: KeyObject
   readonly ownTeam: () => string
@@ -529,6 +531,8 @@ export function registerPairFaces(webServer: WebServer, d: PairFaceDeps): void {
 
   const inviteBook = new PairInviteBook(now, d.nonce)
   const pendingPairs = new PendingPairs<PendingPairProposal>(now)
+  d.clicks?.push(() => pendingPairs.list().map(({ pairId: id, proposal: { peerName }, receivedAt, expires }) =>
+    ({ id, kind: 'host', name: peerName, since: receivedAt, until: expires, link: clickLink(id) })))
   const rateLimit = new PairRateLimit(now)
   const pairedPeers = new PairedPeers(d.pairedPeersPath, now)
 

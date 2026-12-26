@@ -12,6 +12,7 @@ import { createWorkbench, pressOnce, type StateBody } from './workbench'
 import type { OwnerFace } from './wb-host-pairings'
 import type { SaState } from './wb-superagent'
 import { decisionLink } from './wb-decisions'
+import { pairingLink } from './wb-pairings'
 import { recoveryOwnerResponse } from './request-recovery-panel'
 import { createTeamRoleDecorator, type SaMembersView } from './planning-team-roles'
 import type { UnloadedSession } from './planning-types'
@@ -62,12 +63,32 @@ const ownerFace = (path: string): OwnerFace => ({
 
 const ANSWER_WITHIN_S = 20
 
+/**
+ * Sign in at this host, and come back to that pairing: every way of signing in ends on the host's own page, where this plugin's part finds the note
+ * (src/client/back-to-workbench.ts).
+ */
+function signIn(id: string): void {
+  try { window.sessionStorage.setItem('dsh_a2a_back', JSON.stringify({ id, until: Date.now() + 10 * 60_000 })) } catch { return } // blocked site data: nobody can sign in either
+  window.location.assign('/')
+}
+/** What this address leads to: something that waits for the owner's press. A browser the host does not take for its owner signs in first, once. */
+let linkedPairing = pairingLink(window.location.search)
+/** With what it leads to, which leaves the address bar further down. */
+const openedAt = window.location.href
+const leaves = (async (at): Promise<boolean> => {
+  if (at === undefined || at.back) return false
+  const res = await controlFetch('/__dsh_a2a/owner-delegates', { cache: 'no-store' })
+  const owner = res.ok ? (await res.json() as { owner?: unknown }).owner !== false : res.status !== 401 && res.status !== 403
+  if (!owner) signIn(at.id)
+  return !owner
+})(linkedPairing).catch(() => false)
+
 // gh#40: key-entry affordance — mounts BEFORE the panel when the shell came
 // keyless (remote face) and the control plane answers 401. One input, one
 // submit; the stored key survives until the tab closes.
 if (CONTROL_KEY === '') {
-  void controlFetch('/__dsh_a2a/owner-settings').then(res => {
-    if (res.status !== 401) return
+  void leaves.then(gone => gone ? undefined : controlFetch('/__dsh_a2a/owner-settings')).then(res => {
+    if (res?.status !== 401) return
     const gate = document.createElement('div')
     gate.className = 'nexus-keygate'
     gate.setAttribute('role', 'dialog')
@@ -100,6 +121,7 @@ if (CONTROL_KEY === '') {
       void fetch('/__dsh_a2a/owner-settings', { headers: { 'X-API-Key': v }, signal: AbortSignal.timeout(ANSWER_WITHIN_S * 1000) }).then(r => {
         if (!r.ok) { wrong(r.status === 401 ? '密钥不对，再试一次' : `宿主没能核对（HTTP ${String(r.status)}），稍后再试`); return }
         try { window.sessionStorage.setItem('dsh_a2a_key', v) } catch { /* blocked site data: keep in-page */ }
+        try { window.history.replaceState(null, '', openedAt) } catch { /* it opens without going to a row */ }
         window.location.reload()
       }, () => { wrong('连不上宿主，稍后再试') }).finally(() => { asked = false; submit.textContent = '进入面板' })
     }
@@ -374,6 +396,7 @@ const bench = createWorkbench({
         if (!res.ok) throw new Error(`HTTP ${res.status}`)
         return await res.json() as Record<string, unknown>
       },
+      signIn,
       async act(body) {
         const res = await controlFetch('/__dsh_a2a/owner-delegates', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
         try { return { status: res.status, body: await res.json() as Record<string, unknown> } } catch { return { status: res.status, body: { ok: false, error: `HTTP ${res.status}` } } }
@@ -609,9 +632,9 @@ if (new URLSearchParams(window.location.search).get('mode') === 'plan') {
 // against the card id rule; the parameters leave the address bar so a reload does not jump again. Opened once the 团队
 // tab exists (the first superagent poll that answers).
 let linkedCard = decisionLink(window.location.search)
-if (linkedCard !== undefined) {
+if (linkedCard !== undefined || linkedPairing !== undefined) {
   const kept = new URLSearchParams(window.location.search)
-  for (const name of ['tab', 'view', 'card']) kept.delete(name)
+  for (const name of ['tab', 'view', 'card', 'pairing', 'back']) kept.delete(name)
   const rest = kept.toString()
   try { window.history.replaceState(window.history.state, '', `${window.location.pathname}${rest !== '' ? `?${rest}` : ''}${window.location.hash}`) } catch { /* the jump still happens */ }
 }
@@ -648,6 +671,8 @@ async function pollSuperagent(): Promise<void> {
     bench.updateSuperagent(state)
     teamRoles.update(state === null ? null : [state, ...others])
     if (state !== null && linkedCard !== undefined) { bench.openDecision(linkedCard); linkedCard = undefined }
+    // Where it stands depends on whether this host has a 团队 page.
+    if ((state !== null || list.status === 404) && linkedPairing !== undefined) { bench.openPairing(linkedPairing.id); linkedPairing = undefined }
   } catch { if (generation === teamGeneration && asked === selectedTeam) { bench.updateSuperagent(null); teamRoles.update(null) } } finally {
     superagentBusy = false
     if (asked !== selectedTeam || generation !== teamGeneration) void pollSuperagent()

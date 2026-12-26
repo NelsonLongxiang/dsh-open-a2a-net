@@ -17,6 +17,8 @@ export interface PairingsDeps {
   act(body: Json): Promise<{ status: number; body: Json }>
   /** What is shown changed: `waiting()` may say another number. */
   onChange?(): void
+  /** Sign in at this host, and come back to that pairing. */
+  signIn(id: string): void
 }
 
 export interface PairingsBanner {
@@ -24,6 +26,22 @@ export interface PairingsBanner {
   refresh(): Promise<void>
   /** How many pairings wait for the owner. */
   waiting(): number
+  /** Bring the pairing an address leads to into sight, or say that it does not wait any more. A read on its way may have begun before it was made: the next one tells. */
+  focus(id: string): void
+}
+
+/** The pairing an address leads to (`clickLink` in src/owner-clicks.ts); `back` when a login has just sent the browser here. */
+export function pairingLink(search: string): { readonly id: string; readonly back: boolean } | undefined {
+  const params = new URLSearchParams(search), id = params.get('pairing') ?? ''
+  return /^[\w-]{1,64}$/.test(id) ? { id, back: params.has('back') } : undefined
+}
+
+/** What an address led to: in the middle of its pane, and the next Tab goes on from there. Its buttons do not get the focus: a stray Enter must not allow anything. */
+export function bringIntoSight(row: HTMLElement): void {
+  row.classList.add('is-led-to')
+  row.tabIndex = -1
+  row.scrollIntoView?.({ block: 'center' })
+  row.focus({ preventScroll: true })
 }
 
 const CODE = /^[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$/
@@ -124,10 +142,16 @@ export function createPairingsBanner(deps: PairingsDeps): PairingsBanner {
   const list = el('div', 'wb-sa-pairings-list'), summary = el('summary'), allowed = el('div', 'wb-sa-pairings-list')
   const delegatesPane = el('details', 'wb-sa-pairings', summary, allowed)
   const root = el('div', 'wb-led-group is-warn wb-sa-pairings', head, hint, list, delegatesPane)
+  const login = el('div', 'wb-sa-pairing-actions', el('div', 'wb-sa-hint', '这个浏览器还没登录这台节点，登录后才能点「允许」。'), button('去登录', 'wb-btn-primary', () => { const waits = waiting(); deps.signIn((waits.find(r => r.id === led) ?? waits[0]!).id) }))
+  hint.after(login)
   root.dataset.group = 'pairings'
   root.hidden = true
   const drawPairings = rowsIn(list), drawDelegates = rowsIn(allowed)
   let rows: PairingRow[] = [], delegates: DelegateRow[] = [], reading: Promise<void> | undefined
+  /** Whether the host takes this browser for its owner. */
+  let owner = true
+  /** The pairing an address leads to, and whether it still has to be brought into sight. */
+  let led = '', arriving = false
   /** What came of a press, and which ones the host is still asked about; by the id of the pairing or the delegate. */
   const said = new Map<string, string>(), busy = new Set<string>()
   /** The delegate the owner is asked about once more. */
@@ -144,6 +168,7 @@ export function createPairingsBanner(deps: PairingsDeps): PairingsBanner {
       ...[...said].filter(([id]) => !waits.some(r => r.id === id) && !delegates.some(d => d.id === id)).map(([id, note]) => ({ id, says: note, make: () => noteLine(note) })),
     ]
     head.hidden = hint.hidden = asks.length === 0
+    login.hidden = owner || waits.length === 0
     delegatesPane.hidden = delegates.length === 0
     root.hidden = head.hidden && delegatesPane.hidden
     drawPairings(asks)
@@ -154,10 +179,12 @@ export function createPairingsBanner(deps: PairingsDeps): PairingsBanner {
       return { id: d.id, says: [d, over, asked, note], make: () => delegate(d, over, asked, note) }
     }))
     for (const each of Array.from(root.querySelectorAll<HTMLElement>('[data-row]'))) for (const press of Array.from(each.querySelectorAll('button'))) press.setAttribute('aria-busy', String(busy.has(each.dataset.row!)))
-    // A row that was made anew takes its focus along: to the same button, else to its first one.
+    // A row that was made anew takes its focus along: to itself where that had it, else to the same button, else to its first one.
     if (within && !root.contains(at)) {
-      const again = rowOf(at!.closest<HTMLElement>('[data-row]')?.dataset.row)
-      const presses = Array.from(again?.querySelectorAll('button') ?? []); (presses.find(press => press.textContent === at!.textContent) ?? presses[0] ?? summary).focus({ preventScroll: true })
+      const row = at!.closest<HTMLElement>('[data-row]'), again = rowOf(row?.dataset.row)
+      const presses = Array.from(again?.querySelectorAll('button') ?? [])
+      if (at === row && again !== undefined) bringIntoSight(again)
+      else (presses.find(press => press.textContent === at!.textContent) ?? presses[0] ?? summary).focus({ preventScroll: true })
     }
     deps.onChange?.()
   }
@@ -205,11 +232,15 @@ export function createPairingsBanner(deps: PairingsDeps): PairingsBanner {
         const body = await deps.list()
         delegates = Array.isArray(body.delegates) ? body.delegates.flatMap(delegateOf) : []
         rows = Array.isArray(body.pairings) ? body.pairings.map(pairingOf).filter((p): p is PairingRow => p !== undefined) : []
-      } catch { /* keep what is shown; the next tick reads again */ }
+        owner = body.owner !== false
+      } catch { draw(); return /* keep what is shown; the next tick reads again */ }
+      if (arriving && !waiting().some(r => r.id === led) && !said.has(led)) said.set(led, '没有这个配对请求了：已经点过，或者过了 10 分钟。还要的话，在那边重新发起一次。')
       draw()
+      const row = arriving ? rowOf(led) : undefined
+      if (row !== undefined) { arriving = false; bringIntoSight(row) }
     })().finally(() => { reading = undefined })
     return reading
   }
 
-  return { root, refresh, waiting: () => waiting().length }
+  return { root, refresh, waiting: () => waiting().length, focus: id => { void Promise.resolve(reading).then(() => { led = id; arriving = true; return refresh() }) } }
 }

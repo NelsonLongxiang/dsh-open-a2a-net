@@ -720,6 +720,65 @@ describe('team tab', () => {
   })
 })
 
+describe('an address that leads to something waiting for the owner', () => {
+  const ROW = { id: 'pair-1', code: 'ABCD-2345', name: 'laptop', days: 7, expiresAt: '2026-12-30T00:00:00Z', state: 'waiting' }
+  const HOST = { pairId: 'pair_0123456789abcdef', source: '10.0.0.2', fromUrl: 'http://10.0.0.2:3080', peer: { id: 'p@bbbbbbbb', name: 'other-host', team: 'peer', fp8: 'bbbbbbbb', fingerprint: 'b'.repeat(64) }, ops: [], receivedAt: NOW, expires: NOW + 86_400_000 }
+  const answer = (pending: readonly unknown[]) => ({ status: 200, body: { ok: true, own: { hostId: 'h@aaaaaaaa', team: 'h', fp8: 'aaaaaaaa', fingerprint: 'a'.repeat(64) }, pending, paired: { ok: true, peers: [] } } })
+  function open(team: boolean, pending: unknown[] = [HOST], read = async () => answer(pending)) {
+    const bench = createWorkbench({
+      now: () => NOW, abandon: async () => true, canvasOp: async () => true, copy: async () => true,
+      superagent: { act: async () => ({ ok: true }), refresh: () => {}, pairings: { list: async () => ({ pairings: [ROW], delegates: [] }), act: vi.fn() } },
+      hostPairings: { read, act: async () => ({ status: 200, body: {} }) },
+      board: { root: document.createElement('div'), activate: () => {}, deactivate: () => {}, available: () => true },
+    } as never)
+    document.body.replaceChildren(bench.root)
+    bench.update({ sessions } as never); bench.updateSuperagent(team ? state() : null)
+    const shown = (): string | undefined => bench.root.querySelector<HTMLElement>('[id^="wb-tab-"][aria-selected="true"]')?.id
+    const marked = (): Array<string | undefined> => Array.from(bench.root.querySelectorAll<HTMLElement>('.is-led-to')).map(each => each.closest<HTMLElement>('[role="tabpanel"]')?.id)
+    return { bench, shown, marked }
+  }
+  const narrow = (width: number): void => { const was = window.innerWidth; Object.defineProperty(window, 'innerWidth', { value: width, configurable: true, writable: true }); onTestFinished(() => { Object.defineProperty(window, 'innerWidth', { value: was, configurable: true, writable: true }) }) }
+
+  it.each([
+    ['a program\'s, on a host with a team page', true, 'pair-1', 'team', 'ABCD-2345'],
+    ['a program\'s, on a host without one', false, 'pair-1', 'hosts', 'ABCD-2345'],
+    ['another host\'s, whatever there is', true, 'pair_0123456789abcdef', 'hosts', 'other-host'],
+  ] as const)('opens %s, at its row', async (_, team, id, tab, says) => {
+    const { bench, shown, marked } = open(team)
+    bench.openPairing(id); await flush()
+    expect([shown(), marked()]).toEqual([`wb-tab-${tab}`, [`wb-panel-${tab}`]])
+    expect(document.activeElement).toBe(bench.root.querySelector('.is-led-to')); expect(document.activeElement!.textContent).toContain(says)
+    // The next look leaves it as it is; and once it was shown the owner may go on to something else.
+    await bench.refreshHostPairings(); await flush()
+    expect(document.activeElement).toBe(bench.root.querySelector('.is-led-to'))
+    const next = document.createElement('button'); document.body.append(next); next.focus()
+    await bench.refreshHostPairings(); await flush()
+    expect(document.activeElement).toBe(next)
+  })
+  it.each([
+    ['comes in first', true, []], ['comes in last', false, []], ['fails last', false, undefined],
+  ] as const)('a read that began before and %s neither calls it gone nor takes it back', async (_, first, old) => {
+    const reads: Array<(pending: readonly unknown[] | undefined) => void> = []
+    const { bench, marked } = open(true, [], () => new Promise((resolve, reject) => { reads.push(pending => { if (pending === undefined) reject(new Error('late')); else resolve(answer(pending)) }) }))
+    const alert = (): string => bench.root.querySelector('#wb-panel-hosts [role="alert"]')?.textContent ?? ''
+    void bench.refreshHostPairings(); bench.openPairing(HOST.pairId)
+    expect(reads).toHaveLength(2)
+    if (first) { reads[0]!(old); await flush(); expect([marked(), alert()]).toEqual([[], '']) }
+    reads[1]!([HOST]); await flush()
+    if (!first) { reads[0]!(old); await flush() }
+    expect([marked(), alert()]).toEqual([['wb-panel-hosts'], ''])
+  })
+  it('says of a host\'s that is settled that it is gone; on a narrow screen the pages slide in first', async () => {
+    for (const [width, slides] of [[1366, false], [800, true]] as const) {
+      narrow(width)
+      const { bench, marked } = open(true, [])
+      bench.openPairing('pair_0123456789abcdef'); await flush()
+      expect([marked(), bench.root.classList.contains('is-rail-open')]).toEqual([[], slides])
+      expect(bench.root.querySelector('#wb-panel-hosts [role="alert"]')!.textContent).toBe('没有这个配对提议了：已经处理过，或者过期了。')
+    }
+  })
+})
+
 describe('the poll leaves the view alone unless it changed (0.8.0 live test: a 停止 click was lost to the 3 s rebuild)', () => {
   it('says it is reading before the first poll, and that there is no team once the host says so', () => {
     const { pane } = mount()

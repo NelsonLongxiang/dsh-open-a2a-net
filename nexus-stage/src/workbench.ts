@@ -363,6 +363,8 @@ export interface Workbench {
   openNodeChat(id: string): void
   /** T8 deep link: open the 团队 tab at this decision card. */
   openDecision(cardId: string): void
+  /** Open what waits here for the owner, a terminal's pairing or another host's, where it stands on this host. */
+  openPairing(id: string): void
 }
 
 /** Bare host:port of a peer url (workbench-local twin of federation's
@@ -1659,6 +1661,13 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
     if (key === 'hosts' && wasSelected) void refreshHostPairings()
   }
 
+  function openPairing(id: string): void {
+    if (window.innerWidth < 1024) setRailOpen(true)
+    const fromHost = id.startsWith('pair_'), onTeam = teamOn && !fromHost
+    selectTab(onTeam ? 'team' : 'hosts')
+    if (onTeam) superagentPane!.focusPairing(id); else (fromHost ? hostPairingsPanel : terminals)?.focus(id)
+  }
+
   function updateSuperagent(state: SaState | null): void {
     if (superagentPane === undefined) return
     teamOn = state !== null
@@ -1679,5 +1688,5 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
   }
   update(null)
   if (railTabs.selected() === 'hosts') void refreshHostPairings()
-  return { root, update, updateSuperagent, refreshHostPairings, mode: () => mode, selectTab, openNodeChat, dispose, openDecision: (cardId: string) => { if (superagentPane === undefined) return; selectTab('team'); superagentPane.focusDecision(cardId) } }
+  return { root, update, updateSuperagent, refreshHostPairings, mode: () => mode, selectTab, openNodeChat, dispose, openDecision: (cardId: string) => { if (superagentPane === undefined) return; selectTab('team'); superagentPane.focusDecision(cardId) }, openPairing }
 }

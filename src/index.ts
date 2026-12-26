@@ -218,6 +218,7 @@ import { BODY_LEVELS_MAX, controlRefusalNext, hostControlRouteRefusalNext, type 
 import { registerFileFaces } from './faces/files.ts'
 import { registerNetDoctorFaces } from './faces/net-doctor.ts'
 import { registerPairFaces } from './faces/pair.ts'
+import type { OwnerClicks } from './owner-clicks.ts'
 import { pairingIn, registerRelayGrantFace } from './faces/relay-grant.ts'
 import { registerRelayForwardFace, type RelayForwardCounts, type RelayResultForwardCounts } from './faces/relay-forward.ts'
 import { registerRelayResultFace, type RelayResultCounts } from './faces/relay-result.ts'
@@ -1573,7 +1574,8 @@ export function apply(ctx: Context, bootConfig: Config): void {
   }
   const sessionLogSizeBytes = (id: string): number | undefined => sessionLogOnDisk(id)?.sizeBytes
   /** What each session's log was last found to take in the heap, for the log as it was then. */
-  const counted = new Map<string, { readonly log: string; readonly size: number; bytes?: number | undefined }>()
+  interface Counted { readonly log: string; readonly size: number; bytes?: number | undefined; before?: Counted | undefined }
+  const counted = new Map<string, Counted>()
   let counting: Promise<unknown> = Promise.resolve()
   /** What a session's log takes in the heap. One that was not counted as it is now is counted in the background, after those before it: until then nothing is known. */
   const sessionLogHeapBytes = (id: string): number | undefined => {
@@ -1581,13 +1583,14 @@ export function apply(ctx: Context, bootConfig: Config): void {
     if (newest === undefined) return undefined
     const log = JSON.stringify(newest), known = counted.get(id)
     if (known?.log === log) return known.bytes
-    const now: { readonly log: string; readonly size: number; bytes?: number | undefined } = { log, size: newest.sizeBytes }
+    const now: Counted = { log, size: newest.sizeBytes, before: known?.bytes === undefined ? known?.before : known }
     counted.set(id, now)
     counting = counting.then(async () => {
       if (wakeCoordinator.disposed) return
       now.bytes = await countLogHeapBytes(newest.path, estimateWakeHeapExpansionBytes(newest.sizeBytes))
+      now.before = undefined
       // It may be that something else held the file just then: whoever asks next has it counted again.
-      if (now.bytes === undefined) counted.delete(id)
+      if (now.bytes === undefined && counted.get(id) === now) counted.delete(id)
     })
     return undefined
   }
@@ -1596,9 +1599,9 @@ export function apply(ctx: Context, bootConfig: Config): void {
     const MIB = 1024 * 1024, { memoryBudgetMiB: budget, heapSizeLimitMiB = Infinity } = wakeCoordinator.snapshot(), limit = Math.min(budget, heapSizeLimitMiB * WAKE_HEAP_HEADROOM_RATIO)
     return (id: string, size = 0) => {
       if (budget === 0 || estimateWakeHeapExpansionBytes(size) < limit * MIB / 2) return undefined
-      const known = counted.get(id), grown = size / (known?.size || Infinity)
-      // One that is being counted is waited for.
-      if (known === undefined || (known.bytes !== undefined && (grown < 1 || grown >= 1.25))) sessionLogHeapBytes(id)
+      const last = counted.get(id), known = last?.bytes === undefined ? last?.before : last, grown = size / (known?.size || Infinity)
+      // One that is being counted is waited for; until then the count before it stands.
+      if (last === undefined || (last.bytes !== undefined && (grown < 1 || grown >= 1.25))) sessionLogHeapBytes(id)
       // A log that is smaller than it was is another one: the session was made empty in place.
       return known?.bytes === undefined || grown < 1 ? undefined : { takes: Math.round(known.bytes * grown / MIB), limit: Math.round(limit) }
     }
@@ -2181,6 +2184,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     return found
   }
   /** The owner's list has the sessions that joined. Of the others it says how many there are, and which of them have a goal that is not finished: a loaded one is asked, of any other the host's own list says it, read again in the background once a minute. Nothing is loaded for it, and nobody waits. */
+  const clicks: OwnerClicks = []
   const outside = (): OutsideSessions => {
     if (Date.now() - storedAskedAt >= 60_000 && ctx.get('sessionController') !== undefined) void readStored().catch(() => { /* asked again after a minute */ })
     const isArchived = archivedSessionFilter()
@@ -5645,7 +5649,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     }
     let machine: Machine | undefined
     unattended(logger, 'a2a: which machine this is', async () => { machine = await thisMachine() })
-    armedRelease = registerUserSessionFaces(webServer, { ctx, machineReports: new MachineReports(join(home, 'a2a', 'machine-reports.json')), machine: () => machine, transcriptCache, queue: waiting, resets, awaken: woken, wake: wakeForHandover, wakes, memberAccept: { get: memberAcceptState, set: (id, accepting) => { memberAccept.set(id, accepting); for (const team of superagentTeams?.all() ?? []) team.pass() } }, releasePath: join(home, 'a2a', 'user-releases.json'), ownerDelegates, warn: message => logger.warn(message), controlRoute, readJsonBody, liveSessions: ownerFaceSeats, joinedSessions: ownerFaceJoined, archived: id => archivedSessionFilter()?.(id) === true, sessionLogRoots, scanSessionLogList, nameOf: agent => nodeMetadataOf(agent as Agent).name, teamOf: agent => sessionTeamOf(agent as Agent), asleepRow: id => { const asleep = asleepOf(id), saved = storedOf(id); return asleep?.since === undefined && !asleepNow(id) ? undefined : { name: asleep?.name, team: `${config.team}/${id8(id)}`, choice: saved?.old === true ? undefined : saved?.choice, goal: saved?.old === true ? undefined : saved?.goal } }, heardAt: id => heardAt.get(id), asked: id => ownerAsks.of(id), answerAsk: (id, key, answers) => ownerAsks.answer(id, key, answers), folderOf, readStored: async () => { await readStored().catch(() => {}) }, outside, taint: id => markLineage(sessionNodes.get(id), 'relay'), ticketNotice: (id, text) => superagentTeams?.ofSession(id)?.proxyPromptNotice(id, text), prompted: (id, text) => { superagentTeams?.ofSession(id)?.notedProxyPrompt(id, text) }, roleOf: id => superagentTeams?.ofSession(id)?.roleOf(id) ?? (superagentTeams?.all().some(team => team.isObserver(id)) === true ? 'observer' : null) })
+    armedRelease = registerUserSessionFaces(webServer, { ctx, machineReports: new MachineReports(join(home, 'a2a', 'machine-reports.json')), machine: () => machine, transcriptCache, queue: waiting, resets, awaken: woken, wake: wakeForHandover, wakes, memberAccept: { get: memberAcceptState, set: (id, accepting) => { memberAccept.set(id, accepting); for (const team of superagentTeams?.all() ?? []) team.pass() } }, releasePath: join(home, 'a2a', 'user-releases.json'), ownerDelegates, warn: message => logger.warn(message), controlRoute, readJsonBody, liveSessions: ownerFaceSeats, joinedSessions: ownerFaceJoined, archived: id => archivedSessionFilter()?.(id) === true, sessionLogRoots, scanSessionLogList, nameOf: agent => nodeMetadataOf(agent as Agent).name, teamOf: agent => sessionTeamOf(agent as Agent), asleepRow: id => { const asleep = asleepOf(id), saved = storedOf(id); return asleep?.since === undefined && !asleepNow(id) ? undefined : { name: asleep?.name, team: `${config.team}/${id8(id)}`, choice: saved?.old === true ? undefined : saved?.choice, goal: saved?.old === true ? undefined : saved?.goal } }, heardAt: id => heardAt.get(id), asked: id => ownerAsks.of(id), answerAsk: (id, key, answers) => ownerAsks.answer(id, key, answers), folderOf, readStored: async () => { await readStored().catch(() => {}) }, outside, clicks, taint: id => markLineage(sessionNodes.get(id), 'relay'), ticketNotice: (id, text) => superagentTeams?.ofSession(id)?.proxyPromptNotice(id, text), prompted: (id, text) => { superagentTeams?.ofSession(id)?.notedProxyPrompt(id, text) }, roleOf: id => superagentTeams?.ofSession(id)?.roleOf(id) ?? (superagentTeams?.all().some(team => team.isObserver(id)) === true ? 'observer' : null) })
     webBoundHost = peerDoor.report()?.host ?? (webServer as { host?: '127.0.0.1' | '0.0.0.0' }).host
     registerNetDoctorFaces(webServer, {
       ctx, controlRoute, verifyOriginClaim, peerKeyAdmits, keyPrecheck: peerKeyPrecheck, peerConfigured: configuredSeedCaller,
@@ -5688,7 +5692,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     })
     const pairNet = networkDeps(home, config as unknown as Record<string, unknown>)
     registerPairFaces(webServer, {
-      ctx, controlRoute, nodePrivateKey,
+      ctx, clicks, controlRoute, nodePrivateKey,
       ownTeam: () => config.team,
       ownCardUrl: () => ownCardUrl,
       currentNetwork: pairNet.networkRead,
@@ -5883,7 +5887,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       linkRequester: (canvas: string, handle: string, home: unknown) => linkRootRequester({ store: canvasStore, deposited: h => cliDeposits.directoryRows().some(row => row.team === h), pinHome: cliHomeForAdd }, canvas, handle, home),
     })
   })
-  whenWebServerSettled(webServer => registerOwnerDelegateFaces(webServer, { ctx, controlRoute, readJsonBody, ownerDelegatesPath: join(home, 'a2a', 'owner-delegates.json') }))
+  whenWebServerSettled(webServer => registerOwnerDelegateFaces(webServer, { ctx, clicks, controlRoute, readJsonBody, ownerDelegatesPath: join(home, 'a2a', 'owner-delegates.json') }))
   whenWebServerSettled(webServer=>registerRequestRecoveryFace(webServer,{ctx,controlRoute,readJsonBody,recovery:requestRecovery}))
   { const root = ownPackageRoot(fileURLToPath(import.meta.url)); if (root !== undefined) { const ops = new NodeOps({ root, dir: join(home, 'a2a', 'node-ops'), hostPackageDrift: readHostPackageDrift, sessionLogHealth: readSessionLogHealthReading, orphanSubprocess: readOrphanSubprocess }); whenWebServerSettled(webServer => registerNodeOpsFace(webServer, { ctx, controlRoute, readJsonBody, ops })) } }
   whenWebServerSettled(webServer=>registerReceiptCapacityFace(webServer,{ctx,controlRoute,readJsonBody:readJsonBody as never,ledger:taskLedger,logger}))

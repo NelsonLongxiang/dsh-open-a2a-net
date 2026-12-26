@@ -34,6 +34,7 @@ import { hostModels } from '../user-session-model.ts'
 import { browserOwnerProof, deliverableScoreProof, keepControlRefusal, needsBrowserOwnerAlone, needsTeamDelegateProof, touchesRules } from '../superagent/host/owner-proof.ts'
 import { OWNER_DELEGATE_AUDIT_LIMIT_MAX, OWNER_DELEGATE_HEADER, issueOwnerDelegate, parseOwnerDelegates, readOwnerDelegateAudit, revokeOwnerDelegate } from '../superagent/host/owner-delegate.ts'
 import { OwnerPairings } from '../superagent/host/owner-pairing.ts'
+import { clickLink, EVERYTHING, type OwnerClicks } from '../owner-clicks.ts'
 import { scopeRefusal, validOwnerScope, type OwnerAction } from '../superagent/host/owner-delegate-scope.ts'
 import type { OwnerProxy } from '../superagent/host/note-author.ts'
 import { randomBytes, randomUUID } from 'node:crypto'
@@ -1199,7 +1200,7 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
  * @param webServer - the host's web server.
  * @param d - the context, the control-route guard, the body reader and the delegate store.
  */
-export function registerOwnerDelegateFaces(webServer: WebServer, d: Pick<SuperagentFaceDeps, 'ctx' | 'controlRoute' | 'readJsonBody'> & { readonly ownerDelegatesPath: string; readonly ownerDelegatesAuditPath?: string }): void {
+export function registerOwnerDelegateFaces(webServer: WebServer, d: Pick<SuperagentFaceDeps, 'ctx' | 'controlRoute' | 'readJsonBody'> & { readonly ownerDelegatesPath: string; readonly ownerDelegatesAuditPath?: string; readonly clicks?: OwnerClicks }): void {
   const { ctx, controlRoute, readJsonBody } = d
   const delegatesPath = d.ownerDelegatesPath
   const auditPath = d.ownerDelegatesAuditPath ?? join(dirname(delegatesPath), 'owner-delegates-audit.jsonl')
@@ -1212,6 +1213,8 @@ export function registerOwnerDelegateFaces(webServer: WebServer, d: Pick<Superag
     // issued when the terminal holding the pairing's secret collects it, its token answered once, so a pairing allowed but
     // never collected (it expired, or the node restarted) leaves no credential behind.
     const pairings = new OwnerPairings()
+    d.clicks?.push(() => pairings.list().filter(row => row.state === 'waiting').map(({ id, name, code, scope = [EVERYTHING], days, at, expiresAt }) =>
+      ({ id, kind: 'terminal', name, code, scope, days, since: Date.parse(at), until: Date.parse(expiresAt), link: clickLink(id) })))
     const issueFor = (name: string, days: number, scope?: readonly OwnerAction[]) => {
       const out = issueOwnerDelegate(delegatesPath, name, days, { read, write, random: () => ({ token: `dshod_${randomBytes(32).toString('base64url')}`, id: randomUUID() }), now: () => new Date() }, scope)
       return { token: out.token, id: out.record.id, scope: out.record.scope }
@@ -1219,6 +1222,8 @@ export function registerOwnerDelegateFaces(webServer: WebServer, d: Pick<Superag
     const sweepPairings = (): void => { pairings.sweep() }
     /** A standalone node has no browser login: nobody could allow a pairing there. */
     const hasLogin = (): boolean => { try { return ctx.get('connection') !== undefined } catch { return true } }
+    /** The host's word on who is signed in; without it nobody is the owner. */
+    const connectionNow = (): unknown => { try { return ctx.get('connection') } catch { return undefined } }
     ctx.effect(() => registerFace(webServer, {
       kind: 'exact',
       path: '/__dsh_a2a/owner-delegates',
@@ -1241,16 +1246,16 @@ export function registerOwnerDelegateFaces(webServer: WebServer, d: Pick<Superag
           send(200, {
             delegates: (text === undefined ? [] : parseOwnerDelegates(text)).map(({ sha256: _sha, ...row }) => row),
             pairings: pairings.list(),
+            // Whether whoever looks may press 「允许」: the page has them sign in first where not.
+            owner: browserOwnerProof(connectionNow(), req, { delegate: false, probe: true }).ok,
             ...(wantAudit ? { audit: readOwnerDelegateAudit(auditPath, { ...(delegateId !== undefined ? { delegateId } : {}), ...(limit !== undefined ? { limit } : {}) }) } : {}),
           })
           return
         }
         readJsonBody(req, res, (body) => {
           const fields = body as { action?: unknown; name?: unknown; days?: unknown; id?: unknown; scope?: unknown }
-          let connection: unknown
-          try { connection = ctx.get('connection') } catch { /* refused below */ }
           // Issuing needs the real browser owner; a delegate may revoke (itself or another), never issue.
-          const proof = browserOwnerProof(connection, req, { delegate: fields.action === 'revoke' })
+          const proof = browserOwnerProof(connectionNow(), req, { delegate: fields.action === 'revoke' })
           if (!proof.ok) { send(proof.status, proof); return }
           if (fields.action === 'issue') {
             const name = typeof fields.name === 'string' ? fields.name.trim() : ''
