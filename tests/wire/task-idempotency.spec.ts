@@ -749,6 +749,7 @@ describe('inbound ledger birth + unconditional nudge (F2 defect card)', () => {
   it.each([
     ['is gone by then hears nothing', 'gone', []],
     ['somebody stopped hears nothing', 'stopped', []],
+    ['is archived by then hears nothing', 'archived', []],
     ['takes nothing any more is a line in the log', 'closed', [expect.stringMatching(/^a2a: the async nudge for left-task failed: Error: this session is closed\n +at /)]],
   ])('a nudge for a session that %s', async (_what, how, told) => {
     const { ctx, port, registry, dispose } = await mount({ asyncNudgeDelayMs: 60 })
@@ -767,6 +768,7 @@ describe('inbound ledger birth + unconditional nudge (F2 defect card)', () => {
       agent.steer = vi.fn(() => { throw new Error('this session is closed') })
       if (how === 'stopped') (registry.agent as unknown as { session: { events: unknown[] } }).session.events.push({ type: 'turn/end', data: { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } } })
       if (how === 'gone') registry.agent = undefined
+      if (how === 'archived') ctx.provide('workspaceRegistry', { archivedSessionIds: ['agent-1'] } as never)
       await new Promise(resolve => setTimeout(resolve, 250))
       expect(agent.steer).toHaveBeenCalledTimes(how === 'closed' ? 1 : 0)
       expect(lines.filter(line => line.includes('nudge'))).toEqual(told)

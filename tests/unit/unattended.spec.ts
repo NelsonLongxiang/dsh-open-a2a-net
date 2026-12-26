@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { format } from 'node:util'
 import { describe, expect, it, vi } from 'vitest'
+import { BLUEPRINT_APPROVE } from '../../src/superagent/host/blueprint-card.ts'
 import { SuperagentHost } from '../../src/superagent/host/index.ts'
 import { routeItem } from '../../src/superagent/host/tools.ts'
 import { unattended } from '../../src/unattended.ts'
@@ -32,16 +33,17 @@ const ROUTER = 'session-r', MEMBER = 'session-m', KEY = 'team-key'
 /** A team of a router and a member, itself serving another host's team; `ring` is every timer of it going off once. */
 function team() {
   const lines: string[] = [], timers: Array<() => void> = []
+  const blueprintCards = { claim: () => ({ ok: true, entry: { hash: 'ab'.repeat(32) } }), run: async () => {}, release: () => {}, declined: () => {} }
   const h = new SuperagentHost({
     canvasTeam: (name: string) => name === 'team' ? { local: [ROUTER, MEMBER], remote: [] } : undefined,
     home: mkdtempSync(join(tmpdir(), 'sa-unattended-')), logger: { info: () => {}, warn: (text: string, ...args: unknown[]) => { lines.push(format(text, ...args)) } },
     deliverToSession: () => true, sessionLoaded: () => true, bootSettled: () => true, memberTurn: () => ({ quiet: true, text: '' }), sessionName: (id: string) => id,
     interval: (fn: () => void) => { timers.push(fn); return () => {} },
-    localSessionOf: () => MEMBER, workspaceOf: () => mkdtempSync(join(tmpdir(), 'sa-unattended-ws-')), runPrepare: async () => ({ ok: true, output: '' }),
+    blueprintCards, localSessionOf: () => MEMBER, workspaceOf: () => mkdtempSync(join(tmpdir(), 'sa-unattended-ws-')), runPrepare: async () => ({ ok: true, output: '' }),
   } as never)
   expect(h.saveSettings({ canvas: 'team', router: ROUTER, prepare: { command: 'p', timeoutMinutes: 1 } }, () => true)).toMatchObject({ ok: true })
   h.start()
-  return { h, lines, ring: () => { for (const timer of timers) timer() } }
+  return { h, lines, blueprintCards, ring: () => { for (const timer of timers) timer() } }
 }
 type Team = ReturnType<typeof team>
 
@@ -61,6 +63,10 @@ describe('a team goes on when something it does by itself fails, and its log say
     ['sending what waited', t => [t.h, 'flushCandidates'], t => { t.h.resumeHeld() }],
     ['preparing ticket \\S+', t => [t.h.executor, 'prepareThenAssign'], work],
     ['the delivery for ticket tk-1', t => [t.h.executor, 'hasPendingReconcile'], t => { t.h.executor.deliver({ id: 'tk-1' } as never, { id: 'as-1' } as never) }],
+    ['the blueprint of card \\S+', t => [t.blueprintCards, 'run'], t => {
+      const card = t.h.proposeBlueprintCard('bp-1111', 'run it?', 'it adds a member')!
+      expect(t.h.decide(card, 'choose', BLUEPRINT_APPROVE, undefined, undefined, true)).toEqual({ ok: true, approved: true, claimed: true })
+    }],
     ['the team report', t => [(t.h as any).roster, 'tick'], t => { t.ring() }],
     ['reading what a member may write to', t => [t.h, 'refreshPeerGrants'], async t => { serves(t); expect(await t.h.peerMemberDelivery('peer-channel-refresh', 'far/0a1b2c3d', KEY, 'far/canvas/team', {})).toEqual({ ok: true }) }],
   ])('%s', async (what, place, begin) => {
@@ -76,6 +82,19 @@ describe('a team goes on when something it does by itself fails, and its log say
       t.h.pass()
       await new Promise(done => { setImmediate(done) })
       expect(t.lines.slice(length)).toEqual([])
+    } finally { await t.h.stop() }
+  })
+
+  it('a question that cannot be passed on to the person does not hold up the next one', async () => {
+    const t = team()
+    try {
+      work(t)
+      const ticketId = t.h.store.tickets.list()[0]!.id
+      vi.spyOn((t.h as any).questionGate, 'tick').mockReturnValueOnce([{ ticketId, why: 'silent' }, { ticketId, why: 'still-waiting' }])
+      const passedOn = vi.spyOn(t.h as any, 'relayReport').mockImplementationOnce(() => { throw new Error('this session is closed') })
+      t.ring()
+      expect(passedOn.mock.calls.map(call => call[2])).toEqual([expect.stringContaining('一小时内没有处理'), expect.stringContaining('仍在等')])
+      await vi.waitFor(() => { expect(t.lines).toEqual([expect.stringMatching(new RegExp(`^superagent: passing on the question of ticket ${ticketId} failed: Error: this session is closed\\n +at `))]) })
     } finally { await t.h.stop() }
   })
 })

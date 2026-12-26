@@ -62,6 +62,7 @@ import type { RelayResultCounts } from './relay-result.ts'
 import { queuedFor } from '../queue-guard.ts'
 import { harnessOf } from '../harness.ts'
 import { registerFace } from './route-policy.ts'
+import { unattended } from '../unattended.ts'
 
 /** Remote-team rows cached for the state face (see refreshRemoteRows). */
 export type RemoteRowsCache = { at: number; rows: { memberRef?: string; team: string; name: string; origin?: string; via?: string; workspace?: string; harness?: string; legacy?: boolean; unreachable?: boolean; teams?: readonly string[] }[] } | undefined
@@ -1021,7 +1022,7 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
             // card, but never gate the reply on it (two serial card fetches can
             // hang the workbench ~30s past a landed op; the owner's own
             // canvas-changed ping is the freshness backstop). PR#96 review P2-1.
-            if (out.ok === true) void refreshPeerCard(d, peerUrl)
+            if (out.ok === true) unattended(logger, `a2a: reading the card of ${peerUrl} again`, () => refreshPeerCard(d, peerUrl))
             send(JSON.stringify(out))
           } catch {
             // A non-JSON reply is a peer WITHOUT the canvas-op face (a

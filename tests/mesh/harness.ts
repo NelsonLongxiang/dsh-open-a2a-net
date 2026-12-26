@@ -430,7 +430,6 @@ export async function bootNode(options: MeshNodeOptions): Promise<MeshNode> {
   }
 }
 
-/** POST one JSON body to a node's route. */
 /** What the plugin warns of in its host's log from here on, a text each. */
 export function warned(ctx: Context): string[] {
   const texts: string[] = []
@@ -438,6 +437,7 @@ export function warned(ctx: Context): string[] {
   return texts
 }
 
+/** POST one JSON body to a node's route. */
 export const postJson = (url: string, path: string, body: unknown): Promise<Response> =>
   globalThis.fetch(`${url}${path}`, { method: 'POST', body: JSON.stringify(body) })
 

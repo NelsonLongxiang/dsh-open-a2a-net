@@ -38,7 +38,6 @@ export function resolveCallerLabel(input: {
 import { encodePublicKey, signCard, verifyCard, type CardCore } from './card.ts'
 import { CanvasStore, canvasNameReserved, isRemoteMemberRef, legacyBareMember } from './canvas-store.ts'
 import { childRegistration, linkRootRequester } from './canvas-root.ts'
-import { inactiveContextError } from './context-live.ts'
 import { splitQualifiedMember, memberProvenance, qualifiedSessionMember, pinnedCallerDeclares } from './canvas-member.ts'
 import { LayoutStore } from './layout-store.ts'
 import { peerLinkDisplay } from './peer-link-display.ts'
@@ -793,14 +792,10 @@ export function apply(ctx: Context, bootConfig: Config): void {
     }
     const settled = ctx.get('loader')?.await()
     if (settled === undefined) read()
+    // What fails this late is told to the log, and the rest goes on. An activation that is over by then sets nothing up: the plugin
+    // was unloaded, or a service it injects came back and it began anew on the same fiber, which waits for the tree by itself.
     else void settled.then(() => {
-      if (ctx.fiber.uid === null) return
-      try { read() } catch (error) {
-        // The plugin's fiber went inactive while this waited (a reload swapped a service it injects): a late read must not
-        // take the host down. The fiber's next activation runs the plugin again and redoes this work.
-        if (!inactiveContextError(error)) throw error
-        logger.warn('a2a: the plugin context went inactive before the web server settled; skipped (the next activation redoes it)')
-      }
+      if (!wakeCoordinator.disposed) unattended(logger, 'a2a: what waited for the web server', read)
     }, () => {
       // A failed boot never mounts the web server row; the absent path stays
       // silent so a dying tree logs its own failure once.
@@ -2687,7 +2682,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
       const settled = ctx.get('loader')?.await()
       if (settled === undefined) prune()
       else void settled.then(() => {
-        if (ctx.fiber.uid !== null) prune()
+        if (!wakeCoordinator.disposed) unattended(logger, 'a2a: the look for archived sessions', prune)
       }, () => { /* The dying tree logs its own failure once. */ })
     }
 
@@ -3044,7 +3039,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
       // Re-sign at TTL/4: four publication opportunities per validity window
       // tolerate three lost refreshes (GNUnet zonemaster cadence).
       const refresh = ctx.timer.interval(() => {
-        currentCard = signCard(cardCore(), privateKey)
+        unattended(logger, 'a2a: signing the card again', () => { currentCard = signCard(cardCore(), privateKey) })
       }, Math.max(1, Math.floor(config.cardTtlMs / 4)))
       ctx.effect(() => registerFace(webServer, {
         kind: 'exact',
@@ -3342,7 +3337,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
       const text = JSON.stringify(body)
       const reply = await peerFetch(target, { method: 'POST', headers: { 'Content-Type': 'application/json', ...originClaimHeaders({ url: target, method: 'POST', body: text }) }, body: text, signal: AbortSignal.timeout(15_000) })
       if (!reply.ok) { void reply.body?.cancel().catch(() => {}); return { ok: false, status: reply.status, error: `HTTP ${String(reply.status)}` } }
-      try { const out: unknown = JSON.parse(await reply.text()); return out !== null && typeof out === 'object' ? out as Record<string, unknown> : { ok: false, error: 'not a JSON object' } } catch { return { ok: false, error: 'not JSON' } }
+      try { const out: unknown = JSON.parse(await reply.text()); return out !== null && typeof out === 'object' && !Array.isArray(out) ? out as Record<string, unknown> : { ok: false, error: 'not a JSON object' } } catch { return { ok: false, error: 'not JSON' } }
     },
     handleOf: id => `${config.team}/${id8(id)}`,
     localSessionOf: handle => localSessionOfHandle(handle),
@@ -4125,9 +4120,9 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       }
       nudgeBudget.delete(key)
       // Re-resolve rather than reusing the delivered agent: it may be gone
-      // since, and takes nothing more then. A session that is not loaded any
-      // longer is not nudged: its row stays owed, and the reminders wake it.
-      const fresh = resolveAgentForTeam(team) ?? ctx.get('agents')?.get(agent.id)
+      // since, or archived, and takes nothing more then. Such a session is not
+      // nudged: its row stays owed, and the reminders see to it.
+      const fresh = resolveAgentForTeam(team) ?? reminderAgents().find(live => live.id === agent.id)
       if (fresh === undefined) return
       logger.info(`a2a: async nudge re-waking ${team} (task ${taskId}, ref ${nudgeRef(taskId)}, delivered but not consumed)`)
       idleReminders.noteNudge(String(fresh.id))

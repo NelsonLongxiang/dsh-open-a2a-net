@@ -47,6 +47,7 @@ import type {RecoveryBinding,RecoveryClaim} from '../request-recovery.ts'
 import { WIRE_ERROR_PAYLOAD_TOO_LARGE, withinRouteBodyCap } from '../transport-caps.ts'
 import { WakeBlockedError, wakeRefusalText } from '../wake-guard.ts'
 import { attended, registerFace } from './route-policy.ts'
+import { thrown } from '../unattended.ts'
 import { shortSessionId } from '../session-short-id.ts'
 
 /**
@@ -1622,11 +1623,11 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
           })
           })().catch(error => {
             // EventEmitter ignores promises returned from body-end callbacks. Own this boundary.
-            logger.warn('a2a: direct request callback failed: %s', String(error))
+            logger.warn('a2a: direct request callback failed: %s', thrown(error))
             if (!res.headersSent) {
               res.writeHead(500, { 'Content-Type': 'application/json' })
               res.end(JSON.stringify({ error: 'direct request failed before confirmation', code: -32000, task_status: 'TASK_STATE_FAILED', acceptance: 'unknown' }))
-            } else if (!res.writableEnded) res.end()
+            } else if (!res.writableEnded) res.destroy() // An answer broken off is not to look like a whole one.
           })
         })
       },

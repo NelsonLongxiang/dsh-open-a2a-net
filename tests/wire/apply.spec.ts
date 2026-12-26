@@ -9,6 +9,7 @@ import { mkdtempSync, cleanupBeforeTempDirs } from '../temp-dirs.ts'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { generateKeyPairSync, createHash } from 'node:crypto'
 import { mkdirSync, readFileSync, writeFileSync, readdirSync } from 'node:fs'
+import { ServerResponse } from 'node:http'
 import { totalmem } from 'node:os'
 import { getHeapStatistics } from 'node:v8'
 import { join } from 'node:path'
@@ -28,7 +29,7 @@ import { envelopeFor } from './envelope.ts'
 import { resolveDshHome } from '@deepseek-ai/dsh-home-paths'
 import { NodeStore } from '../../src/node-store.ts'
 import { TicketDirRetirer } from '../../src/superagent/host/ticket-dir-retire.ts'
-import { MockGuiConnection, mockGuiLogin, mockSignInOf030 } from '../mesh/harness.ts'
+import { MockGuiConnection, mockGuiLogin, mockSignInOf030, warned } from '../mesh/harness.ts'
 import { browserOwnerProof } from '../../src/superagent/host/owner-proof.ts'
 
 /** Fake agents registry: one recoverable root agent or none. */
@@ -464,6 +465,74 @@ describe('a2a plugin announce (peer discovery)', () => {
     await ctx.fiber.dispose()
   })
 
+  it('goes on when something it does late fails, and its log says what: setting up for the web server, looking for archived sessions, signing its card again', async () => {
+    const ctx = new Context()
+    await ctx.plugin(TimerService)
+    await ctx.plugin(WebServer, { host: '127.0.0.1', port: 0 })
+    await ctx.plugin(SystemPrompt)
+    await ctx.plugin(ToolRuntime)
+    await ctx.plugin(FakeLoaderService)
+    const lines = warned(ctx)
+    const told = async (what: string, why: string): Promise<void> => { await vi.waitFor(() => { expect(lines).toContainEqual(expect.stringMatching(new RegExp(`^a2a: ${what} failed: Error: ${why}\\n +at `))) }) }
+    const archived = vi.fn((): string[] => { throw new Error('no list yet') })
+    apply(ctx, makeConfig({ announce: true, sessionNodes: true, dshHome: tmpHome(), cardTtlMs: 400 }))
+    ctx.provide('workspaceRegistry', Object.defineProperty({}, 'archivedSessionIds', { get: archived }) as never)
+    const web = (ctx as unknown as { webServer: WebServer }).webServer
+    const register = web.register.bind(web), taken = vi.spyOn(WebServer.prototype, 'register').mockImplementation(route => { if (route.path === '/__dsh_a2a/owner-delegates') throw new Error('taken already'); return register(route) })
+    try {
+      ;(ctx.get('loader') as unknown as FakeLoaderService).settle()
+      await told('what waited for the web server', 'taken already')
+      await told('the look for archived sessions', 'no list yet')
+      archived.mockImplementation(() => [])
+      const until = async (): Promise<number> => (await (await globalThis.fetch(`http://127.0.0.1:${String(web.port)}/.well-known/agent-card.json?caller_session=probe`)).json() as { expiresAt: number }).expiresAt
+      const get = ctx.get.bind(ctx), gone = vi.spyOn(ctx, 'get').mockImplementation(((name: string) => { if (name === 'agents') throw new Error('in inactive context'); return get(name as never) }) as never)
+      await told('signing the card again', 'in inactive context')
+      gone.mockRestore()
+      const last = await until()
+      await vi.waitFor(async () => { expect(await until()).toBeGreaterThan(last) })
+    } finally { taken.mockRestore(); await ctx.fiber.dispose() }
+  })
+
+  it('sets nothing up for an activation that was over before the tree settled: the one after it answers', async () => {
+    const ctx = new Context(), timer = ctx.plugin(TimerService)
+    await timer
+    await ctx.plugin(WebServer, { host: '127.0.0.1', port: 0 })
+    await ctx.plugin(SystemPrompt)
+    await ctx.plugin(ToolRuntime)
+    await ctx.plugin(FakeLoaderService)
+    const lines = warned(ctx), home = tmpHome(), begun = vi.fn(), archived = vi.fn((): string[] => { throw new Error('no list yet') })
+    await ctx.plugin({ name: 'a2a', inject: ['tools', 'timer', 'systemPrompt'], apply: (child: Context) => { begun(); apply(child, makeConfig({ announce: true, sessionNodes: true, dshHome: home, agentName: `activation ${String(begun.mock.calls.length)}` })) } })
+    // A service it injects goes and comes back while the tree is not up yet: the plugin runs anew, on the same fiber.
+    await timer.restart()
+    await vi.waitFor(() => { expect(begun).toHaveBeenCalledTimes(2) })
+    lines.length = 0
+    ctx.provide('workspaceRegistry', Object.defineProperty({}, 'archivedSessionIds', { get: archived }) as never)
+    ;(ctx.get('loader') as unknown as FakeLoaderService).settle()
+    await vi.waitFor(() => { expect(lines).not.toEqual([]) })
+    archived.mockImplementation(() => [])
+    const { port } = (ctx as unknown as { webServer: WebServer }).webServer
+    await vi.waitFor(async () => { expect(await (await globalThis.fetch(`http://127.0.0.1:${String(port)}/.well-known/agent-card.json?caller_session=probe`)).json()).toMatchObject({ name: 'activation 2' }) })
+    expect(lines.map(line => line.split('\n')[0])).toEqual(['a2a: the look for archived sessions failed: Error: no list yet'])
+    await ctx.fiber.dispose()
+  })
+
+  it('breaks an answer of /a2a/direct off that failed halfway, instead of ending it like a whole one, and its log says where', async () => {
+    const ctx = new Context()
+    await ctx.plugin(TimerService)
+    await ctx.plugin(WebServer, { host: '127.0.0.1', port: 0 })
+    await ctx.plugin(SystemPrompt)
+    await ctx.plugin(ToolRuntime)
+    const lines = warned(ctx)
+    apply(ctx, makeConfig({ announce: true, sessionNodes: true, dshHome: tmpHome() }))
+    const { port } = (ctx as unknown as { webServer: WebServer }).webServer
+    const broken = vi.spyOn(ServerResponse.prototype, 'end').mockImplementationOnce(function (this: ServerResponse) { this.write('{"ha'); throw new Error('halfway') } as never)
+    try {
+      const asked = globalThis.fetch(`http://127.0.0.1:${String(port)}/a2a/direct`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ team: 'nobody', message: 'x', caller_session: 'c', task_id: 'task-halfway', wait: false }) }).then(res => res.text())
+      await expect(Promise.race([asked, new Promise(resolve => setTimeout(resolve, 2_000))])).rejects.toThrow()
+      expect(lines).toContainEqual(expect.stringMatching(/^a2a: direct request callback failed: Error: halfway\n +at /))
+    } finally { broken.mockRestore(); await ctx.fiber.dispose() }
+  })
+
   it('stays quiet when the loader tree fails to settle', async () => {
     const ctx = new Context()
     await ctx.plugin(TimerService)
@@ -487,12 +556,15 @@ describe('a2a plugin announce (peer discovery)', () => {
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
     await ctx.plugin(FakeLoaderService)
-    const loader = ctx.get('loader') as unknown as FakeLoaderService
-    apply(ctx, makeConfig({ announce: true, dshHome: tmpHome() }))
-    await ctx.fiber.dispose()
+    const loader = ctx.get('loader') as unknown as FakeLoaderService, lines = warned(ctx)
+    const plugin = ctx.plugin({ name: 'a2a', inject: ['tools', 'timer', 'systemPrompt'], apply: (child: Context) => { apply(child, makeConfig({ announce: true, dshHome: tmpHome() })) } })
+    await plugin
+    await plugin.dispose()
     // Settlement after teardown must not resurrect registration on the dead fiber.
     loader.settle()
     await new Promise(resolve => setTimeout(resolve, 0))
+    expect(lines).toEqual([])
+    await ctx.fiber.dispose()
   })
 
   it('warns (not fails) when announce is on but no web server is mounted', async () => {

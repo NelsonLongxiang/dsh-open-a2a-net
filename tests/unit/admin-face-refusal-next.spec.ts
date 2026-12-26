@@ -1,6 +1,7 @@
 // @vitest-environment node
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { format } from 'node:util'
 import { tmpdir } from 'node:os'
 import { describe, expect, it, vi } from 'vitest'
 import { mkdtempSync } from '../temp-dirs.ts'
@@ -155,6 +156,12 @@ describe('#282 S1 admin refusals carry one next step', () => {
   it('fleet-canvas-op: the peer\'s own reply is passed through untouched', async () => {
     expect(await relay().call(fleet, { peer, op: 'remove', name: 'n' })).toEqual({ status: 200, body: { ok: true, removed: false } })
     expect(await relay({ peerFetch: async () => new Response('{"ok":false,"error":"theirs"}', { status: 200 }) }).call(fleet, { peer, op: 'remove', name: 'n' })).toEqual({ status: 200, body: { ok: false, error: 'theirs' } })
+  })
+
+  it('fleet-canvas-op: that the peer\'s card cannot be read again afterwards is a line in the log', async () => {
+    const warned: string[] = [], logger = { warn: (text: string, ...args: unknown[]) => { warned.push(format(text, ...args)) } }
+    expect(await relay({ logger, cachedCardFetch: async () => { throw new Error('no file left') } }).call(fleet, { peer, op: 'remove', name: 'n' })).toEqual({ status: 200, body: { ok: true, removed: false } })
+    await vi.waitFor(() => { expect(warned).toEqual([expect.stringMatching(/^a2a: reading the card of http:\/\/peer\.test again failed: Error: no file left\n +at /)]) })
   })
 
   const canvas = '/__dsh_a2a/canvas'

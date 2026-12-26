@@ -90,7 +90,7 @@ describe('how the last turn of a DSH session broke off', () => {
     for (const [form, from] of forms(numbered(...broke, begins, ends({ kind: 'error', error: { code: 'SERVER' } })))) expect(dshLast(from, 0), form).toEqual({ failed: { code: 'SERVER', at: 1006 } })
     for (const [form, from] of forms(numbered(...broke, begins, ends({ kind: 'completed' })))) expect(dshLast(from, 9), form).toEqual({ said: { text: 'three', at: 1002 } })
     // One that has begun and not ended: a loaded session is at it, one that is not was cut off in the middle, when its log was last written to.
-    for (const [form, from] of forms(numbered(...broke, begins, said('user', 'go on'), answered(called('c1'))))) expect(dshLast(from, 0), form).toEqual(form === 'at hand' ? {} : { failed: { code: 'interrupted', at: 1007, after: 6 } })
+    for (const [form, from] of forms(numbered(...broke, begins, said('user', 'go on'), answered(called('c1')), { type: 'tool/call', data: { callId: 'c1', name: 'count', arguments: '{}' } }))) expect(dshLast(from, 0), form).toEqual(form === 'at hand' ? {} : { failed: { code: 'interrupted', at: 1008, after: 6 } })
   })
 
   it.each(['step/start', 'tool/call', 'tool/ptc-dispatch-start', 'tool/ptc-dispatch'])('is seen of one that never ended by what stands only within a turn, however long ago that began: %s', sign => {
