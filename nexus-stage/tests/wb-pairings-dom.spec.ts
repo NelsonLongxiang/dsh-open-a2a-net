@@ -2,7 +2,7 @@
 /** #933: who may act for the owner here: a pairing waits only as long as the host says so; text stays text; what is pressed goes to the host. */
 import { readFileSync } from 'node:fs'
 import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
-import { createPairingsBanner, MAY, pairingOf } from '../src/wb-pairings.ts'
+import { createPairingsBanner, MAY, pairingLink, pairingOf } from '../src/wb-pairings.ts'
 
 const XSS = '<img src=x onerror="window.__pwned=1">'
 const flush = async (): Promise<void> => { for (let i = 0; i < 10; i++) await Promise.resolve() }
@@ -64,6 +64,78 @@ describe('#933 pairing banner', () => {
   })
 })
 
+describe('the pairing an address leads to', () => {
+  const GONE = '没有这个配对请求了：已经点过，或者过了 10 分钟。还要的话，在那边重新发起一次。'
+  const other = row({ id: 'pair-2', code: 'JKLM-NPQR', name: 'reporter' })
+  /** The page, with whether the host takes the browser for its owner; `answers` is false while the host does not. */
+  function page(rows: unknown[], owner?: boolean) {
+    const host = { rows, owner, answers: true }, signIn = vi.fn()
+    const banner = createPairingsBanner({ list: async () => { if (!host.answers) throw new Error('503'); return { delegates: [], pairings: host.rows, ...(host.owner === undefined ? {} : { owner: host.owner }) } }, act: vi.fn(), signIn })
+    document.body.replaceChildren(banner.root)
+    const at = () => document.activeElement?.textContent ?? ''
+    return { host, banner, signIn, at, login: () => banner.root.querySelector<HTMLElement>('.wb-sa-pairing-actions:not(.wb-sa-pairing *)')! }
+  }
+
+  it('is taken from the address, whether or not a login has just sent the browser here', () => {
+    expect([pairingLink('?pairing=pair-1'), pairingLink('?tab=team&pairing=pair_0123456789abcdef&back=1')]).toEqual([{ id: 'pair-1', back: false }, { id: 'pair_0123456789abcdef', back: true }])
+    for (const none of ['', '?pairing=', '?pairing=a%2Fb', `?pairing=${'a'.repeat(65)}`, '?back=1', '?card=pair-1']) expect(pairingLink(none), none).toBeUndefined()
+  })
+  it('is brought into sight and marked, with the focus on it and not on 「允许」, once', async () => {
+    const seen: Array<string | undefined> = []
+    HTMLElement.prototype.scrollIntoView = function (this: HTMLElement) { seen.push(this.dataset.row) }
+    onTestFinished(() => { delete (HTMLElement.prototype as { scrollIntoView?: unknown }).scrollIntoView })
+    const { banner, at } = page([row(), other])
+    banner.focus('pair-2'); await flush()
+    const marked = () => Array.from(banner.root.querySelectorAll<HTMLElement>('.is-led-to')).map(each => each.dataset.row)
+    expect([marked(), seen, document.activeElement?.tagName]).toEqual([['pair-2'], ['pair-2'], 'DIV']); expect(at()).toContain('JKLM-NPQR')
+    button(banner.root, '拒绝').focus()
+    await banner.refresh(); await flush()
+    expect([marked(), seen, at()]).toEqual([['pair-2'], ['pair-2'], '拒绝'])
+  })
+  it('is not called gone by a read that began before', async () => {
+    const answers: Array<(rows: unknown[]) => void> = []
+    const banner = createPairingsBanner({ list: () => new Promise(resolve => { answers.push(rows => { resolve({ delegates: [], pairings: rows }) }) }), act: vi.fn(), signIn: vi.fn() })
+    document.body.replaceChildren(banner.root)
+    void banner.refresh(); banner.focus('pair-1')
+    answers[0]!([other]); await flush()
+    expect(banner.root.textContent).not.toContain(GONE)
+    answers[1]!([row(), other]); await flush()
+    expect(document.activeElement).toBe(banner.root.querySelector('.is-led-to')); expect(document.activeElement!.textContent).toContain('ABCD-EFGH')
+    expect(banner.root.textContent).not.toContain(GONE)
+  })
+  it('keeps the focus on itself, not on 「允许」, when its row is made anew', async () => {
+    const { host, banner } = page([row(), other])
+    banner.focus('pair-2'); await flush()
+    const was = document.activeElement
+    host.rows = [row(), { ...other, name: 'reporter two' }]
+    await banner.refresh(); await flush()
+    expect(document.activeElement).not.toBe(was); expect(document.activeElement).toBe(banner.root.querySelector('.is-led-to')); expect(document.activeElement!.textContent).toContain('reporter two')
+  })
+  it('says so when it does not wait any more, and waits itself for a host that does not answer', async () => {
+    const { host, banner, at } = page([other])
+    host.answers = false
+    banner.focus('pair-1'); await flush()
+    expect(banner.root.textContent).not.toContain(GONE)
+    host.answers = true
+    await banner.refresh(); await flush()
+    expect(at()).toBe(GONE); expect(button(banner.root, '允许')).toBeDefined()
+  })
+  it('a browser that is not signed in is told before a press, and sent to the login and back to that row', async () => {
+    const { host, banner, signIn, login } = page([row(), other], false)
+    await banner.refresh(); await flush()
+    expect(login().hidden).toBe(false); expect(login().textContent).toContain('这个浏览器还没登录这台节点，登录后才能点「允许」。')
+    button(banner.root, '去登录').click()
+    banner.focus('pair-2'); await flush()
+    button(banner.root, '去登录').click()
+    expect(signIn.mock.calls).toEqual([['pair-1'], ['pair-2']])
+    for (const [owner, rows] of [[true, [row()]], [undefined, [row()]], [false, []]] as const) {
+      host.owner = owner; host.rows = [...rows]
+      await banner.refresh(); await flush()
+      expect(login().hidden, String(owner)).toBe(true)
+    }
+  })
+})
+
 describe('what a program may do, and taking that back', () => {
   beforeEach(() => { vi.setSystemTime(new Date(2026, 11, 25, 12)); return () => { vi.useRealTimers() } })
   const given = (id: string, over: Record<string, unknown> = {}) => ({ id: `${id}-0000-4000-8000-000000000000`, name: `program ${id}`, createdAt: new Date(2026, 11, 1, 9).toISOString(), expiresAt: new Date(2027, 0, 9, 9).toISOString(), revokedAt: null, scope: ['session.list'], ...over })
@@ -80,14 +152,14 @@ describe('what a program may do, and taking that back', () => {
   }
 
   it('shows only what there is: nothing, a pairing, what came of it, those that were allowed', async () => {
-    const h = beside([]), [head, hint, , allowed] = Array.from(h.banner.root.children) as HTMLElement[]
+    const h = beside([]), [head, hint, , , allowed] = Array.from(h.banner.root.children) as HTMLElement[]
     const shown = async (): Promise<unknown[]> => { await h.banner.refresh(); return [h.banner.waiting(), ...[h.banner.root, head!, hint!, allowed!].map(part => !part.hidden)] }
     expect(await shown()).toEqual([0, false, false, false, false])
     // Allowed by now, and not collected yet: the owner is asked nothing.
     h.host.pairings = [row({ state: 'approved' })]; expect(await shown()).toEqual([0, false, false, false, false])
     h.host.pairings = [row()]; expect(await shown()).toEqual([1, true, true, true, false])
     h.press('pair-1', '拒绝'); h.host.pairings = []; await flush(); await flush(); expect(await shown()).toEqual([0, true, true, true, false]); expect(h.at('pair-1').textContent).toBe(`已拒绝${WHICH}。`)
-    const other = beside([given('aaaa1111')]); await other.banner.refresh(); expect(Array.from(other.banner.root.children, part => (part as HTMLElement).hidden)).toEqual([true, true, false, false]); expect(other.banner.root.hidden).toBe(false)
+    const other = beside([given('aaaa1111')]); await other.banner.refresh(); expect(Array.from(other.banner.root.children, part => (part as HTMLElement).hidden)).toEqual([true, true, true, false, false]); expect(other.banner.root.hidden).toBe(false)
   })
 
   it('reads once for all who ask at the same time', async () => {

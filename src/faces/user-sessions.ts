@@ -27,6 +27,7 @@ import { atWork, listUserSessions, newOwnerAuditRequestId, sessionGoalFrom, stan
 import type { Answered } from '../owner-asks.ts'
 import { answerOwnerAsk } from '../user-session-answer.ts'
 import { askOwnHost } from '../own-request.ts'
+import type { OwnerClicks } from '../owner-clicks.ts'
 import { sessionTemplates } from '../session-templates.ts'
 import { registerFace } from './route-policy.ts'
 import { readMachineReport, REPORT_BODY_MAX_BYTES, REPORTED_ID_SHAPE, reporterOf, SAID_MAX, type MachineReports, type OwnerMatter } from '../machine-reports.ts'
@@ -67,6 +68,8 @@ export interface UserSessionFaceDeps {
   readonly readStored?: () => Promise<void>
   /** The sessions of this host that have not joined: how many there are, and those whose goal is not finished. */
   readonly outside?: () => OutsideSessions
+  /** What waits on this host for a press of its owner. */
+  readonly clicks?: OwnerClicks
   readonly roleOf: (id: string) => SeatRole
   readonly memberAccept?: { get(id: string): boolean | undefined; set(id: string, accepting: boolean): void }
   /** Mark a live session as holding text from beyond this host. */
@@ -511,10 +514,10 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
         reads: reporter => asks.reads(reporter),
       }, team === undefined ? {} : { team })
       if (!proof.commit({ action: 'sessions', ...(team !== undefined ? { target: team } : {}) })) { auditRefused(res); return }
-      // What a session said, what it asks of its owner, and which sessions stand outside the network is for whoever may read them. Who may only list sees which have joined and how they stand.
+      // What a session said, what it asks of its owner, which sessions stand outside the network, and what waits for the owner's press is for whoever may read them. Who may only list sees which have joined and how they stand.
       const reads = proof.scope?.includes('session.read') !== false
       const outside = reads && team === undefined ? d.outside?.() : undefined
-      sendJson(res, 200, { ok: true, ...(machine === undefined ? {} : { machine }), count: listed.sessions.length, truncated: listed.truncated, ...(outside !== undefined ? { outside } : {}), sessions: reads ? listed.sessions : listed.sessions.map(({ said, waiting, unanswered, ...row }) => row) })
+      sendJson(res, 200, { ok: true, ...(machine === undefined ? {} : { machine }), count: listed.sessions.length, truncated: listed.truncated, ...(outside !== undefined ? { outside } : {}), ...(reads && team === undefined && d.clicks !== undefined ? { clicks: d.clicks.flatMap(ask => ask()) } : {}), sessions: reads ? listed.sessions : listed.sessions.map(({ said, waiting, unanswered, ...row }) => row) })
     }),
   }), 'a2a: user sessions route')
 

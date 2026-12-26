@@ -1713,7 +1713,7 @@ async function cmdUser() {
     }
     console.error(`[user] pairing with ${homeKey()} as "${name}": code ${String(started.code)}, valid until ${String(started.expiresAt)}.`)
     if (readDelegates().homes[homeKey()]?.token !== undefined) console.error(`[user] this terminal keeps one delegate for a node: the new one takes the place of the one it has for ${homeKey()}. To keep both, stop here and pair with A2A_CLI_HOME set to a folder of its own and --home ${homeKey()}.`)
-    console.error('[user] open that node\'s workbench, its 团队 page or, where there is none, its 主机 page; check the code matches, and allow it there. Waiting…')
+    console.error(`[user] open ${homeKey()}/__dsh_a2a_nexus/?pairing=${started.id} in a browser, check the code matches, and allow it there (an older node does not go to it by itself: it stands on the 团队 page or, where there is none, on the 主机 page). Waiting…`)
     const until = Date.parse(String(started.expiresAt)) + 5000
     while (Date.now() < until) {
       await new Promise(r => setTimeout(r, pollMs))
@@ -2155,6 +2155,7 @@ async function stageUserDecisionFiles(base, target, filePaths, fileRefs) {
   if (sub === 'sessions') {
     printOut(await userCall('GET', `/__dsh_a2a/user/sessions${team !== undefined ? `?team=${encodeURIComponent(team)}` : ''}`), out => {
       console.log(`[user] ${String(out.count)} sessions${out.truncated === true ? ' (list cut)' : ''}`)
+      for (const c of out.clicks ?? []) console.log(`  waits for your press: ${c.kind === 'host' ? 'the host' : 'the program'} "${String(c.name)}"${c.code === undefined ? '' : `, code ${String(c.code)},`} until ${String(new Date(c.until).toJSON())}: ${homeKey()}${String(c.link)}`)
       const waits = s => (s.waiting ?? []).map(m => ` · waits for you: ${String(m.what)}${m.by === undefined ? '' : ` (by ${String(m.by)})`}`).join('')
       for (const s of out.sessions ?? []) console.log(s.machine?.seenAt !== undefined
         ? `  ${String(s.id)}  ${String(s.state)}${s.why === undefined ? '' : ` (${String(s.why)})`}  ${String(s.name)} · ${String(s.machine.name)}${waits(s)}`

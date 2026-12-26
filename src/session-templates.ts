@@ -23,7 +23,7 @@ const HIDDEN = '〔已遮住〕'
 /** A private key, the usual forms of tokens, a login in an address, and what stands behind a word for one of these. */
 const SECRETS: readonly (readonly [looks: RegExp, instead: string])[] = [
   [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|$)/g, HIDDEN],
-  [/\b(?:(?:dshod_|gh[pousr]_|github_pat_|sk-|[rs]k_(?:live|test)_|xox[abprs]-|AIza|glpat-|eyJ)[\w.-]{12,}|A[KS]IA[A-Z\d]{16}|(?:npm|hf)_[A-Za-z\d]{30,})/g, HIDDEN],
+  [/\b(?:(?:dshod_|gh[pousr]_|github_pat_|sk-|[rs]k_(?:live|test)_|xox[abprs]-|AIza|glpat-|eyJ)[\w.-]{12,}|A[KS]IA[A-Z\d]{16}(?![A-Z\d])|(?:npm|hf)_[A-Za-z\d]{30,})/g, HIDDEN],
   [/(:\/\/[^\s/:@]+:)[^\s/@?#]+@/g, `$1${HIDDEN}@`],
   [/((?:password|passwd|secret|(?:api|secret|access|private)[ _-]?key|密码|口令|密钥)["']?\s*(?:[:=：]|是|为)\s*["']?)(?=[!-~]*\d)[\w!@#%^&*+/=.~-]{6,}/gi, `$1${HIDDEN}`],
   // Digits alone behind these words are a count.

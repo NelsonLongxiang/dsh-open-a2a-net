@@ -48,7 +48,7 @@ describe('the prompt templates of a session', () => {
 
   it.each([
     '密码是由属主给的，第 3 条写了怎么要', '密钥：见附件 2', '不要把 token、口令写进日志', 'token：1200000 以内', 'tokens_per_min_2000', 'password=$PASSWORD1', 'Authorization: Bearer <token1>',
-    'password: required', '走 Bearer authentication', 'api_key: ${KEY_1}', '打开 http://127.0.0.1:3080/a@b', 'http://127.0.0.1:3080?mail=ops@example.com', 'http://127.0.0.1:3080#to=ops@example.com', 'npm_config_verify_deps_before_run', 'ASIA-PACIFIC-REGION-2026', 'task-force-coordination-2026', 'basic 2026 plan', 'the secretary: room 1234567',
+    'ASIAPACIFICREGIONCUSTOMERS', 'password: required', '走 Bearer authentication', 'api_key: ${KEY_1}', '打开 http://127.0.0.1:3080/a@b', 'http://127.0.0.1:3080?mail=ops@example.com', 'http://127.0.0.1:3080#to=ops@example.com', 'npm_config_verify_deps_before_run', 'ASIA-PACIFIC-REGION-2026', 'task-force-coordination-2026', 'basic 2026 plan', 'the secretary: room 1234567',
   ])('are whole when they only speak of such things: %s', text => {
     expect(shown(text)).toStrictEqual([text, undefined])
   })

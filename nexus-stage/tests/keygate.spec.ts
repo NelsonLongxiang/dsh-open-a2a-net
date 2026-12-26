@@ -6,7 +6,8 @@
  * control plane, stored in sessionStorage — browser-local) unlocks the
  * session; the header stamp reads storage when the host injected nothing.
  */
-import { describe, expect, it, vi, beforeEach } from 'vitest'
+import { describe, expect, it, onTestFinished, vi, beforeEach } from 'vitest'
+import { backToWorkbench } from '../../src/client/back-to-workbench.ts'
 
 describe('gh#40 key entry', () => {
   beforeEach(() => {
@@ -101,4 +102,73 @@ describe('gh#40 key entry', () => {
       }
     } finally { vi.useRealTimers(); window.__DSH_A2A_KEY__ = undefined }
   }, 15_000)
+
+  describe('an address that leads to what waits for the owner', () => {
+    const ROW = { id: 'pair-1', code: 'ABCD-2345', name: 'laptop', days: 7, expiresAt: '2099-12-30T00:00:00Z', state: 'waiting' }
+    const BACK = '/__dsh_a2a_nexus/?pairing=pair-1&back=1'
+    /** The page at this address, beside a host without a team; `delegates` is what that says of the pairings and of who asks. */
+    async function open(at: string, delegates: () => Response) {
+      vi.resetModules()
+      window.__DSH_A2A_KEY__ = undefined
+      vi.stubGlobal('fetch', vi.fn(async (path: string) => path.endsWith('/owner-delegates') ? delegates() : path.endsWith('/state') ? new Response('{"sessions":[]}') : new Response('{}', { status: path.endsWith('/owner-settings') ? delegates().status : 404 })))
+      document.body.innerHTML = '<div id="app"></div>'
+      const assign = vi.fn(), was = window.location, address = new URL(at, 'http://127.0.0.1:3080'), replace = vi.spyOn(window.history, 'replaceState').mockImplementation(() => {}), reload = vi.fn()
+      replace.mockClear()
+      Object.defineProperty(window, 'location', { value: { ...was, pathname: address.pathname, search: address.search, hash: address.hash, href: address.href, assign, reload }, writable: true, configurable: true })
+      onTestFinished(() => { Object.defineProperty(window, 'location', { value: was, writable: true, configurable: true }); replace.mockRestore() })
+      await import('../src/main.ts')
+      const led = (): string => document.querySelector('.is-led-to')?.textContent ?? ''
+      const addresses = () => replace.mock.calls.map(([, , to]) => to)
+      return { assign, led, cleaned: addresses(), addresses, reload, gate: () => document.querySelector('.nexus-keygate') }
+    }
+    const says = (owner: boolean) => () => new Response(JSON.stringify({ delegates: [], pairings: [ROW], owner }))
+    const refuses = (status: number) => () => new Response('{}', { status })
+
+    it('has a browser that is not signed in do that first, and brings it back to the row, once', async () => {
+      for (const answers of [says(false), refuses(401), refuses(403)]) {
+        const there = await open('/__dsh_a2a_nexus/?keep=1&pairing=pair-1', answers)
+        await vi.waitFor(() => expect(there.assign.mock.calls).toEqual([['/']]))
+        expect([there.cleaned, there.gate()]).toEqual([['/__dsh_a2a_nexus/?keep=1'], null])
+        const go = vi.fn()
+        backToWorkbench(go); backToWorkbench(go)
+        expect(go.mock.calls).toEqual([[BACK]])
+      }
+      const { assign, led, cleaned } = await open(BACK, says(false))
+      await vi.waitFor(() => expect(led()).toContain('ABCD-2345'))
+      expect([assign.mock.calls, cleaned]).toEqual([[], ['/__dsh_a2a_nexus/']])
+      const press = [...document.querySelectorAll('button')].find(button => button.textContent === '去登录')!
+      press.click()
+      expect([assign.mock.calls, JSON.parse(window.sessionStorage.getItem('dsh_a2a_back')!)]).toEqual([[['/']], { id: 'pair-1', until: expect.any(Number) }])
+    }, 15_000)
+
+    it('still leads to the row after the key page', async () => {
+      const { gate, addresses, reload } = await open(BACK, refuses(401))
+      await vi.waitFor(() => expect(gate()).not.toBeNull())
+      expect(addresses()).toEqual(['/__dsh_a2a_nexus/'])
+      vi.mocked(fetch).mockImplementation(async () => new Response('{}'))
+      gate()!.querySelector('input')!.value = 'a-key'; gate()!.querySelector<HTMLButtonElement>('.nexus-keygate-submit')!.click()
+      await vi.waitFor(() => expect(reload).toHaveBeenCalledOnce())
+      expect(addresses().slice(1)).toEqual([`http://127.0.0.1:3080${BACK}`])
+    }, 15_000)
+
+    it('opens at the row for the owner, and for a host that says nothing of who asks', async () => {
+      for (const answers of [says(true), () => new Response(JSON.stringify({ delegates: [], pairings: [ROW] }))]) {
+        const { assign, led } = await open('/__dsh_a2a_nexus/?pairing=pair-1', answers)
+        await vi.waitFor(() => expect(led()).toContain('ABCD-2345'))
+        expect(assign).not.toHaveBeenCalled()
+      }
+    }, 15_000)
+
+    it('stays where the host cannot say who asks, where the browser keeps nothing, and where a login did not help', async () => {
+      const blocked = () => vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('blocked') })
+      for (const [at, answers, set] of [['?pairing=pair-1', refuses(503)], ['?pairing=pair-1', says(false), blocked], ['?pairing=pair-1&back=1', refuses(401)]] as const) {
+        const spy = set?.(), { assign, gate } = await open(`/__dsh_a2a_nexus/${at}`, answers)
+        const asked = () => vi.mocked(fetch).mock.calls.filter(([path]) => String(path).endsWith('/owner-settings')).length
+        await vi.waitFor(() => expect(asked()).toBeGreaterThan(0))
+        await vi.waitFor(() => expect(gate() !== null).toBe(at.endsWith('back=1')))
+        expect(assign).not.toHaveBeenCalled()
+        spy?.mockRestore()
+      }
+    }, 15_000)
+  })
 })

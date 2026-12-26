@@ -409,6 +409,16 @@ describe('user sessions', () => {
   })
 })
 
+describe('user sessions of a host where something waits for its owner', () => {
+  it('prints each with the address that opens it there, before the sessions', async () => {
+    const link = '/__dsh_a2a_nexus/?pairing=', until = Date.UTC(2026, 11, 30)
+    answer.body = { ok: true, count: 0, truncated: false, sessions: [], clicks: [{ id: 'p-1', kind: 'terminal', name: 'laptop', code: 'ABCD-EFGH', scope: ['*'], days: 30, since: 0, until, link: `${link}p-1` }, { id: 'pair_0123456789abcdef', kind: 'host', name: 'other', since: 0, until, link: `${link}pair_0123456789abcdef` }] }
+    const { code, out } = await run('user', 'sessions'), home = /^ {2}waits for your press: the program "laptop", code ABCD-EFGH, until 2026-12-30T00:00:00\.000Z: (http:\/\/\S+)\/__dsh_a2a_nexus\/\?pairing=p-1$/m.exec(out)?.[1]
+    expect(code).toBe(0); expect(home).toBeDefined()
+    expect(out).toContain(`  waits for your press: the host "other" until 2026-12-30T00:00:00.000Z: ${home!}${link}pair_0123456789abcdef\n`)
+  })
+})
+
 describe('user session read', () => {
   it('passes the cursor, the page size and the cut, prints each entry with its index and the way to the older page', async () => {
     answer.body = { ok: true, id: 'session-0123456789abcdef', total: 45, from: 25, to: 45, stale: false, entries: [{ i: 25, role: 'user', text: '问 25' }, { i: 26, role: 'assistant', text: '答 26' }] }

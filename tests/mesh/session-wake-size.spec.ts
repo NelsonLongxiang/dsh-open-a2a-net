@@ -56,8 +56,8 @@ describe('what loading a large session takes, in the owner\'s list', () => {
     let give = (_: number): void => undefined
     const later = () => counted.mockImplementationOnce(() => new Promise(resolve => { give = resolve }))
     later(); log(ASKS, 9_400)
-    // What is known already, while it is counted anew.
-    expect((await wake(ASKS))!.takes).toBeGreaterThan(takes)
+    // What is known already, while it is counted anew, however often somebody looks.
+    for (let looks = 0; looks < 3; looks++) expect((await wake(ASKS))!.takes).toBeGreaterThan(takes)
     await vi.waitFor(() => { expect(counted).toHaveBeenCalledTimes(times + 1) }); give(17 * MIB)
     await vi.waitFor(async () => { expect((await wake(ASKS))!.takes).toBe(17) })
     // Made empty in place: the old figure says nothing of it.
@@ -65,5 +65,20 @@ describe('what loading a large session takes, in the owner\'s list', () => {
     expect(await wake(ASKS)).toBeUndefined()
     await vi.waitFor(() => { expect(counted).toHaveBeenCalledTimes(times + 2) }); give(12 * MIB)
     await vi.waitFor(async () => { expect((await wake(ASKS))!.takes).toBe(12) })
+  })
+
+  it('is still known when the log grows on while it is being counted anew', async () => {
+    const counted = vi.spyOn(counting, 'countLogHeapBytes'), { h, log, wake, said } = await made(7_500), { takes } = await said(HAS)
+    let give = (_: number | undefined): void => undefined
+    counted.mockImplementationOnce(() => new Promise(resolve => { give = resolve })).mockImplementation(() => new Promise(() => undefined))
+    log(HAS, 9_500); expect((await wake(HAS))!.takes).toBeGreaterThan(takes)
+    // It leaves memory, which has it counted once more.
+    log(HAS, 9_600); h.unload()
+    expect((await wake(HAS))!.takes).toBeGreaterThan(takes)
+    // The first count comes to nothing: the later one is waited for all the same.
+    const times = counted.mock.calls.length
+    give(undefined)
+    await vi.waitFor(() => { expect(counted).toHaveBeenCalledTimes(times + 1) })
+    expect((await wake(HAS))!.takes).toBeGreaterThan(takes)
   })
 })

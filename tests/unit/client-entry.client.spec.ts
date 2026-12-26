@@ -3,7 +3,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { A2aControl } from '../../src/client/A2aControl.tsx'
 import { TeamRequestTab } from '../../src/client/TeamRequestTab.tsx'
+import * as back from '../../src/client/back-to-workbench.ts'
 import { apply, inject } from '../../src/client/index.ts'
+
+vi.mock('../../src/client/back-to-workbench.ts', { spy: true })
 
 const SESSION_ID = 'agent-1' as never
 
@@ -39,6 +42,7 @@ describe('browser entry apply()', () => {
   it('registers dictionaries, the sidebar seat, and opens the session a row names in the main view', async () => {
     const f = fakeContext()
     apply(f.ctx as never)
+    expect(back.backToWorkbench).toHaveBeenCalledTimes(1) // a login that began at the workbench ends here
     expect(inject).toEqual(['slots', 'sessions', 'locale'])
     expect(f.localeRegister).toHaveBeenCalledWith('a2aNet', expect.objectContaining({ zh: expect.any(Object), en: expect.any(Object) }))
     await vi.waitFor(() => expect(f.injectSlot).toHaveBeenCalledWith('sidebar.footer.action', expect.any(Function)))
