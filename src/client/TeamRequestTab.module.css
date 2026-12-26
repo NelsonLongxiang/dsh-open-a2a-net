@@ -179,8 +179,9 @@
 
 .cardHead {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 6px 8px;
 }
 
 .level {
@@ -199,6 +200,7 @@
   margin: 0;
   line-height: 1.5;
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .option {

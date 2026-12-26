@@ -60,6 +60,8 @@ export function briefOf(message: string | undefined): string | undefined {
 export const TASK_STALE_TTL_MS = 24 * 60 * 60_000
 /** How long a row its target acknowledged stays owed past its acknowledgement before it dead-letters (7 days). */
 export const TASK_ACKNOWLEDGED_TTL_MS = 7 * 24 * 60 * 60_000
+/** How long a dead-lettered row stays in the owed book, where people and sessions see it, before it goes to the archive (7 days). */
+export const TASK_DEAD_KEEP_MS = 7 * 24 * 60 * 60_000
 
 /**
  * The receipt correlation template now lives in `receipt.ts` (shared codec
@@ -382,7 +384,8 @@ export interface ArchivedRecord {
   /**
    * When a receipt arrived for an explicitly abandoned row ({@link TaskLedger.abandon}).
    * Orphan isolation: the abandonment outcome stays verbatim; the late answer is
-   * recorded as metadata only, never promoted to resolution.
+   * recorded as metadata only, never promoted to resolution. On an evicted row the
+   * answer's own summary and outcome stand beside it.
    */
   readonly lateReceiptAt?: number
   /**
@@ -499,7 +502,7 @@ export interface ReceiptResolvedInfo {
   readonly disposition?: string
   /** One-line outcome summary, when the receipt carried one. */
   readonly summary?: string
-  /** True when the receipt answered a dead-lettered or abandoned row. */
+  /** True when the receipt answered a dead-lettered or abandoned row, or one that had left the book unanswered. */
   readonly late?: boolean
   /** An `acknowledged` receipt, or an `attention` one carrying a question: the row was marked, not settled. */
   readonly acknowledged?: true

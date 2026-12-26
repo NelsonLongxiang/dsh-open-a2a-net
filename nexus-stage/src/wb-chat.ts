@@ -431,12 +431,12 @@ export function createChatDrawer(deps: ChatDrawerDeps): ChatDrawer {
     // 'fire-forget' is a receiptless row expiring — expected bookkeeping,
     // not a failure (task-ledger sweep); only 'unconsumed' is a dead letter.
     if (row.reason === 'fire-forget') return { text: '已过期（免回执）', tone: 'muted', hint: '免回执消息到 24h TTL 归档，属正常记账' }
-    return { text: '死信', tone: 'danger', hint: row.reason !== undefined && row.reason !== 'unspecified' ? `${row.reason}：超过 24h TTL 仍未结算，需在台账清账` : '超过 24h TTL 仍未结算，需在台账清账' }
+    return { text: '死信', tone: 'danger', hint: '过了一天没等到回执；回执来了照样结算，一周后归档' }
   }
 
   function pendingStatus(row: PendingRow, now: number): SentRow['status'] {
     const inbound = row.direction === 'inbound'
-    if (row.receiptExpected === false) return { text: inbound ? '来信 · 无需回执' : '已送达 · 无回执', tone: 'muted', hint: '免回执消息：不等回执，24h 后自动归档' }
+    if (row.receiptExpected === false) return { text: inbound ? '来信 · 无需回执' : '已送达 · 无回执', tone: 'muted', hint: '免回执消息：不等回执，过期后自己归档' }
     // One hour boundary with the 台账 tab (the host's settleable verdict,
     // browser clock only on older hosts). Past it, OUR send is 陈旧 (can be
     // nudged); a peer's delivery is a receipt WE owe — never 陈旧 (#30 P3).
@@ -471,6 +471,9 @@ export function createChatDrawer(deps: ChatDrawerDeps): ChatDrawer {
       // receipts never rewrite it), but the reader should know it came.
       if (row.late === true) return { text: `已${act} · 回执迟到`, tone: 'warn', hint: `${when}；本机${act}之后对方回执才到，结局不改写` }
       return { text: `已${act}`, tone: 'muted', hint: `${when}；本机${act}，未等到回执` }
+    }
+    if (row.endedBy === 'evicted' && row.late !== true) {
+      return row.receiptExpected === false ? { text: '已过期（免回执）', tone: 'muted', hint: '免回执消息，过期后离开了台账' } : { text: '没等到回执', tone: 'muted', hint: '一直没有回执，已离开台账；回执来了会更新这里' }
     }
     if (row.endedBy === 'echo') return { text: '已结算 · 内容回显', tone: 'ok', hint: `${when}；对方回了内容但未带正式回执，按内容回显结算` }
     // An older host without endedBy: 'abandoned' may be ours (abandon or

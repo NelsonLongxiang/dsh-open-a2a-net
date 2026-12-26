@@ -143,7 +143,7 @@ describe('TaskLedger receipt correlation', () => {
     expect(refresh?.late).toBeUndefined()
     expect(ledger.list()).toEqual([])
     expect(ledger.archive()).toHaveLength(1)
-    expect(ledger.archive()[0]?.summary).toBe('second attempt')
+    expect(ledger.archive()[0]?.summary).toBe('second attempt'); expect(ledger.archive()[0]?.lateReceiptAt).toBeUndefined()
   })
 
   it('truncates a very long receipt summary in the archive', () => {
@@ -283,6 +283,78 @@ describe('TaskLedger settled-archive migration and bounds', () => {
       ['direct-dead', 'dead'],
     ])
     expect(reloaded.archive()[0]?.summary).toBe('kept')
+  })
+})
+
+describe('a dead row a week later', () => {
+  const DAY = 24 * 60 * 60_000
+  /** A book with one row of each kind dead since the same moment, between two that were answered. */
+  function book(archiveCap?: number) {
+    const path = ledgerPath(), clock = { now: 100 * DAY }, options = { now: () => clock.now, ...(archiveCap !== undefined ? { archiveCap } : {}) }
+    const ledger = new TaskLedger(path, options)
+    const settle = (id: string) => { ledger.track(id, 'dsh/00000001', 'local'); ledger.resolveFromMessage(`[A2A receipt] task ${id} completed fine`) }
+    settle('before'); clock.now += 1
+    ledger.track('sent', 'dsh/00000002', 'local', 'ctx', 'reconcile October')
+    ledger.trackInbound('received', 'dsh/00000003', 'peer/00000004', undefined, true)
+    ledger.trackReceiptless('no-answer-due', 'dsh/00000005', 'local')
+    clock.now += DAY + 1; expect(ledger.list().map(row => [row.taskId, row.status])).toEqual([['no-answer-due', 'dead'], ['received', 'dead'], ['sent', 'dead']])
+    clock.now += 1; settle('after')
+    return { path, clock, options, ledger, ends: (l = ledger) => l.archive().map(row => [row.taskId, row.endedBy, row.outcome]) }
+  }
+
+  it('leaves the owed book by itself, for its place in the archive by the time it died: nothing newer is pushed out', () => {
+    const { path, clock, options, ledger, ends } = book(4)
+    clock.now += 7 * DAY - 1; expect(ledger.list()).toHaveLength(3); expect(ledger.peek()).toHaveLength(3)
+    clock.now += 1
+    // Until the owed book is listed the rows stand in it, whoever looks, and looking writes nothing.
+    const disk = readFileSync(path, 'utf8'), stands = (l = ledger) => [l.peek().length, l.find('sent')?.status, l.outboundStanding('sent'), l.inboundReceiptState('received'), l.archive().length]
+    for (const l of [ledger, new TaskLedger(path, options)]) expect(stands(l)).toEqual([3, 'dead', 'dead', 'owed', 2])
+    expect(readFileSync(path, 'utf8')).toBe(disk)
+    expect(ledger.list()).toEqual([]); expect(JSON.parse(readFileSync(path, 'utf8')).tasks).toEqual([])
+    expect(stands()).toEqual([0, undefined, 'archived', undefined, 4])
+    const left = [['after', 'receipt', undefined], ['no-answer-due', 'evicted', 'expired'], ['received', 'evicted', 'expired'], ['sent', 'evicted', 'expired']]
+    expect(ends()).toEqual(left)
+    expect(ledger.archive()[3]).toEqual({ taskId: 'sent', team: 'dsh/00000002', peer: 'local', contextId: 'ctx', brief: 'reconcile October', direction: 'outbound',
+      startedAt: 100 * DAY + 1, resolvedAt: 101 * DAY + 2, summary: 'ended without a receipt', outcome: 'expired', endedBy: 'evicted' })
+    expect(ledger.archive().map(row => row.receiptExpected)).toEqual([undefined, false, undefined, undefined])
+    const again = new TaskLedger(path, options)
+    expect(again.list()).toEqual([]); expect(ends(again)).toEqual(left)
+    for (const l of [ledger, again]) expect(l.conservation()).toMatchObject({ conserved: true, delta: 0, owed: 0, archiveTrimmed: 1, archivedByEnd: { receipt: 2, evicted: 3 } })
+  })
+
+  it('one that is still owed stays, however old: its target acknowledged it', () => {
+    const { clock, ledger } = book()
+    ledger.track('long', 'dsh/00000006', 'local'); clock.now += DAY - 1; ledger.resolveFromMessage('[A2A receipt] task long working on it\n{"idempotencyKey":"long","disposition":"acknowledged"}')
+    clock.now += 7 * DAY; expect(ledger.list().map(row => [row.taskId, row.status])).toEqual([['long', 'pending']])
+  })
+
+  it('nothing newer is pushed out either when a late answer brought an older one to the front', () => {
+    const clock = { now: 100 * DAY }, ledger = new TaskLedger(ledgerPath(), { now: () => clock.now, archiveCap: 2 }), ends = () => ledger.archive().map(row => row.taskId)
+    for (const id of ['given-up', 'lost']) ledger.track(id, 'dsh/00000001', 'local')
+    ledger.abandon('given-up', 'no longer needed')
+    clock.now += DAY + 1; expect(ledger.list().map(row => [row.taskId, row.status])).toEqual([['lost', 'dead']])
+    clock.now += 1; ledger.track('newer', 'dsh/00000001', 'local'); ledger.resolveFromMessage('[A2A receipt] task newer completed fine')
+    ledger.resolveFromMessage('[A2A receipt] task given-up completed after all'); expect(ends()).toEqual(['given-up', 'newer'])
+    clock.now += 7 * DAY; expect(ledger.list()).toEqual([]); expect(ends()).toEqual(['given-up', 'newer'])
+  })
+
+  it('an answer that finds it still in the book settles it, as late as it is', () => {
+    const { clock, ledger } = book()
+    clock.now += 8 * DAY
+    expect(ledger.resolveFromMessage('[A2A receipt] task sent completed all reconciled')).toMatchObject({ taskId: 'sent', late: true })
+    expect(ledger.archive().find(row => row.taskId === 'sent')).toMatchObject({ endedBy: 'receipt', summary: 'completed all reconciled' })
+  })
+
+  it('an answer that comes even later is its answer: the words that said there was none go', () => {
+    const { path, clock, options, ledger } = book()
+    clock.now += 8 * DAY; ledger.list()
+    for (const words of ['sent completed all reconciled', 'received']) expect(ledger.resolveFromMessage(`[A2A receipt] task ${words}`)).toMatchObject({ late: true })
+    for (const l of [ledger, new TaskLedger(path, options)]) {
+      const row = (id: string) => l.archive().find(r => r.taskId === id)!
+      expect(row('sent')).toMatchObject({ endedBy: 'evicted', summary: 'completed all reconciled', lateReceiptAt: clock.now, resolvedAt: clock.now }); expect(row('sent').outcome).toBeUndefined()
+      expect(row('received').lateReceiptAt).toBe(clock.now); expect(row('received').summary).toBeUndefined()
+      expect(row('no-answer-due').lateReceiptAt).toBeUndefined()
+    }
   })
 })
 

@@ -115,7 +115,6 @@ export function createPlanningMenus(d: MenusDeps): PlanningMenus {
     const title = document.createElement('div')
     title.id = 'p-dialog-title'
     title.className = 'p-dialog-title'
-    title.textContent = '组建团队'
     const input = document.createElement('input')
     input.className = 'p-dialog-input'
     input.maxLength = 40
@@ -200,6 +199,13 @@ export function createPlanningMenus(d: MenusDeps): PlanningMenus {
       restoreFocus?.focus()
     }
     const picked = (): typeof rows => rows.filter(r => r.box.checked)
+    /** How many are ticked, most of them out of sight in a long list; what was wrong goes with the next change. */
+    const changed = (): void => {
+      const n = picked().length
+      title.textContent = n > 0 ? `组建团队（已选 ${String(n)} 个会话）` : '组建团队'; err.textContent = ''
+    }
+    changed()
+    for (const [part, type] of [[list, 'change'], [input, 'input']] as const) part.addEventListener(type, changed)
     const problem = (): string | undefined => {
       const name = input.value.trim(), gone = picked().find(r => r.gone())
       if (name === '' || name.length > 40 || name.includes('/') || name.startsWith('roster:') || /^\d+$/.test(name)) return '队名需 1..40 字，不含“/”、通配符或保留前缀，不为纯数字'

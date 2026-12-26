@@ -371,7 +371,7 @@ describe('/__dsh_a2a/owner-settings network.peers over real HTTP (#951 S4)', () 
 
   it('#282 R2e: each code has its own step and none names an address or a local path', () => {
     const codes: readonly OwnerSettingsRefusalCode[] = ['method', 'owner-proof', 'owner-auth-unavailable', 'owner-delegate', 'owner-delegate-scope', 'on-behalf-of', 'seat-names',
-      'network-peers', 'peer-exists', 'peer-missing', 'peer-in-use', 'no-recognized-keys', 'credentials', 'layout', 'audit', 'write-failed']
+      'network-peers', 'peer-exists', 'peer-missing', 'peer-in-use', 'no-recognized-keys', 'credentials', 'layout', 'no-reader', 'audit', 'write-failed']
     expect(new Set(codes.map(ownerSettingsRefusalNext).filter(step => step !== '')).size).toBe(codes.length)
     for (const code of codes) expect(ownerSettingsRefusalNext(code)).not.toMatch(/https?:\/\/|\/Users\//)
     expect(ownerSettingsRefusalNext('owner-auth-unavailable')).toContain('auth service')

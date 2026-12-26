@@ -6,7 +6,8 @@
  * Top: four stat tiles (待回执 · 陈旧 · 死信 · 已归档), each carrying its
  * definition; the archive verdict split as one proportional bar. Below: the
  * rows grouped by what to do with them —
- *   死信        red, 'unconsumed' (or unspecified) dead rows, with 清账;
+ *   死信        red, 'unconsumed' (or unspecified) dead rows; they leave by
+ *               themselves after a week, 清账 takes one out at once;
  *   陈旧        amber, our receipt-expected sends ≥1h old — 可催办;
  *   待本机回执  a peer's delivery to this host whose receipt WE owe
  *               (amber from 1h, its own overdue count); never "可催办";
@@ -25,7 +26,7 @@
  */
 import type { DeadRow, PendingRow, StateBody } from './workbench'
 import type { RailTone } from './wb-rail'
-import { nameInto } from './wb-names'
+import { inPlace, nameInto } from './wb-names'
 
 export interface LedgerContext {
   readonly state: StateBody
@@ -113,7 +114,7 @@ export const VERDICTS: ReadonlyArray<{ key: string; label: string; tone: 'comple
   { key: 'unclassified', label: '未分类', tone: 'unclassified' },
 ]
 
-function splitBar(parent: HTMLElement, split: Readonly<Record<string, number>>, total: number): void {
+function splitBar(split: Readonly<Record<string, number>>, total: number): HTMLElement {
   const wrap = el('div', 'wb-led-split')
   const bar = el('div', 'wb-led-split-bar')
   bar.setAttribute('role', 'img')
@@ -135,13 +136,19 @@ function splitBar(parent: HTMLElement, split: Readonly<Record<string, number>>, 
   }
   bar.setAttribute('aria-label', `归档结局：${parts.join('，')}`)
   wrap.append(bar, legend)
-  parent.appendChild(wrap)
+  return wrap
 }
 
 type Card = { brief?: string; team: string; sender?: string; taskId: string; atText: string; inbound: boolean; chips: string[]; tone: 'danger' | 'warn' | 'muted' | 'quiet'; dead?: DeadRow }
 
+/** What a card on the page said when it was made, all but its age. */
+const said = new WeakMap<Element, string>()
+
 export function renderLedger(pane: HTMLElement, ctx: LedgerContext): { badge: string; tone?: RailTone } {
-  pane.replaceChildren()
+  const { place, text, settle } = inPlace(pane)
+  /** Places the node that is there already and reads the same, else this one. */
+  const still = (parent: HTMLElement, node: HTMLElement): void => place(parent, (Array.from(parent.children) as HTMLElement[]).find(was => was.isEqualNode(node)) ?? node)
+  const cards = new Map(Array.from(pane.querySelectorAll<HTMLElement>('.wb-led-card')).map(was => [said.get(was), was]))
   const { state, now } = ctx
   const pending = state.tasks ?? []
   const dead = state.tasksDead ?? []
@@ -161,10 +168,10 @@ export function renderLedger(pane: HTMLElement, ctx: LedgerContext): { badge: st
   // 免回执 group and owe nothing.
   tile(tiles, '待回执', expected.length, `要回执、仍未结算的任务（含陈旧与本机欠对方的入站行）${receiptless.length > 0 ? `；另有免回执 ${receiptless.length} 条不计` : ''}`)
   tile(tiles, '陈旧', staleCount, '我方派发、要回执、已等待 ≥1h 仍未回执（可催办）；本机欠对方的入站行在「待本机回执」组另计，免回执行不算陈旧', staleCount > 0 ? 'warn' : undefined)
-  tile(tiles, '死信', facts.deadLetters.length, '超过 24h TTL 仍未结算（unconsumed）；需清账（abandon）才能移出。免回执到期另列，不算死信', facts.deadLetters.length > 0 ? 'danger' : undefined)
-  tile(tiles, '已归档', archived, '已离开台账并留档的任务（结算、拒绝或放弃），用于审计')
-  pane.appendChild(tiles)
-  if (archived > 0 && state.archivedSplit !== undefined) splitBar(pane, state.archivedSplit, archived)
+  tile(tiles, '死信', facts.deadLetters.length, '过了一天没等到回执的任务。一周后自己归档，要现在移走就点「清账」。免回执到期另列，不算死信', facts.deadLetters.length > 0 ? 'danger' : undefined)
+  tile(tiles, '已归档', archived, '已离开台账并留档的任务（结算、拒绝、放弃或过期），用于审计')
+  still(pane, tiles)
+  if (archived > 0 && state.archivedSplit !== undefined) still(pane, splitBar(state.archivedSplit, archived))
 
   const card = (parent: HTMLElement, c: Card): void => {
     const node = el('div', `wb-led-card is-${c.tone}`)
@@ -183,7 +190,7 @@ export function renderLedger(pane: HTMLElement, ctx: LedgerContext): { badge: st
     else if (c.sender !== undefined) nameInto(who, state, c.sender, '来自 ')
     else who.textContent = '来自 对端'
     if (c.inbound) nameInto(meta.appendChild(el('span', 'wb-led-to')), state, c.team, '至 ')
-    meta.appendChild(el('span')).textContent = c.atText
+    meta.appendChild(el('span', 'wb-led-at'))
     meta.appendChild(el('span', 'wb-led-task')).textContent = c.taskId
     for (const chip of c.chips) meta.appendChild(el('span', 'wb-led-chip')).textContent = chip
     node.appendChild(meta)
@@ -216,17 +223,21 @@ export function renderLedger(pane: HTMLElement, ctx: LedgerContext): { badge: st
       node.addEventListener('click', go)
       node.addEventListener('keydown', ev => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); go() } })
     }
-    parent.appendChild(node)
+    const says = node.outerHTML, shown = cards.get(says) ?? node
+    said.set(shown, says)
+    text(shown.querySelector<HTMLElement>('.wb-led-at')!, c.atText)
+    place(parent, shown)
   }
   const section = (label: string, rows: number, tone: string, hint: string): HTMLElement | null => {
     if (rows === 0) return null
-    const g = el('div', `wb-led-group is-${tone}`)
+    const g = pane.querySelector<HTMLElement>(`:scope > [data-group="${label}"]`) ?? el('div')
+    g.className = `wb-led-group is-${tone}`
     g.dataset.group = label
     const head = el('div', 'wb-led-group-head')
     head.appendChild(el('span')).textContent = `${label} · ${rows}`
     head.appendChild(el('span', 'wb-led-group-hint')).textContent = hint
-    g.appendChild(head)
-    pane.appendChild(g)
+    still(g, head)
+    place(pane, g)
     return g
   }
   const pendingCard = (r: PendingRow, tone: Card['tone']): Card => {
@@ -241,7 +252,7 @@ export function renderLedger(pane: HTMLElement, ctx: LedgerContext): { badge: st
     chips: r.reason !== undefined && r.reason !== '' && r.reason !== 'unspecified' && r.reason !== 'fire-forget' ? [r.reason] : [],
   })
 
-  const gDead = section('死信', facts.deadLetters.length, 'danger', '需清账')
+  const gDead = section('死信', facts.deadLetters.length, 'danger', '一周后自己归档')
   if (gDead !== null) for (const r of [...facts.deadLetters].sort((a, b) => b.deadAt - a.deadAt)) card(gDead, deadCard(r, 'danger', '死信'))
   const gStale = section('陈旧', stale.length, 'warn', '我方派发 ≥1 小时仍无回执，可催办')
   if (gStale !== null) for (const r of [...stale].sort((a, b) => a.startedAt - b.startedAt)) card(gStale, pendingCard(r, 'warn'))
@@ -250,25 +261,30 @@ export function renderLedger(pane: HTMLElement, ctx: LedgerContext): { badge: st
   if (gOwe !== null) for (const r of [...inbound].sort((a, b) => a.startedAt - b.startedAt)) card(gOwe, pendingCard(r, overHour(r, now) ? 'warn' : 'quiet'))
   const gWait = section('等待回执', young.length, 'quiet', '1 小时内')
   if (gWait !== null) for (const r of [...young].sort((a, b) => b.startedAt - a.startedAt)) card(gWait, pendingCard(r, 'quiet'))
-  const gFree = section('免回执', receiptless.length, 'muted', '不等回执，24h 后自动归档')
+  const gFree = section('免回执', receiptless.length, 'muted', '不等回执，过期后自己归档')
   if (gFree !== null) for (const r of receiptless) card(gFree, pendingCard(r, 'muted'))
   const gExpired = section('已过期（免回执）', facts.expired.length, 'muted', '正常记账，不是失败')
   if (gExpired !== null) for (const r of [...facts.expired].sort((a, b) => b.deadAt - a.deadAt)) card(gExpired, deadCard(r, 'muted', '过期'))
 
   if (pending.length + dead.length === 0) {
-    pane.appendChild(el('div', 'wb-led-empty')).textContent = '台账为空——没有待回执的任务'
+    const empty = el('div', 'wb-led-empty')
+    empty.textContent = '台账为空——没有待回执的任务'
+    still(pane, empty)
   }
 
   // Forensics: the plumbing counters a seat reads when something looks off.
   const idem = state.idempotency
   if (idem !== undefined) {
-    const details = el('details', 'wb-led-forensics wb-forensics')
-    details.appendChild(el('summary')).textContent = '取证'
-    const body = el('div', 'wb-led-forensics-body')
-    body.appendChild(el('div')).textContent = `幂等 claims ${idem.claimsFresh ?? 0} · replays ${idem.replays ?? 0} · conflicts ${idem.conflicts ?? 0}`
-    details.appendChild(body)
-    pane.appendChild(details)
+    let details = pane.querySelector<HTMLElement>(':scope > .wb-forensics')
+    if (details === null) {
+      details = el('details', 'wb-led-forensics wb-forensics')
+      details.appendChild(el('summary')).textContent = '取证'
+      details.appendChild(el('div', 'wb-led-forensics-body')).appendChild(el('div'))
+    }
+    text(details.querySelector<HTMLElement>('.wb-led-forensics-body > div')!, `幂等 claims ${idem.claimsFresh ?? 0} · replays ${idem.replays ?? 0} · conflicts ${idem.conflicts ?? 0}`)
+    place(pane, details)
   }
+  settle()
 
   // Owed = receipts still expected + dead letters to clean; receiptless rows
   // and fire-forget expiries owe nothing.

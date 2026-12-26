@@ -184,6 +184,12 @@ describe('chat drawer (wb-chat)', () => {
     expect(ended({ endedBy: 'abandoned', late: true })).toBe('已放弃 · 回执迟到|is-warn')
     expect(ended({ endedBy: 'echo', outcome: 'unclassified', summary: '(settled by content echo)' })).toBe('已结算 · 内容回显|is-ok')
     expect(q(d.root, '.wb-msg-status').title).not.toContain('settled by content echo')
+    // It left the book because nobody answered; an answer that comes after all is shown as one.
+    expect(ended({ endedBy: 'evicted', outcome: 'expired', summary: 'ended without a receipt' })).toBe('没等到回执|is-muted')
+    expect(ended({ endedBy: 'evicted', outcome: 'unclassified' })).toBe('没等到回执|is-muted')
+    expect(ended({ endedBy: 'evicted', outcome: 'expired', receiptExpected: false })).toBe('已过期（免回执）|is-muted')
+    expect(ended({ endedBy: 'evicted', outcome: 'completed', late: true })).toBe('已回执 · 完成|is-ok')
+    expect(ended({ endedBy: 'evicted', outcome: 'unclassified', late: true })).toBe('已回执|is-ok')
     // An older host without endedBy keeps the neutral reading.
     expect(ended({})).toBe('已放弃（本机或对方）|is-muted')
     expect(ended({ outcome: 'completed' })).toBe('已回执 · 完成|is-ok')

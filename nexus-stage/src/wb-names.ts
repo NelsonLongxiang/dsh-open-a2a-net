@@ -41,3 +41,20 @@ export function nameInto(target: HTMLElement, state: StateBody, team: string, pr
     chip.title = '名字由对端自行发布'
   }
 }
+
+/** Brings a part of the page up to date in place: `place` says what belongs where, one after the other, and `settle` puts it
+ *  there. A node that stays is not touched: taken out, even for a moment, it loses the press under way, its focus and marked
+ *  text. So what goes is taken out first, and nothing below it has to move. */
+export function inPlace(root: HTMLElement): { place(parent: HTMLElement, node: HTMLElement): void; text(node: HTMLElement, value: string): void; settle(): void } {
+  const wanted = new Map<HTMLElement, Set<Node>>([[root, new Set<Node>()]])
+  return {
+    place(parent, node) { wanted.set(parent, (wanted.get(parent) ?? new Set<Node>()).add(node)) },
+    text(node, value) { if (node.textContent !== value) node.textContent = value },
+    settle() {
+      for (const [parent, nodes] of wanted) {
+        for (const node of Array.from(parent.childNodes)) if (!nodes.has(node)) node.remove()
+        ;[...nodes].forEach((node, at) => { if (parent.childNodes[at] !== node) parent.insertBefore(node, parent.childNodes[at] ?? null) })
+      }
+    },
+  }
+}

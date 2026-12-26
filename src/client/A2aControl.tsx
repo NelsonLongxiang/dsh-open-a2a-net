@@ -148,18 +148,20 @@ export function A2aControl({ wide, t, openSession }: A2aControlProps) {
   // panel precedent). The left edge clamps so a narrow viewport never hides
   // the popover's right side.
   const [anchor, setAnchor] = useState<{ left: number; bottom: number } | null>(null)
+  const updateAnchor = useCallback((): void => {
+    const rect = wrap.current?.getBoundingClientRect()
+    if (rect === undefined) return
+    setAnchor({
+      left: Math.max(8, Math.min(rect.left, window.innerWidth - 336)),
+      bottom: Math.max(8, window.innerHeight - rect.top + 8),
+    })
+  }, [])
   // The unread badge counts inbound activity entries that arrived while the
   // panel was closed; opening the panel clears it.
   const unread = Math.max(0, state.activity.filter(entry => entry.dir === 'in').length - seenActivity)
   const toggleOpen = (): void => {
     if (open) { setOpen(false); return }
-    const rect = wrap.current?.getBoundingClientRect()
-    if (rect !== undefined) {
-      setAnchor({
-        left: Math.max(8, Math.min(rect.left, window.innerWidth - 336)),
-        bottom: window.innerHeight - rect.top + 8,
-      })
-    }
+    updateAnchor()
     setSeenActivity(state.activity.filter(entry => entry.dir === 'in').length)
     setOpen(true)
   }
@@ -196,8 +198,12 @@ export function A2aControl({ wide, t, openSession }: A2aControlProps) {
       if ((event.target as HTMLElement).closest(`.${css.wrap}`) === null) setOpen(false)
     }
     document.addEventListener('pointerdown', onPointerDown)
-    return () => { document.removeEventListener('pointerdown', onPointerDown) }
-  }, [open])
+    window.addEventListener('resize', updateAnchor)
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown)
+      window.removeEventListener('resize', updateAnchor)
+    }
+  }, [open, updateAnchor])
   /** Heard on the panel and its button alone. Elsewhere Escape is the host's: it drops a word being typed, or stops a reply. */
   const onKeyDown = (event: KeyboardEvent): void => {
     if (!open || event.key !== 'Escape') return

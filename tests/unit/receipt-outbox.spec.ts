@@ -34,6 +34,7 @@ describe('authored receipt return outbox',()=>{
   expect(f.ledger.find('job')).toMatchObject({status:'pending',receiptDelivery:'receipt-undelivered'});expect(f.ledger.receiptFor('job')!.text).toBe(receipt.text)
   expect(f.ledger.archive().some(r=>r.taskId==='job')).toBe(false);f.advance(25*60*60_000);f.ledger.list()
   expect(JSON.parse(readFileSync(f.file,'utf8')).receiptOutbox[0].text).toBe(receipt.text)
+  f.advance(8*24*60*60_000);expect(f.ledger.list().map(row=>[row.taskId,row.status])).toEqual([['job','dead']]);expect(JSON.parse(readFileSync(f.file,'utf8')).receiptOutbox[0].text).toBe(receipt.text)
   const restored=new TaskLedger(f.file,{now:()=>1_000_000+25*60*60_000});expect(restored.find('job')?.status).toBe('dead');expect(restored.receiptObservation('job')).toMatchObject({receiptRecovery:{state:'retained'}})
   restored.cancel('job');expect(restored.receipts()).toEqual([])
  },FSYNC_LOOP_TIMEOUT_MS)

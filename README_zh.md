@@ -122,7 +122,7 @@ dsh plugin --profile web add ./nelsonlongxiang-dsh-open-a2a-net-<版本>.tgz
 | `a2a_teams` | 我能路由到哪些团队？ | `[this host]` 本机行（会话和命令行客户端）加上作用域内的 peer 团队，带活动摘录和各自的 harness。 |
 | `a2a_route` | 向一个团队发消息。 | `context_id` 续聊；`async: true` 投递不等待；在候选间故障切换。 |
 | `a2a_task_read` | 那条任务的正文到底写了什么？ | 按任务号返回投递给**本会话**的 A2A 任务原文。适用于 `a2a_tasks` 里只看得到标题（`delivered-unconsumed`）、送达时本会话正忙、正文没进对话的任务。只有当初接收的会话能读，别的会话一律按“不存在”答复；原文保留 72 小时，单条按 UTF-8 计 64 KiB，超出部分截断。读取即算已消费，结果算对端内容。对宿主从未登记过的插话投递（原文整个丢了的那种），会话空闲时还会以原任务的身份走排队补送一次；领取、撤回、状态未知都按普通排队任务对账，绝不盲目重发。 |
-| `a2a_tasks` | 哪些异步任务还欠回执？ | 三层：欠账行保留续聊 `context_id`；过 TTL 的行自动转死信（仍可结清）；结局落入有界归档；跨重启持久化。 |
+| `a2a_tasks` | 哪些异步任务还欠回执？ | 三层：欠账行保留续聊 `context_id`；过 TTL 的行自动转死信（仍可结清），再过一周归档；结局落入有界归档；跨重启持久化。 |
 | `a2a_probe` | 舰队健康吗？ | 每个作用域内 peer 一次验签取卡（或指定一个 url）；`N reachable, M down`；失败分为 `unreachable` 与 `rejected`。 |
 | `a2a_exposure` | 本会话有多可见？ | 设置会话自己的暴露档：`linked`（默认下限）或 `fleet`（自愿上调），可随时升降；需会话已加入网络。**目前档位只持久化（`a2a/exposure.json`）并在状态面会话行的 `exposure` 字段展示，尚不改变卡片或目录的可见性**；「组的可见性取最严成员」是已成文的规则，v1 既无组级接口也无执行点。 |
 | `a2a_report` | 不在网时向本宿主监督面报告。 | 唯一能在未入网时向本宿主写入的入口（只读的 `a2a_whoami` 同样不受加入门约束）：单向，落入状态面的 reports 环（保留最近 64 条），不授予在场或路由权。每会话 30s 一次、≤4000 字；同会话同文在 10 分钟内已上报 3 次后，第 4 次起按循环熔断拒绝。 |
@@ -255,7 +255,7 @@ a2a-net pi install                            # 把 a2a-seat 扩展复制到 ~/.
 | `settlementAuth` | `'observe'` | 结算授权（#114）：`off`、`observe`（记下本会拒绝的，照旧结算）或 `enforce`。 |
 | `asyncNudgeDelayMs` | `120000` | 经 `/a2a/direct` 入站、已投递但目标未消费的异步任务，在此延迟后用一行催办重新唤醒目标（目标忙时先让一轮，再升级为排队提示）；`0` 关闭。 |
 | `targetQueueCap` | `3` | 本宿主上同一个目标最多排队这么多条目标尚未回应且等回执的任务；再来新投递就可见拒收（`-32009 target-queue-full`，不投递）。本宿主自己记过账的任务的回执、以及 CLI 信箱从不拦；一个画布队算一个目标，只数能接下一条消息的成员手里的；转交出去的任务算新持有人的。被拒的 task id 记为失败，重试要换新 id；转交的任务编号不变，过一会儿再转就行。目标消费本任务后的 final 或目标自己发回执会记 `answeredAt` 并释放名额，即使回执投递失败；行仍欠回执，死信、迟到回执和守恒不变，状态面/画布排队数采用同一口径。`0` 关闭（#224/#253）。 |
-| `taskStaleTtlMs` | `86400000` | 欠账任务的 stale TTL（24h）：过期后 pending 行自动转死信（迟到回执仍可结清）。 |
+| `taskStaleTtlMs` | `86400000` | 欠账任务的 stale TTL（24h）：过期后 pending 行自动转死信（迟到回执仍可结清），再过一周归档。 |
 | `dshHome` | `''` | 插件状态所用的 DSH home 目录覆盖（`<home>/a2a/…`）；`''` 解析默认 home。`a2a/plugin.log` 是插件自己的日志，一行一条，因为宿主不把插件的日志写到任何文件；满 5 MiB 改名为 `plugin.log.1`，只留上一份。其中的日志只允许本人读写：POSIX 上文件权限 0600；Windows 不认文件权限位，宿主每次启动给 `<home>/a2a` 设只授当前用户 SID 的 ACL（新文件继承），结果在 `/__dsh_a2a/state` 的 `filePrivacy` 字段（#731）。 |
 | `cardTtlMs` / `flushTimeoutMs` / `routeTimeoutMs` | `172800000` / `300000` / `1800000` | 卡片生命周期（48h，每 1/4 周期重签一次）。须为 `100` 到 `8589934591` 之间的整数毫秒（上限即 4 × (2^31 − 1) + 3，约 99.4 天，使 1/4 周期的重签定时器不超出 Node 定时器上限）；不是整数、低于 `100` 或高于 `8589934591` 都会让插件拒绝启动，不会被截短或取整；会话在此窗口内没有最终回复时，回复等待者以占位应答释放（5 分钟）；`a2a_route` 工具的单次调用超时（30 分钟）。 |
 | `cardCacheTtlMs` / `cardCacheNegativeTtlMs` / `remoteRowsTtlMs` / `stateColdRowsTtlMs` | `60000` / `30000` / `15000` / `5000` | peer 卡片缓存（命中/未命中）、远端会话行刷新窗口、状态面冷行刷新窗口。 |
@@ -352,7 +352,7 @@ DSH 只听本机回环地址。前面加一层带密码的代理（开了局域�
 | `GET`/`POST /__dsh_a2a/relay-grants` | 中继授权（#1477 3b-2）：与配对一样，仅限已登录的 DSH 浏览器属主；批准和撤销一对，在工作台的配对面板里点。GET 列出 `<dsh-home>/a2a/relay-grants.json`，每条带 `state`：`active`、`revoked`，或确认后所列配对解除、重新配对、换过钥的 `unpaired`（授权记下两条配对的完整公钥指纹与配对时间）。POST `{ action }`：中继上 `approve`（`sourcePairId`、`targetPairId`、`scope`、`expiresAt`，`notBefore` 可省）生成代次 1 的授权；中继上 `approve-pair` 收同样的字段，一次生成这条与反向那条，互记 `reverseId`，中继在 `GET /a2a/relay/offers` 把这样成对的授权签成要约交给两端的主机，在 `GET /a2a/relay/<grantId>/card` 把目标的名片交给授权的源，在 `POST /a2a/relay/<grantId>/pair` 把源的配对提出连同这条授权的要约转给目标的 `/a2a/pair/propose`（只在成对授权下），在 `POST /a2a/relay/<grantId>/check` 把双向体检转给目标的 `/a2a/link-check`（#1477 3b-5），本机对对端有含 `check` 的发送授权时，自己的体检也走这里，报告每一腿写明怎么走的（`via: 'relay'` 带 `relay: { relayPairId, grantId }`，或 `via: 'direct'`）；发送方或接收方上 `confirm`（`id`、`role`、`generation`、本机角色要填的两个配对、`scope`、`notBefore`、`expiresAt`）确认中继的授权，或以更高代次确认其变更；中继上 `change` 生成下一代次；`revoke` 立即生效，留墓碑并腾出位置（同时有效的至多 64 条）。账本接受的每个改动先写属主审计（所写的行、代次和两条配对）再改账本，被拒的动作不留审计行；写下审计行之后账本写不进去的，审计行留着，应答 500 `write-failed`，账本照旧；带属主代理令牌的请求回 403 `owner-delegate`。授权可以指着属主还没复核的配对；凭那条配对钉选公钥的请求一律拒，到属主复核它（`review-pair`）为止。`scope` 列出不重复的作用面，取自 `direct`（业务）、`pair`（首次配对）、`check`（体检）。中继三面都转；接收方名片声明了 `relayPair` 才收 `pair`（本版已声明），声明了 `relayCheck` 才收 `check`（本版也已声明），之前中继回 409。发送方持有含 `direct` 的有效 sender 授权时，发给 B 的直连请求经中继走（`POST /a2a/relay/<grantId>/direct`，3b-3b）：中继核授权并签本跳，B 核本跳和发送方钉选的公钥，B 的最终结果也经中继回来。本机读这样的对端的名片也经中继（`GET /a2a/relay/<grantId>/card`），公钥要是配对时钉的那把；属主复核过那条配对后，按团队名也找得到它，与种子一样（3b-5 第 6 片）。 |
 | `POST /__dsh_a2a/blob` | 为接收方暂存一个文件（`?to=&name=`）——文件通道的写入面；对端经 `GET /a2a/blob` 拉取。 |
 
-状态面的账本：`tasks`（pending，每行带 `settleable`）、`tasksStaleCount`、`tasksDead`（已知时带 `direction`），以及 `archived`——最新 64 条已结清行，最新在前，每行带 `outcome`、`endedBy`（`receipt` | `echo` | `abandoned` | `cancelled` | `evicted`）、回执在调用方结束之后才到时带 `late: true`、已知时带 `direction`——另有 `archivedCount` 与 `archivedSplit`（按结局计数）。
+状态面的账本：`tasks`（pending，每行带 `settleable`）、`tasksStaleCount`、`tasksDead`（已知时带 `direction`），以及 `archived`——最新 64 条已结清行，最新在前，每行带 `outcome`、`endedBy`（`receipt` | `echo` | `abandoned` | `cancelled` | `evicted`）、调用方结束之后、或这条被移出之后才到的回执带 `late: true`、已知时带 `direction`——另有 `archivedCount` 与 `archivedSplit`（按结局计数）。
 
 属主签发委托或终端发起待批准配对时可传 `scope`，应答原样回显数组。限定范围的委托可在获准的方法和路径上代替控制密钥。原有不带 `scope` 的委托仍需控制密钥。`X-DSH-On-Behalf-Of` 接收含 `id`（最多 64 字符）和 `name`（最多 32 字符）的 JSON，只用于审计和插话标注。HTTP 请求头中请转义 JSON 的非 ASCII 字符。代办人声明不参与权限判断。
 

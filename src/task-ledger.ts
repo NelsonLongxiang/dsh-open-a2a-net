@@ -30,7 +30,7 @@ import { parseReminder, REMINDER_LONG_MS, type ReminderState } from './reconcili
 import { parseReceiptOutbox, receiptBirth, receiptPayloadHash, receiptLaneMatchesBirth, type ReceiptOutboxRecord } from './receipt-outbox.ts'
 import { holdsRow, parseReceipt, RECEIPT_DISPOSITIONS, RECEIPT_OUTCOMES, type ReceiptDisposition, type ReceiptOutcomeV2 } from './receipt.ts'
 import { classifyConservationBlock, ConservationCounters, type ConservationVerdict } from './ledger-conservation.ts'
-import { CALLER_ENDED_PREFIX, TASK_CAP, ARCHIVE_CAP, SUMMARY_CAP, TASK_STALE_TTL_MS, TASK_ACKNOWLEDGED_TTL_MS, ARCHIVE_ENDS, ECHO_SUMMARY, ROUTING_FACT_CAP, SETTLEMENT_ID_CAP, SETTLEMENT_REFUSAL_CAP, withSender, withAuth, routingOf, birthFacts, withRouting, relayGrantOf, withSettledBy, parseRefusal, archivedEndedBy, WITHDRAWAL_RESULTS, isWithdrawalResult } from './task-ledger-rows.ts'
+import { CALLER_ENDED_PREFIX, TASK_CAP, ARCHIVE_CAP, SUMMARY_CAP, TASK_STALE_TTL_MS, TASK_ACKNOWLEDGED_TTL_MS, TASK_DEAD_KEEP_MS, ARCHIVE_ENDS, ECHO_SUMMARY, ROUTING_FACT_CAP, SETTLEMENT_ID_CAP, SETTLEMENT_REFUSAL_CAP, withSender, withAuth, routingOf, birthFacts, withRouting, relayGrantOf, withSettledBy, parseRefusal, archivedEndedBy, WITHDRAWAL_RESULTS, isWithdrawalResult } from './task-ledger-rows.ts'
 import type { TaskRecord, ArchivedRecord, Sender, OutboundBirth, TaskLedgerOptions, ReceiptResolvedInfo, TaskLedgerSnapshot, SettlementRefusalRecord, SettlementJudge, AbandonResult, CancelledResult, ArchiveEnd, DeliveryVoid, VoidActor, ReceiptReturnRow } from './task-ledger-rows.ts'
 export * from './task-ledger-rows.ts'
 
@@ -244,8 +244,8 @@ export class TaskLedger {
    * @returns the owed-book records.
    */
   list(): readonly TaskRecord[] {
-    try { this.sweep(this.now()) } catch {
-      // sweep already restored the last commit and recorded the write error. Read faces stay available.
+    try { this.sweep(this.now()); this.clearLongDead(this.now()) } catch {
+      // What broke off already restored the last commit and recorded the write error. Read faces stay available.
     }
     return [...this.tasks]
   }
@@ -481,22 +481,7 @@ export class TaskLedger {
     this.sweep(this.now())
     const row = this.tasks.find(entry => entry.taskId === taskId)
     if (row === undefined || !(row.direction === 'inbound' || row.peer === 'local') || row.status !== 'pending' || activeDelegationHolder(row).holder !== team) return false
-    this.tasks = this.tasks.filter(entry => entry !== row)
-    this.archiveSettled({
-      taskId: row.taskId,
-      team: row.team,
-      peer: row.peer,
-      startedAt: row.startedAt,
-      ...(row.contextId !== undefined ? { contextId: row.contextId } : {}),
-      resolvedAt: this.now(),
-      ...(row.brief !== undefined ? { brief: row.brief } : {}),
-      summary: 'mailbox-evicted',
-      endedBy: 'evicted' as const,
-      ...(row.direction !== undefined ? { direction: row.direction } : {}),
-      ...(row.sender !== undefined ? { sender: row.sender } : {}),
-      ...(row.auth !== undefined ? { auth: row.auth } : {}),
-      ...routingOf(row),
-    })
+    this.evict(row, { resolvedAt: this.now(), summary: 'mailbox-evicted' })
     this.persist()
     return true
   }
@@ -791,6 +776,8 @@ export class TaskLedger {
           ? { lateReceiptAt: this.now(), outcome: 'abandoned' as const }
           : {
               resolvedAt: this.now(),
+              // It had left the book unanswered: this is its answer, in place of the words that said so.
+              ...(settled.endedBy === 'evicted' ? { lateReceiptAt: this.now(), summary: undefined, outcome: undefined } : {}),
               ...(summary !== '' ? { summary } : {}),
               ...(envelopeOutcome !== undefined ? { outcome: envelopeOutcome } : {}),
               ...(disposition !== undefined ? { disposition } : {}),
@@ -807,9 +794,10 @@ export class TaskLedger {
       ...(disposition !== undefined ? { disposition } : {}),
       ...(summary !== '' ? { summary } : {}),
       // The late marker's second form: the caller had already moved on
-      // (abandonment recorded verbatim). A HEALTHY row's duplicate refresh
-      // is neither dead-lettered nor abandoned — it carries no marker.
-      ...(callerEnded ? { late: true } : {}),
+      // (abandonment recorded verbatim), or the row had left the book
+      // unanswered. A HEALTHY row's duplicate refresh is neither: it carries
+      // no marker.
+      ...(callerEnded || settled.endedBy === 'evicted' ? { late: true } : {}),
     }
   }
 
@@ -925,7 +913,7 @@ export class TaskLedger {
   }
 
   /**
-   * Move one settled record to the archive head, trimming at the cap.
+   * Move one settled record to the archive (its head, unless told where), trimming at the cap.
    * gh#154: every arrival and every cap-trimmed row is counted — the trim
    * itself stays exactly as it was, only visible now.
    */
@@ -961,10 +949,10 @@ export class TaskLedger {
     return this.receiptReturns.find(row => row.taskId === taskId && now - row.resolvedAt < TASK_ACKNOWLEDGED_TTL_MS)
   }
 
-  private archiveSettled(record: ArchivedRecord): void {
+  private archiveSettled(record: ArchivedRecord, at = 0): void {
     this.recordTerminalDelivery(record)
     this.forwardCounts = countForwarded(this.forwardCounts, record)
-    const next = [record, ...this.archived]
+    const next = [...this.archived.slice(0, at), record, ...this.archived.slice(at)]
     const kept = next.slice(0, this.archiveCap)
     this.counters.archiveTrimmed += next.length - kept.length
     this.releaseSettledDeliveries(new Set(next.slice(this.archiveCap).map(row=>row.taskId)))
@@ -1002,25 +990,42 @@ export class TaskLedger {
     const protectedRows=this.tasks.filter(t=>protectedIds.has(t.taskId))
     const ordinary=this.tasks.filter(t=>!protectedIds.has(t.taskId))
     const overflow=ordinary.slice(Math.max(0,capacity-protectedRows.length))
-    const removed=new Set(overflow.map(t=>t.taskId))
-    this.tasks=this.tasks.filter(t=>!removed.has(t.taskId))
     const now = this.now()
-    for (const row of overflow) {
-      this.archiveSettled({
-        taskId: row.taskId,
-        team: row.team,
-        peer: row.peer,
-        startedAt: row.startedAt,
-        ...(row.contextId !== undefined ? { contextId: row.contextId } : {}),
-        resolvedAt: now,
-        ...(row.brief !== undefined ? { brief: row.brief } : {}),
-        endedBy: 'evicted' as const,
-        ...(row.direction !== undefined ? { direction: row.direction } : {}),
-        ...(row.sender !== undefined ? { sender: row.sender } : {}),
-        ...(row.auth !== undefined ? { auth: row.auth } : {}),
-        ...routingOf(row),
-      })
+    for (const row of overflow) this.evict(row, { resolvedAt: now })
+  }
+
+  /** One row leaves the owed book without an answer, for the archive. */
+  private evict(row: TaskRecord, end: Pick<ArchivedRecord, 'resolvedAt' | 'summary' | 'outcome'>, at?: number): void {
+    this.tasks = this.tasks.filter(entry => entry !== row)
+    this.archiveSettled({
+      taskId: row.taskId,
+      team: row.team,
+      peer: row.peer,
+      startedAt: row.startedAt,
+      ...(row.contextId !== undefined ? { contextId: row.contextId } : {}),
+      ...(row.brief !== undefined ? { brief: row.brief } : {}),
+      summary: 'ended without a receipt',
+      ...end,
+      endedBy: 'evicted' as const,
+      ...(row.direction !== undefined ? { direction: row.direction } : {}),
+      ...(row.receiptExpected === false ? { receiptExpected: false as const } : {}),
+      ...(row.sender !== undefined ? { sender: row.sender } : {}),
+      ...(row.auth !== undefined ? { auth: row.auth } : {}),
+      ...routingOf(row),
+    }, at)
+  }
+
+  /**
+   * A row dead for {@link TASK_DEAD_KEEP_MS} leaves the book, so that nobody has to clear it away; one whose kept answer still has to
+   * go out stays. Each takes its place by the time it died: whatever ended after that stands before it, and is not pushed out for it.
+   */
+  private clearLongDead(now: number): void {
+    const rows = this.tasks.filter(entry => entry.status === 'dead' && now - (entry.deadAt ?? entry.startedAt) > TASK_DEAD_KEEP_MS && !this.receiptRecords.some(kept => kept.taskId === entry.taskId))
+    for (const row of rows) {
+      const resolvedAt = row.deadAt ?? row.startedAt
+      this.evict(row, { resolvedAt, outcome: 'expired' }, this.archived.findLastIndex(ended => ended.resolvedAt >= resolvedAt) + 1)
     }
+    if (rows.length > 0) this.persist()
   }
 
   private isOverdue(entry: TaskRecord, now: number): boolean {
