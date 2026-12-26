@@ -57,6 +57,21 @@ describe('chat drawer (wb-chat)', () => {
     expect(remoteSessionLog).toHaveBeenCalledWith({ team: 'peer/01234567' })
   })
 
+  it('a conversation that could not be read is read again when it is opened again, one that was read is not', async () => {
+    let up = false
+    const answer = (good: object) => vi.fn(async () => up ? { ok: true, ...good } : { ok: false, error: 'HTTP 502' })
+    const sessionLog = answer({ messages: [{ role: 'user', text: '到哪一步了' }] }), remoteSessionLog = answer({ sessions: [{ id: 'dsh/22222222', mtimeMs: NOW, sizeBytes: 9 }] })
+    const { d } = drawer({ sessionLog, remoteSessionLog }), log = () => q(d.root, '.wb-chat-log').textContent!
+    const peer = { kind: 'peer' as const, id: 'peer-b.test', title: 'b', sub: 'b.test', url: 'http://b.test' }
+    d.update(baseState)
+    for (const [target, read, words] of [[session, sessionLog, '到哪一步了'], [peer, remoteSessionLog, '22222222']] as const) {
+      up = false; d.open(target); await vi.waitFor(() => expect(log()).toContain('HTTP 502'))
+      d.close(); up = true; d.open(target); await vi.waitFor(() => expect(log()).toContain(words))
+      d.close(); d.open(target); expect(log()).toContain(words); expect(read).toHaveBeenCalledTimes(2)
+      d.close()
+    }
+  })
+
   it('shows the conversation by default as bubbles, keeping line breaks, text only', async () => {
     const { d } = drawer({ sessionLog: vi.fn(async () => ({ ok: true, messages: [
       { role: 'user', text: '<img src=x onerror=alert(1)>' },

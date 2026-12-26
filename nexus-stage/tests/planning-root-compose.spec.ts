@@ -233,4 +233,22 @@ describe('the board: two selected frames + G compose a root', () => {
     item!.click()
     await vi.waitFor(() => expect(host.calls).toEqual([`add-team:${ref('A')}`]))
   })
+  it('blocks board pointer gestures and shortcuts while the root compose dialog is open', () => {
+    const b = board(fakeHost().io)
+    b.press(b.head('A')); b.press(b.head('B'), true)
+    b.key(b.view.root, 'g')
+    expect(b.dialog()).not.toBeNull()
+    const before = b.view.snapshotDoc()
+    // Dragging a frame head behind the open root compose dialog must not move it or dirty layout
+    const head = b.head('A')
+    head.dispatchEvent(new MouseEvent('pointerdown', { button: 0, bubbles: true, cancelable: true, clientX: 20, clientY: 20 }))
+    head.dispatchEvent(new MouseEvent('pointermove', { button: 0, bubbles: true, cancelable: true, clientX: 220, clientY: 220 }))
+    head.dispatchEvent(new MouseEvent('pointerup', { button: 0, bubbles: true, cancelable: true, clientX: 220, clientY: 220 }))
+    expect(b.view.snapshotDoc()).toEqual(before)
+    expect(b.onDirty).not.toHaveBeenCalled()
+    // Pressing Ctrl+K behind the open root compose dialog must not steal focus to search
+    const search = b.view.root.querySelector<HTMLInputElement>('.p-search-input')!
+    b.view.root.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true, cancelable: true }))
+    expect(document.activeElement).not.toBe(search)
+  })
 })

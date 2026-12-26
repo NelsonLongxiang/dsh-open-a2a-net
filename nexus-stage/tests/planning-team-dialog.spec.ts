@@ -173,6 +173,13 @@ it.each(['left the network', 'is gone'])('a ticked session that %s meanwhile: ch
   expect(b.actions).toEqual([]); expect(b.wrong()).toContain('重新选择'); expect(b.field().value).toBe('核对组')
 })
 
+it('a session is found by its handle and by its id too', async () => {
+  const b = board([], async () => lying(9)); b.press('建队'); await settled()
+  for (const [words, names] of [['DSH/A', ['甲']], ['s7', ['旧会话 7']], ['books', ['旧会话 1', '旧会话 3', '旧会话 5', '旧会话 7']]] as const) {
+    look(b, words); expect(b.rows().map(row => row.querySelector('.p-nodename')!.textContent), words).toEqual(names)
+  }
+})
+
 it('a press can focus a field, the wheel scrolls the list, and the board behind stays as it is', () => {
   const b = board(); b.press('建队')
   const zoom = () => /\d+%/.exec(b.v.root.querySelector('.p-toolbar')!.textContent!)![0], before = zoom()

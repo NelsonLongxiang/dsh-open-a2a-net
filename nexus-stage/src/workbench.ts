@@ -832,82 +832,82 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
   }
 
   function renderHosts(): void {
-    const pane = clear(hostsList)
-    if (last === null) {
-      updateHostsBadge()
-      return
+    updateHostsBadge()
+    const { place, text, settle } = inPlace(hostsList)
+    if (last === null) { settle(); return }
+    const kept = new Map(Array.from(hostsList.children, node => [(node as HTMLElement).dataset.key, node as HTMLElement]))
+    const line = (key: string, className: string): HTMLElement => {
+      const node = kept.get(key) ?? el('div', className)
+      node.dataset.key = key; place(hostsList, node)
+      return node
     }
     const now = deps.now()
     const peers = [...(last.peers ?? [])].sort((a, b) => {
       const rank = (row: { link?: string }): number => row.link === 'linked' ? 0 : 1
       return rank(a) - rank(b) || (b.score ?? 0) - (a.score ?? 0)
     })
-    updateHostsBadge()
-    const why = (text: string): void => { pane.appendChild(el('div', 'wb-host-why')).textContent = text }
+    const why = (of: string, words: string): void => { text(line(`why ${of}`, 'wb-host-why'), words) }
     /** What a login answers to one who brings no password: another host is turned away by it like anybody. */
     const isLogin = ({ status, moved }: Shut): boolean => moved === undefined && (status === 401 || status === 403 || (status >= 300 && status < 400))
     const { peerPort, addressShut } = last.host ?? {}
-    if (peerPort?.open === false) why(`给别的宿主用的端口 ${String(peerPort.port)} 没有开成${peerPort.why === undefined ? '' : `（${peerPort.why}）`}。多半是 DSH 前面的登录还占着这个号：给登录换一个端口，本机每 5 秒再试一次。`)
+    if (peerPort?.open === false) why('', `给别的宿主用的端口 ${String(peerPort.port)} 没有开成${peerPort.why === undefined ? '' : `（${peerPort.why}）`}。多半是 DSH 前面的登录还占着这个号：给登录换一个端口，本机每 5 秒再试一次。`)
     else if (addressShut !== undefined) {
       const next = addressShut.moved !== undefined ? `它转到 ${addressShut.moved}：把 originClaimUrl 改成那个地址，别的宿主的 peers 里也用它。`
         : !isLogin(addressShut) ? ''
           : peerPort === undefined ? 'DSH 前面的登录把它们也挡在外面，给 A2A 开一个独立端口（peerPort）就好，登录照旧。'
             : new URL(addressShut.url).port === String(peerPort.port) ? `那个地址上的 ${String(peerPort.port)} 还被 DSH 前面的登录占着：给登录换一个端口。`
               : `那里是 DSH 前面的登录；给它们开的端口是 ${String(peerPort.port)}，把 originClaimUrl 改成它的地址。`
-      why(`别的宿主进不来：它们在 ${addressShut.url} 读本机名片，得到的是 HTTP ${String(addressShut.status)}。${next}`)
+      why('', `别的宿主进不来：它们在 ${addressShut.url} 读本机名片，得到的是 HTTP ${String(addressShut.status)}。${next}`)
     }
     if (peers.length === 0) {
-      pane.appendChild(el('div', 'wb-nodelist-empty')).textContent = '暂无 tracked peer——配 peers 种子或等 referral 到达'
-      return
+      text(line('none', 'wb-nodelist-empty'), '暂无 tracked peer——配 peers 种子或等 referral 到达')
     }
     for (const row of peers) {
-      const host = peerHostOf(row.url)
-      const lineEl = el('div', 'wb-host-row')
+      const host = peerHostOf(row.url), name = row.name !== undefined && row.name !== '' ? row.name : host
+      const lineEl = line(row.url, 'wb-host-row')
+      const part = (className: string, words = ''): HTMLElement => {
+        const node = lineEl.querySelector<HTMLElement>(`.${className}`) ?? el('span', className)
+        place(lineEl, node); text(node, words)
+        return node
+      }
       // Health lamp (gh#24 semantics): recency alone lied — a FAILED fresh
       // contact glowed green. Tiers by age: ≤60s live / ≤5min warm /
       // beyond cold, overridden by the OUTCOME: a recent failure (≤5min)
       // is red regardless of the live/warm band, and a never-contacted
       // peer is the hollow unknown state.
-      const lamp = el('span', 'wb-host-lamp')
+      const lamp = part('wb-host-lamp')
       const last = row.lastContactAt
       const age = last === undefined ? undefined : now - last
       const ok = row.lastContactOk
-      if (age === undefined) lamp.classList.add('is-unknown')
-      else if (ok === false && age <= 5 * 60_000) lamp.classList.add('is-fail')
-      else if (age <= 60_000) lamp.classList.add('is-live')
-      else if (age <= 5 * 60_000) lamp.classList.add('is-warm')
-      else lamp.classList.add('is-cold')
+      lamp.className = `wb-host-lamp ${age === undefined ? 'is-unknown' : ok === false && age <= 5 * 60_000 ? 'is-fail'
+        : age <= 60_000 ? 'is-live' : age <= 5 * 60_000 ? 'is-warm' : 'is-cold'}`
       lamp.title = last === undefined
         ? '尚无接触记录'
         : `最近接触 ${ageText(last, now)}${ok === false ? '（失败）' : ok === true ? '（成功）' : ''}`
-      lineEl.appendChild(lamp)
       // Label: the peer's published name, host fallback.
-      lineEl.appendChild(el('span', 'wb-host-name')).textContent = row.name !== undefined && row.name !== '' ? row.name : host
+      part('wb-host-name', name)
       // W-A badge: link class + verified mark.
-      const badge = el('span', `wb-host-badge ${row.link === 'linked' ? 'is-linked' : 'is-stranger'}`)
-      badge.textContent = `${row.link === 'linked' ? 'linked' : 'stranger'} ${row.verified === true ? '✓' : '✗'}`
+      const badge = part('wb-host-badge', `${row.link === 'linked' ? 'linked' : 'stranger'} ${row.verified === true ? '✓' : '✗'}`)
+      badge.className = `wb-host-badge ${row.link === 'linked' ? 'is-linked' : 'is-stranger'}`
       // The tooltip follows the verified mark (gh#24): a linked ✗ must not
       // claim a valid signature.
       badge.title = row.link === 'linked'
         ? `已建立运营者链接（互种、经中继配对或 canvas 引用）；${row.verified === true ? '验签有效' : '尚未持有验签通过的卡片'}`
         : '无运营者关系（验签 ≠ 关系）'
-      lineEl.appendChild(badge)
       // Version chip from the warm card.
-      if (row.version !== undefined && row.version !== '') {
-        lineEl.appendChild(el('span', 'wb-host-ver')).textContent = row.version
-      }
-      lineEl.appendChild(el('span', 'wb-host-url mono')).textContent = host
+      if (row.version !== undefined && row.version !== '') part('wb-host-ver', row.version)
+      part('wb-host-url', host).classList.add('mono')
       lineEl.setAttribute('role', 'button')
       lineEl.tabIndex = 0
       lineEl.title = `${row.url} · score ${String(row.score ?? 0)}`
-      const drill = (): void => { openChat({ kind: 'peer', id: `peer-${host}`, title: row.name !== undefined && row.name !== '' ? row.name : host, sub: host, url: row.url }) }
-      lineEl.addEventListener('click', drill)
-      lineEl.addEventListener('keydown', ev => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); drill() } })
-      pane.appendChild(lineEl)
+      const drill = (): void => { openChat({ kind: 'peer', id: `peer-${host}`, title: name, sub: host, url: row.url }) }
+      lineEl.onclick = drill
+      lineEl.onkeydown = ev => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); drill() } }
       const shut = ok === false ? row.lastContactShut : undefined
-      if (shut?.moved !== undefined) why(`这个地址转到 ${shut.moved}：把本机 peers 里的这一条改成它。`)
-      else if (shut !== undefined && isLogin(shut)) why(`那边的 DSH 前面有登录（HTTP ${String(shut.status)}），把本机也挡在外面：名片读不到，消息送不进去。请那边给 A2A 开一个独立端口（peerPort）。`)
+      if (shut?.moved !== undefined) why(row.url, `这个地址转到 ${shut.moved}：把本机 peers 里的这一条改成它。`)
+      else if (shut !== undefined && isLogin(shut)) why(row.url, `那边的 DSH 前面有登录（HTTP ${String(shut.status)}），把本机也挡在外面：名片读不到，消息送不进去。请那边给 A2A 开一个独立端口（peerPort）。`)
     }
+    settle()
   }
 
   // ── Ledger pane (wb-ledger) ──
@@ -1174,11 +1174,13 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
   let ownerPanelOpen = false
   const recoveryOwner = deps.requestRecovery ? createReceiverRecovery(deps.requestRecovery, () => ownerPanelOpen) : undefined
   let ownerState: { seatNames: Record<string, string>; teamScope: boolean; announce: boolean; announceRestartPending: boolean } | null = null
+  let ownerUnread = '' // why the settings could not be read
   function renderOwnerPanel(): void {
     renderInspector()
     if (!ownerPanelOpen) return
     void deps.ownerSettingsRead?.().then(result => {
       if (!ownerPanelOpen) return
+      ownerUnread = result.ok === true ? '' : `没读到：${result.error ?? '宿主没有说明原因'}。关上再打开，会再读一次。`
       if (result.ok !== true) { ownerState = null; renderInspector(); return }
       seatEditor = undefined
       ownerState = {
@@ -1203,7 +1205,7 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
     const { put, place, text, settle } = cardOf('owner')
     if (recoveryOwner) { recoveryOwner.refresh(); place(recoveryOwner.root) }
     if (deps.ownerSettingsRead === undefined) put('none', hint, '此宿主未提供主人设置面（旧版本）——升级后可用。')
-    else if (ownerState === null) put('reading', hint, '读取中…')
+    else if (ownerState === null) text(put('reading', hint), ownerUnread === '' ? '读取中…' : ownerUnread)
     else {
       const st = ownerState
       place(seatEditor ??= createSeatNameEditor(last?.sessions ?? [], st.seatNames, async seatNames => {
