@@ -41,6 +41,7 @@ describe('#933 pairing banner', () => {
     await flush(); await flush()
     expect(act).toHaveBeenCalledWith({ action: 'pair-approve', id: 'pair-1' })
     expect(banner.root.textContent).toContain('已允许')
+    expect(banner.root.querySelector('.is-danger')).toBeNull()
     rows = [row({ id: 'pair-2' })]
     await banner.refresh(); await flush()
     button(banner.root, '拒绝').click(); rows = []
@@ -53,7 +54,7 @@ describe('#933 pairing banner', () => {
     await banner.refresh(); await flush()
     button(banner.root, '允许').click()
     await flush(); await flush()
-    expect(banner.root.textContent).toContain('需要你在这台节点的浏览器里登录')
+    expect(banner.root.querySelector('.is-danger')!.textContent).toContain('需要你在这台节点的浏览器里登录')
   })
   it('odd rows from the host are not shown: a bad code, a missing id, a time that is none', () => {
     expect(pairingOf(row({ code: '<b>XX</b>' }))).toBeUndefined()

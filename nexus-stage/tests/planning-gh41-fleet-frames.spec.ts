@@ -59,6 +59,19 @@ describe('gh#41 remote org frames + fleet drop fork', () => {
     v.destroy()
   }, 15_000)
 
+  it('#197: a member known by its key as well as its address is marked too', () => {
+    const v = createPlanningView({ onDirty: vi.fn(), onLampClick: vi.fn(), onCanvasAction: vi.fn(async () => true), now: () => NOW })
+    document.body.appendChild(v.root)
+    const ref = 'peerzone/d659a8f9@0a1b2c3d', row = { ...input.remoteTeams![0]!, memberRef: ref }
+    const known: PlanningInput = { ...input, remoteTeams: [row], peerOrg: [{ ...input.peerOrg![0]!, org: [{ ...input.peerOrg![0]!.org![0]!, members: [ref] }] }] }
+    v.reconcile(known)
+    const card = v.root.querySelector<HTMLElement>('.p-node[data-id="member-peerzone-d659a8f9-0a1b2c3d"]')!
+    expect(card.classList.contains('is-unreachable')).toBe(false)
+    v.reconcile({ ...known, remoteTeams: [{ ...row, unreachable: true }] })
+    expect(card.classList.contains('is-unreachable')).toBe(true)
+    v.destroy()
+  })
+
   it('#197: unreachable peer leaves frame, peer card and member card visible but weak; recovery clears warning', () => {
     const v = createPlanningView({ onDirty: vi.fn(), onLampClick: vi.fn(), onCanvasAction: vi.fn(async () => true), now: () => NOW })
     document.body.appendChild(v.root)

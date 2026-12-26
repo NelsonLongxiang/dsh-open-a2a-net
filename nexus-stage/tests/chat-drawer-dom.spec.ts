@@ -411,6 +411,9 @@ describe('chat drawer (wb-chat)', () => {
     d.open({ kind: 'log', id: 'session-99998888-archived', title: '…98888-archived', sub: '档案' })
     expect(d.root.querySelector('.wb-dispatch-form')).toBeNull()
     expect(q(d.root, '.wb-chat-readonly').textContent).toContain('只读日志')
+    // What can only be read is scrolled by keys at once; a name that is cut off is whole under the pointer.
+    expect(document.activeElement).toBe(q(d.root, '.wb-chat-thread'))
+    expect(['.wb-chat-title', '.wb-chat-sub'].map(part => q(d.root, part).title)).toEqual(['…98888-archived', '档案'])
     d.open({ kind: 'peer', id: 'peer-10.0.0.5:8787', title: 'http://10.0.0.5:8787', sub: '10.0.0.5:8787', url: 'http://10.0.0.5:8787' })
     expect(q(d.root, '.wb-chat-readonly').textContent).toContain('对端主机')
     const btn = q(d.root, '.wb-chat-info-btn')

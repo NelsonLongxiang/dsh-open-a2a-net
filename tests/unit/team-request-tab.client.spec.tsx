@@ -81,6 +81,38 @@ describe('the request view', () => {
     render(<TeamRequestTab t={t} />)
     await screen.findByText(en['team.unreadable'])
   })
+
+  it('asks again by itself: a list that could not be read comes later, a failed read leaves what is there, a refusal takes it away', async () => {
+    let teams = { status: 500, body: {} as unknown }
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => { const { status, body } = url.startsWith('/__dsh_a2a/superagent/teams') ? teams : { status: 200, body: {} }; return { ok: status < 300, status, json: async () => body } as Response }))
+    const next = (status: number, body: unknown = {}): void => { teams = { status, body }; fireEvent(document, new Event('visibilitychange')) }
+    render(<TeamRequestTab t={t} />)
+    await screen.findByText(en['team.unreadable'])
+    next(200, bound)
+    fireEvent.change(await waitFor(box), { target: { value: '做' } })
+    next(500)
+    await new Promise(resolve => { setTimeout(resolve, 20) })
+    expect(box().value).toBe('做')
+    next(401)
+    await screen.findByText(en['team.denied'])
+  })
+
+  it('what is on its way cannot be changed until the answer is there; the Enter that ends a word in an input method sends nothing', async () => {
+    const f = serve(bound), answered = f.getMockImplementation()!
+    let answer = (): void => {}
+    const held = new Promise<void>(resolve => { answer = resolve })
+    f.mockImplementation(async (url, init) => { if (init?.method === 'POST') await held; return await answered(url, init) })
+    render(<TeamRequestTab t={t} />)
+    fireEvent.change(await waitFor(box), { target: { value: '做' } })
+    fireEvent.keyDown(box(), { key: 'Enter', ctrlKey: true, isComposing: true })
+    expect(box().readOnly).toBe(false)
+    fireEvent.keyDown(box(), { key: 'Enter', ctrlKey: true })
+    const locked = (): boolean[] => [box().readOnly, (screen.getByRole('combobox') as HTMLSelectElement).disabled, (screen.getByRole('button', { name: en['team.addFiles'] }) as HTMLButtonElement).disabled]
+    await waitFor(() => { expect(locked()).toEqual([true, true, true]) })
+    answer()
+    await waitFor(() => { expect(locked()).toEqual([false, false, false]) })
+    expect(posts(f)).toHaveLength(1)
+  })
 })
 
 describe('one view for requests and decisions', () => {
@@ -166,6 +198,25 @@ describe('several teams', () => {
     expect(posts(f)[0]).toEqual({ action: 'request', text: '写文档', teamId: 'aaaaaaaa' })
     expect(screen.getByRole('status').textContent).toContain('docs')
   })
+
+  it('what is written stays for the team it was written to, whatever a later list says', async () => {
+    let teams = [row('aaaaaaaa', 'docs'), row('bbbbbbbb', 'finance')]
+    const f = serve({ get teams() { return teams } }, 200, () => ({ status: 409, body: { ok: false, error: 'the team is not bound' } }))
+    const next = async (...rows: typeof teams): Promise<void> => { teams = rows; fireEvent(document, new Event('visibilitychange')); await new Promise(resolve => { setTimeout(resolve, 20) }) }
+    const chosen = (): string | null => (screen.getByRole('combobox') as HTMLSelectElement).selectedOptions[0]!.textContent
+    render(<TeamRequestTab t={t} />)
+    fireEvent.change(await waitFor(box), { target: { value: '写文档' } })
+    await next(row('', 'ops'), row('aaaaaaaa', 'docs'))
+    expect(chosen()).toBe('docs')
+    await next(row('', 'ops'))
+    expect(chosen()).toBe('docs')
+    fireEvent.click(screen.getByRole('button', { name: en['team.send'] }))
+    await waitFor(() => { expect(screen.getByRole('status').textContent).toContain('the team is not bound') })
+    expect(posts(f)).toEqual([{ action: 'request', text: '写文档', teamId: 'aaaaaaaa' }])
+    // Nothing written: the choice is the list's.
+    fireEvent.change(box(), { target: { value: '' } })
+    expect(chosen()).toBe('ops')
+  })
   it('grants files to the team chosen', async () => {
     const f = serve({ teams: [row('', 'ops'), row('aaaaaaaa', 'docs')] })
     render(<TeamRequestTab t={t} />)
@@ -211,6 +262,15 @@ describe('a team on another instance', () => {
     expect(screen.getByText(/冒充的/).textContent).toContain(en['team.sentUnverified'])
     expect(screen.getByText(/要你选/).textContent).toContain('A 还是 B')
     expect(f.mock.calls.some(([url]) => url === '/__dsh_a2a/superagent/teams?session=session-aaaaaaaa')).toBe(true)
+  })
+  it('what another session sent is not shown for this one, also when its own cannot be read', async () => {
+    const body = { teams: [remote], sent: [{ taskId: 't-1', address: remote.address, brief: '第一件', at: '2026-11-13T00:00:00Z', returns: [] }] }
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => { const status = url.endsWith('=session-bbbbbbbb') ? 500 : 200; return { ok: status < 300, status, json: async () => body } as Response }))
+    const view = render(<TeamRequestTab t={t} sessionId="session-aaaaaaaa" />)
+    await screen.findByText('far · 第一件')
+    view.rerender(<TeamRequestTab t={t} sessionId="session-bbbbbbbb" />)
+    await screen.findByText(en['team.unreadable'])
+    expect(screen.queryByText('far · 第一件')).toBeNull()
   })
   it('keeps the text and shows why when the route is refused', async () => {
     serve({ teams: [remote] }, 200, () => ({ status: 200, body: { ok: false, error: 'join this session first' } }))

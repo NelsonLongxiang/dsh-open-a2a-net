@@ -123,3 +123,87 @@ it('a new team of sessions the host has not loaded: answers from before the last
     expect(px(el, 'top')).toBeGreaterThanOrEqual(px(frame, 'top')); expect(px(el, 'top')).toBeLessThan(px(frame, 'top') + px(frame, 'height'))
   }
 })
+
+it.each([
+  ['/__dsh_a2a/state', 'state 轮询失败：宿主 20 秒没有回应'], ['/__dsh_a2a/canvas-layout', 'canvas layout 获取失败：宿主 20 秒没有回应'], ['/__dsh_a2a/nodes', undefined],
+])('a host slow at %s is asked once at a time; given up on, it is asked again', async (slow, words) => {
+  const limits: AbortController[] = [], waiting: Array<() => void> = [], asked: string[] = []
+  vi.spyOn(AbortSignal, 'timeout').mockImplementation(ms => { expect(ms).toBe(20_000); const c = new AbortController(); limits.push(c); return c.signal })
+  const answers: Record<string, unknown> = { '/__dsh_a2a/state': state, '/__dsh_a2a/session-log': { ok: true, sessions: [], count: 0 } }
+  vi.stubGlobal('fetch', vi.fn((path: string, init?: RequestInit) => {
+    asked.push(path)
+    const answer = () => Response.json(answers[path] ?? { ok: true, layout: null, bindings: [], teams: [] })
+    if (path !== slow || waiting.length > 0) return Promise.resolve(answer())
+    return new Promise<Response>((done, fail) => { waiting.push(() => { done(answer()) }); init?.signal?.addEventListener('abort', () => { fail(init.signal!.reason) }) })
+  }))
+  const times = () => asked.filter(path => path === '/__dsh_a2a/state').length
+  await import('../src/main')
+  await vi.advanceTimersByTimeAsync(9_500); expect([times(), waiting.length]).toEqual([1, 1])
+  limits.at(-1)!.abort(new DOMException('signal timed out', 'TimeoutError')); await vi.advanceTimersByTimeAsync(100)
+  const badge = [...document.querySelectorAll<HTMLElement>('[role=alert]')].find(e => e.style.display === 'block')
+  expect(badge?.textContent).toBe(words)
+  await vi.advanceTimersByTimeAsync(3_000); expect(times()).toBe(2)
+  expect(badge?.style.display).toBe(words === undefined ? undefined : 'none')
+  await vi.advanceTimersByTimeAsync(3_000); expect(times()).toBe(3)
+  vi.mocked(AbortSignal.timeout).mockRestore()
+})
+
+it.each(['comes', 'is given up on'])('an answer that was asked for before the one shown and %s after it changes nothing', async how => {
+  const held: Array<{ done(answer: Response): void; fail(why: unknown): void }> = []
+  vi.stubGlobal('fetch', vi.fn((path: string) => path === '/__dsh_a2a/state' ? new Promise<Response>((done, fail) => { held.push({ done, fail }) })
+    : Promise.resolve(Response.json({ ok: true, sessions: [], count: 0, layout: null, bindings: [], teams: [] }))))
+  const named = (name: string): Response => Response.json({ ...state, sessions: [{ ...session, name }] })
+  const shown = (): Array<string | null> => [...document.querySelectorAll('.wb-item-label')].map(label => label.textContent)
+  await import('../src/main')
+  document.dispatchEvent(new Event('visibilitychange'))
+  // The pages of the cases above still listen to this document: this one's are the first and the last.
+  await vi.waitFor(() => expect(held.length).toBeGreaterThan(1))
+  held.at(-1)!.done(named('新名字')); await vi.advanceTimersByTimeAsync(100)
+  expect(shown()).toContain('新名字')
+  if (how === 'comes') held[0]!.done(named('旧名字')); else held[0]!.fail(new DOMException('signal timed out', 'TimeoutError'))
+  await vi.advanceTimersByTimeAsync(100)
+  expect(shown()).toContain('新名字')
+  expect([...document.querySelectorAll<HTMLElement>('[role=alert]')].filter(badge => badge.style.display === 'block')).toEqual([])
+  // The clock goes on, and the next one is shown.
+  await vi.advanceTimersByTimeAsync(3_000); held.at(-1)!.done(named('再改名')); await vi.advanceTimersByTimeAsync(100)
+  expect(shown()).toContain('再改名')
+})
+
+it.each(['comes', 'is given up on'])('a layout that was asked for before the state shown and %s after it changes nothing on the board', async how => {
+  const held: Array<{ done(answer: Response): void; fail(why: unknown): void }> = []
+  let name = '旧名字'
+  vi.stubGlobal('fetch', vi.fn((path: string) => path === '/__dsh_a2a/canvas-layout' ? new Promise<Response>((done, fail) => { held.push({ done, fail }) })
+    : Promise.resolve(Response.json(path === '/__dsh_a2a/state' ? { ...state, sessions: [{ ...session, name }], canvas: { teams: [{ ...state.canvas.teams[0]!, members: [{ id: session.id }] }] } } : { ok: true, sessions: [], count: 0, bindings: [], teams: [] }))))
+  const board = (): string[] => [...document.querySelectorAll('.p-node')].map(e => /[新旧]名字/.exec(e.textContent!)?.[0] ?? e.textContent!), none = (): Response => Response.json({ ok: true, layout: null })
+  const faults = (): Element[] => [...document.querySelectorAll<HTMLElement>('[role=alert]')].filter(badge => badge.style.display === 'block')
+  await import('../src/main')
+  await vi.waitFor(() => expect(held).toHaveLength(1))
+  name = '新名字'; document.dispatchEvent(new Event('visibilitychange'))
+  await vi.waitFor(() => expect(held.length).toBeGreaterThan(1)); await vi.advanceTimersByTimeAsync(100)
+  if (how === 'comes') { held.at(-1)!.done(none()); await vi.advanceTimersByTimeAsync(100); expect(board()).toEqual(['新名字']); held[0]!.done(none()) }
+  else { held[0]!.fail(new DOMException('signal timed out', 'TimeoutError')); await vi.advanceTimersByTimeAsync(100); expect(faults()).toEqual([]); held.at(-1)!.done(none()) }
+  await vi.advanceTimersByTimeAsync(100)
+  expect([board(), faults()]).toEqual([['新名字'], []])
+})
+
+it.each([
+  ['confirmed', () => Response.json({ ok: true }), undefined], ['refused', () => Response.json({ ok: false, error: '席位不在本机' }, { status: 409 }), '没有成功：席位不在本机'],
+  ['no words', () => new Response('<html>bad gateway', { status: 502 }), '没有成功：HTTP 502'],
+] as const)('whether a member takes work: %s', async (_kind, answer, words) => {
+  const seat = { ...session, accepting: true }, now = { ...state, sessions: [seat], canvas: { teams: [{ name: 'test-team', team: 'dsh/canvas/test-team', members: [{ id: seat.id, live: true, joined: true }] }] } }
+  const asked: Array<[string, unknown]> = []
+  vi.stubGlobal('fetch', vi.fn(async (path: string, init?: RequestInit) => {
+    asked.push([path, init?.body === undefined ? undefined : JSON.parse(String(init.body))])
+    if (path === '/__dsh_a2a/user/member/accept') return answer()
+    return Response.json(path === '/__dsh_a2a/state' ? now : { ok: true, sessions: [], count: 0, layout: null, bindings: [], teams: [] })
+  }))
+  await import('../src/main')
+  await vi.waitFor(() => expect(document.querySelector('.wb-dir-group')).not.toBeNull())
+  ;[...document.querySelectorAll<HTMLElement>('.wb-item-label')].find(item => item.textContent === 'test-team')!.click()
+  const press = document.querySelector<HTMLButtonElement>('.wb-inspector .wb-member-row .wb-member-submit')!, before = asked.length
+  press.click()
+  await vi.waitFor(() => expect(press.hasAttribute('aria-busy')).toBe(false))
+  expect(asked[before]).toEqual(['/__dsh_a2a/user/member/accept', { id: seat.id, action: 'off' }])
+  expect(press.parentElement!.nextElementSibling?.matches('[role=alert]') === true ? press.parentElement!.nextElementSibling.textContent : undefined).toBe(words)
+  expect(asked.slice(before + 1).some(([path]) => path === '/__dsh_a2a/state')).toBe(words === undefined) // taken: read back at once
+})

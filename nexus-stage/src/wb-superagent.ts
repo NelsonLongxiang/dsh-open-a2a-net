@@ -23,6 +23,7 @@ import { createPairingsBanner, type PairingsDeps } from './wb-pairings'
 import { createAssistantCallsGroup, type AssistantCallsDeps } from './wb-assistant-calls'
 import { createAssistantScopeSection, type AssistantScopeDeps } from './wb-assistant-scope'
 import { shortSessionId } from './short-session-id'
+import { submitsWith } from './wb-names'
 
 type Json = Record<string, unknown>
 
@@ -474,23 +475,30 @@ export function createSuperagentPane(deps: SuperagentPaneDeps): SuperagentPane {
     const confirm = el('button', 'wb-btn wb-btn-primary', '添加')
     confirm.type = 'button'
     confirm.addEventListener('click', () => {
-      if (canvas.value === '' || router.value === '') { note.textContent = '先选画布团队和总工'; return }
-      void deps.addTeam?.(canvas.value, router.value).then((out) => {
-        if (out.ok !== true) { note.textContent = `没有添加成功：${String(out.error ?? '未知原因')}`; return }
-        addTeamBox.hidden = true
-        addTeamToggle.setAttribute('aria-expanded', 'false')
-        note.textContent = `已新增团队 ${canvas.value}`
+      if (confirm.getAttribute('aria-busy') === 'true') return
+      const empty = [canvas, router].find(choice => choice.value === '')
+      if (empty !== undefined) { say('先选画布团队和总工', 'danger'); empty.focus(); return }
+      confirm.setAttribute('aria-busy', 'true')
+      void deps.addTeam!(canvas.value, router.value).catch((error: unknown): Json => ({ error: String(error) })).then((out) => {
+        confirm.removeAttribute('aria-busy')
+        if (out.ok !== true) { say(`没有添加成功：${String(out.error ?? '未知原因')}`, 'danger'); return }
+        shutAddTeam()
+        say(`已新增团队 ${canvas.value}`)
         switchTeam(String(out.id ?? ''))
       })
     })
     addTeamBox.replaceChildren(canvas, router, confirm, el('div', 'wb-sa-hint', '先在画布上建队。总工用 superagent-router 预设，且必须在这个画布里。'))
     addTeamBox.hidden = false
     addTeamToggle.setAttribute('aria-expanded', 'true')
+    canvas.focus()
   }
-  addTeamToggle.addEventListener('click', () => {
-    if (addTeamBox.hidden) openAddTeam()
-    else { addTeamBox.hidden = true; addTeamToggle.setAttribute('aria-expanded', 'false') }
-  })
+  function shutAddTeam(): void {
+    if (addTeamBox.contains(document.activeElement)) addTeamToggle.focus()
+    addTeamBox.hidden = true
+    addTeamToggle.setAttribute('aria-expanded', 'false')
+  }
+  addTeamToggle.addEventListener('click', () => { if (addTeamBox.hidden) openAddTeam(); else shutAddTeam() })
+  addTeamBox.addEventListener('keydown', ev => { if (ev.key === 'Escape') { ev.preventDefault(); shutAddTeam() } })
 
   const navButtons = new Map<SaView, HTMLButtonElement>()
   for (const def of VIEWS) {
@@ -516,20 +524,12 @@ export function createSuperagentPane(deps: SuperagentPaneDeps): SuperagentPane {
     navButtons.get(next)?.focus()
   })
 
-  /** Ctrl/⌘ + Enter in a box does what the button under it does; held down it does so once, also when that is refused. */
-  const submitsWith = (box: HTMLTextAreaElement, submit: () => void): void => {
-    box.onkeydown = ev => {
-      if (ev.key !== 'Enter' || ev.isComposing || !(ev.metaKey || ev.ctrlKey) || box.value.trim() === '') return
-      ev.preventDefault()
-      if (!ev.repeat) submit()
-    }
-  }
   // Inputs that survive the poll.
   const requestBox = el('textarea', 'wb-sa-input')
   requestBox.rows = 3
   requestBox.placeholder = '向团队提一个需求：说清楚要什么、范围多大（Ctrl/⌘ + Enter 提交）'
   requestBox.setAttribute('aria-label', '需求内容')
-  const submitRequest = (): void => { void send({ action: 'request', text: requestBox.value }, () => { clearDraft(requestBox) }, '需求已提交，等总工决定') }
+  const submitRequest = (): void => { sendText(requestBox, '需求', { action: 'request' }, '需求已提交，等总工决定') }
   const requestSend = el('button', 'wb-btn wb-btn-primary', '提交需求')
   requestSend.type = 'button'
   requestSend.addEventListener('click', submitRequest)
@@ -570,12 +570,20 @@ export function createSuperagentPane(deps: SuperagentPaneDeps): SuperagentPane {
     const same = JSON.stringify([last?.selectedTeam, body])
     if (onTheWay.has(same)) return false
     onTheWay.add(same)
+    say('正在提交…')
     try {
       const result = await deps.act(body)
       if (result.ok === true) { done?.(); say(okText); deps.refresh(); return true }
       say(`没有成功：${String(result.error ?? result.code ?? '未知原因')}`, 'danger')
     } catch (error) { say(`没有成功：${String(error)}`, 'danger') } finally { onTheWay.delete(same) }
     return false
+  }
+
+  /** What is written in a box, sent; the box is empty then. With nothing written it is asked for. */
+  function sendText(box: HTMLTextAreaElement, what: string, body: Json, okText: string): void {
+    if (box.value.trim() !== '') { void send({ ...body, text: box.value }, () => { clearDraft(box) }, okText); return }
+    say(`先写${what}`, 'danger')
+    box.focus()
   }
 
   /** A router picker lists a joined session that is not loaded too: it can be picked, and is told apart. */
@@ -712,7 +720,7 @@ export function createSuperagentPane(deps: SuperagentPaneDeps): SuperagentPane {
         card.appendChild(el('div', 'wb-sa-hint wb-sa-needs-input', '这个问题有需要你填写的选项，请到「等你拍板」作答'))
       } else if (opts.answer === true && ticket.stage?.action === 'answer') {
         if (thread !== undefined) {
-          const sendAnswer = (): void => { void send({ action: 'request', text: box.value, thread }, () => { clearDraft(box) }, '回答已送出') }
+          const sendAnswer = (): void => { sendText(box, '回答', { action: 'request', thread }, '回答已送出') }
           const box = draftFor(thread, '回答这个问题', '回答这个问题（会作为这条需求的后续消息送给成员；Ctrl/⌘ + Enter 发送）', sendAnswer)
           const answer = el('button', 'wb-btn wb-btn-primary', '回答')
           answer.type = 'button'
@@ -721,7 +729,7 @@ export function createSuperagentPane(deps: SuperagentPaneDeps): SuperagentPane {
           actions.appendChild(answer)
         } else {
           // Its requester is an agent, so the question is the owner's to answer here.
-          const sendAnswer = (): void => { void send({ action: 'answer', ticket_id: ticket.id, text: box.value }, () => { clearDraft(box) }, '回答已送出') }
+          const sendAnswer = (): void => { sendText(box, '回答', { action: 'answer', ticket_id: ticket.id }, '回答已送出') }
           const box = draftFor(`ticket:${ticket.id}`, '回答这个问题', '回答这个问题（请求方是 agent，由你来答，答复会送给成员；Ctrl/⌘ + Enter 发送）', sendAnswer)
           const answer = el('button', 'wb-btn wb-btn-primary', '回答')
           answer.type = 'button'
@@ -803,7 +811,7 @@ export function createSuperagentPane(deps: SuperagentPaneDeps): SuperagentPane {
         line.append(el('span', 'wb-sa-who', '团队'), el('span', 'wb-sa-text', r.message.text), el('span', 'wb-sa-when', r.status === 'sent' ? '' : r.status))
         card.appendChild(line)
       }
-      const sendMore = (): void => { void send({ action: 'request', text: box.value, thread: thread.ref.id }, () => { clearDraft(box) }, '已追加') }
+      const sendMore = (): void => { sendText(box, '要追加的话', { action: 'request', thread: thread.ref.id }, '已追加') }
       const box = draftFor(thread.ref.id, '在这条需求下追加', '在这条需求下追加（补充、回答、或要求停止；Ctrl/⌘ + Enter 发送）', sendMore)
       const more = el('button', 'wb-btn', '追加')
       more.type = 'button'
@@ -1087,7 +1095,7 @@ export function createSuperagentPane(deps: SuperagentPaneDeps): SuperagentPane {
         const text = input.value.trim()
         if (text === '') return null
         const slash = text.indexOf('/')
-        if (slash <= 0 || slash === text.length - 1) { say('模型写成 provider/model，例如 deepseek/deepseek-chat', 'danger'); return undefined }
+        if (slash <= 0 || slash === text.length - 1) { say('模型写成 provider/model，例如 deepseek/deepseek-chat', 'danger'); input.focus(); return undefined }
         return { provider: text.slice(0, slash), model: text.slice(slash + 1) }
       }
       const routerPick = pick(routerModel), memberPick = pick(memberModel)

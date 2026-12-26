@@ -155,8 +155,8 @@ export interface HostPairingsDeps extends OwnerFace {
   readonly relayGrants?: OwnerFace
   /** `/__dsh_a2a/owner-settings`: the switch every host of a relayed pair needs on. */
   readonly settings?: OwnerFace
-  /** Optional clipboard writer for copying the full one-time invite without rendering `nonce` in the DOM. */
-  copy?(text: string): Promise<void>
+  /** Copies the whole one-time invite, whose `nonce` the page never shows. Says whether it is there now. */
+  copy(text: string): Promise<boolean>
   /** Optional clock for invite-expiry checks (defaults to `Date.now`). */
   now?(): number
   /** Optional hook invoked after each refresh updates `waiting()`. */
@@ -519,18 +519,16 @@ export function createHostPairingsPanel(deps: HostPairingsDeps): HostPairingsPan
     el('div', 'wb-sa-hint', '两台主机互相连不上、又都与本机配对时，在这里批准，请求就由本机转发。批准后两台再配对：一台生成邀请码，另一台提出时选「经中继」。到期就停。'),
     relayList, relayForm)
   const statusLine = el('div', 'wb-sa-status')
-  statusLine.setAttribute('role', 'status')
-  statusLine.setAttribute('aria-live', 'polite')
+  /** What the last action came to; `wrong`: it did not happen, or what was filled in will not do, `at` where. */
+  const say = (text: string, wrong = false, at?: HTMLElement): void => {
+    statusLine.setAttribute('role', wrong ? 'alert' : 'status')
+    statusLine.textContent = text
+    at?.focus()
+  }
+  say('')
   root.append(head, hint, ownBox, switchBox, inviteBar, inviteOut, proposeSection, pendingSection, pairedSection, relaySection, statusLine)
 
   const now = deps.now ?? (() => Date.now())
-  const copyText = deps.copy ?? (async (text: string) => {
-    const clip = globalThis.navigator?.clipboard
-    if (clip === undefined || typeof clip.writeText !== 'function') {
-      throw new Error('当前浏览器环境不支持剪贴板写入')
-    }
-    await clip.writeText(text)
-  })
 
   let waitingCount = 0
   let busy = false
@@ -558,11 +556,11 @@ export function createHostPairingsPanel(deps: HostPairingsDeps): HostPairingsPan
   async function runAction(action: Json | (() => Promise<Answer>), onOk: (body: Json) => void, options: ActionOptions = {}): Promise<void> {
     if (busy) return
     busy = true
-    statusLine.textContent = SUBMITTING
+    say(SUBMITTING)
     // Asked for what the owner has left since: nothing of the answer shows, and only the line saying the action runs gives way.
     const left = (): boolean => {
       if (options.stale?.() !== true) return false
-      if (statusLine.textContent === SUBMITTING) statusLine.textContent = STALE_ANSWER
+      if (statusLine.textContent === SUBMITTING) say(STALE_ANSWER)
       return true
     }
     try {
@@ -572,12 +570,12 @@ export function createHostPairingsPanel(deps: HostPairingsDeps): HostPairingsPan
         onOk(res.body)
         if (options.refreshAfter !== false) await refresh()
       } else {
-        statusLine.textContent = formatRefusal(res.status, res.body)
+        say(formatRefusal(res.status, res.body), true)
         options.refused?.(res.body)
         if (options.refreshAfter === 'always') await refresh()
       }
     } catch (error) {
-      if (!left()) statusLine.textContent = `请求失败：${error instanceof Error ? error.message : String(error)}`
+      if (!left()) say(`请求失败：${error instanceof Error ? error.message : String(error)}`, true)
       if (options.refreshAfter === 'always') await refresh()
     } finally {
       busy = false
@@ -588,7 +586,7 @@ export function createHostPairingsPanel(deps: HostPairingsDeps): HostPairingsPan
   inviteBtn.addEventListener('click', () => {
     syncInviteControls()
     if (activeInvite !== undefined && activeInvite.expires > now()) {
-      statusLine.textContent = `当前已有有效一次性邀请（有效期至 ${new Date(activeInvite.expires).toISOString()}），请点击「复制完整邀请给对端」交付或待其过期后再签发。`
+      say(`当前已有有效一次性邀请（有效期至 ${new Date(activeInvite.expires).toISOString()}），请点击「复制完整邀请给对端」交付或待其过期后再签发。`)
       return
     }
     void runAction({ action: 'invite' }, body => {
@@ -603,14 +601,14 @@ export function createHostPairingsPanel(deps: HostPairingsDeps): HostPairingsPan
         if (summary.expiresAt !== undefined) lines.push(`有效期至：${summary.expiresAt}`)
         inviteOut.hidden = false
         inviteOut.textContent = lines.join('\n')
-        statusLine.textContent = summary.expiresAt !== undefined
+        say(summary.expiresAt !== undefined
           ? `已签发一次性邀请（有效期至 ${summary.expiresAt}），请点击复制交给对端`
-          : '已签发一次性邀请，请点击复制交给对端'
+          : '已签发一次性邀请，请点击复制交给对端')
       } else {
         activeInvite = undefined
         inviteOut.hidden = true
         inviteOut.textContent = ''
-        statusLine.textContent = '宿主返回的邀请缺少必要字段（如 nonce 或有效过期时间），未启用复制'
+        say('宿主返回的邀请缺少必要字段（如 nonce 或有效过期时间），未启用复制', true)
       }
       syncInviteControls()
     }, { refreshAfter: false })
@@ -619,14 +617,12 @@ export function createHostPairingsPanel(deps: HostPairingsDeps): HostPairingsPan
   copyInviteBtn.addEventListener('click', () => {
     syncInviteControls()
     if (activeInvite === undefined) {
-      statusLine.textContent = '当前一次性邀请已过期或不可用，请重新生成。'
+      say('当前一次性邀请已过期或不可用，请重新生成。', true)
       return
     }
-    const payload = JSON.stringify(activeInvite)
-    void copyText(payload).then(
-      () => { statusLine.textContent = '已复制完整一次性邀请到剪贴板（含 nonce 与指纹，未写入页面 DOM），请发给对端用于 propose。' },
-      (error: unknown) => { statusLine.textContent = `复制失败：${error instanceof Error ? error.message : String(error)}` },
-    )
+    void deps.copy(JSON.stringify(activeInvite)).then(done => {
+      say(done ? '已复制整段一次性邀请，请发给对端用来提出配对。' : '没有复制成：浏览器不允许写剪贴板', !done)
+    })
   })
 
   // The peer's invite, held in closure memory only (its nonce is a one-time credential) until a proposal with it is made.
@@ -676,7 +672,7 @@ export function createHostPairingsPanel(deps: HostPairingsDeps): HostPairingsPan
       const first = view?.offers[0]
       // What the page says of the card and the address, it checks itself against the invite.
       if (view === undefined || first === undefined || view.relayPairId !== relayPairId || view.peer.fingerprint !== invite.fingerprint || !invite.addresses.includes(first.targetUrl)) {
-        statusLine.textContent = '中继的要约格式异常，未显示'
+        say('中继的要约格式异常，未显示', true)
         return
       }
       shownOffer = { relayPairId, offer: first }
@@ -685,7 +681,7 @@ export function createHostPairingsPanel(deps: HostPairingsDeps): HostPairingsPan
         el('div', 'wb-host-pair-meta', `对端名片（经中继读到，公钥指纹与邀请相符）：${view.peer.name.trim() === '' ? '（未命名）' : clip(view.peer.name)}（${view.peer.team.trim() === '' ? '—' : clip(view.peer.team)}）`),
         ...(view.offers.length > 1 ? [el('div', 'wb-sa-hint', `中继给了 ${String(view.offers.length)} 条要约，提出时用上面这一条`)] : []),
       )
-      statusLine.textContent = changed ? OFFER_CHANGED : OFFER_READ
+      say(changed ? OFFER_CHANGED : OFFER_READ)
       // Asked for another route or invite meanwhile: neither this answer nor a refusal shows; the relay chosen since is read
       // when this action ends.
     }, { refreshAfter: false, stale: () => peerInvite !== invite || routeSelect.value !== relayPairId })
@@ -699,13 +695,13 @@ export function createHostPairingsPanel(deps: HostPairingsDeps): HostPairingsPan
     const invite = issuedInviteOf(parsed)
     if (invite === undefined || invite.expires <= now()) {
       forgetPeerInvite()
-      statusLine.textContent = '读不出对端邀请：请粘贴对端属主给的整段一次性邀请（未过期）'
+      say('读不出对端邀请：请粘贴对端属主给的整段一次性邀请（未过期）', true)
       return
     }
     forgetPeerInvite()
     peerInvite = invite
     peerInviteLine.textContent = `对端邀请：指纹 ${invite.fingerprint} · 地址 ${invite.addresses.join(', ')} · 有效期至 ${new Date(invite.expires).toISOString()}`
-    statusLine.textContent = '已读取对端邀请（邀请码只留在内存里），选直连或经中继后提出'
+    say('已读取对端邀请（邀请码只留在内存里），选直连或经中继后提出')
     syncPropose()
     readOffer()
   })
@@ -719,19 +715,19 @@ export function createHostPairingsPanel(deps: HostPairingsDeps): HostPairingsPan
     syncPropose()
     const invite = peerInvite, relayPairId = routeSelect.value
     if (invite === undefined) {
-      statusLine.textContent = '请先粘贴并读取对端的一次性邀请'
+      say('请先粘贴并读取对端的一次性邀请', true, inviteInput)
       return
     }
     const pairIdOf = (body: Json): string => typeof body.pairId === 'string' ? body.pairId : ''
     if (relayPairId === '') {
       void runAction({ action: 'propose', invite }, body => {
         forgetPeerInvite()
-        statusLine.textContent = `已向对端提出配对 ${pairIdOf(body)}（立即生效）`
+        say(`已向对端提出配对 ${pairIdOf(body)}（立即生效）`)
       })
       return
     }
     if (shownOffer === undefined) {
-      statusLine.textContent = '请先读到这条中继的要约，核对后再提出'
+      say('请先读到这条中继的要约，核对后再提出', true)
       return
     }
     const note = proposeNote.value.trim()
@@ -739,7 +735,7 @@ export function createHostPairingsPanel(deps: HostPairingsDeps): HostPairingsPan
     void runAction({ action: 'propose', invite, relayPairId, grantId: shownOffer.offer.grantId, generation: Number(shownOffer.offer.grant.generation),
       reverseId: shownOffer.offer.reverseId, reverseGeneration: Number(shownOffer.offer.back.generation), basis: proposeBasis.value, ...(note !== '' ? { note } : {}) }, body => {
       forgetPeerInvite()
-      statusLine.textContent = `已经中继提出配对 ${pairIdOf(body)}：${body.peerState === 'paired' ? '对端已接受' : '对端待接受'}`
+      say(`已经中继提出配对 ${pairIdOf(body)}：${body.peerState === 'paired' ? '对端已接受' : '对端待接受'}`)
     }, {
       // The relay's owner changed the offer since it was shown (§6): it is read again once this action ends, for the owner
       // to look at before proposing again, if the owner is still on this route and invite. Any other refusal, kept-grant
@@ -782,7 +778,7 @@ export function createHostPairingsPanel(deps: HostPairingsDeps): HostPairingsPan
       const actions = el('div', 'wb-host-pair-actions')
       // #1477 3b-5 §7.1: through a relay, the owner reads A's full fingerprint and address on A's own interface or offline and
       // gives them here; the page never fills them in from the proposal.
-      let relayedAccept: (() => Json | string) | undefined
+      let relayedAccept: (() => Json | undefined) | undefined // undefined: something is missing, and that was said
       if (item.relay !== undefined) {
         const relay = item.relay
         const origin = new URL(item.fromUrl).origin
@@ -806,8 +802,8 @@ export function createHostPairingsPanel(deps: HostPairingsDeps): HostPairingsPan
         actions.append(basis, fingerprint, addressLabel, note)
         relayedAccept = () => {
           const fp = fingerprint.value.trim().toLowerCase()
-          if (!/^[0-9a-f]{64}$/.test(fp)) return '请填入从对端本机或线下得到的完整 64 位指纹'
-          if (!address.checked) return '请先独立核对对端地址，再勾选'
+          if (!/^[0-9a-f]{64}$/.test(fp)) { say('请填入从对端本机或线下得到的完整 64 位指纹', true, fingerprint); return undefined }
+          if (!address.checked) { say('请先独立核对对端地址，再勾选', true, address); return undefined }
           const text = note.value.trim()
           return { action: 'accept', pairId: item.pairId, basis: basis.value, fingerprint: fp, addresses: [origin], ...(text !== '' ? { note: text } : {}) }
         }
@@ -816,20 +812,20 @@ export function createHostPairingsPanel(deps: HostPairingsDeps): HostPairingsPan
       acceptBtn.type = 'button'
       acceptBtn.addEventListener('click', () => {
         const relayed = relayedAccept?.()
-        if (typeof relayed === 'string') { statusLine.textContent = relayed; return }
+        if (relayedAccept !== undefined && relayed === undefined) return
         // A relayed pending item is checked the way any check goes (#1477 3b-5 slice 5c).
         const base: Json = relayed ?? { action: 'accept', pairId: item.pairId }
         const payload: Json = state.canLinkCheck ? { ...base, verifyLink: true } : base
         void runAction(payload, body => {
           const check = body.linkCheck !== undefined ? ` · ${formatLinkCheck(body.linkCheck)}` : ''
-          statusLine.textContent = `已同意配对 ${item.pairId}（立即生效）${check}`
+          say(`已同意配对 ${item.pairId}（立即生效）${check}`)
         })
       })
       const rejectBtn = el('button', 'wb-btn', '拒绝')
       rejectBtn.type = 'button'
       rejectBtn.addEventListener('click', () => {
         void runAction({ action: 'reject', pairId: item.pairId }, () => {
-          statusLine.textContent = `已拒绝配对提议 ${item.pairId}`
+          say(`已拒绝配对提议 ${item.pairId}`)
         })
       })
       actions.append(acceptBtn, rejectBtn)
@@ -875,7 +871,7 @@ export function createHostPairingsPanel(deps: HostPairingsDeps): HostPairingsPan
           checkBtn.type = 'button'
           checkBtn.addEventListener('click', () => {
             void runAction({ action: 'link-check', id: peer.id }, body => {
-              statusLine.textContent = `${peer.name}：${formatLinkCheck(body.linkCheck)}`
+              say(`${peer.name}：${formatLinkCheck(body.linkCheck)}`)
             }, { refreshAfter: false })
           })
           actions.append(checkBtn)
@@ -887,7 +883,7 @@ export function createHostPairingsPanel(deps: HostPairingsDeps): HostPairingsPan
             ? { action: 'unpair', id: peer.id, rollbackNetwork: true }
             : { action: 'unpair', id: peer.id }
           void runAction(payload, () => {
-            statusLine.textContent = `已解除配对 ${peer.id}`
+            say(`已解除配对 ${peer.id}`)
           })
         })
         const revokeBtn = el('button', 'wb-btn', '吊销')
@@ -897,7 +893,7 @@ export function createHostPairingsPanel(deps: HostPairingsDeps): HostPairingsPan
             ? { action: 'revoke', id: peer.id, rollbackNetwork: true }
             : { action: 'revoke', id: peer.id }
           void runAction(payload, () => {
-            statusLine.textContent = `已吊销配对 ${peer.id}`
+            say(`已吊销配对 ${peer.id}`)
           })
         })
         actions.append(unpairBtn, revokeBtn)
@@ -922,7 +918,7 @@ export function createHostPairingsPanel(deps: HostPairingsDeps): HostPairingsPan
     flip.type = 'button'
     flip.addEventListener('click', () => {
       void runAction(() => settings.act({ network: { originClaimPinnedKeys: !on } }), () => {
-        statusLine.textContent = on ? '已关闭按配对公钥验签：经中继来的请求从现在起会被拒' : '已打开按配对公钥验签（立即生效）'
+        say(on ? '已关闭按配对公钥验签：经中继来的请求从现在起会被拒' : '已打开按配对公钥验签（立即生效）')
       })
     })
     switchBox.replaceChildren(el('span', undefined, `按配对公钥验签：${on ? '开' : '关'}（用中继时，中继和两端都要打开）`), flip)
@@ -967,7 +963,7 @@ export function createHostPairingsPanel(deps: HostPairingsDeps): HostPairingsPan
           let res = await face.act({ action: 'revoke', id: pair[0]!.id })
           for (const back of pair.slice(1)) if (took(res)) res = await face.act({ action: 'revoke', id: back.id })
           return res
-        }, () => { statusLine.textContent = `已撤销 ${both}：本机不再转发` }, { refreshAfter: 'always' })
+        }, () => { say(`已撤销 ${both}：本机不再转发`) }, { refreshAfter: 'always' })
       })
       const actions = el('div', 'wb-host-pair-actions')
       actions.append(revokeBtn)
@@ -981,17 +977,17 @@ export function createHostPairingsPanel(deps: HostPairingsDeps): HostPairingsPan
     const days = Number(relayDays.value), face = deps.relayGrants
     if (face === undefined) return
     if (relayOne.value === relayOther.value || !(days >= 1 && days <= RELAY_DAYS_MAX)) {
-      statusLine.textContent = `请选两台不同的主机，天数填 1 到 ${String(RELAY_DAYS_MAX)}`
+      say(`请选两台不同的主机，天数填 1 到 ${String(RELAY_DAYS_MAX)}`, true, relayOne.value === relayOther.value ? relayOther : relayDays)
       return
     }
     // Approved twice, they would have to be revoked twice before this host stops.
     if (relayed.has(two(relayOne.value, relayOther.value))) {
-      statusLine.textContent = '这两台已经批准过，还没到期；要换期限，先撤销再批准'
+      say('这两台已经批准过，还没到期；要换期限，先撤销再批准', true)
       return
     }
     const expiresAt = new Date(now() + days * 86_400_000).toISOString()
     void runAction(() => face.act({ action: 'approve-pair', sourcePairId: relayOne.value, targetPairId: relayOther.value, scope: ['direct', 'pair', 'check'], expiresAt }), () => {
-      statusLine.textContent = `已批准，到 ${expiresAt} 为止。${switchedOff ? '本机的验签开关还关着，先在上面打开；' : ''}接下来在那两台上配对：一台生成邀请码，另一台提出时选「经中继」`
+      say(`已批准，到 ${expiresAt} 为止。${switchedOff ? '本机的验签开关还关着，先在上面打开；' : ''}接下来在那两台上配对：一台生成邀请码，另一台提出时选「经中继」`)
     }, { refreshAfter: 'always' })
   })
 
@@ -1005,13 +1001,13 @@ export function createHostPairingsPanel(deps: HostPairingsDeps): HostPairingsPan
         relaySection.hidden = true
         pendingSection.replaceChildren()
         pairedSection.replaceChildren()
-        statusLine.textContent = formatRefusal(res.status, res.body)
+        say(formatRefusal(res.status, res.body), true)
         return
       }
       const state = hostPairStateOf(res.body)
       if (state === undefined) {
         waitingCount = 0
-        statusLine.textContent = '宿主的配对状态格式异常，未渲染。'
+        say('宿主的配对状态格式异常，未渲染。', true)
         return
       }
       waitingCount = state.pending.length
@@ -1027,7 +1023,7 @@ export function createHostPairingsPanel(deps: HostPairingsDeps): HostPairingsPan
       syncInviteControls()
     } catch (error) {
       waitingCount = 0
-      statusLine.textContent = `读取配对状态失败：${error instanceof Error ? error.message : String(error)}`
+      say(`读取配对状态失败：${error instanceof Error ? error.message : String(error)}`, true)
     } finally {
       deps.onChange?.()
     }

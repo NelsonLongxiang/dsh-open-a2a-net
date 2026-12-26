@@ -202,6 +202,26 @@ describe('context menu', () => {
     expect(actions).toHaveLength(0)
   })
 
+  it('the arrows, Home and End go round what can be chosen; what cannot is passed over', () => {
+    const { v } = view(true)
+    v.reconcile({ ...arrangedInput, teams: [...arrangedInput.teams, { name: '丙', team: 't/canvas/bing', members: [{ id: 'c' }] }] })
+    v.seam.contextMenu(ptr({ target: v.root.querySelector('.p-node[data-id="a"]'), clientX: 10, clientY: 10 }))
+    Array.from(v.root.querySelectorAll<HTMLButtonElement>('[role=menuitem]')).find(b => b.textContent!.includes('加入团队'))!.click()
+    const said = (): string => document.activeElement!.textContent!
+    expect([said(), v.root.querySelector<HTMLButtonElement>('[role=menuitem]:disabled')!.textContent]).toEqual(['‹ 返回', '甲（已加入）'])
+    const press = (key: string): string => {
+      const ev = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true })
+      document.activeElement!.dispatchEvent(ev)
+      return ev.defaultPrevented ? said() : 'the page scrolls'
+    }
+    expect(['ArrowDown', 'ArrowDown', 'ArrowDown', 'ArrowUp', 'Home', 'End', 'ArrowUp'].map(press)).toEqual(['乙', '丙', '‹ 返回', '丙', '‹ 返回', '丙', '乙'])
+    // Nothing of the menu has the focus: up is the last one.
+    v.root.querySelector<HTMLElement>('.p-menu')!.tabIndex = -1
+    v.root.querySelector<HTMLElement>('.p-menu')!.focus()
+    expect(press('ArrowUp')).toBe('丙')
+    v.destroy()
+  })
+
   it('Shift+F10 on a focused card opens the same menu; Esc closes and restores focus', () => {
     const { v } = view()
     v.reconcile(arrangedInput)
@@ -483,6 +503,15 @@ describe('Alt+arrows priority reorder', () => {
     v3.v.seam.key(key({ key: 'ArrowUp', altKey: true, target: v3.v.root, preventDefault: () => {} }))
     expect(v3.actions[0]!.type).toBe('reorder')
     expect((v3.actions[0] as { team: string }).team).toBe('甲')
+  })
+
+  it('held down it moves one place, each being a request of its own, and never scrolls the page', () => {
+    const v3 = singleTeamView()
+    const stopped: boolean[] = []
+    focusCard(v3.v, 'c')
+    for (const repeat of [false, true, true]) v3.v.seam.key(key({ key: 'ArrowUp', altKey: true, repeat, target: v3.v.root, preventDefault: () => { stopped.push(repeat) } }))
+    expect(v3.actions).toHaveLength(1)
+    expect(stopped).toEqual([false, true, true])
   })
 
   it('boundaries emit nothing (first up, last down)', () => {

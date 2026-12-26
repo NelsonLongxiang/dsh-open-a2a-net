@@ -26,7 +26,7 @@
  */
 import type { DeadRow, PendingRow, StateBody } from './workbench'
 import type { RailTone } from './wb-rail'
-import { inPlace, nameInto } from './wb-names'
+import { inPlace, nameInto, way } from './wb-names'
 
 export interface LedgerContext {
   readonly state: StateBody
@@ -176,7 +176,7 @@ export function renderLedger(pane: HTMLElement, ctx: LedgerContext): { badge: st
   const card = (parent: HTMLElement, c: Card): void => {
     const node = el('div', `wb-led-card is-${c.tone}`)
     const head = el('div', 'wb-led-card-head')
-    head.appendChild(el('span', `wb-led-dir${c.inbound ? ' is-in' : ''}`)).textContent = c.inbound ? '↙' : '↗'
+    head.appendChild(c.inbound ? way('↙', '收到', 'wb-led-dir is-in') : way('↗', '发出', 'wb-led-dir'))
     const brief = el('span', 'wb-led-brief')
     brief.textContent = c.brief !== undefined && c.brief !== '' ? c.brief : '（无摘要——派发未带 brief）'
     if (c.brief === undefined || c.brief === '') brief.classList.add('is-missing')
@@ -208,7 +208,7 @@ export function renderLedger(pane: HTMLElement, ctx: LedgerContext): { badge: st
         ev.stopPropagation()
         btn.disabled = true
         void ctx.abandon(row.taskId, 'workbench dead-letter cleanup').then(ok => {
-          btn.disabled = false
+          btn.disabled = ok // the next poll takes it away
           btn.textContent = ok ? '已清' : '失败'
         })
       })
@@ -221,7 +221,7 @@ export function renderLedger(pane: HTMLElement, ctx: LedgerContext): { badge: st
       node.setAttribute('aria-label', `${brief.textContent}，打开 ${c.team} 的对话`)
       const go = (): void => { ctx.openTeam(c.team) }
       node.addEventListener('click', go)
-      node.addEventListener('keydown', ev => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); go() } })
+      node.addEventListener('keydown', ev => { if (ev.target === node && (ev.key === 'Enter' || ev.key === ' ')) { ev.preventDefault(); go() } })
     }
     const says = node.outerHTML, shown = cards.get(says) ?? node
     said.set(shown, says)

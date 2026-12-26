@@ -315,7 +315,7 @@ describe('#838 S2e host pairings panel', () => {
       if (body.action === 'accept') state = snapshot()
       return { status: 200, body: { ok: true, ...(body.action === 'accept' ? { linkCheck: { ok: true, status: 'ok', bilateral: true, outbound: leg, inbound: leg } } : {}) } }
     })
-    const panel = createHostPairingsPanel({ read: async () => ({ status: 200, body: state }), act, copy: async () => {}, now: () => Date.parse('2026-12-14T12:00:00.000Z') })
+    const panel = createHostPairingsPanel({ read: async () => ({ status: 200, body: state }), act, copy: async () => true, now: () => Date.parse('2026-12-14T12:00:00.000Z') })
     document.body.replaceChildren(panel.root)
     await panel.refresh(); await flush()
     const card = panel.root.querySelector('[data-pair-id="pair_0123456789abcdef"]')!
@@ -331,11 +331,13 @@ describe('#838 S2e host pairings panel', () => {
     const accept = button(panel.root, '同意配对')
     accept.click(); await flush()
     expect(panel.root.querySelector('.wb-sa-status')?.textContent).toBe('请填入从对端本机或线下得到的完整 64 位指纹')
+    expect(document.activeElement).toBe(fingerprint)
     fingerprint.value = ` ${FP64_PEER.toUpperCase()} `
     accept.click(); await flush()
     expect(panel.root.querySelector('.wb-sa-status')?.textContent).toBe('请先独立核对对端地址，再勾选')
     expect(act).not.toHaveBeenCalled()
     const address = card.querySelector<HTMLInputElement>('.wb-host-pair-address input')!
+    expect(document.activeElement).toBe(address)
     expect(address.parentElement?.textContent).toBe('已独立核对对端地址：http://10.0.0.2:3080')
     address.checked = true
     card.querySelector<HTMLSelectElement>('.wb-host-pair-basis')!.value = 'offline'
@@ -773,13 +775,14 @@ describe('#1477: this host as the relay of two others', () => {
   it('approves two hosts in force both ways for the days given, once they are two and the days make sense', async () => {
     const grants = face(() => ({ ok: true, grants: [] }))
     const v = await bench(grants)
+    document.body.replaceChildren(v.p.root) // in sight, for the focus
     const [one, other] = v.section.querySelectorAll('select'), days = v.section.querySelector('input')!
     expect([...one!.options].map(o => o.textContent)).toEqual(['north（http://north.example:3080）', 'south（http://south.example:3080）'])
     expect([one!.value, other!.value, days.value]).toEqual([ONE, OTHER, '365'])
     for (const [a, b, d] of [[ONE, ONE, '365'], [ONE, OTHER, ''], [ONE, OTHER, '0'], [ONE, OTHER, '3651']] as const) {
       one!.value = a; other!.value = b; days.value = d
       button(v.section, '批准互通').click(); await flush()
-      expect(v.said()).toBe('请选两台不同的主机，天数填 1 到 3650')
+      expect([v.said(), document.activeElement]).toEqual(['请选两台不同的主机，天数填 1 到 3650', a === b ? other : days])
     }
     expect(grants.act).not.toHaveBeenCalled()
     one!.value = OTHER; other!.value = ONE; days.value = '30'

@@ -283,9 +283,9 @@ describe('the owner\'s files on a decision (C8, as the right bar)', () => {
   it('#771 review (Z11): only a drag of files is taken — dragging text is left to the browser', async () => {
     const m = mountFiles()
     await m.group.refresh()
-    const drag = (type: string, types: string[], files: File[] = []): Event => {
+    const drag = (type: string, types: string[], files: File[] = [], folder = false): Event => {
       const event = new Event(type, { bubbles: true, cancelable: true })
-      Object.defineProperty(event, 'dataTransfer', { value: { types, files } })
+      Object.defineProperty(event, 'dataTransfer', { value: { types, files, items: files.map(() => ({ webkitGetAsEntry: () => ({ isDirectory: folder }) })) } })
       m.card().dispatchEvent(event)
       return event
     }
@@ -296,6 +296,8 @@ describe('the owner\'s files on a decision (C8, as the right bar)', () => {
     expect(drag('dragover', ['Files']).defaultPrevented).toBe(true)
     drag('drop', ['Files'], [file('real.md')])
     expect(m.card().querySelectorAll('.wb-sa-attach-file')).toHaveLength(1)
+    expect(drag('drop', ['Files'], [file('a folder')], true).defaultPrevented).toBe(true)
+    expect([m.card().querySelectorAll('.wb-sa-attach-file').length, m.card().querySelector('.wb-sa-decision-said')!.textContent]).toEqual([1, '不能拖入文件夹，请选择里面的文件'])
   })
 
   it('#771 review: two different files that share a name and size are both kept; the same file again is kept once, and said', async () => {

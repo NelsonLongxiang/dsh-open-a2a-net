@@ -114,7 +114,7 @@ export interface SeamPointer {
   preventDefault(): void
 }
 
-export interface SeamKey { key: string; shiftKey: boolean; altKey?: boolean; ctrlKey?: boolean; metaKey?: boolean; target: Element | null; preventDefault(): void }
+export interface SeamKey { key: string; repeat?: boolean; shiftKey: boolean; altKey?: boolean; ctrlKey?: boolean; metaKey?: boolean; target: Element | null; preventDefault(): void }
 
 export interface PlanningView {
   root: HTMLElement

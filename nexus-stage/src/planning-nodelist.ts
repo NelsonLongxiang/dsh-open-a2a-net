@@ -10,7 +10,7 @@ import type { CanvasAction } from './canvas-ops'
 import type { RemoteTeamRow } from './federation'
 import type { PlanningSession, PlanningTeam } from './planning-types'
 import type { WorldModel } from './world'
-import { place, placeUnder } from './planning-menus'
+import { menuKeys, place, placeUnder } from './planning-menus'
 import { makeSessionDraggable } from './session-drag'
 import { asleep, sleepLine, type SleepFacts } from './sleep'
 
@@ -77,6 +77,7 @@ export function createNodeList(d: NodeListDeps): PlanningNodeList {
   function closeNodeJoinMenu(): void {
     nodeJoinMenu?.remove()
     nodeJoinMenu = null
+    nodePanel?.querySelector('[aria-expanded=true]')?.setAttribute('aria-expanded', 'false')
     joiningId = undefined
     joinChoices.clear()
   }
@@ -87,7 +88,9 @@ export function createNodeList(d: NodeListDeps): PlanningNodeList {
     nodePanel = null
     hostSelector = null
     renderedFacts = ''
+    nodesBtn.setAttribute('aria-expanded', 'false')
   }
+  closeNodePanel()
   const onEscape = (ev: Event): void => {
     if ((ev as KeyboardEvent).key !== 'Escape' || nodePanel === null) return
     ev.preventDefault()
@@ -106,6 +109,8 @@ export function createNodeList(d: NodeListDeps): PlanningNodeList {
     el.addEventListener('keydown', onEscape)
     renderNodePanel()
     placeUnder(el, nodesBtn)
+    nodesBtn.setAttribute('aria-expanded', 'true')
+    hostSelector!.focus()
   }
 
   /** Rebuild the panel's host selector + body from the latest poll facts. */
@@ -216,10 +221,8 @@ export function createNodeList(d: NodeListDeps): PlanningNodeList {
     root.appendChild(el)
     const rect = anchor.getBoundingClientRect()
     place(el, rect.right + 4, rect.top)
-    el.addEventListener('keydown', (ev) => {
-      if ((ev as KeyboardEvent).key === 'Escape') { ev.stopPropagation(); closeNodeJoinMenu(); anchor.focus() }
-    })
-    el.querySelector('button')?.focus()
+    anchor.setAttribute('aria-expanded', 'true')
+    menuKeys(el, () => { closeNodeJoinMenu(); anchor.focus() })
   }
 
   function renderLocalNodeGroups(body: HTMLDivElement): void {
@@ -241,6 +244,8 @@ export function createNodeList(d: NodeListDeps): PlanningNodeList {
       tag.className = 'p-nonet'
       tag.textContent = '无网络能力'
       const joinBtn = listBtn('入队▸', () => openNodeJoinMenu(joinBtn, s.id))
+      joinBtn.setAttribute('aria-haspopup', 'menu')
+      joinBtn.setAttribute('aria-expanded', 'false')
       row.append(nodeRowDot(s, true), name, tag, joinBtn,
         listBtn('退网', () => { closeNodePanel(); d.emit({ type: 'leave-network', id: s.id }) }))
       body.appendChild(row)

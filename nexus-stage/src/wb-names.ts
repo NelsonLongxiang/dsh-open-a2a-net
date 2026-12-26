@@ -42,6 +42,26 @@ export function nameInto(target: HTMLElement, state: StateBody, team: string, pr
   }
 }
 
+/** Which way a message went: an arrow, and in words for a screen reader and under the pointer. */
+export function way(arrow: string, words: string, className = 'wb-row-dir'): HTMLElement {
+  const sign = document.createElement('span')
+  sign.className = className
+  sign.textContent = arrow
+  sign.title = words
+  sign.setAttribute('role', 'img')
+  sign.setAttribute('aria-label', words)
+  return sign
+}
+
+/** Ctrl/⌘ + Enter in a box does what the button under it does; held down it does so once, also when that is refused. */
+export function submitsWith(box: HTMLTextAreaElement, submit: () => void): void {
+  box.onkeydown = ev => {
+    if (ev.key !== 'Enter' || ev.isComposing || !(ev.metaKey || ev.ctrlKey) || box.value.trim() === '') return
+    ev.preventDefault()
+    if (!ev.repeat) submit()
+  }
+}
+
 /** Brings a part of the page up to date in place: `place` says what belongs where, one after the other, and `settle` puts it
  *  there. A node that stays is not touched: taken out, even for a moment, it loses the press under way, its focus and marked
  *  text. So what goes is taken out first, and nothing below it has to move. */

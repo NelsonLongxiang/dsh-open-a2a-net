@@ -103,9 +103,9 @@ describe('the side drawer and the card on the right', () => {
     canvas: { teams: [{ name: 'core', team: 'dsh/canvas/core', members: [{ id: 's1', live: true, joined: true }] }] },
   }
 
-  function mountWb(board: HTMLElement | false = false) {
+  function mountWb(board: HTMLElement | false = false, activate = vi.fn()) {
     const wb = createWorkbench({
-      ...(board === false ? {} : { board: { root: board, activate: vi.fn(), deactivate: vi.fn(), available: () => true } }),
+      ...(board === false ? {} : { board: { root: board, activate, deactivate: vi.fn(), available: () => true } }),
       now: () => 10_000,
       abandon: vi.fn(async () => true),
       canvasOp: vi.fn(async () => true),
@@ -218,6 +218,27 @@ describe('the side drawer and the card on the right', () => {
     expect(isOpen(wb, '.wb-inspector')).toBe(false)
   })
 
+  it('a header count leads to its rows also when the rail is folded away', () => {
+    wide(1366)
+    const board = document.createElement('div'), activate = vi.fn()
+    const wb = mountWb(board, activate)
+    wb.update({ ...STATE, tasksDead: [{ taskId: 'direct-dead01', team: 'dsh/11111111', peer: 'local', startedAt: 0, deadAt: 9_000, reason: 'unconsumed', brief: '旧任务' }] })
+    const fold = wb.root.querySelector<HTMLButtonElement>('[data-testid="wb-rail-toggle"]')!
+    const pill = [...wb.root.querySelectorAll<HTMLButtonElement>('.wb-alert')].find(b => b.textContent!.startsWith('死信'))!
+    expect(readFileSync('src/workbench.css', 'utf8')).toMatch(/\n\.wb-rail-toggle\{display:inline-flex/) // a round button is hidden unless its own rule shows it
+    expect(readFileSync('src/workbench.css', 'utf8')).toMatch(/\n\.wb\.is-rail-collapsed \.wb-body\{grid-template-columns:minmax\(0,1fr\)\}/) // the board would stand in the narrow column the rail left
+    fold.click()
+    expect([wb.root.classList.contains('is-rail-collapsed'), fold.getAttribute('aria-expanded')]).toEqual([true, 'false'])
+    activate.mockClear()
+    pill.focus()
+    pill.click()
+    expect([wb.root.classList.contains('is-rail-collapsed'), fold.getAttribute('aria-expanded'), document.activeElement!.id]).toEqual([false, 'true', 'wb-tab-ledger'])
+    expect(activate).toHaveBeenCalledTimes(1) // the board is as wide as the rail left it: it measures itself again
+    pill.focus()
+    pill.click()
+    expect([document.activeElement, activate.mock.calls.length]).toEqual([pill, 1]) // nothing to unfold: the focus stays
+  })
+
   it('one Escape closes one thing: the conversation first, then the card behind it', () => {
     const wb = mountWb()
     pick(wb, 'core')
@@ -282,20 +303,23 @@ describe('the side drawer and the card on the right', () => {
       for (const at of [undefined, v.root, button('撤销'), document.body]) {
         button(label).focus()
         button(label).click()
-        expect(open(), label).not.toBeNull()
+        expect([label, open() !== null, button(label).getAttribute('aria-expanded')]).toEqual([label, true, label === '建队' ? null : 'true'])
         const from = at ?? open()!.querySelector<HTMLElement>('button, p')!
         from.focus()
         escape(from)
-        expect([label, open(), isOpen(wb, '.wb-inspector'), document.activeElement]).toEqual([label, null, true, button(label)])
+        expect([label, open(), button(label).getAttribute('aria-expanded'), isOpen(wb, '.wb-inspector'), document.activeElement]).toEqual([label, null, label === '建队' ? null : 'false', true, button(label)])
       }
     }
     // Two lie open, one on the other: one at a time.
     v.reconcile({ ...PLANNING_INPUT, sessions: [...PLANNING_INPUT.sessions, { id: 's3', label: 'gamma', team: 'dsh/33333333', joined: true, live: true }] })
     button('节点').click()
-    button('入队▸').click() // its first team has the focus
-    expect(v.root.querySelectorAll('.p-menu').length).toBe(2)
+    expect(document.activeElement).toBe(v.root.querySelector('.p-nodesel')) // the list stands at the end of the page: its first field has the focus
+    expect(button('入队▸').getAttribute('aria-expanded')).toBe('false')
+    button('入队▸').click()
+    expect([v.root.querySelectorAll('.p-menu').length, button('入队▸').getAttribute('aria-expanded'), document.activeElement!.textContent]).toEqual([2, 'true', 'core'])
     escape(document.body)
-    expect([v.root.querySelectorAll('.p-menu').length, isOpen(wb, '.wb-inspector'), document.activeElement]).toEqual([1, true, button('入队▸')])
+    expect([v.root.querySelectorAll('.p-menu').length, button('入队▸').getAttribute('aria-expanded'), isOpen(wb, '.wb-inspector')]).toEqual([1, 'false', true])
+    expect(document.activeElement).toBe(button('入队▸'))
     escape(document.body)
     expect([open(), isOpen(wb, '.wb-inspector')]).toEqual([null, true])
     escape(document.body)
@@ -309,6 +333,8 @@ describe('the side drawer and the card on the right', () => {
       expect(layer(rule)).toBeGreaterThan(layer('\\.wb-inspector'))
       expect(layer(rule)).toBeLessThan(layer('\\.wb-chat'))
     }
+    const px = (rule: RegExp): number => Number(rule.exec(css)![1])
+    expect(px(/:has\(>\.wb-chat\.is-open\) \.p-dialog\{padding-right:(\d+)px\}/)).toBeGreaterThan(px(/\n\.wb-chat\{[^}]*?right:(\d+)px/) + px(/\n\.wb-chat\{[^}]*?width:(\d+)px/)) // a dialog stands beside it
   })
 
   it('a key held down counts once: it does not press a button again, nor what the first press opened, nor asks again what the host refused', async () => {
@@ -340,10 +366,13 @@ describe('the side drawer and the card on the right', () => {
 
   it('a key held down goes on where it writes or turns pages: lines and spaces in a field, pages of whatever scrolls, steps by an arrow', () => {
     const { wb, button } = planningIn()
-    const goesOn = (key: string, at: Element): boolean => {
+    /** The first press at `from`, held until the focus is at `at`. */
+    const goesOn = (key: string, at: Element, from = at): boolean => {
+      from.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }))
       const heard = vi.fn()
       wb.root.addEventListener('keydown', heard, { once: true })
       at.dispatchEvent(new KeyboardEvent('keydown', { key, repeat: true, bubbles: true, cancelable: true }))
+      wb.root.removeEventListener('keydown', heard)
       return heard.mock.calls.length === 1
     }
     const [area, line, box] = (['textarea', 'input', 'div'] as const).map(tag => wb.root.appendChild(document.createElement(tag))) as [Element, Element, Element]
@@ -351,6 +380,32 @@ describe('the side drawer and the card on the right', () => {
     expect([inFields, goesOn('ArrowDown', button('建队'))]).toEqual([[true, true, true, true, true], true])
     for (const at of [box, ...wb.root.querySelectorAll('.wb-chat-thread, .wb-tabpanel')]) expect([at.className, goesOn(' ', at)]).toEqual([at.className, true]) // a scrolling box can have the focus itself
     expect(goesOn('Enter', line)).toBe(false) // in one line it writes nothing: it would send the line again
+    // Where the first press only brought the focus it writes nothing, turns no page and takes nothing away; an arrow goes on, from item to item.
+    const other = wb.root.appendChild(document.createElement('div'))
+    expect((['Enter', ' ', 'Delete', 'Backspace', 'ArrowDown'] as const).map(key => goesOn(key, area, other))).toEqual([false, false, false, false, true])
+    expect(goesOn(' ', box, other)).toBe(false)
+  })
+
+  it('a key that an input method takes is no command: no team of half a name, nothing shut, nothing cleared', () => {
+    const asked = vi.fn(async () => true)
+    const { v, wb, button } = planningIn(asked)
+    const press = (at: Element, key: string, how: KeyboardEventInit = {}): boolean => {
+      const ev = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...how })
+      at.dispatchEvent(ev)
+      return ev.defaultPrevented
+    }
+    button('建队').click()
+    const dialog = v.root.querySelector<HTMLElement>('.p-dialog')!, name = dialog.querySelector<HTMLInputElement>('.p-dialog-input')!
+    dialog.querySelector<HTMLInputElement>('input[type=checkbox]')!.click()
+    name.value = 'heduizu'
+    const search = wb.root.querySelector<HTMLInputElement>('.wb-search')!
+    search.value = 'caigou'
+    for (const taken of [{ isComposing: true }, { keyCode: 229 }]) for (const key of ['Enter', 'Escape']) expect([press(name, key, taken), press(search, key, taken)]).toEqual([false, key === 'Escape']) // the word gets it; on Escape the browser would empty a search field as well
+    expect([asked.mock.calls.length, dialog.isConnected, search.value]).toEqual([0, true, 'caigou'])
+    press(search, 'Escape')
+    expect(search.value).toBe('')
+    name.value = '核对组'
+    expect([press(name, 'Enter'), asked.mock.calls.length]).toEqual([true, 1])
   })
 
   it('on a narrow screen the way to the ledger opens the drawer and has the focus there; a workbench that is gone takes no key', () => {
@@ -399,6 +454,7 @@ describe('the side drawer and the card on the right', () => {
       ownerBtn.click()
       await vi.waitFor(() => expect(head()).toContain('团队范围'))
       expect(head()).not.toContain('Canvas 队')
+      expect([...wb.root.querySelectorAll('.wb-inspector-title, .wb-inspector [aria-label^="关闭"]')].map(e => e.getAttribute('aria-label') ?? e.textContent)).toEqual(['主人设置', '关闭主人设置'])
       leave()
       expect([isOpen(wb, '.wb-inspector'), head().includes('Canvas 队'), ownerBtn.getAttribute('aria-expanded')]).toEqual([true, true, 'false'])
       expect(document.activeElement).toBe(ownerBtn)

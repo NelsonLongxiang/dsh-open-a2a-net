@@ -142,6 +142,7 @@ describe('目录 (wb-directory)', () => {
     const { box, ctx } = render({ state: { sessions: [{ ...state.sessions![0]!, id: 'session-2222', name: 'scout-02' }, state.sessions![0]!] } })
     const rows = (next: DirectoryContext) => touched(box, () => { renderDirectory(box, next) }).filter(name => name.includes('wb-item'))
     expect(rows(ctx)).toEqual([]); expect(rows({ ...ctx, state })).toHaveLength(1)
+    expect(touched(box, () => { renderDirectory(box, { ...ctx, state }) })).not.toContain('wb-dir-day')
     expect([...box.querySelectorAll('.wb-item-label')].map(text)).toEqual(['scout-01', '会话 …aa0000-today', '会话 …bbb0000-yday', '会话 …cc0000-older'])
   })
 
@@ -391,6 +392,19 @@ describe('台账 (wb-ledger)', () => {
     expect(text(free.querySelector('.wb-led-brief'))).toContain('无摘要')
   })
 
+  it('Enter on a card opens the conversation; on a button in it the key is the button\'s. Which way it went is said in words', () => {
+    const { pane, ctx } = render()
+    const press = (on: Element, key: string): boolean => { const ev = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }); on.dispatchEvent(ev); return ev.defaultPrevented }
+    const linked = pane.querySelector<HTMLElement>('.wb-led-card.is-link')!
+    const button = linked.appendChild(document.createElement('button'))
+    expect([press(button, 'Enter'), press(button, ' ')]).toEqual([false, false])
+    expect(ctx.openTeam).not.toHaveBeenCalled()
+    expect([press(linked, 'Enter'), press(linked, ' ')]).toEqual([true, true])
+    expect(ctx.openTeam).toHaveBeenCalledTimes(2)
+    for (const sign of pane.querySelectorAll('.wb-led-dir')) expect([text(sign), sign.getAttribute('aria-label'), sign.getAttribute('role')]).toEqual([text(sign), text(sign) === '↙' ? '收到' : '发出', 'img'])
+    expect(new Set([...pane.querySelectorAll('.wb-led-dir')].map(text))).toEqual(new Set(['↙', '↗']))
+  })
+
   it('清账 on a dead card abandons without opening the conversation', async () => {
     const dead: StateBody = { ...state, tasks: [], tasksDead: [{ taskId: 'direct-dead0001', team: 'dsh/11111111', startedAt: NOW - 30 * HOUR, deadAt: NOW - HOUR, reason: 'unconsumed', brief: '死掉的' }] }
     const { pane, ctx, out } = render({}, dead)
@@ -398,6 +412,7 @@ describe('台账 (wb-ledger)', () => {
     const btn = pane.querySelector('.wb-led-abandon') as HTMLButtonElement
     btn.click()
     await vi.waitFor(() => expect(btn.textContent).toBe('已清'))
+    btn.click(); expect([btn.disabled, vi.mocked(ctx.abandon).mock.calls.length]).toEqual([true, 1]) // it stands there until the next poll
     expect(ctx.abandon).toHaveBeenCalledWith('direct-dead0001', 'workbench dead-letter cleanup')
     expect(ctx.openTeam).not.toHaveBeenCalled()
   })

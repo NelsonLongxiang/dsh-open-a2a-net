@@ -28,11 +28,14 @@ export function joinedLocalIdsByHandle(sessions: ReadonlyArray<HandleSession>, p
   return localIds
 }
 
+/** The board's card of a member of another host, by the ref it is known under. */
+export const remoteCardId = (ref: string): string => `member-${ref.replace(/[^a-z0-9-]/gi, '-')}`
+
 /** Project a remote canvas member to its local card or stable synthetic card id. */
 export function remoteMemberBoardId(member: string, localIdsByHandle: ReadonlyMap<string, string>, remoteTeams: ReadonlyArray<RemoteTeamRow> | undefined, peerUrl: string): string {
   const localId = localIdsByHandle.get(member)
   if (localId !== undefined) return localId
-  if (member.includes('/')) return `member-${member.replace(/[^a-z0-9-]/gi, '-')}`
+  if (member.includes('/')) return remoteCardId(member)
   const peerZone = remoteTeams?.find(row => row.via === peerUrl)?.team.split('/')[0] ?? 'dsh'
   return `member-${peerZone}-${shortSessionId(member)}`
 }

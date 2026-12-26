@@ -15,6 +15,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
 import styles from './TeamRequestTab.module.css'
+import { usePoll } from './use-poll.ts'
 
 export type StructuredConsentKind = 'blueprint' | 'issue' | 'router-rules' | 'member-rules'
 
@@ -41,7 +42,7 @@ const RESULT_MS = 15_000
 async function readConsents(sessionId?: string): Promise<{ readonly enabled: boolean; readonly records: readonly StructuredConsentRow[] } | undefined> {
   try {
     const url = sessionId !== undefined && sessionId !== '' ? `${ROUTE}?session=${encodeURIComponent(sessionId)}` : ROUTE
-    const response = await fetch(url)
+    const response = await fetch(url, { cache: 'no-store' })
     if (!response.ok) return undefined
     const out = await response.json() as { ok?: boolean; enabled?: boolean; records?: unknown }
     if (out.ok !== true || out.enabled !== true || !Array.isArray(out.records)) {
@@ -193,7 +194,13 @@ function ConsentGroup({ session, rows, t, done, onStart, onResult }: { readonly 
           </div>
         )
         : (
-          <div role="group" aria-label={t('team.consentGroupConfirm', { count: String(confirming.length) })}>
+          <div
+            role="group"
+            aria-label={t('team.consentGroupConfirm', { count: String(confirming.length) })}
+            onKeyDown={(event) => {
+              if (event.key === 'Escape' && !busy) { event.preventDefault(); setConfirming(undefined) }
+            }}
+          >
             <p className={styles.question}>{t('team.consentGroupConfirm', { count: String(confirming.length) })}</p>
             <ul>
               {confirming.map(row => (
@@ -220,7 +227,6 @@ function ConsentGroup({ session, rows, t, done, onStart, onResult }: { readonly 
 export function StructuredConsentList({ t, sessionId }: StructuredConsentListProps) {
   const [enabled, setEnabled] = useState(false)
   const [rows, setRows] = useState<readonly StructuredConsentRow[]>([])
-  const reading = useRef({ next: 0, applied: 0 })
   const [result, setResult] = useState<ConsentGroupResult | undefined>(undefined)
   const resultTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const clearResult = useCallback((): void => {
@@ -235,20 +241,11 @@ export function StructuredConsentList({ t, sessionId }: StructuredConsentListPro
   }, [])
   useEffect(() => () => { if (resultTimer.current !== undefined) clearTimeout(resultTimer.current) }, [])
 
-  const load = useCallback(async (): Promise<void> => {
-    const version = ++reading.current.next
-    const read = await readConsents(sessionId)
-    if (version < reading.current.applied || read === undefined) return
-    reading.current.applied = version
+  const load = usePoll(useCallback(() => readConsents(sessionId), [sessionId]), useCallback((read) => {
+    if (read === undefined) return
     setEnabled(read.enabled)
     setRows(read.records.filter(r => r.status === 'pending'))
-  }, [sessionId])
-
-  useEffect(() => {
-    void load()
-    const timer = setInterval(() => { void load() }, POLL_MS)
-    return () => { clearInterval(timer); reading.current.applied = ++reading.current.next }
-  }, [load])
+  }, []), POLL_MS)
 
   if (!enabled || (rows.length === 0 && result === undefined)) return null
   const outcome = result !== undefined && (
@@ -266,7 +263,7 @@ export function StructuredConsentList({ t, sessionId }: StructuredConsentListPro
       <span className={styles.label}>{t('team.consentTitle', { count: String(rows.length) })}</span>
       {outcome}
       {groupConsentRows(rows).map(group => (
-        <ConsentGroup key={group.session} session={group.session} rows={group.rows} t={t} done={() => { void load() }} onStart={clearResult} onResult={showResult} />
+        <ConsentGroup key={group.session} session={group.session} rows={group.rows} t={t} done={load} onStart={clearResult} onResult={showResult} />
       ))}
     </section>
   )

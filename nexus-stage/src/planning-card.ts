@@ -61,5 +61,7 @@ export function paintPrio(prioEl: HTMLElement, n: WorldNode, info: { link?: 'lin
     if (prioEl.className !== 'prio mono') prioEl.className = 'prio mono'
     const prioText = n.memberships[0] !== undefined ? `P${n.memberships[0]!.index}` : ''
     if (prioEl.textContent !== prioText) prioEl.textContent = prioText
+    const says = prioText === '' ? '' : `在队里排第 ${String(n.memberships[0]!.index + 1)}，活先给排在前面的`
+    if (prioEl.title !== says) prioEl.title = says
   }
 }

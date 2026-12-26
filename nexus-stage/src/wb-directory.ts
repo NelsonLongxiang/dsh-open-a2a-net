@@ -96,6 +96,7 @@ export function renderDirectory(box: HTMLElement, ctx: DirectoryContext): string
   // Reuse keyed groups/rows: a poll must not detach a button under a pointer or native drag.
   const oldGroups = new Map(Array.from(box.querySelectorAll<HTMLElement>(':scope > .wb-dir-group')).map(g => [g.dataset.directoryGroup, g]))
   const oldRows = new Map(Array.from(box.querySelectorAll<HTMLButtonElement>('.wb-item[data-directory-key]')).map(row => [row.dataset.directoryKey, row]))
+  const oldDays = new Map(Array.from(box.querySelectorAll<HTMLElement>('.wb-dir-day')).map(day => [day.textContent, day]))
   const { place, text, settle } = inPlace(box)
   const { state, search, filter } = ctx
   const filtering = search !== '' || filter !== 'all'
@@ -230,7 +231,7 @@ export function renderDirectory(box: HTMLElement, ctx: DirectoryContext): string
       const b = dayBucket(l.mtimeMs, ctx.now)
       if (b !== bucket) {
         bucket = b
-        const day = el('div', 'wb-dir-day'); day.textContent = b; place(g, day)
+        const day = oldDays.get(b) ?? el('div', 'wb-dir-day'); text(day, b); place(g, day)
       }
       const title = ctx.titles.get(l.id)
       const item = row(g, 'log:' + l.id, 'wb-dot-log', '❐', title ?? `会话 …${l.id.slice(-12)}`, `${ago(l.mtimeMs, ctx.now)} · ${fmtSize(l.sizeBytes)}`,

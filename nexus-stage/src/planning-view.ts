@@ -30,7 +30,7 @@ import { buildLayoutDoc, clampDoc, type LayoutDoc, type LayoutRect } from './lay
 import { FRAME_HEAD_LIFT } from './edges'
 import { drawMemberEdges, drawRootEdges, type RootEdgeInput } from './planning-edges'
 import { createFederationOverlay } from './federation-overlay'
-import { joinedLocalIdsByHandle, membershipIndex, mirrorMemberIds, remoteMemberBoardId } from './planning-member-handles'
+import { joinedLocalIdsByHandle, membershipIndex, mirrorMemberIds, remoteCardId, remoteMemberBoardId } from './planning-member-handles'
 import { attachSessionDrop } from './session-drag'
 import { displayName } from './stage-name'
 import {
@@ -1000,14 +1000,14 @@ export function createPlanningView(deps: PlanningDeps): PlanningView {
       menus.contextMenuAt(r.left + r.width / 2, r.top + r.height / 2, headTarget)
       return
     }
-    if (ev.key === ' ' && (ev.target as Element | null)?.classList?.contains('p-node')) {
+    if ((ev.key === ' ' || ev.key === 'Enter') && (ev.target as Element | null)?.classList?.contains('p-node')) {
       frameSelection.clear()
-      const el = ev.target as HTMLElement
-      const id = el.dataset.id ?? ''
-      const current = model.selectedIds()
-      model.setSelection(current.includes(id) ? current.filter(x => x !== id) : [...current, id])
+      const id = (ev.target as HTMLElement).dataset.id ?? '', current = model.selectedIds()
+      // Space picks several, one by one; Enter does what a click does.
+      model.setSelection(ev.key === 'Enter' ? [id] : current.includes(id) ? current.filter(x => x !== id) : [...current, id])
       render()
       ev.preventDefault()
+      if (ev.key === 'Enter') deps.onNodePick?.(id)
       return
     }
     if ((ev.key === 'F10' && ev.shiftKey) || ev.key === 'ContextMenu') {
@@ -1018,7 +1018,7 @@ export function createPlanningView(deps: PlanningDeps): PlanningView {
       return
     }
     if (ev.key === 'Delete' || ev.key === 'Backspace') { ev.preventDefault(); deleteFocused(); return }
-    if (ev.altKey && (ev.key === 'ArrowUp' || ev.key === 'ArrowDown')) { ev.preventDefault(); altMove(ev.key === 'ArrowUp'); return }
+    if (ev.altKey && (ev.key === 'ArrowUp' || ev.key === 'ArrowDown')) { ev.preventDefault(); if (ev.repeat !== true) altMove(ev.key === 'ArrowUp'); return } // a request each time
     if (ev.key === 'g' || ev.key === 'G') { buildTeam(); return }
     if (ev.key === '0') { fitToContent(); return }
     if (ev.key === '=' || ev.key === '+') { zoomCenter(1.2); return }
@@ -1099,7 +1099,8 @@ export function createPlanningView(deps: PlanningDeps): PlanningView {
   root.addEventListener('pointercancel', (ev) => pointerCancel(ev as unknown as SeamPointer), signal)
   root.addEventListener('wheel', (ev) => wheel(ev as unknown as SeamPointer), { ...signal, passive: false })
   root.addEventListener('keydown', (ev) => key(ev as unknown as SeamKey), signal)
-  root.addEventListener('keyup', (ev) => keyUp(ev as unknown as SeamKey), signal)
+  window.addEventListener('keyup', (ev) => keyUp(ev as unknown as SeamKey), signal) // wherever the focus has gone meanwhile
+  window.addEventListener('blur', () => { spaceDown = false }, signal) // let go of in another window, it is not heard here
   root.addEventListener('contextmenu', (ev) => {
     const e = ev as unknown as SeamPointer
     if ((e.target as Element | null)?.closest?.('input, textarea, .p-search') != null) return // text fields keep the native menu (paste)
@@ -1258,7 +1259,7 @@ export function createPlanningView(deps: PlanningDeps): PlanningView {
       let y = hostNode?.y ?? 0
       for (const row of rows) {
         if (!row.team.includes('/')) continue
-        const id = `member-${(row.memberRef ?? row.team).replace(/[^a-z0-9-]/gi, '-')}`
+        const id = remoteCardId(row.memberRef ?? row.team)
         if (memberSeen.has(id)) continue
         memberSeen.add(id)
         const saved = layoutDoc?.nodes[id]

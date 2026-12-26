@@ -68,6 +68,21 @@ export function placeUnder(el: HTMLElement, button: HTMLElement): void {
   place(el, left, bottom + 6)
 }
 
+/** A menu that is in the page, by keyboard: its first choice has the focus, the arrows, Home and End go round what can be chosen, Escape asks `shut`. */
+export function menuKeys(menu: HTMLElement, shut: () => void): void {
+  const choices = (): HTMLElement[] => Array.from(menu.querySelectorAll<HTMLElement>('[role=menuitem]:not(:disabled)'))
+  menu.addEventListener('keydown', ev => {
+    const all = choices(), at = all.indexOf(document.activeElement as HTMLElement)
+    const to = ev.key === 'ArrowDown' ? at + 1 : ev.key === 'ArrowUp' ? Math.max(at, 0) - 1 : ev.key === 'Home' ? 0 : ev.key === 'End' ? -1 : undefined
+    if (to === undefined && ev.key !== 'Escape') return
+    ev.preventDefault()
+    if (to !== undefined) { all.at(to % all.length)?.focus(); return }
+    ev.stopPropagation() // one Escape shuts one layer
+    shut()
+  })
+  choices()[0]?.focus()
+}
+
 /** Shuts what lies open on the board, the last one opened, in the way it does so itself: Escape is its key wherever the
  *  focus is, for a press on its words puts the focus on the board. Says whether something was open. */
 export function shutTop(board: HTMLElement): boolean {
@@ -277,7 +292,9 @@ export function createPlanningMenus(d: MenusDeps): PlanningMenus {
   function closeNetMenu(): void {
     netMenu?.remove()
     netMenu = null
+    netBtn.setAttribute('aria-expanded', 'false')
   }
+  closeNetMenu()
   // Outside-click dismissal: the dropdown lives at root level, so canvas presses never reach a menu-local handler, and
   // focus leaves with the first outside click, killing the Escape path too (the stuck-dropdown defect the owner hit). The
   // trigger button stays exempt so its click still toggles. One listener for all openings.
@@ -306,14 +323,8 @@ export function createPlanningMenus(d: MenusDeps): PlanningMenus {
     // positioning stays viewport-relative.
     root.appendChild(el)
     placeUnder(el, netBtn)
-    el.addEventListener('keydown', (ev) => {
-      if ((ev as KeyboardEvent).key === 'Escape') {
-        ev.stopPropagation()
-        closeNetMenu()
-        netBtn.focus()
-      }
-    })
-    el.querySelector('button')?.focus()
+    netBtn.setAttribute('aria-expanded', 'true')
+    menuKeys(el, () => { closeNetMenu(); netBtn.focus() })
   }
 
   function closeMenu(): void {
@@ -407,24 +418,9 @@ export function createPlanningMenus(d: MenusDeps): PlanningMenus {
     el.style.left = `${Math.min(x, window.innerWidth - 200)}px`
     const menuH = items.length * 30 + 8
     el.style.top = `${Math.max(8, Math.min(y, window.innerHeight - menuH - 8))}px`
-    el.addEventListener('keydown', (ev) => {
-      const e = ev as KeyboardEvent
-      const buttons = Array.from(el.querySelectorAll<HTMLButtonElement>('[role=menuitem]'))
-      const idx = buttons.indexOf(document.activeElement as HTMLButtonElement)
-      if (e.key === 'ArrowDown') { e.preventDefault(); buttons[(idx + 1 + buttons.length) % buttons.length]?.focus() }
-      else if (e.key === 'ArrowUp') { e.preventDefault(); buttons[(idx - 1 + buttons.length) % buttons.length]?.focus() }
-      else if (e.key === 'Home') { e.preventDefault(); buttons[0]?.focus() }
-      else if (e.key === 'End') { e.preventDefault(); buttons[buttons.length - 1]?.focus() }
-      else if (e.key === 'Escape') {
-        e.preventDefault()
-        e.stopPropagation() // drill-back is menu-internal; root must not double-close
-        if (menuLevel !== 'root') openMenu(x, y, target, 'root')
-        else closeMenu()
-      }
-    })
     root.appendChild(el)
     menu = el
-    items[0]?.focus()
+    menuKeys(el, () => { if (menuLevel !== 'root') openMenu(x, y, target, 'root'); else closeMenu() })
   }
 
   /** Context menu from a real contextmenu event or the keyboard equivalent. */

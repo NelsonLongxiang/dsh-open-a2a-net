@@ -54,9 +54,12 @@ describe('the model pickers', () => {
     await new Promise(r => setTimeout(r, 30))
     expect(calls.acts[0]).toMatchObject({ action: 'settings' })
     expect('models' in (calls.acts[0] as { settings: Json }).settings).toBe(false)
-    const input = p.root.querySelector<HTMLInputElement>('input.wb-sa-model')!
+    document.body.append(p.root)
+    const input = p.root.querySelectorAll<HTMLInputElement>('input.wb-sa-model')[1]!
     input.value = 'noslash'
     save(p)
+    expect(document.activeElement).toBe(input)
+    p.root.remove()
     await new Promise(r => setTimeout(r, 30))
     expect(calls.acts.length).toBe(1)
     expect(p.root.textContent).toContain('provider/model')

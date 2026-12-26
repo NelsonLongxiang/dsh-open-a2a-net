@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { buildChildChip, childChipTitle, childStateText, dropRefusal, inFlightLine } from '../src/planning-root.ts'
-import { chipDroppedOutside, dragPreviewText, dropAllowed } from '../src/planning-root-drop.ts'
+import { chipDroppedOutside, dragPreviewText, dropAllowed, wireRootFrame } from '../src/planning-root-drop.ts'
 import { createPlanningView } from '../src/planning-view.ts'
 import type { RootChildRow } from '../src/world.ts'
 
@@ -109,5 +109,16 @@ describe('planning-root-drop: remove with a confirm (kept)', () => {
     await chipDroppedOutside('root', 'dsh/canvas/docs@a1b2c3d4', d2)
     expect(removed).toBe(1)
     expect(errors).toEqual([['root', 'a root cannot be its own child']])
+    await chipDroppedOutside('root', 'dsh/canvas/docs@a1b2c3d4', { ...d2, removeTeam: async () => { throw new Error('offline') } })
+    expect(errors[1]).toEqual(['root', '移出子团队的结果未知，请刷新核对，不要重复提交'])
+  })
+
+  it('the preview of a drop stays while the drag moves over what is in the frame, and goes when it leaves', () => {
+    const frame = document.createElement('div'), head = frame.appendChild(document.createElement('div'))
+    wireRootFrame(frame, { name: 'root', root: true, children: [] }, () => ({ name: 'docs', ref: 'dsh/canvas/docs@a1b2c3d4', superagent: true }), { addTeam: async () => ({ ok: true }), frameError: () => {} })
+    const shown = () => frame.querySelector('.p-root-drop-preview') !== null
+    const leave = (to: Element | null) => { frame.dispatchEvent(Object.assign(new Event('dragleave'), { relatedTarget: to })); return shown() }
+    frame.dispatchEvent(new Event('dragover', { cancelable: true })); expect(shown()).toBe(true)
+    expect([leave(head), leave(frame.querySelector('.p-root-drop-preview')), leave(null)]).toEqual([true, true, false])
   })
 })

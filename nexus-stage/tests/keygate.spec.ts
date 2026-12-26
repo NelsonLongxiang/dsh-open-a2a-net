@@ -50,6 +50,39 @@ describe('gh#40 key entry', () => {
     // The reload path: on the next load, storage stamps the header.
     expect(calls).toContain('test-3081-key')
   }, 15_000)
+
+  it('says why the panel does not open, tries one key at a time, and keeps no key the host did not take', async () => {
+    window.__DSH_A2A_KEY__ = undefined
+    let asked = 0, answer: () => Promise<Response> = async () => new Response('{}', { status: 503 })
+    vi.stubGlobal('fetch', vi.fn(async (path: string, init?: RequestInit) => {
+      const key = (init?.headers as Record<string, string> | undefined)?.['X-API-Key']
+      if (key === undefined || !path.includes('owner-settings')) return new Response('{"error":"api key required"}', { status: 401 })
+      asked++; return answer()
+    }))
+    document.body.innerHTML = '<div id="app"></div>'
+    const reload = vi.fn()
+    Object.defineProperty(window, 'location', { value: { ...window.location, reload }, writable: true })
+    await import('../src/main.ts')
+    await vi.waitFor(() => expect(document.querySelector('.nexus-keygate')).not.toBeNull())
+    const input = document.querySelector<HTMLInputElement>('.nexus-keygate input')!, submit = document.querySelector<HTMLButtonElement>('.nexus-keygate-submit')!
+    const says = () => document.querySelector('.nexus-keygate-err')!.textContent
+    submit.focus(); submit.click()
+    expect([says(), asked, document.activeElement]).toEqual(['先输入控制密钥', 0, input])
+    input.value = 'a-key'
+    submit.click()
+    expect([says(), submit.textContent]).toEqual(['', '正在核对…'])
+    submit.click()
+    await vi.waitFor(() => expect(says()).toBe('宿主没能核对（HTTP 503），稍后再试'))
+    expect(asked).toBe(1)
+    answer = async () => { throw new TypeError('Failed to fetch') }
+    await vi.waitFor(() => { expect(submit.textContent).toBe('进入面板') }); submit.click()
+    await vi.waitFor(() => expect(says()).toBe('连不上宿主，稍后再试'))
+    expect([asked, window.sessionStorage.getItem('dsh_a2a_key'), reload.mock.calls.length]).toEqual([2, null, 0])
+    answer = async () => new Response('{"ok":true}', { status: 200 })
+    await vi.waitFor(() => { expect(submit.textContent).toBe('进入面板') }); submit.click()
+    await vi.waitFor(() => expect([window.sessionStorage.getItem('dsh_a2a_key'), reload.mock.calls.length]).toEqual(['a-key', 1]))
+  }, 15_000)
+
   it('what is wrong is said, taken back when it is over, and said anew when the same comes again', async () => {
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
     try {
