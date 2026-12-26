@@ -72,6 +72,8 @@ export interface UserSessionFaceDeps {
   readonly outside?: () => OutsideSessions
   /** How this plugin takes up the goal of a loaded session again after the model broke it off. */
   readonly pickup?: (id: string) => Pickup | undefined
+  /** Actions that still need the owner's own approval when a deputy speaks (`speaker.via`). */
+  readonly deputyConfirm?: () => readonly string[]
   /** What waits on this host for a press of its owner. */
   readonly clicks?: OwnerClicks
   readonly roleOf: (id: string) => SeatRole
@@ -236,11 +238,17 @@ export function userSessionRefusalNext(code: string, why?: unknown): string {
     case 'time-zone':
       return 'pass time_zone as the browser has it (Intl.DateTimeFormat().resolvedOptions().timeZone), or leave it out, and retry'
     case 'speaker':
-      return 'leave speaker out; or, with words sent now (POST /__dsh_a2a/user/session/prompt), pass speaker: { kind: "owner" or "agent", id, name }'
+      return 'leave speaker out; or, with words sent now (POST /__dsh_a2a/user/session/prompt), pass speaker: { kind: "owner" or "agent", id, name } (with optional via: { id, name } on "owner")'
     case 'speaker-not-open':
       return 'have an agent say it for the colleague (speaker.kind "agent", or no speaker); the seat then sees that an agent speaks'
     case 'owner-voice-required':
       return 'leave speaker out unless the owner typed these words on your page; such a page sends them with a delegate for that alone (a2a-net user pair --scope session.owner-voice, which the owner allows in the workbench) or from the owner\'s own browser login'
+    case 'owner-deputy-required':
+      return 'send speaker.via only with a delegate whose scope names session.owner-deputy (a2a-net user pair --scope session.owner-deputy, which the owner allows in the workbench)'
+    case 'owner-deputy-not-open':
+      return 'speaker.via is for sessions on this host only; a window on another machine takes only the owner\'s own words without via'
+    case 'deputy-goal':
+      return 'say it in words: the session then sees who speaks for the owner, and sets the goal itself'
     case 'request-id':
       return 'pass request_id matching 1..64 characters of letters, digits, or . _ : - (or omit request_id)'
     case 'request-id-conflict':
@@ -393,6 +401,7 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
     ticketNotice: (id: string, text: string) => d.ticketNotice?.(id, text),
     prompted: (id: string, text: string) => { d.prompted?.(id, text) },
     command: (id: string, text: string) => goalCommand(() => d.ctx.get('commands' as never) as unknown as HostCommands | undefined, d.liveSessions.get(id), text),
+    deputyConfirm: () => d.deputyConfirm?.() ?? [],
     idem,
   }
   /** A turn is stopped wherever the host runs it: also in a session that a reset left so that nothing is said to it. */
@@ -528,6 +537,7 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
         team: id => { const agent = d.liveSessions.get(id); return agent === undefined ? d.asleepRow?.(id)?.team ?? null : d.teamOf(agent) },
         mtimeMs: id => mtimes.get(id), heardAt: id => d.heardAt?.(id),
         chooses: models().select !== undefined,
+        deputy: proof.scope?.includes('session.owner-deputy') === true,
         waiting: id => queue === undefined ? 0 : wordsFor(queue, id)?.length ?? 0,
         reported: () => reports?.sessions() ?? [],
         reads: reporter => asks.hears(reporter), says: reporter => asks.hears(reporter, 'say'),

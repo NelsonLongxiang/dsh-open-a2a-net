@@ -1,6 +1,6 @@
 import type { IncomingMessage } from 'node:http'
 
-const ACTIONS = ['state.read', 'session.list', 'session.report', 'session.read', 'session.files', 'session.prompt', 'session.owner-voice', 'session.stop', 'session.queue', 'session.reset', 'session.model', 'member.accept', 'team.read', 'decision.decide', 'deliverable.score', 'lesson.read', 'builder.read', 'builder.request', 'builder.review', 'builder.withdraw'] as const
+const ACTIONS = ['state.read', 'session.list', 'session.report', 'session.read', 'session.files', 'session.prompt', 'session.owner-voice', 'session.owner-deputy', 'session.stop', 'session.queue', 'session.reset', 'session.model', 'member.accept', 'team.read', 'decision.decide', 'deliverable.score', 'lesson.read', 'builder.read', 'builder.request', 'builder.review', 'builder.withdraw'] as const
 export type OwnerAction = typeof ACTIONS[number]
 
 // #903 (decision 903-1a): the team builder has four separate actions. 'builder.read' opens its read views (inventory, builders,
@@ -56,13 +56,14 @@ export function validOwnerScope(value: unknown): value is readonly OwnerAction[]
 // admits a delegate holding any of them, and the builder face then requires exactly the one its body names (builderBodyAction).
 const BUILDER_POST_ACTIONS: readonly OwnerAction[] = ['builder.request', 'builder.review', 'builder.withdraw']
 /** A prompt's body says likewise whose words it brings (prepareOwnerPrompt). */
-const PROMPT_ACTIONS: readonly OwnerAction[] = ['session.prompt', 'session.owner-voice']
+const PROMPT_ACTIONS: readonly OwnerAction[] = ['session.prompt', 'session.owner-voice', 'session.owner-deputy']
+const ANSWER_ACTIONS: readonly OwnerAction[] = ['session.prompt', 'session.owner-voice']
 
 /** The actions that open a route's door: one, or any of those the body may ask for; none for an unmapped route. */
 export function ownerRouteActions(req: Partial<Pick<IncomingMessage, 'method' | 'url'>>): readonly OwnerAction[] {
   if (req.method === 'POST' && req.url?.split('?')[0] === '/__dsh_a2a/superagent/builder') return BUILDER_POST_ACTIONS
   const action = ownerRouteAction(req)
-  return action === undefined ? [] : action === 'session.prompt' || action === 'session.owner-voice' ? PROMPT_ACTIONS : [action]
+  return action === undefined ? [] : action === 'session.prompt' ? PROMPT_ACTIONS : action === 'session.owner-voice' ? ANSWER_ACTIONS : [action]
 }
 
 /** The action a builder POST body asks for; undefined for an action the face does not serve (it answers 400). */
@@ -98,15 +99,18 @@ export function readOnBehalfOf(raw: string | string[] | undefined): OnBehalfOf |
   try { return personIn(JSON.parse(raw) as Partial<OnBehalfOf> | null) } catch { return null }
 }
 
-/** Whose words a prompt brings: the owner's own, those of a colleague of theirs, or an agent's that speaks for somebody. */
-export interface Speaker extends Partial<OnBehalfOf> { readonly kind: 'owner' | 'colleague' | 'agent' }
+/** Whose words a prompt brings: the owner's own (optionally via a named deputy), those of a colleague, or an agent's that speaks for somebody. */
+export interface Speaker extends Partial<OnBehalfOf> { readonly kind: 'owner' | 'colleague' | 'agent'; readonly via?: OnBehalfOf }
 
-/** Who speaks, as a request or a message's source says it. An agent may stay without a number and a name, a person may not. Undefined when nobody is named, null when it cannot be read. */
+/** Who speaks, as a request or a message's source says it. An agent may stay without a number and a name, a person may not; `via` stands only on `owner`. Undefined when nobody is named, null when it cannot be read. */
 export function readSpeaker(raw: unknown): Speaker | undefined | null {
   if (raw === undefined) return undefined
-  const { kind, id, name } = (raw ?? {}) as Partial<Record<keyof Speaker, unknown>>
+  const { kind, id, name, via } = (raw ?? {}) as Partial<Record<keyof Speaker, unknown>>
   if (kind !== 'owner' && kind !== 'colleague' && kind !== 'agent') return null
+  if (via !== undefined && kind !== 'owner') return null
+  const deputy = via === undefined ? undefined : personIn(via !== null && typeof via === 'object' && !Array.isArray(via) ? via as Partial<Record<keyof OnBehalfOf, unknown>> : null)
+  if (deputy === null) return null
   if (kind === 'agent' && id === undefined && name === undefined) return { kind }
   const who = personIn({ id, name })
-  return who === null ? null : { kind, ...who }
+  return who === null ? null : { kind, ...who, ...(deputy === undefined ? {} : { via: deputy }) }
 }

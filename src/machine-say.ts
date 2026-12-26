@@ -58,6 +58,7 @@ export async function sayInWindow(d: WindowDeps, input: OwnerPromptInput & { rea
   const speaker = readSpeaker(input.speaker), notTheirs = speakerRefusal(speaker, input)
   if (notTheirs !== undefined) return refuse(notTheirs.status, notTheirs.code, notTheirs.error)
   if (speaker?.kind !== 'owner') return refuse(403, 'owner-voice-required', 'only the owner\'s own words go into a window; nothing was typed')
+  if (speaker.via !== undefined) return refuse(403, 'owner-deputy-not-open', 'a deputy cannot speak into a window on another machine yet; nothing was typed')
   const words = validateOwnerPromptFields(input), browser = browserIn(input.browser), { id, requestId } = input
   if (!words.ok) return refuse(words.status, words.code, words.error)
   if (requestId === undefined) return refuse(400, 'request-id', 'words for a window need a request_id: under one number they are typed once')

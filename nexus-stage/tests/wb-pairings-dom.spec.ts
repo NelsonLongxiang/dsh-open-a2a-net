@@ -179,6 +179,8 @@ describe('what a program may do, and taking that back', () => {
     expect(h.shows('caca8888').slice(2, -1)).toEqual(['能：给会话发话，算代办的，不算你本人说的'])
     // It may speak both ways: neither of the two lines says that the other is not so.
     expect(h.shows('pair-3').slice(3, 5)).toEqual(['它发的话、它答的提问，都算你本人的', '它要能：也能以代办的名义发话 · 停下会话正在做的这一轮']); expect(h.shows('abab7777').slice(2, -1)).toEqual(['它发的话、它答的提问，都算你本人的', '能：也能以代办的名义发话'])
+    h.host.pairings = [row({ id: 'pair-4', scope: ['session.list', 'session.owner-deputy'] })]; await h.banner.refresh()
+    expect(h.shows('pair-4')[3]).toBe('它要能：看会话名单 · 能替你向会话发话，话前面写明是谁代发的；也能暂停、恢复目标')
   })
 
   it('counts those in force, and has the others after them without a button', async () => {
