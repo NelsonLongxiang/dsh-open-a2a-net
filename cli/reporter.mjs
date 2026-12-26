@@ -1,20 +1,23 @@
 /**
  * What `a2a-net user report` tells the home host of the sessions this machine's other harnesses run, for the owner's list there. With
- * `--interval` it goes on, and does what the owner asks of those sessions from the host: it reads a page of one, or (`--say`) types the
- * owner's words into its window. This program asks the host each time; the machine opens no port.
+ * `--interval` it goes on, and does what the owner asks of those sessions from the host: it reads a page of one, (`--say`) types the
+ * owner's words into its window, or (`--open`) opens and controls held ACP sessions inside allowed folders. This program asks the host
+ * each time; the machine opens no port.
  */
+import { join } from 'node:path'
+import { format } from 'node:util'
 import { gzipSync } from 'node:zlib'
 import { eventsPageOf } from '../lib/session-events-page.js'
-import { HARNESSES } from './report.mjs'
-import { askForTerminal, processes, sayer, shownBy } from './say.mjs'
+import { HARNESSES, recentSessionFolders } from './report.mjs'
+import { collectFolders, heldSessionRow, insideAnyRoot } from './report-open.mjs'
+import { askForTerminal, browserGate, noteSaid, processes, sayer, shownBy } from './say.mjs'
 
 const HERE = '/__dsh_a2a/user/sessions'
 /** So many questions for pages are worked on at once: on a slow line a long page does not hold up the next. */
 const PAGES_AT_ONCE = 3
-const pause = ms => new Promise(go => { setTimeout(go, ms) })
 
 /**
- * @param o.call - asks the home as the owner's delegate: (method, path, body, ms, headers) gives its answer, and throws when the home cannot be asked.
+ * @param o.call - asks the home as the owner's delegate: (method, path, body, ms, headers, signal) gives its answer, and throws when the home cannot be asked.
  * @param o.fails - what a home that cannot be told of sessions at all leads to.
  * @param o.homeName - the home, as a person is told of it.
  * @param o.machine - this machine, `{ id, name }`.
@@ -22,30 +25,48 @@ const pause = ms => new Promise(go => { setTimeout(go, ms) })
  * @param o.files - that folder.
  * @param o.folder - where this client keeps what is its own.
  * @param o.says - whether the owner's words are typed into windows here.
+ * @param o.openRoots - native realpaths of allowed folders when `--open` is enabled; undefined when off.
  */
-export function reporter({ call, fails, homeName, machine, home, files, folder, says }) {
+export function reporter({ call, fails, homeName, machine, home, files, folder, says, openRoots }) {
   const log = text => { console.log(`${new Date().toISOString()} ${text}`) }
-  let told = new Set(), packs = true
+  let told = new Set(), packs = true, stopping = false, lastStatus
+  let acp, doer, heldRowFn, readDoesFn
+  const shutdown = new AbortController()
+  const openOn = Array.isArray(openRoots) && openRoots.length > 0
+  const letIn = says || openOn ? browserGate(folder, log, openOn) : undefined
+
+  const pause = ms => new Promise(go => {
+    if (stopping) { go(); return }
+    const onStop = () => { clearTimeout(t); go() }
+    const t = setTimeout(() => { shutdown.signal.removeEventListener('abort', onStop); go() }, ms)
+    shutdown.signal.addEventListener('abort', onStop, { once: true })
+  })
+
   /** What is long goes packed, a fifth of its size. A home of an earlier release cannot read that: it says so, and is not sent it again. */
   const send = async (path, body) => {
     if (packs) {
-      const out = await call('POST', path, gzipSync(JSON.stringify(body)), 30_000, { 'Content-Encoding': 'gzip' })
+      const out = await call('POST', path, gzipSync(JSON.stringify(body)), 30_000, { 'Content-Encoding': 'gzip' }, shutdown.signal)
       if (out.code !== 'malformed-body') return out
       packs = false
     }
-    return await call('POST', path, JSON.stringify(body), 30_000)
+    return await call('POST', path, JSON.stringify(body), 30_000, undefined, shutdown.signal)
   }
 
   /** Tell of the sessions once. @returns the home's answer, with what is missing in it. */
   const report = async () => {
     let except = '', all
+    const heldRows = acp === undefined ? [] : acp.list().map(s => heldSessionRow(files, s, acp, heldRowFn))
+    const heldIds = new Set(heldRows.map(r => r.id))
     // One harness whose files cannot be read does not take the sessions of the others off the list.
-    const rows = Object.entries(HARNESSES).flatMap(([harness, { sessions }]) => { try { return sessions(files) } catch (error) { except += `; not read: ${harness} (${error.message})`; return [] } })
+    const rows = Object.entries(HARNESSES).flatMap(([harness, { sessions }]) => { try { return sessions(files).filter(row => !heldIds.has(row.id)) } catch (error) { except += `; not read: ${harness} (${error.message})`; return [] } })
     /** Whether the owner can speak in its window, or why not. */
     const voice = ({ why, pid }) => why === 'exited' ? { mute: 'exited' } : !says ? { mute: 'off' } : shownBy(pid, all ??= processes()) === undefined ? { mute: 'window' } : { say: true }
-    const sessions = rows.map(({ pid, ...row }) => ({ ...row, ...voice({ ...row, pid }) }))
+    const sessions = [...heldRows, ...rows.map(({ pid, ...row }) => ({ ...row, ...voice({ ...row, pid }) }))]
     told = new Set(sessions.map(row => row.id))
-    const out = await send(HERE, { machine, home, sessions })
+    const payload = acp === undefined
+      ? { machine, home, sessions }
+      : { machine, home, sessions, opens: acp.installed(), folders: collectFolders(openRoots, acp.list(), recentSessionFolders(files), { homeDir: files }) }
+    const out = await send(HERE, payload)
     // A host from before there were reports has the list for reading only.
     if (out.code === 'method') fails(`the host at ${homeName} is older than this program and takes no reports: upgrade it first`)
     for (const { at, field } of out.left ?? []) except += `; not taken: ${String(sessions[at]?.id)} (its ${field})`
@@ -54,48 +75,154 @@ export function reporter({ call, fails, homeName, machine, home, files, folder, 
 
   /** The page of a session that is asked for. The newest says how the session stands at this moment. Where that cannot be read, what the home was told last stands. */
   const page = ({ session, id, ...asked }) => {
-    const [harness, own] = session.split(':'), stands = () => { try { return HARNESSES[harness].sessions(files).find(row => row.id === session) } catch { return undefined } }
+    const [harness, own] = session.split(':')
+    const held = acp?.list().find(row => row.id === session)
+    const stands = () => { try { return HARNESSES[harness]?.sessions(files).find(row => row.id === session) } catch { return undefined } }
     // A session that has said nothing yet has no log.
-    const path = HARNESSES[harness].log(files, own), found = path === undefined ? { events: [] } : eventsPageOf[harness](path, asked)
-    const { state, why, since } = (asked.before === undefined ? stands() : undefined) ?? {}
+    const path = held !== undefined ? acp.logOf(session) : HARNESSES[harness]?.log(files, own)
+    const reader = eventsPageOf[harness]
+    const found = path === undefined || typeof reader !== 'function' ? { events: [] } : reader(path, asked)
+    if (asked.before !== undefined) return found
+    if (held !== undefined) {
+      const { state, why, since, activeAt, model, effort, context } = held, working = state === 'working'
+      return { ...found, now: { ...found.now, state, why, since: working ? since : undefined, activeAt: working ? activeAt : undefined, model, effort, context } }
+    }
+    const { state, why, since } = stands() ?? {}
     return state === undefined ? found : { ...found, now: { ...found.now, state, why, since } }
   }
-  const say = says ? sayer(files, folder, log) : undefined
-
-  /** Wait at the home for questions of one kind, and answer them one after the other. An older home knows of none, or of pages alone. */
-  const serve = async (kind, every) => {
-    for (;;) {
-      const since = Date.now()
-      const { ok, ask } = await call('GET', `${HERE}/asked?machine=${machine.id}&home=${home}${kind === 'say' ? '&for=say' : ''}`, undefined, 60_000).catch(() => ({}))
-      if (ok !== true) { await pause(every * 1000); continue }
-      // A home answers when there is a question, or after a while without one. If it says at once that there is none, it is not asked again at that speed.
-      if (ask === undefined) { if (Date.now() - since < 1_000) await pause(1_000); continue }
-      const words = ask.text !== undefined, bring = async body => { const out = await send(`${HERE}/asked`, { ask: ask.id, ...body }); if (out.ok !== true) throw new Error(String(out.error ?? out.code)) }
-      try {
-        await bring(!told.has(ask.session) ? {} : !words ? { page: page(ask) } : say === undefined ? {} : { said: await say(ask) })
-      } catch (error) {
-        // The owner is told at once that there is none, and whoever looks after this program why.
-        log(`no ${words ? 'words into' : 'page of'} ${ask.session}: ${error.message}`)
-        await bring({}).catch(() => undefined)
-      }
-    }
-  }
+  const say = says || openOn ? sayer(files, folder, log, { letIn, says, acp: () => acp }) : undefined
 
   return {
     once: report,
     /** Again every so many seconds until it is stopped. It says something when the outcome changes, not every time. */
     async on(every) {
-      for (let last, served = false; ; await pause(every * 1000)) {
-        const now = await report().then(({ out, except }) => out.ok === true ? `${machine.name} (${machine.id}) reports to ${homeName} every ${String(every)} s${says ? ' and types what the owner says' : ''}${except}` : `not reported: ${String(out.error ?? out.code)}`, error => `not reported: ${String(error.cause?.code ?? error.message)}`)
-        if (now !== last) log(now)
-        last = now
-        if (served || now.startsWith('not reported')) continue
+      let line = Promise.resolve(), soon = false, soonTimer, served = false
+      const logStatus = now => { if (now !== lastStatus) { log(now); lastStatus = now } }
+
+      const startLoops = () => {
+        if (served) return
         served = true
         for (let n = 0; n < PAGES_AT_ONCE; n++) void serve('page', every)
-        if (says) void serve('say', every)
+        if (says || openOn) void serve('say', every)
+        if (openOn) void serve('does', every)
         // A Mac asks once whether this program may control its Terminal: now, not at the owner's first words.
-        if (says && [...processes().values()].some(one => one.name === 'Terminal') && !await askForTerminal()) log('macOS has not let this program control the Terminal: allow it in System Settings, Privacy & Security, Automation')
+        if (says && [...processes().values()].some(one => one.name === 'Terminal')) {
+          void askForTerminal().then(ok => { if (!ok) log('macOS has not let this program control the Terminal: allow it in System Settings, Privacy & Security, Automation') })
+        }
       }
+
+      const reportOnce = async () => {
+        if (stopping) return
+        try {
+          const { out, except } = await report()
+          const opens = acp === undefined ? '' : `, opens ${acp.installed().join(' and ') || 'no session: neither agy nor claude-agent-acp was found'}`
+          const now = out.ok === true
+            ? `${machine.name} (${machine.id}) reports to ${homeName} every ${String(every)} s${says ? ' and types what the owner says' : ''}${opens}${except}`
+            : `not reported: ${String(out.error ?? out.code)}`
+          logStatus(now)
+          if (!now.startsWith('not reported')) startLoops()
+        } catch (error) {
+          if (!stopping) logStatus(`not reported: ${String(error?.cause?.code ?? error?.message ?? error)}`)
+        }
+      }
+      const tell = () => (line = line.then(reportOnce))
+      const changed = () => {
+        if (soon || stopping) return
+        soon = true
+        soonTimer = setTimeout(() => { soon = false; soonTimer = undefined; void tell() }, 1_000)
+      }
+
+      if (openOn) {
+        const [{ AcpSessions }, harnessMod] = await Promise.all([import('../lib/acp-sessions.js'), import('../lib/harness-sessions.js')])
+        heldRowFn = harnessMod.heldRow
+        readDoesFn = harnessMod.readDoes
+        const acpLog = { warn: (fmt, ...args) => { console.error(`${new Date().toISOString()} ${format(fmt, ...args)}`) } }
+        acp = await AcpSessions.at({
+          dir: join(folder, 'acp'),
+          home: files,
+          log: acpLog,
+          changed,
+          validateFolder: f => insideAnyRoot(f, openRoots, { homeDir: files }),
+        })
+        doer = new harnessMod.SessionsDoer(acp, acpLog)
+        let signals = 0, ending
+        const onSignal = () => {
+          signals += 1
+          if (signals >= 2) process.exit(1)
+          stopping = true
+          if (soonTimer !== undefined) { clearTimeout(soonTimer); soonTimer = undefined }
+          shutdown.abort()
+          const finishExit = () => { process.exit(0) }
+          ending ??= Promise.resolve(acp?.end()).then(finishExit, finishExit)
+        }
+        process.on('SIGTERM', onSignal)
+        process.on('SIGINT', onSignal)
+      }
+
+      const handleDoes = async ask => {
+        const bring = async body => { const out = await send(`${HERE}/asked`, { ask: ask.id, ...body }); if (out.ok !== true) throw new Error(String(out.error ?? out.code)) }
+        const what = readDoesFn(ask.does)
+        if (what === undefined) {
+          await bring({ did: { ok: false, code: 'failed' } }).catch(() => undefined)
+          return
+        }
+        if (what.do !== 'stop') {
+          const closed = letIn?.(ask.browser)
+          if (closed !== undefined) {
+            await bring({ did: { ok: false, code: closed.code, ...(closed.confirm !== undefined ? { confirm: closed.confirm } : {}) } }).catch(() => undefined)
+            return
+          }
+        }
+        const reqKey = typeof ask.request === 'string' ? ask.request : undefined
+        const did = await doer.do(what, reqKey)
+        if (what.do === 'open' || what.do === 'answer') {
+          noteSaid(folder, {
+            ...(reqKey !== undefined ? { request_id: reqKey } : {}),
+            ...(ask.browser ? { browser: { name: ask.browser.name, mark: String(ask.browser.mark).slice(0, 8) } } : {}),
+            do: what.do,
+            ...(what.do === 'open' ? (did.ok && did.id !== undefined ? { session: did.id } : {}) : { session: what.session }),
+            ok: did.ok,
+            ...(did.ok ? {} : { code: did.code }),
+          })
+        }
+        if (what.do === 'open' && did.ok) await tell()
+        try { await bring({ did }) } catch (error) {
+          if (!stopping) log(`answer for ${what.do} not sent: ${error.message}`)
+        }
+      }
+
+      /** Wait at the home for questions of one kind, and answer them one after the other (or concurrently for `does`). */
+      const serve = async (kind, sec) => {
+        const suffix = kind === 'say' ? '&for=say' : kind === 'does' ? '&for=does' : ''
+        while (!stopping) {
+          const since = Date.now()
+          const { ok, ask } = await call('GET', `${HERE}/asked?machine=${machine.id}&home=${home}${suffix}`, undefined, 60_000, undefined, shutdown.signal).catch(() => ({}))
+          if (stopping) break
+          if (ok !== true) { await pause(sec * 1000); continue }
+          // A home answers when there is a question, or after a while without one. If it says at once that there is none, it is not asked again at that speed.
+          if (ask === undefined) { if (Date.now() - since < 1_000) await pause(1_000); continue }
+          // By what is asked for, not by the line it came in: an earlier version of the home knows no `does`, and hands out questions for pages there.
+          if (ask.does !== undefined) {
+            void handleDoes(ask).catch(err => { if (!stopping) log(`action failed: ${err instanceof Error ? err.message : String(err)}`) })
+            continue
+          }
+          const words = ask.text !== undefined, bring = async body => { const out = await send(`${HERE}/asked`, { ask: ask.id, ...body }); if (out.ok !== true) throw new Error(String(out.error ?? out.code)) }
+          try {
+            await bring(!told.has(ask.session) ? {} : !words ? { page: page(ask) } : say === undefined ? {} : { said: await say(ask) })
+          } catch (error) {
+            // The owner is told at once that there is none, and whoever looks after this program why.
+            if (!stopping) log(`no ${words ? 'words into' : 'page of'} ${ask.session}: ${error.message}`)
+            await bring({}).catch(() => undefined)
+          }
+        }
+      }
+
+      while (!stopping) {
+        await tell()
+        if (stopping) break
+        await pause(every * 1000)
+      }
+      if (stopping && openOn) await new Promise(() => {})
     },
   }
 }

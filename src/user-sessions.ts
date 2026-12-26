@@ -22,7 +22,7 @@ import { SESSION_ID_SHAPE } from './session-log-page.ts'
 import { sessionEventsView, turnBegan, type IndexedEvents, type SessionEventSource } from './session-events.ts'
 import { readSpeaker, scopeRefusal, type OnBehalfOf, type OwnerAction, type Speaker } from './superagent/host/owner-delegate-scope.ts'
 import type { Machine } from './machine.ts'
-import type { OwnerMatter, ReportedSession, SessionElsewhere } from './machine-reports.ts'
+import { isHeldSession, type OwnerMatter, type ReportedSession, type SessionElsewhere } from './machine-reports.ts'
 import type { BrokenOff } from './session-events-page.ts'
 import type { Pickup } from './goal-pickup.ts'
 
@@ -323,6 +323,20 @@ export function speakerRefusal(speaker: Speaker | undefined | null, { delegate, 
 }
 
 /**
+ * Only the owner's own voice: valid `speaker` of kind `'owner'`, no deputy `via`, and a caller allowed to bring it
+ * (host browser login or `session.owner-voice` delegate). Shared by DSH `answer`, held `answer`, and held `open`.
+ */
+export function ownerOnlySpeaker(
+  rawSpeaker: unknown,
+  actor: Pick<OwnerPromptInput, 'delegate' | 'scope' | 'callerTaint'>,
+): { readonly ok: true; readonly speaker: Speaker } | UserRefusal {
+  const speaker = readSpeaker(rawSpeaker)
+  if (speaker === null) return speakerRefusal(speaker, actor)!
+  if (speaker?.kind !== 'owner' || speaker.via !== undefined) return refuse(403, 'owner-voice-required', "whoever asks may not bring the owner's own words; nothing was delivered")
+  return speakerRefusal(speaker, actor) ?? { ok: true, speaker }
+}
+
+/**
  * Check an owner prompt; write nothing. The cases, one status and code each: words that may not come from whoever brings them
  * ({@link speakerRefusal}); id spelled wrong 400 id; neither live nor
  * joined 404 unknown-session; archived 409 archived; live but not joined 409 not-joined; joined but not live 409 not-live;
@@ -505,9 +519,10 @@ export interface UserSessionListDeps extends UserSessionsDeps {
   readonly machine?: Machine
   /** The sessions other machines tell of. */
   reported?(): readonly SessionElsewhere[]
-  /** Whether whoever tells of one waits here to be asked for a page, and for the owner's words. */
+  /** Whether whoever tells of one waits here to be asked for a page, for the owner's words, or for held-session actions. */
   reads?(reporter: string): boolean
   says?(reporter: string): boolean
+  does?(reporter: string): boolean
 }
 
 /** The most rows of this host's own sessions a list returns, and the most of those others tell of. */
@@ -538,7 +553,8 @@ export function listUserSessions(deps: UserSessionListDeps, filter: { team?: str
     })
   }
   const told = (filter.team === undefined ? deps.reported?.() ?? [] : []).map(({ reporter, say, ...row }): UserSessionRow => ({
-    ...row, team: null, joined: false, live: row.state !== 'lost', archived: false, role: null, can: [...(deps.reads?.(reporter) === true ? ['read'] : []), ...(say === true && deps.says?.(reporter) === true ? ['say'] : [])],
+    ...row, team: null, joined: false, live: row.state !== 'lost', archived: false, role: null,
+    can: [...(deps.reads?.(reporter) === true ? ['read'] : []), ...(say === true && deps.says?.(reporter) === true ? ['say'] : []), ...(isHeldSession(row) && row.state !== 'lost' && deps.does?.(reporter) === true ? ['stop'] : [])],
   }))
   const newest = (a: UserSessionRow, b: UserSessionRow): number => (b.mtimeMs ?? 0) - (a.mtimeMs ?? 0) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
   const first = (row: UserSessionRow): number => row.waiting !== undefined || row.state === 'stopped' ? 0 : 1

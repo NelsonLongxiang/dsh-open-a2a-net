@@ -1,0 +1,778 @@
+// @vitest-environment node
+/**
+ * End-to-end mesh tests for `a2a-net user report --interval ... --open <dirs>`.
+ * Runs the real CLI process against a lightweight mock HTTP host and a fake `~/.local/bin/agy` backed by acp-agent.mjs.
+ */
+import { createHash } from 'node:crypto'
+import { spawn, type ChildProcess } from 'node:child_process'
+import { once } from 'node:events'
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs'
+import { createServer, type Server } from 'node:http'
+import { tmpdir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
+import { gunzipSync } from 'node:zlib'
+import { afterEach, describe, expect, it } from 'vitest'
+import { mkdtempSync } from '../temp-dirs.ts'
+
+const CLI = resolve(import.meta.dirname, '../../cli/a2a.mjs')
+const AGENT = resolve(import.meta.dirname, '../fixtures/acp-agent.mjs')
+const ALLOWED_BROWSER = { mark: createHash('sha256').update('k'.repeat(43)).digest('hex'), name: 'Chrome · Desk' }
+const SAY_ONLY_BROWSER = { mark: createHash('sha256').update('s'.repeat(43)).digest('hex'), name: 'Say Only Browser' }
+const UNKNOWN_BROWSER = { mark: createHash('sha256').update('u'.repeat(43)).digest('hex'), name: 'New Browser' }
+const REFUSED_BROWSER = { mark: createHash('sha256').update('r'.repeat(43)).digest('hex'), name: 'Shared Browser' }
+
+const cleanups: Array<() => Promise<unknown>> = []
+afterEach(async () => {
+  for (const fn of cleanups.splice(0).reverse()) await fn().catch(() => undefined)
+})
+
+interface LogEntry { pid: number; at: number; event: string; [k: string]: unknown }
+function readLog(path: string): LogEntry[] {
+  if (!existsSync(path)) return []
+  return readFileSync(path, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l) as LogEntry)
+}
+function isAlive(pid: number): boolean {
+  try { process.kill(pid, 0); return true } catch { return false }
+}
+async function waitFor<T>(fn: () => T | undefined | false, ms = 10_000): Promise<T> {
+  const deadline = Date.now() + ms
+  while (Date.now() < deadline) {
+    const val = fn()
+    if (val) return val
+    await new Promise(r => setTimeout(r, 20))
+  }
+  throw new Error('Timed out waiting for condition')
+}
+
+interface ReportRecord {
+  at: number
+  body: {
+    machine: { id: string; name: string }
+    home: string
+    sessions: Array<Record<string, any>>
+    opens?: string[]
+    folders?: string[]
+  }
+}
+
+interface MockHost {
+  baseUrl: string
+  reports: ReportRecord[]
+  answers: Array<{ at: number; body: Record<string, any> }>
+  events: Array<{ at: number; kind: 'report' | 'answer'; detail: Record<string, any> }>
+  setDown(down: boolean): void
+  setReportDelay(ms: number): void
+  setFailNextReport(fail: boolean): void
+  /** How many wait in this line. */
+  waiting(lane: 'page' | 'does' | 'say'): number
+  ask(payload: Record<string, unknown>): Promise<Record<string, any>>
+  enqueueAsk(payload: Record<string, unknown>): string
+  close(): Promise<void>
+}
+
+/** @param older - as 0.8.32 and 0.8.33 are: who waits for actions there gets the questions for pages. */
+async function createMockHost({ older = false } = {}): Promise<MockHost> {
+  const reports: ReportRecord[] = []
+  const answers: Array<{ at: number; body: Record<string, any> }> = []
+  const events: Array<{ at: number; kind: 'report' | 'answer'; detail: Record<string, any> }> = []
+  const askQueues: Record<string, Array<Record<string, unknown>>> = { page: [], does: [], say: [] }
+  const waiters: Record<string, Array<(ask: Record<string, unknown>) => void>> = { page: [], does: [], say: [] }
+  const pendingAnswers = new Map<string, (ans: Record<string, any>) => void>()
+  let down = false
+  let reportDelay = 0
+  let failNextReport = false
+  let seq = 0
+
+  const server: Server = createServer((req, res) => {
+    const chunks: Buffer[] = []
+    req.on('data', c => { chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)) })
+    req.on('end', () => {
+      if (down) { res.writeHead(503, { 'Content-Type': 'application/json' }).end(JSON.stringify({ ok: false, error: 'down' })); return }
+      const rawBuf = Buffer.concat(chunks)
+      const raw = req.headers['content-encoding'] === 'gzip' && rawBuf.length > 0 ? gunzipSync(rawBuf).toString('utf8') : rawBuf.toString('utf8')
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+      if (req.method === 'POST' && url.pathname === '/__dsh_a2a/user/sessions') {
+        const body = JSON.parse(raw)
+        const finish = () => {
+          if (failNextReport) {
+            failNextReport = false
+            res.writeHead(500, { 'Content-Type': 'application/json' }).end(JSON.stringify({ ok: false, error: 'boom' }))
+            return
+          }
+          const at = Date.now()
+          reports.push({ at, body })
+          events.push({ at, kind: 'report', detail: body })
+          res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ ok: true, count: body.sessions?.length ?? 0 }))
+        }
+        if (reportDelay > 0) setTimeout(finish, reportDelay)
+        else finish()
+        return
+      }
+      if (req.method === 'GET' && url.pathname === '/__dsh_a2a/user/sessions/asked') {
+        const lane = url.searchParams.get('for') === 'does' && !older ? 'does' : url.searchParams.get('for') === 'say' ? 'say' : 'page'
+        if (askQueues[lane]!.length > 0) {
+          const ask = askQueues[lane]!.shift()!
+          res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ ok: true, ask }))
+          return
+        }
+        const give = (ask: Record<string, unknown>) => {
+          clearTimeout(timer)
+          const idx = waiters[lane]!.indexOf(give)
+          if (idx >= 0) waiters[lane]!.splice(idx, 1)
+          if (!res.writableEnded) res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ ok: true, ask }))
+        }
+        const timer = setTimeout(() => {
+          const idx = waiters[lane]!.indexOf(give)
+          if (idx >= 0) waiters[lane]!.splice(idx, 1)
+          if (!res.writableEnded) res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ ok: true }))
+        }, 5_000)
+        res.once('close', () => {
+          clearTimeout(timer)
+          const idx = waiters[lane]!.indexOf(give)
+          if (idx >= 0) waiters[lane]!.splice(idx, 1)
+        })
+        waiters[lane]!.push(give)
+        return
+      }
+      if (req.method === 'POST' && url.pathname === '/__dsh_a2a/user/sessions/asked') {
+        const body = JSON.parse(raw) as Record<string, any>
+        const at = Date.now()
+        answers.push({ at, body })
+        events.push({ at, kind: 'answer', detail: body })
+        const resolve = pendingAnswers.get(String(body.ask))
+        if (resolve) { pendingAnswers.delete(String(body.ask)); resolve(body) }
+        res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ ok: true, taken: true }))
+        return
+      }
+      res.writeHead(404).end()
+    })
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const port = (server.address() as { port: number }).port
+  const baseUrl = `http://127.0.0.1:${String(port)}`
+  const close = async () => { server.closeAllConnections(); server.close() }
+  cleanups.push(close)
+
+  const enqueueAsk = (payload: Record<string, unknown>): string => {
+    const id = `ask-${++seq}`
+    const full = { id, ...payload }
+    const lane = payload.does !== undefined ? 'does' : payload.text !== undefined ? 'say' : 'page'
+    if (waiters[lane]!.length > 0) waiters[lane]!.shift()!(full)
+    else askQueues[lane]!.push(full)
+    return id
+  }
+  let saySeq = 0
+  const ask = (payload: Record<string, unknown>): Promise<Record<string, any>> => {
+    const does = payload.does as { do?: string } | undefined
+    let enriched = payload
+    if (does !== undefined && does.do !== 'stop' && !Object.hasOwn(payload, 'browser')) {
+      enriched = { ...payload, browser: ALLOWED_BROWSER }
+    } else if (payload.text !== undefined) {
+      enriched = {
+        ...(!Object.hasOwn(payload, 'request_id') ? { request_id: `say-${++saySeq}` } : {}),
+        ...(!Object.hasOwn(payload, 'browser') ? { browser: ALLOWED_BROWSER } : {}),
+        ...payload,
+      }
+    }
+    const id = enqueueAsk(enriched)
+    return new Promise(resolve => { pendingAnswers.set(id, resolve) })
+  }
+  return {
+    baseUrl, reports, answers, events,
+    setDown: d => { down = d; if (d) server.closeAllConnections() },
+    setReportDelay: ms => { reportDelay = ms },
+    setFailNextReport: f => { failNextReport = f },
+    waiting: lane => waiters[lane]!.length,
+    ask, enqueueAsk, close,
+  }
+}
+
+interface Sandbox {
+  root: string
+  home: string
+  cliHome: string
+  work: string
+  logFile: string
+  installFakeAgy(extraArgs?: string[]): void
+  installFakeClaude(extraArgs?: string[]): void
+  writeDelegate(baseUrl: string): void
+  runOnce(args: string[], extraEnv?: Record<string, string>): Promise<{ code: number; stdout: string; stderr: string }>
+  spawnReport(baseUrl: string, extraArgs: string[], extraEnv?: Record<string, string>): { child: ChildProcess; out: () => string; err: () => string; closed: Promise<{ code: number | null; signal: NodeJS.Signals | null }> }
+}
+
+function makeSandbox(): Sandbox {
+  const root = mkdtempSync(join(tmpdir(), 'a2a-f2-'))
+  const home = join(root, 'home')
+  const cliHome = join(root, 'cli')
+  const work = join(home, 'work')
+  const logFile = join(root, 'agent.jsonl')
+  mkdirSync(join(home, '.local', 'bin'), { recursive: true })
+  mkdirSync(cliHome, { recursive: true })
+  mkdirSync(work, { recursive: true })
+  writeFileSync(join(cliHome, 'browsers.json'), JSON.stringify({
+    [ALLOWED_BROWSER.mark]: { name: ALLOWED_BROWSER.name, allowed: true, opens: true, at: Date.now() },
+    [SAY_ONLY_BROWSER.mark]: { name: SAY_ONLY_BROWSER.name, allowed: true, at: Date.now() },
+    [REFUSED_BROWSER.mark]: { name: REFUSED_BROWSER.name, allowed: false, at: Date.now() },
+  }))
+
+  const writeBin = (name: string, extraArgs: string[] = []) => {
+    const bin = join(home, '.local', 'bin', name)
+    const extra = extraArgs.map(a => JSON.stringify(a)).join(' ')
+    const script = `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(AGENT)} --log ${JSON.stringify(logFile)} ${extra} "$@"\n`
+    writeFileSync(bin, script, { mode: 0o755 })
+    chmodSync(bin, 0o755)
+  }
+
+  const baseEnv = (extraEnv: Record<string, string> = {}) => ({
+    PATH: `${join(home, '.local', 'bin')}:/usr/bin:/bin`,
+    HOME: home,
+    A2A_CLI_HOME: cliHome,
+    ...extraEnv,
+  })
+
+  return {
+    root, home, cliHome, work, logFile,
+    installFakeAgy: (extraArgs = []) => writeBin('agy', extraArgs),
+    installFakeClaude: (extraArgs = []) => writeBin('claude-agent-acp', extraArgs),
+    writeDelegate: (baseUrl: string) => {
+      writeFileSync(join(cliHome, 'owner-delegates.json'), JSON.stringify({ homes: { [baseUrl]: { token: 'dshod_fixture', id: 'd-1', name: 'fixture' } } }))
+    },
+    runOnce: (args, extraEnv = {}) => new Promise(resolve => {
+      const child = spawn(process.execPath, [CLI, ...args], { env: baseEnv(extraEnv) })
+      let stdout = '', stderr = ''
+      child.stdout.on('data', d => { stdout += String(d) })
+      child.stderr.on('data', d => { stderr += String(d) })
+      child.on('close', code => resolve({ code: code ?? -1, stdout, stderr }))
+    }),
+    spawnReport: (baseUrl, extraArgs, extraEnv = {}) => {
+      const child = spawn(process.execPath, [CLI, 'user', 'report', '--interval', '10', '--home', baseUrl, ...extraArgs], { env: baseEnv(extraEnv) })
+      let stdout = '', stderr = ''
+      child.stdout.on('data', d => { stdout += String(d) })
+      child.stderr.on('data', d => { stderr += String(d) })
+      const closed = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(resolve => {
+        child.once('close', (code, signal) => resolve({ code, signal }))
+      })
+      cleanups.push(async () => {
+        if (child.exitCode === null && child.signalCode === null) {
+          child.kill('SIGTERM')
+          const done = await Promise.race([closed.then(() => true), new Promise<boolean>(r => setTimeout(() => r(false), 3_000))])
+          if (!done) { child.kill('SIGKILL'); await closed }
+        }
+      })
+      return { child, out: () => stdout, err: () => stderr, closed }
+    },
+  }
+}
+
+describe('a2a-net user report --interval --open', () => {
+  it('validates --open requires --interval, absolute existing dirs, not $HOME or above $HOME, and exits 2 on bad args', async () => {
+    const sb = makeSandbox()
+    const filePath = join(sb.root, 'not-a-dir.txt')
+    writeFileSync(filePath, 'hi')
+
+    expect(await sb.runOnce(['user', 'report', '--open', sb.work])).toMatchObject({ code: 2, stderr: expect.stringContaining('--interval') })
+    expect(await sb.runOnce(['user', 'report', '--interval', '10', '--open', 'relative/dir'])).toMatchObject({ code: 2, stderr: expect.stringContaining('absolute') })
+    expect(await sb.runOnce(['user', 'report', '--interval', '10', '--open', join(sb.root, 'missing')])).toMatchObject({ code: 2, stderr: expect.stringContaining('does not exist') })
+    expect(await sb.runOnce(['user', 'report', '--interval', '10', '--open', filePath])).toMatchObject({ code: 2, stderr: expect.stringContaining('not a directory') })
+    expect(await sb.runOnce(['user', 'report', '--interval', '10', '--open', ''])).toMatchObject({ code: 2, stderr: expect.stringContaining('empty') })
+    // $HOME itself and ancestors above $HOME are refused
+    expect(await sb.runOnce(['user', 'report', '--interval', '10', '--open', sb.home])).toMatchObject({ code: 2, stderr: expect.stringContaining('home directory') })
+    expect(await sb.runOnce(['user', 'report', '--interval', '10', '--open', dirname(sb.home)])).toMatchObject({ code: 2, stderr: expect.stringContaining('home directory') })
+    expect(await sb.runOnce(['user', 'report', '--interval', '10', '--open', '/'])).toMatchObject({ code: 2, stderr: expect.stringContaining('home directory') })
+
+    // Comma in directory name + repeated --open flags work without splitting on commas
+    const commaDir = join(sb.home, 'proj,alpha')
+    const secondDir = join(sb.home, 'proj-beta')
+    mkdirSync(commaDir, { recursive: true })
+    mkdirSync(secondDir, { recursive: true })
+    const host = await createMockHost()
+    sb.writeDelegate(host.baseUrl)
+    const proc = sb.spawnReport(host.baseUrl, ['--open', commaDir, '--open', secondDir])
+    await waitFor(() => host.reports.length >= 1)
+    expect(host.reports[0]!.body.folders).toEqual([realpathSync.native(commaDir), realpathSync.native(secondDir)])
+    // Neither program is on this machine: whoever started it reads that.
+    await waitFor(() => (proc.out() + proc.err()).includes('every 10 s, opens no session: neither agy nor claude-agent-acp was found'))
+    proc.child.kill('SIGTERM')
+    expect((await proc.closed).code).toBe(0)
+  })
+
+  it('enforces shared browsers.json gate (opens: true required under --open), blocks window say when --say is off, allows / and ! on held sessions, logs open/answer to said.jsonl, and deduplicates say across restart', async () => {
+    const host = await createMockHost()
+    const sb = makeSandbox()
+    sb.installFakeAgy(['--id', 'gate-agy'])
+    sb.writeDelegate(host.baseUrl)
+
+    // Add a scanned non-held Claude Code session so we can prove --open without --say blocks window speaking
+    const ccDir = join(sb.home, '.claude', 'sessions')
+    mkdirSync(ccDir, { recursive: true })
+    writeFileSync(join(ccDir, '77.json'), JSON.stringify({ pid: process.pid, sessionId: 'scan-win-1', name: 'Scanned', cwd: sb.work, status: 'idle', statusUpdatedAt: Date.now() }))
+
+    const proc = sb.spawnReport(host.baseUrl, ['--open', sb.work])
+    await waitFor(() => host.reports.length >= 1)
+
+    // Unknown browser, say-only browser (missing opens: true), refused browser, and missing browser are all refused with zero boots
+    const askOpen = await host.ask({ does: { do: 'open', harness: 'antigravity', folder: sb.work, asksFirst: true }, browser: UNKNOWN_BROWSER })
+    expect(askOpen.did).toEqual({ ok: false, code: 'browser-asks', confirm: expect.stringMatching(/^[A-Z]{4}$/) })
+    const sayOnlyOpen = await host.ask({ does: { do: 'open', harness: 'antigravity', folder: sb.work, asksFirst: true }, browser: SAY_ONLY_BROWSER })
+    expect(sayOnlyOpen.did).toEqual({ ok: false, code: 'browser-asks', confirm: expect.stringMatching(/^[A-Z]{4}$/) })
+    const refOpen = await host.ask({ does: { do: 'open', harness: 'antigravity', folder: sb.work, asksFirst: true }, browser: REFUSED_BROWSER })
+    expect(refOpen.did).toEqual({ ok: false, code: 'browser-refused' })
+    const noBrowser = await host.ask({ does: { do: 'open', harness: 'antigravity', folder: sb.work, asksFirst: true }, browser: undefined })
+    expect(noBrowser.did).toEqual({ ok: false, code: 'browser' })
+    expect(readLog(sb.logFile).filter(e => e.event === 'boot')).toHaveLength(0)
+
+    // Without --say, speaking to a scanned window session is blocked with { code: 'window', why: 'off' }
+    const winOff = await host.ask({ session: 'claude-code:scan-win-1', text: 'hello window', request_id: 'win-off-1' })
+    expect(winOff.said).toEqual({ code: 'window', why: 'off' })
+
+    // Open with allowed (opens: true) browser; speak with '/' and '!' allowed on held ACP session; answer missing ask -> gone
+    const opened = await host.ask({ does: { do: 'open', harness: 'antigravity', folder: sb.work, asksFirst: true }, request: 'open-req-1' })
+    const sid = opened.did.id as string
+    expect(sid).toBe('antigravity:gate-agy')
+    expect((await host.ask({ session: sid, text: 'SECRET_PROMPT', request_id: 'say-secret-1' })).said).toEqual({ delivered: 'steered' })
+    await waitFor(() => readLog(sb.logFile).some(e => e.event === 'turn-done' && e.text === 'SECRET_PROMPT'))
+
+    // Refused browser & say-only browser blocked on say and answer
+    expect((await host.ask({ session: sid, text: 'blocked', request_id: 's-ref', browser: REFUSED_BROWSER })).said).toEqual({ code: 'browser-refused' })
+    expect((await host.ask({ session: sid, text: 'blocked2', request_id: 's-sayonly', browser: SAY_ONLY_BROWSER })).said).toMatchObject({ code: 'browser-asks' })
+    expect((await host.ask({ does: { do: 'answer', session: sid, key: 'k1', option: 'once' }, browser: REFUSED_BROWSER })).did).toEqual({ ok: false, code: 'browser-refused' })
+
+    // Slash & bang commands go through verbatim on held session; stop is exempt from browser
+    const slashRes = await host.ask({ session: sid, text: '/status check', request_id: 'say-restart-1' })
+    expect(slashRes.said).toEqual({ delivered: 'steered' })
+    await waitFor(() => readLog(sb.logFile).some(e => e.event === 'turn-done' && e.text === '/status check'))
+    expect((await host.ask({ does: { do: 'answer', session: sid, key: 'missing-k', option: 'once' }, request: 'ans-req-1' })).did).toEqual({ ok: false, code: 'gone' })
+    expect((await host.ask({ does: { do: 'stop', session: sid } })).did).toEqual({ ok: true, stopped: false })
+
+    // said.jsonl records open and answer lines (no raw prompt text)
+    const saidLines = readFileSync(join(sb.cliHome, 'said.jsonl'), 'utf8')
+    expect(saidLines).not.toContain('SECRET_PROMPT')
+    const parsedSaid = saidLines.trim().split('\n').map(l => JSON.parse(l) as Record<string, unknown>)
+    expect(parsedSaid.some(r => r.do === 'open' && r.request_id === 'open-req-1' && r.session === sid && r.ok === true)).toBe(true)
+    expect(parsedSaid.some(r => r.do === 'answer' && r.request_id === 'ans-req-1' && r.session === sid && r.ok === false && r.code === 'gone')).toBe(true)
+
+    // Stop reporter, restart, resend same request_id -> replayed without running a second turn!
+    proc.child.kill('SIGTERM')
+    expect((await proc.closed).code).toBe(0)
+
+    const reportsBefore = host.reports.length
+    const proc2 = sb.spawnReport(host.baseUrl, ['--open', sb.work])
+    await waitFor(() => host.reports.length > reportsBefore)
+    const replayRes = await host.ask({ session: sid, text: '/status check', request_id: 'say-restart-1' })
+    expect(replayRes.said).toEqual({ delivered: 'steered', replayed: true })
+    expect(readLog(sb.logFile).filter(e => e.event === 'turn-done' && e.text === '/status check')).toHaveLength(1)
+    proc2.child.kill('SIGTERM')
+    expect((await proc2.closed).code).toBe(0)
+  })
+
+  it('reports opens, folders (configured realpaths first + recent inside up to 20, outside excluded), and held sessions; omits them without --open', async () => {
+    const host = await createMockHost()
+    const sb = makeSandbox()
+    sb.installFakeAgy()
+    sb.writeDelegate(host.baseUrl)
+
+    const linkRoot = join(sb.home, 'work-link')
+    symlinkSync(sb.work, linkRoot)
+    const realWork = realpathSync(sb.work)
+    const outsideDir = join(sb.home, 'outside')
+    mkdirSync(outsideDir, { recursive: true })
+
+    const claudeDir = join(sb.home, '.claude', 'sessions')
+    mkdirSync(claudeDir, { recursive: true })
+    for (let i = 0; i < 22; i++) {
+      const sub = join(sb.work, `p-${String(i).padStart(2, '0')}`)
+      mkdirSync(sub, { recursive: true })
+      writeFileSync(join(claudeDir, `${i}.json`), JSON.stringify({ pid: process.pid, sessionId: `old-${i}`, cwd: sub, status: 'idle', statusUpdatedAt: 1000 + i }))
+    }
+    writeFileSync(join(claudeDir, 'outside.json'), JSON.stringify({ pid: process.pid, sessionId: 'out', cwd: outsideDir, status: 'idle', statusUpdatedAt: 99999 }))
+
+    const plain = await sb.runOnce(['user', 'report', '--home', host.baseUrl])
+    expect(plain.code).toBe(0)
+    expect(host.reports[0]!.body.opens).toBeUndefined()
+    expect(host.reports[0]!.body.folders).toBeUndefined()
+
+    const proc = sb.spawnReport(host.baseUrl, ['--open', linkRoot])
+    await waitFor(() => host.reports.length >= 2)
+    const rep = host.reports[1]!.body
+    expect(rep.opens).toEqual(['antigravity'])
+    expect(rep.folders).toHaveLength(20)
+    expect(rep.folders![0]).toBe(realWork)
+    expect(rep.folders).not.toContain(realpathSync(outsideDir))
+    expect(rep.folders![1]).toBe(join(realWork, 'p-21'))
+    proc.child.kill('SIGTERM')
+    expect((await proc.closed).code).toBe(0)
+  })
+
+  it('held sessions include rowOf/waiting + heldRow fields and deduplicate against scanned ~/.claude/sessions/', async () => {
+    const host = await createMockHost()
+    const sb = makeSandbox()
+    sb.installFakeClaude(['--id', 'dup-cc-1'])
+    sb.writeDelegate(host.baseUrl)
+
+    const proc = sb.spawnReport(host.baseUrl, ['--open', sb.work])
+    await waitFor(() => host.reports.length >= 1)
+
+    const opened = await host.ask({ does: { do: 'open', harness: 'claude-code', folder: sb.work, asksFirst: true, name: 'Held CC' } })
+    expect(opened.did).toEqual({ ok: true, id: 'claude-code:dup-cc-1' })
+
+    const ccSessions = join(sb.home, '.claude', 'sessions')
+    mkdirSync(ccSessions, { recursive: true })
+    writeFileSync(join(ccSessions, '99.json'), JSON.stringify({ pid: process.pid, sessionId: 'dup-cc-1', name: 'Scanned CC', cwd: sb.work, status: 'idle', statusUpdatedAt: Date.now() }))
+    const waitRes = await sb.runOnce(['waiting', 'approve release'], { CLAUDE_CODE_SESSION_ID: 'dup-cc-1' })
+    expect(waitRes.code).toBe(0)
+
+    await host.ask({ session: 'claude-code:dup-cc-1', text: '[[ask]] edit' })
+    await host.ask({ session: 'claude-code:dup-cc-1', text: 'after-ask' })
+
+    const row = await waitFor(() => {
+      const latest = host.reports.at(-1)?.body.sessions ?? []
+      const matches = latest.filter(s => s.id === 'claude-code:dup-cc-1')
+      return matches.length === 1 && matches[0]!.asks?.length === 1 ? matches[0] : undefined
+    })
+    const latestSessions = host.reports.at(-1)!.body.sessions.filter(s => s.id === 'claude-code:dup-cc-1')
+    expect(latestSessions).toHaveLength(1)
+    expect(row).toMatchObject({
+      id: 'claude-code:dup-cc-1',
+      name: 'Held CC',
+      harness: 'claude-code',
+      state: 'stopped',
+      why: 'dialog',
+      folder: realpathSync(sb.work),
+      asksFirst: true,
+      queued: 1,
+      waiting: [
+        { what: 'approve release', since: expect.any(Number) },
+        { what: 'edit: Write note.txt', since: expect.any(Number), key: expect.any(String) },
+      ],
+    })
+    expect(row.asks).toHaveLength(1)
+    expect((row.waiting as Array<{ key?: string }>)[1]?.key).toBe(row.asks![0]!.key)
+    proc.child.kill('SIGTERM')
+    await proc.closed
+  })
+
+  it('dispatches asks concurrently without blocking the next ask, and reads held session pages via logOf', async () => {
+    const host = await createMockHost()
+    const sb = makeSandbox()
+    sb.installFakeAgy(['--id', 'agy-concurrent'])
+    sb.writeDelegate(host.baseUrl)
+
+    const proc = sb.spawnReport(host.baseUrl, ['--open', sb.work])
+    await waitFor(() => host.reports.length >= 1)
+
+    const opened = await host.ask({ does: { do: 'open', harness: 'antigravity', folder: sb.work, asksFirst: true } })
+    const sid = opened.did.id as string
+    expect(sid).toBe('antigravity:agy-concurrent')
+
+    await host.ask({ session: sid, text: 'hello-log' })
+    await waitFor(() => readLog(sb.logFile).some(e => e.event === 'turn-done' && e.text === 'hello-log'))
+
+    await host.ask({ session: sid, text: '[[delay:1500]] slow-turn' })
+    const pSlowStop = host.ask({ does: { do: 'stop', session: sid } })
+    const pAns = host.ask({ does: { do: 'answer', session: sid, key: 'missing-key', option: 'once' } })
+    const pPage = host.ask({ session: sid, limit: 10, chars: 500 })
+
+    const [ansRes, pageAns] = await Promise.all([pAns, pPage])
+    expect(ansRes.did).toEqual({ ok: false, code: 'gone' })
+    expect(pageAns.page?.events?.length).toBeGreaterThanOrEqual(2)
+    expect(['working', 'idle']).toContain(pageAns.page?.now?.state)
+    expect(JSON.stringify(pageAns.page)).toContain('reply:hello-log')
+    expect((await pSlowStop).did).toEqual({ ok: true, stopped: true })
+    proc.child.kill('SIGTERM')
+    await proc.closed
+  })
+
+  it('at a host of an earlier version, which has no line for actions, whoever waits brings the page that is asked for', async () => {
+    const host = await createMockHost({ older: true }), sb = makeSandbox(), known = join(sb.home, '.claude', 'sessions')
+    sb.writeDelegate(host.baseUrl); mkdirSync(known, { recursive: true })
+    writeFileSync(join(known, '99.json'), JSON.stringify({ pid: process.pid, sessionId: 'cc-1', name: 'Release', cwd: sb.work, status: 'idle', statusUpdatedAt: Date.now() }))
+    sb.spawnReport(host.baseUrl, ['--open', sb.work])
+    const all = await waitFor(() => host.waiting('page') > 3 && host.waiting('page'))
+    const brought = await Promise.all(Array.from({ length: all }, () => host.ask({ session: 'claude-code:cc-1', limit: 10, chars: 500 })))
+    expect(brought.map(({ page, did }) => [page?.now?.state, did])).toEqual(Array(all).fill(['idle', undefined]))
+  })
+
+  it('open only allows folders inside --open roots (rejects /a/bc prefix trick and symlink escape with code folder)', async () => {
+    const host = await createMockHost()
+    const sb = makeSandbox()
+    sb.installFakeAgy()
+    sb.writeDelegate(host.baseUrl)
+
+    const allowed = join(sb.home, 'proj')
+    const subAllowed = join(allowed, 'sub')
+    const dotsAllowed = join(allowed, '..dots')
+    const siblingPrefix = join(sb.home, 'proj2')
+    const outside = join(sb.home, 'secret')
+    mkdirSync(subAllowed, { recursive: true })
+    mkdirSync(dotsAllowed, { recursive: true })
+    mkdirSync(siblingPrefix, { recursive: true })
+    mkdirSync(outside, { recursive: true })
+    const escapeLink = join(allowed, 'escape')
+    symlinkSync(outside, escapeLink)
+
+    const proc = sb.spawnReport(host.baseUrl, ['--open', allowed])
+    await waitFor(() => host.reports.length >= 1)
+
+    const rPrefix = await host.ask({ does: { do: 'open', harness: 'antigravity', folder: siblingPrefix, asksFirst: true } })
+    expect(rPrefix.did).toEqual({ ok: false, code: 'folder' })
+
+    const rEscape = await host.ask({ does: { do: 'open', harness: 'antigravity', folder: escapeLink, asksFirst: true } })
+    expect(rEscape.did).toEqual({ ok: false, code: 'folder' })
+
+    const rOk = await host.ask({ does: { do: 'open', harness: 'antigravity', folder: subAllowed, asksFirst: true } })
+    expect(rOk.did).toMatchObject({ ok: true, id: expect.stringMatching(/^antigravity:/) })
+
+    // Folder whose name starts with '..' inside allowed root is valid
+    const rDots = await host.ask({ does: { do: 'open', harness: 'antigravity', folder: dotsAllowed, asksFirst: true } })
+    expect(rDots.did).toMatchObject({ ok: true, id: expect.stringMatching(/^antigravity:/) })
+    proc.child.kill('SIGTERM')
+    await proc.closed
+  })
+
+  it('open reports the new session before sending its answer, and still answers even if that report fails', async () => {
+    const host = await createMockHost()
+    const sb = makeSandbox()
+    sb.installFakeAgy()
+    sb.writeDelegate(host.baseUrl)
+
+    const proc = sb.spawnReport(host.baseUrl, ['--open', sb.work])
+    await waitFor(() => host.reports.length >= 1)
+
+    const eventsBefore = host.events.length
+    const ans1 = await host.ask({ does: { do: 'open', harness: 'antigravity', folder: sb.work, asksFirst: true } })
+    expect(ans1.did.ok).toBe(true)
+    const id1 = ans1.did.id as string
+    const slice = host.events.slice(eventsBefore)
+    const reportIdx = slice.findIndex(e => e.kind === 'report' && (e.detail.sessions as Array<{ id: string }>).some(s => s.id === id1))
+    const answerIdx = slice.findIndex(e => e.kind === 'answer' && e.detail.ask === ans1.ask)
+    expect(reportIdx).toBeGreaterThanOrEqual(0)
+    expect(answerIdx).toBeGreaterThan(reportIdx)
+
+    host.setFailNextReport(true)
+    const ans2 = await host.ask({ does: { do: 'open', harness: 'antigravity', folder: sb.work, asksFirst: true } })
+    expect(ans2.did).toMatchObject({ ok: true, id: expect.stringMatching(/^antigravity:/) })
+    proc.child.kill('SIGTERM')
+    await proc.closed
+  })
+
+  it('rate-limits change-triggered reports to <= 1/s during token bursts and re-reports once when a change arrives mid-report', async () => {
+    const host = await createMockHost()
+    const sb = makeSandbox()
+    sb.installFakeAgy()
+    sb.writeDelegate(host.baseUrl)
+
+    const proc = sb.spawnReport(host.baseUrl, ['--open', sb.work])
+    await waitFor(() => host.reports.length >= 1)
+    const opened = await host.ask({ does: { do: 'open', harness: 'antigravity', folder: sb.work, asksFirst: true } })
+    const sid = opened.did.id as string
+
+    await new Promise(r => setTimeout(r, 1_100))
+    const beforeCount = host.reports.length
+    host.setReportDelay(250)
+    await host.ask({ session: sid, text: '[[burst:35]]' })
+    await waitFor(() => readLog(sb.logFile).some(e => e.event === 'turn-done' && e.text === '[[burst:35]]'))
+    await waitFor(() => host.reports.slice(beforeCount).some(r => r.body.sessions.find(s => s.id === sid)?.said?.text?.includes('w34')), 3_000)
+    const burstReports = host.reports.slice(beforeCount)
+    expect(burstReports.length).toBeLessThanOrEqual(3)
+    expect(burstReports.length).toBeGreaterThanOrEqual(1)
+    proc.child.kill('SIGTERM')
+    await proc.closed
+  })
+
+  it('keeps working while host is down, resumes reporting when host returns, and deduplicates retried request via SessionsDoer', async () => {
+    const host = await createMockHost()
+    const sb = makeSandbox()
+    sb.installFakeAgy()
+    sb.writeDelegate(host.baseUrl)
+
+    const proc = sb.spawnReport(host.baseUrl, ['--open', sb.work])
+    await waitFor(() => host.reports.length >= 1)
+
+    const openReq = { do: 'open', harness: 'antigravity', folder: sb.work, asksFirst: true }
+    const ans1 = await host.ask({ does: openReq, request: 'req-dedup-1' })
+    expect(ans1.did.ok).toBe(true)
+    const sid = ans1.did.id as string
+
+    await host.ask({ session: sid, text: '[[delay:300]] offline-work' })
+    host.setDown(true)
+    await waitFor(() => readLog(sb.logFile).some(e => e.event === 'turn-done' && e.text === '[[delay:300]] offline-work'))
+    const reportsWhileDown = host.reports.length
+    host.setDown(false)
+
+    const ansRetry = await host.ask({ does: openReq, request: 'req-dedup-1' })
+    expect(ansRetry.did).toEqual(ans1.did)
+    expect(readLog(sb.logFile).filter(e => e.event === 'boot')).toHaveLength(1)
+    await waitFor(() => host.reports.length > reportsWhileDown, 12_000)
+    proc.child.kill('SIGTERM')
+    await proc.closed
+  }, 20_000)
+
+  it('SIGTERM finishes acp.end() and exits 0; a second SIGTERM during slow shutdown exits 1 immediately', async () => {
+    const host = await createMockHost()
+    const sb = makeSandbox()
+    sb.installFakeAgy()
+    sb.writeDelegate(host.baseUrl)
+
+    const proc1 = sb.spawnReport(host.baseUrl, ['--open', sb.work])
+    await waitFor(() => host.reports.length >= 1)
+    await host.ask({ does: { do: 'open', harness: 'antigravity', folder: sb.work, asksFirst: true } })
+    const childPid = readLog(sb.logFile).find(e => e.event === 'boot')!.pid
+    expect(isAlive(childPid)).toBe(true)
+    proc1.child.kill('SIGTERM')
+    const exit1 = await proc1.closed
+    expect(exit1.code).toBe(0)
+    await waitFor(() => !isAlive(childPid))
+
+    const sb2 = makeSandbox()
+    sb2.installFakeAgy(['--ignore-eof'])
+    sb2.writeDelegate(host.baseUrl)
+    const proc2 = sb2.spawnReport(host.baseUrl, ['--open', sb2.work])
+    await waitFor(() => host.reports.some(r => r.body.folders?.includes(realpathSync(sb2.work))))
+    await host.ask({ does: { do: 'open', harness: 'antigravity', folder: sb2.work, asksFirst: true } })
+    const childPid2 = readLog(sb2.logFile).find(e => e.event === 'boot')!.pid
+    expect(isAlive(childPid2)).toBe(true)
+    proc2.child.kill('SIGTERM')
+    await new Promise(r => setTimeout(r, 80))
+    proc2.child.kill('SIGTERM')
+    const exit2 = await proc2.closed
+    expect(exit2.code).toBe(1)
+    expect(isAlive(childPid2)).toBe(true)
+    for (const b of readLog(sb2.logFile).filter(e => e.event === 'boot')) {
+      try { process.kill(-b.pid, 'SIGKILL') } catch { /* gone */ }
+      try { process.kill(b.pid, 'SIGKILL') } catch { /* gone */ }
+    }
+  })
+
+  it('allows only one --open instance per A2A_CLI_HOME and recovers cleanly after kill -9', async () => {
+    const host = await createMockHost()
+    const sb = makeSandbox()
+    sb.installFakeAgy()
+    sb.writeDelegate(host.baseUrl)
+
+    const proc1 = sb.spawnReport(host.baseUrl, ['--open', sb.work])
+    await waitFor(() => host.reports.length >= 1)
+
+    // Second instance in same A2A_CLI_HOME fails with code 1 (SQLite BEGIN EXCLUSIVE held by proc1)
+    const dup = await sb.runOnce(['user', 'report', '--interval', '10', '--home', host.baseUrl, '--open', sb.work])
+    expect(dup.code).toBe(1)
+    expect(dup.stderr).toMatch(/already|busy|another/i)
+
+    // Kill first with SIGKILL -> OS releases SQLite lock immediately; next instance starts cleanly
+    proc1.child.kill('SIGKILL')
+    await proc1.closed
+
+    const beforeCount = host.reports.length
+    const proc2 = sb.spawnReport(host.baseUrl, ['--open', sb.work])
+    await waitFor(() => host.reports.length > beforeCount)
+    proc2.child.kill('SIGTERM')
+    expect((await proc2.closed).code).toBe(0)
+  })
+
+  it('after kill -9 and restart, opened sessions stay on the list and queued waits resume automatically', async () => {
+    const host = await createMockHost()
+    const sb = makeSandbox()
+    sb.installFakeAgy()
+    sb.writeDelegate(host.baseUrl)
+
+    const proc1 = sb.spawnReport(host.baseUrl, ['--open', sb.work])
+    await waitFor(() => host.reports.length >= 1)
+
+    const opened = await host.ask({ does: { do: 'open', harness: 'antigravity', folder: sb.work, asksFirst: true, name: 'Survives Kill' } })
+    const sid = opened.did.id as string
+    await host.ask({ session: sid, text: '[[delay:5000]] interrupted' })
+    await host.ask({ session: sid, text: 'resume-after-sigkill' })
+
+    proc1.child.kill('SIGKILL')
+    await proc1.closed
+
+    const reportsBefore = host.reports.length
+    const proc2 = sb.spawnReport(host.baseUrl, ['--open', sb.work])
+    await waitFor(() => host.reports.slice(reportsBefore).some(r => r.body.sessions.some(s => s.id === sid && s.name === 'Survives Kill')))
+    await waitFor(() => readLog(sb.logFile).some(e => e.event === 'turn-done' && e.text === 'resume-after-sigkill'))
+    const done = readLog(sb.logFile).filter(e => e.event === 'turn-done').map(e => e.text)
+    expect(done).toContain('resume-after-sigkill')
+    expect(done).not.toContain('[[delay:5000]] interrupted')
+    proc2.child.kill('SIGTERM')
+    expect((await proc2.closed).code).toBe(0)
+  })
+
+  it('paces GET /asked when upstream returns immediate empty 200 { ok: true } instead of tight-spinning', async () => {
+    let askedPolls = 0
+    const fastEmptyHost = createServer((req, res) => {
+      req.resume()
+      req.on('end', () => {
+        const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+        if (req.method === 'POST' && url.pathname === '/__dsh_a2a/user/sessions') {
+          res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ ok: true, count: 0 }))
+          return
+        }
+        if (req.method === 'GET' && url.pathname === '/__dsh_a2a/user/sessions/asked') {
+          askedPolls += 1
+          res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ ok: true }))
+          return
+        }
+        res.writeHead(404).end('{}')
+      })
+    })
+    await new Promise<void>(r => fastEmptyHost.listen(0, '127.0.0.1', r))
+    const baseUrl = `http://127.0.0.1:${String((fastEmptyHost.address() as { port: number }).port)}`
+    const sb = makeSandbox()
+    sb.writeDelegate(baseUrl)
+    try {
+      const proc = sb.spawnReport(baseUrl, ['--open', sb.work])
+      await waitFor(() => askedPolls >= 1, 10_000)
+      await new Promise(r => setTimeout(r, 1_500))
+      const pollsAfter1500ms = askedPolls
+      proc.child.kill('SIGTERM')
+      expect((await proc.closed).code).toBe(0)
+      // 3 page loops + 1 does loop => at most ~10 polls in 1.5s (vs thousands if tight-spinning)
+      expect(pollsAfter1500ms).toBeLessThanOrEqual(12)
+    } finally {
+      fastEmptyHost.closeAllConnections()
+      fastEmptyHost.close()
+    }
+  })
+
+  it('waits the configured interval during an outage instead of hammering reports every second', async () => {
+    let attemptsWhileDown = 0
+    let down = false
+    const countedHost = createServer((req, res) => {
+      req.resume()
+      req.on('end', () => {
+        const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+        if (down) {
+          if (req.method === 'POST' && url.pathname === '/__dsh_a2a/user/sessions') attemptsWhileDown += 1
+          res.writeHead(503).end('{}')
+          return
+        }
+        if (req.method === 'POST' && url.pathname === '/__dsh_a2a/user/sessions') {
+          res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ ok: true, count: 0 }))
+          return
+        }
+        if (req.method === 'GET' && url.pathname === '/__dsh_a2a/user/sessions/asked') {
+          setTimeout(() => { if (!res.writableEnded) res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ ok: true })) }, 2_000)
+          return
+        }
+        res.writeHead(404).end('{}')
+      })
+    })
+    await new Promise<void>(r => countedHost.listen(0, '127.0.0.1', r))
+    const baseUrl = `http://127.0.0.1:${String((countedHost.address() as { port: number }).port)}`
+    const sb = makeSandbox()
+    sb.writeDelegate(baseUrl)
+    try {
+      const proc = sb.spawnReport(baseUrl, ['--interval', '60', '--open', sb.work])
+      await new Promise(r => setTimeout(r, 300))
+      down = true
+      countedHost.closeAllConnections()
+      await new Promise(r => setTimeout(r, 2_200))
+      expect(attemptsWhileDown).toBe(0)
+      proc.child.kill('SIGTERM')
+      expect((await proc.closed).code).toBe(0)
+    } finally {
+      countedHost.closeAllConnections()
+      countedHost.close()
+    }
+  })
+})

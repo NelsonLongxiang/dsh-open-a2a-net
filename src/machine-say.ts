@@ -24,17 +24,30 @@ const WHY: Readonly<Record<string, string>> = {
   access: 'that machine does not let the program control its Terminal yet',
   unsent: 'nothing shows that the session took the words: they may stand in its input box, or not have arrived',
 }
-/** What else a machine answers. */
-const NOT_SAID: Readonly<Record<string, readonly [status: number, error: string]>> = {
+/** What else a machine answers: shared refusal table (status + host-owned wording) so raw machine errors never leave the machine. */
+export const NOT_SAID: Readonly<Record<string, readonly [status: number, error: string]>> = {
   'browser-asks': [409, 'words come from this browser for the first time: that machine asks its owner whether to let them in'],
   'browser-refused': [403, 'this browser was refused at that machine'],
+  browser: [400, 'browser must be { id, name }: 32 to 64 letters, digits, - or _, and at most 80 characters on one line'],
   command: [422, 'words that begin as a command does are typed in the window itself'],
   text: [400, 'nothing that can be typed is left of these words'],
   'request-id-conflict': [409, 'this request_id was used for other words'],
+  'unknown-session': [404, 'that machine does not hold this session'],
+  folder: [409, 'that folder is not among the allowed folders on that machine'],
+  harness: [409, 'that harness is not installed or enabled on that machine'],
+  'not-signed-in': [409, 'that harness is not signed in on that machine'],
+  busy: [409, 'that machine has no free session slot right now'],
+  model: [409, 'that model or effort is not available for this harness on that machine'],
+  option: [400, 'that option is not among the choices for this ask'],
+  gone: [409, 'this ask is no longer open; it may have been answered or ended'],
+  failed: [502, 'the operation failed on that machine'],
 }
 
+/** Hashed browser identity forwarded to a reporting machine (never the raw browser id). */
+export interface BrowserMark { readonly mark: string; readonly name: string }
+
 /** The browser that words come from: a number of its own that the owner's page gave it, and a name the owner knows it by. */
-function browserIn(value: unknown): { readonly mark: string; readonly name: string } | undefined {
+export function browserIn(value: unknown): BrowserMark | undefined {
   const { id, name } = (value ?? {}) as Readonly<Record<string, unknown>>
   if (typeof id !== 'string' || !/^[\w-]{32,64}$/.test(id) || typeof name !== 'string' || !/^[^\p{Cc}]{1,80}$/u.test(name.trim())) return undefined
   // The number itself is as good as a key: it goes no further than this.

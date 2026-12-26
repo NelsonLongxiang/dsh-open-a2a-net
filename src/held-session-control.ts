@@ -1,0 +1,198 @@
+/**
+ * Forward owner `stop`, `answer`, and `open` calls to held remote ACP sessions via `MachineAsks.does`.
+ * Speaking to a held session goes through `sayInWindow` / `sayer` like any other remote session.
+ * `open` and `answer` go through the same browser gate (`browserIn` + Mac `browsers.json`); `stop` is exempt.
+ * Machine refusals carry only `code` (and `confirm`) on the wire and map to host-owned wording via `NOT_SAID`.
+ * @module @nelsonlongxiang/dsh-open-a2a-net/held-session-control
+ */
+import { dshOpenInfo, openDshSession, type DshOpenDeps } from './dsh-open.ts'
+import type { HarnessDid, HarnessDoes } from './harness-sessions.ts'
+import type { MachineAsks } from './machine-asks.ts'
+import { isHeldSession, REPORTED_ID_SHAPE, type MachineReports, type SessionElsewhere } from './machine-reports.ts'
+import { browserIn, NOT_SAID, type BrowserMark } from './machine-say.ts'
+import { SESSION_ID_SHAPE } from './session-log-page.ts'
+import type { DeferredOwnerProof } from './superagent/host/owner-proof.ts'
+import { thrown } from './unattended.ts'
+import { ownerOnlySpeaker, PromptIdempotency } from './user-sessions.ts'
+
+export interface HeldOutcome { readonly status: number; readonly response: Record<string, unknown>; readonly auditRefused?: true }
+export interface HeldDeps {
+  readonly reports?: MachineReports
+  readonly asks: MachineAsks
+  readonly stopIdem: PromptIdempotency
+  readonly answerIdem: PromptIdempotency
+  readonly openIdem: PromptIdempotency
+  readonly dshOpen?: DshOpenDeps
+  readonly warn?: (message: string) => void
+  readonly auditRefusal: (proof: DeferredOwnerProof, action: string, target: unknown, requestId: string, code: string) => void
+}
+interface ReqIds { readonly auditRequestId: string; readonly clientRequestId?: string }
+
+const SILENT_NEXT = 'send the same again with the same request_id: what was done already is not done twice'
+
+const silent = (machineName: string): HeldOutcome => ({
+  status: 504,
+  response: { ok: false, code: 'machine-silent', error: `${machineName} did not answer in time`, next: SILENT_NEXT },
+})
+
+const browserAudit = (b: BrowserMark): { readonly name: string; readonly mark: string } => ({ name: b.name, mark: b.mark.slice(0, 8) })
+
+function findHeld(d: HeldDeps, id: string): { readonly ok: true; readonly row: SessionElsewhere } | { readonly ok: false; readonly outcome: HeldOutcome } {
+  const row = d.reports?.sessions().find(r => r.id === id)
+  if (row === undefined) return { ok: false, outcome: { status: 404, response: { ok: false, code: 'unknown-session', error: 'no machine tells of this session here' } } }
+  if (!isHeldSession(row)) return { ok: false, outcome: { status: 409, response: { ok: false, code: 'not-held', error: 'this session was not opened by a2a-net and is read-only here' } } }
+  if (row.state === 'lost' || !d.asks.hears(row.reporter, 'does')) return { ok: false, outcome: silent(row.machine.name) }
+  return { ok: true, row }
+}
+
+/** Sends once per request_id while in flight or after success; releases on any failure (including 504) so retries ask the machine again. */
+async function once(d: HeldDeps, idem: PromptIdempotency, requestId: string | undefined, key: string, send: () => Promise<HeldOutcome>, onConflict: () => void): Promise<HeldOutcome> {
+  const before = requestId === undefined ? undefined : idem.lookup(requestId)
+  if (before !== undefined && before.key !== key) {
+    onConflict()
+    return { status: 409, response: { ok: false, code: 'request-id-conflict', error: 'this request_id was used for something else' } }
+  }
+  if (before !== undefined) {
+    const made = await (before.response.made as Promise<HeldOutcome>)
+    return made.response.ok === true ? { ...made, response: { ...made.response, replayed: true } } : made
+  }
+  const made = send().catch((error: unknown): HeldOutcome => {
+    d.warn?.(`a2a: a session request failed: ${thrown(error)}`)
+    return { status: 500, response: { ok: false, code: 'deliver-failed', error: 'the request failed on this host' } }
+  })
+  if (requestId === undefined) return await made
+  idem.register(requestId, key, { made })
+  const out = await made
+  if (out.response.ok !== true) idem.revoke(requestId)
+  return out
+}
+
+async function forward(
+  d: HeldDeps, row: { readonly reporter: string; readonly machine: { readonly name: string } }, what: HarnessDoes,
+  reqId: string | undefined, browser: BrowserMark | undefined, audit: Readonly<Record<string, unknown>>, proof: DeferredOwnerProof,
+  toOk: (did: Extract<HarnessDid, { readonly ok: true }>) => Record<string, unknown>,
+): Promise<HeldOutcome> {
+  try {
+    const did = await d.asks.does(row.reporter, what, reqId, browser)
+    if (did === undefined) {
+      proof.commit({ ...audit, phase: 'delivery-failed', outcome: 'machine-silent', code: 'machine-silent' })
+      return silent(row.machine.name)
+    }
+    if (!did.ok) {
+      const known = Object.hasOwn(NOT_SAID, did.code) ? NOT_SAID[did.code] : undefined
+      const code = known !== undefined ? did.code : 'failed'
+      const [status, error] = known ?? NOT_SAID.failed!
+      proof.commit({ ...audit, phase: 'delivery-failed', outcome: 'delivery-failed', code })
+      return { status, response: { ok: false, code, error, ...(code === 'browser-asks' && did.confirm !== undefined ? { confirm: did.confirm } : {}) } }
+    }
+    return { status: 200, response: toOk(did) }
+  } catch {
+    try { proof.commit({ ...audit, phase: 'delivery-failed', outcome: 'delivery-failed', code: 'deliver-failed' }) } catch { /* best-effort refusal audit */ }
+    return { status: 500, response: { ok: false, code: 'deliver-failed', error: 'the request failed on this host' } }
+  }
+}
+
+export async function heldStop(d: HeldDeps, proof: DeferredOwnerProof, id: string, reqId: ReqIds): Promise<HeldOutcome> {
+  const key = JSON.stringify([id, proof.delegate?.id ?? null, proof.onBehalfOf?.id, proof.onBehalfOf?.name])
+  return await once(d, d.stopIdem, reqId.clientRequestId, key, async () => {
+    const target = findHeld(d, id)
+    if (!target.ok) { d.auditRefusal(proof, 'stop', id, reqId.auditRequestId, String(target.outcome.response.code)); return target.outcome }
+    const audit = { action: 'stop', target: id, request_id: reqId.auditRequestId, phase: 'accepted', outcome: 'stop-requested' }
+    if (!proof.commit(audit)) return { status: 503, response: {}, auditRefused: true }
+    return await forward(d, target.row, { do: 'stop', session: id }, reqId.clientRequestId, undefined, audit, proof, did => ({
+      ok: true, id, stopped: did.stopped === true, ...(reqId.clientRequestId !== undefined ? { request_id: reqId.clientRequestId } : {}),
+    }))
+  }, () => d.auditRefusal(proof, 'stop', id, reqId.auditRequestId, 'request-id-conflict'))
+}
+
+export async function heldAnswer(d: HeldDeps, proof: DeferredOwnerProof, f: Record<string, unknown>, reqId: ReqIds): Promise<HeldOutcome> {
+  const { id, key: askKey, option } = f, delegate = proof.delegate ?? { id: null, name: 'browser-owner' }
+  const deny = (status: number, code: string, error: string): HeldOutcome => { d.auditRefusal(proof, 'answer', id, reqId.auditRequestId, code); return { status, response: { ok: false, code, error } } }
+  const owned = ownerOnlySpeaker(f.speaker, { delegate, scope: proof.scope, callerTaint: '' })
+  if (!owned.ok) return deny(owned.status, owned.code, owned.error)
+  const { speaker } = owned
+  if (typeof id === 'string' && SESSION_ID_SHAPE.test(id)) return deny(400, 'option', 'DSH sessions take answers, not option')
+  if (typeof id !== 'string' || !REPORTED_ID_SHAPE.test(id)) return deny(400, 'id', 'id must be a held harness session id (<harness>:<id>)')
+  if (typeof askKey !== 'string' || askKey.length < 1 || askKey.length > 200) return deny(400, 'key', 'key must be a non-empty permission ask key')
+  if (typeof option !== 'string' || option.length < 1 || option.length > 200) return deny(400, 'option', 'option must be a non-empty permission option key')
+  if (reqId.clientRequestId === undefined) return deny(400, 'request-id', 'answering an approval on another machine needs a request_id')
+  const browser = browserIn(f.browser)
+  if (browser === undefined) return deny(400, 'browser', NOT_SAID.browser![1])
+  const requestId = reqId.clientRequestId
+  const key = JSON.stringify([id, askKey, option, proof.delegate?.id ?? null, proof.onBehalfOf?.id, proof.onBehalfOf?.name, speaker])
+  return await once(d, d.answerIdem, requestId, key, async () => {
+    const target = findHeld(d, id)
+    if (!target.ok) { d.auditRefusal(proof, 'answer', id, reqId.auditRequestId, String(target.outcome.response.code)); return target.outcome }
+    const audit = { action: 'answer', target: id, key: askKey, option, speaker, browser: browserAudit(browser), request_id: reqId.auditRequestId, phase: 'accepted' }
+    if (!proof.commit(audit)) return { status: 503, response: {}, auditRefused: true }
+    return await forward(d, target.row, { do: 'answer', session: id, key: askKey, option }, requestId, browser, audit, proof, () => ({
+      ok: true, id, key: askKey, option, taken: true, speaker, request_id: requestId,
+    }))
+  }, () => d.auditRefusal(proof, 'answer', id, reqId.auditRequestId, 'request-id-conflict'))
+}
+
+/** Open a session of this host (`harness: 'dsh'`), or one on a machine whose report program runs with `--open`, where the browser has to be known. */
+export async function heldOpen(d: HeldDeps, proof: DeferredOwnerProof, f: Record<string, unknown>, reqId: ReqIds): Promise<HeldOutcome> {
+  const delegate = proof.delegate ?? { id: null, name: 'browser-owner' }
+  const deny = (status: number, code: string, error: string): HeldOutcome => { d.auditRefusal(proof, 'open', undefined, reqId.auditRequestId, code); return { status, response: { ok: false, code, error } } }
+  const owned = ownerOnlySpeaker(f.speaker, { delegate, scope: proof.scope, callerTaint: '' })
+  if (!owned.ok) return deny(owned.status, owned.code, owned.error)
+  const { speaker } = owned, { harness } = f, requestId = reqId.clientRequestId
+  if (requestId === undefined) return deny(400, 'request-id', 'opening a session needs a request_id: under one number it is opened once')
+  const who = [proof.delegate?.id ?? null, proof.onBehalfOf?.id ?? null, proof.onBehalfOf?.name ?? null, speaker], line = { action: 'open', harness, speaker, request_id: reqId.auditRequestId }
+  const conflict = (): void => d.auditRefusal(proof, 'open', undefined, reqId.auditRequestId, 'request-id-conflict')
+  if (harness === 'dsh') {
+    const { dshOpen } = d, { workspace, preset } = f
+    return await once(d, d.openIdem, requestId, JSON.stringify([harness, workspace, preset, ...who]), async () => {
+      const can = dshOpen === undefined ? undefined : await dshOpenInfo(dshOpen), into = can?.workspaces.find(w => w.id === workspace)
+      if (dshOpen === undefined || can === undefined) return deny(501, 'no-open-api', 'this version of DSH offers no way to open a session')
+      if (into === undefined) return deny(400, 'workspace', 'this host has no workspace with that id')
+      const runs = preset === undefined ? into.preset : can.presets.find(p => p.id === preset)?.id
+      if (runs === undefined && preset !== undefined) return deny(400, 'preset', 'this host has no preset with that id')
+      const audit = { ...line, ...(runs !== undefined ? { preset: runs } : {}) }
+      if (!proof.commit({ ...audit, phase: 'accepted' })) return { status: 503, response: {}, auditRefused: true }
+      const out = await openDshSession(dshOpen, into.id, runs)
+      if (!out.ok) {
+        proof.commit({ ...audit, phase: 'delivery-failed', outcome: 'delivery-failed', code: out.code })
+        return { status: out.status, response: { ok: false, code: out.code, ...(out.why !== undefined ? { why: out.why } : {}), error: out.error } }
+      }
+      proof.commit({ ...audit, phase: 'delivered', target: out.id })
+      return { status: 200, response: { ok: true, id: out.id, workspace: into.id, ...(out.preset !== undefined ? { preset: out.preset } : {}), ...(out.joined ? {} : { joined: false }), request_id: requestId } }
+    }, conflict)
+  }
+  const { machine, home, folder } = f
+  const asksFirst = f.asks_first === undefined ? true : f.asks_first
+  if (typeof asksFirst !== 'boolean') return deny(400, 'asks_first', 'asks_first must be a boolean')
+  const name = f.name
+  if (name !== undefined && (typeof name !== 'string' || name.trim() === '' || [...name].length > 200 || /[\r\n]/.test(name))) return deny(400, 'name', 'name must be a single-line string up to 200 characters')
+  const model = f.model
+  if (model !== undefined && (typeof model !== 'string' || model.trim() === '' || model.length > 200 || /[\r\n]/.test(model))) return deny(400, 'model', 'model must be a non-empty string up to 200 characters')
+  const effort = f.effort
+  if (effort !== undefined && (typeof effort !== 'string' || effort.trim() === '' || effort.length > 64 || /[\r\n]/.test(effort))) return deny(400, 'effort', 'effort must be a non-empty string up to 64 characters')
+  const browser = browserIn(f.browser)
+  if (browser === undefined) return deny(400, 'browser', NOT_SAID.browser![1])
+  return await once(d, d.openIdem, requestId, JSON.stringify([harness, machine, home, folder, asksFirst, name, model, effort, ...who]), async () => {
+    const openers = d.reports?.openers(r => d.asks.hears(r, 'does')) ?? []
+    const opener = openers.find(o => o.machine.id === machine && o.home === home)
+    if (opener === undefined) {
+      const known = d.reports?.knownAs(machine, home)
+      if (known === undefined) return deny(404, 'unknown-machine', 'no online machine with --open enabled has this machine id and home')
+      d.auditRefusal(proof, 'open', undefined, reqId.auditRequestId, 'machine-silent')
+      return silent(known)
+    }
+    if (typeof harness !== 'string' || !opener.opens.includes(harness)) return deny(409, 'harness', `${opener.machine.name} does not open this harness`)
+    if (typeof folder !== 'string' || !opener.folders.includes(folder)) return deny(400, 'folder', `folder is not in ${opener.machine.name}'s allowed directory list`)
+    const what: HarnessDoes = {
+      do: 'open', harness, folder, asksFirst,
+      ...(name !== undefined ? { name: name.trim() } : {}),
+      ...(model !== undefined ? { model: model.trim() } : {}),
+      ...(effort !== undefined ? { effort: effort.trim() } : {}),
+    }
+    const audit = { ...line, machine: opener.machine.id, asksFirst, browser: browserAudit(browser), phase: 'accepted' }
+    if (!proof.commit(audit)) return { status: 503, response: {}, auditRefused: true }
+    return await forward(d, opener, what, requestId, browser, audit, proof, did => {
+      proof.commit({ ...audit, phase: 'delivered', target: did.id })
+      return { ok: true, id: did.id, harness, machine: opener.machine, folder, asksFirst, speaker, request_id: requestId }
+    })
+  }, conflict)
+}
