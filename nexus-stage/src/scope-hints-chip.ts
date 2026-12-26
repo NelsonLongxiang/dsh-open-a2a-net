@@ -8,7 +8,7 @@
  * @module nexus-stage/scope-hints-chip
  */
 import { peerHostOf } from './federation'
-import { placeUnder } from './planning-menus'
+import { menuKeys, placeUnder } from './planning-menus'
 
 export interface ScopeHintLocalView { readonly id: string; readonly handle: string; readonly joined: boolean; readonly canvases: readonly string[] }
 export interface ScopeHintView {
@@ -84,12 +84,6 @@ export function createScopeHintsChip(d: ScopeHintsChipDeps): ScopeHintsChip {
     el.setAttribute('aria-expanded', 'false')
     if (wasOpen && restoreFocus) el.focus()
   }
-  const onEscape = (ev: KeyboardEvent): void => {
-    if (ev.key !== 'Escape' || menu === null) return
-    ev.preventDefault()
-    ev.stopPropagation()
-    close(true)
-  }
   const run = async (a: ScopeHintAction): Promise<void> => {
     close()
     const ok = a.kind === 'add' ? await d.addMember(a.canvas, a.ref) : await d.joinNetwork(a.id)
@@ -129,8 +123,7 @@ export function createScopeHintsChip(d: ScopeHintsChipDeps): ScopeHintsChip {
     el.setAttribute('aria-expanded', 'true')
     ;(el.closest('#dsh-plan') ?? document.body).appendChild(m)
     placeUnder(m, el)
-    m.addEventListener('keydown', onEscape)
-    m.querySelector<HTMLButtonElement>('[role="menuitem"]')?.focus()
+    menuKeys(m, () => close(true))
   })
   document.addEventListener('pointerdown', e => {
     const t = e.target as Node | null

@@ -34,6 +34,7 @@ export function createLegend(): HTMLDetailsElement {
   const shortcuts: ReadonlyArray<[string, string]> = [
     ['0', '适配视图'],
     ['Ctrl+K', '搜索节点'],
+    ['回车', '打开会话'],
     ['G', '组建团队'],
     ['Ctrl+Z', '撤销布局'],
     ['Space+拖', '平移画布'],

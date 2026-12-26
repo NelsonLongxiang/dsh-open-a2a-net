@@ -370,7 +370,15 @@ export function createDecisionsGroup(deps: DecisionsDeps): DecisionsGroup {
       if (event.relatedTarget instanceof Node && node.contains(event.relatedTarget)) return
       node.classList.remove('is-dragging')
     })
-    node.addEventListener('drop', event => { if (!files(event)) return; event.preventDefault(); node.classList.remove('is-dragging'); if (!busy.has(card.id)) attach(card, Array.from(event.dataTransfer?.files ?? [])) })
+    node.addEventListener('drop', event => {
+      if (!files(event)) return
+      event.preventDefault()
+      node.classList.remove('is-dragging')
+      if (busy.has(card.id)) return
+      // A folder arrives as a File that cannot be read; the entry says what it really is.
+      if (Array.from(event.dataTransfer?.items ?? []).some(item => item.webkitGetAsEntry?.()?.isDirectory === true)) { said.set(card.id, '不能拖入文件夹，请选择里面的文件'); draw(true); return }
+      attach(card, Array.from(event.dataTransfer?.files ?? []))
+    })
     return row
   }
 
@@ -474,7 +482,7 @@ export function createDecisionsGroup(deps: DecisionsDeps): DecisionsGroup {
     }
     const status = said.get(card.id)
     if (status !== undefined) {
-      const line = el('div', 'wb-sa-hint', status)
+      const line = el('div', 'wb-sa-hint wb-sa-decision-said', status)
       line.setAttribute('role', 'status')
       node.append(line)
     }

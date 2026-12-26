@@ -67,7 +67,7 @@ export function wireRootFrame(frame: HTMLElement, facts: RootFrameFacts | (() =>
     void d.addTeam(root.name, dragged.ref).then(out => { if (alive() && !out.ok) d.frameError(root.name, out.error ?? '加入子团队被拒绝') }, () => { if (alive()) d.frameError(root.name, '加入子团队的结果未知，请刷新核对，不要重复提交') })
   }
   frame.addEventListener('dragover', (event: DragEvent) => { const dragged = draggedOf(event); if (dragged === undefined) return; event.preventDefault(); preview(dragged) }, d.signal)
-  frame.addEventListener('dragleave', leave, d.signal)
+  frame.addEventListener('dragleave', (event: DragEvent) => { if (!frame.contains(event.relatedTarget as Node | null)) leave() }, d.signal)
   frame.addEventListener('drop', (event: DragEvent) => { const dragged = draggedOf(event); if (dragged === undefined) return; event.preventDefault(); drop(dragged) }, d.signal)
   for (const chip of Array.from(frame.querySelectorAll<HTMLElement>('.planning-root-chip'))) {
     chip.draggable = true
@@ -79,6 +79,10 @@ export function wireRootFrame(frame: HTMLElement, facts: RootFrameFacts | (() =>
 /** A chip dropped outside any root frame (the planning view calls this on its own drop zone): confirm and remove. */
 export async function chipDroppedOutside(root: string, ref: string, d: RootDropDeps): Promise<void> {
   if (!(await d.confirmRemove(root, ref))) return
-  const out = await d.removeTeam(root, ref)
-  if (!out.ok) d.frameError(root, out.error ?? '移出子团队被拒绝')
+  try {
+    const out = await d.removeTeam(root, ref)
+    if (!out.ok) d.frameError(root, out.error ?? '移出子团队被拒绝')
+  } catch {
+    d.frameError(root, '移出子团队的结果未知，请刷新核对，不要重复提交')
+  }
 }

@@ -38,7 +38,7 @@ function node<K extends keyof HTMLElementTagNameMap>(tag: K, text?: string): HTM
 }
 function area(root: HTMLElement, label: string, readOnly = false): HTMLTextAreaElement {
   const el = node('textarea'); el.className = 'wb-sa-input'; el.rows = 3; el.setAttribute('aria-label', label); el.readOnly = readOnly
-  root.append(node('label', label), el); return el
+  const wrap = node('label', label); wrap.append(el); root.append(wrap); return el
 }
 function check(root: HTMLElement, text: string): HTMLInputElement {
   const wrap = node('label'); wrap.className = 'wb-sa-opt-check'

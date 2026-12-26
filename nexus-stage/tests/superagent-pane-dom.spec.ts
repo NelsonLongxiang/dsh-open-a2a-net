@@ -202,6 +202,28 @@ describe('team tab', () => {
     expect(box.value).toBe('')
   })
 
+  it.each([
+    ['an answer on the request it belongs to', 'person', '[data-ticket="t-ask"]', '回答', '先写回答'],
+    ['an answer to an agent', 'person', '[data-ticket="t-bot"]', '回答', '先写回答'],
+    ['an addition to a request', 'request', '.wb-sa-thread', '追加', '先写要追加的话'],
+    ['a new request', 'request', '.wb-sa-form', '提交需求', '先写需求'],
+  ] as const)('%s: with nothing written it is asked for, and what is on its way is said', (_, view, where, press, missing) => {
+    const { pane, act } = mount(vi.fn(() => new Promise<{ ok: boolean }>(() => undefined)))
+    document.body.append(pane.root)
+    const tickets = [...state().tickets, ticket('t-bot', { attention: { question: '用哪种格式？' }, stage: { stage: 'person', action: 'answer' }, channels: [{ source: 'a2a', thread: 'a2a:ctx' }] })]
+    pane.update(state({ tickets }), sessions, NOW)
+    pane.select(view)
+    const at = pane.root.querySelector<HTMLElement>(where)!, box = at.querySelector('textarea')!, note = pane.root.querySelector<HTMLElement>('.wb-sa-note')!
+    const said = (): unknown[] => [act.mock.calls.length, note.textContent, note.classList.contains('is-danger')]
+    box.value = ' \n'
+    button(at, press).click()
+    expect([...said(), document.activeElement]).toEqual([0, missing, true, box])
+    box.value = '一句话'
+    button(at, press).click()
+    expect(said()).toEqual([1, '正在提交…', false])
+    pane.root.remove()
+  })
+
   it('a request on its way to one team does not hold up the same words to another', () => {
     const { pane, act } = mount(vi.fn(() => new Promise<{ ok: boolean }>(() => undefined)))
     for (const [team, sent] of [['', 1], ['', 1], ['bbbbbbbb', 2]] as const) {
@@ -469,16 +491,33 @@ describe('team tab', () => {
 
     it('asks for both, and shows a refusal', async () => {
       const { pane, addTeam } = open()
-      button(pane.root, '新增团队').click()
+      document.body.append(pane.root)
+      const toggle = button(pane.root, '新增团队'), said = pane.root.querySelector('[role=status]')!, asked = (): HTMLElement => pane.root.querySelector<HTMLElement>('[aria-label="新团队的画布"]')!
+      toggle.click()
+      expect(document.activeElement).toBe(asked())
       button(pane.root, '添加').click()
       expect(addTeam).not.toHaveBeenCalled()
-      expect(pane.root.querySelector('[role=status]')!.textContent).toContain('先选')
+      expect([said.textContent, said.classList.contains('is-danger')]).toEqual(['先选画布团队和总工', true])
       addTeam.mockResolvedValueOnce({ ok: false, error: 'router must be a local session' } as never)
       const canvas = pane.root.querySelector<HTMLSelectElement>('[aria-label="新团队的画布"]')!, router = pane.root.querySelector<HTMLSelectElement>('[aria-label="新团队的总工"]')!
-      canvas.value = 'new'; router.value = router.options[1]!.value
+      canvas.value = 'new'
+      button(pane.root, '添加').click()
+      expect([addTeam.mock.calls.length, document.activeElement]).toEqual([0, router])
+      router.value = router.options[1]!.value
+      button(pane.root, '添加').click()
+      button(pane.root, '添加').click() // the first is still on its way
+      expect(addTeam).toHaveBeenCalledTimes(1)
+      await flush()
+      expect(said.textContent).toContain('router must be')
+      addTeam.mockRejectedValueOnce(new Error('Failed to fetch'))
       button(pane.root, '添加').click()
       await flush()
-      expect(pane.root.querySelector('[role=status]')!.textContent).toContain('router must be')
+      expect([addTeam.mock.calls.length, said.textContent]).toEqual([2, '没有添加成功：Error: Failed to fetch'])
+      const shut = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+      canvas.focus()
+      canvas.dispatchEvent(shut)
+      expect([shut.defaultPrevented, toggle.getAttribute('aria-expanded'), canvas.closest<HTMLElement>('.wb-sa-addteam')!.hidden, document.activeElement]).toEqual([true, 'false', true, toggle])
+      pane.root.remove()
     })
   })
 

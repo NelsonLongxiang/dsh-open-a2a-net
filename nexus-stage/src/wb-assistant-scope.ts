@@ -156,6 +156,7 @@ export function createAssistantScopeSection(deps: AssistantScopeDeps): Assistant
       const scope = { enabled: master.box.checked, allow, ...(saved.apiWriteAllow !== undefined && allow.includes('api') ? { apiWriteAllow: [...saved.apiWriteAllow] } : {}) }
       saving = true
       save.disabled = true
+      note = { text: '正在保存…', bad: false }; showNote()
       const asked = generation
       void deps.save(scope).then(
         async out => {

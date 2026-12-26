@@ -62,16 +62,17 @@ body{background:var(--n-bg);color:var(--n-ink);font:13px/1.45 system-ui,"Segoe U
 .wb-rail-scrim{display:none}
 .wb-owner-btn{display:inline-flex}
 .wb-menu{margin-left:0}
-.wb-rail-toggle{margin-left:auto}
+.wb-rail-toggle{display:inline-flex;margin-left:auto}
 .wb.is-rail-collapsed .wb-rail{display:none}
 
 .wb-body{position:relative;display:grid;grid-template-columns:minmax(0,var(--n-rail-w)) minmax(0,1fr);flex:1;min-height:0}
+.wb.is-rail-collapsed .wb-body{grid-template-columns:minmax(0,1fr)}
 
 /* ── Rail (directory + operational panels in canvas mode) ── */
 .wb-rail{border-right:1px solid var(--n-border);min-width:0;min-height:0;display:flex;flex-direction:column;overflow:hidden;
   background:color-mix(in srgb,var(--n-panel) 60%,var(--n-bg))}
 
-.wb-side-head{font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--n-ink-muted);margin:10px 2px 4px}
+.wb-side-head{font-size:11px;letter-spacing:.06em;color:var(--n-ink-muted);margin:10px 2px 4px}
 .wb-item{display:flex;gap:7px;align-items:center;width:100%;text-align:left;background:none;border:none;
   color:var(--n-ink);font:inherit;padding:3px 6px;border-radius:6px;cursor:pointer}
 .wb-item:hover{background:color-mix(in srgb,var(--n-accent) 14%,transparent)}
@@ -119,7 +120,8 @@ body{background:var(--n-bg);color:var(--n-ink);font:13px/1.45 system-ui,"Segoe U
 .wb-member-pick{flex:1 1 150px}
 .wb-member-manual{flex:1 1 130px}
 .wb-member-pick:focus,.wb-member-manual:focus{outline:1px solid var(--n-accent)}
-.wb-hint{margin-top:10px;font-size:11px;color:var(--n-ink-muted);line-height:1.5}
+.wb-hint{margin-top:10px;font-size:11px;color:var(--n-ink-muted);line-height:1.5;overflow-wrap:anywhere}
+.wb-hint.is-danger,.wb-dispatch-note.is-error{color:var(--n-danger)}
 /* Quick dispatch (0.6.9): one human message to a routing team. */
 .wb-dispatch{margin-top:12px;border-top:1px dashed var(--n-border);padding-top:8px}
 .wb-dispatch-form{display:flex;flex-direction:column;gap:6px;margin-top:6px}
@@ -146,7 +148,7 @@ body{background:var(--n-bg);color:var(--n-ink);font:13px/1.45 system-ui,"Segoe U
   border:1px solid var(--n-border);border-radius:6px;padding:3px 8px;flex-wrap:wrap}
 .wb-row-team{color:var(--n-accent);min-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .wb-row-meta{color:var(--n-ink-muted);min-width:0;overflow-wrap:anywhere}
-.wb-row-badges{color:var(--n-live)}
+.wb-row-badges{color:var(--n-danger)}
 .wb-row-dir{min-width:16px}
 .wb-row-dir.is-fail{color:var(--n-danger)}
 .wb-btn{background:none;border:1px solid var(--n-border);color:var(--n-ink);border-radius:6px;
@@ -183,6 +185,7 @@ body{background:var(--n-bg);color:var(--n-ink);font:13px/1.45 system-ui,"Segoe U
 .wb-kv-k{color:var(--n-ink-muted);min-width:58px;flex:none}
 .wb-kv-v{word-break:break-all}
 .wb-muted{color:var(--n-ink-muted)}
+.wb-nodelist-empty{padding:12px 6px;font-size:12px;color:var(--n-ink-muted)}
 
 /* ── Node chat drawer (wb-chat, rewritten 2026-10-23): head · info · thread · composer.
    The thread is the conversation (shown by default); the composer is pinned
@@ -192,6 +195,8 @@ body{background:var(--n-bg);color:var(--n-ink);font:13px/1.45 system-ui,"Segoe U
   border-radius:12px;z-index:22;box-shadow:0 8px 24px var(--n-shadow);overflow:hidden;
   transform:translateX(calc(100% + 12px));transition:transform .18s ease,visibility 0s .18s;pointer-events:none;visibility:hidden}
 .wb-chat.is-open{transform:translateX(0);transition:transform .18s ease;pointer-events:auto;visibility:visible}
+/* A dialog of the board stands beside an open conversation, not half under it. */
+@media (min-width:1024px){.wb-body:has(>.wb-chat.is-open) .p-dialog{padding-right:416px}}
 .wb-chat-head{display:flex;align-items:center;gap:8px;padding:10px 10px 10px 12px;border-bottom:1px solid var(--n-border);flex:none}
 .wb-chat-dot{flex:none;width:8px;height:8px;border-radius:50%;background:var(--n-ink-muted)}
 .wb-chat-dot.is-live{background:var(--n-live)}
@@ -204,7 +209,7 @@ body{background:var(--n-bg);color:var(--n-ink);font:13px/1.45 system-ui,"Segoe U
 .wb-chat .wb-icon-btn{display:inline-flex;width:28px;height:28px;font-size:13px;flex:none;border-color:transparent}
 .wb-chat .wb-icon-btn:hover{border-color:var(--n-border)}
 .wb-chat .wb-icon-btn:focus-visible{outline:2px solid var(--n-accent);outline-offset:1px}
-.wb-chat-refresh[aria-busy="true"]{opacity:.55;cursor:wait}
+.wb button[aria-busy="true"]{opacity:.55;cursor:wait}
 .wb-chat-info-btn[aria-expanded="true"]{border-color:var(--n-accent);color:var(--n-accent)}
 .wb-chat-info{flex:none;display:flex;flex-direction:column;gap:4px;padding:8px 12px;font-size:12px;
   border-bottom:1px solid var(--n-border);background:color-mix(in srgb,var(--n-bg) 55%,var(--n-panel))}
@@ -257,7 +262,6 @@ body{background:var(--n-bg);color:var(--n-ink);font:13px/1.45 system-ui,"Segoe U
 .wb-chat-composer .wb-dispatch-submit:hover:not(:disabled){border-color:var(--n-accent);filter:brightness(1.08)}
 .wb-chat-composer .wb-dispatch-submit:disabled{opacity:.45;cursor:default}
 .wb-chat-composer .wb-dispatch-note{font-size:11px;padding-left:2px}
-.wb-chat-composer .wb-dispatch-note.is-error{color:var(--n-danger)}
 .wb-chat-readonly{font-size:12px;color:var(--n-ink-muted);text-align:center;padding:4px 0}
 
 /* The one fault badge (planning.css carried a second, conflicting copy —
@@ -425,6 +429,7 @@ body{background:var(--n-bg);color:var(--n-ink);font:13px/1.45 system-ui,"Segoe U
 .wb-sa-note{font-size:11.5px;color:var(--n-ink-muted);min-height:1em}
 .wb-sa-note.is-danger{color:var(--n-danger)}
 .wb-sa-hint{font-size:11.5px;color:var(--n-ink-muted)}
+.wb-sa-hint.is-danger{color:var(--n-danger)}
 .wb-sa-form{display:flex;flex-direction:column;gap:6px}
 .wb-sa-input{width:100%;box-sizing:border-box;resize:vertical;font:inherit;font-size:12.5px;color:var(--n-ink);background:var(--n-bg);
   border:1px solid var(--n-border);border-radius:6px;padding:6px 8px}
@@ -446,7 +451,8 @@ body{background:var(--n-bg);color:var(--n-ink);font:13px/1.45 system-ui,"Segoe U
 .wb-sa-call-target{font-family:ui-monospace,Consolas,monospace}
 .wb-sa-section{display:flex;flex-direction:column;gap:5px;padding-top:8px;margin-top:4px;border-top:1px solid var(--n-border)}
 .wb-sa-section-title{font-size:12.5px;font-weight:600;color:var(--n-ink)}
-.wb-sa-section .wb-sa-field>.wb-sa-input{flex:1;min-width:0}
+.wb-sa-section .wb-sa-field>.wb-sa-input,.wb-sa-section .wb-sa-field>.wb-sa-select{flex:1;min-width:0}
+.wb-sa-stack{display:flex;flex-direction:column;gap:3px;font-size:12px}
 .wb-sa-section .wb-sa-field>.wb-kv-k{flex:0 1 45%;min-width:0;overflow-wrap:anywhere}
 .wb-sa-rules{display:flex;flex-direction:column;gap:8px}
 .wb-sa-rule{display:flex;flex-direction:column;gap:4px}
@@ -514,6 +520,7 @@ body{background:var(--n-bg);color:var(--n-ink);font:13px/1.45 system-ui,"Segoe U
 .wb-sa-attach{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
 .wb-sa-attach-file{display:inline-flex;gap:4px;align-items:center;max-width:100%;font-size:11.5px;overflow-wrap:anywhere}
 .wb-sa-decision-card.is-dragging{outline:2px dashed var(--n-accent);outline-offset:2px}
+.wb-sa-decisions-failed,.wb-sa-decision-said,.wb-sa-input-why{color:var(--n-danger)}
 .wb-sa-casts .wb-sa-check{display:block;margin:2px 0}
 .wb-sa-cast-member{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:4px 0}
 .wb-sa-access-log{margin:6px 0 2px}
@@ -542,7 +549,8 @@ body{background:var(--n-bg);color:var(--n-ink);font:13px/1.45 system-ui,"Segoe U
 .wb-host-pair-meta,.wb-host-pair-exp,.wb-host-pair-offer{font-size:11.5px;color:var(--n-ink-muted);line-height:1.45}
 .wb-host-pair-fp{font:11.5px/1.45 ui-monospace,Consolas,monospace;color:var(--n-ink);word-break:break-all}
 .wb-host-pair-address,.wb-host-pair-rollback{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--n-ink);cursor:pointer}
-.wb-sa-status{font-size:12px;line-height:1.5;color:var(--n-ink);min-height:1.2em}
+.wb-sa-status{font-size:12px;line-height:1.5;color:var(--n-ink);min-height:1.2em;overflow-wrap:anywhere}
+.wb-sa-status[role=alert]{color:var(--n-danger)}
 .wb-sa-warn{font-size:11.5px;line-height:1.45;color:var(--n-act);font-weight:500}
 .wb-sa-empty{font-size:12px;color:var(--n-ink-muted)}
 .wb-sa-pairings-list{display:flex;flex-direction:column;gap:8px}

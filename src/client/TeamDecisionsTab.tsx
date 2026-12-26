@@ -3,10 +3,11 @@
  * each with the proposer's recommendation. P2 and P3 can be approved with one click; P0 and P1 need an option chosen. The host
  * enforces that too. Records are data: text nodes only.
  */
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useRef, useState } from 'react'
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
 import styles from './TeamRequestTab.module.css'
 import { AttachedFiles, stageFiles, useAttachedFiles } from './team-files.tsx'
+import { usePoll } from './use-poll.ts'
 
 /**
  * How long a staged file is reused for a retried decision: the file channel keeps a grant 24 hours, so an older copy is
@@ -101,6 +102,7 @@ function Card({ row, t, done }: { readonly row: DecisionRow; readonly done: () =
   // waits for the file, and a decision with files and no canvas is refused with the same reason).
   const unreachable = need !== undefined && need.kind !== 'text' && row.address === undefined
   const canConfirm = !busy && (picked !== '' || note.trim() !== '') && (picked === '' || inputMet(row, picked, note, files.length))
+  const confirm = (): void => { void decide({ how: 'choose', ...(picked !== '' ? { option: picked } : {}), ...(note.trim() !== '' ? { note: note.trim() } : {}) }) }
   return (
     <article className={`${styles.card} ${dragging ? styles.dragging : ''}`} {...dropProps}>
       <header className={styles.cardHead}>
@@ -116,21 +118,36 @@ function Card({ row, t, done }: { readonly row: DecisionRow; readonly done: () =
           {row.files.map(file => <a key={file.sha256} className={styles.link} href={fileHref(row, file.sha256)} download={file.name}>{file.name}（{sizeText(file.size)}）</a>)}
         </div>
       )}
-      {row.options.map(option => (
-        <label key={option} className={option === row.recommended ? `${styles.option} ${styles.recommended}` : styles.option}>
-          <input type="radio" name={row.id} checked={picked === option} disabled={busy} onChange={() => { setPicked(option) }} />
-          <span>{option}</span>
-          {option === row.recommended && <span className={styles.badge}>{t('team.recommended')}</span>}
-          {inputOf(row, option) !== undefined && <span className={styles.badge} data-input={inputOf(row, option)!.kind}>{t('team.needsInput')}</span>}
-          {inputOf(row, option) !== undefined && <span className={styles.hint}>{inputOf(row, option)!.prompt}</span>}
-        </label>
-      ))}
+      {row.options.length > 0 && (
+        <div className={styles.optionGroup} role="radiogroup" aria-label={row.question}>
+          {row.options.map(option => (
+            <label key={option} className={option === row.recommended ? `${styles.option} ${styles.recommended}` : styles.option}>
+              <input type="radio" name={`${row.teamId}:${row.id}`} checked={picked === option} disabled={busy} onChange={() => { setPicked(option) }} />
+              <span>{option}</span>
+              {option === row.recommended && <span className={styles.badge}>{t('team.recommended')}</span>}
+              {inputOf(row, option) !== undefined && <span className={styles.badge} data-input={inputOf(row, option)!.kind}>{t('team.needsInput')}</span>}
+              {inputOf(row, option) !== undefined && <span className={styles.hint}>{inputOf(row, option)!.prompt}</span>}
+            </label>
+          ))}
+        </div>
+      )}
       {unreachable && <p role="note" className={styles.error}>{t('team.inputNoFileTarget')}</p>}
-      <input className={styles.input} value={note} disabled={busy} placeholder={t(row.options.length === 0 ? 'team.decisionWrite' : 'team.decisionNote')} aria-label={t('team.decisionNote')} onChange={(event) => { setNote(event.target.value) }} />
+      <input
+        className={styles.input}
+        value={note}
+        readOnly={busy}
+        placeholder={t(row.options.length === 0 ? 'team.decisionWrite' : 'team.decisionNote')}
+        aria-label={t('team.decisionNote')}
+        onChange={(event) => { setNote(event.target.value) }}
+        onKeyDown={(event) => {
+          if (event.key !== 'Enter' || !(event.ctrlKey || event.metaKey) || event.nativeEvent.isComposing) return
+          if (canConfirm && !event.repeat) confirm() // held down it sends once, also when it is refused
+        }}
+      />
       <AttachedFiles t={t} files={files} setFiles={setFiles} addFiles={addFiles} disabled={busy} hint={false} />
       <div className={styles.actions}>
         {canApprove(row) && <button type="button" className={styles.send} disabled={busy} onClick={() => { void decide({ how: 'approve' }) }}>{t('team.approve')}</button>}
-        <button type="button" className={styles.attach} disabled={!canConfirm} onClick={() => { void decide({ how: 'choose', ...(picked !== '' ? { option: picked } : {}), ...(note.trim() !== '' ? { note: note.trim() } : {}) }) }}>{t('team.confirmChoice')}</button>
+        <button type="button" className={styles.attach} disabled={!canConfirm} onClick={confirm}>{t('team.confirmChoice')}</button>
       </div>
       {error !== undefined && <p role="status" className={styles.error}>{error}</p>}
     </article>
@@ -197,20 +214,10 @@ export async function readDecisions(): Promise<DecisionsRead> {
 export function DecisionList({ t }: TeamDecisionsTabProps) {
   const [rows, setRows] = useState<readonly DecisionRow[]>([])
   const [problem, setProblem] = useState<'denied' | 'failed' | undefined>(undefined)
-  const reading = useRef({ next: 0, applied: 0 })
-  const load = useCallback(async (): Promise<void> => {
-    const version = ++reading.current.next
-    const read = await readDecisions()
-    if (version < reading.current.applied) return
-    reading.current.applied = version
+  const load = usePoll(readDecisions, useCallback((read) => {
     if (read.state === 'ready') { setRows(read.rows); setProblem(undefined); return }
     setProblem(read.state)
-  }, [])
-  useEffect(() => {
-    void load()
-    const timer = setInterval(() => { void load() }, POLL_MS)
-    return () => { clearInterval(timer); reading.current.applied = ++reading.current.next }
-  }, [load])
+  }, []), POLL_MS)
   if (rows.length === 0 && problem === undefined) return null
   // #894 review B3: cards the host already closed (timeout) or took (#888 D5) are shown but not waiting.
   const open = rows.filter(row => row.autoAck === undefined && row.autoApproved === undefined && row.observerResult === undefined)
@@ -221,8 +228,8 @@ export function DecisionList({ t }: TeamDecisionsTabProps) {
       {rows.some(row => row.needsInput === true) && (() => { const fill = open.filter(row => row.recommendedNeedsInput === true).length; return <span className={styles.hint}>{t('team.countNeedsInput', { count: String(fill) })} · {t('team.countDirect', { count: String(open.length - fill) })}</span> })()}
       {problem !== undefined && <p role="alert" className={styles.error}>{t(problem === 'denied' ? 'team.decisionsDenied' : 'team.decisionsUnreadable')}{rows.length > 0 ? ` ${t('team.decisionsStale')}` : ''}</p>}
       {rows.map(row => row.observerResult === undefined
-        ? <Card key={row.teamId + ':' + row.id} row={row} t={t} done={() => { void load() }} />
-        : <ObserverResult key={row.teamId + ':' + row.id} row={row} t={t} done={() => { void load() }} />)}
+        ? <Card key={row.teamId + ':' + row.id} row={row} t={t} done={load} />
+        : <ObserverResult key={row.teamId + ':' + row.id} row={row} t={t} done={load} />)}
     </section>
   )
 }

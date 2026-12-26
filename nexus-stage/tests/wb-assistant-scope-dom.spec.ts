@@ -221,8 +221,12 @@ describe('saving', () => {
     const m = mount()
     await open(m)
     const button = saveButton(m.section.root)
-    button.click(); button.click(); await flush()
+    const said = (): (string | null | undefined)[] => [...m.section.root.querySelectorAll('.wb-sa-scope-note')].map(note => note.textContent)
+    button.click(); button.click()
+    expect(said()).toEqual(['正在保存…'])
+    await flush()
     expect(m.saved).toHaveLength(1)
+    expect(said()).toEqual(['已保存，上面是宿主现在生效的值'])
   })
 })
 

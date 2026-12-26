@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, render, screen } from '@testing-library/react'
+import { act, cleanup, render, screen } from '@testing-library/react'
 import { TeamHealthBanner, cleanName as clientCleanName, healthLine } from '../../src/client/TeamHealthBanner.tsx'
 import { cleanName as hostCleanName, NAME_MAX } from '../../src/superagent/host/health-reminders.ts'
 import { en, zh } from '../../src/client/locales.ts'
@@ -80,6 +80,9 @@ describe('the health banner', () => {
     expect((await screen.findByRole('alert')).textContent).toContain('2')
     expect(screen.getByText(/ops：Router session a0000000/)).toBeTruthy()
     expect(screen.getByText(/docs：Ticket “写文档” has had no activity for 75 minutes/)).toBeTruthy()
+    const refused = vi.fn(async () => ({ ok: false, status: 503 })); vi.stubGlobal('fetch', refused)
+    await act(async () => { document.dispatchEvent(new Event('visibilitychange')) })
+    expect([refused.mock.calls.length, screen.getByRole('alert').textContent!.includes('写文档')]).toEqual([1, true]) // not read: not known to be well
   })
   it('shows unresolved extraTools missing MCP server and missing tool health rows (#920)', async () => {
     serve([

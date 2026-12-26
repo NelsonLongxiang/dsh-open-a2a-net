@@ -71,7 +71,9 @@ describe('the 待办 tab and the directory', () => {
     expect(document.activeElement).toBe(area)
 
     area.value = '完成巡检并回执'
-    draftBtn.click()
+    area.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, isComposing: true, bubbles: true }))
+    expect(copy).toHaveBeenCalledTimes(1)
+    area.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true }))
     expect(copy).toHaveBeenCalledTimes(2)
     await vi.advanceTimersByTimeAsync(0)
     expect(note.textContent).toContain('已复制任务书')
@@ -175,6 +177,6 @@ describe('the search box of the board and its legend', () => {
     const legend = createLegend()
     expect(legend.querySelectorAll('.p-legend-rows > span')).toHaveLength(4)
     const keys = [...legend.querySelectorAll('.p-legend-keys kbd')].map(k => k.textContent)
-    expect(keys).toEqual(['0', 'Ctrl+K', 'G', 'Ctrl+Z', 'Space+拖'])
+    expect(keys).toEqual(['0', 'Ctrl+K', '回车', 'G', 'Ctrl+Z', 'Space+拖'])
   })
 })

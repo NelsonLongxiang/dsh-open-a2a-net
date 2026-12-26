@@ -135,6 +135,12 @@ describe('A2aControl (activity feed)', () => {
       const baseline = fetchMock.mock.calls.length
       await act(async () => { vi.advanceTimersByTime(2_100) })
       expect(fetchMock.mock.calls.length).toBeGreaterThan(baseline)
+      fireEvent.pointerDown(document.body)
+      const closed = fetchMock.mock.calls.length
+      await act(async () => { vi.advanceTimersByTime(9_900) })
+      expect(fetchMock.mock.calls.length).toBe(closed)
+      await act(async () => { vi.advanceTimersByTime(100) })
+      expect(fetchMock.mock.calls.length).toBe(closed + 1) // for the badge on the button
     } finally {
       vi.useRealTimers()
     }
@@ -146,7 +152,9 @@ describe('A2aControl (activity feed)', () => {
     openPopover()
     expect(await screen.findByText('dsh/agent-1')).toBeTruthy()
     stateOk = false
-    await act(async () => { await Promise.resolve() })
+    const before = fetchMock.mock.calls.length
+    await act(async () => { document.dispatchEvent(new Event('visibilitychange')) })
+    expect(fetchMock.mock.calls.length).toBe(before + 1)
     expect(screen.queryByText('dsh/agent-1')).toBeTruthy()
   })
 
@@ -194,6 +202,28 @@ describe('A2aControl (activity feed)', () => {
     ]
     mountControl()
     expect(await screen.findByLabelText('2')).toBeTruthy()
+  })
+
+  it('counts what came after the panel was last open, also when the host has as many lines as it keeps', async () => {
+    const lines = (first: number, dir: 'in' | 'out' = 'in') => Array.from({ length: 20 }, (_, n) => ({ ts: first + n, dir, team: `team-${String(first + n)}`, peer: '', ok: true }))
+    const read = async () => { await act(async () => { fireEvent(document, new Event('visibilitychange')) }) }
+    stateActivity = lines(1_000)
+    mountControl()
+    const trigger = screen.getByRole('button', { name: 'A2A network' }), unread = () => trigger.querySelector('[aria-label]')?.textContent ?? ''
+    await waitFor(() => { expect(unread()).toBe('9+') })
+    fireEvent.click(trigger); await screen.findByRole('dialog')
+    expect(unread()).toBe('')
+    const changes: MutationRecord[] = []
+    new MutationObserver(rows => { changes.push(...rows) }).observe(trigger, { childList: true, subtree: true })
+    stateActivity = lines(1_005); await read()
+    await screen.findByText('team-1024')
+    expect(changes).toEqual([]) // not even for a moment: the panel shows them
+    fireEvent.click(trigger)
+    expect([screen.queryByRole('dialog'), unread()]).toEqual([null, '']) // it was seen
+    stateActivity = lines(1_008); await read()
+    await waitFor(() => { expect(unread()).toBe('3') })
+    stateActivity = lines(1_030, 'out'); await read()
+    await waitFor(() => { expect(unread()).toBe('') })
   })
 
   it('links the A2A workbench from the panel header', async () => {
@@ -274,6 +304,17 @@ describe('A2aControl (activity feed)', () => {
     } finally {
       Object.defineProperty(window, 'innerWidth', { value: origW, configurable: true })
     }
+  })
+
+  it('follows its button when the side bar folds under it', async () => {
+    const page = mountControl(), trigger = screen.getByRole('button', { name: 'A2A network' })
+    const at = vi.spyOn(trigger.parentElement!, 'getBoundingClientRect')
+    const box = (left: number) => at.mockReturnValue({ top: 600, bottom: 628, left, right: left + 80, width: 80, height: 28, x: left, y: 600, toJSON: () => ({}) })
+    box(200); fireEvent.click(trigger)
+    const dialog = await screen.findByRole('dialog')
+    expect(dialog.style.left).toBe('200px')
+    box(12); page.rerender(<A2aControl wide={false} t={t} useSessions={useSessionsStub} useWorkspaces={neverHook} openSession={openSession} />)
+    expect(screen.getByRole('dialog').style.left).toBe('12px')
   })
 
   // 0.6.10: the click-to-reach receive face (0.6.7 BroadcastChannel, 0.6.8

@@ -31,7 +31,8 @@ import { createPairingsBanner } from './wb-pairings'
 import { createReceiverRecovery, type RecoveryJson } from './request-recovery-panel'
 import { DIRECTORY_FILTERS, learnLogTitle, loadLogTitles, renderDirectory, type DirFilter } from './wb-directory'
 import { ledgerFacts, renderLedger as paintLedger } from './wb-ledger'
-import { nameInto, teamLabel } from './wb-names'
+import { inPlace, nameInto, submitsWith, teamLabel, way } from './wb-names'
+import { remoteCardId } from './planning-member-handles'
 import { asleep, sleepLine, type SleepFacts } from './sleep'
 import { remoteMember, remotePeer, remoteSourceKey } from './remote-source'
 
@@ -296,7 +297,7 @@ export interface WorkbenchDeps {
   /** superagent v4 PR-E: the 团队 tab's writes (POST /__dsh_a2a/superagent). Optional — without it the tab never shows. */
   superagent?: SuperagentPaneDeps
   /** #838 S2e: browser-owner host-pairing panel (GET/POST /__dsh_a2a/pair). Optional — omitted when absent. */
-  hostPairings?: HostPairingsDeps
+  hostPairings?: Omit<HostPairingsDeps, 'copy'>
 }
 
 /** Display name for one node: session title, then team, then label. */
@@ -320,11 +321,12 @@ function el<K extends keyof HTMLElementTagNameMap>(tag: K, className?: string): 
   return node
 }
 
-function textRow(parent: HTMLElement, label: string, value: string): void {
+/** A fact of the card: its name, and an empty place for what it is. */
+function factRow(label: string): HTMLElement {
   const row = el('div', 'wb-kv')
   row.appendChild(el('span', 'wb-kv-k')).textContent = label
-  row.appendChild(el('span', 'wb-kv-v')).textContent = value
-  parent.appendChild(row)
+  row.appendChild(el('span', 'wb-kv-v'))
+  return row
 }
 
 type Selection =
@@ -391,13 +393,22 @@ const PRESSED = 'button, [role="button"], .p-node'
 
 /**
  * A key held down does the same thing over and over, each time a request of its own: within `page` Enter, a space and Delete
- * act once. They go on where they write or take away what is written, and a space where it turns pages.
+ * act once. They go on where they went down, if there they write, take away what is written, or (a space) turn pages: not
+ * where the focus went at the first press. One that an input method takes belongs to the word being written and does
+ * nothing at all.
  */
 export function pressOnce(page: HTMLElement): void {
+  let down: Element | undefined
   page.addEventListener('keydown', ev => {
+    if (ev.isComposing || ev.keyCode === 229) { // 229 is all Safari says of the Enter that ends a word
+      ev.stopPropagation()
+      if (ev.key === 'Escape' && (ev.target as HTMLInputElement).type === 'search') ev.preventDefault() // the browser itself empties such a field on it
+      return
+    }
     const at = ev.target as Element
-    const acts = ev.key === 'Enter' ? !(at instanceof HTMLTextAreaElement) : ev.key === ' ' ? at.matches(PRESSED) : (ev.key === 'Delete' || ev.key === 'Backspace') && !inField(at)
-    if (ev.repeat && acts) { ev.preventDefault(); ev.stopPropagation() }
+    if (!ev.repeat) down = at
+    const goesOn = at === down && (ev.key === 'Enter' ? at instanceof HTMLTextAreaElement : ev.key === ' ' ? !at.matches(PRESSED) : inField(at))
+    if (ev.repeat && !goesOn && ['Enter', ' ', 'Delete', 'Backspace'].includes(ev.key)) { ev.preventDefault(); ev.stopPropagation() }
   }, true)
 }
 
@@ -492,14 +503,15 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
   railToggle.setAttribute('aria-label', '折叠/展开侧栏')
   railToggle.setAttribute('aria-expanded', 'true')
   railToggle.textContent = '◧'
-  railToggle.addEventListener('click', () => {
-    const collapsed = root.classList.toggle('is-rail-collapsed')
+  const collapseRail = (collapsed: boolean): void => {
+    root.classList.toggle('is-rail-collapsed', collapsed)
     railToggle.setAttribute('aria-expanded', String(!collapsed))
     syncRecoveryView()
     // The stage width changed while the board fills it → re-sync its view
     // size (idempotent; focus side effect is harmless in a shell toggle).
     if (mode === 'canvas' && board !== undefined) board.activate()
-  })
+  }
+  railToggle.addEventListener('click', () => collapseRail(!root.classList.contains('is-rail-collapsed')))
   header.appendChild(railToggle)
 
   const body = el('div', 'wb-body')
@@ -561,6 +573,8 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
   })
   directoryTools.appendChild(searchInput)
   const filterRow = el('div', 'wb-filters')
+  filterRow.setAttribute('role', 'group')
+  filterRow.setAttribute('aria-label', '目录里只看')
   for (const def of DIRECTORY_FILTERS) {
     const chip = el('button', 'wb-filter')
     chip.type = 'button'
@@ -589,6 +603,7 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
     const rawHostPairings = deps.hostPairings
     hostPairingsPanel = createHostPairingsPanel({
       ...rawHostPairings,
+      copy: deps.copy,
       now: rawHostPairings.now ?? deps.now,
       onChange: () => {
         rawHostPairings.onChange?.()
@@ -622,12 +637,11 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
 
   const inspector = el('aside', 'wb-inspector')
   const inspectorHead = el('div', 'wb-inspector-head')
-  inspectorHead.appendChild(el('span', 'wb-inspector-title')).textContent = '详情'
+  const inspectorTitle = inspectorHead.appendChild(el('span', 'wb-inspector-title'))
   const inspectorClose = el('button', 'wb-icon-btn')
   inspectorClose.type = 'button'
-  inspectorClose.setAttribute('aria-label', '关闭详情')
   inspectorClose.textContent = '✕'
-  inspectorClose.addEventListener('click', () => select(undefined))
+  inspectorClose.addEventListener('click', () => { if (ownerPanelOpen) leaveOwnerPanel(); else select(undefined) })
   inspectorHead.appendChild(inspectorClose)
   inspector.appendChild(inspectorHead)
   const inspectorBody = el('div', 'wb-inspector-body')
@@ -733,6 +747,7 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
     if (next?.kind !== 'canvas' || canvasForm?.name !== next.row.name) canvasForm = null
     // Of the quick-dispatch forms, those with something not sent yet stay.
     for (const [team, { text }] of dispatchForms) if (text.value.trim() === '') dispatchForms.delete(team)
+    shown = undefined // a card that is opened anew starts anew
     renderInspector()
     if (next === undefined && inCard && cardFrom instanceof HTMLElement) cardFrom.focus({ preventScroll: true })
   }
@@ -940,7 +955,7 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
       pane.appendChild(sub)
       for (const row of flights) {
         const line = el('div', 'wb-row')
-        line.appendChild(el('span', 'wb-row-dir')).textContent = '→'
+        line.appendChild(way('→', '发出'))
         teamCell(line, last, row.team)
         line.appendChild(el('span', 'wb-row-meta')).textContent = `${row.peer} · ${ageText(row.startedAt, now)}`
         pane.appendChild(line)
@@ -956,8 +971,7 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
     }
     for (const row of ring) {
       const line = el('div', 'wb-row')
-      const dir = el('span', 'wb-row-dir')
-      dir.textContent = row.dir === 'fwd' ? '⇢' : row.dir === 'out' ? '→' : '←'
+      const dir = row.dir === 'fwd' ? way('⇢', '转发') : row.dir === 'out' ? way('→', '发出') : way('←', '收到')
       if (row.ok !== true) dir.classList.add('is-fail')
       line.appendChild(dir)
       teamCell(line, last, row.team)
@@ -1069,6 +1083,7 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
   }
   draftTarget.addEventListener('change', () => setDraftNote(''))
   draftInput.addEventListener('input', () => setDraftNote(''))
+  submitsWith(draftInput, () => { draftBtn.click() })
   draftBtn.addEventListener('click', () => {
     const target = draftTarget.value
     const message = draftInput.value.trim()
@@ -1113,6 +1128,45 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
   }
 
   // ── Inspector (overlay card over the stage; bottom sheet on narrow) ──
+  /** What stands in the inspector. Its parts keep their elements, by name, for as long as it is about the same thing, so that a poll touches only what reads differently. */
+  let shown: { of: string; card: HTMLElement; parts: Map<string, HTMLElement> } | undefined
+  /** Goes on with the card about `of`, or starts it. `put` its parts one after the other, then `settle`: a part that is not put again leaves. */
+  function cardOf(of: string) {
+    if (shown?.of !== of) { shown = { of, card: el('div', 'wb-card'), parts: new Map() }; clear(inspectorBody).appendChild(shown.card) }
+    const { card, parts } = shown, page = inPlace(card)
+    const place = (node: HTMLElement): void => {
+      page.place(card, node)
+      const trouble = troubles.get(node)
+      if (trouble?.previousElementSibling === node) page.place(card, trouble)
+    }
+    const put = <T extends HTMLElement>(name: string, make: () => T, words?: string): T => {
+      const node = (parts.get(name) ?? make()) as T
+      parts.set(name, node); place(node)
+      if (words !== undefined) page.text(node, words)
+      return node
+    }
+    return { put, place, text: page.text, settle: page.settle }
+  }
+  const sideHead = (): HTMLElement => el('div', 'wb-side-head'), hint = (): HTMLElement => el('div', 'wb-hint')
+
+  /** What went wrong with a button, by its row: it stands under that row until a button there is pressed again. */
+  const troubles = new WeakMap<Element, HTMLElement>()
+  /** Asks the host for what `button` stands for. Busy, not `disabled`: that would take the focus from it. */
+  async function ask(button: HTMLButtonElement, act: () => Promise<{ ok: boolean; error?: string }>): Promise<boolean> {
+    if (button.getAttribute('aria-busy') === 'true') return false
+    const row = button.parentElement! // the button itself may leave the row while the host is asked
+    troubles.get(row)?.remove()
+    button.setAttribute('aria-busy', 'true')
+    const result = await act().catch(error => ({ ok: false, error: String(error) }))
+    button.removeAttribute('aria-busy')
+    if (result.ok) return true
+    const trouble = troubles.get(row) ?? el('div', 'wb-member-result')
+    troubles.set(row, trouble); trouble.setAttribute('role', 'alert')
+    trouble.textContent = `没有成功：${result.error ?? '宿主没有确认，请稍后再试'}`
+    row.after(trouble)
+    return false
+  }
+
   // gh#34 owner panel state + render (the gear toggles; the inspector hosts).
   let seatEditor: HTMLElement | undefined
   let ownerPanelOpen = false
@@ -1134,74 +1188,37 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
       renderInspector()
     })
   }
-  function renderOwnerPanelInto(box: HTMLElement): void {
-    const card = el('div', 'wb-card')
-    const head = el('div', 'wb-inspector-head')
-    head.appendChild(el('span', 'wb-inspector-title')).textContent = '主人设置'
-    const closeBtn = el('button', 'wb-icon-btn')
-    closeBtn.type = 'button'
-    closeBtn.setAttribute('aria-label', '关闭主人设置')
-    closeBtn.textContent = '✕'
-    closeBtn.addEventListener('click', leaveOwnerPanel)
-    head.appendChild(closeBtn)
-    card.appendChild(head)
-    if (recoveryOwner) { recoveryOwner.refresh(); card.appendChild(recoveryOwner.root) }
-    if (deps.ownerSettingsRead === undefined) {
-      const note = el('div', 'wb-hint')
-      note.textContent = '此宿主未提供主人设置面（旧版本）——升级后可用。'
-      card.appendChild(note)
-      box.appendChild(card)
-      return
-    }
-    if (ownerState === null) {
-      const note = el('div', 'wb-hint')
-      note.textContent = '读取中…'
-      card.appendChild(note)
-      box.appendChild(card)
-      return
-    }
-    const st = ownerState
-    seatEditor ??= createSeatNameEditor(last?.sessions ?? [], st.seatNames, async seatNames => {
-      const result = await deps.ownerSettingsWrite?.({ seatNames })
-      if (result?.ok) { st.seatNames = seatNames; return { ok: true } }
-      return { ok: false, error: result?.error ?? '保存失败' }
+  /** A row whose one button turns a setting of the owner on or off. */
+  function ownerSwitch(name: 'teamScope' | 'announce'): HTMLElement {
+    const row = el('div', 'wb-member-row'), button = row.appendChild(el('button', 'wb-member-submit'))
+    button.type = 'button'
+    button.addEventListener('click', async () => {
+      if (await ask(button, () => deps.ownerSettingsWrite!({ [name]: !ownerState![name] }))) renderOwnerPanel()
     })
-    card.appendChild(seatEditor)
-    // ① 可见性开关 + 精度固化文案
-    const tsHead = el('div', 'wb-side-head')
-    tsHead.textContent = '团队范围（teamScope）'
-    card.appendChild(tsHead)
-    const tsRow = el('div', 'wb-member-row')
-    const tsBtn = el('button', 'wb-member-submit')
-    tsBtn.type = 'button'
-    tsBtn.textContent = st.teamScope ? '已开：只能看见、只能发给同队（点击放开为全舰队）' : '已关：全舰队可见、可发（点击收窄为同队）'
-    tsBtn.addEventListener('click', () => {
-      void deps.ownerSettingsWrite?.({ teamScope: !st.teamScope }).then(() => renderOwnerPanel())
-    })
-    tsRow.appendChild(tsBtn)
-    card.appendChild(tsRow)
-    const tsNote = el('div', 'wb-hint')
-    tsNote.textContent = '一个开关管两件事（属主 2026-11-18）：目录只显示同队，路由也只允许发给同队。关上它，两件一起放开；入网（S3）与签名校验不受影响。'
-    card.appendChild(tsNote)
-    // ② 发布开关（重启生效）
-    const anHead = el('div', 'wb-side-head')
-    anHead.textContent = '节点发布（announce）'
-    card.appendChild(anHead)
-    const anRow = el('div', 'wb-member-row')
-    const anBtn = el('button', 'wb-member-submit')
-    anBtn.type = 'button'
-    anBtn.textContent = st.announce ? '已开：本节点发布签名卡（点击关闭）' : '已关：本节点不发布（点击开启——重启宿主后生效）'
-    anBtn.addEventListener('click', () => {
-      void deps.ownerSettingsWrite?.({ announce: !st.announce }).then(() => renderOwnerPanel())
-    })
-    anRow.appendChild(anBtn)
-    card.appendChild(anRow)
-    if (st.announceRestartPending) {
-      const anNote = el('div', 'wb-hint')
-      anNote.textContent = '有 announce 变更待生效：重启宿主后按新配置发布。'
-      card.appendChild(anNote)
+    return row
+  }
+  function renderOwnerCard(): void {
+    const { put, place, text, settle } = cardOf('owner')
+    if (recoveryOwner) { recoveryOwner.refresh(); place(recoveryOwner.root) }
+    if (deps.ownerSettingsRead === undefined) put('none', hint, '此宿主未提供主人设置面（旧版本）——升级后可用。')
+    else if (ownerState === null) put('reading', hint, '读取中…')
+    else {
+      const st = ownerState
+      place(seatEditor ??= createSeatNameEditor(last?.sessions ?? [], st.seatNames, async seatNames => {
+        const result = await deps.ownerSettingsWrite?.({ seatNames })
+        if (result?.ok) { st.seatNames = seatNames; return { ok: true } }
+        return { ok: false, error: result?.error ?? '保存失败' }
+      }))
+      // ① 可见性开关 + 精度固化文案
+      put('scope head', sideHead, '团队范围（teamScope）')
+      text(put('scope', () => ownerSwitch('teamScope')).querySelector('button')!, st.teamScope ? '已开：只能看见、只能发给同队（点击放开为全舰队）' : '已关：全舰队可见、可发（点击收窄为同队）')
+      put('scope note', hint, '一个开关管两件事（属主 2026-11-18）：目录只显示同队，路由也只允许发给同队。关上它，两件一起放开；入网（S3）与签名校验不受影响。')
+      // ② 发布开关（重启生效）
+      put('announce head', sideHead, '节点发布（announce）')
+      text(put('announce', () => ownerSwitch('announce')).querySelector('button')!, st.announce ? '已开：本节点发布签名卡（点击关闭）' : '已关：本节点不发布（点击开启——重启宿主后生效）')
+      if (st.announceRestartPending) put('announce note', hint, '有 announce 变更待生效：重启宿主后按新配置发布。')
     }
-    box.appendChild(card)
+    settle()
   }
 
   async function memberChange(action: 'add-member' | 'remove-member', name: string, id: string, home?: string, peer?: string): Promise<{ ok: boolean; error?: string }> {
@@ -1223,249 +1240,232 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
     if (state) { note.setAttribute('role', state.failed ? 'alert' : 'status'); note.textContent = state.message }
   }
 
-  function renderInspector(fromPoll = false): void {
-    // A select popover, keyboard focus or pending submit must not be detached by a poll.
-    const focused = document.activeElement
-    // #802: a poll never rebuilds the inspector under a form control the person is using (an open dropdown would close,
-    // focus would drop): the owner panel's seat editor, a team card's other forms. A click, save or close still rebuilds.
-    if (fromPoll && focused instanceof HTMLElement && inspectorBody.contains(focused) && (focused.tagName === 'SELECT' || focused.tagName === 'INPUT' || focused.tagName === 'TEXTAREA')) return
-    const sameTeam = selection?.kind === 'canvas' && canvasForm?.name === selection.row.name
-    if (!ownerPanelOpen && sameTeam && canvasForm?.form.isConnected
-      && (canvasForm.busy || (focused !== null && canvasForm.form.contains(focused)))) return
-    const scroll = inspector.scrollTop
-    const box = clear(inspectorBody)
+  /** The row of a member; what it says is written by `renderTeamCard`. */
+  function memberRow(team: string, id: string): HTMLElement {
+    const row = el('div', 'wb-member-row')
+    row.append(el('span', 'wb-member-dot'), el('span', 'wb-member-label'))
+    const remove = row.appendChild(el('button', 'wb-member-remove'))
+    remove.type = 'button'
+    remove.textContent = '移除'
+    remove.addEventListener('click', () => { void ask(remove, () => memberChange('remove-member', team, id)) })
+    return row
+  }
+  /** Whether a session takes work from other sessions, and the button that changes it. */
+  function acceptButton(id: string): HTMLButtonElement {
+    const toggle = el('button', 'wb-member-submit')
+    toggle.type = 'button'
+    toggle.title = '关闭后仅允许属主发来新工作'
+    toggle.addEventListener('click', async () => {
+      const accepting = toggle.getAttribute('aria-pressed') !== 'true'
+      if (await ask(toggle, () => deps.memberAccept!(id, accepting))) paintAccept(toggle, accepting)
+    })
+    return toggle
+  }
+  function paintAccept(toggle: HTMLButtonElement, accepting: boolean): void {
+    if (toggle.getAttribute('aria-pressed') === String(accepting)) return
+    toggle.textContent = accepting ? '接单开启' : '接单关闭'
+    toggle.setAttribute('aria-pressed', String(accepting))
+  }
+  /** The row of a place that is kept for a member; both buttons ask for what the last poll showed. */
+  function slotRow(team: string, member: string, suspended: boolean): HTMLElement {
+    const row = el('div', 'wb-member-row')
+    row.appendChild(el('span', 'wb-member-dot')).textContent = suspended ? '已暂停 · 不参与路由' : '来源未确认 · 窗口关闭'
+    row.appendChild(el('span', 'wb-member-label')).textContent = member
+    if (suspended && deps.regulateSuspended && last?.canvas?.revision !== undefined) for (const action of ['restore-suspended', 'delete-suspended'] as const) {
+      const button = row.appendChild(el('button', 'wb-member-remove'))
+      button.type = 'button'
+      button.textContent = action === 'restore-suspended' ? '显式恢复' : '删除暂停位'
+      button.addEventListener('click', () => {
+        void ask(button, async () => {
+          const canvas = last!.canvas!, slot = canvas.retainedMembers!.find(r => r.team === team && r.member === member)!
+          return deps.regulateSuspended!(action, team, member, canvas.revision!, slot.records)
+        })
+      })
+    }
+    return row
+  }
+
+  function renderTeamCard(name: string): void {
+    // Re-resolve the team from the freshest state: membership changes here
+    // must be visible on the next render even though the click-time row is
+    // a stale snapshot.
+    const fresh = (last?.canvas?.teams ?? []).find(t => t.name === name)
+    const { put, place, text, settle } = cardOf(`team ${name}`)
+    if (!fresh) {
+      put('gone', () => { const note = hint(); note.setAttribute('role', 'status'); return note }, '该队已不在当前目录，请重新选择团队。')
+      settle(); return
+    }
+    text(put('name', () => factRow('Canvas 队')).lastElementChild as HTMLElement, fresh.name)
+    text(put('address', () => factRow('路由队')).lastElementChild as HTMLElement, fresh.team)
+    // Keep the action before arbitrarily long member/retained-slot lists.
+    const controls = put('controls', () => el('div', 'wb-member-controls'))
+    put('count', sideHead, `成员 · ${fresh.members.length}`)
+    if (fresh.members.length === 0) put('empty', () => el('div', 'wb-muted'), '空队——用下方表单添加成员')
+    for (const member of fresh.members) {
+      const row = put(`member ${member.id}`, () => memberRow(fresh.name, member.id))
+      const [state, label] = Array.from(row.querySelectorAll<HTMLElement>('.wb-member-dot, .wb-member-label')) as [HTMLElement, HTMLElement]
+      const session = (last?.sessions ?? []).find(s => s.id === member.id)
+      const dot = member.cliHeld === true ? '本机持有，无需指定' : member.remote === true ? (member.cliHome === null ? '◇ 远端 · home 未确定' : '◇ 远端') : member.live === true ? '● 现场' : session !== undefined && asleep(session) ? '○ 睡着' : member.joined === true ? '○ 冷启' : '· 未入网'
+      text(state, dot + (member.provenance ? ' · 来源未确认' + (member.provenance === 'legacy-inferred' ? '（兼容推断）' : '') : ''))
+      state.title = session === undefined ? '' : sleepLine(session)
+      text(label, member.remote === true ? member.id : (session !== undefined ? displayName(session) : member.id))
+      label.title = member.cliHeld === true ? '本机持有，无需指定' : member.cliHome !== undefined ? (member.cliHome ?? 'home 未确定') : (member.team ?? member.id)
+      let toggle = row.querySelector<HTMLButtonElement>('.wb-member-submit')
+      if (member.remote !== true && session?.accepting !== undefined && deps.memberAccept !== undefined) {
+        if (toggle === null) { toggle = acceptButton(session.id); label.after(toggle) }
+        paintAccept(toggle, session.accepting)
+      } else toggle?.remove()
+      if (member.cliHomeCleared === true) put(`cleared ${member.id}`, hint, '本机落户已清除旧 home 钉；户口离线后也不会恢复旧钉。')
+      if (member.cliHome === null && member.cliHeld !== true && deps.cliHomeOptions !== undefined) {
+        const key = JSON.stringify([fresh.name, member.id])
+        let form = cliHomeForms.get(key)
+        if (form === undefined) {
+          form = createCliHomePicker(() => deps.cliHomeOptions!(fresh.name, member.id), async home => (await memberChange('add-member', fresh.name, member.id, home)).ok)
+          cliHomeForms.set(key, form)
+        }
+        place(form)
+      }
+    }
+    for (const slot of (last?.canvas?.retainedMembers ?? []).filter(r => r.team === fresh.name)) {
+      const suspended = slot.suspended === true
+      put(`slot ${slot.member} ${suspended}`, () => slotRow(fresh.name, slot.member, suspended))
+    }
+    for (const slot of last?.canvas?.memberSlots ?? []) {
+      if (slot.name !== fresh.name || slot.provenance !== 'unknown' || !deps.confirmMember || last?.canvas?.revision === undefined) continue
+      put(`source ${slot.member}`, hint, slot.member + ' · 来源未确认' + (slot.compatibilityInference ? ' · 兼容推断中' : '') + (slot.suspended ? ' · 已暂停' : ''))
+      const choices: ProvenanceChoice[]=(last.sessions??[]).filter(s=>s.joined===true).map(s=>({replacement:s.id,label:displayName(s)+' — 本机完整会话'}))
+      for(const remote of last.remote??[])if(remote.team.includes('/') && remote.via)choices.push({replacement:remote.team,label:displayName(remote)+' — '+remote.via,peer:remote.via})
+      const revision=last.canvas.revision
+      const formKey=JSON.stringify([fresh.name,slot.member,revision,slot.ownerKey,choices])
+      let form=provenanceForms.get(formKey)
+      if(!form){form=createMemberProvenancePicker(choices,choice=>deps.confirmMember!(fresh.name,slot.member,choice.replacement,revision,slot.ownerKey,choice.peer));provenanceForms.set(formKey,form)}
+      place(form)
+    }
+    // The draft and what came of it are kept by team; the form stays where it is while the card is open.
+    if (canvasForm?.name !== fresh.name) {
+      const form = el('form', 'wb-member-add')
+      const pick = document.createElement('select')
+      pick.className = 'wb-member-pick'
+      pick.setAttribute('aria-label', '选择成员')
+      const manual = document.createElement('input')
+      manual.type = 'text'
+      manual.className = 'wb-member-manual'
+      manual.placeholder = '或输入远端句柄 zone/id8'
+      manual.setAttribute('aria-label', '远端成员句柄')
+      const submit = el('button', 'wb-member-submit')
+      submit.type = 'submit'
+      submit.textContent = '添加'
+      form.appendChild(pick)
+      form.appendChild(manual)
+      form.appendChild(submit)
+      const note = el('div', 'wb-member-result'); note.setAttribute('role', 'status'); note.setAttribute('aria-live', 'polite')
+      form.appendChild(note)
+      const current = { name: fresh.name, form, pick, manual, busy: false }
+      form.addEventListener('submit', async ev => {
+        ev.preventDefault()
+        if (current.busy || memberAddRequests.get(current.name)?.busy === true) {
+          note.setAttribute('role', 'status'); note.textContent = '该队仍有添加请求在途，请等待原请求结果。'; return
+        }
+        const handle = manual.value.trim()
+        const selected = handle !== '' ? undefined : pick.selectedOptions[0]
+        const id = handle !== '' ? handle : selected?.dataset.member ?? pick.value
+        let requestPeer = selected?.dataset.peer
+        if (id === '') return
+        const latest = last?.canvas?.teams?.find(t => t.name === current.name)
+        if (!latest) { note.setAttribute('role', 'alert'); note.textContent = '添加失败：该队已不在当前目录。'; return }
+        if (handle === '' && selected?.dataset.remoteSource !== undefined) {
+          const matches = (last?.remote ?? []).filter(remote => remoteSourceKey(remote) === selected.dataset.remoteSource)
+          if (matches.length !== 1 || remoteMember(matches[0]!) !== id || remotePeer(matches[0]!.via) !== remotePeer(selected.dataset.peer)) {
+            note.setAttribute('role', 'alert'); note.textContent = '添加失败：所选远端来源已变化或不可核实，请重新选择。'; return
+          }
+          requestPeer = matches[0]!.via // The current linked endpoint's exact spelling belongs on the wire.
+        } else if (handle === '' && !last?.sessions?.some(s => s.id === id && s.joined === true)) {
+          note.setAttribute('role', 'alert'); note.textContent = '添加失败：所选会话已离开目录或不再入网，请重新选择。'; return
+        }
+        const request = { busy: true, message: '正在添加…', failed: false }
+        memberAddRequests.set(current.name, request)
+        current.busy = true; submit.disabled = true; pick.disabled = true; manual.disabled = true
+        note.setAttribute('role', 'status'); note.textContent = '正在添加…'
+        try {
+          const result = await memberChange('add-member', current.name, id, undefined, requestPeer)
+          request.failed = !result.ok
+          request.message = result.ok ? '添加请求已确认，成员列表以主机最新状态为准。' : '添加失败：' + (result.error ?? '主机未确认，请核对权限、成员资格或连接后再重试。')
+          note.setAttribute('role', result.ok ? 'status' : 'alert')
+          note.textContent = request.message
+          if (result.ok) manual.value = ''
+        } finally {
+          request.busy = false
+          current.busy = false; submit.disabled = false; pick.disabled = false; manual.disabled = false
+          syncMemberRequest(current.name)
+        }
+      })
+      // Leave focus transfer alone: a microtask remount here can swallow the native submit click.
+      // The next idle poll refreshes the options and member facts.
+      canvasForm = current
+    }
+    if (canvasForm.form.parentElement !== controls) controls.replaceChildren(canvasForm.form)
+    // The choices follow the directory. A list that has the focus is left alone (open, it would shut under the hand): the next poll writes it.
+    const offered = document.createElement('select')
+    offered.appendChild(new Option('本机会话…', '', true, true))
+    const memberIds = new Set(fresh.members.map(member => member.id))
+    for (const session of last?.sessions ?? []) {
+      if (session.joined !== true || memberIds.has(session.id)) continue
+      offered.appendChild(new Option(`${displayName(session)} — 本机`, session.id))
+    }
+    let remoteLabeled = false
+    const remoteCounts = new Map<string, number>()
+    for (const remote of last?.remote ?? []) { const key = remoteSourceKey(remote); remoteCounts.set(key, (remoteCounts.get(key) ?? 0) + 1) }
+    for (const remote of last?.remote ?? []) {
+      // gh#37: only zone/id8 HANDLES are addable members — a bare zone row
+      // (the peer's own team card, e.g. 'dsh') fails the backend shape
+      // gate and the old picker offered it anyway: the owner clicked 远端,
+      // got refused, and read the feature as broken. Rows without a '/'
+      // are skipped; when the directory carries no handles at all the
+      // hint explains why (unlinked peers serve the minimal card, which
+      // carries no session teams) instead of offering dead options.
+      if (!remote.team.includes('/')) continue
+      if (memberIds.has(remote.team)) continue
+      if (!remoteLabeled) {
+        offered.appendChild(new Option('远端会话队（目录卡片）…', '', true, false))
+        remoteLabeled = true
+      }
+      const member = remoteMember(remote), peer = remotePeer(remote.via), key = remoteSourceKey(remote)
+      const option = new Option(`${displayName(remote)} — ${remote.memberRef ?? remote.team} — ${remote.via ?? '来源未确认'}`, key)
+      option.dataset.member = member ?? remote.memberRef ?? remote.team
+      option.dataset.remoteSource = key
+      if (peer) option.dataset.peer = remote.via
+      option.disabled = member === undefined || (remoteCounts.get(key) ?? 0) !== 1
+      if (option.disabled) option.textContent += '（来源待核实）'
+      offered.appendChild(option)
+    }
+    if (!remoteLabeled) {
+      offered.appendChild(new Option('（暂无可拉入的远端会话队——见下方说明）', '', true, false))
+    }
+    const pick = canvasForm.pick
+    if (pick.innerHTML !== offered.innerHTML && document.activeElement !== pick) {
+      const keep = pick.value
+      pick.replaceChildren(...Array.from(offered.childNodes))
+      if (keep !== '' && Array.from(pick.options).some(option => option.value === keep)) pick.value = keep
+    }
+    syncMemberRequest(fresh.name)
+    put('note', hint, '成员由人类明确分配。本机写完整会话；远端必须通过已链接主机的有效名片核实并记录完整公钥来源。最小卡、离线或第三方无法验证时保留待确认，不能手输裸句柄绕过来源校验。来源确认不恢复暂停；默认兼容窗口不自动关闭。')
+    // Quick dispatch targets the canvas ROUTING team (0.6.9): local tiers
+    // first, then the remote members in order — the seam's own priority.
+    if (deps.dispatchQuick !== undefined) put(`dispatch ${fresh.team}`, () => dispatchCard(fresh.team))
+    settle()
+  }
+
+  function renderInspector(): void {
+    const held = inspectorBody.contains(document.activeElement), title = ownerPanelOpen ? '主人设置' : '详情'
+    if (inspectorTitle.textContent !== title) { inspectorTitle.textContent = title; inspectorClose.setAttribute('aria-label', `关闭${title}`) }
+    inspector.classList.toggle('is-open', ownerPanelOpen || selection !== undefined)
     // gh#34: the owner panel owns the inspector when open (selection cards
     // yield; the gear closes it back).
-    if (ownerPanelOpen) { inspector.classList.add('is-open'); renderOwnerPanelInto(box); return }
-    inspector.classList.toggle('is-open', selection !== undefined)
-    if (selection === undefined) return
-    const sel = selection
-    const card = el('div', 'wb-card')
-    // 0.6.13: session/log/peer faces moved to the chat drawer; 0.6.15 took
-    // the remote rows with them (their metadata rides the chat head) — the
-    // inspector keeps the canvas team card.
-    if (sel.kind === 'canvas') {
-      // Re-resolve the team from the freshest state: membership changes here
-      // must be visible on the next render even though the click-time row is
-      // a stale snapshot.
-      const fresh = (last?.canvas?.teams ?? []).find(t => t.name === sel.row.name)
-      if (!fresh) {
-        const note = el('div', 'wb-hint'); note.setAttribute('role', 'status')
-        note.textContent = '该队已不在当前目录，请重新选择团队。'
-        box.appendChild(note); return
-      }
-      textRow(card, 'Canvas 队', fresh.name)
-      textRow(card, '路由队', fresh.team)
-      // Keep the action before arbitrarily long member/retained-slot lists.
-      const controls = el('div', 'wb-member-controls')
-      card.appendChild(controls)
-      const head = el('div', 'wb-side-head')
-      head.textContent = `成员 · ${fresh.members.length}`
-      card.appendChild(head)
-      if (fresh.members.length === 0) {
-        const empty = el('div', 'wb-muted')
-        empty.textContent = '空队——用下方表单添加成员'
-        card.appendChild(empty)
-      }
-      for (const member of fresh.members) {
-        const row = el('div', 'wb-member-row')
-        const session = (last?.sessions ?? []).find(s => s.id === member.id)
-        const dot = member.cliHeld === true ? '本机持有，无需指定' : member.remote === true ? (member.cliHome === null ? '◇ 远端 · home 未确定' : '◇ 远端') : member.live === true ? '● 现场' : session !== undefined && asleep(session) ? '○ 睡着' : member.joined === true ? '○ 冷启' : '· 未入网'
-        const state = row.appendChild(el('span', 'wb-member-dot'))
-        state.textContent = dot + (member.provenance ? ' · 来源未确认' + (member.provenance === 'legacy-inferred' ? '（兼容推断）' : '') : '')
-        state.title = session === undefined ? '' : sleepLine(session)
-        const label = el('span', 'wb-member-label')
-        label.textContent = member.remote === true ? member.id : (session !== undefined ? displayName(session) : member.id)
-        label.title = member.cliHeld === true ? '本机持有，无需指定' : member.cliHome !== undefined ? (member.cliHome ?? 'home 未确定') : (member.team ?? member.id)
-        row.appendChild(label)
-        if (member.remote !== true && session?.accepting !== undefined && deps.memberAccept !== undefined) {
-          const toggle = el('button', 'wb-member-submit')
-          toggle.type = 'button'
-          let accepting = session.accepting
-          const paint = () => { toggle.textContent = accepting ? '接单开启' : '接单关闭'; toggle.setAttribute('aria-pressed', String(accepting)) }
-          paint()
-          toggle.title = '关闭后仅允许属主发来新工作'
-          toggle.addEventListener('click', async () => {
-            toggle.disabled = true
-            try {
-              const result = await deps.memberAccept!(session.id, !accepting)
-              if (result.ok) { accepting = !accepting; paint() }
-              else toggle.title = result.error ?? '保存失败'
-            } catch { toggle.title = '保存失败' }
-            finally { toggle.disabled = false }
-          })
-          row.appendChild(toggle)
-        }
-        const remove = el('button', 'wb-member-remove')
-        remove.type = 'button'
-        remove.textContent = '移除'
-        remove.addEventListener('click', async () => {
-          remove.disabled = true
-          if (!(await memberChange('remove-member', fresh.name, member.id)).ok) remove.disabled = false
-        })
-        row.appendChild(remove)
-        card.appendChild(row)
-        if (member.cliHomeCleared === true) {
-          const notice = el('div', 'wb-hint')
-          notice.textContent = '本机落户已清除旧 home 钉；户口离线后也不会恢复旧钉。'
-          card.appendChild(notice)
-        }
-        if (member.cliHome === null && member.cliHeld !== true && deps.cliHomeOptions !== undefined) {
-          const key = JSON.stringify([fresh.name, member.id])
-          let form = cliHomeForms.get(key)
-          if (form === undefined) {
-            form = createCliHomePicker(() => deps.cliHomeOptions!(fresh.name, member.id), async home => (await memberChange('add-member', fresh.name, member.id, home)).ok)
-            cliHomeForms.set(key, form)
-          }
-          card.appendChild(form)
-        }
-      }
-      const retained = (last?.canvas?.retainedMembers ?? []).filter(r => r.team === fresh.name)
-      for (const slot of retained) {
-        const row = el('div', 'wb-member-row')
-        row.appendChild(el('span', 'wb-member-dot')).textContent = slot.suspended ? '已暂停 · 不参与路由' : '来源未确认 · 窗口关闭'
-        row.appendChild(el('span', 'wb-member-label')).textContent = slot.member
-        if (slot.suspended && deps.regulateSuspended && last?.canvas?.revision !== undefined) {
-          for (const action of ['restore-suspended', 'delete-suspended'] as const) {
-            const button = el('button', 'wb-member-remove'); button.type = 'button'
-            button.textContent = action === 'restore-suspended' ? '显式恢复' : '删除暂停位'
-            const revision = last.canvas.revision
-            button.addEventListener('click', async () => {
-              button.disabled = true
-              const result = await deps.regulateSuspended!(action, fresh.name, slot.member, revision, slot.records)
-              if (!result.ok) { button.disabled = false; button.title = result.error ?? '状态已变，请刷新后重试' }
-            })
-            row.appendChild(button)
-          }
-        }
-        card.appendChild(row)
-      }
-      for (const slot of last?.canvas?.memberSlots ?? []) {
-        if (slot.name !== fresh.name || slot.provenance !== 'unknown' || !deps.confirmMember || last?.canvas?.revision === undefined) continue
-        const badge=el('div','wb-hint');badge.textContent=slot.member+' · 来源未确认'+(slot.compatibilityInference?' · 兼容推断中':'')+(slot.suspended?' · 已暂停':'');card.appendChild(badge)
-        const choices: ProvenanceChoice[]=(last.sessions??[]).filter(s=>s.joined===true).map(s=>({replacement:s.id,label:displayName(s)+' — 本机完整会话'}))
-        for(const remote of last.remote??[])if(remote.team.includes('/') && remote.via)choices.push({replacement:remote.team,label:displayName(remote)+' — '+remote.via,peer:remote.via})
-        const revision=last.canvas.revision
-        const formKey=JSON.stringify([fresh.name,slot.member,revision,slot.ownerKey,choices])
-        let form=provenanceForms.get(formKey)
-        if(!form){form=createMemberProvenancePicker(choices,choice=>deps.confirmMember!(fresh.name,slot.member,choice.replacement,revision,slot.ownerKey,choice.peer));provenanceForms.set(formKey,form)}
-        card.appendChild(form)
-      }
-      // Cache draft and outcome by team; while focused or pending it stays mounted.
-      if (canvasForm?.name !== fresh.name) {
-        const form = el('form', 'wb-member-add')
-        const pick = document.createElement('select')
-        pick.className = 'wb-member-pick'
-        pick.setAttribute('aria-label', '选择成员')
-        const manual = document.createElement('input')
-        manual.type = 'text'
-        manual.className = 'wb-member-manual'
-        manual.placeholder = '或输入远端句柄 zone/id8'
-        manual.setAttribute('aria-label', '远端成员句柄')
-        const submit = el('button', 'wb-member-submit')
-        submit.type = 'submit'
-        submit.textContent = '添加'
-        form.appendChild(pick)
-        form.appendChild(manual)
-        form.appendChild(submit)
-        const note = el('div', 'wb-member-result'); note.setAttribute('role', 'status'); note.setAttribute('aria-live', 'polite')
-        form.appendChild(note)
-        const current = { name: fresh.name, form, pick, manual, busy: false }
-        form.addEventListener('submit', async ev => {
-          ev.preventDefault()
-          if (current.busy || memberAddRequests.get(current.name)?.busy === true) {
-            note.setAttribute('role', 'status'); note.textContent = '该队仍有添加请求在途，请等待原请求结果。'; return
-          }
-          const handle = manual.value.trim()
-          const selected = handle !== '' ? undefined : pick.selectedOptions[0]
-          const id = handle !== '' ? handle : selected?.dataset.member ?? pick.value
-          let requestPeer = selected?.dataset.peer
-          if (id === '') return
-          const latest = last?.canvas?.teams?.find(t => t.name === current.name)
-          if (!latest) { note.setAttribute('role', 'alert'); note.textContent = '添加失败：该队已不在当前目录。'; return }
-          if (handle === '' && selected?.dataset.remoteSource !== undefined) {
-            const matches = (last?.remote ?? []).filter(remote => remoteSourceKey(remote) === selected.dataset.remoteSource)
-            if (matches.length !== 1 || remoteMember(matches[0]!) !== id || remotePeer(matches[0]!.via) !== remotePeer(selected.dataset.peer)) {
-              note.setAttribute('role', 'alert'); note.textContent = '添加失败：所选远端来源已变化或不可核实，请重新选择。'; return
-            }
-            requestPeer = matches[0]!.via // The current linked endpoint's exact spelling belongs on the wire.
-          } else if (handle === '' && !last?.sessions?.some(s => s.id === id && s.joined === true)) {
-            note.setAttribute('role', 'alert'); note.textContent = '添加失败：所选会话已离开目录或不再入网，请重新选择。'; return
-          }
-          const request = { busy: true, message: '正在添加…', failed: false }
-          memberAddRequests.set(current.name, request)
-          current.busy = true; submit.disabled = true; pick.disabled = true; manual.disabled = true
-          note.setAttribute('role', 'status'); note.textContent = '正在添加…'
-          try {
-            const result = await memberChange('add-member', current.name, id, undefined, requestPeer)
-            request.failed = !result.ok
-            request.message = result.ok ? '添加请求已确认，成员列表以主机最新状态为准。' : '添加失败：' + (result.error ?? '主机未确认，请核对权限、成员资格或连接后再重试。')
-            note.setAttribute('role', result.ok ? 'status' : 'alert')
-            note.textContent = request.message
-            if (result.ok) manual.value = ''
-          } finally {
-            request.busy = false
-            current.busy = false; submit.disabled = false; pick.disabled = false; manual.disabled = false
-            syncMemberRequest(current.name)
-          }
-        })
-        // Leave focus transfer alone: a microtask remount here can swallow the native submit click.
-        // The next idle poll refreshes the options and member facts.
-        canvasForm = current
-      }
-      // Refresh the picker's options from the freshest state, preserving the
-      // current choice (sessions/remote rows churn across polls).
-      const pick = canvasForm.pick
-      const keep = pick.value
-      clear(pick)
-      pick.appendChild(new Option('本机会话…', '', true, true))
-      const memberIds = new Set(fresh.members.map(member => member.id))
-      for (const session of last?.sessions ?? []) {
-        if (session.joined !== true || memberIds.has(session.id)) continue
-        pick.appendChild(new Option(`${displayName(session)} — 本机`, session.id))
-      }
-      let remoteLabeled = false
-      const remoteCounts = new Map<string, number>()
-      for (const remote of last?.remote ?? []) { const key = remoteSourceKey(remote); remoteCounts.set(key, (remoteCounts.get(key) ?? 0) + 1) }
-      for (const remote of last?.remote ?? []) {
-        // gh#37: only zone/id8 HANDLES are addable members — a bare zone row
-        // (the peer's own team card, e.g. 'dsh') fails the backend shape
-        // gate and the old picker offered it anyway: the owner clicked 远端,
-        // got refused, and read the feature as broken. Rows without a '/'
-        // are skipped; when the directory carries no handles at all the
-        // hint explains why (unlinked peers serve the minimal card, which
-        // carries no session teams) instead of offering dead options.
-        if (!remote.team.includes('/')) continue
-        if (memberIds.has(remote.team)) continue
-        if (!remoteLabeled) {
-          pick.appendChild(new Option('远端会话队（目录卡片）…', '', true, false))
-          remoteLabeled = true
-        }
-        const member = remoteMember(remote), peer = remotePeer(remote.via), key = remoteSourceKey(remote)
-        const option = new Option(`${displayName(remote)} — ${remote.memberRef ?? remote.team} — ${remote.via ?? '来源未确认'}`, key)
-        option.dataset.member = member ?? remote.memberRef ?? remote.team
-        option.dataset.remoteSource = key
-        if (peer) option.dataset.peer = remote.via
-        option.disabled = member === undefined || (remoteCounts.get(key) ?? 0) !== 1
-        if (option.disabled) option.textContent += '（来源待核实）'
-        pick.appendChild(option)
-      }
-      if (!remoteLabeled) {
-        pick.appendChild(new Option('（暂无可拉入的远端会话队——见下方说明）', '', true, false))
-      }
-      if (keep !== '' && Array.from(pick.options).some(option => option.value === keep)) pick.value = keep
-      syncMemberRequest(fresh.name)
-      controls.appendChild(canvasForm.form)
-      const hint = el('div', 'wb-hint')
-      hint.textContent =
-        '成员由人类明确分配。本机写完整会话；远端必须通过已链接主机的有效名片核实并记录完整公钥来源。最小卡、离线或第三方无法验证时保留待确认，不能手输裸句柄绕过来源校验。来源确认不恢复暂停；默认兼容窗口不自动关闭。'
-      card.appendChild(hint)
-      // Quick dispatch targets the canvas ROUTING team (0.6.9): local tiers
-      // first, then the remote members in order — the seam's own priority.
-      if (deps.dispatchQuick !== undefined) card.appendChild(dispatchCard(fresh.team))
-    }
-    box.appendChild(card)
-    inspector.scrollTop = scroll
+    if (ownerPanelOpen) renderOwnerCard()
+    else if (selection !== undefined) renderTeamCard(selection.row.name)
+    else { shown = undefined; clear(inspectorBody) }
+    // What had the focus has left the card: the keys go on from the card's head, not from the top of the page.
+    if (held && shown !== undefined && !inspectorBody.contains(document.activeElement)) inspectorClose.focus({ preventScroll: true })
   }
 
   // ── Quick dispatch (0.6.9) ──
@@ -1486,19 +1486,19 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
     form.appendChild(submit)
     form.appendChild(note)
     // 0.6.17 chat-UI conventions (deepseek-harness composer): Enter sends,
-    // Shift+Enter is a soft newline, IME composition is never hijacked.
+    // Shift+Enter is a soft newline.
     text.addEventListener('keydown', ev => {
       if (ev.key !== 'Enter' || ev.shiftKey || ev.ctrlKey || ev.altKey || ev.metaKey) return
-      if (ev.isComposing) return
       ev.preventDefault()
       if (!ev.repeat && !submit.disabled) form.requestSubmit() // held down it sends once, also when it is refused
     })
     form.addEventListener('submit', async ev => {
       ev.preventDefault()
       const message = text.value.trim()
-      if (message === '' || submit.disabled) return
+      if (submit.disabled) return
+      if (message === '') { text.focus(); return }
       submit.disabled = true
-      note.textContent = '派发中…'
+      note.textContent = '派发中…'; note.classList.remove('is-error')
       let outcome: { ok: boolean; task_id?: string; reply?: string; error?: string }
       try {
         outcome = await (deps.dispatchQuick?.(target, message) ?? Promise.resolve({ ok: false, error: 'dispatch unavailable' }))
@@ -1515,6 +1515,7 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
       note.textContent = outcome.ok === true
         ? `已派发${outcome.task_id !== undefined ? ` · ${outcome.task_id}` : ''} · 答复会显示在下面`
         : `失败：${outcome.error ?? '未知原因'}`
+      note.classList.toggle('is-error', !outcome.ok)
     })
     return { form, text, note }
   }
@@ -1550,6 +1551,8 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
       openChat({ kind: 'peer', id, title: peer !== undefined ? peer.url : host, sub: host, url: peer?.url })
       return
     }
+    const remote = (last.remote ?? []).find(row => remoteCardId(row.memberRef ?? row.team) === id)
+    if (remote !== undefined) { openChat({ kind: 'remote', team: remote.team, title: displayName(remote), sub: remote.team, row: remote }); return }
     const log = logRows.find(row => row.id === id)
     if (log !== undefined) openChat({ kind: 'log', id, title: `…${id.slice(-12)}`, sub: '档案' })
   }
@@ -1602,8 +1605,10 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
     const pane = dataPanes.find(([k]) => k === 'ledger')![1]
     if (mode === 'canvas') {
       const fromRail = rail.contains(document.activeElement) // on a tab that goes out of sight now
+      const folded = root.classList.contains('is-rail-collapsed')
+      if (folded) collapseRail(false)
       setRailOpen(true)
-      railTabs.select('ledger', { focus: fromRail || isDrawer() })
+      railTabs.select('ledger', { focus: fromRail || folded || isDrawer() })
     }
     Array.from(pane.querySelectorAll<HTMLElement>('.wb-led-group')).find(g => g.dataset.group === group)?.scrollIntoView?.({ block: 'start', behavior: 'smooth' })
   }
@@ -1637,7 +1642,7 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
     for (const [team, { sent }] of dispatchForms) chat.paintSentTo(team, sent)
     renderActivity()
     renderPlan()
-    renderInspector(true)
+    renderInspector()
     if (terminals?.root.parentElement === hostsPane) void terminals.refresh()
     // Mode is availability-derived every poll: canvas face down → data mode,
     // the board deactivates and the panes return to the stage stack.

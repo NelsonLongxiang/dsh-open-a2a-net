@@ -60,6 +60,8 @@ const ownerFace = (path: string): OwnerFace => ({
   },
 })
 
+const ANSWER_WITHIN_S = 20
+
 // gh#40: key-entry affordance — mounts BEFORE the panel when the shell came
 // keyless (remote face) and the control plane answers 401. One input, one
 // submit; the stored key survives until the tab closes.
@@ -88,14 +90,18 @@ if (CONTROL_KEY === '') {
     const err = document.createElement('div')
     err.className = 'nexus-keygate-err'
     err.setAttribute('role', 'alert')
+    const wrong = (text: string): void => { err.textContent = text; input.focus(); input.select() }
+    let asked = false
     const tryKey = (): void => {
       const v = input.value.trim()
-      if (v === '') return
-      void fetch('/__dsh_a2a/owner-settings', { headers: { 'X-API-Key': v } }).then(r => {
-        if (r.status === 401) { err.textContent = '密钥不对，再试一次'; input.focus(); input.select(); return }
+      if (asked) return
+      if (v === '') { wrong('先输入控制密钥'); return }
+      asked = true; submit.textContent = '正在核对…'; err.textContent = ''
+      void fetch('/__dsh_a2a/owner-settings', { headers: { 'X-API-Key': v }, signal: AbortSignal.timeout(ANSWER_WITHIN_S * 1000) }).then(r => {
+        if (!r.ok) { wrong(r.status === 401 ? '密钥不对，再试一次' : `宿主没能核对（HTTP ${String(r.status)}），稍后再试`); return }
         try { window.sessionStorage.setItem('dsh_a2a_key', v) } catch { /* blocked site data: keep in-page */ }
         window.location.reload()
-      })
+      }, () => { wrong('连不上宿主，稍后再试') }).finally(() => { asked = false; submit.textContent = '进入面板' })
     }
     submit.addEventListener('click', tryKey)
     input.addEventListener('input', () => { err.textContent = '' })
@@ -298,7 +304,7 @@ let layoutSeen = false
 /** Fetch the persisted layout; throws on transport failure so the poll can
  * hold the board build instead of silently building on ring seats. */
 async function fetchLayout(): Promise<unknown> {
-  const res = await controlFetch('/__dsh_a2a/canvas-layout', { cache: 'no-store' })
+  const res = await ask('/__dsh_a2a/canvas-layout')
   if (!res.ok) throw new Error(`/__dsh_a2a/canvas-layout ${res.status}`)
   return ((await res.json()) as { layout?: unknown }).layout ?? null
 }
@@ -320,8 +326,10 @@ const bench = createWorkbench({
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ id, action: accepting ? 'on' : 'off' }),
     })
-    const result = await res.json() as { ok?: boolean; error?: string }
-    return { ok: res.ok && result.ok === true, error: result.error }
+    const result = await res.json().catch(() => undefined) as { ok?: boolean; error?: string } | undefined
+    const ok = res.ok && result?.ok === true
+    if (ok) void poll()
+    return { ok, error: result?.error ?? `HTTP ${res.status}` }
   },
   now: () => Date.now(),
   // superagent v4 PR-E: the 团队 tab writes through the owner control face.
@@ -450,10 +458,10 @@ const bench = createWorkbench({
     field.style.cssText = 'position:fixed;opacity:0'
     document.body.append(field)
     field.select()
-    const done = document.execCommand('copy')
-    field.remove()
-    if (at instanceof HTMLElement) at.focus()
-    return done
+    try { return document.execCommand('copy') } catch { return false } finally {
+      field.remove() // it may hold an invite
+      if (at instanceof HTMLElement) at.focus()
+    }
   },
   // 0.6.10: the ↗ jump affordances (0.6.7 L1 broadcast / 0.6.8 L2 deep
   // link) are REMOVED by ruling — 禁止任何跳转，全部使用响应式布局.
@@ -648,16 +656,24 @@ async function pollSuperagent(): Promise<void> {
 
 /** The board's writes that have settled. An answer asked for before the last of them may show a team half made: that write's own poll brings what counts. */
 let settledActions = 0
+/** Polls under way. The clock starts none beside another: on a slow host they would pile up and take the browser's few connections. */
+let polls = 0
+/** The polls in the order they were asked in, and the last one shown: what comes later than a newer one is left out, its layout too. */
+let turns = 0, shownTurn = 0
+/** What a poll reads. It gives up on a host that leaves it without an answer, so that the next one can ask. */
+const ask = (path: string): Promise<Response> => controlFetch(path, { cache: 'no-store', signal: AbortSignal.timeout(ANSWER_WITHIN_S * 1000) })
+const whyNot = (err: unknown): string => (err as Error | undefined)?.name === 'TimeoutError' ? `宿主 ${ANSWER_WITHIN_S} 秒没有回应` : String(err)
 async function poll(): Promise<void> {
-  const asked = settledActions
+  const asked = settledActions, turn = ++turns
+  polls++
   try {
-    const res = await controlFetch('/__dsh_a2a/state', { cache: 'no-store' })
+    const res = await ask('/__dsh_a2a/state')
     if (!res.ok) throw new Error(`/__dsh_a2a/state ${res.status}`)
     const body = (await res.json()) as StateBody
     if (Date.now() - nodePromptCheckedAt >= 15_000) {
       nodePromptCheckedAt = Date.now()
       try {
-        const nodes = await controlFetch('/__dsh_a2a/nodes', { cache: 'no-store' })
+        const nodes = await ask('/__dsh_a2a/nodes')
         if (!nodes.ok) throw new Error(`nodes ${nodes.status}`)
         const view = await nodes.json() as { bindings?: Array<{ session: string; mounted: unknown; effective: { core: boolean; mutable: boolean } | null }> }
         nodePromptMissing = new Set((view.bindings ?? [])
@@ -666,6 +682,8 @@ async function poll(): Promise<void> {
       } catch { nodePromptMissing.clear() } // unavailable is unknown, not confirmed missing
     }
     const shown = { ...body, sessions: (body.sessions ?? []).map(s => ({ ...s, ...(nodePromptMissing.has(s.id) ? { nodePromptMissing: true } : {}) })) }
+    if (turn < shownTurn) return
+    shownTurn = turn
     clearFault()
     // canvasFace first: bench.update reads board.available() to pick the
     // mode, so assigning it afterwards held the very first paint in data
@@ -686,6 +704,7 @@ async function poll(): Promise<void> {
     if (canvasFace) {
       try {
         const layout = await fetchLayout()
+        if (turn < shownTurn) return
         const layoutJson = JSON.stringify(layout ?? null)
         if (layoutJson !== lastLayoutJson) {
           lastLayoutJson = layoutJson
@@ -698,8 +717,9 @@ async function poll(): Promise<void> {
         }
         layoutSeen = true
       } catch (err) {
+        if (turn < shownTurn) return
         if (!layoutSeen) {
-          fault(`canvas layout 获取失败：${String(err)}`)
+          fault(`canvas layout 获取失败：${whyNot(err)}`)
           return
         }
       }
@@ -744,14 +764,14 @@ async function poll(): Promise<void> {
     planning.reconcile({ sessions: allSessions, teams, peerCount: peers.length, peers, inFlight, remoteTeams, peerOrg })
     mountScopeHints().update(parseScopeHints(body.scopeHints))
   } catch (err) {
-    fault(`state 轮询失败：${String(err)}`)
-  }
+    if (turn > shownTurn) fault(`state 轮询失败：${whyNot(err)}`)
+  } finally { polls-- }
 }
 
 window.addEventListener('beforeunload', () => bench.dispose(), { once: true })
 void poll()
 window.setInterval(() => {
-  if (!document.hidden) void poll()
+  if (!document.hidden && polls === 0) void poll()
 }, 3000)
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) void poll()

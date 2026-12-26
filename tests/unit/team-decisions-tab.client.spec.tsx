@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 /** The right bar's decisions view (docs/design/superagent-decision-cards.md). */
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { DecisionList, STAGE_REUSE_MS, canApprove, inputMet, inputOf, type DecisionRow } from '../../src/client/TeamDecisionsTab.tsx'
 import { en } from '../../src/client/locales.ts'
 
@@ -85,6 +85,28 @@ describe('the decisions view', () => {
     fireEvent.change(screen.getByRole('textbox'), { target: { value: '改成周五' } })
     fireEvent.click(screen.getByRole('button', { name: en['team.confirmChoice'] }))
     await waitFor(() => { expect(posts(f)).toEqual([{ id: 'd-1', teamId: 'aaaaaaaa', how: 'choose', note: '改成周五' }]) })
+  })
+  it('two teams\' cards with one id: each has its own options, named by its question; choosing on one leaves the other', async () => {
+    serve([card({ teamId: 'team-a', question: '问题甲' }), card({ teamId: 'team-b', question: '问题乙' })])
+    render(<DecisionList t={t} />)
+    await screen.findByText('问题甲')
+    const pick = (question: string) => within(screen.getByRole('radiogroup', { name: question })).getByRole('radio', { name: /不升/ }) as HTMLInputElement
+    fireEvent.click(pick('问题甲')); fireEvent.click(pick('问题乙'))
+    expect([pick('问题甲').checked, pick('问题乙').checked]).toEqual([true, true])
+  })
+  it('Ctrl+Enter and ⌘+Enter in the note confirm what the button confirms, once for one press, also when it is refused', async () => {
+    const f = serve([card()], () => ({ status: 200, body: { ok: false, error: '宿主正忙' } }))
+    render(<DecisionList t={t} />)
+    await screen.findByText('要不要升级？')
+    const note = screen.getByRole('textbox') as HTMLInputElement, press = (more: object) => fireEvent.keyDown(note, { key: 'Enter', ctrlKey: true, ...more })
+    press({}); expect(posts(f)).toEqual([]) // nothing chosen, nothing written
+    note.focus(); fireEvent.change(note, { target: { value: '周五' } })
+    press({ ctrlKey: false }); press({ isComposing: true }); press({ key: 'a' }); expect(posts(f)).toEqual([])
+    press({}); expect([posts(f).length, note.readOnly, document.activeElement === note]).toEqual([1, true, true])
+    await waitFor(() => { expect(screen.getByRole('status').textContent).toContain('宿主正忙') })
+    press({ repeat: true }); await act(async () => {}); expect(posts(f)).toHaveLength(1)
+    press({ ctrlKey: false, metaKey: true }); expect(posts(f)).toEqual([{ id: 'd-1', how: 'choose', note: '周五' }, { id: 'd-1', how: 'choose', note: '周五' }])
+    await waitFor(() => { expect([note.readOnly, note.value]).toEqual([false, '周五']) })
   })
   it('shows why a decision was refused, and keeps the card', async () => {
     serve([card()], () => ({ status: 403, body: { ok: false, error: '需要登录' } }))

@@ -147,8 +147,8 @@ describe('#838 S2e-2: host-pairings panel wired into workbench 主机 tab', () =
       now: () => NOW,
       abandon: async () => true,
       canvasOp: async () => true,
-      copy: async () => true,
-      hostPairings: { read, act, copy: async text => { copied.push(text) }, now: () => NOW },
+      copy: async text => { copied.push(text); return copied.length === 1 },
+      hostPairings: { read, act, now: () => NOW },
     })
     v.update(BASE_STATE)
     await v.refreshHostPairings()
@@ -176,6 +176,10 @@ describe('#838 S2e-2: host-pairings panel wired into workbench 主机 tab', () =
       expires: NOW + 900_000,
     })
     expect(v.root.innerHTML).not.toContain(inviteNonce)
+    const status = panel.querySelector('.wb-sa-status')!
+    expect([status.getAttribute('role'), status.textContent]).toEqual(['status', '已复制整段一次性邀请，请发给对端用来提出配对。'])
+    copyBtn.click() // the browser refuses this one
+    await vi.waitFor(() => expect([status.getAttribute('role'), status.textContent]).toEqual(['alert', '没有复制成：浏览器不允许写剪贴板']))
     v.dispose()
   })
 

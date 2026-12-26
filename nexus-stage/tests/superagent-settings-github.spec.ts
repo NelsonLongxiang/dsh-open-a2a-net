@@ -10,6 +10,26 @@ const mount = (s: Record<string, unknown>, sync?: () => void) => {
   return { fields, root, q: <T extends Element>(label: string) => root.querySelector(`[aria-label="${label}"]`) as T }
 }
 
+describe('the settings of the team', () => {
+  it('every box has its name in sight, one of several lines over it', () => {
+    const { root } = mount({ ...base, members: ['a'], observers: ['b'] })
+    const boxes = [...root.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>('input, select, textarea')]
+    expect(boxes.length).toBeGreaterThan(20)
+    // Its label says it (what stands in the box itself does not count), or it is the only box under the title of its section.
+    const named = (box: Element): boolean => { const label = box.closest('label')?.cloneNode(true) as Element | undefined; label?.querySelectorAll('input, select, textarea').forEach(part => { part.remove() }); return Boolean(label?.textContent?.trim()) }
+    const bare = boxes.filter(box => !named(box) && box.closest('.wb-sa-section')!.querySelectorAll('input, select, textarea').length !== 1)
+    expect(bare.map(box => box.getAttribute('aria-label'))).toEqual([])
+    const lines = boxes.filter(box => box instanceof HTMLTextAreaElement && box.closest('label') !== null)
+    expect(lines.length).toBeGreaterThan(3)
+    expect(lines.every(box => box.closest('label')!.className === 'wb-sa-stack')).toBe(true)
+  })
+  it('a rule that is added is written at once', () => {
+    const { root } = mount(base)
+    ;[...root.querySelectorAll('button')].find(b => b.textContent === '添加规则')!.click()
+    expect(document.activeElement).toBe(root.querySelector('[aria-label="规则名称"]'))
+  })
+})
+
 describe('the GitHub section', () => {
   it('sends nothing of GitHub when it is untouched, so a save needs no owner login', () => {
     const { fields } = mount(base)

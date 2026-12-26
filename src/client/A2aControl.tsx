@@ -13,6 +13,7 @@ import clsx from 'clsx'
 import { Button, IconGlobeOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import css from './A2aControl.module.css'
+import { usePoll } from './use-poll.ts'
 
 /** One session as the host's state route reports it (jump-target lookup only). */
 export interface A2aSessionRow {
@@ -137,9 +138,7 @@ function FeedRow({ dir, team, peer, ts, ok, target, openSession, t }: {
 export function A2aControl({ wide, t, openSession }: A2aControlProps) {
   const [open, setOpen] = useState(false)
   const [state, setState] = useState<A2aState>({ sessions: [], activity: [], inFlight: [], tasks: [] })
-  const [seenActivity, setSeenActivity] = useState(0)
-  const stopped = useRef(false)
-  useEffect(() => () => { stopped.current = true }, [])
+  const [seen, setSeen] = useState(0)
   const wrap = useRef<HTMLDivElement>(null)
   // The popover anchors to the trigger's viewport rect: the sidebar column
   // clips its descendants (the collapse slide), so an in-column absolute
@@ -156,41 +155,23 @@ export function A2aControl({ wide, t, openSession }: A2aControlProps) {
       bottom: Math.max(8, window.innerHeight - rect.top + 8),
     })
   }, [])
-  // The unread badge counts inbound activity entries that arrived while the
-  // panel was closed; opening the panel clears it.
-  const unread = Math.max(0, state.activity.filter(entry => entry.dir === 'in').length - seenActivity)
+  // The unread badge counts inbound activity newer than what the open panel showed last. The host keeps the last 20 lines, so
+  // their number says nothing.
+  const newest = Math.max(0, ...state.activity.map(entry => entry.ts))
+  useEffect(() => { if (open) setSeen(newest) }, [open, newest])
+  const unread = open ? 0 : state.activity.filter(entry => entry.dir === 'in' && entry.ts > seen).length
   const toggleOpen = (): void => {
     if (open) { setOpen(false); return }
     updateAnchor()
-    setSeenActivity(state.activity.filter(entry => entry.dir === 'in').length)
     setOpen(true)
   }
 
-  const refresh = useCallback((): void => {
-    void fetchState().then((next) => {
-      if (!stopped.current && next !== undefined) setState(next)
-    }).catch(() => {})
-  }, [])
+  // Every 2 s while the panel is open, so that the feed follows turns; every 10 s while it is closed, for the unread badge.
+  usePoll(fetchState, useCallback((next) => { if (next !== undefined) setState(next) }, []), open ? 2_000 : 10_000)
 
   useEffect(() => {
-    if (open) refresh()
-  }, [open, refresh])
-
-  useEffect(() => {
-    // The unread badge lives on the closed trigger, so the state must move
-    // even while the panel is closed — a slow poll keeps it fresh; the open
-    // panel's faster poll below takes over while visible.
-    const slow = setInterval(refresh, 10_000)
-    refresh()
-    return () => { clearInterval(slow) }
-  }, [refresh])
-
-  useEffect(() => {
-    if (!open) return
-    // While the feed is open, it polls so the ring visibly follows turns.
-    const poll = setInterval(refresh, 2_000)
-    return () => { clearInterval(poll) }
-  }, [open, refresh])
+    if (open) updateAnchor()
+  }, [open, wide, updateAnchor])
 
   useEffect(() => {
     if (!open) return

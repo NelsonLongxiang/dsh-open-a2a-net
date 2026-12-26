@@ -141,6 +141,7 @@ describe('the 主机 page', () => {
         },
       })),
       act: vi.fn(async () => ({ status: 200, body: { ok: true } })),
+      copy: async () => true,
     })
     document.body.appendChild(panel.root)
     mounted.push(() => panel.root.remove())
@@ -148,7 +149,6 @@ describe('the 主机 page', () => {
 
     const status = panel.root.querySelector<HTMLElement>('.wb-sa-status')!
     expect(status.getAttribute('role')).toBe('status')
-    expect(status.getAttribute('aria-live')).toBe('polite')
 
     const inviteInput = panel.root.querySelector<HTMLInputElement>('.wb-host-pair-invite-input')!
     expect(inviteInput.getAttribute('aria-label')).toBe('对端一次性邀请')
@@ -156,6 +156,9 @@ describe('the 主机 page', () => {
 
     inviteInput.value = 'not-json'
     inviteInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
-    expect(status.textContent).toContain('读不出对端邀请')
+    expect([status.getAttribute('role'), status.textContent]).toEqual(['alert', '读不出对端邀请：请粘贴对端属主给的整段一次性邀请（未过期）'])
+    inviteInput.value = JSON.stringify({ v: 1, nonce: 'n'.repeat(43), fingerprint: 'b'.repeat(64), addresses: ['http://10.0.0.2:13080'], expires: Date.now() + 600_000 })
+    inviteInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+    expect([status.getAttribute('role'), status.textContent]).toEqual(['status', '已读取对端邀请（邀请码只留在内存里），选直连或经中继后提出'])
   })
 })

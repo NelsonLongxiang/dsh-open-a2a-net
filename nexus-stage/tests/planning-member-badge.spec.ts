@@ -18,12 +18,13 @@ function board(link: 'linked' | 'stranger' | undefined, verified?: boolean) {
     remoteTeams: [{ team: 'dsh/aaaa1111', name: '采购员', via: VIA }],
   })
   const chip = (prefix: string): HTMLElement => v.root.querySelector<HTMLElement>(`.p-node[data-id^="${prefix}"] .prio`)!
-  return { host: chip('peer-'), member: chip('member-') }
+  return { host: chip('peer-'), member: chip('member-'), first: chip('a') }
 }
 
 describe('remote member card chip', () => {
   it('reads 成员 with the host link tick and color; the host card keeps its link badge', () => {
-    const { host, member } = board('linked', true)
+    const { host, member, first } = board('linked', true)
+    expect([first.textContent, first.title]).toEqual(['P0', '在队里排第 1，活先给排在前面的'])
     expect(host.textContent).toBe('linked✓')
     expect(member.textContent).toBe('成员✓')
     expect(member.classList.contains('lnk-linked')).toBe(true)

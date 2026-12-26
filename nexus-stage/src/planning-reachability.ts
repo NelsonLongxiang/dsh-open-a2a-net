@@ -1,5 +1,6 @@
 /** Project the peer's last missed card read onto existing remote cards and frames. */
 import { peerHostOf, type RemoteTeamRow } from './federation'
+import { remoteCardId } from './planning-member-handles'
 
 export const UNREACHABLE_HINT = '对端未应答（显示的是最后已知状态）'
 
@@ -11,7 +12,7 @@ export function unreachableRefs(input: {
   for (const row of input.remoteTeams ?? []) if (row.unreachable === true && row.via) hosts.add(peerHostOf(row.via))
   for (const row of input.peerOrg ?? []) if (row.unreachable === true) hosts.add(peerHostOf(row.url))
   const members = new Set<string>()
-  for (const row of input.remoteTeams ?? []) if (row.via && hosts.has(peerHostOf(row.via))) members.add(`member-${row.team.replace(/[^a-z0-9-]/gi, '-')}`)
+  for (const row of input.remoteTeams ?? []) if (row.via && hosts.has(peerHostOf(row.via))) members.add(remoteCardId(row.memberRef ?? row.team))
   return { hosts, members }
 }
 

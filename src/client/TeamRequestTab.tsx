@@ -12,6 +12,7 @@ import { TeamHealthBanner } from './TeamHealthBanner.tsx'
 import { DecisionList } from './TeamDecisionsTab.tsx'
 import { StructuredConsentList } from './StructuredConsentList.tsx'
 import { AttachedFiles, stageFiles, useAttachedFiles } from './team-files.tsx'
+import { usePoll } from './use-poll.ts'
 
 export { FILES_MAX, FILE_BYTES_MAX } from './team-files.tsx'
 
@@ -20,7 +21,7 @@ export type TeamRequestTabProps = PropsLocale<'a2aNet'> & { /** The session the 
 /** A team this view can send to. */
 export interface RequestTeam { /** '' is the instance's primary team. */ readonly id: string; readonly name: string; /** Its canvas address: files are granted to it. */ readonly address: string; /** On another instance, named here. */ readonly host?: string }
 
-export type LoadedTeams = { readonly state: 'ready'; readonly teams: readonly RequestTeam[] } | { readonly state: 'denied' | 'failed' }
+export type LoadedTeams = { readonly state: 'ready'; readonly teams: readonly RequestTeam[]; readonly sent: readonly SentRequest[] } | { readonly state: 'denied' | 'failed' }
 
 const TEAM_ROUTE = '/__dsh_a2a/superagent'
 const REQUEST_MAX = 20_000
@@ -28,19 +29,19 @@ const REQUEST_WARN_AT = 16_000
 const REQUEST_NEAR_LIMIT = 19_000
 
 /**
- * This instance's teams that can take a request: bound to a canvas, with a router, and listening on the workbench Source.
- * @returns the teams, or why they could not be read.
+ * This instance's teams that can take a request (bound to a canvas, with a router, and listening on the workbench Source), and
+ * what the session's tab sent to other instances.
+ * @returns both, or why they could not be read.
  */
-export async function loadTeams(): Promise<LoadedTeams> {
+export async function loadTeams(session = ''): Promise<LoadedTeams> {
   try {
-    const response = await fetch(`${TEAM_ROUTE}/teams`, { cache: 'no-store' })
+    const response = await fetch(`${TEAM_ROUTE}/teams${session === '' ? '' : `?session=${encodeURIComponent(session)}`}`, { cache: 'no-store' })
     if (response.status === 401 || response.status === 403) return { state: 'denied' }
     if (!response.ok) return { state: 'failed' }
-    const { teams } = await response.json() as { teams?: Array<{ id: string; canvas?: string; address?: string; open?: boolean; remote?: boolean; host?: string }> }
-    return { state: 'ready', teams: (teams ?? []).flatMap(row => row.open === true && row.canvas !== undefined && row.address !== undefined ? [{ id: row.id, name: row.canvas, address: row.address, ...(row.remote === true ? { host: row.host ?? '' } : {}) }] : []) }
+    const { teams, sent } = await response.json() as { teams?: Array<{ id: string; canvas?: string; address?: string; open?: boolean; remote?: boolean; host?: string }>; sent?: SentRequest[] }
+    return { state: 'ready', sent: sent ?? [], teams: (teams ?? []).flatMap(row => row.open === true && row.canvas !== undefined && row.address !== undefined ? [{ id: row.id, name: row.canvas, address: row.address, ...(row.remote === true ? { host: row.host ?? '' } : {}) }] : []) }
   } catch { return { state: 'failed' } }
 }
-
 
 /** One request, as the team page sends it; undefined when it was taken, otherwise why not. */
 async function sendRequest(team: string, text: string): Promise<string | undefined> {
@@ -61,17 +62,6 @@ export interface SentRequest {
   readonly at: string
   readonly ended?: boolean
   readonly returns: ReadonlyArray<{ readonly at: string; readonly disposition: string; readonly outcome?: string; readonly summary: string; readonly question?: string; readonly settled: boolean }>
-}
-
-/** The requests this session's tab sent to other instances; empty when there is no session or they cannot be read. */
-export async function loadSent(sessionId: string | undefined): Promise<readonly SentRequest[]> {
-  if (sessionId === undefined || sessionId === '') return []
-  try {
-    const response = await fetch(`${TEAM_ROUTE}/teams?session=${encodeURIComponent(sessionId)}`, { cache: 'no-store' })
-    if (!response.ok) return []
-    const { sent } = await response.json() as { sent?: SentRequest[] }
-    return Array.isArray(sent) ? sent : []
-  } catch { return [] }
 }
 
 /** The team part of an address: `zone/canvas/<name>@fp8` reads as `<name>`. */
@@ -121,28 +111,22 @@ async function sendRemote(address: string, session: string | undefined, text: st
  */
 export function TeamRequestTab({ t, sessionId }: TeamRequestTabProps) {
   const [loaded, setLoaded] = useState<LoadedTeams | undefined>(undefined)
-  const [team, setTeam] = useState('')
+  const [picked, setPicked] = useState<RequestTeam | undefined>(undefined)
   const [text, setText] = useState('')
   const [busy, setBusy] = useState(false)
   const [note, setNote] = useState<Note | undefined>(undefined)
   const { files, setFiles, addFiles, dragging, dropProps } = useAttachedFiles(t, (text) => { setNote({ tone: 'error', text }) })
 
-  useEffect(() => {
-    let live = true
-    void loadTeams().then((result) => { if (live) setLoaded(result) })
-    return () => { live = false }
-  }, [])
-  // The tab's own sends to other instances and their receipts, read again every 15s while the tab is open.
-  const [sent, setSent] = useState<readonly SentRequest[]>([])
-  const refreshSent = useCallback(() => { void loadSent(sessionId).then(setSent) }, [sessionId])
-  useEffect(() => {
-    refreshSent()
-    const timer = setInterval(refreshSent, 15_000)
-    return () => { clearInterval(timer) }
-  }, [refreshSent])
+  // Read again every 15s while the tab is open. One that fails leaves what is shown; another session's is not shown for this one.
+  useEffect(() => { setLoaded(undefined) }, [sessionId])
+  const again = usePoll(useCallback(() => loadTeams(sessionId), [sessionId]), useCallback((next: LoadedTeams) => {
+    setLoaded(was => next.state === 'failed' && was?.state === 'ready' ? was : next)
+  }, []), 15_000)
 
-  const teams = loaded?.state === 'ready' ? loaded.teams : []
-  const chosen = teams.find(row => row.id === team) ?? teams[0]
+  const { teams, sent } = loaded?.state === 'ready' ? loaded : { teams: [], sent: [] }
+  // The list is read again while someone writes: what is written stays for the team it was written to, also when that one went.
+  const chosen = teams.find(row => row.id === picked?.id) ?? (text !== '' || files.length > 0 ? picked : undefined) ?? teams[0]
+  useEffect(() => { setPicked(chosen) }, [chosen])
   const canSend = chosen !== undefined && (text.trim() !== '' || files.length > 0) && !busy
 
   const send = useCallback(async () => {
@@ -159,7 +143,7 @@ export function TeamRequestTab({ t, sessionId }: TeamRequestTabProps) {
       setText('')
       setFiles([])
       setNote({ tone: 'ok', text: t('team.sentRemote', { team: chosen.name, sender: out.sender }) })
-      refreshSent()
+      again()
       return
     }
     const refused = await sendRequest(chosen.id, message)
@@ -168,11 +152,10 @@ export function TeamRequestTab({ t, sessionId }: TeamRequestTabProps) {
     setText('')
     setFiles([])
     setNote({ tone: 'ok', text: t('team.sent', { team: chosen.name }) })
-  }, [canSend, chosen, files, refreshSent, sessionId, t, text])
-
+  }, [again, canSend, chosen, files, sessionId, t, text])
 
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>): void => {
-    if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) { event.preventDefault(); if (!event.repeat) void send() }
+    if (event.key === 'Enter' && (event.metaKey || event.ctrlKey) && !event.nativeEvent.isComposing) { event.preventDefault(); if (!event.repeat) void send() }
   }
 
   // The decisions are not gated on the request box (feedback 2026-11-12): a team list that cannot be read, or has no team to
@@ -190,8 +173,8 @@ export function TeamRequestTab({ t, sessionId }: TeamRequestTabProps) {
           <span className={styles.label}>{t('team.pick')}</span>
           {chosen.host !== undefined && <span className={styles.remoteBadge}>{t('team.remoteBadge')}</span>}
         </span>
-        <select className={styles.input} value={chosen.id} onChange={(event) => { setTeam(event.target.value) }}>
-          {teams.map(row => <option key={row.id} value={row.id}>{row.host !== undefined ? `${row.name}（${row.host}）` : row.name}</option>)}
+        <select className={styles.input} value={chosen.id} disabled={busy} onChange={(event) => { setPicked(teams.find(row => row.id === event.target.value)) }}>
+          {(teams.some(row => row.id === chosen.id) ? teams : [...teams, chosen]).map(row => <option key={row.id} value={row.id}>{row.host !== undefined ? `${row.name}（${row.host}）` : row.name}</option>)}
         </select>
         {chosen.host !== undefined && <span className={styles.hint}>{t('team.remoteHint')}</span>}
       </label>
@@ -204,9 +187,9 @@ export function TeamRequestTab({ t, sessionId }: TeamRequestTabProps) {
             </span>
           )}
         </span>
-        <textarea className={`${styles.input} ${styles.text}`} value={text} maxLength={REQUEST_MAX} placeholder={t('team.placeholder')} onChange={(event) => { setText(event.target.value) }} onKeyDown={onKeyDown} />
+        <textarea className={`${styles.input} ${styles.text}`} value={text} readOnly={busy} maxLength={REQUEST_MAX} placeholder={t('team.placeholder')} onChange={(event) => { setText(event.target.value) }} onKeyDown={onKeyDown} />
       </label>
-      <AttachedFiles t={t} files={files} setFiles={setFiles} addFiles={addFiles} />
+      <AttachedFiles t={t} files={files} setFiles={setFiles} addFiles={addFiles} disabled={busy} />
       <div className={styles.actions}>
         <button type="button" className={styles.send} disabled={!canSend} onClick={() => { void send() }}>{busy ? t('team.sending') : t('team.send')}</button>
         <a className={styles.link} href="/__dsh_a2a_nexus/" target="_blank" rel="noreferrer">{t('team.open')}</a>

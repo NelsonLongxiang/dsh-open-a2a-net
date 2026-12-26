@@ -2,9 +2,10 @@
  * What keeps a team from working, shown at the top of both right-bar views (docs/design/superagent-reliability.md, R6), so a
  * problem is seen from the conversation without opening the team page. Records are data: text nodes only.
  */
-import { useEffect, useState } from 'react'
+import { useCallback, useState } from 'react'
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
 import styles from './TeamRequestTab.module.css'
+import { usePoll } from './use-poll.ts'
 
 export interface HealthRow { readonly code: string; readonly team: string; readonly session?: string; readonly name?: string; readonly title?: string; readonly ticketId?: string; readonly minutes?: number; readonly detail?: string; readonly reason?: string; readonly repo?: string; readonly count?: number; readonly archiveAt?: string }
 
@@ -85,22 +86,14 @@ export function healthLine(row: HealthRow, t: PropsLocale<'a2aNet'>['t']): strin
   return team + row.code
 }
 
+async function readHealth(): Promise<readonly HealthRow[] | undefined> {
+  const response = await fetch('/__dsh_a2a/superagent/decisions', { cache: 'no-store' })
+  return response.ok ? (await response.json() as { health?: HealthRow[] }).health ?? [] : undefined
+}
+
 export function TeamHealthBanner({ t }: PropsLocale<'a2aNet'>) {
   const [rows, setRows] = useState<readonly HealthRow[]>([])
-  useEffect(() => {
-    let live = true
-    const load = async (): Promise<void> => {
-      try {
-        const response = await fetch('/__dsh_a2a/superagent/decisions', { cache: 'no-store' })
-        if (!response.ok) return
-        const out = await response.json() as { health?: HealthRow[] }
-        if (live) setRows(out.health ?? [])
-      } catch { /* the next poll tries again */ }
-    }
-    void load()
-    const timer = setInterval(() => { void load() }, POLL_MS)
-    return () => { live = false; clearInterval(timer) }
-  }, [])
+  usePoll(readHealth, useCallback((read) => { if (read !== undefined) setRows(read) }, []), POLL_MS)
   if (rows.length === 0) return null
   return (
     <div role="alert" className={styles.health}>

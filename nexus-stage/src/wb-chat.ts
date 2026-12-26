@@ -204,7 +204,7 @@ export function createChatDrawer(deps: ChatDrawerDeps): ChatDrawer {
   // Escape from another surface's text field or the planning board's own
   // deselect gesture.
   document.addEventListener('keydown', ev => {
-    if (ev.key !== 'Escape' || ev.defaultPrevented || ev.isComposing || !root.isConnected || !root.classList.contains('is-open')) return
+    if (ev.key !== 'Escape' || ev.defaultPrevented || !root.isConnected || !root.classList.contains('is-open')) return
     const t = ev.target
     if (!(t instanceof HTMLElement)) return
     if (!root.contains(t)) {
@@ -239,7 +239,8 @@ export function createChatDrawer(deps: ChatDrawerDeps): ChatDrawer {
     const row = t.kind === 'session' ? last?.sessions?.find(s => s.id === t.id) : undefined
     dot.title = t.kind === 'peer' ? '对端主机' : t.kind === 'log' ? '只读日志' : t.kind === 'remote' ? (isClient(t.team) ? '命令行客户端' : '远端会话') : row !== undefined && asleep(row) ? sleepLine(row) : t.live === false ? '冷会话' : '在线'
     title.textContent = t.kind === 'peer' && t.picked !== undefined ? `…${t.picked.slice(-12)}` : t.title
-    sub.textContent = t.kind === 'peer' && t.picked !== undefined ? t.title : t.sub
+    title.title = t.kind === 'peer' && t.picked !== undefined ? t.picked : t.title
+    sub.textContent = sub.title = t.kind === 'peer' && t.picked !== undefined ? t.title : t.sub
     back.hidden = !(t.kind === 'peer' && t.picked !== undefined)
   }
 
@@ -628,11 +629,9 @@ export function createChatDrawer(deps: ChatDrawerDeps): ChatDrawer {
     form.append(row, note)
     const c: Composer = { team, form, text, note, submit }
     text.addEventListener('input', () => { grow(text); hint(c) })
-    // 0.6.17 chat-UI conventions: Enter sends, Shift+Enter is a soft newline,
-    // IME composition is never hijacked.
+    // 0.6.17 chat-UI conventions: Enter sends, Shift+Enter is a soft newline.
     text.addEventListener('keydown', ev => {
       if (ev.key !== 'Enter' || ev.shiftKey || ev.ctrlKey || ev.altKey || ev.metaKey) return
-      if (ev.isComposing) return
       ev.preventDefault()
       if (!ev.repeat) form.requestSubmit() // held down it sends once, also when it is refused
     })
@@ -691,6 +690,7 @@ export function createChatDrawer(deps: ChatDrawerDeps): ChatDrawer {
       }
       return
     }
+    if (focusPending) thread.focus({ preventScroll: true })
     focusPending = false
     const ro = el('div', 'wb-chat-readonly')
     ro.textContent = t.kind === 'log' ? '只读日志：此会话不在网络目录，不能从这里派发。'

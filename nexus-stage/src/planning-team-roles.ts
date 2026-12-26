@@ -8,6 +8,7 @@
  * @module nexus-stage/planning-team-roles
  */
 import type { SaState } from './wb-superagent'
+import { remoteCardId } from './planning-member-handles'
 
 /** Lightweight member entry from `GET /__dsh_a2a/superagent/members` (#1031). */
 export interface SaMemberRow {
@@ -44,9 +45,6 @@ export interface TeamRoles {
   /** Each member's role and rules, by planning card id, for its tooltip. */
   readonly tips: ReadonlyMap<string, string>
 }
-
-/** The planning card id of a remote member ref (see planning-member-handles). */
-const remoteCardId = (ref: string): string => `member-${ref.replace(/[^a-z0-9-]/gi, '-')}`
 
 /** What a member's tooltip adds: its role and enabled rules. */
 const profileTip = (profile: { readonly role?: string; readonly rules: ReadonlyArray<{ readonly name: string; readonly text: string; readonly enabled: boolean }> } | undefined): string =>

@@ -114,6 +114,23 @@ describe('StructuredConsentList grouped one-by-one approval (#852 D-1)', () => {
   }
   const groupButton = (n: number): HTMLElement => screen.getByRole('button', { name: `Approve these ${String(n)} one by one…` })
 
+  it('Escape leaves the question whether to approve them all; once they are being approved it does not', async () => {
+    await propose('One'); await propose('Two')
+    render(<StructuredConsentList t={t} />)
+    fireEvent.click(await waitFor(() => groupButton(2)))
+    vi.mocked(fetch).mockRejectedValueOnce(new Error('offline'))
+    await act(async () => { document.dispatchEvent(new Event('visibilitychange')) }) // a read that fails leaves them
+    fireEvent.keyDown(screen.getByRole('group'), { key: 'Enter' })
+    expect(fireEvent.keyDown(screen.getByRole('group'), { key: 'Escape' })).toBe(false) // taken here: nothing else shuts on it
+    expect(screen.queryByRole('group')).toBeNull()
+    fireEvent.click(groupButton(2))
+    fireEvent.click(screen.getByRole('button', { name: 'Approve these 2' }))
+    fireEvent.keyDown(screen.getByRole('group'), { key: 'Escape' })
+    expect(screen.getByRole('group')).toBeTruthy()
+    await waitFor(() => { expect(screen.getByRole('status').textContent).toBe('2 approved in this group, 0 not') })
+    expect(vi.mocked(fetch).mock.calls.filter(([, init]) => init?.method !== 'POST').every(([, init]) => init?.cache === 'no-store')).toBe(true)
+  })
+
   it('one session with three proposals: listing first posts nothing, then each is approved with its own hash and files exactly once', async () => {
     const a = await propose('First'); const b = await propose('Second'); const c = await propose('Third')
     watchPosts()

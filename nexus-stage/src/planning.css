@@ -232,6 +232,7 @@
 }
 @media (pointer:coarse){
   #dsh-plan .p-toolbar button{min-height:36px; min-width:36px}
+  #dsh-plan .p-menu [role=menuitem], #dsh-plan .p-dialog-row button, #dsh-plan .p-listbtn{min-height:36px}
 }
 
 /* ── reduced motion: zero animation, state carried by text (hard baseline) ── */
@@ -285,9 +286,9 @@
 #dsh-plan .p-menu [role=menuitem]:focus-visible{outline:2px solid var(--accent); outline-offset:1px}
 #dsh-plan .p-menu [role=menuitem][aria-disabled=true]{color:var(--ink-muted); cursor:not-allowed}
 
-#dsh-plan .p-dialog{position:absolute; inset:0; z-index:21; display:grid; place-items:center;
+#dsh-plan .p-dialog{position:absolute; inset:0; z-index:21; display:grid; grid-template-columns:minmax(0,1fr); place-items:center;
   background:var(--scrim)}
-#dsh-plan .p-dialog-panel{min-width:300px; padding:14px 16px; display:grid; gap:10px;
+#dsh-plan .p-dialog-panel{min-width:300px; max-width:100%; padding:14px 16px; display:grid; grid-template-columns:minmax(0,1fr); gap:10px;
   background:var(--uupm-bg-2); border:1px solid var(--card-line); border-radius:10px}
 #dsh-plan .p-dialog-title{font-weight:600; font-size:12.5px; color:var(--ink)}
 #dsh-plan .p-dialog-input{font:inherit; color:var(--ink); background:var(--uupm-bg-0);
@@ -295,15 +296,16 @@
 #dsh-plan .p-dialog-input:hover{border-color:color-mix(in srgb,var(--uupm-ink-1) 55%,transparent)}
 #dsh-plan .p-dialog-input:focus-visible{outline:2px solid var(--accent); outline-offset:1px; border-color:var(--accent)}
 #dsh-plan .p-dialog-err{min-height:1.2em; font-size:11px; color:var(--uupm-error)}
-#dsh-plan .p-dialog-list{width:min(400px,80vw); max-height:min(320px,44vh); overflow:auto; padding:4px;
+#dsh-plan .p-dialog-list{width:min(400px,80vw); max-width:100%; max-height:min(320px,44vh); overflow:auto; padding:4px;
   border:1px solid var(--card-line); border-radius:6px}
 #dsh-plan .p-dialog-list .p-noderow{cursor:pointer}
 #dsh-plan .p-dialog-hint{font-size:11px; color:var(--ink-muted); max-width:400px}
 #dsh-plan .p-dialog-row{display:flex; gap:8px; justify-content:flex-end}
 #dsh-plan .p-dialog-row button{background:transparent; color:var(--ink); border:1px solid var(--card-line);
   border-radius:6px; padding:5px 12px; font:inherit; cursor:pointer}
-#dsh-plan .p-dialog-row button:hover{border-color:var(--accent)}
-#dsh-plan .p-dialog-row button:active{background:var(--uupm-wash-15)}
+#dsh-plan .p-dialog-row button:hover:not(:disabled){border-color:var(--accent)}
+#dsh-plan .p-dialog-row button:active:not(:disabled){background:var(--uupm-wash-15)}
+#dsh-plan .p-dialog-row button:disabled{opacity:.45; cursor:default}
 #dsh-plan .p-dialog-row button:focus-visible{outline:2px solid var(--accent); outline-offset:1px}
 
 #dsh-plan .p-notice-stack{position:absolute; bottom:52px; left:50%; transform:translateX(-50%); z-index:5;

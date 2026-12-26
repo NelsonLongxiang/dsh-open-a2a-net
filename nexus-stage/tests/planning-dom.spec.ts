@@ -86,6 +86,29 @@ describe('planning view DOM', () => {
     expect(onNodePick).toHaveBeenCalledTimes(1)
   })
 
+  it('Enter on a node does what a click does: it is the one selected, and its conversation opens; Space only picks', () => {
+    const { v, onNodePick } = view()
+    v.reconcile({ sessions, teams, peerCount: 0 })
+    const node = (id: string) => v.root.querySelector<HTMLElement>(`.p-node[data-id="${id}"]`)!
+    const press = (id: string, key: string) => node(id).dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }))
+    press('s2', ' '); expect(onNodePick).not.toHaveBeenCalled()
+    expect(press('s1', 'Enter')).toBe(false)
+    expect([onNodePick.mock.calls, node('s1').classList.contains('selected'), node('s2').classList.contains('selected')]).toEqual([[['s1']], true, false])
+  })
+
+  it('the space bar let go of elsewhere, on this page or in another window, no longer moves the board', () => {
+    const { v } = view()
+    v.reconcile({ sessions, teams, peerCount: 0 })
+    const drag = () => {
+      v.seam.pointerDown(ptr({ target: v.root, clientX: 100, clientY: 100 })); v.seam.pointerMove(ptr({ target: v.root, clientX: 160, clientY: 160 }))
+      const panning = v.root.querySelector<HTMLElement>('.p-marquee')!.style.display !== 'block'; v.seam.pointerUp(ptr({ target: v.root, clientX: 160, clientY: 160 })); return panning
+    }
+    for (const letGo of [() => document.body.dispatchEvent(new KeyboardEvent('keyup', { key: ' ', bubbles: true })), () => window.dispatchEvent(new Event('blur'))]) {
+      v.root.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true })); expect(drag()).toBe(true)
+      letGo(); expect(drag()).toBe(false)
+    }
+  })
+
   it('blank-drag is a marquee (Figma ruling) and selects intersecting cards', () => {
     const { v, onDirty } = view()
     v.reconcile({ sessions, teams, peerCount: 0 })

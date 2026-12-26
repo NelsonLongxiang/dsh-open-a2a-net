@@ -17,10 +17,11 @@ export function createMemberProvenancePicker(choices: readonly ProvenanceChoice[
   hint.setAttribute('role', 'status')
   hint.setAttribute('aria-live', 'polite')
   hint.textContent = '确认不等于恢复；已暂停槽位仍保持暂停'
+  const say = (text: string, wrong = false): void => { hint.textContent = text; hint.classList.toggle('is-danger', wrong) }
   root.append(select, submit, hint)
   root.addEventListener('submit', async event => {
     event.preventDefault()
-    if (select.value === '') { hint.textContent = '请先明确选择成员来源'; select.focus(); return }
+    if (select.value === '') { say('请先明确选择成员来源', true); select.focus(); return }
     const choice = choices[Number(select.value)]
     if (!choice) return
     submit.disabled = true
@@ -30,14 +31,14 @@ export function createMemberProvenancePicker(choices: readonly ProvenanceChoice[
       if (!out.ok) {
         submit.disabled = false
         select.disabled = false
-        hint.textContent = out.error ?? '来源无法验证，原槽位保留'
+        say(out.error ?? '来源无法验证，原槽位保留', true)
       } else {
-        hint.textContent = '来源已确认；等待状态刷新（暂停状态不变）'
+        say('来源已确认；等待状态刷新（暂停状态不变）')
       }
     } catch (error) {
       submit.disabled = false
       select.disabled = false
-      hint.textContent = '确认失败：' + String(error)
+      say('确认失败：' + String(error), true)
     }
   })
   return root

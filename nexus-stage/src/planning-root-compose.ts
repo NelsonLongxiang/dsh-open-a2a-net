@@ -297,7 +297,7 @@ export function createRootCompose(d: RootComposeDeps): RootCompose {
       if (name === '' || name.length > 40 || name.includes('/') || name.startsWith('roster:') || /^\d+$/.test(name)) { err.textContent = '队名需 1..40 字，不含“/”或保留前缀，不为纯数字'; input.focus(); return }
       if (router.value === '') { err.textContent = '先选总工'; router.focus(); return }
       running = true
-      okBtn.disabled = true; cancelBtn.disabled = true; input.disabled = true; router.disabled = true
+      okBtn.disabled = true; okBtn.textContent = '正在组成…'; cancelBtn.disabled = true; input.disabled = true; router.disabled = true
       err.textContent = ''
       const result = await composeRoot(deps((step) => { const li = document.createElement('li'); li.textContent = `✓ ${step.label}`; progress.appendChild(li) }), { name, router: router.value, children: check.children })
       running = false
@@ -314,6 +314,7 @@ export function createRootCompose(d: RootComposeDeps): RootCompose {
       const kept = result.done.length > 0 ? `已完成的 ${String(result.done.length)} 步保留不动，没有回滚也不会重放；` : '还没有写入任何东西；'
       err.textContent = `${failed.label}${failed.kind === 'refused' ? '被拒绝' : '结果未知'}：${failed.reason}。${kept}其余步骤未执行。`
       if (result.done.length > 0 || failed.step !== 'create') frameError(failed.frame, `组成 root「${name}」停在「${failed.label}」：${failed.reason}`)
+      okBtn.textContent = '组成'
       cancelBtn.disabled = false; cancelBtn.textContent = '关闭'
       cancelBtn.focus()
     }

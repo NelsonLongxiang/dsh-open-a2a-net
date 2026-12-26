@@ -42,15 +42,15 @@ describe('the hints of peers\' canvases', () => {
 describe('a member whose source is not confirmed', () => {
   const mount = (confirm: () => Promise<{ ok: boolean; error?: string }>) => {
     const form = document.body.appendChild(createMemberProvenancePicker([{ replacement: 's1', label: 'Alpha — 本机' }], confirm))
-    const parts = { pick: form.querySelector('select')!, button: form.querySelector('button')!, says: () => form.querySelector('[role="status"]')!.textContent }
+    const parts = { pick: form.querySelector('select')!, button: form.querySelector('button')!, says: () => form.querySelector('[role="status"]')!.textContent, red: () => form.querySelector('[role="status"]')!.classList.contains('is-danger') }
     return { ...parts, submit: () => form.dispatchEvent(new Event('submit', { cancelable: true })) }
   }
 
   it('says what is missing when nothing was picked', () => {
     const confirm = vi.fn(async () => ({ ok: true }))
-    const { pick, says, submit } = mount(confirm)
+    const { pick, says, red, submit } = mount(confirm)
     submit()
-    expect(says()).toBe('请先明确选择成员来源')
+    expect([says(), red()]).toEqual(['请先明确选择成员来源', true])
     expect(document.activeElement).toBe(pick)
     expect(confirm).not.toHaveBeenCalled()
   })
@@ -59,12 +59,15 @@ describe('a member whose source is not confirmed', () => {
     ['refused', async () => ({ ok: false, error: '来源已变' }), '来源已变'],
     ['did not arrive', async () => { throw new Error('network down') }, '确认失败：Error: network down'],
   ])('can be confirmed again when the first word %s', async (_how, confirm, said) => {
-    const { pick, button, says, submit } = mount(confirm)
+    const asked = vi.fn<() => Promise<{ ok: boolean; error?: string }>>(async () => ({ ok: true })).mockImplementationOnce(confirm)
+    const { pick, button, says, red, submit } = mount(asked)
     pick.value = '0'
     submit()
     expect([button.disabled, pick.disabled]).toEqual([true, true])
-    await vi.waitFor(() => { expect(says()).toBe(said) })
+    await vi.waitFor(() => { expect([says(), red()]).toEqual([said, true]) })
     expect([button.disabled, pick.disabled]).toEqual([false, false])
+    submit()
+    await vi.waitFor(() => { expect([says(), red()]).toEqual(['来源已确认；等待状态刷新（暂停状态不变）', false]) })
   })
 })
 

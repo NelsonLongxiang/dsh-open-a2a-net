@@ -399,7 +399,7 @@ describe('workbench panels', () => {
   it('marks a home-host forwarding activity distinctly from inbound traffic', () => {
     const { v } = bench()
     v.update({ ...state, activity: [{ ts: NOW, dir: 'fwd', team: 'dsh/11111111', peer: 'https://home.example', ok: true }] })
-    expect([...v.root.querySelectorAll('.wb-row-dir')].some(node => text(node) === '⇢')).toBe(true)
+    expect([...v.root.querySelectorAll('.wb-row-dir')].map(node => [text(node), node.getAttribute('aria-label')])).toContainEqual(['⇢', '转发'])
   })
 
   it('renders activity: in-flight first, failed inbound marked', () => {
@@ -784,7 +784,7 @@ describe('canvas inspector member management (0.6.6)', () => {
     const restore = [...card.querySelectorAll<HTMLButtonElement>('button')].find(b => text(b) === '显式恢复')!
     restore.click()
     await vi.waitFor(() => expect(regulateSuspended).toHaveBeenCalledWith('restore-suspended', 'ygl', 'dsh/aaaaaaaa', 7, records))
-    expect(restore.title).toBe('changed; refresh')
+    await vi.waitFor(() => expect(text(restore.closest('.wb-member-row')!.nextElementSibling)).toBe('没有成功：changed; refresh'))
     expect(canvasOp).not.toHaveBeenCalled()
     const remove = [...card.querySelectorAll<HTMLButtonElement>('button')].find(b => text(b) === '删除暂停位')!
     remove.click()
@@ -861,13 +861,20 @@ describe('canvas inspector member management (0.6.6)', () => {
     const read = vi.fn(async () => ({ ok: true, homes: ['https://one.example', 'https://two.example'], unreadable: 2 }))
     const { v, canvasOp } = bench({ cliHomeOptions: read })
     const current: StateBody = { ...state, canvas: { teams: [{ name: 'ygl', team: 'dsh/canvas/ygl', members: [{ id: 'ops-cli/a1b2c3d4e5f60718', remote: true, cliHome: null }] }] } }
+    document.body.appendChild(v.root)
     v.update(current); openTeam(v)
     const form = v.root.querySelector('.wb-cli-home') as HTMLFormElement
     const load = form.querySelector('button[type=button]') as HTMLButtonElement
-    load.click()
+    load.focus(); load.click()
     await vi.waitFor(() => expect(read).toHaveBeenCalledWith('ygl', 'ops-cli/a1b2c3d4e5f60718'))
     await vi.waitFor(() => expect(text(form)).toContain('有 2 台对端名片读不到'))
     const select = form.querySelector('select') as HTMLSelectElement
+    // The keyboard goes on to the choice, unless it went somewhere else meanwhile.
+    expect(document.activeElement).toBe(select)
+    const elsewhere = v.root.querySelector<HTMLElement>('.wb-search')!
+    load.click(); elsewhere.focus()
+    await vi.waitFor(() => expect(load.hasAttribute('aria-busy')).toBe(false))
+    expect(read).toHaveBeenCalledTimes(2); expect(document.activeElement).toBe(elsewhere)
     const submit = form.querySelector('button[type=submit]') as HTMLButtonElement
     expect(select.value).toBe(''); expect(submit.disabled).toBe(true); expect(canvasOp).not.toHaveBeenCalled()
     select.value = 'https://two.example'; select.dispatchEvent(new Event('change'))
@@ -886,8 +893,9 @@ describe('canvas inspector member management (0.6.6)', () => {
     openTeam(v)
     const form = v.root.querySelector('.wb-cli-home') as HTMLFormElement
     const load = form.querySelector('button[type=button]') as HTMLButtonElement
-    load.click(); await vi.waitFor(() => expect(text(form)).toContain('读取失败'))
-    load.click(); await vi.waitFor(() => expect(text(form)).toContain('没有已链接'))
+    const role = () => form.querySelector('.wb-hint')!.getAttribute('role')
+    load.click(); await vi.waitFor(() => expect(text(form)).toContain('读取失败')); expect(role()).toBe('alert')
+    load.click(); await vi.waitFor(() => expect(text(form)).toContain('没有已链接')); expect(role()).toBe('status')
     expect((form.querySelector('button[type=submit]') as HTMLButtonElement).disabled).toBe(true)
     expect(canvasOp).not.toHaveBeenCalled()
   })
@@ -904,6 +912,7 @@ describe('canvas inspector member management (0.6.6)', () => {
     select.value = 'https://home.example'; select.dispatchEvent(new Event('change'))
     form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
     await vi.waitFor(() => expect(text(form)).toContain('指定失败'))
+    expect(form.querySelector('.wb-hint')!.getAttribute('role')).toBe('alert')
     expect(select.value).toBe('https://home.example')
     expect((form.querySelector('button[type=submit]') as HTMLButtonElement).disabled).toBe(false)
     form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
@@ -1035,15 +1044,24 @@ describe('quick dispatch form (0.6.9)', () => {
   })
 
   it('a refused dispatch surfaces the reason in the note', async () => {
-    const dispatchQuick = vi.fn(async () => ({ ok: false, error: 'rate limited: one quick dispatch per 5s per client' }))
+    const dispatchQuick = vi.fn<() => Promise<{ ok: boolean; error?: string }>>(async () => ({ ok: false, error: 'rate limited: one quick dispatch per 5s per client' }))
     const v = createWorkbench({ now: () => NOW, abandon: vi.fn(async () => true), copy: vi.fn(async () => true), canvasOp: vi.fn(async () => true), dispatchQuick })
     document.body.appendChild(v.root)
     v.update(state)
     const card = openTeam(v)
     const form = card.querySelector('.wb-dispatch-form') as HTMLFormElement
-    ;(form.querySelector('.wb-dispatch-text') as HTMLTextAreaElement).value = 'too fast'
-    form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
-    await vi.waitFor(() => expect(text(v.root.querySelector('.wb-dispatch-note'))).toContain('失败：rate limited'))
+    const area = form.querySelector('.wb-dispatch-text') as HTMLTextAreaElement, send = () => form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    const note = form.querySelector('.wb-dispatch-note')!, red = () => note.classList.contains('is-error')
+    send() // with nothing written the caret goes to where it is written
+    expect([document.activeElement === area, dispatchQuick.mock.calls.length]).toEqual([true, 0])
+    area.value = 'too fast'
+    send()
+    await vi.waitFor(() => expect(text(note)).toContain('失败：rate limited'))
+    expect([red(), area.value]).toEqual([true, 'too fast'])
+    dispatchQuick.mockImplementationOnce(async () => ({ ok: true })); send()
+    expect([text(note), red()]).toEqual(['派发中…', false])
+    await vi.waitFor(() => expect(text(note)).toContain('已派发'))
+    expect(red()).toBe(false)
   })
 
   it('hides the form entirely when the dep is absent (graceful degradation)', () => {
@@ -1214,6 +1232,17 @@ describe('node chat drawer (0.6.13)', () => {
     expect(text(chat)).toContain('会话记录存放在对端机器上')
     expect(chat.querySelectorAll('.wb-chat-log .wb-msg').length).toBe(0)
     expect(sessionLog).not.toHaveBeenCalled()
+  })
+
+  it('the card of a session on another host opens its conversation, also when it is known by more than its address', () => {
+    const { v } = bench()
+    const far = { team: 'dsh/77778888', name: '远端物流', via: 'http://10.20.30.11:13080' }
+    const title = (id: string): string | undefined => { v.openNodeChat(id); return v.root.querySelector('.wb-chat.is-open .wb-chat-title')?.textContent ?? undefined }
+    v.update({ ...state, remote: [far] })
+    expect(title('member-dsh-77778888')).toBe('远端物流')
+    v.update({ ...state, remote: [{ ...far, memberRef: 'dsh/77778888@a1b2c3d4', name: '远端物流二' }] })
+    expect(title('member-dsh-77778888-a1b2c3d4')).toBe('远端物流二')
+    expect(text(v.root.querySelector('.wb-chat-sub'))).toBe('dsh/77778888')
   })
 
   it('an unknown pick is a no-op and the drawer survives poll remounts', async () => {

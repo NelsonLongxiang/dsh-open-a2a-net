@@ -40,6 +40,14 @@ async function queryPermit(f: ReturnType<typeof sender>) {
   await vi.waitFor(() => expect(btn(f.view.root, '核对固定续接（不发送）').disabled).toBe(false))
 }
 
+it('a click on the name of a box puts the focus into the box', () => {
+  for (const root of [sender().view.root, createReceiverRecovery(async () => ({ ok: true })).root]) {
+    const boxes = [...root.querySelectorAll('textarea')]
+    expect(boxes.length).toBeGreaterThan(3)
+    expect(boxes.map(box => box.closest('label')?.firstChild?.textContent)).toEqual(boxes.map(box => box.getAttribute('aria-label')))
+  }
+})
+
 describe('original-card owner continuation form', () => {
   it('prepares only after an unchecked attestation is explicitly confirmed and never sends', async () => {
     const f = sender(); fillSender(f.view.root); expect(tick(f.view.root, senderChecked).checked).toBe(false)
