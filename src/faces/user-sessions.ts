@@ -26,6 +26,8 @@ import { isTranscriptBufferCapError, TRANSCRIPT_DEFAULT_LIMIT, TRANSCRIPT_ENTRY_
 import { atWork, listUserSessions, newOwnerAuditRequestId, sessionGoalFrom, standsNow, OWNER_PROMPT_BODY_MAX_BYTES, OWNER_REQUEST_ID, OWNER_REQUEST_ID_HEADER, PromptIdempotency, ownerSeat, ownerLiveSeat, ownerSeatState, goalCommand, prepareOwnerPrompt, type HostCommands, type OutsideSessions, type PromptAgent, type SeatRole, type SessionGoal, type UserRefusal } from '../user-sessions.ts'
 import type { Answered } from '../owner-asks.ts'
 import { answerOwnerAsk } from '../user-session-answer.ts'
+import { askOwnHost } from '../own-request.ts'
+import { sessionTemplates } from '../session-templates.ts'
 import { registerFace } from './route-policy.ts'
 import { readMachineReport, REPORT_BODY_MAX_BYTES, REPORTED_ID_SHAPE, reporterOf, SAID_MAX, type MachineReports, type OwnerMatter } from '../machine-reports.ts'
 import type { Machine } from '../machine.ts'
@@ -258,6 +260,8 @@ export function userSessionRefusalNext(code: string, why?: unknown): string {
       return 'for a folder ask GET /__dsh_a2a/user/session/files?id=<id>&path=<folder>, which lists its names'
     case 'range':
       return 'ask for one part within the size of the file, which is in bytes'
+    case 'no-template-plugin':
+      return 'install the plugin dsh-prompt-templates on this host; prompt templates are kept there'
     case 'answers':
       return 'send answers matching every question id of the waiting ask, with selected option labels from its options and optional custom text'
     case 'gone':
@@ -858,6 +862,21 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
       }, OWNER_PROMPT_BODY_MAX_BYTES)
     }),
   }), 'a2a: user session prompt route')
+
+  d.ctx.effect(() => registerFace(webServer, {
+    kind: 'exact',
+    path: '/__dsh_a2a/user/session/templates',
+    handler: d.controlRoute(async (req, res) => {
+      if (req.method !== 'GET') { sendJson(res, 405, { ok: false, code: 'method', error: 'GET only' }); return }
+      const proof = prove(req, res); if (proof === undefined) return
+      const id = new URL(req.url ?? '/', 'http://x').searchParams.get('id'), seat = ownerSeat(hostDeps, id)
+      if (!seat.ok) { answer(res, proof, 'templates', id, seatRefusal(seat), newOwnerAuditRequestId(), false); return }
+      if (!proof.commit({ action: 'templates', target: seat.id })) { auditRefused(res); return }
+      // Not where the request came in: that may be the port for other hosts, where nothing but this plugin answers.
+      const { status, response } = await sessionTemplates(path => askOwnHost(d.ctx, webServer.port ?? req.socket.localPort ?? 0, path), seat.id)
+      sendJson(res, status, response)
+    }),
+  }), 'a2a: user session templates route')
 
   /** The files of a session's working folder: what there is (`files`), and the bytes of one (`file`). */
   const filesRoute = (action: 'files' | 'file') => d.controlRoute(async (req, res) => {
