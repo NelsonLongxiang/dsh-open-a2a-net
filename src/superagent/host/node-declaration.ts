@@ -46,6 +46,12 @@ export function rewriteManifest(text: string, spec: string): { ok: true; text: s
 
 const IMPORTER = `      '${OWN}':`
 
+/** The importer's version: the package, and in brackets behind it what pnpm gave it for its peers. The `packages` entry goes without those, the `snapshots` entry with them. */
+function partsOf(version: string): { readonly ref: string; readonly peers: string } {
+  const [, ref = version, peers = ''] = /^(file:.*?\.tgz|[^(]+)(\(.*\))?$/.exec(version) ?? []
+  return { ref, peers }
+}
+
 /**
  * The lockfile with this plugin's three entries moved to the new package (lockfile v9: the importer's specifier and
  * version, the `packages` entry with its resolution, the `snapshots` entry). Anything not exactly in that shape is refused.
@@ -64,19 +70,22 @@ export function rewriteLock(text: string, spec: string, ref: string, integrity: 
   const at = importers[0]!
   const spec0 = /^        specifier: (.+)$/.exec(lines[at + 1] ?? ''), ref0 = /^        version: (.+)$/.exec(lines[at + 2] ?? '')
   if (spec0 === null || ref0 === null) return { ok: false, why: 'the importer entry is not specifier then version' }
-  const oldKey = `  '${OWN}@${ref0[1]}':`, newKey = `  '${OWN}@${ref}':`
+  const { ref: was, peers } = partsOf(ref0[1]!), key = (name: string): string => `  '${OWN}@${name}':`
   // #937 review 2: entries for the new package already there would be doubled; refuse rather than merge.
   // #937 re-review: in any form — an entry block, `{}`, or an inline mapping on the key's own line.
-  if (newKey !== oldKey && lines.some(line => line.startsWith(newKey))) return { ok: false, why: `the lockfile already has entries for ${ref}` }
-  const keyed = lines.flatMap((line, i) => line === oldKey || line === `${oldKey} {}` ? [i] : [])
-  if (keyed.length !== 2) return { ok: false, why: `the lockfile has ${String(keyed.length)} package and snapshot entries for ${ref0[1]}, not 2` }
-  const pkgAt = keyed.find(i => lines[i] === oldKey && (lines[i + 1] ?? '').startsWith('    resolution: {'))
-  if (pkgAt === undefined) return { ok: false, why: 'the packages entry has no resolution line' }
+  if (ref !== was && lines.some(line => line.startsWith(key(ref)))) return { ok: false, why: `the lockfile already has entries for ${ref}` }
+  const from = lines.indexOf('snapshots:')
+  const packages = lines.flatMap((line, i) => i < from && line === key(was) ? [i] : [])
+  const snapshots = lines.flatMap((line, i) => i > from && (line === key(was + peers) || line === `${key(was + peers)} {}`) ? [i] : [])
+  if (packages.length !== 1 || snapshots.length !== 1) return { ok: false, why: `the lockfile has ${String(packages.length)} package and ${String(snapshots.length)} snapshot entries for ${ref0[1]}, not one of each` }
+  const pkgAt = packages[0]!, snapAt = snapshots[0]!
+  if (!(lines[pkgAt + 1] ?? '').startsWith('    resolution: {')) return { ok: false, why: 'the packages entry has no resolution line' }
   const file = ref.startsWith('file:')
   const out = [...lines]
   out[at + 1] = `        specifier: ${spec}`
-  out[at + 2] = `        version: ${ref}`
-  for (const i of keyed) out[i] = lines[i] === oldKey ? newKey : `${newKey} {}`
+  out[at + 2] = `        version: ${ref}${peers}`
+  out[pkgAt] = key(ref)
+  out[snapAt] = key(ref + peers) + (lines[snapAt]!.endsWith(' {}') ? ' {}' : '')
   out[pkgAt + 1] = file ? `    resolution: {integrity: ${integrity}, tarball: ${ref}}` : `    resolution: {integrity: ${integrity}}`
   // A file: entry carries the package's version on its own line; an npm entry does not.
   let end = pkgAt + 2
@@ -202,14 +211,14 @@ export function declarationStatus(profile: string | undefined, installed: string
     if (at < 0) why.push(`the lockfile does not name ${OWN}`)
     else {
       lock = { specifier: /^        specifier: (.+)$/.exec(lines[at + 1] ?? '')?.[1], version: /^        version: (.+)$/.exec(lines[at + 2] ?? '')?.[1] }
-      const key = lines.indexOf(`  '${OWN}@${lock.version ?? ''}':`)
+      const key = lines.indexOf(`  '${OWN}@${partsOf(lock.version ?? '').ref}':`)
       for (let i = key + 1; key >= 0 && i < lines.length && lines[i]!.startsWith('    '); i++) { const m = /^    version: (.+)$/.exec(lines[i]!); if (m !== null) lock.packageVersion = m[1] }
       if (lock.version !== undefined) listed = lockedDependencies(text, lock.version)
     }
   } catch { /* no lockfile: nothing to compare */ }
   if (spec !== undefined && lock?.specifier !== undefined && lock.specifier !== spec) why.push('the lockfile was written for another declaration')
   if (spec !== undefined && !spec.startsWith('file:') && spec !== installed) why.push(`package.json declares ${spec}, node_modules holds ${installed}`)
-  const locked = lock?.version !== undefined && !lock.version.startsWith('file:') ? lock.version : lock?.packageVersion
+  const locked = lock?.version !== undefined && !lock.version.startsWith('file:') ? partsOf(lock.version).ref : lock?.packageVersion
   if (locked !== undefined && locked !== installed) why.push(`the lockfile pins ${locked}, node_modules holds ${installed}`)
   // #937 re-review: the lockfile has to know the installed package's dependencies, whatever marker an install left.
   if (dependencies !== undefined && listed !== undefined) for (const gap of dependencyGaps(listed, dependencies)) why.push(`the lockfile does not describe the installed package's dependencies: ${gap}; run pnpm install in the profile`)

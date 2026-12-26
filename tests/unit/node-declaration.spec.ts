@@ -21,14 +21,17 @@ const peers = `    engines: {pnpm: '>=11.24 <12'}
     hasBin: true
     peerDependencies:
       '@deepseek-ai/cordis': '>=4.0.1'`
+/** What pnpm puts behind the version, and behind the key in `snapshots` but not in `packages`, once the profile has a package the plugin names as a peer. */
+const GIVEN = '(@deepseek-ai/schemastery@3.20.1)'
 /** A lockfile v9 in the shape the profiles on 3080 have, declaring this plugin by `decl` (npm version or file: path). */
-function lock(spec: string, ref: string, integrity: string, version: string): string {
+function lock(spec: string, ref: string, integrity: string, version: string, given = ''): string {
   const file = ref.startsWith('file:')
   return [`lockfileVersion: '9.0'`, '', 'settings:', '  autoInstallPeers: false', '', 'importers:', '', '  .:', '    dependencies:',
-    `      '${OWN_PACKAGE}':`, `        specifier: ${spec}`, `        version: ${ref}`, OTHER, '', 'packages:', '',
+    `      '${OWN_PACKAGE}':`, `        specifier: ${spec}`, `        version: ${ref}${given}`, OTHER, '', 'packages:', '',
     `  '${OWN_PACKAGE}@${ref}':`, file ? `    resolution: {integrity: ${integrity}, tarball: ${ref}}` : `    resolution: {integrity: ${integrity}}`,
     ...(file ? [`    version: ${version}`] : []), peers, '', `  '@example/other-plugin@0.24.0':`, '    resolution: {integrity: sha512-OTHER==}', '',
-    'snapshots:', '', `  '${OWN_PACKAGE}@${ref}': {}`, '', `  '@example/other-plugin@0.24.0': {}`, ''].join('\n')
+    'snapshots:', '', ...(given === '' ? [`  '${OWN_PACKAGE}@${ref}': {}`] : [`  '${OWN_PACKAGE}@${ref}${given}':`, '    optionalDependencies:', `      '@deepseek-ai/schemastery': 3.20.1`]),
+    '', `  '@example/other-plugin@0.24.0': {}`, ''].join('\n')
 }
 const manifest = (spec: string) => JSON.stringify({ name: 'dsh-profile-web', private: true, dependencies: { [OWN_PACKAGE]: spec, '@example/other-plugin': '0.24.0' } }, null, 2) + '\n'
 
@@ -68,23 +71,30 @@ describe('#936 the declaration rewrite', () => {
     expect(out).toEqual({ ok: true, text: manifest('0.8.2') })
     expect(rewriteManifest('{"dependencies":{}}', '0.8.2')).toMatchObject({ ok: false })
   })
-  it('moves npm → file: and file: → npm, other plugins byte for byte', () => {
-    const npm = lock('0.8.1', '0.8.1', 'sha512-OLD==', '0.8.1')
-    const toFile = rewriteLock(npm, 'file:/kept/a.tgz', 'file:../../kept/a.tgz', 'sha512-NEW==', '0.8.2')
-    expect(toFile).toEqual({ ok: true, text: lock('file:/kept/a.tgz', 'file:../../kept/a.tgz', 'sha512-NEW==', '0.8.2') })
+  it.each(['', GIVEN, '(@deepseek-ai/cordis@4.2.0(@deepseek-ai/schemastery@3.20.1))(react@19.1.0)'])('moves npm → file: and file: → npm, other plugins byte for byte; what it was given for its peers is kept: %j', given => {
+    const npm = lock('0.8.1', '0.8.1', 'sha512-OLD==', '0.8.1', given)
+    const toFile = rewriteLock(npm, 'file:/Apps (x86)/a.tgz', 'file:../../Apps (x86)/a.tgz', 'sha512-NEW==', '0.8.2')
+    expect(toFile).toEqual({ ok: true, text: lock('file:/Apps (x86)/a.tgz', 'file:../../Apps (x86)/a.tgz', 'sha512-NEW==', '0.8.2', given) })
     const back = rewriteLock((toFile as { text: string }).text, '0.8.3', '0.8.3', 'sha512-N3==', '0.8.3')
-    expect(back).toEqual({ ok: true, text: lock('0.8.3', '0.8.3', 'sha512-N3==', '0.8.3') })
+    expect(back).toEqual({ ok: true, text: lock('0.8.3', '0.8.3', 'sha512-N3==', '0.8.3', given) })
     for (const text of [(toFile as { text: string }).text, (back as { text: string }).text]) expect(text).toContain(OTHER)
   })
   it('refuses a lockfile it does not recognise, rather than guess', () => {
     expect(rewriteLock("lockfileVersion: '6.0'\n", '0.8.2', '0.8.2', 'x', '0.8.2')).toMatchObject({ ok: false, why: expect.stringContaining('version 9') })
     const peered = lock('0.8.1', '0.8.1', 'sha512-OLD==', '0.8.1').replace(`  '${OWN_PACKAGE}@0.8.1': {}`, `  '${OWN_PACKAGE}@0.8.1(@deepseek-ai/cordis@4.0.1)': {}`)
     expect(rewriteLock(peered, '0.8.2', '0.8.2', 'x', '0.8.2')).toMatchObject({ ok: false })
+    const spread = lock('0.8.1', '0.8.1', 'sha512-OLD==', '0.8.1').replace('    resolution: {integrity: sha512-OLD==}', '    resolution:\n      integrity: sha512-OLD==')
+    expect(rewriteLock(spread, '0.8.2', '0.8.2', 'x', '0.8.2')).toMatchObject({ ok: false, why: expect.stringContaining('resolution') })
   })
 })
 
 describe('#936 node install, rollback and status', () => {
-  it('install as file: makes package.json, the lockfile and node_modules agree; another plugin is untouched', () => {
+  it.each([['npm', ''], ['npm', GIVEN], ['file', GIVEN]])('install as file: makes package.json, the lockfile and node_modules agree; another plugin is untouched: over %s%s', (before, given) => {
+    const old = before === 'npm' ? '0.8.0' : 'file:../old/a-0.8.0.tgz'
+    writeFileSync(join(profile, 'package.json'), manifest(old))
+    writeFileSync(join(profile, 'pnpm-lock.yaml'), lock(old, old, 'sha512-OLD==', '0.8.0', given))
+    // An update that left the declaration alone.
+    expect(new NodeOps({ root, dir }, clock).status().declaration).toMatchObject({ drift: true, why: expect.arrayContaining(['the lockfile pins 0.8.0, node_modules holds 0.8.1']) })
     const tgz = tarball('0.8.2')
     const out = new NodeOps({ root, dir }, clock).install(tgz, sha(tgz), 'owner')
     expect(out).toMatchObject({ ok: true, to: '0.8.2', declaration: { updated: true, lockfile: 'updated' } })
