@@ -32,7 +32,7 @@ const CODE = /^[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$/
 export const MAY: Readonly<Record<string, string>> = {
   'session.list': '看会话名单',
   'session.report': '报告它那台机器上的会话在做什么',
-  'session.read': '看会话的记录',
+  'session.read': '看会话的记录，和它能用的提示词模板',
   'session.files': '看会话文件夹里的文件',
   'session.prompt': '给会话发话，算代办的，不算你本人说的',
   'session.owner-voice': '它发的话、它答的提问，都算你本人的',

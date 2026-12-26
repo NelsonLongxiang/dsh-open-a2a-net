@@ -49,7 +49,7 @@ describe('userSessionRefusalNext (#282 S1)', () => {
       'queue', 'queued', 'resetting', 'unfinished', 'not-resettable', 'no-reset-plugin',
       'path', 'no-folder', 'not-found', 'outside', 'sealed', 'not-a-file', 'range',
       'model', 'effort', 'models', 'model-unavailable', 'model-failed',
-      'answers', 'gone',
+      'answers', 'gone', 'no-template-plugin',
     ]
     const fallback = userSessionRefusalNext('some-future-code')
     expect(fallback.length).toBeGreaterThan(10)
