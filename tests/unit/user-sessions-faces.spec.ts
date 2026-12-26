@@ -20,6 +20,9 @@ let agent: { session?: { events: unknown[] }; steer: ReturnType<typeof vi.fn>; f
 let taint: ReturnType<typeof vi.fn>
 let catalog: unknown
 let controllerSelect: ReturnType<typeof vi.fn>
+/** What a newer host lists its models with; an error while its provider is inactive. */
+let newer: unknown
+const given = (service: unknown): unknown => { if (service instanceof Error) throw service; return service }
 let effects: Array<() => unknown>
 let acceptBook: MemberAcceptBook | undefined
 let live: string[]
@@ -29,6 +32,7 @@ let awaken: ReturnType<typeof vi.fn>
 let held: Record<string, unknown> | undefined
 let rests: Map<string, { team: string; choice?: { provider: string; model: string; reasoningEffort?: string } | null }>
 let armed: (id: string) => boolean
+let warned: string[]
 /** When a piece of an answer last came in for the loaded one. */
 let heardAt: number | undefined
 let asked: Array<{ what: string; since: number; call?: string }> = []
@@ -48,21 +52,21 @@ beforeEach(async () => {
   acceptBook = undefined
   live = [LIVE, UNJOINED, ARCHIVED]
   logs = new Map([[LIVE, 50]])
-  awaken = vi.fn(async () => undefined); held = undefined; rests = new Map(); heardAt = undefined; asked = []; apart = undefined
+  awaken = vi.fn(async () => undefined); held = undefined; rests = new Map(); heardAt = undefined; asked = []; apart = undefined; warned = []
   mkdirSync(join(dir, 'sessions', 'b1', LIVE), { recursive: true })
   writeFileSync(join(dir, 'sessions', 'b1', LIVE, 'session.jsonl'), Array.from({ length: 45 }, (_, i) => event(i)).join('\n') + '\n')
   agent = { steer: vi.fn(), followup: vi.fn(), status: 'running', inbox: { nextTurn: [1], nextStep: [] } }
   taint = vi.fn()
   catalog = { groups: [{ id: 'provider', models: [{ id: 'model', reasoning: { efforts: [{ id: 'low' }] } }] }] }
-  controllerSelect = vi.fn()
+  controllerSelect = vi.fn(); newer = undefined
   routes = new Map(); maxBytesSeen = []
   const webServer = { register: (r: { path: string; handler: (req: IncomingMessage, res: ServerResponse) => void }) => { routes.set(r.path, r.handler); return () => undefined } }
   const connection = { browserPeer: { id: 'owner' }, admit: (req: Pick<IncomingMessage, 'headers'>) => (req.headers.cookie === 'login=ok' ? { peer: { id: 'owner' } } : { rejection: 401 as const }) }
   armed = registerUserSessionFaces(webServer as never, {
     ctx: { effect: (fn: () => () => unknown) => effects.push(fn()), on: () => undefined, get: (key: string) => key === 'connection'
-      ? connection : key === 'sessionProjections' ? held && { snapshot: (session: unknown, keys: string[]) => ({ values: session === agent.session ? Object.fromEntries(keys.map(name => [name, held![name]])) : {} }) } : key === 'agents' ? { get: (id: string) => live.includes(id) || id === apart ? agent : undefined } : { modelCatalog: async () => catalog, selectModel: controllerSelect } } as never,
+      ? connection : key === 'sessionProjections' ? held && { snapshot: (session: unknown, keys: string[]) => ({ values: session === agent.session ? Object.fromEntries(keys.map(name => [name, held![name]])) : {} }) } : key === 'agents' ? { get: (id: string) => live.includes(id) || id === apart ? agent : undefined } : key === 'modelController' ? given(newer) : { ...(catalog === undefined ? {} : { modelCatalog: async () => catalog }), selectModel: controllerSelect } } as never,
     memberAccept: { get: id => id === LIVE ? acceptBook?.accepting(id) : undefined, set: (id, accepting) => acceptBook!.set(id, accepting) },
-    ownerDelegates: delegates, releasePath: join(dir, 'releases.json'),
+    ownerDelegates: delegates, releasePath: join(dir, 'releases.json'), warn: message => { warned.push(message) },
     controlRoute: handler => handler,
     readJsonBody: (req, res, use, maxBytes) => {
       maxBytesSeen.push(maxBytes ?? 10_000)
@@ -155,32 +159,132 @@ describe('session state', () => {
 })
 
 describe('session model', () => {
-  const path = '/__dsh_a2a/user/session/model'
-  const model = (fields: Record<string, unknown> = {}) => call('POST', path, owner(), { id: LIVE, provider: 'provider', model: 'model', ...fields })
-
-  it('checks owner proof and target before returning the capability refusal', async () => {
-    expect((await call('POST', path, {}, { id: LIVE })).status).toBe(401)
-    expect((await call('POST', path, { cookie: 'login=ok', [OWNER_DELEGATE_HEADER]: 'invalid' }, { id: LIVE })).status).toBe(403)
-    for (const [id, status, code] of [['bad-id', 400, 'id'], [UNKNOWN, 404, 'unknown-session'], [COLD, 409, 'not-live'], [UNJOINED, 409, 'not-joined'], [ARCHIVED, 409, 'archived']] as const) {
-      expect(await model({ id })).toMatchObject({ status, json: { code } })
+  const path = '/__dsh_a2a/user/session/model', HAD = { provider: 'near', model: 'm-1', effort: 'high' }
+  const look = (id = LIVE) => call('GET', `${path}?id=${id}`), choose = (fields: Record<string, unknown> = {}, headers?: Record<string, string>) => call('POST', path, headers, { id: LIVE, provider: 'near', model: 'm-2', effort: 'low', ...fields })
+  let has: Record<string, unknown>
+  beforeEach(() => {
+    catalog = {
+      default: { provider: 'near', model: 'm-1' }, routableProviders: ['near', 'far'],
+      groups: [
+        { id: 'near', name: 'Near', models: [
+          { id: 'm-1', name: 'One', description: 'slow and thorough', badge: 'new', reasoning: { efforts: [{ id: 'low', name: 'Low', description: 'short' }, { id: 'high', name: 'High' }], defaultEffort: 'high' } },
+          { id: 'm-2', name: 'Two', reasoning: { efforts: [{ id: 'low', name: 'Low' }] } },
+        ] },
+        { id: 'far', name: 'Far', models: [{ id: 'm-1', name: 'One, elsewhere' }] },
+      ],
+      failures: [{ id: 'shut', name: 'Shut', message: 'GET https://models.example/v1?key=made-up failed' }],
     }
-    expect(await model()).toMatchObject({ status: 501, json: { code: 'no-model-api' } })
-    expect(audit()).toEqual([])
+    has = { provider: 'near', model: 'm-1', reasoningEffort: 'high' }
+    agent.model = { current: vi.fn(() => has), select: vi.fn() }
+    controllerSelect.mockImplementation(async ({ sessionId: _, ...choice }: Record<string, unknown>) => { has = choice })
   })
 
-  it('refuses even when the legacy controller and Agent model methods exist, with zero side effects', async () => {
-    agent.model = { current: vi.fn(() => ({ provider: 'provider', model: 'model' })), select: vi.fn() }
-    agent.status = 'idle'
-    const res = await model({ reasoning_effort: 'low' })
-    expect(res).toMatchObject({ status: 501, json: { ok: false, code: 'no-model-api' } })
-    expect(res.json).not.toHaveProperty('previous')
-    expect(agent.model.current).not.toHaveBeenCalled()
-    expect(agent.model.select).not.toHaveBeenCalled()
-    expect(controllerSelect).not.toHaveBeenCalled()
-    expect(agent.steer).not.toHaveBeenCalled()
-    expect(agent.followup).not.toHaveBeenCalled()
-    expect(taint).not.toHaveBeenCalled()
-    expect(audit()).toEqual([])
+  it('lists what a session can run on, in one list, and what it runs on now', async () => {
+    expect(await look()).toEqual({ status: 200, json: { ok: true, id: LIVE, current: HAD, models: [
+      { provider: 'near', id: 'm-1', name: 'One', note: 'slow and thorough', efforts: [{ id: 'low', name: 'Low' }, { id: 'high', name: 'High' }], defaultEffort: 'high' },
+      { provider: 'near', id: 'm-2', name: 'Two', efforts: [{ id: 'low', name: 'Low' }] },
+      { provider: 'far', id: 'm-1', name: 'One, elsewhere', efforts: [] },
+    ], unlisted: ['Shut'] } })
+    expect(audit()).toEqual([expect.objectContaining({ action: 'model-look', target: LIVE })])
+    // One that rests is not loaded for it: the host's list says what it has.
+    rests.set(COLD, { team: 'ops', choice: { provider: 'near', model: 'm-2' } })
+    expect((await look(COLD)).json).toMatchObject({ id: COLD, current: { provider: 'near', model: 'm-2' }, models: { length: 3 } }); expect(awaken).not.toHaveBeenCalled()
+    rests.set(COLD, { team: 'ops', choice: null }); expect((await look(COLD)).json).not.toHaveProperty('current')
+  })
+
+  it('asks the service a newer host has for its models', async () => {
+    newer = { catalog: async () => ({ groups: [{ id: 'near', models: [{ id: 'm-9' }] }] }) }
+    expect((await look()).json).toEqual({ ok: true, id: LIVE, current: HAD, models: [{ provider: 'near', id: 'm-9', name: 'm-9', efforts: [] }] })
+    newer = new Error('its provider is inactive'); expect((await look()).json.models).toHaveLength(3)
+  })
+
+  it('gives a session another model, and writes down first what it had', async () => {
+    let written: unknown
+    controllerSelect.mockImplementationOnce(async (asked: Record<string, unknown>) => { written = audit(); has = { provider: asked.provider, model: asked.model, reasoningEffort: asked.reasoningEffort } })
+    expect(await choose()).toEqual({ status: 200, json: { ok: true, id: LIVE, was: HAD, current: { provider: 'near', model: 'm-2', effort: 'low' } } })
+    expect(controllerSelect.mock.calls).toEqual([[{ sessionId: LIVE, provider: 'near', model: 'm-2', reasoningEffort: 'low' }]])
+    expect(written).toEqual([expect.objectContaining({ action: 'model', target: LIVE, id: 'd-1', model: { provider: 'near', model: 'm-2', effort: 'low' }, was: HAD, phase: 'accepted', outcome: 'chosen', request_id: expect.any(String) })])
+    expect(audit()).toHaveLength(1); expect(agent.steer).not.toHaveBeenCalled(); expect(agent.followup).not.toHaveBeenCalled()
+    // Without an effort the model does what it does by itself: the one that was chosen for the model before does not stay.
+    expect((await choose({ provider: 'far', model: 'm-1', effort: undefined })).json).toMatchObject({ was: { model: 'm-2', effort: 'low' }, current: { provider: 'far', model: 'm-1' } })
+    expect(controllerSelect.mock.lastCall).toStrictEqual([{ sessionId: LIVE, provider: 'far', model: 'm-1' }])
+  })
+
+  it('does it once for a request that comes again', async () => {
+    await choose({ request_id: 'r-1' }); has = { provider: 'far', model: 'm-1' }
+    expect(await choose({ request_id: 'r-1' })).toEqual({ status: 200, json: { ok: true, id: LIVE, was: HAD, current: { provider: 'far', model: 'm-1' }, replayed: true } })
+    live.push(COLD)
+    for (const other of [{ model: 'm-1' }, { effort: undefined }, { id: COLD }]) expect(await choose({ request_id: 'r-1', ...other })).toMatchObject({ status: 409, json: { code: 'request-id-conflict' } })
+    for (const by of [{ cookie: 'login=ok' }, { ...owner(), 'x-dsh-on-behalf-of': JSON.stringify({ id: 'p-1', name: 'Somebody' }) }]) expect(await choose({ request_id: 'r-1' }, by)).toMatchObject({ status: 409, json: { code: 'request-id-conflict' } })
+    expect(controllerSelect).toHaveBeenCalledTimes(1); expect(audit().map(line => [line.outcome, line.code])).toEqual([['chosen', undefined], ...Array(5).fill(['refused', 'request-id-conflict'])])
+  })
+
+  it('does it once for a request that comes again while the host is at it, and anew once the host has said no', async () => {
+    const real = controllerSelect.getMockImplementation()!, one = { request_id: 'r-1' }, had = { provider: 'near', model: 'm-2', effort: 'low' }, lines = (): unknown[] => audit().map(line => [line.outcome, line.code])
+    let go!: (error?: Error) => void; const gate = (): void => { controllerSelect.mockImplementationOnce(async (asked: Record<string, unknown>) => { await new Promise<void>((resolve, reject) => { go = error => { if (error === undefined) resolve(); else reject(error) } }); await real(asked) }) }
+    gate(); const first = choose(one); await vi.waitFor(() => { expect(controllerSelect).toHaveBeenCalledTimes(1) })
+    const again = choose(one); expect(await choose({ ...one, model: 'm-1' })).toMatchObject({ status: 409, json: { code: 'request-id-conflict' } }); go()
+    expect(await first).toEqual({ status: 200, json: { ok: true, id: LIVE, was: HAD, current: had } }); expect(await again).toEqual({ status: 200, json: { ok: true, id: LIVE, was: HAD, current: had, replayed: true } })
+    expect(controllerSelect).toHaveBeenCalledTimes(1); expect(lines()).toEqual([['chosen', undefined], ['refused', 'request-id-conflict']])
+    // The host says no: so hears whoever asked again, and the next one with that number is tried.
+    gate(); const two = { request_id: 'r-2', model: 'm-1' }, no = [choose(two)]; await vi.waitFor(() => { expect(controllerSelect).toHaveBeenCalledTimes(2) }); no.push(choose(two)); await look(); go(new Error('not now'))
+    for (const answer of await Promise.all(no)) expect(answer).toMatchObject({ status: 500, json: { code: 'model-failed' } }); expect(controllerSelect).toHaveBeenCalledTimes(2)
+    const then = await choose(two); expect(then).toMatchObject({ status: 200, json: { current: { model: 'm-1' } } }); expect(then.json).not.toHaveProperty('replayed'); expect(controllerSelect).toHaveBeenCalledTimes(3)
+  })
+
+  it.each([['the host took it', async (): Promise<void> => {}], ['the host failed at it', async (): Promise<void> => { throw Object.assign(new Error('it is closed'), { code: 'session/model-unavailable' }) }]])('is not said to be done for one that was taken out of memory meanwhile: %s', async (_, ends) => {
+    // Loaded anew by a reset, and put to sleep.
+    for (const taken of [() => { agent = { ...agent } }, () => { live.splice(live.indexOf(LIVE), 1) }]) {
+      controllerSelect.mockImplementationOnce(async () => { taken(); await ends() })
+      expect(await choose({ request_id: 'r-1' })).toMatchObject({ status: 500, json: { code: 'model-failed', error: expect.stringContaining('put to sleep or reset') } }); expect(audit().slice(-2).map(line => [line.outcome, line.code])).toEqual([['chosen', undefined], ['refused', 'model-failed']])
+    }
+    live.push(LIVE); expect((await choose({ request_id: 'r-1' })).json).toMatchObject({ ok: true, current: { model: 'm-2' } })
+  })
+
+  it('loads one that sleeps for it, and proves the owner again when that is done', async () => {
+    awaken.mockImplementationOnce(async () => { live.push(COLD) })
+    expect(await choose({ id: COLD })).toMatchObject({ status: 200, json: { id: COLD, current: { model: 'm-2' } } }); expect(awaken.mock.calls).toEqual([[COLD]])
+    awaken.mockImplementationOnce(async () => { const store = join(dir, 'delegates.json'), rows = JSON.parse(readFileSync(store, 'utf8')) as { delegates: Array<Record<string, unknown>> }; rows.delegates[0]!.revokedAt = new Date().toISOString(); writeFileSync(store, JSON.stringify(rows)) })
+    expect(await choose()).toMatchObject({ status: 403, json: { code: 'owner-delegate' } }); expect(controllerSelect).toHaveBeenCalledTimes(1)
+    await vi.waitFor(() => { expect(audit().at(-1)).toMatchObject({ action: 'model', outcome: 'refused', code: 'owner-proof' }) })
+  })
+
+  it('says of one that could not be loaded why', async () => {
+    awaken.mockResolvedValueOnce({ why: 'memory', error: 'no room for it' }); expect(await choose({ id: COLD })).toMatchObject({ status: 409, json: { code: 'not-live', why: 'memory', error: 'no room for it', next: expect.stringContaining('memory') } })
+  })
+
+  it('says why it is not done, and the session keeps what it has', async () => {
+    const said = async (fields: Record<string, unknown>): Promise<unknown[]> => { const { status, json } = await choose(fields); return [status, json.code] }
+    for (const [id, status, code] of [['bad-id', 400, 'id'], [UNKNOWN, 404, 'unknown-session'], [COLD, 409, 'not-live'], [UNJOINED, 409, 'not-joined'], [ARCHIVED, 409, 'archived']] as const) expect(await said({ id })).toEqual([status, code])
+    // Nothing that can be chosen: no session is loaded for it.
+    awaken.mockClear(); for (const model of [undefined, '', 7, 'a\nb', 'x'.repeat(201)]) { expect(await said({ model })).toEqual([400, 'model']); expect(await said({ provider: model })).toEqual([400, 'model']) }
+    for (const effort of ['', 7, null, 'a\nb']) expect(await said({ effort })).toEqual([400, 'effort'])
+    expect(await said({ request_id: 'not one!' })).toEqual([400, 'request-id']); expect(awaken).not.toHaveBeenCalled()
+    expect(controllerSelect).not.toHaveBeenCalled(); expect(audit()).toHaveLength(20); for (const line of audit()) expect(line).toMatchObject({ action: 'model', outcome: 'refused', code: expect.any(String) })
+    // What the host says about it may hold an address or a key.
+    for (const [error, status, code] of [[Object.assign(new Error('https://models.example?key=made-up'), { code: 'session/model-unavailable' }), 409, 'model-unavailable'], [new Error('https://models.example?key=made-up'), 500, 'model-failed']] as const) {
+      controllerSelect.mockRejectedValueOnce(error); const answer = await choose()
+      expect(answer).toMatchObject({ status, json: { ok: false, code, next: expect.any(String) } }); expect(JSON.stringify(answer)).not.toContain('made-up'); expect(warned.length).toBe(code === 'model-failed' ? 1 : 0)
+      expect(audit().slice(-2)).toEqual([expect.objectContaining({ phase: 'accepted', outcome: 'chosen' }), expect.objectContaining({ phase: 'refused', outcome: 'refused', code, was: HAD })])
+    }
+    for (const [id, status, code] of [['bad-id', 400, 'id'], [UNKNOWN, 404, 'unknown-session'], [UNJOINED, 409, 'not-joined'], [ARCHIVED, 409, 'archived']] as const) { expect(await look(id)).toMatchObject({ status, json: { ok: false, code } }); expect(audit().at(-1)).toMatchObject({ action: 'model-look', outcome: 'refused', code }) }
+    expect(warned).toEqual([expect.stringMatching(new RegExp(`${LIVE}.*made-up`))])
+    catalog = Promise.reject(new Error('https://models.example?key=made-up')); (catalog as Promise<unknown>).catch(() => {})
+    const list = await look(); expect(list).toMatchObject({ status: 500, json: { code: 'models' } }); expect(JSON.stringify(list)).not.toContain('made-up'); expect(has).toMatchObject({ model: 'm-1' })
+  })
+
+  it('does nothing that it cannot write down', async () => {
+    configureOwnerDelegates(new OwnerDelegates(join(dir, 'delegates.json'), join(dir, 'missing', 'audit.jsonl')))
+    expect(await choose()).toMatchObject({ status: 503, json: { code: 'audit' } }); expect(await look()).toMatchObject({ status: 503, json: { code: 'audit' } }); expect(controllerSelect).not.toHaveBeenCalled()
+  })
+
+  it('is offered where the host lets it be done, and by the owner only', async () => {
+    const can = async (): Promise<Record<string, string[]>> => Object.fromEntries((await call('GET', '/__dsh_a2a/user/sessions')).json.sessions.map((row: Record<string, any>) => [row.id, row.can]))
+    expect(await can()).toMatchObject({ [LIVE]: expect.arrayContaining(['model']), [COLD]: expect.arrayContaining(['model']) }); for (const id of [UNJOINED, ARCHIVED]) expect((await can())[id]).not.toContain('model')
+    controllerSelect = undefined as never; expect((await can())[LIVE]).not.toContain('model'); expect(await choose()).toMatchObject({ status: 501, json: { code: 'no-model-api' } }); expect((await look()).status).toBe(200)
+    catalog = undefined; expect(await look()).toMatchObject({ status: 501, json: { code: 'no-model-api' } })
+    for (const [headers, status] of [[{}, 401], [{ cookie: 'login=ok', [OWNER_DELEGATE_HEADER]: 'invalid' }, 403]] as const) for (const [method, body] of [['GET', undefined], ['POST', { id: LIVE }]] as const) expect((await call(method, `${path}?id=${LIVE}`, headers, body)).status).toBe(status)
+    expect((await call('PUT', path)).status).toBe(405)
   })
 })
 
@@ -314,9 +418,9 @@ describe('sessions and read', () => {
   })
   it('a row says what can be done with its session: only one with a log can be read, only one that joined hears a word, only one that is loaded can be stopped', async () => {
     const can = async (): Promise<unknown> => { const { json } = await call('GET', '/__dsh_a2a/user/sessions'); return Object.fromEntries((json.sessions as Array<{ id: string; can: string[] }>).map(row => [row.id, row.can])) }
-    expect(await can()).toEqual({ [LIVE]: ['read', 'say', 'stop'], [COLD]: ['say'], [UNJOINED]: [], [ARCHIVED]: [] })
+    expect(await can()).toEqual({ [LIVE]: ['read', 'say', 'stop', 'model'], [COLD]: ['say', 'model'], [UNJOINED]: [], [ARCHIVED]: [] })
     for (const id of [COLD, UNJOINED, ARCHIVED]) logs.set(id, 5)
-    expect(await can()).toEqual({ [LIVE]: ['read', 'say', 'stop'], [COLD]: ['read', 'say'], [UNJOINED]: ['read'], [ARCHIVED]: ['read'] })
+    expect(await can()).toEqual({ [LIVE]: ['read', 'say', 'stop', 'model'], [COLD]: ['read', 'say', 'model'], [UNJOINED]: ['read'], [ARCHIVED]: ['read'] })
   })
 
   it('says what each session said last: a loaded one from its events, another from its log, which is read again only when it was written to', async () => {

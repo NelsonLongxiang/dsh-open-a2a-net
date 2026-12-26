@@ -20,9 +20,10 @@ import { OwnerReleases, releaseFile, RELEASE_POLL_MS } from '../user-session-rel
 import { bindOwnerCancel, stopOwnerSession } from '../user-session-stop.ts'
 import { ownerQueue, takeOwnerWordsBack, wordsFor, type QueueDeps } from '../user-session-queue.ts'
 import type { ModelChoice, SessionResets } from '../user-session-reset.ts'
+import { chooseModel, choiceIn, hostModels, modelNow, ownerModels, type HostModels } from '../user-session-model.ts'
 import type { OwnerDelegates } from '../superagent/host/owner-delegate.ts'
 import { isTranscriptBufferCapError, TRANSCRIPT_DEFAULT_LIMIT, TRANSCRIPT_ENTRY_TEXT_CAP, TRANSCRIPT_MAX_LIMIT, TRANSCRIPT_PAGE_CHARS_MAX } from '../session-transcript.ts'
-import { atWork, listUserSessions, newOwnerAuditRequestId, standsNow, OWNER_PROMPT_BODY_MAX_BYTES, OWNER_REQUEST_ID, OWNER_REQUEST_ID_HEADER, PromptIdempotency, ownerSeat, ownerLiveSeat, ownerSeatState, goalCommand, prepareOwnerPrompt, type HostCommands, type PromptAgent, type SeatRole } from '../user-sessions.ts'
+import { atWork, listUserSessions, newOwnerAuditRequestId, standsNow, OWNER_PROMPT_BODY_MAX_BYTES, OWNER_REQUEST_ID, OWNER_REQUEST_ID_HEADER, PromptIdempotency, ownerSeat, ownerLiveSeat, ownerSeatState, goalCommand, prepareOwnerPrompt, type HostCommands, type PromptAgent, type SeatRole, type UserRefusal } from '../user-sessions.ts'
 import { registerFace } from './route-policy.ts'
 import { readMachineReport, REPORT_BODY_MAX_BYTES, REPORTED_ID_SHAPE, reporterOf, SAID_MAX, type MachineReports, type OwnerMatter } from '../machine-reports.ts'
 import type { Machine } from '../machine.ts'
@@ -54,6 +55,8 @@ export interface UserSessionFaceDeps {
   readonly teamOf: (agent: unknown) => string
   /** The name and team of a session the host unloaded for being idle. */
   readonly asleepRow?: (id: string) => { readonly name?: string | undefined; readonly team: string; readonly choice?: ModelChoice | null | undefined } | undefined
+  /** Reads the host's list of its stored sessions again. Until then `asleepRow` leaves out the model of one that was loaded since it was read last. */
+  readonly readStored?: () => Promise<void>
   readonly roleOf: (id: string) => SeatRole
   readonly memberAccept?: { get(id: string): boolean | undefined; set(id: string, accepting: boolean): void }
   /** Mark a live session as holding text from beyond this host. */
@@ -91,7 +94,7 @@ const PAGE_LOADS_ANY = 'The host\'s own page loads a session whatever room there
 export function userSessionRefusalNext(code: string, why?: unknown): string {
   switch (code) {
     case 'method':
-      return 'use the documented HTTP method (GET for sessions/session/state/releases; POST for a machine report to sessions and for model/release/stop/prompt)'
+      return 'use the HTTP method that error names: at these addresses GET reads and POST does something'
     case 'report':
       return 'send { machine: { id, name }, home, sessions: [...] } as a2a-net user report does, with the named field put right'
     case 'machines-full':
@@ -156,7 +159,17 @@ export function userSessionRefusalNext(code: string, why?: unknown): string {
           return 'open the session in the host, then retry'
       }
     case 'no-model-api':
-      return 'change the session model in the DSH host UI until per-session model selection is exposed on this host'
+      return 'choose the model in the DSH host UI: this host does not let its plugins do it'
+    case 'model':
+      return 'pass provider and model as GET /__dsh_a2a/user/session/model?id=<id> lists them: the provider and the id of one row'
+    case 'effort':
+      return 'pass effort as the id of one of the efforts of that row, or leave it out for what the model does by itself'
+    case 'models':
+      return 'look at the providers in the settings of the DSH host UI, then read GET /__dsh_a2a/user/session/model?id=<id> again'
+    case 'model-unavailable':
+      return 'read GET /__dsh_a2a/user/session/model?id=<id> for the models there are now and the efforts each has, then choose again'
+    case 'model-failed':
+      return 'choose again, the same request_id will do: that waits for a reset under way. After it GET /__dsh_a2a/user/session/model?id=<id> says in current which model the session has'
     case 'not-saved':
       return 'configure and check write permissions for the host release store, then retry'
     case 'action':
@@ -311,6 +324,10 @@ function unlessRead(req: IncomingMessage, res: ServerResponse, proof: DeferredOw
   return () => { read = true }
 }
 
+const NO_REQUEST_ID = { status: 400, response: { ok: false, code: 'request-id', error: 'request_id must be 1 to 64 of letters, digits, . _ : -' } }
+/** @param asleep - why the session is not loaded. */
+const seatRefusal = ({ status, code, error }: UserRefusal, asleep?: NotWoken): { status: number; response: Record<string, unknown> } => ({ status, response: { ok: false, code, error, ...(code === 'not-live' ? asleep : {}) } })
+
 /** A whole number in range from a query value; undefined when absent, null when present but wrong. */
 function intParam(value: string | null, min: number, max: number): number | undefined | null {
   if (value === null) return undefined
@@ -344,6 +361,9 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
   const atWorkHere = (id: string): PromptAgent | undefined => hostDeps.agent(id) ?? loaded(id) as PromptAgent | undefined
   const stopDeps = { ...hostDeps, live: (id: string) => atWorkHere(id) !== undefined, agent: atWorkHere, idem: new PromptIdempotency() }
   const queue: QueueDeps | undefined = d.queue === undefined ? undefined : { ...d.queue, agent: hostDeps.agent, joined: hostDeps.joined }, takenBack = new PromptIdempotency()
+  /** One of the host's services; undefined also while its provider is inactive. */
+  const service = (name: string): unknown => { try { return d.ctx.get(name as never) } catch { return undefined } }
+  const models = (): HostModels => hostModels(service), chosen = new PromptIdempotency()
   const releases = d.releasePath === undefined ? undefined : new OwnerReleases(releaseFile(d.releasePath), {
     deps: hostDeps,
     delegateActive: id => d.ownerDelegates?.scheduledDelegateActive(id) === true,
@@ -360,15 +380,13 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
     }, 'a2a: user session release timer')
   }
   const prove = (req: IncomingMessage, res: ServerResponse): DeferredOwnerProof | undefined => {
-    let connection: unknown
-    try { connection = d.ctx.get('connection') } catch { /* an inactive provider: the proof below refuses */ }
-    const proof = browserOwnerProof(connection, req, { deferAudit: true })
+    const proof = browserOwnerProof(service('connection'), req, { deferAudit: true })
     if (!proof.ok) { sendJson(res, proof.status, proof); return undefined }
     return proof
   }
   /** Read the body of a request that says something to one seat; a seat that sleeps is loaded before `use` runs, and as that may take half a minute, the owner is proved again. */
-  const readSeatBody = (req: IncomingMessage, res: ServerResponse, use: (body: Body, asleep?: NotWoken) => void, maxBytes: number): void => d.readJsonBody(req, res, body => {
-    if (typeof body.id !== 'string' || d.awaken === undefined) return use(body)
+  const readSeatBody = (req: IncomingMessage, res: ServerResponse, use: (body: Body, asleep?: NotWoken) => void, maxBytes: number, loads: (body: Body) => boolean = () => true): void => d.readJsonBody(req, res, body => {
+    if (typeof body.id !== 'string' || d.awaken === undefined || !loads(body)) return use(body)
     return d.awaken(body.id).then(asleep => prove(req, res) === undefined ? undefined : use(body, asleep)).catch((error: unknown) => {
       d.warn?.(`a2a: a session request failed: ${String(error)}`)
       if (!res.headersSent) sendJson(res, 500, { ok: false, code: 'deliver-failed', error: 'the request failed on this host' })
@@ -383,17 +401,18 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
   const hostSays = <T>(asked: () => T): T | undefined => { try { return asked() } catch { return undefined } }
   /** A session as the host has it in memory, whether this plugin may speak to it now or not. */
   const loaded = (id: string): { readonly session?: SessionEventSource; readonly model?: { current?(): ModelChoice | undefined } } | undefined =>
-    (d.ctx.get('agents' as never) as { get?(id: string): never } | undefined)?.get?.(id)
+    (service('agents') as { get?(id: string): never } | undefined)?.get?.(id)
+  /** The model a session of this host has: a loaded one says it, of any other the host's list. */
+  const choiceOf = (id: string): ModelChoice | null | undefined => { const agent = loaded(id); return agent === undefined ? d.asleepRow?.(id)?.choice : hostSays(() => agent.model?.current?.()) }
   /**
    * How a session of this host stands: as a loaded one holds it, or as the log of one that rests says, and the host's list where the newest page of it
    * names no model. A page is read of any session here, so this asks the host for the session too, not the network: one that has not joined is loaded as well.
    */
   const standsHere = (id: string, path: string, told: Standing = {}): Standing => {
-    const agent = loaded(id)
-    const choice = agent !== undefined ? hostSays(() => agent.model?.current?.()) : told.model === undefined ? d.asleepRow?.(id)?.choice : undefined
+    const agent = loaded(id), choice = agent !== undefined || told.model === undefined ? choiceOf(id) : undefined
     const works = agent === undefined ? { state: 'idle' as const } : atWork(agent, d.heardAt?.(id)), from = agent === undefined ? path : sessionEventsView(agent.session)
     const stands = { ...told, ...standsNow(works, (d.asked?.(id) ?? []).length > 0, () => dshLast(from, 0, LOG_MS).failed), ...(choice ? { model: choice.model, effort: choice.reasoningEffort } : {}) }
-    const host = d.ctx.get('sessionProjections' as never) as { snapshot?(session: unknown, keys: readonly string[]): { readonly values: Readonly<Record<string, unknown>> } } | undefined
+    const host = service('sessionProjections') as { snapshot?(session: unknown, keys: readonly string[]): { readonly values: Readonly<Record<string, unknown>> } } | undefined
     const held = agent === undefined ? undefined : hostSays(() => host?.snapshot?.(agent.session, ['contextPressure', 'todos']).values)
     if (held === undefined) return standing(stands)
     const { pressureTokens, projectedTokens = pressureTokens, contextWindow } = (held.contextPressure ?? {}) as Readonly<Record<string, unknown>>
@@ -468,6 +487,7 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
         name: id => { const agent = d.liveSessions.get(id); return agent === undefined ? d.asleepRow?.(id)?.name ?? id : d.nameOf(agent) },
         team: id => { const agent = d.liveSessions.get(id); return agent === undefined ? d.asleepRow?.(id)?.team ?? null : d.teamOf(agent) },
         mtimeMs: id => mtimes.get(id), heardAt: id => d.heardAt?.(id),
+        chooses: models().select !== undefined,
         waiting: id => queue === undefined ? 0 : wordsFor(queue, id)?.length ?? 0,
         reported: () => reports?.sessions() ?? [],
         reads: reporter => asks.reads(reporter),
@@ -611,14 +631,28 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
     kind: 'exact',
     path: '/__dsh_a2a/user/session/model',
     handler: d.controlRoute((req, res) => {
-      if (req.method !== 'POST') { sendJson(res, 405, { ok: false, code: 'method', error: 'POST only' }); return }
+      if (req.method !== 'GET' && req.method !== 'POST') { sendJson(res, 405, { ok: false, code: 'method', error: 'GET or POST only' }); return }
       const proof = prove(req, res); if (proof === undefined) return
-      d.readJsonBody(req, res, body => {
-        const target = ownerLiveSeat(hostDeps, body.id)
-        if (!target.ok) { sendJson(res, target.status, target); return }
-        // #951 v3: enabling writes requires a public host capability sharing image admission's sequence.
-        sendJson(res, 501, { ok: false, code: 'no-model-api', error: 'per-session model selection is unavailable' })
-      })
+      if (req.method === 'GET') {
+        const id = new URL(req.url ?? '/', 'http://x').searchParams.get('id'), seat = ownerSeat(hostDeps, id)
+        if (!seat.ok) { answer(res, proof, 'model-look', id, seatRefusal(seat), newOwnerAuditRequestId(), false); return }
+        if (!proof.commit({ action: 'model-look', target: seat.id })) { auditRefused(res); return }
+        // One that rests may have been given another since the host's list was read.
+        const now = async () => { if (d.liveSessions.get(seat.id) === undefined) await d.readStored?.(); return modelNow(choiceOf(seat.id)) }
+        return ownerModels(models(), seat.id, now).then(({ status, response }) => { sendJson(res, status, response) })
+      }
+      const read = unlessRead(req, res, proof, 'model')
+      // One that sleeps is loaded for it, unless the request says nothing that can be chosen; a reset under way is waited for.
+      readSeatBody(req, res, async (body, asleep) => {
+        read()
+        const { id, request_id, ...fields } = body as Record<string, unknown>, asked = resolveRequestIdForAction(request_id, req.headers[OWNER_REQUEST_ID_HEADER])
+        const choice = choiceIn(fields), seat = ownerLiveSeat(hostDeps, id), agent = seat.ok ? loaded(seat.id) : undefined
+        let begun = false
+        const done = !asked.ok ? NO_REQUEST_ID : 'status' in choice ? choice : !seat.ok ? seatRefusal(seat, asleep)
+          : await chooseModel(models(), chosen, { id: seat.id, choice, requestId: asked.clientRequestId, auditRequestId: asked.auditRequestId, delegateId: proof.delegate?.id ?? null, onBehalfOf: proof.onBehalfOf },
+            { now: () => modelNow(choiceOf(seat.id)), same: () => hostDeps.live(seat.id) && loaded(seat.id) === agent, commit: fields => { begun = true; return proof.commit(fields) }, warn: message => { d.warn?.(message) } })
+        answer(res, proof, 'model', id, done, asked.auditRequestId, begun)
+      }, 10_000, body => { const { request_id, ...fields } = body as Record<string, unknown>; return resolveRequestIdForAction(request_id, req.headers[OWNER_REQUEST_ID_HEADER]).ok && !('status' in choiceIn(fields)) })
     }),
   }), 'a2a: user session model route')
 
@@ -672,8 +706,7 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
           sendJson(res, 400, { ok: false, code: 'request-id', error: 'request_id must be 1 to 64 of letters, digits, . _ : -' }, { 'X-DSH-Request-Id': reqId.auditRequestId })
           return
         }
-        let cancel: ReturnType<typeof bindOwnerCancel>
-        try { cancel = bindOwnerCancel(d.ctx.get('sessionController' as never)) } catch { /* Unavailable on some hosts. */ }
+        const cancel = bindOwnerCancel(service('sessionController'))
         let auditedRequestId: string | undefined
         let stopCommitted = false
         const commitStop = (auditFields: Readonly<Record<string, unknown>>): boolean => {
@@ -712,7 +745,7 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
         const { id, key, action, request_id } = body as Record<string, unknown>, asked = resolveRequestIdForAction(request_id, req.headers[OWNER_REQUEST_ID_HEADER])
         await d.resets?.over(String(id))
         let begun = false
-        const done = !asked.ok ? { status: 400, response: { ok: false, code: 'request-id', error: 'request_id must be 1 to 64 of letters, digits, . _ : -' } }
+        const done = !asked.ok ? NO_REQUEST_ID
           : action !== 'withdraw' ? { status: 400, response: { ok: false, code: 'action', error: 'use withdraw' } }
             : await takeOwnerWordsBack(queue, takenBack, { id, key, requestId: asked.clientRequestId, auditRequestId: asked.auditRequestId, delegateId: proof.delegate?.id ?? null, onBehalfOf: proof.onBehalfOf }, fields => { begun = true; return proof.commit(fields) })
         answer(res, proof, 'queue-withdraw', id, done, asked.auditRequestId, begun)
@@ -729,7 +762,7 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
       const proof = prove(req, res); if (proof === undefined) return
       if (req.method === 'GET') {
         const id = new URL(req.url ?? '/', 'http://x').searchParams.get('id'), seat = ownerSeat(hostDeps, id)
-        if (!seat.ok) { answer(res, proof, 'reset-look', id, { status: seat.status, response: { ok: false, code: seat.code, error: seat.error } }, newOwnerAuditRequestId(), false); return }
+        if (!seat.ok) { answer(res, proof, 'reset-look', id, seatRefusal(seat), newOwnerAuditRequestId(), false); return }
         if (!proof.commit({ action: 'reset-look', target: seat.id })) { auditRefused(res); return }
         return resets.look(seat.id).then(look => { sendJson(res, 200, { ok: true, id: seat.id, ...look, ...(look.code !== undefined ? { next: userSessionRefusalNext(look.code, look.why) } : {}) }) })
       }
@@ -737,8 +770,8 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
       d.readJsonBody(req, res, body => {
         read()
         const { id, queue: words, request_id } = body as Record<string, unknown>, asked = resolveRequestIdForAction(request_id, req.headers[OWNER_REQUEST_ID_HEADER]), seat = ownerSeat(hostDeps, id)
-        const done = !asked.ok ? { status: 400, response: { ok: false, code: 'request-id', error: 'request_id must be 1 to 64 of letters, digits, . _ : -' } }
-          : !seat.ok ? { status: seat.status, response: { ok: false, code: seat.code, error: seat.error } }
+        const done = !asked.ok ? NO_REQUEST_ID
+          : !seat.ok ? seatRefusal(seat)
             : words !== undefined && words !== 'keep' && words !== 'drop' ? { status: 400, response: { ok: false, code: 'queue', error: 'queue must be keep or drop' } }
               : beginReset(resets, seat.id, words, asked, proof)
         answer(res, proof, 'reset', id, done, asked.auditRequestId, false)

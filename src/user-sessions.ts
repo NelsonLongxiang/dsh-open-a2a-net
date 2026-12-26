@@ -402,7 +402,7 @@ export interface UserSessionRow extends Omit<ReportedSession, 'state'> {
   readonly activeAt?: number
   /** The machine it runs on, and for one that another machine tells of when that was. */
   readonly machine?: Machine & { readonly seenAt?: number }
-  /** What the owner can do with it from here: `read` a page of it, `say` something to it, `stop` its turn. */
+  /** What the owner can do with it from here: `read` a page of it, `say` something to it, `stop` its turn, choose its `model`. */
   readonly can: readonly string[]
 }
 
@@ -417,6 +417,8 @@ export interface UserSessionListDeps extends UserSessionsDeps {
   mtimeMs(id: string): number | undefined
   /** When a piece of an answer last came in. */
   heardAt?(id: string): number | undefined
+  /** Whether this host lets the owner choose a session's model from here. */
+  readonly chooses?: boolean
   /** How many words wait for one that is not loaded. */
   waiting?(id: string): number
   /** What it said last. */
@@ -454,7 +456,7 @@ export function listUserSessions(deps: UserSessionListDeps, filter: { team?: str
     const seat = live ? seatState(deps.agent(id)) : {}, queued = live ? 0 : deps.waiting?.(id) ?? 0, joined = deps.joined(id), archived = deps.archived(id), hears = joined && !archived
     rows.push({
       id, name: deps.name(id), team, joined, live, archived, role: deps.role(id), harness: 'dsh', ...(deps.machine === undefined ? {} : { machine: deps.machine }),
-      can: [...(mtimeMs !== undefined ? ['read'] : []), ...(hears ? ['say'] : []), ...(hears && live ? ['stop'] : [])],
+      can: [...(mtimeMs !== undefined ? ['read'] : []), ...(hears ? ['say'] : []), ...(hears && live ? ['stop'] : []), ...(hears && deps.chooses === true ? ['model'] : [])],
       ...standsNow(live ? atWork(deps.agent(id), deps.heardAt?.(id)) : { state: 'idle' }, asked.length > 0, () => deps.failed?.(id)), ...(asked.length > 0 ? { waiting: asked } : {}),
       ...(deps.accepting?.(id) !== undefined ? { accepting: deps.accepting(id) } : {}),
       ...(live ? seat : queued > 0 ? { queued } : {}), ...(said !== undefined ? { said } : {}), ...(mtimeMs !== undefined ? { mtimeMs } : {}),
