@@ -17,6 +17,7 @@ import { createHash } from 'node:crypto'
 import { platform } from 'node:os'
 import { appendFileSync, closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
+import { LATE_MS, plain, SaidWords } from '../lib/said-words.js'
 import { readSpeaker } from '../lib/superagent/host/owner-delegate-scope.js'
 import { HARNESSES } from './report.mjs'
 
@@ -28,8 +29,7 @@ const REMEMBERED = 500
 
 // ── What goes in ──
 
-/** Words as text: their lines, and no character that a terminal takes for a key. */
-export const plain = text => text.replace(/\r\n?/g, '\n').replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, '').trim()
+export { plain }
 const pasted = text => `\u001b[200~${text}\u001b[201~`
 /** Claude Code takes a long paste for something from elsewhere, not for its user's words. Line by line, in pieces, they stand there like typed ones. */
 const inPieces = text => text.split('\n').map(line => Array.from({ length: Math.ceil([...line].length / 200) }, (_, n) => pasted([...line].slice(n * 200, n * 200 + 200).join(''))).join('')).join('\n')
@@ -147,8 +147,9 @@ const bare = text => String(text).replace(/\s+/g, '')
 const numberOf = (session, text) => createHash('sha256').update(`${session}\n${text}`).digest('hex')
 /** Who speaks when the home is of a release that does not say it: nobody else's words come here. */
 const OWNER = { kind: 'owner', id: 'owner', name: 'owner' }
-/** So long after they came here words may be written into the log: where they went in at once, and where they waited for the work before them. */
-const TAKEN_MS = 5 * 60_000, WAITED_MS = 6 * 3_600_000
+const lengthOf = path => path === undefined ? 0 : statSync(path).size
+/** A session that has been still for so long has taken up all that waited. */
+const atRest = row => row.state !== 'working' && row.why !== 'dialog' && !(row.queued > 0) && Date.now() - row.mtimeMs > LATE_MS
 /** What was written into a log after it was so long. */
 function since(path, size) {
   if (path === undefined || !existsSync(path)) return []
@@ -206,13 +207,27 @@ export function browserGate(folder, log, opens = false) {
 export function sayer(home, folder, log, { letIn = browserGate(folder, log), says = true, acp } = {}) {
   const SAID = join(folder, 'said.jsonl')
   const write = row => noteSaid(folder, row)
-  /** What came of the sayings so far, or will have come of one that is under way. One that has no outcome was cut off while it was delivered. */
+  /** What came of the sayings so far, or will have come of one that is under way: its note, and the answer to whoever asks again. One that has no outcome was cut off while it was delivered. */
   const outcomes = new Map()
-  const remember = ({ request_id: id, at, words, speaker, delivered, code, why }, answer = delivered !== undefined ? { delivered } : code !== undefined ? { code, why } : {}) => {
-    outcomes.delete(id); outcomes.set(id, { words, speaker, came: Date.parse(at) || Date.now(), answer })
+  const remember = (row, answer = row.delivered !== undefined ? { delivered: row.delivered } : row.code !== undefined ? { code: row.code, why: row.why } : {}) => {
+    outcomes.delete(row.request_id); outcomes.set(row.request_id, { ...row, answer })
     if (outcomes.size > REMEMBERED) outcomes.delete(outcomes.keys().next().value)
   }
-  if (existsSync(SAID)) for (const row of since(SAID, Math.max(0, statSync(SAID).size - 1024 * 1024))) if (row.do === undefined) { if (row.typed === true) remember(row); else outcomes.delete(row.request_id) }
+  if (existsSync(SAID)) for (const { at: _, ...row } of since(SAID, Math.max(0, statSync(SAID).size - 1024 * 1024))) if (row.do === undefined) { if (row.typed === true) remember(row); else outcomes.delete(row.request_id) }
+
+  const logOf = session => { const [harness, own] = session.split(':'), held = acp?.(); return held?.list().some(row => row.id === session) === true ? held.logOf(session) : HARNESSES[harness]?.log(home, own) }
+  /** Its row stands at this place of the log, or nobody can tell where. As long as it is being delivered that goes into the note of what came of it. */
+  const found = (id, place) => {
+    const one = outcomes.get(id)
+    if (one === undefined || one.place === place) return
+    one.place = place
+    const { answer: _, ...note } = one
+    if (note.delivered !== undefined) try { write(note) } catch { /* it is known until this program ends */ }
+  }
+  /** What is on its way into the log of each session, and the sessions that something is being typed into. */
+  const ways = new Map(), typing = new Set()
+  const wayTo = session => { if (!ways.has(session)) ways.set(session, new SaidWords(session.split(':')[0], () => logOf(session), found)); return ways.get(session) }
+  const follow = session => { try { ways.get(session)?.follow() } catch { /* it is read the next time */ } }
 
   let may = false
 
@@ -228,12 +243,14 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
     if (by.name === 'Terminal' && !(may ||= await askForTerminal())) return { code: 'window', why: 'access' }
     const window = by.name === 'Terminal' ? terminalWindow(its) : tmuxWindow(its, by)
     if (window === undefined) return { code: 'window', why: 'window' }
-    const path = HARNESSES[harness].log(home, own), size = path === undefined ? 0 : statSync(path).size, works = row.state === 'working', from = Date.now(), delivered = works ? 'queued' : 'steered'
+    const works = row.state === 'working', delivered = works ? 'queued' : 'steered'
     const look = async () => boxOf(harness, await window.screen())
     // What waits there before ours does. At rest nothing waits.
     const before = works && harness === 'antigravity' ? (await look())?.waits ?? [] : undefined
+    const size = lengthOf(HARNESSES[harness].log(home, own)), from = Date.now()
     let broke = false
-    begun(window.name)
+    // Antigravity's CLI takes up all that waits as one: behind others these get no row of their own.
+    begun(window.name, size, { still: atRest(row), alone: !(before?.length > 0) })
     // A line break behind a backslash is none for these programs, and Enter is one.
     const typed = await window.type(harness, program.typed(text) + (text.endsWith('\\') ? ' ' : ''), program.aside(home)).catch(error => {
       log(`typing for ${session} went wrong: ${error.message.split('\n')[0]}`)
@@ -246,16 +263,16 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
     /** Whether something new waits: one more than before, or another at the end, as what waited may have been taken up in the meantime. */
     const isNew = waits => waits.length > before.length || (waits.length > 0 && waits.at(-1) !== before.at(-1))
     /**
-     * Its own records say it: the words stand in its log, or it began to work. What waits Antigravity's CLI writes down only when it takes it up, and lists it
-     * over its box until then. Claude Code writes down at once that something waits, at times without the words: then they are also gone from the box, once the
-     * window has had the time to show them there.
+     * Its own records say it: the words stand in its log, or it was at rest and began to work. What waits Antigravity's CLI writes down only when it takes it
+     * up, and lists it over its box until then. Claude Code writes down at once that something waits, at times without the words: then they are also gone from
+     * the box, once the window has had the time to show them there.
      */
     const took = async ms => {
       for (const began = Date.now(); Date.now() < began + ms; await pause(200)) {
         const now = rows(), written = since(HARNESSES[harness].log(home, own), size)
         if (written.some(row => bare(row.message?.content ?? row.content ?? '').includes(mark))) return true
         // Where the typing itself went wrong the words may not have arrived, and something else have set it to work or be waiting.
-        if (!broke && now?.state === 'working' && now.since >= from) return true
+        if (!broke && !works && now?.state === 'working' && now.since >= from) return true
         const noted = !broke && Date.now() > began + 800 && written.some(row => row.operation === 'enqueue' && row.content === undefined)
         if (before === undefined && !noted) continue
         const box = await look()
@@ -280,33 +297,56 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
     const closed = letIn(browser)
     if (closed !== undefined) return closed
     const line = { request_id: id, session, browser: { name: browser.name, mark: browser.mark.slice(0, 8) }, characters: [...text].length, words, speaker: readSpeaker(speaker) ?? undefined }
+    /** Where nothing was typed the same words may come again. */
+    const over = (row, typed, told) => {
+      const note = { ...row, typed, ...told, place: outcomes.get(id)?.place }
+      if (typed) remember(note); else outcomes.delete(id)
+      write(note)
+      return told
+    }
     if (held) {
       write({ ...line, typed: true })
-      const told = currentAcp.say(session, text).then(out => ({ delivered: out === 'waits' ? 'queued' : 'steered' }), error => {
+      const told = currentAcp.say(session, text, { request_id: id }).then(out => ({ delivered: out === 'waits' ? 'queued' : 'steered' }), error => {
         log(`no words for ${session}: ${error instanceof Error ? error.message : String(error)}`)
         return { code: error?.name === 'AcpRefusal' && typeof error.code === 'string' ? error.code : 'failed' }
       })
       remember(line, told)
-      const answer = await told, typed = answer.delivered !== undefined
-      if (typed) remember({ ...line, ...answer }); else outcomes.delete(id)
-      write({ ...line, typed, ...answer })
-      return answer
+      const answer = await told
+      return over(line, answer.delivered !== undefined, answer)
     }
-    let window
+    let window, mine
+    const way = wayTo(session)
+    typing.add(session)
     // Written down before the first key: cut off after this, it is not typed a second time.
-    const { untouched, ...told } = await typeInto(session, text, name => { window = name; remember(line); write({ ...line, window, typed: true }) })
-    // Where nothing was typed the same words may come again.
-    if (window === undefined || untouched) outcomes.delete(id); else remember({ ...line, ...told })
-    write({ ...line, ...(window === undefined ? {} : { window }), typed: window !== undefined && !untouched, ...told })
-    return told
+    const { untouched, ...told } = await typeInto(session, text, (name, size, { alone, ...how }) => { window = name; mine = way.expect(alone ? id : undefined, text, size, how); remember(line); write({ ...line, window, typed: true }) })
+      .catch(error => { if (mine !== undefined) way.typed(mine, false); throw error }).finally(() => { typing.delete(session) })
+    const typed = window !== undefined && !untouched
+    follow(session)
+    if (mine !== undefined) { if (typed) way.typed(mine, told.delivered !== undefined); else way.withdraw(mine) }
+    return over({ ...line, ...(window === undefined ? {} : { window }) }, typed, told)
   }
-  /** Who said these words, written down at `time`, to that session from the home's page, as far as the notes go back; undefined for words that came another way. Antigravity writes whole seconds down. */
-  const whose = (session, text, time) => {
-    const words = numberOf(session, plain(text))
-    const one = [...outcomes.values()].findLast(({ words: its, came, answer }) => its === words && time > came - 5_000 && time < came + (answer.delivered === 'queued' ? WAITED_MS : TAKEN_MS))
-    return one && (one.speaker ?? OWNER)
+  /** This program's own line hands a word over to its session now; what this gives back is called once that has answered. */
+  const handed = (session, { text, request_id: id }) => {
+    const way = wayTo(session), mine = way.expect(id, text, lengthOf(logOf(session)), { held: true })
+    return () => { follow(session); way.answered(mine) }
   }
-  return Object.assign(say, { whose })
+  /** Who said to that session from the home's page what stands at this place of its log, and under which number, as far as the notes go back; undefined for words that came another way. */
+  const whose = (session, place) => {
+    if (ways.get(session)?.read <= place) follow(session)
+    const [id, one] = [...outcomes].find(([, one]) => one.session === session && one.place === place) ?? []
+    return one && { speaker: one.speaker ?? OWNER, request_id: id }
+  }
+  /** What waits there, as its log says it, with the number of each that came from the home's page. */
+  const numbered = (session, waits) => { follow(session); return waits.map(one => ({ ...one, request_id: ways.get(session)?.numberAt(one.place) })) }
+  /** With each report what was said is looked for, also while nobody has the page open. A session at rest has taken up all it will. */
+  const settle = rows => {
+    for (const session of [...ways.keys()]) {
+      follow(session)
+      const row = rows.find(row => row.id === session)
+      if (row !== undefined && atRest(row) && !typing.has(session)) ways.delete(session)
+    }
+  }
+  return Object.assign(say, { whose, numbered, settle, handed })
 }
 
 /** The box on this machine's screen that lets a browser in: true, false, or undefined when nobody pressed anything. Enter presses none of its buttons: somebody may be typing when it comes up. */

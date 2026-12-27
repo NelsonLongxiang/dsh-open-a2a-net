@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { zstdCompressSync } from 'node:zlib'
 import { describe, expect, it, vi } from 'vitest'
-import { dshEventsPage, dshLast, eventsPage, eventsPageOf, readEventsPage, type EventsAsked, type EventsPage, type PageEvent } from '../../src/session-events-page.ts'
+import { dshEventsPage, dshLast, eventsPage, eventsPageOf, queuedOn, readEventsPage, waitsOf, wordSteps, type EventsAsked, type EventsPage, type PageEvent } from '../../src/session-events-page.ts'
 
 /** How many packed pieces of a log were opened. */
 const opened = vi.hoisted(() => ({ pieces: 0, takes: 0 }))
@@ -120,12 +120,12 @@ describe('a page of a DSH session', () => {
     expect(events[10]!.data).toEqual({ message: { role: 'assistant', content: [text('five lids'), { type: 'image' }] } })
   })
 
-  it('says whose words they are when that came with them, and nothing else of where they came from', () => {
+  it('says whose words they are and under which number they were sent, when that came with them, and nothing else of where they came from', () => {
     const speaker = { kind: 'owner', id: 'u-1', name: 'Morgan' }, from = (source: unknown): unknown => ({ type: 'user/message', data: { content: [text('go on')], source } })
     const page = dshEventsPage(file('session.jsonl', jsonl([
-      from({ kind: 'user', speaker, clientTimeZone: 'Asia/Shanghai', delegateName: 'page' }), from({ kind: 'a2a-owner-proxy', speaker: { kind: 'agent' }, mode: 'steer' }), from({ kind: 'user', speaker: 'Morgan' }), from({ kind: 'user' }), from({ speaker }), from(null),
+      from({ kind: 'user', speaker, clientTimeZone: 'Asia/Shanghai', delegateName: 'page', requestId: 'r-1' }), from({ kind: 'a2a-owner-proxy', speaker: { kind: 'agent' }, mode: 'steer', requestId: 'a b' }), from({ kind: 'user', speaker: 'Morgan' }), from({ kind: 'user', requestId: 'r-2' }), from({ speaker }), from(null),
     ].map((row, seq) => ({ ...(row as object), seq })))), ALL)
-    expect(page.events.map(({ data }) => data.source)).toStrictEqual([{ kind: 'user', speaker }, { kind: 'a2a-owner-proxy', speaker: { kind: 'agent' } }, { kind: 'user' }, { kind: 'user' }, undefined, undefined])
+    expect(page.events.map(({ data }) => data.source)).toStrictEqual([{ kind: 'user', speaker, request_id: 'r-1' }, { kind: 'a2a-owner-proxy', speaker: { kind: 'agent' } }, { kind: 'user' }, { kind: 'user' }, undefined, undefined])
     // Another machine says it of the words that went from here into a window there.
     expect(readEventsPage(page)).toStrictEqual(page)
   })
@@ -511,11 +511,12 @@ describe('a page that another machine brings', () => {
   })
 
   it('says who spoke of words that came from the owner\'s page, in either harness: in the log they stand like typed ones', () => {
-    const speaker = { kind: 'owner', id: 'u-1', name: 'Morgan' } as const, when: unknown[] = [], whose = (said: string, time: number | undefined) => { when.push(time); return ['count the boxes', 'count\nthe boxes', 'from a peer', 'a task has ended'].includes(said) ? speaker : undefined }
-    for (const [reader, log] of [[claudeCodeEventsPage, CLAUDE], [antigravityEventsPage, AGY]] as const) {
-      const page = reader(file('spoken.jsonl', jsonl(log)), { ...ALL, whose }), spoke = page.events.flatMap(({ data }) => data.source === undefined ? [] : [data.source])
-      expect(spoke[0]).toEqual({ kind: 'user', speaker }); expect(spoke.slice(1).some(source => (source as { speaker?: unknown }).speaker !== undefined)).toBe(false); expect(brought(page)).toEqual(page)
-      const { time } = page.events.find(event => event.type === 'user/message')!; expect(time).toEqual(expect.any(Number)); expect(when.splice(0)).toContain(time)
+    const speaker = { kind: 'owner', id: 'u-1', name: 'Morgan' } as const
+    for (const [harness, log] of [['claude-code', CLAUDE], ['antigravity', AGY]] as const) {
+      const path = file('spoken.jsonl', jsonl(log)), reader = eventsPageOf[harness]!, plain = reader(path, ALL), words = plain.events.filter(({ type }) => type === 'user/message'), own = words.filter(({ data }) => (data.source as { kind: string }).kind === 'user').map(({ seq }) => seq)
+      const asked: number[] = [], page = reader(path, { ...ALL, whose: place => { asked.push(place); return place === own[0] ? { speaker, request_id: 'r-1' } : undefined } }), spoke = page.events.flatMap(({ data }) => data.source === undefined ? [] : [data.source])
+      expect(spoke[0]).toEqual({ kind: 'user', speaker, request_id: 'r-1' }); expect(spoke.slice(1).some(source => (source as { speaker?: unknown }).speaker !== undefined)).toBe(false); expect(brought(page)).toEqual(page)
+      expect(asked.sort((one, other) => one - other)).toEqual(own); expect(own.length).toBeLessThan(words.length)
     }
   })
 
@@ -528,12 +529,96 @@ describe('a page that another machine brings', () => {
     expect([long.state!.length, long.why!.length, long.model!.length, long.effort!.length, long.todos!.length, long.todos![0]!.content.length]).toEqual([32, 32, 200, 32, 200, 1000])
   })
 
+  it('has what waits for its session, each saying with the number it was sent under; one of another form is left out and takes nothing else with it', () => {
+    const queued = [{ text: 'and the lids', at: 5 }, { text: 'go', at: 6, request_id: 'r-1', cut: true }]
+    for (const waits of [queued, []]) expect(brought({ events: [], queued: waits })).toStrictEqual({ events: [], queued: waits })
+    expect(brought({ events: [], queued: 'x' })).toStrictEqual({ events: [] })
+    expect(brought({ events: [], queued: [null, 'x', { text: 5, at: 5 }, { text: 'a' }, { text: 'a', at: 'x' }, { text: 'b', at: 7, request_id: 'a b', cut: 1, by: 'x' }] })).toStrictEqual({ events: [], queued: [{ text: 'b', at: 7 }] })
+    expect(brought({ events: [], queued: Array.from({ length: 60 }, (_, at) => ({ text: 'a', at })) })!.queued).toHaveLength(50)
+  })
+
   it('is none when anything it needs is missing or of another form', () => {
     const event = (more: object): object => ({ events: [{ type: 'user/message', seq: 1, data: { content: [] }, ...more }] }), block = (one: unknown): object => event({ data: { content: [one] } }), answer = (message: unknown): object => event({ type: 'tool/result', data: { message } })
     expect(brought(event({}))).toBeDefined(); expect(brought(answer({ toolCallId: 'c', content: [] }))).toBeDefined()
     for (const bad of [null, 'x', [], {}, { events: 'x' }, { events: [], next: -1 }, { events: [], next: null }, { events: [], steps: 1.5 }, { events: [null] }, event({ type: 'other' }), event({ type: undefined }), event({ seq: undefined }), event({ seq: 'x' }), event({ time: 'now' }), event({ steps: -1 }),
       event({ data: undefined }), event({ data: { content: 'x' } }), event({ data: { content: [], source: { kind: 5 } } }), block(null), block({ type: 5 }), block({ type: 'text' }), block({ type: 'text', text: 'a', skip: 'x' }), block({ type: 'text', text: 'a', total: -1 }), block({ type: 'reasoning', text: 5 }), block({ type: 'tool-call', id: 'c', name: 'n' }),
       block({ type: 'tool-call', id: { deep: [[]] }, name: 'n', arguments: '' }), answer(null), answer({ content: [] }), answer({ toolCallId: 5, content: [] }), answer({ toolCallId: 'c' })]) expect(brought(bad), JSON.stringify(bad)).toBeUndefined()
+  })
+})
+
+describe('what waits for a Claude Code session that is at work', () => {
+  const waits = waitsOf['claude-code']!, line = (operation: string, content?: string, later = 0): unknown => ({ type: 'queue-operation', operation, timestamp: new Date(Date.parse(at) + later).toISOString(), ...(content === undefined ? {} : { content }) })
+  const taken = (prompt: unknown, more: object = {}): unknown => ({ type: 'attachment', timestamp: at, attachment: { type: 'queued_command', prompt }, ...more })
+  const left = (...rows: unknown[]): string[] => waits(file('s.jsonl', jsonl(rows))).map(({ text }) => text)
+
+  it('is what came in and was not taken up yet: in the middle of its turn, as the next one, or by a helper', () => {
+    const began = Date.parse(at); expect(waits(file('s.jsonl', jsonl([row('assistant', [text('counting')]), line('enqueue', 'and the lids', 1), line('enqueue', ' and the bottoms\n', 2)])))).toEqual([{ text: 'and the lids', at: began + 1, place: expect.any(Number) }, { text: ' and the bottoms\n', at: began + 2, place: expect.any(Number) }])
+    const both = [line('enqueue', 'one'), line('enqueue', 'two')]
+    for (const rows of [[line('remove', 'one'), taken('one')], [taken([text('one')])], [line('dequeue'), row('user', 'one')], [line('dequeue'), row('user', [text(' one\n')])], [line('remove', 'one')]]) expect(left(...both, ...rows), JSON.stringify(rows)).toEqual(['two'])
+    // What a helper is told, or its own log says, takes nothing out of this line.
+    expect(left(...both, taken('one', { isSidechain: true }), row('user', 'one', { isSidechain: true }))).toEqual(['one', 'two'])
+  })
+
+  it('is there once more when the same was said twice: of the first its log may say in two rows that it was taken', () => {
+    const twice = [line('enqueue', 'go on', 1), line('enqueue', 'go on', 2)]
+    for (const rows of [[line('remove', 'go on'), taken('go on')], [row('user', 'go on')], [line('remove', 'go on')]]) expect(left(...twice, ...rows), JSON.stringify(rows)).toEqual(['go on'])
+    for (const rows of [[line('remove', 'go on'), taken('go on'), row('user', 'go on')], [line('remove', 'go on'), row('user', 'go on')], [taken('go on'), taken('go on')]]) expect(left(...twice, ...rows), JSON.stringify(rows)).toEqual([])
+  })
+
+  it('is what came last of those that said the same: the first is taken up first', () => {
+    const at4 = [1, 2, 3, 4].map(n => line('enqueue', 'go on', n)), began = Date.parse(at), when = (...rows: unknown[]): number[] => waits(file('s.jsonl', jsonl(rows))).map(one => one.at - began), gone = row('user', 'go on')
+    expect(when(...at4, gone)).toEqual([2, 3, 4]); expect(when(...at4, gone, line('remove', 'go on'), gone)).toEqual([4]); expect(when(at4[0], at4[1], gone, at4[2], line('enqueue', 'and the lids', 9), at4[3], gone, gone)).toEqual([9, 4])
+  })
+
+  it('has the place of the row by which it came in, also as it was when the log was only so long', () => {
+    const rows = [line('enqueue', 'one'), line('enqueue', '二'), row('user', 'one')], path = file('s.jsonl', jsonl(rows)), length = (n: number): number => Buffer.byteLength(jsonl(rows.slice(0, n)))
+    expect(waits(path).map(({ place }) => place)).toEqual([length(1)]); expect(waits(path, length(2)).map(({ text, place }) => [text, place])).toEqual([['one', 0], ['二', length(1)]]); expect(waits(path, length(1)).map(({ text }) => text)).toEqual(['one'])
+  })
+
+  it('is not there once it went in together with others, as one row', () => {
+    // Such a row names the others: with one of them it has two.
+    const three = ['one', 'two\nlines', 'three'].map(words => line('enqueue', words)), all = row('user', 'one\ntwo\nlines\nthree', { mergedSendUuids: ['a', 'b'] })
+    expect(left(...three, line('enqueue', 'tw'), line('dequeue'), line('dequeue'), line('dequeue'), all)).toEqual(['tw']); expect(left(line('enqueue', 'one'), line('enqueue', 'two'), row('user', 'one\ntwo', { mergedSendUuids: ['a'] }))).toEqual([])
+    // Words that only speak of it do not take it out.
+    expect(left(line('enqueue', 'two'), row('user', 'one\ntwo\nthree'))).toEqual(['two'])
+  })
+
+  it('has no prompt of a timer, which is told by the row it had before', () => {
+    expect(left(row('user', 'look at the lids', { isMeta: true, turnOrigin: 'scheduled' }), line('enqueue', 'look at the lids'), line('enqueue', 'and I say so too'))).toEqual(['and I say so too'])
+  })
+
+  it('is nothing once somebody took it back into the box; what is said after that waits', () => { expect(left(line('enqueue', 'one'), line('popAll', 'one'), line('enqueue', 'two'))).toEqual(['two']) })
+
+  it('has no command and nothing its program says by itself', () => {
+    expect(left(line('enqueue', '<task-notification>\n<task-id>x</task-id>'), line('enqueue', '<cross-session-message from="x">'), line('enqueue', '/compact'), line('enqueue', '!ls'), line('enqueue'), { type: 'queue-operation', operation: 'enqueue', content: 'when?' }, line('enqueue', '<b>both</b> or one?'))).toEqual(['<b>both</b> or one?'])
+  })
+
+  it('is looked for at the end of its log alone, however long that is', () => { expect(left(line('enqueue', 'one'), { type: 'x', filler: 'x'.repeat(17 * 1024 * 1024) }, line('enqueue', 'two'))).toEqual(['two']) })
+
+  it('is told no longer than was asked for, with the number it was sent under', () => {
+    const waiting = [{ text: 'and the lids', at: 5, place: 0 }, { text: 'go', at: 6, request_id: 'r-1' }]; expect(queuedOn(waiting, { limit: 1, chars: 3, skip: 2 })).toStrictEqual([{ text: 'and', at: 5, cut: true }, { text: 'go', at: 6, request_id: 'r-1' }])
+    expect(queuedOn(Array.from({ length: 60 }, (_, at) => ({ text: 'a', at })), ALL)).toHaveLength(50)
+  })
+})
+
+describe('what a log tells of words on their way to a session, from a place in it on', () => {
+  const plain = (steps: ReturnType<typeof wordSteps>): unknown[] => steps.steps.map(({ place: _, at: __, ...step }) => step)
+  it('is what stands there as said, by a person or not, each with its place and its time, the oldest first', () => {
+    for (const [harness, log] of [['claude-code', CLAUDE], ['antigravity', AGY]] as const) {
+      const path = file('steps.jsonl', jsonl(log)), own = eventsPageOf[harness]!(path, ALL).events.filter(({ type }) => type === 'user/message'), whole = wordSteps(harness, path, 0), end = Buffer.byteLength(jsonl(log))
+      expect(whole).toEqual({ steps: own.map(({ seq, time, data }) => ({ place: seq, at: time, text: (data.content as Array<{ text?: string }>).map(block => block.text ?? '').join('\n'), person: (data.source as { kind: string }).kind === 'user' })), end })
+      const last = own.at(-1)!.seq; expect(wordSteps(harness, path, last).steps).toEqual(whole.steps.slice(-1)); expect(wordSteps(harness, path, last + 1).steps).toEqual([]); expect(wordSteps(harness, path, end)).toEqual({ steps: [], end })
+    }
+  })
+  it('says whether it had waited, as Claude Code does, and what came into its line, with words or without, or in a tag of its own as what its program says by itself; a row with several is nobody\'s own', () => {
+    const queue = (operation: string, content?: string): unknown => ({ type: 'queue-operation', operation, timestamp: at, ...(content === undefined ? {} : { content }) })
+    const rows = [queue('enqueue', 'go'), queue('enqueue'), queue('enqueue', '<task-notification>\nx'), queue('remove', 'go'), queue('dequeue'), row('user', 'typed', { promptSource: 'typed' }), row('user', 'the next one', { promptSource: 'suggestion_accepted' }), row('user', 'go', { promptSource: 'queued' }), row('user', 'go\non', { promptSource: 'queued', mergedSendUuids: ['a'] }), { type: 'attachment', timestamp: at, attachment: { type: 'queued_command', prompt: 'go', origin: { kind: 'human' } } }, row('user', 'over ACP', { promptSource: 'sdk' }), row('user', 'look', { isMeta: true, promptSource: 'system' })]
+    const steps = wordSteps('claude-code', file('steps.jsonl', jsonl(rows)), 0); expect(steps.steps.every(step => step.at === Date.parse(at))).toBe(true)
+    expect(plain(steps)).toEqual([{ came: true, text: 'go' }, { came: true }, { came: true, text: '<task-notification>\nx' }, { text: 'typed', person: true, waited: false }, { text: 'the next one', person: true, waited: false }, { text: 'go', person: true, waited: true }, { text: 'go', person: true, waited: true }, { text: 'over ACP', person: true }, { text: 'look', person: false }])
+  })
+  it('leaves a line that is still being written for the next time', () => {
+    const [one, two] = [jsonl([row('user', '一')]), jsonl([row('user', 'two')])], path = file('steps.jsonl', one + two.slice(0, 20)), length = Buffer.byteLength(one)
+    expect(wordSteps('claude-code', path, 0)).toMatchObject({ steps: [{ text: '一', place: 0 }], end: length }); writeFileSync(path, one + two); expect(wordSteps('claude-code', path, length)).toMatchObject({ steps: [{ text: 'two', place: length }], end: length + two.length })
   })
 })
 

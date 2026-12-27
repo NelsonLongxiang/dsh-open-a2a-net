@@ -161,7 +161,7 @@ createInterface({ input: process.stdin }).on('line', line => {
 
     // 2. Child that ignores stdin EOF and SIGTERM is escalated to SIGKILL by close()
     const stubborn = join(e.root, 'stubborn.mjs')
-    writeFileSync(stubborn, `process.on('SIGTERM', () => {}); process.stdout.write('{"jsonrpc":"2.0","id":1,"result":{"ok":true}}\\n'); setInterval(() => {}, 60000)`)
+    writeFileSync(stubborn, `process.on('SIGTERM', () => {}); process.stdout.write('{"jsonrpc":"2.0","id":1,"result":{"ok":true}}\\n'); setTimeout(() => {}, 120000)`)
     const sp = new AcpProcess({
       file: process.execPath, args: [stubborn], cwd: e.work, home: e.home, cliHome: e.dir, label: 'stubborn', log: e.log,
       onRequest: () => undefined, onNotify: () => {}, onExit: () => {},
@@ -193,7 +193,7 @@ createInterface({ input: process.stdin }).on('line', line => {
     const selfExit = join(e.root, 'self-exit.mjs')
     const marker = join(e.root, 'gc.pid')
     writeFileSync(selfExit, `import { spawn } from 'node:child_process'; import { writeFileSync } from 'node:fs'
-const g = spawn(process.execPath, ['-e', 'setInterval(() => {}, 60000)'], { stdio: 'ignore' }); g.unref()
+const g = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 120000)'], { stdio: 'ignore' }); g.unref()
 writeFileSync(${JSON.stringify(marker)}, String(g.pid)); process.exit(0)`)
     let ended = false
     const se = new AcpProcess({
@@ -255,7 +255,7 @@ createInterface({ input: process.stdin }).on('line', l => {
     const leakPipe = join(e.root, 'leak-pipe.mjs')
     const gcPidFile = join(e.root, 'leak-gc.pid')
     writeFileSync(leakPipe, `import { spawn } from 'node:child_process'; import { writeFileSync } from 'node:fs'
-const g = spawn(process.execPath, ['-e', 'process.on("SIGTERM", () => {}); setInterval(() => {}, 60000)'], { stdio: ['ignore', 'inherit', 'ignore'] })
+const g = spawn(process.execPath, ['-e', 'process.on("SIGTERM", () => {}); setTimeout(() => {}, 120000)'], { stdio: ['ignore', 'inherit', 'ignore'] })
 g.unref(); writeFileSync(${JSON.stringify(gcPidFile)}, String(g.pid)); process.exit(0)`)
     let exited = false
     const lp = new AcpProcess({

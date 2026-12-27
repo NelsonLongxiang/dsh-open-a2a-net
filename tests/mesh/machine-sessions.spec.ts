@@ -359,6 +359,9 @@ describe('a2a-net user report --interval --open', () => {
     expect(parsedSaid.some(r => r.do === 'open' && r.request_id === 'open-req-1' && r.session === sid && r.ok === true)).toBe(true)
     expect(parsedSaid.some(r => r.do === 'answer' && r.request_id === 'ans-req-1' && r.session === sid && r.ok === false && r.code === 'gone')).toBe(true)
 
+    const numbers = async (): Promise<unknown[]> => ((await host.ask({ session: sid, limit: 10, chars: 500 })).page as { events: Array<{ data: { source?: Record<string, unknown> } }> }).events.flatMap(({ data }) => data.source?.request_id ?? [])
+    expect(await numbers()).toEqual(['say-secret-1', 'say-restart-1'])
+
     // Stop reporter, restart, resend same request_id -> replayed without running a second turn!
     proc.child.kill('SIGTERM')
     expect((await proc.closed).code).toBe(0)
@@ -369,6 +372,7 @@ describe('a2a-net user report --interval --open', () => {
     const replayRes = await host.ask({ session: sid, text: '/status check', request_id: 'say-restart-1' })
     expect(replayRes.said).toEqual({ delivered: 'steered', replayed: true })
     expect(readLog(sb.logFile).filter(e => e.event === 'turn-done' && e.text === '/status check')).toHaveLength(1)
+    expect(await numbers()).toEqual(['say-secret-1', 'say-restart-1'])
     proc2.child.kill('SIGTERM')
     expect((await proc2.closed).code).toBe(0)
   })
@@ -429,7 +433,7 @@ describe('a2a-net user report --interval --open', () => {
     expect(waitRes.code).toBe(0)
 
     await host.ask({ session: 'claude-code:dup-cc-1', text: '[[ask]] edit' })
-    await host.ask({ session: 'claude-code:dup-cc-1', text: 'after-ask' })
+    await host.ask({ session: 'claude-code:dup-cc-1', text: 'after-ask', request_id: 'r-2' })
 
     const row = await waitFor(() => {
       const latest = host.reports.at(-1)?.body.sessions ?? []
@@ -453,6 +457,11 @@ describe('a2a-net user report --interval --open', () => {
       ],
     })
     expect(row.asks).toHaveLength(1)
+    // What waits behind the question stands on its page, under the number it was sent with.
+    const page = async (more: object = {}) => (await host.ask({ session: 'claude-code:dup-cc-1', limit: 10, chars: 5, ...more })).page as { queued?: unknown[] }
+    expect((await page()).queued).toEqual([{ text: 'after', at: expect.any(Number), request_id: 'r-2', cut: true }]); expect(await page({ before: 1 })).not.toHaveProperty('queued')
+    expect((await host.ask({ does: { do: 'answer', session: 'claude-code:dup-cc-1', key: row.asks![0]!.key, option: row.asks![0]!.options[0]!.key } })).did).toMatchObject({ ok: true })
+    while ((await page()).queued?.length !== 0) await new Promise(done => setTimeout(done, 50))
     expect((row.waiting as Array<{ key?: string }>)[1]?.key).toBe(row.asks![0]!.key)
     proc.child.kill('SIGTERM')
     await proc.closed
@@ -471,8 +480,10 @@ describe('a2a-net user report --interval --open', () => {
     const sid = opened.did.id as string
     expect(sid).toBe('antigravity:agy-concurrent')
 
-    await host.ask({ session: sid, text: 'hello-log' })
-    await waitFor(() => readLog(sb.logFile).some(e => e.event === 'turn-done' && e.text === 'hello-log'))
+    for (const n of [1, 2]) {
+      await host.ask({ session: sid, text: 'hello-log', request_id: `r-${String(n)}` })
+      await waitFor(() => readLog(sb.logFile).filter(e => e.event === 'turn-done' && e.text === 'hello-log').length === n)
+    }
 
     await host.ask({ session: sid, text: '[[delay:1500]] slow-turn' })
     const pSlowStop = host.ask({ does: { do: 'stop', session: sid } })
@@ -484,7 +495,11 @@ describe('a2a-net user report --interval --open', () => {
     expect(pageAns.page?.events?.length).toBeGreaterThanOrEqual(2)
     expect(['working', 'idle']).toContain(pageAns.page?.now?.state)
     expect(JSON.stringify(pageAns.page)).toContain('reply:hello-log')
+    expect((pageAns.page.events as { data: { source?: Record<string, unknown> } }[]).flatMap(({ data }) => data.source?.request_id ?? [])).toEqual(['r-1', 'r-2'])
     expect((await pSlowStop).did).toEqual({ ok: true, stopped: true })
+    // Nobody has the page open when this is taken up: with the next report it is known all the same
+    void host.ask({ session: sid, text: '[[delay:300]] slow-turn', request_id: 'r-4' }); expect((await host.ask({ session: sid, text: 'last', request_id: 'r-5' })).said).toEqual({ delivered: 'queued' })
+    await waitFor(() => readFileSync(join(sb.cliHome, 'said.jsonl'), 'utf8').trim().split('\n').some(line => { const { request_id, place } = JSON.parse(line) as Record<string, unknown>; return request_id === 'r-5' && typeof place === 'number' }))
     proc.child.kill('SIGTERM')
     await proc.closed
   })
@@ -894,10 +909,10 @@ describe('a2a-net user report --interval --open', () => {
 
     // What is said to it from the page is the owner's there, and the same words of an hour ago are not
     const speaker = { kind: 'owner', id: 'u-1', name: 'Morgan' }
-    expect((await host.ask({ session: `claude-code:${rawId}`, text: 'hi', speaker })).said).toEqual({ delivered: 'steered' })
+    expect((await host.ask({ session: `claude-code:${rawId}`, text: 'hi', speaker, request_id: 'hi-1' })).said).toEqual({ delivered: 'steered' })
     await waitFor(() => readLog(sb.logFile).some(e => e.event === 'turn-done' && e.text === 'hi'))
     const { events } = (await host.ask({ session: `claude-code:${rawId}`, limit: 10, chars: 500 })).page as { events: Array<{ type: string; data: Record<string, unknown> }> }
-    expect(events.filter(e => e.type === 'user/message').map(e => e.data.source)).toEqual([{ kind: 'user' }, { kind: 'user', speaker }])
+    expect(events.filter(e => e.type === 'user/message').map(e => e.data.source)).toEqual([{ kind: 'user' }, { kind: 'user', speaker, request_id: 'hi-1' }])
 
     // Its program ends in the middle of a round: it is held here all the same, and not told as a closed one beside that
     await host.ask({ session: `claude-code:${rawId}`, text: '[[crash]]' })

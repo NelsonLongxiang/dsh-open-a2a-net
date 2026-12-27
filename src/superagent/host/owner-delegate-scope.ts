@@ -101,6 +101,9 @@ export function readOnBehalfOf(raw: string | string[] | undefined): OnBehalfOf |
   try { return personIn(JSON.parse(raw) as Partial<OnBehalfOf> | null) } catch { return null }
 }
 
+/** The number a request brings, under which it is done once however often it is sent. */
+export const OWNER_REQUEST_ID = /^[A-Za-z0-9._:-]{1,64}$/
+
 /** Whose words a prompt brings: the owner's own (optionally via a named deputy), those of a colleague, or an agent's that speaks for somebody. */
 export interface Speaker extends Partial<OnBehalfOf> { readonly kind: 'owner' | 'colleague' | 'agent'; readonly via?: OnBehalfOf }
 

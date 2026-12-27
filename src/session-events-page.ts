@@ -11,7 +11,7 @@ import { closeSync, fstatSync, openSync, readSync } from 'node:fs'
 import { zstdDecompressSync } from 'node:zlib'
 import type { IndexedEvents } from './session-events.ts'
 import { questionLine } from './owner-asks.ts'
-import { readSpeaker, type Speaker } from './superagent/host/owner-delegate-scope.ts'
+import { OWNER_REQUEST_ID, readSpeaker, type Speaker } from './superagent/host/owner-delegate-scope.ts'
 import { scanZstdFramesFromFd, TRANSCRIPT_MAX_DECOMPRESSED_BYTES, TRANSCRIPT_MAX_STREAMING_TAIL_BYTES } from './session-transcript.ts'
 
 /** How much of a log one page may cost to read, up to its first event and from there on, and how much text it may hold. A page that ends for it says where to go on. */
@@ -42,9 +42,13 @@ export interface EventsAsked {
   readonly skip?: number
   /** Only what was said, with the number of steps between. */
   readonly said?: boolean
-  /** Of a harness's log: who said this from the owner's page, by the words and when they were written down. In the log they stand like words typed into the window. */
-  readonly whose?: (text: string, time: number | undefined) => Speaker | undefined
+  /** Of a harness's log: who said what stands at this place from the owner's page. In the log such words stand like those typed into the window. */
+  readonly whose?: (place: number) => FromPage | undefined
 }
+/** Who said something from the owner's page, and the number it was sent under. */
+export interface FromPage { readonly speaker: Speaker; readonly request_id?: string }
+/** What somebody said to a session that it has not read yet. */
+export interface Waiting { readonly text: string; readonly at: number; readonly request_id?: string; readonly cut?: true }
 /** How a session stands at the moment its newest page is read. What is not known is left out. */
 export interface Standing {
   /** As on the owner's list, with the reason when it has stopped. */
@@ -66,6 +70,8 @@ export interface EventsPage {
   readonly events: readonly PageEvent[]
   /** On the newest page only. */
   readonly now?: Standing
+  /** On the newest page only, the oldest first: what people said to it that it has not read yet. Absent where that cannot be told, and of a DSH session, which has a queue of its own to ask. */
+  readonly queued?: readonly Waiting[]
   /** The `before` to go on with. Absent when the log's beginning was reached; a page that was full just there still has it. */
   readonly next?: number
   /** Steps read already that belong to the last words on the page before this one. */
@@ -294,6 +300,20 @@ function blocks(content: unknown): Block[] {
   })
 }
 
+/** Who spoke and under which number, from what is written with a message; nothing where nobody is named. */
+const saidBy = (speaker: unknown, number: unknown): Partial<FromPage> => {
+  const who = readSpeaker(speaker)
+  return who ? { speaker: who, ...(typeof number === 'string' && OWNER_REQUEST_ID.test(number) ? { request_id: number } : {}) } : {}
+}
+/** How many of the sayings that wait a page has at most. */
+const QUEUED_MOST = 50
+const waiting = ({ text, at, request_id: number, cut }: Record<string, unknown>): Waiting[] => typeof text !== 'string' || !count(at) ? [] : [
+  { text, at, ...(typeof number === 'string' && OWNER_REQUEST_ID.test(number) ? { request_id: number } : {}), ...(cut === true ? { cut } : {}) },
+]
+/** What waits as a page has it: each text no longer than asked for. */
+export const queuedOn = (waits: readonly Waiting[], { chars }: EventsAsked): Waiting[] => waits.slice(0, QUEUED_MOST).flatMap(({ text, at, request_id }) =>
+  waiting({ ...cutBlock({ type: 'text', text }, { chars, limit: 1 }), at, request_id }))
+
 /**
  * A page as another machine brings it (src/machine-asks.ts), built anew from the fields a page has: whatever else came with it, or
  * has another form, does not go to the owner.
@@ -319,19 +339,18 @@ export function readEventsPage(value: unknown): EventsPage | undefined {
       const { type, seq } = event, data = object(event.data), message = object(data.message), source = object(data.source)
       if (!count(seq)) throw new TypeError('no place')
       const at = { seq, ...counts(event, 'time', 'steps') }
-      const who = readSpeaker(source.speaker)
-      if (type === 'user/message') return { type, ...at, data: { content: content(data.content), ...(source.kind === undefined ? {} : { source: { ...words(source, 'kind'), ...(who ? { speaker: who } : {}) } }) } }
+      if (type === 'user/message') return { type, ...at, data: { content: content(data.content), ...(source.kind === undefined ? {} : { source: { ...words(source, 'kind'), ...saidBy(source.speaker, source.request_id) } }) } }
       if (type === 'assistant/message') return { type, ...at, data: { message: { role: 'assistant', content: content(message.content) } } }
       if (type === 'tool/result') return { type, ...at, data: { message: { role: 'tool', ...words(message, 'toolCallId'), ...(message.isError === true ? { isError: true } : {}), content: content(message.content) } } }
       throw new TypeError('no event')
-    }), ...counts(page, 'next', 'steps'), ...(page.anew === true ? { anew: true } : {}), ...(page.now !== undefined ? { now: standing(page.now) } : {}) }
+    }), ...counts(page, 'next', 'steps'), ...(page.anew === true ? { anew: true } : {}), ...(page.now !== undefined ? { now: standing(page.now) } : {}), ...(Array.isArray(page.queued) ? { queued: page.queued.slice(0, QUEUED_MOST).map(object).flatMap(waiting) } : {}) }
   } catch { return undefined }
 }
 
-/** Whose words a DSH message is: the kind of its source, and who spoke when they came from outside and that was said. */
-export function sourceShown(source: unknown): { readonly kind: string; readonly speaker?: Speaker } | undefined {
-  const { kind, speaker } = object(source), who = readSpeaker(speaker)
-  return typeof kind !== 'string' ? undefined : who ? { kind, speaker: who } : { kind }
+/** Whose words a DSH message is: the kind of its source, and who spoke, with the number it was sent under, when they came from outside and that was said. */
+export function sourceShown(source: unknown): { readonly kind: string } & Partial<FromPage> | undefined {
+  const { kind, speaker, requestId } = object(source)
+  return typeof kind !== 'string' ? undefined : { kind, ...saidBy(speaker, requestId) }
 }
 
 /** The same as the host says of a session it has loaded. An effort that nobody chose is not told, and a new turn begins without to-dos. */
@@ -474,6 +493,8 @@ const antigravityEvents: EventsOf = (row, at) => {
   return content.length === 0 ? [] : [{ type: 'user/message', ...event, data: { content, source: { kind: typed === undefined ? 'host' : 'user' } } }]
 }
 
+const EVENTS_OF: Readonly<Record<string, EventsOf>> = { 'claude-code': claudeCodeEvents, antigravity: antigravityEvents }
+
 /** An answer names its model and says what the conversation takes. Words the program itself puts in the session's mouth name none. */
 const claudeCodeTells = (row: Record<string, unknown>): Tells => {
   const { model, usage, content } = object(row.message)
@@ -491,12 +512,82 @@ const antigravityTells = (row: Record<string, unknown>): Tells => {
   }
 }
 
+/** Words that went to a session, as one text. */
+const wordsIn = (event: PageEvent): string => blocksOf(event).map(block => block.text ?? '').join('\n')
+const saidByPerson = (event: PageEvent): boolean => event.type === 'user/message' && object(event.data.source).kind === 'user'
 /** Words of the owner's with who spoke, where that is known. */
 const spoken = (event: PageEvent, whose: EventsAsked['whose']): PageEvent => {
-  if (event.type !== 'user/message' || object(event.data.source).kind !== 'user') return event
-  const speaker = whose?.(blocksOf(event).map(block => block.text ?? '').join('\n'), event.time)
-  return speaker === undefined ? event : { ...event, data: { ...event.data, source: { kind: 'user', speaker } } }
+  const known = saidByPerson(event) ? whose?.(event.seq) : undefined
+  return known === undefined ? event : { ...event, data: { ...event.data, source: { kind: 'user', ...known } } }
 }
+/** What its program says by itself comes in a tag of its own, and a command is none of the words. */
+const NOT_WORDS = /^(?:<[a-z]+(?:-[a-z]+)+[\s>]|[/!])/
+/** Whether several sayings were put into one row: it names the others. */
+const isSeveral = (row: Readonly<Record<string, unknown>>): boolean => Array.isArray(row.mergedSendUuids) && row.mergedSendUuids.length > 0
+/**
+ * What people said to Claude Code that it has not read yet, the oldest first. Its log says what came in and, of most, what became of it: taken up in the
+ * middle of a turn it is taken out by name, and the words stand in a row of their own kind, at times only one of the two; as the next turn they stand in a
+ * row like any other, at times several in one. When somebody takes the line back into the box, nothing waits any more. The prompt of a timer comes in like
+ * the words of a person: it is told by the row it had before, and left out unless `all` is asked for, as is what comes in a tag of its own.
+ */
+function claudeCodeWaits(path: string, before?: number, all = false): WaitsInLog {
+  const waits: WaitsInLog = [], met = new Map<string, { out: number; amid: number; next: number; readonly late: WaitsInLog }>(), together: string[] = [], timers = new Set<string>()
+  let cost = 0
+  const its = (words: string) => { const known = met.get(words.trim()) ?? { out: 0, amid: 0, next: 0, late: [] }; met.set(words.trim(), known); return known }
+  for (const { text, at: place } of plainLinesBack(path, before)) {
+    if ((cost += text.length) > READ_MOST) break
+    if (!text.includes('"queue-operation"') && !text.includes('"type":"user"') && !text.includes('"queued_command"')) continue
+    const row = rowOf(text), { type, operation, content } = row, attachment = object(row.attachment)
+    if (type === 'queue-operation') {
+      if (operation === 'popAll') break
+      if (typeof content !== 'string') continue
+      if (operation === 'remove') its(content).out++
+      const at = Date.parse(String(row.timestamp)), of = its(content)
+      if (operation !== 'enqueue' || (!all && NOT_WORDS.test(content)) || !count(at)) continue
+      // Of the same words said more than once those that came first are gone: what is left are the last of them.
+      of.late.push({ text: content, at, place })
+      if (of.next > 0) of.next--
+      else if (of.out + of.amid > 0) { of.out = Math.max(0, of.out - 1); of.amid = Math.max(0, of.amid - 1) }
+      else if (!together.some(one => one.includes(`\n${content.trim()}\n`))) waits.push(of.late.shift()!)
+    } else if (row.isSidechain !== true && (type === 'user' || attachment.type === 'queued_command')) {
+      const said = type === 'user' ? object(row.message).content : attachment.prompt
+      const words = typeof said === 'string' ? said : (Array.isArray(said) ? said : []).map(object).flatMap(part => part.type === 'text' ? [String(part.text)] : []).join('\n')
+      its(words)[type === 'user' ? 'next' : 'amid']++
+      if (isSeveral(row)) together.push(`\n${words}\n`)
+      if (row.isMeta === true) timers.add(words.trim())
+    }
+  }
+  return waits.filter(({ text }) => all || !timers.has(text.trim())).sort((one, other) => one.place - other.place)
+}
+/** What waits, the oldest first, with the place in the log where it came in. */
+type WaitsInLog = Array<Waiting & { readonly place: number }>
+/** What waits for a session of another harness that is at work, or did when its log was only so long, by the harness; none where its log does not say it. */
+export const waitsOf: Readonly<Record<string, (path: string, before?: number, all?: boolean) => WaitsInLog>> = { 'claude-code': claudeCodeWaits }
+
+/**
+ * What a log tells of words on their way to its session: they `came` into its line, or stand there as said, by a `person` or not, and after they `waited` in
+ * the line or not. What it does not say is undefined.
+ */
+export interface WordStep { readonly place: number; readonly at: number; readonly text?: string | undefined; readonly came?: boolean; readonly person?: boolean; readonly waited?: boolean | undefined }
+/** How Claude Code says where the words of a row come from. Those of several sayings are nobody's own. */
+const WAITED: Readonly<Record<string, boolean>> = { queued: true, typed: false, suggestion_accepted: false }
+/** Those steps from a place in the log of another harness's session on, the oldest first; `end` is where to go on from the next time. */
+export function wordSteps(harness: string, path: string, from: number): { readonly steps: readonly WordStep[]; readonly end: number } {
+  const steps: WordStep[] = [], events = EVENTS_OF[harness]!
+  let end: number | undefined
+  for (const { text: line, at } of plainLinesBack(path)) {
+    const row = rowOf(line), { content } = row, time = Date.parse(String(row.timestamp ?? row.created_at))
+    // The last line may be in the middle of being written.
+    end ??= Object.keys(row).length === 0 ? at : at + Buffer.byteLength(line) + 1
+    if (at < from) break
+    if (row.type === 'queue-operation' && row.operation === 'enqueue') steps.push({ came: true, place: at, at: time, text: typeof content === 'string' ? content : undefined })
+    if (isSeveral(row)) continue
+    const waited = row.type === 'attachment' ? true : WAITED[String(row.promptSource)]
+    for (const event of events(row, at)) if (event.type === 'user/message') steps.push({ place: event.seq, at: time, text: wordsIn(event), person: saidByPerson(event), waited })
+  }
+  return { steps: steps.reverse(), end: end ?? from }
+}
+
 /** A page of a log whose lines have no number of their own that lasts: where a line begins in the file is its number. */
 const byPlace = (events: EventsOf, tells: (row: Record<string, unknown>) => Tells) => (path: string, asked: EventsAsked): EventsPage =>
   eventsPage(plainLinesBack(path, asked.before), (line, at) => { const row = rowOf(line); return { place: at, events: events(row, at).map(event => spoken(event, asked.whose)), tells: tells(row) } }, asked)

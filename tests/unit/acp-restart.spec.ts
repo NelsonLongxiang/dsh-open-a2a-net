@@ -230,7 +230,7 @@ describe('ACP sessions across restarts', () => {
     // 3. After a SIGKILLed host, orphaned grandchildren with our A2A_CLI_HOME marker are reaped,
     //    while an unrelated process in a reused PGID without that marker stays alive.
     const eReap = makeEnv('acp-reap-', cleanups)
-    const bystander = spawn(process.execPath, ['-e', 'setInterval(() => {}, 60000)'], { detached: true, stdio: 'ignore' })
+    const bystander = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 120000)'], { detached: true, stdio: 'ignore' })
     bystander.unref()
     const bystanderPid = bystander.pid!
     cleanups.push(() => { try { process.kill(-bystanderPid, 'SIGKILL') } catch { /* gone */ } })
@@ -243,7 +243,7 @@ describe('ACP sessions across restarts', () => {
       const s = await AcpSessions.at({ dir: ${JSON.stringify(eReap.dir)}, home: ${JSON.stringify(eReap.home)}, log: { warn() {} }, harnesses: [h] })
       const id = await s.open({ harness: 'fake', folder: ${JSON.stringify(eReap.work)}, asksFirst: true })
       console.log(JSON.stringify({ hostPid: process.pid, id }))
-      setInterval(() => {}, 60000)
+      setTimeout(() => {}, 120000)
     `)
     const host = spawn(process.execPath, ['--no-warnings', '--experimental-transform-types', helper], { stdio: ['ignore', 'pipe', 'pipe'] })
     cleanups.push(() => { try { host.kill('SIGKILL') } catch { /* gone */ } })

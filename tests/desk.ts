@@ -31,6 +31,8 @@ export interface Desk {
    * for good; `box noted`: while something else is written down as waiting), lists it over its box until it takes it up later, or it is lost.
    */
   takes: 'works' | 'log' | 'noted' | 'box once' | 'box' | 'box noted' | 'later' | 'lost'
+  /** What stands in its box and is taken with the next Enter, once something has been typed there. */
+  stands?: string
   /** The program that types ends with an error, before it has typed or after it, and quotes what it was given. */
   breaks: false | 'before' | 'after'
 }
@@ -89,9 +91,11 @@ function typed(text, tty) {
   const enter = text.endsWith('\\r'), words = text.replace(/\\u001b\\[20[01]~|[\\u0013\\r]/g, ''), claude = d.harness === 'claude-code'
   const log = row => { appendFileSync(d.log, JSON.stringify({ timestamp: new Date().toISOString(), created_at: new Date().toISOString(), ...row }) + '\\n') }
   const heard = words || d.stands
-  const works = () => { if (claude) writeFileSync(d.file, JSON.stringify({ ...JSON.parse(readFileSync(d.file, 'utf8')), status: 'busy', statusUpdatedAt: Date.now() })); log(claude ? { type: 'user', message: { content: heard } } : { type: 'USER_INPUT', content: heard }) }
-  if (d.takes === 'works' || (d.takes === 'box once' && words === '' && enter)) works()
-  if (d.takes === 'log') log({ type: 'queue-operation', operation: 'enqueue', content: words })
+  const works = () => { if (claude) writeFileSync(d.file, JSON.stringify({ ...JSON.parse(readFileSync(d.file, 'utf8')), status: 'busy', statusUpdatedAt: Date.now() })); log(claude ? { type: 'user', message: { content: heard }, origin: { kind: 'human' }, promptSource: 'typed' } : { type: 'USER_INPUT', step_index: 0, content: heard }) }
+  const waits = () => { log({ type: 'queue-operation', operation: 'enqueue', content: heard }) }, once = d.takes === 'box once' && words === '' && enter
+  if (d.takes === 'works' || (once && !claude)) works()
+  if (once && claude) (JSON.parse(readFileSync(d.file, 'utf8')).status === 'busy' ? waits : works)()
+  if (d.takes === 'log') waits()
   if (d.takes.endsWith('noted')) log({ type: 'queue-operation', operation: 'enqueue' })
   if (d.takes === 'later') {
     const [first, ...more] = words.split('\\n'), line = '▸ ' + first.slice(0, 20) + (more.length > 0 || first.length > 20 ? '...' : '') + ${JSON.stringify(SENDS)}
@@ -101,7 +105,7 @@ function typed(text, tty) {
 }
 `
 
-/** Set up a desk with a session at rest. `set` changes how it stands; `typed` is what went into which window, `boxes` what came up on the screen. */
+/** Set up a desk with a session at rest. `set` changes how it stands; `typed` is what went into which window, `boxes` what came up on the screen, `record` the session's log. */
 export function deskWith(first: Partial<Desk> = {}) {
   const folder = mkdtempSync(join(tmpdir(), 'a2a-desk-')), home = join(folder, 'home'), bin = join(folder, 'bin'), harness = first.harness ?? 'claude-code'
   const file = join(home, '.claude', 'sessions', '1.json'), agy = (...parts: string[]): string => join(home, '.gemini', 'antigravity-cli', ...parts)
@@ -118,7 +122,7 @@ export function deskWith(first: Partial<Desk> = {}) {
   const set = (more: Partial<Desk>): void => { desk = { ...desk, ...more }; writeFileSync(join(folder, 'desk.json'), JSON.stringify(desk)) }
   writeFileSync(log, ''); session(); set({})
   return {
-    home, bin, id: `${harness}:one`, set, session, log: (row: object) => { appendFileSync(log, `${JSON.stringify(row)}\n`) },
+    home, bin, id: `${harness}:one`, record: log, set, session, log: (row: object) => { appendFileSync(log, `${JSON.stringify(row)}\n`) },
     typed: () => rows('typed.jsonl').map(row => { if (row.tty !== 'ttys901') throw new Error(`typed into another window: ${String(row.tty)}`); return row.text as string }), boxes: () => rows('boxes.jsonl'),
     path: `${bin}:${process.env.PATH ?? ''}`,
   }

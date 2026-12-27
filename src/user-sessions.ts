@@ -20,7 +20,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { MessageId, type UserMessage } from '@deepseek-ai/dsh-llm'
 import { SESSION_ID_SHAPE } from './session-log-page.ts'
 import { sessionEventsView, turnBegan, type IndexedEvents, type SessionEventSource } from './session-events.ts'
-import { readSpeaker, scopeRefusal, type OnBehalfOf, type OwnerAction, type Speaker } from './superagent/host/owner-delegate-scope.ts'
+import { OWNER_REQUEST_ID, readSpeaker, scopeRefusal, type OnBehalfOf, type OwnerAction, type Speaker } from './superagent/host/owner-delegate-scope.ts'
 import type { Machine } from './machine.ts'
 import { isHeldSession, type OwnerMatter, type ReportedSession, type SessionElsewhere } from './machine-reports.ts'
 import type { BrokenOff } from './session-events-page.ts'
@@ -29,9 +29,9 @@ import type { Pickup } from './goal-pickup.ts'
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
     /** An owner's delegate (or the owner at the control API) putting a line into a seat; set by the host only (#951). */
-    'a2a-owner-proxy': { kind: 'a2a-owner-proxy'; delegateId?: string; delegateName: string; mode: OwnerPromptMode; onBehalfOf?: OnBehalfOf; speaker?: Speaker }
+    'a2a-owner-proxy': { kind: 'a2a-owner-proxy'; delegateId?: string; delegateName: string; requestId?: string; mode: OwnerPromptMode; onBehalfOf?: OnBehalfOf; speaker?: Speaker }
     /** What the owner said outside DSH, as if they had typed it there. Who brought it is for whoever shows it. */
-    'a2a-owner-voice': { kind: 'user'; clientTimeZone?: string; speaker: Speaker; delegateId?: string; delegateName: string }
+    'a2a-owner-voice': { kind: 'user'; clientTimeZone?: string; speaker: Speaker; delegateId?: string; delegateName: string; requestId?: string }
   }
 }
 
@@ -43,7 +43,7 @@ export const OWNER_PROMPT_BODY_MAX_BYTES = 100_000
 export const OWNER_PROMPT_IDEM_TTL_MS = 10 * 60_000
 export const OWNER_PROMPT_IDEM_MAX = 256
 
-export const OWNER_REQUEST_ID = /^[A-Za-z0-9._:-]{1,64}$/
+export { OWNER_REQUEST_ID }
 /** Optional request-correlation header (#951 S3) for user-session read/prompt/stop routes. */
 export const OWNER_REQUEST_ID_HEADER = 'x-dsh-request-id'
 /** Generate a host-side audit correlation id when a caller omits request_id (#951 S3). */
@@ -388,7 +388,7 @@ export function prepareOwnerPrompt(deps: UserSessionsDeps, input: OwnerPromptInp
   const deliver = (): OwnerPromptOutcome => {
     const agent = deps.agent(id)
     if (agent === undefined) return refuse(409, 'not-live', 'the session stopped before the line was delivered')
-    const own = speaker?.kind === 'owner', by = { delegateName: input.delegate.name, ...(input.delegate.id !== null ? { delegateId: input.delegate.id } : {}) }
+    const own = speaker?.kind === 'owner', by = { delegateName: input.delegate.name, ...(input.delegate.id !== null ? { delegateId: input.delegate.id } : {}), ...(typeof requestId === 'string' ? { requestId } : {}) }
     // A notice that cannot be made never stops the owner's line.
     let notice: string | undefined
     if (!own) try { notice = deps.ticketNotice?.(id, text) } catch { /* delivered without it */ }

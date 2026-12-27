@@ -304,7 +304,7 @@ it('a machine that says nothing for fifteen minutes is cut off, also over a rest
   vi.setSystemTime(seenAt + MACHINE_LOST_MS + 2 + MACHINE_FORGOTTEN_MS); expect(await of(again)).toBeUndefined()
 })
 
-type Page = { status: number; ok: boolean; events: Array<{ type: string; seq: number; steps?: number; data: Record<string, any> }>; now?: Record<string, unknown>; next?: number; code?: string }
+type Page = { status: number; ok: boolean; events: Array<{ type: string; seq: number; steps?: number; data: Record<string, any> }>; now?: Record<string, unknown>; queued?: unknown; next?: number; code?: string }
 const page = async (n: MeshNode, delegate: string, id: string, query = ''): Promise<Page> => {
   const res = await fetch(`${n.baseUrl}/__dsh_a2a/user/session?id=${encodeURIComponent(id)}&format=events${query}`, { headers: { 'X-DSH-Owner-Delegate': delegate } })
   return { status: res.status, ...await res.json() as object } as Page
@@ -318,11 +318,13 @@ const audit = (n: MeshNode): Array<Record<string, any>> => readFileSync(join(n.h
 
 it('the owner opens a session of another machine: its report program reads the page there and brings it', async () => {
   const n = await host(), m = machine(), cli = join(m.home, 'cli'), owner = token(n), at = new Date(T0).toISOString()
+  const waits = { type: 'queue-operation', operation: 'enqueue', timestamp: at, content: 'and the lids' }
   // Words in which a tool or a person put the sign of a broken character are taken as they stand.
   m.session('counts', { status: 'busy', name: 'counts \uFFFD' }, [
     { type: 'user', timestamp: at, message: { role: 'user', content: 'how many\n  boxes? \uFFFD' }, origin: { kind: 'human' } },
     { type: 'assistant', timestamp: at, message: { content: [{ type: 'tool_use', id: 't1', name: 'Bash', input: { command: 'ls' } }] } },
-    { type: 'user', timestamp: at, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: 'a\nb' }] } }, said(T0, 'two')])
+    { type: 'user', timestamp: at, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: 'a\nb' }] } }, said(T0, 'two'), waits])
+  conversation(m.home, 'boxes', [{ type: 'USER_INPUT', content: 'go', created_at: at }])
   mkdirSync(cli, { recursive: true }); writeFileSync(join(cli, 'owner-delegates.json'), JSON.stringify({ homes: { [n.baseUrl]: { token: token(n, 'session.report'), id: 'd-1', name: 'fixture' } } }))
   const program = spawn(process.execPath, [join(process.cwd(), 'cli', 'a2a.mjs'), 'user', 'report', '--interval', '10', '--home', n.baseUrl], { env: { PATH: process.env.PATH ?? '', HOME: m.home, A2A_CLI_HOME: cli } })
   const ended = new Promise(resolve => { program.once('close', resolve) }); open.push(async () => { program.kill(); await ended })
@@ -353,6 +355,10 @@ it('the owner opens a session of another machine: its report program reads the p
   expect(whole.now).toEqual({ state: 'working', since: T0 }); expect(last).toHaveProperty('now'); expect(await page(n, owner, 'claude-code:counts', '&before=9')).not.toHaveProperty('now')
   m.session('counts', { status: 'waiting', statusUpdatedAt: T0 + 1 }, [{ ...said(T0, ''), effort: 'high', message: { model: 'c-1', content: [{ type: 'text', text: 'red or blue?' }], usage: { input_tokens: 5, output_tokens: 1 } } }])
   expect((await page(n, owner, 'claude-code:counts')).now).toEqual({ state: 'stopped', why: 'dialog', model: 'c-1', effort: 'high', context: { used: 6 } })
+  // With it comes what people said to it that it has not read yet. At rest nothing waits; Antigravity writes nothing of it down.
+  expect([whole.queued, last.queued]).toEqual([[{ text: 'and the lids', at: T0 }], [{ text: 'a', at: T0, cut: true }]]); expect(await page(n, owner, 'claude-code:counts', '&before=9')).not.toHaveProperty('queued')
+  for (const [status, later, queued] of [['waiting', 2, whole.queued], ['idle', 3, []]] as const) { m.session('counts', { status, statusUpdatedAt: T0 + later }, [waits]); expect((await page(n, owner, 'claude-code:counts')).queued, status).toEqual(queued) }
+  const other = await page(n, owner, 'antigravity:boxes'); expect(other.events).toHaveLength(1); expect(other).not.toHaveProperty('queued')
   // The log goes away: the machine says that it cannot read it.
   writeFileSync(join(m.home, '.claude', 'projects', '-work', 'counts.jsonl'), ''); expect((await page(n, owner, 'claude-code:counts')).events).toEqual([])
   program.kill(); await ended
@@ -402,9 +408,9 @@ it('the program goes on when the home lets nobody in for a while, drops its line
   await vi.waitFor(() => { expect(brought, printed).toHaveLength(6) }, 30_000)
   expect(printed).toMatch(/\n\S+ .* reports to .* every 10 s\n/); expect(nothing[0]! - dropped).toBeGreaterThan(9_900); expect(nothing[2]! - nothing[0]!).toBeGreaterThan(1_900); expect(nothing[3]! - quiet).toBeLessThan(900)
   expect(packed).toBe(1); expect([...fields].sort()).toEqual(['harness', 'id', 'mtimeMs', 'mute', 'name', 'said', 'state'])
-  const told = { events: [expect.objectContaining({ type: 'assistant/message' })], now: { state: 'idle' } }
+  const told = { events: [expect.objectContaining({ type: 'assistant/message' })], now: { state: 'idle' }, queued: [] }
   // One that has said nothing yet has no log. A page the home does not take is followed by the word that there is none, for the owner waits.
-  expect(brought).toEqual([{ ask: 'q5' }, { ask: 'q4' }, { ask: 'q3', page: { events: [], now: { state: 'idle' } } }, { ask: 'q2', page: told }, { ask: 'q1', page: { ...told, now: {} } }, { ask: 'q1' }])
+  expect(brought).toEqual([{ ask: 'q5' }, { ask: 'q4' }, { ask: 'q3', page: { events: [], now: { state: 'idle' }, queued: [] } }, { ask: 'q2', page: told }, { ask: 'q1', page: { events: told.events, now: {} } }, { ask: 'q1' }])
   expect(printed).toMatch(/ no page of claude-code:told: payload too large\n/); expect(printed.match(/no page of/g)).toHaveLength(1)
 }, 60_000)
 
