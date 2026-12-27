@@ -14,6 +14,7 @@
  */
 import { execFile, execFileSync, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
+import { platform } from 'node:os'
 import { appendFileSync, closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { readSpeaker } from '../lib/superagent/host/owner-delegate-scope.js'
@@ -165,22 +166,27 @@ export function noteSaid(folder, row) {
 }
 
 /**
- * Shared browser allowlist (`browsers.json`) and macOS confirmation dialog for both window typing (`--say`) and ACP
+ * Shared browser allowlist (`browsers.json`) and local confirmation dialog for both window typing (`--say`) and ACP
  * session actions (`--open`). When `opens` is true, browsers previously allowed without `--open` are asked again with
  * the fuller prompt and recorded with `opens: true`. One dialog is shown at a time; decisions are appended to `said.jsonl`.
  */
 export function browserGate(folder, log, opens = false) {
+  const windows = platform() === 'win32'
   const BROWSERS = join(folder, 'browsers.json')
   const browsers = () => { try { return JSON.parse(readFileSync(BROWSERS, 'utf8')) } catch { return {} } }
   let asked
   return browser => {
     const mark = browser?.mark, name = browser?.name
     if (typeof mark !== 'string' || !/^[0-9a-f]{64}$/.test(mark) || typeof name !== 'string' || name.trim() === '') return { code: 'browser' }
+    // Leave room for the warning in the Windows dialog and reject line breaks and direction overrides.
+    if (windows && ([...name].length > 80 || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(name))) return { code: 'browser' }
     const entry = browsers()[mark] ?? {}
     if (entry.allowed === true && (!opens || entry.opens === true)) return undefined
     if (entry.allowed === false && Date.now() - entry.at < REFUSED_MS) return { code: 'browser-refused' }
     const letters = [...createHash('sha256').update(mark).digest().subarray(0, 4)].map(byte => 'ABCDEFGHJKLMNPQRSTUVWXYZ'[byte % 24]).join('')
-    asked ??= box(name, letters, opens).then(pressed => {
+    asked ??= (windows
+      ? import('./windows-session.mjs').then(({ confirmBrowser }) => confirmBrowser(name, letters, opens, BOX_S))
+      : box(name, letters, opens)).then(pressed => {
       if (pressed === undefined) return
       const rec = { name, allowed: pressed, ...(pressed && opens ? { opens: true } : {}), at: Date.now() }
       writeFileSync(`${BROWSERS}.tmp`, `${JSON.stringify({ ...browsers(), [mark]: rec }, null, 2)}\n`, { mode: 0o600 }); renameSync(`${BROWSERS}.tmp`, BROWSERS)
