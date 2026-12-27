@@ -6,6 +6,9 @@ import { gunzipSync } from 'node:zlib'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { deskWith, SCREENS, type Desk } from '../desk.ts'
 
+// This desk supplies a fake osascript. Never open the host's real Windows confirmation dialog.
+vi.mock('node:os', async original => ({ ...await original<typeof import('node:os')>(), platform: () => 'darwin' }))
+
 afterEach(() => { vi.unstubAllEnvs(); vi.restoreAllMocks() })
 const MINE = { mark: 'a'.repeat(64), name: 'Chrome · 10.0.0.1' }, OTHER = { mark: 'b'.repeat(64), name: 'Safari · 10.0.0.2' }
 const pasted = (text: string): string => `\u001b[200~${text}\u001b[201~`, ASIDE = '\u0013'
