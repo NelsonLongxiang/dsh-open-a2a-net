@@ -10,6 +10,7 @@
 import { execFileSync, spawnSync } from 'node:child_process'
 import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
+import { harnessId } from './harness.mjs'
 
 const SAID_MAX = 2000
 /** How far back a log is read for the last words: nearly always they stand in the first piece. */
@@ -33,6 +34,7 @@ export function keepWaiting(home, id, rows) {
 const START = /^[A-Z][a-z]{2} [A-Z][a-z]{2} \d{1,2} \d\d:\d\d:\d\d \d{4}$/
 /** The start of each process: a number alone may have gone to another process. Undefined where `ps` cannot tell. */
 function processStarts() {
+  if (process.platform === 'win32') return undefined
   try {
     const out = execFileSync('ps', ['-ax', '-o', 'pid=,lstart='], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, env: { ...process.env, TZ: 'UTC', LC_ALL: 'C' } })
     return new Map(out.split('\n').map(line => line.trim().split(/\s+/)).filter(words => words.length > 1).map(([pid, ...start]) => [Number(pid), start.join(' ')]))
@@ -195,8 +197,38 @@ export function antigravitySessions(home, skip = []) {
   })
 }
 
-/** The harnesses whose sessions can be told of: which there are, where the log of one lies, and what names a session in its own shell. */
+/** Indexed source factory: keeps each reader's verified path map private to one reporter instance. */
+const indexed = (kind, more = {}) => ({
+  indexed: true,
+  canSendTo: true,
+  ...more,
+  async open() {
+    const { indexedReader } = await import('../lib/reported-chats.js')
+    return indexedReader(kind, startedIn)
+  },
+})
+
+/** Unified registry of reportable harnesses: discovery, shell id, native delivery opt-in, and queue timing (`until`). */
 export const HARNESSES = {
-  'claude-code': { sessions: claudeCodeSessions, log: claudeCodeLog, tells: claudeCodeTells, shell: 'CLAUDE_CODE_SESSION_ID' },
-  antigravity: { sessions: antigravitySessions, log: antigravityLog, tells: antigravityTells, shell: 'ANTIGRAVITY_CONVERSATION_ID' },
+  'claude-code': { byDefault: true, canSendTo: true, untilQueued: 'step', sessions: claudeCodeSessions, log: claudeCodeLog, tells: claudeCodeTells, shell: 'CLAUDE_CODE_SESSION_ID' },
+  antigravity: { byDefault: true, untilQueued: 'turn', sessions: antigravitySessions, log: antigravityLog, tells: antigravityTells, shell: 'ANTIGRAVITY_CONVERSATION_ID' },
+  codex: indexed('codex'),
+  'pi-web': indexed('pi-web', { untilQueued: 'turn' }),
+}
+
+/** Validate `--sources`: default sources keep existing windows first when approaching the host's report limit. */
+export function reportSources(value) {
+  const names = Object.keys(HARNESSES)
+  if (value === undefined) return names.filter(name => HARNESSES[name].byDefault)
+  const wanted = value.split(',').map(harnessId)
+  if (wanted.some(name => !names.includes(name))) return undefined
+  return names.filter(name => wanted.includes(name))
+}
+
+/** Validate `--send-to`: explicit opt-in for native text delivery on a subset of the selected sources. */
+export function messageSources(value, sources) {
+  if (value === undefined) return []
+  const wanted = reportSources(value)
+  if (!wanted?.length || !wanted.every(name => sources?.includes(name) && HARNESSES[name].canSendTo === true)) return undefined
+  return wanted
 }

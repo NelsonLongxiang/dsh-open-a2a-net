@@ -160,9 +160,9 @@ const numberOf = (session, text) => createHash('sha256').update(`${session}\n${t
 const OWNER = { kind: 'owner', id: 'owner', name: 'owner' }
 const lengthOf = path => path === undefined ? 0 : statSync(path).size
 /** A session that has been still for so long has taken up all that waited. */
-const atRest = row => row.state !== 'working' && row.why !== 'dialog' && !(row.queued > 0) && Date.now() - row.mtimeMs > LATE_MS
+const atRest = row => row !== undefined && row.state !== 'working' && row.why !== 'dialog' && !(row.queued > 0) && Date.now() - row.mtimeMs > LATE_MS
 /** What was written into a log after it was so long. */
-function since(path, size) {
+export function since(path, size) {
   if (path === undefined || !existsSync(path)) return []
   const file = openSync(path, 'r')
   try {
@@ -178,29 +178,29 @@ export function noteSaid(folder, row) {
 }
 
 /**
- * Shared browser allowlist (`browsers.json`) and local confirmation dialog for both window typing (`--say`) and ACP
- * session actions (`--open`). When `opens` is true, browsers previously allowed without `--open` are asked again with
- * the fuller prompt and recorded with `opens: true`. One dialog is shown at a time; decisions are appended to `said.jsonl`.
+ * Shared browser allowlist (`browsers.json`) and local confirmation dialog for window typing (`--say`), native delivery
+ * (`--send-to`), and ACP session actions (`--open`). A browser that was let in for less is asked again: when it now may open
+ * sessions too (`opens`), or speak to a source that was not named then (`destinations`). One dialog is shown at a time;
+ * decisions are appended to `said.jsonl`.
  */
-export function browserGate(folder, log, opens = false) {
-  const windows = platform() === 'win32'
+export function browserGate(folder, log, opens = false, destinations = []) {
   const BROWSERS = join(folder, 'browsers.json')
   const browsers = () => { try { return JSON.parse(readFileSync(BROWSERS, 'utf8')) } catch { return {} } }
   let asked
   return browser => {
     const mark = browser?.mark, name = browser?.name
-    if (typeof mark !== 'string' || !/^[0-9a-f]{64}$/.test(mark) || typeof name !== 'string' || name.trim() === '') return { code: 'browser' }
-    // Leave room for the warning in the Windows dialog and reject line breaks and direction overrides.
-    if (windows && ([...name].length > 80 || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(name))) return { code: 'browser' }
+    // Leave room for the warning in the dialog and reject line breaks and direction overrides.
+    if (typeof mark !== 'string' || !/^[0-9a-f]{64}$/.test(mark) || typeof name !== 'string' || !name.trim() || [...name].length > 80 || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(name)) return { code: 'browser' }
     const entry = browsers()[mark] ?? {}
-    if (entry.allowed === true && (!opens || entry.opens === true)) return undefined
+    if (entry.allowed === true && (!opens || entry.opens === true) &&
+        destinations.every(dest => Array.isArray(entry.destinations) && entry.destinations.includes(dest))) return undefined
     if (entry.allowed === false && Date.now() - entry.at < REFUSED_MS) return { code: 'browser-refused' }
     const letters = [...createHash('sha256').update(mark).digest().subarray(0, 4)].map(byte => 'ABCDEFGHJKLMNPQRSTUVWXYZ'[byte % 24]).join('')
-    asked ??= (windows
-      ? import('./windows-session.mjs').then(({ confirmBrowser }) => confirmBrowser(name, letters, opens, BOX_S))
+    asked ??= (platform() === 'win32'
+      ? import('./windows-session.mjs').then(({ confirmBrowser }) => confirmBrowser(name, letters, opens, BOX_S, destinations))
       : box(name, letters, opens)).then(pressed => {
       if (pressed === undefined) return
-      const rec = { name, allowed: pressed, ...(pressed && opens ? { opens: true } : {}), at: Date.now() }
+      const rec = { name, allowed: pressed, ...(pressed && opens ? { opens: true } : {}), ...(pressed && destinations.length ? { destinations } : {}), at: Date.now() }
       writeFileSync(`${BROWSERS}.tmp`, `${JSON.stringify({ ...browsers(), [mark]: rec }, null, 2)}\n`, { mode: 0o600 }); renameSync(`${BROWSERS}.tmp`, BROWSERS)
       noteSaid(folder, { browser: { name, mark: mark.slice(0, 8) }, outcome: pressed ? 'let in' : 'refused', ...(opens ? { opens: true } : {}) })
     }).catch(error => { log(`the box for a new browser did not come up: ${error.message}`) }).finally(() => { asked = undefined })
@@ -209,24 +209,25 @@ export function browserGate(folder, log, opens = false) {
 }
 
 /**
- * Who sends the owner's words here: into a held ACP session via `acp.say()`, or typed into a terminal/tmux window (`--say`).
+ * Who sends the owner's words here: into a held ACP session via `acp.say()`, directly to a Windows client (`--send-to`),
+ * or typed into a terminal/tmux window (`--say`).
  * @param home - the home folder of the harnesses.
  * @param folder - where this client keeps what is its own: `browsers.json`, `said.jsonl`, and `pictures/`.
  * @param log - says a line to whoever looks after this program.
- * @param opts - optional `{ letIn, says, acp, fetchImage, retryMs }` wiring shared with `reporter.mjs`; `fetchImage(image, from)` brings a piece of one picture from the home.
+ * @param opts - optional `{ letIn, says, acp, fetchImage, retryMs, native, logOf }` wiring shared with `reporter.mjs`.
  */
-export function sayer(home, folder, log, { letIn = browserGate(folder, log), says = true, acp, fetchImage = async () => undefined, retryMs = 300 } = {}) {
+export function sayer(home, folder, log, { letIn = browserGate(folder, log), says = true, acp, fetchImage = async () => undefined, retryMs = 300, native, logOf: customLogOf } = {}) {
   const SAID = join(folder, 'said.jsonl')
   const write = row => noteSaid(folder, row)
   /** What came of the sayings so far, or will have come of one that is under way: its note, and the answer to whoever asks again. One that has no outcome was cut off while it was delivered. */
   const outcomes = new Map()
-  const remember = (row, answer = row.delivered !== undefined ? { delivered: row.delivered } : row.code !== undefined ? { code: row.code, why: row.why } : {}) => {
+  const remember = (row, answer = row.delivered !== undefined ? { delivered: row.delivered, ...(row.until !== undefined ? { until: row.until } : {}) } : row.code !== undefined ? { code: row.code, why: row.why } : {}) => {
     outcomes.delete(row.request_id); outcomes.set(row.request_id, { ...row, answer })
     if (outcomes.size > REMEMBERED) outcomes.delete(outcomes.keys().next().value)
   }
   if (existsSync(SAID)) for (const { at: _, ...row } of since(SAID, Math.max(0, statSync(SAID).size - 1024 * 1024))) if (row.do === undefined) { if (row.typed === true) remember(row); else outcomes.delete(row.request_id) }
 
-  const logOf = session => { const [harness, own] = session.split(':'), held = acp?.(); return held?.list().some(row => row.id === session) === true ? held.logOf(session) : HARNESSES[harness]?.log(home, own) }
+  const logOf = session => { const [harness, own] = session.split(':'), held = acp?.(); return held?.list().some(row => row.id === session) === true ? held.logOf(session) : customLogOf?.(session) ?? HARNESSES[harness]?.log?.(home, own) }
   /** Its row stands at this place of the log, or nobody can tell where. As long as it is being delivered that goes into the note of what came of it. */
   const found = (id, place) => {
     const one = outcomes.get(id)
@@ -331,20 +332,23 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
       }
       return false
     }
-    if (await took(3_000)) return { delivered }
+    const untilQueued = delivered === 'queued' ? HARNESSES[harness]?.untilQueued : undefined
+    const has = () => ({ delivered, ...(untilQueued ? { until: untilQueued } : {}) })
+    if (await took(3_000)) return has()
     // A list that had opened over the box may have taken the Enter. Otherwise it may only be slow to begin.
     if (bare((await look())?.text ?? '').includes(bare(text).slice(-20))) await window.enter()
-    return await took(5_000) ? { delivered } : { code: 'window', why: 'unsent' }
+    return await took(5_000) ? has() : { code: 'window', why: 'unsent' }
   }
 
-  /** Deliver one saying of the owner's, with its pictures, to a session that is held here or into a window: gives what the home is to be told of it. */
+  /** Deliver one saying of the owner's, with its pictures, to a held session, a native client, or a window. */
   const say = async ({ session, text: said, request_id: id, browser, speaker, images = [] }) => {
     const text = plain(String(said)), words = numberOf(session, [text, ...images.map(({ image }) => image)].join('\0')), earlier = outcomes.get(id)
     if (earlier !== undefined) return earlier.words === words ? { ...await earlier.answer, replayed: true } : { code: 'request-id-conflict' }
     if (text === '' && images.length === 0) return { code: 'text' }
     const held = () => acp?.()?.list().some(row => row.id === session) === true
+    const nativeRoute = () => native?.(session)
     /** Why they cannot go to the session as it stands now. */
-    const not = () => held() ? undefined : !says ? { code: 'window', why: 'off' } : /^[/!]/.test(text) ? { code: 'command' } : undefined
+    const not = () => held() ? undefined : nativeRoute() !== undefined ? (images.length > 0 ? { code: 'no-images' } : /^[/!]/.test(text) ? { code: 'command' } : undefined) : !says ? { code: 'window', why: 'off' } : /^[/!]/.test(text) ? { code: 'command' } : undefined
     // From a browser that has not been let in no picture is brought here either.
     const closed = not() ?? letIn(browser)
     if (closed !== undefined) return closed
@@ -371,7 +375,7 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
       if (no !== undefined) return over(line, false, no, files)
       if (held()) {
         begin(line)
-        const told = acp().say(session, text, { request_id: id, images: files }).then(out => ({ delivered: out === 'waits' ? 'queued' : 'steered' }), error => {
+        const told = acp().say(session, text, { request_id: id, images: files }).then(out => out === 'waits' ? { delivered: 'queued', until: 'turn' } : { delivered: 'steered' }, error => {
           log(`no words for ${session}: ${error instanceof Error ? error.message : String(error)}`)
           return { code: error?.name === 'AcpRefusal' && typeof error.code === 'string' ? error.code : 'failed' }
         })
@@ -379,6 +383,17 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
         leave()
         const answered = await told
         return over(line, answered.delivered !== undefined, answered, files)
+      }
+      const sendNative = nativeRoute()
+      if (sendNative !== undefined) {
+        const way = wayTo(session); let mine
+        typing.add(session)
+        const { untouched, ...told } = await Promise.resolve().then(() => sendNative(text, { since, begun: (size, row) => { begin({ ...line, native: true }); mine = way.expect(id, text, size, { still: atRest(row), peer: session.startsWith('claude-code:') }) } }))
+          .catch(() => ({ code: 'window', why: 'unsent' })).finally(() => { typing.delete(session) })
+        const typed = mine !== undefined && !untouched
+        follow(session)
+        if (mine !== undefined) { if (typed) way.typed(mine, told.delivered !== undefined); else way.withdraw(mine) }
+        return over({ ...line, native: true }, typed, told, files)
       }
       const all = formatWindowWithPictures(text, files.map(({ path }) => path))
       let window, mine, way

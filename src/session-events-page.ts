@@ -11,6 +11,7 @@ import { closeSync, fstatSync, openSync, readSync } from 'node:fs'
 import { zstdDecompressSync } from 'node:zlib'
 import type { IndexedEvents } from './session-events.ts'
 import { questionLine } from './owner-asks.ts'
+import { chatReader, type ChatKind } from './session-chat-log.ts'
 import { OWNER_REQUEST_ID, readSpeaker, type Speaker } from './superagent/host/owner-delegate-scope.ts'
 import { stripWindowPictures } from './session-pictures.ts'
 import { scanZstdFramesFromFd, TRANSCRIPT_MAX_DECOMPRESSED_BYTES, TRANSCRIPT_MAX_STREAMING_TAIL_BYTES } from './session-transcript.ts'
@@ -216,8 +217,8 @@ function wholePage(lines: LinesBack, read: LogReader, asked: EventsAsked): Event
   return page(full)
 }
 
-/** The lines of a plain log. One that `before` falls into is read whole. */
-export function* plainLinesBack(path: string, before?: number): Generator<{ text: string; at: number }> {
+/** The lines of a plain log. Read the line containing `before` whole. A limited preview omits a partial line at its older end. */
+export function* plainLinesBack(path: string, before?: number, maxBytes = Infinity): Generator<{ text: string; at: number }> {
   const file = openSync(path, 'r')
   try {
     const { size } = fstatSync(file), ahead = Buffer.allocUnsafe(64 * 1024)
@@ -227,18 +228,22 @@ export function* plainLinesBack(path: string, before?: number): Generator<{ text
       if (nl >= 0 || got === 0) { from = nl >= 0 ? at + nl + 1 : size; break }
       at += got
     }
+    // One byte beyond the window distinguishes a line starting at the boundary from part of a larger line.
+    const oldest = Math.max(0, from - maxBytes), floor = Math.max(0, oldest - 1)
     for (;;) {
       const nl = held.lastIndexOf(0x0a)
       if (nl >= 0 || from === 0) {
+        if (from + nl + 1 < oldest) return
         if (held.length > nl + 1) yield { text: held.subarray(nl + 1).toString('utf8'), at: from + nl + 1 }
         if (nl < 0) return
         held = held.subarray(0, nl)
         continue
       }
       // A line longer than a piece doubles the next: the whole of it is copied a few times, not once for every piece.
-      const piece = Buffer.allocUnsafe(Math.min(from, Math.max(PIECE, held.length)))
+      if (from <= floor) return
+      const piece = Buffer.allocUnsafe(Math.min(from - floor, Math.max(PIECE, held.length)))
       from -= piece.length
-      readSync(file, piece, 0, piece.length, from)
+      if (readSync(file, piece, 0, piece.length, from) !== piece.length) return
       held = Buffer.concat([piece, held])
     }
   } finally { closeSync(file) }
@@ -517,12 +522,28 @@ const antigravityTells = (row: Record<string, unknown>): Tells => {
   }
 }
 
+/** Claude Code wraps inbox-delivered messages in a peer envelope; strip it to recover the inner prompt text. */
+const PEER_PREFIX = 'Another Claude session sent a message:\n'
+const PEER_SUFFIX = '\n\nThis came from another Claude session'
+function unwrapPeerPrompt(text: string): string | undefined {
+  const end = text.lastIndexOf(PEER_SUFFIX)
+  return text.startsWith(PEER_PREFIX) && end > PEER_PREFIX.length ? text.slice(PEER_PREFIX.length, end) : undefined
+}
+
 /** Words that went to a session, as one text. */
 const wordsIn = (event: PageEvent): string => blocksOf(event).map(block => block.text ?? '').join('\n')
 const saidByPerson = (event: PageEvent): boolean => event.type === 'user/message' && object(event.data.source).kind === 'user'
 /** What a person said: with who spoke, where that is known, and each picture in place of where it lies on that machine. */
 const spoken = (event: PageEvent, whose: EventsAsked['whose']): PageEvent => {
-  if (!saidByPerson(event)) return event
+  if (event.type !== 'user/message') return event
+  const kind = object(event.data.source).kind
+  if (kind === 'peer') {
+    const inner = unwrapPeerPrompt(wordsIn(event))
+    if (inner === undefined) return event
+    const known = whose?.(event.seq)
+    return known === undefined ? event : { ...event, data: { ...event.data, content: [{ type: 'text', text: inner }], source: { kind: 'user', ...known } } }
+  }
+  if (kind !== 'user') return event
   const known = whose?.(event.seq), content = blocksOf(event).flatMap((block): Block[] => {
     const { text, images } = stripWindowPictures(String(block.text ?? ''))
     return images === 0 ? [block] : [...(text === '' ? [] : [{ ...block, text }]), ...Array.from({ length: images }, (): Block => ({ type: 'image' }))]
@@ -574,16 +595,28 @@ type WaitsInLog = Array<Waiting & { readonly place: number }>
 export const waitsOf: Readonly<Record<string, (path: string, before?: number, all?: boolean) => WaitsInLog>> = { 'claude-code': claudeCodeWaits }
 
 /**
- * What a log tells of words on their way to its session: they `came` into its line, or stand there as said, by a `person` or not, and after they `waited` in
- * the line or not. What it does not say is undefined.
+ * What a log tells of words on their way to its session: they `came` into its line, or stand there as said, by a `person` or via `peer` inbox, and after
+ * they `waited` in the line or not. What it does not say is undefined.
  */
-export interface WordStep { readonly place: number; readonly at: number; readonly text?: string | undefined; readonly came?: boolean; readonly person?: boolean; readonly waited?: boolean | undefined }
+export interface WordStep { readonly place: number; readonly at: number; readonly text?: string | undefined; readonly came?: boolean; readonly person?: boolean; readonly peer?: boolean; readonly waited?: boolean | undefined }
 /** How Claude Code says where the words of a row come from. Those of several sayings are nobody's own. */
 const WAITED: Readonly<Record<string, boolean>> = { queued: true, typed: false, suggestion_accepted: false }
 /** Those steps from a place in the log of another harness's session on, the oldest first; `end` is where to go on from the next time. */
 export function wordSteps(harness: string, path: string, from: number): { readonly steps: readonly WordStep[]; readonly end: number } {
-  const steps: WordStep[] = [], events = EVENTS_OF[harness]!
+  const steps: WordStep[] = []
   let end: number | undefined
+  if (harness === 'codex' || harness === 'pi-web') {
+    const read = chatReader(harness)
+    for (const { text: line, at } of plainLinesBack(path)) {
+      const row = rowOf(line)
+      end ??= Object.keys(row).length === 0 ? at : at + Buffer.byteLength(line) + 1
+      if (at < from) break
+      const entry = read(row)
+      if (entry.role === 'user' && entry.text !== undefined) steps.push({ place: at, at: entry.at ?? NaN, text: entry.text, person: true })
+    }
+    return { steps: steps.reverse(), end: end ?? from }
+  }
+  const events = EVENTS_OF[harness]!
   for (const { text: line, at } of plainLinesBack(path)) {
     const row = rowOf(line), { content } = row, time = Date.parse(String(row.timestamp ?? row.created_at))
     // The last line may be in the middle of being written.
@@ -592,7 +625,14 @@ export function wordSteps(harness: string, path: string, from: number): { readon
     if (row.type === 'queue-operation' && row.operation === 'enqueue') steps.push({ came: true, place: at, at: time, text: typeof content === 'string' ? content : undefined })
     if (isSeveral(row)) continue
     const waited = row.type === 'attachment' ? true : WAITED[String(row.promptSource)]
-    for (const event of events(row, at)) if (event.type === 'user/message') steps.push({ place: event.seq, at: time, text: wordsIn(event), person: saidByPerson(event), waited })
+    for (const event of events(row, at)) {
+      if (event.type !== 'user/message') continue
+      if (object(event.data.source).kind === 'peer') {
+        const inner = unwrapPeerPrompt(wordsIn(event))
+        if (inner !== undefined) { steps.push({ place: event.seq, at: time, text: inner, person: false, peer: true, waited: true }); continue }
+      }
+      steps.push({ place: event.seq, at: time, text: wordsIn(event), person: saidByPerson(event), waited })
+    }
   }
   return { steps: steps.reverse(), end: end ?? from }
 }
@@ -600,7 +640,22 @@ export function wordSteps(harness: string, path: string, from: number): { readon
 /** A page of a log whose lines have no number of their own that lasts: where a line begins in the file is its number. */
 const byPlace = (events: EventsOf, tells: (row: Record<string, unknown>) => Tells) => (path: string, asked: EventsAsked): EventsPage =>
   eventsPage(plainLinesBack(path, asked.before), (line, at) => { const row = rowOf(line); return { place: at, events: events(row, at).map(event => spoken(event, asked.whose)), tells: tells(row) } }, asked)
+
+/** Visible user/assistant chat page for Codex and Pi Web. Pi Web walks from the current leaf so cursors stay on the active branch. */
+const chatPage = (kind: ChatKind) => (path: string, asked: EventsAsked): EventsPage => {
+  const read = chatReader(kind)
+  return eventsPage(plainLinesBack(path, kind === 'codex' ? asked.before : undefined), (line, place) => {
+    const { at, role, text } = read(rowOf(line))
+    if (text === undefined || role === undefined) return { place, events: [] }
+    const content = [{ type: 'text', text }], event = { seq: place, ...(at !== undefined ? { time: at } : {}) }
+    return { place, events: [role === 'user'
+      ? spoken({ ...event, type: 'user/message', data: { content, source: { kind: 'user' } } }, asked.whose)
+      : { ...event, type: 'assistant/message', data: { message: { role, content } } }] }
+  }, asked)
+}
+
 /** A page of the log of another harness's session, by the harness. */
 export const eventsPageOf: Readonly<Record<string, (path: string, asked: EventsAsked) => EventsPage>> = {
   'claude-code': byPlace(claudeCodeEvents, claudeCodeTells), antigravity: byPlace(antigravityEvents, antigravityTells),
+  codex: chatPage('codex'), 'pi-web': chatPage('pi-web'),
 }

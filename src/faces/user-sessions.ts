@@ -166,6 +166,8 @@ export function userSessionRefusalNext(code: string, why?: unknown): string {
       return 'check session state via GET /__dsh_a2a/user/session/state?id=<id> and inspect host log readability before retrying'
     case 'unknown-session':
       return 'run GET /__dsh_a2a/user/sessions to list live or joined session ids on this host, then retry'
+    case 'ambiguous-session':
+      return 'more than one machine reports this session id; stop the duplicate reporter and wait for one report before retrying'
     case 'archived':
       return 'restore the session from the workspace archive and send again, or target an active (unarchived) joined session from GET /__dsh_a2a/user/sessions'
     case 'not-joined':
@@ -539,8 +541,9 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
         return large ? { status: 413, code: 'too-large', error: 'the session log is too large to read' } : { status: 500, code: 'unreadable', error: 'the session log could not be read' }
       }
     }
-    const { machine, reporter, state, why, since, activeAt } = d.machineReports?.sessions().find(row => row.id === id) ?? {}
+    const { machine, reporter, state, why, since, activeAt, ambiguous } = d.machineReports?.sessions().find(row => row.id === id) ?? {}
     if (machine === undefined || reporter === undefined) return { status: 404, code: 'unknown-session', error: 'no machine tells of this session here' }
+    if (ambiguous) return { status: 404, code: 'not-readable', error: 'more than one report has this session id' }
     const brought = asks.hears(reporter) ? await asks.ask(reporter, id, asked) : {}, page = brought === undefined ? undefined : readEventsPage((brought as { readonly page?: unknown }).page) ?? null
     if (page && asked.skip !== undefined && !readsOn(page)) return { status: 404, code: 'not-readable', error: `the a2a-net on ${machine.name} is too old to read on in a text: upgrade it there` }
     // An older program brings the page alone: how the session stood at its last report has to do.
@@ -995,7 +998,8 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
       if (!REPORTED_ID_SHAPE.test(id)) { deny(400, 'id', 'id must be a session id from GET /__dsh_a2a/user/sessions'); return }
       const row = d.machineReports?.sessions().find(r => r.id === id)
       if (row === undefined) { deny(404, 'unknown-session', 'no machine tells of this session here'); return }
-      if (row.images !== true || row.say !== true || row.state === 'lost') {
+      if (row.ambiguous) { deny(409, 'ambiguous-session', 'several machines report that session; nothing was kept'); return }
+      if (row.images !== true || row.delivery === 'native' || row.say !== true || row.state === 'lost') {
         deny(409, 'no-images', `${row.machine.name} does not accept images on this session`)
         return
       }

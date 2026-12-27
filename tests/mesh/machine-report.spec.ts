@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { bootNode, bootWithRetry, MockGuiConnection, mockGuiLogin, postJson, reservePorts, tmpHome, type MeshNode } from './harness.ts'
-import { antigravitySessions, claudeCodeSessions, keepWaiting } from '../../cli/report.mjs'
+import { antigravitySessions, claudeCodeSessions, keepWaiting, reportSources } from '../../cli/report.mjs'
 import { MACHINE_FORGOTTEN_MS, MACHINE_LOST_MS } from '../../src/machine-reports.ts'
 import { issueOwnerDelegate } from '../../src/superagent/host/owner-delegate.ts'
 import type { OwnerAction } from '../../src/superagent/host/owner-delegate-scope.ts'
@@ -43,9 +43,11 @@ function conversation(home: string, id: string, steps: Line[], { title, isOpen =
   writeFileSync(at('presence', `${id}.lock`), '')
   if (isOpen) { const lock = openSync(at('presence', `${id}.lock`), 'r'); open.push(async () => { closeSync(lock) }) }
 }
+/** Node on Windows uses USERPROFILE for homedir(). Keep the reporter out of the developer's real conversations. */
+const shellHome = (home: string) => ({ PATH: process.env.PATH ?? '', SystemRoot: process.env.SystemRoot, HOME: home, USERPROFILE: home, A2A_CLI_HOME: join(home, 'cli') })
 /** The client in the shell of a session. */
 const run = (home: string, args: string[], env: Record<string, string> = {}): Promise<{ code: number; out: string }> => new Promise(resolve => {
-  const child = spawn(process.execPath, [join(process.cwd(), 'cli', 'a2a.mjs'), ...args], { env: { PATH: process.env.PATH ?? '', HOME: home, A2A_CLI_HOME: join(home, 'cli'), ...env } })
+  const child = spawn(process.execPath, [join(process.cwd(), 'cli', 'a2a.mjs'), ...args], { env: { ...shellHome(home), ...env } })
   let out = ''
   for (const stream of [child.stdout, child.stderr]) stream.on('data', chunk => { out += String(chunk) })
   child.on('close', code => { resolve({ code: code ?? -1, out }) })
@@ -316,6 +318,171 @@ const asked = async (base: string, delegate: string, body?: object, at = `?machi
 }
 const audit = (n: MeshNode): Array<Record<string, any>> => readFileSync(join(n.home, 'a2a', 'owner-delegates-audit.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line) as Record<string, any>)
 
+it('opt-in Codex and Pi Web rows have a last reply and read-only pages from the reporting machine', async () => {
+  const n = await host(), m = machine(), { home } = m, cli = join(home, 'cli')
+  m.session('other', { status: 'idle' }, [said(T0, 'not selected')])
+  const id = '019b67d2-1071-70a6-b254-0123456789ab', timestamp = new Date(T0).toISOString()
+  const codex = join(home, '.codex'), day = join(codex, 'sessions', '2026', '01', '05')
+  const pi = join(home, '.pi', 'agent'), folder = join(pi, 'sessions', '--project--'), path = join(folder, `2026-01-05_${id}.jsonl`)
+  for (const dir of [day, folder, cli]) mkdirSync(dir, { recursive: true })
+  const lines = (...rows: Line[]) => rows.map(row => JSON.stringify({ timestamp, ...row }) + '\n').join('')
+  writeFileSync(join(codex, 'session_index.jsonl'), lines({ id, thread_name: 'Receipts' }))
+  // Desktop continuation files carry both the thread id and an independent part id.
+  const log = join(day, `rollout-2026-01-05T08-00-00-${id}_019b67d2-1071-70a6-b254-0123456789ff.jsonl`)
+  writeFileSync(log, lines(
+    { type: 'session_meta', payload: { id, source: 'cli' } },
+    { type: 'event_msg', payload: { type: 'user_message', message: 'Count receipts' } },
+    { type: 'response_item', payload: { type: 'message', role: 'developer', content: 'private' } },
+    { type: 'event_msg', payload: { type: 'agent_message', message: 'Seven receipts' } },
+  ))
+  writeFileSync(join(pi, 'pi-web-session-index.json'), JSON.stringify({ entries: { [path]: { info: { id, path, name: 'Parcels' } } } }))
+  writeFileSync(path, lines(
+    { type: 'session', id },
+    { type: 'message', id: 'u', parentId: null, message: { role: 'user', content: 'Count parcels' } },
+    { type: 'message', id: 'a', parentId: 'u', message: { role: 'assistant', content: [{ type: 'thinking', thinking: 'private' }, { type: 'text', text: 'Six parcels' }], stopReason: 'stop' } },
+  ))
+  const reporter = token(n, 'session.report'), owner = token(n, 'session.list', 'session.read')
+  writeFileSync(join(cli, 'owner-delegates.json'), JSON.stringify({ homes: { [n.baseUrl]: { token: reporter, id: 'd-1', name: 'fixture' } } }))
+  const without = await run(home, ['user', 'report', '--home', n.baseUrl])
+  expect(without, without.out).toMatchObject({ code: 0 })
+  const reported = async () => (await list(n, owner)).sessions.filter((r: { id: string }) => r.id.endsWith(id) || r.id === 'claude-code:other').map((r: { id: string }) => r.id).sort()
+  expect(await reported()).toEqual(['claude-code:other'])
+  expect((await run(home, ['user', 'report', '--sources', 'codex', '--home', n.baseUrl])).code).toBe(0)
+  expect(await reported()).toEqual([`codex:${id}`])
+  expect((await run(home, ['user', 'report', '--sources', 'codex,wrong', '--home', n.baseUrl])).code).not.toBe(0)
+  expect(await reported()).toEqual([`codex:${id}`])
+  const program = spawn(process.execPath, [join(process.cwd(), 'cli', 'a2a.mjs'), 'user', 'report', '--sources', 'codex,pi-web', '--interval', '10', '--home', n.baseUrl],
+    { env: shellHome(home) })
+  const ended = once(program, 'close')
+  open.push(async () => { program.kill(); await ended })
+  let errors = ''
+  program.stderr.on('data', chunk => { errors += String(chunk) })
+  await vi.waitFor(async () => {
+    const rows = (await list(n, owner)).sessions
+    for (const [kind, name, text] of [['codex', 'Receipts', 'Seven receipts'], ['pi-web', 'Parcels', 'Six parcels']]) {
+      expect(rows, errors).toContainEqual(expect.objectContaining({ id: `${kind}:${id}`, harness: kind, name, state: 'idle', can: ['read'], said: { text, at: T0 } }))
+    }
+  }, 20_000)
+  expect(await reported()).toEqual([`codex:${id}`, `pi-web:${id}`])
+  const visible = (await list(n, token(n, 'session.list'))).sessions.filter((row: { id: string }) => row.id.endsWith(id))
+  expect(visible).toHaveLength(2)
+  for (const row of visible) expect(row).not.toHaveProperty('said')
+  appendFileSync(log, lines({ type: 'event_msg', payload: { type: 'turn_aborted' } }))
+  const recent = await page(n, owner, `codex:${id}`, '&limit=1')
+  expect(recent).toMatchObject({ status: 200, now: { state: 'stopped', why: 'interrupted' } })
+  expect(recent.events[0]!.data.message.content).toEqual([{ type: 'text', text: 'Seven receipts' }])
+  const older = await page(n, owner, `codex:${id}`, `&before=${String(recent.next)}`)
+  expect(older.events[0]!.data.content).toEqual([{ type: 'text', text: 'Count receipts' }])
+  const piPage = await page(n, owner, `pi-web:${id}`, '&steps=none')
+  expect(piPage.events.map(e => (e.data.message ?? e.data).content[0].text)).toEqual(['Count parcels', 'Six parcels'])
+  expect(await page(n, reporter, `pi-web:${id}`)).toMatchObject({ status: 403 })
+  expect(JSON.stringify([recent, older, piPage])).not.toContain('private')
+  expect(JSON.stringify(audit(n))).not.toMatch(/parcels|receipts/i)
+  // A second computer reports a copy. Never pick an arbitrary reporter, even if only one of them answers questions.
+  const second = token(n, 'session.report')
+  expect(await send(n, second, ['codex', 'pi-web'].map(harness => row('copy', { id: `${harness}:${id}`, harness })))).toMatchObject({ status: 200 })
+  const copies = (await list(n, owner)).sessions.filter((s: { id: string }) => s.id.endsWith(id))
+  expect(copies).toHaveLength(4)
+  for (const copy of copies) expect(copy).toMatchObject({ can: [], ambiguous: true })
+  for (const kind of ['codex', 'pi-web']) {
+    const denied = await page(n, owner, `${kind}:${id}`)
+    expect(denied).toMatchObject({ status: 404, code: 'not-readable' })
+    expect(denied).not.toHaveProperty('events')
+  }
+  expect(await send(n, second, [])).toMatchObject({ status: 200 })
+  expect(await page(n, owner, `codex:${id}`)).toMatchObject({ status: 200 })
+  // A page may be requested using the previous list, before the next report removes this archived conversation.
+  writeFileSync(join(pi, 'pi-web-session-state.json'), JSON.stringify({ sessions: { [id]: { archivedAt: Date.now() } } }))
+  const withdrawn = await page(n, owner, `pi-web:${id}`)
+  expect(withdrawn).toMatchObject({ status: 404 })
+  expect(withdrawn).not.toHaveProperty('events')
+}, 45_000)
+
+it('one reporter keeps the production sources, answers pages for every selected harness and never offers to type into a read-only chat', async () => {
+  expect(reportSources()).toEqual(['claude-code', 'antigravity'])
+  expect(reportSources('pi-web,agy,claude,codex,antigravity')).toEqual(['claude-code', 'antigravity', 'codex', 'pi-web'])
+  for (const value of ['', 'codex,', 'claude-code,typo', '__proto__', 'constructor']) expect(reportSources(value)).toBeUndefined()
+
+  const n = await host(), m = machine(), { home } = m, cli = join(home, 'cli')
+  const id = '019b67d2-1071-70a6-b254-0123456789ab', timestamp = new Date(T0).toISOString()
+  const day = join(home, '.codex', 'sessions', '2026', '01', '05'), pi = join(home, '.pi', 'agent'), folder = join(pi, 'sessions', '--work--')
+  const path = join(folder, '2026-01-05_' + id + '.jsonl')
+  for (const dir of [day, folder, cli]) mkdirSync(dir, { recursive: true })
+  const lines = (...rows: Line[]) => rows.map(row => JSON.stringify({ timestamp, ...row }) + '\n').join('')
+  writeFileSync(join(home, '.codex', 'session_index.jsonl'), lines({ id, thread_name: 'Inventory' }))
+  writeFileSync(join(day, 'rollout-2026-01-05T08-00-00-' + id + '.jsonl'), lines(
+    { type: 'session_meta', payload: { id, source: 'cli', cwd: '/work/trial/inventory' } },
+    { type: 'event_msg', payload: { type: 'agent_message', message: 'Ten bags' } },
+  ))
+  writeFileSync(join(pi, 'pi-web-session-index.json'), JSON.stringify({ entries: { [path]: { info: { id, path, name: 'Orders' } } } }))
+  writeFileSync(path, lines(
+    { type: 'session', id, cwd: 'D:\\work\\trial\\orders' },
+    { type: 'message', id: 'a', parentId: null, message: { role: 'assistant', content: 'Six orders', stopReason: 'stop' } },
+  ))
+  m.session('busy', { status: 'busy' }, [said(T0, 'Checking the lids')])
+  keepWaiting(home, 'claude-code:busy', [{ what: 'Which lids?', since: T0 }])
+  // lsof identifies an open agy window on Mac and Linux. On Windows the other sources must survive its absence.
+  conversation(home, 'open', [{ type: 'PLANNER_RESPONSE', content: 'Six lids' }], { title: '"Lids"' })
+  const owner = token(n, 'session.list', 'session.read'), reporter = token(n, 'session.report')
+  writeFileSync(join(cli, 'owner-delegates.json'), JSON.stringify({ homes: { [n.baseUrl]: { token: reporter, id: 'd-1', name: 'fixture' } } }))
+  const args = ['user', 'report', '--home', n.baseUrl], all = ['--sources', 'claude-code,agy,codex,pi-web']
+  const rows = async (): Promise<Array<{ id: string; can: string[]; harness: string }>> => (await list(n, owner)).sessions.filter((r: { harness: string }) => r.harness !== 'dsh')
+  const originals = process.platform === 'win32' ? ['claude-code:busy'] : ['antigravity:open', 'claude-code:busy']
+  for (const flags of [[], [...all, '--skip', 'trial']]) {
+    const once = await run(home, [...args, ...flags])
+    expect(once, once.out).toMatchObject({ code: 0 })
+    expect((await rows()).map(r => r.id).sort()).toEqual(originals)
+  }
+  for (const flags of [['--sources', 'bad'], [...all, '--sources', 'codex'], ['--sources', 'codex', '--interval', '30', '--open', 'invalid']]) {
+    expect((await run(home, [...args, ...flags])).code).toBe(2)
+    expect((await rows()).map(r => r.id).sort()).toEqual(originals)
+  }
+  // Invalid delivery options must not replace the machine's existing report, even for a paired reporter.
+  for (const flags of [
+    [...all, '--send-to', 'codex'],
+    ['--sources', 'codex', '--interval', '30', '--send-to', 'pi-web'],
+    [...all, '--interval', '30', '--send-to', 'agy'],
+    [...all, '--interval', '30', '--send-to', 'codex', '--send-to', 'pi-web'],
+    ...(process.platform === 'win32' ? [] : [[...all, '--interval', '30', '--send-to', 'codex']]),
+  ]) {
+    const invalid = await run(home, [...args, ...flags])
+    expect(invalid).toMatchObject({ code: 2, out: expect.stringContaining('--interval SECONDS --sources LIST --send-to LIST') })
+    expect((await rows()).map(r => r.id).sort()).toEqual(originals)
+  }
+  const project = join(home, 'work')
+  mkdirSync(project)
+  const program = spawn(process.execPath, [join(process.cwd(), 'cli', 'a2a.mjs'), ...args, ...all, '--interval', '30', '--say', '--open', project], { env: shellHome(home) })
+  const ended = once(program, 'close')
+  open.push(async () => { program.kill(); await ended })
+  let errors = ''
+  program.stderr.on('data', chunk => { errors += String(chunk) })
+  program.stdout.on('data', chunk => { errors += String(chunk) })
+  const expected = [...originals, 'codex:' + id, 'pi-web:' + id]
+  await vi.waitFor(async () => {
+    const current = await rows()
+    expect(current.filter(r => r.can.includes('read')).map(r => r.id).sort(), errors).toEqual(expected)
+    const claude = current.find(r => r.harness === 'claude-code')
+    expect(claude).toMatchObject({ waiting: [{ what: 'Which lids?' }] })
+    if (process.platform === 'win32') expect(claude).toMatchObject({ can: ['read'], mute: 'window' })
+    for (const r of current.filter(r => ['pi-web', 'codex'].includes(r.harness))) {
+      expect(r.can).toEqual(['read'])
+      expect(r).not.toHaveProperty('mute')
+    }
+  }, 20_000)
+  for (const session of expected) {
+    const reply = await page(n, owner, session)
+    expect(reply, session).toMatchObject({ status: 200 })
+    expect(reply.events.length, session).toBeGreaterThan(0)
+  }
+  // Roll back by restarting the same reporter with its original arguments. A second process would overwrite the first.
+  program.kill()
+  await ended
+  const restored = await run(home, args)
+  expect(restored, restored.out).toMatchObject({ code: 0 })
+  expect((await rows()).map(r => r.id).sort()).toEqual(originals)
+  for (const kind of ['codex', 'pi-web']) expect(await page(n, owner, kind + ':' + id)).toMatchObject({ status: 404 })
+}, 60_000)
+
 it('the owner opens a session of another machine: its report program reads the page there and brings it', async () => {
   const n = await host(), m = machine(), cli = join(m.home, 'cli'), owner = token(n), at = new Date(T0).toISOString()
   const waits = { type: 'queue-operation', operation: 'enqueue', timestamp: at, content: 'and the lids' }
@@ -326,7 +493,7 @@ it('the owner opens a session of another machine: its report program reads the p
     { type: 'user', timestamp: at, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: 'a\nb' }] } }, said(T0, 'two'), waits])
   conversation(m.home, 'boxes', [{ type: 'USER_INPUT', content: 'go', created_at: at }])
   mkdirSync(cli, { recursive: true }); writeFileSync(join(cli, 'owner-delegates.json'), JSON.stringify({ homes: { [n.baseUrl]: { token: token(n, 'session.report'), id: 'd-1', name: 'fixture' } } }))
-  const program = spawn(process.execPath, [join(process.cwd(), 'cli', 'a2a.mjs'), 'user', 'report', '--interval', '10', '--home', n.baseUrl], { env: { PATH: process.env.PATH ?? '', HOME: m.home, A2A_CLI_HOME: cli } })
+  const program = spawn(process.execPath, [join(process.cwd(), 'cli', 'a2a.mjs'), 'user', 'report', '--interval', '10', '--home', n.baseUrl], { env: shellHome(m.home) })
   const ended = new Promise(resolve => { program.once('close', resolve) }); open.push(async () => { program.kill(); await ended })
   const can = async (): Promise<unknown> => (await list(n, owner)).sessions.find((s: { id: string }) => s.id === 'claude-code:counts')?.can
   await vi.waitFor(async () => { expect(await can()).toEqual(['read']) }, 15_000)
@@ -401,7 +568,7 @@ it('the program goes on when the home lets nobody in for a while, drops its line
   }).listen(0, '127.0.0.1')
   await once(home, 'listening'); const base = `http://127.0.0.1:${String((home.address() as { port: number }).port)}`, cli = join(m.home, 'cli')
   mkdirSync(cli, { recursive: true }); writeFileSync(join(cli, 'owner-delegates.json'), JSON.stringify({ homes: { [base]: { token: 'dshod_fixture', id: 'd-1', name: 'fixture' } } }))
-  const program = spawn(process.execPath, [join(process.cwd(), 'cli', 'a2a.mjs'), 'user', 'report', '--interval', '10', '--home', base], { env: { PATH: process.env.PATH ?? '', HOME: m.home, A2A_CLI_HOME: cli } }), ended = once(program, 'close')
+  const program = spawn(process.execPath, [join(process.cwd(), 'cli', 'a2a.mjs'), 'user', 'report', '--interval', '10', '--home', base], { env: shellHome(m.home) }), ended = once(program, 'close')
   program.stdout.on('data', chunk => { printed += String(chunk) })
   open.push(async () => { program.kill(); await ended; home.closeAllConnections(); home.close(); chmodSync(join(m.home, '.claude', 'sessions'), 0o700) })
   await vi.waitFor(() => { expect(printed).toMatch(/ not reported: .* answered 401 /) }, 10_000)

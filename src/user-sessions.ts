@@ -553,10 +553,10 @@ export function listUserSessions(deps: UserSessionListDeps, filter: { team?: str
     })
   }
   const told = (filter.team === undefined ? deps.reported?.() ?? [] : []).map(({ reporter, say, images, ...row }): UserSessionRow => {
-    const canSay = say === true && deps.says?.(reporter) === true
+    const canSay = !row.ambiguous && row.state !== 'lost' && say === true && deps.says?.(reporter) === true
     return {
       ...row, team: null, joined: false, live: row.state !== 'lost', archived: false, role: null,
-      can: [...(deps.reads?.(reporter) === true ? ['read'] : []), ...(canSay ? ['say'] : []), ...(canSay && images === true && row.state !== 'lost' ? ['image'] : []), ...(isHeldSession(row) && row.state !== 'lost' && deps.does?.(reporter) === true ? ['stop'] : [])],
+      can: [...(!row.ambiguous && deps.reads?.(reporter) === true ? ['read'] : []), ...(canSay ? ['say'] : []), ...(canSay && images === true && row.delivery !== 'native' ? ['image'] : []), ...(isHeldSession(row) && row.state !== 'lost' && deps.does?.(reporter) === true ? ['stop'] : [])],
     }
   })
   const newest = (a: UserSessionRow, b: UserSessionRow): number => (b.mtimeMs ?? 0) - (a.mtimeMs ?? 0) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)

@@ -12,6 +12,7 @@ import { dirname, posix, win32 } from 'node:path'
 import { readClosedSessions, type ClosedSession } from './closed-sessions.ts'
 import { readHeldRow, type HeldRow } from './harness-sessions.ts'
 import type { Machine } from './machine.ts'
+import { SESSIONS_MAX } from './report-limits.ts'
 import type { BrokenOff } from './session-events-page.ts'
 
 /** A machine that has said nothing for so long is cut off. A session that says nothing is only idle. */
@@ -19,8 +20,7 @@ export const MACHINE_LOST_MS = 15 * 60_000
 /** A machine that has said nothing for so long is forgotten. */
 export const MACHINE_FORGOTTEN_MS = 7 * 24 * 60 * 60_000
 export const REPORTS_MAX = 32
-export const REPORT_BODY_MAX_BYTES = 2 * 1024 * 1024
-const SESSIONS_MAX = 200
+export { REPORT_BODY_MAX_BYTES } from './report-limits.ts'
 /** How much a row says of a session's last words. */
 export const SAID_MAX = 2000
 
@@ -61,6 +61,8 @@ export interface ReportedSession {
   readonly mtimeMs?: number
   /** Its machine types the owner's words into the window it runs in; or why not: `off` (not switched on there), `window` (it runs in none that this can be done in), `exited`. */
   readonly say?: true
+  /** Present when the machine delivers owner text directly to a native client rather than window typing or ACP. */
+  readonly delivery?: 'native'
   readonly mute?: string
   /** Present when this session is opened and managed by `a2a-net user report --open` (`HeldRow`). */
   readonly folder?: string
@@ -71,7 +73,13 @@ export interface ReportedSession {
 /** Whether a reported session is opened and managed by `a2a-net user report --open`. */
 export const isHeldSession = (row: Pick<ReportedSession, 'folder' | 'asksFirst'>): boolean => row.folder !== undefined && typeof row.asksFirst === 'boolean'
 /** A reported session as the list takes it. `reporter` is for this host alone: who can be asked for a page of it. */
-export interface SessionElsewhere extends ReportedSession { readonly machine: Machine & { readonly seenAt: number }; readonly reporter: string; readonly images?: true }
+export interface SessionElsewhere extends ReportedSession {
+  readonly machine: Machine & { readonly seenAt: number }
+  readonly reporter: string
+  readonly images?: true
+  /** More than one report carries this session id; page reads and prompts refuse ambiguous targets. */
+  readonly ambiguous?: true
+}
 /** One reachable machine that runs `user report --open` and can open new or closed ACP sessions in its allowed folders. */
 export interface MachineOpener {
   readonly machine: Machine & { readonly seenAt: number }
@@ -97,6 +105,7 @@ export interface MachineReport {
   readonly images?: true
 }
 
+const indexedChat = (harness: string): boolean => harness === 'codex' || harness === 'pi-web'
 const WORD = /^[a-z0-9][a-z0-9-]{0,31}$/
 /** The id of a session another machine tells of. */
 export const REPORTED_ID_SHAPE = /^[a-z0-9][a-z0-9-]{0,31}:[A-Za-z0-9._:-]{1,128}$/
@@ -123,8 +132,12 @@ function readSession(value: unknown): ReportedSession | string {
   if (s.mtimeMs !== undefined && !time(s.mtimeMs)) return 'mtimeMs'
   const waiting = s.waiting === undefined ? [] : Array.isArray(s.waiting) && s.waiting.length <= 16 ? s.waiting.map(object).map((m): Record<string, unknown> => ({ ...m, what: line(m.what) })) : undefined
   if (waiting === undefined || !waiting.every(m => text(m.what, 500) && time(m.since) && (m.seq === undefined || (Number.isSafeInteger(m.seq) && (m.seq as number) >= 0)) && (m.by === undefined || (typeof m.by === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(m.by))) && (m.key === undefined || text(m.key, 200)))) return 'waiting'
+  const indexed = indexedChat(s.harness)
+  const native = (indexed || s.harness === 'claude-code') && s.delivery === 'native' && s.say === true &&
+    s.mute === undefined && s.why !== 'dialog' && s.why !== 'exited' && /^[\w-]+:[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(s.id)
   let held: HeldRow | undefined
   if (s.folder !== undefined || s.asksFirst !== undefined || s.queued !== undefined || s.asks !== undefined) {
+    if (indexed || native) return 'held'
     held = readHeldRow(s)
     if (held === undefined) return 'held'
   }
@@ -134,7 +147,7 @@ function readSession(value: unknown): ReportedSession | string {
     ...(failed !== undefined ? { failed: { code: failed.code as string, at: failed.at as number, ...(failed.after !== undefined ? { after: failed.after as number } : {}) } } : {}),
     ...(waiting.length > 0 ? { waiting: waiting.map(m => ({ what: m.what as string, ...(m.by !== undefined ? { by: m.by as string } : {}), since: m.since as number, ...(m.seq !== undefined ? { seq: m.seq as number } : {}), ...(m.key !== undefined ? { key: m.key as string } : {}) })) } : {}),
     ...(s.said !== undefined ? { said: { text: said.text as string, at: said.at as number } } : {}), ...(s.mtimeMs !== undefined ? { mtimeMs: s.mtimeMs as number } : {}),
-    ...(s.say === true ? { say: true } : typeof s.mute === 'string' && WORD.test(s.mute) ? { mute: s.mute } : {}),
+    ...(native ? { say: true, delivery: 'native' as const } : indexed || s.delivery !== undefined ? {} : s.say === true ? { say: true } : typeof s.mute === 'string' && WORD.test(s.mute) ? { mute: s.mute } : {}),
     ...(held !== undefined ? held : {}),
   }
 }
@@ -156,14 +169,14 @@ export function readMachineReport(body: unknown): { readonly report: MachineRepo
     if (typeof row !== 'string') rows.push(row); else if (left.length < 8) left.push({ at, field: row })
   }
   const opens = Array.isArray(rawOpens)
-    ? [...new Set(rawOpens.filter((h): h is string => typeof h === 'string' && WORD.test(h)).slice(0, 16))]
+    ? [...new Set(rawOpens.filter((h): h is string => typeof h === 'string' && WORD.test(h) && !indexedChat(h)).slice(0, 16))]
     : undefined
   const isAbsFolder = (v: unknown): v is string =>
     typeof v === 'string' && v.length > 0 && v.length <= 1024 && !v.includes('\0') && !/[\r\n]/.test(v) && (posix.isAbsolute(v) || win32.isAbsolute(v))
   const folders = Array.isArray(rawFolders)
     ? [...new Set(rawFolders.filter(isAbsFolder).slice(0, 20))]
     : undefined
-  const closed = readClosedSessions(rawClosed)
+  const closed = readClosedSessions(rawClosed)?.filter(({ id }) => !indexedChat(id.split(':', 1)[0]!))
   return {
     report: {
       machine: { id, name }, home, sessions: rows,
@@ -225,9 +238,17 @@ export class MachineReports {
   /** Every reported session with its machine and who told of it; those nobody has told of for too long are `lost`. */
   sessions(): readonly SessionElsewhere[] {
     const now = this.now()
-    return [...this.last].filter(([, row]) => now - row.seenAt <= MACHINE_FORGOTTEN_MS).flatMap(([reporter, { machine, seenAt, sessions, images }]) => sessions.map(({ why, since, activeAt, failed, asks, queued, ...session }) => ({
+    const rows: SessionElsewhere[] = [...this.last].filter(([, row]) => now - row.seenAt <= MACHINE_FORGOTTEN_MS).flatMap(([reporter, { machine, seenAt, sessions, images }]) => sessions.map(({ why, since, activeAt, failed, asks, queued, ...session }) => ({
       ...session, ...(now - seenAt > MACHINE_LOST_MS ? { state: 'lost' } : { ...(why === undefined ? {} : { why }), ...(since === undefined ? {} : { since }), ...(activeAt === undefined ? {} : { activeAt }), ...(failed === undefined ? {} : { failed }), ...(asks === undefined ? {} : { asks }), ...(queued === undefined ? {} : { queued }) }), machine: { ...machine, seenAt }, reporter, ...(images === true ? { images: true as const } : {}),
     })))
+    const seen = new Set<string>(), repeated = new Set<string>()
+    const native = new Set(rows.filter(row => row.delivery === 'native').map(row => row.id))
+    for (const { id, harness } of rows) {
+      if (!indexedChat(harness) && !native.has(id)) continue
+      if (seen.has(id)) repeated.add(id)
+      seen.add(id)
+    }
+    return repeated.size === 0 ? rows : rows.map(row => repeated.has(row.id) ? { ...row, ambiguous: true as const } : row)
   }
 
   /** Reachable machines that advertised openable harnesses and allowed folders (`user report --open`). */

@@ -309,14 +309,16 @@ describe('held remote session control, unified sayInWindow path, host-owned erro
 
     // Concurrent in-flight identical request_id coalesces to 1 remote call, in-flight conflict returns 409, settled replay returns 200
     let ansCount = 0
-    h.setResponder(async () => { ansCount++; await new Promise(r => setTimeout(r, 80)); return { did: { ok: true, taken: true } } })
-    const [a1, a2, aConflictInFlight] = await Promise.all([
-      h.call('POST', '/__dsh_a2a/user/session/answer', h.tokens.tokVoice, { ...ansReq, request_id: 'ans-coal' }),
-      h.call('POST', '/__dsh_a2a/user/session/answer', h.tokens.tokVoice, { ...ansReq, request_id: 'ans-coal' }),
-      h.call('POST', '/__dsh_a2a/user/session/answer', h.tokens.tokVoice, { ...ansReq, option: 'deny', request_id: 'ans-coal' }),
-    ])
+    // Concurrent HTTP requests can arrive out of order. Hold the first at the machine until the conflict has a response.
+    const pickedUp = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>()
+    h.setResponder(async () => { ansCount++; pickedUp.resolve(); await finish.promise; return { did: { ok: true, taken: true } } })
+    const answer = (option = ansReq.option) => h.call('POST', '/__dsh_a2a/user/session/answer', h.tokens.tokVoice, { ...ansReq, option, request_id: 'ans-coal' })
+    const first = answer()
+    await pickedUp.promise
+    const [a1, a2, aConflictInFlight] = await Promise.all([first, answer(), answer('deny').finally(() => finish.resolve())])
     expect(ansCount).toBe(1)
     expect([a1.status, a2.status]).toEqual([200, 200])
+    expect(a1.json.replayed).toBeUndefined()
     expect(a2.json.replayed).toBe(true)
     expect(aConflictInFlight).toMatchObject({ status: 409, json: { code: 'request-id-conflict' } })
     expect(await h.call('POST', '/__dsh_a2a/user/session/answer', h.tokens.tokVoice, { ...ansReq, request_id: 'ans-coal' })).toMatchObject({ status: 200, json: { ok: true, taken: true, replayed: true } })

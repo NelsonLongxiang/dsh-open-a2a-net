@@ -52,6 +52,7 @@ describe('userSessionRefusalNext (#282 S1)', () => {
       'model', 'effort', 'models', 'model-unavailable', 'model-failed',
       'answers', 'gone', 'no-template-plugin', 'after', 'browser', 'browser-asks', 'browser-refused', 'command', 'window',
       'not-held', 'option', 'unknown-machine', 'harness', 'not-signed-in', 'folder', 'workspace', 'preset', 'open-failed', 'no-open-api', 'failed',
+      'ambiguous-session',
       'images', 'no-images', 'image-gone', 'image-sending', 'image-lost',
     ]
     const fallback = userSessionRefusalNext('some-future-code')

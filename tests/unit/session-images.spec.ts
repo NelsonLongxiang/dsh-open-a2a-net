@@ -580,7 +580,7 @@ describe('words for one session, with pictures among them', () => {
   })
   it('stand in the session\'s own line while it is only being taken up, and the next ones do not wait for that', async () => {
     let up!: () => void; const taken = new Promise<string>(go => { up = () => { go('waits') } }), d = at({ takes: () => taken }), both = [d.say('one'), d.say('two')]
-    await vi.waitFor(() => { expect(d.told).toEqual(['one', 'two']) }); up(); expect(await Promise.all(both)).toEqual([{ delivered: 'queued' }, { delivered: 'queued' }])
+    await vi.waitFor(() => { expect(d.told).toEqual(['one', 'two']) }); up(); expect(await Promise.all(both)).toEqual([{ delivered: 'queued', until: 'turn' }, { delivered: 'queued', until: 'turn' }])
   })
   it('are looked at once more when their pictures are here: the session may have gone into a window', async () => {
     for (const [says, text, no] of [[false, 'look', { code: 'window', why: 'off' }], [true, '/look', { code: 'command' }]] as const) {

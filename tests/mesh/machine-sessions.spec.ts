@@ -545,7 +545,7 @@ describe('a2a-net user report --interval --open', () => {
     expect((pageAns.page.events as { data: { source?: Record<string, unknown> } }[]).flatMap(({ data }) => data.source?.request_id ?? [])).toEqual(['r-1', 'r-2'])
     expect((await pSlowStop).did).toEqual({ ok: true, stopped: true })
     // Nobody has the page open when this is taken up: with the next report it is known all the same
-    void host.ask({ session: sid, text: '[[delay:300]] slow-turn', request_id: 'r-4' }); expect((await host.ask({ session: sid, text: 'last', request_id: 'r-5' })).said).toEqual({ delivered: 'queued' })
+    void host.ask({ session: sid, text: '[[delay:300]] slow-turn', request_id: 'r-4' }); expect((await host.ask({ session: sid, text: 'last', request_id: 'r-5' })).said).toEqual({ delivered: 'queued', until: 'turn' })
     await waitFor(() => readFileSync(join(sb.cliHome, 'said.jsonl'), 'utf8').trim().split('\n').some(line => { const { request_id, place } = JSON.parse(line) as Record<string, unknown>; return request_id === 'r-5' && typeof place === 'number' }))
     proc.child.kill('SIGTERM')
     await proc.closed
@@ -724,7 +724,7 @@ describe('a2a-net user report --interval --open', () => {
     const words = Promise.all([say('two', 'r-2'), say('three', 'r-3')])
     await waitFor(() => waits().length === 2)
     expect((await host.ask({ does: { do: 'stop', session: sid } })).did).toEqual({ ok: true, stopped: true })
-    expect(await words).toEqual([{ delivered: 'queued' }, { delivered: 'queued' }])
+    expect(await words).toEqual([{ delivered: 'queued', until: 'turn' }, { delivered: 'queued', until: 'turn' }])
     await ends()
 
     await starts('--resume-delay', '400', '--unknown-resume')
@@ -914,7 +914,10 @@ describe('a2a-net user report --interval --open', () => {
     }
   })
 
-  it('goes on with a session that was closed, though the harness it runs stands among the open ones, and gives it back when it is opened in a window', async () => {
+  it.each([
+    { selection: 'default sources', flags: [] },
+    { selection: 'four sources', flags: ['--sources', 'claude-code,antigravity,codex,pi-web'] },
+  ])('goes on with a session that was closed, though the harness it runs stands among the open ones, and gives it back when it is opened in a window ($selection)', async ({ flags }) => {
     const host = await createMockHost()
     const sb = makeSandbox()
     const projDir = join(sb.home, '.claude', 'projects', 'proj-mesh')
@@ -939,7 +942,7 @@ describe('a2a-net user report --interval --open', () => {
     mkdirSync(ccSess, { recursive: true })
     writeFileSync(join(ccSess, '99999999.json'), JSON.stringify({ pid: 99_999_999, sessionId: rawId, cwd: realWork, status: 'idle', statusUpdatedAt: Date.now() - 3_600_000 }))
 
-    const proc = sb.spawnReport(host.baseUrl, ['--open', sb.work, '--skip', 'trials'])
+    const proc = sb.spawnReport(host.baseUrl, ['--open', sb.work, '--skip', 'trials', ...flags])
     // 1. Reporter advertises the closed session in body.closed
     const firstWithClosed = await waitFor(() => host.reports.find(r => r.body.closed?.some(c => c.id === `claude-code:${rawId}`)), 10_000)
     expect(firstWithClosed.body.closed).toContainEqual(expect.objectContaining({ id: `claude-code:${rawId}`, name: 'Mesh Closed Chat', folder: realWork }))

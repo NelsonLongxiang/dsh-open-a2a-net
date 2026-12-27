@@ -19,6 +19,8 @@ export interface Saying {
   request?: string | undefined
   /** This program hands it over itself: it comes into the line without its words, and its row does not say how it was said at a window. */
   readonly held?: boolean
+  /** Delivered through Claude Code's peer inbox channel: only matches `peer` rows, never window/ACP person rows. */
+  readonly peer?: boolean
   /** Where its entry in the line begins in the log. */
   place?: number
   /** When what was taken for it was written, its entry or its row. */
@@ -54,8 +56,8 @@ export class SaidWords {
    * @param size - so long the log was when it was measured for `how`.
    * @param how - `still`: the session had been at rest for so long that nothing waited there, whatever its log says; `held`: this program holds it, and hands them over.
    */
-  expect(request: string | undefined, text: string, size: number, { still = false, held = false } = {}): Saying {
-    const mine: Saying = { text: asLogged(text), request, held, until: Infinity }
+  expect(request: string | undefined, text: string, size: number, { still = false, held = false, peer = false } = {}): Saying {
+    const mine: Saying = { text: asLogged(text), request, held, peer, until: Infinity }
     try {
       if (this.under === undefined) {
         const path = still || held ? undefined : this.log()
@@ -118,7 +120,7 @@ export class SaidWords {
     all.push(one)
   }
 
-  private take({ place, at, text, came, person, waited }: WordStep, under: Saying[]): void {
+  private take({ place, at, text, came, person, peer, waited }: WordStep, under: Saying[]): void {
     const words = text === undefined ? undefined : asLogged(text)
     // What was typed and stands nowhere by then is lost.
     for (const one of under) if (one.place === undefined && at > one.until!) this.doubt(one)
@@ -129,23 +131,26 @@ export class SaidWords {
       this.comes({ text: words, place })
     } else {
       // What waited has an entry; what did not has none. Where a row does not say which, it may be either.
-      const one = under.find(one => one.text === words && (person === true || one.request === undefined) && (one.place === undefined || waited !== false) && (one.held !== true || waited === undefined))
+      // Peer inbox deliveries only match peer rows; window/ACP deliveries only match person rows.
+      const one = under.find(one => one.text === words && ((one.peer === true ? peer === true : person === true) || one.request === undefined) && (one.place === undefined || waited !== false) && (one.held !== true || waited === undefined))
       // What goes in without waiting goes in behind those before it: one that has not is lost, or part of other words. Where nobody knows whose this row is, all may be before it.
       if (person === true && waited !== true) for (const other of under) {
-        if (other === one) { if (one.request !== undefined) break } else if (other.place === undefined || other.text === words) this.doubt(other)
+        if (other === one) { if (one.request !== undefined) break } else if (other.peer !== true && (other.place === undefined || other.text === words)) this.doubt(other)
       }
       // Where a row does not say whether it waited, this may be somebody else's, and the entry too.
       if (one?.place !== undefined && person === true && waited === undefined) { this.doubt(one); return }
       if (one !== undefined) under.splice(under.indexOf(one), 1)
       if (one?.request !== undefined) { one.at = at; this.told.push(one); this.found(one.request, place); return }
-      if (person !== true) return
+      if (person !== true && peer !== true) return
+      this.others(words, at, peer === true)
+      return
     }
     this.others(words, at)
   }
 
   /** Nobody can tell whose these are. They may be what was typed a moment ago, at times with others in one: then the row that was told for that is somebody else's. */
-  private others(words: string | undefined, at: number): void {
+  private others(words: string | undefined, at: number, isPeer?: boolean): void {
     // A picture alone has no words, and an empty line between others is not it.
-    for (const one of this.told) if ((words === undefined || words === one.text || (one.text !== '' && `\n${words}\n`.includes(`\n${String(one.text)}\n`))) && !(at > one.until!)) this.doubt(one)
+    for (const one of this.told) if ((isPeer === undefined || (one.peer === true) === isPeer) && (words === undefined || words === one.text || (one.text !== '' && `\n${words}\n`.includes(`\n${String(one.text)}\n`))) && !(at > one.until!)) this.doubt(one)
   }
 }
