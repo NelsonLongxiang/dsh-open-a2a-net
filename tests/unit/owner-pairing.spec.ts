@@ -1,7 +1,7 @@
 // @vitest-environment node
 /** #933: device-code pairing for an owner delegate — the pure core (no route, no files). */
 import { describe, expect, it } from 'vitest'
-import { OwnerPairings, PAIRING_STARTS_PER_ADDRESS, PAIRING_START_WINDOW_MS, PAIRING_TTL_MS, PAIRINGS_PENDING_MAX, pairingCode } from '../../src/superagent/host/owner-pairing.ts'
+import { OwnerPairings, PAIRING_STARTS_MAX, PAIRING_STARTS_PER_ADDRESS, PAIRING_START_WINDOW_MS, PAIRING_TTL_MS, PAIRINGS_PENDING_MAX, pairingCode } from '../../src/superagent/host/owner-pairing.ts'
 
 function setup() {
   const clock = { ms: Date.parse('2026-11-25T22:00:00Z') }
@@ -96,5 +96,25 @@ describe('#933 owner pairing', () => {
     for (const [name, days] of [['', 1], ['x'.repeat(81), 1], ['a\u0007b', 1], ['ok', 0], ['ok', 366], ['ok', 1.5], ['ok', '7']] as const) expect(t.p.start('a', name, days)).toMatchObject({ ok: false, code: 'input' })
     expect(started(t.p.start('a', ' 终端 ', undefined))).toMatchObject({ ok: true })
     expect(t.p.list()[0]).toMatchObject({ name: '终端', days: 30 })
+  })
+  it('bounds distinct addresses in starts by refusing unseen addresses at cap without dropping active rate limits, and prunes expired entries on start', () => {
+    const t = setup()
+    const startsSize = () => (t.p as unknown as { starts: Map<string, number[]> }).starts.size
+    for (let i = 0; i < PAIRING_STARTS_MAX; i++) {
+      const s = started(t.p.start(`addr-${String(i)}`, 'n', 1))
+      t.p.deny(s.id)
+    }
+    expect(startsSize()).toBe(PAIRING_STARTS_MAX)
+    // Unseen address is refused fail-closed while table is full; existing rate limits stay intact.
+    expect(t.p.start('addr-overflow', 'n', 1)).toMatchObject({ ok: false, code: 'rate' })
+    expect(startsSize()).toBe(PAIRING_STARTS_MAX)
+    // An already-tracked address still below its per-address limit is not blocked.
+    const repeat = started(t.p.start('addr-0', 'n', 1))
+    t.p.deny(repeat.id)
+    // Once the window rolls past PAIRING_START_WINDOW_MS, start() prunes expired entries automatically without a separate sweep().
+    t.clock.ms += PAIRING_START_WINDOW_MS + 1
+    const after = started(t.p.start('addr-overflow', 'n', 1))
+    t.p.deny(after.id)
+    expect(startsSize()).toBe(1)
   })
 })

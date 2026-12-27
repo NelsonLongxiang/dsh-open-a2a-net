@@ -8661,6 +8661,7 @@ export class SuperagentHost {
         const key = `${root}\n${String(error)}`
         if (!this.conflictRowsLeftOut.has(key)) {
           this.conflictRowsLeftOut.add(key)
+          if (this.conflictRowsLeftOut.size > 256) this.conflictRowsLeftOut.delete(this.conflictRowsLeftOut.values().next().value!)
           this.d.logger.warn('superagent: split %s left out of team health: %s', root, String(error))
         }
       }

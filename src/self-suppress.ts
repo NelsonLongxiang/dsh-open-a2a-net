@@ -20,6 +20,8 @@
 
 /** How long an identity-revealing URL stays suppressed after its unmasking fetch. */
 export const SELF_REFERRAL_SUPPRESS_MS = 6 * 60 * 60_000
+/** Upper bound on remembered self-referral URLs inside the suppression window. */
+export const SELF_REFERRAL_CAP = 512
 
 /** Bounded memory of URLs whose recent fetch proved they serve a known identity. */
 export class SelfReferralFilter {
@@ -37,8 +39,11 @@ export class SelfReferralFilter {
    */
   remember(url: string): void {
     if (url === '') return
-    this.prune(this.now())
-    this.remembered.set(url, this.now())
+    const at = this.now()
+    this.prune(at)
+    this.remembered.delete(url)
+    this.remembered.set(url, at)
+    if (this.remembered.size > SELF_REFERRAL_CAP) this.remembered.delete(this.remembered.keys().next().value!)
   }
 
   /**

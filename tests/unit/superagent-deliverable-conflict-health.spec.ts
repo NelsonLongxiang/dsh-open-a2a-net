@@ -256,4 +256,29 @@ describe('#1510 item 3: a split conflict the router has not integrated is on tea
     expect(s.h.deliverables.conflicts()).toEqual([{ deliverableId: s.parent, code: 'declaration-conflict' }])
     expect(s.rows()).toEqual([])
   })
+
+  it('caps conflictRowsLeftOut at 256 so distinct health-read errors cannot grow the set without bound', async () => {
+    const s = await reportedSplit('sa-conflict-health-cap-', REVIEW)
+    const host = s.h as unknown as { deliveryRoot: (id: string) => string }
+    const original = host.deliveryRoot.bind(s.h)
+    let errNum = 0
+    const spy = vi.spyOn(host, 'deliveryRoot').mockImplementation((id: string) => {
+      if (s.ids.includes(id)) throw new Error(`err-${String(errNum)}`)
+      return original(id)
+    })
+    try {
+      for (errNum = 0; errNum < 270; errNum++) s.h.health()
+      expect((s.h as unknown as { conflictRowsLeftOut: Set<string> }).conflictRowsLeftOut.size).toBe(256)
+      // Most recent error stays deduplicated on repeat; evicted oldest error warns again if it recurs.
+      const beforeRepeat = s.warned.length
+      errNum = 269
+      s.h.health()
+      expect(s.warned.length).toBe(beforeRepeat)
+      errNum = 0
+      s.h.health()
+      expect(s.warned.length).toBe(beforeRepeat + 1)
+    } finally {
+      spy.mockRestore()
+    }
+  })
 })

@@ -35,9 +35,11 @@ export class MachineAsks {
 
   /** The next question for a reporter (`reporterOf`); undefined when none came in `ms`, or when whoever waits has gone. */
   async next(reporter: string, gone: AbortSignal, what: AskedFor = 'page', ms = MACHINE_WAIT_MS): Promise<MachineAsk | undefined> {
-    const line: Line = this.lines.get(`${reporter} ${what}`) ?? { asks: [], waits: [], at: 0 }
+    const at = this.now()
+    for (const [k, l] of this.lines) if (l.asks.length === 0 && l.waits.length === 0 && at - l.at >= AWAY_MS) this.lines.delete(k)
+    const line: Line = this.lines.get(`${reporter} ${what}`) ?? { asks: [], waits: [], at }
     this.lines.set(`${reporter} ${what}`, line)
-    line.at = this.now()
+    line.at = at
     const ready = line.asks.shift()
     if (ready !== undefined) return ready
     return await new Promise(resolve => {
