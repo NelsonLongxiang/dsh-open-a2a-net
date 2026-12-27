@@ -22,8 +22,11 @@ function at(harness = 'claude-code') {
     /** The rows of words that were typed at rest, went in with the next turn, or in the middle of one; those of a held session, of a timer, of an older program and of Antigravity's. */
     typed: (content: string) => row(content, { promptSource: 'typed' }), next: (content: string, more: object = {}) => row(content, { promptSource: 'queued', ...more }), amid: (prompt: string) => log({ type: 'attachment', attachment: { type: 'queued_command', prompt, origin: { kind: 'human' } } }),
     held: (content: string) => row(content, { promptSource: 'sdk' }), timer: (content: string) => log({ type: 'user', message: { content }, isMeta: true, promptSource: 'system' }), old: (content: string) => log({ type: 'user', message: { content } }), agy: (content: string) => log({ type: 'USER_INPUT', step_index: 1, content }),
+    peer: (content: string) => log({ type: 'user', origin: { kind: 'peer' }, message: { role: 'user', content: `Another Claude session sent a message:\n${content}\n\nThis came from another Claude session` } }),
+    codex: (content: string) => log({ timestamp: new Date().toISOString(), type: 'event_msg', payload: { type: 'user_message', message: content } }),
+    piWeb: (id: string, parentId: string | null, content: string) => log({ type: 'message', id, parentId, timestamp: new Date().toISOString(), message: { role: 'user', content } }),
     /** The page says something: what stands in the log at the end of its typing, or once its session has answered, and whether it was seen to arrive. */
-    page: (request: string | undefined, text: string, meanwhile = (): unknown => undefined, { arrived = true, ...how }: { arrived?: boolean; still?: boolean; held?: boolean } = {}) => { const mine = way.expect(request, text, size(), how); meanwhile(); way.follow(); if (how.held === true) way.answered(mine); else way.typed(mine, arrived) },
+    page: (request: string | undefined, text: string, meanwhile = (): unknown => undefined, { arrived = true, ...how }: { arrived?: boolean; still?: boolean; held?: boolean; peer?: boolean } = {}) => { const mine = way.expect(request, text, size(), how); meanwhile(); way.follow(); if (how.held === true) way.answered(mine); else way.typed(mine, arrived) },
     /** The numbers of what waits at these places. */
     waits: (...places: number[]) => places.map(place => way.numberAt(place)),
   }
@@ -231,4 +234,55 @@ it.each(['claude-code', 'antigravity'])('in any order of these things no number 
 
 it('reads its log on from where it ended, and nothing when there is nothing new', () => {
   const s = at(); s.page('r-1', 'go', () => { s.typed('go') }); expect(s.way.read).toBe(s.size()); const had = readFileSync(s.path); rmSync(s.path); mkdirSync(s.path); expect(() => { s.way.follow() }).not.toThrow(); rmSync(s.path, { recursive: true }); writeFileSync(s.path, had)
+})
+
+describe('peer inbox and window/ACP channels never cross-attribute', () => {
+  it('a window or ACP saying never claims a peer inbox row with the same words, and a peer row does not retract a window saying', () => {
+    for (const how of [{}, { held: true }] as const) {
+      const s = at()
+      s.page('r-win', 'go', () => { s.peer('go') }, how)
+      expect(s.told).toEqual({})
+      const own = how.held ? s.held('go') : s.typed('go')
+      s.way.follow()
+      expect(s.told).toEqual(how.held ? {} : { 'r-win': own })
+      if (!how.held) {
+        // Another session sending the same words via peer inbox must not retract the owner's window attribution.
+        s.peer('go')
+        s.way.follow()
+        expect(s.told).toEqual({ 'r-win': own })
+      }
+    }
+  })
+
+  it('a peer inbox saying only claims a peer row, never a person row (typed, queued, or sdk), and retracts on a second peer row', () => {
+    for (const humanRow of ['typed', 'next', 'held'] as const) {
+      const s = at()
+      s.page('r-peer', 'go', () => { s[humanRow]('go') }, { peer: true })
+      expect(s.told, humanRow).toEqual({})
+      const pRow = s.peer('go')
+      s.way.follow()
+      expect(s.told, humanRow).toEqual({ 'r-peer': pRow })
+      // A subsequent human row with the same text does not retract peer attribution.
+      s.typed('go')
+      s.way.follow()
+      expect(s.told, humanRow).toEqual({ 'r-peer': pRow })
+      // A second peer row within LATE_MS DOES retract peer attribution (ambiguous peer delivery).
+      s.peer('go')
+      s.way.follow()
+      expect(s.told, humanRow).toStrictEqual({ 'r-peer': undefined })
+    }
+    // Real Claude Code peer flow: enqueue followed by peer row.
+    const s = at(); let qPlace = 0, pPlace = 0
+    s.page('r-peer-q', 'go', () => { qPlace = s.came('go') }, { peer: true })
+    expect(s.waits(qPlace)).toEqual(['r-peer-q'])
+    pPlace = s.peer('go'); s.way.follow()
+    expect(s.told).toEqual({ 'r-peer-q': pPlace })
+  })
+
+  it('tracks codex and pi-web sayings by log position', () => {
+    const cx = at('codex'); cx.codex('go')
+    let p1 = 0; cx.page('r-cx', 'go', () => { p1 = cx.codex('go') }); expect(cx.told).toEqual({ 'r-cx': p1 })
+    const pw = at('pi-web'); pw.log({ type: 'session', id: 's1', timestamp: new Date().toISOString() }); pw.piWeb('1', null, 'go')
+    let p2 = 0; pw.page('r-pw', 'go', () => { p2 = pw.piWeb('2', '1', 'go') }); expect(pw.told).toEqual({ 'r-pw': p2 })
+  })
 })

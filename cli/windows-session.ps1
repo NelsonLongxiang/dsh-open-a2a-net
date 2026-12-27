@@ -1,4 +1,5 @@
 # Windows PowerShell 5.1. Read data from stdin, never from a command string.
+param([ValidateSet('confirm','inbox')][string] $Action)
 $ErrorActionPreference = 'Stop'
 $utf8 = [Text.UTF8Encoding]::new($false)
 [Console]::InputEncoding = $utf8
@@ -71,4 +72,47 @@ public static class A2ABrowserDialog {
     }
 }
 
-Show-BrowserConfirmation
+function Write-SessionInbox {
+    # Verify the process behind the connected pipe before authenticating.
+    Add-Type -TypeDefinition @'
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+public static class PipePeer {
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool GetNamedPipeServerProcessId(SafePipeHandle handle, out uint pid);
+}
+'@
+    $target = Get-Process -Id $inputData.pid
+    # An npm upgrade may rename a still-running claude.exe to claude.exe.old.<timestamp>.
+    if ($target.ProcessName -notmatch '^claude(?:\.exe\.old\.\d+)?$' -or $target.StartTime.ToFileTimeUtc().ToString() -cne $inputData.start) { return }
+    if ($inputData.pipe -cnotmatch '^LOCAL\\cc-msg-[a-f0-9]{32}$') { return }
+    $pipe = [IO.Pipes.NamedPipeClientStream]::new('.', $inputData.pipe, 'InOut', 'None', 'Identification')
+    try {
+        $pipe.Connect(1500)
+        [uint32]$peer = 0
+        if (![PipePeer]::GetNamedPipeServerProcessId($pipe.SafePipeHandle, [ref]$peer) -or $peer -ne $target.Id -or $target.HasExited) { return }
+        $registration = [IO.File]::ReadAllText($inputData.registration, $utf8) | ConvertFrom-Json
+        $key = [IO.File]::ReadAllText($inputData.key, $utf8) | ConvertFrom-Json
+        if ($registration.sessionId -cne $inputData.id -or $registration.pid -ne $peer -or
+            $registration.procStart -cne $inputData.start -or $registration.peerProtocol -ne 1 -or
+            $registration.messagingSocketPath -cne ('\\.\pipe\' + $inputData.pipe) -or
+            $null -ne $registration.parkedJobId -or $key.procStartFt -cne $inputData.start -or
+            !$key.pidDomain -or $key.pidDomain -cne $registration.pidDomain -or !$key.peerToken) { return }
+        $auth = @{type='auth'; token=$key.peerToken} | ConvertTo-Json -Compress
+        $entry = @{type='user'; message=@{role='user'; content=$inputData.text}} | ConvertTo-Json -Compress -Depth 4
+        $payload = $utf8.GetBytes($auth + [char]10 + $entry + [char]10)
+        $pipe.Write($payload, 0, $payload.Length)
+        $pipe.Flush()
+        [Console]::Write('wrote')
+    } finally {
+        $pipe.Dispose()
+    }
+}
+
+try {
+    if ($Action -eq 'confirm') { Show-BrowserConfirmation }
+    if ($Action -eq 'inbox') { Write-SessionInbox }
+} catch {
+    # Neither the message nor the local inbox secret belongs in diagnostics.
+    exit 1
+}

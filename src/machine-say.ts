@@ -72,6 +72,7 @@ export function browserIn(value: unknown): BrowserMark | undefined {
 type Answer = { readonly status: number; readonly response: Record<string, unknown> }
 
 type Went = 'steered' | 'queued'
+type WaitUntil = 'step' | 'turn'
 
 /** Words with pictures on their way to a machine: which they are, how far they have come, and how many requests wait for them just now. */
 interface Flight {
@@ -79,7 +80,7 @@ interface Flight {
   readonly grant: ImageGrant
   readonly answer: Promise<Answer>
   waits: number
-  over?: { readonly at: number; readonly answer: Answer; readonly went: Went | undefined }
+  over?: { readonly at: number; readonly answer: Answer; readonly went: Went | undefined; readonly until?: WaitUntil }
 }
 
 /** Those that are on their way and, for a while, what came of them, by their request's number: whoever asks again under it goes on with the same delivery. */
@@ -138,15 +139,17 @@ export async function sayInWindow(d: WindowDeps, input: OwnerPromptInput & { rea
   if (under !== undefined) {
     if (under.key !== key) return refuse(409, 'request-id-conflict', NOT_SAID['request-id-conflict']![1])
     if (under.over === undefined) return await waitFor(under)
-    if (under.over.went !== undefined) return { status: 200, response: { ok: true, id, delivered: under.over.went, request_id: requestId, replayed: true } }
+    if (under.over.went !== undefined) return { status: 200, response: { ok: true, id, delivered: under.over.went, ...(under.over.until === undefined ? {} : { until: under.over.until }), request_id: requestId, replayed: true } }
     // It failed when no request was there to hear of it: this one is told, and the next begins anew.
     d.flights?.delete(requestId)
     return under.over.answer
   }
   const row = d.row(id), silent = (error: string): Answer => refuse(504, 'machine-silent', error, { next: 'send the same again with the same request_id: what was typed already is not typed twice' })
   if (row === undefined) return refuse(404, 'unknown-session', 'no machine tells of this session here')
+  if (row.ambiguous) return refuse(409, 'ambiguous-session', 'several machines report that session; nothing was delivered')
+  if (row.state === 'lost') return silent('that machine is no longer reporting this session')
   // Words are never typed without the pictures they came with.
-  if (pictures.ids !== undefined && (row.images !== true || d.images === undefined || d.flights === undefined)) return refuse(409, 'no-images', `${row.machine.name} does not take images: the a2a-net there is older`)
+  if (pictures.ids !== undefined && (row.images !== true || row.delivery === 'native' || d.images === undefined || d.flights === undefined)) return refuse(409, 'no-images', `${row.machine.name} does not take images: the a2a-net there is older`)
   if (row.mute !== undefined) return refuse(409, 'window', WHY[row.mute] ?? WHY.window!, { why: row.mute })
   if (row.say !== true || !d.hears(row.reporter)) return silent(`${row.machine.name} cannot be reached now; nothing was typed`)
   const held = pictures.ids === undefined ? undefined : d.images?.pin(pictures.ids)
@@ -158,13 +161,14 @@ export async function sayInWindow(d: WindowDeps, input: OwnerPromptInput & { rea
   }
   if (!d.commit({ ...line, phase: 'accepted', outcome: 'handed-over' })) { held?.release(); return refuse(503, 'audit', '审计记录写不进去，未执行操作。') }
 
-  /** Has the machine type them, and writes down what came of it. */
-  const hand = async (ms: number): Promise<{ readonly answer: Answer; readonly went?: Went }> => {
+  /** Has the machine deliver them, and writes down what came of it. */
+  const hand = async (ms: number): Promise<{ readonly answer: Answer; readonly went?: Went; readonly until?: WaitUntil }> => {
     const said = ((await d.ask(row.reporter, id, { text: words.text, request_id: requestId, browser, speaker, ...(held === undefined ? {} : { images: held.items }) }, ms).catch(() => undefined)) as { readonly said?: unknown } | undefined)?.said
-    const { delivered, replayed, code, why, confirm, images } = (said ?? {}) as Readonly<Record<string, unknown>>
+    const { delivered, until, replayed, code, why, confirm, images } = (said ?? {}) as Readonly<Record<string, unknown>>
     if (delivered === 'steered' || delivered === 'queued') {
+      const wait: WaitUntil | undefined = delivered === 'queued' && (until === 'step' || until === 'turn') ? until : undefined
       d.commit({ ...line, phase: 'delivered', outcome: delivered, ...(replayed === true ? { replayed } : {}) })
-      return { went: delivered, answer: { status: 200, response: { ok: true, id, delivered, request_id: requestId, ...(replayed === true ? { replayed } : {}) } } }
+      return { went: delivered, ...(wait === undefined ? {} : { until: wait }), answer: { status: 200, response: { ok: true, id, delivered, ...(wait === undefined ? {} : { until: wait }), request_id: requestId, ...(replayed === true ? { replayed } : {}) } } }
     }
     const known = typeof code === 'string' && Object.hasOwn(NOT_SAID, code) ? NOT_SAID[code] : undefined, reason = code === 'window' && typeof why === 'string' && Object.hasOwn(WHY, why) ? why : undefined
     const answer = known !== undefined ? refuse(known[0], code as string, known[1], typeof confirm === 'string' && /^[A-Z]{4}$/.test(confirm) ? { confirm } : code === 'image-gone' ? { images: [...new Set(pictures.ids)].filter(one => Array.isArray(images) && images.includes(one)) } : {})
@@ -175,9 +179,9 @@ export async function sayInWindow(d: WindowDeps, input: OwnerPromptInput & { rea
   }
   if (held === undefined) return (await hand(TYPES_MS)).answer
   const grant = d.images!.grant(row.reporter, pictures.ids!)
-  const flight: Flight = { key, grant, waits: 0, answer: hand(IMAGE_FLIGHT_MS).then(({ answer, went }) => {
+  const flight: Flight = { key, grant, waits: 0, answer: hand(IMAGE_FLIGHT_MS).then(({ answer, went, until }) => {
     grant.revoke(); held.release()
-    flight.over = { at: Date.now(), answer, went }
+    flight.over = { at: Date.now(), answer, went, ...(until === undefined ? {} : { until }) }
     if (went === undefined && flight.waits > 0) d.flights?.delete(requestId)
     return answer
   }) }

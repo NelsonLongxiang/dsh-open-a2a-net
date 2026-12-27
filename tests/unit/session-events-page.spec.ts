@@ -628,6 +628,31 @@ describe('what a log tells of words on their way to a session, from a place in i
     const [one, two] = [jsonl([row('user', '一')]), jsonl([row('user', 'two')])], path = file('steps.jsonl', one + two.slice(0, 20)), length = Buffer.byteLength(one)
     expect(wordSteps('claude-code', path, 0)).toMatchObject({ steps: [{ text: '一', place: 0 }], end: length }); writeFileSync(path, one + two); expect(wordSteps('claude-code', path, length)).toMatchObject({ steps: [{ text: 'two', place: length }], end: length + two.length })
   })
+  it('recognizes wrapped Claude Code peer inbox rows, Codex user rows, and Pi Web active-branch user rows', () => {
+    const wrapped = 'Another Claude session sent a message:\ncheck line 2\n\nThis came from another Claude session — info'
+    const ccPath = file('cc-peer.jsonl', jsonl([row('user', wrapped, { origin: { kind: 'peer' } })]))
+    expect(plain(wordSteps('claude-code', ccPath, 0))).toEqual([{ text: 'check line 2', person: false, peer: true, waited: true }])
+
+    const cxRows = [
+      { timestamp: at, type: 'session_meta', payload: { id: 'id-1' } },
+      { timestamp: at, type: 'event_msg', payload: { type: 'user_message', message: 'cx first' } },
+      { timestamp: at, type: 'event_msg', payload: { type: 'agent_message', message: 'cx reply' } },
+      { timestamp: at, type: 'event_msg', payload: { type: 'user_message', message: 'cx second' } },
+    ]
+    const cxPath = file('cx.jsonl', jsonl(cxRows))
+    const cxAll = wordSteps('codex', cxPath, 0)
+    expect(plain(cxAll)).toEqual([{ text: 'cx first', person: true }, { text: 'cx second', person: true }])
+    expect(wordSteps('codex', cxPath, cxAll.steps[1]!.place).steps).toEqual([cxAll.steps[1]])
+
+    const piRows = [
+      { type: 'session', id: 'pi-1', timestamp: at },
+      { type: 'message', id: '1', parentId: null, timestamp: at, message: { role: 'user', content: 'root' } },
+      { type: 'message', id: '2', parentId: '1', timestamp: at, message: { role: 'user', content: 'abandoned' } },
+      { type: 'message', id: '3', parentId: '1', timestamp: at, message: { role: 'user', content: 'active' } },
+    ]
+    const piPath = file('pi.jsonl', jsonl(piRows))
+    expect(plain(wordSteps('pi-web', piPath, 0))).toEqual([{ text: 'root', person: true }, { text: 'active', person: true }])
+  })
 })
 
 describe('unanswered ask_user_question detection in dshLast', () => {
