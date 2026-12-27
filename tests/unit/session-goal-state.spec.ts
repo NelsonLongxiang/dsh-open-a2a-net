@@ -11,6 +11,9 @@ describe('sessionGoalFrom', () => {
     const common = { id: 'g-1', revision: 2, objective: 'SECRET_OBJECTIVE', maxGoalRounds: 10, roundsStarted: 3 }
     expect(sessionGoalFrom({ ...common, phase: 'active', activation: 'armed' }, true)).toEqual({ id: 'g-1', state: 'active', rounds: 3, maxRounds: 10 })
     expect(sessionGoalFrom({ ...common, phase: 'active', activation: 'disarmed' }, true)).toEqual({ id: 'g-1', state: 'stopped', why: 'disarmed', rounds: 3, maxRounds: 10 })
+    // To go on is not enough for this one: it has no round left.
+    for (const live of [true, false]) expect(sessionGoalFrom({ ...common, phase: 'active', activation: 'disarmed', roundsStarted: 10 }, live)).toEqual({ id: 'g-1', state: 'stopped', why: 'round-limit', rounds: 10, maxRounds: 10 })
+    expect(sessionGoalFrom({ ...common, phase: 'active', activation: 'armed', roundsStarted: 10 }, true)).toEqual({ id: 'g-1', state: 'active', rounds: 10, maxRounds: 10 })
     expect(sessionGoalFrom({ ...common, phase: 'paused', activation: 'disarmed' }, true)).toEqual({ id: 'g-1', state: 'stopped', why: 'paused', rounds: 3, maxRounds: 10 })
     expect(sessionGoalFrom({ ...common, phase: 'blocked', blockedReason: { code: 'need-input', message: 'SECRET_BLOCKER' } }, true)).toEqual({ id: 'g-1', state: 'stopped', why: 'blocked', rounds: 3, maxRounds: 10 })
     expect(sessionGoalFrom({ ...common, phase: 'blocked', roundsStarted: 10, blockedReason: { code: 'round-limit', message: 'reached 10' } }, true)).toEqual({ id: 'g-1', state: 'stopped', why: 'round-limit', rounds: 10, maxRounds: 10 })

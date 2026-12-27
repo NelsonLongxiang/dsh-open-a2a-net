@@ -12,7 +12,8 @@ export default defineConfig({
     // A plugin instance in a test makes the superagent team's ygl-trees workspace and projects (ygl-home.ts); without this it
     // would write them into the developer's real ~/.ygl-trees-superagent. The global setup owns that home for the run and
     // removes it at the end (a config-time mkdtemp outlived every run).
-    globalSetup: ['tests/global-ygl-home.ts'],
+    // The second one keeps every test away from the programs on the screen of whoever runs it.
+    globalSetup: ['tests/global-ygl-home.ts', 'tests/global-no-screen.ts'],
     // No test starts the machine's ygl-trees unless it opts out in its own file (see that setup).
     setupFiles: ['tests/setup-no-ygl-process.ts'],
     // jsdom is requested per-file through @vitest-environment docblocks.

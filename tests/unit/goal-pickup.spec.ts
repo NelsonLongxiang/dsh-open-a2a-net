@@ -2,11 +2,13 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   AFTER, AFTER_TURN_MS, APART_MS, BUSY_MS, GoalPickup, isOwnerSpoke, PASSES,
-  RESTART_COOLDOWN_MS, RESTART_MAX_AGE_MS, RESTART_MAX_IN_WINDOW,
-  type GoalPickupRecord, type GoalState,
+  REST_MAX, REST_MIN, RESTART_COOLDOWN_MS, RESTART_MAX_AGE_MS, RESTART_MAX_IN_WINDOW,
+  toolError, type GoalPickupRecord, type GoalState,
 } from '../../src/goal-pickup.ts'
 import { collectIdleUnloadMembers, unloadBlockers } from '../../src/superagent/host/member-idle-unload.ts'
+import { registerGoalRest } from '../../src/tools/goal-rest.ts'
 import { unattended } from '../../src/unattended.ts'
+import { goalWithPickup, type SessionGoal } from '../../src/user-sessions.ts'
 
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks() })
 
@@ -43,6 +45,7 @@ function makeHarness(
       if (s?.goal !== undefined) s.goal = { ...s.goal, revision: s.goal.revision + 1, activation: 'armed' }
       onResume?.(id, ref)
     },
+    disarm: id => { const s = sessions.get(id); if (s?.goal !== undefined) s.goal = { ...s.goal, activation: 'disarmed' } },
     audit: row => { audits.push(row) },
     ...(opts.store !== undefined ? { store: opts.store } : {}),
     ...(opts.wake !== undefined ? { wake: opts.wake } : {}),
@@ -140,6 +143,21 @@ describe('GoalPickup', () => {
     h.startTurn(id)
     h.endTurn(id, h.errReason('SERVER'))
     expect(h.pickup.told(id)).toEqual({ times: 0, next: tFresh + AFTER[0]! })
+  })
+
+  it('counts from the start once the model still answers 2 minutes after the goal was taken up; an answer before that says nothing, nor does one from before', async () => {
+    const h = makeHarness(2_200_000), id = 'session-bbbbbbbb55556666', breaks = (): void => { h.endTurn(id, h.errReason('SERVER')) }
+    h.add(id, 'goal-2', 1); h.startTurn(id); h.pickup.answered(id); breaks()
+    expect(h.pickup.told(id)).toEqual({ times: 0, next: 2_200_000 + AFTER[0]! }); await vi.advanceTimersByTimeAsync(AFTER[0]!)
+
+    h.startTurn(id); await vi.advanceTimersByTimeAsync(AFTER[0]! - 1); h.pickup.answered(id); await vi.advanceTimersByTimeAsync(AFTER[0]!); breaks()
+    expect(h.pickup.told(id)).toEqual({ times: 1, at: 2_200_000 + AFTER[0]!, next: Date.now() + AFTER[1]! }); await vi.advanceTimersByTimeAsync(AFTER[1]!)
+
+    const again = Date.now(); h.startTurn(id); await vi.advanceTimersByTimeAsync(AFTER[0]!); h.pickup.answered(id)
+    // While it goes on the list still says that it was taken up.
+    expect(h.pickup.told(id)).toEqual({ times: 2, at: again }); breaks()
+    expect(h.pickup.told(id)).toEqual({ times: 0, next: Date.now() + AFTER[0]! }); await vi.advanceTimersByTimeAsync(AFTER[0]!)
+    h.startTurn(id); breaks(); expect(h.pickup.told(id)).toMatchObject({ times: 1, next: Date.now() + AFTER[1]! })
   })
 
   it('resumes in 1s after a tool-jobs followup or someone speaking completes cleanly', async () => {
@@ -704,6 +722,7 @@ describe('GoalPickup', () => {
         return { idle: true, goal: { id: 'g', revision: 1, phase: 'active', activation: 'armed' } }
       },
       resume: () => {},
+      disarm: () => {},
       audit: () => {},
       run: (what, work) => unattended({ warn: (...args) => { warnings.push(args) } }, what, work),
     })
@@ -817,5 +836,135 @@ describe('GoalPickup', () => {
     const tBreak2 = Date.now()
     h.endTurn('s-q', h.errReason('SERVER'))
     expect(h.pickup.told('s-q')?.next).toBe(tBreak2 + AFTER[1]!)
+  })
+})
+
+describe('a goal that rests', () => {
+  const MIN = 60_000, DONE = { kind: 'completed' }, S = 'session-abababab12341234'
+  /** One round of the running goal in which its model says that there is nothing to do. */
+  const round = (h: ReturnType<typeof makeHarness>, minutes?: number): void => {
+    h.startTurn(S); h.pickup.began(S)
+    if (minutes !== undefined) expect(h.pickup.rest(S, minutes * MIN)).toBe(true)
+    h.endTurn(S, DONE, false)
+  }
+
+  it('holds the next round in the tick in which this one ends, and begins it when the time is over; that is no try after a failure', async () => {
+    const h = makeHarness(), s = h.add(S), from = Date.now()
+    round(h, 15)
+    expect(s.goal?.activation).toBe('disarmed'); expect(h.pickup.told(S)).toEqual({ times: 0, at: from, next: from + 15 * MIN, why: 'rest' })
+    await vi.advanceTimersByTimeAsync(15 * MIN - 1); expect(h.resumed).toEqual([])
+    await vi.advanceTimersByTimeAsync(1); expect(h.resumed).toHaveLength(1); expect(s.goal?.activation).toBe('armed'); expect(h.pickup.told(S)).toBeUndefined()
+    expect(h.audits).toEqual([{ action: 'goal-resume', by: 'a2a-net', session: S, goal: 'g-1', attempt: 1, ok: true, why: 'rest' }])
+    // The next one says nothing of the kind: nothing is held.
+    round(h); expect(s.goal?.activation).toBe('armed'); expect(h.pickup.told(S)).toBeUndefined()
+    await vi.advanceTimersByTimeAsync(2 * 60 * MIN); expect(h.resumed).toHaveLength(1)
+  })
+
+  it.each([['the owner', { kind: 'user' }], ['another session', { kind: 'a2a-relay' }], ['a job of its own', { kind: 'tool-jobs' }]])('goes on as soon as what %s brought is dealt with', async (_who, source) => {
+    const h = makeHarness(); h.add(S); round(h, 60)
+    await vi.advanceTimersByTimeAsync(10 * MIN)
+    h.startTurn(S); if (isOwnerSpoke(source)) h.pickup.spoke(S)
+    await vi.advanceTimersByTimeAsync(3 * MIN); expect(h.resumed).toEqual([])
+    h.endTurn(S, DONE, false); await vi.advanceTimersByTimeAsync(AFTER_TURN_MS); expect(h.resumed).toHaveLength(1)
+  })
+
+  it('rests on when there is nothing to do for that either, and stays where it is when a person stops the turn', async () => {
+    const h = makeHarness(); h.add(S); round(h, 60)
+    await vi.advanceTimersByTimeAsync(10 * MIN)
+    h.startTurn(S); expect(h.pickup.rest(S, 30 * MIN)).toBe(true); h.endTurn(S, DONE, false)
+    await vi.advanceTimersByTimeAsync(30 * MIN - 1); expect(h.resumed).toEqual([]); await vi.advanceTimersByTimeAsync(1); expect(h.resumed).toHaveLength(1)
+    round(h, 5); h.startTurn(S); h.endTurn(S, { kind: 'aborted', reason: { kind: 'user' } }, false)
+    await vi.advanceTimersByTimeAsync(2 * 60 * MIN); expect(h.resumed).toHaveLength(1); expect(h.pickup.told(S)).toBeUndefined()
+  })
+
+  it('is not put off by a round that broke off, or by one that ended the goal; without a running goal there is nothing to put off', async () => {
+    const h = makeHarness(), s = h.add(S), from = Date.now()
+    h.startTurn(S); expect(h.pickup.rest(S, 60 * MIN)).toBe(true); h.endTurn(S, h.errReason('SERVER'))
+    expect(h.pickup.told(S)).toEqual({ times: 0, next: from + AFTER[0]! }); expect(h.pickup.rest(S, 60 * MIN)).toBe(false)
+    await vi.advanceTimersByTimeAsync(AFTER[0]!); expect(h.resumed).toHaveLength(1)
+    // The round after that went well: what was tried before it does not count any more.
+    round(h, 15); expect(h.pickup.told(S)).toEqual({ times: 0, at: from + AFTER[0]!, next: from + AFTER[0]! + 15 * MIN, why: 'rest' })
+    await vi.advanceTimersByTimeAsync(15 * MIN); expect(h.resumed).toHaveLength(2); expect(h.audits.at(-1)).toMatchObject({ attempt: 1, why: 'rest' })
+    h.startTurn(S); expect(h.pickup.rest(S, 60 * MIN)).toBe(true); s.goal = { ...s.goal!, phase: 'complete', activation: 'disarmed' }; h.pickup.changed(S); h.endTurn(S, DONE, false)
+    await vi.advanceTimersByTimeAsync(2 * 60 * MIN); expect(h.resumed).toHaveLength(2); expect(h.pickup.rest(S, 60 * MIN)).toBe(false); expect(h.pickup.rest('session-none', 60 * MIN)).toBe(false)
+  })
+
+  /** One round whose last tool call failed with this, or went well. */
+  const ends = (h: ReturnType<typeof makeHarness>, error?: string): void => { h.startTurn(S); h.pickup.result(S, 'what failed before that'); h.pickup.result(S, error); h.endTurn(S, DONE, false) }
+
+  it('is held without being asked when three rounds in a row ended in the same tool error: for 15 minutes, then for 30, then for 60 each time', async () => {
+    const h = makeHarness(), s = h.add(S); let at = Date.now()
+    ends(h, 'no way out'); ends(h, 'no way out'); expect(s.goal?.activation).toBe('armed'); expect(h.pickup.told(S)).toBeUndefined()
+    for (const minutes of [15, 30, 60, 60]) {
+      ends(h, 'no way out'); expect(s.goal?.activation).toBe('disarmed'); expect(h.pickup.told(S)).toEqual({ times: 0, at, next: at + minutes * MIN, why: 'same-error' })
+      await vi.advanceTimersByTimeAsync(minutes * MIN); at += minutes * MIN; expect(s.goal?.activation).toBe('armed'); expect(h.pickup.told(S)).toBeUndefined()
+    }
+    expect(h.audits).toHaveLength(4); expect(h.audits[3]).toEqual({ action: 'goal-resume', by: 'a2a-net', session: S, goal: 'g-1', attempt: 1, ok: true, why: 'same-error' })
+    // The next one calls no tool: what the one before it failed with is not its error.
+    round(h); expect(s.goal?.activation).toBe('armed'); expect(h.pickup.told(S)).toBeUndefined()
+  })
+
+  it.each<[string, (h: ReturnType<typeof makeHarness>, s: SimSession) => void]>([
+    ['ended in another one', h => { ends(h, 'something else') }], ['ended well', h => { ends(h) }], ['called no tool', h => { round(h) }],
+    ['was one of another goal', (h, s) => { s.goal = { ...s.goal!, id: 'g-2' } }], ['came after the session was away', h => { h.pickup.forget(S) }],
+  ])('counts from the beginning when a round in between %s', async (_what, between) => {
+    const h = makeHarness(), s = h.add(S)
+    ends(h, 'no way out'); ends(h, 'no way out'); between(h, s); ends(h, 'no way out'); ends(h, 'no way out'); expect(s.goal?.activation).toBe('armed')
+    ends(h, 'no way out'); expect(s.goal?.activation).toBe('disarmed'); expect(h.pickup.told(S)).toMatchObject({ next: Date.now() + 15 * MIN })
+  })
+
+  it('goes on after somebody\'s words then too, and rests for longer when that did not help; for how long its model says itself is what holds', async () => {
+    const h = makeHarness(); h.add(S); for (let n = 0; n < 3; n++) ends(h, 'no way out')
+    await vi.advanceTimersByTimeAsync(MIN); h.startTurn(S); h.pickup.spoke(S); h.pickup.result(S, 'not in a round of its goal'); h.endTurn(S, DONE, false)
+    await vi.advanceTimersByTimeAsync(AFTER_TURN_MS); expect(h.resumed).toHaveLength(1)
+    ends(h, 'no way out'); expect(h.pickup.told(S)).toMatchObject({ next: Date.now() + 30 * MIN, why: 'same-error' })
+    h.startTurn(S); expect(h.pickup.rest(S, 5 * MIN)).toBe(true); h.endTurn(S, DONE, false); expect(h.pickup.told(S)).toMatchObject({ next: Date.now() + 5 * MIN, why: 'rest' })
+    await vi.advanceTimersByTimeAsync(5 * MIN); expect(h.resumed).toHaveLength(2)
+    h.startTurn(S); expect(h.pickup.rest(S, 40 * MIN)).toBe(true); h.pickup.result(S, 'no way out'); h.endTurn(S, DONE, false); expect(h.pickup.told(S)).toMatchObject({ next: Date.now() + 40 * MIN, why: 'rest' })
+  })
+
+  it('leaves a goal that has no round left to the host, which ends it: it does not rest, and is not taken up again', async () => {
+    const h = makeHarness(), s = h.add(S), last = (): void => { s.goal = { ...s.goal!, roundsStarted: 3, maxGoalRounds: 3 } }, left = (): void => { s.goal = { ...s.goal!, activation: 'armed', maxGoalRounds: 4 } }
+    ends(h, 'no way out'); ends(h, 'no way out'); last(); h.startTurn(S); expect(h.pickup.rest(S, 5 * MIN)).toBe(false); h.pickup.result(S, 'no way out'); h.endTurn(S, DONE, false)
+    // As it stands the host sees that it was the last one.
+    expect(s.goal?.activation).toBe('armed'); expect(h.pickup.told(S)).toBeUndefined()
+    // The limit came down while it rested.
+    left(); round(h, 5); expect(s.goal?.activation).toBe('disarmed'); last(); expect(h.pickup.rest(S, 5 * MIN)).toBe(false); await vi.advanceTimersByTimeAsync(5 * MIN); expect(h.pickup.told(S)).toBeUndefined()
+    // A failure broke off its last round.
+    left(); h.startTurn(S); last(); h.endTurn(S, h.errReason('SERVER')); expect(h.pickup.told(S)).toBeUndefined()
+    h.startTurn(S); h.endTurn(S, DONE); await vi.advanceTimersByTimeAsync(2 * 60 * MIN); expect(h.resumed).toEqual([]); expect(h.audits).toEqual([])
+    left(); round(h, 5); await vi.advanceTimersByTimeAsync(5 * MIN); expect(h.resumed).toHaveLength(1)
+  })
+
+  it('is over when it goes on: a failure right after it is told as a first one', async () => {
+    const h = makeHarness(); h.add(S); round(h, 5); await vi.advanceTimersByTimeAsync(5 * MIN)
+    h.startTurn(S); h.endTurn(S, h.errReason('SERVER')); expect(h.pickup.told(S)).toEqual({ times: 0, next: Date.now() + AFTER[0]! })
+  })
+
+  it('compares all of what a tool call failed with but its numbers, and keeps none of the words', () => {
+    const failed = (...texts: string[]): string | undefined => toolError({ isError: true, content: texts.map(text => ({ type: 'text', text })) }), long = 'x'.repeat(9_000)
+    expect(failed('gave up after 1200 ms', 'at 05:31')).toBe(failed('gave up after 7 ms', 'at 17:02')); expect(failed(`after 9 ${long} one`)).toBe(failed(`after 1000 ${long} one`))
+    expect(failed(`after 9 ${long} one`)).not.toBe(failed(`after 9 ${long} two`)); expect(failed('one', 'two')).not.toBe(failed('one')); expect(toolError({ isError: true, content: [{ type: 'image' }] })).not.toBe(failed(''))
+    expect(failed('secret')).not.toContain('secret'); for (const isError of [undefined, false]) expect(toolError({ ...isError === undefined ? {} : { isError }, content: [{ type: 'text', text: 'done' }] })).toBeUndefined()
+  })
+
+  it('is still active in the owner\'s list; one that a failure broke off, or whose time has come, stands there as it did', () => {
+    const goal: SessionGoal = { id: 'g-1', rounds: 3, maxRounds: 200, state: 'stopped', why: 'disarmed' }, rests = { times: 0, at: 1, next: 9, why: 'rest' } as const
+    for (const why of ['rest', 'same-error'] as const) expect(goalWithPickup(goal, { ...rests, why })).toStrictEqual({ id: 'g-1', rounds: 3, maxRounds: 200, state: 'active', pickup: { ...rests, why } })
+    for (const pickup of [{ times: 1, next: 9 }, { times: 1, at: 1, why: 'restart' }, { times: 1, at: 1, why: 'rest' }] as const) expect(goalWithPickup(goal, pickup)).toStrictEqual({ ...goal, pickup })
+    expect(goalWithPickup({ ...goal, why: 'paused' }, rests)).toMatchObject({ state: 'stopped', why: 'paused' }); expect(goalWithPickup(goal, undefined)).toBe(goal)
+  })
+
+  it('is what a2a_goal_rest asks for: from 5 to 60 minutes, for the session that calls it', async () => {
+    type Out = { ok: boolean; until?: string; error?: string; next?: string }
+    const asked: unknown[] = [], tools: Array<{ name: string; execute(args: { minutes: number }, exec?: unknown): Promise<Out>; output: { render(args: unknown, out: Out): Array<{ text: string }> } }> = []
+    registerGoalRest({ ctx: { tools: { register: (tool: never) => { tools.push(tool) } } } as never, rest: (id, ms) => { asked.push([id, ms]); return id === S }, now: () => 0 })
+    const [tool] = tools, call = (minutes: number, id = S): Promise<Out> => tool!.execute({ minutes }, { agent: { id } })
+    expect(tool?.name).toBe('a2a_goal_rest')
+    expect(await call(REST_MIN)).toEqual({ ok: true, until: '1970-01-01T00:05:00.000Z' }); expect(await call(REST_MAX)).toEqual({ ok: true, until: '1970-01-01T01:00:00.000Z' })
+    for (const minutes of [REST_MIN - 1, REST_MAX + 1]) expect(await call(minutes)).toMatchObject({ ok: false, error: 'minutes must be 5 to 60' })
+    expect(asked).toEqual([[S, 5 * MIN], [S, 60 * MIN]])
+    const none = await call(30, 'session-none'); expect(none).toMatchObject({ ok: false, error: 'no further round of a goal would begin in this session' }); expect(await tool!.execute({ minutes: 30 })).toMatchObject({ ok: false })
+    expect(tool!.output.render({}, none)[0]!.text).toMatch(/no further round[^]*Next: end the turn/); expect(tool!.output.render({}, await call(5))[0]!.text).toContain('1970-01-01T00:05:00.000Z')
   })
 })

@@ -125,7 +125,7 @@ async function host(progressive: boolean): Promise<Seen> {
   } finally { await ctx.fiber.dispose() }
 }
 
-const OURS = new Set<string>([...A2A_TOOL_MANIFEST.map(e => e.legacyName), 'a2a_host_quiet', 'a2a'])
+const OURS = new Set<string>([...A2A_TOOL_MANIFEST.map(e => e.legacyName), 'a2a_host_quiet', 'a2a_goal_rest', 'a2a'])
 const ours = (list: Offered[]): Offered[] => list.filter(t => OURS.has(t.name))
 const others = (list: Offered[]): Offered[] => list.filter(t => !OURS.has(t.name))
 const names = (list: Offered[]): string[] => list.map(t => t.name).sort()

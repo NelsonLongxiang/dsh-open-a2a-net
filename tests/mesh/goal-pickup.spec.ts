@@ -331,6 +331,25 @@ describe('goal pickup on a real host', () => {
     expect(pluginLog).toContain('corrupt jsonl at byte 4096')
   })
 
+  it('hears its model answer: still so 2 minutes after the goal was taken up, the next break is counted from the start', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+    onTestFinished(() => { vi.useRealTimers() })
+    const h = await host({}), resume = vi.fn(() => { g.activation = 'armed' })
+    const g = { id: 'g-long', revision: 1, objective: 'long work', phase: 'active', activation: 'armed', roundsStarted: 1, maxGoalRounds: 10 }
+    ;(h.has.agent.session as unknown as { id: string }).id = HAS
+    h.node.ctx.provide('goals' as never, { get: (agent: unknown) => agent === h.has.agent ? g : undefined, resume } as never)
+    const tell = (type: string, data: object): void => { const ev = { type, seq: h.has.agent.session.events.length, time: Date.now(), data }; h.has.agent.session.events.push(ev); h.node.ctx.emit('session/event', h.has.agent.session as never, ev as never) }
+    for (const answers of [false, true, false]) {
+      tell('turn/start', { turn: 1 }); await vi.advanceTimersByTimeAsync(AFTER[0]!)
+      if (answers) tell('assistant/message', { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'on it' }] } })
+      g.activation = 'disarmed'; h.has.agent.status = 'idle'; tell('turn/end', { turn: 1, reason: { kind: 'error', error: { code: 'SERVER' } } })
+      await vi.advanceTimersByTimeAsync(AFTER[0]!)
+    }
+    // Broke off, broke off again after it had answered for so long, and once more without an answer.
+    expect(resume).toHaveBeenCalledTimes(2)
+    expect((await h.call('GET', 'user/sessions')).sessions.find((r: { id: string }) => r.id === HAS).goal.pickup).toMatchObject({ times: 1, next: Date.now() - AFTER[0]! + AFTER[1]! })
+  })
+
   it('resumes in 1s after a followup or deputy turn completes', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
     onTestFinished(() => { vi.useRealTimers() })
@@ -412,5 +431,70 @@ describe('goal pickup on a real host', () => {
     expect(JSON.parse(readFileSync(join(home, 'a2a', 'goal-pickup.json'), 'utf8'))).not.toHaveProperty(HAS)
     await vi.advanceTimersByTimeAsync(AFTER[0]! + AFTER_TURN_MS)
     expect(resume).toHaveBeenCalledTimes(2)
+  })
+
+  it('lets a goal rest when its model says there is nothing to do, and goes on at the time it named', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+    onTestFinished(() => { vi.useRealTimers() })
+
+    const home = tmpHome()
+    const h = await host({ home, goalPickupOnRestart: true } as never)
+    const OUTSIDE = 'session-cccccccc11112222', out = h.begin(OUTSIDE)
+    const goal = (id: string) => ({ id, revision: 1, objective: 'watch the other side', phase: 'active', activation: 'armed', roundsStarted: 1, maxGoalRounds: 10 })
+    const goals = new Map<unknown, ReturnType<typeof goal>>([[h.has.agent, goal('g-wait')], [out.agent, goal('g-out')]])
+    ;(h.has.agent.session as unknown as { id: string }).id = HAS; (out.agent.session as unknown as { id: string }).id = OUTSIDE
+    const resume = vi.fn((agent: unknown) => { const g = goals.get(agent)!; g.revision += 1; g.activation = 'armed' }), disarm = vi.fn((agent: unknown) => { goals.get(agent)!.activation = 'disarmed' })
+    h.node.ctx.provide('goals' as never, { get: (agent: unknown) => goals.get(agent), resume, disarm } as never)
+    const tell = (type: string, data: object, agent = h.has.agent): void => { const ev = { type, seq: agent.session.events.length, time: Date.now(), data }; agent.session.events.push(ev); h.node.ctx.emit('session/event', agent.session as never, ev as never) }
+    const rest = async (minutes: number, agent: unknown = h.has.agent) => await h.node.ctx.tools.get('a2a_goal_rest')!.execute({ minutes }, { signal: new AbortController().signal, agent } as never) as { ok: boolean; until?: string; error?: string; next?: string }
+    const row = async () => (await h.call('GET', 'user/sessions')).sessions.find((r: { id: string }) => r.id === HAS)
+
+    // No round of its goal is going on.
+    expect(await rest(15)).toMatchObject({ ok: false, error: 'no further round of a goal would begin in this session' })
+
+    tell('turn/start', { turn: 1 })
+    const t0 = Date.now()
+    expect(await rest(61)).toMatchObject({ ok: false, error: 'minutes must be 5 to 60' })
+    expect(await rest(15)).toEqual({ ok: true, until: new Date(t0 + 15 * 60_000).toISOString() })
+    // Until its turn is over nothing is held.
+    expect(disarm).not.toHaveBeenCalled()
+    tell('turn/end', { turn: 1, reason: { kind: 'completed' } })
+    // In the same tick: the host's own next round would begin as soon as the session is idle.
+    expect(disarm).toHaveBeenCalledTimes(1)
+    h.has.agent.status = 'idle'
+
+    // One that has not joined may do the same.
+    tell('turn/start', { turn: 1 }, out.agent as never); expect(await rest(60, out.agent)).toMatchObject({ ok: true }); tell('turn/end', { turn: 1, reason: { kind: 'completed' } }, out.agent as never)
+    out.agent.status = 'idle'
+
+    const pickup = { times: 0, at: t0, next: t0 + 15 * 60_000, why: 'rest' }
+    expect((await row()).goal).toEqual({ id: 'g-wait', state: 'active', rounds: 1, maxRounds: 10, pickup })
+    expect((await h.call('GET', 'user/sessions')).outside.goals.find((r: { id: string }) => r.id === OUTSIDE).goal).toEqual({ id: 'g-out', state: 'active', rounds: 1, maxRounds: 10, pickup: { ...pickup, next: t0 + 60 * 60_000 } })
+    // A restart in between would take it up again as any goal that was going on.
+    expect(JSON.parse(readFileSync(join(home, 'a2a', 'goal-pickup.json'), 'utf8'))).toMatchObject({ [HAS]: { goal: 'g-wait' } })
+
+    await vi.advanceTimersByTimeAsync(15 * 60_000 - 1)
+    expect(resume).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(1)
+    expect(resume.mock.calls).toEqual([[h.has.agent, { id: 'g-wait', revision: 1 }]])
+    expect((await row()).goal).toEqual({ id: 'g-wait', state: 'active', rounds: 1, maxRounds: 10 })
+    expect(h.audit().filter(r => r.action === 'goal-resume')).toEqual([expect.objectContaining({ session: HAS, goal: 'g-wait', attempt: 1, ok: true, why: 'rest' })])
+
+    // Three rounds in a row whose last tool call failed in the same way: held without being asked, and the words of that failure are told nowhere.
+    const t1 = Date.now(), before = disarm.mock.calls.length
+    for (const turn of [2, 3, 4]) {
+      expect(disarm).toHaveBeenCalledTimes(before)
+      tell('turn/start', { turn }); tell('tool/result', { turn, step: 1, message: { role: 'tool', toolCallId: 'c', isError: true, content: [{ type: 'text', text: `no way out after ${String(turn)} s` }] } }); tell('turn/end', { turn, reason: { kind: 'completed' } })
+    }
+    expect(disarm).toHaveBeenCalledTimes(before + 1)
+    expect((await row()).goal).toEqual({ id: 'g-wait', state: 'active', rounds: 1, maxRounds: 10, pickup: { times: 0, at: t1, next: t1 + 15 * 60_000, why: 'same-error' } })
+    expect(JSON.stringify([await h.call('GET', 'user/sessions'), h.audit()])).not.toContain('no way out')
+    expect(h.has.heard()).toEqual([])
+  })
+
+  it('has no such tool where goals are not taken up again', async () => {
+    const h = await host({ goalPickup: false } as never)
+    expect(h.node.ctx.tools.get('a2a_goal_rest')).toBeUndefined()
+    expect(h.node.ctx.tools.get('a2a_host_quiet')).toBeDefined()
   })
 })

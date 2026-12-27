@@ -24,7 +24,7 @@ import { OWNER_REQUEST_ID, readSpeaker, scopeRefusal, type OnBehalfOf, type Owne
 import type { Machine } from './machine.ts'
 import { isHeldSession, type OwnerMatter, type ReportedSession, type SessionElsewhere } from './machine-reports.ts'
 import type { BrokenOff } from './session-events-page.ts'
-import type { Pickup } from './goal-pickup.ts'
+import { rests, type Pickup } from './goal-pickup.ts'
 import { imageAuditFields, validateImagesField, type SessionImages } from './session-images.ts'
 
 declare module '@deepseek-ai/dsh-llm' {
@@ -504,7 +504,7 @@ export interface SessionGoal {
   readonly why?: SessionGoalWhy
   readonly rounds: number
   readonly maxRounds: number
-  /** Broken off by a failure of the model that may pass: how often it was taken up again, and when that is tried next. */
+  /** Broken off by a failure that may pass: how often it was taken up again, and when that is tried next. With `why` `rest` or `same-error` it only rests until `next`. */
   readonly pickup?: Pickup
 }
 
@@ -519,11 +519,18 @@ export function sessionGoalFrom(raw: unknown, live: boolean): SessionGoal | unde
   const id = typeof snap.id === 'string' && snap.id !== '' ? snap.id : undefined
   const blocked = snap.blockedReason !== null && typeof snap.blockedReason === 'object' ? (snap.blockedReason as Record<string, unknown>).code : undefined
   const base = { ...(id !== undefined ? { id } : {}), rounds, maxRounds }
-  if (phase === 'active') return live && rec.activation !== 'disarmed' ? { ...base, state: 'active' } : { ...base, state: 'stopped', why: 'disarmed' }
+  if (phase === 'active') return live && rec.activation !== 'disarmed' ? { ...base, state: 'active' } : { ...base, state: 'stopped', why: rounds >= maxRounds ? 'round-limit' : 'disarmed' }
   if (phase === 'paused') return { ...base, state: 'stopped', why: 'paused' }
   if (phase === 'blocked') return { ...base, state: 'stopped', why: blocked === 'round-limit' ? 'round-limit' : 'blocked' }
   if (phase === 'complete') return { ...base, state: 'stopped', why: 'complete' }
   return undefined
+}
+
+/** A goal with what is known of its being taken up again. One that rests has not stopped: its next round is only not due yet. */
+export function goalWithPickup(goal: SessionGoal, pickup: Pickup | undefined): SessionGoal {
+  if (pickup === undefined) return goal
+  const { why, ...rest } = goal
+  return rests(pickup.why) && pickup.next !== undefined && why === 'disarmed' ? { ...rest, state: 'active', pickup } : { ...goal, pickup }
 }
 
 /** The sessions of this host that have neither joined nor been archived: how many there are, and those whose goal is not finished. */
