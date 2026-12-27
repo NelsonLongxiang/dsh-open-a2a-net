@@ -28,8 +28,9 @@ const HELD_TOLD = 100
  * @param o.folder - where this client keeps what is its own.
  * @param o.says - whether the owner's words are typed into windows here.
  * @param o.openRoots - native realpaths of allowed folders when `--open` is enabled; undefined when off.
+ * @param o.skip - names of folders: the home is not told of a window's session that was started in one of them, or below.
  */
-export function reporter({ call, fails, homeName, machine, home, files, folder, says, openRoots }) {
+export function reporter({ call, fails, homeName, machine, home, files, folder, says, openRoots, skip }) {
   const log = text => { console.log(`${new Date().toISOString()} ${text}`) }
   let told = new Set(), packs = true, stopping = false, lastStatus
   let acp, doer, heldRowFn, readDoesFn
@@ -60,14 +61,14 @@ export function reporter({ call, fails, homeName, machine, home, files, folder, 
     const heldRows = acp === undefined ? [] : acp.list().sort((a, b) => b.mtimeMs - a.mtimeMs).slice(0, HELD_TOLD).map(s => heldSessionRow(files, s, acp, heldRowFn))
     const heldIds = new Set(heldRows.map(r => r.id))
     // One harness whose files cannot be read does not take the sessions of the others off the list.
-    const rows = Object.entries(HARNESSES).flatMap(([harness, { sessions }]) => { try { return sessions(files).filter(row => !heldIds.has(row.id)) } catch (error) { except += `; not read: ${harness} (${error.message})`; return [] } })
+    const rows = Object.entries(HARNESSES).flatMap(([harness, { sessions }]) => { try { return sessions(files, skip).filter(row => !heldIds.has(row.id)) } catch (error) { except += `; not read: ${harness} (${error.message})`; return [] } })
     /** Whether the owner can speak in its window, or why not. */
     const voice = ({ why, pid }) => why === 'exited' ? { mute: 'exited' } : !says ? { mute: 'off' } : shownBy(pid, all ??= processes()) === undefined ? { mute: 'window' } : { say: true }
     const sessions = [...heldRows, ...rows.map(({ pid, ...row }) => ({ ...row, ...voice({ ...row, pid }) }))]
     told = new Set(sessions.map(row => row.id))
     const payload = acp === undefined
       ? { machine, home, sessions }
-      : { machine, home, sessions, opens: acp.installed(), folders: collectFolders(openRoots, acp.list(), recentSessionFolders(files), { homeDir: files }) }
+      : { machine, home, sessions, opens: acp.installed(), folders: collectFolders(openRoots, acp.list(), recentSessionFolders(files, skip), { homeDir: files }) }
     const out = await send(HERE, payload)
     // A host from before there were reports has the list for reading only.
     if (out.code === 'method') fails(`the host at ${homeName} is older than this program and takes no reports: upgrade it first`)
