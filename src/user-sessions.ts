@@ -294,10 +294,10 @@ export function ownerLiveSeat(deps: Pick<UserSessionsDeps, 'live' | 'joined' | '
 const sha256 = (text: string): string => createHash('sha256').update(text, 'utf8').digest('hex')
 
 /** Validate the prompt fields shared by immediate delivery and release scheduling. */
-export function validateOwnerPromptFields(input: Pick<OwnerPromptInput, 'mode' | 'text' | 'requestId'>) {
+export function validateOwnerPromptFields(input: Pick<OwnerPromptInput, 'mode' | 'text' | 'requestId'>, opts: { readonly allowEmptyText?: boolean } = {}) {
   const { mode, text, requestId } = input
   if (mode !== 'steer' && mode !== 'queue' && mode !== 'trigger') return refuse(400, 'mode', "mode must be 'steer', 'queue' or 'trigger'")
-  if (typeof text !== 'string' || text.trim() === '') return refuse(400, 'text', 'text must be a non-empty string')
+  if (typeof text !== 'string' || (!opts.allowEmptyText && text.trim() === '')) return refuse(400, 'text', 'text must be a non-empty string')
   const chars = [...text].length
   if (chars > OWNER_PROMPT_TEXT_MAX) return refuse(400, 'text-too-long', 'text is at most ' + String(OWNER_PROMPT_TEXT_MAX) + ' characters')
   if (requestId !== undefined && (typeof requestId !== 'string' || !OWNER_REQUEST_ID.test(requestId))) return refuse(400, 'request-id', 'request_id must be 1 to 64 of letters, digits, . _ : -')
@@ -552,10 +552,13 @@ export function listUserSessions(deps: UserSessionListDeps, filter: { team?: str
       ...(live ? seat : queued > 0 ? { queued } : {}), ...(said !== undefined ? { said } : {}), ...(mtimeMs !== undefined ? { mtimeMs } : {}),
     })
   }
-  const told = (filter.team === undefined ? deps.reported?.() ?? [] : []).map(({ reporter, say, ...row }): UserSessionRow => ({
-    ...row, team: null, joined: false, live: row.state !== 'lost', archived: false, role: null,
-    can: [...(deps.reads?.(reporter) === true ? ['read'] : []), ...(say === true && deps.says?.(reporter) === true ? ['say'] : []), ...(isHeldSession(row) && row.state !== 'lost' && deps.does?.(reporter) === true ? ['stop'] : [])],
-  }))
+  const told = (filter.team === undefined ? deps.reported?.() ?? [] : []).map(({ reporter, say, images, ...row }): UserSessionRow => {
+    const canSay = say === true && deps.says?.(reporter) === true
+    return {
+      ...row, team: null, joined: false, live: row.state !== 'lost', archived: false, role: null,
+      can: [...(deps.reads?.(reporter) === true ? ['read'] : []), ...(canSay ? ['say'] : []), ...(canSay && images === true && row.state !== 'lost' ? ['image'] : []), ...(isHeldSession(row) && row.state !== 'lost' && deps.does?.(reporter) === true ? ['stop'] : [])],
+    }
+  })
   const newest = (a: UserSessionRow, b: UserSessionRow): number => (b.mtimeMs ?? 0) - (a.mtimeMs ?? 0) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
   const first = (row: UserSessionRow): number => row.waiting !== undefined || row.state === 'stopped' ? 0 : 1
   const kept = [...rows.sort(newest).slice(0, USER_SESSIONS_MAX), ...told.sort((a, b) => first(a) - first(b) || newest(a, b)).slice(0, USER_SESSIONS_MAX)]

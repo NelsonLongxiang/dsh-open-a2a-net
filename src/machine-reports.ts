@@ -71,7 +71,7 @@ export interface ReportedSession {
 /** Whether a reported session is opened and managed by `a2a-net user report --open`. */
 export const isHeldSession = (row: Pick<ReportedSession, 'folder' | 'asksFirst'>): boolean => row.folder !== undefined && typeof row.asksFirst === 'boolean'
 /** A reported session as the list takes it. `reporter` is for this host alone: who can be asked for a page of it. */
-export interface SessionElsewhere extends ReportedSession { readonly machine: Machine & { readonly seenAt: number }; readonly reporter: string }
+export interface SessionElsewhere extends ReportedSession { readonly machine: Machine & { readonly seenAt: number }; readonly reporter: string; readonly images?: true }
 /** One reachable machine that runs `user report --open` and can open new or closed ACP sessions in its allowed folders. */
 export interface MachineOpener {
   readonly machine: Machine & { readonly seenAt: number }
@@ -93,6 +93,8 @@ export interface MachineReport {
   readonly folders?: readonly string[]
   /** Recent closed native sessions inside allowed folders reported by `a2a-net user report --open`. */
   readonly closed?: readonly ClosedSession[]
+  /** True when the reporting machine's client supports receiving images alongside owner prompts. */
+  readonly images?: true
 }
 
 const WORD = /^[a-z0-9][a-z0-9-]{0,31}$/
@@ -143,7 +145,7 @@ function readSession(value: unknown): ReportedSession | string {
  * @returns the report and the first few that were left out, or the name of the field without which there is no report.
  */
 export function readMachineReport(body: unknown): { readonly report: MachineReport; readonly left: ReadonlyArray<{ readonly at: number; readonly field: string }> } | string {
-  const { machine, home, sessions, opens: rawOpens, folders: rawFolders, closed: rawClosed } = object(body), { id } = object(machine), name = line(object(machine).name)
+  const { machine, home, sessions, opens: rawOpens, folders: rawFolders, closed: rawClosed, images: rawImages } = object(body), { id } = object(machine), name = line(object(machine).name)
   if (typeof id !== 'string' || !KEY.test(id)) return 'machine.id'
   if (!text(name, 100)) return 'machine.name'
   if (typeof home !== 'string' || !KEY.test(home)) return 'home'
@@ -168,6 +170,7 @@ export function readMachineReport(body: unknown): { readonly report: MachineRepo
       ...(opens !== undefined && opens.length > 0 ? { opens } : {}),
       ...(folders !== undefined && folders.length > 0 ? { folders } : {}),
       ...(closed !== undefined ? { closed } : {}),
+      ...(rawImages === true ? { images: true as const } : {}),
     },
     left,
   }
@@ -222,8 +225,8 @@ export class MachineReports {
   /** Every reported session with its machine and who told of it; those nobody has told of for too long are `lost`. */
   sessions(): readonly SessionElsewhere[] {
     const now = this.now()
-    return [...this.last].filter(([, row]) => now - row.seenAt <= MACHINE_FORGOTTEN_MS).flatMap(([reporter, { machine, seenAt, sessions }]) => sessions.map(({ why, since, activeAt, failed, asks, queued, ...session }) => ({
-      ...session, ...(now - seenAt > MACHINE_LOST_MS ? { state: 'lost' } : { ...(why === undefined ? {} : { why }), ...(since === undefined ? {} : { since }), ...(activeAt === undefined ? {} : { activeAt }), ...(failed === undefined ? {} : { failed }), ...(asks === undefined ? {} : { asks }), ...(queued === undefined ? {} : { queued }) }), machine: { ...machine, seenAt }, reporter,
+    return [...this.last].filter(([, row]) => now - row.seenAt <= MACHINE_FORGOTTEN_MS).flatMap(([reporter, { machine, seenAt, sessions, images }]) => sessions.map(({ why, since, activeAt, failed, asks, queued, ...session }) => ({
+      ...session, ...(now - seenAt > MACHINE_LOST_MS ? { state: 'lost' } : { ...(why === undefined ? {} : { why }), ...(since === undefined ? {} : { since }), ...(activeAt === undefined ? {} : { activeAt }), ...(failed === undefined ? {} : { failed }), ...(asks === undefined ? {} : { asks }), ...(queued === undefined ? {} : { queued }) }), machine: { ...machine, seenAt }, reporter, ...(images === true ? { images: true as const } : {}),
     })))
   }
 

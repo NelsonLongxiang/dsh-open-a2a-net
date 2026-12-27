@@ -11,6 +11,7 @@ import { ACP_HARNESSES, type AcpHarness } from './acp-harnesses.ts'
 import { AcpProcess, AcpRpcError, clip } from './acp-process.ts'
 import { DEFAULT_CLOSED_PROBE, safeRawId, type ClosedSession, type ClosedSessionProbe } from './closed-sessions.ts'
 import type { BrokenOff, Waiting } from './session-events-page.ts'
+import { PICTURE_EXPIRED_NOTE } from './session-pictures.ts'
 import { SessionFile } from './session-file.ts'
 import { unattended } from './unattended.ts'
 
@@ -73,6 +74,8 @@ export interface AcpSessionsOptions {
   readonly closedProbe?: ClosedSessionProbe
 }
 
+export interface AcpImageRef { readonly path: string; readonly type: string }
+interface AcpWait { readonly key: string; readonly text: string; readonly at: number; readonly request_id?: string; readonly images?: readonly AcpImageRef[] }
 interface RawOpt { readonly id: string; readonly category?: string; readonly currentValue?: string; readonly options: readonly { readonly value: string; readonly name: string; readonly description?: string }[] }
 interface Stored {
   readonly harness: string; readonly folder: string; readonly cliHome: string; name: string; customName?: boolean
@@ -83,7 +86,7 @@ interface Stored {
   /** The number of the request that opened it. */
   readonly request?: string
   /** What is said of it after a restart when it was not at rest: it failed, or was at work. */
-  left?: { readonly why: 'error' | 'exited'; readonly error?: string; readonly failed?: BrokenOff }; waits: { readonly key: string; readonly text: string; readonly at: number; readonly request_id?: string }[]
+  left?: { readonly why: 'error' | 'exited'; readonly error?: string; readonly failed?: BrokenOff }; waits: AcpWait[]
 }
 /** `begun` is over once the program is up and the turn goes on, or once there is no turn because it could not be started. */
 interface Turn { stopping: boolean; readonly begun: Promise<void>; readonly done: Promise<void>; readonly resolveDone: () => void }
@@ -114,6 +117,9 @@ function isStored(value: unknown): value is Stored {
     if (!w || typeof w !== 'object' || Array.isArray(w)) return false
     const wi = w as Record<string, unknown>
     if (typeof wi.key !== 'string' || typeof wi.text !== 'string' || typeof wi.at !== 'number' || !Number.isFinite(wi.at)) return false
+    if (wi.images !== undefined) {
+      if (!Array.isArray(wi.images) || !wi.images.every(img => img && typeof img === 'object' && typeof (img as Record<string, unknown>).path === 'string' && typeof (img as Record<string, unknown>).type === 'string')) return false
+    }
   }
   if (r.said !== undefined) {
     if (!r.said || typeof r.said !== 'object' || Array.isArray(r.said)) return false
@@ -297,7 +303,7 @@ export class AcpSessions {
     return [...this.store.entries()].map(([id, r]) => {
       const l = this.liveFor(id)
       const working = l.state === 'working'
-      return { id, harness: r.harness, folder: r.folder, name: r.name, state: l.state, ...(l.why !== undefined ? { why: l.why } : {}), ...(l.error !== undefined ? { error: l.error } : {}), ...(working && l.since !== undefined ? { since: l.since } : {}), ...(working && l.activeAt !== undefined ? { activeAt: l.activeAt } : {}), ...(l.failed !== undefined ? { failed: l.failed } : {}), asks: l.asks.map(a => a.ask), asksFirst: r.asksFirst, waits: [...r.waits], ...(r.said ? { said: r.said } : {}), ...(r.model !== undefined ? { model: r.model } : {}), ...(r.effort !== undefined ? { effort: r.effort } : {}), ...(l.context !== undefined ? { context: l.context } : {}), running: Boolean(l.proc?.alive), mtimeMs: r.mtimeMs }
+      return { id, harness: r.harness, folder: r.folder, name: r.name, state: l.state, ...(l.why !== undefined ? { why: l.why } : {}), ...(l.error !== undefined ? { error: l.error } : {}), ...(working && l.since !== undefined ? { since: l.since } : {}), ...(working && l.activeAt !== undefined ? { activeAt: l.activeAt } : {}), ...(l.failed !== undefined ? { failed: l.failed } : {}), asks: l.asks.map(a => a.ask), asksFirst: r.asksFirst, waits: r.waits.map(({ key, text, at }) => ({ key, text, at })), ...(r.said ? { said: r.said } : {}), ...(r.model !== undefined ? { model: r.model } : {}), ...(r.effort !== undefined ? { effort: r.effort } : {}), ...(l.context !== undefined ? { context: l.context } : {}), running: Boolean(l.proc?.alive), mtimeMs: r.mtimeMs }
     })
   }
   /** Under the number of one `request` one session, also when this program was started anew before anybody heard of it. */
@@ -392,11 +398,11 @@ export class AcpSessions {
    * The word stands in line before this waits for anything: words said one after the other stay in that order. It `waits` for a turn that has begun: while the
    * session is only being taken up nobody knows whether there will be one, and when there is none this word tries for itself.
    */
-  async say(id: string, text: string, more: { readonly request_id?: string } = {}): Promise<'said' | 'waits'> {
+  async say(id: string, text: string, { images = [], ...more }: { readonly request_id?: string; readonly images?: readonly AcpImageRef[] } = {}): Promise<'said' | 'waits'> {
     this.notEnded()
     const rec = this.requireRecord(id), live = this.liveFor(id)
     if (this.windowsFind(rec)) { this.reconcileNativeWindows(); this.notInWindow(id, rec.harness) }
-    const entry = { key: randomUUID(), text, at: this.now(), ...more }
+    const entry: AcpWait = { key: randomUUID(), text, at: this.now(), ...more, ...(images.length === 0 ? {} : { images: images.map(({ path, type }) => ({ path, type })) }) }
     rec.stoppedByHuman = undefined
     rec.waits.push(entry); this.touch(id, rec, entry.at)
     for (let turn = live.turn; turn !== undefined; turn = live.turn) {
@@ -500,9 +506,23 @@ export class AcpSessions {
     return first.key === myKey ? 'said' : 'waits'
   }
 
-  private async runTurn(id: string, rec: Stored, live: Live, turn: Turn, proc: AcpProcess, first: Waiting): Promise<void> {
+  private buildPrompt(wait: AcpWait): Array<Record<string, unknown>> {
+    const prompt: Array<Record<string, unknown>> = []
+    if (wait.text !== '' || !wait.images?.length) prompt.push({ type: 'text', text: wait.text })
+    for (const img of wait.images ?? []) {
+      try {
+        const data = readFileSync(img.path).toString('base64')
+        prompt.push({ type: 'image', mimeType: img.type, data })
+      } catch {
+        prompt.push({ type: 'text', text: PICTURE_EXPIRED_NOTE })
+      }
+    }
+    return prompt
+  }
+
+  private async runTurn(id: string, rec: Stored, live: Live, turn: Turn, proc: AcpProcess, first: AcpWait): Promise<void> {
     const rawId = rawIdOf(id, rec.harness)
-    let word: Waiting | undefined = first, ended: unknown, handedOff = false
+    let word: AcpWait | undefined = first, ended: unknown, handedOff = false
     /** Whoever hears of it must not break the turn off. */
     const heard = <T>(what: () => T): T | undefined => { try { return what() } catch (error) { this.opt.log.warn('acp handed listener %s failed: %s', id, clip(msgOf(error))); return undefined } }
     const shouldYield = (): boolean => this.windowsFind(rec) && this.windowHas(id, rec.harness) === true
@@ -523,7 +543,7 @@ export class AcpSessions {
       while (word !== undefined && !turn.stopping && live.proc === proc) {
         live.replyOpen = false
         const given = word, answered = heard(() => this.opt.handed?.(id, given))
-        try { ended = ((await proc.request('session/prompt', { sessionId: rawId, prompt: [{ type: 'text', text: given.text }] })) as { stopReason?: unknown } | undefined)?.stopReason } finally { heard(() => answered?.()) }
+        try { ended = ((await proc.request('session/prompt', { sessionId: rawId, prompt: this.buildPrompt(given) })) as { stopReason?: unknown } | undefined)?.stopReason } finally { heard(() => answered?.()) }
         this.dropAsks(live)
         if (turn.stopping || live.proc !== proc) { handedOff = shouldYield(); break }
         const next = rec.waits.shift(); if (!next) { handedOff = shouldYield(); break }

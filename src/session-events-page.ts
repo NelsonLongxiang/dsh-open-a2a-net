@@ -12,6 +12,7 @@ import { zstdDecompressSync } from 'node:zlib'
 import type { IndexedEvents } from './session-events.ts'
 import { questionLine } from './owner-asks.ts'
 import { OWNER_REQUEST_ID, readSpeaker, type Speaker } from './superagent/host/owner-delegate-scope.ts'
+import { stripWindowPictures } from './session-pictures.ts'
 import { scanZstdFramesFromFd, TRANSCRIPT_MAX_DECOMPRESSED_BYTES, TRANSCRIPT_MAX_STREAMING_TAIL_BYTES } from './session-transcript.ts'
 
 /** How much of a log one page may cost to read, up to its first event and from there on, and how much text it may hold. A page that ends for it says where to go on. */
@@ -183,7 +184,9 @@ function wholePage(lines: LinesBack, read: LogReader, asked: EventsAsked): Event
       if (asked.before !== undefined && event.seq >= asked.before) continue
       if (event.type === 'assistant/message') open.clear()
       if (full !== undefined) { if (open.size === 0) return page(full); continue }
-      const blocks = blocksOf(event), words = blocks.filter(block => block.type === 'text')
+      const blocks = blocksOf(event), words = event.type === 'user/message'
+        ? blocks.filter(block => block.type === 'text' || block.type === 'image')
+        : blocks.filter(block => block.type === 'text')
       if (asked.said === true) {
         steps += blocks.filter(block => block.type === 'tool-call').length
         if (event.type === 'tool/result' || words.length === 0 || (event.type === 'user/message' && !SPEAKS.has(object(event.data.source).kind ?? 'user'))) continue
@@ -310,9 +313,9 @@ const QUEUED_MOST = 50
 const waiting = ({ text, at, request_id: number, cut }: Record<string, unknown>): Waiting[] => typeof text !== 'string' || !count(at) ? [] : [
   { text, at, ...(typeof number === 'string' && OWNER_REQUEST_ID.test(number) ? { request_id: number } : {}), ...(cut === true ? { cut } : {}) },
 ]
-/** What waits as a page has it: each text no longer than asked for. */
+/** What waits as a page has it: each text no longer than asked for, without the places of its pictures. */
 export const queuedOn = (waits: readonly Waiting[], { chars }: EventsAsked): Waiting[] => waits.slice(0, QUEUED_MOST).flatMap(({ text, at, request_id }) =>
-  waiting({ ...cutBlock({ type: 'text', text }, { chars, limit: 1 }), at, request_id }))
+  waiting({ ...cutBlock({ type: 'text', text: stripWindowPictures(text).text }, { chars, limit: 1 }), at, request_id }))
 
 /**
  * A page as another machine brings it (src/machine-asks.ts), built anew from the fields a page has: whatever else came with it, or
@@ -467,6 +470,8 @@ const claudeCodeEvents: EventsOf = (row, at) => {
   }
   const results = parts.filter(part => part.type === 'tool_result'), said = blocks(parts.filter(part => part.type !== 'tool_result'))
   const { origin, isMeta } = waited ?? row, { kind } = object(origin)
+  // Where it put the pictures of the row before, said to the model: the pictures themselves stand in that row.
+  if (isMeta === true && said.length > 0 && said.every(({ text }) => typeof text === 'string' && text.startsWith('[Image: source: '))) return []
   // What a plan brings is marked as the host's own is, and only its turn says whose it was.
   const from = kind === 'human' ? 'user' : typeof kind === 'string' ? kind : row.isCompactSummary === true ? 'host' : isMeta !== true ? 'user' : row.turnOrigin === 'scheduled' ? 'schedule' : 'host'
   return [
@@ -489,7 +494,7 @@ const antigravityEvents: EventsOf = (row, at) => {
   }
   // What a person typed stands between two marks, with the program's own words after them. All else the program says itself.
   const typed = type === 'USER_INPUT' ? /<USER_REQUEST>\n?([\s\S]*?)\n?<\/USER_REQUEST>/.exec(text)?.[1] ?? text : undefined
-  const content = blocks([{ type: 'text', text: typed ?? text }])
+  const content = blocks([{ type: 'text', text: typed ?? text }, ...(typed !== undefined && Array.isArray(row.media) ? row.media.map(() => ({ type: 'image' })) : [])])
   return content.length === 0 ? [] : [{ type: 'user/message', ...event, data: { content, source: { kind: typed === undefined ? 'host' : 'user' } } }]
 }
 
@@ -515,10 +520,14 @@ const antigravityTells = (row: Record<string, unknown>): Tells => {
 /** Words that went to a session, as one text. */
 const wordsIn = (event: PageEvent): string => blocksOf(event).map(block => block.text ?? '').join('\n')
 const saidByPerson = (event: PageEvent): boolean => event.type === 'user/message' && object(event.data.source).kind === 'user'
-/** Words of the owner's with who spoke, where that is known. */
+/** What a person said: with who spoke, where that is known, and each picture in place of where it lies on that machine. */
 const spoken = (event: PageEvent, whose: EventsAsked['whose']): PageEvent => {
-  const known = saidByPerson(event) ? whose?.(event.seq) : undefined
-  return known === undefined ? event : { ...event, data: { ...event.data, source: { kind: 'user', ...known } } }
+  if (!saidByPerson(event)) return event
+  const known = whose?.(event.seq), content = blocksOf(event).flatMap((block): Block[] => {
+    const { text, images } = stripWindowPictures(String(block.text ?? ''))
+    return images === 0 ? [block] : [...(text === '' ? [] : [{ ...block, text }]), ...Array.from({ length: images }, (): Block => ({ type: 'image' }))]
+  })
+  return { ...event, data: { ...event.data, content, ...(known === undefined ? {} : { source: { kind: 'user', ...known } }) } }
 }
 /** What its program says by itself comes in a tag of its own, and a command is none of the words. */
 const NOT_WORDS = /^(?:<[a-z]+(?:-[a-z]+)+[\s>]|[/!])/

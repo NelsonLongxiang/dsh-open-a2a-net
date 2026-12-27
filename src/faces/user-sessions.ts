@@ -18,7 +18,8 @@ import { dshEventsPage, dshLast, readEventsPage, readsOn, standing, type EventsA
 import { ANSWER_BODY_MAX_BYTES, MachineAsks } from '../machine-asks.ts'
 import { dshOpenInfo, type DshOpenDeps } from '../dsh-open.ts'
 import { heldAnswer, heldOpen, heldStop, type HeldDeps, type HeldOutcome } from '../held-session-control.ts'
-import { sayInWindow } from '../machine-say.ts'
+import { sayInWindow, SayFlights } from '../machine-say.ts'
+import { IMAGE_MAX_BYTES, SessionImages, validateImagesField } from '../session-images.ts'
 import { OwnerReleases, releaseFile, RELEASE_POLL_MS } from '../user-session-release.ts'
 import { bindOwnerCancel, stopOwnerSession } from '../user-session-stop.ts'
 import { ownerQueue, takeOwnerWordsBack, wordsFor, type QueueDeps } from '../user-session-queue.ts'
@@ -314,6 +315,21 @@ export function userSessionRefusalNext(code: string, why?: unknown): string {
     case 'failed': return 'check the reporting machine log (a2a-net user report --open) and retry'
     case 'gone':
       return 'check GET /__dsh_a2a/user/sessions for what this session is asking now'
+    case 'images':
+      switch (why) {
+        case 'type': return 'upload a PNG, JPEG, or WebP image (detected by file header) as the raw request body'
+        case 'size': return `keep each image within ${String(IMAGE_MAX_BYTES)} bytes (5 MiB) and retry`
+        case 'number': return 'pass between 1 and 4 image ids in images, or omit images'
+        default: return 'pass images as an array of 1 to 4 32-character hex image ids returned by POST /__dsh_a2a/user/session/image'
+      }
+    case 'no-images':
+      return 'check GET /__dsh_a2a/user/sessions: only sessions whose can includes "image" accept images'
+    case 'image-gone':
+      return 're-upload the missing image ids in images via POST /__dsh_a2a/user/session/image, then resend the prompt with the same request_id'
+    case 'image-sending':
+      return 'wait a few seconds and send the same prompt again with the same request_id; sent/total reports transfer progress'
+    case 'image-lost':
+      return 'nothing was typed; resend the prompt (with the same request_id if you like) to try the transfer again'
     default:
       return 'inspect the error above and retry with valid user-session parameters'
   }
@@ -332,6 +348,17 @@ const sendJson = (res: ServerResponse, status: number, value: unknown, extraHead
   const payload = JSON.stringify(withRefusalNext(value))
   res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload), ...extraHeaders })
   res.end(payload)
+}
+
+/** A body as it is; undefined when it is longer than `most`, with the rest of it still to come. */
+async function rawBody(req: IncomingMessage, most: number): Promise<Buffer | undefined> {
+  const pieces: Buffer[] = []
+  let size = 0
+  for await (const piece of req.iterator({ destroyOnReturn: false }) as AsyncIterable<Buffer>) {
+    if ((size += piece.length) > most) return undefined
+    pieces.push(piece)
+  }
+  return Buffer.concat(pieces, size)
 }
 
 /** Resolve an optional caller-provided request_id from explicit field or X-DSH-Request-Id header (#951 S3). */
@@ -463,7 +490,9 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
   const withWhy = (answer: { readonly ok: boolean; readonly code?: unknown }, asleep: NotWoken | undefined): object => answer.code === 'not-live' ? { ...answer, ...asleep } : answer
   const auditRefused = (res: ServerResponse): void => sendJson(res, 503, { ok: false, code: 'audit', error: '审计记录写不进去，未执行操作。' })
   const asks = new MachineAsks()
-  d.ctx.effect(() => () => { asks.end() }, 'a2a: questions for the sessions of other machines')
+  const sessionImages = new SessionImages()
+  const sayFlights = new SayFlights()
+  d.ctx.effect(() => () => { asks.end(); sessionImages.clear() }, 'a2a: questions for the sessions of other machines')
   /** What the host says when it is asked; nothing when it cannot. */
   const hostSays = <T>(asked: () => T): T | undefined => { try { return asked() } catch { return undefined } }
   /** A session as the host has it in memory, whether this plugin may speak to it now or not. */
@@ -597,6 +626,16 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
       }
       const { searchParams: of } = new URL(req.url ?? '/', 'http://x'), reporter = reporterOf(of.get('machine') ?? '', of.get('home') ?? '')
       if (d.machineReports?.hears(reporter, proof.delegate?.id ?? '') !== true) { sendJson(res, 409, { ok: false, code: 'machine', error: 'this machine has not reported its sessions here' }); return }
+      const imageId = of.get('image')
+      if (imageId !== null) {
+        keepNoLine(req)
+        const piece = sessionImages.piece(reporter, imageId, intParam(of.get('from'), 0, IMAGE_MAX_BYTES) ?? 0)
+        if (piece === undefined) { sendJson(res, 404, { ok: false, code: 'image-gone', error: 'this image is not available for this machine' }); return }
+        // Over a slow line a piece arrives later than the server closes a quiet connection: the next one would be asked for on a closed one, in vain.
+        res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': piece.length, 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff', Connection: 'close' })
+        res.end(piece)
+        return
+      }
       const gone = new AbortController()
       res.once('close', () => { gone.abort() })
       const askFor = of.get('for') === 'say' ? 'say' : of.get('for') === 'does' ? 'does' : 'page'
@@ -931,6 +970,50 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
 
   d.ctx.effect(() => registerFace(webServer, {
     kind: 'exact',
+    path: '/__dsh_a2a/user/session/image',
+    handler: d.controlRoute(async (req, res) => {
+      if (req.method !== 'POST') { sendJson(res, 405, { ok: false, code: 'method', error: 'POST only' }); return }
+      const proof = prove(req, res); if (proof === undefined) return
+      const params = new URL(req.url ?? '/', 'http://x').searchParams
+      const id = params.get('id') ?? ''
+      const reqId = resolveRequestIdForAction(params.get('request_id'), req.headers[OWNER_REQUEST_ID_HEADER])
+      const auditRequestId = reqId.auditRequestId, hdrs = { 'X-DSH-Request-Id': auditRequestId }
+      const deny = (status: number, code: string, error: string, more: object = {}): void => {
+        auditRefusal(proof, 'image', id, auditRequestId, code)
+        sendJson(res, status, { ok: false, code, error, ...more }, hdrs)
+      }
+      if (!reqId.ok) { deny(400, 'request-id', 'request_id must be 1 to 64 of letters, digits, . _ : -'); return }
+      if (proof.delegate !== undefined && proof.scope?.includes('session.owner-voice') !== true) {
+        deny(403, 'owner-voice-required', "only the owner's own words may bring images; nothing was kept")
+        return
+      }
+      if (SESSION_ID_SHAPE.test(id)) {
+        if (!d.liveSessions.has(id) && !d.joinedSessions.has(id)) { deny(404, 'unknown-session', 'no such session on this host'); return }
+        deny(409, 'no-images', 'this session does not accept images yet')
+        return
+      }
+      if (!REPORTED_ID_SHAPE.test(id)) { deny(400, 'id', 'id must be a session id from GET /__dsh_a2a/user/sessions'); return }
+      const row = d.machineReports?.sessions().find(r => r.id === id)
+      if (row === undefined) { deny(404, 'unknown-session', 'no machine tells of this session here'); return }
+      if (row.images !== true || row.say !== true || row.state === 'lost') {
+        deny(409, 'no-images', `${row.machine.name} does not accept images on this session`)
+        return
+      }
+      const data = Number(req.headers['content-length']) > IMAGE_MAX_BYTES ? undefined : await rawBody(req, IMAGE_MAX_BYTES)
+      if (data === undefined) {
+        deny(400, 'images', `image exceeds ${String(IMAGE_MAX_BYTES)} bytes`, { why: 'size' })
+        req.resume()
+        return
+      }
+      const stored = sessionImages.put(data, meta => proof.commit({ action: 'image', target: id, image: meta.image, type: meta.type, bytes: meta.bytes, sha256: meta.sha256, request_id: auditRequestId, outcome: 'ok' }))
+      if (stored.ok) sendJson(res, 200, { ok: true, image: stored.image, bytes: stored.bytes }, hdrs)
+      else if (stored.code === 'audit') auditRefused(res)
+      else deny(stored.code === 'images' ? 400 : 409, stored.code, stored.error, 'why' in stored ? { why: stored.why } : {})
+    }),
+  }), 'a2a: user session image upload route')
+
+  d.ctx.effect(() => registerFace(webServer, {
+    kind: 'exact',
     path: '/__dsh_a2a/user/session/prompt',
     handler: d.controlRoute((req, res) => {
       if (req.method !== 'POST') { sendJson(res, 405, { ok: false, code: 'method', error: 'POST only' }); return }
@@ -956,8 +1039,26 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
           const done = await sayInWindow({
             row: id => d.machineReports?.sessions().find(row => row.id === id), hears: reporter => asks.hears(reporter, 'say'), ask: (reporter, id, said, ms) => asks.ask(reporter, id, said, 'say', ms),
             commit: line => { begun = true; return proof.commit(line) },
-          }, { ...words, id: fields.id as string, requestId: reqId.clientRequestId, browser: fields.browser })
+            images: sessionImages, flights: sayFlights,
+          }, { ...words, id: fields.id as string, requestId: reqId.clientRequestId, browser: fields.browser, images: fields.images })
           answer(res, proof, action, fields.id, done, reqId.auditRequestId, begun)
+          return
+        }
+        if (fields.images !== undefined) {
+          const imgCheck = validateImagesField(fields.images)
+          if (!imgCheck.ok) {
+            auditRefusal(proof, action, fields.id, reqId.auditRequestId, 'images')
+            sendJson(res, 400, { ok: false, code: 'images', why: imgCheck.why, error: imgCheck.error }, { 'X-DSH-Request-Id': reqId.auditRequestId })
+            return
+          }
+          const seat = ownerSeat(hostDeps, fields.id)
+          if (!seat.ok && seat.code === 'unknown-session') {
+            auditRefusal(proof, action, fields.id, reqId.auditRequestId, seat.code)
+            sendJson(res, seat.status, seat, { 'X-DSH-Request-Id': reqId.auditRequestId })
+            return
+          }
+          auditRefusal(proof, action, fields.id, reqId.auditRequestId, 'no-images')
+          sendJson(res, 409, { ok: false, code: 'no-images', error: 'this session does not accept images yet' }, { 'X-DSH-Request-Id': reqId.auditRequestId })
           return
         }
         const prepared = prepareOwnerPrompt(hostDeps, words)

@@ -1345,6 +1345,23 @@ async function userCall(method, path, body, base = homeKey(), signal, refused = 
   return out
 }
 
+/** Bytes the home has for this program, at most `most`; `{ code }` where it gives none. Over a slow line they may take minutes: it ends when nothing more comes for half a minute. */
+async function userCallBytes(path, most, signal, refused) {
+  const quiet = new AbortController(), timer = setTimeout(() => { quiet.abort() }, 30_000), base = homeKey()
+  try {
+    const res = await homeFetch(`${base}${path}`, { signal: AbortSignal.any([quiet.signal, signal]), headers: userHeaders(base) })
+    if (res.status === 401) refused(keyHint(401))
+    if (!res.ok) return { code: (await replyOf(res)).code }
+    const pieces = []
+    let size = 0
+    for await (const piece of res.body) {
+      if ((size += piece.length) > most) return { code: 'size' }
+      pieces.push(piece); timer.refresh()
+    }
+    return { ok: true, data: Buffer.concat(pieces) }
+  } finally { clearTimeout(timer) }
+}
+
 const printOut = (out, line) => {
   if (has('--json') || line === undefined) { console.log(JSON.stringify(out, null, has('--json') ? 0 : 2)); if (out.ok === false) process.exitCode = 1; return }
   if (out.ok === false || (out.error !== undefined && out.ok !== true)) {
@@ -2183,7 +2200,8 @@ async function stageUserDecisionFiles(base, target, filePaths, fileRefs) {
     // Once, a home that lets nobody in ends the command. Again and again, it may let us in the next time.
     const refused = every === undefined ? die : why => { throw new Error(why) }
     const call = (method, path, body, ms, headers, signal) => userCall(method, path, body, homeKey(), signal === undefined ? AbortSignal.timeout(ms) : AbortSignal.any([AbortSignal.timeout(ms), signal]), refused, headers)
-    const reports = reporter({ call, fails: refused, homeName: homeKey(), machine, home: await homeNumber(homedir()), files: homedir(), folder: IDENTITY_DIR, says: has('--say'), openRoots, skip })
+    const bytes = (path, most, signal) => userCallBytes(path, most, signal, refused)
+    const reports = reporter({ call, bytes, fails: refused, homeName: homeKey(), machine, home: await homeNumber(homedir()), files: homedir(), folder: IDENTITY_DIR, says: has('--say'), openRoots, skip })
     if (every !== undefined) { await reports.on(every); return }
     const { out, except } = await reports.once()
     printOut(out, () => { console.log(`[user] ${String(out.count)} sessions of ${machine.name} (${machine.id}) are on the owner's list at ${homeKey()}${except}`) })

@@ -1,7 +1,8 @@
 // @vitest-environment node
 /** The program at a machine that types the owner's words into the window of a session (`a2a-net user report --say`), at a made-up desk. */
-import { chmodSync, appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { createHash } from 'node:crypto'
+import { chmodSync, appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import { gunzipSync } from 'node:zlib'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { waitsOf, wordSteps } from '../../src/session-events-page.ts'
@@ -14,10 +15,10 @@ afterEach(() => { vi.unstubAllEnvs(); vi.restoreAllMocks() })
 const MINE = { mark: 'a'.repeat(64), name: 'Chrome · 10.0.0.1' }, OTHER = { mark: 'b'.repeat(64), name: 'Safari · 10.0.0.2' }
 const pasted = (text: string): string => `\u001b[200~${text}\u001b[201~`, ASIDE = '\u0013'
 /** The program at a desk where one browser has been let in already. */
-async function at(first: Partial<Desk> = {}) {
+async function at(first: Partial<Desk> = {}, more: object = {}) {
   const desk = deskWith(first), folder = join(desk.home, 'cli'), logged: string[] = [], file = (name: string): string => join(folder, name)
   vi.stubEnv('PATH', desk.path); vi.resetModules(); mkdirSync(folder); writeFileSync(file('browsers.json'), JSON.stringify({ [MINE.mark]: { name: MINE.name, allowed: true, at: 1 } }))
-  const code = await import('../../cli/say.mjs'), begin = (): ((asked: object) => Promise<object>) & { whose(session: string, place: number): { request_id: string } | undefined; numbered(session: string, waits: object[]): Array<{ request_id?: string }>; settle(rows: object[]): void; handed(session: string, word: object): () => void } => code.sayer(desk.home, folder, (text: string) => { logged.push(text) })
+  const code = await import('../../cli/say.mjs'), begin = (): ((asked: object) => Promise<object>) & { whose(session: string, place: number): { request_id: string } | undefined; numbered(session: string, waits: object[]): Array<{ request_id?: string }>; settle(rows: object[]): void; handed(session: string, word: object): () => void } => code.sayer(desk.home, folder, (text: string) => { logged.push(text) }, more)
   const bySomebody = () => wordSteps(desk.id.split(':')[0]!, desk.record, 0).steps.filter(step => step.person === true)
   let program = begin(), n = 0
   return {
@@ -67,6 +68,12 @@ describe('words for a session go into its window as if typed there, with one Ent
     const beside = SCREENS.antigravity('', { beside: '  ● a helper\n  ● sleep 70 running' })
     for (const screen of [beside, beside.replace(/─{100}/g, '─'.repeat(60)), SCREENS.antigravity().replace(/─{100}/g, '─'.repeat(60))]) { d.set({ screen }); expect(await d.say('more')).toEqual({ delivered: 'queued' }) }
     expect(d.typed()).toHaveLength(6)
+  })
+  it('into one window after the other, also when two sessions are spoken to at once', async () => {
+    const d = await at({ takes: 'lost' }), at2 = join(d.home, '.claude', 'sessions'); hurry()
+    writeFileSync(join(at2, '2.json'), JSON.stringify({ ...JSON.parse(readFileSync(join(at2, '1.json'), 'utf8')) as object, sessionId: 'two', name: 'two' })); writeFileSync(join(dirname(d.record), 'two.jsonl'), '')
+    const first = d.say('hello'), second = d.say('hi', { session: 'claude-code:two' })
+    expect(await first).toEqual({ code: 'window', why: 'unsent' }); expect(d.typed()).toEqual([`${pasted('hello')}\r`]); await second; expect(d.typed()).toHaveLength(2)
   })
   it('in a window of the Terminal in which somebody has scrolled up, or whose program has the screen to itself', async () => {
     for (const first of [{ seen: 'further up' }, { alone: true }]) { const d = await at(first); expect(await d.say('hello')).toEqual({ delivered: 'steered' }); expect(d.typed()).toEqual([`${pasted('hello')}\r`]) }
@@ -226,12 +233,14 @@ describe('words that were typed', () => {
     for (const [ago, number] of [[0, undefined], [60_000, 'r-3']] as const) { rmSync(d.record); d.log({ ...enqueued('then on'), timestamp: new Date(Date.now() - ago).toISOString() }); d.startAgain(); d.session(); d.set({ takes: 'works' }); expect(await d.say('then on')).toEqual({ delivered: 'steered' }); expect(d.numbers()).toEqual([number]) }
   }, 20_000)
   it('in a session that this program holds by what it hands over, one after the other, whatever failed or waits', async () => {
-    const d = await at(), say = async (_session: string, _text: string, { request_id }: { request_id: string }): Promise<string> => { if (request_id === 'r-1') throw new Error('gone'); return 'waits' }
-    const program = d.sayer(d.home, d.file(''), () => {}, { letIn: () => undefined, acp: () => ({ list: () => [{ id: d.id }], logOf: () => d.record, waiting: () => [], say }) }), numbers = (): unknown[] => d.places().map(place => program.whose(d.id, place)?.request_id)
+    const d = await at(), say = async (_session: string, _text: string, { request_id }: { request_id: string }): Promise<string> => { if (request_id === 'r-1') throw new Error('gone'); return 'waits' }; let held = [{ id: d.id }]
+    const program = d.sayer(d.home, d.file(''), () => {}, { letIn: () => undefined, acp: () => ({ list: () => held, logOf: () => d.record, waiting: () => [], say }) }), numbers = (): unknown[] => d.places().map(place => program.whose(d.id, place)?.request_id)
     expect(await Promise.all(['r-1', 'r-2', 'r-3', 'r-4'].map(async request_id => program({ session: d.id, text: 'go on', request_id, browser: MINE })))).toEqual([{ code: 'failed' }, { delivered: 'queued' }, { delivered: 'queued' }, { delivered: 'queued' }])
-    for (const request_id of ['r-2', 'r-3']) { const over = program.handed(d.id, { text: 'go on', request_id }); d.log({ type: 'queue-operation', operation: 'enqueue' }); d.log({ ...byHand('go on'), promptSource: 'sdk' }); over() }; expect(numbers()).toEqual(['r-2', 'r-3'])
+    for (const request_id of ['r-2', 'r-3']) { const over = program.handed(d.id, { text: 'go on', request_id }); d.log({ type: 'queue-operation', operation: 'enqueue' }); d.log({ ...byHand('go on'), promptSource: 'sdk' }); over(); expect(d.notes().at(-1)).toEqual(expect.objectContaining({ request_id, place: expect.any(Number) })) }; expect(numbers()).toEqual(['r-2', 'r-3'])
     // Its session answers without it, and somebody says the same in a window.
     program.handed(d.id, { text: 'go on', request_id: 'r-4' })(); d.log(byHand('go on')); expect(numbers()).toEqual(['r-2', 'r-3', undefined])
+    // Once that has answered, what comes into the line without its words is somebody's, and may be any: those of a moment ago, and those that are typed there next, when a window has the session.
+    held = []; d.session({ status: 'busy' }); d.set({ takes: 'log' }); d.log({ type: 'queue-operation', operation: 'enqueue' }); expect(await program({ session: d.id, text: 'and on', request_id: 'r-5', browser: MINE })).toEqual({ delivered: 'queued' }); d.log(taken('and on')); expect(numbers()).toEqual(Array(4).fill(undefined))
   })
   it('also when tabs in them became spaces', async () => { const d = await at({ takes: 'log' }); d.session({ status: 'busy' }); await d.say('one\ttwo'); expect(d.waits()).toEqual(['r-1']); d.log(taken('one two')); d.log(taken('one    two')); expect(d.numbers()).toEqual([undefined, 'r-1']) })
   it('and not by longer words that begin or end with them', async () => { const d = await at({ takes: 'log' }); d.session({ status: 'busy' }); await d.say('go on'); d.log(taken('go one\ngo on, please')); d.log(taken('go on')); expect(d.numbers()).toEqual([undefined, 'r-1']) })
@@ -266,6 +275,12 @@ describe('words that were typed', () => {
     rmSync(d.file('said.jsonl')); mkdirSync(d.file('said.jsonl')); for (const words of ['and on', 'and more']) d.log(taken(words)); expect(d.numbers()).toEqual(['r-1', undefined, undefined, 'r-2', 'r-3'])
   }, 15_000)
   it('not when they came up only after the program was started again', async () => { const d = await at({ takes: 'log' }); d.session({ status: 'busy' }); await d.say('go on'); d.startAgain(); d.log(taken('go on')); expect([d.numbers(), d.waits()]).toEqual([[undefined], []]) })
+  it('say after them where their pictures lie, which are kept for this user alone, and are known on the page with that', async () => {
+    const data = Buffer.from('89504e470d0a1a0a01', 'hex'), sha256 = createHash('sha256').update(data).digest('hex'), d = await at({}, { fetchImage: async () => ({ ok: true, data }) })
+    expect(await d.say('look', { images: [{ image: sha256.slice(0, 32), type: 'image/png', bytes: data.length, sha256 }] })).toEqual({ delivered: 'steered' })
+    const [name] = readdirSync(d.file('pictures')), path = d.file(`pictures/${name!}`), typed = `look\n\n（随这句话来的图，请先打开看：${path}）`; expect(d.typed()).toEqual([`${d.inPieces(typed)}\r`]); expect(readFileSync(path)).toEqual(data); expect(statSync(path).mode & 0o777).toBe(0o600)
+    expect(d.numbers()).toEqual(['r-1']); expect(d.notes()[0]).toMatchObject({ characters: 4, images: [{ bytes: data.length, sha256 }] }); expect(JSON.stringify(d.notes())).not.toContain('pictures')
+  })
   it('leave two lines: when, from which browser, into which window, how many characters, what came of it, and none of the words', async () => {
     const d = await at(); await d.say('a secret plan', { request_id: 'one' })
     const line = { at: expect.any(String), request_id: 'one', session: 'claude-code:one', browser: { name: MINE.name, mark: 'aaaaaaaa' }, characters: 13, words: expect.stringMatching(/^[0-9a-f]{64}$/), window: 'Terminal ttys901', typed: true }
