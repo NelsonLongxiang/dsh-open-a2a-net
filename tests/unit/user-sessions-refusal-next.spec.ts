@@ -54,6 +54,7 @@ describe('userSessionRefusalNext (#282 S1)', () => {
       'not-held', 'option', 'unknown-machine', 'harness', 'not-signed-in', 'folder', 'workspace', 'preset', 'open-failed', 'no-open-api', 'failed',
       'ambiguous-session',
       'images', 'no-images', 'image-gone', 'image-sending', 'image-lost',
+      'no-schedules', 'schedules-failed',
     ]
     const fallback = userSessionRefusalNext('some-future-code')
     expect(fallback.length).toBeGreaterThan(10)
@@ -65,6 +66,8 @@ describe('userSessionRefusalNext (#282 S1)', () => {
       mapped.add(next)
     }
     expect(mapped.size).toBe(knownCodes.length)
+    expect(userSessionRefusalNext('no-schedules', 'version')).not.toBe(userSessionRefusalNext('no-schedules', 'absent'))
+    expect(userSessionRefusalNext('no-schedules', 'version')).not.toBe(fallback)
   })
 })
 
