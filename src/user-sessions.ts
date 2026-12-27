@@ -25,6 +25,7 @@ import type { Machine } from './machine.ts'
 import { isHeldSession, type OwnerMatter, type ReportedSession, type SessionElsewhere } from './machine-reports.ts'
 import type { BrokenOff } from './session-events-page.ts'
 import type { Pickup } from './goal-pickup.ts'
+import { imageAuditFields, validateImagesField, type SessionImages } from './session-images.ts'
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
@@ -56,8 +57,8 @@ export type OwnerPromptMode = 'steer' | 'queue' | 'trigger'
 export type SeatRole = 'router' | 'observer' | 'member' | null
 
 /** A refusal: one status and one code per case (the table in the #951 design, M3). */
-export interface UserRefusal { readonly ok: false; readonly status: number; readonly code: string; readonly error: string }
-const refuse = (status: number, code: string, error: string): UserRefusal => ({ ok: false, status, code, error })
+export interface UserRefusal { readonly ok: false; readonly status: number; readonly code: string; readonly error: string; readonly why?: string; readonly images?: readonly string[] }
+const refuse = (status: number, code: string, error: string, more?: { readonly why?: string; readonly images?: readonly string[] }): UserRefusal => ({ ok: false, status, code, error, ...more })
 
 /** The request ids seen lately: the key a request id was first used with, and what answered it. Only the host's memory. */
 export class PromptIdempotency {
@@ -84,6 +85,19 @@ export class PromptIdempotency {
   revoke(requestId: string): void { this.rows.delete(requestId) }
 }
 
+/** The host's store for what a prompt brings besides words (`ctx.get('attachments')`): a picture that went in is part of a message by its reference. */
+export interface HostAttachments {
+  readonly imageLimits?: { readonly maxImageBytes?: number }
+  admitPromptContent(content: readonly unknown[]): Promise<readonly unknown[]>
+}
+
+/** What words with images need besides: the images that were brought here, the host's store, and those on their way by their session. */
+export interface HostPromptImages {
+  readonly images: Pick<SessionImages, 'pin' | 'dataOf'>
+  readonly store: HostAttachments
+  readonly lines: Map<string, Promise<unknown>>
+}
+
 /** What the prompt needs of a live session's agent. */
 export interface PromptAgent { steer(message: UserMessage): void; followup(message: UserMessage): void }
 
@@ -106,6 +120,8 @@ export interface UserSessionsDeps {
   command?(id: string, text: string): (() => Promise<CommandResult>) | undefined
   /** Actions that still need the owner's own approval when a deputy speaks (`speaker.via`). */
   deputyConfirm?(): readonly string[]
+  /** Left out where the host has no store for images. */
+  readonly promptImages?: HostPromptImages
   readonly idem: PromptIdempotency
 }
 
@@ -243,6 +259,8 @@ export interface OwnerPromptInput {
   readonly id: unknown
   readonly mode: unknown
   readonly text: unknown
+  /** The numbers of images that were brought here before. */
+  readonly images?: unknown
   readonly requestId?: unknown
   /** Whose words these are ({@link readSpeaker}). Left out they are the delegate's. */
   readonly speaker?: unknown
@@ -268,7 +286,7 @@ export interface PreparedOwnerPrompt {
   readonly audit: Readonly<Record<string, unknown>>
   /** Deliver it. Call only after the audit line was written. */
   readonly deliver: () => OwnerPromptOutcome
-  /** In place of `deliver` where the host itself does what the owner typed. */
+  /** In place of `deliver` where the host itself does what the owner typed, or takes in images first. */
   readonly run?: () => Promise<OwnerPromptOutcome>
 }
 export type OwnerPromptOutcome = { readonly ok: true; readonly response: Record<string, unknown> } | UserRefusal
@@ -336,13 +354,34 @@ export function ownerOnlySpeaker(
   return speakerRefusal(speaker, actor) ?? { ok: true, speaker }
 }
 
+/** What the host's store finds wrong with an image that another image could mend, as the `why` of 400 `images`. */
+const ADMISSION_WHY: Readonly<Record<string, 'number' | 'size' | 'type'>> = {
+  TOO_MANY_IMAGES: 'number',
+  IMAGE_TOO_LARGE: 'size', IMAGES_TOO_LARGE: 'size', IMAGE_TOO_MANY_PIXELS: 'size', IMAGE_DIMENSION_TOO_LARGE: 'size',
+  UNSUPPORTED_IMAGE_TYPE: 'type', IMAGE_TYPE_MISMATCH: 'type', INVALID_IMAGE: 'type', INVALID_IMAGE_BASE64: 'type',
+}
+function attachmentRefusal(error: unknown): UserRefusal | undefined {
+  const code = error instanceof Error && 'code' in error && typeof (error as { code?: unknown }).code === 'string' ? (error as { code: string }).code : undefined
+  const why = code === undefined ? undefined : ADMISSION_WHY[code]
+  return why === undefined ? undefined : refuse(400, 'images', (error as Error).message || 'image was rejected by this host', { why })
+}
+
+/** Words with images go into a session in the order they came: `lines` has the last of each session that has any on their way. */
+function inTurn<T>(lines: Map<string, Promise<unknown>>, id: string, work: () => Promise<T>): Promise<T> {
+  const done = (lines.get(id) ?? Promise.resolve()).then(work), over = done.then(() => undefined, () => undefined)
+  lines.set(id, over)
+  void over.then(() => { if (lines.get(id) === over) lines.delete(id) })
+  return done
+}
+
 /**
  * Check an owner prompt; write nothing. The cases, one status and code each: words that may not come from whoever brings them
- * ({@link speakerRefusal}); id spelled wrong 400 id; neither live nor
- * joined 404 unknown-session; archived 409 archived; live but not joined 409 not-joined; joined but not live 409 not-live;
- * mode 400 mode; text empty or not text 400 text; over 8000 code points 400 text-too-long; request id spelled wrong 400
- * request-id; a time zone the host does not know 400 time-zone; the request id used before with other content 409
- * request-id-conflict; the same again is a replay.
+ * ({@link speakerRefusal}), or images without the owner's own voice (403 owner-voice-required); bad `images` 400 images;
+ * id spelled wrong 400 id; neither live nor joined 404 unknown-session; archived 409 archived; live but not joined 409 not-joined;
+ * joined but not live 409 not-live; mode 400 mode; text empty (unless images are present) or not text 400 text; over 8000 code points
+ * 400 text-too-long; request id spelled wrong 400 request-id; a time zone the host does not know 400 time-zone; the request id used
+ * before with other content (including different images) 409 request-id-conflict; the same again is a replay; images on a host without
+ * attachments 409 no-images; `/goal` with images 422 command; missing uploaded image 409 image-gone.
  * @param deps - the host.
  * @param input - the request and who was verified.
  * @returns a refusal, a replay of the earlier answer, or the audit fields and the delivery to run after the audit is written.
@@ -350,25 +389,46 @@ export function ownerOnlySpeaker(
 export function prepareOwnerPrompt(deps: UserSessionsDeps, input: OwnerPromptInput): UserRefusal | PreparedOwnerPrompt | ReplayedOwnerPrompt {
   const speaker = readSpeaker(input.speaker), notTheirs = speakerRefusal(speaker, input)
   if (notTheirs !== undefined) return notTheirs
+  if (input.images !== undefined && (speaker?.kind !== 'owner' || speaker.via !== undefined)) {
+    return refuse(403, 'owner-voice-required', "only the owner's own words may bring images; nothing was delivered")
+  }
+  const pictures = validateImagesField(input.images)
+  if (!pictures.ok) return refuse(400, 'images', pictures.error, { why: pictures.why })
   const target = ownerLiveSeat(deps, input.id)
   if (!target.ok) return target
   const { id } = target
-  const validated = validateOwnerPromptFields(input)
+  const validated = validateOwnerPromptFields(input, { allowEmptyText: pictures.ids !== undefined })
   if (!validated.ok) return validated
   const { mode, text, requestId, chars, digest } = validated
   const zone = hostZone(input.timeZone), said = speaker ? { speaker } : {}
   if (input.timeZone !== undefined && zone === undefined) return refuse(400, 'time-zone', 'time_zone must be UTC or an IANA name such as Asia/Shanghai')
-  const key = sha256(JSON.stringify([input.delegate.id ?? 'browser-owner', id, mode, digest, input.onBehalfOf, speaker, zone]))
-  if (typeof requestId === 'string') {
+  const key = sha256(JSON.stringify([input.delegate.id ?? 'browser-owner', id, mode, digest, input.onBehalfOf, speaker, zone, ...(pictures.ids === undefined ? [] : [pictures.ids])]))
+  const replayOrConflict = (): OwnerPromptOutcome | undefined => {
+    if (typeof requestId !== 'string') return undefined
     const earlier = deps.idem.lookup(requestId)
-    if (earlier !== undefined) return earlier.key === key ? { ok: true, replay: { ...earlier.response, replayed: true } } : refuse(409, 'request-id-conflict', 'this request_id was used for different content')
+    if (earlier === undefined) return undefined
+    return earlier.key === key ? { ok: true, response: { ...earlier.response, replayed: true } } : refuse(409, 'request-id-conflict', 'this request_id was used for different content')
   }
+  const seen = replayOrConflict()
+  if (seen !== undefined) return seen.ok ? { ok: true, replay: seen.response } : seen
+  if (pictures.ids !== undefined && deps.promptImages === undefined) return refuse(409, 'no-images', 'this host does not accept images on its sessions')
   const seat = seatState(deps.agent(id)), command = speaker?.kind === 'owner' ? deps.command?.(id, text) : undefined
+  if (pictures.ids !== undefined && (command !== undefined || goalAsked(text) !== undefined)) {
+    return refuse(422, 'command', 'commands cannot be sent with images; nothing was delivered')
+  }
   // A goal is read out at each of its rounds as the owner's own, without the line that names the deputy.
   if (command !== undefined && speaker?.via !== undefined && !['', 'resume', 'pause'].includes(goalAsked(text) ?? '')) return refuse(422, 'deputy-goal', 'a deputy can look at a goal, pause and resume it, not write or clear one; nothing was delivered')
-  if (mode === 'trigger' && command === undefined) {
-    if (seat.status === 'running') return refuse(409, 'busy', 'trigger requires an idle session')
-    if (seat.status !== 'idle') return refuse(409, 'no-idle-signal', 'this host cannot confirm that the session is idle')
+  const notIdle = (status = readSeatStatus(deps.agent(id))): UserRefusal | undefined => mode !== 'trigger' || command !== undefined || status === 'idle' ? undefined
+    : status === 'running' ? refuse(409, 'busy', 'trigger requires an idle session') : refuse(409, 'no-idle-signal', 'this host cannot confirm that the session is idle')
+  const busy = notIdle()
+  if (busy !== undefined) return busy
+  // Held again when it is their turn: whatever comes in between needs nothing to let go of.
+  let auditImages: Readonly<Record<string, unknown>> = {}
+  if (pictures.ids !== undefined) {
+    const checked = deps.promptImages!.images.pin(pictures.ids)
+    if (!checked.ok) return refuse(409, 'image-gone', 'one or more images are no longer on this host', { images: checked.missing })
+    auditImages = imageAuditFields(checked.items)
+    checked.release()
   }
   const delivered = command !== undefined ? 'command' : mode === 'queue' ? 'queued' : 'steered'
   const auditRequestId = typeof requestId === 'string' ? requestId : newOwnerAuditRequestId()
@@ -376,16 +436,13 @@ export function prepareOwnerPrompt(deps: UserSessionsDeps, input: OwnerPromptInp
     ok: true, id, mode, delivered, role: deps.role(id),
     ...said, ...seat, ...(typeof requestId === 'string' ? { request_id: requestId } : {}),
   }
-  const audit = { action: `prompt-${mode}`, target: id, phase: 'accepted', outcome: delivered, chars, bytes: Buffer.byteLength(text, 'utf8'), sha256: digest, ...said, request_id: auditRequestId }
+  const audit = { action: `prompt-${mode}`, target: id, phase: 'accepted', outcome: delivered, chars, bytes: Buffer.byteLength(text, 'utf8'), sha256: digest, ...said, ...auditImages, request_id: auditRequestId }
+  const undelivered = (error: unknown): UserRefusal => refuse(500, 'deliver-failed', `delivery failed: ${error instanceof Error ? error.message : String(error)}`)
   const failed = (error: unknown): UserRefusal => {
     if (typeof requestId === 'string') deps.idem.revoke(requestId)
-    return refuse(500, 'deliver-failed', `delivery failed: ${error instanceof Error ? error.message : String(error)}`)
+    return undelivered(error)
   }
-  const run = command === undefined ? undefined : async (): Promise<OwnerPromptOutcome> => {
-    if (typeof requestId === 'string') deps.idem.register(requestId, key, response)
-    try { response.result = await command(); return { ok: true, response } } catch (error) { return failed(error) }
-  }
-  const deliver = (): OwnerPromptOutcome => {
+  const put = (admitted?: UserMessage['content']): OwnerPromptOutcome => {
     const agent = deps.agent(id)
     if (agent === undefined) return refuse(409, 'not-live', 'the session stopped before the line was delivered')
     const own = speaker?.kind === 'owner', by = { delegateName: input.delegate.name, ...(input.delegate.id !== null ? { delegateId: input.delegate.id } : {}), ...(typeof requestId === 'string' ? { requestId } : {}) }
@@ -396,7 +453,7 @@ export function prepareOwnerPrompt(deps: UserSessionsDeps, input: OwnerPromptInp
     const lead = speaker?.via === undefined ? undefined : `${ownerDeputyLead(speaker.via.name, deps.deputyConfirm?.())}\n\n`
     const message: UserMessage = own ? {
       id: MessageId(`a2a-owner-voice-${randomUUID()}`), role: 'user',
-      content: lead === undefined ? [{ type: 'text', text }] : [{ type: 'text', text: lead }, { type: 'text', text }],
+      content: admitted ?? (lead === undefined ? [{ type: 'text', text }] : [{ type: 'text', text: lead }, { type: 'text', text }]),
       source: { kind: 'user', ...(zone === undefined ? {} : { clientTimeZone: zone }), speaker, ...by },
     } : {
       id: MessageId(`a2a-owner-proxy-${randomUUID()}`), role: 'user',
@@ -413,7 +470,28 @@ export function prepareOwnerPrompt(deps: UserSessionsDeps, input: OwnerPromptInp
     } catch (error) { return failed(error) }
     return { ok: true, response }
   }
-  return { ok: true, audit, deliver, ...(run === undefined ? {} : { run }) }
+  const run = command !== undefined ? async (): Promise<OwnerPromptOutcome> => {
+    if (typeof requestId === 'string') deps.idem.register(requestId, key, response)
+    try { response.result = await command(); return { ok: true, response } } catch (error) { return failed(error) }
+  } : pictures.ids === undefined ? undefined : (): Promise<OwnerPromptOutcome> => inTurn(deps.promptImages!.lines, id, async () => {
+    const before = replayOrConflict(), { images, store } = deps.promptImages!
+    if (before !== undefined) return before
+    const held = images.pin(pictures.ids!)
+    if (!held.ok) return refuse(409, 'image-gone', 'one or more images are no longer on this host', { images: held.missing })
+    let content: readonly unknown[]
+    try {
+      content = await store.admitPromptContent([
+        ...(text.trim() === '' ? [] : [{ type: 'text', text }]),
+        ...held.items.map(({ image, type }) => ({ type: 'image', mediaType: type, data: images.dataOf(image)!.toString('base64') })),
+      ])
+    } catch (error) {
+      return attachmentRefusal(error) ?? undelivered(error)
+    } finally { held.release() }
+    // The store took its time: what was asked before is asked again, and from here on nothing waits.
+    const still = ownerLiveSeat(deps, id)
+    return replayOrConflict() ?? (still.ok ? notIdle() : still) ?? put(content as UserMessage['content'])
+  })
+  return { ok: true, audit, deliver: () => put(), ...(run === undefined ? {} : { run }) }
 }
 
 /** Why a session's goal is stopped and not continuing on its own. */
@@ -500,6 +578,8 @@ export interface UserSessionListDeps extends UserSessionsDeps {
   heardAt?(id: string): number | undefined
   /** Whether this host lets the owner choose a session's model from here. */
   readonly chooses?: boolean
+  /** Whether this host admits uploaded images for its own DSH sessions. */
+  readonly images?: boolean
   /** Whether the caller holds `session.owner-deputy` and may send `speaker.via` to this host's sessions. */
   readonly deputy?: boolean
   /** How many words wait for one that is not loaded. */
@@ -546,7 +626,7 @@ export function listUserSessions(deps: UserSessionListDeps, filter: { team?: str
     const seat = live ? seatState(deps.agent(id)) : {}, queued = live ? 0 : deps.waiting?.(id) ?? 0, joined = deps.joined(id), archived = deps.archived(id), hears = joined && !archived
     rows.push({
       id, name: deps.name(id), team, joined, live, archived, role: deps.role(id), harness: 'dsh', ...(deps.machine === undefined ? {} : { machine: deps.machine }),
-      can: [...(mtimeMs !== undefined ? ['read'] : []), ...(hears ? ['say'] : []), ...(hears && deps.deputy === true ? ['via'] : []), ...(hears && live ? ['stop'] : []), ...(hears && deps.chooses === true ? ['model'] : [])],
+      can: [...(mtimeMs !== undefined ? ['read'] : []), ...(hears ? ['say'] : []), ...(hears && deps.images === true ? ['image'] : []), ...(hears && deps.deputy === true ? ['via'] : []), ...(hears && live ? ['stop'] : []), ...(hears && deps.chooses === true ? ['model'] : [])],
       ...standsNow(live ? atWork(deps.agent(id), deps.heardAt?.(id)) : { state: 'idle' }, asked.length > 0, () => deps.failed?.(id)), ...(asked.length > 0 ? { waiting: asked } : {}), ...(unanswered !== undefined ? { unanswered } : {}), ...(goal !== undefined ? { goal } : {}), ...(wake !== undefined ? { wake } : {}),
       ...(deps.accepting?.(id) !== undefined ? { accepting: deps.accepting(id) } : {}),
       ...(live ? seat : queued > 0 ? { queued } : {}), ...(said !== undefined ? { said } : {}), ...(mtimeMs !== undefined ? { mtimeMs } : {}),

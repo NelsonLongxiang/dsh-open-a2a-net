@@ -31,6 +31,13 @@ export interface ImageMeta {
   readonly sha256: string
 }
 
+/** What the audit says of the images that came with words: number, size and hash. */
+export const imageAuditFields = (items: readonly ImageMeta[]): Readonly<Record<string, unknown>> => ({
+  images: items.map(({ image, bytes, sha256 }) => ({ image, bytes, sha256 })),
+  imageCount: items.length,
+  imageBytes: items.reduce((sum, { bytes }) => sum + bytes, 0),
+})
+
 /** What a picture is, by its own first bytes: what it is said to be does not count. */
 export function detectImageType(data: Uint8Array): ImageMime | undefined {
   if (data.length >= 8
@@ -227,6 +234,11 @@ export class SessionImages {
       g.come = Math.max(g.come, come)
     }
     return entry.data.subarray(from, from + IMAGE_PIECE_BYTES)
+  }
+
+  /** What is in a picture. One that is not held may be gone. */
+  dataOf(id: string): Buffer | undefined {
+    return this.items.get(id)?.data
   }
 
   /** How much is kept, without those whose time is over. */

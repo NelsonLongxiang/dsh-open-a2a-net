@@ -10,7 +10,7 @@
  */
 import { createHash } from 'node:crypto'
 import type { SessionElsewhere } from './machine-reports.ts'
-import { validateImagesField, type ImageGrant, type SessionImages } from './session-images.ts'
+import { imageAuditFields, validateImagesField, type ImageGrant, type SessionImages } from './session-images.ts'
 import { readSpeaker } from './superagent/host/owner-delegate-scope.ts'
 import { speakerRefusal, validateOwnerPromptFields, type OwnerPromptInput } from './user-sessions.ts'
 
@@ -157,7 +157,7 @@ export async function sayInWindow(d: WindowDeps, input: OwnerPromptInput & { rea
   const line = {
     action: 'prompt-window', target: id, chars: words.chars, bytes: Buffer.byteLength(words.text, 'utf8'), sha256: words.digest, speaker,
     browser: { name: browser.name, mark: browser.mark.slice(0, 8) }, request_id: requestId,
-    ...(held === undefined ? {} : { images: held.items.map(({ image, bytes, sha256 }) => ({ image, bytes, sha256 })), imageCount: held.items.length, imageBytes: held.items.reduce((sum, { bytes }) => sum + bytes, 0) }),
+    ...(held === undefined ? {} : imageAuditFields(held.items)),
   }
   if (!d.commit({ ...line, phase: 'accepted', outcome: 'handed-over' })) { held?.release(); return refuse(503, 'audit', '审计记录写不进去，未执行操作。') }
 

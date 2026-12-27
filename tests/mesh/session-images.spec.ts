@@ -255,4 +255,56 @@ describe('mesh HTTP session images', () => {
     // Cleanly stop reporter (abort via host dispose)
     void onPromise
   })
+
+  it('accepts images on a local DSH session when the host provides attachments and returns { type: "image" } on readback', async () => {
+    const n = await host()
+    const voiceTok = token(n, 'session.owner-voice', 'session.list', 'session.read')
+    const admittedCalls: Array<readonly unknown[]> = []
+    n.ctx.provide('attachments' as never, {
+      imageLimits: { maxImageBytes: 50 * 1024 * 1024, maxImagesPerMessage: 20, maxMessageImageBytes: 50 * 1024 * 1024, maxImagePixels: 33_177_600, maxImageDimension: 8192, mediaTypes: ['image/png', 'image/jpeg', 'image/webp', 'image/gif'] },
+      admitPromptContent: async (parts: readonly unknown[]) => {
+        admittedCalls.push(parts)
+        return parts.map((p, idx) => (p as { type: string }).type === 'image'
+          ? { type: 'image', attachment: { attachmentId: `att_mesh_${String(idx)}`, mediaType: (p as { mediaType: string }).mediaType, bytes: Buffer.from(String((p as { data: string }).data), 'base64').length, width: 8, height: 8 } }
+          : p)
+      },
+      isAttachmentError: () => false,
+    } as never)
+
+    // `can` now includes `image` on the local DSH session
+    const listJson = await (await fetch(`${n.baseUrl}/__dsh_a2a/user/sessions`, { headers: { 'X-DSH-Owner-Delegate': voiceTok } })).json() as { sessions: Array<{ id: string; can: string[] }> }
+    expect(listJson.sessions.find(s => s.id === LOCAL_SEAT)?.can).toContain('image')
+
+    // Upload 2 images for the local DSH session
+    const up1 = await (await fetch(`${n.baseUrl}/__dsh_a2a/user/session/image?id=${LOCAL_SEAT}`, { method: 'POST', headers: { 'X-DSH-Owner-Delegate': voiceTok }, body: PNG })).json() as { ok: boolean; image: string; bytes: number }
+    const up2 = await (await fetch(`${n.baseUrl}/__dsh_a2a/user/session/image?id=${LOCAL_SEAT}`, { method: 'POST', headers: { 'X-DSH-Owner-Delegate': voiceTok }, body: JPEG })).json() as { ok: boolean; image: string; bytes: number }
+    expect(up1).toMatchObject({ ok: true, bytes: PNG.length })
+    expect(up2).toMatchObject({ ok: true, bytes: JPEG.length })
+
+    // Deliver text + 2 images, then replay same request_id
+    const p1 = await fetch(`${n.baseUrl}/__dsh_a2a/user/session/prompt`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-DSH-Owner-Delegate': voiceTok },
+      body: JSON.stringify({ id: LOCAL_SEAT, mode: 'steer', text: 'two pictures', images: [up1.image, up2.image], speaker: SPEAKER, request_id: 'dsh-mesh-1' }),
+    })
+    expect(p1.status).toBe(200)
+    expect(await p1.json()).toMatchObject({ ok: true, id: LOCAL_SEAT, delivered: 'steered', request_id: 'dsh-mesh-1' })
+    expect(admittedCalls).toHaveLength(1)
+
+    const p1Replay = await fetch(`${n.baseUrl}/__dsh_a2a/user/session/prompt`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-DSH-Owner-Delegate': voiceTok },
+      body: JSON.stringify({ id: LOCAL_SEAT, mode: 'steer', text: 'two pictures', images: [up1.image, up2.image], speaker: SPEAKER, request_id: 'dsh-mesh-1' }),
+    })
+    expect(p1Replay.status).toBe(200)
+    expect(await p1Replay.json()).toMatchObject({ ok: true, replayed: true })
+    expect(admittedCalls).toHaveLength(1)
+
+    // Deliver image-only (empty text) via queue
+    const p2 = await fetch(`${n.baseUrl}/__dsh_a2a/user/session/prompt`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-DSH-Owner-Delegate': voiceTok },
+      body: JSON.stringify({ id: LOCAL_SEAT, mode: 'queue', text: '', images: [up1.image], speaker: SPEAKER, request_id: 'dsh-mesh-2' }),
+    })
+    expect(p2.status).toBe(200)
+    expect(await p2.json()).toMatchObject({ ok: true, id: LOCAL_SEAT, delivered: 'queued', request_id: 'dsh-mesh-2' })
+    expect(admittedCalls).toHaveLength(2)
+  })
 })
