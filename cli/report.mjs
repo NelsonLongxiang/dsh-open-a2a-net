@@ -115,24 +115,27 @@ export function rowOf(home, harness, sessionId, { pid, name, state: { since, ...
   }
 }
 
+/** Whether a session was started in a folder of one of these names, or below one. */
+const startedIn = (cwd, names) => typeof cwd === 'string' && cwd.split(/[\\/]/).some(name => names.includes(name))
+
 /** Recent folders used by Claude Code sessions on this machine, newest first. */
-export function recentSessionFolders(home) {
+export function recentSessionFolders(home, skip = []) {
   const dir = join(home, '.claude', 'sessions')
   if (!existsSync(dir)) return []
   const items = []
   for (const name of readdirSync(dir).filter(n => n.endsWith('.json'))) {
     const file = read(join(dir, name))
-    if (typeof file?.cwd === 'string' && file.cwd.length > 0) items.push({ cwd: file.cwd, at: Number(file.statusUpdatedAt) || 0 })
+    if (typeof file?.cwd === 'string' && file.cwd.length > 0 && !startedIn(file.cwd, skip)) items.push({ cwd: file.cwd, at: Number(file.statusUpdatedAt) || 0 })
   }
   items.sort((a, b) => b.at - a.at)
   return items.map(x => x.cwd)
 }
 
-/** The running sessions of Claude Code, and those whose process ended without a word. */
-export function claudeCodeSessions(home) {
+/** The running sessions of Claude Code, and those whose process ended without a word; without those started in a folder named in `skip`. */
+export function claudeCodeSessions(home, skip = []) {
   const dir = join(home, '.claude', 'sessions')
   if (!existsSync(dir)) return []
-  const files = readdirSync(dir).filter(name => name.endsWith('.json')).map(name => read(join(dir, name))).filter(file => typeof file?.sessionId === 'string' && Number.isSafeInteger(file.pid))
+  const files = readdirSync(dir).filter(name => name.endsWith('.json')).map(name => read(join(dir, name))).filter(file => typeof file?.sessionId === 'string' && Number.isSafeInteger(file.pid) && !startedIn(file.cwd, skip))
   const starts = processStarts()
   const runs = file => {
     const start = String(file.procStart).trim().split(/\s+/).join(' ')
@@ -168,14 +171,16 @@ const antigravityTells = ({ type, status, created_at: at, content, tool_calls: c
 const TRIES_AGAIN_MS = 2 * 60_000
 /** It ends with an error of its own when one of the files is held by nobody, and tells the rest. Where there is no `lsof` nobody can tell which are open. */
 const lsof = (...args) => { const { error, stdout } = spawnSync('lsof', args, { encoding: 'utf8' }); if (error !== undefined) throw error; return stdout.split('\n') }
+/** The folder a process runs in. */
+const cwdOf = pid => lsof('-a', '-d', 'cwd', '-p', pid, '-F', 'n').find(line => line.startsWith('n'))?.slice(1)
 /** The title is in a file of its own, as `title: "…"`. Without one the folder the program runs in stands for it. */
 function antigravityName(home, id, pid) {
   const path = antigravity(home, 'annotations', `${id}.pbtxt`), title = existsSync(path) ? /^title:\s*("(?:[^"\\]|\\.)*")/m.exec(readFileSync(path, 'utf8'))?.[1] : undefined
   const name = title === undefined ? undefined : (json(title) ?? title.slice(1, -1)).replace(/\s+/g, ' ').trim()
-  return name || basename(lsof('-a', '-d', 'cwd', '-p', pid, '-F', 'n').find(line => line.startsWith('n'))?.slice(1) ?? id)
+  return name || basename(cwdOf(pid) ?? id)
 }
-/** The conversations that are open in Antigravity's CLI. */
-export function antigravitySessions(home) {
+/** The conversations that are open in Antigravity's CLI; without those started in a folder named in `skip`. */
+export function antigravitySessions(home, skip = []) {
   const dir = antigravity(home, 'presence'), locks = existsSync(dir) ? readdirSync(dir).filter(name => name.endsWith('.lock')) : []
   const held = new Map()
   let pid
@@ -183,7 +188,7 @@ export function antigravitySessions(home) {
     if (line.startsWith('p')) pid = line.slice(1)
     else if (line.startsWith('n')) held.set(basename(line, '.lock'), pid)
   }
-  return [...held].map(([id, by]) => {
+  return [...held].filter(([, by]) => skip.length === 0 || !startedIn(cwdOf(by), skip)).map(([id, by]) => {
     const log = endOf(antigravityLog(home, id), antigravityTells), stands = log.stands === 'error' && Date.now() - log.at < TRIES_AGAIN_MS ? 'working' : log.stands ?? 'idle'
     const state = stands === 'dialog' || stands === 'error' ? { state: 'stopped', why: stands } : { state: stands, ...(stands === 'working' ? { since: log.began } : {}) }
     return rowOf(home, 'antigravity', id, { pid: Number(by), name: antigravityName(home, id, by), state, log, tells: antigravityTells })

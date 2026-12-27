@@ -222,6 +222,18 @@ it('the command puts the machine on the owner\'s list, and the list says which m
   expect(await printed()).toMatch(/claude-code:asks  stopped \(dialog\)  asks · a small box · waits for you: the order \(by 2026-01-09\)/); expect(await printed()).toMatch(/session-aaaaaaaa11112222  live/)
 })
 
+it('a session that was started in a folder of a name to be skipped, or below one, is not told of', async () => {
+  const n = await host(), m = machine(), seen = async (): Promise<string[]> => (await list(n, token(n))).sessions.map((s: { id: string }) => s.id).filter((id: string) => !id.startsWith('session-')).sort()
+  const report = async (...more: string[]): Promise<{ code: number; out: string }> => await run(m.home, ['user', 'report', '--home', n.baseUrl, ...more])
+  mkdirSync(join(m.home, 'cli'), { recursive: true }); writeFileSync(join(m.home, 'cli', 'owner-delegates.json'), JSON.stringify({ homes: { [n.baseUrl]: { token: token(n, 'session.report'), id: 'd-1', name: 'fixture' } } }))
+  m.session('work', { cwd: '/work/tmpl' }, []); m.session('trial', { cwd: '/work/tmp/a/room' }, []); m.session('no-folder', { cwd: undefined }, [])
+  // Antigravity's has a title of its own here, so its folder is asked for because of `--skip` alone.
+  conversation(m.home, 'open', [{ type: 'PLANNER_RESPONSE', content: 'on it' }], { title: '"the open one"' })
+  expect(await report()).toMatchObject({ code: 0 }); expect(await seen()).toEqual(['antigravity:open', 'claude-code:no-folder', 'claude-code:trial', 'claude-code:work'])
+  expect(await report('--skip', 'tmp', '--skip', basename(process.cwd()))).toMatchObject({ code: 0 }); expect(await seen()).toEqual(['claude-code:no-folder', 'claude-code:work'])
+  for (const no of ['/work/tmp', ' ']) expect(await report('--skip', no), no).toMatchObject({ code: 2, out: expect.stringContaining('[--skip FOLDER_NAME]') })
+})
+
 it('the program\'s list says of a session of this host too what it waits for, or how its last turn broke off', async () => {
   const m = machine(), n = await host(), { agent } = n.agents as any; mkdirSync(join(m.home, 'cli'), { recursive: true })
   const printed = async (...scope: OwnerAction[]): Promise<string | undefined> => {
