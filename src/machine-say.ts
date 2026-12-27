@@ -32,7 +32,7 @@ const WHY: Readonly<Record<string, string>> = {
   draft: 'something half typed stands in the window, and would be sent along',
   view: 'the window shows something else than its input box',
   closed: 'the session is not in its window any more',
-  access: 'that machine does not let the program control its Terminal yet',
+  access: 'the Terminal of that machine takes no words from the program now: macOS may have a question open on its screen, or did not let the program control it',
   unsent: 'nothing shows that the session took the words: they may stand in its input box, or not have arrived',
 }
 /** What else a machine answers: shared refusal table (status + host-owned wording) so raw machine errors never leave the machine. */

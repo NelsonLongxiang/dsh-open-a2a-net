@@ -140,7 +140,23 @@ describe('nothing is typed, and the same request may come again,', () => {
     d.session(); d.set({ by: 'Terminal', front: process.pid, moved: '', screen: SCREENS[first.harness ?? 'claude-code'](), allowed: true })
     expect(await d.say('hello', { request_id: 'one' })).toEqual({ delivered: 'steered' }); expect(d.typed()).toEqual([`${pasted('hello')}\r`])
   })
-  it('while macOS still asks whether the Terminal may be controlled', async () => { const d = await at({ allowed: 'asked' }); expect(await d.say('hello')).toEqual({ code: 'window', why: 'access' }); expect(d.typed()).toEqual([]) }, 15_000)
+  it('while the Terminal gives no answer: one question to it stays open, nobody waits for it a second time, and once it is answered they go in', async () => {
+    const d = await at({ allowed: 'asked' }), say = () => d.say('hello', { request_id: 'one' }), no = { code: 'window', why: 'access' }
+    expect(await say()).toEqual(no); const from = performance.now(); expect(await Promise.all([say(), d.say('more')])).toEqual([no, no]); expect(performance.now() - from).toBeLessThan(4_000)
+    expect(d.questions()).toHaveLength(1); expect(d.typed()).toEqual([]); expect(d.logged).toEqual([expect.stringContaining('the Terminal gives no answer')])
+    d.set({ allowed: true }); await vi.waitFor(async () => { expect(await say()).toEqual({ delivered: 'steered' }) }, 10_000); expect(d.typed()).toEqual([`${pasted('hello')}\r`]); expect(d.logged.slice(1)).toEqual(['the Terminal answers again'])
+  }, 30_000)
+  it('and when the answer is that this program may not, the log says so after all', async () => {
+    const d = await at({ allowed: 'asked' }), no = { code: 'window', why: 'access' }; expect(await d.say('hello')).toEqual(no); d.set({ allowed: false })
+    await vi.waitFor(() => { expect(d.logged).toEqual([expect.stringContaining('the Terminal gives no answer'), expect.stringContaining('macOS has not let this program control the Terminal')]) }, 5_000)
+    expect(await d.say('hello again')).toEqual(no); expect(d.logged).toHaveLength(2); expect(d.typed()).toEqual([])
+  }, 20_000)
+  it.each<[string, object, object]>([
+    ['went to work', { status: 'busy' }, { delivered: 'queued', until: 'step' }], ['ended', { pid: 99_999_999 }, { code: 'window', why: 'exited' }],
+  ])('as the session stands when the Terminal has answered, not as it stood before: it %s meanwhile', async (_what, session, wanted) => {
+    const d = await at({ allowed: 'asked', takes: 'log' }), told = d.say('hello'); await vi.waitFor(() => { expect(d.questions()).toHaveLength(1) }, 5_000)
+    d.session(session); d.set({ allowed: true }); expect(await told).toEqual(wanted); expect(d.typed()).toHaveLength('code' in wanted ? 0 : 1)
+  })
   it('when they begin as a command does, or nothing of them is left', async () => {
     const d = await at(); for (const words of ['/clear', ' !rm x', '\u001b/exit']) expect(await d.say(words)).toEqual({ code: 'command' })
     expect(await d.say(' \u0007 ')).toEqual({ code: 'text' }); expect(await d.say('see /tmp and !x')).toEqual({ delivered: 'steered' }); expect(d.typed()).toHaveLength(1)
@@ -323,6 +339,21 @@ it.each<[string, Partial<Desk>, object, boolean, object]>([
   await reporter({ call, fails: () => undefined, homeName: 'home', machine: { id: 'm', name: 'a small box' }, home: 'h', files: d.home, folder: d.home, says }).once()
   expect(rows).toHaveLength(1); expect(Object.fromEntries(Object.entries(rows[0]!).filter(([key]) => ['say', 'mute', 'pid'].includes(key)))).toEqual(wanted)
 })
+
+it('a session in a window of the Terminal is told of as one that takes no words now for as long as the Terminal does not let this program', async () => {
+  const d = await at({ allowed: false }), { reporter } = await import('../../cli/reporter.mjs'), log = vi.spyOn(console, 'log').mockImplementation(() => undefined); let row: Record<string, unknown> = {}
+  const call = async (_method: string, _path: string, body: Buffer): Promise<object> => { row = (JSON.parse(gunzipSync(body).toString()) as { sessions: Array<Record<string, unknown>> }).sessions[0]!; return { ok: true } }
+  const program = reporter({ call, fails: () => undefined, homeName: 'home', machine: { id: 'm', name: 'a small box' }, home: 'h', files: d.home, folder: d.home, says: true })
+  const told = async (): Promise<object> => { await program.once(); return { ...row.say === undefined ? {} : { say: row.say }, ...row.mute === undefined ? {} : { mute: row.mute } } }, becomes = (wanted: object) => vi.waitFor(async () => { expect(await told()).toEqual(wanted) }, 5_000)
+  // Nobody waits for the answer: the next report has it.
+  expect(await told()).toEqual({ say: true }); await becomes({ mute: 'access' }); expect(log.mock.calls.flat().join('\n')).toContain('macOS has not let this program control the Terminal')
+  d.set({ allowed: true }); expect(await told()).toEqual({ mute: 'access' }); expect(d.questions()).toHaveLength(1)
+  // After a while it is asked again, whatever it answered.
+  let now = Date.now() + 61_000; vi.spyOn(Date, 'now').mockImplementation(() => now); await becomes({ say: true }); expect(d.questions()).toHaveLength(2)
+  d.set({ allowed: false }); expect(await told()).toEqual({ say: true }); now += 61_000; await becomes({ mute: 'access' }); expect(d.questions()).toHaveLength(3)
+  // What is typed into tmux does not go through the Terminal.
+  d.set({ by: 'tmux' }); expect(await told()).toEqual({ say: true })
+}, 20_000)
 
 it('what shows the terminal of a process is found among those it came from, however they are tied together', async () => {
   const { shownBy } = await at(), all = (...rows: Array<[number, number, string]>) => new Map(rows.map(([pid, parent, name]) => [pid, { pid, parent, name }]))

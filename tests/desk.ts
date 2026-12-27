@@ -22,7 +22,7 @@ export interface Desk {
   front: number
   /** The terminal that has the process when it is looked at once more; the same one when nothing is said. */
   moved?: string
-  /** Whether macOS lets the program control the Terminal; `asked`: its question stands open, and nothing is answered. */
+  /** Whether macOS lets the program control the Terminal; `asked`: a question of macOS stands open on the screen, and the Terminal answers nobody until that has changed. */
   allowed: boolean | 'asked'
   /** What is pressed in the box; nothing is pressed when it is empty. */
   press: string
@@ -69,8 +69,11 @@ const at = args.indexOf('-e'), { execFileSync } = require('node:child_process'),
   windows: Object.defineProperty(() => [{ tabs() { throw new Error('a window without tabs') } }, ...tabs.map(one => ({ tabs: () => [one] }))], 'length', { value: 3 }),
   doScript(text, { in: to }) { if (d.breaks !== 'before') typed(text + '\\r', to.tty().slice(5)); if (d.breaks) { console.error('execution error: ' + args.join(' ') + '\\nsomething went wrong'); process.exit(1) } },
 }
-const Application = Object.assign(() => { if (d.allowed === 'asked') Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60_000); if (!d.allowed) { console.error('execution error: Error: Not authorized to send Apple events to Terminal. (-1743)'); process.exit(1) } return app }, { currentApplication: () => me })
-console.log(String(new Function('Application', args[at + 1] + '\\nreturn run')(Application)(args.slice(at + 2))))`,
+const stands = () => { try { return JSON.parse(readFileSync(join(folder, 'desk.json'), 'utf8')).allowed } catch { return 'asked' } }
+const Application = Object.assign(() => { for (let n = 0; d.allowed === 'asked' && n < 1_200; n++) { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50); d.allowed = stands() } if (!d.allowed) { console.error('execution error: Error: Not authorized to send Apple events to Terminal. (-1743)'); process.exit(1) } return app }, { currentApplication: () => me })
+// The one question that changes nothing comes as AppleScript, everything else as a program of ours.
+if (args[0] === '-e') { put('questions.jsonl', args.filter(one => one !== '-e')); console.log(Application().windows.length) }
+else console.log(String(new Function('Application', args[at + 1] + '\\nreturn run')(Application)(args.slice(at + 2))))`,
   'other-mux': `
 if (args[0] !== '-S' || args[1] !== join(bin, 'mux.sock')) { console.error('no server there'); process.exit(1) }
 const fs = require('node:fs'), what = args[2]
@@ -124,6 +127,8 @@ export function deskWith(first: Partial<Desk> = {}) {
   return {
     home, bin, id: `${harness}:one`, record: log, set, session, log: (row: object) => { appendFileSync(log, `${JSON.stringify(row)}\n`) },
     typed: () => rows('typed.jsonl').map(row => { if (row.tty !== 'ttys901') throw new Error(`typed into another window: ${String(row.tty)}`); return row.text as string }), boxes: () => rows('boxes.jsonl'),
+    /** What the Terminal was asked that changes nothing, once for each time. */
+    questions: () => rows('questions.jsonl'),
     path: `${bin}:${process.env.PATH ?? ''}`,
   }
 }

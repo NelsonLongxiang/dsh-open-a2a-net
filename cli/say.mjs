@@ -90,9 +90,9 @@ export function typeIn(boxOf, window, harness, words, aside) {
 
 const ENV = { ...process.env, LC_ALL: 'en_US.UTF-8' }
 /** A program that is waited for only so long. */
-const ran = (file, args, ms) => new Promise((done, failed) => {
+const ran = (file, args, ms, signal) => new Promise((done, failed) => {
   // What it was given stands in the error's own words, and those are the owner's.
-  execFile(file, args, { encoding: 'utf8', timeout: ms, maxBuffer: 64 * 1024 * 1024, env: ENV }, (error, out, says) => { if (error) failed(new Error(error.killed ? 'no answer in time' : says.trim().split('\n').pop().slice(0, 200))); else done(out) }).stdin.end()
+  execFile(file, args, { encoding: 'utf8', timeout: ms, maxBuffer: 64 * 1024 * 1024, env: ENV, signal }, (error, out, says) => { if (error) failed(new Error(error.killed ? 'no answer in time' : says.trim().split('\n').pop().slice(0, 200))); else done(out) }).stdin.end()
 })
 const PS = ['-o', 'pid=,ppid=,pgid=,tpgid=,tty=,comm=']
 const processIn = line => { const [, pid, parent, group, front, tty, name] = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(-?\d+)\s+(\S+)\s+(.*)$/.exec(line) ?? []; return pid === undefined ? undefined : { pid: Number(pid), parent: Number(parent), group, front, tty, name: basename(name) } }
@@ -108,7 +108,6 @@ export function shownBy(pid, all) {
 const TERMINAL = `
 function run([what, tty, pid, harness, words, aside]) {
   const app = Application('Terminal'), me = Application.currentApplication(); me.includeStandardAdditions = true
-  if (what === 'ask') return String(app.windows.length)
   for (const w of app.windows()) {
     let tabs; try { tabs = w.tabs() } catch (error) { continue }
     for (const tab of tabs) if (tab.tty() === '/dev/' + tty) {
@@ -125,8 +124,35 @@ function run([what, tty, pid, harness, words, aside]) {
 /** Whether \`ps\` says of a process that its terminal is this one and that it is in front there. */
 function inFront(line, tty) { const [group, front, its] = line.trim().split(/\s+/); return its === tty && group === front }
 const terminal = (...args) => ran('osascript', ['-l', 'JavaScript', '-e', TERMINAL, ...args.map(String)], 6_000)
-/** Asks the Terminal something harmless: on a Mac that has not said yet whether this program may control it, its question comes now and not at the owner's first words. */
-export const askForTerminal = () => terminal('ask').then(() => true, () => false)
+/** How long one question to the Terminal stays open, after how long it counts as not answered, and how soon the next one may follow. */
+const ASK_S = 3_600, ANSWERS_MS = 6_000, AGAIN_MS = 50_000
+/**
+ * Whether the Terminal does what this program asks of it. macOS asks on the screen whether one program may control another, and until somebody
+ * presses a button there the Terminal answers nobody, whichever program that question is about. So one harmless question stays open until it is
+ * answered: each that is given up goes on taking up a thread of the Terminal's.
+ */
+export function terminalAsker(log, signal) {
+  /** The question that stands open, when the last one was put, and why nothing can be typed there: nothing while the Terminal answers. */
+  let open, askedAt = 0, not
+  const found = why => { if (why !== not && signal?.aborted !== true) log(why ?? 'the Terminal answers again'); not = why; return why === undefined }
+  const silent = () => found('the Terminal gives no answer: macOS probably has a question open on this screen, about this program or another one, until somebody presses a button there')
+  /** @returns whether it answers now. */
+  const ask = async () => {
+    if (open === undefined) {
+      askedAt = Date.now()
+      open = ran('osascript', ['-e', `with timeout of ${String(ASK_S)} seconds`, '-e', 'if application "Terminal" is running then tell application "Terminal" to count windows', '-e', 'end timeout'], (ASK_S + 60) * 1_000, signal)
+        .then(() => found(), error => /-1743/.test(error.message) ? found('macOS has not let this program control the Terminal: allow it in System Settings, Privacy & Security, Automation') : silent())
+        .finally(() => { open = undefined })
+    } else if (not !== undefined) return false
+    const mine = open
+    return await Promise.race([mine, pause(ANSWERS_MS).then(() => open === mine ? silent() : not === undefined)])
+  }
+  return {
+    ask,
+    /** Whether it did when it was asked last. After a while it is asked again, and nobody waits for that. */
+    answers: () => { if (open === undefined && Date.now() - askedAt >= AGAIN_MS) void ask(); return not === undefined },
+  }
+}
 
 function terminalWindow({ tty, pid }) {
   return {
@@ -214,9 +240,9 @@ export function browserGate(folder, log, opens = false, destinations = []) {
  * @param home - the home folder of the harnesses.
  * @param folder - where this client keeps what is its own: `browsers.json`, `said.jsonl`, and `pictures/`.
  * @param log - says a line to whoever looks after this program.
- * @param opts - optional `{ letIn, says, acp, fetchImage, retryMs, native, logOf }` wiring shared with `reporter.mjs`.
+ * @param opts - optional `{ letIn, says, acp, fetchImage, retryMs, native, logOf, terminals }` wiring shared with `reporter.mjs`.
  */
-export function sayer(home, folder, log, { letIn = browserGate(folder, log), says = true, acp, fetchImage = async () => undefined, retryMs = 300, native, logOf: customLogOf } = {}) {
+export function sayer(home, folder, log, { letIn = browserGate(folder, log), says = true, acp, fetchImage = async () => undefined, retryMs = 300, native, logOf: customLogOf, terminals = terminalAsker(log) } = {}) {
   const SAID = join(folder, 'said.jsonl')
   const write = row => noteSaid(folder, row)
   /** What came of the sayings so far, or will have come of one that is under way: its note, and the answer to whoever asks again. One that has no outcome was cut off while it was delivered. */
@@ -241,7 +267,6 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
   const wayTo = session => { if (!ways.has(session)) ways.set(session, new SaidWords(session.split(':')[0], () => logOf(session), found)); return ways.get(session) }
   const follow = session => { try { ways.get(session)?.follow() } catch { /* it is read the next time */ } }
 
-  let may = false
   /** What is said to one session goes in one after the other, in the order it came: words after a picture that is still on its way wait for it. */
   const lines = new Map()
   const inLine = session => {
@@ -286,13 +311,18 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
   /** Types words into the window of a session, and sees whether it took them. */
   const typeInto = async (session, text, begun) => {
     const [harness, own] = session.split(':'), program = PROGRAMS[harness], rows = () => HARNESSES[harness].sessions(home).find(row => row.id === session)
-    const row = program === undefined ? undefined : rows()
-    if (row === undefined) return { code: 'window', why: 'closed' }
-    if (row.why === 'exited' || row.why === 'dialog') return { code: 'window', why: row.why }
-    const all = processes(), its = all.get(row.pid), by = shownBy(row.pid, all)
-    if (its === undefined || by === undefined) return { code: 'window', why: 'window' }
-    // Until macOS has been told that this program may control the Terminal it answers nothing: found out here, before anything is typed.
-    if (by.name === 'Terminal' && !(may ||= await askForTerminal())) return { code: 'window', why: 'access' }
+    /** How the session stands, its process and what shows its window; or why nothing can be typed there. */
+    const stands = () => {
+      const row = program === undefined ? undefined : rows()
+      if (row === undefined) return { why: 'closed' }
+      if (row.why === 'exited' || row.why === 'dialog') return { why: row.why }
+      const all = processes(), its = all.get(row.pid), by = shownBy(row.pid, all)
+      return its === undefined || by === undefined ? { why: 'window' } : { row, its, by }
+    }
+    let { why, row, its, by } = stands()
+    // Found out before anything is typed: what is begun while it gives no answer would be gone. An answer may take seconds, and much can change in them.
+    if (by?.name === 'Terminal') ({ why, row, its, by } = await terminals.ask() ? stands() : { why: 'access' })
+    if (why !== undefined) return { code: 'window', why }
     const window = by.name === 'Terminal' ? terminalWindow(its) : tmuxWindow(its, by)
     if (window === undefined) return { code: 'window', why: 'window' }
     const works = row.state === 'working', delivered = works ? 'queued' : 'steered'

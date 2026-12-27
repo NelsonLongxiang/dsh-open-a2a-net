@@ -13,7 +13,7 @@ import { IMAGE_PIECE_BYTES } from '../lib/session-images.js'
 import { PICTURE_SWEEP_MS, sweepPictures } from '../lib/session-pictures.js'
 import { HARNESSES, recentSessionFolders, reportSources, startedIn } from './report.mjs'
 import { collectFolders, heldSessionRow, insideAnyRoot } from './report-open.mjs'
-import { askForTerminal, browserGate, noteSaid, processes, sayer, shownBy } from './say.mjs'
+import { browserGate, noteSaid, processes, sayer, shownBy, terminalAsker } from './say.mjs'
 
 const HERE = '/__dsh_a2a/user/sessions'
 /** So many questions for pages are worked on at once: on a slow line a long page does not hold up the next. */
@@ -113,7 +113,11 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
       else rows.push(...list)
     })
     /** Whether the owner can speak in its window, or why not. */
-    const voice = ({ why, pid }) => why === 'exited' ? { mute: 'exited' } : !says ? { mute: 'off' } : shownBy(pid, all ??= windowProcesses()) === undefined ? { mute: 'window' } : { say: true }
+    const voice = ({ why, pid }) => {
+      if (why === 'exited' || !says) return { mute: why === 'exited' ? why : 'off' }
+      const by = shownBy(pid, all ??= windowProcesses())
+      return by === undefined ? { mute: 'window' } : by.name === 'Terminal' && !terminals.answers() ? { mute: 'access' } : { say: true }
+    }
     const sessions = [...heldRows, ...rows.map(({ pid, ...row }) => {
       if (row.delivery === 'native') return row
       return { ...row, ...(sendTo.includes(row.harness) ? { mute: 'off' } : voice({ ...row, pid })) }
@@ -169,7 +173,8 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
     return resolvedReaders.get(harness)?.log?.(files, own)
   }
   const fetchImage = (image, from) => bytes(`${HERE}/asked?machine=${machine.id}&home=${home}&image=${image}&from=${String(from)}`, IMAGE_PIECE_BYTES, shutdown.signal)
-  const say = speaking ? sayer(files, folder, log, { letIn, says, acp: () => acp, fetchImage, native: id => routes.get(id), logOf: logFor }) : undefined
+  const terminals = terminalAsker(log, shutdown.signal)
+  const say = speaking ? sayer(files, folder, log, { letIn, says, terminals, acp: () => acp, fetchImage, native: id => routes.get(id), logOf: logFor }) : undefined
 
   return {
     once: report,
@@ -191,10 +196,6 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
         for (let n = 0; n < PAGES_AT_ONCE; n++) void serve('page', every)
         if (speaking) void serve('say', every)
         if (openOn) void serve('does', every)
-        // A Mac asks once whether this program may control its Terminal: now, not at the owner's first words.
-        if (says && process.platform === 'darwin' && [...windowProcesses().values()].some(one => one.name === 'Terminal')) {
-          void askForTerminal().then(ok => { if (!ok) log('macOS has not let this program control the Terminal: allow it in System Settings, Privacy & Security, Automation') })
-        }
       }
 
       const reportOnce = async () => {
@@ -232,6 +233,9 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
           validateFolder: f => insideAnyRoot(f, openRoots, { homeDir: files }),
         })
         doer = new harnessMod.SessionsDoer(acp, acpLog)
+      }
+      if (says || openOn) {
+        // What it has begun ends with it: the sessions it opened, and a question to the Terminal that still stands open.
         let signals = 0, ending
         const onSignal = () => {
           signals += 1
@@ -325,7 +329,8 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
         if (stopping) break
         await pause(every * 1000)
       }
-      if (stopping && openOn) await new Promise(() => {})
+      // A signal has ended it, and the exit comes from there.
+      await new Promise(() => {})
     },
   }
 }
