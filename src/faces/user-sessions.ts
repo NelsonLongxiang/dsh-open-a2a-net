@@ -19,7 +19,7 @@ import { ANSWER_BODY_MAX_BYTES, MachineAsks } from '../machine-asks.ts'
 import { dshOpenInfo, type DshOpenDeps } from '../dsh-open.ts'
 import { heldAnswer, heldOpen, heldStop, type HeldDeps, type HeldOutcome } from '../held-session-control.ts'
 import { sayInWindow, SayFlights } from '../machine-say.ts'
-import { IMAGE_MAX_BYTES, SessionImages, validateImagesField } from '../session-images.ts'
+import { IMAGE_MAX_BYTES, SessionImages } from '../session-images.ts'
 import { OwnerReleases, releaseFile, RELEASE_POLL_MS } from '../user-session-release.ts'
 import { bindOwnerCancel, stopOwnerSession } from '../user-session-stop.ts'
 import { ownerQueue, takeOwnerWordsBack, wordsFor, type QueueDeps } from '../user-session-queue.ts'
@@ -27,7 +27,7 @@ import type { ModelChoice, SessionResets } from '../user-session-reset.ts'
 import { chooseModel, choiceIn, hostModels, modelNow, ownerModels, type HostModels } from '../user-session-model.ts'
 import type { OwnerDelegates } from '../superagent/host/owner-delegate.ts'
 import { isTranscriptBufferCapError, TRANSCRIPT_DEFAULT_LIMIT, TRANSCRIPT_ENTRY_TEXT_CAP, TRANSCRIPT_MAX_LIMIT, TRANSCRIPT_PAGE_CHARS_MAX } from '../session-transcript.ts'
-import { atWork, listUserSessions, newOwnerAuditRequestId, sessionGoalFrom, standsNow, OWNER_PROMPT_BODY_MAX_BYTES, OWNER_REQUEST_ID, OWNER_REQUEST_ID_HEADER, PromptIdempotency, ownerSeat, ownerLiveSeat, ownerSeatState, goalCommand, prepareOwnerPrompt, type HostCommands, type OutsideSessions, type PromptAgent, type SeatRole, type SessionGoal, type SessionWake, type UserRefusal } from '../user-sessions.ts'
+import { atWork, listUserSessions, newOwnerAuditRequestId, sessionGoalFrom, standsNow, OWNER_PROMPT_BODY_MAX_BYTES, OWNER_REQUEST_ID, OWNER_REQUEST_ID_HEADER, PromptIdempotency, ownerSeat, ownerLiveSeat, ownerSeatState, goalCommand, prepareOwnerPrompt, type HostAttachments, type HostCommands, type OutsideSessions, type PromptAgent, type SeatRole, type SessionGoal, type SessionWake, type UserRefusal } from '../user-sessions.ts'
 import type { Answered } from '../owner-asks.ts'
 import { answerOwnerAsk } from '../user-session-answer.ts'
 import { askOwnHost } from '../own-request.ts'
@@ -325,7 +325,9 @@ export function userSessionRefusalNext(code: string, why?: unknown): string {
         default: return 'pass images as an array of 1 to 4 32-character hex image ids returned by POST /__dsh_a2a/user/session/image'
       }
     case 'no-images':
-      return 'check GET /__dsh_a2a/user/sessions: only sessions whose can includes "image" accept images'
+      return why === 'model'
+        ? 'switch this session to a model that supports image input (POST /__dsh_a2a/user/session/model), then upload again'
+        : 'check GET /__dsh_a2a/user/sessions: only sessions whose can includes "image" accept images'
     case 'image-gone':
       return 're-upload the missing image ids in images via POST /__dsh_a2a/user/session/image, then resend the prompt with the same request_id'
     case 'image-sending':
@@ -459,6 +461,11 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
   const queue: QueueDeps | undefined = d.queue === undefined ? undefined : { ...d.queue, agent: hostDeps.agent, joined: hostDeps.joined }, takenBack = new PromptIdempotency()
   /** One of the host's services; undefined also while its provider is inactive. */
   const service = (name: string): unknown => { try { return d.ctx.get(name as never) } catch { return undefined } }
+  /** The host's store for images in its own sessions' prompts, where it has one. */
+  const attachments = (): HostAttachments | undefined => {
+    const svc = service('attachments') as HostAttachments | undefined
+    return typeof svc?.admitPromptContent === 'function' ? svc : undefined
+  }
   const models = (): HostModels => hostModels(service), chosen = new PromptIdempotency()
   const releases = d.releasePath === undefined ? undefined : new OwnerReleases(releaseFile(d.releasePath), {
     deps: hostDeps,
@@ -492,7 +499,7 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
   const withWhy = (answer: { readonly ok: boolean; readonly code?: unknown }, asleep: NotWoken | undefined): object => answer.code === 'not-live' ? { ...answer, ...asleep } : answer
   const auditRefused = (res: ServerResponse): void => sendJson(res, 503, { ok: false, code: 'audit', error: '审计记录写不进去，未执行操作。' })
   const asks = new MachineAsks()
-  const sessionImages = new SessionImages()
+  const sessionImages = new SessionImages(), imageLines = new Map<string, Promise<unknown>>()
   const sayFlights = new SayFlights()
   d.ctx.effect(() => () => { asks.end(); sessionImages.clear() }, 'a2a: questions for the sessions of other machines')
   /** What the host says when it is asked; nothing when it cannot. */
@@ -502,6 +509,18 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
     (service('agents') as { get?(id: string): never } | undefined)?.get?.(id)
   /** The model a session of this host has: a loaded one says it, of any other the host's list. */
   const choiceOf = (id: string): ModelChoice | null | undefined => { const agent = loaded(id); return agent === undefined ? d.asleepRow?.(id)?.choice : hostSays(() => agent.model?.current?.()) }
+  /** The refusal when the host knows that the model a session runs on takes no images; undefined also when it cannot say. */
+  const modelImageRefusal = async (id: string): Promise<UserRefusal | undefined> => {
+    if (loaded(id) === undefined && choiceOf(id) === undefined) await d.readStored?.()
+    const choice = choiceOf(id)
+    if (choice == null) return undefined
+    const llm = service('llm') as { resolveModelInfo?(provider: string, model: string): Promise<{ readonly inputModalities?: readonly string[] } | undefined> } | undefined
+    try {
+      const info = await llm?.resolveModelInfo?.(choice.provider, choice.model)
+      if (info?.inputModalities === undefined || info.inputModalities.includes('image')) return undefined
+      return { ok: false, status: 409, code: 'no-images', why: 'model', error: `model "${choice.model}" does not accept images; switch to a model that supports images` }
+    } catch { return undefined }
+  }
   /** How the goal of a session of this host stands: a loaded one is asked, of any other the host's list says it. */
   const goalOf = (id: string): SessionGoal | undefined => { const agent = loaded(id), goal = agent === undefined ? d.asleepRow?.(id)?.goal : sessionGoalFrom(hostSays(() => (service('goals') as { get?(of: unknown): unknown } | undefined)?.get?.(agent)), true), pickup = d.pickup?.(id); return goal !== undefined && pickup !== undefined ? { ...goal, pickup } : goal }
   /**
@@ -599,6 +618,7 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
         team: id => { const agent = d.liveSessions.get(id); return agent === undefined ? d.asleepRow?.(id)?.team ?? null : d.teamOf(agent) },
         mtimeMs: id => mtimes.get(id), heardAt: id => d.heardAt?.(id),
         chooses: models().select !== undefined,
+        images: attachments() !== undefined,
         deputy: proof.scope?.includes('session.owner-deputy') === true,
         waiting: id => queue === undefined ? 0 : wordsFor(queue, id)?.length ?? 0,
         reported: () => reports?.sessions() ?? [],
@@ -990,22 +1010,30 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
         deny(403, 'owner-voice-required', "only the owner's own words may bring images; nothing was kept")
         return
       }
+      let cap = IMAGE_MAX_BYTES
       if (SESSION_ID_SHAPE.test(id)) {
-        if (!d.liveSessions.has(id) && !d.joinedSessions.has(id)) { deny(404, 'unknown-session', 'no such session on this host'); return }
-        deny(409, 'no-images', 'this session does not accept images yet')
-        return
+        const seat = ownerSeat(hostDeps, id)
+        if (!seat.ok) { deny(seat.status, seat.code, seat.error); return }
+        const att = attachments()
+        if (att === undefined) { deny(409, 'no-images', 'this host does not accept images on its sessions'); return }
+        const noVision = await modelImageRefusal(seat.id)
+        if (noVision !== undefined) { deny(noVision.status, noVision.code, noVision.error, { why: noVision.why }); return }
+        if (typeof att.imageLimits?.maxImageBytes === 'number' && att.imageLimits.maxImageBytes > 0) {
+          cap = Math.min(IMAGE_MAX_BYTES, att.imageLimits.maxImageBytes)
+        }
+      } else {
+        if (!REPORTED_ID_SHAPE.test(id)) { deny(400, 'id', 'id must be a session id from GET /__dsh_a2a/user/sessions'); return }
+        const row = d.machineReports?.sessions().find(r => r.id === id)
+        if (row === undefined) { deny(404, 'unknown-session', 'no machine tells of this session here'); return }
+        if (row.ambiguous) { deny(409, 'ambiguous-session', 'several machines report that session; nothing was kept'); return }
+        if (row.images !== true || row.delivery === 'native' || row.say !== true || row.state === 'lost') {
+          deny(409, 'no-images', `${row.machine.name} does not accept images on this session`)
+          return
+        }
       }
-      if (!REPORTED_ID_SHAPE.test(id)) { deny(400, 'id', 'id must be a session id from GET /__dsh_a2a/user/sessions'); return }
-      const row = d.machineReports?.sessions().find(r => r.id === id)
-      if (row === undefined) { deny(404, 'unknown-session', 'no machine tells of this session here'); return }
-      if (row.ambiguous) { deny(409, 'ambiguous-session', 'several machines report that session; nothing was kept'); return }
-      if (row.images !== true || row.delivery === 'native' || row.say !== true || row.state === 'lost') {
-        deny(409, 'no-images', `${row.machine.name} does not accept images on this session`)
-        return
-      }
-      const data = Number(req.headers['content-length']) > IMAGE_MAX_BYTES ? undefined : await rawBody(req, IMAGE_MAX_BYTES)
+      const data = Number(req.headers['content-length']) > cap ? undefined : await rawBody(req, cap)
       if (data === undefined) {
-        deny(400, 'images', `image exceeds ${String(IMAGE_MAX_BYTES)} bytes`, { why: 'size' })
+        deny(400, 'images', `image exceeds ${String(cap)} bytes`, { why: 'size' })
         req.resume()
         return
       }
@@ -1035,7 +1063,7 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
           return
         }
         const words = {
-          id: fields.id, mode: fields.mode, text: fields.text, requestId: reqId.clientRequestId, speaker: fields.speaker, timeZone: fields.time_zone,
+          id: fields.id, mode: fields.mode, text: fields.text, images: fields.images, requestId: reqId.clientRequestId, speaker: fields.speaker, timeZone: fields.time_zone,
           callerTaint: '', delegate: proof.delegate ?? { id: null, name: 'browser-owner' }, scope: proof.scope, onBehalfOf: proof.onBehalfOf,
         }
         if (window) {
@@ -1048,30 +1076,21 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
           answer(res, proof, action, fields.id, done, reqId.auditRequestId, begun)
           return
         }
-        if (fields.images !== undefined) {
-          const imgCheck = validateImagesField(fields.images)
-          if (!imgCheck.ok) {
-            auditRefusal(proof, action, fields.id, reqId.auditRequestId, 'images')
-            sendJson(res, 400, { ok: false, code: 'images', why: imgCheck.why, error: imgCheck.error }, { 'X-DSH-Request-Id': reqId.auditRequestId })
-            return
-          }
-          const seat = ownerSeat(hostDeps, fields.id)
-          if (!seat.ok && seat.code === 'unknown-session') {
-            auditRefusal(proof, action, fields.id, reqId.auditRequestId, seat.code)
-            sendJson(res, seat.status, seat, { 'X-DSH-Request-Id': reqId.auditRequestId })
-            return
-          }
-          auditRefusal(proof, action, fields.id, reqId.auditRequestId, 'no-images')
-          sendJson(res, 409, { ok: false, code: 'no-images', error: 'this session does not accept images yet' }, { 'X-DSH-Request-Id': reqId.auditRequestId })
-          return
-        }
-        const prepared = prepareOwnerPrompt(hostDeps, words)
+        const store = attachments(), prepared = prepareOwnerPrompt(store === undefined ? hostDeps : { ...hostDeps, promptImages: { images: sessionImages, store, lines: imageLines } }, words)
         if (!prepared.ok) {
           auditRefusal(proof, action, fields.id, reqId.auditRequestId, prepared.code)
           sendJson(res, prepared.status, withWhy(prepared, asleep), { 'X-DSH-Request-Id': reqId.auditRequestId })
           return
         }
         if (prepared.replay !== undefined) { sendJson(res, 200, prepared.replay, { 'X-DSH-Request-Id': reqId.auditRequestId }); return }
+        if (fields.images !== undefined) {
+          const noVision = await modelImageRefusal(fields.id as string)
+          if (noVision !== undefined) {
+            auditRefusal(proof, action, fields.id, reqId.auditRequestId, noVision.code)
+            sendJson(res, noVision.status, noVision, { 'X-DSH-Request-Id': reqId.auditRequestId })
+            return
+          }
+        }
         if (!proof.commit(prepared.audit)) { auditRefused(res); return }
         const done = prepared.run === undefined ? prepared.deliver() : await prepared.run()
         if (!done.ok) {
