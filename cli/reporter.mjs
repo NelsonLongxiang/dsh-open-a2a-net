@@ -8,6 +8,8 @@ import { join } from 'node:path'
 import { format } from 'node:util'
 import { gzipSync } from 'node:zlib'
 import { eventsPageOf, queuedOn, waitsOf } from '../lib/session-events-page.js'
+import { IMAGE_PIECE_BYTES } from '../lib/session-images.js'
+import { PICTURE_SWEEP_MS, sweepPictures } from '../lib/session-pictures.js'
 import { HARNESSES, recentSessionFolders, startedIn } from './report.mjs'
 import { collectFolders, heldSessionRow, insideAnyRoot } from './report-open.mjs'
 import { askForTerminal, browserGate, noteSaid, processes, sayer, shownBy } from './say.mjs'
@@ -32,7 +34,7 @@ const CLOSED_AGAIN_MS = 30_000
  * @param o.openRoots - native realpaths of allowed folders when `--open` is enabled; undefined when off.
  * @param o.skip - names of folders: the home is not told of a window's session that was started in one of them, or below.
  */
-export function reporter({ call, fails, homeName, machine, home, files, folder, says, openRoots, skip = [] }) {
+export function reporter({ call, bytes, fails, homeName, machine, home, files, folder, says, openRoots, skip = [] }) {
   const log = text => { console.log(`${new Date().toISOString()} ${text}`) }
   let told = new Set(), packs = true, stopping = false, lastStatus
   let acp, doer, heldRowFn, readDoesFn
@@ -78,9 +80,10 @@ export function reporter({ call, fails, homeName, machine, home, files, folder, 
     const sessions = [...heldRows, ...rows.map(({ pid, ...row }) => ({ ...row, ...voice({ ...row, pid }) }))]
     told = new Set(sessions.map(row => row.id))
     say?.settle(sessions)
+    const images = says || openOn ? { images: true } : {}
     const payload = acp === undefined
-      ? { machine, home, sessions }
-      : { machine, home, sessions, opens: acp.installed(), folders: collectFolders(openRoots, held, recentSessionFolders(files, skip), { homeDir: files }), closed: closedNow(new Set([...held, ...rows.filter(row => row.why !== 'exited')].map(row => row.id))) }
+      ? { machine, home, sessions, ...images }
+      : { machine, home, sessions, ...images, opens: acp.installed(), folders: collectFolders(openRoots, held, recentSessionFolders(files, skip), { homeDir: files }), closed: closedNow(new Set([...held, ...rows.filter(row => row.why !== 'exited')].map(row => row.id))) }
     const out = await send(HERE, payload)
     // A host from before there were reports has the list for reading only.
     if (out.code === 'method') fails(`the host at ${homeName} is older than this program and takes no reports: upgrade it first`)
@@ -105,7 +108,8 @@ export function reporter({ call, fails, homeName, machine, home, files, folder, 
     if (state === undefined) return found
     return { ...found, ...queued, now: { ...found.now, state, why, ...(held === undefined ? { since } : { since: working ? since : undefined, activeAt: working ? activeAt : undefined, model, effort, context }) } }
   }
-  const say = says || openOn ? sayer(files, folder, log, { letIn, says, acp: () => acp }) : undefined
+  const fetchImage = (image, from) => bytes(`${HERE}/asked?machine=${machine.id}&home=${home}&image=${image}&from=${String(from)}`, IMAGE_PIECE_BYTES, shutdown.signal)
+  const say = says || openOn ? sayer(files, folder, log, { letIn, says, acp: () => acp, fetchImage }) : undefined
 
   return {
     once: report,
@@ -113,6 +117,13 @@ export function reporter({ call, fails, homeName, machine, home, files, folder, 
     async on(every) {
       let line = Promise.resolve(), soon = false, soonTimer, served = false
       const logStatus = now => { if (now !== lastStatus) { log(now); lastStatus = now } }
+
+      if (says || openOn) {
+        // What the owner sent more than a day ago is gone from here, also what an earlier start of this program had left.
+        sweepPictures(folder)
+        const sweep = setInterval(() => { sweepPictures(folder) }, PICTURE_SWEEP_MS)
+        shutdown.signal.addEventListener('abort', () => { clearInterval(sweep) }, { once: true })
+      }
 
       const startLoops = () => {
         if (served) return
@@ -235,8 +246,8 @@ export function reporter({ call, fails, homeName, machine, home, files, folder, 
             continue
           }
           const handled = handle(ask)
-          // Taking up a session that was opened here may take half a minute: what is said to the others does not wait for it. The words themselves stand in line at once.
-          if (ask.text === undefined || acp?.list().some(row => row.id === ask.session) !== true) await handled
+          // What is said to one session does not hold up what is said to another: a picture may be minutes on its way. `say` keeps the order within each.
+          if (ask.text === undefined) await handled
         }
       }
 

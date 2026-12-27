@@ -46,6 +46,10 @@ describe('a saying from the page stands under its number', () => {
     const s = at(); let place = 0; s.page('r-1', 'go', () => { place = s.came('go') }); expect(s.waits(place)).toEqual(['r-1']); s.came('look')
     let row = 0; s.page('r-2', 'on', () => { row = s.next('go'); s.next('look'); s.way.follow(); place = s.came('on') }); expect(s.told).toEqual({ 'r-1': row }); expect(s.waits(place)).toEqual(['r-2'])
   })
+  it('also when hooks hold its row back and more is said meanwhile, and when it waits in the line for minutes', () => {
+    const s = at(); let row = 0, place = 0; s.page('r-1', 'go'); s.page('r-2', 'on', () => { row = s.typed('go'); s.way.follow(); place = s.came('on') }); expect(s.waits(place)).toEqual(['r-2'])
+    const late = s.next('on', { timestamp: new Date(Date.now() + 300_000).toISOString() }); s.way.follow(); expect(s.told).toEqual({ 'r-1': row, 'r-2': late })
+  })
   it('in Antigravity\'s CLI, whose log says nothing of what waits', () => { const s = at('antigravity'); s.page('r-1', 'go'); s.agy('and'); s.way.follow(); expect(s.told).toEqual({}); s.page('r-2', 'on'); const row = s.agy('on'); s.way.follow(); expect(s.told).toEqual({ 'r-2': row }) })
   it('in a session that this program holds: its line has entries without words, before it too, and of a window that is gone', () => {
     const s = at(), rows: number[] = []; s.came('go'); s.page('r-1', 'go', () => { s.came(); rows.push(s.held('go')) }, { held: true }); expect(s.told).toEqual({ 'r-1': rows[0] })
@@ -61,6 +65,15 @@ describe('and under none, on no row and nowhere in the line, where nobody can te
   /** What is told in the end: nothing, or that it is not known any more. */
   const none = (s: ReturnType<typeof at>): void => { s.way.follow(); expect(Object.values(s.told).filter(place => place !== undefined)).toEqual([]) }
 
+  it('while a window is opened in which others speak, before what this program handed over is answered for', () => {
+    // The same words by hand: their entry is not that of what was handed over, which has none with its words.
+    const s = at(), mine = s.way.expect('r-1', 'look', s.size(), { held: true }), same = s.came('look'); s.way.follow(); expect(s.waits(same)).toEqual([undefined]); s.held('look'); s.next('look'); none(s); s.way.answered(mine)
+    // Other words by hand still wait when the page says them too, now into the window.
+    const t = at(), first = t.way.expect('r-1', 'look', t.size(), { held: true }), theirs = t.came('go'); t.held('look'); t.way.follow(); t.way.answered(first); expect(t.told['r-1']).toBeGreaterThan(theirs)
+    let own = 0; t.page('r-2', 'go', () => { own = t.came('go') }); expect(t.waits(theirs, own)).toEqual([undefined, undefined]); t.next('go'); t.way.follow(); expect(t.told['r-2']).toBeUndefined()
+    // What was handed over failed; what comes into the line without its words after that is somebody's.
+    const u = at(), failed = u.way.expect('r-1', 'look', u.size(), { held: true }); u.way.answered(failed); u.came(); u.page('r-2', 'go', () => { u.came('go') }); u.next('go'); none(u)
+  })
   it('while the same words are on their way twice: from the page, by hand, from a timer, whichever came first', () => {
     for (const go of ['go', '<my-part> go']) for (const other of ['page', 'hand', 'timer'] as const) for (const first of [true, false]) {
       const s = at(), places: number[] = [], theirs = (): void => { if (other === 'page') s.page('r-0', go, () => { places.push(s.came(go)) }); else places.push(s.came(go)) }
@@ -69,6 +82,21 @@ describe('and under none, on no row and nowhere in the line, where nobody can te
       // Once both have their rows it goes on as before.
       const row = s.size(); s.page('r-2', go, () => { s.came(go); s.next(go) }); expect(s.told['r-2'], `${other} ${String(first)}`).toBeGreaterThan(row)
     }
+    // Both come into the line while it is typed.
+    const both = at(), entries: number[] = []; both.page('r-1', 'go', () => { for (let n = 0; n < 2; n++) { entries.push(both.came('go')); both.way.follow() } }); expect(both.waits(...entries)).toEqual([undefined, undefined]); both.next('go'); both.next('go'); none(both)
+    // What came while the first was typed is somebody else's, as that never went in: it waits before the second, and its row comes first, also minutes later.
+    for (const never of ['withdrawn', 'unseen']) for (const row of ['amid', 'next'] as const) {
+      const t = at(), mine = t.way.expect('r-0', 'go', t.size()), theirs = t.came('go'); t.way.follow(); if (never === 'withdrawn') t.way.withdraw(mine); else t.way.typed(mine, false)
+      let own = 0; t.page('r-1', 'go', () => { own = t.came('go') }); expect(t.waits(theirs, own), never).toEqual([undefined, undefined]); t[row]('go'); t.way.follow(); expect(t.told['r-1'], never).toBeUndefined()
+    }
+    // Somebody says the same by hand in the same second, and stands there first; its own entry comes late, while the same is typed once more and never goes in.
+    for (const never of ['withdrawn', 'unseen']) for (const harness of ['claude-code', 'antigravity']) {
+      const t = at(harness), late = (): number => harness === 'claude-code' ? t.came('go') : t.agy('go'); t.page('r-1', 'go', () => { if (harness === 'claude-code') t.typed('go'); else t.agy('go') }); expect(t.told['r-1'], harness).toBe(0)
+      const mine = t.way.expect('r-2', 'go', t.size()); late(); t.way.follow(); if (never === 'withdrawn') t.way.withdraw(mine); else t.way.typed(mine, false); none(t)
+    }
+    // Pictures without words are told apart by nothing at all; an empty line in what somebody says is none.
+    const p = at('antigravity'), alone = (): number => p.log({ type: 'USER_INPUT', step_index: 1, content: '<USER_REQUEST>\n\n</USER_REQUEST>', media: [{ mime_type: 'image/png', uri: '/kept/1.png' }] })
+    p.page('r-1', '', alone); p.agy('one\n\ntwo'); p.way.follow(); expect(p.told['r-1']).toBe(0); alone(); none(p)
     // Its own row is not written yet, and the same comes into the line.
     const s = at(); s.page('r-1', 'go'); const place = s.came('go'); s.way.follow(); expect(s.waits(place)).toEqual([undefined]); s.typed('go'); s.next('go'); none(s)
     // An entry came while they were typed, and they went in at once: then it is somebody else's.

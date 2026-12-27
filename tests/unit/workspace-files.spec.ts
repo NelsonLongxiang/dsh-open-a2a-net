@@ -100,6 +100,12 @@ describe('what is told of a folder and of a file', () => {
     expect(await lookInto(folder, 'pipe')).toEqual({ folder, path: 'pipe', kind: 'other' }); for (const path of ['pages', '', 'pipe']) expect(await refused(() => openFile(folder, path)), path).toEqual([409, 'not-a-file'])
   })
 
+  it('takes no pipe that got the number of the file it looked at', async () => {
+    const { folder } = laid(), path = 'note.txt'; writeFileSync(join(folder, path), 'mine')
+    const seen = vi.mocked(fs.fstatSync), real = seen.getMockImplementation()!; seen.mockImplementationOnce(((fd: number) => Object.assign(real(fd) as fs.Stats, { isFile: () => false })) as never)
+    expect(await refused(() => openFile(folder, path))).toEqual([404, 'not-found']); expect(() => fs.fstatSync(vi.mocked(fs.openSync).mock.results.at(-1)!.value as number)).toThrow('EBADF')
+  })
+
   it('does not take what was put in the place of the one it looked at', async () => {
     const { folder, beside } = laid(), swap = join(folder, 'swap'), path = 'swap/other.txt', away = (): void => { fs.rmSync(swap, { recursive: true }); symlinkSync(beside, swap) }, again = (): void => { fs.rmSync(swap, { recursive: true, force: true }); mkdirSync(swap); writeFileSync(join(folder, path), 'mine') }
     again(); const { fd, ...about } = openFile(folder, path); fs.closeSync(fd); expect(about).toEqual({ path, name: 'other.txt', bytes: 4, mtimeMs: expect.any(Number), type: 'text/plain; charset=utf-8' })

@@ -6,7 +6,7 @@
 import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { gzipSync } from 'node:zlib'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
@@ -114,7 +114,9 @@ it('what a machine sends may come packed: whole, or it is refused as any other t
 describe('the program itself', () => {
   /** It runs at a made-up desk and reports to a real host. */
   async function runs(...more: string[]) {
-    const b = await between(), desk = deskWith(), cli = join(desk.home, 'cli'); mkdirSync(cli); writeFileSync(join(cli, 'owner-delegates.json'), JSON.stringify({ homes: { [b.node.baseUrl]: { token: b.reports, id: 'd-1', name: 'fixture' } } }))
+    const b = await between(), desk = deskWith(), cli = join(desk.home, 'cli'), agy = join(desk.home, '.gemini', 'antigravity-cli'), logs = join(agy, 'brain', 'two', '.system_generated', 'logs'); mkdirSync(cli)
+    // Antigravity's CLI is open at that desk too.
+    mkdirSync(logs, { recursive: true }); writeFileSync(join(logs, 'transcript_full.jsonl'), ''); writeFileSync(join(agy, 'presence', 'two.lock'), ''); writeFileSync(join(cli, 'owner-delegates.json'), JSON.stringify({ homes: { [b.node.baseUrl]: { token: b.reports, id: 'd-1', name: 'fixture' } } }))
     const allow = (allowed: boolean): void => { writeFileSync(join(cli, 'browsers.json'), JSON.stringify({ [MARK]: { name: BROWSER.name, allowed, at: Date.now() } })) }; let printed = ''; allow(true)
     const program = spawn(process.execPath, [join(process.cwd(), 'cli', 'a2a.mjs'), 'user', 'report', '--interval', '10', '--home', b.node.baseUrl, ...more], { env: { PATH: desk.path, HOME: desk.home, A2A_CLI_HOME: cli } }), ended = once(program, 'close')
     for (const stream of [program.stdout, program.stderr]) stream.on('data', chunk => { printed += String(chunk) })
@@ -124,7 +126,7 @@ describe('the program itself', () => {
   }
 
   it('types what the owner says into the window, once, and tells what became of it; whether it does is on the list', async () => {
-    const { b, desk, cli, row, printed } = await runs('--say'); expect(await row('say')).toMatchObject({ can: ['read', 'say'] })
+    const { b, desk, cli, row, printed } = await runs('--say'); expect(await row('say')).toMatchObject({ can: ['read', 'say', 'image'] })
     const say = (more: object = {}): Promise<Record<string, any>> => b.say({ id: 'claude-code:one', ...more })
     expect([await say(), await say()]).toMatchObject([{ status: 200, delivered: 'steered' }, { status: 200, delivered: 'steered', replayed: true }]); expect(desk.typed()).toEqual(['\u001b[200~go on\u001b[201~\n\u001b[200~with the secret list\u001b[201~\r'])
     // On the page they are the owner's, though the log has them like what is typed there.
@@ -132,7 +134,13 @@ describe('the program itself', () => {
     expect(await say({ request_id: 'r-2', text: '/clear' })).toMatchObject({ status: 422, code: 'command' }); expect(await say({ request_id: 'r-3', browser: { ...BROWSER, id: 'z'.repeat(40) } })).toMatchObject({ status: 409, code: 'browser-asks', confirm: expect.stringMatching(/^[A-Z]{4}$/) })
     // What waits there while it works has its number too, and what somebody typed by hand has none.
     desk.session({ status: 'busy' }); desk.set({ takes: 'log' }); desk.log({ type: 'queue-operation', operation: 'enqueue', content: 'by hand', timestamp: new Date().toISOString() }); expect(await say({ request_id: 'r-4', text: 'and on' })).toMatchObject({ delivered: 'queued' })
-    expect((await b.call('GET', 'user/session?id=claude-code:one&format=events&limit=10')).queued).toEqual([{ text: 'by hand', at: expect.any(Number) }, { text: 'and on', at: expect.any(Number), request_id: 'r-4' }])
+    const page = (id = 'claude-code:one'): Promise<Record<string, any>> => b.call('GET', `user/session?id=${id}&format=events&limit=10`)
+    for (const status of ['busy', 'waiting']) { desk.session({ status }); expect((await page()).queued).toEqual([{ text: 'by hand', at: expect.any(Number) }, { text: 'and on', at: expect.any(Number), request_id: 'r-4' }]) }
+    // At rest nothing waits, whatever the log says. Antigravity's CLI writes down what waits only when it takes it up: nothing is said of it.
+    desk.session(); expect(await page()).toMatchObject({ now: { state: 'idle' }, queued: [] }); const other = await page('antigravity:two'); expect(other).toMatchObject({ now: { state: 'idle' } }); expect(other).not.toHaveProperty('queued')
+    // When it is taken up its row is looked for with the next report, also while nobody has the page open.
+    const takes = (content: string): number => { const at = statSync(desk.record).size; desk.log({ type: 'user', message: { content }, promptSource: 'queued', timestamp: new Date().toISOString() }); return at }, notes = (): Array<{ request_id: string; place?: number }> => readFileSync(join(cli, 'said.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line) as { request_id: string })
+    takes('by hand'); const place = takes('and on'); await vi.waitFor(() => { expect(notes().filter(note => note.request_id === 'r-4').at(-1)).toMatchObject({ place }) }, { timeout: 15_000, interval: 200 })
     expect(desk.typed()).toHaveLength(2); expect(printed()).toMatch(/ and types what the owner says\n/); expect(printed() + readFileSync(join(cli, 'said.jsonl'), 'utf8')).not.toMatch(/secret|kkkk|zzzz/)
   }, 40_000)
 

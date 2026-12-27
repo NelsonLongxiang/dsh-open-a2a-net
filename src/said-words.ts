@@ -21,6 +21,8 @@ export interface Saying {
   readonly held?: boolean
   /** Where its entry in the line begins in the log. */
   place?: number
+  /** When what was taken for it was written, its entry or its row. */
+  at?: number
   /** Of one from the page: its row, or its entry in the line, may come until then. That is open while it is typed or its session has not answered, and where the log does not say what waits. */
   until?: number
 }
@@ -74,14 +76,17 @@ export class SaidWords {
   /** The typing is over, and the log has been followed. What nobody saw arrive may still come. */
   typed(mine: Saying, arrived: boolean): void {
     if (waitsOf[this.harness] !== undefined) mine.until = Date.now() + LATE_MS
-    if (!arrived) this.doubt(mine)
+    if (!arrived) this.lost(mine)
   }
 
   /** Its session has answered for what was handed over, and the log has been followed: its row stands there, or never will. */
   answered(mine: Saying): void { mine.until = 0 }
 
-  /** Nothing was typed. */
-  withdraw(mine: Saying): void { this.doubt(mine); this.under = this.under?.filter(one => one !== mine) }
+  /** Nothing was typed. An entry that was taken for it still waits. */
+  withdraw(mine: Saying): void { this.lost(mine); if (mine.place === undefined) this.under = this.under?.filter(one => one !== mine) }
+
+  /** What was taken for this one is somebody else's then, or of one before it. */
+  private lost(mine: Saying): void { this.doubt(mine); if (mine.at !== undefined) this.others(mine.text, mine.at) }
 
   /** The number of what waits at this place, or did until a moment ago. */
   numberAt(place: number): string | undefined { return [...this.told, ...this.under ?? []].find(one => one.place === place)?.request }
@@ -120,7 +125,7 @@ export class SaidWords {
     if (came === true) {
       if (words === undefined && under.some(one => one.held === true && one.until === Infinity)) return
       const mine = under.find(one => one.held !== true && one.place === undefined && one.text === words && one.until === Infinity)
-      if (mine !== undefined) { mine.place = place; return }
+      if (mine !== undefined) { mine.place = place; mine.at = at; return }
       this.comes({ text: words, place })
     } else {
       // What waited has an entry; what did not has none. Where a row does not say which, it may be either.
@@ -132,10 +137,15 @@ export class SaidWords {
       // Where a row does not say whether it waited, this may be somebody else's, and the entry too.
       if (one?.place !== undefined && person === true && waited === undefined) { this.doubt(one); return }
       if (one !== undefined) under.splice(under.indexOf(one), 1)
-      if (one?.request !== undefined) { this.told.push(one); this.found(one.request, place); return }
+      if (one?.request !== undefined) { one.at = at; this.told.push(one); this.found(one.request, place); return }
       if (person !== true) return
     }
-    // Nobody can tell whose it is. It may be what was typed a moment ago, at times with others in one: then the row that was told for that is somebody else's.
-    for (const one of this.told) if ((words === undefined || `\n${words}\n`.includes(`\n${String(one.text)}\n`)) && !(at > one.until!)) this.doubt(one)
+    this.others(words, at)
+  }
+
+  /** Nobody can tell whose these are. They may be what was typed a moment ago, at times with others in one: then the row that was told for that is somebody else's. */
+  private others(words: string | undefined, at: number): void {
+    // A picture alone has no words, and an empty line between others is not it.
+    for (const one of this.told) if ((words === undefined || words === one.text || (one.text !== '' && `\n${words}\n`.includes(`\n${String(one.text)}\n`))) && !(at > one.until!)) this.doubt(one)
   }
 }

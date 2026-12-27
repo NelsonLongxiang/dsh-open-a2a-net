@@ -6,8 +6,8 @@
 import { createHash } from 'node:crypto'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { once } from 'node:events'
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs'
-import { createServer, type Server } from 'node:http'
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { createServer, type Server, type ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { gunzipSync } from 'node:zlib'
@@ -49,6 +49,7 @@ interface ReportRecord {
   body: {
     machine: { id: string; name: string }
     home: string
+    images?: boolean
     sessions: Array<Record<string, any>>
     opens?: string[]
     folders?: string[]
@@ -64,6 +65,11 @@ interface MockHost {
   setDown(down: boolean): void
   setReportDelay(ms: number): void
   setFailNextReport(fail: boolean): void
+  /** What comes of each fetch of a picture, one after the other, by its number; without any it is gone. */
+  pictures: Map<string, Array<(res: ServerResponse) => void>>
+  /** The pictures that were asked for, and from which of their bytes on. */
+  fetched: string[]
+  froms: number[]
   /** How many wait in this line. */
   waiting(lane: 'page' | 'does' | 'say'): number
   ask(payload: Record<string, unknown>): Promise<Record<string, any>>
@@ -79,6 +85,7 @@ async function createMockHost({ older = false } = {}): Promise<MockHost> {
   const askQueues: Record<string, Array<Record<string, unknown>>> = { page: [], does: [], say: [] }
   const waiters: Record<string, Array<(ask: Record<string, unknown>) => void>> = { page: [], does: [], say: [] }
   const pendingAnswers = new Map<string, (ans: Record<string, any>) => void>()
+  const pictures: MockHost['pictures'] = new Map(), fetched: string[] = [], froms: number[] = []
   let down = false
   let reportDelay = 0
   let failNextReport = false
@@ -107,6 +114,14 @@ async function createMockHost({ older = false } = {}): Promise<MockHost> {
         }
         if (reportDelay > 0) setTimeout(finish, reportDelay)
         else finish()
+        return
+      }
+      const image = url.searchParams.get('image')
+      if (req.method === 'GET' && image !== null) {
+        fetched.push(image); froms.push(Number(url.searchParams.get('from') ?? NaN))
+        const give = pictures.get(image)?.shift()
+        if (give !== undefined) give(res)
+        else res.writeHead(404, { 'Content-Type': 'application/json' }).end(JSON.stringify({ ok: false, code: 'image-gone', error: 'gone' }))
         return
       }
       if (req.method === 'GET' && url.pathname === '/__dsh_a2a/user/sessions/asked') {
@@ -180,7 +195,7 @@ async function createMockHost({ older = false } = {}): Promise<MockHost> {
     return new Promise(resolve => { pendingAnswers.set(id, resolve) })
   }
   return {
-    baseUrl, reports, answers, events,
+    baseUrl, reports, answers, events, pictures, fetched, froms,
     setDown: d => { down = d; if (d) server.closeAllConnections() },
     setReportDelay: ms => { reportDelay = ms },
     setFailNextReport: f => { failNextReport = f },
@@ -467,6 +482,37 @@ describe('a2a-net user report --interval --open', () => {
     await proc.closed
   })
 
+  it('hands the pictures that came with the words to a session that was opened here, fetched anew where the line broke, and never the words without them', async () => {
+    const host = await createMockHost(), sb = makeSandbox(), projects = join(sb.home, '.claude', 'projects', '-work')
+    sb.installFakeAgy(['--id', 'agy-1']); sb.installFakeClaude(['--id', 'cc-1', '--claude-log-dir', projects]); sb.writeDelegate(host.baseUrl)
+    const proc = sb.spawnReport(host.baseUrl, ['--open', sb.work]); await waitFor(() => host.reports.length >= 1)
+    expect(host.reports[0]!.body).toMatchObject({ images: true })
+    const picture = (words: string, size = 200_000) => { const data = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(size, words)]), sha256 = createHash('sha256').update(data).digest('hex'); return { data, meta: { image: sha256.slice(0, 32), type: 'image/png', bytes: data.length, sha256 } } }
+    const whole = (data: Buffer) => (res: ServerResponse): void => { res.writeHead(200, { 'Content-Type': 'image/png', 'Content-Length': data.length }).end(data) }
+    const broken = (data: Buffer) => (res: ServerResponse): void => { res.writeHead(200, { 'Content-Type': 'image/png', 'Content-Length': data.length }); res.write(data.subarray(0, data.length >> 1), () => { res.destroy() }) }
+    /** More and more of it, forty times a MiB at most: whether all of that was taken. */
+    const all: boolean[] = [], endless = (res: ServerResponse): void => { let n = 0; res.writeHead(200, { 'Content-Type': 'image/png' }); const more = (): void => { while (n < 40) if (!res.write(Buffer.alloc(1024 * 1024, n++))) return; res.end() }; res.on('drain', more).once('close', () => { all.push(res.writableFinished) }); more() }
+    const heard = (): unknown[] => readLog(sb.logFile).flatMap(({ event, msg }) => event === 'recv' && (msg as { method?: string }).method === 'session/prompt' ? [(msg as { params: { prompt: unknown } }).params.prompt] : [])
+    for (const harness of ['antigravity', 'claude-code']) {
+      const { id } = (await host.ask({ does: { do: 'open', harness, folder: sb.work, asksFirst: true } })).did as { id: string }, one = picture(`${harness} one`, 600_000), two = picture(`${harness} two`), before = heard().length
+      const piece = 512 * 1024, rest = one.data.subarray(piece); host.pictures.set(one.meta.image, [whole(one.data.subarray(0, piece)), broken(rest), broken(rest), whole(rest)]); host.pictures.set(two.meta.image, [whole(two.data)])
+      expect((await host.ask({ session: id, text: 'look', request_id: `${harness}-1`, images: [one.meta, two.meta] })).said).toEqual({ delivered: 'steered' })
+      const blocks = [one, two].map(({ data }) => ({ type: 'image', mimeType: 'image/png', data: data.toString('base64') })); await waitFor(() => heard().length === before + 1); expect(heard().at(-1)).toEqual([{ type: 'text', text: 'look' }, ...blocks])
+      expect(host.fetched.splice(0)).toEqual([...Array(4).fill(one.meta.image) as string[], two.meta.image]); expect(host.froms.splice(0)).toEqual([0, piece, piece, piece, 0])
+      // One that is not there any more, and one that never comes whole: nothing is said, and nothing of it is kept.
+      const lost = picture(`${harness} lost`); host.pictures.set(lost.meta.image, [broken(lost.data), endless, whole(two.data)])
+      expect((await host.ask({ session: id, text: 'and this', images: [picture('gone').meta] })).said).toEqual({ code: 'image-gone', images: [picture('gone').meta.image] })
+      expect((await host.ask({ session: id, text: 'and this', images: [lost.meta] })).said).toEqual({ code: 'image-lost' })
+      expect(host.fetched.splice(0)).toHaveLength(4); expect(host.froms.splice(0)).toEqual([0, 0, 0, 0]); expect(heard()).toHaveLength(before + 1)
+      const page = async () => (await host.ask({ session: id, limit: 10, chars: 500 })).page as { events: Array<{ type: string; data: { content: unknown; source?: object } }> }
+      await waitFor(() => readLog(sb.logFile).filter(({ event, text }) => event === 'turn-done' && text === 'look').length === before + 1)
+      const read = await page(), said = read.events.filter(({ type }) => type === 'user/message')
+      expect(said.map(({ data }) => data)).toEqual([{ content: [{ type: 'text', text: 'look' }, { type: 'image' }, { type: 'image' }], source: { kind: 'user', speaker: expect.any(Object), request_id: `${harness}-1` } }]); expect(JSON.stringify(read)).not.toContain('/kept/by/')
+    }
+    expect(all).toEqual([false, false]); const kept = readdirSync(join(sb.cliHome, 'pictures')); expect(kept).toHaveLength(4); expect(kept.every(name => (statSync(join(sb.cliHome, 'pictures', name)).mode & 0o777) === 0o600)).toBe(true)
+    proc.child.kill('SIGTERM'); await proc.closed
+  }, 30_000)
+
   it('dispatches asks concurrently without blocking the next ask, and reads held session pages via logOf', async () => {
     const host = await createMockHost()
     const sb = makeSandbox()
@@ -492,7 +538,8 @@ describe('a2a-net user report --interval --open', () => {
 
     const [ansRes, pageAns] = await Promise.all([pAns, pPage])
     expect(ansRes.did).toEqual({ ok: false, code: 'gone' })
-    expect(pageAns.page?.events?.length).toBeGreaterThanOrEqual(2)
+    // The same words twice, one after the other: the first were over when their turn was.
+    expect(pageAns.page?.events?.flatMap((event: any) => event.type === 'user/message' ? [event.data.source?.request_id] : [])).toEqual(['r-1', 'r-2'])
     expect(['working', 'idle']).toContain(pageAns.page?.now?.state)
     expect(JSON.stringify(pageAns.page)).toContain('reply:hello-log')
     expect((pageAns.page.events as { data: { source?: Record<string, unknown> } }[]).flatMap(({ data }) => data.source?.request_id ?? [])).toEqual(['r-1', 'r-2'])

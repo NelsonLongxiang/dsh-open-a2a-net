@@ -99,7 +99,8 @@ export function openFile(folder: string, path: string, here?: Here): OpenFile {
   // Another one may have been put in its place meanwhile, or a link in the place of its folder; a pipe would hold the whole host up.
   // On Windows some versions of Node know no volume (0) of what is looked at by its path.
   const fd = openSync(real, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0)), now = fstatSync(fd)
-  if (now.ino !== stat.ino || (now.dev !== stat.dev && stat.dev !== 0)) { closeSync(fd); throw new FileRefusal(404, 'not-found', 'it was just replaced by another') }
+  // The number of a file that is gone may be given out again at once, to a pipe as well.
+  if (!now.isFile() || now.ino !== stat.ino || (now.dev !== stat.dev && stat.dev !== 0)) { closeSync(fd); throw new FileRefusal(404, 'not-found', 'it was just replaced by another') }
   return { fd, path: way, name: basename(real), bytes: now.size, mtimeMs: now.mtimeMs, type: typeOf(real) }
 }
 

@@ -168,7 +168,7 @@ async function emitBadLines(dupId) {
 
 async function handlePrompt(reqId, params) {
   const sid = params?.sessionId
-  const text = params?.prompt?.[0]?.text ?? ''
+  const text = params?.prompt?.[0]?.text ?? '', pictures = (params?.prompt ?? []).filter(part => part.type === 'image')
   if (longError || text.includes('[[long-error]]')) { fail(reqId, -32603, 'E'.repeat(1000)); return }
   if (failPrompt !== undefined) { fail(reqId, failPrompt, 'Authentication required'); return }
   const failMatch = text.match(/\[\[fail:(-?\d+)\]\]/)
@@ -320,14 +320,17 @@ async function handlePrompt(reqId, params) {
       mkdirSync(logDir, { recursive: true })
       const tpath = join(logDir, 'transcript_full.jsonl')
       const nowIso = new Date().toISOString()
-      appendFileSync(tpath, JSON.stringify({ step_index: 0, type: 'USER_INPUT', status: 'DONE', created_at: nowIso, content: text }) + '\n')
+      appendFileSync(tpath, JSON.stringify({ step_index: 0, type: 'USER_INPUT', status: 'DONE', created_at: nowIso, content: text, ...(pictures.length === 0 ? {} : { media: pictures.map(({ mimeType }, n) => ({ mime_type: mimeType, uri: `/kept/by/agy/${n}` })) }) }) + '\n')
       appendFileSync(tpath, JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: nowIso, content: `reply:${text}` }) + '\n')
     }
     if (claudeLogDir && sid && !cancelled) {
       mkdirSync(claudeLogDir, { recursive: true })
       const cpath = join(claudeLogDir, `${sid}.jsonl`)
       const nowIso = new Date().toISOString()
-      appendFileSync(cpath, JSON.stringify({ type: 'user', timestamp: nowIso, message: { role: 'user', content: text } }) + '\n')
+      const said = pictures.length === 0 ? text : [...(text === '' ? [] : [{ type: 'text', text }]), ...pictures.map(({ mimeType, data }) => ({ type: 'image', source: { type: 'base64', media_type: mimeType, data } }))]
+      appendFileSync(cpath, JSON.stringify({ type: 'user', timestamp: nowIso, message: { role: 'user', content: said } }) + '\n')
+      // Real Claude Code tells its model in a row of its own where it put them.
+      if (pictures.length > 0) appendFileSync(cpath, JSON.stringify({ type: 'user', isMeta: true, timestamp: nowIso, message: { role: 'user', content: pictures.map((_, n) => ({ type: 'text', text: `[Image: source: /kept/by/claude/${n}]` })) } }) + '\n')
       appendFileSync(cpath, JSON.stringify({ type: 'assistant', timestamp: nowIso, message: { role: 'assistant', content: [{ type: 'text', text: `reply:${text}` }] } }) + '\n')
     }
     // Real agy and real claude-agent-acp never emit new agent_message_chunk frames after session/cancel.

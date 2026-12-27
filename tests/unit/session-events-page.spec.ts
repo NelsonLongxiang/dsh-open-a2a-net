@@ -520,6 +520,14 @@ describe('a page that another machine brings', () => {
     }
   })
 
+  it('shows a picture that came with the words, and not where its program keeps it', () => {
+    const claude = [row('user', [text('look'), { type: 'image', source: { type: 'base64', data: 'QUJD' } }], { origin: { kind: 'human' } }), row('user', [text('[Image: source: /kept/1.png]'), text('[Image: source: /kept/2.png]')], { isMeta: true }), row('user', '[Image: source: is what it says', { origin: { kind: 'human' } })]
+    const agy = [{ step_index: 0, type: 'USER_INPUT', created_at: at, content: '<USER_REQUEST>\nlook\n</USER_REQUEST>\n<ADDITIONAL>', media: [{ mime_type: 'image/png', uri: '/kept/1.png' }] }, { step_index: 1, type: 'USER_INPUT', created_at: at, content: '<USER_REQUEST>\n\n</USER_REQUEST>', media: [{ mime_type: 'image/png', uri: '/kept/2.png' }] }]
+    const shown = (page: EventsPage): unknown[] => page.events.map(({ data }) => data.content), image = { type: 'image' }
+    expect(shown(claudeCodeEventsPage(file('c.jsonl', jsonl(claude)), ALL))).toEqual([[text('look'), image], [text('[Image: source: is what it says')]])
+    expect(shown(antigravityEventsPage(file('a.jsonl', jsonl(agy)), ALL))).toEqual([[text('look'), image], [image]])
+  })
+
   it('says how its session stands in the fields there are for it; one of another form is left out and takes nothing else with it', () => {
     const todos = [{ content: 'the left', status: 'pending' }], now = { state: 'working', why: 'error', since: 5, activeAt: 6, model: 'm', effort: 'high', context: { used: 0, window: 2 }, todos }
     expect(brought({ events: [], now })).toStrictEqual({ events: [], now })

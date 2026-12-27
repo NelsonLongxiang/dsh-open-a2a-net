@@ -3,15 +3,26 @@
  * `claude-code:<id>`). The report program there types them into that window, and to the session they are its user's own. So they come
  * from the owner alone, and each browser they come from has to be let in once at the machine itself. What may go into a window, and
  * when, is the machine's to say (`cli/say.mjs`).
+ *
+ * Words with pictures may take minutes over a slow line. Then no request is kept waiting that long: each is told after a while how much
+ * has gone out (409 `image-sending`), and the next one with the same `request_id` goes on with the same delivery.
  * @module @nelsonlongxiang/dsh-open-a2a-net/machine-say
  */
 import { createHash } from 'node:crypto'
 import type { SessionElsewhere } from './machine-reports.ts'
+import { validateImagesField, type ImageGrant, type SessionImages } from './session-images.ts'
 import { readSpeaker } from './superagent/host/owner-delegate-scope.ts'
 import { speakerRefusal, validateOwnerPromptFields, type OwnerPromptInput } from './user-sessions.ts'
 
 /** How long the machine has: it looks at the window, types, and sees whether the session took it. */
 const TYPES_MS = 15_000
+/** How long one request waits for words with pictures before it is told how far they are. */
+export const IMAGE_WAIT_MS = 25_000
+/** How long the pictures have to get there, all requests for them together. */
+export const IMAGE_FLIGHT_MS = 5 * 60_000
+/** How long it is known here that they went in (the machine knows it for longer), and how long a failure waits for the next request when none was there to hear of it. */
+const WENT_MS = 10 * 60_000, UNTOLD_MS = 60_000
+
 /** Why nothing went into the window, as the machine says it. */
 const WHY: Readonly<Record<string, string>> = {
   off: 'typing into windows is not switched on at that machine (a2a-net user report --say)',
@@ -42,6 +53,8 @@ export const NOT_SAID: Readonly<Record<string, readonly [status: number, error: 
   model: [409, 'that model or effort is not available for this harness on that machine'],
   option: [400, 'that option is not among the choices for this ask'],
   gone: [409, 'this ask is no longer open; it may have been answered or ended'],
+  'image-gone': [409, 'one or more images are no longer on this host'],
+  'image-lost': [502, 'the images could not be delivered to that machine; nothing was typed'],
   failed: [502, 'the operation failed on that machine'],
 }
 
@@ -56,6 +69,32 @@ export function browserIn(value: unknown): BrowserMark | undefined {
   return { mark: createHash('sha256').update(id).digest('hex'), name: name.trim() }
 }
 
+type Answer = { readonly status: number; readonly response: Record<string, unknown> }
+
+type Went = 'steered' | 'queued'
+
+/** Words with pictures on their way to a machine: which they are, how far they have come, and how many requests wait for them just now. */
+interface Flight {
+  readonly key: string
+  readonly grant: ImageGrant
+  readonly answer: Promise<Answer>
+  waits: number
+  over?: { readonly at: number; readonly answer: Answer; readonly went: Went | undefined }
+}
+
+/** Those that are on their way and, for a while, what came of them, by their request's number: whoever asks again under it goes on with the same delivery. */
+export class SayFlights {
+  private readonly items = new Map<string, Flight>()
+
+  get(id: string): Flight | undefined {
+    for (const [key, { over }] of this.items) if (over !== undefined && Date.now() - over.at >= (over.went === undefined ? UNTOLD_MS : WENT_MS)) this.items.delete(key)
+    return this.items.get(id)
+  }
+
+  set(id: string, flight: Flight): void { this.items.set(id, flight) }
+  delete(id: string): void { this.items.delete(id) }
+}
+
 export interface WindowDeps {
   row(id: string): SessionElsewhere | undefined
   /** Whether its machine waits to be given words. */
@@ -64,39 +103,84 @@ export interface WindowDeps {
   ask(reporter: string, id: string, words: object, ms: number): Promise<object | undefined>
   /** Leave a line in the audit; false when that cannot be done. */
   commit(fields: Readonly<Record<string, unknown>>): boolean
+  /** The pictures kept here, and those on their way. */
+  readonly images?: SessionImages
+  readonly flights?: SayFlights
 }
-type Answer = { readonly status: number; readonly response: Record<string, unknown> }
+
+const refuse = (status: number, code: string, error: string, more: object = {}): Answer => ({ status, response: { ok: false, code, error, ...more } })
+
+/** What came of it, or after a while how far it is. */
+async function waitFor(flight: Flight): Promise<Answer> {
+  let timer: NodeJS.Timeout | undefined
+  flight.waits++
+  try {
+    return await Promise.race([flight.answer, new Promise<Answer>(go => {
+      timer = setTimeout(() => { go(refuse(409, 'image-sending', 'the images are on their way to that machine', flight.grant.progress())) }, IMAGE_WAIT_MS)
+    })])
+  } finally { clearTimeout(timer); flight.waits-- }
+}
 
 /** Check the owner's words for a window, write them down, and have the machine type them. */
-export async function sayInWindow(d: WindowDeps, input: OwnerPromptInput & { readonly id: string; readonly browser: unknown; readonly requestId: string | undefined }): Promise<Answer> {
-  const refuse = (status: number, code: string, error: string, more: object = {}): Answer => ({ status, response: { ok: false, code, error, ...more } })
+export async function sayInWindow(d: WindowDeps, input: OwnerPromptInput & { readonly id: string; readonly browser: unknown; readonly requestId: string | undefined; readonly images?: unknown }): Promise<Answer> {
   const speaker = readSpeaker(input.speaker), notTheirs = speakerRefusal(speaker, input)
   if (notTheirs !== undefined) return refuse(notTheirs.status, notTheirs.code, notTheirs.error)
   if (speaker?.kind !== 'owner') return refuse(403, 'owner-voice-required', 'only the owner\'s own words go into a window; nothing was typed')
   if (speaker.via !== undefined) return refuse(403, 'owner-deputy-not-open', 'a deputy cannot speak into a window on another machine yet; nothing was typed')
-  const words = validateOwnerPromptFields(input), browser = browserIn(input.browser), { id, requestId } = input
+  const pictures = validateImagesField(input.images)
+  if (!pictures.ok) return refuse(400, 'images', pictures.error, { why: pictures.why })
+  const words = validateOwnerPromptFields(input, { allowEmptyText: pictures.ids !== undefined }), browser = browserIn(input.browser), { id, requestId } = input
   if (!words.ok) return refuse(words.status, words.code, words.error)
   if (requestId === undefined) return refuse(400, 'request-id', 'words for a window need a request_id: under one number they are typed once')
   if (browser === undefined) return refuse(400, 'browser', 'browser must be { id, name }: 32 to 64 letters, digits, - or _, and at most 80 characters on one line')
+  // What is on its way, or went in, is told whatever became of the session since.
+  const key = createHash('sha256').update(JSON.stringify([id, words.text, pictures.ids])).digest('hex'), under = d.flights?.get(requestId)
+  if (under !== undefined) {
+    if (under.key !== key) return refuse(409, 'request-id-conflict', NOT_SAID['request-id-conflict']![1])
+    if (under.over === undefined) return await waitFor(under)
+    if (under.over.went !== undefined) return { status: 200, response: { ok: true, id, delivered: under.over.went, request_id: requestId, replayed: true } }
+    // It failed when no request was there to hear of it: this one is told, and the next begins anew.
+    d.flights?.delete(requestId)
+    return under.over.answer
+  }
   const row = d.row(id), silent = (error: string): Answer => refuse(504, 'machine-silent', error, { next: 'send the same again with the same request_id: what was typed already is not typed twice' })
   if (row === undefined) return refuse(404, 'unknown-session', 'no machine tells of this session here')
+  // Words are never typed without the pictures they came with.
+  if (pictures.ids !== undefined && (row.images !== true || d.images === undefined || d.flights === undefined)) return refuse(409, 'no-images', `${row.machine.name} does not take images: the a2a-net there is older`)
   if (row.mute !== undefined) return refuse(409, 'window', WHY[row.mute] ?? WHY.window!, { why: row.mute })
   if (row.say !== true || !d.hears(row.reporter)) return silent(`${row.machine.name} cannot be reached now; nothing was typed`)
+  const held = pictures.ids === undefined ? undefined : d.images?.pin(pictures.ids)
+  if (held?.ok === false) return refuse(409, 'image-gone', 'one or more images are no longer on this host', { images: held.missing })
   const line = {
     action: 'prompt-window', target: id, chars: words.chars, bytes: Buffer.byteLength(words.text, 'utf8'), sha256: words.digest, speaker,
     browser: { name: browser.name, mark: browser.mark.slice(0, 8) }, request_id: requestId,
+    ...(held === undefined ? {} : { images: held.items.map(({ image, bytes, sha256 }) => ({ image, bytes, sha256 })), imageCount: held.items.length, imageBytes: held.items.reduce((sum, { bytes }) => sum + bytes, 0) }),
   }
-  if (!d.commit({ ...line, phase: 'accepted', outcome: 'handed-over' })) return refuse(503, 'audit', '审计记录写不进去，未执行操作。')
-  const said = ((await d.ask(row.reporter, id, { text: words.text, request_id: requestId, browser, speaker }, TYPES_MS)) as { readonly said?: unknown } | undefined)?.said
-  const { delivered, replayed, code, why, confirm } = (said ?? {}) as Readonly<Record<string, unknown>>
-  if (delivered === 'steered' || delivered === 'queued') {
-    d.commit({ ...line, phase: 'delivered', outcome: delivered, ...(replayed === true ? { replayed } : {}) })
-    return { status: 200, response: { ok: true, id, delivered, request_id: requestId, ...(replayed === true ? { replayed } : {}) } }
+  if (!d.commit({ ...line, phase: 'accepted', outcome: 'handed-over' })) { held?.release(); return refuse(503, 'audit', '审计记录写不进去，未执行操作。') }
+
+  /** Has the machine type them, and writes down what came of it. */
+  const hand = async (ms: number): Promise<{ readonly answer: Answer; readonly went?: Went }> => {
+    const said = ((await d.ask(row.reporter, id, { text: words.text, request_id: requestId, browser, speaker, ...(held === undefined ? {} : { images: held.items }) }, ms).catch(() => undefined)) as { readonly said?: unknown } | undefined)?.said
+    const { delivered, replayed, code, why, confirm, images } = (said ?? {}) as Readonly<Record<string, unknown>>
+    if (delivered === 'steered' || delivered === 'queued') {
+      d.commit({ ...line, phase: 'delivered', outcome: delivered, ...(replayed === true ? { replayed } : {}) })
+      return { went: delivered, answer: { status: 200, response: { ok: true, id, delivered, request_id: requestId, ...(replayed === true ? { replayed } : {}) } } }
+    }
+    const known = typeof code === 'string' && Object.hasOwn(NOT_SAID, code) ? NOT_SAID[code] : undefined, reason = code === 'window' && typeof why === 'string' && Object.hasOwn(WHY, why) ? why : undefined
+    const answer = known !== undefined ? refuse(known[0], code as string, known[1], typeof confirm === 'string' && /^[A-Z]{4}$/.test(confirm) ? { confirm } : code === 'image-gone' ? { images: [...new Set(pictures.ids)].filter(one => Array.isArray(images) && images.includes(one)) } : {})
+      : reason !== undefined ? refuse(409, 'window', WHY[reason]!, { why: reason })
+        : silent(`${row.machine.name} did not say in time whether it typed them`)
+    d.commit({ ...line, phase: 'delivery-failed', outcome: 'delivery-failed', code: answer.response.code, ...(reason === undefined ? {} : { why: reason }) })
+    return { answer }
   }
-  const known = typeof code === 'string' && Object.hasOwn(NOT_SAID, code) ? NOT_SAID[code] : undefined, reason = code === 'window' && typeof why === 'string' && Object.hasOwn(WHY, why) ? why : undefined
-  const answer = known !== undefined ? refuse(known[0], code as string, known[1], typeof confirm === 'string' && /^[A-Z]{4}$/.test(confirm) ? { confirm } : {})
-    : reason !== undefined ? refuse(409, 'window', WHY[reason]!, { why: reason })
-      : silent(`${row.machine.name} did not say in time whether it typed them`)
-  d.commit({ ...line, phase: 'delivery-failed', outcome: 'delivery-failed', code: answer.response.code, ...(reason === undefined ? {} : { why: reason }) })
-  return answer
+  if (held === undefined) return (await hand(TYPES_MS)).answer
+  const grant = d.images!.grant(row.reporter, pictures.ids!)
+  const flight: Flight = { key, grant, waits: 0, answer: hand(IMAGE_FLIGHT_MS).then(({ answer, went }) => {
+    grant.revoke(); held.release()
+    flight.over = { at: Date.now(), answer, went }
+    if (went === undefined && flight.waits > 0) d.flights?.delete(requestId)
+    return answer
+  }) }
+  d.flights?.set(requestId, flight)
+  return await waitFor(flight)
 }

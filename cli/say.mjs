@@ -15,9 +15,11 @@
 import { execFile, execFileSync, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { platform } from 'node:os'
-import { appendFileSync, closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import { appendFileSync, closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { LATE_MS, plain, SaidWords } from '../lib/said-words.js'
+import { detectImageType } from '../lib/session-images.js'
+import { formatWindowWithPictures, savePicture, splitImageExtensions } from '../lib/session-pictures.js'
 import { readSpeaker } from '../lib/superagent/host/owner-delegate-scope.js'
 import { HARNESSES } from './report.mjs'
 
@@ -31,13 +33,22 @@ const REMEMBERED = 500
 
 export { plain }
 const pasted = text => `\u001b[200~${text}\u001b[201~`
-/** Claude Code takes a long paste for something from elsewhere, not for its user's words. Line by line, in pieces, they stand there like typed ones. */
-const inPieces = text => text.split('\n').map(line => Array.from({ length: Math.ceil([...line].length / 200) }, (_, n) => pasted([...line].slice(n * 200, n * 200 + 200).join(''))).join('')).join('\n')
+/**
+ * Claude Code takes a long paste for something from elsewhere, not for its user's words. Line by line, in pieces, they stand there like typed ones. Both programs lift a paste
+ * that is the path of a picture out of the words and attach the picture: no piece holds such a name whole.
+ */
+export const inPieces = text => text.split('\n').map(line =>
+  line === '' ? '' : splitImageExtensions(line).flatMap(part => {
+    const chars = [...part]
+    return Array.from({ length: Math.ceil(chars.length / 200) }, (_, n) => pasted(chars.slice(n * 200, n * 200 + 200).join('')))
+  }).join('')
+).join('\n')
+export const agyPasted = text => splitImageExtensions(text).map(pasted).join('')
 /** Ctrl+S in Claude Code puts aside what is half typed, and it comes back by itself. Somebody may have given the key another meaning. */
 const ASIDE = home => { try { return /"ctrl\+s"/i.test(readFileSync(join(home, '.claude', 'keybindings.json'), 'utf8')) ? '' : '\u0013' } catch { return '\u0013' } }
 const PROGRAMS = {
   'claude-code': { typed: inPieces, aside: ASIDE },
-  antigravity: { typed: pasted, aside: () => '' },
+  antigravity: { typed: agyPasted, aside: () => '' },
 }
 
 // ── What a window shows ──
@@ -143,7 +154,7 @@ function tmuxWindow({ tty, pid }, server) {
 // ── Whether the session took them ──
 
 const bare = text => String(text).replace(/\s+/g, '')
-/** What stands for the words of one saying in the notes. */
+/** What stands for the words of one saying in the notes, and for which pictures came with them. */
 const numberOf = (session, text) => createHash('sha256').update(`${session}\n${text}`).digest('hex')
 /** Who speaks when the home is of a release that does not say it: nobody else's words come here. */
 const OWNER = { kind: 'owner', id: 'owner', name: 'owner' }
@@ -200,11 +211,11 @@ export function browserGate(folder, log, opens = false) {
 /**
  * Who sends the owner's words here: into a held ACP session via `acp.say()`, or typed into a terminal/tmux window (`--say`).
  * @param home - the home folder of the harnesses.
- * @param folder - where this client keeps what is its own: `browsers.json` and `said.jsonl`.
+ * @param folder - where this client keeps what is its own: `browsers.json`, `said.jsonl`, and `pictures/`.
  * @param log - says a line to whoever looks after this program.
- * @param opts - optional `{ letIn, says, acp }` wiring shared with `reporter.mjs`.
+ * @param opts - optional `{ letIn, says, acp, fetchImage, retryMs }` wiring shared with `reporter.mjs`; `fetchImage(image, from)` brings a piece of one picture from the home.
  */
-export function sayer(home, folder, log, { letIn = browserGate(folder, log), says = true, acp } = {}) {
+export function sayer(home, folder, log, { letIn = browserGate(folder, log), says = true, acp, fetchImage = async () => undefined, retryMs = 300 } = {}) {
   const SAID = join(folder, 'said.jsonl')
   const write = row => noteSaid(folder, row)
   /** What came of the sayings so far, or will have come of one that is under way: its note, and the answer to whoever asks again. One that has no outcome was cut off while it was delivered. */
@@ -230,6 +241,46 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
   const follow = session => { try { ways.get(session)?.follow() } catch { /* it is read the next time */ } }
 
   let may = false
+  /** What is said to one session goes in one after the other, in the order it came: words after a picture that is still on its way wait for it. */
+  const lines = new Map()
+  const inLine = session => {
+    const before = lines.get(session) ?? Promise.resolve()
+    let leave
+    const mine = new Promise(go => { leave = go }), both = Promise.all([before, mine])
+    lines.set(session, both)
+    void both.then(() => { if (lines.get(session) === both) lines.delete(session) })
+    return { before, leave }
+  }
+  /** One window at a time is typed into, while a picture for another session may still be coming in. */
+  let last = Promise.resolve()
+  const alone = work => { const done = last.then(work); last = done.catch(() => undefined); return done }
+
+  const drop = files => { for (const { path } of files) try { unlinkSync(path) } catch { /* it goes with the others after a day */ } }
+  /** One picture, piece by piece: each request says how much is here, and that stays when the line breaks. Without its data when it did not come whole. */
+  const fetched = async ({ image, type, bytes, sha256 }) => {
+    const pieces = []
+    for (let here = 0, tries = 0; here < bytes;) {
+      const got = await fetchImage(image, here).catch(() => undefined)
+      if (got?.code === 'image-gone') return { code: 'image-gone', images: [image] }
+      if (got?.data?.length > 0) { pieces.push(got.data); here += got.data.length; tries = 0 } else if (++tries === 3) break; else await pause(retryMs * tries)
+    }
+    const data = Buffer.concat(pieces)
+    return detectImageType(data) === type && createHash('sha256').update(data).digest('hex') === sha256 ? { data } : { code: 'image-lost' }
+  }
+  /** Brings the pictures of one saying here; each is kept as a file once it is what the home said it is. */
+  const bring = async (session, id, images) => {
+    const here = new Map(), files = [], without = told => { drop(files); return told }
+    for (const [n, one] of images.entries()) {
+      const { image, type } = one, { data, ...lost } = here.has(image) ? { data: here.get(image) } : await fetched(one)
+      if (data === undefined) return without(lost)
+      here.set(image, data)
+      try { files.push({ path: savePicture(folder, session, id, n, type, data), type }) } catch (error) {
+        log(`a picture for ${session} could not be kept: ${error.message}`)
+        return without({ code: 'image-lost' })
+      }
+    }
+    return { files }
+  }
 
   /** Types words into the window of a session, and sees whether it took them. */
   const typeInto = async (session, text, begun) => {
@@ -286,44 +337,69 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
     return await took(5_000) ? { delivered } : { code: 'window', why: 'unsent' }
   }
 
-  /** Deliver one saying of the owner's (held ACP session or terminal window): gives what the home is to be told of it. */
-  const say = async ({ session, text: said, request_id: id, browser, speaker }) => {
-    const text = plain(String(said)), words = numberOf(session, text), earlier = outcomes.get(id)
+  /** Deliver one saying of the owner's, with its pictures, to a session that is held here or into a window: gives what the home is to be told of it. */
+  const say = async ({ session, text: said, request_id: id, browser, speaker, images = [] }) => {
+    const text = plain(String(said)), words = numberOf(session, [text, ...images.map(({ image }) => image)].join('\0')), earlier = outcomes.get(id)
     if (earlier !== undefined) return earlier.words === words ? { ...await earlier.answer, replayed: true } : { code: 'request-id-conflict' }
-    if (text === '') return { code: 'text' }
-    const currentAcp = acp?.(), held = currentAcp?.list().some(row => row.id === session) === true
-    if (!held && !says) return { code: 'window', why: 'off' }
-    if (!held && /^[/!]/.test(text)) return { code: 'command' }
-    const closed = letIn(browser)
+    if (text === '' && images.length === 0) return { code: 'text' }
+    const held = () => acp?.()?.list().some(row => row.id === session) === true
+    /** Why they cannot go to the session as it stands now. */
+    const not = () => held() ? undefined : !says ? { code: 'window', why: 'off' } : /^[/!]/.test(text) ? { code: 'command' } : undefined
+    // From a browser that has not been let in no picture is brought here either.
+    const closed = not() ?? letIn(browser)
     if (closed !== undefined) return closed
-    const line = { request_id: id, session, browser: { name: browser.name, mark: browser.mark.slice(0, 8) }, characters: [...text].length, words, speaker: readSpeaker(speaker) ?? undefined }
+    const line = {
+      request_id: id, session, browser: { name: browser.name, mark: browser.mark.slice(0, 8) }, characters: [...text].length, words, speaker: readSpeaker(speaker) ?? undefined,
+      ...(images.length === 0 ? {} : { images: images.map(({ bytes, sha256 }) => ({ bytes, sha256 })) }),
+    }
+    const { before, leave } = inLine(session)
+    let began
+    // Written down before the first key: cut off after this, it is not typed a second time.
+    const begin = row => { began = row; write({ ...row, typed: true }) }
     /** Where nothing was typed the same words may come again. */
-    const over = (row, typed, told) => {
+    const over = (row, typed, told, files) => {
       const note = { ...row, typed, ...told, place: outcomes.get(id)?.place }
-      if (typed) remember(note); else outcomes.delete(id)
+      if (typed) remember(note); else { outcomes.delete(id); drop(files) }
       write(note)
       return told
     }
-    if (held) {
-      write({ ...line, typed: true })
-      const told = currentAcp.say(session, text, { request_id: id }).then(out => ({ delivered: out === 'waits' ? 'queued' : 'steered' }), error => {
-        log(`no words for ${session}: ${error instanceof Error ? error.message : String(error)}`)
-        return { code: error?.name === 'AcpRefusal' && typeof error.code === 'string' ? error.code : 'failed' }
+    const deliver = async () => {
+      const { files = [], ...lost } = await bring(session, id, images)
+      await before
+      // The session may have gone into a window in the meantime, or come out of one.
+      const no = lost.code === undefined ? not() : lost
+      if (no !== undefined) return over(line, false, no, files)
+      if (held()) {
+        begin(line)
+        const told = acp().say(session, text, { request_id: id, images: files }).then(out => ({ delivered: out === 'waits' ? 'queued' : 'steered' }), error => {
+          log(`no words for ${session}: ${error instanceof Error ? error.message : String(error)}`)
+          return { code: error?.name === 'AcpRefusal' && typeof error.code === 'string' ? error.code : 'failed' }
+        })
+        // They stand in the session's own line now, also while it is still being taken up.
+        leave()
+        const answered = await told
+        return over(line, answered.delivered !== undefined, answered, files)
+      }
+      const all = formatWindowWithPictures(text, files.map(({ path }) => path))
+      let window, mine, way
+      const { untouched, ...told } = await alone(() => {
+        way = wayTo(session)
+        typing.add(session)
+        return typeInto(session, all, (name, size, { alone, ...how }) => { window = name; mine = way.expect(alone ? id : undefined, all, size, how); begin({ ...line, window }) })
+          .catch(error => { if (mine !== undefined) way.typed(mine, false); throw error }).finally(() => { typing.delete(session) })
       })
-      remember(line, told)
-      const answer = await told
-      return over(line, answer.delivered !== undefined, answer)
+      const typed = window !== undefined && !untouched
+      follow(session)
+      if (mine !== undefined) { if (typed) way.typed(mine, told.delivered !== undefined); else way.withdraw(mine) }
+      return over({ ...line, ...(window === undefined ? {} : { window }) }, typed, told, files)
     }
-    let window, mine
-    const way = wayTo(session)
-    typing.add(session)
-    // Written down before the first key: cut off after this, it is not typed a second time.
-    const { untouched, ...told } = await typeInto(session, text, (name, size, { alone, ...how }) => { window = name; mine = way.expect(alone ? id : undefined, text, size, how); remember(line); write({ ...line, window, typed: true }) })
-      .catch(error => { if (mine !== undefined) way.typed(mine, false); throw error }).finally(() => { typing.delete(session) })
-    const typed = window !== undefined && !untouched
-    follow(session)
-    if (mine !== undefined) { if (typed) way.typed(mine, told.delivered !== undefined); else way.withdraw(mine) }
-    return over({ ...line, ...(window === undefined ? {} : { window }) }, typed, told)
+    const answer = deliver().finally(leave)
+    remember(line, answer)
+    try { return await answer } catch (error) {
+      // Something else went wrong on the way: what was typed is not typed again, and what was not may come again.
+      if (began === undefined) outcomes.delete(id); else remember(began)
+      throw error
+    }
   }
   /** This program's own line hands a word over to its session now; what this gives back is called once that has answered. */
   const handed = (session, { text, request_id: id }) => {

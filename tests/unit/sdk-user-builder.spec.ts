@@ -37,6 +37,10 @@ describe('the scope table (#903 S1)', () => {
     expect(ownerRouteActions({ method: 'POST', url: '/__dsh_a2a/user/session/prompt' })).toEqual(['session.prompt', 'session.owner-voice', 'session.owner-deputy'])
     expect(ownerRouteActions({ method: 'GET', url: '/__dsh_a2a/user/session/prompt' })).toEqual([])
   })
+  it('lets whoever may bring words come up to what only the owner\'s own may do: pictures, answers, new sessions; each of these refuses an agent itself', () => {
+    for (const one of ['image', 'answer', 'open']) expect(ownerRouteActions({ method: 'POST', url: `/__dsh_a2a/user/session/${one}?id=x` }), one).toEqual(['session.prompt', 'session.owner-voice'])
+    expect(ownerRouteActions({ method: 'GET', url: '/__dsh_a2a/user/session/image?id=x' })).toEqual([])
+  })
   it('maps a body action to the one scope it needs, and an unknown one to none', () => {
     expect(['request', 'answer', 'review', 'withdraw'].map(builderBodyAction)).toEqual(['builder.request', 'builder.request', 'builder.review', 'builder.withdraw'])
     for (const other of ['approve', 'apply', 'toString', '', undefined, null, 1, ['review']]) expect(builderBodyAction(other), String(other)).toBeUndefined()
