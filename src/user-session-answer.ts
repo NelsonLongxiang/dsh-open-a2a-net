@@ -5,8 +5,8 @@
  */
 import type { AskedQuestion, OwnerMatter } from './machine-reports.ts'
 import type { Answered } from './owner-asks.ts'
-import { readSpeaker, type OnBehalfOf, type OwnerAction } from './superagent/host/owner-delegate-scope.ts'
-import { OWNER_PROMPT_TEXT_MAX, ownerSeat, speakerRefusal, type PromptIdempotency, type UserSessionsDeps } from './user-sessions.ts'
+import type { OnBehalfOf, OwnerAction } from './superagent/host/owner-delegate-scope.ts'
+import { OWNER_PROMPT_TEXT_MAX, ownerOnlySpeaker, ownerSeat, type PromptIdempotency, type UserSessionsDeps } from './user-sessions.ts'
 
 const VOICE_NEXT = 'only the owner answers: on the host\'s own page, or on a page the owner signs in to, which sends speaker { kind: "owner", id, name } with a delegate for that alone (a2a-net user pair --scope session.owner-voice)'
 
@@ -36,9 +36,9 @@ const refuse = (status: number, code: string, error: string, next?: string) => (
 
 /** Validate, audit, and deliver an owner's answers to an open `ask_user_question` (`POST /__dsh_a2a/user/session/answer`). */
 export function answerOwnerAsk(deps: AnswerSeatDeps, idem: PromptIdempotency, input: AnswerAskInput, commit: (fields: Readonly<Record<string, unknown>>) => boolean): { readonly status: number; readonly response: Record<string, unknown> } {
-  const speaker = readSpeaker(input.speaker), actor = { delegate: input.delegate, scope: input.scope, callerTaint: '' }
-  const denied = speaker === null ? speakerRefusal(speaker, actor) : speaker?.kind !== 'owner' || speaker.via !== undefined ? { ok: false as const, status: 403, code: 'owner-voice-required', error: "whoever asks may not bring the owner's own words; nothing was delivered" } : speakerRefusal(speaker, actor)
-  if (denied !== undefined) return refuse(denied.status, denied.code, denied.error, denied.code === 'owner-voice-required' ? VOICE_NEXT : undefined)
+  const owned = ownerOnlySpeaker(input.speaker, { delegate: input.delegate, scope: input.scope, callerTaint: '' })
+  if (!owned.ok) return refuse(owned.status, owned.code, owned.error, owned.code === 'owner-voice-required' ? VOICE_NEXT : undefined)
+  const { speaker } = owned
   const seat = ownerSeat(deps, input.id)
   if (!seat.ok) return refuse(seat.status, seat.code, seat.error)
   const use = JSON.stringify([input.delegate.id ?? 'browser-owner', input.onBehalfOf?.id, input.onBehalfOf?.name, speaker, seat.id, input.key, input.answers])
