@@ -33,6 +33,7 @@ import { answerOwnerAsk } from '../user-session-answer.ts'
 import { askOwnHost } from '../own-request.ts'
 import type { OwnerClicks } from '../owner-clicks.ts'
 import { sessionTemplates } from '../session-templates.ts'
+import { scheduleRow, USER_SCHEDULES_MAX, type OwnerScheduleRow } from '../user-schedules.ts'
 import { thrown } from '../unattended.ts'
 import { registerFace } from './route-policy.ts'
 import { readMachineReport, REPORT_BODY_MAX_BYTES, REPORTED_ID_SHAPE, reporterOf, SAID_MAX, type MachineReports, type OwnerMatter } from '../machine-reports.ts'
@@ -107,6 +108,8 @@ export interface UserSessionFaceDeps {
   readonly dshOpen?: Pick<DshOpenDeps, 'presetOf' | 'checkMemory' | 'join'>
   /** The folder a session of this host works in, loaded or not; empty when none is known, undefined when there is no such session. */
   readonly folderOf?: (id: string) => Promise<string | undefined>
+  /** Display name of any local session (live, sleeping, or unjoined), without waking it; undefined when unknown. */
+  readonly sessionName?: (id: string) => string | undefined
 }
 
 /** Goes with every hint that may have somebody open a large session there. */
@@ -334,6 +337,12 @@ export function userSessionRefusalNext(code: string, why?: unknown): string {
       return 'wait a few seconds and send the same prompt again with the same request_id; sent/total reports transfer progress'
     case 'image-lost':
       return 'nothing was typed; resend the prompt (with the same request_id if you like) to try the transfer again'
+    case 'no-schedules':
+      return why === 'version'
+        ? 'upgrade the host schedule plugin (@deepseek-ai/dsh-schedule) to a release that exposes catalog(), then retry'
+        : 'install or enable the host schedule plugin (@deepseek-ai/dsh-schedule) on this host to view schedules here'
+    case 'schedules-failed':
+      return 'check a2a/plugin.log on this host for why the schedule catalog could not be read, then retry'
     default:
       return 'inspect the error above and retry with valid user-session parameters'
   }
@@ -501,6 +510,7 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
   const asks = new MachineAsks()
   const sessionImages = new SessionImages(), imageLines = new Map<string, Promise<unknown>>()
   const sayFlights = new SayFlights()
+  let schedulesStoredAt = -Infinity
   d.ctx.effect(() => () => { asks.end(); sessionImages.clear() }, 'a2a: questions for the sessions of other machines')
   /** What the host says when it is asked; nothing when it cannot. */
   const hostSays = <T>(asked: () => T): T | undefined => { try { return asked() } catch { return undefined } }
@@ -1102,6 +1112,64 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
       }, OWNER_PROMPT_BODY_MAX_BYTES, body => !isReported(body.id))
     }),
   }), 'a2a: user session prompt route')
+
+  d.ctx.effect(() => registerFace(webServer, {
+    kind: 'exact',
+    path: '/__dsh_a2a/user/schedules',
+    handler: d.controlRoute(async (req, res) => {
+      if (req.method !== 'GET') { sendJson(res, 405, { ok: false, code: 'method', error: 'GET only' }); return }
+      const proof = prove(req, res); if (proof === undefined) return
+      if (proof.delegate !== undefined && proof.scope?.includes('session.owner-voice') !== true) {
+        auditRefusal(proof, 'schedules', undefined, newOwnerAuditRequestId(), 'owner-voice-required')
+        sendJson(res, 403, { ok: false, code: 'owner-voice-required', error: "whoever asks may not bring the owner's own words; nothing was delivered" })
+        return
+      }
+      const svc = service('schedule') as { catalog?(): Promise<unknown> } | undefined
+      if (svc === undefined || svc === null || typeof svc !== 'object') {
+        auditRefusal(proof, 'schedules', undefined, newOwnerAuditRequestId(), 'no-schedules')
+        sendJson(res, 501, { ok: false, code: 'no-schedules', why: 'absent', error: 'this host has no schedule service' })
+        return
+      }
+      if (typeof svc.catalog !== 'function') {
+        auditRefusal(proof, 'schedules', undefined, newOwnerAuditRequestId(), 'no-schedules')
+        sendJson(res, 501, { ok: false, code: 'no-schedules', why: 'version', error: 'this host schedule service does not expose catalog()' })
+        return
+      }
+      let raw: unknown
+      try {
+        raw = await svc.catalog()
+      } catch (error) {
+        d.warn?.(`a2a: host schedules could not be read: ${thrown(error)}`)
+        auditRefusal(proof, 'schedules', undefined, newOwnerAuditRequestId(), 'schedules-failed')
+        sendJson(res, 502, { ok: false, code: 'schedules-failed', error: 'this host could not read its schedules' })
+        return
+      }
+      if (!Array.isArray(raw)) {
+        d.warn?.('a2a: host schedule catalog returned a non-array value')
+        auditRefusal(proof, 'schedules', undefined, newOwnerAuditRequestId(), 'schedules-failed')
+        sendJson(res, 502, { ok: false, code: 'schedules-failed', error: 'this host could not read its schedules' })
+        return
+      }
+      const nameOf = (id: string): string | undefined => d.sessionName?.(id)
+      const nowMs = Date.now()
+      if (nowMs - schedulesStoredAt >= 60_000 && raw.some(item => {
+        const t = item !== null && typeof item === 'object' ? (item as { readonly target?: { readonly kind?: unknown; readonly sessionId?: unknown } }).target : undefined
+        return (t?.kind === 'session' || t?.kind === 'new_once') && typeof t.sessionId === 'string' && nameOf(t.sessionId) === undefined
+      })) {
+        schedulesStoredAt = nowMs
+        await d.readStored?.().catch(() => {})
+      }
+      const all: OwnerScheduleRow[] = []
+      let unread = 0
+      for (const item of raw) {
+        const row = scheduleRow(item, { name: nameOf, archived: d.archived })
+        if (row === undefined) unread += 1
+        else all.push(row)
+      }
+      if (!proof.commit({ action: 'schedules' })) { auditRefused(res); return }
+      sendJson(res, 200, { ok: true, now: new Date().toISOString(), total: all.length, ...(unread > 0 ? { unread } : {}), schedules: all.slice(0, USER_SCHEDULES_MAX) })
+    }),
+  }), 'a2a: user schedules route')
 
   d.ctx.effect(() => registerFace(webServer, {
     kind: 'exact',
