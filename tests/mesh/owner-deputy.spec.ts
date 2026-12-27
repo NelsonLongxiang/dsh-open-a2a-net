@@ -41,6 +41,7 @@ describe('speaker.via and session.owner-deputy', () => {
         kind: 'user',
         clientTimeZone: 'Asia/Shanghai',
         speaker: DEPUTY_SPEAKER,
+        requestId: 'dep-req-1',
         delegateName: idOf(deputy),
         delegateId: idOf(deputy),
       },

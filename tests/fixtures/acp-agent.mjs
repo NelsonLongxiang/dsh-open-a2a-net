@@ -61,8 +61,9 @@ if (stderrSecret) process.stderr.write(stderrSecret + '\n')
 record('boot', { env: process.env, argv: args, cwd: process.cwd() })
 if (crashAfterMs !== undefined) setTimeout(() => { record('crash-timer'); process.exit(1) }, crashAfterMs).unref()
 
+// Whatever is made up to stay alive goes by itself after two minutes: a run that is killed ends none of it.
 if (spawnGrandchild) {
-  const code = grandchildIgnoreTerm ? 'process.on("SIGTERM", () => {}); setInterval(() => {}, 60000)' : 'setInterval(() => {}, 60000)'
+  const code = grandchildIgnoreTerm ? 'process.on("SIGTERM", () => {}); setTimeout(() => {}, 120000)' : 'setTimeout(() => {}, 120000)'
   const gc = spawn(process.execPath, ['-e', code], { stdio: 'ignore' })
   gc.unref()
   record('grandchild', { grandchildPid: gc.pid })
@@ -126,7 +127,7 @@ function configOptions() {
 /** As the real one: Claude Code itself runs as a program below this one, and tells in ~/.claude/sessions which session it has, as each of its windows does. */
 function register(sessionId) {
   if (!registers) return
-  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 60000)'], { stdio: 'ignore' }), dir = join(process.env.HOME, '.claude', 'sessions')
+  const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 120000)'], { stdio: 'ignore' }), dir = join(process.env.HOME, '.claude', 'sessions')
   const procStart = execFileSync('ps', ['-o', 'lstart=', '-p', String(child.pid)], { encoding: 'utf8', env: { ...process.env, TZ: 'UTC', LC_ALL: 'C' } }).trim()
   mkdirSync(dir, { recursive: true })
   writeFileSync(join(dir, `${child.pid}.json`), JSON.stringify({ pid: child.pid, sessionId, cwd: process.cwd(), kind: 'interactive', entrypoint: 'sdk-ts', status: 'idle', procStart }))
@@ -448,7 +449,7 @@ rl.on('line', (line) => {
 
 let holdTimer
 if (ignoreEof) {
-  holdTimer = setInterval(() => {}, 60_000)
+  holdTimer = setTimeout(() => {}, 120_000)
   process.on('SIGTERM', () => { process.exit(0) })
 }
 rl.on('close', () => {
@@ -458,4 +459,4 @@ rl.on('close', () => {
     else process.exit(0)
   }
 })
-process.on('exit', () => { if (holdTimer) clearInterval(holdTimer); record('exit') })
+process.on('exit', () => { if (holdTimer) clearTimeout(holdTimer); record('exit') })

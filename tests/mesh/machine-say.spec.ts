@@ -128,9 +128,12 @@ describe('the program itself', () => {
     const say = (more: object = {}): Promise<Record<string, any>> => b.say({ id: 'claude-code:one', ...more })
     expect([await say(), await say()]).toMatchObject([{ status: 200, delivered: 'steered' }, { status: 200, delivered: 'steered', replayed: true }]); expect(desk.typed()).toEqual(['\u001b[200~go on\u001b[201~\n\u001b[200~with the secret list\u001b[201~\r'])
     // On the page they are the owner's, though the log has them like what is typed there.
-    expect((await b.call('GET', 'user/session?id=claude-code:one&format=events&limit=10')).events.map((event: { data: { source?: object } }) => event.data.source).filter(Boolean).at(-1)).toEqual({ kind: 'user', speaker: OWNER })
+    expect((await b.call('GET', 'user/session?id=claude-code:one&format=events&limit=10')).events.map((event: { data: { source?: object } }) => event.data.source).filter(Boolean).at(-1)).toEqual({ kind: 'user', speaker: OWNER, request_id: 'r-1' })
     expect(await say({ request_id: 'r-2', text: '/clear' })).toMatchObject({ status: 422, code: 'command' }); expect(await say({ request_id: 'r-3', browser: { ...BROWSER, id: 'z'.repeat(40) } })).toMatchObject({ status: 409, code: 'browser-asks', confirm: expect.stringMatching(/^[A-Z]{4}$/) })
-    expect(desk.typed()).toHaveLength(1); expect(printed()).toMatch(/ and types what the owner says\n/); expect(printed() + readFileSync(join(cli, 'said.jsonl'), 'utf8')).not.toMatch(/secret|kkkk|zzzz/)
+    // What waits there while it works has its number too, and what somebody typed by hand has none.
+    desk.session({ status: 'busy' }); desk.set({ takes: 'log' }); desk.log({ type: 'queue-operation', operation: 'enqueue', content: 'by hand', timestamp: new Date().toISOString() }); expect(await say({ request_id: 'r-4', text: 'and on' })).toMatchObject({ delivered: 'queued' })
+    expect((await b.call('GET', 'user/session?id=claude-code:one&format=events&limit=10')).queued).toEqual([{ text: 'by hand', at: expect.any(Number) }, { text: 'and on', at: expect.any(Number), request_id: 'r-4' }])
+    expect(desk.typed()).toHaveLength(2); expect(printed()).toMatch(/ and types what the owner says\n/); expect(printed() + readFileSync(join(cli, 'said.jsonl'), 'utf8')).not.toMatch(/secret|kkkk|zzzz/)
   }, 40_000)
 
   it('without the word for it types nothing, and its sessions say that it is off', async () => {

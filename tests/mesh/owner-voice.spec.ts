@@ -13,14 +13,14 @@ describe('the owner\'s own words', () => {
   it.each([['steer', 'nextStep', 'steered'], ['queue', 'nextTurn', 'queued'], ['trigger', 'nextStep', 'steered']] as const)('go in as DSH puts in what a person types there, with who spoke beside them (%s)', async (mode, queue, delivered) => {
     const h = await host(), voice = h.token('session.owner-voice')
     if (mode === 'trigger') h.has.agent.status = 'idle'
-    expect(await say(h, { mode, time_zone: 'asia/shanghai' }, voice)).toMatchObject({ ok: true, id: HAS, mode, delivered, speaker: OWNER })
+    expect(await say(h, { mode, time_zone: 'asia/shanghai', request_id: 'r-1' }, voice)).toMatchObject({ ok: true, id: HAS, mode, delivered, speaker: OWNER })
     expect(h.has.agent.inbox[queue]).toStrictEqual([{
       id: expect.stringMatching(/^a2a-owner-voice-/), role: 'user', content: [{ type: 'text', text: TEXT }],
-      source: { kind: 'user', clientTimeZone: 'Asia/Shanghai', speaker: OWNER, delegateName: idOf(voice), delegateId: idOf(voice) },
+      source: { kind: 'user', clientTimeZone: 'Asia/Shanghai', speaker: OWNER, delegateName: idOf(voice), delegateId: idOf(voice), requestId: 'r-1' },
     }])
     expect(h.has.heard()).toHaveLength(1)
     expect(h.audit().at(-1)).toMatchObject({ id: idOf(voice), action: `prompt-${mode}`, target: HAS, phase: 'accepted', outcome: delivered, speaker: OWNER }); expect(JSON.stringify(h.audit())).not.toContain('second list')
-    expect((await h.queue()).items).toMatchObject([{ text: TEXT, source: { kind: 'user', speaker: OWNER } }])
+    expect((await h.queue()).items).toMatchObject([{ text: TEXT, source: { kind: 'user', speaker: OWNER, request_id: 'r-1' } }])
   })
 
   it('come from the owner signed in to this host too, when the request says that they are theirs', async () => {

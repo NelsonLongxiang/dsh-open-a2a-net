@@ -7,7 +7,7 @@
 import { join } from 'node:path'
 import { format } from 'node:util'
 import { gzipSync } from 'node:zlib'
-import { eventsPageOf } from '../lib/session-events-page.js'
+import { eventsPageOf, queuedOn, waitsOf } from '../lib/session-events-page.js'
 import { HARNESSES, recentSessionFolders, startedIn } from './report.mjs'
 import { collectFolders, heldSessionRow, insideAnyRoot } from './report-open.mjs'
 import { askForTerminal, browserGate, noteSaid, processes, sayer, shownBy } from './say.mjs'
@@ -77,6 +77,7 @@ export function reporter({ call, fails, homeName, machine, home, files, folder, 
     const voice = ({ why, pid }) => why === 'exited' ? { mute: 'exited' } : !says ? { mute: 'off' } : shownBy(pid, all ??= processes()) === undefined ? { mute: 'window' } : { say: true }
     const sessions = [...heldRows, ...rows.map(({ pid, ...row }) => ({ ...row, ...voice({ ...row, pid }) }))]
     told = new Set(sessions.map(row => row.id))
+    say?.settle(sessions)
     const payload = acp === undefined
       ? { machine, home, sessions }
       : { machine, home, sessions, opens: acp.installed(), folders: collectFolders(openRoots, held, recentSessionFolders(files, skip), { homeDir: files }), closed: closedNow(new Set([...held, ...rows.filter(row => row.why !== 'exited')].map(row => row.id))) }
@@ -87,22 +88,22 @@ export function reporter({ call, fails, homeName, machine, home, files, folder, 
     return { out, except }
   }
 
-  /** The page of a session that is asked for. The newest says how the session stands at this moment. Where that cannot be read, what the home was told last stands. */
-  const page = ({ session, id, ...asked }) => {
+  /** The page of a session that is asked for. The newest says how the session stands at this moment, and what waits for it. Where that cannot be read, what the home was told last stands. */
+  const page = ({ session, id, ...rest }) => {
+    const asked = { ...rest, whose: place => say?.whose(session, place) }, newest = asked.before === undefined
     const [harness, own] = session.split(':')
     const held = acp?.list().find(row => row.id === session)
     const stands = () => { try { return HARNESSES[harness]?.sessions(files).find(row => row.id === session) } catch { return undefined } }
     // A session that has said nothing yet has no log.
     const path = held !== undefined ? acp.logOf(session) : HARNESSES[harness]?.log(files, own)
-    const reader = eventsPageOf[harness]
-    const found = path === undefined || typeof reader !== 'function' ? { events: [] } : reader(path, { ...asked, whose: (text, time) => say?.whose(session, text, time) })
-    if (asked.before !== undefined) return found
-    if (held !== undefined) {
-      const { state, why, since, activeAt, model, effort, context } = held, working = state === 'working'
-      return { ...found, now: { ...found.now, state, why, since: working ? since : undefined, activeAt: working ? activeAt : undefined, model, effort, context } }
-    }
-    const { state, why, since } = stands() ?? {}
-    return state === undefined ? found : { ...found, now: { ...found.now, state, why, since } }
+    const reader = eventsPageOf[harness], waits = waitsOf[harness]
+    const { state, why, since, activeAt, model, effort, context } = newest ? held ?? stands() ?? {} : {}, working = state === 'working'
+    // Read before the page: what is taken up in between stands in both then, not in neither. At rest nothing waits.
+    const inLog = held === undefined && path !== undefined && (working || why === 'dialog') ? waits?.(path) ?? [] : []
+    const queued = state === undefined || (held === undefined && waits === undefined) ? {} : { queued: queuedOn(held !== undefined ? acp.waiting(session) : say?.numbered(session, inLog) ?? inLog, asked) }
+    const found = path === undefined || typeof reader !== 'function' ? { events: [] } : reader(path, asked)
+    if (state === undefined) return found
+    return { ...found, ...queued, now: { ...found.now, state, why, ...(held === undefined ? { since } : { since: working ? since : undefined, activeAt: working ? activeAt : undefined, model, effort, context }) } }
   }
   const say = says || openOn ? sayer(files, folder, log, { letIn, says, acp: () => acp }) : undefined
 
@@ -156,6 +157,7 @@ export function reporter({ call, fails, homeName, machine, home, files, folder, 
           home: files,
           log: acpLog,
           changed,
+          handed: (id, word) => say.handed(id, word),
           validateFolder: f => insideAnyRoot(f, openRoots, { homeDir: files }),
         })
         doer = new harnessMod.SessionsDoer(acp, acpLog)

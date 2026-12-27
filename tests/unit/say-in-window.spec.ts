@@ -1,9 +1,10 @@
 // @vitest-environment node
 /** The program at a machine that types the owner's words into the window of a session (`a2a-net user report --say`), at a made-up desk. */
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { gunzipSync } from 'node:zlib'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { waitsOf, wordSteps } from '../../src/session-events-page.ts'
 import { deskWith, SCREENS, type Desk } from '../desk.ts'
 
 afterEach(() => { vi.unstubAllEnvs(); vi.restoreAllMocks() })
@@ -13,17 +14,27 @@ const pasted = (text: string): string => `\u001b[200~${text}\u001b[201~`, ASIDE 
 async function at(first: Partial<Desk> = {}) {
   const desk = deskWith(first), folder = join(desk.home, 'cli'), logged: string[] = [], file = (name: string): string => join(folder, name)
   vi.stubEnv('PATH', desk.path); vi.resetModules(); mkdirSync(folder); writeFileSync(file('browsers.json'), JSON.stringify({ [MINE.mark]: { name: MINE.name, allowed: true, at: 1 } }))
-  const code = await import('../../cli/say.mjs'), begin = (): ((asked: object) => Promise<object>) & { whose(session: string, text: string, time?: number): object | undefined } => code.sayer(desk.home, folder, (text: string) => { logged.push(text) })
+  const code = await import('../../cli/say.mjs'), begin = (): ((asked: object) => Promise<object>) & { whose(session: string, place: number): { request_id: string } | undefined; numbered(session: string, waits: object[]): Array<{ request_id?: string }>; settle(rows: object[]): void; handed(session: string, word: object): () => void } => code.sayer(desk.home, folder, (text: string) => { logged.push(text) })
+  const bySomebody = () => wordSteps(desk.id.split(':')[0]!, desk.record, 0).steps.filter(step => step.person === true)
   let program = begin(), n = 0
   return {
     ...desk, ...code, file, logged, startAgain: () => { program = begin() },
-    whose: (text: string, { session = desk.id, time = Date.now() } = {}) => program.whose(session, text, time),
+    /** What a person said there, as its log has it, each with what the page shows beside it; and the numbers alone. */
+    said: (session = desk.id) => bySomebody().map(({ text, place }) => [text, program.whose(session, place)]),
+    numbers: () => bySomebody().map(({ place }) => program.whose(desk.id, place)?.request_id),
+    waits: (session = desk.id) => program.numbered(session, waitsOf['claude-code']!(desk.record)).map(one => one.request_id),
+    places: () => bySomebody().map(({ place }) => place), whose: (place: number) => program.whose(desk.id, place),
+    /** The report with this session's row, or without one. */
+    settle: (row?: object) => { program.settle(row === undefined ? [] : [{ id: 'claude-code:other', state: 'idle', mtimeMs: 0 }, { id: desk.id, ...row }]) },
     say: (text: string, more: object = {}) => program({ session: desk.id, text, request_id: `r-${String(++n)}`, browser: MINE, ...more }),
     notes: () => existsSync(file('said.jsonl')) ? readFileSync(file('said.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line) as Record<string, any>) : [],
   }
 }
 /** Once so many times something was typed. */
 const typedInto = (d: { typed(): string[] }, times: number): Promise<void> => vi.waitFor(() => { expect(d.typed()).toHaveLength(times) }, 10_000)
+/** The rows of Claude Code's log for words that somebody typed there: while it works, when it takes them up as the next turn, and at rest. */
+const now = (): string => new Date().toISOString(), enqueued = (content: string): object => ({ type: 'queue-operation', operation: 'enqueue', content, timestamp: now() })
+const taken = (content: string): object => ({ type: 'user', message: { content }, promptSource: 'queued', timestamp: now() }), byHand = (content: string): object => ({ type: 'user', message: { content }, promptSource: 'typed', timestamp: now() })
 /** Time goes by quickly: what is waited for in vain does not hold up the case. */
 const hurry = (step = 700): void => { let now = Date.now(); vi.spyOn(Date, 'now').mockImplementation(() => now += step) }
 
@@ -155,9 +166,12 @@ describe('words that were typed', () => {
   })
   it('are not taken for those that wait while they still stand in the box, whatever else is written down as waiting', async () => { const d = await at({ takes: 'box noted' }); d.session({ status: 'busy' }); hurry(); expect(await d.say('hello')).toEqual({ code: 'window', why: 'unsent' }) })
   it('are looked for in the box only when the window has had the time to show them there', async () => {
-    const d = await at({ takes: 'noted' }); d.session({ status: 'busy' }); const told = d.say('more'); await typedInto(d, 1); await new Promise(go => { setTimeout(go, 400) }); d.set({ takes: 'box once', screen: SCREENS['claude-code']('more') })
+    const d = await at({ takes: 'noted' }); d.session({ status: 'busy' }); const told = d.say('more'); await typedInto(d, 1); await new Promise(go => { setTimeout(go, 400) }); d.set({ takes: 'box once', stands: 'more', screen: SCREENS['claude-code']('more') })
     expect(await told).toEqual({ delivered: 'queued' }); expect(d.typed()).toEqual([`${pasted('more')}\r`, '\r'])
   }, 15_000)
+  it('are told as not taken by one at work when only its state was written anew: that comes with other things too', async () => {
+    const d = await at({ takes: 'lost' }); d.session({ status: 'busy' }); hurry(); const told = d.say('more'); await typedInto(d, 1); d.session({ status: 'busy', statusUpdatedAt: Date.now() }); expect(await told).toEqual({ code: 'window', why: 'unsent' })
+  })
   it('are waited for where a session is slow to begin', async () => {
     const d = await at({ takes: 'lost' }), told = d.say('hello'); await typedInto(d, 1); setTimeout(() => { d.session({ status: 'busy', statusUpdatedAt: Date.now() }) }, 3_500)
     expect(await told).toEqual({ delivered: 'steered' }); expect(d.typed()).toHaveLength(1)
@@ -178,22 +192,81 @@ describe('words that were typed', () => {
   })
   it('are looked for in the session\'s own records when the typing itself went wrong', async () => { const d = await at({ breaks: 'after' }); expect(await d.say('a secret plan')).toEqual({ delivered: 'steered' }); expect(d.logged).toEqual([expect.stringContaining('something went wrong')]); expect(d.logged[0]).not.toContain('secret') })
   it('are known again on the page as the owner\'s, also after the program was started again; what came another way is not', async () => {
-    const d = await at(), speaker = { kind: 'owner', id: 'u-1', name: 'Morgan' }, known = () => [d.whose('one\ntwo'), d.whose('from a home that does not say who'), d.whose('typed there'), d.whose('one\ntwo', { session: 'claude-code:other' })]
-    expect(await d.say('one\r\ntwo ', { speaker })).toEqual({ delivered: 'steered' }); expect(await d.say('from a home that does not say who')).toMatchObject({ delivered: expect.any(String) }); expect(await d.say('/clear')).toEqual({ code: 'command' })
-    const all = [speaker, { kind: 'owner', id: 'owner', name: 'owner' }, undefined, undefined]; expect(known()).toEqual(all); expect(d.whose('/clear')).toBeUndefined()
-    d.startAgain(); expect(known()).toEqual(all); expect(d.notes()[0]).toMatchObject({ speaker })
+    const d = await at(), speaker = { kind: 'owner', id: 'u-1', name: 'Morgan' }; d.log(byHand('one\ntwo')); expect(await d.say('one\r\ntwo ', { speaker })).toEqual({ delivered: 'steered' }); d.log(byHand('two'))
+    d.session(); expect(await d.say('from a home that does not say who')).toEqual({ delivered: 'steered' }); expect(await d.say('/clear')).toEqual({ code: 'command' }); d.log(byHand('/clear'))
+    const all = [['one\ntwo', undefined], ['one\ntwo', { speaker, request_id: 'r-1' }], ['two', undefined], ['from a home that does not say who', { speaker: { kind: 'owner', id: 'owner', name: 'owner' }, request_id: 'r-2' }], ['/clear', undefined]]
+    expect(d.said()).toStrictEqual(all); d.startAgain(); expect(d.said()).toStrictEqual(all); expect(d.said('claude-code:other').every(([, who]) => who === undefined)).toBe(true); expect(d.notes()[0]).toMatchObject({ speaker })
   })
-  it('but not when the same were written down before they came, or long after; those that waited there are written down when their turn comes', async () => {
-    const d = await at(), MIN = 60_000, known = (words: string, from = 0) => { const now = Date.now(); return [-60, -1, 0, 1, 60, 600].map(min => d.whose(words, { time: now + (from + min) * MIN }) !== undefined) }
-    expect(await d.say('go on')).toEqual({ delivered: 'steered' }); d.session({ status: 'busy' }); d.set({ takes: 'log' }); expect(await d.say('and on')).toEqual({ delivered: 'queued' })
-    const steered = [false, false, true, true, false, false], queued = [false, false, true, true, true, false]; expect([known('go on'), known('and on')]).toEqual([steered, queued])
-    // The program is started again two hours later.
-    writeFileSync(d.file('said.jsonl'), d.notes().map(note => `${JSON.stringify({ ...note, at: new Date(Date.parse(note.at) - 120 * MIN).toISOString() })}\n`).join('')); d.startAgain(); expect([known('go on', -120), known('and on', -120)]).toEqual([steered, queued])
+  it('each by its own number when the same is said again once it was taken up, while it waits and after that, also after the program was started again', async () => {
+    const d = await at({ takes: 'log' }); d.session({ status: 'busy' }); d.log(enqueued('go on')); d.log(taken('go on'))
+    for (let n = 1; n < 4; n++) { expect(await d.say('go on')).toEqual({ delivered: 'queued' }); if (n !== 2) expect(d.waits()).toEqual([`r-${String(n)}`]); d.log(taken('go on')) }
+    // Nobody had the page open while the last came: it is asked for first.
+    expect(d.waits('claude-code:other')).toEqual([]); expect(d.whose(d.places().at(-1)!)?.request_id).toBe('r-3'); const all = [undefined, 'r-1', 'r-2', 'r-3']; expect(d.numbers()).toEqual(all); expect(d.waits()).toEqual([]); d.startAgain(); expect(d.numbers()).toEqual(all)
+  }, 20_000)
+  it('and none while the same words are on their way more than once, from the page or by hand: nobody can tell which is which', async () => {
+    const d = await at({ takes: 'log' }); d.session({ status: 'busy' }); expect(await d.say('go on')).toEqual({ delivered: 'queued' }); expect(d.waits()).toEqual(['r-1']); expect(await d.say('go on')).toEqual({ delivered: 'queued' }); expect(d.waits()).toEqual([undefined, undefined])
+    for (let n = 0; n < 2; n++) d.log(taken('go on')); d.log(enqueued('and on')); expect(await d.say('and on')).toEqual({ delivered: 'queued' }); expect(d.waits()).toEqual([undefined, undefined]); for (let n = 0; n < 2; n++) d.log(taken('and on')); expect(d.numbers()).toEqual([undefined, undefined, undefined, undefined])
+    expect(await d.say('and then')).toEqual({ delivered: 'queued' }); expect(d.waits()).toEqual(['r-4']); d.log(enqueued('and then')); expect(d.waits()).toEqual([undefined, undefined])
+  }, 15_000)
+  it('and none when they went back into its box, or were taken out of its line and never written down, and somebody says them again', async () => {
+    for (const operation of ['popAll', 'remove']) for (const again of [[enqueued('go on'), taken('go on')], [byHand('go on')]]) {
+      const d = await at({ takes: 'log' }); d.session({ status: 'busy' }); expect(await d.say('go on')).toEqual({ delivered: 'queued' }); expect(d.waits()).toEqual(['r-1'])
+      d.log({ type: 'queue-operation', operation, content: 'go on', timestamp: now() }); for (const row of again) d.log(row); expect(d.numbers()).toEqual([undefined]); expect(d.notes()).toHaveLength(2)
+    }
+  }, 20_000)
+  it('and none where its log writes down only that something waits, as it does at times', async () => {
+    const d = await at({ takes: 'noted' }); d.session({ status: 'busy' }); expect(await d.say('go on')).toEqual({ delivered: 'queued' }); expect(d.waits()).toEqual([]); d.log(taken('go on')); expect(d.numbers()).toEqual([undefined])
+  }, 15_000)
+  it('also behind other words that wait there', async () => { const d = await at({ takes: 'log' }); d.session({ status: 'busy' }); d.log(enqueued('the lids')); expect(await d.say('go on')).toEqual({ delivered: 'queued' }); expect(d.waits()).toEqual([undefined, 'r-1']); for (const one of ['the lids', 'go on']) d.log(taken(one)); expect(d.numbers()).toEqual([undefined, 'r-1']) })
+  it('also where they came in the moment it began to work, and at rest whatever its log says still waits: that is what nobody took up when its program ended', async () => {
+    const d = await at({ takes: 'log' }); expect(await d.say('go on')).toEqual({ delivered: 'steered' }); d.session({ status: 'busy' }); expect(d.waits()).toEqual(['r-1']); d.log(taken('go on')); expect(d.numbers()).toEqual(['r-1'])
+    for (const [ago, number] of [[0, undefined], [60_000, 'r-3']] as const) { rmSync(d.record); d.log({ ...enqueued('then on'), timestamp: new Date(Date.now() - ago).toISOString() }); d.startAgain(); d.session(); d.set({ takes: 'works' }); expect(await d.say('then on')).toEqual({ delivered: 'steered' }); expect(d.numbers()).toEqual([number]) }
+  }, 20_000)
+  it('in a session that this program holds by what it hands over, one after the other, whatever failed or waits', async () => {
+    const d = await at(), say = async (_session: string, _text: string, { request_id }: { request_id: string }): Promise<string> => { if (request_id === 'r-1') throw new Error('gone'); return 'waits' }
+    const program = d.sayer(d.home, d.file(''), () => {}, { letIn: () => undefined, acp: () => ({ list: () => [{ id: d.id }], logOf: () => d.record, waiting: () => [], say }) }), numbers = (): unknown[] => d.places().map(place => program.whose(d.id, place)?.request_id)
+    expect(await Promise.all(['r-1', 'r-2', 'r-3', 'r-4'].map(async request_id => program({ session: d.id, text: 'go on', request_id, browser: MINE })))).toEqual([{ code: 'failed' }, { delivered: 'queued' }, { delivered: 'queued' }, { delivered: 'queued' }])
+    for (const request_id of ['r-2', 'r-3']) { const over = program.handed(d.id, { text: 'go on', request_id }); d.log({ type: 'queue-operation', operation: 'enqueue' }); d.log({ ...byHand('go on'), promptSource: 'sdk' }); over() }; expect(numbers()).toEqual(['r-2', 'r-3'])
+    // Its session answers without it, and somebody says the same in a window.
+    program.handed(d.id, { text: 'go on', request_id: 'r-4' })(); d.log(byHand('go on')); expect(numbers()).toEqual(['r-2', 'r-3', undefined])
   })
+  it('also when tabs in them became spaces', async () => { const d = await at({ takes: 'log' }); d.session({ status: 'busy' }); await d.say('one\ttwo'); expect(d.waits()).toEqual(['r-1']); d.log(taken('one two')); d.log(taken('one    two')); expect(d.numbers()).toEqual([undefined, 'r-1']) })
+  it('and not by longer words that begin or end with them', async () => { const d = await at({ takes: 'log' }); d.session({ status: 'busy' }); await d.say('go on'); d.log(taken('go one\ngo on, please')); d.log(taken('go on')); expect(d.numbers()).toEqual([undefined, 'r-1']) })
+  it('and behind none that were not typed', async () => { const d = await at({ moved: 'ttys902' }); expect(await d.say('go on')).toEqual({ code: 'window', why: 'closed' }); d.set({ moved: '' }); expect(await d.say('go on')).toEqual({ delivered: 'steered' }); expect(d.numbers()).toEqual(['r-2']) })
+  it('and none of several that were taken up as one, nor any that came later', async () => {
+    const d = await at({ takes: 'log' }); d.session({ status: 'busy' }); expect(await d.say('go on\nand on')).toEqual({ delivered: 'queued' }); expect(await d.say('go on')).toEqual({ delivered: 'queued' })
+    d.log({ ...taken('and the lids\ngo on\nand on'), mergedSendUuids: ['a'] }); for (const words of ['go on', 'go on\nand on']) d.log(byHand(words)); expect(d.numbers().filter(Boolean)).toEqual([])
+  }, 15_000)
+  it('nor behind others in Antigravity\'s CLI, which takes up all that waits as one', async () => {
+    const d = await at({ harness: 'antigravity' }), row = (content: string): void => { d.log({ type: 'USER_INPUT', step_index: 1, content }) }; expect(await d.say('first')).toEqual({ delivered: 'steered' })
+    d.set({ takes: 'later' }); expect(await d.say('more')).toEqual({ delivered: 'queued' }); row('more'); expect(d.numbers()).toEqual(['r-1', 'r-2'])
+    d.set({ screen: SCREENS.antigravity('', { waits: ['earlier'] }) }); expect(await d.say('and on')).toEqual({ delivered: 'queued' }); row('and on'); expect(d.numbers()).toEqual(['r-1', 'r-2', undefined])
+  }, 15_000)
+  it('and none, nor the same words after them, when nobody saw them arrive: they may come late', async () => {
+    const d = await at({ takes: 'lost' }); hurry(); expect(await d.say('go on')).toEqual({ code: 'window', why: 'unsent' }); d.set({ takes: 'works' }); expect(await d.say('go on')).toEqual({ delivered: 'steered' })
+    d.set({ takes: 'log' }); expect(await d.say('go on')).toEqual({ delivered: 'queued' }); expect([d.numbers(), d.waits()]).toEqual([[undefined], [undefined]]); for (let n = 0; n < 2; n++) d.log(taken('go on')); expect(d.numbers()).toEqual([undefined, undefined, undefined])
+    d.settle({ state: 'idle', mtimeMs: 0 }); d.session(); d.set({ takes: 'works' }); expect(await d.say('go on')).toEqual({ delivered: 'steered' }); expect(d.numbers()).toEqual([undefined, undefined, undefined, 'r-4'])
+    d.set({ takes: 'lost' }); expect(await d.say('and on')).toEqual({ code: 'window', why: 'unsent' }); d.log(byHand('and on')); expect(d.numbers().at(-1)).toBeUndefined()
+  }, 15_000)
+  it('nor when their records could not be read then; what is said after that has its own again', async () => {
+    const d = await at({ takes: 'lost' }), told = expect(d.say('go on')).rejects.toThrow('EISDIR'); await typedInto(d, 1); rmSync(d.record); mkdirSync(d.record); await told
+    rmSync(d.record, { recursive: true }); writeFileSync(d.record, ''); d.log(byHand('go on')); expect(d.numbers()).toEqual([undefined]); d.set({ takes: 'works' }); expect(await d.say('go on')).toEqual({ delivered: 'steered' }); expect(d.numbers()).toEqual([undefined, 'r-2'])
+  }, 15_000)
+  it('are looked for with each report until the session has been at rest for a while: nothing waits there then', async () => {
+    const d = await at({ takes: 'log' }), rows: Array<[object | undefined, boolean]> = [[{ state: 'working', mtimeMs: 0 }, true], [{ state: 'stopped', why: 'dialog', mtimeMs: 0 }, true], [{ state: 'idle', mtimeMs: Date.now() - 15_000 }, true], [{ state: 'idle', queued: 1, mtimeMs: 0 }, true], [undefined, true], [{ state: 'idle', mtimeMs: 0 }, false]]
+    d.session({ status: 'busy' }); for (const [n, [row]] of rows.entries()) { expect(await d.say(`go on ${String(n)}`)).toEqual({ delivered: 'queued' }); d.settle(row); d.log(taken(`go on ${String(n)}`)); d.settle({ state: 'working' }) }
+    expect(d.notes().filter(note => note.place !== undefined).map(note => note.request_id)).toEqual(rows.flatMap(([, found], n) => found ? [`r-${String(n + 1)}`] : [])); expect(d.numbers()).toEqual(rows.map(([, found], n) => found ? `r-${String(n + 1)}` : undefined))
+  }, 30_000)
+  it('also while they are still being typed, when their records cannot be read for a while, and when no note can be taken of it', async () => {
+    const d = await at({ takes: 'lost' }), said = d.say('go on'); await typedInto(d, 1); d.settle({ state: 'idle', mtimeMs: 0 }); d.log(byHand('go on')); expect(await said).toEqual({ delivered: 'steered' }); expect(d.numbers()).toEqual(['r-1'])
+    d.log(byHand('and on')); d.session({ status: 'busy' }); d.set({ takes: 'log' }); for (const words of ['and on', 'and more']) expect(await d.say(words)).toEqual({ delivered: 'queued' }); d.log(byHand('and then')); chmodSync(d.record, 0); d.settle({ state: 'working' }); chmodSync(d.record, 0o600)
+    rmSync(d.file('said.jsonl')); mkdirSync(d.file('said.jsonl')); for (const words of ['and on', 'and more']) d.log(taken(words)); expect(d.numbers()).toEqual(['r-1', undefined, undefined, 'r-2', 'r-3'])
+  }, 15_000)
+  it('not when they came up only after the program was started again', async () => { const d = await at({ takes: 'log' }); d.session({ status: 'busy' }); await d.say('go on'); d.startAgain(); d.log(taken('go on')); expect([d.numbers(), d.waits()]).toEqual([[undefined], []]) })
   it('leave two lines: when, from which browser, into which window, how many characters, what came of it, and none of the words', async () => {
     const d = await at(); await d.say('a secret plan', { request_id: 'one' })
     const line = { at: expect.any(String), request_id: 'one', session: 'claude-code:one', browser: { name: MINE.name, mark: 'aaaaaaaa' }, characters: 13, words: expect.stringMatching(/^[0-9a-f]{64}$/), window: 'Terminal ttys901', typed: true }
-    expect(d.notes()).toEqual([line, { ...line, delivered: 'steered' }]); expect(readFileSync(d.file('said.jsonl'), 'utf8')).not.toContain('secret'); expect(statSync(d.file('said.jsonl')).mode & 0o777).toBe(0o600)
+    expect(d.notes()).toEqual([line, { ...line, delivered: 'steered', place: 0 }]); expect(readFileSync(d.file('said.jsonl'), 'utf8')).not.toContain('secret'); expect(statSync(d.file('said.jsonl')).mode & 0o777).toBe(0o600)
   })
 })
 

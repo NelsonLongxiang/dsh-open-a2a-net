@@ -106,6 +106,19 @@ describe('a session of another harness, opened over ACP', () => {
     }, WAIT)
   })
 
+  it('says each word to who listens right before its session is given it, with its number, and says when that has answered or failed; it gives it all the same when the listener fails', async () => {
+    const e = makeEnv('acp-handed-', cleanups), heard: unknown[] = [], seen = (): number[] => [(r: ReturnType<typeof e.readLog>[number]) => r.event === 'recv' && (r.msg as { method?: string }).method === 'session/prompt', (r: ReturnType<typeof e.readLog>[number]) => r.event === 'turn-done'].map(what => e.readLog().filter(what).length)
+    const handed = (id: string, { text, request_id: request }: { text: string; request_id?: string | undefined }): (() => void) => { heard.push([id, text, request, ...seen()]); if (text === 'go') throw new Error('made up'); return () => { heard.push([text, ...seen()]); throw new Error('made up') } }
+    const acp = await AcpSessions.at({ dir: e.dir, home: e.home, log: e.log, handed, harnesses: [e.harness('agy', ['--profile', 'agy'])] })
+    cleanups.push(() => acp.end())
+    const id = await acp.open({ harness: 'agy', folder: e.work, asksFirst: true })
+    await acp.say(id, 'first [[delay:100]]', { request_id: 'r-1' }); await acp.say(id, 'go', { request_id: 'r-2' }); await acp.say(id, 'go')
+    await vi.waitFor(() => { expect(heard).toHaveLength(1) }, WAIT)
+    await vi.waitFor(() => { expect(e.readLog().filter(r => r.event === 'turn-done').map(r => r.text)).toEqual(['first [[delay:100]]', 'go', 'go']) }, WAIT)
+    await acp.say(id, 'and [[long-error]]'); await vi.waitFor(() => { expect(acp.list()[0]).toMatchObject({ state: 'stopped', why: 'error' }) }, WAIT)
+    expect(heard).toEqual([[id, 'first [[delay:100]]', 'r-1', 0, 0], ['first [[delay:100]]', 1, 1], [id, 'go', 'r-2', 1, 1], [id, 'go', undefined, 2, 2], [id, 'and [[long-error]]', undefined, 3, 3], ['and [[long-error]]', 4, 3]])
+  })
+
   it('cancels parked and late asks on stop, kills a stubborn turn, kills a process still starting, and drops words that fail to start', async () => {
     const e = makeEnv('acp-stop-', cleanups)
     const acp = await AcpSessions.at({

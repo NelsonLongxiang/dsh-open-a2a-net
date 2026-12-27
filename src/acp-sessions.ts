@@ -10,7 +10,7 @@ import type { DatabaseSync } from 'node:sqlite'
 import { ACP_HARNESSES, type AcpHarness } from './acp-harnesses.ts'
 import { AcpProcess, AcpRpcError, clip } from './acp-process.ts'
 import { DEFAULT_CLOSED_PROBE, safeRawId, type ClosedSession, type ClosedSessionProbe } from './closed-sessions.ts'
-import type { BrokenOff } from './session-events-page.ts'
+import type { BrokenOff, Waiting } from './session-events-page.ts'
 import { SessionFile } from './session-file.ts'
 import { unattended } from './unattended.ts'
 
@@ -63,6 +63,8 @@ export class AcpRefusal extends Error {
 export interface AcpSessionsOptions {
   readonly dir: string; readonly home: string; readonly log: { warn(format: string, ...args: unknown[]): void }
   readonly changed?: (id: string) => void; readonly now?: () => number
+  /** Hears of each word right before its session is given it. What it gives back is called once the session has answered, or cannot any more. */
+  readonly handed?: (id: string, word: Waiting) => (() => void) | undefined
   readonly idleMs?: number; readonly most?: number; readonly handshakeMs?: number
   readonly stopMs?: number; readonly closeMs?: number; readonly harnesses?: readonly AcpHarness[]
   /** Optional allowlist validator called on both `open` and idle `resume` (guards against directory-swap TOCTOU). */
@@ -81,7 +83,7 @@ interface Stored {
   /** The number of the request that opened it. */
   readonly request?: string
   /** What is said of it after a restart when it was not at rest: it failed, or was at work. */
-  left?: { readonly why: 'error' | 'exited'; readonly error?: string; readonly failed?: BrokenOff }; waits: { readonly key: string; readonly text: string; readonly at: number }[]
+  left?: { readonly why: 'error' | 'exited'; readonly error?: string; readonly failed?: BrokenOff }; waits: { readonly key: string; readonly text: string; readonly at: number; readonly request_id?: string }[]
 }
 /** `begun` is over once the program is up and the turn goes on, or once there is no turn because it could not be started. */
 interface Turn { stopping: boolean; readonly begun: Promise<void>; readonly done: Promise<void>; readonly resolveDone: () => void }
@@ -284,6 +286,8 @@ export class AcpSessions {
       else this.releaseToWindow(id)
     }
   }
+  /** What was said to it that its program has not been given yet, the oldest first. */
+  waiting(id: string): readonly Waiting[] { return this.store.get(id)?.waits ?? [] }
   logOf(id: string): string | undefined {
     const rec = this.store.get(id)
     if (!rec) return undefined
@@ -388,11 +392,11 @@ export class AcpSessions {
    * The word stands in line before this waits for anything: words said one after the other stay in that order. It `waits` for a turn that has begun: while the
    * session is only being taken up nobody knows whether there will be one, and when there is none this word tries for itself.
    */
-  async say(id: string, text: string): Promise<'said' | 'waits'> {
+  async say(id: string, text: string, more: { readonly request_id?: string } = {}): Promise<'said' | 'waits'> {
     this.notEnded()
     const rec = this.requireRecord(id), live = this.liveFor(id)
     if (this.windowsFind(rec)) { this.reconcileNativeWindows(); this.notInWindow(id, rec.harness) }
-    const entry = { key: randomUUID(), text, at: this.now() }
+    const entry = { key: randomUUID(), text, at: this.now(), ...more }
     rec.stoppedByHuman = undefined
     rec.waits.push(entry); this.touch(id, rec, entry.at)
     for (let turn = live.turn; turn !== undefined; turn = live.turn) {
@@ -492,13 +496,15 @@ export class AcpSessions {
     const first = !turn.stopping && !this.ended ? rec.waits.shift() : undefined
     if (!first) { live.turn = undefined; this.setIdle(id, rec, live); resolveDone(); return 'waits' }
     this.touch(id, rec)
-    unattended(this.opt.log, `acp ${id} turn`, () => this.runTurn(id, rec, live, turn, proc, first.text))
+    unattended(this.opt.log, `acp ${id} turn`, () => this.runTurn(id, rec, live, turn, proc, first))
     return first.key === myKey ? 'said' : 'waits'
   }
 
-  private async runTurn(id: string, rec: Stored, live: Live, turn: Turn, proc: AcpProcess, firstText: string): Promise<void> {
+  private async runTurn(id: string, rec: Stored, live: Live, turn: Turn, proc: AcpProcess, first: Waiting): Promise<void> {
     const rawId = rawIdOf(id, rec.harness)
-    let text: string | undefined = firstText, ended: unknown, handedOff = false
+    let word: Waiting | undefined = first, ended: unknown, handedOff = false
+    /** Whoever hears of it must not break the turn off. */
+    const heard = <T>(what: () => T): T | undefined => { try { return what() } catch (error) { this.opt.log.warn('acp handed listener %s failed: %s', id, clip(msgOf(error))); return undefined } }
     const shouldYield = (): boolean => this.windowsFind(rec) && this.windowHas(id, rec.harness) === true
     /** At rest again; when the end of this program broke the turn off, the session says so after the restart. */
     const over = (): void => {
@@ -514,13 +520,14 @@ export class AcpSessions {
       }
     }
     try {
-      while (text !== undefined && !turn.stopping && live.proc === proc) {
+      while (word !== undefined && !turn.stopping && live.proc === proc) {
         live.replyOpen = false
-        ended = ((await proc.request('session/prompt', { sessionId: rawId, prompt: [{ type: 'text', text }] })) as { stopReason?: unknown } | undefined)?.stopReason
+        const given = word, answered = heard(() => this.opt.handed?.(id, given))
+        try { ended = ((await proc.request('session/prompt', { sessionId: rawId, prompt: [{ type: 'text', text: given.text }] })) as { stopReason?: unknown } | undefined)?.stopReason } finally { heard(() => answered?.()) }
         this.dropAsks(live)
         if (turn.stopping || live.proc !== proc) { handedOff = shouldYield(); break }
         const next = rec.waits.shift(); if (!next) { handedOff = shouldYield(); break }
-        text = next.text; ended = undefined; this.touch(id, rec)
+        word = next; ended = undefined; this.touch(id, rec)
       }
       if (live.turn === turn) {
         live.turn = undefined
