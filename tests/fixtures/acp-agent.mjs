@@ -2,8 +2,8 @@
 /**
  * A made-up harness that speaks ACP. What it is to do comes in its arguments: its environment is cleaned like that of any other.
  */
-import { spawn } from 'node:child_process'
-import { appendFileSync, mkdirSync } from 'node:fs'
+import { execFileSync, spawn } from 'node:child_process'
+import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 
@@ -45,6 +45,7 @@ const fixedId = flag('--id')
 const titleUpdate = flag('--title-update')
 const longError = has('--long-error')
 const refuseMode = has('--refuse-mode')
+const registers = has('--registers')
 // Real claude-agent-acp starts, and takes a session up, in a mode of its own choice: `auto` asks nothing.
 let mode = profile === 'claude-code' ? 'auto' : 'default'
 
@@ -122,12 +123,31 @@ function configOptions() {
   return list
 }
 
+/** As the real one: Claude Code itself runs as a program below this one, and tells in ~/.claude/sessions which session it has, as each of its windows does. */
+function register(sessionId) {
+  if (!registers) return
+  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 60000)'], { stdio: 'ignore' }), dir = join(process.env.HOME, '.claude', 'sessions')
+  const procStart = execFileSync('ps', ['-o', 'lstart=', '-p', String(child.pid)], { encoding: 'utf8', env: { ...process.env, TZ: 'UTC', LC_ALL: 'C' } }).trim()
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(join(dir, `${child.pid}.json`), JSON.stringify({ pid: child.pid, sessionId, cwd: process.cwd(), kind: 'interactive', entrypoint: 'sdk-ts', status: 'idle', procStart }))
+}
+
 function agentRequest(method, params) {
   const id = nextAgentReqId++
   return new Promise((resolve) => {
     agentPending.set(id, resolve)
     send({ jsonrpc: '2.0', id, method, params })
   })
+}
+
+function askOutsideTurn(sessionId) {
+  setTimeout(() => {
+    void agentRequest('session/request_permission', {
+      sessionId,
+      toolCall: { kind: 'execute', title: 'Idle background ask' },
+      options: [{ optionId: 'yes', kind: 'allow_once', name: 'Allow' }, { optionId: 'no', kind: 'reject_once', name: 'Reject' }],
+    }).then(perm => record('idle-perm-outcome', { sessionId, perm }))
+  }, 30)
 }
 
 async function emitBadLines(dupId) {
@@ -324,6 +344,7 @@ async function handlePrompt(reqId, params) {
       reply(reqId, { stopReason, model: currentModel, effort: currentEffort })
     }
     record('turn-done', { sid, text, cancelled, stopReason, model: currentModel, effort: currentEffort })
+    if (text.includes('[[ask-after]]')) askOutsideTurn(sid)
   } finally {
     activeTurns.delete(sid)
   }
@@ -363,18 +384,11 @@ rl.on('line', (line) => {
   if (method === 'session/new') {
     if (failNew !== undefined) { fail(id, failNew, 'Authentication required'); return }
     const sessionId = fixedId ?? `s-${process.pid}-${++sessionCounter}`
+    register(sessionId)
     reply(id, { sessionId, configOptions: configOptions() })
     if (closeStdin) setTimeout(() => { process.stdin.destroy(); setTimeout(() => process.exit(0), 200) }, 10)
     if (crashAfterNew) process.stdout.write('', () => process.exit(1))
-    if (askIdle) {
-      setTimeout(() => {
-        void agentRequest('session/request_permission', {
-          sessionId,
-          toolCall: { kind: 'execute', title: 'Idle background ask' },
-          options: [{ optionId: 'yes', kind: 'allow_once', name: 'Allow' }, { optionId: 'no', kind: 'reject_once', name: 'Reject' }],
-        }).then(perm => record('idle-perm-outcome', { sessionId, perm }))
-      }, 30)
-    }
+    if (askIdle) askOutsideTurn(sessionId)
     return
   }
   if (method === 'session/resume') {
@@ -389,6 +403,7 @@ rl.on('line', (line) => {
         currentModel = 'model-a'; currentEffort = 'high'
         send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: params?.sessionId, update: { sessionUpdate: 'config_option_update', configOptions: configOptions() } } })
       }
+      register(params?.sessionId)
       reply(id, { sessionId: params?.sessionId, configOptions: configOptions() })
     }
     if (resumeDelay > 0) setTimeout(finishResume, resumeDelay)

@@ -7,7 +7,7 @@
  *   there. Anywhere else words could run as commands.
  * - They go in as text, with one Enter at the end. What begins as a command does is not typed, and what stands half typed in the window
  *   is neither lost nor sent along.
- * - Each saying is noted in `said.jsonl`, before the first key and once it is known what came of it: when, from which browser, into which
+ * - Each saying is noted in `said.jsonl`, before the first key and once it is known what came of it: when, who spoke, from which browser, into which
  *   window, how many characters.
  *
  * The windows of the Mac's Terminal and of tmux are known. Every look at one is a program run beside this one, with a limit of time.
@@ -16,6 +16,7 @@ import { execFile, execFileSync, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { appendFileSync, closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
+import { readSpeaker } from '../lib/superagent/host/owner-delegate-scope.js'
 import { HARNESSES } from './report.mjs'
 
 const pause = ms => new Promise(go => { setTimeout(go, ms) })
@@ -141,6 +142,12 @@ function tmuxWindow({ tty, pid }, server) {
 // ── Whether the session took them ──
 
 const bare = text => String(text).replace(/\s+/g, '')
+/** What stands for the words of one saying in the notes. */
+const numberOf = (session, text) => createHash('sha256').update(`${session}\n${text}`).digest('hex')
+/** Who speaks when the home is of a release that does not say it: nobody else's words come here. */
+const OWNER = { kind: 'owner', id: 'owner', name: 'owner' }
+/** So long after they came here words may be written into the log: where they went in at once, and where they waited for the work before them. */
+const TAKEN_MS = 5 * 60_000, WAITED_MS = 6 * 3_600_000
 /** What was written into a log after it was so long. */
 function since(path, size) {
   if (path === undefined || !existsSync(path)) return []
@@ -195,8 +202,8 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
   const write = row => noteSaid(folder, row)
   /** What came of the sayings so far, or will have come of one that is under way. One that has no outcome was cut off while it was delivered. */
   const outcomes = new Map()
-  const remember = ({ request_id: id, words, delivered, code, why }, answer = delivered !== undefined ? { delivered } : code !== undefined ? { code, why } : {}) => {
-    outcomes.delete(id); outcomes.set(id, { words, answer })
+  const remember = ({ request_id: id, at, words, speaker, delivered, code, why }, answer = delivered !== undefined ? { delivered } : code !== undefined ? { code, why } : {}) => {
+    outcomes.delete(id); outcomes.set(id, { words, speaker, came: Date.parse(at) || Date.now(), answer })
     if (outcomes.size > REMEMBERED) outcomes.delete(outcomes.keys().next().value)
   }
   if (existsSync(SAID)) for (const row of since(SAID, Math.max(0, statSync(SAID).size - 1024 * 1024))) if (row.do === undefined) { if (row.typed === true) remember(row); else outcomes.delete(row.request_id) }
@@ -257,8 +264,8 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
   }
 
   /** Deliver one saying of the owner's (held ACP session or terminal window): gives what the home is to be told of it. */
-  return async ({ session, text: said, request_id: id, browser }) => {
-    const text = plain(String(said)), words = createHash('sha256').update(`${session}\n${text}`).digest('hex'), earlier = outcomes.get(id)
+  const say = async ({ session, text: said, request_id: id, browser, speaker }) => {
+    const text = plain(String(said)), words = numberOf(session, text), earlier = outcomes.get(id)
     if (earlier !== undefined) return earlier.words === words ? { ...await earlier.answer, replayed: true } : { code: 'request-id-conflict' }
     if (text === '') return { code: 'text' }
     const currentAcp = acp?.(), held = currentAcp?.list().some(row => row.id === session) === true
@@ -266,7 +273,7 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
     if (!held && /^[/!]/.test(text)) return { code: 'command' }
     const closed = letIn(browser)
     if (closed !== undefined) return closed
-    const line = { request_id: id, session, browser: { name: browser.name, mark: browser.mark.slice(0, 8) }, characters: [...text].length, words }
+    const line = { request_id: id, session, browser: { name: browser.name, mark: browser.mark.slice(0, 8) }, characters: [...text].length, words, speaker: readSpeaker(speaker) ?? undefined }
     if (held) {
       write({ ...line, typed: true })
       const told = currentAcp.say(session, text).then(out => ({ delivered: out === 'waits' ? 'queued' : 'steered' }), error => {
@@ -275,7 +282,7 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
       })
       remember(line, told)
       const answer = await told, typed = answer.delivered !== undefined
-      if (!typed) outcomes.delete(id)
+      if (typed) remember({ ...line, ...answer }); else outcomes.delete(id)
       write({ ...line, typed, ...answer })
       return answer
     }
@@ -287,6 +294,13 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
     write({ ...line, ...(window === undefined ? {} : { window }), typed: window !== undefined && !untouched, ...told })
     return told
   }
+  /** Who said these words, written down at `time`, to that session from the home's page, as far as the notes go back; undefined for words that came another way. Antigravity writes whole seconds down. */
+  const whose = (session, text, time) => {
+    const words = numberOf(session, plain(text))
+    const one = [...outcomes.values()].findLast(({ words: its, came, answer }) => its === words && time > came - 5_000 && time < came + (answer.delivered === 'queued' ? WAITED_MS : TAKEN_MS))
+    return one && (one.speaker ?? OWNER)
+  }
+  return Object.assign(say, { whose })
 }
 
 /** The box on this machine's screen that lets a browser in: true, false, or undefined when nobody pressed anything. Enter presses none of its buttons: somebody may be typing when it comes up. */

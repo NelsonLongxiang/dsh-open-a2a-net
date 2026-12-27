@@ -116,7 +116,7 @@ export function rowOf(home, harness, sessionId, { pid, name, state: { since, ...
 }
 
 /** Whether a session was started in a folder of one of these names, or below one. */
-const startedIn = (cwd, names) => typeof cwd === 'string' && cwd.split(/[\\/]/).some(name => names.includes(name))
+export const startedIn = (cwd, names) => typeof cwd === 'string' && cwd.split(/[\\/]/).some(name => names.includes(name))
 
 /** Recent folders used by Claude Code sessions on this machine, newest first. */
 export function recentSessionFolders(home, skip = []) {

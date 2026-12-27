@@ -8,7 +8,7 @@ import { REPORTED_ID_SHAPE } from './machine-reports.ts'
 
 /** What can be asked of a session that A2A-NET opened itself (`open`, `stop`, `answer`); speaking goes through `sayInWindow` / `sayer`. */
 export type HarnessDoes =
-  | { readonly do: 'open'; readonly harness: string; readonly folder: string; readonly asksFirst: boolean; readonly name?: string; readonly model?: string; readonly effort?: string }
+  | { readonly do: 'open'; readonly harness: string; readonly session?: string; readonly folder?: string; readonly asksFirst: boolean; readonly name?: string; readonly model?: string; readonly effort?: string }
   | { readonly do: 'stop'; readonly session: string }
   | { readonly do: 'answer'; readonly session: string; readonly key: string; readonly option: string }
 
@@ -16,6 +16,7 @@ export type HarnessDid =
   | { readonly ok: false; readonly code: string; readonly confirm?: string }
   | { readonly ok: true
       readonly id?: string
+      readonly folder?: string
       readonly stopped?: boolean
       readonly taken?: boolean }
 
@@ -102,12 +103,17 @@ export class SessionsDoer {
       switch (what.do) {
         case 'open':
           return this.sessions.open({
-            harness: what.harness, folder: what.folder, asksFirst: what.asksFirst,
+            harness: what.harness, asksFirst: what.asksFirst,
+            ...(what.session !== undefined ? { session: what.session } : {}),
+            ...(what.folder !== undefined ? { folder: what.folder } : {}),
             ...(what.name !== undefined ? { name: what.name } : {}),
             ...(what.model !== undefined ? { model: what.model } : {}),
             ...(what.effort !== undefined ? { effort: what.effort } : {}),
             ...(request !== undefined ? { request } : {}),
-          }).then(id => ({ ok: true as const, id }), fail)
+          }).then(id => {
+            const folder = what.session !== undefined ? this.sessions.list().find(s => s.id === id)?.folder : undefined
+            return { ok: true as const, id, ...(folder !== undefined ? { folder } : {}) }
+          }, fail)
         case 'stop':
           return this.sessions.stop(what.session).then(stopped => ({ ok: true as const, stopped }), fail)
         case 'answer':
@@ -125,12 +131,18 @@ export function readDoes(value: unknown): HarnessDoes | undefined {
   switch (value.do) {
     case 'open': {
       if (typeof value.harness !== 'string' || !HARNESS_SHAPE.test(value.harness)) return undefined
-      if (!isFolder(value.folder) || typeof value.asksFirst !== 'boolean') return undefined
+      if (typeof value.asksFirst !== 'boolean') return undefined
+      const hasSession = value.session !== undefined
+      if (hasSession && (typeof value.session !== 'string' || !REPORTED_ID_SHAPE.test(value.session) || !value.session.startsWith(`${value.harness}:`))) return undefined
+      if (!hasSession && !isFolder(value.folder)) return undefined
+      if (hasSession && value.folder !== undefined && !isFolder(value.folder)) return undefined
       if (value.name !== undefined && !isName(value.name)) return undefined
       if (value.model !== undefined && !isShort(value.model)) return undefined
       if (value.effort !== undefined && !isShort(value.effort)) return undefined
       return {
-        do: 'open', harness: value.harness, folder: value.folder, asksFirst: value.asksFirst,
+        do: 'open', harness: value.harness, asksFirst: value.asksFirst,
+        ...(hasSession ? { session: value.session as string } : {}),
+        ...(value.folder !== undefined ? { folder: value.folder as string } : {}),
         ...(value.name !== undefined ? { name: value.name } : {}),
         ...(value.model !== undefined ? { model: value.model } : {}),
         ...(value.effort !== undefined ? { effort: value.effort } : {}),
@@ -155,8 +167,11 @@ export function readDid(what: HarnessDoes, value: unknown): HarnessDid | undefin
     return { ok: false, code: value.code, ...(confirm !== undefined ? { confirm } : {}) }
   }
   switch (what.do) {
-    case 'open':
-      return typeof value.id === 'string' && REPORTED_ID_SHAPE.test(value.id) ? { ok: true, id: value.id } : undefined
+    case 'open': {
+      if (typeof value.id !== 'string' || !REPORTED_ID_SHAPE.test(value.id)) return undefined
+      const folder = isFolder(value.folder) ? value.folder : undefined
+      return { ok: true, id: value.id, ...(folder !== undefined ? { folder } : {}) }
+    }
     case 'stop':
       return typeof value.stopped === 'boolean' ? { ok: true, stopped: value.stopped } : undefined
     case 'answer':

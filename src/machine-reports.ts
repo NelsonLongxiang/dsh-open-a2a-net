@@ -9,6 +9,7 @@
  */
 import { chmodSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname, posix, win32 } from 'node:path'
+import { readClosedSessions, type ClosedSession } from './closed-sessions.ts'
 import { readHeldRow, type HeldRow } from './harness-sessions.ts'
 import type { Machine } from './machine.ts'
 import type { BrokenOff } from './session-events-page.ts'
@@ -71,13 +72,15 @@ export interface ReportedSession {
 export const isHeldSession = (row: Pick<ReportedSession, 'folder' | 'asksFirst'>): boolean => row.folder !== undefined && typeof row.asksFirst === 'boolean'
 /** A reported session as the list takes it. `reporter` is for this host alone: who can be asked for a page of it. */
 export interface SessionElsewhere extends ReportedSession { readonly machine: Machine & { readonly seenAt: number }; readonly reporter: string }
-/** One reachable machine that runs `user report --open` and can open new ACP sessions in its allowed folders. */
+/** One reachable machine that runs `user report --open` and can open new or closed ACP sessions in its allowed folders. */
 export interface MachineOpener {
   readonly machine: Machine & { readonly seenAt: number }
   readonly home: string
   readonly reporter: string
   readonly opens: readonly string[]
   readonly folders: readonly string[]
+  /** The sessions closed last in those folders; not there when its program is older and goes on with none. */
+  readonly closed?: readonly ClosedSession[]
 }
 export interface MachineReport {
   readonly machine: Machine
@@ -88,6 +91,8 @@ export interface MachineReport {
   readonly opens?: readonly string[]
   /** Allowed + recent working directories reported by `a2a-net user report --open`. */
   readonly folders?: readonly string[]
+  /** Recent closed native sessions inside allowed folders reported by `a2a-net user report --open`. */
+  readonly closed?: readonly ClosedSession[]
 }
 
 const WORD = /^[a-z0-9][a-z0-9-]{0,31}$/
@@ -138,7 +143,7 @@ function readSession(value: unknown): ReportedSession | string {
  * @returns the report and the first few that were left out, or the name of the field without which there is no report.
  */
 export function readMachineReport(body: unknown): { readonly report: MachineReport; readonly left: ReadonlyArray<{ readonly at: number; readonly field: string }> } | string {
-  const { machine, home, sessions, opens: rawOpens, folders: rawFolders } = object(body), { id } = object(machine), name = line(object(machine).name)
+  const { machine, home, sessions, opens: rawOpens, folders: rawFolders, closed: rawClosed } = object(body), { id } = object(machine), name = line(object(machine).name)
   if (typeof id !== 'string' || !KEY.test(id)) return 'machine.id'
   if (!text(name, 100)) return 'machine.name'
   if (typeof home !== 'string' || !KEY.test(home)) return 'home'
@@ -156,11 +161,13 @@ export function readMachineReport(body: unknown): { readonly report: MachineRepo
   const folders = Array.isArray(rawFolders)
     ? [...new Set(rawFolders.filter(isAbsFolder).slice(0, 20))]
     : undefined
+  const closed = readClosedSessions(rawClosed)
   return {
     report: {
       machine: { id, name }, home, sessions: rows,
       ...(opens !== undefined && opens.length > 0 ? { opens } : {}),
       ...(folders !== undefined && folders.length > 0 ? { folders } : {}),
+      ...(closed !== undefined ? { closed } : {}),
     },
     left,
   }
@@ -226,7 +233,7 @@ export class MachineReports {
     return [...this.last].flatMap(([reporter, row]) => {
       if (now - row.seenAt > MACHINE_LOST_MS || !hearsDoes(reporter)) return []
       if (!row.opens?.length || !row.folders?.length) return []
-      return [{ machine: { ...row.machine, seenAt: row.seenAt }, home: row.home, reporter, opens: row.opens, folders: row.folders }]
+      return [{ machine: { ...row.machine, seenAt: row.seenAt }, home: row.home, reporter, opens: row.opens, folders: row.folders, ...(row.closed !== undefined ? { closed: row.closed } : {}) }]
     })
   }
 
