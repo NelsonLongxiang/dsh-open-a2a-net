@@ -71,7 +71,7 @@ describe('the owner\'s words for a session in a window of another machine', () =
   })
 
   it('are refused at once where the list says that nothing can be said, with the reason it gives; nothing is loaded for them', async () => {
-    const mutes = ['off', 'window', 'exited'], b = await between({ id: A, name: 'a', harness: 'claude-code', state: 'idle', say: true }, ...mutes.map(mute => ({ id: `claude-code:${mute}`, name: mute, harness: 'claude-code', state: 'idle', mute })), { id: 'claude-code:older', name: 'older', harness: 'claude-code', state: 'idle' }, { id: 'claude-code:odd', name: 'odd', harness: 'claude-code', state: 'idle', mute: 7 })
+    const mutes = ['off', 'window', 'access', 'exited'], b = await between({ id: A, name: 'a', harness: 'claude-code', state: 'idle', say: true }, ...mutes.map(mute => ({ id: `claude-code:${mute}`, name: mute, harness: 'claude-code', state: 'idle', mute })), { id: 'claude-code:older', name: 'older', harness: 'claude-code', state: 'idle' }, { id: 'claude-code:odd', name: 'odd', harness: 'claude-code', state: 'idle', mute: 7 })
     const { next } = await b.waits(); for (const mute of mutes) { expect(await b.of(`claude-code:${mute}`)).toMatchObject({ mute, can: [] }); expect(await b.say({ id: `claude-code:${mute}` })).toMatchObject({ status: 409, code: 'window', why: mute }) }
     for (const id of ['claude-code:older', 'claude-code:odd']) { const row = await b.of(id); expect(row).not.toHaveProperty('mute'); expect(row.can).toEqual([]); expect(await b.say({ id })).toMatchObject({ status: 504, code: 'machine-silent' }) }
     void next; expect(b.lines()).toEqual([]); expect(b.controller.resolveAgent).not.toHaveBeenCalled(); expect(b.has.heard()).toEqual([])
@@ -113,8 +113,9 @@ it('what a machine sends may come packed: whole, or it is refused as any other t
 
 describe('the program itself', () => {
   /** It runs at a made-up desk and reports to a real host. */
-  async function runs(...more: string[]) {
-    const b = await between(), desk = deskWith(), cli = join(desk.home, 'cli'), agy = join(desk.home, '.gemini', 'antigravity-cli'), logs = join(agy, 'brain', 'two', '.system_generated', 'logs'); mkdirSync(cli)
+  async function runs(...more: string[]) { return await runsAt(deskWith(), ...more) }
+  async function runsAt(desk: ReturnType<typeof deskWith>, ...more: string[]) {
+    const b = await between(), cli = join(desk.home, 'cli'), agy = join(desk.home, '.gemini', 'antigravity-cli'), logs = join(agy, 'brain', 'two', '.system_generated', 'logs'); mkdirSync(cli)
     // Antigravity's CLI is open at that desk too.
     mkdirSync(logs, { recursive: true }); writeFileSync(join(logs, 'transcript_full.jsonl'), ''); writeFileSync(join(agy, 'presence', 'two.lock'), ''); writeFileSync(join(cli, 'owner-delegates.json'), JSON.stringify({ homes: { [b.node.baseUrl]: { token: b.reports, id: 'd-1', name: 'fixture' } } }))
     const allow = (allowed: boolean): void => { writeFileSync(join(cli, 'browsers.json'), JSON.stringify({ [MARK]: { name: BROWSER.name, allowed, at: Date.now() } })) }; let printed = ''; allow(true)
@@ -122,7 +123,7 @@ describe('the program itself', () => {
     for (const stream of [program.stdout, program.stderr]) stream.on('data', chunk => { printed += String(chunk) })
     onTestFinished(async () => { program.kill(); await ended })
     const row = async (what: string): Promise<Record<string, any>> => { let found!: Record<string, any>; await vi.waitFor(async () => { found = await b.of('claude-code:one'); expect(found?.can, printed).toContain(what) }, { timeout: 15_000, interval: 100 }); return found }
-    return { b, desk, cli, allow, row, printed: () => printed }
+    return { b, desk, cli, allow, row, program, printed: () => printed }
   }
 
   it('types what the owner says into the window, once, and tells what became of it; whether it does is on the list', async () => {
@@ -143,6 +144,12 @@ describe('the program itself', () => {
     takes('by hand'); const place = takes('and on'); await vi.waitFor(() => { expect(notes().filter(note => note.request_id === 'r-4').at(-1)).toMatchObject({ place }) }, { timeout: 15_000, interval: 200 })
     expect(desk.typed()).toHaveLength(2); expect(printed()).toMatch(/ and types what the owner says\n/); expect(printed() + readFileSync(join(cli, 'said.jsonl'), 'utf8')).not.toMatch(/secret|kkkk|zzzz/)
   }, 40_000)
+
+  it('takes the question to the Terminal that stands open with it when it is ended', async () => {
+    const desk = deskWith({ allowed: 'asked' }), { program } = await runsAt(desk, '--say'), open = (): string[] => spawnSync('ps', ['-axo', 'command='], { encoding: 'utf8' }).stdout.split('\n').filter(line => line.includes(join(desk.bin, 'osascript')))
+    await vi.waitFor(() => { expect(open()).toHaveLength(1) }, { timeout: 15_000, interval: 100 }); program.kill()
+    await vi.waitFor(() => { expect(open()).toEqual([]); expect(program.exitCode).toBe(0) }, { timeout: 5_000, interval: 100 })
+  }, 30_000)
 
   it('without the word for it types nothing, and its sessions say that it is off', async () => {
     const { b, desk, cli, row } = await runs(); expect(await row('read')).toMatchObject({ mute: 'off', can: ['read'] }); expect(await b.say({ id: 'claude-code:one' })).toMatchObject({ status: 409, code: 'window', why: 'off' }); expect(desk.typed()).toEqual([])
