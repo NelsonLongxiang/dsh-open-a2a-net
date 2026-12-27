@@ -25,7 +25,7 @@ const childPrelude = "import{mkdirSync,writeFileSync}from'node:fs';import{join,r
 
 describe('owned verify temporary lifecycle', () => {
   it('uses the target global lifecycle instead of allocating a home at config load', () => {
-    expect(mergedConfig.test?.globalSetup).toEqual(['tests/global-ygl-home.ts'])
+    expect(mergedConfig.test?.globalSetup).toEqual(['tests/global-ygl-home.ts', 'tests/global-no-screen.ts'])
     expect(mergedConfig.test?.env?.SUPERAGENT_YGL_HOME).toBeUndefined()
   })
 

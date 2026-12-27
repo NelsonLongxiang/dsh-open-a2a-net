@@ -28,6 +28,10 @@ describe('installed Vitest default scheduling contract', () => {
     expect(config.projects).toHaveLength(1)
     expect(config.projects[0]).toMatchObject(expected)
     expect(config.projects[0].globalSetup.map((file: string) => resolve(file)))
-      .toEqual([resolve('tests/global-ygl-home.ts')])
+      .toEqual([resolve('tests/global-ygl-home.ts'), resolve('tests/global-no-screen.ts')])
+  })
+
+  it.skipIf(process.platform === 'win32')('keeps every test away from the screen of whoever runs it', () => {
+    expect(spawnSync('osascript', ['-e', 'return 1'], { encoding: 'utf8' })).toMatchObject({ status: 1, stdout: '', stderr: 'osascript is not started in tests\n' })
   })
 })

@@ -27,7 +27,7 @@ import type { ModelChoice, SessionResets } from '../user-session-reset.ts'
 import { chooseModel, choiceIn, hostModels, modelNow, ownerModels, type HostModels } from '../user-session-model.ts'
 import type { OwnerDelegates } from '../superagent/host/owner-delegate.ts'
 import { isTranscriptBufferCapError, TRANSCRIPT_DEFAULT_LIMIT, TRANSCRIPT_ENTRY_TEXT_CAP, TRANSCRIPT_MAX_LIMIT, TRANSCRIPT_PAGE_CHARS_MAX } from '../session-transcript.ts'
-import { atWork, listUserSessions, newOwnerAuditRequestId, sessionGoalFrom, standsNow, OWNER_PROMPT_BODY_MAX_BYTES, OWNER_REQUEST_ID, OWNER_REQUEST_ID_HEADER, PromptIdempotency, ownerSeat, ownerLiveSeat, ownerSeatState, goalCommand, prepareOwnerPrompt, type HostAttachments, type HostCommands, type OutsideSessions, type PromptAgent, type SeatRole, type SessionGoal, type SessionWake, type UserRefusal } from '../user-sessions.ts'
+import { atWork, goalWithPickup, listUserSessions, newOwnerAuditRequestId, sessionGoalFrom, standsNow, OWNER_PROMPT_BODY_MAX_BYTES, OWNER_REQUEST_ID, OWNER_REQUEST_ID_HEADER, PromptIdempotency, ownerSeat, ownerLiveSeat, ownerSeatState, goalCommand, prepareOwnerPrompt, type HostAttachments, type HostCommands, type OutsideSessions, type PromptAgent, type SeatRole, type SessionGoal, type SessionWake, type UserRefusal } from '../user-sessions.ts'
 import type { Answered } from '../owner-asks.ts'
 import { answerOwnerAsk } from '../user-session-answer.ts'
 import { askOwnHost } from '../own-request.ts'
@@ -532,7 +532,7 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
     } catch { return undefined }
   }
   /** How the goal of a session of this host stands: a loaded one is asked, of any other the host's list says it. */
-  const goalOf = (id: string): SessionGoal | undefined => { const agent = loaded(id), goal = agent === undefined ? d.asleepRow?.(id)?.goal : sessionGoalFrom(hostSays(() => (service('goals') as { get?(of: unknown): unknown } | undefined)?.get?.(agent)), true), pickup = d.pickup?.(id); return goal !== undefined && pickup !== undefined ? { ...goal, pickup } : goal }
+  const goalOf = (id: string): SessionGoal | undefined => { const agent = loaded(id), goal = agent === undefined ? d.asleepRow?.(id)?.goal : sessionGoalFrom(hostSays(() => (service('goals') as { get?(of: unknown): unknown } | undefined)?.get?.(agent)), true), pickup = d.pickup?.(id); return goal === undefined ? undefined : goalWithPickup(goal, pickup) }
   /**
    * How a session of this host stands: as a loaded one holds it, or as the log of one that rests says, and the host's list where the newest page of it
    * names no model. A page is read of any session here, so this asks the host for the session too, not the network: one that has not joined is loaded as well.

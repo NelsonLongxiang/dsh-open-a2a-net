@@ -16,8 +16,8 @@ describe('tool call counts', () => {
     const path = pathForCounts()
     const now = () => stamp('2026-12-13T23:59:59Z')
     const store = new ToolCallCounts(path, now)
-    for (const name of ['a2a', 'a2a', 'a2a_status', 'superagent_read', 'a2a_host_quiet', 'run_code', 'a2a_other', '__proto__']) store.note(name)
-    const expected = { day: '2026-12-13', complete: false, counts: { a2a: 2, a2a_status: 1, superagent_read: 1, a2a_host_quiet: 1 } }
+    for (const name of ['a2a', 'a2a', 'a2a_status', 'superagent_read', 'a2a_host_quiet', 'a2a_goal_rest', 'run_code', 'a2a_other', '__proto__']) store.note(name)
+    const expected = { day: '2026-12-13', complete: false, counts: { a2a: 2, a2a_status: 1, superagent_read: 1, a2a_host_quiet: 1, a2a_goal_rest: 1 } }
     expect(store.view()).toEqual({ retainedDays: 14, persisted: true, days: [expected] })
     expect(new ToolCallCounts(path, now).view().days).toEqual([expected])
     expect(JSON.parse(readFileSync(path, 'utf8'))).toEqual({ days: [expected] })

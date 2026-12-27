@@ -171,7 +171,7 @@ import { NodeReviewQueue, SessionTaint, localRoute, toolTaint } from './node-sel
 import { registerBuilderIssueTools, registerBuilderTools, type InventoryInput } from './superagent/host/builder-tools.ts'
 import { hostDiffWiring } from './superagent/host/builder-diff-state.ts'
 import { BuilderRegistry } from './superagent/host/builder-registry.ts'; import { BLUEPRINT_REVIEW_TTL_MS, BuilderRequestStore, buildBlueprintView, delegateRequestIdFrom } from './superagent/host/builder-requests.ts'; import { BlueprintCardLedger, BlueprintCards } from './superagent/host/blueprint-card.ts'
-import { formatBlueprintCardState } from './superagent/host/blueprint-audit.ts'; import { atWork, readSeatStatus, lastTurnReason, seatQueuesOf, sessionGoalFrom, type OutsideSessions, type SessionGoal } from './user-sessions.ts'
+import { formatBlueprintCardState } from './superagent/host/blueprint-audit.ts'; import { atWork, goalWithPickup, readSeatStatus, lastTurnReason, seatQueuesOf, sessionGoalFrom, type OutsideSessions, type SessionGoal } from './user-sessions.ts'
 import { collectMemberSessionResetReading, createCachedMemberSessionResetReader, INPLACE_RESET_PACKAGE, probeInplaceResetCapability, readInstalledPackageVersion, INPLACE_RESET_SERVICE, MEMBER_SESSION_RESET_SWEEP_INTERVAL_MS, MemberSessionResetRunner } from './superagent/host/member-session-reset.ts'
 import { collectIdleUnloadMembers, deliverToMember, dropSessionsRead, within, IDLE_UNLOAD_RELEASE_TIMEOUT_MS, IDLE_UNLOAD_RESUME_TIMEOUT_MS, IDLE_UNLOAD_SETTLE_MS, IDLE_UNLOAD_SWEEP_INTERVAL_MS,
   releaseMemberRuntime, resumeReleasedMember, StillLoading, idleUnloadEnabled, releaseIdleRuntime, runIdleUnloadSweep, storedSessions, OPEN_IN_PAGE_MS, type Asleep, type SessionTitle } from './superagent/host/member-idle-unload.ts'
@@ -204,6 +204,7 @@ import { registerWireFaces } from './faces/wire.ts'
 import { IntakeOrigins } from './intake-origins.ts'
 import { redeliverLost, TaskBodies } from './task-bodies.ts'
 import { registerTaskRead } from './tools/task-read.ts'
+import { registerGoalRest } from './tools/goal-rest.ts'
 import { registerHostQuiet } from './tools/host-quiet.ts'
 import { createInfoTools, type DirectoryTeamRow } from './tools/info.ts'
 import { registerSessionLogFaces } from './faces/session-log.ts'
@@ -260,7 +261,7 @@ import { BlobStore, parseFileRef } from './blob-store.ts'
 import { DECISION_PENDING_BY, decisionPendingAudience } from './superagent/host/decisions.ts'
 import { canvasCandidateMatches, canvasTargetAmbiguous, peerDirectoryRows, routableCallerLabel, sessionCandidateMatches, unroutableCallerNote } from './peer-directory.ts'
 import { createActTools } from './tools/act.ts'
-import { GoalPickup, isOwnerSpoke, type GoalPickupRecord, type GoalState } from './goal-pickup.ts'
+import { GoalPickup, isOwnerSpoke, toolError, type GoalPickupRecord, type GoalState } from './goal-pickup.ts'
 import type { A2aPeerCard, A2aRouteResult, ZoneRecord } from './types.ts'
 
 export type * from './types.ts'
@@ -2152,7 +2153,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
   const unloading = new Set<string>()
   /** Whether a session is out of reach although the host may have it loaded: it is just being unloaded, or a reset left it so that nothing is said to it. What comes for it is kept, or waits for its wake. */
   const away = (id: string): boolean => unloading.has(id) || resets?.shut(id) === true
-  const goalsApi = () => ctx.get('goals' as never) as { get?(agent: unknown): GoalState | undefined; resume?(agent: unknown, ref: { readonly id: string; readonly revision: number }): unknown } | undefined
+  const goalsApi = () => ctx.get('goals' as never) as { get?(agent: unknown): GoalState | undefined; resume?(agent: unknown, ref: { readonly id: string; readonly revision: number }): unknown; disarm?(agent: unknown): unknown } | undefined
   const goalStore = config.goalPickup !== false && config.goalPickupOnRestart === true ? new SessionFile<GoalPickupRecord>({ path: join(home, 'a2a', 'goal-pickup.json'), what: 'goals to pick up', warn: message => { logger.warn(message) } }) : undefined
   const wakeForGoal = async (id: string): Promise<string | undefined> => {
     if (archivedSessionFilter()?.(id) === true || (ctx.get('agents')?.get(SessionId(id)) !== undefined && !away(id))) return undefined
@@ -2163,18 +2164,21 @@ export function apply(ctx: Context, bootConfig: Config): void {
   const goalPickup = config.goalPickup === false ? undefined : new GoalPickup({
     read: id => { try { const agent = ctx.get('agents')?.get(SessionId(id)); return agent === undefined || archivedSessionFilter()?.(id) === true || away(id) ? undefined : { idle: agent.status === 'idle', goal: goalsApi()?.get?.(agent) } } catch { return undefined } },
     resume: (id, ref) => { const agent = ctx.get('agents')?.get(SessionId(id)), goals = goalsApi(); if (agent === undefined || typeof goals?.resume !== 'function') throw new Error('goals service unavailable'); goals.resume(agent, ref) },
+    disarm: id => { const agent = ctx.get('agents')?.get(SessionId(id)); if (agent !== undefined) goalsApi()?.disarm?.(agent) },
     audit: row => { ownerDelegates.audit({ id: null, name: 'a2a-net' }, { method: 'TIMER', url: '/__dsh_a2a/goal-pickup' }, row) },
     ...(goalStore !== undefined ? { store: goalStore, wake: wakeForGoal } : {}),
     run: (what, work) => unattended(logger, what, work),
   })
   if (goalPickup !== undefined) {
     ctx.on('session/event', (session, event) => {
-      if (event.type !== 'turn/start' && event.type !== 'turn/end' && event.type !== 'user/message') return
+      if (event.type !== 'turn/start' && event.type !== 'turn/end' && event.type !== 'user/message' && event.type !== 'assistant/message' && event.type !== 'tool/result') return
       unattended(logger, 'a2a: goal pickup', () => {
         const agent = ctx.get('agents')?.get(session.id)
         if (agent?.session !== session) return
         if (event.type === 'turn/start') goalPickup.began(String(session.id))
         else if (event.type === 'turn/end') goalPickup.ended(String(session.id), event.data.reason)
+        else if (event.type === 'assistant/message') goalPickup.answered(String(session.id))
+        else if (event.type === 'tool/result') goalPickup.result(String(session.id), toolError(event.data.message))
         else if (isOwnerSpoke((event.data as { readonly source?: unknown } | undefined)?.source)) goalPickup.spoke(String(session.id))
       })
     })
@@ -2184,6 +2188,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
       if (settled === undefined) start(); else void settled.then(start, () => {})
     }
     ctx.effect(() => () => { goalPickup.end() }, 'a2a: goal pickup')
+    registerGoalRest({ ctx, rest: (id, ms) => goalPickup.rest(id, ms) })
   }
   ctx.on('session/event', (session, event) => {
     if (event.type !== 'tool/result' || event.data.message.isError !== true) return
@@ -2234,7 +2239,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
   const outside = (): OutsideSessions => {
     if (Date.now() - storedAskedAt >= 60_000 && ctx.get('sessionController') !== undefined) void readStored().catch(() => { /* asked again after a minute */ })
     const isArchived = archivedSessionFilter()
-    const goalNow = (agent: Agent): SessionGoal | undefined => { try { const goal = sessionGoalFrom(goalsApi()?.get?.(agent), true), pickup = goalPickup?.told(String(agent.id)); return goal !== undefined && pickup !== undefined ? { ...goal, pickup } : goal } catch { return undefined } }
+    const goalNow = (agent: Agent): SessionGoal | undefined => { try { const goal = sessionGoalFrom(goalsApi()?.get?.(agent), true), pickup = goalPickup?.told(String(agent.id)); return goal === undefined ? undefined : goalWithPickup(goal, pickup) } catch { return undefined } }
     const ids = [...new Set([...liveRoots.keys(), ...stored.keys()])].filter(id => !joinedSessions.has(id) && isArchived?.(id) !== true && (stored.get(id)?.talk ?? liveRoots.has(id)))
     return {
       total: ids.length,
@@ -2242,7 +2247,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
         const agent = liveRoots.get(id), saved = stored.get(id)
         const base = agent !== undefined ? goalNow(agent) : saved?.old === true ? undefined : saved?.goal
         const pickup = agent === undefined && base !== undefined ? goalPickup?.told(id) : undefined
-        const goal = pickup !== undefined && base !== undefined ? { ...base, pickup } : base
+        const goal = base === undefined ? undefined : goalWithPickup(base, pickup)
         return goal === undefined || goal.why === 'complete' ? [] : [{
           id,
           name: agent !== undefined ? nodeMetadataOf(agent).name : (ownerSeatNames[id] ?? saved?.name ?? id),
