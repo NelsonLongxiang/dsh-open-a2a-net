@@ -3000,6 +3000,10 @@ export function apply(ctx: Context, bootConfig: Config): void {
         const words = kept.take(id).length
         if (words > 0) logger.info(`a2a: seat ${id8(id)} left the network, and what was kept for it is dropped (${String(words)})`)
       }
+      for (const id of counted.keys()) if (sessionLogOnDisk(id) === undefined) counted.delete(id)
+      if (!joinedCorruptHold) {
+        for (const map of [droppedAt, openInPageAt]) for (const id of map.keys()) if (!liveRoots.has(id) && !joinedSessions.has(id)) map.delete(id)
+      }
       // A session told something while it was being unloaded, or whose wake was refused, is asked awake again.
       for (const id of kept.sessions()) sayKept(id)
     }

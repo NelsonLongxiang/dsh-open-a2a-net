@@ -5,7 +5,7 @@
 import { mkdtempSync } from '../temp-dirs.ts'
 import { describe, expect, it, vi } from 'vitest'
 import { randomBytes } from 'node:crypto'
-import { appendFileSync, mkdirSync, statSync, truncateSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdirSync, readFileSync, rmSync, statSync, truncateSync, utimesSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { isWakeExcludedSession } from '../../src/config.ts'
@@ -20,6 +20,8 @@ import WebServer from '@deepseek-ai/dsh-host-webserver'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { apply, Config as ConfigSchema, type Config } from '../../src/index.ts'
+import { IDLE_UNLOAD_SWEEP_INTERVAL_MS } from '../../src/superagent/host/member-idle-unload.ts'
+import { issueOwnerDelegate } from '../../src/superagent/host/owner-delegate.ts'
 import { countLogHeapBytes } from '../../src/log-heap-estimate.ts'
 import {
   WAKE_HEAP_BUDGET_RATIO,
@@ -857,6 +859,92 @@ describe('#990 the wake guard on a host', () => {
       expect(state.wakeGuard.heapSizeLimitMiB).toBe(4288)
       expect(state.wakeGuard.recentBlocked.some(b => b.id === bigId && b.reason === 'heap-expansion' && b.estimatedExpansionBytes === 960 * MIB)).toBe(true)
     } finally {
+      await host.dispose()
+    }
+  })
+
+  it('keeps counted across sweeps while the log exists on disk, drops counted once the log is gone, and cleans droppedAt on leave', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'a2a-capped-trackers-'))
+    const stayId = '77777777-0000-4000-8000-000000000071'
+    const leaveId = '77777777-0000-4000-8000-000000000072'
+    writeJoined(home, [stayId, leaveId])
+    const stayLog = writeSessionLog(home, stayId, 0)
+    const leaveLog = writeSessionLog(home, leaveId, 0)
+    const bigLine = `${JSON.stringify({ type: 'assistant/message', seq: 1, data: { text: 'a'.repeat(30) } })}\n`
+    const bigContent = bigLine.repeat(7_500)
+    const fixedTime = new Date(Math.floor(Date.now() / 1000) * 1000)
+    writeFileSync(stayLog, '{}\n')
+    writeFileSync(leaveLog, bigContent)
+    utimesSync(leaveLog, fixedTime, fixedTime)
+    const beforeMtime = statSync(leaveLog).mtimeMs
+
+    const ownerToken = issueOwnerDelegate(join(home, 'a2a', 'owner-delegates.json'), 'd-wake', 30, {
+      read: p => { try { return readFileSync(p, 'utf8') } catch { return undefined } },
+      write: (p, text) => { writeFileSync(p, text) },
+      now: () => new Date(),
+      random: () => ({ id: 'd-wake', token: 'dshod_wake-cap-test' }),
+    }).token
+
+    const host = await createHost(home, { wakeMemoryBudgetMiB: 20, teamScope: false, originClaimWindow: true })
+    host.ctx.provide('a2aWakeMemoryReader' as never, (() => ({ rss: 6 * MIB, heapUsed: 6 * MIB, heapSizeLimit: 40 * MIB })) as never)
+    host.ctx.provide('sessionController', {
+      list: async () => ({ items: [{ sessionId: stayId, projections: { values: {} } }, { sessionId: leaveId, projections: { values: {} } }] }),
+      resolveAgent: async (id: string) => ({ agent: fakeAgent(id) }),
+    } as never)
+    host.ctx.provide('sessionPersistence', { list: async () => [{ header: { id: stayId } }, { header: { id: leaveId } }] } as never)
+    const countCallsFor = (log: string) => vi.mocked(countLogHeapBytes).mock.calls.filter(([p]) => p === log).length
+    const stateRow = async (id: string) => ((await (await fetch(`${host.url}/__dsh_a2a/state`)).json()) as { sessions: Array<{ id: string; asleepSince?: number }> }).sessions.find(s => s.id === id)
+    const wakeRow = async (id: string) => ((await (await fetch(`${host.url}/__dsh_a2a/user/sessions`, { headers: { 'X-DSH-Owner-Delegate': ownerToken } })).json()) as { sessions: Array<{ id: string; wake?: { takes: number; limit: number } }> }).sessions.find(s => s.id === id)?.wake
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    try {
+      host.start()
+      await vi.waitFor(() => { expect(countCallsFor(stayLog)).toBe(1); expect(countCallsFor(leaveLog)).toBe(1) }, 5_000)
+
+      // Load both joined sessions, then dispose both at a distinct timestamp so droppedAt records their sleep time.
+      const stayAgent = fakeAgent(stayId), leaveAgent = fakeAgent(leaveId)
+      for (const [id, ag] of [[stayId, stayAgent], [leaveId, leaveAgent]] as const) {
+        host.agents.map.set(id, ag)
+        host.ctx.emit('agent/created', { agent: ag })
+      }
+      const disposedAt = Date.now() + 60_000
+      const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(disposedAt)
+      try {
+        for (const [id, ag] of [[stayId, stayAgent], [leaveId, leaveAgent]] as const) {
+          host.agents.map.delete(id)
+          host.ctx.emit('agent/disposed', { agent: ag })
+        }
+      } finally { nowSpy.mockRestore() }
+
+      expect((await stateRow(stayId))?.asleepSince).toBe(disposedAt)
+      expect((await stateRow(leaveId))?.asleepSince).toBe(disposedAt)
+      const initialWake = await vi.waitFor(async () => { const w = await wakeRow(leaveId); expect(w).toBeDefined(); return w! }, 5_000)
+      expect(initialWake.limit).toBe(20)
+      expect(countCallsFor(leaveLog)).toBe(1)
+
+      // Leave the network (neither joined nor loaded) and sweep twice: droppedAt is cleaned, counted is preserved while the log remains on disk.
+      expect((await fetch(`${host.url}/__dsh_a2a/leave`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: leaveId }) })).status).toBe(200)
+      await vi.advanceTimersByTimeAsync(IDLE_UNLOAD_SWEEP_INTERVAL_MS)
+      await vi.advanceTimersByTimeAsync(IDLE_UNLOAD_SWEEP_INTERVAL_MS)
+      expect((await fetch(`${host.url}/__dsh_a2a/join`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: leaveId }) })).status).toBe(200)
+
+      // Re-asking the owner list immediately shows wake without recounting the log.
+      expect(await wakeRow(leaveId)).toStrictEqual(initialWake)
+      expect(countCallsFor(leaveLog)).toBe(1)
+      // droppedAt was cleaned on sweep so asleepSince fell back to boot time; stayId keeps disposedAt.
+      expect((await stateRow(leaveId))?.asleepSince).toBeLessThan(disposedAt)
+      expect((await stateRow(stayId))?.asleepSince).toBe(disposedAt)
+
+      // Once the log is removed from disk and a sweep runs, counted drops the entry even though the session is joined.
+      rmSync(leaveLog)
+      await vi.advanceTimersByTimeAsync(IDLE_UNLOAD_SWEEP_INTERVAL_MS)
+      // Restoring the exact same log bytes + mtimeMs proves counted truly dropped it (must return undefined first and recount).
+      writeFileSync(leaveLog, bigContent)
+      utimesSync(leaveLog, fixedTime, fixedTime)
+      expect(statSync(leaveLog).mtimeMs).toBe(beforeMtime)
+      expect(await wakeRow(leaveId)).toBeUndefined()
+      await vi.waitFor(() => { expect(countCallsFor(leaveLog)).toBe(2) }, 5_000)
+    } finally {
+      vi.useRealTimers()
       await host.dispose()
     }
   })

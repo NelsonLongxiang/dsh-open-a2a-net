@@ -128,4 +128,20 @@ describe('questions for a machine', () => {
     asks.end()
     expect(await Promise.all([wPage, pEnd])).toEqual([undefined, undefined])
   })
+
+  it('sweeps idle lines past AWAY_MS on next() while preserving live reporters', async () => {
+    const asks = new MachineAsks()
+    const lineCount = () => (asks as unknown as { lines: Map<string, unknown> }).lines.size
+    const liveWait = asks.next('live-reporter', HERE, 'page')
+    for (let i = 0; i < 10; i++) await asks.next(`old-${String(i)}`, AbortSignal.abort(), 'page')
+    expect(lineCount()).toBe(11)
+    await vi.advanceTimersByTimeAsync(30_001)
+    const fresh = asks.next('fresh-reporter', HERE, 'page')
+    expect(lineCount()).toBe(2)
+    expect(asks.hears('live-reporter', 'page')).toBe(true)
+    expect(asks.hears('fresh-reporter', 'page')).toBe(true)
+    expect(asks.hears('old-0', 'page')).toBe(false)
+    asks.end()
+    expect(await Promise.all([liveWait, fresh])).toEqual([undefined, undefined])
+  })
 })

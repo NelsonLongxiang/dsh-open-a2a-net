@@ -15,8 +15,8 @@ import { validOwnerScope, type OwnerAction } from './owner-delegate-scope.ts'
 export const PAIRING_TTL_MS = 10 * 60_000
 /** At most this many pairings wait at once on a node. */
 export const PAIRINGS_PENDING_MAX = 3
-/** Starts one address may make per window, and the window. */
-export const PAIRING_STARTS_PER_ADDRESS = 5, PAIRING_START_WINDOW_MS = 10 * 60_000
+/** Starts one address may make per window, the window, and the maximum distinct addresses tracked per window. */
+export const PAIRING_STARTS_PER_ADDRESS = 5, PAIRING_START_WINDOW_MS = 10 * 60_000, PAIRING_STARTS_MAX = 1024
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
 
 /** What the owner sees of a pairing on the team page: never its secret, never a token. */
@@ -49,11 +49,20 @@ export class OwnerPairings {
    */
   constructor(private readonly now: () => number = () => Date.now(), private readonly random: () => { readonly id: string; readonly secret: string; readonly code: string } = () => ({ id: randomUUID(), secret: randomBytes(32).toString('base64url'), code: pairingCode() })) {}
 
+  /** Drop start timestamps outside the active rate-limit window. */
+  private pruneStarts(at: number): void {
+    for (const [address, times] of this.starts) {
+      const kept = times.filter(t => t > at - PAIRING_START_WINDOW_MS)
+      if (kept.length === 0) this.starts.delete(address)
+      else this.starts.set(address, kept)
+    }
+  }
+
   /** Expire what is old (an approved pairing never collected issued nothing, so nothing needs revoking). */
   sweep(): void {
     const at = this.now()
     for (const [id, p] of this.pairings) if (p.expires <= at) this.pairings.delete(id)
-    for (const [address, times] of this.starts) { const kept = times.filter(t => t > at - PAIRING_START_WINDOW_MS); if (kept.length === 0) this.starts.delete(address); else this.starts.set(address, kept) }
+    this.pruneStarts(at)
   }
 
   /**
@@ -71,8 +80,11 @@ export class OwnerPairings {
     const life = days === undefined ? 30 : days
     if (typeof life !== 'number' || !Number.isInteger(life) || life < 1 || life > 365) return { ok: false, code: 'input', error: 'days is a whole number from 1 to 365' }
     const at = this.now()
-    const recent = (this.starts.get(address) ?? []).filter(t => t > at - PAIRING_START_WINDOW_MS)
+    this.pruneStarts(at)
+    const recent = this.starts.get(address) ?? []
     if (recent.length >= PAIRING_STARTS_PER_ADDRESS) return { ok: false, code: 'rate', error: 'too many pairing requests from this address; try again in a few minutes' }
+    // Fail closed for unseen addresses when the window table is full so address-rotation floods cannot evict active rate limits.
+    if (recent.length === 0 && this.starts.size >= PAIRING_STARTS_MAX) return { ok: false, code: 'rate', error: 'too many pairing requests right now; try again in a few minutes' }
     if ([...this.pairings.values()].filter(p => p.expires > at && p.state === 'waiting').length >= PAIRINGS_PENDING_MAX) return { ok: false, code: 'busy', error: `${String(PAIRINGS_PENDING_MAX)} pairings already wait for the owner; try again when one is answered or expires` }
     this.starts.set(address, [...recent, at])
     const { id, secret, code } = this.random()
