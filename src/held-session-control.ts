@@ -5,6 +5,7 @@
  * Machine refusals carry only `code` (and `confirm`) on the wire and map to host-owned wording via `NOT_SAID`.
  * @module @nelsonlongxiang/dsh-open-a2a-net/held-session-control
  */
+import { posix, win32 } from 'node:path'
 import { dshOpenInfo, openDshSession, type DshOpenDeps } from './dsh-open.ts'
 import type { HarnessDid, HarnessDoes } from './harness-sessions.ts'
 import type { MachineAsks } from './machine-asks.ts'
@@ -131,10 +132,16 @@ export async function heldAnswer(d: HeldDeps, proof: DeferredOwnerProof, f: Reco
   }, () => d.auditRefusal(proof, 'answer', id, reqId.auditRequestId, 'request-id-conflict'))
 }
 
+/** What to do next about a refusal that means something else at the other addresses. */
+const OPEN_NEXT: Readonly<Record<string, string>> = {
+  busy: 'retry in a little while with the same request_id; when every slot is taken, stop one of the sessions a2a-net opened on that machine',
+  'unknown-session': 'choose one of machines[].closed on GET /__dsh_a2a/user/session/open',
+}
+
 /** Open a session of this host (`harness: 'dsh'`), or one on a machine whose report program runs with `--open`, where the browser has to be known. */
 export async function heldOpen(d: HeldDeps, proof: DeferredOwnerProof, f: Record<string, unknown>, reqId: ReqIds): Promise<HeldOutcome> {
   const delegate = proof.delegate ?? { id: null, name: 'browser-owner' }
-  const deny = (status: number, code: string, error: string): HeldOutcome => { d.auditRefusal(proof, 'open', undefined, reqId.auditRequestId, code); return { status, response: { ok: false, code, error } } }
+  const deny = (status: number, code: string, error: string, next?: string): HeldOutcome => { d.auditRefusal(proof, 'open', undefined, reqId.auditRequestId, code); return { status, response: { ok: false, code, error, ...(next !== undefined ? { next } : {}) } } }
   const owned = ownerOnlySpeaker(f.speaker, { delegate, scope: proof.scope, callerTaint: '' })
   if (!owned.ok) return deny(owned.status, owned.code, owned.error)
   const { speaker } = owned, { harness } = f, requestId = reqId.clientRequestId
@@ -142,6 +149,7 @@ export async function heldOpen(d: HeldDeps, proof: DeferredOwnerProof, f: Record
   const who = [proof.delegate?.id ?? null, proof.onBehalfOf?.id ?? null, proof.onBehalfOf?.name ?? null, speaker], line = { action: 'open', harness, speaker, request_id: reqId.auditRequestId }
   const conflict = (): void => d.auditRefusal(proof, 'open', undefined, reqId.auditRequestId, 'request-id-conflict')
   if (harness === 'dsh') {
+    if (f.session !== undefined) return deny(400, 'session', 'a session of this host is not closed: speak to it, that wakes it', 'send the words with POST /__dsh_a2a/user/session/prompt, or leave session out to open a new one')
     const { dshOpen } = d, { workspace, preset } = f
     return await once(d, d.openIdem, requestId, JSON.stringify([harness, workspace, preset, ...who]), async () => {
       const can = dshOpen === undefined ? undefined : await dshOpenInfo(dshOpen), into = can?.workspaces.find(w => w.id === workspace)
@@ -160,7 +168,15 @@ export async function heldOpen(d: HeldDeps, proof: DeferredOwnerProof, f: Record
       return { status: 200, response: { ok: true, id: out.id, workspace: into.id, ...(out.preset !== undefined ? { preset: out.preset } : {}), ...(out.joined ? {} : { joined: false }), request_id: requestId } }
     }, conflict)
   }
-  const { machine, home, folder } = f
+  const { machine, home, folder, session } = f
+  if (session !== undefined && (typeof session !== 'string' || !REPORTED_ID_SHAPE.test(session))) {
+    return deny(400, 'session', 'session must be a closed session id (<harness>:<id>)')
+  }
+  const sessionHarness = typeof session === 'string' ? session.slice(0, session.indexOf(':')) : undefined
+  if (sessionHarness !== undefined && harness !== undefined && harness !== sessionHarness) {
+    return deny(400, 'session', 'session id does not match harness')
+  }
+  const targetHarness = sessionHarness !== undefined ? sessionHarness : harness
   const asksFirst = f.asks_first === undefined ? true : f.asks_first
   if (typeof asksFirst !== 'boolean') return deny(400, 'asks_first', 'asks_first must be a boolean')
   const name = f.name
@@ -171,7 +187,7 @@ export async function heldOpen(d: HeldDeps, proof: DeferredOwnerProof, f: Record
   if (effort !== undefined && (typeof effort !== 'string' || effort.trim() === '' || effort.length > 64 || /[\r\n]/.test(effort))) return deny(400, 'effort', 'effort must be a non-empty string up to 64 characters')
   const browser = browserIn(f.browser)
   if (browser === undefined) return deny(400, 'browser', NOT_SAID.browser![1])
-  return await once(d, d.openIdem, requestId, JSON.stringify([harness, machine, home, folder, asksFirst, name, model, effort, ...who]), async () => {
+  return await once(d, d.openIdem, requestId, JSON.stringify([targetHarness, machine, home, session ?? null, folder, asksFirst, name, model, effort, ...who]), async () => {
     const openers = d.reports?.openers(r => d.asks.hears(r, 'does')) ?? []
     const opener = openers.find(o => o.machine.id === machine && o.home === home)
     if (opener === undefined) {
@@ -180,19 +196,35 @@ export async function heldOpen(d: HeldDeps, proof: DeferredOwnerProof, f: Record
       d.auditRefusal(proof, 'open', undefined, reqId.auditRequestId, 'machine-silent')
       return silent(known)
     }
-    if (typeof harness !== 'string' || !opener.opens.includes(harness)) return deny(409, 'harness', `${opener.machine.name} does not open this harness`)
-    if (typeof folder !== 'string' || !opener.folders.includes(folder)) return deny(400, 'folder', `folder is not in ${opener.machine.name}'s allowed directory list`)
+    if (typeof targetHarness !== 'string' || !opener.opens.includes(targetHarness)) return deny(409, 'harness', `${opener.machine.name} does not open this harness`)
+    // A program that knows of no closed sessions would open a new one in that folder.
+    if (session !== undefined && opener.closed === undefined) {
+      return deny(404, 'unknown-session', `${opener.machine.name} tells of no closed sessions: the a2a-net there is older`, 'upgrade a2a-net on that machine and start a2a-net user report --open again')
+    }
+    const closedEntry = opener.closed?.find(c => c.id === session)
+    if (session === undefined) {
+      if (typeof folder !== 'string' || !opener.folders.includes(folder)) return deny(400, 'folder', `folder is not in ${opener.machine.name}'s allowed directory list`)
+    } else {
+      if (folder !== undefined && (typeof folder !== 'string' || !(posix.isAbsolute(folder) || win32.isAbsolute(folder)))) return deny(400, 'folder', 'folder must be an absolute path')
+      if (closedEntry !== undefined && folder !== undefined && folder !== closedEntry.folder) return deny(400, 'folder', 'folder does not match this closed session')
+      if (closedEntry !== undefined && name !== undefined && name.trim() !== closedEntry.name) return deny(400, 'name', 'name does not match this closed session')
+    }
     const what: HarnessDoes = {
-      do: 'open', harness, folder, asksFirst,
+      do: 'open', harness: targetHarness, asksFirst,
+      ...(typeof session === 'string' ? { session } : {}),
+      ...(typeof folder === 'string' ? { folder } : {}),
       ...(name !== undefined ? { name: name.trim() } : {}),
       ...(model !== undefined ? { model: model.trim() } : {}),
       ...(effort !== undefined ? { effort: effort.trim() } : {}),
     }
-    const audit = { ...line, machine: opener.machine.id, asksFirst, browser: browserAudit(browser), phase: 'accepted' }
+    const audit = { ...line, harness: targetHarness, ...(typeof session === 'string' ? { target: session } : {}), machine: opener.machine.id, asksFirst, browser: browserAudit(browser), phase: 'accepted' }
     if (!proof.commit(audit)) return { status: 503, response: {}, auditRefused: true }
-    return await forward(d, opener, what, requestId, browser, audit, proof, did => {
+    const out = await forward(d, opener, what, requestId, browser, audit, proof, did => {
       proof.commit({ ...audit, phase: 'delivered', target: did.id })
-      return { ok: true, id: did.id, harness, machine: opener.machine, folder, asksFirst, speaker, request_id: requestId }
+      const resolvedFolder = did.folder ?? (typeof folder === 'string' ? folder : closedEntry?.folder)
+      return { ok: true, id: did.id, harness: targetHarness, machine: opener.machine, ...(resolvedFolder !== undefined ? { folder: resolvedFolder } : {}), asksFirst, speaker, request_id: requestId }
     })
+    const next = OPEN_NEXT[String(out.response.code)]
+    return next === undefined ? out : { ...out, response: { ...out.response, next } }
   }, conflict)
 }

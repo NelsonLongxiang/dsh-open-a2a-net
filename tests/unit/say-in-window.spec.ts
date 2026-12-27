@@ -13,10 +13,11 @@ const pasted = (text: string): string => `\u001b[200~${text}\u001b[201~`, ASIDE 
 async function at(first: Partial<Desk> = {}) {
   const desk = deskWith(first), folder = join(desk.home, 'cli'), logged: string[] = [], file = (name: string): string => join(folder, name)
   vi.stubEnv('PATH', desk.path); vi.resetModules(); mkdirSync(folder); writeFileSync(file('browsers.json'), JSON.stringify({ [MINE.mark]: { name: MINE.name, allowed: true, at: 1 } }))
-  const code = await import('../../cli/say.mjs'), begin = (): (asked: object) => Promise<object> => code.sayer(desk.home, folder, (text: string) => { logged.push(text) })
+  const code = await import('../../cli/say.mjs'), begin = (): ((asked: object) => Promise<object>) & { whose(session: string, text: string, time?: number): object | undefined } => code.sayer(desk.home, folder, (text: string) => { logged.push(text) })
   let program = begin(), n = 0
   return {
     ...desk, ...code, file, logged, startAgain: () => { program = begin() },
+    whose: (text: string, { session = desk.id, time = Date.now() } = {}) => program.whose(session, text, time),
     say: (text: string, more: object = {}) => program({ session: desk.id, text, request_id: `r-${String(++n)}`, browser: MINE, ...more }),
     notes: () => existsSync(file('said.jsonl')) ? readFileSync(file('said.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line) as Record<string, any>) : [],
   }
@@ -176,6 +177,19 @@ describe('words that were typed', () => {
     d.log({ type: 'queue-operation', operation: 'enqueue' }); d.session({ status: 'busy', statusUpdatedAt: Date.now() }); expect(await said).toEqual({ code: 'window', why: 'unsent' })
   })
   it('are looked for in the session\'s own records when the typing itself went wrong', async () => { const d = await at({ breaks: 'after' }); expect(await d.say('a secret plan')).toEqual({ delivered: 'steered' }); expect(d.logged).toEqual([expect.stringContaining('something went wrong')]); expect(d.logged[0]).not.toContain('secret') })
+  it('are known again on the page as the owner\'s, also after the program was started again; what came another way is not', async () => {
+    const d = await at(), speaker = { kind: 'owner', id: 'u-1', name: 'Morgan' }, known = () => [d.whose('one\ntwo'), d.whose('from a home that does not say who'), d.whose('typed there'), d.whose('one\ntwo', { session: 'claude-code:other' })]
+    expect(await d.say('one\r\ntwo ', { speaker })).toEqual({ delivered: 'steered' }); expect(await d.say('from a home that does not say who')).toMatchObject({ delivered: expect.any(String) }); expect(await d.say('/clear')).toEqual({ code: 'command' })
+    const all = [speaker, { kind: 'owner', id: 'owner', name: 'owner' }, undefined, undefined]; expect(known()).toEqual(all); expect(d.whose('/clear')).toBeUndefined()
+    d.startAgain(); expect(known()).toEqual(all); expect(d.notes()[0]).toMatchObject({ speaker })
+  })
+  it('but not when the same were written down before they came, or long after; those that waited there are written down when their turn comes', async () => {
+    const d = await at(), MIN = 60_000, known = (words: string, from = 0) => { const now = Date.now(); return [-60, -1, 0, 1, 60, 600].map(min => d.whose(words, { time: now + (from + min) * MIN }) !== undefined) }
+    expect(await d.say('go on')).toEqual({ delivered: 'steered' }); d.session({ status: 'busy' }); d.set({ takes: 'log' }); expect(await d.say('and on')).toEqual({ delivered: 'queued' })
+    const steered = [false, false, true, true, false, false], queued = [false, false, true, true, true, false]; expect([known('go on'), known('and on')]).toEqual([steered, queued])
+    // The program is started again two hours later.
+    writeFileSync(d.file('said.jsonl'), d.notes().map(note => `${JSON.stringify({ ...note, at: new Date(Date.parse(note.at) - 120 * MIN).toISOString() })}\n`).join('')); d.startAgain(); expect([known('go on', -120), known('and on', -120)]).toEqual([steered, queued])
+  })
   it('leave two lines: when, from which browser, into which window, how many characters, what came of it, and none of the words', async () => {
     const d = await at(); await d.say('a secret plan', { request_id: 'one' })
     const line = { at: expect.any(String), request_id: 'one', session: 'claude-code:one', browser: { name: MINE.name, mark: 'aaaaaaaa' }, characters: 13, words: expect.stringMatching(/^[0-9a-f]{64}$/), window: 'Terminal ttys901', typed: true }

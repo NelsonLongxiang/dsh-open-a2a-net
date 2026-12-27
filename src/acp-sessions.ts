@@ -9,6 +9,7 @@ import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import { ACP_HARNESSES, type AcpHarness } from './acp-harnesses.ts'
 import { AcpProcess, AcpRpcError, clip } from './acp-process.ts'
+import { DEFAULT_CLOSED_PROBE, safeRawId, type ClosedSession, type ClosedSessionProbe } from './closed-sessions.ts'
 import type { BrokenOff } from './session-events-page.ts'
 import { SessionFile } from './session-file.ts'
 import { unattended } from './unattended.ts'
@@ -54,7 +55,7 @@ export interface AcpSession {
   readonly mtimeMs: number
 }
 export class AcpRefusal extends Error {
-  constructor(readonly code: 'harness' | 'folder' | 'not-signed-in' | 'unknown-session' | 'busy' | 'model' | 'option' | 'request-id-conflict' | 'failed', message: string) {
+  constructor(readonly code: 'harness' | 'folder' | 'name' | 'not-signed-in' | 'unknown-session' | 'busy' | 'in-window' | 'model' | 'option' | 'request-id-conflict' | 'failed', message: string) {
     super(message); this.name = 'AcpRefusal'
   }
 }
@@ -66,11 +67,15 @@ export interface AcpSessionsOptions {
   readonly stopMs?: number; readonly closeMs?: number; readonly harnesses?: readonly AcpHarness[]
   /** Optional allowlist validator called on both `open` and idle `resume` (guards against directory-swap TOCTOU). */
   readonly validateFolder?: (folder: string) => string | undefined
+  /** Read-only probe for closed native sessions and open-window checks (injectable in tests). */
+  readonly closedProbe?: ClosedSessionProbe
 }
 
 interface RawOpt { readonly id: string; readonly category?: string; readonly currentValue?: string; readonly options: readonly { readonly value: string; readonly name: string; readonly description?: string }[] }
 interface Stored {
   readonly harness: string; readonly folder: string; readonly cliHome: string; name: string; customName?: boolean
+  /** True when adopted from a closed native terminal session (writes back to its original store). */
+  readonly adopted?: true
   asksFirst: boolean; model?: string; effort?: string; said?: { readonly text: string; readonly at: number }; pgid?: number
   stoppedByHuman?: boolean; mtimeMs: number; config?: readonly RawOpt[]
   /** The number of the request that opened it. */
@@ -118,6 +123,7 @@ function isStored(value: unknown): value is Stored {
   if (r.request !== undefined && typeof r.request !== 'string') return false
   if (r.effort !== undefined && typeof r.effort !== 'string') return false
   if (r.customName !== undefined && typeof r.customName !== 'boolean') return false
+  if (r.adopted !== undefined && r.adopted !== true) return false
   if (r.stoppedByHuman !== undefined && typeof r.stoppedByHuman !== 'boolean') return false
   if (r.left !== undefined && !['error', 'exited'].includes((r.left as { why?: unknown } | null)?.why as string)) return false
   return true
@@ -216,10 +222,12 @@ export class AcpSessions {
   private readonly live = new Map<string, Live>()
   private readonly procs = new Set<AcpProcess>()
   private readonly closing = new Set<Promise<void>>()
+  private readonly adopting = new Set<string>()
   private readonly sweepTimer: NodeJS.Timeout
   private readonly now: () => number; private readonly idleMs: number; private readonly most: number
   private readonly handshakeMs: number; private readonly stopMs: number; private readonly closeMs: number
   private readonly harnesses: readonly AcpHarness[]
+  private readonly closedProbe: ClosedSessionProbe
   private readonly endedSignal: Promise<void>; private resolveEnded!: () => void
   private reserved = 0; private ended = false; private endOp?: Promise<void>
 
@@ -236,6 +244,7 @@ export class AcpSessions {
     this.most = opt.most ?? 8; this.handshakeMs = opt.handshakeMs ?? 60_000
     this.stopMs = opt.stopMs ?? STOP_MS; this.closeMs = opt.closeMs ?? CLOSE_MS
     this.harnesses = opt.harnesses ?? ACP_HARNESSES
+    this.closedProbe = opt.closedProbe ?? DEFAULT_CLOSED_PROBE
     this.endedSignal = new Promise<void>(r => { this.resolveEnded = r })
     this.store = new SessionFile<Stored>({ path: join(opt.dir, 'sessions.json'), what: 'acp sessions', warn: m => opt.log.warn('%s', m) })
     for (const [id, raw] of [...this.store.entries()]) {
@@ -251,10 +260,34 @@ export class AcpSessions {
   }
 
   installed(): string[] { return this.harnesses.filter(h => h.file(this.opt.home) !== undefined).map(h => h.id) }
+  /** Sessions of the harnesses' own that were closed, in the folders allowed here, newest first (at most 30). `leaves`: folders whose sessions are left out. */
+  closed(leaves?: (folder: string) => boolean): ClosedSession[] {
+    return this.closedProbe.list(this.opt.home, {
+      harnesses: this.installed(),
+      validateFolder: f => leaves?.(f) === true ? undefined : this.tryResolveFolder(f),
+      heldIds: new Set(this.store.keys()),
+      ignorePids: this.ownPids(),
+    })
+  }
+  /**
+   * A session that somebody opened in a window goes to that window: at once when it rests, else when what was taken in is said and done. A question it waits
+   * with is taken back: whoever is at the window does not see it, and the session would stay here for good.
+   */
+  reconcileNativeWindows(): void {
+    const open = new Map<string, ReadonlySet<string> | undefined>(), own = this.ownPids()
+    for (const [id, rec] of [...this.store]) {
+      if (!this.windowsFind(rec)) continue
+      if (!open.has(rec.harness)) open.set(rec.harness, this.closedProbe.openIds(this.opt.home, rec.harness, own))
+      if (open.get(rec.harness)?.has(rawIdOf(id, rec.harness)) !== true) continue
+      const live = this.live.get(id)
+      if (live?.turn !== undefined && live.asks.length > 0) unattended(this.opt.log, `acp yield stop ${id}`, async () => { await this.stop(id) })
+      else this.releaseToWindow(id)
+    }
+  }
   logOf(id: string): string | undefined {
     const rec = this.store.get(id)
     if (!rec) return undefined
-    return this.harnesses.find(h => h.id === rec.harness)?.log?.(this.opt.home, join(this.opt.dir, 'harnesses', rec.harness), rawIdOf(id, rec.harness))
+    return this.harnesses.find(h => h.id === rec.harness)?.log?.(this.opt.home, join(this.opt.dir, 'harnesses', rec.harness), rawIdOf(id, rec.harness), rec.adopted === true)
   }
   list(): AcpSession[] {
     return [...this.store.entries()].map(([id, r]) => {
@@ -264,13 +297,16 @@ export class AcpSessions {
     })
   }
   /** Under the number of one `request` one session, also when this program was started anew before anybody heard of it. */
-  async open(ask: { harness: string; folder: string; name?: string; asksFirst: boolean; model?: string; effort?: string; request?: string }): Promise<string> {
+  async open(ask: { harness: string; session?: string; folder?: string; name?: string; asksFirst: boolean; model?: string; effort?: string; request?: string }): Promise<string> {
     this.notEnded()
+    const harness = this.harness(ask.harness)
+    if (ask.session !== undefined) return await this.adopt(harness, ask as typeof ask & { readonly session: string })
+    if (ask.folder === undefined) throw new AcpRefusal('folder', 'folder is required when opening a new session')
     const folder = this.resolveFolder(ask.folder)
-    const harness = this.harness(ask.harness), cliHome = join(this.opt.dir, 'cli-homes', randomUUID())
+    const cliHome = join(this.opt.dir, 'cli-homes', randomUUID())
     const before = ask.request === undefined ? undefined : [...this.store.entries()].find(([, rec]) => rec.request === ask.request)
     if (before !== undefined) {
-      if (before[1].harness !== harness.id || before[1].folder !== folder || before[1].asksFirst !== ask.asksFirst) throw new AcpRefusal('request-id-conflict', 'That number opened another session')
+      if (before[1].adopted === true || before[1].harness !== harness.id || before[1].folder !== folder || before[1].asksFirst !== ask.asksFirst) throw new AcpRefusal('request-id-conflict', 'That number opened another session')
       return before[0]
     }
     let boundId: string | undefined, proc: AcpProcess | undefined
@@ -294,19 +330,77 @@ export class AcpSessions {
       throw asRefusal(error)
     }
   }
+
+  private async adopt(harness: AcpHarness, ask: { harness: string; session: string; folder?: string; name?: string; asksFirst: boolean; model?: string; effort?: string; request?: string }): Promise<string> {
+    const id = ask.session
+    if (!id.startsWith(`${harness.id}:`)) throw new AcpRefusal('unknown-session', `Session id does not match harness: ${id}`)
+    const rawId = rawIdOf(id, harness.id)
+    if (!safeRawId(rawId)) throw new AcpRefusal('unknown-session', `Invalid session id: ${id}`)
+    const before = ask.request === undefined ? undefined : [...this.store.entries()].find(([, rec]) => rec.request === ask.request)
+    if (before !== undefined) {
+      const sameFolder = ask.folder === undefined || before[1].folder === this.tryResolveFolder(ask.folder)
+      const sameName = ask.name === undefined || before[1].name === ask.name.trim()
+      if (before[0] !== id || before[1].adopted !== true || before[1].harness !== harness.id || before[1].asksFirst !== ask.asksFirst || !sameFolder || !sameName) {
+        throw new AcpRefusal('request-id-conflict', 'That number opened another session')
+      }
+      return before[0]
+    }
+    // It is at hand already: what was wanted is there, unless it was to be asked otherwise than it is, or a window has it by now.
+    if (this.store.get(id)?.asksFirst === ask.asksFirst) { this.notInWindow(id, harness.id); return id }
+    if (this.store.has(id) || this.adopting.has(id)) throw new AcpRefusal('busy', `Session is already managed here: ${id}`)
+    const found = this.closedProbe.lookup(this.opt.home, harness.id, rawId, f => this.tryResolveFolder(f))
+    if (found === undefined) throw new AcpRefusal('unknown-session', `Closed session not found: ${id}`)
+    const folder = this.resolveFolder(found.folder)
+    if (ask.folder !== undefined) {
+      const wantFolder = this.resolveFolder(ask.folder)
+      if (wantFolder !== folder) throw new AcpRefusal('folder', 'Session folder does not match')
+    }
+    if (ask.name !== undefined && ask.name.trim() !== found.name) throw new AcpRefusal('name', 'Session name does not match')
+    this.notInWindow(id, harness.id)
+    this.adopting.add(id)
+    const cliHome = join(this.opt.dir, 'cli-homes', randomUUID())
+    let boundId: string | undefined, proc: AcpProcess | undefined
+    try {
+      const booted = await this.bootProcess(harness, folder, cliHome, id,
+        (m, p) => boundId ? this.onRequest(boundId, m, p) : undefined, (m, p) => { if (boundId) this.onNotify(boundId, m, p) }, () => { if (boundId && proc) this.onExit(boundId, proc) },
+        undefined, undefined, true)
+      proc = booted.proc
+      if (booted.authStatus && ((await proc.request('auth/status', undefined, this.handshakeMs)) as { state?: string } | undefined)?.state === 'unauthenticated') throw new AcpRefusal('not-signed-in', 'Authentication required')
+      const begun = await this.begin(proc, harness, folder, rawId)
+      let opts = begun.options
+      if (ask.model !== undefined || ask.effort !== undefined) opts = await this.applyOptions(proc, rawId, opts, ask)
+      this.notEnded()
+      this.notInWindow(id, harness.id)
+      const parsed = currentChoices(opts), now = this.now()
+      const rec: Stored = { harness: harness.id, folder, name: found.name, customName: false, adopted: true, asksFirst: ask.asksFirst, waits: [], cliHome, pgid: proc.pid, mtimeMs: now, ...(ask.request !== undefined ? { request: ask.request } : {}), ...(parsed.model !== undefined ? { model: parsed.model } : {}), ...(parsed.effort !== undefined ? { effort: parsed.effort } : {}) }
+      rec.config = opts; boundId = id
+      this.live.set(id, Object.assign(this.freshLive(), { proc, idleAt: now })); this.store.set(id, rec); this.emitChanged(id)
+      return id
+    } catch (error) {
+      if (proc) await proc.kill()
+      try { rmSync(cliHome, { recursive: true, force: true }) } catch { /* cleanup best-effort */ }
+      throw asRefusal(error)
+    } finally {
+      this.adopting.delete(id)
+    }
+  }
   /**
    * The word stands in line before this waits for anything: words said one after the other stay in that order. It `waits` for a turn that has begun: while the
    * session is only being taken up nobody knows whether there will be one, and when there is none this word tries for itself.
    */
   async say(id: string, text: string): Promise<'said' | 'waits'> {
     this.notEnded()
-    const rec = this.requireRecord(id), live = this.liveFor(id), entry = { key: randomUUID(), text, at: this.now() }
+    const rec = this.requireRecord(id), live = this.liveFor(id)
+    if (this.windowsFind(rec)) { this.reconcileNativeWindows(); this.notInWindow(id, rec.harness) }
+    const entry = { key: randomUUID(), text, at: this.now() }
     rec.stoppedByHuman = undefined
     rec.waits.push(entry); this.touch(id, rec, entry.at)
     for (let turn = live.turn; turn !== undefined; turn = live.turn) {
       await (turn.stopping ? turn.done : turn.begun)
       if (live.turn === turn && !turn.stopping) return 'waits'
     }
+    // It went back to its window meanwhile.
+    if (this.store.get(id) !== rec) { this.notInWindow(id, rec.harness); throw new AcpRefusal('unknown-session', `Not held here any more: ${id}`) }
     // Stopped since: what was said before that waits until somebody says more.
     if (this.store.get(id)?.stoppedByHuman === true) return 'waits'
     if (this.ended) {
@@ -349,6 +443,8 @@ export class AcpSessions {
       await Promise.all([...this.live.keys()].map(id => this.closeProc(id, false)))
       await Promise.all([...this.live.values()].map(l => l.procChain))
       await Promise.all([...this.live.values()].map(l => l.turn?.done))
+      // Those that went back to their windows are in no list any more.
+      await Promise.allSettled([...this.closing])
       while (this.procs.size > 0) await Promise.all([...this.procs].map(p => p.kill()))
     })().finally(() => { this.lock.close() })
     this.endOp = op; endingByDir.set(this.dirKey, op)
@@ -368,7 +464,7 @@ export class AcpSessions {
       unattended(this.opt.log, `acp ${id} resume queued`, async () => {
         try { await this.startTurn(id, rec, live) }
         catch (err) {
-          if (err instanceof AcpRefusal && err.code === 'busy') this.opt.log.warn('acp %s queued waits kept (%s)', id, err.message)
+          if (err instanceof AcpRefusal && (err.code === 'busy' || err.code === 'in-window')) this.opt.log.warn('acp %s queued waits kept (%s)', id, err.message)
           else if (!this.ended) this.opt.log.warn('acp %s resume queued failed: %s', id, clip(msgOf(err)))
         }
       })
@@ -388,6 +484,7 @@ export class AcpSessions {
       }
       if (myKey !== undefined) { const i = rec.waits.findIndex(w => w.key === myKey); if (i !== -1) rec.waits.splice(i, 1) }
       live.turn = undefined; live.since = undefined; live.activeAt = undefined
+      if (error instanceof AcpRefusal && error.code === 'in-window') { this.releaseToWindow(id); resolveDone(); throw error }
       if (this.ended || (error instanceof AcpRefusal && error.code === 'busy')) Object.assign(live, prev)
       else { const at = this.now(); live.state = 'stopped'; live.why = 'error'; live.error = msgOf(error); live.failed = { code: failureCodeOf(error), at } }
       this.touch(id, rec); resolveDone(); throw error
@@ -401,7 +498,8 @@ export class AcpSessions {
 
   private async runTurn(id: string, rec: Stored, live: Live, turn: Turn, proc: AcpProcess, firstText: string): Promise<void> {
     const rawId = rawIdOf(id, rec.harness)
-    let text: string | undefined = firstText, ended: unknown
+    let text: string | undefined = firstText, ended: unknown, handedOff = false
+    const shouldYield = (): boolean => this.windowsFind(rec) && this.windowHas(id, rec.harness) === true
     /** At rest again; when the end of this program broke the turn off, the session says so after the restart. */
     const over = (): void => {
       const at = this.now()
@@ -420,18 +518,25 @@ export class AcpSessions {
         live.replyOpen = false
         ended = ((await proc.request('session/prompt', { sessionId: rawId, prompt: [{ type: 'text', text }] })) as { stopReason?: unknown } | undefined)?.stopReason
         this.dropAsks(live)
-        if (turn.stopping || live.proc !== proc) break
-        const next = rec.waits.shift(); if (!next) break
+        if (turn.stopping || live.proc !== proc) { handedOff = shouldYield(); break }
+        const next = rec.waits.shift(); if (!next) { handedOff = shouldYield(); break }
         text = next.text; ended = undefined; this.touch(id, rec)
       }
-      if (live.turn === turn) { live.turn = undefined; if (live.proc === proc || turn.stopping) over(); else this.touch(id, rec) }
+      if (live.turn === turn) {
+        live.turn = undefined
+        if (handedOff) this.releaseToWindow(id)
+        else if (live.proc === proc || turn.stopping) over()
+        else this.touch(id, rec)
+      }
     } catch (error) {
       this.dropAsks(live)
       if (live.turn === turn) {
         live.turn = undefined
-        if (turn.stopping) over()
+        if (!turn.stopping && live.proc === proc) this.opt.log.warn('acp %s turn failed: %s', id, clip(msgOf(error)))
+        if (shouldYield()) this.releaseToWindow(id)
+        else if (turn.stopping) over()
         else if (live.proc !== proc) this.touch(id, rec)
-        else { const at = this.now(); live.since = undefined; live.activeAt = undefined; live.state = 'stopped'; live.why = 'error'; live.error = msgOf(error); live.failed = { code: failureCodeOf(error), at }; live.idleAt = at; this.opt.log.warn('acp %s turn failed: %s', id, clip(live.error)); this.touch(id, rec, at) }
+        else { const at = this.now(); live.since = undefined; live.activeAt = undefined; live.state = 'stopped'; live.why = 'error'; live.error = msgOf(error); live.failed = { code: failureCodeOf(error), at }; live.idleAt = at; this.touch(id, rec, at) }
       }
     } finally { turn.resolveDone() }
   }
@@ -443,7 +548,7 @@ export class AcpSessions {
   private async bootProcess(
     harness: AcpHarness, folder: string, cliHome: string, label: string,
     onRequest: (m: string, p: unknown) => Promise<unknown> | unknown, onNotify: (m: string, p: unknown) => void, onExit: (err?: Error) => void,
-    excluding?: string, onSpawn?: (proc: AcpProcess) => void,
+    excluding?: string, onSpawn?: (proc: AcpProcess) => void, adopt = false,
   ): Promise<{ proc: AcpProcess; authStatus: boolean }> {
     await this.reserveSlot(excluding)
     let proc: AcpProcess | undefined
@@ -459,7 +564,7 @@ export class AcpSessions {
         try { found = { ...JSON.parse(readFileSync(target, 'utf8')) as object } } catch { /* none yet */ }
         if (wanted.some(([key, value]) => found[key] !== value)) { mkdirSync(dirname(target), { recursive: true, mode: 0o700 }); writeFileSync(target, JSON.stringify({ ...found, ...harness.settings.value }, null, 2), { mode: 0o600 }) }
       }
-      proc = new AcpProcess({ file, args: harness.args(own), cwd: folder, home: this.opt.home, cliHome, label, log: this.opt.log, onRequest, onNotify, onExit: err => { this.procs.delete(proc!); onExit(err) } })
+      proc = new AcpProcess({ file, args: harness.args(own, { home: this.opt.home, adopt }), cwd: folder, home: this.opt.home, cliHome, label, log: this.opt.log, onRequest, onNotify, onExit: err => { this.procs.delete(proc!); onExit(err) } })
       this.procs.add(proc); this.reserved--; onSpawn?.(proc)
       const init = (await proc.request('initialize', INIT, this.handshakeMs)) as { agentCapabilities?: { auth?: { status?: unknown } } } | undefined
       return { proc, authStatus: Boolean(init?.agentCapabilities?.auth?.status) }
@@ -487,14 +592,15 @@ export class AcpSessions {
       const rec = this.requireRecord(id)
       const folder = this.resolveFolder(rec.folder)
       const harness = this.harness(rec.harness)
+      const rawId = rawIdOf(id, rec.harness)
+      if (this.windowsFind(rec)) this.notInWindow(id, rec.harness)
       let proc: AcpProcess | undefined
       try {
         const booted = await this.bootProcess(harness, folder, rec.cliHome, id,
           (m, p) => this.onRequest(id, m, p), (m, p) => this.onNotify(id, m, p), () => { if (proc) this.onExit(id, proc) },
-          id, p => { proc = p; live.spawningProc = p; rec.pgid = p.pid; this.save(id, rec) })
+          id, p => { proc = p; live.spawningProc = p; rec.pgid = p.pid; this.save(id, rec) }, rec.adopted === true)
         proc = booted.proc
         const wantModel = rec.model, wantEffort = rec.effort
-        const rawId = rawIdOf(id, rec.harness)
         let opts = (await this.begin(proc, harness, folder, rawId)).options
         for (const [cat, saved] of [['model', wantModel], ['thought_level', wantEffort]] as const) {
           if (saved === undefined) continue
@@ -506,6 +612,7 @@ export class AcpSessions {
           } catch (error) { this.opt.log.warn('acp %s replay %s refused: %s', id, cat, clip(msgOf(error))) }
         }
         if (this.ended) throw new AcpRefusal('failed', 'Session is no longer active')
+        if (this.windowsFind(rec)) this.notInWindow(id, rec.harness)
         const truth = currentChoices(opts)
         rec.model = truth.model; rec.effort = truth.effort; rec.config = opts; this.save(id, rec)
         live.spawningProc = undefined; live.proc = proc; live.idleAt = this.now(); this.emitChanged(id)
@@ -574,7 +681,54 @@ export class AcpSessions {
     this.touch(id, rec)
   }
 
-  private sweepIdle(): void { const now = this.now(); for (const [id, live] of this.live) if (live.proc?.alive && now - live.idleAt >= this.idleMs) unattended(this.opt.log, `acp idle close ${id}`, () => this.closeProc(id, false, true)) }
+  private sweepIdle(): void {
+    const now = this.now()
+    for (const [id, live] of this.live) if (live.proc?.alive && now - live.idleAt >= this.idleMs) unattended(this.opt.log, `acp idle close ${id}`, () => this.closeProc(id, false, true))
+  }
+  /** Whether a window of its own harness finds this session: one that was taken over, or one of a harness that keeps all of them in one place. */
+  private windowsFind(rec: Stored): boolean { return rec.adopted === true || this.harnesses.find(h => h.id === rec.harness)?.onePlace === true }
+  /** Whether a window of its own harness has the session; undefined where that cannot be told. */
+  private windowHas(id: string, harness: string): boolean | undefined {
+    return this.closedProbe.openIds(this.opt.home, harness, this.ownPids())?.has(rawIdOf(id, harness))
+  }
+
+  /** One program alone writes a session: refused while a window has it, and where that cannot be told. */
+  private notInWindow(id: string, harness: string): void {
+    const has = this.windowHas(id, harness)
+    if (has === undefined) throw new AcpRefusal('failed', `It cannot be told whether a window has this session: ${id}`)
+    if (has) throw new AcpRefusal('in-window', `The session is open in a window: ${id}`)
+  }
+
+  private releaseToWindow(id: string): void {
+    const rec = this.store.get(id), live = this.live.get(id)
+    if (!rec || !live || live.turn) return
+    if (rec.waits.length > 0) this.opt.log.warn('acp %s is open in a window again: %d that waited were not said', id, rec.waits.length)
+    this.dropAsks(live)
+    this.store.delete(id)
+    this.live.delete(id)
+    const { proc } = live
+    live.proc = undefined
+    if (proc) live.closingProc = proc
+    // In line behind a process of it that is just being closed: the folder that one works in goes last.
+    const op = this.runProcOp(live, async () => {
+      if (proc?.alive) await Promise.race([proc.request('session/close', { sessionId: rawIdOf(id, rec.harness) }).catch(() => undefined), new Promise<void>(r => setTimeout(r, 1_000))])
+      await proc?.close(this.closeMs)
+      try { rmSync(rec.cliHome, { recursive: true, force: true }) } catch { /* best-effort */ }
+    })
+    this.closing.add(op)
+    const drop = () => { this.closing.delete(op) }
+    op.then(drop, drop)
+    unattended(this.opt.log, `acp yield close ${id}`, () => op)
+    this.emitChanged(id)
+  }
+  private ownPids(): Set<number> {
+    const pids = new Set<number>([process.pid])
+    for (const p of this.procs) if (typeof p.pid === 'number' && p.pid > 0) pids.add(p.pid)
+    return pids
+  }
+  private tryResolveFolder(folder: string): string | undefined {
+    try { return this.resolveFolder(folder) } catch { return undefined }
+  }
   private async reserveSlot(excluding?: string): Promise<void> {
     while (true) {
       if (this.ended) throw new AcpRefusal('failed', 'Session is no longer active')

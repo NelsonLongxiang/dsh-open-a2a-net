@@ -34,9 +34,11 @@ export const NOT_SAID: Readonly<Record<string, readonly [status: number, error: 
   'request-id-conflict': [409, 'this request_id was used for something else'],
   'unknown-session': [404, 'that machine does not hold this session'],
   folder: [409, 'that folder is not among the allowed folders on that machine'],
+  name: [400, 'name does not match this closed session'],
   harness: [409, 'that harness is not installed or enabled on that machine'],
   'not-signed-in': [409, 'that harness is not signed in on that machine'],
-  busy: [409, 'that machine has no free session slot right now'],
+  busy: [409, 'that machine has no free session slot right now, or is just taking this session up'],
+  'in-window': [409, 'that session is open in a window on that machine'],
   model: [409, 'that model or effort is not available for this harness on that machine'],
   option: [400, 'that option is not among the choices for this ask'],
   gone: [409, 'this ask is no longer open; it may have been answered or ended'],
@@ -85,7 +87,7 @@ export async function sayInWindow(d: WindowDeps, input: OwnerPromptInput & { rea
     browser: { name: browser.name, mark: browser.mark.slice(0, 8) }, request_id: requestId,
   }
   if (!d.commit({ ...line, phase: 'accepted', outcome: 'handed-over' })) return refuse(503, 'audit', '审计记录写不进去，未执行操作。')
-  const said = ((await d.ask(row.reporter, id, { text: words.text, request_id: requestId, browser }, TYPES_MS)) as { readonly said?: unknown } | undefined)?.said
+  const said = ((await d.ask(row.reporter, id, { text: words.text, request_id: requestId, browser, speaker }, TYPES_MS)) as { readonly said?: unknown } | undefined)?.said
   const { delivered, replayed, code, why, confirm } = (said ?? {}) as Readonly<Record<string, unknown>>
   if (delivered === 'steered' || delivered === 'queued') {
     d.commit({ ...line, phase: 'delivered', outcome: delivered, ...(replayed === true ? { replayed } : {}) })

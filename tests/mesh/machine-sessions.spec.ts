@@ -6,7 +6,7 @@
 import { createHash } from 'node:crypto'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { once } from 'node:events'
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer, type Server } from 'node:http'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -52,6 +52,7 @@ interface ReportRecord {
     sessions: Array<Record<string, any>>
     opens?: string[]
     folders?: string[]
+    closed?: Array<{ id: string; name: string; folder: string; at: number }>
   }
 }
 
@@ -194,6 +195,8 @@ interface Sandbox {
   cliHome: string
   work: string
   logFile: string
+  /** One line for each box that would have come up on the screen: whose browser, and 1 when it is to open sessions too. */
+  boxes: string
   installFakeAgy(extraArgs?: string[]): void
   installFakeClaude(extraArgs?: string[]): void
   writeDelegate(baseUrl: string): void
@@ -207,7 +210,10 @@ function makeSandbox(): Sandbox {
   const cliHome = join(root, 'cli')
   const work = join(home, 'work')
   const logFile = join(root, 'agent.jsonl')
+  const boxes = join(root, 'boxes.txt')
   mkdirSync(join(home, '.local', 'bin'), { recursive: true })
+  // Nobody presses anything in this one. The real one would come up on the screen of whoever runs this.
+  writeFileSync(join(home, '.local', 'bin', 'osascript'), `#!/bin/sh\necho "$5 $7" >> ${JSON.stringify(boxes)}\n`, { mode: 0o755 })
   mkdirSync(cliHome, { recursive: true })
   mkdirSync(work, { recursive: true })
   writeFileSync(join(cliHome, 'browsers.json'), JSON.stringify({
@@ -232,7 +238,7 @@ function makeSandbox(): Sandbox {
   })
 
   return {
-    root, home, cliHome, work, logFile,
+    root, home, cliHome, work, logFile, boxes,
     installFakeAgy: (extraArgs = []) => writeBin('agy', extraArgs),
     installFakeClaude: (extraArgs = []) => writeBin('claude-agent-acp', extraArgs),
     writeDelegate: (baseUrl: string) => {
@@ -314,6 +320,7 @@ describe('a2a-net user report --interval --open', () => {
     // Unknown browser, say-only browser (missing opens: true), refused browser, and missing browser are all refused with zero boots
     const askOpen = await host.ask({ does: { do: 'open', harness: 'antigravity', folder: sb.work, asksFirst: true }, browser: UNKNOWN_BROWSER })
     expect(askOpen.did).toEqual({ ok: false, code: 'browser-asks', confirm: expect.stringMatching(/^[A-Z]{4}$/) })
+    expect(await waitFor(() => existsSync(sb.boxes) ? readFileSync(sb.boxes, 'utf8') : undefined)).toBe('New Browser 1\n')
     const sayOnlyOpen = await host.ask({ does: { do: 'open', harness: 'antigravity', folder: sb.work, asksFirst: true }, browser: SAY_ONLY_BROWSER })
     expect(sayOnlyOpen.did).toEqual({ ok: false, code: 'browser-asks', confirm: expect.stringMatching(/^[A-Z]{4}$/) })
     const refOpen = await host.ask({ does: { do: 'open', harness: 'antigravity', folder: sb.work, asksFirst: true }, browser: REFUSED_BROWSER })
@@ -407,7 +414,8 @@ describe('a2a-net user report --interval --open', () => {
   it('held sessions include rowOf/waiting + heldRow fields and deduplicate against scanned ~/.claude/sessions/', async () => {
     const host = await createMockHost()
     const sb = makeSandbox()
-    sb.installFakeClaude(['--id', 'dup-cc-1'])
+    // What it runs below itself registers the session, as a window's program would.
+    sb.installFakeClaude(['--id', 'dup-cc-1', '--registers'])
     sb.writeDelegate(host.baseUrl)
 
     const proc = sb.spawnReport(host.baseUrl, ['--open', sb.work])
@@ -416,9 +424,7 @@ describe('a2a-net user report --interval --open', () => {
     const opened = await host.ask({ does: { do: 'open', harness: 'claude-code', folder: sb.work, asksFirst: true, name: 'Held CC' } })
     expect(opened.did).toEqual({ ok: true, id: 'claude-code:dup-cc-1' })
 
-    const ccSessions = join(sb.home, '.claude', 'sessions')
-    mkdirSync(ccSessions, { recursive: true })
-    writeFileSync(join(ccSessions, '99.json'), JSON.stringify({ pid: process.pid, sessionId: 'dup-cc-1', name: 'Scanned CC', cwd: sb.work, status: 'idle', statusUpdatedAt: Date.now() }))
+    expect(readdirSync(join(sb.home, '.claude', 'sessions'))).toHaveLength(1)
     const waitRes = await sb.runOnce(['waiting', 'approve release'], { CLAUDE_CODE_SESSION_ID: 'dup-cc-1' })
     expect(waitRes.code).toBe(0)
 
@@ -844,5 +850,75 @@ describe('a2a-net user report --interval --open', () => {
       countedHost.closeAllConnections()
       countedHost.close()
     }
+  })
+
+  it('goes on with a session that was closed, though the harness it runs stands among the open ones, and gives it back when it is opened in a window', async () => {
+    const host = await createMockHost()
+    const sb = makeSandbox()
+    const projDir = join(sb.home, '.claude', 'projects', 'proj-mesh')
+    sb.installFakeClaude(['--profile', 'claude-code', '--registers', '--claude-log-dir', projDir])
+    sb.writeDelegate(host.baseUrl)
+    mkdirSync(projDir, { recursive: true })
+    const rawId = 'mesh-closed-1'
+    const ts = new Date(Date.now() - 3_600_000).toISOString()
+    const realWork = realpathSync(sb.work)
+    writeFileSync(join(projDir, `${rawId}.jsonl`), [
+      JSON.stringify({ type: 'user', cwd: realWork, customTitle: 'Mesh Closed Chat', timestamp: ts, message: { role: 'user', content: 'hi' } }),
+      JSON.stringify({ type: 'assistant', cwd: realWork, timestamp: ts, message: { role: 'assistant', content: [{ type: 'text', text: 'hello' }] } }),
+    ].join('\n') + '\n')
+
+    // One of a trial, in a folder whose sessions are to be left out
+    const trial = join(realWork, 'trials')
+    mkdirSync(trial)
+    writeFileSync(join(projDir, 'mesh-trial-1.jsonl'), JSON.stringify({ type: 'user', cwd: trial, timestamp: ts, message: { role: 'user', content: 'a trial' } }) + '\n')
+
+    // Its window ended without a word, and left the file that says it is there
+    const ccSess = join(sb.home, '.claude', 'sessions')
+    mkdirSync(ccSess, { recursive: true })
+    writeFileSync(join(ccSess, '99999999.json'), JSON.stringify({ pid: 99_999_999, sessionId: rawId, cwd: realWork, status: 'idle', statusUpdatedAt: Date.now() - 3_600_000 }))
+
+    const proc = sb.spawnReport(host.baseUrl, ['--open', sb.work, '--skip', 'trials'])
+    // 1. Reporter advertises the closed session in body.closed
+    const firstWithClosed = await waitFor(() => host.reports.find(r => r.body.closed?.some(c => c.id === `claude-code:${rawId}`)), 10_000)
+    expect(firstWithClosed.body.closed).toContainEqual(expect.objectContaining({ id: `claude-code:${rawId}`, name: 'Mesh Closed Chat', folder: realWork }))
+    expect(firstWithClosed.body.closed).toHaveLength(1)
+
+    // 2. Adopt via `does: { do: 'open', session }` without folder/name
+    const adopted = await host.ask({ does: { do: 'open', harness: 'claude-code', session: `claude-code:${rawId}`, asksFirst: true }, request: 'mesh-adopt-1', browser: ALLOWED_BROWSER })
+    expect(adopted.did).toEqual({ ok: true, id: `claude-code:${rawId}`, folder: realWork })
+
+    // 3. Report now lists strictly 1 held row in sessions[] and drops it from closed[]
+    const afterAdopt = await waitFor(() => host.reports.at(-1)?.body.sessions.some(s => s.id === `claude-code:${rawId}` && s.folder === realWork) ? host.reports.at(-1) : undefined, 10_000)
+    expect(afterAdopt.body.sessions.filter(s => s.id === `claude-code:${rawId}`)).toHaveLength(1)
+    expect(afterAdopt.body.closed?.some(c => c.id === `claude-code:${rawId}`)).toBe(false)
+
+    // What is said to it from the page is the owner's there, and the same words of an hour ago are not
+    const speaker = { kind: 'owner', id: 'u-1', name: 'Morgan' }
+    expect((await host.ask({ session: `claude-code:${rawId}`, text: 'hi', speaker })).said).toEqual({ delivered: 'steered' })
+    await waitFor(() => readLog(sb.logFile).some(e => e.event === 'turn-done' && e.text === 'hi'))
+    const { events } = (await host.ask({ session: `claude-code:${rawId}`, limit: 10, chars: 500 })).page as { events: Array<{ type: string; data: Record<string, unknown> }> }
+    expect(events.filter(e => e.type === 'user/message').map(e => e.data.source)).toEqual([{ kind: 'user' }, { kind: 'user', speaker }])
+
+    // Its program ends in the middle of a round: it is held here all the same, and not told as a closed one beside that
+    await host.ask({ session: `claude-code:${rawId}`, text: '[[crash]]' })
+    const broken = await waitFor(() => host.reports.find(r => r.body.sessions.some(s => s.id === `claude-code:${rawId}` && s.why === 'exited' && s.folder === realWork)), 10_000)
+    expect(broken.body.closed).toEqual([])
+
+    // 4. Simulate owner reopening the session in terminal (~/.claude/sessions/<pid>.json with a live non-ACP pid)
+    writeFileSync(join(ccSess, `${process.pid}.json`), JSON.stringify({ pid: process.pid, sessionId: rawId, cwd: realWork, status: 'idle', statusUpdatedAt: Date.now() }))
+
+    // 5. Speaking now is refused and triggers immediate handoff back to the native window (no longer held, still strictly 1 row!)
+    const refusedSay = await host.ask({ session: `claude-code:${rawId}`, text: 'hello while terminal open' })
+    expect(refusedSay.said).toMatchObject({ code: 'in-window' })
+    const handedBack = await waitFor(() => {
+      const last = host.reports.at(-1)?.body
+      const rows = last?.sessions.filter(s => s.id === `claude-code:${rawId}`) ?? []
+      return rows.length === 1 && rows[0]!.folder === undefined ? rows[0] : undefined
+    }, 10_000)
+    expect(handedBack.id).toBe(`claude-code:${rawId}`)
+    expect(handedBack.asksFirst).toBeUndefined()
+
+    proc.child.kill('SIGTERM')
+    expect((await proc.closed).code).toBe(0)
   })
 })

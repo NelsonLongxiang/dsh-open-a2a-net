@@ -3,23 +3,25 @@
  * @module @nelsonlongxiang/dsh-open-a2a-net/acp-harnesses
  */
 import { accessSync, constants, readdirSync, statSync } from 'node:fs'
-import { delimiter, dirname, join } from 'node:path'
+import { delimiter, dirname, join, relative } from 'node:path'
 
 export interface AcpHarness {
   /** The id src/harness.ts knows it by: `antigravity`, `claude-code`. */
   readonly id: string
   /** The program's file on this machine; undefined when it is not installed. */
   file(home: string): string | undefined
-  /** `own`: a folder of ours for this harness alone. */
-  args(own: string): readonly string[]
+  /** `own`: a folder of ours for this harness alone. When `adopt` is true, open against the owner's session store with our own settings. */
+  args(own: string, opts?: { readonly home: string; readonly adopt?: boolean }): readonly string[]
   /** Stands in `own` at each start, whatever else that file has. */
   readonly settings?: { readonly path: string; readonly value: object }
   /** Goes with session/new, session/resume and session/load. */
   readonly meta?: object
   /** The mode in which it asks before whatever it does. Left alone, a program may decide by itself. */
   readonly asksIn?: string
+  /** All its sessions lie in one place, whoever began them: a window finds one that was opened here as well. */
+  readonly onePlace?: true
   /** Where this session writes its own log file, or undefined when absent. */
-  readonly log?: (home: string, own: string, rawId: string) => string | undefined
+  readonly log?: (home: string, own: string, rawId: string, adopted?: boolean) => string | undefined
 }
 
 function findBinary(name: string, home: string): string | undefined {
@@ -41,16 +43,23 @@ function safeRawId(rawId: string): boolean {
 export const ACP_HARNESSES: readonly AcpHarness[] = [
   {
     id: 'antigravity', file: home => findBinary('agy', home),
-    // `--gemini-dir` isolates settings while keeping the macOS Keychain sign-in intact.
-    args: own => ['acp', '--gemini-dir', own],
+    // New sessions isolate `--gemini-dir` under `own`; adopted sessions write back to the owner's conversation store
+    // while `--cli_dir_name` isolates settings/logs/cache strictly inside `own/antigravity-cli`.
+    args: (own, opts) => {
+      if (opts?.adopt) {
+        const geminiDir = join(opts.home, '.gemini')
+        return ['acp', '--gemini-dir', geminiDir, '--cli_dir_name', relative(join(geminiDir, 'antigravity-cli'), join(own, 'antigravity-cli'))]
+      }
+      return ['acp', '--gemini-dir', own]
+    },
     settings: { path: 'antigravity-cli/settings.json', value: { toolPermission: 'request-review' } },
     asksIn: 'default',
-    log: (_home, own, rawId) => safeRawId(rawId)
-      ? existingFile(join(own, 'antigravity-cli', 'brain', rawId, '.system_generated', 'logs', 'transcript_full.jsonl'))
+    log: (home, own, rawId, adopted) => safeRawId(rawId)
+      ? existingFile(join(adopted ? join(home, '.gemini') : own, 'antigravity-cli', 'brain', rawId, '.system_generated', 'logs', 'transcript_full.jsonl'))
       : undefined,
   },
   {
-    id: 'claude-code', file: home => findBinary('claude-agent-acp', home), args: () => [],
+    id: 'claude-code', file: home => findBinary('claude-agent-acp', home), args: () => [], onePlace: true,
     // Its own choice is `auto`, or what the user's settings say; `default` is the mode that asks.
     asksIn: 'default',
     // Keep user CLAUDE.md and OAuth login, disable all hooks, and prevent bypassPermissions from skipping asks.

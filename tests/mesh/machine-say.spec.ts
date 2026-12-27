@@ -36,7 +36,7 @@ async function between(...rows: object[]) {
 describe('the owner\'s words for a session in a window of another machine', () => {
   it('reach the machine that waits for them, and what became of them comes back; the audit has everything but the words', async () => {
     const b = await between(), { next } = await b.waits(), answer = b.say(), { ask } = await next
-    expect(ask).toEqual({ id: expect.any(String), session: A, text: TEXT, request_id: 'r-1', browser: { mark: MARK, name: BROWSER.name } })
+    expect(ask).toEqual({ id: expect.any(String), session: A, text: TEXT, request_id: 'r-1', browser: { mark: MARK, name: BROWSER.name }, speaker: OWNER })
     expect(await b.brings(ask, { said: { delivered: 'steered' } })).toMatchObject({ ok: true, taken: true }); expect(await answer).toEqual({ status: 200, ok: true, id: A, delivered: 'steered', request_id: 'r-1' })
     const line = { action: 'prompt-window', target: A, chars: 26, bytes: 26, sha256: createHash('sha256').update(TEXT).digest('hex'), speaker: OWNER, browser: { name: BROWSER.name, mark: MARK.slice(0, 8) }, request_id: 'r-1' }
     expect(b.lines()).toMatchObject([{ ...line, phase: 'accepted', outcome: 'handed-over' }, { ...line, phase: 'delivered', outcome: 'steered' }]); expect(JSON.stringify(b.audit())).not.toMatch(/secret|kkkk/)
@@ -127,6 +127,8 @@ describe('the program itself', () => {
     const { b, desk, cli, row, printed } = await runs('--say'); expect(await row('say')).toMatchObject({ can: ['read', 'say'] })
     const say = (more: object = {}): Promise<Record<string, any>> => b.say({ id: 'claude-code:one', ...more })
     expect([await say(), await say()]).toMatchObject([{ status: 200, delivered: 'steered' }, { status: 200, delivered: 'steered', replayed: true }]); expect(desk.typed()).toEqual(['\u001b[200~go on\u001b[201~\n\u001b[200~with the secret list\u001b[201~\r'])
+    // On the page they are the owner's, though the log has them like what is typed there.
+    expect((await b.call('GET', 'user/session?id=claude-code:one&format=events&limit=10')).events.map((event: { data: { source?: object } }) => event.data.source).filter(Boolean).at(-1)).toEqual({ kind: 'user', speaker: OWNER })
     expect(await say({ request_id: 'r-2', text: '/clear' })).toMatchObject({ status: 422, code: 'command' }); expect(await say({ request_id: 'r-3', browser: { ...BROWSER, id: 'z'.repeat(40) } })).toMatchObject({ status: 409, code: 'browser-asks', confirm: expect.stringMatching(/^[A-Z]{4}$/) })
     expect(desk.typed()).toHaveLength(1); expect(printed()).toMatch(/ and types what the owner says\n/); expect(printed() + readFileSync(join(cli, 'said.jsonl'), 'utf8')).not.toMatch(/secret|kkkk|zzzz/)
   }, 40_000)

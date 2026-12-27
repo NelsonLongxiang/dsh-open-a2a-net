@@ -8,7 +8,7 @@ import { join } from 'node:path'
 import { format } from 'node:util'
 import { gzipSync } from 'node:zlib'
 import { eventsPageOf } from '../lib/session-events-page.js'
-import { HARNESSES, recentSessionFolders } from './report.mjs'
+import { HARNESSES, recentSessionFolders, startedIn } from './report.mjs'
 import { collectFolders, heldSessionRow, insideAnyRoot } from './report-open.mjs'
 import { askForTerminal, browserGate, noteSaid, processes, sayer, shownBy } from './say.mjs'
 
@@ -17,6 +17,8 @@ const HERE = '/__dsh_a2a/user/sessions'
 const PAGES_AT_ONCE = 3
 /** So many of the sessions opened here are told of, the latest first: a home takes 200 in all, and the windows have to find room. */
 const HELD_TOLD = 100
+/** How long the list of closed sessions holds. */
+const CLOSED_AGAIN_MS = 30_000
 
 /**
  * @param o.call - asks the home as the owner's delegate: (method, path, body, ms, headers, signal) gives its answer, and throws when the home cannot be asked.
@@ -30,7 +32,7 @@ const HELD_TOLD = 100
  * @param o.openRoots - native realpaths of allowed folders when `--open` is enabled; undefined when off.
  * @param o.skip - names of folders: the home is not told of a window's session that was started in one of them, or below.
  */
-export function reporter({ call, fails, homeName, machine, home, files, folder, says, openRoots, skip }) {
+export function reporter({ call, fails, homeName, machine, home, files, folder, says, openRoots, skip = [] }) {
   const log = text => { console.log(`${new Date().toISOString()} ${text}`) }
   let told = new Set(), packs = true, stopping = false, lastStatus
   let acp, doer, heldRowFn, readDoesFn
@@ -55,11 +57,20 @@ export function reporter({ call, fails, homeName, machine, home, files, folder, 
     return await call('POST', path, JSON.stringify(body), 30_000, undefined, shutdown.signal)
   }
 
+  /** The sessions that were closed here, newest first. Every log of the harnesses is looked at for it, and while a session works there is a report each second. */
+  let closed = [], lookedAt = 0
+  const closedNow = open => {
+    if (Date.now() - lookedAt >= CLOSED_AGAIN_MS) { closed = acp.closed(cwd => startedIn(cwd, skip)); lookedAt = Date.now() }
+    return closed.filter(one => !open.has(one.id))
+  }
+
   /** Tell of the sessions once. @returns the home's answer, with what is missing in it. */
   const report = async () => {
     let except = '', all
-    const heldRows = acp === undefined ? [] : acp.list().sort((a, b) => b.mtimeMs - a.mtimeMs).slice(0, HELD_TOLD).map(s => heldSessionRow(files, s, acp, heldRowFn))
-    const heldIds = new Set(heldRows.map(r => r.id))
+    // A session that somebody opened in a window again is that window's.
+    acp?.reconcileNativeWindows()
+    const held = acp === undefined ? [] : acp.list().sort((a, b) => b.mtimeMs - a.mtimeMs)
+    const heldRows = held.slice(0, HELD_TOLD).map(s => heldSessionRow(files, s, acp, heldRowFn)), heldIds = new Set(heldRows.map(row => row.id))
     // One harness whose files cannot be read does not take the sessions of the others off the list.
     const rows = Object.entries(HARNESSES).flatMap(([harness, { sessions }]) => { try { return sessions(files, skip).filter(row => !heldIds.has(row.id)) } catch (error) { except += `; not read: ${harness} (${error.message})`; return [] } })
     /** Whether the owner can speak in its window, or why not. */
@@ -68,7 +79,7 @@ export function reporter({ call, fails, homeName, machine, home, files, folder, 
     told = new Set(sessions.map(row => row.id))
     const payload = acp === undefined
       ? { machine, home, sessions }
-      : { machine, home, sessions, opens: acp.installed(), folders: collectFolders(openRoots, acp.list(), recentSessionFolders(files, skip), { homeDir: files }) }
+      : { machine, home, sessions, opens: acp.installed(), folders: collectFolders(openRoots, held, recentSessionFolders(files, skip), { homeDir: files }), closed: closedNow(new Set([...held, ...rows.filter(row => row.why !== 'exited')].map(row => row.id))) }
     const out = await send(HERE, payload)
     // A host from before there were reports has the list for reading only.
     if (out.code === 'method') fails(`the host at ${homeName} is older than this program and takes no reports: upgrade it first`)
@@ -84,7 +95,7 @@ export function reporter({ call, fails, homeName, machine, home, files, folder, 
     // A session that has said nothing yet has no log.
     const path = held !== undefined ? acp.logOf(session) : HARNESSES[harness]?.log(files, own)
     const reader = eventsPageOf[harness]
-    const found = path === undefined || typeof reader !== 'function' ? { events: [] } : reader(path, asked)
+    const found = path === undefined || typeof reader !== 'function' ? { events: [] } : reader(path, { ...asked, whose: (text, time) => say?.whose(session, text, time) })
     if (asked.before !== undefined) return found
     if (held !== undefined) {
       const { state, why, since, activeAt, model, effort, context } = held, working = state === 'working'

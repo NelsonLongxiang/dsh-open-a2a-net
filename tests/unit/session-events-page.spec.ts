@@ -126,8 +126,8 @@ describe('a page of a DSH session', () => {
       from({ kind: 'user', speaker, clientTimeZone: 'Asia/Shanghai', delegateName: 'page' }), from({ kind: 'a2a-owner-proxy', speaker: { kind: 'agent' }, mode: 'steer' }), from({ kind: 'user', speaker: 'Morgan' }), from({ kind: 'user' }), from({ speaker }), from(null),
     ].map((row, seq) => ({ ...(row as object), seq })))), ALL)
     expect(page.events.map(({ data }) => data.source)).toStrictEqual([{ kind: 'user', speaker }, { kind: 'a2a-owner-proxy', speaker: { kind: 'agent' } }, { kind: 'user' }, { kind: 'user' }, undefined, undefined])
-    // Another machine reads sessions that nobody speaks to through this host.
-    expect(readEventsPage(page)!.events.map(({ data }) => data.source)).toStrictEqual([{ kind: 'user' }, { kind: 'a2a-owner-proxy' }, { kind: 'user' }, { kind: 'user' }, undefined, undefined])
+    // Another machine says it of the words that went from here into a window there.
+    expect(readEventsPage(page)).toStrictEqual(page)
   })
 
   it.each([['plain', plain], ['packed', packed]] as const)('is read page by page to the beginning, each event once (%s)', (_form, log) => {
@@ -505,9 +505,18 @@ describe('a page that another machine brings', () => {
   it('holds nothing but what a page has', () => {
     expect(brought({ events: [], code: 'x', status: 99, ok: false, id: 'other', format: 'x', next: 5, anew: 'x' })).toEqual({ events: [], next: 5 }); expect(brought({ events: [], anew: true })).toEqual({ events: [], anew: true })
     expect(brought({ events: [{ type: 'assistant/message', seq: 1, code: 'x', data: { code: 'x', message: { role: 'user', code: 'x', content: [{ type: 'text', text: 'a', code: 'x', cut: 1 }, { type: 'image', data: 'x' }] } } },
-      { type: 'tool/result', seq: 2, data: { message: { toolCallId: 'c1', isError: 'x', content: [] } } }, { type: 'user/message', seq: 3, data: { content: [], source: { kind: 'user', delegateId: 'x' } } }] })).toEqual({ events: [
+      { type: 'tool/result', seq: 2, data: { message: { toolCallId: 'c1', isError: 'x', content: [] } } }, { type: 'user/message', seq: 3, data: { content: [], source: { kind: 'user', delegateId: 'x', speaker: { kind: 'owner', id: 'u-1' } } } }] })).toEqual({ events: [
       { type: 'assistant/message', seq: 1, data: { message: { role: 'assistant', content: [{ type: 'text', text: 'a' }, { type: 'image' }] } } },
       { type: 'tool/result', seq: 2, data: { message: { role: 'tool', toolCallId: 'c1', content: [] } } }, { type: 'user/message', seq: 3, data: { content: [], source: { kind: 'user' } } }] })
+  })
+
+  it('says who spoke of words that came from the owner\'s page, in either harness: in the log they stand like typed ones', () => {
+    const speaker = { kind: 'owner', id: 'u-1', name: 'Morgan' } as const, when: unknown[] = [], whose = (said: string, time: number | undefined) => { when.push(time); return ['count the boxes', 'count\nthe boxes', 'from a peer', 'a task has ended'].includes(said) ? speaker : undefined }
+    for (const [reader, log] of [[claudeCodeEventsPage, CLAUDE], [antigravityEventsPage, AGY]] as const) {
+      const page = reader(file('spoken.jsonl', jsonl(log)), { ...ALL, whose }), spoke = page.events.flatMap(({ data }) => data.source === undefined ? [] : [data.source])
+      expect(spoke[0]).toEqual({ kind: 'user', speaker }); expect(spoke.slice(1).some(source => (source as { speaker?: unknown }).speaker !== undefined)).toBe(false); expect(brought(page)).toEqual(page)
+      const { time } = page.events.find(event => event.type === 'user/message')!; expect(time).toEqual(expect.any(Number)); expect(when.splice(0)).toContain(time)
+    }
   })
 
   it('says how its session stands in the fields there are for it; one of another form is left out and takes nothing else with it', () => {

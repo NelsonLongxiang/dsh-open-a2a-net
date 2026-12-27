@@ -42,6 +42,8 @@ export interface EventsAsked {
   readonly skip?: number
   /** Only what was said, with the number of steps between. */
   readonly said?: boolean
+  /** Of a harness's log: who said this from the owner's page, by the words and when they were written down. In the log they stand like words typed into the window. */
+  readonly whose?: (text: string, time: number | undefined) => Speaker | undefined
 }
 /** How a session stands at the moment its newest page is read. What is not known is left out. */
 export interface Standing {
@@ -317,7 +319,8 @@ export function readEventsPage(value: unknown): EventsPage | undefined {
       const { type, seq } = event, data = object(event.data), message = object(data.message), source = object(data.source)
       if (!count(seq)) throw new TypeError('no place')
       const at = { seq, ...counts(event, 'time', 'steps') }
-      if (type === 'user/message') return { type, ...at, data: { content: content(data.content), ...(source.kind === undefined ? {} : { source: words(source, 'kind') }) } }
+      const who = readSpeaker(source.speaker)
+      if (type === 'user/message') return { type, ...at, data: { content: content(data.content), ...(source.kind === undefined ? {} : { source: { ...words(source, 'kind'), ...(who ? { speaker: who } : {}) } }) } }
       if (type === 'assistant/message') return { type, ...at, data: { message: { role: 'assistant', content: content(message.content) } } }
       if (type === 'tool/result') return { type, ...at, data: { message: { role: 'tool', ...words(message, 'toolCallId'), ...(message.isError === true ? { isError: true } : {}), content: content(message.content) } } }
       throw new TypeError('no event')
@@ -488,9 +491,15 @@ const antigravityTells = (row: Record<string, unknown>): Tells => {
   }
 }
 
+/** Words of the owner's with who spoke, where that is known. */
+const spoken = (event: PageEvent, whose: EventsAsked['whose']): PageEvent => {
+  if (event.type !== 'user/message' || object(event.data.source).kind !== 'user') return event
+  const speaker = whose?.(blocksOf(event).map(block => block.text ?? '').join('\n'), event.time)
+  return speaker === undefined ? event : { ...event, data: { ...event.data, source: { kind: 'user', speaker } } }
+}
 /** A page of a log whose lines have no number of their own that lasts: where a line begins in the file is its number. */
 const byPlace = (events: EventsOf, tells: (row: Record<string, unknown>) => Tells) => (path: string, asked: EventsAsked): EventsPage =>
-  eventsPage(plainLinesBack(path, asked.before), (line, at) => { const row = rowOf(line); return { place: at, events: events(row, at), tells: tells(row) } }, asked)
+  eventsPage(plainLinesBack(path, asked.before), (line, at) => { const row = rowOf(line); return { place: at, events: events(row, at).map(event => spoken(event, asked.whose)), tells: tells(row) } }, asked)
 /** A page of the log of another harness's session, by the harness. */
 export const eventsPageOf: Readonly<Record<string, (path: string, asked: EventsAsked) => EventsPage>> = {
   'claude-code': byPlace(claudeCodeEvents, claudeCodeTells), antigravity: byPlace(antigravityEvents, antigravityTells),
