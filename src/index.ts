@@ -289,6 +289,7 @@ import { ambiguousCanvasNext, canvasOwnerFingerprint, splitCanvasOwner, homeCanv
 import { forwardReceiptBasis, teamReceiptBasis } from './direct-forward.ts'
 import { NudgeObservability } from './nudge-observability.ts'
 import { attended, registerFace } from './faces/route-policy.ts'
+import { freePrograms, type ProgramRuntime } from './stuck-programs.ts'
 import { unattended } from './unattended.ts'
 import { shortSessionId } from './session-short-id.ts'
 export { Config }
@@ -2184,6 +2185,14 @@ export function apply(ctx: Context, bootConfig: Config): void {
     }
     ctx.effect(() => () => { goalPickup.end() }, 'a2a: goal pickup')
   }
+  ctx.on('session/event', (session, event) => {
+    if (event.type !== 'tool/result' || event.data.message.isError !== true) return
+    unattended(logger, 'a2a: a program that could not be ended', async () => {
+      const agent = ctx.get('agents')?.get(session.id)
+      const freed = agent?.session === session ? await freePrograms(ctx.get('ptcRuntime' as never) as ProgramRuntime | undefined, session.id, agent) : undefined
+      if (freed !== undefined) logger.warn(`a2a: the host could not see a program of ${id8(String(session.id))} end: ${freed === 'cleaned' ? 'it is gone now' : 'the next one begins in a new environment'}`)
+    })
+  })
   /** Where the plugin that resets a session in place is installed: its version stands there. */
   const memberResetPackagePaths = (): readonly string[] => {
     const rawProfile = (() => { try { return (ctx.get('profileContext' as never) as { name?: unknown } | undefined)?.name } catch { return undefined } })()
