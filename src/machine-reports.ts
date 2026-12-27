@@ -8,8 +8,10 @@
  * @module @nelsonlongxiang/dsh-open-a2a-net/machine-reports
  */
 import { chmodSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
-import { dirname } from 'node:path'
+import { dirname, posix, win32 } from 'node:path'
+import { readHeldRow, type HeldRow } from './harness-sessions.ts'
 import type { Machine } from './machine.ts'
+import type { BrokenOff } from './session-events-page.ts'
 
 /** A machine that has said nothing for so long is cut off. A session that says nothing is only idle. */
 export const MACHINE_LOST_MS = 15 * 60_000
@@ -33,7 +35,7 @@ export interface OwnerMatter {
   readonly seq?: number
   /** Of a session of this host: the tool call that asks, when DSH names it. */
   readonly call?: string
-  /** Issued by this plugin when the question can be answered through POST /__dsh_a2a/user/session/answer. */
+  /** Issued by this plugin (or a held ACP harness) when the question/approval can be answered through POST /__dsh_a2a/user/session/answer. */
   readonly key?: string; readonly questions?: readonly AskedQuestion[]; readonly until?: number
 }
 
@@ -48,6 +50,10 @@ export interface ReportedSession {
   readonly why?: string
   /** Since when it has been at work. */
   readonly since?: number
+  /** When it last did something while at work. */
+  readonly activeAt?: number
+  /** How its last turn broke off, when it did and no other has begun. */
+  readonly failed?: BrokenOff
   readonly waiting?: readonly OwnerMatter[]
   readonly said?: { readonly text: string; readonly at: number }
   /** When something last happened in it. */
@@ -55,14 +61,33 @@ export interface ReportedSession {
   /** Its machine types the owner's words into the window it runs in; or why not: `off` (not switched on there), `window` (it runs in none that this can be done in), `exited`. */
   readonly say?: true
   readonly mute?: string
+  /** Present when this session is opened and managed by `a2a-net user report --open` (`HeldRow`). */
+  readonly folder?: string
+  readonly asksFirst?: boolean
+  readonly queued?: number
+  readonly asks?: HeldRow['asks']
 }
+/** Whether a reported session is opened and managed by `a2a-net user report --open`. */
+export const isHeldSession = (row: Pick<ReportedSession, 'folder' | 'asksFirst'>): boolean => row.folder !== undefined && typeof row.asksFirst === 'boolean'
 /** A reported session as the list takes it. `reporter` is for this host alone: who can be asked for a page of it. */
 export interface SessionElsewhere extends ReportedSession { readonly machine: Machine & { readonly seenAt: number }; readonly reporter: string }
+/** One reachable machine that runs `user report --open` and can open new ACP sessions in its allowed folders. */
+export interface MachineOpener {
+  readonly machine: Machine & { readonly seenAt: number }
+  readonly home: string
+  readonly reporter: string
+  readonly opens: readonly string[]
+  readonly folders: readonly string[]
+}
 export interface MachineReport {
   readonly machine: Machine
   /** Which home folder on it (`homeNumber`). */
   readonly home: string
   readonly sessions: readonly ReportedSession[]
+  /** Installed openable harness ids reported by `a2a-net user report --open`. */
+  readonly opens?: readonly string[]
+  /** Allowed + recent working directories reported by `a2a-net user report --open`. */
+  readonly folders?: readonly string[]
 }
 
 const WORD = /^[a-z0-9][a-z0-9-]{0,31}$/
@@ -84,15 +109,26 @@ function readSession(value: unknown): ReportedSession | string {
   if (typeof s.state !== 'string' || !WORD.test(s.state)) return 'state'
   if (s.why !== undefined && (typeof s.why !== 'string' || !WORD.test(s.why))) return 'why'
   if (s.since !== undefined && !time(s.since)) return 'since'
+  if (s.activeAt !== undefined && !time(s.activeAt)) return 'activeAt'
+  const failed = s.failed === undefined ? undefined : object(s.failed)
+  if (failed !== undefined && !(text(failed.code, 64) && time(failed.at) && (failed.after === undefined || (Number.isSafeInteger(failed.after) && (failed.after as number) >= 0)))) return 'failed'
   if (s.said !== undefined && !(text(said.text, SAID_MAX) && time(said.at))) return 'said'
   if (s.mtimeMs !== undefined && !time(s.mtimeMs)) return 'mtimeMs'
   const waiting = s.waiting === undefined ? [] : Array.isArray(s.waiting) && s.waiting.length <= 16 ? s.waiting.map(object).map((m): Record<string, unknown> => ({ ...m, what: line(m.what) })) : undefined
-  if (waiting === undefined || !waiting.every(m => text(m.what, 500) && time(m.since) && (m.seq === undefined || (Number.isSafeInteger(m.seq) && (m.seq as number) >= 0)) && (m.by === undefined || (typeof m.by === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(m.by))))) return 'waiting'
+  if (waiting === undefined || !waiting.every(m => text(m.what, 500) && time(m.since) && (m.seq === undefined || (Number.isSafeInteger(m.seq) && (m.seq as number) >= 0)) && (m.by === undefined || (typeof m.by === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(m.by))) && (m.key === undefined || text(m.key, 200)))) return 'waiting'
+  let held: HeldRow | undefined
+  if (s.folder !== undefined || s.asksFirst !== undefined || s.queued !== undefined || s.asks !== undefined) {
+    held = readHeldRow(s)
+    if (held === undefined) return 'held'
+  }
   return {
     id: s.id, name, harness: s.harness, state: s.state, ...(s.why !== undefined ? { why: s.why } : {}), ...(s.since !== undefined ? { since: s.since as number } : {}),
-    ...(waiting.length > 0 ? { waiting: waiting.map(m => ({ what: m.what as string, ...(m.by !== undefined ? { by: m.by as string } : {}), since: m.since as number, ...(m.seq !== undefined ? { seq: m.seq as number } : {}) })) } : {}),
+    ...(s.activeAt !== undefined ? { activeAt: s.activeAt as number } : {}),
+    ...(failed !== undefined ? { failed: { code: failed.code as string, at: failed.at as number, ...(failed.after !== undefined ? { after: failed.after as number } : {}) } } : {}),
+    ...(waiting.length > 0 ? { waiting: waiting.map(m => ({ what: m.what as string, ...(m.by !== undefined ? { by: m.by as string } : {}), since: m.since as number, ...(m.seq !== undefined ? { seq: m.seq as number } : {}), ...(m.key !== undefined ? { key: m.key as string } : {}) })) } : {}),
     ...(s.said !== undefined ? { said: { text: said.text as string, at: said.at as number } } : {}), ...(s.mtimeMs !== undefined ? { mtimeMs: s.mtimeMs as number } : {}),
     ...(s.say === true ? { say: true } : typeof s.mute === 'string' && WORD.test(s.mute) ? { mute: s.mute } : {}),
+    ...(held !== undefined ? held : {}),
   }
 }
 
@@ -102,7 +138,7 @@ function readSession(value: unknown): ReportedSession | string {
  * @returns the report and the first few that were left out, or the name of the field without which there is no report.
  */
 export function readMachineReport(body: unknown): { readonly report: MachineReport; readonly left: ReadonlyArray<{ readonly at: number; readonly field: string }> } | string {
-  const { machine, home, sessions } = object(body), { id } = object(machine), name = line(object(machine).name)
+  const { machine, home, sessions, opens: rawOpens, folders: rawFolders } = object(body), { id } = object(machine), name = line(object(machine).name)
   if (typeof id !== 'string' || !KEY.test(id)) return 'machine.id'
   if (!text(name, 100)) return 'machine.name'
   if (typeof home !== 'string' || !KEY.test(home)) return 'home'
@@ -112,7 +148,22 @@ export function readMachineReport(body: unknown): { readonly report: MachineRepo
     const row = rows.length < SESSIONS_MAX ? readSession(value) : 'number'
     if (typeof row !== 'string') rows.push(row); else if (left.length < 8) left.push({ at, field: row })
   }
-  return { report: { machine: { id, name }, home, sessions: rows }, left }
+  const opens = Array.isArray(rawOpens)
+    ? [...new Set(rawOpens.filter((h): h is string => typeof h === 'string' && WORD.test(h)).slice(0, 16))]
+    : undefined
+  const isAbsFolder = (v: unknown): v is string =>
+    typeof v === 'string' && v.length > 0 && v.length <= 1024 && !v.includes('\0') && !/[\r\n]/.test(v) && (posix.isAbsolute(v) || win32.isAbsolute(v))
+  const folders = Array.isArray(rawFolders)
+    ? [...new Set(rawFolders.filter(isAbsFolder).slice(0, 20))]
+    : undefined
+  return {
+    report: {
+      machine: { id, name }, home, sessions: rows,
+      ...(opens !== undefined && opens.length > 0 ? { opens } : {}),
+      ...(folders !== undefined && folders.length > 0 ? { folders } : {}),
+    },
+    left,
+  }
 }
 
 /** Whose report it is: one home folder on one machine. */
@@ -164,8 +215,24 @@ export class MachineReports {
   /** Every reported session with its machine and who told of it; those nobody has told of for too long are `lost`. */
   sessions(): readonly SessionElsewhere[] {
     const now = this.now()
-    return [...this.last].filter(([, row]) => now - row.seenAt <= MACHINE_FORGOTTEN_MS).flatMap(([reporter, { machine, seenAt, sessions }]) => sessions.map(({ why, since, ...session }) => ({
-      ...session, ...(now - seenAt > MACHINE_LOST_MS ? { state: 'lost' } : { ...(why === undefined ? {} : { why }), ...(since === undefined ? {} : { since }) }), machine: { ...machine, seenAt }, reporter,
+    return [...this.last].filter(([, row]) => now - row.seenAt <= MACHINE_FORGOTTEN_MS).flatMap(([reporter, { machine, seenAt, sessions }]) => sessions.map(({ why, since, activeAt, failed, asks, queued, ...session }) => ({
+      ...session, ...(now - seenAt > MACHINE_LOST_MS ? { state: 'lost' } : { ...(why === undefined ? {} : { why }), ...(since === undefined ? {} : { since }), ...(activeAt === undefined ? {} : { activeAt }), ...(failed === undefined ? {} : { failed }), ...(asks === undefined ? {} : { asks }), ...(queued === undefined ? {} : { queued }) }), machine: { ...machine, seenAt }, reporter,
     })))
+  }
+
+  /** Reachable machines that advertised openable harnesses and allowed folders (`user report --open`). */
+  openers(hearsDoes: (reporter: string) => boolean): readonly MachineOpener[] {
+    const now = this.now()
+    return [...this.last].flatMap(([reporter, row]) => {
+      if (now - row.seenAt > MACHINE_LOST_MS || !hearsDoes(reporter)) return []
+      if (!row.opens?.length || !row.folders?.length) return []
+      return [{ machine: { ...row.machine, seenAt: row.seenAt }, home: row.home, reporter, opens: row.opens, folders: row.folders }]
+    })
+  }
+
+  /** The name of a machine that has reported here, even if it is away now, for clearer open refusals. */
+  knownAs(machineId: unknown, home: unknown): string | undefined {
+    const now = this.now()
+    return [...this.last.values()].find(row => row.machine.id === machineId && row.home === home && now - row.seenAt <= MACHINE_FORGOTTEN_MS)?.machine.name
   }
 }

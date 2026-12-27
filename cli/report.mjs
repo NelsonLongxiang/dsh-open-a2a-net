@@ -106,13 +106,26 @@ function stateOf(file, runs, stands = 'said') {
 }
 
 /** One row of the owner's list. `pid`, the process in whose window the session is, is for this machine alone. */
-function rowOf(home, harness, sessionId, { pid, name, state: { since, ...state }, log, tells, at = 0 }) {
+export function rowOf(home, harness, sessionId, { pid, name, state: { since, ...state }, log, tells, at = 0 }) {
   const id = `${harness}:${sessionId}`, last = Math.max(log.at ?? 0, Math.trunc(Number(at)) || 0)
   const waiting = waitingOf(home, id).map(({ from, ...matter }) => ({ ...matter, seq: log.path === undefined || from === undefined ? undefined : wordsFrom(log.path, from, tells) }))
   return {
     pid, id, name: cut(name.trim() || sessionId, 200), harness, ...state, ...(since > 0 ? { since: Math.trunc(since) } : {}),
     ...(waiting.length > 0 ? { waiting } : {}), ...(log.said !== undefined ? { said: log.said } : {}), ...(last > 0 ? { mtimeMs: last } : {}),
   }
+}
+
+/** Recent folders used by Claude Code sessions on this machine, newest first. */
+export function recentSessionFolders(home) {
+  const dir = join(home, '.claude', 'sessions')
+  if (!existsSync(dir)) return []
+  const items = []
+  for (const name of readdirSync(dir).filter(n => n.endsWith('.json'))) {
+    const file = read(join(dir, name))
+    if (typeof file?.cwd === 'string' && file.cwd.length > 0) items.push({ cwd: file.cwd, at: Number(file.statusUpdatedAt) || 0 })
+  }
+  items.sort((a, b) => b.at - a.at)
+  return items.map(x => x.cwd)
 }
 
 /** The running sessions of Claude Code, and those whose process ended without a word. */
@@ -179,6 +192,6 @@ export function antigravitySessions(home) {
 
 /** The harnesses whose sessions can be told of: which there are, where the log of one lies, and what names a session in its own shell. */
 export const HARNESSES = {
-  'claude-code': { sessions: claudeCodeSessions, log: claudeCodeLog, shell: 'CLAUDE_CODE_SESSION_ID' },
-  antigravity: { sessions: antigravitySessions, log: antigravityLog, shell: 'ANTIGRAVITY_CONVERSATION_ID' },
+  'claude-code': { sessions: claudeCodeSessions, log: claudeCodeLog, tells: claudeCodeTells, shell: 'CLAUDE_CODE_SESSION_ID' },
+  antigravity: { sessions: antigravitySessions, log: antigravityLog, tells: antigravityTells, shell: 'ANTIGRAVITY_CONVERSATION_ID' },
 }

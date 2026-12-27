@@ -1,6 +1,6 @@
 /** Questions for a machine that opens no port: its report program waits here for them and brings the answers. */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { MACHINE_ANSWER_MS, MACHINE_WAIT_MS, MachineAsks } from '../../src/machine-asks.ts'
+import { MACHINE_ANSWER_MS, MACHINE_DOES_MS, MACHINE_WAIT_MS, MachineAsks } from '../../src/machine-asks.ts'
 import type { EventsPage } from '../../src/session-events-page.ts'
 
 beforeEach(() => { vi.useFakeTimers() })
@@ -79,5 +79,53 @@ describe('questions for a machine', () => {
     expect(await Promise.all(all.slice(16))).toEqual([undefined, undefined, undefined, undefined])
     await vi.advanceTimersByTimeAsync(MACHINE_ANSWER_MS)
     expect(await Promise.all(all)).toEqual(Array(20).fill(undefined))
+  })
+
+  it('bring something to be done on the does line, and what came of it; an answer that cannot be read is a failure', async () => {
+    const asks = new MachineAsks()
+    const wPage = asks.next('m1', HERE, 'page')
+    expect(asks.hears('m1', 'does')).toBe(false)
+    expect(await asks.does('m1', { do: 'stop', session: 'fake:s1' })).toBeUndefined()
+
+    const w1 = asks.next('m1', HERE, 'does')
+    expect(asks.hears('m1', 'does')).toBe(true)
+    const b = { mark: 'a'.repeat(64), name: 'Desk' }
+    const pOpen = asks.does('m1', { do: 'open', harness: 'antigravity', folder: '/tmp/w', asksFirst: true }, 'req-open', b)
+    const q1 = await w1
+    expect(q1).toEqual({
+      id: expect.any(String),
+      does: { do: 'open', harness: 'antigravity', folder: '/tmp/w', asksFirst: true },
+      request: 'req-open',
+      browser: b,
+    })
+    expect(asks.answer(q1!.id, { did: { ok: true, id: 'antigravity:abc-1', extra: 'stripped' } })).toBe(true)
+    expect(asks.answer(q1!.id, { did: { ok: true, id: 'antigravity:abc-2' } })).toBe(false)
+    expect(await pOpen).toEqual({ ok: true, id: 'antigravity:abc-1' })
+
+    // Unreadable/mismatched did -> fixed failed HarnessDid (no raw error text).
+    const w2 = asks.next('m1', HERE, 'does')
+    const pAns = asks.does('m1', { do: 'answer', session: 'antigravity:abc-1', key: 'k1', option: 'once' })
+    const q2 = await w2
+    expect(q2).toEqual({ id: expect.any(String), does: { do: 'answer', session: 'antigravity:abc-1', key: 'k1', option: 'once' } })
+    expect(asks.answer(q2!.id, { did: { ok: true, taken: 'bogus' } })).toBe(true)
+    expect(await pAns).toEqual({ ok: false, code: 'failed' })
+
+    // Timeout at MACHINE_DOES_MS (30s) rather than MACHINE_ANSWER_MS (10s).
+    const w3 = asks.next('m1', HERE, 'does')
+    const pTimeout = asks.does('m1', { do: 'stop', session: 'fake:s1' })
+    await w3
+    let over = false
+    const done = pTimeout.then(value => { over = true; return value })
+    await vi.advanceTimersByTimeAsync(MACHINE_DOES_MS - 1)
+    expect(over).toBe(false)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(await done).toBeUndefined()
+
+    // end() resolves waiting does() and page waits with undefined.
+    const wEnd = asks.next('m2', HERE, 'does')
+    const pEnd = asks.does('m2', { do: 'stop', session: 'fake:s1' })
+    await wEnd
+    asks.end()
+    expect(await Promise.all([wPage, pEnd])).toEqual([undefined, undefined])
   })
 })

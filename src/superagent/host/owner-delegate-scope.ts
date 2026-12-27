@@ -26,6 +26,8 @@ const routes = new Map<string, OwnerAction>([
   ['GET /__dsh_a2a/user/session/file', 'session.files'],
   ['POST /__dsh_a2a/user/session/prompt', 'session.prompt'],
   ['POST /__dsh_a2a/user/session/answer', 'session.owner-voice'],
+  ['GET /__dsh_a2a/user/session/open', 'session.owner-voice'],
+  ['POST /__dsh_a2a/user/session/open', 'session.owner-voice'],
   ['POST /__dsh_a2a/user/session/stop', 'session.stop'],
   ['GET /__dsh_a2a/user/session/queue', 'session.queue'],
   ['POST /__dsh_a2a/user/session/queue', 'session.queue'],
