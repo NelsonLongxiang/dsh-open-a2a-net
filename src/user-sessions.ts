@@ -610,6 +610,7 @@ export interface UserSessionListDeps extends UserSessionsDeps {
   reads?(reporter: string): boolean
   says?(reporter: string): boolean
   does?(reporter: string): boolean
+  files?(reporter: string): boolean
 }
 
 /** The most rows of this host's own sessions a list returns, and the most of those others tell of. */
@@ -639,11 +640,11 @@ export function listUserSessions(deps: UserSessionListDeps, filter: { team?: str
       ...(live ? seat : queued > 0 ? { queued } : {}), ...(said !== undefined ? { said } : {}), ...(mtimeMs !== undefined ? { mtimeMs } : {}),
     })
   }
-  const told = (filter.team === undefined ? deps.reported?.() ?? [] : []).map(({ reporter, say, images, ...row }): UserSessionRow => {
+  const told = (filter.team === undefined ? deps.reported?.() ?? [] : []).map(({ reporter, say, images, files, ...row }): UserSessionRow => {
     const canSay = !row.ambiguous && row.state !== 'lost' && say === true && deps.says?.(reporter) === true
     return {
       ...row, team: null, joined: false, live: row.state !== 'lost', archived: false, role: null,
-      can: [...(!row.ambiguous && deps.reads?.(reporter) === true ? ['read'] : []), ...(canSay ? ['say'] : []), ...(canSay && images === true && row.delivery !== 'native' ? ['image'] : []), ...(isHeldSession(row) && row.state !== 'lost' && deps.does?.(reporter) === true ? ['stop'] : [])],
+      can: [...(!row.ambiguous && deps.reads?.(reporter) === true ? ['read'] : []), ...(!row.ambiguous && files === true && deps.files?.(reporter) === true ? ['files'] : []), ...(canSay ? ['say'] : []), ...(canSay && images === true && row.delivery !== 'native' ? ['image'] : []), ...(isHeldSession(row) && row.state !== 'lost' && deps.does?.(reporter) === true ? ['stop'] : [])],
     }
   })
   const newest = (a: UserSessionRow, b: UserSessionRow): number => (b.mtimeMs ?? 0) - (a.mtimeMs ?? 0) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)

@@ -203,6 +203,6 @@ describe('the program itself', () => {
   it('without the word for it types nothing, and its sessions say that it is off', async () => {
     const { b, desk, cli, row } = await runs(); expect(await row('read')).toMatchObject({ mute: 'off', can: ['read'] }); expect(await b.say({ id: 'claude-code:one' })).toMatchObject({ status: 409, code: 'window', why: 'off' }); expect(desk.typed()).toEqual([])
     // The word goes with a program that stays: one that tells of the sessions once does not take it.
-    expect(spawnSync(process.execPath, [join(process.cwd(), 'cli', 'a2a.mjs'), 'user', 'report', '--say', '--home', b.node.baseUrl], { encoding: 'utf8', env: { PATH: desk.path, HOME: desk.home, A2A_CLI_HOME: cli } }).stderr).toContain('usage: a2a user report [--interval SECONDS (10..600) [--say]]')
+    for (const word of ['--say', '--files']) expect(spawnSync(process.execPath, [join(process.cwd(), 'cli', 'a2a.mjs'), 'user', 'report', word, '--home', b.node.baseUrl], { encoding: 'utf8', env: { PATH: desk.path, HOME: desk.home, A2A_CLI_HOME: cli } }).stderr).toContain('usage: a2a user report [--interval SECONDS (10..600) [--say] [--files]]')
   }, 40_000)
 })

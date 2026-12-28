@@ -13,7 +13,7 @@ export const reply = (...answers: ReadonlyArray<readonly [item: string, question
   `<send_user_message_question_reply>\n${JSON.stringify(answers.map(([questionItemId, question, answer]) => ({ answer, question, questionItemId })))}\n</send_user_message_question_reply>`
 export const place = (call: string, n: number): string => `["request_user_input_async","${call}",${String(n)}]`
 
-export function codexAt(home: string, { legacy = false } = {}) {
+export function codexAt(home: string, { legacy = false, cwd = '/demo' } = {}) {
   const root = join(home, '.codex'), folder = join(root, 'sessions', '2026', '01', '05'), path = join(folder, `rollout-2026-01-05T08-00-00-${THREAD}.jsonl`), line = join(root, 'line')
   let writes = path
   let at = Date.parse('2026-01-05T08:00:00Z')
@@ -27,7 +27,7 @@ export function codexAt(home: string, { legacy = false } = {}) {
   const answers = (call: string, output: string): number => event({ type: 'function_call_output', id: 'fco', call_id: call, output }, 'response_item')
   mkdirSync(folder, { recursive: true }); mkdirSync(line)
   writeFileSync(join(root, 'session_index.jsonl'), `${JSON.stringify({ id: THREAD, thread_name: 'Harbours' })}\n`)
-  writeFileSync(path, row('session_meta', { id: THREAD, cwd: '/demo', source: 'vscode', thread_source: 'user', history_mode: legacy ? 'legacy' : 'paginated' }))
+  writeFileSync(path, row('session_meta', { id: THREAD, cwd, source: 'vscode', thread_source: 'user', history_mode: legacy ? 'legacy' : 'paginated' }))
   // Its program: the words come as one argument, and a receipt goes back.
   const program = join(home, 'codex.exe')
   writeFileSync(program, `#!/bin/sh

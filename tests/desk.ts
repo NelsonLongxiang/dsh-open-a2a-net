@@ -18,6 +18,8 @@ export interface Desk {
   seen?: string
   /** Its program has the screen to itself: nothing of it stands in what the window keeps. */
   alone?: boolean
+  /** The folder that process runs in, when it is another than /work. */
+  cwd?: string
   /** What the window has in front: its session's process, or another. */
   front: number
   /** The terminal that has the process when it is looked at once more; the same one when nothing is said. */
@@ -56,7 +58,7 @@ else console.log([
 ].map(row => row.join(' ')).join('\\n'))`,
   lsof: `
 if (args.includes('-w')) console.log(['p900', 'fcwd', 'tDIR', 'n/', 'ftxt', 'tREG', 'n' + join(bin, 'other-mux'), 'f5', 'tunix', 'n->0x1', 'f6', 'tunix', 'n' + join(bin, 'mux.sock')].join('\\n'))
-else if (args.includes('cwd')) console.log('p' + d.pid + '\\nfcwd\\nn/work')
+else if (args.includes('cwd')) console.log('p' + d.pid + '\\nfcwd\\nn' + (d.cwd ?? '/work'))
 else console.log('p' + d.pid + '\\n' + args.slice(args.indexOf('--') + 1).map(path => 'n' + path).join('\\n'))`,
   osascript: `
 const at = args.indexOf('-e'), { execFileSync } = require('node:child_process'), tab = tty => ({

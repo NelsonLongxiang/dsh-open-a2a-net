@@ -9,7 +9,7 @@ import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { describe, expect, it, vi } from 'vitest'
 import { mkdtempSync } from '../temp-dirs.ts'
-import { FileRefusal, handsOver, lookInto, namesPath, openFile, partOf, sealed, sendPart } from '../../src/workspace-files.ts'
+import { FileRefusal, handsOver, lookInto, namesPath, ofSession, openFile, partAsked, partOf, sealed, sendPart } from '../../src/workspace-files.ts'
 
 vi.mock('node:fs', async original => { const real = await original<typeof fs>(); return { ...real, lstatSync: vi.fn(real.lstatSync), openSync: vi.fn(real.openSync), fstatSync: vi.fn(real.fstatSync), realpathSync: Object.assign(vi.fn(), { native: vi.fn(real.realpathSync.native) }) } })
 vi.mock('node:fs/promises', async original => { const real = await original<typeof import('node:fs/promises')>(); return { ...real, lstat: vi.fn(real.lstat) } })
@@ -104,6 +104,8 @@ describe('a file that a session handed over', () => {
     vi.mocked(fs.realpathSync.native).mockClear()
     for (const path of ['//server/share/a.md', '\\\\server\\share\\a.md', '\\\\?\\C:\\a.md']) expect(await refused(() => lookInto(folder, path, elsewhere)), path).toEqual([403, 'outside'])
     expect(fs.realpathSync.native).not.toHaveBeenCalled()
+    // Nor by a link that leads there.
+    vi.mocked(fs.realpathSync.native).mockReturnValueOnce('//server/share/a.md'); expect(await refused(() => lookInto(folder, join(beside, 'other.txt'), elsewhere))).toEqual([403, 'outside'])
     const keys = join(home, '.ssh'), named = join(base, 'passwords'); for (const at of [keys, named]) { mkdirSync(at); writeFileSync(join(at, 'plan.md'), 'x') }
     writeFileSync(join(beside, '密码.txt'), 'x'); symlinkSync(join(keys, 'plan.md'), join(beside, 'harmless.md'))
     for (const path of [join(keys, 'plan.md'), join(named, 'plan.md'), join(beside, '密码.txt'), join(beside, 'harmless.md')]) {
@@ -120,8 +122,8 @@ describe('a file that a session handed over', () => {
   it.each([
     ['见 /x/报告.md。', '/x/报告.md', true], ['在/x/a.md里', '/x/a.md', true], ['/x/a.md:12', '/x/a.md', true], ['(/x/a.md#L3)', '/x/a.md', true], ['Look at /x/a.md.', '/x/a.md', true], ['`../x/a.md`', '../x/a.md', true],
     ['[a](/x/%E6%8A%A5%E5%91%8A.md)', '/x/报告.md', true], ['[a](</x/my file.md>)', '/x/my file.md', true], ['[a](/x/my%20file.md)', '/x/my file.md', true], ['/x/100%.md', '/x/100%.md', true], ['/x/a%20b.md', '/x/a%20b.md', true], ['/x/%zz.md %E6', '/x/%zz.md', true],
-    ['`D:\\out\\a.md`', 'D:/out/a.md', true], ['D:\\\\out\\\\a.md', 'D:\\out\\a.md', true], ['[a](file:///D:/out/a.md)', 'D:/out/a.md', true], ['file:///D:%5Cout%5Ca.md', 'D:/out/a.md', true], ['file:///x/a.md', '/x/a.md', true],
-    ['/y/x/a.md', '/x/a.md', false], ['~/x/a.md', '/x/a.md', false], ['../x/a.md', 'x/a.md', false], ['/x/a.md.bak', '/x/a.md', false], ['/x/a.mdx', '/x/a.md', false], ['/x/a.md/b', '/x/a.md', false], ['/x/a-b.md', '/x/a', false],
+    ['`D:\\out\\a.md`', 'D:/out/a.md', true], ['D:\\\\out\\\\a.md', 'D:\\out\\a.md', true], ['[a](file:///D:/out/a.md)', 'D:/out/a.md', true], ['file:///D:%5Cout%5Ca.md', 'D:/out/a.md', true], ['file:///D%3A/out/a.md', 'D:/out/a.md', true], ['file:///x/a.md', '/x/a.md', true],
+    ['/y/x/a.md', '/x/a.md', false], ['~/x/a.md', '/x/a.md', false], ['../x/a.md', 'x/a.md', false], ['/x/a.md.bak', '/x/a.md', false], ['/x/a.mdx', '/x/a.md', false], ['/x/a.md/b', '/x/a.md', false], ['/x/a-b.md', '/x/a', false], ['/x/a.报告', '/x/a', false], ['/x/a.𠮷', '/x/a', false], ['/x/a。报告', '/x/a', true],
     ['/x/A.md', '/x/a.md', false], ['/x/a.md', '', false], ['', '/x/a.md', false], ['/y/x/a.md and /x/a.md', '/x/a.md', true],
   ])('is named in words when they have its whole path: %s, %s', (text, path, named) => { expect(namesPath(text, path)).toBe(named) })
 
@@ -132,6 +134,44 @@ describe('a file that a session handed over', () => {
     for (const other of [says('user/message', { content: [{ type: 'text', text }] }), says('tool/result', { message: { role: 'tool', content: [{ type: 'text', text }] } }), says('turn/start', {})]) expect(handsOver(other, '/x/a.md')).toBe(false)
     const presented = says('deliverables/presented', { files: [{ path: 'D:\\out\\a.md' }, { path: '/x/a.md' }] })
     expect(['/x/a.md', 'D:/out/a.md', '/x/a', ''].map(path => handsOver(presented, path))).toEqual([true, true, false, false])
+  })
+})
+
+describe('what a session has at a path', () => {
+  const texts = async (path: string, how: Partial<Parameters<typeof ofSession>[2]> & { folders: readonly string[] }): Promise<unknown> => {
+    try { const { got: { fd }, beyond } = await ofSession(openFile, path, { may: true, handed: undefined, ...how }); try { return [fs.readFileSync(fd, 'utf8'), beyond] } finally { fs.closeSync(fd) } } catch (error) { if (!(error instanceof FileRefusal)) throw error; return [error.status, error.code, ...Object.values(error.more)] }
+  }
+
+  it('is looked for in each of its folders, and first where it stood when it wrote the path', async () => {
+    const { base, folder, beside } = laid(), more = join(base, 'more'); mkdirSync(join(folder, 'deep')); mkdirSync(more)
+    for (const [at, words] of [[join(folder, 'a.md'), 'the folder'], [join(folder, 'deep', 'a.md'), 'deep'], [join(more, 'b.md'), 'more']] as const) writeFileSync(at, words)
+    const folders = [folder, more]; expect(await texts('a.md', { folders })).toEqual(['the folder', false]); expect(await texts(join(more, 'b.md'), { folders })).toEqual(['more', false]); expect(await texts(join(more, 'b.md'), { folders: [join(base, 'gone'), more] })).toEqual(['more', false])
+    expect(await texts('b.md', { folders, from: folders })).toEqual(['more', false]); expect(await texts('a.md', { folders, from: [join(folder, 'deep'), folder] })).toEqual(['deep', false]); expect(await texts('../a.md', { folders, from: [join(folder, 'deep'), folder] })).toEqual(['the folder', false])
+    // A whole path starts nowhere else. One that is in none of the places is not there; one that is no file is told as that.
+    expect(await texts(join(folder, 'a.md'), { folders, from: [beside] })).toEqual(['the folder', false]); expect(await texts('none.md', { folders, from: [folder, join(folder, 'deep')] })).toEqual([404, 'not-found']); expect(await texts('deep', { folders, from: folders })).toEqual([409, 'not-a-file'])
+    // It ought to be in one of its folders and is not: that is told, whatever the others say of the path.
+    for (const all of [folders, [join(base, 'gone'), more], [more, folder]]) expect(await texts(join(more, 'none.md'), { folders: all, handed: () => false })).toEqual([404, 'not-found'])
+    const ways = async (path: string, from: (string | undefined)[]): Promise<string[]> => { const seen: string[] = []; await ofSession((_, way) => { seen.push(way); throw new FileRefusal(404, 'not-found', 'no') }, path, { folders: ['/f'], from, may: true, handed: undefined }).catch(() => undefined); return seen }
+    expect([await ways('a', ['/x', '/y']), await ways('a', []), await ways('/z/a', ['/x']), await ways('~/a', ['/x']), await ways('a', [undefined, '/y'])]).toEqual([['/x/a', '/y/a'], ['a'], ['/z/a'], ['~/a'], ['/y/a']])
+    await expect(ofSession(() => { throw new Error('the disk') }, 'a.md', { folders, may: true, handed: () => true })).rejects.toThrow('the disk')
+  })
+
+  it('may lie elsewhere when it handed that over and whoever asks may have it; one of the same name in its folder is not taken for it', async () => {
+    const { base, folder, beside } = laid(), other = join(beside, 'other.txt'), folders = [folder], handed = vi.fn(() => true); writeFileSync(join(folder, 'other.txt'), 'of the folder')
+    expect(await texts(other, { folders, handed })).toEqual(['not yours', true]); expect(await texts(other, { folders, handed: async () => false })).toEqual([403, 'outside']); expect(await texts(other, { folders })).toEqual([403, 'outside']); expect(await texts(other, { folders, may: false, handed })).toEqual([403, 'outside', 'session.handed'])
+    const from = [beside, folder]; expect(await texts('other.txt', { folders, from, handed })).toEqual(['not yours', true]); expect(await texts('other.txt', { folders, from })).toEqual([403, 'outside']); expect(await texts('other.txt', { folders, from, may: false, handed })).toEqual([403, 'outside', 'session.handed'])
+    // It is not there, but in the folder: that is where the session meant it to be. Nothing is asked of its log for what lies in the folder.
+    writeFileSync(join(folder, 'only.txt'), 'here'); expect(await texts('only.txt', { folders, from, handed })).toEqual(['here', false]); mkdirSync(join(beside, 'only.txt')); expect(await texts('only.txt', { folders, from, handed })).toEqual([409, 'not-a-file']); handed.mockClear(); expect(await texts('other.txt', { folders, handed })).toEqual(['of the folder', false]); expect(handed).not.toHaveBeenCalled()
+    // Only its first place may lead out of the folder. From the others it is a guess, and passed over when it does, by `..` or by a link.
+    const near = join(folder, 'near'); mkdirSync(near); writeFileSync(join(near, 'away.txt'), 'near'); symlinkSync(other, join(folder, 'away.txt')); writeFileSync(join(base, 'home', 'up.txt'), 'up')
+    for (const may of [true, false]) { expect(await texts('../up.txt', { folders, from: [near, folder], may, handed })).toEqual([404, 'not-found']); expect(await texts('away.txt', { folders, from: [join(folder, 'pages'), folder, near], may, handed })).toEqual(['near', false]) }
+    expect(await texts('../up.txt', { folders, from: [folder, near], handed })).toEqual(['up', true]); expect(await texts('away.txt', { folders, from: [folder, near], handed })).toEqual(['not yours', true])
+    // Nobody knows where it stood: the others stay what they are, guesses.
+    for (const [path, found] of [['../up.txt', [404, 'not-found']], ['away.txt', ['near', false]]] as const) expect(await texts(path, { folders, from: [undefined, folder, near], handed })).toEqual(found)
+    expect(await texts('up.txt', { folders: [], from: [undefined, join(base, 'home')], handed })).toEqual([404, 'not-found'])
+    // One without a folder has only what it handed over.
+    for (const none of [[], [join(base, 'gone')]]) { expect(await texts(other, { folders: none, handed }), String(none)).toEqual(['not yours', true]); expect(await texts(other, { folders: none, may: false, handed })).toEqual([404, 'no-folder']); expect(await texts('other.txt', { folders: none, handed })).toEqual([404, none.length === 0 ? 'no-folder' : 'not-found']) }
+    expect(await texts(join(beside, 'gone.txt'), { folders, handed })).toEqual([404, 'not-found']); writeFileSync(join(beside, '.env'), 'x'); expect(await texts(join(beside, '.env'), { folders, handed })).toEqual([403, 'sealed'])
   })
 })
 
@@ -174,6 +214,12 @@ describe('what is told of a folder and of a file', () => {
 })
 
 describe('the bytes of a file', () => {
+  it('are asked for in part only as long as it is the same file', () => {
+    const file = { path: 'a', name: 'a', absolutePath: '/a', bytes: 10, mtimeMs: 1_700_000_000_500, version: '1700000000500-10', type: 'text/plain' }, range = 'bytes=2-3', part = { from: 2, to: 4, part: true }, all = { from: 0, to: 10, part: false }
+    for (const [had, got] of [[undefined, part], ['"1700000000500-10"', part], ['Tue, 14 Nov 2023 22:13:20 GMT', part], ['1700000000500-10', all], ['"1-10"', all], ['', all]] as const) expect(partAsked(range, had, file), had).toEqual(got)
+    expect(partAsked('bytes=10-', undefined, file)).toBeUndefined(); expect(partAsked('bytes=10-', '"1-10"', file)).toEqual(all)
+  })
+
   it.each([
     [undefined, [0, 10, false]], ['bytes=0-3', [0, 4, true]], ['bytes=4-', [4, 10, true]], ['bytes=-4', [6, 10, true]], ['bytes=0-99', [0, 10, true]], ['bytes=-99', [0, 10, true]],
     ['bytes=10-12', undefined], ['bytes=-0', undefined], [`bytes=${'9'.repeat(400)}-`, undefined], ['bytes=0-1,2-3', [0, 10, false]], ['bytes=5-2', [0, 10, false]], ['bytes=-', [0, 10, false]], ['lines=1-2', [0, 10, false]],

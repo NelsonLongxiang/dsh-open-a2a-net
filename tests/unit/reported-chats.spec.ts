@@ -46,7 +46,7 @@ it('a resumed Codex desktop thread is keyed by its thread id and serves only its
     db.exec('CREATE TABLE threads(id TEXT PRIMARY KEY, archived INTEGER, rollout_path TEXT)')
     db.prepare('INSERT INTO threads VALUES(?, 0, ?)').run(ID, old)
     expect(await source.sessions(dir)).toMatchObject([{ id: 'codex:' + ID, said: { text: 'old' } }])
-    expect(source.log(dir, ID)).toBe(old)
+    expect(source.log(dir, ID)).toBe(old); expect(source.folder(ID)).toBe('/demo'); expect(source.folder(part)).toBeUndefined()
     const current = db.prepare('UPDATE threads SET rollout_path = ? WHERE id = ?')
     current.run(toNamespacedPath(next), ID)
     // The previous file may be touched after the new one was selected.
@@ -222,7 +222,7 @@ it('Pi Web ignores foreign, linked, missing and archived paths, and rechecks acc
   indexPi(dir, inside)
   expect(await source.sessions(dir)).toEqual([])
   file(inside, data)
-  expect(await source.sessions(dir)).toMatchObject([{ id: 'pi-web:' + ID, name: 'Side project', harness: 'pi-web', state: 'idle', said: { text: 'ready', at: AT + 1 } }]); expect(source.asks(ID)).toBeUndefined()
+  expect(await source.sessions(dir)).toMatchObject([{ id: 'pi-web:' + ID, name: 'Side project', harness: 'pi-web', state: 'idle', said: { text: 'ready', at: AT + 1 } }]); expect(source.asks(ID)).toBeUndefined(); expect(source.folder(ID)).toBe('/demo')
   expect(source.log(dir, ID)).toBe(inside)
   const state = join(dir, '.pi', 'agent', 'pi-web-session-state.json')
   file(state, { sessions: { [ID]: { archivedAt: AT + 2 } } })

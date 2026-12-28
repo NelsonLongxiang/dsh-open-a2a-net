@@ -11,7 +11,8 @@ import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { bootNode, bootWithRetry, MockGuiConnection, mockGuiLogin, postJson, reservePorts, tmpHome, type MeshNode } from './harness.ts'
-import { antigravitySessions, claudeCodeSessions, keepWaiting, reportSources } from '../../cli/report.mjs'
+import * as report from '../../cli/report.mjs'
+import { keepWaiting, reportSources } from '../../cli/report.mjs'
 import { MACHINE_FORGOTTEN_MS, MACHINE_LOST_MS } from '../../src/machine-reports.ts'
 import { issueOwnerDelegate } from '../../src/superagent/host/owner-delegate.ts'
 import type { OwnerAction } from '../../src/superagent/host/owner-delegate-scope.ts'
@@ -24,6 +25,9 @@ afterEach(async () => { vi.useRealTimers(); vi.unstubAllGlobals(); for (const cl
 const MINUTE = 60_000, T0 = Date.parse('2026-01-05T08:00:00Z')
 type Line = Record<string, unknown>
 const said = (at: number, text: string, more: Line = {}): Line => ({ type: 'assistant', timestamp: new Date(at).toISOString(), message: { content: [{ type: 'text', text }] }, ...more })
+/** Where a session works is for its machine alone, for the files it gives: each row tells it there, by a call. */
+const rowsOf = (tell: (home: string) => Array<ReturnType<typeof report.rowOf>>, where: string) => (home: string) => tell(home).map(({ works, ...row }) => { expect(works!()).toBe(where); return row })
+const claudeCodeSessions = rowsOf(report.claudeCodeSessions, '/work'), antigravitySessions = rowsOf(report.antigravitySessions, process.cwd())
 /** A made-up home of Claude Code: one file per running session, one log per session. */
 function machine(): { home: string; session(id: string, file: Line, lines: Line[]): void } {
   const home = mkdtempSync(join(tmpdir(), 'a2a-machine-')), at = (...parts: string[]): string => join(home, '.claude', ...parts)
