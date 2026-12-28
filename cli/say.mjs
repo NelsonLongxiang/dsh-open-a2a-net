@@ -365,12 +365,12 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
   const windowOf = async (session, open) => {
     const [harness, own] = session.split(':'), program = PROGRAMS[harness], rows = () => HARNESSES[harness].sessions(home).find(row => row.id === session)
     /** How the session stands, its process and what shows its window; or why nothing can be typed there. */
-    const stands = () => {
+    const stands = was => {
       const row = program === undefined ? undefined : rows()
       if (row === undefined) return { why: 'closed' }
       if (row.why === 'exited' || row.why === 'dialog') return { why: row.why }
       const opened = consoles?.(session)
-      if (opened !== undefined) return opened.pid === row.pid ? { row, its: opened } : { why: 'closed' }
+      if (opened !== undefined) return opened.pid === row.pid && (was === undefined || (opened.pid === was.pid && opened.start === was.start)) ? { row, its: opened } : { why: 'closed' }
       // It had a console, and has none that may be typed into any more.
       if (!says) return { why: 'off' }
       const all = processes(), its = all.get(row.pid), by = shownBy(row.pid, all)
@@ -379,9 +379,9 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
     let { why, row, its, by } = stands(), at
     // Found out before anything is typed: what is begun while it gives no answer would be gone. An answer may take seconds, and much can change in them.
     if (by?.name === 'Terminal') ({ why, row, its, by } = await terminals.ask() ? stands() : { why: 'access' })
-    else if (why === undefined && by === undefined) { at = open(its); const { no } = await at.look(); ({ why, row, its, by } = no === undefined ? stands() : { why: no }) }
+    else if (why === undefined && by === undefined) { at = open(its); const { no } = await at.look(); ({ why, row, its, by } = no === undefined ? stands(its) : { why: no }) }
     if (why !== undefined) return { why }
-    const window = at !== undefined ? consoleWindow(its, at, () => stands().why) : by.name === 'Terminal' ? terminalWindow(its) : tmuxWindow(its, by)
+    const window = at !== undefined ? consoleWindow(its, at, () => stands(its).why) : by.name === 'Terminal' ? terminalWindow(its) : tmuxWindow(its, by)
     if (window === undefined) return { why: 'window' }
     const log = () => HARNESSES[harness].log(home, own)
     return { harness, own, program, rows, row, window, works: row.state === 'working', look: async () => boxOf(harness, await window.screen()), length: () => lengthOf(log()), written: size => since(log(), size) }
@@ -501,7 +501,7 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
     const { before, leave } = inLine(session)
     let began
     // Written down before the first key: cut off after this, it is not typed a second time.
-    const begin = row => { began = row; write({ ...row, typed: true }) }
+    const begin = row => { began = row; if (row.window !== undefined && outcomes.has(id)) outcomes.get(id).window = row.window; write({ ...row, typed: true }) }
     /** Where nothing was typed the same words may come again. */
     const over = (row, typed, told, files) => {
       const note = { ...row, typed, ...told, place: outcomes.get(id)?.place }
