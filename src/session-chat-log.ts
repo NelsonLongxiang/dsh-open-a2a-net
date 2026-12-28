@@ -2,6 +2,9 @@
 export type ChatKind = 'codex' | 'pi-web'
 type Fields = Record<string, unknown>
 
+/** What Codex asks its user without waiting for it: the call, and what it gave for each question, unchecked. */
+export interface ChatAsk { readonly call: string; readonly questions: ReadonlyArray<{ readonly title?: unknown; readonly options?: unknown }> }
+
 export interface ChatEntry {
   readonly at?: number
   readonly role?: 'user' | 'assistant'
@@ -9,6 +12,11 @@ export interface ChatEntry {
   readonly state?: 'working' | 'idle' | 'stopped'
   readonly why?: 'error' | 'interrupted' | 'limit'
   readonly started?: boolean
+  readonly asks?: ChatAsk
+  /** The call whose questions stand before the user now. */
+  readonly accepted?: string
+  /** Which questions these words answer: the number of each (`codexQuestion`), or of a call with all it asked. */
+  readonly replied?: readonly string[]
 }
 
 const fields = (x: unknown): Fields => typeof x === 'object' && x !== null ? x as Fields : {}
@@ -26,6 +34,47 @@ const words = (value: unknown): string | undefined => {
   return text.trim() ? text : undefined
 }
 
+const ASKS = 'request_user_input_async', ACCEPTED = '{"accepted":true}', REPLY = ['<send_user_message_question_reply>', '</send_user_message_question_reply>'] as const
+const FROM_EDITOR = '# Context from my IDE setup:\n', ASKED_THERE = '\n## My request for Codex:\n'
+/** How Codex numbers a question: by its call, and its place there. */
+export const codexQuestion = (call: string, place: number): string => JSON.stringify([ASKS, call, place])
+
+/** The words with which Codex's own window and app hand it answers. What Codex wrote itself is cut and kept from being read as the name of a tool, as they do it. */
+export function codexReply(call: string, answers: ReadonlyArray<{ readonly place: number; readonly question: string; readonly answer: string }>): string {
+  const inert = (text: string): string => JSON.stringify(text).replaceAll('$', '\\u0024').replaceAll('@', '\\u0040')
+  const short = (text: string): string => {
+    const bytes = Buffer.from(text)
+    let end = Math.min(bytes.length, 512)
+    while (end < bytes.length && (bytes[end]! & 0xc0) === 0x80) end--
+    return bytes.toString('utf8', 0, end).replace(/[\r\n]/g, ' ')
+  }
+  const rows = answers.map(({ place, question, answer }) => `{"answer":${JSON.stringify(answer)},"question":${inert(short(question))},"questionItemId":${inert(codexQuestion(call, place))}}`)
+  return `${REPLY[0]}\n[${rows.join(',')}]\n${REPLY[1]}`
+}
+
+/** Words of the user: answers come in an envelope, and are shown as Codex shows them, each below its question. */
+function told(text: string | undefined): Pick<ChatEntry, 'text' | 'replied'> {
+  const all = (text ?? '').trim(), at = all.startsWith(FROM_EDITOR) ? all.lastIndexOf(ASKED_THERE) : -1, own = at < 0 ? all : all.slice(at + ASKED_THERE.length).trim()
+  if (!own.startsWith(REPLY[0]) || !own.endsWith(REPLY[1])) return { text }
+  try {
+    const found: unknown = JSON.parse(own.slice(REPLY[0].length, -REPLY[1].length)), replies = (Array.isArray(found) ? found : [found]).map(fields)
+    if (replies.length === 0 || !replies.every(r => typeof r.questionItemId === 'string' && typeof r.question === 'string' && typeof r.answer === 'string')) return { text }
+    return { text: replies.map(r => `> ${String(r.question)}\n\n${String(r.answer)}`).join('\n\n'), replied: replies.map(r => String(r.questionItemId)) }
+  } catch { return { text } }
+}
+
+/** The questions of a call, or that they were put to the user. What the window shows of them has a row of its own, but a session of an older Codex does not say there which call it was. */
+function asked({ type, name, call_id: call, arguments: given, output }: Fields): Pick<ChatEntry, 'asks' | 'accepted'> {
+  if (typeof call !== 'string') return {}
+  if (type === 'function_call_output' && output === ACCEPTED) return { accepted: call }
+  if (type !== 'function_call' || name !== ASKS) return {}
+  try { return { asks: { call, questions: (fields(JSON.parse(String(given))).questions as unknown[]).map(fields) } } } catch { return {} }
+}
+
+/** What Codex says. Words it hands over while it works on, a question among them, say nothing of its turn. */
+const says = (at: number | undefined, { phase, delivery }: Fields, text: string | undefined): ChatEntry =>
+  ({ at, role: 'assistant', text, ...(delivery === 'async' ? {} : { state: phase === 'commentary' ? 'working' : 'idle' }) })
+
 /** Keep only the normalized reason category, never raw provider error text. */
 function failed(at: number | undefined, error: Fields): ChatEntry {
   const info = error.codex_error_info
@@ -33,10 +82,11 @@ function failed(at: number | undefined, error: Fields): ChatEntry {
   return { at, state: 'stopped', why: code === 'usage_limit_exceeded' ? 'limit' : 'error' }
 }
 
-/** Codex rollouts carry raw model input/output alongside event messages; read only visible event messages. */
+/** Codex rollouts carry raw model input/output alongside event messages; read only visible event messages, and what a call asks the user. */
 function codex(row: Fields): ChatEntry {
-  if (row.type !== 'event_msg') return {}
   const p = fields(row.payload), at = instant(row.timestamp) ?? instant(p.completed_at_ms)
+  if (row.type === 'response_item') return { at, ...asked(p) }
+  if (row.type !== 'event_msg') return {}
   switch (p.type) {
     case 'turn_started':
     case 'task_started': return { at, state: 'working', started: true }
@@ -44,15 +94,12 @@ function codex(row: Fields): ChatEntry {
     case 'task_complete': return p.error == null ? { at, state: 'idle' } : failed(at, fields(p.error))
     case 'turn_aborted': return { at, state: 'stopped', why: 'interrupted' }
     case 'error': return failed(at, p)
-    case 'user_message': return { at, role: 'user', text: words(p.message), state: 'working' }
-    case 'agent_message': return visible(p.phase) ? { at, role: 'assistant', text: words(p.message), state: p.phase === 'commentary' ? 'working' : 'idle' } : {}
+    case 'user_message': return { at, role: 'user', ...told(words(p.message)), state: 'working' }
+    case 'agent_message': return visible(p.phase) ? says(at, p, words(p.message)) : {}
     case 'item_completed': {
       const item = fields(p.item)
-      if (item.type === 'UserMessage') return { at, role: 'user', text: words(item.content), state: 'working' }
-      if (item.type === 'AgentMessage' && visible(item.phase)) {
-        return { at, role: 'assistant', text: words(item.content), state: item.phase === 'commentary' ? 'working' : 'idle' }
-      }
-      return { at }
+      if (item.type === 'UserMessage') return { at, role: 'user', ...told(words(item.content)), state: 'working' }
+      return item.type === 'AgentMessage' && visible(item.phase) ? says(at, item, words(item.content)) : { at }
     }
     default: return {}
   }
