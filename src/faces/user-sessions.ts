@@ -14,7 +14,7 @@ import type WebServer from '@deepseek-ai/dsh-host-webserver'
 import { browserOwnerProof, keepNoLine, type DeferredOwnerProof } from '../superagent/host/owner-proof.ts'
 import { findSessionLogPath, readSessionPage, SESSION_ID_SHAPE, TranscriptCache, WINDOW_EXCEEDED_NEXT } from '../session-log-page.ts'
 import { sessionEventsView, type SessionEventSource } from '../session-events.ts'
-import { dshEventsPage, dshLast, readEventsPage, readsOn, standing, type EventsAsked, type EventsPage, type Standing } from '../session-events-page.ts'
+import { dshEventsPage, dshLast, dshShift, readEventsPage, readsOn, standing, type EventsAsked, type EventsPage, type Standing } from '../session-events-page.ts'
 import { ANSWER_BODY_MAX_BYTES, MachineAsks } from '../machine-asks.ts'
 import { dshOpenInfo, type DshOpenDeps } from '../dsh-open.ts'
 import { heldAnswer, heldOpen, heldStop, type HeldDeps, type HeldOutcome } from '../held-session-control.ts'
@@ -583,12 +583,17 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
   /** What each session here said last, and how its last turn broke off. `at` is when the log that says so was last written; a loaded session has its events at hand. */
   type Heard = ReturnType<typeof dshLast> & { readonly at?: number }
   let heard: ReadonlyMap<string, Heard> = new Map()
+  /** What a loaded session says, with the place it names as the pages have it. */
+  const onPages = (id: string, said: Heard): Heard => {
+    const { failed } = said, path = failed?.after === undefined ? undefined : hostSays(() => findSessionLogPath(d.sessionLogRoots(), id)), shift = path === undefined ? 0 : hostSays(() => dshShift(path)) ?? 0
+    return shift === 0 ? said : { ...said, failed: { ...failed!, after: failed!.after! + shift } }
+  }
   /** Read again what has changed, the newest first. What one list has no time for, a later one reads. */
   const lastWords = (ids: readonly string[], mtimes: ReadonlyMap<string, number>): typeof heard => {
     const until = Date.now() + LISTEN_MS, last = (id: string): number => mtimes.get(id) ?? 0
     return heard = new Map([...ids].sort((a, b) => last(b) - last(a)).map((id): [string, Heard] => {
       const agent = (d.liveSessions.get(id) ?? loaded(id)) as { readonly session?: SessionEventSource } | undefined, before = heard.get(id), at = mtimes.get(id)
-      if (agent !== undefined) return [id, dshLast(sessionEventsView(agent.session), SAID_MAX)]
+      if (agent !== undefined) return [id, onPages(id, dshLast(sessionEventsView(agent.session), SAID_MAX))]
       if (at === undefined || at === before?.at || Date.now() > until) return [id, before ?? {}]
       try { const path = findSessionLogPath(d.sessionLogRoots(), id); return [id, { at, ...(path === undefined ? {} : dshLast(path, SAID_MAX, LOG_MS)) }] } catch { return [id, { at }] }
     }))
@@ -980,7 +985,7 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
       if (req.method === 'GET') {
         if (proof.delegate !== undefined && proof.scope?.includes('session.owner-voice') !== true) {
           auditRefusal(proof, 'open', undefined, newOwnerAuditRequestId(), 'owner-voice-required')
-          sendJson(res, 403, { ok: false, code: 'owner-voice-required', error: "whoever asks may not bring the owner's own words; nothing was delivered" })
+          sendJson(res, 403, { ok: false, code: 'owner-voice-required', error: "only the owner, or whoever may bring the owner's own words, may read this" })
           return
         }
         // What this host cannot say of itself does not hide the other machines.
@@ -1121,7 +1126,7 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
       const proof = prove(req, res); if (proof === undefined) return
       if (proof.delegate !== undefined && proof.scope?.includes('session.owner-voice') !== true) {
         auditRefusal(proof, 'schedules', undefined, newOwnerAuditRequestId(), 'owner-voice-required')
-        sendJson(res, 403, { ok: false, code: 'owner-voice-required', error: "whoever asks may not bring the owner's own words; nothing was delivered" })
+        sendJson(res, 403, { ok: false, code: 'owner-voice-required', error: "only the owner, or whoever may bring the owner's own words, may read this" })
         return
       }
       const svc = service('schedule') as { catalog?(): Promise<unknown> } | undefined

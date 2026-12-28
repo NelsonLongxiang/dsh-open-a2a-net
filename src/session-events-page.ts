@@ -7,7 +7,9 @@
  * A log is read backwards piece by piece, from the place asked for where that can be found without the rest, and nothing of it is kept.
  * @module @nelsonlongxiang/dsh-open-a2a-net/session-events-page
  */
-import { closeSync, fstatSync, openSync, readSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { closeSync, fstatSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs'
+import { basename, dirname, join } from 'node:path'
 import { zstdDecompressSync } from 'node:zlib'
 import type { IndexedEvents } from './session-events.ts'
 import { questionLine } from './owner-asks.ts'
@@ -146,17 +148,19 @@ interface Row { readonly event: PageEvent; readonly calls: Block[]; short?: true
 
 /**
  * A page without what whoever asks has already. One that does not reach back to that stays whole, and says with `next` where to go on.
- * On a page of words the last ones at hand come again: more steps may have followed them.
+ * On a page of words the last ones at hand come again: more steps may have followed them. `begun` is the number a log's own first event has
+ * when an older log goes before it. Whoever holds a smaller one, and more than a page has come since, may hold it from when this log was still
+ * read by itself, with numbers of its own: the page takes the place of all that was shown.
  */
-function sinceThen({ next, steps, ...page }: EventsPage, { after, said }: EventsAsked): EventsPage {
+function sinceThen({ next, steps, ...page }: EventsPage, { after, said }: EventsAsked, begun: number): EventsPage {
   const whole = { ...page, ...(next !== undefined ? { next } : {}), ...(steps !== undefined ? { steps } : {}) }
-  if (after === undefined || (next ?? 0) > after) return whole
+  if (after === undefined || (next ?? 0) > after) return after === undefined || after >= begun ? whole : { ...whole, anew: true }
   const at = page.events.findIndex(event => event.seq === after)
   return at < 0 ? { ...whole, anew: true } : { ...page, events: page.events.slice(said === true ? at : at + 1) }
 }
 
 /** Make a page of a log's lines. */
-export const eventsPage = (lines: LinesBack, read: LogReader, asked: EventsAsked): EventsPage => sinceThen(wholePage(lines, read, asked), asked)
+export const eventsPage = (lines: LinesBack, read: LogReader, asked: EventsAsked, begun = 0): EventsPage => sinceThen(wholePage(lines, read, asked), asked, begun)
 function wholePage(lines: LinesBack, read: LogReader, asked: EventsAsked): EventsPage {
   const back: Row[] = []
   const told: Record<string, unknown> = {}
@@ -275,11 +279,11 @@ function piecesOf(path: string, file: number, size: number): readonly number[] {
 }
 
 /** The host's log is a row of packed pieces, each of whole lines. The one to begin with is looked for by the places in it. */
-function* packedLinesBack(path: string, before?: number): Generator<{ text: string; at: number }> {
+function* packedLinesBack(path: string, before?: number, most = TRANSCRIPT_MAX_STREAMING_TAIL_BYTES): Generator<{ text: string; at: number }> {
   const file = openSync(path, 'r')
   try {
     const { size } = fstatSync(file)
-    if (size > TRANSCRIPT_MAX_STREAMING_TAIL_BYTES) throw Object.assign(new Error('session log exceeds the size cap'), { code: 'too-large' })
+    if (size > most) throw Object.assign(new Error('session log exceeds the size cap'), { code: 'too-large' })
     const cuts = piecesOf(path, file, size)
     const linesOf = (index: number): string[] => {
       const start = cuts[index]!, packed = Buffer.allocUnsafe(cuts[index + 1]! - start)
@@ -380,9 +384,10 @@ export function brokeOff(reason: unknown): string | undefined {
   if (kind === 'interrupted' || (kind === 'aborted' && object(by).kind === 'disposed')) return 'interrupted'
   return kind === 'max-tokens' ? kind : undefined
 }
-const dshLine: LogReader = line => {
-  const event = rowOf(line), { type, seq, time, surfaceOp } = event, data = object(event.data), message = object(data.message)
-  if (typeof seq !== 'number') return { events: [] }
+const dshLine: LogReader = (line, shift) => {
+  const event = rowOf(line), { type, time, surfaceOp } = event, data = object(event.data), message = object(data.message)
+  if (typeof event.seq !== 'number') return { events: [] }
+  const seq = event.seq + shift
   const tells = dshTells(type, data), at = { seq, ...(typeof time === 'number' ? { time } : {}) }
   if (type === 'tool/ptc-dispatch') return { place: seq, events: [], within: { tool: data.rootCallId, call: {
     id: String(data.subCallId), name: String(data.name), arguments: JSON.stringify(data.arguments ?? {}), ...(data.isError === true ? { isError: true } : {}),
@@ -405,16 +410,139 @@ const dshLine: LogReader = line => {
 }
 const placeOf = (line: string): number | undefined => dshLine(line, 0).place
 
-const dshLinesBack = (path: string, before?: number): LinesBack => path.endsWith('.zstd') ? packedLinesBack(path, before) : plainLinesBack(path)
+/**
+ * One log that a DSH session's history stands in. A log can be cut at its last compaction: of what stood before, it then has only what people said and what
+ * the host still needs, and its lines are numbered anew. The log as it was stays beside the sessions, in `session-cut-backups/<session>/`: for each cut a
+ * whole copy (`….bak`) and a small file that says of the log before and after how many events it had and what its bytes were (`….meta.json`).
+ */
+interface Part {
+  readonly path: string
+  /** Its places that count. What stands before them is read in the part that comes next, the one this was cut from. */
+  readonly from: number
+  readonly to?: number
+  /** Where the copy that would go on is not to be had. */
+  readonly ends?: number
+  /** What a place in it is counted on by, so that an event keeps the number it had before the cut. */
+  shift: number
+}
+/** How much of a log may be read to find where another was cut from it. */
+const SEEK_MOST = 4 * READ_MOST
+const HISTORIES_MOST = 64
+const histories = new Map<string, { readonly as: string; readonly parts: readonly Part[] }>()
+const linesIn = (path: string, before?: number, most?: number): LinesBack => basename(path).includes('.zstd') ? packedLinesBack(path, before, most) : plainLinesBack(path)
+
+/** The last compaction of a log, or the last before a place in it. */
+function compactionIn(path: string, before?: number): { readonly at: number; readonly name: unknown } | undefined {
+  let read = 0
+  for (const { text } of linesIn(path, before, Infinity)) {
+    if (text.includes('"compaction/summary"')) {
+      const { type, seq, data } = rowOf(text)
+      if (type === 'compaction/summary' && count(seq) && !(seq >= before!)) return { at: seq, name: object(data).compactionId }
+    }
+    if ((read += text.length) > SEEK_MOST) return undefined
+  }
+  return undefined
+}
+
+/** Whether a log begins with the bytes that a cut left, whatever was written on to it since. */
+function madeBy(path: string, bytes: unknown, hash: unknown): boolean {
+  if (!count(bytes) || bytes === 0 || typeof hash !== 'string') return false
+  const file = openSync(path, 'r'), held = Buffer.allocUnsafe(Math.min(PIECE, bytes)), seen = createHash('sha256')
+  try {
+    for (let at = 0; at < bytes;) {
+      const got = readSync(file, held, 0, Math.min(held.length, bytes - at), at)
+      if (got === 0) return false
+      seen.update(held.subarray(0, got)); at += got
+    }
+  } finally { closeSync(file) }
+  return seen.digest('hex') === hash
+}
+
+/**
+ * The logs that hold a session's history, its own first and from there on back. What was found stands until the log is another file or something was cut again, so
+ * that a copy which cannot be read for a while changes no number; what could not be read at first is looked for each time, and the log is then read as far as it goes.
+ */
+function historyOf(path: string): readonly Part[] {
+  const folder = join(dirname(path), '..', '..', '..', 'session-cut-backups', basename(dirname(path)))
+  let names: string[]
+  try { names = readdirSync(folder).sort() } catch { return [{ path, from: 0, shift: 0 }] }
+  const as = [statSync(path, { bigint: true }).ino, ...names].join(' '), known = histories.get(path)
+  histories.delete(path)
+  if (known?.as === as) { histories.set(path, known); return known.parts }
+  const cuts = names.filter(name => name.endsWith('.meta.json')).reverse(), parts: Part[] = []
+  let sure = true
+  /**
+   * Where a log was cut, and where that stands in the copy made before. A cut that was undone is none: the log then has what the copy ends with in the same
+   * place, or has another compaction there. Without the copy its bytes tell it.
+   */
+  const cutOf = (log: string): { readonly from: number; readonly copy?: string; readonly to?: number } | undefined => {
+    for (let cut = cuts.shift(); cut !== undefined; cut = cuts.shift()) {
+      try {
+        const { afterEvents, beforeBytes, afterBytes, afterSha256 } = rowOf(readFileSync(join(folder, cut), 'utf8'))
+        const here = count(afterEvents) ? compactionIn(log, afterEvents) : undefined, copy = join(folder, cut.replace(/\.meta\.json$/, '.bak'))
+        if (here === undefined) continue
+        let there: typeof here | undefined
+        try { if (statSync(copy).size === beforeBytes) there = compactionIn(copy) } catch { /* It is not to be had, as one of another size is not. */ }
+        if (there === undefined) { if (madeBy(log, afterBytes, afterSha256)) return { from: here.at } }
+        else if (there.name === here.name && there.at > here.at) return { from: here.at, copy, to: there.at }
+      } catch { sure = false }
+    }
+    return undefined
+  }
+  for (let log: string | undefined = path, to: number | undefined; log !== undefined;) {
+    const cut = cutOf(log)
+    parts.push({ path: log, from: cut?.copy === undefined ? 0 : cut.from, ...(to !== undefined ? { to } : {}), ...(cut !== undefined && cut.copy === undefined ? { ends: cut.from } : {}), shift: 0 })
+    log = cut?.copy; to = cut?.to
+  }
+  for (let n = parts.length - 2; n >= 0; n--) parts[n]!.shift = parts[n + 1]!.shift + parts[n + 1]!.to! - parts[n]!.from
+  if (sure && parts.at(-1)!.ends === undefined) histories.set(path, { as, parts })
+  if (histories.size > HISTORIES_MOST) for (const [oldest] of histories) { histories.delete(oldest); break }
+  return parts
+}
+
+/** What stands where the older part of a log is not to be had. */
+const elsewhere = (path: string, seq: number, time?: unknown): string => JSON.stringify({
+  type: 'user/message', seq, time, data: { content: [{ type: 'text', text: `更早的内容在备份里，现在读不到：session-cut-backups/${basename(dirname(path))}` }], source: { kind: 'host' } },
+})
+/** The lines of a DSH session's history, each with what its number is counted on by. A copy that cannot be read to its beginning ends it there. */
+function* dshLinesBack(path: string, before = Infinity, parts = historyOf(path)): Generator<{ text: string; at: number }> {
+  for (const [n, { path: log, from, to = Infinity, ends, shift }] of parts.entries()) {
+    const upTo = Math.min(to, before - shift)
+    if (upTo <= from) continue
+    let last = upTo
+    try {
+      for (const { text } of linesIn(log, upTo === Infinity ? undefined : upTo, n > 0 ? Infinity : undefined)) {
+        const place = from > 0 || to < Infinity || ends !== undefined ? placeOf(text) : undefined
+        if (place !== undefined && place < from) break
+        if (place !== undefined && place >= to) continue
+        last = place ?? last
+        yield { text: place !== undefined && place === ends ? elsewhere(path, place, rowOf(text).time) : text, at: shift }
+      }
+    } catch (error) {
+      if (n === 0) throw error
+      if (last > 0) yield { text: elsewhere(path, last - 1), at: shift }
+      return
+    }
+  }
+}
+/** What the number of an event in a DSH session's own log is counted on by for the one it has on a page. */
+export const dshShift = (path: string): number => historyOf(path)[0]!.shift
 /** A page of a DSH session's log, whose lines are numbered. */
-export const dshEventsPage = (path: string, asked: EventsAsked): EventsPage => eventsPage(dshLinesBack(path, asked.before), dshLine, asked)
+export const dshEventsPage = (path: string, asked: EventsAsked): EventsPage => {
+  const parts = historyOf(path), { from, shift } = parts[0]!
+  return eventsPage(dshLinesBack(path, asked.before, parts), dshLine, asked, from + shift)
+}
 
 /** The events of a DSH session from the last to the first: those a loaded one holds, or those of a log as far back as one page may go and as `ms` allow. */
 function* dshEventsBack(from: IndexedEvents | string, ms: number): Generator<Record<string, unknown>> {
   if (typeof from !== 'string') { for (let at = from.length - 1; at >= 0; at--) yield object(from.at(at)); return }
   const until = Date.now() + ms
   let read = 0
-  for (const { text } of dshLinesBack(from)) { yield rowOf(text); if ((read += text.length) > READ_MOST || Date.now() > until) return }
+  for (const { text, at } of dshLinesBack(from)) {
+    const row = rowOf(text)
+    yield at === 0 ? row : { ...row, seq: row.seq as number + at }
+    if ((read += text.length) > READ_MOST || Date.now() > until) return
+  }
 }
 /** What a host writes down only while a turn goes on. (A result it may write down again between two, cut short for the model.) */
 const GOES_ON: ReadonlySet<unknown> = new Set(['turn/start', 'step/start', 'tool/call', 'tool/ptc-dispatch-start', 'tool/ptc-dispatch'])

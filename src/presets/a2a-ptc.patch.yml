@@ -1,4 +1,4 @@
-# Project-owned general A2A PTC composition; persona is generated from src/presets/prompts/a2a-ptc.md.
+# Project-owned general A2A collaboration presets (PTC and standard); shared plugins and prompts come from src/presets/.
 - insert:
     - id: preset-a2a-net-ptc
       name: '@deepseek-ai/dsh-agent-preset'
@@ -96,3 +96,12 @@
           - id: tool-plugin-market
             name: '@deepseek-ai/dsh-plugin-market/tools'
             disabled: true
+    - id: preset-a2a-net-standard
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: a2a-net-standard
+        name: A2A 协作（标准）
+        description: 通用 A2A 协作：直接调用宿主的工具；不派生本地子代理，不绑定业务角色、代码仓库或特定部署。需宿主提供 A2A 插件。
+        order: 11
+        plugins:
+          @a2a-standard-plugins

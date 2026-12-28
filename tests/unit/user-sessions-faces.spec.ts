@@ -567,6 +567,17 @@ describe('sessions and read', () => {
     log(COLD, ...cut, ['turn/end', { reason: { kind: 'completed' } }]); expect(await stands(COLD)).toEqual([{ state: 'idle' }, { state: 'idle' }])
   })
 
+  it('names the words after which a loaded session broke off as its pages do, also when its log was cut', async () => {
+    const lines = (...rows: Array<[string, object?]>): Array<Record<string, any>> => rows.map(([type, data = {}], seq) => ({ type, seq, time: 100 + seq, data })), text = (rows: object[]): string => rows.map(row => `${JSON.stringify(row)}\n`).join('')
+    const said = (words: string): [string, object] => ['user/message', { content: [{ type: 'text', text: words }], source: { kind: 'user' } }], summary: [string, object] = ['compaction/summary', { compactionId: 'k1' }]
+    const before = text(lines(['turn/start'], said('first'), ['turn/end'], ['turn/start'], summary, ['turn/end'])), copy = join(dir, 'session-cut-backups', LIVE, 'session.jsonl.1-ab')
+    const events = lines(said('first'), summary, ['turn/end'], ['turn/start'], said('go on'), ['turn/end', { reason: { kind: 'error', error: { code: 'SERVER' } } }])
+    mkdirSync(join(copy, '..'), { recursive: true }); writeFileSync(`${copy}.bak`, before); writeFileSync(`${copy}.meta.json`, JSON.stringify({ beforeEvents: 6, afterEvents: 3, beforeBytes: Buffer.byteLength(before) }))
+    writeFileSync(join(dir, 'sessions', 'b1', LIVE, 'session.jsonl'), text(events)); agent.status = 'idle'; agent.session = { events }
+    const { failed } = (await call('GET', '/__dsh_a2a/user/sessions')).json.sessions.find((s: { id: string }) => s.id === LIVE), page = (await call('GET', `/__dsh_a2a/user/session?id=${LIVE}&format=events&steps=none`)).json
+    expect(page.events.map((e: { seq: number; data: { content: Array<{ text: string }> } }) => [e.seq, e.data.content[0]!.text])).toEqual([[1, 'first'], [7, 'go on']]); expect(failed).toEqual({ code: 'SERVER', at: 105, after: 7 })
+  })
+
   it('read refuses a bad id 400 and an id with no log 404 with refused audit rows; a cold joined session with a log is readable', async () => {
     expect((await call('GET', '/__dsh_a2a/user/session?id=..%2Fsession-0123456789abcdef')).status).toBe(400)
     expect((await call('GET', `/__dsh_a2a/user/session?id=${UNKNOWN}`)).json).toMatchObject({ code: 'no-log' })

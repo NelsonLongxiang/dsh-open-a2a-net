@@ -1,4 +1,4 @@
-/** The general PTC collaboration preset is a package asset, not a deployment-specific superagent role. */
+/** The general PTC and standard collaboration presets are package assets, not deployment-specific superagent roles. */
 import { describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { apply as applyGeneralPtc, inject as generalPtcInject, name as generalPtcName } from '../../src/presets/ptc.ts'
@@ -9,7 +9,10 @@ import { spawnSync } from 'node:child_process'
 import { mkdtempSync } from '../temp-dirs'
 import { createRequire } from 'node:module'
 import { renderPrompt } from '@deepseek-ai/dsh-system-prompt'
-import { A2A_PTC_ID, a2aPtcPrompt, a2aPlanModePrompt, renderPresetPatch, presetPrompt, PRESET_PROMPT_PARTS } from '../../scripts/build-agent-presets.mjs'
+import {
+  A2A_PTC_ID, A2A_STANDARD_ID, a2aPtcPrompt, a2aStandardPrompt, a2aPlanModePrompt,
+  renderPresetPatch, presetPrompt, PRESET_PROMPT_PARTS,
+} from '../../scripts/build-agent-presets.mjs'
 
 const loaderRequire = createRequire(import.meta.resolve('@deepseek-ai/cordis-plugin-loader'))
 const { load } = loaderRequire('js-yaml')
@@ -17,25 +20,49 @@ const { entryListSchema, applyEntryPatches } = loaderRequire('@deepseek-ai/cordi
 const patch = readFileSync(new URL('../../cordis.patch.yml', import.meta.url), 'utf8')
 const roleTemplate = readFileSync(new URL('../../src/superagent/presets.patch.yml', import.meta.url), 'utf8')
 const template = readFileSync(new URL('../../src/presets/a2a-ptc.patch.yml', import.meta.url), 'utf8')
+const ptcExecution = readFileSync(new URL('../../src/presets/prompts/execution-ptc.md', import.meta.url), 'utf8').trim()
+const standardExecution = readFileSync(new URL('../../src/presets/prompts/execution-standard.md', import.meta.url), 'utf8').trim()
 interface Entry { id?: string; name: string; disabled?: boolean | { __jsExpr: string }; group?: boolean; config?: any } // Cordis owns each plugin's schema.
 const parsed = (text: string): Entry[] => applyEntryPatches([], load(text, { schema: entryListSchema }), (warning: string) => { throw Error(warning) })
 const declarations = parsed(patch).filter(row => row.name === '@deepseek-ai/dsh-agent-preset')
 const declaration = declarations.find(row => row.config.id === A2A_PTC_ID)!
+const standardDeclaration = declarations.find(row => row.config.id === A2A_STANDARD_ID)!
 const plugins: Entry[] = declaration.config.plugins
+const standardPlugins: Entry[] = standardDeclaration.config.plugins
 const persona = plugins.find(row => row.id === 'persona')!.config
+const standardPersona = standardPlugins.find(row => row.id === 'persona')!.config
 const all = (entries: Entry[]): Entry[] => entries.flatMap(row => [row, ...(row.group ? all(row.config) : [])])
 
-it('ships the sixth preset as a general preset with its own stable id and display name', () => {
-  expect(declarations.map(row => row.config.id)).toEqual(['superagent-router', 'superagent-member', 'superagent-member-work', 'superagent-observer', 'superagent-builder', 'personal-assistant', 'a2a-net-ptc'])
+it('ships all eight presets in stable order with dedicated general PTC and standard ids', () => {
+  expect(declarations.map(row => row.config.id)).toEqual([
+    'superagent-router',
+    'superagent-member',
+    'superagent-member-work',
+    'superagent-observer',
+    'superagent-builder',
+    'personal-assistant',
+    'a2a-net-ptc',
+    'a2a-net-standard',
+  ])
   expect(declaration.id).toBe('preset-a2a-net-ptc')
   expect(declaration.config.name).toBe('A2A 协作（PTC）')
+  expect(declaration.config.order).toBe(10)
   expect(A2A_PTC_ID).toBe('a2a-net-ptc')
+  expect(standardDeclaration.id).toBe('preset-a2a-net-standard')
+  expect(standardDeclaration.config.name).toBe('A2A 协作（标准）')
+  expect(standardDeclaration.config.order).toBe(11)
+  expect(standardDeclaration.config.description).toContain('直接调用宿主的工具')
+  expect(standardDeclaration.config.description).toContain('不派生本地子代理')
+  expect(A2A_STANDARD_ID).toBe('a2a-net-standard')
   expect(declarations.some(row => row.config.id === 'a2a-ptc' || row.id === 'preset-a2a-ptc')).toBe(false)
   expect(declarations.some(row => row.config.id === 'ptc-no-delegation')).toBe(false)
   expect(patch).toBe(renderPresetPatch())
   expect(persona.prefix).toBe(a2aPtcPrompt())
   expect(persona.suffix ?? '').toBe('')
   expect(persona.complete).not.toBe(true)
+  expect(standardPersona.prefix).toBe(a2aStandardPrompt())
+  expect(standardPersona.suffix ?? '').toBe('')
+  expect(standardPersona.complete).not.toBe(true)
 })
 
 it('selects the supported PTC executor and omits the entire local delegation capability group', () => {
@@ -57,6 +84,35 @@ it('selects the supported PTC executor and omits the entire local delegation cap
   expect(a2aPlanModePrompt()).toMatchSnapshot('general plan mode')
   expect(plugins.find(row => row.id === 'compaction')).toMatchObject({ group: true, isolate: { compaction: true, toolResultPruner: true } })
   for (const id of ['tool-bash', 'tool-pwsh']) expect(plugins.find(row => row.id === id)?.disabled).toHaveProperty('__jsExpr')
+})
+
+it('keeps the standard preset identical to PTC except for omitting the PTC executor and replacing the execution paragraph', () => {
+  const withoutExecutorAndPersona = (entries: Entry[]) => entries
+    .filter(row => row.id !== 'tool-executor-ptc')
+    .map(row => row.id === 'persona' ? { ...row, config: { ...row.config, prefix: '<persona>' } } : row)
+  expect(withoutExecutorAndPersona(standardPlugins)).toEqual(withoutExecutorAndPersona(plugins))
+
+  const entries = all(standardPlugins), names = entries.map(row => row.name)
+  expect(entries.some(row => row.id === 'tool-executor-ptc')).toBe(false)
+  expect(names).not.toContain('@nelsonlongxiang/dsh-open-a2a-net/general-ptc')
+  expect(names).not.toContain('@deepseek-ai/dsh-tool-executor-ptc')
+  expect(names).not.toContain('@deepseek-ai/dsh-tool-registry-ptc')
+  expect(names).not.toContain('@deepseek-ai/dsh-agent-tool-presentation')
+  expect(names.join('\n')).not.toMatch(/dsh-tool-executor-ptc|general-ptc|subagent|workflow|ralph/)
+  expect(entries.some(row => row.id === 'delegation')).toBe(false)
+  expect(names).not.toContain('@deepseek-ai/dsh-mcp-client')
+  expect(names).not.toContain('@deepseek-ai/dsh-tool-office')
+  expect(names).not.toContain('@nelsonlongxiang/dsh-open-a2a-net')
+
+  const planning = standardPlugins.find(row => row.id === 'planning')!
+  expect(planning.config[0].config.section).toBe(a2aPlanModePrompt())
+
+  // Removing the execution paragraph leaves both prompts byte-for-byte identical.
+  expect(a2aPtcPrompt()).toContain(ptcExecution)
+  expect(a2aStandardPrompt()).toContain(standardExecution)
+  expect(a2aPtcPrompt().replace(ptcExecution, '<execution>')).toBe(a2aStandardPrompt().replace(standardExecution, '<execution>'))
+  expect(a2aStandardPrompt()).not.toMatch(/\bptc\b/i)
+  expect(a2aStandardPrompt()).not.toContain('run_code')
 })
 
 describe('general PTC entry fail-closed lifecycle', () => {
@@ -106,7 +162,7 @@ describe('general PTC entry fail-closed lifecycle', () => {
     } finally { await h.ctx.fiber.dispose() }
   })
 
-  it.each(['ready', 'late'])('masks inherited native roots and selects the rc.3 registry for a %s runtime', async timing => {
+  it.each(['ready', 'late'])('masks inherited native roots and selects the root registry for a %s runtime', async timing => {
     const release = vi.fn(), setRoot = vi.fn(() => release)
     const h = host({ setRoot, compatible: true })
     try {
@@ -155,28 +211,37 @@ describe('general PTC entry fail-closed lifecycle', () => {
 })
 
 it('does not import a deployment identity, filesystem redline, business role or implicit authorization', () => {
-  expect(persona.prefix).not.toMatch(/龙翔|jf-tech|[CD]:\\|six criteria|六判据|SOUL|role-declare|a coding agent|superagent_/)
-  expect(persona.prefix).toContain('research, analysis, operations, content, business workflows or software development')
-  expect(persona.prefix).toContain('Do not start local subagents')
-  expect(persona.prefix).toContain('A preset does not join a session')
-  expect(persona.prefix).toContain('silence or elapsed time into permission')
-  expect(persona.prefix).toContain('without assuming a particular MCP service')
+  for (const text of [persona.prefix, standardPersona.prefix]) {
+    expect(text).not.toMatch(/龙翔|jf-tech|[CD]:\\|six criteria|六判据|SOUL|role-declare|a coding agent|superagent_/)
+    expect(text).toContain('research, analysis, operations, content, business workflows or software development')
+    expect(text).toContain('Do not start local subagents')
+    expect(text).toContain('A preset does not join a session')
+    expect(text).toContain('silence or elapsed time into permission')
+    expect(text).toContain('without assuming a particular MCP service')
+  }
 })
 
 it('keeps discovery, bounded dispatch, idempotency, reconciliation and evidence in the reusable procedure', () => {
-  for (const word of ['a2a-network', 'a2a_whoami', 'a2a_teams', 'a2a_probe', 'async', 'task_id', 'context_id', 'a2a_tasks', 'a2a_status', 'a2a_task_read', '[A2A receipt] task', 'file channel']) expect(persona.prefix).toContain(word)
-  expect(persona.prefix).toContain('not interchangeable completion signals')
-  expect(persona.prefix).toContain('do not also send a duplicate receipt')
-  expect(persona.prefix).toContain('A terminal receipt needs no receipt in return')
-  expect(persona.prefix).toContain('Use branches, commits or pull requests only when relevant')
+  for (const text of [persona.prefix, standardPersona.prefix]) {
+    for (const word of ['a2a-network', 'a2a_whoami', 'a2a_teams', 'a2a_probe', 'async', 'task_id', 'context_id', 'a2a_tasks', 'a2a_status', 'a2a_task_read', '[A2A receipt] task', 'file channel']) expect(text).toContain(word)
+    expect(text).toContain('not interchangeable completion signals')
+    expect(text).toContain('do not also send a duplicate receipt')
+    expect(text).toContain('A terminal receipt needs no receipt in return')
+    expect(text).toContain('Use branches, commits or pull requests only when relevant')
+  }
 })
 
-it('refuses missing, duplicate or unknown PTC markers before generating output', () => {
-  const marker = '                @a2a-prompt(a2a-net-ptc)\n'
-  expect(() => renderPresetPatch(roleTemplate, template.replace(marker, ''))).toThrow(/Expected one A2A prompt marker: a2a-net-ptc/)
-  expect(() => renderPresetPatch(roleTemplate, template.replace(marker, marker + marker))).toThrow(/Expected one A2A prompt marker: a2a-net-ptc/)
+it('refuses missing, duplicate or unknown general preset markers before generating output', () => {
+  const ptcMarker = '                @a2a-prompt(a2a-net-ptc)\n'
+  const standardMarker = '          @a2a-standard-plugins\n'
+  const ptcExecutor = "          - id: tool-executor-ptc\n            name: '@nelsonlongxiang/dsh-open-a2a-net/general-ptc'\n"
+  expect(() => renderPresetPatch(roleTemplate, template.replace(ptcMarker, ''))).toThrow(/Expected one general A2A plugin block/)
+  expect(() => renderPresetPatch(roleTemplate, template.replace(ptcMarker, ptcMarker + ptcMarker))).toThrow(/Expected one general A2A plugin block/)
+  expect(() => renderPresetPatch(roleTemplate, template.replace(standardMarker, ''))).toThrow(/Expected one general A2A plugin block/)
+  expect(() => renderPresetPatch(roleTemplate, template.replace(standardMarker, standardMarker + standardMarker))).toThrow(/Expected one general A2A plugin block/)
+  expect(() => renderPresetPatch(roleTemplate, template.replace(ptcExecutor, ''))).toThrow(/Expected one general A2A plugin block/)
   expect(() => renderPresetPatch(roleTemplate, template + '# @a2a-prompt(unknown)\n')).toThrow(/Unknown A2A prompt marker/)
-  expect(() => renderPresetPatch(roleTemplate, template.replace('                    @a2a-prompt(a2a-plan-mode)\n', ''))).toThrow(/Expected one A2A prompt marker: a2a-plan-mode/)
+  expect(() => renderPresetPatch(roleTemplate, template.replace('                    @a2a-prompt(a2a-plan-mode)\n', ''))).toThrow(/Expected 2 A2A prompt markers: a2a-plan-mode/)
 })
 
 it('adds no changes to any existing superagent declaration', () => {
@@ -193,7 +258,7 @@ it('adds no changes to any existing superagent declaration', () => {
     const role = row.config.id.replace('superagent-', '')
     if (Object.hasOwn(PRESET_PROMPT_PARTS, role)) row.config.plugins.find((entry: Entry) => entry.id === 'persona').config.prefix = presetPrompt(role)
   }
-  const existing = declarations.filter(row => row.config.id !== A2A_PTC_ID)
+  const existing = declarations.filter(row => row.config.id !== A2A_PTC_ID && row.config.id !== A2A_STANDARD_ID)
   expect(existing).toEqual(baseline)
 })
 
@@ -220,6 +285,17 @@ describe('general A2A PTC model-facing persona', () => {
     const rendered = renderPrompt({ sections: [{ name: 'a2a:ptc-persona', text: persona.prefix }], contexts: [], tools: [], variables: { model: 'test-model' } })
     expect(rendered).not.toContain('{{')
     expect(rendered).toContain('test-model')
+    expect(rendered).toMatchSnapshot()
+  })
+})
+
+describe('general A2A standard model-facing persona', () => {
+  it('renders the prompt variable and pins the published direct-tool procedure', () => {
+    const rendered = renderPrompt({ sections: [{ name: 'a2a:standard-persona', text: standardPersona.prefix }], contexts: [], tools: [], variables: { model: 'test-model' } })
+    expect(rendered).not.toContain('{{')
+    expect(rendered).toContain('test-model')
+    expect(rendered).not.toMatch(/\bptc\b/i)
+    expect(rendered).not.toContain('run_code')
     expect(rendered).toMatchSnapshot()
   })
 })

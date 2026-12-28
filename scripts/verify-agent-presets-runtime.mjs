@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-/** Isolated preset smoke against existing DSH modules: <dsh-cli-package.json> [--ptc]; no sessions or network. */
+/** Isolated preset smoke against existing DSH modules: <dsh-cli-package.json> [--ptc] [--standard]; no sessions or network. */
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import { createRequire } from 'node:module'
@@ -10,10 +10,11 @@ import { pathToFileURL } from 'node:url'
 
 const [target, ...extra] = process.argv.slice(2)
 const ptc = extra.includes('--ptc')
+const standard = extra.includes('--standard')
 const memberSwitch = extra.includes('--member-switch')
 const marketYgl = extra.includes('--market-ygl')
-if (!target || new Set(extra).size !== extra.length || extra.some(flag => !['--ptc', '--member-switch', '--market-ygl'].includes(flag))) {
-  throw Error('usage: node scripts/verify-agent-presets-runtime.mjs <dsh-cli-package.json> [--ptc] [--member-switch] [--market-ygl]')
+if (!target || new Set(extra).size !== extra.length || extra.some(flag => !['--ptc', '--standard', '--member-switch', '--market-ygl'].includes(flag))) {
+  throw Error('usage: node scripts/verify-agent-presets-runtime.mjs <dsh-cli-package.json> [--ptc] [--standard] [--member-switch] [--market-ygl]')
 }
 // Like the legacy-runtime unit test, keep loader-staged native binaries in a persistent test cache.
 // On Windows loaded addons can stay mapped until exit. The cache must be outside the verifier's per-run temp root.
@@ -29,7 +30,9 @@ const { default: SystemPrompt, renderPrompt } = await moduleOf('@deepseek-ai/dsh
 const requirePrompt = createRequire(requireDsh.resolve('@deepseek-ai/dsh-system-prompt'))
 const { createScope } = await import(pathToFileURL(requirePrompt.resolve('@deepseek-ai/dsh-scope')).href)
 const requireLoader = createRequire(requireDsh.resolve('@deepseek-ai/cordis-plugin-loader'))
-const include = requireLoader('@deepseek-ai/cordis-plugin-include')
+const include = (() => {
+  try { return requireLoader('@deepseek-ai/cordis-plugin-include') } catch { return requireDsh('@deepseek-ai/cordis-plugin-include') }
+})()
 const source = readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8')
 const patches = typeof include.parseEntryYaml === 'function'
   ? include.parseEntryYaml(source)
@@ -38,11 +41,12 @@ const composed = include.applyEntryPatches([], patches, message => { throw Error
 const rows = Array.isArray(composed) ? composed : composed.data
 assert.ok(Array.isArray(rows), 'Include must return a composed entry list')
 const presets = rows.filter(row => row.name === '@deepseek-ai/dsh-agent-preset')
-assert.deepEqual(presets.map(row => row.config.id), ['superagent-router', 'superagent-member', 'superagent-member-work', 'superagent-observer', 'superagent-builder', 'personal-assistant', 'a2a-net-ptc'])
+assert.deepEqual(presets.map(row => row.config.id), ['superagent-router', 'superagent-member', 'superagent-member-work', 'superagent-observer', 'superagent-builder', 'personal-assistant', 'a2a-net-ptc', 'a2a-net-standard'])
 
 const presetPlugins = id => presets.find(row => row.config.id === id).config.plugins
 const toolsOf = id => presetPlugins(id).filter(plugin => plugin.id !== 'persona')
 assert.deepEqual(toolsOf('superagent-member-work'), toolsOf('superagent-member'))
+assert.deepEqual(toolsOf('a2a-net-standard'), toolsOf('a2a-net-ptc').filter(plugin => plugin.id !== 'tool-executor-ptc'))
 
 // Recent prompt services require the projection service during activation.
 const mountPrompt = async (ctx, config) => {
@@ -51,7 +55,7 @@ const mountPrompt = async (ctx, config) => {
   }
   await ctx.plugin(SystemPrompt, config)
 }
-const { default: Tools, defineTool } = ptc || marketYgl || memberSwitch ? await moduleOf('@deepseek-ai/dsh-tools') : {}
+const { default: Tools, defineTool } = ptc || standard || marketYgl || memberSwitch ? await moduleOf('@deepseek-ai/dsh-tools') : {}
 const roots = typeof Tools?.prototype.setRoot === 'function'
 const nativePackage = roots ? '@deepseek-ai/dsh-tool-registry-native' : '@deepseek-ai/dsh-tool-executor-native'
 const ptcPackage = roots ? '@deepseek-ai/dsh-tool-registry-ptc' : '@deepseek-ai/dsh-tool-executor-ptc'
@@ -59,12 +63,12 @@ const unavailable = /PTC.*unavailable|executor.*unavailable|executor.*unloaded|r
 const namesOf = (tools, key) => roots
   ? tools.getAll(key).map(tool => tool.name)
   : tools.selectExecutor(key).describe(tools.definitions(key)).schemas.map(schema => schema.name)
-const ToolStep = roots && ptc ? (await moduleOf('@deepseek-ai/dsh-tools/pipeline')).ToolStep : undefined
+const ToolStep = roots && (ptc || standard) ? (await moduleOf('@deepseek-ai/dsh-tools/pipeline')).ToolStep : undefined
 const assertProgramOnly = (tools, key) => {
   assert.deepEqual(namesOf(tools, key), ['run_code'])
   if (!roots) assert.deepEqual(tools.selectExecutor(key).describe(tools.definitions(key)).knownNames, ['run_code'])
 }
-console.log(`DSH ${JSON.parse(readFileSync(resolver, 'utf8')).version}${ptc ? `: ${ptcPackage}` : ''}`)
+console.log(`DSH ${JSON.parse(readFileSync(resolver, 'utf8')).version}${ptc ? `: ${ptcPackage}` : ''}${standard ? `: ${nativePackage}` : ''}`)
 
 // Mount only the changed persona rows; do not start MCP servers, sessions or the network plugin.
 for (const row of presets) {
@@ -396,8 +400,10 @@ if (marketYgl) {
     assert.equal(registry.defaultId, 'standard')
     chosen = 'ptc-no-delegation'
     assert.equal(registry.defaultId, 'ptc-no-delegation')
-    assert.equal((await registry.list())[0].id, 'a2a-net-ptc')
-    console.log('general preset order: displayed first without changing configured or selected default')
+    const listed = (await registry.list()).map(item => item.id)
+    assert.equal(listed[0], 'a2a-net-ptc')
+    assert.equal(listed[1], 'a2a-net-standard')
+    console.log('general preset order: a2a-net-ptc and a2a-net-standard displayed first without changing configured or selected default')
   } finally { for (const dispose of disposers.reverse()) await dispose(); await ctx.fiber.dispose() }
 }
 
@@ -528,4 +534,110 @@ for (const timing of ['ready', 'late']) {
   } finally { await unregister?.(); await ctx.fiber.dispose() }
 }
 
+}
+
+if (standard) {
+  const NativeExecutor = await moduleOf(nativePackage)
+  const { default: StandardRegistry } = await moduleOf('@deepseek-ai/dsh-agent-preset-registry')
+  const standardPreset = presets.find(row => row.config.id === 'a2a-net-standard')
+  assert.ok(standardPreset)
+  const allEntries = entries => entries.flatMap(row => [row, ...(row.group ? allEntries(row.config) : [])])
+  for (const row of allEntries(standardPreset.config.plugins)) {
+    assert.ok(!/general-ptc|dsh-tool-executor-ptc|dsh-tool-registry-ptc|subagent|workflow|ralph/.test(row.name), row.name)
+    if (row.disabled === true || row.group) continue
+    requireDsh.resolve(row.name)
+  }
+  console.log('a2a-net-standard: every enabled composition module resolves from the target DSH installation')
+
+  // Boot an isolated host with the native root/executor, real preset tool plugins, host A2A tools,
+  // and a compatible ptcRuntime present on the host to verify a2a-net-standard stays strictly native.
+  const ctx = new Context()
+  let unregister
+  try {
+    await mountPrompt(ctx, { personaPrefix: 'DEPLOYMENT_SENTINEL' })
+    ctx.systemPrompt.variable('model', () => 'runtime-smoke-model')
+    await ctx.plugin(Tools)
+    await ctx.plugin(NativeExecutor)
+    ctx.provide('agents', { roots: () => [], get: () => undefined })
+    ctx.provide('workingDirectory', { ensure: async () => process.cwd(), get: () => process.cwd() })
+    ctx.provide('permissions', { check: async () => ({ decision: 'allow' }), modeOf: () => 'default' })
+    ctx.provide('fsSandbox', { checkRead: async () => {}, checkWrite: async () => {}, resolvePath: p => p })
+    ctx.provide('backgroundJobs', { list: () => [], register: () => () => {} })
+    ctx.provide('shell', { run: async () => { throw Error('not called') } })
+    ctx.provide('shellEnv', { get: async () => ({}), vars: () => ({}) })
+    ctx.provide('fs', { read: async () => { throw Error('not called') }, write: async () => { throw Error('not called') } })
+    ctx.provide('subprocess', { run: async () => { throw Error('not called') } })
+    ctx.provide('skills', { register: () => () => {}, registerProvider: () => () => {}, list: async () => [], get: async () => undefined, resolve: async () => undefined, registerSource: () => () => {}, subscribe: () => () => {} })
+    ctx.provide('userQuestions', { ask: async () => { throw Error('not called') } })
+    await ctx.plugin(child => {
+      child.provide('ptcRuntime', {
+        language: 'typescript', programFormat: 'function-body', retainsState: false,
+        release: async () => {}, resolve: request => ({ ...request, cwd: process.cwd(), timeoutMs: 120000 }),
+        run() { throw Error('a2a-net-standard must not execute PTC programs') },
+      })
+    })
+
+    // Register host-provided A2A tools on the root scope, mirroring an installed A2A host.
+    const a2aToolNames = ['a2a_whoami', 'a2a_teams', 'a2a_route', 'a2a_status', 'a2a_tasks', 'a2a_probe', 'a2a_task_read']
+    for (const name of a2aToolNames) {
+      ctx.tools.register(defineTool({
+        name,
+        description: `Host A2A tool ${name}`,
+        parameters: {},
+        output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
+        execute: async () => { throw Error('not called') },
+      }))
+    }
+
+    const loader = new Loader(ctx)
+    loader.internal = { import: moduleOf }
+
+    // Mount the preset's native shell, filesystem, search, skill and persona rows via the real preset registry.
+    const shellId = process.platform === 'win32' ? 'tool-pwsh' : 'tool-bash'
+    const nativeMountIds = new Set(['persona', shellId, 'tool-fs', 'tool-fs-search', 'skill-filesystem', 'tool-skill', 'tool-todo', 'tool-ask-user'])
+    const mountPlugins = standardPreset.config.plugins
+      .filter(row => nativeMountIds.has(row.id))
+      .map(row => row.disabled !== undefined ? { ...row, disabled: false } : row)
+
+    if (roots) await ctx.plugin(StandardRegistry, { default: 'standard' })
+    const registry = roots ? ctx.get('agentPresets') : new StandardRegistry(ctx, { default: 'standard', selectedDefault: { get: () => undefined } })
+    unregister = await registry.register({
+      id: standardPreset.config.id,
+      name: standardPreset.config.name,
+      description: standardPreset.config.description,
+      order: standardPreset.config.order,
+      plugins: mountPlugins,
+    })
+
+    const listed = await registry.list()
+    assert.ok(listed.some(item => item.id === 'a2a-net-standard'), 'a2a-net-standard must appear in registry.list()')
+    const resolved = await registry.resolve('a2a-net-standard')
+    assert.equal(resolved.broken, undefined, `a2a-net-standard must activate cleanly: ${JSON.stringify(resolved.broken)}`)
+
+    const lease = await registry.acquireScope('a2a-net-standard')
+    try {
+      const toolNames = namesOf(ctx.tools, lease.key)
+      const assembly = await ctx.systemPrompt.assemble({ scope: lease.key, ...(roots ? { toolStep: ToolStep.capture(ctx.tools, lease.key) } : {}) })
+      const assembledNames = assembly.tools.map(tool => tool.name)
+      const expectedNative = [process.platform === 'win32' ? 'pwsh' : 'bash', 'read', 'write', 'edit', 'glob', 'grep', 'skill', 'a2a_whoami', 'a2a_route', 'a2a_teams', 'a2a_tasks']
+      for (const expected of expectedNative) {
+        assert.ok(toolNames.includes(expected), `missing native tool ${expected} in ${JSON.stringify(toolNames)}`)
+        assert.ok(assembledNames.includes(expected), `missing assembled tool ${expected} in ${JSON.stringify(assembledNames)}`)
+      }
+      assert.ok(!toolNames.includes('run_code'), 'a2a-net-standard must not expose run_code')
+      assert.ok(!assembledNames.includes('run_code'), 'assembled tools must not expose run_code')
+      for (const name of [...toolNames, ...assembledNames]) {
+        assert.ok(!/subagent|fork|workflow|ralph/i.test(name), `unexpected local delegation tool: ${name}`)
+      }
+      const rendered = renderPrompt(assembly)
+      assert.ok(rendered.includes('Call the provided tools directly'), 'standard persona text missing')
+      assert.ok(!rendered.includes('DEPLOYMENT_SENTINEL'), 'deployment sentinel must be replaced')
+      assert.ok(!/\bPTC\b/.test(rendered) && !rendered.includes('run_code'), 'standard prompt must not mention PTC or run_code')
+      assert.ok(!assembly.sections.some(section => section.name === 'tools:sdk' || section.name === 'tools:ptc-only'))
+      console.log(`a2a-net-standard: listed, activated cleanly, exposed ${assembledNames.length} native/A2A tools (${expectedNative.join(', ')}), no run_code and no local delegation tools`)
+    } finally { await lease[Symbol.asyncDispose]() }
+  } finally {
+    await unregister?.()
+    await ctx.fiber.dispose()
+  }
 }

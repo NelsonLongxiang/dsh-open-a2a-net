@@ -19,7 +19,7 @@ const root = new URL('../../', import.meta.url)
 const patch = readFileSync(new URL('cordis.patch.yml', root), 'utf8')
 const template = readFileSync(new URL('src/superagent/presets.patch.yml', root), 'utf8')
 const rows = (text: string): Row[] => applyEntryPatches([], load(text, { schema: entryListSchema }), (warning: string) => { throw Error(warning) })
-const presets = rows(patch).filter(row => row.name === '@deepseek-ai/dsh-agent-preset' && row.config?.id !== 'a2a-net-ptc')
+const presets = rows(patch).filter(row => row.name === '@deepseek-ai/dsh-agent-preset' && row.config?.id !== 'a2a-net-ptc' && row.config?.id !== 'a2a-net-standard')
 const router = presets.find(row => row.config?.id === 'superagent-router')!
 const persona = (row: Row) => row.config!.plugins.find((plugin: Row) => plugin.id === 'persona').config
 const prompt: string = persona(router).prefix
