@@ -71,7 +71,7 @@ describe('fetchCardDetail on a stale pooled socket', () => {
 describe('the retry stays inside the one budget', () => {
   afterEach(() => { vi.restoreAllMocks() })
   it('gets only what is left of the budget, and none at all once it is spent', async () => {
-    for (const [elapsed, retried] of [[14_000, true], [15_000, false]] as const) {
+    for (const [elapsed, retried, set, whole] of [[14_000, true, {}, 15_000], [15_000, false, {}, 15_000], [1_400, true, { budgetMs: 2_400 }, 2_400]] as const) {
       let now = 1_000_000
       vi.spyOn(Date, 'now').mockImplementation(() => now)
       const budgets: number[] = []
@@ -81,10 +81,10 @@ describe('the retry stays inside the one budget', () => {
         if (calls.length === 1) { now += elapsed; throw stale('ECONNRESET') }
         return { ok: true, status: 200, text: async () => JSON.stringify(card()) }
       }
-      const c = new A2aClient({ apiKey: '', sessionId: 's', cardCaller: '', schedule: (_fn, ms) => { budgets.push(ms); return () => {} }, fetch })
+      const c = new A2aClient({ apiKey: '', sessionId: 's', cardCaller: '', schedule: (_fn, ms) => { budgets.push(ms); return () => {} }, fetch, ...set })
       expect((await c.fetchCardDetail('http://127.0.0.1:1')).ok, String(elapsed)).toBe(retried)
       expect(calls, String(elapsed)).toHaveLength(retried ? 2 : 1)
-      expect(budgets, String(elapsed)).toEqual(retried ? [15_000, 1_000] : [15_000])
+      expect(budgets, String(elapsed)).toEqual(retried ? [whole, 1_000] : [whole])
       vi.restoreAllMocks()
     }
   })

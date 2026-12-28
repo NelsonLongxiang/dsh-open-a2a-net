@@ -266,6 +266,7 @@ const MESH_TIMING: Partial<Config> = {
   remoteRowsTtlMs: 100,
   routeTimeoutMs: 4_000,
   flushTimeoutMs: 4_000,
+  superagentA2aPollSeconds: 0.2,
 }
 
 /**

@@ -18,7 +18,7 @@ afterEach(() => vi.unstubAllGlobals())
 const post = async (node: MeshNode, path: string, body: unknown): Promise<Record<string, any>> => await (await postJson(node.baseUrl, path, body)).json() as Record<string, any>
 async function fixture(options: { enabled?: boolean; isolated?: boolean; linked?: boolean; longReply?: boolean } = {}) {
   const pa = await reservePort(), pb = await reservePort()
-  const a = await bootNode({ name: 'A', session: 'cli-forward-a', team: 'alpha', port: pa, peers: ['http://127.0.0.1:' + pb], sessionNodes: true, teamScope: true, forwardDirect: options.enabled !== false, isolated: options.isolated === true, cardCacheTtlMs: 0 })
+  const a = await bootNode({ name: 'A', session: 'cli-forward-a', team: 'alpha', port: pa, peers: ['http://127.0.0.1:' + pb], sessionNodes: true, teamScope: true, forwardDirect: options.enabled !== false, isolated: options.isolated === true, cardCacheTtlMs: 0, ...(options.longReply ? { directSyncBudgetMs: 800 } : {}) })
   const b = await bootNode({ name: 'B', session: 'cli-forward-b', team: 'beta', port: pb, peers: [a.baseUrl], sessionNodes: true, teamScope: true, ...(options.longReply ? { flushTimeoutMs: 30000 } : {}) })
   const card = JSON.stringify(signCard({ name: 'ops-cli', session: 'cli-ops', team: handle, capabilities: { harness: 'script', route: true, async: true }, expiresAt: Date.now() + 172800000 }, cliKey))
   expect((await post(a, '/__dsh_a2a/cli-deposit', { action: 'publish', card })).ok).toBe(true)
@@ -162,7 +162,7 @@ describe('#230 home host forwards a deposited CLI one hop with scope on', () => 
       expect(ledger.tasks.find(row => row.taskId === 'direct-forward-canvas')).toMatchObject({ forwarded: true, team: 'beta/canvas/ops', deliveredTo: 'beta/01234567' })
     } finally { await a.dispose(); await b.dispose() }
   }, 30000)
-  it('the 15-second synchronous transport budget returns DELIVERED-UNSETTLED and keeps one forwarded row', async () => {
+  it('the synchronous transport budget returns DELIVERED-UNSETTLED and keeps one forwarded row', async () => {
     const { a, b } = await fixture({ longReply: true })
     try {
       ;(b.agents.agent as any).steer = (payload: unknown) => { b.steered.push(payload) }

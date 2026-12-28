@@ -82,9 +82,11 @@ export interface A2aClientOptions {
   readonly schedule: A2aSchedule
   /** HTTP seam. */
   readonly fetch: A2aFetch
+  /** How long a request to a peer may take, in milliseconds. */
+  readonly budgetMs?: number
 }
 
-/** Direct-route HTTP budget. */
+/** How long a request to a peer may take when nothing else is said. */
 const HTTP_TIMEOUT_MS = 15_000
 
 /**
@@ -163,10 +165,12 @@ function wireText(value: unknown): string {
  */
 export class A2aClient {
   private readonly options: A2aClientOptions
+  private readonly budgetMs: number
 
   /** @param options - resolved caller facts and injected seams. */
   constructor(options: A2aClientOptions) {
     this.options = options
+    this.budgetMs = options.budgetMs ?? HTTP_TIMEOUT_MS
   }
 
   private headers(json: boolean, url: string, method: string, body?: string, signedUrl = url): Record<string, string> {
@@ -204,7 +208,7 @@ export class A2aClient {
     const timer = this.options.schedule(() => {
       ownBudgetFired = true
       controller.abort()
-    }, init.budgetMs ?? HTTP_TIMEOUT_MS)
+    }, init.budgetMs ?? this.budgetMs)
     const abort = (): void => {
       controller.abort()
     }
@@ -297,7 +301,7 @@ export class A2aClient {
         // A pooled socket the peer had already closed (a same-address restart, a recycled proxy connection) fails the
         // read-only GET at once: ask once more on a fresh connection, within what is left of the budget. An HTTP status,
         // a bad card or our own timeout is an answer, not a stale socket, and is never retried.
-        const left = HTTP_TIMEOUT_MS - (Date.now() - started)
+        const left = this.budgetMs - (Date.now() - started)
         if (!staleSocket(error) || left <= 0) throw error
         candidate = await this.http('/.well-known/agent-card.json', { method: 'GET', connectionClose: true, budgetMs: left }, baseUrl)
       }
@@ -412,7 +416,7 @@ export class A2aClient {
       if (ownBudgetExhausted && abortClass && !asyncMode && !signal?.aborted) {
         return {
           ok: false,
-          error: `route wait timed out after ${String(HTTP_TIMEOUT_MS)}ms but the delivery was dispatched and may still complete — reconcile via the task query (do NOT re-dispatch blindly)`,
+          error: `route wait timed out after ${String(this.budgetMs)}ms but the delivery was dispatched and may still complete — reconcile via the task query (do NOT re-dispatch blindly)`,
           code: -32005,
           task_id: taskIdFromCaller,
           abortElapsedMs: Date.now() - dispatchedAt,
