@@ -70,6 +70,8 @@ export const NEUTRAL_SOURCES: ReadonlySet<string> = new Set([
   'compact-checkpoint', 'skill-invocation', 'schedule', 'goal',
   // #852 D-2: the host tells a session what the owner decided on its structured-consent proposal (a note, never the owner's words).
   'consent-notice',
+  // Host notice appended beside a human message while an active goal keeps running (never user input or remote taint).
+  'goal-open',
 ])
 /** A `kind: 'user'` message a plugin put in on a timer or an event (it says so in `scheduled`): not a person's input. */
 export function isScheduledPrompt(source: unknown): boolean {
