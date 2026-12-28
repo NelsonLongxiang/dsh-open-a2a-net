@@ -47,6 +47,14 @@ describe('a report', () => {
     expect(taken(session({ ...full, can: ['stop'], machine: { id: 'x' }, reporter: 'x' })).report.sessions).toEqual([session(full)])
     expect(taken(session({ name: 'the\nboxes \u001b[31m\u009bred\u2028', waiting: [{ what: 'which\r\none', since: T0 }] })).report.sessions).toEqual([session({ name: 'the boxes [31m red', waiting: [{ what: 'which one', since: T0 }] })])
   })
+
+  it('has what a session asks, as it can be answered, only under a key', () => {
+    const question = { id: '0', question: 'Which first?', header: 'Order', options: [{ label: 'the boxes', description: 'they are in the way' }, { label: 'the shelf' }], multiSelect: false, cut: true }, matter = { what: 'Which first?', since: T0, key: 'k-1' }
+    const told = (more: object): unknown => taken(session({ waiting: [{ ...matter, ...more }] })).report.sessions[0]!.waiting![0]
+    expect(told({ questions: [{ ...question, more: 1, options: question.options.map(option => ({ ...option, preview: 'x' })) }] })).toEqual({ ...matter, questions: [question] })
+    expect(told({ key: undefined, questions: [question] })).toEqual({ what: 'Which first?', since: T0 })
+    for (const bad of ['x', [], [{ ...question, id: 0 }], [question, question], [{ ...question, options: [{ label: '' }] }]]) expect(told({ questions: bad })).toEqual(matter)
+  })
 })
 
 it('a home folder is told from others by its path and by the installation it is in', async () => {

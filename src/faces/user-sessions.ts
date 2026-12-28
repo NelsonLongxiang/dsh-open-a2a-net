@@ -960,7 +960,7 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
           answer(res, proof, 'answer', f.id, { status: 400, response: { ok: false, code: 'answers', error: 'pass either answers or option, not both' } }, asked.auditRequestId, false)
           return
         }
-        if (hasOption) {
+        if (hasOption || (hasAnswers && typeof f.id === 'string' && REPORTED_ID_SHAPE.test(f.id))) {
           sendHeld(res, await heldAnswer(heldDeps, proof, f, asked), asked.auditRequestId)
           return
         }

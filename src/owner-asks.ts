@@ -17,7 +17,7 @@ export interface Asking {
   readonly questions?: ReadonlyArray<{
     readonly id?: unknown; readonly question?: unknown; readonly header?: unknown; readonly detail?: unknown
     readonly options?: ReadonlyArray<{ readonly label?: unknown; readonly description?: unknown }>
-    readonly multiSelect?: unknown; readonly intent?: { readonly kind?: unknown; readonly callId?: unknown }
+    readonly multiSelect?: unknown; readonly cut?: unknown; readonly intent?: { readonly kind?: unknown; readonly callId?: unknown }
   }>
   readonly wait?: { readonly callId?: unknown }
   /** Leave for a tool: which, by which call, and what for. */
@@ -48,7 +48,7 @@ export function questionsFrom(raw: Asking['questions']): readonly AskedQuestion[
     if (typeof item.id !== 'string' || item.id === '' || seen.has(item.id) || typeof item.question !== 'string' || item.question === '') return undefined
     seen.add(item.id)
     const q = trim(item.question, caps.question), h = typeof item.header === 'string' ? trim(item.header, caps.header) : undefined, d = typeof item.detail === 'string' ? trim(item.detail, caps.detail) : undefined
-    let wasCut = q.cut || h?.cut === true || d?.cut === true, options: Array<{ readonly label: string; readonly description?: string }> | undefined
+    let wasCut = item.cut === true || q.cut || h?.cut === true || d?.cut === true, options: Array<{ readonly label: string; readonly description?: string }> | undefined
     if (Array.isArray(item.options)) {
       options = []
       for (const opt of item.options) {

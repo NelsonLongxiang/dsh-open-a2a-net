@@ -5,12 +5,17 @@
 import { posix, win32 } from 'node:path'
 import { AcpRefusal, type AcpSession, type AcpSessions } from './acp-sessions.ts'
 import { REPORTED_ID_SHAPE } from './machine-reports.ts'
+import type { Answered } from './owner-asks.ts'
 
-/** What can be asked of a session that A2A-NET opened itself (`open`, `stop`, `answer`); speaking goes through `sayInWindow` / `sayer`. */
+/**
+ * What can be asked of a session that A2A-NET opened itself (`open`, `stop`, `answer` with an `option`), and of one in a window that asks its user something
+ * (`answer` with `answers`); speaking goes through `sayInWindow` / `sayer`.
+ */
 export type HarnessDoes =
   | { readonly do: 'open'; readonly harness: string; readonly session?: string; readonly folder?: string; readonly asksFirst: boolean; readonly name?: string; readonly model?: string; readonly effort?: string }
   | { readonly do: 'stop'; readonly session: string }
-  | { readonly do: 'answer'; readonly session: string; readonly key: string; readonly option: string }
+  | { readonly do: 'answer'; readonly session: string; readonly key: string; readonly option: string; readonly answers?: undefined }
+  | { readonly do: 'answer'; readonly session: string; readonly key: string; readonly answers: readonly Answered[] }
 
 export type HarnessDid =
   | { readonly ok: false; readonly code: string; readonly confirm?: string }
@@ -47,10 +52,13 @@ export const ASK_CHANGES_CHARS_MAX = 8_000
 const ASK_CHANGES_MAX = 10
 const ASK_OPTIONS_MAX = 10
 const SEEN_MAX = 200
+/** An answer in the owner's own words, and the questions one ask can hold. */
+const WORDS_MAX = 16_000, QUESTIONS_MAX = 16
 
 const isRecord = (v: unknown): v is Record<string, unknown> => Boolean(v && typeof v === 'object' && !Array.isArray(v))
 const isFiniteNum = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v)
 const isShort = (v: unknown): v is string => typeof v === 'string' && v.length >= 1 && v.length <= SHORT_MAX
+const isWords = (v: unknown): v is string => typeof v === 'string' && v.length >= 1 && v.length <= WORDS_MAX
 const isFolder = (v: unknown): v is string =>
   typeof v === 'string' && v.length > 0 && v.length <= FOLDER_MAX && !v.includes('\0') && (posix.isAbsolute(v) || win32.isAbsolute(v))
 const isName = (v: unknown): v is string => typeof v === 'string' && v.trim().length > 0 && v.length <= SHORT_MAX && !/[\r\n]/.test(v)
@@ -61,7 +69,11 @@ const cutStr = (s: string, max: number): { readonly text: string; readonly cut: 
 export class SessionsDoer {
   private readonly seen = new Map<string, { readonly fingerprint: string; readonly promise: Promise<HarnessDid> }>()
 
-  constructor(private readonly sessions: AcpSessions, private readonly log: { warn(format: string, ...args: unknown[]): void }) {}
+  /** @param asked - hands over an answer to what a session in a window asks its user. */
+  constructor(
+    private readonly sessions: AcpSessions | undefined, private readonly log: { warn(format: string, ...args: unknown[]): void },
+    private readonly asked?: (session: string, key: string, answers: readonly Answered[]) => Promise<HarnessDid>,
+  ) {}
 
   do(what: HarnessDoes, request?: string): Promise<HarnessDid> {
     const fingerprint = request !== undefined ? JSON.stringify(what) : ''
@@ -99,10 +111,13 @@ export class SessionsDoer {
       this.log.warn('harness session %s failed: %s', what.do, err instanceof Error ? err.message : String(err))
       return { ok: false, code: 'failed' }
     }
+    const { sessions } = this
     try {
+      if (what.do === 'answer' && what.answers !== undefined) return this.asked?.(what.session, what.key, what.answers).catch(fail) ?? Promise.resolve({ ok: false, code: 'gone' })
+      if (sessions === undefined) return Promise.resolve({ ok: false, code: 'unknown-session' })
       switch (what.do) {
         case 'open':
-          return this.sessions.open({
+          return sessions.open({
             harness: what.harness, asksFirst: what.asksFirst,
             ...(what.session !== undefined ? { session: what.session } : {}),
             ...(what.folder !== undefined ? { folder: what.folder } : {}),
@@ -111,13 +126,13 @@ export class SessionsDoer {
             ...(what.effort !== undefined ? { effort: what.effort } : {}),
             ...(request !== undefined ? { request } : {}),
           }).then(id => {
-            const folder = what.session !== undefined ? this.sessions.list().find(s => s.id === id)?.folder : undefined
+            const folder = what.session !== undefined ? sessions.list().find(s => s.id === id)?.folder : undefined
             return { ok: true as const, id, ...(folder !== undefined ? { folder } : {}) }
           }, fail)
         case 'stop':
-          return this.sessions.stop(what.session).then(stopped => ({ ok: true as const, stopped }), fail)
+          return sessions.stop(what.session).then(stopped => ({ ok: true as const, stopped }), fail)
         case 'answer':
-          return Promise.resolve(this.sessions.answer(what.session, what.key, what.option) ? { ok: true, taken: true } : { ok: false, code: 'gone' })
+          return Promise.resolve(sessions.answer(what.session, what.key, what.option) ? { ok: true, taken: true } : { ok: false, code: 'gone' })
       }
     } catch (err) {
       return Promise.resolve(fail(err))
@@ -151,9 +166,14 @@ export function readDoes(value: unknown): HarnessDoes | undefined {
     case 'stop':
       if (typeof value.session !== 'string' || !REPORTED_ID_SHAPE.test(value.session)) return undefined
       return { do: 'stop', session: value.session }
-    case 'answer':
-      if (typeof value.session !== 'string' || !REPORTED_ID_SHAPE.test(value.session) || !isShort(value.key) || !isShort(value.option)) return undefined
-      return { do: 'answer', session: value.session, key: value.key, option: value.option }
+    case 'answer': {
+      if (typeof value.session !== 'string' || !REPORTED_ID_SHAPE.test(value.session) || !isShort(value.key)) return undefined
+      const { session, key } = value
+      if (value.option !== undefined) return isShort(value.option) ? { do: 'answer', session, key, option: value.option } : undefined
+      const rows = Array.isArray(value.answers) ? value.answers : [], answers = rows.flatMap(row => isRecord(row) && isShort(row.id) && Array.isArray(row.selected) && row.selected.every(isWords) &&
+        (row.custom === undefined || isWords(row.custom)) ? [{ id: row.id, selected: [...row.selected], ...(row.custom !== undefined ? { custom: row.custom } : {}) }] : [])
+      return rows.length === 0 || rows.length > QUESTIONS_MAX || answers.length !== rows.length ? undefined : { do: 'answer', session, key, answers }
+    }
     default:
       return undefined
   }

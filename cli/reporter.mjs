@@ -1,7 +1,7 @@
 /**
  * What `a2a-net user report` tells the home host of the sessions this machine's other harnesses run, for the owner's list there. With
  * `--interval` it goes on, and does what the owner asks of those sessions from the host: it reads a page of one, (`--say`) types the
- * owner's words into its window, (`--send-to`) hands them to the native client on Windows, or (`--open`) opens and controls held ACP
+ * owner's words into its window and hands their answer to a question Claude Code asks there (`asked.mjs`), (`--send-to`) hands them to the native client on Windows, or (`--open`) opens and controls held ACP
  * sessions inside allowed folders. This program asks the host each time; the machine opens no port.
  */
 import { join } from 'node:path'
@@ -11,6 +11,7 @@ import { additionalSessions } from '../lib/report-limits.js'
 import { eventsPageOf, queuedOn, waitsOf } from '../lib/session-events-page.js'
 import { IMAGE_PIECE_BYTES } from '../lib/session-images.js'
 import { PICTURE_SWEEP_MS, sweepPictures } from '../lib/session-pictures.js'
+import { asking } from './asked.mjs'
 import { HARNESSES, recentSessionFolders, reportSources, startedIn } from './report.mjs'
 import { collectFolders, heldSessionRow, insideAnyRoot } from './report-open.mjs'
 import { browserGate, noteSaid, processes, sayer, shownBy, terminalAsker } from './say.mjs'
@@ -40,7 +41,7 @@ const CLOSED_AGAIN_MS = 30_000
 export function reporter({ call, bytes, fails, homeName, machine, home, files, folder, says, openRoots, skip = [], sources = reportSources(), sendTo = [] }) {
   const log = text => { console.log(`${new Date().toISOString()} ${text}`) }
   let told = new Set(), packs = true, stopping = false, lastStatus
-  let acp, doer, heldRowFn, readDoesFn
+  let acp, doer, heldRowFn, readDoesFn, questions
   const shutdown = new AbortController()
   const windowProcesses = () => { try { return processes() } catch { return new Map() } }
   const readers = new Map(), resolvedReaders = new Map()
@@ -120,7 +121,8 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
     }
     const sessions = [...heldRows, ...rows.map(({ pid, ...row }) => {
       if (row.delivery === 'native') return row
-      return { ...row, ...(sendTo.includes(row.harness) ? { mute: 'off' } : voice({ ...row, pid })) }
+      const asked = questions?.of(row.id) ?? []
+      return { ...row, ...(asked.length > 0 ? { waiting: [...asked, ...(row.waiting ?? [])].slice(0, 16) } : {}), ...(sendTo.includes(row.harness) ? { mute: 'off' } : voice({ ...row, pid })) }
     })]
     const images = says || openOn ? { images: true } : {}
     const payload = acp === undefined
@@ -195,7 +197,7 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
         served = true
         for (let n = 0; n < PAGES_AT_ONCE; n++) void serve('page', every)
         if (speaking) void serve('say', every)
-        if (openOn) void serve('does', every)
+        if (doer !== undefined) void serve('does', every)
       }
 
       const reportOnce = async () => {
@@ -219,12 +221,16 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
         soonTimer = setTimeout(() => { soon = false; soonTimer = undefined; void tell() }, 1_000)
       }
 
-      if (openOn) {
+      if (says || openOn) {
         const [{ AcpSessions }, harnessMod] = await Promise.all([import('../lib/acp-sessions.js'), import('../lib/harness-sessions.js')])
         heldRowFn = harnessMod.heldRow
         readDoesFn = harnessMod.readDoes
         const acpLog = { warn: (fmt, ...args) => { console.error(`${new Date().toISOString()} ${format(fmt, ...args)}`) } }
-        acp = await AcpSessions.at({
+        if (says) {
+          questions = asking(files, changed)
+          try { questions.start() } catch (error) { log(`questions of Claude Code can only be answered in its windows: ${error.message}`) }
+        }
+        if (openOn) acp = await AcpSessions.at({
           dir: join(folder, 'acp'),
           home: files,
           log: acpLog,
@@ -232,7 +238,7 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
           handed: (id, word) => say.handed(id, word),
           validateFolder: f => insideAnyRoot(f, openRoots, { homeDir: files }),
         })
-        doer = new harnessMod.SessionsDoer(acp, acpLog)
+        doer = new harnessMod.SessionsDoer(acp, acpLog, questions?.answer)
       }
       if (says || openOn) {
         // What it has begun ends with it: the sessions it opened, and a question to the Terminal that still stands open.
@@ -243,6 +249,7 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
           stopping = true
           if (soonTimer !== undefined) { clearTimeout(soonTimer); soonTimer = undefined }
           shutdown.abort()
+          questions?.end()
           const finishExit = () => { process.exit(0) }
           ending ??= Promise.resolve(acp?.end()).then(finishExit, finishExit)
         }

@@ -475,8 +475,8 @@ const box = (name, letters, opens = false) => ran('osascript', ['-l', 'JavaScrip
 function run([name, letters, opens]) {
   const me = Application.currentApplication(); me.includeStandardAdditions = true; me.activate()
   const lead = opens === '1'
-    ? '「' + name + '」要往这台电脑的会话里送话，会当成你本人打的字；也能在这台电脑上开新会话、替你答应会话要做的事。'
-    : '「' + name + '」要往这台电脑的会话窗口里送话，会当成你本人打的字。'
+    ? '「' + name + '」要往这台电脑的会话里送话、答里面的选择题，会当成你本人打的字；也能在这台电脑上开新会话、替你答应会话要做的事。'
+    : '「' + name + '」要往这台电脑的会话窗口里送话、答里面的选择题，会当成你本人打的字。'
   const { buttonReturned, gaveUp } = me.displayDialog(lead + '\\n\\n短码 ' + letters + '\\n\\n和你眼前网页上的短码一样，才点「允许」，以后这个浏览器不再问。公司里几个人共用的浏览器，请点「不允许」。', { withTitle: 'A2A-NET', buttons: ['不允许', '允许'], withIcon: 'caution', givingUpAfter: ${String(BOX_S)} })
   return gaveUp ? '' : buttonReturned
 }`, name, letters, opens ? '1' : '0'], (BOX_S + 30) * 1000).then(out => out.trim() === '' ? undefined : out.trim() === '允许')

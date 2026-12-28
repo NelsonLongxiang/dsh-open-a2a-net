@@ -59,6 +59,17 @@ describe('SessionsDoer, readDoes/readDid, and heldRow', () => {
     expect(await doer.do({ ...req, asksFirst: false }, 'req-1')).toEqual({ ok: false, code: 'request-id-conflict' })
   })
 
+  it('hands answers to what a session in a window asks to whoever looks after that, also where no session can be opened', async () => {
+    const answers = [{ id: '0', selected: ['the shelf'] }, { id: '1', selected: [], custom: 'none of them' }], what = { do: 'answer' as const, session: 'claude-code:one', key: 'k', answers }
+    expect(readDoes({ ...what, more: 1, answers: answers.map(one => ({ ...one, more: 1 })) })).toEqual(what); expect(readDid(what, { ok: true, taken: true })).toEqual({ ok: true, taken: true })
+    for (const bad of [[], 'x', Array(17).fill(answers[0]), [null], [answers[0], null], [{ id: '', selected: [] }], [{ id: '0' }], [{ id: '0', selected: [1] }], [{ id: '0', selected: [''] }], [{ id: '0', selected: [], custom: 'x'.repeat(16_001) }]]) expect(readDoes({ ...what, answers: bad }), JSON.stringify(bad).slice(0, 60)).toBeUndefined()
+    const warnings: string[] = [], log = { warn: (f: string, ...a: unknown[]) => warnings.push(`${f} ${a.join(' ')}`) }, asked = vi.fn(async () => ({ ok: true as const, taken: true })), doer = new SessionsDoer(undefined, log, asked)
+    expect([await doer.do(what, 'n-1'), await doer.do(what, 'n-1')]).toEqual([{ ok: true, taken: true }, { ok: true, taken: true }]); expect(asked.mock.calls).toEqual([['claude-code:one', 'k', answers]])
+    asked.mockRejectedValueOnce(new Error('no log')); expect(await doer.do(what, 'n-2')).toEqual({ ok: false, code: 'failed' }); expect(warnings).toEqual([expect.stringContaining('no log')])
+    for (const other of [{ do: 'stop', session: 'claude-code:one' }, { do: 'answer', session: 'claude-code:one', key: 'k', option: 'once' }, { do: 'open', harness: 'claude-code', folder: '/w', asksFirst: true }] as const) expect(await doer.do(other)).toEqual({ ok: false, code: 'unknown-session' })
+    expect(await new SessionsDoer(fakeSessions() as unknown as AcpSessions, log).do(what)).toEqual({ ok: false, code: 'gone' })
+  })
+
   it('validates untrusted readDoes/readDid inputs (stripping raw error text) and truncates heldRow asks safely', () => {
     expect(readDoes({ do: 'open', harness: 'claude-code', folder: '/tmp/w', asksFirst: true, text: 'ignored', extra: 1 })).toEqual({ do: 'open', harness: 'claude-code', folder: '/tmp/w', asksFirst: true })
     expect(readDoes({ do: 'open', harness: 'ok', folder: 'relative/path', asksFirst: true })).toBeUndefined()

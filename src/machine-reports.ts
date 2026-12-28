@@ -12,6 +12,7 @@ import { dirname, posix, win32 } from 'node:path'
 import { readClosedSessions, type ClosedSession } from './closed-sessions.ts'
 import { readHeldRow, type HeldRow } from './harness-sessions.ts'
 import type { Machine } from './machine.ts'
+import { questionsFrom } from './owner-asks.ts'
 import { SESSIONS_MAX } from './report-limits.ts'
 import type { BrokenOff } from './session-events-page.ts'
 
@@ -39,6 +40,9 @@ export interface OwnerMatter {
   /** Issued by this plugin (or a held ACP harness) when the question/approval can be answered through POST /__dsh_a2a/user/session/answer. */
   readonly key?: string; readonly questions?: readonly AskedQuestion[]; readonly until?: number
 }
+
+/** What a session in a window of that machine asks its user, when an answer can be handed over there. */
+const asked = (value: unknown): { readonly questions?: readonly AskedQuestion[] } => { const questions = questionsFrom(value as Parameters<typeof questionsFrom>[0]); return questions === undefined ? {} : { questions } }
 
 /** One session of a harness, as its machine tells of it. */
 export interface ReportedSession {
@@ -145,7 +149,7 @@ function readSession(value: unknown): ReportedSession | string {
     id: s.id, name, harness: s.harness, state: s.state, ...(s.why !== undefined ? { why: s.why } : {}), ...(s.since !== undefined ? { since: s.since as number } : {}),
     ...(s.activeAt !== undefined ? { activeAt: s.activeAt as number } : {}),
     ...(failed !== undefined ? { failed: { code: failed.code as string, at: failed.at as number, ...(failed.after !== undefined ? { after: failed.after as number } : {}) } } : {}),
-    ...(waiting.length > 0 ? { waiting: waiting.map(m => ({ what: m.what as string, ...(m.by !== undefined ? { by: m.by as string } : {}), since: m.since as number, ...(m.seq !== undefined ? { seq: m.seq as number } : {}), ...(m.key !== undefined ? { key: m.key as string } : {}) })) } : {}),
+    ...(waiting.length > 0 ? { waiting: waiting.map(m => ({ what: m.what as string, ...(m.by !== undefined ? { by: m.by as string } : {}), since: m.since as number, ...(m.seq !== undefined ? { seq: m.seq as number } : {}), ...(m.key !== undefined ? { key: m.key as string, ...asked(m.questions) } : {}) })) } : {}),
     ...(s.said !== undefined ? { said: { text: said.text as string, at: said.at as number } } : {}), ...(s.mtimeMs !== undefined ? { mtimeMs: s.mtimeMs as number } : {}),
     ...(native ? { say: true, delivery: 'native' as const } : indexed || s.delivery !== undefined ? {} : s.say === true ? { say: true } : typeof s.mute === 'string' && WORD.test(s.mute) ? { mute: s.mute } : {}),
     ...(held !== undefined ? held : {}),
