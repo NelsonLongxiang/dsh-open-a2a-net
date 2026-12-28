@@ -15,6 +15,8 @@ import type { PageEvent } from './session-events-page.ts'
 /** How many names of a folder are listed, and how many bytes of a file go out at a time. */
 const NAMES_MOST = 500
 export const BYTES_MOST = 64 * 1024 * 1024
+/** A file of another machine comes in pieces of this size. */
+export const FILE_PIECE_BYTES = 256 * 1024
 
 export class FileRefusal extends Error {
   constructor(readonly status: number, readonly code: string, message: string, readonly more: object = {}) { super(message) }
@@ -45,20 +47,22 @@ const TYPES: Readonly<Record<string, string>> = {
   xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', xls: 'application/vnd.ms-excel', docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation', zip: 'application/zip', woff: 'font/woff', woff2: 'font/woff2', ttf: 'font/ttf', mp4: 'video/mp4', webm: 'video/webm', mp3: 'audio/mpeg', wav: 'audio/wav',
 }
-const typeOf = (name: string): string => { const type = TYPES[extname(name).slice(1).toLowerCase()] ?? 'application/octet-stream'; return /^text\/|json$|xml$|yaml$/.test(type) && type !== 'image/svg+xml' ? `${type}; charset=utf-8` : type }
+export const typeOf = (name: string): string => { const type = TYPES[extname(name).slice(1).toLowerCase()] ?? 'application/octet-stream'; return /^text\/|json$|xml$|yaml$/.test(type) && type !== 'image/svg+xml' ? `${type}; charset=utf-8` : type }
 
 const look = (path: string): Stats | undefined => { try { return lstatSync(path) } catch { return undefined } }
 /** The way from a folder to what lies in it; undefined to anything else. */
 const below = (folder: string, path: string): string | undefined => { const way = relative(folder, path); return way === '..' || way.startsWith(`..${sep}`) || isAbsolute(way) ? undefined : way }
 
+/** A path from the home folder on. */
+const FROM_HOME = /^~(?:$|[\\/])/
 /** `anywhere`: a file the session handed over, wherever it lies. The others are for the cases: another home folder and another system than those here. */
 export interface Here { readonly anywhere?: boolean; readonly home?: string; readonly platform?: string }
-interface Found { readonly root: string; readonly real: string; readonly way: string; readonly stat: Stats; readonly closed: boolean }
+export interface Found { readonly root: string; readonly real: string; readonly way: string; readonly stat: Stats; readonly closed: boolean }
 /** What a path leads to in a session's folder: where it really is, its way from the folder on with `/` between the names, and whether it is not to be read. */
-function find(folder: string, path: string, { anywhere = false, home = homedir(), platform = process.platform }: Here = {}): Found {
+export function find(folder: string, path: string, { anywhere = false, home = homedir(), platform = process.platform }: Here = {}): Found {
   // Windows has more than one file under a name: what stands behind a colon.
   if (/[\x00-\x1f\x7f]/.test(path) || (platform === 'win32' && path.replace(/^[a-z]:/i, '').includes(':'))) throw new FileRefusal(400, 'path', 'this is no path of a file')
-  const whole = /^~(?:$|[\\/])/.test(path) ? join(home, path.slice(1)) : path
+  const whole = FROM_HOME.test(path) ? join(home, path.slice(1)) : path
   if (anywhere && (folder !== '' || isAbsolute(whole))) return findAnywhere(resolve(folder, whole), path)
   let root: string
   try { root = realpathSync.native(folder) } catch { throw new FileRefusal(404, 'no-folder', 'the folder of the session is not there') }
@@ -80,9 +84,11 @@ function find(folder: string, path: string, { anywhere = false, home = homedir()
 /** The same of a file that lies anywhere: links are followed to where it really is, and all names from the top of the disk on count, not only those in a folder of the session's. */
 function findAnywhere(whole: string, path: string): Found {
   // To look at the file of another machine this one would sign in there.
-  if (/^[\\/]{2}/.test(path)) throw new FileRefusal(403, 'outside', 'the files of another machine are not opened from here')
+  const near = (way: string): void => { if (/^[\\/]{2}/.test(way)) throw new FileRefusal(403, 'outside', 'the files of another machine are not opened from here') }
+  near(path)
   let real: string
   try { real = realpathSync.native(whole) } catch { throw new FileRefusal(404, 'not-found', 'there is no such file') }
+  near(real)
   const stat = look(real), { root: top } = parse(real)
   if (stat?.isFile() !== true) throw new FileRefusal(409, 'not-a-file', 'outside its folder a session hands over files only')
   return { root: dirname(real), real, way: basename(real), stat, closed: sealed(relative(top, real).split(sep).join('/'), top) }
@@ -94,11 +100,11 @@ const versionOf = ({ mtimeMs, size }: Pick<Stats, 'mtimeMs' | 'size'>): string =
 const slashed = (path: string): string => path.replace(/[\\/]+/g, '/')
 /** Whether words name a file by this path, whole and not as a part of a longer one. A link may have some signs of it as `%20`. */
 export function namesPath(text: string, path: string): boolean {
-  const sought = slashed(path), words = slashed(text).replace(/file:\/(?=[a-z]:)/gi, ' ')
-  const read = slashed(words.replace(/(?:%[0-9a-f]{2})+/gi, signs => { try { return decodeURIComponent(signs) } catch { return signs } }))
+  const sought = slashed(path), plain = (said: string): string => slashed(said).replace(/file:\/(?=[a-z]:)/gi, ' '), words = plain(text)
+  const read = plain(words.replace(/(?:%[0-9a-f]{2})+/gi, signs => { try { return decodeURIComponent(signs) } catch { return signs } }))
   return sought !== '' && [words, read].some(said => {
     for (let at = said.indexOf(sought); at >= 0; at = said.indexOf(sought, at + 1)) {
-      if (!/[\w.~%/-]/.test(said.charAt(at - 1)) && !/^(?:[\w~%/-]|\.\w)/.test(said.slice(at + sought.length, at + sought.length + 2))) return true
+      if (!/[\w.~%/-]/.test(said.charAt(at - 1)) && !/^(?:[\w~%/-]|\.[\p{L}\p{N}_])/u.test(said.slice(at + sought.length, at + sought.length + 3))) return true
     }
     return false
   })
@@ -109,8 +115,54 @@ export function handsOver({ type, data }: PageEvent, path: string): boolean {
   return type === 'assistant/message' && (data.message as { readonly content: ReadonlyArray<{ readonly type?: unknown; readonly text?: unknown }> }).content.some(block => block.type === 'text' && namesPath(String(block.text), path))
 }
 
+/**
+ * Look at what a session has at a path: in one of its folders, or elsewhere, when whoever asks may have such files (`may`) and the session handed this one over at the place they name.
+ * @param get - `lookInto` or `openFile`.
+ * @param o.folders - its folders, the one it works in first.
+ * @param o.from - where a path that names no folder at its beginning may start: first where the session stood, undefined when nobody knows; then guesses, which count only for what lies in its folders. Without any it starts in each of them.
+ * @param o.handed - whether the session handed it over; undefined when no place was named.
+ * @returns what `get` found, and whether it lies `beyond` the folders.
+ */
+export async function ofSession<Got>(
+  get: (folder: string, path: string, here?: Here) => Got | Promise<Got>, path: string,
+  { folders, from = [], may, handed }: { readonly folders: readonly string[]; readonly from?: Iterable<string | undefined>; readonly may: boolean; readonly handed: (() => boolean | Promise<boolean>) | undefined },
+): Promise<{ readonly got: Got; readonly beyond: boolean }> {
+  const [first = ''] = folders
+  function* ways(): Generator<string | undefined> {
+    let any = false
+    if (!isAbsolute(path) && !FROM_HOME.test(path)) for (const base of from) { any = true; yield base === undefined ? base : join(base, path) }
+    if (!any) yield path
+  }
+  let missed: FileRefusal | undefined
+  for (const way of ways()) {
+    let why: FileRefusal | undefined
+    if (way !== undefined) for (const folder of folders.length > 0 ? folders : ['']) {
+      try { return { got: await get(folder, way), beyond: false } } catch (error) {
+        const refusal = error as FileRefusal
+        // What is no refusal of ours has none of these codes either.
+        if (!['not-found', 'outside', 'no-folder'].includes(refusal.code)) throw error
+        if (why?.code !== 'not-found') why = refusal
+      }
+    }
+    // What a guess leads to outside of them the session never spoke of.
+    if (missed !== undefined) continue
+    if (way !== undefined && why!.code !== 'not-found') {
+      if (!may) throw why!.code === 'outside' ? new FileRefusal(403, 'outside', why!.message, { needs: 'session.handed' }) : why!
+      if (handed === undefined) throw why!
+      if (!await handed()) throw new FileRefusal(403, 'outside', 'this is not in the folder of the session, and the event at this place does not hand it over by this path')
+      try { return { got: await get(first, way, { anywhere: true }), beyond: true } } catch (error) {
+        why = error as FileRefusal
+        if (why.code !== 'not-found') throw error
+      }
+    }
+    // It may have written it from another of its places on.
+    missed = why ?? new FileRefusal(404, 'not-found', 'there is no such file')
+  }
+  throw missed!
+}
+
 interface Entry { readonly name: string; readonly kind: 'file' | 'folder' | 'other'; readonly bytes?: number; readonly mtimeMs?: number; readonly sealed?: true }
-type Shown = { readonly folder: string; readonly path: string } & ({ readonly kind: 'folder'; readonly entries: readonly Entry[]; readonly cut?: true } | { readonly kind: 'file'; readonly bytes: number; readonly mtimeMs: number; readonly type: string; readonly absolutePath: string; readonly version: string; readonly sealed?: true } | { readonly kind: 'other' })
+export type Shown = { readonly folder: string; readonly path: string } & ({ readonly kind: 'folder'; readonly entries: readonly Entry[]; readonly cut?: true } | { readonly kind: 'file'; readonly bytes: number; readonly mtimeMs: number; readonly type: string; readonly absolutePath: string; readonly version: string; readonly sealed?: true } | { readonly kind: 'other' })
 /** What there is at a path: of a folder its names, the folders first; of a file what is known without reading it. */
 export async function lookInto(folder: string, path: string, here?: Here): Promise<Shown> {
   const { root, real, way, stat, closed } = find(folder, path, here), at = { folder: root, path: way }
@@ -126,7 +178,8 @@ export async function lookInto(folder: string, path: string, here?: Here): Promi
   return { ...at, kind: 'folder', entries, ...(all.length > NAMES_MOST ? { cut: true } : {}) }
 }
 
-export interface OpenFile { readonly fd: number; readonly path: string; readonly name: string; readonly absolutePath: string; readonly bytes: number; readonly mtimeMs: number; readonly version: string; readonly type: string }
+export interface AboutFile { readonly path: string; readonly name: string; readonly absolutePath: string; readonly bytes: number; readonly mtimeMs: number; readonly version: string; readonly type: string }
+export interface OpenFile extends AboutFile { readonly fd: number }
 /** A file, open to be sent. */
 export function openFile(folder: string, path: string, here?: Here): OpenFile {
   const { real, way, stat, closed } = find(folder, path, here)
@@ -147,6 +200,9 @@ export function partOf(range: string | undefined, bytes: number): { readonly fro
   const from = first !== '' ? Number(first) : Math.max(0, bytes - Number(last)), to = first !== '' && last !== '' ? Math.min(Number(last) + 1, bytes) : bytes
   return from < to ? { from, to, part: true } : undefined
 }
+/** The same of a request for a file: one that goes on (`If-Range`) with a file that was changed since gets all of the new one. */
+export const partAsked = (range: string | undefined, had: string | undefined, { bytes, mtimeMs, version }: AboutFile): ReturnType<typeof partOf> =>
+  partOf(had === undefined || had === new Date(mtimeMs).toUTCString() || had === `"${version}"` ? range : undefined, bytes)
 
 /** Send these bytes of an open file as the answer's body, and close it. The connection is cut when there are not so many any more: what came is not to be taken for the whole. */
 export function sendPart(fd: number, { from, to }: { readonly from: number; readonly to: number }, res: ServerResponse): void {

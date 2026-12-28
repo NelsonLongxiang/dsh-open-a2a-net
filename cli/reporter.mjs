@@ -2,7 +2,7 @@
  * What `a2a-net user report` tells the home host of the sessions this machine's other harnesses run, for the owner's list there. With
  * `--interval` it goes on, and does what the owner asks of those sessions from the host: it reads a page of one, (`--say`) types the
  * owner's words into its window and hands their answer to a question Claude Code asks there (`asked.mjs`), (`--send-to`) hands them to the native client on Windows, and to Codex
- * their answer to what it asks (`asked-codex.mjs`), or (`--open`) opens and controls held ACP
+ * their answer to what it asks (`asked-codex.mjs`), (`--files`) gives a file of a session (`files.mjs`), or (`--open`) opens and controls held ACP
  * sessions inside allowed folders. This program asks the host each time; the machine opens no port.
  */
 import { join } from 'node:path'
@@ -14,6 +14,7 @@ import { IMAGE_PIECE_BYTES } from '../lib/session-images.js'
 import { PICTURE_SWEEP_MS, sweepPictures } from '../lib/session-pictures.js'
 import { asking } from './asked.mjs'
 import { answerCodex } from './asked-codex.mjs'
+import { filesHere } from './files.mjs'
 import { HARNESSES, recentSessionFolders, reportSources, startedIn } from './report.mjs'
 import { collectFolders, heldSessionRow, insideAnyRoot } from './report-open.mjs'
 import { browserGate, noteSaid, processes, sayer, shownBy, terminalAsker } from './say.mjs'
@@ -21,6 +22,8 @@ import { browserGate, noteSaid, processes, sayer, shownBy, terminalAsker } from 
 const HERE = '/__dsh_a2a/user/sessions'
 /** So many questions for pages are worked on at once: on a slow line a long page does not hold up the next. */
 const PAGES_AT_ONCE = 3
+/** And so many for files, which are longer still. */
+const FILES_AT_ONCE = 3
 /** So many of the sessions opened here are told of, the latest first: a home takes 200 in all, and the windows have to find room. */
 const HELD_TOLD = 100
 /** How long the list of closed sessions holds. */
@@ -35,12 +38,13 @@ const CLOSED_AGAIN_MS = 30_000
  * @param o.files - that folder.
  * @param o.folder - where this client keeps what is its own.
  * @param o.says - whether the owner's words are typed into windows here.
+ * @param o.shows - whether files of the sessions are given to the home.
  * @param o.openRoots - native realpaths of allowed folders when `--open` is enabled; undefined when off.
  * @param o.sources - validated discovery sources. Held ACP sessions are managed separately.
  * @param o.sendTo - explicit opt-in for native client text delivery, independent from `--say`.
  * @param o.skip - names of folders: the home is not told of a window's session that was started in one of them, or below.
  */
-export function reporter({ call, bytes, fails, homeName, machine, home, files, folder, says, openRoots, skip = [], sources = reportSources(), sendTo = [] }) {
+export function reporter({ call, bytes, fails, homeName, machine, home, files, folder, says, shows = false, openRoots, skip = [], sources = reportSources(), sendTo = [] }) {
   const log = text => { console.log(`${new Date().toISOString()} ${text}`) }
   let told = new Set(), packs = true, stopping = false, lastStatus
   let acp, doer, heldRowFn, readDoesFn, questions
@@ -58,7 +62,8 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
   const openOn = Array.isArray(openRoots) && openRoots.length > 0
   const speaking = says || openOn || sendTo.length > 0
   const letIn = speaking ? browserGate(folder, log, openOn, sendTo) : undefined
-  let routes = new Map()
+  let routes = new Map(), works = new Map()
+  const given = shows ? { files: true } : {}, once = get => { let got; return () => got ??= get?.() }
 
   const pause = ms => new Promise(go => {
     if (stopping) { go(); return }
@@ -90,7 +95,7 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
     // A session that somebody opened in a window again is that window's.
     acp?.reconcileNativeWindows()
     const held = acp === undefined ? [] : acp.list().sort((a, b) => b.mtimeMs - a.mtimeMs)
-    const heldRows = held.slice(0, HELD_TOLD).map(s => heldSessionRow(files, s, acp, heldRowFn)), heldIds = new Set(heldRows.map(row => row.id))
+    const heldRows = held.slice(0, HELD_TOLD).map(s => ({ ...heldSessionRow(files, s, acp, heldRowFn), ...given })), heldIds = new Set(heldRows.map(row => row.id))
     // One harness whose files cannot be read does not take the sessions of the others off the list.
     const next = new Map()
     const discovered = await Promise.all(sources.map(async harness => {
@@ -105,7 +110,7 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
           } catch { except += '; delivery unavailable: ' + harness + (harness === 'codex' ? ' (set A2A_CODEX_BIN to the full path of a codex.exe that has "queue")' : '') }
         }
         // Without a way in, what Codex asks can only be answered where it runs.
-        return rows.map(row => next.has(row.id) ? { ...row, say: true, delivery: 'native' } : { ...row, waiting: row.waiting?.map(({ key, questions, ...matter }) => matter) })
+        return rows.map(row => ({ ...row, ...given, ...(next.has(row.id) ? { say: true, delivery: 'native' } : { waiting: row.waiting?.map(({ key, questions, ...matter }) => matter) }) }))
       } catch (error) {
         except += '; not read: ' + harness + (HARNESSES[harness].indexed ? '' : ' (' + error.message + ')')
         return []
@@ -122,6 +127,7 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
       const by = shownBy(pid, all ??= windowProcesses())
       return by === undefined ? { mute: 'window' } : by.name === 'Terminal' && !terminals.answers() ? { mute: 'access' } : { say: true }
     }
+    works = new Map(rows.map(row => [row.id, once(row.works)]))
     const sessions = [...heldRows, ...rows.map(({ pid, ...row }) => {
       if (row.delivery === 'native') return row
       const asked = questions?.of(row.id) ?? []
@@ -177,6 +183,13 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
     const [harness, own] = session.split(':')
     return resolvedReaders.get(harness)?.log?.(files, own)
   }
+  /** What a session has here: the folders it works in, its log and the reader for that. */
+  const placesOf = session => {
+    const [harness, own] = session.split(':'), held = acp?.list().find(row => row.id === session), log = held !== undefined ? acp.logOf(session) : logFor(session)
+    // Antigravity keeps what a conversation makes beside its log.
+    return { folders: [held !== undefined ? held.folder : works.get(session)?.() ?? resolvedReaders.get(harness)?.folder?.(own), harness === 'antigravity' && log !== undefined ? join(log, '..', '..', '..') : undefined], log, read: eventsPageOf[harness] }
+  }
+  const fileOf = shows ? filesHere({ home: files, folder, of: placesOf }) : undefined
   const fetchImage = (image, from) => bytes(`${HERE}/asked?machine=${machine.id}&home=${home}&image=${image}&from=${String(from)}`, IMAGE_PIECE_BYTES, shutdown.signal)
   const terminals = terminalAsker(log, shutdown.signal)
   const say = speaking ? sayer(files, folder, log, { letIn, says, terminals, acp: () => acp, fetchImage, native: id => routes.get(id), logOf: logFor }) : undefined
@@ -201,6 +214,7 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
         for (let n = 0; n < PAGES_AT_ONCE; n++) void serve('page', every)
         if (speaking) void serve('say', every)
         if (doer !== undefined) void serve('does', every)
+        if (shows) for (let n = 0; n < FILES_AT_ONCE; n++) void serve('file', every)
       }
 
       const reportOnce = async () => {
@@ -209,7 +223,7 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
           const { out, except } = await report()
           const opens = acp === undefined ? '' : `, opens ${acp.installed().join(' and ') || 'no session: neither agy nor claude-agent-acp was found'}`
           const now = out.ok === true
-            ? `${machine.name} (${machine.id}) reports to ${homeName} every ${String(every)} s${says ? ' and types what the owner says' : ''}${sendTo.length ? ', native delivery: ' + routes.size : ''}${opens}${except}`
+            ? `${machine.name} (${machine.id}) reports to ${homeName} every ${String(every)} s${says ? ' and types what the owner says' : ''}${shows ? ' and gives files' : ''}${sendTo.length ? ', native delivery: ' + routes.size : ''}${opens}${except}`
             : `not reported: ${String(out.error ?? out.code)}`
           logStatus(now)
           if (!now.startsWith('not reported')) startLoops()
@@ -244,7 +258,7 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
           validateFolder: f => insideAnyRoot(f, openRoots, { homeDir: files }),
         })
         doer = new harnessMod.SessionsDoer(acp, acpLog, (id, key, answers) => id.startsWith('codex:')
-          ? answerCodex(resolvedReaders.get('codex')?.asks(id.slice('codex:'.length)), routes.get(id), key, answers) : questions.answer(id, key, answers))
+          ? answerCodex(resolvedReaders.get('codex')?.asks(id.slice('codex:'.length)), routes.get(id), key, answers) : questions?.answer(id, key, answers) ?? Promise.resolve({ ok: false, code: 'gone' }))
       }
       if (says || openOn) {
         // What it has begun ends with it: the sessions it opened, and a question to the Terminal that still stands open.
@@ -295,11 +309,12 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
         }
       }
 
-      /** Bring the page of a session, or what came of the words to one. */
+      /** Bring the page of a session, a file of one, or what came of the words to it. */
       const handle = async ask => {
         const words = ask.text !== undefined
         try {
           if (!told.has(ask.session)) { await bring(ask, {}); return }
+          if (ask.file !== undefined) { await bring(ask, await fileOf?.(ask) ?? {}); return }
           if (!words) { await bring(ask, { page: await page(ask) }); return }
           const kind = ask.session.split(':')[0]
           if (!say || (!routes.has(ask.session) && (HARNESSES[kind]?.indexed ||
@@ -311,14 +326,14 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
           if (said.delivered && !said.replayed && routes.has(ask.session)) changed()
         } catch (error) {
           // The owner is told at once that there is none, and whoever looks after this program why.
-          if (!stopping) log(`no ${words ? 'words into' : 'page of'} ${ask.session}: ${error.message}`)
+          if (!stopping) log(`no ${words ? 'words into' : ask.file !== undefined ? 'file of' : 'page of'} ${ask.session}: ${error.message}`)
           await bring(ask, {}).catch(() => undefined)
         }
       }
 
       /** Wait at the home for questions of one kind, and answer them one after the other (or concurrently for `does`). */
       const serve = async (kind, sec) => {
-        const suffix = kind === 'say' ? '&for=say' : kind === 'does' ? '&for=does' : ''
+        const suffix = kind === 'page' ? '' : `&for=${kind}`
         while (!stopping) {
           const since = Date.now()
           const { ok, ask } = await call('GET', `${HERE}/asked?machine=${machine.id}&home=${home}${suffix}`, undefined, 60_000, undefined, shutdown.signal).catch(() => ({}))

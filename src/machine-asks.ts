@@ -1,7 +1,7 @@
 /**
  * What this host asks a machine that opens no port. The report program there (`a2a-net user report --interval`) waits here for the next
  * question and brings what came of it: a page of a session, read from the log on its own disk, how it went to type the owner's words
- * into a session's window (`--say`), or a held-session action (`--open`). All pass through this host's memory and are kept nowhere.
+ * into a session's window (`--say`), a held-session action (`--open`), or a file of a session (`--files`). All pass through this host's memory and are kept nowhere.
  * @module @nelsonlongxiang/dsh-open-a2a-net/machine-asks
  */
 import { randomUUID } from 'node:crypto'
@@ -22,9 +22,11 @@ const AWAY_MS = 30_000
 const LINE_MOST = 16
 const UNREADABLE_DID: HarnessDid = { ok: false, code: 'failed' }
 
-/** What is asked for. Each has a line of its own: pages that are long on their way do not hold up the owner's words or session actions. */
-export type AskedFor = 'page' | 'say' | 'does'
-/** A question for a machine: about one session (page/say), or an action on a held ACP session (`does`). */
+/** What is asked for. Each has a line of its own: files and pages that are long on their way do not hold up the owner's words or session actions. */
+export type AskedFor = 'page' | 'say' | 'does' | 'file'
+/** What a machine says it comes for. */
+export const askedFor = (value: string | null): AskedFor => value === 'say' || value === 'does' || value === 'file' ? value : 'page'
+/** A question for a machine: about one session (page/say/file), or an action on a held ACP session (`does`). */
 export type MachineAsk = { readonly id: string } & ({ readonly session: string; readonly does?: undefined } | { readonly does: HarnessDoes; readonly request?: string; readonly browser?: BrowserMark })
 interface Line { readonly asks: MachineAsk[]; readonly waits: Array<(ask: MachineAsk | undefined) => void>; at: number }
 

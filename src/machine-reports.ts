@@ -68,6 +68,8 @@ export interface ReportedSession {
   /** Present when the machine delivers owner text directly to a native client rather than window typing or ACP. */
   readonly delivery?: 'native'
   readonly mute?: string
+  /** Its machine gives files of it to the owner (`a2a-net user report --files`). */
+  readonly files?: true
   /** Present when this session is opened and managed by `a2a-net user report --open` (`HeldRow`). */
   readonly folder?: string
   readonly asksFirst?: boolean
@@ -81,7 +83,7 @@ export interface SessionElsewhere extends ReportedSession {
   readonly machine: Machine & { readonly seenAt: number }
   readonly reporter: string
   readonly images?: true
-  /** More than one report carries this session id; page reads and prompts refuse ambiguous targets. */
+  /** More than one report carries this session id: nobody knows on which machine it is. Its pages, prompts and files are refused. */
   readonly ambiguous?: true
 }
 /** One reachable machine that runs `user report --open` and can open new or closed ACP sessions in its allowed folders. */
@@ -152,7 +154,7 @@ function readSession(value: unknown): ReportedSession | string {
     ...(waiting.length > 0 ? { waiting: waiting.map(m => ({ what: m.what as string, ...(m.by !== undefined ? { by: m.by as string } : {}), since: m.since as number, ...(m.seq !== undefined ? { seq: m.seq as number } : {}), ...(m.key !== undefined ? { key: m.key as string, ...asked(m.questions) } : {}) })) } : {}),
     ...(s.said !== undefined ? { said: { text: said.text as string, at: said.at as number } } : {}), ...(s.mtimeMs !== undefined ? { mtimeMs: s.mtimeMs as number } : {}),
     ...(native ? { say: true, delivery: 'native' as const } : indexed || s.delivery !== undefined ? {} : s.say === true ? { say: true } : typeof s.mute === 'string' && WORD.test(s.mute) ? { mute: s.mute } : {}),
-    ...(held !== undefined ? held : {}),
+    ...(s.files === true ? { files: true } : {}), ...(held !== undefined ? held : {}),
   }
 }
 
@@ -246,12 +248,7 @@ export class MachineReports {
       ...session, ...(now - seenAt > MACHINE_LOST_MS ? { state: 'lost' } : { ...(why === undefined ? {} : { why }), ...(since === undefined ? {} : { since }), ...(activeAt === undefined ? {} : { activeAt }), ...(failed === undefined ? {} : { failed }), ...(asks === undefined ? {} : { asks }), ...(queued === undefined ? {} : { queued }) }), machine: { ...machine, seenAt }, reporter, ...(images === true ? { images: true as const } : {}),
     })))
     const seen = new Set<string>(), repeated = new Set<string>()
-    const native = new Set(rows.filter(row => row.delivery === 'native').map(row => row.id))
-    for (const { id, harness } of rows) {
-      if (!indexedChat(harness) && !native.has(id)) continue
-      if (seen.has(id)) repeated.add(id)
-      seen.add(id)
-    }
+    for (const { id } of rows) { if (seen.has(id)) repeated.add(id); seen.add(id) }
     return repeated.size === 0 ? rows : rows.map(row => repeated.has(row.id) ? { ...row, ambiguous: true as const } : row)
   }
 

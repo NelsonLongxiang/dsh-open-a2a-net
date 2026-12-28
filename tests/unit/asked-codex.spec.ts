@@ -56,7 +56,7 @@ describe.each([['what Codex asks', {}], ['what an older session of Codex asks', 
 
   it('that cannot be told is left out, and takes nothing else off the list', async () => {
     const { codex, row } = await session(form)
-    codex.asks('call_1', [{ title: ' ' }]); codex.asks('c'.repeat(201)); codex.asks('call_2', []); codex.asks('call_2', [{ title: 'Which?', options: [1 as never] }]); codex.calls('call_2', {}); codex.answers('call_2', '{"accepted":true}')
+    codex.asks('call_1', [{ title: ' ' }]); codex.asks('c'.repeat(201)); codex.asks(' '); codex.asks('call_2', []); codex.asks('call_2', [{ title: 'Which?', options: [1 as never] }]); codex.calls('call_2', {}); codex.answers('call_2', '{"accepted":true}')
     appendFileSync(codex.path, codex.row('response_item', { type: 'function_call', name: 'request_user_input_async', arguments: '{"questions":[{', call_id: 'call_2' })); codex.asks('call_3'); expect((await row()).waiting).toMatchObject([{ key: 'call_3' }])
     for (let n = 0; n < 20; n++) codex.asks(`more_${String(n)}`)
     expect((await row()).waiting?.map(({ key }) => key)).toEqual(Array.from({ length: 16 }, (_, n) => `more_${String(n + 4)}`))

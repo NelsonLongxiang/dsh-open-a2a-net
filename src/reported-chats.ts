@@ -28,6 +28,8 @@ export interface IndexedChatReader {
   /** Snapshot path from the latest report; delivery still rechecks log() against the current index. */
   reportedPath(home: string, id: string): string | undefined
   log(home: string, id: string): string | undefined
+  /** The folder a reported session works in. */
+  folder(id: string): string | undefined
   /** What a reported session of Codex asks its user without waiting for it. */
   asks(id: string): CodexAsks | undefined
   /** Whether a reported session asks something that its last row did not tell, or no longer asks what it told. */
@@ -240,7 +242,7 @@ export class CodexAsks {
     if (asks !== undefined) {
       const questions = questionsFrom(asks.questions.map(({ title, options }, n) => ({ id: String(n), question: title, ...(Array.isArray(options) ? { options: options.map(label => ({ label })) } : {}) })) as Parameters<typeof questionsFrom>[0])
       const what = questionLine(questions ?? [])
-      if (at !== undefined && questions !== undefined && what !== '' && asks.call.length <= KEY_MOST) this.open.set(asks.call, { matter: { what, since: at, key: asks.call, questions }, shown: false, over: new Set() })
+      if (at !== undefined && questions !== undefined && what !== '' && asks.call.trim() !== '' && asks.call.length <= KEY_MOST) this.open.set(asks.call, { matter: { what, since: at, key: asks.call, questions }, shown: false, over: new Set() })
     } else if (accepted !== undefined) {
       const one = this.open.get(accepted)
       if (one !== undefined) one.shown = true
@@ -276,7 +278,7 @@ export function indexedReader(kind: ChatKind, startedIn: (cwd: string, names: st
   const allowed = (meta: Fields, skip: string[]): boolean => !skip.length || (typeof meta.cwd === 'string' && !!meta.cwd.trim() && !startedIn(meta.cwd, skip))
   const rootOf = (home: string): string => kind === 'codex' ? join(home, '.codex') : join(home, '.pi', 'agent')
   const candidates = kind === 'codex' ? codexFiles : piFiles
-  let reported = new Map<string, Candidate & { readonly asks: CodexAsks | undefined }>(), excluded: string[] = []
+  let reported = new Map<string, Candidate & { readonly asks: CodexAsks | undefined; readonly folder: string }>(), excluded: string[] = []
   let server: PiServer | undefined
   return {
     async sessions(home, skip = [], only) {
@@ -297,7 +299,7 @@ export function indexedReader(kind: ChatKind, startedIn: (cwd: string, names: st
           if (!meta || !allowed(meta, skip)) continue
           const known = reported.get(f.id), asks = kind !== 'codex' || only !== undefined ? undefined : known?.path === f.path ? known.asks : new CodexAsks(root, f.path)
           result.push(summary(kind, f, meta, asks?.tell() ?? [], live))
-          next.set(f.id, { ...f, asks })
+          next.set(f.id, { ...f, asks, folder: nameOf(meta.cwd) })
           if (result.length >= ROWS) break
         } catch { /* one file cannot take the others off the list */ }
       }
@@ -312,6 +314,7 @@ export function indexedReader(kind: ChatKind, startedIn: (cwd: string, names: st
       const file = reported.get(id)
       if (file?.path.startsWith(rootOf(home) + sep)) return file.path
     },
+    folder: id => reported.get(id)?.folder,
     asks: id => reported.get(id)?.asks,
     news: () => [...reported.values()].some(({ asks }) => asks?.news()),
     piServer(home) {

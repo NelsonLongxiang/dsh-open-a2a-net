@@ -226,23 +226,21 @@ describe('mesh HTTP session images', () => {
 
     const reportedBodies: Array<Record<string, unknown>> = []
     const call = async (method: string, path: string, body: unknown, _ms: number, headers: Record<string, string> = {}, signal?: AbortSignal) => {
-      if (method === 'POST' && path === '/__dsh_a2a/user/sessions' && body !== undefined) {
-        const raw = Buffer.isBuffer(body) ? (headers['Content-Encoding'] === 'gzip' ? gunzipSync(body).toString('utf8') : body.toString('utf8')) : typeof body === 'string' ? body : JSON.stringify(body)
-        reportedBodies.push(JSON.parse(raw) as Record<string, unknown>)
-      }
       const res = await fetch(`${n.baseUrl}${path}`, {
         method, signal,
         headers: { 'X-DSH-Owner-Delegate': reportTok, ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}), ...headers },
         ...(body !== undefined ? { body: typeof body === 'string' || Buffer.isBuffer(body) ? body : JSON.stringify(body) } : {}),
       })
+      if (method === 'POST' && path === '/__dsh_a2a/user/sessions' && body !== undefined) {
+        const raw = Buffer.isBuffer(body) ? (headers['Content-Encoding'] === 'gzip' ? gunzipSync(body).toString('utf8') : body.toString('utf8')) : typeof body === 'string' ? body : JSON.stringify(body)
+        reportedBodies.push(JSON.parse(raw) as Record<string, unknown>)
+      }
       return await res.json()
     }
     const rep = reporter({ call, fails: (m: string) => { throw new Error(m) }, homeName: n.baseUrl, machine: MACHINE, home: HOME_ID, files, folder: cliDir, says: true })
     const onPromise = rep.on(60)
-    await new Promise(r => setTimeout(r, 150))
-
     // Real reporter advertises images: true in its report payload
-    expect(reportedBodies.some(b => b.images === true)).toBe(true)
+    await vi.waitFor(() => { expect(reportedBodies.some(b => b.images === true)).toBe(true) }, { timeout: 10_000 })
 
     // Read events via host -> note stripped, { type: 'image' } present, NO local path
     const evRes = await fetch(`${n.baseUrl}/__dsh_a2a/user/session?id=claude-code:win-1&format=events&limit=10`, { headers: { 'X-DSH-Owner-Delegate': voiceTok } })

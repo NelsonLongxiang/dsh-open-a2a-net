@@ -345,6 +345,7 @@ describe('a2a-net user report --interval --open', () => {
     expect(readLog(sb.logFile).filter(e => e.event === 'boot')).toHaveLength(0)
 
     // Without --say, speaking to a scanned window session is blocked with { code: 'window', why: 'off' }
+    expect((await host.ask({ does: { do: 'answer', session: 'claude-code:scan-win-1', key: 'k', answers: [{ id: '0', selected: ['a'] }] } })).did).toEqual({ ok: false, code: 'gone' })
     const winOff = await host.ask({ session: 'claude-code:scan-win-1', text: 'hello window', request_id: 'win-off-1' })
     expect(winOff.said).toEqual({ code: 'window', why: 'off' })
 
@@ -555,10 +556,21 @@ describe('a2a-net user report --interval --open', () => {
     const host = await createMockHost({ older: true }), sb = makeSandbox(), known = join(sb.home, '.claude', 'sessions')
     sb.writeDelegate(host.baseUrl); mkdirSync(known, { recursive: true })
     writeFileSync(join(known, '99.json'), JSON.stringify({ pid: process.pid, sessionId: 'cc-1', name: 'Release', cwd: sb.work, status: 'idle', statusUpdatedAt: Date.now() }))
-    sb.spawnReport(host.baseUrl, ['--open', sb.work])
-    const all = await waitFor(() => host.waiting('page') > 3 && host.waiting('page'))
+    sb.spawnReport(host.baseUrl, ['--open', sb.work, '--files'])
+    const all = await waitFor(() => host.waiting('page') > 6 && host.waiting('page'))
     const brought = await Promise.all(Array.from({ length: all }, () => host.ask({ session: 'claude-code:cc-1', limit: 10, chars: 500 })))
     expect(brought.map(({ page, did }) => [page?.now?.state, did])).toEqual(Array(all).fill(['idle', undefined]))
+  })
+
+  it('gives files of a session that was opened here, from the folder it was opened in', async () => {
+    const host = await createMockHost(), sb = makeSandbox(); sb.installFakeAgy(['--id', 'files-agy']); sb.writeDelegate(host.baseUrl); writeFileSync(join(sb.work, 'made.md'), '# made'); writeFileSync(join(sb.home, 'beside.md'), '# beside')
+    sb.spawnReport(host.baseUrl, ['--open', sb.work, '--files']); await waitFor(() => host.reports.length > 0)
+    const { did } = await host.ask({ does: { do: 'open', harness: 'antigravity', folder: sb.work, asksFirst: true } }); expect(did).toMatchObject({ ok: true }); const session = did.id as string; await waitFor(() => host.reports.at(-1)!.body.sessions.some(row => row.id === session && row.files === true))
+    const shown = await host.ask({ session, file: { path: 'made.md', beyond: true, look: true } }); expect(shown).toMatchObject({ beyond: false, shown: { kind: 'file', bytes: 6, absolutePath: realpathSync.native(join(sb.work, 'made.md')) } })
+    expect(await host.ask({ session, file: { path: 'made.md', beyond: true } })).toMatchObject({ file: { version: shown.shown.version }, from: 0, data: Buffer.from('# made').toString('base64') })
+    // From elsewhere, a session it did not tell of, and a version that is not there any more.
+    expect(await host.ask({ session, file: { path: '~/beside.md', at: 7, beyond: true } })).toMatchObject({ refused: { code: 'outside' } }); expect(Object.keys(await host.ask({ session: 'antigravity:none', file: { path: 'made.md', beyond: true } }))).toEqual(['ask'])
+    expect(Object.keys(await host.ask({ session, file: { path: 'made.md', beyond: true, from: 0, to: 6, version: '1-6' } }))).toEqual(['ask'])
   })
 
   it('open only allows folders inside --open roots (rejects /a/bc prefix trick and symlink escape with code folder)', async () => {
