@@ -143,6 +143,25 @@ describe('createUserClient().builder', () => {
     expect(await refused.builder.request({ builder: 'm1', scene: 's', text: 't' })).toEqual({ ok: false, status: 409, code: 'not-builder', error: 'target session is not a live team builder session' })
   })
 
+  it('preserves extra refusal fields (why, next, confirm, request_id, etc.) while keeping ok/status/code/error authoritative', async () => {
+    const windowRefused = scoped(['session.owner-voice'], vi.fn<typeof globalThis.fetch>(async () =>
+      json(409, { ok: false, code: 'window', error: 'a question stands open', why: 'dialog', confirm: 'ABCD', next: 'use session/answer', request_id: 'r-1', status: 'spoofed' })))
+    const res = await windowRefused.prompt('claude-code:one', { mode: 'steer', text: 'hi' })
+    expect(res).toEqual({
+      ok: false, status: 409, code: 'window', error: 'a question stands open',
+      why: 'dialog', confirm: 'ABCD', next: 'use session/answer', request_id: 'r-1',
+    })
+    if (!res.ok) {
+      expect(res.why).toBe('dialog')
+      expect(res.confirm).toBe('ABCD')
+      expect(res.next).toBe('use session/answer')
+      expect(res.request_id).toBe('r-1')
+    }
+    // Non-JSON refusal still yields the fallback shape without crashing
+    const plain502 = scoped(['session.list'], vi.fn<typeof globalThis.fetch>(async () => new Response('bad gateway', { status: 502 })))
+    expect(await plain502.sessions()).toEqual({ ok: false, status: 502, code: 'node-refused', error: 'the node refused the request' })
+  })
+
   it('offers no approve or apply method: carrying out a blueprint stays with the owner', () => {
     const c = scoped(['builder.read'], vi.fn<typeof globalThis.fetch>())
     expect(Object.keys(c.builder).sort()).toEqual(['answer', 'blueprint', 'builders', 'inventory', 'plan', 'request', 'review', 'thread', 'withdraw'])
