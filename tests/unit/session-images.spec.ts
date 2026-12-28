@@ -174,6 +174,12 @@ describe('session-pictures storage, window note formatting/stripping, and paste 
     const singleWithText = formatWindowWithPictures('看看这个报错', [p1])
     expect(singleWithText).toBe(`看看这个报错\n\n（随这句话来的图，请先打开看：${p1}）`)
     expect(stripWindowPictures(singleWithText)).toEqual({ text: '看看这个报错', images: 1 })
+    // Behind words that go into a console of Windows stands one more line, before the pictures'.
+    for (const [said, files] of [['看看', []], ['看看\n第二行', [`/x/pictures/${'a'.repeat(24)}-1.png`]], ['', [`/x/pictures/${'a'.repeat(24)}-1.png`]]] as const) { const all = formatWindowWithPictures(said, files, true); expect(all).toContain('（本人从网页发来）'); for (const one of [all, all.replaceAll('\n', '\r')]) expect(stripWindowPictures(one, true).text.replaceAll('\r', '\n')).toBe(said); expect(stripWindowPictures(all, true).images).toBe(files.length) }
+    // Only that one line goes, and only from words that came that way: whatever else says the same is somebody's own.
+    const line = '（本人从网页发来）'; for (const own of [line, `说明：\n${line}`, `请看这行：\n${line}\n别删`]) { expect(stripWindowPictures(own)).toEqual({ text: own, images: 0 }); expect(stripWindowPictures(formatWindowWithPictures(own, [], true), true)).toEqual({ text: own, images: 0 }) }
+    expect(stripWindowPictures(`请看这行：\n${line}\n别删`, true).text).toBe(`请看这行：\n${line}\n别删`); expect(stripWindowPictures(`${line}\n第二句\n\n（随这句话来的图，请先打开看：/x/pictures/${'a'.repeat(24)}-1.png）`)).toEqual({ text: `${line}\n第二句`, images: 1 })
+    expect(stripWindowPictures('他说（本人从网页发来）了')).toEqual({ text: '他说（本人从网页发来）了', images: 0 }); expect(formatWindowWithPictures('看看', [])).toBe('看看')
 
     const singleEmpty = formatWindowWithPictures('', [p1])
     expect(singleEmpty).toBe(`（随这句话来的图，请先打开看：${p1}）`)

@@ -1,10 +1,11 @@
 /**
  * What `a2a-net user report` tells the home host of the sessions this machine's other harnesses run, for the owner's list there. With
  * `--interval` it goes on, and does what the owner asks of those sessions from the host: it reads a page of one, (`--say`) types the
- * owner's words into its window and hands their answer to a question Claude Code asks there (`asked.mjs`), (`--send-to`) hands them to the native client on Windows, and to Codex
+ * owner's words into its window and hands their answer to a question Claude Code asks there (`asked.mjs`), (`--send-to`) types them into Claude Code's window or hands them to the native client on Windows, and to Codex
  * their answer to what it asks (`asked-codex.mjs`), (`--files`) gives a file of a session (`files.mjs`), or (`--open`) opens and controls held ACP
  * sessions inside allowed folders. This program asks the host each time; the machine opens no port.
  */
+import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { format } from 'node:util'
 import { gzipSync } from 'node:zlib'
@@ -63,6 +64,10 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
   const speaking = says || openOn || sendTo.length > 0
   const letIn = speaking ? browserGate(folder, log, openOn, sendTo) : undefined
   let routes = new Map(), works = new Map()
+  /** Nothing is typed into a console of Windows any more as soon as somebody has put this file here. */
+  const typing = () => !existsSync(join(folder, 'no-typing'))
+  /** How many of them go into a console window. */
+  const typedInto = ways => [...ways.values()].filter(way => way.console !== undefined).length
   const given = shows ? { files: true } : {}, once = get => { let got; return () => got ??= get?.() }
 
   const pause = ms => new Promise(go => {
@@ -105,12 +110,15 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
         if (sendTo.includes(harness)) {
           try {
             const { nativeRoutes } = await import('./session-delivery.mjs')
-            const found = await nativeRoutes(harness, rows, { home: files, reader, skip, current: id => !stopping && routes.has(id) })
+            const found = await nativeRoutes(harness, rows, { home: files, reader, skip, typing, current: id => !stopping && routes.has(id) })
             for (const [id, send] of found) next.set(id, send)
           } catch { except += '; delivery unavailable: ' + harness + (harness === 'codex' ? ' (set A2A_CODEX_BIN to the full path of a codex.exe that has "queue")' : '') }
         }
         // Without a way in, what Codex asks can only be answered where it runs.
-        return rows.map(row => ({ ...row, ...given, ...(next.has(row.id) ? { say: true, delivery: 'native', ways: next.get(row.id).ways } : { waiting: row.waiting?.map(({ key, questions, ...matter }) => matter) }) }))
+        return rows.map(row => {
+          const way = next.get(row.id)
+          return { ...row, ...given, ...(way === undefined ? { waiting: row.waiting?.map(({ key, questions, ...matter }) => matter) } : { say: true, ways: way.ways, ...(way.console === undefined ? { delivery: 'native' } : {}) }) }
+        })
       } catch (error) {
         except += '; not read: ' + harness + (HARNESSES[harness].indexed ? '' : ' (' + error.message + ')')
         return []
@@ -129,11 +137,11 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
     }
     works = new Map(rows.map(row => [row.id, once(row.works)]))
     const sessions = [...heldRows, ...rows.map(({ pid, ...row }) => {
-      if (row.delivery === 'native') return row
+      if (row.say === true) return row
       const asked = questions?.of(row.id) ?? []
-      return { ...row, ...(asked.length > 0 ? { waiting: [...asked, ...(row.waiting ?? [])].slice(0, 16) } : {}), ...(sendTo.includes(row.harness) ? { mute: 'off' } : voice({ ...row, pid })) }
+      return { ...row, ...(asked.length > 0 ? { waiting: [...asked, ...(row.waiting ?? [])].slice(0, 16) } : {}), ...(sendTo.includes(row.harness) ? { mute: row.why === 'dialog' || row.why === 'exited' ? row.why : row.harness === 'claude-code' ? 'window' : 'off' } : voice({ ...row, pid })) }
     })]
-    const images = says || openOn ? { images: true } : {}
+    const images = speaking ? { images: true } : {}
     const payload = acp === undefined
       ? { machine, home, sessions, ...images }
       : { machine, home, sessions, ...images, opens: acp.installed(), folders: collectFolders(openRoots, held, recentSessionFolders(files, skip), { homeDir: files }), closed: closedNow(new Set([...held, ...rows.filter(row => row.why !== 'exited')].map(row => row.id))) }
@@ -192,7 +200,7 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
   const fileOf = shows ? filesHere({ home: files, folder, of: placesOf }) : undefined
   const fetchImage = (image, from) => bytes(`${HERE}/asked?machine=${machine.id}&home=${home}&image=${image}&from=${String(from)}`, IMAGE_PIECE_BYTES, shutdown.signal)
   const terminals = terminalAsker(log, shutdown.signal)
-  const say = speaking ? sayer(files, folder, log, { letIn, says, terminals, acp: () => acp, fetchImage, native: id => routes.get(id), logOf: logFor }) : undefined
+  const say = speaking ? sayer(files, folder, log, { letIn, says, terminals, acp: () => acp, fetchImage, native: id => routes.get(id)?.console === undefined ? routes.get(id) : undefined, consoles: id => typing() ? routes.get(id)?.console : undefined, logOf: logFor }) : undefined
 
   return {
     once: report,
@@ -201,7 +209,7 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
       let line = Promise.resolve(), soon = false, soonTimer, served = false
       const logStatus = now => { if (now !== lastStatus) { log(now); lastStatus = now } }
 
-      if (says || openOn) {
+      if (says || openOn || sendTo.includes('claude-code')) {
         // What the owner sent more than a day ago is gone from here, also what an earlier start of this program had left.
         sweepPictures(folder)
         const sweep = setInterval(() => { sweepPictures(folder) }, PICTURE_SWEEP_MS)
@@ -223,7 +231,7 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
           const { out, except } = await report()
           const opens = acp === undefined ? '' : `, opens ${acp.installed().join(' and ') || 'no session: neither agy nor claude-agent-acp was found'}`
           const now = out.ok === true
-            ? `${machine.name} (${machine.id}) reports to ${homeName} every ${String(every)} s${says ? ' and types what the owner says' : ''}${shows ? ' and gives files' : ''}${sendTo.length ? ', native delivery: ' + routes.size : ''}${opens}${except}`
+            ? `${machine.name} (${machine.id}) reports to ${homeName} every ${String(every)} s${says ? ' and types what the owner says' : ''}${shows ? ' and gives files' : ''}${sendTo.length ? `, native delivery: ${String(routes.size)}${typedInto(routes) > 0 ? ` (${String(typedInto(routes))} typed into their windows)` : ''}` : ''}${opens}${except}`
             : `not reported: ${String(out.error ?? out.code)}`
           logStatus(now)
           if (!now.startsWith('not reported')) startLoops()

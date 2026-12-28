@@ -6,14 +6,14 @@
 import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
-import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { gzipSync } from 'node:zlib'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { MACHINE_LOST_MS } from '../../src/machine-reports.ts'
 import { asks } from '../asking.ts'
 import { codexAt, place, reply, THREAD, TWO } from '../codex.ts'
-import { AT_WORK, deskWith, SCREENS } from '../desk.ts'
+import { AT_WORK, CONSOLE, deskWith, SCREENS } from '../desk.ts'
 import { HAS, host } from './owner-sessions.ts'
 
 const ID = '0123456789ab', HOME = 'ba9876543210', AT = `machine=${ID}&home=${HOME}`, A = 'claude-code:a'
@@ -117,10 +117,10 @@ describe('the program itself', () => {
   /** It runs at a made-up desk and reports to a real host. */
   async function runs(...more: string[]) { return await runsAt(deskWith(), ...more) }
   async function runsAt(desk: ReturnType<typeof deskWith> & { readonly env?: Readonly<Record<string, string>> }, ...more: string[]) {
-    const b = await between(), cli = join(desk.home, 'cli'), agy = join(desk.home, '.gemini', 'antigravity-cli'), logs = join(agy, 'brain', 'two', '.system_generated', 'logs'); mkdirSync(cli)
+    const b = await between(), cli = join(desk.home, 'cli'), agy = join(desk.home, '.gemini', 'antigravity-cli'), logs = join(agy, 'brain', 'two', '.system_generated', 'logs'); mkdirSync(cli, { recursive: true })
     // Antigravity's CLI is open at that desk too.
     mkdirSync(logs, { recursive: true }); writeFileSync(join(logs, 'transcript_full.jsonl'), ''); writeFileSync(join(agy, 'presence', 'two.lock'), ''); writeFileSync(join(cli, 'owner-delegates.json'), JSON.stringify({ homes: { [b.node.baseUrl]: { token: b.reports, id: 'd-1', name: 'fixture' } } }))
-    const allow = (allowed: boolean): void => { writeFileSync(join(cli, 'browsers.json'), JSON.stringify({ [MARK]: { name: BROWSER.name, allowed, destinations: ['codex'], at: Date.now() } })) }; let printed = ''; allow(true)
+    const allow = (allowed: boolean): void => { writeFileSync(join(cli, 'browsers.json'), JSON.stringify({ [MARK]: { name: BROWSER.name, allowed, destinations: ['codex', 'claude-code', 'window'], at: Date.now() } })) }; let printed = ''; allow(true)
     const program = spawn(process.execPath, [join(process.cwd(), 'cli', 'a2a.mjs'), 'user', 'report', ...(more.includes('--interval') ? [] : ['--interval', '10']), '--home', b.node.baseUrl, ...more], { env: { PATH: desk.path, HOME: desk.home, A2A_CLI_HOME: cli, ...desk.env } }), ended = once(program, 'close')
     for (const stream of [program.stdout, program.stderr]) stream.on('data', chunk => { printed += String(chunk) })
     onTestFinished(async () => { program.kill(); await ended })
@@ -187,6 +187,35 @@ describe('the program itself', () => {
     expect((await b.call('GET', `user/session?id=${one}&format=events&limit=10`)).events.at(-1).data.content).toEqual([{ type: 'text', text: '> Which day suits?\n\nthe day after' }])
     expect(await b.say({ id: one, text: 'and on' })).toMatchObject({ status: 200, delivered: 'queued', until: 'turn' }); expect(codex.waits()).toEqual(['and on'])
     expect(JSON.stringify(b.audit()) + printed() + readFileSync(join(cli, 'said.jsonl'), 'utf8')).not.toMatch(/harbour|north|day after/i)
+  }, 60_000)
+
+  it('types into the console window that a session has on Windows: the words are its user\'s own there, and its turn can be ended', async () => {
+    const desk = deskWith({ by: 'console' }), one = `claude-code:${CONSOLE}`, soon = async (look: () => unknown): Promise<void> => { await vi.waitFor(look, { timeout: 15_000, interval: 100 }) }
+    const env = { SystemRoot: desk.windows, NODE_OPTIONS: `--import data:text/javascript,${encodeURIComponent('Object.defineProperty(process, "platform", { value: "win32" })')}` }
+    const { b, cli, printed } = await runsAt({ ...desk, env }, '--sources', 'claude-code', '--send-to', 'claude-code', '--interval', '10'), stops = b.token('session.stop'), page = async (): Promise<Array<{ data: { source?: object } }>> => (await b.call('GET', `user/session?id=${one}&format=events&limit=10`)).events
+    // It is told like one in a window of a Mac: nothing says that the words come in as another session's.
+    await soon(async () => { expect((await b.of(one))?.can, printed()).toEqual(['read', 'say', 'image', 'steer', 'stop']) }); expect(await b.of(one)).not.toHaveProperty('delivery'); expect(printed()).toContain(', native delivery: 1 (1 typed into their windows)\n')
+    expect(await b.say({ id: one })).toEqual({ status: 200, ok: true, id: one, delivered: 'steered', request_id: 'r-1' }); expect(desk.typed()).toEqual(['\u001b[200~go on\u001b[201~\n\u001b[200~with the secret list\u001b[201~\n\u001b[200~（本人从网页发来）\u001b[201~\r'])
+    // The page says beside them who spoke, so that line is left out there; what somebody typed there by hand stays as it is.
+    const byHand = 'what does this line mean?\n（本人从网页发来）'; desk.log({ type: 'user', origin: { kind: 'human' }, message: { role: 'user', content: byHand } }); await soon(async () => { expect((await page()).at(-1)!.data).toMatchObject({ content: [{ type: 'text', text: byHand }] }) })
+    expect((await page()).find(({ data }) => (data.source as { request_id?: string })?.request_id === 'r-1')!.data).toMatchObject({ source: { kind: 'user', speaker: OWNER }, content: [{ type: 'text', text: 'go on\nwith the secret list' }] })
+    desk.set({ screen: SCREENS['claude-code']('', { foot: AT_WORK['claude-code'] }) }); expect(await b.call('POST', 'user/session/stop', { id: one, request_id: 's-1' }, stops)).toEqual({ status: 200, ok: true, id: one, stopped: true, command: 'ended', request_id: 's-1' }); expect(desk.typed()).toHaveLength(2)
+    // Somebody has to press something there first: its row says so, and nothing is typed.
+    desk.session({ status: 'waiting' }); expect(await b.say({ id: one, request_id: 'r-2' })).toMatchObject({ status: 409, code: 'window', why: 'dialog' }); expect(desk.typed()).toHaveLength(2)
+    // One file ends it at once, and with it gone it goes on.
+    desk.session(); writeFileSync(join(cli, 'no-typing'), ''); expect(await b.say({ id: one, request_id: 'r-3' })).toMatchObject({ status: 409, code: 'window', why: 'off' }); expect(desk.typed()).toHaveLength(2)
+    await soon(async () => { expect(await b.of(one), printed()).toMatchObject({ can: ['read'], mute: 'window' }) }); rmSync(join(cli, 'no-typing')); await soon(async () => { expect((await b.of(one))?.can, printed()).toContain('say') }); expect(await b.say({ id: one, request_id: 'r-4' })).toMatchObject({ status: 200, delivered: 'steered' })
+    expect(printed() + readFileSync(join(cli, 'said.jsonl'), 'utf8')).not.toMatch(/secret|kkkk/)
+  }, 60_000)
+
+  it('says of a session on Windows whose window cannot be typed into which other way there is, or that there is none', async () => {
+    const desk = deskWith({ by: 'console', none: true }), one = `claude-code:${CONSOLE}`, sessions = join(desk.home, '.claude', 'sessions'), old = join(desk.home, 'cli', 'pictures', `${'a'.repeat(24)}-1.png`), inbox = { peerProtocol: 1, messagingSocketPath: `\\\\.\\pipe\\LOCAL\\cc-msg-${'c'.repeat(32)}` }
+    writeFileSync(join(sessions, `${String(process.pid)}.${'d'.repeat(64)}.key`), 'k'); desk.session(inbox); mkdirSync(join(old, '..'), { recursive: true }); writeFileSync(old, 'x'); utimesSync(old, 1, 1)
+    const env = { SystemRoot: desk.windows, NODE_OPTIONS: `--import data:text/javascript,${encodeURIComponent('Object.defineProperty(process, "platform", { value: "win32" })')}` }, { b, printed } = await runsAt({ ...desk, env }, '--sources', 'claude-code', '--say', '--send-to', 'claude-code', '--interval', '10')
+    const tells = async (what: object): Promise<void> => { await vi.waitFor(async () => { expect(await b.of(one), printed()).toMatchObject(what) }, { timeout: 15_000, interval: 100 }) }
+    // Its inbox: what comes in there is another session's, and nothing ends its turn from here.
+    await tells({ can: ['read', 'say', 'steer'], cannot: { stop: 'no-entry' }, delivery: 'native' }); expect(printed()).toMatch(/every 10 s, native delivery: 1\n/); expect(existsSync(old)).toBe(false)
+    desk.session({ ...inbox, status: 'waiting' }); await tells({ can: ['read'], state: 'stopped', why: 'dialog', mute: 'dialog' }); desk.session(); await tells({ can: ['read'], state: 'idle', mute: 'window' }); expect(await b.say({ id: one })).toMatchObject({ status: 409, code: 'window', why: 'window' })
   }, 60_000)
 
   it('ends the turn of a session with one key in its window, and tells whether it is over; at rest it touches nothing', async () => {

@@ -12,7 +12,7 @@
  * - A turn is ended with Escape, once, and only where the session's own records and its window both show that it is in one. At rest the key would do
  *   something else there.
  *
- * The windows of the Mac's Terminal and of tmux are known. Every look at one is a program run beside this one, with a limit of time.
+ * The windows of the Mac's Terminal, of tmux and of Windows are known. Every look at one is a program run beside this one, with a limit of time.
  */
 import { execFile, execFileSync, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -25,6 +25,7 @@ import { formatWindowWithPictures, savePicture, splitImageExtensions } from '../
 import { readSpeaker } from '../lib/superagent/host/owner-delegate-scope.js'
 import { waitsOf } from '../lib/session-events-page.js'
 import { HARNESSES, turnIsOver } from './report.mjs'
+import { consoleOf } from './windows-console.mjs'
 
 const pause = ms => new Promise(go => { setTimeout(go, ms) })
 /** Looks again and again whether something is so, for so long. */
@@ -87,12 +88,13 @@ export function boxOf(harness, screen) {
   // What runs beside the talk Antigravity's CLI lists between its box and one more rule.
   if (agy && rules.length > 2 && lines.slice(rules[rules.length - 2] + 1, rules[rules.length - 1]).every(line => /^ +\S/.test(line))) rules.pop()
   const [above, below] = rules.slice(-2)
-  if (below === undefined || lines[above + 1][0] !== (agy ? '>' : '❯')) return undefined
+  // In a classic window of Windows Claude Code's own sign is the plain one, too.
+  if (below === undefined || !(agy ? '>' : '❯>').includes(lines[above + 1][0])) return undefined
   if (agy) {
     // One line is all that stands at its end, unless a question, a list or a page has the keys. A line of what runs may have them, too.
     if (under.length !== 1 || /^> ●/.test(lines[above + 1])) return undefined
     // Claude Code: Enter does something else in its list of sessions; a line of its helpers is pointed at; or the window shows one of them, not the session itself.
-  } else if (under.length > 10 || under.some(line => /\benter to\b|^❯ |^ *◯ main\b/i.test(line))) return undefined
+  } else if (under.length > 10 || under.some(line => /\benter to\b|^[❯>] |^ *(◯|\( \)) main\b/i.test(line))) return undefined
   const text = lines.slice(above + 1, below).map((line, n) => n === 0 ? line.slice(1) : line).join('\n').trim()
   let first = above; while (agy && /^(▸ |  ⎿  Sending to agent)/.test(lines[first - 1])) first--
   // Grey hints are none of its owner's words. A narrow window cuts them short.
@@ -212,6 +214,21 @@ function tmuxWindow({ tty, pid }, server) {
   }
 }
 
+/** The console that a session's own process runs in on Windows, opened already (`at`). Which process that is, is looked at with each thing that is done there; `not` says right before the keys why nothing may be typed for that session any more. */
+function consoleWindow({ pid }, at, not) {
+  const type = async keys => not() ?? await at.type(keys)
+  return {
+    name: `console ${String(pid)}`, screen: async () => (await at.look()).got ?? '', enter: () => type('\r'),
+    type: async (harness, words, aside) => {
+      const { got: seen, no } = await at.look()
+      if (no !== undefined) return no
+      let keys
+      const told = typeIn(boxOf, { screen: () => seen, isIts: () => true, type: text => { keys = `${text}\r` } }, harness, words, aside)
+      return told === 'typed' ? await type(keys) : told
+    },
+  }
+}
+
 // ── Whether the session took them ──
 
 const bare = text => String(text).replace(/\s+/g, '')
@@ -248,20 +265,21 @@ export function browserGate(folder, log, opens = false, destinations = []) {
   const BROWSERS = join(folder, 'browsers.json')
   const browsers = () => { try { return JSON.parse(readFileSync(BROWSERS, 'utf8')) } catch { return {} } }
   let asked
-  return browser => {
-    const mark = browser?.mark, name = browser?.name
+  // One that was let in before words were typed into consoles is asked about anew: they are its user's own there.
+  return (browser, typed = false) => {
+    const mark = browser?.mark, name = browser?.name, needed = typed ? [...destinations, 'window'] : destinations
     // Leave room for the warning in the dialog and reject line breaks and direction overrides.
     if (typeof mark !== 'string' || !/^[0-9a-f]{64}$/.test(mark) || typeof name !== 'string' || !name.trim() || [...name].length > 80 || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(name)) return { code: 'browser' }
     const entry = browsers()[mark] ?? {}
     if (entry.allowed === true && (!opens || entry.opens === true) &&
-        destinations.every(dest => Array.isArray(entry.destinations) && entry.destinations.includes(dest))) return undefined
+        needed.every(dest => Array.isArray(entry.destinations) && entry.destinations.includes(dest))) return undefined
     if (entry.allowed === false && Date.now() - entry.at < REFUSED_MS) return { code: 'browser-refused' }
     const letters = [...createHash('sha256').update(mark).digest().subarray(0, 4)].map(byte => 'ABCDEFGHJKLMNPQRSTUVWXYZ'[byte % 24]).join('')
     asked ??= (platform() === 'win32'
-      ? import('./windows-session.mjs').then(({ confirmBrowser }) => confirmBrowser(name, letters, opens, BOX_S, destinations))
+      ? import('./windows-session.mjs').then(({ confirmBrowser }) => confirmBrowser(name, letters, opens, BOX_S, needed))
       : box(name, letters, opens)).then(pressed => {
       if (pressed === undefined) return
-      const rec = { name, allowed: pressed, ...(pressed && opens ? { opens: true } : {}), ...(pressed && destinations.length ? { destinations } : {}), at: Date.now() }
+      const rec = { name, allowed: pressed, ...(pressed && opens ? { opens: true } : {}), ...(pressed && needed.length ? { destinations: needed } : {}), at: Date.now() }
       writeFileSync(`${BROWSERS}.tmp`, `${JSON.stringify({ ...browsers(), [mark]: rec }, null, 2)}\n`, { mode: 0o600 }); renameSync(`${BROWSERS}.tmp`, BROWSERS)
       noteSaid(folder, { browser: { name, mark: mark.slice(0, 8) }, outcome: pressed ? 'let in' : 'refused', ...(opens ? { opens: true } : {}) })
     }).catch(error => { log(`the box for a new browser did not come up: ${error.message}`) }).finally(() => { asked = undefined })
@@ -275,9 +293,9 @@ export function browserGate(folder, log, opens = false, destinations = []) {
  * @param home - the home folder of the harnesses.
  * @param folder - where this client keeps what is its own: `browsers.json`, `said.jsonl`, and `pictures/`.
  * @param log - says a line to whoever looks after this program.
- * @param opts - optional `{ letIn, says, acp, fetchImage, retryMs, native, logOf, terminals }` wiring shared with `reporter.mjs`.
+ * @param opts - optional `{ letIn, says, acp, fetchImage, retryMs, native, consoles, logOf, terminals }` wiring shared with `reporter.mjs`; `consoles` gives the process `{ pid, start }` of a session whose console on Windows is typed into.
  */
-export function sayer(home, folder, log, { letIn = browserGate(folder, log), says = true, acp, fetchImage = async () => undefined, retryMs = 300, native, logOf: customLogOf, terminals = terminalAsker(log) } = {}) {
+export function sayer(home, folder, log, { letIn = browserGate(folder, log), says = true, acp, fetchImage = async () => undefined, retryMs = 300, native, consoles, logOf: customLogOf, terminals = terminalAsker(log) } = {}) {
   const SAID = join(folder, 'said.jsonl')
   const write = row => noteSaid(folder, row)
   /** What came of the sayings so far, or will have come of one that is under way: its note, and the answer to whoever asks again. One that has no outcome was cut off while it was delivered. */
@@ -343,30 +361,37 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
     return { files }
   }
 
-  /** The window of a session, to type into it: how the session stands, and how to look at both again. Or `why` nothing can be typed there. */
-  const windowOf = async session => {
+  /** The window of a session, to type into it: how the session stands, and how to look at both again. Or `why` nothing can be typed there. A console is opened by `open`. */
+  const windowOf = async (session, open) => {
     const [harness, own] = session.split(':'), program = PROGRAMS[harness], rows = () => HARNESSES[harness].sessions(home).find(row => row.id === session)
     /** How the session stands, its process and what shows its window; or why nothing can be typed there. */
     const stands = () => {
       const row = program === undefined ? undefined : rows()
       if (row === undefined) return { why: 'closed' }
       if (row.why === 'exited' || row.why === 'dialog') return { why: row.why }
+      const opened = consoles?.(session)
+      if (opened !== undefined) return opened.pid === row.pid ? { row, its: opened } : { why: 'closed' }
+      // It had a console, and has none that may be typed into any more.
+      if (!says) return { why: 'off' }
       const all = processes(), its = all.get(row.pid), by = shownBy(row.pid, all)
       return its === undefined || by === undefined ? { why: 'window' } : { row, its, by }
     }
-    let { why, row, its, by } = stands()
+    let { why, row, its, by } = stands(), at
     // Found out before anything is typed: what is begun while it gives no answer would be gone. An answer may take seconds, and much can change in them.
     if (by?.name === 'Terminal') ({ why, row, its, by } = await terminals.ask() ? stands() : { why: 'access' })
+    else if (why === undefined && by === undefined) { at = open(its); const { no } = await at.look(); ({ why, row, its, by } = no === undefined ? stands() : { why: no }) }
     if (why !== undefined) return { why }
-    const window = by.name === 'Terminal' ? terminalWindow(its) : tmuxWindow(its, by)
+    const window = at !== undefined ? consoleWindow(its, at, () => stands().why) : by.name === 'Terminal' ? terminalWindow(its) : tmuxWindow(its, by)
     if (window === undefined) return { why: 'window' }
     const log = () => HARNESSES[harness].log(home, own)
     return { harness, own, program, rows, row, window, works: row.state === 'working', look: async () => boxOf(harness, await window.screen()), length: () => lengthOf(log()), written: size => since(log(), size) }
   }
 
+  /** Does something in the window of a session, and lets go of it then. */
+  const inWindow = async (session, does) => { let at; try { return await does(await windowOf(session, its => at = consoleOf(its))) } finally { at?.close() } }
+
   /** Types words into the window of a session, and sees whether it took them. */
-  const typeInto = async (session, text, mode, begun) => {
-    const { why, harness, program, rows, row, window, works, look, length, written } = await windowOf(session)
+  const typeInto = (session, text, mode, begun) => inWindow(session, async ({ why, harness, program, rows, row, window, works, look, length, written }) => {
     if (why !== undefined) return { code: 'window', why }
     // What waits there before ours does. At rest nothing waits.
     const before = works && harness === 'antigravity' ? (await look())?.waits ?? [] : undefined
@@ -414,13 +439,12 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
     }
     if (await took(3_000)) return await has()
     // A list that had opened over the box may have taken the Enter. Otherwise it may only be slow to begin.
-    if (bare((await look())?.text ?? '').includes(bare(text).slice(-20))) await window.enter()
+    if (bare((await look())?.text ?? '').includes(bare(text).slice(-20))) await window.enter().catch(() => undefined)
     return await took(5_000) ? await has() : { code: 'window', why: 'unsent' }
-  }
+  })
 
   /** Ends the turn a session is in with Escape in its window, and sees whether it is over. What waits there its program takes up by itself then. */
-  const stopIn = async session => {
-    const { why, harness, own, program, rows, window, works, length, written } = await windowOf(session)
+  const stopIn = session => inWindow(session, async ({ why, harness, own, program, rows, window, works, length, written }) => {
     const not = why => ({ ok: false, code: 'window', why })
     if (why !== undefined) return not(why)
     if (!works) return { ok: true, stopped: false }
@@ -447,9 +471,11 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
     const resumed = waited && await until(() => told().next, 2_000), { how } = told()
     if (harness === 'antigravity' && how === undefined && !resumed) turnIsOver(own, length())
     return { ok: true, stopped: true, ...(how === 'command' ? { command: 'ended' } : {}), ...(resumed ? { resumed: true } : {}) }
-  }
+  })
+  /** Whether the windows of this machine are typed into, or this one is. */
+  const types = session => says || consoles?.(session) !== undefined
   /** Ends the turn of a session in a window. */
-  const stop = session => says ? alone(() => stopIn(session)) : Promise.resolve({ ok: false, code: 'window', why: 'off' })
+  const stop = session => types(session) ? alone(() => stopIn(session)) : Promise.resolve({ ok: false, code: 'window', why: 'off' })
 
   /**
    * Deliver one saying of the owner's, with its pictures, to a held session, a native client, or a window. While the session works `mode` says whether it is to go into the
@@ -461,10 +487,12 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
     if (text === '' && images.length === 0) return { code: 'text' }
     const held = () => acp?.()?.list().some(row => row.id === session) === true
     const nativeRoute = () => native?.(session)
+    /** Whether they go into a console of Windows: that takes its user's own alone, said by nobody for them, and from a browser that was let in for just that. */
+    const atConsole = () => !held() && consoles?.(session) !== undefined, who = readSpeaker(speaker), theirs = who?.kind === 'owner' && who.via === undefined
     /** Why they cannot go to the session as it stands now. */
-    const not = () => held() ? undefined : nativeRoute() !== undefined ? (images.length > 0 ? { code: 'no-images' } : /^[/!]/.test(text) ? { code: 'command' } : undefined) : !says ? { code: 'window', why: 'off' } : /^[/!]/.test(text) ? { code: 'command' } : undefined
+    const not = () => held() ? undefined : nativeRoute() !== undefined ? (images.length > 0 ? { code: 'no-images' } : /^[/!]/.test(text) ? { code: 'command' } : undefined) : !types(session) || (atConsole() && !theirs) ? { code: 'window', why: 'off' } : /^[/!]/.test(text) ? { code: 'command' } : undefined
     // From a browser that has not been let in no picture is brought here either.
-    const closed = not() ?? letIn(browser)
+    const closed = not() ?? letIn(browser, atConsole())
     if (closed !== undefined) return closed
     const line = {
       request_id: id, session, browser: { name: browser.name, mark: browser.mark.slice(0, 8) }, characters: [...text].length, words, speaker: readSpeaker(speaker) ?? undefined,
@@ -485,7 +513,7 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
       const { files = [], ...lost } = await bring(session, id, images)
       await before
       // The session may have gone into a window in the meantime, or come out of one.
-      const no = lost.code === undefined ? not() : lost
+      const no = lost.code === undefined ? not() ?? letIn(browser, atConsole()) : lost
       if (no !== undefined) return over(line, false, no, files)
       if (held()) {
         begin(line)
@@ -509,7 +537,7 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
         if (mine !== undefined) { if (typed) way.typed(mine, told.delivered !== undefined); else way.withdraw(mine) }
         return over({ ...line, native: true }, typed, told, files)
       }
-      const all = formatWindowWithPictures(text, files.map(({ path }) => path))
+      const all = formatWindowWithPictures(text, files.map(({ path }) => path), atConsole())
       let window, mine, way
       const { untouched, ...told } = await alone(() => {
         way = wayTo(session)
@@ -539,10 +567,12 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
   const whose = (session, place) => {
     if (ways.get(session)?.read <= place) follow(session)
     const [id, one] = [...outcomes].find(([, one]) => one.session === session && one.place === place) ?? []
-    return one && { speaker: one.speaker ?? OWNER, request_id: id }
+    return one && { speaker: one.speaker ?? OWNER, request_id: id, ...(lined(id) ? { lined: true } : {}) }
   }
+  /** Whether these words went into a console of Windows. */
+  const lined = id => outcomes.get(id)?.window?.startsWith('console ')
   /** What waits there, as its log says it, with the number of each that came from the home's page. */
-  const numbered = (session, waits) => { follow(session); return waits.map(one => ({ ...one, request_id: ways.get(session)?.numberAt(one.place) })) }
+  const numbered = (session, waits) => { follow(session); return waits.map(one => { const id = ways.get(session)?.numberAt(one.place); return { ...one, request_id: id, lined: lined(id) } }) }
   /** With each report what was said is looked for, also while nobody has the page open. A session at rest has taken up all it will. */
   const settle = rows => {
     for (const session of [...ways.keys()]) {

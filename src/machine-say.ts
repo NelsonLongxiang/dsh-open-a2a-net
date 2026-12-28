@@ -25,14 +25,14 @@ const WENT_MS = 10 * 60_000, UNTOLD_MS = 60_000
 
 /** Why nothing went into the window, as the machine says it. */
 const WHY: Readonly<Record<string, string>> = {
-  off: 'typing into windows is not switched on at that machine (a2a-net user report --say)',
-  window: 'the session runs in no window that can be typed into: the Terminal of a Mac and tmux are known',
+  off: 'typing into windows is not switched on at that machine (a2a-net user report --say, on Windows --send-to)',
+  window: 'the session runs in no window that can be typed into: the Terminal of a Mac, tmux and the console windows of Windows are known',
   exited: 'the session has ended',
   dialog: 'a question stands open in the window, which is to be answered first',
   draft: 'something half typed stands in the window, and would be sent along',
   view: 'the window shows something else than its input box',
   closed: 'the session is not in its window any more',
-  access: 'the Terminal of that machine takes no words from the program now: macOS may have a question open on its screen, or did not let the program control it',
+  access: 'the Terminal of that machine takes no words from the program now: macOS may have a question open on its screen, or did not let the program control it; on Windows its window may belong to an administrator',
   unsent: 'nothing shows that the session took the words: they may stand in its input box, or not have arrived',
 }
 /** What else a machine answers: shared refusal table (status + host-owned wording) so raw machine errors never leave the machine. */
@@ -87,7 +87,9 @@ export function browserIn(value: unknown): BrowserMark | undefined {
 type Answer = { readonly status: number; readonly response: Record<string, unknown> }
 
 type Went = 'steered' | 'queued'
-type WaitUntil = 'step' | 'turn'
+/** `click`: that window holds them back until somebody lets them in there. */
+type WaitUntil = 'step' | 'turn' | 'click'
+const WAITS: readonly unknown[] = ['step', 'turn', 'click'] satisfies WaitUntil[]
 
 /** Words with pictures on their way to a machine: which they are, how far they have come, and how many requests wait for them just now. */
 interface Flight {
@@ -181,7 +183,7 @@ export async function sayInWindow(d: WindowDeps, input: OwnerPromptInput & { rea
     const said = ((await d.ask(row.reporter, id, { text: words.text, mode: words.mode === 'queue' ? 'queue' : 'steer', request_id: requestId, browser, speaker, ...(held === undefined ? {} : { images: held.items }) }, ms).catch(() => undefined)) as { readonly said?: unknown } | undefined)?.said
     const { delivered, until, replayed, code, why, confirm, images } = (said ?? {}) as Readonly<Record<string, unknown>>
     if (delivered === 'steered' || delivered === 'queued') {
-      const wait: WaitUntil | undefined = delivered === 'queued' && (until === 'step' || until === 'turn') ? until : undefined
+      const wait: WaitUntil | undefined = delivered === 'queued' && WAITS.includes(until) ? until as WaitUntil : undefined
       d.commit({ ...line, phase: 'delivered', outcome: delivered, ...(replayed === true ? { replayed } : {}) })
       return { went: delivered, ...(wait === undefined ? {} : { until: wait }), answer: { status: 200, response: { ok: true, id, delivered, ...(wait === undefined ? {} : { until: wait }), request_id: requestId, ...(replayed === true ? { replayed } : {}) } } }
     }

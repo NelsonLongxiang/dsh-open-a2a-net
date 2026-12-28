@@ -1,5 +1,6 @@
 /**
- * Optional Windows native delivery for existing sessions (Claude Code inbox, Codex queue and its windows' shared server, Pi Web loopback API), and what ends their turns.
+ * Optional Windows native delivery for existing sessions (Claude Code's console window, or else its inbox; Codex queue and its windows' shared server; Pi Web loopback API), and
+ * what ends their turns.
  * Only the local scanner supplies targets; the host can name a reported id, never a path, process, executable, URL, or argument.
  */
 import { lstatSync, readdirSync, readFileSync } from 'node:fs'
@@ -10,6 +11,7 @@ import { chatReader } from '../lib/session-chat-log.js'
 import { askCodex } from './codex-server.mjs'
 import { HARNESSES } from './report.mjs'
 import { since, until } from './say.mjs'
+import { withConsole } from './windows-console.mjs'
 import { runLocal, windowsSession } from './windows-session.mjs'
 
 const UUID = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i
@@ -28,21 +30,33 @@ function regular(dir, file) {
   return stat
 }
 
-/** Locate and verify a running Claude Code process's local peer inbox registration on Windows. */
-function inbox(home, row) {
+/** What Claude Code itself wrote down of the process that runs this very session, when it is one a person speaks with. */
+function registered(home, row) {
   const { pid } = row, id = row.id.slice('claude-code:'.length)
   if (!Number.isSafeInteger(pid) || pid <= 0 || !UUID.test(id)) return
-  const dir = join(home, '.claude', 'sessions'), registration = join(dir, pid + '.json')
+  const registration = join(home, '.claude', 'sessions', pid + '.json')
   if (regular(home, registration).size > 128 * 1024) return
   const file = JSON.parse(readFileSync(registration, 'utf8'))
-  if (file.pid !== pid || file.sessionId !== id || file.kind !== 'interactive' || file.peerProtocol !== 1 ||
-      file.parkedJobId !== undefined || !/^\d{15,20}$/.test(file.procStart) || !/^\\\\\.\\pipe\\LOCAL\\cc-msg-[a-f0-9]{32}$/.test(file.messagingSocketPath)) return
-  const keys = readdirSync(dir).filter(n => n.startsWith(pid + '.') && /^\d+\.[a-f0-9]{64}\.key$/.test(n))
+  if (file.pid !== pid || file.sessionId !== id || file.kind !== 'interactive' || file.parkedJobId !== undefined || !/^\d{15,20}$/.test(file.procStart)) return
+  process.kill(pid, 0)
+  return { id, pid, start: file.procStart, registration, file }
+}
+/** Those that run in a terminal of their own whose window can be typed into: what is said there is their user's own. The app and the editors have no such window. */
+async function windowsOf(home, rows) {
+  const found = rows.flatMap(row => { try { const its = registered(home, row); return its?.file.entrypoint === 'cli' ? [[row.id, { pid: its.pid, start: its.start }]] : [] } catch { return [] } })
+  const open = new Set(await withConsole(found.map(([, its]) => its)))
+  return new Map(found.filter(([, its]) => open.has(its)))
+}
+
+/** Locate and verify a running Claude Code process's local peer inbox registration on Windows. */
+function inbox(home, row) {
+  const { file, ...its } = registered(home, row) ?? {}, dir = join(home, '.claude', 'sessions')
+  if (file === undefined || file.peerProtocol !== 1 || !/^\\\\\.\\pipe\\LOCAL\\cc-msg-[a-f0-9]{32}$/.test(file.messagingSocketPath)) return
+  const keys = readdirSync(dir).filter(n => n.startsWith(its.pid + '.') && /^\d+\.[a-f0-9]{64}\.key$/.test(n))
   if (keys.length !== 1) return
   const key = join(dir, keys[0])
   if (regular(home, key).size > 16 * 1024) return
-  process.kill(pid, 0)
-  return { id, pid, start: file.procStart, pipe: file.messagingSocketPath.slice('\\\\.\\pipe\\'.length), registration, key }
+  return { ...its, pipe: file.messagingSocketPath.slice('\\\\.\\pipe\\'.length), key }
 }
 
 async function toClaude(home, reader, skip, row, target, text, helpers, current) {
@@ -64,6 +78,8 @@ async function toClaude(home, reader, skip, row, target, text, helpers, current)
     if (regular(home, path).size < from) return unknown
     for (const entry of helpers.since(path, from)) {
       if (entry.sessionId !== undefined && entry.sessionId !== target.id) continue
+      // A window that does not ask before it acts holds back what comes from elsewhere until somebody lets it in there.
+      if (entry.type === 'system' && String(entry.content).startsWith('Held peer message')) return { delivered: 'queued', until: 'click' }
       if (entry.type === 'queue-operation' && entry.operation === 'enqueue' && entry.content === text) {
         return { delivered: 'queued', ...(untilQueued ? { until: untilQueued } : {}) }
       }
@@ -216,18 +232,20 @@ async function stopPi(home, reader, server, id, valid) {
 
 /**
  * Prepare the private delivery table before publishing capabilities; unavailable clients stay readable. Each way in takes words, and has what can be done with the turn
- * the session is in (`ways`) and what ends it (`stop`), where something does.
+ * the session is in (`ways`) and what ends it (`stop`), where something does. One with `console` is no such way: that is the process whose window is typed into.
  */
-export async function nativeRoutes(kind, rows, { home, reader, skip, current }) {
+export async function nativeRoutes(kind, rows, { home, reader, skip, typing = () => true, current }) {
   const routes = new Map()
   if (process.platform !== 'win32' || !rows.length) return routes
   const server = kind === 'pi-web' ? reader.piServer(home) : undefined
   if (kind === 'pi-web' && !await piEndpoint(server)) return routes
   const file = kind === 'codex' ? await codexBinary() : undefined
   if (kind === 'codex' && !file) throw new Error('no program of Codex to hand words to')
+  const windows = kind === 'claude-code' && typing() ? await windowsOf(home, rows) : undefined
   const there = kind === 'codex' ? await inServer(home, reader, file, rows.some(row => row.state === 'working')).catch(() => new Set()) : undefined
   for (const row of rows) {
     const id = row.id.slice(kind.length + 1)
+    if (windows?.has(row.id)) { routes.set(row.id, { console: windows.get(row.id), ways: HARNESSES[kind].ways }); continue }
     if (row.harness !== kind || row.id !== kind + ':' + id || !UUID.test(id) || waiting(row)) continue
     try {
       const path = kind === 'claude-code' ? reader.log(home, id) : reader.reportedPath(home, id)

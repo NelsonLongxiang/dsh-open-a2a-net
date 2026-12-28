@@ -539,6 +539,14 @@ describe('a page that another machine brings', () => {
     }
   })
 
+  it('leaves out the line behind words that went into a console of Windows, and no word of anybody\'s that says the same', () => {
+    const line = '（本人从网页发来）', speaker = { kind: 'owner', id: 'u-1', name: 'Morgan' } as const, said = (text: string): object => row('user', text, { origin: { kind: 'human' } })
+    const path = file('lined.jsonl', jsonl([said(`look at this\n${line}`), said(`look at this\n${line}`), said(line)])), reader = eventsPageOf['claude-code']!, [first] = reader(path, ALL).events.map(({ seq }) => seq)
+    const page = reader(path, { ...ALL, whose: place => place === first ? { speaker, request_id: 'r-1', lined: true } : undefined }), texts = page.events.map(({ data }) => data.content)
+    expect(texts).toEqual([[text('look at this')], [text(`look at this\n${line}`)], [text(line)]]); expect(page.events[0]!.data.source).toStrictEqual({ kind: 'user', speaker, request_id: 'r-1' })
+    expect(queuedOn([{ text: `go\n${line}`, at: 1, request_id: 'r-2', lined: true }, { text: `go\n${line}`, at: 2 }], ALL)).toStrictEqual([{ text: 'go', at: 1, request_id: 'r-2' }, { text: `go\n${line}`, at: 2 }])
+  })
+
   it('shows a picture that came with the words, and not where its program keeps it', () => {
     const claude = [row('user', [text('look'), { type: 'image', source: { type: 'base64', data: 'QUJD' } }], { origin: { kind: 'human' } }), row('user', [text('[Image: source: /kept/1.png]'), text('[Image: source: /kept/2.png]')], { isMeta: true }), row('user', '[Image: source: is what it says', { origin: { kind: 'human' } })]
     const agy = [{ step_index: 0, type: 'USER_INPUT', created_at: at, content: '<USER_REQUEST>\nlook\n</USER_REQUEST>\n<ADDITIONAL>', media: [{ mime_type: 'image/png', uri: '/kept/1.png' }] }, { step_index: 1, type: 'USER_INPUT', created_at: at, content: '<USER_REQUEST>\n\n</USER_REQUEST>', media: [{ mime_type: 'image/png', uri: '/kept/2.png' }] }]
