@@ -5,7 +5,7 @@ import { chmodSync, appendFileSync, existsSync, mkdirSync, readdirSync, readFile
 import { dirname, join } from 'node:path'
 import { gunzipSync } from 'node:zlib'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { queuedOn, waitsOf, wordSteps } from '../../src/session-events-page.ts'
+import { eventsPageOf, queuedOn, waitsOf, wordSteps } from '../../src/session-events-page.ts'
 import { AT_WORK, BEGAN, CONSOLE, deskWith, SCREENS, SENDING, type Desk } from '../desk.ts'
 
 // This desk supplies a fake osascript. Never open the host's real Windows confirmation dialog.
@@ -437,8 +437,9 @@ describe('a console window of Windows', () => {
   ])('has nothing typed into it where %s', async (_where, first, why) => { const d = await console(first); hurry(); expect(await d.say('go on')).toEqual(not(why)); expect(d.typed()).toEqual([]) })
   it('nor where another process runs the session than the one that was found, or none was', async () => {
     const other = await console({}, () => ({ ...own, pid: 1 })); expect(await other.say('go on')).toEqual(not('closed')); expect(other.helpers()).toEqual([])
-    // Or another one by the time its console is open.
+    // Or another one by the time its console is open (even if the session file already points to the new process or start time).
     const late = await console({}, () => late.helpers().length === 0 ? own : { ...own, pid: 1 }); expect(await late.say('go on')).toEqual(not('closed')); expect(late.helpers()).toHaveLength(1); expect(late.typed()).toEqual([])
+    const moved = await console({}, () => moved.helpers().length === 0 ? own : { ...own, start: '133500000000000001' }); expect(await moved.say('go on')).toEqual(not('closed')); expect(moved.helpers()).toHaveLength(1); expect(moved.typed()).toEqual([])
     const none = await console({}, () => undefined); expect(await none.say('go on')).toEqual(not('off')); expect(await none.stop()).toEqual({ ok: false, ...not('off') }); expect(none.helpers()).toEqual([])
   })
   it('nor when that changes while it is being looked at, up to the moment before the keys; its console is let go of whatever happens', async () => {
@@ -456,9 +457,32 @@ describe('a console window of Windows', () => {
     const two = await console({}, () => two.typed().length > 0 ? undefined : own); const both = await Promise.all([two.say('one'), two.say('two')]); expect(both).toEqual([{ delivered: 'steered' }, not('off')]); expect(two.typed()).toHaveLength(1)
   }, 20_000)
   it('a key that fails is no end of it: whether the words were taken is looked for, and what came of them is noted', async () => {
-    const d = await console({ takes: 'box' }), saying = d.say('go on'); await vi.waitFor(() => { expect(d.typed()).toHaveLength(1) }, 5_000); d.set({ breaks: 'before' }); hurry(); expect(await saying).toEqual(not('unsent')); expect(d.typed()).toHaveLength(1); expect(d.notes().at(-1)).toMatchObject({ typed: true, code: 'window', why: 'unsent' })
+    const d = await console({ takes: 'box' }), saying = d.say('go on'); await vi.waitFor(() => { expect(d.typed()).toHaveLength(1) }, 5_000)
+    // Keep the typed words in the box so the follow-up Enter actually runs and throws when the helper exits.
+    d.set({ breaks: 'before', screen: SCREENS['claude-code']('go on\n（本人从网页发来）') }); hurry(); expect(await saying).toEqual(not('unsent')); expect(d.typed()).toHaveLength(1); expect(d.notes().at(-1)).toMatchObject({ typed: true, code: 'window', why: 'unsent' })
     // Where it cannot be read at all no turn is ended either, and nothing is noted as typed.
     const shut = await console({ allowed: false }); shut.session({ status: 'busy' }); expect(await shut.stop()).toEqual({ ok: false, ...not('access') }); expect(await shut.say('go on')).toEqual(not('access')); expect(shut.notes().some(note => note.typed === true)).toBe(false)
+  }, 20_000)
+  it('strips the trailing line even while the saying is still waiting for confirmation, and leaves Mac window text untouched', async () => {
+    // 1. In-flight Windows console message: page read before say() resolves already has speaker, request_id, and strips the trailing line.
+    const d = await console({ takes: 'box' }), saying = d.say('still typing')
+    await vi.waitFor(() => { expect(d.typed()).toHaveLength(1) }, 5_000)
+    d.log(byHand('still typing\n（本人从网页发来）'))
+    const inFlight = eventsPageOf['claude-code']!(d.record, { limit: 10, chars: 200, whose: place => d.whose(place) as never })
+    expect(inFlight.events.at(-1)?.data).toMatchObject({
+      source: { kind: 'user', speaker: MORGAN, request_id: 'r-1' },
+      content: [{ type: 'text', text: 'still typing' }],
+    })
+    expect(await saying).toEqual({ delivered: 'steered' })
+
+    // 3. Mac window (not a Windows console): owner's own trailing line stays intact word for word.
+    const mac = await at(), ownLine = '说明：\n（本人从网页发来）'
+    expect(await mac.say(ownLine)).toEqual({ delivered: 'steered' })
+    const macPage = eventsPageOf['claude-code']!(mac.record, { limit: 10, chars: 200, whose: place => mac.whose(place) as never })
+    expect(macPage.events.at(-1)?.data).toMatchObject({
+      source: { kind: 'user', request_id: 'r-1' },
+      content: [{ type: 'text', text: ownLine }],
+    })
   }, 20_000)
   it('what may have been typed although the program that types gave no answer is looked for all the same', async () => {
     const d = await console({ breaks: 'after' }); expect(await d.say('go on')).toEqual({ delivered: 'steered' }); expect(d.typed()).toHaveLength(1); expect(d.logged.join()).not.toContain('go on')

@@ -243,8 +243,8 @@ describe('mesh HTTP session images', () => {
     await vi.waitFor(() => { expect(reportedBodies.some(b => b.images === true)).toBe(true) }, { timeout: 10_000 })
 
     // Read events via host -> note stripped, { type: 'image' } present, NO local path
-    const evRes = await fetch(`${n.baseUrl}/__dsh_a2a/user/session?id=claude-code:win-1&format=events&limit=10`, { headers: { 'X-DSH-Owner-Delegate': voiceTok } })
-    expect(evRes.status).toBe(200)
+    // The first report is in a moment before the program listens for what is asked: until then the host answers 404 not-readable.
+    const evRes = await vi.waitFor(async () => { const res = await fetch(`${n.baseUrl}/__dsh_a2a/user/session?id=claude-code:win-1&format=events&limit=10`, { headers: { 'X-DSH-Owner-Delegate': voiceTok } }); expect(res.status).toBe(200); return res }, { timeout: 10_000 })
     const evJson = await evRes.json() as { events: Array<{ data: { content: unknown[] } }> }
     expect(evJson.events).toHaveLength(1)
     expect(evJson.events[0]!.data.content).toEqual([{ type: 'text', text: '请看这张截图' }, { type: 'image' }])

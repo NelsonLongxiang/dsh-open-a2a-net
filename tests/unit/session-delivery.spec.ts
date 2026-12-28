@@ -82,7 +82,7 @@ describe('Claude Code', () => {
 
   it('gets nothing when it is another process by now, has another inbox, asks something, or is gone', async () => {
     const { rows, says, way } = window(), send = (await way())!, [row] = rows, closed = { code: 'window', why: 'closed', untouched: true }
-    for (const more of [{ procStart: '133500000000000001' }, { messagingSocketPath: `\\\\.\\pipe\\LOCAL\\cc-msg-${'c'.repeat(32)}` }]) { says(more); expect(await send('go on')).toEqual(closed) }
+    for (const more of [{ procStart: '133500000000000001' }, { messagingSocketPath: `\\\\.\\pipe\\LOCAL\\cc-msg-${'c'.repeat(32)}` }, { sessionId: OTHER }, { kind: 'bg' }]) { says(more); expect(await send('go on'), JSON.stringify(more)).toEqual(closed) }
     says(); rows[0] = { ...row, why: 'dialog' }; expect(await send('go on')).toEqual({ ...closed, why: 'dialog' })
     rows.length = 0; expect(await send('go on')).toEqual(closed)
     expect(helper.windowsSession).not.toHaveBeenCalled()
