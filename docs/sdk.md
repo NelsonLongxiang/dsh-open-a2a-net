@@ -59,7 +59,7 @@ taskKind('roster-ab12cd34-1770000000000') // { kind: 'roster', host: 'ab12cd34' 
 
 市场侧先用 `checkUserScopeEcho(requested, started.scope)` 核验配对开始应答，只有数组按原样回显才领取委托。领取后用 `acceptScopedUserDelegate(requested, collected)` 核验最终回显，再将返回的 `delegate` 交给 `createUserClient({ baseUrl, delegate, onBehalfOf })`。不带范围的原有委托仍可通过 `createUserClient({ baseUrl, controlKey, delegate })` 使用。
 
-客户端提供会话列表、分页读取、插话、排队、停止和团队决卡。返回结构化错误，写操作不重试，会话正文不缓存。凭据由调用方持有。节点拒绝范围外动作，调用方的人员授权须在市场服务端判定。
+客户端提供会话列表、分页读取、插话、排队、停止和团队决卡。返回结构化错误（`UserFailure`：除 `ok: false`、`status`、`code`、`error` 外，运行时原样保留节点拒绝答复里的附加字段，类型上声明可能出现的 `why`、`next`、`confirm`、`request_id`、`images`、`sent`、`total`、`command`、`takes`、`limit`、`id`、`state`），写操作不重试，会话正文不缓存。凭据由调用方持有。节点拒绝范围外动作，调用方的人员授权须在市场服务端判定。
 
 ### 团队顾问方法（#903，`client.builder`）
 

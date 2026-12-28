@@ -151,11 +151,16 @@ describe('the program itself', () => {
     // It does not wait for its next report with it.
     const { b, desk, cli, row, program, printed } = await runs('--say', '--interval', '60'); await row('say'); const one = 'claude-code:one', due = { what: 'the shelf has come', since: 1_760_000_000_000 }
     mkdirSync(join(desk.home, '.a2a', 'waiting')); writeFileSync(join(desk.home, '.a2a', 'waiting', 'claude-code-one.json'), JSON.stringify([due])); const asked = asks(desk); onTestFinished(asked.end)
-    let matter!: Record<string, any>; await vi.waitFor(async () => { matter = (await b.of(one)).waiting?.[0]; expect(matter?.questions, printed()).toHaveLength(2) }, { timeout: 15_000, interval: 100 }); expect(await b.of(one)).toMatchObject({ state: 'stopped', why: 'dialog', waiting: [{ what: 'Which first? / Which colours?' }, due] })
+    let matter!: Record<string, any>; await vi.waitFor(async () => { matter = (await b.of(one)).waiting?.[0]; expect(matter?.questions, printed()).toHaveLength(2) }, { timeout: 15_000, interval: 100 })
+    // While the dialog stands open: row carries mute: 'dialog', omits say/image/steer/queue/stop from can, and still lets session/answer respond.
+    expect(await b.of(one)).toMatchObject({ state: 'stopped', why: 'dialog', mute: 'dialog', can: ['read'], cannot: { steer: 'dialog', stop: 'dialog' }, waiting: [{ what: 'Which first? / Which colours?', key: matter.key }, due] })
     const answer = (more: object = {}): Promise<Record<string, any>> => b.call('POST', 'user/session/answer', { id: one, key: matter.key, answers: [{ id: '0', selected: ['the shelf'] }, { id: '1', selected: ['red', 'blue'] }], speaker: OWNER, request_id: 'q-1', browser: BROWSER, ...more }, b.voice)
     expect(await answer({ request_id: 'q-0', browser: { ...BROWSER, id: 'z'.repeat(40) } })).toMatchObject({ status: 409, code: 'browser-asks', confirm: expect.stringMatching(/^[A-Z]{4}$/) })
     expect(await answer()).toEqual({ status: 200, ok: true, id: one, key: matter.key, taken: true, speaker: OWNER, request_id: 'q-1' }); expect(JSON.parse((await asked.over).out).hookSpecificOutput.decision.updatedInput.answers).toEqual({ 'Which first?': 'the shelf', 'Which colours?': 'red, blue' })
-    expect(await answer()).toMatchObject({ status: 200, taken: true, replayed: true }); await vi.waitFor(async () => { expect((await b.of(one)).waiting).toEqual([due]) }, { timeout: 15_000, interval: 100 }); expect(await answer({ request_id: 'q-2' })).toMatchObject({ status: 409, code: 'gone' })
+    expect(await answer()).toMatchObject({ status: 200, taken: true, replayed: true }); await vi.waitFor(async () => { expect((await b.of(one)).waiting).toEqual([due]) }, { timeout: 15_000, interval: 100 })
+    // Once the dialog closes, the next report clears mute and restores say/image/steer/stop.
+    const restored = await b.of(one); expect(restored.mute).toBeUndefined(); expect(restored.can).toEqual(['read', 'say', 'image', 'steer', 'stop'])
+    expect(await answer({ request_id: 'q-2' })).toMatchObject({ status: 409, code: 'gone' })
     expect(desk.typed()).toEqual([]); expect(readFileSync(join(cli, 'said.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line) as object).at(-1)).toEqual({ at: expect.any(String), request_id: 'q-1', browser: { name: BROWSER.name, mark: MARK.slice(0, 8) }, do: 'answer', session: one, ok: true })
     expect(JSON.stringify(b.audit()) + printed() + readFileSync(join(cli, 'said.jsonl'), 'utf8')).not.toMatch(/shelf|colours|zzzz/)
     // Ended while a question is open, it leaves that to the window.

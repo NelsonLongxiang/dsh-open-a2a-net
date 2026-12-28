@@ -117,7 +117,9 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
         // Without a way in, what Codex asks can only be answered where it runs.
         return rows.map(row => {
           const way = next.get(row.id)
-          return { ...row, ...given, ...(way === undefined ? { waiting: row.waiting?.map(({ key, questions, ...matter }) => matter) } : { say: true, ways: way.ways, ...(way.console === undefined ? { delivery: 'native' } : {}) }) }
+          if (way === undefined) return { ...row, ...given, waiting: row.waiting?.map(({ key, questions, ...matter }) => matter) }
+          if (way.console !== undefined && row.why === 'dialog') return { ...row, ...given, mute: 'dialog' }
+          return { ...row, ...given, say: true, ways: way.ways, ...(way.console === undefined ? { delivery: 'native' } : {}) }
         })
       } catch (error) {
         except += '; not read: ' + harness + (HARNESSES[harness].indexed ? '' : ' (' + error.message + ')')
@@ -133,7 +135,10 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
     const voice = ({ harness, why, pid }) => {
       if (why === 'exited' || !says) return { mute: why === 'exited' ? why : 'off' }
       const by = shownBy(pid, all ??= windowProcesses())
-      return by === undefined ? { mute: 'window' } : by.name === 'Terminal' && !terminals.answers() ? { mute: 'access' } : { say: true, ways: HARNESSES[harness].ways }
+      if (by === undefined) return { mute: 'window' }
+      if (by.name === 'Terminal' && !terminals.answers()) return { mute: 'access' }
+      if (why === 'dialog') return { mute: 'dialog' }
+      return { say: true, ways: HARNESSES[harness].ways }
     }
     works = new Map(rows.map(row => [row.id, once(row.works)]))
     const sessions = [...heldRows, ...rows.map(({ pid, ...row }) => {

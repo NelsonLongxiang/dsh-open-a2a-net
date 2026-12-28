@@ -5,7 +5,24 @@ import type { Machine } from '../machine.ts'
 import type { TranscriptPage } from '../session-transcript.ts'
 
 export type { OnBehalfOf, OwnerAction, StateQuery }
-export interface UserFailure { readonly ok: false; readonly status: number; readonly code: string; readonly error: string }
+export interface UserFailure {
+  readonly ok: false
+  readonly status: number
+  readonly code: string
+  readonly error: string
+  readonly why?: string
+  readonly next?: string
+  readonly confirm?: string
+  readonly request_id?: string
+  readonly images?: readonly string[]
+  readonly sent?: number
+  readonly total?: number
+  readonly command?: string
+  readonly takes?: number
+  readonly limit?: number
+  readonly id?: string
+  readonly state?: string
+}
 export type UserResult<T> = ({ readonly ok: true } & T) | UserFailure
 const verified = Symbol('verified user delegate')
 export interface ScopedUserDelegate {
@@ -84,7 +101,9 @@ export function createUserClient(options: UserClientOptions) {
       let fields: Plain | undefined
       try { fields = object(await reply.json()) } catch { /* The control gate may return a non-JSON refusal. */ }
       if (!reply.ok || fields?.ok === false) {
-        return fail(reply.status, typeof fields?.code === 'string' ? fields.code : 'node-refused', typeof fields?.error === 'string' ? fields.error : 'the node refused the request')
+        const code = typeof fields?.code === 'string' ? fields.code : 'node-refused'
+        const error = typeof fields?.error === 'string' ? fields.error : 'the node refused the request'
+        return { ...(fields ?? {}), ...fail(reply.status, code, error) }
       }
       if (fields === undefined) return fail(reply.status, 'node-response', 'the node returned an invalid user response')
       return { ...fields, ok: true } as UserResult<T>
