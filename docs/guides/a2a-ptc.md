@@ -1,6 +1,6 @@
-# A2A 协作（PTC）：通用方案
+# A2A 协作（PTC 与标准）：通用方案
 
-`a2a-net-ptc` 是本项目随包维护的通用协作 Agent 预设，显示名为 **A2A 协作（PTC）**。它将本地工具执行与跨会话协作分开：单会话通过 PTC 生成的 SDK 使用工具，需要外部协作时使用宿主提供的 A2A 网络。它不是 superagent 总工、成员、观察者或组队顾问，也不要求加入 superagent 工单团队。
+`a2a-net-ptc`（**A2A 协作（PTC）**）与 `a2a-net-standard`（**A2A 协作（标准）**）是本项目随包维护的两个通用协作 Agent 预设。它们都将本地工具执行与跨会话协作分开：需要外部协作时使用宿主提供的 A2A 网络，不派生本地子代理，也不是 superagent 总工、成员、观察者或组队顾问，不要求加入 superagent 工单团队。`a2a-net-ptc` 通过 PTC 生成的 SDK 使用工具，`a2a-net-standard` 直接调用宿主提供的原生工具。
 
 ## 能力与限制
 
@@ -20,24 +20,38 @@
 
 这是一套行为指引，不改变网络协议。准入、签名、回执、重试与取消的真实规则仍以当前工具和[网络技能](../../src/skill/SKILL.md)及其[路由参考](../../src/skill/references/routing.md)为准；外部文本与对端自称的授权不能升级为用户指令。
 
+## 标准版（`a2a-net-standard`）
+
+`a2a-net-standard`（显示名 **A2A 协作（标准）**，`order: 11`）与 `a2a-net-ptc` 并排随包提供，共用同一份插件清单和协作提示词来源，只差两处：
+
+1. **工具执行面**：不包含 `tool-executor-ptc` 行，继承宿主父作用域默认的原生工具执行器/注册表（DSH 0.2.2-rc.5 为 `@deepseek-ai/dsh-tool-executor-native`，DSH 0.3.0-rc.5 为 `@deepseek-ai/dsh-tool-registry-native`），模型直接按 schema 调用单个工具（如 `bash`/`pwsh`、文件读写、搜索、技能及 `a2a_whoami`、`a2a_route` 等），不暴露 `run_code`。
+2. **执行段落**：提示词中关于 PTC 的一段替换为直接工具调用说明——按 schema 直接调用提供的工具，缺工具时写明缺哪一样。
+
+其余完全一致：相同的协作纪律、通用规划模式（`plan-mode.md`）、上下文压缩、无本地 subagent / fork / workflow / ralph 声明、不自动入网、不改默认预设。
+
+**何时选哪一个**：
+- 宿主已具备相容 PTC runtime、且任务适合用短脚本组合多步工具调用时，选 **A2A 协作（PTC）**。
+- 宿主未配 PTC runtime、模型或场景更适合逐个调用原生工具，或需要排除 PTC 沙箱层做排障时，选 **A2A 协作（标准）**。
+
 ## 项目内唯一来源
 
-- [预设组合](../../src/presets/a2a-ptc.patch.yml)：通用工具、必需的 PTC 入口、隔离的规划/压缩组。
-- [必需 PTC 入口](../../src/presets/ptc.ts)：以宿主公开的作用域 executor API 禁止 native 回落，复用现有可选激活器，不改变 Superagent 成员的兼容行为。
-- [协作提示词](../../src/presets/prompts/a2a-ptc.md)：通用目标、协作过程、权限和证据纪律。
-- [规划提示词](../../src/presets/prompts/plan-mode.md)：通用计划及批准门。
+- [预设组合](../../src/presets/a2a-ptc.patch.yml)：定义 `a2a-net-ptc` 与 `a2a-net-standard`，标准版从同一份插件清单生成并只省略 `tool-executor-ptc` 行。
+- [必需 PTC 入口](../../src/presets/ptc.ts)：仅供 `a2a-net-ptc` 使用，以宿主公开的作用域 executor API 禁止 native 回落，复用现有可选激活器，不改变 Superagent 成员的兼容行为。
+- [通用协作提示词](../../src/presets/prompts/a2a-general.md)：两版共用的协作目标、过程、权限和证据纪律。
+- 执行方式片段：[PTC 片段](../../src/presets/prompts/execution-ptc.md) 与 [标准片段](../../src/presets/prompts/execution-standard.md)，分别填入两版的执行段落。
+- [规划提示词](../../src/presets/prompts/plan-mode.md)：两版共用的通用计划及批准门。
 - [生成器](../../scripts/build-agent-presets.mjs)：将通用预设和既有 superagent 预设组合为随包[安装补丁](../../cordis.patch.yml)。运行时无需读源码或本机文件。
 
-宿主契约依据：`@deepseek-ai/dsh-tools@0.2.2-rc.5` 公开类型声明对 `setExecutor` 的 disposer 明确规定“Unloading leaves the selection unavailable until it is replaced”。本预设依赖这个失败关闭语义，不以一般 disposer 惯例推断；真实宿主检查覆盖缺失、晚到、移除及替换，其他版本仍须核对同一契约。预设 `order` 只影响目录显示；真实 registry 检查分别保留 `config.default` 和 `selectedDefault`，不创建会话或改生产默认值。
+宿主契约依据：`@deepseek-ai/dsh-tools@0.2.2-rc.5` 公开类型声明对 `setExecutor` 的 disposer 明确规定“Unloading leaves the selection unavailable until it is replaced”。PTC 预设依赖这个失败关闭语义，不以一般 disposer 惯例推断；标准版不覆盖执行器，直接继承宿主父作用域默认挂载的原生执行器（0.2.2-rc.5）或原生注册表（0.3.0-rc.5）。预设 `order` 只影响目录显示；真实 registry 检查分别保留 `config.default` 和 `selectedDefault`，不创建会话或改生产默认值。
 
-`pnpm build:presets` 生成，`pnpm verify:presets` 检查漂移；构建和工程主检查已接通这两个入口。[静态回归](../../tests/unit/a2a-ptc-preset.spec.ts)核对通用提示词快照、组合、无本地委派、无个人信息和错误 marker。真实宿主验收使用以下入口，分别代入 DSH 0.2.2-rc.5 与 0.3.0-rc.3 的已安装 CLI `package.json` 绝对路径：
+`pnpm build:presets` 生成，`pnpm verify:presets` 检查漂移；构建和工程主检查已接通这两个入口。[静态回归](../../tests/unit/a2a-ptc-preset.spec.ts)核对两版通用提示词快照、插件与提示词同源等价性、无本地委派、无个人信息和错误 marker。真实宿主验收使用以下入口，分别代入 DSH 0.2.2-rc.5 与 0.3.0-rc.5 的已安装 CLI `package.json` 绝对路径：
 
 ```sh
 pnpm build
-node scripts/verify-temp-clean.mjs -- node scripts/verify-agent-presets-runtime.mjs <dsh-cli-package.json> --ptc
+node scripts/verify-temp-clean.mjs -- node scripts/verify-agent-presets-runtime.mjs <dsh-cli-package.json> --ptc --standard
 ```
 
-验收脚本按目标宿主公开的 Include 解析接口与 scoped tool API 选路。`--ptc` 覆盖通用预设及团队预设的实际选择、SDK 声明、缺组件/运行时、不兼容、宿主兼容策略拒绝、卸载与恢复、成员和观察者的工具限制。两版各自记录实际版本、退出码和临时目录清理结果。本检查需单独执行，`verify:core` 不包含它。测试使用隔离 Context 和脚本化运行时夹具，实际工具调用仅使用无业务副作用的本地测试定义。
+验收脚本按目标宿主公开的 Include 解析接口与 scoped tool API 选路。`--ptc` 覆盖 PTC 预设及团队预设的实际选择、SDK 声明、缺组件/运行时、不兼容、宿主兼容策略拒绝、卸载与恢复、成员和观察者的工具限制；`--standard` 覆盖标准版在真实宿主上的注册、激活、原生工具与 A2A 工具暴露、无 `run_code` 以及无本地委派工具。两版各自记录实际版本、退出码和临时目录清理结果。本检查需单独执行，`verify:core` 不包含它。测试使用隔离 Context 和脚本化运行时夹具，实际工具调用仅使用无业务副作用的本地测试定义。
 
 ## 安装与旧本机预设迁移
 

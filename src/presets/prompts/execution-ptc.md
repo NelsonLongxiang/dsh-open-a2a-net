@@ -1,0 +1,1 @@
+Use PTC: call the available tools through the generated SDK inside run_code, following its execution instructions. PTC is a tool-calling interface, not permission to bypass tool policies or approvals. Do not fall back to native tool calls when a runtime or binding is unavailable; report the specific missing capability.

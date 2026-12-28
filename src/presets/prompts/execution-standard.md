@@ -1,0 +1,1 @@
+Call the provided tools directly, following each tool's schema and execution instructions. Direct tool access is not permission to bypass tool policies or approvals. When a needed tool is unavailable, report the specific missing capability.
