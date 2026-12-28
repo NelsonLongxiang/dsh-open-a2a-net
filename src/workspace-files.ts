@@ -1,21 +1,23 @@
 /**
  * The files of a session's working folder, for its owner to look at: nothing is written, and nothing outside the folder is told.
  * A path may stand as the session wrote it: from its folder on, whole, or from the home folder on (`~/…`). No link is followed.
+ * A file the session itself handed over may lie anywhere, for whoever the owner allowed that.
  * @module @nelsonlongxiang/dsh-open-a2a-net/workspace-files
  */
 import { closeSync, constants, createReadStream, fstatSync, lstatSync, openSync, realpathSync, type Stats } from 'node:fs'
 import { lstat, readdir } from 'node:fs/promises'
 import type { ServerResponse } from 'node:http'
 import { homedir } from 'node:os'
-import { basename, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { basename, dirname, extname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path'
 import { pipeline } from 'node:stream'
+import type { PageEvent } from './session-events-page.ts'
 
 /** How many names of a folder are listed, and how many bytes of a file go out at a time. */
 const NAMES_MOST = 500
 export const BYTES_MOST = 64 * 1024 * 1024
 
 export class FileRefusal extends Error {
-  constructor(readonly status: number, readonly code: 'path' | 'no-folder' | 'not-found' | 'outside' | 'sealed' | 'not-a-file', message: string) { super(message) }
+  constructor(readonly status: number, readonly code: string, message: string, readonly more: object = {}) { super(message) }
 }
 
 const SEALED_FOLDERS: ReadonlySet<string> = new Set(['.git', '.ssh', '.aws', '.gnupg', '.docker', '.kube'])
@@ -49,15 +51,17 @@ const look = (path: string): Stats | undefined => { try { return lstatSync(path)
 /** The way from a folder to what lies in it; undefined to anything else. */
 const below = (folder: string, path: string): string | undefined => { const way = relative(folder, path); return way === '..' || way.startsWith(`..${sep}`) || isAbsolute(way) ? undefined : way }
 
-/** For the cases: another home folder and another system than those here. */
-export interface Here { readonly home?: string; readonly platform?: string }
-/** What a path leads to in a session's folder: where it really is, and its way from the folder on with `/` between the names. */
-function find(folder: string, path: string, { home = homedir(), platform = process.platform }: Here = {}): { readonly root: string; readonly real: string; readonly way: string; readonly stat: Stats } {
+/** `anywhere`: a file the session handed over, wherever it lies. The others are for the cases: another home folder and another system than those here. */
+export interface Here { readonly anywhere?: boolean; readonly home?: string; readonly platform?: string }
+interface Found { readonly root: string; readonly real: string; readonly way: string; readonly stat: Stats; readonly closed: boolean }
+/** What a path leads to in a session's folder: where it really is, its way from the folder on with `/` between the names, and whether it is not to be read. */
+function find(folder: string, path: string, { anywhere = false, home = homedir(), platform = process.platform }: Here = {}): Found {
   // Windows has more than one file under a name: what stands behind a colon.
   if (/[\x00-\x1f\x7f]/.test(path) || (platform === 'win32' && path.replace(/^[a-z]:/i, '').includes(':'))) throw new FileRefusal(400, 'path', 'this is no path of a file')
+  const whole = /^~(?:$|[\\/])/.test(path) ? join(home, path.slice(1)) : path
+  if (anywhere && (folder !== '' || isAbsolute(whole))) return findAnywhere(resolve(folder, whole), path)
   let root: string
   try { root = realpathSync.native(folder) } catch { throw new FileRefusal(404, 'no-folder', 'the folder of the session is not there') }
-  const whole = /^~(?:$|[\\/])/.test(path) ? join(home, path.slice(1)) : path
   // The folder itself may lie behind a link: a whole path of the session's begins with it as the session knows it.
   const way = isAbsolute(whole) ? below(folder, whole) ?? below(root, whole) : below(root, resolve(root, whole))
   if (way === undefined) throw new FileRefusal(403, 'outside', 'this is not in the folder of the session')
@@ -70,15 +74,47 @@ function find(folder: string, path: string, { home = homedir(), platform = proce
   // Its names as they are on the disk, however they were written.
   const real = realpathSync.native(at), named = below(root, real)
   if (named === undefined) throw new FileRefusal(403, 'outside', 'this is not in the folder of the session')
-  return { root, real, way: named.split(sep).join('/'), stat }
+  const said = named.split(sep).join('/')
+  return { root, real, way: said, stat, closed: sealed(said, root) }
+}
+/** The same of a file that lies anywhere: links are followed to where it really is, and all names from the top of the disk on count, not only those in a folder of the session's. */
+function findAnywhere(whole: string, path: string): Found {
+  // To look at the file of another machine this one would sign in there.
+  if (/^[\\/]{2}/.test(path)) throw new FileRefusal(403, 'outside', 'the files of another machine are not opened from here')
+  let real: string
+  try { real = realpathSync.native(whole) } catch { throw new FileRefusal(404, 'not-found', 'there is no such file') }
+  const stat = look(real), { root: top } = parse(real)
+  if (stat?.isFile() !== true) throw new FileRefusal(409, 'not-a-file', 'outside its folder a session hands over files only')
+  return { root: dirname(real), real, way: basename(real), stat, closed: sealed(relative(top, real).split(sep).join('/'), top) }
+}
+
+/** Which state of a file it is: another as soon as it was written again. For whoever reads it in pieces, or asks for what is known of it and for its bytes one after the other. */
+const versionOf = ({ mtimeMs, size }: Pick<Stats, 'mtimeMs' | 'size'>): string => `${String(mtimeMs)}-${String(size)}`
+/** The pages write every path with this one slash. */
+const slashed = (path: string): string => path.replace(/[\\/]+/g, '/')
+/** Whether words name a file by this path, whole and not as a part of a longer one. A link may have some signs of it as `%20`. */
+export function namesPath(text: string, path: string): boolean {
+  const sought = slashed(path), words = slashed(text).replace(/file:\/(?=[a-z]:)/gi, ' ')
+  const read = slashed(words.replace(/(?:%[0-9a-f]{2})+/gi, signs => { try { return decodeURIComponent(signs) } catch { return signs } }))
+  return sought !== '' && [words, read].some(said => {
+    for (let at = said.indexOf(sought); at >= 0; at = said.indexOf(sought, at + 1)) {
+      if (!/[\w.~%/-]/.test(said.charAt(at - 1)) && !/^(?:[\w~%/-]|\.\w)/.test(said.slice(at + sought.length, at + sought.length + 2))) return true
+    }
+    return false
+  })
+}
+/** Whether a session handed a file over in this event of its log: by naming it in an answer, or as DSH's `present` does it. What it thought or gave to a tool does not count. */
+export function handsOver({ type, data }: PageEvent, path: string): boolean {
+  if (type === 'deliverables/presented') return (data.files as ReadonlyArray<{ readonly path: string }>).some(file => slashed(file.path) === slashed(path))
+  return type === 'assistant/message' && (data.message as { readonly content: ReadonlyArray<{ readonly type?: unknown; readonly text?: unknown }> }).content.some(block => block.type === 'text' && namesPath(String(block.text), path))
 }
 
 interface Entry { readonly name: string; readonly kind: 'file' | 'folder' | 'other'; readonly bytes?: number; readonly mtimeMs?: number; readonly sealed?: true }
-type Shown = { readonly folder: string; readonly path: string } & ({ readonly kind: 'folder'; readonly entries: readonly Entry[]; readonly cut?: true } | { readonly kind: 'file'; readonly bytes: number; readonly mtimeMs: number; readonly type: string; readonly sealed?: true } | { readonly kind: 'other' })
+type Shown = { readonly folder: string; readonly path: string } & ({ readonly kind: 'folder'; readonly entries: readonly Entry[]; readonly cut?: true } | { readonly kind: 'file'; readonly bytes: number; readonly mtimeMs: number; readonly type: string; readonly absolutePath: string; readonly version: string; readonly sealed?: true } | { readonly kind: 'other' })
 /** What there is at a path: of a folder its names, the folders first; of a file what is known without reading it. */
 export async function lookInto(folder: string, path: string, here?: Here): Promise<Shown> {
-  const { root, real, way, stat } = find(folder, path, here), at = { folder: root, path: way }
-  if (stat.isFile()) return { ...at, kind: 'file', bytes: stat.size, mtimeMs: stat.mtimeMs, type: typeOf(real), ...(sealed(way, root) ? { sealed: true } : {}) }
+  const { root, real, way, stat, closed } = find(folder, path, here), at = { folder: root, path: way }
+  if (stat.isFile()) return { ...at, kind: 'file', bytes: stat.size, mtimeMs: stat.mtimeMs, type: typeOf(real), absolutePath: real, version: versionOf(stat), ...(closed ? { sealed: true } : {}) }
   if (!stat.isDirectory()) return { ...at, kind: 'other' }
   const all = (await readdir(real, { withFileTypes: true })).map(entry => ({ name: entry.name, kind: entry.isDirectory() ? 'folder' as const : entry.isFile() ? 'file' as const : 'other' as const }))
   all.sort((a, b) => Number(b.kind === 'folder') - Number(a.kind === 'folder'))
@@ -90,18 +126,18 @@ export async function lookInto(folder: string, path: string, here?: Here): Promi
   return { ...at, kind: 'folder', entries, ...(all.length > NAMES_MOST ? { cut: true } : {}) }
 }
 
-export interface OpenFile { readonly fd: number; readonly path: string; readonly name: string; readonly bytes: number; readonly mtimeMs: number; readonly type: string }
-/** A file of the session's folder, open to be sent. */
+export interface OpenFile { readonly fd: number; readonly path: string; readonly name: string; readonly absolutePath: string; readonly bytes: number; readonly mtimeMs: number; readonly version: string; readonly type: string }
+/** A file, open to be sent. */
 export function openFile(folder: string, path: string, here?: Here): OpenFile {
-  const { root, real, way, stat } = find(folder, path, here)
-  if (sealed(way, root)) throw new FileRefusal(403, 'sealed', 'what holds passwords or keys is not read from here')
+  const { real, way, stat, closed } = find(folder, path, here)
+  if (closed) throw new FileRefusal(403, 'sealed', 'what holds passwords or keys is not read from here')
   if (!stat.isFile()) throw new FileRefusal(409, 'not-a-file', 'this is no file with bytes to read')
   // Another one may have been put in its place meanwhile, or a link in the place of its folder; a pipe would hold the whole host up.
   // On Windows some versions of Node know no volume (0) of what is looked at by its path.
   const fd = openSync(real, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0)), now = fstatSync(fd)
   // The number of a file that is gone may be given out again at once, to a pipe as well.
   if (!now.isFile() || now.ino !== stat.ino || (now.dev !== stat.dev && stat.dev !== 0)) { closeSync(fd); throw new FileRefusal(404, 'not-found', 'it was just replaced by another') }
-  return { fd, path: way, name: basename(real), bytes: now.size, mtimeMs: now.mtimeMs, type: typeOf(real) }
+  return { fd, path: way, name: basename(real), absolutePath: real, bytes: now.size, mtimeMs: now.mtimeMs, version: versionOf(now), type: typeOf(real) }
 }
 
 /** The bytes a `Range` asks for, from the first up to and without the last: all when it asks for none in particular; undefined when the file has none of them. */

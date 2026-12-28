@@ -207,6 +207,19 @@ describe('a page of a DSH session', () => {
     expect(dshEventsPage(path, { ...ALL, said: true }).events.map(words)).toEqual(['count', 'three', 'and the lids?'])
   })
 
+  it('has the files a session handed over with its tool for that, where it did, and none that has no path', () => {
+    const handed = (files: unknown): unknown => ({ type: 'deliverables/presented', data: { turn: 0, callId: 'c1', files } }), long = 'x'.repeat(3000)
+    const path = numbered([said('user', 'draw it'), answered(called('c1')), handed([{ path: '/x/one.png', description: 'the plan', more: 1 }, { path: '/x/two.md', description: '' }, { path: '' }, { description: 'none' }, null, { path: '/x/3.md', description: long }]),
+      result('c1', 'presented'), handed([]), handed('odd'), handed(Array.from({ length: 120 }, (_, n) => ({ path: `/x/${String(n)}` }))), answered(text('there'))])
+    const { events } = dshEventsPage(path, { ...ALL, chars: 10 }), [first, many] = events.filter(({ type }) => type === 'deliverables/presented')
+    expect(events.map(({ type }) => type)).toEqual(['user/message', 'assistant/message', 'deliverables/presented', 'tool/result', 'deliverables/presented', 'assistant/message'])
+    expect(first).toEqual({ type: 'deliverables/presented', seq: 2, time: 1002, data: { files: [{ path: '/x/one.png', description: 'the plan' }, { path: '/x/two.md' }, { path: '/x/3.md', description: long.slice(0, 2000) }] } })
+    expect((many!.data.files as unknown[]).length).toBe(100)
+    for (const limit of [1, 2, 3]) expect(walk(asked => dshEventsPage(path, asked), { limit, chars: 10 }).map(page => page.events).reverse().flat(), String(limit)).toEqual(events)
+    // Nobody says them.
+    expect(dshEventsPage(path, { ...ALL, said: true }).events.map(words)).toEqual(['draw it', 'there'])
+  })
+
   /** Where a tool began: right before what it calls. */
   const began = (id: string): unknown => ({ type: 'tool/call', data: { callId: id, name: 'run_code', arguments: '{}' } })
   const inner = (tool: string, id: string, args: unknown, isError = false): unknown => ({ type: 'tool/ptc-dispatch', data: { rootCallId: tool, parentCallId: tool, subCallId: id, name: 'read_file', arguments: args, isError, content: [text('what was in it')] } })

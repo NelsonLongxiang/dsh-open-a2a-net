@@ -416,11 +416,11 @@ describe('sessions and read', () => {
     expect(JSON.stringify(res.json)).not.toContain('dshod_')
     expect(audit()).toEqual([expect.objectContaining({ id: 'd-1', name: '带教', method: 'GET', path: '/__dsh_a2a/user/sessions', action: 'sessions', target: 'ops' })])
   })
-  it('a row says what can be done with its session: only one with a log can be read, only one that joined hears a word, only one that is loaded can be stopped', async () => {
+  it('a row says what can be done with its session: only one with a log can be read, and its files seen, only one that joined hears a word, only one that is loaded can be stopped', async () => {
     const can = async (): Promise<unknown> => { const { json } = await call('GET', '/__dsh_a2a/user/sessions'); return Object.fromEntries((json.sessions as Array<{ id: string; can: string[] }>).map(row => [row.id, row.can])) }
-    expect(await can()).toEqual({ [LIVE]: ['read', 'say', 'stop', 'model'], [COLD]: ['say', 'model'], [UNJOINED]: [], [ARCHIVED]: [] })
+    expect(await can()).toEqual({ [LIVE]: ['read', 'files', 'say', 'stop', 'model'], [COLD]: ['say', 'model'], [UNJOINED]: [], [ARCHIVED]: [] })
     for (const id of [COLD, UNJOINED, ARCHIVED]) logs.set(id, 5)
-    expect(await can()).toEqual({ [LIVE]: ['read', 'say', 'stop', 'model'], [COLD]: ['read', 'say', 'model'], [UNJOINED]: ['read'], [ARCHIVED]: ['read'] })
+    expect(await can()).toEqual({ [LIVE]: ['read', 'files', 'say', 'stop', 'model'], [COLD]: ['read', 'files', 'say', 'model'], [UNJOINED]: ['read', 'files'], [ARCHIVED]: ['read', 'files'] })
   })
 
   it('says what each session said last: a loaded one from its events, another from its log, which is read again only when it was written to', async () => {

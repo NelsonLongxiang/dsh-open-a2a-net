@@ -3,7 +3,7 @@
 import { appendFileSync, chmodSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
-import { MockGuiConnection, tmpHome, warned } from './harness.ts'
+import { MockGuiConnection, mockGuiLogin, tmpHome, warned } from './harness.ts'
 import { ASKS, HAS, host } from './owner-sessions.ts'
 
 const APART = 'session-cccccccc55556666', NOWHERE = 'session-dddddddd77778888'
@@ -14,8 +14,8 @@ async function made() {
   h.asks.agent.session.header.cwd = folders[ASKS]!; apart.agent.session.header.cwd = folders[APART]!
   const moved: Record<string, string | null> = {}, list = vi.fn(async () => ({ items: [{ sessionId: HAS, cwd: folders[HAS], projections: { values: { workingDirectory: moved[HAS] } } }] })); Object.assign(h.controller, { list })
   const token = h.token('session.files')
-  const get = (what: 'files' | 'file', id: string, path = '', { by = token, range, had }: { by?: string; range?: string; had?: string } = {}): Promise<Response> =>
-    fetch(`${h.node.baseUrl}/__dsh_a2a/user/session/${what}?${new URLSearchParams({ id, path }).toString()}`, { headers: { 'x-dsh-owner-delegate': by, ...(range === undefined ? {} : { range }), ...(had === undefined ? {} : { 'if-range': had }) } })
+  const get = (what: 'files' | 'file', id: string, path = '', { by = token, range, had, at }: { by?: string; range?: string; had?: string; at?: number | string } = {}): Promise<Response> =>
+    fetch(`${h.node.baseUrl}/__dsh_a2a/user/session/${what}?${new URLSearchParams({ id, path, ...(at === undefined ? {} : { at: String(at) }) }).toString()}`, { headers: { 'x-dsh-owner-delegate': by, ...(range === undefined ? {} : { range }), ...(had === undefined ? {} : { 'if-range': had }) } })
   const lines = (): Array<Record<string, unknown>> => h.audit().filter(({ action }) => action === 'files' || action === 'file')
   return { ...h, folders, folder: folders[ASKS]!, moved, list, get, lines, refusal: async (answer: Promise<Response>): Promise<unknown[]> => { const res = await answer, { code, next } = await res.json() as { code?: string; next?: string }; expect(next?.length, code).toBeGreaterThan(20); return [res.status, code] } }
 }
@@ -80,7 +80,7 @@ describe('the files of a session', () => {
     expect(new Date(whole.headers.get('last-modified')!).getTime()).toBeGreaterThan(Date.now() - 60_000); expect(await whole.text()).toBe('%PDF-1.4 more')
     const part = await h.get('file', ASKS, name, { range: 'bytes=1-3' }); expect([part.status, part.headers.get('content-range'), part.headers.get('content-length'), await part.text()]).toEqual([206, 'bytes 1-3/13', '3', 'PDF'])
     // Whoever goes on with one that was changed since gets the whole of the new one, not the end of another.
-    for (const [had, status, words] of [[whole.headers.get('last-modified')!, 206, 'PDF'], ['Thu, 01 Jan 2026 00:00:00 GMT', 200, '%PDF-1.4 more']] as const) { const rest = await h.get('file', ASKS, name, { range: 'bytes=1-3', had }); expect([rest.status, await rest.text()]).toEqual([status, words]) }
+    for (const [had, status, words] of [[whole.headers.get('last-modified')!, 206, 'PDF'], [whole.headers.get('etag')!, 206, 'PDF'], ['"1-13"', 200, '%PDF-1.4 more'], ['Thu, 01 Jan 2026 00:00:00 GMT', 200, '%PDF-1.4 more']] as const) { const rest = await h.get('file', ASKS, name, { range: 'bytes=1-3', had }); expect([rest.status, await rest.text()]).toEqual([status, words]) }
     const none = await h.get('file', ASKS, name, { range: 'bytes=13-' }); expect([none.status, none.headers.get('content-range')]).toEqual([416, 'bytes */13']); expect(await none.json()).toMatchObject({ ok: false, code: 'range', bytes: 13 })
     writeFileSync(join(h.folder, 'empty.txt'), ''); const empty = await h.get('file', ASKS, 'empty.txt'); expect([empty.status, empty.headers.get('content-length'), await empty.text()]).toEqual([200, '0', ''])
   })
@@ -98,6 +98,42 @@ describe('the files of a session', () => {
     for (const [path, ...told] of [['../beside.txt', 403, 'outside'], [beside, 403, 'outside'], ['way-out', 403, 'outside'], ['.env', 403, 'sealed'], ['pages', 409, 'not-a-file'], ['', 409, 'not-a-file'], ['none', 404, 'not-found'], ['a\nb', 400, 'path']] as const) expect(await h.refusal(h.get('file', ASKS, path)), path).toEqual(told)
     expect(h.lines().filter(({ outcome }) => outcome === 'refused').map(({ action, target, code }) => [action, target, code])).toEqual(['outside', 'outside', 'outside', 'sealed', 'not-a-file', 'not-a-file', 'not-found', 'path'].map(code => ['file', ASKS, code]))
     expect(JSON.stringify(h.lines())).not.toMatch(/KEY|not its own/)
+  })
+
+  it('are given from elsewhere as well when the session itself handed one over, for a delegate the owner allowed that', async () => {
+    const h = await made(), base = join(h.folder, '..'), beside = join(base, 'beside.md'), pictured = join(base, 'one.png'), keys = join(base, '.env'), by = h.token('session.files', 'session.handed')
+    for (const [path, words] of [[beside, '# 周报'], [pictured, 'PNG'], [keys, 'KEY=mine']] as const) writeFileSync(path, words)
+    const text = (words: string): object => ({ type: 'text', text: words }), answered = (...content: object[]): object => ({ type: 'assistant/message', data: { message: { role: 'assistant', content } } })
+    const rows = [
+      { type: 'user/message', data: { content: [text(`write ${beside}`)], source: { kind: 'user' } } }, answered({ type: 'reasoning', text: `into ${beside}` }, { type: 'tool-call', id: 'c1', name: 'write', arguments: beside }),
+      answered(text(`在这里：[周报](${encodeURI(beside)})，口令在 ${keys}`)), { type: 'deliverables/presented', data: { turn: 1, callId: 'c2', files: [{ path: pictured, description: '图' }] } }, answered(text(`${'说明'.repeat(3000)} 见 pages/one.html 和 ../beside.md`)),
+    ].map((row, seq) => JSON.stringify({ ...row, seq, time: 1000 + seq }) + '\n').join('')
+    // One that is loaded and one that sleeps alike.
+    for (const id of [ASKS, HAS]) { const at = join(h.home, 'sessions', '--work--', id); mkdirSync(at, { recursive: true }); writeFileSync(join(at, 'session.v4.jsonl'), rows) }
+    for (const id of [ASKS, HAS]) {
+      const seen = await (await h.get('files', id, beside, { by, at: 2 })).json() as { version: string }
+      expect(seen, id).toEqual({ ok: true, id, folder: expect.any(String), path: 'beside.md', kind: 'file', bytes: 8, mtimeMs: expect.any(Number), type: 'text/markdown; charset=utf-8', absolutePath: expect.stringMatching(/beside\.md$/), version: expect.any(String) })
+      const bytes = await h.get('file', id, beside, { by, at: 2 }); expect([bytes.status, await bytes.text(), bytes.headers.get('etag')]).toEqual([200, '# 周报', `"${seen.version}"`])
+      expect(await (await h.get('file', id, pictured, { by, at: 3 })).text()).toBe('PNG'); expect(await (await h.get('file', id, '../beside.md', { by, at: 4 })).text()).toBe('# 周报')
+      // What lies in its folder needs no place, and any will do.
+      for (const at of [undefined, 0, 4]) expect((await h.get('file', id, 'pages/one.html', { by, ...(at === undefined ? {} : { at }) })).status).toBe(200)
+    }
+    const looked = h.lines().filter(({ outcome }) => outcome === 'ok').map(({ file }) => String(file)); expect(looked.slice(0, 5)).toEqual([beside, beside, pictured, beside, 'pages/one.html'].map(path => expect.stringMatching(new RegExp(`${path.split('/').at(-1)!}$`))))
+    expect(looked[0]!.startsWith('/')).toBe(true)
+    // Nothing that a person said, that it thought or gave to a tool, nothing without a place or at another, and no key.
+    for (const [path, at, ...told] of [[beside, undefined, 403, 'outside'], [beside, 0, 403, 'outside'], [beside, 1, 403, 'outside'], [beside, 3, 403, 'outside'], ['../beside.md', 99, 403, 'outside'], [pictured, 2, 403, 'outside'], [keys, 2, 403, 'sealed'], [base, 2, 403, 'outside'], [beside, 'x', 400, 'at'], [beside, -1, 400, 'at']] as const)
+      expect(await h.refusal(h.get('file', ASKS, path, { by, ...(at === undefined ? {} : { at }) })), `${path} ${String(at)}`).toEqual(told)
+    expect(await (await h.get('files', ASKS, keys, { by, at: 2 })).json()).toMatchObject({ kind: 'file', sealed: true })
+    // Whoever may look into the folder alone is told what is missing, and so is a browser that is signed in here.
+    await h.node.ctx.plugin(MockGuiConnection); const asked = `${h.node.baseUrl}/__dsh_a2a/user/session/file?${new URLSearchParams({ id: ASKS, path: beside, at: '2' }).toString()}`
+    for (const headers of [{ 'x-dsh-owner-delegate': h.token('session.files') }, mockGuiLogin()]) { const none = await fetch(asked, { headers }); expect(none.status).toBe(403); expect(await none.json()).toMatchObject({ code: 'outside', needs: 'session.handed' }) }
+    expect(await h.refusal(h.get('file', ASKS, beside, { by: h.token('session.handed'), at: 2 }))).toEqual([403, 'owner-delegate-scope'])
+    // The log cannot be read: that is said, and nothing given.
+    writeFileSync(join(h.home, 'sessions', '--work--', ASKS, 'session.v4.jsonl'), ''); expect(await h.refusal(h.get('file', ASKS, beside, { by, at: 2 }))).toEqual([403, 'outside'])
+    rmSync(join(h.home, 'sessions', '--work--', ASKS), { recursive: true }); expect(await h.refusal(h.get('file', ASKS, beside, { by, at: 2 }))).toEqual([404, 'no-log'])
+    // One whose folder is gone still has what it handed over.
+    rmSync(h.folders[HAS]!, { recursive: true }); expect(await (await h.get('file', HAS, beside, { by, at: 2 })).text()).toBe('# 周报'); expect(await h.refusal(h.get('file', HAS, 'pages/one.html', { by, at: 4 }))).toEqual([404, 'not-found'])
+    for (const who of [{}, { by }]) expect(await h.refusal(h.get('files', HAS, 'pages/one.html', who))).toEqual([404, 'no-folder'])
   })
 
   it('are not given when the host cannot read one, or cannot write down that it was asked for; what was opened is closed', async () => {

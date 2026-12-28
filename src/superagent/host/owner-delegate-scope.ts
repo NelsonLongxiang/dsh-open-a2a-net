@@ -1,6 +1,6 @@
 import type { IncomingMessage } from 'node:http'
 
-const ACTIONS = ['state.read', 'session.list', 'session.report', 'session.read', 'session.files', 'session.prompt', 'session.owner-voice', 'session.owner-deputy', 'session.stop', 'session.queue', 'session.reset', 'session.model', 'member.accept', 'team.read', 'decision.decide', 'deliverable.score', 'lesson.read', 'builder.read', 'builder.request', 'builder.review', 'builder.withdraw'] as const
+const ACTIONS = ['state.read', 'session.list', 'session.report', 'session.read', 'session.files', 'session.handed', 'session.prompt', 'session.owner-voice', 'session.owner-deputy', 'session.stop', 'session.queue', 'session.reset', 'session.model', 'member.accept', 'team.read', 'decision.decide', 'deliverable.score', 'lesson.read', 'builder.read', 'builder.request', 'builder.review', 'builder.withdraw'] as const
 export type OwnerAction = typeof ACTIONS[number]
 
 // #903 (decision 903-1a): the team builder has four separate actions. 'builder.read' opens its read views (inventory, builders,
@@ -8,6 +8,7 @@ export type OwnerAction = typeof ACTIONS[number]
 // a withdrawal. None implies another, and an unscoped legacy delegate keeps its authority.
 // 'session.owner-voice' lets a delegate bring the owner's own words and answer a session's questions for the owner, for a page the owner signs in to. It is never inherited: neither
 // 'session.prompt' nor an unscoped delegate brings it. It opens the prompt's door as well, and the prompt then looks whose words come.
+// 'session.handed' has no route either: where 'session.files' shows what lies in a session's folder, it adds the file the session itself handed over, wherever that lies.
 // 'lesson.read' (#951 S6) has no route here: dsh-prompt-templates serves /lessons/summary and asks the host's
 // a2aOwnerDelegate service (owner-delegate-verifier.ts) to verify the delegate for that one action and seat.
 
