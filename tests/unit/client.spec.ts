@@ -263,7 +263,7 @@ describe('routeDirect', () => {
     await expect(makeClient({ fetch: failing }).routeDirect('http://p:1', 't', 'm')).resolves.toMatchObject({ ok: false, code: -32000 })
   })
 
-  it('answers a sync wait-budget timeout as DELIVERED-UNSETTLED (-32005), not failed', async () => {
+  it.each([[{}, 15_000], [{ budgetMs: 400 }, 400]])('answers a sync wait-budget timeout as DELIVERED-UNSETTLED (-32005), not failed (%o)', async (set, ms) => {
     // F1 (t-mth5gmxy): the 15s budget firing does not mean the peer failed —
     // the delivery landed and the peer keeps executing. The honest shape is
     // -32005 with the task id and a no-blind-redispatch instruction.
@@ -271,14 +271,14 @@ describe('routeDirect', () => {
     const slow: A2aFetch = (_url, init) => new Promise((_resolve, reject) => {
       init.signal?.addEventListener('abort', () => { reject(new Error('aborted')) })
     })
-    const client = new A2aClient({ apiKey: '', sessionId: 's', schedule: frozen.arm, fetch: slow })
+    const client = new A2aClient({ apiKey: '', sessionId: 's', schedule: frozen.arm, fetch: slow, ...set })
     const pending = client.routeDirect('http://p:1', 't', 'm', undefined, undefined, undefined, false, 'task-77')
-    frozen.armed[0]?.callback()
+    expect(frozen.armed[0]!.delayMs).toBe(ms); frozen.armed[0]!.callback()
     const result = await pending
     expect(result.ok).toBe(false)
     expect(result.code).toBe(-32005)
     expect(result.task_id).toBe('task-77')
-    expect(result.error).toContain('do NOT re-dispatch')
+    expect(result.error).toContain('do NOT re-dispatch'); expect(result.error).toContain(`after ${String(ms)}ms`)
   })
 
   it('stamps the calling session label over the node label', async () => {

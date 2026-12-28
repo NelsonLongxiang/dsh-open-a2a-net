@@ -1,0 +1,36 @@
+# The complete check (`pnpm verify`) in parts that run side by side. A commit is checked by pushing it to a branch below verify/.
+# A red part does not make the run red: whoever asked reads the parts, each says at its end that it is green.
+name: verify
+on:
+  push:
+    branches: ['verify/**']
+permissions:
+  contents: read
+jobs:
+  part:
+    name: ${{ matrix.part }}
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [rest, 1, 2, 3, 4]
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.22.1
+          cache: pnpm
+      # Its `prepare` builds lib/ as well, and writes the presets anew: what was left behind shows right after it, `verify:presets` would find it mended.
+      - run: pnpm install --frozen-lockfile
+      - run: git diff --exit-code
+      # Every step of the recipe but the build and the specs of the root.
+      - if: matrix.part == 'rest'
+        run: node scripts/verify-temp-clean.mjs -- bash -ec "$(node -p "require('./package.json').scripts['verify:core'].split(' && ').filter(step => !['pnpm build', 'pnpm test'].includes(step)).join(' && ')")"
+      - if: matrix.part != 'rest'
+        run: node scripts/verify-temp-clean.mjs -- node_modules/.bin/vitest run --shard=${{ matrix.part }}/4
+        env:
+          VITEST_MAX_WORKERS: 3
+      - run: echo "part ${{ matrix.part }} is green"

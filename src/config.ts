@@ -312,6 +312,10 @@ export interface Config {
    * remote session's reply (default 30 minutes).
    */
   readonly routeTimeoutMs: number
+  /** How often a superagent team looks into its mailbox, in seconds. */
+  readonly superagentA2aPollSeconds: number
+  /** How long one request to a peer may take, in milliseconds: the fetch of a card, or a direct route that waits for its answer. */
+  readonly directSyncBudgetMs: number
   /**
    * Age at which an unsettled async task auto-dead-letters (exits the owed
    * view, disarms the nudge, still settles on a late receipt). Default
@@ -482,6 +486,8 @@ export const Config: s<Config> = s.object({
   cardTtlMs: s.number().default(172_800_000),
   flushTimeoutMs: s.number().default(300_000),
   routeTimeoutMs: s.number().default(1_800_000),
+  superagentA2aPollSeconds: s.number().min(0.05).max(3600).default(15),
+  directSyncBudgetMs: s.number().min(50).max(120_000).default(15_000),
   taskStaleTtlMs: s.number().default(TASK_STALE_TTL_MS),
 }).default({})
 

@@ -2460,6 +2460,8 @@ describe('a2a plugin module surface', () => {
       cardTtlMs: 172_800_000,
       flushTimeoutMs: 300_000,
       routeTimeoutMs: 1_800_000,
+      superagentA2aPollSeconds: 15,
+      directSyncBudgetMs: 15_000,
       // #961 S1: the resident team-role system-prompt section is opt-in.
       superagentTeamRoleInPrompt: false,
       // #1308: the team state document's keep window.

@@ -262,6 +262,7 @@ a2a-net pi install                            # 把 a2a-seat 扩展复制到 ~/.
 | `taskStaleTtlMs` | `86400000` | 欠账任务的 stale TTL（24h）：过期后 pending 行自动转死信（迟到回执仍可结清），再过一周归档。 |
 | `dshHome` | `''` | 插件状态所用的 DSH home 目录覆盖（`<home>/a2a/…`）；`''` 解析默认 home。`a2a/plugin.log` 是插件自己的日志，一行一条，因为宿主不把插件的日志写到任何文件；满 5 MiB 改名为 `plugin.log.1`，只留上一份。其中的日志只允许本人读写：POSIX 上文件权限 0600；Windows 不认文件权限位，宿主每次启动给 `<home>/a2a` 设只授当前用户 SID 的 ACL（新文件继承），结果在 `/__dsh_a2a/state` 的 `filePrivacy` 字段（#731）。 |
 | `cardTtlMs` / `flushTimeoutMs` / `routeTimeoutMs` | `172800000` / `300000` / `1800000` | 卡片生命周期（48h，每 1/4 周期重签一次）。须为 `100` 到 `8589934591` 之间的整数毫秒（上限即 4 × (2^31 − 1) + 3，约 99.4 天，使 1/4 周期的重签定时器不超出 Node 定时器上限）；不是整数、低于 `100` 或高于 `8589934591` 都会让插件拒绝启动，不会被截短或取整；会话在此窗口内没有最终回复时，回复等待者以占位应答释放（5 分钟）；`a2a_route` 工具的单次调用超时（30 分钟）。 |
+| `directSyncBudgetMs` / `superagentA2aPollSeconds` | `15000` / `15` | 向对端的一次请求最多等多久（毫秒，50～120000），直连的同步派单也在内，超过就回 `-32005`；superagent 团队多久看一次自己的信箱（秒，0.05～3600）。 |
 | `cardCacheTtlMs` / `cardCacheNegativeTtlMs` / `remoteRowsTtlMs` / `stateColdRowsTtlMs` | `60000` / `30000` / `15000` / `5000` | peer 卡片缓存（命中/未命中）、远端会话行刷新窗口、状态面冷行刷新窗口。 |
 
 示例——一个带种子的通告节点：

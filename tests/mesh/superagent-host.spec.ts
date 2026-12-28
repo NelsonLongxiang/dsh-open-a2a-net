@@ -86,7 +86,7 @@ async function mount(home: string, extra: Partial<Config> | ((port: number) => P
   const [R, M, O, X] = [[R_ID, 'router'], [M_ID, 'member'], [O_ID, 'outsider'], [X_ID, 'member-x']].map(([id, name]) => makeAgent(id!, name!))
   for (const a of [R!, M!, O!, X!]) { agents.map.set(String(a.id), a); a.host = ctx }
   const resolvedExtra = typeof extra === 'function' ? extra(port) : extra
-  apply(ctx, { apiKey: '', session: 'host-sess', team: 'dsh', routeTimeoutMs: 5_000, flushTimeoutMs: 300_000, announce: true, cardTtlMs: 172_800_000, agentName: 'sa-host', peers: [], delegates: [], sessionNodes: true, dshHome: home, superagent: true, ...resolvedExtra } as unknown as Config)
+  apply(ctx, { apiKey: '', session: 'host-sess', team: 'dsh', routeTimeoutMs: 5_000, flushTimeoutMs: 300_000, announce: true, cardTtlMs: 172_800_000, agentName: 'sa-host', peers: [], delegates: [], sessionNodes: true, dshHome: home, superagent: true, superagentA2aPollSeconds: 0.2, ...resolvedExtra } as unknown as Config)
   for (const a of [R!, M!, O!, X!]) ctx.emit('agent/created', { agent: a as unknown as Agent })
   const login = mockGuiLogin()
   // Restart fixtures reuse this listener; never let a prior generation's pooled control socket cross the remount.
@@ -933,9 +933,12 @@ describe('superagent engine in the a2a host', () => {
       expect(routed.results[0]).toMatchObject({ ok: true, decision: 'ignore', reason: [{ code: 'observed' }] })
       expect((await m.state()).tickets).toHaveLength(0)
       // The stranger's request was recorded and refused at the gate (an audited ignore), never a candidate.
-      const s = await m.state()
-      const strangerThread = s.threads.find((t: any) => t.triggers.some((x: any) => x.actor.id === handleOf(stranger)))
-      expect(strangerThread, JSON.stringify(s.threads.map((t: any) => t.key))).toBeDefined()
+      const strangerThread = await vi.waitFor(async () => {
+        const s = await m.state()
+        const found = s.threads.find((t: any) => t.triggers.some((x: any) => x.actor.id === handleOf(stranger)))
+        expect(found, JSON.stringify(s.threads.map((t: any) => t.key))).toBeDefined()
+        return found
+      }, { timeout: 10_000 })
       expect(strangerThread.decisions.map((d: any) => [d.kind, d.reason[0]?.code])).toEqual([['ignore', 'botNotListed']])
 
       // Requester acknowledgement: under auto the router accepts the listed agent's next request. The team address

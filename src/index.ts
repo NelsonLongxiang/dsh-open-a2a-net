@@ -1023,6 +1023,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     apiKeyFor: url => outboundKeyFor(url, linkKeyMap, config.apiKey),
     sessionId: session,
     cardCaller: config.team,
+    budgetMs: config.directSyncBudgetMs,
     // gh#9+gh#10 OriginClaim (docs/protocol/delivery-origin-auth.md): every
     // peer request carries a verifiable origin bound to its target, signed
     // with the node card key (single identity anchor). Until the server
@@ -3689,6 +3690,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     rosterSend: async (ref, text, taskId) => { await dispatchAnywhere(ref, text, session, undefined, AbortSignal.timeout(15_000), true, taskId) },
     hostFingerprint: () => canvasOwnerFingerprint(encodePublicKey(createPublicKey(nodePrivateKey))),
     warmPeerCards: () => { for (const url of peerStore.list()) void cachedCardFetch(url).catch(() => undefined) },
+    a2aPollSeconds: config.superagentA2aPollSeconds,
   }) : undefined
   teamsHandle = superagentTeams
   /** The working directory of every seat that is loaded or sleeps: a seat comes back to its own. */

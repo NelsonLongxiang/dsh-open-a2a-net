@@ -28,10 +28,10 @@ async function cli(home: string, args: string[]) {
     p.on('error', reject); p.on('close', code => resolve({ code, stdout, stderr }))
   })
 }
-async function setup(directLink = true, extraHome = false, replayAtHome = false, latePublish = false, waitMs?: number, settlementAuth: 'observe' | 'enforce' = 'enforce', historicalGamma = false, teamScope = true, owes = false) {
+async function setup(directLink = true, extraHome = false, replayAtHome = false, latePublish = false, waitMs?: number, settlementAuth: 'observe' | 'enforce' = 'enforce', historicalGamma = false, teamScope = true, owes = false, syncBudgetMs?: number) {
   const pa = await reservePort(), pb = await reservePort()
   const pc = extraHome ? await reservePort() : undefined
-  const scoped = { sessionNodes: true, teamScope, settlementAuth, forwardDirect: true, cardCacheTtlMs: 0, ...(waitMs !== undefined ? { flushTimeoutMs: waitMs } : {}) }
+  const scoped = { sessionNodes: true, teamScope, settlementAuth, forwardDirect: true, cardCacheTtlMs: 0, ...(waitMs !== undefined ? { flushTimeoutMs: waitMs } : {}), ...(syncBudgetMs !== undefined ? { directSyncBudgetMs: syncBudgetMs } : {}) }
   const a = await bootNode({ name: 'A', session: 'receipt-home', team: 'alpha', port: pa, peers: ['http://127.0.0.1:' + pb, ...(replayAtHome && pc !== undefined ? ['http://127.0.0.1:' + pc] : [])], ...scoped })
   const c = pc === undefined ? undefined : await bootNode({ name: 'C', session: 'receipt-namesake', team: 'gamma', port: pc, peers: ['http://127.0.0.1:' + pb, ...(replayAtHome ? [a.baseUrl] : [])], ...scoped })
   const b = await bootNode({ ...(historicalGamma?{home:seedCanvasHistory(tmpHome(),[{name:'ops',members:['gamma/cccccccc']}])}:{}), name: 'B', session: 'receipt-target', team: 'beta', agentId: targetId, port: pb, peers: [...(c === undefined ? [] : [c.baseUrl]), a.baseUrl], ...scoped })
@@ -529,13 +529,13 @@ describe('#234 CLI forwarded receipt roundtrip with enforce and scope on both ho
   }, 15000)
 
   it('#272 a late final after a forwarded synchronous wait expires still auto-receipts the original task', async () => {
-    const { a, b, home } = await setup(true, false, false, false, 25000, 'observe')
+    const { a, b, home } = await setup(true, false, false, false, 25000, 'observe', false, true, false, 800)
     try {
       const agent = b.agents.agent as any
       agent.steer = (payload: any) => {
         b.steered.push(payload)
         agent.session.events.push({ type: 'user/message', data: { content: typeof payload === 'string' ? [{ type: 'text', text: payload }] : payload.content } })
-        setTimeout(() => { agent.session.events.push({ type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'late forwarded sync result' }] } } }); b.ctx.emit('agent/status', { agent, status: 'idle' }) }, 16500)
+        setTimeout(() => { agent.session.events.push({ type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'late forwarded sync result' }] } } }); b.ctx.emit('agent/status', { agent, status: 'idle' }) }, 1_200)
       }
       const task = 'direct-272-late-sync'
       const result = await cli(home, ['route', targetHandle, 'late forwarded sync', '--sync', '--task', task])
