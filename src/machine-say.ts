@@ -56,6 +56,21 @@ export const NOT_SAID: Readonly<Record<string, readonly [status: number, error: 
   'image-gone': [409, 'one or more images are no longer on this host'],
   'image-lost': [502, 'the images could not be delivered to that machine; nothing was typed'],
   failed: [502, 'the operation failed on that machine'],
+  'stop-unconfirmed': [503, 'that machine asked for the end of the turn, but nothing shows yet that it is over'],
+}
+/** Why a turn cannot be ended from here, where the window itself does not stand in the way. */
+const NO_STOP: Readonly<Record<string, string>> = {
+  'no-entry': 'that program leaves no way in from outside to end its turn',
+  'no-server': 'that window of Codex is not joined to the background server its windows share, and only there can its turn be ended from outside',
+  older: 'the a2a-net on that machine is of an earlier release, which ends only turns of sessions opened from here',
+}
+/** What a machine says stood in the way, in this host's own words: its own never leave it. Undefined for a code nobody here knows. */
+export function refusedThere(code: unknown, why: unknown): { readonly status: number; readonly code: string; readonly error: string; readonly why?: string } | undefined {
+  const words = code === 'window' ? WHY : code === 'no-stop' ? NO_STOP : undefined
+  if (words !== undefined) return typeof why === 'string' && Object.hasOwn(words, why) ? { status: 409, code: code as string, error: words[why]!, why } : undefined
+  if (typeof code !== 'string' || !Object.hasOwn(NOT_SAID, code)) return undefined
+  const [status, error] = NOT_SAID[code]!
+  return { status, code, error }
 }
 
 /** Hashed browser identity forwarded to a reporting machine (never the raw browser id). */
@@ -163,18 +178,17 @@ export async function sayInWindow(d: WindowDeps, input: OwnerPromptInput & { rea
 
   /** Has the machine deliver them, and writes down what came of it. */
   const hand = async (ms: number): Promise<{ readonly answer: Answer; readonly went?: Went; readonly until?: WaitUntil }> => {
-    const said = ((await d.ask(row.reporter, id, { text: words.text, request_id: requestId, browser, speaker, ...(held === undefined ? {} : { images: held.items }) }, ms).catch(() => undefined)) as { readonly said?: unknown } | undefined)?.said
+    const said = ((await d.ask(row.reporter, id, { text: words.text, mode: words.mode === 'queue' ? 'queue' : 'steer', request_id: requestId, browser, speaker, ...(held === undefined ? {} : { images: held.items }) }, ms).catch(() => undefined)) as { readonly said?: unknown } | undefined)?.said
     const { delivered, until, replayed, code, why, confirm, images } = (said ?? {}) as Readonly<Record<string, unknown>>
     if (delivered === 'steered' || delivered === 'queued') {
       const wait: WaitUntil | undefined = delivered === 'queued' && (until === 'step' || until === 'turn') ? until : undefined
       d.commit({ ...line, phase: 'delivered', outcome: delivered, ...(replayed === true ? { replayed } : {}) })
       return { went: delivered, ...(wait === undefined ? {} : { until: wait }), answer: { status: 200, response: { ok: true, id, delivered, ...(wait === undefined ? {} : { until: wait }), request_id: requestId, ...(replayed === true ? { replayed } : {}) } } }
     }
-    const known = typeof code === 'string' && Object.hasOwn(NOT_SAID, code) ? NOT_SAID[code] : undefined, reason = code === 'window' && typeof why === 'string' && Object.hasOwn(WHY, why) ? why : undefined
-    const answer = known !== undefined ? refuse(known[0], code as string, known[1], typeof confirm === 'string' && /^[A-Z]{4}$/.test(confirm) ? { confirm } : code === 'image-gone' ? { images: [...new Set(pictures.ids)].filter(one => Array.isArray(images) && images.includes(one)) } : {})
-      : reason !== undefined ? refuse(409, 'window', WHY[reason]!, { why: reason })
-        : silent(`${row.machine.name} did not say in time whether it typed them`)
-    d.commit({ ...line, phase: 'delivery-failed', outcome: 'delivery-failed', code: answer.response.code, ...(reason === undefined ? {} : { why: reason }) })
+    const known = refusedThere(code, why), reason = known?.why === undefined ? {} : { why: known.why }
+    const answer = known === undefined ? silent(`${row.machine.name} did not say in time whether it typed them`)
+      : refuse(known.status, known.code, known.error, typeof confirm === 'string' && /^[A-Z]{4}$/.test(confirm) ? { confirm } : code === 'image-gone' ? { images: [...new Set(pictures.ids)].filter(one => Array.isArray(images) && images.includes(one)) } : reason)
+    d.commit({ ...line, phase: 'delivery-failed', outcome: 'delivery-failed', code: answer.response.code, ...reason })
     return { answer }
   }
   if (held === undefined) return (await hand(TYPES_MS)).answer

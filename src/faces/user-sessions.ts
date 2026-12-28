@@ -276,7 +276,11 @@ export function userSessionRefusalNext(code: string, why?: unknown): string {
     case 'no-cancel-api':
       return 'stop the running session directly in the DSH host UI (this host does not expose per-session cancellation)'
     case 'stop-unconfirmed':
-      return 'check GET /__dsh_a2a/user/session/state?id=<id> to verify whether the session stopped before retrying with a new request_id'
+      return 'check GET /__dsh_a2a/user/session/state?id=<id> (for a session on another machine its state in GET /__dsh_a2a/user/sessions, or its window) to verify whether the session stopped before retrying with a new request_id'
+    case 'no-stop':
+      return why === 'older' ? 'install this release of a2a-net on that machine and start its a2a-net user report again; until then press Escape in the window of the session itself'
+        : why === 'no-server' ? 'press Escape in its window; to end its turns from here, open Codex there in a terminal that does not run as administrator, and without --no-daemon'
+          : 'press Escape in the window of the session itself'
     case 'deliver-failed':
       return 'inspect GET /__dsh_a2a/user/session/state?id=<id> and retry with a fresh request_id once the session is healthy'
     case 'path':
@@ -304,7 +308,7 @@ export function userSessionRefusalNext(code: string, why?: unknown): string {
     case 'command':
       return 'type a command in the window of the session itself'
     case 'window':
-      return 'look at the window of the session on its machine (why says what stands in the way), then send again'
+      return 'look at the window of the session on its machine (why says what stands in the way), then ask again'
     case 'answers':
       return 'send answers matching every question id of the waiting ask, with selected option labels from its options and optional custom text'
     case 'not-held': return 'this session was not opened by a2a-net and is read-only here; speak to it in its own window or open a session with a2a-net user report --open'

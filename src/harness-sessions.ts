@@ -8,8 +8,8 @@ import { REPORTED_ID_SHAPE } from './machine-reports.ts'
 import type { Answered } from './owner-asks.ts'
 
 /**
- * What can be asked of a session that A2A-NET opened itself (`open`, `stop`, `answer` with an `option`), and of one in a window that asks its user something
- * (`answer` with `answers`); speaking goes through `sayInWindow` / `sayer`.
+ * What can be asked of a session that A2A-NET opened itself (`open`, `stop`, `answer` with an `option`), and of one in a window or of another program there
+ * (`stop`, `answer` with `answers` to what it asks its user); speaking goes through `sayInWindow` / `sayer`.
  */
 export type HarnessDoes =
   | { readonly do: 'open'; readonly harness: string; readonly session?: string; readonly folder?: string; readonly asksFirst: boolean; readonly name?: string; readonly model?: string; readonly effort?: string }
@@ -18,11 +18,14 @@ export type HarnessDoes =
   | { readonly do: 'answer'; readonly session: string; readonly key: string; readonly answers: readonly Answered[] }
 
 export type HarnessDid =
-  | { readonly ok: false; readonly code: string; readonly confirm?: string }
+  | { readonly ok: false; readonly code: string; readonly confirm?: string; readonly why?: string }
   | { readonly ok: true
       readonly id?: string
       readonly folder?: string
-      readonly stopped?: boolean
+      /** Whether its turn was seen to end. It had none when this is false: with `why: 'helpers'` it only waits for what it began beside the talk. */
+      readonly stopped?: boolean; readonly why?: 'helpers'
+      /** What became of the command that ran, when one did; and whether words that waited were taken up at once. */
+      readonly command?: 'ended' | 'goes-on'; readonly resumed?: true
       /** Not taken: it stands in the session's line, and is seen when the step at hand or the turn is over, where that is known. */
       readonly taken?: boolean; readonly until?: 'step' | 'turn' }
 
@@ -70,10 +73,14 @@ const cutStr = (s: string, max: number): { readonly text: string; readonly cut: 
 export class SessionsDoer {
   private readonly seen = new Map<string, { readonly fingerprint: string; readonly promise: Promise<HarnessDid> }>()
 
-  /** @param asked - hands over an answer to what a session in a window asks its user. */
+  /**
+   * @param asked - hands over an answer to what a session in a window asks its user.
+   * @param stops - ends the turn of a session that A2A-NET did not open.
+   */
   constructor(
     private readonly sessions: AcpSessions | undefined, private readonly log: { warn(format: string, ...args: unknown[]): void },
     private readonly asked?: (session: string, key: string, answers: readonly Answered[]) => Promise<HarnessDid>,
+    private readonly stops?: (session: string, request?: string) => Promise<HarnessDid>,
   ) {}
 
   do(what: HarnessDoes, request?: string): Promise<HarnessDid> {
@@ -94,9 +101,10 @@ export class SessionsDoer {
         const oldest = this.seen.keys().next().value
         if (oldest !== undefined) this.seen.delete(oldest)
       }
-      // Failed outcomes are not permanently cached so the caller can retry once the underlying condition clears.
+      // Failed outcomes are not permanently cached so the caller can retry once the underlying condition clears. A stop that was asked for, without its end being seen,
+      // is no such failure: asked for twice it might end the turn after.
       const dropIfFailed = (did?: HarnessDid) => {
-        if ((!did || !did.ok) && this.seen.get(request)?.promise === pending) this.seen.delete(request)
+        if (did?.ok !== true && did?.code !== 'stop-unconfirmed' && this.seen.get(request)?.promise === pending) this.seen.delete(request)
       }
       pending.then(dropIfFailed, () => dropIfFailed(undefined))
     }
@@ -115,6 +123,7 @@ export class SessionsDoer {
     const { sessions } = this
     try {
       if (what.do === 'answer' && what.answers !== undefined) return this.asked?.(what.session, what.key, what.answers).catch(fail) ?? Promise.resolve({ ok: false, code: 'gone' })
+      if (what.do === 'stop' && this.stops !== undefined && sessions?.list().some(({ id }) => id === what.session) !== true) return this.stops(what.session, request).catch(fail)
       if (sessions === undefined) return Promise.resolve({ ok: false, code: 'unknown-session' })
       switch (what.do) {
         case 'open':
@@ -184,8 +193,8 @@ export function readDid(what: HarnessDoes, value: unknown): HarnessDid | undefin
   if (!isRecord(value) || typeof value.ok !== 'boolean') return undefined
   if (!value.ok) {
     if (typeof value.code !== 'string' || !value.code || value.code.length > 64) return undefined
-    const confirm = typeof value.confirm === 'string' && /^[A-Z]{4}$/.test(value.confirm) ? value.confirm : undefined
-    return { ok: false, code: value.code, ...(confirm !== undefined ? { confirm } : {}) }
+    const confirm = typeof value.confirm === 'string' && /^[A-Z]{4}$/.test(value.confirm) ? value.confirm : undefined, why = isShort(value.why) ? value.why : undefined
+    return { ok: false, code: value.code, ...(confirm !== undefined ? { confirm } : {}), ...(why !== undefined ? { why } : {}) }
   }
   switch (what.do) {
     case 'open': {
@@ -194,7 +203,9 @@ export function readDid(what: HarnessDoes, value: unknown): HarnessDid | undefin
       return { ok: true, id: value.id, ...(folder !== undefined ? { folder } : {}) }
     }
     case 'stop':
-      return typeof value.stopped === 'boolean' ? { ok: true, stopped: value.stopped } : undefined
+      if (typeof value.stopped !== 'boolean') return undefined
+      if (!value.stopped) return { ok: true, stopped: false, ...(value.why === 'helpers' ? { why: value.why } : {}) }
+      return { ok: true, stopped: true, ...(value.command === 'ended' || value.command === 'goes-on' ? { command: value.command } : {}), ...(value.resumed === true ? { resumed: true as const } : {}) }
     case 'answer':
       return typeof value.taken === 'boolean' ? { ok: true, taken: value.taken, ...(!value.taken && (value.until === 'step' || value.until === 'turn') ? { until: value.until } : {}) } : undefined
   }

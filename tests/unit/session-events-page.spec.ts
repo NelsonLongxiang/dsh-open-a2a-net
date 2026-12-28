@@ -360,6 +360,12 @@ describe('a page of a Claude Code session', () => {
     expect(claudeCodeEventsPage(path, { ...ALL, said: true }).events.map(words)).toEqual(['counting', 'and the lids', 'and the|bottoms', 'from an older version', 'from a peer', 'look again'])
   })
 
+  it('has the line that Claude Code writes when its turn was ended in its window as the host\'s, and the same words in a sentence as whose they are', () => {
+    const lines = ['[Request interrupted by user]', '[Request interrupted by user for tool use]'], sentence = `${lines[0]!} is what it says`
+    const path = file('s.jsonl', jsonl([row('user', 'go on'), ...lines.map(line => row('user', [text(line)])), row('user', sentence, { origin: { kind: 'human' } })]))
+    expect(claudeCodeEventsPage(path, ALL).events.map(event => (event.data.source as { kind: string }).kind)).toEqual(['user', 'host', 'host', 'user']); expect(claudeCodeEventsPage(path, { ...ALL, said: true }).events.map(words)).toEqual(['go on', sentence])
+  })
+
   it('reads lines longer than a piece whole, wherever a piece begins', () => {
     const long = (sign: string): string => sign.repeat(1_200_000)
     const path = file('s.jsonl', jsonl([row('user', `一${long('箱')}`), row('assistant', [text(long('é'))]), row('user', 'short')])), { events } = claudeCodeEventsPage(path, { limit: 9, chars: 5_000_000 })

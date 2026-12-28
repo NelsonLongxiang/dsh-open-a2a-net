@@ -13,6 +13,6 @@ cat > "$ask.new" && mv "$ask.new" "$ask.json" || exit 0
 # The report program takes the question away when it is over. Started anew, it finds it again.
 while [ -e "$ask.json" ] && [ "$gone" -lt 60 ]; do
   if [ -e "$ask.answer" ]; then cat "$ask.answer"; exit 0; fi
-  heard || gone=$((gone + 1))
+  if heard; then gone=0; else gone=$((gone + 1)); fi
   sleep 1
 done

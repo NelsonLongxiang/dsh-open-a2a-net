@@ -9,7 +9,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { expect, it } from 'vitest'
 import { mkdtempSync } from '../temp-dirs.ts'
 import { eventsPageOf, plainLinesBack, type EventsPage } from '../../src/session-events-page.ts'
-import { indexedReader } from '../../src/reported-chats.ts'
+import { codexTurn, indexedReader } from '../../src/reported-chats.ts'
 import { readMachineReport, REPORT_BODY_MAX_BYTES, type MachineReport } from '../../src/machine-reports.ts'
 import { additionalSessions, SESSIONS_MAX } from '../../src/report-limits.ts'
 
@@ -154,6 +154,19 @@ it('limits the list and reply by source, keeps open threads, and rejects a log t
   linkSync(codexPath(dir, open), join(dir, 'alias'))
   expect(source.log(dir, open)).toBeUndefined()
   expect(await source.sessions(dir, [], open)).toEqual([])
+})
+
+it('the end of a Codex log tells the turn it is in, and whether a command runs in it', () => {
+  const path = join(home(), 'log.jsonl'), of = (...rows: object[]): unknown => { writeFileSync(path, lines(meta, ...rows)); return codexTurn(path) }
+  const starts = (turn_id = 'a'): object => event(1, { type: 'task_started', turn_id }), raw = (payload: object): object => ({ timestamp: time(2), type: 'response_item', payload })
+  const runs = raw({ type: 'custom_tool_call', call_id: 'c', name: 'exec', input: 'const r = await tools.exec_command({ cmd: "x" })' }), done = raw({ type: 'custom_tool_call_output', call_id: 'c', output: 'aborted' }), late = event(9, { type: 'item_completed', turn_id: 'a', item: {} })
+  expect([of(), of(starts()), of(starts(), runs), of(starts(), runs, done), of(starts(), late)]).toEqual([undefined, { id: 'a', runs: false }, { id: 'a', runs: true }, { id: 'a', runs: false }, { id: 'a', runs: false }])
+  // What a turn began beside the talk is written down after its end, and is no sign that it goes on.
+  for (const type of ['task_complete', 'turn_complete', 'turn_aborted', 'task_aborted']) { const ends = event(3, { type, turn_id: 'a' }); expect([of(starts(), runs, ends), of(starts(), runs, ends, late), of(starts(), ends, starts('b'))], type).toEqual([undefined, undefined, { id: 'b', runs: false }]) }
+  for (const [call, is] of [[{ type: 'function_call', name: 'shell', arguments: '{}' }, true], [{ type: 'custom_tool_call', name: 'exec', input: 'await tools.apply_patch("x")' }, false], [{ type: 'function_call', name: 'view_image', arguments: '{}' }, false]] as const) expect(of(starts(), raw({ ...call, call_id: 'd' })), call.name).toEqual({ id: 'a', runs: is })
+  // It began further back than is read here: the rows of its requests to the model tell it, and not what an earlier turn began.
+  const long = event(4, { type: 'item_completed', item: { text: 'x'.repeat(5 * 1024 * 1024) } }), request = { timestamp: time(5), type: 'token_usage_record', payload: { turn_id: 'b' } }
+  expect([of(starts('b'), long, request), of(starts('b'), long, request, late), of(starts('b'), long, late)]).toEqual([{ id: 'b', runs: false }, { id: 'b', runs: false }, undefined])
 })
 
 it('Pi Web follows the current branch across pages, through non-message entries, and shows only text', () => {

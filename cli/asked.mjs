@@ -61,7 +61,7 @@ export function asking(home, changed, every = 1_000) {
 
   return {
     start() {
-      mkdirSync(dir, { recursive: true, mode: 0o700 })
+      mkdirSync(dir, { recursive: true, mode: 0o700 }); chmodSync(dir, 0o700)
       // Under a name that stays the same over upgrades: this is what stands in Claude Code's settings.
       copyFileSync(fileURLToPath(new URL('./ask-hook.sh', import.meta.url)), at('hook.new')); chmodSync(at('hook.new'), 0o700); renameSync(at('hook.new'), at('hook.sh'))
       for (const name of readdirSync(dir)) if (/^on\.\d+$/.test(name) && !isThere(Number(name.slice(3)))) rmSync(at(name), { force: true })

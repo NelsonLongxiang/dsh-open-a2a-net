@@ -288,9 +288,41 @@ describe('held remote session control, unified sayInWindow path, host-owned erro
     const two = { ...asks, id: 'claude-code:asks-2' }, idle = { ...two, state: 'idle', why: undefined, waiting: undefined }; await told(asks, idle)
     expect(await h.call('POST', '/__dsh_a2a/user/sessions', h.tokens.tokRep, { machine: { id: 'ddeeff001122', name: 'Attic' }, home: '998877665544', sessions: [two] })).toMatchObject({ status: 200 })
     expect(await answer({ id: two.id, request_id: 'w-4' })).toMatchObject({ status: 504, json: { code: 'machine-silent', error: 'Attic did not answer in time' } })
+    // It is not connected: nothing of it was accepted.
+    expect(readFileSync(h.auditPath, 'utf8').trim().split('\n').map(line => JSON.parse(line) as Record<string, unknown>).filter(line => line.request_id === 'w-4').map(line => [line.outcome, line.code])).toEqual([['refused', 'machine-silent']])
     await told(asks, two); expect(await answer({ id: two.id, request_id: 'w-5' })).toMatchObject({ status: 409, json: { code: 'ambiguous-session' } }); expect(seen).toHaveLength(1)
     // When it is over the machine tells so, and nothing is handed to it any more.
     await told({ ...asks, state: 'working', why: undefined, waiting: undefined }); expect(await answer({ request_id: 'w-3' })).toMatchObject({ status: 409, json: { code: 'gone' } })
+  })
+
+  it('ends the turn of a session in a window of another machine, and says what became of it in words of its own', async () => {
+    const h = await startHost(), seen: Array<Record<string, unknown>> = [], row = { harness: 'claude-code', name: 'x', state: 'working', say: true }, all = { steer: true, queue: true, stop: true }, alone = 'codex:0a1b2c3d-1111-4222-8333-444455556666'
+    expect(await h.call('POST', '/__dsh_a2a/user/sessions', h.tokens.tokRep, { machine: h.machine, home: h.home, sessions: [
+      { ...row, id: 'claude-code:one', ways: all }, { ...row, id: 'claude-code:older' }, { ...row, id: 'claude-code:away', ways: { steer: true, stop: 'no-entry' } }, { ...row, id: alone, harness: 'codex', delivery: 'native', ways: { steer: 'no-server', queue: true, stop: 'no-server' } }, { ...row, id: 'claude-code:odd', ways: { steer: true, stop: 'some-day' } },
+      { id: 'claude-code:shut', harness: 'claude-code', name: 'x', state: 'working', mute: 'window', ways: all },
+    ] })).toMatchObject({ status: 200 })
+    const stop = (id: string, request_id?: string, tok = h.tokens.tokPrompt) => h.call('POST', '/__dsh_a2a/user/session/stop', tok, { id, request_id }), answers = (did: object): void => { h.setResponder(async ask => { seen.push(ask); return { did } }) }
+    for (const [n, [did, told]] of ([
+      [{ ok: true, stopped: true, command: 'ended', more: 1 }, { stopped: true, command: 'ended' }], [{ ok: true, stopped: true, command: 'goes-on', resumed: true }, { stopped: true, command: 'goes-on', resumed: true }], [{ ok: true, stopped: false, why: 'helpers' }, { stopped: false, why: 'helpers' }],
+    ] as const).entries()) { answers(did); expect(await stop('claude-code:one', `s-${n}`)).toEqual({ status: 200, json: { ok: true, id: 'claude-code:one', ...told, request_id: `s-${n}` } }) }
+    expect(seen.map(ask => [ask.does, ask.request, ask.browser])).toEqual([0, 1, 2].map(n => [{ do: 'stop', session: 'claude-code:one' }, `s-${String(n)}`, undefined])); expect(await stop('claude-code:one', 's-0')).toMatchObject({ status: 200, json: { stopped: true, replayed: true } }); expect(seen).toHaveLength(3)
+    // What stood in the way there comes back with its reason, and may be tried again under the same number.
+    for (const [did, status, told] of [
+      [{ ok: false, code: 'window', why: 'draft', error: 'theirs' }, 409, { code: 'window', why: 'draft' }], [{ ok: false, code: 'no-stop', why: 'no-server' }, 409, { code: 'no-stop', why: 'no-server' }],
+      [{ ok: false, code: 'unknown-session' }, 404, { code: 'unknown-session' }], [{ ok: false, code: 'no-stop', why: 'toString' }, 502, { code: 'failed' }],
+    ] as const) { answers(did); const got = await stop('claude-code:one', 's-again'); expect(got, JSON.stringify(did)).toMatchObject({ status, json: { ok: false, next: expect.any(String), ...told } }); expect(JSON.stringify(got)).not.toContain('theirs') }
+    // A stop that was asked for, without its end being seen, is told again under its number, and not asked for a second time: the turn after might be the one that ends.
+    seen.length = 0; answers({ ok: false, code: 'stop-unconfirmed' }); const unseen = await stop('claude-code:one', 's-unseen'); expect(unseen).toMatchObject({ status: 503, json: { ok: false, code: 'stop-unconfirmed', next: expect.stringContaining('new request_id') } })
+    answers({ ok: true, stopped: true }); expect(await stop('claude-code:one', 's-unseen')).toEqual({ status: 503, json: { ...unseen.json, replayed: true } }); expect(seen).toHaveLength(1); expect(await stop('claude-code:one', 's-new')).toMatchObject({ status: 200, json: { stopped: true } })
+    // Where the list says that it cannot be, its machine is not asked.
+    seen.length = 0; for (const [id, told] of [['claude-code:older', { code: 'no-stop', why: 'older' }], ['claude-code:away', { code: 'no-stop', why: 'no-entry' }], [alone, { code: 'no-stop', why: 'no-server' }], ['claude-code:odd', { code: 'no-stop', why: 'no-entry' }], ['claude-code:shut', { code: 'window', why: 'window' }]] as const) expect(await stop(id), id).toMatchObject({ status: 409, json: told })
+    expect(await stop('claude-code:gone')).toMatchObject({ status: 404, json: { code: 'unknown-session' } }); expect(await stop('claude-code:one', 's-9', h.tokens.tokVoice)).toMatchObject({ status: 403, json: { code: 'owner-delegate-scope' } }); expect(seen).toEqual([])
+    expect(readFileSync(h.auditPath, 'utf8').trim().split('\n').map(line => JSON.parse(line) as Record<string, unknown>).filter(line => line.action === 'stop' && line.request_id === 's-again').slice(0, 2)).toMatchObject([{ phase: 'accepted', target: 'claude-code:one' }, { phase: 'delivery-failed', code: 'window', why: 'draft' }])
+    // Its machine is not connected: nothing was accepted. Several machines tell of it: nobody knows which one is meant.
+    const attic = (id: string) => h.call('POST', '/__dsh_a2a/user/sessions', h.tokens.tokRep, { machine: { id: 'ddeeff001122', name: 'Attic' }, home: '998877665544', sessions: [{ ...row, id, ways: all }] })
+    await attic('claude-code:far'); expect(await stop('claude-code:far', 's-far')).toMatchObject({ status: 504, json: { code: 'machine-silent', error: 'Attic did not answer in time' } })
+    expect(readFileSync(h.auditPath, 'utf8').trim().split('\n').map(line => JSON.parse(line) as Record<string, unknown>).filter(line => line.request_id === 's-far').map(line => [line.outcome, line.code])).toEqual([['refused', 'machine-silent']])
+    await attic('claude-code:one'); expect(await stop('claude-code:one', 's-two')).toMatchObject({ status: 409, json: { code: 'ambiguous-session' } }); expect(seen).toEqual([])
   })
 
   it('enforces list-only redaction, DSH/ACP boundaries, owner-voice gates, and in-flight coalescing', async () => {
@@ -299,7 +331,7 @@ describe('held remote session control, unified sayInWindow path, host-owned erro
     // session.list-only delegate strips folder and asks; GET /user/sessions has no openers; GET /user/session/open requires session.owner-voice and returns machines (no here when dshOpen absent)
     const full = await h.call('GET', '/__dsh_a2a/user/sessions', h.tokens.tokVoice)
     const heldFull = (full.json.sessions as Array<Record<string, unknown>>).find(s => s.id === 'antigravity:held-1')!
-    expect(heldFull).toMatchObject({ can: ['read', 'say', 'stop'], folder: '/tmp/work' })
+    expect(heldFull).toMatchObject({ can: ['read', 'say', 'queue', 'stop'], cannot: { steer: 'no-entry' }, folder: '/tmp/work' })
     expect(heldFull.canSteer).toBeUndefined()
     expect(heldFull.cannotSay).toBeUndefined()
     expect((heldFull.waiting as Array<Record<string, unknown>>)[0]?.key).toBe('k1')
@@ -320,9 +352,9 @@ describe('held remote session control, unified sayInWindow path, host-owned erro
     expect(await h.call('GET', '/__dsh_a2a/user/session/open', h.tokens.tokPrompt)).toMatchObject({ status: 403, json: { code: 'owner-voice-required' } })
     expect(await h.call('GET', '/__dsh_a2a/user/session/open', h.tokens.tokLegacy)).toMatchObject({ status: 403, json: { code: 'owner-voice-required' } })
 
-    // Non-held scanned session: prompt stays on sayInWindow (504 machine-silent), stop/answer(option) return 409 not-held
+    // Non-held scanned session: prompt stays on sayInWindow (504 machine-silent), answer(option) returns 409 not-held; a stop says that nothing can be typed there
     expect(await h.call('POST', '/__dsh_a2a/user/session/prompt', h.tokens.tokVoice, { id: 'claude-code:scan-1', mode: 'queue', text: 'hi', speaker: OWNER_SPEAKER, request_id: 'w-scan', browser: BROWSER })).toMatchObject({ status: 504, json: { code: 'machine-silent' } })
-    expect(await h.call('POST', '/__dsh_a2a/user/session/stop', h.tokens.tokPrompt, { id: 'claude-code:scan-1' })).toMatchObject({ status: 409, json: { code: 'not-held' } })
+    expect(await h.call('POST', '/__dsh_a2a/user/session/stop', h.tokens.tokPrompt, { id: 'claude-code:scan-1' })).toMatchObject({ status: 409, json: { code: 'window', why: 'off' } })
     expect(await h.call('POST', '/__dsh_a2a/user/session/answer', h.tokens.tokVoice, { id: 'claude-code:scan-1', key: 'k1', option: 'once', speaker: OWNER_SPEAKER, request_id: 'a-scan', browser: BROWSER })).toMatchObject({ status: 409, json: { code: 'not-held' } })
 
     // Reusing stop request_id across held and DSH sessions conflicts 409

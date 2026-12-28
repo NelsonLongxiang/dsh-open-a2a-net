@@ -188,6 +188,9 @@ function antigravityName(home, id, pid) {
   const name = title === undefined ? undefined : (json(title) ?? title.slice(1, -1)).replace(/\s+/g, ' ').trim()
   return name || basename(cwdOf(pid) ?? id)
 }
+/** How long the log of a conversation was when its window showed that a turn was over of which the log tells nothing: one stopped before anything was answered. */
+const overAt = new Map()
+export const turnIsOver = (id, length) => { overAt.set(id, length) }
 /** The conversations that are open in Antigravity's CLI; without those started in a folder named in `skip`. */
 export function antigravitySessions(home, skip = []) {
   const dir = antigravity(home, 'presence'), locks = existsSync(dir) ? readdirSync(dir).filter(name => name.endsWith('.lock')) : []
@@ -198,7 +201,8 @@ export function antigravitySessions(home, skip = []) {
     else if (line.startsWith('n')) held.set(basename(line, '.lock'), pid)
   }
   return [...held].filter(([, by]) => skip.length === 0 || !startedIn(cwdOf(by), skip)).map(([id, by]) => {
-    const log = endOf(antigravityLog(home, id), antigravityTells), stands = log.stands === 'error' && Date.now() - log.at < TRIES_AGAIN_MS ? 'working' : log.stands ?? 'idle'
+    const log = endOf(antigravityLog(home, id), antigravityTells), over = overAt.has(id) && log.path !== undefined && statSync(log.path).size === overAt.get(id)
+    const stands = over ? 'idle' : log.stands === 'error' && Date.now() - log.at < TRIES_AGAIN_MS ? 'working' : log.stands ?? 'idle'
     const state = stands === 'dialog' || stands === 'error' ? { state: 'stopped', why: stands } : { state: stands, ...(stands === 'working' ? { since: log.began } : {}) }
     return rowOf(home, 'antigravity', id, { pid: Number(by), works: () => cwdOf(by), name: antigravityName(home, id, by), state, log, tells: antigravityTells })
   })
@@ -215,10 +219,10 @@ const indexed = (kind, more = {}) => ({
   },
 })
 
-/** Unified registry of reportable harnesses: discovery, shell id, native delivery opt-in, and queue timing (`until`). */
+/** Unified registry of reportable harnesses: discovery, shell id, native delivery opt-in, queue timing (`until`), and what can be done in a window with the turn it is in (`ways`). */
 export const HARNESSES = {
-  'claude-code': { byDefault: true, canSendTo: true, untilQueued: 'step', sessions: claudeCodeSessions, log: claudeCodeLog, tells: claudeCodeTells, shell: 'CLAUDE_CODE_SESSION_ID' },
-  antigravity: { byDefault: true, untilQueued: 'turn', sessions: antigravitySessions, log: antigravityLog, tells: antigravityTells, shell: 'ANTIGRAVITY_CONVERSATION_ID' },
+  'claude-code': { byDefault: true, canSendTo: true, untilQueued: 'step', ways: { steer: true, stop: true }, sessions: claudeCodeSessions, log: claudeCodeLog, tells: claudeCodeTells, shell: 'CLAUDE_CODE_SESSION_ID' },
+  antigravity: { byDefault: true, untilQueued: 'turn', ways: { steer: true, queue: true, stop: true }, sessions: antigravitySessions, log: antigravityLog, tells: antigravityTells, shell: 'ANTIGRAVITY_CONVERSATION_ID' },
   codex: indexed('codex'),
   'pi-web': indexed('pi-web', { untilQueued: 'turn' }),
 }

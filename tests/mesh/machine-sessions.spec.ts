@@ -367,6 +367,8 @@ describe('a2a-net user report --interval --open', () => {
     await waitFor(() => readLog(sb.logFile).some(e => e.event === 'turn-done' && e.text === '/status check'))
     expect((await host.ask({ does: { do: 'answer', session: sid, key: 'missing-k', option: 'once' }, request: 'ans-req-1' })).did).toEqual({ ok: false, code: 'gone' })
     expect((await host.ask({ does: { do: 'stop', session: sid } })).did).toEqual({ ok: true, stopped: false })
+    // One that this machine did not tell of is no business of the host's.
+    expect((await host.ask({ does: { do: 'stop', session: 'claude-code:none' } })).did).toEqual({ ok: false, code: 'unknown-session' })
 
     // said.jsonl records open and answer lines (no raw prompt text)
     const saidLines = readFileSync(join(sb.cliHome, 'said.jsonl'), 'utf8')

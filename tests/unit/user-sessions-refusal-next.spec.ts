@@ -42,7 +42,7 @@ describe('userSessionRefusalNext (#282 S1)', () => {
       'unknown-session', 'archived', 'not-joined', 'not-live', 'no-model-api',
       'not-saved', 'action', 'then', 'expires', 'when', 'full', 'no-release', 'not-armed',
       'mode', 'text', 'text-too-long', 'request-id', 'request-id-conflict', 'busy',
-      'no-idle-signal', 'state-unavailable', 'no-cancel-api', 'stop-unconfirmed', 'deliver-failed',
+      'no-idle-signal', 'state-unavailable', 'no-cancel-api', 'stop-unconfirmed', 'no-stop', 'deliver-failed',
       'report', 'machines-full', 'machine', 'not-readable', 'machine-silent',
       'skip', 'key', 'taken', 'ticket', 'no-queue-api', 'withdraw-failed',
       'speaker', 'speaker-not-open', 'owner-voice-required', 'owner-deputy-required', 'owner-deputy-not-open', 'deputy-goal', 'time-zone',
@@ -68,6 +68,7 @@ describe('userSessionRefusalNext (#282 S1)', () => {
     expect(mapped.size).toBe(knownCodes.length)
     expect(userSessionRefusalNext('no-schedules', 'version')).not.toBe(userSessionRefusalNext('no-schedules', 'absent'))
     expect(userSessionRefusalNext('no-schedules', 'version')).not.toBe(fallback)
+    expect(new Set(['older', 'no-server', 'no-entry'].map(why => userSessionRefusalNext('no-stop', why))).size).toBe(3)
   })
 })
 

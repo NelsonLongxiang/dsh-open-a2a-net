@@ -22,7 +22,7 @@ import { SESSION_ID_SHAPE } from './session-log-page.ts'
 import { sessionEventsView, turnBegan, type IndexedEvents, type SessionEventSource } from './session-events.ts'
 import { OWNER_REQUEST_ID, readSpeaker, scopeRefusal, type OnBehalfOf, type OwnerAction, type Speaker } from './superagent/host/owner-delegate-scope.ts'
 import type { Machine } from './machine.ts'
-import { isHeldSession, type OwnerMatter, type ReportedSession, type SessionElsewhere } from './machine-reports.ts'
+import { turnWays, type OwnerMatter, type ReportedSession, type SessionElsewhere } from './machine-reports.ts'
 import type { BrokenOff } from './session-events-page.ts'
 import { rests, type Pickup } from './goal-pickup.ts'
 import { imageAuditFields, validateImagesField, type SessionImages } from './session-images.ts'
@@ -568,8 +568,13 @@ export interface UserSessionRow extends Omit<ReportedSession, 'state'> {
   readonly activeAt?: number
   /** The machine it runs on, and for one that another machine tells of when that was. */
   readonly machine?: Machine & { readonly seenAt?: number }
-  /** What the owner can do with it from here: `read` a page of it, `say` something to it, `via` speak as a deputy, `stop` its turn, choose its `model`. */
+  /**
+   * What the owner can do with it from here: `read` a page of it, `say` something to it, `via` speak as a deputy, `stop` its turn, choose its `model`. Of a session on another
+   * machine also whether words can go into the turn at hand (`steer`) and wait for its end (`queue`): a session of this host takes both.
+   */
   readonly can: readonly string[]
+  /** Of a session on another machine: why words cannot go into the turn at hand, or the turn not be ended. */
+  readonly cannot?: { readonly steer?: string; readonly stop?: string }
 }
 
 /** What the list needs beyond UserSessionsDeps. */
@@ -640,11 +645,13 @@ export function listUserSessions(deps: UserSessionListDeps, filter: { team?: str
       ...(live ? seat : queued > 0 ? { queued } : {}), ...(said !== undefined ? { said } : {}), ...(mtimeMs !== undefined ? { mtimeMs } : {}),
     })
   }
-  const told = (filter.team === undefined ? deps.reported?.() ?? [] : []).map(({ reporter, say, images, files, ...row }): UserSessionRow => {
-    const canSay = !row.ambiguous && row.state !== 'lost' && say === true && deps.says?.(reporter) === true
+  const told = (filter.team === undefined ? deps.reported?.() ?? [] : []).map((all): UserSessionRow => {
+    const { reporter, say, images, files, ways: _, ...row } = all, says = deps.says?.(reporter) === true, canSay = !row.ambiguous && row.state !== 'lost' && say === true && says
+    const ways = Object.entries(turnWays(all, says, deps.does?.(reporter) === true)), cannot = ways.filter(([way, can]) => way !== 'queue' && can !== true)
     return {
       ...row, team: null, joined: false, live: row.state !== 'lost', archived: false, role: null,
-      can: [...(!row.ambiguous && deps.reads?.(reporter) === true ? ['read'] : []), ...(!row.ambiguous && files === true && deps.files?.(reporter) === true ? ['files'] : []), ...(canSay ? ['say'] : []), ...(canSay && images === true && row.delivery !== 'native' ? ['image'] : []), ...(isHeldSession(row) && row.state !== 'lost' && deps.does?.(reporter) === true ? ['stop'] : [])],
+      can: [...(!row.ambiguous && deps.reads?.(reporter) === true ? ['read'] : []), ...(!row.ambiguous && files === true && deps.files?.(reporter) === true ? ['files'] : []), ...(canSay ? ['say'] : []), ...(canSay && images === true && row.delivery !== 'native' ? ['image'] : []), ...ways.flatMap(([way, can]) => can === true ? [way] : [])],
+      ...(cannot.length > 0 ? { cannot: Object.fromEntries(cannot) } : {}),
     }
   })
   const newest = (a: UserSessionRow, b: UserSessionRow): number => (b.mtimeMs ?? 0) - (a.mtimeMs ?? 0) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)

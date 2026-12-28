@@ -6,7 +6,7 @@ import { dirname, join } from 'node:path'
 import { gunzipSync } from 'node:zlib'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { waitsOf, wordSteps } from '../../src/session-events-page.ts'
-import { deskWith, SCREENS, type Desk } from '../desk.ts'
+import { AT_WORK, deskWith, SCREENS, SENDING, type Desk } from '../desk.ts'
 
 // This desk supplies a fake osascript. Never open the host's real Windows confirmation dialog.
 vi.mock('node:os', async original => ({ ...await original<typeof import('node:os')>(), platform: () => 'darwin' }))
@@ -30,7 +30,7 @@ async function at(first: Partial<Desk> = {}, more: object = {}) {
     places: () => bySomebody().map(({ place }) => place), whose: (place: number) => program.whose(desk.id, place),
     /** The report with this session's row, or without one. */
     settle: (row?: object) => { program.settle(row === undefined ? [] : [{ id: 'claude-code:other', state: 'idle', mtimeMs: 0 }, { id: desk.id, ...row }]) },
-    say: (text: string, more: object = {}) => program({ session: desk.id, text, request_id: `r-${String(++n)}`, browser: MINE, ...more }),
+    say: (text: string, more: object = {}) => program({ session: desk.id, text, request_id: `r-${String(++n)}`, browser: MINE, ...more }), stop: () => program.stop(desk.id),
     notes: () => existsSync(file('said.jsonl')) ? readFileSync(file('said.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line) as Record<string, any>) : [],
   }
 }
@@ -301,6 +301,99 @@ describe('words that were typed', () => {
     const d = await at(); await d.say('a secret plan', { request_id: 'one' })
     const line = { at: expect.any(String), request_id: 'one', session: 'claude-code:one', browser: { name: MINE.name, mark: 'aaaaaaaa' }, characters: 13, words: expect.stringMatching(/^[0-9a-f]{64}$/), window: 'Terminal ttys901', typed: true }
     expect(d.notes()).toEqual([line, { ...line, delivered: 'steered', place: 0 }]); expect(readFileSync(d.file('said.jsonl'), 'utf8')).not.toContain('secret'); expect(statSync(d.file('said.jsonl')).mode & 0o777).toBe(0o600)
+  })
+})
+
+describe('while a session works', () => {
+  const STOP = '\u001b[27u\r', SENDS = '\u001bm\r', not = (why: string): object => ({ ok: false, code: 'window', why }), claude = (more: object = {}, box = ''): string => SCREENS['claude-code'](box, more)
+  /** Its records and its window say so. */
+  const working = async (first: Partial<Desk> = {}, more: object = {}) => {
+    const harness = first.harness ?? 'claude-code', d = await at({ screen: SCREENS[harness]('', { foot: AT_WORK[harness] }), ...first }, more)
+    if (harness === 'claude-code') d.session({ status: 'busy' }); else d.log({ type: 'USER_INPUT', step_index: 1, content: 'sort the boxes' })
+    const { HARNESSES } = await import('../../cli/report.mjs')
+    return { ...d, state: (): string => HARNESSES[harness].sessions(d.home).find((row: { id: string }) => row.id === d.id).state }
+  }
+
+  it.each(['claude-code', 'antigravity'] as const)('one press of Escape in its window ends the turn of %s, and that is told once its records say so', async harness => {
+    for (const by of ['Terminal', 'tmux'] as const) {
+      const d = await working({ harness, by }); expect(await d.stop()).toEqual({ ok: true, stopped: true, command: 'ended' }); expect(d.typed()).toEqual([STOP])
+      expect(d.notes()).toEqual([{ at: expect.any(String), do: 'stop', session: d.id, window: `${by} ttys901` }])
+      // At rest the same keys would send what stands half typed.
+      d.set({ screen: SCREENS[harness]('half') }); expect(await d.stop()).toEqual({ ok: true, stopped: false }); expect(d.typed()).toHaveLength(1); expect(await d.say('go on')).toEqual(harness === 'antigravity' ? { code: 'window', why: 'draft' } : { delivered: 'steered' })
+    }
+  })
+  it('what stands half typed is put aside first, and where that cannot be nothing is pressed', async () => {
+    const d = await working({ screen: claude({ foot: AT_WORK['claude-code'] }, 'half') }); expect(await d.stop()).toMatchObject({ stopped: true }); expect(d.typed()).toEqual([`${ASIDE}${STOP}`])
+    const agy = await working({ harness: 'antigravity', screen: SCREENS.antigravity('half', { foot: AT_WORK.antigravity }) }); expect(await agy.stop()).toEqual(not('draft')); expect(agy.typed()).toEqual([])
+  })
+  it.each<[string, Partial<Desk>, object, object]>([
+    ['its window shows it at rest', { screen: claude({ above: '\n✻ Brewed for 3s · done 11:03 · 1 shell still running' }) }, {}, { ok: true, stopped: false }],
+    ['only helpers of it still run', { screen: claude({ above: '\n✻ Waiting for 1 background agent to finish' }) }, {}, { ok: true, stopped: false, why: 'helpers' }],
+    ['its window shows nothing of a turn', { screen: claude() }, {}, not('view')],
+    ['something else lies over its box', { screen: `${claude({ foot: AT_WORK['claude-code'] })}${'  more\n'.repeat(12)}` }, {}, not('view')],
+    ['it asks something', {}, { status: 'waiting' }, not('dialog')],
+    ['it has ended', {}, { pid: 99_999_999 }, not('exited')],
+    ['it runs in no window of this machine', { by: 'sshd' }, {}, not('window')],
+    ['macOS does not let the Terminal be controlled', { allowed: false }, {}, not('access')],
+  ])('nothing is pressed where %s', async (_where, first, session, told) => {
+    const d = await working(first); if (Object.keys(session).length > 0) d.session(session); expect(await d.stop()).toEqual(told); expect(d.typed()).toEqual([]); expect(d.notes()).toEqual([])
+  })
+  it('nor where typing is not switched on', async () => { const d = await working({}, { says: false }); expect(await d.stop()).toEqual(not('off')); expect(d.typed()).toEqual([]) })
+  it('of a turn that was ended in the middle of its words, or before there were any, no command is told', async () => {
+    for (const first of [{ stops: 'words' }, { stops: 'turn' }, { stops: 'turn', harness: 'antigravity' }] as const) { const d = await working(first); expect(await d.stop(), JSON.stringify(first)).toEqual({ ok: true, stopped: true }); expect(d.state()).toBe('idle') }
+  })
+  it('what its log says of the end is waited for a moment when its state says so first', async () => {
+    const d = await working({ stops: 'lost' }), over = d.stop(); await vi.waitFor(() => { expect(d.typed()).toEqual([STOP]) }, { timeout: 10_000, interval: 50 })
+    d.session({ statusUpdatedAt: Date.now() }); await new Promise(go => { setTimeout(go, 400) }); d.log({ type: 'user', message: { content: [{ type: 'text', text: '[Request interrupted by user for tool use]' }] } }); expect(await over).toEqual({ ok: true, stopped: true, command: 'ended' })
+  }, 20_000)
+  it('asked for twice at once it is pressed once: the second finds the session at rest', async () => {
+    const d = await working(); expect(await Promise.all([d.stop(), d.stop()])).toEqual([{ ok: true, stopped: true, command: 'ended' }, { ok: true, stopped: false }]); expect(d.typed()).toEqual([STOP])
+  })
+  it('words that waited and are not taken up are not told as begun, nor what somebody says there since', async () => {
+    const d = await working(), ended = { ok: true, stopped: true, command: 'ended' }; d.log(enqueued('and on')); hurry(); expect(await d.stop()).toEqual(ended)
+    for (const harness of ['claude-code', 'antigravity'] as const) { const other = await working({ harness, next: 'something new' }); expect(await other.stop()).toEqual(ended); expect(other.state()).toBe('working') }
+  })
+  it.each([['claude-code', 'command', 'waited'], ['antigravity', 'command', 'waited'], ['antigravity', 'turn', 'waited'], ['antigravity', 'command', 'was on its way']] as const)('what stood in line in %s is taken up by itself once the turn is ended (%s; it %s), and that is told too', async (harness, stops, how) => {
+    const waits = SCREENS.antigravity('', { waits: ['and on'], foot: AT_WORK.antigravity }), screen = how === 'waited' ? waits : waits.replace(' (alt+m to send immediately)', `\n${SENDING}`)
+    const d = await working({ harness, stops, next: 'and on', ...(harness === 'antigravity' ? { screen } : {}) }); if (harness === 'claude-code') d.log(enqueued('and on'))
+    expect(await d.stop()).toEqual({ ok: true, stopped: true, ...(stops === 'command' ? { command: 'ended' } : {}), resumed: true }); expect(d.typed()).toEqual([STOP]); expect(d.state()).toBe('working')
+  })
+  it('a turn that goes on all the same is told as not seen to end, and nothing is pressed a second time', async () => {
+    for (const harness of ['claude-code', 'antigravity'] as const) { const d = await working({ harness, stops: 'lost' }); hurry(); expect(await d.stop()).toEqual({ ok: false, code: 'stop-unconfirmed' }); expect(d.typed()).toEqual([STOP]) }
+  }, 20_000)
+  it('a key that may have been pressed although the pressing went wrong is looked for all the same', async () => {
+    const d = await working({ breaks: 'after' }); expect(await d.stop()).toEqual({ ok: true, stopped: true, command: 'ended' }); expect(d.logged).toEqual([expect.stringContaining('the key to stop claude-code:one went wrong')])
+  })
+  it('a turn that Antigravity\'s CLI wrote nothing down of is over on the list as well, until something new stands in its log', async () => {
+    const d = await working({ harness: 'antigravity', stops: 'turn' }); expect(d.state()).toBe('working'); await d.stop(); expect(d.state()).toBe('idle'); d.log({ type: 'USER_INPUT', step_index: 2, content: 'go on' }); expect(d.state()).toBe('working')
+  })
+  it('words go into the turn at hand in Antigravity\'s CLI by the key that its window names for them, when that is wanted', async () => {
+    const d = await working({ harness: 'antigravity', takes: 'later' }), into = { mode: 'steer' }, waits = { delivered: 'queued', until: 'turn' }
+    // It reads them when the step at hand is done.
+    expect(await d.say('more', into)).toEqual({ delivered: 'queued', until: 'step' }); expect(d.typed()).toEqual([`${pasted('more')}\r`, SENDS])
+    // They are to wait, or the page is one that does not say.
+    for (const mode of ['queue', undefined]) expect(await d.say('and more', { mode })).toEqual(waits); expect(d.typed().slice(2)).toEqual(Array(2).fill(`${pasted('and more')}\r`))
+    // The window names no key; the key does nothing; and what was taken up at once needs none.
+    const fresh = SCREENS.antigravity('', { foot: AT_WORK.antigravity }); d.set({ screen: fresh, next: '', unnamed: true }); expect(await d.say('then', into)).toEqual(waits); expect(d.typed()).toHaveLength(5)
+    d.set({ screen: fresh, next: '', unnamed: false, stops: 'lost' }); hurry(); expect(await d.say('then on', into)).toEqual(waits); expect(d.typed().slice(5)).toEqual([`${pasted('then on')}\r`, SENDS])
+    d.set({ screen: fresh, takes: 'works' }); expect(await d.say('at last', into)).toEqual({ delivered: 'steered' }); expect(d.typed()).toHaveLength(8)
+    d.set({ screen: fresh, next: '', takes: 'later', stops: 'command', done: true }); expect(await d.say('just then', into)).toEqual({ delivered: 'steered' }); expect(d.typed()).toHaveLength(10)
+  }, 20_000)
+  it('and count as read there as soon as its log has them, a moment after that key', async () => {
+    const d = await working({ harness: 'antigravity', takes: 'later', stops: 'lost' }), said = d.say('soon', { mode: 'steer' }); await vi.waitFor(() => { expect(d.typed()).toEqual([`${pasted('soon')}\r`, SENDS]) }, { timeout: 10_000, interval: 50 })
+    await new Promise(go => { setTimeout(go, 500) }); d.log({ type: 'USER_INPUT', step_index: 9, content: 'soon' }); expect(await said).toEqual({ delivered: 'steered' })
+  }, 20_000)
+  it('Claude Code reads them before its next step, whichever is wanted', async () => {
+    const d = await working({ takes: 'log' }); for (const mode of ['steer', 'queue']) expect(await d.say(mode, { mode })).toEqual({ delivered: 'queued', until: 'step' }); expect(d.typed()).toEqual(['steer', 'queue'].map(text => `${pasted(text)}\r`))
+  })
+  it('its window says so in the line under the box, and where that is cut short in the last line above it that turns', async () => {
+    const { turnOf } = await at(), foot = '  ⏵⏵ bypass permissions on · gh auth login for PR status ·', tip = '\n  ⎿  Tip: Ask Claude to turn a plan or design doc into an\n     artifact, a web page you can open in your browser\n', seen = (more: object): unknown => turnOf('claude-code', claude(more))
+    expect(seen({ foot: AT_WORK['claude-code'] })).toBe('works')
+    for (const above of ['✽ Undulating…', '· Undulating… (0s · ↓ 23 tokens · thinking)', `✻ Undulating… (2s · ↓ 201 tokens · thought for 1s)${tip}`]) expect(seen({ foot, above: `\n${above}\n` }), above).toBe('works')
+    // Whatever turned before the last of them is over.
+    expect(seen({ foot, above: `\n✻ Undulating… (2s)\n\n⏺ an answer\n\n✻ Brewed for 0s · done 11:03 · 1 shell still running\n` })).toBe('rest'); expect(seen({ foot, above: `\n✻ Waiting for 2 background agents to finish\n${tip}` })).toBe('helpers'); expect(seen({ foot })).toBeUndefined()
+    const agy = (foot: string): unknown => turnOf('antigravity', SCREENS.antigravity('', { foot })); expect([AT_WORK.antigravity, '  Press up to edit queued messages', '? for shortcuts                    auto · Gemini Neon · high', 'esc to dismiss', '                 Gemini Neon · high'].map(agy))
+      .toEqual(['works', 'works', 'rest', undefined, undefined])
   })
 })
 

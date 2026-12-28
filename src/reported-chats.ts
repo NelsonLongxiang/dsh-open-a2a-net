@@ -252,6 +252,26 @@ export class CodexAsks {
   }
 }
 
+/**
+ * The turn Codex is in, as the end of its log tells it: its number, and whether a command `runs` in it. Undefined when it is in none. What a turn began beside the talk
+ * may end long after it: its row stands in a later turn then and has the number of the earlier one. One that began further back than is read here shows by its other rows.
+ */
+export function codexTurn(path: string): { readonly id: string; readonly runs: boolean } | undefined {
+  const done = new Set<unknown>()
+  let last: string | undefined, runs = false
+  for (const { text } of plainLinesBack(path, undefined, TAIL_BYTES)) {
+    if (!text.includes('"turn_id"') && !text.includes('"call_id"')) continue
+    const { type, payload } = parse(text), { type: what, turn_id: turn, call_id: call, name, input, output } = object(payload)
+    if (type === 'response_item' && output !== undefined) done.add(call)
+    else if (type === 'response_item' && !done.has(call) && (/^(shell|shell_command|exec_command)$/.test(String(name)) || (name === 'exec' && /\btools\.exec_command\(/.test(String(input))))) runs = true
+    if (typeof turn !== 'string') continue
+    if (/^(task|turn)_(complete|aborted)$/.test(String(what))) return undefined
+    if (/^(task|turn)_started$/.test(String(what))) return { id: turn, runs }
+    if (what !== 'item_completed') last ??= turn
+  }
+  return last === undefined ? undefined : { id: last, runs }
+}
+
 function summary(kind: ChatKind, file: Candidate, meta: Fields, waits: readonly OwnerMatter[], live?: Live): ReportedSession {
   const read = chatReader(kind)
   let latest: ChatEntry | undefined, since: number | undefined, said: ReportedSession['said']

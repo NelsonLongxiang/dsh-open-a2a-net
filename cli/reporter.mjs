@@ -110,7 +110,7 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
           } catch { except += '; delivery unavailable: ' + harness + (harness === 'codex' ? ' (set A2A_CODEX_BIN to the full path of a codex.exe that has "queue")' : '') }
         }
         // Without a way in, what Codex asks can only be answered where it runs.
-        return rows.map(row => ({ ...row, ...given, ...(next.has(row.id) ? { say: true, delivery: 'native' } : { waiting: row.waiting?.map(({ key, questions, ...matter }) => matter) }) }))
+        return rows.map(row => ({ ...row, ...given, ...(next.has(row.id) ? { say: true, delivery: 'native', ways: next.get(row.id).ways } : { waiting: row.waiting?.map(({ key, questions, ...matter }) => matter) }) }))
       } catch (error) {
         except += '; not read: ' + harness + (HARNESSES[harness].indexed ? '' : ' (' + error.message + ')')
         return []
@@ -122,10 +122,10 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
       else rows.push(...list)
     })
     /** Whether the owner can speak in its window, or why not. */
-    const voice = ({ why, pid }) => {
+    const voice = ({ harness, why, pid }) => {
       if (why === 'exited' || !says) return { mute: why === 'exited' ? why : 'off' }
       const by = shownBy(pid, all ??= windowProcesses())
-      return by === undefined ? { mute: 'window' } : by.name === 'Terminal' && !terminals.answers() ? { mute: 'access' } : { say: true }
+      return by === undefined ? { mute: 'window' } : by.name === 'Terminal' && !terminals.answers() ? { mute: 'access' } : { say: true, ways: HARNESSES[harness].ways }
     }
     works = new Map(rows.map(row => [row.id, once(row.works)]))
     const sessions = [...heldRows, ...rows.map(({ pid, ...row }) => {
@@ -238,6 +238,13 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
         soonTimer = setTimeout(() => { soon = false; soonTimer = undefined; void tell() }, 1_000)
       }
 
+      /** Ends the turn of a session that this program did not open: over the way into its program, or with a key in its window. */
+      const endTurn = async id => {
+        if (!told.has(id)) return { ok: false, code: 'unknown-session' }
+        const did = await (routes.get(id)?.stop?.() ?? say.stop(id))
+        changed()
+        return did
+      }
       // What Codex asks stands in its log: a question that has come or gone is told at once.
       if (sources.includes('codex')) setInterval(() => { if (resolvedReaders.get('codex')?.news()) changed() }, 1_000)
       if (speaking) {
@@ -258,7 +265,7 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
           validateFolder: f => insideAnyRoot(f, openRoots, { homeDir: files }),
         })
         doer = new harnessMod.SessionsDoer(acp, acpLog, (id, key, answers) => id.startsWith('codex:')
-          ? answerCodex(resolvedReaders.get('codex')?.asks(id.slice('codex:'.length)), routes.get(id), key, answers) : questions?.answer(id, key, answers) ?? Promise.resolve({ ok: false, code: 'gone' }))
+          ? answerCodex(resolvedReaders.get('codex')?.asks(id.slice('codex:'.length)), routes.get(id), key, answers) : questions?.answer(id, key, answers) ?? Promise.resolve({ ok: false, code: 'gone' }), endTurn)
       }
       if (says || openOn) {
         // What it has begun ends with it: the sessions it opened, and a question to the Terminal that still stands open.
@@ -293,16 +300,14 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
         }
         const reqKey = typeof ask.request === 'string' ? ask.request : undefined
         const did = await doer.do(what, reqKey)
-        if (what.do === 'open' || what.do === 'answer') {
-          noteSaid(folder, {
-            ...(reqKey !== undefined ? { request_id: reqKey } : {}),
-            ...(ask.browser ? { browser: { name: ask.browser.name, mark: String(ask.browser.mark).slice(0, 8) } } : {}),
-            do: what.do,
-            ...(what.do === 'open' ? (did.ok && did.id !== undefined ? { session: did.id } : {}) : { session: what.session }),
-            ok: did.ok,
-            ...(did.ok ? {} : { code: did.code }),
-          })
-        }
+        noteSaid(folder, {
+          ...(reqKey !== undefined ? { request_id: reqKey } : {}),
+          ...(ask.browser ? { browser: { name: ask.browser.name, mark: String(ask.browser.mark).slice(0, 8) } } : {}),
+          do: what.do,
+          ...(what.do === 'open' ? (did.ok && did.id !== undefined ? { session: did.id } : {}) : { session: what.session }),
+          ok: did.ok,
+          ...(did.ok ? {} : { code: did.code, ...(did.why === undefined ? {} : { why: did.why }) }), ...(what.do === 'stop' && did.ok ? { stopped: did.stopped } : {}),
+        })
         if (what.do === 'open' && did.ok) await tell()
         try { await bring(ask, { did }) } catch (error) {
           if (!stopping) log(`answer for ${what.do} not sent: ${error.message}`)
