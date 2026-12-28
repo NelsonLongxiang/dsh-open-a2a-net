@@ -138,10 +138,12 @@ describe('pages of a session whose log was cut', () => {
   })
 
   it('go as far as the log itself does while what says of the cut cannot be read, and are whole again after that', () => {
-    const rows = history(), more = later(), log = session(rows), meta = log.cut('k1').replace('.bak', '.meta.json')
-    log.add(more); chmodSync(meta, 0)
-    expect(walk(log.path, { ...ALL, said: true }).map(words)).toEqual(['count the boxes', 'and the pallets?', 'one moment', 'two pallets', 'thanks', 'gladly'])
-    chmodSync(meta, 0o600)
+    const rows = history(), more = later(), log = session(rows), meta = log.cut('k1').replace('.bak', '.meta.json'), says = readFileSync(meta)
+    log.add(more)
+    // Half of it is there while it is being copied.
+    for (const [none, again] of [[() => { chmodSync(meta, 0) }, () => { chmodSync(meta, 0o600) }], [() => { writeFileSync(meta, says.subarray(0, 40)) }, () => { writeFileSync(meta, says) }]] as const) {
+      none(); expect(walk(log.path, { ...ALL, said: true }).map(words)).toEqual(['count the boxes', 'and the pallets?', 'one moment', 'two pallets', 'thanks', 'gladly']); again()
+    }
     expect(told(walk(log.path, { limit: 3, chars: 4000 }))).toEqual(told(walk(whole([...rows, ...more]), ALL)))
   })
 

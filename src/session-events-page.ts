@@ -26,7 +26,7 @@ const FRAMES_MOST = 1_000_000
 
 /** One thing that happened, in the form a DSH log has for it. */
 export interface PageEvent {
-  readonly type: 'user/message' | 'assistant/message' | 'tool/result' | 'turn/start' | 'turn/end'
+  readonly type: 'user/message' | 'assistant/message' | 'tool/result' | 'turn/start' | 'turn/end' | 'deliverables/presented'
   /** Its place in the log. It grows from the older to the newer and never changes; it is no count. */
   readonly seq: number
   readonly time?: number
@@ -110,7 +110,8 @@ export type LinesBack = Iterable<{ readonly text: string; readonly at: number }>
 const object = (value: unknown): Record<string, unknown> => value !== null && typeof value === 'object' ? value as Record<string, unknown> : {}
 /** What a line of a log holds; nothing when it cannot be read. */
 const rowOf = (line: string): Record<string, unknown> => { try { return object(JSON.parse(line)) } catch { return {} } }
-const turns = (event: PageEvent): boolean => event.type === 'turn/start' || event.type === 'turn/end'
+/** These hold nothing that somebody said. */
+const wordless = (event: PageEvent): boolean => event.type === 'turn/start' || event.type === 'turn/end' || event.type === 'deliverables/presented'
 const blocksOf = (event: PageEvent): readonly Block[] => {
   const message = event.type === 'user/message' ? event.data : object(event.data.message)
   return Array.isArray(message.content) ? message.content as Block[] : []
@@ -196,7 +197,7 @@ function wholePage(lines: LinesBack, read: LogReader, asked: EventsAsked): Event
         steps += blocks.filter(block => block.type === 'tool-call').length
         if (event.type === 'tool/result' || words.length === 0 || (event.type === 'user/message' && !SPEAKS.has(object(event.data.source).kind ?? 'user'))) continue
       }
-      const shown = turns(event) ? event : withBlocks(event, (asked.said === true ? words : blocks).map(block => cutBlock(block, asked)))
+      const shown = wordless(event) ? event : withBlocks(event, (asked.said === true ? words : blocks).map(block => cutBlock(block, asked)))
       const row: Row = { event: asked.said === true && steps > 0 ? { ...shown, steps } : shown, calls: [] }
       // The rest of a run that ended the page before this one is not what the first event here costs.
       if (back.length === 0) cost = 0
@@ -399,6 +400,11 @@ const dshLine: LogReader = (line, shift) => {
     const { kind, reason } = object(data.reason), by = object(reason).kind
     return { place: seq, tells, events: [{ type, ...at, data: { ...(count(data.turn) ? { turn: data.turn } : {}), reason: { kind: String(kind), ...(typeof by === 'string' ? { reason: { kind: by } } : {}), ...(kind === 'error' ? { code: brokeOff(data.reason) } : {}) } } }] }
   }
+  // The files its tool `present` handed over.
+  if (type === 'deliverables/presented') {
+    const files = (Array.isArray(data.files) ? data.files : []).slice(0, 100).map(object).flatMap(({ path, description }) => typeof path !== 'string' || path === '' ? [] : [{ path, ...(typeof description === 'string' && description !== '' ? { description: description.slice(0, 2000) } : {}) }])
+    return { place: seq, tells, events: files.length === 0 ? [] : [{ type, ...at, data: { files } }] }
+  }
   // Besides what was said and done, a log has copies of it that the host made for the model: shorter, or many in one.
   if ((type !== 'user/message' && type !== 'assistant/message' && type !== 'tool/result') || (surfaceOp !== undefined && surfaceOp !== 'append')) return { place: seq, events: [], tells }
   const content = blocks(type === 'user/message' ? data.content : message.content), source = sourceShown(data.source)
@@ -478,7 +484,7 @@ function historyOf(path: string): readonly Part[] {
   const cutOf = (log: string): { readonly from: number; readonly copy?: string; readonly to?: number } | undefined => {
     for (let cut = cuts.shift(); cut !== undefined; cut = cuts.shift()) {
       try {
-        const { afterEvents, beforeBytes, afterBytes, afterSha256 } = rowOf(readFileSync(join(folder, cut), 'utf8'))
+        const { afterEvents, beforeBytes, afterBytes, afterSha256 } = object(JSON.parse(readFileSync(join(folder, cut), 'utf8')))
         const here = count(afterEvents) ? compactionIn(log, afterEvents) : undefined, copy = join(folder, cut.replace(/\.meta\.json$/, '.bak'))
         if (here === undefined) continue
         let there: typeof here | undefined

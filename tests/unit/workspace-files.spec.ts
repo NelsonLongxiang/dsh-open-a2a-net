@@ -9,7 +9,7 @@ import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { describe, expect, it, vi } from 'vitest'
 import { mkdtempSync } from '../temp-dirs.ts'
-import { FileRefusal, lookInto, openFile, partOf, sealed, sendPart } from '../../src/workspace-files.ts'
+import { FileRefusal, handsOver, lookInto, namesPath, openFile, partOf, sealed, sendPart } from '../../src/workspace-files.ts'
 
 vi.mock('node:fs', async original => { const real = await original<typeof fs>(); return { ...real, lstatSync: vi.fn(real.lstatSync), openSync: vi.fn(real.openSync), fstatSync: vi.fn(real.fstatSync), realpathSync: Object.assign(vi.fn(), { native: vi.fn(real.realpathSync.native) }) } })
 vi.mock('node:fs/promises', async original => { const real = await original<typeof import('node:fs/promises')>(); return { ...real, lstat: vi.fn(real.lstat) } })
@@ -71,7 +71,7 @@ describe('a path in the folder of a session', () => {
       const { entries } = await lookInto(at, '') as { entries: { sealed?: true }[] }; expect(entries.length).toBeGreaterThan(0); expect(entries.every(entry => entry.sealed === true)).toBe(true)
     }
     // A project may be named after passwords: such a word counts from the session's folder on.
-    const named = join(folder, 'password-manager'); mkdirSync(named); writeFileSync(join(named, 'plan.md'), 'x'); expect(await lookInto(named, 'plan.md')).toEqual({ folder: named, path: 'plan.md', kind: 'file', bytes: 1, mtimeMs: expect.any(Number), type: 'text/markdown; charset=utf-8' })
+    const named = join(folder, 'password-manager'); mkdirSync(named); writeFileSync(join(named, 'plan.md'), 'x'); expect(await lookInto(named, 'plan.md')).toEqual({ folder: named, path: 'plan.md', kind: 'file', bytes: 1, mtimeMs: expect.any(Number), type: 'text/markdown; charset=utf-8', absolutePath: join(named, 'plan.md'), version: expect.any(String) })
     expect(await refused(() => openFile(folder, 'password-manager/plan.md'))).toEqual([403, 'sealed'])
   })
 
@@ -80,6 +80,58 @@ describe('a path in the folder of a session', () => {
     const { folder } = laid(); linkSync(join(folder, '.env'), join(folder, 'ENV~1'))
     const real = vi.mocked(fs.realpathSync.native), found = real.getMockImplementation()!, short = (): void => { real.mockImplementationOnce(found).mockImplementationOnce((() => join(folder, '.env')) as never) }
     short(); expect(await lookInto(folder, 'ENV~1')).toMatchObject({ path: '.env', sealed: true }); short(); expect(await refused(() => openFile(folder, 'ENV~1'))).toEqual([403, 'sealed'])
+  })
+})
+
+describe('a file that a session handed over', () => {
+  it('is found wherever it lies, by the path it was written with, and through links', async () => {
+    const { base, home, folder, beside } = laid(), other = join(beside, 'other.txt'); symlinkSync(other, join(base, 'way.txt'))
+    for (const path of [other, '../beside/other.txt', '~/beside/other.txt', join(base, 'way.txt')]) {
+      const seen = await lookInto(folder, path, { home, anywhere: true })
+      expect(seen, path).toEqual({ folder: beside, path: 'other.txt', kind: 'file', bytes: 9, mtimeMs: expect.any(Number), type: 'text/plain; charset=utf-8', absolutePath: other, version: expect.any(String) })
+      const { fd, ...about } = openFile(folder, path, { home, anywhere: true }); fs.closeSync(fd)
+      expect(about, path).toMatchObject({ path: 'other.txt', name: 'other.txt', absolutePath: other, version: (seen as { version: string }).version })
+    }
+    // A whole path needs no folder of the session's; without one nothing says where another leads to.
+    for (const none of ['', join(base, 'gone')]) expect(await lookInto(none, other, { anywhere: true }), none).toMatchObject({ absolutePath: other })
+    expect(await refused(() => lookInto('', 'package.json', { anywhere: true }))).toEqual([404, 'no-folder'])
+  })
+
+  it('is a file, on this machine, and not named like keys or passwords where it really lies', async () => {
+    const { base, home, folder, beside } = laid(), elsewhere = { home, anywhere: true }
+    for (const path of [beside, '..', '~', 'pages']) for (const way of [lookInto, openFile]) expect(await refused(() => way(folder, path, elsewhere)), path).toEqual([409, 'not-a-file'])
+    expect(await refused(() => lookInto(folder, '../beside/none.txt', elsewhere))).toEqual([404, 'not-found']); expect(await refused(() => lookInto(folder, 'a\nb', elsewhere))).toEqual([400, 'path'])
+    vi.mocked(fs.realpathSync.native).mockClear()
+    for (const path of ['//server/share/a.md', '\\\\server\\share\\a.md', '\\\\?\\C:\\a.md']) expect(await refused(() => lookInto(folder, path, elsewhere)), path).toEqual([403, 'outside'])
+    expect(fs.realpathSync.native).not.toHaveBeenCalled()
+    const keys = join(home, '.ssh'), named = join(base, 'passwords'); for (const at of [keys, named]) { mkdirSync(at); writeFileSync(join(at, 'plan.md'), 'x') }
+    writeFileSync(join(beside, '密码.txt'), 'x'); symlinkSync(join(keys, 'plan.md'), join(beside, 'harmless.md'))
+    for (const path of [join(keys, 'plan.md'), join(named, 'plan.md'), join(beside, '密码.txt'), join(beside, 'harmless.md')]) {
+      expect(await lookInto(folder, path, elsewhere), path).toMatchObject({ kind: 'file', sealed: true }); expect(await refused(() => openFile(folder, path, elsewhere)), path).toEqual([403, 'sealed'])
+    }
+  })
+
+  it('has another version as soon as it was written again', async () => {
+    const { folder } = laid(), version = async (): Promise<string> => (await lookInto(folder, '周报.md') as { version: string }).version, first = await version()
+    expect(await version()).toBe(first); fs.utimesSync(join(folder, '周报.md'), 1, 1); const second = await version(); expect(second).not.toBe(first)
+    writeFileSync(join(folder, '周报.md'), '# 周报 2'); fs.utimesSync(join(folder, '周报.md'), 1, 1); expect(await version()).not.toBe(second)
+  })
+
+  it.each([
+    ['见 /x/报告.md。', '/x/报告.md', true], ['在/x/a.md里', '/x/a.md', true], ['/x/a.md:12', '/x/a.md', true], ['(/x/a.md#L3)', '/x/a.md', true], ['Look at /x/a.md.', '/x/a.md', true], ['`../x/a.md`', '../x/a.md', true],
+    ['[a](/x/%E6%8A%A5%E5%91%8A.md)', '/x/报告.md', true], ['[a](</x/my file.md>)', '/x/my file.md', true], ['[a](/x/my%20file.md)', '/x/my file.md', true], ['/x/100%.md', '/x/100%.md', true], ['/x/a%20b.md', '/x/a%20b.md', true], ['/x/%zz.md %E6', '/x/%zz.md', true],
+    ['`D:\\out\\a.md`', 'D:/out/a.md', true], ['D:\\\\out\\\\a.md', 'D:\\out\\a.md', true], ['[a](file:///D:/out/a.md)', 'D:/out/a.md', true], ['file:///D:%5Cout%5Ca.md', 'D:/out/a.md', true], ['file:///x/a.md', '/x/a.md', true],
+    ['/y/x/a.md', '/x/a.md', false], ['~/x/a.md', '/x/a.md', false], ['../x/a.md', 'x/a.md', false], ['/x/a.md.bak', '/x/a.md', false], ['/x/a.mdx', '/x/a.md', false], ['/x/a.md/b', '/x/a.md', false], ['/x/a-b.md', '/x/a', false],
+    ['/x/A.md', '/x/a.md', false], ['/x/a.md', '', false], ['', '/x/a.md', false], ['/y/x/a.md and /x/a.md', '/x/a.md', true],
+  ])('is named in words when they have its whole path: %s, %s', (text, path, named) => { expect(namesPath(text, path)).toBe(named) })
+
+  it('is handed over by an answer or by the tool for it, not by what a session thought, gave to a tool or was told', () => {
+    const says = (type: string, data: object) => ({ type, seq: 1, data }) as Parameters<typeof handsOver>[0], text = 'see /x/a.md', answered = (...content: object[]) => says('assistant/message', { message: { role: 'assistant', content } })
+    expect(handsOver(answered({ type: 'reasoning', text: 'hm' }, { type: 'text', text }), '/x/a.md')).toBe(true); expect(handsOver(answered({ type: 'text', text }), '/x/b.md')).toBe(false)
+    expect(handsOver(answered({ type: 'reasoning', text }, { type: 'tool-call', id: 'c', name: 'write', arguments: text }, { type: 'image' }), '/x/a.md')).toBe(false)
+    for (const other of [says('user/message', { content: [{ type: 'text', text }] }), says('tool/result', { message: { role: 'tool', content: [{ type: 'text', text }] } }), says('turn/start', {})]) expect(handsOver(other, '/x/a.md')).toBe(false)
+    const presented = says('deliverables/presented', { files: [{ path: 'D:\\out\\a.md' }, { path: '/x/a.md' }] })
+    expect(['/x/a.md', 'D:/out/a.md', '/x/a', ''].map(path => handsOver(presented, path))).toEqual([true, true, false, false])
   })
 })
 
@@ -108,7 +160,7 @@ describe('what is told of a folder and of a file', () => {
 
   it('does not take what was put in the place of the one it looked at', async () => {
     const { folder, beside } = laid(), swap = join(folder, 'swap'), path = 'swap/other.txt', away = (): void => { fs.rmSync(swap, { recursive: true }); symlinkSync(beside, swap) }, again = (): void => { fs.rmSync(swap, { recursive: true, force: true }); mkdirSync(swap); writeFileSync(join(folder, path), 'mine') }
-    again(); const { fd, ...about } = openFile(folder, path); fs.closeSync(fd); expect(about).toEqual({ path, name: 'other.txt', bytes: 4, mtimeMs: expect.any(Number), type: 'text/plain; charset=utf-8' })
+    again(); const { fd, ...about } = openFile(folder, path); fs.closeSync(fd); expect(about).toEqual({ path, name: 'other.txt', absolutePath: join(folder, path), version: expect.any(String), bytes: 4, mtimeMs: expect.any(Number), type: 'text/plain; charset=utf-8' })
     before(fs.openSync, away); expect(await refused(() => openFile(folder, path))).toEqual([404, 'not-found']); expect(() => fs.fstatSync(vi.mocked(fs.openSync).mock.results.at(-1)!.value as number)).toThrow('EBADF')
     // The same number on another volume is another file. Some versions of Node on Windows know no volume of what is looked at by its path: then the number has to do.
     const seen = vi.mocked(fs.fstatSync), real = seen.getMockImplementation()!, on = (volume: number): void => { seen.mockImplementationOnce(((fd: number) => Object.assign(real(fd) as fs.Stats, { dev: volume })) as never) }

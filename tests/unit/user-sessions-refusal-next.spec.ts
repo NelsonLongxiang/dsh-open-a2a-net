@@ -48,7 +48,7 @@ describe('userSessionRefusalNext (#282 S1)', () => {
       'speaker', 'speaker-not-open', 'owner-voice-required', 'owner-deputy-required', 'owner-deputy-not-open', 'deputy-goal', 'time-zone',
       'queue', 'queued', 'resetting', 'unfinished', 'not-resettable', 'no-reset-plugin',
       'session', 'name', 'in-window',
-      'path', 'no-folder', 'not-found', 'outside', 'sealed', 'not-a-file', 'range',
+      'path', 'at', 'no-folder', 'not-found', 'outside', 'sealed', 'not-a-file', 'range',
       'model', 'effort', 'models', 'model-unavailable', 'model-failed',
       'answers', 'gone', 'no-template-plugin', 'after', 'browser', 'browser-asks', 'browser-refused', 'command', 'window',
       'not-held', 'option', 'unknown-machine', 'harness', 'not-signed-in', 'folder', 'workspace', 'preset', 'open-failed', 'no-open-api', 'failed',

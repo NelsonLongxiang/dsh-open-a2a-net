@@ -39,7 +39,7 @@ import { registerFace } from './route-policy.ts'
 import { readMachineReport, REPORT_BODY_MAX_BYTES, REPORTED_ID_SHAPE, reporterOf, SAID_MAX, type MachineReports, type OwnerMatter } from '../machine-reports.ts'
 import type { Machine } from '../machine.ts'
 import type { NotWoken } from '../wake-guard.ts'
-import { BYTES_MOST, FileRefusal, lookInto, openFile, partOf, sendPart, type OpenFile } from '../workspace-files.ts'
+import { BYTES_MOST, FileRefusal, handsOver, lookInto, openFile, partOf, sendPart, type Here, type OpenFile } from '../workspace-files.ts'
 import type { Pickup } from '../goal-pickup.ts'
 
 /** The body of a request, as it was read. */
@@ -151,6 +151,8 @@ export function userSessionRefusalNext(code: string, why?: unknown): string {
       return 'pass a valid session id (session-…) from GET /__dsh_a2a/user/sessions and retry; a session of another machine is read with format=events'
     case 'before':
       return 'pass before as a non-negative integer within range (or omit before) and retry'
+    case 'at':
+      return 'pass at as the seq of the answer the file is named in, as the page of the session gave it, or leave it out for what lies in the folder of the session'
     case 'after':
       return 'pass after with format=events and without before, as the seq of the newest event you have, or leave it out for a whole page'
     case 'limit':
@@ -283,7 +285,7 @@ export function userSessionRefusalNext(code: string, why?: unknown): string {
     case 'not-found':
       return 'see what there is with GET /__dsh_a2a/user/session/files?id=<id>&path=<folder>, then retry'
     case 'outside':
-      return 'only what lies in the folder the session works in is shown, without following links: have the session put a copy there'
+      return 'only what lies in the folder the session works in is shown, without following links; a file elsewhere only when at= names the answer in which the session handed it over, for a delegate whose scope has session.handed as well. Else have the session put a copy into its folder'
     case 'sealed':
       return 'look at it on the machine itself: files named like keys or passwords do not leave it this way'
     case 'not-a-file':
@@ -1191,6 +1193,13 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
     }),
   }), 'a2a: user session templates route')
 
+  /** Whether the session handed this file over in the event at that place of its log. */
+  const handed = async (id: string, at: number, path: string): Promise<boolean> => {
+    const page = await eventsOf(id, { before: at + 1, limit: 1, chars: Infinity })
+    if ('status' in page) throw new FileRefusal(page.status, page.code, page.error)
+    const event = page.events.at(-1)
+    return event?.seq === at && handsOver(event, path)
+  }
   /** The files of a session's working folder: what there is (`files`), and the bytes of one (`file`). */
   const filesRoute = (action: 'files' | 'file') => d.controlRoute(async (req, res) => {
     if (req.method !== 'GET') { sendJson(res, 405, { ok: false, code: 'method', error: 'GET only' }); return }
@@ -1200,28 +1209,42 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
     const refuse = (status: number, code: string, error: string, more: object = {}, headers: Record<string, string> = {}): void => { auditRefusal(proof, action, known ? id : undefined, requestId, code); sendJson(res, status, { ok: false, code, error, ...more }, { ...told, ...headers }) }
     if (!given.ok) { refuse(400, 'request-id', 'request_id must be 1 to 64 of letters, digits, . _ : -'); return }
     if (!known) { refuse(REPORTED_ID_SHAPE.test(id) ? 404 : 400, REPORTED_ID_SHAPE.test(id) ? 'unknown-session' : 'id', 'id must be a session of this host (session-…)'); return }
+    const place = intParam(params.get('at'), 0, Number.MAX_SAFE_INTEGER - 1)
+    if (place === null) { refuse(400, 'at', 'at must be the seq of an event on a page of this session'); return }
     let file: OpenFile | undefined
     try {
       const folder = await d.folderOf?.(id)
       if (folder === undefined) { refuse(404, 'unknown-session', 'this host has no such session'); return }
       const begun = (at: string): boolean => proof.commit({ action, target: id, file: at, request_id: requestId, outcome: 'ok' }) || (auditRefused(res), false)
-      if (action === 'files') { const shown = await lookInto(folder, path); if (begun(shown.path)) sendJson(res, 200, { ok: true, id, ...shown }, told); return }
-      file = openFile(folder, path)
-      const { bytes, mtimeMs, name, type } = file, changed = new Date(mtimeMs).toUTCString(), had = req.headers['if-range']
+      let beyond = false
+      /** What lies outside the folder is only for a delegate whose scope says so, a login at this host alone does not do, and only by the event in which the session handed it over. */
+      const reached = async <Got>(get: (here?: Here) => Got | Promise<Got>): Promise<Got> => {
+        try { return await get() } catch (error) {
+          if (!(error instanceof FileRefusal) || (error.code !== 'outside' && error.code !== 'no-folder')) throw error
+          if (proof.scope?.includes('session.handed') !== true) throw error.code === 'outside' ? new FileRefusal(403, 'outside', error.message, { needs: 'session.handed' }) : error
+          if (place === undefined) throw error
+          if (!await handed(id, place, path)) throw new FileRefusal(403, 'outside', 'this is not in the folder of the session, and the event at this place does not hand it over by this path')
+          beyond = true
+          return await get({ anywhere: true })
+        }
+      }
+      if (action === 'files') { const shown = await reached(here => lookInto(folder, path, here)); if (begun(beyond && shown.kind === 'file' ? shown.absolutePath : shown.path)) sendJson(res, 200, { ok: true, id, ...shown }, told); return }
+      file = await reached(here => openFile(folder, path, here))
+      const { bytes, mtimeMs, name, type } = file, changed = new Date(mtimeMs).toUTCString(), etag = `"${file.version}"`, had = req.headers['if-range']
       // Whoever goes on with one that was changed since gets all of the new one.
-      const part = partOf(had === undefined || had === changed ? req.headers.range : undefined, bytes)
+      const part = partOf(had === undefined || had === changed || had === etag ? req.headers.range : undefined, bytes)
       if (part === undefined) { refuse(416, 'range', 'the file has none of these bytes', { bytes }, { 'Content-Range': `bytes */${String(bytes)}` }); return }
       if (part.to - part.from > BYTES_MOST) { refuse(413, 'too-large', 'this is more than goes out at a time', { bytes, most: BYTES_MOST, next: 'ask for a part of it with a header Range: bytes=<first>-<last>, and for the next one after that' }); return }
-      if (!begun(file.path)) return
+      if (!begun(beyond ? file.absolutePath : file.path)) return
       res.writeHead(part.part ? 206 : 200, {
-        ...told, 'Content-Type': type, 'Content-Length': part.to - part.from, 'Last-Modified': changed, 'Accept-Ranges': 'bytes', ...(part.part ? { 'Content-Range': `bytes ${String(part.from)}-${String(part.to - 1)}/${String(bytes)}` } : {}),
+        ...told, 'Content-Type': type, 'Content-Length': part.to - part.from, 'Last-Modified': changed, ETag: etag, 'Accept-Ranges': 'bytes', ...(part.part ? { 'Content-Range': `bytes ${String(part.from)}-${String(part.to - 1)}/${String(bytes)}` } : {}),
         // It is what a session wrote: opened here it runs nothing, and it is kept nowhere.
         'X-Content-Type-Options': 'nosniff', 'Content-Security-Policy': 'sandbox', 'Cache-Control': 'private, no-store', 'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(name).replace(/['()*]/g, sign => `%${sign.charCodeAt(0).toString(16).toUpperCase()}`)}`,
       })
       const { fd } = file; file = undefined
       sendPart(fd, part, res)
     } catch (error) {
-      if (error instanceof FileRefusal) refuse(error.status, error.code, error.message)
+      if (error instanceof FileRefusal) refuse(error.status, error.code, error.message, error.more)
       else refuse(500, 'unreadable', 'the host could not read it', { next: 'try again; if it stays so, see on the host whether the program it runs as may read this file or folder' })
     } finally { if (file !== undefined) closeSync(file.fd) }
   })
