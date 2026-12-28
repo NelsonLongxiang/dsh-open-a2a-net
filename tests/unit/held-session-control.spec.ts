@@ -279,6 +279,11 @@ describe('held remote session control, unified sayInWindow path, host-owned erro
     expect(audit.trim().split('\n').map(line => JSON.parse(line) as Record<string, unknown>).filter(line => line.action === 'answer' && line.phase !== undefined)).toMatchObject([
       { phase: 'accepted', target: asks.id, key: 'q-1', count: 2, speaker: OWNER_SPEAKER, browser: { name: BROWSER.name, mark: BROWSER_MARK.slice(0, 8) }, request_id: 'w-1' }, { phase: 'accepted', request_id: 'w-2' }, { phase: 'delivery-failed', code: 'gone', request_id: 'w-2' },
     ])
+    // Codex works on while it asks: each question is answered by itself, and the answer may have to wait in its line.
+    const codex = { ...asks, id: 'codex:asks-3', harness: 'codex', state: 'working', why: undefined, mute: undefined }; await told(asks, codex); h.setResponder(async ask => { seen.push(ask as never); return { did: { ok: true, taken: false, until: 'turn' } } })
+    const some = (request_id: string, ...answers: object[]) => answer({ id: codex.id, request_id, answers }); for (const wrong of [[], [answers[1], answers[1]], [{ id: '7', selected: [] }], [...answers, answers[0]]]) expect(await some('c-0', ...wrong)).toMatchObject({ status: 400, json: { code: 'answers' } })
+    expect(await some('c-1', answers[0]!)).toEqual({ status: 200, json: { ok: true, id: codex.id, key: 'q-1', taken: false, delivered: 'queued', until: 'turn', speaker: OWNER_SPEAKER, request_id: 'c-1' } }); expect(seen.splice(1)).toMatchObject([{ does: { answers: [answers[0]] } }])
+    h.setResponder(async () => ({ did: { ok: true, taken: false } })); expect((await some('c-2', ...answers)).json).toStrictEqual({ ok: true, id: codex.id, key: 'q-1', taken: false, delivered: 'queued', speaker: OWNER_SPEAKER, request_id: 'c-2' })
     // Another machine tells of the same session: the answer goes to the one with the question, whose report program has gone. When both say that it stands there, it goes to neither.
     const two = { ...asks, id: 'claude-code:asks-2' }, idle = { ...two, state: 'idle', why: undefined, waiting: undefined }; await told(asks, idle)
     expect(await h.call('POST', '/__dsh_a2a/user/sessions', h.tokens.tokRep, { machine: { id: 'ddeeff001122', name: 'Attic' }, home: '998877665544', sessions: [two] })).toMatchObject({ status: 200 })

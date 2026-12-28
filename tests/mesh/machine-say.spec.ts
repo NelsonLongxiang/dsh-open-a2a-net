@@ -12,6 +12,7 @@ import { gzipSync } from 'node:zlib'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { MACHINE_LOST_MS } from '../../src/machine-reports.ts'
 import { asks } from '../asking.ts'
+import { codexAt, place, reply, THREAD, TWO } from '../codex.ts'
 import { deskWith } from '../desk.ts'
 import { HAS, host } from './owner-sessions.ts'
 
@@ -115,12 +116,12 @@ it('what a machine sends may come packed: whole, or it is refused as any other t
 describe('the program itself', () => {
   /** It runs at a made-up desk and reports to a real host. */
   async function runs(...more: string[]) { return await runsAt(deskWith(), ...more) }
-  async function runsAt(desk: ReturnType<typeof deskWith>, ...more: string[]) {
+  async function runsAt(desk: ReturnType<typeof deskWith> & { readonly env?: Readonly<Record<string, string>> }, ...more: string[]) {
     const b = await between(), cli = join(desk.home, 'cli'), agy = join(desk.home, '.gemini', 'antigravity-cli'), logs = join(agy, 'brain', 'two', '.system_generated', 'logs'); mkdirSync(cli)
     // Antigravity's CLI is open at that desk too.
     mkdirSync(logs, { recursive: true }); writeFileSync(join(logs, 'transcript_full.jsonl'), ''); writeFileSync(join(agy, 'presence', 'two.lock'), ''); writeFileSync(join(cli, 'owner-delegates.json'), JSON.stringify({ homes: { [b.node.baseUrl]: { token: b.reports, id: 'd-1', name: 'fixture' } } }))
-    const allow = (allowed: boolean): void => { writeFileSync(join(cli, 'browsers.json'), JSON.stringify({ [MARK]: { name: BROWSER.name, allowed, at: Date.now() } })) }; let printed = ''; allow(true)
-    const program = spawn(process.execPath, [join(process.cwd(), 'cli', 'a2a.mjs'), 'user', 'report', ...(more.includes('--interval') ? [] : ['--interval', '10']), '--home', b.node.baseUrl, ...more], { env: { PATH: desk.path, HOME: desk.home, A2A_CLI_HOME: cli } }), ended = once(program, 'close')
+    const allow = (allowed: boolean): void => { writeFileSync(join(cli, 'browsers.json'), JSON.stringify({ [MARK]: { name: BROWSER.name, allowed, destinations: ['codex'], at: Date.now() } })) }; let printed = ''; allow(true)
+    const program = spawn(process.execPath, [join(process.cwd(), 'cli', 'a2a.mjs'), 'user', 'report', ...(more.includes('--interval') ? [] : ['--interval', '10']), '--home', b.node.baseUrl, ...more], { env: { PATH: desk.path, HOME: desk.home, A2A_CLI_HOME: cli, ...desk.env } }), ended = once(program, 'close')
     for (const stream of [program.stdout, program.stderr]) stream.on('data', chunk => { printed += String(chunk) })
     onTestFinished(async () => { program.kill(); await ended })
     const row = async (what: string): Promise<Record<string, any>> => { let found!: Record<string, any>; await vi.waitFor(async () => { found = await b.of('claude-code:one'); expect(found?.can, printed).toContain(what) }, { timeout: 15_000, interval: 100 }); return found }
@@ -159,6 +160,33 @@ describe('the program itself', () => {
     expect(JSON.stringify(b.audit()) + printed() + readFileSync(join(cli, 'said.jsonl'), 'utf8')).not.toMatch(/shelf|colours|zzzz/)
     // Ended while a question is open, it leaves that to the window.
     const last = asks(desk); onTestFinished(last.end); await vi.waitFor(async () => { expect((await b.of(one)).waiting).toHaveLength(2) }, { timeout: 15_000, interval: 100 }); program.kill(); await vi.waitFor(() => { expect(program.exitCode).toBe(0) }, { timeout: 5_000 }); expect(readdirSync(join(desk.home, '.a2a', 'asking')).filter(name => name.startsWith('on.'))).toEqual([])
+  }, 60_000)
+
+  it('tells what Codex asks while it works on, and hands the owner\'s answer into its line, one question or several', async () => {
+    const one = `codex:${THREAD}`, desk = deskWith(), codex = codexAt(desk.home); codex.starts(); codex.user('plan the trip'); codex.asks('call_1')
+    const soon = async (look: () => unknown): Promise<void> => { await vi.waitFor(look, { timeout: 15_000, interval: 100 }) }
+    // Without a way in it says what is asked, and nothing that could be answered.
+    const away = await runsAt(desk, '--sources', 'codex', '--interval', '60'); await soon(async () => { expect(await away.b.of(one), away.printed()).toMatchObject({ state: 'working', can: ['read'] }) })
+    expect((await away.b.of(one)).waiting).toEqual([{ what: 'Which harbour first? / Which day suits?', since: expect.any(Number) }]); away.program.kill(); rmSync(away.cli, { recursive: true })
+    // Words get into it on Windows alone: the program runs as if it were there. The number of the machine's board comes from PowerShell.
+    writeFileSync(join(desk.bin, 'powershell.exe'), '#!/bin/sh\necho 4C4C4544\n', { mode: 0o755 })
+    const windows = { NODE_OPTIONS: `--import data:text/javascript,${encodeURIComponent('Object.defineProperty(process, "platform", { value: "win32" })')}` }
+    const lost = await runsAt({ ...desk, env: windows }, '--sources', 'codex', '--send-to', 'codex', '--interval', '60'); await soon(() => { expect(lost.printed()).toContain('; delivery unavailable: codex (set A2A_CODEX_BIN') })
+    expect((await lost.b.of(one)).waiting[0]).not.toHaveProperty('key'); lost.program.kill(); codex.user('never mind'); rmSync(lost.cli, { recursive: true })
+    const { b, cli, printed } = await runsAt({ ...desk, env: { ...windows, A2A_CODEX_BIN: codex.program } }, '--sources', 'codex', '--send-to', 'codex', '--interval', '60'); await soon(async () => { expect((await b.of(one))?.can, printed()).toEqual(['read', 'say']) }); expect(await b.of(one)).not.toHaveProperty('waiting')
+    // It does not wait for its next report with a question.
+    codex.asks('call_2'); await soon(async () => { expect((await b.of(one)).waiting).toHaveLength(1) })
+    expect(await b.of(one)).toMatchObject({ state: 'working', waiting: [{ what: 'Which harbour first? / Which day suits?', key: 'call_2', questions: TWO.map(({ title, options }, n) => ({ id: String(n), question: title, options: options.map(label => ({ label })) })) }] })
+    const answer = (request_id: string, ...answers: object[]): Promise<Record<string, any>> => b.call('POST', 'user/session/answer', { id: one, key: 'call_2', answers, speaker: OWNER, request_id, browser: BROWSER }, b.voice), north = { id: '0', selected: ['The north one'] }
+    // At work the answer stands in its line until the turn is over, and the other question stays.
+    expect(await answer('q-1', north)).toEqual({ status: 200, ok: true, id: one, key: 'call_2', taken: false, delivered: 'queued', until: 'turn', speaker: OWNER, request_id: 'q-1' }); expect(await answer('q-1', north)).toMatchObject({ status: 200, taken: false, until: 'turn', replayed: true })
+    expect(codex.waits()).toEqual([reply([place('call_2', 0), 'Which harbour first?', 'The north one'])]); await soon(async () => { expect((await b.of(one)).waiting).toMatchObject([{ what: 'Which day suits?', questions: [{ id: '1' }] }]) })
+    // At rest it is taken up, and its record has it.
+    codex.takes(); codex.ends(); const last = answer('q-2', { id: '1', selected: [], custom: 'the day after' }); await soon(() => { expect(codex.waits()).toHaveLength(1) }); codex.takes()
+    expect(await last).toEqual({ status: 200, ok: true, id: one, key: 'call_2', taken: true, speaker: OWNER, request_id: 'q-2' }); await soon(async () => { expect(await b.of(one)).not.toHaveProperty('waiting') }); expect(await answer('q-3', north)).toMatchObject({ status: 409, code: 'gone' })
+    expect((await b.call('GET', `user/session?id=${one}&format=events&limit=10`)).events.at(-1).data.content).toEqual([{ type: 'text', text: '> Which day suits?\n\nthe day after' }])
+    expect(await b.say({ id: one, text: 'and on' })).toMatchObject({ status: 200, delivered: 'queued', until: 'turn' }); expect(codex.waits()).toEqual(['and on'])
+    expect(JSON.stringify(b.audit()) + printed() + readFileSync(join(cli, 'said.jsonl'), 'utf8')).not.toMatch(/harbour|north|day after/i)
   }, 60_000)
 
   it('goes on without the questions where it cannot keep a folder for them', async () => {

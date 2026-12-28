@@ -62,6 +62,8 @@ describe('SessionsDoer, readDoes/readDid, and heldRow', () => {
   it('hands answers to what a session in a window asks to whoever looks after that, also where no session can be opened', async () => {
     const answers = [{ id: '0', selected: ['the shelf'] }, { id: '1', selected: [], custom: 'none of them' }], what = { do: 'answer' as const, session: 'claude-code:one', key: 'k', answers }
     expect(readDoes({ ...what, more: 1, answers: answers.map(one => ({ ...one, more: 1 })) })).toEqual(what); expect(readDid(what, { ok: true, taken: true })).toEqual({ ok: true, taken: true })
+    // What waits in the line of the session was not taken yet.
+    for (const [until, told] of [['turn', { until: 'turn' }], ['step', { until: 'step' }], ['never', {}], [undefined, {}]] as const) { expect(readDid(what, { ok: true, taken: false, until })).toStrictEqual({ ok: true, taken: false, ...told }); expect(readDid(what, { ok: true, taken: true, until })).toStrictEqual({ ok: true, taken: true }) }
     for (const bad of [[], 'x', Array(17).fill(answers[0]), [null], [answers[0], null], [{ id: '', selected: [] }], [{ id: '0' }], [{ id: '0', selected: [1] }], [{ id: '0', selected: [''] }], [{ id: '0', selected: [], custom: 'x'.repeat(16_001) }]]) expect(readDoes({ ...what, answers: bad }), JSON.stringify(bad).slice(0, 60)).toBeUndefined()
     const warnings: string[] = [], log = { warn: (f: string, ...a: unknown[]) => warnings.push(`${f} ${a.join(' ')}`) }, asked = vi.fn(async () => ({ ok: true as const, taken: true })), doer = new SessionsDoer(undefined, log, asked)
     expect([await doer.do(what, 'n-1'), await doer.do(what, 'n-1')]).toEqual([{ ok: true, taken: true }, { ok: true, taken: true }]); expect(asked.mock.calls).toEqual([['claude-code:one', 'k', answers]])

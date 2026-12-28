@@ -64,22 +64,24 @@ describe('Claude Code', () => {
 
 describe('Codex', () => {
   const HELP = 'Usage: codex queue --thread <ID> --message <TEXT> [--resume]'
-  const session = ({ name = 'codex.exe', help = HELP, receipt = `Queued message ${OTHER} for thread ${ID}.`, current = (): boolean => true } = {}) => {
+  const session = ({ name = 'codex.exe', help = HELP, receipt = `Queued message ${OTHER} for thread ${ID}.`, current = (): boolean => true, state = 'idle' } = {}) => {
     const home = dir(), path = file(join(home, '.codex', 'sessions', 'one.jsonl'), '{}\n')
     vi.stubEnv('A2A_CODEX_BIN', file(join(home, name))); helper.runLocal.mockImplementation(async (_file: string, args: string[]) => args[1] === '--help' ? help : receipt)
-    return wayInto('codex', {}, { home, current, reader: { reportedPath: () => path, log: () => path } })
+    return wayInto('codex', {}, { home, current, reader: { reportedPath: () => path, log: () => path, sessions: async (_home: string, _skip: string[], only: string) => only === ID ? [{ state }] : [] } })
   }
   const queued = (): string[][] => helper.runLocal.mock.calls.map(call => call[1] as string[]).filter(args => args[1] !== '--help')
 
   it('is spoken to by its own program alone, when that one can queue', async () => {
     expect(await session()).toBeTypeOf('function')
-    for (const other of [{ name: 'other.exe' }, { help: 'Usage: codex queue --thread <ID> --message <TEXT>' }]) expect(await session(other)).toBeUndefined()
-    vi.stubEnv('A2A_CODEX_BIN', 'codex.exe'); expect(await wayInto('codex', {}, { home: dir(), reader: { reportedPath: () => 'x', log: () => 'x' } })).toBeUndefined()
+    for (const other of [{ name: 'other.exe' }, { help: 'Usage: codex queue --thread <ID> --message <TEXT>' }]) await expect(session(other)).rejects.toThrow('no program of Codex')
+    vi.stubEnv('A2A_CODEX_BIN', 'codex.exe'); await expect(wayInto('codex', {}, { home: dir(), reader: { reportedPath: () => 'x', log: () => 'x' } })).rejects.toThrow('no program of Codex')
   })
 
   it('has the words when the receipt names this session', async () => {
     expect(await (await session())!('--go on')).toEqual({ delivered: 'queued' }); expect(queued()).toEqual([['queue', '--thread', ID, '--message=--go on', '--resume']])
     expect(await (await session({ receipt: `Queued message ${ID} for thread ${OTHER}.` }))!('go on')).toEqual({ code: 'window', why: 'unsent' })
+    // At work it sees them when the turn is over.
+    expect(await (await session({ state: 'working' }))!('go on')).toEqual({ delivered: 'queued', until: 'turn' })
   })
 
   it('gets nothing when the session is no longer told', async () => {

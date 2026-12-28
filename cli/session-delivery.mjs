@@ -85,14 +85,14 @@ async function toCodex(home, reader, file, row, id, text, valid, helpers) {
   if (await codexBinary() !== file || !valid()) return closed
   const path = reader.log(home, id)
   if (!path) return closed
-  const from = regular(join(home, '.codex'), path).size
+  const from = regular(join(home, '.codex'), path).size, [now] = await reader.sessions(home, [], id)
   helpers.begun(from, row)
   const out = await runLocal(file, ['queue', '--thread', id, '--message=' + text, '--resume'], 10500, '', {
     ...process.env, CODEX_HOME: join(home, '.codex'),
   })
   const receipt = /^Queued message ([\da-f-]+) for thread ([\da-f-]+)\.$/i.exec(out ?? '')
-  const untilQueued = HARNESSES.codex.untilQueued
-  return receipt && UUID.test(receipt[1]) && receipt[2] === id ? { delivered: 'queued', ...(untilQueued ? { until: untilQueued } : {}) } : unknown
+  // At work it takes up its line when the turn is over. At rest it does so within ten seconds, unless no window or app of Codex has it open.
+  return receipt && UUID.test(receipt[1]) && receipt[2] === id ? { delivered: 'queued', ...(now?.state === 'working' ? { until: 'turn' } : {}) } : unknown
 }
 
 /** Verify that Pi Web's registered Next.js process owns the listening loopback port. */
@@ -151,6 +151,7 @@ export async function nativeRoutes(kind, rows, { home, reader, skip, current }) 
   const server = kind === 'pi-web' ? reader.piServer(home) : undefined
   if (kind === 'pi-web' && !await piEndpoint(server)) return routes
   const file = kind === 'codex' ? await codexBinary() : undefined
+  if (kind === 'codex' && !file) throw new Error('no program of Codex to hand words to')
   for (const row of rows) {
     const id = row.id.slice(kind.length + 1)
     if (row.harness !== kind || row.id !== kind + ':' + id || !UUID.test(id) || waiting(row)) continue
@@ -161,7 +162,7 @@ export async function nativeRoutes(kind, rows, { home, reader, skip, current }) 
       if (kind === 'claude-code') {
         const target = inbox(home, row)
         if (target) routes.set(row.id, (text, helpers) => toClaude(home, reader, skip, row, target, text, helpers, valid))
-      } else if (kind === 'codex' && file) {
+      } else if (kind === 'codex') {
         routes.set(row.id, (text, helpers) => toCodex(home, reader, file, row, id, text, valid, helpers))
       } else if (kind === 'pi-web') {
         routes.set(row.id, (text, helpers) => toPi(home, reader, server, row, id, text, valid, helpers))

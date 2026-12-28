@@ -10,9 +10,9 @@ import { OWNER_PROMPT_TEXT_MAX, ownerOnlySpeaker, ownerSeat, type PromptIdempote
 
 const VOICE_NEXT = 'only the owner answers: on the host\'s own page, or on a page the owner signs in to, which sends speaker { kind: "owner", id, name } with a delegate for that alone (a2a-net user pair --scope session.owner-voice)'
 
-/** Validate submitted answers against open questions. Errors name only question id and fault, never question or answer text. */
-export function checkAnswers(questions: readonly AskedQuestion[], raw: unknown): readonly Answered[] | string {
-  if (!Array.isArray(raw) || raw.length !== questions.length) return `answers must have exactly ${String(questions.length)} entries`
+/** Validate submitted answers against open questions; with `some`, a question may be left out: it stays open. Errors name only question id and fault, never question or answer text. */
+export function checkAnswers(questions: readonly AskedQuestion[], raw: unknown, some = false): readonly Answered[] | string {
+  if (!Array.isArray(raw) || (raw.length !== questions.length && !(some && raw.length > 0))) return `answers must have ${some ? 'at least one entry' : `exactly ${String(questions.length)} entries`}`
   const byId = new Map(questions.map(q => [q.id, q])), done = new Map<string, Answered>()
   for (const row of raw) {
     if (row === null || typeof row !== 'object' || Array.isArray(row)) return 'each answer must be an object'
@@ -27,7 +27,7 @@ export function checkAnswers(questions: readonly AskedQuestion[], raw: unknown):
     if (q.multiSelect !== true && (selected.length > 1 || (selected.length > 0 && text !== ''))) return `single-select question "${q.id}" allows at most one selected option and cannot combine selected with custom`
     done.set(q.id, { id: q.id, selected: [...selected], ...(text !== '' ? { custom: text } : {}) })
   }
-  return questions.map(q => done.get(q.id)!)
+  return questions.flatMap(q => done.get(q.id) ?? [])
 }
 
 export interface AnswerSeatDeps extends Pick<UserSessionsDeps, 'live' | 'joined' | 'archived'> { asked(id: string): readonly OwnerMatter[]; deliver(id: string, key: string, answers: readonly Answered[]): unknown }

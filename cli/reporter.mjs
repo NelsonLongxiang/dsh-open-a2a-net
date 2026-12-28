@@ -1,7 +1,8 @@
 /**
  * What `a2a-net user report` tells the home host of the sessions this machine's other harnesses run, for the owner's list there. With
  * `--interval` it goes on, and does what the owner asks of those sessions from the host: it reads a page of one, (`--say`) types the
- * owner's words into its window and hands their answer to a question Claude Code asks there (`asked.mjs`), (`--send-to`) hands them to the native client on Windows, or (`--open`) opens and controls held ACP
+ * owner's words into its window and hands their answer to a question Claude Code asks there (`asked.mjs`), (`--send-to`) hands them to the native client on Windows, and to Codex
+ * their answer to what it asks (`asked-codex.mjs`), or (`--open`) opens and controls held ACP
  * sessions inside allowed folders. This program asks the host each time; the machine opens no port.
  */
 import { join } from 'node:path'
@@ -12,6 +13,7 @@ import { eventsPageOf, queuedOn, waitsOf } from '../lib/session-events-page.js'
 import { IMAGE_PIECE_BYTES } from '../lib/session-images.js'
 import { PICTURE_SWEEP_MS, sweepPictures } from '../lib/session-pictures.js'
 import { asking } from './asked.mjs'
+import { answerCodex } from './asked-codex.mjs'
 import { HARNESSES, recentSessionFolders, reportSources, startedIn } from './report.mjs'
 import { collectFolders, heldSessionRow, insideAnyRoot } from './report-open.mjs'
 import { browserGate, noteSaid, processes, sayer, shownBy, terminalAsker } from './say.mjs'
@@ -100,9 +102,10 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
             const { nativeRoutes } = await import('./session-delivery.mjs')
             const found = await nativeRoutes(harness, rows, { home: files, reader, skip, current: id => !stopping && routes.has(id) })
             for (const [id, send] of found) next.set(id, send)
-          } catch { except += '; delivery unavailable: ' + harness }
+          } catch { except += '; delivery unavailable: ' + harness + (harness === 'codex' ? ' (set A2A_CODEX_BIN to the full path of a codex.exe that has "queue")' : '') }
         }
-        return rows.map(row => next.has(row.id) ? { ...row, say: true, delivery: 'native' } : row)
+        // Without a way in, what Codex asks can only be answered where it runs.
+        return rows.map(row => next.has(row.id) ? { ...row, say: true, delivery: 'native' } : { ...row, waiting: row.waiting?.map(({ key, questions, ...matter }) => matter) })
       } catch (error) {
         except += '; not read: ' + harness + (HARNESSES[harness].indexed ? '' : ' (' + error.message + ')')
         return []
@@ -221,8 +224,10 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
         soonTimer = setTimeout(() => { soon = false; soonTimer = undefined; void tell() }, 1_000)
       }
 
-      if (says || openOn) {
-        const [{ AcpSessions }, harnessMod] = await Promise.all([import('../lib/acp-sessions.js'), import('../lib/harness-sessions.js')])
+      // What Codex asks stands in its log: a question that has come or gone is told at once.
+      if (sources.includes('codex')) setInterval(() => { if (resolvedReaders.get('codex')?.news()) changed() }, 1_000)
+      if (speaking) {
+        const [{ AcpSessions }, harnessMod] = await Promise.all([openOn ? import('../lib/acp-sessions.js') : {}, import('../lib/harness-sessions.js')])
         heldRowFn = harnessMod.heldRow
         readDoesFn = harnessMod.readDoes
         const acpLog = { warn: (fmt, ...args) => { console.error(`${new Date().toISOString()} ${format(fmt, ...args)}`) } }
@@ -238,7 +243,8 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
           handed: (id, word) => say.handed(id, word),
           validateFolder: f => insideAnyRoot(f, openRoots, { homeDir: files }),
         })
-        doer = new harnessMod.SessionsDoer(acp, acpLog, questions?.answer)
+        doer = new harnessMod.SessionsDoer(acp, acpLog, (id, key, answers) => id.startsWith('codex:')
+          ? answerCodex(resolvedReaders.get('codex')?.asks(id.slice('codex:'.length)), routes.get(id), key, answers) : questions.answer(id, key, answers))
       }
       if (says || openOn) {
         // What it has begun ends with it: the sessions it opened, and a question to the Terminal that still stands open.

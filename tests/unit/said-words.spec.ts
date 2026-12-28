@@ -1,6 +1,6 @@
 // @vitest-environment node
 /** Which row of a session's log is which saying from its home's page, where people say the same few words again and again: a wrong number would be believed, a missing one costs little. */
-import { appendFileSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
@@ -233,7 +233,7 @@ it.each(['claude-code', 'antigravity'])('in any order of these things no number 
 }, 30_000)
 
 it('reads its log on from where it ended, and nothing when there is nothing new', () => {
-  const s = at(); s.page('r-1', 'go', () => { s.typed('go') }); expect(s.way.read).toBe(s.size()); const had = readFileSync(s.path); rmSync(s.path); mkdirSync(s.path); expect(() => { s.way.follow() }).not.toThrow(); rmSync(s.path, { recursive: true }); writeFileSync(s.path, had)
+  const s = at(); s.page('r-1', 'go', () => { s.typed('go') }); expect(s.way.read).toBe(s.size()); chmodSync(s.path, 0); expect(() => { s.way.follow() }).not.toThrow(); chmodSync(s.path, 0o600)
 })
 
 describe('peer inbox and window/ACP channels never cross-attribute', () => {

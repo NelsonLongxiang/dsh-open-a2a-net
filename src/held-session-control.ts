@@ -139,14 +139,15 @@ export async function heldAnswer(d: HeldDeps, proof: DeferredOwnerProof, f: Reco
   return await once(d, d.answerIdem, requestId, key, async () => {
     const target = answers === undefined ? findHeld(d, id) : findAsked(d, id, askKey)
     if (!target.ok) { d.auditRefusal(proof, 'answer', id, reqId.auditRequestId, String(target.outcome.response.code)); return target.outcome }
-    const checked = target.questions === undefined ? undefined : checkAnswers(target.questions, answers)
+    // Codex takes each of its questions by itself.
+    const checked = target.questions === undefined ? undefined : checkAnswers(target.questions, answers, id.startsWith('codex:'))
     if (typeof checked === 'string') return deny(400, 'answers', checked)
     const line = { speaker, browser: browserAudit(browser), request_id: reqId.auditRequestId, phase: 'accepted' }
     const audit = { action: 'answer', target: id, key: askKey, ...(checked === undefined ? { option } : { count: checked.length }), ...line }
     if (!proof.commit(audit)) return { status: 503, response: {}, auditRefused: true }
     const what: HarnessDoes = { do: 'answer', session: id, key: askKey, ...(checked === undefined ? { option: option as string } : { answers: checked }) }
-    return await forward(d, target.row, what, requestId, browser, audit, proof, () => ({
-      ok: true, id, key: askKey, ...(checked === undefined ? { option } : {}), taken: true, speaker, request_id: requestId,
+    return await forward(d, target.row, what, requestId, browser, audit, proof, ({ taken, until }) => ({
+      ok: true, id, key: askKey, ...(checked === undefined ? { option } : {}), taken: taken !== false, ...(taken === false ? { delivered: 'queued', ...(until !== undefined ? { until } : {}) } : {}), speaker, request_id: requestId,
     }))
   }, () => d.auditRefusal(proof, 'answer', id, reqId.auditRequestId, 'request-id-conflict'))
 }

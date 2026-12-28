@@ -6,9 +6,10 @@
 import { closeSync, lstatSync, openSync, readFileSync, readdirSync, readSync, realpathSync, type Stats } from 'node:fs'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep, toNamespacedPath } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
-import { chatReader, type ChatEntry, type ChatKind } from './session-chat-log.ts'
+import { chatReader, codexQuestion, type ChatEntry, type ChatKind } from './session-chat-log.ts'
 import { plainLinesBack } from './session-events-page.ts'
-import type { ReportedSession } from './machine-reports.ts'
+import { questionLine, questionsFrom } from './owner-asks.ts'
+import type { OwnerMatter, ReportedSession } from './machine-reports.ts'
 
 type Fields = Record<string, unknown>
 const object = (value: unknown): Fields => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Fields : {}
@@ -16,7 +17,7 @@ const parse = (text: string): Fields => { try { return object(JSON.parse(text)) 
 const nameOf = (value: unknown): string => typeof value === 'string' ? value.trim() : ''
 const clip = (text: string, n: number): string => [...text.slice(0, 2 * n)].slice(0, n).join('')
 const UUID = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i
-const ROWS = 32, INDEX_BYTES = 16 * 1024 * 1024, TAIL_BYTES = 4 * 1024 * 1024
+const ROWS = 32, INDEX_BYTES = 16 * 1024 * 1024, TAIL_BYTES = 4 * 1024 * 1024, KEY_MOST = 200, MATTERS_MOST = 16
 
 interface Candidate { id: string; path: string; name: string; modified: number; active?: boolean }
 export interface PiServer { readonly pid: number; readonly nextPid: number; readonly port: number }
@@ -27,6 +28,10 @@ export interface IndexedChatReader {
   /** Snapshot path from the latest report; delivery still rechecks log() against the current index. */
   reportedPath(home: string, id: string): string | undefined
   log(home: string, id: string): string | undefined
+  /** What a reported session of Codex asks its user without waiting for it. */
+  asks(id: string): CodexAsks | undefined
+  /** Whether a reported session asks something that its last row did not tell, or no longer asks what it told. */
+  news(): boolean
   /** Local loopback server info for Pi Web, never included in the machine report. */
   piServer(home: string): PiServer | undefined
 }
@@ -183,7 +188,69 @@ function verified(root: string, kind: ChatKind, file: Candidate): Fields | undef
   return meta
 }
 
-function summary(kind: ChatKind, file: Candidate, meta: Fields, live?: Live): ReportedSession {
+const codex = chatReader('codex')
+const short = (matters: readonly OwnerMatter[]): string => JSON.stringify(matters.map(({ key, questions }) => [key, questions!.length]))
+/**
+ * What Codex asked in one log and nobody has answered. It works on meanwhile and may ask again, so a question is over when it was answered, or when its user has
+ * said something else since. A log is only ever written on to: what was read of it once is not read again.
+ */
+export class CodexAsks {
+  private end = 0
+  private told = ''
+  /** By the call that asks: the questions the log has no answer to, whether they stand before the user yet, and which were answered or passed over from here. */
+  private readonly open = new Map<string, { matter: OwnerMatter; shown: boolean; readonly over: Set<string> }>()
+
+  constructor(private readonly root: string, readonly path: string) {}
+
+  /** What can be answered now. */
+  now(): readonly OwnerMatter[] {
+    this.read()
+    return [...this.open.values()].flatMap(({ matter, shown, over }) => {
+      const questions = matter.questions!.filter(({ id }) => shown && !over.has(id))
+      return questions.length === 0 ? [] : [{ ...matter, what: questionLine(questions), questions }]
+    }).slice(-MATTERS_MOST)
+  }
+
+  /** The same, for the row of its session. */
+  tell(): readonly OwnerMatter[] { const now = this.now(); this.told = short(now); return now }
+  news(): boolean { return short(this.now()) !== this.told }
+
+  /** Questions of a call were answered or passed over from here, or (`false`) were not after all. The log tells of an answer when it is taken up, and never of one passed over. */
+  over(key: string, ids: readonly string[], are = true): void {
+    const over = this.open.get(key)?.over
+    for (const id of ids) if (are) over?.add(id); else over?.delete(id)
+  }
+
+  private read(): void {
+    try {
+      const { size } = lstatSync(this.path)
+      if (size === this.end || !regularFile(this.root, this.path)) return
+      if (size < this.end || size - this.end > TAIL_BYTES) { this.open.clear(); this.end = Math.max(0, size - TAIL_BYTES) }
+      const file = openSync(this.path, 'r')
+      try {
+        const bytes = Buffer.allocUnsafe(size - this.end), got = readSync(file, bytes, 0, bytes.length, this.end), whole = bytes.subarray(0, got).lastIndexOf(10) + 1
+        // Only these rows say something of a question; what other calls gave back is not taken apart.
+        for (const line of bytes.toString('utf8', 0, whole).split('\n')) if (/"(?:UserMessage|user_message|request_user_input_async)"|\{\\"accepted\\":true\}/.test(line)) this.take(codex(parse(line)))
+        this.end += whole
+      } finally { closeSync(file) }
+    } catch { /* gone, or not to be read now */ }
+  }
+
+  private take({ at, role, asks, accepted, replied }: ChatEntry): void {
+    if (asks !== undefined) {
+      const questions = questionsFrom(asks.questions.map(({ title, options }, n) => ({ id: String(n), question: title, ...(Array.isArray(options) ? { options: options.map(label => ({ label })) } : {}) })) as Parameters<typeof questionsFrom>[0])
+      const what = questionLine(questions ?? [])
+      if (at !== undefined && questions !== undefined && what !== '' && asks.call.length <= KEY_MOST) this.open.set(asks.call, { matter: { what, since: at, key: asks.call, questions }, shown: false, over: new Set() })
+    } else if (accepted !== undefined) {
+      const one = this.open.get(accepted)
+      if (one !== undefined) one.shown = true
+    } else if (replied !== undefined) {
+      for (const [call, one] of this.open) one.matter = { ...one.matter, questions: one.matter.questions!.filter(({ id }) => !replied.includes(call) && !replied.includes(codexQuestion(call, Number(id)))) }
+    } else if (role === 'user') this.open.clear()
+  }
+}
+
+function summary(kind: ChatKind, file: Candidate, meta: Fields, waits: readonly OwnerMatter[], live?: Live): ReportedSession {
   const read = chatReader(kind)
   let latest: ChatEntry | undefined, since: number | undefined, said: ReportedSession['said']
   for (const { text } of plainLinesBack(file.path, undefined, TAIL_BYTES)) {
@@ -200,7 +267,7 @@ function summary(kind: ChatKind, file: Candidate, meta: Fields, live?: Live): Re
   const name = file.name || basename(nameOf(meta.cwd)) || file.id
   return {
     id: `${kind}:${file.id}`, harness: kind, name: clip(name, 200), state,
-    ...(why ? { why } : {}), ...(state === 'working' && since ? { since } : {}), ...(said ? { said } : {}),
+    ...(why ? { why } : {}), ...(state === 'working' && since ? { since } : {}), ...(waits.length > 0 ? { waiting: waits } : {}), ...(said ? { said } : {}),
     mtimeMs: Math.max(Math.trunc(file.modified), latest?.at ?? 0, said?.at ?? 0),
   }
 }
@@ -209,7 +276,7 @@ export function indexedReader(kind: ChatKind, startedIn: (cwd: string, names: st
   const allowed = (meta: Fields, skip: string[]): boolean => !skip.length || (typeof meta.cwd === 'string' && !!meta.cwd.trim() && !startedIn(meta.cwd, skip))
   const rootOf = (home: string): string => kind === 'codex' ? join(home, '.codex') : join(home, '.pi', 'agent')
   const candidates = kind === 'codex' ? codexFiles : piFiles
-  let reported = new Map<string, Candidate>(), excluded: string[] = []
+  let reported = new Map<string, Candidate & { readonly asks: CodexAsks | undefined }>(), excluded: string[] = []
   let server: PiServer | undefined
   return {
     async sessions(home, skip = [], only) {
@@ -222,14 +289,15 @@ export function indexedReader(kind: ChatKind, startedIn: (cwd: string, names: st
         seen.add(id)
       }
       const active = (file: Candidate): number => Number(file.active || live?.running.has(file.id) || live?.waiting.has(file.id) || false)
-      const next = new Map<string, Candidate>(), result: ReportedSession[] = []
+      const next: typeof reported = new Map(), result: ReportedSession[] = []
       for (const f of files.sort((a, b) => active(b) - active(a) || b.modified - a.modified)) {
         if (duplicate.has(f.id)) continue
         try {
           const meta = verified(root, kind, f)
           if (!meta || !allowed(meta, skip)) continue
-          result.push(summary(kind, f, meta, live))
-          next.set(f.id, f)
+          const known = reported.get(f.id), asks = kind !== 'codex' || only !== undefined ? undefined : known?.path === f.path ? known.asks : new CodexAsks(root, f.path)
+          result.push(summary(kind, f, meta, asks?.tell() ?? [], live))
+          next.set(f.id, { ...f, asks })
           if (result.length >= ROWS) break
         } catch { /* one file cannot take the others off the list */ }
       }
@@ -244,6 +312,8 @@ export function indexedReader(kind: ChatKind, startedIn: (cwd: string, names: st
       const file = reported.get(id)
       if (file?.path.startsWith(rootOf(home) + sep)) return file.path
     },
+    asks: id => reported.get(id)?.asks,
+    news: () => [...reported.values()].some(({ asks }) => asks?.news()),
     piServer(home) {
       if (!server) return
       try {

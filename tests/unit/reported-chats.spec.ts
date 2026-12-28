@@ -222,7 +222,7 @@ it('Pi Web ignores foreign, linked, missing and archived paths, and rechecks acc
   indexPi(dir, inside)
   expect(await source.sessions(dir)).toEqual([])
   file(inside, data)
-  expect(await source.sessions(dir)).toMatchObject([{ id: 'pi-web:' + ID, name: 'Side project', harness: 'pi-web', state: 'idle', said: { text: 'ready', at: AT + 1 } }])
+  expect(await source.sessions(dir)).toMatchObject([{ id: 'pi-web:' + ID, name: 'Side project', harness: 'pi-web', state: 'idle', said: { text: 'ready', at: AT + 1 } }]); expect(source.asks(ID)).toBeUndefined()
   expect(source.log(dir, ID)).toBe(inside)
   const state = join(dir, '.pi', 'agent', 'pi-web-session-state.json')
   file(state, { sessions: { [ID]: { archivedAt: AT + 2 } } })

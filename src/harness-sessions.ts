@@ -23,7 +23,8 @@ export type HarnessDid =
       readonly id?: string
       readonly folder?: string
       readonly stopped?: boolean
-      readonly taken?: boolean }
+      /** Not taken: it stands in the session's line, and is seen when the step at hand or the turn is over, where that is known. */
+      readonly taken?: boolean; readonly until?: 'step' | 'turn' }
 
 /** What the owner's list says of such a session beside what it says of every other. */
 export interface HeldRow {
@@ -195,7 +196,7 @@ export function readDid(what: HarnessDoes, value: unknown): HarnessDid | undefin
     case 'stop':
       return typeof value.stopped === 'boolean' ? { ok: true, stopped: value.stopped } : undefined
     case 'answer':
-      return typeof value.taken === 'boolean' ? { ok: true, taken: value.taken } : undefined
+      return typeof value.taken === 'boolean' ? { ok: true, taken: value.taken, ...(!value.taken && (value.until === 'step' || value.until === 'turn') ? { until: value.until } : {}) } : undefined
   }
 }
 
