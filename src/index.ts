@@ -261,7 +261,8 @@ import { BlobStore, parseFileRef } from './blob-store.ts'
 import { DECISION_PENDING_BY, decisionPendingAudience } from './superagent/host/decisions.ts'
 import { canvasCandidateMatches, canvasTargetAmbiguous, peerDirectoryRows, routableCallerLabel, sessionCandidateMatches, unroutableCallerNote } from './peer-directory.ts'
 import { createActTools } from './tools/act.ts'
-import { GoalPickup, isOwnerSpoke, toolError, type GoalPickupRecord, type GoalState } from './goal-pickup.ts'
+import { acts, GoalPickup, isOwnerSpoke, isTurnInput, toolError, type GoalPickupRecord, type GoalState } from './goal-pickup.ts'
+import { goalOpenNotice } from './goal-open.ts'
 import type { A2aPeerCard, A2aRouteResult, ZoneRecord } from './types.ts'
 
 export type * from './types.ts'
@@ -2172,7 +2173,8 @@ export function apply(ctx: Context, bootConfig: Config): void {
   })
   if (goalPickup !== undefined) {
     ctx.on('session/event', (session, event) => {
-      if (event.type !== 'turn/start' && event.type !== 'turn/end' && event.type !== 'user/message' && event.type !== 'assistant/message' && event.type !== 'tool/result') return
+      const type = event.type as string
+      if (type !== 'turn/start' && type !== 'turn/end' && type !== 'user/message' && type !== 'assistant/message' && type !== 'tool/result' && type !== 'workspace/changes') return
       unattended(logger, 'a2a: goal pickup', () => {
         const agent = ctx.get('agents')?.get(session.id)
         if (agent?.session !== session) return
@@ -2180,7 +2182,25 @@ export function apply(ctx: Context, bootConfig: Config): void {
         else if (event.type === 'turn/end') goalPickup.ended(String(session.id), event.data.reason)
         else if (event.type === 'assistant/message') goalPickup.answered(String(session.id))
         else if (event.type === 'tool/result') goalPickup.result(String(session.id), toolError(event.data.message))
-        else if (isOwnerSpoke((event.data as { readonly source?: unknown } | undefined)?.source)) goalPickup.spoke(String(session.id))
+        else if (type === 'workspace/changes') goalPickup.acted(String(session.id))
+        else if (event.type === 'user/message') {
+          const source = (event.data as { readonly source?: unknown } | undefined)?.source
+          if (isOwnerSpoke(source)) goalPickup.spoke(String(session.id))
+          if (isTurnInput(source)) goalPickup.input(String(session.id))
+        }
+      })
+    })
+    ctx.on('tools/result', (exec, result) => {
+      if (exec.agent === undefined) return
+      unattended(logger, 'a2a: goal pickup', () => {
+        const id = String(exec.agent!.id)
+        if (exec.name === 'selfcheck_conclude') {
+          const conclusion = exec.arguments !== null && typeof exec.arguments === 'object' ? (exec.arguments as { readonly conclusion?: unknown }).conclusion : undefined
+          const value = result.isError !== true && result.value !== null && typeof result.value === 'object' ? result.value as { readonly ok?: unknown } : undefined
+          if (result.isError !== true && value?.ok !== false && conclusion === 'waiting') goalPickup.waited(id)
+          return
+        }
+        if (acts(exec.name, exec.arguments)) goalPickup.acted(id)
       })
     })
     ;(ctx.on.bind(ctx) as (name: string, fn: (payload: { agent: Agent }) => void) => void)('goal/changed', ({ agent }) => { unattended(logger, 'a2a: goal pickup', () => { goalPickup.changed(String(agent.id)) }) })
@@ -2191,6 +2211,18 @@ export function apply(ctx: Context, bootConfig: Config): void {
     ctx.effect(() => () => { goalPickup.end() }, 'a2a: goal pickup')
     registerGoalRest({ ctx, rest: (id, ms) => goalPickup.rest(id, ms) })
   }
+  // Tell the model that an active goal will keep running whenever a human message enters a step.
+  ctx.on('agent/pre-step', async ({ agent }, next) => {
+    const decision = await next()
+    if (decision.kind === 'reject') return decision
+    try {
+      const notice = goalOpenNotice(decision.messages, goalsApi()?.get?.(agent), goalPickup?.told(String(agent.id))?.next !== undefined)
+      return notice === undefined ? decision : { ...decision, messages: [...decision.messages, notice] }
+    } catch (error) {
+      logger.warn(`a2a: goal-open hint skipped for ${id8(String(agent.id))}: ${error instanceof Error ? error.message : String(error)}`)
+      return decision
+    }
+  })
   ctx.on('session/event', (session, event) => {
     if (event.type !== 'tool/result' || event.data.message.isError !== true) return
     unattended(logger, 'a2a: a program that could not be ended', async () => {

@@ -11,7 +11,10 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
-import { AFTER, AFTER_TURN_MS, APART_MS } from '../../src/goal-pickup.ts'
+import { acts, AFTER, AFTER_TURN_MS, APART_MS, IDLE_REST, SAME_ERROR_REST } from '../../src/goal-pickup.ts'
+import { GOAL_OPEN_TEXT } from '../../src/goal-open.ts'
+import { MessageId, type UserMessage } from '@deepseek-ai/dsh-llm'
+import type { PreStepDecision } from '@deepseek-ai/dsh-agent'
 import { tmpHome } from './harness.ts'
 import { HAS, host, known, words } from './owner-sessions.ts'
 
@@ -496,5 +499,322 @@ describe('goal pickup on a real host', () => {
     const h = await host({ goalPickup: false } as never)
     expect(h.node.ctx.tools.get('a2a_goal_rest')).toBeUndefined()
     expect(h.node.ctx.tools.get('a2a_host_quiet')).toBeDefined()
+  })
+
+  it('appends goal-open beside human messages while an active goal keeps running (including resting and goalPickup: false), and stops after pause', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+    onTestFinished(() => { vi.useRealTimers() })
+
+    const home = tmpHome()
+    const h = await host({ home } as never)
+    let g: { id: string; revision: number; objective: string; phase: string; activation: string; roundsStarted: number; maxGoalRounds: number } | undefined =
+      { id: 'g-open', revision: 1, objective: 'keep going', phase: 'active', activation: 'armed', roundsStarted: 1, maxGoalRounds: 10 }
+    ;(h.has.agent.session as unknown as { id: string }).id = HAS
+    const resume = vi.fn(() => { if (g) { g.revision += 1; g.activation = 'armed' } })
+    const disarm = vi.fn(() => { if (g) g.activation = 'disarmed' })
+    let throwOnGet = false
+    const getGoal = vi.fn((agent: unknown) => { if (throwOnGet) throw new Error('goals store unreadable'); return agent === h.has.agent ? g : undefined })
+    h.node.ctx.provide('goals' as never, { get: getGoal, resume, disarm } as never)
+
+    const userMsg = (id: string, text: string, source: Record<string, unknown> = { kind: 'user' }): UserMessage =>
+      ({ id: MessageId(id), role: 'user', content: [{ type: 'text', text }], source } as unknown as UserMessage)
+    const preStep = async (messages: UserMessage[], base?: PreStepDecision): Promise<PreStepDecision> =>
+      await (h.node.ctx as unknown as { waterfall(name: string, payload: unknown, fallback: () => Promise<PreStepDecision>): Promise<PreStepDecision> })
+        .waterfall('agent/pre-step', { agent: h.has.agent, messages, turn: 1, step: 1, signal: new AbortController().signal }, async () => base ?? { kind: 'enter', messages })
+    const tell = (type: string, data: object): void => { const ev = { type, seq: h.has.agent.session.events.length, time: Date.now(), data }; h.has.agent.session.events.push(ev); h.node.ctx.emit('session/event', h.has.agent.session as never, ev as never) }
+
+    // 1. Active armed goal + human message -> original first, exactly one goal-open behind; two human messages -> still one.
+    const m1 = userMsg('m-1', '先停在这里'), m2 = userMsg('m-2', '谢谢')
+    const d1 = await preStep([m1])
+    expect(d1.kind).toBe('enter')
+    expect((d1 as Extract<PreStepDecision, { kind: 'enter' }>).messages).toEqual([
+      m1,
+      { id: MessageId('goal-open-m-1'), role: 'user', content: [{ type: 'text', text: GOAL_OPEN_TEXT }], source: { kind: 'goal-open' } },
+    ])
+    const dTwo = await preStep([m1, m2]) as Extract<PreStepDecision, { kind: 'enter' }>
+    expect(dTwo.messages).toHaveLength(3)
+    expect(dTwo.messages.slice(0, 2)).toEqual([m1, m2])
+    expect(dTwo.messages[2]?.source).toEqual({ kind: 'goal-open' })
+    expect(dTwo.messages[2]?.id).toBe(MessageId('goal-open-m-2'))
+
+    // 2. No goal, paused, complete, or rounds used up -> not appended.
+    for (const bad of [undefined, { ...g, phase: 'paused' }, { ...g, phase: 'complete' }, { ...g, roundsStarted: 10, maxGoalRounds: 10 }]) {
+      const saved = g; g = bad
+      const d = await preStep([m1]) as Extract<PreStepDecision, { kind: 'enter' }>
+      expect(d.messages).toEqual([m1])
+      g = saved
+    }
+
+    // 3. Scheduled prompt, peer message, or goal round -> not appended.
+    for (const nonHuman of [
+      userMsg('sc-1', 'tick', { kind: 'user', scheduled: { id: 's1' } }),
+      userMsg('pr-1', 'mail', { kind: 'a2a-relay' }),
+      userMsg('gl-1', '<goal_round>', { kind: 'goal' }),
+    ]) {
+      const d = await preStep([nonHuman]) as Extract<PreStepDecision, { kind: 'enter' }>
+      expect(d.messages).toEqual([nonHuman])
+    }
+
+    // 5. Reject passed through untouched (without touching goals.get); throwing goals.get logs a warning and lets the step enter without the notice.
+    getGoal.mockClear()
+    expect(await preStep([m1], { kind: 'reject' })).toEqual({ kind: 'reject' })
+    expect(getGoal).not.toHaveBeenCalled()
+    throwOnGet = true
+    const dErr = await preStep([m1]) as Extract<PreStepDecision, { kind: 'enter' }>
+    expect(dErr.messages).toEqual([m1])
+    expect(readFileSync(join(home, 'a2a', 'plugin.log'), 'utf8')).toContain('goals store unreadable')
+    throwOnGet = false
+
+    // 4a. Resting via a2a_goal_rest (disarmed, pickup.next set) + human message -> still appended.
+    tell('turn/start', { turn: 1 })
+    const restRes = await h.node.ctx.tools.get('a2a_goal_rest')!.execute({ minutes: 30 }, { signal: new AbortController().signal, agent: h.has.agent } as never) as { ok: boolean }
+    expect(restRes.ok).toBe(true)
+    tell('turn/end', { turn: 1, reason: { kind: 'completed' } })
+    h.has.agent.status = 'idle'
+    expect(g.activation).toBe('disarmed')
+    const dRest = await preStep([m1]) as Extract<PreStepDecision, { kind: 'enter' }>
+    expect(dRest.messages).toHaveLength(2)
+    expect(dRest.messages[1]?.source).toEqual({ kind: 'goal-open' })
+
+    // 6. Model pauses goal -> goal/changed drops pending pickup; advancing 2 hours does not resume.
+    g.phase = 'paused'
+    h.node.ctx.emit('goal/changed' as never, { agent: h.has.agent } as never)
+    await vi.advanceTimersByTimeAsync(2 * 60 * 60_000)
+    expect(resume).not.toHaveBeenCalled()
+
+    // 4b + 7. Resting via same-error -> appended; and a goal-open event neither triggers spoke nor resets same-error count.
+    g.phase = 'active'; g.activation = 'armed'; g.revision += 1
+    for (const turn of [2, 3]) {
+      tell('turn/start', { turn })
+      tell('user/message', { content: [{ type: 'text', text: GOAL_OPEN_TEXT }], source: { kind: 'goal-open' } })
+      tell('tool/result', { turn, step: 1, message: { role: 'tool', toolCallId: 'c', isError: true, content: [{ type: 'text', text: 'same err 1' }] } })
+      tell('turn/end', { turn, reason: { kind: 'completed' } })
+    }
+    tell('turn/start', { turn: 4 })
+    tell('tool/result', { turn: 4, step: 1, message: { role: 'tool', toolCallId: 'c', isError: true, content: [{ type: 'text', text: 'same err 2' }] } })
+    tell('turn/end', { turn: 4, reason: { kind: 'completed' } })
+    h.has.agent.status = 'idle'
+    expect(g.activation).toBe('disarmed')
+    const dSameErr = await preStep([m1]) as Extract<PreStepDecision, { kind: 'enter' }>
+    expect(dSameErr.messages).toHaveLength(2)
+    expect(dSameErr.messages[1]?.source).toEqual({ kind: 'goal-open' })
+
+    // 7b. After a SERVER break, a goal-open user/message must not cancel pickup via spoke().
+    g.activation = 'armed'; g.revision += 1
+    tell('turn/start', { turn: 5 }); g.activation = 'disarmed'; h.has.agent.status = 'idle'
+    tell('turn/end', { turn: 5, reason: { kind: 'error', error: { code: 'SERVER' } } })
+    tell('user/message', { content: [{ type: 'text', text: GOAL_OPEN_TEXT }], source: { kind: 'goal-open' } })
+    await vi.advanceTimersByTimeAsync(AFTER[0]!)
+    expect(resume).toHaveBeenCalledTimes(1)
+
+    // Also works when goalPickup: false.
+    const hOff = await host({ goalPickup: false } as never)
+    const gOff = { id: 'g-off-open', revision: 1, objective: 'off', phase: 'active', activation: 'armed', roundsStarted: 0, maxGoalRounds: 5 }
+    hOff.node.ctx.provide('goals' as never, { get: (agent: unknown) => agent === hOff.has.agent ? gOff : undefined } as never)
+    const dOff = await (hOff.node.ctx as unknown as { waterfall(name: string, payload: unknown, fallback: () => Promise<PreStepDecision>): Promise<PreStepDecision> })
+      .waterfall('agent/pre-step', { agent: hOff.has.agent, messages: [m1], turn: 1, step: 1, signal: new AbortController().signal }, async () => ({ kind: 'enter', messages: [m1] })) as Extract<PreStepDecision, { kind: 'enter' }>
+    expect(dOff.messages).toHaveLength(2)
+    expect(dOff.messages[1]?.source).toEqual({ kind: 'goal-open' })
+  })
+
+  it('rests a goal after two idle waiting rounds (30m then 60m), wakes early on input and resets count, and respects actions/errors/self-rest/last-round', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+    onTestFinished(() => { vi.useRealTimers() })
+
+    const h = await host({})
+    const g = { id: 'g-idle', revision: 1, objective: 'wait on peer', phase: 'active', activation: 'armed', roundsStarted: 1, maxGoalRounds: 20 }
+    ;(h.has.agent.session as unknown as { id: string }).id = HAS
+    const resume = vi.fn(() => { g.revision += 1; g.activation = 'armed' })
+    const disarm = vi.fn(() => { g.activation = 'disarmed' })
+    h.node.ctx.provide('goals' as never, { get: (agent: unknown) => agent === h.has.agent ? g : undefined, resume, disarm } as never)
+
+    let turn = 0
+    const tell = (type: string, data: object): void => {
+      const ev = { type, seq: h.has.agent.session.events.length, time: Date.now(), data }
+      h.has.agent.session.events.push(ev)
+      h.node.ctx.emit('session/event', h.has.agent.session as never, ev as never)
+    }
+    const toolDone = (name: string, args: unknown, isError = false, value: Record<string, unknown> = { ok: true }): void => {
+      const exec = { callId: `c-${String(turn)}-${name}`, name, arguments: args, agent: h.has.agent, signal: new AbortController().signal }
+      const result = isError ? { isError: true, content: [{ type: 'text', text: 'failed' }], error: { name: 'Error', code: 'ERR' } } : { isError: false, value, content: [{ type: 'text', text: 'ok' }] }
+      h.node.ctx.emit('tools/result', exec as never, result as never)
+    }
+    const waitRound = (extra?: () => void): void => {
+      turn += 1
+      h.has.agent.status = 'running'
+      tell('turn/start', { turn })
+      tell('user/message', { content: [{ type: 'text', text: '<goal_round>' }], source: { kind: 'goal' } })
+      extra?.()
+      toolDone('selfcheck_conclude', { conclusion: 'waiting', ticket: g.id })
+      tell('turn/end', { turn, reason: { kind: 'completed' } })
+      h.has.agent.status = 'idle'
+    }
+    const row = async () => (await h.call('GET', 'user/sessions')).sessions.find((r: { id: string }) => r.id === HAS)
+
+    // 1. Two idle waiting rounds -> 30m rest with why:'rest'; next idle round -> 60m; next -> still 60m.
+    waitRound()
+    expect(disarm).toHaveBeenCalledTimes(0)
+    const t30 = Date.now()
+    waitRound()
+    expect(disarm).toHaveBeenCalledTimes(1)
+    expect((await row()).goal.pickup).toEqual({ times: 0, at: t30, next: t30 + IDLE_REST[0]!, why: 'rest' })
+
+    await vi.advanceTimersByTimeAsync(IDLE_REST[0]!)
+    expect(resume).toHaveBeenCalledTimes(1)
+    const t60a = Date.now()
+    waitRound()
+    expect(disarm).toHaveBeenCalledTimes(2)
+    expect((await row()).goal.pickup).toEqual({ times: 0, at: t60a, next: t60a + IDLE_REST[1]!, why: 'rest' })
+
+    await vi.advanceTimersByTimeAsync(IDLE_REST[1]!)
+    expect(resume).toHaveBeenCalledTimes(2)
+    const t60b = Date.now()
+    waitRound()
+    expect(disarm).toHaveBeenCalledTimes(3)
+    expect((await row()).goal.pickup).toEqual({ times: 0, at: t60b, next: t60b + IDLE_REST[1]!, why: 'rest' })
+
+    // 3. While resting, owner speaks or peer mail arrives -> wakes 1s after turn ends, idle count cleared (needs 2 rounds -> 30m again).
+    for (const src of [{ kind: 'user' }, { kind: 'a2a-relay' }]) {
+      turn += 1; h.has.agent.status = 'running'
+      tell('turn/start', { turn })
+      tell('user/message', { content: [{ type: 'text', text: 'update' }], source: src })
+      tell('turn/end', { turn, reason: { kind: 'completed' } })
+      h.has.agent.status = 'idle'
+      const beforeResume = resume.mock.calls.length
+      await vi.advanceTimersByTimeAsync(AFTER_TURN_MS)
+      expect(resume).toHaveBeenCalledTimes(beforeResume + 1)
+
+      const beforeDisarm = disarm.mock.calls.length
+      waitRound()
+      expect(disarm).toHaveBeenCalledTimes(beforeDisarm) // only 1 idle round after wake
+      const tAgain = Date.now()
+      waitRound()
+      expect(disarm).toHaveBeenCalledTimes(beforeDisarm + 1)
+      expect((await row()).goal.pickup).toEqual({ times: 0, at: tAgain, next: tAgain + IDLE_REST[0]!, why: 'rest' })
+    }
+
+    // Wake back to armed and reset idle streak with a non-waiting round before case 2 tests.
+    await vi.advanceTimersByTimeAsync(IDLE_REST[0]!)
+    turn += 1; tell('turn/start', { turn }); tell('turn/end', { turn, reason: { kind: 'completed' } })
+
+    // 2. Round 2 with file write (tool / workspace/changes / command), message send, continue, no waiting, or errored waiting -> no rest and resets count.
+    const breakers: Array<() => void> = [
+      () => { waitRound(() => { toolDone('write', { file_path: 'a.txt', content: 'x' }) }) },
+      () => { waitRound(() => { tell('workspace/changes', { turn }) }) },
+      () => { waitRound(() => { toolDone('bash', { command: 'git commit -m ok' }) }) },
+      () => { waitRound(() => { toolDone('a2a_route', { to: 'team/x', text: 'hi' }) }) },
+      () => {
+        turn += 1; tell('turn/start', { turn }); toolDone('selfcheck_conclude', { conclusion: 'continue' }); tell('turn/end', { turn, reason: { kind: 'completed' } })
+      },
+      () => {
+        turn += 1; tell('turn/start', { turn }); toolDone('read', { file_path: 'a.txt' }); tell('turn/end', { turn, reason: { kind: 'completed' } })
+      },
+      () => {
+        turn += 1; tell('turn/start', { turn }); toolDone('selfcheck_conclude', { conclusion: 'waiting' }, true); tell('turn/end', { turn, reason: { kind: 'completed' } })
+      },
+      () => {
+        turn += 1; tell('turn/start', { turn }); toolDone('selfcheck_conclude', { conclusion: 'waiting' }, false, { ok: false, error: 'missing wait target' }); tell('turn/end', { turn, reason: { kind: 'completed' } })
+      },
+      () => {
+        waitRound(() => { tell('user/message', { content: [{ type: 'text', text: 'mail mid-turn' }], source: { kind: 'a2a-relay' } }) })
+      },
+    ]
+    for (const runBreaker of breakers) {
+      const before = disarm.mock.calls.length
+      waitRound()
+      runBreaker()
+      expect(disarm).toHaveBeenCalledTimes(before)
+      // Count was reset: one more idle round alone still does not rest.
+      waitRound()
+      expect(disarm).toHaveBeenCalledTimes(before)
+      // Break the 1-round count cleanly before next iteration.
+      turn += 1; tell('turn/start', { turn }); tell('turn/end', { turn, reason: { kind: 'completed' } })
+    }
+
+    // 4. Error rounds and idle rounds mixed never advance each other; early wake keeps same-error count intact.
+    const errRound = (): void => {
+      turn += 1; tell('turn/start', { turn })
+      tell('tool/result', { turn, step: 1, message: { role: 'tool', toolCallId: 'e', isError: true, content: [{ type: 'text', text: 'err 1' }] } })
+      tell('turn/end', { turn, reason: { kind: 'completed' } })
+    }
+    const beforeMix = disarm.mock.calls.length
+    errRound(); errRound(); waitRound(); errRound(); waitRound()
+    expect(disarm).toHaveBeenCalledTimes(beforeMix)
+    // 3 identical errors -> 15m rest, early wake keeps error count -> next error rests 30m.
+    errRound(); errRound(); errRound()
+    expect(disarm).toHaveBeenCalledTimes(beforeMix + 1)
+    expect((await row()).goal.pickup?.why).toBe('same-error')
+    turn += 1; tell('turn/start', { turn }); tell('user/message', { content: [{ type: 'text', text: 'ping' }], source: { kind: 'a2a-relay' } }); tell('turn/end', { turn, reason: { kind: 'completed' } })
+    await vi.advanceTimersByTimeAsync(AFTER_TURN_MS)
+    const tErr2 = Date.now()
+    errRound()
+    expect(disarm).toHaveBeenCalledTimes(beforeMix + 2)
+    expect((await row()).goal.pickup).toEqual({ times: 0, at: tErr2, next: tErr2 + SAME_ERROR_REST[1]!, why: 'same-error' })
+    await vi.advanceTimersByTimeAsync(SAME_ERROR_REST[1]!)
+
+    // 5. Model explicitly calls a2a_goal_rest({ minutes: 5 }) -> rests 5m, not 30m.
+    waitRound()
+    const tSelf = Date.now()
+    const beforeSelf = disarm.mock.calls.length
+    turn += 1; tell('turn/start', { turn })
+    toolDone('selfcheck_conclude', { conclusion: 'waiting' })
+    const restRes = await h.node.ctx.tools.get('a2a_goal_rest')!.execute({ minutes: 5 }, { signal: new AbortController().signal, agent: h.has.agent } as never) as { ok: boolean }
+    expect(restRes.ok).toBe(true)
+    tell('turn/end', { turn, reason: { kind: 'completed' } })
+    expect(disarm).toHaveBeenCalledTimes(beforeSelf + 1)
+    expect((await row()).goal.pickup).toEqual({ times: 0, at: tSelf, next: tSelf + 5 * 60_000, why: 'rest' })
+    await vi.advanceTimersByTimeAsync(5 * 60_000)
+
+    // 6. Last round (roundsStarted >= maxGoalRounds) -> does not disarm or rest; host closes it.
+    g.roundsStarted = g.maxGoalRounds
+    const beforeLast = disarm.mock.calls.length
+    waitRound(); waitRound()
+    expect(disarm).toHaveBeenCalledTimes(beforeLast)
+  })
+
+  it('acts() distinguishes mutating tools and write arguments from read-only and bookkeeping tools', () => {
+    // Built-in file/git tools vs read-only/bookkeeping tools.
+    for (const name of ['write', 'edit', 'multiedit', 'create_file', 'apply_patch', 'git_commit', 'present']) expect(acts(name, {}), name).toBe(true)
+    for (const name of ['lesson_write', 'selfcheck_conclude', 'selfcheck_status', 'get_goal', 'skill', 'read', 'grep', 'glob', 'a2a_goal_rest']) {
+      expect(acts(name, { text: 'deliverables writeFile UPDATE x' }), name).toBe(false)
+    }
+    // Plugin mutating/outbound tools vs plugin read-only tools.
+    for (const name of ['a2a_route', 'a2a_report', 'a2a_file_send', 'a2a_ticket_report', 'superagent_reply', 'a2a_team_message', 'a2a_decision_decide', 'node_update_self']) {
+      expect(acts(name, {}), name).toBe(true)
+    }
+    for (const name of ['a2a_whoami', 'a2a_teams', 'a2a_status', 'a2a_tasks', 'a2a_probe', 'a2a_host_quiet', 'a2a_task_read', 'a2a_file_grants', 'superagent_read', 'superagent_status', 'a2a_ticket_read']) {
+      expect(acts(name, { query: 'deliverables' }), name).toBe(false)
+    }
+    // Progressive disclosure root tool `a2a`.
+    expect(acts('a2a', { action: 'help' })).toBe(false)
+    expect(acts('a2a', { domain: 'ticket', action: 'read' })).toBe(false)
+    expect(acts('a2a', { domain: 'ticket', action: 'report', params: {} })).toBe(true)
+    // MCP tool verbs vs read-only MCP tool names.
+    for (const name of ['mcp__oa__create_ticket', 'mcp__db__updateRow', 'mcp__erp__delete_item', 'mcp__mail__send', 'mcp__crm__approve_order', 'mcp__kb__upsert_note', 'mcp__api__post_event', 'mcp__api__cancel_job', 'mcp__chat__reply']) {
+      expect(acts(name, {}), name).toBe(true)
+    }
+    for (const name of ['mcp__oa__get_ticket', 'mcp__db__list_rows', 'mcp__erp__query_stock', 'mcp__api__offset_check', 'mcp__api__compute_sum']) {
+      expect(acts(name, {}), name).toBe(false)
+    }
+    // Command/code write arguments vs read-only commands.
+    for (const args of [
+      { code: 'fs.writeFileSync("a.txt", "1")' },
+      { command: 'git commit -m "fix"' },
+      { command: 'git push origin main' },
+      { command: 'sqlite3 db "INSERT INTO t VALUES (1)"' },
+      { command: 'sqlite3 db "UPDATE t SET a=1"' },
+      { command: 'sqlite3 db "CREATE TABLE t(id int)"' },
+      { command: 'curl -s -X POST https://example.com/hook' },
+      { command: 'curl --request DELETE https://example.com/item/1' },
+      { code: 'call("a2a_send", {})' },
+      { command: 'cp a.md deliverables/out.md' },
+    ]) expect(acts('bash', args), JSON.stringify(args)).toBe(true)
+    for (const args of [
+      { command: 'git status' },
+      { command: 'git log -n 5' },
+      { command: 'curl -s https://example.com/health' },
+      { command: 'sqlite3 db "SELECT * FROM t"' },
+      { code: 'console.log(1 + 1)' },
+    ]) expect(acts('bash', args), JSON.stringify(args)).toBe(false)
   })
 })
