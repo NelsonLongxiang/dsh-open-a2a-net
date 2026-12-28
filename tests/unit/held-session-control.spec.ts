@@ -255,6 +255,39 @@ describe('held remote session control, unified sayInWindow path, host-owned erro
     expect(JSON.stringify(sayFolder)).not.toContain('LEAK_SAY_PATH')
   })
 
+  it('hands the owner\'s answers to what a session in a window asks to its machine, once they fit what is asked', async () => {
+    const h = await startHost(), seen: Array<Record<string, unknown>> = [], path = '/__dsh_a2a/user/session/answer', at = 1_760_000_000_000
+    const questions = [{ id: '0', question: 'Which first?', options: [{ label: 'the boxes' }, { label: 'the shelf' }] }, { id: '1', question: 'Which colours?', options: [{ label: 'red' }, { label: 'blue' }], multiSelect: true }]
+    const asks = { id: 'claude-code:asks-1', harness: 'claude-code', name: 'Asks', state: 'stopped', why: 'dialog', mute: 'window', waiting: [{ what: 'Which first? / Which colours?', since: at, key: 'q-1', questions }, { what: 'the shelf has come', since: at, key: 'k-2' }] }
+    const told = (...sessions: object[]) => h.call('POST', '/__dsh_a2a/user/sessions', h.tokens.tokRep, { machine: h.machine, home: h.home, sessions }); expect(await told(asks)).toMatchObject({ status: 200, json: { ok: true } })
+    const row = async (token: string) => ((await h.call('GET', '/__dsh_a2a/user/sessions', token)).json.sessions as Array<Record<string, unknown>>).find(one => one.id === asks.id)!
+    expect(await row(h.tokens.tokVoice)).toMatchObject({ mute: 'window', waiting: asks.waiting }); expect((await row(h.tokens.tokList)).waiting).toBeUndefined()
+    h.setResponder(async ask => { seen.push(ask as never); return { did: { ok: true, taken: true } } })
+    const answers = [{ id: '1', selected: ['red', 'blue'] }, { id: '0', selected: [], custom: 'SECRET_WORDS' }]
+    const answer = (more: object = {}, token = h.tokens.tokVoice) => h.call('POST', path, token, { id: asks.id, key: 'q-1', answers, speaker: OWNER_SPEAKER, request_id: 'w-1', browser: BROWSER, ...more })
+    for (const [more, status, code] of [
+      [{ browser: undefined }, 400, 'browser'], [{ request_id: undefined }, 400, 'request-id'], [{ speaker: undefined }, 403, 'owner-voice-required'], [{ key: 'q-0' }, 409, 'gone'], [{ key: 'k-2' }, 409, 'gone'], [{ id: 'claude-code:nobody' }, 404, 'unknown-session'],
+      [{ answers: [answers[0]] }, 400, 'answers'], [{ answers: [answers[0], { id: '0', selected: ['the boxes', 'the shelf'] }] }, 400, 'answers'], [{ answers: [answers[0], { id: '0', selected: ['the lamp'] }] }, 400, 'answers'], [{ option: 'once' }, 400, 'answers'],
+    ] as const) expect(await answer(more), JSON.stringify(more)).toMatchObject({ status, json: { ok: false, code } })
+    for (const token of [h.tokens.tokLegacy, h.tokens.tokPrompt]) expect(await answer({}, token)).toMatchObject({ status: 403, json: { code: 'owner-voice-required' } })
+    expect(await answer({ speaker: DEPUTY_SPEAKER }, h.tokens.tokBoth)).toMatchObject({ status: 403, json: { code: 'owner-voice-required' } }); expect(seen).toEqual([])
+    expect(await answer()).toEqual({ status: 200, json: { ok: true, id: asks.id, key: 'q-1', taken: true, speaker: OWNER_SPEAKER, request_id: 'w-1' } })
+    expect(seen).toEqual([expect.objectContaining({ request: 'w-1', browser: { mark: BROWSER_MARK, name: BROWSER.name }, does: { do: 'answer', session: asks.id, key: 'q-1', answers: [answers[1], answers[0]] } })])
+    expect(await answer()).toMatchObject({ status: 200, json: { ok: true, replayed: true } }); expect(await answer({ answers: [answers[0], { id: '0', selected: [] }] })).toMatchObject({ status: 409, json: { code: 'request-id-conflict' } }); expect(seen).toHaveLength(1)
+    h.setResponder(async () => ({ did: { ok: false, code: 'gone' } })); expect(await answer({ request_id: 'w-2' })).toMatchObject({ status: 409, json: { ok: false, code: 'gone' } })
+    const audit = readFileSync(h.auditPath, 'utf8'); expect(audit).not.toMatch(/SECRET_WORDS|the boxes|Which first/)
+    expect(audit.trim().split('\n').map(line => JSON.parse(line) as Record<string, unknown>).filter(line => line.action === 'answer' && line.phase !== undefined)).toMatchObject([
+      { phase: 'accepted', target: asks.id, key: 'q-1', count: 2, speaker: OWNER_SPEAKER, browser: { name: BROWSER.name, mark: BROWSER_MARK.slice(0, 8) }, request_id: 'w-1' }, { phase: 'accepted', request_id: 'w-2' }, { phase: 'delivery-failed', code: 'gone', request_id: 'w-2' },
+    ])
+    // Another machine tells of the same session: the answer goes to the one with the question, whose report program has gone. When both say that it stands there, it goes to neither.
+    const two = { ...asks, id: 'claude-code:asks-2' }, idle = { ...two, state: 'idle', why: undefined, waiting: undefined }; await told(asks, idle)
+    expect(await h.call('POST', '/__dsh_a2a/user/sessions', h.tokens.tokRep, { machine: { id: 'ddeeff001122', name: 'Attic' }, home: '998877665544', sessions: [two] })).toMatchObject({ status: 200 })
+    expect(await answer({ id: two.id, request_id: 'w-4' })).toMatchObject({ status: 504, json: { code: 'machine-silent', error: 'Attic did not answer in time' } })
+    await told(asks, two); expect(await answer({ id: two.id, request_id: 'w-5' })).toMatchObject({ status: 409, json: { code: 'ambiguous-session' } }); expect(seen).toHaveLength(1)
+    // When it is over the machine tells so, and nothing is handed to it any more.
+    await told({ ...asks, state: 'working', why: undefined, waiting: undefined }); expect(await answer({ request_id: 'w-3' })).toMatchObject({ status: 409, json: { code: 'gone' } })
+  })
+
   it('enforces list-only redaction, DSH/ACP boundaries, owner-voice gates, and in-flight coalescing', async () => {
     const h = await startHost()
 

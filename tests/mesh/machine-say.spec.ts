@@ -6,11 +6,12 @@
 import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
-import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { gzipSync } from 'node:zlib'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { MACHINE_LOST_MS } from '../../src/machine-reports.ts'
+import { asks } from '../asking.ts'
 import { deskWith } from '../desk.ts'
 import { HAS, host } from './owner-sessions.ts'
 
@@ -119,7 +120,7 @@ describe('the program itself', () => {
     // Antigravity's CLI is open at that desk too.
     mkdirSync(logs, { recursive: true }); writeFileSync(join(logs, 'transcript_full.jsonl'), ''); writeFileSync(join(agy, 'presence', 'two.lock'), ''); writeFileSync(join(cli, 'owner-delegates.json'), JSON.stringify({ homes: { [b.node.baseUrl]: { token: b.reports, id: 'd-1', name: 'fixture' } } }))
     const allow = (allowed: boolean): void => { writeFileSync(join(cli, 'browsers.json'), JSON.stringify({ [MARK]: { name: BROWSER.name, allowed, at: Date.now() } })) }; let printed = ''; allow(true)
-    const program = spawn(process.execPath, [join(process.cwd(), 'cli', 'a2a.mjs'), 'user', 'report', '--interval', '10', '--home', b.node.baseUrl, ...more], { env: { PATH: desk.path, HOME: desk.home, A2A_CLI_HOME: cli } }), ended = once(program, 'close')
+    const program = spawn(process.execPath, [join(process.cwd(), 'cli', 'a2a.mjs'), 'user', 'report', ...(more.includes('--interval') ? [] : ['--interval', '10']), '--home', b.node.baseUrl, ...more], { env: { PATH: desk.path, HOME: desk.home, A2A_CLI_HOME: cli } }), ended = once(program, 'close')
     for (const stream of [program.stdout, program.stderr]) stream.on('data', chunk => { printed += String(chunk) })
     onTestFinished(async () => { program.kill(); await ended })
     const row = async (what: string): Promise<Record<string, any>> => { let found!: Record<string, any>; await vi.waitFor(async () => { found = await b.of('claude-code:one'); expect(found?.can, printed).toContain(what) }, { timeout: 15_000, interval: 100 }); return found }
@@ -144,6 +145,26 @@ describe('the program itself', () => {
     takes('by hand'); const place = takes('and on'); await vi.waitFor(() => { expect(notes().filter(note => note.request_id === 'r-4').at(-1)).toMatchObject({ place }) }, { timeout: 15_000, interval: 200 })
     expect(desk.typed()).toHaveLength(2); expect(printed()).toMatch(/ and types what the owner says\n/); expect(printed() + readFileSync(join(cli, 'said.jsonl'), 'utf8')).not.toMatch(/secret|kkkk|zzzz/)
   }, 40_000)
+
+  it('tells what Claude Code asks in its window, and hands the owner\'s answer over there; the window keeps the question all the same', async () => {
+    // It does not wait for its next report with it.
+    const { b, desk, cli, row, program, printed } = await runs('--say', '--interval', '60'); await row('say'); const one = 'claude-code:one', due = { what: 'the shelf has come', since: 1_760_000_000_000 }
+    mkdirSync(join(desk.home, '.a2a', 'waiting')); writeFileSync(join(desk.home, '.a2a', 'waiting', 'claude-code-one.json'), JSON.stringify([due])); const asked = asks(desk); onTestFinished(asked.end)
+    let matter!: Record<string, any>; await vi.waitFor(async () => { matter = (await b.of(one)).waiting?.[0]; expect(matter?.questions, printed()).toHaveLength(2) }, { timeout: 15_000, interval: 100 }); expect(await b.of(one)).toMatchObject({ state: 'stopped', why: 'dialog', waiting: [{ what: 'Which first? / Which colours?' }, due] })
+    const answer = (more: object = {}): Promise<Record<string, any>> => b.call('POST', 'user/session/answer', { id: one, key: matter.key, answers: [{ id: '0', selected: ['the shelf'] }, { id: '1', selected: ['red', 'blue'] }], speaker: OWNER, request_id: 'q-1', browser: BROWSER, ...more }, b.voice)
+    expect(await answer({ request_id: 'q-0', browser: { ...BROWSER, id: 'z'.repeat(40) } })).toMatchObject({ status: 409, code: 'browser-asks', confirm: expect.stringMatching(/^[A-Z]{4}$/) })
+    expect(await answer()).toEqual({ status: 200, ok: true, id: one, key: matter.key, taken: true, speaker: OWNER, request_id: 'q-1' }); expect(JSON.parse((await asked.over).out).hookSpecificOutput.decision.updatedInput.answers).toEqual({ 'Which first?': 'the shelf', 'Which colours?': 'red, blue' })
+    expect(await answer()).toMatchObject({ status: 200, taken: true, replayed: true }); await vi.waitFor(async () => { expect((await b.of(one)).waiting).toEqual([due]) }, { timeout: 15_000, interval: 100 }); expect(await answer({ request_id: 'q-2' })).toMatchObject({ status: 409, code: 'gone' })
+    expect(desk.typed()).toEqual([]); expect(readFileSync(join(cli, 'said.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line) as object).at(-1)).toEqual({ at: expect.any(String), request_id: 'q-1', browser: { name: BROWSER.name, mark: MARK.slice(0, 8) }, do: 'answer', session: one, ok: true })
+    expect(JSON.stringify(b.audit()) + printed() + readFileSync(join(cli, 'said.jsonl'), 'utf8')).not.toMatch(/shelf|colours|zzzz/)
+    // Ended while a question is open, it leaves that to the window.
+    const last = asks(desk); onTestFinished(last.end); await vi.waitFor(async () => { expect((await b.of(one)).waiting).toHaveLength(2) }, { timeout: 15_000, interval: 100 }); program.kill(); await vi.waitFor(() => { expect(program.exitCode).toBe(0) }, { timeout: 5_000 }); expect(readdirSync(join(desk.home, '.a2a', 'asking')).filter(name => name.startsWith('on.'))).toEqual([])
+  }, 60_000)
+
+  it('goes on without the questions where it cannot keep a folder for them', async () => {
+    const desk = deskWith(); mkdirSync(join(desk.home, '.a2a'), { recursive: true }); writeFileSync(join(desk.home, '.a2a', 'asking'), ''); const { b, row, printed } = await runsAt(desk, '--say'); await row('say')
+    expect(printed()).toContain('can only be answered in its windows: '); expect(await b.say({ id: 'claude-code:one' })).toMatchObject({ status: 200, delivered: 'steered' })
+  }, 30_000)
 
   it('takes the question to the Terminal that stands open with it when it is ended', async () => {
     const desk = deskWith({ allowed: 'asked' }), { program } = await runsAt(desk, '--say'), open = (): string[] => spawnSync('ps', ['-axo', 'command='], { encoding: 'utf8' }).stdout.split('\n').filter(line => line.includes(join(desk.bin, 'osascript')))

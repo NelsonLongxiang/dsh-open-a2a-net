@@ -42,7 +42,14 @@ function processStarts() {
 }
 
 /** Whether there is a process of this number. One that belongs to somebody else cannot be asked, and is there. */
-const isThere = pid => { try { process.kill(pid, 0); return true } catch (error) { return error.code === 'EPERM' } }
+export const isThere = pid => { try { process.kill(pid, 0); return true } catch (error) { return error.code === 'EPERM' } }
+
+/** What Claude Code itself says of a session: its `status`, since when, and the process it runs in. */
+export function claudeCodeState(home, sessionId) {
+  const dir = join(home, '.claude', 'sessions')
+  return readdirSync(dir).filter(name => name.endsWith('.json')).map(name => read(join(dir, name))).filter(file => file?.sessionId === sessionId)
+    .sort((a, b) => (b.statusUpdatedAt ?? 0) - (a.statusUpdatedAt ?? 0))[0]
+}
 
 /** The log of a session. It lies in the folder of the project the session was started in. */
 export function claudeCodeLog(home, sessionId) {
