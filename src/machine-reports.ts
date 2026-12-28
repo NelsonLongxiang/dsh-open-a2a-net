@@ -44,6 +44,9 @@ export interface OwnerMatter {
 /** What a session in a window of that machine asks its user, when an answer can be handed over there. */
 const asked = (value: unknown): { readonly questions?: readonly AskedQuestion[] } => { const questions = questionsFrom(value as Parameters<typeof questionsFrom>[0]); return questions === undefined ? {} : { questions } }
 
+const TURN = ['steer', 'queue', 'stop'] as const
+/** With the turn a session is in: `steer` puts words into it, `queue` keeps them for its end, `stop` ends it. `true`, or the word for why it cannot be done. */
+export type TurnWays = Partial<Readonly<Record<typeof TURN[number], true | string>>>
 /** One session of a harness, as its machine tells of it. */
 export interface ReportedSession {
   /** `<harness>:<the harness's own session id>`. */
@@ -68,6 +71,8 @@ export interface ReportedSession {
   /** Present when the machine delivers owner text directly to a native client rather than window typing or ACP. */
   readonly delivery?: 'native'
   readonly mute?: string
+  /** What can be done there with the turn it is in, and why something cannot. */
+  readonly ways?: TurnWays
   /** Its machine gives files of it to the owner (`a2a-net user report --files`). */
   readonly files?: true
   /** Present when this session is opened and managed by `a2a-net user report --open` (`HeldRow`). */
@@ -85,6 +90,18 @@ export interface SessionElsewhere extends ReportedSession {
   readonly images?: true
   /** More than one report carries this session id: nobody knows on which machine it is. Its pages, prompts and files are refused. */
   readonly ambiguous?: true
+}
+/**
+ * What the owner can do from here with the turn of a session another machine tells of.
+ * @param says - whether that machine waits here for words, and `does` for something to be done.
+ */
+export function turnWays(row: SessionElsewhere, says: boolean, does: boolean): TurnWays {
+  const held = isHeldSession(row)
+  const not = row.ambiguous ? 'ambiguous' : row.state === 'lost' ? 'lost' : row.mute ?? (row.say === true ? undefined : row.why === 'dialog' ? 'dialog' : 'off')
+  if (not !== undefined) return { steer: not, stop: not }
+  // A session opened from here takes words when its turn is over, and could be stopped before its machine said so in this field.
+  const ways: TurnWays = row.ways ?? (held ? { steer: 'no-entry', queue: true, stop: true } : { steer: 'older', stop: 'older' })
+  return Object.fromEntries(TURN.flatMap(way => ways[way] === undefined ? [] : [[way, ways[way] === true && !(way === 'stop' ? does : says) ? 'lost' : ways[way]]]))
 }
 /** One reachable machine that runs `user report --open` and can open new or closed ACP sessions in its allowed folders. */
 export interface MachineOpener {
@@ -138,6 +155,7 @@ function readSession(value: unknown): ReportedSession | string {
   if (s.mtimeMs !== undefined && !time(s.mtimeMs)) return 'mtimeMs'
   const waiting = s.waiting === undefined ? [] : Array.isArray(s.waiting) && s.waiting.length <= 16 ? s.waiting.map(object).map((m): Record<string, unknown> => ({ ...m, what: line(m.what) })) : undefined
   if (waiting === undefined || !waiting.every(m => text(m.what, 500) && time(m.since) && (m.seq === undefined || (Number.isSafeInteger(m.seq) && (m.seq as number) >= 0)) && (m.by === undefined || (typeof m.by === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(m.by))) && (m.key === undefined || text(m.key, 200)))) return 'waiting'
+  const told = object(s.ways), ways = TURN.flatMap(way => told[way] === true || (typeof told[way] === 'string' && WORD.test(told[way])) ? [[way, told[way]] as const] : [])
   const indexed = indexedChat(s.harness)
   const native = (indexed || s.harness === 'claude-code') && s.delivery === 'native' && s.say === true &&
     s.mute === undefined && s.why !== 'dialog' && s.why !== 'exited' && /^[\w-]+:[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(s.id)
@@ -154,7 +172,7 @@ function readSession(value: unknown): ReportedSession | string {
     ...(waiting.length > 0 ? { waiting: waiting.map(m => ({ what: m.what as string, ...(m.by !== undefined ? { by: m.by as string } : {}), since: m.since as number, ...(m.seq !== undefined ? { seq: m.seq as number } : {}), ...(m.key !== undefined ? { key: m.key as string, ...asked(m.questions) } : {}) })) } : {}),
     ...(s.said !== undefined ? { said: { text: said.text as string, at: said.at as number } } : {}), ...(s.mtimeMs !== undefined ? { mtimeMs: s.mtimeMs as number } : {}),
     ...(native ? { say: true, delivery: 'native' as const } : indexed || s.delivery !== undefined ? {} : s.say === true ? { say: true } : typeof s.mute === 'string' && WORD.test(s.mute) ? { mute: s.mute } : {}),
-    ...(s.files === true ? { files: true } : {}), ...(held !== undefined ? held : {}),
+    ...(ways.length > 0 ? { ways: Object.fromEntries(ways) } : {}), ...(s.files === true ? { files: true } : {}), ...(held !== undefined ? held : {}),
   }
 }
 

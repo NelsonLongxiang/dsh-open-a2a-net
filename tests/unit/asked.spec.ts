@@ -31,7 +31,8 @@ function at(desk = deskWith()) {
 it('tells what is asked, and hands the answer to Claude Code, which goes on with it', async () => {
   // What is written of an earlier process of this session, or of another session, says nothing about it.
   const d = at(), other = { pid: process.pid, status: 'idle' }; for (const [name, more] of [['0', { sessionId: 'one', statusUpdatedAt: 1 }], ['2', { sessionId: 'two', statusUpdatedAt: Date.now() + 60_000 }]] as const) writeFileSync(join(d.desk.home, '.claude', 'sessions', `${name}.json`), JSON.stringify({ ...other, ...more }))
-  const program = d.begin(), asked = d.ask(), row = await d.told(program)
+  // Its folder was there before, open to everybody.
+  mkdirSync(d.dir, { recursive: true }); chmodSync(d.dir, 0o755); const program = d.begin(), asked = d.ask(), row = await d.told(program)
   expect(row).toEqual({
     what: 'Which first? / Which colours?', since: expect.any(Number), key: expect.any(String), questions: [
       { id: '0', question: 'Which first?', header: 'Order', options: QUESTIONS[0]!.options, multiSelect: false },
@@ -85,6 +86,12 @@ it('goes on after the report program was away, and gives up when that stays away
   const d = at(), before = d.begin(), asked = d.ask(), row = await d.told(before); before.end(); expect(existsSync(join(d.dir, `on.${String(process.pid)}`))).toBe(false)
   await new Promise(go => { setTimeout(go, 200) }); const program = d.begin(); expect((await d.told(program)).key).toBe(row.key); expect(await program.answer(ONE, row.key, PICKED)).toEqual({ ok: true, taken: true }); await asked.over
   const alone = d.ask(); await d.told(program); program.end(); d.changed.mockClear(); expect(await alone.over).toEqual({ code: 0, out: '' }); expect(d.files()).toEqual([]); await new Promise(go => { setTimeout(go, 100) }); expect(d.changed).not.toHaveBeenCalled()
+}, 30_000)
+
+it('counts anew how long the report program is away once it has been there again', async () => {
+  const d = at(); let program = d.begin(); const asked = d.ask(), { key } = await d.told(program)
+  for (let n = 0; n < 3; n++) { program.end(); await new Promise(go => { setTimeout(go, 800) }); program = d.begin(); expect((await d.told(program)).key).toBe(key); await new Promise(go => { setTimeout(go, 150) }) }
+  asked.turnedAway(); expect(await asked.over).toEqual({ code: 0, out: '' })
 }, 30_000)
 
 it('one report program does not end for another that runs on the same machine', async () => {

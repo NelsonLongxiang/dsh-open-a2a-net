@@ -611,8 +611,8 @@ const claudeCodeEvents: EventsOf = (row, at) => {
   const { origin, isMeta } = waited ?? row, { kind } = object(origin)
   // Where it put the pictures of the row before, said to the model: the pictures themselves stand in that row.
   if (isMeta === true && said.length > 0 && said.every(({ text }) => typeof text === 'string' && text.startsWith('[Image: source: '))) return []
-  // What a plan brings is marked as the host's own is, and only its turn says whose it was.
-  const from = kind === 'human' ? 'user' : typeof kind === 'string' ? kind : row.isCompactSummary === true ? 'host' : isMeta !== true ? 'user' : row.turnOrigin === 'scheduled' ? 'schedule' : 'host'
+  // What a plan brings is marked as the host's own is, and only its turn says whose it was. That its user ended a turn it says in words nobody typed.
+  const from = said.length === 1 && /^\[Request interrupted by user( for tool use)?\]$/.test(String(said[0]!.text)) ? 'host' : kind === 'human' ? 'user' : typeof kind === 'string' ? kind : row.isCompactSummary === true ? 'host' : isMeta !== true ? 'user' : row.turnOrigin === 'scheduled' ? 'schedule' : 'host'
   return [
     ...results.map((part, n): PageEvent => ({ type: 'tool/result', seq: at + n, ...time, data: { message: { role: 'tool', toolCallId: String(part.tool_use_id), ...(part.is_error === true ? { isError: true } : {}), content: blocks(typeof part.content === 'string' ? [{ type: 'text', text: part.content }] : part.content) } } })),
     ...(said.length === 0 ? [] : [{ type: 'user/message', seq: at + results.length, ...time,

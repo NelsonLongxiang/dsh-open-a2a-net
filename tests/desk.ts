@@ -3,7 +3,7 @@
  * which such a window is found, looked at and typed into (`ps`, `lsof`, `osascript`, `tmux`) are scripts of ours, to be put first on PATH.
  * They read from `desk.json` how the window stands, write down what is typed, and let the session take it as the real ones do.
  */
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { mkdtempSync } from './temp-dirs.ts'
@@ -35,12 +35,24 @@ export interface Desk {
   takes: 'works' | 'log' | 'noted' | 'box once' | 'box' | 'box noted' | 'later' | 'lost'
   /** What stands in its box and is taken with the next Enter, once something has been typed there. */
   stands?: string
+  /** What Escape does to the turn at hand: ends it with the command that ran in it, or in the middle of its words, or before anything was answered (`turn`), when nothing of it stands in the log; `lost`: no key does anything to it. */
+  stops: 'command' | 'words' | 'turn' | 'lost'
+  /** Words that wait there: its program takes them up as the next turn once this one is stopped. */
+  next?: string
+  /** Its window does not name the key that hands over what waits. */
+  unnamed?: boolean
+  /** Its step at hand is done just when that key is pressed: what waits is read, and never stands there as on its way. */
+  done?: boolean
   /** The program that types ends with an error, before it has typed or after it, and quotes what it was given. */
   breaks: false | 'before' | 'after'
 }
 const RULE = '─'.repeat(100), BETWEEN = '─'.repeat(60)
 /** What Antigravity's CLI writes behind the last line of what waits. */
 const SENDS = ' (alt+m to send immediately)'
+/** And below it, once it is on its way. */
+export const SENDING = '  ⎿  Sending to agent...'
+/** The line under the box while a turn goes on. */
+export const AT_WORK = { 'claude-code': '  ⏵⏵ bypass permissions on (shift+tab to cycle) · esc to interrupt', antigravity: 'esc to cancel                   Gemini Neon · high' }
 export const SCREENS = {
   'claude-code': (box = '', { above = '◐ medium · /effort', foot = '  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents' } = {}): string => `❯ earlier\n\n⏺ an answer\n\n${' '.repeat(20)}${above}\n${RULE}\n❯\u00a0${box}\n${RULE}\n${foot}\n\n\n`,
   antigravity: (box = '', { foot = '? for shortcuts                 Gemini Neon · high', beside = '', waits = [] as readonly string[] } = {}): string => `${BETWEEN}\n> earlier\n\n  an answer\n\n${waits.map((line, n) => `▸ ${line}${n === waits.length - 1 ? SENDS : ''}\n`).join('')}${RULE}\n> ${box}\n${RULE}\n${beside === '' ? '' : `${beside}\n${RULE}\n`}${foot}\n\n`,
@@ -85,28 +97,47 @@ else if (what === 'load-buffer' && d.breaks === 'before') { console.error('somet
 else if (what === 'load-buffer') fs.writeFileSync(join(bin, 'buffer'), fs.readFileSync(0))
 else if (what === 'paste-buffer') typed(fs.readFileSync(join(bin, 'buffer'), 'utf8'), args.at(-1) === '%2' ? d.tty : 'ttys902')`,
 }
+/** Put in its place at once, here as in the programs: whoever reads meanwhile reads the old or the new, never half of it. */
+const write = (path: string, what: object): void => { writeFileSync(`${path}.${process.pid}`, JSON.stringify(what)); renameSync(`${path}.${process.pid}`, path) }
 /** What every one of them begins with. */
 const SHARED = (folder: string): string => `#!${process.execPath}
-const { appendFileSync, readFileSync, writeFileSync } = require('node:fs'), { join } = require('node:path')
+const { appendFileSync, readFileSync, renameSync, writeFileSync } = require('node:fs'), { join } = require('node:path')
 const folder = ${JSON.stringify(folder)}, bin = join(folder, 'bin'), args = process.argv.slice(2), d = JSON.parse(readFileSync(join(folder, 'desk.json'), 'utf8'))
 const put = (file, row) => { appendFileSync(join(folder, file), JSON.stringify(row) + '\\n') }
+const write = (path, what) => { writeFileSync(path + '.' + process.pid, JSON.stringify(what)); renameSync(path + '.' + process.pid, path) }
 function typed(text, tty) {
   put('typed.jsonl', { text, tty })
   if (tty !== d.tty) return
   const enter = text.endsWith('\\r'), words = text.replace(/\\u001b\\[20[01]~|[\\u0013\\r]/g, ''), claude = d.harness === 'claude-code'
   const log = row => { appendFileSync(d.log, JSON.stringify({ timestamp: new Date().toISOString(), created_at: new Date().toISOString(), ...row }) + '\\n') }
+  const shows = screen => { d.screen = screen; write(join(folder, 'desk.json'), d) }, stand = status => { if (claude) write(d.file, { ...JSON.parse(readFileSync(d.file, 'utf8')), status, statusUpdatedAt: Date.now() }) }
+  const waited = d.next, taken = () => d.screen.replace(/(▸ .*|  ⎿  Sending.*)\\n/g, '')
+  if (words === '\\u001b[27u') {
+    if (d.stops === 'lost') return
+    d.next = ''
+    if (d.stops === 'turn') { /* nothing of it */ } else if (claude) log({ type: 'user', message: { content: [{ type: 'text', text: '[Request interrupted by user' + (d.stops === 'command' ? ' for tool use]' : ']') }] } }); else if (d.stops === 'command') log({ type: 'GENERIC', step_index: 8, status: 'CANCELED', content: 'Step was canceled' })
+    if (claude) log({ type: 'system', subtype: 'turn_duration' })
+    if (waited) { log(claude ? { type: 'user', message: { content: waited }, promptSource: 'queued' } : { type: 'USER_INPUT', step_index: 9, content: waited }); stand('busy'); shows(taken()) }
+    else { stand('idle'); shows(d.screen.replace('esc to cancel', '? for shortcuts').replace('esc to interrupt', '← for agents')) }
+    return
+  }
+  if (words === '\\u001bm') {
+    if (!waited || d.stops === 'lost') return
+    if (d.done) { d.next = ''; log({ type: 'USER_INPUT', step_index: 9, content: waited }); shows(taken()) } else shows(d.screen.replace(${JSON.stringify(SENDS)}, '\\n' + ${JSON.stringify(SENDING)}))
+    return
+  }
   const heard = words || d.stands
-  const works = () => { if (claude) writeFileSync(d.file, JSON.stringify({ ...JSON.parse(readFileSync(d.file, 'utf8')), status: 'busy', statusUpdatedAt: Date.now() })); log(claude ? { type: 'user', message: { content: heard }, origin: { kind: 'human' }, promptSource: 'typed' } : { type: 'USER_INPUT', step_index: 0, content: heard }) }
+  const works = () => { if (claude) write(d.file, { ...JSON.parse(readFileSync(d.file, 'utf8')), status: 'busy', statusUpdatedAt: Date.now() }); log(claude ? { type: 'user', message: { content: heard }, origin: { kind: 'human' }, promptSource: 'typed' } : { type: 'USER_INPUT', step_index: 0, content: heard }) }
   const waits = () => { log({ type: 'queue-operation', operation: 'enqueue', content: heard }) }, once = d.takes === 'box once' && words === '' && enter
   if (d.takes === 'works' || (once && !claude)) works()
   if (once && claude) (JSON.parse(readFileSync(d.file, 'utf8')).status === 'busy' ? waits : works)()
   if (d.takes === 'log') waits()
   if (d.takes.endsWith('noted')) log({ type: 'queue-operation', operation: 'enqueue' })
   if (d.takes === 'later') {
-    const [first, ...more] = words.split('\\n'), line = '▸ ' + first.slice(0, 20) + (more.length > 0 || first.length > 20 ? '...' : '') + ${JSON.stringify(SENDS)}
-    d.screen = d.screen.replace(${JSON.stringify(SENDS)}, '').replace(/\\n(─+\\n> ?\\n─)/, '\\n' + line + '\\n$1'); writeFileSync(join(folder, 'desk.json'), JSON.stringify(d))
+    d.next = [d.next, words].filter(Boolean).join('\\n'); const [first, ...more] = words.split('\\n'), line = '▸ ' + first.slice(0, 20) + (more.length > 0 || first.length > 20 ? '...' : '') + (d.unnamed ? '' : ${JSON.stringify(SENDS)})
+    d.screen = d.screen.replace(${JSON.stringify(SENDS)}, '').replace(/\\n(─+\\n> ?\\n─)/, '\\n' + line + '\\n$1'); write(join(folder, 'desk.json'), d)
   }
-  if (d.takes.startsWith('box') && words !== '') { d.stands = words; d.screen = d.screen.replace(/\\n([❯>])\\s*\\n(─+\\n[^─]*)$/, '\\n$1 ' + words + '\\n$2'); writeFileSync(join(folder, 'desk.json'), JSON.stringify(d)) }
+  if (d.takes.startsWith('box') && words !== '') { d.stands = words; d.screen = d.screen.replace(/\\n([❯>])\\s*\\n(─+\\n[^─]*)$/, '\\n$1 ' + words + '\\n$2'); write(join(folder, 'desk.json'), d) }
 }
 `
 
@@ -120,11 +151,11 @@ export function deskWith(first: Partial<Desk> = {}) {
   for (const [name, body] of Object.entries(PROGRAMS)) { writeFileSync(join(bin, name), SHARED(folder) + body); chmodSync(join(bin, name), 0o755) }
   const rows = (name: string): Array<Record<string, any>> => existsSync(join(folder, name)) ? readFileSync(join(folder, name), 'utf8').trim().split('\n').map(line => JSON.parse(line) as Record<string, any>) : []
   const session = (more: object = {}): void => {
-    if (harness === 'claude-code') writeFileSync(file, JSON.stringify({ pid: process.pid, sessionId: 'one', name: 'one', cwd: '/work', status: 'idle', statusUpdatedAt: 1, ...more }))
+    if (harness === 'claude-code') write(file, { pid: process.pid, sessionId: 'one', name: 'one', cwd: '/work', status: 'idle', statusUpdatedAt: 1, ...more })
     else writeFileSync(agy('presence', 'one.lock'), '')
   }
-  let desk: Desk & { log: string; file: string } = { by: 'Terminal', harness, tty: 'ttys901', pid: process.pid, front: process.pid, screen: SCREENS[harness](), allowed: true, press: '', takes: 'works', breaks: false, ...first, log, file }
-  const set = (more: Partial<Desk>): void => { desk = { ...desk, ...more }; writeFileSync(join(folder, 'desk.json'), JSON.stringify(desk)) }
+  let desk: Desk & { log: string; file: string } = { by: 'Terminal', harness, tty: 'ttys901', pid: process.pid, front: process.pid, screen: SCREENS[harness](), allowed: true, press: '', takes: 'works', stops: 'command', breaks: false, ...first, log, file }
+  const set = (more: Partial<Desk>): void => { desk = { ...desk, ...more }; write(join(folder, 'desk.json'), desk) }
   writeFileSync(log, ''); session(); set({})
   return {
     home, bin, id: `${harness}:one`, record: log, set, session, log: (row: object) => { appendFileSync(log, `${JSON.stringify(row)}\n`) },

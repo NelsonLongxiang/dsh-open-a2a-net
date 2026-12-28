@@ -72,6 +72,19 @@ describe('SessionsDoer, readDoes/readDid, and heldRow', () => {
     expect(await new SessionsDoer(fakeSessions() as unknown as AcpSessions, log).do(what)).toEqual({ ok: false, code: 'gone' })
   })
 
+  it('ends the turn of a session it did not open by whoever looks after that, once for the same number, and tells no more of it than is known here', async () => {
+    const what = { do: 'stop' as const, session: 'claude-code:one' }, over = { ok: true as const, stopped: true, command: 'goes-on' as const, resumed: true as const }, warnings: string[] = [], log = { warn: (f: string, ...a: unknown[]) => warnings.push(`${f} ${a.join(' ')}`) }
+    const stops = vi.fn(async () => over), own = fakeSessions(); for (const sessions of [undefined, own as unknown as AcpSessions]) { const doer = new SessionsDoer(sessions, log, undefined, stops); expect([await doer.do(what, 'n-1'), await doer.do(what, 'n-1')]).toEqual([over, over]) }
+    expect(stops.mock.calls).toEqual([[what.session, 'n-1'], [what.session, 'n-1']]); expect(own.stop).not.toHaveBeenCalled()
+    // Once it was asked for, and nothing shows its end, it is not asked for again under that number; what never began may be.
+    for (const [code, times] of [['stop-unconfirmed', 1], ['window', 2]] as const) { const unseen = vi.fn(async () => ({ ok: false as const, code })), doer = new SessionsDoer(undefined, log, undefined, unseen); for (let n = 0; n < 2; n++) expect(await doer.do(what, 'n-1')).toEqual({ ok: false, code }); expect(unseen).toHaveBeenCalledTimes(times) }
+    // Those that were opened from here are its own.
+    const held = { ...fakeSessions(), list: () => [{ id: what.session }] }; expect(await new SessionsDoer(held as unknown as AcpSessions, log, undefined, stops).do(what)).toEqual({ ok: true, stopped: true }); expect(held.stop).toHaveBeenCalled(); expect(stops).toHaveBeenCalledTimes(2)
+    stops.mockRejectedValueOnce(new Error('no window')); expect(await new SessionsDoer(undefined, log, undefined, stops).do(what)).toEqual({ ok: false, code: 'failed' }); expect(warnings).toEqual([expect.stringContaining('no window')])
+    for (const [did, told] of [[{ ...over, more: 1 }, over], [{ ok: true, stopped: true, command: 'x', resumed: 'yes', why: 'helpers' }, { ok: true, stopped: true }], [{ ok: true, stopped: false, why: 'helpers', command: 'ended', resumed: true }, { ok: true, stopped: false, why: 'helpers' }],
+      [{ ok: true, stopped: false, why: 'x' }, { ok: true, stopped: false }], [{ ok: false, code: 'no-stop', why: 'no-server', error: 'theirs' }, { ok: false, code: 'no-stop', why: 'no-server' }]] as const) expect(readDid(what, did), JSON.stringify(did)).toStrictEqual(told)
+  })
+
   it('validates untrusted readDoes/readDid inputs (stripping raw error text) and truncates heldRow asks safely', () => {
     expect(readDoes({ do: 'open', harness: 'claude-code', folder: '/tmp/w', asksFirst: true, text: 'ignored', extra: 1 })).toEqual({ do: 'open', harness: 'claude-code', folder: '/tmp/w', asksFirst: true })
     expect(readDoes({ do: 'open', harness: 'ok', folder: 'relative/path', asksFirst: true })).toBeUndefined()
