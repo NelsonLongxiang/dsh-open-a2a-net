@@ -2214,7 +2214,7 @@ async function stageUserDecisionFiles(base, target, filePaths, fileRefs) {
     const refused = every === undefined ? die : why => { throw new Error(why) }
     const call = (method, path, body, ms, headers, signal) => userCall(method, path, body, homeKey(), signal === undefined ? AbortSignal.timeout(ms) : AbortSignal.any([AbortSignal.timeout(ms), signal]), refused, headers)
     const bytes = (path, most, signal) => userCallBytes(path, most, signal, refused)
-    const reports = reporter({ call, bytes, fails: refused, homeName: homeKey(), machine, home: await homeNumber(homedir()), files: homedir(), folder: IDENTITY_DIR, says: has('--say'), shows: has('--files'), openRoots, skip, sources, sendTo })
+    const reports = reporter({ call, bytes, fails: refused, homeName: homeKey(), machine, home: await homeNumber(homedir()), files: homedir(), folder: IDENTITY_DIR, says: has('--say') && process.platform !== 'win32', shows: has('--files'), openRoots, skip, sources, sendTo })
     if (every !== undefined) { await reports.on(every); return }
     const { out, except } = await reports.once()
     printOut(out, () => { console.log(`[user] ${String(out.count)} sessions of ${machine.name} (${machine.id}) are on the owner's list at ${homeKey()}${except}`) })

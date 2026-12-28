@@ -47,10 +47,12 @@ export interface EventsAsked {
   /** Only what was said, with the number of steps between. */
   readonly said?: boolean
   /** Of a harness's log: who said what stands at this place from the owner's page. In the log such words stand like those typed into the window. */
-  readonly whose?: (place: number) => FromPage | undefined
+  readonly whose?: (place: number) => FromPage & Lined | undefined
 }
 /** Who said something from the owner's page, and the number it was sent under. */
 export interface FromPage { readonly speaker: Speaker; readonly request_id?: string }
+/** Whether it went into a console of Windows, where a line behind it says which way it came. */
+interface Lined { readonly lined?: boolean }
 /** What somebody said to a session that it has not read yet. */
 export interface Waiting { readonly text: string; readonly at: number; readonly request_id?: string; readonly cut?: true }
 /** How a session stands at the moment its newest page is read. What is not known is left out. */
@@ -324,8 +326,8 @@ const waiting = ({ text, at, request_id: number, cut }: Record<string, unknown>)
   { text, at, ...(typeof number === 'string' && OWNER_REQUEST_ID.test(number) ? { request_id: number } : {}), ...(cut === true ? { cut } : {}) },
 ]
 /** What waits as a page has it: each text no longer than asked for, without the places of its pictures. */
-export const queuedOn = (waits: readonly Waiting[], { chars }: EventsAsked): Waiting[] => waits.slice(0, QUEUED_MOST).flatMap(({ text, at, request_id }) =>
-  waiting({ ...cutBlock({ type: 'text', text: stripWindowPictures(text).text }, { chars, limit: 1 }), at, request_id }))
+export const queuedOn = (waits: ReadonlyArray<Waiting & Lined>, { chars }: EventsAsked): Waiting[] => waits.slice(0, QUEUED_MOST).flatMap(({ text, at, request_id, lined }) =>
+  waiting({ ...cutBlock({ type: 'text', text: stripWindowPictures(text, lined).text }, { chars, limit: 1 }), at, request_id }))
 
 /**
  * A page as another machine brings it (src/machine-asks.ts), built anew from the fields a page has: whatever else came with it, or
@@ -669,20 +671,17 @@ const wordsIn = (event: PageEvent): string => blocksOf(event).map(block => block
 const saidByPerson = (event: PageEvent): boolean => event.type === 'user/message' && object(event.data.source).kind === 'user'
 /** What a person said: with who spoke, where that is known, and each picture in place of where it lies on that machine. */
 const spoken = (event: PageEvent, whose: EventsAsked['whose']): PageEvent => {
-  if (event.type !== 'user/message') return event
-  const kind = object(event.data.source).kind
-  if (kind === 'peer') {
-    const inner = unwrapPeerPrompt(wordsIn(event))
-    if (inner === undefined) return event
-    const known = whose?.(event.seq)
-    return known === undefined ? event : { ...event, data: { ...event.data, content: [{ type: 'text', text: inner }], source: { kind: 'user', ...known } } }
+  const { kind } = object(event.data.source), inner = kind === 'peer' ? unwrapPeerPrompt(wordsIn(event)) : undefined
+  if (event.type !== 'user/message' || (kind !== 'user' && inner === undefined)) return event
+  const from = whose?.(event.seq), { lined, ...known } = from ?? {}
+  if (inner !== undefined) {
+    return from === undefined ? event : { ...event, data: { ...event.data, content: [{ type: 'text', text: inner }], source: { kind: 'user', ...known } } }
   }
-  if (kind !== 'user') return event
-  const known = whose?.(event.seq), content = blocksOf(event).flatMap((block): Block[] => {
-    const { text, images } = stripWindowPictures(String(block.text ?? ''))
-    return images === 0 ? [block] : [...(text === '' ? [] : [{ ...block, text }]), ...Array.from({ length: images }, (): Block => ({ type: 'image' }))]
+  const content = blocksOf(event).flatMap((block): Block[] => {
+    const said = String(block.text ?? ''), { text, images } = stripWindowPictures(said, lined)
+    return text === said ? [block] : [...(text === '' ? [] : [{ ...block, text }]), ...Array.from({ length: images }, (): Block => ({ type: 'image' }))]
   })
-  return { ...event, data: { ...event.data, content, ...(known === undefined ? {} : { source: { kind: 'user', ...known } }) } }
+  return { ...event, data: { ...event.data, content, ...(from === undefined ? {} : { source: { kind: 'user', ...known } }) } }
 }
 /** What its program says by itself comes in a tag of its own, and a command is none of the words. */
 const NOT_WORDS = /^(?:<[a-z]+(?:-[a-z]+)+[\s>]|[/!])/

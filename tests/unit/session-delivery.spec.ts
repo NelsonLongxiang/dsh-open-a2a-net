@@ -1,5 +1,6 @@
 // @vitest-environment node
 /** The programs' own ways in on Windows. Nothing real is reached: the helper for Windows, Codex, Pi Web's server and every file are made up here. */
+import { spawnSync } from 'node:child_process'
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -8,15 +9,16 @@ import { mkdtempSync } from '../temp-dirs.ts'
 import { regularFile } from '../../src/reported-chats.ts'
 import { chatReader } from '../../src/session-chat-log.ts'
 
-const { helper, shared } = vi.hoisted(() => ({ helper: { windowsSession: vi.fn(), runLocal: vi.fn() }, shared: { askCodex: vi.fn() } }))
+const { helper, shared, consoles } = vi.hoisted(() => ({ helper: { windowsSession: vi.fn(), runLocal: vi.fn() }, shared: { askCodex: vi.fn() }, consoles: { withConsole: vi.fn() } }))
 vi.mock('../../cli/windows-session.mjs', () => helper)
 vi.mock('../../cli/codex-server.mjs', () => shared)
+vi.mock('../../cli/windows-console.mjs', () => consoles)
 const { nativeRoutes } = await import('../../cli/session-delivery.mjs')
 
 const ID = '019b67d2-1071-70a6-b254-0123456789ab', OTHER = '019b67d2-1071-70a6-b254-0123456789ac'
 const platform = Object.getOwnPropertyDescriptor(process, 'platform')!
 const on = (value: string): void => { Object.defineProperty(process, 'platform', { value, configurable: true }) }
-beforeEach(() => { on('win32'); vi.stubEnv('SystemRoot', 'C:\\Windows') })
+beforeEach(() => { on('win32'); vi.stubEnv('SystemRoot', 'C:\\Windows'); consoles.withConsole.mockReset().mockResolvedValue([]) })
 afterEach(() => { Object.defineProperty(process, 'platform', platform); vi.unstubAllEnvs(); vi.unstubAllGlobals(); vi.restoreAllMocks(); helper.windowsSession.mockReset(); helper.runLocal.mockReset(); shared.askCodex.mockReset() })
 
 const dir = (): string => mkdtempSync(join(tmpdir(), 'a2a-ways-in-'))
@@ -37,15 +39,44 @@ describe('Claude Code', () => {
     const home = dir(), at = join(home, '.claude', 'sessions'), log = file(join(home, 'log.jsonl')), rows: object[] = [{ id: `claude-code:${ID}`, harness: 'claude-code', pid: process.pid, state: 'idle' }]
     const says = (more: object = {}): void => { file(join(at, `${String(process.pid)}.json`), JSON.stringify({ pid: process.pid, sessionId: ID, kind: 'interactive', peerProtocol: 1, procStart: '133500000000000000', messagingSocketPath: `\\\\.\\pipe\\LOCAL\\cc-msg-${'a'.repeat(32)}`, ...more })) }
     says(); file(join(at, `${String(process.pid)}.${'b'.repeat(64)}.key`), 'key')
-    return { log, rows, says, way: () => wayInto('claude-code', { pid: process.pid }, { home, reader: { sessions: () => rows, log: () => log } }) }
+    return { home, log, rows, says, way: () => wayInto('claude-code', { pid: process.pid }, { home, reader: { sessions: () => rows, log: () => log } }) }
   }
 
+  it('is typed into where it runs in a terminal whose window can be, and has its inbox otherwise', async () => {
+    const { home, log, rows, says } = window(), row = { id: `claude-code:${ID}`, harness: 'claude-code', pid: process.pid, state: 'idle' }, its = { pid: process.pid, start: '133500000000000000' }
+    const way = async (more: object = {}) => (await nativeRoutes('claude-code', [{ ...row, ...more }], { home, reader: { sessions: () => rows, log: () => log }, skip: [], current: () => true } as never)).get(row.id)
+    consoles.withConsole.mockImplementation(async (all: object[]) => all)
+    // Its inbox is not needed for that; and a session that asks something is told as one whose window is typed into, as on a Mac.
+    says({ entrypoint: 'cli', messagingSocketPath: undefined }); for (const more of [{}, { why: 'dialog' }]) expect(await way(more)).toEqual({ console: its, ways: { steer: true, stop: true } }); expect(consoles.withConsole).toHaveBeenLastCalledWith([its])
+    // It goes there also when it has an inbox, and when nothing can be read of another one.
+    says({ entrypoint: 'cli' }); expect(await way()).toMatchObject({ console: its })
+    expect((await nativeRoutes('claude-code', [{ ...row, id: `claude-code:${OTHER}`, pid: 1 }, row], { home, reader: { sessions: () => rows, log: () => log }, skip: [], current: () => true } as never)).get(row.id)).toMatchObject({ console: its })
+    // The app and the editors have no window of this kind; nor has a session in the background, or one that another process runs.
+    for (const more of [{ entrypoint: 'claude-desktop' }, { entrypoint: 'claude-vscode' }, {}]) { says(more); expect(await way(), JSON.stringify(more)).toBeTypeOf('function') }
+    for (const more of [{ parkedJobId: 'job' }, { kind: 'bg' }, { sessionId: OTHER }, { procStart: 'Mon Jan  5 08:00:00 2026' }]) { says({ entrypoint: 'cli', ...more }); expect(await way(), JSON.stringify(more)).toBeUndefined() } expect(consoles.withConsole).toHaveBeenLastCalledWith([])
+    consoles.withConsole.mockResolvedValue([]); says({ entrypoint: 'cli' }); expect(await way()).toBeTypeOf('function'); expect(consoles.withConsole).toHaveBeenLastCalledWith([its])
+  })
+
+  it('says so when that window holds the words back until somebody lets them in', async () => {
+    const { log, way } = window(), send = (await way())!
+    helper.windowsSession.mockImplementationOnce(async () => { appendFileSync(log, `${JSON.stringify({ type: 'system', sessionId: ID, content: 'Held peer message — from an unidentified session; preview: «go on» — not delivered to Claude (1 held).' })}\n`); return 'wrote' })
+    expect(await send('go on')).toEqual({ delivered: 'queued', until: 'click' })
+    // Somebody who writes that there does not hold anything back, nor does anything else that its program says.
+    helper.windowsSession.mockImplementationOnce(async () => { appendFileSync(log, `${JSON.stringify({ type: 'system', sessionId: ID, content: 'Conversation compacted' })}\n${JSON.stringify({ type: 'queue-operation', operation: 'enqueue', sessionId: ID, content: 'Held peer message — what does that mean?' })}\n`); return 'wrote' }); hurry()
+    expect(await send('go on')).toEqual({ code: 'window', why: 'unsent' })
+  })
+
   it('is only spoken to on Windows, and only when its registration names this very session in a window of its own', async () => {
-    const { says, way } = window()
+    const { home, log, rows, says, way } = window(), at = join(home, '.claude', 'sessions')
     expect(await way()).toBeTypeOf('function')
+    // A process that is gone has written the same down.
+    const { pid } = spawnSync('true'), its = JSON.parse(readFileSync(join(at, `${String(process.pid)}.json`), 'utf8')) as object
+    file(join(at, `${String(pid)}.json`), JSON.stringify({ ...its, pid })); file(join(at, `${String(pid)}.${'b'.repeat(64)}.key`), 'key'); expect(await wayInto('claude-code', { pid }, { home, reader: { sessions: () => rows, log: () => log } })).toBeUndefined()
     // What is said there is read before its next step. Nothing but a key in its window ends its turn.
     expect((await way())!.ways).toEqual({ steer: true, stop: 'no-entry' }); expect((await way())!.stop).toBeUndefined()
     on('darwin'); expect(await way()).toBeUndefined(); on('win32')
+    // One that has written nothing down there takes none of the others with it.
+    const other = `claude-code:${OTHER}`, all = await nativeRoutes('claude-code', [{ id: other, harness: 'claude-code', pid: 2 ** 22 + 1, state: 'idle' }, rows[0]] as never, { home, reader: { sessions: () => rows, log: () => log }, skip: [], current: () => true } as never); expect([...all.keys()]).toEqual([`claude-code:${ID}`])
     for (const more of [{ sessionId: OTHER }, { parkedJobId: 'job' }, { kind: 'bg' }, { peerProtocol: 2 }, { pid: 1 }, { messagingSocketPath: '\\\\.\\pipe\\other' }]) { says(more); expect(await way(), JSON.stringify(more)).toBeUndefined() }
   })
 

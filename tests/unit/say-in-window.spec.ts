@@ -5,8 +5,8 @@ import { chmodSync, appendFileSync, existsSync, mkdirSync, readdirSync, readFile
 import { dirname, join } from 'node:path'
 import { gunzipSync } from 'node:zlib'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { waitsOf, wordSteps } from '../../src/session-events-page.ts'
-import { AT_WORK, deskWith, SCREENS, SENDING, type Desk } from '../desk.ts'
+import { queuedOn, waitsOf, wordSteps } from '../../src/session-events-page.ts'
+import { AT_WORK, BEGAN, CONSOLE, deskWith, SCREENS, SENDING, type Desk } from '../desk.ts'
 
 // This desk supplies a fake osascript. Never open the host's real Windows confirmation dialog.
 vi.mock('node:os', async original => ({ ...await original<typeof import('node:os')>(), platform: () => 'darwin' }))
@@ -17,7 +17,7 @@ const pasted = (text: string): string => `\u001b[200~${text}\u001b[201~`, ASIDE 
 /** The program at a desk where one browser has been let in already. */
 async function at(first: Partial<Desk> = {}, more: object = {}) {
   const desk = deskWith(first), folder = join(desk.home, 'cli'), logged: string[] = [], file = (name: string): string => join(folder, name)
-  vi.stubEnv('PATH', desk.path); vi.resetModules(); mkdirSync(folder); writeFileSync(file('browsers.json'), JSON.stringify({ [MINE.mark]: { name: MINE.name, allowed: true, at: 1 } }))
+  vi.stubEnv('PATH', desk.path); vi.stubEnv('SystemRoot', desk.windows); vi.resetModules(); mkdirSync(folder); writeFileSync(file('browsers.json'), JSON.stringify({ [MINE.mark]: { name: MINE.name, allowed: true, ...(first.by === 'console' ? { destinations: ['window'] } : {}), at: 1 } }))
   const code = await import('../../cli/say.mjs'), begin = (): ((asked: object) => Promise<object>) & { whose(session: string, place: number): { request_id: string } | undefined; numbered(session: string, waits: object[]): Array<{ request_id?: string }>; settle(rows: object[]): void; handed(session: string, word: object): () => void } => code.sayer(desk.home, folder, (text: string) => { logged.push(text) }, more)
   const bySomebody = () => wordSteps(desk.id.split(':')[0]!, desk.record, 0).steps.filter(step => step.person === true)
   let program = begin(), n = 0
@@ -27,6 +27,7 @@ async function at(first: Partial<Desk> = {}, more: object = {}) {
     said: (session = desk.id) => bySomebody().map(({ text, place }) => [text, program.whose(session, place)]),
     numbers: () => bySomebody().map(({ place }) => program.whose(desk.id, place)?.request_id),
     waits: (session = desk.id) => program.numbered(session, waitsOf['claude-code']!(desk.record)).map(one => one.request_id),
+    waiting: () => queuedOn(program.numbered(desk.id, waitsOf['claude-code']!(desk.record)) as never, { limit: 10, chars: 100 }).map(one => one.text),
     places: () => bySomebody().map(({ place }) => place), whose: (place: number) => program.whose(desk.id, place),
     /** The report with this session's row, or without one. */
     settle: (row?: object) => { program.settle(row === undefined ? [] : [{ id: 'claude-code:other', state: 'idle', mtimeMs: 0 }, { id: desk.id, ...row }]) },
@@ -395,6 +396,94 @@ describe('while a session works', () => {
     const agy = (foot: string): unknown => turnOf('antigravity', SCREENS.antigravity('', { foot })); expect([AT_WORK.antigravity, '  Press up to edit queued messages', '? for shortcuts                    auto · Gemini Neon · high', 'esc to dismiss', '                 Gemini Neon · high'].map(agy))
       .toEqual(['works', 'works', 'rest', undefined, undefined])
   })
+})
+
+describe('a console window of Windows', () => {
+  const STOP = '\u001b[27u\r', not = (why: string): object => ({ code: 'window', why }), own = { pid: process.pid, start: BEGAN }
+  /** What this program types into there is said session by session: typing in general is not switched on. */
+  const console = async (first: Partial<Desk> = {}, its: () => object | undefined = () => own, more: object = {}) => {
+    const d = await at({ by: 'console', ...first }, { says: false, consoles: its, ...more }); return { ...d, say: (text: string, how: object = {}) => d.say(text, { speaker: MORGAN, ...how }) }
+  }
+  const MORGAN = { kind: 'owner', id: 'u-1', name: 'Morgan' }, FROM = `\n${pasted('（本人从网页发来）')}\r`
+  /** The sign before the box as a tab of the Windows Terminal shows it, and as a classic window does. */
+  const SIGNS = [['a tab of a terminal', (screen: string) => screen], ['a classic window', (screen: string) => screen.replaceAll('❯', '>')]] as const
+
+  it.each(SIGNS)('is typed into like those of a Mac, also while it works or with something half typed: %s', async (_which, shown) => {
+    const d = await console({ screen: shown(SCREENS['claude-code']()) })
+    expect(await d.say('first\n\nsecond')).toEqual({ delivered: 'steered' }); expect(d.typed()).toEqual([`${pasted('first')}\n\n${pasted('second')}${FROM}`])
+    d.session(); d.set({ screen: shown(SCREENS['claude-code']('half')) }); expect(await d.say('go on')).toEqual({ delivered: 'steered' }); expect(d.typed()[1]).toBe(`${ASIDE}${pasted('go on')}${FROM}`)
+    d.set({ screen: shown(SCREENS['claude-code']('', { foot: AT_WORK['claude-code'] })), takes: 'log' }); expect(await d.say('and on')).toEqual({ delivered: 'queued', until: 'step' })
+    // Beside what they are told as stands that the line is behind them, so that the page can leave it out.
+    expect(d.waiting()).toEqual(['and on']); expect(d.said().map(([text, of]) => [text, of?.lined])).toEqual([['first\n\nsecond\n（本人从网页发来）', true], ['go on\n（本人从网页发来）', true]])
+    // What stands in the box still goes with one more Enter.
+    d.session(); d.set({ screen: shown(SCREENS['claude-code']()), takes: 'box once' }); hurry(); expect(await d.say('at last')).toEqual({ delivered: 'steered' }); expect(d.typed().slice(3)).toEqual([`${pasted('at last')}${FROM}`, '\r'])
+    expect(d.notes()[0]).toMatchObject({ speaker: MORGAN, session: `claude-code:${CONSOLE}`, window: `console ${String(process.pid)}`, typed: true })
+  }, 20_000)
+  it('has its turn ended by one key, and only while it has one', async () => {
+    for (const [, shown] of SIGNS) {
+      const d = await console({ screen: shown(SCREENS['claude-code']('half', { foot: AT_WORK['claude-code'] })) }); d.session({ status: 'busy' })
+      expect(await d.stop()).toEqual({ ok: true, stopped: true, command: 'ended' }); expect(d.typed()).toEqual([`${ASIDE}${STOP}`]); expect(await d.stop()).toEqual({ ok: true, stopped: false }); expect(d.typed()).toHaveLength(1)
+    }
+  }, 20_000)
+  it('one program looks after it for as long as a saying takes, and is gone then, also when nothing was typed', async () => {
+    const d = await console({ takes: 'box once' }), gone = (count: number): Promise<void> => vi.waitFor(() => { expect(d.helpers()).toHaveLength(count); expect(d.helpers().filter(pid => { try { process.kill(pid, 0); return true } catch { return false } })).toEqual([]) }, 5_000)
+    hurry(); await d.say('go on'); await gone(1); d.set({ screen: `${SCREENS['claude-code']()}${'  more\n'.repeat(12)}` }); expect(await d.say('go on')).toEqual(not('view')); await gone(2); d.set({ allowed: false }); await d.say('go on'); await gone(3)
+  }, 20_000)
+  it.each<[string, Partial<Desk>, string]>([
+    ['its window belongs to an administrator', { allowed: false }, 'access'], ['its process has no console', { none: true }, 'window'], ['another process has that number by now', { pid: 1 }, 'closed'],
+    ['somebody has to press something there first', { screen: SCREENS['claude-code']().replace('\n\n\n', '\n  Enter to confirm · Esc to cancel\n') }, 'view'], ['the program that looks after it ends before it has typed', { breaks: 'before' }, 'unsent'],
+    ['its classic window shows what a helper of the session does', { screen: SCREENS['claude-code']('Message @helper…', { foot: '  ⏵⏵ bypass permissions on (shift+tab to cycle)\n\n  ( ) main\n  (*) helper  a task' }).replaceAll('❯', '>') }, 'view'],
+    ['one of those in its classic window is pointed at', { screen: SCREENS['claude-code']('', { foot: '  ↑/↓ to select\n\n❯ (*) main\n  ( ) helper  a task' }).replaceAll('❯', '>') }, 'view'],
+  ])('has nothing typed into it where %s', async (_where, first, why) => { const d = await console(first); hurry(); expect(await d.say('go on')).toEqual(not(why)); expect(d.typed()).toEqual([]) })
+  it('nor where another process runs the session than the one that was found, or none was', async () => {
+    const other = await console({}, () => ({ ...own, pid: 1 })); expect(await other.say('go on')).toEqual(not('closed')); expect(other.helpers()).toEqual([])
+    // Or another one by the time its console is open.
+    const late = await console({}, () => late.helpers().length === 0 ? own : { ...own, pid: 1 }); expect(await late.say('go on')).toEqual(not('closed')); expect(late.helpers()).toHaveLength(1); expect(late.typed()).toEqual([])
+    const none = await console({}, () => undefined); expect(await none.say('go on')).toEqual(not('off')); expect(await none.stop()).toEqual({ ok: false, ...not('off') }); expect(none.helpers()).toEqual([])
+  })
+  it('nor when that changes while it is being looked at, up to the moment before the keys; its console is let go of whatever happens', async () => {
+    const gone = (d: { helpers(): number[] }): Promise<void> => vi.waitFor(() => { expect(d.helpers()).toHaveLength(1); expect(() => process.kill(d.helpers()[0]!, 0)).toThrow() }, 5_000)
+    /** How it is found once its console has been opened: each time it is asked for, the next of these. */
+    const later = async (...then: Array<(d: Awaited<ReturnType<typeof console>>) => object | undefined>) => { const d: Awaited<ReturnType<typeof console>> = await console({}, () => d.helpers().length === 0 ? own : (then.length > 1 ? then.shift()! : then[0]!)(d)); return d }
+    const off = await later(() => undefined); expect(await off.say('go on')).toEqual(not('off')); await gone(off)
+    const last = await later(() => own, () => undefined); expect(await last.say('go on')).toEqual(not('off')); await gone(last)
+    // Its conversation was begun anew there: the same process, and another session.
+    const anew = await later(d => { d.session({ sessionId: 'another' }); return own }); expect(await anew.say('go on')).toEqual(not('closed')); await gone(anew)
+    const unread = await later(d => { d.set({ none: true }); return own }); expect(await unread.say('go on')).toEqual(not('window')); await gone(unread)
+    const fails = await later(() => { throw new Error('something went wrong') }); await expect(fails.say('go on')).rejects.toThrow('something went wrong'); await gone(fails)
+    for (const d of [off, last, anew, unread, fails]) expect(d.typed()).toEqual([])
+    // What waited in line for another one finds it switched off as well.
+    const two = await console({}, () => two.typed().length > 0 ? undefined : own); const both = await Promise.all([two.say('one'), two.say('two')]); expect(both).toEqual([{ delivered: 'steered' }, not('off')]); expect(two.typed()).toHaveLength(1)
+  }, 20_000)
+  it('a key that fails is no end of it: whether the words were taken is looked for, and what came of them is noted', async () => {
+    const d = await console({ takes: 'box' }), saying = d.say('go on'); await vi.waitFor(() => { expect(d.typed()).toHaveLength(1) }, 5_000); d.set({ breaks: 'before' }); hurry(); expect(await saying).toEqual(not('unsent')); expect(d.typed()).toHaveLength(1); expect(d.notes().at(-1)).toMatchObject({ typed: true, code: 'window', why: 'unsent' })
+    // Where it cannot be read at all no turn is ended either, and nothing is noted as typed.
+    const shut = await console({ allowed: false }); shut.session({ status: 'busy' }); expect(await shut.stop()).toEqual({ ok: false, ...not('access') }); expect(await shut.say('go on')).toEqual(not('access')); expect(shut.notes().some(note => note.typed === true)).toBe(false)
+  }, 20_000)
+  it('what may have been typed although the program that types gave no answer is looked for all the same', async () => {
+    const d = await console({ breaks: 'after' }); expect(await d.say('go on')).toEqual({ delivered: 'steered' }); expect(d.typed()).toHaveLength(1); expect(d.logged.join()).not.toContain('go on')
+  })
+  it('a picture goes along as the place where it lies, and commands are not typed', async () => {
+    const data = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64'), image = { image: 'one', type: 'image/png', bytes: data.length, sha256: createHash('sha256').update(data).digest('hex') }
+    const d = await console({}, undefined, { fetchImage: async () => ({ data }) }); expect(await d.say('look', { images: [image] })).toEqual({ delivered: 'steered' })
+    const [typed] = d.typed(), [kept] = readdirSync(d.file('pictures')); expect(typed!.replace(/\u001b\[20[01]~/g, '')).toBe(`look\n（本人从网页发来）\n\n（随这句话来的图，请先打开看：${d.file('pictures')}/${kept!}）\r`); expect(typed).not.toContain(kept)
+    expect(await d.say('/clear')).toEqual({ code: 'command' }); expect(d.typed()).toHaveLength(1)
+  })
+  it('only what its user said themself goes there: nothing of an agent, of a deputy, or of nobody named', async () => {
+    const d = await console(), via = { id: 'd-1', name: 'helper' }
+    for (const speaker of [{ kind: 'agent', id: 'a-1', name: 'helper' }, { kind: 'agent' }, { ...MORGAN, via }, { kind: 'colleague', id: 'c-1', name: 'Robin' }, 'owner', undefined]) expect(await d.say('go on', { speaker }), JSON.stringify(speaker)).toEqual(not('off'))
+    expect(d.typed()).toEqual([]); expect(d.helpers()).toEqual([]); expect(await d.say('go on')).toEqual({ delivered: 'steered' })
+  })
+  it('a browser is let in for that by itself, and has to be so still when its words go in', async () => {
+    const d = await console({ press: '允许' }), allow = (destinations?: string[]): void => { writeFileSync(d.file('browsers.json'), JSON.stringify({ [MINE.mark]: { name: MINE.name, allowed: true, destinations, at: 1 } })) }
+    for (const earlier of [undefined, ['claude-code', 'codex', 'pi-web']]) { allow(earlier); expect(await d.say('go on')).toEqual({ code: 'browser-asks', confirm: expect.any(String) }); await vi.waitFor(() => { expect(JSON.parse(readFileSync(d.file('browsers.json'), 'utf8'))[MINE.mark].destinations).toEqual(['window']) }, 5_000) }
+    expect(d.typed()).toEqual([]); expect(await d.say('go on')).toEqual({ delivered: 'steered' }); d.session()
+    // Let in for less it gets no picture brought here either; nor do its words go in when that has changed while one is on its way.
+    const data = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64'), image = { image: 'one', type: 'image/png', bytes: data.length, sha256: createHash('sha256').update(data).digest('hex') }
+    let fetched = 0; const less = (d: { file(name: string): string }): void => { writeFileSync(d.file('browsers.json'), JSON.stringify({ [MINE.mark]: { name: MINE.name, allowed: true, destinations: ['claude-code'], at: 1 } })) }
+    const none = await console({}, undefined, { fetchImage: async () => { fetched += 1; return { data } } }); less(none); expect(await none.say('look', { images: [image] })).toMatchObject({ code: 'browser-asks' }); expect(fetched).toBe(0)
+    const slow = await console({}, undefined, { fetchImage: async () => { less(slow); return { data } } }); expect(await slow.say('look', { images: [image] })).toMatchObject({ code: 'browser-asks' }); expect(slow.typed()).toEqual([]); expect(readdirSync(slow.file('pictures'))).toEqual([])
+  }, 20_000)
 })
 
 describe('a browser that is not known yet', () => {

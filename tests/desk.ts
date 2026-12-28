@@ -1,6 +1,6 @@
 /**
- * A made-up desk: one session of Claude Code or of Antigravity's CLI in a window, which the Mac's Terminal or tmux shows. The programs by
- * which such a window is found, looked at and typed into (`ps`, `lsof`, `osascript`, `tmux`) are scripts of ours, to be put first on PATH.
+ * A made-up desk: one session of Claude Code or of Antigravity's CLI in a window, which the Mac's Terminal or tmux shows, or which is a console of Windows. The programs by
+ * which such a window is found, looked at and typed into (`ps`, `lsof`, `osascript`, `tmux`; on Windows PowerShell) are scripts of ours, to be put first on PATH.
  * They read from `desk.json` how the window stands, write down what is typed, and let the session take it as the real ones do.
  */
 import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
@@ -9,7 +9,7 @@ import { dirname, join } from 'node:path'
 import { mkdtempSync } from './temp-dirs.ts'
 
 export interface Desk {
-  by: 'Terminal' | 'tmux' | 'sshd'
+  by: 'Terminal' | 'tmux' | 'sshd' | 'console'
   harness: 'claude-code' | 'antigravity'
   tty: string
   pid: number
@@ -24,7 +24,13 @@ export interface Desk {
   front: number
   /** The terminal that has the process when it is looked at once more; the same one when nothing is said. */
   moved?: string
-  /** Whether macOS lets the program control the Terminal; `asked`: a question of macOS stands open on the screen, and the Terminal answers nobody until that has changed. */
+  /** Its process has no console on Windows. */
+  none?: boolean
+  /** The process whose console there gives no answer, when it is one of others. */
+  silent?: number
+  /** The program that looks after its console writes a line of something else before its first answer. */
+  noise?: boolean
+  /** Whether macOS lets the program control the Terminal; `asked`: a question of macOS stands open on the screen, and the Terminal answers nobody until that has changed. On Windows: whether the console may be opened; `asked`: it gives no answer. */
   allowed: boolean | 'asked'
   /** What is pressed in the box; nothing is pressed when it is empty. */
   press: string
@@ -47,6 +53,8 @@ export interface Desk {
   breaks: false | 'before' | 'after'
 }
 const RULE = '─'.repeat(100), BETWEEN = '─'.repeat(60)
+/** The session in a console of Windows, and when its process began, as Claude Code writes that down there. */
+export const CONSOLE = '019b67d2-1071-70a6-b254-0123456789ab', BEGAN = '134114000000000000'
 /** What Antigravity's CLI writes behind the last line of what waits. */
 const SENDS = ' (alt+m to send immediately)'
 /** And below it, once it is on its way. */
@@ -97,6 +105,21 @@ else if (what === 'load-buffer' && d.breaks === 'before') { console.error('somet
 else if (what === 'load-buffer') fs.writeFileSync(join(bin, 'buffer'), fs.readFileSync(0))
 else if (what === 'paste-buffer') typed(fs.readFileSync(join(bin, 'buffer'), 'utf8'), args.at(-1) === '%2' ? d.tty : 'ttys902')`,
 }
+/** Windows's own PowerShell: it tells the number of the machine's board, or looks after consoles for as long as it is asked, as `cli/windows-console.ps1` does. */
+const POWERSHELL = `
+if (!args.some(one => one.endsWith('windows-console.ps1'))) console.log('4C4C4544')
+else {
+  put('helpers.jsonl', { pid: process.pid }); if (d.noise) console.log('Welcome')
+  require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+    const { pid, start, text } = JSON.parse(line), tell = told => { console.log(JSON.stringify(told)) }
+    Object.assign(d, JSON.parse(readFileSync(join(folder, 'desk.json'), 'utf8')))
+    if (d.allowed === 'asked' || d.silent === pid) return
+    if (pid !== d.pid || start !== ${JSON.stringify(BEGAN)}) tell({ no: 'closed' })
+    else if (d.none || !d.allowed) tell({ no: d.none ? 'window' : 'access' })
+    else if (text === undefined) tell({ got: d.screen.split('\\n').map(row => row.trimEnd()).join('\\n').trimEnd() })
+    else { if (d.breaks !== 'before') typed(text, d.tty); if (d.breaks) process.exit(1); tell({ got: 'typed' }) }
+  })
+}`
 /** Put in its place at once, here as in the programs: whoever reads meanwhile reads the old or the new, never half of it. */
 const write = (path: string, what: object): void => { writeFileSync(`${path}.${process.pid}`, JSON.stringify(what)); renameSync(`${path}.${process.pid}`, path) }
 /** What every one of them begins with. */
@@ -144,24 +167,33 @@ function typed(text, tty) {
 /** Set up a desk with a session at rest. `set` changes how it stands; `typed` is what went into which window, `boxes` what came up on the screen, `record` the session's log. */
 export function deskWith(first: Partial<Desk> = {}) {
   const folder = mkdtempSync(join(tmpdir(), 'a2a-desk-')), home = join(folder, 'home'), bin = join(folder, 'bin'), harness = first.harness ?? 'claude-code'
-  const file = join(home, '.claude', 'sessions', '1.json'), agy = (...parts: string[]): string => join(home, '.gemini', 'antigravity-cli', ...parts)
-  const log = harness === 'claude-code' ? join(home, '.claude', 'projects', '-work', 'one.jsonl') : agy('brain', 'one', '.system_generated', 'logs', 'transcript_full.jsonl')
+  const windows = join(folder, 'windows'), system = join(windows, 'System32', 'WindowsPowerShell', 'v1.0'), own = first.by === 'console' ? CONSOLE : 'one'
+  const file = join(home, '.claude', 'sessions', first.by === 'console' ? `${String(process.pid)}.json` : '1.json'), agy = (...parts: string[]): string => join(home, '.gemini', 'antigravity-cli', ...parts)
+  const log = harness === 'claude-code' ? join(home, '.claude', 'projects', '-work', `${own}.jsonl`) : agy('brain', 'one', '.system_generated', 'logs', 'transcript_full.jsonl')
   for (const path of [bin, dirname(file), dirname(log), agy('presence')]) mkdirSync(path, { recursive: true })
   writeFileSync(join(bin, 'package.json'), '{"type":"commonjs"}')
-  for (const [name, body] of Object.entries(PROGRAMS)) { writeFileSync(join(bin, name), SHARED(folder) + body); chmodSync(join(bin, name), 0o755) }
+  const program = (at: string, name: string, body: string): void => { writeFileSync(join(at, name), SHARED(folder) + body); chmodSync(join(at, name), 0o755) }
+  for (const [name, body] of Object.entries(PROGRAMS)) program(bin, name, body)
+  if (first.by === 'console') {
+    mkdirSync(system, { recursive: true }); program(folder, 'powershell.cjs', POWERSHELL)
+    // It is started by what may itself run as if on Windows, and does not do so.
+    for (const at of [bin, system]) { writeFileSync(join(at, 'powershell.exe'), `#!/bin/sh\nNODE_OPTIONS= exec '${process.execPath}' '${join(folder, 'powershell.cjs')}' "$@"\n`); chmodSync(join(at, 'powershell.exe'), 0o755) }
+  }
   const rows = (name: string): Array<Record<string, any>> => existsSync(join(folder, name)) ? readFileSync(join(folder, name), 'utf8').trim().split('\n').map(line => JSON.parse(line) as Record<string, any>) : []
   const session = (more: object = {}): void => {
-    if (harness === 'claude-code') write(file, { pid: process.pid, sessionId: 'one', name: 'one', cwd: '/work', status: 'idle', statusUpdatedAt: 1, ...more })
+    if (harness === 'claude-code') write(file, { pid: process.pid, sessionId: own, name: 'one', cwd: '/work', status: 'idle', statusUpdatedAt: 1, ...(first.by === 'console' ? { kind: 'interactive', entrypoint: 'cli', procStart: BEGAN } : {}), ...more })
     else writeFileSync(agy('presence', 'one.lock'), '')
   }
   let desk: Desk & { log: string; file: string } = { by: 'Terminal', harness, tty: 'ttys901', pid: process.pid, front: process.pid, screen: SCREENS[harness](), allowed: true, press: '', takes: 'works', stops: 'command', breaks: false, ...first, log, file }
   const set = (more: Partial<Desk>): void => { desk = { ...desk, ...more }; write(join(folder, 'desk.json'), desk) }
   writeFileSync(log, ''); session(); set({})
   return {
-    home, bin, id: `${harness}:one`, record: log, set, session, log: (row: object) => { appendFileSync(log, `${JSON.stringify(row)}\n`) },
+    home, bin, windows, id: `${harness}:${own}`, record: log, set, session, log: (row: object) => { appendFileSync(log, `${JSON.stringify(row)}\n`) },
     typed: () => rows('typed.jsonl').map(row => { if (row.tty !== 'ttys901') throw new Error(`typed into another window: ${String(row.tty)}`); return row.text as string }), boxes: () => rows('boxes.jsonl'),
     /** What the Terminal was asked that changes nothing, once for each time. */
     questions: () => rows('questions.jsonl'),
+    /** The programs that looked after its console, one row for each that was started. */
+    helpers: () => rows('helpers.jsonl').map(row => row.pid as number),
     path: `${bin}:${process.env.PATH ?? ''}`,
   }
 }

@@ -71,6 +71,13 @@ it('names whom the words may go to, and asks again when there is one more', asyn
   expect(JSON.parse(d.input.mock.calls[1]![0]).text).toContain('本机会话（codex、pi-web）发送消息')
 })
 
+it('says so when words are to be typed into windows, and one that was let in before that is asked about anew', async () => {
+  const all = ['claude-code', 'codex'], d = desk(false, all); d.gate(browser); await d.reply('allow'); expect(JSON.parse(d.input.mock.calls[0]![0]).text).not.toContain('窗口'); expect(d.gate(browser)).toBeUndefined()
+  expect(d.gate(browser, true)).toMatchObject({ code: 'browser-asks' }); await d.reply('allow', null, 2)
+  const { text } = JSON.parse(d.input.mock.calls[1]![0]); expect(text).toContain('本机会话（claude-code、codex）发送消息'); expect(text).toContain('打进它的窗口，算你本人在那里说的')
+  expect(d.gate(browser, true)).toBeUndefined(); expect(d.gate(browser)).toBeUndefined(); expect(JSON.parse(readFileSync(d.file, 'utf8'))[browser.mark]).toMatchObject({ allowed: true, destinations: [...all, 'window'] })
+})
+
 it.each([['closed or timed out', '', null], ['unexpected reply', 'allow?', null], ['failed', 'allow', new Error('private detail')]] as const)(
   'does not remember a decision when the dialog %s', async (_, out, error) => {
     const d = desk()

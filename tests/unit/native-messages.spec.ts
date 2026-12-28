@@ -312,6 +312,8 @@ it('host accepts only step|turn on queued, strips invalid until, preserves until
     status: 200,
     response: { ok: true, id: `codex:${uuid}`, delivered: 'queued', until: 'turn', request_id: 'r-turn' },
   })
+  // Its window holds them back until somebody lets them in there.
+  expect((await runSay(`codex:${uuid}`, { delivered: 'queued', until: 'click' }, 'r-click')).response).toEqual({ ok: true, id: `codex:${uuid}`, delivered: 'queued', until: 'click', request_id: 'r-click' })
   expect(await runSay(`codex:${uuid}`, { delivered: 'queued', until: 'whenever' }, 'r-bad')).toEqual({
     status: 200,
     response: { ok: true, id: `codex:${uuid}`, delivered: 'queued', request_id: 'r-bad' },

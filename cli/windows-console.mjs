@@ -1,0 +1,70 @@
+/**
+ * The console that a session's own process runs in on Windows, in a window of its own or in a tab of the Windows Terminal: what it shows, and keys for it. A program
+ * beside this one does that (`windows-console.ps1`), for as long as one saying takes: it needs a second or two to start, and answers within milliseconds then.
+ */
+import { spawn } from 'node:child_process'
+import { createInterface } from 'node:readline'
+import { powershell } from './windows-session.mjs'
+
+/** So long is its first answer waited for while somebody waits for his words, and so long each that follows. */
+const STARTS_MS = 10_000, ANSWERS_MS = 4_000
+/** So long where consoles are looked for: the first start after the machine's own takes its time. */
+const FIRST_MS = 20_000
+/** After so long a console that could not be read is tried again: the machine may only have been slow. */
+const AGAIN_MS = 2 * 60_000
+
+/** What was found out of the consoles of the processes that run now: whether they can be read, and when. */
+const known = new Map(), keyOf = ({ pid, start }) => `${String(pid)} ${start}`
+
+/** @returns `ask` tells `{ got }`, or `{ no }` with why it cannot; undefined when no answer came, and nobody knows what was done. */
+function helper(limit) {
+  const child = spawn(...powershell('./windows-console.ps1'), { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true }), asked = []
+  let over = false
+  const end = () => { over = true; child.kill(); for (const go of asked.splice(0)) go(undefined) }
+  child.on('error', end).on('close', end); child.stdin.on('error', () => {})
+  createInterface({ input: child.stdout }).on('line', line => {
+    let told; try { told = JSON.parse(line) } catch { /* looked at below */ }
+    // After anything else nobody can tell which question the next line belongs to.
+    if (typeof (told?.got ?? told?.no) === 'string') asked.shift()?.(told); else end()
+  })
+  return {
+    ask: ({ pid, start }, text) => new Promise(go => {
+      if (over) { go(undefined); return }
+      // One that comes too late would be taken for the next one's: after that it is not asked any more.
+      const late = setTimeout(end, limit); limit = ANSWERS_MS
+      asked.push(told => { clearTimeout(late); go(told) })
+      child.stdin.write(`${JSON.stringify({ pid, start, text })}\n`)
+    }),
+    close: () => { child.stdin.end() },
+  }
+}
+
+/** Opens the console of a process: `{ pid, start }`, and `start` is when it began, as its session's own record has it. */
+export function consoleOf(its) {
+  const { ask, close } = helper(STARTS_MS)
+  // Where it fails it is found out anew before the next words are taken for it.
+  const tells = async text => { const told = await ask(its, text); if (told?.got === undefined) known.delete(keyOf(its)); return told }
+  return {
+    /** @returns `{ got }`, what it shows, or `{ no }`, why that cannot be read. */
+    look: async () => await tells() ?? { no: 'access' },
+    /** @returns 'typed', or why nothing was. It throws when nobody can say whether the keys arrived. */
+    type: async text => { const told = await tells(text); if (told === undefined) throw new Error('the console gave no answer'); return told.no ?? told.got },
+    close,
+  }
+}
+
+/** Those of these processes whose console can be read. Each is asked about once, as that does not change while it runs; one that could not be read is tried again after a while. */
+export async function withConsole(all) {
+  const names = new Set(all.map(keyOf))
+  for (const key of known.keys()) if (!names.has(key)) known.delete(key)
+  const fresh = all.filter(its => { const last = known.get(keyOf(its)); return last === undefined || (!last.reads && Date.now() - last.at >= AGAIN_MS) })
+  let one, silent = 0
+  for (const its of fresh) {
+    // One console that gives no answer does not take the others with it: they are asked over another helper. After two of them there is no more waiting this time.
+    const told = silent < 2 ? await (one ??= helper(FIRST_MS)).ask(its) : undefined
+    known.set(keyOf(its), { reads: told?.got !== undefined, at: Date.now() })
+    if (told === undefined) { silent += 1; one = undefined }
+  }
+  one?.close()
+  return all.filter(its => known.get(keyOf(its))?.reads === true)
+}
