@@ -435,7 +435,30 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
         for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(signal, onSignal)
       }
 
-      const bring = async (ask, body) => { const out = await send(`${HERE}/asked`, { ask: ask.id, ...body }); if (out.ok !== true) throw new Error(String(out.error ?? out.code)) }
+      const SLOW_ASK_MS = 5_000, askGot = new WeakMap()
+      const isoAt = ms => new Date(ms).toISOString()
+      const askKindOf = ask => ask.does !== undefined
+        ? `does:${typeof ask.does?.do === 'string' && /^[a-z0-9_-]{1,32}$/i.test(ask.does.do) ? ask.does.do : 'unknown'}`
+        : ask.file !== undefined ? 'file' : ask.text !== undefined ? 'say' : 'page'
+      /** Send one answer back to the host and log one diagnostic line (id, kind, timestamps, reply) ONLY when > 5s or failed/rejected/late. Never logs session names, message text, or file paths. */
+      const bring = async (ask, body) => {
+        const gotAt = askGot.get(ask) ?? Date.now(), doneAt = Date.now(), kind = askKindOf(ask)
+        let out, err
+        try { out = await send(`${HERE}/asked`, { ask: ask.id, ...body }) } catch (e) { err = e }
+        const sentAt = Date.now(), totalMs = Math.max(0, sentAt - gotAt)
+        const failed = err !== undefined || out?.ok !== true
+        const late = out?.ok === true && out.taken === false
+        if (totalMs > SLOW_ASK_MS || failed || late) {
+          const reply = err !== undefined
+            ? `error=${String(err?.cause?.code ?? err?.code ?? 'network').slice(0, 40)}`
+            : out?.ok === true
+              ? `ok=true,taken=${String(out.taken !== false)}`
+              : `ok=false,code=${String(out?.code ?? 'error').slice(0, 40)}`
+          if (!stopping) log(`ask id=${String(ask.id)} kind=${kind} got=${isoAt(gotAt)} done=${isoAt(doneAt)} sent=${isoAt(sentAt)} reply=${reply} total_ms=${totalMs}`)
+        }
+        if (err !== undefined) throw err
+        if (out.ok !== true) throw new Error(String(out.error ?? out.code))
+      }
 
       const handleDoes = async ask => {
         const what = readDoesFn(ask.does)
@@ -506,6 +529,7 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
           if (ok !== true) { await pause(sec * 1000); continue }
           // A home answers when there is a question, or after a while without one. If it says at once that there is none, it is not asked again at that speed.
           if (ask === undefined) { if (Date.now() - since < 1_000) await pause(1_000); continue }
+          askGot.set(ask, Date.now())
           // By what is asked for, not by the line it came in: an earlier version of the home knows no `does`, and hands out questions for pages there.
           if (ask.does !== undefined) {
             void handleDoes(ask).catch(err => { if (!stopping) log(`action failed: ${err instanceof Error ? err.message : String(err)}`) })
