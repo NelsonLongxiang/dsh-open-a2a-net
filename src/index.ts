@@ -211,7 +211,8 @@ import { registerSessionLogFaces } from './faces/session-log.ts'
 import { registerUserSessionFaces } from './faces/user-sessions.ts'
 import { MachineReports } from './machine-reports.ts'
 import { OwnerAsks, type Asking } from './owner-asks.ts'
-import { thisMachine, type Machine } from './machine.ts'
+import { detectSystem, homeNumber, thisMachine, type Machine } from './machine.ts'
+import { createMachineSampler, type MachineSampler, type SessionMemory } from './machine-stats.ts'
 import { MemberAcceptBook, MEMBER_ACCEPT_REFUSAL } from './member-accept.ts'
 import { readSessionLogTailBounded, TranscriptCache } from './session-log-page.ts'
 import { dshEventsPage } from './session-events-page.ts'
@@ -5955,9 +5956,52 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       has: (id: string): boolean => { syncJoinedFromDisk(); return joinedSessions.has(id) },
       list: (): readonly string[] => { syncJoinedFromDisk(); return joinedSessions.list() },
     }
-    let machine: Machine | undefined
-    unattended(logger, 'a2a: which machine this is', async () => { machine = await thisMachine() })
-    armedRelease = registerUserSessionFaces(webServer, { ctx, machineReports: new MachineReports(join(home, 'a2a', 'machine-reports.json')), machine: () => machine, dshOpen: { presetOf: sessionPresetOf, checkMemory: () => { const a = wakeCoordinator.check(''); return a.allow ? undefined : refusedWake(a.reason, a.detail) }, join: joinLocalSession }, transcriptCache, queue: waiting, resets, awaken: woken, wake: wakeForHandover, wakes, memberAccept: { get: memberAcceptState, set: (id, accepting) => { memberAccept.set(id, accepting); for (const team of superagentTeams?.all() ?? []) team.pass() } }, releasePath: join(home, 'a2a', 'user-releases.json'), ownerDelegates, warn: message => logger.warn(message), controlRoute, readJsonBody, liveSessions: ownerFaceSeats, joinedSessions: ownerFaceJoined, archived: id => archivedSessionFilter()?.(id) === true, sessionLogRoots, scanSessionLogList, nameOf: agent => nodeMetadataOf(agent as Agent).name, teamOf: agent => sessionTeamOf(agent as Agent), asleepRow: id => { const asleep = asleepOf(id), saved = storedOf(id); return asleep?.since === undefined && !asleepNow(id) ? undefined : { name: asleep?.name, team: `${config.team}/${id8(id)}`, choice: saved?.old === true ? undefined : saved?.choice, goal: saved?.old === true ? undefined : saved?.goal } }, heardAt: id => heardAt.get(id), asked: id => ownerAsks.of(id), answerAsk: (id, key, answers) => ownerAsks.answer(id, key, answers), folderOf, sessionName: id => { const agent = liveRoots.get(id); return agent !== undefined ? nodeMetadataOf(agent).name : (ownerSeatNames[id] ?? idleReleased.get(id)?.name ?? stored.get(id)?.name) }, clearSeatName, readStored: async () => { await readStored().catch(() => {}) }, outside, clicks, pickup: id => goalPickup?.told(id), deputyConfirm: () => config.ownerDeputyNeedsOwner, taint: id => markLineage(sessionNodes.get(id), 'relay'), ticketNotice: (id, text) => superagentTeams?.ofSession(id)?.proxyPromptNotice(id, text), prompted: (id, text) => { superagentTeams?.ofSession(id)?.notedProxyPrompt(id, text) }, roleOf: id => superagentTeams?.ofSession(id)?.roleOf(id) ?? (superagentTeams?.all().some(team => team.isObserver(id)) === true ? 'observer' : null) })
+    let machine: Machine | undefined, hostHomeId: string | undefined, statsSampler: MachineSampler | undefined, machineBooted = false
+    const readHostStats = () => {
+      if (hostHomeId === undefined) return undefined
+      const snap = wakeCoordinator.snapshot()
+      const heapLimitMiB = Math.round(snap.heapSizeLimitMiB ?? 0)
+      const wakeLineMiB = snap.memoryBudgetMiB > 0
+        ? Math.round(Math.min(snap.memoryBudgetMiB, (snap.heapSizeLimitMiB ?? Infinity) * WAKE_HEAP_HEADROOM_RATIO))
+        : 0
+      return {
+        home: hostHomeId,
+        rssMiB: Math.round(snap.rssMiB),
+        heapUsedMiB: Math.round(snap.heapUsedMiB ?? 0),
+        heapLimitMiB,
+        wakeLineMiB,
+      }
+    }
+    const sessionMemory = (id: string, sizeBytes?: number): SessionMemory | undefined => {
+      const MIB = 1024 * 1024
+      const last = counted.get(id), known = last?.bytes === undefined ? last?.before : last
+      if (known?.bytes !== undefined) {
+        const grown = sizeBytes !== undefined && known.size > 0 && sizeBytes >= known.size ? sizeBytes / known.size : 1
+        return { mib: Math.round((known.bytes * grown) / MIB), how: 'estimate' }
+      }
+      if (typeof sizeBytes === 'number' && Number.isFinite(sizeBytes) && sizeBytes >= 0) {
+        return { mib: Math.round((sizeBytes * 9) / MIB), how: 'estimate' }
+      }
+      return undefined
+    }
+    ctx.effect(() => () => { machineBooted = true; statsSampler?.dispose(); statsSampler = undefined }, 'a2a: machine stats sampler')
+    unattended(logger, 'a2a: which machine this is', async () => {
+      const [found, system, homeId] = await Promise.all([thisMachine(), detectSystem(), homeNumber(home)])
+      if (machineBooted) return
+      machine = found
+      hostHomeId = homeId
+      if (machine !== undefined) {
+        statsSampler = createMachineSampler({ system, includeProcesses: false, readHost: readHostStats })
+        statsSampler.start()
+      }
+    })
+    const localMachineStats = () => {
+      if (machine === undefined) return undefined
+      const sample = statsSampler?.latest()
+      if (sample === undefined) return undefined
+      return { id: machine.id, name: machine.name, ...sample.stats }
+    }
+    armedRelease = registerUserSessionFaces(webServer, { ctx, machineReports: new MachineReports(join(home, 'a2a', 'machine-reports.json')), machine: () => machine, localMachineStats, sessionMemory, dshOpen: { presetOf: sessionPresetOf, checkMemory: () => { const a = wakeCoordinator.check(''); return a.allow ? undefined : refusedWake(a.reason, a.detail) }, join: joinLocalSession }, transcriptCache, queue: waiting, resets, awaken: woken, wake: wakeForHandover, wakes, memberAccept: { get: memberAcceptState, set: (id, accepting) => { memberAccept.set(id, accepting); for (const team of superagentTeams?.all() ?? []) team.pass() } }, releasePath: join(home, 'a2a', 'user-releases.json'), ownerDelegates, warn: message => logger.warn(message), controlRoute, readJsonBody, liveSessions: ownerFaceSeats, joinedSessions: ownerFaceJoined, archived: id => archivedSessionFilter()?.(id) === true, sessionLogRoots, scanSessionLogList, nameOf: agent => nodeMetadataOf(agent as Agent).name, teamOf: agent => sessionTeamOf(agent as Agent), asleepRow: id => { const asleep = asleepOf(id), saved = storedOf(id); return asleep?.since === undefined && !asleepNow(id) ? undefined : { name: asleep?.name, team: `${config.team}/${id8(id)}`, choice: saved?.old === true ? undefined : saved?.choice, goal: saved?.old === true ? undefined : saved?.goal } }, heardAt: id => heardAt.get(id), asked: id => ownerAsks.of(id), answerAsk: (id, key, answers) => ownerAsks.answer(id, key, answers), folderOf, sessionName: id => { const agent = liveRoots.get(id); return agent !== undefined ? nodeMetadataOf(agent).name : (ownerSeatNames[id] ?? idleReleased.get(id)?.name ?? stored.get(id)?.name) }, clearSeatName, readStored: async () => { await readStored().catch(() => {}) }, outside, clicks, pickup: id => goalPickup?.told(id), deputyConfirm: () => config.ownerDeputyNeedsOwner, taint: id => markLineage(sessionNodes.get(id), 'relay'), ticketNotice: (id, text) => superagentTeams?.ofSession(id)?.proxyPromptNotice(id, text), prompted: (id, text) => { superagentTeams?.ofSession(id)?.notedProxyPrompt(id, text) }, roleOf: id => superagentTeams?.ofSession(id)?.roleOf(id) ?? (superagentTeams?.all().some(team => team.isObserver(id)) === true ? 'observer' : null) })
     webBoundHost = peerDoor.report()?.host ?? (webServer as { host?: '127.0.0.1' | '0.0.0.0' }).host
     registerNetDoctorFaces(webServer, {
       ctx, controlRoute, verifyOriginClaim, peerKeyAdmits, keyPrecheck: peerKeyPrecheck, peerConfigured: configuredSeedCaller,

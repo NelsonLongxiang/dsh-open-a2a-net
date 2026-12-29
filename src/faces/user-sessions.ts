@@ -40,6 +40,7 @@ import { thrown } from '../unattended.ts'
 import { registerFace } from './route-policy.ts'
 import { readMachineReport, REPORT_BODY_MAX_BYTES, REPORTED_ID_SHAPE, reporterOf, SAID_MAX, type MachineReports, type OwnerMatter } from '../machine-reports.ts'
 import type { Machine } from '../machine.ts'
+import { mergeMachineStats, type MachineStatsEntry, type SessionMemory } from '../machine-stats.ts'
 import type { NotWoken } from '../wake-guard.ts'
 import { BYTES_MOST, FileRefusal, handsOver, lookInto, ofSession, openFile, partAsked, sendPart, type AboutFile } from '../workspace-files.ts'
 import type { Pickup } from '../goal-pickup.ts'
@@ -69,6 +70,10 @@ export interface UserSessionFaceDeps {
   readonly scanSessionLogList: () => Array<{ id: string; mtimeMs: number; sizeBytes?: number }>
   /** What loading each large session of this host takes; the host's limit is asked for once for a whole list. */
   readonly wakes?: () => (id: string, size?: number) => SessionWake | undefined
+  /** Estimated memory footprint of a live DSH session (counted log heap or 9x log size). */
+  readonly sessionMemory?: (id: string, size?: number) => SessionMemory | undefined
+  /** Latest local machine & DSH host stats sample, merged with reporters into `machineStats`. */
+  readonly localMachineStats?: () => MachineStatsEntry | undefined
   readonly nameOf: (agent: unknown) => string
   readonly teamOf: (agent: unknown) => string
   /** What is known of a session the host unloaded or has not loaded: its name and team, the model it goes on with, how its goal stands. */
@@ -650,7 +655,7 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
         ...hostDeps,
         accepting: id => d.memberAccept?.get(id),
         ids: () => ids,
-        said: id => words.get(id)?.said, failed: id => words.get(id)?.failed, unanswered: id => words.get(id)?.unanswered, goal: goalOf, wake: id => wake?.(id, sizes.get(id)), asked: id => d.asked?.(id) ?? [],
+        said: id => words.get(id)?.said, failed: id => words.get(id)?.failed, unanswered: id => words.get(id)?.unanswered, goal: goalOf, wake: id => wake?.(id, sizes.get(id)), memory: id => d.sessionMemory?.(id, sizes.get(id)), asked: id => d.asked?.(id) ?? [],
         machine,
         name: id => { const agent = d.liveSessions.get(id); return agent === undefined ? d.asleepRow?.(id)?.name ?? id : d.nameOf(agent) },
         team: id => { const agent = d.liveSessions.get(id); return agent === undefined ? d.asleepRow?.(id)?.team ?? null : d.teamOf(agent) },
@@ -668,7 +673,9 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
       // What a session said, what it asks of its owner, which sessions stand outside the network, and what waits for the owner's press is for whoever may read them. Who may only list sees which have joined and how they stand.
       const reads = proof.scope?.includes('session.read') !== false
       const outside = reads && team === undefined ? d.outside?.() : undefined
-      sendJson(res, 200, { ok: true, ...(machine === undefined ? {} : { machine }), count: listed.sessions.length, truncated: listed.truncated, ...(outside !== undefined ? { outside } : {}), ...(reads && team === undefined && d.clicks !== undefined ? { clicks: d.clicks.flatMap(ask => ask()) } : {}), sessions: reads ? listed.sessions : listed.sessions.map(({ said, waiting, unanswered, asks: _asks, folder: _folder, ...row }) => row) })
+      const localStats = reads && team === undefined ? d.localMachineStats?.() : undefined
+      const machineStats = reads && team === undefined ? mergeMachineStats([...(localStats !== undefined ? [localStats] : []), ...(reports?.statsEntries?.() ?? [])]) : []
+      sendJson(res, 200, { ok: true, ...(machine === undefined ? {} : { machine }), count: listed.sessions.length, truncated: listed.truncated, ...(outside !== undefined ? { outside } : {}), ...(reads && team === undefined && d.clicks !== undefined ? { clicks: d.clicks.flatMap(ask => ask()) } : {}), ...(machineStats.length > 0 ? { machineStats } : {}), sessions: reads ? listed.sessions : listed.sessions.map(({ said, waiting, unanswered, asks: _asks, folder: _folder, memory: _memory, ...row }) => row) })
     }),
   }), 'a2a: user sessions route')
 

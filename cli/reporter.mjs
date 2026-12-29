@@ -10,6 +10,8 @@ import { join } from 'node:path'
 import { format } from 'node:util'
 import { gzipSync } from 'node:zlib'
 import { additionalSessions } from '../lib/report-limits.js'
+import { detectSystem } from '../lib/machine.js'
+import { createMachineSampler, findRootPidsByName, readSystemProcesses, sumSharedGroupMiB, sumSubtreeMiB } from '../lib/machine-stats.js'
 import { eventsPageOf, queuedOn, waitsOf } from '../lib/session-events-page.js'
 import { IMAGE_PIECE_BYTES } from '../lib/session-images.js'
 import { PICTURE_SWEEP_MS, sweepPictures } from '../lib/session-pictures.js'
@@ -20,6 +22,7 @@ import { goalAsked, standingGoals } from './goals.mjs'
 import { HARNESSES, recentSessionFolders, reportSources, startedIn } from './report.mjs'
 import { collectFolders, heldSessionRow, insideAnyRoot } from './report-open.mjs'
 import { browserGate, noteSaid, processes, sayer, shownBy, since, terminalAsker } from './say.mjs'
+import { windowsProcesses, WINDOWS_PROCS_TIMEOUT_MS } from './windows-console.mjs'
 
 const HERE = '/__dsh_a2a/user/sessions'
 /** So many questions for pages are worked on at once: on a slow line a long page does not hold up the next. */
@@ -46,11 +49,26 @@ const CLOSED_AGAIN_MS = 30_000
  * @param o.sendTo - explicit opt-in for native client text delivery, independent from `--say`.
  * @param o.skip - names of folders: the home is not told of a window's session that was started in one of them, or below.
  */
-export function reporter({ call, bytes, fails, homeName, machine, home, files, folder, says, shows = false, openRoots, skip = [], sources = reportSources(), sendTo = [] }) {
+export function reporter({ call, bytes, fails, homeName, machine, home, files, folder, says, shows = false, openRoots, skip = [], sources = reportSources(), sendTo = [], detectOs = detectSystem, makeSampler = createMachineSampler }) {
   const log = text => { console.log(`${new Date().toISOString()} ${text}`) }
   let told = new Set(), packs = true, stopping = false, lastStatus
-  let acp, doer, heldRowFn, readDoesFn, questions
+  let acp, doer, heldRowFn, readDoesFn, questions, statsSampler, statsInit, daemonMode = false
   const shutdown = new AbortController()
+  const ensureSampler = async () => {
+    if (statsSampler !== undefined) return statsSampler
+    statsInit ??= Promise.resolve(detectOs()).then(system => {
+      if (stopping) return undefined
+      statsSampler = makeSampler({
+        system,
+        ...(process.platform === 'win32' ? { timeoutMs: WINDOWS_PROCS_TIMEOUT_MS } : {}),
+        includeProcesses: true,
+        readProcesses: ms => readSystemProcesses(system, ms, process.platform === 'win32' ? windowsProcesses : undefined),
+      })
+      if (daemonMode) statsSampler.start()
+      return statsSampler
+    })
+    return await statsInit
+  }
   const windowProcesses = () => { try { return processes() } catch { return new Map() } }
   const readers = new Map(), resolvedReaders = new Map()
   const readerFor = async name => {
@@ -147,6 +165,56 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
       if (HARNESSES[sources[i]].indexed) extra.push(list)
       else rows.push(...list)
     })
+    // Sample machine CPU/memory/processes every 15 minutes (5s timeout, fail-soft).
+    // In daemon mode (`on()`), reporting NEVER waits on OS detection or sampling: read latest() synchronously, omit until ready.
+    let sample
+    if (daemonMode) {
+      if (statsSampler !== undefined) {
+        statsSampler.triggerIfDue()
+        sample = statsSampler.latest()
+      }
+    } else {
+      const sampler = await ensureSampler().catch(() => undefined)
+      if (sampler !== undefined) sample = await sampler.sampleIfDue()
+    }
+    const procMap = sample?.processes ?? new Map()
+    const ownSessionRoots = new Set([
+      ...held.filter(s => s.running && typeof s.pid === 'number' && s.pid > 0).map(s => s.pid),
+      ...rows.filter(r => r.why !== 'exited' && typeof r.pid === 'number' && r.pid > 0).map(r => r.pid),
+    ])
+    const measuredMemory = pid => {
+      if (procMap.size === 0 || typeof pid !== 'number' || pid <= 0) return undefined
+      const mib = sumSubtreeMiB(procMap, pid, ownSessionRoots)
+      return mib === undefined ? undefined : { mib, how: 'measured' }
+    }
+    const heldRowsWithMem = heldRows.map((row, idx) => {
+      const s = held[idx]
+      const mem = s?.running ? measuredMemory(s.pid) : undefined
+      return mem === undefined ? row : { ...row, memory: mem }
+    })
+    /** Attach shared process memory to Codex and Pi Web rows (same group counted once by consumers). */
+    const withSharedMemory = list => {
+      if (procMap.size === 0 || list.length === 0) return list
+      const harness = list[0]?.harness
+      if (harness === 'pi-web') {
+        const srv = resolvedReaders.get('pi-web')?.piServer(files)
+        if (srv === undefined) return list
+        const mib = sumSharedGroupMiB(procMap, [srv.pid, srv.nextPid])
+        if (mib === undefined) return list
+        const memory = { mib, how: 'shared', group: `pi-web:${machine.id}:${home}` }
+        return list.map(row => ({ ...row, memory }))
+      }
+      if (harness === 'codex') {
+        const roots = findRootPidsByName(procMap, 'codex')
+        if (roots.length === 0) return list
+        const mib = sumSharedGroupMiB(procMap, roots)
+        if (mib === undefined) return list
+        const memory = { mib, how: 'shared', group: `codex:${machine.id}:${home}` }
+        return list.map(row => ({ ...row, memory }))
+      }
+      return list
+    }
+    const extraWithMem = extra.map(withSharedMemory)
     /** Whether the owner can speak in its window, or why not. */
     const voice = ({ harness, why, pid }) => {
       if (why === 'exited' || !says) return { mute: why === 'exited' ? why : 'off' }
@@ -157,10 +225,12 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
       return { say: true, ways: HARNESSES[harness].ways, rename: true, ...(process.platform !== 'win32' && (harness === 'claude-code' || harness === 'antigravity') ? { goals: true } : {}) }
     }
     works = new Map(rows.map(row => [row.id, once(row.works)]))
-    const sessions = [...heldRows, ...rows.map(({ pid, ...row }) => {
-      if (row.say === true) return row
-      const asked = questions?.of(row.id) ?? []
-      const built = { ...row, ...(asked.length > 0 ? { waiting: [...asked, ...(row.waiting ?? [])].slice(0, 16) } : {}), ...(sendTo.includes(row.harness) ? { mute: row.why === 'dialog' || row.why === 'exited' ? row.why : row.harness === 'claude-code' ? 'window' : 'off' } : voice({ ...row, pid })) }
+    const sessions = [...heldRowsWithMem, ...rows.map(({ pid, ...row }) => {
+      const mem = row.why === 'exited' ? undefined : measuredMemory(pid)
+      const withMem = mem === undefined ? row : { ...row, memory: mem }
+      if (withMem.say === true) return withMem
+      const asked = questions?.of(withMem.id) ?? []
+      const built = { ...withMem, ...(asked.length > 0 ? { waiting: [...asked, ...(withMem.waiting ?? [])].slice(0, 16) } : {}), ...(sendTo.includes(withMem.harness) ? { mute: withMem.why === 'dialog' || withMem.why === 'exited' ? withMem.why : withMem.harness === 'claude-code' ? 'window' : 'off' } : voice({ ...withMem, pid })) }
       const withGoal = built.harness === 'claude-code' || built.harness === 'antigravity' ? goalOn(built, built.goals === true) : built
       // Recalling or clearing held/expired messages never types into any window, so keep `recall` open even under `no-typing` or without `--say`.
       return withGoal.ways?.recall !== true && (say?.heldQueued(withGoal.id).length ?? 0) > 0
@@ -168,12 +238,13 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
         : withGoal
     })]
     const images = speaking ? { images: true } : {}
+    const statsField = sample?.stats !== undefined ? { stats: sample.stats } : {}
     const payload = acp === undefined
-      ? { machine, home, sessions, ...images, renames: true }
-      : { machine, home, sessions, ...images, renames: true, opens: acp.installed(), folders: collectFolders(openRoots, held, recentSessionFolders(files, skip), { homeDir: files }), closed: closedNow(new Set([...held, ...rows.filter(row => row.why !== 'exited')].map(row => row.id))) }
-    const included = additionalSessions(payload, extra)
+      ? { machine, home, sessions, ...images, renames: true, ...statsField }
+      : { machine, home, sessions, ...images, renames: true, ...statsField, opens: acp.installed(), folders: collectFolders(openRoots, held, recentSessionFolders(files, skip), { homeDir: files }), closed: closedNow(new Set([...held, ...rows.filter(row => row.why !== 'exited')].map(row => row.id))) }
+    const included = additionalSessions(payload, extraWithMem)
     sessions.push(...included)
-    const omitted = extra.reduce((n, list) => n + list.length, 0) - included.length
+    const omitted = extraWithMem.reduce((n, list) => n + list.length, 0) - included.length
     if (omitted) except += '; report full: ' + omitted + ' indexed sessions left out'
     const candidates = new Set(sessions.map(row => row.id))
     for (const id of told) if (!candidates.has(id)) told.delete(id)
@@ -279,6 +350,8 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
     once: report,
     /** Again every so many seconds until it is stopped. It says something when the outcome changes, not every time. */
     async on(every) {
+      daemonMode = true
+      void ensureSampler().catch(() => undefined)
       let line = Promise.resolve(), soon = false, soonTimer, served = false
       const logStatus = now => { if (now !== lastStatus) { log(now); lastStatus = now } }
 
@@ -419,8 +492,8 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
         doer = new harnessMod.SessionsDoer(acp, acpLog, (id, key, answers) => id.startsWith('codex:')
           ? answerCodex(resolvedReaders.get('codex')?.asks(id.slice('codex:'.length)), routes.get(id), key, answers) : questions?.answer(id, key, answers) ?? Promise.resolve({ ok: false, code: 'gone' }), endTurn, renameSession, recallSession)
       }
-      if (says || openOn) {
-        // What it has begun ends with it: the sessions it opened, and a question to the Terminal that still stands open.
+      if (says || openOn || process.platform === 'win32') {
+        // What it has begun ends with it: the sessions it opened, the resident helper, and a question to the Terminal that still stands open.
         let signals = 0, ending
         const onSignal = () => {
           signals += 1
@@ -428,6 +501,7 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
           stopping = true
           if (soonTimer !== undefined) { clearTimeout(soonTimer); soonTimer = undefined }
           shutdown.abort()
+          statsSampler?.dispose()
           questions?.end()
           const finishExit = () => { process.exit(0) }
           ending ??= Promise.resolve(acp?.end()).then(finishExit, finishExit)
