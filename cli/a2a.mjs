@@ -66,7 +66,8 @@ user:     user issue [--name N] [--days D] [--dsh-home DIR] · user import --tok
           · user teams · user state --team ID [--only SECTIONS] [--open-only] [--summary] [--summary-max N] · user watch --team ID [--focus REGEX] [--interval 60] [--max-retries 3] [--json] · user decisions · user decide <card id> (--approve | --option TEXT|o2|2 [--note T] [--file PATH] [--file-ref REF] | --withdraw --reason TEXT [--question-version QV | --confirm-current]) · user withdraw <card id> --reason TEXT [--team ID] [--question-version QV | --confirm-current]
           · user canvas label <name> (<label…> | --clear) · user request --team ID <text…> · user request status --team ID <trigger id> · user request status --team ID --ticket ID <input id> · user sessions [--team T] · user report [--interval SECONDS [--say] [--files] [--send-to LIST] [--open DIR]…] [--skip FOLDER_NAME]… [--name TEXT] [--sources LIST] · user member accept on|off <session id> · user session read <id> [--before N] [--limit N] [--chars N] · user session state <id> · user session prompt <id> (--steer|--queue|--wake) [--request-id R] -- <text…> · user session stop <id> [--request-id R] · user session release arm <id> (--steer|--queue|--wake) --when idle:N|at:ISO [--expires-hours H] [--request-id R] -- <text…> · user session release withdraw <release id> · user session release list [<id>] · user answer --team ID <ticket id> [<text…>] [--option O] [--file PATH] [--file-ref REF] · user ticket priority --team ID <ticket id> [--level priority|normal] [--member SEAT|--clear-member] --reason TEXT [--approval REF] · user ticket stop --team ID <ticket id> --reason TEXT · user ticket release-slot --team ID <ticket id> --operation-id ID --assignment ID --run RUN --pr REF --head SHA --base SHA --tree SHA --verdict PASS|FAIL|MERGED --cleanup --reason TEXT [--approval REF] · user ticket supersede --team ID <old ticket id> --replacement <ticket id> --operation-id ID --run RUN --shared-ref REF --reason TEXT [--approval REF] [--member SEAT] [--level priority|normal] · user ticket unbind-blocked --team ID <ticket id> [--note TEXT] [--approval REF] · user ticket end-stale-assignment --team ID <ticket id> --operation-id ID --run RUN --reason TEXT [--ended-reason stale|superseded] [--force] [--approval REF] · user api <GET|POST> <path> [--data JSON|@file]
           · user report --sources claude-code,antigravity,codex,pi-web --interval 30    (default sources are claude-code,antigravity)
-          · Windows: add --send-to claude-code,codex,pi-web for owner text in selected sessions. Set A2A_CODEX_BIN to the full codex.exe path.
+          · With --interval, select --send-to claude-code,codex,pi-web on Windows or --send-to codex on macOS (queue only).
+          · For Codex set A2A_CODEX_BIN to the absolute path of codex.exe (Windows) or codex (macOS, signed in).
           · user node status [--all] · user node install <tgz> [--from-release] [--restart] [--force-deps] · user node rollback [backup id] [--restart] · user node restart
           · user builder inventory [--all] · list [--all] · plan · request · thread · answer · show · review · withdraw   (the team builders)
           · user window [--all] [--expect <file>] [--json]   (read-only evidence pack for closing the OriginClaim unbound window, #64)
@@ -2193,11 +2194,12 @@ async function stageUserDecisionFiles(base, target, filePaths, fileRefs) {
       usage('usage: a2a user report --sources claude-code,antigravity,codex,pi-web (one comma-separated list; keep claude-code and antigravity with --open)')
     }
     const sendTo = messageSources(flag('--send-to'), sources)
-    if (flagsOf('--send-to').length > 1 || !sendTo || (sendTo.length && (every === undefined || process.platform !== 'win32'))) {
-      usage('usage: a2a user report --interval SECONDS --sources LIST --send-to LIST (Windows, a subset of selected claude-code,codex,pi-web)')
+    const mixed = process.platform === 'darwin' && (has('--say') || has('--files') || openFlags.length > 0)
+    if (flagsOf('--send-to').length > 1 || !sendTo || (sendTo.length && (every === undefined || mixed))) {
+      usage('usage: a2a user report --interval SECONDS --sources LIST --send-to LIST (select reported sources: Windows claude-code,codex,pi-web; macOS codex only, without --say, --files or --open)')
     }
     if (words.length !== 0 || (every !== undefined && !(every >= 10 && every <= 600)) || name?.trim() === '' || ((has('--say') || has('--files') || openFlags.length > 0) && every === undefined) || skip.some(folder => folder.trim() === '' || /[\\/]/.test(folder))) {
-      usage('usage: a2a user report [--interval SECONDS (10..600) [--say] [--files]] [--open DIR]… [--skip FOLDER_NAME]… [--name TEXT] [--sources LIST] [--json]\n       Windows: add --send-to LIST with --interval to enable messages for selected sources')
+      usage('usage: a2a user report [--interval SECONDS (10..600) [--say] [--files]] [--open DIR]… [--skip FOLDER_NAME]… [--name TEXT] [--sources LIST] [--json]\n       With --interval add --send-to LIST on Windows or --send-to codex on macOS')
     }
     let openRoots
     if (openFlags.length > 0) {

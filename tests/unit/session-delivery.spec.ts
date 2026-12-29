@@ -1,7 +1,7 @@
 // @vitest-environment node
-/** The programs' own ways in on Windows. Nothing real is reached: the helper for Windows, Codex, Pi Web's server and every file are made up here. */
+/** Native delivery on Windows and macOS. The platform helpers, Codex, Pi Web's server and every session are made up here. */
 import { spawnSync } from 'node:child_process'
-import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -114,6 +114,68 @@ describe('Codex', () => {
   }
   const HAS = { 'thread/loaded/list': { result: { data: [ID] } } }, said = (text: string): object => ({ type: 'item_completed', turn_id: 't-1', item: { type: 'UserMessage', content: [{ type: 'text', text }] } })
   const queued = (): string[][] => helper.runLocal.mock.calls.map(call => call[1] as string[]).filter(args => args[1] !== '--help')
+
+  it.skipIf(!process.getuid)('on macOS uses the same queue and receipt, only while signed in and without turn control', async () => {
+    on('darwin')
+    const home = dir(), bin = file(join(home, 'codex')), path = file(join(home, '.codex', 'sessions', 'one.jsonl'), row('event_msg', { type: 'task_started', turn_id: 't-1' }))
+    chmodSync(bin, 0o755)
+    vi.stubEnv('A2A_CODEX_BIN', bin)
+    let signedIn = false, state = 'working'
+    const reader = { reportedPath: () => path, log: () => path, sessions: () => [{ state }] }
+    const way = () => wayInto('codex', { state }, { home, reader })
+    const sent: string[][] = []
+    helper.runLocal.mockImplementation(async (exe, args, _ms, _input, env) => {
+      expect(exe).toBe(bin)
+      if (args[1] === '--help') return HELP
+      expect(env.CODEX_HOME).toBe(join(home, '.codex'))
+      if (args[0] === 'login') {
+        expect(args).toEqual(['login', 'status'])
+        return signedIn ? '' : undefined
+      }
+      sent.push(args)
+      return `Queued message ${OTHER} for thread ${ID}.`
+    })
+    expect(await way()).toBeUndefined()
+    signedIn = true
+    const send = (await way())!
+    expect(send.ways).toEqual({ queue: true, steer: 'no-entry', stop: 'no-entry' })
+    expect(send.stop).toBeUndefined()
+    expect(await send('go on', 'steer')).toEqual({ delivered: 'queued', until: 'turn' })
+    expect(sent).toEqual([['queue', '--thread', ID, '--message=go on', '--resume']])
+    state = 'idle'
+    hurry()
+    expect(await send('again')).toEqual({ delivered: 'queued' })
+    signedIn = false
+    expect(await send('stale')).toMatchObject({ why: 'closed', untouched: true })
+    expect(await way()).toBeUndefined()
+    expect(sent).toHaveLength(2)
+    expect(shared.askCodex).not.toHaveBeenCalled()
+  })
+
+  it.skipIf(!process.getuid)('on macOS requires a trusted executable even after its queue help has been checked', async () => {
+    on('darwin')
+    const home = dir(), bin = file(join(home, 'codex')), path = file(join(home, '.codex', 'sessions', 'one.jsonl'))
+    const way = () => wayInto('codex', {}, { home, reader: { reportedPath: () => path, log: () => path } })
+    vi.stubEnv('A2A_CODEX_BIN', bin)
+    chmodSync(bin, 0o644)
+    await expect(way()).rejects.toThrow('no program of Codex')
+    expect(helper.runLocal).not.toHaveBeenCalled()
+    chmodSync(bin, 0o755)
+    helper.runLocal.mockResolvedValue(HELP)
+    const send = (await way())!
+    chmodSync(bin, 0o775)
+    helper.runLocal.mockClear()
+    expect(await send('stale')).toMatchObject({ why: 'closed', untouched: true })
+    await expect(way()).rejects.toThrow('no program of Codex')
+    chmodSync(bin, 0o755)
+    const link = join(dir(), 'codex')
+    symlinkSync(bin, link)
+    for (const bad of [link, 'codex', file(join(home, 'codex.exe'))]) {
+      vi.stubEnv('A2A_CODEX_BIN', bad)
+      await expect(way()).rejects.toThrow('no program of Codex')
+    }
+    expect(helper.runLocal).not.toHaveBeenCalled()
+  })
 
   it('is spoken to by its own program alone, when that one can queue', async () => {
     expect(await session()).toBeTypeOf('function')

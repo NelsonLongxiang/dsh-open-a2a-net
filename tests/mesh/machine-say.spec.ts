@@ -173,7 +173,7 @@ describe('the program itself', () => {
     // Without a way in it says what is asked, and nothing that could be answered.
     const away = await runsAt(desk, '--sources', 'codex', '--interval', '60'); await soon(async () => { expect(await away.b.of(one), away.printed()).toMatchObject({ state: 'working', can: ['read'] }) })
     expect((await away.b.of(one)).waiting).toEqual([{ what: 'Which harbour first? / Which day suits?', since: expect.any(Number) }]); away.program.kill(); rmSync(away.cli, { recursive: true })
-    // Words get into it on Windows alone: the program runs as if it were there. The number of the machine's board comes from PowerShell.
+    // Exercise the Windows client here. The number of the machine's board comes from PowerShell.
     writeFileSync(join(desk.bin, 'powershell.exe'), '#!/bin/sh\necho 4C4C4544\n', { mode: 0o755 })
     const windows = { NODE_OPTIONS: `--import data:text/javascript,${encodeURIComponent('Object.defineProperty(process, "platform", { value: "win32" })')}` }
     const lost = await runsAt({ ...desk, env: windows }, '--sources', 'codex', '--send-to', 'codex', '--interval', '60'); await soon(() => { expect(lost.printed()).toContain('; delivery unavailable: codex (set A2A_CODEX_BIN') })
