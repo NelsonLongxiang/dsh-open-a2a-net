@@ -213,13 +213,13 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
     // Read before the page: what is taken up in between stands in both then, not in neither. At rest nothing waits unless Codex holds a queue on disk.
     const route = routes.get(session)
     let queued = {}
-    if (state !== undefined || (newest && (harness === 'claude-code' || harness === 'antigravity'))) {
+    if (state !== undefined || (newest && (harness === 'claude-code' || harness === 'antigravity' || harness === 'pi-web'))) {
       if (held !== undefined) {
         queued = { queued: queuedOn(acp.waiting(session), asked) }
       } else if (route?.listQueue !== undefined) {
         const qids = await route.listQueue().catch(() => undefined)
         if (qids !== undefined) queued = { queued: queuedOn(say?.queuedIds(session, qids) ?? []) }
-      } else if (harness === 'claude-code' || harness === 'antigravity') {
+      } else if (harness === 'claude-code' || harness === 'antigravity' || harness === 'pi-web') {
         const inLog = waits !== undefined && path !== undefined && (working || why === 'dialog') ? waits(path) ?? [] : []
         const numbered = say?.numbered(session, inLog) ?? inLog
         const heldItems = say?.heldQueued(session) ?? []
@@ -359,7 +359,9 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
           return { ok: true, recalled: false, why: read ? 'read' : 'gone' }
         }
         const route = routes.get(id)
-        if ((id.startsWith('claude-code:') || id.startsWith('antigravity:')) && route?.recall === undefined && (route === undefined || route.console !== undefined)) {
+        const usesHeld = id.startsWith('pi-web:')
+          || ((id.startsWith('claude-code:') || id.startsWith('antigravity:')) && route?.recall === undefined && (route === undefined || route.console !== undefined))
+        if (usesHeld) {
           const heldOut = await say?.recallHeld(id, said, by)
           if (heldOut !== undefined) return heldOut
           const info = say?.lookupQueued(id, said, by)
@@ -367,7 +369,7 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
             return { ok: true, recalled: true, replayed: true }
           }
           if (info === undefined) return { ok: true, recalled: false, why: 'gone' }
-          const read = info.place !== undefined || say?.placeOf(id, said) !== undefined || info.window !== undefined
+          const read = info.place !== undefined || say?.placeOf(id, said) !== undefined || info.window !== undefined || info.native === true
           return { ok: true, recalled: false, why: read ? 'read' : 'gone' }
         }
         if (route?.recall === undefined) {

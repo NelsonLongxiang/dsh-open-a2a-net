@@ -28,7 +28,7 @@ const begun = vi.fn(), since = (path: string, from: number): object[] => readFil
 const wayInto = async (kind: string, more: object, options: object) => {
   const row = { id: `${kind}:${ID}`, harness: kind, state: 'idle', ...more }
   const way = (await nativeRoutes(kind, [row], { skip: [], current: () => true, ...options } as never)).get(row.id)
-  return way && Object.assign((text: string, mode?: string) => way(text, { begun, since, mode } as never), { ways: way.ways as object, stop: way.stop as (() => Promise<object>) | undefined })
+  return way && Object.assign((text: string, mode?: string, ifIdle?: boolean) => way(text, { begun, since, mode, ifIdle } as never), { ways: way.ways as object, stop: way.stop as (() => Promise<object>) | undefined })
 }
 /** Time goes by quickly: what is waited for in vain does not hold up the case. */
 const hurry = (): void => { let now = Date.now(); vi.spyOn(Date, 'now').mockImplementation(() => { now += 700; return now }) }
@@ -286,8 +286,10 @@ describe('Pi Web', () => {
 
   const works = (path: string): object => ({ running: true, state: { sessionId: ID, sessionFile: path, isStreaming: true } })
   it('takes the words at once, or while it works into the turn it is in, or after that', async () => {
-    const calm = await session(); expect(await calm.way!('go on')).toEqual({ delivered: 'steered' }); expect(calm.posted).toEqual([{ type: 'prompt', message: 'go on', streamingBehavior: 'followUp' }]); expect(calm.way!.ways).toEqual({ steer: true, queue: true, stop: true, recall: 'no-entry' })
-    const busy = await session({ state: works }); for (const mode of [undefined, 'queue']) expect(await busy.way!('go on', mode)).toEqual({ delivered: 'queued', until: 'turn' })
+    const calm = await session(); expect(await calm.way!('go on')).toEqual({ delivered: 'steered' }); expect(calm.posted).toEqual([{ type: 'prompt', message: 'go on', streamingBehavior: 'followUp' }]); expect(calm.way!.ways).toEqual({ steer: true, queue: true, stop: true, recall: true })
+    const busy = await session({ state: works })
+    expect(await busy.way!('go on', 'queue', true)).toEqual({ code: 'busy', untouched: true }); expect(busy.posted).toEqual([])
+    for (const mode of [undefined, 'queue']) expect(await busy.way!('go on', mode)).toEqual({ delivered: 'queued', until: 'turn' })
     expect(await busy.way!('go on', 'steer')).toEqual({ delivered: 'queued', until: 'step' }); expect(busy.posted.map(one => (one as { streamingBehavior: string }).streamingBehavior)).toEqual(['followUp', 'followUp', 'steer'])
   })
 
