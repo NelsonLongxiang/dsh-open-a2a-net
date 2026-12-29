@@ -1,8 +1,8 @@
 /** Unit tests for the `goal-open` notice appended beside human messages while a goal keeps running. */
 import { describe, expect, it } from 'vitest'
 import { MessageId, type UserMessage } from '@deepseek-ai/dsh-llm'
-import { GOAL_OPEN_TEXT, goalOpenNotice } from '../../src/goal-open.ts'
-import { isOwnerSpoke, type GoalState } from '../../src/goal-pickup.ts'
+import { GOAL_OPEN_TEXT, goalOpenNotice, goalRestedNotice, goalRestedText } from '../../src/goal-open.ts'
+import { isOwnerSpoke, type GoalState, type RestCause } from '../../src/goal-pickup.ts'
 import { NEUTRAL_SOURCES, sessionSource } from '../../src/node-self.ts'
 
 const msg = (id: string, text: string, source: Record<string, unknown> = { kind: 'user' }): UserMessage =>
@@ -71,5 +71,45 @@ describe('goalOpenNotice', () => {
       { type: 'user/message', data: { source: { kind: 'user' } } },
       { type: 'user/message', data: { source: { kind: 'goal-open' } } },
     ], lookups)).toEqual({ local: true })
+  })
+})
+
+describe('goalRestedNotice', () => {
+  it('appends one single-line frozen goal-open notice beside the resumed goal message for every rest cause', () => {
+    const goalMsg = msg('g-round-1', '<goal_round>', { kind: 'goal' })
+    for (const [cause, minutes, reason] of [
+      ['idle', 30, '只在等'],
+      ['same-error', 15, '同一句报错'],
+      ['same-mark', 15, '断点一直没往前走'],
+      ['rest', 20, '主动歇着等'],
+    ] as ReadonlyArray<[RestCause, number, string]>) {
+      const woke = { goal: 'g-1', minutes, cause }
+      const note = goalRestedNotice([goalMsg], armed, woke)
+      expect(note, cause).toBeDefined()
+      expect(Object.isFrozen(note)).toBe(true)
+      expect(note?.source).toEqual({ kind: 'goal-open' })
+      expect(note?.id).toBe(MessageId('goal-rested-g-round-1'))
+      const text = (note!.content[0] as { text: string }).text
+      expect(text).toBe(goalRestedText(woke))
+      expect(text).not.toContain('\n')
+      expect(text).toContain(`歇了 ${String(minutes)} 分钟`)
+      expect(text).toContain(reason)
+      expect(text).toContain('update_goal')
+      expect(text).toContain('blocked')
+      expect(text).toContain('blocked_reason')
+      expect(text).toContain('a2a_goal_rest')
+      expect(text).toContain('新的断点')
+    }
+  })
+
+  it('omits the notice when not woke, goal mismatched/inactive, no goal message, or goal-open already present', () => {
+    const goalMsg = msg('g-round-1', '<goal_round>', { kind: 'goal' })
+    const woke = { goal: 'g-1', minutes: 15, cause: 'same-mark' as const }
+    expect(goalRestedNotice([goalMsg], armed, undefined)).toBeUndefined()
+    expect(goalRestedNotice([goalMsg], { ...armed, id: 'g-other' }, woke)).toBeUndefined()
+    expect(goalRestedNotice([goalMsg], { ...armed, phase: 'paused' }, woke)).toBeUndefined()
+    expect(goalRestedNotice([msg('u-1', 'hi')], armed, woke)).toBeUndefined()
+    const existing = goalRestedNotice([goalMsg], armed, woke)!
+    expect(goalRestedNotice([goalMsg, existing], armed, woke)).toBeUndefined()
   })
 })

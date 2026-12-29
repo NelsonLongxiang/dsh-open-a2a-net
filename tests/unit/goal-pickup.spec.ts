@@ -1,10 +1,12 @@
 // @vitest-environment node
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
-  AFTER, AFTER_TURN_MS, APART_MS, BUSY_MS, GoalPickup, isOwnerSpoke, PASSES,
+  AFTER, AFTER_TURN_MS, APART_MS, AUTO_INJECTED_SOURCES, argsCheckpoint, assistantCheckpoint, BUSY_MS, checkpointOf,
+  GoalPickup, IDLE_REST, isOwnerSpoke, isTurnInput, PASSES,
   REST_MAX, REST_MIN, RESTART_COOLDOWN_MS, RESTART_MAX_AGE_MS, RESTART_MAX_IN_WINDOW,
-  toolError, type GoalPickupRecord, type GoalState,
+  SAME_MARK_REST, toolError, type GoalPickupRecord, type GoalState,
 } from '../../src/goal-pickup.ts'
+import { NEUTRAL_SOURCES } from '../../src/node-self.ts'
 import { collectIdleUnloadMembers, unloadBlockers } from '../../src/superagent/host/member-idle-unload.ts'
 import { registerGoalRest } from '../../src/tools/goal-rest.ts'
 import { unattended } from '../../src/unattended.ts'
@@ -950,9 +952,111 @@ describe('a goal that rests', () => {
 
   it('is still active in the owner\'s list; one that a failure broke off, or whose time has come, stands there as it did', () => {
     const goal: SessionGoal = { id: 'g-1', rounds: 3, maxRounds: 200, state: 'stopped', why: 'disarmed' }, rests = { times: 0, at: 1, next: 9, why: 'rest' } as const
-    for (const why of ['rest', 'same-error'] as const) expect(goalWithPickup(goal, { ...rests, why })).toStrictEqual({ id: 'g-1', rounds: 3, maxRounds: 200, state: 'active', pickup: { ...rests, why } })
+    for (const why of ['rest', 'same-error', 'same-mark'] as const) expect(goalWithPickup(goal, { ...rests, why })).toStrictEqual({ id: 'g-1', rounds: 3, maxRounds: 200, state: 'active', pickup: { ...rests, why } })
     for (const pickup of [{ times: 1, next: 9 }, { times: 1, at: 1, why: 'restart' }, { times: 1, at: 1, why: 'rest' }] as const) expect(goalWithPickup(goal, pickup)).toStrictEqual({ ...goal, pickup })
     expect(goalWithPickup({ ...goal, why: 'paused' }, rests)).toMatchObject({ state: 'stopped', why: 'paused' }); expect(goalWithPickup(goal, undefined)).toBe(goal)
+  })
+
+  it('ignores plugin/harness auto-injected prompts in isTurnInput without modifying NEUTRAL_SOURCES', () => {
+    expect(NEUTRAL_SOURCES.has('prompt-template-selfcheck')).toBe(false)
+    for (const kind of ['prompt-template-selfcheck', 'prompt-template-schedule', 'prompt-template-lesson', 'prompt-template-event', 'agent-instructions', 'tmux-context', 'repeat-tool-reminder', 'tool-goal', 'plan-mode', 'working-directory']) {
+      expect(AUTO_INJECTED_SOURCES.has(kind), kind).toBe(true)
+      expect(isTurnInput({ kind }), kind).toBe(false)
+    }
+    expect(isTurnInput({ kind: 'user', scheduled: 'prompt-template' })).toBe(false)
+    expect(isTurnInput({ kind: 'user', scheduled: 'prompt-template-selfcheck-hint' })).toBe(false)
+    expect(isTurnInput({ kind: 'user', scheduled: { id: 'cron-1' } })).toBe(false)
+    expect(isTurnInput({ kind: 'goal' })).toBe(false)
+    expect(isTurnInput({ kind: 'goal-open' })).toBe(false)
+    expect(isTurnInput({ kind: 'time-context' })).toBe(false)
+    for (const src of [{ kind: 'user' }, { kind: 'user', speaker: { id: 'o1', via: 'deputy' } }, { kind: 'a2a-relay' }, { kind: 'a2a-owner-proxy' }, { kind: 'agent-message' }, { kind: 'team-message' }, { kind: 'webhook' }]) {
+      expect(isTurnInput(src), JSON.stringify(src)).toBe(true)
+    }
+  })
+
+  it('extracts normalized checkpoints within 24 characters after 断点 or checkpoint (last match wins)', () => {
+    expect(checkpointOf('本轮无变化，断点 r175')).toBe('r175')
+    expect(checkpointOf('当前断点：Rev 263，等待对方确认')).toBe('rev263')
+    expect(checkpointOf('Checkpoint: Revision  12 still pending')).toBe('revision12')
+    expect(checkpointOf('checkpoint R 9')).toBe('r9')
+    expect(checkpointOf('断点从 r174 推进到 r175')).toBe('r175')
+    expect(checkpointOf('旧断点 r170，本轮最终断点 r175')).toBe('r175')
+    expect(checkpointOf(`断点${'·'.repeat(24)}r175`)).toBe('r175')
+    expect(checkpointOf(`断点${'·'.repeat(25)}r175`)).toBeUndefined()
+    expect(checkpointOf('只有版本号 r175 没有关键词')).toBeUndefined()
+    expect(checkpointOf('断点 pr175 或 r175a 不算')).toBeUndefined()
+    expect(assistantCheckpoint([
+      { type: 'thinking', text: '断点 r999' },
+      { type: 'text', text: '断点 r174' },
+      { type: 'text', text: '收尾断点 R 175' },
+    ])).toBe('r175')
+    expect(argsCheckpoint({ conclusion: 'waiting', wake: '等回复，断点 rev 263', ticket: 't-1' })).toBe('rev263')
+  })
+
+  it('rests on three rounds with the same checkpoint (15/30/60m) regardless of actions, preserves count across unmarked rounds, resets on change or input, and stays separate from idle/same-error', async () => {
+    const h = makeHarness(), s = h.add(S)
+    const markRound = (mark?: string, opts: { acted?: boolean; waited?: boolean; input?: boolean; error?: string } = {}): void => {
+      h.startTurn(S)
+      if (opts.acted) h.pickup.acted(S)
+      if (opts.waited) h.pickup.waited(S)
+      if (opts.input) h.pickup.input(S)
+      if (opts.error !== undefined) h.pickup.result(S, opts.error)
+      if (mark !== undefined) h.pickup.marked(S, mark)
+      h.endTurn(S, DONE, false)
+    }
+
+    // Advancing checkpoints never rest.
+    for (const m of ['r175', 'r176', 'r177', 'r178']) markRound(m, { acted: true })
+    expect(s.goal?.activation).toBe('armed')
+
+    // Unmarked rounds in between neither increment nor clear; 3rd matching mark rests 15m -> 30m -> 60m -> 60m.
+    markRound('rev263', { acted: true })
+    markRound(undefined, { acted: true })
+    markRound('rev263', { acted: true })
+    markRound(undefined, { acted: true })
+    expect(s.goal?.activation).toBe('armed')
+    for (const delay of [...SAME_MARK_REST, SAME_MARK_REST[2]!]) {
+      const t = Date.now()
+      markRound('rev263', { acted: true })
+      expect(s.goal?.activation).toBe('disarmed')
+      expect(h.pickup.told(S)).toEqual({ times: 0, at: t, next: t + delay, why: 'same-mark' })
+      await vi.advanceTimersByTimeAsync(delay)
+      expect(s.goal?.activation).toBe('armed')
+      expect(h.pickup.peekWoke(S)).toEqual({ goal: 'g-1', minutes: delay / MIN, cause: 'same-mark' })
+      h.pickup.consumeWoke(S)
+      expect(h.pickup.peekWoke(S)).toBeUndefined()
+    }
+
+    // Changing to a new mark and returning to the old mark starts over from 1.
+    markRound('rev264', { acted: true })
+    markRound('rev263', { acted: true })
+    markRound('rev263', { acted: true })
+    expect(s.goal?.activation).toBe('armed')
+
+    // Input resets the mark streak.
+    markRound('rev263', { acted: true, input: true })
+    markRound('rev263', { acted: true })
+    markRound('rev263', { acted: true })
+    expect(s.goal?.activation).toBe('armed')
+    markRound('rev263', { acted: true })
+    expect(h.pickup.told(S)?.why).toBe('same-mark')
+    await vi.advanceTimersByTimeAsync(SAME_MARK_REST[0]!)
+    h.pickup.consumeWoke(S)
+
+    // Separate from `same`: idle waiting fires on round 2 (30m, why:'rest') before same-mark on round 3.
+    markRound('r300', { waited: true })
+    const tIdle = Date.now()
+    markRound('r300', { waited: true })
+    expect(h.pickup.told(S)).toEqual({ times: 0, at: tIdle, next: tIdle + IDLE_REST[0]!, why: 'rest' })
+    await vi.advanceTimersByTimeAsync(IDLE_REST[0]!)
+    expect(h.pickup.peekWoke(S)).toEqual({ goal: 'g-1', minutes: IDLE_REST[0]! / MIN, cause: 'idle' })
+    h.pickup.consumeWoke(S)
+
+    // Changing tool errors do not clear same-mark.
+    markRound('r400', { error: 'err-a' })
+    markRound('r400', { error: 'err-b' })
+    markRound('r400', { error: 'err-c' })
+    expect(h.pickup.told(S)?.why).toBe('same-mark')
   })
 
   it('is what a2a_goal_rest asks for: from 5 to 60 minutes, for the session that calls it', async () => {
