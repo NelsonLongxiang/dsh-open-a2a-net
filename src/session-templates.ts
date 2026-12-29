@@ -29,7 +29,8 @@ const SECRETS: readonly (readonly [looks: RegExp, instead: string])[] = [
   // Digits alone behind these words are a count.
   [/((?:\b(?:bearer|basic)\s|(?:token|cookie|令牌)["']?\s*(?:[:=：]|是|为))\s*["']?)(?=[!-~]*\d)(?=[!-~]*[a-z])[\w!@#%^&*+/=.~-]{8,}/gi, `$1${HIDDEN}`],
 ]
-const hide = (text: string): string => SECRETS.reduce((shown, [looks, instead]) => shown.replace(looks, instead), text)
+export const hideSecrets = (text: string): string => SECRETS.reduce((shown, [looks, instead]) => shown.replace(looks, instead), text)
+const hide = hideSecrets
 
 /**
  * The templates of one session, out of what the plugin hands its own panel (every session's), in its order.
