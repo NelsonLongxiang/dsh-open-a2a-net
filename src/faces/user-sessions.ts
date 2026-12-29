@@ -529,7 +529,7 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
   /** The answer to that request: of a seat that is not loaded it says why. */
   const withWhy = (answer: { readonly ok: boolean; readonly code?: unknown }, asleep: NotWoken | undefined): object => answer.code === 'not-live' ? { ...answer, ...asleep } : answer
   const auditRefused = (res: ServerResponse): void => sendJson(res, 503, { ok: false, code: 'audit', error: '审计记录写不进去，未执行操作。' })
-  const asks = new MachineAsks()
+  const asks = new MachineAsks(undefined, message => d.warn?.(message))
   const sessionImages = new SessionImages(), imageLines = new Map<string, Promise<unknown>>()
   const sayFlights = new SayFlights()
   let schedulesStoredAt = -Infinity
