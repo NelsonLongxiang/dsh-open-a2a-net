@@ -31,7 +31,7 @@ interface SlimSessionRow {
 
 let stateSessions: SlimSessionRow[] = []
 let stateInFlight: { team: string; peer: string; startedAt: number }[] = []
-let stateTasks: { taskId: string; team: string; peer: string; startedAt: number; status: string }[] = []
+let stateTasks: { taskId: string; team: string; peer: string; startedAt: number; status: string; direction?: 'outbound' | 'inbound' }[] = []
 let stateActivity: { ts: number; dir: 'in' | 'out'; team: string; peer: string; ok: boolean }[] = []
 let stateVersion: string | undefined
 let stateHasCanvas = false
@@ -315,6 +315,60 @@ describe('A2aControl (activity feed)', () => {
     expect(dialog.style.left).toBe('200px')
     box(12); page.rerender(<A2aControl wide={false} t={t} useSessions={useSessionsStub} useWorkspaces={neverHook} openSession={openSession} />)
     expect(screen.getByRole('dialog').style.left).toBe('12px')
+  })
+
+  it('cancels unsettled outbound tasks and displays removed / steered / unreachable / already-terminal / unknown outcomes on the row', async () => {
+    stateTasks = [
+      { taskId: 'task-rem', team: 'team-rem', peer: 'local', startedAt: Date.now() - 10_000, status: 'pending', direction: 'outbound' },
+      { taskId: 'task-str', team: 'team-str', peer: 'http://198.51.100.2:41243', startedAt: Date.now() - 20_000, status: 'pending', direction: 'outbound' },
+      { taskId: 'task-unr', team: 'team-unr', peer: 'http://198.51.100.3:41243', startedAt: Date.now() - 30_000, status: 'pending', direction: 'outbound' },
+      { taskId: 'task-trm', team: 'team-trm', peer: 'http://198.51.100.4:41243', startedAt: Date.now() - 35_000, status: 'pending', direction: 'outbound' },
+      { taskId: 'task-unk', team: 'team-unk', peer: 'http://198.51.100.5:41243', startedAt: Date.now() - 40_000, status: 'pending', direction: 'outbound' },
+      { taskId: 'task-inb', team: 'team-inb', peer: 'local', startedAt: Date.now() - 5_000, status: 'pending', direction: 'inbound' },
+    ]
+    const cancelCalls: string[] = []
+    fetchMock.mockImplementation((input: string, init?: RequestInit) => {
+      if (input === '/__dsh_a2a/tasks/cancel' && init?.method === 'POST') {
+        const body = JSON.parse(String(init.body)) as { task_id: string }
+        cancelCalls.push(body.task_id)
+        stateTasks = stateTasks.filter(row => row.taskId !== body.task_id)
+        if (body.task_id === 'task-rem') return jsonResponse({ outcome: 'cleared', removed: true, steered: false })
+        if (body.task_id === 'task-str') return jsonResponse({ outcome: 'cleared', removed: false, steered: true })
+        if (body.task_id === 'task-trm') return jsonResponse({ outcome: 'already-terminal', removed: false, steered: false })
+        if (body.task_id === 'task-unk') return jsonResponse({ outcome: 'unknown', removed: false, steered: false })
+        return jsonResponse({ outcome: 'cleared', removed: false, steered: false, unreachable: true })
+      }
+      return jsonResponse({
+        nodes: true,
+        sessions: stateSessions,
+        activity: stateActivity,
+        inFlight: stateInFlight,
+        tasks: stateTasks,
+      })
+    })
+
+    mountControl()
+    openPopover()
+    expect(await screen.findByText('team-rem')).toBeTruthy()
+    // Inbound task row has no Cancel button
+    expect(screen.queryByRole('button', { name: 'Cancel team-inb' })).toBeNull()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel team-rem' }))
+    expect(await screen.findByText('Removed before read')).toBeTruthy()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel team-str' }))
+    expect(await screen.findByText('Already running; stop sent')).toBeTruthy()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel team-unr' }))
+    expect(await screen.findByText('Peer unreachable')).toBeTruthy()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel team-trm' }))
+    expect(await screen.findByText('Already settled')).toBeTruthy()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel team-unk' }))
+    await waitFor(() => expect(screen.getAllByText('Already settled')).toHaveLength(2))
+
+    expect(cancelCalls).toEqual(['task-rem', 'task-str', 'task-unr', 'task-trm', 'task-unk'])
   })
 
   // 0.6.10: the click-to-reach receive face (0.6.7 BroadcastChannel, 0.6.8

@@ -5611,20 +5611,25 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
           const reason = typeof fields.reason === 'string' ? fields.reason : undefined
           const row=taskLedger.find(taskId)
           const result=taskLedger.cancel(taskId,reason)
-          let removed=false,steered=false
+          let removed=false,steered=false,unreachable=false
           try { if(row && result.outcome==='cleared') {
             const notice=cancelNoticeText(taskId,reason)
             if(row.peer==='local'||row.direction==='inbound') {
               const notification=await cancelQueuedTask(taskId,notice,session,row)
               removed=notification.removed;steered=notification.steered
+              if(!removed&&!steered)unreachable=true
             } else {
               const card=await cachedCardFetch(row.peer)
               const supportsQueuedCancel=(card?.capabilities as {queuedTaskCancellation?:boolean})?.queuedTaskCancellation===true
-              const result=await client.routeDirect(row.peer,row.team,notice,undefined,undefined,supportsQueuedCancel?(row.sender?.kind==='session'?row.sender.id:row.auth?.caller??session):session,true,undefined,undefined,undefined,supportsQueuedCancel?taskId:undefined)
-              if(!result.ok)throw Error('remote queued cancellation was not confirmed')
+              const caller = supportsQueuedCancel ? (row.sender?.face ?? (row.sender?.kind === 'session' ? row.sender.id : row.auth?.caller ?? session)) : session
+              const remote=await client.routeDirect(row.peer,row.team,notice,undefined,undefined,caller,true,undefined,undefined,undefined,supportsQueuedCancel?taskId:undefined)
+              if(!remote.ok)throw Error('remote queued cancellation was not confirmed')
+              removed=remote.removed===true
+              steered=supportsQueuedCancel?remote.steered===true:true
+              if(!removed&&!steered)unreachable=true
             }
-          }} catch(error) {logger.warn('a2a: cancellation committed; stop notice was best-effort: %s',String(error))}
-          const payload = JSON.stringify({ ...result, steered, removed })
+          }} catch(error) {unreachable=true;logger.warn('a2a: cancellation committed; stop notice was best-effort: %s',String(error))}
+          const payload = JSON.stringify({ ...result, steered, removed, ...(unreachable?{unreachable:true}:{}) })
           res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
           res.end(payload)
           })().catch(()=>{if(!res.headersSent){res.writeHead(503,{'Content-Type':'application/json'});res.end(JSON.stringify({ok:false,code:'cancel-failed',error:'queued task cancellation could not be committed',next:hostControlRouteRefusalNext('cancel-failed')}))}else if(!res.writableEnded)res.end()})

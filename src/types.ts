@@ -142,6 +142,9 @@ export interface A2aRouteOk {
   readonly settlementRefused?: true
   /** #125 P2b: peer explicitly verified and persisted the cross-host handoff chain. */
   readonly handoffAccepted?: true
+  /** Returned by peer queued-task cancellation (`cancel_task_id`): removed before read vs stop-steered while running. */
+  readonly removed?: boolean
+  readonly steered?: boolean
   readonly [RECEIPT_CONFIRMED]?: true
 }
 

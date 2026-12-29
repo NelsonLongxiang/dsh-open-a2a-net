@@ -130,6 +130,8 @@ type WireRoute = {
   readonly receiverBookkeeping?:unknown
   readonly routed?: unknown
   readonly delivered?: unknown
+  readonly removed?: unknown
+  readonly steered?: unknown
   readonly delivered_to?: unknown
   reply_final?: unknown
   readonly consumed?: unknown
@@ -515,6 +517,8 @@ export class A2aClient {
         ...(bridge !== undefined ? { bridge } : {}),
         ...(raw.receipt === 'none' || raw.receipt === 'routed' || raw.receipt === 'mailbox' ? { receipt: raw.receipt } : {}),
         ...(raw.handoff_accepted === true ? { handoffAccepted: true as const } : {}),
+        ...(typeof raw.removed === 'boolean' ? { removed: raw.removed } : {}),
+        ...(typeof raw.steered === 'boolean' ? { steered: raw.steered } : {}),
         ...(settlementRefused ? { settlementRefused: true as const } : {}),
         ...relayed,
       }

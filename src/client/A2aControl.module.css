@@ -269,3 +269,21 @@
   font-size: 11px;
   color: var(--dsw-alias-label-tertiary);
 }
+
+.cancelBtn {
+  flex: none;
+  padding: 1px 6px;
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.cancelNote {
+  flex: none;
+  font-size: 11px;
+  color: var(--dsw-alias-label-tertiary);
+  white-space: nowrap;
+}
+
+.cancelledRow {
+  opacity: 0.72;
+}
