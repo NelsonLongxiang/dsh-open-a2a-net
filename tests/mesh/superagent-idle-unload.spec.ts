@@ -19,8 +19,8 @@ vi.mock('../../src/superagent/host/ygl-home.ts', async importOriginal => {
 /** What each unload answered the sweep that asked for it. */
 const released = vi.hoisted(() => [] as unknown[])
 /** What asks V8 to collect: here it is only counted, and frees what the case says. */
-const collect = vi.hoisted(() => ({ times: 0, frees: () => {} }))
-vi.mock('../../src/wake-guard.ts', async importOriginal => ({ ...await importOriginal<typeof import('../../src/wake-guard.ts')>(), collectGarbage: () => { collect.times += 1; collect.frees() } }))
+const collect = vi.hoisted(() => ({ times: 0, frees: () => {}, result: undefined as undefined | { ok: true; beforeBytes: number; afterBytes: number; durationMs: number } | { ok: false; beforeBytes: number; durationMs: number; error: string } }))
+vi.mock('../../src/wake-guard.ts', async importOriginal => ({ ...await importOriginal<typeof import('../../src/wake-guard.ts')>(), collectGarbage: () => { collect.times += 1; collect.frees(); return collect.result } }))
 /** Whose last turns were kept when it was put to sleep: the events they were read from. */
 const kept = vi.hoisted(() => [] as unknown[])
 vi.mock('../../src/session-transcript.ts', async importOriginal => {
@@ -297,7 +297,7 @@ async function mount(extra: Partial<Config> = {}, opts: MountOptions = {}) {
 
 const wait = async (ms: number): Promise<void> => { await new Promise(resolve => setTimeout(resolve, ms)) }
 
-beforeEach(() => { released.length = 0; Object.assign(sweeps, { stopped: false, fails: false }); settle.ms = 50; Object.assign(collect, { times: 0, frees: () => {} }); vi.stubGlobal('WebSocket', function throwOnSocket() { throw new Error('no socket') }) })
+beforeEach(() => { released.length = 0; Object.assign(sweeps, { stopped: false, fails: false }); settle.ms = 50; Object.assign(collect, { times: 0, frees: () => {}, result: undefined }); vi.stubGlobal('WebSocket', function throwOnSocket() { throw new Error('no socket') }) })
 afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs() })
 /** From here on nothing is unloaded, and no sweep asks for a wake: what happens is what the session's load itself does. */
 const noMoreSweeps = (): void => { sweeps.stopped = true }
@@ -709,6 +709,103 @@ describe('a member the host unloaded for being idle (#1488)', () => {
       m.idle(m.X)
       await m.gone(m.X)
       await vi.waitFor(() => { expect(collect.times).toBe(1) }, { timeout: 5_000 })
+    } finally { await m.dispose() }
+  }, 30_000)
+
+  it('logs gc before/after/ms numbers (without session ids) to a2a/plugin.log, and warns on gc failure', async () => {
+    const m = await mount({}, { pair: true, logBytes: 15 * MiB })
+    try {
+      let heapUsed = 500 * MiB
+      m.ctx.provide('a2aWakeMemoryReader' as never, (() => ({ rss: 900 * MiB, heapUsed, heapSizeLimit: 4_288 * MiB })) as never)
+      collect.frees = () => { heapUsed = 220 * MiB }
+      collect.result = { ok: true, beforeBytes: 500 * MiB, afterBytes: 220 * MiB, durationMs: 14 }
+      m.idle(m.M)
+      await m.gone(m.M)
+      await vi.waitFor(() => { expect(collect.times).toBe(1) }, { timeout: 5_000 })
+      const logPath = join(m.home, 'a2a', 'plugin.log')
+      const lines1 = readFileSync(logPath, 'utf8').split('\n').filter(line => line.includes('heap gc'))
+      expect(lines1).toEqual([expect.stringMatching(/a2a: heap gc before=500\.0MiB after=220\.0MiB ms=14/)])
+      expect(lines1[0]).not.toContain(M_ID)
+      expect(lines1[0]).not.toContain('member')
+
+      collect.frees = () => {}
+      collect.result = { ok: false, beforeBytes: 220 * MiB, durationMs: 3, error: 'expose-gc denied' }
+      m.idle(m.X)
+      await m.gone(m.X)
+      await vi.waitFor(() => { expect(collect.times).toBe(2) }, { timeout: 5_000 })
+      const lines2 = readFileSync(logPath, 'utf8').split('\n').filter(line => line.includes('heap gc failed'))
+      expect(lines2).toEqual([expect.stringContaining('expose-gc denied')])
+    } finally { await m.dispose() }
+  }, 30_000)
+
+  it('reading GET /user/session/reset on an asleep session uses fresh sessionProjectionCache, falls back on stale cache, and drops cold-read caches immediately', async () => {
+    const m = await mount({}, { pair: true, logBytes: 15 * MiB })
+    try {
+      const memo = new Map<string, unknown>(), read = new Map<string, unknown>()
+      let cachedAsOfSeq = 9
+      const observeSession = vi.fn(async (id: string) => {
+        memo.set(id, { raw: 'from-observe' })
+        read.set(id, { refs: 0 })
+        return {
+          projections: { values: { goal: undefined, modelSelection: undefined, inbox: undefined, permissions: undefined, plan: undefined } },
+          events: [],
+          [Symbol.dispose]: () => {},
+        }
+      })
+      Object.assign(m.ctx.get('sessionPersistence' as never) as object, {
+        coldLogMemo: memo,
+        stat: async (id: string) => ({ header: { id }, eventCount: 10 }),
+      })
+      m.ctx.provide('sessionQuery' as never, { _observations: { cache: read }, observeSession } as never)
+      m.ctx.provide('sessionProjectionCache' as never, {
+        cachedSnapshot: () => ({ asOfSeq: cachedAsOfSeq, values: { goal: undefined, modelSelection: undefined, inbox: undefined, permissions: undefined, plan: undefined } }),
+      } as never)
+      const dryRun = vi.fn(async (id: string) => {
+        // Simulate an external reset plugin populating DSH cold-read caches during dry-run.
+        memo.set(id, { raw: true })
+        read.set(id, { refs: 0 })
+        return { canReset: true, totalTurns: 5, messages: 10, k: 4 }
+      })
+      m.ctx.provide('sessionReset' as never, {
+        version: '0.14.1',
+        sessionResetDryRun: dryRun,
+        sessionResetRecoveryStatus: () => ({ operations: [], issues: [] }),
+        sessionResetExecute: async () => ({ forkId: 'session-backup' }),
+        sessionResetResume: async () => ({}),
+      } as never)
+
+      m.idle(m.X)
+      await m.gone(m.X)
+
+      // 1) Fresh projection cache (asOfSeq === eventCount - 1) -> hits cache, skips observeSession, runs dryRun, evicts cold caches via afterLook
+      const freshRes = await m.read(`/__dsh_a2a/user/session/reset?id=${X_ID}`) as { can?: boolean; turns?: number }
+      expect(freshRes.can).toBe(true)
+      expect(freshRes.turns).toBe(5)
+      expect(dryRun).toHaveBeenCalledTimes(1)
+      expect(observeSession).not.toHaveBeenCalled()
+      expect(memo.has(X_ID)).toBe(false)
+      expect(read.has(X_ID)).toBe(false)
+
+      // 2) Stale projection cache (asOfSeq < eventCount - 1) -> falls back to observeSession, still evicts cold caches in finally/afterLook
+      cachedAsOfSeq = 8
+      const staleRes = await m.read(`/__dsh_a2a/user/session/reset?id=${X_ID}`) as { can?: boolean; turns?: number }
+      expect(staleRes.can).toBe(true)
+      expect(observeSession).toHaveBeenCalledTimes(1)
+      expect(memo.has(X_ID)).toBe(false)
+      expect(read.has(X_ID)).toBe(false)
+    } finally { await m.dispose() }
+  }, 30_000)
+
+  it('armAsyncNudge does not leak permanent Cordis effects on the plugin fiber', async () => {
+    const m = await mount({ asyncNudgeDelayMs: 25 } as Partial<Config>, { pair: true })
+    try {
+      m.X.status = 'running'
+      const sent1 = await m.tool('a2a_route', m.Y, { team: 'dsh/a7777777', message: 'busy-target-nudge-1', async: true })
+      const sent2 = await m.tool('a2a_route', m.Y, { team: 'dsh/a7777777', message: 'busy-target-nudge-2', async: true })
+      expect([sent1.ok, sent2.ok]).toEqual([true, true])
+      await wait(80)
+      const perTaskNudgeEffects = m.ctx.fiber.getEffects().filter(e => e.label.startsWith('a2a: async nudge '))
+      expect(perTaskNudgeEffects).toEqual([])
     } finally { await m.dispose() }
   }, 30_000)
 

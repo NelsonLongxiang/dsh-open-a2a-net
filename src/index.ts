@@ -214,6 +214,7 @@ import { OwnerAsks, type Asking } from './owner-asks.ts'
 import { thisMachine, type Machine } from './machine.ts'
 import { MemberAcceptBook, MEMBER_ACCEPT_REFUSAL } from './member-accept.ts'
 import { readSessionLogTailBounded, TranscriptCache } from './session-log-page.ts'
+import { dshEventsPage } from './session-events-page.ts'
 import { projectRecentTranscriptEvents, projectTranscriptEvents } from './session-transcript.ts'
 import { scopeRefusal } from './superagent/host/owner-delegate-scope.ts'
 import { BODY_LEVELS_MAX, controlRefusalNext, hostControlRouteRefusalNext, type ControlRefusalCode } from './control-refusal.ts'
@@ -1685,8 +1686,16 @@ export function apply(ctx: Context, bootConfig: Config): void {
     if (gone.bytes < heapUsed * share) return 0
     // One that ended just now the host still holds, for what it does then: it counts on.
     if (Date.now() - gone.endedAt > IDLE_UNLOAD_SETTLE_MS / 2) gone.bytes = 0
-    collectGarbage()
-    return heapUsed - readWakeMemorySample().heapUsed
+    const started = Date.now()
+    const result = collectGarbage() as ReturnType<typeof collectGarbage> | undefined
+    const after = readWakeMemorySample().heapUsed
+    const ms = result?.durationMs ?? (Date.now() - started)
+    if (result?.ok === false) {
+      logger.warn(`a2a: heap gc failed (before=${(heapUsed / 1_048_576).toFixed(1)}MiB, ms=${String(ms)}): ${result.error}`)
+      return 0
+    }
+    logger.info(`a2a: heap gc before=${(heapUsed / 1_048_576).toFixed(1)}MiB after=${(after / 1_048_576).toFixed(1)}MiB ms=${String(ms)}`)
+    return heapUsed - after
   }
   ctx.effect(() => () => { wakeCoordinator.dispose() }, 'a2a: wake coordinator')
   ctx.effect(() => {
@@ -2760,10 +2769,32 @@ export function apply(ctx: Context, bootConfig: Config): void {
     moving: id => wakeCoordinator.hasInFlight(id),
     mayNotLoad: id => { const admission = wakeCoordinator.check(id); return admission.allow ? undefined : refusedWake(admission.reason, admission.detail) },
     activity: async id => await (ctx.waterfall.bind(ctx) as unknown as (name: 'workspace/session-activity', of: { readonly sessionId: string }, last: () => Promise<readonly Activity[]>) => Promise<readonly Activity[]>)('workspace/session-activity', { sessionId: id }, async () => []),
-    projections: async id => {
+    projections: async (id, opts) => {
+      const liveAgent = ctx.get('agents')?.get(SessionId(id))
+      if (liveAgent === undefined && opts?.allowCache === true) {
+        // Reading an asleep session for look() must not load its entire log into the host's heap when the persisted projection cache is fresh to the log tail.
+        const persistence = ctx.get('sessionPersistence') as { stat?(sessionId: SessionId): Promise<{ readonly header: unknown; readonly eventCount?: number } | undefined> } | undefined
+        const projCache = ctx.get('sessionProjectionCache' as never) as { cachedSnapshot?(header: unknown): { readonly asOfSeq?: number; readonly values?: Readonly<Record<string, unknown>> } | undefined } | undefined
+        if (typeof persistence?.stat === 'function' && typeof projCache?.cachedSnapshot === 'function') {
+          const snap = await persistence.stat(SessionId(id))
+          const cached = snap === undefined ? undefined : projCache.cachedSnapshot(snap.header)
+          if (cached !== undefined && cached.values !== undefined && typeof snap?.eventCount === 'number' && snap.eventCount > 0 && cached.asOfSeq === snap.eventCount - 1) {
+            const { goal, modelSelection, inbox, permissions, plan } = cached.values
+            const logPath = sessionLogOnDisk(id)?.path
+            try {
+              const tail = logPath === undefined ? undefined : dshEventsPage(logPath, { limit: 100, chars: 1 }).events
+              return { goal, modelSelection, inbox, permissions, plan, stopped: stoppedByHand(tail === undefined ? undefined : { events: tail }, resets?.restsSince(id)) }
+            } catch { /* fall through to observeSession if the tail cannot be read directly */ }
+          }
+        }
+      }
       const read = await (ctx.get('sessionQuery') as unknown as { observeSession(id: string): Promise<{ readonly projections: { readonly values: Readonly<Record<string, unknown>> } } & SessionEventSource & Disposable> }).observeSession(id)
-      try { const { goal, modelSelection, inbox, permissions, plan } = read.projections.values; return { goal, modelSelection, inbox, permissions, plan, stopped: stoppedByHand(read, resets?.restsSince(id)) } } finally { read[Symbol.dispose]() }
+      try { const { goal, modelSelection, inbox, permissions, plan } = read.projections.values; return { goal, modelSelection, inbox, permissions, plan, stopped: stoppedByHand(read, resets?.restsSince(id)) } } finally {
+        read[Symbol.dispose]()
+        if (liveAgent === undefined) went()
+      }
     },
+    afterLook: id => { if (!liveRoots.has(id) && !wakeCoordinator.hasInFlight(id)) went() },
     goals: () => ctx.get('goals' as never) as ResetGoals | undefined,
     hasModel: async choice => await (ctx.get('llm') as unknown as { resolveCallConfig(choice: unknown): Promise<unknown> }).resolveCallConfig(choice),
     may: permission => (ctx.get('permissionPresets' as never) as unknown as { readonly names: readonly string[] } | undefined)?.names.includes(permission) === true,
@@ -2838,6 +2869,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
       // Disposal unmounts the runtime node; the persisted intent stays for
       // the remount above (leave is the only intent remover).
       sessionNodes.delete(String(agent.id))
+      nudgeBudget.delete(String(agent.id))
       went(String(agent.id))
     })
     for (const agent of liveRootAgents(ctx.get('agents'))) {
@@ -4362,6 +4394,8 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
    * visible for /a2a/query follow-ups.
    */
   const nudgeBudget = new Map<string, number>()
+  const asyncNudgeTimers = new Set<ReturnType<typeof setTimeout>>()
+  ctx.effect(() => () => { for (const timer of asyncNudgeTimers) clearTimeout(timer); asyncNudgeTimers.clear() }, 'a2a: async nudges')
   const nudgeRef = (taskId: string): string => createHash('sha256').update(taskId, 'utf8').digest('hex').slice(0, 16)
   const escalateQueuePrompt = (agent: Agent, team: string, taskId: string): void => {
     // Queue-mode prompt seam (the session controller owns prompt admission); #183: it stamps kind:'user', so nudgeRef stands in for the caller's task id.
@@ -4401,34 +4435,42 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
         nudgeBudget.delete(key)
         return
       }
+      const current = ctx.get('agents')?.get(SessionId(key))
+      if (current === undefined) {
+        nudgeBudget.delete(key)
+        return
+      }
       // One that is just being unloaded, or emptied, takes nothing.
-      if (!idleReminders.nudgeAllowed(key) || away(key)) { armAsyncNudge(agent,team,taskId,Math.max(delayMs,120_000)); return }
-      if (agent.status !== 'idle') {
+      if (!idleReminders.nudgeAllowed(key) || away(key)) { armAsyncNudge(current,team,taskId,Math.max(delayMs,120_000)); return }
+      if (current.status !== 'idle') {
         // Busy on its own turn (or wedged): spend the bounded re-arm, then
         // climb to the queue-mode seam. Re-resolve on the steer path below
         // only — a busy target needs the queue, not another steer.
         const spent = nudgeBudget.get(key) ?? 0
         if (spent < 1) {
           nudgeBudget.set(key, spent + 1)
-          armAsyncNudge(agent, team, taskId, delayMs)
+          armAsyncNudge(current, team, taskId, delayMs)
           return
         }
         nudgeBudget.delete(key)
-        escalateQueuePrompt(agent, team, taskId)
+        escalateQueuePrompt(current, team, taskId)
         return
       }
       nudgeBudget.delete(key)
       // Re-resolve rather than reusing the delivered agent: it may be gone
       // since, or archived, and takes nothing more then. Such a session is not
       // nudged: its row stays owed, and the reminders see to it.
-      const fresh = resolveAgentForTeam(team) ?? reminderAgents().find(live => live.id === agent.id)
+      const fresh = resolveAgentForTeam(team) ?? reminderAgents().find(live => String(live.id) === key)
       if (fresh === undefined) return
       logger.info(`a2a: async nudge re-waking ${team} (task ${taskId}, ref ${nudgeRef(taskId)}, delivered but not consumed)`)
       idleReminders.noteNudge(String(fresh.id))
       steerRelay(fresh, `[A2A nudge] (ref ${nudgeRef(taskId)}) an earlier A2A delivery reached this session while it could not start a turn — please consume the inbox backlog now.`)
     }
-    const timer = setTimeout(() => { unattended(logger, `a2a: the async nudge for ${taskId}`, nudge) }, delayMs)
-    ctx.effect(() => () => clearTimeout(timer), `a2a: async nudge ${taskId}`)
+    const timer = setTimeout(() => {
+      asyncNudgeTimers.delete(timer)
+      unattended(logger, `a2a: the async nudge for ${taskId}`, nudge)
+    }, delayMs)
+    asyncNudgeTimers.add(timer)
   }
 
   /**

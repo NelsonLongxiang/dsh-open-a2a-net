@@ -70,12 +70,19 @@ export function estimateWakeHeapExpansionBytes(logSizeBytes: number | undefined)
   return Math.round(logSizeBytes * WAKE_LOG_EXPANSION_FACTOR)
 }
 
+/** Outcome of a forced V8 garbage collection pass. */
+export type GarbageCollectionResult =
+  | { readonly ok: true; readonly beforeBytes: number; readonly afterBytes: number; readonly durationMs: number }
+  | { readonly ok: false; readonly beforeBytes: number; readonly durationMs: number; readonly error: string }
+
 /**
  * Has V8 give back at once what nobody holds any more: a host with little to do would keep it until it needs much. Everything
  * stands still while V8 goes over what stays, up to half a second for each GiB of it. (The inspector's own request for this is
  * no way: it collects later, not at all once its session is closed, and closing that from its answer hangs the process.)
  */
-export function collectGarbage(): void {
+export function collectGarbage(): GarbageCollectionResult {
+  const beforeBytes = process.memoryUsage().heapUsed
+  const started = Date.now()
   try {
     // A host started with `--expose-gc` has it.
     let gc = (globalThis as { gc?: () => void }).gc
@@ -84,8 +91,14 @@ export function collectGarbage(): void {
       setFlagsFromString('--expose-gc')
       try { gc = runInNewContext('gc') as () => void } finally { setFlagsFromString('--no-expose-gc') }
     }
+    if (typeof gc !== 'function') {
+      return { ok: false, beforeBytes, durationMs: Date.now() - started, error: 'gc is unavailable' }
+    }
     gc()
-  } catch { /* V8 collects when it needs the room. */ }
+    return { ok: true, beforeBytes, afterBytes: process.memoryUsage().heapUsed, durationMs: Date.now() - started }
+  } catch (error) {
+    return { ok: false, beforeBytes, durationMs: Date.now() - started, error: error instanceof Error ? error.message : String(error) }
+  }
 }
 
 export type WakeBlockReason = 'excluded' | 'memory-budget' | 'heap-budget' | 'heap-expansion'

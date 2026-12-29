@@ -291,6 +291,15 @@ function scopeTagOf(ctx: unknown): { readonly symbol: symbol; readonly key: obje
  * @returns a read that takes a session's context, whose scope shows how this host tags one. It gives undefined up to
  *   DSH 0.2.2, and as long as it was never given a session's context.
  */
+function toolProbeRegistry(onSource: (source: ToolSource) => void): object {
+  return {
+    register: () => () => {},
+    include: (source: ToolSource) => { onSource(source); return () => {} },
+    get: () => undefined,
+    getAll: () => [],
+  }
+}
+
 export function toolSourceOf(ctx: { extend(meta: object): unknown }, logger: { warn(format: string, ...args: unknown[]): void }): (session?: unknown) => ToolSource | undefined {
   let handed: ToolSource | undefined, asked = false
   return session => {
@@ -299,7 +308,9 @@ export function toolSourceOf(ctx: { extend(meta: object): unknown }, logger: { w
     asked = true
     try {
       const own = ctx.extend({ [tag.symbol]: {} }) as { readonly tools: { setRoot?(registry: object): unknown } }
-      own.tools.setRoot?.({ register: () => () => {}, include: (source: ToolSource) => { handed = source; return () => {} }, get: () => undefined, getAll: () => [] })
+      const dispose = own.tools.setRoot?.(toolProbeRegistry(source => { handed = source }))
+      // Drop the probe effect right away: setRoot runs on the first session's stack, so Cordis's outer-stack Error would otherwise retain that session forever.
+      if (typeof dispose === 'function') dispose()
     } catch (error) { logger.warn('superagent: the host did not say which tools a session in code mode has: %s', String(error)) }
     return handed
   }

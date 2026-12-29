@@ -319,3 +319,15 @@ it('leaves the record of one under way alone when it looks, also when it began t
   for (const go of held) go(); await Promise.all([asks, reads]); expect(b.last.get(ID)).toBe(record); expect(record).toMatchObject({ shut: true, missing: [{ what: 'model' }, { what: 'permission' }] })
   empty(); await b.resets.over(ID); expect(b.last.get(ID)).toMatchObject({ step: 'done', missing: [] })
 })
+
+it('calls afterLook after reading an asleep session on both success and failure so cold caches can be dropped', async () => {
+  const afterLook = vi.fn()
+  const okBench = bench({ loaded: false, deps: { afterLook } })
+  expect((await okBench.resets.look(ID)).can).toBe(true)
+  expect(afterLook).toHaveBeenCalledWith(ID)
+
+  afterLook.mockClear()
+  const failBench = bench({ loaded: false, deps: { afterLook }, plugin: { sessionResetDryRun: async () => { throw new Error('dry-run failed') } } })
+  expect((await failBench.resets.look(ID)).can).toBe(false)
+  expect(afterLook).toHaveBeenCalledWith(ID)
+})
