@@ -44,6 +44,7 @@ export interface A2aTaskRow {
   readonly peer: string
   readonly startedAt: number
   readonly status: string
+  readonly direction?: 'outbound' | 'inbound'
   /** C-ruling: false rows are conversational noise (delivered, no formal receipt, past the stale hour). */
   readonly settleable?: boolean
 }
@@ -82,6 +83,28 @@ async function fetchState(): Promise<A2aState | undefined> {
     tasks: Array.isArray(body.tasks) ? body.tasks : [],
     ...(typeof body.tasksStaleCount === 'number' ? { tasksStaleCount: body.tasksStaleCount } : {}),
     ...(typeof body.version === 'string' ? { version: body.version } : {}),
+  }
+}
+
+/** Cancel one unsettled outbound A2A task on this host; returns the host verdict or undefined on transport/HTTP error. */
+interface TaskCancelReply {
+  readonly outcome?: string
+  readonly removed?: boolean
+  readonly steered?: boolean
+  readonly unreachable?: boolean
+}
+
+async function cancelTask(taskId: string): Promise<TaskCancelReply | undefined> {
+  try {
+    const response = await fetch('/__dsh_a2a/tasks/cancel', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ task_id: taskId }),
+    })
+    if (!response.ok) return undefined
+    return await response.json() as TaskCancelReply
+  } catch {
+    return undefined
   }
 }
 
@@ -139,6 +162,8 @@ export function A2aControl({ wide, t, openSession }: A2aControlProps) {
   const [open, setOpen] = useState(false)
   const [state, setState] = useState<A2aState>({ sessions: [], activity: [], inFlight: [], tasks: [] })
   const [seen, setSeen] = useState(0)
+  const [cancelling, setCancelling] = useState<Readonly<Record<string, true>>>({})
+  const [cancelNotes, setCancelNotes] = useState<Readonly<Record<string, { readonly task: A2aTaskRow; readonly note: string }>>>({})
   const wrap = useRef<HTMLDivElement>(null)
   // The popover anchors to the trigger's viewport rect: the sidebar column
   // clips its descendants (the collapse slide), so an in-column absolute
@@ -158,7 +183,31 @@ export function A2aControl({ wide, t, openSession }: A2aControlProps) {
   // The unread badge counts inbound activity newer than what the open panel showed last. The host keeps the last 20 lines, so
   // their number says nothing.
   const newest = Math.max(0, ...state.activity.map(entry => entry.ts))
-  useEffect(() => { if (open) setSeen(newest) }, [open, newest])
+  useEffect(() => { if (open) setSeen(newest); else setCancelNotes({}) }, [open, newest])
+  const handleCancelTask = useCallback((task: A2aTaskRow): void => {
+    setCancelling(prev => ({ ...prev, [task.taskId]: true }))
+    void cancelTask(task.taskId).then(async reply => {
+      const note = reply === undefined
+        ? t('a2a.taskCancelledUnreachable')
+        : reply.outcome === 'already-terminal' || reply.outcome === 'unknown'
+          ? t('a2a.taskCancelledSettled')
+          : reply.removed === true
+            ? t('a2a.taskCancelledRemoved')
+            : reply.steered === true
+              ? t('a2a.taskCancelledSteered')
+              : t('a2a.taskCancelledUnreachable')
+      setCancelNotes(prev => ({ ...prev, [task.taskId]: { task, note } }))
+      const next = await fetchState()
+      if (next !== undefined) setState(next)
+    }).finally(() => {
+      setCancelling(prev => {
+        if (!(task.taskId in prev)) return prev
+        const rest = { ...prev }
+        delete rest[task.taskId]
+        return rest
+      })
+    })
+  }, [t])
   const unread = open ? 0 : state.activity.filter(entry => entry.dir === 'in' && entry.ts > seen).length
   const toggleOpen = (): void => {
     if (open) { setOpen(false); return }
@@ -258,16 +307,44 @@ export function A2aControl({ wide, t, openSession }: A2aControlProps) {
                 // count line, never a row-per-noise listing.
                 const settleableTasks = tasks.filter(task => task.settleable !== false)
                 const staleCount = state.tasksStaleCount ?? (tasks.length - settleableTasks.length)
-                if (settleableTasks.length === 0 && staleCount === 0) return null
+                const recentCancelled = Object.values(cancelNotes).filter(entry => !settleableTasks.some(task => task.taskId === entry.task.taskId))
+                if (settleableTasks.length === 0 && recentCancelled.length === 0 && staleCount === 0) return null
                 return (
                   <>
-                    {settleableTasks.length > 0 && (
+                    {(settleableTasks.length > 0 || recentCancelled.length > 0) && (
                       <>
                         <div className={css.sectionTitle}>{t('a2a.tasks')}</div>
                         <div className={css.inFlightList} aria-label={t('a2a.tasks')}>
-                          {settleableTasks.map((task) => (
-                            <div key={task.taskId} className={css.inFlightRow} title={t('a2a.tasksNote')}>
+                          {settleableTasks.map((task) => {
+                            const busy = cancelling[task.taskId] === true
+                            const outcome = cancelNotes[task.taskId]?.note
+                            const canCancel = task.direction !== 'inbound' && outcome === undefined
+                            return (
+                              <div key={task.taskId} className={css.inFlightRow} title={t('a2a.tasksNote')}>
+                                <FeedRow dir="out" team={task.team} peer={task.peer} ts={task.startedAt} openSession={openSession} t={t} />
+                                {outcome !== undefined
+                                  ? <span className={css.cancelNote}>{outcome}</span>
+                                  : canCancel
+                                    ? (
+                                      <Button
+                                        variant="ghost"
+                                        size="sm"
+                                        className={css.cancelBtn}
+                                        disabled={busy}
+                                        aria-label={`${t('a2a.taskCancel')} ${task.team}`}
+                                        onClick={() => { handleCancelTask(task) }}
+                                      >
+                                        {busy ? t('a2a.taskCancelling') : t('a2a.taskCancel')}
+                                      </Button>
+                                    )
+                                    : null}
+                              </div>
+                            )
+                          })}
+                          {recentCancelled.map(({ task, note }) => (
+                            <div key={task.taskId} className={clsx(css.inFlightRow, css.cancelledRow)}>
                               <FeedRow dir="out" team={task.team} peer={task.peer} ts={task.startedAt} openSession={openSession} t={t} />
+                              <span className={css.cancelNote}>{note}</span>
                             </div>
                           ))}
                         </div>

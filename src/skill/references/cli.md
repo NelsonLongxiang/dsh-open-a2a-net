@@ -143,6 +143,8 @@ Canvas rows in `a2a-net teams` carry an owner-qualified id, `<zone>/canvas/<name
 
 `a2a-net tasks --task <id>` narrows `pending`, `dead`, and `archived` to the single retained task id across all three ledger tiers (never truncated by the 20-row plain cap; cannot combine with `--readiness`). With `--json`, it returns `{ taskId, pending, dead, archived, ... }` plus the host's `settlement` / `forward` / `conservation` blocks unchanged; without `--json`, it prints `[tasks] no retained ledger row for task <id>` when no retained tier holds that id. Useful alongside `a2a-net inbox --task <id>` for single-task `#57` cross-host reconciliation on both the home and target hosts.
 
+`a2a-net task cancel <task_id> [--reason TEXT] [--json]` calls `POST /__dsh_a2a/tasks/cancel` on `--home` to cancel an unsettled outbound A2A task and prints whether it was removed before the target read it (`removed: true`), already running with a stop notice sent (`steered: true`), unreachable at the peer (`unreachable: true`), or already settled / not found.
+
 ## Files (#91 file channel)
 
 Files do not go through session messages: use the file channel below, never JPFILE-PART/base64 chunks in `route`. Any JPFILE-PART message is refused with `-32008` / `file-channel-required` and `advice.reason: use-file-channel` carrying the send commands; nothing is delivered.

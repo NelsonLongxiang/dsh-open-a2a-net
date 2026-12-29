@@ -11,6 +11,12 @@ export type A2aNetKey =
   | 'a2a.tasks'
   | 'a2a.tasksNote'
   | 'a2a.tasksStale'
+  | 'a2a.taskCancel'
+  | 'a2a.taskCancelling'
+  | 'a2a.taskCancelledRemoved'
+  | 'a2a.taskCancelledSteered'
+  | 'a2a.taskCancelledUnreachable'
+  | 'a2a.taskCancelledSettled'
   | 'a2a.jump'
   | 'a2a.stageTitle'
   | 'a2a.stageWorkbench'
@@ -258,6 +264,12 @@ export const zh: Record<A2aNetKey, string> = {
   'a2a.tasks': '欠回执的异步任务',
   'a2a.tasksNote': '异步欠账分三段：未决（等回执）→ 死信（超期自动标注，目标恢复后仍可补回执结算）→ 归档（结算留痕不蒸发）',
   'a2a.tasksStale': '对话式已送达未答（非欠账，24h 自动死信）',
+  'a2a.taskCancel': '撤回',
+  'a2a.taskCancelling': '撤回中…',
+  'a2a.taskCancelledRemoved': '对方还没读，拿掉了',
+  'a2a.taskCancelledSteered': '对方已经在做，叫它停了',
+  'a2a.taskCancelledUnreachable': '对方那台联系不上',
+  'a2a.taskCancelledSettled': '这条已经了结了',
   'a2a.jump': '点击跳转到该会话',
   'a2a.stageTitle': 'A2A 工作台（目录 · 台账 · 活动 · 规划）',
   'a2a.stageWorkbench': '打开工作台',
@@ -391,6 +403,12 @@ export const en: Record<A2aNetKey, string> = {
   'a2a.tasks': 'Owed receipts',
   'a2a.tasksNote': 'Async debts in three tiers: pending (awaiting receipt) → dead-lettered (auto-flagged past the stale TTL; a revived target can still settle late) → archived (settled records kept for audit)',
   'a2a.tasksStale': 'Delivered conversationally, no formal receipt (not debt; auto-dead-letters at the TTL)',
+  'a2a.taskCancel': 'Cancel',
+  'a2a.taskCancelling': 'Cancelling…',
+  'a2a.taskCancelledRemoved': 'Removed before read',
+  'a2a.taskCancelledSteered': 'Already running; stop sent',
+  'a2a.taskCancelledUnreachable': 'Peer unreachable',
+  'a2a.taskCancelledSettled': 'Already settled',
   'a2a.jump': 'Click to open this session',
   'a2a.stageTitle': 'A2A workbench (directory · ledger · activity · plan)',
   'a2a.stageWorkbench': 'Open workbench',

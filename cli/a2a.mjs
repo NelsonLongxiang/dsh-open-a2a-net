@@ -55,7 +55,7 @@ const USAGE = `a2a-net CLI — aligned with the plugin's model tools ('a2a tools
 usage: a2a <command> [args] [--home URL] [--key <apiKey>] [--json]
 
 户口制:   init <name> [--harness ID] [--uuid 16hex] [--force] · publish [--harness ID] [--owes] [--declare progressReceipts,directedSeats,reworkReturns,teamRoster] · inbox [--new|--wait|--hook] · thread <context_id> · receipt <task_id> <result…> · receipt-read <task_id> <context_id> <from> · admission <caller> [--local] · revoke
-对齐面:   whoami [--standby [DIR[,DIR…]] [--warn-minutes N] [--require-standby] [--check-team TEAM]] · teams [query] · route <team> (<msg…> [--sync] [--context ID] [--task ID] | --check) · status · tasks [--readiness | --task ID] · probe · tell-host <msg…> [--task ID]
+对齐面:   whoami [--standby [DIR[,DIR…]] [--warn-minutes N] [--require-standby] [--check-team TEAM]] · teams [query] · route <team> (<msg…> [--sync] [--context ID] [--task ID] | --check) · status · tasks [--readiness | --task ID] · task cancel <task_id> [--reason TEXT] · probe · tell-host <msg…> [--task ID]
 CLI 专有: skills [name] [--json] [--root DIR] · tools (this alignment table) · doctor [--peer URL] · help · version (also --version)
 等属主:   waiting "<what>" [--by YYYY-MM-DD] · waiting · waiting --done [N] [--harness ID]   (what this session waits for its owner to decide; user report tells the owner's list)
 独立节点: serve [--config node.json] [--host 127.0.0.1|0.0.0.0] [--port N] [--home DIR]   (the network layer without a DSH instance)
@@ -3226,6 +3226,32 @@ async function main() {
     if (has('--json')) { console.log(JSON.stringify(s.peers ?? [], null, 2)); return }
     if ((s.peers ?? []).length === 0) console.log('(no tracked peers)')
     for (const p of s.peers ?? []) console.log(`${String(p.url).padEnd(36)} score=${String(p.score).padEnd(9)} link=${String(p.link ?? 'stranger').padEnd(8)} verified=${p.verified === true ? '✓' : '✗'}`)
+    return
+  }
+  if (cmd === 'task') {
+    const pos = positionals(), sub = pos[0], taskId = pos[1]
+    if (sub !== 'cancel' || taskId === undefined || pos.length !== 2 || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$/.test(taskId)) {
+      usage('usage: a2a task cancel <task_id> [--reason TEXT] [--json]')
+    }
+    const reason = flag('--reason')
+    const { status, out } = await askHome('/__dsh_a2a/tasks/cancel', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ task_id: taskId, ...(reason !== undefined && reason !== '' ? { reason } : {}) }),
+    })
+    if (status === 401 || status === 403) die(keyHint(status))
+    if (status !== 200) die(`[task cancel] ${home()} answered ${String(status)}${out?.error ? `: ${String(out.error)}` : ''}${nextLine('task cancel', out)}`)
+    if (has('--json')) { console.log(JSON.stringify(out, null, 2)); return }
+    const detail = out.outcome === 'unknown'
+      ? '没找到这条任务 (not found)'
+      : out.outcome === 'already-terminal'
+        ? '这条已经了结了 (already settled)'
+        : out.removed === true
+          ? '对方还没读，拿掉了 (removed before read)'
+          : out.steered === true
+            ? '对方已经在做，叫它停了 (already running; stop notice sent)'
+            : '对方那台联系不上 (peer unreachable; cancelled locally)'
+    console.log(`[task cancel] ${taskId}: ${detail}`)
     return
   }
   if (cmd === 'tasks') {
