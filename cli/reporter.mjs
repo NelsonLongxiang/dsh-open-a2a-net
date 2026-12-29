@@ -1,7 +1,7 @@
 /**
  * What `a2a-net user report` tells the home host of the sessions this machine's other harnesses run, for the owner's list there. With
  * `--interval` it goes on, and does what the owner asks of those sessions from the host: it reads a page of one, (`--say`) types the
- * owner's words into its window and hands their answer to a question Claude Code asks there (`asked.mjs`), (`--send-to`) types them into Claude Code's window or hands them to the native client on Windows, and to Codex
+ * owner's words into its window and hands their answer to a question Claude Code asks there (`asked.mjs`), (`--send-to`) types them into Claude Code's window or hands them to the native client on Windows or macOS, and to Codex
  * their answer to what it asks (`asked-codex.mjs`), (`--files`) gives a file of a session (`files.mjs`), or (`--open`) opens and controls held ACP
  * sessions inside allowed folders. This program asks the host each time; the machine opens no port.
  */
@@ -112,7 +112,7 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
             const { nativeRoutes } = await import('./session-delivery.mjs')
             const found = await nativeRoutes(harness, rows, { home: files, reader, skip, typing, current: id => !stopping && routes.has(id) })
             for (const [id, send] of found) next.set(id, send)
-          } catch { except += '; delivery unavailable: ' + harness + (harness === 'codex' ? ' (set A2A_CODEX_BIN to the full path of a codex.exe that has "queue")' : '') }
+          } catch { except += '; delivery unavailable: ' + harness + (harness === 'codex' ? ' (set A2A_CODEX_BIN to the absolute path of a Codex executable supporting "queue")' : '') }
         }
         // Without a way in, what Codex asks can only be answered where it runs.
         return rows.map(row => {

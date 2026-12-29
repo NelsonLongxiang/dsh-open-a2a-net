@@ -31,10 +31,16 @@ const sources = ['claude-code', 'codex', 'pi-web'] as const
 it('keeps native delivery opt-in, including when reporting all four sources', () => {
   const all = reportSources('claude-code,antigravity,codex,pi-web')
   expect(messageSources(undefined, all)).toEqual([])
-  expect(messageSources('codex,pi-web', reportSources())).toBeUndefined()
-  expect(messageSources('codex,unknown', all)).toBeUndefined()
-  expect(messageSources('antigravity', all)).toBeUndefined()
-  expect(messageSources(sources.join(','), all)).toEqual([...sources])
+  expect(messageSources('codex,pi-web', reportSources(), 'win32')).toBeUndefined()
+  expect(messageSources('codex,unknown', all, 'win32')).toBeUndefined()
+  expect(messageSources('antigravity', all, 'win32')).toBeUndefined()
+  expect(messageSources(sources.join(','), all, 'win32')).toEqual([...sources])
+  expect(messageSources('codex', all, 'darwin')).toEqual(['codex'])
+  expect(messageSources('codex', reportSources(), 'darwin')).toBeUndefined()
+  for (const other of ['claude-code', 'pi-web', 'codex,pi-web', 'codex,claude-code']) {
+    expect(messageSources(other, all, 'darwin')).toBeUndefined()
+  }
+  expect(messageSources('codex', all, 'linux')).toBeUndefined()
   expect(HARNESSES['claude-code'].untilQueued).toBe('step')
   expect(HARNESSES.antigravity.untilQueued).toBe('turn')
   expect(HARNESSES['pi-web'].untilQueued).toBe('turn')

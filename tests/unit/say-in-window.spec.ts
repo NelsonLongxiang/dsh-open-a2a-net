@@ -511,6 +511,23 @@ describe('a console window of Windows', () => {
 })
 
 describe('a browser that is not known yet', () => {
+  it('asks for Codex explicitly on a Mac, even for a browser already allowed in windows', async () => {
+    const d = await at({ press: '允许' })
+    const gate = d.browserGate(join(d.home, 'cli'), vi.fn(), false, ['codex'])
+    const first = gate(MINE)
+    expect(first).toMatchObject({ code: 'browser-asks', confirm: expect.stringMatching(/^[A-HJ-NP-Z]{4}$/) })
+    await press(d)
+    expect(d.boxes()[0]!.text).toContain('仅限 Codex')
+    expect(d.boxes()[0]!.text).toContain(`短码 ${first!.confirm}`)
+    expect(d.boxes()[0]!.text).not.toContain('开新会话')
+    expect(gate(MINE)).toBeUndefined()
+    expect(JSON.parse(readFileSync(d.file('browsers.json'), 'utf8'))[MINE.mark].destinations).toEqual(['codex'])
+    d.set({ press: '不允许' })
+    expect(await d.say('still private')).toMatchObject({ code: 'browser-asks' })
+    await press(d, 2)
+    expect(d.typed()).toEqual([])
+  })
+
   const press = async (d: Awaited<ReturnType<typeof at>>, n = 1): Promise<void> => { await vi.waitFor(() => { expect(d.notes().filter(note => note.outcome !== undefined)).toHaveLength(n) }, 5_000) }
   it('is let in once, by a press at this machine on 允许 in a box that names it and shows the letters its page shows', async () => {
     const d = await at({ press: '允许' }), first = await d.say('hello', { browser: OTHER }) as { confirm: string }

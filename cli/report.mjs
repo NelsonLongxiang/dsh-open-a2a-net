@@ -211,7 +211,6 @@ export function antigravitySessions(home, skip = []) {
 /** Indexed source factory: keeps each reader's verified path map private to one reporter instance. */
 const indexed = (kind, more = {}) => ({
   indexed: true,
-  canSendTo: true,
   ...more,
   async open() {
     const { indexedReader } = await import('../lib/reported-chats.js')
@@ -221,10 +220,10 @@ const indexed = (kind, more = {}) => ({
 
 /** Unified registry of reportable harnesses: discovery, shell id, native delivery opt-in, queue timing (`until`), and what can be done in a window with the turn it is in (`ways`). */
 export const HARNESSES = {
-  'claude-code': { byDefault: true, canSendTo: true, untilQueued: 'step', ways: { steer: true, stop: true }, sessions: claudeCodeSessions, log: claudeCodeLog, tells: claudeCodeTells, shell: 'CLAUDE_CODE_SESSION_ID' },
+  'claude-code': { byDefault: true, sendTo: ['win32'], untilQueued: 'step', ways: { steer: true, stop: true }, sessions: claudeCodeSessions, log: claudeCodeLog, tells: claudeCodeTells, shell: 'CLAUDE_CODE_SESSION_ID' },
   antigravity: { byDefault: true, untilQueued: 'turn', ways: { steer: true, queue: true, stop: true }, sessions: antigravitySessions, log: antigravityLog, tells: antigravityTells, shell: 'ANTIGRAVITY_CONVERSATION_ID' },
-  codex: indexed('codex'),
-  'pi-web': indexed('pi-web', { untilQueued: 'turn' }),
+  codex: indexed('codex', { sendTo: ['win32', 'darwin'] }),
+  'pi-web': indexed('pi-web', { sendTo: ['win32'], untilQueued: 'turn' }),
 }
 
 /** Validate `--sources`: default sources keep existing windows first when approaching the host's report limit. */
@@ -236,10 +235,13 @@ export function reportSources(value) {
   return names.filter(name => wanted.includes(name))
 }
 
+/** The CLI and the reporter must agree on which programs take native messages here. */
+export const canSendTo = (name, platform = process.platform) => HARNESSES[name]?.sendTo?.includes(platform) === true
+
 /** Validate `--send-to`: explicit opt-in for native text delivery on a subset of the selected sources. */
-export function messageSources(value, sources) {
+export function messageSources(value, sources, platform = process.platform) {
   if (value === undefined) return []
   const wanted = reportSources(value)
-  if (!wanted?.length || !wanted.every(name => sources?.includes(name) && HARNESSES[name].canSendTo === true)) return undefined
+  if (!wanted?.length || !wanted.every(name => sources?.includes(name) && canSendTo(name, platform))) return undefined
   return wanted
 }

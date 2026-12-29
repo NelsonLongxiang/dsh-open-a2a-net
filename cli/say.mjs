@@ -271,13 +271,16 @@ export function browserGate(folder, log, opens = false, destinations = []) {
     // Leave room for the warning in the dialog and reject line breaks and direction overrides.
     if (typeof mark !== 'string' || !/^[0-9a-f]{64}$/.test(mark) || typeof name !== 'string' || !name.trim() || [...name].length > 80 || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(name)) return { code: 'browser' }
     const entry = browsers()[mark] ?? {}
-    if (entry.allowed === true && (!opens || entry.opens === true) &&
-        needed.every(dest => Array.isArray(entry.destinations) && entry.destinations.includes(dest))) return undefined
+    // A native-only grant must not turn into permission to type when a later reporter starts with --say.
+    const covers = needed.length > 0
+      ? needed.every(dest => Array.isArray(entry.destinations) && entry.destinations.includes(dest))
+      : entry.destinations === undefined || (Array.isArray(entry.destinations) && entry.destinations.includes('window'))
+    if (entry.allowed === true && (!opens || entry.opens === true) && covers) return undefined
     if (entry.allowed === false && Date.now() - entry.at < REFUSED_MS) return { code: 'browser-refused' }
     const letters = [...createHash('sha256').update(mark).digest().subarray(0, 4)].map(byte => 'ABCDEFGHJKLMNPQRSTUVWXYZ'[byte % 24]).join('')
     asked ??= (platform() === 'win32'
       ? import('./windows-session.mjs').then(({ confirmBrowser }) => confirmBrowser(name, letters, opens, BOX_S, needed))
-      : box(name, letters, opens)).then(pressed => {
+      : box(name, letters, opens, needed.includes('codex'))).then(pressed => {
       if (pressed === undefined) return
       const rec = { name, allowed: pressed, ...(pressed && opens ? { opens: true } : {}), ...(pressed && needed.length ? { destinations: needed } : {}), at: Date.now() }
       writeFileSync(`${BROWSERS}.tmp`, `${JSON.stringify({ ...browsers(), [mark]: rec }, null, 2)}\n`, { mode: 0o600 }); renameSync(`${BROWSERS}.tmp`, BROWSERS)
@@ -288,7 +291,7 @@ export function browserGate(folder, log, opens = false, destinations = []) {
 }
 
 /**
- * Who sends the owner's words here: into a held ACP session via `acp.say()`, directly to a Windows client (`--send-to`),
+ * Who sends the owner's words here: into a held ACP session via `acp.say()`, directly to a native client (`--send-to`),
  * or typed into a terminal/tmux window (`--say`).
  * @param home - the home folder of the harnesses.
  * @param folder - where this client keeps what is its own: `browsers.json`, `said.jsonl`, and `pictures/`.
@@ -585,12 +588,14 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
 }
 
 /** The box on this machine's screen that lets a browser in: true, false, or undefined when nobody pressed anything. Enter presses none of its buttons: somebody may be typing when it comes up. */
-const box = (name, letters, opens = false) => ran('osascript', ['-l', 'JavaScript', '-e', `
-function run([name, letters, opens]) {
+const box = (name, letters, opens = false, codex = false) => ran('osascript', ['-l', 'JavaScript', '-e', `
+function run([name, letters, opens, codex]) {
   const me = Application.currentApplication(); me.includeStandardAdditions = true; me.activate()
-  const lead = opens === '1'
-    ? '「' + name + '」要往这台电脑的会话里送话、答里面的选择题，会当成你本人打的字；也能在这台电脑上开新会话、替你答应会话要做的事。'
-    : '「' + name + '」要往这台电脑的会话窗口里送话、答里面的选择题，会当成你本人打的字。'
+  const lead = codex === '1'
+    ? '浏览器「' + name + '」请求以你的身份向这台 Mac 的 Codex 会话发送消息。仅限 Codex，消息会进入会话队列。'
+    : opens === '1'
+      ? '「' + name + '」要往这台电脑的会话里送话、答里面的选择题，会当成你本人打的字；也能在这台电脑上开新会话、替你答应会话要做的事。'
+      : '「' + name + '」要往这台电脑的会话窗口里送话、答里面的选择题，会当成你本人打的字。'
   const { buttonReturned, gaveUp } = me.displayDialog(lead + '\\n\\n短码 ' + letters + '\\n\\n和你眼前网页上的短码一样，才点「允许」，以后这个浏览器不再问。公司里几个人共用的浏览器，请点「不允许」。', { withTitle: 'A2A-NET', buttons: ['不允许', '允许'], withIcon: 'caution', givingUpAfter: ${String(BOX_S)} })
   return gaveUp ? '' : buttonReturned
-}`, name, letters, opens ? '1' : '0'], (BOX_S + 30) * 1000).then(out => out.trim() === '' ? undefined : out.trim() === '允许')
+}`, name, letters, opens ? '1' : '0', codex ? '1' : '0'], (BOX_S + 30) * 1000).then(out => out.trim() === '' ? undefined : out.trim() === '允许')
