@@ -1,5 +1,5 @@
 /**
- * Native delivery to existing sessions. Codex uses its queue on Windows and macOS. Windows also has the shared Codex server,
+ * Native delivery to existing sessions. Codex uses its queue and shared server on Windows and macOS. Windows also has
  * Claude Code's console or inbox, and Pi Web's loopback API.
  * Only the local scanner supplies targets; the host can name a reported id, never a path, process, executable, URL, or argument.
  */
@@ -148,7 +148,7 @@ async function inServer(home, reader, file, works) {
 /** A turn that was stopped leaves Codex's line of waiting words alone, also what comes in after it, until it is told to go on. It says no when nothing waits or a turn has begun. */
 const goOn = async (home, file, id) => (await askCodex(file, codexEnv(home), 'thread/queue/start', { threadId: id }, 2_500))?.result !== undefined
 
-async function toCodex(home, reader, file, row, id, text, valid, helpers, controls) {
+async function toCodex(home, reader, file, row, id, text, valid, helpers) {
   if (await codexBinary() !== file || !await codexReady(file, home) || !valid()) return closed
   const path = reader.log(home, id)
   if (!path) return closed
@@ -156,7 +156,7 @@ async function toCodex(home, reader, file, row, id, text, valid, helpers, contro
   if (!now || waiting(now) || !valid()) return closed
   const isRead = ms => until(() => helpers.since(path, from).some(row => { const { role, text: said } = codexSays(row); return role === 'user' && said === text }), ms)
   helpers.begun(from, row)
-  const turn = controls && helpers.mode === 'steer' ? codexTurn(path) : undefined
+  const turn = helpers.mode === 'steer' ? codexTurn(path) : undefined
   if (turn !== undefined) {
     const told = await askCodex(file, codexEnv(home), 'turn/steer', { threadId: id, expectedTurnId: turn.id, input: [{ type: 'text', text, text_elements: [] }] }, 4_000)
     // What it answers something is being written meanwhile; what runs a command reads it at once.
@@ -169,12 +169,12 @@ async function toCodex(home, reader, file, row, id, text, valid, helpers, contro
   if (!receipt || !UUID.test(receipt[1]) || receipt[2] !== id) return unknown
   if (works) return { delivered: 'queued', until: 'turn' }
   // At rest it takes up its line within ten seconds, unless no window or app of Codex has it open.
-  if (controls) await goOn(home, file, id)
+  await goOn(home, file, id)
   return await isRead(1_500) ? { delivered: 'steered' } : { delivered: 'queued' }
 }
 
 async function stopCodex(home, reader, file, id, valid) {
-  if (!valid()) return gone
+  if (await codexBinary() !== file || !await codexReady(file, home) || !valid()) return gone
   const path = reader.log(home, id)
   if (!path) return gone
   const turn = codexTurn(path)
@@ -296,8 +296,7 @@ export async function nativeRoutes(kind, rows, { home, reader, skip, typing = ()
   if (kind === 'codex' && !file) throw new Error('no program of Codex to hand words to')
   if (file && !await codexReady(file, home)) return routes
   const windows = kind === 'claude-code' && typing() ? await windowsOf(home, rows) : undefined
-  const controls = kind === 'codex' && process.platform === 'win32'
-  const there = controls ? await inServer(home, reader, file, rows.some(row => row.state === 'working')).catch(() => new Set()) : undefined
+  const there = kind === 'codex' ? await inServer(home, reader, file, rows.some(row => row.state === 'working')).catch(() => new Set()) : undefined
   for (const row of rows) {
     const id = row.id.slice(kind.length + 1)
     if (windows?.has(row.id)) { routes.set(row.id, { console: windows.get(row.id), ways: HARNESSES[kind].ways }); continue }
@@ -310,11 +309,11 @@ export async function nativeRoutes(kind, rows, { home, reader, skip, typing = ()
         const target = inbox(home, row)
         if (target) routes.set(row.id, Object.assign((text, helpers) => toClaude(home, reader, skip, row, target, text, helpers, valid), { ways: { steer: true, stop: 'no-entry' } }))
       } else if (kind === 'codex') {
-        const can = controls ? there.has(id) || 'no-server' : 'no-entry'
-        const send = (text, helpers) => toCodex(home, reader, file, row, id, text, valid, helpers, controls)
+        const can = there.has(id) || 'no-server'
+        const send = (text, helpers) => toCodex(home, reader, file, row, id, text, valid, helpers)
         routes.set(row.id, Object.assign(send, {
           ways: { steer: can, queue: true, stop: can },
-          ...(controls ? { stop: () => stopCodex(home, reader, file, id, valid) } : {}),
+          stop: () => stopCodex(home, reader, file, id, valid),
         }))
       } else if (kind === 'pi-web') {
         routes.set(row.id, Object.assign((text, helpers) => toPi(home, reader, server, row, id, text, valid, helpers), { ways: { steer: true, queue: true, stop: true }, stop: () => stopPi(home, reader, server, id, valid) }))
