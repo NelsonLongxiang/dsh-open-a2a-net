@@ -72,6 +72,18 @@ describe('a report', () => {
     ]) expect(taken(ineligible).report.sessions[0]!.rename).toBeUndefined()
     expect(readMachineReport(body([], { renames: true }))).toMatchObject({ report: { renames: true } })
   })
+
+  it('accepts valid standing goal state on eligible sessions and rejects malformed goal objects', () => {
+    const good = { state: 'active', rounds: 1, maxRounds: 20 }
+    expect(taken(session({ say: true, goals: true, goal: good })).report.sessions[0]).toMatchObject({ goals: true, goal: good })
+    expect(taken(session({ say: true, goals: true, goal: { state: 'stopped', why: 'paused', rounds: 3, maxRounds: 20 } })).report.sessions[0]?.goal).toEqual({ state: 'stopped', why: 'paused', rounds: 3, maxRounds: 20 })
+    // Malformed goal drops the row with field 'goal'
+    expect(taken(session({ say: true, goal: { state: 'weird', rounds: 1, maxRounds: 20 } })).left).toEqual([{ at: 0, field: 'goal' }])
+    expect(taken(session({ say: true, goal: { state: 'active', rounds: 1, maxRounds: 0 } })).left).toEqual([{ at: 0, field: 'goal' }])
+    // Pi Web and held ACP cannot advertise goals: true
+    expect(taken({ id: 'pi-web:019b0000-0000-7000-8000-000000000001', harness: 'pi-web', name: 'p', state: 'idle', say: true, delivery: 'native', goals: true }).report.sessions[0]!.goals).toBeUndefined()
+    expect(taken(session({ say: true, folder: '/w', asksFirst: true, goals: true })).report.sessions[0]!.goals).toBeUndefined()
+  })
 })
 
 describe('what the owner can do from here with the turn of a session elsewhere', () => {

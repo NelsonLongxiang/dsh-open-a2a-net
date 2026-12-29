@@ -183,8 +183,13 @@ export async function sayInWindow(d: WindowDeps, input: OwnerPromptInput & { rea
 
   /** Has the machine deliver them, and writes down what came of it. */
   const hand = async (ms: number): Promise<{ readonly answer: Answer; readonly went?: Went; readonly until?: WaitUntil }> => {
-    const said = ((await d.ask(row.reporter, id, { text: words.text, mode: words.mode === 'queue' ? 'queue' : 'steer', request_id: requestId, browser, speaker, ...(held === undefined ? {} : { images: held.items }) }, ms).catch(() => undefined)) as { readonly said?: unknown } | undefined)?.said
-    const { delivered, until, replayed, code, why, confirm, images } = (said ?? {}) as Readonly<Record<string, unknown>>
+    const said = ((await d.ask(row.reporter, id, { text: words.text, mode: words.mode === 'queue' ? 'queue' : 'steer', request_id: requestId, browser, speaker, ...(row.goals === true && held === undefined ? { commands: true } : {}), ...(held === undefined ? {} : { images: held.items }) }, ms).catch(() => undefined)) as { readonly said?: unknown } | undefined)?.said
+    const { delivered, until, replayed, code, why, confirm, images, result } = (said ?? {}) as Readonly<Record<string, unknown>>
+    if (delivered === 'command') {
+      const { kind, text } = (result ?? {}) as Readonly<Record<string, unknown>>
+      d.commit({ ...line, phase: 'delivered', outcome: 'command', ...(replayed === true ? { replayed } : {}) })
+      return { answer: { status: 200, response: { ok: true, id, delivered, result: { kind: kind === 'success' ? 'success' : 'error', ...(typeof text === 'string' ? { text: text.slice(0, 500) } : {}) }, request_id: requestId, ...(replayed === true ? { replayed } : {}) } } }
+    }
     if (delivered === 'steered' || delivered === 'queued') {
       const wait: WaitUntil | undefined = delivered === 'queued' && WAITS.includes(until) ? until as WaitUntil : undefined
       d.commit({ ...line, phase: 'delivered', outcome: delivered, ...(replayed === true ? { replayed } : {}) })
