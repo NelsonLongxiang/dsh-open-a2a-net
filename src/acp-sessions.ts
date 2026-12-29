@@ -52,6 +52,8 @@ export interface AcpSession {
   readonly context?: { readonly used: number; readonly window: number }
   /** Whether its process runs. */
   readonly running: boolean
+  /** Live child process id while running (local machine only; never sent over the wire). */
+  readonly pid?: number
   /** When something last happened in it. */
   readonly mtimeMs: number
 }
@@ -331,7 +333,7 @@ export class AcpSessions {
     return [...this.store.entries()].map(([id, r]) => {
       const l = this.liveFor(id)
       const working = l.state === 'working'
-      return { id, harness: r.harness, folder: r.folder, name: r.name, state: l.state, ...(l.why !== undefined ? { why: l.why } : {}), ...(l.error !== undefined ? { error: l.error } : {}), ...(working && l.since !== undefined ? { since: l.since } : {}), ...(working && l.activeAt !== undefined ? { activeAt: l.activeAt } : {}), ...(l.failed !== undefined ? { failed: l.failed } : {}), asks: l.asks.map(a => a.ask), asksFirst: r.asksFirst, waits: r.waits.map(({ key, text, at }) => ({ key, text, at })), ...(r.said ? { said: r.said } : {}), ...(r.model !== undefined ? { model: r.model } : {}), ...(r.effort !== undefined ? { effort: r.effort } : {}), ...(l.context !== undefined ? { context: l.context } : {}), running: Boolean(l.proc?.alive), mtimeMs: r.mtimeMs }
+      return { id, harness: r.harness, folder: r.folder, name: r.name, state: l.state, ...(l.why !== undefined ? { why: l.why } : {}), ...(l.error !== undefined ? { error: l.error } : {}), ...(working && l.since !== undefined ? { since: l.since } : {}), ...(working && l.activeAt !== undefined ? { activeAt: l.activeAt } : {}), ...(l.failed !== undefined ? { failed: l.failed } : {}), asks: l.asks.map(a => a.ask), asksFirst: r.asksFirst, waits: r.waits.map(({ key, text, at }) => ({ key, text, at })), ...(r.said ? { said: r.said } : {}), ...(r.model !== undefined ? { model: r.model } : {}), ...(r.effort !== undefined ? { effort: r.effort } : {}), ...(l.context !== undefined ? { context: l.context } : {}), running: Boolean(l.proc?.alive), ...(l.proc?.alive && typeof l.proc.pid === 'number' && l.proc.pid > 0 ? { pid: l.proc.pid } : {}), mtimeMs: r.mtimeMs }
     })
   }
   /** Under the number of one `request` one session, also when this program was started anew before anybody heard of it. */

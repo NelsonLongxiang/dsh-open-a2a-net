@@ -12,6 +12,7 @@ import { dirname, posix, win32 } from 'node:path'
 import { readClosedSessions, type ClosedSession } from './closed-sessions.ts'
 import { readHeldRow, type HeldRow } from './harness-sessions.ts'
 import type { Machine } from './machine.ts'
+import { readMachineStatsReport, readSessionMemory, type MachineStatsEntry, type MachineStatsReport, type SessionMemory } from './machine-stats.ts'
 import { questionsFrom } from './owner-asks.ts'
 import { SESSIONS_MAX } from './report-limits.ts'
 import type { BrokenOff } from './session-events-page.ts'
@@ -86,6 +87,8 @@ export interface ReportedSession {
   readonly asksFirst?: boolean
   readonly queued?: number
   readonly asks?: HeldRow['asks']
+  /** Memory footprint of this session (measured process tree, shared server group, or DSH estimate). */
+  readonly memory?: SessionMemory
 }
 /** Whether a reported session is opened and managed by `a2a-net user report --open`. */
 export const isHeldSession = (row: Pick<ReportedSession, 'folder' | 'asksFirst'>): boolean => row.folder !== undefined && typeof row.asksFirst === 'boolean'
@@ -142,6 +145,8 @@ export interface MachineReport {
   readonly images?: true
   /** True when the reporting machine's client supports renaming sessions. */
   readonly renames?: true
+  /** Optional machine resource sample (CPU, RAM, DSH hosts), refreshed every 15 minutes. */
+  readonly stats?: MachineStatsReport
 }
 
 const GOAL_WHY: ReadonlySet<unknown> = new Set<SessionGoalWhy>(['paused', 'disarmed', 'blocked', 'round-limit', 'complete'])
@@ -191,6 +196,7 @@ function readSession(value: unknown): ReportedSession | string {
     held = readHeldRow(s)
     if (held === undefined) return 'held'
   }
+  const memory = readSessionMemory(s.memory)
   return {
     id: s.id, name, harness: s.harness, state: s.state, ...(s.why !== undefined ? { why: s.why } : {}), ...(s.since !== undefined ? { since: s.since as number } : {}),
     ...(s.activeAt !== undefined ? { activeAt: s.activeAt as number } : {}),
@@ -202,6 +208,7 @@ function readSession(value: unknown): ReportedSession | string {
     ...(s.rename === true && held === undefined && (indexed || (s.mute === undefined && s.why !== 'exited' && s.why !== 'dialog')) ? { rename: true as const } : {}),
     ...(held === undefined && ((s.harness === 'codex' && native) || ((s.harness === 'claude-code' || s.harness === 'antigravity') && !native)) ? { ...(s.goals === true && s.say === true ? { goals: true as const } : {}), ...(goal === undefined ? {} : { goal }) } : {}),
     ...(held !== undefined ? held : {}),
+    ...(memory !== undefined ? { memory } : {}),
   }
 }
 
@@ -211,7 +218,7 @@ function readSession(value: unknown): ReportedSession | string {
  * @returns the report and the first few that were left out, or the name of the field without which there is no report.
  */
 export function readMachineReport(body: unknown): { readonly report: MachineReport; readonly left: ReadonlyArray<{ readonly at: number; readonly field: string }> } | string {
-  const { machine, home, sessions, opens: rawOpens, folders: rawFolders, closed: rawClosed, images: rawImages, renames: rawRenames } = object(body), { id } = object(machine), name = line(object(machine).name)
+  const { machine, home, sessions, opens: rawOpens, folders: rawFolders, closed: rawClosed, images: rawImages, renames: rawRenames, stats: rawStats } = object(body), { id } = object(machine), name = line(object(machine).name)
   if (typeof id !== 'string' || !KEY.test(id)) return 'machine.id'
   if (!text(name, 100)) return 'machine.name'
   if (typeof home !== 'string' || !KEY.test(home)) return 'home'
@@ -230,6 +237,7 @@ export function readMachineReport(body: unknown): { readonly report: MachineRepo
     ? [...new Set(rawFolders.filter(isAbsFolder).slice(0, 20))]
     : undefined
   const closed = readClosedSessions(rawClosed)?.filter(({ id }) => !indexedChat(id.split(':', 1)[0]!))
+  const stats = readMachineStatsReport(rawStats)
   return {
     report: {
       machine: { id, name }, home, sessions: rows,
@@ -238,6 +246,7 @@ export function readMachineReport(body: unknown): { readonly report: MachineRepo
       ...(closed !== undefined ? { closed } : {}),
       ...(rawImages === true ? { images: true as const } : {}),
       ...(rawRenames === true ? { renames: true as const } : {}),
+      ...(stats !== undefined ? { stats } : {}),
     },
     left,
   }
@@ -278,8 +287,10 @@ export class MachineReports {
   take(report: MachineReport, by: string): boolean {
     const now = this.now(), reporter = reporterOf(report.machine.id, report.home)
     for (const [key, row] of this.last) if (now - row.seenAt > MACHINE_FORGOTTEN_MS) this.last.delete(key)
-    if (!this.last.has(reporter) && this.last.size >= REPORTS_MAX) return false
-    this.last.set(reporter, { ...report, seenAt: now, by })
+    const prev = this.last.get(reporter)
+    if (prev === undefined && this.last.size >= REPORTS_MAX) return false
+    const stats = report.stats ?? prev?.stats
+    this.last.set(reporter, { ...report, ...(stats !== undefined ? { stats } : {}), seenAt: now, by })
     if (this.path !== '') {
       mkdirSync(dirname(this.path), { recursive: true })
       writeFileSync(`${this.path}.tmp`, JSON.stringify([...this.last.values()]), { mode: 0o600 })
@@ -314,5 +325,14 @@ export class MachineReports {
   knownAs(machineId: unknown, home: unknown): string | undefined {
     const now = this.now()
     return [...this.last.values()].find(row => row.machine.id === machineId && row.home === home && now - row.seenAt <= MACHINE_FORGOTTEN_MS)?.machine.name
+  }
+
+  /** Machine resource snapshots from every reporting home still remembered (preserving original `at` even when >40 min stale). */
+  statsEntries(): readonly MachineStatsEntry[] {
+    const now = this.now()
+    return [...this.last.values()].flatMap(row => {
+      if (now - row.seenAt > MACHINE_FORGOTTEN_MS || row.stats === undefined) return []
+      return [{ id: row.machine.id, name: row.machine.name, ...row.stats }]
+    })
   }
 }

@@ -8,10 +8,26 @@ import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { hostname } from 'node:os'
 
+export type MachineSystem = 'windows' | 'mac' | 'linux' | 'wsl'
+
 export interface Machine {
   /** The first 12 hex digits of the SHA-256 of the board's number in capitals. */
   readonly id: string
   readonly name: string
+}
+
+/** Which operating system this process runs on; WSL is distinguished from native Linux via `/proc/version`. */
+export async function detectSystem(
+  platform: NodeJS.Platform = process.platform,
+  readProcVersion: () => Promise<string> = () => readFile('/proc/version', 'utf8'),
+): Promise<MachineSystem> {
+  if (platform === 'win32') return 'windows'
+  if (platform === 'darwin') return 'mac'
+  if (platform === 'linux') {
+    const version = await readProcVersion().catch(() => '')
+    if (/microsoft/i.test(version)) return 'wsl'
+  }
+  return 'linux'
 }
 
 const run = (command: string, args: readonly string[]): Promise<string> => new Promise((done, fail) => {

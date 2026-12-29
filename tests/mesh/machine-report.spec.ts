@@ -581,7 +581,7 @@ it('the program goes on when the home lets nobody in for a while, drops its line
   await vi.waitFor(() => { expect(printed).toMatch(/ not reported: .* answered 401 /) }, 10_000)
   await vi.waitFor(() => { expect(brought, printed).toHaveLength(6) }, 30_000)
   expect(printed).toMatch(/\n\S+ .* reports to .* every 10 s\n/); expect(nothing[0]! - dropped).toBeGreaterThan(9_900); expect(nothing[2]! - nothing[0]!).toBeGreaterThan(1_900); expect(nothing[3]! - quiet).toBeLessThan(900)
-  expect(packed).toBe(1); expect([...fields].sort()).toEqual(['harness', 'id', 'mtimeMs', 'mute', 'name', 'said', 'state'])
+  expect(packed).toBe(1); expect([...fields].filter(k => k !== 'memory').sort()).toEqual(['harness', 'id', 'mtimeMs', 'mute', 'name', 'said', 'state'])
   const told = { events: [expect.objectContaining({ type: 'assistant/message' })], now: { state: 'idle' }, queued: [] }
   // One that has said nothing yet has no log. A page the home does not take is followed by the word that there is none, for the owner waits.
   expect(brought).toEqual([{ ask: 'q5' }, { ask: 'q4' }, { ask: 'q3', page: { events: [], now: { state: 'idle' }, queued: [] } }, { ask: 'q2', page: told }, { ask: 'q1', page: { events: told.events, now: {} } }, { ask: 'q1' }])

@@ -12,6 +12,8 @@ const STARTS_MS = 10_000, ANSWERS_MS = 4_000
 const FIRST_MS = 20_000
 /** After so long a console that could not be read is tried again: the machine may only have been slow. */
 const AGAIN_MS = 2 * 60_000
+/** Hard cap for the isolated short-lived process snapshot helper on Windows. */
+export const WINDOWS_PROCS_TIMEOUT_MS = 15_000
 
 /** What was found out of the consoles of the processes that run now: whether they can be read, and when. */
 const known = new Map(), keyOf = ({ pid, start }) => `${String(pid)} ${start}`
@@ -39,17 +41,67 @@ function helper(limit) {
   }
 }
 
+/**
+ * Sample Windows `(pid, ppid, name, mib)` in its own short-lived hidden PowerShell process (`windows-procs.ps1`).
+ * Never shares a process or queue with `consoleOf()` / `windows-console.ps1`, and on timeout kills only itself.
+ */
+export function windowsProcesses(timeoutMs = WINDOWS_PROCS_TIMEOUT_MS, spawnFn = spawn) {
+  return new Promise(resolve => {
+    let child
+    try {
+      child = spawnFn(...powershell('./windows-procs.ps1'), { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true })
+    } catch {
+      resolve(undefined)
+      return
+    }
+    const chunks = []
+    let bytes = 0
+    let done = false
+    const finish = value => {
+      if (done) return
+      done = true
+      clearTimeout(timer)
+      resolve(value)
+    }
+    const timer = setTimeout(() => {
+      try { child.kill() } catch { /* best-effort */ }
+      finish(undefined)
+    }, timeoutMs)
+    timer.unref?.()
+    child.stdout?.on('data', chunk => {
+      if (done) return
+      bytes += chunk.length
+      if (bytes > 16 * 1024 * 1024) {
+        try { child.kill() } catch { /* best-effort */ }
+        finish(undefined)
+        return
+      }
+      chunks.push(chunk)
+    })
+    child.on('error', () => finish(undefined))
+    child.on('close', code => {
+      if (code !== 0) { finish(undefined); return }
+      try {
+        const told = JSON.parse(Buffer.concat(chunks).toString('utf8').trim())
+        finish(Array.isArray(told?.procs) ? told.procs : undefined)
+      } catch {
+        finish(undefined)
+      }
+    })
+  })
+}
+
 /** Opens the console of a process: `{ pid, start }`, and `start` is when it began, as its session's own record has it. */
 export function consoleOf(its) {
-  const { ask, close } = helper(STARTS_MS)
+  const one = helper(STARTS_MS)
   // Where it fails it is found out anew before the next words are taken for it.
-  const tells = async text => { const told = await ask(its, text); if (told?.got === undefined) known.delete(keyOf(its)); return told }
+  const tells = async text => { const told = await one.ask(its, text); if (told?.got === undefined) known.delete(keyOf(its)); return told }
   return {
     /** @returns `{ got }`, what it shows, or `{ no }`, why that cannot be read. */
     look: async () => await tells() ?? { no: 'access' },
     /** @returns 'typed', or why nothing was. It throws when nobody can say whether the keys arrived. */
     type: async text => { const told = await tells(text); if (told === undefined) throw new Error('the console gave no answer'); return told.no ?? told.got },
-    close,
+    close: () => { one.close() },
   }
 }
 

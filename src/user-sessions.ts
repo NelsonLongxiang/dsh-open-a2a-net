@@ -22,6 +22,7 @@ import { SESSION_ID_SHAPE } from './session-log-page.ts'
 import { sessionEventsView, turnBegan, type IndexedEvents, type SessionEventSource } from './session-events.ts'
 import { OWNER_REQUEST_ID, readSpeaker, scopeRefusal, type OnBehalfOf, type OwnerAction, type Speaker } from './superagent/host/owner-delegate-scope.ts'
 import type { Machine } from './machine.ts'
+import type { SessionMemory } from './machine-stats.ts'
 import { isHeldSession, turnWays, type OwnerMatter, type ReportedSession, type SessionElsewhere } from './machine-reports.ts'
 import type { BrokenOff } from './session-events-page.ts'
 import { rests, type Pickup } from './goal-pickup.ts'
@@ -608,6 +609,8 @@ export interface UserSessionListDeps extends UserSessionsDeps {
   goal?(id: string): SessionGoal | undefined
   /** What loading it takes, when its log is large and was counted. */
   wake?(id: string): SessionWake | undefined
+  /** Estimated memory footprint of a live DSH session (omitted for sleeping sessions). */
+  memory?(id: string): SessionMemory | undefined
   unanswered?(id: string): { readonly what: string; readonly at: number } | undefined
   /** What it asks of a person and nobody has answered yet. */
   asked?(id: string): readonly OwnerMatter[]
@@ -639,13 +642,13 @@ export function listUserSessions(deps: UserSessionListDeps, filter: { team?: str
     const team = deps.team(id)
     if (filter.team !== undefined && team !== filter.team) continue
     const live = deps.live(id)
-    const mtimeMs = deps.mtimeMs(id), said = deps.said?.(id), asked = deps.asked?.(id) ?? [], unanswered = deps.unanswered?.(id), goal = deps.goal?.(id), wake = deps.wake?.(id)
+    const mtimeMs = deps.mtimeMs(id), said = deps.said?.(id), asked = deps.asked?.(id) ?? [], unanswered = deps.unanswered?.(id), goal = deps.goal?.(id), wake = deps.wake?.(id), memory = live ? deps.memory?.(id) : undefined
     const seat = live ? seatState(deps.agent(id)) : {}, queued = live ? 0 : deps.waiting?.(id) ?? 0, joined = deps.joined(id), archived = deps.archived(id), hears = joined && !archived
     rows.push({
       id, name: deps.name(id), team, joined, live, archived, role: deps.role(id), harness: 'dsh', ...(deps.machine === undefined ? {} : { machine: deps.machine }),
       can: [...(mtimeMs !== undefined ? ['read', 'files'] : []), ...(hears ? ['say'] : []), ...(hears && deps.images === true ? ['image'] : []), ...(hears && deps.deputy === true ? ['via'] : []), ...(hears && live ? ['stop'] : []), ...(hears && deps.chooses === true ? ['model'] : []), ...(hears && deps.renames === true ? ['rename'] : []), ...(hears && deps.recalls === true ? ['recall'] : [])],
       ...(hears && deps.recalls === false ? { cannot: { recall: 'no-entry' } } : {}),
-      ...standsNow(live ? atWork(deps.agent(id), deps.heardAt?.(id)) : { state: 'idle' }, asked.length > 0, () => deps.failed?.(id)), ...(asked.length > 0 ? { waiting: asked } : {}), ...(unanswered !== undefined ? { unanswered } : {}), ...(goal !== undefined ? { goal } : {}), ...(wake !== undefined ? { wake } : {}),
+      ...standsNow(live ? atWork(deps.agent(id), deps.heardAt?.(id)) : { state: 'idle' }, asked.length > 0, () => deps.failed?.(id)), ...(asked.length > 0 ? { waiting: asked } : {}), ...(unanswered !== undefined ? { unanswered } : {}), ...(goal !== undefined ? { goal } : {}), ...(wake !== undefined ? { wake } : {}), ...(memory !== undefined ? { memory } : {}),
       ...(deps.accepting?.(id) !== undefined ? { accepting: deps.accepting(id) } : {}),
       ...(live ? seat : queued > 0 ? { queued } : {}), ...(said !== undefined ? { said } : {}), ...(mtimeMs !== undefined ? { mtimeMs } : {}),
     })
