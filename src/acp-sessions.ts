@@ -65,7 +65,7 @@ export interface AcpSessionsOptions {
   readonly dir: string; readonly home: string; readonly log: { warn(format: string, ...args: unknown[]): void }
   readonly changed?: (id: string) => void; readonly now?: () => number
   /** Hears of each word right before its session is given it. What it gives back is called once the session has answered, or cannot any more. */
-  readonly handed?: (id: string, word: Waiting) => (() => void) | undefined
+  readonly handed?: (id: string, word: { readonly text: string; readonly at: number; readonly request_id?: string }) => (() => void) | undefined
   readonly idleMs?: number; readonly most?: number; readonly handshakeMs?: number
   readonly stopMs?: number; readonly closeMs?: number; readonly harnesses?: readonly AcpHarness[]
   /** Optional allowlist validator called on both `open` and idle `resume` (guards against directory-swap TOCTOU). */
@@ -75,7 +75,7 @@ export interface AcpSessionsOptions {
 }
 
 export interface AcpImageRef { readonly path: string; readonly type: string }
-interface AcpWait { readonly key: string; readonly text: string; readonly at: number; readonly request_id?: string; readonly images?: readonly AcpImageRef[] }
+interface AcpWait { readonly key: string; readonly text: string; readonly at: number; readonly request_id?: string; readonly by?: string; readonly images?: readonly AcpImageRef[] }
 interface RawOpt { readonly id: string; readonly category?: string; readonly currentValue?: string; readonly options: readonly { readonly value: string; readonly name: string; readonly description?: string }[] }
 interface Stored {
   readonly harness: string; readonly folder: string; readonly cliHome: string; name: string; customName?: boolean
@@ -87,6 +87,10 @@ interface Stored {
   readonly request?: string
   /** What is said of it after a restart when it was not at rest: it failed, or was at work. */
   left?: { readonly why: 'error' | 'exited'; readonly error?: string; readonly failed?: BrokenOff }; waits: AcpWait[]
+  /** Recent `request_id`s already handed to the session, for distinguishing `read` from `gone` on recall. */
+  readSaid?: string[]
+  /** Recent `request_id`s already recalled (with delegate `by`), persisted so restarts/retries return `replayed: true`. */
+  recalledSaid?: Array<{ readonly said: string; readonly by?: string }>
 }
 /** `begun` is over once the program is up and the turn goes on, or once there is no turn because it could not be started. */
 interface Turn { stopping: boolean; readonly begun: Promise<void>; readonly done: Promise<void>; readonly resolveDone: () => void }
@@ -292,8 +296,32 @@ export class AcpSessions {
       else this.releaseToWindow(id)
     }
   }
-  /** What was said to it that its program has not been given yet, the oldest first. */
-  waiting(id: string): readonly Waiting[] { return this.store.get(id)?.waits ?? [] }
+  /** What was said to it by the owner that its program has not been given yet, the oldest first (preserving 0.8.43 text/request_id plus recallable `said`). */
+  waiting(id: string): readonly Waiting[] {
+    return (this.store.get(id)?.waits ?? []).map(({ text, at, request_id }) => ({
+      text, at,
+      ...(request_id === undefined ? {} : { request_id, said: request_id }),
+    }))
+  }
+  /** Atomically remove one queued owner saying before it is handed to the session. */
+  recall(id: string, said: string, by?: string): { readonly recalled: true; readonly replayed?: true } | { readonly recalled: false; readonly why: 'read' | 'gone' } {
+    this.notEnded()
+    const rec = this.store.get(id)
+    if (!rec) return { recalled: false, why: 'gone' }
+    const i = rec.waits.findIndex(w => w.request_id === said)
+    if (i !== -1) {
+      const entry = rec.waits[i]!
+      if ((entry.by ?? '') !== (by ?? '')) return { recalled: false, why: 'gone' }
+      rec.waits.splice(i, 1)
+      rec.recalledSaid = [...(rec.recalledSaid ?? []), { said, ...(entry.by !== undefined ? { by: entry.by } : {}) }].slice(-200)
+      this.touch(id, rec)
+      return { recalled: true }
+    }
+    if (rec.recalledSaid?.some(r => r.said === said && (r.by ?? '') === (by ?? '')) === true) {
+      return { recalled: true, replayed: true }
+    }
+    return { recalled: false, why: rec.readSaid?.includes(said) ? 'read' : 'gone' }
+  }
   logOf(id: string): string | undefined {
     const rec = this.store.get(id)
     if (!rec) return undefined
@@ -398,7 +426,7 @@ export class AcpSessions {
    * The word stands in line before this waits for anything: words said one after the other stay in that order. It `waits` for a turn that has begun: while the
    * session is only being taken up nobody knows whether there will be one, and when there is none this word tries for itself.
    */
-  async say(id: string, text: string, { images = [], ...more }: { readonly request_id?: string; readonly images?: readonly AcpImageRef[] } = {}): Promise<'said' | 'waits'> {
+  async say(id: string, text: string, { images = [], ...more }: { readonly request_id?: string; readonly by?: string; readonly images?: readonly AcpImageRef[] } = {}): Promise<'said' | 'waits'> {
     this.notEnded()
     const rec = this.requireRecord(id), live = this.liveFor(id)
     if (this.windowsFind(rec)) { this.reconcileNativeWindows(); this.notInWindow(id, rec.harness) }
@@ -501,9 +529,18 @@ export class AcpSessions {
     } finally { resolveBegun() }
     const first = !turn.stopping && !this.ended ? rec.waits.shift() : undefined
     if (!first) { live.turn = undefined; this.setIdle(id, rec, live); resolveDone(); return 'waits' }
+    this.noteRead(rec, first.request_id)
     this.touch(id, rec)
     unattended(this.opt.log, `acp ${id} turn`, () => this.runTurn(id, rec, live, turn, proc, first))
     return first.key === myKey ? 'said' : 'waits'
+  }
+
+  private noteRead(rec: Stored, said: string | undefined): void {
+    if (typeof said !== 'string' || said === '') return
+    const list = rec.readSaid ?? []
+    if (!list.includes(said)) list.push(said)
+    if (list.length > 200) list.splice(0, list.length - 200)
+    rec.readSaid = list
   }
 
   private buildPrompt(wait: AcpWait): Array<Record<string, unknown>> {
@@ -547,6 +584,7 @@ export class AcpSessions {
         this.dropAsks(live)
         if (turn.stopping || live.proc !== proc) { handedOff = shouldYield(); break }
         const next = rec.waits.shift(); if (!next) { handedOff = shouldYield(); break }
+        this.noteRead(rec, next.request_id)
         word = next; ended = undefined; this.touch(id, rec)
       }
       if (live.turn === turn) {

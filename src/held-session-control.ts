@@ -17,7 +17,7 @@ import type { DeferredOwnerProof } from './superagent/host/owner-proof.ts'
 import { thrown } from './unattended.ts'
 import { checkAnswers } from './user-session-answer.ts'
 import { cleanSessionName, RENAME_NAME_MAX } from './user-session-rename.ts'
-import { ownerOnlySpeaker, PromptIdempotency } from './user-sessions.ts'
+import { OWNER_REQUEST_ID, ownerOnlySpeaker, PromptIdempotency } from './user-sessions.ts'
 
 export interface HeldOutcome { readonly status: number; readonly response: Record<string, unknown>; readonly auditRefused?: true }
 export interface HeldDeps {
@@ -27,6 +27,7 @@ export interface HeldDeps {
   readonly answerIdem: PromptIdempotency
   readonly openIdem: PromptIdempotency
   readonly renameIdem: PromptIdempotency
+  readonly recallIdem: PromptIdempotency
   readonly dshOpen?: DshOpenDeps
   readonly warn?: (message: string) => void
   readonly auditRefusal: (proof: DeferredOwnerProof, action: string, target: unknown, requestId: string, code: string) => void
@@ -94,8 +95,21 @@ function findRenameable(d: HeldDeps, id: string): Found {
   return { ok: true, row }
 }
 
+/** A session whose queued owner words can be recalled from here. */
+function findRecallable(d: HeldDeps, id: string): Found {
+  const no = (status: number, code: string, error: string, why?: string): Found => ({ ok: false, outcome: { status, response: { ok: false, code, error, ...(why === undefined ? {} : { why }) } } })
+  const row = d.reports?.sessions().find(r => r.id === id)
+  if (row === undefined) return no(404, 'unknown-session', 'no machine tells of this session here')
+  const { recall } = turnWays(row, true, d.asks.hears(row.reporter, 'does'))
+  if (recall === true) return { ok: true, row }
+  if (recall === 'ambiguous') return no(409, 'ambiguous-session', 'several machines report that session; nothing was recalled')
+  if (recall === 'lost') return { ok: false, outcome: silent(row.machine.name) }
+  const { code, error, why } = refusedThere('no-recall', recall) ?? refusedThere('no-recall', 'no-entry')!
+  return no(409, code, error, why)
+}
+
 /** What was done, or may have been: under the same number it is not done again. */
-const isKept = ({ ok, code }: Record<string, unknown>): boolean => ok === true || code === 'stop-unconfirmed' || code === 'rename-unconfirmed'
+const isKept = ({ ok, code }: Record<string, unknown>): boolean => ok === true || code === 'stop-unconfirmed' || code === 'rename-unconfirmed' || code === 'recall-unconfirmed'
 
 /** Sends once per request_id while in flight or after what {@link isKept}; releases on any other failure (including 504) so retries ask the machine again. */
 async function once(d: HeldDeps, idem: PromptIdempotency, requestId: string | undefined, key: string, send: () => Promise<HeldOutcome>, onConflict: () => void): Promise<HeldOutcome> {
@@ -180,6 +194,29 @@ export async function heldRename(d: HeldDeps, proof: DeferredOwnerProof, f: Reco
       ok: true, id, name: stored ?? name, shows: shows ?? 'now', request_id: requestId,
     }))
   }, () => d.auditRefusal(proof, 'rename', id, reqId.auditRequestId, 'request-id-conflict'))
+}
+
+/** Recall one queued owner message on another machine (`codex`, held ACP, etc.). Never logs text or content hash. */
+export async function heldRecall(d: HeldDeps, proof: DeferredOwnerProof, f: Record<string, unknown>, reqId: ReqIds): Promise<HeldOutcome> {
+  const { id, said } = f, delegate = proof.delegate ?? { id: null, name: 'browser-owner' }
+  const deny = (status: number, code: string, error: string): HeldOutcome => { d.auditRefusal(proof, 'recall', id, reqId.auditRequestId, code); return { status, response: { ok: false, code, error } } }
+  const owned = ownerOnlySpeaker(f.speaker, { delegate, scope: proof.scope, callerTaint: '' })
+  if (!owned.ok) return deny(owned.status, owned.code, owned.error)
+  const { speaker } = owned
+  if (typeof id !== 'string' || !REPORTED_ID_SHAPE.test(id)) return deny(400, 'id', 'id must be the id of a session on another machine (<harness>:<id>)')
+  if (typeof said !== 'string' || !OWNER_REQUEST_ID.test(said)) return deny(400, 'said', 'said must be the request_id of the queued message (1 to 64 of letters, digits, . _ : -)')
+  if (reqId.clientRequestId === undefined) return deny(400, 'request-id', 'recalling on another machine needs a request_id: under one number it is done once')
+  const browser = browserIn(f.browser)
+  if (browser === undefined) return deny(400, 'browser', NOT_SAID.browser![1])
+  const requestId = reqId.clientRequestId
+  const target = findRecallable(d, id)
+  if (!target.ok) { d.auditRefusal(proof, 'recall', id, reqId.auditRequestId, String(target.outcome.response.code)); return target.outcome }
+  const audit = { action: 'recall', target: id, said, speaker, browser: browserAudit(browser), request_id: reqId.auditRequestId, phase: 'accepted', outcome: 'recall-requested' }
+  if (!proof.commit(audit)) return { status: 503, response: {}, auditRefused: true }
+  const by = proof.delegate?.id ?? undefined
+  return await forward(d, target.row, { do: 'recall', session: id, said, speaker, ...(by !== undefined ? { by } : {}) }, requestId, browser, audit, proof, ({ recalled, replayed, why }) => ({
+    ok: true, id, recalled: recalled === true, ...(recalled === true && replayed === true ? { replayed: true } : {}), ...(recalled !== true && why !== undefined ? { why } : {}), request_id: requestId,
+  }))
 }
 
 /** An `option` for an approval that a held session waits for, or `answers` to what a session in a window asks its user. */

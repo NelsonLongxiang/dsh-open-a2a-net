@@ -53,8 +53,8 @@ export interface EventsAsked {
 export interface FromPage { readonly speaker: Speaker; readonly request_id?: string }
 /** Whether it went into a console of Windows, where a line behind it says which way it came. */
 interface Lined { readonly lined?: boolean }
-/** What somebody said to a session that it has not read yet. */
-export interface Waiting { readonly text: string; readonly at: number; readonly request_id?: string; readonly cut?: true }
+/** What waits for a session that it has not read yet: window-typed / legacy entries carry `text` (+ optional `request_id`/`cut`), while recallable owner entries carry `said` (+ optional `lost`, never text). */
+export interface Waiting { readonly text?: string; readonly at: number; readonly request_id?: string; readonly cut?: true; readonly said?: string; readonly lost?: string }
 /** How a session stands at the moment its newest page is read. What is not known is left out. */
 export interface Standing {
   /** As on the owner's list, with the reason when it has stopped. */
@@ -76,7 +76,7 @@ export interface EventsPage {
   readonly events: readonly PageEvent[]
   /** On the newest page only. */
   readonly now?: Standing
-  /** On the newest page only, the oldest first: what people said to it that it has not read yet. Absent where that cannot be told, and of a DSH session, which has a queue of its own to ask. */
+  /** On the newest page only, the oldest first: what waits for the session that it has not read yet. */
   readonly queued?: readonly Waiting[]
   /** The `before` to go on with. Absent when the log's beginning was reached; a page that was full just there still has it. */
   readonly next?: number
@@ -322,12 +322,49 @@ const saidBy = (speaker: unknown, number: unknown): Partial<FromPage> => {
 }
 /** How many of the sayings that wait a page has at most. */
 const QUEUED_MOST = 50
-const waiting = ({ text, at, request_id: number, cut }: Record<string, unknown>): Waiting[] => typeof text !== 'string' || !count(at) ? [] : [
-  { text, at, ...(typeof number === 'string' && OWNER_REQUEST_ID.test(number) ? { request_id: number } : {}), ...(cut === true ? { cut } : {}) },
-]
-/** What waits as a page has it: each text no longer than asked for, without the places of its pictures. */
-export const queuedOn = (waits: ReadonlyArray<Waiting & Lined>, { chars }: EventsAsked): Waiting[] => waits.slice(0, QUEUED_MOST).flatMap(({ text, at, request_id, lined }) =>
-  waiting({ ...cutBlock({ type: 'text', text: stripWindowPictures(text, lined).text }, { chars, limit: 1 }), at, request_id }))
+const LOST_WHY = /^[a-z0-9_-]{1,40}$/i
+const waiting = ({ text, at, request_id: number, cut, said, lost }: Record<string, unknown>): Waiting[] => {
+  if (!count(at)) return []
+  const validLost = typeof lost === 'string' && LOST_WHY.test(lost) ? { lost } : {}
+  const validSaid = typeof said === 'string' && OWNER_REQUEST_ID.test(said) ? said : undefined
+  if (typeof text === 'string') {
+    return [{
+      text, at,
+      ...(typeof number === 'string' && OWNER_REQUEST_ID.test(number) ? { request_id: number } : {}),
+      ...(cut === true ? { cut } : {}),
+      ...(validSaid !== undefined ? { said: validSaid } : {}),
+      ...validLost,
+    }]
+  }
+  return validSaid === undefined ? [] : [{ said: validSaid, at, ...validLost }]
+}
+/** What waits as a page has it: window-typed entries keep text (cut to `asked.chars` when given, stripped of window pictures); recallable owner entries keep `said` + `at` (+ optional `lost`) without text, deduplicated in read order. */
+export const queuedOn = (
+  waits: ReadonlyArray<Readonly<{ readonly text?: unknown; readonly lined?: unknown; readonly cut?: unknown; readonly said?: unknown; readonly request_id?: unknown; readonly at?: unknown; readonly lost?: unknown }>>,
+  asked?: Pick<EventsAsked, 'chars'>,
+): Waiting[] => {
+  const seen = new Set<string>(), out: Waiting[] = []
+  for (const item of waits) {
+    if (out.length >= QUEUED_MOST) break
+    if (typeof item.text === 'string') {
+      const stripped = stripWindowPictures(item.text, item.lined === true).text
+      const cut = asked !== undefined
+        ? { ...cutBlock({ type: 'text', text: stripped }, { chars: asked.chars, limit: 1 }), ...(item.cut === true ? { cut: true as const } : {}) }
+        : { text: stripped, ...(item.cut === true ? { cut: true as const } : {}) }
+      const [valid] = waiting({ ...cut, at: item.at, request_id: item.request_id, said: item.said, lost: item.lost })
+      if (valid === undefined) continue
+      const key = valid.said ?? valid.request_id
+      if (key !== undefined) { if (seen.has(key)) continue; seen.add(key) }
+      out.push(valid)
+      continue
+    }
+    const said = typeof item.said === 'string' ? item.said : typeof item.request_id === 'string' ? item.request_id : undefined
+    if (said === undefined || seen.has(said)) continue
+    const [valid] = waiting({ said, at: item.at, lost: item.lost })
+    if (valid !== undefined) { seen.add(said); out.push(valid) }
+  }
+  return out
+}
 
 /**
  * A page as another machine brings it (src/machine-asks.ts), built anew from the fields a page has: whatever else came with it, or
@@ -358,7 +395,7 @@ export function readEventsPage(value: unknown): EventsPage | undefined {
       if (type === 'assistant/message') return { type, ...at, data: { message: { role: 'assistant', content: content(message.content) } } }
       if (type === 'tool/result') return { type, ...at, data: { message: { role: 'tool', ...words(message, 'toolCallId'), ...(message.isError === true ? { isError: true } : {}), content: content(message.content) } } }
       throw new TypeError('no event')
-    }), ...counts(page, 'next', 'steps'), ...(page.anew === true ? { anew: true } : {}), ...(page.now !== undefined ? { now: standing(page.now) } : {}), ...(Array.isArray(page.queued) ? { queued: page.queued.slice(0, QUEUED_MOST).map(object).flatMap(waiting) } : {}) }
+    }), ...counts(page, 'next', 'steps'), ...(page.anew === true ? { anew: true } : {}), ...(page.now !== undefined ? { now: standing(page.now) } : {}), ...(Array.isArray(page.queued) ? { queued: queuedOn(page.queued.map(object)) } : {}) }
   } catch { return undefined }
 }
 
@@ -722,8 +759,8 @@ function claudeCodeWaits(path: string, before?: number, all = false): WaitsInLog
   }
   return waits.filter(({ text }) => all || !timers.has(text.trim())).sort((one, other) => one.place - other.place)
 }
-/** What waits, the oldest first, with the place in the log where it came in. */
-type WaitsInLog = Array<Waiting & { readonly place: number }>
+/** What waits in a harness log, the oldest first, with the place in the log where it came in. */
+type WaitsInLog = Array<{ readonly text: string; readonly at: number; readonly place: number }>
 /** What waits for a session of another harness that is at work, or did when its log was only so long, by the harness; none where its log does not say it. */
 export const waitsOf: Readonly<Record<string, (path: string, before?: number, all?: boolean) => WaitsInLog>> = { 'claude-code': claudeCodeWaits }
 

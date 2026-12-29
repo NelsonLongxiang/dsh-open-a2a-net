@@ -573,8 +573,8 @@ export interface UserSessionRow extends Omit<ReportedSession, 'state'> {
    * machine also whether words can go into the turn at hand (`steer`) and wait for its end (`queue`): a session of this host takes both.
    */
   readonly can: readonly string[]
-  /** Of a session on another machine: why words cannot go into the turn at hand, or the turn not be ended. */
-  readonly cannot?: { readonly steer?: string; readonly stop?: string }
+  /** Of a session on another machine (or a DSH host without queue support): why words cannot be steered, stopped, or recalled. */
+  readonly cannot?: { readonly steer?: string; readonly stop?: string; readonly recall?: string }
 }
 
 /** What the list needs beyond UserSessionsDeps. */
@@ -592,6 +592,8 @@ export interface UserSessionListDeps extends UserSessionsDeps {
   readonly chooses?: boolean
   /** Whether this host lets the owner rename its own DSH sessions from here. */
   readonly renames?: boolean
+  /** Whether this host lets the owner recall queued owner words on its own DSH sessions. */
+  readonly recalls?: boolean
   /** Whether this host admits uploaded images for its own DSH sessions. */
   readonly images?: boolean
   /** Whether the caller holds `session.owner-deputy` and may send `speaker.via` to this host's sessions. */
@@ -641,7 +643,8 @@ export function listUserSessions(deps: UserSessionListDeps, filter: { team?: str
     const seat = live ? seatState(deps.agent(id)) : {}, queued = live ? 0 : deps.waiting?.(id) ?? 0, joined = deps.joined(id), archived = deps.archived(id), hears = joined && !archived
     rows.push({
       id, name: deps.name(id), team, joined, live, archived, role: deps.role(id), harness: 'dsh', ...(deps.machine === undefined ? {} : { machine: deps.machine }),
-      can: [...(mtimeMs !== undefined ? ['read', 'files'] : []), ...(hears ? ['say'] : []), ...(hears && deps.images === true ? ['image'] : []), ...(hears && deps.deputy === true ? ['via'] : []), ...(hears && live ? ['stop'] : []), ...(hears && deps.chooses === true ? ['model'] : []), ...(hears && deps.renames === true ? ['rename'] : [])],
+      can: [...(mtimeMs !== undefined ? ['read', 'files'] : []), ...(hears ? ['say'] : []), ...(hears && deps.images === true ? ['image'] : []), ...(hears && deps.deputy === true ? ['via'] : []), ...(hears && live ? ['stop'] : []), ...(hears && deps.chooses === true ? ['model'] : []), ...(hears && deps.renames === true ? ['rename'] : []), ...(hears && deps.recalls === true ? ['recall'] : [])],
+      ...(hears && deps.recalls === false ? { cannot: { recall: 'no-entry' } } : {}),
       ...standsNow(live ? atWork(deps.agent(id), deps.heardAt?.(id)) : { state: 'idle' }, asked.length > 0, () => deps.failed?.(id)), ...(asked.length > 0 ? { waiting: asked } : {}), ...(unanswered !== undefined ? { unanswered } : {}), ...(goal !== undefined ? { goal } : {}), ...(wake !== undefined ? { wake } : {}),
       ...(deps.accepting?.(id) !== undefined ? { accepting: deps.accepting(id) } : {}),
       ...(live ? seat : queued > 0 ? { queued } : {}), ...(said !== undefined ? { said } : {}), ...(mtimeMs !== undefined ? { mtimeMs } : {}),

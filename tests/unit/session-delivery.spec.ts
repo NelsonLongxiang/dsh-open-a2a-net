@@ -47,7 +47,7 @@ describe('Claude Code', () => {
     const way = async (more: object = {}) => (await nativeRoutes('claude-code', [{ ...row, ...more }], { home, reader: { sessions: () => rows, log: () => log }, skip: [], current: () => true } as never)).get(row.id)
     consoles.withConsole.mockImplementation(async (all: object[]) => all)
     // Its inbox is not needed for that; and a session that asks something is told as one whose window is typed into, as on a Mac.
-    says({ entrypoint: 'cli', messagingSocketPath: undefined }); for (const more of [{}, { why: 'dialog' }]) expect(await way(more)).toEqual({ console: its, ways: { steer: true, stop: true } }); expect(consoles.withConsole).toHaveBeenLastCalledWith([its])
+    says({ entrypoint: 'cli', messagingSocketPath: undefined }); for (const more of [{}, { why: 'dialog' }]) expect(await way(more)).toEqual({ console: its, ways: { steer: true, stop: true, recall: 'no-entry' } }); expect(consoles.withConsole).toHaveBeenLastCalledWith([its])
     // It goes there also when it has an inbox, and when nothing can be read of another one.
     says({ entrypoint: 'cli' }); expect(await way()).toMatchObject({ console: its })
     expect((await nativeRoutes('claude-code', [{ ...row, id: `claude-code:${OTHER}`, pid: 1 }, row], { home, reader: { sessions: () => rows, log: () => log }, skip: [], current: () => true } as never)).get(row.id)).toMatchObject({ console: its })
@@ -73,7 +73,7 @@ describe('Claude Code', () => {
     const { pid } = spawnSync('true'), its = JSON.parse(readFileSync(join(at, `${String(process.pid)}.json`), 'utf8')) as object
     file(join(at, `${String(pid)}.json`), JSON.stringify({ ...its, pid })); file(join(at, `${String(pid)}.${'b'.repeat(64)}.key`), 'key'); expect(await wayInto('claude-code', { pid }, { home, reader: { sessions: () => rows, log: () => log } })).toBeUndefined()
     // What is said there is read before its next step. Nothing but a key in its window ends its turn.
-    expect((await way())!.ways).toEqual({ steer: true, stop: 'no-entry' }); expect((await way())!.stop).toBeUndefined()
+    expect((await way())!.ways).toEqual({ steer: true, stop: 'no-entry', recall: 'no-entry' }); expect((await way())!.stop).toBeUndefined()
     on('darwin'); expect(await way()).toBeUndefined(); on('win32')
     // One that has written nothing down there takes none of the others with it.
     const other = `claude-code:${OTHER}`, all = await nativeRoutes('claude-code', [{ id: other, harness: 'claude-code', pid: 2 ** 22 + 1, state: 'idle' }, rows[0]] as never, { home, reader: { sessions: () => rows, log: () => log }, skip: [], current: () => true } as never); expect([...all.keys()]).toEqual([`claude-code:${ID}`])
@@ -143,7 +143,7 @@ describe('Codex', () => {
     signedIn = true
     shared.askCodex.mockResolvedValue(undefined)
     const noSrv = (await way())!
-    expect(noSrv.ways).toEqual({ queue: true, steer: 'no-server', stop: 'no-server' })
+    expect(noSrv.ways).toEqual({ queue: true, steer: 'no-server', stop: 'no-server', recall: true })
     expect(await noSrv('wait after turn', 'steer')).toEqual({ delivered: 'queued', until: 'turn' })
     expect(sent).toEqual([['queue', '--thread', ID, '--message=wait after turn', '--resume']])
     expect(await noSrv.stop!()).toEqual({ ok: false, code: 'no-stop', why: 'no-server' })
@@ -158,7 +158,7 @@ describe('Codex', () => {
     })
     at.record(path)
     const send = (await wayInto('codex', { state }, { home, reader: reader2 }))!
-    expect(send.ways).toEqual({ queue: true, steer: true, stop: true })
+    expect(send.ways).toEqual({ queue: true, steer: true, stop: true, recall: true })
     expect(await send('mid-turn', 'steer')).toEqual({ delivered: 'steered' })
 
     // Sign out before stop -> stopCodex checks codexReady and refuses as closed without calling turn/interrupt
@@ -224,7 +224,7 @@ describe('Codex', () => {
   })
 
   it('takes words into the turn at hand, and lets it be ended, only where the server its windows share has the session open; that one is not asked with each report', async () => {
-    const none = { steer: 'no-server', queue: true, stop: 'no-server' }, all = { steer: true, queue: true, stop: true }, reader = {}
+    const none = { steer: 'no-server', queue: true, stop: 'no-server', recall: true }, all = { steer: true, queue: true, stop: true, recall: true }, reader = {}
     for (const told of [undefined, { sent: true }, { refused: 'no' }, { result: { data: [OTHER] } }, { result: {} }, { result: { data: 7 } }]) { serves({ 'thread/loaded/list': told }); expect((await session())!.ways, JSON.stringify(told)).toEqual(none) }
     shared.askCodex.mockRejectedValue(new Error('gone')); expect((await session())!.ways).toEqual(none)
     serves(HAS); const asked = (): number => shared.askCodex.mock.calls.length, before = asked(); let now = Date.now(); vi.spyOn(Date, 'now').mockImplementation(() => now)
@@ -286,7 +286,7 @@ describe('Pi Web', () => {
 
   const works = (path: string): object => ({ running: true, state: { sessionId: ID, sessionFile: path, isStreaming: true } })
   it('takes the words at once, or while it works into the turn it is in, or after that', async () => {
-    const calm = await session(); expect(await calm.way!('go on')).toEqual({ delivered: 'steered' }); expect(calm.posted).toEqual([{ type: 'prompt', message: 'go on', streamingBehavior: 'followUp' }]); expect(calm.way!.ways).toEqual({ steer: true, queue: true, stop: true })
+    const calm = await session(); expect(await calm.way!('go on')).toEqual({ delivered: 'steered' }); expect(calm.posted).toEqual([{ type: 'prompt', message: 'go on', streamingBehavior: 'followUp' }]); expect(calm.way!.ways).toEqual({ steer: true, queue: true, stop: true, recall: 'no-entry' })
     const busy = await session({ state: works }); for (const mode of [undefined, 'queue']) expect(await busy.way!('go on', mode)).toEqual({ delivered: 'queued', until: 'turn' })
     expect(await busy.way!('go on', 'steer')).toEqual({ delivered: 'queued', until: 'step' }); expect(busy.posted.map(one => (one as { streamingBehavior: string }).streamingBehavior)).toEqual(['followUp', 'followUp', 'steer'])
   })

@@ -564,12 +564,14 @@ describe('a page that another machine brings', () => {
     expect([long.state!.length, long.why!.length, long.model!.length, long.effort!.length, long.todos!.length, long.todos![0]!.content.length]).toEqual([32, 32, 200, 32, 200, 1000])
   })
 
-  it('has what waits for its session, each saying with the number it was sent under; one of another form is left out and takes nothing else with it', () => {
+  it('has what waits for its session, each saying with the number it was sent under or its said id; one of another form is left out and takes nothing else with it', () => {
     const queued = [{ text: 'and the lids', at: 5 }, { text: 'go', at: 6, request_id: 'r-1', cut: true }]
-    for (const waits of [queued, []]) expect(brought({ events: [], queued: waits })).toStrictEqual({ events: [], queued: waits })
+    const recallQueued = [{ said: 'r-1', at: 5 }, { said: 'r-2', at: 6, lost: 'busy' }]
+    for (const waits of [queued, recallQueued, []]) expect(brought({ events: [], queued: waits })).toStrictEqual({ events: [], queued: waits })
     expect(brought({ events: [], queued: 'x' })).toStrictEqual({ events: [] })
-    expect(brought({ events: [], queued: [null, 'x', { text: 5, at: 5 }, { text: 'a' }, { text: 'a', at: 'x' }, { text: 'b', at: 7, request_id: 'a b', cut: 1, by: 'x' }] })).toStrictEqual({ events: [], queued: [{ text: 'b', at: 7 }] })
+    expect(brought({ events: [], queued: [null, 'x', { text: 5, at: 5 }, { text: 'a' }, { text: 'a', at: 'x' }, { text: 'b', at: 7, request_id: 'a b', cut: 1, by: 'x' }, { said: 'a', at: 'x' }, { said: 'a b', at: 7 }, { said: 'r-3', at: 8, lost: 'ok-why', by: 'x' }] })).toStrictEqual({ events: [], queued: [{ text: 'b', at: 7 }, { said: 'r-3', at: 8, lost: 'ok-why' }] })
     expect(brought({ events: [], queued: Array.from({ length: 60 }, (_, at) => ({ text: 'a', at })) })!.queued).toHaveLength(50)
+    expect(brought({ events: [], queued: Array.from({ length: 60 }, (_, at) => ({ said: `r-${at}`, at })) })!.queued).toHaveLength(50)
   })
 
   it('is none when anything it needs is missing or of another form', () => {
@@ -630,9 +632,12 @@ describe('what waits for a Claude Code session that is at work', () => {
 
   it('is looked for at the end of its log alone, however long that is', () => { expect(left(line('enqueue', 'one'), { type: 'x', filler: 'x'.repeat(17 * 1024 * 1024) }, line('enqueue', 'two'))).toEqual(['two']) })
 
-  it('is told no longer than was asked for, with the number it was sent under', () => {
+  it('is told no longer than was asked for, with the number it was sent under, and also supports textless said entries deduplicated at 50', () => {
     const waiting = [{ text: 'and the lids', at: 5, place: 0 }, { text: 'go', at: 6, request_id: 'r-1' }]; expect(queuedOn(waiting, { limit: 1, chars: 3, skip: 2 })).toStrictEqual([{ text: 'and', at: 5, cut: true }, { text: 'go', at: 6, request_id: 'r-1' }])
     expect(queuedOn(Array.from({ length: 60 }, (_, at) => ({ text: 'a', at })), ALL)).toHaveLength(50)
+    const saidOnly = [{ said: 'r-1', at: 6 }, { said: 'r-1', at: 7 }, { said: 'r-2', at: 8, lost: 'unsure' }]
+    expect(queuedOn(saidOnly)).toStrictEqual([{ said: 'r-1', at: 6 }, { said: 'r-2', at: 8, lost: 'unsure' }])
+    expect(queuedOn(Array.from({ length: 60 }, (_, at) => ({ said: `s-${at}`, at })))).toHaveLength(50)
   })
 })
 
