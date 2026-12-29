@@ -383,7 +383,10 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
       else if (typeof row.session === 'string') recalledOutside.add(recallKey(row.session, row.said, row.by))
     } else if (row.do === 'held-sent' && typeof row.request_id === 'string') {
       const prior = outcomes.get(row.request_id)
-      if (prior !== undefined && typeof row.window === 'string') prior.window = row.window
+      if (prior !== undefined) {
+        if (typeof row.window === 'string') prior.window = row.window
+        if (row.native === true) prior.native = true
+      }
     }
   }
 
@@ -556,8 +559,56 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
   /** Whether the windows of this machine are typed into, or this one is (re-checks `no-typing` kill switch). */
   const types = session => canType() && (says || consoles?.(session) !== undefined)
 
-  /** Flush one reporter-held owner message into its window with full pre-key re-checks and crash-safe begin marker. */
-  const typeHeldIntoWindow = (entry, { stillActive, stillAllowed, markTyping }) => alone(async () => {
+  /** Whether this session can receive a held message right now (Pi Web checks its live loopback route; windows check typing). */
+  const canDeliverHeld = session => session.startsWith('pi-web:') ? native?.(session) !== undefined : types(session)
+
+  /** Flush one reporter-held owner message into Pi Web (native loopback) or a window with full pre-send re-checks and crash-safe begin marker. */
+  const typeHeldIntoWindow = (entry, { stillActive, stillAllowed, markTyping }) => {
+    if (entry.session.startsWith('pi-web:')) {
+      return (async () => {
+        if (!stillActive()) return { hold: 'busy', untouched: true }
+        if (!stillAllowed()) return { hold: canDeliverHeld(entry.session) ? 'access' : 'closed', untouched: true }
+        const sendNative = native?.(entry.session)
+        if (sendNative === undefined) return { hold: 'closed', untouched: true }
+        const way = wayTo(entry.session)
+        let mine, began = false
+        typing.add(entry.session)
+        try {
+          const { untouched, ...told } = await Promise.resolve().then(() => sendNative(entry.text, {
+            since,
+            mode: 'queue',
+            ifIdle: true,
+            begun: (size, row) => {
+              began = true
+              markTyping(size)
+              write({
+                do: 'held-send', request_id: entry.said, session: entry.session, native: true, log_from: size,
+                browser: { name: entry.browser.name, mark: entry.browser.mark.slice(0, 8) },
+                characters: [...entry.text].length, typed: true,
+              })
+              mine = way.expect(entry.said, entry.text, size, { still: atRest(row), peer: false })
+            },
+          })).catch(() => ({ code: 'window', why: 'unsent' }))
+          const typed = began && !untouched
+          follow(entry.session)
+          if (mine !== undefined) { if (typed) way.typed(mine, told.delivered !== undefined); else way.withdraw(mine) }
+          if (told.delivered !== undefined) {
+            const prev = outcomes.get(entry.said)
+            if (prev !== undefined) prev.native = true
+            write({ do: 'held-sent', request_id: entry.said, session: entry.session, native: true, delivered: told.delivered })
+            return { delivered: told.delivered }
+          }
+          if (typed) {
+            write({ do: 'held-unsent', request_id: entry.said, session: entry.session, native: true })
+            return { hold: 'unsure', touched: true }
+          }
+          return { hold: told.code === 'busy' ? 'busy' : told.why ?? 'closed', untouched: true }
+        } finally {
+          typing.delete(entry.session)
+        }
+      })()
+    }
+    return alone(async () => {
     if (!stillActive()) return { hold: 'busy', untouched: true }
     if (!stillAllowed()) return { hold: types(entry.session) ? 'access' : 'off', untouched: true }
     const all = formatWindowWithPictures(entry.text, (entry.files ?? []).map(({ path }) => path), entry.atConsole)
@@ -624,9 +675,10 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
         typing.delete(entry.session)
       }
     })
-  })
+    })
+  }
   const heldQueue = heldWindowQueue(folder, log, {
-    letIn, types, logOf, since, note: write, changed: () => onChanged?.(), dropFiles: drop, now, holdMs, lostKeepMs,
+    letIn, types, canDeliver: canDeliverHeld, logOf, since, note: write, changed: () => onChanged?.(), dropFiles: drop, now, holdMs, lostKeepMs,
     typeHeld: typeHeldOverride ?? typeHeldIntoWindow,
   })
   /** Ends the turn of a session in a window. */
@@ -716,17 +768,7 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
         return over(line, answered.delivered !== undefined, answered, files)
       }
       const sendNative = nativeRoute()
-      if (sendNative !== undefined) {
-        const way = wayTo(session); let mine, logFrom, queueId
-        typing.add(session)
-        const { untouched, ...told } = await Promise.resolve().then(() => sendNative(text, { since, mode, begun: (size, row) => { logFrom = size; begin({ ...line, native: true, log_from: size }); mine = way.expect(id, text, size, { still: atRest(row), peer: session.startsWith('claude-code:') }) }, queued: qid => { if (typeof qid === 'string') queueId = qid } }))
-          .catch(() => ({ code: 'window', why: 'unsent' })).finally(() => { typing.delete(session) })
-        const typed = mine !== undefined && !untouched
-        follow(session)
-        if (mine !== undefined) { if (typed) way.typed(mine, told.delivered !== undefined); else way.withdraw(mine) }
-        return over({ ...line, native: true, ...(logFrom !== undefined ? { log_from: logFrom } : {}), ...(queueId !== undefined ? { queue_id: queueId } : {}) }, typed, told, files)
-      }
-      if (mode === 'queue' && theirs && (session.startsWith('claude-code:') || session.startsWith('antigravity:'))) {
+      if (mode === 'queue' && theirs && (session.startsWith('pi-web:') ? sendNative !== undefined : sendNative === undefined && (session.startsWith('claude-code:') || session.startsWith('antigravity:')))) {
         const queued = heldQueue.hold({
           session, said: id, text, words, files, browser, speaker: who, by: delegateBy, atConsole: atConsole(),
         })
@@ -736,6 +778,16 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
         write(note)
         onChanged?.()
         return queued
+      }
+      if (sendNative !== undefined) {
+        const way = wayTo(session); let mine, logFrom, queueId
+        typing.add(session)
+        const { untouched, ...told } = await Promise.resolve().then(() => sendNative(text, { since, mode, begun: (size, row) => { logFrom = size; begin({ ...line, native: true, log_from: size }); mine = way.expect(id, text, size, { still: atRest(row), peer: session.startsWith('claude-code:') }) }, queued: qid => { if (typeof qid === 'string') queueId = qid } }))
+          .catch(() => ({ code: 'window', why: 'unsent' })).finally(() => { typing.delete(session) })
+        const typed = mine !== undefined && !untouched
+        follow(session)
+        if (mine !== undefined) { if (typed) way.typed(mine, told.delivered !== undefined); else way.withdraw(mine) }
+        return over({ ...line, native: true, ...(logFrom !== undefined ? { log_from: logFrom } : {}), ...(queueId !== undefined ? { queue_id: queueId } : {}) }, typed, told, files)
       }
       const all = formatWindowWithPictures(text, files.map(({ path }) => path), atConsole())
       let window, mine, way
@@ -806,7 +858,7 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
     const who = readSpeaker(one.speaker)
     if (who?.kind !== 'owner' || who.via !== undefined) return undefined
     if ((one.by ?? '') !== (by ?? '')) return undefined
-    return { queueId: typeof one.queue_id === 'string' ? one.queue_id : undefined, place: one.place, logFrom: one.log_from, window: one.window, recalled: one.recalled === true }
+    return { queueId: typeof one.queue_id === 'string' ? one.queue_id : undefined, place: one.place, logFrom: one.log_from, window: one.window, native: one.native === true, recalled: one.recalled === true }
   }
   const markRecalled = (said, session, by) => {
     const one = outcomes.get(said)

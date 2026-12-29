@@ -292,6 +292,7 @@ async function piStands(home, reader, server, id, valid) {
 async function toPi(home, reader, server, row, id, text, valid, helpers) {
   const { not, from, works } = await piStands(home, reader, server, id, valid)
   if (not !== undefined) return not
+  if (helpers.ifIdle && works) return { code: 'busy', untouched: true }
   helpers.begun(from, row)
   const steer = helpers.mode === 'steer'
   const response = await piRequest(server, 'agent/' + id, { type: 'prompt', message: text, streamingBehavior: steer ? 'steer' : 'followUp' })
@@ -355,7 +356,7 @@ export async function nativeRoutes(kind, rows, { home, reader, skip, typing = ()
           recall: queueId => recallCodex(home, reader, file, id, queueId, valid),
         }))
       } else if (kind === 'pi-web') {
-        routes.set(row.id, Object.assign((text, helpers) => toPi(home, reader, server, row, id, text, valid, helpers), { ways: { steer: true, queue: true, stop: true, recall: 'no-entry' }, stop: () => stopPi(home, reader, server, id, valid) }))
+        routes.set(row.id, Object.assign((text, helpers) => toPi(home, reader, server, row, id, text, valid, helpers), { ways: { steer: true, queue: true, stop: true, recall: true }, stop: () => stopPi(home, reader, server, id, valid) }))
       }
     } catch { /* this row stays readable */ }
   }

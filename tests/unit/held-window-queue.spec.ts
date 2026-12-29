@@ -372,4 +372,80 @@ describe('reporter-held window queue (TASK-172 Step 2)', () => {
       ways: { recall: true }, machine: { id: 'm1', name: 'Mac', seenAt: Date.now() }, reporter: 'm1-h1',
     }, false, true)).toEqual({ steer: 'off', stop: 'off', recall: true })
   })
+
+  it('holds Pi Web mode=queue in the same shared heldWindowQueue (even when says=false), recalls #1, flushes #2 with mode=queue & ifIdle=true, persists native across restart, and reconciles array message.content on crash', async () => {
+    const { home, folder, logPath } = setupFolder()
+    const PI = 'pi-web:11111111-2222-4333-8444-555555555555'
+    let now = 1_700_000_000_000
+    let piUp = true
+    let piBusy = true
+    const calls: Array<{ text: string; mode: string; ifIdle?: boolean }> = []
+    const nativeSend = async (text: string, helpers: { mode?: string; ifIdle?: boolean; begun: (size: number, row: object) => void }) => {
+      calls.push({ text, mode: helpers.mode ?? '', ifIdle: helpers.ifIdle })
+      if (helpers.ifIdle && piBusy) return { code: 'busy', untouched: true }
+      helpers.begun(statSync(logPath).size, { id: PI, state: piBusy ? 'working' : 'idle' })
+      return { delivered: 'steered' }
+    }
+    const makeSayer = () => sayer(home, folder, () => undefined, {
+      says: false, // Pi Web runs via --send-to pi-web without keyboard typing!
+      now: () => now,
+      logOf: () => logPath,
+      native: id => (id === PI && piUp ? nativeSend : undefined),
+    })
+    const s = makeSayer()
+
+    // 1. mode='steer' goes straight through to Pi Web immediately
+    expect(await s({ session: PI, text: 'pi steer now', mode: 'steer', request_id: 'pi-s1', browser: BROWSER, speaker: OWNER, by: 'del-A' }))
+      .toEqual({ delivered: 'steered' })
+    expect(calls).toEqual([{ text: 'pi steer now', mode: 'steer', ifIdle: undefined }])
+    calls.length = 0
+
+    // 2. mode='queue' holds in shared held-queue.json (NOT sent to Pi Web followUp!)
+    expect(await s({ session: PI, text: 'pi secret 1', mode: 'queue', request_id: 'pi-q1', browser: BROWSER, speaker: OWNER, by: 'del-A' }))
+      .toEqual({ delivered: 'queued', until: 'turn' })
+    expect(await s({ session: PI, text: 'pi secret 2', mode: 'queue', request_id: 'pi-q2', browser: BROWSER, speaker: OWNER, by: 'del-A' }))
+      .toEqual({ delivered: 'queued', until: 'turn' })
+    expect(calls).toEqual([])
+    expect(s.heldQueued(PI)).toEqual([{ text: 'pi secret 1', at: now, request_id: 'pi-q1', said: 'pi-q1' }, { text: 'pi secret 2', at: now, request_id: 'pi-q2', said: 'pi-q2' }])
+
+    // 3. Recall #1 while held (wrong delegate rejected, right delegate succeeds & removes plaintext)
+    expect(await s.recallHeld(PI, 'pi-q1', 'del-B')).toEqual({ ok: true, recalled: false, why: 'gone' })
+    expect(await s.recallHeld(PI, 'pi-q1', 'del-A')).toEqual({ ok: true, recalled: true })
+    expect(s.heldQueued(PI)).toEqual([{ text: 'pi secret 2', at: now, request_id: 'pi-q2', said: 'pi-q2' }])
+    expect(readFileSync(join(folder, 'held-queue.json'), 'utf8')).not.toContain('pi secret 1')
+
+    // 4. While Pi Web server is down (native undefined), stays held (lastWhy='closed')
+    piUp = false
+    await Promise.all(s.flushHeld([{ id: PI, state: 'idle' }]))
+    expect(calls).toEqual([])
+    expect(s.heldQueued(PI)).toEqual([{ text: 'pi secret 2', at: now, request_id: 'pi-q2', said: 'pi-q2' }])
+
+    // 5. Pi Web server back, row says idle, but live piStands reports busy -> untouched, stays held, passes mode:'queue'!
+    piUp = true
+    piBusy = true
+    await Promise.all(s.flushHeld([{ id: PI, state: 'idle' }]))
+    expect(calls).toEqual([{ text: 'pi secret 2', mode: 'queue', ifIdle: true }])
+    expect(s.heldQueued(PI)).toEqual([{ text: 'pi secret 2', at: now, request_id: 'pi-q2', said: 'pi-q2' }])
+
+    // 6. Pi Web truly at rest -> flushes #2 via nativeSend with mode:'queue', clears held-queue.json, and lookupQueued knows native=true even after restart!
+    piBusy = false
+    await Promise.all(s.flushHeld([{ id: PI, state: 'idle' }]))
+    expect(s.heldQueued(PI)).toEqual([])
+    expect(readFileSync(join(folder, 'held-queue.json'), 'utf8')).not.toContain('pi secret 2')
+    expect(s.lookupQueued(PI, 'pi-q2', 'del-A')?.native).toBe(true)
+    const sReload = makeSayer()
+    expect(sReload.lookupQueued(PI, 'pi-q2', 'del-A')?.native).toBe(true)
+
+    // 7. Crash recovery for Pi Web array-format message.content: entry stuck with typing marker is reconciled as sent (NOT lost:'unsure')
+    const crashBefore = statSync(logPath).size
+    writeFileSync(join(folder, 'held-queue.json'), JSON.stringify([{
+      session: PI, text: 'pi crash array msg', at: now,
+      request_id: 'pi-q3', said: 'pi-q3', by: 'del-A', typing: { logFrom: crashBefore, at: now },
+    }]), { mode: 0o600 })
+    writeFileSync(logPath, readFileSync(logPath, 'utf8') + JSON.stringify({
+      type: 'message', message: { role: 'user', content: [{ type: 'text', text: 'pi crash array msg' }] },
+    }) + '\n')
+    const sAfterCrash = makeSayer()
+    expect(sAfterCrash.heldQueued(PI)).toEqual([])
+  })
 })

@@ -16,7 +16,8 @@ export const HOLD_MS = 24 * 60 * 60_000
 export const LOST_KEEP_MS = 7 * 24 * 60 * 60_000
 const MAX_HELD = 50
 const VALID_LOST = new Set(['busy', 'closed', 'draft', 'dialog', 'off', 'access', 'unsure'])
-const bare = text => String(text).replace(/\s+/g, '')
+const contentText = v => typeof v === 'string' ? v : Array.isArray(v) ? v.map(p => typeof p === 'string' ? p : typeof p?.text === 'string' ? p.text : '').join('') : ''
+const bare = text => contentText(text).replace(/\s+/g, '')
 
 function normalizeLost(why) {
   if (typeof why === 'string' && VALID_LOST.has(why)) return why
@@ -34,6 +35,7 @@ export function heldWindowQueue(folder, log, deps) {
   const {
     letIn,
     types,
+    canDeliver = types,
     logOf,
     since,
     typeHeld,
@@ -251,14 +253,14 @@ export function heldWindowQueue(folder, log, deps) {
     inFlight.set(head.said, flight)
     const run = async () => {
       try {
-        // Re-check still present & active right before entering the window lock.
+        // Re-check still present & active right before entering the window/native delivery lock.
         if (!items.includes(head) || head.lost !== undefined) { done('held'); return }
-        if (!types(session)) { setWhy(head, 'off'); done('held'); return }
+        if (!canDeliver(session)) { setWhy(head, session.startsWith('pi-web:') ? 'closed' : 'off'); done('held'); return }
         if (!browserOk(head)) { setWhy(head, 'access'); done('held'); return }
 
         const res = await typeHeld(head, {
           stillActive: () => items.includes(head) && head.lost === undefined,
-          stillAllowed: () => types(session) && browserOk(head),
+          stillAllowed: () => canDeliver(session) && browserOk(head),
           markTyping: logFrom => {
             head.typing = { at: clock(), logFrom }
             persist()
@@ -330,7 +332,7 @@ export function heldWindowQueue(folder, log, deps) {
       if (row === undefined || row.why === 'exited') { setWhy(entry, 'closed'); continue }
       if (row.why === 'dialog') { setWhy(entry, 'dialog'); continue }
       if (!turnAtRest(row)) { setWhy(entry, 'busy'); continue }
-      if (!types(session) || row.mute === 'off') { setWhy(entry, 'off'); continue }
+      if (!canDeliver(session) || row.mute === 'off') { setWhy(entry, row.mute === 'off' ? 'off' : session.startsWith('pi-web:') ? 'closed' : 'off'); continue }
       if (!browserOk(entry)) { setWhy(entry, 'access'); continue }
       started.push(flushOne(session, entry))
     }
