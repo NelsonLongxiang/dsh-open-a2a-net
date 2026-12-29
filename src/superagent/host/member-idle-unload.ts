@@ -17,8 +17,8 @@
  */
 export const IDLE_UNLOAD_ENV = 'DSH_SUPERAGENT_IDLE_UNLOAD'
 export const IDLE_UNLOAD_SWEEP_INTERVAL_MS = 5 * 60 * 1000
-/** What the host still does at a session's end holds it for a moment more: after this its memory can be given back. */
-export const IDLE_UNLOAD_SETTLE_MS = 1_000
+/** What the host still does at a session's end holds it for a few seconds more (projection-cache and subprocess timers run up to 5 s): after this its memory can be given back. */
+export const IDLE_UNLOAD_SETTLE_MS = 6_000
 /** Upper bound on the resume owed to a wake that waited through a release; a slower one is left to that waiter's own retry. */
 export const IDLE_UNLOAD_RESUME_TIMEOUT_MS = 30 * 1000
 /** How long a sweep waits for one unload: what a plugin still does at a session's end may never finish, and the others are due as well. */

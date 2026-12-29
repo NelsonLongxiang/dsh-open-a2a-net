@@ -20,7 +20,7 @@ import WebServer from '@deepseek-ai/dsh-host-webserver'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { apply, Config as ConfigSchema, type Config } from '../../src/index.ts'
-import { IDLE_UNLOAD_SWEEP_INTERVAL_MS } from '../../src/superagent/host/member-idle-unload.ts'
+import { IDLE_UNLOAD_SETTLE_MS, IDLE_UNLOAD_SWEEP_INTERVAL_MS } from '../../src/superagent/host/member-idle-unload.ts'
 import { issueOwnerDelegate } from '../../src/superagent/host/owner-delegate.ts'
 import { countLogHeapBytes } from '../../src/log-heap-estimate.ts'
 import {
@@ -1147,6 +1147,22 @@ describe('#1488 a wake refusal that memory does not lift', () => {
       expect(coordinator.lastingRefusal(seat)?.reason).toBe(reason)
     } finally {
       coordinator.dispose()
+    }
+  })
+
+  it('collectGarbage reports before/after/ms on success and surfaces errors instead of swallowing them', () => {
+    const ok = collectGarbage()
+    expect(ok).toMatchObject({ ok: true, beforeBytes: expect.any(Number), afterBytes: expect.any(Number), durationMs: expect.any(Number) })
+    expect(IDLE_UNLOAD_SETTLE_MS).toBeGreaterThanOrEqual(5_000)
+
+    const prevGc = (globalThis as { gc?: () => void }).gc
+    ;(globalThis as { gc?: () => void }).gc = () => { throw new Error('gc-boom') }
+    try {
+      const failed = collectGarbage()
+      expect(failed).toMatchObject({ ok: false, beforeBytes: expect.any(Number), durationMs: expect.any(Number), error: 'gc-boom' })
+    } finally {
+      if (prevGc === undefined) delete (globalThis as { gc?: () => void }).gc
+      else (globalThis as { gc?: () => void }).gc = prevGc
     }
   })
 })

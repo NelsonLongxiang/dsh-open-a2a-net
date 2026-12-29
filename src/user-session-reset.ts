@@ -93,7 +93,9 @@ export interface SessionResetDeps {
   /** What the host says goes on in a session, the schedules that will wake it among it. */
   activity(id: string): Promise<ReadonlyArray<{ readonly kind: string; readonly items: ReadonlyArray<{ readonly label?: string }> }>>
   /** What the host derives from a session's log, loaded or not, and whether somebody stopped it (`stopped`). */
-  projections(id: string): Promise<Readonly<Record<string, unknown>>>
+  projections(id: string, opts?: { readonly allowCache?: boolean }): Promise<Readonly<Record<string, unknown>>>
+  /** Called after `look` finishes so cold-read caches populated by the host or reset plugin are dropped right away. */
+  afterLook?(id: string): void
   goals(): ResetGoals | undefined
   /** Throws when the host has no such model any more. */
   hasModel(choice: ModelChoice): Promise<unknown>
@@ -212,12 +214,12 @@ export class SessionResets {
         ...(hangs.goal !== undefined ? { goal: { objective: hangs.goal.objective, phase: hangs.goal.phase } } : {}), ...(hangs.model !== undefined ? { model: hangs.model } : {}),
         ...(hangs.permission !== undefined ? { permission: hangs.permission } : {}), ...(hangs.plans ? { plan: true as const } : {}), ...(hangs.stopped ? { stopped: true as const } : {}), ...told(),
       }
-    } catch (error) { return await not({ code: 'not-resettable', error: reason(error) }) }
+    } catch (error) { return await not({ code: 'not-resettable', error: reason(error) }) } finally { d.afterLook?.(id) }
   }
 
   /** What hangs on it. What is seen there is not missing: a reset that a stop of the host broke off cannot say how far it came, and something may have been put back since. */
   private async looked(id: string): Promise<Hanging> {
-    const last = this.d.last.get(id), hangs = await this.hanging(id), name = ({ what, was, key }: Missing): string => key ?? `${what} ${was}`
+    const last = this.d.last.get(id), hangs = await this.hanging(id, true), name = ({ what, was, key }: Missing): string => key ?? `${what} ${was}`
     // What another reset did meanwhile is not told by a log that was read before it.
     if (last?.missing === undefined || RUNNING.has(last.step) || this.d.last.get(id) !== last) return hangs
     const { missing } = last, there = new Set([...this.own(hangs), ...this.words(hangs), ...this.keptWords(this.d.kept.of(id))].map(name)), still = missing.filter(part => !there.has(name(part)))
@@ -280,9 +282,10 @@ export class SessionResets {
     // What is not wanted is what waits at this moment: whatever comes from here on is new.
     const unwanted: Unwanted | undefined = drop ? { kept: d.kept.of(id), queued: inbox && new Set([...inbox.nextStep, ...inbox.nextTurn].map(message => String(message.id))) } : undefined
     await d.alone(id, async () => {
+      try {
       const before = await this.unfinished(id)
       if (before !== undefined) throw new Error(before.error)
-      const found = await this.hanging(id)
+      const found = await this.hanging(id, false)
       this.known(found)
       const hangs = unwanted === undefined ? found : await this.takeBack(id, found, unwanted), was = d.agent(id), kept = d.kept.of(id), waited = this.words(hangs)
       let earlier = d.last.get(id)?.missing ?? [], parts: Part[] = [...this.own(hangs), ...waited]
@@ -311,6 +314,7 @@ export class SessionResets {
       } catch (error) { part.why = reason(error) }
       missing()
       if (failed !== undefined) throw failed.error
+      } finally { d.afterLook?.(id) }
     })
   }
 
@@ -337,8 +341,8 @@ export class SessionResets {
     return done.releaseWarning !== undefined ? { stays: String(done.releaseWarning) } : {}
   }
 
-  private async hanging(id: string): Promise<Hanging> {
-    const agent = this.d.agent(id), { goal, modelSelection, inbox, permissions, plan, stopped } = await this.d.projections(id) as {
+  private async hanging(id: string, allowCache = false): Promise<Hanging> {
+    const agent = this.d.agent(id), { goal, modelSelection, inbox, permissions, plan, stopped } = await this.d.projections(id, { allowCache }) as {
       readonly goal?: { readonly goal?: Goal } | null; readonly modelSelection?: { readonly next?: ModelChoice | null } | null; readonly inbox?: Readonly<Record<string, readonly Message[] | undefined>>
       readonly permissions?: { readonly currentValue: string }; readonly plan?: { readonly active: boolean; readonly pending: boolean }; readonly stopped?: boolean
     }

@@ -109,6 +109,21 @@ describe('a session in code mode on DSH 0.3.0, where the registry answers with r
     expect(toolNames(ctx.tools, key)).toEqual(['superagent_route', 'read'])
     expect(warned).toEqual([expect.stringContaining('no more roots')])
   })
+
+  it('disposes the probe setRoot effect immediately so the first session is never pinned by Cordis outer stack', async () => {
+    let disposed = 0
+    class TrackedTools extends ToolsOf030 {
+      override setRoot(reg: Parameters<ToolsOf030['setRoot']>[0]) {
+        super.setRoot(reg)
+        return () => { disposed += 1 }
+      }
+    }
+    const { ctx, agent, key } = await host(TrackedTools as unknown as typeof ToolRuntime)
+    const toolSource = toolSourceOf(ctx, { warn: () => {} })
+    expect(toolNames(toolSource(agent.ctx), key)).toEqual(expect.arrayContaining(['read', 'bash']))
+    expect(disposed).toBe(1)
+    expect(toolNames(toolSource(), key)).toEqual(expect.arrayContaining(['read', 'bash']))
+  })
 })
 
 describe('assistant MCP catalogue visibility', () => {
