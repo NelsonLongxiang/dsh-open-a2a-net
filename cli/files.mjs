@@ -56,7 +56,7 @@ export function filesHere({ home, folder, of }) {
     const handed = () => { const event = read(log, { before: place + 1, limit: 1, chars: Infinity }).events.at(-1); return event?.seq === place && handsOver(event, path) }
     try {
       const { got, beyond } = await ofSession(async (...where) => {
-        const { real, stat, closed } = find(...where), first = version === undefined && (look ? stat.isDirectory() : stat.isFile() && !closed)
+        const { real, stat } = find(...where), first = version === undefined && (look ? stat.isDirectory() : stat.isFile())
         if (first && await heldUp(real, look)) throw new FileRefusal(500, 'unreadable', 'that computer asks on its screen whether this program may read what lies there', { why: 'asks' })
         return await (look ? lookInto : openFile)(...where)
       }, String(path), {

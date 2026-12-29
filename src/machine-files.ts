@@ -6,7 +6,7 @@
 import type { ServerResponse } from 'node:http'
 import { pipeline, Readable } from 'node:stream'
 import type { MachineAsks } from './machine-asks.ts'
-import { FILE_PIECE_BYTES, FileRefusal, partAsked, typeOf, type AboutFile, type Shown } from './workspace-files.ts'
+import { FILE_PIECE_BYTES, FileRefusal, partAsked, typeOf, type AboutFile, type Entry } from './workspace-files.ts'
 
 /** How much of a file goes out at a time: the line of a machine may be a slow one. */
 export const AWAY_BYTES_MOST = 20 * 1024 * 1024
@@ -47,7 +47,15 @@ function aboutOf(value: unknown): AboutFile | undefined {
   const name = absolutePath.split(/[\\/]/).at(-1)!
   return { path, name, absolutePath, bytes, mtimeMs, version, type: typeOf(name) }
 }
-function shownOf(value: unknown): Shown | undefined {
+/** An older report program may still mark a file or folder `sealed: true` and refuse with 403 `sealed`. */
+type AwayEntry = Entry & { readonly sealed?: true }
+export type AwayShown = { readonly folder: string; readonly path: string } & (
+  | { readonly kind: 'folder'; readonly entries: readonly AwayEntry[]; readonly cut?: true }
+  | { readonly kind: 'file'; readonly bytes: number; readonly mtimeMs: number; readonly type: string; readonly absolutePath: string; readonly version: string; readonly sealed?: true }
+  | { readonly kind: 'other' }
+)
+
+function shownOf(value: unknown): AwayShown | undefined {
   const { folder, path, kind, entries, cut, sealed } = object(value)
   if (!line(folder) || !line(path)) return undefined
   if (kind === 'other') return { folder, path, kind }
@@ -91,7 +99,7 @@ async function brought({ asks, reporter, machine, session, file, gone }: Away, m
 }
 
 /** What there is at a path, on that machine; undefined when whoever asked is gone. */
-export async function lookAway(away: Away): Promise<{ readonly got: Shown; readonly beyond: boolean } | undefined> {
+export async function lookAway(away: Away): Promise<{ readonly got: AwayShown; readonly beyond: boolean } | undefined> {
   const came = await brought(away, { look: true }), got = shownOf(came?.shown)
   if (came === undefined) return undefined
   if (got === undefined) throw new Error(UNREADABLE)

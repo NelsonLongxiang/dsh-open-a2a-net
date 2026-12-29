@@ -92,12 +92,16 @@ describe('the files of a session', () => {
     const part = await h.get('file', ASKS, 'long.bin', { range: `bytes=0-${String(most - 1)}` }); expect(part.status).toBe(206); let bytes = 0; for await (const piece of part.body!) bytes += piece.length; expect(bytes).toBe(most)
   })
 
-  it('stay where they are when they lie elsewhere, are named like keys or passwords, or are none', async () => {
-    const h = await made(), beside = join(h.folder, '..', 'beside.txt'); writeFileSync(beside, 'not its own'); writeFileSync(join(h.folder, '.env'), 'KEY=mine'); symlinkSync(beside, join(h.folder, 'way-out'))
-    expect(await (await h.get('files', ASKS)).json()).toMatchObject({ entries: [{ name: 'pages' }, { name: '.env', kind: 'file', bytes: 8, sealed: true }, { name: 'way-out', kind: 'other' }] })
-    for (const [path, ...told] of [['../beside.txt', 403, 'outside'], [beside, 403, 'outside'], ['way-out', 403, 'outside'], ['.env', 403, 'sealed'], ['pages', 409, 'not-a-file'], ['', 409, 'not-a-file'], ['none', 404, 'not-found'], ['a\nb', 400, 'path']] as const) expect(await h.refusal(h.get('file', ASKS, path)), path).toEqual(told)
-    expect(h.lines().filter(({ outcome }) => outcome === 'refused').map(({ action, target, code }) => [action, target, code])).toEqual(['outside', 'outside', 'outside', 'sealed', 'not-a-file', 'not-a-file', 'not-found', 'path'].map(code => ['file', ASKS, code]))
-    expect(JSON.stringify(h.lines())).not.toMatch(/KEY|not its own/)
+  it('stay where they are when they lie elsewhere or are none, while .env and dotfiles in the folder are read normally', async () => {
+    const h = await made(), beside = join(h.folder, '..', 'beside.txt'); writeFileSync(beside, 'not its own'); writeFileSync(join(h.folder, '.env'), 'FAKE_KEY=demo'); symlinkSync(beside, join(h.folder, 'way-out'))
+    const listed = await (await h.get('files', ASKS)).json() as { entries: Record<string, unknown>[] }
+    expect(listed).toMatchObject({ entries: [{ name: 'pages' }, { name: '.env', kind: 'file', bytes: 13 }, { name: 'way-out', kind: 'other' }] })
+    expect(listed.entries.every(entry => !('sealed' in entry))).toBe(true)
+    const envRes = await h.get('file', ASKS, '.env')
+    expect([envRes.status, envRes.headers.get('cache-control'), envRes.headers.get('content-disposition'), await envRes.text()]).toEqual([200, 'private, no-store', "attachment; filename*=UTF-8''.env", 'FAKE_KEY=demo'])
+    for (const [path, ...told] of [['../beside.txt', 403, 'outside'], [beside, 403, 'outside'], ['way-out', 403, 'outside'], ['pages', 409, 'not-a-file'], ['', 409, 'not-a-file'], ['none', 404, 'not-found'], ['a\nb', 400, 'path']] as const) expect(await h.refusal(h.get('file', ASKS, path)), path).toEqual(told)
+    expect(h.lines().filter(({ outcome }) => outcome === 'refused').map(({ action, target, code }) => [action, target, code])).toEqual(['outside', 'outside', 'outside', 'not-a-file', 'not-a-file', 'not-found', 'path'].map(code => ['file', ASKS, code]))
+    expect(JSON.stringify(h.lines())).not.toMatch(/FAKE_KEY|not its own/)
   })
 
   it('are given from elsewhere as well when the session itself handed one over, for a delegate the owner allowed that', async () => {
@@ -120,10 +124,12 @@ describe('the files of a session', () => {
     }
     const looked = h.lines().filter(({ outcome }) => outcome === 'ok').map(({ file }) => String(file)); expect(looked.slice(0, 5)).toEqual([beside, beside, pictured, beside, 'pages/one.html'].map(path => expect.stringMatching(new RegExp(`${path.split('/').at(-1)!}$`))))
     expect(looked[0]!.startsWith('/')).toBe(true)
-    // Nothing that a person said, that it thought or gave to a tool, nothing without a place or at another, and no key.
-    for (const [path, at, ...told] of [[beside, undefined, 403, 'outside'], [beside, 0, 403, 'outside'], [beside, 1, 403, 'outside'], [beside, 3, 403, 'outside'], ['../beside.md', 99, 403, 'outside'], [pictured, 2, 403, 'outside'], [keys, 2, 403, 'sealed'], [base, 2, 403, 'outside'], [beside, 'x', 400, 'at'], [beside, -1, 400, 'at']] as const)
+    // Nothing that a person said, that it thought or gave to a tool, nothing without a place or at another; a handed-over .env is read like any other file.
+    for (const [path, at, ...told] of [[beside, undefined, 403, 'outside'], [beside, 0, 403, 'outside'], [beside, 1, 403, 'outside'], [beside, 3, 403, 'outside'], ['../beside.md', 99, 403, 'outside'], [pictured, 2, 403, 'outside'], [base, 2, 403, 'outside'], [beside, 'x', 400, 'at'], [beside, -1, 400, 'at']] as const)
       expect(await h.refusal(h.get('file', ASKS, path, { by, ...(at === undefined ? {} : { at }) })), `${path} ${String(at)}`).toEqual(told)
-    expect(await (await h.get('files', ASKS, keys, { by, at: 2 })).json()).toMatchObject({ kind: 'file', sealed: true })
+    const seenKeys = await (await h.get('files', ASKS, keys, { by, at: 2 })).json() as Record<string, unknown>
+    expect(seenKeys).toMatchObject({ kind: 'file' }); expect(seenKeys).not.toHaveProperty('sealed')
+    expect(await (await h.get('file', ASKS, keys, { by, at: 2 })).text()).toBe('KEY=mine')
     // Whoever may look into the folder alone is told what is missing, and so is a browser that is signed in here.
     await h.node.ctx.plugin(MockGuiConnection); const asked = `${h.node.baseUrl}/__dsh_a2a/user/session/file?${new URLSearchParams({ id: ASKS, path: beside, at: '2' }).toString()}`
     for (const headers of [{ 'x-dsh-owner-delegate': h.token('session.files') }, mockGuiLogin()]) { const none = await fetch(asked, { headers }); expect(none.status).toBe(403); expect(await none.json()).toMatchObject({ code: 'outside', needs: 'session.handed' }) }

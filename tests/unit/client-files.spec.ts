@@ -39,7 +39,7 @@ it('it closes what it opened, and a folder that is named by the way is none: it 
 it('it is tried once for a file, and not at all where nothing is read, nor on another system', async () => {
   for (const ends of ['exit', 'error'] as const) {
     const { ask, tried, notes } = await made(ends), { file, data } = await ask({ path: 'a.md' }); expect(Buffer.from(data as string, 'base64').toString()).toBe('# a'); expect(tried()).toHaveLength(1)
-    expect(await ask({ path: 'a.md', from: 1, to: 3, version: file.version })).toMatchObject({ from: 1, data: Buffer.from(' a').toString('base64') }); expect(await ask({ path: 'a.md', look: true })).toMatchObject({ shown: { bytes: 3 } }); expect(await ask({ path: '.env' })).toMatchObject({ refused: { code: 'sealed' } }); expect(await ask({ path: 'pages' })).toMatchObject({ refused: { code: 'not-a-file' } })
-    expect(tried()).toHaveLength(1); expect(notes()).toBe(2); as('linux'); expect(await ask({ path: 'a.md' })).toHaveProperty('data'); expect(await ask({ path: '', look: true })).toMatchObject({ shown: { kind: 'folder' } }); expect(tried()).toHaveLength(1); vi.mocked(spawn).mockReset(); as('darwin')
+    expect(await ask({ path: 'a.md', from: 1, to: 3, version: file.version })).toMatchObject({ from: 1, data: Buffer.from(' a').toString('base64') }); expect(await ask({ path: 'a.md', look: true })).toMatchObject({ shown: { bytes: 3 } }); expect(await ask({ path: '.env' })).toMatchObject({ from: 0, data: Buffer.from('x').toString('base64') }); expect(await ask({ path: 'pages' })).toMatchObject({ refused: { code: 'not-a-file' } })
+    expect(tried()).toHaveLength(2); expect(notes()).toBe(3); as('linux'); expect(await ask({ path: 'a.md' })).toHaveProperty('data'); expect(await ask({ path: '', look: true })).toMatchObject({ shown: { kind: 'folder' } }); expect(tried()).toHaveLength(2); vi.mocked(spawn).mockReset(); as('darwin')
   }
 })
