@@ -7,7 +7,7 @@
  */
 import { mkdtempSync, cleanupBeforeTempDirs } from '../temp-dirs.ts'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { generateKeyPairSync, createHash } from 'node:crypto'
+import { generateKeyPairSync, createHash, createPrivateKey } from 'node:crypto'
 import { mkdirSync, readFileSync, writeFileSync, readdirSync } from 'node:fs'
 import { ServerResponse } from 'node:http'
 import { totalmem } from 'node:os'
@@ -22,6 +22,7 @@ import WebServer from '@deepseek-ai/dsh-host-webserver'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { signCard } from '../../src/card.ts'
+import { signOriginClaim } from '../../src/origin-claim.ts'
 import { computeDefaultWakeMemoryBudgetMiB } from '../../src/wake-guard.ts'
 import { WIRE_ERROR_PAYLOAD_TOO_LARGE } from '../../src/transport-caps.ts'
 import { apply, CARD_TTL_MAX_MS, CARD_TTL_MIN_MS, TIMER_MAX_DELAY_MS, Config as ConfigSchema, type A2aSchedule, type Config } from '../../src/index.ts'
@@ -3310,4 +3311,196 @@ describe('idempotency window observability (0.5.36)', () => {
       await ctx.fiber.dispose()
     }
   })
+})
+
+describe('session rename over real apply() wiring', () => {
+  it('renames only the targeted session when two share the same name, updates list and card, and leaves routing and pinning intact', async () => {
+    const S1 = SessionId('session-1111111111111111'), S2 = SessionId('session-2222222222222222')
+    const byId = new Map<string, ReturnType<typeof makeAgent>>()
+    const titles = new Map<unknown, { title: string; source: { kind: string } }>()
+    class MultiAgents extends Service {
+      constructor(c: Context) { super(c, 'agents') }
+      list(): Agent[] { return [...byId.values()] }
+      get(id: Agent['id']): Agent | undefined { return byId.get(String(id)) }
+    }
+    class LiveTitleService extends Service {
+      constructor(c: Context) { super(c, 'sessionTitle') }
+      get(session: unknown): { title: string; source: { kind: string } } | undefined { return titles.get(session) }
+      rename(session: { events: unknown[] }, title: string): { title: string; source: { kind: string } } {
+        const snap = { title, source: { kind: 'user' } }
+        titles.set(session, snap)
+        session.events.push({ type: 'session/title', data: snap })
+        return snap
+      }
+    }
+    class OwnerConn extends Service {
+      readonly browserPeer = { id: 'owner' }
+      constructor(c: Context) { super(c, 'connection') }
+      admit(req: { headers: Record<string, unknown> }): { peer: { id: string } } | { rejection: 401 } {
+        return req.headers.cookie === 'login=ok' ? { peer: { id: 'owner' } } : { rejection: 401 }
+      }
+    }
+    const ctx = new Context()
+    await ctx.plugin(SystemPrompt)
+    await ctx.plugin(ToolRuntime)
+    await ctx.plugin(TimerService)
+    await ctx.plugin(WebServer, { host: '127.0.0.1', port: 0 })
+    await ctx.plugin(MultiAgents)
+    await ctx.plugin(LiveTitleService)
+    await ctx.plugin(OwnerConn)
+    const home = tmpHome()
+    apply(ctx, makeConfig({ sessionNodes: true, announce: true, dshHome: home }))
+    const port = (ctx as unknown as { webServer: WebServer }).webServer.port
+    try {
+      const a1 = replyingAgent(ctx); (a1 as { id: Agent['id'] }).id = S1
+      const a2 = replyingAgent(ctx); (a2 as { id: Agent['id'] }).id = S2
+      byId.set(String(S1), a1); byId.set(String(S2), a2)
+      titles.set(a1.session, { title: 'Same title', source: { kind: 'auto' } })
+      titles.set(a2.session, { title: 'Same title', source: { kind: 'auto' } })
+      ctx.emit('agent/created', { agent: a1 }); ctx.emit('agent/created', { agent: a2 })
+      await postJson(port, '/__dsh_a2a/join', { id: String(S1) })
+      await postJson(port, '/__dsh_a2a/join', { id: String(S2) })
+
+      // Rename S2 only via POST /__dsh_a2a/user/session/rename
+      const res = await globalThis.fetch(`http://127.0.0.1:${String(port)}/__dsh_a2a/user/session/rename`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', cookie: 'login=ok' },
+        body: JSON.stringify({ id: String(S2), name: 'North pier', speaker: { kind: 'owner', id: 'u1', name: 'Owner' }, request_id: 'wire-rn-1' }),
+      })
+      expect(res.status).toBe(200)
+      await expect(res.json()).resolves.toEqual({ ok: true, id: String(S2), name: 'North pier', shows: 'now', request_id: 'wire-rn-1' })
+
+      // User sessions list reflects new name on S2 and keeps S1 untouched
+      const listed = await (await globalThis.fetch(`http://127.0.0.1:${String(port)}/__dsh_a2a/user/sessions`, { headers: { cookie: 'login=ok' } })).json() as {
+        sessions: Array<{ id: string; name: string; can: string[] }>
+      }
+      expect(listed.sessions.find(s => s.id === String(S1))).toMatchObject({ name: 'Same title', can: expect.arrayContaining(['rename']) })
+      expect(listed.sessions.find(s => s.id === String(S2))).toMatchObject({ name: 'North pier', can: expect.arrayContaining(['rename']) })
+
+      // Direct routing to S2's team/id8 address still delivers to S2 after rename
+      const directRes = await globalThis.fetch(`http://127.0.0.1:${String(port)}/a2a/direct`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ team: 'dsh/22222222', message: 'after rename', caller_session: 'sess-caller', task_id: 'post-rename-1' }),
+      })
+      expect(directRes.status).toBe(200)
+      expect(a2.steer).toHaveBeenCalledTimes(1)
+      expect(a1.steer).not.toHaveBeenCalled()
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  }, 15_000)
+
+  it('clears a manual owner seatNames[id] entry after rename so list, agent card, and later DSH renames all show the new name', async () => {
+    const S1 = SessionId('session-3333333333333333'), S2 = SessionId('session-4444444444444444')
+    const byId = new Map<string, ReturnType<typeof makeAgent>>()
+    const titles = new Map<unknown, { title: string; source: { kind: string } }>()
+    class MultiAgents extends Service {
+      constructor(c: Context) { super(c, 'agents') }
+      list(): Agent[] { return [...byId.values()] }
+      get(id: Agent['id']): Agent | undefined { return byId.get(String(id)) }
+    }
+    class LiveTitleService extends Service {
+      constructor(c: Context) { super(c, 'sessionTitle') }
+      get(session: unknown): { title: string; source: { kind: string } } | undefined { return titles.get(session) }
+      rename(session: { events: unknown[] }, title: string): { title: string; source: { kind: string } } {
+        const snap = { title, source: { kind: 'user' } }
+        titles.set(session, snap)
+        session.events.push({ type: 'session/title', data: snap })
+        return snap
+      }
+    }
+    class OwnerConn extends Service {
+      readonly browserPeer = { id: 'owner' }
+      constructor(c: Context) { super(c, 'connection') }
+      admit(req: { headers: Record<string, unknown> }): { peer: { id: string } } | { rejection: 401 } {
+        return req.headers.cookie === 'login=ok' ? { peer: { id: 'owner' } } : { rejection: 401 }
+      }
+    }
+    const ctx = new Context()
+    await ctx.plugin(SystemPrompt)
+    await ctx.plugin(ToolRuntime)
+    await ctx.plugin(TimerService)
+    await ctx.plugin(WebServer, { host: '127.0.0.1', port: 0 })
+    await ctx.plugin(MultiAgents)
+    await ctx.plugin(LiveTitleService)
+    await ctx.plugin(OwnerConn)
+    const home = tmpHome()
+    apply(ctx, makeConfig({
+      sessionNodes: true,
+      announce: true,
+      dshHome: home,
+      seatNames: { [String(S1)]: 'Keep S1 seat name', [String(S2)]: 'Old manual seat name' },
+    }))
+    const port = (ctx as unknown as { webServer: WebServer }).webServer.port
+    try {
+      const a1 = replyingAgent(ctx); (a1 as { id: Agent['id'] }).id = S1
+      const a2 = replyingAgent(ctx); (a2 as { id: Agent['id'] }).id = S2
+      byId.set(String(S1), a1); byId.set(String(S2), a2)
+      titles.set(a1.session, { title: 'Auto title 1', source: { kind: 'auto' } })
+      titles.set(a2.session, { title: 'Auto title 2', source: { kind: 'auto' } })
+      ctx.emit('agent/created', { agent: a1 }); ctx.emit('agent/created', { agent: a2 })
+      await postJson(port, '/__dsh_a2a/join', { id: String(S1) })
+      await postJson(port, '/__dsh_a2a/join', { id: String(S2) })
+
+      const nodeKey = createPrivateKey(readFileSync(join(home, 'a2a', 'node-key.pem'), 'utf8'))
+      const cardUrl = `http://127.0.0.1:${String(port)}/.well-known/agent-card.json`
+      const fetchCard = async () => await (await globalThis.fetch(cardUrl, {
+        headers: signOriginClaim({ url: cardUrl, method: 'GET' }, { caller: 'dsh', callerUrl: `http://127.0.0.1:${String(port)}`, privateKey: nodeKey, unbound: false, now: Date.now() }),
+      })).json() as { sessionTeams: Array<{ team: string; name: string; seatName?: string }> }
+
+      // Before rename: owner seatNames override wins in both session list and agent card
+      const beforeList = await (await globalThis.fetch(`http://127.0.0.1:${String(port)}/__dsh_a2a/user/sessions`, { headers: { cookie: 'login=ok' } })).json() as {
+        sessions: Array<{ id: string; name: string }>
+      }
+      expect(beforeList.sessions.find(s => s.id === String(S2))?.name).toBe('Old manual seat name')
+      const beforeCard = await fetchCard()
+      expect(beforeCard.sessionTeams.find(s => s.team === 'dsh/44444444')).toMatchObject({ name: 'Old manual seat name', seatName: 'Old manual seat name' })
+
+      // Rename S2: must update DSH title AND clear seatNames[S2] via home-layer writer while preserving seatNames[S1]
+      const res = await globalThis.fetch(`http://127.0.0.1:${String(port)}/__dsh_a2a/user/session/rename`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', cookie: 'login=ok' },
+        body: JSON.stringify({ id: String(S2), name: 'Harbor watch', speaker: { kind: 'owner', id: 'u1', name: 'Owner' }, request_id: 'wire-rn-seat-1' }),
+      })
+      expect(res.status).toBe(200)
+      await expect(res.json()).resolves.toEqual({ ok: true, id: String(S2), name: 'Harbor watch', shows: 'now', request_id: 'wire-rn-seat-1' })
+
+      const afterList = await (await globalThis.fetch(`http://127.0.0.1:${String(port)}/__dsh_a2a/user/sessions`, { headers: { cookie: 'login=ok' } })).json() as {
+        sessions: Array<{ id: string; name: string }>
+      }
+      expect(afterList.sessions.find(s => s.id === String(S2))?.name).toBe('Harbor watch')
+      expect(afterList.sessions.find(s => s.id === String(S1))?.name).toBe('Keep S1 seat name')
+
+      const afterCard = await fetchCard()
+      const s2Row = afterCard.sessionTeams.find(s => s.team === 'dsh/44444444')
+      expect(s2Row?.name).toBe('Harbor watch')
+      expect(s2Row?.seatName).toBeUndefined()
+      expect(afterCard.sessionTeams.find(s => s.team === 'dsh/33333333')).toMatchObject({ name: 'Keep S1 seat name', seatName: 'Keep S1 seat name' })
+
+      const afterState = await (await globalThis.fetch(`http://127.0.0.1:${String(port)}/__dsh_a2a/state`)).json() as {
+        sessions: Array<{ id: string; name: string; seatName?: string }>
+      }
+      expect(afterState.sessions.find(s => s.id === String(S2))).toMatchObject({ name: 'Harbor watch' })
+      expect(afterState.sessions.find(s => s.id === String(S2))?.seatName).toBeUndefined()
+
+      const settings = await (await globalThis.fetch(`http://127.0.0.1:${String(port)}/__dsh_a2a/owner-settings`, { headers: { cookie: 'login=ok' } })).json() as {
+        seatNames: Record<string, string>
+      }
+      expect(settings.seatNames).toEqual({ [String(S1)]: 'Keep S1 seat name' })
+      expect(readFileSync(join(home, 'cordis.patch.yml'), 'utf8')).not.toContain('Old manual seat name')
+
+      // Subsequent rename directly inside DSH also propagates immediately
+      const titleSvc = ctx.get('sessionTitle') as LiveTitleService
+      titleSvc.rename(a2.session as unknown as { events: unknown[] }, 'Renamed in DSH later')
+      const laterList = await (await globalThis.fetch(`http://127.0.0.1:${String(port)}/__dsh_a2a/user/sessions`, { headers: { cookie: 'login=ok' } })).json() as {
+        sessions: Array<{ id: string; name: string }>
+      }
+      expect(laterList.sessions.find(s => s.id === String(S2))?.name).toBe('Renamed in DSH later')
+      const laterCard = await fetchCard()
+      expect(laterCard.sessionTeams.find(s => s.team === 'dsh/44444444')?.name).toBe('Renamed in DSH later')
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  }, 15_000)
 })

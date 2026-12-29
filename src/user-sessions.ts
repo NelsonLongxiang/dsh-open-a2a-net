@@ -590,6 +590,8 @@ export interface UserSessionListDeps extends UserSessionsDeps {
   heardAt?(id: string): number | undefined
   /** Whether this host lets the owner choose a session's model from here. */
   readonly chooses?: boolean
+  /** Whether this host lets the owner rename its own DSH sessions from here. */
+  readonly renames?: boolean
   /** Whether this host admits uploaded images for its own DSH sessions. */
   readonly images?: boolean
   /** Whether the caller holds `session.owner-deputy` and may send `speaker.via` to this host's sessions. */
@@ -639,7 +641,7 @@ export function listUserSessions(deps: UserSessionListDeps, filter: { team?: str
     const seat = live ? seatState(deps.agent(id)) : {}, queued = live ? 0 : deps.waiting?.(id) ?? 0, joined = deps.joined(id), archived = deps.archived(id), hears = joined && !archived
     rows.push({
       id, name: deps.name(id), team, joined, live, archived, role: deps.role(id), harness: 'dsh', ...(deps.machine === undefined ? {} : { machine: deps.machine }),
-      can: [...(mtimeMs !== undefined ? ['read', 'files'] : []), ...(hears ? ['say'] : []), ...(hears && deps.images === true ? ['image'] : []), ...(hears && deps.deputy === true ? ['via'] : []), ...(hears && live ? ['stop'] : []), ...(hears && deps.chooses === true ? ['model'] : [])],
+      can: [...(mtimeMs !== undefined ? ['read', 'files'] : []), ...(hears ? ['say'] : []), ...(hears && deps.images === true ? ['image'] : []), ...(hears && deps.deputy === true ? ['via'] : []), ...(hears && live ? ['stop'] : []), ...(hears && deps.chooses === true ? ['model'] : []), ...(hears && deps.renames === true ? ['rename'] : [])],
       ...standsNow(live ? atWork(deps.agent(id), deps.heardAt?.(id)) : { state: 'idle' }, asked.length > 0, () => deps.failed?.(id)), ...(asked.length > 0 ? { waiting: asked } : {}), ...(unanswered !== undefined ? { unanswered } : {}), ...(goal !== undefined ? { goal } : {}), ...(wake !== undefined ? { wake } : {}),
       ...(deps.accepting?.(id) !== undefined ? { accepting: deps.accepting(id) } : {}),
       ...(live ? seat : queued > 0 ? { queued } : {}), ...(said !== undefined ? { said } : {}), ...(mtimeMs !== undefined ? { mtimeMs } : {}),

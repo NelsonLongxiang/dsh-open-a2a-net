@@ -20,6 +20,7 @@ let agent: { session?: { events: unknown[] }; steer: ReturnType<typeof vi.fn>; f
 let taint: ReturnType<typeof vi.fn>
 let catalog: unknown
 let controllerSelect: ReturnType<typeof vi.fn>
+let titleRename: ReturnType<typeof vi.fn> | undefined
 /** What a newer host lists its models with; an error while its provider is inactive. */
 let newer: unknown
 const given = (service: unknown): unknown => { if (service instanceof Error) throw service; return service }
@@ -55,16 +56,16 @@ beforeEach(async () => {
   awaken = vi.fn(async () => undefined); held = undefined; rests = new Map(); heardAt = undefined; asked = []; apart = undefined; warned = []
   mkdirSync(join(dir, 'sessions', 'b1', LIVE), { recursive: true })
   writeFileSync(join(dir, 'sessions', 'b1', LIVE, 'session.jsonl'), Array.from({ length: 45 }, (_, i) => event(i)).join('\n') + '\n')
-  agent = { steer: vi.fn(), followup: vi.fn(), status: 'running', inbox: { nextTurn: [1], nextStep: [] } }
+  agent = { session: { events: [] }, steer: vi.fn(), followup: vi.fn(), status: 'running', inbox: { nextTurn: [1], nextStep: [] } }
   taint = vi.fn()
   catalog = { groups: [{ id: 'provider', models: [{ id: 'model', reasoning: { efforts: [{ id: 'low' }] } }] }] }
-  controllerSelect = vi.fn(); newer = undefined
+  controllerSelect = vi.fn(); newer = undefined; titleRename = undefined
   routes = new Map(); maxBytesSeen = []
   const webServer = { register: (r: { path: string; handler: (req: IncomingMessage, res: ServerResponse) => void }) => { routes.set(r.path, r.handler); return () => undefined } }
   const connection = { browserPeer: { id: 'owner' }, admit: (req: Pick<IncomingMessage, 'headers'>) => (req.headers.cookie === 'login=ok' ? { peer: { id: 'owner' } } : { rejection: 401 as const }) }
   armed = registerUserSessionFaces(webServer as never, {
     ctx: { effect: (fn: () => () => unknown) => effects.push(fn()), on: () => undefined, get: (key: string) => key === 'connection'
-      ? connection : key === 'sessionProjections' ? held && { snapshot: (session: unknown, keys: string[]) => ({ values: session === agent.session ? Object.fromEntries(keys.map(name => [name, held![name]])) : {} }) } : key === 'agents' ? { get: (id: string) => live.includes(id) || id === apart ? agent : undefined } : key === 'modelController' ? given(newer) : { ...(catalog === undefined ? {} : { modelCatalog: async () => catalog }), selectModel: controllerSelect } } as never,
+      ? connection : key === 'sessionProjections' ? held && { snapshot: (session: unknown, keys: string[]) => ({ values: session === agent.session ? Object.fromEntries(keys.map(name => [name, held![name]])) : {} }) } : key === 'agents' ? { get: (id: string) => live.includes(id) || id === apart ? agent : undefined } : key === 'modelController' ? given(newer) : key === 'sessionTitle' ? (titleRename === undefined ? undefined : { rename: titleRename }) : { ...(catalog === undefined ? {} : { modelCatalog: async () => catalog }), selectModel: controllerSelect } } as never,
     memberAccept: { get: id => id === LIVE ? acceptBook?.accepting(id) : undefined, set: (id, accepting) => acceptBook!.set(id, accepting) },
     ownerDelegates: delegates, releasePath: join(dir, 'releases.json'), warn: message => { warned.push(message) },
     controlRoute: handler => handler,
@@ -654,5 +655,44 @@ describe('prompt', () => {
   it('a prompt is audited before it is delivered', async () => {
     agent.steer.mockImplementationOnce(() => { expect(audit().map(l => l.phase)).toEqual(['accepted']) })
     expect((await prompt()).status).toBe(200)
+  })
+})
+
+describe('session rename', () => {
+  const path = '/__dsh_a2a/user/session/rename', SPEAKER = { kind: 'owner', id: 'u-1', name: 'Owner' }
+  const rename = (fields: Record<string, unknown> = {}, headers: Record<string, string> = { cookie: 'login=ok' }) =>
+    call('POST', path, headers, { id: LIVE, name: 'Harbor ledger', speaker: SPEAKER, request_id: 'rn-1', ...fields })
+
+  it('advertises rename in can only when sessionTitle is mounted, wakes sleeping seats, returns truncated stored name, and enforces owner-voice & idempotency', async () => {
+    const can = async (): Promise<Record<string, string[]>> => Object.fromEntries((await call('GET', '/__dsh_a2a/user/sessions')).json.sessions.map((row: Record<string, any>) => [row.id, row.can]))
+    expect((await can())[LIVE]).not.toContain('rename')
+    expect(await rename()).toMatchObject({ status: 501, json: { code: 'no-rename-api' } })
+
+    titleRename = vi.fn((_session: unknown, title: string) => ({ title: Buffer.from(title, 'utf8').subarray(0, 80).toString('utf8') }))
+    expect(await can()).toMatchObject({ [LIVE]: expect.arrayContaining(['rename']), [COLD]: expect.arrayContaining(['rename']) })
+    for (const id of [UNJOINED, ARCHIVED]) expect((await can())[id]).not.toContain('rename')
+
+    // Unscoped delegate & deputy are refused 403; wrong method is 405
+    expect(await rename({}, owner())).toMatchObject({ status: 403, json: { code: 'owner-voice-required' } })
+    expect(await rename({ speaker: { ...SPEAKER, via: { id: 'd-1', name: 'Deputy' } } })).toMatchObject({ status: 403, json: { code: 'owner-voice-required' } })
+    expect((await call('GET', path, { cookie: 'login=ok' })).status).toBe(405)
+
+    // Sanitizes control/line-break/bidi chars, truncates to host's stored title, replays on same request_id, conflicts on different name
+    const longAscii = 'A'.repeat(90)
+    const r1 = await rename({ name: `  \u202e${longAscii}\r\n  `, request_id: 'rn-long' })
+    expect(r1).toEqual({ status: 200, json: { ok: true, id: LIVE, name: 'A'.repeat(80), shows: 'now', request_id: 'rn-long' } })
+    expect(titleRename).toHaveBeenCalledTimes(1)
+    expect(await rename({ name: longAscii, request_id: 'rn-long' })).toEqual({ status: 200, json: { ok: true, id: LIVE, name: 'A'.repeat(80), shows: 'now', request_id: 'rn-long', replayed: true } })
+    expect(await rename({ name: 'Other name', request_id: 'rn-long' })).toMatchObject({ status: 409, json: { code: 'request-id-conflict' } })
+    expect(titleRename).toHaveBeenCalledTimes(1)
+
+    // Sleeping seat is woken before renaming, and not woken when name is invalid
+    expect(await rename({ id: COLD, name: '   ', request_id: 'rn-bad' })).toMatchObject({ status: 400, json: { code: 'name' } })
+    expect(awaken).not.toHaveBeenCalled()
+    awaken.mockImplementationOnce(async (id: string) => { live.push(id) })
+    const woke = await rename({ id: COLD, name: 'Woken harbor', request_id: 'rn-cold' })
+    expect(woke).toEqual({ status: 200, json: { ok: true, id: COLD, name: 'Woken harbor', shows: 'now', request_id: 'rn-cold' } })
+    expect(awaken.mock.calls).toEqual([[COLD]])
+    expect(JSON.stringify(audit())).not.toContain('Woken harbor')
   })
 })

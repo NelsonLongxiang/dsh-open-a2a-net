@@ -26,9 +26,10 @@ import { bindOwnerCancel, stopOwnerSession } from '../user-session-stop.ts'
 import { ownerQueue, takeOwnerWordsBack, wordsFor, type QueueDeps } from '../user-session-queue.ts'
 import type { ModelChoice, SessionResets } from '../user-session-reset.ts'
 import { chooseModel, choiceIn, hostModels, modelNow, ownerModels, type HostModels } from '../user-session-model.ts'
+import { cleanSessionName, hostSessionTitle, renameOwnerSession } from '../user-session-rename.ts'
 import type { OwnerDelegates } from '../superagent/host/owner-delegate.ts'
 import { isTranscriptBufferCapError, TRANSCRIPT_DEFAULT_LIMIT, TRANSCRIPT_ENTRY_TEXT_CAP, TRANSCRIPT_MAX_LIMIT, TRANSCRIPT_PAGE_CHARS_MAX } from '../session-transcript.ts'
-import { atWork, goalWithPickup, listUserSessions, newOwnerAuditRequestId, sessionGoalFrom, standsNow, OWNER_PROMPT_BODY_MAX_BYTES, OWNER_REQUEST_ID, OWNER_REQUEST_ID_HEADER, PromptIdempotency, ownerSeat, ownerLiveSeat, ownerSeatState, goalCommand, prepareOwnerPrompt, type HostAttachments, type HostCommands, type OutsideSessions, type PromptAgent, type SeatRole, type SessionGoal, type SessionWake, type UserRefusal } from '../user-sessions.ts'
+import { atWork, goalWithPickup, listUserSessions, newOwnerAuditRequestId, ownerOnlySpeaker, sessionGoalFrom, standsNow, OWNER_PROMPT_BODY_MAX_BYTES, OWNER_REQUEST_ID, OWNER_REQUEST_ID_HEADER, PromptIdempotency, ownerSeat, ownerLiveSeat, ownerSeatState, goalCommand, prepareOwnerPrompt, type HostAttachments, type HostCommands, type OutsideSessions, type PromptAgent, type SeatRole, type SessionGoal, type SessionWake, type UserRefusal } from '../user-sessions.ts'
 import type { Answered } from '../owner-asks.ts'
 import { answerOwnerAsk } from '../user-session-answer.ts'
 import { askOwnHost } from '../own-request.ts'
@@ -111,6 +112,8 @@ export interface UserSessionFaceDeps {
   readonly folderOf?: (id: string) => Promise<string | undefined>
   /** Display name of any local session (live, sleeping, or unjoined), without waking it; undefined when unknown. */
   readonly sessionName?: (id: string) => string | undefined
+  /** Clear a manual owner `seatNames[id]` override after a DSH session is renamed. */
+  readonly clearSeatName?: (id: string) => void
 }
 
 /** Goes with every hint that may have somebody open a large session there. */
@@ -318,7 +321,11 @@ export function userSessionRefusalNext(code: string, why?: unknown): string {
     case 'not-signed-in': return 'sign in to that harness CLI on the target machine first, then retry opening a session'
     case 'folder': return 'choose one of the allowed directories listed in machines[].folders on GET /__dsh_a2a/user/session/open; together with session leave folder out: that one keeps its own'
     case 'session': return 'pass the id of one of machines[].closed on GET /__dsh_a2a/user/session/open, with the machine and home it stands under'
-    case 'name': return 'leave name out, or pass one line of at most 200 characters; together with session it has to be the name of that one in machines[].closed'
+    case 'name': return 'pass a single-line name without control characters (up to 100 characters for rename; up to 200 for open, matching machines[].closed when resuming)'
+    case 'older': return 'install this release of a2a-net on that machine and start its a2a-net user report again'
+    case 'no-rename-api': return 'rename the session in the DSH host UI: this host does not expose the session-title service'
+    case 'rename-failed': return 'check a2a/plugin.log on this host and retry renaming with a fresh request_id'
+    case 'rename-unconfirmed': return 'check GET /__dsh_a2a/user/sessions (or the session window on that machine) to see whether the name changed before retrying with a new request_id'
     case 'in-window': return 'speak to it in that window, or close the window first; GET /__dsh_a2a/user/sessions says in can whether words can be sent there'
     case 'workspace': return 'choose one of the existing DSH workspaces listed in here.workspaces on GET /__dsh_a2a/user/session/open'
     case 'preset': return 'choose one of the installed presets listed in here.presets on GET /__dsh_a2a/user/session/open, or omit preset'
@@ -473,7 +480,7 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
   /** A turn is stopped wherever the host runs it: also in a session that a reset left so that nothing is said to it. */
   const atWorkHere = (id: string): PromptAgent | undefined => hostDeps.agent(id) ?? loaded(id) as PromptAgent | undefined
   const stopDeps = { ...hostDeps, live: (id: string) => atWorkHere(id) !== undefined, agent: atWorkHere, idem: new PromptIdempotency() }
-  const answerIdem = new PromptIdempotency(), openIdem = new PromptIdempotency()
+  const answerIdem = new PromptIdempotency(), openIdem = new PromptIdempotency(), renameIdem = new PromptIdempotency()
   const queue: QueueDeps | undefined = d.queue === undefined ? undefined : { ...d.queue, agent: hostDeps.agent, joined: hostDeps.joined }, takenBack = new PromptIdempotency()
   /** One of the host's services; undefined also while its provider is inactive. */
   const service = (name: string): unknown => { try { return d.ctx.get(name as never) } catch { return undefined } }
@@ -640,6 +647,7 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
         team: id => { const agent = d.liveSessions.get(id); return agent === undefined ? d.asleepRow?.(id)?.team ?? null : d.teamOf(agent) },
         mtimeMs: id => mtimes.get(id), heardAt: id => d.heardAt?.(id),
         chooses: models().select !== undefined,
+        renames: hostSessionTitle(service) !== undefined,
         images: attachments() !== undefined,
         deputy: proof.scope?.includes('session.owner-deputy') === true,
         waiting: id => queue === undefined ? 0 : wordsFor(queue, id)?.length ?? 0,
@@ -854,6 +862,41 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
       }, OWNER_PROMPT_BODY_MAX_BYTES)
     }),
   }), 'a2a: user session release route')
+
+  d.ctx.effect(() => registerFace(webServer, {
+    kind: 'exact',
+    path: '/__dsh_a2a/user/session/rename',
+    handler: d.controlRoute((req, res) => {
+      if (req.method !== 'POST') { sendJson(res, 405, { ok: false, code: 'method', error: 'POST only' }); return }
+      const proof = prove(req, res); if (proof === undefined) return
+      const read = unlessRead(req, res, proof, 'rename')
+      const delegate = proof.delegate ?? { id: null, name: 'browser-owner' }
+      readSeatBody(req, res, async (body, asleep) => {
+        read()
+        const f = body as Record<string, unknown>, asked = resolveRequestIdForAction(f.request_id, req.headers[OWNER_REQUEST_ID_HEADER])
+        if (!asked.ok) { answer(res, proof, 'rename', f.id, NO_REQUEST_ID, asked.auditRequestId, false); return }
+        let begun = false
+        const done = isReported(f.id)
+          ? { status: 409, response: { ok: false, code: 'older', error: 'renaming reported sessions is not enabled on this host yet' } }
+          : renameOwnerSession({
+            ...hostDeps,
+            sessionOf: id => (loaded(id) ?? d.liveSessions.get(id) as { readonly session?: unknown } | undefined)?.session,
+            titleService: () => hostSessionTitle(service),
+            clearSeatName: d.clearSeatName,
+            warn: message => { d.warn?.(message) },
+          }, renameIdem, {
+            id: f.id, name: f.name, speaker: f.speaker, requestId: asked.clientRequestId, auditRequestId: asked.auditRequestId,
+            delegate, scope: proof.scope, onBehalfOf: proof.onBehalfOf,
+          }, fields => { begun = true; return proof.commit(fields) })
+        const out = done.response.code === 'not-live' && asleep !== undefined ? { status: done.status, response: { ...done.response, ...asleep } } : done
+        answer(res, proof, 'rename', f.id, out, asked.auditRequestId, begun)
+      }, 10_000, body => {
+        const f = body as Record<string, unknown>, asked = resolveRequestIdForAction(f.request_id, req.headers[OWNER_REQUEST_ID_HEADER])
+        return typeof f.id === 'string' && !d.liveSessions.has(f.id) && asked.ok && (asked.clientRequestId === undefined || renameIdem.lookup(asked.clientRequestId) === undefined)
+          && cleanSessionName(f.name) !== undefined && ownerOnlySpeaker(f.speaker, { delegate, scope: proof.scope, callerTaint: '' }).ok
+      })
+    }),
+  }), 'a2a: user session rename route')
 
   d.ctx.effect(() => registerFace(webServer, {
     kind: 'exact',

@@ -37,8 +37,9 @@ describe('the scope table (#903 S1)', () => {
     expect(ownerRouteActions({ method: 'POST', url: '/__dsh_a2a/user/session/prompt' })).toEqual(['session.prompt', 'session.owner-voice', 'session.owner-deputy'])
     expect(ownerRouteActions({ method: 'GET', url: '/__dsh_a2a/user/session/prompt' })).toEqual([])
   })
-  it('lets whoever may bring words come up to what only the owner\'s own may do: pictures, answers, new sessions, schedules; each of these refuses an agent itself', () => {
-    for (const one of ['image', 'answer', 'open']) expect(ownerRouteActions({ method: 'POST', url: `/__dsh_a2a/user/session/${one}?id=x` }), one).toEqual(['session.prompt', 'session.owner-voice'])
+  it('lets whoever may bring words come up to what only the owner\'s own may do: pictures, answers, new sessions, rename, schedules; each of these refuses an agent itself', () => {
+    for (const one of ['image', 'answer', 'open', 'rename']) expect(ownerRouteActions({ method: 'POST', url: `/__dsh_a2a/user/session/${one}?id=x` }), one).toEqual(['session.prompt', 'session.owner-voice'])
+    expect(ownerRouteActions({ method: 'GET', url: '/__dsh_a2a/user/session/rename?id=x' })).toEqual([])
     expect(ownerRouteActions({ method: 'GET', url: '/__dsh_a2a/user/schedules' })).toEqual(['session.prompt', 'session.owner-voice'])
     expect(ownerRouteActions({ method: 'POST', url: '/__dsh_a2a/user/schedules' })).toEqual([])
     expect(ownerRouteActions({ method: 'GET', url: '/__dsh_a2a/user/session/image?id=x' })).toEqual([])

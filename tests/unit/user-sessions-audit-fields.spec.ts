@@ -35,8 +35,9 @@ let server: Server
 let base = ''
 let dir = ''
 let auditPath = ''
-let agent: { steer: ReturnType<typeof vi.fn>; followup: ReturnType<typeof vi.fn>; status: string; inbox: { nextTurn: unknown[]; nextStep: unknown[] } }
+let agent: { session?: { id: string }; steer: ReturnType<typeof vi.fn>; followup: ReturnType<typeof vi.fn>; status: string; inbox: { nextTurn: unknown[]; nextStep: unknown[] } }
 let cancelImpl: ReturnType<typeof vi.fn>
+let renameImpl: ReturnType<typeof vi.fn>
 let effects: Array<() => unknown>
 
 beforeEach(async () => {
@@ -62,8 +63,9 @@ beforeEach(async () => {
     ].join('\n') + '\n',
   )
 
-  agent = { steer: vi.fn(), followup: vi.fn(), status: 'running', inbox: { nextTurn: [], nextStep: [] } }
+  agent = { session: { id: LIVE }, steer: vi.fn(), followup: vi.fn(), status: 'running', inbox: { nextTurn: [], nextStep: [] } }
   cancelImpl = vi.fn(() => { agent.status = 'idle'; return { accepted: true } })
+  renameImpl = vi.fn((_session: unknown, title: string) => ({ title }))
   const routes = new Map<string, (req: IncomingMessage, res: ServerResponse) => void>()
   const webServer = {
     register: (r: { path: string; handler: (req: IncomingMessage, res: ServerResponse) => void }) => {
@@ -80,7 +82,7 @@ beforeEach(async () => {
     ctx: {
       effect: (fn: () => () => unknown) => effects.push(fn()),
       on: () => undefined,
-      get: (key: string) => key === 'connection' ? connection : key === 'sessionController' ? { cancel: cancelImpl } : undefined,
+      get: (key: string) => key === 'connection' ? connection : key === 'sessionController' ? { cancel: cancelImpl } : key === 'sessionTitle' ? { rename: renameImpl } : undefined,
     } as never,
     ownerDelegates: delegates,
     controlRoute: handler => handler,
@@ -394,5 +396,26 @@ describe('#951 S3 user-scope coaching audit fields (read / steer / queue / stop)
     expect(raw).not.toContain(PROMPT_SECRET_TEXT)
     expect(raw).not.toContain(DELEGATE_TOKEN)
     expect(raw).not.toContain(API_KEY_SECRET)
+  })
+
+  it('audits POST /user/session/rename with length only and never logs the name text on success or failure', async () => {
+    const SECRET_NAME = 'SECRET_RENAME_TITLE_9911'
+    const ownerSpeaker = { kind: 'owner', id: 'person-42', name: 'Owner' }
+    const ok = await call('POST', '/__dsh_a2a/user/session/rename', { cookie: 'login=ok' }, { id: LIVE, name: SECRET_NAME, speaker: ownerSpeaker, request_id: 'req-rename-1' })
+    expect(ok.status).toBe(200)
+    expect(ok.headers.get('x-dsh-request-id')).toBe('req-rename-1')
+    expect(ok.json).toMatchObject({ ok: true, id: LIVE, name: SECRET_NAME, shows: 'now', request_id: 'req-rename-1' })
+
+    renameImpl.mockImplementationOnce(() => { throw new Error('disk full') })
+    const failed = await call('POST', '/__dsh_a2a/user/session/rename', { cookie: 'login=ok' }, { id: LIVE, name: SECRET_NAME, speaker: ownerSpeaker, request_id: 'req-rename-fail' })
+    expect(failed.status).toBe(500)
+
+    const rows = auditRows()
+    expect(rows).toEqual([
+      expect.objectContaining({ id: null, name: 'browser-owner', action: 'rename', target: LIVE, chars: SECRET_NAME.length, request_id: 'req-rename-1', phase: 'accepted', outcome: 'renamed' }),
+      expect.objectContaining({ action: 'rename', target: LIVE, chars: SECRET_NAME.length, request_id: 'req-rename-fail', phase: 'accepted', outcome: 'renamed' }),
+      expect.objectContaining({ action: 'rename', target: LIVE, chars: SECRET_NAME.length, request_id: 'req-rename-fail', phase: 'delivery-failed', outcome: 'delivery-failed', code: 'rename-failed' }),
+    ])
+    expect(rawAuditText()).not.toContain(SECRET_NAME)
   })
 })
