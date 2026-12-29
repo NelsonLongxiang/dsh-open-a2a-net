@@ -48,6 +48,11 @@ export function endOf(answer) {
   return undefined
 }
 
+/** Whether a reported session row is currently at rest (turn finished, not working, not blocked by a dialog, exit, pending question, or window queue). Shared by standing goals and held owner messages. */
+export function turnAtRest(row) {
+  return row !== undefined && row.state !== 'working' && row.why !== 'dialog' && row.why !== 'exited' && !(row.waiting?.length > 0) && !(row.queued > 0)
+}
+
 /**
  * @param folder - where this client keeps what is its own.
  * @param log - says a line to whoever looks after this program.
@@ -55,8 +60,9 @@ export function endOf(answer) {
  * @param o.letIn - whether a browser may speak here (`browserGate`); `letIn.knows` tells it without asking anybody.
  * @param o.placeOf - where the words sent under a number stand in the session's log; undefined as long as they do not.
  * @param o.after - what stands behind such a place: the `answer` given last, whether a `person` has spoken since, and whether somebody `stopped` it there.
+ * @param o.hasHeld - whether a session has reporter-held owner messages waiting or flushing (those go before the next goal round).
  */
-export function standingGoals(folder, log, { say, letIn, placeOf, after, canGoal = () => true, recheck, now: clock = () => Date.now() }) {
+export function standingGoals(folder, log, { say, letIn, placeOf, after, canGoal = () => true, hasHeld = () => false, recheck, now: clock = () => Date.now() }) {
   const FILE = join(folder, 'goals.json')
   let all
   try { all = new Map(Object.entries(JSON.parse(readFileSync(FILE, 'utf8')))) } catch { all = new Map() }
@@ -115,8 +121,8 @@ export function standingGoals(folder, log, { say, letIn, placeOf, after, canGoal
   /** What is to be done for a session as it stands now: nothing, the end of its goal, or the next round. */
   const due = (goal, row) => {
     if (row.why === 'interrupted') return { why: 'paused' }
-    // It works, somebody has to press something there first, or nobody can speak to it.
-    if (row.state === 'working' || row.why === 'dialog' || row.why === 'exited' || row.waiting?.length > 0 || row.queued > 0 || row.goals !== true) return undefined
+    // It works, somebody has to press something there first, or nobody can speak to it; held owner words go before the next goal round.
+    if (!turnAtRest(row) || row.goals !== true || hasHeld(row.id)) return undefined
     const now = clock()
     if (now < (goal.next ?? 0)) return undefined
     // The owner has just said to go on, whatever stands there.
