@@ -8,12 +8,16 @@ import { createHash } from 'node:crypto'
 import { closeSync, openSync, readSync, statSync } from 'node:fs'
 import { zstdDecompressSync } from 'node:zlib'
 import type { KeptWord } from './kept-words.ts'
+import { isScheduledPrompt } from './node-self.ts'
 import { sessionEventsView, type IndexedEvents, type SessionEventSource } from './session-events.ts'
-import { queuedOn, sourceShown, type EventsAsked, type Waiting } from './session-events-page.ts'
+import { queuedOn, sourceShown, type EventsAsked, type QueuedFrom, type Waiting } from './session-events-page.ts'
 import { SESSION_ID_SHAPE } from './session-log-page.ts'
 import { scanZstdFramesFromFd, TRANSCRIPT_MAX_DECOMPRESSED_BYTES, TRANSCRIPT_PAGE_CHARS_MAX, within } from './session-transcript.ts'
 import { inboxQueue, ownerOnlySpeaker, type PromptIdempotency } from './user-sessions.ts'
 import { OWNER_REQUEST_ID, readSpeaker, type OnBehalfOf, type OwnerAction } from './superagent/host/owner-delegate-scope.ts'
+
+/** Maximum characters returned for non-owner queued message previews on `GET /__dsh_a2a/user/session`. */
+export const QUEUED_OTHER_CHARS_MAX = 300
 
 export interface QueuedWords {
   /** Names them for taking them back. */
@@ -136,22 +140,66 @@ export async function takeOwnerWordsBack(deps: QueueDeps, idem: PromptIdempotenc
 }
 
 /** One raw unread message of a DSH session in exact read order, with its queue key and source metadata. */
-interface RawWaiting { readonly words: QueuedWords; readonly said?: string; readonly delegateId: string | null; readonly ownerOnly: boolean; readonly at: number }
+interface RawWaiting { readonly words: QueuedWords; readonly said?: string; readonly delegateId: string | null; readonly ownerOnly: boolean; readonly from?: QueuedFrom; readonly at: number }
+
+const cleanFromName = (...candidates: readonly unknown[]): string | undefined => {
+  for (const raw of candidates) {
+    if (typeof raw !== 'string') continue
+    const cleaned = raw.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 64)
+    if (cleaned !== '') return cleaned
+  }
+  return undefined
+}
+
+/** Classify a non-owner queued message for `GET /__dsh_a2a/user/session` `queued[].from`; undefined for owner messages. */
+function classifyQueuedFrom(key: string, src: Record<string, unknown>, speaker: ReturnType<typeof readSpeaker>): QueuedFrom | undefined {
+  const kind = typeof src.kind === 'string' ? src.kind : ''
+  if (kind === 'schedule' || isScheduledPrompt(src)) {
+    const name = cleanFromName(src.scheduleName, src.templateName, src.name)
+    return { kind: 'schedule', ...(name !== undefined ? { name } : {}) }
+  }
+  if (kind === 'goal') return { kind: 'goal' }
+  if (kind === 'user') {
+    if (speaker?.kind === 'owner' && speaker.via !== undefined) {
+      const name = cleanFromName(speaker.via.name)
+      return { kind: 'deputy', ...(name !== undefined ? { name } : {}) }
+    }
+    if (speaker?.kind === 'agent') {
+      const name = cleanFromName(speaker.name)
+      return { kind: 'agent', ...(name !== undefined ? { name } : {}) }
+    }
+    return undefined
+  }
+  if (kind === 'a2a-relay' || kind === 'a2a' || key.startsWith('a2a-followup-')) {
+    const name = cleanFromName(src.senderName, src.senderTeam, src.senderSessionId)
+    return { kind: 'a2a', ...(name !== undefined ? { name } : {}) }
+  }
+  if (kind === 'a2a-owner-proxy' || kind === 'peer') {
+    const name = cleanFromName(speaker?.name, object(src.onBehalfOf).name, src.delegateName, src.name)
+    return { kind: 'agent', ...(name !== undefined ? { name } : {}) }
+  }
+  const name = cleanFromName(src.pluginName, src.name, kind)
+  return { kind: 'plugin', ...(name !== undefined ? { name } : {}) }
+}
 
 function rawWaitingFor(deps: Pick<QueueDeps, 'agent' | 'stored' | 'kept'>, id: string, now = Date.now()): readonly RawWaiting[] | undefined {
+  const buildOne = (key: string, when: QueuedWords['when'], message: Record<string, unknown>, time?: number): RawWaiting => {
+    const src = object(message.source), speaker = readSpeaker(src.speaker)
+    const scheduled = isScheduledPrompt(src)
+    const ownerOnly = src.kind === 'user' && !scheduled && speaker?.kind === 'owner' && speaker.via === undefined
+    const said = ownerOnly && typeof src.requestId === 'string' && OWNER_REQUEST_ID.test(src.requestId) ? src.requestId : undefined
+    const delegateId = typeof src.delegateId === 'string' && src.delegateId !== '' ? src.delegateId : null
+    const from = ownerOnly ? undefined : classifyQueuedFrom(key, src, speaker)
+    return { words: row(key, when, message, time), said, delegateId, ownerOnly, ...(from !== undefined ? { from } : {}), at: time ?? now }
+  }
   const fromInbox = (raw: unknown): readonly RawWaiting[] | undefined => {
     const step = inboxQueue(raw, 'nextStep'), turn = inboxQueue(raw, 'nextTurn')
     if (step === undefined || turn === undefined) return undefined
     const at = arrivals(eventsOf(raw), new Set(list([...step, ...turn]).map(({ id: mid }) => String(mid))))
-    const mapOne = (when: QueuedWords['when'], message: Record<string, unknown>): RawWaiting => {
-      const key = String(message.id), src = object(message.source), speaker = readSpeaker(src.speaker)
-      const ownerOnly = src.kind === 'user' && speaker?.kind === 'owner' && speaker.via === undefined
-      const said = ownerOnly && typeof src.requestId === 'string' && OWNER_REQUEST_ID.test(src.requestId) ? src.requestId : undefined
-      const delegateId = typeof src.delegateId === 'string' && src.delegateId !== '' ? src.delegateId : null
-      const time = at.get(key) ?? now
-      return { words: row(key, when, message, at.get(key)), said, delegateId, ownerOnly, at: time }
-    }
-    return [...list(step).map(m => mapOne('now', m)), ...list(turn).map(m => mapOne('next', m))]
+    return [
+      ...list(step).map(m => buildOne(String(m.id), 'now', m, at.get(String(m.id)))),
+      ...list(turn).map(m => buildOne(String(m.id), 'next', m, at.get(String(m.id)))),
+    ]
   }
   const agent = deps.agent(id)
   if (agent !== undefined) return fromInbox(agent)
@@ -159,29 +207,37 @@ function rawWaitingFor(deps: Pick<QueueDeps, 'agent' | 'stored' | 'kept'>, id: s
   const stored = fromInbox({ inbox: { nextTurn: list(nextTurn), nextStep: list(nextStep) } }) ?? []
   const keptRows: RawWaiting[] = deps.kept(id).map(word => {
     const message = typeof word === 'string' ? { content: [{ text: word }] } : object(word)
-    const key = keptKey(word), src = object(message.source), speaker = readSpeaker(src.speaker)
-    const ownerOnly = src.kind === 'user' && speaker?.kind === 'owner' && speaker.via === undefined
-    const said = ownerOnly && typeof src.requestId === 'string' && OWNER_REQUEST_ID.test(src.requestId) ? src.requestId : undefined
-    const delegateId = typeof src.delegateId === 'string' && src.delegateId !== '' ? src.delegateId : null
-    return { words: row(key, 'next', message), said, delegateId, ownerOnly, at: now }
+    return buildOne(keptKey(word), 'next', message)
   })
   return [...stored, ...keptRows]
 }
 
-/** What the owner sent to this DSH session that it has not read yet, in read order (`text`, `at`, `request_id`, `said`, and `cut` when shortened). */
+/** What waits for this DSH session that it has not read yet, in read order: owner rows keep `text`, `at`, `request_id`, `said` (+ `cut`) unchanged; non-owner rows carry `from` + `text` (first 300 chars, no `said`). */
 export function ownerQueued(deps: Pick<QueueDeps, 'agent' | 'stored' | 'kept'>, id: string, asked?: Pick<EventsAsked, 'chars'>): readonly Waiting[] | undefined {
   const items = rawWaitingFor(deps, id)
   if (items === undefined) return undefined
-  const ownerItems = items
-    .filter(item => item.ownerOnly && item.said !== undefined)
-    .map(item => ({
-      text: item.words.text,
+  const mapped: Waiting[] = items.flatMap((item): Waiting[] => {
+    if (item.ownerOnly && item.said !== undefined) {
+      return [{
+        text: item.words.text,
+        at: item.at,
+        request_id: item.said,
+        said: item.said,
+        ...(item.words.cut === true ? { cut: true as const } : {}),
+      }]
+    }
+    if (item.from === undefined) return []
+    const chars = [...item.words.text]
+    const cut = chars.length > QUEUED_OTHER_CHARS_MAX || item.words.cut === true
+    const text = chars.length > QUEUED_OTHER_CHARS_MAX ? chars.slice(0, QUEUED_OTHER_CHARS_MAX).join('') : item.words.text
+    return [{
+      text,
       at: item.at,
-      request_id: item.said!,
-      said: item.said!,
-      ...(item.words.cut === true ? { cut: true as const } : {}),
-    }))
-  return queuedOn(ownerItems, asked)
+      ...(cut ? { cut: true as const } : {}),
+      from: item.from,
+    }]
+  })
+  return queuedOn(mapped, asked)
 }
 
 const RECALL_LOG_TAIL_BYTES = 2 * 1024 * 1024

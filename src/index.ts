@@ -129,7 +129,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue }
 import { MessageId } from '@deepseek-ai/dsh-llm'
 import { FollowupDelivery, takeOutOfQueue } from './followup-delivery.ts'
-import { ParkedFollowups, resumeParkedFollowups } from './parked-followups.ts'
+import { ParkedFollowups, resumeInterruptedTurn, resumeParkedFollowups } from './parked-followups.ts'
 
 // The a2a relay producer's own message-source kind: upstream 0.1.7 removed the
 // shared catch-all 'plugin' kind, so producers declare their own. Historical
@@ -173,7 +173,7 @@ import { hostDiffWiring } from './superagent/host/builder-diff-state.ts'
 import { BuilderRegistry } from './superagent/host/builder-registry.ts'; import { BLUEPRINT_REVIEW_TTL_MS, BuilderRequestStore, buildBlueprintView, delegateRequestIdFrom } from './superagent/host/builder-requests.ts'; import { BlueprintCardLedger, BlueprintCards } from './superagent/host/blueprint-card.ts'
 import { formatBlueprintCardState } from './superagent/host/blueprint-audit.ts'; import { atWork, goalWithPickup, readSeatStatus, lastTurnReason, seatQueuesOf, sessionGoalFrom, type OutsideSessions, type SessionGoal } from './user-sessions.ts'
 import { collectMemberSessionResetReading, createCachedMemberSessionResetReader, INPLACE_RESET_PACKAGE, probeInplaceResetCapability, readInstalledPackageVersion, INPLACE_RESET_SERVICE, MEMBER_SESSION_RESET_SWEEP_INTERVAL_MS, MemberSessionResetRunner } from './superagent/host/member-session-reset.ts'
-import { collectIdleUnloadMembers, deliverToMember, dropSessionsRead, within, IDLE_UNLOAD_RELEASE_TIMEOUT_MS, IDLE_UNLOAD_RESUME_TIMEOUT_MS, IDLE_UNLOAD_SETTLE_MS, IDLE_UNLOAD_SWEEP_INTERVAL_MS,
+import { collectIdleUnloadMembers, deliverToMember, dropSessionsRead, readGoalRunning, within, IDLE_UNLOAD_RELEASE_TIMEOUT_MS, IDLE_UNLOAD_RESUME_TIMEOUT_MS, IDLE_UNLOAD_SETTLE_MS, IDLE_UNLOAD_SWEEP_INTERVAL_MS,
   releaseMemberRuntime, resumeReleasedMember, StillLoading, idleUnloadEnabled, releaseIdleRuntime, runIdleUnloadSweep, storedSessions, OPEN_IN_PAGE_MS, type Asleep, type SessionTitle } from './superagent/host/member-idle-unload.ts'
 import { symbols as cordisSymbols } from '@deepseek-ai/cordis'
 import { logFile } from './log-file.ts'
@@ -262,7 +262,7 @@ import { BlobStore, parseFileRef } from './blob-store.ts'
 import { DECISION_PENDING_BY, decisionPendingAudience } from './superagent/host/decisions.ts'
 import { canvasCandidateMatches, canvasTargetAmbiguous, peerDirectoryRows, routableCallerLabel, sessionCandidateMatches, unroutableCallerNote } from './peer-directory.ts'
 import { createActTools } from './tools/act.ts'
-import { acts, argsCheckpoint, assistantCheckpoint, GoalPickup, isOwnerSpoke, isTurnInput, toolError, type GoalPickupRecord, type GoalState } from './goal-pickup.ts'
+import { acts, argsCheckpoint, assistantCheckpoint, GoalPickup, isOwnerSpoke, isTurnInput, RESTART_COOLDOWN_MS, RESTART_MAX_AGE_MS, RESTART_MAX_IN_WINDOW, toolError, type GoalPickupRecord, type GoalState } from './goal-pickup.ts'
 import { goalOpenNotice, goalRestedNotice } from './goal-open.ts'
 import type { A2aPeerCard, A2aRouteResult, ZoneRecord } from './types.ts'
 
@@ -2724,6 +2724,41 @@ export function apply(ctx: Context, bootConfig: Config): void {
     sayKept(String(agent.id))
   }
 
+  /** Agents already checked for interrupted unclaimed messages on load (at most once per live Agent instance). */
+  const interruptedChecked = new WeakSet<object>()
+  const GOAL_PICKUP_YIELD_MS = 60_000
+  /** After an agent finishes loading and reaches idle, resume once if its last turn ended before `step/start` (`interrupted` or `aborted/disposed`) and left returned messages queued. */
+  function scheduleInterruptedResume(agent: Agent): void {
+    if (interruptedChecked.has(agent)) return
+    interruptedChecked.add(agent)
+    const id = String(agent.id)
+    const goalPickupSoon = (): boolean => {
+      const now = Date.now()
+      const told = goalPickup?.told(id)
+      if (typeof told?.next === 'number') return told.next - now <= GOAL_PICKUP_YIELD_MS
+      if (told === undefined) {
+        const rec = goalStore?.get(id)
+        if (rec !== undefined) {
+          const recent = (rec.resumes ?? []).filter(t => now - t < RESTART_COOLDOWN_MS)
+          if (now - rec.at <= RESTART_MAX_AGE_MS && recent.length < RESTART_MAX_IN_WINDOW) return true
+        }
+      }
+      return false
+    }
+    const run = (): void => {
+      if (wakeCoordinator.disposed || liveRoots.get(id) !== agent || unloading.has(id) || archivedSessionFilter()?.(id) === true || resets?.shut(id) === true) return
+      const goalRunning = readGoalRunning(ctx.get('goals' as never), agent) === true || goalPickupSoon()
+      const outcome = resumeInterruptedTurn(agent, { taint: () => { markLineage(agent, 'relay') }, goalRunning })
+      if (!outcome.ok) logger.warn(`a2a: interrupted resume on ${id8(id)} failed (${outcome.code}): ${outcome.error}`)
+      else if (outcome.woken) logger.info('a2a: auto-resumed %s for %d interrupted message(s) (attempt %d)', id8(id), outcome.ids.length, outcome.attempts)
+      else if (outcome.reason === 'retry-limit') logger.warn('a2a: interrupted message(s) on %s reached auto-resume limit; leaving queued for a person', id8(id))
+    }
+    const defer = (): void => { ctx.timer.timeout(() => { unattended(logger, 'a2a: resume interrupted turn', run) }, 0) }
+    const idle = (agent as { whenIdle?: () => Promise<void> }).whenIdle
+    if (typeof idle === 'function') void Promise.resolve(idle.call(agent)).then(defer, () => {})
+    else defer()
+  }
+
   /** A session that is loaded is known here from now on: what comes for it finds it, and it has its node when it joined. */
   function takeUp(agent: Agent): void {
     const id = String(agent.id), agents = ctx.get('agents')
@@ -2738,6 +2773,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     // A wake for one that nothing may be said to yet has to make it whole first.
     const wake = resets?.shut(id) === true ? undefined : wakeCoordinator.arrived(id, agent)
     if (wake !== undefined) early.add(wake)
+    scheduleInterruptedResume(agent)
   }
 
   /** Take these words out of where they wait for a session; `loaded` gives it as it has them in its queue. @returns false when they do not wait any more. */
@@ -2877,6 +2913,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
       idleReleased.delete(String(agent.id))
       if (joinedSessions.has(String(agent.id))) mountSessionNode(agent)
       nodeBinder.mount(agent, { atFrozen: true })
+      scheduleInterruptedResume(agent)
     }
 
     {

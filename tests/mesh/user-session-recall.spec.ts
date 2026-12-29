@@ -13,7 +13,7 @@ import { asleep, HAS, host, known, words } from './owner-sessions.ts'
 const OWNER = { kind: 'owner', id: 'u-1', name: 'Owner' } as const
 const DEPUTY = { kind: 'owner', id: 'u-1', name: 'Owner', via: { id: 'dep-1', name: 'Deputy' } } as const
 
-it('lists only owner-only unread sayings in queued (with text/request_id/said/cut), recalls by said, preserves order & handles duplicates', async () => {
+it('lists owner and non-owner unread sayings in FIFO order (non-owner with from and no said), recalls only owner by said, preserves order & handles duplicates', async () => {
   const h = await host({ home: known() })
   const voice = h.token('session.owner-voice'), read = h.token('session.read'), list = h.token('session.list')
 
@@ -22,7 +22,7 @@ it('lists only owner-only unread sayings in queued (with text/request_id/said/cu
   expect(row.can).toContain('recall')
   expect(row.cannot).toBeUndefined()
 
-  // Seed non-owner items that must NOT appear in queued and must NOT be recallable
+  // Seed non-owner items (must appear with `from`, without `said`, and must NOT be recallable) + native DSH UI item
   h.has.put('next-turn', words('native-1', 'typed in DSH', 'user'))
   h.has.put('next-turn', words('relay-1', '[A2A direct] (task t-1) do work', 'a2a-relay'))
   h.has.put('next-step', words('sched-1', '[SCHEDULE CHANGE]', 'schedule'))
@@ -37,31 +37,38 @@ it('lists only owner-only unread sayings in queued (with text/request_id/said/cu
   expect(await h.call('POST', 'user/session/prompt', { id: HAS, mode: 'queue', text: secret2, speaker: OWNER, request_id: 'r-mid' }, voice)).toMatchObject({ ok: true, delivered: 'queued' })
   expect(await h.call('POST', 'user/session/prompt', { id: HAS, mode: 'queue', text: secret1, speaker: OWNER, request_id: 'r-dup-2' }, voice)).toMatchObject({ ok: true, delivered: 'queued' })
 
-  // GET /user/session (both plain and format=events) returns ONLY the 3 owner sayings in FIFO order with text, request_id, said, and cut when shortened
+  const expectedInitial = [
+    { text: '[SCHEDULE CHANGE]', at: expect.any(Number), from: { kind: 'schedule' } },
+    { text: '[A2A direct] (task t-1) do work', at: expect.any(Number), from: { kind: 'a2a' } },
+    { text: expect.stringContaining('proxy-msg'), at: expect.any(Number), from: { kind: 'agent', name: expect.any(String) } },
+    { text: expect.stringContaining('deputy-msg'), at: expect.any(Number), from: { kind: 'deputy', name: 'Deputy' } },
+    { text: secret1, at: expect.any(Number), request_id: 'r-dup-1', said: 'r-dup-1' },
+    { text: secret2, at: expect.any(Number), request_id: 'r-mid', said: 'r-mid' },
+    { text: secret1, at: expect.any(Number), request_id: 'r-dup-2', said: 'r-dup-2' },
+  ]
+  // GET /user/session (both plain and format=events) returns non-owner (with from, no said) and owner (unchanged) in FIFO order
   const plain = await h.call('GET', `user/session?id=${HAS}`, undefined, read)
-  expect(plain.queued).toEqual([
-    { text: secret1, at: expect.any(Number), request_id: 'r-dup-1', said: 'r-dup-1' },
-    { text: secret2, at: expect.any(Number), request_id: 'r-mid', said: 'r-mid' },
-    { text: secret1, at: expect.any(Number), request_id: 'r-dup-2', said: 'r-dup-2' },
-  ])
+  expect(plain.queued).toEqual(expectedInitial)
   const page = await h.call('GET', `user/session?id=${HAS}&format=events&limit=10`, undefined, read)
-  expect(page.queued).toEqual([
-    { text: secret1, at: expect.any(Number), request_id: 'r-dup-1', said: 'r-dup-1' },
-    { text: secret2, at: expect.any(Number), request_id: 'r-mid', said: 'r-mid' },
-    { text: secret1, at: expect.any(Number), request_id: 'r-dup-2', said: 'r-dup-2' },
-  ])
+  expect(page.queued).toEqual(expectedInitial)
+  for (const item of page.queued) {
+    if (item.from !== undefined) {
+      expect(item.said).toBeUndefined()
+      expect(item.request_id).toBeUndefined()
+    }
+  }
   const shortPage = await h.call('GET', `user/session?id=${HAS}&format=events&limit=10&chars=10`, undefined, read)
-  expect(shortPage.queued[0]).toEqual({ text: secret1.slice(0, 10), at: expect.any(Number), request_id: 'r-dup-1', said: 'r-dup-1', cut: true })
+  expect(shortPage.queued.find((q: { said?: string }) => q.said === 'r-dup-1')).toEqual({ text: secret1.slice(0, 10), at: expect.any(Number), request_id: 'r-dup-1', said: 'r-dup-1', cut: true })
 
   // Older page (with before=) omits queued
   expect(await h.call('GET', `user/session?id=${HAS}&format=events&before=1&limit=10`, undefined, read)).not.toHaveProperty('queued')
 
-  // Recall the first duplicate (r-dup-1): removes ONLY r-dup-1, leaving r-mid then r-dup-2 in exact order
+  // Recall the first duplicate (r-dup-1): removes ONLY r-dup-1, leaving all other items in exact order
   const r1 = await h.call('POST', 'user/session/recall', { id: HAS, said: 'r-dup-1', speaker: OWNER, request_id: 'rc-1' }, voice)
   expect(r1).toEqual({ status: 200, ok: true, id: HAS, recalled: true, request_id: 'rc-1' })
 
   const page2 = await h.call('GET', `user/session?id=${HAS}&format=events&limit=10`, undefined, read)
-  expect(page2.queued).toEqual([
+  expect(page2.queued.filter((q: { said?: string }) => q.said !== undefined)).toEqual([
     { text: secret2, at: expect.any(Number), request_id: 'r-mid', said: 'r-mid' },
     { text: secret1, at: expect.any(Number), request_id: 'r-dup-2', said: 'r-dup-2' },
   ])

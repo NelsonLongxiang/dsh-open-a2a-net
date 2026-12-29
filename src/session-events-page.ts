@@ -53,8 +53,12 @@ export interface EventsAsked {
 export interface FromPage { readonly speaker: Speaker; readonly request_id?: string }
 /** Whether it went into a console of Windows, where a line behind it says which way it came. */
 interface Lined { readonly lined?: boolean }
-/** What waits for a session that it has not read yet: window-typed / legacy entries carry `text` (+ optional `request_id`/`cut`), while recallable owner entries carry `said` (+ optional `lost`, never text). */
-export interface Waiting { readonly text?: string; readonly at: number; readonly request_id?: string; readonly cut?: true; readonly said?: string; readonly lost?: string }
+/** Non-owner sender category shown on queued messages (`GET /__dsh_a2a/user/session`). */
+export const QUEUED_FROM_KINDS = ['deputy', 'agent', 'a2a', 'schedule', 'goal', 'plugin'] as const
+export type QueuedFromKind = typeof QUEUED_FROM_KINDS[number]
+export interface QueuedFrom { readonly kind: QueuedFromKind; readonly name?: string }
+/** What waits for a session that it has not read yet: owner entries carry `said` (+ optional `text`/`request_id`/`cut`/`lost`); non-owner entries carry `from` + `text` (never `said`). */
+export interface Waiting { readonly text?: string; readonly at: number; readonly request_id?: string; readonly cut?: true; readonly said?: string; readonly lost?: string; readonly from?: QueuedFrom }
 /** How a session stands at the moment its newest page is read. What is not known is left out. */
 export interface Standing {
   /** As on the owner's list, with the reason when it has stopped. */
@@ -323,24 +327,33 @@ const saidBy = (speaker: unknown, number: unknown): Partial<FromPage> => {
 /** How many of the sayings that wait a page has at most. */
 const QUEUED_MOST = 50
 const LOST_WHY = /^[a-z0-9_-]{1,40}$/i
-const waiting = ({ text, at, request_id: number, cut, said, lost }: Record<string, unknown>): Waiting[] => {
+const QUEUED_FROM_SET: ReadonlySet<unknown> = new Set(QUEUED_FROM_KINDS)
+const queuedFromOf = (raw: unknown): QueuedFrom | undefined => {
+  const rec = object(raw)
+  if (!QUEUED_FROM_SET.has(rec.kind)) return undefined
+  const name = typeof rec.name === 'string' ? rec.name.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 64) : ''
+  return { kind: rec.kind as QueuedFromKind, ...(name !== '' ? { name } : {}) }
+}
+const waiting = ({ text, at, request_id: number, cut, said, lost, from }: Record<string, unknown>): Waiting[] => {
   if (!count(at)) return []
   const validLost = typeof lost === 'string' && LOST_WHY.test(lost) ? { lost } : {}
-  const validSaid = typeof said === 'string' && OWNER_REQUEST_ID.test(said) ? said : undefined
+  const validFrom = queuedFromOf(from)
+  const validSaid = validFrom === undefined && typeof said === 'string' && OWNER_REQUEST_ID.test(said) ? said : undefined
   if (typeof text === 'string') {
     return [{
       text, at,
-      ...(typeof number === 'string' && OWNER_REQUEST_ID.test(number) ? { request_id: number } : {}),
+      ...(validFrom === undefined && typeof number === 'string' && OWNER_REQUEST_ID.test(number) ? { request_id: number } : {}),
       ...(cut === true ? { cut } : {}),
       ...(validSaid !== undefined ? { said: validSaid } : {}),
+      ...(validFrom !== undefined ? { from: validFrom } : {}),
       ...validLost,
     }]
   }
   return validSaid === undefined ? [] : [{ said: validSaid, at, ...validLost }]
 }
-/** What waits as a page has it: window-typed entries keep text (cut to `asked.chars` when given, stripped of window pictures); recallable owner entries keep `said` + `at` (+ optional `lost`) without text, deduplicated in read order. */
+/** What waits as a page has it: window-typed / owner / non-owner entries keep text (cut to `asked.chars` when given, stripped of window pictures); recallable owner entries keep `said` + `at` (+ optional `lost`), non-owner entries carry `from` without `said`, deduplicated in read order. */
 export const queuedOn = (
-  waits: ReadonlyArray<Readonly<{ readonly text?: unknown; readonly lined?: unknown; readonly cut?: unknown; readonly said?: unknown; readonly request_id?: unknown; readonly at?: unknown; readonly lost?: unknown }>>,
+  waits: ReadonlyArray<Readonly<{ readonly text?: unknown; readonly lined?: unknown; readonly cut?: unknown; readonly said?: unknown; readonly request_id?: unknown; readonly at?: unknown; readonly lost?: unknown; readonly from?: unknown }>>,
   asked?: Pick<EventsAsked, 'chars'>,
 ): Waiting[] => {
   const seen = new Set<string>(), out: Waiting[] = []
@@ -351,7 +364,7 @@ export const queuedOn = (
       const cut = asked !== undefined
         ? { ...cutBlock({ type: 'text', text: stripped }, { chars: asked.chars, limit: 1 }), ...(item.cut === true ? { cut: true as const } : {}) }
         : { text: stripped, ...(item.cut === true ? { cut: true as const } : {}) }
-      const [valid] = waiting({ ...cut, at: item.at, request_id: item.request_id, said: item.said, lost: item.lost })
+      const [valid] = waiting({ ...cut, at: item.at, request_id: item.request_id, said: item.said, lost: item.lost, from: item.from })
       if (valid === undefined) continue
       const key = valid.said ?? valid.request_id
       if (key !== undefined) { if (seen.has(key)) continue; seen.add(key) }
