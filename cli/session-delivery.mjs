@@ -226,6 +226,20 @@ async function stopCodex(home, reader, file, id, valid) {
 /** Verify that Pi Web's registered Next.js process owns the listening loopback port. */
 async function piEndpoint(server) {
   if (!server) return false
+  if (process.platform === 'darwin') {
+    const listing = await runLocal('/usr/sbin/lsof', ['-nP', '-a', '-p', String(server.nextPid), '-iTCP:' + String(server.port), '-sTCP:LISTEN', '-F', 'pn'], 1900)
+    if (!listing) return false
+    let pidMatch = false
+    for (const line of listing.split(/\r?\n/)) {
+      if (line.startsWith('p')) pidMatch = line.slice(1) === String(server.nextPid)
+      else if (pidMatch && line.startsWith('n')) {
+        const addr = line.slice(1)
+        if (addr === '127.0.0.1:' + server.port || addr === '*:' + server.port) return true
+      }
+    }
+    return false
+  }
+  if (process.platform !== 'win32') return false
   const listing = await runLocal(join(process.env.SystemRoot, 'System32', 'netstat.exe'), ['-ano', '-p', 'TCP'], 1900)
   return !!listing?.split(/\r?\n/).some(line => {
     const [type, address, peer, state, pid] = line.trim().split(/\s+/)
@@ -255,7 +269,7 @@ async function piRequest(server, path, prompt, most = 512 * 1024, method = promp
 export async function piRenameAvailable(home, reader) {
   const server = reader?.piServer(home)
   if (!server) return undefined
-  if (process.platform === 'win32' && !await piEndpoint(server)) return undefined
+  if ((process.platform === 'win32' || process.platform === 'darwin') && !await piEndpoint(server)) return undefined
   return server
 }
 

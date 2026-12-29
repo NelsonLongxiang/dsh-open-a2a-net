@@ -335,7 +335,7 @@ export function browserGate(folder, log, opens = false, destinations = []) {
     const letters = [...createHash('sha256').update(mark).digest().subarray(0, 4)].map(byte => 'ABCDEFGHJKLMNPQRSTUVWXYZ'[byte % 24]).join('')
     asked ??= (platform() === 'win32'
       ? import('./windows-session.mjs').then(({ confirmBrowser }) => confirmBrowser(name, letters, opens, BOX_S, needed))
-      : box(name, letters, opens, needed.includes('codex'))).then(pressed => {
+      : box(name, letters, opens, needed)).then(pressed => {
       if (pressed === undefined) return
       const rec = { name, allowed: pressed, ...(pressed && opens ? { opens: true } : {}), ...(pressed && needed.length ? { destinations: needed } : {}), at: Date.now() }
       writeFileSync(`${BROWSERS}.tmp`, `${JSON.stringify({ ...browsers(), [mark]: rec }, null, 2)}\n`, { mode: 0o600 }); renameSync(`${BROWSERS}.tmp`, BROWSERS)
@@ -729,7 +729,7 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
     /** Whether they go into a console of Windows: that takes its user's own alone, said by nobody for them, and from a browser that was let in for just that. */
     const atConsole = () => !held() && consoles?.(session) !== undefined, who = readSpeaker(speaker), theirs = who?.kind === 'owner' && who.via === undefined
     /** Why they cannot go to the session as it stands now. */
-    const not = () => held() ? undefined : nativeRoute() !== undefined ? (images.length > 0 ? { code: 'no-images' } : /^[/!]/.test(text) ? { code: 'command' } : undefined) : !types(session) || (atConsole() && !theirs) ? { code: 'window', why: 'off' } : /^[/!]/.test(text) ? { code: 'command' } : undefined
+    const not = () => held() ? undefined : nativeRoute() !== undefined ? (speaker !== undefined && who?.kind !== 'owner' ? { code: 'owner-voice-required' } : images.length > 0 ? { code: 'no-images' } : /^[/!]/.test(text) ? { code: 'command' } : undefined) : !types(session) || (atConsole() && !theirs) ? { code: 'window', why: 'off' } : /^[/!]/.test(text) ? { code: 'command' } : undefined
     // From a browser that has not been let in no picture is brought here either.
     const closed = not() ?? letIn(browser, atConsole())
     if (closed !== undefined) return closed
@@ -889,14 +889,20 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
 }
 
 /** The box on this machine's screen that lets a browser in: true, false, or undefined when nobody pressed anything. Enter presses none of its buttons: somebody may be typing when it comes up. */
-const box = (name, letters, opens = false, codex = false) => ran('osascript', ['-l', 'JavaScript', '-e', `
-function run([name, letters, opens, codex]) {
+const box = (name, letters, opens = false, destinations = []) => ran('osascript', ['-l', 'JavaScript', '-e', `
+function run([name, letters, opens, dests]) {
   const me = Application.currentApplication(); me.includeStandardAdditions = true; me.activate()
-  const lead = codex === '1'
-    ? '浏览器「' + name + '」请求以你的身份向这台 Mac 的 Codex 会话发送消息。仅限 Codex（连着后台服务时可插话与停轮，否则进入会话队列）。'
-    : opens === '1'
-      ? '「' + name + '」要往这台电脑的会话里送话、答里面的选择题，会当成你本人打的字；也能在这台电脑上开新会话、替你答应会话要做的事。'
-      : '「' + name + '」要往这台电脑的会话窗口里送话、答里面的选择题，会当成你本人打的字。'
+  const list = dests ? dests.split(',').filter(Boolean) : []
+  const hasCodex = list.includes('codex'), hasPi = list.includes('pi-web')
+  const lead = hasCodex && hasPi
+    ? '浏览器「' + name + '」请求以你的身份向这台 Mac 的 Codex、Pi Web 会话发送消息。仅限 Codex 与 Pi Web。'
+    : hasPi
+      ? '浏览器「' + name + '」请求以你的身份向这台 Mac 的 Pi Web 会话发送消息。仅限 Pi Web（支持发话、插话、排队、停轮与撤回）。'
+      : hasCodex
+        ? '浏览器「' + name + '」请求以你的身份向这台 Mac 的 Codex 会话发送消息。仅限 Codex（连着后台服务时可插话与停轮，否则进入会话队列）。'
+        : opens === '1'
+          ? '「' + name + '」要往这台电脑的会话里送话、答里面的选择题，会当成你本人打的字；也能在这台电脑上开新会话、替你答应会话要做的事。'
+          : '「' + name + '」要往这台电脑的会话窗口里送话、答里面的选择题，会当成你本人打的字。'
   const { buttonReturned, gaveUp } = me.displayDialog(lead + '\\n\\n短码 ' + letters + '\\n\\n和你眼前网页上的短码一样，才点「允许」，以后这个浏览器不再问。公司里几个人共用的浏览器，请点「不允许」。', { withTitle: 'A2A-NET', buttons: ['不允许', '允许'], withIcon: 'caution', givingUpAfter: ${String(BOX_S)} })
   return gaveUp ? '' : buttonReturned
-}`, name, letters, opens ? '1' : '0', codex ? '1' : '0'], (BOX_S + 30) * 1000).then(out => out.trim() === '' ? undefined : out.trim() === '允许')
+}`, name, letters, opens ? '1' : '0', Array.isArray(destinations) ? destinations.join(',') : (destinations ? 'codex' : '')], (BOX_S + 30) * 1000).then(out => out.trim() === '' ? undefined : out.trim() === '允许')

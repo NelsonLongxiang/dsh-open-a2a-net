@@ -262,6 +262,78 @@ describe('the program itself', () => {
     expect((await b.call('GET', `user/session?id=${one}&format=events&limit=10`)).events.filter((event: { type: string }) => event.type === 'user/message').map((event: { data: { content: Array<{ text: string }> } }) => event.data.content[0]!.text)).toEqual(['plan on mac', 'steer on mac', 'queue on mac'])
   }, 60_000)
 
+  it.skipIf(process.platform !== 'darwin')('delivers say, steer, queue, recall, stop, and resume to Pi Web on macOS with strict browser and identity gates', async () => {
+    const { createServer } = await import('node:http')
+    const { appendFileSync } = await import('node:fs')
+    const piId = '019b67d2-1071-70a6-b254-0123456789ee', one = `pi-web:${piId}`, desk = deskWith()
+    const piAgent = join(desk.home, '.pi', 'agent'), piSessDir = join(piAgent, 'sessions', 'proj'), piRunDir = join(piAgent, 'pi-web-run')
+    mkdirSync(piSessDir, { recursive: true }); mkdirSync(piRunDir, { recursive: true })
+    const logPath = join(piSessDir, `2026-12-30_${piId}.jsonl`)
+    const nowIso = new Date().toISOString()
+    writeFileSync(logPath, `${JSON.stringify({ type: 'session', id: piId, cwd: desk.home, timestamp: nowIso })}\n${JSON.stringify({ type: 'message', id: 'm0', parentId: null, timestamp: nowIso, message: { role: 'assistant', timestamp: Date.now(), content: [{ type: 'text', text: 'earlier' }], stopReason: 'stop' } })}\n`)
+    writeFileSync(join(piAgent, 'pi-web-session-index.json'), JSON.stringify({ entries: { [logPath]: { info: { id: piId, path: logPath, name: 'Mac Pi Test' } } } }))
+    let running = false, streaming = false, lastMsgId = 'm0'
+    const posted: Array<Record<string, unknown>> = []
+    const srv = createServer((req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+      const reply = (body: object, code = 200) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)) }
+      if (req.method === 'GET' && url.pathname === '/api/agent/running') return reply({ runningSessionIds: running ? [piId] : [], awaitingInputSessionIds: [] })
+      if (req.method === 'GET' && url.pathname === `/api/sessions/${piId}/state`) return reply({ running, state: running ? { sessionId: piId, sessionFile: logPath, isStreaming: streaming } : undefined })
+      if (req.method === 'POST' && url.pathname === `/api/agent/${piId}`) {
+        let raw = ''
+        req.on('data', c => { raw += c })
+        req.on('end', () => {
+          const body = JSON.parse(raw) as Record<string, unknown>
+          posted.push(body)
+          if (body.type === 'abort') {
+            running = false; streaming = false
+            const nextId = `m${String(posted.length)}`
+            appendFileSync(logPath, `${JSON.stringify({ type: 'message', id: nextId, parentId: lastMsgId, timestamp: new Date().toISOString(), message: { role: 'assistant', timestamp: Date.now(), content: [{ type: 'text', text: 'stopped' }], stopReason: 'aborted' } })}\n`)
+            lastMsgId = nextId
+            return reply({ success: true, data: { steering: [], followUp: [] } })
+          }
+          const wasStreaming = streaming
+          running = true; streaming = true
+          const nextId = `m${String(posted.length)}`
+          appendFileSync(logPath, `${JSON.stringify({ type: 'message', id: nextId, parentId: lastMsgId, timestamp: new Date().toISOString(), message: { role: 'user', timestamp: Date.now(), content: String(body.message ?? '') } })}\n`)
+          lastMsgId = nextId
+          return reply({ success: true, data: { queued: wasStreaming } })
+        })
+        return
+      }
+      reply({ error: 'not found' }, 404)
+    })
+    await new Promise<void>(resolve => { srv.listen(0, '127.0.0.1', resolve) })
+    const port = (srv.address() as { port: number }).port
+    onTestFinished(() => new Promise<void>(resolve => { srv.close(() => { resolve() }) }))
+    writeFileSync(join(piRunDir, `${String(process.pid)}.json`), JSON.stringify({ pid: process.pid, nextPid: process.pid, port }))
+
+    const { b, cli, printed } = await runsAt(desk, '--sources', 'pi-web', '--send-to', 'pi-web', '--interval', '60')
+    // Adversarial 1: Codex-only grant must NOT unlock Pi Web.
+    writeFileSync(join(cli, 'browsers.json'), JSON.stringify({ [MARK]: { name: BROWSER.name, allowed: true, destinations: ['codex'], at: Date.now() } }))
+    await vi.waitFor(async () => { expect((await b.of(one))?.can, printed()).toEqual(['read', 'say', 'rename', 'steer', 'queue', 'stop', 'recall']) }, { timeout: 15_000, interval: 100 })
+    expect(await b.say({ id: one, text: 'blocked', request_id: 'pi-m-b1' })).toMatchObject({ status: 409, code: 'browser-asks' })
+    // Grant explicit pi-web consent.
+    writeFileSync(join(cli, 'browsers.json'), JSON.stringify({ [MARK]: { name: BROWSER.name, allowed: true, destinations: ['pi-web'], at: Date.now() } }))
+    // Adversarial 2: stranger browser & deputy/agent identity rejected.
+    expect(await b.say({ id: one, text: 'stranger', request_id: 'pi-m-s1', browser: { id: 'stranger-browser-123456789012345678', name: 'Other' } })).toMatchObject({ status: 409, code: 'browser-asks' })
+    expect(await b.say({ id: one, text: 'deputy', request_id: 'pi-m-d1', speaker: { ...OWNER, via: { id: 'bot-1', name: 'Bot' } } })).toMatchObject({ status: 403, code: 'owner-deputy-required' })
+    expect(await b.say({ id: one, text: 'agent', request_id: 'pi-m-d2', speaker: { kind: 'agent', id: 'a-1', name: 'Agent' } })).toMatchObject({ status: 403, code: 'owner-delegate-scope' })
+    // 1. Resume stopped/idle Pi Web session (running: false -> say)
+    expect(await b.say({ id: one, text: 'resume mac pi', request_id: 'pi-m-1' })).toMatchObject({ status: 200, ok: true, delivered: 'steered' })
+    // 2. Steer while working
+    expect(await b.say({ id: one, text: 'steer mac pi', mode: 'steer', request_id: 'pi-m-2' })).toMatchObject({ status: 200, ok: true, delivered: 'queued', until: 'step' })
+    // 3. Queue while working (held in reporter held-queue) + 4. Recall queued message
+    expect(await b.say({ id: one, text: 'queue mac pi', mode: 'queue', request_id: 'pi-m-3' })).toMatchObject({ status: 200, ok: true, delivered: 'queued', until: 'turn' })
+    const recallRes = await b.call('POST', 'user/session/recall', { id: one, said: 'pi-m-3', speaker: OWNER, browser: BROWSER, request_id: 'pi-m-r1' }, b.voice)
+    expect(recallRes).toMatchObject({ status: 200, ok: true, recalled: true })
+    // 5. Stop active turn
+    const stopTok = b.token('session.stop' as never)
+    expect(await b.call('POST', 'user/session/stop', { id: one, request_id: 'pi-m-stop' }, stopTok)).toMatchObject({ status: 200, ok: true, stopped: true })
+    // 6. Resume again after stop
+    expect(await b.say({ id: one, text: 'after stop mac pi', request_id: 'pi-m-4' })).toMatchObject({ status: 200, ok: true, delivered: 'steered' })
+  }, 60_000)
+
   it('goes on without the questions where it cannot keep a folder for them', async () => {
     const desk = deskWith(); mkdirSync(join(desk.home, '.a2a'), { recursive: true }); writeFileSync(join(desk.home, '.a2a', 'asking'), ''); const { b, row, printed } = await runsAt(desk, '--say'); await row('say')
     expect(printed()).toContain('can only be answered in its windows: '); expect(await b.say({ id: 'claude-code:one' })).toMatchObject({ status: 200, delivered: 'steered' })

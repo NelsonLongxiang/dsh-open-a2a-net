@@ -36,11 +36,15 @@ it('keeps native delivery opt-in, including when reporting all four sources', ()
   expect(messageSources('antigravity', all, 'win32')).toBeUndefined()
   expect(messageSources(sources.join(','), all, 'win32')).toEqual([...sources])
   expect(messageSources('codex', all, 'darwin')).toEqual(['codex'])
+  expect(messageSources('pi-web', all, 'darwin')).toEqual(['pi-web'])
+  expect(messageSources('codex,pi-web', all, 'darwin')).toEqual(['codex', 'pi-web'])
   expect(messageSources('codex', reportSources(), 'darwin')).toBeUndefined()
-  for (const other of ['claude-code', 'pi-web', 'codex,pi-web', 'codex,claude-code']) {
+  expect(messageSources('pi-web', reportSources(), 'darwin')).toBeUndefined()
+  for (const other of ['claude-code', 'codex,claude-code', 'pi-web,claude-code']) {
     expect(messageSources(other, all, 'darwin')).toBeUndefined()
   }
   expect(messageSources('codex', all, 'linux')).toBeUndefined()
+  expect(messageSources('pi-web', all, 'linux')).toBeUndefined()
   expect(HARNESSES['claude-code'].untilQueued).toBe('step')
   expect(HARNESSES.antigravity.untilQueued).toBe('turn')
   expect(HARNESSES['pi-web'].untilQueued).toBe('turn')

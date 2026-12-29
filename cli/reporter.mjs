@@ -492,7 +492,7 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
         doer = new harnessMod.SessionsDoer(acp, acpLog, (id, key, answers) => id.startsWith('codex:')
           ? answerCodex(resolvedReaders.get('codex')?.asks(id.slice('codex:'.length)), routes.get(id), key, answers) : questions?.answer(id, key, answers) ?? Promise.resolve({ ok: false, code: 'gone' }), endTurn, renameSession, recallSession)
       }
-      if (says || openOn || process.platform === 'win32') {
+      if (says || openOn || sendTo.length > 0 || process.platform === 'win32') {
         // What it has begun ends with it: the sessions it opened, the resident helper, and a question to the Terminal that still stands open.
         let signals = 0, ending
         const onSignal = () => {

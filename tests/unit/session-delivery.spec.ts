@@ -333,6 +333,38 @@ describe('Pi Web', () => {
     expect(await (await session({ taken: { accepted: false }, status: 409 })).way!('go on')).toEqual({ code: 'failed', untouched: true })
     expect(await (await session({ taken: {} })).way!('go on')).toEqual({ code: 'window', why: 'unsent' })
   })
+
+  it('verifies loopback ownership via /usr/sbin/lsof on macOS and delivers idle, steer, queue, stop, and resume', async () => {
+    on('darwin')
+    vi.stubEnv('SystemRoot', '')
+    const home = dir(), path = file(join(home, '.pi', 'agent', 'sessions', 'mac.jsonl'), '{}\n'), posted: unknown[] = []
+    helper.runLocal.mockImplementation(async (bin: string) => bin === '/usr/sbin/lsof' ? `p${String(server.nextPid)}\nn127.0.0.1:${String(server.port)}\n` : undefined)
+    let stateObj: object = { running: false }
+    vi.stubGlobal('fetch', async (url: string, { body }: { body?: string }) => {
+      const answer = (value: object, code = 200): Response => new Response(JSON.stringify(value), { status: code, headers: { 'content-type': 'application/json' } })
+      if (body !== undefined) {
+        const asked = JSON.parse(body) as Record<string, unknown>
+        posted.push(asked)
+        if (asked.type === 'abort') { tells(path, over); return answer({ success: true, data: { steering: [], followUp: [] } }) }
+        return answer({ success: true })
+      }
+      return answer(url.endsWith('/agent/running') ? { runningSessionIds: [], awaitingInputSessionIds: [] } : stateObj)
+    })
+    const opts = { home, reader: { piServer: () => server, reportedPath: () => path, log: () => path } }
+    const way = await wayInto('pi-web', {}, opts)
+    expect(way).toBeDefined()
+    expect(way!.ways).toEqual({ steer: true, queue: true, stop: true, recall: true })
+    expect(helper.runLocal).toHaveBeenCalledWith('/usr/sbin/lsof', ['-nP', '-a', '-p', String(server.nextPid), '-iTCP:' + String(server.port), '-sTCP:LISTEN', '-F', 'pn'], 1900)
+    // Resume stopped/idle session (running: false)
+    expect(await way!('resume on mac')).toEqual({ delivered: 'steered' })
+    // Steer and stop while working
+    stateObj = works(path)
+    expect(await way!('steer on mac', 'steer')).toEqual({ delivered: 'queued', until: 'step' })
+    expect(await way!.stop!()).toEqual({ ok: true, stopped: true })
+    // Reject if another PID owns the port on macOS
+    helper.runLocal.mockImplementation(async () => `p9999\nn127.0.0.1:${String(server.port)}\n`)
+    expect(await wayInto('pi-web', {}, opts)).toBeUndefined()
+  })
 })
 
 it('reads no file outside its folder, and of Codex only what is shown of a talk', () => {

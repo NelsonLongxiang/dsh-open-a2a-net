@@ -528,6 +528,48 @@ describe('a browser that is not known yet', () => {
     expect(d.typed()).toEqual([])
   })
 
+  it('asks for Pi Web explicitly on a Mac, refuses prior Codex/window-only grants, and blocks stranger and deputy', async () => {
+    const d = await at({ press: '允许' })
+    const cliDir = join(d.home, 'cli')
+    // 1. Existing window-only approval ({ allowed: true }) must NOT unlock Pi Web.
+    const piGate = d.browserGate(cliDir, vi.fn(), false, ['pi-web'])
+    const first = piGate(MINE)
+    expect(first).toMatchObject({ code: 'browser-asks', confirm: expect.stringMatching(/^[A-HJ-NP-Z]{4}$/) })
+    await press(d)
+    expect(d.boxes()[0]!.text).toContain('Pi Web')
+    expect(d.boxes()[0]!.text).not.toContain('仅限 Codex')
+    expect(d.boxes()[0]!.text).not.toContain('开新会话')
+    expect(piGate(MINE)).toBeUndefined()
+    expect(JSON.parse(readFileSync(d.file('browsers.json'), 'utf8'))[MINE.mark].destinations).toEqual(['pi-web'])
+
+    // 2. Adversarial: Codex-only approval must NOT silently unlock Pi Web, and Pi-Web-only must NOT unlock windows.
+    writeFileSync(d.file('browsers.json'), JSON.stringify({ [OTHER.mark]: { name: OTHER.name, allowed: true, destinations: ['codex'], at: Date.now() } }))
+    d.set({ press: '不允许' })
+    expect(piGate(OTHER)).toMatchObject({ code: 'browser-asks' })
+    await press(d, 2)
+    expect(piGate(OTHER)).toEqual({ code: 'browser-refused' })
+
+    // 3. Adversarial: unapproved browser & deputy speaker are rejected before calling Pi Web send.
+    const send = vi.fn()
+    const piSayer = d.sayer(d.home, cliDir, vi.fn(), { letIn: piGate, says: false, native: () => send })
+    const stranger = { name: 'Other Mac', mark: 'e'.repeat(64) }
+    expect(await piSayer({
+      session: 'pi-web:019b67d2-1071-70a6-b254-0123456789ab',
+      text: 'hello',
+      request_id: 'pi-adv-1',
+      browser: stranger,
+      speaker: { kind: 'owner', id: 'owner-1', name: 'Owner' },
+    })).toMatchObject({ code: 'browser-asks' })
+    expect(await piSayer({
+      session: 'pi-web:019b67d2-1071-70a6-b254-0123456789ab',
+      text: 'hello',
+      request_id: 'pi-adv-2',
+      browser: MINE,
+      speaker: { kind: 'agent', id: 'a-1', name: 'OtherAgent' },
+    })).toMatchObject({ code: 'owner-voice-required' })
+    expect(send).not.toHaveBeenCalled()
+  })
+
   const press = async (d: Awaited<ReturnType<typeof at>>, n = 1): Promise<void> => { await vi.waitFor(() => { expect(d.notes().filter(note => note.outcome !== undefined)).toHaveLength(n) }, 5_000) }
   it('is let in once, by a press at this machine on 允许 in a box that names it and shows the letters its page shows', async () => {
     const d = await at({ press: '允许' }), first = await d.say('hello', { browser: OTHER }) as { confirm: string }

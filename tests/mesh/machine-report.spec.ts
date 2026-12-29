@@ -447,7 +447,7 @@ it('one reporter keeps the production sources, answers pages for every selected 
     ['--sources', 'codex', '--interval', '30', '--send-to', 'pi-web'],
     [...all, '--interval', '30', '--send-to', 'agy'],
     [...all, '--interval', '30', '--send-to', 'codex', '--send-to', 'pi-web'],
-    ...(process.platform === 'win32' ? [] : [[...all, '--interval', '30', '--send-to', 'codex,pi-web']]),
+    ...(process.platform === 'win32' || process.platform === 'darwin' ? [] : [[...all, '--interval', '30', '--send-to', 'codex,pi-web']]),
     ...(process.platform === 'darwin'
       ? [['--say'], ['--files'], ['--open', home]].map(extra => [...all, '--interval', '30', '--send-to', 'codex', ...extra])
       : process.platform === 'win32' ? [] : [[...all, '--interval', '30', '--send-to', 'codex']]),
