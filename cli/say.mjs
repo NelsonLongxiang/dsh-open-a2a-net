@@ -314,17 +314,21 @@ export function browserGate(folder, log, opens = false, destinations = []) {
   const BROWSERS = join(folder, 'browsers.json')
   const browsers = () => { try { return JSON.parse(readFileSync(BROWSERS, 'utf8')) } catch { return {} } }
   let asked
-  // One that was let in before words were typed into consoles is asked about anew: they are its user's own there.
-  return (browser, typed = false) => {
-    const mark = browser?.mark, name = browser?.name, needed = typed ? [...destinations, 'window'] : destinations
-    // Leave room for the warning in the dialog and reject line breaks and direction overrides.
-    if (typeof mark !== 'string' || !/^[0-9a-f]{64}$/.test(mark) || typeof name !== 'string' || !name.trim() || [...name].length > 80 || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(name)) return { code: 'browser' }
-    const entry = browsers()[mark] ?? {}
+  const allowed = (entry, typed = false) => {
+    const needed = typed ? [...destinations, 'window'] : destinations
     // A native-only grant must not turn into permission to type when a later reporter starts with --say.
     const covers = needed.length > 0
       ? needed.every(dest => Array.isArray(entry.destinations) && entry.destinations.includes(dest))
       : entry.destinations === undefined || (Array.isArray(entry.destinations) && entry.destinations.includes('window'))
-    if (entry.allowed === true && (!opens || entry.opens === true) && covers) return undefined
+    return entry.allowed === true && (!opens || entry.opens === true) && covers
+  }
+  // One that was let in before words were typed into consoles is asked about anew: they are its user's own there.
+  const gate = (browser, typed = false) => {
+    const mark = browser?.mark, name = browser?.name, needed = typed ? [...destinations, 'window'] : destinations
+    // Leave room for the warning in the dialog and reject line breaks and direction overrides.
+    if (typeof mark !== 'string' || !/^[0-9a-f]{64}$/.test(mark) || typeof name !== 'string' || !name.trim() || [...name].length > 80 || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(name)) return { code: 'browser' }
+    const entry = browsers()[mark] ?? {}
+    if (allowed(entry, typed)) return undefined
     if (entry.allowed === false && Date.now() - entry.at < REFUSED_MS) return { code: 'browser-refused' }
     const letters = [...createHash('sha256').update(mark).digest().subarray(0, 4)].map(byte => 'ABCDEFGHJKLMNPQRSTUVWXYZ'[byte % 24]).join('')
     asked ??= (platform() === 'win32'
@@ -337,6 +341,8 @@ export function browserGate(folder, log, opens = false, destinations = []) {
     }).catch(error => { log(`the box for a new browser did not come up: ${error.message}`) }).finally(() => { asked = undefined })
     return { code: 'browser-asks', confirm: letters }
   }
+  /** Whether it is let in as things stand, without a question on the screen. */
+  return Object.assign(gate, { knows: (browser, typed = false) => allowed(browsers()[browser?.mark] ?? {}, typed) })
 }
 
 /**
@@ -443,7 +449,7 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
   const inWindow = async (session, does) => { let at; try { return await does(await windowOf(session, its => at = consoleOf(its))) } finally { at?.close() } }
 
   /** Types words into the window of a session, and sees whether it took them. */
-  const typeInto = (session, text, mode, begun) => inWindow(session, async ({ why, harness, program, rows, row, window, works, look, length, written }) => {
+  const typeInto = (session, text, mode, begun, noDraft = false) => inWindow(session, async ({ why, harness, program, rows, row, window, works, look, length, written }) => {
     if (why !== undefined) return { code: 'window', why }
     // What waits there before ours does. At rest nothing waits.
     const before = works && harness === 'antigravity' ? (await look())?.waits ?? [] : undefined
@@ -452,7 +458,7 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
     // Antigravity's CLI takes up all that waits as one: behind others these get no row of their own.
     begun(window.name, size, { still: atRest(row), alone: !(before?.length > 0) })
     // A line break behind a backslash is none for these programs, and Enter is one.
-    const typed = await window.type(harness, program.typed(text) + (text.endsWith('\\') ? ' ' : ''), program.aside(home)).catch(error => {
+    const typed = await window.type(harness, program.typed(text) + (text.endsWith('\\') ? ' ' : ''), noDraft ? '' : program.aside(home)).catch(error => {
       log(`typing for ${session} went wrong: ${error.message.split('\n')[0]}`)
       // Any other failure may have come after the keys: whether they arrived is looked for below.
       broke = true
@@ -565,7 +571,7 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
    * Deliver one saying of the owner's, with its pictures, to a held session, a native client, or a window. While the session works `mode` says whether it is to go into the
    * turn at hand (`steer`) or wait for its end (`queue`): it goes the way there is, and what comes back says which that was.
    */
-  const say = async ({ session, text: said, request_id: id, browser, speaker, images = [], mode }) => {
+  const say = async ({ session, text: said, request_id: id, browser, speaker, images = [], mode, noDraft = false }) => {
     const text = plain(String(said)), words = numberOf(session, [text, ...images.map(({ image }) => image)].join('\0')), earlier = outcomes.get(id)
     if (earlier !== undefined) return earlier.words === words ? { ...await earlier.answer, replayed: true } : { code: 'request-id-conflict' }
     if (text === '' && images.length === 0) return { code: 'text' }
@@ -626,7 +632,7 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
       const { untouched, ...told } = await alone(() => {
         way = wayTo(session)
         typing.add(session)
-        return typeInto(session, all, mode, (name, size, { alone, ...how }) => { window = name; mine = way.expect(alone ? id : undefined, all, size, how); begin({ ...line, window }) })
+        return typeInto(session, all, mode, (name, size, { alone, ...how }) => { window = name; mine = way.expect(alone ? id : undefined, all, size, how); begin({ ...line, window }) }, noDraft)
           .catch(error => { if (mine !== undefined) way.typed(mine, false); throw error }).finally(() => { typing.delete(session) })
       })
       const typed = window !== undefined && !untouched
@@ -665,7 +671,9 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
       if (row !== undefined && atRest(row) && !typing.has(session)) ways.delete(session)
     }
   }
-  return Object.assign(say, { whose, numbered, settle, handed, stop, rename })
+  /** Where what was sent under a number stands in its session's log; undefined as long as it does not. */
+  const placeOf = (session, id) => { follow(session); return outcomes.get(id)?.place }
+  return Object.assign(say, { whose, numbered, settle, handed, stop, rename, placeOf })
 }
 
 /** The box on this machine's screen that lets a browser in: true, false, or undefined when nobody pressed anything. Enter presses none of its buttons: somebody may be typing when it comes up. */

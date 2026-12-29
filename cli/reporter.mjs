@@ -16,9 +16,10 @@ import { PICTURE_SWEEP_MS, sweepPictures } from '../lib/session-pictures.js'
 import { asking } from './asked.mjs'
 import { answerCodex } from './asked-codex.mjs'
 import { filesHere } from './files.mjs'
+import { goalAsked, standingGoals } from './goals.mjs'
 import { HARNESSES, recentSessionFolders, reportSources, startedIn } from './report.mjs'
 import { collectFolders, heldSessionRow, insideAnyRoot } from './report-open.mjs'
-import { browserGate, noteSaid, processes, sayer, shownBy, terminalAsker } from './say.mjs'
+import { browserGate, noteSaid, processes, sayer, shownBy, since, terminalAsker } from './say.mjs'
 
 const HERE = '/__dsh_a2a/user/sessions'
 /** So many questions for pages are worked on at once: on a slow line a long page does not hold up the next. */
@@ -63,12 +64,14 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
   const openOn = Array.isArray(openRoots) && openRoots.length > 0
   const speaking = says || openOn || sendTo.length > 0
   const letIn = speaking ? browserGate(folder, log, openOn, sendTo) : undefined
-  let routes = new Map(), works = new Map()
+  let routes = new Map(), works = new Map(), goalCapable = new Set()
   /** Nothing is typed into a console of Windows any more as soon as somebody has put this file here. */
   const typing = () => !existsSync(join(folder, 'no-typing'))
   /** How many of them go into a console window. */
   const typedInto = ways => [...ways.values()].filter(way => way.console !== undefined).length
   const given = shows ? { files: true } : {}, once = get => { let got; return () => got ??= get?.() }
+  /** Attach standing goal state (`goal`) and eligibility (`goals: true`) to rows that support it: Codex via native `codex queue` and Mac window-typed Claude Code / Antigravity. */
+  const goalOn = (row, eligible) => goals === undefined ? row : { ...row, ...(eligible ? { goals: true } : {}), ...goals.of(row.id) }
 
   const pause = ms => new Promise(go => {
     if (stopping) { go(); return }
@@ -126,9 +129,12 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
           const way = next.get(row.id)
           const renameWindow = way?.console !== undefined && row.why !== 'dialog' && row.why !== 'exited'
           const renamed = canRenameIndexed || renameWindow ? { rename: true } : {}
-          if (way === undefined) return { ...row, ...given, waiting: row.waiting?.map(({ key, questions, ...matter }) => matter), ...renamed }
-          if (way.console !== undefined && row.why === 'dialog') return { ...row, ...given, mute: 'dialog', ...renamed }
-          return { ...row, ...given, say: true, ways: way.ways, ...(way.console === undefined ? { delivery: 'native' } : {}), ...renamed }
+          const built = way === undefined
+            ? { ...row, ...given, waiting: row.waiting?.map(({ key, questions, ...matter }) => matter), ...renamed }
+            : way.console !== undefined && row.why === 'dialog'
+              ? { ...row, ...given, mute: 'dialog', ...renamed }
+              : { ...row, ...given, say: true, ways: way.ways, ...(way.console === undefined ? { delivery: 'native' } : {}), ...renamed }
+          return row.harness === 'codex' ? goalOn(built, way !== undefined && way.console === undefined) : built
         })
       } catch (error) {
         except += '; not read: ' + harness + (HARNESSES[harness].indexed ? '' : ' (' + error.message + ')')
@@ -147,13 +153,14 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
       if (by === undefined) return { mute: 'window' }
       if (by.name === 'Terminal' && !terminals.answers()) return { mute: 'access' }
       if (why === 'dialog') return { mute: 'dialog' }
-      return { say: true, ways: HARNESSES[harness].ways, rename: true }
+      return { say: true, ways: HARNESSES[harness].ways, rename: true, ...(process.platform !== 'win32' && (harness === 'claude-code' || harness === 'antigravity') ? { goals: true } : {}) }
     }
     works = new Map(rows.map(row => [row.id, once(row.works)]))
     const sessions = [...heldRows, ...rows.map(({ pid, ...row }) => {
       if (row.say === true) return row
       const asked = questions?.of(row.id) ?? []
-      return { ...row, ...(asked.length > 0 ? { waiting: [...asked, ...(row.waiting ?? [])].slice(0, 16) } : {}), ...(sendTo.includes(row.harness) ? { mute: row.why === 'dialog' || row.why === 'exited' ? row.why : row.harness === 'claude-code' ? 'window' : 'off' } : voice({ ...row, pid })) }
+      const built = { ...row, ...(asked.length > 0 ? { waiting: [...asked, ...(row.waiting ?? [])].slice(0, 16) } : {}), ...(sendTo.includes(row.harness) ? { mute: row.why === 'dialog' || row.why === 'exited' ? row.why : row.harness === 'claude-code' ? 'window' : 'off' } : voice({ ...row, pid })) }
+      return built.harness === 'claude-code' || built.harness === 'antigravity' ? goalOn(built, built.goals === true) : built
     })]
     const images = speaking ? { images: true } : {}
     const payload = acp === undefined
@@ -177,7 +184,9 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
     if (out.ok === true) {
       told = candidates
       routes = new Map([...next].filter(([id]) => told.has(id)))
-    } else routes.clear()
+      goalCapable = new Set(sessions.filter(row => row.goals === true && told.has(row.id)).map(row => row.id))
+      goals?.look(sessions.filter(row => told.has(row.id)))
+    } else { routes.clear(); goalCapable.clear() }
     return { out, except }
   }
 
@@ -215,6 +224,33 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
   const fetchImage = (image, from) => bytes(`${HERE}/asked?machine=${machine.id}&home=${home}&image=${image}&from=${String(from)}`, IMAGE_PIECE_BYTES, shutdown.signal)
   const terminals = terminalAsker(log, shutdown.signal)
   const say = speaking ? sayer(files, folder, log, { letIn, says, terminals, acp: () => acp, fetchImage, native: id => routes.get(id)?.console === undefined ? routes.get(id) : undefined, consoles: id => typing() ? routes.get(id)?.console : undefined, logOf: logFor }) : undefined
+  /** What stands in the log of a session behind a byte offset: last visible assistant answer, whether a real person spoke since, whether it was stopped by Esc, and whether an error row was recorded. */
+  const after = (session, place) => {
+    const { log, read } = placesOf(session), events = (log === undefined || typeof read !== 'function' ? [] : read(log, { limit: 40, chars: Infinity, said: true }).events).filter(one => one.seq > place)
+    const wordsOf = one => { const said = (one.data.message ?? one.data).content; return typeof said === 'string' ? said : (said ?? []).map(part => part.type === 'reasoning' ? '' : (part.text ?? '')).join('\n') }
+    const isInterrupt = one => one.type === 'user/message' && /^\[Request interrupted by user/.test(wordsOf(one))
+    const persons = events.filter(one => one.type === 'user/message' && one.data?.source?.kind !== 'host' && !isInterrupt(one))
+    const answer = events.findLast(one => one.type === 'assistant/message' && wordsOf(one).trim() !== '')
+    let agyCanceled = false, errored = false
+    if (log !== undefined) {
+      if (session.startsWith('antigravity:')) {
+        for (const row of since(log, place)) {
+          if (row.type === 'USER_INPUT') { agyCanceled = false; errored = false }
+          else if (row.status === 'CANCELED') agyCanceled = true
+          else if (row.type === 'ERROR_MESSAGE') errored = true
+        }
+      } else if (session.startsWith('claude-code:')) {
+        for (const row of since(log, place)) {
+          if (row.type === 'user') errored = false
+          else if (row.isApiErrorMessage === true) errored = true
+        }
+      }
+    }
+    const stopped = agyCanceled || (events.at(-1) !== undefined && isInterrupt(events.at(-1)))
+    return { answer: answer && wordsOf(answer), person: persons.length > 0, stopped, errored }
+  }
+  let onGoalRecheck
+  const goals = say === undefined ? undefined : standingGoals(folder, log, { say, letIn, placeOf: say.placeOf, after, canGoal: id => goalCapable.has(id), recheck: () => onGoalRecheck?.() })
 
   return {
     once: report,
@@ -259,6 +295,7 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
         soon = true
         soonTimer = setTimeout(() => { soon = false; soonTimer = undefined; void tell() }, 1_000)
       }
+      onGoalRecheck = changed
 
       /** Ends the turn of a session that this program did not open: over the way into its program, or with a key in its window. */
       const endTurn = async id => {
@@ -339,6 +376,7 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
         }
         const reqKey = typeof ask.request === 'string' ? ask.request : undefined
         const did = await doer.do(what, reqKey)
+        if (what.do === 'stop' && did.ok) goals?.pause(what.session)
         noteSaid(folder, {
           ...(reqKey !== undefined ? { request_id: reqKey } : {}),
           ...(ask.browser ? { browser: { name: ask.browser.name, mark: String(ask.browser.mark).slice(0, 8) } } : {}),
@@ -362,13 +400,15 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
           if (ask.file !== undefined) { await bring(ask, await fileOf?.(ask) ?? {}); return }
           if (!words) { await bring(ask, { page: await page(ask) }); return }
           const kind = ask.session.split(':')[0]
-          if (!say || (!routes.has(ask.session) && (HARNESSES[kind]?.indexed ||
+          // An older home knows no such answer, and is told that commands are not taken.
+          const goal = ask.commands === true && ask.images === undefined && goalAsked(ask.text) !== undefined
+          if (!say || (!routes.has(ask.session) && !(goal && goals?.of(ask.session)?.goal !== undefined) && (HARNESSES[kind]?.indexed ||
               (sendTo.includes(kind) && !acp?.list().some(row => row.id === ask.session))))) {
             await bring(ask, {}); return
           }
-          const said = await say(ask)
+          const said = await (goal ? goals.command(ask) : say(ask))
           await bring(ask, { said })
-          if (said.delivered && !said.replayed && routes.has(ask.session)) changed()
+          if (said.delivered && !said.replayed && (goal || routes.has(ask.session))) changed()
         } catch (error) {
           // The owner is told at once that there is none, and whoever looks after this program why.
           if (!stopping) log(`no ${words ? 'words into' : ask.file !== undefined ? 'file of' : 'page of'} ${ask.session}: ${error.message}`)

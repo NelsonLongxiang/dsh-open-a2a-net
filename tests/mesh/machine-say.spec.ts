@@ -129,7 +129,7 @@ describe('the program itself', () => {
   }
 
   it('types what the owner says into the window, once, and tells what became of it; whether it does is on the list', async () => {
-    const { b, desk, cli, row, printed } = await runs('--say'); expect(await row('say')).toMatchObject({ can: ['read', 'say', 'image', 'rename', 'steer', 'stop'] })
+    const { b, desk, cli, row, printed } = await runs('--say'); expect(await row('say')).toMatchObject({ can: ['read', 'say', 'image', 'rename', 'goal', 'steer', 'stop'] })
     const say = (more: object = {}): Promise<Record<string, any>> => b.say({ id: 'claude-code:one', ...more })
     expect([await say(), await say()]).toMatchObject([{ status: 200, delivered: 'steered' }, { status: 200, delivered: 'steered', replayed: true }]); expect(desk.typed()).toEqual(['\u001b[200~go on\u001b[201~\n\u001b[200~with the secret list\u001b[201~\r'])
     // On the page they are the owner's, though the log has them like what is typed there.
@@ -159,7 +159,7 @@ describe('the program itself', () => {
     expect(await answer()).toEqual({ status: 200, ok: true, id: one, key: matter.key, taken: true, speaker: OWNER, request_id: 'q-1' }); expect(JSON.parse((await asked.over).out).hookSpecificOutput.decision.updatedInput.answers).toEqual({ 'Which first?': 'the shelf', 'Which colours?': 'red, blue' })
     expect(await answer()).toMatchObject({ status: 200, taken: true, replayed: true }); await vi.waitFor(async () => { expect((await b.of(one)).waiting).toEqual([due]) }, { timeout: 15_000, interval: 100 })
     // Once the dialog closes, the next report clears mute and restores say/image/steer/stop.
-    const restored = await b.of(one); expect(restored.mute).toBeUndefined(); expect(restored.can).toEqual(['read', 'say', 'image', 'rename', 'steer', 'stop'])
+    const restored = await b.of(one); expect(restored.mute).toBeUndefined(); expect(restored.can).toEqual(['read', 'say', 'image', 'rename', 'goal', 'steer', 'stop'])
     expect(await answer({ request_id: 'q-2' })).toMatchObject({ status: 409, code: 'gone' })
     expect(desk.typed()).toEqual([]); expect(readFileSync(join(cli, 'said.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line) as object).at(-1)).toEqual({ at: expect.any(String), request_id: 'q-1', browser: { name: BROWSER.name, mark: MARK.slice(0, 8) }, do: 'answer', session: one, ok: true })
     expect(JSON.stringify(b.audit()) + printed() + readFileSync(join(cli, 'said.jsonl'), 'utf8')).not.toMatch(/shelf|colours|zzzz/)
@@ -178,7 +178,7 @@ describe('the program itself', () => {
     const windows = { NODE_OPTIONS: `--import data:text/javascript,${encodeURIComponent('Object.defineProperty(process, "platform", { value: "win32" })')}` }
     const lost = await runsAt({ ...desk, env: windows }, '--sources', 'codex', '--send-to', 'codex', '--interval', '60'); await soon(() => { expect(lost.printed()).toContain('; delivery unavailable: codex (set A2A_CODEX_BIN') })
     expect((await lost.b.of(one)).waiting[0]).not.toHaveProperty('key'); lost.program.kill(); codex.user('never mind'); rmSync(lost.cli, { recursive: true })
-    const { b, cli, printed } = await runsAt({ ...desk, env: { ...windows, A2A_CODEX_BIN: codex.program } }, '--sources', 'codex', '--send-to', 'codex', '--interval', '60'); await soon(async () => { expect((await b.of(one))?.can, printed()).toEqual(['read', 'say', 'rename', 'queue']) }); expect(await b.of(one)).not.toHaveProperty('waiting'); expect((await b.of(one)).cannot).toEqual({ steer: 'no-server', stop: 'no-server' })
+    const { b, cli, printed } = await runsAt({ ...desk, env: { ...windows, A2A_CODEX_BIN: codex.program } }, '--sources', 'codex', '--send-to', 'codex', '--interval', '60'); await soon(async () => { expect((await b.of(one))?.can, printed()).toEqual(['read', 'say', 'rename', 'goal', 'queue']) }); expect(await b.of(one)).not.toHaveProperty('waiting'); expect((await b.of(one)).cannot).toEqual({ steer: 'no-server', stop: 'no-server' })
     // It does not wait for its next report with a question.
     codex.asks('call_2'); await soon(async () => { expect((await b.of(one)).waiting).toHaveLength(1) })
     expect(await b.of(one)).toMatchObject({ state: 'working', waiting: [{ what: 'Which harbour first? / Which day suits?', key: 'call_2', questions: TWO.map(({ title, options }, n) => ({ id: String(n), question: title, options: options.map(label => ({ label })) })) }] })
@@ -239,7 +239,7 @@ describe('the program itself', () => {
   it('puts words into the turn of Codex and ends it where its windows share a server; what waited is begun then', async () => {
     const one = `codex:${THREAD}`, desk = deskWith(), codex = codexAt(desk.home), stops = (b: { token: (...scopes: never[]) => string }): string => b.token('session.stop' as never); codex.shares(); codex.starts(); codex.user('plan the trip'); codex.runs('call_1')
     writeFileSync(join(desk.bin, 'powershell.exe'), '#!/bin/sh\necho 4C4C4544\n', { mode: 0o755 }); const env = { NODE_OPTIONS: `--import data:text/javascript,${encodeURIComponent('Object.defineProperty(process, "platform", { value: "win32" })')}`, A2A_CODEX_BIN: codex.program }
-    const { b, printed } = await runsAt({ ...desk, env }, '--sources', 'codex', '--send-to', 'codex', '--interval', '60'); await vi.waitFor(async () => { expect((await b.of(one))?.can, printed()).toEqual(['read', 'say', 'rename', 'steer', 'queue', 'stop']) }, { timeout: 15_000, interval: 100 }); expect(await b.of(one)).not.toHaveProperty('cannot')
+    const { b, printed } = await runsAt({ ...desk, env }, '--sources', 'codex', '--send-to', 'codex', '--interval', '60'); await vi.waitFor(async () => { expect((await b.of(one))?.can, printed()).toEqual(['read', 'say', 'rename', 'goal', 'steer', 'queue', 'stop']) }, { timeout: 15_000, interval: 100 }); expect(await b.of(one)).not.toHaveProperty('cannot')
     expect(await b.say({ id: one, text: 'by the north' })).toEqual({ status: 200, ok: true, id: one, delivered: 'steered', request_id: 'r-1' }); expect(codex.waits()).toEqual([])
     expect(await b.say({ id: one, text: 'and then home', mode: 'queue', request_id: 'r-2' })).toMatchObject({ status: 200, delivered: 'queued', until: 'turn' }); expect(codex.waits()).toEqual(['and then home'])
     expect(await b.call('POST', 'user/session/stop', { id: one, request_id: 's-1' }, stops(b as never))).toEqual({ status: 200, ok: true, id: one, stopped: true, command: 'goes-on', resumed: true, request_id: 's-1' }); await vi.waitFor(() => { expect(codex.waits()).toEqual([]) }, { timeout: 5_000, interval: 50 })

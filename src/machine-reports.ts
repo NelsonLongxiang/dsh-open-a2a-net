@@ -15,6 +15,7 @@ import type { Machine } from './machine.ts'
 import { questionsFrom } from './owner-asks.ts'
 import { SESSIONS_MAX } from './report-limits.ts'
 import type { BrokenOff } from './session-events-page.ts'
+import type { SessionGoal, SessionGoalWhy } from './user-sessions.ts'
 
 /** A machine that has said nothing for so long is cut off. A session that says nothing is only idle. */
 export const MACHINE_LOST_MS = 15 * 60_000
@@ -77,6 +78,9 @@ export interface ReportedSession {
   readonly files?: true
   /** Its machine can rename this session from here (`POST /__dsh_a2a/user/session/rename`). */
   readonly rename?: true
+  /** Its machine keeps a standing goal for it when the owner sets one (`/goal …`), and how far that is. */
+  readonly goals?: true
+  readonly goal?: SessionGoal
   /** Present when this session is opened and managed by `a2a-net user report --open` (`HeldRow`). */
   readonly folder?: string
   readonly asksFirst?: boolean
@@ -134,6 +138,7 @@ export interface MachineReport {
   readonly renames?: true
 }
 
+const GOAL_WHY: ReadonlySet<unknown> = new Set<SessionGoalWhy>(['paused', 'disarmed', 'blocked', 'round-limit', 'complete'])
 const indexedChat = (harness: string): boolean => harness === 'codex' || harness === 'pi-web'
 const WORD = /^[a-z0-9][a-z0-9-]{0,31}$/
 /** The id of a session another machine tells of. */
@@ -144,6 +149,13 @@ const text = (value: unknown, most: number): value is string => typeof value ===
 const line = (value: unknown): unknown => typeof value === 'string' ? value.replace(/[\s\u0000-\u001f\u007f-\u009f]+/g, ' ').trim() : value
 const time = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value > 0
 const object = (value: unknown): Record<string, unknown> => value !== null && typeof value === 'object' ? value as Record<string, unknown> : {}
+
+/** How far a goal is that a machine keeps for a session (never includes objective text). */
+function readGoal(value: unknown): SessionGoal | undefined {
+  const { state, why, rounds, maxRounds } = object(value), count = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0
+  if ((state !== 'active' && state !== 'stopped') || !count(rounds) || !count(maxRounds) || maxRounds < 1) return undefined
+  return { state, ...(state === 'stopped' && GOAL_WHY.has(why) ? { why: why as SessionGoalWhy } : {}), rounds, maxRounds }
+}
 
 /** One session of a report, built anew from the fields that are known; or the name of the first that is not as it should be. */
 function readSession(value: unknown): ReportedSession | string {
@@ -162,6 +174,8 @@ function readSession(value: unknown): ReportedSession | string {
   const waiting = s.waiting === undefined ? [] : Array.isArray(s.waiting) && s.waiting.length <= 16 ? s.waiting.map(object).map((m): Record<string, unknown> => ({ ...m, what: line(m.what) })) : undefined
   if (waiting === undefined || !waiting.every(m => text(m.what, 500) && time(m.since) && (m.seq === undefined || (Number.isSafeInteger(m.seq) && (m.seq as number) >= 0)) && (m.by === undefined || (typeof m.by === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(m.by))) && (m.key === undefined || text(m.key, 200)))) return 'waiting'
   const told = object(s.ways), ways = TURN.flatMap(way => told[way] === true || (typeof told[way] === 'string' && WORD.test(told[way])) ? [[way, told[way]] as const] : [])
+  const goal = s.goal === undefined ? undefined : readGoal(s.goal)
+  if (s.goal !== undefined && goal === undefined) return 'goal'
   const indexed = indexedChat(s.harness)
   const native = (indexed || s.harness === 'claude-code') && s.delivery === 'native' && s.say === true &&
     s.mute === undefined && s.why !== 'dialog' && s.why !== 'exited' && /^[\w-]+:[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(s.id)
@@ -178,7 +192,10 @@ function readSession(value: unknown): ReportedSession | string {
     ...(waiting.length > 0 ? { waiting: waiting.map(m => ({ what: m.what as string, ...(m.by !== undefined ? { by: m.by as string } : {}), since: m.since as number, ...(m.seq !== undefined ? { seq: m.seq as number } : {}), ...(m.key !== undefined ? { key: m.key as string, ...asked(m.questions) } : {}) })) } : {}),
     ...(s.said !== undefined ? { said: { text: said.text as string, at: said.at as number } } : {}), ...(s.mtimeMs !== undefined ? { mtimeMs: s.mtimeMs as number } : {}),
     ...(native ? { say: true, delivery: 'native' as const } : indexed || s.delivery !== undefined ? {} : s.say === true ? { say: true } : typeof s.mute === 'string' && WORD.test(s.mute) ? { mute: s.mute } : {}),
-    ...(ways.length > 0 ? { ways: Object.fromEntries(ways) } : {}), ...(s.files === true ? { files: true } : {}), ...(s.rename === true && held === undefined && (indexed || (s.mute === undefined && s.why !== 'exited' && s.why !== 'dialog')) ? { rename: true as const } : {}), ...(held !== undefined ? held : {}),
+    ...(ways.length > 0 ? { ways: Object.fromEntries(ways) } : {}), ...(s.files === true ? { files: true } : {}),
+    ...(s.rename === true && held === undefined && (indexed || (s.mute === undefined && s.why !== 'exited' && s.why !== 'dialog')) ? { rename: true as const } : {}),
+    ...(held === undefined && ((s.harness === 'codex' && native) || ((s.harness === 'claude-code' || s.harness === 'antigravity') && !native)) ? { ...(s.goals === true && s.say === true ? { goals: true as const } : {}), ...(goal === undefined ? {} : { goal }) } : {}),
+    ...(held !== undefined ? held : {}),
   }
 }
 

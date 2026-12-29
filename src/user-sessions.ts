@@ -648,12 +648,12 @@ export function listUserSessions(deps: UserSessionListDeps, filter: { team?: str
     })
   }
   const told = (filter.team === undefined ? deps.reported?.() ?? [] : []).map((all): UserSessionRow => {
-    const { reporter, say, images, files, rename, renames: _, ways: __, ...row } = all, says = deps.says?.(reporter) === true, does = deps.does?.(reporter) === true, canSay = !row.ambiguous && row.state !== 'lost' && say === true && says
+    const { reporter, say, images, files, rename, renames: _, goals, ways: __, ...row } = all, says = deps.says?.(reporter) === true, does = deps.does?.(reporter) === true, canSay = !row.ambiguous && row.state !== 'lost' && say === true && says
     const canRename = !row.ambiguous && row.state !== 'lost' && rename === true && !isHeldSession(all) && does
     const ways = Object.entries(turnWays(all, says, does)), cannot = ways.filter(([way, can]) => way !== 'queue' && can !== true)
     return {
       ...row, team: null, joined: false, live: row.state !== 'lost', archived: false, role: null,
-      can: [...(!row.ambiguous && deps.reads?.(reporter) === true ? ['read'] : []), ...(!row.ambiguous && files === true && deps.files?.(reporter) === true ? ['files'] : []), ...(canSay ? ['say'] : []), ...(canSay && images === true && row.delivery !== 'native' ? ['image'] : []), ...(canRename ? ['rename'] : []), ...ways.flatMap(([way, can]) => can === true ? [way] : [])],
+      can: [...(!row.ambiguous && deps.reads?.(reporter) === true ? ['read'] : []), ...(!row.ambiguous && files === true && deps.files?.(reporter) === true ? ['files'] : []), ...(canSay ? ['say'] : []), ...(canSay && images === true && row.delivery !== 'native' ? ['image'] : []), ...(canRename ? ['rename'] : []), ...(canSay && goals === true ? ['goal'] : []), ...ways.flatMap(([way, can]) => can === true ? [way] : [])],
       ...(cannot.length > 0 ? { cannot: Object.fromEntries(cannot) } : {}),
     }
   })
