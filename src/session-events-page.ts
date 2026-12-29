@@ -841,6 +841,17 @@ const joinShellCmd = (parts: readonly unknown[]): string => parts
 const patchFilePath = (patch: string): string | undefined =>
   /^\*\*\* (?:Update|Add|Delete) File:\s*(.+?)\s*$/m.exec(patch)?.[1]
 
+/** Redact secrets in every JSON string leaf before serializing so inner quotes are matched unescaped. */
+const hideJson = (value: unknown): unknown =>
+  typeof value === 'string' ? hideSecrets(value)
+  : Array.isArray(value) ? value.map(hideJson)
+  : value !== null && typeof value === 'object' ? Object.fromEntries(Object.entries(value).map(([k, v]) => [k, hideJson(v)]))
+  : value
+
+const hideJsonText = (raw: string): string => {
+  try { return JSON.stringify(hideJson(JSON.parse(raw))) } catch { return hideSecrets(raw) }
+}
+
 /** Normalize built-in Codex tool calls to standard names/arguments understood by the session UI; preserve unknown/MCP names. */
 function codexToolCall(rawName: string, namespace: unknown, rawArgs: string, isCustom: boolean): { readonly name: string; readonly arguments: string } {
   const ns = typeof namespace === 'string' && namespace.trim() !== '' ? `${namespace.trim()}:` : ''
@@ -857,39 +868,39 @@ function codexToolCall(rawName: string, namespace: unknown, rawArgs: string, isC
           : typeof obj.cmd === 'string' ? obj.cmd : undefined
         const { cmd: _c, ...rest } = obj
         const normalized = cmd !== undefined ? { ...rest, command: cmd } : obj
-        return { name: 'bash', arguments: hideSecrets(JSON.stringify(normalized)) }
+        return { name: 'bash', arguments: JSON.stringify(hideJson(normalized)) }
       }
-      return { name: 'bash', arguments: hideSecrets(rawArgs) }
+      return { name: 'bash', arguments: hideJsonText(rawArgs) }
     }
     if (rawName === 'apply_patch') {
       const obj = isCustom ? undefined : parseObj()
       const patch = typeof obj?.patch === 'string' ? obj.patch : typeof obj?.input === 'string' ? obj.input : rawArgs
       const filePath = typeof obj?.file_path === 'string' ? obj.file_path : patchFilePath(patch)
-      return { name: 'edit', arguments: hideSecrets(JSON.stringify({ ...(filePath ? { file_path: filePath } : {}), patch })) }
+      return { name: 'edit', arguments: JSON.stringify(hideJson({ ...(filePath ? { file_path: filePath } : {}), patch })) }
     }
     if (rawName === 'read_file' || rawName === 'write_file') {
       const target = rawName === 'read_file' ? 'read' : 'write'
       const obj = parseObj()
       if (obj !== undefined && typeof obj.path === 'string' && obj.file_path === undefined) {
         const { path: filePath, ...rest } = obj
-        return { name: target, arguments: hideSecrets(JSON.stringify({ file_path: filePath, ...rest })) }
+        return { name: target, arguments: JSON.stringify(hideJson({ file_path: filePath, ...rest })) }
       }
-      return { name: target, arguments: hideSecrets(rawArgs) }
+      return { name: target, arguments: hideJsonText(rawArgs) }
     }
-    if (rawName === 'grep_files') return { name: 'grep', arguments: hideSecrets(rawArgs) }
-    if (rawName === 'list_dir' || rawName === 'glob_files') return { name: 'glob', arguments: hideSecrets(rawArgs) }
+    if (rawName === 'grep_files') return { name: 'grep', arguments: hideJsonText(rawArgs) }
+    if (rawName === 'list_dir' || rawName === 'glob_files') return { name: 'glob', arguments: hideJsonText(rawArgs) }
     if (rawName === 'update_plan') {
       const obj = parseObj()
       if (obj !== undefined && Array.isArray(obj.plan)) {
         const todos = obj.plan.map(object).flatMap(({ step, status }) => typeof step === 'string' ? [{ content: step, status: typeof status === 'string' ? status : 'pending' }] : [])
-        return { name: 'todo_write', arguments: hideSecrets(JSON.stringify({ todos })) }
+        return { name: 'todo_write', arguments: JSON.stringify(hideJson({ todos })) }
       }
     }
     if (isCustom && rawName === 'exec') {
-      return { name: 'exec', arguments: hideSecrets(JSON.stringify({ code: rawArgs })) }
+      return { name: 'exec', arguments: JSON.stringify(hideJson({ code: rawArgs })) }
     }
   }
-  return { name: fullName, arguments: hideSecrets(rawArgs) }
+  return { name: fullName, arguments: hideJsonText(rawArgs) }
 }
 
 /** Parse Codex `function_call_output` / `custom_tool_call_output` body into standard blocks + error flag. */
@@ -934,7 +945,9 @@ function codexStepEvents(payload: Record<string, unknown>, place: number, at: nu
     const rawName = typeof payload.name === 'string' && payload.name !== '' ? payload.name : undefined
     if (id === undefined || rawName === undefined) return []
     if (saidOnly) return [{ type: 'assistant/message', seq: place, ...time, data: { message: { role: 'assistant', content: [{ type: 'tool-call', id, name: rawName, arguments: '' }] } } }]
-    const rawArgs = isCustom ? String(payload.input ?? '') : typeof payload.arguments === 'string' ? payload.arguments : JSON.stringify(payload.arguments ?? {})
+    const rawArgs = isCustom
+      ? (typeof payload.input === 'string' ? payload.input : payload.input === undefined || payload.input === null ? '' : JSON.stringify(payload.input))
+      : typeof payload.arguments === 'string' ? payload.arguments : JSON.stringify(payload.arguments ?? {})
     const call = codexToolCall(rawName, payload.namespace, rawArgs, isCustom)
     return [{ type: 'assistant/message', seq: place, ...time, data: { message: { role: 'assistant', content: [{ type: 'tool-call', id, name: call.name, arguments: call.arguments }] } } }]
   }
@@ -943,7 +956,7 @@ function codexStepEvents(payload: Record<string, unknown>, place: number, at: nu
     if (saidOnly) return [{ type: 'assistant/message', seq: place, ...time, data: { message: { role: 'assistant', content: [{ type: 'tool-call', id, name: 'bash', arguments: '' }] } } }]
     const action = object(payload.action)
     const cmd = Array.isArray(action.command) ? joinShellCmd(action.command) : typeof action.command === 'string' ? action.command : ''
-    const args = hideSecrets(JSON.stringify({ command: cmd, ...(typeof action.working_directory === 'string' && action.working_directory !== '' ? { workdir: action.working_directory } : {}) }))
+    const args = JSON.stringify(hideJson({ command: cmd, ...(typeof action.working_directory === 'string' && action.working_directory !== '' ? { workdir: action.working_directory } : {}) }))
     return [{ type: 'assistant/message', seq: place, ...time, data: { message: { role: 'assistant', content: [{ type: 'tool-call', id, name: 'bash', arguments: args }] } } }]
   }
   if (pt === 'web_search_call') {
@@ -953,9 +966,9 @@ function codexStepEvents(payload: Record<string, unknown>, place: number, at: nu
     const isFetch = action.type === 'open_page' || action.type === 'find_in_page'
     const name = isFetch ? 'web_fetch' : 'web_search'
     const args = isFetch
-      ? JSON.stringify({ ...(typeof action.url === 'string' ? { url: action.url } : {}), ...(typeof action.pattern === 'string' ? { pattern: action.pattern } : {}) })
-      : JSON.stringify({ query: typeof action.query === 'string' ? action.query : Array.isArray(action.queries) ? action.queries.filter((q): q is string => typeof q === 'string').join(' ') : '' })
-    return [{ type: 'assistant/message', seq: place, ...time, data: { message: { role: 'assistant', content: [{ type: 'tool-call', id, name, arguments: hideSecrets(args) }] } } }]
+      ? JSON.stringify(hideJson({ ...(typeof action.url === 'string' ? { url: action.url } : {}), ...(typeof action.pattern === 'string' ? { pattern: action.pattern } : {}) }))
+      : JSON.stringify(hideJson({ query: typeof action.query === 'string' ? action.query : Array.isArray(action.queries) ? action.queries.filter((q): q is string => typeof q === 'string').join(' ') : '' }))
+    return [{ type: 'assistant/message', seq: place, ...time, data: { message: { role: 'assistant', content: [{ type: 'tool-call', id, name, arguments: args }] } } }]
   }
   if (saidOnly) return []
   if (pt === 'reasoning') {
@@ -1032,7 +1045,7 @@ const piWebPage = (path: string, asked: EventsAsked): EventsPage => {
         if (part.type === 'toolCall') {
           const id = typeof part.id === 'string' && part.id !== '' ? part.id : `pi-${place}`
           const name = typeof part.name === 'string' && part.name !== '' ? part.name : 'tool'
-          const args = saidOnly ? '' : hideSecrets(typeof part.arguments === 'string' ? part.arguments : JSON.stringify(part.arguments ?? {}))
+          const args = saidOnly ? '' : (typeof part.arguments === 'string' ? hideJsonText(part.arguments) : JSON.stringify(hideJson(part.arguments ?? {})))
           return [{ type: 'tool-call', id, name, arguments: args }]
         }
         return [part]

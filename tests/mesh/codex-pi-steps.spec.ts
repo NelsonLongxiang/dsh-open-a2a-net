@@ -248,4 +248,94 @@ describe('Codex and Pi Web step events in eventsPageOf', () => {
     const oldPage = { events: [{ type: 'user/message', seq: 10, time: Date.parse(ts), data: { content: [{ type: 'text', text: 'hi' }], source: { kind: 'user' } } }, { type: 'assistant/message', seq: 20, time: Date.parse(ts), data: { message: { role: 'assistant', content: [{ type: 'text', text: 'ok' }] } } }] }
     expect(readEventsPage(oldPage)?.events).toHaveLength(2)
   }, 45_000)
+
+  it('redacts quoted secrets in Codex commands, patches, reasoning, Pi Web steps, and across chars truncation boundaries', () => {
+    const t0 = '2026-12-28T10:00:00.000Z'
+    const cmdSecret = 'CmdPass9876xyz'
+    const shellSecret = 'ShellPass4321abc'
+    const patchSecret = 'PatchPass6543def'
+    const reasonSecret = 'ReasonPass2468ghi'
+    const webSecret = 'WebTok1357jkl'
+    const cutSecret = 'CutMidPass8899mno'
+    const piThinkSecret = 'PiThinkPass7711pqr'
+    const piArgSecret = 'PiArgPass3344stu'
+    const piResSecret = 'PiResPass5566vwx'
+    const customObjSecret = 'ObjPass9900yza'
+
+    const codexLog = tempFile('quoted-secrets-codex.jsonl', [
+      { timestamp: t0, type: 'session_meta', payload: { id: '019b67d2-1071-70a6-b254-0123456789ab', source: 'cli' } },
+      { timestamp: t0, type: 'event_msg', payload: { type: 'user_message', message: 'Deploy' } },
+      { timestamp: t0, type: 'response_item', payload: { type: 'reasoning', summary: [{ type: 'summary_text', text: `Check PASSWORD="${reasonSecret}" before run` }] } },
+      { timestamp: t0, type: 'response_item', payload: { type: 'function_call', call_id: 'q1', name: 'exec_command', arguments: JSON.stringify({ cmd: `PASSWORD="${cmdSecret}" ./deploy.sh` }) } },
+      { timestamp: t0, type: 'response_item', payload: { type: 'local_shell_call', call_id: 'q2', action: { type: 'exec', command: ['sh', '-c', `PASSWORD="${shellSecret}" env`] } } },
+      { timestamp: t0, type: 'response_item', payload: { type: 'custom_tool_call', call_id: 'q3', name: 'apply_patch', input: `*** Begin Patch\n*** Update File: .env\n@@\n+PASSWORD="${patchSecret}"\n*** End Patch` } },
+      { timestamp: t0, type: 'response_item', payload: { type: 'web_search_call', id: 'q4', action: { type: 'search', query: `API_TOKEN="${webSecret}" docs` } } },
+      { timestamp: t0, type: 'response_item', payload: { type: 'custom_tool_call', call_id: 'q5', name: 'custom_obj', input: { note: `PASSWORD="${customObjSecret}"` } } },
+      // Truncation boundary cuts right through the middle of PASSWORD="CutMidPass8899mno"
+      { timestamp: t0, type: 'response_item', payload: { type: 'function_call', call_id: 'q6', name: 'exec_command', arguments: JSON.stringify({ cmd: `${'x'.repeat(24)} PASSWORD="${cutSecret}" tail` }) } },
+      { timestamp: t0, type: 'event_msg', payload: { type: 'agent_message', phase: 'final_answer', message: 'Done.' } },
+    ])
+
+    const codexFull = eventsPageOf.codex!(codexLog, { limit: 30, chars: 4000 })
+    const codexFullRaw = JSON.stringify(codexFull)
+    for (const s of [cmdSecret, shellSecret, patchSecret, reasonSecret, webSecret, cutSecret, customObjSecret]) {
+      expect(codexFullRaw).not.toContain(s)
+    }
+    expect(codexFullRaw).not.toContain('[object Object]')
+    // Every redacted event actually contains the redaction marker (not hidden by truncation)
+    expect(codexFullRaw.match(/〔已遮住〕/g)?.length).toBeGreaterThanOrEqual(7)
+    expect(readEventsPage(codexFull)).toBeDefined()
+
+    // With chars=50 slicing right through the middle of PASSWORD="CutMidPass8899mno", no prefix leaks
+    const codexCut = eventsPageOf.codex!(codexLog, { limit: 30, chars: 50 })
+    const codexCutRaw = JSON.stringify(codexCut)
+    for (const s of [cmdSecret, shellSecret, patchSecret, reasonSecret, webSecret, cutSecret, customObjSecret, 'CutMid', '\\"Cu']) {
+      expect(codexCutRaw).not.toContain(s)
+    }
+    expect(readEventsPage(codexCut)).toBeDefined()
+
+    const piLog = tempFile('quoted-secrets-pi.jsonl', [
+      { timestamp: t0, type: 'session', id: '019b67d2-1071-70a6-b254-0123456789ab' },
+      { timestamp: t0, type: 'message', id: 'u1', parentId: null, message: { role: 'user', content: 'Run Pi' } },
+      { timestamp: t0, type: 'message', id: 'a1', parentId: 'u1', message: { role: 'assistant', content: [
+        { type: 'thinking', thinking: `Checking PASSWORD="${piThinkSecret}"` },
+        { type: 'toolCall', id: 'pt1', name: 'bash', arguments: { command: `PASSWORD="${piArgSecret}" run`, nested: { secret: `secret="${piArgSecret}"` } } },
+      ], stopReason: 'toolUse' } },
+      { timestamp: t0, type: 'message', id: 'r1', parentId: 'a1', message: { role: 'toolResult', toolCallId: 'pt1', toolName: 'bash', isError: false, content: [{ type: 'text', text: `PASSWORD="${piResSecret}"` }] } },
+      { timestamp: t0, type: 'message', id: 'a2', parentId: 'r1', message: { role: 'assistant', content: [{ type: 'text', text: 'Done.' }], stopReason: 'stop' } },
+    ])
+
+    const piPage = eventsPageOf['pi-web']!(piLog, { limit: 30, chars: 4000 })
+    const piRaw = JSON.stringify(piPage)
+    for (const s of [piThinkSecret, piArgSecret, piResSecret]) {
+      expect(piRaw).not.toContain(s)
+    }
+    expect(piRaw).toContain('〔已遮住〕')
+    expect(readEventsPage(piPage)).toBeDefined()
+  })
+
+  it('handles malformed Codex lines safely: truncated line, unknown payload type, empty arguments, and invalid JSON arguments', () => {
+    const t0 = '2026-12-28T10:00:00.000Z'
+    const dir = mkdtempSync(join(tmpdir(), 'a2a-chat-bad-'))
+    dirs.push(dir)
+    const log = join(dir, 'bad.jsonl')
+    const badRawSecret = 'RawBadPass1234xyz'
+    const content = [
+      JSON.stringify({ timestamp: t0, type: 'session_meta', payload: { id: '019b67d2-1071-70a6-b254-0123456789ab' } }),
+      JSON.stringify({ timestamp: t0, type: 'event_msg', payload: { type: 'user_message', message: 'Start' } }),
+      JSON.stringify({ timestamp: t0, type: 'response_item', payload: { type: 'unknown_future_item', data: 'ignored' } }),
+      JSON.stringify({ timestamp: t0, type: 'response_item', payload: { type: 'function_call', call_id: 'b1', name: 'exec_command', arguments: '' } }),
+      JSON.stringify({ timestamp: t0, type: 'response_item', payload: { type: 'function_call', call_id: 'b2', name: 'exec_command', arguments: `{broken json PASSWORD=\\"${badRawSecret}\\"` } }),
+      JSON.stringify({ timestamp: t0, type: 'event_msg', payload: { type: 'agent_message', phase: 'final_answer', message: 'Recovered.' } }),
+      '{"timestamp":"2026-12-28T10:00:05.000Z","type":"response_item","payload":{"type":"function_call"', // truncated half-line
+    ].join('\n')
+    writeFileSync(log, content)
+
+    const page = eventsPageOf.codex!(log, { limit: 30, chars: 4000 })
+    const raw = JSON.stringify(page)
+    expect(raw).not.toContain(badRawSecret)
+    expect(raw).toContain('〔已遮住〕')
+    expect(readEventsPage(page)).toBeDefined()
+    expect(page.events.map(e => e.type)).toEqual(['user/message', 'assistant/message', 'assistant/message', 'assistant/message'])
+  })
 })
