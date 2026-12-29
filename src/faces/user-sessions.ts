@@ -700,8 +700,12 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
         return
       }
       const gone = new AbortController()
+      const alive = (): boolean => !gone.signal.aborted && !res.destroyed && !res.writableEnded && res.socket?.destroyed !== true && res.socket?.writable !== false
       res.once('close', () => { gone.abort() })
-      return asks.next(reporter, gone.signal, askedFor(of.get('for'))).then(ask => { sendJson(res, 200, { ok: true, ...(ask === undefined ? {} : { ask }) }) })
+      if (!alive()) gone.abort()
+      return asks.next(reporter, gone.signal, askedFor(of.get('for')), undefined, alive).then(ask => {
+        if (alive()) sendJson(res, 200, { ok: true, ...(ask === undefined ? {} : { ask }) })
+      })
     }),
   }), 'a2a: questions for the sessions of other machines route')
 

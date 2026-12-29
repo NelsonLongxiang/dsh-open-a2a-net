@@ -33,7 +33,11 @@ export type AskedFor = 'page' | 'say' | 'does' | 'file'
 export const askedFor = (value: string | null): AskedFor => value === 'say' || value === 'does' || value === 'file' ? value : 'page'
 /** A question for a machine: about one session (page/say/file), or an action on a held ACP session (`does`). */
 export type MachineAsk = { readonly id: string } & ({ readonly session: string; readonly does?: undefined } | { readonly does: HarnessDoes; readonly request?: string; readonly browser?: BrowserMark })
-interface Line { readonly asks: MachineAsk[]; readonly waits: Array<(ask: MachineAsk | undefined) => void>; at: number; lastPollAt?: number }
+interface Waiter {
+  readonly give: (ask: MachineAsk | undefined) => void
+  readonly alive: () => boolean
+}
+interface Line { readonly asks: MachineAsk[]; readonly waits: Waiter[]; at: number; lastPollAt?: number }
 interface LateEntry { readonly kind: string; readonly askedAt: number; readonly timedOutAt: number }
 
 const iso = (ms: number): string => new Date(ms).toISOString()
@@ -48,11 +52,13 @@ export class MachineAsks {
   constructor(private readonly now: () => number = () => Date.now(), private readonly warn?: (line: string) => void) {}
 
   /** The next question for a reporter (`reporterOf`); undefined when none came in `ms`, or when whoever waits has gone. */
-  async next(reporter: string, gone: AbortSignal, what: AskedFor = 'page', ms = MACHINE_WAIT_MS): Promise<MachineAsk | undefined> {
+  async next(reporter: string, gone: AbortSignal, what: AskedFor = 'page', ms = MACHINE_WAIT_MS, alive?: () => boolean): Promise<MachineAsk | undefined> {
+    const isAlive = (): boolean => !gone.aborted && (alive === undefined || alive())
     const at = this.now()
     for (const [k, l] of this.lines) if (l.asks.length === 0 && l.waits.length === 0 && at - l.at >= AWAY_MS) this.lines.delete(k)
     const line: Line = this.lines.get(`${reporter} ${what}`) ?? { asks: [], waits: [], at }
     this.lines.set(`${reporter} ${what}`, line)
+    if (!isAlive()) return undefined
     line.at = at
     line.lastPollAt = at
     const ready = line.asks.shift()
@@ -61,24 +67,28 @@ export class MachineAsks {
       return ready
     }
     return await new Promise(resolve => {
-      const give = (ask: MachineAsk | undefined): void => {
-        clearTimeout(timer); gone.removeEventListener('abort', leave)
-        line.waits.splice(line.waits.indexOf(give), 1)
-        const nowAt = this.now()
-        line.at = nowAt
-        if (ask !== undefined) this.picked.set(ask.id, nowAt)
-        resolve(ask)
+      const waiter: Waiter = {
+        alive: isAlive,
+        give: (ask: MachineAsk | undefined): void => {
+          clearTimeout(timer); gone.removeEventListener('abort', leave)
+          const idx = line.waits.indexOf(waiter)
+          if (idx >= 0) line.waits.splice(idx, 1)
+          const nowAt = this.now()
+          if (ask !== undefined || isAlive()) line.at = nowAt
+          if (ask !== undefined) this.picked.set(ask.id, nowAt)
+          resolve(ask)
+        },
       }
-      const leave = (): void => give(undefined), timer = setTimeout(leave, ms)
-      line.waits.push(give)
-      if (gone.aborted) leave(); else gone.addEventListener('abort', leave)
+      const leave = (): void => waiter.give(undefined), timer = setTimeout(leave, ms)
+      line.waits.push(waiter)
+      if (!isAlive()) leave(); else gone.addEventListener('abort', leave)
     })
   }
 
   /** Whether a reporter can be asked for this now. */
   hears(reporter: string, what: AskedFor = 'page'): boolean {
     const line = this.lines.get(`${reporter} ${what}`)
-    return line !== undefined && (line.waits.length > 0 || this.now() - line.at < AWAY_MS)
+    return line !== undefined && (line.waits.some(waiter => waiter.alive()) || this.now() - line.at < AWAY_MS)
   }
 
   /** Put a question to a reporter: what it brings back, as it brings it. Undefined when that did not come in time. */
@@ -111,7 +121,7 @@ export class MachineAsks {
 
   /** This host goes away: nobody is kept waiting. */
   end(): void {
-    for (const line of this.lines.values()) for (const give of [...line.waits]) give(undefined)
+    for (const line of this.lines.values()) for (const waiter of [...line.waits]) waiter.give(undefined)
     for (const done of [...this.open.values()]) done(undefined)
   }
 
@@ -154,7 +164,18 @@ export class MachineAsks {
       }
       const timer = setTimeout(done, ms, undefined)
       this.open.set(question.id, done)
-      if (line.waits[0] !== undefined) line.waits[0](question); else line.asks.push(question)
+      let handed = false
+      while (line.waits.length > 0) {
+        const waiter = line.waits[line.waits.length - 1]!
+        if (!waiter.alive()) {
+          waiter.give(undefined)
+          continue
+        }
+        waiter.give(question)
+        handed = true
+        break
+      }
+      if (!handed) line.asks.push(question)
     })
   }
 }
