@@ -8,7 +8,7 @@ import { basename, isAbsolute, join } from 'node:path'
 import { setTimeout as pause } from 'node:timers/promises'
 import { codexTurn, regularFile } from '../lib/reported-chats.js'
 import { chatReader } from '../lib/session-chat-log.js'
-import { askCodex } from './codex-server.mjs'
+import { askCodex, askCodexStdio } from './codex-server.mjs'
 import { canSendTo, HARNESSES } from './report.mjs'
 import { since, until } from './say.mjs'
 import { withConsole } from './windows-console.mjs'
@@ -109,6 +109,31 @@ const codexEnv = home => ({ ...process.env, CODEX_HOME: join(home, '.codex') })
 /** On a Mac the reporter may start before sign-in. Recheck at delivery, even if a browser has already been approved. */
 const codexReady = async (file, home) => process.platform !== 'darwin' ||
   await runLocal(file, ['login', 'status'], 4500, '', codexEnv(home)) !== undefined
+
+/** Locate a verified local `codex` binary (via `A2A_CODEX_BIN`, sharing `codexBinary()`'s path/owner/mode/inode checks). */
+export async function codexRenameBinary(home) {
+  const file = await codexBinary()
+  if (!file) return undefined
+  if (home !== undefined && !await codexReady(file, home)) return undefined
+  return file
+}
+
+/** Rename a Codex thread via a short-lived `codex app-server` over stdio (`thread/name/set`). Raw Codex error text is never returned. */
+export async function renameCodex(home, reader, file, id, name, { ask = askCodexStdio } = {}) {
+  if (!file) return { ok: false, code: 'window', why: 'off' }
+  if (!await codexReady(file, home)) return { ok: false, code: 'window', why: 'closed' }
+  if (!reader?.log(home, id)) return { ok: false, code: 'unknown-session' }
+  const out = await ask(file, codexEnv(home), 'thread/name/set', { threadId: id, name }, 10_000)
+  if (out?.result !== undefined) return { ok: true, name, shows: 'reopen' }
+  if (out?.sent === true) {
+    try {
+      const [now] = await reader.sessions(home, [], id)
+      if (now?.name === name) return { ok: true, name, shows: 'reopen' }
+    } catch { /* fall through to unconfirmed */ }
+    return { ok: false, code: 'rename-unconfirmed' }
+  }
+  return { ok: false, code: 'failed' }
+}
 const codexSays = chatReader('codex')
 /** The sessions each reporter's Codex has open in the server its windows share, as it said last. */
 const shared = new WeakMap()
@@ -171,13 +196,13 @@ async function piEndpoint(server) {
   })
 }
 
-async function piRequest(server, path, prompt, most = 512 * 1024) {
+async function piRequest(server, path, prompt, most = 512 * 1024, method = prompt ? 'POST' : 'GET') {
   const origin = 'http://127.0.0.1:' + server.port
   const res = await fetch(origin + '/api/' + path, {
     redirect: 'error', credentials: 'omit', signal: AbortSignal.timeout(prompt ? 7600 : 1450),
-    ...(prompt ? { method: 'POST', headers: { Origin: origin, 'Content-Type': 'application/json' }, body: JSON.stringify(prompt) } : {}),
+    ...(prompt ? { method, headers: { Origin: origin, 'Content-Type': 'application/json' }, body: JSON.stringify(prompt) } : {}),
   })
-  if (!res.body || !res.headers.get('content-type')?.includes('application/json')) { await res.body?.cancel(); return }
+  if (!res.body || !res.headers.get('content-type')?.includes('application/json')) { await res.body?.cancel(); return method === 'PATCH' ? { status: res.status } : undefined }
   const chunks = []
   let bytes = 0
   for await (const chunk of res.body) {
@@ -186,7 +211,30 @@ async function piRequest(server, path, prompt, most = 512 * 1024) {
     chunks.push(chunk)
   }
   const body = JSON.parse(Buffer.concat(chunks).toString('utf8'))
-  return res.ok ? body : body?.accepted === false ? { accepted: false } : undefined
+  return res.ok ? body : body?.accepted === false ? { accepted: false } : method === 'PATCH' ? { status: res.status } : undefined
+}
+
+/** Verify that Pi Web's loopback server is currently reachable for renaming. */
+export async function piRenameAvailable(home, reader) {
+  const server = reader?.piServer(home)
+  if (!server) return undefined
+  if (process.platform === 'win32' && !await piEndpoint(server)) return undefined
+  return server
+}
+
+/** Rename a Pi Web session via `PATCH /api/sessions/<id> { name }` on the verified loopback server. */
+export async function renamePi(home, reader, id, name) {
+  const server = await piRenameAvailable(home, reader)
+  if (!server) return { ok: false, code: 'window', why: 'closed' }
+  if (!reader.log(home, id)) return { ok: false, code: 'unknown-session' }
+  try {
+    const out = await piRequest(server, 'sessions/' + id, { name }, 512 * 1024, 'PATCH')
+    if (out?.ok === true) return { ok: true, name, shows: 'now' }
+    if (out?.status === 404) return { ok: false, code: 'unknown-session' }
+    return { ok: false, code: 'failed' }
+  } catch {
+    return { ok: false, code: 'window', why: 'closed' }
+  }
 }
 
 /** How the session stands in that very server, right before something is done there: whether it `works`, its log and how long that is. Or what stands in the way. */

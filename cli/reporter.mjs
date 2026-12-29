@@ -115,11 +115,20 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
           } catch { except += '; delivery unavailable: ' + harness + (harness === 'codex' ? ' (set A2A_CODEX_BIN to the absolute path of a Codex executable supporting "queue")' : '') }
         }
         // Without a way in, what Codex asks can only be answered where it runs.
+        const canRenameIndexed = speaking && (says || sendTo.includes(harness)) && (
+          harness === 'codex'
+            ? await (await import('./session-delivery.mjs')).codexRenameBinary(files) !== undefined
+            : harness === 'pi-web'
+              ? await (await import('./session-delivery.mjs')).piRenameAvailable(files, reader).catch(() => undefined) !== undefined
+              : false
+        )
         return rows.map(row => {
           const way = next.get(row.id)
-          if (way === undefined) return { ...row, ...given, waiting: row.waiting?.map(({ key, questions, ...matter }) => matter) }
-          if (way.console !== undefined && row.why === 'dialog') return { ...row, ...given, mute: 'dialog' }
-          return { ...row, ...given, say: true, ways: way.ways, ...(way.console === undefined ? { delivery: 'native' } : {}) }
+          const renameWindow = way?.console !== undefined && row.why !== 'dialog' && row.why !== 'exited'
+          const renamed = canRenameIndexed || renameWindow ? { rename: true } : {}
+          if (way === undefined) return { ...row, ...given, waiting: row.waiting?.map(({ key, questions, ...matter }) => matter), ...renamed }
+          if (way.console !== undefined && row.why === 'dialog') return { ...row, ...given, mute: 'dialog', ...renamed }
+          return { ...row, ...given, say: true, ways: way.ways, ...(way.console === undefined ? { delivery: 'native' } : {}), ...renamed }
         })
       } catch (error) {
         except += '; not read: ' + harness + (HARNESSES[harness].indexed ? '' : ' (' + error.message + ')')
@@ -138,7 +147,7 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
       if (by === undefined) return { mute: 'window' }
       if (by.name === 'Terminal' && !terminals.answers()) return { mute: 'access' }
       if (why === 'dialog') return { mute: 'dialog' }
-      return { say: true, ways: HARNESSES[harness].ways }
+      return { say: true, ways: HARNESSES[harness].ways, rename: true }
     }
     works = new Map(rows.map(row => [row.id, once(row.works)]))
     const sessions = [...heldRows, ...rows.map(({ pid, ...row }) => {
@@ -148,8 +157,8 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
     })]
     const images = speaking ? { images: true } : {}
     const payload = acp === undefined
-      ? { machine, home, sessions, ...images }
-      : { machine, home, sessions, ...images, opens: acp.installed(), folders: collectFolders(openRoots, held, recentSessionFolders(files, skip), { homeDir: files }), closed: closedNow(new Set([...held, ...rows.filter(row => row.why !== 'exited')].map(row => row.id))) }
+      ? { machine, home, sessions, ...images, renames: true }
+      : { machine, home, sessions, ...images, renames: true, opens: acp.installed(), folders: collectFolders(openRoots, held, recentSessionFolders(files, skip), { homeDir: files }), closed: closedNow(new Set([...held, ...rows.filter(row => row.why !== 'exited')].map(row => row.id))) }
     const included = additionalSessions(payload, extra)
     sessions.push(...included)
     const omitted = extra.reduce((n, list) => n + list.length, 0) - included.length
@@ -258,6 +267,22 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
         changed()
         return did
       }
+      /** Renames a session on this machine (window `/rename`, Codex `app-server`, or Pi Web `PATCH`), never held ACP sessions. */
+      const renameSession = async (id, name, speaker, reqKey) => {
+        if (!told.has(id)) return { ok: false, code: 'unknown-session' }
+        if (acp?.list().some(row => row.id === id) === true) return { ok: false, code: 'window', why: 'window' }
+        if (id.startsWith('codex:')) {
+          if (!says && !sendTo.includes('codex')) return { ok: false, code: 'window', why: 'off' }
+          const { codexRenameBinary, renameCodex } = await import('./session-delivery.mjs')
+          return await renameCodex(files, resolvedReaders.get('codex'), await codexRenameBinary(), id.slice('codex:'.length), name)
+        }
+        if (id.startsWith('pi-web:')) {
+          if (!says && !sendTo.includes('pi-web')) return { ok: false, code: 'window', why: 'off' }
+          const { renamePi } = await import('./session-delivery.mjs')
+          return await renamePi(files, resolvedReaders.get('pi-web'), id.slice('pi-web:'.length), name)
+        }
+        return await say.rename(id, name, speaker, reqKey)
+      }
       // What Codex asks stands in its log: a question that has come or gone is told at once.
       if (sources.includes('codex')) setInterval(() => { if (resolvedReaders.get('codex')?.news()) changed() }, 1_000)
       if (speaking) {
@@ -278,7 +303,7 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
           validateFolder: f => insideAnyRoot(f, openRoots, { homeDir: files }),
         })
         doer = new harnessMod.SessionsDoer(acp, acpLog, (id, key, answers) => id.startsWith('codex:')
-          ? answerCodex(resolvedReaders.get('codex')?.asks(id.slice('codex:'.length)), routes.get(id), key, answers) : questions?.answer(id, key, answers) ?? Promise.resolve({ ok: false, code: 'gone' }), endTurn)
+          ? answerCodex(resolvedReaders.get('codex')?.asks(id.slice('codex:'.length)), routes.get(id), key, answers) : questions?.answer(id, key, answers) ?? Promise.resolve({ ok: false, code: 'gone' }), endTurn, renameSession)
       }
       if (says || openOn) {
         // What it has begun ends with it: the sessions it opened, and a question to the Terminal that still stands open.
@@ -305,7 +330,8 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
           return
         }
         if (what.do !== 'stop') {
-          const closed = letIn?.(ask.browser)
+          const typed = what.do === 'rename' && typing() && routes.get(what.session)?.console !== undefined
+          const closed = letIn?.(ask.browser, typed)
           if (closed !== undefined) {
             await bring(ask, { did: { ok: false, code: closed.code, ...(closed.confirm !== undefined ? { confirm: closed.confirm } : {}) } }).catch(() => undefined)
             return
@@ -318,10 +344,11 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
           ...(ask.browser ? { browser: { name: ask.browser.name, mark: String(ask.browser.mark).slice(0, 8) } } : {}),
           do: what.do,
           ...(what.do === 'open' ? (did.ok && did.id !== undefined ? { session: did.id } : {}) : { session: what.session }),
+          ...(what.do === 'rename' ? { characters: [...what.name].length } : {}),
           ok: did.ok,
           ...(did.ok ? {} : { code: did.code, ...(did.why === undefined ? {} : { why: did.why }) }), ...(what.do === 'stop' && did.ok ? { stopped: did.stopped } : {}),
         })
-        if (what.do === 'open' && did.ok) await tell()
+        if ((what.do === 'open' || what.do === 'rename') && did.ok) await tell()
         try { await bring(ask, { did }) } catch (error) {
           if (!stopping) log(`answer for ${what.do} not sent: ${error.message}`)
         }

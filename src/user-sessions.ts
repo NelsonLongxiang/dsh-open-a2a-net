@@ -22,7 +22,7 @@ import { SESSION_ID_SHAPE } from './session-log-page.ts'
 import { sessionEventsView, turnBegan, type IndexedEvents, type SessionEventSource } from './session-events.ts'
 import { OWNER_REQUEST_ID, readSpeaker, scopeRefusal, type OnBehalfOf, type OwnerAction, type Speaker } from './superagent/host/owner-delegate-scope.ts'
 import type { Machine } from './machine.ts'
-import { turnWays, type OwnerMatter, type ReportedSession, type SessionElsewhere } from './machine-reports.ts'
+import { isHeldSession, turnWays, type OwnerMatter, type ReportedSession, type SessionElsewhere } from './machine-reports.ts'
 import type { BrokenOff } from './session-events-page.ts'
 import { rests, type Pickup } from './goal-pickup.ts'
 import { imageAuditFields, validateImagesField, type SessionImages } from './session-images.ts'
@@ -648,11 +648,12 @@ export function listUserSessions(deps: UserSessionListDeps, filter: { team?: str
     })
   }
   const told = (filter.team === undefined ? deps.reported?.() ?? [] : []).map((all): UserSessionRow => {
-    const { reporter, say, images, files, ways: _, ...row } = all, says = deps.says?.(reporter) === true, canSay = !row.ambiguous && row.state !== 'lost' && say === true && says
-    const ways = Object.entries(turnWays(all, says, deps.does?.(reporter) === true)), cannot = ways.filter(([way, can]) => way !== 'queue' && can !== true)
+    const { reporter, say, images, files, rename, renames: _, ways: __, ...row } = all, says = deps.says?.(reporter) === true, does = deps.does?.(reporter) === true, canSay = !row.ambiguous && row.state !== 'lost' && say === true && says
+    const canRename = !row.ambiguous && row.state !== 'lost' && rename === true && !isHeldSession(all) && does
+    const ways = Object.entries(turnWays(all, says, does)), cannot = ways.filter(([way, can]) => way !== 'queue' && can !== true)
     return {
       ...row, team: null, joined: false, live: row.state !== 'lost', archived: false, role: null,
-      can: [...(!row.ambiguous && deps.reads?.(reporter) === true ? ['read'] : []), ...(!row.ambiguous && files === true && deps.files?.(reporter) === true ? ['files'] : []), ...(canSay ? ['say'] : []), ...(canSay && images === true && row.delivery !== 'native' ? ['image'] : []), ...ways.flatMap(([way, can]) => can === true ? [way] : [])],
+      can: [...(!row.ambiguous && deps.reads?.(reporter) === true ? ['read'] : []), ...(!row.ambiguous && files === true && deps.files?.(reporter) === true ? ['files'] : []), ...(canSay ? ['say'] : []), ...(canSay && images === true && row.delivery !== 'native' ? ['image'] : []), ...(canRename ? ['rename'] : []), ...ways.flatMap(([way, can]) => can === true ? [way] : [])],
       ...(cannot.length > 0 ? { cannot: Object.fromEntries(cannot) } : {}),
     }
   })

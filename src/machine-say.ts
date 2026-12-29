@@ -57,6 +57,9 @@ export const NOT_SAID: Readonly<Record<string, readonly [status: number, error: 
   'image-lost': [502, 'the images could not be delivered to that machine; nothing was typed'],
   failed: [502, 'the operation failed on that machine'],
   'stop-unconfirmed': [503, 'that machine asked for the end of the turn, but nothing shows yet that it is over'],
+  'rename-unconfirmed': [503, 'that machine tried to rename the session, but nothing shows yet that the name changed'],
+  older: [409, 'the a2a-net on that machine is of an earlier release and does not support this'],
+  'owner-voice-required': [403, "only the owner's own words may do this"],
 }
 /** Why a turn cannot be ended from here, where the window itself does not stand in the way. */
 const NO_STOP: Readonly<Record<string, string>> = {

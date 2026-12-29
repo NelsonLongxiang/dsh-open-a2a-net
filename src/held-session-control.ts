@@ -16,6 +16,7 @@ import { SESSION_ID_SHAPE } from './session-log-page.ts'
 import type { DeferredOwnerProof } from './superagent/host/owner-proof.ts'
 import { thrown } from './unattended.ts'
 import { checkAnswers } from './user-session-answer.ts'
+import { cleanSessionName, RENAME_NAME_MAX } from './user-session-rename.ts'
 import { ownerOnlySpeaker, PromptIdempotency } from './user-sessions.ts'
 
 export interface HeldOutcome { readonly status: number; readonly response: Record<string, unknown>; readonly auditRefused?: true }
@@ -25,6 +26,7 @@ export interface HeldDeps {
   readonly stopIdem: PromptIdempotency
   readonly answerIdem: PromptIdempotency
   readonly openIdem: PromptIdempotency
+  readonly renameIdem: PromptIdempotency
   readonly dshOpen?: DshOpenDeps
   readonly warn?: (message: string) => void
   readonly auditRefusal: (proof: DeferredOwnerProof, action: string, target: unknown, requestId: string, code: string) => void
@@ -75,8 +77,25 @@ function findAsked(d: HeldDeps, id: string, key: string): Found {
   return d.asks.hears(found.row.reporter, 'does') ? found : { ok: false, outcome: silent(found.row.machine.name) }
 }
 
+/** A session that can be renamed from here: reported by a new reporter with `rename: true`, not ambiguous, not lost, not held ACP. */
+function findRenameable(d: HeldDeps, id: string): Found {
+  const no = (status: number, code: string, error: string, why?: string): Found => ({ ok: false, outcome: { status, response: { ok: false, code, error, ...(why === undefined ? {} : { why }) } } })
+  const row = d.reports?.sessions().find(r => r.id === id)
+  if (row === undefined) return no(404, 'unknown-session', 'no machine tells of this session here')
+  if (row.ambiguous) return no(409, 'ambiguous-session', 'several machines report that session; nothing was renamed')
+  if (row.state === 'lost') return { ok: false, outcome: silent(row.machine.name) }
+  if (row.renames !== true) return no(409, 'older', `${row.machine.name} does not support renaming sessions: the a2a-net there is older`)
+  if (row.rename !== true || isHeldSession(row)) {
+    const why = row.mute ?? (row.why === 'exited' || row.why === 'dialog' ? row.why : isHeldSession(row) ? 'window' : row.harness === 'pi-web' ? 'closed' : row.say !== true ? 'off' : 'window')
+    const refused = refusedThere('window', why) ?? refusedThere('window', 'window')!
+    return no(refused.status, refused.code, refused.error, refused.why)
+  }
+  if (!d.asks.hears(row.reporter, 'does')) return { ok: false, outcome: silent(row.machine.name) }
+  return { ok: true, row }
+}
+
 /** What was done, or may have been: under the same number it is not done again. */
-const isKept = ({ ok, code }: Record<string, unknown>): boolean => ok === true || code === 'stop-unconfirmed'
+const isKept = ({ ok, code }: Record<string, unknown>): boolean => ok === true || code === 'stop-unconfirmed' || code === 'rename-unconfirmed'
 
 /** Sends once per request_id while in flight or after what {@link isKept}; releases on any other failure (including 504) so retries ask the machine again. */
 async function once(d: HeldDeps, idem: PromptIdempotency, requestId: string | undefined, key: string, send: () => Promise<HeldOutcome>, onConflict: () => void): Promise<HeldOutcome> {
@@ -135,6 +154,32 @@ export async function heldStop(d: HeldDeps, proof: DeferredOwnerProof, id: strin
       ...(reqId.clientRequestId !== undefined ? { request_id: reqId.clientRequestId } : {}),
     }))
   }, () => d.auditRefusal(proof, 'stop', id, reqId.auditRequestId, 'request-id-conflict'))
+}
+
+/** Rename a session on another machine (`claude-code`, `antigravity`, `codex`, or `pi-web`). Never logs or audits the name text itself. */
+export async function heldRename(d: HeldDeps, proof: DeferredOwnerProof, f: Record<string, unknown>, reqId: ReqIds): Promise<HeldOutcome> {
+  const { id } = f, delegate = proof.delegate ?? { id: null, name: 'browser-owner' }
+  const deny = (status: number, code: string, error: string): HeldOutcome => { d.auditRefusal(proof, 'rename', id, reqId.auditRequestId, code); return { status, response: { ok: false, code, error } } }
+  const owned = ownerOnlySpeaker(f.speaker, { delegate, scope: proof.scope, callerTaint: '' })
+  if (!owned.ok) return deny(owned.status, owned.code, owned.error)
+  const { speaker } = owned
+  const name = cleanSessionName(f.name)
+  if (name === undefined) return deny(400, 'name', `name must be 1 to ${String(RENAME_NAME_MAX)} visible characters on one line`)
+  if (typeof id !== 'string' || !REPORTED_ID_SHAPE.test(id)) return deny(400, 'id', 'id must be the id of a session on another machine (<harness>:<id>)')
+  if (reqId.clientRequestId === undefined) return deny(400, 'request-id', 'renaming on another machine needs a request_id: under one number it is done once')
+  const browser = browserIn(f.browser)
+  if (browser === undefined) return deny(400, 'browser', NOT_SAID.browser![1])
+  const requestId = reqId.clientRequestId
+  const key = JSON.stringify([id, name, proof.delegate?.id ?? null, proof.onBehalfOf?.id, proof.onBehalfOf?.name, speaker])
+  return await once(d, d.renameIdem, requestId, key, async () => {
+    const target = findRenameable(d, id)
+    if (!target.ok) { d.auditRefusal(proof, 'rename', id, reqId.auditRequestId, String(target.outcome.response.code)); return target.outcome }
+    const audit = { action: 'rename', target: id, chars: [...name].length, speaker, browser: browserAudit(browser), request_id: reqId.auditRequestId, phase: 'accepted', outcome: 'rename-requested' }
+    if (!proof.commit(audit)) return { status: 503, response: {}, auditRefused: true }
+    return await forward(d, target.row, { do: 'rename', session: id, name, speaker }, requestId, browser, audit, proof, ({ name: stored, shows }) => ({
+      ok: true, id, name: stored ?? name, shows: shows ?? 'now', request_id: requestId,
+    }))
+  }, () => d.auditRefusal(proof, 'rename', id, reqId.auditRequestId, 'request-id-conflict'))
 }
 
 /** An `option` for an approval that a held session waits for, or `answers` to what a session in a window asks its user. */

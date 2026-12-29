@@ -24,7 +24,7 @@ import { detectImageType } from '../lib/session-images.js'
 import { formatWindowWithPictures, savePicture, splitImageExtensions } from '../lib/session-pictures.js'
 import { readSpeaker } from '../lib/superagent/host/owner-delegate-scope.js'
 import { waitsOf } from '../lib/session-events-page.js'
-import { HARNESSES, turnIsOver } from './report.mjs'
+import { antigravityTitle, claudeCodeTitle, HARNESSES, turnIsOver } from './report.mjs'
 import { consoleOf } from './windows-console.mjs'
 
 const pause = ms => new Promise(go => { setTimeout(go, ms) })
@@ -83,7 +83,55 @@ const SENDS = '\u001bm', SENDS_NAMED = /\(alt\+m to send immediately\)$/, ON_ITS
  * waiting. Undefined when none is there, or when what is typed would go elsewhere; the lines under the box tell that.
  */
 export function boxOf(harness, screen) {
-  const lines = screen.replace(/\s+$/, '').split('\n').map(line => line.replace(/\s+$/, '')), rules = lines.flatMap((line, at) => /^──.*─$/.test(line) ? [at] : [])
+  const strip = s => s.replace(/\x1b\[[0-9;:?]*[ -/]*[@-~]/g, '')
+  /** Walk every CSI sequence in `s`, tracking SGR dim (`2`) and reverse (`7`) without confusing extended color params (`38;2;r;g;b`, `38;5;2`, `48;…`, `58;…`, colon subparams) with SGR `2`. Self-contained for `osascript`. */
+  const dropDim = s => {
+    let dim = false, rev = false
+    const tokens = []
+    const re = /\x1b\[([0-9;:?]*)([ -/]*[@-~])/g
+    let last = 0, m
+    while ((m = re.exec(s)) !== null) {
+      for (const ch of s.slice(last, m.index)) tokens.push({ ch, dim, rev })
+      last = re.lastIndex
+      if (m[2] !== 'm') continue
+      const params = m[1] === '' ? ['0'] : m[1].split(';')
+      for (let i = 0; i < params.length; i++) {
+        const raw = params[i]
+        if (raw === '' || raw === '0') { dim = false; rev = false; continue }
+        const n = Number(raw.split(':')[0])
+        if (n === 38 || n === 48 || n === 58) {
+          if (!raw.includes(':')) {
+            const kind = Number(params[i + 1])
+            if (kind === 5) i += 2
+            else if (kind === 2) i += 4
+          }
+          continue
+        }
+        if (n === 2) dim = true
+        else if (n === 22) dim = false
+        else if (n === 7) rev = true
+        else if (n === 27) rev = false
+      }
+    }
+    for (const ch of s.slice(last)) tokens.push({ ch, dim, rev })
+    // Cursor sitting on the first letter of a grey suggestion: one reverse-video cell followed only by dim text.
+    let start = 0
+    while (start < tokens.length && /\s/.test(tokens[start].ch)) start++
+    if (start < tokens.length && tokens[start].rev && !tokens[start].dim) {
+      let hasDim = false, hasBright = false
+      for (let i = start + 1; i < tokens.length; i++) {
+        if (/\s/.test(tokens[i].ch)) continue
+        if (tokens[i].dim) hasDim = true
+        else hasBright = true
+      }
+      if (hasDim && !hasBright) return ''
+    }
+    let out = ''
+    for (const t of tokens) if (!t.dim) out += t.ch
+    return out
+  }
+  const rawLines = screen.replace(/\s+$/, '').split('\n').map(line => line.replace(/\s+$/, ''))
+  const lines = rawLines.map(strip), rules = lines.flatMap((line, at) => /^──.*─$/.test(line) ? [at] : [])
   const under = lines.slice(rules[rules.length - 1] + 1).filter(line => line !== ''), agy = harness === 'antigravity'
   // What runs beside the talk Antigravity's CLI lists between its box and one more rule.
   if (agy && rules.length > 2 && lines.slice(rules[rules.length - 2] + 1, rules[rules.length - 1]).every(line => /^ +\S/.test(line))) rules.pop()
@@ -95,7 +143,8 @@ export function boxOf(harness, screen) {
     if (under.length !== 1 || /^> ●/.test(lines[above + 1])) return undefined
     // Claude Code: Enter does something else in its list of sessions; a line of its helpers is pointed at; or the window shows one of them, not the session itself.
   } else if (under.length > 10 || under.some(line => /\benter to\b|^[❯>] |^ *(◯|\( \)) main\b/i.test(line))) return undefined
-  const text = lines.slice(above + 1, below).map((line, n) => n === 0 ? line.slice(1) : line).join('\n').trim()
+  const rawBox = rawLines.slice(above + 1, below).map((line, n) => n === 0 ? line.replace(/^((?:\x1b\[[0-9;:?]*[ -/]*[@-~])*)[❯>]/, '$1') : line).join('\n')
+  const text = dropDim(rawBox).trim()
   let first = above; while (agy && /^(▸ |  ⎿  Sending to agent)/.test(lines[first - 1])) first--
   // Grey hints are none of its owner's words. A narrow window cuts them short.
   return { text: /^(Try ".*"|Press up to edit queued messages|(Auto|Plan|Accept-edits) mode: .*(\(shift\+tab to cycle\)|\.\.\.))$/.test(text) ? '' : text, aside: /draft stashed/.test(lines[above - 1]), waits: lines.slice(first, above) }
@@ -116,7 +165,7 @@ export function typeIn(boxOf, window, harness, words, aside) {
  * undefined where nothing of it is seen. The line under the box says it, and where a narrow window has cut that short the last line above it that turns.
  */
 export function turnOf(harness, screen) {
-  const lines = screen.replace(/\s+$/, '').split('\n'), rules = lines.flatMap((line, at) => /^──.*─\s*$/.test(line) ? [at] : []), foot = lines.slice(rules.at(-1) + 1).join('\n')
+  const lines = screen.replace(/\x1b\[[0-9;:?]*[ -/]*[@-~]/g, '').replace(/\s+$/, '').split('\n'), rules = lines.flatMap((line, at) => /^──.*─\s*$/.test(line) ? [at] : []), foot = lines.slice(rules.at(-1) + 1).join('\n')
   if (harness === 'antigravity') return /^\s*(esc to cancel|Press up to edit queued messages)\b/m.test(foot) ? 'works' : /^\s*\? for shortcuts\b/m.test(foot) ? 'rest' : undefined
   if (/\besc to interrupt\b/.test(foot)) return 'works'
   const turns = lines.slice(0, rules.at(-2)).findLast(line => /^[·✢✳✶✻✽∗*] \S/.test(line)) ?? ''
@@ -207,7 +256,7 @@ function tmuxWindow({ tty, pid }, server) {
   const pane = mux(['list-panes', '-a', '-F', '#{pane_tty} #{pane_id}']).split('\n').map(line => line.split(' ')).find(([at]) => at === `/dev/${tty}`)?.[1]
   if (pane === undefined) return undefined
   const write = text => { mux(['load-buffer', '-b', 'a2a-net', '-'], text); mux(['paste-buffer', '-r', '-d', '-b', 'a2a-net', '-t', pane]) }
-  const screen = () => mux(['capture-pane', '-p', '-t', pane]), isIts = () => inFront(spawnSync('ps', ['-o', 'pgid=,tpgid=,tty=', '-p', String(pid)], { encoding: 'utf8', env: ENV }).stdout, tty)
+  const screen = () => mux(['capture-pane', '-p', '-e', '-t', pane]), isIts = () => inFront(spawnSync('ps', ['-o', 'pgid=,tpgid=,tty=', '-p', String(pid)], { encoding: 'utf8', env: ENV }).stdout, tty)
   return {
     name: `tmux ${tty}`, screen: async () => screen(), enter: async () => { write('\r') },
     type: async (harness, words, aside) => typeIn(boxOf, { screen, isIts, type: text => { write(`${text}\r`) } }, harness, words, aside),
@@ -480,6 +529,38 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
   /** Ends the turn of a session in a window. */
   const stop = session => types(session) ? alone(() => stopIn(session)) : Promise.resolve({ ok: false, code: 'window', why: 'off' })
 
+  const sameName = (got, wanted) => typeof got === 'string' && (got === wanted || got.replace(/\s+/g, ' ').trim() === wanted.replace(/\s+/g, ' ').trim())
+  const readNameBack = (harness, pid, own) => harness === 'antigravity' ? antigravityTitle(home, own) : claudeCodeTitle(home, pid, own)
+
+  /** Renames a session in its window with `/rename <name>`, refusing any half-typed draft, without appending the web suffix on Windows consoles, and verifies the disk title within 5 s. Never logs the name text. */
+  const renameIn = (session, name, speaker, request) => inWindow(session, async ({ why, harness, own, program, row, window }) => {
+    const not = why => ({ ok: false, code: 'window', why })
+    const who = readSpeaker(speaker)
+    if (who?.kind !== 'owner' || who.via !== undefined) return { ok: false, code: 'owner-voice-required' }
+    if (why !== undefined) return not(why)
+    write({ do: 'rename', session, characters: [...name].length, window: window.name, ...(request !== undefined ? { request_id: request } : {}) })
+    const command = `/rename ${name}`
+    const typed = await window.type(harness, program.typed(command) + (command.endsWith('\\') ? ' ' : ''), '').catch(error => {
+      log(`renaming ${session} went wrong: ${error.message.split('\n')[0]}`)
+      return /-1743/.test(error.message) ? 'access' : 'typed'
+    })
+    if (typed !== 'typed') return not(typed)
+    let actual
+    const confirmed = await until(() => {
+      const got = readNameBack(harness, row.pid, own)
+      if (!sameName(got, name)) return false
+      actual = got
+      return true
+    }, 5_000)
+    return confirmed ? { ok: true, name: actual, shows: 'now' } : { ok: false, code: 'rename-unconfirmed' }
+  })
+  /** Renames a session in a window (Mac Terminal, tmux, or Windows console), owner-only without deputy `via`. */
+  const rename = (session, name, speaker, request) => {
+    const who = readSpeaker(speaker)
+    if (who?.kind !== 'owner' || who.via !== undefined) return Promise.resolve({ ok: false, code: 'owner-voice-required' })
+    return types(session) ? alone(() => renameIn(session, name, speaker, request)) : Promise.resolve({ ok: false, code: 'window', why: 'off' })
+  }
+
   /**
    * Deliver one saying of the owner's, with its pictures, to a held session, a native client, or a window. While the session works `mode` says whether it is to go into the
    * turn at hand (`steer`) or wait for its end (`queue`): it goes the way there is, and what comes back says which that was.
@@ -584,7 +665,7 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
       if (row !== undefined && atRest(row) && !typing.has(session)) ways.delete(session)
     }
   }
-  return Object.assign(say, { whose, numbered, settle, handed, stop })
+  return Object.assign(say, { whose, numbered, settle, handed, stop, rename })
 }
 
 /** The box on this machine's screen that lets a browser in: true, false, or undefined when nobody pressed anything. Enter presses none of its buttons: somebody may be typing when it comes up. */
