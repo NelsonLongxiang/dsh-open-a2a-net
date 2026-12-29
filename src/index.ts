@@ -94,7 +94,7 @@ import { isRootOriginUrl, sameMountedUrl, originClaimTeamWarning, originClaimFor
 import { allOwnClaimUrls, cardListsOwnClaim, claimUrlForTarget, isOwnClaimCaller, normalizeOriginClaimByPeer, originClaimByPeerWarning, ownClaimUrlsForPeer } from './origin-claim-by-peer.ts'
 import { AuthObserver, type AffectedEntry } from './auth-observer.ts'
 import { claimCovers, allowlistVersion, authorizationRef, buildAuthorization, type SettlementRefusal, callerAdmission, localCandidateAdmission, canonicalAllowlist, judgeSettlement, type Settler, joinedFaceAdmission, refusalOf, type Admission, type AdmissionRecords, type AllowlistInputs, type PeerOrgEntry, type RemoteCliProof, recheckRemoteCliAuthorization, recheckCallerAdmission } from './task-auth.ts'
-import { activeDelegationHolder, validateLocalDelegation, type WireHandoffPayload } from './task-delegation.ts'
+import { activeDelegationHolder, validateLocalDelegation, type TaskDelegation, type WireHandoffPayload } from './task-delegation.ts'
 import type { Context, Events } from '@deepseek-ai/cordis'
 // Type-only: the vendored timer plugin's declaration merging is what puts
 // `ctx.timer` on Context; the runtime service is mounted by app compositions.
@@ -3359,10 +3359,96 @@ export function apply(ctx: Context, bootConfig: Config): void {
     return caller === `${config.team}/${agentId8(agent)}`
   }
 
-  /** Honest refusal text for the self-route shape, shared by the sync and
-   * transport faces so both failures read identically. */
-  const selfRouteText = (team: string): string =>
-    `Self-route refused: team "${team}" resolves to the issuing session itself — dispatching would loop your own message back to you (echo plus a synthetic auto-receipt). Route a concrete session team (e.g. ${team}/<id8>), a canvas team, or do the work inline.`
+  /** Maximum pending owed tasks listed in a self-route refusal hint (ids + receipt targets only, never bodies). */
+  const SELF_ROUTE_PENDING_CAP = 3
+
+  /** Honest refusal text for the self-route shape, shared by the sync, async,
+   * handoff, and transport faces so all failures read identically. */
+  const selfRouteText = (team: string, detail?: string): string =>
+    `Self-route refused: team "${team}" resolves to the issuing session itself — nothing was delivered (dispatching would loop your own message back to you with an echo and a synthetic auto-receipt).${
+      detail !== undefined && detail !== ''
+        ? ` ${detail}`
+        : ` Route a concrete session team (e.g. ${config.team}/<id8>), a canvas team, or do the work inline.`
+    }`
+
+  /** Receipt callback address for a local/inbound ledger row (never points back at the caller itself). */
+  function selfRouteReceiptTarget(
+    row: { readonly auth?: { readonly receipt_target?: string }; readonly sender?: Sender; readonly peer: string },
+    callerHandle: string,
+  ): string | undefined {
+    const raw = row.auth?.receipt_target
+      ?? row.sender?.face
+      ?? row.sender?.id
+      ?? (row.peer.startsWith('local:') ? row.peer.slice(6) : undefined)
+    const target = typeof raw === 'string' ? raw.trim() : ''
+    return target !== '' && target !== callerHandle ? target : undefined
+  }
+
+  /** Whether a local/inbound ledger row is currently assigned to (held by) `agent`. */
+  function taskAssignedToSession(
+    row: { readonly direction?: 'outbound' | 'inbound'; readonly peer: string; readonly team: string; readonly deliveredTo?: string; readonly receiverSessionId?: string; readonly delegations?: readonly TaskDelegation[] },
+    agent: Agent,
+  ): boolean {
+    if (row.direction !== 'inbound' && row.peer !== 'local') return false
+    const active = activeDelegationHolder(row)
+    return active.holder === sessionTeamOf(agent) && (active.sessionId === undefined || active.sessionId === String(agent.id))
+  }
+
+  /** Build a self-route refusal with actionable receipt target guidance (task id + address only; never task bodies or other sessions' tasks). */
+  function selfRouteRefusal(team: string, agent: Agent, message: string): { ok: false; error: string; code: number; next: string } {
+    const callerHandle = sessionTeamOf(agent)
+    const parsed = parseReceipt(message)
+    const pendingRows = taskLedger.peek()
+    if (parsed !== null) {
+      const ownPending = pendingRows.find(row => row.taskId === parsed.taskId && taskAssignedToSession(row, agent))
+      const ownArchived = ownPending === undefined
+        ? taskLedger.archive().find(row => row.taskId === parsed.taskId && taskAssignedToSession(row, agent))
+        : undefined
+      const matched = ownPending ?? ownArchived
+      const target = matched === undefined ? undefined : selfRouteReceiptTarget(matched, callerHandle)
+      if (matched !== undefined && target !== undefined) {
+        const settledNote = ownArchived !== undefined ? ' (already settled in local ledger)' : ''
+        return {
+          ok: false,
+          code: -32000,
+          error: selfRouteText(team, `Task ${parsed.taskId} owes its receipt to "${target}"${settledNote}; route the receipt there instead of "${team}".`),
+          next: `a2a_route { team: "${target}", message: "[A2A receipt] task ${parsed.taskId} <one-line outcome>" }`,
+        }
+      }
+    }
+    const owed: Array<{ taskId: string; target: string }> = []
+    for (const row of pendingRows) {
+      if (row.status !== 'pending' || row.receiptExpected === false || !taskAssignedToSession(row, agent)) continue
+      const target = selfRouteReceiptTarget(row, callerHandle)
+      if (target === undefined) continue
+      owed.push({ taskId: row.taskId, target })
+      if (owed.length >= SELF_ROUTE_PENDING_CAP) break
+    }
+    if (owed.length > 0) {
+      const list = owed.map(item => `${item.taskId} -> ${item.target}`).join(', ')
+      const missing = parsed !== null ? `Task "${parsed.taskId}" was not found among tasks assigned to this session. ` : ''
+      return {
+        ok: false,
+        code: -32000,
+        error: selfRouteText(team, `${missing}Pending tasks this session owes a receipt for: ${list}.`),
+        next: `a2a_route { team: "${owed[0]!.target}", message: "[A2A receipt] task ${owed[0]!.taskId} <one-line outcome>" }`,
+      }
+    }
+    if (parsed !== null) {
+      return {
+        ok: false,
+        code: -32000,
+        error: selfRouteText(team, `Task "${parsed.taskId}" was not found among tasks assigned to this session, and this session has no pending receipts owed.`),
+        next: `Call a2a_tasks to verify the task id and requester address, or call a2a_teams to pick another session handle ("${config.team}/<id8>").`,
+      }
+    }
+    return {
+      ok: false,
+      code: -32000,
+      error: selfRouteText(team),
+      next: `Call a2a_teams and route to another session handle ("${config.team}/<id8>") or canvas team, or do the work inline.`,
+    }
+  }
 
   /**
    * Steer one relay-form user message into the agent; the caller owns
@@ -4706,11 +4792,15 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
   }
 
   async function routeIntoAgent(team: string, message: string, caller: string, taskId?: string, proofClause?: string, buildHeader?: (from: string) => string, localFrom?: string, onSteered?: (target: Agent, floor: number,acceptance?:'inserted'|void) => void, callerKey?: string): Promise<
-    { ok: true; reply: string; acceptance?:'inserted'; receiverBookkeeping?:'failed'; status?: string; placeholder?: boolean; ownTurn?: true } | { ok: false; error: string; acceptance?:'unknown'; localMiss?: true; refusal?: CapacityRefusal }
+    { ok: true; reply: string; acceptance?:'inserted'; receiverBookkeeping?:'failed'; status?: string; placeholder?: boolean; ownTurn?: true } | { ok: false; error: string; next?: string; acceptance?:'unknown'; localMiss?: true; refusal?: CapacityRefusal }
   > {
     // Issue #41: a canvas member's own message never comes home to it (`localFrom` is the session here that sends).
     const agent = resolveAgentForTeam(team) ?? canvasLiveAgent(parseCanvasTeamName(team), localFrom)
     if (agent !== undefined) {
+      if (localFrom !== undefined && String(agent.id) === localFrom) {
+        const ref = selfRouteRefusal(team, agent, message)
+        return { ok: false, error: ref.error, next: ref.next }
+      }
       return routeIntoAgentFor(agent, team, message, caller, taskId, proofClause, buildHeader, localFrom, onSteered, callerKey)
     }
     // Wake-on-route: a cold joined team materializes on demand, then steers.
@@ -4732,7 +4822,10 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     if (team === config.team) {
       const live = liveAgent()
       if (live !== undefined) {
-        if (callerIsAgent(live, caller)) return { ok: false, error: selfRouteText(team) }
+        if (callerIsAgent(live, caller)) {
+          const ref = selfRouteRefusal(team, live, message)
+          return { ok: false, error: ref.error, next: ref.next }
+        }
         return routeIntoAgentFor(live, team, message, caller, taskId, proofClause, buildHeader, undefined, onSteered, callerKey)
       }
       return { ok: false, error: 'No live DSH agent is available to accept this message.' }
@@ -6685,6 +6778,20 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
         const refusal = superagentRouterRefusal(agent === undefined ? undefined : String(agent.id), String(args.team ?? '').trim())
         if (refusal !== undefined) { recordActivity('out', String(args.team ?? ''), agent !== undefined ? sessionTeamOf(agent) : 'local', false); return { ok: false, error: refusal, code: -32000, next: 'Use the team\'s superagent tools (e.g. a2a_ticket_report / superagent_route / a2a_outbound_request) or address the team\'s A2A mailbox instead of routing directly to an internal seat.' } }
       }
+      // Self-route guard for sync, async, and handoff_task_id: when the calling session and resolved
+      // local target session are the same, refuse immediately (zero delivery, zero ledger debt, zero
+      // auto-receipt) and point the caller to the real receipt target. Bare process-face handling stays below.
+      if (agent !== undefined && foreignOwner === undefined) {
+        const selfTeam = String(args.team ?? '').trim()
+        const resolvedSelf = resolveAgentForTeam(selfTeam)
+        const isSelfTarget = resolvedSelf !== undefined
+          ? String(resolvedSelf.id) === String(agent.id)
+          : localHandleResolver(false, false, true)(selfTeam) === String(agent.id)
+        if (isSelfTarget) {
+          recordActivity('out', selfTeam, sessionTeamOf(agent), false)
+          return localRoute(selfRouteRefusal(selfTeam, agent, args.message))
+        }
+      }
       if(answer!==null&&taskLedger.archive().some(row=>row.taskId===answer.taskId&&row.endedBy==='receipt'))return {ok:false,error:'original task already settled; no duplicate receipt sent',code:-32000,receipt:'none',peer_content:false,next:'Do not resend the receipt; check `a2a_tasks` to confirm the settled task record.'}
       const receiptRow=answer===null?undefined:taskLedger.find(answer.taskId)
       const receiptActive=receiptRow===undefined?undefined:activeDelegationHolder(receiptRow)
@@ -7224,7 +7331,7 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
           // only echo home and arm a synthetic receipt for work nobody does.
           endRoute(flight)
           recordActivity('out', team, 'local', false)
-          return { ok: false, error: selfRouteText(team), code: -32000 }
+          return selfRouteRefusal(team, live, message)
         }
         if (live === undefined) {
           endRoute(flight)
@@ -7234,6 +7341,11 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
       }
       try {
         const target = await woken
+        if ((originAgentId !== undefined && String(target.id) === originAgentId) || callerIsAgent(target, callerSession ?? session)) {
+          endRoute(flight)
+          recordActivity('out', team, 'local', false)
+          return selfRouteRefusal(team, target, message)
+        }
         // superagent v4: whatever address resolved to it (a canvas team, the node team), the router takes no A2A work.
         if (superagentTeams?.ofSession(String(target.id)) !== undefined) {
           endRoute(flight)
@@ -7333,7 +7445,7 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
         ...(outcome.placeholder===true||outcome.ownTurn!==true?{receipt:'none' as const}:{}),
       }
     }
-    return { ok: false, error: outcome.error,code:-32000,...(outcome.acceptance==='unknown'?{acceptance:'unknown' as const,task_id:taskId}:{}) }
+    return { ok: false, error: outcome.error,code:-32000,...(outcome.next!==undefined?{next:outcome.next}:{}),...(outcome.acceptance==='unknown'?{acceptance:'unknown' as const,task_id:taskId}:{}) }
   }
 
   /**
