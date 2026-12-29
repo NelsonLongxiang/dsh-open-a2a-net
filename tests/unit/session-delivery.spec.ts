@@ -47,7 +47,7 @@ describe('Claude Code', () => {
     const way = async (more: object = {}) => (await nativeRoutes('claude-code', [{ ...row, ...more }], { home, reader: { sessions: () => rows, log: () => log }, skip: [], current: () => true } as never)).get(row.id)
     consoles.withConsole.mockImplementation(async (all: object[]) => all)
     // Its inbox is not needed for that; and a session that asks something is told as one whose window is typed into, as on a Mac.
-    says({ entrypoint: 'cli', messagingSocketPath: undefined }); for (const more of [{}, { why: 'dialog' }]) expect(await way(more)).toEqual({ console: its, ways: { steer: true, stop: true, recall: 'no-entry' } }); expect(consoles.withConsole).toHaveBeenLastCalledWith([its])
+    says({ entrypoint: 'cli', messagingSocketPath: undefined }); for (const more of [{}, { why: 'dialog' }]) expect(await way(more)).toEqual({ console: its, ways: { steer: true, queue: true, stop: true, recall: true } }); expect(consoles.withConsole).toHaveBeenLastCalledWith([its])
     // It goes there also when it has an inbox, and when nothing can be read of another one.
     says({ entrypoint: 'cli' }); expect(await way()).toMatchObject({ console: its })
     expect((await nativeRoutes('claude-code', [{ ...row, id: `claude-code:${OTHER}`, pid: 1 }, row], { home, reader: { sessions: () => rows, log: () => log }, skip: [], current: () => true } as never)).get(row.id)).toMatchObject({ console: its })

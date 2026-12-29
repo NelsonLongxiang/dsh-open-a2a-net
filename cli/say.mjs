@@ -25,6 +25,7 @@ import { detectImageType } from '../lib/session-images.js'
 import { formatWindowWithPictures, savePicture, splitImageExtensions } from '../lib/session-pictures.js'
 import { readSpeaker } from '../lib/superagent/host/owner-delegate-scope.js'
 import { waitsOf } from '../lib/session-events-page.js'
+import { heldWindowQueue } from './held-queue.mjs'
 import { antigravityTitle, claudeCodeTitle, HARNESSES, turnIsOver } from './report.mjs'
 import { consoleOf } from './windows-console.mjs'
 
@@ -354,7 +355,7 @@ export function browserGate(folder, log, opens = false, destinations = []) {
  * @param log - says a line to whoever looks after this program.
  * @param opts - optional `{ letIn, says, acp, fetchImage, retryMs, native, consoles, logOf, terminals }` wiring shared with `reporter.mjs`; `consoles` gives the process `{ pid, start }` of a session whose console on Windows is typed into.
  */
-export function sayer(home, folder, log, { letIn = browserGate(folder, log), says = true, acp, fetchImage = async () => undefined, retryMs = 300, native, consoles, logOf: customLogOf, terminals = terminalAsker(log) } = {}) {
+export function sayer(home, folder, log, { letIn = browserGate(folder, log), says = true, typing: canType = () => !existsSync(join(folder, 'no-typing')), acp, fetchImage = async () => undefined, retryMs = 300, native, consoles, logOf: customLogOf, terminals = terminalAsker(log), onChanged, now, holdMs, lostKeepMs, typeHeldOverride, inWindowOverride } = {}) {
   const SAID = join(folder, 'said.jsonl')
   const write = row => noteSaid(folder, row)
   /** What came of the sayings so far, or will have come of one that is under way: its note, and the answer to whoever asks again. One that has no outcome was cut off while it was delivered. */
@@ -371,7 +372,7 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
   }
   if (existsSync(SAID)) for (const { at, ...row } of since(SAID, Math.max(0, statSync(SAID).size - 1024 * 1024))) {
     if (row.do === undefined) {
-      if (row.typed === true) {
+      if (row.typed === true || row.held === true) {
         const parsed = typeof at === 'string' ? Date.parse(at) : NaN
         remember(row, undefined, Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined)
       } else { outcomes.delete(row.request_id); saidAt.delete(row.request_id) }
@@ -380,6 +381,9 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
       const prior = outcomes.get(row.said)
       if (prior !== undefined) prior.recalled = true
       else if (typeof row.session === 'string') recalledOutside.add(recallKey(row.session, row.said, row.by))
+    } else if (row.do === 'held-sent' && typeof row.request_id === 'string') {
+      const prior = outcomes.get(row.request_id)
+      if (prior !== undefined && typeof row.window === 'string') prior.window = row.window
     }
   }
 
@@ -411,7 +415,7 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
   let last = Promise.resolve()
   const alone = work => { const done = last.then(work); last = done.catch(() => undefined); return done }
 
-  const drop = files => { for (const { path } of files) try { unlinkSync(path) } catch { /* it goes with the others after a day */ } }
+  const drop = files => { for (const { path } of files ?? []) try { unlinkSync(path) } catch { /* it goes with the others after a day */ } }
   /** One picture, piece by piece: each request says how much is here, and that stays when the line breaks. Without its data when it did not come whole. */
   const fetched = async ({ image, type, bytes, sha256 }) => {
     const pieces = []
@@ -465,7 +469,7 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
   }
 
   /** Does something in the window of a session, and lets go of it then. */
-  const inWindow = async (session, does) => { let at; try { return await does(await windowOf(session, its => at = consoleOf(its))) } finally { at?.close() } }
+  const inWindow = inWindowOverride ?? (async (session, does) => { let at; try { return await does(await windowOf(session, its => at = consoleOf(its))) } finally { at?.close() } })
 
   /** Types words into the window of a session, and sees whether it took them. */
   const typeInto = (session, text, mode, begun, noDraft = false) => inWindow(session, async ({ why, harness, program, rows, row, window, works, look, length, written }) => {
@@ -549,8 +553,82 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
     if (harness === 'antigravity' && how === undefined && !resumed) turnIsOver(own, length())
     return { ok: true, stopped: true, ...(how === 'command' ? { command: 'ended' } : {}), ...(resumed ? { resumed: true } : {}) }
   })
-  /** Whether the windows of this machine are typed into, or this one is. */
-  const types = session => says || consoles?.(session) !== undefined
+  /** Whether the windows of this machine are typed into, or this one is (re-checks `no-typing` kill switch). */
+  const types = session => canType() && (says || consoles?.(session) !== undefined)
+
+  /** Flush one reporter-held owner message into its window with full pre-key re-checks and crash-safe begin marker. */
+  const typeHeldIntoWindow = (entry, { stillActive, stillAllowed, markTyping }) => alone(async () => {
+    if (!stillActive()) return { hold: 'busy', untouched: true }
+    if (!stillAllowed()) return { hold: types(entry.session) ? 'access' : 'off', untouched: true }
+    const all = formatWindowWithPictures(entry.text, (entry.files ?? []).map(({ path }) => path), entry.atConsole)
+    return await inWindow(entry.session, async ({ why, harness, program, rows, row, window, works, look, length, written }) => {
+      if (why !== undefined) return { hold: why, untouched: true }
+      if (works) return { hold: 'busy', untouched: true }
+      const screen = await window.screen()
+      const box = boxOf(harness, screen)
+      if (box === undefined) return { hold: 'dialog', untouched: true }
+      if (box.text !== '' || box.aside) return { hold: 'draft', untouched: true }
+      if (turnOf(harness, screen) === 'works') return { hold: 'busy', untouched: true }
+      if (!stillActive()) return { hold: 'busy', untouched: true }
+      if (!stillAllowed()) return { hold: types(entry.session) ? 'access' : 'off', untouched: true }
+      const way = wayTo(entry.session), size = length(), from = Date.now()
+      const mine = way.expect(entry.said, all, size, { still: atRest(row), alone: true })
+      typing.add(entry.session)
+      let broke = false
+      try {
+        markTyping(size)
+        write({
+          do: 'held-send', request_id: entry.said, session: entry.session, window: window.name,
+          browser: { name: entry.browser.name, mark: entry.browser.mark.slice(0, 8) },
+          characters: [...entry.text].length, typed: true,
+        })
+        const typed = await window.type(harness, program.typed(all) + (all.endsWith('\\') ? ' ' : ''), '').catch(error => {
+          log(`typing held message for ${entry.session} went wrong: ${error.message.split('\n')[0]}`)
+          broke = true
+          return /-1743/.test(error.message) ? 'access' : 'typed'
+        })
+        if (typed !== 'typed') {
+          way.withdraw(mine)
+          write({ do: 'held-wait', request_id: entry.said, session: entry.session, window: window.name, why: typed })
+          return { hold: typed, untouched: true }
+        }
+        const mark = bare(all).slice(0, 200)
+        const took = async ms => {
+          for (const began = Date.now(); Date.now() < began + ms; await pause(200)) {
+            const nowRow = rows(), more = written(size)
+            if (more.some(r => bare(r.message?.content ?? r.content ?? '').includes(mark))) return true
+            if (!broke && nowRow?.state === 'working' && nowRow.since >= from) return true
+            const noted = !broke && Date.now() > began + 800 && more.some(r => r.operation === 'enqueue' && r.content === undefined)
+            if (!noted) continue
+            const b = await look()
+            if (b?.text === '') return true
+          }
+          return false
+        }
+        let ok = await took(3_000)
+        if (!ok && bare((await look())?.text ?? '').includes(bare(all).slice(-20))) {
+          await window.enter().catch(() => undefined)
+          ok = await took(5_000)
+        }
+        follow(entry.session)
+        way.typed(mine, ok)
+        if (ok) {
+          const prev = outcomes.get(entry.said)
+          if (prev !== undefined) prev.window = window.name
+          write({ do: 'held-sent', request_id: entry.said, session: entry.session, window: window.name, delivered: 'steered' })
+          return { delivered: 'steered' }
+        }
+        write({ do: 'held-unsent', request_id: entry.said, session: entry.session, window: window.name })
+        return { hold: 'unsure', touched: true }
+      } finally {
+        typing.delete(entry.session)
+      }
+    })
+  })
+  const heldQueue = heldWindowQueue(folder, log, {
+    letIn, types, logOf, since, note: write, changed: () => onChanged?.(), dropFiles: drop, now, holdMs, lostKeepMs,
+    typeHeld: typeHeldOverride ?? typeHeldIntoWindow,
+  })
   /** Ends the turn of a session in a window. */
   const stop = session => types(session) ? alone(() => stopIn(session)) : Promise.resolve({ ok: false, code: 'window', why: 'off' })
 
@@ -648,6 +726,17 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
         if (mine !== undefined) { if (typed) way.typed(mine, told.delivered !== undefined); else way.withdraw(mine) }
         return over({ ...line, native: true, ...(logFrom !== undefined ? { log_from: logFrom } : {}), ...(queueId !== undefined ? { queue_id: queueId } : {}) }, typed, told, files)
       }
+      if (mode === 'queue' && theirs && (session.startsWith('claude-code:') || session.startsWith('antigravity:'))) {
+        const queued = heldQueue.hold({
+          session, said: id, text, words, files, browser, speaker: who, by: delegateBy, atConsole: atConsole(),
+        })
+        if (queued.code !== undefined) return over(line, false, queued, files)
+        const note = { ...line, held: true, typed: false, ...queued }
+        remember(note)
+        write(note)
+        onChanged?.()
+        return queued
+      }
       const all = formatWindowWithPictures(text, files.map(({ path }) => path), atConsole())
       let window, mine, way
       const { untouched, ...told } = await alone(() => {
@@ -717,7 +806,7 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
     const who = readSpeaker(one.speaker)
     if (who?.kind !== 'owner' || who.via !== undefined) return undefined
     if ((one.by ?? '') !== (by ?? '')) return undefined
-    return { queueId: typeof one.queue_id === 'string' ? one.queue_id : undefined, place: one.place, logFrom: one.log_from, recalled: one.recalled === true }
+    return { queueId: typeof one.queue_id === 'string' ? one.queue_id : undefined, place: one.place, logFrom: one.log_from, window: one.window, recalled: one.recalled === true }
   }
   const markRecalled = (said, session, by) => {
     const one = outcomes.get(said)
@@ -736,7 +825,15 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
     if (path === undefined) return false
     try { return since(path, logFrom).some(row => codexRead(row).role === 'user') } catch { return false }
   }
-  return Object.assign(say, { whose, numbered, settle, handed, stop, rename, placeOf, queuedIds, lookupQueued, markRecalled, wasRecalled, wasReadAfter })
+  const heldQueued = session => heldQueue.list(session)
+  const hasHeld = session => heldQueue.hasActive(session)
+  const flushHeld = rows => heldQueue.look(rows)
+  const recallHeld = async (session, said, by) => {
+    const out = await heldQueue.recall(session, said, by)
+    if (out?.recalled === true) markRecalled(said, session, by)
+    return out
+  }
+  return Object.assign(say, { whose, numbered, settle, handed, stop, rename, placeOf, queuedIds, lookupQueued, markRecalled, wasRecalled, wasReadAfter, heldQueued, hasHeld, flushHeld, recallHeld })
 }
 
 /** The box on this machine's screen that lets a browser in: true, false, or undefined when nobody pressed anything. Enter presses none of its buttons: somebody may be typing when it comes up. */

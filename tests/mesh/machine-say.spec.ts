@@ -129,7 +129,7 @@ describe('the program itself', () => {
   }
 
   it('types what the owner says into the window, once, and tells what became of it; whether it does is on the list', async () => {
-    const { b, desk, cli, row, printed } = await runs('--say'); expect(await row('say')).toMatchObject({ can: ['read', 'say', 'image', 'rename', 'goal', 'steer', 'stop'] })
+    const { b, desk, cli, row, printed } = await runs('--say'); expect(await row('say')).toMatchObject({ can: ['read', 'say', 'image', 'rename', 'goal', 'steer', 'queue', 'stop', 'recall'] })
     const say = (more: object = {}): Promise<Record<string, any>> => b.say({ id: 'claude-code:one', ...more })
     expect([await say(), await say()]).toMatchObject([{ status: 200, delivered: 'steered' }, { status: 200, delivered: 'steered', replayed: true }]); expect(desk.typed()).toEqual(['\u001b[200~go on\u001b[201~\n\u001b[200~with the secret list\u001b[201~\r'])
     // On the page they are the owner's, though the log has them like what is typed there.
@@ -139,8 +139,8 @@ describe('the program itself', () => {
     desk.session({ status: 'busy' }); desk.set({ takes: 'log' }); desk.log({ type: 'queue-operation', operation: 'enqueue', content: 'by hand', timestamp: new Date().toISOString() }); expect(await say({ request_id: 'r-4', text: 'and on' })).toMatchObject({ delivered: 'queued' })
     const page = (id = 'claude-code:one'): Promise<Record<string, any>> => b.call('GET', `user/session?id=${id}&format=events&limit=10`)
     for (const status of ['busy', 'waiting']) { desk.session({ status }); expect((await page()).queued).toEqual([{ text: 'by hand', at: expect.any(Number) }, { text: 'and on', at: expect.any(Number), request_id: 'r-4' }]) }
-    // At rest nothing waits, whatever the log says. Antigravity's CLI writes down what waits only when it takes it up: nothing is said of it.
-    desk.session(); expect(await page()).toMatchObject({ now: { state: 'idle' }, queued: [] }); const other = await page('antigravity:two'); expect(other).toMatchObject({ now: { state: 'idle' } }); expect(other).not.toHaveProperty('queued')
+    // At rest nothing waits unless held by the reporter. Both Claude Code and Antigravity now expose reporter-held queued lists.
+    desk.session(); expect(await page()).toMatchObject({ now: { state: 'idle' }, queued: [] }); const other = await page('antigravity:two'); expect(other).toMatchObject({ now: { state: 'idle' }, queued: [] })
     // When it is taken up its row is looked for with the next report, also while nobody has the page open.
     const takes = (content: string): number => { const at = statSync(desk.record).size; desk.log({ type: 'user', message: { content }, promptSource: 'queued', timestamp: new Date().toISOString() }); return at }, notes = (): Array<{ request_id: string; place?: number }> => readFileSync(join(cli, 'said.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line) as { request_id: string })
     takes('by hand'); const place = takes('and on'); await vi.waitFor(() => { expect(notes().filter(note => note.request_id === 'r-4').at(-1)).toMatchObject({ place }) }, { timeout: 15_000, interval: 200 })
@@ -158,8 +158,8 @@ describe('the program itself', () => {
     expect(await answer({ request_id: 'q-0', browser: { ...BROWSER, id: 'z'.repeat(40) } })).toMatchObject({ status: 409, code: 'browser-asks', confirm: expect.stringMatching(/^[A-Z]{4}$/) })
     expect(await answer()).toEqual({ status: 200, ok: true, id: one, key: matter.key, taken: true, speaker: OWNER, request_id: 'q-1' }); expect(JSON.parse((await asked.over).out).hookSpecificOutput.decision.updatedInput.answers).toEqual({ 'Which first?': 'the shelf', 'Which colours?': 'red, blue' })
     expect(await answer()).toMatchObject({ status: 200, taken: true, replayed: true }); await vi.waitFor(async () => { expect((await b.of(one)).waiting).toEqual([due]) }, { timeout: 15_000, interval: 100 })
-    // Once the dialog closes, the next report clears mute and restores say/image/steer/stop.
-    const restored = await b.of(one); expect(restored.mute).toBeUndefined(); expect(restored.can).toEqual(['read', 'say', 'image', 'rename', 'goal', 'steer', 'stop'])
+    // Once the dialog closes, the next report clears mute and restores say/image/steer/queue/stop/recall.
+    const restored = await b.of(one); expect(restored.mute).toBeUndefined(); expect(restored.can).toEqual(['read', 'say', 'image', 'rename', 'goal', 'steer', 'queue', 'stop', 'recall'])
     expect(await answer({ request_id: 'q-2' })).toMatchObject({ status: 409, code: 'gone' })
     expect(desk.typed()).toEqual([]); expect(readFileSync(join(cli, 'said.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line) as object).at(-1)).toEqual({ at: expect.any(String), request_id: 'q-1', browser: { name: BROWSER.name, mark: MARK.slice(0, 8) }, do: 'answer', session: one, ok: true })
     expect(JSON.stringify(b.audit()) + printed() + readFileSync(join(cli, 'said.jsonl'), 'utf8')).not.toMatch(/shelf|colours|zzzz/)
@@ -199,7 +199,7 @@ describe('the program itself', () => {
     const env = { SystemRoot: desk.windows, NODE_OPTIONS: `--import data:text/javascript,${encodeURIComponent('Object.defineProperty(process, "platform", { value: "win32" })')}` }
     const { b, cli, printed } = await runsAt({ ...desk, env }, '--sources', 'claude-code', '--send-to', 'claude-code', '--interval', '10'), stops = b.token('session.stop'), page = async (): Promise<Array<{ data: { source?: object } }>> => (await b.call('GET', `user/session?id=${one}&format=events&limit=10`)).events
     // It is told like one in a window of a Mac: nothing says that the words come in as another session's.
-    await soon(async () => { expect((await b.of(one))?.can, printed()).toEqual(['read', 'say', 'image', 'rename', 'steer', 'stop']) }); expect(await b.of(one)).not.toHaveProperty('delivery'); expect(printed()).toContain(', native delivery: 1 (1 typed into their windows)\n')
+    await soon(async () => { expect((await b.of(one))?.can, printed()).toEqual(['read', 'say', 'image', 'rename', 'steer', 'queue', 'stop', 'recall']) }); expect(await b.of(one)).not.toHaveProperty('delivery'); expect(printed()).toContain(', native delivery: 1 (1 typed into their windows)\n')
     expect(await b.say({ id: one })).toEqual({ status: 200, ok: true, id: one, delivered: 'steered', request_id: 'r-1' }); expect(desk.typed()).toEqual(['\u001b[200~go on\u001b[201~\n\u001b[200~with the secret list\u001b[201~\n\u001b[200~（本人从网页发来）\u001b[201~\r'])
     // The page says beside them who spoke, so that line is left out there; what somebody typed there by hand stays as it is.
     const byHand = 'what does this line mean?\n（本人从网页发来）'; desk.log({ type: 'user', origin: { kind: 'human' }, message: { role: 'user', content: byHand } }); await soon(async () => { expect((await page()).at(-1)!.data).toMatchObject({ content: [{ type: 'text', text: byHand }] }) })

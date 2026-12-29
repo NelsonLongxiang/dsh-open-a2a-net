@@ -106,7 +106,11 @@ export interface SessionElsewhere extends ReportedSession {
 export function turnWays(row: SessionElsewhere, says: boolean, does: boolean): TurnWays {
   const held = isHeldSession(row)
   const not = row.ambiguous ? 'ambiguous' : row.state === 'lost' ? 'lost' : row.mute ?? (row.say === true ? undefined : row.why === 'dialog' ? 'dialog' : 'off')
-  if (not !== undefined) return { steer: not, stop: not, recall: not }
+  if (not !== undefined) {
+    // Recalling a held/expired message never types into a window, so `mute: 'off'` (no-typing / no `--say`) must not disable recall when advertised.
+    const canRecall = not === 'off' && row.ways?.recall === true ? (does ? true : 'lost') : not
+    return { steer: not, stop: not, recall: canRecall }
+  }
   // A session opened from here takes words when its turn is over, and could be stopped before its machine said so in this field.
   // An older reporter that omits `recall` cannot recall (`older`).
   const base: TurnWays = row.ways ?? (held ? { steer: 'no-entry', queue: true, stop: true, recall: 'older' } : { steer: 'older', stop: 'older', recall: 'older' })

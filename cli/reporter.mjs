@@ -62,9 +62,10 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
     return await readers.get(name)
   }
   const openOn = Array.isArray(openRoots) && openRoots.length > 0
+  const hasHeldFile = existsSync(join(folder, 'held-queue.json'))
   const speaking = says || openOn || sendTo.length > 0
-  const letIn = speaking ? browserGate(folder, log, openOn, sendTo) : undefined
-  let routes = new Map(), works = new Map(), goalCapable = new Set()
+  const letIn = speaking || hasHeldFile ? browserGate(folder, log, openOn, sendTo) : undefined
+  let routes = new Map(), works = new Map(), goalCapable = new Set(), triggerChanged
   /** Nothing is typed into a console of Windows any more as soon as somebody has put this file here. */
   const typing = () => !existsSync(join(folder, 'no-typing'))
   /** How many of them go into a console window. */
@@ -160,7 +161,11 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
       if (row.say === true) return row
       const asked = questions?.of(row.id) ?? []
       const built = { ...row, ...(asked.length > 0 ? { waiting: [...asked, ...(row.waiting ?? [])].slice(0, 16) } : {}), ...(sendTo.includes(row.harness) ? { mute: row.why === 'dialog' || row.why === 'exited' ? row.why : row.harness === 'claude-code' ? 'window' : 'off' } : voice({ ...row, pid })) }
-      return built.harness === 'claude-code' || built.harness === 'antigravity' ? goalOn(built, built.goals === true) : built
+      const withGoal = built.harness === 'claude-code' || built.harness === 'antigravity' ? goalOn(built, built.goals === true) : built
+      // Recalling or clearing held/expired messages never types into any window, so keep `recall` open even under `no-typing` or without `--say`.
+      return withGoal.ways?.recall !== true && (say?.heldQueued(withGoal.id).length ?? 0) > 0
+        ? { ...withGoal, ways: { ...(withGoal.ways ?? {}), recall: true } }
+        : withGoal
     })]
     const images = speaking ? { images: true } : {}
     const payload = acp === undefined
@@ -185,6 +190,8 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
       told = candidates
       routes = new Map([...next].filter(([id]) => told.has(id)))
       goalCapable = new Set(sessions.filter(row => row.goals === true && told.has(row.id)).map(row => row.id))
+      // Held owner words flush strictly before standing goals when a session comes to rest.
+      say?.flushHeld(sessions)
       goals?.look(sessions.filter(row => told.has(row.id)))
     } else { routes.clear(); goalCapable.clear() }
     return { out, except }
@@ -206,19 +213,24 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
     // Read before the page: what is taken up in between stands in both then, not in neither. At rest nothing waits unless Codex holds a queue on disk.
     const route = routes.get(session)
     let queued = {}
-    if (state !== undefined) {
+    if (state !== undefined || (newest && (harness === 'claude-code' || harness === 'antigravity'))) {
       if (held !== undefined) {
         queued = { queued: queuedOn(acp.waiting(session), asked) }
       } else if (route?.listQueue !== undefined) {
         const qids = await route.listQueue().catch(() => undefined)
         if (qids !== undefined) queued = { queued: queuedOn(say?.queuedIds(session, qids) ?? []) }
+      } else if (harness === 'claude-code' || harness === 'antigravity') {
+        const inLog = waits !== undefined && path !== undefined && (working || why === 'dialog') ? waits(path) ?? [] : []
+        const numbered = say?.numbered(session, inLog) ?? inLog
+        const heldItems = say?.heldQueued(session) ?? []
+        if (state !== undefined ? (waits !== undefined || heldItems.length > 0 || speaking) : heldItems.length > 0) queued = { queued: queuedOn([...numbered, ...heldItems], asked) }
       } else if (waits !== undefined) {
         const inLog = path !== undefined && (working || why === 'dialog') ? waits(path) ?? [] : []
         queued = { queued: queuedOn(say?.numbered(session, inLog) ?? inLog, asked) }
       }
     }
     const found = path === undefined || typeof reader !== 'function' ? { events: [] } : reader(path, asked)
-    if (state === undefined) return found
+    if (state === undefined) return { ...found, ...queued }
     return { ...found, ...queued, now: { ...found.now, state, why, ...(held === undefined ? { since } : { since: working ? since : undefined, activeAt: working ? activeAt : undefined, model, effort, context }) } }
   }
   const logFor = session => {
@@ -234,7 +246,7 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
   const fileOf = shows ? filesHere({ home: files, folder, of: placesOf }) : undefined
   const fetchImage = (image, from) => bytes(`${HERE}/asked?machine=${machine.id}&home=${home}&image=${image}&from=${String(from)}`, IMAGE_PIECE_BYTES, shutdown.signal)
   const terminals = terminalAsker(log, shutdown.signal)
-  const say = speaking ? sayer(files, folder, log, { letIn, says, terminals, acp: () => acp, fetchImage, native: id => routes.get(id)?.console === undefined ? routes.get(id) : undefined, consoles: id => typing() ? routes.get(id)?.console : undefined, logOf: logFor }) : undefined
+  const say = speaking || hasHeldFile ? sayer(files, folder, log, { letIn, says, typing, terminals, acp: () => acp, fetchImage, native: id => routes.get(id)?.console === undefined ? routes.get(id) : undefined, consoles: id => typing() ? routes.get(id)?.console : undefined, logOf: logFor, onChanged: () => triggerChanged?.() }) : undefined
   /** What stands in the log of a session behind a byte offset: last visible assistant answer, whether a real person spoke since, whether it was stopped by Esc, and whether an error row was recorded. */
   const after = (session, place) => {
     const { log, read } = placesOf(session), events = (log === undefined || typeof read !== 'function' ? [] : read(log, { limit: 40, chars: Infinity, said: true }).events).filter(one => one.seq > place)
@@ -261,7 +273,7 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
     return { answer: answer && wordsOf(answer), person: persons.length > 0, stopped, errored }
   }
   let onGoalRecheck
-  const goals = say === undefined ? undefined : standingGoals(folder, log, { say, letIn, placeOf: say.placeOf, after, canGoal: id => goalCapable.has(id), recheck: () => onGoalRecheck?.() })
+  const goals = speaking && say !== undefined ? standingGoals(folder, log, { say, letIn, placeOf: say.placeOf, after, canGoal: id => goalCapable.has(id), hasHeld: id => say.hasHeld(id), recheck: () => onGoalRecheck?.() }) : undefined
 
   return {
     once: report,
@@ -307,6 +319,7 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
         soonTimer = setTimeout(() => { soon = false; soonTimer = undefined; void tell() }, 1_000)
       }
       onGoalRecheck = changed
+      triggerChanged = changed
 
       /** Ends the turn of a session that this program did not open: over the way into its program, or with a key in its window. */
       const endTurn = async id => {
@@ -331,7 +344,7 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
         }
         return await say.rename(id, name, speaker, reqKey)
       }
-      /** Recalls one queued owner message (`held` ACP or `codex`), strictly matching owner-only speaker and delegate `by`. */
+      /** Recalls one queued owner message (`held` ACP, `codex`, or reporter-held Claude Code / Antigravity window), strictly matching owner-only speaker and delegate `by`. */
       const recallSession = async (id, said, speaker, by) => {
         if (!told.has(id)) return { ok: false, code: 'unknown-session' }
         if (speaker?.kind !== 'owner' || speaker.via !== undefined) return { ok: false, code: 'owner-voice-required' }
@@ -346,6 +359,17 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
           return { ok: true, recalled: false, why: read ? 'read' : 'gone' }
         }
         const route = routes.get(id)
+        if ((id.startsWith('claude-code:') || id.startsWith('antigravity:')) && route?.recall === undefined && (route === undefined || route.console !== undefined)) {
+          const heldOut = await say?.recallHeld(id, said, by)
+          if (heldOut !== undefined) return heldOut
+          const info = say?.lookupQueued(id, said, by)
+          if (info?.recalled === true || (info === undefined && say?.wasRecalled(id, said, by) === true)) {
+            return { ok: true, recalled: true, replayed: true }
+          }
+          if (info === undefined) return { ok: true, recalled: false, why: 'gone' }
+          const read = info.place !== undefined || say?.placeOf(id, said) !== undefined || info.window !== undefined
+          return { ok: true, recalled: false, why: read ? 'read' : 'gone' }
+        }
         if (route?.recall === undefined) {
           const why = route?.ways?.recall
           return { ok: false, code: 'no-recall', why: typeof why === 'string' ? why : 'no-entry' }
@@ -373,7 +397,7 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
       }
       // What Codex asks stands in its log: a question that has come or gone is told at once.
       if (sources.includes('codex')) setInterval(() => { if (resolvedReaders.get('codex')?.news()) changed() }, 1_000)
-      if (speaking) {
+      if (speaking || hasHeldFile) {
         const [{ AcpSessions }, harnessMod] = await Promise.all([openOn ? import('../lib/acp-sessions.js') : {}, import('../lib/harness-sessions.js')])
         heldRowFn = harnessMod.heldRow
         readDoesFn = harnessMod.readDoes
