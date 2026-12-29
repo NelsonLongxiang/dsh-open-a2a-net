@@ -58,6 +58,7 @@ export const NOT_SAID: Readonly<Record<string, readonly [status: number, error: 
   failed: [502, 'the operation failed on that machine'],
   'stop-unconfirmed': [503, 'that machine asked for the end of the turn, but nothing shows yet that it is over'],
   'rename-unconfirmed': [503, 'that machine tried to rename the session, but nothing shows yet that the name changed'],
+  'recall-unconfirmed': [503, 'that machine tried to take the words back, but nothing confirms whether they were recalled'],
   older: [409, 'the a2a-net on that machine is of an earlier release and does not support this'],
   'owner-voice-required': [403, "only the owner's own words may do this"],
 }
@@ -67,9 +68,20 @@ const NO_STOP: Readonly<Record<string, string>> = {
   'no-server': 'that window of Codex is not joined to the background server its windows share, and only there can its turn be ended from outside',
   older: 'the a2a-net on that machine is of an earlier release, which ends only turns of sessions opened from here',
 }
+/** Why queued words cannot be recalled from here. */
+const NO_RECALL: Readonly<Record<string, string>> = {
+  'no-entry': 'that program leaves no way in from outside to take queued words back',
+  'no-server': 'that Codex session cannot reach its queue server right now',
+  older: 'the a2a-net on that machine is of an earlier release and does not support recalling queued messages',
+  off: WHY.off!,
+  window: WHY.window!,
+  exited: WHY.exited!,
+  dialog: WHY.dialog!,
+  access: WHY.access!,
+}
 /** What a machine says stood in the way, in this host's own words: its own never leave it. Undefined for a code nobody here knows. */
 export function refusedThere(code: unknown, why: unknown): { readonly status: number; readonly code: string; readonly error: string; readonly why?: string } | undefined {
-  const words = code === 'window' ? WHY : code === 'no-stop' ? NO_STOP : undefined
+  const words = code === 'window' ? WHY : code === 'no-stop' ? NO_STOP : code === 'no-recall' ? NO_RECALL : undefined
   if (words !== undefined) return typeof why === 'string' && Object.hasOwn(words, why) ? { status: 409, code: code as string, error: words[why]!, why } : undefined
   if (typeof code !== 'string' || !Object.hasOwn(NOT_SAID, code)) return undefined
   const [status, error] = NOT_SAID[code]!
@@ -183,7 +195,8 @@ export async function sayInWindow(d: WindowDeps, input: OwnerPromptInput & { rea
 
   /** Has the machine deliver them, and writes down what came of it. */
   const hand = async (ms: number): Promise<{ readonly answer: Answer; readonly went?: Went; readonly until?: WaitUntil }> => {
-    const said = ((await d.ask(row.reporter, id, { text: words.text, mode: words.mode === 'queue' ? 'queue' : 'steer', request_id: requestId, browser, speaker, ...(row.goals === true && held === undefined ? { commands: true } : {}), ...(held === undefined ? {} : { images: held.items }) }, ms).catch(() => undefined)) as { readonly said?: unknown } | undefined)?.said
+    const by = input.delegate.id ?? ''
+    const said = ((await d.ask(row.reporter, id, { text: words.text, mode: words.mode === 'queue' ? 'queue' : 'steer', request_id: requestId, browser, speaker, ...(by !== '' ? { by } : {}), ...(row.goals === true && held === undefined ? { commands: true } : {}), ...(held === undefined ? {} : { images: held.items }) }, ms).catch(() => undefined)) as { readonly said?: unknown } | undefined)?.said
     const { delivered, until, replayed, code, why, confirm, images, result } = (said ?? {}) as Readonly<Record<string, unknown>>
     if (delivered === 'command') {
       const { kind, text } = (result ?? {}) as Readonly<Record<string, unknown>>

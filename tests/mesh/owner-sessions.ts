@@ -19,14 +19,16 @@ export const words = (id: string, text: string, kind: string): Words => ({ id, r
 export function busy(id: string) {
   const inbox: Record<'nextTurn' | 'nextStep', Words[]> = { nextTurn: [], nextStep: [] }, events: unknown[] = []
   const queueOf = (target: Queue): Words[] => inbox[target === 'next-turn' ? 'nextTurn' : 'nextStep']
-  const splice = (target: Queue, start: number, removedCount: number, ...inserted: Words[]): void => {
-    queueOf(target).splice(start, removedCount, ...inserted); events.push({ type: 'agent/inbox/spliced', time: 1000 + events.length, data: { target, start, ...(removedCount > 0 ? { removedCount } : {}), inserted } })
+  const doSplice = (target: Queue, start: number, removedCount: number, inserted: Words[], outcome?: 'canceled'): void => {
+    queueOf(target).splice(start, removedCount, ...inserted)
+    events.push({ type: 'agent/inbox/spliced', time: 1000 + events.length, data: { target, start, ...(removedCount > 0 ? { removedCount } : {}), inserted, ...(outcome !== undefined ? { outcome } : {}) } })
   }
+  const splice = (target: Queue, start: number, removedCount: number, ...inserted: Words[]): void => { doSplice(target, start, removedCount, inserted) }
   const put = (target: Queue, message: Words): void => { splice(target, queueOf(target).length, 0, message) }
   // What a node gives a session goes into the session's own scope.
   const adds = () => () => {}, ctx = { get: () => ({ section: adds, context: adds, variable: adds, register: adds }) }
   const agent = { id, status: 'running', ctx, inbox, session: { events, header: { cwd: '/work' } }, followup: (message: Words) => { put('next-turn', message) }, steer: (message: Words) => { put('next-step', message) }, inject: (message: Words) => { put('next-step', message) }, send: (message: Words, target: Queue) => { put(target, message) } }
-  const remove = (itemId: string): boolean => (['next-turn', 'next-step'] as const).some(target => { const at = queueOf(target).findIndex(message => message.id === itemId); if (at >= 0) splice(target, at, 1); return at >= 0 })
+  const remove = (itemId: string): boolean => (['next-turn', 'next-step'] as const).some(target => { const at = queueOf(target).findIndex(message => message.id === itemId); if (at >= 0) doSplice(target, at, 1, [], 'canceled'); return at >= 0 })
   return { agent, splice, put, remove, heard: () => [...inbox.nextStep, ...inbox.nextTurn].map(({ content }) => content[0]!.text) }
 }
 

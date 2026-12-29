@@ -20,6 +20,7 @@ import { platform } from 'node:os'
 import { appendFileSync, closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { LATE_MS, plain, SaidWords } from '../lib/said-words.js'
+import { chatReader } from '../lib/session-chat-log.js'
 import { detectImageType } from '../lib/session-images.js'
 import { formatWindowWithPictures, savePicture, splitImageExtensions } from '../lib/session-pictures.js'
 import { readSpeaker } from '../lib/superagent/host/owner-delegate-scope.js'
@@ -357,12 +358,30 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
   const SAID = join(folder, 'said.jsonl')
   const write = row => noteSaid(folder, row)
   /** What came of the sayings so far, or will have come of one that is under way: its note, and the answer to whoever asks again. One that has no outcome was cut off while it was delivered. */
-  const outcomes = new Map()
-  const remember = (row, answer = row.delivered !== undefined ? { delivered: row.delivered, ...(row.until !== undefined ? { until: row.until } : {}) } : row.code !== undefined ? { code: row.code, why: row.why } : {}) => {
+  const outcomes = new Map(), saidAt = new Map(), recalledOutside = new Set()
+  const recallKey = (session, said, by) => `${session}\0${said}\0${typeof by === 'string' ? by : ''}`
+  const remember = (row, answer = row.delivered !== undefined ? { delivered: row.delivered, ...(row.until !== undefined ? { until: row.until } : {}) } : row.code !== undefined ? { code: row.code, why: row.why } : {}, atMs) => {
     outcomes.delete(row.request_id); outcomes.set(row.request_id, { ...row, answer })
-    if (outcomes.size > REMEMBERED) outcomes.delete(outcomes.keys().next().value)
+    if (Number.isSafeInteger(atMs) && atMs > 0) saidAt.set(row.request_id, atMs)
+    else if (!saidAt.has(row.request_id)) saidAt.set(row.request_id, Date.now())
+    if (outcomes.size > REMEMBERED) {
+      const oldest = outcomes.keys().next().value
+      outcomes.delete(oldest); saidAt.delete(oldest)
+    }
   }
-  if (existsSync(SAID)) for (const { at: _, ...row } of since(SAID, Math.max(0, statSync(SAID).size - 1024 * 1024))) if (row.do === undefined) { if (row.typed === true) remember(row); else outcomes.delete(row.request_id) }
+  if (existsSync(SAID)) for (const { at, ...row } of since(SAID, Math.max(0, statSync(SAID).size - 1024 * 1024))) {
+    if (row.do === undefined) {
+      if (row.typed === true) {
+        const parsed = typeof at === 'string' ? Date.parse(at) : NaN
+        remember(row, undefined, Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined)
+      } else { outcomes.delete(row.request_id); saidAt.delete(row.request_id) }
+    }
+    else if (row.do === 'recall' && row.ok === true && row.recalled === true && typeof row.said === 'string') {
+      const prior = outcomes.get(row.said)
+      if (prior !== undefined) prior.recalled = true
+      else if (typeof row.session === 'string') recalledOutside.add(recallKey(row.session, row.said, row.by))
+    }
+  }
 
   const logOf = session => { const [harness, own] = session.split(':'), held = acp?.(); return held?.list().some(row => row.id === session) === true ? held.logOf(session) : customLogOf?.(session) ?? HARNESSES[harness]?.log?.(home, own) }
   /** Its row stands at this place of the log, or nobody can tell where. As long as it is being delivered that goes into the note of what came of it. */
@@ -571,7 +590,7 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
    * Deliver one saying of the owner's, with its pictures, to a held session, a native client, or a window. While the session works `mode` says whether it is to go into the
    * turn at hand (`steer`) or wait for its end (`queue`): it goes the way there is, and what comes back says which that was.
    */
-  const say = async ({ session, text: said, request_id: id, browser, speaker, images = [], mode, noDraft = false }) => {
+  const say = async ({ session, text: said, request_id: id, browser, speaker, by, images = [], mode, noDraft = false }) => {
     const text = plain(String(said)), words = numberOf(session, [text, ...images.map(({ image }) => image)].join('\0')), earlier = outcomes.get(id)
     if (earlier !== undefined) return earlier.words === words ? { ...await earlier.answer, replayed: true } : { code: 'request-id-conflict' }
     if (text === '' && images.length === 0) return { code: 'text' }
@@ -584,8 +603,10 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
     // From a browser that has not been let in no picture is brought here either.
     const closed = not() ?? letIn(browser, atConsole())
     if (closed !== undefined) return closed
+    const delegateBy = typeof by === 'string' && by !== '' ? by : undefined
     const line = {
       request_id: id, session, browser: { name: browser.name, mark: browser.mark.slice(0, 8) }, characters: [...text].length, words, speaker: readSpeaker(speaker) ?? undefined,
+      ...(delegateBy !== undefined ? { by: delegateBy } : {}),
       ...(images.length === 0 ? {} : { images: images.map(({ bytes, sha256 }) => ({ bytes, sha256 })) }),
     }
     const { before, leave } = inLine(session)
@@ -607,7 +628,7 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
       if (no !== undefined) return over(line, false, no, files)
       if (held()) {
         begin(line)
-        const told = acp().say(session, text, { request_id: id, images: files }).then(out => out === 'waits' ? { delivered: 'queued', until: 'turn' } : { delivered: 'steered' }, error => {
+        const told = acp().say(session, text, { request_id: id, ...(delegateBy !== undefined ? { by: delegateBy } : {}), images: files }).then(out => out === 'waits' ? { delivered: 'queued', until: 'turn' } : { delivered: 'steered' }, error => {
           log(`no words for ${session}: ${error instanceof Error ? error.message : String(error)}`)
           return { code: error?.name === 'AcpRefusal' && typeof error.code === 'string' ? error.code : 'failed' }
         })
@@ -618,14 +639,14 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
       }
       const sendNative = nativeRoute()
       if (sendNative !== undefined) {
-        const way = wayTo(session); let mine
+        const way = wayTo(session); let mine, logFrom, queueId
         typing.add(session)
-        const { untouched, ...told } = await Promise.resolve().then(() => sendNative(text, { since, mode, begun: (size, row) => { begin({ ...line, native: true }); mine = way.expect(id, text, size, { still: atRest(row), peer: session.startsWith('claude-code:') }) } }))
+        const { untouched, ...told } = await Promise.resolve().then(() => sendNative(text, { since, mode, begun: (size, row) => { logFrom = size; begin({ ...line, native: true, log_from: size }); mine = way.expect(id, text, size, { still: atRest(row), peer: session.startsWith('claude-code:') }) }, queued: qid => { if (typeof qid === 'string') queueId = qid } }))
           .catch(() => ({ code: 'window', why: 'unsent' })).finally(() => { typing.delete(session) })
         const typed = mine !== undefined && !untouched
         follow(session)
         if (mine !== undefined) { if (typed) way.typed(mine, told.delivered !== undefined); else way.withdraw(mine) }
-        return over({ ...line, native: true }, typed, told, files)
+        return over({ ...line, native: true, ...(logFrom !== undefined ? { log_from: logFrom } : {}), ...(queueId !== undefined ? { queue_id: queueId } : {}) }, typed, told, files)
       }
       const all = formatWindowWithPictures(text, files.map(({ path }) => path), atConsole())
       let window, mine, way
@@ -673,7 +694,49 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
   }
   /** Where what was sent under a number stands in its session's log; undefined as long as it does not. */
   const placeOf = (session, id) => { follow(session); return outcomes.get(id)?.place }
-  return Object.assign(say, { whose, numbered, settle, handed, stop, rename, placeOf })
+  /** Map ordered external queue item ids (e.g. Codex `queuedSubmission.id`) strictly by item id to owner `{ said, at }`, never by text. */
+  const queuedIds = (session, queueIds) => {
+    const byQueueId = new Map()
+    for (const [id, one] of outcomes) {
+      if (one.session !== session || one.recalled === true || typeof one.queue_id !== 'string') continue
+      const who = readSpeaker(one.speaker)
+      if (who?.kind !== 'owner' || who.via !== undefined) continue
+      byQueueId.set(one.queue_id, { said: id, at: saidAt.get(id) ?? Date.now() })
+    }
+    const out = []
+    for (const qid of queueIds) {
+      const hit = byQueueId.get(qid)
+      if (hit !== undefined) out.push(hit)
+    }
+    return out
+  }
+  /** Look up a queued owner saying by `said` for recall, verifying session, owner-only speaker, and matching delegate `by`. */
+  const lookupQueued = (session, said, by) => {
+    const one = outcomes.get(said)
+    if (one === undefined || one.session !== session) return undefined
+    const who = readSpeaker(one.speaker)
+    if (who?.kind !== 'owner' || who.via !== undefined) return undefined
+    if ((one.by ?? '') !== (by ?? '')) return undefined
+    return { queueId: typeof one.queue_id === 'string' ? one.queue_id : undefined, place: one.place, logFrom: one.log_from, recalled: one.recalled === true }
+  }
+  const markRecalled = (said, session, by) => {
+    const one = outcomes.get(said)
+    if (one !== undefined) one.recalled = true
+    else if (typeof session === 'string') recalledOutside.add(recallKey(session, said, by))
+  }
+  const wasRecalled = (session, said, by) => {
+    const one = outcomes.get(said)
+    if (one !== undefined) return one.session === session && (one.by ?? '') === (by ?? '') && one.recalled === true
+    return recalledOutside.has(recallKey(session, said, by))
+  }
+  const codexRead = chatReader('codex')
+  const wasReadAfter = (session, logFrom) => {
+    if (!Number.isSafeInteger(logFrom) || logFrom < 0 || !session.startsWith('codex:')) return false
+    const path = logOf(session)
+    if (path === undefined) return false
+    try { return since(path, logFrom).some(row => codexRead(row).role === 'user') } catch { return false }
+  }
+  return Object.assign(say, { whose, numbered, settle, handed, stop, rename, placeOf, queuedIds, lookupQueued, markRecalled, wasRecalled, wasReadAfter })
 }
 
 /** The box on this machine's screen that lets a browser in: true, false, or undefined when nobody pressed anything. Enter presses none of its buttons: somebody may be typing when it comes up. */

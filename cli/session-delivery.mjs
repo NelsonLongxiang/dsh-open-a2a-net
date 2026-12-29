@@ -148,6 +148,42 @@ async function inServer(home, reader, file, works) {
 /** A turn that was stopped leaves Codex's line of waiting words alone, also what comes in after it, until it is told to go on. It says no when nothing waits or a turn has begun. */
 const goOn = async (home, file, id) => (await askCodex(file, codexEnv(home), 'thread/queue/start', { threadId: id }, 2_500))?.result !== undefined
 
+/** Ask Codex's shared daemon first; if no daemon is running (--no-daemon / desktop app), fall back to short-lived stdio app-server sharing the same SQLite queue store. */
+async function codexQueueAsk(file, home, method, params, ms) {
+  const env = codexEnv(home)
+  const viaProxy = await askCodex(file, env, method, params, ms)
+  if (viaProxy !== undefined) return viaProxy
+  return await askCodexStdio(file, env, method, params, ms)
+}
+
+/** List pending Codex queuedSubmission ids in FIFO order for a thread (works with or without the shared daemon). */
+export async function listCodexQueue(home, file, id, { ask = codexQueueAsk } = {}) {
+  const ids = []
+  let cursor = null
+  for (let page = 0; page < 4 && ids.length < 50; page++) {
+    const out = await ask(file, home, 'thread/queue/list', { threadId: id, ...(cursor !== null ? { cursor } : {}), limit: 50 }, 5_000)
+    if (out?.result === undefined || !Array.isArray(out.result.data)) return page === 0 ? undefined : ids
+    for (const item of out.result.data) {
+      if (typeof item?.id === 'string' && ids.length < 50) ids.push(item.id)
+    }
+    cursor = typeof out.result.nextCursor === 'string' && out.result.nextCursor !== '' ? out.result.nextCursor : null
+    if (cursor === null) break
+  }
+  return ids
+}
+
+/** Atomically remove one queued submission from Codex by its exact `queuedSubmissionId` (never by text). */
+export async function recallCodex(home, reader, file, id, queueId, valid, { ask = codexQueueAsk } = {}) {
+  if (await codexBinary() !== file || !await codexReady(file, home) || !valid()) return { ok: false, code: 'no-recall', why: 'no-server' }
+  if (!reader.log(home, id)) return { ok: false, code: 'unknown-session' }
+  const out = await ask(file, home, 'thread/queue/delete', { threadId: id, queuedSubmissionId: queueId }, 6_000)
+  if (out?.result !== undefined && typeof out.result.deleted === 'boolean') {
+    return { ok: true, recalled: out.result.deleted }
+  }
+  if (out?.sent === true) return { ok: false, code: 'recall-unconfirmed' }
+  return { ok: false, code: 'no-recall', why: 'no-server' }
+}
+
 async function toCodex(home, reader, file, row, id, text, valid, helpers) {
   if (await codexBinary() !== file || !await codexReady(file, home) || !valid()) return closed
   const path = reader.log(home, id)
@@ -167,6 +203,7 @@ async function toCodex(home, reader, file, row, id, text, valid, helpers) {
   const out = await runLocal(file, ['queue', '--thread', id, '--message=' + text, '--resume'], 10500, '', codexEnv(home))
   const receipt = /^Queued message ([\da-f-]+) for thread ([\da-f-]+)\.$/i.exec(out ?? '')
   if (!receipt || !UUID.test(receipt[1]) || receipt[2] !== id) return unknown
+  helpers.queued?.(receipt[1])
   if (works) return { delivered: 'queued', until: 'turn' }
   // At rest it takes up its line within ten seconds, unless no window or app of Codex has it open.
   await goOn(home, file, id)
@@ -307,16 +344,18 @@ export async function nativeRoutes(kind, rows, { home, reader, skip, typing = ()
       const valid = () => current(row.id) && reader.log(home, id) === path
       if (kind === 'claude-code') {
         const target = inbox(home, row)
-        if (target) routes.set(row.id, Object.assign((text, helpers) => toClaude(home, reader, skip, row, target, text, helpers, valid), { ways: { steer: true, stop: 'no-entry' } }))
+        if (target) routes.set(row.id, Object.assign((text, helpers) => toClaude(home, reader, skip, row, target, text, helpers, valid), { ways: { steer: true, stop: 'no-entry', recall: 'no-entry' } }))
       } else if (kind === 'codex') {
         const can = there.has(id) || 'no-server'
         const send = (text, helpers) => toCodex(home, reader, file, row, id, text, valid, helpers)
         routes.set(row.id, Object.assign(send, {
-          ways: { steer: can, queue: true, stop: can },
+          ways: { steer: can, queue: true, stop: can, recall: true },
           stop: () => stopCodex(home, reader, file, id, valid),
+          listQueue: () => listCodexQueue(home, file, id),
+          recall: queueId => recallCodex(home, reader, file, id, queueId, valid),
         }))
       } else if (kind === 'pi-web') {
-        routes.set(row.id, Object.assign((text, helpers) => toPi(home, reader, server, row, id, text, valid, helpers), { ways: { steer: true, queue: true, stop: true }, stop: () => stopPi(home, reader, server, id, valid) }))
+        routes.set(row.id, Object.assign((text, helpers) => toPi(home, reader, server, row, id, text, valid, helpers), { ways: { steer: true, queue: true, stop: true, recall: 'no-entry' }, stop: () => stopPi(home, reader, server, id, valid) }))
       }
     } catch { /* this row stays readable */ }
   }

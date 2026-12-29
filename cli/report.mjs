@@ -240,8 +240,8 @@ const indexed = (kind, more = {}) => ({
 
 /** Unified registry of reportable harnesses: discovery, shell id, native delivery opt-in, queue timing (`until`), and what can be done in a window with the turn it is in (`ways`). */
 export const HARNESSES = {
-  'claude-code': { byDefault: true, sendTo: ['win32'], untilQueued: 'step', ways: { steer: true, stop: true }, sessions: claudeCodeSessions, log: claudeCodeLog, tells: claudeCodeTells, shell: 'CLAUDE_CODE_SESSION_ID' },
-  antigravity: { byDefault: true, untilQueued: 'turn', ways: { steer: true, queue: true, stop: true }, sessions: antigravitySessions, log: antigravityLog, tells: antigravityTells, shell: 'ANTIGRAVITY_CONVERSATION_ID' },
+  'claude-code': { byDefault: true, sendTo: ['win32'], untilQueued: 'step', ways: { steer: true, stop: true, recall: 'no-entry' }, sessions: claudeCodeSessions, log: claudeCodeLog, tells: claudeCodeTells, shell: 'CLAUDE_CODE_SESSION_ID' },
+  antigravity: { byDefault: true, untilQueued: 'turn', ways: { steer: true, queue: true, stop: true, recall: 'no-entry' }, sessions: antigravitySessions, log: antigravityLog, tells: antigravityTells, shell: 'ANTIGRAVITY_CONVERSATION_ID' },
   codex: indexed('codex', { sendTo: ['win32', 'darwin'] }),
   'pi-web': indexed('pi-web', { sendTo: ['win32'], untilQueued: 'turn' }),
 }

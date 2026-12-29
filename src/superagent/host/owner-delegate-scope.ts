@@ -31,6 +31,7 @@ const routes = new Map<string, OwnerAction>([
   ['GET /__dsh_a2a/user/session/open', 'session.owner-voice'],
   ['POST /__dsh_a2a/user/session/open', 'session.owner-voice'],
   ['POST /__dsh_a2a/user/session/rename', 'session.owner-voice'],
+  ['POST /__dsh_a2a/user/session/recall', 'session.owner-voice'],
   ['GET /__dsh_a2a/user/schedules', 'session.owner-voice'],
   ['POST /__dsh_a2a/user/session/stop', 'session.stop'],
   ['GET /__dsh_a2a/user/session/queue', 'session.queue'],

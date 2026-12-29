@@ -45,8 +45,8 @@ export interface OwnerMatter {
 /** What a session in a window of that machine asks its user, when an answer can be handed over there. */
 const asked = (value: unknown): { readonly questions?: readonly AskedQuestion[] } => { const questions = questionsFrom(value as Parameters<typeof questionsFrom>[0]); return questions === undefined ? {} : { questions } }
 
-const TURN = ['steer', 'queue', 'stop'] as const
-/** With the turn a session is in: `steer` puts words into it, `queue` keeps them for its end, `stop` ends it. `true`, or the word for why it cannot be done. */
+const TURN = ['steer', 'queue', 'stop', 'recall'] as const
+/** With the turn a session is in: `steer` puts words into it, `queue` keeps them for its end, `stop` ends it, `recall` takes back waiting owner words. `true`, or the word for why it cannot be done. */
 export type TurnWays = Partial<Readonly<Record<typeof TURN[number], true | string>>>
 /** One session of a harness, as its machine tells of it. */
 export interface ReportedSession {
@@ -106,10 +106,12 @@ export interface SessionElsewhere extends ReportedSession {
 export function turnWays(row: SessionElsewhere, says: boolean, does: boolean): TurnWays {
   const held = isHeldSession(row)
   const not = row.ambiguous ? 'ambiguous' : row.state === 'lost' ? 'lost' : row.mute ?? (row.say === true ? undefined : row.why === 'dialog' ? 'dialog' : 'off')
-  if (not !== undefined) return { steer: not, stop: not }
+  if (not !== undefined) return { steer: not, stop: not, recall: not }
   // A session opened from here takes words when its turn is over, and could be stopped before its machine said so in this field.
-  const ways: TurnWays = row.ways ?? (held ? { steer: 'no-entry', queue: true, stop: true } : { steer: 'older', stop: 'older' })
-  return Object.fromEntries(TURN.flatMap(way => ways[way] === undefined ? [] : [[way, ways[way] === true && !(way === 'stop' ? does : says) ? 'lost' : ways[way]]]))
+  // An older reporter that omits `recall` cannot recall (`older`).
+  const base: TurnWays = row.ways ?? (held ? { steer: 'no-entry', queue: true, stop: true, recall: 'older' } : { steer: 'older', stop: 'older', recall: 'older' })
+  const ways: TurnWays = base.recall === undefined ? { ...base, recall: 'older' } : base
+  return Object.fromEntries(TURN.flatMap(way => ways[way] === undefined ? [] : [[way, ways[way] === true && !(way === 'stop' || way === 'recall' ? does : says) ? 'lost' : ways[way]]]))
 }
 /** One reachable machine that runs `user report --open` and can open new or closed ACP sessions in its allowed folders. */
 export interface MachineOpener {

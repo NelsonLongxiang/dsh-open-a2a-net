@@ -477,7 +477,7 @@ describe('a2a-net user report --interval --open', () => {
     expect(row.asks).toHaveLength(1)
     // What waits behind the question stands on its page, under the number it was sent with.
     const page = async (more: object = {}) => (await host.ask({ session: 'claude-code:dup-cc-1', limit: 10, chars: 5, ...more })).page as { queued?: unknown[] }
-    expect((await page()).queued).toEqual([{ text: 'after', at: expect.any(Number), request_id: 'r-2', cut: true }]); expect(await page({ before: 1 })).not.toHaveProperty('queued')
+    expect((await page()).queued).toEqual([{ text: 'after', at: expect.any(Number), request_id: 'r-2', cut: true, said: 'r-2' }]); expect(await page({ before: 1 })).not.toHaveProperty('queued')
     expect((await host.ask({ does: { do: 'answer', session: 'claude-code:dup-cc-1', key: row.asks![0]!.key, option: row.asks![0]!.options[0]!.key } })).did).toMatchObject({ ok: true })
     while ((await page()).queued?.length !== 0) await new Promise(done => setTimeout(done, 50))
     expect((row.waiting as Array<{ key?: string }>)[1]?.key).toBe(row.asks![0]!.key)

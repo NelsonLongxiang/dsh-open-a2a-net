@@ -203,9 +203,20 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
     if (path === undefined && HARNESSES[harness]?.indexed) return undefined
     const reader = eventsPageOf[harness], waits = waitsOf[harness]
     const { state, why, since, activeAt, model, effort, context } = newest ? held ?? liveRow ?? {} : {}, working = state === 'working'
-    // Read before the page: what is taken up in between stands in both then, not in neither. At rest nothing waits.
-    const inLog = held === undefined && path !== undefined && (working || why === 'dialog') ? waits?.(path) ?? [] : []
-    const queued = state === undefined || (held === undefined && waits === undefined) ? {} : { queued: queuedOn(held !== undefined ? acp.waiting(session) : say?.numbered(session, inLog) ?? inLog, asked) }
+    // Read before the page: what is taken up in between stands in both then, not in neither. At rest nothing waits unless Codex holds a queue on disk.
+    const route = routes.get(session)
+    let queued = {}
+    if (state !== undefined) {
+      if (held !== undefined) {
+        queued = { queued: queuedOn(acp.waiting(session), asked) }
+      } else if (route?.listQueue !== undefined) {
+        const qids = await route.listQueue().catch(() => undefined)
+        if (qids !== undefined) queued = { queued: queuedOn(say?.queuedIds(session, qids) ?? []) }
+      } else if (waits !== undefined) {
+        const inLog = path !== undefined && (working || why === 'dialog') ? waits(path) ?? [] : []
+        queued = { queued: queuedOn(say?.numbered(session, inLog) ?? inLog, asked) }
+      }
+    }
     const found = path === undefined || typeof reader !== 'function' ? { events: [] } : reader(path, asked)
     if (state === undefined) return found
     return { ...found, ...queued, now: { ...found.now, state, why, ...(held === undefined ? { since } : { since: working ? since : undefined, activeAt: working ? activeAt : undefined, model, effort, context }) } }
@@ -320,6 +331,46 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
         }
         return await say.rename(id, name, speaker, reqKey)
       }
+      /** Recalls one queued owner message (`held` ACP or `codex`), strictly matching owner-only speaker and delegate `by`. */
+      const recallSession = async (id, said, speaker, by) => {
+        if (!told.has(id)) return { ok: false, code: 'unknown-session' }
+        if (speaker?.kind !== 'owner' || speaker.via !== undefined) return { ok: false, code: 'owner-voice-required' }
+        if (acp?.list().some(row => row.id === id) === true) {
+          const out = acp.recall(id, said, by)
+          if (out.recalled) {
+            if (!out.replayed) { say?.markRecalled(said, id, by); changed() }
+            return { ok: true, recalled: true, ...(out.replayed ? { replayed: true } : {}) }
+          }
+          if (say?.wasRecalled(id, said, by) === true) return { ok: true, recalled: true, replayed: true }
+          const read = out.why === 'read' || say?.placeOf(id, said) !== undefined
+          return { ok: true, recalled: false, why: read ? 'read' : 'gone' }
+        }
+        const route = routes.get(id)
+        if (route?.recall === undefined) {
+          const why = route?.ways?.recall
+          return { ok: false, code: 'no-recall', why: typeof why === 'string' ? why : 'no-entry' }
+        }
+        const info = say?.lookupQueued(id, said, by)
+        if (info?.recalled === true || (info === undefined && say?.wasRecalled(id, said, by) === true)) {
+          return { ok: true, recalled: true, replayed: true }
+        }
+        if (info === undefined) {
+          return { ok: true, recalled: false, why: 'gone' }
+        }
+        if (info.queueId === undefined) {
+          const read = info.place !== undefined || say?.placeOf(id, said) !== undefined
+          return { ok: true, recalled: false, why: read ? 'read' : 'gone' }
+        }
+        const out = await route.recall(info.queueId)
+        if (!out.ok) return out
+        if (out.recalled) {
+          say?.markRecalled(said, id, by)
+          changed()
+          return { ok: true, recalled: true }
+        }
+        const read = info.place !== undefined || say?.placeOf(id, said) !== undefined || say?.wasReadAfter(id, info.logFrom) === true
+        return { ok: true, recalled: false, why: read ? 'read' : 'gone' }
+      }
       // What Codex asks stands in its log: a question that has come or gone is told at once.
       if (sources.includes('codex')) setInterval(() => { if (resolvedReaders.get('codex')?.news()) changed() }, 1_000)
       if (speaking) {
@@ -340,7 +391,7 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
           validateFolder: f => insideAnyRoot(f, openRoots, { homeDir: files }),
         })
         doer = new harnessMod.SessionsDoer(acp, acpLog, (id, key, answers) => id.startsWith('codex:')
-          ? answerCodex(resolvedReaders.get('codex')?.asks(id.slice('codex:'.length)), routes.get(id), key, answers) : questions?.answer(id, key, answers) ?? Promise.resolve({ ok: false, code: 'gone' }), endTurn, renameSession)
+          ? answerCodex(resolvedReaders.get('codex')?.asks(id.slice('codex:'.length)), routes.get(id), key, answers) : questions?.answer(id, key, answers) ?? Promise.resolve({ ok: false, code: 'gone' }), endTurn, renameSession, recallSession)
       }
       if (says || openOn) {
         // What it has begun ends with it: the sessions it opened, and a question to the Terminal that still stands open.
@@ -383,8 +434,11 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
           do: what.do,
           ...(what.do === 'open' ? (did.ok && did.id !== undefined ? { session: did.id } : {}) : { session: what.session }),
           ...(what.do === 'rename' ? { characters: [...what.name].length } : {}),
+          ...(what.do === 'recall' ? { said: what.said, ...(what.by !== undefined ? { by: what.by } : {}) } : {}),
           ok: did.ok,
-          ...(did.ok ? {} : { code: did.code, ...(did.why === undefined ? {} : { why: did.why }) }), ...(what.do === 'stop' && did.ok ? { stopped: did.stopped } : {}),
+          ...(did.ok ? {} : { code: did.code, ...(did.why === undefined ? {} : { why: did.why }) }),
+          ...(what.do === 'stop' && did.ok ? { stopped: did.stopped } : {}),
+          ...(what.do === 'recall' && did.ok ? { recalled: did.recalled, ...(did.replayed === true ? { replayed: true } : {}), ...(did.why !== undefined ? { why: did.why } : {}) } : {}),
         })
         if ((what.do === 'open' || what.do === 'rename') && did.ok) await tell()
         try { await bring(ask, { did }) } catch (error) {
