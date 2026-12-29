@@ -261,8 +261,8 @@ import { BlobStore, parseFileRef } from './blob-store.ts'
 import { DECISION_PENDING_BY, decisionPendingAudience } from './superagent/host/decisions.ts'
 import { canvasCandidateMatches, canvasTargetAmbiguous, peerDirectoryRows, routableCallerLabel, sessionCandidateMatches, unroutableCallerNote } from './peer-directory.ts'
 import { createActTools } from './tools/act.ts'
-import { acts, GoalPickup, isOwnerSpoke, isTurnInput, toolError, type GoalPickupRecord, type GoalState } from './goal-pickup.ts'
-import { goalOpenNotice } from './goal-open.ts'
+import { acts, argsCheckpoint, assistantCheckpoint, GoalPickup, isOwnerSpoke, isTurnInput, toolError, type GoalPickupRecord, type GoalState } from './goal-pickup.ts'
+import { goalOpenNotice, goalRestedNotice } from './goal-open.ts'
 import type { A2aPeerCard, A2aRouteResult, ZoneRecord } from './types.ts'
 
 export type * from './types.ts'
@@ -2180,7 +2180,12 @@ export function apply(ctx: Context, bootConfig: Config): void {
         if (agent?.session !== session) return
         if (event.type === 'turn/start') goalPickup.began(String(session.id))
         else if (event.type === 'turn/end') goalPickup.ended(String(session.id), event.data.reason)
-        else if (event.type === 'assistant/message') goalPickup.answered(String(session.id))
+        else if (event.type === 'assistant/message') {
+          const id = String(session.id)
+          goalPickup.answered(id)
+          const mark = assistantCheckpoint((event.data as { readonly message?: { readonly content?: unknown } } | undefined)?.message?.content)
+          if (mark !== undefined) goalPickup.marked(id, mark)
+        }
         else if (event.type === 'tool/result') goalPickup.result(String(session.id), toolError(event.data.message))
         else if (type === 'workspace/changes') goalPickup.acted(String(session.id))
         else if (event.type === 'user/message') {
@@ -2195,6 +2200,8 @@ export function apply(ctx: Context, bootConfig: Config): void {
       unattended(logger, 'a2a: goal pickup', () => {
         const id = String(exec.agent!.id)
         if (exec.name === 'selfcheck_conclude') {
+          const mark = argsCheckpoint(exec.arguments)
+          if (mark !== undefined) goalPickup.marked(id, mark)
           const conclusion = exec.arguments !== null && typeof exec.arguments === 'object' ? (exec.arguments as { readonly conclusion?: unknown }).conclusion : undefined
           const value = result.isError !== true && result.value !== null && typeof result.value === 'object' ? result.value as { readonly ok?: unknown } : undefined
           if (result.isError !== true && value?.ok !== false && conclusion === 'waiting') goalPickup.waited(id)
@@ -2216,7 +2223,11 @@ export function apply(ctx: Context, bootConfig: Config): void {
     const decision = await next()
     if (decision.kind === 'reject') return decision
     try {
-      const notice = goalOpenNotice(decision.messages, goalsApi()?.get?.(agent), goalPickup?.told(String(agent.id))?.next !== undefined)
+      const id = String(agent.id), g = goalsApi()?.get?.(agent)
+      const openNotice = goalOpenNotice(decision.messages, g, goalPickup?.told(id)?.next !== undefined)
+      const restedNotice = openNotice === undefined ? goalRestedNotice(decision.messages, g, goalPickup?.peekWoke(id)) : undefined
+      if (restedNotice !== undefined) goalPickup?.consumeWoke(id)
+      const notice = openNotice ?? restedNotice
       return notice === undefined ? decision : { ...decision, messages: [...decision.messages, notice] }
     } catch (error) {
       logger.warn(`a2a: goal-open hint skipped for ${id8(String(agent.id))}: ${error instanceof Error ? error.message : String(error)}`)

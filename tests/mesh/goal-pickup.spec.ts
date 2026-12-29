@@ -11,7 +11,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
-import { acts, AFTER, AFTER_TURN_MS, APART_MS, IDLE_REST, SAME_ERROR_REST } from '../../src/goal-pickup.ts'
+import { acts, AFTER, AFTER_TURN_MS, APART_MS, IDLE_REST, SAME_ERROR_REST, SAME_MARK_REST } from '../../src/goal-pickup.ts'
 import { GOAL_OPEN_TEXT } from '../../src/goal-open.ts'
 import { MessageId, type UserMessage } from '@deepseek-ai/dsh-llm'
 import type { PreStepDecision } from '@deepseek-ai/dsh-agent'
@@ -816,5 +816,173 @@ describe('goal pickup on a real host', () => {
       { command: 'sqlite3 db "SELECT * FROM t"' },
       { code: 'console.log(1 + 1)' },
     ]) expect(acts('bash', args), JSON.stringify(args)).toBe(false)
+  })
+
+  it('handles sample A (end-of-turn plugin selfcheck prompt), sample B (same-mark with acting tools), counterexamples, and one-shot wake-up hint through real index.ts listeners', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+    onTestFinished(() => { vi.useRealTimers() })
+
+    const home = tmpHome()
+    const h = await host({ home, goalPickupOnRestart: true } as never)
+    const g = { id: 'g-193', revision: 1, objective: '断点 rev112 继续核查', phase: 'active', activation: 'armed', roundsStarted: 1, maxGoalRounds: 50 }
+    ;(h.has.agent.session as unknown as { id: string }).id = HAS
+    const resume = vi.fn(() => { g.revision += 1; g.activation = 'armed' })
+    const disarm = vi.fn(() => { g.activation = 'disarmed' })
+    h.node.ctx.provide('goals' as never, { get: (agent: unknown) => agent === h.has.agent ? g : undefined, resume, disarm } as never)
+
+    // Register a test plugin on agent/pre-step that appends a `prompt-template-selfcheck` prompt when requested (just like the real self-check plugin).
+    let injectSelfcheck = true
+    h.node.ctx.on('agent/pre-step', async ({ messages }, next) => {
+      const dec = await next()
+      if (dec.kind === 'reject' || !injectSelfcheck) return dec
+      if (messages.some(m => m.source.kind === 'goal')) {
+        const prompt = { id: MessageId(`sc-${String(Date.now())}`), role: 'user', content: [{ type: 'text', text: '请完成收尾自检' }], source: { kind: 'prompt-template-selfcheck' } } as unknown as UserMessage
+        return { ...dec, messages: [...dec.messages, prompt] }
+      }
+      return dec
+    })
+
+    let turn = 0
+    const tell = (type: string, data: object): void => {
+      const ev = { type, seq: h.has.agent.session.events.length, time: Date.now(), data }
+      h.has.agent.session.events.push(ev)
+      h.node.ctx.emit('session/event', h.has.agent.session as never, ev as never)
+    }
+    const preStep = async (messages: UserMessage[]): Promise<Extract<PreStepDecision, { kind: 'enter' }>> =>
+      await (h.node.ctx as unknown as { waterfall(name: string, payload: unknown, fallback: () => Promise<PreStepDecision>): Promise<PreStepDecision> })
+        .waterfall('agent/pre-step', { agent: h.has.agent, messages, turn, step: 1, signal: new AbortController().signal }, async () => ({ kind: 'enter', messages })) as Extract<PreStepDecision, { kind: 'enter' }>
+    const toolDone = (name: string, args: unknown, value: Record<string, unknown> = { ok: true }): void => {
+      const exec = { callId: `c-${String(turn)}-${name}`, name, arguments: args, agent: h.has.agent, signal: new AbortController().signal }
+      h.node.ctx.emit('tools/result', exec as never, { isError: false, value, content: [{ type: 'text', text: 'ok' }] } as never)
+    }
+    const sayAssistant = (text: string): void => {
+      tell('assistant/message', { turn, step: 1, message: { role: 'assistant', content: [{ type: 'text', text }] } })
+    }
+    const goalMsg = (id: string, text = '<goal_round>目标原文：断点 rev112</goal_round>'): UserMessage =>
+      ({ id: MessageId(id), role: 'user', content: [{ type: 'text', text }], source: { kind: 'goal' } } as unknown as UserMessage)
+    const row = async () => (await h.call('GET', 'user/sessions')).sessions.find((r: { id: string }) => r.id === HAS)
+
+    // --- Sample A: selfcheck_conclude(waiting) + plugin auto-injected `prompt-template-selfcheck` at end of every round ---
+    const runSampleARound = async (): Promise<Extract<PreStepDecision, { kind: 'enter' }>> => {
+      turn += 1; h.has.agent.status = 'running'
+      const gm = goalMsg(`ga-${String(turn)}`)
+      const dec = await preStep([gm])
+      tell('turn/start', { turn })
+      for (const m of dec.messages) tell('user/message', { content: m.content, source: m.source })
+      toolDone('selfcheck_conclude', { conclusion: 'waiting', wake: '等上游，断点 r175', deadline: '20:00' })
+      sayAssistant('本轮登记等待，断点 r175。')
+      tell('user/message', { content: [{ type: 'text', text: '自检追问' }], source: { kind: 'prompt-template-selfcheck' } })
+      tell('user/message', { content: [{ type: 'text', text: '定时提醒' }], source: { kind: 'user', scheduled: 'prompt-template' } })
+      tell('turn/end', { turn, reason: { kind: 'completed' } })
+      h.has.agent.status = 'idle'
+      return dec
+    }
+
+    await runSampleARound()
+    expect(disarm).toHaveBeenCalledTimes(0)
+    const tA1 = Date.now()
+    await runSampleARound()
+    expect(disarm).toHaveBeenCalledTimes(1)
+    expect((await row()).goal.pickup).toEqual({ times: 0, at: tA1, next: tA1 + IDLE_REST[0]!, why: 'rest' })
+
+    // Advance 30m -> resumes; next round gets one-shot wake-up hint with source.kind = 'goal-open', and rests 60m after another waiting round.
+    await vi.advanceTimersByTimeAsync(IDLE_REST[0]!)
+    expect(resume).toHaveBeenCalledTimes(1)
+    const tA2 = Date.now()
+    const decA3 = await runSampleARound()
+    const hintA3 = decA3.messages.find(m => m.source.kind === 'goal-open')
+    expect(hintA3).toBeDefined()
+    const hintA3Text = (hintA3!.content[0] as { text: string }).text
+    expect(hintA3Text).toContain('歇了 30 分钟')
+    expect(hintA3Text).toContain('只在等')
+    expect(hintA3Text).toContain('update_goal')
+    expect(hintA3Text).toContain('a2a_goal_rest')
+    expect(disarm).toHaveBeenCalledTimes(2)
+    expect((await row()).goal.pickup).toEqual({ times: 0, at: tA2, next: tA2 + IDLE_REST[1]!, why: 'rest' })
+    await vi.advanceTimersByTimeAsync(IDLE_REST[1]!)
+
+    // --- Sample B: acting tools every round + goal text has rev112 + tool result has rev999, assistant reports rev263 -> rests 15/30/60m ---
+    injectSelfcheck = false
+    const runSampleBRound = async (assistantText?: string, opts: { humanText?: string; toolResultText?: string } = {}): Promise<Extract<PreStepDecision, { kind: 'enter' }>> => {
+      turn += 1; h.has.agent.status = 'running'
+      const gm = goalMsg(`gb-${String(turn)}`, '<goal_round>长期目标：起始断点 rev112</goal_round>')
+      const dec = await preStep([gm])
+      tell('turn/start', { turn })
+      for (const m of dec.messages) tell('user/message', { content: m.content, source: m.source })
+      toolDone('write', { file_path: 'todo.md', content: 'updated' })
+      tell('tool/result', { turn, step: 1, message: { role: 'tool', toolCallId: 't', isError: false, content: [{ type: 'text', text: opts.toolResultText ?? 'tool output 断点 rev999' }] } })
+      if (opts.humanText !== undefined) tell('user/message', { content: [{ type: 'text', text: opts.humanText }], source: { kind: 'user' } })
+      if (assistantText !== undefined) sayAssistant(assistantText)
+      tell('user/message', { content: [{ type: 'text', text: '自检' }], source: { kind: 'prompt-template-selfcheck' } })
+      tell('turn/end', { turn, reason: { kind: 'completed' } })
+      h.has.agent.status = 'idle'
+      return dec
+    }
+
+    // Consume the idle wake hint from Sample A on first B round, and run 3 rounds with rev263.
+    const beforeB = disarm.mock.calls.length
+    await runSampleBRound('跑完回归，当前断点：Rev 263，无新推进。')
+    // Second step on the same resumed round has no second wake hint (one-shot).
+    const decCheckOneShot = await preStep([goalMsg('gb-extra')])
+    expect(decCheckOneShot.messages.some(m => m.source.kind === 'goal-open')).toBe(false)
+    await runSampleBRound('再次核验，断点 rev263。')
+    expect(disarm).toHaveBeenCalledTimes(beforeB)
+    for (const delay of SAME_MARK_REST) {
+      const tB = Date.now()
+      await runSampleBRound('收尾：checkpoint rev 263。')
+      expect(disarm).toHaveBeenCalledTimes(disarm.mock.calls.length)
+      expect((await row()).goal.pickup).toEqual({ times: 0, at: tB, next: tB + delay, why: 'same-mark' })
+      await vi.advanceTimersByTimeAsync(delay)
+      const decNext = await preStep([goalMsg(`gb-woke-${String(delay)}`)])
+      const wokeHint = decNext.messages.find(m => m.source.kind === 'goal-open')
+      expect(wokeHint).toBeDefined()
+      expect((wokeHint!.content[0] as { text: string }).text).toContain(`歇了 ${String(delay / 60_000)} 分钟`)
+      expect((wokeHint!.content[0] as { text: string }).text).toContain('断点一直没往前走')
+    }
+    expect(disarm).toHaveBeenCalledTimes(beforeB + 3)
+
+    // Mid-streak human message resets count to 0.
+    const beforeHuman = disarm.mock.calls.length
+    await runSampleBRound('断点 rev263', { humanText: '看看另一项' })
+    await runSampleBRound('断点 rev263')
+    await runSampleBRound('断点 rev263')
+    expect(disarm).toHaveBeenCalledTimes(beforeHuman)
+
+    // Counterexample 1: advancing checkpoints never rest.
+    for (const m of ['r175', 'r176', 'r177', 'r178']) await runSampleBRound(`推进完成，断点 ${m}`)
+    expect(disarm).toHaveBeenCalledTimes(beforeHuman)
+
+    // Counterexample 2: mark changes then returns to old mark -> restarts from 1.
+    await runSampleBRound('断点 r180')
+    await runSampleBRound('断点 r180')
+    await runSampleBRound('断点 r181')
+    await runSampleBRound('断点 r180')
+    await runSampleBRound('断点 r180')
+    expect(disarm).toHaveBeenCalledTimes(beforeHuman)
+    await runSampleBRound('断点 r180')
+    expect(disarm).toHaveBeenCalledTimes(beforeHuman + 1)
+    await vi.advanceTimersByTimeAsync(SAME_MARK_REST[0]!)
+
+    // Counterexample 3: unmarked rounds in between still reach 3 and rest.
+    const beforeGap = disarm.mock.calls.length
+    await runSampleBRound('断点 r200')
+    await runSampleBRound('这轮没提号')
+    await runSampleBRound('断点 r200')
+    await runSampleBRound('这轮也没提号')
+    expect(disarm).toHaveBeenCalledTimes(beforeGap)
+    await runSampleBRound('断点 r200')
+    expect(disarm).toHaveBeenCalledTimes(beforeGap + 1)
+    await vi.advanceTimersByTimeAsync(SAME_MARK_REST[0]!)
+
+    // Counterexample 4: checkpoint only in goal prompt (rev112) or tool/result (rev999) never rests.
+    const beforeNoise = disarm.mock.calls.length
+    for (let i = 0; i < 4; i++) await runSampleBRound('这轮没报断点，只看工具结果', { toolResultText: '工具返回 断点 rev999' })
+    expect(disarm).toHaveBeenCalledTimes(beforeNoise)
+
+    // Checkpoint tokens never persist to goal-pickup.json, plugin.log, audit, or session list.
+    const disk = existsSync(join(home, 'a2a', 'goal-pickup.json')) ? readFileSync(join(home, 'a2a', 'goal-pickup.json'), 'utf8') : ''
+    const log = existsSync(join(home, 'a2a', 'plugin.log')) ? readFileSync(join(home, 'a2a', 'plugin.log'), 'utf8') : ''
+    const blob = JSON.stringify([await h.call('GET', 'user/sessions'), h.audit(), disk, log])
+    for (const token of ['rev263', 'r180', 'r200', 'rev112', 'rev999']) expect(blob).not.toContain(token)
   })
 })
