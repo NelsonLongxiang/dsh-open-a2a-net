@@ -18,7 +18,7 @@ import { dshEventsPage, dshLast, dshShift, readEventsPage, readsOn, standing, ty
 import { ANSWER_BODY_MAX_BYTES, askedFor, MachineAsks } from '../machine-asks.ts'
 import { AWAY_BYTES_MOST, lookAway, openAway, type Away } from '../machine-files.ts'
 import { dshOpenInfo, type DshOpenDeps } from '../dsh-open.ts'
-import { heldAnswer, heldOpen, heldStop, type HeldDeps, type HeldOutcome } from '../held-session-control.ts'
+import { heldAnswer, heldOpen, heldRename, heldStop, type HeldDeps, type HeldOutcome } from '../held-session-control.ts'
 import { sayInWindow, SayFlights } from '../machine-say.ts'
 import { IMAGE_MAX_BYTES, SessionImages } from '../session-images.ts'
 import { OwnerReleases, releaseFile, RELEASE_POLL_MS } from '../user-session-release.ts'
@@ -569,7 +569,7 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
     has: id => loaded(id) !== undefined || d.scanSessionLogList().some(row => row.id === id),
     warn: message => d.warn?.(message),
   }
-  const heldDeps: HeldDeps = { reports: d.machineReports, asks, stopIdem: stopDeps.idem, answerIdem, openIdem, ...(dshOpen !== undefined ? { dshOpen } : {}), warn: message => d.warn?.(message), auditRefusal }
+  const heldDeps: HeldDeps = { reports: d.machineReports, asks, stopIdem: stopDeps.idem, answerIdem, openIdem, renameIdem, ...(dshOpen !== undefined ? { dshOpen } : {}), warn: message => d.warn?.(message), auditRefusal }
   const sendHeld = (res: ServerResponse, out: HeldOutcome, reqId: string): void => { if (out.auditRefused) auditRefused(res); else sendJson(res, out.status, out.response, { 'X-DSH-Request-Id': reqId }) }
   /** A page of what a session did: from its log here, or from the machine that tells of it. The newest says how it stands. */
   const eventsOf = async (id: string, asked: EventsAsked): Promise<EventsPage | { readonly status: number; readonly code: string; readonly error: string }> => {
@@ -875,10 +875,9 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
         read()
         const f = body as Record<string, unknown>, asked = resolveRequestIdForAction(f.request_id, req.headers[OWNER_REQUEST_ID_HEADER])
         if (!asked.ok) { answer(res, proof, 'rename', f.id, NO_REQUEST_ID, asked.auditRequestId, false); return }
+        if (isReported(f.id)) { sendHeld(res, await heldRename(heldDeps, proof, f, asked), asked.auditRequestId); return }
         let begun = false
-        const done = isReported(f.id)
-          ? { status: 409, response: { ok: false, code: 'older', error: 'renaming reported sessions is not enabled on this host yet' } }
-          : renameOwnerSession({
+        const done = renameOwnerSession({
             ...hostDeps,
             sessionOf: id => (loaded(id) ?? d.liveSessions.get(id) as { readonly session?: unknown } | undefined)?.session,
             titleService: () => hostSessionTitle(service),

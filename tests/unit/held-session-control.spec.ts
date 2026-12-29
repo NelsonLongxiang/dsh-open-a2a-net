@@ -427,7 +427,7 @@ describe('held remote session control, unified sayInWindow path, host-owned erro
     const baseOpen = { machine: '112233445566', home: 'aabbccddeeff', harness: 'antigravity', folder: '/tmp/work', speaker: OWNER_SPEAKER, browser: BROWSER }
     const offline = await heldOpen({
       reports, asks: { hears: () => false, does: async () => undefined } as never,
-      stopIdem: new PromptIdempotency(), answerIdem: new PromptIdempotency(), openIdem: new PromptIdempotency(),
+      stopIdem: new PromptIdempotency(), answerIdem: new PromptIdempotency(), openIdem: new PromptIdempotency(), renameIdem: new PromptIdempotency(),
       auditRefusal: () => {},
     }, stubProof, baseOpen, { auditRequestId: 'aud-off', clientRequestId: 'open-off-1' })
     expect(offline).toMatchObject({ status: 504, response: { ok: false, code: 'machine-silent', error: 'laptop did not answer in time', next: expect.stringContaining('same request_id') } })
@@ -484,7 +484,7 @@ describe('held remote session control, unified sayInWindow path, host-owned erro
       const out = await heldOpen({
         reports,
         asks: { hears: () => true, does: async () => { throw new Error('boom-does') } } as never,
-        stopIdem: new PromptIdempotency(), answerIdem: new PromptIdempotency(), openIdem: new PromptIdempotency(),
+        stopIdem: new PromptIdempotency(), answerIdem: new PromptIdempotency(), openIdem: new PromptIdempotency(), renameIdem: new PromptIdempotency(),
         auditRefusal: () => {},
       }, { ok: true, delegate: { id: 'voc1', name: 'voice' }, scope: ['session.owner-voice'], commit: () => true } as never, {
         machine: 'aabbccddeeff', home: '112233445566', harness: 'antigravity', folder: '/tmp/w', speaker: OWNER_SPEAKER, browser: BROWSER,
@@ -494,7 +494,7 @@ describe('held remote session control, unified sayInWindow path, host-owned erro
       // What breaks before a machine is asked is told to the log, and the same request may be sent again.
       const openIdem = new PromptIdempotency()
       const broken = await heldOpen({
-        reports, asks: { hears: () => true } as never, stopIdem: new PromptIdempotency(), answerIdem: new PromptIdempotency(), openIdem, auditRefusal: () => {}, warn: m => { logged.push(m) },
+        reports, asks: { hears: () => true } as never, stopIdem: new PromptIdempotency(), answerIdem: new PromptIdempotency(), openIdem, renameIdem: new PromptIdempotency(), auditRefusal: () => {}, warn: m => { logged.push(m) },
         dshOpen: { service: () => { throw new Error('boom-host') } } as never,
       }, { ok: true, delegate: { id: 'voc1', name: 'voice' }, scope: ['session.owner-voice'], commit: () => true } as never, { harness: 'dsh', workspace: 'ws-1', speaker: OWNER_SPEAKER }, { auditRequestId: 'aud-2', clientRequestId: 'req-throw-2' })
       expect(broken).toMatchObject({ status: 500, response: { ok: false, code: 'deliver-failed' } })
@@ -525,5 +525,79 @@ describe('held remote session control, unified sayInWindow path, host-owned erro
     expect(Buffer.byteLength(JSON.stringify(payload), 'utf8')).toBeLessThan(REPORT_BODY_MAX_BYTES)
     const rep = await h.call('POST', '/__dsh_a2a/user/sessions', h.tokens.tokRep, payload)
     expect(rep).toMatchObject({ status: 200, json: { ok: true, count: 8 } })
+  })
+
+  it('renames reported sessions over does with older/can/ambiguous/silent/idempotency/unconfirmed/privacy enforcement', async () => {
+    const h = await startHost(), seen: Array<Record<string, unknown>> = [], path = '/__dsh_a2a/user/session/rename'
+    const codexId = 'codex:0a1b2c3d-1111-4222-8333-444455556666', piId = 'pi-web:1a2b3c4d-1111-4222-8333-444455556666'
+    // 1. Older reporter (no `renames: true`): `can` omits `rename`, hard-calling returns 409 older
+    expect(await h.call('POST', '/__dsh_a2a/user/sessions', h.tokens.tokRep, {
+      machine: h.machine, home: h.home,
+      sessions: [{ id: 'claude-code:old-1', harness: 'claude-code', name: 'Old', state: 'idle', say: true }],
+    })).toMatchObject({ status: 200 })
+    const listCan = async () => Object.fromEntries(((await h.call('GET', '/__dsh_a2a/user/sessions', h.tokens.tokVoice)).json.sessions as Array<Record<string, unknown>>).map(r => [r.id, r.can]))
+    expect((await listCan())['claude-code:old-1']).not.toContain('rename')
+    const rn = (over: Record<string, unknown> = {}, tok = h.tokens.tokVoice) => h.call('POST', path, tok, {
+      id: 'claude-code:old-1', name: 'New pier', speaker: OWNER_SPEAKER, request_id: 'rn-0', browser: BROWSER, ...over,
+    })
+    expect(await rn()).toMatchObject({ status: 409, json: { ok: false, code: 'older' } })
+
+    // 2. New reporter (`renames: true`): eligible rows get `rename` in `can`; held/muted/dialog/exited/pi-offline do not
+    expect(await h.call('POST', '/__dsh_a2a/user/sessions', h.tokens.tokRep, {
+      machine: h.machine, home: h.home, renames: true,
+      sessions: [
+        { id: 'claude-code:win-1', harness: 'claude-code', name: 'Win', state: 'idle', say: true, rename: true },
+        { id: 'claude-code:muted-1', harness: 'claude-code', name: 'Muted', state: 'idle', mute: 'off' },
+        { id: 'claude-code:dlg-1', harness: 'claude-code', name: 'Dlg', state: 'stopped', why: 'dialog', say: true },
+        { id: 'antigravity:held-1', harness: 'antigravity', name: 'Held', state: 'idle', say: true, folder: '/tmp/w', asksFirst: true, rename: true },
+        { id: codexId, harness: 'codex', name: 'Codex', state: 'idle', rename: true },
+        { id: piId, harness: 'pi-web', name: 'Pi', state: 'idle' },
+      ],
+    })).toMatchObject({ status: 200 })
+    const cans = await listCan()
+    expect(cans['claude-code:win-1']).toContain('rename')
+    expect(cans[codexId]).toContain('rename')
+    for (const no of ['claude-code:muted-1', 'claude-code:dlg-1', 'antigravity:held-1', piId]) expect(cans[no], no).not.toContain('rename')
+
+    // Refusals before reaching machine: auth, deputy, browser, request_id, name, unknown, muted, dialog, held, pi-offline
+    expect(await rn({ id: 'claude-code:win-1' }, h.tokens.tokPrompt)).toMatchObject({ status: 403, json: { code: 'owner-voice-required' } })
+    expect(await rn({ id: 'claude-code:win-1', speaker: DEPUTY_SPEAKER }, h.tokens.tokBoth)).toMatchObject({ status: 403, json: { code: 'owner-voice-required' } })
+    expect(await rn({ id: 'claude-code:win-1', browser: undefined })).toMatchObject({ status: 400, json: { code: 'browser' } })
+    expect(await rn({ id: 'claude-code:win-1', request_id: undefined })).toMatchObject({ status: 400, json: { code: 'request-id' } })
+    expect(await rn({ id: 'claude-code:win-1', name: '   \r\n\u202e' })).toMatchObject({ status: 400, json: { code: 'name' } })
+    expect(await rn({ id: 'claude-code:win-1', name: 'x'.repeat(101) })).toMatchObject({ status: 400, json: { code: 'name' } })
+    expect(await rn({ id: 'claude-code:missing' })).toMatchObject({ status: 404, json: { code: 'unknown-session' } })
+    expect(await rn({ id: 'claude-code:muted-1' })).toMatchObject({ status: 409, json: { code: 'window', why: 'off' } })
+    expect(await rn({ id: 'claude-code:dlg-1' })).toMatchObject({ status: 409, json: { code: 'window', why: 'dialog' } })
+    expect(await rn({ id: 'antigravity:held-1' })).toMatchObject({ status: 409, json: { code: 'window', why: 'window' } })
+    expect(await rn({ id: piId })).toMatchObject({ status: 409, json: { code: 'window', why: 'closed' } })
+    expect(seen).toEqual([])
+
+    // 3. Success (`shows: 'now'` & Codex `shows: 'reopen'`), replay, conflict on different name, and privacy (zero name text in audit)
+    const SECRET_NAME = 'SecretDock_8842'
+    h.setResponder(async ask => { seen.push(ask); const d = ask.does as { name: string; session: string }; return { did: { ok: true, name: d.name, shows: d.session.startsWith('codex:') ? 'reopen' : 'now' } } })
+    expect(await rn({ id: 'claude-code:win-1', name: `  ${SECRET_NAME}\n  `, request_id: 'rn-win' })).toEqual({ status: 200, json: { ok: true, id: 'claude-code:win-1', name: SECRET_NAME, shows: 'now', request_id: 'rn-win' } })
+    expect(await rn({ id: 'claude-code:win-1', name: SECRET_NAME, request_id: 'rn-win' })).toEqual({ status: 200, json: { ok: true, id: 'claude-code:win-1', name: SECRET_NAME, shows: 'now', request_id: 'rn-win', replayed: true } })
+    expect(await rn({ id: 'claude-code:win-1', name: 'Different dock', request_id: 'rn-win' })).toMatchObject({ status: 409, json: { code: 'request-id-conflict' } })
+    expect(await rn({ id: codexId, name: 'Codex dock', request_id: 'rn-codex' })).toEqual({ status: 200, json: { ok: true, id: codexId, name: 'Codex dock', shows: 'reopen', request_id: 'rn-codex' } })
+    expect(seen).toHaveLength(2)
+    expect(readFileSync(h.auditPath, 'utf8')).not.toContain(SECRET_NAME)
+    expect(readFileSync(h.auditPath, 'utf8')).not.toContain('Codex dock')
+
+    // 4. `503 rename-unconfirmed` keeps the request_id so retries do not re-type
+    seen.length = 0
+    h.setResponder(async ask => { seen.push(ask); return { did: { ok: false, code: 'rename-unconfirmed' } } })
+    const unconf = await rn({ id: 'claude-code:win-1', name: 'Wait dock', request_id: 'rn-unconf' })
+    expect(unconf).toMatchObject({ status: 503, json: { ok: false, code: 'rename-unconfirmed' } })
+    h.setResponder(async ask => { seen.push(ask); return { did: { ok: true, name: 'Wait dock', shows: 'now' } } })
+    expect(await rn({ id: 'claude-code:win-1', name: 'Wait dock', request_id: 'rn-unconf' })).toEqual({ status: 503, json: { ...unconf.json, replayed: true } })
+    expect(seen).toHaveLength(1)
+
+    // 5. Machine silent (504) & duplicate reporter (409 ambiguous-session)
+    const attic = (sessions: object[]) => h.call('POST', '/__dsh_a2a/user/sessions', h.tokens.tokRep, { machine: { id: 'ddeeff001122', name: 'Attic' }, home: '998877665544', renames: true, sessions })
+    await attic([{ id: 'claude-code:far-1', harness: 'claude-code', name: 'Far', state: 'idle', say: true, rename: true }])
+    expect(await rn({ id: 'claude-code:far-1', name: 'Far new', request_id: 'rn-far' })).toMatchObject({ status: 504, json: { code: 'machine-silent', error: 'Attic did not answer in time' } })
+    await attic([{ id: 'claude-code:win-1', harness: 'claude-code', name: 'Win', state: 'idle', say: true, rename: true }])
+    expect(await rn({ id: 'claude-code:win-1', name: 'Dup new', request_id: 'rn-dup' })).toMatchObject({ status: 409, json: { code: 'ambiguous-session' } })
   })
 })

@@ -75,6 +75,8 @@ export interface ReportedSession {
   readonly ways?: TurnWays
   /** Its machine gives files of it to the owner (`a2a-net user report --files`). */
   readonly files?: true
+  /** Its machine can rename this session from here (`POST /__dsh_a2a/user/session/rename`). */
+  readonly rename?: true
   /** Present when this session is opened and managed by `a2a-net user report --open` (`HeldRow`). */
   readonly folder?: string
   readonly asksFirst?: boolean
@@ -88,6 +90,8 @@ export interface SessionElsewhere extends ReportedSession {
   readonly machine: Machine & { readonly seenAt: number }
   readonly reporter: string
   readonly images?: true
+  /** True when the reporting machine's client supports the session rename protocol. */
+  readonly renames?: true
   /** More than one report carries this session id: nobody knows on which machine it is. Its pages, prompts and files are refused. */
   readonly ambiguous?: true
 }
@@ -126,6 +130,8 @@ export interface MachineReport {
   readonly closed?: readonly ClosedSession[]
   /** True when the reporting machine's client supports receiving images alongside owner prompts. */
   readonly images?: true
+  /** True when the reporting machine's client supports renaming sessions. */
+  readonly renames?: true
 }
 
 const indexedChat = (harness: string): boolean => harness === 'codex' || harness === 'pi-web'
@@ -172,7 +178,7 @@ function readSession(value: unknown): ReportedSession | string {
     ...(waiting.length > 0 ? { waiting: waiting.map(m => ({ what: m.what as string, ...(m.by !== undefined ? { by: m.by as string } : {}), since: m.since as number, ...(m.seq !== undefined ? { seq: m.seq as number } : {}), ...(m.key !== undefined ? { key: m.key as string, ...asked(m.questions) } : {}) })) } : {}),
     ...(s.said !== undefined ? { said: { text: said.text as string, at: said.at as number } } : {}), ...(s.mtimeMs !== undefined ? { mtimeMs: s.mtimeMs as number } : {}),
     ...(native ? { say: true, delivery: 'native' as const } : indexed || s.delivery !== undefined ? {} : s.say === true ? { say: true } : typeof s.mute === 'string' && WORD.test(s.mute) ? { mute: s.mute } : {}),
-    ...(ways.length > 0 ? { ways: Object.fromEntries(ways) } : {}), ...(s.files === true ? { files: true } : {}), ...(held !== undefined ? held : {}),
+    ...(ways.length > 0 ? { ways: Object.fromEntries(ways) } : {}), ...(s.files === true ? { files: true } : {}), ...(s.rename === true && held === undefined && (indexed || (s.mute === undefined && s.why !== 'exited' && s.why !== 'dialog')) ? { rename: true as const } : {}), ...(held !== undefined ? held : {}),
   }
 }
 
@@ -182,7 +188,7 @@ function readSession(value: unknown): ReportedSession | string {
  * @returns the report and the first few that were left out, or the name of the field without which there is no report.
  */
 export function readMachineReport(body: unknown): { readonly report: MachineReport; readonly left: ReadonlyArray<{ readonly at: number; readonly field: string }> } | string {
-  const { machine, home, sessions, opens: rawOpens, folders: rawFolders, closed: rawClosed, images: rawImages } = object(body), { id } = object(machine), name = line(object(machine).name)
+  const { machine, home, sessions, opens: rawOpens, folders: rawFolders, closed: rawClosed, images: rawImages, renames: rawRenames } = object(body), { id } = object(machine), name = line(object(machine).name)
   if (typeof id !== 'string' || !KEY.test(id)) return 'machine.id'
   if (!text(name, 100)) return 'machine.name'
   if (typeof home !== 'string' || !KEY.test(home)) return 'home'
@@ -208,6 +214,7 @@ export function readMachineReport(body: unknown): { readonly report: MachineRepo
       ...(folders !== undefined && folders.length > 0 ? { folders } : {}),
       ...(closed !== undefined ? { closed } : {}),
       ...(rawImages === true ? { images: true as const } : {}),
+      ...(rawRenames === true ? { renames: true as const } : {}),
     },
     left,
   }
@@ -262,8 +269,8 @@ export class MachineReports {
   /** Every reported session with its machine and who told of it; those nobody has told of for too long are `lost`. */
   sessions(): readonly SessionElsewhere[] {
     const now = this.now()
-    const rows: SessionElsewhere[] = [...this.last].filter(([, row]) => now - row.seenAt <= MACHINE_FORGOTTEN_MS).flatMap(([reporter, { machine, seenAt, sessions, images }]) => sessions.map(({ why, since, activeAt, failed, asks, queued, ...session }) => ({
-      ...session, ...(now - seenAt > MACHINE_LOST_MS ? { state: 'lost' } : { ...(why === undefined ? {} : { why }), ...(since === undefined ? {} : { since }), ...(activeAt === undefined ? {} : { activeAt }), ...(failed === undefined ? {} : { failed }), ...(asks === undefined ? {} : { asks }), ...(queued === undefined ? {} : { queued }) }), machine: { ...machine, seenAt }, reporter, ...(images === true ? { images: true as const } : {}),
+    const rows: SessionElsewhere[] = [...this.last].filter(([, row]) => now - row.seenAt <= MACHINE_FORGOTTEN_MS).flatMap(([reporter, { machine, seenAt, sessions, images, renames }]) => sessions.map(({ why, since, activeAt, failed, asks, queued, ...session }) => ({
+      ...session, ...(now - seenAt > MACHINE_LOST_MS ? { state: 'lost' } : { ...(why === undefined ? {} : { why }), ...(since === undefined ? {} : { since }), ...(activeAt === undefined ? {} : { activeAt }), ...(failed === undefined ? {} : { failed }), ...(asks === undefined ? {} : { asks }), ...(queued === undefined ? {} : { queued }) }), machine: { ...machine, seenAt }, reporter, ...(images === true ? { images: true as const } : {}), ...(renames === true ? { renames: true as const } : {}),
     })))
     const seen = new Set<string>(), repeated = new Set<string>()
     for (const { id } of rows) { if (seen.has(id)) repeated.add(id); seen.add(id) }

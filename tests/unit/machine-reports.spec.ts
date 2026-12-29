@@ -60,6 +60,18 @@ describe('a report', () => {
     const told = (ways: unknown): unknown => taken(session({ ways })).report.sessions[0]!.ways, ways = { steer: true, queue: true, stop: 'no-server' }
     expect(told({ ...ways, more: true })).toEqual(ways); expect(told({ ...ways, steer: 1, stop: 'No server' })).toEqual({ queue: true }); for (const bad of [undefined, null, 'x', [], {}, { steer: false }]) expect(told(bad), JSON.stringify(bad)).toBeUndefined()
   })
+
+  it('keeps rename on eligible sessions and strips it on held, exited, dialog, or muted window rows', () => {
+    expect(taken(session({ say: true, rename: true })).report.sessions[0]!.rename).toBe(true)
+    expect(taken({ id: 'codex:019b0000-0000-7000-8000-000000000001', harness: 'codex', name: 'c', state: 'idle', rename: true }).report.sessions[0]!.rename).toBe(true)
+    for (const ineligible of [
+      session({ say: true, rename: true, folder: '/w', asksFirst: true }),
+      session({ rename: true, mute: 'off' }),
+      session({ rename: true, state: 'stopped', why: 'exited' }),
+      session({ rename: true, state: 'stopped', why: 'dialog' }),
+    ]) expect(taken(ineligible).report.sessions[0]!.rename).toBeUndefined()
+    expect(readMachineReport(body([], { renames: true }))).toMatchObject({ report: { renames: true } })
+  })
 })
 
 describe('what the owner can do from here with the turn of a session elsewhere', () => {

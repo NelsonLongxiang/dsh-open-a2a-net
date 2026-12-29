@@ -6,6 +6,8 @@ import { posix, win32 } from 'node:path'
 import { AcpRefusal, type AcpSession, type AcpSessions } from './acp-sessions.ts'
 import { REPORTED_ID_SHAPE } from './machine-reports.ts'
 import type { Answered } from './owner-asks.ts'
+import { readSpeaker, type Speaker } from './superagent/host/owner-delegate-scope.ts'
+import { cleanSessionName } from './session-name.ts'
 
 /**
  * What can be asked of a session that A2A-NET opened itself (`open`, `stop`, `answer` with an `option`), and of one in a window or of another program there
@@ -16,12 +18,15 @@ export type HarnessDoes =
   | { readonly do: 'stop'; readonly session: string }
   | { readonly do: 'answer'; readonly session: string; readonly key: string; readonly option: string; readonly answers?: undefined }
   | { readonly do: 'answer'; readonly session: string; readonly key: string; readonly answers: readonly Answered[] }
+  | { readonly do: 'rename'; readonly session: string; readonly name: string; readonly speaker: Speaker }
 
 export type HarnessDid =
   | { readonly ok: false; readonly code: string; readonly confirm?: string; readonly why?: string }
   | { readonly ok: true
       readonly id?: string
       readonly folder?: string
+      /** The name stored by the target program, and whether open windows show it immediately or only after reopening. */
+      readonly name?: string; readonly shows?: 'now' | 'reopen'
       /** Whether its turn was seen to end. It had none when this is false: with `why: 'helpers'` it only waits for what it began beside the talk. */
       readonly stopped?: boolean; readonly why?: 'helpers'
       /** What became of the command that ran, when one did; and whether words that waited were taken up at once. */
@@ -81,6 +86,7 @@ export class SessionsDoer {
     private readonly sessions: AcpSessions | undefined, private readonly log: { warn(format: string, ...args: unknown[]): void },
     private readonly asked?: (session: string, key: string, answers: readonly Answered[]) => Promise<HarnessDid>,
     private readonly stops?: (session: string, request?: string) => Promise<HarnessDid>,
+    private readonly renames?: (session: string, name: string, speaker: Speaker, request?: string) => Promise<HarnessDid>,
   ) {}
 
   do(what: HarnessDoes, request?: string): Promise<HarnessDid> {
@@ -104,7 +110,7 @@ export class SessionsDoer {
       // Failed outcomes are not permanently cached so the caller can retry once the underlying condition clears. A stop that was asked for, without its end being seen,
       // is no such failure: asked for twice it might end the turn after.
       const dropIfFailed = (did?: HarnessDid) => {
-        if (did?.ok !== true && did?.code !== 'stop-unconfirmed' && this.seen.get(request)?.promise === pending) this.seen.delete(request)
+        if (did?.ok !== true && did?.code !== 'stop-unconfirmed' && did?.code !== 'rename-unconfirmed' && this.seen.get(request)?.promise === pending) this.seen.delete(request)
       }
       pending.then(dropIfFailed, () => dropIfFailed(undefined))
     }
@@ -123,6 +129,7 @@ export class SessionsDoer {
     const { sessions } = this
     try {
       if (what.do === 'answer' && what.answers !== undefined) return this.asked?.(what.session, what.key, what.answers).catch(fail) ?? Promise.resolve({ ok: false, code: 'gone' })
+      if (what.do === 'rename') return this.renames?.(what.session, what.name, what.speaker, request).catch(fail) ?? Promise.resolve({ ok: false, code: 'older' })
       if (what.do === 'stop' && this.stops !== undefined && sessions?.list().some(({ id }) => id === what.session) !== true) return this.stops(what.session, request).catch(fail)
       if (sessions === undefined) return Promise.resolve({ ok: false, code: 'unknown-session' })
       switch (what.do) {
@@ -176,6 +183,12 @@ export function readDoes(value: unknown): HarnessDoes | undefined {
     case 'stop':
       if (typeof value.session !== 'string' || !REPORTED_ID_SHAPE.test(value.session)) return undefined
       return { do: 'stop', session: value.session }
+    case 'rename': {
+      if (typeof value.session !== 'string' || !REPORTED_ID_SHAPE.test(value.session)) return undefined
+      const name = cleanSessionName(value.name), speaker = readSpeaker(value.speaker)
+      if (name === undefined || speaker?.kind !== 'owner' || speaker.via !== undefined) return undefined
+      return { do: 'rename', session: value.session, name, speaker }
+    }
     case 'answer': {
       if (typeof value.session !== 'string' || !REPORTED_ID_SHAPE.test(value.session) || !isShort(value.key)) return undefined
       const { session, key } = value
@@ -208,6 +221,11 @@ export function readDid(what: HarnessDoes, value: unknown): HarnessDid | undefin
       return { ok: true, stopped: true, ...(value.command === 'ended' || value.command === 'goes-on' ? { command: value.command } : {}), ...(value.resumed === true ? { resumed: true as const } : {}) }
     case 'answer':
       return typeof value.taken === 'boolean' ? { ok: true, taken: value.taken, ...(!value.taken && (value.until === 'step' || value.until === 'turn') ? { until: value.until } : {}) } : undefined
+    case 'rename': {
+      const name = cleanSessionName(value.name)
+      if (name === undefined || (value.shows !== 'now' && value.shows !== 'reopen')) return undefined
+      return { ok: true, name, shows: value.shows }
+    }
   }
 }
 

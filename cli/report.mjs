@@ -51,6 +51,18 @@ export function claudeCodeState(home, sessionId) {
     .sort((a, b) => (b.statusUpdatedAt ?? 0) - (a.statusUpdatedAt ?? 0))[0]
 }
 
+/** The user-pinned title Claude Code wrote for this process and session, or undefined. */
+export function claudeCodeTitle(home, pid, sessionId) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return undefined
+  const dir = join(home, '.claude', 'sessions')
+  const match = file => file?.pid === pid && file?.sessionId === sessionId && file?.nameSource === 'user' && typeof file?.name === 'string' ? file.name : undefined
+  const direct = match(read(join(dir, `${String(pid)}.json`)))
+  if (direct !== undefined) return direct
+  if (!existsSync(dir)) return undefined
+  for (const name of readdirSync(dir)) if (name.endsWith('.json')) { const found = match(read(join(dir, name))); if (found !== undefined) return found }
+  return undefined
+}
+
 /** The log of a session. It lies in the folder of the project the session was started in. */
 export function claudeCodeLog(home, sessionId) {
   const projects = join(home, '.claude', 'projects')
@@ -182,11 +194,19 @@ const TRIES_AGAIN_MS = 2 * 60_000
 const lsof = (...args) => { const { error, stdout } = spawnSync('lsof', args, { encoding: 'utf8' }); if (error !== undefined) throw error; return stdout.split('\n') }
 /** The folder a process runs in. */
 const cwdOf = pid => lsof('-a', '-d', 'cwd', '-p', pid, '-F', 'n').find(line => line.startsWith('n'))?.slice(1)
+/** The title stored in Antigravity's annotation file (`title: "…"`), or undefined when absent. */
+export function antigravityTitle(home, id) {
+  const path = antigravity(home, 'annotations', `${id}.pbtxt`)
+  if (!existsSync(path)) return undefined
+  try {
+    const title = /^title:\s*("(?:[^"\\]|\\.)*")/m.exec(readFileSync(path, 'utf8'))?.[1]
+    const name = title === undefined ? undefined : (json(title) ?? title.slice(1, -1)).replace(/\s+/g, ' ').trim()
+    return name || undefined
+  } catch { return undefined }
+}
 /** The title is in a file of its own, as `title: "…"`. Without one the folder the program runs in stands for it. */
 function antigravityName(home, id, pid) {
-  const path = antigravity(home, 'annotations', `${id}.pbtxt`), title = existsSync(path) ? /^title:\s*("(?:[^"\\]|\\.)*")/m.exec(readFileSync(path, 'utf8'))?.[1] : undefined
-  const name = title === undefined ? undefined : (json(title) ?? title.slice(1, -1)).replace(/\s+/g, ' ').trim()
-  return name || basename(cwdOf(pid) ?? id)
+  return antigravityTitle(home, id) || basename(cwdOf(pid) ?? id)
 }
 /** How long the log of a conversation was when its window showed that a turn was over of which the log tells nothing: one stopped before anything was answered. */
 const overAt = new Map()

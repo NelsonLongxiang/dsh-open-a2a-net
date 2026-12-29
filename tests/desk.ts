@@ -43,6 +43,8 @@ export interface Desk {
   stands?: string
   /** What Escape does to the turn at hand: ends it with the command that ran in it, or in the middle of its words, or before anything was answered (`turn`), when nothing of it stands in the log; `lost`: no key does anything to it. */
   stops: 'command' | 'words' | 'turn' | 'lost'
+  /** What `/rename <name>` does in this fake window: writes the new name to disk (`ok`), or leaves disk unchanged (`lost`). */
+  renames?: 'ok' | 'lost'
   /** Words that wait there: its program takes them up as the next turn once this one is stopped. */
   next?: string
   /** Its window does not name the key that hands over what waits. */
@@ -124,7 +126,7 @@ else {
 const write = (path: string, what: object): void => { writeFileSync(`${path}.${process.pid}`, JSON.stringify(what)); renameSync(`${path}.${process.pid}`, path) }
 /** What every one of them begins with. */
 const SHARED = (folder: string): string => `#!${process.execPath}
-const { appendFileSync, readFileSync, renameSync, writeFileSync } = require('node:fs'), { join } = require('node:path')
+const { appendFileSync, mkdirSync, readFileSync, renameSync, writeFileSync } = require('node:fs'), { dirname, join } = require('node:path')
 const folder = ${JSON.stringify(folder)}, bin = join(folder, 'bin'), args = process.argv.slice(2), d = JSON.parse(readFileSync(join(folder, 'desk.json'), 'utf8'))
 const put = (file, row) => { appendFileSync(join(folder, file), JSON.stringify(row) + '\\n') }
 const write = (path, what) => { writeFileSync(path + '.' + process.pid, JSON.stringify(what)); renameSync(path + '.' + process.pid, path) }
@@ -147,6 +149,13 @@ function typed(text, tty) {
   if (words === '\\u001bm') {
     if (!waited || d.stops === 'lost') return
     if (d.done) { d.next = ''; log({ type: 'USER_INPUT', step_index: 9, content: waited }); shows(taken()) } else shows(d.screen.replace(${JSON.stringify(SENDS)}, '\\n' + ${JSON.stringify(SENDING)}))
+    return
+  }
+  if (words.startsWith('/rename ')) {
+    if (d.renames === 'lost') return
+    const nextName = words.slice('/rename '.length).trim()
+    if (claude) write(d.file, { ...JSON.parse(readFileSync(d.file, 'utf8')), name: nextName, nameSource: 'user', statusUpdatedAt: Date.now() })
+    else { mkdirSync(dirname(d.pbtxt), { recursive: true }); writeFileSync(d.pbtxt, 'title: ' + JSON.stringify(nextName) + '\\n') }
     return
   }
   const heard = words || d.stands
@@ -184,7 +193,7 @@ export function deskWith(first: Partial<Desk> = {}) {
     if (harness === 'claude-code') write(file, { pid: process.pid, sessionId: own, name: 'one', cwd: '/work', status: 'idle', statusUpdatedAt: 1, ...(first.by === 'console' ? { kind: 'interactive', entrypoint: 'cli', procStart: BEGAN } : {}), ...more })
     else writeFileSync(agy('presence', 'one.lock'), '')
   }
-  let desk: Desk & { log: string; file: string } = { by: 'Terminal', harness, tty: 'ttys901', pid: process.pid, front: process.pid, screen: SCREENS[harness](), allowed: true, press: '', takes: 'works', stops: 'command', breaks: false, ...first, log, file }
+  let desk: Desk & { log: string; file: string; pbtxt: string } = { by: 'Terminal', harness, tty: 'ttys901', pid: process.pid, front: process.pid, screen: SCREENS[harness](), allowed: true, press: '', takes: 'works', stops: 'command', breaks: false, ...first, log, file, pbtxt: agy('annotations', `${own}.pbtxt`) }
   const set = (more: Partial<Desk>): void => { desk = { ...desk, ...more }; write(join(folder, 'desk.json'), desk) }
   writeFileSync(log, ''); session(); set({})
   return {

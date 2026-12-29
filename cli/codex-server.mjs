@@ -87,3 +87,50 @@ export function askCodex(file, env, method, params, ms = 8_000) {
     child.stdin.write(`GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${randomBytes(16).toString('base64')}\r\nSec-WebSocket-Version: 13\r\n\r\n`)
   })
 }
+
+/**
+ * Run one JSON-RPC method against a short-lived `codex app-server` over its own stdin/stdout (one JSON line each), then close it.
+ * Raw error text from Codex never leaves this function.
+ * @returns `{ result }`, `{ refused: true }`, `{ sent: true }`, or undefined when the server could not start.
+ */
+export function askCodexStdio(file, env, method, params, ms = 10_000) {
+  return new Promise(resolve => {
+    let over = false, sent = false, text = ''
+    const child = spawn(file, ['app-server'], { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true, env })
+    const end = answer => {
+      if (over) return
+      over = true
+      clearTimeout(limit)
+      try { child.stdin.end() } catch { /* closing */ }
+      const killer = setTimeout(() => { try { child.kill('SIGKILL') } catch { /* gone */ } }, 1_500)
+      killer.unref?.()
+      child.once('exit', () => { clearTimeout(killer) })
+      resolve(answer ?? (sent ? { sent: true } : undefined))
+    }
+    const limit = setTimeout(() => { end() }, ms)
+    const write = message => { child.stdin.write(`${JSON.stringify(message)}\n`) }
+    child.on('error', () => { end() }).on('close', () => { end() })
+    child.stdin.on('error', () => { end() })
+    child.stdout.on('data', chunk => {
+      if (over) return
+      text += chunk.toString('utf8')
+      if (text.length > MESSAGE_MOST) { end(); return }
+      for (let nl; (nl = text.indexOf('\n')) >= 0; text = text.slice(nl + 1)) {
+        const line = text.slice(0, nl).trim()
+        if (line === '') continue
+        let message
+        try { message = JSON.parse(line) } catch { end(); return }
+        if (message.id === 1) {
+          if (message.error !== undefined) { end({ refused: true }); return }
+          write({ method: 'initialized' })
+          sent = true
+          write({ id: 2, method, params })
+        } else if (message.id === 2) {
+          end(message.error === undefined ? { result: message.result } : { refused: true })
+          return
+        }
+      }
+    })
+    write({ id: 1, method: 'initialize', params: { clientInfo: { name: 'a2a-net', title: 'A2A-NET', version: '1' }, capabilities: { experimentalApi: true } } })
+  })
+}
