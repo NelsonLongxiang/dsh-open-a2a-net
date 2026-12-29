@@ -681,7 +681,7 @@ const box = (name, letters, opens = false, codex = false) => ran('osascript', ['
 function run([name, letters, opens, codex]) {
   const me = Application.currentApplication(); me.includeStandardAdditions = true; me.activate()
   const lead = codex === '1'
-    ? '浏览器「' + name + '」请求以你的身份向这台 Mac 的 Codex 会话发送消息。仅限 Codex，消息会进入会话队列。'
+    ? '浏览器「' + name + '」请求以你的身份向这台 Mac 的 Codex 会话发送消息。仅限 Codex（连着后台服务时可插话与停轮，否则进入会话队列）。'
     : opens === '1'
       ? '「' + name + '」要往这台电脑的会话里送话、答里面的选择题，会当成你本人打的字；也能在这台电脑上开新会话、替你答应会话要做的事。'
       : '「' + name + '」要往这台电脑的会话窗口里送话、答里面的选择题，会当成你本人打的字。'

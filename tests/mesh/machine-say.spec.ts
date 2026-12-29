@@ -246,6 +246,22 @@ describe('the program itself', () => {
     expect((await b.call('GET', `user/session?id=${one}&format=events&limit=10`)).events.filter((event: { type: string }) => event.type === 'user/message').map((event: { data: { content: Array<{ text: string }> } }) => event.data.content[0]!.text)).toEqual(['plan the trip', 'by the north', 'and then home'])
   }, 60_000)
 
+  it.skipIf(process.platform !== 'darwin')('steers and stops Codex on macOS over its shared server, and reports no-server when disconnected', async () => {
+    const one = `codex:${THREAD}`, desk = deskWith(), codex = codexAt(desk.home, { name: 'codex' })
+    codex.shares(); codex.starts(); codex.user('plan on mac'); codex.runs('call_1')
+    const { b, printed } = await runsAt({ ...desk, env: { A2A_CODEX_BIN: codex.program } }, '--sources', 'codex', '--send-to', 'codex', '--interval', '60')
+    const stopTok = b.token('session.stop' as never)
+    await vi.waitFor(async () => { expect((await b.of(one))?.can, printed()).toEqual(['read', 'say', 'rename', 'goal', 'steer', 'queue', 'stop']) }, { timeout: 15_000, interval: 100 })
+    expect(await b.of(one)).not.toHaveProperty('cannot')
+    expect(await b.say({ id: one, text: 'steer on mac', request_id: 'mac-1' })).toEqual({ status: 200, ok: true, id: one, delivered: 'steered', request_id: 'mac-1' })
+    expect(await b.say({ id: one, text: 'steer on mac', request_id: 'mac-1' })).toMatchObject({ status: 200, ok: true, id: one, delivered: 'steered', replayed: true })
+    expect(await b.say({ id: one, text: 'queue on mac', mode: 'queue', request_id: 'mac-2' })).toMatchObject({ status: 200, delivered: 'queued', until: 'turn' })
+    expect(await b.call('POST', 'user/session/stop', { id: one, request_id: 'mac-s-1' }, stopTok)).toEqual({ status: 200, ok: true, id: one, stopped: true, command: 'goes-on', resumed: true, request_id: 'mac-s-1' })
+    expect(await b.call('POST', 'user/session/stop', { id: one, request_id: 'mac-s-1' }, stopTok)).toMatchObject({ status: 200, ok: true, id: one, stopped: true, replayed: true })
+    await vi.waitFor(() => { expect(codex.waits()).toEqual([]) }, { timeout: 5_000, interval: 50 })
+    expect((await b.call('GET', `user/session?id=${one}&format=events&limit=10`)).events.filter((event: { type: string }) => event.type === 'user/message').map((event: { data: { content: Array<{ text: string }> } }) => event.data.content[0]!.text)).toEqual(['plan on mac', 'steer on mac', 'queue on mac'])
+  }, 60_000)
+
   it('goes on without the questions where it cannot keep a folder for them', async () => {
     const desk = deskWith(); mkdirSync(join(desk.home, '.a2a'), { recursive: true }); writeFileSync(join(desk.home, '.a2a', 'asking'), ''); const { b, row, printed } = await runsAt(desk, '--say'); await row('say')
     expect(printed()).toContain('can only be answered in its windows: '); expect(await b.say({ id: 'claude-code:one' })).toMatchObject({ status: 200, delivered: 'steered' })

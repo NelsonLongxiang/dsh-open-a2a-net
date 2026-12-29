@@ -115,7 +115,7 @@ describe('Codex', () => {
   const HAS = { 'thread/loaded/list': { result: { data: [ID] } } }, said = (text: string): object => ({ type: 'item_completed', turn_id: 't-1', item: { type: 'UserMessage', content: [{ type: 'text', text }] } })
   const queued = (): string[][] => helper.runLocal.mock.calls.map(call => call[1] as string[]).filter(args => args[1] !== '--help')
 
-  it.skipIf(!process.getuid)('on macOS uses the same queue and receipt, only while signed in and without turn control', async () => {
+  it.skipIf(!process.getuid)('on macOS shares the same server controls as Windows when signed in, and falls back to no-server + queue when disconnected', async () => {
     on('darwin')
     const home = dir(), bin = file(join(home, 'codex')), path = file(join(home, '.codex', 'sessions', 'one.jsonl'), row('event_msg', { type: 'task_started', turn_id: 't-1' }))
     chmodSync(bin, 0o755)
@@ -135,21 +135,50 @@ describe('Codex', () => {
       sent.push(args)
       return `Queued message ${OTHER} for thread ${ID}.`
     })
+    // Signed out -> read-only, never probes shared server
     expect(await way()).toBeUndefined()
+    expect(shared.askCodex).not.toHaveBeenCalled()
+
+    // Signed in, no shared server (e.g. --no-daemon or older CLI) -> no-server, queue still works
     signedIn = true
-    const send = (await way())!
-    expect(send.ways).toEqual({ queue: true, steer: 'no-entry', stop: 'no-entry' })
-    expect(send.stop).toBeUndefined()
-    expect(await send('go on', 'steer')).toEqual({ delivered: 'queued', until: 'turn' })
-    expect(sent).toEqual([['queue', '--thread', ID, '--message=go on', '--resume']])
-    state = 'idle'
-    hurry()
-    expect(await send('again')).toEqual({ delivered: 'queued' })
+    shared.askCodex.mockResolvedValue(undefined)
+    const noSrv = (await way())!
+    expect(noSrv.ways).toEqual({ queue: true, steer: 'no-server', stop: 'no-server' })
+    expect(await noSrv('wait after turn', 'steer')).toEqual({ delivered: 'queued', until: 'turn' })
+    expect(sent).toEqual([['queue', '--thread', ID, '--message=wait after turn', '--resume']])
+    expect(await noSrv.stop!()).toEqual({ ok: false, code: 'no-stop', why: 'no-server' })
+
+    // Signed in, joined to shared server -> steer + stop + queue work just like Windows
+    const reader2 = { reportedPath: () => path, log: () => path, sessions: () => [{ state }] }
+    const at = serves({
+      ...HAS,
+      'turn/steer': () => { at.tells('event_msg', said('mid-turn')); return { result: { turnId: 't-1' } } },
+      'turn/interrupt': () => { at.tells('event_msg', { type: 'turn_aborted', turn_id: 't-1', reason: 'interrupted' }); return { result: {} } },
+      'thread/queue/start': { result: {} },
+    })
+    at.record(path)
+    const send = (await wayInto('codex', { state }, { home, reader: reader2 }))!
+    expect(send.ways).toEqual({ queue: true, steer: true, stop: true })
+    expect(await send('mid-turn', 'steer')).toEqual({ delivered: 'steered' })
+
+    // Sign out before stop -> stopCodex checks codexReady and refuses as closed without calling turn/interrupt
     signedIn = false
+    shared.askCodex.mockClear()
+    expect(await send.stop!()).toEqual({ ok: false, code: 'window', why: 'closed' })
+    expect(shared.askCodex).not.toHaveBeenCalled()
     expect(await send('stale')).toMatchObject({ why: 'closed', untouched: true })
     expect(await way()).toBeUndefined()
-    expect(sent).toHaveLength(2)
+
+    // Sign back in -> stopCodex succeeds and resumes queued messages
+    signedIn = true
+    expect(await send.stop!()).toEqual({ ok: true, stopped: true, resumed: true })
+
+    // Untrusted binary before stop -> stopCodex checks codexBinary and refuses as closed
+    chmodSync(bin, 0o775)
+    shared.askCodex.mockClear()
+    expect(await send.stop!()).toEqual({ ok: false, code: 'window', why: 'closed' })
     expect(shared.askCodex).not.toHaveBeenCalled()
+    chmodSync(bin, 0o755)
   })
 
   it.skipIf(!process.getuid)('on macOS requires a trusted executable even after its queue help has been checked', async () => {

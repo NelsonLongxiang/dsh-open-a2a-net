@@ -57,7 +57,7 @@ process.stdin.on('data', piece => {
   }
 })`
 
-export function codexAt(home: string, { legacy = false, cwd = '/demo' } = {}) {
+export function codexAt(home: string, { legacy = false, cwd = '/demo', name = 'codex.exe' } = {}) {
   const root = join(home, '.codex'), folder = join(root, 'sessions', '2026', '01', '05'), path = join(folder, `rollout-2026-01-05T08-00-00-${THREAD}.jsonl`), line = join(root, 'line')
   let writes = path
   let at = Date.parse('2026-01-05T08:00:00Z')
@@ -73,9 +73,10 @@ export function codexAt(home: string, { legacy = false, cwd = '/demo' } = {}) {
   writeFileSync(join(root, 'session_index.jsonl'), `${JSON.stringify({ id: THREAD, thread_name: 'Harbours' })}\n`)
   writeFileSync(path, row('session_meta', { id: THREAD, cwd, source: 'vscode', thread_source: 'user', history_mode: legacy ? 'legacy' : 'paginated' }))
   // Its program: the words come as one argument, and a receipt goes back.
-  const program = join(home, 'codex.exe'), server = join(home, 'codex-server.mjs')
+  const program = join(home, name), server = join(home, 'codex-server.mjs')
   writeFileSync(server, SERVER)
   writeFileSync(program, `#!/bin/sh
+if [ "$1" = login ]; then exit 0; fi
 if [ "$1" = app-server ]; then exec "${process.execPath}" "${server}" "$CODEX_HOME" "${path}" ${THREAD}; fi
 if [ "$2" = --help ]; then echo 'Usage: codex queue --thread <THREAD> --message <TEXT> [--resume]'; exit; fi
 printf %s "\${4#--message=}" > "$CODEX_HOME/line/$$.new" && mv "$CODEX_HOME/line/$$.new" "$CODEX_HOME/line/$$"

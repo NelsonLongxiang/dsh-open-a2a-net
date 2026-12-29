@@ -583,16 +583,14 @@ describe('host integration: commands: true gate, can.goal eligibility, and ambig
     expect(g).toBeDefined()
   })
 
-  it('Codex rows without remote stop (macOS stop: no-entry and Windows no-server) expose rename+goal without stop, pause immediately via /goal pause while round 1 runs, and stop continuing from round 2 onward', async () => {
-    const macCodex = 'codex:019b0000-0000-7000-8000-000000000051'
-    const winNoServer = 'codex:019b0000-0000-7000-8000-000000000052'
+  it('Codex rows without a shared server (stop: no-server) expose rename+goal without stop, pause immediately via /goal pause while round 1 runs, and stop continuing from round 2 onward', async () => {
+    const noServerCodex = 'codex:019b0000-0000-7000-8000-000000000052'
     const reports = new MachineReports('', () => 1_760_000_000_000)
     const parsed = readMachineReport({
       machine: { id: '112233445566', name: 'mixed' }, home: 'aabbccddeeff',
       renames: true,
       sessions: [
-        { id: macCodex, harness: 'codex', name: 'MacCodex', state: 'working', say: true, delivery: 'native', rename: true, goals: true, ways: { queue: true, steer: 'no-entry', stop: 'no-entry' } },
-        { id: winNoServer, harness: 'codex', name: 'WinCodexNoSrv', state: 'working', say: true, delivery: 'native', rename: true, goals: true, ways: { queue: true, steer: 'no-server', stop: 'no-server' } },
+        { id: noServerCodex, harness: 'codex', name: 'CodexNoSrv', state: 'working', say: true, delivery: 'native', rename: true, goals: true, ways: { queue: true, steer: 'no-server', stop: 'no-server' } },
       ],
     })
     if (typeof parsed === 'string') throw new Error(parsed)
@@ -603,16 +601,14 @@ describe('host integration: commands: true gate, can.goal eligibility, and ambig
       ids: () => [], name: id => id, team: () => null, reported: () => reports.sessions(), says: () => true, does: () => true,
     })
     const byId = Object.fromEntries(listed.sessions.map(s => [s.id, s]))
-    for (const [id, reason] of [[macCodex, 'no-entry'], [winNoServer, 'no-server']] as const) {
-      expect(byId[id]!.can).toContain('rename')
-      expect(byId[id]!.can).toContain('goal')
-      expect(byId[id]!.can).not.toContain('stop')
-      expect(byId[id]!.cannot).toMatchObject({ stop: reason, steer: reason })
-    }
+    expect(byId[noServerCodex]!.can).toContain('rename')
+    expect(byId[noServerCodex]!.can).toContain('goal')
+    expect(byId[noServerCodex]!.can).not.toContain('stop')
+    expect(byId[noServerCodex]!.cannot).toMatchObject({ stop: 'no-server', steer: 'no-server' })
 
-    // Both Mac (no-entry) and Windows (no-server) stop continuing from round 2 onward after /goal pause during in-flight round 1,
+    // A Codex session without a shared server stops continuing from round 2 onward after /goal pause during in-flight round 1,
     // and can also pause/clear even while a dialog temporarily removes canGoal(id)
-    for (const id of [macCodex, winNoServer]) {
+    for (const id of [noServerCodex]) {
       let capable = true, placeSeq = 100
       const now = 1_760_000_000_000
       const folder = mkdtempSync(join(tmpdir(), 'a2a-goals-nostop-'))
