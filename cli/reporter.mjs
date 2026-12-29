@@ -520,15 +520,28 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
       }
 
       /** Wait at the home for questions of one kind, and answer them one after the other (or concurrently for `does`). */
+      const ASK_WAIT_MS = 30_000, RETRY_BASE_MS = 1_000
       const serve = async (kind, sec) => {
-        const suffix = kind === 'page' ? '' : `&for=${kind}`
+        const suffix = kind === 'page' ? '' : `&for=${kind}`, maxWaitMs = Math.max(0, sec * 1000)
+        // Fast 1 s retry is granted once after a long-poll line was established (returned an ask or held open >= 1 s) and then dropped; unestablished drops and repeated errors wait full `--interval`.
+        let established = false, fastUsed = false
         while (!stopping) {
           const since = Date.now()
-          const { ok, ask } = await call('GET', `${HERE}/asked?machine=${machine.id}&home=${home}${suffix}`, undefined, 60_000, undefined, shutdown.signal).catch(() => ({}))
+          const { ok, ask } = await call('GET', `${HERE}/asked?machine=${machine.id}&home=${home}${suffix}`, undefined, ASK_WAIT_MS, undefined, shutdown.signal).catch(() => ({}))
           if (stopping) break
-          if (ok !== true) { await pause(sec * 1000); continue }
+          if (ok !== true) {
+            if (established && !fastUsed) {
+              fastUsed = true
+              await pause(Math.min(RETRY_BASE_MS, maxWaitMs))
+            } else {
+              await pause(maxWaitMs)
+            }
+            continue
+          }
+          const heldMs = Date.now() - since
+          if (ask !== undefined || heldMs >= 1_000) { established = true; fastUsed = false }
           // A home answers when there is a question, or after a while without one. If it says at once that there is none, it is not asked again at that speed.
-          if (ask === undefined) { if (Date.now() - since < 1_000) await pause(1_000); continue }
+          if (ask === undefined) { if (heldMs < 1_000) await pause(1_000); continue }
           askGot.set(ask, Date.now())
           // By what is asked for, not by the line it came in: an earlier version of the home knows no `does`, and hands out questions for pages there.
           if (ask.does !== undefined) {

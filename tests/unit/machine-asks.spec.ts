@@ -56,8 +56,9 @@ describe('questions for a machine', () => {
     expect(await old).toMatchObject({ session: 's1' })
     asks.answer((await old)!.id, page(1))
     expect(await first).toEqual(page(1))
+    // Newest waiting connection gets the ask first (LIFO) so a freshly reconnected reporter beats a potentially half-open older socket; both asks are delivered and answered.
     const waits2 = asks.next('m1', HERE), waits3 = asks.next('m1', HERE), other = asks.ask('m1', 's2', PAGE), third = asks.ask('m1', 's3', PAGE)
-    const [question, next] = [await waits2, await waits3]
+    const [question, next] = [await waits3, await waits2]
     expect([question, next]).toMatchObject([{ session: 's2' }, { session: 's3' }])
     asks.answer(question!.id, page(2)); asks.answer(next!.id, page(3))
     expect(await Promise.all([other, third])).toEqual([page(2), page(3)])
