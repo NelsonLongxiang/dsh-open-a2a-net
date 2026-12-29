@@ -55,6 +55,7 @@ describe('userSessionRefusalNext (#282 S1)', () => {
       'ambiguous-session',
       'images', 'no-images', 'image-gone', 'image-sending', 'image-lost',
       'no-schedules', 'schedules-failed',
+      'older', 'no-rename-api', 'rename-failed', 'rename-unconfirmed',
     ]
     const fallback = userSessionRefusalNext('some-future-code')
     expect(fallback.length).toBeGreaterThan(10)
@@ -78,6 +79,7 @@ describe('/__dsh_a2a/user/session* refusal next coverage (#282 S1)', () => {
   let dir = ''
   let token = ''
   let scopedToken = ''
+  let voiceToken = ''
   let routes = new Map<string, (req: IncomingMessage, res: ServerResponse) => void>()
   let effects: Array<() => unknown> = []
   let agent: { steer: ReturnType<typeof vi.fn>; followup: ReturnType<typeof vi.fn>; status: string; inbox: { nextTurn: unknown[]; nextStep: unknown[] } }
@@ -113,6 +115,12 @@ describe('/__dsh_a2a/user/session* refusal next coverage (#282 S1)', () => {
       random: () => ({ token: 'dshod_user-sessions-scoped-token', id: 'd-scoped' }),
       now: () => new Date(),
     }, ['session.list']).token
+    voiceToken = issueOwnerDelegate(store, 'voice', 30, {
+      read: p => { try { return readFileSync(p, 'utf8') } catch { return undefined } },
+      write: (p, t) => writeFileSync(p, t),
+      random: () => ({ token: 'dshod_user-sessions-voice-token', id: 'd-voice' }),
+      now: () => new Date(),
+    }, ['session.owner-voice']).token
     const delegates = new OwnerDelegates(store, auditPath)
     const origAudit = delegates.audit.bind(delegates)
     delegates.audit = (...args) => (auditFails ? false : origAudit(...args))
@@ -253,6 +261,15 @@ describe('/__dsh_a2a/user/session* refusal next coverage (#282 S1)', () => {
     // POST /session/stop
     expectRefusal(await call('POST', '/__dsh_a2a/user/session/stop', undefined, { id: LIVE, request_id: 'bad id!' }), 400, 'request-id')
     expectRefusal(await call('POST', '/__dsh_a2a/user/session/stop', undefined, { id: LIVE }), 501, 'no-cancel-api')
+
+    // POST /session/rename
+    const ownerSpeaker = { kind: 'owner', id: 'u-1', name: 'Owner' }, voice = { [OWNER_DELEGATE_HEADER]: voiceToken }
+    expectRefusal(await call('POST', '/__dsh_a2a/user/session/rename', voice, { id: LIVE, name: 'x', speaker: ownerSpeaker, request_id: 'bad id!' }), 400, 'request-id')
+    expectRefusal(await call('POST', '/__dsh_a2a/user/session/rename', undefined, { id: LIVE, name: 'x', speaker: ownerSpeaker }), 403, 'owner-voice-required')
+    expectRefusal(await call('POST', '/__dsh_a2a/user/session/rename', voice, { id: LIVE, name: '   \n\u202e', speaker: ownerSpeaker }), 400, 'name')
+    expectRefusal(await call('POST', '/__dsh_a2a/user/session/rename', voice, { id: 'bad', name: 'ok', speaker: ownerSpeaker }), 400, 'id')
+    expectRefusal(await call('POST', '/__dsh_a2a/user/session/rename', voice, { id: UNKNOWN, name: 'ok', speaker: ownerSpeaker }), 404, 'unknown-session')
+    expectRefusal(await call('POST', '/__dsh_a2a/user/session/rename', voice, { id: LIVE, name: 'ok', speaker: ownerSpeaker }), 501, 'no-rename-api')
 
     // POST /session/prompt
     expectRefusal(await call('POST', '/__dsh_a2a/user/session/prompt', undefined, { id: 'bad', mode: 'steer', text: 'hi' }), 400, 'id')
