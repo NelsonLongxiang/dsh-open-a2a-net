@@ -631,7 +631,7 @@ export const USER_SESSIONS_MAX = 200
 /**
  * The sessions of this host the owner may read or prompt, and those other machines tell of, newest first. Whatever others tell, it
  * takes none of this host's own off the list. Where those told of have to be cut, the ones that wait for the owner or have stopped
- * stay before all others: nobody has moved them for longest.
+ * stay before all others: nobody has moved them for longest. Those whose window is closed go first.
  * @param deps - the host.
  * @param filter - keep only one canvas team's sessions.
  * @returns the rows and whether the list was cut.
@@ -665,7 +665,7 @@ export function listUserSessions(deps: UserSessionListDeps, filter: { team?: str
     }
   })
   const newest = (a: UserSessionRow, b: UserSessionRow): number => (b.mtimeMs ?? 0) - (a.mtimeMs ?? 0) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
-  const first = (row: UserSessionRow): number => row.waiting !== undefined || row.state === 'stopped' ? 0 : 1
+  const first = (row: UserSessionRow): number => row.mute === 'exited' ? 2 : row.waiting !== undefined || row.state === 'stopped' ? 0 : 1
   const kept = [...rows.sort(newest).slice(0, USER_SESSIONS_MAX), ...told.sort((a, b) => first(a) - first(b) || newest(a, b)).slice(0, USER_SESSIONS_MAX)]
   return { sessions: kept.sort(newest), truncated: kept.length < rows.length + told.length }
 }

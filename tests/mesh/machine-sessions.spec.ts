@@ -6,10 +6,12 @@
 import { createHash } from 'node:crypto'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { once } from 'node:events'
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer, type Server, type ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { pathToFileURL } from 'node:url'
 import { gunzipSync } from 'node:zlib'
 import { afterEach, describe, expect, it } from 'vitest'
 import { mkdtempSync } from '../temp-dirs.ts'
@@ -754,9 +756,21 @@ describe('a2a-net user report --interval --open', () => {
     sb.installFakeAgy(); sb.writeDelegate(host.baseUrl); mkdirSync(acp, { recursive: true })
     const row = (n: number) => ({ harness: 'antigravity', folder: sb.work, cliHome: join(acp, 'cli-homes', String(n)), name: `No. ${String(n)}`, asksFirst: true, waits: [], mtimeMs: 1_000 + n })
     writeFileSync(join(acp, 'sessions.json'), JSON.stringify(Object.fromEntries(Array.from({ length: 130 }, (_, n) => [`antigravity:s-${String(n)}`, row(n)]))))
+    // A person had some of them in a window before, and one more that was not gone on with: only that one is told of as closed.
+    const agy = (...parts: string[]): string => join(sb.home, '.gemini', 'antigravity-cli', ...parts), had = ['s-0', 's-29', 's-129', 'other'], at = new Date().toISOString(); mkdirSync(agy('conversations'), { recursive: true })
+    const db = new DatabaseSync(agy('conversation_summaries.db')); db.exec('CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, last_modified_time TEXT, workspace_uris TEXT)')
+    for (const id of had) { const logs = agy('brain', id, '.system_generated', 'logs'); mkdirSync(logs, { recursive: true }); writeFileSync(join(logs, 'transcript_full.jsonl'), ''); writeFileSync(agy('conversations', `${id}.db`), ''); db.prepare('INSERT INTO conversation_summaries VALUES (?, ?, ?, ?)').run(id, `Window ${id}`, at, JSON.stringify([pathToFileURL(sb.work).href])) } db.close()
     sb.spawnReport(host.baseUrl, ['--open', sb.work])
     const names = (await waitFor(() => host.reports[0]))!.body.sessions.map(s => s.name as string)
-    expect(names).toEqual(Array.from({ length: 100 }, (_, n) => `No. ${String(129 - n)}`))
+    expect(names).toEqual([...Array.from({ length: 100 }, (_, n) => `No. ${String(129 - n)}`), 'Window other'])
+  })
+
+  it('leaves those whose window is closed out first when there are too many', async () => {
+    const host = await createMockHost(), sb = makeSandbox(), sessions = join(sb.home, '.claude', 'sessions'), logs = join(sb.home, '.claude', 'projects', '-work'), now = Date.now(); sb.writeDelegate(host.baseUrl); for (const dir of [sessions, logs]) mkdirSync(dir, { recursive: true })
+    for (let i = 0; i < 198; i++) writeFileSync(join(sessions, `${String(i)}.json`), JSON.stringify({ pid: process.pid, sessionId: `open-${String(i)}`, cwd: sb.work, status: 'idle', statusUpdatedAt: 1000 + i }))
+    for (let i = 0; i < 4; i++) writeFileSync(join(logs, `shut-${String(i)}.jsonl`), `${JSON.stringify({ type: 'user', cwd: sb.work, entrypoint: 'cli', timestamp: new Date(now - i * 1000).toISOString(), message: { content: 'how many boxes?' } })}\n`)
+    expect((await sb.runOnce(['user', 'report', '--home', host.baseUrl])).code).toBe(0)
+    const ids = host.reports[0]!.body.sessions.map(s => String(s.id)); expect(ids).toHaveLength(200); expect(ids.filter(id => id.includes(':shut-'))).toEqual(['claude-code:shut-0', 'claude-code:shut-1'])
   })
 
   it('SIGTERM, or its terminal being closed, finishes acp.end() and exits 0; a second SIGTERM during slow shutdown exits 1 immediately', async () => {
@@ -929,9 +943,9 @@ describe('a2a-net user report --interval --open', () => {
   })
 
   it.each([
-    { selection: 'default sources', flags: [] },
-    { selection: 'four sources', flags: ['--sources', 'claude-code,antigravity,codex,pi-web'] },
-  ])('goes on with a session that was closed, though the harness it runs stands among the open ones, and gives it back when it is opened in a window ($selection)', async ({ flags }) => {
+    { selection: 'default sources', flags: [], left: true },
+    { selection: 'four sources', flags: ['--sources', 'claude-code,antigravity,codex,pi-web'], left: false },
+  ])('goes on with a session that was closed, though the harness it runs stands among the open ones, and gives it back when it is opened in a window ($selection)', async ({ flags, left }) => {
     const host = await createMockHost()
     const sb = makeSandbox()
     const projDir = join(sb.home, '.claude', 'projects', 'proj-mesh')
@@ -942,25 +956,26 @@ describe('a2a-net user report --interval --open', () => {
     const ts = new Date(Date.now() - 3_600_000).toISOString()
     const realWork = realpathSync(sb.work)
     writeFileSync(join(projDir, `${rawId}.jsonl`), [
-      JSON.stringify({ type: 'user', cwd: realWork, customTitle: 'Mesh Closed Chat', timestamp: ts, message: { role: 'user', content: 'hi' } }),
+      JSON.stringify({ type: 'user', entrypoint: 'cli', cwd: realWork, customTitle: 'Mesh Closed Chat', timestamp: ts, message: { role: 'user', content: 'hi' } }),
       JSON.stringify({ type: 'assistant', cwd: realWork, timestamp: ts, message: { role: 'assistant', content: [{ type: 'text', text: 'hello' }] } }),
     ].join('\n') + '\n')
 
     // One of a trial, in a folder whose sessions are to be left out
     const trial = join(realWork, 'trials')
     mkdirSync(trial)
-    writeFileSync(join(projDir, 'mesh-trial-1.jsonl'), JSON.stringify({ type: 'user', cwd: trial, timestamp: ts, message: { role: 'user', content: 'a trial' } }) + '\n')
+    writeFileSync(join(projDir, 'mesh-trial-1.jsonl'), JSON.stringify({ type: 'user', entrypoint: 'cli', cwd: trial, timestamp: ts, message: { role: 'user', content: 'a trial' } }) + '\n')
 
-    // Its window ended without a word, and left the file that says it is there
+    // Its window ended without a word, and left the file that says it is there; or it was closed as usual
     const ccSess = join(sb.home, '.claude', 'sessions')
     mkdirSync(ccSess, { recursive: true })
-    writeFileSync(join(ccSess, '99999999.json'), JSON.stringify({ pid: 99_999_999, sessionId: rawId, cwd: realWork, status: 'idle', statusUpdatedAt: Date.now() - 3_600_000 }))
+    if (left) writeFileSync(join(ccSess, '99999999.json'), JSON.stringify({ pid: 99_999_999, sessionId: rawId, cwd: realWork, status: 'idle', statusUpdatedAt: Date.now() - 3_600_000 }))
 
     const proc = sb.spawnReport(host.baseUrl, ['--open', sb.work, '--skip', 'trials', ...flags])
     // 1. Reporter advertises the closed session in body.closed
     const firstWithClosed = await waitFor(() => host.reports.find(r => r.body.closed?.some(c => c.id === `claude-code:${rawId}`)), 10_000)
     expect(firstWithClosed.body.closed).toContainEqual(expect.objectContaining({ id: `claude-code:${rawId}`, name: 'Mesh Closed Chat', folder: realWork }))
     expect(firstWithClosed.body.closed).toHaveLength(1)
+    expect(firstWithClosed.body.sessions).toEqual([expect.objectContaining({ id: `claude-code:${rawId}`, name: left ? 'work' : 'Mesh Closed Chat', state: 'stopped', why: 'exited', mute: 'exited' })])
 
     // 2. Adopt via `does: { do: 'open', session }` without folder/name
     const adopted = await host.ask({ does: { do: 'open', harness: 'claude-code', session: `claude-code:${rawId}`, asksFirst: true }, request: 'mesh-adopt-1', browser: ALLOWED_BROWSER })
@@ -970,6 +985,8 @@ describe('a2a-net user report --interval --open', () => {
     const afterAdopt = await waitFor(() => host.reports.at(-1)?.body.sessions.some(s => s.id === `claude-code:${rawId}` && s.folder === realWork) ? host.reports.at(-1) : undefined, 10_000)
     expect(afterAdopt.body.sessions.filter(s => s.id === `claude-code:${rawId}`)).toHaveLength(1)
     expect(afterAdopt.body.closed?.some(c => c.id === `claude-code:${rawId}`)).toBe(false)
+    // Its program takes its file along when it is stopped after a rest
+    for (const name of readdirSync(ccSess).filter(name => name !== '99999999.json')) rmSync(join(ccSess, name))
 
     // What is said to it from the page is the owner's there, and the same words of an hour ago are not
     const speaker = { kind: 'owner', id: 'u-1', name: 'Morgan' }
@@ -996,6 +1013,8 @@ describe('a2a-net user report --interval --open', () => {
     }, 10_000)
     expect(handedBack.id).toBe(`claude-code:${rawId}`)
     expect(handedBack.asksFirst).toBeUndefined()
+    // What was closed before is told of as such, but never beside the one it has become.
+    expect(host.reports.every(({ body: { sessions } }) => new Set(sessions.map(s => s.id)).size === sessions.length)).toBe(true)
 
     proc.child.kill('SIGTERM')
     expect((await proc.closed).code).toBe(0)

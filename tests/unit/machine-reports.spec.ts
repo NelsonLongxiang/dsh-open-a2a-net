@@ -72,6 +72,23 @@ describe('a report', () => {
     expect(taken(session({ state: 'working', dialogSince: 'long' })).left).toEqual([{ at: 0, field: 'dialogSince' }])
   })
 
+  it('takes when the window of a session was closed, of no other that stopped; it is told also of a machine that is not heard of any more', () => {
+    const shut = { state: 'stopped', why: 'exited', mute: 'exited', closedAt: T0 }
+    expect(taken(session(shut)).report.sessions).toEqual([session(shut)]); expect(taken(session({ ...shut, why: 'dialog' })).report.sessions[0]).not.toHaveProperty('closedAt')
+    for (const closedAt of ['now', 0, 1.5]) expect(taken(session({ ...shut, closedAt })).left).toEqual([{ at: 0, field: 'closedAt' }])
+    let now = T0; const reports = new MachineReports('', () => now); reports.take(report(HOME, session(shut)), 'd1'); now += MACHINE_LOST_MS + 1
+    expect(reports.sessions()[0]).toMatchObject({ state: 'lost', mute: 'exited', closedAt: T0 }); expect(reports.sessions()[0]).not.toHaveProperty('why')
+  })
+
+  it('tells of a session whose log lies on two machines where it is open, or where something happened in it last and it can still be read; only two that are open leave it unclear which one is meant', () => {
+    const shut = { state: 'stopped', why: 'exited', mute: 'exited' }, at = (n: number): object => ({ mtimeMs: T0 + n })
+    const told = (...of: object[]): unknown[] => { let now = T0; const reports = new MachineReports('', () => now); of.forEach((one, i) => { reports.take(report(String(i).padStart(12, '0'), session(one)), `d${String(i)}`); now += MACHINE_LOST_MS / 2 }); return reports.sessions().map(({ mtimeMs = T0, ambiguous }) => [mtimeMs - T0, ambiguous === true]) }
+    // Where there are four of them, the first two have not been heard of for long: closed everywhere, one that can still be read stays; else the last that was at work.
+    for (const [of, rows] of [[[{ ...shut, ...at(9) }, at(5)], [[5, false]]], [[at(5), { ...shut, ...at(9) }], [[5, false]]], [[{ ...shut, ...at(5) }, { ...shut, ...at(9) }, { ...shut, ...at(7) }], [[9, false]]], [[shut, { ...shut, ...at(1) }], [[1, false]]],
+      [[at(5), { ...shut, ...at(9) }, at(7)], [[5, true], [7, true]]], [[{ ...shut, ...at(9) }, { ...shut, ...at(3) }, { ...shut, ...at(4) }, at(2)], [[2, false]]],
+      [[{ ...shut, ...at(9) }, { ...shut, ...at(4) }, { ...shut, ...at(3) }, { ...shut, ...at(4) }], [[4, false]]], [[{ ...shut, ...at(3) }, { ...shut, ...at(9) }, ...['b', 'c'].map(id => ({ id: `claude-code:${id}` }))], [[9, false], [0, false], [0, false]]]] as const) expect(told(...of)).toEqual(rows)
+  })
+
   it('keeps rename on eligible sessions and strips it on held, exited, dialog, or muted window rows', () => {
     expect(taken(session({ say: true, rename: true })).report.sessions[0]!.rename).toBe(true)
     expect(taken({ id: 'codex:019b0000-0000-7000-8000-000000000001', harness: 'codex', name: 'c', state: 'idle', rename: true }).report.sessions[0]!.rename).toBe(true)
@@ -108,6 +125,8 @@ describe('what the owner can do from here with the turn of a session elsewhere',
       // Its report program is of an earlier release. It could already end the turns of sessions that were opened from here.
       [{ say: true }, true, true, both('older')], [{ say: true, ...held }, true, true, { steer: 'no-entry', queue: true, stop: true, recall: 'older' }],
       [{ say: true, ways: all, ambiguous: true }, true, true, both('ambiguous')], [{ say: true, ways: all, state: 'lost' }, true, true, both('lost')], [{ ways: all, mute: 'window' }, true, true, both('window')],
+      // What waits for a window that is closed can be taken back all the same.
+      [{ ways: { recall: true }, mute: 'exited' }, true, true, { steer: 'exited', stop: 'exited', recall: true }], [{ ways: { recall: true }, mute: 'exited' }, true, false, { steer: 'exited', stop: 'exited', recall: 'lost' }], [{ mute: 'exited' }, true, true, both('exited')],
       [{ ways: all }, true, true, { steer: 'off', stop: 'off', recall: true }], [{ ways: { steer: true, stop: true } }, true, true, both('off')], [{ ways: all, state: 'stopped', why: 'dialog' }, true, true, both('dialog')],
     ] as ReadonlyArray<readonly [object, boolean, boolean, object]>) expect(turnWays(told(more), says, does), `${JSON.stringify(more)} ${String(says)} ${String(does)}`).toEqual(ways)
   })
@@ -163,7 +182,7 @@ it('of a list that is cut none of the host\'s own sessions goes for those told o
     live: () => false, joined: () => true, archived: () => false, agent: () => undefined, role: () => null, taint: () => {}, idem: new PromptIdempotency(),
     ids: () => Array.from({ length: own }, (_, n) => `session-${String(n).padStart(8, '0')}`), name: id => id, team: () => null, mtimeMs: id => T0 - 1000 + Number(id.slice(8)), reported: () => reported, reads: reporter => reporter === 'r',
   })
-  const quiet = Array.from({ length: USER_SESSIONS_MAX }, (_, n) => told(`q${String(n)}`, { mtimeMs: T0 + n })), needs = [told('stopped', { state: 'stopped', why: 'limit', mtimeMs: 1 }), told('waits', { waiting: [{ what: 'x', since: T0 }], mtimeMs: 2 })]
+  const quiet = Array.from({ length: USER_SESSIONS_MAX }, (_, n) => told(`q${String(n)}`, { mtimeMs: T0 + n })), needs = [told('stopped', { state: 'stopped', why: 'limit', mtimeMs: 1 }), told('waits', { waiting: [{ what: 'x', since: T0 }], mute: 'dialog', mtimeMs: 2 })]
   const { sessions, truncated } = listUserSessions(deps(3, [...quiet, ...needs])), ids = sessions.map(row => row.id)
   expect(truncated).toBe(true); expect(ids).toHaveLength(USER_SESSIONS_MAX + 3)
   expect(ids.slice(-5)).toEqual(['session-00000002', 'session-00000001', 'session-00000000', 'claude-code:waits', 'claude-code:stopped'])
@@ -171,5 +190,8 @@ it('of a list that is cut none of the host\'s own sessions goes for those told o
   expect(ids).not.toContain('claude-code:q0'); expect(ids).not.toContain('claude-code:q1'); expect(ids).toContain('claude-code:q2')
   expect(sessions[0]).toMatchObject({ can: ['read'] }); expect(sessions[0]).not.toHaveProperty('reporter')
   expect(listUserSessions(deps(3, needs)).truncated).toBe(false)
+  // One whose window is closed goes before them all, however lately it was at work.
+  const shut = told('shut', { state: 'stopped', why: 'exited', mute: 'exited', mtimeMs: T0 + 9_000 }), all = listUserSessions(deps(3, [shut, ...quiet, ...needs.slice(1)])).sessions.map(row => row.id)
+  expect(all).toHaveLength(USER_SESSIONS_MAX + 3); expect(all).not.toContain('claude-code:shut'); expect(all).not.toContain('claude-code:q0'); expect(all).toContain('claude-code:q1'); expect(listUserSessions(deps(3, [shut, ...needs])).sessions[0]).toMatchObject({ id: 'claude-code:shut' })
   const own = listUserSessions(deps(USER_SESSIONS_MAX + 1, needs)); expect(own.truncated).toBe(true); expect(own.sessions).toHaveLength(USER_SESSIONS_MAX + 2); expect(own.sessions.map(row => row.id)).not.toContain('session-00000000')
 })

@@ -609,7 +609,9 @@ if (mode === 'hang') {
     const opts = { now, timeoutMs: 250, log: (m: string) => { logs.push(m) } }
 
     // 1. Initial good probe populates cache
+    const known = (): unknown => report.HARNESSES.antigravity.windows(env.home)
     expect(await report.antigravitySessions(env.home, [], undefined, opts)).toHaveLength(1)
+    expect(known()).toEqual(new Set([`antigravity:${agyId}`]))
     expect(logs).toHaveLength(0)
 
     // 2. Helper hangs at t=+60s -> killed after timeoutMs, last answer kept (<= 2m), exactly 1 log line!
@@ -618,6 +620,8 @@ if (mode === 'hang') {
     const within2m = await report.antigravitySessions(env.home, [], undefined, opts)
     expect(within2m).toHaveLength(1)
     expect(logs).toHaveLength(1)
+    // Nobody could tell which are open: no window counts as closed for that, now or once the last answer is too old.
+    expect(known()).toBeUndefined()
     // Verify hung child process was actually killed cleanly!
     const hungPid = Number(readFileSync(childPidFile, 'utf8').trim())
     expect(hungPid).toBeGreaterThan(0)
@@ -628,6 +632,7 @@ if (mode === 'hang') {
     const after2m = await report.antigravitySessions(env.home, [], undefined, opts)
     expect(after2m).toEqual([])
     expect(logs).toHaveLength(1)
+    expect(known()).toBeUndefined()
 
     // 4. In reporter, Claude Code rows still report normally even when agy helper never responds!
     const cliDir = join(env.root, 'cli')
@@ -761,7 +766,7 @@ if (mode === 'hang') {
     const symRootHome = mkdtempSync(join(tmpdir(), 'a2a-win-symroot-'))
     mkdirSync(join(symRootHome, '.gemini'), { recursive: true })
     symlinkSync(env.agy(), join(symRootHome, '.gemini', 'antigravity-cli'))
-    expect(await report.antigravitySessions(symRootHome)).toEqual([])
+    expect(await report.antigravitySessions(symRootHome)).toEqual([]); for (const [home, open] of [[emptyHome, new Set()], [filePresHome, undefined], [symRootHome, undefined]] as const) expect(report.HARNESSES.antigravity.windows(home)).toEqual(open)
     expect(report.antigravityLog(symRootHome, id1)).toBeUndefined()
     expect(report.antigravityTitle(symRootHome, id1)).toBeUndefined()
     expect(readFileSync(env.seenInvocations, 'utf8').trim().split('\n').length).toBe(callsBeforeEdge)
@@ -779,6 +784,14 @@ if (mode === 'hang') {
     expect(failLogs[0]).not.toContain(missingSys)
     expect(failLogs[0]).not.toContain('powershell.exe')
     expect(failLogs[0]).not.toContain(failHome)
+  })
+
+  it('tells which windows are open by the locks it could ask about: one with a second name counts as open, and where the locks cannot be read nobody knows', async () => {
+    const [held, free] = ['30303030-3030-4303-8303-303030303030', '40404040-4040-4404-8404-404040404040'] as const, env = setupWinEnv({ [held]: 9301 }); for (const id of [held, free]) env.addConv(id, [{ type: 'PLANNER_RESPONSE', content: 'done' }])
+    setWin32(true); vi.stubEnv('SystemRoot', env.winSys); vi.resetModules(); const report = await import('../../cli/report.mjs'), windows = async (): Promise<unknown> => { await report.antigravitySessions(env.home); return report.HARNESSES.antigravity.windows(env.home) }, named = (...ids: string[]) => new Set(ids.map(id => `antigravity:${id}`))
+    expect(await windows()).toEqual(named(held)); linkSync(env.agy('presence', `${free}.lock`), join(env.root, 'second')); expect(await windows()).toEqual(named(held, free))
+    chmodSync(env.agy('presence'), 0); try { expect(await windows()).toBeUndefined() } finally { chmodSync(env.agy('presence'), 0o700) }
+    rmSync(env.agy('presence', `${held}.lock`)); expect(await windows()).toEqual(named(free))
   })
 
   it('killClean lets taskkill /T run against the live child tree before falling back to SIGKILL', async () => {
@@ -861,7 +874,7 @@ setTimeout(() => {
 
     // 2. While probe #1 is STILL in-flight: drop locks to 0 (bumps gen), then immediately create idB.lock and probe again!
     rmSync(env.agy('presence', `${idA}.lock`))
-    expect(await report.antigravitySessions(env.home)).toEqual([])
+    expect(await report.antigravitySessions(env.home)).toEqual([]); expect(report.HARNESSES.antigravity.windows(env.home)).toEqual(new Set())
     writeFileSync(env.agy('presence', `${idB}.lock`), '')
     const p2 = report.antigravitySessions(env.home)
 

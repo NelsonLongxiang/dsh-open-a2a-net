@@ -5,7 +5,7 @@
  */
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { appendFileSync, chmodSync, closeSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, closeSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
@@ -201,6 +201,24 @@ it('an open conversation of Antigravity\'s stands where its last step leaves it'
   expect(of('asks')).toMatchObject({ state: 'stopped', why: 'dialog' }); for (const id of ['gave up', 'has not']) expect(of(id), id).toMatchObject({ state: 'stopped', why: 'error' })
   expect(of('was stopped')).toMatchObject({ state: 'idle' }); expect(of('new')).toEqual({ state: 'idle' })
   expect(antigravitySessions(mkdtempSync(join(tmpdir(), 'a2a-bare-')))).toEqual([])
+})
+
+it('which windows are open is known of Claude Code by its rows, of Antigravity only when somebody could tell', () => {
+  const m = machine(), { antigravity, 'claude-code': cc } = report.HARNESSES as Record<string, { windows(home: string, rows?: object[]): Set<string> | undefined }>
+  expect(cc!.windows(m.home, [{ id: 'claude-code:a' }, { id: 'claude-code:b', state: 'stopped', why: 'exited' }, { id: 'claude-code:c', state: 'stopped', why: 'dialog' }])).toEqual(new Set(['claude-code:a', 'claude-code:c']))
+  expect(antigravity!.windows(m.home)).toBeUndefined(); antigravitySessions(m.home); expect(antigravity!.windows(m.home)).toEqual(new Set())
+  conversation(m.home, 'open', []); conversation(m.home, 'shut', [], { isOpen: false }); antigravitySessions(m.home); expect(antigravity!.windows(m.home)).toEqual(new Set(['antigravity:open']))
+  // One that is left out of the list is open all the same.
+  expect(report.antigravitySessions(m.home, [basename(process.cwd())])).toEqual([]); expect(antigravity!.windows(m.home)).toEqual(new Set(['antigravity:open']))
+  // Where the program that tells it is missing, or was broken off in the middle, nobody can.
+  const bin = join(m.home, 'bin'); mkdirSync(bin); writeFileSync(join(bin, 'lsof'), '#!/bin/sh\nkill -TERM $$\n', { mode: 0o755 })
+  for (const path of [join(m.home, 'nothing'), `${bin}:${String(process.env.PATH)}`]) { vi.stubEnv('PATH', path); try { expect(() => antigravitySessions(m.home)).toThrow(); expect(antigravity!.windows(m.home)).toBeUndefined() } finally { vi.unstubAllEnvs() } }
+  // Of a lock with a second name nobody asks who holds it: that window may be open. In a folder that is a link nobody looks at all.
+  const agy = join(m.home, '.gemini', 'antigravity-cli'), away = join(m.home, 'away'), windows = (): unknown => { antigravitySessions(m.home); return antigravity!.windows(m.home) }
+  linkSync(join(agy, 'presence', 'shut.lock'), away); expect(windows()).toEqual(new Set(['antigravity:open', 'antigravity:shut'])); rmSync(away); expect(windows()).toEqual(new Set(['antigravity:open']))
+  // What has a name that no session can have is none.
+  const none = join(agy, 'presence', '.none.lock'); writeFileSync(none, ''); linkSync(none, away); expect(windows()).toEqual(new Set(['antigravity:open'])); for (const file of [none, away]) rmSync(file)
+  for (const folder of [join(agy, 'presence'), agy]) { renameSync(folder, away); symlinkSync(away, folder); expect(windows(), folder).toBeUndefined(); rmSync(folder); renameSync(away, folder) } expect(windows()).toEqual(new Set(['antigravity:open']))
 })
 
 it('a round of Antigravity\'s that was turned away stands in the conversation\'s database alone: for want of quota and until when, or as an error once it no longer tries again', () => {

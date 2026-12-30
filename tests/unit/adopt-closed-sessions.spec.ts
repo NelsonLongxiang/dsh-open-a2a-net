@@ -1,14 +1,14 @@
 // @vitest-environment node
 /** Going on from the owner's page with a session of Claude Code or Antigravity that was closed on its machine: which are offered, that only one program writes one, and when it goes back to its window. */
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join, relative, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { pathToFileURL } from 'node:url'
 import { format } from 'node:util'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ACP_HARNESSES, type AcpHarness } from '../../src/acp-harnesses.ts'
 import { AcpRefusal, AcpSessions } from '../../src/acp-sessions.ts'
 import { createClosedSessionProbe, readClosedSessions, type ClosedSessionProbe } from '../../src/closed-sessions.ts'
@@ -25,20 +25,20 @@ afterEach(async () => {
   for (const fn of cleanups.splice(0).reverse()) await Promise.resolve(fn()).catch(() => undefined)
 })
 
-function seedClaudeLog(home: string, rawId: string, cwd: string, opts: { title?: string; userText?: string; at?: number } = {}): string {
+function seedClaudeLog(home: string, rawId: string, cwd: string, opts: { title?: string; userText?: string; at?: number; by?: readonly [first: string, last: string] } = {}): string {
   const dir = join(home, '.claude', 'projects', 'proj-test')
   mkdirSync(dir, { recursive: true })
   const file = join(dir, `${rawId}.jsonl`)
   const ts = new Date(opts.at ?? Date.now()).toISOString()
   const lines = [
-    JSON.stringify({ type: 'user', cwd, ...(opts.title ? { customTitle: opts.title } : {}), timestamp: ts, message: { role: 'user', content: opts.userText ?? 'hello world' } }),
-    JSON.stringify({ type: 'assistant', cwd, timestamp: ts, message: { role: 'assistant', content: [{ type: 'text', text: 'hi back' }] } }),
+    JSON.stringify({ type: 'user', cwd, entrypoint: opts.by?.[0], ...(opts.title ? { customTitle: opts.title } : {}), timestamp: ts, message: { role: 'user', content: opts.userText ?? 'hello world' } }),
+    JSON.stringify({ type: 'assistant', cwd, entrypoint: opts.by?.[1], timestamp: ts, message: { role: 'assistant', content: [{ type: 'text', text: 'hi back' }] } }),
   ]
   writeFileSync(file, lines.join('\n') + '\n')
   return file
 }
 
-function seedAgyConv(home: string, rawId: string, folder: string, opts: { title?: string; at?: number; nonTopLevel?: number; parent?: string; ext?: 'db' | 'pb' } = {}): string {
+function seedAgyConv(home: string, rawId: string, folder: string, opts: { title?: string; at?: number; nonTopLevel?: number; parent?: string; ext?: 'db' | 'pb'; also?: string } = {}): string {
   const agyDir = join(home, '.gemini', 'antigravity-cli')
   mkdirSync(join(agyDir, 'conversations'), { recursive: true })
   const convFile = join(agyDir, 'conversations', `${rawId}.${opts.ext ?? 'db'}`)
@@ -57,7 +57,7 @@ function seedAgyConv(home: string, rawId: string, folder: string, opts: { title?
   )`)
   const at = opts.at ?? Date.now()
   db.prepare(`INSERT OR REPLACE INTO conversation_summaries (conversation_id, title, last_modified_time, last_user_input_time, workspace_uris, non_top_level, parent_conversation_id, nesting_depth) VALUES (?, ?, ?, ?, ?, ?, ?, 0)`)
-    .run(rawId, opts.title ?? '', at, at, JSON.stringify([pathToFileURL(folder).href]), opts.nonTopLevel ?? 0, opts.parent ?? '')
+    .run(rawId, opts.title ?? '', at, at, JSON.stringify([folder, ...(opts.also === undefined ? [] : [opts.also])].map(path => pathToFileURL(path).href)), opts.nonTopLevel ?? 0, opts.parent ?? '')
   db.close()
   return convFile
 }
@@ -117,6 +117,8 @@ describe('sessions that were closed on this machine', () => {
     seedClaudeLog(home, 'cc-out', outside, { title: 'Outside Claude', at: baseAt + 99_000 })
     seedAgyConv(home, 'ag-out', outside, { title: 'Outside Agy', at: baseAt + 99_000 })
     seedClaudeLog(home, 'agent-sub-1', allowed, { title: 'Sidechain', at: baseAt + 99_000 })
+    // What a script ran is nobody's to go on with
+    for (const by of ['sdk-cli', 'sdk-ts']) seedClaudeLog(home, `cc-out-${by}`, allowed, { title: 'Script', at: baseAt + 99_000, by: [by, by] })
     seedAgyConv(home, 'ag-sub', allowed, { title: 'Subagent', at: baseAt + 99_000, nonTopLevel: 1 })
     seedAgyConv(home, 'ag-child', allowed, { title: 'Child', at: baseAt + 99_000, parent: 'ag-0' })
 
@@ -170,6 +172,8 @@ describe('sessions that were closed on this machine', () => {
     // Where it cannot be told which are open none is offered
     const failLsof = createClosedSessionProbe({ lsof: () => ({ ok: false, lines: [] }) })
     expect(failLsof.openIds(home, 'antigravity')).toBeUndefined()
+    // One that is broken off in the middle has not said that nobody holds the others.
+    const bin = join(root, 'bin'); mkdirSync(bin); writeFileSync(join(bin, 'lsof'), '#!/bin/sh\nkill -TERM $$\n', { mode: 0o755 }); vi.stubEnv('PATH', `${bin}:${String(process.env.PATH)}`); try { expect(createClosedSessionProbe().openIds(home, 'antigravity')).toBeUndefined() } finally { vi.unstubAllEnvs() }
     expect(failLsof.list(home, { harnesses: ['antigravity'], validateFolder })).toEqual([])
     const failPs = createClosedSessionProbe({ processes: () => undefined })
     expect(failPs.openIds(home, 'claude-code', new Set([4242]))).toBeUndefined()
@@ -187,6 +191,74 @@ describe('sessions that were closed on this machine', () => {
       { id: 'antigravity:b', name: 'New Line', folder: allowed, at: 300 },
       { id: 'claude-code:a', name: 'Old', folder: allowed, at: 100 },
     ])
+  })
+
+  it('tells which sessions a person had in a window of Claude Code that is closed, by what their logs say of them', () => {
+    const root = tmpDir('closed-windows-'), home = join(root, 'home'), work = join(root, 'work'), files = join(home, '.claude', 'sessions'), T = 1_790_000_000_000, since = T - 1000, probe = createClosedSessionProbe({ processes: () => undefined })
+    const found = (open: readonly string[] = []) => probe.windows(home, 'claude-code', { open: new Set(open.map(id => `claude-code:${id}`)), since, leaves: folder => folder === join(work, 'left out') })?.sessions
+    // Where Claude Code keeps no files of what is open, it cannot be told.
+    expect(found()).toBeUndefined(); mkdirSync(files, { recursive: true }); expect(found()).toEqual([])
+    const by = { window: ['cli', 'cli'], desktop: ['claude-desktop', 'claude-desktop'], script: ['sdk-cli', 'sdk-cli'], sdk: ['sdk-ts', 'sdk-ts'], 'gone-on-with': ['cli', 'sdk-ts'], 'moved-over': ['claude-desktop', 'cli'], 'moved-away': ['cli', 'claude-desktop'] } as const
+    // The order is that in which something happened in them, not that in which their files were written.
+    for (const [i, [rawId, how]] of [...Object.entries(by).entries()].reverse()) seedClaudeLog(home, rawId, work, { title: `The ${rawId}`, at: T + i, by: how })
+    seedClaudeLog(home, 'unknown', work, { at: T }); seedClaudeLog(home, 'left-out', join(work, 'left out'), { at: T, by: ['cli', 'cli'] })
+    // Its file was written just now, but nothing has happened in it for long.
+    seedClaudeLog(home, 'old', work, { at: since, by: ['cli', 'cli'] })
+    // Its folder stands only near its end.
+    const long = seedClaudeLog(home, 'long', work, { title: 'The long', at: T + 9, by: ['cli', 'cli'] }); writeFileSync(long, `${JSON.stringify({ type: 'file-history-snapshot', at: 'x'.repeat(140_000) })}\n${readFileSync(long, 'utf8')}\n${JSON.stringify({ type: 'custom-title', customTitle: 'The long' })}\n`)
+    const one = (rawId: string, at: number) => ({ id: `claude-code:${rawId}`, name: `The ${rawId}`, folder: work, at })
+    const all = [one('long', T + 9), one('moved-over', T + 5), one('gone-on-with', T + 4), one('window', T)]; expect(found()).toEqual(all)
+    // What is open is not closed, nor what is being told of as ended without a word.
+    expect(found(['window'])).toEqual(all.slice(0, 3)); writeFileSync(join(files, '7.json'), JSON.stringify({ pid: 7, sessionId: 'long' })); expect(found(['window'])).toEqual(all.slice(1, 3))
+    // While such a file is being written nobody can tell whose it is; one that never was written to its end is no reason to wait.
+    writeFileSync(join(files, '8.json'), '{"pid":8,"sess'); expect(found()).toBeUndefined(); utimesSync(join(files, '8.json'), 1_700_000_000, 1_700_000_000); expect(found()).toEqual(all.slice(1))
+    // Of two copies of a log the newer one counts, whichever is found first; its folder is the one it was begun in.
+    const projects = join(home, '.claude', 'projects'), other = readFileSync(join(projects, 'proj-test', 'window.jsonl'), 'utf8').replaceAll('The window', 'The older copy')
+    for (const dir of ['a', 'z']) { mkdirSync(join(projects, dir)); const file = join(projects, dir, 'window.jsonl'); writeFileSync(file, other); utimesSync(file, T / 1000, T / 1000) }
+    expect(found()).toEqual(all.slice(1)); writeFileSync(join(projects, 'proj-test', 'moved-over.jsonl'), `${readFileSync(join(projects, 'proj-test', 'moved-over.jsonl'), 'utf8')}${JSON.stringify({ type: 'assistant', cwd: join(work, 'below'), entrypoint: 'cli' })}\n`); expect(found()).toEqual(all.slice(1))
+    // It is gone on with, and closed again.
+    seedClaudeLog(home, 'window', work, { title: 'The new name', at: T + 20, by: ['cli', 'cli'] }); expect(found()?.[0]).toEqual({ ...one('window', T + 20), name: 'The new name' })
+    for (let i = 0; i < 31; i++) seedClaudeLog(home, `many-${String(i)}`, work, { at: T + 100 + i, by: ['cli', 'cli'] })
+    const many = found()!; expect(many).toHaveLength(30); expect([many[0]!.at, many[29]!.at]).toEqual([T + 130, T + 101])
+  })
+
+  it('finds one in which a person only looked, beside what cannot be read, and behind more logs than are read at once', () => {
+    const root = tmpDir('closed-behind-'), home = join(root, 'home'), work = join(root, 'work'), T = 1_790_000_000_000, raw = ({ id }: { id: string }): string => id.slice('claude-code:'.length); mkdirSync(join(home, '.claude', 'sessions'), { recursive: true })
+    const looks = (probe = createClosedSessionProbe({ processes: () => undefined }), look = () => probe.windows(home, 'claude-code', { open: new Set(), since: T - 1000, leaves: () => false })) => ({ look, windows: () => look()?.sessions.map(raw), list: () => probe.list(home, { harnesses: ['claude-code'], validateFolder: folder => folder }).map(raw) }), { windows, list } = looks()
+    // Programs began both of them. Then a person opened one in a window, and closed it without a word: nothing says so but a row that no program writes.
+    const looked = seedClaudeLog(home, 'looked', work, { at: T, by: ['sdk-ts', 'sdk-ts'] }), adds = (file: string, ...types: string[]): void => { appendFileSync(file, types.map(type => `${JSON.stringify({ type })}\n`).join('')) }
+    adds(seedClaudeLog(home, 'script', work, { at: T + 1, by: ['sdk-ts', 'sdk-ts'] }), 'mode', 'cost-state'); expect([windows(), list()]).toEqual([[], []]); adds(looked, 'cost-state', 'mode', 'permission-mode', 'api-request-route', 'cost-state'); expect([windows(), list()]).toEqual([['looked'], ['looked']])
+    // A program went on with it afterwards: that leaves it the person's.
+    appendFileSync(looked, `${JSON.stringify({ type: 'assistant', entrypoint: 'sdk-cli' })}\n`); expect([windows(), list()]).toEqual([['looked'], ['looked']])
+    // So does what its first line says, however much a program wrote behind it.
+    const begun = seedClaudeLog(home, 'begun', work, { at: T - 1, by: ['cli', 'sdk-ts'] }); appendFileSync(begun, ['x'.repeat(70_000), ''].map(text => `${JSON.stringify({ type: 'assistant', entrypoint: 'sdk-ts', timestamp: new Date(T - 1).toISOString(), text })}\n`).join('')); expect([windows(), list()]).toEqual([['looked', 'begun'], ['looked', 'begun']]); rmSync(begun)
+    const locked = join(home, '.claude', 'projects', 'locked'); mkdirSync(locked, { mode: 0 }); try { expect([windows(), list()]).toEqual([['looked'], ['looked']]) } finally { chmodSync(locked, 0o700) }
+    // While its log cannot be read nobody can tell. Once it can, it is there, though its file is as it was.
+    const later = looks(); chmodSync(looked, 0); try { expect([later.windows(), later.list()]).toEqual([[], []]) } finally { chmodSync(looked, 0o600) } expect([later.windows(), later.list()]).toEqual([['looked'], ['looked']])
+    // What a log told is forgotten when it is gone: another one in its place is read, however much its file is like the first.
+    const text = readFileSync(looked, 'utf8'), put = (what: string): void => { writeFileSync(looked, what); utimesSync(looked, T / 1000, T / 1000) }, names = (): unknown => later.look()!.sessions.map(({ name }) => name); put(text); expect(names()).toEqual(['hello world']); rmSync(looked); expect(names()).toEqual([]); put(text.replace('hello world', 'howdy world')); expect(names()).toEqual(['howdy world']); put(text)
+    // More than a thousand scripts ran after it. One look reads so many logs and no more; the next one goes on behind them.
+    utimesSync(looked, T / 1000, T / 1000); expect(windows()).toEqual(['looked']); for (let i = 0; i < 1001; i++) seedClaudeLog(home, `s-${String(i)}`, work, { at: T, by: ['sdk-cli', 'sdk-cli'] })
+    for (const look of [looks().windows, looks().list]) expect([look(), look(), look()]).toEqual([[], ['looked'], ['looked']]); const again = looks(); expect([again.look()!.more, again.look()!.more]).toEqual([true, false])
+    // Whoever knew it before goes on telling of it meanwhile.
+    expect(windows()).toEqual(['looked'])
+  })
+
+  it('tells which conversations a person had in a window of Antigravity that is closed, and leaves its folder as it is', () => {
+    const root = tmpDir('closed-agy-'), home = join(root, 'home'), work = join(root, 'work'), out = join(root, 'left out'), agyDir = join(home, '.gemini', 'antigravity-cli'), list = join(agyDir, 'conversation_summaries.db'), T = 1_800_000_000_000, probe = createClosedSessionProbe()
+    const found = (open: readonly string[] = []) => probe.windows(home, 'antigravity', { open: new Set(open.map(id => `antigravity:${id}`)), since: T - 1000, leaves: folder => folder === out })?.sessions
+    const seed = (rawId: string, more: Parameters<typeof seedAgyConv>[3] & { folder?: string; log?: false } = {}): void => {
+      const { folder = work, log, ...opts } = more, logs = join(agyDir, 'brain', rawId, '.system_generated', 'logs')
+      seedAgyConv(home, rawId, folder, { title: `The ${rawId}`, at: T, ...opts }); if (log !== false) { mkdirSync(logs, { recursive: true }); writeFileSync(join(logs, 'transcript_full.jsonl'), '') }
+    }
+    expect(found()).toEqual([])
+    seed('one', { at: T + 1 }); seed('two', { at: T + 2 }); seed('old', { at: T - 1000 }); seed('helper', { nonTopLevel: 1 }); seed('child', { parent: 'one' }); seed('silent', { log: false }); seed('out', { folder: out }); seed('out-too', { also: out }); seed('nowhere')
+    const list1 = new DatabaseSync(list); list1.exec("UPDATE conversation_summaries SET workspace_uris = '[]' WHERE conversation_id = 'nowhere'"); list1.close()
+    const one = (rawId: string, at: number) => ({ id: `antigravity:${rawId}`, name: `The ${rawId}`, folder: work, at }), was = new DatabaseSync(list); was.exec('PRAGMA journal_mode = WAL'); was.close()
+    const names = readdirSync(agyDir); expect(names.filter(name => /-(wal|shm)$/.test(name))).toEqual([]); expect(found()).toEqual([one('two', T + 2), one('one', T + 1)]); expect(found(['two'])).toEqual([one('one', T + 1)]); expect(readdirSync(agyDir)).toEqual(names)
+    // While a program of Antigravity's has its list open, what it wrote last stands beside it.
+    const open = new DatabaseSync(list); try { open.exec("UPDATE conversation_summaries SET title = 'The other name' WHERE conversation_id = 'one'"); expect(found(['two'])).toEqual([{ ...one('one', T + 1), name: 'The other name' }]) } finally { open.close() }
+    rmSync(list); mkdirSync(list); expect(found()).toBeUndefined()
   })
 
   it('ACP_HARNESSES antigravity adopt args point --gemini-dir at owner store and --cli_dir_name at our isolated settings dir', () => {
