@@ -2,8 +2,8 @@
  * `a2a-net serve` — the A2A network layer as a standalone node, without a DSH instance
  * (owner request 2026-11-04: the network must not go down when a DSH host restarts).
  *
- * It boots the same plugin a DSH host runs, in a bare cordis context with only the four
- * services the network layer needs (system prompt, tool runtime, timer, web server) and no
+ * It boots the same plugin a DSH host runs, in a bare cordis context with only the three
+ * services the network layer needs (system prompt, tool runtime, web server) and no
  * sessions: cards and OriginClaim, the peer directory, CLI deposits and mailboxes, one-hop
  * forwarding, canvas ownership, the task ledger, the state face and the workbench. Delivering
  * to an AI session still needs a DSH host — this node forwards there like any home host.

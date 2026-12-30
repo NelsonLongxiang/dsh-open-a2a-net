@@ -7,7 +7,7 @@
  */
 import { mkdtempSync, cleanupBeforeTempDirs } from '../temp-dirs.ts'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { generateKeyPairSync, createHash, createPrivateKey } from 'node:crypto'
+import { generateKeyPairSync, createHash, createPrivateKey, randomBytes } from 'node:crypto'
 import { mkdirSync, readFileSync, writeFileSync, readdirSync } from 'node:fs'
 import { ServerResponse } from 'node:http'
 import { totalmem } from 'node:os'
@@ -2342,10 +2342,10 @@ describe('a2a control-route authorization', () => {
       }
     })
 
-    it('7. #1450: on DSH 0.3.0, where each login has a Peer of its own, the owner\'s browser passes, an API client and a guest do not', async () => {
+    it.each(['connection.authentication', 'connection:authentication'])('7. #1450: since DSH 0.3.0, where each login has a Peer of its own (%s), the owner\'s browser passes, an API client and a guest do not', async name => {
       const ctx = new Context(), routes: { path: string; handler: (req: FakeReq, res: FakeRes) => void }[] = []
       for (const service of [SystemPrompt, ToolRuntime, TimerService]) await ctx.plugin(service as never)
-      const openDirectory = await mockSignInOf030(ctx)
+      const openDirectory = await mockSignInOf030(ctx, name)
       ctx.provide('webServer', { register: (route: typeof routes[number]) => { routes.push(route); return () => {} } } as never)
       // As a plugin of the host's, which may use only what it asked for.
       const plugin = await ctx.plugin({ name: 'a2a', inject: ['tools', 'systemPrompt', 'webServer'], apply: (inner: Context) => { apply(inner, makeConfig({ sessionNodes: true, apiKey: 'sekrit' })) } })
@@ -2700,6 +2700,34 @@ describe('#1420 host retirement scheduling', () => {
       await ctx.fiber.dispose()
       await vi.advanceTimersByTimeAsync(60 * 60_000)
       expect(pass).toHaveBeenCalledTimes(3)
+    } finally {
+      await ctx.fiber.dispose()
+      vi.useRealTimers()
+      pass.mockRestore()
+    }
+  }, 60_000)
+
+  it('knows a ticket folder that a schedule names through its workspace, and cannot tell while the workspaces cannot be read', async () => {
+    const ctx = new Context(), ticket = randomBytes(16).toString('hex')
+    cleanupBeforeTempDirs(() => ctx.fiber.dispose())
+    await ctx.plugin(SystemPrompt)
+    await ctx.plugin(ToolRuntime)
+    let readable = true
+    ctx.provide('schedule' as never, { catalog: async () => [{ id: 's1', title: 'nightly', prompt: 'look', target: { kind: 'new', create: { workspaceId: 'ws-1' } } }] } as never)
+    ctx.provide('workspaceRegistry' as never, {
+      list: () => { if (!readable) throw new Error('not read'); return [{ id: 'ws-1', title: 'one', defaultEnvironmentId: 'env-1', sessionIds: [] }] },
+      archivedSessionIds: [],
+      environments: { get: () => ({ resources: [{ kind: 'dir', path: `/w/a2a-tickets/2026-12/${ticket}` }] }) },
+    } as never)
+    const pass = vi.spyOn(TicketDirRetirer.prototype, 'pass').mockResolvedValue(undefined)
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] })
+    try {
+      apply(ctx, makeConfig({ superagent: true, superagentTicketDirRetire: 'report', superagentTicketDirPurge: 'report' }))
+      await vi.advanceTimersByTimeAsync(10 * 60_000)
+      const { d } = pass.mock.contexts[0] as unknown as { d: { scheduledIds(): Promise<Set<string> | undefined> } }
+      expect([...await d.scheduledIds() ?? []]).toContain(ticket)
+      readable = false
+      expect(await d.scheduledIds()).toBeUndefined()
     } finally {
       await ctx.fiber.dispose()
       vi.useRealTimers()

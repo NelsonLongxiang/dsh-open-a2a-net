@@ -15,7 +15,12 @@ export type DshOpenResult =
   | { readonly ok: false; readonly status: number; readonly code: string; readonly why?: string; readonly error: string }
 
 interface HostController { create?(req: { readonly sessionId: string; readonly workspaceId: string; readonly agentPreset?: string }): Promise<{ readonly sessionId: string; readonly agentPreset?: string }> }
-interface HostWorkspaces { list(): readonly { readonly id: string; readonly title: string; readonly path: string; readonly sessionIds: readonly string[] }[]; readonly archivedSessionIds: readonly string[] }
+interface HostWorkspace { readonly id: string; readonly title: string; readonly path?: string; readonly defaultEnvironmentId?: string; readonly sessionIds: readonly string[] }
+export interface HostWorkspaces {
+  list(): readonly HostWorkspace[]
+  readonly archivedSessionIds: readonly string[]
+  readonly environments?: { get(id: string): { readonly resources: readonly { readonly kind: string; readonly path?: string }[] } | undefined }
+}
 /** One that is `broken` cannot run a session. */
 interface HostPresets { list(): Promise<readonly { readonly id: string; readonly name?: string; readonly broken?: string }[]>; readonly defaultId?: string }
 
@@ -33,19 +38,28 @@ export interface DshOpenDeps {
   readonly warn: (message: string) => void
 }
 
+/** The folders of a workspace, first the one a new session starts in: its `path` up to DSH 0.3, from 0.4.0 on the directories of its environment. */
+export function workspaceFolders(registry: HostWorkspaces, { path, defaultEnvironmentId }: HostWorkspace): readonly string[] {
+  if (path !== undefined) return [path]
+  const resources = defaultEnvironmentId === undefined ? undefined : registry.environments?.get(defaultEnvironmentId)?.resources
+  return (resources ?? []).flatMap(resource => resource.kind === 'dir' && resource.path !== undefined ? [resource.path] : [])
+}
+
 /**
  * The host's workspaces, in the order it keeps them, and its presets. A workspace names the preset its latest session
- * ran, or the host's own choice. @returns undefined when this version of the host offers no way to open a session.
+ * ran, or the host's own choice; one whose folder is not known is left out. @returns undefined when this version of the host offers no way to open a session.
  */
 export async function dshOpenInfo(d: DshOpenDeps): Promise<DshOpenInfo | undefined> {
   const registry = d.service('workspaceRegistry') as HostWorkspaces | undefined, offered = d.service('agentPresets') as HostPresets | undefined
   if (registry === undefined || typeof (d.service('sessionController') as HostController | undefined)?.create !== 'function') return undefined
   const presets = (await offered?.list() ?? []).filter(row => row.broken === undefined).map(({ id, name }) => ({ id, name: name ?? id })), usable = new Set(presets.map(p => p.id))
   const archived = new Set(registry.archivedSessionIds), at = d.mtimes()
-  const workspaces = registry.list().map(({ id, title, path, sessionIds }) => {
+  const workspaces = registry.list().flatMap(workspace => {
+    const { id, title, sessionIds } = workspace, [path] = workspaceFolders(registry, workspace)
+    if (path === undefined) return []
     const latest = sessionIds.filter(session => !archived.has(session)).sort((a, b) => (at.get(b) ?? 0) - (at.get(a) ?? 0))
     const preset = [...latest.map(session => d.presetOf(session)), offered?.defaultId].find(p => p !== undefined && usable.has(p))
-    return { id, title, path, ...(preset !== undefined ? { preset } : {}) }
+    return [{ id, title, path, ...(preset !== undefined ? { preset } : {}) }]
   })
   return { workspaces, presets }
 }

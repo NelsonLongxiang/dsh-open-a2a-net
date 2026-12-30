@@ -209,6 +209,7 @@ import { registerSessionLogFaces } from './faces/session-log.ts'
 import { registerUserSessionFaces } from './faces/user-sessions.ts'
 import { registerDeskFaces } from './faces/desk.ts'
 import { DESK_DISPOSE_TIMEOUT_MS, DeskService, isDeskSessionId, normalizeDesks, type DeskDefaultModel } from './desk.ts'
+import { workspaceFolders, type HostWorkspaces } from './dsh-open.ts'
 import { hostSessionTitle } from './user-session-rename.ts'
 import { MachineReports } from './machine-reports.ts'
 import { OwnerAsks, type Asking } from './owner-asks.ts'
@@ -850,8 +851,9 @@ export function apply(ctx: Context, bootConfig: Config): void {
   configureOwnerDelegates(ownerDelegates)
   // #1213: the owner surface's 401/403 refusals, kept apart from the accepted-use audit above.
   configureOwnerRefusalAudit(new OwnerRefusalAudit(join(home, 'a2a', 'owner-refusals-audit.jsonl')))
-  // #1450: a host up to DSH 0.2.2 does not have the second service, and this never runs.
-  ctx.inject(['connection', 'connection.authentication'] as never, signIn => {
+  // #1450: a host up to DSH 0.2.2 does not have the second service, and this never runs. DSH 0.3 has it with a dot; 0.4.0 has it with a
+  // colon and takes the dot for one, which a later version will not.
+  for (const authentication of ['connection.authentication', 'connection:authentication']) ctx.inject(['connection', authentication] as never, signIn => {
     const devices = (): { lookup(peer: object): unknown } | undefined => signIn.get('deviceHub' as never)
     configureOwnerHost({ connection: signIn.get('connection'), signedIn: peer => peer.principal?.kind === 'owner' && devices()?.lookup(peer) !== undefined })
     return () => { configureOwnerHost(undefined) }
@@ -3940,7 +3942,11 @@ export function apply(ctx: Context, bootConfig: Config): void {
       let schedule: { catalog?: () => Promise<unknown> } | undefined
       try { schedule = ctx.get('schedule' as never) as typeof schedule } catch { return undefined }
       if (typeof schedule?.catalog !== 'function') return timers
-      try { const items = await schedule.catalog(); return Array.isArray(items) ? new Set([...timers, ...scheduleTicketIds(items)]) : undefined } catch { return undefined }
+      try {
+        const items = await schedule.catalog(), registry = ctx.get('workspaceRegistry' as never) as HostWorkspaces | undefined
+        const workspaces = new Map(registry?.list().map(workspace => [workspace.id, workspaceFolders(registry, workspace)]))
+        return Array.isArray(items) ? new Set([...timers, ...scheduleTicketIds(items, workspaces)]) : undefined
+      } catch { return undefined }
     },
     log: line => logger.info(line),
     // #1420 slice 2c: in the same pass, rebuildable middleware and the tmp/ scratch of ended tickets (ticket-dir-purge.ts).
