@@ -243,7 +243,7 @@ export const HARNESSES = {
   'claude-code': { byDefault: true, sendTo: ['win32'], untilQueued: 'step', ways: { steer: true, queue: true, stop: true, recall: true }, sessions: claudeCodeSessions, log: claudeCodeLog, tells: claudeCodeTells, shell: 'CLAUDE_CODE_SESSION_ID' },
   antigravity: { byDefault: true, untilQueued: 'turn', ways: { steer: true, queue: true, stop: true, recall: true }, sessions: antigravitySessions, log: antigravityLog, tells: antigravityTells, shell: 'ANTIGRAVITY_CONVERSATION_ID' },
   codex: indexed('codex', { sendTo: ['win32', 'darwin'] }),
-  'pi-web': indexed('pi-web', { sendTo: ['win32'], untilQueued: 'turn' }),
+  'pi-web': indexed('pi-web', { sendTo: ['win32', 'darwin'], untilQueued: 'turn' }),
 }
 
 /** Validate `--sources`: default sources keep existing windows first when approaching the host's report limit. */

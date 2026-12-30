@@ -447,5 +447,26 @@ describe('reporter-held window queue (TASK-172 Step 2)', () => {
     }) + '\n')
     const sAfterCrash = makeSayer()
     expect(sAfterCrash.heldQueued(PI)).toEqual([])
+
+    // 8. Recall vs flush race through real pi-web native flush path: never returns recalled:true once sendNative begins!
+    let markStarted!: () => void, releaseSend!: () => void
+    const sendStarted = new Promise<void>(resolve => { markStarted = resolve })
+    const sRace = sayer(home, folder, () => undefined, {
+      now: () => now,
+      logOf: () => logPath,
+      native: (id: string) => id !== PI ? undefined : (async (_text: string, helpers: { begun?: (size: number, row: object) => void }) => {
+        helpers.begun?.(statSync(logPath).size, { id: PI, state: 'idle' })
+        markStarted()
+        await new Promise<void>(r => { releaseSend = r })
+        return { delivered: 'steered' }
+      }),
+    })
+    expect(await sRace({ session: PI, text: 'pi race msg', mode: 'queue', request_id: 'pi-race-1', browser: BROWSER, speaker: OWNER, by: 'del-A' })).toEqual({ delivered: 'queued', until: 'turn' })
+    const flushPromise = Promise.all(sRace.flushHeld([{ id: PI, state: 'idle' }]))
+    await sendStarted
+    const recallPromise = sRace.recallHeld(PI, 'pi-race-1', 'del-A')
+    releaseSend()
+    const [recallOut] = await Promise.all([recallPromise, flushPromise])
+    expect(recallOut).toEqual({ ok: true, recalled: false, why: 'read' })
   })
 })
