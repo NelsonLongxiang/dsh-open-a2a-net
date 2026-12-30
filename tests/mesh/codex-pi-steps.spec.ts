@@ -300,6 +300,7 @@ describe('Codex and Pi Web step events in eventsPageOf', () => {
       { timestamp: t0, type: 'message', id: 'a1', parentId: 'u1', message: { role: 'assistant', content: [
         { type: 'thinking', thinking: `Checking PASSWORD="${piThinkSecret}"` },
         { type: 'toolCall', id: 'pt1', name: 'bash', arguments: { command: `PASSWORD="${piArgSecret}" run`, nested: { secret: `secret="${piArgSecret}"` } } },
+        { type: 'toolCall', id: 'pt2', name: 'mcp_auth', arguments: { api_key: 'PiApiKey998877', password: 'PiJsonPass1234', token: 'piJsonTok1234abc' } },
       ], stopReason: 'toolUse' } },
       { timestamp: t0, type: 'message', id: 'r1', parentId: 'a1', message: { role: 'toolResult', toolCallId: 'pt1', toolName: 'bash', isError: false, content: [{ type: 'text', text: `PASSWORD="${piResSecret}"` }] } },
       { timestamp: t0, type: 'message', id: 'a2', parentId: 'r1', message: { role: 'assistant', content: [{ type: 'text', text: 'Done.' }], stopReason: 'stop' } },
@@ -307,14 +308,30 @@ describe('Codex and Pi Web step events in eventsPageOf', () => {
 
     const piPage = eventsPageOf['pi-web']!(piLog, { limit: 30, chars: 4000 })
     const piRaw = JSON.stringify(piPage)
-    for (const s of [piThinkSecret, piArgSecret, piResSecret]) {
+    for (const s of [piThinkSecret, piArgSecret, piResSecret, 'PiApiKey998877', 'PiJsonPass1234', 'piJsonTok1234abc']) {
       expect(piRaw).not.toContain(s)
     }
     expect(piRaw).toContain('〔已遮住〕')
     expect(readEventsPage(piPage)).toBeDefined()
+
+    // Codex MCP / custom tool JSON key-value secrets (api_key / password / token as object keys)
+    const kvLog = tempFile('kv-secrets-codex.jsonl', [
+      { timestamp: t0, type: 'session_meta', payload: { id: '019b67d2-1071-70a6-b254-0123456789ab', source: 'cli' } },
+      { timestamp: t0, type: 'event_msg', payload: { type: 'user_message', message: 'Auth' } },
+      { timestamp: t0, type: 'response_item', payload: { type: 'function_call', call_id: 'kv1', name: 'mcp_login', namespace: 'auth', arguments: JSON.stringify({ api_key: 'McpApiKey998877', password: 'McpPassword1234', token: 'mcpToken1234abc' }) } },
+      { timestamp: t0, type: 'response_item', payload: { type: 'custom_tool_call', call_id: 'kv2', name: 'custom_auth', input: { api_key: 'CustApiKey998877', password: 'CustPass1234', token: 'custToken1234abc' } } },
+      { timestamp: t0, type: 'event_msg', payload: { type: 'agent_message', phase: 'final_answer', message: 'Authed.' } },
+    ])
+    const kvPage = eventsPageOf.codex!(kvLog, { limit: 20, chars: 4000 })
+    const kvRaw = JSON.stringify(kvPage)
+    for (const s of ['McpApiKey998877', 'McpPassword1234', 'mcpToken1234abc', 'CustApiKey998877', 'CustPass1234', 'custToken1234abc']) {
+      expect(kvRaw).not.toContain(s)
+    }
+    expect(kvRaw.match(/〔已遮住〕/g)?.length).toBeGreaterThanOrEqual(6)
+    expect(readEventsPage(kvPage)).toBeDefined()
   })
 
-  it('handles malformed Codex lines safely: truncated line, unknown payload type, empty arguments, and invalid JSON arguments', () => {
+  it('handles malformed Codex and Pi Web lines safely: truncated line, unknown payload type, empty arguments, and invalid JSON arguments', () => {
     const t0 = '2026-12-28T10:00:00.000Z'
     const dir = mkdtempSync(join(tmpdir(), 'a2a-chat-bad-'))
     dirs.push(dir)
@@ -337,5 +354,21 @@ describe('Codex and Pi Web step events in eventsPageOf', () => {
     expect(raw).toContain('〔已遮住〕')
     expect(readEventsPage(page)).toBeDefined()
     expect(page.events.map(e => e.type)).toEqual(['user/message', 'assistant/message', 'assistant/message', 'assistant/message'])
+
+    // Pi Web malformed tail line + invalid JSON string arguments with secret
+    const piBadLog = join(dir, 'pi-bad.jsonl')
+    const piBadSecret = 'PiBadRawPass9876xyz'
+    writeFileSync(piBadLog, [
+      JSON.stringify({ timestamp: t0, type: 'session', id: '019b67d2-1071-70a6-b254-0123456789ab' }),
+      JSON.stringify({ timestamp: t0, type: 'message', id: 'u1', parentId: null, message: { role: 'user', content: 'Hi' } }),
+      JSON.stringify({ timestamp: t0, type: 'message', id: 'a1', parentId: 'u1', message: { role: 'assistant', content: [{ type: 'toolCall', id: 'pb1', name: 'bash', arguments: `{broken PASSWORD=\\"${piBadSecret}\\"` }, { type: 'text', text: 'Done.' }] } }),
+      '{"timestamp":"2026-12-28T10:00:05.000Z","type":"message","id":"trunc"', // truncated half-line at tail
+    ].join('\n'))
+    const piBadPage = eventsPageOf['pi-web']!(piBadLog, { limit: 30, chars: 4000 })
+    const piBadRaw = JSON.stringify(piBadPage)
+    expect(piBadRaw).not.toContain(piBadSecret)
+    expect(piBadRaw).toContain('〔已遮住〕')
+    expect(readEventsPage(piBadPage)).toBeDefined()
+    expect(piBadPage.events.map(e => e.type)).toEqual(['user/message', 'assistant/message'])
   })
 })
