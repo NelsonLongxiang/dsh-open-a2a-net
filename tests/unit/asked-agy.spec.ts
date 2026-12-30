@@ -40,8 +40,8 @@ describe.each(['Terminal', 'tmux'] as const)('the answer goes into the window of
   })
 
   it('what is passed over gets an empty box, or none of several: the last one as well, and all of them', async () => {
-    const d = await at({ by }); d.asked([WHERE, DAYS, WHEN]); expect(await d.answer([[[1]], [[]], [[]]])).toEqual(TAKEN); expect(d.got()).toEqual(['A1: in the hall\nA2: \nA3: '])
-    expect(d.typed()).toEqual([`${DOWN}\r`, '\r', `${DOWN}${DOWN}\r`, '\r'])
+    const d = await at({ by }); d.asked([WHERE, DAYS, WHEN]); expect(await d.answer([[[1]], [[]], [[]]])).toEqual(TAKEN); expect(d.got()).toEqual(['A1: in the hall\nA2: \nA3: ']); d.asked([WHERE, DAYS]); expect(await d.answer([[[]], [[]]])).toEqual(TAKEN); expect(d.got()[1]).toBe('A1: \nA2: ')
+    expect(d.typed()).toEqual([`${DOWN}\r`, '\r', `${DOWN}${DOWN}\r`, '\r', `${DOWN}${DOWN}${DOWN}\r`, '\r', '\r'])
   })
 })
 
@@ -60,8 +60,8 @@ it('own words go in as text: what begins like a command, control characters, the
 })
 
 it('a window breaks the texts as it likes, cuts the line of its keys short and shows a part of a long list', async () => {
-  const cabinets = Array.from({ length: 12 }, (_, n) => `cabinet ${String(n + 1)} at the wall behind the stairs, 💡\ufe0f second from the left`), d = await at(); d.asked([one('Which **cabinet** is the one for `lamps`, wires\nand the rest?', cabinets), WHERE], { columns: 24, fits: 4 })
-  expect(await d.answer([[[10]], [[0]]])).toEqual(TAKEN); expect(d.got()).toEqual([`A1: ${cabinets[10]!}\nA2: by the door`])
+  const cabinets = Array.from({ length: 12 }, (_, n) => `cabinet ${String(n + 1)} at the wall behind the stairs, 💡\ufe0f second from the left`), d = await at(); d.asked([one('Which **cabinet** is the one for `lamps`, wires\nand the rest?', cabinets), WHERE, WHERE], { columns: 24, fits: 4 })
+  expect(await d.answer([[[10]], [[0]], [[], 'nowhere']])).toEqual(TAKEN); expect(d.got()).toEqual([`A1: ${cabinets[10]!}\nA2: by the door\nA3: nowhere`])
   d.asked([one('Which one, then?', cabinets)], { fits: 4 }); d.hand(DOWN.repeat(12)); expect(await d.answer([[[7]]])).toEqual(TAKEN); expect(d.got()[1]).toBe(`A1: ${cabinets[7]!}`)
   // What is ticked in a row out of sight nobody can tell.
   d.asked([one('Which ones?', cabinets, true)], { fits: 4 }); const before = d.typed().length; expect(await d.answer([[[1]]])).toEqual(not('view')); expect(d.typed()).toHaveLength(before)
@@ -111,6 +111,10 @@ it('whoever answers first counts: one that was answered at the window is gone, a
   d.asked([WHERE, WHEN], { lag: 3_000 }); const none = d.answer([[[1]], [[1]]]); await d.moved(); d.log({ type: 'GENERIC', status: 'CANCELED', content: 'Step was canceled' }); expect(await none).toEqual(GONE)
 })
 
+it('a key that somebody presses in the same moment is not passed over in silence: the log has another answer then', async () => {
+  const d = await at(); d.asked([WHERE]); const { asks } = JSON.parse(readFileSync(join(d.home, '..', 'desk.json'), 'utf8')) as Desk; d.set({ asks: { ...asks!, on: [1] } }); expect(await d.answer([[[1]]])).toEqual(GONE); expect(d.typed()).toEqual([`${DOWN}\r`]); expect(d.got()).toEqual(['A1: ✓ on the shelf'])
+})
+
 it('is noted before the first key, without a word of the question or the answer', async () => {
   const d = await at(); d.asked([WHERE]); await d.answer([[[], 'nowhere']]); expect(d.notes()).toEqual([{ at: expect.any(String), do: 'answer', session: ONE, window: 'Terminal ttys901' }]); expect(d.logged).toEqual([])
 })
@@ -134,15 +138,17 @@ describe('what is asked, from the log', () => {
     expect(d.askedOf(asks, true)).toEqual([{ what, since: asks.since, key, questions: [of(WHERE, '0', false), of(DAYS, '1', true)] }]); expect(d.askedOf(asks, false)).toEqual([{ what, since: asks.since }]); expect(d.askedOf(undefined, true)).toEqual([])
     // Between two of the same words nobody can tell which is meant; and a question that is made otherwise only stands in the window.
     d.asked([one('Which?', ['this', 'this'])]); expect(d.askedOf(d.asks(), true)).toEqual([{ what: 'Which?', since: expect.any(Number) }])
-    for (const questions of [[], [{ question: ' ', options: ['a'] }], [{ question: 'Which?', options: [{ label: 'a' }] }], [{ question: 'Which?' }], { question: 'Which?' }]) {
+    for (const questions of [[], [{ question: ' ', options: ['a'] }], [{ question: 'Which?', options: [{ label: 'a' }] }], [{ question: 'Which?' }], [{ question: 'Which?', options: [], is_multi_select: true }], { question: 'Which?' }]) {
       d.log({ type: 'PLANNER_RESPONSE', step_index: 5, created_at: '2026-01-01T00:00:00Z', tool_calls: [{ name: 'ask_question', args: { questions } }] }); expect(d.asks(), JSON.stringify(questions)).toEqual({ key: '5-1767225600000', since: 1_767_225_600_000 }); expect(d.askedOf(d.asks(), true)).toEqual([])
       expect(await d.answer([[[0]]])).toEqual(GONE)
     }
   })
 
   it('is news when it has come or gone since it was told of', async () => {
-    const d = await at(), { watch } = d, row = (asks?: object): object => ({ harness: 'antigravity', id: ONE, state: 'idle', ...(asks === undefined ? {} : { asks: () => asks }) }); expect(watch.news()).toBe(false); watch.told([row(), { harness: 'claude-code', id: 'claude-code:one' }, { harness: 'antigravity', id: 'antigravity:none' }]); expect(watch.news()).toBe(false)
-    d.log({ type: 'USER_INPUT', content: 'go' }); expect(watch.news()).toBe(false); d.asked([WHERE]); expect(watch.news()).toBe(true); expect(watch.news()).toBe(false); d.hand('\r'); expect(watch.news()).toBe(true)
+    const d = await at(), { watch } = d, row = (asks?: object): object => ({ harness: 'antigravity', id: ONE, state: 'idle', ...(asks === undefined ? {} : { asks: () => asks }) }); expect(watch.news()).toBe(false); watch.told([{ harness: 'antigravity', id: 'antigravity:none' }, { harness: 'claude-code', id: 'claude-code:one' }, row()]); expect(watch.news()).toBe(false)
+    d.log({ type: 'USER_INPUT', content: 'go' }); expect(watch.news()).toBe(false); d.asked([WHERE]); expect(watch.news()).toBe(true); expect(watch.news()).toBe(false)
+    // A log that has not grown is not read again.
+    const text = readFileSync(d.record, 'utf8'); writeFileSync(d.record, text.replace('"ask_question"', '"ask_nothing."')); expect(watch.news()).toBe(false); writeFileSync(d.record, text); d.hand('\r'); expect(watch.news()).toBe(true)
     // One that had come before it was told of is news too, unless that was told.
     d.asked([WHEN]); watch.told([row()]); expect(watch.news()).toBe(true); watch.told([row(d.asks())]); expect(watch.news()).toBe(false); watch.told([{ ...row(), why: 'exited' }]); expect(watch.news()).toBe(false)
     const { agyAsks } = await import('../../cli/asked-agy.mjs'), bare = agyAsks(mkdtempSync(join(tmpdir(), 'a2a-bare-'))); bare.told([row()]); expect(bare.news()).toBe(false)
