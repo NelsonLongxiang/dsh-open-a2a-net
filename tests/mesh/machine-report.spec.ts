@@ -633,3 +633,85 @@ it('at the port of A2A\'s own the audit keeps no more of a machine that reports 
   expect(await read).toMatchObject({ status: 200, events: [] })
   expect(audit(n).map(line => line.action)).toEqual(['session.report', 'read'])
 })
+
+it('reports open Windows Antigravity sessions read-only to a real host and serves their transcript pages without lsof', async () => {
+  const n = await host(), owner = token(n), repTok = token(n, 'session.report')
+  const root = mkdtempSync(join(tmpdir(), 'a2a-win-agy-e2e-')), home = join(root, 'win-user'), cli = join(root, 'cli')
+  const winSys = join(root, 'Windows'), psDir = join(winSys, 'System32', 'WindowsPowerShell', 'v1.0')
+  const convId = '77777777-7777-4777-8777-777777777777'
+  mkdirSync(cli, { recursive: true }); mkdirSync(psDir, { recursive: true })
+  conversation(home, convId, [
+    { type: 'USER_INPUT', content: '<USER_REQUEST>\n帮我看下线上日志\n</USER_REQUEST>' },
+    { type: 'PLANNER_RESPONSE', content: 'Windows agy 已排查完成' },
+  ], { title: '"Windows Agy 排查"', isOpen: false })
+  writeFileSync(join(home, '.gemini', 'antigravity-cli', 'conversation_summaries.db-shm'), '')
+  writeFileSync(join(home, '.gemini', 'antigravity-cli', 'history.jsonl'), `${JSON.stringify({ conversationId: convId, workspace: 'C:\\work\\win-demo', display: 'init', timestamp: T0 })}\n`)
+  const psHelper = join(root, 'fake-ps.cjs')
+  writeFileSync(psHelper, `const fs = require('node:fs'), path = require('node:path'), args = process.argv.slice(2);
+if (args.some(a => a.endsWith('windows-locks.ps1'))) {
+  const req = JSON.parse(fs.readFileSync(0, 'utf8') || '{}'), out = {};
+  for (const p of (req.locks || [])) if (path.basename(p, '.lock') === ${JSON.stringify(convId)}) out[${JSON.stringify(convId)}] = ${String(process.pid)};
+  console.log(JSON.stringify(out));
+} else console.log('4C4C4544');
+`)
+  writeFileSync(join(psDir, 'powershell.exe'), `#!/bin/sh\nNODE_OPTIONS= exec ${JSON.stringify(process.execPath)} ${JSON.stringify(psHelper)} "$@"\n`, { mode: 0o755 })
+  writeFileSync(join(cli, 'owner-delegates.json'), JSON.stringify({ homes: { [n.baseUrl]: { token: repTok, id: 'd-win', name: 'win-fixture' } } }))
+  const winPreload = `Object.defineProperty(process, "platform", { value: "win32" })`
+  const program = spawn(process.execPath, [join(process.cwd(), 'cli', 'a2a.mjs'), 'user', 'report', '--sources', 'antigravity', '--interval', '10', '--home', n.baseUrl], {
+    env: {
+      PATH: psDir,
+      HOME: home,
+      USERPROFILE: home,
+      SystemRoot: winSys,
+      A2A_CLI_HOME: cli,
+      NODE_OPTIONS: `--import data:text/javascript,${encodeURIComponent(winPreload)}`,
+    },
+  }), ended = once(program, 'close')
+  let printed = ''
+  for (const stream of [program.stdout, program.stderr]) stream.on('data', chunk => { printed += String(chunk) })
+  open.push(async () => { program.kill(); await ended })
+
+  let found!: Record<string, any>
+  await vi.waitFor(async () => {
+    const res = await list(n, owner)
+    found = res.sessions.find((s: { id: string }) => s.id === `antigravity:${convId}`)
+    expect(found?.can, printed).toEqual(['read'])
+  }, { timeout: 15_000, interval: 100 })
+  expect(found).toMatchObject({
+    id: `antigravity:${convId}`,
+    harness: 'antigravity',
+    name: 'Windows Agy 排查',
+    state: 'idle',
+    can: ['read'],
+    said: { text: 'Windows agy 已排查完成' },
+  })
+  // Standard 5: reported session row leaks no local PID or filesystem path.
+  expect(found).not.toHaveProperty('pid')
+  expect(JSON.stringify(found)).not.toContain(home)
+  expect(JSON.stringify(found)).not.toContain(winSys)
+  expect(JSON.stringify(found)).not.toContain('powershell.exe')
+  // Standard 1: read-only Windows Antigravity row refuses prompt, stop, and answer at the real host.
+  const voice = token(n, 'session.prompt', 'session.owner-voice'), stopTok = token(n, 'session.stop')
+  const ownerSpeaker = { kind: 'owner', id: 'u-1', name: 'Owner' }, browser = { id: 'b'.repeat(40), name: 'Chrome' }
+  const promptRes = await fetch(`${n.baseUrl}/__dsh_a2a/user/session/prompt`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'X-DSH-Owner-Delegate': voice },
+    body: JSON.stringify({ id: `antigravity:${convId}`, mode: 'steer', text: 'blocked', request_id: 'win-agy-p1', speaker: ownerSpeaker, browser }),
+  })
+  expect(promptRes.status).toBe(409)
+  expect(await promptRes.json()).toMatchObject({ ok: false, code: 'window', why: 'off' })
+  const stopRes = await fetch(`${n.baseUrl}/__dsh_a2a/user/session/stop`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'X-DSH-Owner-Delegate': stopTok },
+    body: JSON.stringify({ id: `antigravity:${convId}`, request_id: 'win-agy-s1' }),
+  })
+  expect(stopRes.status).toBe(409)
+  const answerRes = await fetch(`${n.baseUrl}/__dsh_a2a/user/session/answer`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'X-DSH-Owner-Delegate': voice },
+    body: JSON.stringify({ id: `antigravity:${convId}`, key: 'k-1', answers: [{ id: '0', selected: ['a'] }], request_id: 'win-agy-a1', speaker: ownerSpeaker, browser }),
+  })
+  expect(answerRes.status).toBe(409)
+  const got = await page(n, owner, `antigravity:${convId}`)
+  expect(got).toMatchObject({ status: 200, ok: true, id: `antigravity:${convId}`, format: 'events', now: { state: 'idle' } })
+  expect(got.events.map((e: { type: string }) => e.type)).toEqual(['user/message', 'assistant/message'])
+  expect(got.events[0].data.content[0].text).toBe('帮我看下线上日志')
+  expect(got.events[1].data.message.content[0].text).toBe('Windows agy 已排查完成')
+}, 40_000)

@@ -491,7 +491,7 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
 
   /** The window of a session, to type into it: how the session stands, and how to look at both again. Or `why` nothing can be typed there. A console is opened by `open`. */
   const windowOf = async (session, open) => {
-    const [harness, own] = session.split(':'), program = PROGRAMS[harness], rows = () => HARNESSES[harness].sessions(home).find(row => row.id === session)
+    const [harness, own] = session.split(':'), program = PROGRAMS[harness], rows = () => HARNESSES[harness].sessions(home, [], own).find(row => row.id === session)
     /** How the session stands, its process and what shows its window; or why nothing can be typed there. */
     const stands = was => {
       const row = program === undefined ? undefined : rows()

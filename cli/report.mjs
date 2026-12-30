@@ -7,9 +7,10 @@
  * and holds a lock file open for each one that is open (both in ~/.gemini/antigravity-cli). None of it is documented. It is
  * read and never written, and what is missing in it is left out of the row.
  */
-import { execFileSync, spawnSync } from 'node:child_process'
-import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { basename, join } from 'node:path'
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
+import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { basename, isAbsolute, join, relative, sep } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { harnessId } from './harness.mjs'
 
 const SAID_MAX = 2000
@@ -176,9 +177,213 @@ export function claudeCodeSessions(home, skip = []) {
 }
 
 const antigravity = (home, ...parts) => join(home, '.gemini', 'antigravity-cli', ...parts)
+const ANTIGRAVITY_ID = /^(?!\.)(?!.*\.\.)[^\\/\0-\x1f:]{1,128}$/
+const PBTXT_MAX_BYTES = 256 * 1024
+const DB_MAX_BYTES = 64 * 1024 * 1024
+const LOCK_MAX_BYTES = 1024 * 1024
+const WIN_LOCKS_TIMEOUT_MS = 10_000
+const WIN_LOCKS_TTL_MS = 60_000
+const WIN_LOCKS_IDLE_TTL_MS = 600_000
+const WIN_LOCKS_STALE_GRACE_MS = 120_000
+const WIN_LOCKS_STDOUT_MAX = 4 * 1024 * 1024
+
+/** Per-home cache for Windows Antigravity lock probes: `-shm` + lock-name fingerprint, 60s/10m TTL, single-flight, 2m stale grace. */
+const winLockCache = new Map()
+
+/** Verify `path` is a single-link regular file strictly inside a real directory `root`, without following symlinks or junctions. */
+function regularFile(root, path, maxBytes) {
+  try {
+    const rootStat = lstatSync(root)
+    if (!rootStat.isDirectory()) return undefined
+    const rel = relative(root, path)
+    if (!rel || isAbsolute(rel) || rel.split(sep).includes('..')) return undefined
+    const stat = lstatSync(path)
+    if (!stat.isFile() || stat.nlink !== 1) return undefined
+    if (maxBytes !== undefined && stat.size > maxBytes) return undefined
+    if (realpathSync.native(path) !== join(realpathSync.native(root), rel)) return undefined
+    return stat
+  } catch { return undefined }
+}
+
+/** Parse a local `file:` URI into a local filesystem path, rejecting remote hosts and non-file schemes. */
+function localFileUri(uri) {
+  if (typeof uri !== 'string' || !uri.startsWith('file:')) return undefined
+  try {
+    const parsed = new URL(uri)
+    if (parsed.protocol !== 'file:' || (parsed.hostname !== '' && parsed.hostname !== 'localhost')) return undefined
+    // Handle Windows drive URIs (`file:///C:/...`) consistently even when running in simulated win32 tests on POSIX.
+    if (process.platform === 'win32' && /^\/[A-Za-z]:\//.test(parsed.pathname)) {
+      return decodeURIComponent(parsed.pathname.slice(1)).replace(/\//g, '\\')
+    }
+    return fileURLToPath(parsed)
+  } catch { return undefined }
+}
+
+/** Tail-bounded read of a regular file (never allocates more than `maxBytes`). */
+function readTail(path, maxBytes) {
+  const { size } = statSync(path), file = openSync(path, 'r')
+  try {
+    const from = Math.max(0, size - maxBytes), bytes = Buffer.alloc(size - from)
+    readSync(file, bytes, 0, bytes.length, from)
+    const text = bytes.toString('utf8')
+    if (from <= 0) return text
+    const nl = text.indexOf('\n')
+    return nl < 0 ? '' : text.slice(nl + 1)
+  } finally { closeSync(file) }
+}
+
+/** Read-only workspace and fallback title index for Windows Antigravity sessions (`conversation_summaries.db` + `history.jsonl`). */
+function antigravityMeta(home) {
+  const root = antigravity(home), meta = new Map()
+  const set = (id, patch) => {
+    if (typeof id !== 'string' || !ANTIGRAVITY_ID.test(id)) return
+    const cur = meta.get(id) ?? {}
+    meta.set(id, { ...cur, ...patch })
+  }
+  const dbPath = join(root, 'conversation_summaries.db')
+  if (regularFile(root, dbPath, DB_MAX_BYTES) !== undefined) {
+    const walStat = lstatSync(dbPath + '-wal', { throwIfNoEntry: false })
+    const shmStat = lstatSync(dbPath + '-shm', { throwIfNoEntry: false })
+    const jrnStat = lstatSync(dbPath + '-journal', { throwIfNoEntry: false })
+    const sidecarsOk = [
+      [walStat, '-wal'],
+      [shmStat, '-shm'],
+      [jrnStat, '-journal'],
+    ].every(([st, s]) => st === undefined || regularFile(root, dbPath + s, DB_MAX_BYTES) !== undefined)
+    if (sidecarsOk) {
+      let db
+      try {
+        const sqlite = process.getBuiltinModule('node:sqlite')
+        // Open normally when both -wal and -shm already exist (live agy writer) so fresh WAL rows are visible without creating files;
+        // otherwise open with immutable=1 so SQLite never creates/leaves behind -wal or -shm in the agy directory.
+        const dbTarget = walStat !== undefined && shmStat !== undefined ? dbPath : `${pathToFileURL(dbPath).href}?immutable=1`
+        db = new sqlite.DatabaseSync(dbTarget, { readOnly: true })
+        db.exec('PRAGMA trusted_schema=OFF; PRAGMA query_only=ON')
+        for (const row of db.prepare('SELECT conversation_id, title, workspace_uris FROM conversation_summaries').all()) {
+          const title = typeof row.title === 'string' ? row.title.replace(/\s+/g, ' ').trim() : ''
+          let workspace
+          if (typeof row.workspace_uris === 'string') {
+            const uris = json(row.workspace_uris)
+            if (Array.isArray(uris)) workspace = uris.map(localFileUri).find(Boolean)
+          }
+          set(row.conversation_id, { ...(title ? { title } : {}), ...(workspace ? { workspace } : {}) })
+        }
+      } catch { /* corrupt or locked sqlite db fails soft */ } finally { try { db?.close() } catch { /* ignore */ } }
+    }
+  }
+  const histPath = join(root, 'history.jsonl')
+  if (regularFile(root, histPath) !== undefined) {
+    try {
+      for (const line of readTail(histPath, PIECES[1]).split('\n')) {
+        const row = json(line)
+        if (typeof row?.conversationId !== 'string' || typeof row?.workspace !== 'string' || !row.workspace.trim()) continue
+        const cur = meta.get(row.conversationId)
+        if (!cur?.workspace) set(row.conversationId, { workspace: row.workspace.trim() })
+      }
+    } catch { /* fail soft on unreadable history */ }
+  }
+  return meta
+}
+
+/** Collect validated `presence/<id>.lock` files and their sorted name list. */
+function validWindowsLocks(root, dir, locks) {
+  const valid = new Map(), ids = []
+  for (const name of locks) {
+    const id = basename(name, '.lock')
+    if (!ANTIGRAVITY_ID.test(id)) continue
+    const full = join(dir, name)
+    if (regularFile(root, full, LOCK_MAX_BYTES) !== undefined) {
+      valid.set(id, full)
+      ids.push(id)
+    }
+  }
+  ids.sort()
+  return { valid, names: ids.join('\n') }
+}
+
+/** Return the currently usable held-lock map, honoring the 2-minute stale grace window after helper errors/timeouts. */
+function effectiveWinHeld(entry, valid, nowMs) {
+  if (entry.lastFailed && (entry.okAt === 0 || nowMs - entry.okAt > WIN_LOCKS_STALE_GRACE_MS)) {
+    entry.held = new Map()
+    return new Map()
+  }
+  const out = new Map()
+  for (const [id, pid] of entry.held) if (valid.has(id)) out.set(id, pid)
+  return out
+}
+
+/** Asynchronously query which validated `presence/<id>.lock` files are held open by live processes of the current Windows user; kills cleanly on timeout. */
+function runWindowsLocksAsync(valid, timeoutMs = WIN_LOCKS_TIMEOUT_MS) {
+  return new Promise(resolve => {
+    const sysRoot = process.env.SystemRoot
+    if (typeof sysRoot !== 'string' || sysRoot === '') { resolve({ ok: false, error: 'systemroot-missing' }); return }
+    const ps = join(sysRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+    const script = fileURLToPath(new URL('./windows-locks.ps1', import.meta.url))
+    let child
+    try {
+      child = spawn(ps, ['-NoLogo', '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-File', script], {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+      })
+    } catch {
+      resolve({ ok: false, error: 'spawn-failed' })
+      return
+    }
+    let settled = false, bytes = 0
+    const chunks = []
+    const killClean = () => {
+      const taskkill = join(sysRoot, 'System32', 'taskkill.exe')
+      if (child.pid && existsSync(taskkill)) {
+        try { spawn(taskkill, ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }).unref() } catch { /* ignore */ }
+      }
+      try { child.kill('SIGKILL') } catch { /* already gone */ }
+    }
+    const finish = result => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve(result)
+    }
+    const timer = setTimeout(() => {
+      killClean()
+      finish({ ok: false, error: 'timeout' })
+    }, timeoutMs)
+    timer.unref?.()
+    child.stdout?.on('data', chunk => {
+      bytes += chunk.length
+      if (bytes > WIN_LOCKS_STDOUT_MAX) {
+        killClean()
+        finish({ ok: false, error: 'stdout-limit' })
+        return
+      }
+      chunks.push(chunk)
+    })
+    child.stderr?.resume()
+    child.on('error', err => { finish({ ok: false, error: err && typeof err.code === 'string' ? err.code : 'spawn-error' }) })
+    child.on('close', code => {
+      if (code !== 0) { finish({ ok: false, error: `exit-${String(code)}` }); return }
+      const parsed = json(Buffer.concat(chunks).toString('utf8').trim())
+      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        finish({ ok: false, error: 'malformed json' })
+        return
+      }
+      const held = new Map()
+      for (const [id, pid] of Object.entries(parsed)) {
+        const n = Number(pid)
+        if (valid.has(id) && Number.isSafeInteger(n) && n > 0) held.set(id, String(n))
+      }
+      finish({ ok: true, held })
+    })
+    child.stdin?.on('error', () => {})
+    child.stdin?.end(JSON.stringify({ locks: [...valid.values()] }))
+  })
+}
+
 export function antigravityLog(home, id) {
-  const path = antigravity(home, 'brain', id, '.system_generated', 'logs', 'transcript_full.jsonl')
-  return existsSync(path) ? path : undefined
+  if (typeof id !== 'string' || !ANTIGRAVITY_ID.test(id)) return undefined
+  const root = antigravity(home)
+  const path = join(root, 'brain', id, '.system_generated', 'logs', 'transcript_full.jsonl')
+  return regularFile(root, path) !== undefined ? path : undefined
 }
 /** An answer that calls no tool ends the turn, and so does a stop by the person. After anything else the model has the next word. */
 const antigravityTells = ({ type, status, created_at: at, content, tool_calls: calls }) => {
@@ -196,36 +401,131 @@ const lsof = (...args) => { const { error, stdout } = spawnSync('lsof', args, { 
 const cwdOf = pid => lsof('-a', '-d', 'cwd', '-p', pid, '-F', 'n').find(line => line.startsWith('n'))?.slice(1)
 /** The title stored in Antigravity's annotation file (`title: "…"`), or undefined when absent. */
 export function antigravityTitle(home, id) {
-  const path = antigravity(home, 'annotations', `${id}.pbtxt`)
-  if (!existsSync(path)) return undefined
+  if (typeof id !== 'string' || !ANTIGRAVITY_ID.test(id)) return undefined
+  const root = antigravity(home), path = join(root, 'annotations', `${id}.pbtxt`)
+  if (regularFile(root, path, PBTXT_MAX_BYTES) === undefined) return undefined
   try {
     const title = /^title:\s*("(?:[^"\\]|\\.)*")/m.exec(readFileSync(path, 'utf8'))?.[1]
     const name = title === undefined ? undefined : (json(title) ?? title.slice(1, -1)).replace(/\s+/g, ' ').trim()
     return name || undefined
   } catch { return undefined }
 }
+/** Basename that handles both Windows backslash and POSIX slash paths. */
+const baseOf = path => typeof path === 'string' ? path.replace(/[\\/]+$/, '').split(/[\\/]/).at(-1) || path : undefined
 /** The title is in a file of its own, as `title: "…"`. Without one the folder the program runs in stands for it. */
-function antigravityName(home, id, pid) {
-  return antigravityTitle(home, id) || basename(cwdOf(pid) ?? id)
+function antigravityName(home, id, pid, meta) {
+  return antigravityTitle(home, id) || meta?.title || baseOf(meta ? meta.workspace : cwdOf(pid)) || id
 }
 /** How long the log of a conversation was when its window showed that a turn was over of which the log tells nothing: one stopped before anything was answered. */
 const overAt = new Map()
 export const turnIsOver = (id, length) => { overAt.set(id, length) }
-/** The conversations that are open in Antigravity's CLI; without those started in a folder named in `skip`. */
-export function antigravitySessions(home, skip = []) {
-  const dir = antigravity(home, 'presence'), locks = existsSync(dir) ? readdirSync(dir).filter(name => name.endsWith('.lock')) : []
-  const held = new Map()
-  let pid
-  for (const line of locks.length === 0 ? [] : lsof('-F', 'pn', '--', ...locks.map(name => join(dir, name)))) {
-    if (line.startsWith('p')) pid = line.slice(1)
-    else if (line.startsWith('n')) held.set(basename(line, '.lock'), pid)
-  }
-  return [...held].filter(([, by]) => skip.length === 0 || !startedIn(cwdOf(by), skip)).map(([id, by]) => {
+function buildAntigravityRows(home, held, skip, isWin, only) {
+  if (held.size === 0) return []
+  const metaMap = isWin ? antigravityMeta(home) : undefined
+  const entries = typeof only === 'string'
+    ? (held.has(only) ? [[only, held.get(only)]] : [])
+    : [...held]
+  return entries.filter(([id, by]) => {
+    if (skip.length === 0) return true
+    const where = isWin ? metaMap.get(id)?.workspace : cwdOf(by)
+    return !startedIn(where, skip)
+  }).map(([id, by]) => {
+    const meta = isWin ? (metaMap.get(id) ?? {}) : undefined
     const log = endOf(antigravityLog(home, id), antigravityTells), over = overAt.has(id) && log.path !== undefined && statSync(log.path).size === overAt.get(id)
     const stands = over ? 'idle' : log.stands === 'error' && Date.now() - log.at < TRIES_AGAIN_MS ? 'working' : log.stands ?? 'idle'
     const state = stands === 'dialog' || stands === 'error' ? { state: 'stopped', why: stands } : { state: stands, ...(stands === 'working' ? { since: log.began } : {}) }
-    return rowOf(home, 'antigravity', id, { pid: Number(by), works: () => cwdOf(by), name: antigravityName(home, id, by), state, log, tells: antigravityTells })
+    return rowOf(home, 'antigravity', id, { pid: Number(by), works: isWin ? () => meta.workspace : () => cwdOf(by), name: antigravityName(home, id, by, meta), state, log, tells: antigravityTells })
   })
+}
+
+/**
+ * The conversations that are open in Antigravity's CLI; without those started in a folder named in `skip`.
+ * On Windows, lock ownership always comes from the async helper (never cleared solely because `-shm` is absent);
+ * `conversation_summaries.db-shm` presence + sorted lock names drive re-probe timing (immediate on change, else 60s when
+ * `-shm` is present, any lock is currently held, or the last probe failed, and 10m only when idle with `-shm` absent)
+ * with single-flight deduplication, while targeted lookups (`only` or `opts.cachedOnly`) synchronously reuse the cached lock map.
+ */
+export function antigravitySessions(home, skip = [], only = undefined, opts = undefined) {
+  const root = antigravity(home), dir = join(root, 'presence')
+  const isWin = process.platform === 'win32'
+  const cachedOnly = typeof only === 'string' || opts?.cachedOnly === true
+  const rootStat = lstatSync(root, { throwIfNoEntry: false })
+  const dirStat = rootStat?.isDirectory() ? lstatSync(dir, { throwIfNoEntry: false }) : undefined
+  let locks = []
+  if (dirStat?.isDirectory()) {
+    try { locks = readdirSync(dir).filter(name => name.endsWith('.lock')) } catch { locks = [] }
+  }
+  if (!isWin) {
+    if (locks.length === 0) return []
+    const validPaths = locks.filter(name => ANTIGRAVITY_ID.test(basename(name, '.lock')) && regularFile(root, join(dir, name), LOCK_MAX_BYTES) !== undefined).map(name => join(dir, name))
+    const held = new Map()
+    let pid
+    for (const line of validPaths.length === 0 ? [] : lsof('-F', 'pn', '--', ...validPaths)) {
+      if (line.startsWith('p')) pid = line.slice(1)
+      else if (line.startsWith('n')) held.set(basename(line, '.lock'), pid)
+    }
+    return buildAntigravityRows(home, held, skip, false, only)
+  }
+
+  const nowFn = typeof opts?.now === 'function' ? opts.now : Date.now
+  const timeoutMs = typeof opts?.timeoutMs === 'number' && opts.timeoutMs > 0 ? opts.timeoutMs : WIN_LOCKS_TIMEOUT_MS
+  const log = typeof opts?.log === 'function' ? opts.log : undefined
+  let entry = winLockCache.get(root)
+  if (entry === undefined) {
+    entry = { fingerprint: '', held: new Map(), okAt: 0, checkedAt: 0, lastFailed: false, loggedFail: false, gen: 0, inFlight: undefined, inFlightGen: 0 }
+    winLockCache.set(root, entry)
+  }
+  const { valid, names } = locks.length === 0 ? { valid: new Map(), names: '' } : validWindowsLocks(root, dir, locks)
+  if (valid.size === 0) {
+    entry.fingerprint = ''
+    entry.held = new Map()
+    entry.lastFailed = false
+    entry.gen += 1
+    return cachedOnly ? [] : Promise.resolve([])
+  }
+  if (cachedOnly) {
+    return buildAntigravityRows(home, effectiveWinHeld(entry, valid, nowFn()), skip, true, only)
+  }
+  const shmPresent = rootStat?.isDirectory() === true && regularFile(root, join(root, 'conversation_summaries.db-shm'), DB_MAX_BYTES) !== undefined
+  const fingerprint = `${shmPresent ? '1' : '0'}\n${names}`
+  const ttlMs = shmPresent || entry.held.size > 0 || entry.lastFailed ? WIN_LOCKS_TTL_MS : WIN_LOCKS_IDLE_TTL_MS
+  return (async () => {
+    const nowMs = nowFn()
+    const needsRefresh = entry.checkedAt === 0
+      || fingerprint !== entry.fingerprint
+      || (nowMs - entry.checkedAt >= ttlMs)
+    const activeFlight = entry.inFlight !== undefined && entry.inFlightGen === entry.gen ? entry.inFlight : undefined
+    if (needsRefresh || activeFlight !== undefined) {
+      let flight = activeFlight
+      if (flight === undefined) {
+        const snapshotValid = valid, snapshotFp = fingerprint, gen = entry.gen
+        entry.inFlightGen = gen
+        flight = runWindowsLocksAsync(snapshotValid, timeoutMs).then(res => {
+          if (entry.gen !== gen) return
+          const doneAt = nowFn()
+          entry.fingerprint = snapshotFp
+          entry.checkedAt = doneAt
+          if (res.ok) {
+            entry.held = res.held
+            entry.okAt = doneAt
+            entry.lastFailed = false
+            entry.loggedFail = false
+          } else {
+            entry.lastFailed = true
+            if (!entry.loggedFail) {
+              entry.loggedFail = true
+              log?.(`antigravity lock check failed on Windows (${res.error}); keeping last answer up to 2m`)
+            }
+          }
+        }).finally(() => {
+          if (entry.inFlight === flight) entry.inFlight = undefined
+        })
+        entry.inFlight = flight
+      }
+      await flight
+    }
+    return buildAntigravityRows(home, effectiveWinHeld(entry, valid, nowFn()), skip, true, only)
+  })()
 }
 
 /** Indexed source factory: keeps each reader's verified path map private to one reporter instance. */
