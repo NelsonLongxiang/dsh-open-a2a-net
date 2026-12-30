@@ -83,6 +83,8 @@
     "docs/design/superagent-outbound-requests.md",
     "docs/guides/standalone-node.md",
     "docs/guides/superagent-observer-approvals.md",
+    "docs/guides/desk.md",
+    "docs/examples/desk-for-an-app.mjs",
     "docs/guides/user-watch.md",
     "docs/protocol/workbench-event.md",
     "docs/sdk.md",

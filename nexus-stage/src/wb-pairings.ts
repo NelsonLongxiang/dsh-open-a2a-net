@@ -105,10 +105,19 @@ const button = (text: string, className: string, press: () => void): HTMLButtonE
 /** What happens on which day, where the reader is; empty for a time the host did not give. */
 const day = (what: string, ms: number): string => { const at = new Date(ms); return Number.isNaN(ms) ? '' : `${what} ${[at.getFullYear(), at.getMonth() + 1, at.getDate()].map(n => String(n).padStart(2, '0')).join('-')}` }
 
+/** Plain Chinese wording for a single scope action, including parameterized `desk.ask:<name>` scopes. */
+function actionWord(action: string, voice: boolean): string {
+  if (voice && action === 'session.prompt') return AS_PROXY_TOO
+  if (action.startsWith('desk.ask:') && /^[a-z0-9-]{1,32}$/.test(action.slice('desk.ask:'.length))) {
+    return `替同事问接待台「${action.slice('desk.ask:'.length)}」，只看同事发来的那一页和使用说明`
+  }
+  return MAY[action] ?? action
+}
+
 /** What a program may do, one line; that its words count as the owner's stands by itself. */
 function may(scope: readonly string[] | undefined, lead: string): HTMLElement[] {
   if (scope === undefined) return [el('div', 'wb-sa-hint', `${lead}没有限定，大多数事都能替你做；这台设了控制密钥的话，它还要带上密钥`)]
-  const voice = scope.includes(OWN_VOICE), rest = scope.filter(action => action !== OWN_VOICE).map(action => voice && action === 'session.prompt' ? AS_PROXY_TOO : MAY[action] ?? action)
+  const voice = scope.includes(OWN_VOICE), rest = scope.filter(action => action !== OWN_VOICE).map(action => actionWord(action, voice))
   return [...(voice ? [el('div', 'wb-sa-own-voice', MAY[OWN_VOICE]!)] : []), ...(rest.length > 0 || !voice ? [el('div', 'wb-sa-hint', lead + (rest.join(' · ') || '什么也不能做'))] : [])]
 }
 

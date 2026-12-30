@@ -1,7 +1,26 @@
 import type { IncomingMessage } from 'node:http'
 
 const ACTIONS = ['state.read', 'session.list', 'session.report', 'session.read', 'session.files', 'session.handed', 'session.prompt', 'session.owner-voice', 'session.owner-deputy', 'session.stop', 'session.queue', 'session.reset', 'session.model', 'member.accept', 'team.read', 'decision.decide', 'deliverable.score', 'lesson.read', 'builder.read', 'builder.request', 'builder.review', 'builder.withdraw'] as const
-export type OwnerAction = typeof ACTIONS[number]
+export const DESK_NAME_RE = /^[a-z0-9-]{1,32}$/
+export const DESK_ASK_PREFIX = 'desk.ask:'
+export type DeskAskAction = `${typeof DESK_ASK_PREFIX}${string}`
+export type OwnerAction = typeof ACTIONS[number] | DeskAskAction
+
+/** Whether an action string names a single reception desk (`desk.ask:<name>`). */
+export function isDeskAskScope(value: unknown): value is DeskAskAction {
+  return typeof value === 'string' && value.startsWith(DESK_ASK_PREFIX) && DESK_NAME_RE.test(value.slice(DESK_ASK_PREFIX.length))
+}
+
+/** Whether a delegate scope is strictly a single reception-desk scope (`['desk.ask:<name>']`). */
+export function isDeskOnlyScope(scope: readonly OwnerAction[] | undefined): scope is readonly [DeskAskAction] {
+  return Array.isArray(scope) && scope.length === 1 && isDeskAskScope(scope[0])
+}
+
+/** Whether an HTTP request targets a reception-desk route (`/desk/ask` or `/desk/talk`). */
+export function isDeskRoute(req: Partial<Pick<IncomingMessage, 'method' | 'url'>>): boolean {
+  const path = req.url?.split('?')[0]
+  return (req.method === 'POST' && path === '/__dsh_a2a/desk/ask') || (req.method === 'GET' && path === '/__dsh_a2a/desk/talk')
+}
 
 // #903 (decision 903-1a): the team builder has four separate actions. 'builder.read' opens its read views (inventory, builders,
 // thread, blueprint), 'builder.request' its request and answer posts, 'builder.review' a blueprint review and 'builder.withdraw'
@@ -54,9 +73,16 @@ const routes = new Map<string, OwnerAction>([
   ['POST /__dsh_a2a/superagent/deliverables', 'deliverable.score'],
 ])
 
-/** Omission retains legacy authority. An invalid present scope must fail closed. */
+/** Read-only view of all mapped owner-scope routes (`METHOD /path` -> `OwnerAction`), shared with tests so new routes are automatically covered. */
+export const OWNER_SCOPE_ROUTES: ReadonlyMap<string, OwnerAction> = routes
+
+/** Omission retains legacy authority. An invalid present scope must fail closed. A `desk.ask:<name>` scope stands alone for that one desk only. */
 export function validOwnerScope(value: unknown): value is readonly OwnerAction[] {
-  return Array.isArray(value) && value.every(action => ACTIONS.some(allowed => allowed === action))
+  if (!Array.isArray(value)) return false
+  if (value.some(action => typeof action === 'string' && action.startsWith(DESK_ASK_PREFIX))) {
+    return value.length === 1 && isDeskAskScope(value[0])
+  }
+  return value.every(action => ACTIONS.some(allowed => allowed === action))
 }
 
 // One POST path carries all the builder's writes, named by the body's `action`, which a path table cannot see. The door therefore
@@ -91,7 +117,7 @@ export const ON_BEHALF_OF_HEADER = 'x-dsh-on-behalf-of'
 export interface OnBehalfOf { readonly id: string; readonly name: string }
 
 /** Somebody's number and name, without what would not show in them; null when one of them is missing or too long. */
-function personIn(value: Partial<Record<keyof OnBehalfOf, unknown>> | null): OnBehalfOf | null {
+export function personIn(value: Partial<Record<keyof OnBehalfOf, unknown>> | null): OnBehalfOf | null {
   if (typeof value?.id !== 'string' || typeof value.name !== 'string' || [...value.id].length > 64 || [...value.name].length > 32) return null
   const scrub = (text: string) => text.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\[\]]/gu, '').trim()
   const id = scrub(value.id)

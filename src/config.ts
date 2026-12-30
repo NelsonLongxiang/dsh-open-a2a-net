@@ -9,6 +9,22 @@ import { computeDefaultWakeMemoryBudgetMiB, isSessionWakeExcluded } from './wake
 
 const defaultWakeMemoryBudgetMiB = computeDefaultWakeMemoryBudgetMiB(totalmem(), getHeapStatistics().heap_size_limit)
 
+/** One reception desk configured on this host: answers a colleague's question using only the attached page and the manual folder. */
+export interface DeskConfig {
+  /** Short desk name: lowercase letters, digits and hyphens, at most 32 chars. */
+  readonly name: string
+  /** Human-facing desk title inserted into the prompt. */
+  readonly title: string
+  /** Absolute path to the folder holding top-level `.md` / `.txt` manuals. */
+  readonly folder: string
+  /** Optional provider route override for this desk's sessions. */
+  readonly provider?: string
+  /** Optional model id override for this desk's sessions. */
+  readonly model?: string
+  /** Optional reasoning effort override for this desk's sessions. */
+  readonly effort?: string
+}
+
 /** One signed zone delegation published on this node's agent card. */
 export interface DelegateConfig {
   /** The delegated name; resolves zone-relatively at route time. */
@@ -246,6 +262,8 @@ export interface Config {
    * `parkedFollowups` (a host exit or Agent disposal leaves such an entry with no turn to take it).
    */
   readonly parkedFollowupGraceMs: number
+  /** Reception desks configured on this host; omitted or empty disables the desk routes. */
+  readonly desks: DeskConfig[]
   /** Human-owned stable display labels keyed by full local session id; never a routing identity. */
   readonly seatNames: Record<string, unknown>
   /**
@@ -393,6 +411,14 @@ export const Config: s<Config> = s.object({
   wakeMaxConcurrent: s.number().min(0).default(1),
   wakeMemoryBudgetMiB: s.union([s.const(0), s.number().min(1)]).default(defaultWakeMemoryBudgetMiB),
   parkedFollowupGraceMs: s.number().min(0).default(60_000),
+  desks: s.array(s.object({
+    name: s.string(),
+    title: s.string(),
+    folder: s.string(),
+    provider: s.string(),
+    model: s.string(),
+    effort: s.string(),
+  })).default([]),
   seatNames: s.dict(s.any()).default({}),
   /**
    * S3 (phase-2 default, owner ruling 2026-09-01): route dispatch checks
