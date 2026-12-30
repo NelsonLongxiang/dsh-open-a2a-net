@@ -456,7 +456,8 @@ export function antigravityLog(home, id) {
 const antigravityTells = ({ type, status, created_at: at, content, tool_calls: calls }) => {
   const asks = Array.isArray(calls) ? calls.map(call => call?.name) : []
   return {
-    at: Date.parse(at), begins: type === 'USER_INPUT', text: type === 'PLANNER_RESPONSE' && typeof content === 'string' ? content.trim() : '',
+    // A notice, of a timer or of a task that has ended, is no move by itself: out of quota they go on coming, and nobody answers them.
+    at: type === 'SYSTEM_MESSAGE' ? undefined : Date.parse(at), begins: type === 'USER_INPUT', text: type === 'PLANNER_RESPONSE' && typeof content === 'string' ? content.trim() : '',
     stands: status === 'CANCELED' ? 'idle' : type === 'ERROR_MESSAGE' ? 'error' : type !== 'PLANNER_RESPONSE' ? 'working' : asks.includes('ask_question') ? 'dialog' : asks.length > 0 ? 'working' : 'idle',
   }
 }

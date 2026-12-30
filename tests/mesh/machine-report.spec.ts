@@ -222,6 +222,15 @@ it('a round of Antigravity\'s that was turned away stands in the conversation\'s
   expect(readdirSync(dir).sort()).toEqual(there)
 })
 
+it('a notice that nobody answers is no move of a conversation of Antigravity\'s: out of quota its timers go on coming', () => {
+  const { home } = machine(), notice = { type: 'SYSTEM_MESSAGE', content: 'half an hour is over' }, spoke = { type: 'USER_INPUT', content: 'go on' }, answer = { type: 'PLANNER_RESPONSE', content: 'packed' }
+  for (const [id, ...steps] of [['refused', spoke, answer, notice, notice], ['spoken to since', answer, notice, spoke, notice], ['answered', spoke, notice, answer], ['only a notice', notice]] as const) conversation(home, id, [...steps])
+  for (const id of ['refused', 'spoken to since']) lastStep(home, id, 17, 'RESOURCE_EXHAUSTED (code 429)')
+  expect(Object.fromEntries(antigravitySessions(home).map(({ id, state, why, mtimeMs }) => [id.slice('antigravity:'.length), { state, why, at: mtimeMs === undefined ? undefined : mtimeMs - T0 }]))).toEqual({
+    refused: { state: 'stopped', why: 'limit', at: 1 }, 'spoken to since': { state: 'stopped', why: 'limit', at: 2 }, answered: { state: 'idle', at: 2 }, 'only a notice': { state: 'working' },
+  })
+})
+
 it('what a session waits for stays on its row until the session takes it off', async () => {
   const m = machine(), shell = { CLAUDE_CODE_SESSION_ID: 'asks' }, waiting = (): unknown => claudeCodeSessions(m.home).find(r => r.id === 'claude-code:asks')!.waiting
   m.session('asks', { status: 'busy' }, []); m.session('other', {}, [])

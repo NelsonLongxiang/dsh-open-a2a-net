@@ -1,8 +1,8 @@
 import { describe, expect, it, vi } from 'vitest'
 import { createHash } from 'node:crypto'
-import { EventEmitter } from 'node:events'
+import { EventEmitter, once } from 'node:events'
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
-import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
+import { createServer, request, type IncomingMessage, type ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -55,6 +55,7 @@ function makeFakeHarness(behavior: (rec: FakeAgentRecord, msg: { id?: string; so
   seedInboxOnResume?: () => unknown[]
   neverSettleCancel?: boolean
   disposeWaitsIdle?: boolean
+  closes?: () => 'badly at once' | 'badly later' | 'never' | undefined
   hostRequiredContexts?: () => FakeRequiredContext[]
   leakedTools?: () => Array<{ name: string }>
   assembleMode?: () => 'ok' | 'missing' | 'hang'
@@ -148,11 +149,14 @@ function makeFakeHarness(behavior: (rec: FakeAgentRecord, msg: { id?: string; so
     rec.agent = agent
     rec.handle = {
       agent,
-      async dispose() {
-        if (opts?.disposeWaitsIdle) await agent.whenIdle()
+      dispose() {
         rec.disposed = true
-        persisted.set(id, [...events])
-        if (live.get(id) === rec) live.delete(id)
+        const gone = (): void => { persisted.set(id, [...events]); if (live.get(id) === rec) live.delete(id) }
+        const closes = opts?.closes?.()
+        if (closes !== undefined) gone()
+        if (closes === 'badly at once') throw new Error('already closing')
+        if (closes !== undefined) return new Promise<void>((_, no) => { if (closes === 'badly later') setTimeout(() => { no(new Error('closed badly')) }, 120) })
+        return (opts?.disposeWaitsIdle ? agent.whenIdle() : Promise.resolve()).then(gone)
       },
     }
     if (external) live.set(id, rec)
@@ -1260,6 +1264,9 @@ describe('reception desk', () => {
         })
         expect(askBrowser.status).toBe(403)
         expect(await askBrowser.json()).toMatchObject({ code: 'owner-delegate-scope' })
+        // Told so as soon as the head of the request is there: what was to come is not waited for.
+        const begun = request(`${base}/__dsh_a2a/desk/ask`, { method: 'POST', headers: { 'content-type': 'application/json', 'content-length': '100000' } }); begun.on('error', () => {}); begun.flushHeaders()
+        const [early] = await once(begun, 'response', { signal: AbortSignal.timeout(5_000) }) as [IncomingMessage]; expect(early.statusCode).toBe(403); begun.destroy()
 
         const talkBrowser = await fetch(`${base}/__dsh_a2a/desk/talk?desk=warehouse&colleague=u1`)
         expect(talkBrowser.status).toBe(403)
@@ -1310,11 +1317,11 @@ describe('reception desk', () => {
   it('fails closed 503 not-isolated when systemPrompt.assemble is missing or hangs past isolateTimeoutMs, releasing the slot so the same colleague can ask again', async () => {
     const manualDir = mkdtempSync(join(tmpdir(), 'desk-iso-guard-'))
     writeFileSync(join(manualDir, 'a.md'), '说明')
-    let assembleMode: 'ok' | 'missing' | 'hang' = 'missing'
+    let assembleMode: 'ok' | 'missing' | 'hang' = 'missing', closes: 'badly at once' | 'badly later' | 'never' = 'badly at once'
     const harness = makeFakeHarness((rec) => {
       rec.events.push({ type: 'assistant/message', time: Date.now(), data: { message: { role: 'assistant', content: [{ type: 'text', text: '恢复后正常回答' }] } } })
     }, {
-      assembleMode: () => assembleMode,
+      assembleMode: () => assembleMode, closes: () => closes,
     })
     const day = new Date(2026, 11, 30, 16, 0, 0)
     const sid = deskSessionId('warehouse', 'u-iso', day)
@@ -1324,7 +1331,7 @@ describe('reception desk', () => {
         tokens: [{ raw: 'tok-wh', name: 'warehouse-app', scope: ['desk.ask:warehouse'] }],
         harness,
         now: () => day,
-        isolateTimeoutMs: 50,
+        isolateTimeoutMs: 50, disposeTimeoutMs: 50, idleDisposeMs: 150,
       }, async (base, _audit, warns) => {
         // 1) Missing systemPrompt.assemble -> 503 not-isolated (fail-closed, never allow!), session disposed, warning logged
         const rMissing = await fetch(`${base}/__dsh_a2a/desk/ask`, {
@@ -1334,10 +1341,10 @@ describe('reception desk', () => {
         expect(rMissing.status).toBe(503)
         expect(await rMissing.json()).toEqual({ ok: false, status: 503, code: 'not-isolated', error: '接待台暂时不可用，请稍后再试。' })
         expect(harness.live.has(sid)).toBe(false)
-        expect(warns.some(w => w.includes('assemble missing'))).toBe(true)
+        expect(warns.some(w => w.includes('assemble missing'))).toBe(true); expect(warns.some(w => w.includes('dispose failed: '))).toBe(true)
 
-        // 2) Hanging systemPrompt.assemble -> times out within isolateTimeoutMs, returns 503 not-isolated, disposes session & releases slot!
-        assembleMode = 'hang'
+        // 2) Hanging systemPrompt.assemble -> times out within isolateTimeoutMs, returns 503 not-isolated, disposes session & releases slot, though the close never ends!
+        assembleMode = 'hang'; closes = 'never'
         const t0 = Date.now()
         const rHang = await fetch(`${base}/__dsh_a2a/desk/ask`, {
           method: 'POST', headers: { 'x-dsh-owner-delegate': 'tok-wh', 'content-type': 'application/json' },
@@ -1350,14 +1357,23 @@ describe('reception desk', () => {
         expect(warns.some(w => w.includes('isolation check timed out'))).toBe(true)
 
         // 3) Same colleague asks again once assemble recovers -> slot was released, answers 200 cleanly!
-        assembleMode = 'ok'
-        const rOk = await fetch(`${base}/__dsh_a2a/desk/ask`, {
-          method: 'POST', headers: { 'x-dsh-owner-delegate': 'tok-wh', 'content-type': 'application/json' },
-          body: JSON.stringify({ desk: 'warehouse', colleague: { id: 'u-iso', name: 'Morgan' }, text: '恢复再问' }),
-        })
-        expect(rOk.status).toBe(200)
-        expect(await rOk.text()).toContain('恢复后正常回答')
+        assembleMode = 'ok'; closes = 'badly later'
+        const asksAgain = async (): Promise<void> => {
+          const rOk = await fetch(`${base}/__dsh_a2a/desk/ask`, {
+            method: 'POST', headers: { 'x-dsh-owner-delegate': 'tok-wh', 'content-type': 'application/json' },
+            body: JSON.stringify({ desk: 'warehouse', colleague: { id: 'u-iso', name: 'Morgan' }, text: '恢复再问' }),
+          })
+          expect(rOk.status).toBe(200)
+          expect(await rOk.text()).toContain('恢复后正常回答')
+        }
+        await asksAgain()
+        // 4) What goes wrong with a close nobody waits for is told, whether later or at once; and the end of the service closes what is left.
+        await vi.waitFor(() => { expect(warns.some(w => w.includes('idle dispose') && w.includes('closed badly'))).toBe(true) }, 5_000)
+        closes = 'badly at once'; await asksAgain()
+        await vi.waitFor(() => { expect(warns.some(w => w.includes('idle dispose') && w.includes('already closing'))).toBe(true) }, 5_000)
+        await asksAgain()
       })
+      expect(harness.live.has(sid)).toBe(false)
     } finally {
       rmSync(manualDir, { recursive: true, force: true })
     }

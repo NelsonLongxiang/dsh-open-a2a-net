@@ -383,7 +383,7 @@ it('hook.mjs requires a fresh on.<pid> mtime (<= 60s abs), survives brief sleep 
   onTestFinished(() => { try { chmodSync(d.dir, 0o700) } catch { /* gone */ } })
   later(25_000)
   await new Promise(r => { setTimeout(r, 150) }) // several look() ticks while dir is read-only — EACCES must be caught
-  expect(existsSync(mySign)).toBe(false)
+  expect(existsSync(mySign)).toBe(process.getuid?.() === 0) // root writes there all the same
   vi.restoreAllMocks()
   chmodSync(d.dir, 0o700)
   // After dir becomes writable again, look() is still alive: recreates mySign and picks up a real question!
