@@ -443,7 +443,7 @@ export function antigravityAsks(path) {
   const done = last?.later.filter(row => row.type === 'GENERIC')
   if (asked === undefined || done.length >= calls.length || last.later.some(row => row.type === 'USER_INPUT') || done.some(row => row.status === 'CANCELED' || ANSWERED.test(row.content))) return undefined
   const since = Date.parse(created), questions = Array.isArray(asked.args?.questions) ? asked.args.questions.map(one => ({ question: one?.question, options: one?.options, many: one?.is_multi_select === true })) : []
-  const isText = text => typeof text === 'string' && text.trim() !== '', known = questions.length > 0 && questions.every(({ question, options }) => isText(question) && Array.isArray(options) && options.every(isText))
+  const isText = text => typeof text === 'string' && text.trim() !== '', known = questions.length > 0 && questions.every(({ question, options }) => isText(question) && Array.isArray(options) && options.length > 0 && options.every(isText))
   return { key: `${String(step)}-${String(since)}`, since, ...(known ? { questions } : {}) }
 }
 /** It tries again by itself after an error, mostly within seconds: an error that is still the last word after this long is the end. */

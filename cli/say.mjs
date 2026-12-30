@@ -175,7 +175,7 @@ export function pressIn(window, { questions, at, box, first, places = [], own = 
   const bare = text => text.replace(/[\s\u200b-\u200d\ufe0f]+/g, ''), not = first ? 'view' : 'wait'
   const lines = window.screen().replace(/\x1b\[[0-9;:?]*[ -/]*[@-~]/g, '').split('\n').filter(line => line.trim() !== ''), head = lines.map(line => /^Question \d+\/\d+:/.test(line)).lastIndexOf(true)
   // The keys it takes stand in its last line, which a narrow window cuts short; one more line is all that stands below.
-  const last = (lines[lines.length - 2] ?? '').trim(), opened = /^enter Submit(?: All)? \u00b7 esc Back$/.test(last)
+  const last = (lines[lines.length - 2] ?? '').trim(), opened = /^enter Submit/.test(last)
   let rest = head < 0 || !(opened || /^\u2191\/\u2193 Navigate \u00b7/.test(last)) ? '' : bare(lines.slice(head, -2).join(''))
   const take = text => { const is = rest.startsWith(text); if (is) rest = rest.slice(text.length); return is }
   const some = pattern => { const [all, count] = pattern.exec(rest) ?? ['', 0]; rest = rest.slice(all.length); return Number(count) }
