@@ -18,6 +18,7 @@
  */
 
 export type Role = 'router' | 'member' | 'observer' | 'builder' | 'assistant'
+import { isDeskSessionId } from '../../desk.ts'
 
 /** The router's tools: upstream orchestrator_route / _read / _reply / _ticket_request_status. */
 /**
@@ -463,6 +464,7 @@ export class RoleTools {
    */
   sync(agent: RoleAgent): void {
     const id = String(agent.id)
+    if (isDeskSessionId(id)) return
     const role = this.d.roleOf(id)
     const granted = role === undefined ? [] : (this.d.grantedOf?.(id) ?? []).filter(name => grantableTool(role, name))
     const blocked = role === undefined || role === 'router' ? [] : this.d.blockedOf?.(id) ?? []

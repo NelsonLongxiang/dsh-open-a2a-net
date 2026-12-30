@@ -181,6 +181,8 @@ describe('what a program may do, and taking that back', () => {
     expect(h.shows('pair-3').slice(3, 5)).toEqual(['它发的话、它答的提问，都算你本人的', '它要能：也能以代办的名义发话 · 停下会话正在做的这一轮']); expect(h.shows('abab7777').slice(2, -1)).toEqual(['它发的话、它答的提问，都算你本人的', '能：也能以代办的名义发话'])
     h.host.pairings = [row({ id: 'pair-4', scope: ['session.list', 'session.owner-deputy'] })]; await h.banner.refresh()
     expect(h.shows('pair-4')[3]).toBe('它要能：看会话名单 · 能替你向会话发话，话前面写明是谁代发的；也能暂停、恢复目标')
+    h.host.pairings = [row({ id: 'pair-5', scope: ['desk.ask:warehouse'] })]; await h.banner.refresh()
+    expect(h.shows('pair-5')[3]).toBe('它要能：替同事问接待台「warehouse」，只看同事发来的那一页和使用说明')
   })
 
   it('counts those in force, and has the others after them without a button', async () => {

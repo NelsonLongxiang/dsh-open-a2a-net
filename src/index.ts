@@ -209,6 +209,9 @@ import { registerHostQuiet } from './tools/host-quiet.ts'
 import { createInfoTools, type DirectoryTeamRow } from './tools/info.ts'
 import { registerSessionLogFaces } from './faces/session-log.ts'
 import { registerUserSessionFaces } from './faces/user-sessions.ts'
+import { registerDeskFaces } from './faces/desk.ts'
+import { DESK_DISPOSE_TIMEOUT_MS, DeskService, isDeskSessionId, normalizeDesks, type DeskDefaultModel } from './desk.ts'
+import { hostSessionTitle } from './user-session-rename.ts'
 import { MachineReports } from './machine-reports.ts'
 import { OwnerAsks, type Asking } from './owner-asks.ts'
 import { detectSystem, homeNumber, thisMachine, type Machine } from './machine.ts'
@@ -294,7 +297,7 @@ import { forwardReceiptBasis, teamReceiptBasis } from './direct-forward.ts'
 import { NudgeObservability } from './nudge-observability.ts'
 import { attended, registerFace } from './faces/route-policy.ts'
 import { freePrograms, type ProgramRuntime } from './stuck-programs.ts'
-import { unattended } from './unattended.ts'
+import { thrown, unattended } from './unattended.ts'
 import { shortSessionId } from './session-short-id.ts'
 export { Config }
 export type { DelegateConfig } from './config.ts'
@@ -723,7 +726,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     return Object.values(value).some(entry => anyReplacementChar(entry, asWritten, levels - 1))
   }
 
-  function readJsonBody(req: IncomingMessage, res: ServerResponse, use: (body: { readonly id?: unknown; readonly name?: unknown; readonly action?: unknown }) => void, maxBytes = 10_000, asWritten = false): void {
+  function readJsonBody(req: IncomingMessage, res: ServerResponse, use: (body: { readonly id?: unknown; readonly name?: unknown; readonly action?: unknown }) => unknown, maxBytes = 10_000, asWritten = false): void {
     const chunks: Buffer[] = []
     let size = 0
     // Same contract as the direct endpoint's reader (B5 enforcement): an
@@ -1055,6 +1058,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
   // gh#34 owner panel hot-apply state: ownerTeamScope is read at call time, so the panel's write applies WITHOUT a restart;
   // announce is boot-time publishing (restart pending flag for the UI).
   let ownerSeatNames = loadSeatNames(config.seatNames ?? {}, reason => logger.warn(reason))
+  ctx.tools.guard(exec => isDeskSessionId(String((exec as { agent?: { id?: unknown } }).agent?.id ?? '')) ? 'desk sessions may not call any tool' : undefined)
   ctx.tools.guard(exec => exec.name.startsWith('a2a_') && exec.arguments !== null && typeof exec.arguments === 'object' && (Object.hasOwn(exec.arguments, 'seatName') || Object.hasOwn(exec.arguments, 'seatNames')) ? 'seatName is human-owned; use the workbench owner settings, not model tools' : undefined)
   // Truthiness matches the original read site: literal compositions without the schema default carry undefined,
   // which reads as the OPEN plane — `!== false` would silently scope them.
@@ -1713,6 +1717,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
   // One the host is just loading itself is handed back at once, while its `agent/created` may still be with another listener:
   // whoever woke it has to find it here, or would wake it again, and again, and nothing else would get a turn.
   const materializeOnce = (id: string): Promise<Agent> | undefined => {
+    if (isDeskSessionId(id)) return undefined
     // What it was woken for goes to it first; then its team may hold work for it, or for the next one when it could not be loaded.
     const over = (): void => { ctx.timer.timeout(() => { superagentTeams?.resumeHeld() }, 0) }
     const wake = wakeCoordinator.enqueue(id)
@@ -2183,6 +2188,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
   })
   if (goalPickup !== undefined) {
     ctx.on('session/event', (session, event) => {
+      if (isDeskSessionId(String(session.id))) return
       const type = event.type as string
       if (type !== 'turn/start' && type !== 'turn/end' && type !== 'user/message' && type !== 'assistant/message' && type !== 'tool/result' && type !== 'workspace/changes') return
       unattended(logger, 'a2a: goal pickup', () => {
@@ -2206,7 +2212,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
       })
     })
     ctx.on('tools/result', (exec, result) => {
-      if (exec.agent === undefined) return
+      if (exec.agent === undefined || isDeskSessionId(String(exec.agent.id))) return
       unattended(logger, 'a2a: goal pickup', () => {
         const id = String(exec.agent!.id)
         if (exec.name === 'selfcheck_conclude') {
@@ -2220,7 +2226,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
         if (acts(exec.name, exec.arguments)) goalPickup.acted(id)
       })
     })
-    ;(ctx.on.bind(ctx) as (name: string, fn: (payload: { agent: Agent }) => void) => void)('goal/changed', ({ agent }) => { unattended(logger, 'a2a: goal pickup', () => { goalPickup.changed(String(agent.id)) }) })
+    ;(ctx.on.bind(ctx) as (name: string, fn: (payload: { agent: Agent }) => void) => void)('goal/changed', ({ agent }) => { if (isDeskSessionId(String(agent.id))) return; unattended(logger, 'a2a: goal pickup', () => { goalPickup.changed(String(agent.id)) }) })
     if (goalStore !== undefined) {
       const settled = ctx.get('loader')?.await(), start = () => { if (!wakeCoordinator.disposed) unattended(logger, 'a2a: goal pickup boot', () => { goalPickup.boot() }) }
       if (settled === undefined) start(); else void settled.then(start, () => {})
@@ -2231,7 +2237,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
   // Tell the model that an active goal will keep running whenever a human message enters a step.
   ctx.on('agent/pre-step', async ({ agent }, next) => {
     const decision = await next()
-    if (decision.kind === 'reject') return decision
+    if (decision.kind === 'reject' || isDeskSessionId(String(agent.id))) return decision
     try {
       const id = String(agent.id), g = goalsApi()?.get?.(agent)
       const openNotice = goalOpenNotice(decision.messages, g, goalPickup?.told(id)?.next !== undefined)
@@ -2281,8 +2287,10 @@ export function apply(ctx: Context, bootConfig: Config): void {
   const readStored = async (): ReturnType<typeof storedSessions> => {
     storedAskedAt = Date.now()
     const found = await storedSessions(ctx.get('sessionController'))
-    for (const id of [...stored.keys()]) if (!found.has(id) && !joinedSessions.has(id)) stored.delete(id)
+    for (const id of [...found.keys()]) if (isDeskSessionId(id)) found.delete(id)
+    for (const id of [...stored.keys()]) if ((!found.has(id) && !joinedSessions.has(id)) || isDeskSessionId(id)) stored.delete(id)
     for (const id of new Set([...found.keys(), ...joinedSessions.list()])) {
+      if (isDeskSessionId(id)) continue
       const { title, workspace, folder, preset, choice, queued, steered, goal, talk } = found.get(id) ?? {}
       stored.set(id, { name: shownTitle(title), workspace, folder, preset: typeof preset === 'string' ? preset : undefined, choice, queued, steered, goal: sessionGoalFrom(goal, false), talk })
     }
@@ -2294,7 +2302,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     if (Date.now() - storedAskedAt >= 60_000 && ctx.get('sessionController') !== undefined) void readStored().catch(() => { /* asked again after a minute */ })
     const isArchived = archivedSessionFilter()
     const goalNow = (agent: Agent): SessionGoal | undefined => { try { const goal = sessionGoalFrom(goalsApi()?.get?.(agent), true), pickup = goalPickup?.told(String(agent.id)); return goal === undefined ? undefined : goalWithPickup(goal, pickup) } catch { return undefined } }
-    const ids = [...new Set([...liveRoots.keys(), ...stored.keys()])].filter(id => !joinedSessions.has(id) && isArchived?.(id) !== true && (stored.get(id)?.talk ?? liveRoots.has(id)))
+    const ids = [...new Set([...liveRoots.keys(), ...stored.keys()])].filter(id => !isDeskSessionId(id) && !joinedSessions.has(id) && isArchived?.(id) !== true && (stored.get(id)?.talk ?? liveRoots.has(id)))
     return {
       total: ids.length,
       goals: ids.flatMap(id => {
@@ -2328,7 +2336,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
   /** The sessions of this host that are not loaded and a person talks to, the last used first. Each can join as it is: what comes for it loads it. */
   const unloadedSessions = async (): Promise<Array<{ id: string; label: string; name?: string | undefined; workspace?: string | undefined }>> => {
     const found = await readStored(), isArchived = archivedSessionFilter()
-    return [...found].filter(([id, { talk }]) => talk && !liveRoots.has(id) && isArchived?.(id) !== true)
+    return [...found].filter(([id, { talk }]) => !isDeskSessionId(id) && talk && !liveRoots.has(id) && isArchived?.(id) !== true)
       .map(([id]) => ({ id, label: `${session}-${id8(id)}`, name: stored.get(id)?.name, workspace: stored.get(id)?.workspace }))
   }
   /** What is known of a session that is not loaded: what it showed when this host put it to sleep, and since when; of any other what the host's list says. */
@@ -2338,6 +2346,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
   }
   /** The folder a session of this host works in now, loaded or not: it may be another than the one it began in. Empty when it has none, undefined when there is no such session. */
   const folderOf = async (id: string): Promise<string | undefined> => {
+    if (isDeskSessionId(id)) return undefined
     // The host's own registry: it has the subagents too.
     const session = ctx.get('agents')?.get(SessionId(id))?.session as { readonly header?: { readonly cwd?: string } } | undefined
     if (session === undefined) {
@@ -2890,6 +2899,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     // The host opens its watchers on a folder's skills in the turn that first needs them, and keeps them. What is opened in a
     // session's turn holds on to the session, which then stays in memory when it sleeps. Asked for here, they are no session's.
     const openSkillWatchers = async (agent: Agent): Promise<void> => {
+      if (isDeskSessionId(String(agent.id))) return
       const skills = ctx.get('skills' as never) as { list(of: { cwd: string; scope: Agent }): Promise<unknown> } | undefined
       const cwd = (ctx.get('workingDirectory' as never) as { get(session: unknown): string } | undefined)?.get(agent.session)
       if (cwd !== undefined) await ctx.get('agents')?.withoutInitiator(() => skills?.list({ cwd, scope: agent }))
@@ -2951,7 +2961,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
       if (persistence === undefined) return Promise.resolve()
       coldRowsRefresh = persistence.list()
         .then(snapshots => {
-          coldRowsCache = { at: Date.now(), ids: new Set(snapshots.map(snapshot => String(snapshot.header.id))) }
+          coldRowsCache = { at: Date.now(), ids: new Set(snapshots.map(snapshot => String(snapshot.header.id)).filter(id => !isDeskSessionId(id))) }
         })
         .catch(() => {
           // Keep serving the last snapshot; the next expiry retries.
@@ -3949,6 +3959,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
   } as never)
   /** Join one live local session into the A2A network (shared by workbench staffing join and DSH session open). */
   const joinLocalSession = (id: string): { readonly ok: true } | { readonly ok: false; readonly error: string } => {
+    if (isDeskSessionId(id)) return { ok: false, error: 'desk sessions cannot join the network' }
     let agent = liveRoots.get(id)
     if (agent === undefined) {
       const live = ctx.get('agents')?.get(SessionId(id)) as Agent | undefined
@@ -5611,7 +5622,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       for (const bucket of readdirSync(sessionsRoot, { withFileTypes: true })) {
         if (!bucket.isDirectory()) continue
         for (const child of readdirSync(join(sessionsRoot, bucket.name), { withFileTypes: true })) {
-          if (!child.isDirectory() || seen.has(child.name)) continue
+          if (!child.isDirectory() || seen.has(child.name) || isDeskSessionId(child.name)) continue
           const dir = join(sessionsRoot, bucket.name, child.name)
           const files = readdirSync(dir).filter(name => name.startsWith('session.') && (name.endsWith('.jsonl.zstd') || name.endsWith('.jsonl')))
           if (files.length === 0) continue
@@ -5629,6 +5640,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
   }
 
   function readSessionLogTail(id: string, limit: number): { ok: true; id: string; messages: Array<{ role: string; text: string; time?: number }> } | { ok: false; error: string } {
+    if (isDeskSessionId(id)) return { ok: false, error: 'session not found' }
     return readSessionLogTailBounded(sessionLogRoots(), id, limit)
   }
 
@@ -5937,6 +5949,57 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     }), 'a2a: quick-dispatch route')
 
     // gh#77: the session-log faces (local transcript reader + remote-log proxy) live in src/faces/session-log.ts.
+    const configuredDesks = normalizeDesks(config.desks, message => logger.warn(message))
+    if (configuredDesks.size > 0) {
+      let compactionPluginPromise: Promise<unknown> | undefined
+      const loadCompactionPlugin = (): Promise<unknown> => {
+        compactionPluginPromise ??= (async () => {
+          try {
+            const loader = ctx.get('loader') as { import?(name: string): Promise<unknown> } | undefined
+            const mod = typeof loader?.import === 'function'
+              ? await loader.import('@deepseek-ai/dsh-compaction-basic')
+              : await import('@deepseek-ai/dsh-compaction-basic' as string)
+            const plugin = (mod as { default?: unknown } | undefined)?.default ?? mod
+            if (plugin === undefined) {
+              logger.warn('a2a: desk compaction plugin (@deepseek-ai/dsh-compaction-basic) returned empty export; long desk conversations will not auto-compact')
+            }
+            return plugin
+          } catch (error) {
+            logger.warn('a2a: desk compaction plugin (@deepseek-ai/dsh-compaction-basic) could not be loaded (%s); long desk conversations will not auto-compact', thrown(error))
+            return undefined
+          }
+        })()
+        return compactionPluginPromise
+      }
+      const deskService = new DeskService({
+        desks: () => configuredDesks,
+        agents: () => ctx.get('agents'),
+        defaultModel: () => (ctx.get('agentDefaultModel' as never) as { currentSelection?(): DeskDefaultModel } | undefined)?.currentSelection?.(),
+        renameSession: (session, title) => { hostSessionTitle(name => ctx.get(name as never))?.rename(session, title) },
+        compactionPlugin: loadCompactionPlugin,
+        hasPersisted: async (id) => {
+          const p = ctx.get('sessionPersistence') as { stat?(sessionId: SessionId): Promise<unknown> } | undefined
+          if (typeof p?.stat === 'function') {
+            try { return (await p.stat(SessionId(id))) !== undefined } catch { /* fallback */ }
+          }
+          return sessionLogOnDisk(id) !== undefined
+        },
+        releaseOther: async (id) => {
+          await within(releaseIdleRuntime(ctx, cordisSymbols, id), DESK_DISPOSE_TIMEOUT_MS)
+        },
+        checkMemory: () => {
+          const a = wakeCoordinator.check('')
+          return a.allow ? undefined : refusedWake(a.reason, a.detail)
+        },
+        readColdEvents: (id) => {
+          const file = sessionLogOnDisk(id)?.path
+          return file === undefined ? [] : dshEventsPage(file, { limit: 240, chars: 16_384, said: true, messageId: true }).events
+        },
+        warn: message => logger.warn(message),
+      })
+      ctx.effect(() => () => { deskService.dispose() }, 'a2a: reception desk service')
+      registerDeskFaces(webServer, { ctx, controlRoute, readJsonBody, deskService })
+    }
     registerSessionLogFaces(webServer, { ctx, config, controlRoute, scanSessionLogList, readSessionLogTail, peerStore, peerFetch, peerRequestHeaders, directoryPeerCandidates, memoizedCardFetch })
     // #951 S1: owner operations on local sessions. #1408: they see the network's seats as before (mounted nodes and
     // cold joined seats, never an unjoined session); a joined seat that runs without its node gets the node on first

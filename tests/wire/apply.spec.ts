@@ -2418,6 +2418,7 @@ describe('a2a plugin module surface', () => {
       peerPort: 0,
       peerHost: '0.0.0.0',
       delegates: [],
+      desks: [],
       sessionNodes: true,
       wakeExcludeSessions: [],
       sessionLogWarnMiB: 50,

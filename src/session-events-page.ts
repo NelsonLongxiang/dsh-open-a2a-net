@@ -47,6 +47,8 @@ export interface EventsAsked {
   readonly skip?: number
   /** Only what was said, with the number of steps between. */
   readonly said?: boolean
+  /** Preserve `user/message` `data.id` on the returned page events (used by reception desk cold talk reads). */
+  readonly messageId?: boolean
   /** Of a harness's log: who said what stands at this place from the owner's page. In the log such words stand like those typed into the window. */
   readonly whose?: (place: number) => FromPage & Lined | undefined
 }
@@ -438,7 +440,7 @@ export function brokeOff(reason: unknown): string | undefined {
   if (kind === 'interrupted' || (kind === 'aborted' && object(by).kind === 'disposed')) return 'interrupted'
   return kind === 'max-tokens' ? kind : undefined
 }
-const dshLine: LogReader = (line, shift) => {
+const makeDshLine = (includeMessageId = false): LogReader => (line, shift) => {
   const event = rowOf(line), { type, time, surfaceOp } = event, data = object(event.data), message = object(data.message)
   if (typeof event.seq !== 'number') return { events: [] }
   const seq = event.seq + shift
@@ -463,10 +465,12 @@ const dshLine: LogReader = (line, shift) => {
   const content = blocks(type === 'user/message' ? data.content : message.content), source = sourceShown(data.source)
   return { place: seq, tells, ...(type === 'tool/result' ? { within: { tool: message.toolCallId } } : {}), events: content.length === 0 && type !== 'tool/result' ? [] : [{
     type, ...at,
-    data: type === 'user/message' ? { content, ...(source === undefined ? {} : { source }) }
+    data: type === 'user/message' ? { ...(includeMessageId && typeof data.id === 'string' ? { id: data.id } : {}), content, ...(source === undefined ? {} : { source }) }
       : { message: type === 'assistant/message' ? { role: 'assistant', content } : { role: 'tool', toolCallId: String(message.toolCallId), ...(message.isError === true ? { isError: true } : {}), content } },
   }] }
 }
+const dshLine: LogReader = makeDshLine(false)
+const dshLineWithId: LogReader = makeDshLine(true)
 const placeOf = (line: string): number | undefined => dshLine(line, 0).place
 
 /**
@@ -589,7 +593,7 @@ export const dshShift = (path: string): number => historyOf(path)[0]!.shift
 /** A page of a DSH session's log, whose lines are numbered. */
 export const dshEventsPage = (path: string, asked: EventsAsked): EventsPage => {
   const parts = historyOf(path), { from, shift } = parts[0]!
-  return eventsPage(dshLinesBack(path, asked.before, parts), dshLine, asked, from + shift)
+  return eventsPage(dshLinesBack(path, asked.before, parts), asked.messageId === true ? dshLineWithId : dshLine, asked, from + shift)
 }
 
 /** The events of a DSH session from the last to the first: those a loaded one holds, or those of a log as far back as one page may go and as `ms` allow. */

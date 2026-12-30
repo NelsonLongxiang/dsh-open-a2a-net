@@ -18,6 +18,7 @@
  * instead of throwing, for the same reason.
  */
 import type { Agent, AgentRegistry } from '@deepseek-ai/dsh-agent'
+import { isDeskSessionId } from './desk.ts'
 
 /** Registry surface across host generations (the public type keeps whichever face the host has). */
 interface RegistrySurface {
@@ -62,8 +63,8 @@ export function liveRootAgents (registry: AgentRegistry | undefined | null): Age
   if (registry === undefined || registry === null) return []
   const surface = registry as unknown as RegistrySurface
   try {
-    if (typeof surface.roots === 'function') return [...surface.roots()]
-    if (typeof surface.list === 'function') return surface.list().filter(isTopLevelAgent)
+    if (typeof surface.roots === 'function') return [...surface.roots()].filter(agent => !isDeskSessionId(String(agent.id)))
+    if (typeof surface.list === 'function') return surface.list().filter(agent => isTopLevelAgent(agent) && !isDeskSessionId(String(agent.id)))
   } catch {
     return []
   }
