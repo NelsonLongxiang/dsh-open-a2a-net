@@ -109,7 +109,11 @@ else if (what === 'paste-buffer') typed(fs.readFileSync(join(bin, 'buffer'), 'ut
 }
 /** Windows's own PowerShell: it tells the number of the machine's board, or looks after consoles for as long as it is asked, as `cli/windows-console.ps1` does. */
 const POWERSHELL = `
-if (!args.some(one => one.endsWith('windows-console.ps1'))) console.log('4C4C4544')
+if (args.some(one => one.endsWith('windows-session.ps1'))) {
+  const data = JSON.parse(readFileSync(0, 'utf8') || '{}')
+  put('boxes.jsonl', { text: data.text ?? '', letters: data.letters })
+  console.log(d.press === '允许' ? 'allow' : d.press === '不允许' ? 'deny' : '')
+} else if (!args.some(one => one.endsWith('windows-console.ps1'))) console.log('4C4C4544')
 else {
   put('helpers.jsonl', { pid: process.pid }); if (d.noise) console.log('Welcome')
   require('node:readline').createInterface({ input: process.stdin }).on('line', line => {

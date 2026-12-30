@@ -447,10 +447,7 @@ it('one reporter keeps the production sources, answers pages for every selected 
     ['--sources', 'codex', '--interval', '30', '--send-to', 'pi-web'],
     [...all, '--interval', '30', '--send-to', 'agy'],
     [...all, '--interval', '30', '--send-to', 'codex', '--send-to', 'pi-web'],
-    ...(process.platform === 'win32' || process.platform === 'darwin' ? [] : [[...all, '--interval', '30', '--send-to', 'codex,pi-web']]),
-    ...(process.platform === 'darwin'
-      ? [['--say'], ['--files'], ['--open', home]].map(extra => [...all, '--interval', '30', '--send-to', 'codex', ...extra])
-      : process.platform === 'win32' ? [] : [[...all, '--interval', '30', '--send-to', 'codex']]),
+    ...(process.platform === 'win32' || process.platform === 'darwin' ? [] : [[...all, '--interval', '30', '--send-to', 'codex,pi-web'], [...all, '--interval', '30', '--send-to', 'codex']]),
   ]) {
     const invalid = await run(home, [...args, ...flags])
     expect(invalid).toMatchObject({ code: 2, out: expect.stringContaining('--interval SECONDS --sources LIST --send-to LIST') })
@@ -458,7 +455,8 @@ it('one reporter keeps the production sources, answers pages for every selected 
   }
   const project = join(home, 'work')
   mkdirSync(project)
-  const program = spawn(process.execPath, [join(process.cwd(), 'cli', 'a2a.mjs'), ...args, ...all, '--interval', '30', '--say', '--open', project], { env: shellHome(home) })
+  const mixedCodexFlags = process.platform === 'darwin' ? ['--files', '--send-to', 'codex'] : []
+  const program = spawn(process.execPath, [join(process.cwd(), 'cli', 'a2a.mjs'), ...args, ...all, '--interval', '30', '--say', '--open', project, ...mixedCodexFlags], { env: shellHome(home) })
   const ended = once(program, 'close')
   open.push(async () => { program.kill(); await ended })
   let errors = ''
@@ -472,7 +470,7 @@ it('one reporter keeps the production sources, answers pages for every selected 
     expect(claude).toMatchObject({ waiting: [{ what: 'Which lids?' }] })
     if (process.platform === 'win32') expect(claude).toMatchObject({ can: ['read'], mute: 'window' })
     for (const r of current.filter(r => ['pi-web', 'codex'].includes(r.harness))) {
-      expect(r.can).toEqual(['read'])
+      expect(r.can).toEqual(process.platform === 'darwin' ? ['read', 'files'] : ['read'])
       expect(r).not.toHaveProperty('mute')
     }
   }, 20_000)

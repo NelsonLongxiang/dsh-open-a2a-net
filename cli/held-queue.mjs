@@ -245,7 +245,7 @@ export function heldWindowQueue(folder, log, deps) {
     return { ok: true, recalled: true }
   }
 
-  const browserOk = entry => letIn.knows(entry.browser, entry.atConsole)
+  const browserOk = entry => letIn.knows(entry.browser, entry.atConsole === true ? true : { dest: entry.session.startsWith('pi-web:') ? 'pi-web' : 'window' })
   const flushOne = (session, head) => {
     flushing.add(session)
     let done

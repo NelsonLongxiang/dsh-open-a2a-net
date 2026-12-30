@@ -351,6 +351,7 @@ export async function nativeRoutes(kind, rows, { home, reader, skip, typing = ()
   if (!rows.length || !canSendTo(kind)) return routes
   const server = kind === 'pi-web' ? reader.piServer(home) : undefined
   if (kind === 'pi-web' && !await piEndpoint(server)) return routes
+  if (kind === 'codex' && !typing()) return routes
   const file = kind === 'codex' ? await codexBinary() : undefined
   if (kind === 'codex' && !file) throw new Error('no program of Codex to hand words to')
   if (file && !await codexReady(file, home)) return routes
