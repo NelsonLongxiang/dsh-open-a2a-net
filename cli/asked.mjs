@@ -32,7 +32,7 @@ export function asking(home, changed, every = 1_000) {
   const open = new Map()
   let timer
   const standing = () => [...open.values()].filter(one => one.waits !== undefined)
-  const drop = pid => { for (const end of ['json', 'answer']) try { rmSync(at(`${pid}.${end}`), { force: true }) } catch { /* not a file of ours */ } }
+  const drop = pid => { for (const end of ['json', 'answer', 'given']) try { rmSync(at(`${pid}.${end}`), { force: true }) } catch { /* not a file of ours */ } }
   const begin = pid => {
     const began = Math.trunc(statSync(at(`${pid}.json`)).mtimeMs), { session_id: session, tool_input: input } = JSON.parse(readFileSync(at(`${pid}.json`), 'utf8')), questions = questionsOf(input?.questions)
     return questions === undefined || typeof session !== 'string' ? undefined : { pid, session, input, questions, began, key: `${pid}-${String(began)}` }
@@ -61,9 +61,17 @@ export function asking(home, changed, every = 1_000) {
 
   return {
     start() {
-      mkdirSync(dir, { recursive: true, mode: 0o700 }); chmodSync(dir, 0o700)
-      // Under a name that stays the same over upgrades: this is what stands in Claude Code's settings.
-      copyFileSync(fileURLToPath(new URL('./ask-hook.sh', import.meta.url)), at('hook.new')); chmodSync(at('hook.new'), 0o700); renameSync(at('hook.new'), at('hook.sh'))
+      mkdirSync(dir, { recursive: true, mode: 0o700 })
+      if (process.platform !== 'win32') chmodSync(dir, 0o700)
+      // Under names that stay the same over upgrades: this is what stands in Claude Code's settings.
+      copyFileSync(fileURLToPath(new URL('./ask-hook.mjs', import.meta.url)), at('hook.mjs.new'))
+      if (process.platform !== 'win32') chmodSync(at('hook.mjs.new'), 0o700)
+      renameSync(at('hook.mjs.new'), at('hook.mjs'))
+      if (process.platform !== 'win32') {
+        copyFileSync(fileURLToPath(new URL('./ask-hook.sh', import.meta.url)), at('hook.new'))
+        chmodSync(at('hook.new'), 0o700)
+        renameSync(at('hook.new'), at('hook.sh'))
+      }
       for (const name of readdirSync(dir)) if (/^on\.\d+$/.test(name) && !isThere(Number(name.slice(3)))) rmSync(at(name), { force: true })
       writeFileSync(here, '', { mode: 0o600 })
       timer = setInterval(look, every)

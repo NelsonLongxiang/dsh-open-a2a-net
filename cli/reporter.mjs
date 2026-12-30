@@ -484,7 +484,7 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
         heldRowFn = harnessMod.heldRow
         readDoesFn = harnessMod.readDoes
         const acpLog = { warn: (fmt, ...args) => { console.error(`${new Date().toISOString()} ${format(fmt, ...args)}`) } }
-        if (says) {
+        if (says || sendTo.includes('claude-code')) {
           questions = asking(files, changed)
           try { questions.start() } catch (error) { log(`questions of Claude Code can only be answered in its windows: ${error.message}`) }
         }
@@ -556,11 +556,13 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
               ? { dest: 'codex' }
               : typeof what.session === 'string' && what.session.startsWith('pi-web:')
                 ? { dest: 'pi-web' }
-                : ccWay?.console !== undefined
-                  ? true
-                  : ccWay !== undefined
-                    ? { dest: 'claude-code' }
-                    : { dest: 'window' }
+                : what.do === 'answer' && typeof what.session === 'string' && what.session.startsWith('claude-code:')
+                  ? (sendTo.includes('claude-code') ? { dest: 'claude-code' } : { dest: 'window' })
+                  : ccWay?.console !== undefined
+                    ? true
+                    : ccWay !== undefined
+                      ? { dest: 'claude-code' }
+                      : { dest: 'window' }
           const closed = letIn?.(ask.browser, need)
           if (closed !== undefined) {
             await bring(ask, { did: { ok: false, code: closed.code, ...(closed.confirm !== undefined ? { confirm: closed.confirm } : {}) } }).catch(() => undefined)

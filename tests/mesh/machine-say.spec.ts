@@ -223,6 +223,114 @@ describe('the program itself', () => {
     desk.session({ ...inbox, status: 'waiting' }); await tells({ can: ['read'], state: 'stopped', why: 'dialog', mute: 'dialog' }); desk.session(); await tells({ can: ['read'], state: 'idle', mute: 'window' }); expect(await b.say({ id: one })).toMatchObject({ status: 409, code: 'window', why: 'window' })
   }, 60_000)
 
+  it('answers Windows Claude Code AskUserQuestion via official hook.mjs with --send-to claude-code (without --say) and enforces strict owner and browser gates', async () => {
+    const desk = deskWith({ by: 'console' }), one = `claude-code:${CONSOLE}`
+    const env = { SystemRoot: desk.windows, NODE_OPTIONS: `--import data:text/javascript,${encodeURIComponent('Object.defineProperty(process, "platform", { value: "win32" })')}` }
+    const { b, cli, printed } = await runsAt({ ...desk, env }, '--sources', 'claude-code', '--send-to', 'claude-code', '--interval', '60')
+    // Start with ONLY Codex approved (must NOT unlock claude-code answers!)
+    writeFileSync(join(cli, 'browsers.json'), JSON.stringify({
+      [MARK]: { name: BROWSER.name, allowed: true, destinations: ['codex'], at: Date.now() },
+    }))
+    await vi.waitFor(() => { expect(existsSync(join(desk.home, '.a2a', 'asking', 'hook.mjs')), printed()).toBe(true) }, { timeout: 15_000, interval: 100 })
+    const asked = asks(desk, { hook: 'mjs', userProfileOnly: true, tickMs: 25, sessionId: CONSOLE })
+    onTestFinished(asked.end)
+    let key = ''
+    await vi.waitFor(async () => {
+      const row = await b.of(one)
+      expect(row?.waiting?.[0]?.questions, printed()).toHaveLength(2)
+      key = row.waiting[0].key
+    }, { timeout: 15_000, interval: 100 })
+    const picked = [{ id: '0', selected: ['the shelf'] }, { id: '1', selected: ['red'], custom: 'secret-choice-225' }]
+    const answerCall = (more: object = {}, tok = b.voice) => b.call('POST', 'user/session/answer', {
+      id: one, key, answers: picked, speaker: OWNER, browser: BROWSER, request_id: 'win-ask-1', ...more,
+    }, tok)
+
+    // Adversarial 1: Codex-only, Pi-Web-only, Codex+Pi-Web, --open-only (no destinations), legacy (no destinations), and stranger browsers are rejected
+    for (const wrongEntry of [
+      { label: 'codex', rec: { name: BROWSER.name, allowed: true, destinations: ['codex'], at: Date.now() } },
+      { label: 'pi-web', rec: { name: BROWSER.name, allowed: true, destinations: ['pi-web'], at: Date.now() } },
+      { label: 'codex-pi-web', rec: { name: BROWSER.name, allowed: true, destinations: ['codex', 'pi-web'], at: Date.now() } },
+      { label: 'open-only', rec: { name: BROWSER.name, allowed: true, opens: true, at: Date.now() } },
+      { label: 'legacy-no-dest', rec: { name: BROWSER.name, allowed: true, at: Date.now() } },
+    ]) {
+      writeFileSync(join(cli, 'browsers.json'), JSON.stringify({ [MARK]: wrongEntry.rec }))
+      expect(await answerCall({ request_id: `win-ask-wrong-${wrongEntry.label}` }), wrongEntry.label).toMatchObject({ status: 409, code: 'browser-asks', confirm: expect.stringMatching(/^[A-HJ-NP-Z]{4}$/) })
+    }
+    expect(await answerCall({ request_id: 'win-ask-stranger', browser: { id: 'stranger-browser-123456789012345678', name: 'Other' } })).toMatchObject({ status: 409, code: 'browser-asks' })
+
+    // Approve claude-code explicitly on this Windows machine (simulating owner clicking 允许)
+    writeFileSync(join(cli, 'browsers.json'), JSON.stringify({
+      [MARK]: { name: BROWSER.name, allowed: true, destinations: ['claude-code'], at: Date.now() },
+    }))
+
+    // Adversarial 2: non-owner agent, colleague, deputy (with & without owner-deputy scope), and non-voice token are rejected 403
+    const deputyTok = b.token('session.owner-voice', 'session.owner-deputy' as never)
+    expect(await answerCall({ request_id: 'win-ask-agent', speaker: { kind: 'agent', id: 'a-1', name: 'Bot' } })).toMatchObject({ status: 403, code: 'owner-voice-required' })
+    expect(await answerCall({ request_id: 'win-ask-colleague', speaker: { kind: 'colleague', id: 'c-1', name: 'Peer' } })).toMatchObject({ status: 403, code: 'owner-voice-required' })
+    expect(await answerCall({ request_id: 'win-ask-dep1', speaker: { ...OWNER, via: { id: 'bot-1', name: 'Bot' } } })).toMatchObject({ status: 403, code: 'owner-voice-required' })
+    expect(await answerCall({ request_id: 'win-ask-dep2', speaker: { ...OWNER, via: { id: 'bot-1', name: 'Bot' } } }, deputyTok)).toMatchObject({ status: 403, code: 'owner-voice-required' })
+    expect(await answerCall({ request_id: 'win-ask-novoice' }, b.token('session.prompt'))).toMatchObject({ status: 403, code: 'owner-voice-required' })
+
+    // Positive: owner's own click delivers official PermissionRequest updatedInput.answers through hook.mjs
+    expect(await answerCall({ request_id: 'win-ask-ok' })).toMatchObject({ status: 200, ok: true, id: one, key, taken: true, request_id: 'win-ask-ok' })
+    expect(JSON.parse((await asked.over).out)).toEqual({
+      hookSpecificOutput: {
+        hookEventName: 'PermissionRequest',
+        decision: {
+          behavior: 'allow',
+          updatedInput: {
+            questions: expect.any(Array),
+            answers: { 'Which first?': 'the shelf', 'Which colours?': 'red, secret-choice-225' },
+          },
+        },
+      },
+    })
+    // Privacy: answer text never written to said.jsonl or stdout
+    expect(readFileSync(join(cli, 'said.jsonl'), 'utf8') + printed()).not.toContain('secret-choice-225')
+    await vi.waitFor(async () => { expect((await b.of(one))?.waiting).toBeUndefined() }, { timeout: 10_000, interval: 100 })
+
+    // Positive 2: Windows inbox session (say: true, delivery: 'native', no console) ALSO surfaces AskUserQuestion & answers via hook.mjs!
+    const sessions = join(desk.home, '.claude', 'sessions')
+    writeFileSync(join(sessions, `${String(process.pid)}.${'d'.repeat(64)}.key`), 'k')
+    desk.session({ entrypoint: 'claude-desktop', peerProtocol: 1, messagingSocketPath: `\\\\.\\pipe\\LOCAL\\cc-msg-${'c'.repeat(32)}` })
+    const askedInbox = asks(desk, { hook: 'mjs', userProfileOnly: true, tickMs: 25, sessionId: CONSOLE })
+    onTestFinished(askedInbox.end)
+    let keyInbox = ''
+    await vi.waitFor(async () => {
+      const row = await b.of(one)
+      expect(row?.waiting?.[0]?.questions, printed()).toHaveLength(2)
+      keyInbox = row.waiting[0].key
+    }, { timeout: 15_000, interval: 100 })
+    // Even on desktop/inbox sessions (where waiting skips delivery routes), an --open-only browser (no destinations) must be refused!
+    writeFileSync(join(cli, 'browsers.json'), JSON.stringify({
+      [MARK]: { name: BROWSER.name, allowed: true, opens: true, at: Date.now() },
+    }))
+    expect(await answerCall({ key: keyInbox, request_id: 'win-ask-inbox-open-only' })).toMatchObject({ status: 409, code: 'browser-asks' })
+    writeFileSync(join(cli, 'browsers.json'), JSON.stringify({
+      [MARK]: { name: BROWSER.name, allowed: true, destinations: ['claude-code'], at: Date.now() },
+    }))
+    expect(await answerCall({ key: keyInbox, request_id: 'win-ask-inbox-ok' })).toMatchObject({ status: 200, ok: true, taken: true })
+    expect(JSON.parse((await askedInbox.over).out).hookSpecificOutput.decision.updatedInput.answers).toEqual({
+      'Which first?': 'the shelf', 'Which colours?': 'red, secret-choice-225',
+    })
+
+    // Standard 5 isolation: Windows --sources claude-code,codex --send-to codex (without --say or --send-to claude-code)
+    // must NOT deploy hook.mjs and must NOT expose/answer Claude Code AskUserQuestion!
+    const isoDesk = deskWith({ by: 'console' })
+    const isoCodex = codexAt(isoDesk.home)
+    isoCodex.shares(); isoCodex.starts(); isoCodex.user('iso'); isoCodex.runs('call_iso')
+    writeFileSync(join(isoDesk.bin, 'powershell.exe'), '#!/bin/sh\necho 4C4C4544\n', { mode: 0o755 })
+    const isoEnv = {
+      SystemRoot: isoDesk.windows,
+      A2A_CODEX_BIN: isoCodex.program,
+      NODE_OPTIONS: `--import data:text/javascript,${encodeURIComponent('Object.defineProperty(process, "platform", { value: "win32" })')}`,
+    }
+    const iso = await runsAt({ ...isoDesk, env: isoEnv }, '--sources', 'claude-code,codex', '--send-to', 'codex', '--interval', '60')
+    await vi.waitFor(async () => { expect((await iso.b.of(`claude-code:${CONSOLE}`))?.can, iso.printed()).toEqual(['read']) }, { timeout: 15_000, interval: 100 })
+    expect(existsSync(join(isoDesk.home, '.a2a', 'asking', 'hook.mjs'))).toBe(false)
+    expect(existsSync(join(isoDesk.home, '.a2a', 'asking'))).toBe(false)
+  }, 60_000)
+
   it('ends the turn of a session with one key in its window, and tells whether it is over; at rest it touches nothing', async () => {
     const screen = SCREENS['claude-code']('', { foot: AT_WORK['claude-code'] }), desk = deskWith({ screen }), one = 'claude-code:one'; desk.session({ status: 'busy' }); const { b, cli, row } = await runsAt(desk, '--say', '--interval', '60')
     const stops = b.token('session.stop'), stop = (request_id: string, delegate = stops): Promise<Record<string, any>> => b.call('POST', 'user/session/stop', { id: one, request_id }, delegate); expect(await row('stop')).toMatchObject({ state: 'working' }); expect(await stop('s-0', b.voice)).toMatchObject({ status: 403, code: 'owner-delegate-scope' })
