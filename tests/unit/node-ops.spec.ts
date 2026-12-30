@@ -11,7 +11,7 @@ import { join, parse } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { KEEP_BACKUPS, NodeOps, OWN_PACKAGE, ownPackageRoot, tarballListingRefusal } from '../../src/superagent/host/node-ops.ts'
-import { nodeOpsRefusalNext, registerNodeOpsFace } from '../../src/faces/node-ops.ts'
+import { loopbackRestart, nodeOpsRefusalNext, registerNodeOpsFace } from '../../src/faces/node-ops.ts'
 import { OWNER_DELEGATE_HEADER, OwnerDelegates, issueOwnerDelegate } from '../../src/superagent/host/owner-delegate.ts'
 import { configureOwnerDelegates } from '../../src/superagent/host/owner-proof.ts'
 
@@ -241,6 +241,19 @@ describe('node operations face', () => {
       now: () => at,
     }).token
   }
+
+  it.each([
+    ['no plugin serves the address, the web page answers for it', 405, '', { ok: false, status: 405, code: 'restart-unavailable' }],
+    ['no plugin serves it, and there is no web page', 404, '', { ok: false, status: 404, code: 'restart-unavailable' }],
+    ['the restart plugin refuses', 403, '{"ok":false,"error":"not here"}', { ok: false, status: 403, error: 'not here' }],
+    ['it restarts', 202, '{"ok":true,"mode":"helper"}', { ok: true, status: 202, mode: 'helper' }],
+  ])('a restart asked of the own host: %s', async (_what, status, body, told) => {
+    const asked: string[] = [], own = createServer((req, res) => { asked.push(`${String(req.method)} ${String(req.url)}`); res.writeHead(status).end(body) }).listen(0, '127.0.0.1')
+    await once(own, 'listening'); onTestFinished(() => { own.close() })
+    const out = await loopbackRestart((own.address() as AddressInfo).port, new Context())
+    expect(out).toMatchObject(told); expect(asked).toEqual(['POST /dsh-simple-restart/api/restart'])
+    if (!('code' in told)) expect(out.code).toBeUndefined()
+  })
 
   describe('#282 S1: every refusal carries one next step', () => {
     const KNOWN = ['method', 'input-install', 'input-declare', 'input-rollback', 'input-action', 'owner-proof', 'owner-delegate', 'owner-delegate-scope',
