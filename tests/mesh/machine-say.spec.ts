@@ -167,6 +167,26 @@ describe('the program itself', () => {
     const last = asks(desk); onTestFinished(last.end); await vi.waitFor(async () => { expect((await b.of(one)).waiting).toHaveLength(2) }, { timeout: 15_000, interval: 100 }); program.kill(); await vi.waitFor(() => { expect(program.exitCode).toBe(0) }, { timeout: 5_000 }); expect(readdirSync(join(desk.home, '.a2a', 'asking')).filter(name => name.startsWith('on.'))).toEqual([])
   }, 60_000)
 
+  it('tells what Antigravity asks in its window, and presses the owner\'s answer there; the session can be spoken to at once after it', async () => {
+    const { b, desk, cli, printed } = await runsAt(deskWith({ harness: 'antigravity' }), '--say', '--interval', '60'), one = 'antigravity:one', soon = (is: () => Promise<void>): Promise<void> => vi.waitFor(is, { timeout: 15_000, interval: 100 })
+    await soon(async () => { expect((await b.of(one))?.can, printed()).toContain('say') }); const { can } = await b.of(one)
+    // It does not wait for its next report with it. Beside the question a command runs, which is done first.
+    const questions = [{ question: 'Where does the lamp go?', options: ['by the door', 'on the shelf'] }, { question: 'Which days?', options: ['Monday', 'Tuesday', 'Friday'], is_multi_select: true }], key = desk.asks(questions, { beside: ['run_command'] }); desk.log({ type: 'GENERIC', status: 'DONE', content: 'done' })
+    await soon(async () => { expect((await b.of(one)).waiting, printed()).toEqual([{ what: 'Where does the lamp go? / Which days?', since: expect.any(Number), key, questions: questions.map(({ question, options, is_multi_select: multiSelect = false }, n) => ({ id: String(n), question, options: options.map(label => ({ label })), multiSelect })) }]) })
+    expect(await b.of(one)).toMatchObject({ state: 'stopped', why: 'dialog', mute: 'dialog', can: ['read'] }); expect(await b.say({ id: one, request_id: 'r-1' })).toMatchObject({ status: 409, code: 'window', why: 'dialog' })
+    const answer = (more: object = {}): Promise<Record<string, any>> => b.call('POST', 'user/session/answer', { id: one, key, answers: [{ id: '0', selected: ['on the shelf'] }, { id: '1', selected: ['Friday', 'Monday'], custom: 'and Sunday' }], speaker: OWNER, request_id: 'q-1', browser: BROWSER, ...more }, b.voice)
+    // Only from a browser that was let in here, and only the owner's own.
+    expect(await answer({ request_id: 'q-0', browser: { ...BROWSER, id: 'z'.repeat(40) } })).toMatchObject({ status: 409, code: 'browser-asks', confirm: expect.stringMatching(/^[A-Z]{4}$/) }); expect(await answer({ request_id: 'q-0', speaker: { kind: 'agent', id: 'u-2', name: 'Robin' } })).toMatchObject({ status: 403 }); expect(desk.typed()).toEqual([])
+    expect(await answer()).toEqual({ status: 200, ok: true, id: one, key, taken: true, speaker: OWNER, request_id: 'q-1' }); expect(await answer()).toMatchObject({ status: 200, taken: true, replayed: true })
+    expect(desk.typed()).toEqual(['\u001b[B\r', ' \u001b[B\u001b[B \u001b[B\r', '\u001b[200~and Sunday\u001b[201~\r']); expect(readFileSync(desk.record, 'utf8')).toContain('A1: on the shelf\\nA2: Monday, Friday, and Sunday')
+    await soon(async () => { const row = await b.of(one); expect(row).not.toHaveProperty('waiting'); expect(row.can).toEqual(can) }); expect(await answer({ request_id: 'q-2' })).toMatchObject({ status: 409, code: 'gone' })
+    // One that is answered at the window leaves the list as soon; and with typing stopped it is told to look at only.
+    const next = desk.asks(questions); await soon(async () => { expect((await b.of(one)).waiting?.[0].key).toBe(next) }); desk.hand('\r\r'); await soon(async () => { expect(await b.of(one)).not.toHaveProperty('waiting') })
+    writeFileSync(join(cli, 'no-typing'), ''); desk.asks(questions); await soon(async () => { expect((await b.of(one)).waiting).toEqual([{ what: 'Where does the lamp go? / Which days?', since: expect.any(Number) }]) })
+    const notes = readFileSync(join(cli, 'said.jsonl'), 'utf8'); expect(notes.trim().split('\n').map(line => JSON.parse(line) as object).slice(-2)).toEqual([{ at: expect.any(String), do: 'answer', session: one, window: 'Terminal ttys901' }, { at: expect.any(String), request_id: 'q-1', browser: { name: BROWSER.name, mark: MARK.slice(0, 8) }, do: 'answer', session: one, ok: true }])
+    expect(JSON.stringify(b.audit()) + printed() + notes).not.toMatch(/lamp|shelf|Friday|Sunday|zzzz/)
+  }, 60_000)
+
   it('tells what Codex asks while it works on, and hands the owner\'s answer into its line, one question or several', async () => {
     const one = `codex:${THREAD}`, desk = deskWith(), codex = codexAt(desk.home); codex.starts(); codex.user('plan the trip'); codex.asks('call_1')
     const soon = async (look: () => unknown): Promise<void> => { await vi.waitFor(look, { timeout: 15_000, interval: 100 }) }
