@@ -6,8 +6,10 @@
 import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { pathToFileURL } from 'node:url'
 import { gzipSync } from 'node:zlib'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { MACHINE_LOST_MS } from '../../src/machine-reports.ts'
@@ -628,6 +630,32 @@ describe('the program itself', () => {
     await vi.waitFor(() => { expect(open()).toHaveLength(1) }, { timeout: 15_000, interval: 100 }); program.kill()
     await vi.waitFor(() => { expect(open()).toEqual([]); expect(program.exitCode).toBe(0) }, { timeout: 5_000, interval: 100 })
   }, 30_000)
+
+  it.each(['claude-code', 'antigravity'] as const)('goes on telling of a session of %s when its window is closed: it can be read, and what waits for it be taken back; once it is open again it hears as before', async harness => {
+    const desk = deskWith({ harness }), one = `${harness}:one`, agy = (...parts: string[]): string => join(desk.home, '.gemini', 'antigravity-cli', ...parts), file = harness === 'claude-code' ? join(desk.home, '.claude', 'sessions', '1.json') : agy('presence', 'one.lock'), at = new Date().toISOString(), work = join(desk.home, 'work'); mkdirSync(work); writeFileSync(join(work, 'lids.md'), 'three')
+    if (harness === 'claude-code') { desk.session({ status: 'busy' }); desk.log({ type: 'custom-title', customTitle: 'one' }); desk.log({ type: 'user', entrypoint: 'cli', cwd: work, timestamp: at, message: { content: 'how many boxes?' } }) } else {
+      desk.log({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: at, content: 'how many boxes?' }); mkdirSync(agy('conversations'), { recursive: true }); writeFileSync(agy('conversations', 'one.db'), '')
+      const db = new DatabaseSync(agy('conversation_summaries.db')); db.exec("CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, last_modified_time TEXT, workspace_uris TEXT)"); db.prepare('INSERT INTO conversation_summaries VALUES (?, ?, ?, ?)').run('one', 'one', at, JSON.stringify([pathToFileURL(work).href])); db.close()
+    }
+    const { b, cli, printed } = await runsAt(desk, '--say', '--files'), soon = (is: (row: Record<string, any>) => void): Promise<void> => vi.waitFor(async () => { is(await b.of(one)) }, { timeout: 25_000, interval: 100 }), open = readFileSync(file)
+    await soon(row => { expect(row?.can, printed()).toContain('queue') }); expect(await b.say({ id: one, mode: 'queue', request_id: 'r-1', text: 'and the lids' })).toMatchObject({ status: 200, delivered: 'queued', until: 'turn' })
+    const from = Date.now(); rmSync(file); await soon(row => { expect(row, printed()).toMatchObject({ state: 'stopped', why: 'exited', mute: 'exited', can: ['read', 'files', 'recall'], cannot: { steer: 'exited', stop: 'exited' } }) })
+    const { closedAt, ...row } = await b.of(one); expect(closedAt).toBeGreaterThanOrEqual(from); expect(closedAt).toBeLessThanOrEqual(Date.now()); expect(row).toMatchObject({ harness, mtimeMs: Date.parse(at) }); expect(JSON.parse(readFileSync(join(cli, 'closed-windows.json'), 'utf8'))).toEqual({ [one]: closedAt })
+    const page = await b.call('GET', `user/session?id=${one}&format=events&limit=10`); expect(page).toMatchObject({ status: 200, queued: [{ text: 'and the lids', request_id: 'r-1' }] }); expect(page.events.map((event: { data: { content: Array<{ text: string }> } }) => event.data.content[0]!.text)).toEqual(['how many boxes?'])
+    expect(await b.call('GET', `user/session/files?id=${one}&path=`, undefined, b.token('session.files'))).toMatchObject({ status: 200, kind: 'folder', entries: [{ name: 'lids.md', kind: 'file', bytes: 5 }] })
+    expect(await b.say({ id: one, request_id: 'r-2' })).toMatchObject({ status: 409, code: 'window', why: 'exited' })
+    expect(await b.call('POST', 'user/session/recall', { id: one, said: 'r-1', speaker: OWNER, request_id: 'c-1', browser: BROWSER }, b.voice)).toMatchObject({ status: 200, recalled: true }); await soon(row => { expect(row.can, printed()).toEqual(['read', 'files']) }); expect(await b.of(one)).toMatchObject({ mute: 'exited', closedAt })
+    // Opened and ended by force between two reports: its own file tells of it then, and it stands on the list once.
+    if (harness === 'claude-code') { desk.session({ pid: spawnSync(process.execPath, ['-e', '']).pid, statusUpdatedAt: closedAt }); await soon(row => { expect(row.mtimeMs, printed()).toBe(closedAt) }); expect(await b.of(one)).toMatchObject({ mute: 'exited', closedAt, cannot: { steer: 'exited', stop: 'exited' } }) }
+    writeFileSync(file, open); await soon(row => { expect(row.can, printed()).toContain('queue') }); for (const gone of ['mute', 'closedAt']) expect(await b.of(one)).not.toHaveProperty(gone); expect(desk.typed()).toEqual([])
+    // While nobody can tell what is open, it does not count as closed.
+    chmodSync(dirname(file), 0); try { await soon(row => { expect(row, printed()).toBeUndefined() }) } finally { chmodSync(dirname(file), 0o700) } await soon(row => { expect(row?.can, printed()).toContain('queue') }); expect(await b.of(one)).not.toHaveProperty('closedAt')
+    // One whose program ended without a word is told of as before, and now with the moment; and when the file it left is swept away, at once by its log.
+    if (harness === 'claude-code') {
+      desk.session({ pid: spawnSync(process.execPath, ['-e', '']).pid, statusUpdatedAt: Date.parse(at) + 1 }); await soon(row => { expect(row, printed()).toMatchObject({ mute: 'exited', name: 'one', can: ['read', 'files'], mtimeMs: Date.parse(at) + 1, closedAt: expect.any(Number) }) }); const { closedAt: ended } = await b.of(one); expect(ended).toBeGreaterThan(closedAt)
+      rmSync(file); await soon(row => { expect(row, printed()).toMatchObject({ mute: 'exited', can: ['read', 'files'], mtimeMs: Date.parse(at), closedAt: ended }) })
+    }
+  }, 90_000)
 
   it('without the word for it types nothing, and its sessions say that it is off', async () => {
     const { b, desk, cli, row } = await runs(); expect(await row('read')).toMatchObject({ mute: 'off', can: ['read'] }); expect(await b.say({ id: 'claude-code:one' })).toMatchObject({ status: 409, code: 'window', why: 'off' }); expect(desk.typed()).toEqual([])

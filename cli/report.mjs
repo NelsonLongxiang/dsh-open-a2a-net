@@ -1,6 +1,6 @@
 /**
  * What the sessions of this machine's harnesses are doing, for the owner's list of sessions (GET /__dsh_a2a/user/sessions) at
- * a host: one row per running session. One entry of HARNESSES, at the end, is all a harness needs here.
+ * a host: one row per running session, and one of each whose window was closed lately. One entry of HARNESSES, at the end, is all a harness needs here.
  *
  * Claude Code keeps a small file per running session (~/.claude/sessions/<pid>.json) and a log of each session
  * (~/.claude/projects/<folder>/<session id>.jsonl). Antigravity's CLI keeps a log of each conversation, a step to a line,
@@ -14,6 +14,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { harnessId } from './harness.mjs'
 
 const SAID_MAX = 2000
+/** Of one that is closed only so much: thirty of them go with every report. */
+const SAID_CLOSED = 300
 /** How far back a log is read for the last words: nearly always they stand in the first piece. */
 const PIECES = [256 * 1024, 4 * 1024 * 1024]
 const cut = (text, most) => [...text].slice(0, most).join('')
@@ -187,6 +189,12 @@ export function rowOf(home, harness, sessionId, { pid, works, name, state: { sin
   }
 }
 
+/** The row of one whose window is closed: what its log says is all there is of it. */
+export function closedRow(home, { id, name, folder, at }) {
+  const [harness] = id.split(':', 1), own = id.slice(harness.length + 1), { log, tells, given } = HARNESSES[harness], { at: last = at, said } = endOf(log(home, own), tells)
+  return { id, name: cut(given?.(home, own) ?? name, 200), harness, state: 'stopped', why: 'exited', mute: 'exited', works: () => folder, mtimeMs: last, ...(said === undefined ? {} : { said: { ...said, text: cut(said.text, SAID_CLOSED) } }) }
+}
+
 /** Whether a session was started in a folder of one of these names, or below one. */
 export const startedIn = (cwd, names) => typeof cwd === 'string' && cwd.split(/[\\/]/).some(name => names.includes(name))
 
@@ -236,6 +244,10 @@ const WIN_LOCKS_TTL_MS = 60_000
 const WIN_LOCKS_IDLE_TTL_MS = 600_000
 const WIN_LOCKS_STALE_GRACE_MS = 120_000
 const WIN_LOCKS_STDOUT_MAX = 4 * 1024 * 1024
+
+/** The conversations that Antigravity's CLI had open in a home when that was last asked; none is kept where nobody could tell. One whose lock is not asked about may well be open. */
+const openThere = new Map()
+const nowOpen = (root, held, unasked) => { openThere.set(root, new Set([...held.keys(), ...unasked].map(id => `antigravity:${id}`))) }
 
 /** Per-home cache for Windows Antigravity lock probes: `-shm` + lock-name fingerprint, 60s/10m TTL, single-flight, 2m stale grace. */
 const winLockCache = new Map()
@@ -332,20 +344,16 @@ function antigravityMeta(home) {
   return meta
 }
 
-/** Collect validated `presence/<id>.lock` files and their sorted name list. */
-function validWindowsLocks(root, dir, locks) {
-  const valid = new Map(), ids = []
+/** The `presence/<id>.lock` files: those that are asked about, by their ids, with a sorted list of these; and the ids of the others, links say. */
+function locksOf(root, dir, locks) {
+  const valid = new Map(), unasked = []
   for (const name of locks) {
-    const id = basename(name, '.lock')
+    const id = basename(name, '.lock'), full = join(dir, name)
     if (!ANTIGRAVITY_ID.test(id)) continue
-    const full = join(dir, name)
-    if (regularFile(root, full, LOCK_MAX_BYTES) !== undefined) {
-      valid.set(id, full)
-      ids.push(id)
-    }
+    if (regularFile(root, full, LOCK_MAX_BYTES) !== undefined) valid.set(id, full)
+    else unasked.push(id)
   }
-  ids.sort()
-  return { valid, names: ids.join('\n') }
+  return { valid, names: [...valid.keys()].sort().join('\n'), unasked }
 }
 
 /** Return the currently usable held-lock map, honoring the 2-minute stale grace window after helper errors/timeouts. */
@@ -503,8 +511,8 @@ function antigravityRefused(home, id) {
 }
 /** It tries again by itself after an error, mostly within seconds: an error that is still the last word after this long is the end. */
 const TRIES_AGAIN_MS = 2 * 60_000
-/** It ends with an error of its own when one of the files is held by nobody, and tells the rest. Where there is no `lsof` nobody can tell which are open. */
-const lsof = (...args) => { const { error, stdout } = spawnSync('lsof', args, { encoding: 'utf8' }); if (error !== undefined) throw error; return stdout.split('\n') }
+/** It ends with an error of its own when one of the files is held by nobody, and tells the rest. Where there is no `lsof`, or it was broken off, nobody can tell which are open. */
+const lsof = (...args) => { const { error, signal, stdout } = spawnSync('lsof', args, { encoding: 'utf8' }); if (error ?? signal) throw error ?? new Error(`lsof was ended by ${signal}`); return stdout.split('\n') }
 /** The folder a process runs in. */
 const cwdOf = pid => lsof('-a', '-d', 'cwd', '-p', pid, '-F', 'n').find(line => line.startsWith('n'))?.slice(1)
 /** The title stored in Antigravity's annotation file (`title: "…"`), or undefined when absent. */
@@ -561,19 +569,21 @@ export function antigravitySessions(home, skip = [], only = undefined, opts = un
   const cachedOnly = typeof only === 'string' || opts?.cachedOnly === true
   const rootStat = lstatSync(root, { throwIfNoEntry: false })
   const dirStat = rootStat?.isDirectory() ? lstatSync(dir, { throwIfNoEntry: false }) : undefined
-  let locks = []
+  // In a folder that is a link nothing is looked for: nobody can tell then which are open.
+  let locks = [], unread = [rootStat, dirStat].some(stat => stat?.isDirectory() === false)
   if (dirStat?.isDirectory()) {
-    try { locks = readdirSync(dir).filter(name => name.endsWith('.lock')) } catch { locks = [] }
+    try { locks = readdirSync(dir).filter(name => name.endsWith('.lock')) } catch { unread = true }
   }
+  if (unread || !cachedOnly) openThere.delete(root)
+  const { valid, names, unasked } = locksOf(root, dir, locks)
   if (!isWin) {
-    if (locks.length === 0) return []
-    const validPaths = locks.filter(name => ANTIGRAVITY_ID.test(basename(name, '.lock')) && regularFile(root, join(dir, name), LOCK_MAX_BYTES) !== undefined).map(name => join(dir, name))
     const held = new Map()
     let pid
-    for (const line of validPaths.length === 0 ? [] : lsof('-F', 'pn', '--', ...validPaths)) {
+    for (const line of valid.size === 0 ? [] : lsof('-F', 'pn', '--', ...valid.values())) {
       if (line.startsWith('p')) pid = line.slice(1)
       else if (line.startsWith('n')) held.set(basename(line, '.lock'), pid)
     }
+    if (!unread) nowOpen(root, held, unasked)
     return buildAntigravityRows(home, held, skip, false, only)
   }
 
@@ -585,12 +595,12 @@ export function antigravitySessions(home, skip = [], only = undefined, opts = un
     entry = { fingerprint: '', held: new Map(), okAt: 0, checkedAt: 0, lastFailed: false, loggedFail: false, gen: 0, inFlight: undefined, inFlightGen: 0 }
     winLockCache.set(root, entry)
   }
-  const { valid, names } = locks.length === 0 ? { valid: new Map(), names: '' } : validWindowsLocks(root, dir, locks)
   if (valid.size === 0) {
     entry.fingerprint = ''
     entry.held = new Map()
     entry.lastFailed = false
     entry.gen += 1
+    if (!unread) nowOpen(root, entry.held, unasked)
     return cachedOnly ? [] : Promise.resolve([])
   }
   if (cachedOnly) {
@@ -646,6 +656,7 @@ export function antigravitySessions(home, skip = [], only = undefined, opts = un
       }
       await flight
     }
+    if (!entry.lastFailed) nowOpen(root, entry.held, unasked)
     return buildAntigravityRows(home, effectiveWinHeld(entry, valid, nowFn()), skip, true, only)
   })()
 }
@@ -660,10 +671,13 @@ const indexed = (kind, more = {}) => ({
   },
 })
 
-/** Unified registry of reportable harnesses: discovery, shell id, native delivery opt-in, queue timing (`until`), and what can be done in a window with the turn it is in (`ways`). */
+/**
+ * Unified registry of reportable harnesses: discovery, shell id, native delivery opt-in, queue timing (`until`), what can be done in a window with the turn it is in (`ways`),
+ * by the rows of a report which of its windows are open (`windows`; undefined when nobody can tell), and the name a person gave a session where its log does not have it (`given`).
+ */
 export const HARNESSES = {
-  'claude-code': { byDefault: true, sendTo: ['win32'], untilQueued: 'step', ways: { steer: true, queue: true, stop: true, recall: true }, sessions: claudeCodeSessions, log: claudeCodeLog, tells: claudeCodeTells, shell: 'CLAUDE_CODE_SESSION_ID' },
-  antigravity: { byDefault: true, untilQueued: 'turn', ways: { steer: true, queue: true, stop: true, recall: true }, sessions: antigravitySessions, log: antigravityLog, tells: antigravityTells, shell: 'ANTIGRAVITY_CONVERSATION_ID' },
+  'claude-code': { byDefault: true, sendTo: ['win32'], untilQueued: 'step', ways: { steer: true, queue: true, stop: true, recall: true }, sessions: claudeCodeSessions, windows: (_, rows) => new Set(rows.filter(row => row.why !== 'exited').map(row => row.id)), log: claudeCodeLog, tells: claudeCodeTells, shell: 'CLAUDE_CODE_SESSION_ID' },
+  antigravity: { byDefault: true, untilQueued: 'turn', ways: { steer: true, queue: true, stop: true, recall: true }, sessions: antigravitySessions, windows: home => openThere.get(antigravity(home)), given: antigravityTitle, log: antigravityLog, tells: antigravityTells, shell: 'ANTIGRAVITY_CONVERSATION_ID' },
   codex: indexed('codex', { sendTo: ['win32', 'darwin'] }),
   'pi-web': indexed('pi-web', { sendTo: ['win32', 'darwin'], untilQueued: 'turn' }),
 }

@@ -18,6 +18,7 @@ import { PICTURE_SWEEP_MS, sweepPictures } from '../lib/session-pictures.js'
 import { asking } from './asked.mjs'
 import { agyAsks, answerAntigravity, askedOf } from './asked-agy.mjs'
 import { answerCodex } from './asked-codex.mjs'
+import { closedWindows } from './closed-windows.mjs'
 import { filesHere } from './files.mjs'
 import { goalAsked, standingGoals } from './goals.mjs'
 import { HARNESSES, recentSessionFolders, reportSources, startedIn } from './report.mjs'
@@ -85,7 +86,7 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
   const speaking = says || openOn || sendTo.length > 0
   const letIn = speaking || hasHeldFile ? browserGate(folder, log, openOn, sendTo, says, shows) : undefined
   let routes = new Map(), works = new Map(), goalCapable = new Set(), triggerChanged
-  const agy = agyAsks(files)
+  const agy = agyAsks(files), shut = closedWindows(files, folder, skip)
   /** Nothing is typed into a console of Windows any more as soon as somebody has put this file here. */
   const typing = () => !existsSync(join(folder, 'no-typing'))
   /** How many of them go into a console window. */
@@ -126,11 +127,12 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
     const held = acp === undefined ? [] : acp.list().sort((a, b) => b.mtimeMs - a.mtimeMs)
     const heldRows = held.slice(0, HELD_TOLD).map(s => ({ ...heldSessionRow(files, s, acp, heldRowFn), ...given })), heldIds = new Set(heldRows.map(row => row.id))
     // One harness whose files cannot be read does not take the sessions of the others off the list.
-    const next = new Map()
+    const next = new Map(), standing = new Map()
     const discovered = await Promise.all(sources.map(async harness => {
       try {
-        const reader = await readerFor(harness)
-        const rows = (await reader.sessions(files, skip, undefined, { log })).filter(row => !heldIds.has(row.id))
+        const reader = await readerFor(harness), found = await reader.sessions(files, skip, undefined, { log }), windows = reader.windows?.(files, found)
+        if (windows !== undefined) standing.set(harness, windows)
+        const rows = found.filter(row => !heldIds.has(row.id))
         let piDeliveryVerified, codexRouteReady
         if (sendTo.includes(harness)) {
           try {
@@ -237,7 +239,8 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
       // At a box that asks for leave words wait until it is gone. Escape, or a name, would answer it.
       return { say: true, ...(boxed ? { ways: { ...HARNESSES[harness].ways, stop: 'dialog' } } : { ways: HARNESSES[harness].ways, rename: true }), ...(process.platform !== 'win32' && (harness === 'claude-code' || harness === 'antigravity') ? { goals: true } : {}) }
     }
-    works = new Map(rows.map(row => [row.id, once(row.works)]))
+    const ended = shut.look(standing, new Set([...rows, ...held].map(row => row.id)))
+    works = new Map([...rows, ...ended].map(row => [row.id, once(row.works)]))
     agy.told(rows)
     const sessions = [...heldRowsWithMem, ...rows.map(({ pid, boxed, ...row }) => {
       const mem = row.why === 'exited' ? undefined : measuredMemory(pid)
@@ -246,7 +249,7 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
       const heard = sendTo.includes(withMem.harness) ? { mute: withMem.why === 'dialog' || withMem.why === 'exited' ? withMem.why : withMem.harness === 'claude-code' ? 'window' : 'off' } : voice({ ...withMem, pid, boxed })
       // Antigravity's windows are answered with keys: only where words can be typed as well.
       const asked = [...(questions?.of(withMem.id) ?? []), ...askedOf(withMem.asks?.(), heard.mute === 'dialog')]
-      const built = { ...withMem, ...(asked.length > 0 ? { waiting: [...asked, ...(withMem.waiting ?? [])].slice(0, 16) } : {}), ...heard }
+      const built = { ...withMem, ...shut.at(withMem), ...(asked.length > 0 ? { waiting: [...asked, ...(withMem.waiting ?? [])].slice(0, 16) } : {}), ...heard }
       const withGoal = built.harness === 'claude-code' || built.harness === 'antigravity' ? goalOn(built, built.goals === true) : built
       return withHeldRecall(withGoal)
     })]
@@ -259,6 +262,7 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
     sessions.push(...included)
     const omitted = extraWithMem.reduce((n, list) => n + list.length, 0) - included.length
     if (omitted) except += '; report full: ' + omitted + ' indexed sessions left out'
+    sessions.push(...additionalSessions(payload, [ended.map(row => withHeldRecall({ ...row, ...given }))]))
     const candidates = new Set(sessions.map(row => row.id))
     for (const id of told) if (!candidates.has(id)) told.delete(id)
     for (const id of routes.keys()) if (!candidates.has(id) || !next.has(id)) routes.delete(id)
