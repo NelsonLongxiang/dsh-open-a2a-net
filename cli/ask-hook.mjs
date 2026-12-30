@@ -6,7 +6,7 @@
  * runs on this machine (or stays away for 60 s), this exits 0 with no output so Claude Code behaves
  * normally. Never logs question or answer content.
  */
-import { existsSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 
@@ -20,10 +20,20 @@ const askNew = join(dir, `${pid}.new`)
 const askAnswer = join(dir, `${pid}.answer`)
 const rawTick = Number(process.argv[2])
 const tickMs = Number.isFinite(rawTick) && rawTick >= 10 && rawTick <= 1_000 ? rawTick : 1_000
+const FRESH_MS = 60_000
 
 const isThere = n => {
   if (!Number.isSafeInteger(n) || n <= 0) return false
   try { process.kill(n, 0); return true } catch (error) { return error?.code === 'EPERM' }
+}
+
+const isFresh = file => {
+  try {
+    const stat = lstatSync(file)
+    return stat.isFile() && Number.isFinite(stat.mtimeMs) && Math.abs(Date.now() - stat.mtimeMs) <= FRESH_MS
+  } catch {
+    return false
+  }
 }
 
 const heard = () => {
@@ -31,7 +41,7 @@ const heard = () => {
   try { names = readdirSync(dir) } catch { return false }
   for (const name of names) {
     const match = /^on\.(\d+)$/.exec(name)
-    if (match !== null && isThere(Number(match[1]))) return true
+    if (match !== null && isThere(Number(match[1])) && isFresh(join(dir, name))) return true
   }
   return false
 }

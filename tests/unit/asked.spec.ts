@@ -1,7 +1,7 @@
 // @vitest-environment node
 /** What Claude Code asks its user is told by the report program of its machine, and an answer goes back by the hook that runs beside the question (`cli/asked.mjs`, `cli/ask-hook.sh`). */
 import { spawn, spawnSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, readdirSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readdirSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, expect, it, onTestFinished, vi } from 'vitest'
 import { asking } from '../../cli/asked.mjs'
@@ -259,4 +259,108 @@ it('hook.mjs flushes >80 KiB answers without pipe truncation, drops corrupt stdi
   expect(d.files()).toEqual([])
   process.kill(late.pid, 'SIGCONT')
   expect(await late.over).toEqual({ code: 0, out: '' })
+}, 30_000)
+
+it('hook.mjs requires a fresh on.<pid> mtime (<= 60s abs), survives brief sleep and steady touches, and start() preserves older reporters\' stale on.<pid>', async () => {
+  const d = at()
+  // Install hook.mjs via a quick start/end cycle, then test with controlled on.<pid> files.
+  d.begin().end()
+
+  const other = spawn('/bin/sleep', ['60'])
+  onTestFinished(() => { other.kill() })
+  const otherSign = join(d.dir, `on.${String(other.pid)}`)
+  const setAgeMs = (file: string, deltaMs: number): void => {
+    const t = (Date.now() + deltaMs) / 1_000
+    utimesSync(file, t, t)
+  }
+
+  // 1a. Foreign alive PID whose on.<pid> is already stale (> 60s old) -> exits 0 immediately with empty stdout, no leftover files
+  writeFileSync(otherSign, '')
+  setAgeMs(otherSign, -120_000)
+  const staleAtStart = d.ask({ hook: 'mjs', userProfileOnly: true, tickMs: 15 })
+  const staleStartOut = await Promise.race([
+    staleAtStart.over,
+    new Promise<'hung'>(resolve => { setTimeout(() => resolve('hung'), 2_000) }),
+  ])
+  expect(staleStartOut).toEqual({ code: 0, out: '' })
+  expect(d.files()).toEqual([])
+
+  // 1b. Foreign alive PID whose on.<pid> becomes stale mid-wait (simulating Windows PID reuse after reporter exit) -> exits after 60 ticks, empty stdout, files cleaned
+  setAgeMs(otherSign, 0)
+  const staleMidWait = d.ask({ hook: 'mjs', userProfileOnly: true, tickMs: 15 })
+  const staleJson = join(d.dir, `${String(staleMidWait.pid)}.json`)
+  await vi.waitFor(() => { expect(existsSync(staleJson)).toBe(true) }, { timeout: 5_000 })
+  setAgeMs(otherSign, -120_000)
+  const staleOutcome = await Promise.race([
+    staleMidWait.over,
+    new Promise<'hung'>(resolve => { setTimeout(() => resolve('hung'), 4_000) }),
+  ])
+  expect(staleOutcome).toEqual({ code: 0, out: '' })
+  expect(d.files()).toEqual([])
+
+  // 1c. Clock dialed back slightly (mtime 30s in the future, |delta| <= 60s) counts as fresh; far future (+120s) counts as stale
+  setAgeMs(otherSign, 120_000)
+  const farFuture = d.ask({ hook: 'mjs', userProfileOnly: true, tickMs: 15 })
+  const farFutureOut = await Promise.race([
+    farFuture.over,
+    new Promise<'hung'>(resolve => { setTimeout(() => resolve('hung'), 2_000) }),
+  ])
+  expect(farFutureOut).toEqual({ code: 0, out: '' })
+  expect(d.files()).toEqual([])
+
+  setAgeMs(otherSign, 30_000)
+  const clockBack = d.ask({ hook: 'mjs', userProfileOnly: true, tickMs: 15 })
+  const clockBackJson = join(d.dir, `${String(clockBack.pid)}.json`)
+  await vi.waitFor(() => { expect(existsSync(clockBackJson)).toBe(true) }, { timeout: 5_000 })
+  const okAns = JSON.stringify({ hookSpecificOutput: { hookEventName: 'PermissionRequest', decision: { behavior: 'allow', updatedInput: { questions: QUESTIONS, answers: { 'Which first?': 'the shelf' } } } } })
+  writeFileSync(join(d.dir, `${String(clockBack.pid)}.answer`), okAns)
+  expect(await clockBack.over).toEqual({ code: 0, out: okAns })
+  expect(d.files()).toEqual([])
+
+  // 2. Steady touches keep hook.mjs waiting past 60 ticks and still deliver answer cleanly
+  setAgeMs(otherSign, 0)
+  const kept = d.ask({ hook: 'mjs', userProfileOnly: true, tickMs: 15 })
+  const keptJson = join(d.dir, `${String(kept.pid)}.json`)
+  await vi.waitFor(() => { expect(existsSync(keptJson)).toBe(true) }, { timeout: 5_000 })
+  const toucher = setInterval(() => { setAgeMs(otherSign, 0) }, 150)
+  onTestFinished(() => { clearInterval(toucher) })
+  await new Promise(r => { setTimeout(r, 1_300) }) // > 60 ticks at 15ms
+  expect(existsSync(keptJson)).toBe(true)
+  writeFileSync(join(d.dir, `${String(kept.pid)}.answer`), okAns)
+  expect(await kept.over).toEqual({ code: 0, out: okAns })
+  clearInterval(toucher)
+  expect(d.files()).toEqual([])
+
+  // 3. Machine slept: on.<pid> goes stale for ~15 ticks, then gets touched fresh -> gone resets to 0 and hook keeps waiting
+  setAgeMs(otherSign, 0)
+  const slept = d.ask({ hook: 'mjs', userProfileOnly: true, tickMs: 25 })
+  const sleptJson = join(d.dir, `${String(slept.pid)}.json`)
+  await vi.waitFor(() => { expect(existsSync(sleptJson)).toBe(true) }, { timeout: 5_000 })
+  setAgeMs(otherSign, -300_000) // stale during sleep
+  await new Promise(r => { setTimeout(r, 350) }) // ~14 ticks (< 60)
+  setAgeMs(otherSign, 0) // reporter wakes up and touches on.<pid>
+  await new Promise(r => { setTimeout(r, 1_300) }) // +52 ticks (> 66 total ticks since start, proving gone reset!)
+  expect(existsSync(sleptJson)).toBe(true)
+  writeFileSync(join(d.dir, `${String(slept.pid)}.answer`), okAns)
+  expect(await slept.over).toEqual({ code: 0, out: okAns })
+  expect(d.files()).toEqual([])
+
+  // 4. Older 0.8.44 reporter's stale on.<alivePid> is NOT removed by start(); dead PID is still removed; new reporter touches its own on.<pid> every 10s
+  setAgeMs(otherSign, -600_000)
+  const deadPid = String(spawnSync('/usr/bin/true').pid)
+  const deadSign = join(d.dir, `on.${deadPid}`)
+  writeFileSync(deadSign, '')
+  const program = d.begin()
+  expect(existsSync(otherSign)).toBe(true)
+  expect(existsSync(deadSign)).toBe(false)
+  const mySign = join(d.dir, `on.${String(process.pid)}`)
+  const t0 = statSync(mySign).mtimeMs
+  // Wait 120ms (< 10s): mtime should NOT have been touched yet
+  await new Promise(r => { setTimeout(r, 120) })
+  expect(statSync(mySign).mtimeMs).toBe(t0)
+  // Advance wall clock by 10.5s: look() must touch on.<process.pid>
+  later(10_500)
+  await vi.waitFor(() => { expect(statSync(mySign).mtimeMs).toBeGreaterThan(t0 + 9_000) }, { timeout: 5_000, interval: 40 })
+  vi.restoreAllMocks()
+  program.end()
 }, 30_000)
