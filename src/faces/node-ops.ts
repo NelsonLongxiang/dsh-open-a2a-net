@@ -56,7 +56,7 @@ export function nodeOpsRefusalNext(code: string): string {
     case 'no-backup':
       return 'read GET /__dsh_a2a/node-ops for the backups this node keeps and pass one of their ids, or install a tarball instead'
     case 'restart-unavailable':
-      return 'this node has no dsh-simple-restart plugin: restart DSH on that machine by hand; the operation before it was kept'
+      return 'restart DSH on that machine by hand, the operation before it was kept; for the next time install a dsh-simple-restart made for its DSH version'
     case 'restart-unreachable':
       return 'the restart route on this node did not answer: check that DSH is serving, then send action restart again'
     case 'failed':
@@ -92,7 +92,8 @@ interface NodeOpsFaceDeps {
 export async function loopbackRestart(port: number, ctx: Context): Promise<Record<string, unknown>> {
   try {
     const res = await askOwnHost(ctx, port, '/dsh-simple-restart/api/restart', 'POST')
-    if (res.status === 404) return { ok: false, status: 404, code: 'restart-unavailable', error: 'this node has no dsh-simple-restart plugin' }
+    // An address that no plugin serves: 405 where the host's own web page answers for the rest, which takes GET only, else 404.
+    if (res.status === 404 || res.status === 405) return { ok: false, status: res.status, code: 'restart-unavailable', error: 'no dsh-simple-restart plugin runs on this node: it is not installed, or DSH left it out as not made for its version' }
     let body: Record<string, unknown> = {}
     try { body = await res.json() as Record<string, unknown> } catch { /* answered without JSON */ }
     return { ...body, ok: res.status === 202, status: res.status }
