@@ -6,7 +6,7 @@
 import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { gzipSync } from 'node:zlib'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
@@ -351,6 +351,123 @@ describe('the program itself', () => {
       { type: 'prompt', message: 'queue flush after turn', streamingBehavior: 'followUp' },
       { type: 'prompt', message: 'after stop mac pi', streamingBehavior: 'steer' },
     ])
+  }, 60_000)
+
+  it.skipIf(process.platform !== 'darwin')('combines Mac --say, --files, --open and --send-to codex in one reporter with strict browser and identity gates', async () => {
+    const one = `codex:${THREAD}`, desk = deskWith(), workDir = join(desk.home, 'work-mixed')
+    mkdirSync(workDir, { recursive: true })
+    writeFileSync(join(workDir, 'note.txt'), 'mixed-ok')
+    const codex = codexAt(desk.home, { name: 'codex', cwd: workDir })
+    codex.shares(); codex.starts(); codex.user('plan mixed'); codex.runs('call_m1')
+    codex.asks('ask_m1', [{ title: 'Ship now?', options: ['Yes', 'Later'] }])
+    const { b, cli, row, printed } = await runsAt(
+      { ...desk, env: { A2A_CODEX_BIN: codex.program } },
+      '--sources', 'claude-code,antigravity,codex', '--say', '--files', '--open', workDir, '--send-to', 'codex', '--interval', '60',
+    )
+    // Start with a browser that ONLY had legacy --say approval (no codex, no opens):
+    // window typing STILL works immediately (existing grant preserved), while Codex MUST prompt!
+    writeFileSync(join(cli, 'browsers.json'), JSON.stringify({ [MARK]: { name: BROWSER.name, allowed: true, at: Date.now() } }))
+    await row('say')
+    await vi.waitFor(async () => {
+      const codexRow = await b.of(one)
+      expect(codexRow?.can, printed()).toEqual(['read', 'files', 'say', 'rename', 'goal', 'steer', 'queue', 'stop', 'recall'])
+      expect(codexRow?.waiting?.[0]?.key).toBe('ask_m1')
+    }, { timeout: 15_000, interval: 100 })
+    // Adversarial 1a: legacy --say-only browser cannot speak to Codex without fresh consent,
+    // while its already-approved window typing still works.
+    expect(await b.say({ id: one, text: 'blocked-codex', request_id: 'mix-b1' })).toMatchObject({ status: 409, code: 'browser-asks' })
+    expect(await b.say({ id: 'claude-code:one', text: 'legacy-win-still-ok', request_id: 'mix-b2' })).toMatchObject({ status: 200, ok: true, delivered: 'steered' })
+    // Adversarial 1b: Codex-only browser cannot type into a Claude Code window in mixed mode!
+    const codexOnlyBrowser = { id: 'codex-only-browser-12345678901234567', name: 'CodexOnly' }
+    const codexOnlyMark = createHash('sha256').update(codexOnlyBrowser.id).digest('hex')
+    writeFileSync(join(cli, 'browsers.json'), JSON.stringify({
+      [MARK]: { name: BROWSER.name, allowed: true, opens: true, destinations: ['codex', 'window'], at: Date.now() },
+      [codexOnlyMark]: { name: codexOnlyBrowser.name, allowed: true, destinations: ['codex'], at: Date.now() },
+    }))
+    expect(await b.say({ id: 'claude-code:one', text: 'codex-only-blocked-win', request_id: 'mix-co-win', browser: codexOnlyBrowser })).toMatchObject({ status: 409, code: 'browser-asks' })
+    // Adversarial 2: unapproved stranger browser, deputy identity, and non-owner identity are rejected.
+    expect(await b.say({ id: one, text: 'stranger', request_id: 'mix-s1', browser: { id: 'stranger-browser-123456789012345678', name: 'Other' } })).toMatchObject({ status: 409, code: 'browser-asks' })
+    expect(await b.say({ id: one, text: 'deputy', request_id: 'mix-d1', speaker: { ...OWNER, via: { id: 'deputy-1', name: 'Bot' } } })).toMatchObject({ status: 403, code: 'owner-deputy-required' })
+    expect(await b.say({ id: one, text: 'other-person', request_id: 'mix-d2', speaker: { kind: 'agent', id: 'a-1', name: 'OtherAgent' } })).toMatchObject({ status: 403, code: 'owner-delegate-scope' })
+    // Positive: Codex answer + Codex steer + Claude Code window say + --files + --open all work in ONE process.
+    expect(await b.call('POST', 'user/session/answer', { id: one, key: 'ask_m1', answers: [{ id: '0', selected: ['Yes'] }], speaker: OWNER, browser: BROWSER, request_id: 'mix-a1' }, b.voice)).toMatchObject({ status: 200, ok: true })
+    expect(await b.say({ id: one, text: 'steer mixed', request_id: 'mix-1' })).toMatchObject({ status: 200, ok: true, id: one, delivered: 'steered' })
+    expect(await b.say({ id: 'claude-code:one', text: 'window mixed', request_id: 'mix-2' })).toMatchObject({ status: 200, ok: true, delivered: expect.stringMatching(/^(steered|queued)$/) })
+    const fileTok = b.token('session.files' as never)
+    const fileRes = await fetch(`${b.node.baseUrl}/__dsh_a2a/user/session/file?id=${encodeURIComponent(one)}&path=note.txt`, { headers: { 'X-DSH-Owner-Delegate': fileTok } })
+    expect(fileRes.status).toBe(200)
+    expect(await fileRes.text()).toBe('mixed-ok')
+    const openInfo = await b.call('GET', 'user/session/open', undefined, b.voice)
+    expect(openInfo.machines?.[0]?.folders).toContain(realpathSync(workDir))
+
+    // Standard 5: placing `no-typing` stops BOTH window typing AND Codex native send/stop/rename.
+    writeFileSync(join(cli, 'no-typing'), '')
+    expect(await b.say({ id: 'claude-code:one', text: 'blocked-win-nt', request_id: 'mix-nt-win' })).toMatchObject({ status: 409, code: 'window', why: 'off' })
+    expect(await b.say({ id: one, text: 'blocked-codex-nt', request_id: 'mix-nt-codex' })).toMatchObject({ status: 409, code: 'window', why: 'off' })
+    const stopTok = b.token('session.stop' as never)
+    expect(await b.call('POST', 'user/session/stop', { id: one, request_id: 'mix-nt-stop' }, stopTok)).toMatchObject({ status: 409, code: 'window', why: 'off' })
+    expect(await b.call('POST', 'user/session/rename', { id: one, name: 'NoRename', speaker: OWNER, browser: BROWSER, request_id: 'mix-nt-ren' }, b.voice)).toMatchObject({ status: 409, code: 'window', why: 'off' })
+  }, 60_000)
+
+  it.skipIf(process.platform !== 'darwin')('isolates faults bidirectionally between Mac --say and --send-to codex, and cleans up on SIGTERM with --send-to alone', async () => {
+    // 1. Codex broken (missing binary) does NOT break Mac Claude Code window typing, queue/recall, stop, or --files.
+    const desk1 = deskWith()
+    const isoDir = join(desk1.home, 'iso-work')
+    mkdirSync(isoDir, { recursive: true })
+    writeFileSync(join(isoDir, 'iso-note.txt'), 'iso-file-ok')
+    desk1.session({ cwd: isoDir })
+    desk1.set({ cwd: isoDir })
+    const { b: b1, row: row1 } = await runsAt(
+      { ...desk1, env: { A2A_CODEX_BIN: '/nonexistent/codex' } },
+      '--sources', 'claude-code,codex', '--say', '--files', '--send-to', 'codex', '--interval', '60',
+    )
+    await row1('say')
+    expect(await b1.say({ id: 'claude-code:one', text: 'win-despite-bad-codex', request_id: 'iso-win-1' })).toMatchObject({ status: 200, ok: true, delivered: 'steered' })
+    expect(await b1.say({ id: 'claude-code:one', text: 'win-queue-despite-bad-codex', mode: 'queue', request_id: 'iso-win-q1' })).toMatchObject({ status: 200, ok: true, delivered: 'queued', until: 'turn' })
+    expect(await b1.call('POST', 'user/session/recall', { id: 'claude-code:one', said: 'iso-win-q1', speaker: OWNER, browser: BROWSER, request_id: 'iso-win-r1' }, b1.voice)).toMatchObject({ status: 200, ok: true, recalled: true })
+    const stopTok1 = b1.token('session.stop' as never)
+    desk1.session({ status: 'busy' })
+    desk1.set({ screen: SCREENS['claude-code']('', { foot: AT_WORK['claude-code'] }) })
+    expect(await b1.call('POST', 'user/session/stop', { id: 'claude-code:one', request_id: 'iso-win-s1' }, stopTok1)).toMatchObject({ status: 200, ok: true, stopped: true })
+    const fileTok1 = b1.token('session.files' as never)
+    const fileRes1 = await fetch(`${b1.node.baseUrl}/__dsh_a2a/user/session/file?id=${encodeURIComponent('claude-code:one')}&path=iso-note.txt`, { headers: { 'X-DSH-Owner-Delegate': fileTok1 } })
+    expect(fileRes1.status).toBe(200)
+    expect(await fileRes1.text()).toBe('iso-file-ok')
+    // Window AskUserQuestion answer also keeps working normally while Codex binary is broken.
+    const isoAsk = asks(desk1)
+    onTestFinished(isoAsk.end)
+    let isoKey = ''
+    await vi.waitFor(async () => {
+      const r = await b1.of('claude-code:one')
+      expect(r?.waiting?.[0]?.questions).toHaveLength(2)
+      isoKey = r.waiting[0].key
+    }, { timeout: 15_000, interval: 100 })
+    expect(await b1.call('POST', 'user/session/answer', {
+      id: 'claude-code:one', key: isoKey, answers: [{ id: '0', selected: ['the shelf'] }, { id: '1', selected: ['red', 'blue'] }],
+      speaker: OWNER, browser: BROWSER, request_id: 'iso-win-a1',
+    }, b1.voice)).toMatchObject({ status: 200, ok: true, taken: true })
+    await isoAsk.over
+
+    // 2. Terminal denied (window mute: access) does NOT break Codex native delivery, and SIGTERM exits 0 with --send-to alone.
+    const one = `codex:${THREAD}`, desk2 = deskWith({ allowed: false }), codex2 = codexAt(desk2.home, { name: 'codex' })
+    codex2.shares(); codex2.starts(); codex2.user('iso'); codex2.runs('call_iso')
+    const { b: b2, printed: p2 } = await runsAt(
+      { ...desk2, env: { A2A_CODEX_BIN: codex2.program } },
+      '--sources', 'claude-code,codex', '--say', '--send-to', 'codex', '--interval', '60',
+    )
+    await vi.waitFor(async () => { expect((await b2.of(one))?.can, p2()).toContain('say') }, { timeout: 15_000, interval: 100 })
+    expect(await b2.say({ id: one, text: 'codex-despite-no-terminal', request_id: 'iso-codex-1' })).toMatchObject({ status: 200, ok: true, delivered: 'steered' })
+
+    // 3. --send-to codex alone (without --say/--open) handles SIGTERM and exits 0 cleanly.
+    const desk3 = deskWith(), codex3 = codexAt(desk3.home, { name: 'codex' })
+    codex3.shares(); codex3.starts(); codex3.user('sig')
+    const { b: b3, program: prog3 } = await runsAt(
+      { ...desk3, env: { A2A_CODEX_BIN: codex3.program } },
+      '--sources', 'codex', '--send-to', 'codex', '--interval', '60',
+    )
+    await vi.waitFor(async () => { expect((await b3.of(one))?.can).toContain('say') }, { timeout: 15_000, interval: 100 })
+    prog3.kill('SIGTERM')
+    await vi.waitFor(() => { expect(prog3.exitCode).toBe(0) }, { timeout: 5_000, interval: 100 })
   }, 60_000)
 
   it('goes on without the questions where it cannot keep a folder for them', async () => {

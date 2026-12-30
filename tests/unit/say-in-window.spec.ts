@@ -8,10 +8,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { eventsPageOf, queuedOn, waitsOf, wordSteps } from '../../src/session-events-page.ts'
 import { AT_WORK, BEGAN, CONSOLE, deskWith, SCREENS, SENDING, type Desk } from '../desk.ts'
 
-// This desk supplies a fake osascript. Never open the host's real Windows confirmation dialog.
-vi.mock('node:os', async original => ({ ...await original<typeof import('node:os')>(), platform: () => 'darwin' }))
+// This desk supplies a fake osascript / fake powershell. Never open the host's real confirmation dialog.
+let mockPlatform: NodeJS.Platform = 'darwin'
+vi.mock('node:os', async original => ({ ...await original<typeof import('node:os')>(), platform: () => mockPlatform }))
 
-afterEach(() => { vi.unstubAllEnvs(); vi.restoreAllMocks() })
+afterEach(() => { mockPlatform = 'darwin'; vi.unstubAllEnvs(); vi.restoreAllMocks() })
 const MINE = { mark: 'a'.repeat(64), name: 'Chrome · 10.0.0.1' }, OTHER = { mark: 'b'.repeat(64), name: 'Safari · 10.0.0.2' }
 const pasted = (text: string): string => `\u001b[200~${text}\u001b[201~`, ASIDE = '\u0013'
 /** The program at a desk where one browser has been let in already. */
@@ -500,6 +501,16 @@ describe('a console window of Windows', () => {
   })
   it('a browser is let in for that by itself, and has to be so still when its words go in', async () => {
     const d = await console({ press: '允许' }), allow = (destinations?: string[]): void => { writeFileSync(d.file('browsers.json'), JSON.stringify({ [MINE.mark]: { name: MINE.name, allowed: true, destinations, at: 1 } })) }
+    // On Windows, a browser previously approved for --open alone ({ allowed: true, opens: true }, no destinations)
+    // approving --send-to codex MUST NOT synthesize 'window' into destinations (console typing must still prompt!).
+    writeFileSync(d.file('browsers.json'), JSON.stringify({ [MINE.mark]: { name: MINE.name, allowed: true, opens: true, at: 1 } }))
+    mockPlatform = 'win32'
+    try {
+      const winCodex = d.browserGate(join(d.home, 'cli'), vi.fn(), false, ['codex'], false)
+      expect(winCodex(MINE)).toMatchObject({ code: 'browser-asks' })
+      await vi.waitFor(() => { expect(JSON.parse(readFileSync(d.file('browsers.json'), 'utf8'))[MINE.mark]).toMatchObject({ allowed: true, opens: true, destinations: ['codex'] }) }, 5_000)
+      expect(winCodex.knows(MINE, true)).toBe(false)
+    } finally { mockPlatform = 'darwin' }
     for (const earlier of [undefined, ['claude-code', 'codex', 'pi-web']]) { allow(earlier); expect(await d.say('go on')).toEqual({ code: 'browser-asks', confirm: expect.any(String) }); await vi.waitFor(() => { expect(JSON.parse(readFileSync(d.file('browsers.json'), 'utf8'))[MINE.mark].destinations).toEqual(['window']) }, 5_000) }
     expect(d.typed()).toEqual([]); expect(await d.say('go on')).toEqual({ delivered: 'steered' }); d.session()
     // Let in for less it gets no picture brought here either; nor do its words go in when that has changed while one is on its way.
@@ -514,6 +525,7 @@ describe('a browser that is not known yet', () => {
   it('asks for Codex explicitly on a Mac, even for a browser already allowed in windows', async () => {
     const d = await at({ press: '允许' })
     const gate = d.browserGate(join(d.home, 'cli'), vi.fn(), false, ['codex'])
+    // 1. Existing 0.8.44 window-approved browser (MINE) prompts explicitly for Codex, and keeps its window grant after approval.
     const first = gate(MINE)
     expect(first).toMatchObject({ code: 'browser-asks', confirm: expect.stringMatching(/^[A-HJ-NP-Z]{4}$/) })
     await press(d)
@@ -521,17 +533,202 @@ describe('a browser that is not known yet', () => {
     expect(d.boxes()[0]!.text).toContain(`短码 ${first!.confirm}`)
     expect(d.boxes()[0]!.text).not.toContain('开新会话')
     expect(gate(MINE)).toBeUndefined()
-    expect(JSON.parse(readFileSync(d.file('browsers.json'), 'utf8'))[MINE.mark].destinations).toEqual(['codex'])
-    d.set({ press: '不允许' })
-    expect(await d.say('still private')).toMatchObject({ code: 'browser-asks' })
+    expect(JSON.parse(readFileSync(d.file('browsers.json'), 'utf8'))[MINE.mark].destinations).toEqual(['codex', 'window'])
+    expect(await d.say('still allowed for prior window grant')).toEqual({ delivered: 'steered' })
+
+    // 2. A fresh browser (OTHER) approved ONLY for Codex gets ['codex'] only and must NOT silently unlock window typing.
+    const second = gate(OTHER)
+    expect(second).toMatchObject({ code: 'browser-asks', confirm: expect.stringMatching(/^[A-HJ-NP-Z]{4}$/) })
     await press(d, 2)
-    expect(d.typed()).toEqual([])
+    expect(JSON.parse(readFileSync(d.file('browsers.json'), 'utf8'))[OTHER.mark].destinations).toEqual(['codex'])
+    d.set({ press: '不允许' })
+    expect(await d.say('still private', { browser: OTHER })).toMatchObject({ code: 'browser-asks' })
+    await press(d, 3)
+    expect(d.typed()).not.toContain('still private')
+  })
+
+  it('requires fresh explicit consent when combining Mac --say/--open with --send-to codex, and never claims Codex-only', async () => {
+    const d = await at({ press: '允许' })
+    const cliDir = join(d.home, 'cli')
+    // 1. Existing --say-only approval ({ allowed: true }, no destinations) must NOT silently authorize --say + --send-to codex.
+    const mixedSay = d.browserGate(cliDir, vi.fn(), false, ['codex'], true)
+    const first = mixedSay(MINE)
+    expect(first).toMatchObject({ code: 'browser-asks', confirm: expect.stringMatching(/^[A-HJ-NP-Z]{4}$/) })
+    await press(d)
+    expect(d.boxes()[0]!.text).toContain('Codex')
+    expect(d.boxes()[0]!.text).toContain('窗口')
+    expect(d.boxes()[0]!.text).not.toContain('仅限 Codex')
+    expect(d.boxes()[0]!.text).not.toContain('开新会话')
+    expect(mixedSay(MINE)).toBeUndefined()
+    expect(JSON.parse(readFileSync(d.file('browsers.json'), 'utf8'))[MINE.mark].destinations).toEqual(['codex', 'window'])
+    // Both --say-only and --send-to codex-only remain covered, while adding --open must ask again.
+    expect(d.browserGate(cliDir, vi.fn(), false, [], true)(MINE)).toBeUndefined()
+    expect(d.browserGate(cliDir, vi.fn(), false, ['codex'], false)(MINE)).toBeUndefined()
+    const mixedOpen = d.browserGate(cliDir, vi.fn(), true, ['codex'], true)
+    expect(mixedOpen(MINE)).toMatchObject({ code: 'browser-asks' })
+    await press(d, 2)
+    expect(d.boxes()[1]!.text).toContain('Codex')
+    expect(d.boxes()[1]!.text).toContain('开新会话')
+    expect(d.boxes()[1]!.text).not.toContain('仅限 Codex')
+    expect(mixedOpen(MINE)).toBeUndefined()
+
+    // 2. Adversarial: a Codex-only browser grant must NOT silently unlock --say window typing or --open,
+    //    AND clicking 不允许 on escalation must NOT destroy its existing Codex grant in browsers.json!
+    const codexOnly = d.browserGate(cliDir, vi.fn(), false, ['codex'], false)
+    expect(codexOnly(OTHER)).toMatchObject({ code: 'browser-asks' })
+    await press(d, 3)
+    expect(JSON.parse(readFileSync(d.file('browsers.json'), 'utf8'))[OTHER.mark].destinations).toEqual(['codex'])
+    d.set({ press: '不允许' })
+    expect(mixedSay(OTHER, { dest: 'window' })).toMatchObject({ code: 'browser-asks' })
+    await press(d, 4)
+    expect(mixedSay(OTHER, { dest: 'window' })).toEqual({ code: 'browser-refused' })
+    // Existing Codex grant is preserved intact despite refusing window escalation!
+    expect(mixedSay(OTHER, { dest: 'codex' })).toBeUndefined()
+    expect(codexOnly(OTHER, { dest: 'codex' })).toBeUndefined()
+    const afterRefuse = JSON.parse(readFileSync(d.file('browsers.json'), 'utf8'))[OTHER.mark]
+    expect(afterRefuse.allowed).toBe(true)
+    expect(afterRefuse.destinations).toEqual(['codex'])
+
+    // 2b. Standard 1: Legacy --say grant ({ allowed: true }) STILL works for window typing in mixed mode
+    //     while prompting for Codex; approving mixed mode preserves prior `opens: true` in browsers.json!
+    d.set({ press: '允许' })
+    const legacyWithOpen = { name: 'Legacy Mac', mark: 'e'.repeat(64) }
+    const saved = JSON.parse(readFileSync(d.file('browsers.json'), 'utf8'))
+    saved[legacyWithOpen.mark] = { name: legacyWithOpen.name, allowed: true, opens: true, at: Date.now() }
+    writeFileSync(d.file('browsers.json'), JSON.stringify(saved))
+    expect(mixedSay(legacyWithOpen, { dest: 'window' })).toBeUndefined()
+    expect(mixedSay.knows(legacyWithOpen, { dest: 'window' })).toBe(true)
+    expect(mixedSay(legacyWithOpen, { dest: 'codex' })).toMatchObject({ code: 'browser-asks' })
+    await press(d, 5)
+    expect(mixedSay(legacyWithOpen, { dest: 'codex' })).toBeUndefined()
+    const mergedEntry = JSON.parse(readFileSync(d.file('browsers.json'), 'utf8'))[legacyWithOpen.mark]
+    expect(mergedEntry.opens).toBe(true)
+    expect(mergedEntry.destinations).toEqual(expect.arrayContaining(['window', 'codex']))
+
+    // 2c. Standard 1: --open --send-to codex (without --say) approved -> switching back to --open alone
+    //     keeps open allowed without re-prompting, while NOT silently allowing window typing.
+    const openCodexBrowser = { name: 'Open Codex Mac', mark: 'f'.repeat(64) }
+    const openWithCodex = d.browserGate(cliDir, vi.fn(), true, ['codex'], false)
+    expect(openWithCodex(openCodexBrowser, { dest: 'codex' })).toMatchObject({ code: 'browser-asks' })
+    await press(d, 6)
+    expect(d.boxes().at(-1)!.text).toContain('开新会话')
+    expect(d.boxes().at(-1)!.text).toContain('Codex')
+    expect(d.boxes().at(-1)!.text).not.toContain('仅限 Codex')
+    const openOnly = d.browserGate(cliDir, vi.fn(), true, [], false)
+    expect(openOnly(openCodexBrowser, { open: true })).toBeUndefined()
+    expect(d.browserGate(cliDir, vi.fn(), false, [], true)(openCodexBrowser, { dest: 'window' })).toMatchObject({ code: 'browser-asks' })
+    await press(d, 7)
+
+    // 2d. Standard 2: --send-to codex --files dialog must mention 看文件 and NOT say 仅限 Codex.
+    const filesBrowser = { name: 'Files Mac', mark: '1'.repeat(64) }
+    const codexFiles = d.browserGate(cliDir, vi.fn(), false, ['codex'], false, true)
+    expect(codexFiles(filesBrowser, { dest: 'codex' })).toMatchObject({ code: 'browser-asks' })
+    await press(d, 8)
+    expect(d.boxes().at(-1)!.text).toContain('Codex')
+    expect(d.boxes().at(-1)!.text).toContain('文件')
+    expect(d.boxes().at(-1)!.text).not.toContain('仅限 Codex')
+
+    // 3. Adversarial: unapproved browser, non-owner, external deputy (`via`), and `no-typing` are all rejected before reaching Codex;
+    //    internal standing-goal deputy (`via.id === 'a2a-net-goal'`) still passes.
+    const send = vi.fn().mockResolvedValue({ delivered: 'steered' })
+    let typingOn = true
+    const mixedSayer = d.sayer(d.home, cliDir, vi.fn(), {
+      letIn: mixedSay,
+      says: true,
+      typing: () => typingOn,
+      native: () => send,
+    })
+    const stranger = { name: 'Other Mac', mark: 'd'.repeat(64) }
+    expect(await mixedSayer({
+      session: 'codex:019b67d2-1071-70a6-b254-0123456789ab',
+      text: 'hello',
+      request_id: 'mix-adv-1',
+      browser: stranger,
+      speaker: { kind: 'owner', id: 'owner-1', name: 'Owner' },
+    })).toMatchObject({ code: 'browser-asks' })
+    expect(await mixedSayer({
+      session: 'codex:019b67d2-1071-70a6-b254-0123456789ab',
+      text: 'hello',
+      request_id: 'mix-adv-2',
+      browser: MINE,
+      speaker: { kind: 'agent', id: 'a-1', name: 'OtherAgent' },
+    })).toMatchObject({ code: 'owner-voice-required' })
+    expect(await mixedSayer({
+      session: 'codex:019b67d2-1071-70a6-b254-0123456789ab',
+      text: 'hello',
+      request_id: 'mix-adv-deputy',
+      browser: MINE,
+      speaker: { kind: 'owner', id: 'owner-1', name: 'Owner', via: { id: 'deputy-bot', name: 'DeputyBot' } },
+    })).toMatchObject({ code: 'owner-voice-required' })
+    typingOn = false
+    expect(await mixedSayer({
+      session: 'codex:019b67d2-1071-70a6-b254-0123456789ab',
+      text: 'hello',
+      request_id: 'mix-adv-notyping',
+      browser: MINE,
+      speaker: { kind: 'owner', id: 'owner-1', name: 'Owner' },
+    })).toMatchObject({ code: 'window', why: 'off' })
+    expect(send).not.toHaveBeenCalled()
+    typingOn = true
+    expect(await mixedSayer({
+      session: 'codex:019b67d2-1071-70a6-b254-0123456789ab',
+      text: 'continue',
+      request_id: 'mix-goal-ok',
+      browser: MINE,
+      speaker: { kind: 'owner', id: 'owner-1', name: 'Owner', via: { id: 'a2a-net-goal', name: 'A2A-NET' } },
+    })).toMatchObject({ delivered: 'steered' })
+    expect(send).toHaveBeenCalledTimes(1)
+
+    // 4. Standard 5 regression guard: Windows --send-to claude-code inbox uses { dest: 'claude-code' }
+    //    and STILL works when `no-typing` is placed (console typing off -> inbox fallback intact!),
+    //    and Pi Web native route is NOT blocked by `no-typing`.
+    const ccOnlyBrowser = { name: 'Win CC Inbox', mark: '2'.repeat(64) }
+    const winLegacyBrowser = { name: 'Win Legacy', mark: '3'.repeat(64) }
+    const curBrowsers = JSON.parse(readFileSync(d.file('browsers.json'), 'utf8'))
+    curBrowsers[ccOnlyBrowser.mark] = { name: ccOnlyBrowser.name, allowed: true, destinations: ['claude-code'], at: Date.now() }
+    curBrowsers[winLegacyBrowser.mark] = { name: winLegacyBrowser.name, allowed: true, at: Date.now() }
+    writeFileSync(d.file('browsers.json'), JSON.stringify(curBrowsers))
+    const winInboxGate = d.browserGate(cliDir, vi.fn(), false, ['claude-code', 'pi-web'], false)
+    const inboxSend = vi.fn().mockResolvedValue({ delivered: 'steered' })
+    const winInboxSayer = d.sayer(d.home, cliDir, vi.fn(), {
+      letIn: winInboxGate,
+      says: false,
+      typing: () => false, // no-typing active!
+      native: () => inboxSend,
+    })
+    // Browser with ['claude-code'] grant delivers to claude-code inbox even with no-typing active!
+    expect(await winInboxSayer({
+      session: 'claude-code:win-inbox-1',
+      text: 'inbox fallback works',
+      request_id: 'win-cc-1',
+      browser: ccOnlyBrowser,
+      speaker: { kind: 'owner', id: 'owner-1', name: 'Owner' },
+    })).toMatchObject({ delivered: 'steered' })
+    // Legacy { allowed: true } without 'claude-code' destination must prompt on --send-to claude-code!
+    expect(await winInboxSayer({
+      session: 'claude-code:win-inbox-1',
+      text: 'legacy must prompt',
+      request_id: 'win-cc-2',
+      browser: winLegacyBrowser,
+      speaker: { kind: 'owner', id: 'owner-1', name: 'Owner' },
+    })).toMatchObject({ code: 'browser-asks' })
+    // Pi Web native route with ['pi-web'] grant also works when no-typing is active!
+    const piBrowser = { name: 'Win Pi', mark: '4'.repeat(64) }
+    curBrowsers[piBrowser.mark] = { name: piBrowser.name, allowed: true, destinations: ['pi-web'], at: Date.now() }
+    writeFileSync(d.file('browsers.json'), JSON.stringify(curBrowsers))
+    expect(await winInboxSayer({
+      session: 'pi-web:019b67d2-1071-70a6-b254-0123456789cc',
+      text: 'pi unaffected by no-typing',
+      request_id: 'win-pi-1',
+      browser: piBrowser,
+      speaker: { kind: 'owner', id: 'owner-1', name: 'Owner' },
+    })).toMatchObject({ delivered: 'steered' })
   })
 
   it('asks for Pi Web explicitly on a Mac, refuses prior Codex/window-only grants, and blocks stranger and deputy', async () => {
     const d = await at({ press: '允许' })
     const cliDir = join(d.home, 'cli')
-    // 1. Existing window-only approval ({ allowed: true }) must NOT unlock Pi Web.
+    // 1. Existing 0.8.44 window-only approval ({ allowed: true }) must NOT unlock Pi Web, and keeps 'window' after approving Pi Web.
     const piGate = d.browserGate(cliDir, vi.fn(), false, ['pi-web'])
     const first = piGate(MINE)
     expect(first).toMatchObject({ code: 'browser-asks', confirm: expect.stringMatching(/^[A-HJ-NP-Z]{4}$/) })
@@ -540,19 +737,23 @@ describe('a browser that is not known yet', () => {
     expect(d.boxes()[0]!.text).not.toContain('仅限 Codex')
     expect(d.boxes()[0]!.text).not.toContain('开新会话')
     expect(piGate(MINE)).toBeUndefined()
-    expect(JSON.parse(readFileSync(d.file('browsers.json'), 'utf8'))[MINE.mark].destinations).toEqual(['pi-web'])
+    expect(JSON.parse(readFileSync(d.file('browsers.json'), 'utf8'))[MINE.mark].destinations).toEqual(['pi-web', 'window'])
 
-    // 2. Adversarial: Codex-only approval must NOT silently unlock Pi Web, and Pi-Web-only must NOT unlock windows.
-    d.set({ press: '不允许' })
-    expect(await d.say('still private')).toMatchObject({ code: 'browser-asks' })
+    // 2. Adversarial: fresh Pi-Web-only approval must NOT silently unlock windows, and Codex-only must NOT unlock Pi Web.
+    const piOnly = { name: 'Pi Only Mac', mark: 'e'.repeat(64) }
+    expect(piGate(piOnly)).toMatchObject({ code: 'browser-asks' })
     await press(d, 2)
+    expect(JSON.parse(readFileSync(d.file('browsers.json'), 'utf8'))[piOnly.mark].destinations).toEqual(['pi-web'])
+    d.set({ press: '不允许' })
+    expect(await d.say('still private', { browser: piOnly })).toMatchObject({ code: 'browser-asks' })
+    await press(d, 3)
     expect(d.typed()).toEqual([])
     writeFileSync(d.file('browsers.json'), JSON.stringify({
       [MINE.mark]: { name: MINE.name, allowed: true, destinations: ['pi-web'], at: Date.now() },
       [OTHER.mark]: { name: OTHER.name, allowed: true, destinations: ['codex'], at: Date.now() },
     }))
     expect(piGate(OTHER)).toMatchObject({ code: 'browser-asks' })
-    await press(d, 3)
+    await press(d, 4)
     expect(piGate(OTHER)).toEqual({ code: 'browser-refused' })
 
     // 2b. Dual-target dialog (--send-to codex,pi-web) names both Codex and Pi Web and never claims Codex-only.
@@ -560,7 +761,7 @@ describe('a browser that is not known yet', () => {
     const dualBrowser = { name: 'Dual Mac', mark: 'f'.repeat(64) }
     const dualGate = d.browserGate(cliDir, vi.fn(), false, ['codex', 'pi-web'])
     expect(dualGate(dualBrowser)).toMatchObject({ code: 'browser-asks' })
-    await press(d, 4)
+    await press(d, 5)
     expect(d.boxes().at(-1)!.text).toContain('Codex')
     expect(d.boxes().at(-1)!.text).toContain('Pi Web')
     expect(d.boxes().at(-1)!.text).toContain('仅限 Codex 与 Pi Web')
@@ -665,3 +866,50 @@ it('what shows the terminal of a process is found among those it came from, howe
   expect(shownBy(4, all([1, 0, 'launchd'], [2, 1, 'Terminal'], [3, 2, 'zsh'], [4, 3, 'claude']))).toMatchObject({ pid: 2 }); expect(shownBy(4, all([2, 1, 'tmux: server'], [4, 2, 'claude']))).toMatchObject({ pid: 2 })
   expect([shownBy(4, all([1, 0, 'launchd'], [4, 1, 'claude'])), shownBy(9, all([4, 1, 'claude'])), shownBy(4, all([3, 4, 'zsh'], [4, 3, 'claude']))]).toEqual([undefined, undefined, undefined])
 })
+
+it('starts exactly one for=say long-poll loop when combining Mac --say with --send-to codex', async () => {
+  const d = await at(), { reporter } = await import('../../cli/reporter.mjs')
+  const logs: string[] = []
+  vi.spyOn(console, 'log').mockImplementation((...args) => { logs.push(args.join(' ')) })
+  const asked: string[] = []
+  const call = async (method: string, path: string, _body?: unknown, _ms?: number, _h?: unknown, signal?: AbortSignal): Promise<object> => {
+    if (method === 'POST' && path === '/__dsh_a2a/user/sessions') return { ok: true }
+    if (method === 'GET' && path.startsWith('/__dsh_a2a/user/sessions/asked')) {
+      asked.push(path)
+      return await new Promise<object>(resolve => { signal?.addEventListener('abort', () => resolve({}), { once: true }) })
+    }
+    return { ok: true }
+  }
+  const before = new Set(process.listeners('SIGTERM'))
+  const exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never)
+  const program = reporter({
+    call,
+    fails: () => undefined,
+    homeName: 'home',
+    machine: { id: 'm', name: 'a small box' },
+    home: 'h',
+    files: d.home,
+    folder: d.home,
+    says: true,
+    sources: ['claude-code', 'codex'],
+    sendTo: ['codex'],
+    detectOs: async () => ({ os: 'darwin', arch: 'arm64' }) as never,
+    makeSampler: () => ({ triggerIfDue: () => {}, latest: () => undefined, dispose: () => {} }) as never,
+  })
+  void program.on(60)
+  try {
+    await vi.waitFor(() => { expect(asked.filter(p => p.includes('&for=say')), logs.join('\n')).toHaveLength(1) }, 5_000)
+    await new Promise(r => setTimeout(r, 150))
+    expect(asked.filter(p => p.includes('&for=say'))).toHaveLength(1)
+    expect(asked.filter(p => p.includes('&for=does'))).toHaveLength(1)
+    expect(asked.filter(p => !p.includes('&for='))).toHaveLength(3)
+  } finally {
+    const added = process.listeners('SIGTERM').filter(fn => !before.has(fn))
+    for (const fn of added) {
+      ;(fn as () => void)()
+      for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP'] as const) process.removeListener(sig, fn)
+    }
+    await new Promise(r => setTimeout(r, 20))
+    exitSpy.mockRestore()
+  }
+}, 20_000)

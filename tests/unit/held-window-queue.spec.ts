@@ -469,4 +469,36 @@ describe('reporter-held window queue (TASK-172 Step 2)', () => {
     const [recallOut] = await Promise.all([recallPromise, flushPromise])
     expect(recallOut).toEqual({ ok: true, recalled: false, why: 'read' })
   })
+
+  it('requires explicit window grant in browsers.json when flushing Windows atConsole held-queue entries', async () => {
+    const { home, folder, logPath } = setupFolder(true)
+    const typed: string[] = []
+    const now = 1_700_000_000_000
+    // Seed a Windows console held-queue entry (atConsole: true)
+    writeFileSync(join(folder, 'held-queue.json'), JSON.stringify([{
+      session: CC, text: 'win console held', at: now, request_id: 'wc-1', said: 'wc-1',
+      browser: BROWSER, speaker: OWNER, by: 'del-A', atConsole: true,
+    }]), { mode: 0o600 })
+    const make = () => sayer(home, folder, () => undefined, {
+      now: () => now,
+      logOf: () => logPath,
+      consoles: id => id === CC ? { pid: process.pid, start: '133500000000000000' } : undefined,
+      typeHeldOverride: async (entry, { markTyping }) => {
+        markTyping(statSync(logPath).size)
+        typed.push(entry.text)
+        return { delivered: 'steered' }
+      },
+    })
+    // 1. Legacy { allowed: true } without explicit 'window' destination MUST NOT flush atConsole entry!
+    await Promise.all(make().flushHeld([{ id: CC, state: 'idle' }]))
+    expect(typed).toEqual([])
+    // 2. Native-only ['claude-code'] grant MUST NOT flush atConsole entry!
+    writeFileSync(join(folder, 'browsers.json'), JSON.stringify({ [MARK]: { name: 'Chrome', allowed: true, destinations: ['claude-code'], at: now } }), { mode: 0o600 })
+    await Promise.all(make().flushHeld([{ id: CC, state: 'idle' }]))
+    expect(typed).toEqual([])
+    // 3. Explicit ['window'] grant flushes atConsole entry cleanly!
+    writeFileSync(join(folder, 'browsers.json'), JSON.stringify({ [MARK]: { name: 'Chrome', allowed: true, destinations: ['window'], at: now } }), { mode: 0o600 })
+    await Promise.all(make().flushHeld([{ id: CC, state: 'idle' }]))
+    expect(typed).toEqual(['win console held'])
+  })
 })

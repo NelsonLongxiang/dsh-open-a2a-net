@@ -2194,9 +2194,8 @@ async function stageUserDecisionFiles(base, target, filePaths, fileRefs) {
       usage('usage: a2a user report --sources claude-code,antigravity,codex,pi-web (one comma-separated list; keep claude-code and antigravity with --open)')
     }
     const sendTo = messageSources(flag('--send-to'), sources)
-    const mixed = process.platform === 'darwin' && (has('--say') || has('--files') || openFlags.length > 0)
-    if (flagsOf('--send-to').length > 1 || !sendTo || (sendTo.length && (every === undefined || mixed))) {
-      usage('usage: a2a user report --interval SECONDS --sources LIST --send-to LIST (select reported sources: Windows claude-code,codex,pi-web; macOS codex,pi-web, without --say, --files or --open)')
+    if (flagsOf('--send-to').length > 1 || !sendTo || (sendTo.length && every === undefined)) {
+      usage('usage: a2a user report --interval SECONDS --sources LIST --send-to LIST (select reported sources: Windows claude-code,codex,pi-web; macOS codex,pi-web)')
     }
     if (words.length !== 0 || (every !== undefined && !(every >= 10 && every <= 600)) || name?.trim() === '' || ((has('--say') || has('--files') || openFlags.length > 0) && every === undefined) || skip.some(folder => folder.trim() === '' || /[\\/]/.test(folder))) {
       usage('usage: a2a user report [--interval SECONDS (10..600) [--say] [--files]] [--open DIR]… [--skip FOLDER_NAME]… [--name TEXT] [--sources LIST] [--json]\n       With --interval add --send-to LIST on Windows or --send-to codex,pi-web on macOS')

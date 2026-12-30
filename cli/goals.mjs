@@ -94,7 +94,7 @@ export function standingGoals(folder, log, { say, letIn, placeOf, after, canGoal
     const who = readSpeaker(speaker)
     if (who?.kind !== 'owner' || who.via !== undefined) return { code: 'owner-voice-required' }
     if (!canGoal(session) && !(goal !== undefined && (asked === '' || asked === 'pause' || asked === 'clear'))) return { code: 'command' }
-    const closed = letIn(browser)
+    const closed = letIn(browser, { dest: session.startsWith('codex:') ? 'codex' : 'window' })
     if (closed !== undefined) return closed
     // The answer to the same request may have been lost on the way.
     if (goal?.request === id) return { ...told(shown(goal)), replayed: true }
@@ -148,7 +148,7 @@ export function standingGoals(folder, log, { say, letIn, placeOf, after, canGoal
     if (why !== undefined) { set(id, stopped(goal, why)); return }
     const { browser, speaker } = goal.by
     // Taken back on this machine: no box asks for it, and nobody speaks in its name any more.
-    if (!letIn.knows(browser)) { set(id, stopped(goal, 'paused')); return }
+    if (!letIn.knows(browser, { dest: id.startsWith('codex:') ? 'codex' : 'window' })) { set(id, stopped(goal, 'paused')); return }
     const n = goal.rounds + 1, asked = randomUUID(), { next, ...rest } = goal
     // Written down first: cut off after this, the same round is not said twice.
     set(id, { ...rest, rounds: n, asked, at: clock(), quiet })

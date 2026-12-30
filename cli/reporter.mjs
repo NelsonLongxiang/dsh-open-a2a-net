@@ -82,7 +82,7 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
   const openOn = Array.isArray(openRoots) && openRoots.length > 0
   const hasHeldFile = existsSync(join(folder, 'held-queue.json'))
   const speaking = says || openOn || sendTo.length > 0
-  const letIn = speaking || hasHeldFile ? browserGate(folder, log, openOn, sendTo) : undefined
+  const letIn = speaking || hasHeldFile ? browserGate(folder, log, openOn, sendTo, says, shows) : undefined
   let routes = new Map(), works = new Map(), goalCapable = new Set(), triggerChanged
   /** Nothing is typed into a console of Windows any more as soon as somebody has put this file here. */
   const typing = () => !existsSync(join(folder, 'no-typing'))
@@ -129,19 +129,23 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
       try {
         const reader = await readerFor(harness)
         const rows = (await reader.sessions(files, skip)).filter(row => !heldIds.has(row.id))
-        let piDeliveryVerified
+        let piDeliveryVerified, codexRouteReady
         if (sendTo.includes(harness)) {
           try {
             const { nativeRoutes } = await import('./session-delivery.mjs')
             const found = await nativeRoutes(harness, rows, { home: files, reader, skip, typing, current: id => !stopping && routes.has(id) })
             for (const [id, send] of found) next.set(id, send)
             if (harness === 'pi-web') piDeliveryVerified = found.size > 0
-          } catch { except += '; delivery unavailable: ' + harness + (harness === 'codex' ? ' (set A2A_CODEX_BIN to the absolute path of a Codex executable supporting "queue")' : '') }
+            if (harness === 'codex' && found.size > 0) codexRouteReady = true
+          } catch {
+            if (harness === 'codex') codexRouteReady = false
+            except += '; delivery unavailable: ' + harness + (harness === 'codex' ? ' (set A2A_CODEX_BIN to the absolute path of a Codex executable supporting "queue")' : '')
+          }
         }
         // Without a way in, what Codex asks can only be answered where it runs.
         const canRenameIndexed = speaking && (says || sendTo.includes(harness)) && (
           harness === 'codex'
-            ? await (await import('./session-delivery.mjs')).codexRenameBinary(files) !== undefined
+            ? typing() && (codexRouteReady !== undefined ? codexRouteReady : await (await import('./session-delivery.mjs')).codexRenameBinary(files) !== undefined)
             : harness === 'pi-web'
               ? (piDeliveryVerified !== undefined ? piDeliveryVerified : await (await import('./session-delivery.mjs')).piRenameAvailable(files, reader).catch(() => undefined) !== undefined)
               : false
@@ -219,7 +223,7 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
     const extraWithMem = extra.map(withSharedMemory)
     /** Whether the owner can speak in its window, or why not. */
     const voice = ({ harness, why, pid }) => {
-      if (why === 'exited' || !says) return { mute: why === 'exited' ? why : 'off' }
+      if (why === 'exited' || !says || !typing()) return { mute: why === 'exited' ? why : 'off' }
       const by = shownBy(pid, all ??= windowProcesses())
       if (by === undefined) return { mute: 'window' }
       if (by.name === 'Terminal' && !terminals.answers()) return { mute: 'access' }
@@ -399,6 +403,7 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
       /** Ends the turn of a session that this program did not open: over the way into its program, or with a key in its window. */
       const endTurn = async id => {
         if (!told.has(id)) return { ok: false, code: 'unknown-session' }
+        if (id.startsWith('codex:') && !typing()) return { ok: false, code: 'window', why: 'off' }
         const did = await (routes.get(id)?.stop?.() ?? say.stop(id))
         changed()
         return did
@@ -408,7 +413,7 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
         if (!told.has(id)) return { ok: false, code: 'unknown-session' }
         if (acp?.list().some(row => row.id === id) === true) return { ok: false, code: 'window', why: 'window' }
         if (id.startsWith('codex:')) {
-          if (!says && !sendTo.includes('codex')) return { ok: false, code: 'window', why: 'off' }
+          if ((!says && !sendTo.includes('codex')) || !typing()) return { ok: false, code: 'window', why: 'off' }
           const { codexRenameBinary, renameCodex } = await import('./session-delivery.mjs')
           return await renameCodex(files, resolvedReaders.get('codex'), await codexRenameBinary(), id.slice('codex:'.length), name)
         }
@@ -492,7 +497,7 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
           validateFolder: f => insideAnyRoot(f, openRoots, { homeDir: files }),
         })
         doer = new harnessMod.SessionsDoer(acp, acpLog, (id, key, answers) => id.startsWith('codex:')
-          ? answerCodex(resolvedReaders.get('codex')?.asks(id.slice('codex:'.length)), routes.get(id), key, answers) : questions?.answer(id, key, answers) ?? Promise.resolve({ ok: false, code: 'gone' }), endTurn, renameSession, recallSession)
+          ? (!typing() ? Promise.resolve({ ok: false, code: 'window', why: 'off' }) : answerCodex(resolvedReaders.get('codex')?.asks(id.slice('codex:'.length)), routes.get(id), key, answers)) : questions?.answer(id, key, answers) ?? Promise.resolve({ ok: false, code: 'gone' }), endTurn, renameSession, recallSession)
       }
       if (says || openOn || sendTo.length > 0 || process.platform === 'win32') {
         // What it has begun ends with it: the sessions it opened, the resident helper, and a question to the Terminal that still stands open.
@@ -543,8 +548,20 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
           return
         }
         if (what.do !== 'stop') {
-          const typed = what.do === 'rename' && typing() && routes.get(what.session)?.console !== undefined
-          const closed = letIn?.(ask.browser, typed)
+          const isHeldAcp = what.do === 'open' || what.do === 'permit' || (typeof what.session === 'string' && acp?.list().some(row => row.id === what.session) === true)
+          const ccWay = typeof what.session === 'string' && what.session.startsWith('claude-code:') ? routes.get(what.session) : undefined
+          const need = isHeldAcp
+            ? { open: true }
+            : typeof what.session === 'string' && what.session.startsWith('codex:')
+              ? { dest: 'codex' }
+              : typeof what.session === 'string' && what.session.startsWith('pi-web:')
+                ? { dest: 'pi-web' }
+                : ccWay?.console !== undefined
+                  ? true
+                  : ccWay !== undefined
+                    ? { dest: 'claude-code' }
+                    : { dest: 'window' }
+          const closed = letIn?.(ask.browser, need)
           if (closed !== undefined) {
             await bring(ask, { did: { ok: false, code: closed.code, ...(closed.confirm !== undefined ? { confirm: closed.confirm } : {}) } }).catch(() => undefined)
             return

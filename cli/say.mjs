@@ -312,39 +312,83 @@ export function noteSaid(folder, row) {
  * sessions too (`opens`), or speak to a source that was not named then (`destinations`). One dialog is shown at a time;
  * decisions are appended to `said.jsonl`.
  */
-export function browserGate(folder, log, opens = false, destinations = []) {
+export function browserGate(folder, log, opens = false, destinations = [], says = false, shows = false) {
   const BROWSERS = join(folder, 'browsers.json')
   const browsers = () => { try { return JSON.parse(readFileSync(BROWSERS, 'utf8')) } catch { return {} } }
   let asked
-  const allowed = (entry, typed = false) => {
-    const needed = typed ? [...destinations, 'window'] : destinations
+  // When --say is combined with --send-to on macOS, require explicit 'window' alongside native destinations
+  // so neither a prior --say-only grant nor a prior native-only grant silently escalates to the other.
+  const baseDests = says && destinations.length > 0 ? [...new Set([...destinations, 'window'])] : [...destinations]
+  const neededFor = (need = false) => {
+    if (need === true) return [...new Set([...baseDests, 'window'])]
+    if (need && typeof need === 'object' && typeof need.dest === 'string') return [...new Set([...baseDests, need.dest])]
+    return baseDests
+  }
+  const hasWindowGrant = entry => entry.destinations === undefined || (Array.isArray(entry.destinations) && entry.destinations.includes('window'))
+  const hasExplicitWindow = entry => Array.isArray(entry.destinations) && entry.destinations.includes('window')
+  const hasDestGrant = (entry, dest) => dest === 'window'
+    ? hasWindowGrant(entry)
+    : destinations.includes(dest)
+      ? Array.isArray(entry.destinations) && entry.destinations.includes(dest)
+      : entry.destinations === undefined || (Array.isArray(entry.destinations) && entry.destinations.includes(dest))
+  const allowed = (entry, need = false) => {
+    if (entry.allowed !== true) return false
+    // Windows console typing (`need === true`) requires an explicit 'window' grant, never a legacy/native-only grant.
+    if (need === true) return hasExplicitWindow(entry)
+    if (need && typeof need === 'object') {
+      if (need.open === true && entry.opens !== true) return false
+      if (typeof need.dest === 'string' && !hasDestGrant(entry, need.dest)) return false
+      return true
+    }
+    const needed = neededFor(false)
     // A native-only grant must not turn into permission to type when a later reporter starts with --say.
     const covers = needed.length > 0
       ? needed.every(dest => Array.isArray(entry.destinations) && entry.destinations.includes(dest))
-      : entry.destinations === undefined || (Array.isArray(entry.destinations) && entry.destinations.includes('window'))
-    return entry.allowed === true && (!opens || entry.opens === true) && covers
+      : hasWindowGrant(entry)
+    return (!opens || entry.opens === true) && covers
   }
   // One that was let in before words were typed into consoles is asked about anew: they are its user's own there.
-  const gate = (browser, typed = false) => {
-    const mark = browser?.mark, name = browser?.name, needed = typed ? [...destinations, 'window'] : destinations
+  const gate = (browser, need = false) => {
+    const mark = browser?.mark, name = browser?.name, needed = neededFor(need)
+    const wantOpens = opens || (need !== null && typeof need === 'object' && need.open === true)
     // Leave room for the warning in the dialog and reject line breaks and direction overrides.
     if (typeof mark !== 'string' || !/^[0-9a-f]{64}$/.test(mark) || typeof name !== 'string' || !name.trim() || [...name].length > 80 || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(name)) return { code: 'browser' }
     const entry = browsers()[mark] ?? {}
-    if (allowed(entry, typed)) return undefined
+    if (allowed(entry, need)) return undefined
     if (entry.allowed === false && Date.now() - entry.at < REFUSED_MS) return { code: 'browser-refused' }
+    if (entry.allowed === true && typeof entry.refusedAt === 'number' && Date.now() - entry.refusedAt < REFUSED_MS) return { code: 'browser-refused' }
     const letters = [...createHash('sha256').update(mark).digest().subarray(0, 4)].map(byte => 'ABCDEFGHJKLMNPQRSTUVWXYZ'[byte % 24]).join('')
     asked ??= (platform() === 'win32'
-      ? import('./windows-session.mjs').then(({ confirmBrowser }) => confirmBrowser(name, letters, opens, BOX_S, needed))
-      : box(name, letters, opens, needed)).then(pressed => {
+      ? import('./windows-session.mjs').then(({ confirmBrowser }) => confirmBrowser(name, letters, wantOpens, BOX_S, needed))
+      : box(name, letters, wantOpens, needed, shows)).then(pressed => {
       if (pressed === undefined) return
-      const rec = { name, allowed: pressed, ...(pressed && opens ? { opens: true } : {}), ...(pressed && needed.length ? { destinations: needed } : {}), at: Date.now() }
-      writeFileSync(`${BROWSERS}.tmp`, `${JSON.stringify({ ...browsers(), [mark]: rec }, null, 2)}\n`, { mode: 0o600 }); renameSync(`${BROWSERS}.tmp`, BROWSERS)
-      noteSaid(folder, { browser: { name, mark: mark.slice(0, 8) }, outcome: pressed ? 'let in' : 'refused', ...(opens ? { opens: true } : {}) })
+      const cur = browsers(), prev = cur[mark] ?? {}
+      let rec
+      if (pressed) {
+        const hadGrant = prev.allowed === true
+        const mergedOpens = (hadGrant && prev.opens === true) || wantOpens
+        const prevDests = hadGrant
+          ? (Array.isArray(prev.destinations)
+            ? (need === true && baseDests.length === 0 ? [] : prev.destinations)
+            : (need === true || platform() === 'win32' ? [] : ['window']))
+          : []
+        const addDests = needed.length > 0 ? needed : (says || need === true || (need && typeof need === 'object' && need.dest === 'window') ? ['window'] : [])
+        const mergedDests = [...new Set([...addDests, ...prevDests])]
+        const keepDests = needed.length > 0 || prevDests.length > 0
+        rec = { name, allowed: true, ...(mergedOpens ? { opens: true } : {}), ...(keepDests && mergedDests.length > 0 ? { destinations: mergedDests } : {}), at: Date.now() }
+      } else if (prev.allowed === true) {
+        // Refusing an escalation prompt preserves existing approved grants and only cools down the newly requested scope.
+        rec = { ...prev, name, refusedAt: Date.now() }
+      } else {
+        rec = { name, allowed: false, at: Date.now() }
+      }
+      writeFileSync(`${BROWSERS}.tmp`, `${JSON.stringify({ ...cur, [mark]: rec }, null, 2)}\n`, { mode: 0o600 }); renameSync(`${BROWSERS}.tmp`, BROWSERS)
+      noteSaid(folder, { browser: { name, mark: mark.slice(0, 8) }, outcome: pressed ? 'let in' : 'refused', ...(wantOpens ? { opens: true } : {}) })
     }).catch(error => { log(`the box for a new browser did not come up: ${error.message}`) }).finally(() => { asked = undefined })
     return { code: 'browser-asks', confirm: letters }
   }
   /** Whether it is let in as things stand, without a question on the screen. */
-  return Object.assign(gate, { knows: (browser, typed = false) => allowed(browsers()[browser?.mark] ?? {}, typed) })
+  return Object.assign(gate, { knows: (browser, need = false) => allowed(browsers()[browser?.mark] ?? {}, need) })
 }
 
 /**
@@ -741,11 +785,34 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
     const nativeRoute = () => native?.(session)
     /** Whether they go into a console of Windows: that takes its user's own alone, said by nobody for them, and from a browser that was let in for just that. */
     const atConsole = () => !held() && consoles?.(session) !== undefined, who = readSpeaker(speaker), theirs = who?.kind === 'owner' && who.via === undefined
+    const gateNeed = () => held()
+      ? { open: true }
+      : atConsole()
+        ? true
+        : nativeRoute() !== undefined
+          ? { dest: session.startsWith('codex:') ? 'codex' : session.startsWith('pi-web:') ? 'pi-web' : session.startsWith('claude-code:') ? 'claude-code' : 'window' }
+          : { dest: 'window' }
     /** Why they cannot go to the session as it stands now. */
     const nativeOwnerOk = theirs || (mode === undefined && who?.kind === 'owner' && who.via?.id === 'a2a-net-goal')
-    const not = () => held() ? undefined : nativeRoute() !== undefined ? ((images.length > 0 && !theirs) || (speaker !== undefined && !nativeOwnerOk) ? { code: 'owner-voice-required' } : images.length > 0 && nativeRoute().images !== true ? { code: 'no-images' } : /^[/!]/.test(text) ? { code: 'command' } : undefined) : !types(session) || (atConsole() && !theirs) ? { code: 'window', why: 'off' } : /^[/!]/.test(text) ? { code: 'command' } : undefined
+    const not = () => held()
+      ? undefined
+      : nativeRoute() !== undefined
+        ? (session.startsWith('codex:') && !canType()
+          ? { code: 'window', why: 'off' }
+          : (images.length > 0 && !theirs) || (speaker !== undefined && !nativeOwnerOk)
+            ? { code: 'owner-voice-required' }
+            : images.length > 0 && nativeRoute().images !== true
+              ? { code: 'no-images' }
+              : /^[/!]/.test(text)
+                ? { code: 'command' }
+                : undefined)
+        : !types(session) || (atConsole() && !theirs)
+          ? { code: 'window', why: 'off' }
+          : /^[/!]/.test(text)
+            ? { code: 'command' }
+            : undefined
     // From a browser that has not been let in no picture is brought here either.
-    const closed = not() ?? letIn(browser, atConsole())
+    const closed = not() ?? letIn(browser, gateNeed())
     if (closed !== undefined) return closed
     const delegateBy = typeof by === 'string' && by !== '' ? by : undefined
     const line = {
@@ -768,7 +835,7 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
       const { files = [], ...lost } = await bring(session, id, images)
       await before
       // The session may have gone into a window in the meantime, or come out of one.
-      const no = lost.code === undefined ? not() ?? letIn(browser, atConsole()) : lost
+      const no = lost.code === undefined ? not() ?? letIn(browser, gateNeed()) : lost
       if (no !== undefined) return over(line, false, no, files)
       if (held()) {
         begin(line)
@@ -909,20 +976,36 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
 }
 
 /** The box on this machine's screen that lets a browser in: true, false, or undefined when nobody pressed anything. Enter presses none of its buttons: somebody may be typing when it comes up. */
-const box = (name, letters, opens = false, destinations = []) => ran('osascript', ['-l', 'JavaScript', '-e', `
-function run([name, letters, opens, dests]) {
+const box = (name, letters, opens = false, destinations = [], shows = false) => ran('osascript', ['-l', 'JavaScript', '-e', `
+function run([name, letters, opens, dests, shows]) {
   const me = Application.currentApplication(); me.includeStandardAdditions = true; me.activate()
   const list = dests ? dests.split(',').filter(Boolean) : []
-  const hasCodex = list.includes('codex'), hasPi = list.includes('pi-web')
-  const lead = hasCodex && hasPi
-    ? '浏览器「' + name + '」请求以你的身份向这台 Mac 的 Codex、Pi Web 会话发送消息。仅限 Codex 与 Pi Web。'
-    : hasPi
-      ? '浏览器「' + name + '」请求以你的身份向这台 Mac 的 Pi Web 会话发送消息。仅限 Pi Web（支持发话、插话、排队、停轮与撤回）。'
-      : hasCodex
-        ? '浏览器「' + name + '」请求以你的身份向这台 Mac 的 Codex 会话发送消息。仅限 Codex（连着后台服务时可插话与停轮，否则进入会话队列）。'
-        : opens === '1'
-          ? '「' + name + '」要往这台电脑的会话里送话、答里面的选择题，会当成你本人打的字；也能在这台电脑上开新会话、替你答应会话要做的事。'
-          : '「' + name + '」要往这台电脑的会话窗口里送话、答里面的选择题，会当成你本人打的字。'
+  const hasWindow = list.includes('window'), hasCodex = list.includes('codex'), hasPi = list.includes('pi-web'), hasFiles = shows === '1'
+  const nativeNames = []
+  if (hasCodex) nativeNames.push('Codex')
+  if (hasPi) nativeNames.push('Pi Web')
+  const filesNote = hasFiles ? '，以及查看会话里的文件' : ''
+  let lead
+  if (nativeNames.length > 0 && opens !== '1' && !hasWindow) {
+    lead = hasFiles
+      ? '浏览器「' + name + '」请求以你的身份向这台 Mac 的 ' + nativeNames.join('、') + ' 会话发送消息和答选择题' + filesNote + '。'
+      : hasCodex && !hasPi
+        ? '浏览器「' + name + '」请求以你的身份向这台 Mac 的 Codex 会话发送消息和答选择题。仅限 Codex（连着后台服务时可插话与停轮，否则进入会话队列）。'
+        : hasPi && !hasCodex
+          ? '浏览器「' + name + '」请求以你的身份向这台 Mac 的 Pi Web 会话发送消息。仅限 Pi Web（支持发话、插话、排队、停轮与撤回）。'
+          : '浏览器「' + name + '」请求以你的身份向这台 Mac 的 ' + nativeNames.join('、') + ' 会话发送消息和答选择题。仅限 ' + nativeNames.join(' 与 ') + '。'
+  } else if (nativeNames.length > 0) {
+    const extra = '，并向这台 Mac 的 ' + nativeNames.join('、') + ' 会话发送消息和答选择题'
+    lead = opens === '1' && hasWindow
+      ? '「' + name + '」要往这台电脑的会话窗口里送话、答里面的选择题，会当成你本人打的字；也能在这台电脑上开新会话、替你答应会话要做的事' + extra + filesNote + '。'
+      : opens === '1'
+        ? '「' + name + '」要在这台电脑上开新会话、往它开的会话里送话并替你答应会话要做的事' + extra + filesNote + '。'
+        : '「' + name + '」要往这台电脑的会话窗口里送话、答里面的选择题，会当成你本人打的字' + extra + filesNote + '。'
+  } else {
+    lead = opens === '1'
+      ? '「' + name + '」要往这台电脑的会话里送话、答里面的选择题，会当成你本人打的字；也能在这台电脑上开新会话、替你答应会话要做的事' + filesNote + '。'
+      : '「' + name + '」要往这台电脑的会话窗口里送话、答里面的选择题，会当成你本人打的字' + filesNote + '。'
+  }
   const { buttonReturned, gaveUp } = me.displayDialog(lead + '\\n\\n短码 ' + letters + '\\n\\n和你眼前网页上的短码一样，才点「允许」，以后这个浏览器不再问。公司里几个人共用的浏览器，请点「不允许」。', { withTitle: 'A2A-NET', buttons: ['不允许', '允许'], withIcon: 'caution', givingUpAfter: ${String(BOX_S)} })
   return gaveUp ? '' : buttonReturned
-}`, name, letters, opens ? '1' : '0', Array.isArray(destinations) ? destinations.join(',') : (destinations ? 'codex' : '')], (BOX_S + 30) * 1000).then(out => out.trim() === '' ? undefined : out.trim() === '允许')
+}`, name, letters, opens ? '1' : '0', Array.isArray(destinations) ? destinations.join(',') : (destinations ? 'codex' : ''), shows ? '1' : '0'], (BOX_S + 30) * 1000).then(out => out.trim() === '' ? undefined : out.trim() === '允许')
