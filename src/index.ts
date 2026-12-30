@@ -1433,6 +1433,13 @@ export function apply(ctx: Context, bootConfig: Config): void {
    * for a ticket, a reply, a card) is not kept here but refused, as for any session that is not loaded.
    */
   const kept = new KeptWords(join(home, 'a2a', 'kept-words.json'), message => { logger.warn(message) })
+  /** Durable ids of owner sayings recalled while a session slept (no message text or hash), so repeats return `replayed: true`. */
+  const keptRecalled = new SessionFile<readonly { readonly said: string; readonly delegateId: string | null }[]>({
+    path: join(home, 'a2a', 'kept-recalled.json'),
+    what: 'recalled sayings of sleeping sessions',
+    warn: message => { logger.warn(message) },
+  })
+  const KEPT_RECALLED_CAP = 200
   /** Say what is kept for a session. Set where the deliveries are built, below: one mounted before that hears it then. */
   let sayKept: (id: string) => void = () => {}
   /** Late-bound handle to the teams registry: mountSessionNode runs before the registry's const initializes. */
@@ -2798,10 +2805,22 @@ export function apply(ctx: Context, bootConfig: Config): void {
     unattended(logger, `a2a: the answer that ${taskId} was taken back`, () => { notTakenUp(agent, taskId) })
     return true
   }
-  const waiting: Pick<QueueDeps, 'stored' | 'kept' | 'takeBack'> = {
+  const waiting: Pick<QueueDeps, 'stored' | 'kept' | 'takeBack' | 'noteRecalled' | 'wasRecalled'> = {
     stored: id => { const { queued, steered } = storedOf(id) ?? {}; return { nextTurn: queued, nextStep: steered } },
     kept: id => kept.of(id),
     takeBack: (id, words) => takeOut(id, words, async () => { await awaken(id); return deliverableNode(id) }),
+    noteRecalled: (id, said, delegateId) => {
+      const raw = keptRecalled.get(id)
+      const prev = Array.isArray(raw)
+        ? raw.filter(e => e !== null && typeof e === 'object' && typeof e.said === 'string' && (e.delegateId === null || typeof e.delegateId === 'string'))
+        : []
+      if (prev.some(e => e.said === said && e.delegateId === delegateId)) return
+      keptRecalled.set(id, [...prev, { said, delegateId }].slice(-KEPT_RECALLED_CAP))
+    },
+    wasRecalled: (id, said, delegateId) => {
+      const raw = keptRecalled.get(id)
+      return Array.isArray(raw) && raw.some(e => e !== null && typeof e === 'object' && e.said === said && e.delegateId === delegateId)
+    },
   }
   /** The sessions the host is at taking out of memory at a reset's word. */
   const leaving = new WeakSet<Agent>()
@@ -3133,8 +3152,9 @@ export function apply(ctx: Context, bootConfig: Config): void {
       if (wakeCoordinator.disposed) return
       if (idleUnloadEnabled(config.superagentIdleUnload)) wakeCoordinator.giveBack(0.5)
       // One that left the network does not sleep any longer, and hears nothing later. A joined.json that cannot be read says nothing of who left.
-      for (const id of joinedCorruptHold ? [] : [...idleReleased.keys(), ...kept.sessions()]) if (!joinedSessions.has(id)) {
+      for (const id of joinedCorruptHold ? [] : [...idleReleased.keys(), ...kept.sessions(), ...keptRecalled.keys()]) if (!joinedSessions.has(id)) {
         idleReleased.delete(id)
+        keptRecalled.delete(id)
         const words = kept.take(id).length
         if (words > 0) logger.info(`a2a: seat ${id8(id)} left the network, and what was kept for it is dropped (${String(words)})`)
       }

@@ -320,10 +320,17 @@ it('leaves the record of one under way alone when it looks, also when it began t
   empty(); await b.resets.over(ID); expect(b.last.get(ID)).toMatchObject({ step: 'done', missing: [] })
 })
 
-it('calls afterLook after reading an asleep session on both success and failure so cold caches can be dropped', async () => {
+it('calls afterLook after reading an asleep session on both success and failure so cold caches can be dropped, and passes allowCache:false in run()', async () => {
   const afterLook = vi.fn()
   const okBench = bench({ loaded: false, deps: { afterLook } })
   expect((await okBench.resets.look(ID)).can).toBe(true)
+  expect(okBench.read).toHaveBeenCalledWith(ID, { allowCache: true })
+  expect(afterLook).toHaveBeenCalledWith(ID)
+
+  okBench.read.mockClear()
+  afterLook.mockClear()
+  expect(await okBench.run()).toMatchObject({ step: 'done' })
+  expect(okBench.read).toHaveBeenCalledWith(ID, { allowCache: false })
   expect(afterLook).toHaveBeenCalledWith(ID)
 
   afterLook.mockClear()
