@@ -9,7 +9,7 @@
  *   corrupt / hand-edited files.
  */
 import { mkdtempSync } from '../temp-dirs.ts'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -141,30 +141,34 @@ describe('NodeTasks: pointers, checks, reminders', () => {
   })
 
   it('r1 P2-2 + P2-4: schedule runs a pass at load and every 12 h; after unload a check in flight neither writes nor reminds', async () => {
-    const timeouts: Array<[() => void, number]> = []
-    const intervals: Array<[() => void, number]> = []
-    let unload: () => void = () => undefined
-    const ctx: TaskSchedule = {
-      timer: { interval: (cb, ms) => { intervals.push([cb, ms]); return undefined }, timeout: (cb, ms) => { timeouts.push([cb, ms]); return undefined } },
-      effect: (execute) => { unload = execute(); return undefined },
-    }
+    const ends: Array<() => void> = []
+    const ctx: TaskSchedule = { effect: (execute) => { const end = execute(); ends.push(end); return end } }
     let release: (f: TaskFact) => void = () => undefined
     const calls: string[] = []
     const root = mkdtempSync(join(tmpdir(), 'node-tasks-'))
     writeFileSync(join(root, 'node-tasks.json'), JSON.stringify({ tasks: { chief: [{ ref: 'o/r#7', state: 'open', check: 'ok', since: T0, checked_at: '', core_version: 1, mutable_version: 1, by: 'x' }] } }))
     const { t, settled } = table(async (ref) => { calls.push(ref); return await new Promise<TaskFact>(resolve => { release = resolve }) }, root)
-    t.schedule(ctx)
-    expect(timeouts.map(([, ms]) => ms)).toEqual([0])
-    expect(intervals.map(([, ms]) => ms)).toEqual([TASKS_CHECK_MS])
-    timeouts[0]?.[0]()
-    await flush()
-    expect(calls).toEqual(['o/r#7'])
-    const onDisk = readFileSync(join(root, 'node-tasks.json'), 'utf8')
-    unload()
-    release(merged())
-    await flush()
-    expect(readFileSync(join(root, 'node-tasks.json'), 'utf8')).toBe(onDisk)
-    expect(settled).toEqual([])
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] })
+    try {
+      t.schedule(ctx)
+      expect(calls).toEqual([])
+      vi.advanceTimersByTime(0)
+      expect(calls).toEqual(['o/r#7'])
+      release(open)
+      await flush()
+      vi.advanceTimersByTime(TASKS_CHECK_MS - 1)
+      expect(calls).toHaveLength(1)
+      vi.advanceTimersByTime(1)
+      expect(calls).toHaveLength(2)
+      const onDisk = readFileSync(join(root, 'node-tasks.json'), 'utf8')
+      for (const end of ends) end()
+      release(merged())
+      await flush()
+      vi.advanceTimersByTime(TASKS_CHECK_MS)
+      expect(calls).toHaveLength(2)
+      expect(readFileSync(join(root, 'node-tasks.json'), 'utf8')).toBe(onDisk)
+      expect(settled).toEqual([])
+    } finally { vi.useRealTimers() }
   })
 
   it('a check that cannot answer keeps the last known state and marks it unchecked', async () => {

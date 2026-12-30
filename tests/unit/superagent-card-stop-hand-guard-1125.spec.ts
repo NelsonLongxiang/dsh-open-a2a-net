@@ -13,7 +13,6 @@ import { tmpdir } from 'node:os'
 import { Context, Service } from '@deepseek-ai/cordis'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime, { defineTool, type ToolRunContext } from '@deepseek-ai/dsh-tools'
-import TimerService from '@deepseek-ai/cordis-plugin-timer'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { apply } from '../../src/index.ts'
 import { SuperagentHost } from '../../src/superagent/host/index.ts'
@@ -458,7 +457,6 @@ describe('#1125 S2 host stop-hand guard, ready refusal, ticket view, team search
     const ctx = new Context()
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
-    await ctx.plugin(TimerService)
     await ctx.plugin(FakeAgentsService)
     await ctx.plugin(FakeAgentPresets)
     await ctx.plugin(FakeWorkspaceRegistry)
@@ -531,7 +529,7 @@ describe('#1125 S2 host stop-hand guard, ready refusal, ticket view, team search
 
     const fork = await ctx.plugin({
       name: 'a2a-wire-1125',
-      inject: ['tools', 'systemPrompt', 'timer', 'agents', 'agentPresets', 'workspaceRegistry', 'webServer'],
+      inject: ['tools', 'systemPrompt', 'agents', 'agentPresets', 'workspaceRegistry', 'webServer'],
       apply,
     }, {
       dshHome: home,

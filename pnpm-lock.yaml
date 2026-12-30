@@ -18,9 +18,6 @@ importers:
       '@deepseek-ai/cordis-plugin-loader':
         specifier: 1.0.5
         version: 1.0.5(@deepseek-ai/cordis@4.0.5)(node-addon-require-builtin@0.1.9)
-      '@deepseek-ai/cordis-plugin-timer':
-        specifier: '>=1.1.3'
-        version: 1.1.7(@deepseek-ai/cordis@4.0.5)
       '@deepseek-ai/dsh-agent':
         specifier: '>=0.1.7-alpha.2'
         version: 0.1.7-rc.2(73d1759cfed9a67671ccd65e6412f032)
@@ -64,6 +61,9 @@ importers:
         specifier: '>=3.18.1'
         version: 3.18.5
     devDependencies:
+      '@deepseek-ai/cordis-plugin-timer':
+        specifier: 1.1.7
+        version: 1.1.7(@deepseek-ai/cordis@4.0.5)
       '@deepseek-ai/dsh-client-store':
         specifier: 0.2.0-rc.2
         version: 0.2.0-rc.2(@deepseek-ai/cordis@4.0.5)

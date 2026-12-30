@@ -937,11 +937,14 @@ describe('reception desk', () => {
     }
   })
 
-  it('mounts optional compaction plugin inside isolated compaction scope when supplied', async () => {
+  it.each([
+    ['DSH 0.3, which refuses a setting it does not know', undefined, {}],
+    ['DSH 0.4, which shortens nothing while a summary has less room than its least', { dict: { minSummaryTokens: {} } }, { minSummaryTokens: 1_024 }],
+  ])('mounts optional compaction plugin inside isolated compaction scope when supplied: %s', async (_name, Config, least) => {
     const manualDir = mkdtempSync(join(tmpdir(), 'desk-comp-'))
     writeFileSync(join(manualDir, 'a.md'), '说明')
     const isolated: Array<{ name: string; plugin: unknown; config: unknown }> = []
-    const fakeCompaction = { name: 'fake-compaction' }
+    const fakeCompaction = { name: 'fake-compaction', Config }
     const harness = makeFakeHarness((rec) => {
       rec.events.push({ type: 'assistant/message', time: Date.now(), data: { message: { role: 'assistant', content: [{ type: 'text', text: 'ok' }] } } })
     })
@@ -973,7 +976,7 @@ describe('reception desk', () => {
       const prep = await svc.prepareAsk({ desk: 'warehouse', colleague: { id: 'u-1', name: 'Morgan' }, text: 'hi' })
       expect(prep.ok).toBe(true)
       if (prep.ok) prep.release()
-      expect(isolated).toEqual([{ name: 'compaction', plugin: fakeCompaction, config: { headroomTokens: 4_096, maxTokens: 4_096 } }])
+      expect(isolated).toEqual([{ name: 'compaction', plugin: fakeCompaction, config: { headroomTokens: 4_096, maxTokens: 4_096, ...least } }])
     } finally {
       svc.dispose()
       rmSync(manualDir, { recursive: true, force: true })

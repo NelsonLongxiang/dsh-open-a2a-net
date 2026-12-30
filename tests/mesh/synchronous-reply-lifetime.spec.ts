@@ -5,6 +5,8 @@ import{generateKeyPairSync}from'node:crypto'
 import{bootNode,reservePort,runContext,type MeshNode}from'./harness.ts'
 import{signCard}from'../../src/card.ts'
 import{signOriginClaim}from'../../src/origin-claim.ts'
+const armed=vi.hoisted(()=>({seen:undefined as undefined|((ctx:any,fire:()=>void,delay:number,off:()=>void)=>()=>void)}))
+vi.mock('../../src/timers.ts',async real=>{const timers=await real<typeof import('../../src/timers.ts')>();return{...timers,onceAfter:(ctx:any,fire:()=>void,delay:number)=>{const off=timers.onceAfter(ctx,fire,delay);return armed.seen?.(ctx,fire,delay,off)??off}}})
 const nativeFetch=globalThis.fetch.bind(globalThis)
 const cli='sync-cli/0123456789abcdef',id='session-bbbbbbbb11112222',target='beta/bbbbbbbb'
 const post=(n:MeshNode,path:string,body:unknown)=>nativeFetch(n.baseUrl+path,{method:'POST',headers:{'Content-Type':'application/json',Connection:'close'},body:JSON.stringify(body)}).then(r=>r.json())
@@ -18,8 +20,8 @@ async function fixture(ttl=60000){
  await post(a,'/__dsh_a2a/cli-deposit',{action:'publish',card:JSON.stringify(signCard({name:'sync-cli',session:'sync-cli',team:cli,capabilities:{harness:'script',route:true,async:true},expiresAt:Date.now()+3600000},key))})
  await post(a,'/__dsh_a2a/canvas',{action:'add-member',name:'sync',id:cli});await post(a,'/__dsh_a2a/canvas',{action:'add-member',name:'sync',id:target,peer:bu});await post(b,'/__dsh_a2a/canvas',{action:'add-member',name:'sync',id:cli,home:au})
  const queued:any[]=[];b.agents.agent!.followup=m=>queued.push(m)
- const timeouts:Array<{delay:number;dispose:ReturnType<typeof vi.fn>;fire:()=>void}>=[],timeout=b.ctx.timer.timeout.bind(b.ctx.timer)
- vi.spyOn(b.ctx.timer,'timeout').mockImplementation(((fn:()=>void,delay:number)=>{const dispose=vi.fn(timeout(fn,delay));timeouts.push({delay,dispose,fire:fn});return dispose})as any)
+ const timeouts:Array<{delay:number;dispose:ReturnType<typeof vi.fn>;fire:()=>void}>=[]
+ armed.seen=(ctx,fire,delay,off)=>{if(ctx.root!==b.ctx.root)return off;const dispose=vi.fn(off);timeouts.push({delay,dispose,fire});return dispose}
  const requests=new Set<Promise<any>>()
  const send=(task:string)=>{
   const url=au+'/a2a/direct',body=JSON.stringify({team:target,caller_session:cli,task_id:task,message:'sync work',wait:true})

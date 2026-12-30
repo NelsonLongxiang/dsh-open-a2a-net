@@ -47,6 +47,7 @@ import type {RecoveryBinding,RecoveryClaim} from '../request-recovery.ts'
 import { WIRE_ERROR_PAYLOAD_TOO_LARGE, withinRouteBodyCap } from '../transport-caps.ts'
 import { WakeBlockedError, wakeRefusalText } from '../wake-guard.ts'
 import { attended, registerFace } from './route-policy.ts'
+import { repeatEvery } from '../timers.ts'
 import { thrown } from '../unattended.ts'
 import { shortSessionId } from '../session-short-id.ts'
 
@@ -605,7 +606,7 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
   let stoppedMailboxRecovery=false
   ctx.effect(()=>{
     const scan=()=>{if(stoppedMailboxRecovery)return;try{for(const commit of cliDeposits.pendingReceiptCommits())try{finishMailboxReceipt(commit)}catch{logger.warn('a2a: original mailbox receipt settlement remains blocked')}}catch{logger.warn('a2a: receipt mailbox recovery storage unavailable')}}
-    queueMicrotask(scan);const timer=ctx.timer.interval(scan,1000)
+    queueMicrotask(scan);const timer=repeatEvery(ctx, scan,1000)
     return ()=>{stoppedMailboxRecovery=true;timer()}
   },'a2a: durable mailbox receipt settlement recovery')
 

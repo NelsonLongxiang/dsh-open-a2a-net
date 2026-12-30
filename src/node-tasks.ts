@@ -38,6 +38,7 @@ import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, rena
 import { join } from 'node:path'
 import { TASK_REF, type GithubProbe, type TaskFact, type TaskState } from './node-github.ts'
 import type { NodeResult } from './node-store.ts'
+import { onceAfter, repeatEvery } from './timers.ts'
 
 export const TASK_KEEP = 64
 /** §5: the task context is generated, so it is truncated (not refused) at this many characters. */
@@ -96,8 +97,7 @@ function finishedSinceTracked(before: TaskPointer, fact: TaskFact): boolean {
 
 /** The part of a Cordis context the table schedules on. */
 export interface TaskSchedule {
-  readonly timer: { interval(cb: () => void, ms: number): unknown; timeout(cb: () => void, ms: number): unknown }
-  effect(execute: () => () => void, label?: string): unknown
+  effect(execute: () => () => void, label?: string): () => unknown
 }
 
 export interface NodeTasksDeps {
@@ -185,8 +185,8 @@ export class NodeTasks {
    */
   schedule(ctx: TaskSchedule): void {
     ctx.effect(() => () => { this.disposed = true }, 'a2a: node tasks')
-    ctx.timer.timeout(() => { void this.checkAll() }, 0)
-    ctx.timer.interval(() => { void this.checkAll() }, TASKS_CHECK_MS)
+    onceAfter(ctx, () => { void this.checkAll() }, 0)
+    repeatEvery(ctx, () => { void this.checkAll() }, TASKS_CHECK_MS)
   }
 
   /** Track a pointer at the node's current versions; checks it once in the background. Re-tracking is a no-op. */

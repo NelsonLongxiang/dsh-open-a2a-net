@@ -96,9 +96,6 @@ import { AuthObserver, type AffectedEntry } from './auth-observer.ts'
 import { claimCovers, allowlistVersion, authorizationRef, buildAuthorization, type SettlementRefusal, callerAdmission, localCandidateAdmission, canonicalAllowlist, judgeSettlement, type Settler, joinedFaceAdmission, refusalOf, type Admission, type AdmissionRecords, type AllowlistInputs, type PeerOrgEntry, type RemoteCliProof, recheckRemoteCliAuthorization, recheckCallerAdmission } from './task-auth.ts'
 import { activeDelegationHolder, validateLocalDelegation, type TaskDelegation, type WireHandoffPayload } from './task-delegation.ts'
 import type { Context, Events } from '@deepseek-ai/cordis'
-// Type-only: the vendored timer plugin's declaration merging is what puts
-// `ctx.timer` on Context; the runtime service is mounted by app compositions.
-import type { } from '@deepseek-ai/cordis-plugin-timer'
 // Type-only: the vendored loader plugin's declaration merging is what puts
 // `ctx.loader` on Context; the loader is mounted by app compositions.
 import type { } from '@deepseek-ai/cordis-plugin-loader'
@@ -166,6 +163,7 @@ import { registerNodeFaces } from './faces/nodes.ts'
 import { NodeStore } from './node-store.ts'
 import { createNodeBinder, NodeBindings, reminderMessage } from './node-bind.ts'
 import { NodeTasks, settledReminder } from './node-tasks.ts'
+import { onceAfter, repeatEvery } from './timers.ts'
 import { githubProbe } from './node-github.ts'
 import { NodeReviewQueue, SessionTaint, localRoute, toolTaint } from './node-self.ts'
 import { registerBuilderIssueTools, registerBuilderTools, type InventoryInput } from './superagent/host/builder-tools.ts'
@@ -289,7 +287,7 @@ declare module '@deepseek-ai/cordis' {
 
 export const name = 'a2a'
 
-export const inject = ['tools', 'timer', 'systemPrompt']
+export const inject = ['tools', 'systemPrompt']
 
 import { Config, isWakeExcludedSession, legacyTeamScopeKeys } from './config.ts'
 import { ambiguousCanvasNext, canvasOwnerFingerprint, splitCanvasOwner, homeCanvasTeam } from './canvas-id.ts'
@@ -403,14 +401,14 @@ export function apply(ctx: Context, bootConfig: Config): void {
   const leniencyWarning = controlFaceLeniencyWarning(config.apiKey ?? '', config.sessionNodes === true)
   if (leniencyWarning !== undefined) logger.warn(leniencyWarning)
   // The production seams: Node's globals. Tests inject their own A2aClient
-  // seams through src/a2a-client.ts directly. During fiber teardown the timer
-  // service is already gone; a timer armed then belongs to nobody, so the
+  // seams through src/a2a-client.ts directly. During fiber teardown the context
+  // takes nothing on any more; a timer armed then belongs to nobody, so the
   // arming fails closed (callback never fires).
   const schedule: A2aSchedule = (callback, delayMs) => {
     try {
-      return ctx.timer.timeout(callback, delayMs)
+      return onceAfter(ctx, callback, delayMs)
     } catch {
-      /* v8 ignore next 2 -- reachable only when the timer service is disposed
+      /* v8 ignore next 2 -- reachable only when the context is disposed
          mid-flight; the client owns no teardown-time arming site anymore, so
          no test can drive this without re-adding a teardown unregister. */
       return () => {}
@@ -1726,7 +1724,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
   const materializeOnce = (id: string): Promise<Agent> | undefined => {
     if (isDeskSessionId(id)) return undefined
     // What it was woken for goes to it first; then its team may hold work for it, or for the next one when it could not be loaded.
-    const over = (): void => { ctx.timer.timeout(() => { superagentTeams?.resumeHeld() }, 0) }
+    const over = (): void => { onceAfter(ctx, () => { superagentTeams?.resumeHeld() }, 0) }
     const wake = wakeCoordinator.enqueue(id)
     return wake?.then(agent => { takeUp(agent); if (!early.has(wake)) over(); return agent }, (error: unknown) => { over(); throw error })
   }
@@ -2770,7 +2768,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
       else if (outcome.woken) logger.info('a2a: auto-resumed %s for %d interrupted message(s) (attempt %d)', id8(id), outcome.ids.length, outcome.attempts)
       else if (outcome.reason === 'retry-limit') logger.warn('a2a: interrupted message(s) on %s reached auto-resume limit; leaving queued for a person', id8(id))
     }
-    const defer = (): void => { ctx.timer.timeout(() => { unattended(logger, 'a2a: resume interrupted turn', run) }, 0) }
+    const defer = (): void => { onceAfter(ctx, () => { unattended(logger, 'a2a: resume interrupted turn', run) }, 0) }
     const idle = (agent as { whenIdle?: () => Promise<void> }).whenIdle
     if (typeof idle === 'function') void Promise.resolve(idle.call(agent)).then(defer, () => {})
     else defer()
@@ -3322,7 +3320,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
       ownSignedCard = () => currentCard
       // Re-sign at TTL/4: four publication opportunities per validity window
       // tolerate three lost refreshes (GNUnet zonemaster cadence).
-      const refresh = ctx.timer.interval(() => {
+      const refresh = repeatEvery(ctx, () => {
         unattended(logger, 'a2a: signing the card again', () => { currentCard = signCard(cardCore(), privateKey) })
       }, Math.max(1, Math.floor(config.cardTtlMs / 4)))
       ctx.effect(() => registerFace(webServer, {
@@ -3668,7 +3666,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     },
     peerDeliveryStatus,
     awaken,
-    interval: (fn, ms) => ctx.timer.interval(fn, ms),
+    interval: (fn, ms) => repeatEvery(ctx, fn, ms),
     // The team's A2A address (PR-B2b) is a CLI identity the a2a-net CLI runs against this very host.
     homeUrl: () => superagentHomeUrl,
     // T5-B: the idle sweep reads the same host's prompt-template self-check log, and only while that check is on.
@@ -3950,8 +3948,8 @@ export function apply(ctx: Context, bootConfig: Config): void {
   })
   ctx.effect(() => {
     if (ticketDirRetirer === undefined) return () => {}
-    const first = ctx.timer.timeout(() => { void ticketDirRetirer.pass() }, TICKET_DIR_RETIRE_FIRST_MS)
-    const every = ctx.timer.interval(() => { void ticketDirRetirer.pass() }, TICKET_DIR_RETIRE_EVERY_MS)
+    const first = onceAfter(ctx, () => { void ticketDirRetirer.pass() }, TICKET_DIR_RETIRE_FIRST_MS)
+    const every = repeatEvery(ctx, () => { void ticketDirRetirer.pass() }, TICKET_DIR_RETIRE_EVERY_MS)
     return () => { first(); every() }
   }, 'a2a: ticket directory retirement')
   // #1408: what the join cap keeps longest. An archived session is closure; a seat that is running or asleep, sits on a canvas
@@ -4599,7 +4597,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     warn:code=>logger.warn('a2a: idle reconciliation reminder failed (%s)',code),
   })
   const requestReminderScan = ():void => {queueMicrotask(()=>idleReminders.scan())}
-  ctx.effect(()=>{const timer=ctx.timer.interval(()=>idleReminders.scan(),REMINDER_SCAN_MS);requestReminderScan();return ()=>{idleReminders.stop();timer()}},'a2a: persistent idle reconciliation reminders')
+  ctx.effect(()=>{const timer=repeatEvery(ctx, ()=>idleReminders.scan(),REMINDER_SCAN_MS);requestReminderScan();return ()=>{idleReminders.stop();timer()}},'a2a: persistent idle reconciliation reminders')
 
   const receiptLocalKey = encodePublicKey(createPublicKey(nodePrivateKey))
   const depositKey = (handle:string):string|undefined => {
@@ -4772,11 +4770,11 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     notify:record=>{logger.warn('a2a: receipt delivery blocked ref=%s; retained original return only',nudgeRef(record.taskId));requestReminderScan()},
     schedule:ms=>{
       let dispose:()=>void
-      dispose=ctx.timer.timeout(()=>{receiptTimers.delete(dispose);void receiptOutbox.scan()},ms);receiptTimers.add(dispose)
+      dispose=onceAfter(ctx, ()=>{receiptTimers.delete(dispose);void receiptOutbox.scan()},ms);receiptTimers.add(dispose)
     },
     warn:code=>logger.warn('a2a: receipt outbox %s',code),
   })
-  ctx.effect(()=>{const timer=ctx.timer.interval(()=>{void receiptOutbox.scan()},REMINDER_SCAN_MS);queueMicrotask(()=>{void receiptOutbox.scan()});return ()=>{receiptOutbox.stop();timer();for(const stop of receiptTimers)stop();receiptTimers.clear()}},'a2a: durable original receipt return')
+  ctx.effect(()=>{const timer=repeatEvery(ctx, ()=>{void receiptOutbox.scan()},REMINDER_SCAN_MS);queueMicrotask(()=>{void receiptOutbox.scan()});return ()=>{receiptOutbox.stop();timer();for(const stop of receiptTimers)stop();receiptTimers.clear()}},'a2a: durable original receipt return')
   ctx.on('agent/created',({agent})=>{queueMicrotask(()=>{receiptOutbox.loaded(String(agent.id))});return undefined})
   /** The original-receipt return's settlement, with the verdict its local mailbox row carries (#881 v2 B2). */
   function settleOutboxReceipt(record:ReceiptOutboxRecord):{ok:boolean;settlement:ReceiptSettlement} {
@@ -4893,7 +4891,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     if(purpose==='receipt'){
       const row=attribution===undefined?undefined:taskLedger.find(attribution.taskId)
       const remaining=Math.max(0,(row?.startedAt??Date.now())+(config.taskStaleTtlMs??TASK_STALE_TTL_MS)-Date.now())
-      waiter.timeoutDisposer=ctx.timer.timeout(()=>removeFinalWaiter(key,waiter),remaining)
+      waiter.timeoutDisposer=onceAfter(ctx, ()=>removeFinalWaiter(key,waiter),remaining)
     }else waiter.timeoutDisposer = armFlushTimeout(key, waiter)
     pendingFinals.set(key, [...(pendingFinals.get(key) ?? []), waiter])
     return waiter
@@ -6328,7 +6326,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
   whenWebServerSettled(webServer=>registerReceiptCapacityFace(webServer,{ctx,controlRoute,readJsonBody:readJsonBody as never,ledger:taskLedger,logger}))
   // Last: every face is registered by then.
   whenWebServerSettled(() => { ctx.effect(() => peerDoor.open(), 'a2a: own port for other hosts') })
-  if (config.announce) ctx.timer.interval(() => { void readOwnAddress() }, 60_000)
+  if (config.announce) repeatEvery(ctx, () => { void readOwnAddress() }, 60_000)
   const cardCacheInFlight = new Map<string, Promise<A2aPeerCard | undefined>>()
   // #114 S6: the change hooks and the boot observation start only once every
   // record admission reads exists (the peer-org basis reads cardCache above).
@@ -7911,7 +7909,7 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
   }
   ctx.effect(() => {
     // Also cover task eviction/expiry independently of session idle events.
-    const stop = ctx.timer.interval(pruneReceiptWaiters, 1000)
+    const stop = repeatEvery(ctx, pruneReceiptWaiters, 1000)
     return () => {
       stop()
       for (const entries of pendingFinals.values()) for (const entry of entries) entry.timeoutDisposer?.()
@@ -7925,7 +7923,7 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
     }
   }
   const armFlushTimeout = (agentId: string, waiter: FinalWaiter): (() => void) => {
-    return ctx.timer.timeout(() => {
+    return onceAfter(ctx, () => {
       const entries = pendingFinals.get(agentId)
       // An already-answered waiter is gone from the list: never answer twice.
       if (entries === undefined || !entries.includes(waiter)) return

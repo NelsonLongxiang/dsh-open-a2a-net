@@ -21,8 +21,6 @@
     "paths": {
       "@deepseek-ai/cordis": ["../deepseek-harness/vendor/cordis/lib/types/index.d.ts"],
       "@deepseek-ai/cordis/*": ["../deepseek-harness/vendor/cordis/lib/types/*.d.ts"],
-      "@deepseek-ai/cordis-plugin-timer": ["../deepseek-harness/vendor/timer/lib/types/index.d.ts"],
-      "@deepseek-ai/cordis-plugin-timer/*": ["../deepseek-harness/vendor/timer/lib/types/*.d.ts"],
       "@deepseek-ai/cordis-plugin-loader": ["../deepseek-harness/vendor/loader/lib/types/index.d.ts"],
       "@deepseek-ai/cordis-plugin-loader/*": ["../deepseek-harness/vendor/loader/lib/types/*.d.ts"],
       "@deepseek-ai/schemastery": ["../deepseek-harness/vendor/schemastery/lib/types/index.d.ts"],

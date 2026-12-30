@@ -25,7 +25,7 @@ import { signCard } from '../../src/card.ts'
 import { signOriginClaim } from '../../src/origin-claim.ts'
 import { computeDefaultWakeMemoryBudgetMiB } from '../../src/wake-guard.ts'
 import { WIRE_ERROR_PAYLOAD_TOO_LARGE } from '../../src/transport-caps.ts'
-import { apply, CARD_TTL_MAX_MS, CARD_TTL_MIN_MS, TIMER_MAX_DELAY_MS, Config as ConfigSchema, type A2aSchedule, type Config } from '../../src/index.ts'
+import { apply, CARD_TTL_MAX_MS, CARD_TTL_MIN_MS, TIMER_MAX_DELAY_MS, Config as ConfigSchema, type Config } from '../../src/index.ts'
 import { envelopeFor } from './envelope.ts'
 import { resolveDshHome } from '@deepseek-ai/dsh-home-paths'
 import { NodeStore } from '../../src/node-store.ts'
@@ -495,16 +495,15 @@ describe('a2a plugin announce (peer discovery)', () => {
   })
 
   it('sets nothing up for an activation that was over before the tree settled: the one after it answers', async () => {
-    const ctx = new Context(), timer = ctx.plugin(TimerService)
-    await timer
+    const ctx = new Context(), tools = ctx.plugin(ToolRuntime)
     await ctx.plugin(WebServer, { host: '127.0.0.1', port: 0 })
     await ctx.plugin(SystemPrompt)
-    await ctx.plugin(ToolRuntime)
+    await tools
     await ctx.plugin(FakeLoaderService)
     const lines = warned(ctx), home = tmpHome(), begun = vi.fn(), archived = vi.fn((): string[] => { throw new Error('no list yet') })
-    await ctx.plugin({ name: 'a2a', inject: ['tools', 'timer', 'systemPrompt'], apply: (child: Context) => { begun(); apply(child, makeConfig({ announce: true, sessionNodes: true, dshHome: home, agentName: `activation ${String(begun.mock.calls.length)}` })) } })
+    await ctx.plugin({ name: 'a2a', inject: ['tools', 'systemPrompt'], apply: (child: Context) => { begun(); apply(child, makeConfig({ announce: true, sessionNodes: true, dshHome: home, agentName: `activation ${String(begun.mock.calls.length)}` })) } })
     // A service it injects goes and comes back while the tree is not up yet: the plugin runs anew, on the same fiber.
-    await timer.restart()
+    await tools.restart()
     await vi.waitFor(() => { expect(begun).toHaveBeenCalledTimes(2) })
     lines.length = 0
     ctx.provide('workspaceRegistry', Object.defineProperty({}, 'archivedSessionIds', { get: archived }) as never)
@@ -558,7 +557,7 @@ describe('a2a plugin announce (peer discovery)', () => {
     await ctx.plugin(ToolRuntime)
     await ctx.plugin(FakeLoaderService)
     const loader = ctx.get('loader') as unknown as FakeLoaderService, lines = warned(ctx)
-    const plugin = ctx.plugin({ name: 'a2a', inject: ['tools', 'timer', 'systemPrompt'], apply: (child: Context) => { apply(child, makeConfig({ announce: true, dshHome: tmpHome() })) } })
+    const plugin = ctx.plugin({ name: 'a2a', inject: ['tools', 'systemPrompt'], apply: (child: Context) => { apply(child, makeConfig({ announce: true, dshHome: tmpHome() })) } })
     await plugin
     await plugin.dispose()
     // Settlement after teardown must not resurrect registration on the dead fiber.
@@ -2349,7 +2348,7 @@ describe('a2a control-route authorization', () => {
       const openDirectory = await mockSignInOf030(ctx)
       ctx.provide('webServer', { register: (route: typeof routes[number]) => { routes.push(route); return () => {} } } as never)
       // As a plugin of the host's, which may use only what it asked for.
-      const plugin = await ctx.plugin({ name: 'a2a', inject: ['tools', 'timer', 'systemPrompt', 'webServer'], apply: (inner: Context) => { apply(inner, makeConfig({ sessionNodes: true, apiKey: 'sekrit' })) } })
+      const plugin = await ctx.plugin({ name: 'a2a', inject: ['tools', 'systemPrompt', 'webServer'], apply: (inner: Context) => { apply(inner, makeConfig({ sessionNodes: true, apiKey: 'sekrit' })) } })
       const state = (headers: Record<string, string>): number | undefined => {
         const res = fakeResponse()
         routes.find(route => route.path === '/__dsh_a2a/state')!.handler(proxied(headers), res)
@@ -2793,28 +2792,6 @@ describe('#1420 host retirement scheduling', () => {
     })
     await onCtx.fiber.dispose()
   }, 60_000)
-})
-
-describe('a2a schedule seam', () => {
-  it('fails closed when the timer service is gone during teardown', async () => {
-    const ctx = new Context()
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(ToolRuntime)
-    await ctx.plugin(TimerService)
-    await ctx.fiber.dispose()
-    // After disposal the timer service rejects arming: the seam returns a
-    // no-op disposer instead of throwing into the teardown path.
-    const schedule: A2aSchedule = (callback, delayMs) => {
-      try {
-        return ctx.timer.timeout(callback, delayMs)
-      } catch {
-        return () => {}
-      }
-    }
-    let fired = false
-    schedule(() => { fired = true }, 1)()
-    expect(fired).toBe(false)
-  })
 })
 
 describe('a2a loader-settled card route', () => {

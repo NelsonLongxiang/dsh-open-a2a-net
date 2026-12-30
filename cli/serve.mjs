@@ -20,7 +20,6 @@ import { join, resolve } from 'node:path'
 /** The tested runtime set (the repo lockfile's versions); npm's `latest` tags are older and do not work. */
 export const SERVE_DEPS = {
   '@deepseek-ai/cordis': '4.0.5',
-  '@deepseek-ai/cordis-plugin-timer': '1.1.7',
   '@deepseek-ai/dsh-host-webserver': '0.1.7-rc.2',
   '@deepseek-ai/dsh-tools': '0.1.7-rc.2',
   '@deepseek-ai/dsh-system-prompt': '0.1.7-rc.2',
@@ -68,9 +67,8 @@ export function nodeConfig(file, flags) {
 
 /** Boot the node; resolves to { url, close }. `load` is injectable for tests. */
 export async function startNode({ host, port, config }, load = specifier => import(specifier)) {
-  const [{ Context }, timer, webServer, tools, systemPrompt, plugin] = await Promise.all([
+  const [{ Context }, webServer, tools, systemPrompt, plugin] = await Promise.all([
     load('@deepseek-ai/cordis'),
-    load('@deepseek-ai/cordis-plugin-timer'),
     load('@deepseek-ai/dsh-host-webserver'),
     load('@deepseek-ai/dsh-tools'),
     load('@deepseek-ai/dsh-system-prompt'),
@@ -80,7 +78,6 @@ export async function startNode({ host, port, config }, load = specifier => impo
   const ctx = new Context()
   await ctx.plugin(systemPrompt.default)
   await ctx.plugin(tools.default)
-  await ctx.plugin(timer.default)
   await ctx.plugin(webServer.default, { host, port })
   try {
     plugin.apply(ctx, plugin.Config(config))

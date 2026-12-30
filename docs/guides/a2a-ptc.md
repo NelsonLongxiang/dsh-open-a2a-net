@@ -44,7 +44,7 @@
 
 宿主契约依据：`@deepseek-ai/dsh-tools@0.2.2-rc.5` 公开类型声明对 `setExecutor` 的 disposer 明确规定“Unloading leaves the selection unavailable until it is replaced”。PTC 预设依赖这个失败关闭语义，不以一般 disposer 惯例推断；标准版不覆盖执行器，直接继承宿主父作用域默认挂载的原生执行器（0.2.2-rc.5）或原生注册表（0.3.0-rc.5）。预设 `order` 只影响目录显示；真实 registry 检查分别保留 `config.default` 和 `selectedDefault`，不创建会话或改生产默认值。
 
-`pnpm build:presets` 生成，`pnpm verify:presets` 检查漂移；构建和工程主检查已接通这两个入口。[静态回归](../../tests/unit/a2a-ptc-preset.spec.ts)核对两版通用提示词快照、插件与提示词同源等价性、无本地委派、无个人信息和错误 marker。真实宿主验收使用以下入口，分别代入 DSH 0.2.2-rc.5 与 0.3.0-rc.5 的已安装 CLI `package.json` 绝对路径：
+`pnpm build:presets` 生成，`pnpm verify:presets` 检查漂移；构建和工程主检查已接通这两个入口。[静态回归](../../tests/unit/a2a-ptc-preset.spec.ts)核对两版通用提示词快照、插件与提示词同源等价性、无本地委派、无个人信息和错误 marker。真实宿主验收使用以下入口，分别代入 DSH 0.2.2-rc.5、0.3.0-rc.5 与 0.4.0-rc.2 的已安装 CLI `package.json` 绝对路径：
 
 ```sh
 pnpm build
