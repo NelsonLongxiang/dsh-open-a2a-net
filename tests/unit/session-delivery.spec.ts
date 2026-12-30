@@ -13,7 +13,7 @@ const { helper, shared, consoles } = vi.hoisted(() => ({ helper: { windowsSessio
 vi.mock('../../cli/windows-session.mjs', () => helper)
 vi.mock('../../cli/codex-server.mjs', () => shared)
 vi.mock('../../cli/windows-console.mjs', () => consoles)
-const { nativeRoutes } = await import('../../cli/session-delivery.mjs')
+const { nativeRoutes, piRenameAvailable } = await import('../../cli/session-delivery.mjs')
 
 const ID = '019b67d2-1071-70a6-b254-0123456789ab', OTHER = '019b67d2-1071-70a6-b254-0123456789ac'
 const platform = Object.getOwnPropertyDescriptor(process, 'platform')!
@@ -338,6 +338,7 @@ describe('Pi Web', () => {
     on('darwin')
     vi.stubEnv('SystemRoot', '')
     const home = dir(), path = file(join(home, '.pi', 'agent', 'sessions', 'mac.jsonl'), '{}\n'), posted: unknown[] = []
+    const uidArgs = typeof process.getuid === 'function' ? ['-u', String(process.getuid())] : []
     helper.runLocal.mockImplementation(async (bin: string) => bin === '/usr/sbin/lsof' ? `p${String(server.nextPid)}\nn127.0.0.1:${String(server.port)}\n` : undefined)
     let stateObj: object = { running: false }
     vi.stubGlobal('fetch', async (url: string, { body }: { body?: string }) => {
@@ -351,19 +352,50 @@ describe('Pi Web', () => {
       return answer(url.endsWith('/agent/running') ? { runningSessionIds: [], awaitingInputSessionIds: [] } : stateObj)
     })
     const opts = { home, reader: { piServer: () => server, reportedPath: () => path, log: () => path } }
+    // No Pi Web on Mac: never invokes lsof at all.
+    expect(await wayInto('pi-web', {}, { home, reader: { piServer: () => undefined, reportedPath: () => path, log: () => path } })).toBeUndefined()
+    expect(await piRenameAvailable(home, { piServer: () => undefined } as never)).toBeUndefined()
+    expect(helper.runLocal).not.toHaveBeenCalled()
+
     const way = await wayInto('pi-web', {}, opts)
     expect(way).toBeDefined()
     expect(way!.ways).toEqual({ steer: true, queue: true, stop: true, recall: true })
-    expect(helper.runLocal).toHaveBeenCalledWith('/usr/sbin/lsof', ['-nP', '-a', '-p', String(server.nextPid), '-iTCP:' + String(server.port), '-sTCP:LISTEN', '-F', 'pn'], 1900)
+    expect(helper.runLocal).toHaveBeenCalledWith('/usr/sbin/lsof', ['-nP', '-a', ...uidArgs, '-p', String(server.nextPid), '-iTCP:' + String(server.port), '-sTCP:LISTEN', '-F', 'pn'], 1900)
+    expect(await piRenameAvailable(home, opts.reader as never)).toEqual(server)
     // Resume stopped/idle session (running: false)
     expect(await way!('resume on mac')).toEqual({ delivered: 'steered' })
-    // Steer and stop while working
+    // Steer, queue, and stop while working
     stateObj = works(path)
     expect(await way!('steer on mac', 'steer')).toEqual({ delivered: 'queued', until: 'step' })
+    expect(await way!('queue on mac', 'queue')).toEqual({ delivered: 'queued', until: 'turn' })
     expect(await way!.stop!()).toEqual({ ok: true, stopped: true })
-    // Reject if another PID owns the port on macOS
+    expect(posted).toEqual([
+      { type: 'prompt', message: 'resume on mac', streamingBehavior: 'followUp' },
+      { type: 'prompt', message: 'steer on mac', streamingBehavior: 'steer' },
+      { type: 'prompt', message: 'queue on mac', streamingBehavior: 'followUp' },
+      { type: 'abort' },
+    ])
+
+    // Fail closed if port holder changes between discovery (wayInto) and send/stop!
+    const beforeSwap = posted.length
     helper.runLocal.mockImplementation(async () => `p9999\nn127.0.0.1:${String(server.port)}\n`)
+    expect(await way!('after port swap')).toEqual({ code: 'window', why: 'closed', untouched: true })
+    expect(await way!.stop!()).toEqual({ ok: false, code: 'window', why: 'closed' })
+    expect(posted).toHaveLength(beforeSwap)
     expect(await wayInto('pi-web', {}, opts)).toBeUndefined()
+    expect(await piRenameAvailable(home, opts.reader as never)).toBeUndefined()
+
+    // Reject wildcard listener (*:<port>) on macOS (must bind 127.0.0.1:<port> explicitly)
+    helper.runLocal.mockImplementation(async () => `p${String(server.nextPid)}\nn*:${String(server.port)}\n`)
+    expect(await wayInto('pi-web', {}, opts)).toBeUndefined()
+    expect(await piRenameAvailable(home, opts.reader as never)).toBeUndefined()
+
+    // Fail closed when lsof is missing / timed out / empty / permission denied
+    for (const bad of [undefined, '', 'p' + String(server.nextPid) + '\n']) {
+      helper.runLocal.mockImplementation(async () => bad)
+      expect(await wayInto('pi-web', {}, opts)).toBeUndefined()
+      expect(await piRenameAvailable(home, opts.reader as never)).toBeUndefined()
+    }
   })
 })
 

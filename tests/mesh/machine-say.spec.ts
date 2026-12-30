@@ -315,23 +315,42 @@ describe('the program itself', () => {
     expect(await b.say({ id: one, text: 'blocked', request_id: 'pi-m-b1' })).toMatchObject({ status: 409, code: 'browser-asks' })
     // Grant explicit pi-web consent.
     writeFileSync(join(cli, 'browsers.json'), JSON.stringify({ [MARK]: { name: BROWSER.name, allowed: true, destinations: ['pi-web'], at: Date.now() } }))
-    // Adversarial 2: stranger browser & deputy/agent identity rejected.
+    // Adversarial 2: stranger browser, colleague, deputy (with and without owner-deputy scope), and agent rejected.
+    const deputyTok = b.token('session.owner-voice', 'session.owner-deputy' as never)
     expect(await b.say({ id: one, text: 'stranger', request_id: 'pi-m-s1', browser: { id: 'stranger-browser-123456789012345678', name: 'Other' } })).toMatchObject({ status: 409, code: 'browser-asks' })
+    expect(await b.say({ id: one, text: 'colleague', request_id: 'pi-m-c1', speaker: { kind: 'colleague', id: 'c-1', name: 'Peer' } })).toMatchObject({ status: 403, code: 'speaker-not-open' })
     expect(await b.say({ id: one, text: 'deputy', request_id: 'pi-m-d1', speaker: { ...OWNER, via: { id: 'bot-1', name: 'Bot' } } })).toMatchObject({ status: 403, code: 'owner-deputy-required' })
+    expect(await b.say({ id: one, text: 'deputy-scoped', request_id: 'pi-m-d1b', speaker: { ...OWNER, via: { id: 'bot-1', name: 'Bot' } } }, deputyTok)).toMatchObject({ status: 403, code: 'owner-deputy-not-open' })
     expect(await b.say({ id: one, text: 'agent', request_id: 'pi-m-d2', speaker: { kind: 'agent', id: 'a-1', name: 'Agent' } })).toMatchObject({ status: 403, code: 'owner-delegate-scope' })
     // 1. Resume stopped/idle Pi Web session (running: false -> say)
     expect(await b.say({ id: one, text: 'resume mac pi', request_id: 'pi-m-1' })).toMatchObject({ status: 200, ok: true, delivered: 'steered' })
     // 2. Steer while working
     expect(await b.say({ id: one, text: 'steer mac pi', mode: 'steer', request_id: 'pi-m-2' })).toMatchObject({ status: 200, ok: true, delivered: 'queued', until: 'step' })
-    // 3. Queue while working (held in reporter held-queue) + 4. Recall queued message
+    // 3. Queue two messages while working (stored in 0600 held-queue.json) + 4. Recall first queued message
     expect(await b.say({ id: one, text: 'queue mac pi', mode: 'queue', request_id: 'pi-m-3' })).toMatchObject({ status: 200, ok: true, delivered: 'queued', until: 'turn' })
+    expect(await b.say({ id: one, text: 'queue flush after turn', mode: 'queue', request_id: 'pi-m-3b' })).toMatchObject({ status: 200, ok: true, delivered: 'queued', until: 'turn' })
+    const heldFile = join(cli, 'held-queue.json')
+    expect(statSync(heldFile).mode & 0o777).toBe(0o600)
+    expect(readFileSync(heldFile, 'utf8')).toContain('queue mac pi')
     const recallRes = await b.call('POST', 'user/session/recall', { id: one, said: 'pi-m-3', speaker: OWNER, browser: BROWSER, request_id: 'pi-m-r1' }, b.voice)
     expect(recallRes).toMatchObject({ status: 200, ok: true, recalled: true })
-    // 5. Stop active turn
+    expect(readFileSync(heldFile, 'utf8')).not.toContain('queue mac pi')
+    // 5. Stop active turn -> Pi Web goes idle -> reporter automatically flushes remaining held message (pi-m-3b)
     const stopTok = b.token('session.stop' as never)
     expect(await b.call('POST', 'user/session/stop', { id: one, request_id: 'pi-m-stop' }, stopTok)).toMatchObject({ status: 200, ok: true, stopped: true })
-    // 6. Resume again after stop
+    await vi.waitFor(() => {
+      expect(posted.some(p => p.type === 'prompt' && p.message === 'queue flush after turn' && p.streamingBehavior === 'followUp')).toBe(true)
+    }, { timeout: 15_000, interval: 100 })
+    // 6. Flushed turn finishes -> resume again from stopped/idle
+    running = false; streaming = false
     expect(await b.say({ id: one, text: 'after stop mac pi', request_id: 'pi-m-4' })).toMatchObject({ status: 200, ok: true, delivered: 'steered' })
+    expect(posted).toEqual([
+      { type: 'prompt', message: 'resume mac pi', streamingBehavior: 'steer' },
+      { type: 'prompt', message: 'steer mac pi', streamingBehavior: 'steer' },
+      { type: 'abort' },
+      { type: 'prompt', message: 'queue flush after turn', streamingBehavior: 'followUp' },
+      { type: 'prompt', message: 'after stop mac pi', streamingBehavior: 'steer' },
+    ])
   }, 60_000)
 
   it('goes on without the questions where it cannot keep a folder for them', async () => {

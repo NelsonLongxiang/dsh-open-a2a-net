@@ -129,11 +129,13 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
       try {
         const reader = await readerFor(harness)
         const rows = (await reader.sessions(files, skip)).filter(row => !heldIds.has(row.id))
+        let piDeliveryVerified
         if (sendTo.includes(harness)) {
           try {
             const { nativeRoutes } = await import('./session-delivery.mjs')
             const found = await nativeRoutes(harness, rows, { home: files, reader, skip, typing, current: id => !stopping && routes.has(id) })
             for (const [id, send] of found) next.set(id, send)
+            if (harness === 'pi-web') piDeliveryVerified = found.size > 0
           } catch { except += '; delivery unavailable: ' + harness + (harness === 'codex' ? ' (set A2A_CODEX_BIN to the absolute path of a Codex executable supporting "queue")' : '') }
         }
         // Without a way in, what Codex asks can only be answered where it runs.
@@ -141,7 +143,7 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
           harness === 'codex'
             ? await (await import('./session-delivery.mjs')).codexRenameBinary(files) !== undefined
             : harness === 'pi-web'
-              ? await (await import('./session-delivery.mjs')).piRenameAvailable(files, reader).catch(() => undefined) !== undefined
+              ? (piDeliveryVerified !== undefined ? piDeliveryVerified : await (await import('./session-delivery.mjs')).piRenameAvailable(files, reader).catch(() => undefined) !== undefined)
               : false
         )
         return rows.map(row => {

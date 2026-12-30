@@ -227,14 +227,14 @@ async function stopCodex(home, reader, file, id, valid) {
 async function piEndpoint(server) {
   if (!server) return false
   if (process.platform === 'darwin') {
-    const listing = await runLocal('/usr/sbin/lsof', ['-nP', '-a', '-p', String(server.nextPid), '-iTCP:' + String(server.port), '-sTCP:LISTEN', '-F', 'pn'], 1900)
+    const uidArgs = typeof process.getuid === 'function' ? ['-u', String(process.getuid())] : []
+    const listing = await runLocal('/usr/sbin/lsof', ['-nP', '-a', ...uidArgs, '-p', String(server.nextPid), '-iTCP:' + String(server.port), '-sTCP:LISTEN', '-F', 'pn'], 1900)
     if (!listing) return false
     let pidMatch = false
     for (const line of listing.split(/\r?\n/)) {
       if (line.startsWith('p')) pidMatch = line.slice(1) === String(server.nextPid)
       else if (pidMatch && line.startsWith('n')) {
-        const addr = line.slice(1)
-        if (addr === '127.0.0.1:' + server.port || addr === '*:' + server.port) return true
+        if (line.slice(1) === '127.0.0.1:' + server.port) return true
       }
     }
     return false

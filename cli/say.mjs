@@ -729,7 +729,8 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
     /** Whether they go into a console of Windows: that takes its user's own alone, said by nobody for them, and from a browser that was let in for just that. */
     const atConsole = () => !held() && consoles?.(session) !== undefined, who = readSpeaker(speaker), theirs = who?.kind === 'owner' && who.via === undefined
     /** Why they cannot go to the session as it stands now. */
-    const not = () => held() ? undefined : nativeRoute() !== undefined ? (speaker !== undefined && who?.kind !== 'owner' ? { code: 'owner-voice-required' } : images.length > 0 ? { code: 'no-images' } : /^[/!]/.test(text) ? { code: 'command' } : undefined) : !types(session) || (atConsole() && !theirs) ? { code: 'window', why: 'off' } : /^[/!]/.test(text) ? { code: 'command' } : undefined
+    const nativeOwnerOk = theirs || (mode === undefined && who?.kind === 'owner' && who.via?.id === 'a2a-net-goal')
+    const not = () => held() ? undefined : nativeRoute() !== undefined ? (speaker !== undefined && !nativeOwnerOk ? { code: 'owner-voice-required' } : images.length > 0 ? { code: 'no-images' } : /^[/!]/.test(text) ? { code: 'command' } : undefined) : !types(session) || (atConsole() && !theirs) ? { code: 'window', why: 'off' } : /^[/!]/.test(text) ? { code: 'command' } : undefined
     // From a browser that has not been let in no picture is brought here either.
     const closed = not() ?? letIn(browser, atConsole())
     if (closed !== undefined) return closed
