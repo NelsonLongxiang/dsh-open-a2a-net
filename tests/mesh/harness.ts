@@ -19,7 +19,6 @@ import { Context, Service } from '@deepseek-ai/cordis'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime, { validateJsonSchemaValue } from '@deepseek-ai/dsh-tools'
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
-import TimerService from '@deepseek-ai/cordis-plugin-timer'
 import WebServer from '@deepseek-ai/dsh-host-webserver'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { SessionId } from '@deepseek-ai/dsh-session'
@@ -306,7 +305,7 @@ function meshConfig(options: MeshNodeOptions): Config {
 }
 
 /**
- * Start a Cordis `Context` with `SystemPrompt`, `ToolRuntime`, `TimerService`, and `WebServer`,
+ * Start a Cordis `Context` with `SystemPrompt`, `ToolRuntime` and `WebServer`,
  * retrying transient `EADDRINUSE` with backoff when binding a fixed (`port !== 0`) listener.
  * Shared by `bootNode` and custom mesh fixtures (`mount` / `bootHost`), including same-port restarts.
  */
@@ -322,7 +321,6 @@ export async function bootWebServerContext(
     try {
       await candidate.plugin(SystemPrompt)
       await candidate.plugin(Tools)
-      await candidate.plugin(TimerService)
       await candidate.plugin(WebServer, { host: listen.host ?? '127.0.0.1', port: listen.port ?? 0 })
       if (extraPlugins !== undefined) await extraPlugins(candidate)
       return candidate

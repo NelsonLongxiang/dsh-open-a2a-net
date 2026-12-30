@@ -18,7 +18,8 @@ describe('dsh-a2a real-load-path guard', () => {
     const unwrapped = loader.unwrapExports(a2a) as Record<string, unknown>
     expect(unwrapped).toBe(a2a)
     expect(unwrapped.name).toBe('a2a')
-    expect(unwrapped.inject).toEqual(['tools', 'timer', 'systemPrompt'])
+    // No timer: its name differs between DSH 0.3 and 0.4.
+    expect(unwrapped.inject).toEqual(['tools', 'systemPrompt'])
     expect(typeof unwrapped.apply).toBe('function')
     expect(unwrapped.Config).toBeDefined()
   })
