@@ -549,6 +549,7 @@ describe('held remote session control, unified sayInWindow path, host-owned erro
         { id: 'claude-code:win-1', harness: 'claude-code', name: 'Win', state: 'idle', say: true, rename: true },
         { id: 'claude-code:muted-1', harness: 'claude-code', name: 'Muted', state: 'idle', mute: 'off' },
         { id: 'claude-code:dlg-1', harness: 'claude-code', name: 'Dlg', state: 'stopped', why: 'dialog', say: true },
+        { id: 'claude-code:box-1', harness: 'claude-code', name: 'Box', state: 'working', say: true, ways: { steer: true, queue: true, stop: 'dialog' } },
         { id: 'antigravity:held-1', harness: 'antigravity', name: 'Held', state: 'idle', say: true, folder: '/tmp/w', asksFirst: true, rename: true },
         { id: codexId, harness: 'codex', name: 'Codex', state: 'idle', rename: true },
         { id: piId, harness: 'pi-web', name: 'Pi', state: 'idle' },
@@ -557,7 +558,7 @@ describe('held remote session control, unified sayInWindow path, host-owned erro
     const cans = await listCan()
     expect(cans['claude-code:win-1']).toContain('rename')
     expect(cans[codexId]).toContain('rename')
-    for (const no of ['claude-code:muted-1', 'claude-code:dlg-1', 'antigravity:held-1', piId]) expect(cans[no], no).not.toContain('rename')
+    for (const no of ['claude-code:muted-1', 'claude-code:dlg-1', 'claude-code:box-1', 'antigravity:held-1', piId]) expect(cans[no], no).not.toContain('rename')
 
     // Refusals before reaching machine: auth, deputy, browser, request_id, name, unknown, muted, dialog, held, pi-offline
     expect(await rn({ id: 'claude-code:win-1' }, h.tokens.tokPrompt)).toMatchObject({ status: 403, json: { code: 'owner-voice-required' } })
@@ -568,7 +569,7 @@ describe('held remote session control, unified sayInWindow path, host-owned erro
     expect(await rn({ id: 'claude-code:win-1', name: 'x'.repeat(101) })).toMatchObject({ status: 400, json: { code: 'name' } })
     expect(await rn({ id: 'claude-code:missing' })).toMatchObject({ status: 404, json: { code: 'unknown-session' } })
     expect(await rn({ id: 'claude-code:muted-1' })).toMatchObject({ status: 409, json: { code: 'window', why: 'off' } })
-    expect(await rn({ id: 'claude-code:dlg-1' })).toMatchObject({ status: 409, json: { code: 'window', why: 'dialog' } })
+    for (const id of ['claude-code:dlg-1', 'claude-code:box-1']) expect(await rn({ id })).toMatchObject({ status: 409, json: { code: 'window', why: 'dialog' } })
     expect(await rn({ id: 'antigravity:held-1' })).toMatchObject({ status: 409, json: { code: 'window', why: 'window' } })
     expect(await rn({ id: piId })).toMatchObject({ status: 409, json: { code: 'window', why: 'closed' } })
     expect(seen).toEqual([])

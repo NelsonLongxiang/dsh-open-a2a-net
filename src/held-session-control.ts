@@ -87,7 +87,7 @@ function findRenameable(d: HeldDeps, id: string): Found {
   if (row.state === 'lost') return { ok: false, outcome: silent(row.machine.name) }
   if (row.renames !== true) return no(409, 'older', `${row.machine.name} does not support renaming sessions: the a2a-net there is older`)
   if (row.rename !== true || isHeldSession(row)) {
-    const why = row.mute ?? (row.why === 'exited' || row.why === 'dialog' ? row.why : isHeldSession(row) ? 'window' : row.harness === 'pi-web' ? 'closed' : row.say !== true ? 'off' : 'window')
+    const why = row.mute ?? (row.why === 'exited' || row.why === 'dialog' ? row.why : row.ways?.stop === 'dialog' ? 'dialog' : isHeldSession(row) ? 'window' : row.harness === 'pi-web' ? 'closed' : row.say !== true ? 'off' : 'window')
     const refused = refusedThere('window', why) ?? refusedThere('window', 'window')!
     return no(refused.status, refused.code, refused.error, refused.why)
   }

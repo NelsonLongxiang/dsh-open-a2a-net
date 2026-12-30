@@ -126,10 +126,51 @@ function endOfLog(path, tells) {
 /** The end of a log, with the way to it. One that is not there or cannot be read tells nothing, and its session is on the list all the same. */
 const endOf = (path, tells) => { try { return { path, ...endOfLog(path, tells) } } catch { return {} } }
 
+/** What stands behind a turn that its user stopped, and behind a command of Claude Code's own: nothing is being answered then. */
+const OVER = /^(\[Request interrupted by user|<(command-name|local-command-\w+)>)/
+/** A box that asks for leave, with nothing else done in the meantime, is a stop only after so long, and is told of after so long though the session goes on beside it. */
+const BOX_STOPS_MS = 2 * 60_000, BOX_TOLD_MS = 10 * 60_000
+
+/**
+ * What a session does beside a box in its window, by the end of its log. `at`: when it last did something itself. `works`: it writes its next answer, or every call of
+ * its last one has begun, so that the box is one of its helpers'. `plan`: it is its own, and asks whether a plan is good.
+ */
+function besideBox(path) {
+  let found = {}
+  for (const { rows } of lastRows(path)) {
+    const begun = new Set(), calls = new Map()
+    let at, newest, answer
+    for (const row of rows) {
+      // It may stand before the call it belongs to.
+      if (row.type === 'call-started') begun.add(row.toolUseId)
+      if (row.isSidechain === true || (row.type !== 'assistant' && row.type !== 'user')) continue
+      if (row.type === 'assistant' && row.message?.id !== (answer ??= row.message?.id)) return found
+      const { content } = row.message ?? {}, parts = Array.isArray(content) ? content : [{ text: content }]
+      if (newest === undefined && OVER.test(parts[0]?.text)) return { at: Date.parse(row.timestamp) }
+      at ??= Date.parse(row.timestamp); newest ??= row.type
+      for (const part of parts) if (part?.type === 'tool_result') begun.add(part.tool_use_id); else if (part?.type === 'tool_use') calls.set(part.id, part.name)
+      const open = [...calls].filter(([id]) => !begun.has(id))
+      found = { at, works: open.length === 0 && (newest === 'user' || calls.size > 0), plan: open.some(([, name]) => name === 'ExitPlanMode') }
+    }
+  }
+  return found
+}
+
+/** How a session stands while its window asks for leave: one of its helpers may ask, and the session itself go on. `boxed`: no key may be pressed there, it would answer the box. */
+function atBox(since, path, now = Date.now()) {
+  let its = {}
+  try { its = besideBox(path) } catch { /* its log tells nothing */ }
+  if (its.plan) return { state: 'stopped', why: 'dialog' }
+  return {
+    boxed: true, ...(since > 0 && now - since >= BOX_TOLD_MS ? { dialogSince: Math.trunc(since) } : {}),
+    ...(its.works || now - Math.max(since, its.at || 0) < BOX_STOPS_MS ? { state: 'working', since } : { state: 'stopped', why: 'dialog' }),
+  }
+}
+
 /** Where a session stands, in the words of the owner's list. */
-function stateOf(file, runs, { stands = 'said', until }) {
+function stateOf(file, runs, { stands = 'said', until, path }) {
   if (!runs) return { state: 'stopped', why: 'exited' }
-  if (file.status === 'waiting') return { state: 'stopped', why: 'dialog' }
+  if (file.status === 'waiting') return file.waitingFor === 'permission prompt' ? atBox(file.statusUpdatedAt, path) : { state: 'stopped', why: 'dialog' }
   if (file.status === 'busy') return { state: 'working', since: file.statusUpdatedAt }
   if (stands === 'rate_limit') return { state: 'stopped', why: 'limit', ...(until === undefined ? {} : { until }) }
   if (stands !== 'said') return { state: 'stopped', why: 'error' }

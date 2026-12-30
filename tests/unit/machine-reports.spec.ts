@@ -67,6 +67,11 @@ describe('a report', () => {
     expect(taken(session({ state: 'stopped', why: 'limit', until: 'soon' })).left).toEqual([{ at: 0, field: 'until' }])
   })
 
+  it('takes since when a box has stood in the window of a session, at work or not', () => {
+    for (const how of [{ state: 'working' }, { state: 'stopped', why: 'dialog' }]) expect(taken(session({ ...how, dialogSince: T0 })).report.sessions[0]).toMatchObject({ ...how, dialogSince: T0 })
+    expect(taken(session({ state: 'working', dialogSince: 'long' })).left).toEqual([{ at: 0, field: 'dialogSince' }])
+  })
+
   it('keeps rename on eligible sessions and strips it on held, exited, dialog, or muted window rows', () => {
     expect(taken(session({ say: true, rename: true })).report.sessions[0]!.rename).toBe(true)
     expect(taken({ id: 'codex:019b0000-0000-7000-8000-000000000001', harness: 'codex', name: 'c', state: 'idle', rename: true }).report.sessions[0]!.rename).toBe(true)

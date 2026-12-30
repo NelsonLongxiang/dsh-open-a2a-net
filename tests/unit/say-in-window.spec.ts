@@ -19,7 +19,7 @@ const pasted = (text: string): string => `\u001b[200~${text}\u001b[201~`, ASIDE 
 async function at(first: Partial<Desk> = {}, more: object = {}) {
   const desk = deskWith(first), folder = join(desk.home, 'cli'), logged: string[] = [], file = (name: string): string => join(folder, name)
   vi.stubEnv('PATH', desk.path); vi.stubEnv('SystemRoot', desk.windows); vi.resetModules(); mkdirSync(folder); writeFileSync(file('browsers.json'), JSON.stringify({ [MINE.mark]: { name: MINE.name, allowed: true, ...(first.by === 'console' ? { destinations: ['window'] } : {}), at: 1 } }))
-  const code = await import('../../cli/say.mjs'), begin = (): ((asked: object) => Promise<object>) & { whose(session: string, place: number): { request_id: string } | undefined; numbered(session: string, waits: object[]): Array<{ request_id?: string }>; settle(rows: object[]): void; handed(session: string, word: object): () => void } => code.sayer(desk.home, folder, (text: string) => { logged.push(text) }, more)
+  const code = await import('../../cli/say.mjs'), begin = (): ((asked: object) => Promise<object>) & { whose(session: string, place: number): { request_id: string } | undefined; numbered(session: string, waits: object[]): Array<{ request_id?: string }>; settle(rows: object[]): void; handed(session: string, word: object): () => void; boxGone(): boolean; flushHeld(rows: object[]): Promise<void>[]; heldQueued(session: string): Array<{ text: string }>; recallHeld(session: string, said: string): Promise<object> } => code.sayer(desk.home, folder, (text: string) => { logged.push(text) }, more)
   const bySomebody = () => wordSteps(desk.id.split(':')[0]!, desk.record, 0).steps.filter(step => step.person === true)
   let program = begin(), n = 0
   return {
@@ -33,6 +33,8 @@ async function at(first: Partial<Desk> = {}, more: object = {}) {
     /** The report with this session's row, or without one. */
     settle: (row?: object) => { program.settle(row === undefined ? [] : [{ id: 'claude-code:other', state: 'idle', mtimeMs: 0 }, { id: desk.id, ...row }]) },
     say: (text: string, more: object = {}) => program({ session: desk.id, text, request_id: `r-${String(++n)}`, browser: MINE, ...more }), stop: () => program.stop(desk.id),
+    /** What waits here for its window, whether a box there has gone since this was last asked, and the report with which it goes in. */
+    held: () => program.heldQueued(desk.id).map(({ text }) => text), boxGone: () => program.boxGone(), recall: (said: string) => program.recallHeld(desk.id, said), reports: async (state: string, more: object = {}) => { await Promise.all(program.flushHeld([{ id: desk.id, state, ...more }])) },
     notes: () => existsSync(file('said.jsonl')) ? readFileSync(file('said.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line) as Record<string, any>) : [],
   }
 }
@@ -399,6 +401,64 @@ describe('while a session works', () => {
   })
 })
 
+describe('while its window asks for leave to do something', () => {
+  const MORGAN = { kind: 'owner', id: 'u-1', name: 'Morgan' }, NOW = { speaker: MORGAN, mode: 'steer' }, WAITS = { delivered: 'queued', until: 'step' }, asks = (): object => ({ status: 'waiting', waitingFor: 'permission prompt', statusUpdatedAt: Date.now() }), dialog = { code: 'window', why: 'dialog' }
+  it('no key is pressed, and what its user says for the turn at hand waits; it goes in once the box is gone, in its order and before what waits for the end of the turn', async () => {
+    const d = await at({ takes: 'log' }); d.session(asks())
+    expect(await d.say('and then the lids', { ...NOW, mode: 'queue' })).toEqual({ delivered: 'queued', until: 'turn' })
+    for (const text of ['take the blue one', 'no, the red one']) expect(await d.say(text, NOW)).toEqual(WAITS)
+    expect(await d.say('no, the red one', { ...NOW, request_id: 'r-3' })).toEqual({ ...WAITS, replayed: true }); expect(d.held()).toEqual(['take the blue one', 'no, the red one', 'and then the lids'])
+    // Its row may say that it works, or that it has stopped there.
+    await d.reports('working'); await d.reports('stopped', { why: 'dialog' }); expect(d.boxGone()).toBe(false); expect(await d.stop()).toMatchObject(dialog); expect(d.typed()).toEqual([])
+    d.session({ status: 'busy' }); expect([d.boxGone(), d.boxGone()]).toEqual([true, false])
+    // Said before those are in, it goes behind them.
+    expect(await d.say('and wrap it', NOW)).toEqual(WAITS); expect(d.typed()).toEqual([])
+    for (const text of ['take the blue one', 'no, the red one', 'and wrap it']) { await d.reports('working'); expect(d.typed().at(-1)).toBe(`${pasted(text)}\r`) }
+    await d.reports('working'); expect(d.held()).toEqual(['and then the lids']); expect(d.notes().at(-1)).toMatchObject({ do: 'held-sent', delivered: 'queued' }); expect(d.waits()).toEqual(['r-2', 'r-3', 'r-5'])
+    d.session(); await d.reports('idle'); expect(d.typed()).toHaveLength(4); expect(d.held()).toEqual([])
+    // Nothing waits any more: nobody is told of the next box.
+    d.session(asks()); d.boxGone(); d.session(); expect(d.boxGone()).toBe(false)
+  }, 20_000)
+  it('what waits can be taken back, stands there after the program was started again, and waits for the next box as well', async () => {
+    const d = await at({ takes: 'log' }); d.session(asks()); await d.say('take the blue one', NOW); await d.say('take the red one', NOW); expect(await d.recall('r-1')).toEqual({ ok: true, recalled: true }); d.startAgain(); expect(d.held()).toEqual(['take the red one'])
+    expect(d.boxGone()).toBe(false); d.session({ status: 'busy' }); expect(d.boxGone()).toBe(true); d.session(asks()); await d.reports('working'); expect(d.typed()).toEqual([]); expect(d.boxGone()).toBe(false)
+    d.session({ status: 'busy' }); expect(d.boxGone()).toBe(true); await d.reports('working'); expect(d.typed()).toEqual([`${pasted('take the red one')}\r`])
+  }, 20_000)
+  it('what is half typed there is put aside for them, as for words that go in at once; where that cannot be done they wait, and whoever says more is told so', async () => {
+    const d = await at({ takes: 'log', screen: SCREENS['claude-code']('half a sen', { foot: AT_WORK['claude-code'] }) }), draft = { code: 'window', why: 'draft' }; d.session(asks()); for (const text of ['take the blue one', 'no, the red one']) await d.say(text, NOW)
+    d.session({ status: 'busy' }); await d.reports('working'); expect(d.typed()).toEqual([`${ASIDE}${pasted('take the blue one')}\r`])
+    d.set({ screen: SCREENS['claude-code']('/compact and') }); for (let n = 0; n < 2; n++) await d.reports('working')
+    expect(await d.say('and wrap it', NOW)).toEqual(draft); expect(d.held()).toEqual(['no, the red one']); expect(d.typed()).toHaveLength(1)
+    // As soon as nothing stands there they go in, in their order. No try before that has left a note.
+    d.set({ screen: SCREENS['claude-code']() }); expect(await d.say('and wrap it', NOW)).toEqual(WAITS); expect(d.typed()).toHaveLength(1); for (let n = 0; n < 2; n++) await d.reports('working')
+    expect(d.typed().slice(1)).toEqual([`${pasted('no, the red one')}\r`, `${pasted('and wrap it')}\r`]); expect(d.held()).toEqual([]); expect(d.notes().filter(note => note.do === 'held-send')).toHaveLength(3)
+  }, 20_000)
+  it('that one comes up right behind some words does not say that they were taken, and no second Enter goes into it', async () => {
+    const then = async (d: Awaited<ReturnType<typeof at>>, telling: Promise<unknown>, what: () => void): Promise<unknown> => { await typedInto(d, 1); what(); hurry(); try { return await telling } finally { vi.restoreAllMocks() } }
+    const said = await at({ takes: 'lost' }); expect(await then(said, said.say('go on', NOW), () => { said.session(asks()) })).toEqual({ code: 'window', why: 'unsent' }); expect(said.typed()).toHaveLength(1)
+    // They stood in the input box still, and the other box lies over it by the time they would get their Enter: before anything else says so.
+    for (const by of ['Terminal', 'tmux', 'console'] as const) {
+      const d = await at({ by, takes: 'box' }, by === 'console' ? { says: false, consoles: () => ({ pid: process.pid, start: BEGAN }) } : {})
+      expect(await then(d, d.say('go on', NOW), () => { d.set({ screen: 'Do you want to proceed?\n❯ 1. Yes\n  2. No\n' }) }), by).toEqual({ code: 'window', why: 'unsent' }); expect(d.typed(), by).toHaveLength(1)
+    }
+    // The same with those that waited, for the end of the turn or for the box before it; and what was at work has another turn soon, whatever became of them.
+    for (const [first, mode, goes, state, later] of [[{ status: 'busy' }, 'queue', {}, 'idle', asks], [asks(), 'steer', { status: 'busy' }, 'working', asks], [asks(), 'steer', { status: 'busy' }, 'working', () => ({ status: 'busy', statusUpdatedAt: Date.now() })]] as const) {
+      const d = await at({ takes: 'lost' }); d.session(first); await d.say('go on', { ...NOW, mode }); d.session(goes); await then(d, d.reports(state), () => { d.session(later()) }); expect(d.typed()).toHaveLength(1); expect(d.notes().at(-1)).toMatchObject({ do: 'held-lost', lost: 'unsure' })
+    }
+    const d = await at({ takes: 'box once' }); d.session(asks()); await d.say('go on', NOW); d.session(); hurry(); await d.reports('idle'); expect(d.typed()).toEqual([`${pasted('go on')}\r`, '\r']); expect(d.held()).toEqual([]); expect(d.notes().at(-1)).toMatchObject({ do: 'held-sent', delivered: 'steered' })
+  }, 60_000)
+  it('they bring their pictures along, wait for the quota as well, and are given up after a day', async () => {
+    const data = Buffer.from('89504e470d0a1a0a01', 'hex'), sha256 = createHash('sha256').update(data).digest('hex'); let clock = Date.now(); const d = await at({}, { fetchImage: async () => ({ ok: true, data }), now: () => clock })
+    d.session(asks()); await d.say('like this one', { ...NOW, images: [{ image: 'i'.repeat(32), type: 'image/png', bytes: data.length, sha256 }] }); d.session(); await d.reports('stopped', { why: 'limit', until: clock + 3_600_000 }); expect(d.typed()).toEqual([])
+    await d.reports('stopped', { why: 'limit', until: clock - 1 }); expect(d.typed()).toHaveLength(1); expect(d.typed()[0]!.replace(/\u001b\[20[01]~/g, '')).toMatch(/^like this one\n\n.*\/pictures\/.*\.png）\r$/); expect(d.held()).toEqual([])
+    d.session(asks()); await d.say('go on', NOW); await d.reports('working'); clock += 24 * 3_600_000 + 1; d.session(); await d.reports('idle'); expect(d.typed()).toHaveLength(1); expect(d.notes().at(-1)).toMatchObject({ do: 'held-lost', lost: 'dialog' })
+  }, 20_000)
+  it('what others say in its user\'s name is not kept, nor the first words of a goal, nor anything where it asks its user something', async () => {
+    const d = await at(); d.session(asks()); expect(await d.say('go on', { ...NOW, speaker: { ...MORGAN, via: { id: 'helper', name: 'helper' } } })).toEqual(dialog); expect(await d.say('the goal is this', { speaker: MORGAN })).toEqual(dialog)
+    d.session({ ...asks(), waitingFor: 'input needed' }); expect(await d.say('the red one', NOW)).toEqual(dialog); expect(d.held()).toEqual([]); expect(d.typed()).toEqual([])
+  })
+})
+
 describe('a console window of Windows', () => {
   const STOP = '\u001b[27u\r', not = (why: string): object => ({ code: 'window', why }), own = { pid: process.pid, start: BEGAN }
   /** What this program types into there is said session by session: typing in general is not switched on. */
@@ -419,6 +479,10 @@ describe('a console window of Windows', () => {
     // What stands in the box still goes with one more Enter.
     d.session(); d.set({ screen: shown(SCREENS['claude-code']()), takes: 'box once' }); hurry(); expect(await d.say('at last')).toEqual({ delivered: 'steered' }); expect(d.typed().slice(3)).toEqual([`${pasted('at last')}${FROM}`, '\r'])
     expect(d.notes()[0]).toMatchObject({ speaker: MORGAN, session: `claude-code:${CONSOLE}`, window: `console ${String(process.pid)}`, typed: true })
+  }, 20_000)
+  it('is left alone while it asks for leave to do something: what is said then goes in afterwards', async () => {
+    const d = await console({ takes: 'log' }); d.session({ status: 'waiting', waitingFor: 'permission prompt', statusUpdatedAt: Date.now() }); expect(await d.say('go on', { mode: 'steer' })).toEqual({ delivered: 'queued', until: 'step' }); expect(d.helpers()).toEqual([])
+    d.session({ status: 'busy' }); expect(d.boxGone()).toBe(true); await d.reports('working'); expect(d.typed()).toEqual([`${pasted('go on')}${FROM}`])
   }, 20_000)
   it('has its turn ended by one key, and only while it has one', async () => {
     for (const [, shown] of SIGNS) {

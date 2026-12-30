@@ -3,6 +3,7 @@
  *
  * - Plaintext is kept in `<folder>/held-queue.json` (0600, atomic rename), never in `said.jsonl` or logs; owner page `queued` carries `text`, `request_id`, `said` (cut to `chars`) while held and `{ said, at, lost }` once expired/lost.
  * - Flushes FIFO once the session comes to rest (`turnAtRest` shared with `cli/goals.mjs`) and its account has quota again (`until`), strictly before standing goals.
+ * - What was said into the turn at hand while a box stood in the window (`soon`) waits here too: it goes in first, once that box is gone, also while the session works.
  * - Re-checks browser allowlist, typing-enabled, window/process, empty draft box, and no open dialog right before typing.
  * - Crash-safe: records `typing: { at, logFrom }` before sending keys; on restart checks the session log after `logFrom`
  *   and if not found deletes plaintext and marks `lost: 'unsure'` (never types a second time).
@@ -149,11 +150,12 @@ export function heldWindowQueue(folder, log, deps) {
     sweep()
   }
 
-  const hold = ({ session, said, text, words, files, browser, speaker, by, atConsole }) => {
+  const until = ({ soon }) => soon ? 'step' : 'turn'
+  const hold = ({ session, said, text, words, files, browser, speaker, by, atConsole, soon }) => {
     sweep()
     const existing = items.find(e => e.said === said && e.session === session)
     if (existing !== undefined) {
-      if (existing.words === undefined || existing.words === words) return { delivered: 'queued', until: 'turn', replayed: true }
+      if (existing.words === undefined || existing.words === words) return { delivered: 'queued', until: until(existing), replayed: true }
       return { code: 'request-id-conflict' }
     }
     const activeCount = items.filter(e => e.session === session && e.lost === undefined).length
@@ -169,17 +171,24 @@ export function heldWindowQueue(folder, log, deps) {
       speaker,
       ...(typeof by === 'string' && by !== '' ? { by } : {}),
       atConsole: Boolean(atConsole),
+      ...(soon ? { soon: true } : {}),
     }
     items.push(entry)
     persist()
-    return { delivered: 'queued', until: 'turn' }
+    return { delivered: 'queued', until: until(entry) }
   }
+
+  /** In the order they go in: `sort` leaves those of the same kind as they came. */
+  const soonFirst = (a, b) => Number(b.soon === true) - Number(a.soon === true)
+  /** The sessions at whose window words wait for a box to go. */
+  const awaitBox = () => new Set(items.filter(e => e.soon && e.lost === undefined).map(e => e.session))
 
   /** Ordered queue list for `GET /__dsh_a2a/user/session`: active entries carry `text`, `at`, `request_id`, `said`; lost entries omit text (`{ said, at, lost }`). */
   const list = session => {
     sweep()
     return items
       .filter(e => e.session === session)
+      .sort(soonFirst)
       .slice(0, MAX_HELD)
       .map(e => e.lost !== undefined
         ? { said: e.said, at: e.at, lost: e.lost }
@@ -326,7 +335,7 @@ export function heldWindowQueue(folder, log, deps) {
     const byId = new Map((rows ?? []).map(r => [r.id, r]))
     const seen = new Set()
     const started = []
-    for (const entry of items) {
+    for (const entry of [...items].sort(soonFirst)) {
       if (entry.lost !== undefined || seen.has(entry.session)) continue
       seen.add(entry.session)
       const session = entry.session
@@ -334,7 +343,7 @@ export function heldWindowQueue(folder, log, deps) {
       const row = byId.get(session)
       if (row === undefined || row.why === 'exited') { setWhy(entry, 'closed'); continue }
       if (row.why === 'dialog') { setWhy(entry, 'dialog'); continue }
-      if (!turnAtRest(row)) { setWhy(entry, 'busy'); continue }
+      if (!entry.soon && !turnAtRest(row)) { setWhy(entry, 'busy'); continue }
       // Its account gives nothing before then: typed now, the words would only be refused. Typed all the same are those whose 24 h end first, and any once the owner has told the goal to go on: it waits behind them.
       if (row.until > clock() && row.until < entry.at + holdMs - LAST_LOOKS_MS && !goesOn(session)) { setWhy(entry, 'busy'); continue }
       if (!canDeliver(session) || row.mute === 'off') { setWhy(entry, row.mute === 'off' ? 'off' : session.startsWith('pi-web:') ? 'closed' : 'off'); continue }
@@ -344,5 +353,5 @@ export function heldWindowQueue(folder, log, deps) {
     return started
   }
 
-  return { hold, list, hasActive, recall, look, sweep }
+  return { hold, list, hasActive, awaitBox, recall, look, sweep }
 }
