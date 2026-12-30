@@ -247,6 +247,18 @@ describe('standingGoals lifecycle, guards, backoff, restart, Esc, and browser re
     expect(hCap.sent).toHaveLength(20)
   })
 
+  it('waits for the moment its quota is back, as the row tells it, and uses up no rounds; told to go on before, it does', async () => {
+    const h = harness(), g = h.make(), hours = async (n: number, sent: number): Promise<void> => {
+      h.advance(n * 3_600_000); g.look([h.row({ state: 'stopped', why: 'limit', until: 1_760_000_000_000 + 72 * 3_600_000 })])
+      await new Promise(r => setTimeout(r, 15)); expect(h.sent).toHaveLength(sent)
+    }
+    await g.command({ session: CODEX_ID, text: '/goal 跑完回归', browser: BROWSER_MARK, speaker: OWNER, request_id: 'q-1' })
+    h.setAfter({ answer: undefined, person: false, stopped: false }); await hours(1, 1); await hours(40, 1)
+    await g.command({ session: CODEX_ID, text: '/goal resume', browser: BROWSER_MARK, speaker: OWNER, request_id: 'q-2' })
+    await hours(0, 2); await hours(30, 2); await hours(1, 3)
+    expect(g.of(CODEX_ID)).toEqual({ goal: { state: 'active', rounds: 3, maxRounds: 20 } })
+  })
+
   it('does not touch a half-typed draft in Claude Code window (noDraft: true) and resumes cleanly once the draft is cleared', async () => {
     const desk = deskWith({ harness: 'claude-code', by: 'tmux', screen: SCREENS['claude-code']('unsent owner words') })
     const folder = join(desk.home, 'cli')

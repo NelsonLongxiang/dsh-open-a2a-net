@@ -127,6 +127,8 @@ export function standingGoals(folder, log, { say, letIn, placeOf, after, canGoal
     if (now < (goal.next ?? 0)) return undefined
     // The owner has just said to go on, whatever stands there.
     if (goal.next === 0) return { quiet: 0 }
+    // Its account gives nothing before then: a round said now would be a round lost.
+    if (row.until > now) return undefined
     const place = placeOf(row.id, goal.asked)
     if (place === undefined) return now - goal.at < LOST_MS ? undefined : { quiet: goal.quiet + 1 }
     const { answer, person, stopped, errored } = after(row.id, place)

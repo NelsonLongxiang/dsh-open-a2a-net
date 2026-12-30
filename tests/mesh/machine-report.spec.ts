@@ -5,10 +5,11 @@
  */
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { appendFileSync, chmodSync, closeSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, closeSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { bootNode, bootWithRetry, MockGuiConnection, mockGuiLogin, postJson, reservePorts, tmpHome, type MeshNode } from './harness.ts'
 import * as report from '../../cli/report.mjs'
@@ -47,6 +48,14 @@ function conversation(home: string, id: string, steps: Line[], { title, isOpen =
   writeFileSync(at('presence', `${id}.lock`), '')
   if (isOpen) { const lock = openSync(at('presence', `${id}.lock`), 'r'); open.push(async () => { closeSync(lock) }) }
 }
+/** The database that its CLI keeps of a conversation, with this as its last step, made at `at`; `isHeld`: its writer still has it open, and the step is not in the file itself yet. */
+function lastStep(home: string, id: string, kind: number, payload: string, { at = T0, isHeld = false }: { at?: number | null; isHeld?: boolean } = {}): void {
+  const dir = join(home, '.gemini', 'antigravity-cli', 'conversations'); mkdirSync(dir, { recursive: true })
+  const db = new DatabaseSync(join(dir, `${id}.db`)); db.exec('PRAGMA journal_mode=WAL; CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, metadata BLOB, step_payload BLOB)')
+  const seconds: number[] = []; for (let left = Math.floor((at ?? 0) / 1000); left > 0; left = Math.floor(left / 128)) seconds.push(left % 128 + (left > 127 ? 128 : 0))
+  const put = db.prepare('INSERT INTO steps VALUES (?, ?, ?, ?)'); put.run(0, 14, null, Buffer.from('go')); put.run(1, kind, at === null ? null : Buffer.from([0x0a, seconds.length + 3, 0x08, ...seconds, 0x10, 0x05]), Buffer.from(payload))
+  if (isHeld) open.push(async () => { db.close() }); else db.close()
+}
 /** Node on Windows uses USERPROFILE for homedir(). Keep the reporter out of the developer's real conversations. */
 const shellHome = (home: string) => ({ PATH: process.env.PATH ?? '', SystemRoot: process.env.SystemRoot, HOME: home, USERPROFILE: home, A2A_CLI_HOME: join(home, 'cli') })
 /** The client in the shell of a session. */
@@ -82,8 +91,11 @@ it('a session is told of as it stands: at work, idle, or stopped and why', () =>
   m.session('works', { status: 'busy' }, [said(T0, 'on it'), { type: 'user', timestamp: new Date(T0 + MINUTE).toISOString() }])
   m.session('idle', {}, [said(T0, 'done'), said(T0 + 1, 'from a helper', { isSidechain: true, isApiErrorMessage: true, error: 'server_error' })])
   m.session('asks', { status: 'waiting', waitingFor: 'dialog open' }, [said(T0, 'which one?')])
-  m.session('limit', {}, [said(T0, 'on it'), said(T0 + 1, limit, { isApiErrorMessage: true, error: 'rate_limit' })])
-  m.session('error', {}, [said(T0, 'on it', { isApiErrorMessage: true, error: 'server_error' })])
+  const quotaLimits = { status: 'rejected', resetsAt: (T0 + MINUTE) / 1000 }, reached = said(T0, limit, { isApiErrorMessage: true, error: 'rate_limit', quotaLimits })
+  // The moment is that of the last word alone.
+  m.session('limit', {}, [reached, said(T0 + 1, limit, { isApiErrorMessage: true, error: 'rate_limit' })])
+  m.session('until', {}, [reached]); m.session('went on since', {}, [reached, said(T0 + 1, 'done')])
+  m.session('error', {}, [said(T0, 'on it', { isApiErrorMessage: true, error: 'server_error', quotaLimits })])
   m.session('went on', { status: 'busy' }, [said(T0, limit, { isApiErrorMessage: true, error: 'rate_limit' })])
   m.session('gone', { status: 'busy', pid: 99_999_999 }, [said(T0, 'on it')])
   m.session('its number went to another', { status: 'busy', procStart: 'Mon Jan  5 08:00:00 2026' }, [said(T0, 'on it')])
@@ -92,7 +104,8 @@ it('a session is told of as it stands: at work, idle, or stopped and why', () =>
   expect(of('idle')).toEqual({ state: 'idle', said: { text: 'done', at: T0 }, mtimeMs: T0 + 1 })
   expect(of('asks')).toMatchObject({ state: 'stopped', why: 'dialog' })
   expect(of('limit')).toMatchObject({ state: 'stopped', why: 'limit', said: { text: limit } })
-  expect(of('error')).toMatchObject({ state: 'stopped', why: 'error' })
+  expect(of('until')).toMatchObject({ state: 'stopped', why: 'limit', until: T0 + MINUTE }); for (const id of ['limit', 'error', 'went on since']) expect(of(id), id).not.toHaveProperty('until')
+  expect(of('went on since')).toMatchObject({ state: 'idle' }); expect(of('error')).toMatchObject({ state: 'stopped', why: 'error' })
   expect(of('went on')).toMatchObject({ state: 'working' })
   for (const id of ['gone', 'its number went to another']) expect(of(id), id).toMatchObject({ state: 'stopped', why: 'exited' })
 })
@@ -162,6 +175,25 @@ it('an open conversation of Antigravity\'s stands where its last step leaves it'
   expect(of('asks')).toMatchObject({ state: 'stopped', why: 'dialog' }); for (const id of ['gave up', 'has not']) expect(of(id), id).toMatchObject({ state: 'stopped', why: 'error' })
   expect(of('was stopped')).toMatchObject({ state: 'idle' }); expect(of('new')).toEqual({ state: 'idle' })
   expect(antigravitySessions(mkdtempSync(join(tmpdir(), 'a2a-bare-')))).toEqual([])
+})
+
+it('a round of Antigravity\'s that was turned away stands in the conversation\'s database alone: for want of quota and until when, or as an error once it no longer tries again', () => {
+  const { home } = machine(), ago = (minutes: number): number => Date.now() - minutes * MINUTE, back = '2026-01-09T04:33:35Z', quota = 'RESOURCE_EXHAUSTED (code 429): quota reached', away = 'UNAVAILABLE (code 503)'
+  for (const id of ['until', 'held', 'no moment', 'gave up', 'tries again', 'its time unknown', 'at work', 'stopped here', 'no database', 'unreadable']) conversation(home, id, [{ type: 'PLANNER_RESPONSE', content: 'on it' }, { type: 'USER_INPUT', content: 'go on' }])
+  conversation(home, 'answered', [{ type: 'PLANNER_RESPONSE', content: 'done' }])
+  for (const id of ['until', 'answered']) lastStep(home, id, 17, `${quota} {"quotaResetTimeStamp": "${back}"}`); lastStep(home, 'held', 17, `${quota} {"quotaResetTimeStamp": "${back}"}`, { isHeld: true })
+  lastStep(home, 'no moment', 17, quota, { at: ago(0) }); lastStep(home, 'at work', 15, quota)
+  // The log stands still while an answer is awaited: how long ago it was turned away is told by that step alone.
+  lastStep(home, 'gave up', 17, away, { at: ago(3) }); lastStep(home, 'tries again', 17, away, { at: ago(1) }); lastStep(home, 'its time unknown', 17, away, { at: null })
+  lastStep(home, 'stopped here', 17, quota); report.turnIsOver('stopped here', statSync(join(home, '.gemini', 'antigravity-cli', 'brain', 'stopped here', '.system_generated', 'logs', 'transcript_full.jsonl')).size)
+  const dir = join(home, '.gemini', 'antigravity-cli', 'conversations'); writeFileSync(join(dir, 'unreadable.db'), 'x'.repeat(5000)); truncateSync(join(dir, 'until.db'), 100 * 1024 * 1024) // those of long talks are far larger than that
+  const there = readdirSync(dir).sort()
+  const rows = antigravitySessions(home), of = (id: string): Line => { const { id: _, pid: __, harness: ___, name: ____, said: _____, mtimeMs: ______, ...rest } = rows.find(r => r.id === `antigravity:${id}`)!; return rest }
+  for (const id of ['until', 'held']) expect(of(id), id).toEqual({ state: 'stopped', why: 'limit', until: Date.parse(back) })
+  expect(of('no moment')).toEqual({ state: 'stopped', why: 'limit' }); expect(of('gave up')).toEqual({ state: 'stopped', why: 'error' }); for (const id of ['answered', 'stopped here']) expect(of(id), id).toEqual({ state: 'idle' })
+  for (const id of ['tries again', 'its time unknown', 'at work', 'no database', 'unreadable']) expect(of(id), id).toMatchObject({ state: 'working', since: expect.any(Number) })
+  // Reading left nothing behind in that folder.
+  expect(readdirSync(dir).sort()).toEqual(there)
 })
 
 it('what a session waits for stays on its row until the session takes it off', async () => {
@@ -297,15 +329,15 @@ it('a session that is not as it should be is left out and named, and the others 
 
 it('a machine that says nothing for fifteen minutes is cut off, also over a restart of the host, and comes back with its next word', async () => {
   const home = tmpHome(), n = await host(home), of = async (at: MeshNode, id = 'a'): Promise<any> => (await list(at, token(at))).sessions.find((s: { id: string }) => s.id === `claude-code:${id}`)
-  await send(n, token(n), [row('a', { state: 'stopped', why: 'dialog', waiting: [{ what: 'the order', since: T0 }], mtimeMs: T0 }), row('b', { state: 'working', since: T0 })])
+  await send(n, token(n), [row('a', { state: 'stopped', why: 'dialog', waiting: [{ what: 'the order', since: T0 }], mtimeMs: T0 }), row('b', { state: 'working', since: T0 }), row('c', { state: 'stopped', why: 'limit', until: T0 })])
   const seenAt = (await of(n)).machine.seenAt as number
   await n.dispose(); open.splice(0)
   const again = await host(home)
-  expect(await of(again)).toMatchObject({ state: 'stopped', why: 'dialog', live: true })
+  expect(await of(again)).toMatchObject({ state: 'stopped', why: 'dialog', live: true }); expect(await of(again, 'c')).toMatchObject({ state: 'stopped', why: 'limit', until: T0 })
   vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(seenAt + MACHINE_LOST_MS); expect(await of(again)).toMatchObject({ state: 'stopped' }); expect(await of(again, 'b')).toMatchObject({ state: 'working', since: T0 })
   vi.setSystemTime(seenAt + MACHINE_LOST_MS + 1)
   const lost = await of(again); expect(lost).toMatchObject({ state: 'lost', live: false, waiting: [{ what: 'the order' }], mtimeMs: T0, machine: { seenAt } }); expect(lost.why).toBeUndefined()
-  const other = await of(again, 'b'); expect(other.state).toBe('lost'); expect(other.since).toBeUndefined()
+  const other = await of(again, 'b'); expect(other.state).toBe('lost'); expect(other.since).toBeUndefined(); expect(await of(again, 'c')).not.toHaveProperty('until')
   await send(again, token(again), [row('a')]); expect(await of(again)).toMatchObject({ state: 'idle', live: true })
   vi.setSystemTime(seenAt + MACHINE_LOST_MS + 2 + MACHINE_FORGOTTEN_MS); expect(await of(again)).toBeUndefined()
 })

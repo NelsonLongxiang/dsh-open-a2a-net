@@ -73,10 +73,10 @@ export function claudeCodeLog(home, sessionId) {
 /** What a session itself says in a row of its log: not what one of its helpers does. */
 const wordsOf = row => (row?.type === 'assistant' && row.isSidechain !== true && Array.isArray(row.message?.content) ? row.message.content : []).flatMap(part => part?.type === 'text' ? [part.text] : []).join('\n').trim()
 
-/** What a row of a log tells: when it was written, what the session says in it, and how the session stands after it. */
+/** What a row of a log tells: when it was written, what the session says in it, how the session stands after it, and until when, where a limit was reached. */
 const claudeCodeTells = row => ({
   at: Date.parse(row.timestamp), text: wordsOf(row),
-  ...(row.type === 'assistant' && row.isSidechain !== true ? { stands: row.isApiErrorMessage === true ? String(row.error) : 'said' } : {}),
+  ...(row.type === 'assistant' && row.isSidechain !== true ? { stands: row.isApiErrorMessage === true ? String(row.error) : 'said', until: Math.trunc(Number(row.quotaLimits?.resetsAt) * 1000) } : {}),
 })
 
 /** Where a session first said something from a place in its log on: the number a page of events has for those words. */
@@ -112,10 +112,10 @@ function endOfLog(path, tells) {
   const found = {}
   for (const { rows } of lastRows(path)) {
     for (const row of rows) {
-      const { at, text, stands, begins } = tells(row)
+      const { at, text, stands, until, begins } = tells(row)
       if (at > 0) found.at ??= at
       if (begins) found.began ??= at
-      found.stands ??= stands
+      if (found.stands === undefined && stands !== undefined) Object.assign(found, { stands, ...(until > 0 ? { until } : {}) })
       if (text !== '' && at > 0) found.said ??= { text: cut(text, SAID_MAX), at }
     }
     if (found.said !== undefined) break
@@ -127,11 +127,12 @@ function endOfLog(path, tells) {
 const endOf = (path, tells) => { try { return { path, ...endOfLog(path, tells) } } catch { return {} } }
 
 /** Where a session stands, in the words of the owner's list. */
-function stateOf(file, runs, stands = 'said') {
+function stateOf(file, runs, { stands = 'said', until }) {
   if (!runs) return { state: 'stopped', why: 'exited' }
   if (file.status === 'waiting') return { state: 'stopped', why: 'dialog' }
   if (file.status === 'busy') return { state: 'working', since: file.statusUpdatedAt }
-  if (stands !== 'said') return { state: 'stopped', why: stands === 'rate_limit' ? 'limit' : 'error' }
+  if (stands === 'rate_limit') return { state: 'stopped', why: 'limit', ...(until === undefined ? {} : { until }) }
+  if (stands !== 'said') return { state: 'stopped', why: 'error' }
   return { state: 'idle' }
 }
 
@@ -179,7 +180,7 @@ export function claudeCodeSessions(home, skip = []) {
     return rowOf(home, 'claude-code', file.sessionId, {
       // Once its list of sessions was opened Claude Code has moved this one into the background: whatever the window shows from then on is another.
       pid: file.parkedJobId === undefined ? file.pid : undefined, works: () => file.cwd,
-      name: String(file.name ?? basename(String(file.cwd ?? file.sessionId))), state: stateOf(file, runs(file), log.stands), log, tells: claudeCodeTells, at: file.statusUpdatedAt,
+      name: String(file.name ?? basename(String(file.cwd ?? file.sessionId))), state: stateOf(file, runs(file), log), log, tells: claudeCodeTells, at: file.statusUpdatedAt,
     })
   })
 }
@@ -240,6 +241,23 @@ function readTail(path, maxBytes) {
   } finally { closeSync(file) }
 }
 
+/**
+ * What is read of one of Antigravity's databases, which leaves its folder as it was; undefined when it cannot be read. While its writer has it open (`-wal` and
+ * `-shm` are there) it is opened as it is, so that fresh rows are seen, otherwise with immutable=1, so that SQLite never makes either of them.
+ */
+function ofDatabase(root, path, read, maxBytes = undefined) {
+  if (regularFile(root, path, maxBytes) === undefined) return undefined
+  const beside = ['-wal', '-shm', '-journal'].filter(s => lstatSync(path + s, { throwIfNoEntry: false }) !== undefined)
+  if (!beside.every(s => regularFile(root, path + s, maxBytes) !== undefined)) return undefined
+  let db
+  try {
+    const sqlite = process.getBuiltinModule('node:sqlite'), live = beside.includes('-wal') && beside.includes('-shm')
+    db = new sqlite.DatabaseSync(live ? path : `${pathToFileURL(path).href}?immutable=1`, { readOnly: true })
+    db.exec('PRAGMA trusted_schema=OFF; PRAGMA query_only=ON')
+    return read(db)
+  } catch { return undefined /* corrupt or locked: it tells nothing */ } finally { try { db?.close() } catch { /* ignore */ } }
+}
+
 /** Read-only workspace and fallback title index for Windows Antigravity sessions (`conversation_summaries.db` + `history.jsonl`). */
 function antigravityMeta(home) {
   const root = antigravity(home), meta = new Map()
@@ -248,37 +266,17 @@ function antigravityMeta(home) {
     const cur = meta.get(id) ?? {}
     meta.set(id, { ...cur, ...patch })
   }
-  const dbPath = join(root, 'conversation_summaries.db')
-  if (regularFile(root, dbPath, DB_MAX_BYTES) !== undefined) {
-    const walStat = lstatSync(dbPath + '-wal', { throwIfNoEntry: false })
-    const shmStat = lstatSync(dbPath + '-shm', { throwIfNoEntry: false })
-    const jrnStat = lstatSync(dbPath + '-journal', { throwIfNoEntry: false })
-    const sidecarsOk = [
-      [walStat, '-wal'],
-      [shmStat, '-shm'],
-      [jrnStat, '-journal'],
-    ].every(([st, s]) => st === undefined || regularFile(root, dbPath + s, DB_MAX_BYTES) !== undefined)
-    if (sidecarsOk) {
-      let db
-      try {
-        const sqlite = process.getBuiltinModule('node:sqlite')
-        // Open normally when both -wal and -shm already exist (live agy writer) so fresh WAL rows are visible without creating files;
-        // otherwise open with immutable=1 so SQLite never creates/leaves behind -wal or -shm in the agy directory.
-        const dbTarget = walStat !== undefined && shmStat !== undefined ? dbPath : `${pathToFileURL(dbPath).href}?immutable=1`
-        db = new sqlite.DatabaseSync(dbTarget, { readOnly: true })
-        db.exec('PRAGMA trusted_schema=OFF; PRAGMA query_only=ON')
-        for (const row of db.prepare('SELECT conversation_id, title, workspace_uris FROM conversation_summaries').all()) {
-          const title = typeof row.title === 'string' ? row.title.replace(/\s+/g, ' ').trim() : ''
-          let workspace
-          if (typeof row.workspace_uris === 'string') {
-            const uris = json(row.workspace_uris)
-            if (Array.isArray(uris)) workspace = uris.map(localFileUri).find(Boolean)
-          }
-          set(row.conversation_id, { ...(title ? { title } : {}), ...(workspace ? { workspace } : {}) })
-        }
-      } catch { /* corrupt or locked sqlite db fails soft */ } finally { try { db?.close() } catch { /* ignore */ } }
+  ofDatabase(root, join(root, 'conversation_summaries.db'), db => {
+    for (const row of db.prepare('SELECT conversation_id, title, workspace_uris FROM conversation_summaries').all()) {
+      const title = typeof row.title === 'string' ? row.title.replace(/\s+/g, ' ').trim() : ''
+      let workspace
+      if (typeof row.workspace_uris === 'string') {
+        const uris = json(row.workspace_uris)
+        if (Array.isArray(uris)) workspace = uris.map(localFileUri).find(Boolean)
+      }
+      set(row.conversation_id, { ...(title ? { title } : {}), ...(workspace ? { workspace } : {}) })
     }
-  }
+  }, DB_MAX_BYTES)
   const histPath = join(root, 'history.jsonl')
   if (regularFile(root, histPath) !== undefined) {
     try {
@@ -446,6 +444,21 @@ export function antigravityAsks(path) {
   const isText = text => typeof text === 'string' && text.trim() !== '', known = questions.length > 0 && questions.every(({ question, options }) => isText(question) && Array.isArray(options) && options.length > 0 && options.every(isText))
   return { key: `${String(step)}-${String(since)}`, since, ...(known ? { questions } : {}) }
 }
+/**
+ * How the round of a conversation was turned away: its log has no row of that, only the conversation's own database, as its last step (of the kind 17). When, whether that
+ * was for want of quota (`limit`), and until when, as its provider said it. Undefined after any other step. The metadata of a step begins with its moment, as protobuf
+ * writes one: 0a <length> 08 <the seconds, seven bits a byte, the lowest first>.
+ */
+function antigravityRefused(home, id) {
+  const root = antigravity(home)
+  const last = ofDatabase(root, join(root, 'conversations', `${id}.db`), db => db.prepare('SELECT metadata, step_payload FROM steps WHERE step_type = 17 AND idx = (SELECT max(idx) FROM steps)').get())
+  const made = last?.metadata
+  if (made?.[0] !== 0x0a || made[2] !== 0x08) return undefined
+  let seconds = 0, n = 3
+  do seconds += (made[n] & 127) * 128 ** (n - 3); while (made[n++] > 127)
+  const told = Buffer.from(last.step_payload ?? '').toString('latin1'), until = Date.parse(/"quotaResetTimeStamp": *"([^"]{1,40})"/.exec(told)?.[1])
+  return { at: seconds * 1000, limit: told.includes('RESOURCE_EXHAUSTED'), ...(until > 0 ? { until } : {}) }
+}
 /** It tries again by itself after an error, mostly within seconds: an error that is still the last word after this long is the end. */
 const TRIES_AGAIN_MS = 2 * 60_000
 /** It ends with an error of its own when one of the files is held by nobody, and tells the rest. Where there is no `lsof` nobody can tell which are open. */
@@ -486,8 +499,9 @@ function buildAntigravityRows(home, held, skip, isWin, only) {
     const meta = isWin ? (metaMap.get(id) ?? {}) : undefined
     const log = endOf(antigravityLog(home, id), antigravityTells), over = overAt.has(id) && log.path !== undefined && statSync(log.path).size === overAt.get(id)
     const asks = over || log.path === undefined ? undefined : antigravityAsks(log.path)
-    const stands = over ? 'idle' : asks !== undefined ? 'dialog' : log.stands === 'error' && Date.now() - log.at < TRIES_AGAIN_MS ? 'working' : log.stands ?? 'idle'
-    const state = stands === 'dialog' || stands === 'error' ? { state: 'stopped', why: stands } : { state: stands, ...(stands === 'working' ? { since: log.began } : {}) }
+    const refused = !over && asks === undefined && log.stands === 'working' ? antigravityRefused(home, id) : undefined, brokeAt = refused?.at ?? (log.stands === 'error' ? log.at : undefined)
+    const stands = over ? 'idle' : asks !== undefined ? 'dialog' : refused?.limit === true ? 'limit' : brokeAt === undefined ? log.stands ?? 'idle' : Date.now() - brokeAt < TRIES_AGAIN_MS ? 'working' : 'error'
+    const state = stands === 'working' ? { state: stands, since: log.began } : stands === 'idle' ? { state: stands } : { state: 'stopped', why: stands, ...(refused?.until === undefined ? {} : { until: refused.until }) }
     return { ...rowOf(home, 'antigravity', id, { pid: Number(by), works: isWin ? () => meta.workspace : () => cwdOf(by), name: antigravityName(home, id, by, meta), state, log, tells: antigravityTells }), ...(asks === undefined ? {} : { asks: () => asks }) }
   })
 }
