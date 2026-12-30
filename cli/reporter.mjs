@@ -1,7 +1,7 @@
 /**
  * What `a2a-net user report` tells the home host of the sessions this machine's other harnesses run, for the owner's list there. With
  * `--interval` it goes on, and does what the owner asks of those sessions from the host: it reads a page of one, (`--say`) types the
- * owner's words into its window and hands their answer to a question Claude Code asks there (`asked.mjs`), (`--send-to`) types them into Claude Code's window or hands them to the native client on Windows or macOS, and to Codex
+ * owner's words into its window and hands over their answer to what Claude Code (`asked.mjs`) or Antigravity (`asked-agy.mjs`) asks there, (`--send-to`) types them into Claude Code's window or hands them to the native client on Windows or macOS, and to Codex
  * their answer to what it asks (`asked-codex.mjs`), (`--files`) gives a file of a session (`files.mjs`), or (`--open`) opens and controls held ACP
  * sessions inside allowed folders. This program asks the host each time; the machine opens no port.
  */
@@ -16,6 +16,7 @@ import { eventsPageOf, queuedOn, waitsOf } from '../lib/session-events-page.js'
 import { IMAGE_PIECE_BYTES } from '../lib/session-images.js'
 import { PICTURE_SWEEP_MS, sweepPictures } from '../lib/session-pictures.js'
 import { asking } from './asked.mjs'
+import { agyAsks, answerAntigravity, askedOf } from './asked-agy.mjs'
 import { answerCodex } from './asked-codex.mjs'
 import { filesHere } from './files.mjs'
 import { goalAsked, standingGoals } from './goals.mjs'
@@ -84,6 +85,7 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
   const speaking = says || openOn || sendTo.length > 0
   const letIn = speaking || hasHeldFile ? browserGate(folder, log, openOn, sendTo, says, shows) : undefined
   let routes = new Map(), works = new Map(), goalCapable = new Set(), triggerChanged
+  const agy = agyAsks(files)
   /** Nothing is typed into a console of Windows any more as soon as somebody has put this file here. */
   const typing = () => !existsSync(join(folder, 'no-typing'))
   /** How many of them go into a console window. */
@@ -231,12 +233,15 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
       return { say: true, ways: HARNESSES[harness].ways, rename: true, ...(process.platform !== 'win32' && (harness === 'claude-code' || harness === 'antigravity') ? { goals: true } : {}) }
     }
     works = new Map(rows.map(row => [row.id, once(row.works)]))
+    agy.told(rows)
     const sessions = [...heldRowsWithMem, ...rows.map(({ pid, ...row }) => {
       const mem = row.why === 'exited' ? undefined : measuredMemory(pid)
       const withMem = mem === undefined ? row : { ...row, memory: mem }
       if (withMem.say === true) return withMem
-      const asked = questions?.of(withMem.id) ?? []
-      const built = { ...withMem, ...(asked.length > 0 ? { waiting: [...asked, ...(withMem.waiting ?? [])].slice(0, 16) } : {}), ...(sendTo.includes(withMem.harness) ? { mute: withMem.why === 'dialog' || withMem.why === 'exited' ? withMem.why : withMem.harness === 'claude-code' ? 'window' : 'off' } : voice({ ...withMem, pid })) }
+      const heard = sendTo.includes(withMem.harness) ? { mute: withMem.why === 'dialog' || withMem.why === 'exited' ? withMem.why : withMem.harness === 'claude-code' ? 'window' : 'off' } : voice({ ...withMem, pid })
+      // Antigravity's windows are answered with keys: only where words can be typed as well.
+      const asked = [...(questions?.of(withMem.id) ?? []), ...askedOf(withMem.asks?.(), heard.mute === 'dialog')]
+      const built = { ...withMem, ...(asked.length > 0 ? { waiting: [...asked, ...(withMem.waiting ?? [])].slice(0, 16) } : {}), ...heard }
       const withGoal = built.harness === 'claude-code' || built.harness === 'antigravity' ? goalOn(built, built.goals === true) : built
       // Recalling or clearing held/expired messages never types into any window, so keep `recall` open even under `no-typing` or without `--say`.
       return withGoal.ways?.recall !== true && (say?.heldQueued(withGoal.id).length ?? 0) > 0
@@ -477,8 +482,9 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
         const read = info.place !== undefined || say?.placeOf(id, said) !== undefined || say?.wasReadAfter(id, info.logFrom) === true
         return { ok: true, recalled: false, why: read ? 'read' : 'gone' }
       }
-      // What Codex asks stands in its log: a question that has come or gone is told at once.
+      // What Codex and Antigravity ask stands in their logs: a question that has come or gone is told at once.
       if (sources.includes('codex')) setInterval(() => { if (resolvedReaders.get('codex')?.news()) changed() }, 1_000)
+      if (sources.includes('antigravity')) setInterval(() => { if (agy.news()) changed() }, 1_000)
       if (speaking || hasHeldFile) {
         const [{ AcpSessions }, harnessMod] = await Promise.all([openOn ? import('../lib/acp-sessions.js') : {}, import('../lib/harness-sessions.js')])
         heldRowFn = harnessMod.heldRow
@@ -497,7 +503,8 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
           validateFolder: f => insideAnyRoot(f, openRoots, { homeDir: files }),
         })
         doer = new harnessMod.SessionsDoer(acp, acpLog, (id, key, answers) => id.startsWith('codex:')
-          ? (!typing() ? Promise.resolve({ ok: false, code: 'window', why: 'off' }) : answerCodex(resolvedReaders.get('codex')?.asks(id.slice('codex:'.length)), routes.get(id), key, answers)) : questions?.answer(id, key, answers) ?? Promise.resolve({ ok: false, code: 'gone' }), endTurn, renameSession, recallSession)
+          ? (!typing() ? Promise.resolve({ ok: false, code: 'window', why: 'off' }) : answerCodex(resolvedReaders.get('codex')?.asks(id.slice('codex:'.length)), routes.get(id), key, answers))
+          : id.startsWith('antigravity:') && told.has(id) ? answerAntigravity(say, id, key, answers) : questions?.answer(id, key, answers) ?? Promise.resolve({ ok: false, code: 'gone' }), endTurn, renameSession, recallSession)
       }
       if (says || openOn || sendTo.length > 0 || process.platform === 'win32') {
         // What it has begun ends with it: the sessions it opened, the resident helper, and a question to the Terminal that still stands open.

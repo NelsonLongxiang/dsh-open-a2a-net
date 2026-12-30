@@ -53,10 +53,24 @@ export interface Desk {
   done?: boolean
   /** The program that types ends with an error, before it has typed or after it, and quotes what it was given. */
   breaks: false | 'before' | 'after'
+  /** What Antigravity's CLI asks there. */
+  asks?: Asks | null
+}
+/** Questions that stand open together, and how far somebody has come with them. */
+export interface Asks {
+  questions: ReadonlyArray<{ question: string; options: readonly string[]; is_multi_select?: boolean }>
+  /** The one that is shown, the row pointed at and the ticked ones of each, what each has got, and the box for own words, when it is open. */
+  at: number; on: number[]; ticks: number[][]; given: Array<string | null>; box: string | null
+  /** The width of the window, and how many rows of a list it has room for. */
+  columns: number; fits: number
+  /** For so many ms the window goes on showing what it showed before a key. */
+  lag: number; before?: string; until?: number
 }
 const RULE = '─'.repeat(100), BETWEEN = '─'.repeat(60)
 /** The session in a console of Windows, and when its process began, as Claude Code writes that down there. */
 export const CONSOLE = '019b67d2-1071-70a6-b254-0123456789ab', BEGAN = '134114000000000000'
+/** What stands in Antigravity's log before the answers to its questions. */
+const ANSWERED = 'Created At: 2026-01-01T00:00:00Z\nCompleted At: 2026-01-01T00:00:02Z\nDuration: 2s\n'
 /** What Antigravity's CLI writes behind the last line of what waits. */
 const SENDS = ' (alt+m to send immediately)'
 /** And below it, once it is on its way. */
@@ -67,6 +81,34 @@ export const SCREENS = {
   'claude-code': (box = '', { above = '◐ medium · /effort', foot = '  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents' } = {}): string => `❯ earlier\n\n⏺ an answer\n\n${' '.repeat(20)}${above}\n${RULE}\n❯\u00a0${box}\n${RULE}\n${foot}\n\n\n`,
   antigravity: (box = '', { foot = '? for shortcuts                 Gemini Neon · high', beside = '', waits = [] as readonly string[] } = {}): string => `${BETWEEN}\n> earlier\n\n  an answer\n\n${waits.map((line, n) => `▸ ${line}${n === waits.length - 1 ? SENDS : ''}\n`).join('')}${RULE}\n> ${box}\n${RULE}\n${beside === '' ? '' : `${beside}\n${RULE}\n`}${foot}\n\n`,
 }
+
+/** How Antigravity's CLI (1.6.6) shows what it asks, and what the keys do there: as text, for the programs below carry it too. */
+const DIALOG = `
+function drawn({ questions, at, on, ticks, given, box, columns, fits }) {
+  const { question, options, is_multi_select: many } = questions[at], all = questions.length, end = all > 1 && at === all - 1 ? 'Submit All' : many ? 'Submit' : 'Select'
+  const folds = text => text.split('\\n').flatMap(line => line.match(new RegExp('.{1,' + columns + '}', 'gu')) ?? ['']), total = options.length + 1, from = Math.max(0, Math.min(on[at] - fits + 1, total - fits)), to = Math.min(total, from + fits)
+  const rows = [...options, 'Write-in...'].map((text, n) => (n === on[at] ? '> ' : '  ') + (n + 1) + '. ' + (many && n < options.length ? (ticks[at].includes(n) ? '[x] ' : '[ ] ') : given[at] === text ? '✓ ' : '') + text).slice(from, to).flatMap(folds)
+  const foot = box !== null ? '  enter ' + (end === 'Select' ? 'Submit' : end) + ' · esc Back' : '  ↑/↓ Navigate · ' + (at > 0 ? '← Back · ' : '') + (at < all - 1 ? '→ Next · ' : '') + (many ? 'space Toggle · ' : '') + 'enter ' + (on[at] === options.length ? 'Write-in' : end) + ' · esc Skip'
+  return ['> earlier', '', ...questions.map(one => '? ' + one.question), '', 'Question', '─'.repeat(columns), '', ...folds('Question ' + (at + 1) + '/' + all + ': ' + question), '', ...(from > 0 ? ['  ↑ ' + from + ' more'] : []), ...rows, ...(to < total ? ['  ↓ ' + (total - to) + ' more'] : []),
+    '', ...(box !== null ? ['  Your answer:', ...folds('  ' + box), ''] : []), foot.slice(0, columns), 'esc to cancel        Gemini Neon · high · ⚑ 1 needs you · alt+[ agents', '', ''].join('\\n')
+}
+/** @returns whether all of them have their answer now. */
+function pressed(asks, keys) {
+  for (const [key, paste] of keys.matchAll(/\\x1b\\[200~([^]*?)\\x1b\\[201~|\\x1b\\[[AB]|\\x1b\\[27u|[^]/gu)) {
+    const { at, on, ticks } = asks, { options, is_multi_select: many } = asks.questions[at], row = on[at]
+    if (key === '\\r' && (asks.box !== null || row < options.length)) {
+      asks.given[at] = [...(many ? options.filter((_, n) => ticks[at].includes(n)) : asks.box === null ? [options[row]] : []), ...(asks.box ? [asks.box] : [])].join(', ')
+      asks.box = null; if (++asks.at === asks.questions.length) return true
+    } else if (key === '\\r') asks.box = ''
+    else if (key === '\\x1b[27u') { if (asks.box === null) throw new Error('all of them were given up'); asks.box = null }
+    else if (asks.box !== null) asks.box += paste ?? (key.startsWith('\\x1b') ? '' : key)
+    else if (key === '\\x1b[A') on[at] = Math.max(0, row - 1)
+    else if (key === '\\x1b[B') on[at] = Math.min(options.length, row + 1)
+    else if (key === ' ' && many && row < options.length) ticks[at] = ticks[at].includes(row) ? ticks[at].filter(n => n !== row) : [...ticks[at], row]
+  }
+  return false
+}`
+const { drawn, pressed } = new Function(`${DIALOG}\nreturn { drawn, pressed }`)() as { drawn(asks: Asks): string; pressed(asks: Asks, keys: string): boolean }
 
 const PROGRAMS: Record<string, string> = {
   ps: `
@@ -134,9 +176,17 @@ const { appendFileSync, mkdirSync, readFileSync, renameSync, writeFileSync } = r
 const folder = ${JSON.stringify(folder)}, bin = join(folder, 'bin'), args = process.argv.slice(2), d = JSON.parse(readFileSync(join(folder, 'desk.json'), 'utf8'))
 const put = (file, row) => { appendFileSync(join(folder, file), JSON.stringify(row) + '\\n') }
 const write = (path, what) => { writeFileSync(path + '.' + process.pid, JSON.stringify(what)); renameSync(path + '.' + process.pid, path) }
+if (d.asks && Date.now() < d.asks.until) d.screen = d.asks.before
+${DIALOG}
 function typed(text, tty) {
   put('typed.jsonl', { text, tty })
   if (tty !== d.tty) return
+  if (d.asks) {
+    const before = d.screen, { asks } = d
+    if (pressed(asks, text)) { appendFileSync(d.log, JSON.stringify({ type: 'GENERIC', status: 'DONE', step_index: 90, created_at: new Date().toISOString(), content: ${JSON.stringify(ANSWERED)} + asks.given.map((one, n) => 'A' + (n + 1) + ': ' + one).join('\\n') }) + '\\n'); Object.assign(d, { asks: null, screen: d.idle }) }
+    else Object.assign(d, { asks: { ...asks, before, until: Date.now() + asks.lag }, screen: drawn(asks) })
+    write(join(folder, 'desk.json'), d); return
+  }
   const enter = text.endsWith('\\r'), words = text.replace(/\\u001b\\[20[01]~|[\\u0013\\r]/g, ''), claude = d.harness === 'claude-code'
   const log = row => { appendFileSync(d.log, JSON.stringify({ timestamp: new Date().toISOString(), created_at: new Date().toISOString(), ...row }) + '\\n') }
   const shows = screen => { d.screen = screen; write(join(folder, 'desk.json'), d) }, stand = status => { if (claude) write(d.file, { ...JSON.parse(readFileSync(d.file, 'utf8')), status, statusUpdatedAt: Date.now() }) }
@@ -197,7 +247,8 @@ export function deskWith(first: Partial<Desk> = {}) {
     if (harness === 'claude-code') write(file, { pid: process.pid, sessionId: own, name: 'one', cwd: '/work', status: 'idle', statusUpdatedAt: 1, ...(first.by === 'console' ? { kind: 'interactive', entrypoint: 'cli', procStart: BEGAN } : {}), ...more })
     else writeFileSync(agy('presence', 'one.lock'), '')
   }
-  let desk: Desk & { log: string; file: string; pbtxt: string } = { by: 'Terminal', harness, tty: 'ttys901', pid: process.pid, front: process.pid, screen: SCREENS[harness](), allowed: true, press: '', takes: 'works', stops: 'command', breaks: false, ...first, log, file, pbtxt: agy('annotations', `${own}.pbtxt`) }
+  let steps = 10
+  let desk: Desk & { log: string; file: string; pbtxt: string; idle?: string } = { by: 'Terminal', harness, tty: 'ttys901', pid: process.pid, front: process.pid, screen: SCREENS[harness](), allowed: true, press: '', takes: 'works', stops: 'command', breaks: false, ...first, log, file, pbtxt: agy('annotations', `${own}.pbtxt`) }
   const set = (more: Partial<Desk>): void => { desk = { ...desk, ...more }; write(join(folder, 'desk.json'), desk) }
   writeFileSync(log, ''); session(); set({})
   return {
@@ -207,6 +258,18 @@ export function deskWith(first: Partial<Desk> = {}) {
     questions: () => rows('questions.jsonl'),
     /** The programs that looked after its console, one row for each that was started. */
     helpers: () => rows('helpers.jsonl').map(row => row.pid as number),
+    /** Antigravity's CLI asks this now; `beside`, what else it calls in the same step. @returns the key of what stands in its log. */
+    asks: (questions: Asks['questions'], { beside = [], ...more }: Partial<Asks> & { beside?: readonly string[] } = {}): string => {
+      const asks: Asks = { questions, at: 0, on: questions.map(() => 0), ticks: questions.map(() => []), given: questions.map(() => null), box: null, columns: 100, fits: 99, lag: 0, ...more }, step = steps++, at = new Date(Math.trunc(Date.now() / 1000) * 1000)
+      appendFileSync(log, `${JSON.stringify({ type: 'PLANNER_RESPONSE', status: 'DONE', step_index: step, created_at: at.toISOString().replace('.000', ''), tool_calls: [...beside.map(name => ({ name, args: {} })), { name: 'ask_question', args: { questions } }] })}\n`)
+      set({ asks, screen: drawn(asks), idle: SCREENS.antigravity() } as Partial<Desk>)
+      return `${String(step)}-${String(at.getTime())}`
+    },
+    /** Somebody presses these keys at the window. */
+    hand: (keys: string): void => {
+      const now = JSON.parse(readFileSync(join(folder, 'desk.json'), 'utf8')) as Desk, asks = now.asks!
+      if (pressed(asks, keys)) { appendFileSync(log, `${JSON.stringify({ type: 'GENERIC', status: 'DONE', step_index: 90, content: ANSWERED + asks.given.map((one, n) => `A${String(n + 1)}: ${one!}`).join('\n') })}\n`); set({ asks: null, screen: SCREENS.antigravity() }) } else set({ asks, screen: drawn(asks) })
+    },
     path: `${bin}:${process.env.PATH ?? ''}`,
   }
 }

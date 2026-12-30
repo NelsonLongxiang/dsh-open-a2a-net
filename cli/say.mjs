@@ -7,6 +7,7 @@
  *   there. Anywhere else words could run as commands.
  * - They go in as text, with one Enter at the end. What begins as a command does is not typed, and what stands half typed in the window
  *   is neither lost nor sent along.
+ * - What Antigravity's CLI asks is answered with the few keys that choose there, and only while its window shows just that question.
  * - Each saying is noted in `said.jsonl`, before the first key and once it is known what came of it: when, who spoke, from which browser, into which
  *   window, how many characters.
  * - A turn is ended with Escape, once, and only where the session's own records and its window both show that it is in one. At rest the key would do
@@ -78,7 +79,7 @@ const ESCAPE = '\u001b[27u'
 const SENDS = '\u001bm', SENDS_NAMED = /\(alt\+m to send immediately\)$/, ON_ITS_WAY = /^  ⎿  Sending to agent/
 
 // ── What a window shows ──
-// The next two run within `osascript` too, by their text: nothing from outside of them is there.
+// The next two, and `pressIn` below, run within `osascript` too, by their text: nothing from outside of them is there.
 
 /**
  * The input box at the end of what a window shows: what stands in it, whether Claude Code has put something aside, and what Antigravity's CLI lists over it as
@@ -163,6 +164,54 @@ export function typeIn(boxOf, window, harness, words, aside) {
 }
 
 /**
+ * Answers one question of Antigravity's CLI in its window, by one line of keys with Enter at its end. The window has to show this question and no other, in the words of its log and
+ * with nothing given there yet; else nothing is pressed. The last row of the list opens a box for own words: that is a line, and what goes into the box is the next.
+ * @param asked - `questions`, all that are asked together; `at`, which of them this is; `box`, whether the box for own words is to stand open; `first`, whether nothing was pressed yet;
+ *   `places`, the options that are chosen; `own`, whether own words follow, or none at all; `keys`, what goes into the box.
+ * @returns `typed`; `wait`, when the window does not show it yet; or why nothing is pressed: `view` it shows something else, `draft` somebody has begun to answer there, `closed`.
+ */
+export function pressIn(window, { questions, at, box, first, places = [], own = false, keys = '' }) {
+  // How a window breaks its lines says nothing, nor do marks without a width of their own.
+  const bare = text => text.replace(/[\s\u200b-\u200d\ufe0f]+/g, ''), not = first ? 'view' : 'wait'
+  const lines = window.screen().replace(/\x1b\[[0-9;:?]*[ -/]*[@-~]/g, '').split('\n').filter(line => line.trim() !== ''), head = lines.map(line => /^Question \d+\/\d+:/.test(line)).lastIndexOf(true)
+  // The keys it takes stand in its last line, which a narrow window cuts short; one more line is all that stands below.
+  const last = (lines[lines.length - 2] ?? '').trim(), opened = /^enter Submit(?: All)? \u00b7 esc Back$/.test(last)
+  let rest = head < 0 || !(opened || /^\u2191\/\u2193 Navigate \u00b7/.test(last)) ? '' : bare(lines.slice(head, -2).join(''))
+  const take = text => { const is = rest.startsWith(text); if (is) rest = rest.slice(text.length); return is }
+  const some = pattern => { const [all, count] = pattern.exec(rest) ?? ['', 0]; rest = rest.slice(all.length); return Number(count) }
+  const shown = some(/^Question(\d+)\//) - 1, asked = questions[shown]
+  if (asked === undefined || !take(`${String(questions.length)}:${bare(asked.question)}`)) return not
+  const { options, many } = asked, above = some(/^\u2191(\d+)more/), on = [], ticks = []
+  let row = above, begun = shown > 0 || opened
+  for (; row <= options.length; row++) {
+    const its = `${String(row + 1)}.`, points = take(`>${its}`)
+    if (!points && !take(its)) break
+    if (many && row < options.length) { const ticked = take('[x]'); if (!ticked && !take('[]')) return not; ticks[row] = ticked }
+    const text = row < options.length ? bare(options[row]) : 'Write-in...'
+    // With the mark somebody has chosen this one and gone back.
+    if (!take(text)) { if (!take(`\u2713${text}`)) return not; begun = true }
+    if (points) on.push(row)
+  }
+  if (some(/^\u2193(\d+)more/) !== options.length + 1 - row) return not
+  if (opened ? !take('Youranswer:') : rest !== '' || on.length !== 1) return not
+  if (first && begun) return 'draft'
+  if (shown !== at || opened !== box) return 'wait'
+  // Somebody has written into the box that was opened for the answer.
+  if (rest !== '') return 'draft'
+  let line = keys, [from] = on
+  if (!opened) {
+    const go = to => { line += (to > from ? '\x1b[B' : '\x1b[A').repeat(Math.abs(to - from)); from = to }
+    // What is ticked in a row out of sight nobody can tell.
+    if (many && (above > 0 || row <= options.length)) return 'view'
+    ticks.forEach((ticked, place) => { if (ticked !== places.includes(place)) { go(place); line += ' ' } })
+    if (own) go(options.length); else if (!many) go(places[0]); else if (from === options.length) go(from - 1)
+  }
+  if (!window.isIts()) return 'closed'
+  window.type(line)
+  return 'typed'
+}
+
+/**
  * What a window shows of the turn its session is in: `works`; `helpers`, when only what it began beside the talk still runs and there is no turn to end; `rest`;
  * undefined where nothing of it is seen. The line under the box says it, and where a narrow window has cut that short the last line above it that turns.
  */
@@ -194,7 +243,7 @@ export function shownBy(pid, all) {
 
 /** The Mac's Terminal, by its own scripting. */
 const TERMINAL = `
-function run([what, tty, pid, harness, words, aside]) {
+function run([what, tty, pid, asked, words, aside]) {
   const app = Application('Terminal'), me = Application.currentApplication(); me.includeStandardAdditions = true
   for (const w of app.windows()) {
     let tabs; try { tabs = w.tabs() } catch (error) { continue }
@@ -204,7 +253,8 @@ function run([what, tty, pid, harness, words, aside]) {
       if (what === 'screen') return screen()
       if (what === 'enter') { app.doScript('', { in: tab }); return 'typed' }
       const isIts = () => (${String(inFront)})(me.doShellScript('/bin/ps -o pgid=,tpgid=,tty= -p ' + pid + ' || :'), tty)
-      return (${String(typeIn)})(${String(boxOf)}, { screen, isIts, type: text => app.doScript(text, { in: tab }) }, harness, words, aside)
+      const window = { screen, isIts, type: text => app.doScript(text, { in: tab }) }
+      return what === 'press' ? (${String(pressIn)})(window, JSON.parse(asked)) : (${String(typeIn)})(${String(boxOf)}, window, asked, words, aside)
     }
   }
   return 'closed'
@@ -245,7 +295,7 @@ export function terminalAsker(log, signal) {
 function terminalWindow({ tty, pid }) {
   return {
     name: `Terminal ${tty}`, screen: () => terminal('screen', tty, pid), enter: () => terminal('enter', tty, pid),
-    type: (harness, words, aside) => terminal('type', tty, pid, harness, words, aside).then(out => out.trim()),
+    type: (harness, words, aside) => terminal('type', tty, pid, harness, words, aside).then(out => out.trim()), press: asked => terminal('press', tty, pid, JSON.stringify(asked)).then(out => out.trim()),
   }
 }
 /** A pane of tmux. Which program and which socket it is stands in what the server has open. */
@@ -259,9 +309,10 @@ function tmuxWindow({ tty, pid }, server) {
   if (pane === undefined) return undefined
   const write = text => { mux(['load-buffer', '-b', 'a2a-net', '-'], text); mux(['paste-buffer', '-r', '-d', '-b', 'a2a-net', '-t', pane]) }
   const screen = () => mux(['capture-pane', '-p', '-e', '-t', pane]), isIts = () => inFront(spawnSync('ps', ['-o', 'pgid=,tpgid=,tty=', '-p', String(pid)], { encoding: 'utf8', env: ENV }).stdout, tty)
+  const window = { screen, isIts, type: text => { write(`${text}\r`) } }
   return {
     name: `tmux ${tty}`, screen: async () => screen(), enter: async () => { write('\r') },
-    type: async (harness, words, aside) => typeIn(boxOf, { screen, isIts, type: text => { write(`${text}\r`) } }, harness, words, aside),
+    type: async (harness, words, aside) => typeIn(boxOf, window, harness, words, aside), press: async asked => pressIn(window, asked),
   }
 }
 
@@ -489,14 +540,14 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
     return { files }
   }
 
-  /** The window of a session, to type into it: how the session stands, and how to look at both again. Or `why` nothing can be typed there. A console is opened by `open`. */
-  const windowOf = async (session, open) => {
+  /** The window of a session, to type into it: how the session stands, and how to look at both again. Or `why` nothing can be typed there: also what it asks, but for its answer (`asked`). A console is opened by `open`. */
+  const windowOf = async (session, open, asked) => {
     const [harness, own] = session.split(':'), program = PROGRAMS[harness], rows = () => HARNESSES[harness].sessions(home, [], own).find(row => row.id === session)
     /** How the session stands, its process and what shows its window; or why nothing can be typed there. */
     const stands = was => {
       const row = program === undefined ? undefined : rows()
       if (row === undefined) return { why: 'closed' }
-      if (row.why === 'exited' || row.why === 'dialog') return { why: row.why }
+      if (row.why === 'exited' || (row.why === 'dialog' && !asked)) return { why: row.why }
       const opened = consoles?.(session)
       if (opened !== undefined) return opened.pid === row.pid && (was === undefined || (opened.pid === was.pid && opened.start === was.start)) ? { row, its: opened } : { why: 'closed' }
       // It had a console, and has none that may be typed into any more.
@@ -512,11 +563,11 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
     const window = at !== undefined ? consoleWindow(its, at, () => stands(its).why) : by.name === 'Terminal' ? terminalWindow(its) : tmuxWindow(its, by)
     if (window === undefined) return { why: 'window' }
     const log = () => HARNESSES[harness].log(home, own)
-    return { harness, own, program, rows, row, window, works: row.state === 'working', look: async () => boxOf(harness, await window.screen()), length: () => lengthOf(log()), written: size => since(log(), size) }
+    return { harness, own, program, rows, row, window, path: log(), works: row.state === 'working', look: async () => boxOf(harness, await window.screen()), length: () => lengthOf(log()), written: size => since(log(), size) }
   }
 
   /** Does something in the window of a session, and lets go of it then. */
-  const inWindow = inWindowOverride ?? (async (session, does) => { let at; try { return await does(await windowOf(session, its => at = consoleOf(its))) } finally { at?.close() } })
+  const inWindow = inWindowOverride ?? (async (session, does, asked = false) => { let at; try { return await does(await windowOf(session, its => at = consoleOf(its), asked)) } finally { at?.close() } })
 
   /** Types words into the window of a session, and sees whether it took them. */
   const typeInto = (session, text, mode, begun, noDraft = false) => inWindow(session, async ({ why, harness, program, rows, row, window, works, look, length, written }) => {
@@ -602,6 +653,16 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
   })
   /** Whether the windows of this machine are typed into, or this one is (re-checks `no-typing` kill switch). */
   const types = session => canType() && (says || consoles?.(session) !== undefined)
+
+  /** Lets `does` answer what Antigravity's CLI asks in the window of a session: `begun` notes that before the first key, `press` presses one line of them ({@link pressIn}). */
+  const answer = (session, does) => types(session) ? alone(() => inWindow(session, ({ window, ...its }) => does({
+    ...its, begun: () => { write({ do: 'answer', session, window: window.name }) },
+    press: async asked => types(session) ? await window.press(asked).catch(error => {
+      log(`answering for ${session} went wrong: ${error.message.split('\n')[0]}`)
+      // The keys may have arrived all the same.
+      return /-1743/.test(error.message) ? 'access' : 'typed'
+    }) : 'off',
+  }), true)) : Promise.resolve({ ok: false, code: 'window', why: 'off' })
 
   /** Whether this session can receive a held message right now (Pi Web checks its live loopback route; windows check typing). */
   const canDeliverHeld = session => session.startsWith('pi-web:') ? native?.(session) !== undefined : types(session)
@@ -972,7 +1033,7 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
     if (out?.recalled === true) markRecalled(said, session, by)
     return out
   }
-  return Object.assign(say, { whose, numbered, settle, handed, stop, rename, placeOf, queuedIds, lookupQueued, markRecalled, wasRecalled, wasReadAfter, heldQueued, hasHeld, flushHeld, recallHeld })
+  return Object.assign(say, { whose, numbered, settle, handed, stop, rename, answer, placeOf, queuedIds, lookupQueued, markRecalled, wasRecalled, wasReadAfter, heldQueued, hasHeld, flushHeld, recallHeld })
 }
 
 /** The box on this machine's screen that lets a browser in: true, false, or undefined when nobody pressed anything. Enter presses none of its buttons: somebody may be typing when it comes up. */

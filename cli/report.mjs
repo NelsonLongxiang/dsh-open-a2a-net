@@ -90,9 +90,10 @@ function wordsFrom(path, from, tells) {
   } finally { closeSync(file) }
 }
 
-/** From the end of a session's log: when something last happened, what was said last, how the session stands, and when what it does was asked for. */
-function endOfLog(path, tells) {
-  const found = {}
+/** The rows of these lines, one after the other: they are not all held at once. */
+function* rowsOf(lines) { for (const line of lines) { const row = json(line); if (row !== undefined) yield row } }
+/** The rows at the end of a log, the newest first, in a piece of each length of {@link PIECES}; `all`: there is nothing before them. */
+function* lastRows(path) {
   const { size } = statSync(path), file = openSync(path, 'r')
   try {
     for (const most of PIECES) {
@@ -100,18 +101,25 @@ function endOfLog(path, tells) {
       readSync(file, bytes, 0, bytes.length, from)
       const lines = bytes.toString('utf8').split('\n').reverse()
       if (from > 0) lines.pop()
-      for (const line of lines) {
-        const row = json(line)
-        if (row === undefined) continue
-        const { at, text, stands, begins } = tells(row)
-        if (at > 0) found.at ??= at
-        if (begins) found.began ??= at
-        found.stands ??= stands
-        if (text !== '' && at > 0) found.said ??= { text: cut(text, SAID_MAX), at }
-      }
-      if (found.said !== undefined || from === 0) break
+      yield { rows: rowsOf(lines), all: from === 0 }
+      if (from === 0) return
     }
   } finally { closeSync(file) }
+}
+
+/** From the end of a session's log: when something last happened, what was said last, how the session stands, and when what it does was asked for. */
+function endOfLog(path, tells) {
+  const found = {}
+  for (const { rows } of lastRows(path)) {
+    for (const row of rows) {
+      const { at, text, stands, begins } = tells(row)
+      if (at > 0) found.at ??= at
+      if (begins) found.began ??= at
+      found.stands ??= stands
+      if (text !== '' && at > 0) found.said ??= { text: cut(text, SAID_MAX), at }
+    }
+    if (found.said !== undefined) break
+  }
   return found
 }
 
@@ -127,7 +135,7 @@ function stateOf(file, runs, stands = 'said') {
   return { state: 'idle' }
 }
 
-/** One row of the owner's list. For this machine alone are `pid`, the process in whose window the session is, and `works`, a call that tells the folder it was started in (what goes out as JSON has no calls). */
+/** One row of the owner's list. For this machine alone are `pid`, the process in whose window the session is, and `works`, a call that tells the folder it was started in (what goes out as JSON has no calls). Antigravity's have `asks` as well, a call that tells what its window asks. */
 export function rowOf(home, harness, sessionId, { pid, works, name, state: { since, ...state }, log, tells, at = 0 }) {
   const id = `${harness}:${sessionId}`, last = Math.max(log.at ?? 0, Math.trunc(Number(at)) || 0)
   const waiting = waitingOf(home, id).map(({ from, ...matter }) => ({ ...matter, seq: log.path === undefined || from === undefined ? undefined : wordsFrom(log.path, from, tells) }))
@@ -393,6 +401,31 @@ const antigravityTells = ({ type, status, created_at: at, content, tool_calls: c
     stands: status === 'CANCELED' ? 'idle' : type === 'ERROR_MESSAGE' ? 'error' : type !== 'PLANNER_RESPONSE' ? 'working' : asks.includes('ask_question') ? 'dialog' : asks.length > 0 ? 'working' : 'idle',
   }
 }
+/** What the answers a person gave begin with in the row of their question. */
+export const ANSWERED = /^Created At: .*\nCompleted At: .*\n(?:Duration: .*\n)?A1:/
+/** The last answer of the model in a log, and the rows behind it. */
+function lastAnswer(path) {
+  for (const { rows, all } of lastRows(path)) {
+    const later = []
+    for (const row of rows) { if (row.type === 'PLANNER_RESPONSE') return { row, later }; later.push(row) }
+    if (all) return undefined
+  }
+  return undefined
+}
+/**
+ * What a conversation asks its user and nobody has answered yet, as the model put it; `questions` is missing where that has another shape than the one known here. A step
+ * may call other tools beside the question. Each call gets its row once it is done, so the question stands until one has its answers, or until all calls have theirs.
+ */
+export function antigravityAsks(path) {
+  let last
+  try { last = lastAnswer(path) } catch { /* one that cannot be read tells nothing */ }
+  const { tool_calls: calls, step_index: step, created_at: created } = last?.row ?? {}, asked = Array.isArray(calls) ? calls.find(call => call?.name === 'ask_question') : undefined
+  const done = last?.later.filter(row => row.type === 'GENERIC')
+  if (asked === undefined || done.length >= calls.length || last.later.some(row => row.type === 'USER_INPUT') || done.some(row => row.status === 'CANCELED' || ANSWERED.test(row.content))) return undefined
+  const since = Date.parse(created), questions = Array.isArray(asked.args?.questions) ? asked.args.questions.map(one => ({ question: one?.question, options: one?.options, many: one?.is_multi_select === true })) : []
+  const isText = text => typeof text === 'string' && text.trim() !== '', known = questions.length > 0 && questions.every(({ question, options }) => isText(question) && Array.isArray(options) && options.every(isText))
+  return { key: `${String(step)}-${String(since)}`, since, ...(known ? { questions } : {}) }
+}
 /** It tries again by itself after an error, mostly within seconds: an error that is still the last word after this long is the end. */
 const TRIES_AGAIN_MS = 2 * 60_000
 /** It ends with an error of its own when one of the files is held by nobody, and tells the rest. Where there is no `lsof` nobody can tell which are open. */
@@ -432,9 +465,10 @@ function buildAntigravityRows(home, held, skip, isWin, only) {
   }).map(([id, by]) => {
     const meta = isWin ? (metaMap.get(id) ?? {}) : undefined
     const log = endOf(antigravityLog(home, id), antigravityTells), over = overAt.has(id) && log.path !== undefined && statSync(log.path).size === overAt.get(id)
-    const stands = over ? 'idle' : log.stands === 'error' && Date.now() - log.at < TRIES_AGAIN_MS ? 'working' : log.stands ?? 'idle'
+    const asks = over || log.path === undefined ? undefined : antigravityAsks(log.path)
+    const stands = over ? 'idle' : asks !== undefined ? 'dialog' : log.stands === 'error' && Date.now() - log.at < TRIES_AGAIN_MS ? 'working' : log.stands ?? 'idle'
     const state = stands === 'dialog' || stands === 'error' ? { state: 'stopped', why: stands } : { state: stands, ...(stands === 'working' ? { since: log.began } : {}) }
-    return rowOf(home, 'antigravity', id, { pid: Number(by), works: isWin ? () => meta.workspace : () => cwdOf(by), name: antigravityName(home, id, by, meta), state, log, tells: antigravityTells })
+    return { ...rowOf(home, 'antigravity', id, { pid: Number(by), works: isWin ? () => meta.workspace : () => cwdOf(by), name: antigravityName(home, id, by, meta), state, log, tells: antigravityTells }), ...(asks === undefined ? {} : { asks: () => asks }) }
   })
 }
 
