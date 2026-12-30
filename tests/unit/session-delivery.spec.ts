@@ -397,6 +397,30 @@ describe('Pi Web', () => {
       expect(await piRenameAvailable(home, opts.reader as never)).toBeUndefined()
     }
   })
+
+  it('advertises images: true on Pi Web routes and forwards base64 images on text+image and image-only prompts', async () => {
+    const home = dir(), path = file(join(home, '.pi', 'agent', 'sessions', 'img.jsonl'), '{}\n'), posted: unknown[] = []
+    helper.runLocal.mockImplementation(async () => `  TCP    127.0.0.1:30141    0.0.0.0:0    LISTENING    4242\r\n`)
+    vi.stubGlobal('fetch', async (url: string, { body }: { body?: string }) => {
+      const answer = (value: object, code = 200): Response => new Response(JSON.stringify(value), { status: code, headers: { 'content-type': 'application/json' } })
+      if (body !== undefined) { posted.push(JSON.parse(body)); return answer({ success: true }) }
+      return answer(url.endsWith('/agent/running') ? { runningSessionIds: [], awaitingInputSessionIds: [] } : { running: false })
+    })
+    const row = { id: `pi-web:${ID}`, harness: 'pi-web', state: 'idle' }
+    const route = (await nativeRoutes('pi-web', [row], { home, skip: [], current: () => true, reader: { piServer: () => server, reportedPath: () => path, log: () => path } } as never)).get(row.id)
+    expect(route?.images).toBe(true)
+    const pic = { type: 'image', data: Buffer.from('pngbytes').toString('base64'), mimeType: 'image/png' }
+    expect(await route!('看这张图', { begun, since, mode: 'steer', images: [pic] } as never)).toEqual({ delivered: 'steered' })
+    expect(await route!('', { begun, since, mode: 'steer', images: [pic] } as never)).toEqual({ delivered: 'steered' })
+    expect(posted).toEqual([
+      { type: 'prompt', message: '看这张图', streamingBehavior: 'steer', images: [pic] },
+      { type: 'prompt', message: '', streamingBehavior: 'steer', images: [pic] },
+    ])
+    // Reject malformed image items fail-closed instead of silently dropping them and sending a partial prompt.
+    const beforeBad = posted.length
+    expect(await route!('坏图不发', { begun, since, mode: 'steer', images: [pic, { type: 'image', data: 123, mimeType: 'image/png' }] } as never)).toEqual({ code: 'image-lost', untouched: true })
+    expect(posted).toHaveLength(beforeBad)
+  })
 })
 
 it('reads no file outside its folder, and of Codex only what is shown of a talk', () => {

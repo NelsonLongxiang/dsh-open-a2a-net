@@ -7,8 +7,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { agyPasted, inPieces, sayer } from '../../cli/say.mjs'
 import { AcpSessions } from '../../src/acp-sessions.ts'
 import type { AcpHarness } from '../../src/acp-harnesses.ts'
-import { readMachineReport, type SessionElsewhere } from '../../src/machine-reports.ts'
-import { IMAGE_FLIGHT_MS, IMAGE_WAIT_MS, SayFlights, sayInWindow } from '../../src/machine-say.ts'
+import { MachineReports, readMachineReport, type SessionElsewhere } from '../../src/machine-reports.ts'
+import { IMAGE_FLIGHT_MS, IMAGE_WAIT_MS, refusedThere, SayFlights, sayInWindow } from '../../src/machine-say.ts'
 import { eventsPageOf, queuedOn, wordSteps } from '../../src/session-events-page.ts'
 import { detectImageType, IMAGE_MAX_BYTES, IMAGE_PIECE_BYTES, SessionImages, validateImagesField } from '../../src/session-images.ts'
 import { formatWindowWithPictures, PICTURE_EXPIRED_NOTE, PICTURE_TTL_MS, pictureFileName, savePicture, splitImageExtensions, stripWindowPictures, sweepPictures } from '../../src/session-pictures.ts'
@@ -273,6 +273,191 @@ describe('sayInWindow with images and SayFlights lifecycle', () => {
     expect(res.status).toBe(409)
     expect(res.response.code).toBe('no-images')
     expect(ask).not.toHaveBeenCalled()
+  })
+
+  it('refuses Codex images with "Codex 收不了图", accepts Pi Web nativeImages, and rejects old Pi Web reporter', async () => {
+    const store = new SessionImages(), flights = new SayFlights()
+    const put = store.put(PNG); if (!put.ok) throw new Error('put')
+    const ask = vi.fn(async () => ({ said: { delivered: 'steered' } }))
+
+    const codexRes = await sayInWindow({
+      row: () => baseRow({ id: 'codex:019b67d2-1071-70a6-b254-0123456789ab', harness: 'codex', delivery: 'native' }),
+      hears: () => true, ask, commit: () => true, images: store, flights,
+    }, baseInput({ id: 'codex:019b67d2-1071-70a6-b254-0123456789ab', text: 'look', images: [put.image] }))
+    expect(codexRes.status).toBe(409)
+    expect(codexRes.response).toMatchObject({ code: 'no-images', error: 'Codex 收不了图' })
+    expect(ask).not.toHaveBeenCalled()
+
+    const oldPiRes = await sayInWindow({
+      row: () => baseRow({ id: 'pi-web:019b67d2-1071-70a6-b254-0123456789ab', harness: 'pi-web', delivery: 'native' }),
+      hears: () => true, ask, commit: () => true, images: store, flights,
+    }, baseInput({ id: 'pi-web:019b67d2-1071-70a6-b254-0123456789ab', text: 'look', images: [put.image] }))
+    expect(oldPiRes.status).toBe(409)
+    expect(oldPiRes.response.code).toBe('no-images')
+    expect(ask).not.toHaveBeenCalled()
+
+    const newPiRes = await sayInWindow({
+      row: () => baseRow({ id: 'pi-web:019b67d2-1071-70a6-b254-0123456789ab', harness: 'pi-web', delivery: 'native', nativeImages: true } as Partial<SessionElsewhere>),
+      hears: () => true, ask, commit: () => true, images: store, flights,
+    }, baseInput({ id: 'pi-web:019b67d2-1071-70a6-b254-0123456789ab', text: 'look', images: [put.image] }))
+    expect(newPiRes.status).toBe(200)
+    expect(newPiRes.response).toMatchObject({ ok: true, delivered: 'steered' })
+    expect(ask).toHaveBeenCalledTimes(1)
+
+    // refusedThere maps reporter-originated `no-images` to 409 (not 504 machine-silent)
+    expect(refusedThere('no-images', undefined)).toMatchObject({ status: 409, code: 'no-images' })
+
+    // MachineReports preserves nativeImages across host restart (disk reload)
+    const repFile = join(mkdtempSync(join(tmpdir(), 'a2a-rep-img-')), 'machine-reports.json')
+    const now = Date.now()
+    const reports1 = new MachineReports(repFile, () => now)
+    const parsedReport = readMachineReport({
+      machine: { id: '0123456789ab', name: 'Box' },
+      home: 'ba9876543210',
+      images: true,
+      sessions: [
+        { id: 'pi-web:019b67d2-1071-70a6-b254-0123456789ab', name: 'pi', harness: 'pi-web', state: 'idle', say: true, delivery: 'native', images: true },
+        { id: 'codex:019b67d2-1071-70a6-b254-0123456789ac', name: 'cx', harness: 'codex', state: 'idle', say: true, delivery: 'native' },
+      ],
+    })
+    if (typeof parsedReport === 'string') throw new Error(parsedReport)
+    expect(reports1.take(parsedReport.report, 'del-1')).toBe(true)
+    const reloaded = new MachineReports(repFile, () => now).sessions()
+    expect(reloaded.find(r => r.harness === 'pi-web')?.nativeImages).toBe(true)
+    expect(reloaded.find(r => r.harness === 'codex')?.nativeImages).toBeUndefined()
+  })
+
+  it('reads back Pi Web user messages with image blocks (text+image and image-only)', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'a2a-pi-img-'))
+    const logPath = join(dir, 'pi.jsonl')
+    const t1 = Date.parse('2026-06-01T10:00:00Z'), t2 = t1 + 1000
+    writeFileSync(logPath, [
+      JSON.stringify({ type: 'session', id: '019b67d2-1071-70a6-b254-0123456789ab', timestamp: new Date(t1).toISOString() }),
+      JSON.stringify({ type: 'message', id: 'm1', parentId: null, timestamp: new Date(t1).toISOString(), message: { role: 'user', timestamp: t1, content: [{ type: 'text', text: '看看这个图' }, { type: 'image', data: 'QUJD', mimeType: 'image/png' }] } }),
+      JSON.stringify({ type: 'message', id: 'm2', parentId: 'm1', timestamp: new Date(t2).toISOString(), message: { role: 'user', timestamp: t2, content: [{ type: 'image', data: 'QUJD', mimeType: 'image/png' }] } }),
+    ].join('\n') + '\n')
+    const page = eventsPageOf['pi-web']!(logPath, { limit: 10, chars: 4000 })
+    expect(page.events.map(e => e.data)).toEqual([
+      { content: [{ type: 'text', text: '看看这个图' }, { type: 'image' }], source: { kind: 'user' } },
+      { content: [{ type: 'image' }], source: { kind: 'user' } },
+    ])
+    const saidOnly = eventsPageOf['pi-web']!(logPath, { limit: 10, chars: 4000, said: true })
+    expect(saidOnly.events).toHaveLength(2)
+  })
+
+  it('delivers base64 images via Pi Web native route and held-queue flush, cleans pictures on success/failure/recall/expiry, and blocks unapproved browser / deputy / Codex', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'a2a-pi-say-img-'))
+    const logPath = join(dir, 'pi.jsonl')
+    writeFileSync(logPath, '')
+    const pics = (): string[] => existsSync(join(dir, 'pictures')) ? readdirSync(join(dir, 'pictures')) : []
+    const sent: Array<{ text: string; images?: unknown[]; mode?: string }> = []
+    let nextResult: { delivered?: 'steered' | 'queued'; code?: string; why?: string; untouched?: boolean } = { delivered: 'steered' }
+    let callBegun = true
+    const piSend = Object.assign(
+      async (text: string, helpers: { mode?: string; images?: unknown[]; begun(size: number, row: object): void }) => {
+        if (callBegun) helpers.begun(0, { state: 'idle', mtimeMs: 0 })
+        sent.push({ text, images: helpers.images, mode: helpers.mode })
+        return nextResult
+      },
+      { images: true },
+    )
+    const codexSend = vi.fn()
+    let failImageId: string | undefined
+    const fetchImage = vi.fn(async (id: string) => id === failImageId ? undefined : { data: PNG })
+    const allowedMark = 'a'.repeat(64)
+    const letIn = Object.assign(
+      (b: { mark?: string }) => b?.mark === allowedMark ? undefined : { code: 'browser-asks', confirm: 'ABCD' },
+      { knows: (b: { mark?: string }) => b?.mark === allowedMark },
+    )
+    let now = 1_700_000_000_000
+    const say = sayer(dir, dir, vi.fn(), {
+      letIn,
+      says: false,
+      now: () => now,
+      fetchImage,
+      logOf: () => logPath,
+      native: (id: string) => id.startsWith('pi-web:') ? piSend : id.startsWith('codex:') ? codexSend : undefined,
+    })
+    const piId = 'pi-web:019b67d2-1071-70a6-b254-0123456789aa'
+    const codexId = 'codex:019b67d2-1071-70a6-b254-0123456789bb'
+    const imgMeta = { image: '1'.repeat(32), type: 'image/png', bytes: PNG.length, sha256: createHash('sha256').update(PNG).digest('hex') }
+    const imgMeta2 = { image: '2'.repeat(32), type: 'image/png', bytes: PNG.length, sha256: createHash('sha256').update(PNG).digest('hex') }
+    const okBrowser = { name: 'Allowed', mark: allowedMark }
+    const stranger = { name: 'Stranger', mark: 'c'.repeat(64) }
+
+    // Adversarial: Codex native route rejects images without fetching.
+    expect(await say({ session: codexId, text: 'hi', images: [imgMeta], request_id: 'c-img-1', browser: okBrowser, speaker })).toEqual({ code: 'no-images' })
+    // Adversarial: unapproved browser rejected BEFORE fetching image.
+    expect(await say({ session: piId, text: 'hi', images: [imgMeta], request_id: 'p-adv-1', browser: stranger, speaker })).toMatchObject({ code: 'browser-asks' })
+    // Adversarial: deputy speaker AND missing speaker rejected BEFORE fetching image.
+    expect(await say({ session: piId, text: 'hi', images: [imgMeta], request_id: 'p-adv-2', browser: okBrowser, speaker: { ...speaker, via: { id: 'bot', name: 'Bot' } } })).toMatchObject({ code: 'owner-voice-required' })
+    expect(await say({ session: piId, text: 'hi', images: [imgMeta], request_id: 'p-adv-3', browser: okBrowser, speaker: undefined })).toMatchObject({ code: 'owner-voice-required' })
+    expect(fetchImage).not.toHaveBeenCalled()
+    expect(codexSend).not.toHaveBeenCalled()
+
+    // Direct Pi Web send with image + empty text -> deletes local temp picture immediately; said.jsonl contains ZERO base64
+    expect(await say({ session: piId, text: '', images: [imgMeta], request_id: 'p-img-1', browser: okBrowser, speaker, mode: 'steer' })).toEqual({ delivered: 'steered' })
+    expect(sent).toEqual([{ text: '', mode: 'steer', images: [{ type: 'image', data: PNG.toString('base64'), mimeType: 'image/png' }] }])
+    expect(pics()).toEqual([])
+    expect(readFileSync(join(dir, 'said.jsonl'), 'utf8')).not.toContain(PNG.toString('base64'))
+
+    // Direct Pi Web send failure (refused untouched) -> deletes local temp picture immediately
+    callBegun = false; nextResult = { code: 'failed', untouched: true }
+    expect(await say({ session: piId, text: 'fail direct', images: [imgMeta], request_id: 'p-img-fail', browser: okBrowser, speaker, mode: 'steer' })).toEqual({ code: 'failed' })
+    expect(pics()).toEqual([])
+    callBegun = true; nextResult = { delivered: 'steered' }
+
+    // Multi-image with 1 failed/corrupt download -> sends NOTHING and cleans the good image too
+    failImageId = imgMeta2.image
+    const sentBeforeBad = sent.length
+    expect(await say({ session: piId, text: 'two pics', images: [imgMeta, imgMeta2], request_id: 'p-img-bad', browser: okBrowser, speaker, mode: 'steer' })).toMatchObject({ code: 'image-lost' })
+    expect(sent).toHaveLength(sentBeforeBad)
+    expect(pics()).toEqual([])
+    failImageId = undefined
+
+    // Uncertain / timeout result after begun -> cleans picture AND replay does NOT re-send!
+    nextResult = { code: 'window', why: 'unsent' }
+    const sentBeforeUncertain = sent.length
+    expect(await say({ session: piId, text: 'timeout pic', images: [imgMeta], request_id: 'p-img-uncertain', browser: okBrowser, speaker, mode: 'steer' })).toEqual({ code: 'window', why: 'unsent' })
+    expect(sent).toHaveLength(sentBeforeUncertain + 1)
+    expect(pics()).toEqual([])
+    nextResult = { delivered: 'steered' }
+    expect(await say({ session: piId, text: 'timeout pic', images: [imgMeta], request_id: 'p-img-uncertain', browser: okBrowser, speaker, mode: 'steer' })).toMatchObject({ code: 'window', why: 'unsent', replayed: true })
+    expect(sent).toHaveLength(sentBeforeUncertain + 1)
+
+    // Queued Pi Web message with image is held in held-queue (NO base64 stored) and flushed with base64 images once idle, then picture is DELETED!
+    const sentBeforeQueue = sent.length
+    expect(await say({ session: piId, text: '排着发图', images: [imgMeta], request_id: 'p-img-2', browser: okBrowser, speaker, by: 'del-1', mode: 'queue' })).toEqual({ delivered: 'queued', until: 'turn' })
+    expect(sent).toHaveLength(sentBeforeQueue)
+    expect(pics()).toHaveLength(1)
+    expect(readFileSync(join(dir, 'held-queue.json'), 'utf8')).not.toContain(PNG.toString('base64'))
+    say.flushHeld([{ id: piId, harness: 'pi-web', state: 'idle' }])
+    await vi.waitFor(() => { expect(sent).toHaveLength(sentBeforeQueue + 1) })
+    expect(sent.at(-1)).toEqual({ text: '排着发图', mode: 'queue', images: [{ type: 'image', data: PNG.toString('base64'), mimeType: 'image/png' }] })
+    expect(pics()).toEqual([])
+
+    // Recalling a held Pi Web image deletes its local temp file immediately
+    expect(await say({ session: piId, text: '撤回这张图', images: [imgMeta], request_id: 'p-img-recall', browser: okBrowser, speaker, by: 'del-1', mode: 'queue' })).toEqual({ delivered: 'queued', until: 'turn' })
+    expect(pics()).toHaveLength(1)
+    expect(await say.recallHeld(piId, 'p-img-recall', 'del-1')).toEqual({ ok: true, recalled: true })
+    expect(pics()).toEqual([])
+
+    // Missing file on disk during readInlineImages -> fails closed (never sends partial message)
+    expect(await say({ session: piId, text: '失图不发', images: [imgMeta], request_id: 'p-img-missing', browser: okBrowser, speaker, by: 'del-1', mode: 'queue' })).toEqual({ delivered: 'queued', until: 'turn' })
+    for (const f of pics()) unlinkSync(join(dir, 'pictures', f))
+    const sentBeforeMissing = sent.length
+    await Promise.all(say.flushHeld([{ id: piId, harness: 'pi-web', state: 'idle' }]))
+    expect(sent).toHaveLength(sentBeforeMissing)
+    expect(say.heldQueued(piId)).toEqual([expect.objectContaining({ said: 'p-img-missing', lost: 'unsure' })])
+    await say.recallHeld(piId, 'p-img-missing', 'del-1')
+    expect(say.heldQueued(piId)).toEqual([])
+
+    // 24h expiry of a held Pi Web image deletes its local temp file immediately
+    expect(await say({ session: piId, text: '24h 过期图', images: [imgMeta], request_id: 'p-img-expire', browser: okBrowser, speaker, by: 'del-1', mode: 'queue' })).toEqual({ delivered: 'queued', until: 'turn' })
+    expect(pics()).toHaveLength(1)
+    now += 24 * 60 * 60_000 + 1
+    expect(say.heldQueued(piId)).toEqual([expect.objectContaining({ said: 'p-img-expire', lost: 'busy' })])
+    expect(pics()).toEqual([])
   })
 
   it('returns 409 image-gone with missing ids when image is absent, and 403 for deputy speaker.via', async () => {

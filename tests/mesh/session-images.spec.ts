@@ -5,7 +5,7 @@
  * prompt delivery with images (including empty text), old-reporter `409 no-images`, and transcript readback without paths.
  */
 import { once } from 'node:events'
-import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readFileSync, utimesSync, writeFileSync } from 'node:fs'
 import { request, type IncomingMessage } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -304,5 +304,147 @@ describe('mesh HTTP session images', () => {
     expect(p2.status).toBe(200)
     expect(await p2.json()).toMatchObject({ ok: true, id: LOCAL_SEAT, delivered: 'queued', request_id: 'dsh-mesh-2' })
     expect(admittedCalls).toHaveLength(2)
+  })
+
+  it('accepts images on Pi Web sessions, refuses Codex with "Codex 收不了图", keeps old Pi Web reporter safe, and enforces adversarial gates', async () => {
+    const n = await host()
+    const reportTok = token(n, 'session.report')
+    const voiceTok = token(n, 'session.owner-voice', 'session.list', 'session.read')
+    const promptOnlyTok = token(n, 'session.prompt')
+    const piNew = 'pi-web:019b67d2-1071-70a6-b254-0123456789aa'
+    const codexNew = 'codex:019b67d2-1071-70a6-b254-0123456789bb'
+    const piOld = 'pi-web:019b67d2-1071-70a6-b254-0123456789cc'
+
+    // New reporter advertises images: true on Pi Web row, while Codex stays native without row images.
+    await fetch(`${n.baseUrl}/__dsh_a2a/user/sessions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-DSH-Owner-Delegate': reportTok },
+      body: JSON.stringify({
+        machine: MACHINE, home: HOME_ID, images: true,
+        sessions: [
+          { id: piNew, name: 'pi-new', harness: 'pi-web', state: 'idle', say: true, delivery: 'native', images: true },
+          { id: codexNew, name: 'codex-new', harness: 'codex', state: 'idle', say: true, delivery: 'native' },
+        ],
+      }),
+    })
+    // Old 0.8.44 reporter sends report-level images: true without per-session images on Pi Web.
+    await fetch(`${n.baseUrl}/__dsh_a2a/user/sessions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-DSH-Owner-Delegate': reportTok },
+      body: JSON.stringify({
+        machine: { id: '0123456789ad', name: 'OldBox' }, home: HOME_ID, images: true,
+        sessions: [{ id: piOld, name: 'pi-old', harness: 'pi-web', state: 'idle', say: true, delivery: 'native' }],
+      }),
+    })
+
+    const acNew = new AbortController(), acOld = new AbortController()
+    const pollNew = fetch(`${n.baseUrl}/__dsh_a2a/user/sessions/asked?machine=${MACHINE.id}&home=${HOME_ID}&for=say`, {
+      headers: { 'X-DSH-Owner-Delegate': reportTok }, signal: acNew.signal,
+    }).catch(() => undefined)
+    const pollOld = fetch(`${n.baseUrl}/__dsh_a2a/user/sessions/asked?machine=0123456789ad&home=${HOME_ID}&for=say`, {
+      headers: { 'X-DSH-Owner-Delegate': reportTok }, signal: acOld.signal,
+    }).catch(() => undefined)
+    open.push(async () => { acNew.abort(); acOld.abort(); await pollNew; await pollOld })
+    await new Promise(r => setTimeout(r, 80))
+
+    // List capabilities: only piNew gets 'image'; codexNew and piOld do NOT.
+    const listJson = await (await fetch(`${n.baseUrl}/__dsh_a2a/user/sessions`, { headers: { 'X-DSH-Owner-Delegate': voiceTok } })).json() as { sessions: Array<{ id: string; can: string[] }> }
+    expect(listJson.sessions.find(s => s.id === piNew)?.can).toContain('image')
+    expect(listJson.sessions.find(s => s.id === codexNew)?.can).not.toContain('image')
+    expect(listJson.sessions.find(s => s.id === piOld)?.can).not.toContain('image')
+
+    // Codex upload & prompt with image both refuse 409 no-images with "Codex 收不了图".
+    const rCodexUp = await fetch(`${n.baseUrl}/__dsh_a2a/user/session/image?id=${encodeURIComponent(codexNew)}`, {
+      method: 'POST', headers: { 'X-DSH-Owner-Delegate': voiceTok }, body: PNG,
+    })
+    expect(rCodexUp.status).toBe(409)
+    expect(await rCodexUp.json()).toMatchObject({ code: 'no-images', error: 'Codex 收不了图' })
+
+    // Old Pi Web reporter upload refuses 409 no-images (backward-compatible).
+    const rOldUp = await fetch(`${n.baseUrl}/__dsh_a2a/user/session/image?id=${encodeURIComponent(piOld)}`, {
+      method: 'POST', headers: { 'X-DSH-Owner-Delegate': voiceTok }, body: PNG,
+    })
+    expect(rOldUp.status).toBe(409)
+    expect(await rOldUp.json()).toMatchObject({ code: 'no-images' })
+
+    // Adversarial: non-owner-voice delegate refused on Pi Web upload.
+    const rBadTok = await fetch(`${n.baseUrl}/__dsh_a2a/user/session/image?id=${encodeURIComponent(piNew)}`, {
+      method: 'POST', headers: { 'X-DSH-Owner-Delegate': promptOnlyTok }, body: PNG,
+    })
+    expect(rBadTok.status).toBe(403)
+    expect(await rBadTok.json()).toMatchObject({ code: 'owner-voice-required' })
+
+    // Valid upload on new Pi Web succeeds; using that image id on Codex prompt still refuses with "Codex 收不了图".
+    const upPi = await fetch(`${n.baseUrl}/__dsh_a2a/user/session/image?id=${encodeURIComponent(piNew)}`, {
+      method: 'POST', headers: { 'X-DSH-Owner-Delegate': voiceTok }, body: PNG,
+    })
+    expect(upPi.status).toBe(200)
+    const { image } = await upPi.json() as { image: string }
+
+    const rCodexPrompt = await fetch(`${n.baseUrl}/__dsh_a2a/user/session/prompt`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-DSH-Owner-Delegate': voiceTok },
+      body: JSON.stringify({ id: codexNew, mode: 'steer', text: 'pic for codex', images: [image], speaker: SPEAKER, browser: BROWSER, request_id: 'codex-img-refuse' }),
+    })
+    expect(rCodexPrompt.status).toBe(409)
+    expect(await rCodexPrompt.json()).toMatchObject({ code: 'no-images', error: 'Codex 收不了图' })
+
+    // Adversarial: deputy speaker.via refused 403 owner-deputy-required, non-owner speaker refused 403 owner-voice-required.
+    const rDeputy = await fetch(`${n.baseUrl}/__dsh_a2a/user/session/prompt`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-DSH-Owner-Delegate': voiceTok },
+      body: JSON.stringify({ id: piNew, mode: 'steer', text: 'pic from deputy', images: [image], speaker: { ...SPEAKER, via: { id: 'bot-1', name: 'Bot' } }, browser: BROWSER, request_id: 'pi-img-deputy' }),
+    })
+    expect(rDeputy.status).toBe(403)
+    expect(await rDeputy.json()).toMatchObject({ code: 'owner-deputy-required' })
+
+    const rOther = await fetch(`${n.baseUrl}/__dsh_a2a/user/session/prompt`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-DSH-Owner-Delegate': voiceTok },
+      body: JSON.stringify({ id: piNew, mode: 'steer', text: 'pic from agent', images: [image], speaker: { kind: 'agent', id: 'a-1', name: 'OtherAgent' }, browser: BROWSER, request_id: 'pi-img-agent' }),
+    })
+    expect(rOther.status).toBe(403)
+    expect(await rOther.json()).toMatchObject({ code: 'owner-delegate-scope' })
+
+    // Reporter started with ONLY `--send-to pi-web` (without `--say` or `--open`) sweeps >24h stale pictures on startup.
+    const piCliDir = mkdtempSync(join(tmpdir(), 'a2a-pi-sweep-cli-'))
+    const piFilesDir = mkdtempSync(join(tmpdir(), 'a2a-pi-sweep-home-'))
+    const stalePic = join(piCliDir, 'pictures', 'stale-24h.png')
+    mkdirSync(join(piCliDir, 'pictures'), { recursive: true })
+    writeFileSync(stalePic, PNG)
+    const oldSec = (Date.now() - 25 * 60 * 60_000) / 1000
+    utimesSync(stalePic, oldSec, oldSec)
+    const beforeListeners = new Map(['SIGTERM', 'SIGINT', 'SIGHUP'].map(s => [s, process.listeners(s as NodeJS.Signals).slice()]))
+    const sweepCall = async (_m: string, p: string, _b?: unknown, _t?: number, _h?: unknown, signal?: AbortSignal) => {
+      if (p.includes('/asked')) return await new Promise<object>(r => { signal?.addEventListener('abort', () => r({}), { once: true }) })
+      return { ok: true }
+    }
+    const piRep = reporter({
+      call: sweepCall,
+      fails: () => undefined,
+      homeName: 'home',
+      machine: MACHINE,
+      home: HOME_ID,
+      files: piFilesDir,
+      folder: piCliDir,
+      says: false,
+      sources: ['pi-web'],
+      sendTo: ['pi-web'],
+      detectOs: async () => ({ os: 'darwin', arch: 'arm64' }) as never,
+      makeSampler: () => ({ triggerIfDue: () => {}, latest: () => undefined, dispose: () => {} }) as never,
+    })
+    const exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never)
+    void piRep.on(60)
+    try {
+      await vi.waitFor(() => { expect(existsSync(stalePic)).toBe(false) }, { timeout: 5_000 })
+    } finally {
+      for (const [sig, prev] of beforeListeners) {
+        for (const fn of process.listeners(sig as NodeJS.Signals)) {
+          if (!prev.includes(fn)) {
+            if (sig === 'SIGTERM') (fn as () => void)()
+            process.removeListener(sig as NodeJS.Signals, fn)
+          }
+        }
+      }
+      await new Promise(r => setTimeout(r, 20))
+      exitSpy.mockRestore()
+    }
   })
 })
