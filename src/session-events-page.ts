@@ -796,7 +796,7 @@ export function wordSteps(harness: string, path: string, from: number): { readon
       end ??= Object.keys(row).length === 0 ? at : at + Buffer.byteLength(line) + 1
       if (at < from) break
       const entry = read(row)
-      if (entry.role === 'user' && entry.text !== undefined) steps.push({ place: at, at: entry.at ?? NaN, text: entry.text, person: true })
+      if (entry.role === 'user' && (entry.text !== undefined || (entry.images ?? 0) > 0)) steps.push({ place: at, at: entry.at ?? NaN, text: entry.text ?? '', person: true })
     }
     return { steps: steps.reverse(), end: end ?? from }
   }
@@ -1010,9 +1010,14 @@ const codexPage = (path: string, asked: EventsAsked): EventsPage => {
       const at = chatInstant(row.timestamp) ?? chatInstant(payload.completed_at_ms)
       return { place, events: codexStepEvents(payload, place, at, saidOnly) }
     }
-    const { at, role, text } = read(row)
-    if (text === undefined || role === undefined) return { place, events: [] }
-    const content = [{ type: 'text', text }], event = { seq: place, ...(at !== undefined ? { time: at } : {}) }
+    const { at, role, text, images } = read(row)
+    const imgCount = role === 'user' && typeof images === 'number' && images > 0 ? images : 0
+    if (role === undefined || (text === undefined && imgCount === 0)) return { place, events: [] }
+    const content: Block[] = [
+      ...(text !== undefined ? [{ type: 'text', text }] : []),
+      ...Array.from({ length: imgCount }, (): Block => ({ type: 'image' })),
+    ]
+    const event = { seq: place, ...(at !== undefined ? { time: at } : {}) }
     return { place, events: [role === 'user'
       ? spoken({ ...event, type: 'user/message', data: { content, source: { kind: 'user' } } }, asked.whose)
       : { ...event, type: 'assistant/message', data: { message: { role, content } } }] }

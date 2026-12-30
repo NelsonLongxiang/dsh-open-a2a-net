@@ -154,7 +154,7 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
             ? { ...row, ...given, waiting: row.waiting?.map(({ key, questions, ...matter }) => matter), ...renamed }
             : way.console !== undefined && row.why === 'dialog'
               ? { ...row, ...given, mute: 'dialog', ...renamed }
-              : { ...row, ...given, say: true, ways: way.ways, ...(way.console === undefined ? { delivery: 'native' } : {}), ...renamed }
+              : { ...row, ...given, say: true, ways: way.ways, ...(way.console === undefined ? { delivery: 'native', ...(way.images === true ? { images: true } : {}) } : {}), ...renamed }
           return row.harness === 'codex' ? goalOn(built, way !== undefined && way.console === undefined) : built
         })
       } catch (error) {
@@ -357,7 +357,7 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
       let line = Promise.resolve(), soon = false, soonTimer, served = false
       const logStatus = now => { if (now !== lastStatus) { log(now); lastStatus = now } }
 
-      if (says || openOn || sendTo.includes('claude-code')) {
+      if (says || openOn || sendTo.includes('claude-code') || sendTo.includes('pi-web')) {
         // What the owner sent more than a day ago is gone from here, also what an earlier start of this program had left.
         sweepPictures(folder)
         const sweep = setInterval(() => { sweepPictures(folder) }, PICTURE_SWEEP_MS)

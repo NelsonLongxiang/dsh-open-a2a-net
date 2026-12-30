@@ -9,6 +9,7 @@ export interface ChatEntry {
   readonly at?: number
   readonly role?: 'user' | 'assistant'
   readonly text?: string
+  readonly images?: number
   readonly state?: 'working' | 'idle' | 'stopped'
   readonly why?: 'error' | 'interrupted' | 'limit'
   readonly started?: boolean
@@ -33,6 +34,9 @@ const words = (value: unknown): string | undefined => {
     .flatMap(p => (p.type === 'text' || p.type === 'Text') && typeof p.text === 'string' ? [p.text] : []).join('\n')
   return text.trim() ? text : undefined
 }
+
+const imageCount = (value: unknown): number =>
+  Array.isArray(value) ? value.map(fields).filter(p => p.type === 'image').length : 0
 
 const ASKS = 'request_user_input_async', ACCEPTED = '{"accepted":true}', REPLY = ['<send_user_message_question_reply>', '</send_user_message_question_reply>'] as const
 const FROM_EDITOR = '# Context from my IDE setup:\n', ASKED_THERE = '\n## My request for Codex:\n'
@@ -115,7 +119,10 @@ export function chatReader(kind: ChatKind): (row: Fields) => ChatEntry {
     parent = typeof row.parentId === 'string' ? row.parentId : null
     if (row.type !== 'message') return {}
     const msg = fields(row.message), at = instant(msg.timestamp) ?? instant(row.timestamp)
-    if (msg.role === 'user') return { at, role: 'user', text: words(msg.content), state: 'working', started: true }
+    if (msg.role === 'user') {
+      const imgs = imageCount(msg.content)
+      return { at, role: 'user', text: words(msg.content), ...(imgs > 0 ? { images: imgs } : {}), state: 'working', started: true }
+    }
     if (msg.role !== 'assistant') return {}
     const reply = { at, role: 'assistant' as const, text: words(msg.content) }
     if (msg.stopReason === 'error' || msg.stopReason === 'aborted') {

@@ -72,6 +72,8 @@ export interface ReportedSession {
   readonly say?: true
   /** Present when the machine delivers owner text directly to a native client rather than window typing or ACP. */
   readonly delivery?: 'native'
+  /** Present when a native client session (such as Pi Web) accepts uploaded images on its own route. */
+  readonly nativeImages?: true
   readonly mute?: string
   /** What can be done there with the turn it is in, and why something cannot. */
   readonly ways?: TurnWays
@@ -203,7 +205,7 @@ function readSession(value: unknown): ReportedSession | string {
     ...(failed !== undefined ? { failed: { code: failed.code as string, at: failed.at as number, ...(failed.after !== undefined ? { after: failed.after as number } : {}) } } : {}),
     ...(waiting.length > 0 ? { waiting: waiting.map(m => ({ what: m.what as string, ...(m.by !== undefined ? { by: m.by as string } : {}), since: m.since as number, ...(m.seq !== undefined ? { seq: m.seq as number } : {}), ...(m.key !== undefined ? { key: m.key as string, ...asked(m.questions) } : {}) })) } : {}),
     ...(s.said !== undefined ? { said: { text: said.text as string, at: said.at as number } } : {}), ...(s.mtimeMs !== undefined ? { mtimeMs: s.mtimeMs as number } : {}),
-    ...(native ? { say: true, delivery: 'native' as const } : indexed || s.delivery !== undefined ? {} : s.say === true ? { say: true } : typeof s.mute === 'string' && WORD.test(s.mute) ? { mute: s.mute } : {}),
+    ...(native ? { say: true, delivery: 'native' as const, ...(s.harness === 'pi-web' && (s.images === true || s.nativeImages === true) ? { nativeImages: true as const } : {}) } : indexed || s.delivery !== undefined ? {} : s.say === true ? { say: true } : typeof s.mute === 'string' && WORD.test(s.mute) ? { mute: s.mute } : {}),
     ...(ways.length > 0 ? { ways: Object.fromEntries(ways) } : {}), ...(s.files === true ? { files: true } : {}),
     ...(s.rename === true && held === undefined && (indexed || (s.mute === undefined && s.why !== 'exited' && s.why !== 'dialog')) ? { rename: true as const } : {}),
     ...(held === undefined && ((s.harness === 'codex' && native) || ((s.harness === 'claude-code' || s.harness === 'antigravity') && !native)) ? { ...(s.goals === true && s.say === true ? { goals: true as const } : {}), ...(goal === undefined ? {} : { goal }) } : {}),

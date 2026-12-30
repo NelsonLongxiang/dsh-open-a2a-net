@@ -60,6 +60,7 @@ export const NOT_SAID: Readonly<Record<string, readonly [status: number, error: 
   'rename-unconfirmed': [503, 'that machine tried to rename the session, but nothing shows yet that the name changed'],
   'recall-unconfirmed': [503, 'that machine tried to take the words back, but nothing confirms whether they were recalled'],
   older: [409, 'the a2a-net on that machine is of an earlier release and does not support this'],
+  'no-images': [409, 'this session does not accept images'],
   'owner-voice-required': [403, "only the owner's own words may do this"],
 }
 /** Why a turn cannot be ended from here, where the window itself does not stand in the way. */
@@ -181,7 +182,10 @@ export async function sayInWindow(d: WindowDeps, input: OwnerPromptInput & { rea
   if (row.ambiguous) return refuse(409, 'ambiguous-session', 'several machines report that session; nothing was delivered')
   if (row.state === 'lost') return silent('that machine is no longer reporting this session')
   // Words are never typed without the pictures they came with.
-  if (pictures.ids !== undefined && (row.images !== true || row.delivery === 'native' || d.images === undefined || d.flights === undefined)) return refuse(409, 'no-images', `${row.machine.name} does not take images: the a2a-net there is older`)
+  const acceptsImages = row.delivery === 'native' ? row.nativeImages === true : row.images === true
+  if (pictures.ids !== undefined && (!acceptsImages || d.images === undefined || d.flights === undefined)) {
+    return refuse(409, 'no-images', row.harness === 'codex' ? 'Codex 收不了图' : `${row.machine.name} does not take images: the a2a-net there is older`)
+  }
   if (row.mute !== undefined) return refuse(409, 'window', WHY[row.mute] ?? WHY.window!, { why: row.mute })
   if (row.say !== true || !d.hears(row.reporter)) return silent(`${row.machine.name} cannot be reached now; nothing was typed`)
   const held = pictures.ids === undefined ? undefined : d.images?.pin(pictures.ids)
@@ -208,7 +212,9 @@ export async function sayInWindow(d: WindowDeps, input: OwnerPromptInput & { rea
       d.commit({ ...line, phase: 'delivered', outcome: delivered, ...(replayed === true ? { replayed } : {}) })
       return { went: delivered, ...(wait === undefined ? {} : { until: wait }), answer: { status: 200, response: { ok: true, id, delivered, ...(wait === undefined ? {} : { until: wait }), request_id: requestId, ...(replayed === true ? { replayed } : {}) } } }
     }
-    const known = refusedThere(code, why), reason = known?.why === undefined ? {} : { why: known.why }
+    const known = code === 'no-images' && row.harness === 'codex'
+      ? { status: 409, code: 'no-images', error: 'Codex 收不了图' }
+      : refusedThere(code, why), reason = known?.why === undefined ? {} : { why: known.why }
     const answer = known === undefined ? silent(`${row.machine.name} did not say in time whether it typed them`)
       : refuse(known.status, known.code, known.error, typeof confirm === 'string' && /^[A-Z]{4}$/.test(confirm) ? { confirm } : code === 'image-gone' ? { images: [...new Set(pictures.ids)].filter(one => Array.isArray(images) && images.includes(one)) } : reason)
     d.commit({ ...line, phase: 'delivery-failed', outcome: 'delivery-failed', code: answer.response.code, ...reason })

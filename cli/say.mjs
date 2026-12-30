@@ -562,6 +562,15 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
   /** Whether this session can receive a held message right now (Pi Web checks its live loopback route; windows check typing). */
   const canDeliverHeld = session => session.startsWith('pi-web:') ? native?.(session) !== undefined : types(session)
 
+  const readInlineImages = files => {
+    if (!Array.isArray(files) || files.length === 0) return { images: [] }
+    const out = []
+    for (const { path, type } of files) {
+      try { out.push({ type: 'image', data: readFileSync(path).toString('base64'), mimeType: type }) } catch { return { lost: true } }
+    }
+    return { images: out }
+  }
+
   /** Flush one reporter-held owner message into Pi Web (native loopback) or a window with full pre-send re-checks and crash-safe begin marker. */
   const typeHeldIntoWindow = (entry, { stillActive, stillAllowed, markTyping }) => {
     if (entry.session.startsWith('pi-web:')) {
@@ -570,6 +579,8 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
         if (!stillAllowed()) return { hold: canDeliverHeld(entry.session) ? 'access' : 'closed', untouched: true }
         const sendNative = native?.(entry.session)
         if (sendNative === undefined) return { hold: 'closed', untouched: true }
+        const loaded = readInlineImages(entry.files)
+        if (loaded.lost) return { hold: 'unsure', touched: true }
         const way = wayTo(entry.session)
         let mine, began = false
         typing.add(entry.session)
@@ -578,6 +589,7 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
             since,
             mode: 'queue',
             ifIdle: true,
+            ...(loaded.images.length > 0 ? { images: loaded.images } : {}),
             begun: (size, row) => {
               began = true
               markTyping(size)
@@ -593,6 +605,7 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
           follow(entry.session)
           if (mine !== undefined) { if (typed) way.typed(mine, told.delivered !== undefined); else way.withdraw(mine) }
           if (told.delivered !== undefined) {
+            drop(entry.files)
             const prev = outcomes.get(entry.said)
             if (prev !== undefined) prev.native = true
             write({ do: 'held-sent', request_id: entry.said, session: entry.session, native: true, delivered: told.delivered })
@@ -730,7 +743,7 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
     const atConsole = () => !held() && consoles?.(session) !== undefined, who = readSpeaker(speaker), theirs = who?.kind === 'owner' && who.via === undefined
     /** Why they cannot go to the session as it stands now. */
     const nativeOwnerOk = theirs || (mode === undefined && who?.kind === 'owner' && who.via?.id === 'a2a-net-goal')
-    const not = () => held() ? undefined : nativeRoute() !== undefined ? (speaker !== undefined && !nativeOwnerOk ? { code: 'owner-voice-required' } : images.length > 0 ? { code: 'no-images' } : /^[/!]/.test(text) ? { code: 'command' } : undefined) : !types(session) || (atConsole() && !theirs) ? { code: 'window', why: 'off' } : /^[/!]/.test(text) ? { code: 'command' } : undefined
+    const not = () => held() ? undefined : nativeRoute() !== undefined ? ((images.length > 0 && !theirs) || (speaker !== undefined && !nativeOwnerOk) ? { code: 'owner-voice-required' } : images.length > 0 && nativeRoute().images !== true ? { code: 'no-images' } : /^[/!]/.test(text) ? { code: 'command' } : undefined) : !types(session) || (atConsole() && !theirs) ? { code: 'window', why: 'off' } : /^[/!]/.test(text) ? { code: 'command' } : undefined
     // From a browser that has not been let in no picture is brought here either.
     const closed = not() ?? letIn(browser, atConsole())
     if (closed !== undefined) return closed
@@ -781,10 +794,16 @@ export function sayer(home, folder, log, { letIn = browserGate(folder, log), say
         return queued
       }
       if (sendNative !== undefined) {
+        const loaded = readInlineImages(files)
+        if (loaded.lost) return over(line, false, { code: 'image-lost' }, files)
         const way = wayTo(session); let mine, logFrom, queueId
         typing.add(session)
-        const { untouched, ...told } = await Promise.resolve().then(() => sendNative(text, { since, mode, begun: (size, row) => { logFrom = size; begin({ ...line, native: true, log_from: size }); mine = way.expect(id, text, size, { still: atRest(row), peer: session.startsWith('claude-code:') }) }, queued: qid => { if (typeof qid === 'string') queueId = qid } }))
-          .catch(() => ({ code: 'window', why: 'unsent' })).finally(() => { typing.delete(session) })
+        const { untouched, ...told } = await Promise.resolve().then(() => sendNative(text, {
+          since, mode, ...(loaded.images.length > 0 ? { images: loaded.images } : {}),
+          begun: (size, row) => { logFrom = size; begin({ ...line, native: true, log_from: size }); mine = way.expect(id, text, size, { still: atRest(row), peer: session.startsWith('claude-code:') }) },
+          queued: qid => { if (typeof qid === 'string') queueId = qid },
+        }))
+          .catch(() => ({ code: 'window', why: 'unsent' })).finally(() => { typing.delete(session); drop(files) })
         const typed = mine !== undefined && !untouched
         follow(session)
         if (mine !== undefined) { if (typed) way.typed(mine, told.delivered !== undefined); else way.withdraw(mine) }

@@ -311,7 +311,7 @@ describe('the program itself', () => {
     const { b, cli, printed } = await runsAt(desk, '--sources', 'pi-web', '--send-to', 'pi-web', '--interval', '60')
     // Adversarial 1: Codex-only grant must NOT unlock Pi Web.
     writeFileSync(join(cli, 'browsers.json'), JSON.stringify({ [MARK]: { name: BROWSER.name, allowed: true, destinations: ['codex'], at: Date.now() } }))
-    await vi.waitFor(async () => { expect((await b.of(one))?.can, printed()).toEqual(['read', 'say', 'rename', 'steer', 'queue', 'stop', 'recall']) }, { timeout: 15_000, interval: 100 })
+    await vi.waitFor(async () => { expect((await b.of(one))?.can, printed()).toEqual(['read', 'say', 'image', 'rename', 'steer', 'queue', 'stop', 'recall']) }, { timeout: 15_000, interval: 100 })
     expect(await b.say({ id: one, text: 'blocked', request_id: 'pi-m-b1' })).toMatchObject({ status: 409, code: 'browser-asks' })
     // Grant explicit pi-web consent.
     writeFileSync(join(cli, 'browsers.json'), JSON.stringify({ [MARK]: { name: BROWSER.name, allowed: true, destinations: ['pi-web'], at: Date.now() } }))

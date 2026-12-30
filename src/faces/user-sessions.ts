@@ -1139,8 +1139,9 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
         const row = d.machineReports?.sessions().find(r => r.id === id)
         if (row === undefined) { deny(404, 'unknown-session', 'no machine tells of this session here'); return }
         if (row.ambiguous) { deny(409, 'ambiguous-session', 'several machines report that session; nothing was kept'); return }
-        if (row.images !== true || row.delivery === 'native' || row.say !== true || row.state === 'lost') {
-          deny(409, 'no-images', `${row.machine.name} does not accept images on this session`)
+        const acceptsImages = row.delivery === 'native' ? row.nativeImages === true : row.images === true
+        if (!acceptsImages || row.say !== true || row.state === 'lost') {
+          deny(409, 'no-images', row.harness === 'codex' ? 'Codex 收不了图' : `${row.machine.name} does not accept images on this session`)
           return
         }
       }

@@ -250,7 +250,7 @@ async function piEndpoint(server) {
 async function piRequest(server, path, prompt, most = 512 * 1024, method = prompt ? 'POST' : 'GET') {
   const origin = 'http://127.0.0.1:' + server.port
   const res = await fetch(origin + '/api/' + path, {
-    redirect: 'error', credentials: 'omit', signal: AbortSignal.timeout(prompt ? 7600 : 1450),
+    redirect: 'error', credentials: 'omit', signal: AbortSignal.timeout(prompt ? (Array.isArray(prompt.images) && prompt.images.length > 0 ? 20_000 : 7600) : 1450),
     ...(prompt ? { method, headers: { Origin: origin, 'Content-Type': 'application/json' }, body: JSON.stringify(prompt) } : {}),
   })
   if (!res.body || !res.headers.get('content-type')?.includes('application/json')) { await res.body?.cancel(); return method === 'PATCH' ? { status: res.status } : undefined }
@@ -307,9 +307,16 @@ async function toPi(home, reader, server, row, id, text, valid, helpers) {
   const { not, from, works } = await piStands(home, reader, server, id, valid)
   if (not !== undefined) return not
   if (helpers.ifIdle && works) return { code: 'busy', untouched: true }
+  const pictures = []
+  if (Array.isArray(helpers.images)) {
+    for (const one of helpers.images) {
+      if (typeof one?.data !== 'string' || typeof one?.mimeType !== 'string') return { code: 'image-lost', untouched: true }
+      pictures.push({ type: 'image', data: one.data, mimeType: one.mimeType })
+    }
+  }
   helpers.begun(from, row)
   const steer = helpers.mode === 'steer'
-  const response = await piRequest(server, 'agent/' + id, { type: 'prompt', message: text, streamingBehavior: steer ? 'steer' : 'followUp' })
+  const response = await piRequest(server, 'agent/' + id, { type: 'prompt', message: text, streamingBehavior: steer ? 'steer' : 'followUp', ...(pictures.length > 0 ? { images: pictures } : {}) })
   if (response?.accepted === false || response?.data?.accepted === false) return { code: 'failed', untouched: true }
   if (response?.success !== true) return unknown
   return response.data?.queued || works ? { delivered: 'queued', until: steer ? 'step' : HARNESSES['pi-web'].untilQueued } : { delivered: 'steered' }
@@ -370,7 +377,7 @@ export async function nativeRoutes(kind, rows, { home, reader, skip, typing = ()
           recall: queueId => recallCodex(home, reader, file, id, queueId, valid),
         }))
       } else if (kind === 'pi-web') {
-        routes.set(row.id, Object.assign((text, helpers) => toPi(home, reader, server, row, id, text, valid, helpers), { ways: { steer: true, queue: true, stop: true, recall: true }, stop: () => stopPi(home, reader, server, id, valid) }))
+        routes.set(row.id, Object.assign((text, helpers) => toPi(home, reader, server, row, id, text, valid, helpers), { ways: { steer: true, queue: true, stop: true, recall: true }, images: true, stop: () => stopPi(home, reader, server, id, valid) }))
       }
     } catch { /* this row stays readable */ }
   }
