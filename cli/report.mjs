@@ -446,18 +446,18 @@ export function antigravityAsks(path) {
 }
 /**
  * How the round of a conversation was turned away: its log has no row of that, only the conversation's own database, as its last step (of the kind 17). When, whether that
- * was for want of quota (`limit`), and until when, as its provider said it. Undefined after any other step. The metadata of a step begins with its moment, as protobuf
+ * was for want of quota (`limit`), and until when, as its provider said it; `at` is undefined where it cannot be read. Undefined after any other step. The metadata of a step begins with its moment, as protobuf
  * writes one: 0a <length> 08 <the seconds, seven bits a byte, the lowest first>.
  */
 function antigravityRefused(home, id) {
   const root = antigravity(home)
   const last = ofDatabase(root, join(root, 'conversations', `${id}.db`), db => db.prepare('SELECT metadata, step_payload FROM steps WHERE step_type = 17 AND idx = (SELECT max(idx) FROM steps)').get())
-  const made = last?.metadata
-  if (made?.[0] !== 0x0a || made[2] !== 0x08) return undefined
-  let seconds = 0, n = 3
-  do seconds += (made[n] & 127) * 128 ** (n - 3); while (made[n++] > 127)
+  if (last === undefined) return undefined
+  const made = last.metadata
+  let at, n = 3
+  if (made?.[0] === 0x0a && made[2] === 0x08) { at = 0; do at += (made[n] & 127) * 128 ** (n - 3) * 1000; while (made[n++] > 127); if (n > made.length) at = undefined }
   const told = Buffer.from(last.step_payload ?? '').toString('latin1'), until = Date.parse(/"quotaResetTimeStamp": *"([^"]{1,40})"/.exec(told)?.[1])
-  return { at: seconds * 1000, limit: told.includes('RESOURCE_EXHAUSTED'), ...(until > 0 ? { until } : {}) }
+  return { at, limit: told.includes('RESOURCE_EXHAUSTED'), ...(until > 0 ? { until } : {}) }
 }
 /** It tries again by itself after an error, mostly within seconds: an error that is still the last word after this long is the end. */
 const TRIES_AGAIN_MS = 2 * 60_000

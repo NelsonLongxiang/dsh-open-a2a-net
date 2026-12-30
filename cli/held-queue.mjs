@@ -2,7 +2,7 @@
  * Reporter-held queue for window-based harnesses (Claude Code, Antigravity) when the owner selects `mode: 'queue'`.
  *
  * - Plaintext is kept in `<folder>/held-queue.json` (0600, atomic rename), never in `said.jsonl` or logs; owner page `queued` carries `text`, `request_id`, `said` (cut to `chars`) while held and `{ said, at, lost }` once expired/lost.
- * - Flushes FIFO once the session comes to rest (`turnAtRest` shared with `cli/goals.mjs`), strictly before standing goals.
+ * - Flushes FIFO once the session comes to rest (`turnAtRest` shared with `cli/goals.mjs`) and its account has quota again (`until`), strictly before standing goals.
  * - Re-checks browser allowlist, typing-enabled, window/process, empty draft box, and no open dialog right before typing.
  * - Crash-safe: records `typing: { at, logFrom }` before sending keys; on restart checks the session log after `logFrom`
  *   and if not found deletes plaintext and marks `lost: 'unsure'` (never types a second time).
@@ -14,6 +14,8 @@ import { turnAtRest } from './goals.mjs'
 
 export const HOLD_MS = 24 * 60 * 60_000
 export const LOST_KEEP_MS = 7 * 24 * 60 * 60_000
+/** Two reports can lie this far apart: words are not kept for a moment that comes later than so long before their end. */
+const LAST_LOOKS_MS = 20 * 60_000
 const MAX_HELD = 50
 const VALID_LOST = new Set(['busy', 'closed', 'draft', 'dialog', 'off', 'access', 'unsure'])
 const contentText = v => typeof v === 'string' ? v : Array.isArray(v) ? v.map(p => typeof p === 'string' ? p : typeof p?.text === 'string' ? p.text : '').join('') : ''
@@ -29,7 +31,7 @@ function normalizeLost(why) {
 /**
  * @param folder - reporter private directory (`held-queue.json`, mode 0600).
  * @param log - reporter status logger.
- * @param deps - `{ letIn, types, logOf, since, typeHeld, note, changed, dropFiles, now, holdMs, lostKeepMs }`.
+ * @param deps - `{ letIn, types, logOf, since, typeHeld, goesOn, note, changed, dropFiles, now, holdMs, lostKeepMs }`; `goesOn` tells whether the owner has just said that a session's goal goes on.
  */
 export function heldWindowQueue(folder, log, deps) {
   const {
@@ -39,6 +41,7 @@ export function heldWindowQueue(folder, log, deps) {
     logOf,
     since,
     typeHeld,
+    goesOn = () => false,
     note = () => undefined,
     changed = () => undefined,
     dropFiles = files => { for (const f of files ?? []) try { unlinkSync(f.path) } catch { /* best-effort */ } },
@@ -332,6 +335,8 @@ export function heldWindowQueue(folder, log, deps) {
       if (row === undefined || row.why === 'exited') { setWhy(entry, 'closed'); continue }
       if (row.why === 'dialog') { setWhy(entry, 'dialog'); continue }
       if (!turnAtRest(row)) { setWhy(entry, 'busy'); continue }
+      // Its account gives nothing before then: typed now, the words would only be refused. Typed all the same are those whose 24 h end first, and any once the owner has told the goal to go on: it waits behind them.
+      if (row.until > clock() && row.until < entry.at + holdMs - LAST_LOOKS_MS && !goesOn(session)) { setWhy(entry, 'busy'); continue }
       if (!canDeliver(session) || row.mute === 'off') { setWhy(entry, row.mute === 'off' ? 'off' : session.startsWith('pi-web:') ? 'closed' : 'off'); continue }
       if (!browserOk(entry)) { setWhy(entry, 'access'); continue }
       started.push(flushOne(session, entry))

@@ -48,12 +48,12 @@ function conversation(home: string, id: string, steps: Line[], { title, isOpen =
   writeFileSync(at('presence', `${id}.lock`), '')
   if (isOpen) { const lock = openSync(at('presence', `${id}.lock`), 'r'); open.push(async () => { closeSync(lock) }) }
 }
-/** The database that its CLI keeps of a conversation, with this as its last step, made at `at`; `isHeld`: its writer still has it open, and the step is not in the file itself yet. */
-function lastStep(home: string, id: string, kind: number, payload: string, { at = T0, isHeld = false }: { at?: number | null; isHeld?: boolean } = {}): void {
+/** The database that its CLI keeps of a conversation, with this as its last step, made at `at` (bytes: its metadata as they are), or the one before `then`; `isHeld`: its writer still has it open, and the step is not in the file itself yet. */
+function lastStep(home: string, id: string, kind: number, payload: string, { at = T0, then, isHeld = false }: { at?: number | null | Buffer; then?: number; isHeld?: boolean } = {}): void {
   const dir = join(home, '.gemini', 'antigravity-cli', 'conversations'); mkdirSync(dir, { recursive: true })
   const db = new DatabaseSync(join(dir, `${id}.db`)); db.exec('PRAGMA journal_mode=WAL; CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, metadata BLOB, step_payload BLOB)')
-  const seconds: number[] = []; for (let left = Math.floor((at ?? 0) / 1000); left > 0; left = Math.floor(left / 128)) seconds.push(left % 128 + (left > 127 ? 128 : 0))
-  const put = db.prepare('INSERT INTO steps VALUES (?, ?, ?, ?)'); put.run(0, 14, null, Buffer.from('go')); put.run(1, kind, at === null ? null : Buffer.from([0x0a, seconds.length + 3, 0x08, ...seconds, 0x10, 0x05]), Buffer.from(payload))
+  const seconds: number[] = []; for (let left = typeof at === 'number' ? Math.floor(at / 1000) : 0; left > 0; left = Math.floor(left / 128)) seconds.push(left % 128 + (left > 127 ? 128 : 0))
+  const put = db.prepare('INSERT INTO steps VALUES (?, ?, ?, ?)'); put.run(0, 14, null, Buffer.from('go')); put.run(1, kind, typeof at === 'number' ? Buffer.from([0x0a, seconds.length + 3, 0x08, ...seconds, 0x10, 0x05]) : at, Buffer.from(payload)); if (then !== undefined) put.run(2, then, null, Buffer.from('on it'))
   if (isHeld) open.push(async () => { db.close() }); else db.close()
 }
 /** Node on Windows uses USERPROFILE for homedir(). Keep the reporter out of the developer's real conversations. */
@@ -179,19 +179,19 @@ it('an open conversation of Antigravity\'s stands where its last step leaves it'
 
 it('a round of Antigravity\'s that was turned away stands in the conversation\'s database alone: for want of quota and until when, or as an error once it no longer tries again', () => {
   const { home } = machine(), ago = (minutes: number): number => Date.now() - minutes * MINUTE, back = '2026-01-09T04:33:35Z', quota = 'RESOURCE_EXHAUSTED (code 429): quota reached', away = 'UNAVAILABLE (code 503)'
-  for (const id of ['until', 'held', 'no moment', 'gave up', 'tries again', 'its time unknown', 'at work', 'stopped here', 'no database', 'unreadable']) conversation(home, id, [{ type: 'PLANNER_RESPONSE', content: 'on it' }, { type: 'USER_INPUT', content: 'go on' }])
+  for (const id of ['until', 'held', 'no moment', 'no time', 'gave up', 'tries again', 'its time unknown', 'another shape', 'another field', 'cut short', 'went on', 'at work', 'stopped here', 'no database', 'unreadable']) conversation(home, id, [{ type: 'PLANNER_RESPONSE', content: 'on it' }, { type: 'USER_INPUT', content: 'go on' }])
   conversation(home, 'answered', [{ type: 'PLANNER_RESPONSE', content: 'done' }])
   for (const id of ['until', 'answered']) lastStep(home, id, 17, `${quota} {"quotaResetTimeStamp": "${back}"}`); lastStep(home, 'held', 17, `${quota} {"quotaResetTimeStamp": "${back}"}`, { isHeld: true })
-  lastStep(home, 'no moment', 17, quota, { at: ago(0) }); lastStep(home, 'at work', 15, quota)
+  lastStep(home, 'no moment', 17, quota, { at: ago(0) }); lastStep(home, 'no time', 17, quota, { at: null }); lastStep(home, 'at work', 15, quota); lastStep(home, 'went on', 17, quota, { then: 15 })
   // The log stands still while an answer is awaited: how long ago it was turned away is told by that step alone.
-  lastStep(home, 'gave up', 17, away, { at: ago(3) }); lastStep(home, 'tries again', 17, away, { at: ago(1) }); lastStep(home, 'its time unknown', 17, away, { at: null })
+  lastStep(home, 'gave up', 17, away, { at: ago(3) }); lastStep(home, 'tries again', 17, away, { at: ago(1) }); lastStep(home, 'its time unknown', 17, away, { at: null }); lastStep(home, 'another shape', 17, away, { at: Buffer.from([0x12, 0x02, 0x08, 0x05]) }); lastStep(home, 'another field', 17, away, { at: Buffer.from([0x0a, 0x02, 0x10, 0x05]) }); lastStep(home, 'cut short', 17, away, { at: Buffer.from([0x0a, 0x06, 0x08, 0x85, 0x85]) })
   lastStep(home, 'stopped here', 17, quota); report.turnIsOver('stopped here', statSync(join(home, '.gemini', 'antigravity-cli', 'brain', 'stopped here', '.system_generated', 'logs', 'transcript_full.jsonl')).size)
   const dir = join(home, '.gemini', 'antigravity-cli', 'conversations'); writeFileSync(join(dir, 'unreadable.db'), 'x'.repeat(5000)); truncateSync(join(dir, 'until.db'), 100 * 1024 * 1024) // those of long talks are far larger than that
   const there = readdirSync(dir).sort()
   const rows = antigravitySessions(home), of = (id: string): Line => { const { id: _, pid: __, harness: ___, name: ____, said: _____, mtimeMs: ______, ...rest } = rows.find(r => r.id === `antigravity:${id}`)!; return rest }
   for (const id of ['until', 'held']) expect(of(id), id).toEqual({ state: 'stopped', why: 'limit', until: Date.parse(back) })
-  expect(of('no moment')).toEqual({ state: 'stopped', why: 'limit' }); expect(of('gave up')).toEqual({ state: 'stopped', why: 'error' }); for (const id of ['answered', 'stopped here']) expect(of(id), id).toEqual({ state: 'idle' })
-  for (const id of ['tries again', 'its time unknown', 'at work', 'no database', 'unreadable']) expect(of(id), id).toMatchObject({ state: 'working', since: expect.any(Number) })
+  for (const id of ['no moment', 'no time']) expect(of(id), id).toEqual({ state: 'stopped', why: 'limit' }); expect(of('gave up')).toEqual({ state: 'stopped', why: 'error' }); for (const id of ['answered', 'stopped here']) expect(of(id), id).toEqual({ state: 'idle' })
+  for (const id of ['tries again', 'its time unknown', 'another shape', 'another field', 'cut short', 'went on', 'at work', 'no database', 'unreadable']) expect(of(id), id).toMatchObject({ state: 'working', since: expect.any(Number) })
   // Reading left nothing behind in that folder.
   expect(readdirSync(dir).sort()).toEqual(there)
 })

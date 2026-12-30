@@ -18,8 +18,8 @@ const LOST_MS = 30 * 60_000
 const TALK_MS = 3 * 60_000
 /** Grace window after sending a goal prompt before an idle row with no answer/error is treated as user-stopped (covers log-write -> status-working lag). */
 export const GRACE_MS = 15_000
-/** One that has not been told of for so long is forgotten. */
-const FORGOTTEN_MS = 7 * 24 * 60 * 60_000
+/** One that went no further for so long is forgotten; while it is active, that counts from the day its session was last seen to run. */
+const DAY_MS = 24 * 60 * 60_000, FORGOTTEN_MS = 7 * DAY_MS
 
 /** What follows `/goal`; undefined for any other text. */
 export const goalAsked = text => /^\/(?:goal|目标)(?=$|\s)(.*)$/s.exec(String(text).trim())?.[1].trim()
@@ -170,6 +170,8 @@ export function standingGoals(folder, log, { say, letIn, placeOf, after, canGoal
     command,
     /** Somebody has stopped the session on the owner's page: its goal does not set it going again. */
     pause: id => { clearGrace(id); const goal = all.get(id); if (goal?.state === 'active') set(id, stopped(goal, 'paused')) },
+    /** Whether the owner has just said that the goal of a session goes on, and it has not yet. */
+    goesOn: id => all.get(id)?.next === 0,
     /** How far the goal of a session is, for its row. */
     of: id => { const goal = all.get(id); return goal === undefined ? {} : { goal: { state: goal.state, ...(goal.why === undefined ? {} : { why: goal.why }), rounds: goal.rounds, maxRounds: goal.maxRounds } } },
     /** Take the next step for each session that is due, as the rows of a report show them. */
@@ -184,7 +186,9 @@ export function standingGoals(folder, log, { say, letIn, placeOf, after, canGoal
         busy.add(row.id)
         void step(row.id, goal, what).catch(error => { log(`the goal of ${row.id} did not go on: ${error.message}`) }).finally(() => { busy.delete(row.id) })
       }
-      const old = [...all].filter(([, goal]) => clock() - goal.at > FORGOTTEN_MS)
+      const last = goal => Math.max(goal.at, goal.seen ?? 0)
+      for (const { id, why } of rows) { const goal = all.get(id); if (goal?.state === 'active' && why !== 'exited' && clock() - last(goal) > DAY_MS) set(id, { ...goal, seen: clock() }) }
+      const old = [...all].filter(([, goal]) => clock() - last(goal) > FORGOTTEN_MS)
       if (old.length > 0) { for (const [id] of old) { clearGrace(id); all.delete(id) } keep() }
     },
   }

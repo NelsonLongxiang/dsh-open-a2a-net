@@ -12,6 +12,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { gunzipSync } from 'node:zlib'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { endOf, goalAsked, standingGoals } from '../../cli/goals.mjs'
 import { MachineReports, readMachineReport } from '../../src/machine-reports.ts'
@@ -257,6 +258,19 @@ describe('standingGoals lifecycle, guards, backoff, restart, Esc, and browser re
     await g.command({ session: CODEX_ID, text: '/goal resume', browser: BROWSER_MARK, speaker: OWNER, request_id: 'q-2' })
     await hours(0, 2); await hours(30, 2); await hours(1, 3)
     expect(g.of(CODEX_ID)).toEqual({ goal: { state: 'active', rounds: 3, maxRounds: 20 } })
+  })
+
+  it('is forgotten after seven days without a round, unless it is active and its session was seen to run in that time', async () => {
+    const DAY = 24 * 3_600_000, until = 1_760_000_000_000 + 10 * DAY, limit = { state: 'stopped', why: 'limit', until }
+    for (const [what, row, isPaused, kept] of [['waits for its quota', limit, false, true], ['paused', limit, true, false], ['its program has ended', { state: 'stopped', why: 'exited' }, false, false], ['gone from the list', undefined, false, false]] as const) {
+      const h = harness(), g = h.make()
+      await g.command({ session: CODEX_ID, text: '/goal 跑完回归', browser: BROWSER_MARK, speaker: OWNER, request_id: 'f-1' })
+      if (isPaused) g.pause(CODEX_ID)
+      for (let hour = 0; hour < 8 * 24; hour += 6) { h.advance(6 * 3_600_000); g.look(row === undefined ? [] : [h.row(row)]) }
+      // A round in which its program's sessions could not be read, and this program started anew.
+      g.look([]); const again = h.make(); again.look([])
+      expect(again.of(CODEX_ID), what).toEqual(kept ? { goal: { state: 'active', rounds: 1, maxRounds: 20 } } : {})
+    }
   })
 
   it('does not touch a half-typed draft in Claude Code window (noDraft: true) and resumes cleanly once the draft is cleared', async () => {
@@ -553,6 +567,30 @@ describe('host integration: commands: true gate, can.goal eligibility, and ambig
     await vi.waitFor(() => { expect(desk.typed()).toHaveLength(1) })
     const saved2 = JSON.parse(readFileSync(join(folder, 'goals.json'), 'utf8')) as Record<string, any>
     expect(saved2[desk.id]).toMatchObject({ state: 'active', rounds: 2 })
+  })
+
+  it('words held for a session out of quota are typed as soon as its goal is told to go on', async () => {
+    const desk = deskWith({ harness: 'claude-code', by: 'tmux' }), folder = join(desk.home, 'cli'), now = Date.now(), goals = join(folder, 'goals.json')
+    vi.stubEnv('PATH', desk.path); vi.stubEnv('SystemRoot', desk.windows); vi.resetModules(); mkdirSync(folder)
+    const { reporter } = await import('../../cli/reporter.mjs')
+    writeFileSync(join(folder, 'browsers.json'), JSON.stringify({ [MARK]: { name: BROWSER_MARK.name, allowed: true, at: 1 } }))
+    writeFileSync(join(folder, 'held-queue.json'), JSON.stringify([{ said: 'r-1', session: desk.id, at: now, words: 'w', text: 'and the index too', browser: BROWSER_MARK, speaker: OWNER, atConsole: false }]))
+    desk.log({ type: 'assistant', timestamp: new Date(now - 60_000).toISOString(), isApiErrorMessage: true, error: 'rate_limit', quotaLimits: { resetsAt: now / 1000 + 3 * 3600 }, message: { role: 'assistant', content: [{ type: 'text', text: 'limit reached' }] } })
+    const goal = { state: 'active', rounds: 1, maxRounds: 20, zh: true, by: { browser: BROWSER_MARK, speaker: OWNER }, request: 'g-1', asked: 'g-1', at: now - 5 * 60_000, quiet: 0 }
+    const once = async () => {
+      const rows: Array<Record<string, any>> = []
+      await reporter({
+        homeName: 'test-home', machine: { id: '112233445566', name: 'mac' }, home: 'aabbccddeeff', files: desk.home, folder, says: true, sources: ['claude-code'],
+        fails: (m: string) => { throw new Error(m) }, bytes: async () => undefined,
+        call: async (_method: string, _path: string, body: unknown, _ms: number, headers?: Record<string, string>) => { rows.push(...JSON.parse(headers?.['Content-Encoding'] === 'gzip' ? gunzipSync(body as Buffer).toString('utf8') : String(body)).sessions); return { ok: true } },
+      }).once()
+      return rows[0]
+    }
+    writeFileSync(goals, JSON.stringify({ [desk.id]: goal }))
+    expect(await once()).toMatchObject({ id: desk.id, state: 'stopped', why: 'limit', until: expect.any(Number) }); await new Promise(r => setTimeout(r, 300))
+    expect(desk.typed()).toEqual([])
+    writeFileSync(goals, JSON.stringify({ [desk.id]: { ...goal, next: 0 } }))
+    await once(); await vi.waitFor(() => { expect(desk.typed()).toEqual([expect.stringContaining('and the index too')]) }, 5_000)
   })
 
   it('browserGate shares one allowed() check between gate() and knows(): a codex-only grant cannot escalate into --say window typing or goal nudges', async () => {
