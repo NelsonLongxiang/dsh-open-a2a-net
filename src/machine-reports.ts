@@ -58,6 +58,8 @@ export interface ReportedSession {
   /** `working`, `idle`, or `stopped` with a `why`: `limit`, `error`, `dialog`, `exited`. */
   readonly state: string
   readonly why?: string
+  /** When the limit that stopped it is over, as its harness was told. */
+  readonly until?: number
   /** Since when it has been at work. */
   readonly since?: number
   /** When it last did something while at work. */
@@ -178,6 +180,7 @@ function readSession(value: unknown): ReportedSession | string {
   if (!text(name, 200)) return 'name'
   if (typeof s.state !== 'string' || !WORD.test(s.state)) return 'state'
   if (s.why !== undefined && (typeof s.why !== 'string' || !WORD.test(s.why))) return 'why'
+  if (s.until !== undefined && !time(s.until)) return 'until'
   if (s.since !== undefined && !time(s.since)) return 'since'
   if (s.activeAt !== undefined && !time(s.activeAt)) return 'activeAt'
   const failed = s.failed === undefined ? undefined : object(s.failed)
@@ -200,7 +203,7 @@ function readSession(value: unknown): ReportedSession | string {
   }
   const memory = readSessionMemory(s.memory)
   return {
-    id: s.id, name, harness: s.harness, state: s.state, ...(s.why !== undefined ? { why: s.why } : {}), ...(s.since !== undefined ? { since: s.since as number } : {}),
+    id: s.id, name, harness: s.harness, state: s.state, ...(s.why !== undefined ? { why: s.why } : {}), ...(s.why === 'limit' && s.until !== undefined ? { until: s.until as number } : {}), ...(s.since !== undefined ? { since: s.since as number } : {}),
     ...(s.activeAt !== undefined ? { activeAt: s.activeAt as number } : {}),
     ...(failed !== undefined ? { failed: { code: failed.code as string, at: failed.at as number, ...(failed.after !== undefined ? { after: failed.after as number } : {}) } } : {}),
     ...(waiting.length > 0 ? { waiting: waiting.map(m => ({ what: m.what as string, ...(m.by !== undefined ? { by: m.by as string } : {}), since: m.since as number, ...(m.seq !== undefined ? { seq: m.seq as number } : {}), ...(m.key !== undefined ? { key: m.key as string, ...asked(m.questions) } : {}) })) } : {}),
@@ -305,8 +308,8 @@ export class MachineReports {
   /** Every reported session with its machine and who told of it; those nobody has told of for too long are `lost`. */
   sessions(): readonly SessionElsewhere[] {
     const now = this.now()
-    const rows: SessionElsewhere[] = [...this.last].filter(([, row]) => now - row.seenAt <= MACHINE_FORGOTTEN_MS).flatMap(([reporter, { machine, seenAt, sessions, images, renames }]) => sessions.map(({ why, since, activeAt, failed, asks, queued, ...session }) => ({
-      ...session, ...(now - seenAt > MACHINE_LOST_MS ? { state: 'lost' } : { ...(why === undefined ? {} : { why }), ...(since === undefined ? {} : { since }), ...(activeAt === undefined ? {} : { activeAt }), ...(failed === undefined ? {} : { failed }), ...(asks === undefined ? {} : { asks }), ...(queued === undefined ? {} : { queued }) }), machine: { ...machine, seenAt }, reporter, ...(images === true ? { images: true as const } : {}), ...(renames === true ? { renames: true as const } : {}),
+    const rows: SessionElsewhere[] = [...this.last].filter(([, row]) => now - row.seenAt <= MACHINE_FORGOTTEN_MS).flatMap(([reporter, { machine, seenAt, sessions, images, renames }]) => sessions.map(({ why, until, since, activeAt, failed, asks, queued, ...session }) => ({
+      ...session, ...(now - seenAt > MACHINE_LOST_MS ? { state: 'lost' } : { ...(why === undefined ? {} : { why }), ...(until === undefined ? {} : { until }), ...(since === undefined ? {} : { since }), ...(activeAt === undefined ? {} : { activeAt }), ...(failed === undefined ? {} : { failed }), ...(asks === undefined ? {} : { asks }), ...(queued === undefined ? {} : { queued }) }), machine: { ...machine, seenAt }, reporter, ...(images === true ? { images: true as const } : {}), ...(renames === true ? { renames: true as const } : {}),
     })))
     const seen = new Set<string>(), repeated = new Set<string>()
     for (const { id } of rows) { if (seen.has(id)) repeated.add(id); seen.add(id) }

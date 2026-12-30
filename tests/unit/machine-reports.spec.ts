@@ -61,6 +61,12 @@ describe('a report', () => {
     expect(told({ ...ways, more: true })).toEqual(ways); expect(told({ ...ways, steer: 1, stop: 'No server' })).toEqual({ queue: true }); for (const bad of [undefined, null, 'x', [], {}, { steer: false }]) expect(told(bad), JSON.stringify(bad)).toBeUndefined()
   })
 
+  it('takes until when a limit has stopped a session, of no other', () => {
+    const until = T0 + 60_000
+    expect(taken(session({ state: 'stopped', why: 'limit', until })).report.sessions[0]).toMatchObject({ why: 'limit', until }); expect(taken(session({ state: 'stopped', why: 'error', until })).report.sessions[0]).not.toHaveProperty('until')
+    expect(taken(session({ state: 'stopped', why: 'limit', until: 'soon' })).left).toEqual([{ at: 0, field: 'until' }])
+  })
+
   it('keeps rename on eligible sessions and strips it on held, exited, dialog, or muted window rows', () => {
     expect(taken(session({ say: true, rename: true })).report.sessions[0]!.rename).toBe(true)
     expect(taken({ id: 'codex:019b0000-0000-7000-8000-000000000001', harness: 'codex', name: 'c', state: 'idle', rename: true }).report.sessions[0]!.rename).toBe(true)
