@@ -573,8 +573,8 @@ describe('reporter-held window queue (TASK-172 Step 2)', () => {
     writeFileSync(join(ccProj, `${idNoHeld}.jsonl`), JSON.stringify({ type: 'assistant', timestamp: new Date(now).toISOString(), message: { content: [{ type: 'text', text: 'hi' }] } }) + '\n')
 
     // Put `no-typing` flag + already-held messages (including an EXPIRED `lost` item on sessInbox!) + browser grants
-    const WRONG_DEST_BROWSER = { name: 'WrongDest', mark: 'wrongdest-browser-mark-0001' }
-    const UNAPPROVED_BROWSER = { name: 'Unknown', mark: 'unapproved-browser-mark-0001' }
+    const WRONG_DEST_BROWSER = { name: 'WrongDest', mark: 'd'.repeat(64) }
+    const UNAPPROVED_BROWSER = { name: 'Unknown', mark: 'e'.repeat(64) }
     writeFileSync(join(folder, 'no-typing'), '')
     writeFileSync(join(folder, 'browsers.json'), JSON.stringify({
       [MARK]: { name: 'Chrome', allowed: true, destinations: ['claude-code'], at: now },
@@ -665,9 +665,9 @@ describe('reporter-held window queue (TASK-172 Step 2)', () => {
 
       // Unapproved browser and wrong-destination browser MUST be rejected on does recall!
       const recUnapproved = await sendAsk('does', { id: 'ask-rec-unapp', browser: UNAPPROVED_BROWSER, request: 'rc-unapp', does: { do: 'recall', session: sessInbox, said: 'r-inbox-1', speaker: OWNER, by: 'del-A' } })
-      expect(recUnapproved.did).toMatchObject({ ok: false })
+      expect(recUnapproved.did).toMatchObject({ ok: false, code: 'browser-asks' })
       const recWrongDest = await sendAsk('does', { id: 'ask-rec-wdest', browser: WRONG_DEST_BROWSER, request: 'rc-wdest', does: { do: 'recall', session: sessInbox, said: 'r-inbox-1', speaker: OWNER, by: 'del-A' } })
-      expect(recWrongDest.did).toMatchObject({ ok: false })
+      expect(recWrongDest.did).toMatchObject({ ok: false, code: 'browser-asks' })
 
       // Recall BOTH already-held messages AND the expired `lost` item on the real inbox route (where hasHeld becomes false once r-inbox-1 is gone!)
       const rec1 = await sendAsk('does', { id: 'ask-rec-1', browser: BROWSER, request: 'rc-1', does: { do: 'recall', session: sessStandalone, said: 'r-stand-1', speaker: OWNER, by: 'del-A' } })

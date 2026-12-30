@@ -64,6 +64,8 @@ it('lists owner and non-owner unread sayings in FIFO order (non-owner with from 
   // Older page (with before=) omits queued
   expect(await h.call('GET', `user/session?id=${HAS}&format=events&before=1&limit=10`, undefined, read)).not.toHaveProperty('queued')
 
+  // The session is loaded anew: what waits in it stays as it is
+  h.has.agent.session.events.push({ type: 'session/end-seed', time: Date.now(), data: {} })
   // Recall the first duplicate (r-dup-1): removes ONLY r-dup-1, leaving all other items in exact order
   const r1 = await h.call('POST', 'user/session/recall', { id: HAS, said: 'r-dup-1', speaker: OWNER, request_id: 'rc-1' }, voice)
   expect(r1).toEqual({ status: 200, ok: true, id: HAS, recalled: true, request_id: 'rc-1' })
@@ -267,7 +269,7 @@ it('handles corrupt/malformed kept-recalled.json, unwritable dir, >200 eviction 
   }
 })
 
-it('does not guess canceled queue indices on truncated >2 MiB logs (plain .jsonl and .jsonl.zstd) before session/end-seed, while still recognizing read messages', async () => {
+it('tells from the end of a >2 MiB log (plain .jsonl and .jsonl.zstd) what was queued there and is taken back or read, and nothing of what was queued before', async () => {
   const homeDir = known()
   const h1 = await host({ home: homeDir })
   const voiceA = h1.token('session.owner-voice')
@@ -285,7 +287,7 @@ it('does not guess canceled queue indices on truncated >2 MiB logs (plain .jsonl
   const tailRead = ownerMsg('m-read', 'r-tail-read', 'read owner msg')
   const padLine = JSON.stringify({ type: 'assistant/text', time: 1_700_000_000_100, data: { text: 'p'.repeat(4000) } })
 
-  // 1) Plain >2.5 MiB .jsonl log with pre-tail queue residuals and splice before any session/end-seed
+  // 1) Plain >2.5 MiB .jsonl log with pre-tail queue residuals
   const lines: string[] = [
     JSON.stringify({ type: 'session/header', id: HAS }),
     JSON.stringify({ type: 'agent/inbox/spliced', time: 1_700_000_000_001, data: { target: 'next-turn', start: 0, inserted: [earlyCancel, preTailResidual] } }),
@@ -312,7 +314,31 @@ it('does not guess canceled queue indices on truncated >2 MiB logs (plain .jsonl
   expect(await h2.call('POST', 'user/session/recall', { id: HAS, said: 'r-tail-read', speaker: OWNER, request_id: 'rc-read' }, voiceA))
     .toEqual({ status: 200, ok: true, id: HAS, recalled: false, why: 'read', request_id: 'rc-read' })
 
-  // 2) Compressed .jsonl.zstd log with >4096 frames (droppedFrames > 0) and pre-seed splice in tail:
+  // What is queued there is found again by its place, over a load of the session too: what is taken back from in front of it is not it.
+  const later = ownerMsg('m-later', 'r-later', 'queued behind what is not known')
+  lines.push(
+    JSON.stringify({ type: 'agent/inbox/spliced', time: 1_700_000_000_600, data: { target: 'next-turn', start: 1, inserted: [later] } }),
+    JSON.stringify({ type: 'session/end-seed', time: 1_700_000_000_601, data: {} }),
+    JSON.stringify({ type: 'agent/inbox/spliced', time: 1_700_000_000_602, data: { target: 'next-turn', start: 0, removedCount: 1, inserted: [], outcome: 'canceled' } }),
+  )
+  writeFileSync(join(sessionsDir, 'session.v1.jsonl'), lines.join('\n') + '\n', 'utf8')
+  expect(await h2.call('POST', 'user/session/recall', { id: HAS, said: 'r-later', speaker: OWNER, request_id: 'rc-later' }, voiceA))
+    .toEqual({ status: 200, ok: true, id: HAS, recalled: false, why: 'gone', request_id: 'rc-later' })
+  lines.push(JSON.stringify({ type: 'agent/inbox/spliced', time: 1_700_000_000_603, data: { target: 'next-turn', start: 0, removedCount: 1, inserted: [], outcome: 'canceled' } }))
+  writeFileSync(join(sessionsDir, 'session.v1.jsonl'), lines.join('\n') + '\n', 'utf8')
+  expect(await h2.call('POST', 'user/session/recall', { id: HAS, said: 'r-later', speaker: OWNER, request_id: 'rc-later-2' }, voiceA))
+    .toEqual({ status: 200, ok: true, id: HAS, recalled: true, replayed: true, request_id: 'rc-later-2' })
+  // What goes into the turn at hand waits in a line of its own, with places of its own.
+  lines.push(
+    JSON.stringify({ type: 'agent/inbox/spliced', time: 1_700_000_000_610, data: { target: 'next-step', start: 0, inserted: [ownerMsg('m-step', 'r-step', 'for the turn at hand')] } }),
+    JSON.stringify({ type: 'agent/inbox/spliced', time: 1_700_000_000_611, data: { target: 'next-turn', start: 0, inserted: [preTailResidual] } }),
+    JSON.stringify({ type: 'agent/inbox/spliced', time: 1_700_000_000_612, data: { target: 'next-step', start: 0, removedCount: 1, inserted: [], outcome: 'canceled' } }),
+  )
+  writeFileSync(join(sessionsDir, 'session.v1.jsonl'), lines.join('\n') + '\n', 'utf8')
+  expect(await h2.call('POST', 'user/session/recall', { id: HAS, said: 'r-step', speaker: OWNER, request_id: 'rc-step' }, voiceA))
+    .toEqual({ status: 200, ok: true, id: HAS, recalled: true, replayed: true, request_id: 'rc-step' })
+
+  // 2) Compressed .jsonl.zstd log with >4096 frames:
   //    MUST NOT mis-attribute `r-tail-not-canceled` as canceled, and MUST still recognize `r-tail-read` as read!
   rmSync(join(sessionsDir, 'session.v1.jsonl'), { force: true })
   const headFrame = zstdCompressSync(Buffer.from(
@@ -376,9 +402,16 @@ it('returns recalled:true replayed:true after host restart from durable DSH canc
   // Persist the session's event log to disk where findSessionLogPath finds it (<home>/sessions/<ws>/<id>/session.v1.jsonl), then start a brand-new host (cold/unloaded session)
   const sessionsDir = join(homeDir, 'sessions', 'ws-1', HAS)
   mkdirSync(sessionsDir, { recursive: true })
+  // It was loaded anew after each of them. Of the last one another's was taken back in front of it, it was replaced in its place, and then a round took it, which has not begun yet.
+  const LOADED = JSON.stringify({ type: 'session/end-seed', time: Date.now(), data: {} }), taken = { ...readMsg, id: 'm-taken', source: { ...(readMsg as unknown as { source: object }).source, requestId: 'r-taken' } }
+  const spliced = (data: object): object => ({ type: 'agent/inbox/spliced', time: Date.now(), data: { target: 'next-turn', inserted: [], ...data } })
   const logLines = [
     JSON.stringify({ type: 'session/header', id: HAS }),
-    ...(h1.has.agent.session.events as unknown[]).map(ev => JSON.stringify(ev)),
+    ...[
+      ...h1.has.agent.session.events as unknown[],
+      spliced({ start: 0, inserted: [words('m-front', 'in front', 'a2a-relay')] }), spliced({ start: 1, inserted: [taken] }), spliced({ start: 0, removedCount: 1, outcome: 'canceled' }),
+      spliced({ start: 0, removedCount: 1, inserted: [taken], outcome: 'canceled' }), spliced({ start: 0, removedCount: 1 }),
+    ].flatMap(ev => [JSON.stringify(ev), LOADED]),
   ]
   writeFileSync(join(sessionsDir, 'session.v1.jsonl'), logLines.join('\n') + '\n', 'utf8')
 
@@ -387,10 +420,103 @@ it('returns recalled:true replayed:true after host restart from durable DSH canc
   expect(await h2.call('POST', 'user/session/recall', { id: HAS, said: 'r-persist-1', speaker: OWNER, request_id: 'rc-p1' }, voiceA)).toEqual({ status: 200, ok: true, id: HAS, recalled: true, replayed: true, request_id: 'rc-p1' })
   expect(await h2.call('POST', 'user/session/recall', { id: HAS, said: 'r-persist-1', speaker: OWNER, request_id: 'rc-p1-again' }, voiceA)).toEqual({ status: 200, ok: true, id: HAS, recalled: true, replayed: true, request_id: 'rc-p1-again' })
 
+  expect(await h2.call('POST', 'user/session/recall', { id: HAS, said: 'r-taken', speaker: OWNER, request_id: 'rc-taken' }, voiceA)).toEqual({ status: 200, ok: true, id: HAS, recalled: false, why: 'gone', request_id: 'rc-taken' })
+
   // Another delegate (voiceB) gets gone for BOTH canceled and offline-read messages (never leaks replayed or read)
   expect(await h2.call('POST', 'user/session/recall', { id: HAS, said: 'r-persist-1', speaker: OWNER, request_id: 'rc-b1' }, voiceB)).toEqual({ status: 200, ok: true, id: HAS, recalled: false, why: 'gone', request_id: 'rc-b1' })
   expect(await h2.call('POST', 'user/session/recall', { id: HAS, said: 'r-read-1', speaker: OWNER, request_id: 'rc-b2' }, voiceB)).toEqual({ status: 200, ok: true, id: HAS, recalled: false, why: 'gone', request_id: 'rc-b2' })
 
   // Original delegate (voiceA) gets why:'read' from the offline disk log
   expect(await h2.call('POST', 'user/session/recall', { id: HAS, said: 'r-read-1', speaker: OWNER, request_id: 'rc-a-read' }, voiceA)).toEqual({ status: 200, ok: true, id: HAS, recalled: false, why: 'read', request_id: 'rc-a-read' })
+})
+
+it('says taken back only of words that wait nowhere any more, whatever happened to the queues', async () => {
+  const home = known(), h1 = await host({ home }), voice = h1.token('session.owner-voice'), dir = join(home, 'sessions', 'ws-1', HAS), log = join(dir, 'session.v1.jsonl')
+  expect(await h1.call('POST', 'user/session/prompt', { id: HAS, mode: 'queue', text: 'the words', speaker: OWNER, request_id: 'r-1' }, voice)).toMatchObject({ ok: true })
+  const its = h1.has.agent.inbox.nextTurn[0]!, again = { ...its, id: 'm-again' }, other = words('m-other', 'other', 'user'), another = words('m-another', 'another', 'user'), C = 'canceled', T = 'next-turn', S = 'next-step'
+  const BACK = { recalled: true, replayed: true }, NOT = { recalled: false, why: 'gone' }
+  type Splice = readonly [target: string, start: number, removed: number, inserted: readonly object[], outcome?: string]
+  const courses: ReadonlyArray<readonly [what: string, told: object, ...splices: Splice[]]> = [
+    ['another is put in front of it and is taken back', NOT, [T, 0, 0, [its]], [T, 0, 0, [other]], [T, 0, 1, [], C]],
+    ['another is put in front of it, and it is taken back', BACK, [T, 0, 0, [its]], [T, 0, 0, [other]], [T, 1, 1, [], C]],
+    ['another is put behind it and is taken back', NOT, [T, 0, 0, [its]], [T, 1, 0, [other]], [T, 1, 1, [], C]],
+    ['it stands second, and all are taken back at once', BACK, [T, 0, 0, [other]], [T, 1, 0, [its]], [T, 0, 2, [], C]],
+    ['it stands second, and a round takes both', NOT, [T, 0, 0, [other]], [T, 1, 0, [its]], [T, 0, 2, []]],
+    ['it comes as the second of two, and the first is taken back', NOT, [T, 0, 0, [other, its]], [T, 0, 1, [], C]],
+    ['it comes as the second of two and is taken back', BACK, [T, 0, 0, [other, its]], [T, 1, 1, [], C]],
+    ['a round took it, and another in its place is taken back', NOT, [T, 0, 0, [its]], [T, 0, 1, []], [T, 0, 0, [other]], [T, 0, 1, [], C]],
+    ['it was taken back, and a round takes another in its place', BACK, [T, 0, 0, [its]], [T, 0, 1, [], C], [T, 0, 0, [other]], [T, 0, 1, []]],
+    ['a round took it, and the one behind it is taken back', NOT, [T, 0, 0, [its]], [T, 1, 0, [other]], [T, 0, 1, []], [T, 0, 1, [], C]],
+    ['it was taken back, and a round takes the one behind it', BACK, [T, 0, 0, [its]], [T, 1, 0, [other]], [T, 0, 1, [], C], [T, 0, 1, []]],
+    ['what stands in front of it is replaced', NOT, [T, 0, 0, [other]], [T, 1, 0, [its]], [T, 0, 1, [another], C]],
+    ['it is replaced in its place and still waits', NOT, [T, 0, 0, [its]], [T, 0, 1, [its], C]],
+    ['it goes over into the turn at hand and still waits', NOT, [T, 0, 0, [its]], [T, 0, 1, [], C], [S, 0, 0, [its]]],
+    ['it goes over into the turn at hand and is taken back there', BACK, [T, 0, 0, [its]], [T, 0, 1, [], C], [S, 0, 0, [its]], [S, 0, 1, [], C]],
+    ['it is taken out and queued anew', NOT, [T, 0, 0, [its]], [T, 0, 1, [], C], [T, 0, 0, [its]]],
+    ['a round took it and gives it back', NOT, [T, 0, 0, [its]], [T, 0, 1, []], [T, 0, 0, [its]]],
+    ['a round took it and gives it back, and it is taken back', BACK, [T, 0, 0, [its]], [T, 0, 1, []], [T, 0, 0, [its]], [T, 0, 1, [], C]],
+    ['it stands in both queues, and is taken back in one', NOT, [T, 0, 0, [its]], [S, 0, 0, [its]], [T, 0, 1, [], C]],
+    ['it was queued twice, and the first is taken back', NOT, [T, 0, 0, [its]], [T, 1, 0, [again]], [T, 0, 1, [], C]],
+    ['it was queued twice, and the second is taken back', NOT, [T, 0, 0, [its]], [T, 1, 0, [again]], [T, 1, 1, [], C]],
+    ['it was queued twice, a round took the first, and the second is taken back', NOT, [T, 0, 0, [its]], [T, 1, 0, [again]], [T, 0, 1, []], [T, 0, 1, [], C]],
+    ['it was queued twice, and one after the other is taken back', BACK, [T, 0, 0, [its]], [T, 1, 0, [again]], [T, 1, 1, [], C], [T, 0, 1, [], C]],
+    ['it comes twice at once, and the first is taken back', NOT, [T, 0, 0, [its, again]], [T, 0, 1, [], C]],
+  ]
+  // The list of a host does not always tell what waits in a session that it has not loaded.
+  const h2 = await host({ home, stored: {} }), recall = async (request_id: string): Promise<object> => await h2.call('POST', 'user/session/recall', { id: HAS, said: 'r-1', speaker: OWNER, request_id }, voice)
+  const rowsOf = (splices: readonly Splice[]): string => [{ type: 'session/header', id: HAS }, ...splices.map(([target, start, removed, inserted, outcome]) => ({ type: 'agent/inbox/spliced', time: 1, data: { target, start, ...(removed > 0 ? { removedCount: removed } : {}), inserted, ...(outcome === undefined ? {} : { outcome }) } }))].map(row => JSON.stringify(row)).join('\n') + '\n'
+  mkdirSync(dir, { recursive: true })
+  for (const [i, [what, told, ...splices]] of courses.entries()) {
+    writeFileSync(log, rowsOf(splices))
+    expect(await recall(`rc-${String(i)}`), what).toEqual({ status: 200, ok: true, id: HAS, request_id: `rc-${String(i)}`, ...told })
+  }
+  // A log that cannot be read tells nothing.
+  rmSync(log); mkdirSync(log)
+  expect(await recall('rc-broken')).toMatchObject({ status: 200, ...NOT })
+}, 20_000)
+
+/** The same request was queued once more after a restart of the host, behind another's words. */
+async function queuedTwice() {
+  const home = known(), h1 = await host({ home }), voice = h1.token('session.owner-voice'), says = { id: HAS, mode: 'queue', text: 'the words', speaker: OWNER, request_id: 'r-1' }
+  expect(await h1.call('POST', 'user/session/prompt', says, voice)).toMatchObject({ ok: true })
+  const h = await host({ home }), first = h1.has.agent.inbox.nextTurn[0]!; h.has.put('next-turn', first); h.has.put('next-turn', words('m-other', 'other', 'user'))
+  await h.call('POST', 'user/session/prompt', says, voice); expect(h.has.heard()).toEqual(['the words', 'other', 'the words'])
+  return { h, first, recall: async (request_id: string): Promise<object> => await h.call('POST', 'user/session/recall', { id: HAS, said: 'r-1', speaker: OWNER, request_id }, voice), told: () => h.audit().filter(({ action }) => action === 'recall').map(({ phase, outcome, why }) => [phase, outcome, why]) }
+}
+
+it('takes back all of it when the same request was queued twice', async () => {
+  const { h, recall, told } = await queuedTwice()
+  expect(await recall('rc-1')).toEqual({ status: 200, ok: true, id: HAS, recalled: true, request_id: 'rc-1' }); expect(h.has.heard()).toEqual(['other'])
+  expect(await recall('rc-2')).toEqual({ status: 200, ok: true, id: HAS, recalled: true, replayed: true, request_id: 'rc-2' }); expect(told()).toEqual([['accepted', 'recalled', undefined], ['accepted', 'recalled', undefined]])
+})
+
+it('of a request that was queued twice says that it is read when the session has had it once, and takes back the other', async () => {
+  const { h, first, recall, told } = await queuedTwice(), READ = { status: 200, ok: true, id: HAS, recalled: false, why: 'read' }
+  h.has.splice('next-turn', 0, 1); h.has.agent.session.events.push({ type: 'user/message', time: Date.now(), data: first })
+  expect(await recall('rc-1')).toEqual({ ...READ, request_id: 'rc-1' }); expect(h.has.heard()).toEqual(['other'])
+  expect(await recall('rc-2')).toEqual({ ...READ, request_id: 'rc-2' }); expect(told()).toEqual([['accepted', 'recalled', undefined], ['refused', 'not-recalled', 'read'], ['accepted', 'not-recalled', 'read']])
+})
+
+it.each(['before', 'meanwhile'])('of a request that was queued twice takes back the other when a round took the first %s, and does not say that it is taken back', async when => {
+  const { h, first, recall, told } = await queuedTwice(), take = h.controller.updateQueue.getMockImplementation()!, GONE = { status: 200, ok: true, id: HAS, recalled: false, why: 'gone' }
+  if (when === 'before') h.has.splice('next-turn', 0, 1)
+  else h.controller.updateQueue.mockImplementationOnce(async asked => { h.has.splice('next-turn', 0, 1); return await take(asked) })
+  expect(await recall('rc-1')).toEqual({ ...GONE, request_id: 'rc-1' }); expect(h.has.heard()).toEqual(['other']); expect(told()).toEqual([['accepted', 'recalled', undefined], ['refused', 'not-recalled', 'gone']])
+  // The round ends before it has begun, and gives it back.
+  h.has.splice('next-turn', 0, 0, first); expect(await recall('rc-2')).toEqual({ status: 200, ok: true, id: HAS, recalled: true, request_id: 'rc-2' }); expect(h.has.heard()).toEqual(['other'])
+})
+
+it('of a request that was queued twice takes back the first when the other was taken out on the page of DSH in the same moment', async () => {
+  const { h, recall } = await queuedTwice(), take = h.controller.updateQueue.getMockImplementation()!
+  h.controller.updateQueue.mockImplementationOnce(async asked => { h.has.remove(asked.itemId); return await take(asked) })
+  expect(await recall('rc-1')).toEqual({ status: 200, ok: true, id: HAS, recalled: true, replayed: true, request_id: 'rc-1' }); expect(h.has.heard()).toEqual(['other'])
+})
+
+it('takes back what is kept for a sleeping session before what waits in it: for that it is loaded, and hears at once what is kept', async () => {
+  const home = known(), h1 = await host({ home }), voice = h1.token('session.owner-voice')
+  expect(await h1.call('POST', 'user/session/prompt', { id: HAS, mode: 'queue', text: 'the words', speaker: OWNER, request_id: 'r-1' }, voice)).toMatchObject({ ok: true })
+  const its = h1.has.agent.inbox.nextTurn[0]!; writeFileSync(join(home, 'a2a', 'kept-words.json'), JSON.stringify({ [HAS]: [{ ...its, id: 'm-kept' }] }))
+  const h = await host({ home, stored: { 'next-turn': [its] } }); h.has.put('next-turn', its)
+  expect(await h.call('POST', 'user/session/recall', { id: HAS, said: 'r-1', speaker: OWNER, request_id: 'rc-1' }, voice)).toEqual({ status: 200, ok: true, id: HAS, recalled: true, request_id: 'rc-1' })
+  expect(h.has.heard()).toEqual([]); expect(JSON.stringify(h.has.agent.session.events)).not.toContain('m-kept')
 })

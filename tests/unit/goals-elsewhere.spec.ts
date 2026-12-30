@@ -262,7 +262,7 @@ describe('standingGoals lifecycle, guards, backoff, restart, Esc, and browser re
 
   it('is forgotten after seven days without a round, unless it is active and its session was seen to run in that time', async () => {
     const DAY = 24 * 3_600_000, until = 1_760_000_000_000 + 10 * DAY, limit = { state: 'stopped', why: 'limit', until }
-    for (const [what, row, isPaused, kept] of [['waits for its quota', limit, false, true], ['paused', limit, true, false], ['its program has ended', { state: 'stopped', why: 'exited' }, false, false], ['gone from the list', undefined, false, false]] as const) {
+    for (const [what, row, isPaused, kept] of [['waits for its quota', limit, false, true], ['asks something', { state: 'stopped', why: 'dialog' }, false, true], ['paused', limit, true, false], ['its program has ended', { state: 'stopped', why: 'exited' }, false, false], ['gone from the list', undefined, false, false]] as const) {
       const h = harness(), g = h.make()
       await g.command({ session: CODEX_ID, text: '/goal 跑完回归', browser: BROWSER_MARK, speaker: OWNER, request_id: 'f-1' })
       if (isPaused) g.pause(CODEX_ID)
@@ -271,6 +271,10 @@ describe('standingGoals lifecycle, guards, backoff, restart, Esc, and browser re
       g.look([]); const again = h.make(); again.look([])
       expect(again.of(CODEX_ID), what).toEqual(kept ? { goal: { state: 'active', rounds: 1, maxRounds: 20 } } : {})
     }
+    // The seven days begin when it was last seen, not with its last round.
+    const h = harness(), g = h.make(); await g.command({ session: CODEX_ID, text: '/goal 跑完回归', browser: BROWSER_MARK, speaker: OWNER, request_id: 'f-2' })
+    for (let hour = 0; hour < 6 * 24; hour += 6) { h.advance(6 * 3_600_000); g.look([h.row(limit)]) }
+    h.advance(5 * DAY); g.look([]); expect(g.of(CODEX_ID)).toHaveProperty('goal.state', 'active'); h.advance(3 * DAY); g.look([]); expect(g.of(CODEX_ID)).toEqual({})
   })
 
   it('does not touch a half-typed draft in Claude Code window (noDraft: true) and resumes cleanly once the draft is cleared', async () => {
@@ -577,10 +581,10 @@ describe('host integration: commands: true gate, can.goal eligibility, and ambig
     writeFileSync(join(folder, 'held-queue.json'), JSON.stringify([{ said: 'r-1', session: desk.id, at: now, words: 'w', text: 'and the index too', browser: BROWSER_MARK, speaker: OWNER, atConsole: false }]))
     desk.log({ type: 'assistant', timestamp: new Date(now - 60_000).toISOString(), isApiErrorMessage: true, error: 'rate_limit', quotaLimits: { resetsAt: now / 1000 + 3 * 3600 }, message: { role: 'assistant', content: [{ type: 'text', text: 'limit reached' }] } })
     const goal = { state: 'active', rounds: 1, maxRounds: 20, zh: true, by: { browser: BROWSER_MARK, speaker: OWNER }, request: 'g-1', asked: 'g-1', at: now - 5 * 60_000, quiet: 0 }
-    const once = async () => {
+    const once = async (says = true) => {
       const rows: Array<Record<string, any>> = []
       await reporter({
-        homeName: 'test-home', machine: { id: '112233445566', name: 'mac' }, home: 'aabbccddeeff', files: desk.home, folder, says: true, sources: ['claude-code'],
+        homeName: 'test-home', machine: { id: '112233445566', name: 'mac' }, home: 'aabbccddeeff', files: desk.home, folder, says, sources: ['claude-code'],
         fails: (m: string) => { throw new Error(m) }, bytes: async () => undefined,
         call: async (_method: string, _path: string, body: unknown, _ms: number, headers?: Record<string, string>) => { rows.push(...JSON.parse(headers?.['Content-Encoding'] === 'gzip' ? gunzipSync(body as Buffer).toString('utf8') : String(body)).sessions); return { ok: true } },
       }).once()
@@ -589,6 +593,8 @@ describe('host integration: commands: true gate, can.goal eligibility, and ambig
     writeFileSync(goals, JSON.stringify({ [desk.id]: goal }))
     expect(await once()).toMatchObject({ id: desk.id, state: 'stopped', why: 'limit', until: expect.any(Number) }); await new Promise(r => setTimeout(r, 300))
     expect(desk.typed()).toEqual([])
+    // Started without `--say` it takes care of no goals; the words are still there to be taken back, and the list goes out.
+    const quiet = await once(false); expect(quiet).toMatchObject({ id: desk.id, mute: 'off', ways: { recall: true } }); expect(quiet).not.toHaveProperty('goal')
     writeFileSync(goals, JSON.stringify({ [desk.id]: { ...goal, next: 0 } }))
     await once(); await vi.waitFor(() => { expect(desk.typed()).toEqual([expect.stringContaining('and the index too')]) }, 5_000)
   })

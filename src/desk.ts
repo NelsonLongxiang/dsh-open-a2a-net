@@ -367,7 +367,7 @@ export class DeskService {
       const cur = this.owned.get(id)
       if (cur !== entry || this.inFlight.has(id)) return
       this.owned.delete(id)
-      void cur.handle.dispose().catch((error: unknown) => { this.d.warn(`a2a: desk idle dispose for ${id} failed: ${thrown(error)}`) })
+      void closing(cur.handle).catch((error: unknown) => { this.d.warn(`a2a: desk idle dispose for ${id} failed: ${thrown(error)}`) })
     }, this.idleMs())
     timer.unref?.()
     entry.timer = timer
@@ -768,7 +768,7 @@ export class DeskService {
     if (entry === undefined) return
     this.clearIdle(sessionId)
     this.owned.delete(sessionId)
-    const disposeDone = entry.handle.dispose().then(() => true, (error: unknown) => {
+    const disposeDone = closing(entry.handle).then(() => true, (error: unknown) => {
       this.d.warn(`a2a: desk "${deskName}" (${sessionId}) ${why} dispose failed: ${thrown(error)}`)
       return true
     })
@@ -790,13 +790,16 @@ export class DeskService {
     this.disposed = true
     for (const [id, entry] of this.owned) {
       if (entry.timer !== undefined) clearTimeout(entry.timer)
-      void entry.handle.dispose().catch(() => {})
+      void closing(entry.handle).catch(() => {})
       this.owned.delete(id)
     }
     this.inFlight.clear()
     this.activeByDesk.clear()
   }
 }
+
+/** Closes a session. What is thrown at once comes as a refusal as well, like what goes wrong later. */
+const closing = async (handle: { dispose(): Promise<void> }): Promise<void> => { await handle.dispose() }
 
 function readLiveEvents(session: unknown): Iterable<DeskEventLike> {
   return sessionEventsView<DeskEventLike>(session as SessionEventSource | undefined)

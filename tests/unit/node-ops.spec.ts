@@ -243,9 +243,10 @@ describe('node operations face', () => {
   }
 
   it.each([
-    ['no plugin serves the address, the web page answers for it', 405, '', { ok: false, status: 405, code: 'restart-unavailable' }],
+    ['no plugin serves the address, the web page answers for it', 405, '', { ok: false, status: 405, code: 'restart-unavailable', error: expect.stringMatching(/not installed or is switched off, or DSH left it out/) }],
     ['no plugin serves it, and there is no web page', 404, '', { ok: false, status: 404, code: 'restart-unavailable' }],
     ['the restart plugin refuses', 403, '{"ok":false,"error":"not here"}', { ok: false, status: 403, error: 'not here' }],
+    ['the restart plugin is at it already', 409, '{"ok":false,"error":"under way"}', { ok: false, status: 409, error: 'under way' }],
     ['it restarts', 202, '{"ok":true,"mode":"helper"}', { ok: true, status: 202, mode: 'helper' }],
   ])('a restart asked of the own host: %s', async (_what, status, body, told) => {
     const asked: string[] = [], own = createServer((req, res) => { asked.push(`${String(req.method)} ${String(req.url)}`); res.writeHead(status).end(body) }).listen(0, '127.0.0.1')
@@ -264,6 +265,8 @@ describe('node operations face', () => {
       const seen = new Set<string>()
       for (const code of KNOWN) { const next = nodeOpsRefusalNext(code); safe(next); expect(next, code).not.toBe(fallback); seen.add(next) }
       expect(seen.size).toBe(KNOWN.length)
+      // Restarted by hand without it, the next restart from outside would be refused once more.
+      expect(nodeOpsRefusalNext('restart-unavailable')).toMatch(/^install .*, or switch on the one that is there, then restart /)
     })
     it('a method other than GET or POST is refused with a code and a next step', async () => {
       const { call } = mount()
