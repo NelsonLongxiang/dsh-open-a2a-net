@@ -128,7 +128,7 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
     const discovered = await Promise.all(sources.map(async harness => {
       try {
         const reader = await readerFor(harness)
-        const rows = (await reader.sessions(files, skip)).filter(row => !heldIds.has(row.id))
+        const rows = (await reader.sessions(files, skip, undefined, { log })).filter(row => !heldIds.has(row.id))
         let piDeliveryVerified, codexRouteReady
         if (sendTo.includes(harness)) {
           try {
@@ -223,7 +223,7 @@ export function reporter({ call, bytes, fails, homeName, machine, home, files, f
     const extraWithMem = extra.map(withSharedMemory)
     /** Whether the owner can speak in its window, or why not. */
     const voice = ({ harness, why, pid }) => {
-      if (why === 'exited' || !says || !typing()) return { mute: why === 'exited' ? why : 'off' }
+      if (why === 'exited' || !says || !typing() || process.platform === 'win32') return { mute: why === 'exited' ? why : 'off' }
       const by = shownBy(pid, all ??= windowProcesses())
       if (by === undefined) return { mute: 'window' }
       if (by.name === 'Terminal' && !terminals.answers()) return { mute: 'access' }
